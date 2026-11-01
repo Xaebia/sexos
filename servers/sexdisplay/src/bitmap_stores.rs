@@ -2,7 +2,7 @@
 //! Finite Display-owned bitmap backing, one independent Stage per catalogued
 //! Browser. Catalog data selects storage only; startup must supply each actual
 //! held Binding and Main must still check owned surfaces and live/terminal proof.
-use crate::{bitmap_binding::Binding,bitmap_transaction::{Change,Stage,Published}};
+use crate::{bitmap_binding::Binding,bitmap_transaction::{Change,Stage,Published,Context}};
 use sex_pdx::{app_catalog::{self,App},bitmap_batch::Request};
 const CATALOG_COUNT:usize=app_catalog::count(App::Browser);
 
@@ -33,6 +33,13 @@ impl<const N:usize> Stores<N>{
     /// destination so a caller cannot accidentally render a stale scene image.
     pub fn snapshot_into(&self,dst:&mut PublishedStores<N>)->bool{
         dst.scrub();
+        if !self.associations_valid(){return false}
+        for(source,target)in self.stages.iter().zip(dst.published.iter_mut()){
+            source.snapshot_into(target);
+        }
+        true
+    }
+    fn associations_valid(&self)->bool{
         if N!=CATALOG_COUNT{return false}
         for(index,stage)in self.stages.iter().enumerate(){
             let Some(binding)=stage.binding()else{continue};
@@ -43,8 +50,17 @@ impl<const N:usize> Stores<N>{
                     ||binding.task()==other.task(){return false}
             }
         }
-        for(source,target)in self.stages.iter().zip(dst.published.iter_mut()){
-            source.snapshot_into(target);
+        true
+    }
+    /// Own each pending candidate and its exact descriptive context together.
+    /// No Stage reference survives this copy, and canonical pixels stay intact.
+    pub fn project_into(&self,dst:&mut PublishedStores<N>)->bool{
+        dst.scrub();
+        if !self.associations_valid(){return false}
+        for(index,stage)in self.stages.iter().enumerate(){
+            let context=stage.project_into(&mut dst.published[index]);
+            if context!=stage.pending_context(){dst.scrub();return false}
+            dst.contexts[index]=context;
         }
         true
     }
@@ -52,8 +68,8 @@ impl<const N:usize> Stores<N>{
         let Some(index)=Self::catalog_index(binding)else{return false};
         self.stages[index].initialize_once(binding)
     }
-    // Pixel/packet lookup scans only the finite installed Browser stores (one
-    // currently), not every catalog surface or a mutable current-app selector.
+    // Pixel/packet lookup scans only the finite installed Browser stores,
+    // not every catalog surface or a mutable current-app selector.
     fn installed_index(&self,owner:u32,sid:u64)->Option<usize>{
         if N!=CATALOG_COUNT{return None}
         let mut found=None;
@@ -96,11 +112,13 @@ impl<const N:usize> Stores<N>{
     pub fn needs_publication(&self)->bool{
         self.stages.iter().any(Stage::needs_publication)
     }
-    /// Main calls this only after its successful Full publication and release
-    /// of the scene lease, with no intervening intake. No payload is replayed.
-    pub fn release_after_publication(&mut self)->usize{
-        self.stages.iter_mut().filter(|stage|stage.needs_publication())
-            .map(|stage|stage.release_after_publication() as usize).sum()
+    /// Main supplies only the context captured by its successful publication.
+    /// Exact installed Binding includes the held task; it creates no authority.
+    pub fn commit_matching(&mut self,context:Context)->Option<Change>{
+        let binding=context.binding();
+        let index=self.installed_index(binding.target(),binding.surface())?;
+        if self.stages[index].binding()!=Some(binding){return None}
+        self.stages[index].commit_matching(context)
     }
     /// At most N attempts per turn, one per Stage. Full at one owner never
     /// prevents another Stage's attempt or changes any receipt's destination.
@@ -121,11 +139,12 @@ impl<const N:usize> Stores<N>{
     }
 }
 
-/// Fixed backing for one immutable scene's committed Browser pixels. Only a
-/// validated Stores snapshot installs metadata; no packet-time binding exists.
-pub struct PublishedStores<const N:usize>{published:[Published;N]}
+/// Fixed backing for one immutable scene's canonical or candidate Browser pixels.
+/// Contexts describe only projected pending bytes. Validated Stores installs
+/// metadata; no packet-time binding or additional pixel backing exists.
+pub struct PublishedStores<const N:usize>{published:[Published;N],contexts:[Option<Context>;N]}
 impl<const N:usize> PublishedStores<N>{
-    pub const EMPTY:Self=Self{published:[const{Published::EMPTY};N]};
+    pub const EMPTY:Self=Self{published:[const{Published::EMPTY};N],contexts:[None;N]};
     fn installed_index(&self,owner:u32,sid:u64)->Option<usize>{
         if N!=CATALOG_COUNT{return None}
         let mut found=None;
@@ -146,7 +165,12 @@ impl<const N:usize> PublishedStores<N>{
     pub fn sample(&self,owner:u32,sid:u64,x:i64,y:i64)->Option<u32>{
         self.published[self.installed_index(owner,sid)?].sample(owner,sid,x,y)
     }
-    pub fn scrub(&mut self){for published in &mut self.published{published.scrub();}}
+    /// Descriptive metadata copied out with the owned candidate, not receipts.
+    pub fn contexts(&self)->[Option<Context>;N]{self.contexts}
+    pub fn scrub(&mut self){
+        for published in &mut self.published{published.scrub();}
+        for context in &mut self.contexts{unsafe{core::ptr::write_volatile(context,None);}}
+    }
     #[cfg(test)]
     pub fn pixels_scrubbed(&self)->bool{self.published.iter().all(Published::pixels_scrubbed)}
 }

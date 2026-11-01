@@ -1,5 +1,6 @@
 //! One display-owned Browser bitmap. Partial or rejected transfers never alter
-//! published pixels. No allocation, shared pointer, new surface or capability.
+//! canonical pixels. A sealed candidate reaches canonical storage only after
+//! exact scene publication. No allocation, shared pointer, new surface or capability.
 use crate::bitmap_binding::Binding;
 use sex_pdx::bitmap_batch::{hash, Applied, Geometry, Request, CAPACITY};
 const COVERAGE_WORDS: usize = (CAPACITY / 2 + 63) / 64;
@@ -63,11 +64,27 @@ impl Viewport {
         )
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Completed {
     None,
     Bitmap(u64),
     Clear,
+}
+/// Descriptive identity of one sealed completion captured while Display closes
+/// intake through scene publication and canonical commit. This is not a new
+/// authority or reset-unique token for use across arbitrary producer activity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Context {
+    binding: Binding,
+    sequence: u32,
+    completed: Completed,
+    geometry: Option<Geometry>,
+    poisoned: bool,
+}
+impl Context {
+    pub const fn binding(&self) -> Binding { self.binding }
+    pub const fn sequence(&self) -> u32 { self.sequence }
+    pub const fn geometry(&self) -> Option<Geometry> { self.geometry }
 }
 /// Completion custody is independent of pixel storage. A live reset can erase
 /// the image before its next Full boundary without stranding the sender.
@@ -98,8 +115,9 @@ fn erase(pixels: &mut [u32]) {
         }
     }
 }
-/// Owned immutable view of committed pixels, populated only by Display's
-/// installed Stage. It contains no pending transfer, coverage or reply state.
+/// Owned immutable pixel view copied from canonical storage or one sealed
+/// candidate by Display's installed Stage. It contains no transfer/coverage
+/// state, reply custody or reference to producer/Stage backing.
 /// Retained Binding is descriptive metadata, never live admission authority.
 pub struct Published {
     binding: Option<Binding>,
@@ -228,6 +246,9 @@ impl Stage {
                     return None;
                 }
                 if sequence == self.sequence {
+                    // A sealed candidate and its retained historical receipt
+                    // cannot be poisoned by a repeated/conflicting BEGIN.
+                    if self.completed != Completed::None { return None; }
                     if self.geometry != Some(geometry) {
                         self.poison();
                     }
@@ -309,9 +330,6 @@ impl Stage {
                     return None;
                 }
                 let old = self.published_geometry;
-                self.published.copy_from_slice(&self.pixels);
-                self.published_geometry = Some(g);
-                self.erase_staging();
                 self.completed = Completed::Bitmap(expected);
                 self.completion_phase = CompletionPhase::Unreleased;
                 return Some(Change { old, new: Some(g) });
@@ -331,10 +349,8 @@ impl Stage {
                 }
                 let old = self.published_geometry;
                 self.erase_staging();
-                erase(&mut self.published);
                 self.sequence = sequence;
                 self.geometry = None;
-                self.published_geometry = None;
                 self.completed = Completed::Clear;
                 self.poisoned = false;
                 self.completion_phase = CompletionPhase::Unreleased;
@@ -355,14 +371,51 @@ impl Stage {
         !self.retired && self.binding.is_some()
             && self.completion_phase == CompletionPhase::Unreleased
     }
-    /// Display calls this only after a successful Full publication and after
-    /// releasing its SceneLease, with no intervening message intake. This
-    /// releases completion custody, not a visibility or hardware-latch claim.
-    /// Repeated boundaries never requeue an already delivered receipt.
-    pub fn release_after_publication(&mut self) -> bool {
-        if !self.needs_publication() { return false; }
+    /// Sealed staging is immutable until its exact captured candidate commits.
+    /// A live reset retains a blank historical completion with a distinct
+    /// effective context; terminal retirement exposes no pending context.
+    pub fn pending_context(&self) -> Option<Context> {
+        if !self.needs_publication() || self.completed == Completed::None { return None; }
+        Some(Context {
+            binding: self.binding?,
+            sequence: self.sequence,
+            completed: self.completed,
+            geometry: if self.poisoned { None } else {
+                match self.completed { Completed::Bitmap(_) => self.geometry, _ => None }
+            },
+            poisoned: self.poisoned,
+        })
+    }
+    /// Copy the sealed candidate into owned scene backing, or the canonical
+    /// publication when no candidate exists. No Stage/payload borrow escapes.
+    /// Capturing never mutates canonical pixels or makes a receipt eligible.
+    pub fn project_into(&self, dst: &mut Published) -> Option<Context> {
+        let Some(context) = self.pending_context() else {
+            self.snapshot_into(dst);
+            return None;
+        };
+        dst.scrub();
+        dst.binding = Some(context.binding);
+        if let Some(g) = context.geometry {
+            dst.pixels[..g.len()].copy_from_slice(&self.pixels[..g.len()]);
+            dst.geometry = Some(g);
+        }
+        Some(context)
+    }
+    /// Only after successful scene publication and lease release, without new
+    /// intake, install exactly its still-pending candidate and release custody.
+    /// Reset historical completions settle blank and cannot resurrect pixels.
+    pub fn commit_matching(&mut self, context: Context) -> Option<Change> {
+        if self.pending_context() != Some(context) { return None; }
+        let old = self.published_geometry;
+        erase(&mut self.published);
+        if let Some(g) = context.geometry {
+            self.published[..g.len()].copy_from_slice(&self.pixels[..g.len()]);
+        }
+        self.published_geometry = context.geometry;
+        self.erase_staging();
         self.completion_phase = CompletionPhase::Eligible;
-        true
+        Some(Change { old, new: context.geometry })
     }
     /// One attempt per display turn; every nonzero legacy reply status retains
     /// the same receipt. Publication is never replayed to obtain queue space.
@@ -397,6 +450,10 @@ impl Stage {
             return None;
         }
         Some(self.published[y as usize * g.width as usize + x as usize])
+    }
+    #[cfg(test)]
+    pub fn staging_scrubbed(&self) -> bool {
+        self.pixels.iter().all(|&v| v == 0) && self.coverage.iter().all(|&v| v == 0)
     }
     #[cfg(test)]
     pub fn pixels_scrubbed(&self) -> bool {

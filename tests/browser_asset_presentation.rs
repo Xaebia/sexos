@@ -50,13 +50,22 @@ fn submit(stage:&mut Stage,out:&mut Outbox,pixels:&[u32])->Vec<Request>{
 // Explicit simulated Full boundary, separate from packet delivery. These
 // callbacks prove receipt custody only, not native rendering or pixel output.
 fn publication_boundary(stage: &mut Stage) {
-    if stage.needs_publication() {
+    let canonical=stage.geometry();
+    let mut captured=transaction::Published::EMPTY;
+    let context=stage.project_into(&mut captured);
+    assert_eq!(stage.geometry(),canonical,"capture cannot mutate canonical geometry");
+    if context.is_some() {
+        assert!(stage.needs_publication());
         stage.poll_reply(|_, _| panic!("Applied before simulated Full publication"));
-        assert!(stage.release_after_publication());
     } else {
-        assert!(!stage.release_after_publication());
+        assert!(!stage.needs_publication());
     }
+    // Simulated successful output has consumed its owned scene. Release that
+    // copy before the exact captured context installs canonical state.
+    captured.scrub();assert!(captured.pixels_scrubbed());drop(captured);
+    if let Some(context)=context { assert!(stage.commit_matching(context).is_some()); }
 }
+
 fn receipt(stage:&mut Stage,out:&mut Outbox)->Receipt{
  publication_boundary(stage);
  let mut got=None;stage.poll_reply(|owner,word|{assert_eq!(owner,15);got=out.receive(1,word);0});got.expect("actual exact outbox Applied")
@@ -71,7 +80,8 @@ fn queue(p:&mut Presentation,out:&mut Outbox,pixels:&[u32],viewport:u64,ticket:u
  let pixels=[0xff123456,0x80010203];let mut out=Outbox::new(incarnation::Identity);let mut stage=bound_stage();queue(&mut p,&mut out,&pixels,4,7);
  assert!(p.has_layout());assert!(!p.can_queue(4));assert!(!p.ready());let saved=p.layout().unwrap();
  let requests=submit(&mut stage,&mut out,&pixels);assert_eq!(requests.iter().filter(|r|matches!(r,Request::Commit{..})).count(),1);
- assert_eq!(stage.sample(15,300,8,80),Some(pixels[0]));let r=receipt(&mut stage,&mut out);
+ assert_eq!(stage.sample(15,300,8,80),None);stage.poll_reply(|_,_|panic!("unpublished asset candidate replied"));
+ let r=receipt(&mut stage,&mut out);assert_eq!(stage.sample(15,300,8,80),Some(pixels[0]));
  assert!(p.applied(&r,4,7,hash(&pixels)));assert!(p.ready());assert!(!p.applied(&r,4,7,hash(&pixels)));assert_eq!(p.layout(),Some(saved));
  assert_eq!(p.select(Mode::Fit),Ok(false));assert_eq!(p.generation(),1);assert!(p.ready());assert!(!p.can_queue(4));
 }
@@ -113,8 +123,9 @@ fn queue(p:&mut Presentation,out:&mut Outbox,pixels:&[u32],viewport:u64,ticket:u
  p.invalidate().unwrap();assert!(!p.has_layout());assert!(!p.expect_clear(2,2));assert!(p.text_applied(2,2,2));let clear=out.clear(metadata(2,0)).unwrap();assert!(p.expect_clear(2,clear));assert!(p.has_layout());assert!(p.layout().is_none());assert!(!p.can_queue(2));
  assert_eq!(out.poll(&[],4,|_|panic!("old accepted COMMIT must drain")),Poll::Pending);let old=receipt(&mut stage,&mut out);assert!(!p.applied(&old,2,7,old.hash));assert!(!p.cleared(&old,2));
  let mut blocked=None;assert_eq!(out.poll(&[],4,|op|{blocked=Some(op);Admission::Full}),Poll::Deferred);assert_eq!(stage.sample(15,300,8,80),Some(pixels[0]));
- assert_eq!(out.poll(&[],4,|op|{assert_eq!(Some(op),blocked);assert_eq!(wire(op),Request::Clear{sequence:clear});stage.receive(15,150,300,wire(op));Admission::Accepted}),Poll::Pending);assert_eq!(stage.sample(15,300,8,80),None);
- let r=receipt(&mut stage,&mut out);assert!(p.cleared(&r,2));assert!(!p.cleared(&r,2));assert!(!p.applied(&r,2,0,0));assert!(!p.ready());assert!(!p.can_queue(2));
+ assert_eq!(out.poll(&[],4,|op|{assert_eq!(Some(op),blocked);assert_eq!(wire(op),Request::Clear{sequence:clear});stage.receive(15,150,300,wire(op));Admission::Accepted}),Poll::Pending);assert_eq!(stage.sample(15,300,8,80),Some(pixels[0]));
+ stage.poll_reply(|_,_|panic!("unpublished asset Clear replied"));
+ let r=receipt(&mut stage,&mut out);assert_eq!(stage.sample(15,300,8,80),None);assert!(p.cleared(&r,2));assert!(!p.cleared(&r,2));assert!(!p.applied(&r,2,0,0));assert!(!p.ready());assert!(!p.can_queue(2));
  assert_eq!(out.poll(&[],4,|_|panic!("completed nofit Clear replay")),Poll::Idle);
  assert_eq!(p.select(Mode::Actual),Ok(true));assert!(!p.can_queue(2));assert!(!p.text_applied(2,2,2));assert!(p.text_applied(3,2,2));assert!(p.can_queue(2));assert!(!p.cleared(&r,2));
 }

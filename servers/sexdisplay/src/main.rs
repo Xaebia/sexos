@@ -1635,7 +1635,8 @@ use paint_batch::{Content,Plan};
 // Descriptive completion of this publication, not authority or a whole-system
 // epoch receipt. Lifecycle may consume only a successfully published Full.
 struct PublishedFrame{plan:Plan,present_bits:u64,canon_ss:u8,
-    text_projections:[Option<scene::TextProjection>;MAX_SURFACES]}
+    text_projections:[Option<scene::TextProjection>;MAX_SURFACES],
+    bitmap_contexts:[Option<bitmap_transaction::Context>;{sex_pdx::app_catalog::count(sex_pdx::app_catalog::App::Browser)}]}
 
 // Small output bookkeeping is tentative until the prepared frame is published.
 // Its retained pixel copy is erased before this invocation returns to cleanup.
@@ -1729,7 +1730,8 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
     // Copy only descriptive transaction identities. The payload remains owned
     // by this scene, which ordinary scope Drop scrubs before Main commits text.
     let text_projections=scene.text_projections;
-    Some(PublishedFrame{plan,present_bits,canon_ss,text_projections})
+    let bitmap_contexts=scene.bitmaps.contexts();
+    Some(PublishedFrame{plan,present_bits,canon_ss,text_projections,bitmap_contexts})
 }
 fn render(fb:*mut u32,w:usize,h:usize,bar:&SilkBar)->bool{render_prepared(fb,w,h,bar,Plan::full()).is_some()}
 
@@ -3136,6 +3138,28 @@ fn commit_published_text(published:&PublishedFrame)->usize{
     committed
 }
 
+fn commit_published_bitmaps(published:&PublishedFrame)->usize{
+    if !published.plan.is_full(){return 0;}
+    let mut committed=0;
+    for context in published.bitmap_contexts.iter().copied().flatten(){
+        let binding=context.binding();
+        unsafe{
+            // A scrubbed historical receipt may outlive its surface. It must
+            // never copy pixels back; a payload candidate requires its owner.
+            if context.geometry().is_some()&&!SURFACES.iter().any(|slot|slot.active
+                &&slot.owner_pd==binding.target()&&slot.surface_id==binding.surface()){
+                continue;
+            }
+            let Some(change)=BITMAP_STORES.commit_matching(context)else{continue;};
+            committed+=1;
+            sex_pdx::serial_record!("[display.bitmap.committed] target={} surface={} paint={} width={} height={} scale={} pixels=unconfirmed",
+                binding.target(),binding.surface(),context.sequence(),change.new.map_or(0,|g|g.width),
+                change.new.map_or(0,|g|g.height),change.new.map_or(0,|g|g.scale));
+        }
+    }
+    committed
+}
+
 fn finish_display_transactions(lifecycle: &mut surface_lifecycle::Lifecycle, published: Option<&PublishedFrame>) {
     // A retained scene cannot be retired or release cleanup custody.
     if unsafe{(*core::ptr::addr_of!(RENDER_SCENE)).is_valid()}{return;}
@@ -3145,7 +3169,7 @@ fn finish_display_transactions(lifecycle: &mut surface_lifecycle::Lifecycle, pub
         // Typed text requires captured coverage; bitmap/lifecycle retain Full.
         // Applied remains data admission, not proof those bytes were visible.
         let text=commit_published_text(published);
-        let bitmap=if published.plan.is_full(){unsafe{BITMAP_STORES.release_after_publication()}}else{0};
+        let bitmap=commit_published_bitmaps(published);
         if text+bitmap>0{
             sex_pdx::serial_record!("[display.typed.released] text={} bitmap={} full={} scene_released=1 publication=1 pixels=unconfirmed",text,bitmap,published.plan.is_full() as u8);
         }
@@ -4200,10 +4224,10 @@ pub extern "C" fn _start() -> ! {
                     unsafe {
                         if let Some(slot) = SURFACES.iter().find(|s| s.active && s.surface_id == msg.arg0 && s.owner_pd == msg.caller_pd) {
                             if let Some(change) = BITMAP_STORES.receive(msg.caller_pd, msg.caller_task, msg.arg0, request) {
-                                let sequence=BITMAP_STORES.sequence(binding.target(),binding.surface()).expect("committed bitmap remains bound");
+                                let sequence=BITMAP_STORES.sequence(binding.target(),binding.surface()).expect("prepared bitmap remains bound");
                                 text_damage.add(bitmap_surface_damage(slot,change.old,FB_W as usize,FB_H as usize),FB_W as usize,FB_H as usize);
                                 text_damage.add(bitmap_surface_damage(slot,change.new,FB_W as usize,FB_H as usize),FB_W as usize,FB_H as usize);
-                                sex_pdx::serial_record!("[display.bitmap.committed] target={} surface={} paint={} width={} height={} scale={} pixels=unconfirmed",
+                                sex_pdx::serial_record!("[display.bitmap.prepared] target={} surface={} paint={} width={} height={} scale={} pixels=unconfirmed",
                                     binding.target(),binding.surface(),sequence,change.new.map_or(0,|g|g.width),change.new.map_or(0,|g|g.height),change.new.map_or(0,|g|g.scale));
                             }
                         }

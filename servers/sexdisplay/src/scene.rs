@@ -44,7 +44,7 @@ impl SceneSnapshot {
         focus:0,frame:0,blur_rows:[0;crate::BAR_BG_H],width:0,height:0,valid:false};
 
     /// Inputs are already committed/admitted Display data; sealed unreleased
-    /// text is projected into this owned candidate without changing canonical data. Copying does not
+    /// text and bitmap are projected into this owned candidate without changing canonical data. Copying does not
     /// establish liveness, grant a route, or perform another protocol admission.
     /// All visible fields become eligible only after the final valid write.
     pub fn capture(&mut self,surfaces:&[Surface;MAX_SURFACES],groups:&FrameGroups,
@@ -54,7 +54,14 @@ impl SceneSnapshot {
         if width==0||height==0||width>MAX_FB_W||height>MAX_FB_H
             ||width.checked_mul(height).is_none(){return false;}
         self.blur_rows=crate::scene_bar_blur_rows(height);
-        if !bitmaps.snapshot_into(&mut self.bitmaps){self.scrub();return false;}
+        if !bitmaps.project_into(&mut self.bitmaps){self.scrub();return false;}
+        for context in self.bitmaps.contexts().iter().copied().flatten(){
+            let binding=context.binding();
+            if context.geometry().is_some()&&!surfaces.iter().any(|surface|surface.active
+                &&surface.owner_pd==binding.target()&&surface.surface_id==binding.surface()){
+                self.scrub();return false;
+            }
+        }
         // Slice copy writes the existing owned array directly. It does not
         // materialize/return a [Surface;16] temporary or borrow producer storage.
         self.surfaces.copy_from_slice(surfaces);

@@ -33,7 +33,7 @@ def source_contract(text):
     assert c.index('preparation.commit(')<c.index('record_cursor_presented();')<c.index('report_app_presented();')<c.index('civil_clock_drawn(')
     assert 'ifplan.clock_dirty(){civil_clock_drawn(&scene.bar,w,h,plan.label());}'in c
     assert not any(x in c for x in ['drop(lease)','mem::forget','ManuallyDrop'])
-    assert 'Some(PublishedFrame{plan,present_bits,canon_ss,text_projections})'in c
+    assert 'Some(PublishedFrame{plan,present_bits,canon_ss,text_projections,bitmap_contexts})'in c
     assert 'lettext_projections=scene.text_projections;'in c and c.index('preparation.commit(')<c.index('lettext_projections=scene.text_projections;'),'receipt copies captured metadata only after successful output'
     for name in ['raster_full','raster_strip','raster_area','raster_damage']:
         b=fn(text,name)
@@ -63,7 +63,9 @@ def source_contract(text):
     assert 'lifecycle.pixels_presented(published.present_bits)'in finish
     assert 'ifpublished.plan.is_full(){lifecycle.pixels_presented(published.present_bits);'in finish and finish.index('lifecycle.pixels_presented(published.present_bits)')<finish.index('lifecycle.scene_committed(')<finish.index('sex_pdx::app_lifecycle::ack(')
     assert 'ifunsafe{(*core::ptr::addr_of!(RENDER_SCENE)).is_valid()}{return;}'in finish
-    assert 'commit_published_text(published)'in finish and 'letbitmap=ifpublished.plan.is_full(){unsafe{BITMAP_STORES.release_after_publication()}}else{0};'in finish,'covered text and Full-only bitmap under scene fence'
+    assert 'commit_published_text(published)'in finish and 'letbitmap=commit_published_bitmaps(published);'in finish,'captured text/bitmap under scene fence'
+    bitmap_commit=compact(fn(text,'commit_published_bitmaps'));assert 'if!published.plan.is_full(){return0;}'in bitmap_commit and 'forcontextinpublished.bitmap_contexts.iter().copied().flatten()'in bitmap_commit and 'BITMAP_STORES.commit_matching(context)'in bitmap_commit,'Full-only captured bitmap canonical commit'
+    assert 'letbitmap_contexts=scene.bitmaps.contexts();'in c and c.index('preparation.commit(')<c.index('letbitmap_contexts=scene.bitmaps.contexts();'),'successful output carries owned bitmap contexts'
     assert 'if!published.plan.covers_body(required){continue;}'in compact(fn(text,'commit_published_text'))
     assert 'if!settle_only{unsafe{APP_PRESENT_BITS=0;PREPARED_CURSOR=None;}}'in c and 'if!settle_only{record_cursor_presented();report_app_presented();'in c,'Settle withholds cursor/app effects'
     assert batch.index('ifplan.settle_only(){returntrue;}')<batch.index('restore_cursor_under('),'Settle identity before overlays'

@@ -657,6 +657,12 @@ impl SexApp for App {
             }
             if req.type_id==1&&req.caller_pd==1{
                 if let Some(r)=self.bitmap.receive(req.caller_pd,req.arg0){
+                    // Correlate this observed receipt with the held SELF tuple.
+                    // This does not change the PD-shared reply queue's authority.
+                    sex_pdx::serial_record!("[browser.bitmap.applied] target={} task={} surface={} paint={} width={} height={} scale={} clear={} hash={:#x} positive_ack=1 pixels=unconfirmed",
+                        self.identity.target_pd,self.identity.task_id,self.identity.surface_id,r.sequence,
+                        r.geometry.map_or(0,|g|g.width),r.geometry.map_or(0,|g|g.height),
+                        r.geometry.map_or(0,|g|g.scale),r.geometry.is_none() as u8,r.hash);
                     if let Some(g)=r.geometry{
                         sex_pdx::serial_record!("[browser.asset.applied] ticket={} viewport={} sequence={} x={} y={} width={} height={} scale={} hash={:#x} positive_ack=1 pixels=unconfirmed",r.metadata.source,r.metadata.viewport,r.sequence,g.x,g.y,g.width,g.height,g.scale,r.hash);
                         if self.asset_panel&&!self.asset_fenced&&self.asset_presentation.applied(&r,self.viewport_sequence,self.image.ticket,sex_pdx::bitmap_batch::hash(self.image.pixels())){

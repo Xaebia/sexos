@@ -59,7 +59,10 @@ def wiring(source):
             'BITMAP_STORES.receive(msg.caller_pd,msg.caller_task,msg.arg0,request)']
     positions=[dispatch.index(value)for value in guards]
     if positions!=sorted(positions):raise ValueError('bitmap dispatch guard order changed')
-    require(dispatch,'let sequence=BITMAP_STORES.sequence(binding.target(),binding.surface()).expect("committed bitmap remains bound");','exact committed owner sequence')
+    require(dispatch,'let sequence=BITMAP_STORES.sequence(binding.target(),binding.surface()).expect("prepared bitmap remains bound");','exact prepared owner sequence')
+    require(dispatch,'[display.bitmap.prepared]','sealed bitmap diagnostic')
+    for forbidden in ('commit_matching(', '[display.bitmap.committed]'):
+        if forbidden in dispatch:raise ValueError('bitmap intake changes canonical state: '+forbidden)
     text_begin=source.index('                sex_pdx::text_batch::BEGIN |')
     text_end=source.index('                // ── Text rendering opcodes (V1)',text_begin)
     text_dispatch=compact(source[text_begin:text_end])
@@ -111,7 +114,8 @@ def wiring(source):
                        'raster_batch(&target,scene,plan)',
                        'preparation.commit(|pixels|publish_frame(fb,w,h,pixels))',
                        'lettext_projections=scene.text_projections;',
-                       'Some(PublishedFrame{plan,present_bits,canon_ss,text_projections})']
+                       'letbitmap_contexts=scene.bitmaps.contexts();',
+                       'Some(PublishedFrame{plan,present_bits,canon_ss,text_projections,bitmap_contexts})']
     publication_positions=[publication.index(value)for value in publication_order]
     if publication_positions!=sorted(publication_positions):raise ValueError('captured text context/publication flow changed')
     require(prepared,'if !preparation.commit(|pixels|publish_frame(fb,w,h,pixels)){backup.restore();return None;}','failed CPU publication withholds captured completion')
@@ -122,7 +126,17 @@ def wiring(source):
                       'lettext=commit_published_text(published);']
     settlement_positions=[settlement.index(value)for value in settlement_order]
     if settlement_positions!=sorted(settlement_positions):raise ValueError('covered canonical text commit escapes Scene/publication fence')
-    require(finish,'let bitmap=if published.plan.is_full(){unsafe{BITMAP_STORES.release_after_publication()}}else{0};','bitmap settlement remains Full-only')
+    require(finish,'let bitmap=commit_published_bitmaps(published);','captured bitmap settlement under Scene fence')
+    bitmap_commit=function(source,'commit_published_bitmaps')
+    bitmap_order=['if!published.plan.is_full(){return0;}',
+                  'forcontextinpublished.bitmap_contexts.iter().copied().flatten()',
+                  'letbinding=context.binding();',
+                  'ifcontext.geometry().is_some()&&!SURFACES.iter().any(|slot|slot.active&&slot.owner_pd==binding.target()&&slot.surface_id==binding.surface())',
+                  'letSome(change)=BITMAP_STORES.commit_matching(context)else{continue;};',
+                  '[display.bitmap.committed]']
+    offsets=[compact(bitmap_commit).index(v)for v in bitmap_order]
+    if offsets!=sorted(offsets):raise ValueError('captured bitmap Full/association/commit order')
+    require(bitmap_commit,'binding.target(),binding.surface(),context.sequence(),change.new.map_or(0,|g|g.width)','actual captured bitmap diagnostic')
     require(finish,'if published.plan.is_full(){lifecycle.pixels_presented(published.present_bits);for index in 0..surface_lifecycle::CATALOG_CAPACITY {if lifecycle.scene_committed(index) {','lifecycle visibility/cleanup remains Full-only')
     require(finish,'"[display.typed.released] text={} bitmap={} full={} scene_released=1 publication=1 pixels=unconfirmed",text,bitmap,published.plan.is_full() as u8','actual publication kind diagnostic')
     require(source,'text_projections:[Option<scene::TextProjection>;MAX_SURFACES]','captured context and coverage receipt')
@@ -144,7 +158,7 @@ def wiring(source):
     handoff_end=handoff.index('finish_display_transactions(&mutlifecycle,published.as_ref());',handoff_start)
     if 'pdx_try_listen_raw(' in handoff[handoff_start:handoff_end]:
         raise ValueError('new intake between captured publication and canonical commit')
-    for boundary in (prepared,commit,finish):
+    for boundary in (prepared,commit,bitmap_commit,finish):
         if 'pdx_try_listen_raw(' in boundary:raise ValueError('new intake inside text publication/commit boundary')
     cleanup=function(source,'prepare_app_cleanup');clean=compact(cleanup)
     require(cleanup,'let Ok(info)=sex_pdx::app_lifecycle::info(catalog.slot) else {continue;};','actual terminal proof query')
@@ -320,12 +334,16 @@ def check(root,out,main,binding,tests):
               ('context.owner(),context.task(),context.surface(),context.sequence(),len,','context.owner(),context.owner(),context.surface(),context.sequence(),len,'),
               ('sex_pdx::text_batch::hash(&slot.text_buf[..len]),changed as u8','0,changed as u8'),
               ('if pending.context()!=context{continue;}',''),
-              ('if published.plan.is_full(){unsafe{BITMAP_STORES.release_after_publication()}}else{0}','unsafe{BITMAP_STORES.release_after_publication()}'),
+              ('if !published.plan.is_full(){return 0;}',''),
               ('if unsafe{(*core::ptr::addr_of!(RENDER_SCENE)).is_valid()}{return;}',''),
               ('let text_projections=scene.text_projections;','let text_projections=[None;MAX_SURFACES];'),
               ('pending_paint.complete(published.is_some());','pending_paint.complete(published.is_some());let _=sex_pdx::pdx_try_listen_raw(0);'),
               ('if !published.plan.covers_body(required){continue;}',''),
-              ('if !published.plan.covers_body(required){continue;}','if !true{continue;}'))
+              ('if !published.plan.covers_body(required){continue;}','if !true{continue;}'),
+              ('let bitmap_contexts=scene.bitmaps.contexts();','let bitmap_contexts=[];'),
+              ('BITMAP_STORES.commit_matching(context)','BITMAP_STORES.commit_matching(wrong_context)'),
+              ('[display.bitmap.prepared]','[display.bitmap.committed]'),
+              ('slot.owner_pd==binding.target()&&slot.surface_id==binding.surface()','slot.owner_pd==binding.target()&&true'))
     for old,new in controls:
         changed=once(main_source,old,new)
         try:wiring(changed)

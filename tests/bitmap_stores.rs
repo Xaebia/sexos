@@ -42,6 +42,16 @@ fn publish(stores:&mut Set,b:Binding,sequence:u32,geometry:Geometry,pixels:&[u32
  assert_eq!(packet(stores,b,Request::Begin{sequence,geometry}),None);chunks(stores,b,sequence,pixels);
  assert_eq!(packet(stores,b,Request::Commit{sequence,hash:hash(pixels)}).unwrap().new,Some(geometry));
 }
+// Explicit simulated output publication; intake itself never commits pixels.
+fn commit_candidates(stores:&mut Set)->usize{
+ let mut image=PublishedStores::<COUNT>::EMPTY;assert!(stores.project_into(&mut image));
+ image.contexts().into_iter().flatten().map(|context|{assert!(stores.commit_matching(context).is_some());1}).sum()
+}
+fn commit_one(stores:&mut Set,b:Binding){
+ let mut image=PublishedStores::<COUNT>::EMPTY;assert!(stores.project_into(&mut image));
+ let context=image.contexts().into_iter().flatten().find(|c|c.binding()==b).unwrap();
+ assert!(stores.commit_matching(context).is_some());
+}
 fn color(b:Binding)->u32{0xff010000|b.target()}
 fn value(stores:&Set,b:Binding)->Option<u32>{stores.sample(b.target(),b.surface(),10,40)}
 fn requests(sequence:u32)->[Request;4]{[
@@ -96,10 +106,10 @@ fn receipt(owner:u32,word:u64)->Applied{
  stores.poll_reply(|_,_|panic!("staging has no publication receipt"));
  for b in &all{
   let change=packet(&mut stores,*b,Request::Commit{sequence:7,hash:hash(&[color(*b),color(*b)+1])}).unwrap();assert_eq!(change.old,None);
-  assert_eq!(value(&stores,*b),Some(color(*b)));assert_eq!(stores.sample(b.target(),b.surface(),12,40),Some(color(*b)+1));
+  assert_eq!(value(&stores,*b),None);assert_eq!(stores.sample(b.target(),b.surface(),12,40),None);
  }
  assert!(stores.needs_publication());stores.poll_reply(|_,_|panic!("unreleased aggregate receipt"));
- assert_eq!(stores.release_after_publication(),COUNT);assert!(!stores.needs_publication());assert_eq!(stores.release_after_publication(),0);
+ assert_eq!(commit_candidates(&mut stores),COUNT);for b in &all{assert_eq!(value(&stores,*b),Some(color(*b)));assert_eq!(stores.sample(b.target(),b.surface(),12,40),Some(color(*b)+1));}assert!(!stores.needs_publication());assert_eq!(commit_candidates(&mut stores),0);
  let mut seen=Vec::new();stores.poll_reply(|owner,word|{assert_eq!(receipt(owner,word).sequence,7);seen.push(owner);0});
  assert_eq!(seen,all.iter().map(|b|b.target()).collect::<Vec<_>>());
  stores.poll_reply(|_,_|panic!("accepted receipts must not repeat"));
@@ -107,65 +117,65 @@ fn receipt(owner:u32,word:u64)->Applied{
 #[test]fn identical_payload_hash_and_sequence_still_produce_distinct_bound_receipts(){
  let mut stores=configured();let all=bindings();let pixels=[0xffabcdef,0x80123456];
  for b in &all{publish(&mut stores,*b,11,g(),&pixels);}
- assert_eq!(stores.release_after_publication(),COUNT);
+ assert_eq!(commit_candidates(&mut stores),COUNT);
  let mut seen=Vec::new();stores.poll_reply(|owner,word|{assert_eq!(receipt(owner,word).sequence,11);seen.push((owner,word));u64::MAX});
  assert_eq!(seen.len(),COUNT);for(i,left)in seen.iter().enumerate(){for right in seen.iter().skip(i+1){assert_ne!(left.0,right.0);assert_ne!(left.1,right.1);}}
- stores.poll_reply(|_,_|0);let old=all[0];assert!(packet(&mut stores,old,Request::Clear{sequence:12}).is_some());
+ stores.poll_reply(|_,_|0);let old=all[0];assert!(packet(&mut stores,old,Request::Clear{sequence:12}).is_some());assert_eq!(value(&stores,old),Some(pixels[0]));commit_one(&mut stores,old);
  assert_eq!(value(&stores,old),None);for b in all.into_iter().skip(1){assert_eq!(value(&stores,b),Some(pixels[0]));assert_eq!(stores.sequence(b.target(),b.surface()),Some(11));}
 }
 #[test]fn full_owner_keeps_exact_destination_without_starving_other_stores(){
  let mut stores=configured();let all=bindings();for b in &all{publish(&mut stores,*b,7,g(),&[color(*b),color(*b)+1]);}
- assert_eq!(stores.release_after_publication(),COUNT);
+ assert_eq!(commit_candidates(&mut stores),COUNT);
  let old=all[0];let mut first=Vec::new();stores.poll_reply(|owner,word|{first.push((owner,word));if owner==old.target(){u64::MAX}else{0}});
  assert_eq!(first.len(),COUNT);assert_eq!(first.iter().map(|v|v.0).collect::<Vec<_>>(),all.iter().map(|b|b.target()).collect::<Vec<_>>());
  for _ in 0..3{let mut seen=Vec::new();stores.poll_reply(|owner,word|{seen.push((owner,word));u64::MAX});assert_eq!(seen,vec![first[0]]);
   packet(&mut stores,old,Request::Begin{sequence:8,geometry:g()});assert_eq!(stores.sequence(old.target(),old.surface()),Some(7));assert_eq!(value(&stores,old),Some(color(old)));
  }
  for b in all.iter().skip(1){assert!(packet(&mut stores,*b,Request::Clear{sequence:8}).is_some());}
- assert_eq!(stores.release_after_publication(),COUNT-1);
+ assert_eq!(commit_candidates(&mut stores),COUNT-1);
  let mut next=Vec::new();stores.poll_reply(|owner,word|{next.push((owner,receipt(owner,word).sequence));if owner==old.target(){u64::MAX}else{0}});
  assert_eq!(next.len(),COUNT);assert_eq!(next[0],(old.target(),7));for item in next.iter().skip(1){assert_eq!(item.1,8);}
  stores.poll_reply(|owner,word|{assert_eq!((owner,word),first[0]);0});
 }
 #[test]fn wrong_stamped_tasks_and_crossed_subjects_cannot_poison_or_publish_a_stage(){
- let mut stores=configured();let all=bindings();for b in &all{publish(&mut stores,*b,1,g(),&[color(*b),color(*b)+1]);}stores.release_after_publication();stores.poll_reply(|_,_|0);
+ let mut stores=configured();let all=bindings();for b in &all{publish(&mut stores,*b,1,g(),&[color(*b),color(*b)+1]);}commit_candidates(&mut stores);stores.poll_reply(|_,_|0);
  for b in &all{packet(&mut stores,*b,Request::Begin{sequence:2,geometry:g()});chunks(&mut stores,*b,2,&[color(*b)+2,color(*b)+3]);
   let malicious=[Request::Begin{sequence:2,geometry:Geometry{width:1,..g()}},Request::Chunk{sequence:2,offset:0,count:2,pixels:[0,0]},Request::Commit{sequence:2,hash:0},Request::Clear{sequence:99}];
   for bad_task in[0,b.target(),b.task()+1,u32::MAX]{for request in malicious{assert_eq!(stores.receive(b.target(),bad_task,b.surface(),request),None);}}
   for request in malicious{assert_eq!(stores.receive(13,b.task(),b.surface(),request),None);assert_eq!(stores.receive(b.target(),b.task(),b.surface()|(1<<32),request),None);}
   assert_eq!(value(&stores,*b),Some(color(*b)));assert_eq!(stores.sequence(b.target(),b.surface()),Some(2));
  }
- for b in all{assert!(packet(&mut stores,b,Request::Commit{sequence:2,hash:hash(&[color(b)+2,color(b)+3])}).is_some());assert_eq!(value(&stores,b),Some(color(b)+2));}
+ for b in all{assert!(packet(&mut stores,b,Request::Commit{sequence:2,hash:hash(&[color(b)+2,color(b)+3])}).is_some());assert_eq!(value(&stores,b),Some(color(b)));commit_one(&mut stores,b);assert_eq!(value(&stores,b),Some(color(b)+2));}
 }
 #[test]fn retirement_erases_only_exact_old_incarnation_and_cannot_rebind_or_revive(){
  let mut stores=configured();let all=bindings();for b in &all{publish(&mut stores,*b,5,g(),&[color(*b),color(*b)+1]);}
- let old=all[0];stores.retire(old.target(),old.target());assert_eq!(value(&stores,old),Some(color(old)));
+ let old=all[0];commit_one(&mut stores,old);stores.retire(old.target(),old.target());assert_eq!(value(&stores,old),Some(color(old)));
  stores.retire(old.target(),old.task());assert_eq!(stores.scrubbed(old.target(),old.surface()),Some(true));assert_eq!(value(&stores,old),None);
  assert_eq!(stores.initialized_count(),COUNT);assert_eq!(stores.binding_for(old.target(),old.surface()),Some(old));
  assert!(!stores.initialize_once(old));let replacement=Binding::from_catalog(old.slot(),app_lifecycle::CatalogInfo{target_pd:old.target(),task_id:old.task()+1,surface_id:old.surface(),coordinator_pd:3}).unwrap();assert!(!stores.initialize_once(replacement));
  stores.reset_surface(old.target(),old.surface());for request in requests(u32::MAX){assert_eq!(packet(&mut stores,old,request),None);}
- assert_eq!(stores.release_after_publication(),COUNT-1);
+ assert_eq!(commit_candidates(&mut stores),COUNT-1);
  let mut seen=Vec::new();stores.poll_reply(|owner,word|{assert_ne!(owner,old.target());assert_eq!(receipt(owner,word).sequence,5);seen.push(owner);0});assert_eq!(seen.len(),COUNT-1);
- for b in all.into_iter().skip(1){assert_eq!(value(&stores,b),Some(color(b)));assert_eq!(stores.scrubbed(b.target(),b.surface()),Some(false));publish(&mut stores,b,6,g(),&[3,4]);assert_eq!(value(&stores,b),Some(3));}
+ for b in all.into_iter().skip(1){assert_eq!(value(&stores,b),Some(color(b)));assert_eq!(stores.scrubbed(b.target(),b.surface()),Some(false));publish(&mut stores,b,6,g(),&[3,4]);commit_one(&mut stores,b);assert_eq!(value(&stores,b),Some(3));}
  assert_eq!(stores.scrubbed(old.target(),old.surface()),Some(true));assert_eq!(stores.sequence(old.target(),old.surface()),Some(5));
 }
 #[test]fn reset_erases_pixels_but_preserves_only_that_stores_fence_and_historical_receipt(){
  let mut stores=configured();let all=bindings();for b in &all{publish(&mut stores,*b,7,g(),&[color(*b),color(*b)+1]);}
- let old=all[0];stores.reset_surface(old.target(),old.surface());
+ for b in &all[1..]{commit_one(&mut stores,*b);}let old=all[0];stores.reset_surface(old.target(),old.surface());
  assert_eq!(stores.sequence(old.target(),old.surface()),Some(7));assert_eq!(value(&stores,old),None);assert_eq!(stores.pixels_scrubbed(old.target(),old.surface()),Some(true));assert_eq!(stores.scrubbed(old.target(),old.surface()),Some(false));
  for b in all.iter().skip(1){assert_eq!(value(&stores,*b),Some(color(*b)));}
  packet(&mut stores,old,Request::Begin{sequence:8,geometry:g()});assert_eq!(stores.sequence(old.target(),old.surface()),Some(7));
- assert!(stores.needs_publication());stores.poll_reply(|_,_|panic!("reset cannot release a historical receipt"));assert_eq!(stores.release_after_publication(),COUNT);
+ assert!(stores.needs_publication());stores.poll_reply(|owner,_|{assert_ne!(owner,old.target());u64::MAX});assert_eq!(commit_candidates(&mut stores),1);
  let mut historical=None;stores.poll_reply(|owner,word|{if owner==old.target(){assert_eq!(receipt(owner,word).sequence,7);historical=Some((owner,word));u64::MAX}else{0}});
  stores.poll_reply(|owner,word|{assert_eq!(Some((owner,word)),historical);0});assert_eq!(stores.scrubbed(old.target(),old.surface()),Some(true));
  assert_eq!(packet(&mut stores,old,Request::Commit{sequence:7,hash:hash(&[color(old),color(old)+1])}),None);assert_eq!(value(&stores,old),None);
  stores.poll_reply(|owner,word|{assert_eq!(Some((owner,word)),historical);0});
- publish(&mut stores,old,8,g(),&[3,4]);assert_eq!(value(&stores,old),Some(3));
+ publish(&mut stores,old,8,g(),&[3,4]);commit_one(&mut stores,old);assert_eq!(value(&stores,old),Some(3));
 }
 #[test]fn local_sampling_and_actual_viewport_clipping_never_cross_store_or_geometry(){
  use bitmap_transaction::Viewport;
  let mut stores=configured();let geometry=Geometry{x:0,y:0,width:8,height:8,scale:4};
- for b in bindings(){let pixels:Vec<_>=(0..geometry.len()).map(|i|color(b)+i as u32).collect();publish(&mut stores,b,1,geometry,&pixels);
+ for b in bindings(){let pixels:Vec<_>=(0..geometry.len()).map(|i|color(b)+i as u32).collect();publish(&mut stores,b,1,geometry,&pixels);commit_one(&mut stores,b);
   for view in[Viewport{x:-7,y:5,width:36,height:40,inset:4,top:12},Viewport{x:25,y:25,width:18,height:20,inset:4,top:12}]{
    let footprint=view.screen(Some(geometry),60,70);
    for y in 0..70{for x in 0..60{let sample=view.local(x,y).and_then(|(lx,ly)|stores.sample(b.target(),b.surface(),lx,ly));
@@ -195,8 +205,8 @@ use bitmap_transaction::{Published,Stage};
  assert!(stores.snapshot_into(&mut image));assert_eq!(image.sample(b.target(),b.surface(),10,40),None);assert!(image.pixels_scrubbed());
  assert_eq!(image.binding_for(b.target(),b.surface()),Some(b));stores.poll_reply(|_,_|panic!("snapshot manufactured pending reply"));
  packet(&mut stores,b,Request::Commit{sequence:1,hash:hash(&[11,12])}).unwrap();
- assert!(stores.snapshot_into(&mut image));assert_eq!(image.sample(b.target(),b.surface(),10,40),Some(11));
- assert!(stores.needs_publication());stores.poll_reply(|_,_|panic!("snapshot cannot release completion"));assert_eq!(stores.release_after_publication(),1);
+ assert!(stores.snapshot_into(&mut image));assert_eq!(image.sample(b.target(),b.surface(),10,40),None);
+ assert!(stores.needs_publication());stores.poll_reply(|_,_|panic!("snapshot cannot release completion"));assert_eq!(commit_candidates(&mut stores),1);assert!(stores.snapshot_into(&mut image));assert_eq!(image.sample(b.target(),b.surface(),10,40),Some(11));
  let mut replies=Vec::new();stores.poll_reply(|o,v|{replies.push((o,v));2});stores.poll_reply(|o,v|{assert_eq!(replies[0],(o,v));0});
  packet(&mut stores,b,Request::Begin{sequence:2,geometry:g()});chunks(&mut stores,b,2,&[21,22]);
  let mut pending=PublishedStores::<COUNT>::EMPTY;assert!(stores.snapshot_into(&mut pending));assert_eq!(pending.sample(b.target(),b.surface(),10,40),Some(11));
@@ -206,18 +216,18 @@ use bitmap_transaction::{Published,Stage};
  assert_eq!(image.sample(b.target(),b.surface(),10,40),Some(11));
 }
 #[test]fn snapshot_is_owned_across_later_commit_clear_and_retirement(){
- let mut stores=configured();let b=bindings()[0];publish(&mut stores,b,1,g(),&[11,12]);stores.release_after_publication();stores.poll_reply(|_,_|0);
+ let mut stores=configured();let b=bindings()[0];publish(&mut stores,b,1,g(),&[11,12]);commit_candidates(&mut stores);stores.poll_reply(|_,_|0);
  let mut old=PublishedStores::<COUNT>::EMPTY;assert!(stores.snapshot_into(&mut old));
- publish(&mut stores,b,2,g(),&[21,22]);stores.release_after_publication();stores.poll_reply(|_,_|0);assert_eq!(old.sample(b.target(),b.surface(),10,40),Some(11));
+ publish(&mut stores,b,2,g(),&[21,22]);commit_candidates(&mut stores);stores.poll_reply(|_,_|0);assert_eq!(old.sample(b.target(),b.surface(),10,40),Some(11));
  let mut current=PublishedStores::<COUNT>::EMPTY;assert!(stores.snapshot_into(&mut current));assert_eq!(current.sample(b.target(),b.surface(),10,40),Some(21));
- packet(&mut stores,b,Request::Clear{sequence:3}).unwrap();assert!(stores.snapshot_into(&mut current));assert_eq!(current.sample(b.target(),b.surface(),10,40),None);assert!(current.pixels_scrubbed());assert_eq!(current.binding_for(b.target(),b.surface()),Some(b));
+ packet(&mut stores,b,Request::Clear{sequence:3}).unwrap();commit_one(&mut stores,b);assert!(stores.snapshot_into(&mut current));assert_eq!(current.sample(b.target(),b.surface(),10,40),None);assert!(current.pixels_scrubbed());assert_eq!(current.binding_for(b.target(),b.surface()),Some(b));
  stores.retire(b.target(),b.task());assert!(stores.snapshot_into(&mut current));assert!(current.matches_surface(b.target(),b.surface()));assert_eq!(current.sample(b.target(),b.surface(),10,40),None);
  assert_eq!(old.sample(b.target(),b.surface(),10,40),Some(11));old.scrub();assert!(old.pixels_scrubbed());assert!(!old.matches_surface(b.target(),b.surface()));
 }
 #[test]fn captured_clients_preserve_independent_binding_task_geometry_and_clipping(){
  println!("[snapshot.size] published={} stores={}",core::mem::size_of::<Published>(),core::mem::size_of::<PublishedStores<COUNT>>());
  let mut stores=configured();let all=bindings();assert_eq!(all.iter().map(|b|(b.target(),b.task(),b.surface())).collect::<Vec<_>>(),vec![(15,150,300),(30,300,343),(31,310,344)]);
- for b in &all{publish(&mut stores,*b,1,g(),&[color(*b),color(*b)+1]);}
+ for b in &all{publish(&mut stores,*b,1,g(),&[color(*b),color(*b)+1]);}assert_eq!(commit_candidates(&mut stores),COUNT);
  let mut image=PublishedStores::<COUNT>::EMPTY;assert!(stores.snapshot_into(&mut image));
  for b in &all{assert_eq!(image.binding_for(b.target(),b.surface()),Some(*b));assert!(!image.binding_for(b.target(),b.surface()).unwrap().admits(b.target(),b.target(),b.surface()));
   for y in [i64::MIN,0,39,40,41,42,i64::MAX]{for x in [i64::MIN,0,9,10,11,12,13,14,i64::MAX]{assert_eq!(image.sample(b.target(),b.surface(),x,y),stores.sample(b.target(),b.surface(),x,y));}}
@@ -227,14 +237,14 @@ use bitmap_transaction::{Published,Stage};
  assert_eq!(newer.sample(all[0].target(),all[0].surface(),10,40),None);for b in &all[1..]{assert_eq!(newer.sample(b.target(),b.surface(),10,40),Some(color(*b)));}
 }
 #[test]fn startup_partial_and_unbound_snapshots_clear_old_destination_slots(){
- let all=bindings();let mut stores=configured();for b in &all{publish(&mut stores,*b,1,g(),&[1,2]);}
+ let all=bindings();let mut stores=configured();for b in &all{publish(&mut stores,*b,1,g(),&[1,2]);}commit_candidates(&mut stores);
  let mut image=PublishedStores::<COUNT>::EMPTY;assert!(stores.snapshot_into(&mut image));
- let mut partial=Set::UNBOUND;assert!(partial.initialize_once(all[1]));publish(&mut partial,all[1],1,g(),&[31,32]);
+ let mut partial=Set::UNBOUND;assert!(partial.initialize_once(all[1]));publish(&mut partial,all[1],1,g(),&[31,32]);commit_candidates(&mut partial);
  assert!(partial.snapshot_into(&mut image));assert_eq!(image.binding_for(all[0].target(),all[0].surface()),None);assert_eq!(image.sample(all[1].target(),all[1].surface(),10,40),Some(31));assert_eq!(image.binding_for(all[2].target(),all[2].surface()),None);
  assert!(Set::UNBOUND.snapshot_into(&mut image));assert!(image.pixels_scrubbed());for b in all{assert!(!image.matches_surface(b.target(),b.surface()));}
 }
 #[test]fn malformed_installed_task_alias_fails_whole_snapshot_and_scrubs_prior_pixels(){
- let all=bindings();let mut valid=configured();publish(&mut valid,all[0],1,g(),&[7,8]);let mut image=PublishedStores::<COUNT>::EMPTY;assert!(valid.snapshot_into(&mut image));
+ let all=bindings();let mut valid=configured();publish(&mut valid,all[0],1,g(),&[7,8]);commit_candidates(&mut valid);let mut image=PublishedStores::<COUNT>::EMPTY;assert!(valid.snapshot_into(&mut image));
  let mut malformed=Set::UNBOUND;for b in &all{let bad=Binding::from_catalog(b.slot(),app_lifecycle::CatalogInfo{target_pd:b.target(),task_id:150,surface_id:b.surface(),coordinator_pd:3}).unwrap();assert!(malformed.initialize_once(bad));}
  assert!(!malformed.snapshot_into(&mut image));assert!(image.pixels_scrubbed());for b in all{assert_eq!(image.binding_for(b.target(),b.surface()),None);}
  let mut wrong=PublishedStores::<2>::EMPTY;assert!(!Stores::<2>::UNBOUND.snapshot_into(&mut wrong));assert!(wrong.pixels_scrubbed());
@@ -242,7 +252,7 @@ use bitmap_transaction::{Published,Stage};
 #[test]fn direct_stage_unbound_retired_and_reset_snapshots_leave_no_copied_image(){
  let b=bindings()[0];let mut stage=Stage::UNBOUND;assert!(stage.initialize_once(b));
  for request in [Request::Begin{sequence:1,geometry:g()},Request::Chunk{sequence:1,offset:0,count:2,pixels:[99,100]},Request::Commit{sequence:1,hash:hash(&[99,100])}]{stage.receive(b.target(),b.task(),b.surface(),request);}
- let mut image=Published::EMPTY;stage.snapshot_into(&mut image);assert_eq!(image.geometry(),Some(g()));assert_eq!(image.binding(),Some(b));assert_eq!(image.sample(b.target(),b.surface(),10,40),Some(99));
+ stage.commit_matching(stage.pending_context().unwrap()).unwrap();let mut image=Published::EMPTY;stage.snapshot_into(&mut image);assert_eq!(image.geometry(),Some(g()));assert_eq!(image.binding(),Some(b));assert_eq!(image.sample(b.target(),b.surface(),10,40),Some(99));
  Stage::UNBOUND.snapshot_into(&mut image);assert!(image.pixels_scrubbed());assert_eq!(image.binding(),None);assert_eq!(image.geometry(),None);
  stage.snapshot_into(&mut image);stage.retire(b.target(),b.task()+1);stage.snapshot_into(&mut image);assert_eq!(image.sample(b.target(),b.surface(),10,40),Some(99));
  stage.reset_surface(b.target(),b.surface());stage.snapshot_into(&mut image);assert!(image.pixels_scrubbed());assert_eq!(image.geometry(),None);assert_eq!(image.binding(),Some(b));
@@ -250,8 +260,53 @@ use bitmap_transaction::{Published,Stage};
  image.scrub();assert!(image.pixels_scrubbed());assert_eq!(image.binding(),None);assert_eq!(image.geometry(),None);
 }
 #[test]fn maximum_committed_snapshot_copies_all_pixels_without_staging_or_pointer_aliases(){
- let mut stores=configured();let b=bindings()[2];let g=Geometry{x:65535,y:65535,width:48,height:48,scale:4};let pixels:Vec<_>=(0..2304).map(|i|0xff000000|i as u32).collect();publish(&mut stores,b,1,g,&pixels);
+ let mut stores=configured();let b=bindings()[2];let g=Geometry{x:65535,y:65535,width:48,height:48,scale:4};let pixels:Vec<_>=(0..2304).map(|i|0xff000000|i as u32).collect();publish(&mut stores,b,1,g,&pixels);commit_one(&mut stores,b);
  let mut image=PublishedStores::<COUNT>::EMPTY;assert!(stores.snapshot_into(&mut image));
  for y in 0..48{for x in 0..48{assert_eq!(image.sample(b.target(),b.surface(),65535+x*4,65535+y*4),Some(pixels[(y*48+x)as usize]));}}
  stores.reset_surface(b.target(),b.surface());assert_eq!(image.sample(b.target(),b.surface(),65535+47*4,65535+47*4),Some(pixels[2303]));image.scrub();assert!(image.pixels_scrubbed());
+}
+
+#[test]fn projected_candidates_are_owned_per_owner_and_canonical_snapshots_stay_old(){
+ let mut stores=configured();let all=bindings();
+ for b in &all{publish(&mut stores,*b,1,g(),&[color(*b),color(*b)+1]);}commit_candidates(&mut stores);stores.poll_reply(|_,_|0);
+ for b in &all{publish(&mut stores,*b,2,g(),&[color(*b)+10,color(*b)+11]);}
+ let mut canonical=PublishedStores::<COUNT>::EMPTY;assert!(stores.snapshot_into(&mut canonical));assert!(canonical.contexts().iter().all(Option::is_none));
+ let mut candidate=PublishedStores::<COUNT>::EMPTY;assert!(stores.project_into(&mut candidate));let contexts=candidate.contexts();assert_eq!(contexts.iter().flatten().count(),COUNT);
+ for(i,b)in all.iter().enumerate(){assert_eq!(canonical.sample(b.target(),b.surface(),10,40),Some(color(*b)));assert_eq!(value(&stores,*b),Some(color(*b)));assert_eq!(candidate.sample(b.target(),b.surface(),10,40),Some(color(*b)+10));let context=contexts[i].unwrap();assert_eq!((context.binding(),context.sequence(),context.geometry()),(*b,2,Some(g())));}
+ stores.poll_reply(|_,_|panic!("projection is not publication"));
+ assert!(stores.commit_matching(contexts[0].unwrap()).is_some());assert!(stores.commit_matching(contexts[0].unwrap()).is_none());
+ for(i,b)in all.iter().enumerate(){assert_eq!(value(&stores,*b),Some(color(*b)+if i==0{10}else{0}));}
+ stores.retire(all[0].target(),all[0].task());for b in &all[1..]{stores.reset_surface(b.target(),b.surface());}
+ for b in &all{assert_eq!(candidate.sample(b.target(),b.surface(),10,40),Some(color(*b)+10));}
+ assert_eq!(candidate.contexts(),contexts);assert!(stores.snapshot_into(&mut canonical));assert!(canonical.contexts().iter().all(Option::is_none));assert!(canonical.pixels_scrubbed());
+ candidate.scrub();assert!(candidate.pixels_scrubbed());assert!(candidate.contexts().iter().all(Option::is_none));
+}
+#[test]fn exact_context_rejects_foreign_task_payload_and_sequence_before_canonical_effects(){
+ let b=bindings()[0];let mut stores=configured();publish(&mut stores,b,7,g(),&[11,12]);
+ let mut image=PublishedStores::<COUNT>::EMPTY;assert!(stores.project_into(&mut image));let exact=image.contexts().into_iter().flatten().next().unwrap();
+ for(which,sequence,pixels)in[(0,7,[11,12]),(1,8,[11,12]),(2,7,[21,22])]{
+  let other=if which==0{Binding::from_catalog(b.slot(),app_lifecycle::CatalogInfo{target_pd:b.target(),task_id:b.task()+1,surface_id:b.surface(),coordinator_pd:3}).unwrap()}else{b};
+  let mut foreign=Set::UNBOUND;assert!(foreign.initialize_once(other));publish(&mut foreign,other,sequence,g(),&pixels);let mut projection=PublishedStores::<COUNT>::EMPTY;assert!(foreign.project_into(&mut projection));let context=projection.contexts().into_iter().flatten().next().unwrap();
+  assert_ne!(context,exact);assert!(stores.commit_matching(context).is_none());assert_eq!(value(&stores,b),None);stores.poll_reply(|_,_|panic!("foreign context released completion"));
+ }
+ assert!(stores.commit_matching(exact).is_some());assert_eq!(value(&stores,b),Some(11));assert!(!stores.needs_publication());
+ for status in[1,u64::MAX,0]{let mut attempts=0;stores.poll_reply(|owner,word|{assert_eq!((owner,receipt(owner,word).sequence),(b.target(),7));attempts+=1;status});assert_eq!(attempts,1);assert!(!stores.needs_publication());}
+ stores.poll_reply(|_,_|panic!("successful completion repeated"));
+}
+#[test]fn reset_and_retirement_invalidate_captured_pixels_even_for_clear_contexts(){
+ for clear in[false,true]{
+  let mut stores=configured();let b=bindings()[0];publish(&mut stores,b,1,g(),&[11,12]);commit_candidates(&mut stores);stores.poll_reply(|_,_|0);
+  if clear{assert!(packet(&mut stores,b,Request::Clear{sequence:2}).is_some());}else{publish(&mut stores,b,2,g(),&[21,22]);}
+  assert_eq!(value(&stores,b),Some(11));let mut old=PublishedStores::<COUNT>::EMPTY;assert!(stores.project_into(&mut old));let stale=old.contexts().into_iter().flatten().next().unwrap();assert_eq!(stale.geometry(),if clear{None}else{Some(g())});
+  stores.reset_surface(b.target(),b.surface());assert!(stores.commit_matching(stale).is_none());assert_eq!(value(&stores,b),None);stores.poll_reply(|_,_|panic!("reset cannot acknowledge uncaptured blank"));
+  let mut blank=PublishedStores::<COUNT>::EMPTY;assert!(stores.project_into(&mut blank));let current=blank.contexts().into_iter().flatten().next().unwrap();assert_ne!(current,stale);assert_eq!(current.geometry(),None);assert!(blank.pixels_scrubbed());
+  assert!(stores.commit_matching(current).is_some());stores.poll_reply(|owner,word|{assert_eq!((owner,receipt(owner,word).sequence),(b.target(),2));0});
+  publish(&mut stores,b,3,g(),&[31,32]);assert!(stores.project_into(&mut blank));let terminal=blank.contexts().into_iter().flatten().next().unwrap();stores.retire(b.target(),b.task());assert!(stores.commit_matching(terminal).is_none());stores.poll_reply(|_,_|panic!("terminal receipt survived"));assert!(stores.project_into(&mut blank));assert!(blank.contexts().iter().all(Option::is_none));assert!(blank.pixels_scrubbed());
+ }
+}
+#[test]fn malformed_association_projection_scrubs_contexts_and_candidate_pixels(){
+ let all=bindings();let mut valid=configured();publish(&mut valid,all[0],1,g(),&[7,8]);let mut image=PublishedStores::<COUNT>::EMPTY;assert!(valid.project_into(&mut image));assert!(image.contexts()[0].is_some());assert!(!image.pixels_scrubbed());
+ let mut malformed=Set::UNBOUND;for b in &all{let alias=Binding::from_catalog(b.slot(),app_lifecycle::CatalogInfo{target_pd:b.target(),task_id:150,surface_id:b.surface(),coordinator_pd:3}).unwrap();assert!(malformed.initialize_once(alias));}
+ assert!(!malformed.project_into(&mut image));assert!(image.pixels_scrubbed());assert!(image.contexts().iter().all(Option::is_none));for b in &all{assert_eq!(image.binding_for(b.target(),b.surface()),None);}
+ let mut wrong=PublishedStores::<2>::EMPTY;assert!(!Stores::<2>::UNBOUND.project_into(&mut wrong));assert!(wrong.pixels_scrubbed());assert!(wrong.contexts().iter().all(Option::is_none));
 }

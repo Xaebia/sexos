@@ -50,13 +50,22 @@ fn publish(stores:&mut Set,b:Binding,sequence:u32,pixel:u32){
  assert!(stores.receive(b.target(),b.task(),b.surface(),Request::Chunk{sequence,offset:0,count:1,pixels:[pixel,0]}).is_none());
  assert!(stores.receive(b.target(),b.task(),b.surface(),Request::Commit{sequence,hash:bitmap_batch::hash(&[pixel])}).is_some());
 }
+// Explicit setup-only canonical publication through the actual exact-context
+// API. Main/Full/Scene fences are tested below, not claimed by this helper.
+fn projected_bitmap_context(stores:&Set,b:Binding)->bitmap_transaction::Context{
+ let mut projected=bitmap_stores::PublishedStores::EMPTY;assert!(stores.project_into(&mut projected));
+ projected.contexts().iter().copied().flatten().find(|c|c.binding()==b).unwrap()
+}
+fn setup_commit_bitmap(stores:&mut Set,b:Binding){
+ let context=projected_bitmap_context(stores,b);assert!(stores.commit_matching(context).is_some());stores.poll_reply(|_,_|0);
+}
 fn capture(scene:&mut SceneSnapshot,surfaces:&[Surface;MAX_SURFACES],groups:&FrameGroups,stores:&Set)->bool{
  scene.capture(surfaces,groups,stores,&[text_transaction::Stage::EMPTY;MAX_SURFACES],&silkbar_model::DEFAULT_SILK_BAR,DEFAULT_RENDER_TOKENS,153,19,1024,768)
 }
 fn assert_scrubbed(scene:&SceneSnapshot){
  assert!(!scene.is_valid());assert_eq!((scene.focus,scene.frame,scene.width,scene.height),(0,0,0,0));assert!(scene.blur_rows.iter().all(|row|*row==0));
  assert!(scene.text_projections.iter().all(Option::is_none));
- assert!(scene.bitmaps.pixels_scrubbed());
+ assert!(scene.bitmaps.pixels_scrubbed());assert!(scene.bitmaps.contexts().iter().all(Option::is_none));
  for s in &scene.surfaces{
   assert!(!s.active);assert_eq!((s.owner_pd,s.surface_id,s.text_len,s.selection_start,s.selection_end,s.cell_count,s.line_count),(0,0,0,0,0,0,0));
   assert_eq!((s.x,s.y,s.w,s.h,s.fill_count),(0,0,0,0,0));
@@ -102,7 +111,7 @@ fn assert_scrubbed(scene:&SceneSnapshot){
 #[test]fn pending_bitmap_protocol_is_excluded_and_committed_pixels_are_owned(){
  let mut stores=Set::UNBOUND;let b=bind(15,150);assert!(stores.initialize_once(b));publish(&mut stores,b,1,0xff123456);
  // Settle the prior transfer before deliberately staging the next one.
- assert_eq!(stores.release_after_publication(),1);stores.poll_reply(|_,_|0);
+ setup_commit_bitmap(&mut stores,b);
  let mut scene=SceneSnapshot::EMPTY;assert!(capture(&mut scene,&[SURFACE_EMPTY;MAX_SURFACES],&FrameGroups::new(),&stores));
  assert_eq!(scene.bitmaps.sample(15,300,10,40),Some(0xff123456));
  stores.receive(15,150,300,Request::Begin{sequence:2,geometry:Geometry{x:10,y:40,width:1,height:1,scale:2}});
@@ -114,6 +123,7 @@ fn assert_scrubbed(scene:&SceneSnapshot){
 #[test]fn failed_bitmap_capture_scrubs_the_entire_old_scene(){
  let mut source=[SURFACE_EMPTY;MAX_SURFACES];source[15].text_buf.fill(0x73);source[15].active=true;source[15].selection_end=512;
  let mut good=Set::UNBOUND;let b=bind(15,150);assert!(good.initialize_once(b));publish(&mut good,b,1,0xff123456);
+ setup_commit_bitmap(&mut good,b);
  let mut scene=SceneSnapshot::EMPTY;assert!(capture(&mut scene,&source,&FrameGroups::new(),&good));
  let mut malformed=Set::UNBOUND;assert!(malformed.initialize_once(bind(15,150)));assert!(malformed.initialize_once(bind(30,150)));
  assert!(!capture(&mut scene,&source,&FrameGroups::new(),&malformed));assert_scrubbed(&scene);assert_eq!(scene.bitmaps.binding_for(15,300),None);
@@ -164,11 +174,11 @@ fn scrub_cursor_under(){boundary::cursor();}
 // then construct the descriptive receipt. No device write/native success is
 // claimed; the actual prepared-output pipeline has its own registered tests.
 fn rendered_receipt(plan:Plan,present_bits:u64,bar:&SilkBar)->Option<PublishedFrame>{
- let fail=boundary::rendering();let text_projections={
+ let fail=boundary::rendering();let(text_projections,bitmap_contexts)={
   let lease=SceneLease::capture(1024,768,bar)?;assert!(lease.view().is_valid());if fail{return None;}
-  lease.view().text_projections
+  (lease.view().text_projections,lease.view().bitmaps.contexts())
  };
- scene_scrubbed();Some(PublishedFrame{plan,present_bits,canon_ss:0,text_projections})
+ scene_scrubbed();Some(PublishedFrame{plan,present_bits,canon_ss:0,text_projections,bitmap_contexts})
 }
 
 fn reset_host_inputs(){
@@ -400,4 +410,60 @@ fn text_surface(owner:u32,sid:u64)->Surface{
  let mut replies=Vec::new();typed_poll(|owner,word|{replies.push((owner,word));0});assert_eq!(replies,[(9,text_batch::Applied{surface:156,sequence:51}.encode().unwrap())]);
  assert!(typed_completion_needs_publication());no_applied();
  let full=rendered_receipt(Plan::full(),0,&bar).unwrap();finish_display_transactions(&mut lifecycle,Some(&full));let mut bitmap_replies=Vec::new();typed_poll(|owner,word|{bitmap_replies.push((owner,word));0});assert_eq!(bitmap_replies,[(15,bitmap_batch::Applied{surface:300,sequence:61}.encode().unwrap())]);assert!(!typed_completion_needs_publication());
+}
+
+
+fn setup_live_bitmap()->Binding{unsafe{
+ let b=bind(15,150);assert!(BITMAP_STORES.initialize_once(b));
+ SURFACES[1]=Surface{owner_pd:15,surface_id:300,active:true,x:20,y:100,w:200,h:150,..SURFACE_EMPTY};
+ publish(&mut BITMAP_STORES,b,1,0xff123456);setup_commit_bitmap(&mut BITMAP_STORES,b);b
+}}
+#[test]fn actual_bitmap_candidate_keeps_old_canonical_through_failed_output_and_held_scene_then_commits_full(){
+ let _single=HOST_LEASE_LOCK.lock().unwrap();reset_host_inputs();let bar=silkbar_model::DEFAULT_SILK_BAR;let mut lifecycle=surface_lifecycle::Lifecycle::new();let b=setup_live_bitmap();
+ unsafe{publish(&mut BITMAP_STORES,b,2,0xffabcdef);assert_eq!(BITMAP_STORES.sample(15,300,10,40),Some(0xff123456));}no_applied();
+ let lease=SceneLease::capture(1024,768,&bar).unwrap();assert_eq!(lease.view().bitmaps.sample(15,300,10,40),Some(0xffabcdef));
+ let context=lease.view().bitmaps.contexts()[0].unwrap();assert_eq!((context.binding(),context.sequence()),(b,2));drop(lease);scene_scrubbed();
+ boundary::fail_render(true);let failed=rendered_receipt(Plan::full(),0,&bar);assert!(failed.is_none());finish_display_transactions(&mut lifecycle,failed.as_ref());no_applied();
+ unsafe{assert_eq!(BITMAP_STORES.sample(15,300,10,40),Some(0xff123456));assert!(BITMAP_STORES.needs_publication());}
+ boundary::fail_render(false);let full=rendered_receipt(Plan::full(),0,&bar).unwrap();let lease=SceneLease::capture(1024,768,&bar).unwrap();
+ finish_display_transactions(&mut lifecycle,Some(&full));no_applied();unsafe{assert_eq!(BITMAP_STORES.sample(15,300,10,40),Some(0xff123456));}drop(lease);scene_scrubbed();
+ finish_display_transactions(&mut lifecycle,Some(&full));unsafe{assert_eq!(BITMAP_STORES.sample(15,300,10,40),Some(0xffabcdef));assert!(!BITMAP_STORES.needs_publication());}
+ let renders=boundary::get().renders;let expected=(15,bitmap_batch::Applied{surface:300,sequence:2}.encode().unwrap());
+ for status in[1,u64::MAX,0]{let mut got=Vec::new();typed_poll(|p,w|{got.push((p,w));status});assert_eq!(got,[expected]);finish_display_transactions(&mut lifecycle,None);assert_eq!(boundary::get().renders,renders);}no_applied();
+}
+#[test]fn actual_bitmap_full_commit_requires_matching_captured_context_and_current_payload_surface(){
+ let _single=HOST_LEASE_LOCK.lock().unwrap();
+ for case in 0..9{
+  reset_host_inputs();let bar=silkbar_model::DEFAULT_SILK_BAR;let mut lifecycle=surface_lifecycle::Lifecycle::new();let b=setup_live_bitmap();unsafe{publish(&mut BITMAP_STORES,b,2,0xffabcdef);}
+  let plan=match case{4=>Plan{content:Content::Settle,strip:false},5=>Plan{content:Content::Damage(damage::Rect{x:0,y:51,right:1024,bottom:768}),strip:false},6=>Plan{content:Content::Area,strip:true},_=>Plan::full()};
+  let mut receipt=rendered_receipt(plan,0,&bar).unwrap();
+  if case==0{receipt.bitmap_contexts.fill(None);}else if case<4||case==8{
+   let foreign=if case==1{bind(15,151)}else if case==2{b}else{bind(30,300)};
+   let mut other=Set::UNBOUND;assert!(other.initialize_once(foreign));publish(&mut other,foreign,if case==2{3}else{2},if case==8{0xff000001}else{0xffabcdef});
+   receipt.bitmap_contexts[0]=Some(projected_bitmap_context(&other,foreign));
+  }else if case==7{unsafe{SURFACES[1].owner_pd=30;}}
+  finish_display_transactions(&mut lifecycle,Some(&receipt));no_applied();unsafe{assert_eq!(BITMAP_STORES.sample(15,300,10,40),Some(0xff123456));assert!(BITMAP_STORES.needs_publication());SURFACES[1].owner_pd=15;}
+  let exact=rendered_receipt(Plan::full(),0,&bar).unwrap();finish_display_transactions(&mut lifecycle,Some(&exact));unsafe{assert_eq!(BITMAP_STORES.sample(15,300,10,40),Some(0xffabcdef));}
+  let mut got=Vec::new();typed_poll(|p,w|{got.push((p,w));0});assert_eq!(got,[(15,bitmap_batch::Applied{surface:300,sequence:2}.encode().unwrap())]);
+ }
+}
+#[test]fn actual_bitmap_clear_waits_for_full_and_reset_historical_context_cannot_resurrect_pixels(){
+ let _single=HOST_LEASE_LOCK.lock().unwrap();reset_host_inputs();let bar=silkbar_model::DEFAULT_SILK_BAR;let mut lifecycle=surface_lifecycle::Lifecycle::new();let b=setup_live_bitmap();
+ typed_bitmap_clear(2);unsafe{assert_eq!(BITMAP_STORES.sample(15,300,10,40),Some(0xff123456));}
+ let lease=SceneLease::capture(1024,768,&bar).unwrap();assert_eq!(lease.view().bitmaps.sample(15,300,10,40),None);assert_eq!(lease.view().bitmaps.contexts()[0].unwrap().geometry(),None);drop(lease);
+ let partial=rendered_receipt(Plan{content:Content::Area,strip:false},0,&bar).unwrap();finish_display_transactions(&mut lifecycle,Some(&partial));no_applied();unsafe{assert_eq!(BITMAP_STORES.sample(15,300,10,40),Some(0xff123456));}
+ let full=rendered_receipt(Plan::full(),0,&bar).unwrap();finish_display_transactions(&mut lifecycle,Some(&full));unsafe{assert_eq!(BITMAP_STORES.sample(15,300,10,40),None);}typed_poll(|p,w|{assert_eq!((p,w),(15,bitmap_batch::Applied{surface:300,sequence:2}.encode().unwrap()));0});
+ unsafe{publish(&mut BITMAP_STORES,b,3,0xff00ff00);}let stale=rendered_receipt(Plan::full(),0,&bar).unwrap();
+ unsafe{BITMAP_STORES.reset_surface(15,300);SURFACES[1]=SURFACE_EMPTY;}finish_display_transactions(&mut lifecycle,Some(&stale));no_applied();unsafe{assert_eq!(BITMAP_STORES.sample(15,300,10,40),None);assert!(BITMAP_STORES.needs_publication());}
+ let blank=rendered_receipt(Plan::full(),0,&bar).unwrap();assert_eq!(blank.bitmap_contexts[0].unwrap().geometry(),None);
+ finish_display_transactions(&mut lifecycle,Some(&blank));unsafe{assert_eq!(BITMAP_STORES.sample(15,300,10,40),None);assert!(!BITMAP_STORES.needs_publication());}
+ let mut got=Vec::new();typed_poll(|p,w|{got.push((p,w));0});assert_eq!(got,[(15,bitmap_batch::Applied{surface:300,sequence:3}.encode().unwrap())]);
+}
+#[test]fn actual_bitmap_candidate_scene_requires_exact_active_payload_surface_but_blank_history_is_allowed(){
+ let _single=HOST_LEASE_LOCK.lock().unwrap();
+ for case in 0..4{
+  reset_host_inputs();let bar=silkbar_model::DEFAULT_SILK_BAR;let b=setup_live_bitmap();unsafe{publish(&mut BITMAP_STORES,b,2,0xffabcdef);match case{0=>SURFACES[1]=SURFACE_EMPTY,1=>SURFACES[1].active=false,2=>SURFACES[1].owner_pd=30,_=>SURFACES[1].surface_id=343}}
+  assert!(SceneLease::capture(1024,768,&bar).is_none());scene_scrubbed();no_applied();unsafe{assert_eq!(BITMAP_STORES.sample(15,300,10,40),Some(0xff123456));BITMAP_STORES.reset_surface(15,300);}
+  let lease=SceneLease::capture(1024,768,&bar).unwrap();assert_eq!(lease.view().bitmaps.contexts()[0].unwrap().geometry(),None);assert_eq!(lease.view().bitmaps.sample(15,300,10,40),None);drop(lease);scene_scrubbed();
+ }
 }

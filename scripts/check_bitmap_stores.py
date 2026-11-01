@@ -34,6 +34,17 @@ def static_backing(source):
         raise ValueError('store backing must initialize directly as a const array')
     if 'self.stages[index].initialize_once(binding)'not in code:
         raise ValueError('installation must update only the existing Stage binding')
+    if 'published:[Published;N],contexts:[Option<Context>;N]'not in code:
+        raise ValueError('projection payload and context metadata must share fixed backing')
+    if code.count('if!self.associations_valid(){returnfalse}')!=2:
+        raise ValueError('canonical and candidate copies require identical association preflight')
+    if 'dst.contexts[index]=context;'not in code or 'pubfncontexts(&self)->[Option<Context>;N]{self.contexts}'not in code:
+        raise ValueError('projected context must remain coupled and returned by value')
+    if 'ifself.stages[index].binding()!=Some(binding){returnNone}'not in code or 'self.stages[index].commit_matching(context)'not in code:
+        raise ValueError('publication must match the installed binding and exact Stage context')
+    if 'release_after_publication' in code:
+        raise ValueError('broad bitmap completion release is forbidden')
+
 
 
 def future_catalog(source):
@@ -88,7 +99,7 @@ def run_fixture(out,name,binary,exact=None,reject=False):
         if 'running 1 test'not in output or not re.search(r'^test '+re.escape(exact)+r' \.\.\. '+status+r'$',output,re.M):
             raise ValueError(name+': exact named behavioral control did not execute')
     else:
-        if 'test result: ok. 17 passed; 0 failed;'not in output:raise ValueError(name+': expected17 actual store/snapshot cases')
+        if 'test result: ok. 21 passed; 0 failed;'not in output:raise ValueError(name+': expected21 actual store/projection cases')
         print(output,end='')
     return output
 
@@ -105,7 +116,7 @@ def snapshot_measure(output):
     matches=re.findall(r'\[snapshot.size\] published=(\d+) stores=(\d+)',output)
     if len(matches)!=1:raise ValueError('missing/ambiguous actual snapshot storage measurement')
     values=tuple(map(int,matches[0]))
-    if values!=(9272,27816):raise ValueError('immutable bitmap snapshot backing budget changed: '+str(values))
+    if values!=(9272,28008):raise ValueError('immutable bitmap snapshot backing budget changed: '+str(values))
     return values
 
 
@@ -151,8 +162,8 @@ def check(root,out):
     snapshot_controls=(
         ('pending-pixels',STAGE,'&self.published[..g.len()]','&self.pixels[..g.len()]',
          'snapshot_excludes_pending_bytes_and_preserves_previous_commit'),
-        ('failed-snapshot-stale-destination',MODULE,'        dst.scrub();',
-         '        // mutant: preserve stale destination',
+        ('failed-snapshot-stale-destination',MODULE,'pub fn snapshot_into(&self,dst:&mut PublishedStores<N>)->bool{\n        dst.scrub();',
+         'pub fn snapshot_into(&self,dst:&mut PublishedStores<N>)->bool{\n        /* mutant: preserve stale destination */',
          'malformed_installed_task_alias_fails_whole_snapshot_and_scrubs_prior_pixels'),
     )
     for name,relative,old,new,test in snapshot_controls:
@@ -162,9 +173,24 @@ def check(root,out):
                                future_path,stage=path if relative==STAGE else None)
         run_fixture(out,name,binary,test,True)
         print('[bitmap.stores.snapshot.mutant] rejected='+name+' exact='+test)
-    result=dict(ok=True,actual_case_executions=17,future_case_executions=17,
-                ambiguity_runtime_controls=2,compiled_mutants_rejected=5,
-                snapshot_compiled_mutants_rejected=2,
+    projection_controls=(
+        ('lost-projection-context',MODULE,'dst.contexts[index]=context;','dst.contexts[index]=None;',
+         'projected_candidates_are_owned_per_owner_and_canonical_snapshots_stay_old'),
+        ('canonical-instead-of-candidate',STAGE,'dst.pixels[..g.len()].copy_from_slice(&self.pixels[..g.len()]);',
+         'dst.pixels[..g.len()].copy_from_slice(&self.published[..g.len()]);',
+         'projected_candidates_are_owned_per_owner_and_canonical_snapshots_stay_old'),
+        ('projection-context-survives-scrub',MODULE,'for context in &mut self.contexts{unsafe{core::ptr::write_volatile(context,None);}}',
+         '/* mutant: retain descriptive context after pixel scrub */',
+         'malformed_association_projection_scrubs_contexts_and_candidate_pixels'),
+    )
+    for name,relative,old,new,test in projection_controls:
+        changed=once((root/relative).read_text(),old,new);path=out/(name+'-module.rs');path.write_text(changed)
+        binary=compile_fixture(root,out,name,path if relative==MODULE else module,future_path,stage=path if relative==STAGE else None)
+        run_fixture(out,name,binary,test,True)
+        print('[bitmap.stores.projection.mutant] rejected='+name+' exact='+test)
+    result=dict(ok=True,actual_case_executions=21,future_case_executions=21,
+                ambiguity_runtime_controls=2,compiled_mutants_rejected=8,
+                snapshot_compiled_mutants_rejected=2,projection_compiled_mutants_rejected=3,
                 published_bytes=published[0],published_stores3_bytes=published[1],
                 stores1_bytes=measured[0],stores3_bytes=measured[1],stage_bytes=measured[2],
                 current_catalog_browsers=3,future_host_catalog_browsers=3,

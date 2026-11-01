@@ -35,8 +35,12 @@ def wiring(s):
     assert 'lettransaction_full_render=unsafe{BITMAP_STORES.needs_publication()}||lifecycle.needs_presentation()'in compact(s),'bitmap/lifecycle retain Full'
     assert 'iftyped_completion_needs_publication(){join_pending_text(&mutpending_paint,w,h);}'in compact(s),'Main joins derived text work before plan'
     assert finish.index('ifletSome(published)=published{')<finish.index('commit_published_text(published)')<finish.index('lifecycle.pixels_presented('),'covered text settlement follows successful receipt after scene fence'
-    assert 'letbitmap=ifpublished.plan.is_full(){unsafe{BITMAP_STORES.release_after_publication()}}else{0};'in finish,'bitmap remains Full only'
-    assert finish.index('BITMAP_STORES.release_after_publication()')<finish.index('lifecycle.pixels_presented('),'bitmap eligibility must follow same Full'
+    assert finish.index('commit_published_text(published)')<finish.index('commit_published_bitmaps(published)')<finish.index('lifecycle.pixels_presented('),'bitmap exact commit follows the same released scene boundary'
+    bitmap=compact(function(s,'commit_published_bitmaps'))
+    assert bitmap.split('{',1)[1].startswith('if!published.plan.is_full(){return0;}'),'bitmap remains Full only'
+    assert bitmap.index('forcontextinpublished.bitmap_contexts.iter().copied().flatten()')<bitmap.index('context.geometry().is_some()&&!SURFACES.iter().any(')<bitmap.index('BITMAP_STORES.commit_matching(context)')<bitmap.index('[display.bitmap.committed]'),'captured bitmap context and payload surface precede exact canonical commit'
+    assert 'slot.active&&slot.owner_pd==binding.target()&&slot.surface_id==binding.surface()'in bitmap,'payload keeps active exact association'
+    assert 'release_after_publication'not in bitmap+finish,'no broad bitmap release'
     commit=compact(function(s,'commit_published_text'))
     assert commit.index('if!published.plan.covers_body(required){continue;}')<commit.index('pending.context()!=context'),'coverage precedes context settlement'
     assert commit.index('pending.context()!=context')<commit.index('apply_pending_text(slot,&pending)')<commit.index('stage.release_matching(context)')<commit.index('[display.text.committed]'),'exact captured context precedes canonical commit, eligibility and diagnostics'
@@ -46,7 +50,8 @@ def wiring(s):
     assert prepared.count('SceneLease::capture(')==1 and prepared.count('raster_batch(')==1 and prepared.count('preparation.commit(')==1,'one scene/preparation/publication per batch'
     assert prepared.index('store.prepare(')<prepared.index('SceneLease::capture(')<prepared.index('letscene=lease.view();')<prepared.index('raster_batch(&target,scene,plan)')<prepared.index('preparation.commit(|pixels|publish_frame(fb,w,h,pixels))')<prepared.index('letpresent_bits=ifsettle_only{0}else{unsafe{APP_PRESENT_BITS}};')<prepared.index('record_cursor_presented();')<prepared.index('report_app_presented();')<prepared.index('civil_clock_drawn('),'one owned scene covers raster/publish/posteffects'
     assert prepared.index('preparation.commit(')<prepared.index('lettext_projections=scene.text_projections;')
-    assert prepared.endswith('Some(PublishedFrame{plan,present_bits,canon_ss,text_projections})}') and not any(x in prepared for x in('mem::forget','ManuallyDrop','drop(lease)')),'lease stays ordinary scoped ownership through receipt construction'
+    assert prepared.index('preparation.commit(')<prepared.index('letbitmap_contexts=scene.bitmaps.contexts();')
+    assert prepared.endswith('Some(PublishedFrame{plan,present_bits,canon_ss,text_projections,bitmap_contexts})}') and not any(x in prepared for x in('mem::forget','ManuallyDrop','drop(lease)')),'lease stays ordinary scoped ownership through receipt construction'
     assert 'requested.is_empty()||!valid_scanout('in prepared and 'if!prepared{drop(preparation);backup.restore();returnNone;}'in prepared
     assert 'if!preparation.commit(|pixels|publish_frame(fb,w,h,pixels)){backup.restore();returnNone;}'in prepared
     assert batch.index('ifplan.settle_only(){returntrue;}')<batch.index('restore_cursor_under('),'pure Settle leaves cursor and overlays untouched'
@@ -84,7 +89,7 @@ for name in ['lerp_color_xrgb','vertical_gradient_xrgb','bg','scene_bar_blur_row
 parent_path=out/'parent.rs';parent_path.write_text('\n'.join(parent))
 lease=[]
 for name in ['RENDER_SCENE','SURFACES','FRAME_GROUPS','BITMAP_STORES','DISPLAY_TOKENS','FOCUSED_SURFACE_ID','RENDER_FRAME_COUNTER','TEXT_STAGES','TOKEN_BUF_CALL1_RECEIVED','TOKEN_BUF_OWNER','TOKEN_BUF_ARG0','TOKEN_BUF_ARG1','TOKEN_BUF_ARG2','CURSOR_UNDER_VALID','APP_PRESENT_BITS','CLOCK_CANON_SS','FRAME_OUTPUT','PREPARED_CURSOR']:lease.append(item(source,name))
-lease +=[block(source,'struct PublishedFrame{'),'#[derive(Clone,Copy)]\n'+block(source,'struct PreparedCursor{'),block(source,'struct SceneLease {'),block(source,'impl SceneLease {'),block(source,'impl Drop for SceneLease {'),function(source,'prepare_app_cleanup'),function(source,'typed_completion_needs_publication'),function(source,'text_projection_requirement'),function(source,'commit_published_text'),function(source,'finish_display_transactions')]
+lease +=[block(source,'struct PublishedFrame{'),'#[derive(Clone,Copy)]\n'+block(source,'struct PreparedCursor{'),block(source,'struct SceneLease {'),block(source,'impl SceneLease {'),block(source,'impl Drop for SceneLease {'),function(source,'prepare_app_cleanup'),function(source,'typed_completion_needs_publication'),function(source,'text_projection_requirement'),function(source,'commit_published_text'),function(source,'commit_published_bitmaps'),function(source,'finish_display_transactions')]
 lease_source='\n'.join(lease);lease_path=out/'lease.rs';lease_path.write_text(lease_source)
 # Re-resolve ordinary module paths from the canonical repository tests folder,
 # even when a temporary proposed fixture is supplied before promotion.
@@ -109,15 +114,17 @@ def compile_run(name,scene,lease,exact=None,rejected=False):
 compile_run('actual',scene_path,lease_path)
 controls=[('surface-copy-omitted','scene','self.surfaces.copy_from_slice(surfaces);','/* omitted capture */','every_surface_slot_preserves_all_bytes_selection_layout_fill_and_cursor'),('scrub-length-only','scene','core::ptr::write_volatile(surface,SURFACE_EMPTY);','surface.text_len=0;','failed_bitmap_capture_scrubs_the_entire_old_scene'),('nested-recapture','lease','if (*core::ptr::addr_of!(RENDER_SCENE)).is_valid() { return None; }','/* recapture allowed */','actual_lease_rejects_nested_capture_without_changing_live_snapshot'),('drop-without-scrub','lease','(*core::ptr::addr_of_mut!(RENDER_SCENE)).scrub();','/* no drop scrub */','actual_lease_drop_early_return_and_host_unwind_scrub_owned_payload'),('prepare-during-lease','lease','if unsafe{(*core::ptr::addr_of!(RENDER_SCENE)).is_valid()}{return false;}','/* no preparation fence */','actual_cleanup_functions_withhold_effects_and_ack_until_render_lease_drops'),('finish-during-lease','lease','if unsafe{(*core::ptr::addr_of!(RENDER_SCENE)).is_valid()}{return;}','/* no completion fence */','actual_cleanup_functions_withhold_effects_and_ack_until_render_lease_drops')]
 controls +=[
- ('bitmap-nonfull-release','lease','let bitmap=if published.plan.is_full(){unsafe{BITMAP_STORES.release_after_publication()}}else{0};','let bitmap=unsafe{BITMAP_STORES.release_after_publication()};','actual_settle_requires_explicit_matching_no_pixels_projection_and_keeps_bitmap_pending'),
+ ('bitmap-nonfull-release','lease','if !published.plan.is_full(){return 0;}','/* nonfull allowed */','actual_settle_requires_explicit_matching_no_pixels_projection_and_keeps_bitmap_pending'),
  ('typed-text-not-released','lease','commit_published_text(published)','0usize','actual_typed_completions_wait_for_full_scene_release_then_retry_independently'),
- ('typed-bitmap-not-released','lease','BITMAP_STORES.release_after_publication()','0usize','actual_typed_completions_wait_for_full_scene_release_then_retry_independently'),
+ ('typed-bitmap-not-released','lease','commit_published_bitmaps(published)','0usize','actual_typed_completions_wait_for_full_scene_release_then_retry_independently'),
  ('typed-helper-text-omitted','lease','TEXT_STAGES.iter().any(text_transaction::Stage::needs_publication)','false','actual_typed_text_noop_empty_and_hidden_completion_force_publication'),
  ('typed-helper-bitmap-omitted','lease','BITMAP_STORES.needs_publication()','false','actual_typed_bitmap_empty_and_hidden_completion_force_publication'),
  ('typed-crossed-context','lease','if pending.context()!=context{continue;}','/* unchecked captured context */','actual_finish_rejects_crossed_or_cancelled_captured_text_contexts'),
  ('coverage-ignored','lease','if !published.plan.covers_body(required){continue;}','/* unchecked coverage */','actual_partial_text_publication_covers_shortened_old_bounds_before_commit'),
  ('lost-old-text-bounds','lease','required.add(text_surface_damage(old,w,h),w,h);','/* old bounds omitted */','actual_partial_text_publication_covers_shortened_old_bounds_before_commit'),
  ('lost-new-text-bounds','lease','required.add(text_surface_damage(new,w,h),w,h);','/* new bounds omitted */','actual_partial_text_publication_covers_shortened_old_bounds_before_commit'),
+ ('bitmap-payload-surface-ignored','lease','context.geometry().is_some()&&!SURFACES.iter().any(','false&&!SURFACES.iter().any(','actual_bitmap_full_commit_requires_matching_captured_context_and_current_payload_surface'),
+ ('bitmap-scene-association-ignored','scene','context.geometry().is_some()&&!surfaces.iter().any(','false&&!surfaces.iter().any(','actual_bitmap_candidate_scene_requires_exact_active_payload_surface_but_blank_history_is_allowed'),
 ]
 for name,target,old,new,test in controls:
     base=scene_path.read_text()if target=='scene'else lease_source;changed=once(base,old,new);path=out/(name+'-module.rs');path.write_text(changed)

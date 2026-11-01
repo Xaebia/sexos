@@ -66,13 +66,22 @@ fn deliver(stage: &mut Stage, op: Operation) -> Option<transaction::Change> {
 // Explicit simulated Full boundary, separate from packet delivery. These
 // callbacks prove receipt custody only, not native rendering or pixel output.
 fn publication_boundary(stage: &mut Stage) {
-    if stage.needs_publication() {
+    let canonical=stage.geometry();
+    let mut captured=transaction::Published::EMPTY;
+    let context=stage.project_into(&mut captured);
+    assert_eq!(stage.geometry(),canonical,"capture cannot mutate canonical geometry");
+    if context.is_some() {
+        assert!(stage.needs_publication());
         stage.poll_reply(|_, _| panic!("Applied before simulated Full publication"));
-        assert!(stage.release_after_publication());
     } else {
-        assert!(!stage.release_after_publication());
+        assert!(!stage.needs_publication());
     }
+    // Simulated successful output has consumed its owned scene. Release that
+    // copy before the exact captured context installs canonical state.
+    captured.scrub();assert!(captured.pixels_scrubbed());drop(captured);
+    if let Some(context)=context { assert!(stage.commit_matching(context).is_some()); }
 }
+
 fn receipt(stage: &mut Stage, out: &mut Outbox) -> Receipt {
     publication_boundary(stage);
     let mut done = None;
@@ -109,14 +118,14 @@ fn actual_odd_pixel_transaction_publishes_once_and_only_exact_ack_completes() {
     let mut out = Outbox::new(ORIGINAL);
     assert_eq!(out.queue(&pixels, geometry(3), metadata(1)), Ok(1));
     let mut stage = bound_stage();
-    let mut visible = 0;
+    let mut sealed = 0;
     let ops = submit(&mut stage, &mut out, &pixels);
     for op in &ops {
         if matches!(request(*op), Request::Commit { .. }) {
-            visible += 1;
+            sealed += 1;
         }
     }
-    assert_eq!(visible, 1);
+    assert_eq!(sealed, 1);
     assert_eq!(ops.len(), 4);
     assert_eq!(
         request(ops[2]),
@@ -127,7 +136,8 @@ fn actual_odd_pixel_transaction_publishes_once_and_only_exact_ack_completes() {
             pixels: [pixels[2], 0]
         }
     );
-    assert_eq!(stage.sample(15, 300, 12, 40), Some(pixels[2]));
+    assert_eq!(stage.sample(15, 300, 12, 40), None);
+    stage.poll_reply(|_,_|panic!("accepted Commit is still only a candidate"));
     let word = Applied {
         surface: 300,
         sequence: 1,
@@ -162,6 +172,7 @@ fn actual_odd_pixel_transaction_publishes_once_and_only_exact_ack_completes() {
     }
     assert!(out.pending());
     let result = receipt(&mut stage, &mut out);
+    assert_eq!(stage.sample(15, 300, 12, 40), Some(pixels[2]));
     assert_eq!(
         result,
         Receipt {
@@ -322,8 +333,11 @@ fn clear_after_accepted_commit_keeps_old_correlation_and_then_erases() {
         deliver(&mut stage, op);
         Admission::Accepted
     });
-    assert_eq!(stage.geometry(), None);
+    assert_eq!(stage.geometry(), Some(geometry(1)));
+    assert_eq!(stage.sample(15,300,8,40),Some(pixels[0]));
+    stage.poll_reply(|_,_|panic!("accepted Clear has not reached publication"));
     let clear = receipt(&mut stage, &mut out);
+    assert_eq!(stage.geometry(),None);assert_eq!(stage.sample(15,300,8,40),None);
     assert_eq!(clear.metadata, metadata(2));
     assert_eq!(clear.geometry, None);
     assert!(stage.scrubbed());
