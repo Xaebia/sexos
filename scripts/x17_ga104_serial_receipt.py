@@ -53,7 +53,7 @@ TOKEN = "[nvidia.compute.fresh_token] "
 C797 = "[nvidia.graphics.fresh_c797] "
 CONFLICTING_DIAGNOSTICS = (
     "[nvidia.compute.child] ", "[nvidia.compute.admission] ", "[nvidia.graphics.child] ",
-    "[nvidia.compute.fresh_control] ",
+    "[nvidia.compute.fresh_control] ", "[nvidia.graphics.fresh_control] ",
     # vram_preflight is a read-only RM inventory marker present in all staged ELFs.
     "[nvidia.copy.kernel_bar0] ", "[nvidia.copy.kernel_flr] ", "[nvidia.copy.retire] ",
     "[nvidia.copy.same_channel] ", "[nvidia.copy.sor_observe] ", "[nvidia.copy.sweep] ",
