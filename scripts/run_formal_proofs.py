@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Unified Formal Verification Proof Runner for SexOS.
+"""Unified Formal Verification & Deterministic Invariant Runner for SexOS.
 
-Executes all 12 formal verification proof suites (9 standalone `rustc`
+Executes all 13 registered verification suites (10 standalone `rustc`
 suites compiled into a temporary directory that is always cleaned up afterward,
 plus 3 `cargo test` integration suites), parses exact passed/failed/ignored
 counts and wall-clock durations, and emits optional Markdown and JSON reports.
 
-Exit code is 0 iff every selected suite (12/12 by default) compiles, executes,
-reports at least one passing proof, and has zero failures.
+Note: Suites such as `live-hotswap-invariants` are deterministic Rust
+invariant/property test suites executed against real production modules
+(not theorem-prover / SMT proofs).
+
+Exit code is 0 iff every selected suite (13/13 by default) compiles, executes,
+reports at least one passing test, and has zero failures.
 """
 from __future__ import annotations
 
@@ -190,6 +194,23 @@ FORMAL_SUITES: Tuple[FormalSuite, ...] = (
             "dtb_boot zero-panic truncated/corrupt/oversized FDT & depth-limit refusal, "
             "registry_mirror single-bit quarantine failover/SemVer cycle/AirGapBundle SHA-256, "
             "ota_delta_server monotonic anti-rollback/tampered chunk refusal/3-failure SlotA rollback)."
+        ),
+    ),
+    # Deterministic Rust invariant/property test suite (not a theorem-prover proof).
+    FormalSuite(
+        suite_id="live-hotswap-invariants",
+        name="Wave 44 Live Hotswap & Capability Membrane Deterministic Invariants",
+        source_path="tests/formal_live_hotswap_invariants.rs",
+        runner="rustc",
+        description=(
+            "Deterministic Rust invariant/property test suite (not a theorem-prover proof) "
+            "for sex-hotswap & capability_membrane: zero capability inflation (SXSX/SXKC), "
+            "monotonic anti-rollback epochs, constant-time SHA-256 tamper refusal "
+            "(SXSX/SXKC/SXDM/SXMG/TimeTravelRing), zero writable cross-PD & kernel/SXKC DMA overlap, "
+            "< 4 ms quiesce/rollback SLA & reverse-topological rollback, < 50 ms SMP handoff & "
+            "collision-free relocation, graft_filter non-amplification & fail-closed security retention, "
+            "per_app_virtual_view monotonic attenuation & path escape refusal, shadow_ab_driver zero "
+            "external side-effect isolation, and O(1) capability_membrane subtree revocation."
         ),
     ),
 )
@@ -564,7 +585,7 @@ def build_json_payload(
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run all 12 SexOS formal verification proof suites."
+        description="Run all 13 SexOS formal verification & deterministic invariant suites."
     )
     parser.add_argument(
         "--root",
@@ -577,7 +598,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="append",
         dest="suites",
         default=[],
-        help="Run only the specified suite ID (repeatable). Default: all 12 suites.",
+        help="Run only the specified suite ID (repeatable). Default: all 13 suites.",
     )
     parser.add_argument(
         "--markdown-out",
