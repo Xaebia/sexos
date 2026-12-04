@@ -192,8 +192,29 @@ fn observe_sor_bank(bar: &mut Bar0, phase: &str) {
 
 // Snapshot of PCI lease and BOOT0 observations made in this service lifetime.
 static NVK_IDENTITY: AtomicU64 = AtomicU64::new(0);
+static NVK_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn reply_or_reject(message: sex_pdx::PdxMessage) {
+    if message.type_id == n::NVK_CAPABILITY_OP {
+        let reply = if message.arg0 != n::NVK_CAPABILITY_VERSION || message.arg2 != 0
+            || message.arg1 > n::NVK_CAPABILITY_LAST_SELECTOR {
+            u64::MAX
+        } else if NVK_IDENTITY.load(Ordering::Acquire) == 0 {
+            0
+        } else {
+            // Only the protocol version and this service lifetime's token are
+            // known. Engine, sync, heap and VA claims remain zero until backed
+            // by native nvkmd operations and independently checked limits.
+            let value = match message.arg1 {
+                0 => n::NVK_CAPABILITY_VERSION,
+                1 => NVK_EPOCH.load(Ordering::Relaxed),
+                _ => 0,
+            };
+            n::nvk_capability_word(message.arg1, value)
+        };
+        let _ = sex_pdx::pdx_reply(message.caller_pd, reply);
+        return;
+    }
     if message.type_id == n::NVK_IDENTITY_OP {
         let reply = if (message.arg0, message.arg1, message.arg2) == (1, 0, 0) {
             NVK_IDENTITY.load(Ordering::Relaxed)
@@ -576,7 +597,8 @@ pub extern "C" fn _start() -> ! {
     let Some(chip) = Chip::decode(boot0).filter(|c| c.gsp_boot_supported()) else {
         log!("[nvidia.gsp.failed] step=chip reason=unsupported boot0={:#010x}", boot0); park()
     };
-    NVK_IDENTITY.store(n::nvk_identity_word(id.vendor, id.product, bars.bus, bars.devfn, chip.chipset), Ordering::Relaxed);
+    NVK_EPOCH.store((sex_pdx::get_ticks() & ((1 << 48) - 1)).max(1), Ordering::Relaxed);
+    NVK_IDENTITY.store(n::nvk_identity_word(id.vendor, id.product, bars.bus, bars.devfn, chip.chipset), Ordering::Release);
     #[cfg(feature = "diagnostic-copy-elf-swap")]
     if chip.chipset == 0x174 {
         // The x17's FB-size register returned 0xbadf5108 for roughly one

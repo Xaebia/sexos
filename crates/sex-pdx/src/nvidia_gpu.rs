@@ -26,6 +26,16 @@ pub const SWEEP_SLOT: u64 = 265;
 pub const SWEEP_OP: u64 = 0x4e56_5301;
 /// Version-one observed PCI/BOOT0 identity query. Arguments are (1, 0, 0).
 pub const NVK_IDENTITY_OP: u64 = 0x4e56_4901;
+/// Version-one NVK discovery query: (version=1, selector, 0).
+/// Replies carry a selector and 48-bit value; zero means unavailable.
+pub const NVK_CAPABILITY_OP: u64 = 0x4e56_4902;
+pub const NVK_CAPABILITY_VERSION: u64 = 1;
+pub const NVK_CAPABILITY_LAST_SELECTOR: u64 = 6;
+
+pub fn nvk_capability_word(selector: u64, value: u64) -> u64 {
+    if selector > NVK_CAPABILITY_LAST_SELECTOR || value >= (1 << 48) { return u64::MAX; }
+    (0x4bu64 << 56) | (selector << 48) | value
+}
 
 /// Tag distinguishes identity from legacy refusal and unobserved (zero).
 pub fn nvk_identity_word(vendor: u16, product: u16, bus: u8, devfn: u8, chipset: u16) -> u64 {
@@ -217,6 +227,14 @@ impl SweepStatus {
 #[cfg(test)]
 mod sweep_tests {
     use super::*;
+
+    #[test]
+    fn nvk_capability_reply_keeps_selector_and_bounded_value() {
+        assert_eq!(nvk_capability_word(0, 1), 0x4b00_0000_0000_0001);
+        assert_eq!(nvk_capability_word(2, 0), 0x4b02_0000_0000_0000);
+        assert_eq!(nvk_capability_word(7, 0), u64::MAX);
+        assert_eq!(nvk_capability_word(1, 1 << 48), u64::MAX);
+    }
 
     #[test]
     fn status_query_matches_only_the_callers_requested_sequence() {
