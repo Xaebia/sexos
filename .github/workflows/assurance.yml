@@ -436,7 +436,8 @@ jobs:
           --bin fuzz_aarch64_hal_mmu_dtb_virtio --bin fuzz_store_jot_spindle_pkg_mirror \
           --bin fuzz_ga_wire_protocols --bin fuzz_chaos_recovery_paths \
           --bin fuzz_sxsx_capsule_coordinator --bin fuzz_server_hotswap_states \
-          --bin fuzz_sxkc_kernel_handoff_iommu --bin fuzz_patchwork_canary_usb_acpi
+          --bin fuzz_sxkc_kernel_handoff_iommu --bin fuzz_patchwork_canary_usb_acpi \
+          --bin fuzz_direct_ipc_iouring_slab --bin fuzz_pe_sched_dma_splice_tlb_rt
     - name: Service crash-recovery & watchdog matrix
       run: python3 -m unittest scripts/tests/test_service_recovery_matrix.py
     - name: UI naming & zero-sudo guardrails
@@ -490,7 +491,8 @@ jobs:
           fuzz_aarch64_hal_mmu_dtb_virtio fuzz_store_jot_spindle_pkg_mirror \
           fuzz_ga_wire_protocols fuzz_chaos_recovery_paths \
           fuzz_sxsx_capsule_coordinator fuzz_server_hotswap_states \
-          fuzz_sxkc_kernel_handoff_iommu fuzz_patchwork_canary_usb_acpi; do
+          fuzz_sxkc_kernel_handoff_iommu fuzz_patchwork_canary_usb_acpi \
+          fuzz_direct_ipc_iouring_slab fuzz_pe_sched_dma_splice_tlb_rt; do
           echo "::group::fuzz $target (${BUDGET}s)"
           mkdir -p "corpus/$target"
           cargo fuzz run --fuzz-dir . "$target" "corpus/$target" "seeds/$target" -- \
