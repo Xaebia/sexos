@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! SexOS Zero-Reboot Live Hotswap Engine (`SXSX` v1 state capsules & multi-server
+//! SexOS Zero-Reboot Live Hotswap Engine (`SXSX` v1 server state capsules,
+//! `SXKC` v1 live microkernel state capsules, SMP handoff planner, shadow canary
+//! soak/rollback engine, IOMMU DMAR lease preservation, and multi-server
 //! dependency-ordered quiesce/drain/hydrate/rollback coordinator).
 
 #![cfg_attr(not(test), no_std)]
@@ -7,5 +9,9 @@
 
 extern crate alloc;
 
+pub mod iommu_dma_preserve;
+pub mod kernel_handoff_plan;
 pub mod quiesce_coordinator;
+pub mod shadow_canary;
+pub mod sxkc_kernel_capsule;
 pub mod sxsx_capsule;
