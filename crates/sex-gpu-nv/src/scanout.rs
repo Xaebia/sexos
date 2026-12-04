@@ -387,7 +387,12 @@ fn plan_mode(mode: HdmiMode, head: u8, window: u8, present_heads: u8, present_wi
         ],
         window_setup: [
             Method(0x0308, 1), // non-tearing, one refresh
-            Method(0x0224, size), Method(0x0228, 0), Method(0x022c, 0xe6), // X8R8G8B8
+            // R535 clc37e.h: SET_STORAGE.MEMORY_LAYOUT is bit 4;
+            // BLOCKLINEAR=0, PITCH=1. Our PRAMIN-staged rows are linear.
+            // The ONN oracle sends 0 because Nouveau's source is tiled.
+            Method(0x0224, size), Method(0x0228,
+                if cfg!(feature = "diag-r535-linear-pitch") { 0x10 } else { 0 }),
+            Method(0x022c, 0xe6), // X8R8G8B8
             Method(0x0230, pitch / 64), Method(0x0240, image.context),
             Method(0x0260, (image.offset >> 8) as u32),
             Method(0x0290, 0), Method(0x0298, size), Method(0x02a4, size),
@@ -454,6 +459,11 @@ mod tests {
             // offset 0x2200000; SexOS binds its image handle directly to the
             // owned scanout extent, so the equivalent offset is zero.
             golden_window[13 * 4..14 * 4].copy_from_slice(&0u32.to_le_bytes());
+            if cfg!(feature = "diag-r535-linear-pitch") {
+                // The Linux oracle has block-linear source; SexOS stages
+                // row-major pixels and requires SET_STORAGE.PITCH.
+                golden_window[7 * 4..8 * 4].copy_from_slice(&0x10u32.to_le_bytes());
+            }
             assert_eq!(&window[..golden_window.len()], &golden_window);
             assert_eq!(&core[owner_put * 4..final_put * 4], golden_final);
             assert_eq!(golden_window.len(), 37 * 4);
@@ -487,6 +497,7 @@ mod tests {
         assert_eq!(rd(&window, 1), sync_handle);
         assert_eq!(rd(&window, 11), image_handle);
         assert_eq!(rd(&window, 13), (image_offset >> 8) as u32);
+        assert_eq!(rd(&window, 7), if cfg!(feature = "diag-r535-linear-pitch") { 0x10 } else { 0 });
         assert_eq!(rd(&window, 22), sync_handle + 1);
         assert_eq!(rd(&core, puts.owner_update as usize + 3), sync_handle + 1);
     }
