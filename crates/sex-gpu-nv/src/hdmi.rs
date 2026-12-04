@@ -88,7 +88,7 @@ pub const SET_OD_PACKET: u32 = 0x730288;
 /// Nouveau's full RGB range request and DRM's sink-dependent Q/YQ fields.
 /// The caller must establish the two capabilities from the connected sink.
 /// These CTA modes require no HDMI-VIC or stereo vendor packet.
-fn avi(mode: HdmiMode, rgb_quant_selectable: bool, hdmi2_sink: bool) -> [u8; 17] {
+pub(crate) fn avi(mode: HdmiMode, rgb_quant_selectable: bool, hdmi2_sink: bool) -> [u8; 17] {
     let mut packet = [0u8; 17];
     packet[..3].copy_from_slice(&[0x82, 2, 13]);
     packet[4] = 0x12; // active-format information present, underscan, RGB
@@ -113,17 +113,28 @@ pub(crate) fn avi_control(
     rgb_quant_selectable: bool,
     hdmi2_sink: bool,
 ) -> Result<[u8; 60], Error> {
+    avi_packet_control(display, &avi(mode, rgb_quant_selectable, hdmi2_sink))
+}
+
+/// Linux 6.13.8 encoding for progressive DMT 0x52 on the SCDC-capable LG.
+/// DMT carries no picture-aspect enumeration or CTA VIC; default RGB range
+/// for this IT timing is full. PB1 still advertises underscan.
+#[cfg(feature = "diag-lg-dmt52-avi")]
+pub(crate) fn lg_dmt52_avi() -> [u8; 17] {
+    [0x82, 2, 13, 0x0d, 0x12, 0x08, 0x08, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+pub(crate) fn avi_packet_control(display: u32, packet: &[u8; 17]) -> Result<[u8; 60], Error> {
     if !display.is_power_of_two() {
         return Err(Error::Gsp("expected a single active HDMI display"));
     }
-    let packet = avi(mode, rgb_quant_selectable, hdmi2_sink);
     let mut params = [0u8; 60];
     wr32(&mut params, 4, display);
     wr32(&mut params, 8, 1);
     wr32(&mut params, 12, packet.len() as u32);
     // R535 NvBool is one byte; aPacket immediately follows it at byte 21.
     // The three bytes of C padding are at the end of the 60-byte struct.
-    params[21..21 + packet.len()].copy_from_slice(&packet);
+    params[21..21 + packet.len()].copy_from_slice(packet);
     Ok(params)
 }
 

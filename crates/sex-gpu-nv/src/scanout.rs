@@ -60,6 +60,8 @@ pub struct ScanoutPlan {
     pub(crate) window: u8,
     head: u8,
     mode: HdmiMode,
+    #[cfg(feature = "diag-lg-dmt52-avi")]
+    pub(crate) lg_dmt52: bool,
     #[cfg(feature = "diag-r535-identity-luts")]
     pub(crate) lut_offsets: Option<[u32; 2]>,
     pub owner_update: [Method; 4],
@@ -155,6 +157,21 @@ impl CorePacking {
 
 impl ScanoutPlan {
     pub fn mode(&self) -> HdmiMode { self.mode }
+
+    /// LG v4 reports DMT 0x52 and CTA VIC 16. These have identical clocks
+    /// and porches. Select the observed negative H/V sync and its AVI as a pair.
+    #[cfg(feature = "diag-lg-dmt52-avi")]
+    pub fn select_lg_dmt52(&mut self, bytes: usize, fingerprint: u64) -> Result<(), Error> {
+        if bytes != 256 || fingerprint != 0x57a3_a31d_0dcb_c8cf
+            || self.mode != HdmiMode::P1080p60 || self.head != 0 || self.window != 0 {
+            return Err(Error::Gsp("LG DMT 0x52 requires captured sink and 1080p head0 window0"));
+        }
+        let output = self.core_setup.iter_mut().find(|m| m.0 == 0x2004)
+            .ok_or(Error::Gsp("LG DMT 0x52 missing head output resource"))?;
+        output.1 |= (1 << 2) | (1 << 3);
+        self.lg_dmt52 = true;
+        Ok(())
+    }
 
     /// Append the captured ONN R535 same-mode C67E publication after the
     /// initial 37-dword window packet. The alternate notifier at 0x70 keeps
@@ -421,6 +438,8 @@ fn plan_mode(mode: HdmiMode, head: u8, window: u8, present_heads: u8, present_wi
         window,
         head,
         mode,
+        #[cfg(feature = "diag-lg-dmt52-avi")]
+        lg_dmt52: false,
         #[cfg(feature = "diag-r535-identity-luts")]
         lut_offsets: None,
         owner_update: [
@@ -465,6 +484,38 @@ fn plan_mode(mode: HdmiMode, head: u8, window: u8, present_heads: u8, present_wi
 #[cfg(all(test, feature = "diag-r535-owner-packing"))]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "diag-lg-dmt52-avi")]
+    #[test]
+    fn lg_auto_pairs_captured_dmt_sync_with_it_avi() {
+        let image = LinearImage {
+            context: 0xfb00_0000, offset: 0x220_0000, allocation_bytes: 0x7f_0000, pitch_bytes: 7680,
+        };
+        let mut plan = plan_mode(HdmiMode::P1080p60, 0, 0, 1, 1, image).unwrap();
+        let original = plan.core_setup;
+        let fingerprint = 0x57a3_a31d_0dcb_c8cf;
+        assert!(plan.select_lg_dmt52(128, fingerprint).is_err());
+        assert!(plan.select_lg_dmt52(256, fingerprint ^ 1).is_err());
+        assert!(!plan.lg_dmt52);
+        assert_eq!(plan.core_setup, original);
+        plan.select_lg_dmt52(256, fingerprint).unwrap();
+        assert!(plan.lg_dmt52);
+        let mut expected = original;
+        let output = expected.iter_mut().find(|m| m.0 == 0x2004).unwrap();
+        assert_eq!(output.1, 0xfc00_0040);
+        output.1 = 0xfc00_004c;
+        assert_eq!(plan.core_setup, expected);
+
+        let avi = crate::hdmi::lg_dmt52_avi();
+        assert_eq!(avi.iter().copied().fold(0, u8::wrapping_add), 0);
+        let frame = crate::hdmi::avi_packet_control(0x1000, &avi).unwrap();
+        let baseline = crate::hdmi::vic16_avi_control(0x1000, false, true).unwrap();
+        assert_eq!(&frame[..21], &baseline[..21]);
+        assert_eq!(&frame[21..38], &[0x82, 2, 13, 0x0d, 0x12, 8, 8, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&frame[38..], &baseline[38..]);
+        let mut other = plan_mode(HdmiMode::P720p60, 0, 0, 1, 1, image).unwrap();
+        assert!(other.select_lg_dmt52(256, fingerprint).is_err());
+    }
 
     #[test]
     fn r535_onn_first_owner_matches_captured_payloads() {

@@ -286,6 +286,14 @@ fn run_once(
         }
         // The first mode uses plain, unscrambled TMDS. The sink may advertise
         // SCDC/FRL, but those optional link paths are outside this trial.
+        #[cfg(feature = "diagnostic-hdmi-lg-auto-avi")]
+        {
+            if !monitor.edid.hdmi_forum.is_some_and(|forum| forum.scdc) {
+                return Err(Error::Gsp("LG DMT AVI requires the captured HDMI 2 sink"));
+            }
+            prepared.plan.select_lg_dmt52(monitor.edid_bytes, monitor.edid_fingerprint)?;
+            log!("{} comparator=lg_dmt52_auto hsync=negative vsync=negative avi_vic=0 full_rgb=1", LABEL);
+        }
         let plain_tmds = SinkCaps { scdc: false, scrambling: false, scramble_low_rates: false };
         log!("{} phase=acquire attempt=1 excluded=0x0 panel_reserved=rm_inventory",
             LABEL);
@@ -841,10 +849,18 @@ fn post_commit_health(
         log!("{} phase=post_health_sor sor={} skipped=nonzero_sor", LABEL, sor);
     }
     if head == 0 {
+        #[cfg(feature = "diagnostic-hdmi-lg-auto-avi")]
+        {
+            // R535 reuses GV100's head-indexed vendor infoframe register
+            // block. Observe the slot without disturbing its enable state.
+            log!("{} phase=lg_auto_vsi_sf1 ctrl={:#010x} header={:#010x} payload={:08x?}",
+                LABEL, bar0.read(0x6f0100), bar0.read(0x6f0108),
+                [bar0.read(0x6f010c), bar0.read(0x6f0110), bar0.read(0x6f0114), bar0.read(0x6f0118)]);
+        }
         let avi_status = bar0.read(0x6f0004);
         log!("{} phase=post_health_hdmi head=0 avi_status={:#010x} avi_sent_done={}",
             LABEL, avi_status, avi_status & 1 != 0);
-        // R535 Nouveau programs SF0 directly after mode set. Distinguish an
+        // R535 Nouveau programs SF0 directly. Distinguish an
         // accepted RM SET_OD_PACKET reply from an enabled hardware packet.
         log!("{} phase=post_health_avi_sf0 ctrl={:#010x} status={:#010x} header={:#010x} payload={:08x?} hdmi_ctrl={:#010x}",
             LABEL, bar0.read(0x6f0000), avi_status, bar0.read(0x6f0008),

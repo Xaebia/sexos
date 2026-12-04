@@ -92,10 +92,18 @@ impl CompletedHdmi {
         self, s: &mut Session<'_, '_>, m: &mut impl Mmio, c: &mut impl Clock,
         rgb_quant_selectable: bool, hdmi2_sink: bool,
     ) -> Result<(), Error> {
+        let packet = crate::hdmi::avi(self.mode, rgb_quant_selectable, hdmi2_sink);
+        unsafe { self.send_avi_packet(s, m, c, &packet) }
+    }
+
+    /// Same exclusive-route and post-commit requirements as send_avi.
+    pub(crate) unsafe fn send_avi_packet(
+        self, s: &mut Session<'_, '_>, m: &mut impl Mmio, c: &mut impl Clock, packet: &[u8; 17],
+    ) -> Result<(), Error> {
         if s.active_display(m, c, u32::from(self.head))? != Some(self.display) {
             return Err(Error::Gsp("committed HDMI display is not active on its head"));
         }
-        let params = crate::hdmi::avi_control(self.mode, self.display, rgb_quant_selectable, hdmi2_sink)?;
+        let params = crate::hdmi::avi_packet_control(self.display, packet)?;
         s.write_display_control(m, c, crate::hdmi::SET_OD_PACKET, &params)
     }
 }

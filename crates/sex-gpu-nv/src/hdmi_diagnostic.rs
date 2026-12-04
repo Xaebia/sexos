@@ -481,6 +481,10 @@ impl PreparedHdmi {
             .filter(|sync| sync.extent() == self.sync_extent)
             .ok_or(Error::Gsp("HDMI diagnostic sync page does not match owner"))?;
         let completed = unsafe { self.channels.commit_notified_hdmi_with_trace(m, c, sync, trace_owner) }?;
+        #[cfg(feature = "diag-lg-dmt52-avi")]
+        if self.plan.lg_dmt52 {
+            return unsafe { completed.send_avi_packet(session, m, c, &crate::hdmi::lg_dmt52_avi()) };
+        }
         unsafe { completed.send_avi(session, m, c, rgb_quant_selectable, hdmi2_sink) }
     }
 
