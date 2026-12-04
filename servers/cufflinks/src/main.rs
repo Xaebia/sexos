@@ -39,6 +39,8 @@ extern crate alloc;
 
 mod audio;
 mod hid_multipoint;
+#[allow(dead_code)]
+pub mod hotswap_state;
 mod le_audio_lc3;
 mod pairing;
 mod reconnect;

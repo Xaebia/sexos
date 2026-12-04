@@ -39,6 +39,8 @@ use sex_pdx::serial_println;
 mod fadt_check;
 #[allow(dead_code)]
 mod fan_curve;
+#[allow(dead_code)]
+pub mod hotswap_state;
 mod laptop;
 #[allow(dead_code)]
 mod power_governor;
