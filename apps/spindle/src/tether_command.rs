@@ -29,7 +29,7 @@
 //! with `fetch` (flow 0); the shared region still carries one call at a time, so `fetch`,
 //! `update` and `pkg` wait for `tether off`.
 
-use crate::Scrollback;
+use crate::{tether_replay::Replay, Scrollback};
 use sex_pdx::crash_log as log;
 use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
 use sex_pdx::web as w;
@@ -51,6 +51,8 @@ const QUEUE: usize = 16;
 pub const CMD_MAX: usize = 256;
 /// Empty receives between asks whether the other side is still there.
 const STATE_EVERY: u32 = 25;
+/// Check boot-log acknowledgments during a busy replay, even when receives are rare.
+const REPLAY_CHECK_BYTES: u64 = 4 * 1024;
 /// Connecting gives up after this long.
 const CONNECT_MS: u64 = 20_000;
 /// Automatic outbound connect attempts before failing (handles post-Wi-Fi-join ARP/DHCP warm-up).
@@ -244,7 +246,8 @@ pub struct Tether {
     out_len: usize,
     /// The boot log head's next offset to send; `usize::MAX` once it all went.
     log_at: usize,
-    log_total: usize,
+    replay: Replay,
+    replay_resumed: bool,
     /// Scrollback lines (counted since Spindle started) already sent.
     lines_sent: u32,
     inbound: [u8; IN_MAX],
@@ -272,7 +275,7 @@ pub struct Tether {
 pub static mut TETHER: Tether = Tether {
     phase: Phase::Idle, seq: 0, sent: false, sent_at: 0, call: Call::Plain, next_at: 0, deadline: 0, told_v4: false,
     host: [0; 128], host_len: 0, port: DEFAULT_PORT, address: [0; 4],
-    out: [0; OUT_MAX], out_len: 0, log_at: 0, log_total: 0, lines_sent: 0,
+    out: [0; OUT_MAX], out_len: 0, log_at: 0, replay: Replay::NEW, replay_resumed: false, lines_sent: 0,
     inbound: [0; IN_MAX], in_len: 0, queue: [[0; CMD_MAX]; QUEUE], queue_len: [0; QUEUE],
     queue_head: 0, queue_count: 0, empty_receives: 0, recv_turn: false, bytes_out: 0, commands: 0, listening: false,
     sweep: SWEEP_IDLE,
@@ -544,12 +547,17 @@ impl Tether {
 
     /// A fresh session: the boot log head and Spindle's retained lines go first.
     fn reset(&mut self, sb: &Scrollback) {
+        self.replay = Replay::NEW;
+        self.reset_connection(sb, None);
+    }
+
+    fn reset_connection(&mut self, sb: &Scrollback, peer: Option<[u8; w::ADDRESS_BYTES]>) {
+        self.replay_resumed = self.replay.accept(peer);
         self.out_len = 0;
         self.in_len = 0;
         self.queue_count = 0;
         self.queue_head = 0;
-        self.log_at = 0;
-        self.log_total = 0;
+        self.log_at = self.replay.start;
         self.bytes_out = 0;
         self.commands = 0;
         self.empty_receives = 0;
@@ -676,13 +684,25 @@ impl Tether {
     fn fill(&mut self, sb: &Scrollback) {
         if self.sweep.active { self.fill_sweep(); return; }
         if self.log_at != usize::MAX {
-            if self.log_at == 0 && self.out_len == 0 {
+            if self.replay.header_len == 0 {
                 self.put(b"SEXOS-TETHER 1\n--- boot log head ---\n");
+                if self.replay_resumed {
+                    let mut marker = Text { buf: [0; 160], len: 0 };
+                    let _ = core::fmt::Write::write_fmt(&mut marker,
+                        format_args!("[tether] boot log resume offset={}\n", self.log_at));
+                    self.put(&marker.buf[..marker.len]);
+                }
+                self.replay.header_len = self.out_len;
             }
             let mut chunk = [0u8; log::LOG_CHUNK];
             while self.out_len + log::LOG_CHUNK + 64 <= OUT_MAX {
                 match log::log_head(self.log_at, &mut chunk) {
-                    Some((n, total)) if n > 0 => { self.log_total = total; self.put(&chunk[..n]); self.log_at += n; if self.log_at >= total { break; } }
+                    Some((n, total)) if n > 0 => {
+                        self.put(&chunk[..n]);
+                        self.log_at += n;
+                        self.replay.filled = self.log_at;
+                        if self.log_at >= total { break; }
+                    }
                     _ => break,
                 }
             }
@@ -780,7 +800,10 @@ impl Tether {
                     || (self.pushfile.phase == PushPhase::Ready && unsafe { crate::fs_commands::FS.busy() });
                 // Receives and sends take turns, so commands get through during the log dump.
                 self.recv_turn = !self.recv_turn;
-                if self.out_len > 0 && (!self.recv_turn || push_wait) {
+                let replay_check = self.listening && self.replay.checkpoint_due(self.bytes_out, REPLAY_CHECK_BYTES);
+                if replay_check && !push_wait {
+                    self.net_call(w::STATE, w::STATE_WITH_TX_QUEUE, Call::State);
+                } else if self.out_len > 0 && (!self.recv_turn || push_wait) {
                     // At most SEND_MAX a call, the size the Wi-Fi sweep proved on the x17.
                     let n = self.out_len.min(SEND_MAX);
                     region[..n].copy_from_slice(&self.out[..n]);
@@ -789,7 +812,8 @@ impl Tether {
                     self.next_at = now + 2;
                 } else if self.empty_receives >= STATE_EVERY {
                     self.empty_receives = 0;
-                    self.net_call(w::STATE, 0, Call::State);
+                    let value = if self.listening { w::STATE_WITH_TX_QUEUE } else { 0 };
+                    self.net_call(w::STATE, value, Call::State);
                 } else {
                     let room = if self.sweep.active || self.hotswap.active || push_rx { w::REGION_BYTES } else { (IN_MAX - self.in_len).max(1).min(w::REGION_BYTES) };
                     self.net_call(w::RECEIVE, room as u64, Call::Receive);
@@ -950,7 +974,12 @@ impl Tether {
             }
             Phase::Accept => {
                 if status == w::WAIT { self.next_at = now + ACCEPT_MS; return true; }
-                self.reset(sb);
+                let peer = if matches!(region[0], w::FAMILY_V4 | w::FAMILY_V6) {
+                    Some(region[..w::ADDRESS_BYTES].try_into().unwrap())
+                } else {
+                    None
+                };
+                self.reset_connection(sb, peer);
                 self.phase = Phase::Live;
                 let a = &region[1..5];
                 say!(sb, "tether: {}.{}.{}.{} connected. Commands from there show as remote> lines; tether off ends it.", a[0], a[1], a[2], a[3]);
@@ -994,7 +1023,11 @@ impl Tether {
                     }
                 }
                 Call::State => {
-                    if matches!(value, w::STATE_PEER_CLOSED | w::STATE_CLOSED) { self.fail(sb, "the other computer closed the connection"); }
+                    match w::state_of(value) {
+                        w::STATE_OPEN if self.listening => self.replay.checkpoint(self.bytes_out, w::state_tx_queue(value)),
+                        w::STATE_PEER_CLOSED | w::STATE_CLOSED => self.fail(sb, "the other computer closed the connection"),
+                        _ => {}
+                    }
                 }
                 Call::Plain | Call::Close => {}
             },
