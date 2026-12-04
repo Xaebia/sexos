@@ -64,6 +64,8 @@ pub mod x9_continuity;
 pub mod shell_ui_actions;
 #[path = "hotswap_state.rs"]
 pub mod hotswap_state;
+#[path = "live_migration_hud.rs"]
+pub mod live_migration_hud;
 
 #[cfg(not(test))]
 use crate::{
@@ -120,6 +122,11 @@ pub use hotswap_state::{
     HotswapCapsuleError, HydrationReport, PreservedLockState, PreservedOobeState,
     PreservedWindowEntry, PreservedWindowRule, PreservedWorkspace, PreservedX9Peer,
     ShellHotswapCapsule, export_shell_state, hydrate_shell_state, hydrate_shell_state_bytes,
+};
+pub use live_migration_hud::{
+    HudEventKind, HudSeverity, HudToast, INFO_DURATION_MS, LiveMigrationHud,
+    MAX_PROGRESS_PERMILLE, MAX_TOASTS, RenderedToast, WARNING_DURATION_MS,
+    audit_canonical_terminology_lines, clamp_progress_permille, format_progress_bar,
 };
 pub use x9_continuity::{
     ClipboardOffer, ContinuityError, ContinuityLimits, ContinuitySummary, DragCancelReason,
