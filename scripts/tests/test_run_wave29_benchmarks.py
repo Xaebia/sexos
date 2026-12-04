@@ -95,11 +95,26 @@ BENCH bench_wgsl_pbr_shader_parse_and_validate shader_bytes=1720 structs=5 bindi
 BENCH bench_threejs_1000_node_frustum_cull_and_sort nodes=1000 visible_opaque=420 visible_transparent=70 culled=510 iters=500 us_per_frame=68.90 budget_240hz_us=4166.67 pct_budget=1.65%
 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
 """,
+    "microkernel-hotswap-bench": """
+running 9 tests
+BENCH_METRIC direct_switch_sync_ipc iters=200000 ns_per_op=113.64 ops_per_sec=8799735 fast_path_calls=201000 slow_path_calls=0
+BENCH_METRIC io_uring_batched_async_ipc batches=10000 batch_size=32 ops=320000 ns_per_op=9.30 ops_per_sec=107528399 cq_overflows=0
+BENCH_METRIC pe_core_scheduler_edf_dispatch iters=100000 ns_per_op=315.41 ops_per_sec=3170518 cores=8 rt_tasks=4
+BENCH_METRIC per_core_slab_cap_alloc_free iters=200000 ns_per_op=90.59 ops_per_sec=11038391 local_fast_allocs=201000 cache_hits=201000
+BENCH_METRIC zc_pipe_page_flip_splice batches=10000 batch_pages=16 pages=160000 ns_per_page=22.05 pages_per_sec=45352541 bytes_copied=0
+BENCH_METRIC tlb_shootdown_coalesced_lazy_skip batches=50000 pages_per_batch=16 active_cores=8 idle_lazy_cores=8 ns_per_batch=514.92 ipis_sent=351400 ipis_saved=5672600 ipis_saved_lazy=401600 ipis_saved_coalesced=5271000
+BENCH_METRIC sxsx_capsule_sha256_roundtrip payload_bytes=4096 wire_bytes=4232 iters=2000 us_per_capsule=38.02 throughput_mb_s=106.16
+BENCH_METRIC sxkc_kernel_capsule_sha256_roundtrip pds=16 tasks=64 caps=128 wire_bytes=7436 iters=1000 us_per_capsule=69.38 throughput_mb_s=102.21
+BENCH_METRIC time_travel_snapshot_capture payload_bytes=4096 iters=1000 us_per_capture=31.93 throughput_mb_s=122.34
+BENCH_METRIC time_travel_instant_rewind payload_bytes=4096 iters=1000 us_per_rewind=12.59 sla_budget_us=2000 pct_budget=0.63%
+BENCH_METRIC capability_membrane_o1_revocation iters=128000 ns_per_op=100.79 ops_per_sec=9921472 revocations=128000 denied_revoked=128000
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+""",
 }
 
 
 class TestWave29BenchmarkAggregator(unittest.TestCase):
-    def test_suite_discovery_all_seven_present_and_exist_on_disk(self) -> None:
+    def test_suite_discovery_all_eight_present_and_exist_on_disk(self) -> None:
         expected_ids = [
             "display-and-ipc",
             "kaleidoscope",
@@ -108,10 +123,11 @@ class TestWave29BenchmarkAggregator(unittest.TestCase):
             "ui-layout",
             "boot-dag",
             "kaleidoscope-conquest",
+            "microkernel-hotswap-bench",
         ]
         actual_ids = [s.suite_id for s in bench.BENCHMARK_SUITES]
         self.assertEqual(actual_ids, expected_ids)
-        self.assertEqual(len(bench.BENCHMARK_SUITES), 7)
+        self.assertEqual(len(bench.BENCHMARK_SUITES), 8)
 
         for suite in bench.BENCHMARK_SUITES:
             source_path = REPO_ROOT / suite.source_path
@@ -172,6 +188,22 @@ class TestWave29BenchmarkAggregator(unittest.TestCase):
         self.assertIn("ms/frame", units)
         self.assertIn("µs/project", units)
 
+        # Spot-check microkernel-hotswap-bench 11 BENCH_METRIC lines
+        mk_metrics = bench.parse_benchmark_metrics(
+            "microkernel-hotswap-bench", SAMPLE_OUTPUTS["microkernel-hotswap-bench"]
+        )
+        self.assertEqual(len(mk_metrics), 11)
+        self.assertEqual(mk_metrics[0].label, "direct_switch_sync_ipc")
+        self.assertAlmostEqual(mk_metrics[0].value, 113.64)
+        self.assertEqual(mk_metrics[0].unit, "ns/op")
+        self.assertIn("8799735 ops/s", mk_metrics[0].secondary)
+        self.assertEqual(mk_metrics[4].label, "zc_pipe_page_flip_splice")
+        self.assertEqual(mk_metrics[4].unit, "ns/page")
+        self.assertIn("bytes_copied=0", mk_metrics[4].secondary)
+        self.assertEqual(mk_metrics[9].label, "time_travel_instant_rewind")
+        self.assertEqual(mk_metrics[9].unit, "µs/rewind")
+        self.assertIn("0.63% of 2000 µs SLA budget", mk_metrics[9].secondary)
+
         # Spot-check generic BENCH line support
         generic = bench.parse_benchmark_metrics(
             "custom", "BENCH memcpy_fast: 12.34 µs/op | 456.78 MB/s\n"
@@ -190,11 +222,11 @@ class TestWave29BenchmarkAggregator(unittest.TestCase):
             passing_results, root=REPO_ROOT, mode="release", generated_at="2026-12-03T20:00:00Z"
         )
         self.assertEqual(report["overall_status"], "PASS")
-        self.assertEqual(report["summary"]["suites_total"], 7)
-        self.assertEqual(report["summary"]["suites_passed"], 7)
+        self.assertEqual(report["summary"]["suites_total"], 8)
+        self.assertEqual(report["summary"]["suites_passed"], 8)
         self.assertEqual(report["summary"]["suites_failed"], 0)
         self.assertEqual(report["summary"]["tests_failed"], 0)
-        self.assertEqual(report["summary"]["tests_passed"], 30)
+        self.assertEqual(report["summary"]["tests_passed"], 39)
 
         # Inject one failing suite
         failing_results = list(passing_results)
@@ -208,7 +240,7 @@ class TestWave29BenchmarkAggregator(unittest.TestCase):
             failing_results, root=REPO_ROOT, mode="release", generated_at="2026-12-03T20:00:00Z"
         )
         self.assertEqual(failed_report["overall_status"], "FAIL")
-        self.assertEqual(failed_report["summary"]["suites_passed"], 6)
+        self.assertEqual(failed_report["summary"]["suites_passed"], 7)
         self.assertEqual(failed_report["summary"]["suites_failed"], 1)
         self.assertEqual(failed_report["summary"]["tests_failed"], 1)
 
@@ -233,7 +265,7 @@ class TestWave29BenchmarkAggregator(unittest.TestCase):
             self.assertEqual(rc, 0)
             dry_data = json.loads(dry_json.read_text(encoding="utf-8"))
             self.assertEqual(dry_data["overall_status"], "DRY_RUN")
-            self.assertEqual(dry_data["summary"]["suites_total"], 7)
+            self.assertEqual(dry_data["summary"]["suites_total"], 8)
 
             # 2. Parse-only mode from JSON fixture
             fixture_json = tmp_path / "captured.json"
@@ -256,8 +288,8 @@ class TestWave29BenchmarkAggregator(unittest.TestCase):
 
             parsed = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(parsed["overall_status"], "PASS")
-            self.assertEqual(parsed["summary"]["suites_passed"], 7)
-            self.assertGreater(parsed["summary"]["metrics_parsed"], 33)
+            self.assertEqual(parsed["summary"]["suites_passed"], 8)
+            self.assertGreater(parsed["summary"]["metrics_parsed"], 44)
 
             md_text = out_md.read_text(encoding="utf-8")
             self.assertIn("# SexOS Wave 29 Unified Performance Benchmark Report", md_text)

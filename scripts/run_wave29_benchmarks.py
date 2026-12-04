@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Wave 29/39 Unified Performance Benchmark Aggregator for SexOS.
+"""Wave 29/39/44 Unified Performance Benchmark Aggregator for SexOS.
 
-Compiles and runs all 7 release/optimized benchmark suites (`--nocapture`):
-1. `display-and-ipc`       (`tests/bench_display_and_ipc.rs` via `rustc -O --edition=2021 --test`)
-2. `kaleidoscope`          (`crates/sex-web/tests/bench_kaleidoscope.rs` via `cargo test --release`)
-3. `storage-and-net`       (`tests/bench_storage_and_net.rs` via `rustc -O --edition=2021 --test`)
-4. `studio`                (`apps/splicy/tests/bench_studio.rs` via `cargo test --release`)
-5. `ui-layout`             (`crates/weft/tests/bench_ui_layout.rs` via `cargo test --release`)
-6. `boot-dag`              (`tests/bench_boot_dag.rs` via `rustc -O --edition=2021 --test`)
-7. `kaleidoscope-conquest` (`tests/bench_kaleidoscope_conquest.rs` via `rustc -O --edition=2021 --test`)
+Compiles and runs all 8 release/optimized host-side benchmark suites (`--nocapture`):
+1. `display-and-ipc`           (`tests/bench_display_and_ipc.rs` via `rustc -O --edition=2021 --test`)
+2. `kaleidoscope`              (`crates/sex-web/tests/bench_kaleidoscope.rs` via `cargo test --release`)
+3. `storage-and-net`           (`tests/bench_storage_and_net.rs` via `rustc -O --edition=2021 --test`)
+4. `studio`                    (`apps/splicy/tests/bench_studio.rs` via `cargo test --release`)
+5. `ui-layout`                 (`crates/weft/tests/bench_ui_layout.rs` via `cargo test --release`)
+6. `boot-dag`                  (`tests/bench_boot_dag.rs` via `rustc -O --edition=2021 --test`)
+7. `kaleidoscope-conquest`     (`tests/bench_kaleidoscope_conquest.rs` via `rustc -O --edition=2021 --test`)
+8. `microkernel-hotswap-bench` (`tests/bench_microkernel_supremacy.rs` via `rustc -O --edition=2021 --test`)
 
 Captures stdout/stderr and per-suite timing, parses reported benchmark metric
-lines (including `[bench_...]`, `[proof_...]`, `[BENCH ...]`, and `BENCH ...`
-formats) plus Rust libtest pass/fail counts, checks overall pass status (7/7
-suites PASS, 0 failures), and emits machine-readable JSON and executive
-Markdown reports.
+lines (including `[bench_...]`, `[proof_...]`, `[BENCH ...]`, `BENCH ...`, and
+`BENCH_METRIC ...` formats) plus Rust libtest pass/fail counts, checks overall
+pass status (8/8 suites PASS, 0 failures), and emits machine-readable JSON and
+executive Markdown reports.
 """
 from __future__ import annotations
 
@@ -51,7 +52,7 @@ TEST_RESULT_RE = re.compile(
 # Metric extraction patterns (order matters: more specific first)
 TAGGED_LINE_RE = re.compile(r"^\s*\[(bench_[^\]]+|proof_[^\]]+)\]\s*(.+)$")
 BENCH_SECTION_RE = re.compile(r"^\s*\[BENCH\s+(\d+)\]\s*(.+?):?\s*$")
-GENERIC_BENCH_RE = re.compile(r"^\s*BENCH(?:\s+|\s*[:|]\s*)(.+)$")
+GENERIC_BENCH_RE = re.compile(r"^\s*BENCH(?:_METRIC)?(?:\s+|\s*[:|]\s*)(.+)$")
 
 # Common numeric measurement patterns
 US_UNIT_RE = re.compile(
@@ -196,6 +197,14 @@ BENCHMARK_SUITES: Tuple[BenchmarkSuite, ...] = (
         source_path="tests/bench_kaleidoscope_conquest.rs",
         runner="rustc",
         description="ES2024 component bundle parse, RFC 8259 JSON round-trip, AES-256-GCM WebCrypto, 200-item Flexbox, CSS4 math/selectors, RFC 1952 GZIP inflate, WGSL PBR shader parse, and 1,000-node Three.js frustum cull & sort.",
+    ),
+    BenchmarkSuite(
+        suite_id="microkernel-hotswap-bench",
+        name="Microkernel Fast-Path IPC, Scheduling, ZC Splice, TLB & Live Hotswap (Host -O)",
+        category="microkernel-hotswap",
+        source_path="tests/bench_microkernel_supremacy.rs",
+        runner="rustc",
+        description="Host-side compiled release (-O) microbenchmark suite for direct-switch IPC, io_uring batched async IPC, P/E-core EDF scheduler, per-core slab/cap cache, zero-copy page-flip splice, coalesced TLB shootdown, SXSX/SXKC SHA-256 capsules, Time-Travel instant rewind (<2 ms), and O(1) capability membrane revocation.",
     ),
 )
 
@@ -362,6 +371,8 @@ def _extract_kv_bench_measurement(body: str) -> Optional[Tuple[str, float, str, 
                 extras.append(f"{kv['throughput_mb_s']} MB/s")
             if "pct_budget" in kv and "budget_240hz_us" in kv:
                 extras.append(f"{kv['pct_budget']} of 240Hz {kv['budget_240hz_us']} µs budget")
+            elif "pct_budget" in kv and "sla_budget_us" in kv:
+                extras.append(f"{kv['pct_budget']} of {kv['sla_budget_us']} µs SLA budget")
             elif "pct_budget" in kv:
                 extras.append(f"{kv['pct_budget']} of budget")
             if "ratio" in kv:
@@ -370,7 +381,28 @@ def _extract_kv_bench_measurement(body: str) -> Optional[Tuple[str, float, str, 
                 extras.append(f"{kv['structs']} structs, {kv['bindings']} bindings")
             return label, val, f"µs/{suffix}", "; ".join(extras)
 
-    # 2. Throughput in evals/sec (`evals_per_sec`)
+    # 1b. Nanosecond latency metrics (`ns_per_<unit>`)
+    for key, raw_val in kv.items():
+        if key.startswith("ns_per_"):
+            suffix = key[len("ns_per_"):]
+            try:
+                val = float(raw_val)
+            except ValueError:
+                continue
+            extras = []
+            if "ops_per_sec" in kv:
+                extras.append(f"{kv['ops_per_sec']} ops/s")
+            if "pages_per_sec" in kv:
+                extras.append(f"{kv['pages_per_sec']} pages/s")
+            if "bytes_copied" in kv:
+                extras.append(f"bytes_copied={kv['bytes_copied']}")
+            if "ipis_saved" in kv:
+                extras.append(f"ipis_saved={kv['ipis_saved']}")
+            if "ipis_sent" in kv:
+                extras.append(f"ipis_sent={kv['ipis_sent']}")
+            return label, val, f"ns/{suffix}", "; ".join(extras)
+
+    # 2. Throughput in evals/sec, ops/sec, or pages/sec
     if "evals_per_sec" in kv:
         try:
             val = float(kv["evals_per_sec"])
@@ -380,6 +412,20 @@ def _extract_kv_bench_measurement(body: str) -> Optional[Tuple[str, float, str, 
         if "evals" in kv and "elapsed_ms" in kv:
             extras.append(f"{kv['evals']} evals in {kv['elapsed_ms']} ms")
         return label, val, "evals/s", "; ".join(extras)
+
+    if "ops_per_sec" in kv:
+        try:
+            val = float(kv["ops_per_sec"])
+        except ValueError:
+            return None
+        return label, val, "ops/s", ""
+
+    if "pages_per_sec" in kv:
+        try:
+            val = float(kv["pages_per_sec"])
+        except ValueError:
+            return None
+        return label, val, "pages/s", ""
 
     # 3. Throughput in MB/s (`throughput_mb_s`)
     if "throughput_mb_s" in kv:
@@ -1103,7 +1149,7 @@ def select_suites(suite_filters: Optional[Sequence[str]]) -> List[BenchmarkSuite
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run and aggregate all 7 SexOS release benchmark suites."
+        description="Run and aggregate all 8 SexOS release host-side benchmark suites."
     )
     parser.add_argument(
         "--root",
