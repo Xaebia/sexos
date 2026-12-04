@@ -780,6 +780,18 @@ path = "fuzz_targets/fuzz_patchwork_canary_usb_acpi.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "fuzz_direct_ipc_iouring_slab"
+path = "fuzz_targets/fuzz_direct_ipc_iouring_slab.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_pe_sched_dma_splice_tlb_rt"
+path = "fuzz_targets/fuzz_pe_sched_dma_splice_tlb_rt.rs"
+test = false
+doc = false
+
 
 
 
