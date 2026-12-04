@@ -768,6 +768,18 @@ path = "fuzz_targets/fuzz_server_hotswap_states.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "fuzz_sxkc_kernel_handoff_iommu"
+path = "fuzz_targets/fuzz_sxkc_kernel_handoff_iommu.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_patchwork_canary_usb_acpi"
+path = "fuzz_targets/fuzz_patchwork_canary_usb_acpi.rs"
+test = false
+doc = false
+
 
 
 
