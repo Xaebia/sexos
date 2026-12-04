@@ -9,6 +9,16 @@ use crate::Error;
 pub const INSTANCE_SIZE: u64 = 65536;
 pub const COPY_BATCH_BYTES: u64 = 8 * 4096;
 pub const GR_CONTEXT_SLOTS: usize = 32;
+/// Exact local-VRAM scanout origins observed in the x17 R535 LG v4 trace.
+/// C67E SET_OFFSET uses 256-byte units: 0x22000 and 0x42000 respectively.
+pub const LG_ORACLE_STARTUP_ADDR: u64 = 0x0220_0000;
+pub const LG_ORACLE_MODESET_ADDR: u64 = 0x0420_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LgTwoSurfaceLayout {
+    pub startup_4k: Range,
+    pub modeset_1080: Range,
+}
 
 // The ONN R535 second-stage stream binds C67E A8R8G8B8 (format 0xcf).
 // Every visible pixel must carry opaque alpha, including the black bar.
@@ -334,6 +344,7 @@ pub struct DisplayVram {
     copy_batch: Option<Range>,
     gr_context: [Option<Range>; GR_CONTEXT_SLOTS],
     scanout: Option<LinearScanout>,
+    startup_scanout: Option<LinearScanout>,
     sync: Option<crate::display_notifier::SyncPage>,
 }
 
@@ -342,11 +353,13 @@ impl DisplayVram {
 
     pub(crate) fn instance_mut(&mut self) -> Option<&mut DisplayInstance> { self.instance.as_mut() }
 
-    fn reservations(&self) -> [Option<Range>; 4 + GR_CONTEXT_SLOTS] {
-        let mut all = [None; 4 + GR_CONTEXT_SLOTS];
-        all[..4].copy_from_slice(&[self.instance().map(DisplayInstance::extent), self.copy_batch,
-            self.scanout.as_ref().map(LinearScanout::extent), self.sync.as_ref().map(|p| p.extent())]);
-        all[4..].copy_from_slice(&self.gr_context);
+    fn reservations(&self) -> [Option<Range>; 5 + GR_CONTEXT_SLOTS] {
+        let mut all = [None; 5 + GR_CONTEXT_SLOTS];
+        all[..5].copy_from_slice(&[self.instance().map(DisplayInstance::extent), self.copy_batch,
+            self.scanout.as_ref().map(LinearScanout::extent),
+            self.startup_scanout.as_ref().map(LinearScanout::extent),
+            self.sync.as_ref().map(|p| p.extent())]);
+        all[5..].copy_from_slice(&self.gr_context);
         all
     }
 
@@ -466,6 +479,70 @@ impl DisplayVram {
         Ok(self.scanout.insert(LinearScanout { extent, pitch_bytes, width, height, content: ScanoutContent::Unstaged }))
     }
 
+    /// Reserve the exact two local-VRAM scanouts observed on the x17's R535
+    /// LG 4K startup followed by its 1080p modeset. This is an explicit
+    /// diagnostic path: the ordinary one-surface allocator is unchanged.
+    /// Both reservations are committed atomically and remain pinned for the
+    /// complete GPU epoch, including a partial display failure. The caller
+    /// must supply a complete same-epoch live-allocation inventory.
+    pub fn reserve_lg_oracle_two_scanouts(
+        &mut self, info: &StaticInfo, firmware_start: u64, live: Option<&[Range]>,
+    ) -> Result<LgTwoSurfaceLayout, Error> {
+        let live = live.ok_or(Error::Gsp("unknown live VRAM allocations"))?;
+        if self.scanout.is_some() || self.startup_scanout.is_some()
+            || self.instance.as_ref().is_some_and(|i| i.ramht_attempted || i.channels_reserved)
+            || live.iter().any(|r| r.size == 0 || r.addr.checked_add(r.size).is_none())
+        {
+            return Err(Error::Gsp("LG two-surface reservation unavailable"));
+        }
+        let make = |addr: u64, width: u16, height: u16| -> Result<LinearScanout, Error> {
+            let pitch_bytes = (u32::from(width) * 4).next_multiple_of(64);
+            let visible = u64::from(pitch_bytes) * u64::from(height);
+            let size = visible.next_multiple_of(INSTANCE_SIZE);
+            let end = addr.checked_add(size)
+                .ok_or(Error::Gsp("LG scanout extent overflow"))?;
+            let limit = firmware_start.min(info.fb_length).min(1 << 37);
+            if addr % INSTANCE_SIZE != 0 || end > limit || end == 0
+                || !info.regions().iter().any(|r| r.display_heap_eligible()
+                    && addr >= r.base && end - 1 <= r.limit)
+                || live.iter().copied().chain(self.reservations().into_iter().flatten())
+                    .any(|r| r.addr < end && addr < r.end())
+            {
+                return Err(Error::Gsp("LG scanout placement unavailable"));
+            }
+            Ok(LinearScanout { extent: Range { addr, size }, pitch_bytes,
+                width, height, content: ScanoutContent::Unstaged })
+        };
+        let startup = make(LG_ORACLE_STARTUP_ADDR, 3840, 2160)?;
+        let modeset = make(LG_ORACLE_MODESET_ADDR, 1920, 1080)?;
+        if startup.extent.addr < modeset.extent.end()
+            && modeset.extent.addr < startup.extent.end()
+        {
+            return Err(Error::Gsp("LG scanout extents overlap"));
+        }
+        let layout = LgTwoSurfaceLayout { startup_4k: startup.extent,
+            modeset_1080: modeset.extent };
+        self.startup_scanout = Some(startup);
+        self.scanout = Some(modeset);
+        Ok(layout)
+    }
+
+    /// The 4K surface is retained independently from the normal 1080p slot.
+    pub fn lg_startup_layout(&self) -> Option<(Range, u32, u16, u16)> {
+        self.startup_scanout.as_ref().map(|s| (s.extent, s.pitch_bytes, s.width, s.height))
+    }
+
+    /// Only a fully staged 4K image can be offered for a future R535 binding.
+    /// This does not itself install a RAMHT context or publish a display PUT.
+    pub fn lg_startup_image(&self, context: u32) -> Result<crate::scanout::LinearImage, Error> {
+        let surface = self.startup_scanout.as_ref()
+            .ok_or(Error::Gsp("missing LG startup scanout reservation"))?;
+        if context == 0 || surface.content != ScanoutContent::TestBars {
+            return Err(Error::Gsp("LG startup scanout is not complete"));
+        }
+        Ok(surface.r535_absolute_image(context))
+    }
+
     /// Write and verify an opaque eight-bar ARGB test image, zeroing row and allocation
     /// padding. Call before binding the image or reserving display channels.
     ///
@@ -476,42 +553,28 @@ impl DisplayVram {
     pub unsafe fn stage_scanout_test_pattern(
         &mut self, m: &mut impl crate::Mmio, scratch: &mut [u8; crate::copy_vm::PAGE_BYTES],
     ) -> Result<(), Error> {
-        use crate::{copy_vm::PAGE_BYTES, pramin};
         if self.instance.as_ref().is_some_and(|i| i.ramht_attempted || i.channels_reserved) {
             return Err(Error::Gsp("display scanout may already be bound"));
         }
         let surface = self.scanout.as_mut().ok_or(Error::Gsp("missing linear scanout reservation"))?;
-        if surface.content != ScanoutContent::Unstaged {
-            return Err(Error::Gsp("scanout test pattern already attempted"));
-        }
-        let extent = surface.extent;
-        let page = PAGE_BYTES as u64;
-        let width = u64::from(surface.width);
-        let pitch = u64::from(surface.pitch_bytes);
-        let visible = pitch * u64::from(surface.height);
-        let end = extent.addr.checked_add(extent.size)
-            .filter(|&end| end <= 1 << 37)
-            .ok_or(Error::Gsp("scanout test pattern outside PRAMIN VRAM"))?;
-        if width == 0 || visible == 0 || pitch < width * 4 || pitch % 64 != 0
-            || visible > extent.size || extent.addr % page != 0 || extent.size % page != 0 {
-            return Err(Error::Gsp("invalid scanout test pattern layout"));
-        }
+        unsafe { stage_test_pattern_surface(surface, m, scratch) }
+    }
 
-        surface.content = ScanoutContent::Incomplete;
-        for offset in (0..extent.size).step_by(PAGE_BYTES) {
-            scratch.fill(0);
-            for (word_index, word) in scratch.chunks_exact_mut(4).enumerate() {
-                let byte = offset + word_index as u64 * 4;
-                if byte >= visible { break; }
-                let x = (byte % pitch) / 4;
-                if x < width {
-                    word.copy_from_slice(&scanout_bar_pixel(x, width).to_le_bytes());
-                }
-            }
-            unsafe { pramin::stage_page(m, extent.addr..end, extent.addr + offset, scratch) }?;
+    /// Stage bars on the independently owned 4K startup surface. This never
+    /// changes the ordinary 1080p surface or its content state.
+    ///
+    /// # Safety
+    /// Hold the same exclusive GPU epoch and PRAMIN selector as
+    /// `stage_scanout_test_pattern`. No display channel may have been bound.
+    pub unsafe fn stage_lg_startup_test_pattern(
+        &mut self, m: &mut impl crate::Mmio, scratch: &mut [u8; crate::copy_vm::PAGE_BYTES],
+    ) -> Result<(), Error> {
+        if self.instance.as_ref().is_some_and(|i| i.ramht_attempted || i.channels_reserved) {
+            return Err(Error::Gsp("display scanout may already be bound"));
         }
-        surface.content = ScanoutContent::TestBars;
-        Ok(())
+        let surface = self.startup_scanout.as_mut()
+            .ok_or(Error::Gsp("missing LG startup scanout reservation"))?;
+        unsafe { stage_test_pattern_surface(surface, m, scratch) }
     }
 
     /// Stage one ordered 1920x1080 XRGB desktop strip into an unpublished
@@ -762,6 +825,45 @@ impl DisplayVram {
     }
 }
 
+/// Write one not-yet-bound surface. A failed page remains `Incomplete` and
+/// therefore unbindable, while the reservation itself stays with the owner.
+unsafe fn stage_test_pattern_surface(
+    surface: &mut LinearScanout, m: &mut impl crate::Mmio,
+    scratch: &mut [u8; crate::copy_vm::PAGE_BYTES],
+) -> Result<(), Error> {
+    use crate::{copy_vm::PAGE_BYTES, pramin};
+    if surface.content != ScanoutContent::Unstaged {
+        return Err(Error::Gsp("scanout test pattern already attempted"));
+    }
+    let extent = surface.extent;
+    let page = PAGE_BYTES as u64;
+    let width = u64::from(surface.width);
+    let pitch = u64::from(surface.pitch_bytes);
+    let visible = pitch * u64::from(surface.height);
+    let end = extent.addr.checked_add(extent.size)
+        .filter(|&end| end <= 1 << 37)
+        .ok_or(Error::Gsp("scanout test pattern outside PRAMIN VRAM"))?;
+    if width == 0 || visible == 0 || pitch < width * 4 || pitch % 64 != 0
+        || visible > extent.size || extent.addr % page != 0 || extent.size % page != 0 {
+        return Err(Error::Gsp("invalid scanout test pattern layout"));
+    }
+    surface.content = ScanoutContent::Incomplete;
+    for offset in (0..extent.size).step_by(PAGE_BYTES) {
+        scratch.fill(0);
+        for (word_index, word) in scratch.chunks_exact_mut(4).enumerate() {
+            let byte = offset + word_index as u64 * 4;
+            if byte >= visible { break; }
+            let x = (byte % pitch) / 4;
+            if x < width {
+                word.copy_from_slice(&scanout_bar_pixel(x, width).to_le_bytes());
+            }
+        }
+        unsafe { pramin::stage_page(m, extent.addr..end, extent.addr + offset, scratch) }?;
+    }
+    surface.content = ScanoutContent::TestBars;
+    Ok(())
+}
+
 fn find_extent(info: &StaticInfo, limit: u64, live: Option<&[Range]>, exclusions: impl Iterator<Item = Range> + Clone,
                bytes: u64, alignment: u64) -> Result<Range, Error> {
     let live = live.ok_or(Error::Gsp("unknown live VRAM allocations"))?;
@@ -919,6 +1021,23 @@ mod gr_context_tests {
         assert_eq!(owner.staged_scanout_layout(), None);
         owner.scanout.as_mut().unwrap().content = ScanoutContent::TestBars;
         assert_eq!(owner.staged_scanout_layout(), Some((extent, 7680, 1920)));
+    }
+
+    #[test]
+    fn lg_startup_image_requires_complete_independent_surface() {
+        let mut owner = DisplayVram::default();
+        owner.startup_scanout = Some(LinearScanout {
+            extent: Range { addr: LG_ORACLE_STARTUP_ADDR, size: 0x1fb_0000 },
+            pitch_bytes: 15_360, width: 3840, height: 2160,
+            content: ScanoutContent::Unstaged,
+        });
+        assert!(owner.lg_startup_image(0xfa00_0000).is_err());
+        owner.startup_scanout.as_mut().unwrap().content = ScanoutContent::TestBars;
+        assert!(owner.lg_startup_image(0).is_err());
+        let image = owner.lg_startup_image(0xfa00_0000).unwrap();
+        assert_eq!((image.context, image.offset, image.allocation_bytes, image.pitch_bytes),
+            (0xfa00_0000, LG_ORACLE_STARTUP_ADDR, 0x1fb_0000, 15_360));
+        assert_eq!(owner.staged_scanout_layout(), None);
     }
 
     fn host_region() -> StaticInfo {
