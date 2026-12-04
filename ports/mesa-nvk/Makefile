@@ -14,13 +14,19 @@ $(OUT):
 $(OUT)/%.o: %.c identity.h | $(OUT)
 	$(TARGET_CC) $(WARN) $(TARGET_FLAGS) -c $< -o $@
 
-$(OUT)/libsexos_nvk_discovery.a: $(OUT)/identity.o $(OUT)/request.o
+$(OUT)/libsexos_nvk_discovery.a: $(OUT)/identity.o $(OUT)/request.o $(OUT)/resource.o $(OUT)/resource_reply.o
 	$(TARGET_AR) rcs $@ $^
+
+$(OUT)/resource.o $(OUT)/resource_reply.o: resource.h
 
 $(OUT)/test_identity: test_identity.c identity.c identity.h | $(OUT)
 	$(HOST_CC) $(WARN) test_identity.c identity.c -o $@
 
-check: all $(OUT)/test_identity
+$(OUT)/test_resource: test_resource.c resource_reply.c resource.h | $(OUT)
+	$(HOST_CC) $(WARN) test_resource.c resource_reply.c -o $@
+
+check: all $(OUT)/test_identity $(OUT)/test_resource
+	$(OUT)/test_resource
 	$(OUT)/test_identity
 
 .PHONY: all check
