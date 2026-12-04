@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Unified Next-Wave Gate Runner for SexOS.
 
-Single-command stdlib-only CLI runner that executes all 20 core SexOS Python
+Single-command stdlib-only CLI runner that executes all 21 core SexOS Python
 guardrail, proof, scoreboard, binary-budget, x17-proof, crash-recovery,
 readiness-audit, UI-naming, trend-tracker, license/bridge, resource-efficiency,
 competitive-matrix, architecture-invariants, RC-release-gate,
-kaleidoscope-conquest, GA-1.0-signoff, and gate-runner self-verification test suites.
+kaleidoscope-conquest, GA-1.0-signoff, zero-reboot-hotswap, and gate-runner
+self-verification test suites.
 
 Records per-suite pass/fail/skipped status, test count, and duration_ms,
 supports `--fast` (skipping slow ~30s proof suites when iterating) and
@@ -205,12 +206,20 @@ DEFAULT_SUITES: Tuple[GateSuite, ...] = (
         description="SexOS 1.0 GA sign-off invariants: 3/3 efficiency GREEN (>=30 SharedFontPool clients), valid aarch64-sex.json, 5 zero-unsafe aarch64 HAL files, 4 release scripts, >=83 seeded CI fuzz bins, and >=11 formal proof suites.",
     ),
     GateSuite(
+        suite_id="zero-reboot-hotswap",
+        name="Wave 44 Zero-Reboot Hotswap & Fast-IPC Gate",
+        category="hotswap",
+        path="scripts/tests/test_zero_reboot_hotswap_gate.py",
+        slow=False,
+        description="Waves 40-43 invariants: 11 sex-hotswap modules + 9 sex-ipc-fast modules (#![forbid(unsafe_code)] + no_std), 11 server hotswap capsules, canonical UI terminology, and 3 zero-unsafe E2E suites.",
+    ),
+    GateSuite(
         suite_id="gate-runner-self",
         name="Unified Gate Runner Self-Tests",
         category="assurance",
         path="scripts/tests/test_run_next_wave_gates.py",
         slow=False,
-        description="Self-verification of the 20-suite gate runner and executive summary generator.",
+        description="Self-verification of the 21-suite gate runner and executive summary generator.",
     ),
 )
 

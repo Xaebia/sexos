@@ -21,7 +21,7 @@ import run_next_wave_gates as gates  # noqa: E402
 class TestSuiteDiscoveryAndFiltering(unittest.TestCase):
     def test_discover_live_repo_suites_all_exist(self) -> None:
         discovered = gates.discover_suites(ROOT)
-        self.assertEqual(len(discovered), 20, "Expected 20 registered core gate suites")
+        self.assertEqual(len(discovered), 21, "Expected 21 registered core gate suites")
         self.assertEqual(len(discovered), len(gates.DEFAULT_SUITES))
         missing = [suite.suite_id for suite, exists in discovered if not exists]
         self.assertEqual(missing, [], f"Registered suites missing on disk: {missing}")
@@ -44,6 +44,7 @@ class TestSuiteDiscoveryAndFiltering(unittest.TestCase):
         self.assertIn("rc-release-gate", ids)
         self.assertIn("kaleidoscope-conquest", ids)
         self.assertIn("ga-1-0-signoff", ids)
+        self.assertIn("zero-reboot-hotswap", ids)
         self.assertIn("gate-runner-self", ids)
 
         eff_suite = next(s for s, _ in discovered if s.suite_id == "resource-efficiency")
@@ -76,6 +77,11 @@ class TestSuiteDiscoveryAndFiltering(unittest.TestCase):
         self.assertEqual(ga_suite.category, "release")
         self.assertEqual(ga_suite.path, "scripts/tests/test_wave39_ga_gate.py")
 
+        hotswap_suite = next(s for s, _ in discovered if s.suite_id == "zero-reboot-hotswap")
+        self.assertFalse(hotswap_suite.slow)
+        self.assertEqual(hotswap_suite.category, "hotswap")
+        self.assertEqual(hotswap_suite.path, "scripts/tests/test_zero_reboot_hotswap_gate.py")
+
         self_suite = next(s for s, _ in discovered if s.suite_id == "gate-runner-self")
         self.assertFalse(self_suite.slow)
         self.assertEqual(self_suite.path, "scripts/tests/test_run_next_wave_gates.py")
@@ -98,8 +104,9 @@ class TestSuiteDiscoveryAndFiltering(unittest.TestCase):
         self.assertIn("rc-release-gate", run_ids)
         self.assertIn("kaleidoscope-conquest", run_ids)
         self.assertIn("ga-1-0-signoff", run_ids)
+        self.assertIn("zero-reboot-hotswap", run_ids)
         self.assertIn("gate-runner-self", run_ids)
-        self.assertEqual(len(to_run), 18)
+        self.assertEqual(len(to_run), 19)
         self.assertEqual(len(skipped), 2)
         self.assertTrue(all(not s.slow for s in to_run))
         self.assertTrue(all(s.slow for s, _ in skipped))
@@ -171,6 +178,14 @@ class TestSuiteDiscoveryAndFiltering(unittest.TestCase):
             selected_suites=["browser"],
         )
         self.assertEqual([s.suite_id for s in to_run_browser], ["kaleidoscope-conquest"])
+
+        # Hotswap category selector
+        to_run_hotswap, _ = gates.filter_suites(
+            gates.DEFAULT_SUITES,
+            fast=False,
+            selected_suites=["hotswap"],
+        )
+        self.assertEqual([s.suite_id for s in to_run_hotswap], ["zero-reboot-hotswap"])
 
         # Filename selector combined with --fast
         to_run_file, skipped_file = gates.filter_suites(
