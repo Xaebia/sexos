@@ -14,6 +14,9 @@ pub mod chord_engine;
 #[path = "pointer_accel.rs"]
 #[allow(dead_code)]
 pub mod pointer_accel;
+#[path = "hotswap_state.rs"]
+#[allow(dead_code)]
+pub mod hotswap_state;
 
 /// Maximum number of configurable keymap layers (0 = base, 1..7 = overlays).
 pub const MAX_LAYERS: usize = 8;
