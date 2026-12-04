@@ -105,6 +105,11 @@ fn asus_wmnb_end_to_end() {
     assert_eq!(as_int(eval(&aml, "\\_SB.ATKD.RSOC", vec![])), 80);
 
     assert_eq!(asus::kbd_level(&mut fw, &inv), Some(0));
+    // Events are held back until WEFF(1) enables the block.
+    assert!(asus::set_kbd_level(&mut fw, &inv, 1));
+    assert!(!NOTIFIED.lock().unwrap().contains(&0xFF));
+    let we = wmi::enable_name(asus::EVENT_NOTIFY);
+    eval(&aml, &format!("\\_SB.ATKD.{}", std::str::from_utf8(&we).unwrap()), vec![int(1)]);
     assert!(asus::set_kbd_level(&mut fw, &inv, 2));
     assert_eq!(asus::kbd_level(&mut fw, &inv), Some(2));
 

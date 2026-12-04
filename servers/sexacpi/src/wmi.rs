@@ -267,6 +267,12 @@ impl Asus {
         let (dev, block) = devices.iter().find_map(|d| d.block(&guids::ASUS_MGMT).map(|b| (d, b)))?;
         let method = block.method_name()?;
         let event = devices.iter().find_map(|d| d.block(&guids::ASUS_EVENT).and_then(|b| b.notify_id()).map(|n| (d.path.clone(), n)));
+        // Firmware may hold events back until `WExx(1)` enables the block (xx = notify id).
+        let events_enabled = event.as_ref().map(|(dev, n)| {
+            let name = wmi_data::enable_name(*n);
+            let name = core::str::from_utf8(&name).unwrap_or("WEFF");
+            bounded(|| crate::eval_result(aml, dev, name, alloc::vec![WrappedObject::new(Object::Integer(1))])).is_ok()
+        });
         let mut fw = Wmnb { aml, dev: &dev.path, method };
         let Some(inventory) = asus::probe(&mut fw) else {
             serial_println!("[sexacpi.asus] path={} method={} answered=0", dev.path, core::str::from_utf8(&method).unwrap_or("?"));
@@ -276,11 +282,12 @@ impl Asus {
         let mode = inventory.policy
             .and_then(|p| asus::read(&mut fw, &inventory, p.device()).and_then(|v| p.mode(v & 0xFF)))
             .unwrap_or(asus::Mode::Balanced);
-        serial_println!("[sexacpi.asus] path={} method={} read={} spec={:#x} policy={} mode={} charge_limit={} kbd_light={} kbd={} fans={}{}{} hotkeys={}",
+        serial_println!("[sexacpi.asus] path={} method={} read={} spec={:#x} policy={} mode={} charge_limit={} kbd_light={} kbd={} fans={}{}{} hotkeys={} events_enabled={}",
             dev.path, core::str::from_utf8(&method).unwrap_or("?"), if inventory.read_method == asus::DSTS { "DSTS" } else { "DCTS" },
             inventory.spec.unwrap_or(0), match inventory.policy { Some(asus::Policy::Tuf) => "tuf", Some(asus::Policy::Vivo) => "vivo", None => "none" },
             mode.name(), inventory.charge_limit as u8, inventory.kbd_light as u8, kbd,
-            inventory.fans[0] as u8, inventory.fans[1] as u8, inventory.fans[2] as u8, event.is_some() as u8);
+            inventory.fans[0] as u8, inventory.fans[1] as u8, inventory.fans[2] as u8, event.is_some() as u8,
+            events_enabled.map_or(-1, |e| e as i8));
         let mut a = Self { dev: dev.path.clone(), method, event, inventory, mode, kbd, kbd_on: kbd.max(1), kbd_before_sleep: None, reads: 0 };
         a.refresh(aml);
         Some(a)
