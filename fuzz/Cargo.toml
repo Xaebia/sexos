@@ -756,6 +756,18 @@ path = "fuzz_targets/fuzz_chaos_recovery_paths.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "fuzz_sxsx_capsule_coordinator"
+path = "fuzz_targets/fuzz_sxsx_capsule_coordinator.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_server_hotswap_states"
+path = "fuzz_targets/fuzz_server_hotswap_states.rs"
+test = false
+doc = false
+
 
 
 
