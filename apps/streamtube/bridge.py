@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """YouTube metadata and bounded MP4 cache for the SexOS Stream Tube client."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from html import unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +27,7 @@ CAPTION_LANG = re.compile(r"[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,10}){0,3}")
 MAX_SOURCE_MIB = 96
 SEGMENT_SECONDS = 30
 MAX_SEGMENTS = 24 * 60 * 60 // SEGMENT_SECONDS
+WHOLE_PLAYBACK_SECONDS = 15 * 60
 MAX_VIDEO = 128 * 1024 * 1024
 MAX_CACHE = 768 * 1024 * 1024
 MAX_SUBTITLES = 2 * 1024 * 1024
@@ -48,6 +49,7 @@ class Media:
     audio: bool = False
     skip: bool = False
     segment: int | None = None
+    auto: bool = False
 
     @property
     def filename(self):
@@ -82,8 +84,21 @@ class MediaTooLarge(ValueError):
     pass
 
 
+class PlaybackNeedsSegments(MediaTooLarge):
+    pass
+
+
 class SegmentUnavailable(ValueError):
     pass
+
+
+@dataclass
+class MediaJob:
+    future: Future
+    finished: float | None = None
+
+    def mark_finished(self, _):
+        self.finished = monotonic()
 
 
 @dataclass
@@ -129,8 +144,9 @@ def media_for(resource, item, params):
                 or not re.fullmatch(r"[0-9]{1,4}", value) or int(value) >= MAX_SEGMENTS):
             return None
         segment = int(value)
+    auto = resource == "prepare" and segment is None and not audio and params.get("auto") == ["1"]
     return Media(video_id, 360 if audio else int(quality), audio,
-                 segment is None and params.get("skip") == ["1"], segment)
+                 segment is None and params.get("skip") == ["1"], segment, auto)
 
 
 def run_ytdlp(*args, timeout=20):
@@ -150,6 +166,25 @@ def run_ytdlp(*args, timeout=20):
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command, output, errors)
         return output
+
+
+def require_whole_playback(media):
+    # Inspect the selected compatible source without downloading it. The segment selector
+    # keeps the same codec/height rules and does not filter on whole-source file size.
+    source = replace(media, segment=0)
+    metadata = json.loads(run_ytdlp(
+        "--no-playlist", "--skip-download", "-f", source.formats,
+        "--print", "%(.{duration,filesize,filesize_approx,requested_formats})j",
+        "--", media.watch_url,
+    ))
+    duration = metadata.get("duration")
+    parts = metadata.get("requested_formats") or [metadata]
+    sizes = [part.get("filesize") or part.get("filesize_approx") for part in parts]
+    sizes = [size for size in sizes if isinstance(size, (int, float))]
+    if ((isinstance(duration, (int, float)) and duration > WHOLE_PLAYBACK_SECONDS)
+            or any(size > MAX_SOURCE_MIB * 1024 * 1024 for size in sizes)
+            or sum(sizes) > MAX_VIDEO):
+        raise PlaybackNeedsSegments
 
 
 def field(value):
@@ -356,14 +391,16 @@ class Bridge(ThreadingHTTPServer):
                     return 200, duration
             now = monotonic()
             self.jobs = {key: entry for key, entry in self.jobs.items()
-                         if not entry[0].done() or now - entry[1] < 30}
+                         if entry.finished is None or now - entry.finished < 30}
             if media in self.jobs:
-                job, _ = self.jobs[media]
+                job = self.jobs[media].future
                 if not job.done():
                     return 202, b"Preparing media on the Mac..."
                 if error := job.exception():
                     if isinstance(error, SegmentUnavailable):
                         return 416, b"This segment is outside the video duration."
+                    if isinstance(error, PlaybackNeedsSegments):
+                        return 413, b"This recording needs segmented playback."
                     if isinstance(error, MediaTooLarge):
                         return 413, b"Prepared media exceeds 128 MiB. Try lower quality or audio only."
                     if isinstance(error, OSError):
@@ -372,9 +409,11 @@ class Bridge(ThreadingHTTPServer):
                         return 504, b"The Mac bridge timed out preparing this media."
                     return 502, b"The Mac bridge could not prepare this media. Try lower quality or another video."
                 del self.jobs[media]
-            if sum(not job.done() for job, _ in self.jobs.values()) >= 4:
+            if sum(not entry.future.done() for entry in self.jobs.values()) >= 4:
                 return 503, b"The video bridge is busy. Try again."
-            self.jobs[media] = self.pool.submit(self.prepare_file, media, dest), now
+            entry = MediaJob(self.pool.submit(self.prepare_file, media, dest))
+            entry.future.add_done_callback(entry.mark_finished)
+            self.jobs[media] = entry
             return 202, b"Preparing media on the Mac..."
 
     def prepare_file(self, media, dest):
@@ -385,6 +424,8 @@ class Bridge(ThreadingHTTPServer):
             raise
 
     def download(self, media, dest):
+        if media.auto:
+            require_whole_playback(media)
         self.cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.cache) as temp:
             output_pattern = str(Path(temp) / "source.%(ext)s")
@@ -406,6 +447,8 @@ class Bridge(ThreadingHTTPServer):
                                "-o", output_pattern, "--", media.watch_url, timeout=95)
             paths = result.decode().strip().splitlines()
             if not paths:
+                if media.auto:
+                    raise PlaybackNeedsSegments
                 raise ValueError("Media extraction returned no file")
             duration = None
             if media.segment is not None:

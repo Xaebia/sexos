@@ -22,6 +22,7 @@ const DEMO: &str = "aqz-KE-bpKQ";
 const MAX_QUERY: usize = 150;
 const MAX_LIBRARY: usize = 32;
 const SEGMENT_MS: u64 = 30_000;
+const WHOLE_PLAYBACK_SECONDS: u32 = 15 * 60;
 const TOPICS: &[(&str, &str)] = &[
     ("Popular", "popular youtube videos this week"),
     ("Music", "official music videos new releases"),
@@ -124,6 +125,21 @@ struct PendingMedia {
     download: bool,
     stream: Option<StreamPosition>,
     quality: u16,
+    audio_only: bool,
+    skip_sponsors: bool,
+    exchange: Option<net::Exchange>,
+}
+
+impl PendingMedia {
+    fn can_stream(&self) -> bool {
+        !self.download && !self.video.live && !self.audio_only && self.stream.is_none()
+    }
+
+    fn cancel(&mut self, window: &mut Window) {
+        if let Some(mut exchange) = self.exchange.take() {
+            exchange.cancel(window);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -166,6 +182,7 @@ struct Transfer {
 #[derive(Clone, Copy)]
 enum Auxiliary {
     Metadata,
+    WatchThumb,
     Related,
     RelatedThumb(usize),
     Chat,
@@ -433,8 +450,9 @@ impl App {
             self.detail_back = Page::Home;
             self.detail_tab = DetailTab::Video;
             self.page = Page::Detail;
-            self.start_auxiliary(window, Auxiliary::Metadata);
-            self.start(video, false);
+            ui.draw(window, self);
+            self.start_watch_data(window);
+            self.start(window, video, false);
             return;
         }
         let route = if let Some(id) = playlist_id(query) {
@@ -479,18 +497,26 @@ impl App {
         };
     }
 
-    fn start_selected(&mut self, download: bool) {
+    fn start_selected(&mut self, window: &mut Window, download: bool) {
         if let Some(video) = self.videos.get(self.selected).map(Video::copy_metadata) {
-            self.start(video, download);
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.video.id == video.id && pending.download == download)
+            {
+                return;
+            }
+            self.start(window, video, download);
         }
     }
 
-    fn start(&mut self, video: Video, download: bool) {
-        self.start_media(video, download, self.quality, None);
+    fn start(&mut self, window: &mut Window, video: Video, download: bool) {
+        self.start_media(window, video, download, self.quality, None);
     }
 
     fn start_media(
         &mut self,
+        window: &mut Window,
         video: Video,
         download: bool,
         quality: u16,
@@ -505,6 +531,9 @@ impl App {
             .into();
             return;
         }
+        if let Some(mut pending) = self.pending.take() {
+            pending.cancel(window);
+        }
         let now = sex_pdx::get_ticks();
         self.status = if stream.is_some() {
             format!("Buffering stream for {}...", video.title)
@@ -518,12 +547,25 @@ impl App {
             download,
             stream,
             quality,
+            audio_only: self.audio_only,
+            skip_sponsors: self.sponsorblock,
+            exchange: None,
         });
+    }
+
+    fn switch_to_segments(&mut self, mut pending: PendingMedia, window: &mut Window) {
+        pending.cancel(window);
+        let now = sex_pdx::get_ticks();
+        pending.next_check = now;
+        pending.deadline = now + 120_000;
+        pending.stream = Some(StreamPosition::default());
+        self.status = format!("Buffering stream for {}...", pending.video.title);
+        self.pending = Some(pending);
     }
 
     fn check_playback(&mut self, window: &mut Window) -> bool {
         let now = sex_pdx::get_ticks();
-        let Some(pending) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             return false;
         };
         if now < pending.next_check {
@@ -531,14 +573,19 @@ impl App {
             return false;
         }
         if now >= pending.deadline {
-            self.status = "Video preparation timed out.".into();
+            if pending.can_stream() {
+                self.switch_to_segments(pending, window);
+            } else {
+                pending.cancel(window);
+                self.status = "Video preparation timed out.".into();
+            }
             return true;
         }
-        if !pending.download && pending.stream.is_none() {
+        if pending.exchange.is_none() && !pending.download && pending.stream.is_none() {
             let audio = media_path(&pending.video.id, true);
             let video = media_path(&pending.video.id, false);
             if let Some(local) = [
-                if self.audio_only { &audio } else { &video },
+                if pending.audio_only { &audio } else { &video },
                 &audio,
                 &video,
             ]
@@ -548,20 +595,60 @@ impl App {
                 self.open_player(window, pending.video, local, false);
                 return true;
             }
+            if pending.can_stream() && pending.video.duration > WHOLE_PLAYBACK_SECONDS {
+                self.switch_to_segments(pending, window);
+                return true;
+            }
         }
         let options = if let Some(stream) = pending.stream {
             segment_options(pending.quality, stream.segment())
         } else {
             format!(
-                "quality={}&skip={}&audio={}&live={}",
+                "quality={}&skip={}&audio={}&live={}&auto={}",
                 pending.quality,
-                u8::from(self.sponsorblock && !pending.video.live),
-                u8::from(self.audio_only),
-                u8::from(pending.video.live)
+                u8::from(pending.skip_sponsors && !pending.video.live),
+                u8::from(pending.audio_only),
+                u8::from(pending.video.live),
+                u8::from(pending.can_stream())
             )
         };
-        let route = format!("/prepare/{}?{options}", pending.video.id);
-        match self.request(window, &route) {
+        let reply = if let Some(mut exchange) = pending.exchange.take() {
+            match exchange.poll(window) {
+                Ok(false) => {
+                    pending.exchange = Some(exchange);
+                    self.pending = Some(pending);
+                    return false;
+                }
+                Ok(true) => exchange.finish(),
+                Err(error) => Err(error),
+            }
+        } else {
+            if self.bridge.is_empty() {
+                self.status = "Set bridge address with run streamtube http://MAC-IP:8797".into();
+                return true;
+            }
+            let url = format!("{}/prepare/{}?{options}", self.bridge, pending.video.id);
+            let request = sex_fetch::Request {
+                method: "GET",
+                url: &url,
+                headers: &[],
+                body: &[],
+                trusted_origin: false,
+                referrer: None,
+            };
+            match net::Exchange::start(window, &request, None, 1024) {
+                Ok(exchange) => {
+                    pending.exchange = Some(exchange);
+                    self.pending = Some(pending);
+                    return false;
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match reply
+            .as_ref()
+            .map(|reply| (reply.head.status, reply.body.as_slice()))
+        {
             Ok((200, _)) if pending.download => {
                 let path = format!(".{}.part", pending.video.id);
                 self.status = if files::write(window, path.as_bytes(), b"").is_ok() {
@@ -570,7 +657,7 @@ impl App {
                         path,
                         next: 0,
                         options,
-                        audio_only: self.audio_only,
+                        audio_only: pending.audio_only,
                     });
                     "Downloading onto SexOS...".into()
                 } else {
@@ -602,7 +689,7 @@ impl App {
                     format!(
                         "{}/video/{}?{options}",
                         self.bridge,
-                        media_path(&pending.video.id, self.audio_only && stream.is_none())
+                        media_path(&pending.video.id, pending.audio_only && stream.is_none())
                     )
                 };
                 self.open_player(window, pending.video, &media, true);
@@ -635,8 +722,9 @@ impl App {
                     ..pending
                 })
             }
+            Ok((413 | 504, _)) if pending.can_stream() => self.switch_to_segments(pending, window),
             Ok((_, body)) => self.status = String::from_utf8_lossy(body).into_owned(),
-            Err(error) => self.status = error,
+            Err(error) => self.status = String::from_utf8_lossy(net::message(*error)).into_owned(),
         }
         true
     }
@@ -697,7 +785,9 @@ impl App {
         self.chat_next = 0;
         self.chat_mode = ChatMode::Top;
         if self.pending.as_ref().is_some_and(|entry| !entry.download) {
-            self.pending = None;
+            if let Some(mut pending) = self.pending.take() {
+                pending.cancel(window);
+            }
         }
         self.stop_engine(window);
     }
@@ -761,7 +851,7 @@ impl App {
                 paused: keep_pause && state.paused,
             };
             self.stop_engine(window);
-            self.start_media(stream.video, false, stream.quality, Some(position));
+            self.start_media(window, stream.video, false, stream.quality, Some(position));
         }
     }
 
@@ -869,7 +959,7 @@ impl App {
             if self.engine.is_some() {
                 self.toggle_pause(window);
             } else {
-                self.start_selected(false);
+                self.start_selected(window, false);
             }
             return;
         }
@@ -887,8 +977,8 @@ impl App {
         self.detail_rows.clear();
         self.detail_offset = 0;
         ui.draw(window, self);
-        self.start_auxiliary(window, Auxiliary::Metadata);
-        self.start_selected(false);
+        self.start_watch_data(window);
+        self.start_selected(window, false);
     }
 
     fn detail_tab(&mut self, tab: DetailTab) {
@@ -903,6 +993,21 @@ impl App {
         self.watch_details_loaded = false;
         self.detail_rows.retain(|(key, _)| key != "comment");
         self.start_auxiliary(window, Auxiliary::Details);
+    }
+
+    fn start_watch_data(&mut self, window: &mut Window) {
+        let needs_thumbnail = self
+            .detail
+            .and_then(|index| self.videos.get(index))
+            .is_some_and(|video| video.image.is_none());
+        self.start_auxiliary(
+            window,
+            if needs_thumbnail {
+                Auxiliary::WatchThumb
+            } else {
+                Auxiliary::Metadata
+            },
+        );
     }
 
     fn start_auxiliary(&mut self, window: &mut Window, kind: Auxiliary) {
@@ -921,6 +1026,7 @@ impl App {
         };
         let path = match kind {
             Auxiliary::Metadata => format!("/metadata/{id}?dearrow={}", u8::from(self.dearrow)),
+            Auxiliary::WatchThumb => format!("/thumb/{id}?dearrow={}", u8::from(self.dearrow)),
             Auxiliary::Related => format!("/related/{id}"),
             Auxiliary::RelatedThumb(index) => format!(
                 "/thumb/{}?dearrow={}",
@@ -993,6 +1099,10 @@ impl App {
         self.watch_details_loaded |= matches!(request.kind, Auxiliary::Details);
         let response = match response {
             Ok(reply) if reply.head.status == 200 => reply,
+            _ if matches!(request.kind, Auxiliary::WatchThumb) => {
+                self.start_auxiliary(window, Auxiliary::Metadata);
+                return false;
+            }
             _ if matches!(
                 request.kind,
                 Auxiliary::Metadata | Auxiliary::Related | Auxiliary::RelatedThumb(_)
@@ -1015,6 +1125,16 @@ impl App {
             }
         };
         match request.kind {
+            Auxiliary::WatchThumb => {
+                let limits = sex_image::Limits {
+                    max_width: 320,
+                    max_height: 180,
+                    max_pixels: 57_600,
+                    max_input_bytes: 40_000,
+                };
+                self.videos[index].image = sex_image::decode(&response.body, &limits).ok();
+                self.start_auxiliary(window, Auxiliary::Metadata);
+            }
             Auxiliary::Metadata => {
                 for line in String::from_utf8_lossy(&response.body).lines() {
                     let Some((key, value)) = line.split_once('\t') else {
@@ -1073,6 +1193,21 @@ impl App {
                     && self.videos[index].title == self.videos[index].id
                 {
                     self.videos[index].title = title.clone();
+                }
+                if let Some(duration) = self
+                    .detail_rows
+                    .iter()
+                    .find(|(key, _)| key == "duration")
+                    .and_then(|(_, value)| value.parse::<u32>().ok())
+                {
+                    self.videos[index].duration = duration;
+                    if let Some(pending) = self
+                        .pending
+                        .as_mut()
+                        .filter(|entry| entry.video.id == request.video_id)
+                    {
+                        pending.video.duration = duration;
+                    }
                 }
                 if self.detail_tab != DetailTab::Video {
                     self.status.clear();
@@ -1452,7 +1587,7 @@ impl App {
                 0x1f => self.save_selected(window, b"watch-later", "Watch later updated."),
                 0x30 => self.save_selected(window, b"favorites", "Favorites updated."),
                 0x16 => self.subscribe(window),
-                0x20 => self.start_selected(true),
+                0x20 => self.start_selected(window, true),
                 0x14 if self.page == Page::Detail => {
                     self.status = "Saving an English transcript...".into();
                     self.start_auxiliary(window, Auxiliary::Transcript);
@@ -1474,7 +1609,8 @@ impl App {
                 } else if let Some(transfer) = self.transfer.take() {
                     let _ = files::remove(window, transfer.path.as_bytes());
                     self.status = "Download cancelled.".into();
-                } else if self.pending.take().is_some() {
+                } else if let Some(mut pending) = self.pending.take() {
+                    pending.cancel(window);
                     self.status = "Playback request cancelled.".into();
                 } else {
                     self.back(window);
@@ -1488,7 +1624,7 @@ impl App {
                     if self.engine.is_some() {
                         self.toggle_pause(window);
                     } else {
-                        self.start_selected(false);
+                        self.start_selected(window, false);
                     }
                 } else if self.selected < self.videos.len() {
                     self.open_detail(window, ui, self.selected);
@@ -1604,14 +1740,20 @@ impl App {
                 if self.engine.is_some() {
                     self.toggle_pause(window);
                 } else {
-                    self.start_selected(false);
+                    self.start_selected(window, false);
                 }
             }
             Action::Stream => {
                 if let Some(video) = self.videos.get(self.selected).filter(|video| !video.live) {
                     let video = video.copy_metadata();
                     self.stop_engine(window);
-                    self.start_media(video, false, self.quality, Some(StreamPosition::default()));
+                    self.start_media(
+                        window,
+                        video,
+                        false,
+                        self.quality,
+                        Some(StreamPosition::default()),
+                    );
                 }
             }
             Action::Save => self.save_selected(window, b"watch-later", "Watch later updated."),
@@ -1621,7 +1763,7 @@ impl App {
             Action::DetailTab(tab) => self.detail_tab(tab),
             Action::DetailScroll(delta) => self.scroll_detail(delta),
             Action::ToggleCommentSort => self.change_comment_sort(window),
-            Action::Download => self.start_selected(true),
+            Action::Download => self.start_selected(window, true),
             Action::Back => self.back(window),
             Action::PauseResume => self.toggle_pause(window),
             Action::SeekTo(ms) => self.seek(window, ms),
@@ -1829,7 +1971,7 @@ extern "C" fn run() -> ! {
     loop {
         let delay = if app.engine.is_some() && !app.playback_ended {
             5
-        } else if app.transfer.is_some() || app.auxiliary.is_some() {
+        } else if app.pending.is_some() || app.transfer.is_some() || app.auxiliary.is_some() {
             10
         } else {
             100
@@ -1839,6 +1981,9 @@ extern "C" fn run() -> ! {
             Some(Event::Close) => {
                 if let Some(transfer) = app.transfer.take() {
                     let _ = files::remove(&mut window, transfer.path.as_bytes());
+                }
+                if let Some(mut pending) = app.pending.take() {
+                    pending.cancel(&mut window);
                 }
                 app.stop(&mut window);
                 window.close()
