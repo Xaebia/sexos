@@ -5,6 +5,7 @@
 extern crate alloc;
 
 mod captions;
+mod launch;
 mod native;
 mod player;
 mod ui;
@@ -241,12 +242,10 @@ impl App {
     fn new(window: &mut Window) -> Self {
         let mut args = [0; sex_pdx::fs::ARGS_MAX];
         let args = core::str::from_utf8(files::args(window, &mut args)).unwrap_or("");
-        let (native_only, args) = match args.split_once(' ') {
-            Some(("--native", tail)) => (true, tail.trim()),
-            _ if args == "--native" => (true, ""),
-            _ => (false, args),
-        };
-        let override_url = args.split_whitespace().next().and_then(bridge_origin);
+        let (backend, args) = launch::parse(args);
+        let override_url = (backend != launch::Backend::Native)
+            .then(|| args.split_whitespace().next().and_then(bridge_origin))
+            .flatten();
         let given = override_url
             .as_ref()
             .map(|_| args.split_once(' ').map_or("", |(_, tail)| tail.trim()));
@@ -255,7 +254,9 @@ impl App {
         if let Some(url) = override_url {
             let _ = files::write(window, b"bridge.txt", url.as_bytes());
             bridge = url;
-        } else if !native_only && let Ok(len) = files::read(window, b"bridge.txt", &mut config) {
+        } else if backend == launch::Backend::Bridge
+            && let Ok(len) = files::read(window, b"bridge.txt", &mut config)
+        {
             bridge = core::str::from_utf8(&config[..len])
                 .ok()
                 .and_then(bridge_origin)
@@ -265,13 +266,7 @@ impl App {
         let settings_len = files::read(window, b"settings", &mut settings).unwrap_or(0);
         Self {
             page: Page::Home,
-            query: given
-                .unwrap_or(if bridge_origin(args).is_some() {
-                    ""
-                } else {
-                    args
-                })
-                .into(),
+            query: given.unwrap_or(args).into(),
             editing: false,
             suggestions: Vec::new(),
             suggested_query: String::new(),

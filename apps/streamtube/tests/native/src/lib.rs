@@ -1,5 +1,7 @@
 #![cfg(test)]
 extern crate alloc;
+#[path = "../../../src/launch.rs"]
+mod launch;
 #[path = "../../../src/native.rs"]
 mod native;
 
@@ -13,6 +15,36 @@ fn valid_id(id: &str) -> bool {
 }
 
 const ID: &str = "jNQXAC9IVRw";
+
+#[test]
+fn launch_defaults_to_native_and_keeps_arguments() {
+    assert_eq!(launch::parse(""), (launch::Backend::DefaultNative, ""));
+    assert_eq!(
+        launch::parse("animation tutorials"),
+        (launch::Backend::DefaultNative, "animation tutorials")
+    );
+    assert_eq!(
+        launch::parse("--native jNQXAC9IVRw"),
+        (launch::Backend::Native, "jNQXAC9IVRw")
+    );
+    assert_eq!(
+        launch::parse("--native http://192.168.1.2:8797"),
+        (launch::Backend::Native, "http://192.168.1.2:8797")
+    );
+}
+
+#[test]
+fn bridge_requires_explicit_opt_in() {
+    assert_eq!(launch::parse("--bridge"), (launch::Backend::Bridge, ""));
+    assert_eq!(
+        launch::parse("--bridge animation tutorials"),
+        (launch::Backend::Bridge, "animation tutorials")
+    );
+    assert_eq!(
+        launch::parse("--bridge --native jNQXAC9IVRw"),
+        (launch::Backend::Bridge, "--native jNQXAC9IVRw")
+    );
+}
 
 #[test]
 fn public_player_request_uses_one_consistent_client_identity() {
