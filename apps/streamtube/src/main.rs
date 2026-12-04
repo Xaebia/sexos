@@ -5,6 +5,7 @@
 extern crate alloc;
 
 mod captions;
+mod fullscreen_ui;
 mod launch;
 mod native;
 mod player;
@@ -950,17 +951,21 @@ impl App {
         if let Some(state) = &mut self.inline_playback {
             state.fullscreen = active;
             if active {
-                self.fullscreen_controls_until = sex_pdx::get_ticks().saturating_add(5_000);
+                self.fullscreen_controls_until = sex_pdx::get_ticks()
+                    .saturating_add(fullscreen_ui::CONTROLS_IDLE_MS);
             }
         }
     }
 
     fn fullscreen_controls_visible(&self) -> bool {
         self.inline_playback.as_ref().is_some_and(|state| {
-            state.fullscreen
-                && (state.paused
-                    || self.playback_ended
-                    || sex_pdx::get_ticks() < self.fullscreen_controls_until)
+            fullscreen_ui::controls_visible(
+                state.fullscreen,
+                state.paused,
+                self.playback_ended,
+                sex_pdx::get_ticks(),
+                self.fullscreen_controls_until,
+            )
         })
     }
 
@@ -969,7 +974,8 @@ impl App {
             return false;
         }
         let was_hidden = !self.fullscreen_controls_visible();
-        self.fullscreen_controls_until = sex_pdx::get_ticks().saturating_add(5_000);
+        self.fullscreen_controls_until = sex_pdx::get_ticks()
+            .saturating_add(fullscreen_ui::CONTROLS_IDLE_MS);
         was_hidden
     }
 

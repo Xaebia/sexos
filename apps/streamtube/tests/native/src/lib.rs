@@ -1,5 +1,7 @@
 #![cfg(test)]
 extern crate alloc;
+#[path = "../../../src/fullscreen_ui.rs"]
+mod fullscreen_ui;
 #[path = "../../../src/launch.rs"]
 mod launch;
 #[path = "../../../src/native.rs"]
@@ -15,6 +17,17 @@ fn valid_id(id: &str) -> bool {
 }
 
 const ID: &str = "jNQXAC9IVRw";
+
+#[test]
+fn fullscreen_controls_hide_after_idle_but_stay_for_paused_or_ended_video() {
+    let until = 6_000;
+    assert!(fullscreen_ui::controls_visible(true, false, false, 1_000, until));
+    assert!(!fullscreen_ui::controls_visible(true, false, false, until, until));
+    assert!(fullscreen_ui::controls_visible(true, true, false, until, until));
+    assert!(fullscreen_ui::controls_visible(true, false, true, until, until));
+    assert!(!fullscreen_ui::controls_visible(false, true, true, 0, u64::MAX));
+    assert_eq!(fullscreen_ui::CONTROLS_IDLE_MS, 5_000);
+}
 
 #[test]
 fn launch_defaults_to_native_and_keeps_arguments() {
