@@ -792,6 +792,18 @@ path = "fuzz_targets/fuzz_pe_sched_dma_splice_tlb_rt.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "fuzz_time_travel_filter_x9"
+path = "fuzz_targets/fuzz_time_travel_filter_x9.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_virtual_view_shadow_membrane"
+path = "fuzz_targets/fuzz_virtual_view_shadow_membrane.rs"
+test = false
+doc = false
+
 
 
 
