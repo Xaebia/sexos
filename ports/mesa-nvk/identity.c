@@ -21,3 +21,17 @@ sexos_nvk_read_identity(uint64_t message_type, uint32_t sender_pd,
     out->chipset = (word >> 48) & 0x1ff;
     return SEXOS_NVK_OBSERVED;
 }
+
+enum sexos_nvk_reply
+sexos_nvk_read_capability(uint64_t message_type, uint32_t sender_pd,
+                          uint64_t word, uint64_t *out)
+{
+    if (message_type != 1 || sender_pd != 53)
+        return SEXOS_NVK_UNRELATED;
+    if (!word)
+        return SEXOS_NVK_UNAVAILABLE;
+    if ((word >> 48) != 0x4b01 || !out)
+        return SEXOS_NVK_PROTOCOL_ERROR;
+    *out = word & UINT64_C(0x0000ffffffffffff);
+    return SEXOS_NVK_OBSERVED;
+}

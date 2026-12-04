@@ -17,4 +17,14 @@ int main(void)
     fixture |= UINT64_C(0xab) << 32;
     assert(sexos_nvk_read_identity(1, 53, fixture, &id) == SEXOS_NVK_OBSERVED);
     assert(id.slot == 21 && id.function == 3);
+
+    uint64_t cap = UINT64_MAX;
+    assert(sexos_nvk_read_capability(1, 52, UINT64_C(0x4b01000000000007), &cap) == SEXOS_NVK_UNRELATED);
+    assert(sexos_nvk_read_capability(1, 53, 0, &cap) == SEXOS_NVK_UNAVAILABLE);
+    assert(sexos_nvk_read_capability(1, 53, UINT64_MAX, &cap) == SEXOS_NVK_PROTOCOL_ERROR);
+    assert(sexos_nvk_read_capability(1, 53, UINT64_C(0x4b02000000000007), &cap) == SEXOS_NVK_PROTOCOL_ERROR);
+    assert(sexos_nvk_read_capability(1, 53, UINT64_C(0x4b01000000000007), &cap) == SEXOS_NVK_OBSERVED);
+    assert(cap == 7);
+    assert(sexos_nvk_read_capability(1, 53, UINT64_C(0x4b01000000000000), &cap) == SEXOS_NVK_OBSERVED);
+    assert(cap == 0);
 }
