@@ -16,6 +16,7 @@
 extern crate alloc;
 
 pub mod adaptive_poll_dma;
+pub mod capability_membrane;
 pub mod direct_switch_ipc;
 pub mod io_uring_ipc_ring;
 pub mod pe_core_scheduler;
