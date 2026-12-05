@@ -49,6 +49,9 @@ def main():
   s=len(t());q.key(k);return g['wait'](pattern,s,timeout)
  try:
   g['wait'](r'\[app.private.retired\] target=41 ',0,120);time.sleep(2)
+  # Workspaces start in dwindle. Master-stack (Super+T) gives Vellum room for its outline
+  # panel, which the page-1 render after the outline jump depends on.
+  g['chord']('meta_l','t',r'\[shell\.wm\.action\] action=ToggleDwindle done=1 .*layout=master')
   s=len(t());line(f'fetch http://10.0.2.2:{PORT}/find10.pdf find10.pdf')
   m=g['wait'](r'\[spindle.fetch.line\] (Saved \d+ bytes|fetch: [^\n]*)',s,300);assert m[1].startswith('Saved'),m[1]
   s=len(t());line('run vellum @find10.pdf')
