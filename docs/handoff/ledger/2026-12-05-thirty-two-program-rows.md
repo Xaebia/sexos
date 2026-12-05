@@ -24,3 +24,8 @@ with the kernel's program manager work).
   plus all 61 catalog rows) is registered for timed waits at BOOT, and 64 slots
   panicked with `BOOT_SELF_WAIT_INVENTORY`. The timer visits at most 128 slots.
   Self-wait pin, host gate controls and log-checker bounds follow.
+- Kernel `boot_memory::reserve_arena`: each arena (program rows and services) is
+  also capped at half the shared address range divided by the program row count
+  (about 66 GiB with 33 rows). At 4x RAM, a 32 GiB machine gave every arena 128 GiB
+  and 33 rows ran the shared range out (`BOOT_ARENA_NO_VA`, ram-sizes gate at 32G).
+  Smaller machines keep 4x RAM. +6 kernel lines.
