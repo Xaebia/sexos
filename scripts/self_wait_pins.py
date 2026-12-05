@@ -398,7 +398,7 @@ PINS = (
 
     ('observer', 'crates/sex-pdx/src/crash_log.rs', '4d69a414fb8d0132b788372a724b3e29b029b6f99ebd9eff2219f803775b2e6e'),  # OP_HOTSWAP_PART + hotswap_part (no observer change), 2026-11-27
 
-    ('observer', 'crates/sex-pdx/src/web.rs', '8306dfdb3d2413bd996ebfa0601ffdb35b8036da5907191794b605924e1ce4cf'),  # SEND_SECRET kind 23 for the Leeloo keychain (no observer change; PR 1087), 2026-12-04  # web protocol words for H2/H3 (no observer change), 2026-11-25
+    ('observer', 'crates/sex-pdx/src/web.rs', '738aa4df9ce29118f96e4c671f77846b24cadcb0b8250f641022ddf75d2b6483'),  # READY kind 24 for async readiness (no observer change; L06), 2026-12-06  # SEND_SECRET kind 23 for the Leeloo keychain (no observer change; PR 1087), 2026-12-04  # web protocol words for H2/H3 (no observer change), 2026-11-25
 
     ('observer', 'kernel/src/cpu_account.rs', 'bb3ecda737e713e83d364896a51d106bdee7324471278c5eb7632e5b6aecd8e2'),  # core_view: Relaxed reads only (reviewed by the microkernel thread, 2026-11-20); #396 Denim counter merged (x17 PR sweep, 2026-11-21).
 
