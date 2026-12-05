@@ -29,6 +29,11 @@ patch -d "$src" -p1 < "$here/nak-compiler-bindings.patch"
 patch -d "$src" -p1 < "$here/sexos-fourcc.patch"
 patch -d "$src" -p1 < "$here/sexos-instance.patch"
 cp "$here"/nvkmd_sexos.{c,h} "$here"/sexos-{enumerate.c,enumerate.h,probe-main.c,build-id.ld} "$src/src/nouveau/vulkan/"
+# The whole driver: NVK with the SexOS GPU service back end (ports/mesa/winsys)
+# in place of the Nouveau one. Built by ports/mesa/build_nvk.sh after this script.
+patch -d "$src" -p1 < "$repo/ports/mesa/patches/sexos-nvk-full.patch"
+mkdir "$src/src/nouveau/vulkan/nvkmd/sexos"
+cp "$repo"/ports/mesa/winsys/nvkmd_sexos.[ch] "$repo"/ports/mesa/winsys/sexos_nvk_*.[ch] "$src/src/nouveau/vulkan/nvkmd/sexos/"
 mkdir "$src/src/nouveau/vulkan/sexos-pdx"
 cp "$here"/../*.h "$src/src/nouveau/vulkan/sexos-pdx/"
 make -C "$repo/ports/mesa-nvk" TARGET_CC="clang -fPIC" OUT="$out/discovery" "$out/discovery/libsexos_nvk_discovery.a"

@@ -100,6 +100,8 @@ jobs:
         make -C ports/mesa check SANITIZE=-fsanitize=address,undefined CC=gcc
         make -C ports/mesa check-mesa SANITIZE=-fsanitize=address,undefined CC=gcc \
           MESA_SRC="$RUNNER_TEMP/nvk-pilot/mesa-25.0.3" MESA_GEN="$RUNNER_TEMP/nvk-pilot/mesa-build"
+    - name: Whole NVK driver for SexOS (static archive, SexOS GPU service back end)
+      run: bash ports/mesa/build_nvk.sh "$RUNNER_TEMP/nvk-pilot"
     # Port threads compile-check their Mesa-side files in containers that cannot run
     # this build: keep the generated headers on a reference branch of the fork.
     - name: Push generated headers to vendor/mesa-${{ env.MESA_VERSION }}-gen
@@ -109,7 +111,7 @@ jobs:
       run: |
         cd "$RUNNER_TEMP/nvk-pilot"
         mkdir gen && (cd mesa-build && find . -name '*.h' -not -path './meson-private/*' | cpio -pdm ../gen 2>/dev/null)
-        cp sexos.ini configure.log gen/
+        cp sexos.ini *.log gen/
         cd gen
         git init -q -b "vendor/mesa-${MESA_VERSION}-gen"
         git config user.name "github-actions[bot]"
