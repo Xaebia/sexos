@@ -69,7 +69,8 @@ def main() -> None:
             return output, int(loaded[1]), int(loaded[2])
 
         short, _, _ = run("run cargo --version")
-        if not any(line.startswith("cargo 1.") and "-nightly" in line for line in short):
+        # Built with plain cargo (not bootstrap), it carries no channel suffix.
+        if not any(line.startswith("cargo 1.") and f"({CARGO_COMMIT[:9]} " in line for line in short):
             raise AssertionError(f"cargo --version output: {short!r}")
         verbose, target, task = run("run cargo -vV")
         required = [
