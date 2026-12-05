@@ -98,7 +98,6 @@ pub extern "C" fn get_nprocs_conf() -> c_int { get_nprocs() }
 #[no_mangle] pub extern "C" fn getgid() -> u32 { UID }
 #[no_mangle] pub extern "C" fn getegid() -> u32 { UID }
 #[no_mangle] pub extern "C" fn issetugid() -> c_int { 0 }
-#[no_mangle] pub extern "C" fn getppid() -> c_int { 0 }
 #[no_mangle] pub extern "C" fn getpgrp() -> c_int { unsafe { crate::posix_process::getpid() } }
 #[no_mangle] pub extern "C" fn getsid(_pid: c_int) -> c_int { unsafe { crate::posix_process::getpid() } }
 #[no_mangle] pub extern "C" fn gettid() -> c_int { unsafe { crate::posix_process::getpid() } }
@@ -453,9 +452,8 @@ pub unsafe extern "C" fn scandir(path: *const c_char, out: *mut *mut *mut c_void
 
 // ── refused with a reason (no such thing on SexOS) ───────────────────────────
 
-/// No `fork`: programs start programs with `posix_spawn` (sex_app::launch).
-#[no_mangle] pub extern "C" fn fork() -> c_int { set_errno(ENOSYS); -1 }
-#[no_mangle] pub extern "C" fn vfork() -> c_int { set_errno(ENOSYS); -1 }
+// No `fork`, `vfork` or `getppid` (no Unix process model, DESIGN_GUARDRAILS 2): the
+// headers mark them unavailable, so a port finds out at compile time (posix_spawn instead).
 /// Named pipes and device nodes are not files on SexOS.
 #[no_mangle] pub unsafe extern "C" fn mkfifo(_p: *const c_char, _m: u32) -> c_int { set_errno(ENOSYS); -1 }
 #[no_mangle] pub unsafe extern "C" fn mknod(_p: *const c_char, _m: u32, _d: u64) -> c_int { set_errno(ENOSYS); -1 }

@@ -70,6 +70,11 @@ mod unix_shims {
     }
 
     #[no_mangle]
+    pub extern "C" fn getppid() -> c_int {
+        1
+    }
+
+    #[no_mangle]
     pub extern "C" fn alarm(_seconds: c_uint) -> c_uint {
         0
     }
@@ -240,7 +245,7 @@ mod unix_shims {
             ^ (sex_libc::posix_ext::geteuid as *const () as usize)
             ^ (sex_libc::posix_ext::getgid as *const () as usize)
             ^ (sex_libc::posix_ext::getegid as *const () as usize)
-            ^ (sex_libc::posix_ext::getppid as *const () as usize)
+            ^ (getppid as *const () as usize)
             ^ (sex_libc::posix_ext::getpgrp as *const () as usize)
             ^ (sex_libc::posix_ext::umask as *const () as usize)
             ^ (sex_libc::posix_ext::uname as *const () as usize)
