@@ -38,4 +38,5 @@ Follow-up in the same PR: sex-libc now defines the signal-mask and scheduling
 calls itself, so crates/sex-sdl/c/SDL_sexosstubs.c is gone (it clashed at link
 time in sdltest), and the native LLVM glue (scripts/selfbuild/llvm-sexos-host)
 no longer defines logb, feclearexcept, fetestexcept, gethostname, getsid and
-strsignal.
+strsignal, and its Rust shims (signals, rlimit/rusage, uid/passwd, uname,
+readv/writev, link/chmod) give way to sex-libc's.
