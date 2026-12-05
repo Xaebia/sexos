@@ -938,6 +938,7 @@ dependencies = [
  "sex-dav",
  "sex-fetch",
  "sex-font",
+ "sex-office",
  "sex-pdx",
  "sex-theme",
 ]
