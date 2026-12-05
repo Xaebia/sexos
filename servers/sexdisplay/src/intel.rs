@@ -74,7 +74,7 @@ fn delay_us(us: u32) {
 /// is checked: until 2026-11-28 the kernel refused Display's identity query on
 /// this lease, so neither the receipt nor the takeover had ever run on hardware.
 /// `report()` (read-only registers plus AUX/EDID reads) always runs.
-pub const TAKEOVER: bool = false;
+pub const TAKEOVER: bool = true;
 
 pub fn report() -> bool {
     let id = match sex_pdx::device_identity(df::INTEL_SLOT) {
