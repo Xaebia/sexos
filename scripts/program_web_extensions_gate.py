@@ -60,8 +60,16 @@ def main():
   # the way once turned "http://" into "http:/" and the page into a search (three runs on
   # 2026-12-05, docs/ci/FLAKES.md): check the text before Enter, and type it again once.
   for attempt in (1,2):
-   s=len(t());q.key('slash');time.sleep(.3);keys(url);time.sleep(.3)
-   typed=re.findall(r'\[web.suggest\] typed=(\S*) count=',t()[s:])
+   s=len(t());q.key('slash');time.sleep(.3);keys(url)
+   # The omnibox can be seconds behind the keys on a busy runner: wait until it holds
+   # the URL, or until what it holds stops changing for 5 s.
+   last,since,deadline=None,time.monotonic(),time.monotonic()+120
+   while time.monotonic()<deadline:
+    typed=re.findall(r'\[web.suggest\] typed=(\S*) count=',t()[s:])
+    now=typed[-1] if typed else None
+    if now==url or (now==last and time.monotonic()-since>=5):break
+    if now!=last:last,since=now,time.monotonic()
+    time.sleep(.25)
    if typed and typed[-1]==url:break
    print(f'[gate.extensions.retype] attempt={attempt} wanted={url} typed={typed[-1] if typed else None}',flush=True)
    if attempt==2:raise AssertionError(f'omnibox holds {typed[-1] if typed else None!r}, not {url!r}')
