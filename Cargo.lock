@@ -7606,7 +7606,10 @@ dependencies = [
  "sex-config",
  "sex-fetch",
  "sex-font",
+ "sex-keymap",
+ "sex-l10n",
  "sex-pdx",
+ "sex-shape",
  "sex-theme",
 ]
 
@@ -8021,6 +8024,7 @@ dependencies = [
  "sex-iommu",
  "sex-pcipm",
  "sex-pdx",
+ "sex-program-rules",
  "sex-vmd",
  "spin",
  "spinning_top 0.3.0",
@@ -8182,6 +8186,13 @@ dependencies = [
 [[package]]
 name = "sex-print"
 version = "0.1.0"
+
+[[package]]
+name = "sex-program-rules"
+version = "0.1.0"
+dependencies = [
+ "sex-pdx",
+]
 
 [[package]]
 name = "sex-rfb"
@@ -12340,12 +12351,21 @@ dependencies = [
 [[package]]
 name = "zebra"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=416374a9ec37b3cbc26892ff90bc25d956148b56#416374a9ec37b3cbc26892ff90bc25d956148b56"
+source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
 
 [[package]]
 name = "zebra-cli"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=416374a9ec37b3cbc26892ff90bc25d956148b56#416374a9ec37b3cbc26892ff90bc25d956148b56"
+source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
+dependencies = [
+ "zebra",
+ "zebra-metal",
+]
+
+[[package]]
+name = "zebra-metal"
+version = "0.1.0"
+source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
 dependencies = [
  "zebra",
 ]
