@@ -1,0 +1,3 @@
+# Same raise as PR #1158 (KERNEL_CODE_BUDGET 30,900 -> 30,950); keep exactly one of the two when merging.
+change = 50
+reason = "Raised by 50. Two PRs crossed: #1107 (display languages) added 49 lines to `boot_memory.rs` and `init.rs` while it was checked against 31,000, and #1137 lowered the budget to 30,900 at the same time, which left master at 30,904. This row covers that and the three security round 2 fixes (+15: a restarting lender's loans end before its frames are reused; only top-level hot-plug ports open the firmware PCI window). Kernel 30,919."

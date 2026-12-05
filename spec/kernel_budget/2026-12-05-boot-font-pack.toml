@@ -1,2 +1,0 @@
-change = 4
-reason = "Raised by 4 to match master. #1107 (text in every script) maps the boot font pack as a BOOT module in kernel/src/boot_memory.rs (about 30 lines, BOOT-only: the module must be mapped before any service runs). #1137 measured 30,855 without it and set 30,900; the two green PRs together are 30,904, which left master's Host regressions red. The next shrink slice takes this back."
