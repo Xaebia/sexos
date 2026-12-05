@@ -103,7 +103,7 @@ def main():
   g['focus'](153);time.sleep(.5)
   for k in line:
    if k=='+':q.cmd('send-key',{'keys':[{'type':'qcode','data':'shift'},{'type':'qcode','data':'equal'}],'hold-time':80})
-   else:q.key({' ':'spc','.':'dot'}.get(k,k))
+   else:q.key({' ':'spc','.':'dot','-':'minus'}.get(k,k))
    time.sleep(.05)
   q.key('ret')
  def started(name,args,said,score,least,net=False):
