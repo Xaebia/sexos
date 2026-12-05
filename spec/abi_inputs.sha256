@@ -146,7 +146,7 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-1011cf9fffd74ff493fd86bca5db80b940d8a22bc5de895ed992312890db7eb3  kernel/src/boot_memory.rs
+09f784428b1fd43cdcfc6f26fcda396c47b7360a79cc46128007572f4878e78c  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 
