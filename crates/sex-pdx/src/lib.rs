@@ -1347,6 +1347,7 @@ pub mod clipboard;
 pub mod clipboard_client;
 pub mod app_key;
 pub mod app_pointer;
+pub mod fullscreen;
 pub mod config;
 pub mod clock_zone;
 pub mod screen_state;
