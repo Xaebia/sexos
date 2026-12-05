@@ -98,7 +98,7 @@ jobs:
     # Port threads compile-check their Mesa-side files in containers that cannot run
     # this build: keep the generated headers on a reference branch of the fork.
     - name: Push generated headers to vendor/mesa-${{ env.MESA_VERSION }}-gen
-      if: github.repository == 'xirtus/sexos-surculus'
+      if: always() && github.repository == 'xirtus/sexos-surculus'
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
