@@ -1,0 +1,10 @@
+# The program native cargo builds on SexOS (scripts/selfbuild/stage_program_tree.py
+# places it at apps/selfhello of a small workspace; it is not a member of this one).
+[package]
+name = "selfhello"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+sex-std = { path = "../../crates/sex-std" }

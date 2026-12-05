@@ -19,4 +19,5 @@ pub mod pipeline_guard;
 pub mod receipts;
 pub mod sha256;
 pub mod std_overlay;
+pub mod tar;
 pub mod toml;
