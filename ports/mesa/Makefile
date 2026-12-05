@@ -14,3 +14,21 @@ check:
 	$(CC) $(CFLAGS) winsys/test_ctx.c winsys/sexos_nvk_ctx.c winsys/sexos_nvk_sync.c winsys/sexos_nvk_mem.c -o $(OUT)/test_ctx
 	$(OUT)/test_ctx
 .PHONY: check
+
+# The NVKMD back end against Mesa's real headers and a model GPU service.
+#   make check-mesa MESA_SRC=<mesa-25.0.3 tree> MESA_GEN=<build dir with generated headers>
+MESA_INC = -Iwinsys -I$(MESA_SRC)/src -I$(MESA_SRC)/include -I$(MESA_SRC)/src/nouveau/vulkan \
+  -I$(MESA_SRC)/src/nouveau/headers -I$(MESA_SRC)/src/vulkan/runtime -I$(MESA_SRC)/src/vulkan/util \
+  -I$(MESA_SRC)/src/util -I$(MESA_GEN)/src/vulkan/runtime -I$(MESA_GEN)/src/vulkan/util \
+  -I$(MESA_GEN)/src -I$(MESA_GEN)/src/nouveau/vulkan -I$(MESA_GEN)/src/nouveau/headers
+MESA_DEF = -std=gnu11 -DHAVE_ENDIAN_H -D_GNU_SOURCE -DHAVE_SECURE_GETENV -DHAVE_STRUCT_TIMESPEC \
+  -DHAVE_PTHREAD -DHAVE_TIMESPEC_GET -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0
+MESA_UTIL = nouveau/vulkan/nvkmd/nvkmd.c util/vma.c util/os_time.c vulkan/runtime/vk_sync.c \
+  util/simple_mtx.c util/u_call_once.c c11/impl/threads_posix.c c11/impl/time.c util/rb_tree.c util/futex.c
+check-mesa:
+	mkdir -p $(OUT)
+	$(CC) $(MESA_DEF) -g -O1 -Wall -Werror -Wno-unused-parameter -Wno-unused-function $(SANITIZE) $(MESA_INC) \
+	  winsys/test_nvkmd.c winsys/nvkmd_sexos.c winsys/sexos_nvk_ctx.c winsys/sexos_nvk_sync.c winsys/sexos_nvk_mem.c \
+	  $(addprefix $(MESA_SRC)/src/,$(MESA_UTIL)) -o $(OUT)/test_nvkmd -lpthread
+	$(OUT)/test_nvkmd
+.PHONY: check-mesa
