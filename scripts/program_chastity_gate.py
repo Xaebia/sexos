@@ -106,6 +106,10 @@ def main():
    g['wait'](r'\[chastity\.closed\]\n',s,60)
    g['wait'](rf'\[app\.private\.retired\] target={target} task={task} ',s,180)
   g['wait'](r'\[app.private.retired\] target=41 ',0,120)
+  # Whorl reopens the last session's programs (a Chastity left in its session file)
+  # after boot; typing before that ends lets a reopened window take the keys.
+  try:g['wait'](r'\[spindle\.session\.(?:restored\]|read\] status=\d+ programs=0\b)',0,90)
+  except TimeoutError:pass
   return g,t,q,press,spindle,typed,start,close
 
  # First boot: probe, create, add, lock.
