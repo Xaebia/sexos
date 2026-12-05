@@ -39,9 +39,8 @@ pub const DONE: u32 = 3;
 /// `DONE` for a run that ended without reporting a status.
 pub const NO_STATUS: u64 = 1 << 32;
 
-/// How many started runs Shell follows at once: one per program row (Shell checks
-/// this against `app_catalog`).
-pub const MAX_RUNS: usize = 33;
+/// How many started runs Shell follows at once.
+pub const MAX_RUNS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
