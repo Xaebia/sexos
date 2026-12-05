@@ -8,7 +8,7 @@ stacked in turn, as the Shell's `[shell.layout.tile]` receipts show. With the
 third calculator focused, Super+G twice pulls the other two into its group
 (one frame, three tabs). Super+. steps through the tabs in order and back to
 the first, Super+, steps back; each step focuses that tab's window. Super+2
-shows workspace 2 in its own layout (master), and Super+1 comes back to
+shows workspace 2 (dwindle, then master by its own Super+T), and Super+1 comes back to
 dwindle with the group of three still there and still cycling. Super+Shift+G
 takes the focused tab out of the group again, and the window menu's Ungroup
 row (a right click on the group's title bar) takes the next one out. Every step
@@ -90,7 +90,10 @@ def main():
 
         # Super+T: dwindle. Window n+1 takes the second half of window n's
         # tile: right of it after an even number of splits, below after an odd.
+        # Workspaces start in dwindle, so the first Super+T leaves it for master;
+        # the second comes back and the fresh tiling below is dwindle's own.
         s, m = chord(['meta_l', 't'], 'ToggleDwindle')
+        if m[5] == 'master': s, m = chord(['meta_l', 't'], 'ToggleDwindle')
         if m[5] != 'dwindle': raise RuntimeError('Super+T did not choose dwindle: ' + m[0])
         fresh = wait(FRESH, s, 30)
         count = int(fresh[1])
@@ -144,7 +147,10 @@ def main():
         s, m = chord(['meta_l', '2'], 'Workspace(1)')
         if (m[1], m[2]) != ('0', '1'): raise RuntimeError('Super+2 did not show workspace 2: ' + m[0])
         away = step(SCENE.format(1), s)
-        if away[1] != 'master': raise RuntimeError('workspace 2 took workspace 1\'s layout: ' + away[0])
+        if away[1] != 'dwindle': raise RuntimeError('workspace 2 did not start in dwindle: ' + away[0])
+        # Super+T on workspace 2 alone: it goes to master, workspace 1 must not follow.
+        s, m = chord(['meta_l', 't'], 'ToggleDwindle')
+        if m[5] != 'master': raise RuntimeError('Super+T on workspace 2 did not choose master: ' + m[0])
         s, m = chord(['meta_l', '1'], 'Workspace(0)')
         if m[5] != 'dwindle': raise RuntimeError('workspace 1 forgot dwindle: ' + m[0])
         back = step(SCENE.format(0), s)
