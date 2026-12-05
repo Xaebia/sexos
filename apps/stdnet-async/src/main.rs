@@ -29,9 +29,25 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 fn record(line: &str) { sex_std::record(line); }
 
+/// The last step the program reached, for the watchdog's lines.
+static STEP: std::sync::Mutex<&'static str> = std::sync::Mutex::new("start");
+fn step(name: &'static str) { *STEP.lock().unwrap() = name; record(&format!("[stdnet-async.step] {name}")); }
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // A watchdog: every 10 s the step reached and sex-std's wait counters, so a stall
+    // shows where it is in the serial record.
+    std::thread::spawn(|| {
+        let began = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            let s = sex_std::net_ready::stats();
+            record(&format!("[stdnet-async.alive] secs={} step={} polls={} sleeps={} rings={} wakes={}", began.elapsed().as_secs(), *STEP.lock().unwrap(), s[0], s[1], s[2], s[3]));
+        }
+    });
+    step("runtime");
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("tokio runtime");
+    step("runtime-built");
     if args.get(1).map(String::as_str) == Some("bench") {
         rt.block_on(bench(&args[2..]));
     } else {
@@ -51,7 +67,9 @@ async fn smoke(args: &[String]) {
         total += 1;
         if ok { passed += 1; }
         println!("{} {name}", if ok { "ok  " } else { "FAIL" });
+        record(&format!("[stdnet-async.check] {} {name}", if ok { "ok" } else { "FAIL" }));
     };
+    step("smoke");
 
     // Timers: a sleep is about as long as asked.
     let t = Instant::now();

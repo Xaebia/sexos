@@ -1048,6 +1048,7 @@ pub unsafe extern "C" fn sys_poll(fds: *mut abi::pollfd, n: abi::nfds_t, timeout
     let fds = unsafe { core::slice::from_raw_parts_mut(fds, n) };
     let began = sex_pdx::get_ticks();
     let mut round = 0u32;
+    crate::net_ready::STATS[crate::net_ready::STAT_POLLS].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     loop {
         let seen = crate::net_ready::BELL.seen();
         let mut count = 0;

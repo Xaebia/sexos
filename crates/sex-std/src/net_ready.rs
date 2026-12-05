@@ -84,21 +84,33 @@ pub struct Bell {
 
 pub static BELL: Bell = Bell::new();
 
+/// Counters for diagnosing waits: polls made, sleeps on the bell, rings, futex wakes.
+pub static STATS: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+pub const STAT_POLLS: usize = 0;
+pub const STAT_SLEEPS: usize = 1;
+pub const STAT_RINGS: usize = 2;
+pub const STAT_WAKES: usize = 3;
+/// The counters now: polls, sleeps, rings, wakes.
+pub fn stats() -> [u32; 4] { core::array::from_fn(|i| STATS[i].load(Ordering::Relaxed)) }
+fn count(i: usize) { STATS[i].fetch_add(1, Ordering::Relaxed); }
+
 impl Bell {
     pub const fn new() -> Bell { Bell { generation: AtomicU32::new(0), sleepers: AtomicU32::new(0) } }
     /// The generation to hand to [`Bell::sleep`]: read it before looking at anything.
     pub fn seen(&self) -> u32 { self.generation.load(Ordering::Acquire) }
     /// Something changed: wake every poller (only a system call when one sleeps).
     pub fn ring(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        if self.sleepers.load(Ordering::Acquire) != 0 { wake_all(&self.generation); }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        count(STAT_RINGS);
+        if self.sleepers.load(Ordering::SeqCst) != 0 { count(STAT_WAKES); wake_all(&self.generation); }
     }
     /// Sleeps until the bell rings after `seen` was read, or `ms` milliseconds pass
     /// (0: no limit). Returns at once if it already rang.
     pub fn sleep(&self, seen: u32, ms: u64) {
-        self.sleepers.fetch_add(1, Ordering::AcqRel);
-        if self.generation.load(Ordering::Acquire) == seen { wait_on(&self.generation, seen, ms); }
-        self.sleepers.fetch_sub(1, Ordering::AcqRel);
+        self.sleepers.fetch_add(1, Ordering::SeqCst);
+        count(STAT_SLEEPS);
+        if self.generation.load(Ordering::SeqCst) == seen { wait_on(&self.generation, seen, ms); }
+        self.sleepers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

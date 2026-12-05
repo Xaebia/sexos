@@ -9,8 +9,11 @@ no Hermit cfgs, so its `net` module referred to `cfg(unix)` items that do not ex
 Changes, all mechanical:
 - Every `target_os = "wasi"` in `src/` reads `any(target_os = "wasi", target_os = "hermit")`:
   Hermit takes WASI p2's paths (std::os::fd traits, no Unix-only socket options).
+- Except where WASI's rule is about threads, kept WASI-only: `src/runtime/io/driver.rs`
+  (the I/O driver's mio waker; without it a worker parked in `poll` is never woken and
+  the runtime stalls) and the task-dump thread in `src/runtime/handle.rs`.
 - Cargo.toml: `libc` is a dependency for Hermit as for WASI; the `[[test]]`/`[[bench]]`
   targets and `tests/` were dropped (not built here), as was CHANGELOG.md.
 
 To update: copy the new release, redo the sed (`s/target_os = "wasi"/any(target_os = "wasi", target_os = "hermit")/g`
-over `src/`) and the libc target line, rebuild `apps/stdnet-async`.
+over `src/`), undo it in the two thread-related files above, and redo the libc target line, rebuild `apps/stdnet-async`.
