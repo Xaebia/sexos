@@ -81,8 +81,10 @@ def main():
   s=len(t());term_line('greet Andreas');g['wait'](r'\[term\.job\.start\] name=greet',s,60);time.sleep(3)
   term_line('b a b');time.sleep(1);q.key('ret')
   m=g['wait'](r'\[term\.job\.exit\] name=greet code=(-?\d+)',s,120);assert m[1]=='5',m[0]
-  time.sleep(1);rows=snapshot();screen='\n'.join(rows.values())
-  for want in ['Hello, Andreas, from Rust on Wasm.','a: 1','b: 2','[greet exited with 5]']:assert want in screen,(want,screen)
+  # Windows tile in dwindle, so later windows split Spindle's tile and long lines wrap:
+  # compare without whitespace, as the rows wrap anywhere.
+  time.sleep(1);rows=snapshot();screen='\n'.join(rows.values());flat=re.sub(r'\s+','',screen)
+  for want in ['Hello, Andreas, from Rust on Wasm.','a: 1','b: 2','[greet exited with 5]']:assert re.sub(r'\s+','',want) in flat,(want,screen)
   q.cmd('screendump',{'filename':str(a.out/'term-greet.ppm')})
   # Tabs and split panes: two programs side by side, each pane keeps its output.
   s=len(t());chord('ctrl','shift','e');m=g['wait'](r'\[term\.pane\.split\] from=(\d+) pane=(\d+) across=1',s,30)
@@ -91,7 +93,8 @@ def main():
   s=len(t());chord('ctrl','shift','left');g['wait'](rf'\[term\.panes\] tabs=1 active=0 focus={left} ',s,30)
   term_line('echo left-pane');rows=snapshot();screen='\n'.join(rows.values())
   # The two-line Noir prompt scrolls older output (`buy milk`) out of a half-width pane.
-  assert 'left-pane' in screen and 'Hello, Pane' not in screen,screen
+  flat=re.sub(r'\s+','',screen)
+  assert 'left-pane' in flat and 'Hello,Pane' not in flat,screen
   # Search and hints over the scrollback (P6), in the zoomed pane: at half width the
   # two-line Noir prompt wraps the typed URL across rows.
   s=len(t());chord('ctrl','shift','ret');g['wait'](rf'\[term\.panes\] tabs=1 active=0 focus={left} zoomed=1 ',s,30)
@@ -108,7 +111,8 @@ def main():
   q.key('ret');m=g['wait'](r'\[term\.job\.exit\] name=greet code=(-?\d+)',s,120);assert m[1]=='5',m[0]
   # The pane is narrow: long lines wrap over rows, so the rows are joined for the check.
   rows=snapshot();screen='\n'.join(rows.values());joined=''.join(rows.values())
-  assert '~/notes >' in screen and 'Hello, Pane, from Rust on Wasm.' in joined and 'left-pane' not in joined,screen
+  flat=re.sub(r'\s+','',screen)
+  assert '~/notes>' in flat and 'Hello,Pane,fromRustonWasm.' in flat and 'left-pane' not in flat,screen
   s=len(t());chord('ctrl','shift','ret');g['wait'](rf'\[term\.panes\] tabs=1 active=0 focus={right} zoomed=1 {right}:',s,30)
   time.sleep(1);q.cmd('screendump',{'filename':str(a.out/'spindle-zoomed.ppm')});chord('ctrl','shift','ret')
   s=len(t());chord('ctrl','shift','t');m=g['wait'](r'\[term\.tab\.open\] tabs=2 pane=(\d+)',s,30);third=int(m[1])
