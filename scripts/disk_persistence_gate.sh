@@ -173,6 +173,8 @@ kv grave_accent '\[shell\.palette\.item\] idx=0' "$L2" 8
 kv j '\[shell\.palette\.select\] old=0 new=1' "$L2" 8
 kv ret '\[shell\.palette\.exec\] idx=1' "$L2" 10
 sleep 2
+# The first Load closed Quil's menu: Esc opens it again at row 0.
+kv esc '\[quil\.palette\.action\] kind=esc toggle_on=1' "$L2" 8
 kv down '\[quil\.palette\.selected\] row=1' "$L2" 8
 kv down '\[quil\.palette\.selected\] row=2' "$L2" 8
 k ret
@@ -182,9 +184,7 @@ d=$((SECONDS+240)); while ((SECONDS<d)); do
   sleep 2
 done
 sleep 2
-# Load leaves Quil's menu open; close it so the viewport shows the document.
-kv esc '\[quil\.palette\.action\] kind=esc clear=1' "$L2" 8
-sleep 1
+# Load closes Quil's menu, so the viewport shows only the document.
 dump "$GATE_DIR/final.ppm"; sleep 1
 stop
 
