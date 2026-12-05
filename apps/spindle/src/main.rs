@@ -3080,6 +3080,8 @@ pub extern "C" fn _start() -> ! {
             // The tether and `hw record` poll on their own clocks: draw only when they said something.
             let before=sb.total_lines;
             unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).step(sb,fetch_command::FETCH.region_in_use(),now);}
+            // Tether's hands follow the live tether (`tether input off` keeps them off).
+            unsafe{let live=(*core::ptr::addr_of!(tether_command::TETHER)).live_control();(*core::ptr::addr_of_mut!(silk_command::SILK)).hands(live,sb);}
             // Shell parks this window on Close (instead of ending it) while it holds the link.
             {let holds=unsafe{tether_command::TETHER.active()};if unsafe{HOLDS_SENT}!=Some(holds){match sex_pdx::pdx_call_checked(SLOT_SHELL,sex_pdx::spindle_status::OP_HOLDS_LINK,catalog.target_pd as u64|((catalog.task_id as u64)<<32),holds as u64,0){Err(sex_pdx::ERR_SERVICE_NOT_READY)=>{},r=>{if r.is_err(){sex_pdx::serial_record!("[spindle.tether.holds] refused=1");}unsafe{HOLDS_SENT=Some(holds);}}}}}
             // Which window holds the installer link, for a Whorl window opened later and the Tether app.

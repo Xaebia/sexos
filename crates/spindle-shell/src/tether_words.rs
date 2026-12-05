@@ -104,7 +104,7 @@ pub enum Said {
 
 const OFF_WORDS: &[&[u8]] = &[b"off", b"stop", b"end", b"leave", b"quit", b"exit", b"disconnect", b"close", b"down", b"cancel"];
 const START_WORDS: &[&[u8]] = &[b"connect", b"to", b"start", b"on", b"go", b"open", b"up", b"dial", b"reconnect", b"again"];
-const SUBCOMMANDS: &[&[u8]] = &[b"find", b"listen", b"sweep", b"id", b"test-moved"];
+const SUBCOMMANDS: &[&[u8]] = &[b"find", b"listen", b"sweep", b"id", b"test-moved", b"input"];
 
 /// Reads `args` (trimmed). `active`: a tether runs now. Accepts `HOST`, `HOST:PORT`,
 /// `HOST PORT`, `connect HOST` (and its synonyms), and the stop words as `off`; a single
@@ -209,6 +209,7 @@ mod tests {
         assert_eq!(said("find", false).unwrap(), "find");
         assert_eq!(said("sweep 192.168.1.236 2 bulk", false).unwrap(), "sweep 192.168.1.236 2 bulk");
         assert_eq!(said("listen 7177", false).unwrap(), "listen 7177");
+        assert_eq!(said("input off", true).unwrap(), "input off");
     }
 
     #[test]
