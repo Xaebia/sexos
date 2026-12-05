@@ -11,7 +11,9 @@ use sex_theme::Tokens;
 use vellum_edit::{AnnotInfo, AnnotKind, AnnotStyle, ContentIntegrity, Editor, FieldInfo, FieldKind, FieldValue, NewAnnot, NoteIcon, PageInfo};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::chrome::{self, Act, Chrome, Hit as ChromeHit};
 use crate::marks;
+use sex_office::form::{self as dialog_form, Done, Field, Form as Dialog};
 use crate::render::RenderPool;
 use crate::history::{EditHistory, EditStep};
 use crate::search::{self, Hit};
@@ -27,6 +29,20 @@ struct Palette {
 }
 
 impl Palette {
+    fn chrome(&self) -> chrome::Colors {
+        chrome::Colors {
+            bar: self.panel_back, tool: self.panel_back, ink: self.ink, dim: self.dim, line: sex_office::mix(self.panel_back, self.ink, 40),
+            accent: self.accent, on_accent: 0x00ffffff, hover: sex_office::mix(self.panel_back, self.ink, 28), shadow: self.background,
+        }
+    }
+
+    fn dialog(&self) -> dialog_form::Colors {
+        dialog_form::Colors {
+            card: self.panel_back, field: self.bar_back, ink: self.ink, dim: self.dim, line: sex_office::mix(self.panel_back, self.ink, 40),
+            accent: self.accent, on_accent: 0x00ffffff, error: self.danger, shadow: self.background,
+        }
+    }
+
     fn from_tokens(t: Tokens) -> Self {
         let rgb = |c: u32| c & 0x00FF_FFFF;
         Self {
@@ -307,6 +323,14 @@ fn outline(out: &mut [u32], stride: usize, (x0, y0, x1, y1): (isize, isize, isiz
 struct Viewer {
     palette: Palette,
     theme_generation: u64,
+    /// The menu bar and toolbar.
+    chrome: Chrome,
+    /// A menu or toolbar command to run once this event is handled.
+    injected: Option<Act>,
+    /// The open dialog (a note, a comment, a visual signature) and what it is for.
+    asking: Option<(Dialog, Asking)>,
+    /// Dialog titles.
+    bold: sex_office::Pen,
     name: String,
     page: usize,
     zoom: Zoom,
@@ -393,6 +417,10 @@ enum Want { SaveAs, Open, SaveThenClose, SaveThenOpen }
 /// What the unsaved-changes question decides.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Then { Close, Open }
+
+/// What a dialog's text becomes.
+#[derive(Clone, Copy)]
+enum Asking { Note, Signature, Comment(usize, &'static str) }
 
 /// Where each part of the window is.
 struct Layout { panel: usize, bar: usize, x0: usize, y0: usize, aw: usize, ah: usize }
@@ -494,9 +522,13 @@ impl Viewer {
     fn draw<'a>(&mut self, pdf: &'a Pdf, cache: &RenderCache<'a>, window: &mut sex_app::Window) {
         let palette = self.palette;
         let size = window.size();
-        let out = window.pixels();
-        let (width, height) = (size.0.min(out.len() / size.1.max(1)), size.1);
+        let all = window.pixels();
+        let full_h = size.1.min(all.len() / size.0.max(1));
+        let width = size.0;
+        // The page view draws below the menu bar and toolbar, in its own coordinates.
+        let height = full_h.saturating_sub(chrome::TOP as usize);
         if width == 0 || height == 0 { return; }
+        let (top_rows, out) = all.split_at_mut(chrome::TOP as usize * width);
         let l = self.layout((width, height));
         let scale = self.scale(pdf, &l);
         self.render(pdf, cache, scale);
@@ -591,14 +623,21 @@ impl Viewer {
         }
         if l.panel > 0 { self.draw_panel(pdf, cache, out, width, height); }
         if l.bar > 0 { self.draw_bar(out, width, l.bar); }
+        self.draw_choice_menu(out, width, height, l.bar);
+        if self.shortcuts { self.draw_shortcuts(out, width, height); }
+        let _ = top_rows;
+        // The menu bar, toolbar, an open menu and a dialog, over the whole window.
+        let mut canvas = sex_office::Canvas::new(&mut all[..width * full_h], width, full_h);
+        let mut pen = sex_office::Pen::sans(13);
+        let (w, fh) = (width as i32, full_h as i32);
+        self.chrome.draw(&mut canvas, &mut pen, palette.chrome(), w, fh, &[], "");
+        self.chrome.draw_menu(&mut canvas, &mut pen, palette.chrome(), false);
+        if let Some((d, _)) = &mut self.asking { d.draw(&mut canvas, &mut pen, &mut self.bold, palette.dialog(), w, fh); }
         self.dialog = self.unsaved.map(|_| {
-            let mut canvas = sex_office::Canvas::new(&mut out[..width * height], width, height);
             let labels: Vec<&str> = doc::UNSAVED_BUTTONS.iter().map(|b| b.0).collect();
             sex_office::dialog::draw_with(&mut canvas, sex_office::dialog::Look::from_tokens(&doc::theme()), doc::UNSAVED_TITLE, &doc::unsaved_message(&self.name), &labels, labels.len() - 1)
         });
-        self.draw_choice_menu(out, width, height, l.bar);
-        if self.shortcuts { self.draw_shortcuts(out, width, height); }
-        window.show_pixels(width, height);
+        window.show_pixels(width, full_h);
         let short: String = self.name.chars().take(9).collect();
         let changed = if self.editor.as_ref().is_ok_and(|e| e.is_modified()) { "*" } else { "" };
         window.title(format!("{short}{changed} {}/{}", self.page + 1, Self::pages(pdf)).as_bytes());
@@ -684,13 +723,23 @@ impl Viewer {
             else if self.found_none { "not found".into() }
             else { self.hit.and_then(|h| self.hits.iter().position(|x| *x == h)).map(|i| format!("{} of {}", i + 1, self.hits.len())).unwrap_or_default() };
         let status = format!("Case: {}  {}", if self.match_case { "on" } else { "off" }, status);
-        let y = (bar.saturating_sub(CH)) / 2;
-        let Some(letters) = self.letters.as_mut() else { return };
-        let (term_right, sx) = find_bar_edges(width, status.chars().count());
-        let term_x = 8 + 6 * CW;
-        letters.draw(out, width, (8, y), width, "Find:", palette.dim);
-        letters.draw(out, width, (term_x, y), term_right, &format!("{}_", self.term), palette.ink);
-        letters.draw(out, width, (sx, y), width, &status, if self.found_none { palette.danger } else { palette.dim });
+        // A find bar as KDE's apps draw it: a label, a field with a caret, the count.
+        let (_, sx) = find_bar_edges(width, status.chars().count());
+        let rows = (out.len() / width.max(1)).min(bar);
+        let mut canvas = sex_office::Canvas::new(&mut out[..width * rows], width, rows);
+        let mut pen = sex_office::Pen::sans(13);
+        let lh = pen.line_height();
+        let ty = (bar as i32 - lh) / 2;
+        pen.text(&mut canvas, 10, ty, "Find", palette.dim, None);
+        let (fx, fw, fy, fh) = (52, (sx as i32 - 64).clamp(80, 420), 3, bar as i32 - 7);
+        canvas.fill(fx, fy, fw, fh, palette.panel_back);
+        canvas.frame(fx, fy, fw, fh, palette.accent);
+        pen.text(&mut canvas, fx + 8, ty, &self.term, palette.ink, Some((fx + 4, fw - 12)));
+        let cx = fx + 9 + pen.measure(&self.term).min(fw - 16);
+        canvas.fill(cx, fy + 5, 1, fh - 10, palette.ink);
+        let hint = format!("{status}   Enter next · Ctrl+Shift+M case · Esc closes");
+        let hx = fx + fw + 14;
+        pen.text(&mut canvas, hx, ty, &hint, if self.found_none { palette.danger } else { palette.dim }, Some((hx, (width as i32 - hx - 8).max(0))));
     }
 
     fn draw_choice_menu(&mut self, out: &mut [u32], width: usize, height: usize, bar: usize) {
@@ -823,6 +872,16 @@ impl Viewer {
     /// A key; true when something changed and the window should be drawn again.
     fn key(&mut self, pdf: &Pdf, window: &mut sex_app::Window, key: sex_std::sex_pdx::app_key::Key, size: (usize, usize)) -> bool {
         if self.unsaved.is_some() { if let Some(a) = doc::unsaved_key(key) { self.answer(a); } return true; }
+        if let Some((d, _)) = &mut self.asking {
+            match d.key(key) { Done::Open => {} Done::Cancel => self.asking = None, Done::Ok(text) => self.answer_dialog(pdf, text) }
+            return true;
+        }
+        match self.chrome.key(key) {
+            ChromeHit::Pass => {}
+            ChromeHit::Run(act) => { self.injected = Some(act); return true; }
+            _ => return true,
+        }
+        let size = (size.0, size.1.saturating_sub(chrome::TOP as usize));
         if key.control && key.shift && key.code == SLASH {
             self.shortcuts = !self.shortcuts;
             self.shortcuts_top = 0;
@@ -922,13 +981,37 @@ impl Viewer {
     }
 
     /// A click in the panel chooses a page; dragging on the page selects text; the wheel scrolls.
-    fn pointer(&mut self, pdf: &Pdf, p: sex_std::sex_pdx::app_pointer::Pointer, size: (usize, usize)) -> bool {
+    /// A pointer event: the unsaved question, a dialog, the menu bar and toolbar, then
+    /// the page view (in its own coordinates, below the toolbar).
+    fn pointer(&mut self, pdf: &Pdf, mut p: sex_std::sex_pdx::app_pointer::Pointer, size: (usize, usize)) -> bool {
         if self.unsaved.is_some() {
             if let (Kind::Down { button: 0 }, Some(d)) = (p.kind, &self.dialog) {
                 if let Some(i) = d.hit(p.x as i32, p.y as i32) { self.answer(doc::UNSAVED_BUTTONS[i].1); return true; }
             }
             return false;
         }
+        if let Some((d, _)) = &mut self.asking {
+            match d.pointer(p) {
+                Some(Done::Cancel) => self.asking = None,
+                Some(Done::Ok(text)) => self.answer_dialog(pdf, text),
+                _ => {}
+            }
+            return true;
+        }
+        if !self.shortcuts {
+            match self.chrome.pointer(p) {
+                ChromeHit::Pass => {}
+                ChromeHit::Took(redraw) => return redraw,
+                ChromeHit::Run(act) => { self.injected = Some(act); return true; }
+                ChromeHit::Style(_) => return false,
+            }
+        }
+        p.y = p.y.saturating_sub(chrome::TOP as i16);
+        if p.y < 0 { return false; }
+        self.view_pointer(pdf, p, (size.0, size.1.saturating_sub(chrome::TOP as usize)))
+    }
+
+    fn view_pointer(&mut self, pdf: &Pdf, p: sex_std::sex_pdx::app_pointer::Pointer, size: (usize, usize)) -> bool {
         let l = self.layout(size);
         let (x, y) = (p.x.max(0) as usize, p.y.max(0) as usize);
         let popup_was_open = self.form.as_ref().is_some_and(|f| f.popup);
@@ -1450,6 +1533,39 @@ impl Viewer {
             Err(e) => {
                 sex_std::record(&format!("[pdf.annotate.refused] action=highlight reason={e}"));
                 self.status = Some(format!("Could not highlight: {e}"));
+            }
+        }
+    }
+
+    /// A command that wants words opens its dialog instead of the text bar.
+    fn promote_dialog(&mut self) {
+        if self.asking.is_some() { return; }
+        let (dialog, asking) = if self.note.take().is_some() {
+            (Dialog::new("Sticky Note", "Add Note", vec![(Field::text("Note", "", "What the note says"), None)], |d| d.text(0).to_string()), Asking::Note)
+        } else if self.signature.take().is_some() {
+            (Dialog::new("Visual Signature", "Place", vec![(Field::text("Name", "", "Drawn as typed text; not a digital signature"), None)], |d| d.text(0).to_string()), Asking::Signature)
+        } else if let Some((index, text, kind)) = self.comment.take() {
+            let title = if kind == "Note" { "Edit Note" } else { "Highlight Comment" };
+            (Dialog::new(title, "Save", vec![(Field::text(if kind == "Note" { "Note" } else { "Comment" }, text, ""), None)], |d| d.text(0).to_string()), Asking::Comment(index, kind))
+        } else { return };
+        sex_std::record(&format!("[pdf.dialog] {}", dialog.title));
+        self.asking = Some((dialog, asking));
+    }
+
+    /// OK in a dialog: the text goes where the command wanted it.
+    fn answer_dialog(&mut self, pdf: &Pdf, text: String) {
+        let Some((mut dialog, asking)) = self.asking.take() else { return };
+        let text: String = text.chars().take(400).collect();
+        match asking {
+            Asking::Note | Asking::Signature if text.trim().is_empty() => {
+                dialog.error = "Type some text first.".into();
+                self.asking = Some((dialog, asking));
+            }
+            Asking::Note => self.add_note(text),
+            Asking::Signature => self.add_signature(pdf, text.trim().chars().take(80).collect()),
+            Asking::Comment(index, kind) => {
+                self.comment = Some((index, text, kind));
+                self.comment_key(sex_std::sex_pdx::app_key::Key::new(ENTER, false, false));
             }
         }
     }
@@ -2336,8 +2452,11 @@ pub fn main() {
         status: recovered_pending.then(|| "Brought back unsaved changes. Ctrl+S saves them to the PDF.".into()),
         want: None, unsaved: None, dialog: None, close_declined: false, quit: false,
         shortcuts: false, shortcuts_top: 0,
+        chrome: Chrome::new(chrome::MENUS, chrome::BUTTONS, None), injected: None, asking: None,
+        bold: sex_office::Pen::new(sex_font::GEIST_SANS_SEMIBOLD, 15),
     };
     if recovered_pending { sex_std::record(&format!("[pdf.recovery.restored] name={kept_name} bytes={}", viewer.editor.as_ref().map_or(0, |e| e.original().len()))); }
+    let _ = window.want_keys(sex_std::sex_pdx::app_key::DESKTOP_KEYS);
     let mut pdf = pdf;
     let mut theme_next = sex_std::sex_pdx::get_ticks().saturating_add(1000);
     let mut recovery_next = sex_std::sex_pdx::get_ticks().saturating_add(3000);
@@ -2378,14 +2497,25 @@ pub fn main() {
                 }
                 Some(Event::Resize { .. }) => true,
                 Some(Event::Key(key)) => {
-                    let changed = viewer.key(&pdf, window, key, window.size());
+                    let mut changed = viewer.key(&pdf, window, key, window.size());
+                    if let Some(key) = viewer.injected.take().and_then(chrome::key_for) {
+                        sex_std::record(&format!("[pdf.menu] code={:#x}", key.code));
+                        changed |= viewer.key(&pdf, window, key, window.size());
+                    }
+                    viewer.promote_dialog();
                     if viewer.panel == Panel::Annots { viewer.load_annots(false); }
                     let picked = viewer.files(window);
                     if viewer.quit { break 'doc; }
                     changed || picked
                 }
                 Some(Event::Pointer(p)) => {
-                    let changed = viewer.pointer(&pdf, p, window.size());
+                    let mut changed = viewer.pointer(&pdf, p, window.size());
+                    if let Some(key) = viewer.injected.take().and_then(chrome::key_for) {
+                        sex_std::record(&format!("[pdf.menu] code={:#x}", key.code));
+                        changed |= viewer.key(&pdf, window, key, window.size());
+                    }
+                    viewer.promote_dialog();
+                    if viewer.panel == Panel::Annots { viewer.load_annots(false); }
                     let picked = viewer.files(window);
                     if viewer.quit { break 'doc; }
                     changed || picked

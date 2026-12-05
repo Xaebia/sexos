@@ -60,6 +60,8 @@ pub mod pdf_redact;
 #[allow(dead_code)]
 pub mod vellum_forms_ui;
 #[cfg(target_os = "hermit")]
+mod chrome;
+#[cfg(target_os = "hermit")]
 mod viewer;
 
 fn main() {
