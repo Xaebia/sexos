@@ -119,3 +119,4 @@ __pycache__/
 # Zebra kernel fixtures for the Satin simulator tests
 !crates/sex-satin/tests/zebra/*.bin
 !/scripts/selfbuild/cargo-sexos/Cargo.lock
+/.x17-train.json
