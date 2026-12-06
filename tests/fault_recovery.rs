@@ -217,6 +217,7 @@ mod boot_memory {
     pub fn copy_frame(_: u64, _: u64) {}
     pub fn write_frames(_: u64, _: &[u8]) {}
 }
+mod app_resources { pub fn end_loans_of(_: u32) -> Option<()> { Some(()) } }
 mod program_frames { pub fn take() -> Option<u64> { None } pub fn give(_: u64) {} }
 #[path = "../crates/sex-pdx/src/program_image.rs"]
 mod program_image;
@@ -229,6 +230,7 @@ pub static HHDM_REQUEST: HhdmReq = HhdmReq;
 mod smp { pub mod tlb { pub fn flush_pages(_: usize, _: impl Iterator<Item = u64>) {} } }
 mod pci_command { pub fn quiesce(_: &crate::capability::ProtectionDomain) {} }
 mod iommu { pub fn revoke(_: u32) {} }
+mod lease_handover { pub fn holder_died(_: &crate::capability::ProtectionDomain) {} }
 mod device_irq {
     pub fn snapshot(_: u32) {}
     pub fn reset_begin(_: u32) -> bool { false }

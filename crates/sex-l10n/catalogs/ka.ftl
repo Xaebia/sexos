@@ -1,5 +1,7 @@
 # SexOS system catalogue: Georgian.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = ენა
@@ -86,6 +88,8 @@ app-vegavis = AI ასისტენტი
 app-vegavis-search = ვეგავისი, ასისტენტი, ჩატი
 app-sexport = თამაშების გამშვები
 app-sexport-search = სექსპორტი, თამაშები
+app-valentine = ფოსტა
+app-valentine-search = ვალენტაინი, ფოსტა, ელფოსტა
 app-mesh = სისტემის მონიტორი
 app-mesh-search = მეში, ამოცანები, პროცესები
 app-whorl = აღდგენის კონსოლი
@@ -117,7 +121,7 @@ setup-phone-soon = { -leeloo }-ით შესვლა მალე დაე�
 setup-phone-later = დაამატეთ მოგვიანებით „მომხმარებლები და ანგარიშები“-ში.
 setup-phone-scan = დაასკანერეთ კოდი ტელეფონის კამერით, რომ დაამატოთ მისი წვდომის გასაღები.
 setup-phone-optional = არასავალდებულოა: შეგიძლიათ მოგვიანებით დაამატოთ „მომხმარებლები და ანგარიშები“-ში.
-setup-phone-added = ტელეფონი დამატებულია. ჩაკეტილ ეკრანზე აირჩიეთ „ტელეფონით შესვლა“.
+setup-phone-added = ტელეფონი დამატებულია. დაბლოკილ ეკრანზე აირჩიეთ „ტელეფონით შესვლა“.
 setup-phone-another = კიდევ ერთი დაამატეთ მოგვიანებით „მომხმარებლები და ანგარიშები“-ში.
 setup-phone-add = ტელეფონის დამატება…
 setup-idle-sub = რას აკეთებს კომპიუტერი, როცა შორდებით.
@@ -137,3 +141,53 @@ setup-continue-no-password = გაგრძელება პაროლი�
 setup-banner-title = დაასრულეთ { -brand }-ის დაყენება
 setup-banner-sub = სასაათო სარტყელი, ანგარიში და ეკრანის დაბლოკვა ჯერ კიდევ ელოდება.
 setup-banner-button = დაყენების გაგრძელება
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = იერსახე
+ui-desktop-widgets = სამუშაო მაგიდა და ვიჯეტები
+ui-displays = ეკრანები
+ui-sound = ხმა
+ui-trackpad-mouse = თრექპედი და მაუსი
+ui-keyboard = კლავიატურა
+ui-language-region = ენა და რეგიონი
+ui-accessibility = მისაწვდომობა
+ui-lock-screen-power = დაბლოკილი ეკრანი და კვება
+ui-users-accounts = მომხმარებლები და ანგარიშები
+ui-date-time = თარიღი და დრო
+ui-privacy-security = კონფიდენციალურობა და უსაფრთხოება
+ui-apps-notifications = აპები და შეტყობინებები
+ui-storage = საცავი
+ui-software-update = პროგრამის განახლება
+ui-about = შესახებ
+ui-trackpad = თრექპედი
+ui-scroll-spaces = გადახვევა და სივრცეები
+ui-mouse = მაუსი
+ui-output = გამოსავალი
+ui-display = ეკრანი
+ui-night-light = ღამის განათება
+ui-wallpaper-widgets = ფონი და ვიჯეტები
+ui-hot-corners = აქტიური კუთხეები
+ui-text-input = ტექსტის შეყვანა
+ui-shortcuts = მალსახმობები
+ui-the-grafted-system-starts-with = დამყნილი სისტემა დაიწყება
+ui-lock-screen = დაბლოკილი ეკრანი
+ui-energy = ენერგია
+ui-vision = მხედველობა
+ui-default-apps = ნაგულისხმევი აპები
+ui-open-at-login = გახსნა შესვლისას
+ui-hide-notifications-from = შეტყობინებების დამალვა
+ui-language = ენა
+ui-menus-messages-and-apps = მენიუები, შეტყობინებები და აპები
+ui-formats = ფორმატები
+ui-how-dates-times-and-numbers-are-written = როგორ იწერება თარიღები, დრო და რიცხვები
+ui-keyboard-layout = კლავიატურის განლაგება
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+Space ცვლის განლაგებას
+ui-time-zone = სასაათო სარტყელი
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = ცვლილებები მაშინვე მოქმედებს, გადატვირთვის გარეშე. მონახაზად მონიშნულ თარგმანებს მშობლიური ენის მცოდნეები ამოწმებენ.
+ui-samples = ნიმუშები
+ui-date = თარიღი
+ui-time = დრო
+ui-number = რიცხვი
+ui-week-starts-on = კვირა იწყება

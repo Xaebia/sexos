@@ -56,6 +56,10 @@ pub const FW_SENSORS: u64 = 22;
 /// D3cold. arg = sub-op | index << 8 (index into the kernel's own list; never a free BDF).
 /// `DGPU_INFO` -> [OK, gpu bdf | port_alone << 16 | chain_len << 20 | vendor << 32,
 ///   chain bdfs 0..4 (16 bits each, root port first), chain bdfs 4..8, device id].
+/// Bits 17..=19 of the first `DGPU_INFO` word: powered now (a GPU its driver boots is
+/// listed too), a driver holds a lease behind the port, leases behind it change hands
+/// (`pci_command::LEASE_CLAIM`). `DGPU_PREPARE` answers `BUSY` while one is held, and the
+/// holder then reads `wanted` in its lease state.
 /// `DGPU_PORT_D3`: the root port above it to D3hot (only when the GPU is all behind it).
 /// `DGPU_DONE`: arg2 = resources turned off, arg3 = 1 if the ACPI node was found.
 /// `DGPU_RESTORE`: back to D0, headers restored -> [OK, on, restored, waited_ms].
@@ -348,10 +352,21 @@ pub fn port_reserved(port: u16, width: u8) -> bool {
     const KEPT: [(u32, u32); 7] = [(0x20, 0x22), (0xA0, 0xA2), (0x40, 0x44), (0xCF8, 0xD00), (0x60, 0x61), (0x64, 0x65), (0x3F8, 0x400)];
     KEPT.iter().any(|&(a, b)| (port as u32) < b && end > a)
 }
-/// PCI header registers the firmware window may not write: BARs and the expansion ROM.
+/// Whether `bus` lies in the bus range of a top-level hot-plug port. `ranges` holds
+/// each recorded port's (own bus, first bus below, last bus below). A port whose own
+/// bus lies inside another port's range does not count: its bus registers can be
+/// rewritten through the firmware PCI window, so its range proves nothing.
+pub fn below_top_port(ranges: &[Option<(u8, u8, u8)>], bus: u8) -> bool {
+    let inside = |b: u8| ranges.iter().flatten().any(|&(_, first, last)| b >= first && b <= last);
+    ranges.iter().flatten().any(|&(own, first, last)| bus >= first && bus <= last && !inside(own))
+}
+/// PCI header registers the firmware window may not write (outside hot-plug ports):
+/// BARs, bridge buses and windows, and the expansion ROMs.
 pub fn pci_write_reserved(offset: u16, width: u8) -> bool {
     let (a, b) = (offset as u32, offset as u32 + width.max(1) as u32);
-    (a < 0x28 && b > 0x10) || (a < 0x34 && b > 0x30)
+    // BARs and bridge buses/windows (0x10-0x27), prefetchable upper halves (0x28-0x2f,
+    // type 1), ROM or I/O upper halves (0x30-0x33), and a bridge's ROM (0x38-0x3b).
+    (a < 0x34 && b > 0x10) || (a < 0x3c && b > 0x38)
 }
 /// Packs a `FW_PCI` address.
 pub const fn pci_address(segment: u16, bus: u8, device: u8, function: u8, offset: u16) -> u64 {
@@ -443,7 +458,14 @@ mod tests {
         assert!(port_reserved(0x20, 1) && port_reserved(0xCFC, 4) && port_reserved(0x3FD, 1) && port_reserved(0x1E, 4));
         assert!(!port_reserved(0x62, 1) && !port_reserved(0x66, 1) && !port_reserved(0xB2, 1) && !port_reserved(0x70, 1));
         assert!(pci_write_reserved(0x10, 4) && pci_write_reserved(0x24, 4) && pci_write_reserved(0x30, 4) && pci_write_reserved(0x0E, 4));
-        assert!(!pci_write_reserved(0x04, 2) && !pci_write_reserved(0x84, 4) && !pci_write_reserved(0x28, 4));
+        assert!(pci_write_reserved(0x28, 4) && pci_write_reserved(0x2C, 4) && pci_write_reserved(0x38, 4));
+        // A root port over buses 1-9 and a dock's downstream port on bus 2 that claims 3-200.
+        let ports = [Some((0, 1, 9)), Some((2, 3, 200)), None];
+        assert!(below_top_port(&ports, 1) && below_top_port(&ports, 4) && below_top_port(&ports, 9));
+        assert!(!below_top_port(&ports, 0) && !below_top_port(&ports, 10) && !below_top_port(&ports, 200));
+        // The same port with no recorded port above it is top-level: nothing can rewrite it.
+        assert!(below_top_port(&[None, Some((2, 3, 200))], 5) && !below_top_port(&[None, None], 5));
+        assert!(!pci_write_reserved(0x04, 2) && !pci_write_reserved(0x84, 4) && !pci_write_reserved(0x3C, 2) && !pci_write_reserved(0x34, 1));
         assert_eq!(pci_address(0, 1, 0x1C, 4, 0x84), 1 << 24 | 0x1C << 19 | 4 << 16 | 0x84);
     }
     #[test]

@@ -12,10 +12,19 @@ SexOS CI has two pools of GitHub-hosted runners:
 1. **Merge gate.** A PR merges on a green `build` for its exact head, from either pool. Being up to date
    with master is not required (the ruleset does not ask for it; the nightly full run catches two green
    PRs that break each other). With auto-merge on, a green Xaebia `build` merges by itself.
-2. **Overflow.** When the main pool is full, start the PR's gate on the fork:
-   `bash /mnt/project-files/ci/fork_gate.sh start <PR>`, then `fork_gate.sh merge <PR>` when green.
-   With the fork's `XAEBIA_TOKEN` and `FORK_TOKEN` secrets set, `.github/workflows/fork-gate-queue.yml`
-   does this automatically (two fork runs at a time; it skips PRs whose Xaebia `build` is running).
+2. **One pool per PR, overflow batched.** Never run the same head in both pools. A PR whose Xaebia run
+   has started real jobs stays on Xaebia; never cancel a run that has runners. With the fork's
+   `XAEBIA_TOKEN` (needs Actions write, to cancel waiting runs) and `FORK_TOKEN` secrets set,
+   `.github/workflows/fork-gate-queue.yml` moves waiting PRs to the fork: it cancels their Xaebia run
+   that is still waiting for runners and merges up to `FORK_GATE_BATCH` (default 4) of them together
+   onto master as `gate/batch-N1-N2-...`, one fork CI run for all. Green: every member merges at the
+   sha the batch held. Red: each member is told and runs alone next. At most `FORK_GATE_PARALLEL`
+   (default 2) fork runs at once. By hand: `bash /mnt/project-files/ci/fork_gate.sh start <PR>`
+   (refuses when the Xaebia run has runners), `fork_gate.sh merge <PR>` when green.
+2a. **Merge queue (when on).** With GitHub's merge queue on Xaebia master, a pull request runs only
+   the quick tier (`lite`: host regressions, kernel models, build and boot the image once) and the
+   merge queue runs every gate on each batch (`merge_group`). `ci.yml` detects the queue from the
+   branch rules; the fork queue stands down then, since its direct merges would skip the batch run.
 3. **x17 test images.** The OTA thread is the only one that builds them. It pushes `test/x17-N` to the
    pool `scripts/ci/pick_pool.sh` names (the one with more free slots); `x17-image.yml` builds there and
    uploads `sexos-image`. Never cancel the OTA thread's current x17 image run.
@@ -48,3 +57,10 @@ completely, and say in the conf what a miss would let through until the nightly 
 `[layout]` relink lines. A program's clean layout seed is saved next to its binary in the
 target cache and reused when the binary comes out unchanged (ledger
 2026-12-05-layout-seed-reuse.md). Baseline: 1675 s over 128 stages, Splicy Studio 829 s.
+
+## App-only pull requests
+
+System jobs (kernel models, proof builds, memory, drivers and disks, latency, Crossdress,
+JS JIT) carry +/- lines in `scripts/ci_paths.conf`: a pull request whose changes are all
+under apps those jobs do not launch (and ledger fragments) skips them; `build` accepts the
+skip. Flakes: `docs/ci/FLAKES.md`, found with `python3 scripts/ci/flakes.py`.

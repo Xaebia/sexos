@@ -1,5 +1,7 @@
 # SexOS system catalogue: Turkish.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Dil
@@ -29,7 +31,7 @@ language-input-vietnamese = Vietnamca giriş (Telex)
 language-rtl = Sağdan sola düzen
 language-spelling = Yazım sözlükleri
 
-setup-welcome = { -brand }’a hoş geldiniz
+setup-welcome = { -brand } sistemine hoş geldiniz
 setup-pick-language = Başlamak için dilinizi seçin.
 setup-needs-language = Devam etmek için bir dil seçin.
 setup-step-language = Dil
@@ -40,7 +42,7 @@ setup-step-idle = Ekran ve Kilit
 setup-continue = Devam
 setup-back = Geri
 setup-later = Daha Sonra Ayarla
-setup-finish = { -brand }’u Kullanmaya Başla
+setup-finish = { -brand } Kullanmaya Başla
 setup-needs-zone = Devam etmek için saat diliminizi seçin.
 
 graft-language = Aşılanan sistemin dili
@@ -86,6 +88,8 @@ app-vegavis = Yapay zekâ asistanı
 app-vegavis-search = asistan, sohbet, yapay zeka
 app-sexport = Oyun başlatıcı
 app-sexport-search = oyunlar, oyna
+app-valentine = E-posta
+app-valentine-search = posta, e-posta, gelen kutusu
 app-mesh = Sistem izleyici
 app-mesh-search = görevler, işlemler, etkinlik
 app-whorl = Kurtarma konsolu
@@ -109,15 +113,15 @@ setup-confirm = Parolayı doğrulayın
 setup-password-mismatch = Parolalar eşleşmiyor. Doğrulama alanına yeniden yazın.
 setup-password-confirm-needed = Aynı parolayı doğrulama alanına yeniden yazın.
 setup-password-confirm-now = Şimdi doğrulama alanına yeniden yazın.
-setup-password-none = { -brand }’u parolasız kullanmak için ikisini de boş bırakın.
+setup-password-none = { -brand } sistemini parolasız kullanmak için ikisini de boş bırakın.
 setup-password-match = Parolalar eşleşiyor.
-setup-phone-title = Telefonunuzla giriş yapın
+setup-phone-title = Telefonla Giriş Yap
 setup-phone-ready = Kodu telefonunuzdaki { -leeloo } ile tarayın.
 setup-phone-soon = { -leeloo } ile giriş yakında geliyor: telefonunuzla bir kod tarayın.
 setup-phone-later = Daha sonra Kullanıcılar ve Hesaplar’dan ekleyin.
 setup-phone-scan = Geçiş anahtarını eklemek için telefonunuzun kamerasıyla bir kod tarayın.
 setup-phone-optional = İsteğe bağlı: Daha sonra Kullanıcılar ve Hesaplar’dan ekleyebilirsiniz.
-setup-phone-added = Telefonunuz eklendi. Kilit ekranında Telefonla Oturum Aç’ı seçin.
+setup-phone-added = Telefonunuz eklendi. Kilit ekranında Telefonla Giriş Yap’ı seçin.
 setup-phone-another = Daha sonra Kullanıcılar ve Hesaplar’dan bir tane daha ekleyin.
 setup-phone-add = Telefon Ekle…
 setup-idle-sub = Bilgisayardan uzaklaştığınızda ne olacağı.
@@ -137,3 +141,53 @@ setup-continue-no-password = Parolasız Devam Et
 setup-banner-title = { -brand } kurulumunu bitirin
 setup-banner-sub = Saat dilimi, hesap ve ekran kilidi hâlâ bekliyor.
 setup-banner-button = Kuruluma Devam Et
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = Görünüm
+ui-desktop-widgets = Masaüstü ve Widget’lar
+ui-displays = Ekranlar
+ui-sound = Ses
+ui-trackpad-mouse = İzleme Paneli ve Fare
+ui-keyboard = Klavye
+ui-language-region = Dil ve Bölge
+ui-accessibility = Erişilebilirlik
+ui-lock-screen-power = Kilit Ekranı ve Güç
+ui-users-accounts = Kullanıcılar ve Hesaplar
+ui-date-time = Tarih ve Saat
+ui-privacy-security = Gizlilik ve Güvenlik
+ui-apps-notifications = Uygulamalar ve Bildirimler
+ui-storage = Depolama
+ui-software-update = Yazılım Güncelleme
+ui-about = Hakkında
+ui-trackpad = İzleme Paneli
+ui-scroll-spaces = Kaydırma ve Alanlar
+ui-mouse = Fare
+ui-output = Çıkış
+ui-display = Ekran
+ui-night-light = Gece Işığı
+ui-wallpaper-widgets = Duvar Kağıdı ve Widget’lar
+ui-hot-corners = Etkin Köşeler
+ui-text-input = Metin Girişi
+ui-shortcuts = Kısayollar
+ui-the-grafted-system-starts-with = Aşılanan sistem şununla başlar
+ui-lock-screen = Kilit Ekranı
+ui-energy = Enerji
+ui-vision = Görme
+ui-default-apps = Varsayılan Uygulamalar
+ui-open-at-login = Girişte Aç
+ui-hide-notifications-from = Şunlardan bildirimleri gizle
+ui-language = Dil
+ui-menus-messages-and-apps = Menüler, iletiler ve uygulamalar
+ui-formats = Biçimler
+ui-how-dates-times-and-numbers-are-written = Tarih, saat ve sayıların yazılışı
+ui-keyboard-layout = Klavye düzeni
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+Boşluk düzeni değiştirir
+ui-time-zone = Saat dilimi
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = Değişiklikler yeniden başlatmadan hemen uygulanır. Taslak olarak işaretli çeviriler anadili konuşanlarca denetleniyor.
+ui-samples = Örnekler
+ui-date = Tarih
+ui-time = Saat
+ui-number = Sayı
+ui-week-starts-on = Hafta başlangıcı

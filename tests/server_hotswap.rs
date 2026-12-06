@@ -118,6 +118,7 @@ mod ipc {
 // Host-backed 4 KiB frame & page-table leaf simulator so replace_image + apply_swap execute for real.
 static LEAVES: std::sync::LazyLock<Mutex<HashMap<u64, u64>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+mod app_resources { pub fn end_loans_of(_: u32) -> Option<()> { Some(()) } }
 mod program_frames {
     pub fn take() -> Option<u64> {
         let layout = std::alloc::Layout::from_size_align(4096, 4096).unwrap();
@@ -158,6 +159,7 @@ pub static HHDM_REQUEST: HhdmReq = HhdmReq;
 mod smp { pub mod tlb { pub fn flush_pages(_: usize, _: impl Iterator<Item = u64>) {} } }
 mod pci_command { pub fn quiesce(_: &crate::capability::ProtectionDomain) {} }
 mod iommu { pub fn revoke(_: u32) {} }
+mod lease_handover { pub fn holder_died(_: &crate::capability::ProtectionDomain) {} }
 mod device_irq { pub fn snapshot(_: u32) {} pub fn reset_begin(_: u32) -> bool { false } pub fn reset_end(_: u32) {} }
 mod program_workers { pub fn end(_: u32) {} pub fn all_dead(_: u32) -> bool { true } }
 mod console { pub fn stop(_: std::fmt::Arguments) -> ! { panic!("unexpected desktop stop") } }

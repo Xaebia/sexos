@@ -31,3 +31,17 @@ fn only_the_lent_fch_pages_have_slots() {
     assert_eq!(amd_slot(AMD_GPIO_PAGE + 0x500), Some(AMD_FCH_SLOT + 4));
     assert_eq!(amd_slot(0xFEDC_6000), None);
 }
+
+#[test]
+fn hotkeys_come_from_their_own_senders() {
+    use sex_pdx::touchpad::hotkey_allowed;
+    let acpi = sex_pdx::power::ACPI_SERVICE_PD;
+    let bell = sex_pdx::boot_routes::Svc::Bell as u32;
+    assert!(hotkey_allowed(acpi, 0xED) && hotkey_allowed(acpi, 0xEE));
+    assert!(!hotkey_allowed(acpi, 0xE8));
+    // Bell: a wired headset's play/pause, volume up, volume down.
+    for u in [0xE8, 0x80, 0x81] { assert!(hotkey_allowed(bell, u)); }
+    assert!(!hotkey_allowed(bell, 0xEE));
+    assert!(!hotkey_allowed(bell, 0x1E8), "no high bits");
+    assert!(!hotkey_allowed(sex_pdx::shell_ready::INPUT_PD_ID, 0xE8));
+}

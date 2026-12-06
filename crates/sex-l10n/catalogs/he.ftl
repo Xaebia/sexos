@@ -1,5 +1,7 @@
 # SexOS system catalogue: Hebrew (right to left).
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = שפה
@@ -85,8 +87,10 @@ app-mirror = מצלמה
 app-mirror-search = מירור, צילום, מצלמת רשת
 app-vegavis = עוזר בינה מלאכותית
 app-vegavis-search = וגוויס, עוזר, צ׳אט, AI
-app-sexport = משגר משחקים
+app-sexport = מפעיל משחקים
 app-sexport-search = סקספורט, משחקים
+app-valentine = דואר
+app-valentine-search = ולנטיין, דואר, אימייל
 app-mesh = צג מערכת
 app-mesh-search = מש, משימות, תהליכים
 app-whorl = מסוף שחזור
@@ -132,9 +136,59 @@ setup-done-zone = אזור זמן
 setup-done-password = סיסמה
 setup-done-password-set = הוגדרה
 setup-done-password-none = אין
-setup-done-opening = פותח את { -tatami }…
+setup-done-opening = פותחים את { -tatami }…
 setup-finish-button = סיום
 setup-continue-no-password = המשך בלי סיסמה
 setup-banner-title = סיום הגדרת { -brand }
 setup-banner-sub = אזור הזמן, החשבון ונעילת המסך עדיין ממתינים.
 setup-banner-button = המשך ההגדרה
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = מראה
+ui-desktop-widgets = שולחן עבודה ווידג׳טים
+ui-displays = צגים
+ui-sound = צליל
+ui-trackpad-mouse = משטח מגע ועכבר
+ui-keyboard = מקלדת
+ui-language-region = שפה ואזור
+ui-accessibility = נגישות
+ui-lock-screen-power = מסך נעילה וחשמל
+ui-users-accounts = משתמשים וחשבונות
+ui-date-time = תאריך ושעה
+ui-privacy-security = פרטיות ואבטחה
+ui-apps-notifications = אפליקציות והתראות
+ui-storage = אחסון
+ui-software-update = עדכון תוכנה
+ui-about = אודות
+ui-trackpad = משטח מגע
+ui-scroll-spaces = גלילה ומרחבים
+ui-mouse = עכבר
+ui-output = פלט
+ui-display = צג
+ui-night-light = תאורת לילה
+ui-wallpaper-widgets = טפט ווידג׳טים
+ui-hot-corners = פינות פעילות
+ui-text-input = קלט טקסט
+ui-shortcuts = קיצורים
+ui-the-grafted-system-starts-with = המערכת המורכבת תתחיל עם
+ui-lock-screen = מסך נעילה
+ui-energy = אנרגיה
+ui-vision = ראייה
+ui-default-apps = אפליקציות ברירת מחדל
+ui-open-at-login = פתיחה בהתחברות
+ui-hide-notifications-from = הסתרת התראות מ־
+ui-language = שפה
+ui-menus-messages-and-apps = תפריטים, הודעות ואפליקציות
+ui-formats = תבניות
+ui-how-dates-times-and-numbers-are-written = איך כותבים תאריכים, שעות ומספרים
+ui-keyboard-layout = פריסת מקלדת
+ui-super-ctrl-space-switches-layouts = ‏Super+Ctrl+רווח מחליף פריסה
+ui-time-zone = אזור זמן
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = השינויים חלים מיד, בלי הפעלה מחדש. תרגומים שמסומנים כטיוטה נבדקים על ידי דוברי השפה.
+ui-samples = דוגמאות
+ui-date = תאריך
+ui-time = שעה
+ui-number = מספר
+ui-week-starts-on = השבוע מתחיל ב־

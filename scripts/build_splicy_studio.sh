@@ -7,18 +7,27 @@
 # $CARGO_TARGET_DIR (an absolute path) when that is set, as CI does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Seconds per step, printed by the runtime gate (the stage takes 600-1300 s in CI even
+# when cargo compiles nothing).
+t0=$SECONDS; step() { echo "[splicy.time] $1 $((SECONDS - t0))s"; t0=$SECONDS; }
 # Splicy lives in its own repository (github.com/xirtus/Splicy), checked out here as a submodule.
 [[ -f apps/splicy-studio/Cargo.toml ]] || git submodule update --init apps/splicy-studio
+step submodule
 # Splicy's lock file lives in its repository, but the SexOS crates it uses by path
 # (sex-egui, sex-std...) change here. Bring their entries up to date; every other
 # locked version stays as Splicy's lock file has it.
 (cd apps/splicy-studio && cargo update --workspace --quiet)
+step cargo-update
 src="$(python3 scripts/sex_std_source.py)"
+step sex-std-source
 bin="${CARGO_TARGET_DIR:-apps/splicy-studio/target}/x86_64-sex-std/release/splicy-studio"
 build() {
-  (cd apps/splicy-studio && SEX_LAYOUT_SEED="$1" __CARGO_TESTS_ONLY_SRC_ROOT="$src" RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie" cargo build --locked --release \
+  # Why cargo rebuilds (it should not when nothing it uses changed): fingerprint reasons
+  # go to target/.../splicy-studio.fingerprint.log; the runtime gate prints the first few.
+  mkdir -p "$(dirname "$bin")"
+  (cd apps/splicy-studio && CARGO_LOG=cargo::core::compiler::fingerprint=info SEX_LAYOUT_SEED="$1" __CARGO_TESTS_ONLY_SRC_ROOT="$src" RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie" cargo build --locked --release \
     -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem \
-    --target ../../x86_64-sex-std.json)
+    --target ../../x86_64-sex-std.json) 2> >(tee "$bin.fingerprint.log" | grep -v 'cargo::core::compiler::fingerprint' >&2)
 }
 # The loader refuses code holding WRPKRU/XRSTOR bytes (scripts/key_bytes.py): link again
 # with the sections in another order until none are left. Each link is a fat-LTO build of
@@ -49,6 +58,7 @@ if [[ $seed -eq 0 ]]; then
   done
   echo "$seed" > "$seedfile"
 fi
+step build-and-layout
 size=$(stat -c %s "$bin" 2>/dev/null || stat -f %z "$bin")
 [[ $size -le 33554432 ]] || { echo "splicy-studio is $size bytes, over the 32 MiB program image" >&2; exit 1; }
 ls -la "$bin"

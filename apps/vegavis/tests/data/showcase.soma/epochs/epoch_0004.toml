@@ -1,0 +1,87 @@
+schema = "soma.epoch/0.1"
+epoch = 4
+parent = 3
+parent_hash = "blake3:58a2723942a88c108c48edffbd714051301603451ba8586a77fe3be5a794522a"
+created_at = "2026-12-05T03:15:00Z"
+reason = "mount html-forms 0.1.0"
+
+[spine]
+model_id = "mlx-community/Llama-3.2-3B-Instruct-4bit"
+hash = "blake3:e57cf5290603289111b07ddad603be30b151b704721909921c6c58090fa2eb96"
+quantization = "mlx-4bit"
+
+[[crafts]]
+name = "concise"
+version = "0.1.0"
+hash = "blake3:ef6c7abd8f2309afc57d481c0639bcd37552b333085aed94ee8d9da8ec55de61"
+mount = "always"
+
+[[crafts]]
+name = "html-forms"
+version = "0.1.0"
+hash = "blake3:fde78f521329570c62f98fe304691062e02642cfab6063743854ec2913b228e9"
+mount = "on_demand"
+
+[[crafts]]
+name = "python-typing"
+version = "0.1.0"
+hash = "blake3:26d0ab5a692207278c9281d83fcd07ceffa98a6d0936a30bb5080f0cb6c84745"
+mount = "on_demand"
+
+[[crafts]]
+name = "rust-nostd"
+version = "0.1.0"
+hash = "blake3:37f38f5c45abb3b63a486c4c0d8a1d682527cca4d6d293a0faa638a72a2a1568"
+mount = "on_demand"
+
+[[crafts]]
+name = "sexos-drivers"
+version = "0.1.0"
+hash = "blake3:eda245a2d072bfdf2b5e67ade388583898ecec25aa286bb5e65d55cbcf5a7a88"
+mount = "on_demand"
+
+[[receipts]]
+hash = "blake3:78ee2e0770549764fc2ac64a3ea6ecbef424a128a7eb9fac9db59aba9373c04c"
+path = "crafts/concise.craft/receipts/self-soma-coding.json"
+suite = "soma-coding@0.1.0"
+level = "self"
+
+[[receipts]]
+hash = "blake3:b5734fef56b9b83686a0b2292bf6eba6a0e3aa22ccdc74668668ab140b0702b6"
+path = "crafts/html-forms.craft/receipts/self-soma-coding.json"
+suite = "soma-coding@0.1.0"
+level = "self"
+
+[[receipts]]
+hash = "blake3:8b81226289cddd1276c5e12409b324278d629c1a8287f11ce12f6be957571e43"
+path = "crafts/python-typing.craft/receipts/self-soma-coding.json"
+suite = "soma-coding@0.1.0"
+level = "self"
+
+[[receipts]]
+hash = "blake3:640534e810d3e33e33a61eb5e662f53f0b8d86f00e33790644bbb906e534c733"
+path = "crafts/rust-nostd.craft/receipts/self-soma-coding.json"
+suite = "soma-coding@0.1.0"
+level = "self"
+
+[[receipts]]
+hash = "blake3:63ea1098745edffed6c08afb32358a0d47f2dc2ee13bafb916a6edf2fcdeb632"
+path = "crafts/rust-nostd.craft/receipts/hub-soma-coding-hidden.json"
+suite = "soma-coding-hidden@2026-12"
+level = "hub"
+
+[[receipts]]
+hash = "blake3:47199d80bf296a7550597fbb7bb3bbefdc85ea54843f214519c6c7a0bc2955c5"
+path = "crafts/sexos-drivers.craft/receipts/self-soma-coding.json"
+suite = "soma-coding@0.1.0"
+level = "self"
+
+[[receipts]]
+hash = "blake3:4631e779dfe2d42a4edef4127c291351ade9d35d14f5f4fbeb39326fdb93824e"
+path = "crafts/sexos-drivers.craft/receipts/self-soma-coding-hidden.json"
+suite = "soma-coding-hidden@2026-12"
+level = "self"
+
+[scores]
+pass_rate = 0.625
+general_pass_rate = 0.74

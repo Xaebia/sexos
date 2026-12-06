@@ -1,5 +1,7 @@
 # SexOS system catalogue: Korean.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = 언어
@@ -83,12 +85,14 @@ app-vegavis = AI 어시스턴트
 app-vegavis-search = 베가비스, 비서, 채팅
 app-sexport = 게임 런처
 app-sexport-search = 섹스포트, 게임
+app-valentine = 메일
+app-valentine-search = 발렌타인, 메일, 이메일
 app-mesh = 시스템 모니터
 app-mesh-search = 메시, 작업, 프로세스
 app-whorl = 복구 콘솔
 app-whorl-search = 월, 복구
 
-setup-assistant = 설정 지원
+setup-assistant = 설정 도우미
 setup-keyboard-title = 키보드 선택
 setup-keyboard-sub = 키보드 자판에 맞는 배열을 선택하세요.
 setup-layout-us = 영어(미국, QWERTY)
@@ -134,3 +138,53 @@ setup-continue-no-password = 암호 없이 계속
 setup-banner-title = { -brand } 설정 마치기
 setup-banner-sub = 시간대, 계정, 화면 잠금 설정이 남아 있습니다.
 setup-banner-button = 설정 계속하기
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = 모양
+ui-desktop-widgets = 데스크탑 및 위젯
+ui-displays = 디스플레이
+ui-sound = 사운드
+ui-trackpad-mouse = 트랙패드 및 마우스
+ui-keyboard = 키보드
+ui-language-region = 언어 및 지역
+ui-accessibility = 손쉬운 사용
+ui-lock-screen-power = 잠금 화면 및 전원
+ui-users-accounts = 사용자 및 계정
+ui-date-time = 날짜 및 시간
+ui-privacy-security = 개인정보 보호 및 보안
+ui-apps-notifications = 앱 및 알림
+ui-storage = 저장 공간
+ui-software-update = 소프트웨어 업데이트
+ui-about = 정보
+ui-trackpad = 트랙패드
+ui-scroll-spaces = 스크롤 및 스페이스
+ui-mouse = 마우스
+ui-output = 출력
+ui-display = 디스플레이
+ui-night-light = 야간 조명
+ui-wallpaper-widgets = 배경화면 및 위젯
+ui-hot-corners = 핫 코너
+ui-text-input = 텍스트 입력
+ui-shortcuts = 단축키
+ui-the-grafted-system-starts-with = 접목된 시스템의 시작 설정
+ui-lock-screen = 잠금 화면
+ui-energy = 에너지
+ui-vision = 시각
+ui-default-apps = 기본 앱
+ui-open-at-login = 로그인 시 열기
+ui-hide-notifications-from = 알림 숨기기
+ui-language = 언어
+ui-menus-messages-and-apps = 메뉴, 메시지 및 앱
+ui-formats = 형식
+ui-how-dates-times-and-numbers-are-written = 날짜, 시간, 숫자를 쓰는 방식
+ui-keyboard-layout = 키보드 레이아웃
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+Space로 레이아웃 전환
+ui-time-zone = 시간대
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = 변경 사항은 다시 시작하지 않아도 바로 적용됩니다. 초안으로 표시된 번역은 원어민이 검토하고 있습니다.
+ui-samples = 예시
+ui-date = 날짜
+ui-time = 시간
+ui-number = 숫자
+ui-week-starts-on = 주 시작 요일

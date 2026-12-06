@@ -4,7 +4,7 @@
 use sex_pdx::lease_kind::{Kind, CLASS_AHCI, CLASS_HDA, GENERIC};
 use sex_pdx::pci_command as c;
 
-const ALL: [(Kind, u32); 7] = [
+const ALL: [(Kind, u32); 8] = [
     (Kind::Hda, 0x04_03_00),
     (Kind::Ahci, 0x01_06_01),
     (Kind::Wifi, 0x02_80_00),
@@ -12,6 +12,7 @@ const ALL: [(Kind, u32); 7] = [
     (Kind::Thunderbolt, 0x0c_03_40),
     (Kind::NvidiaGpu, 0x03_00_00),
     (Kind::Generic, 0x08_80_00),
+    (Kind::Acp, 0x04_80_00),
 ];
 
 #[test]
@@ -45,7 +46,12 @@ fn every_kind_fits_its_view_and_names_its_pool() {
     assert_eq!(Kind::Wifi.dma_slot(), c::SLOT_WIFI_DMA);
     assert_eq!(Kind::Thunderbolt.dma_slot(), c::SLOT_THUNDERBOLT_DMA);
     assert_eq!(Kind::Hda.dma_slot(), sex_pdx::SLOT_DMA_REGION);
+    assert_eq!(Kind::Acp.dma_slot(), sex_pdx::amd_acp::SLOT_DMA);
+    // The ACP's view is exactly its registers through the SoundWire page tables.
+    assert_eq!((Kind::Acp.registers_end(), Kind::Acp.view_max()), (0x11000, 0x11000));
+    // `sex_hwdb::manifest::ACP_SLOT` names the same slot (its tuf_a14 test checks 1021 too).
+    assert_eq!(sex_pdx::amd_acp::SLOT, 1021);
     // Parts firmware may leave asleep; AHCI and Thunderbolt are woken by other means.
     let woken: Vec<_> = ALL.iter().filter(|(k, _)| k.wakes()).map(|(k, _)| *k).collect();
-    assert_eq!(woken, [Kind::Hda, Kind::Wifi, Kind::SerialIo, Kind::NvidiaGpu]);
+    assert_eq!(woken, [Kind::Hda, Kind::Wifi, Kind::SerialIo, Kind::NvidiaGpu, Kind::Acp]);
 }

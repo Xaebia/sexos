@@ -1,5 +1,7 @@
 # SexOS system catalogue: Japanese.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = 言語
@@ -48,15 +50,15 @@ common-cancel = キャンセル
 common-reboot = 再起動
 
 app-loom = ファイルマネージャー
-app-loom-search = ルーム, ファイル, フォルダ, ふぁいる
+app-loom-search = ルーム, ファイル, フォルダー, ふぁいる
 app-spindle = ターミナル
 app-spindle-search = スピンドル, コンソール, コマンドライン
 app-tatami = 設定
 app-tatami-search = タタミ, 畳, せってい, 環境設定
-app-kaleidoscope = ウェブブラウザ
-app-kaleidoscope-search = カレイドスコープ, 万華鏡, インターネット, ブラウザ
-app-quil = コードエディタ
-app-quil-search = クイル, テキストエディタ, プログラミング
+app-kaleidoscope = ウェブブラウザー
+app-kaleidoscope-search = カレイドスコープ, 万華鏡, インターネット, ブラウザー
+app-quil = コードエディター
+app-quil-search = クイル, テキストエディター, プログラミング
 app-jot = メモ
 app-jot-search = ジョット, ノート, テキスト
 app-qupid = メディアプレーヤー
@@ -83,6 +85,8 @@ app-vegavis = AIアシスタント
 app-vegavis-search = ベガビス, アシスタント, チャット
 app-sexport = ゲームランチャー
 app-sexport-search = セックスポート, ゲーム
+app-valentine = メール
+app-valentine-search = バレンタイン, メール
 app-mesh = システムモニター
 app-mesh-search = メッシュ, タスク, プロセス
 app-whorl = 復旧コンソール
@@ -117,7 +121,7 @@ setup-phone-optional = 省略可：あとで「ユーザーとアカウント」
 setup-phone-added = スマートフォンを追加しました。ロック画面で「スマートフォンでサインイン」を選んでください。
 setup-phone-another = あとで「ユーザーとアカウント」から別の端末を追加できます。
 setup-phone-add = スマートフォンを追加…
-setup-idle-sub = 席を離れたときのコンピュータの動作です。
+setup-idle-sub = 席を離れたときのコンピューターの動作です。
 setup-idle-short = 5分で暗く、10分でロック、15分で画面オフ
 setup-idle-long = 10分で暗く、15分でロック、30分で画面オフ
 setup-idle-never = 画面を暗くしない・ロックしない・オフにしない
@@ -134,3 +138,53 @@ setup-continue-no-password = パスワードなしで続ける
 setup-banner-title = { -brand } の設定を完了しましょう
 setup-banner-sub = タイムゾーン、アカウント、画面ロックの設定が残っています。
 setup-banner-button = 設定を続ける
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = 外観
+ui-desktop-widgets = デスクトップとウィジェット
+ui-displays = ディスプレイ
+ui-sound = サウンド
+ui-trackpad-mouse = トラックパッドとマウス
+ui-keyboard = キーボード
+ui-language-region = 言語と地域
+ui-accessibility = アクセシビリティ
+ui-lock-screen-power = ロック画面と電源
+ui-users-accounts = ユーザーとアカウント
+ui-date-time = 日付と時刻
+ui-privacy-security = プライバシーとセキュリティ
+ui-apps-notifications = アプリと通知
+ui-storage = ストレージ
+ui-software-update = ソフトウェア・アップデート
+ui-about = 情報
+ui-trackpad = トラックパッド
+ui-scroll-spaces = スクロールとスペース
+ui-mouse = マウス
+ui-output = 出力
+ui-display = ディスプレイ
+ui-night-light = 夜間モード
+ui-wallpaper-widgets = 壁紙とウィジェット
+ui-hot-corners = ホットコーナー
+ui-text-input = テキスト入力
+ui-shortcuts = ショートカット
+ui-the-grafted-system-starts-with = 接ぎ木したシステムの初期設定
+ui-lock-screen = ロック画面
+ui-energy = 省エネルギー
+ui-vision = 視覚
+ui-default-apps = デフォルトのアプリ
+ui-open-at-login = ログイン時に開く
+ui-hide-notifications-from = 通知を隠すアプリ
+ui-language = 言語
+ui-menus-messages-and-apps = メニュー、メッセージ、アプリ
+ui-formats = 書式
+ui-how-dates-times-and-numbers-are-written = 日付・時刻・数値の表記
+ui-keyboard-layout = キーボード配列
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+Space で配列を切り替え
+ui-time-zone = タイムゾーン
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = 変更は再起動なしですぐに反映されます。下書きと表示された翻訳はネイティブスピーカーが確認中です。
+ui-samples = 例
+ui-date = 日付
+ui-time = 時刻
+ui-number = 数値
+ui-week-starts-on = 週の始まり

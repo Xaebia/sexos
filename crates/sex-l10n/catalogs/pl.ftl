@@ -1,5 +1,7 @@
 # SexOS system catalogue: Polish.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Język
@@ -88,6 +90,8 @@ app-vegavis = Asystent AI
 app-vegavis-search = asystent, czat, SI
 app-sexport = Launcher gier
 app-sexport-search = gry, grać
+app-valentine = Poczta
+app-valentine-search = poczta, e-mail, skrzynka
 app-mesh = Monitor systemu
 app-mesh-search = zadania, procesy, aktywność
 app-whorl = Konsola odzyskiwania
@@ -139,3 +143,53 @@ setup-continue-no-password = Kontynuuj bez hasła
 setup-banner-title = Dokończ konfigurację { -brand }
 setup-banner-sub = Strefa czasowa, konto i blokada ekranu wciąż czekają.
 setup-banner-button = Kontynuuj konfigurację
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = Wygląd
+ui-desktop-widgets = Biurko i widżety
+ui-displays = Wyświetlacze
+ui-sound = Dźwięk
+ui-trackpad-mouse = Gładzik i mysz
+ui-keyboard = Klawiatura
+ui-language-region = Język i region
+ui-accessibility = Dostępność
+ui-lock-screen-power = Ekran blokady i zasilanie
+ui-users-accounts = Użytkownicy i konta
+ui-date-time = Data i czas
+ui-privacy-security = Prywatność i ochrona
+ui-apps-notifications = Aplikacje i powiadomienia
+ui-storage = Pamięć
+ui-software-update = Uaktualnienia
+ui-about = Informacje
+ui-trackpad = Gładzik
+ui-scroll-spaces = Przewijanie i biurka
+ui-mouse = Mysz
+ui-output = Wyjście
+ui-display = Wyświetlacz
+ui-night-light = Światło nocne
+ui-wallpaper-widgets = Tapeta i widżety
+ui-hot-corners = Aktywne narożniki
+ui-text-input = Wprowadzanie tekstu
+ui-shortcuts = Skróty
+ui-the-grafted-system-starts-with = Szczepiony system zacznie z
+ui-lock-screen = Ekran blokady
+ui-energy = Energia
+ui-vision = Wzrok
+ui-default-apps = Domyślne aplikacje
+ui-open-at-login = Otwieraj po zalogowaniu
+ui-hide-notifications-from = Ukryj powiadomienia z
+ui-language = Język
+ui-menus-messages-and-apps = Menu, komunikaty i aplikacje
+ui-formats = Formaty
+ui-how-dates-times-and-numbers-are-written = Jak zapisywane są daty, godziny i liczby
+ui-keyboard-layout = Układ klawiatury
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+Spacja przełącza układ
+ui-time-zone = Strefa czasowa
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = Zmiany działają od razu, bez ponownego uruchamiania. Tłumaczenia oznaczone jako szkic sprawdzają rodzimi użytkownicy języka.
+ui-samples = Przykłady
+ui-date = Data
+ui-time = Godzina
+ui-number = Liczba
+ui-week-starts-on = Tydzień zaczyna się w
