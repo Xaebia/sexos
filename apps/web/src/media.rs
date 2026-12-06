@@ -503,7 +503,9 @@ fn publish(fonts: &mut Fonts, name: &str, p: &mut Player, controls: bool, audio:
     let pic = p.picture();
     if pic.len() < w * h || w == 0 { return; }
     put(fonts, name, w, h, |px| {
-        px.copy_from_slice(&pic[..w * h]);
+        // Decoded pictures are opaque: set alpha so a 0x00RRGGBB frame is not drawn
+        // as transparent, and so `repaint_pictures` may redraw just the video.
+        for (d, s) in px.iter_mut().zip(&pic[..w * h]) { *d = s | 0xFF00_0000; }
         if controls && h > BAR_H * 2 { bar(px, w, h, h - BAR_H, BAR_H, playing, t, d, true); }
     });
 }
