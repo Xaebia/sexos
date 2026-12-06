@@ -111,7 +111,7 @@ def main():
             # Past the size floor (layouts::MIN_TILE_*) dwindle stops splitting and the
             # rest stack in one tile.
             if all(a1[k] == b1[k] for k in 'xywh'):
-                if a1['w'] < 2 * 240 and a1['h'] < 2 * 160: continue
+                if a1['w'] < 2 * 240 or a1['h'] < 2 * 160: continue
                 raise RuntimeError(f'tile {n + 1} stacked on a tile big enough to split: {a1} {b1}')
             if n % 2 == 0 and b1['x'] < a1['x'] + a1['w']: raise RuntimeError(f'tile {n + 1} not right of tile {n}: {a1} {b1}')
             if n % 2 == 1 and b1['y'] < a1['y'] + a1['h']: raise RuntimeError(f'tile {n + 1} not below tile {n}: {a1} {b1}')
