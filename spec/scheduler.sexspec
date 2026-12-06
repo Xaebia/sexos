@@ -12,7 +12,7 @@
           "anchor": "pub fn tick"
         },
         {
-          "path": "kernel/src/scheduler_queue.rs",
+          "path": "crates/sex-kernel-rules/src/scheduler_queue.rs",
           "anchor": "try_push"
         }
       ],
@@ -42,7 +42,7 @@
           "anchor": "pub fn unpark_thread"
         },
         {
-          "path": "kernel/src/self_wait.rs",
+          "path": "crates/sex-kernel-rules/src/self_wait.rs",
           "anchor": "pub struct Deadline"
         }
       ],

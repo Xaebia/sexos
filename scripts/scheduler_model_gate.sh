@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Kernel pass 2, K6: the scheduler custody model (tests/model_scheduler_wait.rs) over
-# the real kernel/src/task_ownership.rs and self_wait.rs, plus compiled controls: each
+# the real crates/sex-kernel-rules/src/task_ownership.rs and self_wait.rs, plus compiled controls: each
 # injected bug in those files must fail the named model test. Host-only, no image.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,10 +11,10 @@ rustc --edition=2021 -O --test "$ROOT_DIR/tests/model_scheduler_wait.rs" -o "$TE
 grep -q 'test result: ok' "$TEST_DIR/tests.log" || { cat "$TEST_DIR/tests.log"; echo '[scheduler.model.result] FAIL'; exit 1; }
 mutant() {
   local name="$1" file="$2" old="$3" new="$4" test="$5"
-  mkdir -p "$TEST_DIR/$name/kernel/src" "$TEST_DIR/$name/tests"
-  cp "$ROOT_DIR/kernel/src/task_ownership.rs" "$ROOT_DIR/kernel/src/self_wait.rs" "$TEST_DIR/$name/kernel/src/"
+  mkdir -p "$TEST_DIR/$name/crates/sex-kernel-rules/src" "$TEST_DIR/$name/tests"
+  cp "$ROOT_DIR/crates/sex-kernel-rules/src/task_ownership.rs" "$ROOT_DIR/crates/sex-kernel-rules/src/self_wait.rs" "$TEST_DIR/$name/crates/sex-kernel-rules/src/"
   cp "$ROOT_DIR/tests/model_scheduler_wait.rs" "$TEST_DIR/$name/tests/"
-  python3 - "$ROOT_DIR/kernel/src/$file" "$TEST_DIR/$name/kernel/src/$file" "$old" "$new" <<'PY'
+  python3 - "$ROOT_DIR/crates/sex-kernel-rules/src/$file" "$TEST_DIR/$name/crates/sex-kernel-rules/src/$file" "$old" "$new" <<'PY'
 import sys
 source=open(sys.argv[1]).read();old=sys.argv[3]
 assert source.count(old)==1, 'mutation site missing or ambiguous: '+old

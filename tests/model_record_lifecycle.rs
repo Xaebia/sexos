@@ -2,11 +2,11 @@
 //! Direct record stop and reap with generated scheduler custody and a counted page fixture.
 #![allow(dead_code)]
 #[cfg(not(loom))]
-#[path = "../kernel/src/task_ownership.rs"]
+#[path = "../crates/sex-kernel-rules/src/task_ownership.rs"]
 pub mod ownership;
 #[cfg(loom)]
 pub use sexos_kernel_models::loom_scheduler_wait::ownership;
-#[path = "../kernel/src/self_wait.rs"]
+#[path = "../crates/sex-kernel-rules/src/self_wait.rs"]
 mod self_wait;
 use ownership::TaskOwnership;
 #[cfg(not(loom))]
