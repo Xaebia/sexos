@@ -242,7 +242,7 @@ pub const MALFORMED_HEAD: usize = 48;
 
 /// Why a frame from the air was not passed up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Drop { NotDecrypted, Replay, Malformed }
+pub enum Drop { NotDecrypted, Replay, Malformed, Ignored }
 
 pub struct Link {
     pub tx: TxQueue,
@@ -271,6 +271,9 @@ pub struct Link {
     /// they came (after the pad), its length, RX status and A-MSDU subframe.
     pub malformed: Option<Malformed>,
     pub malformed_count: u64,
+    /// Frames carrying plain 802.2 LLC instead of SNAP (the AP's spanning-tree
+    /// BPDUs to 01:80:c2:00:00:00): nothing for IP, so not passed up, and not malformed.
+    pub ignored_llc: u64,
     /// Frames to us the firmware flagged duplicate, and the RX status and reorder
     /// word of the last frame to us (diagnostics).
     pub dup_flagged: u64,
@@ -332,6 +335,9 @@ pub fn decap(frame: &[u8], status: u32, protected_link: bool, out: &mut [u8]) ->
         if protected_link { return Err(Drop::NotDecrypted); }
         (&frame[hdr..], None)
     };
+    // 802.2 LLC that is not SNAP (DSAP/SSAP other than AA AA): spanning-tree BPDUs
+    // (42 42 03) and the like, which IP has no use for.
+    if body.len() >= 3 && body[0] != 0xaa && body[2] == 0x03 { return Err(Drop::Ignored); }
     let n = w::to_ethernet(&frame[..hdr], body, out).ok_or(Drop::Malformed)?;
     Ok((declared(&out[..n]).ok_or(Drop::Malformed)?, tid, pn))
 }
@@ -403,7 +409,7 @@ impl Link {
     pub fn replay_split(&self) -> (u32, u32) { (self.late.old, self.late.dup) }
     /// Over the association's (or handshake's) queue, once connected.
     pub fn new(tx: TxQueue, target: Target, me: [u8; 6], family: Family, protected: bool) -> Self {
-        Self { tx, target, me, family, protected, seq: 0x400, qos: target.mode().qos, qos_seq: [0; 8], pn: [[None; 16]; 4], late: Late::EMPTY, sent: 0, tx_ok: 0, tx_failed: 0, tx_last_failure: 0, received: 0, dropped: 0, last_drop: None, malformed: None, malformed_count: 0, dup_flagged: 0, last_unicast: None, rx_stats: RxStats { tid_in: [0; 8], tid_not_decrypted: [0; 8], replays: [0; 8], sw_ok: 0, sw_fail: 0, last_other: None }, ba_bypass: false, replay_check: true, ba_gave_up: 0, down: None,
+        Self { tx, target, me, family, protected, seq: 0x400, qos: target.mode().qos, qos_seq: [0; 8], pn: [[None; 16]; 4], late: Late::EMPTY, sent: 0, tx_ok: 0, tx_failed: 0, tx_last_failure: 0, received: 0, dropped: 0, last_drop: None, malformed: None, malformed_count: 0, ignored_llc: 0, dup_flagged: 0, last_unicast: None, rx_stats: RxStats { tid_in: [0; 8], tid_not_decrypted: [0; 8], replays: [0; 8], sw_ok: 0, sw_fail: 0, last_other: None }, ba_bypass: false, replay_check: true, ba_gave_up: 0, down: None,
             rekey: None, rekey_messages: 0, rekeyed: 0, rekey_error: None, reply: None, rate_control: RateControl::Off, rate: DATA_RATE,
             multicast: Setup::Wanted, missed_beacons: 0,
             ba: None, ba_command: None, ba_step: BaStep::Idle, addba: None, ba_moved: 0, ba_sessions: 0, ba_declined: 0, ba_flushes: 0 }
@@ -495,6 +501,7 @@ impl Link {
         let mut delba = None;
         let mut moved = false;
         let (mut malformed, mut malformed_count) = (None, 0u64);
+        let mut ignored_llc = 0u64;
         let (mut dup_flagged, mut last_status) = (0u64, None);
         let ba_bypass = self.ba_bypass;
         let mut ba_gave_up = false;
@@ -631,6 +638,8 @@ impl Link {
                 }
                 // A frame with no payload (null data) is not an error.
                 Err(Drop::Malformed) if w::data_header_len(f) == Some(f.len()) => {}
+                // Plain LLC (spanning tree and the like): not for us, not an error.
+                Err(Drop::Ignored) => ignored_llc += 1,
                 Err(d) => {
                     intake.dropped += 1;
                     intake.last_drop = Some(d);
@@ -658,6 +667,7 @@ impl Link {
         if last_status.is_some() { self.last_unicast = last_status; }
         if malformed.is_some() { self.malformed = malformed; }
         self.malformed_count += malformed_count;
+        self.ignored_llc += ignored_llc;
         let (received, dropped, last_drop) = (intake.received, intake.dropped, intake.last_drop);
         for t in 0..8 { stats.tid_in[t] += intake.tid_in[t]; stats.replays[t] += intake.replays[t]; }
         self.rx_stats = stats;

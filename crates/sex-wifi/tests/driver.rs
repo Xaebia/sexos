@@ -2241,6 +2241,22 @@ fn open_networks_pass_plain_data_and_refuse_protected_frames() {
     assert_eq!(link::decap(&f, 3, true, &mut out), Err(link::Drop::NotDecrypted), "plain data on a WPA2 link");
 }
 
+#[test]
+fn spanning_tree_bpdus_are_ignored_not_malformed() {
+    // The x17's AP multicasts STP BPDUs (plain 802.2 LLC 42 42 03) to 01:80:c2:00:00:00.
+    let mut out = [0u8; 2048];
+    let mut f = vec![0u8; 24];
+    f[0..2].copy_from_slice(&(w::FC_DATA | w::FC_FROM_DS).to_le_bytes());
+    f[4..10].copy_from_slice(&[0x01, 0x80, 0xc2, 0, 0, 0]); f[10..16].copy_from_slice(&AP); f[16..22].copy_from_slice(&AP);
+    f.extend_from_slice(&[0x42, 0x42, 0x03, 0, 0, 0, 0, 0, 0x70, 0, 0x54, 0x07]);
+    f.extend_from_slice(&[0; 26]);
+    assert_eq!(link::decap(&f, 3, false, &mut out), Err(link::Drop::Ignored));
+    // A body that is neither SNAP nor LLC stays malformed.
+    let mut g = f.clone();
+    g[24..27].copy_from_slice(&[0x42, 0x42, 0x07]);
+    assert_eq!(link::decap(&g, 3, false, &mut out), Err(link::Drop::Malformed));
+}
+
 
 /// Wi-Fi 4/5/6 elements of a beacon: HT (MCS 0..15, 40 MHz), HT operation
 /// (primary 36, secondary above), VHT 80 MHz around 42, HE (MCS 0..11 on two
