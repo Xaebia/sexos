@@ -6,7 +6,7 @@
 // reboots. Prints `[micro] key=value` lines; x17_linux_bench.sh turns them into JSON.
 //
 //   gcc -O2 -static -pthread -o micro micro.c
-//   ./micro [--read FILE] [--save DIR]
+//   ./micro [--read FILE] [--save DIR]      (--only-clock: TSC and uptime, then stop)
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -102,12 +102,22 @@ static void small_save(const char *dir) {
 
 int main(int argc, char **argv) {
     const char *readp = 0, *saved = 0;
+    int only_clock = argc > 1 && !strcmp(argv[1], "--only-clock");
     for (int i = 1; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--read")) readp = argv[++i];
         else if (!strcmp(argv[i], "--save")) saved = argv[++i];
     }
     khz = tsc_khz();
     printf("[micro] name=tsc khz=%llu\n", (unsigned long long)khz);
+    // The TSC counts from reset: with /proc/uptime read at the same moment this gives how
+    // long firmware and the boot loader took (as `score boot` does on SexOS).
+    {
+        unsigned long long now_ms = __rdtsc() / khz;
+        double up = 0; FILE *f = fopen("/proc/uptime", "r");
+        if (f) { if (fscanf(f, "%lf", &up) != 1) up = 0; fclose(f); }
+        printf("[micro] name=since_reset tsc_ms=%llu uptime_ms=%llu\n", now_ms, (unsigned long long)(up * 1000));
+    }
+    if (only_clock) return 0;
     MEASURE("null_syscall", syscall(SYS_getppid));
     MEASURE("yield", sched_yield());
 

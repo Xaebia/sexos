@@ -1,73 +1,83 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 # The Linux half of the x17 scoreboard (docs/perf/X17_BENCH.md). Run on the x17 itself,
-# booted into a live Linux (Ventoy), logged in to the desktop, after it has sat idle for
-# two minutes. It only reads disks and writes into SAVE_DIR and OUT; nothing else changes.
+# booted into a live Linux from Ventoy (Void or Artix; any glibc or musl distro works),
+# logged in to its desktop, after two idle minutes. Needs only bash, coreutils and
+# curl or wget; no Python, no systemd, no compiler (the static `micro` sits beside it).
+# It only reads disks and writes into SAVE_DIR and its log; nothing else changes.
 #
-#   sudo BENCH_FILE=/media/.../big.bin BENCH_URL=http://MAC:8177/bench-256m.bin \
-#        SAVE_DIR=/tmp OUT=./linux-x17.json ./x17_linux_bench.sh
+#   sudo -E BENCH_FILE=/mnt/x/big.bin BENCH_URL=http://MAC:8177/bench-256m.bin ./x17_linux_bench.sh
 #
 # BENCH_FILE  a file on the x17's NVMe the size of SexOS's model2.gguf (2,019,377,376 bytes), read cold
-# BENCH_URL   the same file the SexOS run fetches (run_sexos.py serves it from the Mac)
-# SAVE_DIR    where the small-save test writes (default /tmp; a folder on the NVMe is fairer)
-# APP         the editor timed to its first frame (default gnome-text-editor --standalone)
+# BENCH_URL   the file the SexOS run fetches (run_sexos.py, or python3 -m http.server 8177 on the Mac)
+# SAVE_DIR    where the small-save and download tests write (default /tmp)
+# APP         the editor timed to its first window (default: the first of mousepad, kate,
+#             kwrite, gnome-text-editor, gedit, xed, featherpad, leafpad that exists)
 # POWER_S     seconds of battery readings for idle power (default 60; needs AC unplugged)
+# OUT         the log to keep (default ./linux-x17.log); turn it into JSON on any machine with
+#             python3 tools/bench/x17/scores.py linux linux-x17.log > linux-baseline.json
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-OUT="${OUT:-$here/linux-x17.json}"
+OUT="${OUT:-$PWD/linux-x17.log}"
 SAVE_DIR="${SAVE_DIR:-/tmp}"
 POWER_S="${POWER_S:-60}"
-APP="${APP:-gnome-text-editor --standalone}"
-log="$(mktemp)"; trap 'rm -f "$log"' EXIT
-say() { echo "$*" | tee -a "$log"; }
+: > "$OUT"
+say() { echo "$*" | tee -a "$OUT"; }
+user="${SUDO_USER:-$(id -un)}"
+as_user() { if [[ $(id -u) == 0 && -n "${SUDO_USER:-}" ]]; then sudo -E -u "$SUDO_USER" "$@"; else "$@"; fi; }
 
-say "[facts] kernel=$(uname -r) distro=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME// /_}")"
+say "[facts] kernel=$(uname -r) distro=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-${NAME:-linux}}" | tr ' ' _)"
 say "[facts] cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs | tr ' ' _)"
 say "[facts] mem_total_kib=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
+say "[facts] when=$(date -u +%Y-%m-%d)"
 
-# Boot: power-on to the graphical target, as systemd counts it (firmware + loader +
-# kernel + initrd + userspace). SexOS: power-on to the first desktop frame, by the TSC.
-if command -v systemd-analyze >/dev/null; then
-  line="$(systemd-analyze time 2>/dev/null | head -1)"
-  say "[boot.raw] $line"
-  to_ms() { # "1min 2.345s" / "812ms" / "3.2s" -> ms
-    python3 -c 'import re,sys
-t=sys.argv[1];ms=0
-for v,u in re.findall(r"([\d.]+)(min|ms|s)",t): ms+=float(v)*{"min":60000,"s":1000,"ms":1}[u]
-print(round(ms))' "$1"; }
-  for part in firmware loader kernel initrd userspace; do
-    v="$(echo "$line" | grep -oE "[0-9.]+(min [0-9.]+)?m?s \($part\)" | sed "s/ ($part)//")"
-    [[ -n "$v" ]] && say "[boot] ${part}_ms=$(to_ms "$v")"
-  done
-  g="$(systemd-analyze time 2>/dev/null | grep -oE 'graphical.target reached after .*in userspace' | sed 's/graphical.target reached after //; s/ in userspace//')"
-  [[ -n "$g" ]] && say "[boot] graphical_after_kernel_ms=$(to_ms "$g")"
-  total="$(echo "$line" | grep -oE '= .*' | sed 's/= //')"
-  [[ -n "$total" ]] && say "[boot] total_ms=$(to_ms "$total")"
+micro="$here/micro"
+[[ -x "$micro" ]] || { say "[note] $micro missing or not executable (chmod +x it)"; exit 1; }
+
+# Boot, the way `score boot` does it on SexOS: the TSC counts from reset, /proc/uptime
+# from the kernel's start, and the desktop session's start time is in /proc/PID/stat.
+hz=$(getconf CLK_TCK)
+session=""
+for name in xfce4-session plasmashell startplasma-wayland kwin_wayland gnome-shell mate-session lxqt-session cinnamon-session openbox labwc sway Xorg Xwayland; do
+  pid=$(pgrep -o -x "$name" 2>/dev/null) && { session="$name"; break; }
+done
+read -r tsc_ms up_ms < <("$micro" --only-clock | awk '/since_reset/{split($3,a,"=");split($4,b,"=");print a[2],b[2]}')
+if [[ -n "$session" && -n "${tsc_ms:-}" ]]; then
+  start_ticks=$(awk '{print $22}' "/proc/$pid/stat")
+  session_ms=$(( start_ticks * 1000 / hz ))
+  fw=$(( tsc_ms - up_ms ))
+  say "[boot] firmware_ms=$fw"
+  say "[boot] desktop_session=$session session_ms=$session_ms"
+  say "[boot] total_ms=$(( fw + session_ms ))"
+else
+  say "[note] boot not measured (session=${session:-none})"
 fi
 
 # Micro numbers, measured exactly as Spindle's sweep does.
-micro="$here/micro"   # prebuilt static binary beside this script (live images rarely carry gcc)
-if command -v gcc >/dev/null && gcc -O2 -static -pthread -o /tmp/x17-micro "$here/micro.c" 2>/dev/null; then micro=/tmp/x17-micro; fi
-sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || say "[note] not root: disk read may be warm"
+sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || say "[note] not root: the disk read may be warm"
 args=(--save "$SAVE_DIR"); [[ -n "${BENCH_FILE:-}" ]] && args+=(--read "$BENCH_FILE")
-if [[ -x "$micro" ]]; then "$micro" "${args[@]}" | tee -a "$log"; else say "[note] no micro binary and no gcc"; fi
+"$micro" "${args[@]}" | tee -a "$OUT"
 
 # Wi-Fi: the same file the SexOS run downloads, written to disk the same way.
 if [[ -n "${BENCH_URL:-}" ]]; then
-  dest="$SAVE_DIR/bench-download.bin"
-  r="$(curl -s -o "$dest" -w '%{size_download} %{time_total}' "$BENCH_URL")" && sync
-  set -- $r; say "[wifi] bytes=$1 ms=$(python3 -c "print(round(float('$2')*1000))")"
+  dest="$SAVE_DIR/bench-download.bin"; t0=$(date +%s%N)
+  if command -v curl >/dev/null; then curl -sf -o "$dest" "$BENCH_URL"; else wget -q -O "$dest" "$BENCH_URL"; fi
+  sync; t1=$(date +%s%N)
+  say "[wifi] bytes=$(stat -c %s "$dest" 2>/dev/null || echo 0) ms=$(( (t1-t0)/1000000 ))"
   rm -f "$dest"
-  iw dev 2>/dev/null | awk '/channel|ssid/' | sed 's/^/[wifi.link] /' | tee -a "$log"
+  (iw dev 2>/dev/null | awk '/ssid|channel/') | sed 's/^/[wifi.link] /' | tee -a "$OUT"
 fi
 
-# App launch: the desktop's text editor to its first frame (SexOS: Jot).
-if [[ -n "${SUDO_USER:-}" ]]; then
-  uid="$(id -u "$SUDO_USER")"
-  sudo -u "$SUDO_USER" XDG_RUNTIME_DIR="/run/user/$uid" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
-    python3 "$here/first_frame.py" --name editor -- $APP | tee -a "$log"
+# App launch: the desktop's text editor to its first window (SexOS: Jot).
+if [[ -z "${APP:-}" ]]; then
+  for e in mousepad kate kwrite gnome-text-editor gedit xed featherpad leafpad; do command -v "$e" >/dev/null && { APP="$e"; break; }; done
+fi
+if [[ -n "${APP:-}" ]]; then
+  [[ "$APP" == gnome-text-editor ]] && APP="gnome-text-editor --standalone"
+  as_user env DISPLAY="${DISPLAY:-:0}" ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY=$WAYLAND_DISPLAY} XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u "$user")}" \
+    bash "$here/first_frame.sh" 5 $APP | tee -a "$OUT"
 else
-  python3 "$here/first_frame.py" --name editor -- $APP | tee -a "$log"
+  say "[note] no text editor found for the launch test"
 fi
 
 # Idle: memory in use and how idle the cores are, after the launches settle.
@@ -93,5 +103,4 @@ if [[ -n "$bat" && "$(cat "$bat/status" 2>/dev/null)" == "Discharging" ]]; then
 else
   say "[power] skipped (on AC: unplug for the idle power reading)"
 fi
-
-python3 "$here/../scores.py" linux "$log" --when "$(date -u +%Y-%m-%d)" > "$OUT" && echo "wrote $OUT"
+say "[done] log in $OUT"
