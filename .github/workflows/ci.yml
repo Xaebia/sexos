@@ -39,7 +39,8 @@ jobs:
   changes:
     name: What this change needs
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # A merge-queue run may wait here for the deeper entry (the queue's timeout is 150).
+    timeout-minutes: ${{ github.event_name == 'merge_group' && 145 || 5 }}
     permissions:
       contents: read
       actions: write
@@ -47,20 +48,22 @@ jobs:
       scope: ${{ steps.scope.outputs.scope }}
       llvm: ${{ steps.scope.outputs.llvm }}
     steps:
-    # The merge queue replaces a group's branch when master moves under it or an entry
-    # leaves; its old run would still take ~30 runners for nothing. Runs wait for runners
-    # a long time, so check when this one starts and cancel it if its group is gone.
-    - name: Stop if this merge group was replaced
+    # Merge queue: only the deepest entry's run tests (its branch holds every entry ahead
+    # of it); shallower runs wait on one runner and cancel themselves once their group is
+    # merged or replaced (scripts/ci/merge_group_wait.sh).
+    - uses: actions/checkout@v4
+      if: github.event_name == 'merge_group'
+      with:
+        fetch-depth: 1
+        sparse-checkout: scripts/ci
+    - name: Wait unless this is the deepest merge-queue entry
       if: github.event_name == 'merge_group'
       env:
         GH_TOKEN: ${{ github.token }}
-      run: |
-        if ! gh api "repos/${{ github.repository }}/git/ref/heads/${{ github.ref_name }}" >/dev/null 2>&1; then
-          echo "merge group ${{ github.ref_name }} no longer exists: cancelling this run"
-          gh api -X POST "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
-          sleep 120
-          exit 1
-        fi
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.run_id }}
+        REF: ${{ github.ref_name }}
+      run: bash scripts/ci/merge_group_wait.sh
     - uses: actions/checkout@v4
       with:
         # A pull request's merge commit and its base (first parent).
