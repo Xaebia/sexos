@@ -79,10 +79,10 @@ fn try_load(mut name: [u64; 2], remember:bool, requester: u32) -> Result<u32, u3
     }
 }
 
-fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], last: Option<([u64; 2], u32, u64)>) -> Result<u32, u32> {
+/// The disk store's directory, read fresh: its first sector says how many follow.
+pub(crate) fn read_directory() -> Result<&'static [u8], u32> {
     let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
     if buf_va == 0 || buf_va == u64::MAX { return Err(store::IO); }
-    // The directory: its first sector says how many follow.
     let directory = unsafe { &mut *core::ptr::addr_of_mut!(DIRECTORY) };
     read(store::DIRECTORY_LBA, store::SECTOR as u64, &mut directory[..store::SECTOR], buf_va)?;
     let sectors = store::directory_sectors(&directory[..store::SECTOR]).ok_or(store::NOT_FOUND)?;
@@ -95,7 +95,13 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
         directory[at..at + take * store::SECTOR].copy_from_slice(&block[..take * store::SECTOR]);
         have += take;
     }
-    let entry = store::find(&directory[..sectors * store::SECTOR], name).ok_or(store::NOT_FOUND)?;
+    Ok(&directory[..sectors * store::SECTOR])
+}
+fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], last: Option<([u64; 2], u32, u64)>) -> Result<u32, u32> {
+    let directory = read_directory()?;
+    let sectors = directory.len() / store::SECTOR;
+    let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
+    let entry = store::find(directory, name).ok_or(store::NOT_FOUND)?;
     if entry.len == 0 || entry.len as usize > image.len() { return Err(store::TOO_LARGE); }
     if entry.lba < store::DIRECTORY_LBA + sectors as u64 { return Err(store::CORRUPT); }
     let len = entry.len as usize;
