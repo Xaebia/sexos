@@ -10,5 +10,6 @@ sex-laptop = { path = "../../crates/sex-laptop" }
 sex-i2c-dw = { path = "../../crates/sex-i2c-dw" }
 sex-hotplug = { path = "../../crates/sex-hotplug" }
 sex-hwdb = { path = "../../crates/sex-hwdb" }
+sex-amd-pm = { path = "../../crates/sex-amd-pm" }
 linked_list_allocator = "0.10.5"
 acpi = { version = "6.1.1", default-features = false, features = ["alloc", "aml"] }

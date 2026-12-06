@@ -86,6 +86,7 @@ members = [
     "crates/sex-gpu-intel",
     "crates/sex-gpu-amd",
     "crates/sex-gpu-amd-accel",
+    "crates/sex-amd-pm",
     "crates/sex-hotplug",
     "crates/sex-program-rules",
     "crates/sex-gpu-nv",

@@ -264,7 +264,9 @@ ACPI_AUX_COHORTS=(
  # hybrid graphics broker (#1095) and hot-plug looks together (64-tick wait unchanged), 2026-12-05
  ('bcc77f2bfae18a86fe82939b226457a18ac78d42056b1ff8e83108034e8336d0','c015bdcf4c2c007a3f232c30d344f1d750cb94299dcb8c05b0cabcbe43f07d24'),
  # power.rs: firmware-window PCI gate also keeps bridge prefetchable upper halves and ROM, top-level port rule (security round 2; wait loop unchanged), 2026-12-05
- ('bcc77f2bfae18a86fe82939b226457a18ac78d42056b1ff8e83108034e8336d0','d2aa4655ffa8ed42085f5b42b927b7dd2e7b4d1d711bc88fb63659efa57f06e4'))
+ ('bcc77f2bfae18a86fe82939b226457a18ac78d42056b1ff8e83108034e8336d0','d2aa4655ffa8ed42085f5b42b927b7dd2e7b4d1d711bc88fb63659efa57f06e4'),
+ # A14 AMD sleep: sexacpi amd.rs (LPS0 _DSMs in Linux's AMD order, PMC S0i3 hint, PMF slider) on the security-round-2 power.rs (64-tick wait unchanged), 2026-12-05
+ ('141d89ec80747f965a056fcb768de6bf6a88ba48f76f9cfc4dfb8839d9e1c87f','d2aa4655ffa8ed42085f5b42b927b7dd2e7b4d1d711bc88fb63659efa57f06e4'))
 
 def _acpi_wait_profile(text,root,source,seals):
     result=dict(ok=False,task=50,ticks=64,source_sha256={},scope='optional sampled ACPI wait-role admission; no inferred park or user-return proof')
