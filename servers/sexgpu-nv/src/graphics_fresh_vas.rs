@@ -1260,6 +1260,18 @@ fn probe_compute_child(
                                     }
                                 }
                                 core::hint::black_box((&launch, &shader_scratch));
+                                #[cfg(all(feature = "nvk-v3-fixture", not(feature = "nvk-resource-service")))]
+                                if verified {
+                                    queue.finish(true);
+                                    match launch.into_v3_fixture(bar0) {
+                                        Ok(channel) => {
+                                            let service = super::nvk_v3_fixture::Service::new(channel, 1);
+                                            super::nvk_v3_fixture::serve(service, &queue, session, bar0, &mut clock);
+                                        }
+                                        Err(error) => log!("[nvidia.nvk.v3] stopped phase=fixture reason={:?}", error),
+                                    }
+                                    queue.serve_terminal();
+                                }
                                 #[cfg(feature = "nvk-submit-service")]
                                 {
                                     queue.finish(verified);
