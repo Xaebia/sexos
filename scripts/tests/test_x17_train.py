@@ -109,6 +109,11 @@ class TrainTest(unittest.TestCase):
         self.assertEqual(got['pr-13'], 'in base')
         self.assertEqual(rec3['branch'], 'test/x17-7')
 
+    def test_nothing_queued_builds_nothing(self):
+        heads = sh(self.work, 'git', 'ls-remote', 'origin')
+        self.assertEqual(self.m.main(['build', '--no-label', '--push']), 0)
+        self.assertEqual(sh(self.work, 'git', 'ls-remote', 'origin'), heads)
+
     def test_plan_touches_nothing(self):
         heads = sh(self.work, 'git', 'ls-remote', 'origin')
         self.assertEqual(self.m.main(['plan', '--no-label', '--pr', '11']), 0)
