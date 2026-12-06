@@ -79,10 +79,10 @@ fn try_load(mut name: [u64; 2], remember:bool, requester: u32) -> Result<u32, u3
     }
 }
 
-fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], last: Option<([u64; 2], u32, u64)>) -> Result<u32, u32> {
+/// The disk store's directory, read fresh: its first sector says how many follow.
+fn read_directory() -> Result<&'static [u8], u32> {
     let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
     if buf_va == 0 || buf_va == u64::MAX { return Err(store::IO); }
-    // The directory: its first sector says how many follow.
     let directory = unsafe { &mut *core::ptr::addr_of_mut!(DIRECTORY) };
     read(store::DIRECTORY_LBA, store::SECTOR as u64, &mut directory[..store::SECTOR], buf_va)?;
     let sectors = store::directory_sectors(&directory[..store::SECTOR]).ok_or(store::NOT_FOUND)?;
@@ -95,7 +95,33 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
         directory[at..at + take * store::SECTOR].copy_from_slice(&block[..take * store::SECTOR]);
         have += take;
     }
-    let entry = store::find(&directory[..sectors * store::SECTOR], name).ok_or(store::NOT_FOUND)?;
+    Ok(&directory[..sectors * store::SECTOR])
+}
+/// Which of 32 launcher entries (`chunk` 0: the first 32, 1: the next) are programs
+/// this machine cannot start: a bit each (`sex_pdx::config::PRESENT`). A program counts
+/// as here when the store's directory, `/bin` or mounted media has it, the places
+/// `try_load` looks. Nothing is loaded. When the store cannot be read, or not one of the
+/// launcher's programs is anywhere (a live boot before any install), nothing is called
+/// absent: tiles that fail to start beat a launcher that hides everything.
+pub fn absent(chunk: usize) -> u32 {
+    use sex_pdx::spotlight as launcher;
+    let directory = match read_directory() { Ok(d) => Some(d), Err(store::NOT_FOUND) => None, Err(_) => return 0 };
+    let (mut mask, mut any) = (0u64, false);
+    for index in 0..launcher::CATALOG_LEN {
+        let Some(name) = launcher::needed_program(index) else { continue };
+        let here = store::pack_name(name.as_bytes()).is_some_and(|packed| directory.is_some_and(|d| store::find(d, packed).is_some()))
+            || crate::fs_service::has_program(name.as_bytes());
+        if here { any = true; } else { mask |= 1 << index; }
+    }
+    if !any { return 0; }
+    (mask >> (chunk * launcher::PRESENT_CHUNK)) as u32
+}
+
+fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], last: Option<([u64; 2], u32, u64)>) -> Result<u32, u32> {
+    let directory = read_directory()?;
+    let sectors = directory.len() / store::SECTOR;
+    let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
+    let entry = store::find(directory, name).ok_or(store::NOT_FOUND)?;
     if entry.len == 0 || entry.len as usize > image.len() { return Err(store::TOO_LARGE); }
     if entry.lba < store::DIRECTORY_LBA + sectors as u64 { return Err(store::CORRUPT); }
     let len = entry.len as usize;

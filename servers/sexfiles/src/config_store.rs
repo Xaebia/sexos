@@ -43,6 +43,13 @@ pub fn handle(caller: u32, arg0: u64, arg1: u64) -> u64 {
         sex_pdx::serial_record!("[files.config.program] row={} program={}", row, index);
         return c::Reply { status: c::OK, key: row, value: index }.word();
     }
+    // The Shell asks which of the launcher's programs this machine lacks (`c::PRESENT`).
+    if let Some((c::PRESENT, chunk)) = c::decode_request(arg0) {
+        if caller != SHELL || chunk > 1 { return c::Reply { status: c::DENIED, key: chunk, value: 0 }.word(); }
+        let absent = crate::program_store::absent(chunk as usize);
+        sex_pdx::serial_record!("[files.launcher.present] chunk={} absent={:#x}", chunk, absent);
+        return c::Reply { status: c::OK, key: chunk, value: absent as i32 }.word();
+    }
     let reply = c::serve(table(), writer(caller), arg0, arg1, |config| {
         let mut text = [0u8; TEXT_MAX];
         config.write(&mut text).is_some_and(|n| crate::fs_service::replace_own(PATH, &text[..n]))
