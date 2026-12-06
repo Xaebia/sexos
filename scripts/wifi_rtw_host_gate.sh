@@ -35,7 +35,9 @@
 # reports in either order; tests/tx.rs), joining a BSS (security CAM, DMAC
 # key fields, address CAM with AID and keys, association CMAC table with HE
 # padding, general packet templates, beacon filter, the port for the BSS,
-# each mac80211 step's commands in Linux's order; tests/join.rs), the register
+# each mac80211 step's commands in Linux's order; tests/join.rs), rate
+# adaptation (the RA command derived from the AP's capabilities byte for byte,
+# the RA report into a rate; tests/ra.rs), the register
 # names of all of it compared with the pinned Linux headers and the
 # calibration tables with their pinned source when those can be fetched.
 # No radio here: the chip itself is only proven on the ASUS TUF A14.
@@ -70,7 +72,7 @@ rc=0; python3 -I scripts/check_rtw_dm_regs.py || rc=$?
 case "$rc" in
   0) ;;
   3) echo "[gate.wifi.rtw] note: Linux headers not fetched; dm/rfk/hostif register check skipped" ;;
-  *) echo "[gate.wifi.rtw] FAIL dm_regs.rs, rfk_regs.rs, hostif_regs.rs, channel_regs.rs, txpwr_regs.rs, tssi_dpk_regs.rs, scan_regs.rs, tx_regs.rs or join_regs.rs differs from the Linux headers" >&2; exit 1 ;;
+  *) echo "[gate.wifi.rtw] FAIL dm_regs.rs, rfk_regs.rs, hostif_regs.rs, channel_regs.rs, txpwr_regs.rs, tssi_dpk_regs.rs, scan_regs.rs, tx_regs.rs, join_regs.rs or ra_regs.rs differs from the Linux headers" >&2; exit 1 ;;
 esac
 cargo test -p sex-wifi-rtw --locked -- --nocapture
 echo "[gate.wifi.rtw.result] PASS scope=driver_core_host_not_radio"

@@ -35,7 +35,8 @@
 //! reports that recycle them), and joining a BSS as a station (`join`: the
 //! address / security CAM and DMAC key fields, the association CMAC table,
 //! the PS-Poll and null templates, the beacon filter, the port for the
-//! BSS). It is `no_std`, never
+//! BSS), with rate adaptation (`ra`: the RA command from the AP's
+//! capabilities, the firmware's RA report as a TX rate). It is `no_std`, never
 //! allocates, and every piece is driven one bounded step at a time against a
 //! register trait, so the host tests run it against a simulated chip
 //! (`tests/sim`). The 802.11 frames,
@@ -73,6 +74,8 @@ pub mod phy;
 pub mod phycap;
 pub mod power;
 pub mod prog;
+pub mod ra;
+pub mod ra_regs;
 pub mod regs;
 pub mod rf;
 pub mod rfk;

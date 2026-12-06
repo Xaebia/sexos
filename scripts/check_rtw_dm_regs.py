@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 """Compare crates/sex-wifi-rtw/src/dm_regs.rs, rfk_regs.rs, hostif_regs.rs,
-channel_regs.rs, txpwr_regs.rs, tssi_dpk_regs.rs, scan_regs.rs, tx_regs.rs and join_regs.rs
-with the Linux rtw89 headers.
+channel_regs.rs, txpwr_regs.rs, tssi_dpk_regs.rs, scan_regs.rs, tx_regs.rs, join_regs.rs and
+ra_regs.rs with the Linux rtw89 headers.
 
 Every `pub const NAME: T = value;` in those files carries the exact Linux
 name. This script finds `#define NAME ...` (or the enum member `NAME = ...`)
@@ -28,11 +28,11 @@ HEADERS = ["reg.h", "mac.h", "phy.h", "core.h", "fw.h", "txrx.h", "pci.h", "cam.
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUST = [os.path.join(ROOT, "crates", "sex-wifi-rtw", "src", name)
         for name in ("dm_regs.rs", "rfk_regs.rs", "hostif_regs.rs", "channel_regs.rs", "txpwr_regs.rs",
-                     "tssi_dpk_regs.rs", "scan_regs.rs", "tx_regs.rs", "join_regs.rs")]
+                     "tssi_dpk_regs.rs", "scan_regs.rs", "tx_regs.rs", "join_regs.rs", "ra_regs.rs")]
 
 CONST = re.compile(r"^pub const (\w+): (\w+) = (.+);$")
 DEFINE = re.compile(r"^\s*#define\s+(\w+)\s+(.+?)\s*$")
-ENUM = re.compile(r"^\s*(\w+)\s*=\s*([^,/]+),")
+ENUM = re.compile(r"^\s*(\w+)\s*=\s*([^,/(]*(?:\([^)]*\))?[^,/]*),")
 
 
 def genmask(h, l):
@@ -74,7 +74,7 @@ def value(expr, defs, depth=0):
 
     def name(m):
         n = m.group(0)
-        if n in ("BIT", "GENMASK") or re.fullmatch(r"0x[0-9A-Fa-f]+|\d+", n):
+        if n in ("BIT", "GENMASK", "BIT_ULL", "GENMASK_ULL") or re.fullmatch(r"0x[0-9A-Fa-f]+|\d+", n):
             return n
         if n not in defs:
             raise ValueError("unknown name " + n)
@@ -83,11 +83,12 @@ def value(expr, defs, depth=0):
     expr = re.sub(r"\b\w+\b", name, expr)
     if not re.fullmatch(r"[\w\s()+\-*|&<>~,]+", expr):
         raise ValueError("not a constant: " + expr)
-    return eval(expr, {"__builtins__": {}}, {"BIT": lambda n: 1 << n, "GENMASK": genmask})
+    return eval(expr, {"__builtins__": {}}, {"BIT": lambda n: 1 << n, "GENMASK": genmask,
+                                             "BIT_ULL": lambda n: 1 << n, "GENMASK_ULL": genmask})
 
 
 def rust_value(expr, ty):
-    expr = expr.replace("genmask", "GENMASK").replace("bit(", "BIT(")
+    expr = expr.replace("genmask_ull", "GENMASK").replace("genmask", "GENMASK").replace("bit(", "BIT(")
     v = eval(expr, {"__builtins__": {}}, {"BIT": lambda n: 1 << n, "GENMASK": genmask})
     return v, ty
 
@@ -121,6 +122,8 @@ def main():
             continue
         if ty.startswith("i"):
             ok = ours == theirs
+        elif ty == "u64":
+            ok = ours == theirs & 0xFFFFFFFFFFFFFFFF
         else:
             ok = ours == theirs & 0xFFFFFFFF
         if not ok:
