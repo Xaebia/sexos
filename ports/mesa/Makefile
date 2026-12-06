@@ -2,7 +2,7 @@
 # Host checks for the SexOS side of the Mesa port.
 CC ?= cc
 OUT ?= /tmp/sexos-mesa-check
-CFLAGS = -std=c11 -D_ISOC11_SOURCE -Wall -Wextra -Werror -O1 -g $(SANITIZE)
+CFLAGS = -std=c11 -D_ISOC11_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O1 -g $(SANITIZE)
 check:
 	mkdir -p $(OUT)
 	python3 check_wire.py
@@ -14,6 +14,8 @@ check:
 	$(OUT)/test_sync
 	$(CC) $(CFLAGS) winsys/test_ctx.c winsys/sexos_nvk_ctx.c winsys/sexos_nvk_sync.c winsys/sexos_nvk_mem.c -o $(OUT)/test_ctx
 	$(OUT)/test_ctx
+	$(CC) $(CFLAGS) -I../mesa-nvk winsys/test_pdx.c winsys/sexos_nvk_pdx.c ../mesa-nvk/device_info_v2.c -o $(OUT)/test_pdx
+	$(OUT)/test_pdx
 .PHONY: check
 
 # The NVKMD back end against Mesa's real headers and a model GPU service.

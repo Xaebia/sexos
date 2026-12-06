@@ -34,6 +34,7 @@ cp "$here"/nvkmd_sexos.{c,h} "$here"/sexos-{enumerate.c,enumerate.h,probe-main.c
 patch -d "$src" -p1 < "$repo/ports/mesa/patches/sexos-nvk-full.patch"
 mkdir "$src/src/nouveau/vulkan/nvkmd/sexos"
 cp "$repo/ports/mesa/loader/sexos_vulkan_api_gen.py" "$src/src/vulkan/util/"
+cp "$here"/../device_info_v2.[ch] "$here"/../identity.h "$src/src/nouveau/vulkan/nvkmd/sexos/"
 cp "$repo"/ports/mesa/winsys/nvkmd_sexos.[ch] "$repo"/ports/mesa/winsys/sexos_nvk_*.[ch] "$src/src/nouveau/vulkan/nvkmd/sexos/"
 mkdir "$src/src/nouveau/vulkan/sexos-pdx"
 cp "$here"/../*.h "$src/src/nouveau/vulkan/sexos-pdx/"
@@ -76,7 +77,8 @@ def path(p):
     '[package]\nname="sexos_mesa_crt"\nversion="0.0.0"\nedition="2021"\n'
     '[lib]\ncrate-type=["staticlib"]\npath=' + path(here/'crt.rs') +
     '\n[dependencies]\nsex-std={path=' + path(repo/'crates/sex-std') + '}\n'
-    'sex-libc={path=' + path(repo/'crates/sex-libc') + '}\n')
+    'sex-libc={path=' + path(repo/'crates/sex-libc') + '}\n'
+    'sex-pdx={path=' + path(repo/'crates/sex-pdx') + '}\n')
 (out/'Cargo.toml').write_text('[workspace]\nresolver="2"\nmembers=["bitview", "crt"]\n')
 PYCRT
 # Use the integration branch's locked versions when resolving the runtime.

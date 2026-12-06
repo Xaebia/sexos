@@ -13,10 +13,10 @@ index 5fd2839..83cc8a5 100644
  if with_nouveau_vk
    subdir('compiler')
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
-index f7a4b50..45f576d 100644
+index f7a4b50..ccd7ba6 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
-@@ -65,16 +65,30 @@ nvk_files = files(
+@@ -65,16 +65,32 @@ nvk_files = files(
    'nvk_upload_queue.h',
    'nvk_wsi.c',
    'nvk_wsi.h',
@@ -37,6 +37,8 @@ index f7a4b50..45f576d 100644
 +    'nvkmd/sexos/nvkmd_sexos.h',
 +    'nvkmd/sexos/sexos_nvk_ctx.c',
 +    'nvkmd/sexos/sexos_nvk_mem.c',
++    'nvkmd/sexos/sexos_nvk_pdx.c',
++    'nvkmd/sexos/device_info_v2.c',
 +    'nvkmd/sexos/sexos_nvk_sync.c',
 +  )
 +else
@@ -53,7 +55,7 @@ index f7a4b50..45f576d 100644
  nvk_entrypoints = custom_target(
    'nvk_entrypoints',
    input : [vk_entrypoints_gen, vk_api_xml],
-@@ -98,7 +112,6 @@ if host_machine.system() == 'sexos'
+@@ -98,7 +114,6 @@ if host_machine.system() == 'sexos'
                   '-Wl,--build-id=sha1', '-Wl,-T,' + meson.current_source_dir() / 'sexos-build-id.ld'],
      link_depends : [files('sexos-build-id.ld'), meson.get_external_property('sexos_discovery_archive')],
    )
@@ -61,7 +63,7 @@ index f7a4b50..45f576d 100644
  endif
  
  nvk_deps = [
-@@ -118,6 +131,10 @@ nvk_deps = [
+@@ -118,6 +133,10 @@ nvk_deps = [
  
  nvk_flags = []
  
@@ -72,7 +74,7 @@ index f7a4b50..45f576d 100644
  if with_platform_android
    nvk_deps += [dep_android, idep_u_gralloc]
    nvk_flags += '-DVK_USE_PLATFORM_ANDROID_KHR'
-@@ -144,6 +161,45 @@ libnvk = static_library(
+@@ -144,6 +163,49 @@ libnvk = static_library(
    gnu_symbol_visibility : 'hidden',
  )
  
@@ -99,19 +101,23 @@ index f7a4b50..45f576d 100644
 +    gnu_symbol_visibility : 'hidden',
 +  )
 +
-+  # Not built by default: proves the archive links into a SexOS program.
-+  executable(
-+    'nvk_sexos_link_check',
-+    ['nvkmd/sexos/sexos_nvk_link_check.c'],
-+    include_directories : [inc_include],
-+    link_whole : [libnvk],
-+    link_with : [libvulkan_sexos],
-+    dependencies : [idep_vulkan_util_headers],
-+    link_args : ['-Wl,--build-id=sha1', '-Wl,--error-limit=0',
-+                 '-Wl,-T,' + meson.current_source_dir() / 'sexos-build-id.ld'],
-+    link_depends : files('sexos-build-id.ld'),
-+    build_by_default : false,
-+  )
++  # Not built by default. The link check proves the archive links into a
++  # SexOS program with no GPU service; the device check is the first real
++  # program (public API, whole driver, real GPU service client).
++  foreach check : ['link', 'device']
++    executable(
++      'nvk_sexos_' + check + '_check',
++      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],
++      include_directories : [inc_include],
++      link_whole : [libnvk],
++      link_with : [libvulkan_sexos],
++      dependencies : [idep_vulkan_util_headers],
++      link_args : ['-Wl,--build-id=sha1', '-Wl,--error-limit=0',
++                   '-Wl,-T,' + meson.current_source_dir() / 'sexos-build-id.ld'],
++      link_depends : files('sexos-build-id.ld'),
++      build_by_default : false,
++    )
++  endforeach
 +  subdir_done()
 +endif
 +

@@ -42,9 +42,8 @@ RENAMES = {
                     'OP_WAIT': 'WAIT', 'OP_SEAL': 'SEAL'},
     'nvk_v3.rs': {'OP': 'CALL_OP', 'VERSION': 'CALL_VERSION'},
 }
-# Rust-only helpers with no C constant (Mesa has its own names for them).
-SKIP = {'EXEC_MAX_BYTES', 'ENGINE_COPY', 'ENGINE_2D', 'ENGINE_3D', 'ENGINE_M2MF', 'ENGINE_COMPUTE',
-        'ENGINE_BIND', 'ENGINES'}
+# Rust-only helper with no C constant (the writer checks sizes itself).
+SKIP = {'EXEC_MAX_BYTES'}
 
 bad = 0
 for rs, header in (('nvk_ring.rs', 'sexos_nvk_ring.h'), ('nvk_v3.rs', 'sexos_nvk_wire.h')):

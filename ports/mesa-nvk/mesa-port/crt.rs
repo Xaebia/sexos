@@ -17,3 +17,7 @@ pub unsafe extern "C" fn __wrap_main(argc: isize, argv: *const *const c_char) ->
     args.push(core::ptr::null_mut());
     sex_libc::posix::run(__real_main, &mut args)
 }
+
+/// What the NVK GPU service client asks of the system (ports/mesa/winsys/sexos_nvk_platform.h).
+#[path = "../../mesa/service/nvk_platform.rs"]
+pub mod nvk_platform;
