@@ -21,3 +21,7 @@
 - Full screen: Shell's app full screen is not on master yet, so the player fills the
   app window instead (apps/streamtube/src/window_mode.rs).
 - Spotlight lists Stream Tube.
+- ABI change (named): the program store's `loaded` reply (sex-pdx program_store, OP 0x4E)
+  gains bit 49, REPLY_NETWORK (`loaded_with_network`, `reply_network`). Files sets it for
+  the pinned Stream Tube build; Shell then binds the network service to that run.
+  spec/abi_inputs.sha256 re-pinned.
