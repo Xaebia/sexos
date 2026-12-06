@@ -26,3 +26,6 @@ Mega wave lane L03. Flake ledger: `docs/ci/FLAKES.md`; list flakes from both poo
 - Baseline (24 h to 2026-12-05 20:30 UTC, Xaebia): 61 PR gate runs, 35 jobs and 717
   job-minutes each (median), wall 147 min median from push (queue included), 2,230 PR-gate
   job-minutes per merged PR (39 merges; re-runs and superseded runs included).
+- With master's merge queue (scope `lite` on pull requests, full on `merge_group`), the
+  skips apply to merge queue batches too: `changes` diffs the batch against
+  `merge_group.base_sha` (fetched; if it can't be read, nothing is skipped).

@@ -62,6 +62,14 @@ class CiPaths(unittest.TestCase):
         self.assertEqual(self.run_paths('llvm-sexos','pull_request'),'true')
         self.assertEqual(self.skips(),set())
 
+    def test_a_merge_queue_batch_compares_with_its_base(self):
+        base=subprocess.run(['git','rev-parse','HEAD'],cwd=self.root,check=True,capture_output=True,text=True).stdout.strip()
+        self.change('kernel/src/lib.rs');self.change('apps/quil/src/main.rs')
+        run=lambda b:set(filter(None,subprocess.run(['bash','scripts/ci_paths.sh','--skips','merge_group',b],cwd=self.root,check=True,capture_output=True,text=True).stdout.strip().split(',')))
+        self.assertEqual(run(base),{'llvm-sexos'})  # the batch's kernel change counts
+        self.assertEqual(run('HEAD^1'),{'llvm-sexos','truth','latency'})
+        self.assertEqual(run('unreadable'),set())
+
     def test_other_events_skip_nothing(self):
         self.change('apps/quil/src/main.rs')
         for event in ('push','schedule','workflow_dispatch'):

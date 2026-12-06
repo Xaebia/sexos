@@ -55,7 +55,7 @@ needs() {
 if [[ ${1:-} == --skips ]]; then
   event="${2:?usage: ci_paths.sh --skips EVENT [BASE]}"
   out=","
-  if [[ "$event" == pull_request ]] && changed_files "${3:-}"; then
+  if [[ "$event" == pull_request || "$event" == merge_group ]] && changed_files "${3:-}"; then
     for job in $(awk '!/^#/ && NF >= 2 { print $1 }' "$CONF" | awk '!seen[$0]++'); do
       needs "$job" || out+="$job,"
     done
@@ -65,6 +65,6 @@ if [[ ${1:-} == --skips ]]; then
 fi
 
 job="${1:?usage: ci_paths.sh JOB EVENT [BASE]}"; event="${2:?usage: ci_paths.sh JOB EVENT [BASE]}"
-[[ "$event" == pull_request ]] || { echo true; exit 0; }
+[[ "$event" == pull_request || "$event" == merge_group ]] || { echo true; exit 0; }
 changed_files "${3:-}" || { echo true; exit 0; }
 if needs "$job"; then echo true; else echo false; fi

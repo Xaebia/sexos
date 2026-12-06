@@ -50,8 +50,17 @@ jobs:
         # A pull request's merge commit and its base (first parent).
         fetch-depth: 2
     - id: scope
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         scope="$(bash scripts/ci_scope.sh "${{ github.event_name }}")"
+        # With GitHub's merge queue on master, a pull request runs the quick tier
+        # (lite: host regressions, kernel models, build and boot the image once) and
+        # the merge queue runs every gate on each batch (merge_group, scope full).
+        if [[ $scope == full && "${{ github.event_name }}" == pull_request ]] && \
+           [[ "$(gh api "repos/${{ github.repository }}/rules/branches/master" --jq 'any(.[]; .type == "merge_queue")' 2>/dev/null)" == true ]]; then
+          scope=lite
+        fi
         echo "scope=$scope" >> "$GITHUB_OUTPUT"
         echo "CI scope: **$scope**" >> "$GITHUB_STEP_SUMMARY"
         # Heavy jobs with narrow inputs run on pull requests only when an input changed.
@@ -59,7 +68,13 @@ jobs:
         echo "llvm=$llvm" >> "$GITHUB_OUTPUT"
         echo "Native LLVM cross-build: **$llvm**" >> "$GITHUB_STEP_SUMMARY"
         # System jobs a pull request that changes only apps does not need (",a,b,").
-        skip="$(bash scripts/ci_paths.sh --skips "${{ github.event_name }}")"
+        # A merge queue batch compares with the branch it merges into.
+        base=HEAD^1
+        if [[ "${{ github.event_name }}" == merge_group ]]; then
+          base="${{ github.event.merge_group.base_sha }}"
+          git fetch -q --depth=1 origin "$base" || base=unreadable
+        fi
+        skip="$(bash scripts/ci_paths.sh --skips "${{ github.event_name }}" "$base")"
         echo "skip=$skip" >> "$GITHUB_OUTPUT"
         echo "Skipped as not needed: **${skip}**" >> "$GITHUB_STEP_SUMMARY"
     - name: Enforce root allowlist (documents-only changes)
@@ -69,7 +84,7 @@ jobs:
   host:
     name: Host regressions
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    if: needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite'
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-latest' }}
@@ -275,8 +290,8 @@ jobs:
       run: cargo test --locked -p shibari -p sex-multipass -p leeloo-wink -p leeloo-accounts -p leeloo-trousseau -p leeloo-keychain && cargo test --locked -p leeloo-accounts --no-default-features && cargo test --locked -p sex-config --features accounts,trousseau,keychain && cargo test --locked -p sex-pdx --test lock_name --test wink_advert --test wink_lock && cargo test --locked -p wink
     - name: Valentine mail (IMAP IDLE + SMTP send-then-receive fixture, MIME, threads)
       run: cargo test --locked -p sex-mail
-    - name: SexOS filesystem check and repair (injected faults)
-      run: cargo test --locked --release -p sexfs --features repair --lib
+    - name: SexOS filesystem check and repair (injected faults), versions kept on save
+      run: cargo test --locked --release -p sexfs --features repair --lib && cargo test --locked --release -p sexfs --test keep_versions && cargo test --locked -p sex-pdx --test versions
     - name: SexOS filesystem against a model (small and at scale, verify after every operation), power cuts, atomic replace and the overwrite regression (negative controls)
       run: bash scripts/sexfs_host_gate.sh
     - name: Corset disks, GPT editor, FAT32/exFAT/SexFS formatters, SMART and BDSM encryption on the host
@@ -386,7 +401,7 @@ jobs:
     name: Host kernel-model regressions (${{ matrix.shard }}/3)
     needs: changes
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
-    if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',truth,')
+    if: (needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite') && !contains(needs.changes.outputs.skip, ',truth,')
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-latest' }}
@@ -1573,8 +1588,8 @@ jobs:
         r = {k: v['result'] for k, v in json.load(sys.stdin).items()}
         scope = '${{ needs.changes.outputs.scope }}'
         print('scope', scope, r)
-        ok = r.pop('changes') == 'success' and scope in ('full', 'smoke', 'docs')
-        needed = {'full': set(r), 'smoke': {'image'}, 'docs': set()}.get(scope, set(r))
+        ok = r.pop('changes') == 'success' and scope in ('full', 'lite', 'smoke', 'docs')
+        needed = {'full': set(r), 'lite': {'host', 'truth', 'image'}, 'smoke': {'image'}, 'docs': set()}.get(scope, set(r))
         # Narrowed heavy jobs (scripts/ci_paths.conf) may be skipped when their inputs did not change.
         if '${{ needs.changes.outputs.llvm }}' != 'true': needed.discard('llvm-sexos')
         needed -= set(filter(None, '${{ needs.changes.outputs.skip }}'.split(',')))
