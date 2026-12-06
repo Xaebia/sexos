@@ -25,7 +25,8 @@ gets the 8 MiB stack from its build script.
 - `ctrlc 3.5.2`: a handler thread waits on `sex_std::terminal::interrupted()` and runs the
   handler instead of SIGINT.
 - `Cargo.lock`: `palette_derive` held at 0.7.6 (eza pins palette =0.7.5; 0.7.7's derive
-  output does not build against it). No existing package version moved.
+  output does not build against it). One existing version moved: `syn` 3.0.3 to 3.0.10
+  (gix-macros needs it; same major line).
 
 **Patchwork**: `sex-packages/patchwork/<tool>.manifest` (sex-pkg manifest lines) and
 `scripts/patchwork_pack.py --key KEY --out DIR` make one signed `.sexpkg` per tool
