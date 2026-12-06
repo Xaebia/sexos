@@ -94,6 +94,20 @@ pub fn open_target(window: &mut Window) -> Result<Vec<u8>, files::Error> {
 /// The last part of a path, for titles and the Save As suggestion.
 pub fn file_name(path: &[u8]) -> &[u8] { path.rsplit(|b| *b == b'/').next().unwrap_or(path) }
 
+static CLOSE_CONFIRMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Remembers the kind of the newest close request (`app_lifecycle::CLOSE_ASK` or `CLOSE_CONFIRMED`).
+pub(crate) fn note_close(kind: u64) {
+    CLOSE_CONFIRMED.store(kind == sex_pdx::app_lifecycle::CLOSE_CONFIRMED, core::sync::atomic::Ordering::Relaxed);
+}
+/// Whether the newest [`crate::Event::Close`] is one to ignore: the program already asked
+/// about unsaved changes (`declined`) and Shell only repeated its first, asking close.
+/// Shell sends a close again until it hears the decline, so a repeat can arrive while the
+/// question is on screen; only a close the person confirmed (their second Close) is final.
+/// Treating the repeat as final quit the program under its own dialog (x17 image 381).
+pub fn close_repeat(declined: bool) -> bool {
+    declined && !CLOSE_CONFIRMED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Shell asked to close while there are unsaved changes: keep the window open this once
 /// (the person's next Close is final) so the program can ask.
 pub fn decline_close(window: &Window) {
