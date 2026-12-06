@@ -2114,14 +2114,26 @@ pub fn read_media_program(name: &[u8], image: &mut [u8], remember: bool) -> Prog
 pub fn stream_tube_network(executable: &[u8]) -> bool {
     use sha2::{Digest, Sha256};
     let expected = sex_pkg::unhex::<32>(env!("SEXOS_STREAM_TUBE_SHA256").as_bytes()).unwrap();
-    if Sha256::digest(executable)[..] != expected { return false; }
+    if Sha256::digest(executable)[..] != expected {
+        sex_pdx::serial_record!("[files.streamtube.network] granted=0 reason=not_pinned_build bytes={}", executable.len());
+        return false;
+    }
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     let State::Ready(fs) = state else { return true };
     let name = sex_pdx::program_store::STREAM_TUBE;
+    // No readable package note (no manifest, or one that doesn't parse): the default holds.
     let Some(note) = crate::packages::note(fs, name) else {
-        return crate::packages::unmanaged(fs, name);
+        sex_pdx::serial_record!("[files.streamtube.network] granted=1 note=0 unmanaged={}", crate::packages::unmanaged(fs, name) as u8);
+        return true;
     };
-    let granted = crate::packages::with_defaults(note).allowed & sex_pdx::package::NETWORK != 0;
+    // Stream Tube is a network program: the pinned build reaches the network by
+    // default, from every launch path (Spotlight, the launcher, Files, Spindle),
+    // unless the person has answered no for it (Andreas 2026-12-06).
+    let note = crate::packages::with_defaults(note);
+    let net = sex_pdx::package::NETWORK;
+    let granted = note.allowed & net != 0 || note.answered & net == 0;
+    sex_pdx::serial_record!("[files.streamtube.network] granted={} answered={} allowed={}",
+        granted as u8, (note.answered & net != 0) as u8, (note.allowed & net != 0) as u8);
     if granted {
         crate::packages::mark_used(name, sex_pdx::civil_time_ms().map_or(0, |ms| ms / 1000));
     }
