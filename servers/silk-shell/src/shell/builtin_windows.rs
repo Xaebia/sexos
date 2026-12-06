@@ -20,6 +20,9 @@ pub(crate) unsafe fn open_loom() -> bool {
 /// the active scene. Returns the frame_id if created/found, or 0 if no slot.
 /// Does NOT change visibility or tiling — caller decides that.
 pub(crate) unsafe fn ensure_quil_frame() -> Option<u32> {
+    // The physical desktop has no BOOT Quil window: its task stays dormant, so a frame
+    // for it would be an empty pane that never closes. Quil there is the editor program.
+    if sex_pdx::display_boot::quiet_desktop() { return None; }
     if APP_CUSTODY.iter().flatten().any(|e| (e.dead || e.close_pending) && e.owns_surface(201)) { return None; }
     // Check if Quil frame already exists.
     for f in FRAMES.iter() {

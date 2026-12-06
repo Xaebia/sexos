@@ -298,8 +298,8 @@ pub extern "C" fn _start() -> ! {
         // J1/J3: Quil buffers for the old demo panels. The seed workspace objects
         // (the retired Linen list's) only feed VM reference-desktop proofs; a real
         // desktop has none. They go with the BOOT Quil panel.
-        quil_buffer_table_init();
         if !sex_pdx::display_boot::quiet_desktop() {
+            quil_buffer_table_init();
             linen_object_table_init();
             linen_quil_seed_coherence_init();
         }
@@ -438,7 +438,7 @@ pub extern "C" fn _start() -> ! {
     }
 
     if sex_pdx::display_boot::quiet_desktop() {
-        sex_pdx::serial_record!("[shell.boot.windows] first_frame=hidden surfaces=201,300");
+        sex_pdx::serial_record!("[shell.boot.windows] first_frame=hidden surfaces=300 boot_quil=none");
         sex_pdx::serial_record!("[boot.firstpaint.shell_ready] ok=1");
     } else {
     sex_pdx::serial_record!("[shell.boot.windows] reference_layout=1");
