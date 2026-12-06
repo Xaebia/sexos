@@ -1,0 +1,91 @@
+{
+ "version": 385,
+ "branch": null,
+ "base": "test/x17-370",
+ "base_sha": "e519cb9188b101f6d8358448ff21cab4b1673404",
+ "cutoff": "2026-12-06T17:15Z",
+ "inputs": "e17d2cdd60267b60",
+ "series": [
+  {
+   "name": "pr-1165",
+   "pr": 1165,
+   "check": null,
+   "head": "eeb0ac9ec41c0d1079d94de68a98b796bb46c2e0",
+   "commits": 5,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "21ec627931 does not apply: crates/sex-std/src/sys.rs, docs/handoff/ledger/2026-12-05-net-ready-op.md, spec/abi_inputs.sha256"
+  },
+  {
+   "name": "pr-1173",
+   "pr": 1173,
+   "check": null,
+   "head": "2e122d3eb58d0b46dd6124245f9e48c4a29d003d",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "2e122d3eb5 does not apply: scripts/x17/run_checks.py, servers/silk-shell/src/boot_windows.rs"
+  },
+  {
+   "name": "pr-1185",
+   "pr": 1185,
+   "check": "scripts/x17/checks/pr-1185.toml",
+   "head": "f4d4c045557322cc53a204628b6ec28794312258",
+   "commits": 3,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1190",
+   "pr": 1190,
+   "check": null,
+   "head": "9fee85261e23847d0f3c651e84fb3b52bae65cc1",
+   "commits": 4,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "bb23b4cd49 does not apply: docs/ci/FLAKES.md, scripts/program_web_extensions_gate.py"
+  },
+  {
+   "name": "pr-1191",
+   "pr": 1191,
+   "check": null,
+   "head": "675d9bd318edc92b89f402a1868da153ea6cac39",
+   "commits": 2,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "e0364f58a0 does not apply: apps/stdnet-async/src/main.rs, scripts/program_std_gate.py"
+  },
+  {
+   "name": "pr-1197",
+   "pr": 1197,
+   "check": null,
+   "head": "db5b0a9dfbdeb6a348b034bfa3f88746c8f10388",
+   "commits": 2,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "84539f0878 does not apply: servers/silk-shell/src/wm.rs"
+  },
+  {
+   "name": "pr-1201",
+   "pr": 1201,
+   "check": null,
+   "head": "0108e5ef577cac1531ae887fab29dbb01b579617",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "0108e5ef57 does not apply: kernel/src/init.rs"
+  },
+  {
+   "name": "pr-1202",
+   "pr": 1202,
+   "check": null,
+   "head": "d656934d4d18baa7aa7aa632168ddfc5c760bbae",
+   "commits": 1,
+   "skipped": 0,
+   "result": "in"
+  }
+ ],
+ "fixups": [
+  "bash scripts/update_abi_hashes.sh"
+ ]
+}
