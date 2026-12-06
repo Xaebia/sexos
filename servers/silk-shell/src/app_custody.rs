@@ -62,7 +62,7 @@ impl Entry {
     pub fn decline_close(&mut self, caller: u32, args: [u64;3]) -> bool {
         if self.dead || !self.close_pending || caller != self.target
             || args != [self.target as u64, self.task as u64, DECLINE_UNSAVED] { return false; }
-        self.close_pending = false; self.close_attempt = None; self.close_since = None; self.close_declined = true; self.declined_at = sex_pdx::get_ticks(); true
+        self.close_pending = false; self.close_attempt = None; self.close_since = None; self.close_declined = true; true
     }
     pub fn hint(&mut self, caller: u32, target: u64, task: u64, reserved: u64) -> bool {
         if caller != 0 || target != self.target as u64 || task != self.task as u64 || reserved != 0 { return false; }
