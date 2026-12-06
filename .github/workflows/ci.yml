@@ -136,6 +136,8 @@ jobs:
       run: bash scripts/sof_host_gate.sh
     - name: AMD audio coprocessor (ACP) power-up, PDM microphones and SoundWire on the host
       run: bash scripts/acp_host_gate.sh
+    - name: Laptop parts (Realtek codec fixups and LEDs, touchpad variants, sensors) on the host
+      run: bash scripts/laptop_parts_host_gate.sh
     - name: Intel audio DSP lease (sex_pdx::audio_dsp slots, regions, firmware names) on the host
       run: cargo test --locked -p sex-pdx --test audio_dsp
     - name: Driver SDK (Harness), its edu template driver, fuzz hooks and the hardware list on the host
