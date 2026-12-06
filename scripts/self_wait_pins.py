@@ -13,6 +13,7 @@ place; to retire a pin, delete its line. Order within a kind does not matter.
 """
 PINS = (
     ('timed', 'servers/sexnet/src/main.rs', '31c4c02efb3e56283b382bd8ebec539de3fd593530c6a305557b17be16323e9a'),  # [net.engine] report every 10 s + link_tx_full count (no wait change; L06), 2026-12-06
+    ('observer', 'kernel/src/app_resources.rs', '04ce1d15d9d2932849776c818da8edefe94dc54e4d39b03b72bd1e38ad9970d5'),  # capture_boot_image takes the image spans from the one shared loader instead of parsing the ELF again; no wait or notice code changed, 2026-12-06
 
     ('acpi', '8f846ae8af830a680f6134d961be167240561a1343a1bddc3eda6d136ac49cb9', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics: sexacpi skips driver-held GPUs at boot, QEMU gate loop waits for the lease hand-over (64-tick wait unchanged), 2026-12-06
 
