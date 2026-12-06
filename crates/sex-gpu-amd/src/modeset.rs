@@ -837,7 +837,19 @@ pub struct Hdmi { pub ddc: Option<ddc::Line>, pub sink: HdmiSink, pub avi: Packe
 /// `dcn20_enable_stream`, `write_scdc_data` before the TMDS output and
 /// `read_scdc_data` after it, and scrambling below 340 MHz when the sink asks.
 pub fn enable_with<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Request, sink: Option<&Sink>, hdmi: Option<&Hdmi>) -> Result<Lit, Failed> {
+    enable_with_audio(ctx, req, sink, hdmi, None)
+}
+
+/// [`enable_with`] with the sink's audio (slice A14): the endpoint, the audio
+/// DTO and the encoder's audio before the timing
+/// (`dce110_apply_ctx_to_hw`, `dce110_apply_single_controller_ctx_to_hw`), the
+/// audio InfoFrame with the HDMI stream attributes, and the audio stream on
+/// after unblank, before AVMUTE is cleared (`link_set_dpms_on`). `audio` must
+/// be for this head's DIG and OTG; without it nothing changes.
+pub fn enable_with_audio<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Request, sink: Option<&Sink>, hdmi: Option<&Hdmi>,
+    audio: Option<&crate::audio::Stream>) -> Result<Lit, Failed> {
     let (h, t) = (&req.head, &req.timing);
+    let audio = audio.filter(|a| a.dig == h.dig && a.otg == h.otg && a.signal == h.signal);
     let hdmi = if h.signal == Signal::Hdmi { hdmi } else { None };
     let lte = hdmi.is_some_and(|x| x.sink.lte_340_scramble);
     if !(1..=2).contains(&h.opp_count) { return Err(fail("resource_get_opp_heads_for_otg_master", Why::Unsupported)); }
@@ -852,6 +864,8 @@ pub fn enable_with<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Reque
     } else if h.signal == Signal::Hdmi { None } else { return Err(fail("enable_link", Why::Unsupported)); };
     ctx.report.link = link;
     let ppc = pixels_per_cycle(h, t);
+
+    if let Some(a) = audio { crate::audio::program(ctx.m, a); }
 
     // dcn20_enable_stream_timing
     ctx.set_pixel_rate_div(h, t);
@@ -882,6 +896,7 @@ pub fn enable_with<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Reque
     ctx.link_enc_setup(h);
     update(ctx.m, otg::at(h.otg, otg::CONTROL), &[(otg::OUT_MUX, otg::OUT_MUX_DIO)]);
     ctx.setup_stream_attribute(h, t, sink.map(|s| &s.caps), sink.is_some_and(|s| s.sst_split_sdp), lte)?;
+    if audio.is_some() && h.signal == Signal::Hdmi { crate::audio::hdmi_audio_infoframe(ctx.m, h.dig); }
     if let Some(x) = hdmi {
         infoframe::vpg_poweron(ctx.m, h.dig);
         infoframe::update_hdmi_info_packets(ctx.m, h.dig, &x.avi);
@@ -928,6 +943,7 @@ pub fn enable_with<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Reque
             let _ = ctx.dpcd_write(dpcd::DOWNSPREAD_CTRL, &[b[0] & !0x80]);
         }
     }
+    if let Some(a) = audio { crate::audio::enable_audio_stream(ctx.m, a); }
     if h.signal == Signal::Hdmi { update(ctx.m, ctx.fe(h, dig::HDMI_GC), &[(dig::HDMI_GC_AVMUTE, 0)]); }
     Ok(Lit { head: *h, timing: *t, link })
 }
