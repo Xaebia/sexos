@@ -1485,23 +1485,14 @@ pub extern "C" fn _start() -> ! {
                                 serial_println!("[shell.cursor.move] x={} y={}", POINTER_X, POINTER_Y);
                             }
                         }
-                        // ── USB drag movement: move drag target surface by delta while button held ──
-                        // clear_drag_if_dead() transitions to Idle if the drag target died,
-                        // so the next call will naturally skip movement.
-                        // Uses the Drag state's recorded surface_id (not FOCUSED_SURFACE_ID)
-                        // so focus changes during drag do not corrupt the target.
+                        // The HID EV_REL/EV_ABS event already moved the pointer and, with the
+                        // same clipped displacement, the captured window or resize. This
+                        // button report's dx/dy is that same motion again: applying it here
+                        // moved a dragged window twice as far as the pointer (and on past
+                        // the screen edge where the pointer stopped).
                         clear_drag_if_dead();
-                        if drag_move_focused(dx as i32, dy as i32) {
-                            mutated = true;
-                        }
                         space_slide_glue::on_pointer_move(POINTER_X, POINTER_Y);
-        meta_hub_glue::on_pointer_move(POINTER_X, POINTER_Y);
-                        if resize_accumulate_delta(dx as i32, dy as i32) {
-                            mutated = true;
-                        }
-                        if apply_resize_geometry(dx as i32, dy as i32) {
-                            mutated = true;
-                        }
+                        meta_hub_glue::on_pointer_move(POINTER_X, POINTER_Y);
                     }
                     // AP14: pointer producer done marker
                     unsafe {
