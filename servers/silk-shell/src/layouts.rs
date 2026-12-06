@@ -88,6 +88,8 @@ impl Dwindle {
     pub const fn new() -> Self { Self { nodes: [FREE; MAX_NODES], root: NONE, last: 0, leaves: 0 } }
     pub fn clear(&mut self) { *self = Self::new(); }
     pub fn len(&self) -> usize { self.leaves as usize }
+    /// The window added to the tree last (0 when empty).
+    pub fn last_added(&self) -> u32 { if self.last != 0 && self.contains(self.last) { self.last } else { 0 } }
     pub fn is_empty(&self) -> bool { self.root == NONE }
     fn find(&self, id: u32) -> Option<u8> {
         if id == 0 { return None; }
