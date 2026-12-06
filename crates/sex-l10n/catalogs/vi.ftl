@@ -1,5 +1,7 @@
 # SexOS system catalogue: Vietnamese.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Ngôn ngữ
@@ -134,3 +136,53 @@ setup-continue-no-password = Tiếp tục không cần mật khẩu
 setup-banner-title = Hoàn tất thiết lập { -brand }
 setup-banner-sub = Múi giờ, tài khoản và khóa màn hình vẫn đang chờ.
 setup-banner-button = Tiếp tục thiết lập
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = Giao diện
+ui-desktop-widgets = Màn hình nền và tiện ích
+ui-displays = Màn hình
+ui-sound = Âm thanh
+ui-trackpad-mouse = Bàn di chuột và chuột
+ui-keyboard = Bàn phím
+ui-language-region = Ngôn ngữ và vùng
+ui-accessibility = Trợ năng
+ui-lock-screen-power = Màn hình khóa và nguồn
+ui-users-accounts = Người dùng và tài khoản
+ui-date-time = Ngày và giờ
+ui-privacy-security = Quyền riêng tư và bảo mật
+ui-apps-notifications = Ứng dụng và thông báo
+ui-storage = Lưu trữ
+ui-software-update = Cập nhật phần mềm
+ui-about = Giới thiệu
+ui-trackpad = Bàn di chuột
+ui-scroll-spaces = Cuộn và không gian
+ui-mouse = Chuột
+ui-output = Đầu ra
+ui-display = Màn hình
+ui-night-light = Ánh sáng ban đêm
+ui-wallpaper-widgets = Hình nền và tiện ích
+ui-hot-corners = Góc nóng
+ui-text-input = Nhập văn bản
+ui-shortcuts = Phím tắt
+ui-the-grafted-system-starts-with = Hệ thống được ghép sẽ bắt đầu với
+ui-lock-screen = Màn hình khóa
+ui-energy = Năng lượng
+ui-vision = Thị giác
+ui-default-apps = Ứng dụng mặc định
+ui-open-at-login = Mở khi đăng nhập
+ui-hide-notifications-from = Ẩn thông báo từ
+ui-language = Ngôn ngữ
+ui-menus-messages-and-apps = Menu, thông báo và ứng dụng
+ui-formats = Định dạng
+ui-how-dates-times-and-numbers-are-written = Cách viết ngày, giờ và số
+ui-keyboard-layout = Bố cục bàn phím
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+Space để đổi bố cục
+ui-time-zone = Múi giờ
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = Thay đổi có hiệu lực ngay, không cần khởi động lại. Bản dịch được đánh dấu bản nháp đang được người bản ngữ kiểm tra.
+ui-samples = Ví dụ
+ui-date = Ngày
+ui-time = Giờ
+ui-number = Số
+ui-week-starts-on = Tuần bắt đầu vào

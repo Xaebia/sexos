@@ -1,5 +1,7 @@
 # SexOS system catalogue: Portuguese (Brazil).
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Idioma
@@ -62,7 +64,7 @@ app-quil = Editor de código
 app-quil-search = editor de texto, programação
 app-jot = Notas
 app-jot-search = bloco de notas, texto
-app-qupid = Player de mídia
+app-qupid = Reprodutor de mídia
 app-qupid-search = vídeo, música, filmes
 app-patchwork = Loja de apps
 app-patchwork-search = aplicativos, programas, enxertar
@@ -84,7 +86,7 @@ app-mirror = Câmera
 app-mirror-search = foto, webcam
 app-vegavis = Assistente de IA
 app-vegavis-search = assistente, chat, ia
-app-sexport = Inicializador de jogos
+app-sexport = Launcher de jogos
 app-sexport-search = jogos, jogar
 app-mesh = Monitor do sistema
 app-mesh-search = tarefas, processos, atividade
@@ -137,3 +139,53 @@ setup-continue-no-password = Continuar sem senha
 setup-banner-title = Termine de configurar o { -brand }
 setup-banner-sub = Fuso horário, conta e bloqueio de tela ainda estão pendentes.
 setup-banner-button = Continuar configuração
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = Aparência
+ui-desktop-widgets = Mesa e widgets
+ui-displays = Telas
+ui-sound = Som
+ui-trackpad-mouse = Trackpad e mouse
+ui-keyboard = Teclado
+ui-language-region = Idioma e região
+ui-accessibility = Acessibilidade
+ui-lock-screen-power = Tela de bloqueio e energia
+ui-users-accounts = Usuários e contas
+ui-date-time = Data e hora
+ui-privacy-security = Privacidade e segurança
+ui-apps-notifications = Apps e notificações
+ui-storage = Armazenamento
+ui-software-update = Atualização de software
+ui-about = Sobre
+ui-trackpad = Trackpad
+ui-scroll-spaces = Rolagem e espaços
+ui-mouse = Mouse
+ui-output = Saída
+ui-display = Tela
+ui-night-light = Luz noturna
+ui-wallpaper-widgets = Papel de parede e widgets
+ui-hot-corners = Cantos ativos
+ui-text-input = Entrada de texto
+ui-shortcuts = Atalhos
+ui-the-grafted-system-starts-with = O sistema enxertado começa com
+ui-lock-screen = Tela de bloqueio
+ui-energy = Energia
+ui-vision = Visão
+ui-default-apps = Apps padrão
+ui-open-at-login = Abrir no início de sessão
+ui-hide-notifications-from = Ocultar notificações de
+ui-language = Idioma
+ui-menus-messages-and-apps = Menus, mensagens e apps
+ui-formats = Formatos
+ui-how-dates-times-and-numbers-are-written = Como datas, horas e números são escritos
+ui-keyboard-layout = Layout do teclado
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+Espaço alterna o layout
+ui-time-zone = Fuso horário
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = As mudanças valem na hora, sem reiniciar. Traduções marcadas como rascunho estão sendo revisadas por falantes nativos.
+ui-samples = Exemplos
+ui-date = Data
+ui-time = Hora
+ui-number = Número
+ui-week-starts-on = A semana começa em

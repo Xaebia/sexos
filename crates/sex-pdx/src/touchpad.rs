@@ -18,7 +18,8 @@
 //! controller's address, [`Found::amd_pin`] the pad's pin, and [`Found::irq`] the GPIO
 //! controller's shared line.
 
-/// Slot in the ACPI service's table of its route to Input.
+/// Slot in the ACPI service's table of its route to Input. Bell holds its own route
+/// to Input at the same slot number, for headset buttons ([`OP_HOTKEY`]).
 pub const ROUTE_SLOT: u64 = 61;
 /// Slot in Input's table of its first Serial IO controller.
 pub const CONTROLLER_SLOT: u64 = 28;
@@ -28,7 +29,23 @@ pub const OP_FOUND: u64 = 0x50F2;
 /// an ACPI video brightness notify), as the keyboard usage Input gives Shell for it:
 /// arg0 = the usage (0xED brightness down, 0xEE brightness up). Input presses and
 /// releases it, so Shell handles it as it does the keyboard's own key. Status 0: taken.
+/// Bell sends the same message on its own route for a wired headset's buttons (the
+/// A14's RT721 jack): [`BELL_HOTKEYS`].
 pub const OP_HOTKEY: u64 = 0x50F6;
+/// The usages the ACPI service may send: brightness down, brightness up.
+pub const ACPI_HOTKEYS: [u8; 2] = [0xED, 0xEE];
+/// The usages Bell may send: play/pause (0xE8), volume up (0x80), volume down (0x81),
+/// the reserved usages keyboards and Cufflinks' AVRCP buttons send for them.
+pub const BELL_HOTKEYS: [u8; 3] = [0xE8, 0x80, 0x81];
+
+/// Whether Input takes [`OP_HOTKEY`] `usage` from `caller_pd`: the ACPI service its
+/// firmware keys, Bell its headset buttons; nobody else, and nothing else.
+pub fn hotkey_allowed(caller_pd: u32, usage: u64) -> bool {
+    let allowed: &[u8] = if caller_pd == crate::power::ACPI_SERVICE_PD { &ACPI_HOTKEYS }
+        else if caller_pd == crate::boot_routes::Svc::Bell as u32 { &BELL_HOTKEYS }
+        else { return false };
+    usage <= 0xff && allowed.contains(&(usage as u8))
+}
 
 /// The AMD FCH register pages BOOT lends Input, in slot order from [`AMD_FCH_SLOT`]:
 /// the four I2C controllers (`APU_I2C0_BASE`..`APU_I2C3_BASE`, the same on every Zen

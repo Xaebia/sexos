@@ -763,6 +763,10 @@ pub fn watch(pd:&ProtectionDomain,caller:u64)->[u64;2]{
         Ok(app.task)})();
     result.map_or_else(|e|[e,0],|task|[0,task as u64])
 }
+/// Whether service `holder` watches `client`'s current run. False while the table is busy.
+pub fn watches(holder:u32,client:u32)->bool{
+    apps_lock!().is_some_and(|apps|apps.iter().any(|a|a.ready&&a.target==client&&a.watch.iter().any(|w|w.holder==holder&&w.task==a.task)))
+}
 /// The watcher has dealt with the end of run `task`: its watch goes. It frees nothing
 /// of the run, which never waited for it. Asking twice, or for no watch, changes nothing.
 pub fn unwatch(pd:&ProtectionDomain,caller:u64,task:u64)->u64{
@@ -819,6 +823,15 @@ pub fn lent(pd:u32,frame:u64)->Option<bool>{
     let apps=apps_lock!()?;
     Some(apps.iter().any(|a|a.arena!=0&&(0..LOANS).any(|i|a.loans[i].lender==pd
         &&crate::boot_memory::existing_leaf_address(loan_va(a,i)).is_some_and(|leaf|unsafe{core::ptr::read_volatile(leaf as *const u64)}&PHYSICAL_MASK==frame))))
+}
+/// A lender is going down: every page it lent leaves its runs' sight now, on every
+/// core, before its next run can reuse those frames for anyone else (the watch scan
+/// would end them only later). `None` while the table is busy: try again.
+pub fn end_loans_of(lender:u32)->Option<()>{
+    if LENT.load(Ordering::SeqCst)==0{return Some(())}
+    let mut apps=APPS.try_lock()?;
+    for app in apps.iter_mut().filter(|a|a.ready){end_loans(app,|l,_|l.lender==lender);}
+    Some(())
 }
 /// Takes the chosen loans out of the run's sight, on every core, before returning.
 fn end_loans(app:&mut App,which:impl Fn(&Lent,usize)->bool){
