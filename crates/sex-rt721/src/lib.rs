@@ -57,6 +57,22 @@ pub const JACK_BTN_1: u32 = 1 << 5;
 pub const JACK_BTN_2: u32 = 1 << 6;
 pub const JACK_BTN_3: u32 = 1 << 7;
 
+/// What each headset button means: the key the SoundWire machine driver gives it
+/// (`asoc_sdw_rt_sdca_jack_rtd_init`, `snd_jack_set_key`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key { PlayPause, VoiceCommand, VolumeUp, VolumeDown }
+
+/// Button bit to key, in Linux's order.
+pub const BUTTON_KEYS: [(u32, Key); 4] = [
+    (JACK_BTN_0, Key::PlayPause), (JACK_BTN_1, Key::VoiceCommand),
+    (JACK_BTN_2, Key::VolumeUp), (JACK_BTN_3, Key::VolumeDown),
+];
+
+/// The keys pressed in a jack report's button bits.
+pub fn keys(state: u32) -> impl Iterator<Item = Key> {
+    BUTTON_KEYS.into_iter().filter(move |(bit, _)| state & bit != 0).map(|(_, k)| k)
+}
+
 /// The codec's audio paths and the SoundWire data port each uses
 /// (`rt721_sdca_pcm_hw_params`, `rt721_sdca_read_prop`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

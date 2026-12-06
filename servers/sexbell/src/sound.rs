@@ -975,6 +975,13 @@ fn acp_poll(a: &mut AcpCard) {
         Ok(None) => {}
         Err(e) => sex_pdx::serial_record!("[bell.acp.poll.error] step={} detail={:?}", e.name(), e),
     }
+    // A wired headset's buttons: keys through Input (`touchpad::OP_HOTKEY`), so the
+    // Shell's media keys handle them as a keyboard's.
+    for key in sex_rt721::keys(a.take_buttons()) {
+        let usage = crate::acp::key_usage(key);
+        let status = usage.map(|u| sex_pdx::pdx_call(sex_pdx::touchpad::ROUTE_SLOT, sex_pdx::touchpad::OP_HOTKEY, u as u64, 0, 0).0);
+        sex_pdx::serial_record!("[bell.acp.button] key={:?} usage={:#x} status={:?}", key, usage.unwrap_or(0), status);
+    }
 }
 
 // ── USB sound cards ───────────────────────────────────────────────────

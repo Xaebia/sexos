@@ -27,6 +27,9 @@
 //!   to `Rt721::interrupt`, and `Rt721::jack_detect` runs when its delay has passed.
 //!   Headphones in moves playback from the speakers to them (UCM: Headphones has the
 //!   higher priority and its jack control), out moves it back.
+//! - Headset buttons: each codec report is a press and release of the key the
+//!   SoundWire machine driver assigns (play/pause, voice command, volume up/down);
+//!   Bell hands them to Input as keys ([`key_usage`]).
 //! - Capture: the built-in microphones (UCM "Mic", the codec's AIF3 on port 6,
 //!   manager port 5) or the headset's microphone (UCM "Headset", AIF1 capture on
 //!   port 2, manager port 3), one at a time through one ring. The jack's detected
@@ -99,6 +102,22 @@ impl<M: Mmio> rt::Bus for CodecBus<M> {
     fn delay_us(&mut self, us: u32) { self.m.delay_us(us) }
 }
 
+/// Every headset button bit.
+pub const BUTTONS: u32 = rt::JACK_BTN_0 | rt::JACK_BTN_1 | rt::JACK_BTN_2 | rt::JACK_BTN_3;
+
+/// The keyboard usage Input takes for a headset key (`sex_pdx::touchpad::BELL_HOTKEYS`:
+/// the reserved usages keyboards and Cufflinks send, which Input turns into
+/// KEY_PLAY_PAUSE, KEY_VOLUME_UP and KEY_VOLUME_DOWN). Linux's KEY_VOICECOMMAND
+/// (button 1) has no key on SexOS: None.
+pub const fn key_usage(key: rt::Key) -> Option<u8> {
+    match key {
+        rt::Key::PlayPause => Some(0xE8),
+        rt::Key::VolumeUp => Some(0x80),
+        rt::Key::VolumeDown => Some(0x81),
+        rt::Key::VoiceCommand => None,
+    }
+}
+
 /// Where a step stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fail {
@@ -166,6 +185,8 @@ pub struct Card<M: Mmio + Clone, D: Dma> {
     /// When (ms) to run the codec's jack check, and its button check.
     jack_due: Option<u64>,
     button_due: Option<u64>,
+    /// Headset buttons pressed since [`Card::take_buttons`] (`rt::JACK_BTN_*`).
+    pressed: u32,
     /// The capture device Bell asked for (the person's or a program's pick, else
     /// UCM's priority), and the UCM capture device whose EnableSequence ran last.
     want_headset_mic: bool,
@@ -212,7 +233,7 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
         let mut codec = rt::Rt721::new(bus, true);
         codec.attach()?;
         let mut card = Card { acp, mgr, link, streams, codec, device: p.number, id: p.id, dma, out: None, mic: None,
-            jack: 0, auto: true, jack_due: None, button_due: None, want_headset_mic: true, ucm_capture: None };
+            jack: 0, auto: true, jack_due: None, button_due: None, want_headset_mic: true, ucm_capture: None, pressed: 0 };
         card.play(rt::Path::Speakers)?;
         Ok(card)
     }
@@ -348,16 +369,24 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
             })?;
             if let Some(ms) = delay { self.jack_due = Some(now_ms + ms as u64); }
         }
+        let mut event = None;
         if self.button_due.is_some_and(|t| now_ms >= t) {
             self.button_due = None;
             let r = self.codec.button_check()?;
-            if let Some(ms) = r.button_check_ms { self.button_due = Some(now_ms + ms as u64); }
+            event = self.report(r, now_ms)?;
         }
-        if !self.jack_due.is_some_and(|t| now_ms >= t) { return Ok(None); }
+        if !self.jack_due.is_some_and(|t| now_ms >= t) { return Ok(event); }
         self.jack_due = None;
-        let Some(report) = self.codec.jack_detect()? else { return Ok(None) };
+        let Some(r) = self.codec.jack_detect()? else { return Ok(event) };
+        Ok(self.report(r, now_ms)?.or(event))
+    }
+
+    /// What the codec reported (Linux `snd_soc_jack_report`): buttons pressed (each
+    /// report is a press and its release; a held button reports again after the
+    /// codec's 200 ms check), and the plug.
+    fn report(&mut self, report: rt::JackReport, now_ms: u64) -> Result<Option<Event>, Fail> {
         if let Some(ms) = report.button_check_ms { self.button_due = Some(now_ms + ms as u64); }
-        // Buttons are not keys yet: only the plug matters here.
+        self.pressed |= report.state & BUTTONS;
         let state = report.state & rt::JACK_HEADSET;
         if state == self.jack { return Ok(None); }
         self.jack = state;
@@ -367,6 +396,9 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
         self.mic_follow()?;
         Ok(self.playing().map(|playing| Event::Jack { state, playing }))
     }
+
+    /// The headset buttons pressed since last asked (`rt::JACK_BTN_*`); see [`key_usage`].
+    pub fn take_buttons(&mut self) -> u32 { core::mem::take(&mut self.pressed) }
 
     // ── Capture: built-in microphones (AIF3) or the headset mic (AIF1) ──
 

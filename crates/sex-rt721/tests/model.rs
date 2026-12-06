@@ -323,3 +323,14 @@ fn ucm_moves_capture_from_the_mics_to_the_headset() {
     for ch in 1..=4 { assert_eq!(rt.bus.regs[&fu1e(ch)], 0); }
     assert_eq!(rt.bus.regs[&ctl(FUNC_JACK, ENT_PDE12, CTL_REQ_POWER_STATE, 0)], 3);
 }
+
+#[test]
+fn buttons_are_the_machine_drivers_keys() {
+    // rt_sdca_btn_type nibble bits 0..3 → BTN_2, BTN_3, BTN_0, BTN_1, and the
+    // SoundWire machine driver's keys for them.
+    assert_eq!(keys(button_bits(&[0x04, 0x00])).collect::<Vec<_>>(), vec![Key::PlayPause]);
+    assert_eq!(keys(button_bits(&[0x08, 0x00])).collect::<Vec<_>>(), vec![Key::VoiceCommand]);
+    assert_eq!(keys(button_bits(&[0x00, 0x01])).collect::<Vec<_>>(), vec![Key::VolumeUp]);
+    assert_eq!(keys(button_bits(&[0x20, 0x00])).collect::<Vec<_>>(), vec![Key::VolumeDown]);
+    assert_eq!(keys(JACK_HEADSET).count(), 0);
+}

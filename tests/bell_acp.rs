@@ -551,3 +551,73 @@ fn a_headset_mic_takes_over_capture_and_gives_it_back() {
     for ch in [CH_L, CH_R] { assert_eq!(c.get(fu0f(ch)), 1); }
     for ch in 1..=4 { assert_eq!(c.get(fu1e(ch)), 0); }
 }
+
+/// A headset button: the codec's HID message (report id 0x11, two bytes of button
+/// nibbles) and its button interrupt (SDCA_8).
+fn button(hw: &Rc<RefCell<Hw>>, msg: [u8; 2]) {
+    let mut h = hw.borrow_mut();
+    let c = h.codec.as_mut().unwrap();
+    c.regs.insert(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_CURRENT_OWNER, 0), 0);
+    c.regs.insert(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_MESSAGE_OFFSET, 0), 0);
+    for (i, b) in [0x11, msg[0], msg[1]].into_iter().enumerate() { c.regs.insert(BUF_ADDR_HID1 + i as u32, b); }
+    c.regs.insert(sdw::SCP_SDCA_INT2, 1);
+}
+
+#[test]
+fn headset_buttons_become_media_keys() {
+    let (hw, mut card) = a14(0x10);
+    jack(&hw, 0x05);
+    card.poll(0).unwrap();
+    card.poll(280).unwrap();
+    assert_eq!(card.take_buttons(), 0);
+    // Play/pause (nibble bit 2 → BTN_0): one press, reported with the jack unchanged.
+    button(&hw, [0x04, 0x00]);
+    card.poll(1000).unwrap();
+    assert_eq!(card.poll(1280).unwrap(), None);
+    let b = card.take_buttons();
+    assert_eq!(b, rt::JACK_BTN_0);
+    let usages: Vec<_> = rt::keys(b).map(acp::key_usage).collect();
+    assert_eq!(usages, vec![Some(0xE8)]);
+    {
+        let h = hw.borrow();
+        let c = h.codec.as_ref().unwrap();
+        // The message buffer went back to the codec, the interrupt was cleared.
+        assert_eq!(c.get(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_CURRENT_OWNER, 0)), 1);
+        assert_eq!(c.get(sdw::SCP_SDCA_INT2), 0);
+    }
+    // Still held at the codec's 200 ms check: pressed again (Linux repeats every 200 ms).
+    card.poll(1480).unwrap();
+    assert_eq!(card.take_buttons(), rt::JACK_BTN_0);
+    // Let go: the check finds no button and stops.
+    {
+        let mut h = hw.borrow_mut();
+        let c = h.codec.as_mut().unwrap();
+        for i in 1..3 { c.regs.insert(BUF_ADDR_HID1 + i, 0); }
+    }
+    card.poll(1680).unwrap();
+    assert_eq!(card.take_buttons(), 0);
+    card.poll(5000).unwrap();
+    assert_eq!(card.take_buttons(), 0);
+    // Volume up (bit 0 → BTN_2) and down (bit 1 → BTN_3); the voice command button
+    // (bit 3 → BTN_1) has no key here.
+    for (msg, bit, usage) in [([0x00, 0x01], rt::JACK_BTN_2, Some(0x80)), ([0x02, 0x00], rt::JACK_BTN_3, Some(0x81)), ([0x08, 0x00], rt::JACK_BTN_1, None)] {
+        button(&hw, msg);
+        card.poll(10_000).unwrap();
+        card.poll(10_280).unwrap();
+        let b = card.take_buttons();
+        assert_eq!(b, bit);
+        assert_eq!(rt::keys(b).map(acp::key_usage).collect::<Vec<_>>(), vec![usage]);
+        { let mut h = hw.borrow_mut(); for i in 1..3 { h.codec.as_mut().unwrap().regs.insert(BUF_ADDR_HID1 + i, 0); } }
+        card.poll(10_480).unwrap();
+        card.take_buttons();
+    }
+    // An empty jack has no buttons (Linux drops them while jack_type is 0).
+    jack(&hw, 0);
+    card.poll(20_000).unwrap();
+    card.poll(20_280).unwrap();
+    button(&hw, [0x04, 0x00]);
+    card.poll(21_000).unwrap();
+    card.poll(21_280).unwrap();
+    assert_eq!(card.jack, 0);
+    assert_eq!(card.take_buttons(), 0);
+}
