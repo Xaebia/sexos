@@ -5,6 +5,9 @@
 #   build_nvk.sh <pilot output dir>
 set -uo pipefail
 out=$(cd "$1" && pwd)
+# Same libclang arguments as the pilot: Meson hands bindgen the Rust target file.
+BINDGEN_EXTRA_CLANG_ARGS=$(cat "$out/bindgen-args")
+export BINDGEN_EXTRA_CLANG_ARGS
 ninja -C "$out/mesa-build" -k 0 -j "${JOBS:-4}" src/nouveau/vulkan/libnvk.a src/vulkan/wsi/libvulkan_wsi.a \
     > "$out/nvk-full.log" 2>&1
 status=$?

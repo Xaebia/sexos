@@ -199,6 +199,7 @@ print(shlex.join(['--target=x86_64-unknown-none-elf', '--sysroot=' + sys.argv[1]
 PYFLAGS
 )
 export BINDGEN_EXTRA_CLANG_ARGS
+printf '%s\n' "$BINDGEN_EXTRA_CLANG_ARGS" > "$out/bindgen-args"
 meson setup "$out/mesa-build" "$src" --cross-file "$out/sexos.ini" --native-file "$out/native.ini" \
     --wrap-mode="$wrap_mode" -Dplatforms=[] -Dgallium-drivers=[] \
     -Dvulkan-drivers=nouveau -Dglx=disabled -Degl=disabled -Dgbm=disabled \
