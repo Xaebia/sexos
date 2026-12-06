@@ -160,7 +160,7 @@ b37253de4630646965db9574cccf93fc684bf59190f64e3776a0ae5d074a6815  kernel/src/fau
 
 cf020f742459f6862a152fbed48da11da00a0b3a12c95e2f755c84ff6441be74  kernel/src/history_recovery.rs
 
-fec055e08b02b19c077c20a9cb50bb6f5015efbde228e61d8e672b03b86d3f4d  kernel/src/interrupts.rs
+513dadc017d7610a9fd96ec3837bea658b4540c860404c178a8fd6ea86a1ad16  kernel/src/interrupts.rs
 
 f25562e67603fc36890b49da80e63df399abc735214e9c6486594cd49f06b536  kernel/src/ipc.rs
 
@@ -180,7 +180,7 @@ cb4ebb5c3e5b78731be650d85d8b04d5a87025459126eaa85457c589a7ddcd65  kernel/src/ser
 
 ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
 
-3cc3eccfa13e4f1acc1105424920f4636eb433473ae2269fe27b9d74103b7f5f  kernel/src/syscalls/mod.rs
+e44fef3ac8bd715f90230924317b34dbcfd79148aa4c6444bab9f98711425405  kernel/src/syscalls/mod.rs
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 
