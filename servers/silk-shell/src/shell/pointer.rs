@@ -450,6 +450,9 @@ pub(crate) fn is_pointer_move(word:u64)->bool{
 /// relative to its pixel area, and whether the pointer is inside that area.
 unsafe fn program_pointer_target()->Option<(u64,sex_pdx::clipboard::Participant,i16,i16,bool)>{
     if ruffle_glue::is_open() || OVERVIEW.is_open() || SCREENSHOT.is_open() || COMMAND_PALETTE_OPEN || ATLAS_MODE_ENABLED || LAUNCHER_ACTIVE || CLOCK_ACTIVE || STATUS_ACTIVE || BELL_ACTIVE || SCENE_SETTINGS_ACTIVE {return None}
+    // The Control Hub and Spotlight sit above every window: a press or move over them is
+    // theirs, never the program's underneath (a drag the program already holds goes on).
+    if POINTER_CAPTURE==0 && (crate::meta_hub_glue::covers(POINTER_X,POINTER_Y) || crate::spotlight_glue::covers(POINTER_X,POINTER_Y)) {return None}
     if let Some(sid)=fullscreen::surface() {
         return Some((sid,program_participant(sid)?,POINTER_X as i16,POINTER_Y as i16,true));
     }

@@ -71,6 +71,11 @@ unsafe fn current_anchor() -> (bool, u8, (i16, i16, u16, u16)) {
     }
 }
 
+/// Whether the open Control Hub covers screen point (`px`, `py`).
+pub unsafe fn covers(px: i32, py: i32) -> bool {
+    current_layout().is_some_and(|l| l.hit(px, py) != HitTarget::Outside)
+}
+
 unsafe fn current_layout() -> Option<Layout> {
     let g = glue();
     if !g.state.visible {

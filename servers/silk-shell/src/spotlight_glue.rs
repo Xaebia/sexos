@@ -109,6 +109,16 @@ pub unsafe fn is_open() -> bool {
     (*core::ptr::addr_of!(CTRL)).is_open()
 }
 
+/// Whether open Spotlight covers screen point (`px`, `py`).
+pub unsafe fn covers(px: i32, py: i32) -> bool {
+    if !is_open() {
+        return false;
+    }
+    let (x, y, w, h) = panel_rect();
+    let (x, y) = (x as i32, y as i32);
+    px >= x && py >= y && px < x + w as i32 && py < y + h as i32
+}
+
 /// Screen rectangle of Spotlight when open, used by Meta Control Hub to dock beside it.
 pub unsafe fn panel_rect() -> (i16, i16, u16, u16) {
     let (w, h, bar_h) = (
