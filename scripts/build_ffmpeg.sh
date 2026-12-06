@@ -111,7 +111,7 @@ PKG_CONFIG_LIBDIR="$PKG_LIBDIR:$SHINE/lib/pkgconfig" PKG_CONFIG_PATH= "$FFMPEG_S
   --disable-network --disable-programs --disable-doc --disable-avdevice --disable-avfilter \
   --enable-static --disable-shared --enable-swscale --enable-swresample --enable-libdav1d --enable-libshine \
   --enable-encoder=pcm_s16le,flac,libshine --enable-muxer=wav,flac,mp3 \
-  --enable-demuxer=mov,matroska,ogg,mp3,aac,flac,wav \
+  --enable-demuxer=mov,matroska,ogg,mp3,aac,flac,wav,mpegts \
   --enable-decoder=h264,hevc,vp8,vp9,mpeg4,aac,aac_fixed,mp3,mp3float,opus,vorbis,flac,pcm_s16le,pcm_f32le,libdav1d \
   --enable-parser=h264,hevc,vp8,vp9,mpeg4video,aac,mpegaudio,opus,vorbis,flac,av1 \
   --enable-bsf=vp9_superframe_split \
