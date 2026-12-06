@@ -1269,6 +1269,7 @@ pub mod usb_disk;
 pub mod usb_net;
 pub mod bt_hci;
 pub mod nvidia_gpu;
+pub mod nvidia_desktop_strip;
 pub mod audio_dsp;
 pub mod amd_acp;
 pub mod bt_bonds;
