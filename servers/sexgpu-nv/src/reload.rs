@@ -56,9 +56,9 @@ pub(super) fn unload(
     check_events(&mut session, bar, &mut clock)?;
     // Keep the raw BAR0 ambiguity separate from RM's saved crossbar map.
     // Neither observation alone authorizes display teardown.
-    #[cfg(feature = "diagnostic-copy-gsp-unload")]
+    #[cfg(any(feature = "diagnostic-copy-gsp-unload", feature = "gpu-clean-release"))]
     let routes = session.inspect_sor_routes(bar, &mut clock, heads.present)?;
-    #[cfg(feature = "diagnostic-copy-gsp-unload")]
+    #[cfg(any(feature = "diagnostic-copy-gsp-unload", feature = "gpu-clean-release"))]
     {
         log!("{} sor_routes active={:?} saved={:?}", LABEL, routes.active, routes.saved);
         check_events(&mut session, bar, &mut clock)?;
@@ -75,7 +75,7 @@ pub(super) fn unload(
     {
         return Err(Error::Gsp("active display or non-sleeping head"));
     }
-    #[cfg(feature = "diagnostic-copy-gsp-unload-rm-zero-map")]
+    #[cfg(any(feature = "diagnostic-copy-gsp-unload-rm-zero-map", feature = "gpu-clean-release"))]
     {
         // R535 Nouveau unloads without consulting the armed BAR0 bank. On
         // this x17 that bank has impossible owner bits even before GSP boot.
@@ -106,7 +106,7 @@ pub(super) fn unload(
             _ => return Err(Error::Gsp("armed SOR not qualified for unload")),
         }
     }
-    #[cfg(not(feature = "diagnostic-copy-gsp-unload-rm-zero-map"))]
+    #[cfg(not(any(feature = "diagnostic-copy-gsp-unload-rm-zero-map", feature = "gpu-clean-release")))]
     if sors?.control.iter().any(|&word| word as u8 != 0) {
         return Err(Error::Gsp("armed SOR in use"));
     }
