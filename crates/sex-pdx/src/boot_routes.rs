@@ -140,6 +140,41 @@ pub static LATE: [Route; 17] = [
         .after("[slot.net.grant.browser.ok] slot=18 kaleido_pd={to}"),
 ];
 
+/// Made after the services' restart images are kept: the Shell's route to program
+/// files, the pager's two clients, and the Browser's fixed service edges.
+pub static PAGING: [Route; 8] = [
+    route(Shell, crate::program_store::SHELL_ROUTE_SLOT, "", Files, QUIET | FRESH),
+    // Game controller rumble and lights: only the focused program's, checked by Shell.
+    route(Shell, crate::app_pad::SHELL_USB_SLOT, "", Usb, QUIET | FRESH),
+    // Replaces the client's first self-management edge; the graph is sealed afterwards.
+    route(Browser, crate::SLOT_SEXT, "SLOT_SEXT", Sext, 0),
+    route(Bell, crate::SLOT_SEXT, "SLOT_SEXT", Sext, 0),
+    // The Browser waits for Bell's normal reply after Bell's paging exercise.
+    route(Browser, SLOT_BELL, "SLOT_BELL", Bell, 0),
+    route(Browser, SLOT_DISPLAY, "", Display, QUIET).before(APP_ROUTE),
+    route(Browser, SLOT_SHELL, "", Shell, QUIET).before(APP_ROUTE),
+    route(Browser, SLOT_STORAGE, "", Files, QUIET).before(APP_ROUTE),
+];
+const APP_ROUTE: &str = "[boot.app.route] target={to} slot={slot} service={target} runtime_mint=0";
+const CLOSE_ROUTE: &str = "[boot.app.close.route] holder={to} target={target} slot={slot} runtime_mint=0";
+const fn close(index: usize, app: Svc) -> Route {
+    route(Shell, crate::app_lifecycle::CLOSE_SLOTS[index] as u64, "", app, QUIET | FRESH).before(CLOSE_ROUTE)
+}
+/// The Shell's close requests to the three BOOT apps, made after the pager is set up.
+pub static CLOSE: [Route; 3] = [close(0, Quil), close(1, Spindle), close(2, Browser)];
+
+/// Slot 6 of Files: a finished desktop recording is announced to the Shell.
+pub const SLOT_FILES_SHELL: u64 = 6;
+/// Made last, without boot-log lines: each slot must still be empty.
+pub static SEALED: [Route; 3] = [
+    // The network service serves only the program runs the Shell binds.
+    route(Shell, crate::web::SHELL_SLOT, "", Net, QUIET | FRESH),
+    route(Files, SLOT_FILES_SHELL, "", Shell, QUIET | FRESH),
+    // Leeloo keychain grants (sex_config::keychain::NET_OP): values go to the network
+    // service from Files, never through the app whose request they fill.
+    route(Files, crate::config::schema::keychain::NET_SLOT, "", Net, QUIET | FRESH),
+];
+
 /// One boot-log line, built whole so it reaches the log in one piece.
 pub struct Line { bytes: [u8; 160], len: usize }
 impl Line {

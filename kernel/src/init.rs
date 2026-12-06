@@ -367,43 +367,12 @@ pub fn init() {
     crate::service_restart::capture(sexusb_id, 5);
     for (id, dom) in [(sexacpi_id, 50), (cufflinks_id, 52), (sexgpu_id, 53)] { crate::service_restart::capture(id, dom); }
     crate::program_records::init(silkshell_id);
-    {
-        let shell=crate::ipc::DOMAIN_REGISTRY.get(silkshell_id).expect("BOOT_SHELL_MISSING");
-        assert!(shell.find_capability(sex_pdx::program_store::SHELL_ROUTE_SLOT as u32).is_none(),"BOOT_PROGRAM_ROUTE_SLOT");
-        shell.grant_capability(sex_pdx::program_store::SHELL_ROUTE_SLOT,crate::capability::CapabilityData::Domain(sexfiles_id));
-        // Game controller rumble and lights: only the focused program's, checked by Shell.
-        if sexusb_id!=0{
-            assert!(shell.find_capability(sex_pdx::app_pad::SHELL_USB_SLOT as u32).is_none(),"BOOT_SHELL_PAD_SLOT");
-            shell.grant_capability(sex_pdx::app_pad::SHELL_USB_SLOT,crate::capability::CapabilityData::Domain(sexusb_id));
-        }
-    }
     assert!(sext_id != 0 && kaleido_id != 0 && sexbell_id != 0, "BOOT_PAGING_DOMAINS_MISSING");
-    // Replace the client's initial self-management edge at static genesis.
-    // The capability graph remains sealed throughout runtime fault recovery.
-    for client in [kaleido_id, sexbell_id] {
-        crate::ipc::DOMAIN_REGISTRY.get(client).expect("BOOT_PAGING_CLIENT_MISSING")
-            .grant_capability(sex_pdx::SLOT_SEXT, crate::capability::CapabilityData::Domain(sext_id));
-        serial_println!("[bootgraph.cap.grant from=kernel to={} slot=SLOT_SEXT target={} ok=1]", client, sext_id);
-    }
-    // Kaleidoscope waits for Bell's normal service reply after Bell's paging
-    // exercise. This is a static service edge, sealed with every other edge.
-    crate::ipc::DOMAIN_REGISTRY.get(kaleido_id).expect("BOOT_PAGING_CLIENT_MISSING")
-        .grant_capability(sex_pdx::SLOT_BELL, crate::capability::CapabilityData::Domain(sexbell_id));
-    serial_println!("[bootgraph.cap.grant from=kernel to={} slot=SLOT_BELL target={} ok=1]", kaleido_id, sexbell_id);
-    // Native app service routes are immutable genesis edges, including cleanup proof leases.
-    for (slot,target) in [(sex_pdx::SLOT_DISPLAY,sexdisp_id),(sex_pdx::SLOT_SHELL,silkshell_id),(sex_pdx::SLOT_STORAGE,sexfiles_id)] {
-        crate::ipc::DOMAIN_REGISTRY.get(kaleido_id).expect("BOOT_APP_MISSING")
-            .grant_capability(slot,crate::capability::CapabilityData::Domain(target));
-        serial_println!("[boot.app.route] target={} slot={} service={} runtime_mint=0",kaleido_id,slot,target);
-    }
+    // The Shell's program route, the pager's clients and the Browser's fixed service edges.
+    grant_routes(&sex_pdx::boot_routes::PAGING, &service_ids);
     crate::boot_memory::init_paging(sext_id, [kaleido_id, sexbell_id]);
     // Shell close requests use fixed genesis routes; no runtime lookup/mint.
-    for (slot,target) in sex_pdx::app_lifecycle::CLOSE_SLOTS.into_iter().zip([quil_id,spindle_id,kaleido_id]) {
-        let shell=crate::ipc::DOMAIN_REGISTRY.get(silkshell_id).expect("BOOT_SHELL_MISSING");
-        assert!(shell.find_capability(slot as u32).is_none(),"BOOT_CLOSE_SLOT_OCCUPIED");
-        shell.grant_capability(slot as u64,crate::capability::CapabilityData::Domain(target));
-        serial_println!("[boot.app.close.route] holder={} target={} slot={} runtime_mint=0",silkshell_id,target,slot);
-    }
+    grant_routes(&sex_pdx::boot_routes::CLOSE, &service_ids);
     crate::app_resources::init(sext_id, silkshell_id,
         &sex_pdx::app_catalog::CONTENT,
         [silkshell_id,sexdisp_id,sexfiles_id,sexnet_id,sexbell_id]);
@@ -546,20 +515,9 @@ pub fn init() {
             pd.grant_capability(sex_pdx::SLOT_BELL,crate::capability::CapabilityData::Domain(sexbell_id));
         }
     }
-    {
-        let shell=crate::ipc::DOMAIN_REGISTRY.get(silkshell_id).expect("BOOT_SHELL_NETWORK");
-        assert!(shell.find_capability(sex_pdx::web::SHELL_SLOT as u32).is_none(),"BOOT_SHELL_NETWORK_COLLISION");
-        shell.grant_capability(sex_pdx::web::SHELL_SLOT,crate::capability::CapabilityData::Domain(sexnet_id));
-    }
-    {
-        let files=crate::ipc::DOMAIN_REGISTRY.get(sexfiles_id).expect("BOOT_RECORD_FILES");
-        assert!(files.find_capability(6).is_none(),"BOOT_RECORD_FILES_SHELL_COLLISION");
-        files.grant_capability(6,crate::capability::CapabilityData::Domain(silkshell_id));
-        // Leeloo keychain grants (sex_config::keychain::NET_OP): values go to the network
-        // service from Files, never through the app whose request they fill.
-        assert!(files.find_capability(sex_pdx::config::schema::keychain::NET_SLOT as u32).is_none(),"BOOT_FILES_KEYCHAIN_COLLISION");
-        files.grant_capability(sex_pdx::config::schema::keychain::NET_SLOT,crate::capability::CapabilityData::Domain(sexnet_id));
-    }
+    // Shell's route to the network service for program runs, and Files' routes to the
+    // Shell (recordings) and to the network service (keychain values).
+    grant_routes(&sex_pdx::boot_routes::SEALED, &service_ids);
     // One-shot activation chain: each successor is bound to its exact predecessor.
     for incarnation in sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i|i.ordinal!=0) {
         let predecessor=sex_pdx::app_catalog::predecessor(incarnation).expect("BOOT_SUCCESSOR_PREDECESSOR");
