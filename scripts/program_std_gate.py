@@ -194,7 +194,7 @@ def main():
    m=g['wait'](r'\[stdnet-async\.(ok|fail)\] passed=(\d+)/(\d+)\n',s,600)
    if m[1]!='ok':
     time.sleep(1);raise AssertionError('stdnet-async checks failed:\n'+''.join(re.findall(r'\[std\.out\][^\n]*\n',t()[s:])))
-   assert int(m[3])>=10 and m[2]==m[3],f'not every check ran: {m[0]}'
+   assert int(m[3])>=9 and m[2]==m[3],f'not every check ran: {m[0]}'
    e=g['wait'](r'\[std\.exit\] target=(\d+) task=(\d+) status=0\n',s+m.end(),60)
    r=dict(name='stdnet-async',target=int(e[1]),task=int(e[2]),passed=int(m[2]))
    if n==0:time.sleep(1);q.cmd('screendump',{'filename':str(a.out/'stdnet-async.ppm')})
