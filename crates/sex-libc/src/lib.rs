@@ -37,6 +37,7 @@ pub mod string_ext;
 pub mod stdlib_ext;
 pub mod math_ext;
 pub mod misc_ext;
+pub mod regex;
 pub mod cxx;
 pub mod locale;
 pub mod wide;
