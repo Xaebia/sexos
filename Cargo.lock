@@ -8516,7 +8516,9 @@ name = "sexbell"
 version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
+ "sex-acp",
  "sex-pdx",
+ "sex-rt721",
  "sex-sof",
  "sha2 0.10.9",
  "virtio-drivers",
