@@ -26,6 +26,8 @@ use hyper::{Request, Response};
 use sex_std as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::process::Command;
+use std::process::Stdio;
 
 fn record(line: &str) { sex_std::record(line); }
 
@@ -35,6 +37,10 @@ fn step(name: &'static str) { *STEP.lock().unwrap() = name; record(&format!("[st
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // `stdnet-async child ...`: the child the tokio::process checks start.
+    if args.get(1).map(String::as_str) == Some("child") {
+        child(&args[2..]);
+    }
     // A watchdog: every 10 s the step reached and sex-std's wait counters, so a stall
     // shows where it is in the serial record.
     std::thread::spawn(|| {
@@ -210,6 +216,51 @@ async fn smoke(args: &[String]) {
         Err(e) => { println!("bind {listen}: {e}"); check("hyper server answered", false) }
     }
 
+    // tokio::process: output() collects both streams and the exit code.
+    step("process-output");
+    let out = tokio::time::timeout(Duration::from_secs(20), Command::new("stdnet-async").args(["child", "say", "hello async"]).output()).await;
+    match out {
+        Ok(Ok(o)) => {
+            println!("child output: {:?} {:?} {:?}", o.status.code(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            check("process output", o.status.code() == Some(5) && o.stdout == b"hello async\n" && o.stderr == b"to stderr\n");
+        }
+        e => { println!("child output: {e:?}"); check("process output", false) }
+    }
+
+    // Piped stdin and stdout as AsyncWrite/AsyncRead, then wait().
+    step("process-pipes");
+    let piped = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut c = Command::new("stdnet-async").args(["child", "upper"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let mut input = c.stdin.take().unwrap();
+        let mut output = c.stdout.take().unwrap();
+        input.write_all(b"abc\ndef\n").await?;
+        input.shutdown().await?;
+        drop(input);
+        let mut got = Vec::new();
+        output.read_to_end(&mut got).await?;
+        let status = c.wait().await?;
+        Ok::<_, std::io::Error>((got, status.code()))
+    }).await;
+    match piped {
+        Ok(Ok((got, code))) => { println!("child pipes: {:?} {code:?}", String::from_utf8_lossy(&got)); check("process pipes", got == b"ABC\nDEF\n" && code == Some(2)) }
+        e => { println!("child pipes: {e:?}"); check("process pipes", false) }
+    }
+
+    // kill() ends a child that would run forever, and kill_on_drop ends another.
+    step("process-kill");
+    let killed = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut c = Command::new("stdnet-async").args(["child", "forever"]).spawn()?;
+        let early = c.try_wait()?;
+        c.kill().await?;
+        let dropped = Command::new("stdnet-async").args(["child", "forever"]).kill_on_drop(true).spawn()?;
+        drop(dropped);
+        Ok::<_, std::io::Error>(early.is_none())
+    }).await;
+    match killed {
+        Ok(Ok(was_running)) => check("process kill", was_running),
+        e => { println!("child kill: {e:?}"); check("process kill", false) }
+    }
+
     record(&format!("[stdnet-async.{}] passed={passed}/{total}", if passed == total { "ok" } else { "fail" }));
 }
 
@@ -267,4 +318,25 @@ impl hyper::rt::Write for Io {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> { Pin::new(&mut self.0).poll_write(cx, buf) }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> { Pin::new(&mut self.0).poll_flush(cx) }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> { Pin::new(&mut self.0).poll_shutdown(cx) }
+}
+
+/// The child of the tokio::process checks: `say TEXT` prints TEXT and a line on stderr
+/// and exits 5; `upper` copies stdin to stdout in capitals and exits 2; `forever` sleeps.
+fn child(args: &[String]) -> ! {
+    use std::io::{Read, Write};
+    match args.first().map(String::as_str) {
+        Some("say") => {
+            println!("{}", args.get(1).map(String::as_str).unwrap_or(""));
+            eprintln!("to stderr");
+            std::process::exit(5)
+        }
+        Some("upper") => {
+            let mut all = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut all);
+            let _ = std::io::stdout().write_all(&all.to_ascii_uppercase());
+            let _ = std::io::stdout().flush();
+            std::process::exit(2)
+        }
+        _ => loop { std::thread::sleep(Duration::from_secs(60)) },
+    }
 }

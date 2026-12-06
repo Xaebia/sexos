@@ -239,6 +239,11 @@ pub(crate) mod unix {
 #[cfg(windows)]
 mod imp;
 
+// SexOS: std's Hermit target (no SIGCHLD, child pipes are relay slots).
+#[path = "hermit.rs"]
+#[cfg(target_os = "hermit")]
+mod imp;
+
 mod kill;
 
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
