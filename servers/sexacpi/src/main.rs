@@ -693,13 +693,34 @@ fn gpu_on(aml: &Aml, p: &mut Parked, why: &str) -> bool {
 fn wake_driver(gpu: Bdf, generation: u64) {
     use sex_pdx::nvidia_gpu as nv;
     if generation == 0 { return; }
+    WOKEN.store(generation, core::sync::atomic::Ordering::Relaxed);
     let answer = sex_pdx::pdx_call_checked(nv::ACPI_SLOT, nv::WAKE_OP, nv::WAKE_VERSION, generation, 0);
     serial_println!("[sexacpi.gpu.wake] at={} generation={} answer={:?}", gpu, generation, answer);
+}
+
+/// The generation the GPU's driver was last woken with (one discrete GPU per machine).
+static WOKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Ask the woken driver to give the GPU back. False: it still has a hold, keep power on.
+/// No route or no driver awake: nothing to ask; the kernel refuses the cut if a lease is held.
+fn release_driver(gpu: Bdf) -> bool {
+    use sex_pdx::nvidia_gpu as nv;
+    let generation = WOKEN.load(core::sync::atomic::Ordering::Relaxed);
+    if generation == 0 { return true; }
+    let answer = sex_pdx::pdx_call_checked(nv::ACPI_SLOT, nv::RELEASE_OP, nv::RELEASE_VERSION, generation, 0);
+    serial_println!("[sexacpi.gpu.release] at={} generation={} answer={:?}", gpu, generation, answer);
+    if answer == Ok(nv::RELEASE_BUSY) { return false; }
+    WOKEN.store(0, core::sync::atomic::Ordering::Relaxed);
+    true
 }
 
 /// Back to D3cold the way boot does it.
 fn gpu_park(aml: &Aml, p: &mut Parked, why: &str) {
     if !p.on { serial_println!("[sexacpi.gpu] at={} action=off ok=1 already=1 by={}", p.g.gpu, why); return; }
+    if !release_driver(p.g.gpu) {
+        serial_println!("[sexacpi.gpu] at={} name=\"{}\" action=off ok=0 reason=driver_busy by={}", p.g.gpu, p.g.label, why);
+        return;
+    }
     let ok = dgpu(w::DGPU_PREPARE, p.g.index, 0, 0)[0] == w::OK;
     if ok { let (gpu_node, port_node, _, cut) = gpu_off(aml, &p.g); p.gpu_node = gpu_node; p.port_node = port_node; p.cut = cut; p.on = false; }
     serial_println!("[sexacpi.gpu] at={} name=\"{}\" action=off ok={} answers={} by={}", p.g.gpu, p.g.label, ok as u8, answers(p.g.gpu) as u8, why);

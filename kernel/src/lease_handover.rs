@@ -84,6 +84,8 @@ pub fn power_cut(group: u8) -> bool { table(|t| t.0.power_cut(group)).unwrap_or(
 /// Power is back on the group: its generation, for the driver the broker wakes.
 pub fn power_restored(group: u8) -> u32 { table(|t| t.0.power_restored(group)).unwrap_or(0) }
 /// (leases enrolled in the group, one of them held), for the broker's record.
+/// The domain holds no hand-over lease and left none dirty (`Table::released`).
+pub fn released(pd: u32) -> bool { table(|t| t.0.released(pd)).unwrap_or(false) }
 pub fn group_state(group: u8) -> (bool, bool) { table(|t| t.0.group_state(group)).unwrap_or((false, false)) }
 
 /// `LEASE_STATE`, `LEASE_CLAIM`, `LEASE_RELEASE` on the caller's own lease slot.
