@@ -21,6 +21,25 @@ pub const SLOT: u64 = 16;
 /// The DMA pool: the service's ordinary pool slot.
 pub const SLOT_DMA: u64 = crate::SLOT_DMA_REGION;
 pub const SLOT_FIRMWARE: u64 = 24;
+/// Power broker -> PD53 (hybrid graphics): the GPU is powered, take the lease.
+/// arg0 = WAKE_VERSION, arg1 = the generation the broker read from `lease(SLOT)`,
+/// arg2 = 0. PD53 answers one word after its `lease_claim`: WAKE_STARTED, or the
+/// `pci_command::LEASE_*` refusal status. A dormant PD53 makes no device call before it.
+pub const WAKE_OP: u64 = 0x4e56_574b;
+pub const WAKE_VERSION: u64 = 1;
+pub const WAKE_STARTED: u64 = 0;
+/// The ACPI service's route to PD53, for `WAKE_OP` (BOOT grants it when both run).
+pub const ACPI_SLOT: u64 = 63;
+/// Power broker -> PD53: give the GPU back so its power can be cut. arg0 =
+/// RELEASE_VERSION, arg1 = the generation it was woken with, arg2 = 0. PD53 answers
+/// RELEASE_BUSY while it has a hold (a lit HDMI screen, an open session); otherwise it
+/// unloads GSP, checks WPR2 is down, calls `lease_release`, answers RELEASED and ends
+/// (the kernel starts it again, dormant). PD53 answers WAKE and RELEASE with a message
+/// of its own (type 1, arg0 = answer), not in the call's status.
+pub const RELEASE_OP: u64 = 0x4e56_524c;
+pub const RELEASE_VERSION: u64 = 1;
+pub const RELEASED: u64 = 0;
+pub const RELEASE_BUSY: u64 = u64::MAX - 3;
 /// All of BAR0 on Turing to Ada.
 pub const REGISTER_BYTES: u64 = 16 << 20;
 pub const DMA_REGION_ID: u32 = 0x4500;

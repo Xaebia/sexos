@@ -131,7 +131,12 @@ fn path_of(aml: &Aml, target: &WrappedObject) -> Option<AmlName> {
 }
 
 /// What a firmware notification asks of us.
-pub enum Event { Refresh, Brightness(bool), GModeToggle, MicMute, None }
+/// `DisplayHotplug`: a notify on a device node; the caller matches it to a discrete GPU.
+pub enum Event { Refresh, Brightness(bool), GModeToggle, MicMute, DisplayHotplug(AmlName), None }
+
+/// Notify value firmware sends to a discrete GPU's node when a display on its ports is
+/// plugged in or out (x17: `\_GPE._L0F` -> `Notify(\_SB.PC00.PEG1.PEGP, 0x81)`, v374).
+pub const NOTIFY_GPU_HOTPLUG: u64 = 0x81;
 
 pub fn notifications(aml: &Aml, d: &Devices, light: &Backlight, hotkeys: Option<&crate::wmi::Hotkeys>, asus: &mut Option<crate::wmi::Asus>) -> Vec<Event> {
     let mut out = Vec::new();
@@ -177,6 +182,7 @@ pub fn notifications(aml: &Aml, d: &Devices, light: &Backlight, hotkeys: Option<
             ("backlight", backlight::NOTIFY_UP) => Event::Brightness(true),
             ("backlight", backlight::NOTIFY_DOWN) => Event::Brightness(false),
             ("lid" | "battery" | "ac" | "thermal", _) => Event::Refresh,
+            ("other", NOTIFY_GPU_HOTPLUG) => path.clone().map_or(Event::None, Event::DisplayHotplug),
             _ => Event::None,
         });
     }
