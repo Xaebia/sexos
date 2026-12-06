@@ -1,6 +1,6 @@
 6a4e23e3d56f1a718841266e907341d2f0c3551d392c003403ad6d93545fbd3a  crates/sex-net-config/src/lib.rs
 
-f513161fbd83ce19525cfe3d8bc94992ee96a6b48f7f8dafefe999c8fae60b92  crates/sex-pdx/src/app_catalog.rs
+3079d8432443bcd46212ae535e4fe5a83a13e06e435e6b170faceff6d58b3fcd  crates/sex-pdx/src/app_catalog.rs
 
 a1e09481bfcd730406576b5c1c6d7742db9f1a8967de3ae65f1538d0e8f22b09  crates/sex-pdx/src/app_key.rs
 
@@ -138,7 +138,7 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-1011cf9fffd74ff493fd86bca5db80b940d8a22bc5de895ed992312890db7eb3  kernel/src/boot_memory.rs
+09f784428b1fd43cdcfc6f26fcda396c47b7360a79cc46128007572f4878e78c  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 

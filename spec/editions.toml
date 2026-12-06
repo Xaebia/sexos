@@ -62,4 +62,6 @@ programs = [
 # Wired and virtio networks first: no Wi-Fi, sound DSP or NVIDIA firmware.
 firmware = []
 menu_drop = ["SexOS with NVIDIA GPU"]
-budget_mib = 60
+# 61, not 60: 33 program rows (PR 1143) grew the boot services by about 0.9 MiB; the
+# program pool slice drops the catalog's Program rows again.
+budget_mib = 61
