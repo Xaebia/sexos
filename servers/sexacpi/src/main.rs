@@ -520,30 +520,37 @@ fn acpi_on(aml: &Aml, dev: &AmlName, cut: &[AmlName], log: &mut String) {
 
 /// The firmware state the x17's dGPU power methods (`PG00._ON/_OFF` -> `PGON/PGOF`) branch
 /// on, and the levels of the power and reset GPIOs they drive. Read only; logged around
-/// every power step so a failed step shows what the firmware saw.
+/// every power step so a failed step shows what the firmware saw. Logged when a phase reads
+/// differently from its last log (first cycle, then changes only): every HDMI plug-in wakes
+/// the GPU, and four two-line dumps per cycle pushed driver lines out of the log ring.
 const FW_NAMES: [&str; 22] = ["TDGC", "DGCX", "OSYS", "SGGP", "P1GP", "OPCE", "DGPS", "GPRF", "CTXT", "S1B1", "SCB1",
     "P1L0", "P1VI", "IVD1", "PWE1", "PWG1", "PWA1", "HRE1", "HRG1", "HRA1", "VEID", "PG00._STA"];
+/// Hash (FNV-1a) of each phase's last logged dump: before_on, after_on, before_off, after_off.
+static FW_LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn fw_state(aml: &Aml, dev: &AmlName, phase: &str) {
     use core::fmt::Write;
     let mut line = String::new();
+    let mut gpio = String::new();
     for n in FW_NAMES {
         match aml.read_value(n, dev) {
             Some(v) => { let _ = write!(line, " {}={:#x}", n, v); }
             None => { let _ = write!(line, " {}=none", n); }
         }
     }
-    // Two lines: the x17's log viewer cuts an entry after three screen rows.
-    serial_println!("[sexacpi.gpu.fw] phase={}{}", phase, line);
-    line.clear();
     // \_SB.GGOV (pad) = the output level of a GPIO pad: power enable and reset.
     for (what, pad) in [("power", "PWG1"), ("reset", "HRG1")] {
         let level = aml.read_value(pad, dev).and_then(|p| {
             let ggov = AmlName::from_str("\\_SB.GGOV").ok()?;
             aml.evaluate_if_present(ggov, alloc::vec![WrappedObject::new(Object::Integer(p))]).ok().flatten()
         }).and_then(|o| int_of(&o));
-        let _ = write!(line, " {}_gpio={}", what, level.map_or(String::from("none"), |v| alloc::format!("{}", v)));
+        let _ = write!(gpio, " {}_gpio={}", what, level.map_or(String::from("none"), |v| alloc::format!("{}", v)));
     }
-    serial_println!("[sexacpi.gpu.fw] phase={} gpio:{}", phase, line);
+    let slot = ["before_on", "after_on", "before_off", "after_off"].iter().position(|p| *p == phase);
+    let hash = line.bytes().chain(gpio.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    if let Some(i) = slot { if FW_LAST[i].swap(hash, Ordering::Relaxed) == hash { return; } }
+    // Two lines: the x17's log viewer cuts an entry after three screen rows.
+    serial_println!("[sexacpi.gpu.fw] phase={}{}", phase, line);
+    serial_println!("[sexacpi.gpu.fw] phase={} gpio:{}", phase, gpio);
 }
 
 struct Gpu { index: usize, gpu: Bdf, label: &'static str, chain: Vec<Bdf>, port_alone: bool }
