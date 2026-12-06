@@ -1048,7 +1048,15 @@ pub fn present() -> bool { usb_check(); player().is_some() }
 
 /// The machine is going to sleep or woke: the HDA codecs go to D3 and back.
 pub fn device_sleep(asleep: bool) -> u32 {
-    match player().map(|p| &mut p.card) { Some(Card::Hda(h)) => h.power(asleep), _ => 0 }
+    match player().map(|p| &mut p.card) {
+        Some(Card::Hda(h)) => h.power(asleep),
+        Some(Card::Acp(a)) => {
+            let r = if asleep { a.suspend() } else { a.resume() };
+            sex_pdx::serial_record!("[bell.acp.sleep] asleep={} ok={} fail={:?}", asleep, r.is_ok(), r.as_ref().err());
+            r.is_ok() as u32
+        }
+        _ => 0,
+    }
 }
 
 /// Queue a note: `hz` 0 is a rest. False when there's no card or the queue is full.

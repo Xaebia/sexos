@@ -334,3 +334,63 @@ fn buttons_are_the_machine_drivers_keys() {
     assert_eq!(keys(button_bits(&[0x20, 0x00])).collect::<Vec<_>>(), vec![Key::VolumeDown]);
     assert_eq!(keys(JACK_HEADSET).count(), 0);
 }
+
+#[test]
+fn asleep_writes_wait_in_the_cache_and_resume_syncs_them() {
+    let mut rt = attached(0x10, true);
+    // Clock-stop sleep, nothing changed meanwhile: resume re-arms the jack and
+    // writes nothing else (regcache_sync on clean maps).
+    rt.suspend().unwrap();
+    assert!(rt.asleep());
+    rt.bus.log.clear();
+    rt.resume().unwrap();
+    assert_eq!(rt.bus.log, vec![(0x5c, 1), (0x5d, 1)]);
+    assert!(!rt.asleep());
+    // A volume change while asleep reaches only the cache.
+    rt.suspend().unwrap();
+    rt.bus.log.clear();
+    assert!(rt.set_playback_volume(Path::Speakers, [0x40, 0x40]).unwrap());
+    assert!(rt.bus.log.is_empty());
+    let vol = ctl(FUNC_AMP, ENT_USER_FU06, CTL_FU_VOLUME, CH_L);
+    // Resume: the 16-bit map is dirty and syncs every cached value, defaults
+    // included (no reset was seen); the 8-bit map is clean and writes nothing.
+    rt.resume().unwrap();
+    let wrote = &rt.bus.log[2..];
+    assert!(wrote.contains(&(mbq(vol), (dac_gain(0x40, 0x7b) >> 8) as u8)));
+    assert!(wrote.contains(&(vol, dac_gain(0x40, 0x7b) as u8)));
+    // FU 1E volume 4 is still at UCM's value; FU 15 gain 1 still at its default 0: both rewritten.
+    let fu15 = ctl(FUNC_MIC_ARRAY, ENT_FU15, CTL_FU_CH_GAIN, 1);
+    assert!(wrote.contains(&(fu15, 0)) && wrote.contains(&(mbq(fu15), 0)));
+    assert!(!wrote.iter().any(|w| w.0 == ctl(FUNC_AMP, ENT_CS31, CTL_SAMPLE_FREQ_INDEX, 0)), "8-bit map was clean");
+    // In address order, high byte first for each 16-bit value.
+    let lows: Vec<u32> = wrote.iter().map(|w| w.0).filter(|a| a & (1 << 13) == 0).collect();
+    assert!(lows.windows(2).all(|w| w[0] < w[1]));
+    // Synced once: a second resume finds the maps clean.
+    rt.bus.log.clear();
+    rt.resume().unwrap();
+    assert!(rt.bus.log.is_empty());
+}
+
+#[test]
+fn a_power_off_sleep_reattaches_and_resume_leaves_the_masks_to_attach() {
+    let mut rt = attached(0x10, true);
+    rt.set_mics_boost([2; 4]).unwrap();
+    rt.suspend().unwrap();
+    // The manager is reset: the part loses its registers and attaches again.
+    rt.bus_reset();
+    rt.bus.regs.retain(|a, _| *a == index(VENDOR_REG, JD_PRODUCT_NUM) || *a == mbq(index(VENDOR_REG, JD_PRODUCT_NUM)));
+    rt.bus.log.clear();
+    rt.attach().unwrap();
+    assert!(!rt.asleep(), "io_init leaves cache-only");
+    assert_eq!(rt.bus.log[..2], [(0x5c, 1), (0x5d, 1)]);
+    assert_eq!(rt.bus.get16(ctl(FUNC_MIC_ARRAY, ENT_FU15, CTL_FU_CH_GAIN, 4)), Some(0x1400));
+    // resume: unattach_request set, so no mask writes of its own; maps already synced.
+    rt.bus.log.clear();
+    rt.resume().unwrap();
+    assert!(rt.bus.log.is_empty());
+    // Resume before the part is back is an error.
+    let mut rt = attached(0x10, true);
+    rt.suspend().unwrap();
+    rt.bus_reset();
+    assert_eq!(rt.resume(), Err(Error::Bus));
+}

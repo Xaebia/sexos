@@ -35,6 +35,8 @@ pub enum Error {
     Unreadable(u32),
     /// A rate, path or channel count the codec's DAIs do not offer.
     Unsupported,
+    /// A read Linux's regmap refuses while the part sleeps (cache-only, -EBUSY).
+    Asleep(u32),
 }
 
 /// JD_PRODUCT_NUM bits 7:4 (Linux `wf_id`): 0 is the RT721-S, 1 the RT721-U.
@@ -146,11 +148,12 @@ impl Cache {
         let table = if m == Map::Byte { BYTE_DEFAULTS } else { MBQ_DEFAULTS };
         table.iter().find(|d| d.0 == a).map(|d| d.1)
     }
-    /// The cached registers `regcache_sync` would write back, in address order
-    /// after `after`: those whose value differs from the default.
-    fn next_dirty(&self, m: Map, after: Option<u32>) -> Option<(u32, u16)> {
+    /// The next cached register `regcache_sync` writes back, in address order after
+    /// `after`: every one, or (`skip_defaults`, after the part was known to reset)
+    /// only those whose value differs from the default.
+    fn next_dirty(&self, m: Map, after: Option<u32>, skip_defaults: bool) -> Option<(u32, u16)> {
         self.slots[..self.used].iter()
-            .filter(|s| s.2 == Self::tag(m) && after.is_none_or(|a| s.0 > a) && Self::default_of(m, s.0) != Some(s.1))
+            .filter(|s| s.2 == Self::tag(m) && after.is_none_or(|a| s.0 > a) && !(skip_defaults && Self::default_of(m, s.0) == Some(s.1)))
             .min_by_key(|s| s.0)
             .map(|s| (s.0, s.1))
     }
@@ -197,6 +200,13 @@ pub struct Rt721<B: Bus> {
     fu0f_dapm_mute: bool,
     fu0f_mixer_mute: [bool; 2],
     elapsed_ms: u32,
+    // regmap's state per map (byte, MBQ): writes held in the cache only (asleep),
+    // the cache holds what the part does not, and whether defaults need no rewrite.
+    cache_only: bool,
+    cache_dirty: [bool; 2],
+    no_sync_defaults: [bool; 2],
+    /// The manager reset the bus under the part (`slave->unattach_request`).
+    unattach_request: bool,
 }
 
 impl<B: Bus> Rt721<B> {
@@ -207,6 +217,7 @@ impl<B: Bus> Rt721<B> {
             disable_irq: false, jack_type: 0, imp_sensing_done: false, imp_sensing_ongoing: false, last_real_jd: 0,
             int_cnt: 0, scp_sdca_stat1: 0, scp_sdca_stat2: 0, jack_work_pending: false, fu1e_dapm_mute: true,
             fu1e_mixer_mute: [true; 4], fu0f_dapm_mute: true, fu0f_mixer_mute: [true; 2], elapsed_ms: 0,
+            cache_only: false, cache_dirty: [false; 2], no_sync_defaults: [false; 2], unattach_request: false,
         }
     }
 
@@ -234,12 +245,16 @@ impl<B: Bus> Rt721<B> {
     fn read(&mut self, m: Map, a: u32) -> Result<u16, Error> {
         if !Self::volatile(m, a) { if let Some(v) = self.cache.get(m, a) { return Ok(v); } }
         if !Self::readable(m, a) { return Err(Error::Unreadable(a)); }
+        if self.cache_only { return Err(Error::Asleep(a)); }
         let v = self.hw_read(m, a)?;
         if !Self::volatile(m, a) { self.cache.put(m, a, v); }
         Ok(v)
     }
     fn write(&mut self, m: Map, a: u32, v: u16) -> Result<(), Error> {
         if !Self::volatile(m, a) { self.cache.put(m, a, v); }
+        // Asleep: the value waits in the cache (a volatile one is dropped) and the
+        // map is synced on resume.
+        if self.cache_only { self.cache_dirty[m as usize] = true; return Ok(()); }
         self.hw_write(m, a, v)
     }
     /// `regmap_update_bits`: written only when the value changes.
@@ -291,21 +306,37 @@ impl<B: Bus> Rt721<B> {
         if self.hw_init { return Ok(()); }
         let first = !self.first_hw_init;
         self.io_init()?;
-        if first { self.ucm_boot() } else { self.sync() }
+        if first { return self.ucm_boot(); }
+        // Linux marks both caches dirty here and syncs them in the resume that
+        // follows; Bell syncs at once, so a part that reset on its own gets its
+        // mixer back too.
+        self.mark_dirty();
+        self.sync()
     }
 
-    /// After the part lost its state (reset, re-attach), writes back every
-    /// cached setting that differs from its default, 8-bit map first, then the
-    /// 16-bit map (Linux marks both caches dirty in `io_init` and runs
-    /// `regcache_sync` on them in `rt721_sdca_dev_resume`). This brings back the
-    /// mixer: mic routing, gains, volumes and mutes.
+    /// `regcache_mark_dirty` on both maps: the part reset, so every cached setting
+    /// that differs from its default must be written again.
+    fn mark_dirty(&mut self) {
+        self.cache_dirty = [true; 2];
+        self.no_sync_defaults = [true; 2];
+    }
+
+    /// `regcache_sync` on the 8-bit map, then the 16-bit map: a map with nothing
+    /// pending writes nothing; one marked dirty by a reset writes every cached value
+    /// that differs from its default; one dirtied by writes while asleep writes every
+    /// cached value. This brings back the mixer: mic routing, gains, volumes, mutes.
     pub fn sync(&mut self) -> Result<(), Error> {
         for m in [Map::Byte, Map::Mbq] {
-            let mut after = None;
-            while let Some((a, v)) = self.cache.next_dirty(m, after) {
-                self.hw_write(m, a, v)?;
-                after = Some(a);
+            let i = m as usize;
+            if self.cache_dirty[i] {
+                let mut after = None;
+                while let Some((a, v)) = self.cache.next_dirty(m, after, self.no_sync_defaults[i]) {
+                    self.hw_write(m, a, v)?;
+                    after = Some(a);
+                }
+                self.cache_dirty[i] = false;
             }
+            self.no_sync_defaults[i] = false;
         }
         Ok(())
     }
@@ -313,12 +344,20 @@ impl<B: Bus> Rt721<B> {
     /// The part dropped off the bus (`SDW_SLAVE_UNATTACHED`).
     pub fn detach(&mut self) { self.hw_init = false; }
 
+    /// The manager reset the bus under the part (`sdw_clear_slave_status` with
+    /// `SDW_UNATTACH_REQUEST_MASTER_RESET`): it is unattached and will attach again.
+    pub fn bus_reset(&mut self) {
+        self.detach();
+        self.unattach_request = true;
+    }
+
     /// `rt721_sdca_io_init`.
     pub fn io_init(&mut self) -> Result<(), Error> {
         self.disable_irq = false;
         self.imp_sensing_done = false;
         self.last_real_jd = -1;
         if self.hw_init { return Ok(()); }
+        self.cache_only = false;
         if self.wf_id.is_none() {
             let v = self.mr(index(VENDOR_REG, JD_PRODUCT_NUM))?;
             self.wf_id = Some(((v >> 4) & 0xf) as u8);
@@ -924,26 +963,39 @@ impl<B: Bus> Rt721<B> {
         Ok(())
     }
 
-    /// System suspend (`rt721_sdca_dev_system_suspend`): jack interrupts off.
+    /// System suspend (`rt721_sdca_dev_system_suspend`): jack and button
+    /// interrupts off (read-modify-write of both SDCA masks), pending jack and button
+    /// checks dropped, and both register maps cache-only until [`Rt721::resume`].
     pub fn suspend(&mut self) -> Result<(), Error> {
         if !self.hw_init { return Ok(()); }
         self.disable_irq = true;
+        // Linux logs a failed mask write and suspends anyway.
+        let _ = self.scp_r(SCP_SDCA_INTMASK1).and_then(|m1| self.scp_w(SCP_SDCA_INTMASK1, m1 & !SDCA_0));
+        let _ = self.scp_r(SCP_SDCA_INTMASK2).and_then(|m2| self.scp_w(SCP_SDCA_INTMASK2, m2 & !SDCA_8));
         self.jack_work_pending = false;
-        let m1 = self.scp_r(SCP_SDCA_INTMASK1)?;
-        self.scp_w(SCP_SDCA_INTMASK1, m1 & !SDCA_0)?;
-        let m2 = self.scp_r(SCP_SDCA_INTMASK2)?;
-        self.scp_w(SCP_SDCA_INTMASK2, m2 & !SDCA_8)
+        self.cache_only = true;
+        Ok(())
     }
 
-    /// Resume without the part having been reset: jack interrupts back on.
+    /// System resume (`rt721_sdca_dev_resume`), once the part is attached and set
+    /// up again ([`Rt721::attach`]): jack interrupts back on unless the bus was
+    /// reset under it (attach armed them then), the maps leave cache-only and are
+    /// synced. Before the part ever initialised there is nothing to do; a part not
+    /// back yet is an error (Linux waits 5 s for it).
     pub fn resume(&mut self) -> Result<(), Error> {
-        if self.disable_irq {
+        if !self.first_hw_init { return Ok(()); }
+        if !self.unattach_request && self.disable_irq {
             self.scp_w(SCP_SDCA_INTMASK1, SDCA_0)?;
             self.scp_w(SCP_SDCA_INTMASK2, SDCA_8)?;
             self.disable_irq = false;
         }
-        Ok(())
+        if !self.hw_init { return Err(Error::Bus); }
+        self.cache_only = false;
+        self.sync()
     }
+
+    /// Asleep: register maps cache-only.
+    pub fn asleep(&self) -> bool { self.cache_only }
 }
 
 /// UCM's capture devices on the RT721 (`ucm2/sof-soundwire/rt721.conf`).
