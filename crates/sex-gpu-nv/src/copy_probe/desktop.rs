@@ -7,16 +7,29 @@ use crate::{gr_vm::{self, MappedExtent}, layout::Range, pte::{Access, Aperture}}
 pub const STRIP_BYTES: usize = 1920 * 64 * 4;
 const VISIBLE_BYTES: u64 = 1920 * 1080 * 4;
 const SOURCE: u64 = 0x00800000;
-const DESTINATIONS: [u64; 2] = [0x01000000, 0x02000000];
+const DESTINATIONS: [u64; 3] = [0x01000000, 0x02000000, 0x03000000];
 const CONTROL: u64 = 0x00400000;
 
 pub struct Upload<'a> {
     probe: Probe<'a>,
     staging: Dma<'a>,
-    images: [Range; 2],
+    images: [Range; 3],
+    count: usize,
     sequence: u32,
     early_completions: u64,
     ready: bool,
+    /// TSC cycles spent filling staging (CPU) and waiting for CE2, since the
+    /// last `take_cycles`.
+    cpu_cycles: u64,
+    wait_cycles: u64,
+}
+
+fn tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: RDTSC has no memory effects.
+    { unsafe { core::arch::x86_64::_rdtsc() } }
+    #[cfg(not(target_arch = "x86_64"))]
+    { 0 }
 }
 
 fn carve<'a>(tail: Dma<'a>, bytes: usize) -> Result<(Dma<'a>, Dma<'a>), Error> {
@@ -29,16 +42,21 @@ fn carve<'a>(tail: Dma<'a>, bytes: usize) -> Result<(Dma<'a>, Dma<'a>), Error> {
 }
 
 /// # Safety
-/// Both images must be the disjoint pinned linear images of this display
-/// epoch. The BOOT DMA tail must be unused after the two display push pages.
+/// The two or three images must be the disjoint pinned linear images of this
+/// display epoch. The BOOT DMA tail must be unused after the two display push pages.
 /// Retain all backing on every error, including an indeterminate RM reply.
 pub unsafe fn prepare<'a>(session: &mut Session<'_, '_>, io: &mut impl Mmio,
-    clock: &mut impl Clock, config: CoherentConfig, tail: Dma<'a>, images: [Range; 2])
+    clock: &mut impl Clock, config: CoherentConfig, tail: Dma<'a>, images: &[Range])
     -> Result<Upload<'a>, Error> {
-    if config.window != CONTROL || config.channel.id != 0 || config.channel.engine != 11 || images.iter().any(|r| r.size < VISIBLE_BYTES
+    if config.window != CONTROL || config.channel.id != 0 || config.channel.engine != 11
+        || !(2..=3).contains(&images.len()) || images.iter().any(|r| r.size < VISIBLE_BYTES
         || r.addr.checked_add(r.size).is_none()) {
         return Err(Error::Gsp("invalid desktop CE2 extents"));
     }
+    let count = images.len();
+    let mut all = [images[0]; 3];
+    all[..count].copy_from_slice(images);
+    let images = all;
     let (dma, tail) = SmokeDma::reserve(tail, config.method_bytes, CONTROL)?;
     let (staging, tail) = carve(tail, STRIP_BYTES)?;
     let (mut tables, tail) = carve(tail, gr_vm::TABLE_PAGES * PAGE_BYTES)?;
@@ -61,10 +79,11 @@ pub unsafe fn prepare<'a>(session: &mut Session<'_, '_>, io: &mut impl Mmio,
     let dest = |i: usize| MappedExtent { gpu_va: DESTINATIONS[i],
         backing: images[i].addr..images[i].addr + VISIBLE_BYTES,
         aperture: Aperture::LocalVideo, access: Access::ReadWrite, privileged: false };
-    let root = unsafe { gr_vm::stage_coherent(&mut tables, &[to_span(fence), to_span(ring),
+    let spans = [to_span(fence), to_span(ring),
         to_span(push), MappedExtent { gpu_va: SOURCE, backing: staging.bus..staging.bus + STRIP_BYTES as u64,
             aperture: Aperture::CoherentSystem, access: Access::ReadOnly, privileged: false },
-        dest(0), dest(1)]) }?;
+        dest(0), dest(1), dest(2)];
+    let root = unsafe { gr_vm::stage_coherent(&mut tables, &spans[..4 + count]) }?;
     let mut prepared = finish_prepare(session, io, clock, PrepareChannel { plan,
         copy_object: config.copy_object, root, dma: ManuallyDrop::new(dma),
         userd_dma: Some(ManuallyDrop::new(userd)),
@@ -72,10 +91,11 @@ pub unsafe fn prepare<'a>(session: &mut Session<'_, '_>, io: &mut impl Mmio,
         bounce: None }).map_err(|failure| failure.error)?;
     // Same fixed FIFO route and USERD key as the v124 CHID 0 execution.
     prepared.diagnostic_r535_doorbell(1, 0)?;
-    Ok(Upload { probe: prepared.probe, staging, images, sequence: 0, early_completions: 0, ready: true })
+    Ok(Upload { probe: prepared.probe, staging, images, count, sequence: 0, early_completions: 0,
+        ready: true, cpu_cycles: 0, wait_cycles: 0 })
 }
 
-fn strip_destination(images: &[Range; 2], address: u64, offset: u64, bytes: usize) -> Result<u64, Error> {
+fn strip_destination(images: &[Range], address: u64, offset: u64, bytes: usize) -> Result<u64, Error> {
     let slot = images.iter().position(|r| r.addr == address)
         .ok_or(Error::Gsp("unmapped desktop CE2 destination"))?;
     if bytes == 0 || bytes > STRIP_BYTES || offset % STRIP_BYTES as u64 != 0
@@ -99,7 +119,7 @@ impl Upload<'_> {
         address: u64, offset: u64, pixels: &[u32]) -> Result<(), Error> {
         if !self.ready { return Err(Error::Gsp("CE2 desktop uploader faulted")); }
         let bytes = core::mem::size_of_val(pixels);
-        let dest = strip_destination(&self.images, address, offset, bytes)?;
+        let dest = strip_destination(&self.images[..self.count], address, offset, bytes)?;
         let copy = self.sequence.checked_add(1).ok_or(Error::Gsp("CE2 fence exhausted"))?;
         let terminal = copy.checked_add(1).ok_or(Error::Gsp("CE2 fence exhausted"))?;
         self.ready = false;
@@ -107,9 +127,12 @@ impl Upload<'_> {
         if !probe.userd.upload_consumed(io, probe.ring.put())? {
             return Err(Error::Gsp("CE2 upload ring not drained"));
         }
+        let filling = tsc();
         for (word, &pixel) in self.staging.cpu[..bytes].chunks_exact_mut(4).zip(pixels) {
             word.copy_from_slice(&(pixel | 0xff000000).to_le_bytes());
         }
+        let filled = tsc();
+        self.cpu_cycles += filled.wrapping_sub(filling);
         let fence_addr = probe.dma.page_va(Page::Fence);
         let mut packet = [0u32; 30];
         push::Push::new(&mut packet[..2]).inc(push::SUBC_COPY, push::method::SET_OBJECT,
@@ -138,6 +161,7 @@ impl Upload<'_> {
                 clock.checkpoint()?;
                 // The 75-us delay follows the extra check at +25 us.
                 if delay_us == 75 { self.early_completions += 1; }
+                self.wait_cycles += tsc().wrapping_sub(filled);
                 self.sequence = terminal;
                 self.ready = true;
                 return Ok(());
@@ -148,6 +172,14 @@ impl Upload<'_> {
     }
 
     pub fn early_completions(&self) -> u64 { self.early_completions }
+
+    /// (CPU staging fill, submit-to-fence) TSC cycles since the last call.
+    pub fn take_cycles(&mut self) -> (u64, u64) {
+        let taken = (self.cpu_cycles, self.wait_cycles);
+        self.cpu_cycles = 0;
+        self.wait_cycles = 0;
+        taken
+    }
 
     pub fn terminal_token(&self) -> u32 { self.sequence }
 }

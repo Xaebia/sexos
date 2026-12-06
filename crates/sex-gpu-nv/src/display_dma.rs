@@ -120,6 +120,9 @@ pub struct DisplayChannels {
     completed_core_put: Option<u32>,
     completed_window_put: Option<u32>,
     window_alternate: bool,
+    /// Triple-image desktop: (PUT, notifier slot) of a flip submitted but not
+    /// yet seen BEGUN.
+    pending_flip: Option<(u32, bool)>,
     crc_probe_trace: Option<CrcProbeTrace>,
     owner_kick: Option<[u32; 4]>,
     isolated_arm: Option<CoreArmReadback>,
@@ -225,7 +228,7 @@ impl DisplayChannels {
             notified: None,
             completed_core_put: None,
             completed_window_put: None,
-            window_alternate: false, crc_probe_trace: None,
+            window_alternate: false, pending_flip: None, crc_probe_trace: None,
             owner_kick: None,
             isolated_arm: None,
             isolated_init: None,
@@ -689,6 +692,64 @@ impl DisplayChannels {
             !self.window_alternate, Some(address)) }
     }
 
+    /// Triple-image desktop: submit one flip and return without waiting for
+    /// BEGUN; `finish_desktop_flip` completes it before the next submit.
+    /// # Safety
+    /// As `flip_desktop`; the image stays pinned and unwritten until BEGUN.
+    pub unsafe fn submit_desktop_flip(&mut self, m: &mut impl crate::Mmio, c: &mut impl crate::Clock,
+        sync: &crate::display_notifier::SyncPage, plan: &crate::scanout::ScanoutPlan,
+        sync_handle: u32, address: u64) -> Result<u32, Error> {
+        use crate::display_notifier::Record;
+        if self.stage != ChannelStage::Completed || self.window != plan.window || self.pending_flip.is_some() {
+            return Err(Error::Gsp("desktop window unavailable"));
+        }
+        let mut prior = self.completed_window_put.ok_or(Error::Gsp("missing window cursor"))?;
+        if user_cursor(m.read(self.window_user())) != prior {
+            return Err(Error::Gsp("desktop window PUT diverged"));
+        }
+        wait_get(m, c, self.window_user(), prior)?;
+        self.check_window_exception(m)?;
+        if prior + 25 >= CURSOR_DWORDS - 1 {
+            self.stage = ChannelStage::CommitUnconfirmed;
+            let offset = prior as usize * 4;
+            self.pages[1].cpu[offset..offset+4].copy_from_slice(&(1u32 << 29).to_le_bytes());
+            publish_put(m, self.window_user(), prior, 0)?;
+            wait_get(m, c, self.window_user(), 0)?;
+            self.check_window_exception(m)?;
+            prior = 0;
+        }
+        let alternate = !self.window_alternate;
+        let next_put = plan.encode_ring_flip(self.pages[1].cpu, prior, sync_handle, alternate, Some(address))?;
+        let record = Record::Window { id: self.window, alternate };
+        self.stage = ChannelStage::CommitUnconfirmed;
+        unsafe { sync.reset(m, record) }?;
+        advance(m, self.window_user(), prior, next_put)?;
+        self.pending_flip = Some((next_put, alternate));
+        Ok(next_put)
+    }
+
+    /// Wait (bounded, 2 s) for the submitted flip's BEGUN, then drain GET and
+    /// check the window exception, as the blocking flip does.
+    pub fn finish_desktop_flip(&mut self, m: &mut impl crate::Mmio, c: &mut impl crate::Clock,
+        sync: &crate::display_notifier::SyncPage) -> Result<u32, Error> {
+        use crate::display_notifier::{Record, Status};
+        let (next_put, alternate) = self.pending_flip.ok_or(Error::Gsp("no pending desktop flip"))?;
+        let record = Record::Window { id: self.window, alternate };
+        for _ in 0..20_000 {
+            if unsafe { sync.status(m, record) }? == Status::Begun {
+                wait_get(m, c, self.window_user(), next_put)?;
+                self.check_window_exception(m)?;
+                self.window_alternate = alternate;
+                self.completed_window_put = Some(next_put);
+                self.pending_flip = None;
+                self.stage = ChannelStage::Completed;
+                return Ok(next_put);
+            }
+            c.delay_us(100);
+        }
+        Err(Error::Gsp("desktop window notifier timeout"))
+    }
+
     unsafe fn submit_ring_flip(&mut self, m: &mut impl crate::Mmio, c: &mut impl crate::Clock,
         sync: &crate::display_notifier::SyncPage, plan: &crate::scanout::ScanoutPlan,
         sync_handle: u32, mut prior_put: u32, alternate: bool, second_offset: Option<u64>) -> Result<u32, Error> {
@@ -989,7 +1050,7 @@ mod return_flip_tests {
             let mut channels = DisplayChannels {
                 pages, setups, stage: ChannelStage::Completed, window: 0, notified: None,
                 completed_core_put: Some(124), completed_window_put: Some(37),
-                window_alternate: false, crc_probe_trace: None, owner_kick: None, isolated_arm: None, isolated_init: None,
+                window_alternate: false, pending_flip: None, crc_probe_trace: None, owner_kick: None, isolated_arm: None, isolated_init: None,
                 isolated_init_idle: None, isolated_fe_trace: None, owner_fe_trace: None,
             };
             let mut mmio = FlipMmio { put: 62, writes: 0, selector: 0,

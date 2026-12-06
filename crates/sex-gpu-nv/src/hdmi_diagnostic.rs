@@ -200,6 +200,8 @@ pub struct HdmiDiagnostic<'a> {
     pub second_scanout_override: Option<u64>,
     /// Compare a native GA104 BAR0 flush after staging the R535 RAMHT.
     pub native_bar_flush: bool,
+    /// Reserve a third desktop image (triple-image HDMI desktop loop).
+    pub third_scanout: bool,
 }
 
 /// Verified image and RAMHT bindings, with reserved C67D/C67E DMA pages.
@@ -736,6 +738,12 @@ impl HdmiDiagnostic<'_> {
             })
         {
             return Err(Error::Gsp("x17 second image placement changed"));
+        }
+        if self.third_scanout {
+            if second_extent.is_none() {
+                return Err(Error::Gsp("third desktop image needs the second"));
+            }
+            owner.reserve_third_scanout(info, limit, live)?;
         }
 
         stage(owner, m, c, scratch, mode)?;

@@ -3362,6 +3362,7 @@ fn hdmi_native_bar_flush_follows_verified_ramht_staging() {
                 image_handle: 0xbeef, sync_handle: 0x123, instance_override: None, scanout_override: None,
                 second_scanout_override: None,
                 native_bar_flush: enabled,
+                third_scanout: false,
             };
             let mut owner = DisplayVram::default();
             let mut m = FlushMmio { sim, samples, verified_pages: Vec::new(), writes: 0, reads: 0 };
@@ -3429,6 +3430,7 @@ fn prepares_hdmi_diagnostic_under_the_supplied_owner() {
                 scanout_override: None,
                 second_scanout_override: None,
                 native_bar_flush: false,
+                third_scanout: false,
             };
             let page = |bus| Dma::new(Box::leak(Box::new([0; 4096])), bus);
             let mut scratch = [0; 4096];

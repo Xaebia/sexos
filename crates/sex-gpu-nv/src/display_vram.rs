@@ -350,6 +350,9 @@ pub struct DisplayVram {
     gr_context: [Option<Range>; GR_CONTEXT_SLOTS],
     scanout: Option<LinearScanout>,
     second_scanout: Option<LinearScanout>,
+    /// Triple-image desktop: the image whose flip is submitted but not yet
+    /// begun, or the free image between a BEGUN and the next submit.
+    third_scanout: Option<LinearScanout>,
     sync: Option<crate::display_notifier::SyncPage>,
     crc: Option<crate::display_crc::CrcPage>,
     identity_luts: Option<Range>,
@@ -360,14 +363,15 @@ impl DisplayVram {
 
     pub(crate) fn instance_mut(&mut self) -> Option<&mut DisplayInstance> { self.instance.as_mut() }
 
-    fn reservations(&self) -> [Option<Range>; 7 + GR_CONTEXT_SLOTS] {
-        let mut all = [None; 7 + GR_CONTEXT_SLOTS];
-        all[..7].copy_from_slice(&[self.instance().map(DisplayInstance::extent), self.copy_batch,
+    fn reservations(&self) -> [Option<Range>; 8 + GR_CONTEXT_SLOTS] {
+        let mut all = [None; 8 + GR_CONTEXT_SLOTS];
+        all[..8].copy_from_slice(&[self.instance().map(DisplayInstance::extent), self.copy_batch,
             self.scanout.as_ref().map(LinearScanout::extent),
             self.second_scanout.as_ref().map(LinearScanout::extent),
+            self.third_scanout.as_ref().map(LinearScanout::extent),
             self.sync.as_ref().map(|p| p.extent()),
             self.crc.as_ref().map(|p| p.extent()), self.identity_luts]);
-        all[7..].copy_from_slice(&self.gr_context);
+        all[8..].copy_from_slice(&self.gr_context);
         all
     }
 
@@ -586,6 +590,63 @@ impl DisplayVram {
         let surface = self.second_scanout.as_ref()?;
         (surface.content == ScanoutContent::TestBars)
             .then_some((surface.extent, surface.pitch_bytes, surface.width))
+    }
+
+    /// Reserve a third disjoint desktop image (allocator-placed) next to the
+    /// first two, so CE2 can fill one image while another's flip is pending.
+    pub fn reserve_third_scanout(
+        &mut self, info: &StaticInfo, firmware_start: u64, live: Option<&[Range]>,
+    ) -> Result<Range, Error> {
+        let (Some(first), Some(_)) = (&self.scanout, &self.second_scanout) else {
+            return Err(Error::Gsp("third scanout needs the first two"));
+        };
+        if self.third_scanout.is_some() || self.sync.is_none() {
+            return Err(Error::Gsp("third linear scanout unavailable"));
+        }
+        let (pitch_bytes, width, height, bytes) = (first.pitch_bytes, first.width, first.height, first.extent.size);
+        let limit = firmware_start.min(info.fb_length).min(1 << 37);
+        let extent = find_extent(info, limit, live, self.reservations().into_iter().flatten(), bytes, INSTANCE_SIZE)?;
+        self.third_scanout = Some(LinearScanout { extent, pitch_bytes, width, height, content: ScanoutContent::Unstaged });
+        Ok(extent)
+    }
+
+    pub fn third_scanout_extent(&self) -> Option<Range> {
+        self.third_scanout.as_ref().map(LinearScanout::extent)
+    }
+
+    /// Triple-image desktop, submit side: the completed back image becomes
+    /// the pending one and the free image becomes the next back.
+    /// # Safety
+    /// The caller submits exactly this image's flip next, and the free image
+    /// is neither scanned nor pending (its successor's BEGUN was observed).
+    pub unsafe fn submit_desktop_back(&mut self, address: u64) -> Result<(), Error> {
+        let (Some(back), Some(free)) = (&mut self.second_scanout, &mut self.third_scanout) else {
+            return Err(Error::Gsp("desktop triple missing"));
+        };
+        if !matches!(back.content, ScanoutContent::DesktopComplete { .. })
+            || back.extent.addr != address || free.content != ScanoutContent::Unstaged {
+            return Err(Error::Gsp("desktop submit image mismatch"));
+        }
+        core::mem::swap(back, free);
+        Ok(())
+    }
+
+    /// Triple-image desktop, BEGUN side: the pending image is now scanned;
+    /// the previous front becomes the free image.
+    /// # Safety
+    /// The caller observed the pending flip's reset-and-armed BEGUN notifier,
+    /// drained GET and checked exceptions.
+    pub unsafe fn promote_pending_desktop(&mut self, address: u64) -> Result<(), Error> {
+        let (Some(front), Some(pending)) = (&mut self.scanout, &mut self.third_scanout) else {
+            return Err(Error::Gsp("desktop triple missing"));
+        };
+        if !matches!(pending.content, ScanoutContent::DesktopComplete { .. })
+            || pending.extent.addr != address || front.extent.addr == address {
+            return Err(Error::Gsp("desktop promotion address mismatch"));
+        }
+        core::mem::swap(front, pending);
+        pending.content = ScanoutContent::Unstaged;
+        Ok(())
     }
 
     pub fn require_complete_second_scanout(&self) -> Result<Range, Error> {
@@ -1500,5 +1561,34 @@ mod gr_context_tests {
             Some(&[]), None, 0x12000, 4096).unwrap();
         assert!(placed.iter().all(|r| r.end() <= golden_channel.extent().addr
             || golden_channel.extent().end() <= r.addr));
+    }
+
+    #[test]
+    fn triple_desktop_rotates_front_pending_and_back() {
+        let image = |addr: u64, content| Some(LinearScanout { extent: Range { addr, size: 0x7f_0000 },
+            pitch_bytes: 7680, width: 1920, height: 1080, content });
+        let done = ScanoutContent::DesktopComplete { generation: 1 };
+        let (a, b, c) = (0x420_0000u64, 0x209_0000u64, 0x500_0000u64);
+        let mut owner = DisplayVram::default();
+        // B shown, A uploaded (back), C free.
+        owner.scanout = image(b, done);
+        owner.second_scanout = image(a, done);
+        owner.third_scanout = image(c, ScanoutContent::Unstaged);
+        assert!(unsafe { owner.promote_pending_desktop(c) }.is_err());
+        assert!(unsafe { owner.submit_desktop_back(c) }.is_err());
+        unsafe { owner.submit_desktop_back(a) }.unwrap();
+        // A pending, C is the next back; a second submit before BEGUN fails.
+        assert_eq!(owner.second_scanout.as_ref().unwrap().extent.addr, c);
+        owner.second_scanout.as_mut().unwrap().content = done;
+        assert!(unsafe { owner.submit_desktop_back(c) }.is_err());
+        unsafe { owner.promote_pending_desktop(a) }.unwrap();
+        assert_eq!(owner.scanout.as_ref().unwrap().extent.addr, a);
+        assert_eq!(owner.third_scanout.as_ref().unwrap().extent.addr, b);
+        assert_eq!(owner.third_scanout.as_ref().unwrap().content, ScanoutContent::Unstaged);
+        unsafe { owner.submit_desktop_back(c) }.unwrap();
+        // C pending, B (the old front) is the back: never the shown image.
+        assert_eq!(owner.second_scanout.as_ref().unwrap().extent.addr, b);
+        assert_eq!(owner.third_scanout.as_ref().unwrap().extent.addr, c);
+        assert!(unsafe { owner.promote_pending_desktop(a) }.is_err());
     }
 }

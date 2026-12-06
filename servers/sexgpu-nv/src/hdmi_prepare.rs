@@ -336,6 +336,7 @@ fn run_once(
             Some(0x2a0_0000)
         } else { None },
         native_bar_flush: cfg!(feature = "diagnostic-hdmi-bar-flush"),
+        third_scanout: cfg!(feature = "diagnostic-hdmi-desktop-triple"),
     };
     if request.native_bar_flush {
         log!("{} comparator=native_bar0_flush stage=after_ramht_before_reserve", LABEL);
@@ -349,7 +350,7 @@ fn run_once(
     #[cfg(feature = "diagnostic-hdmi-desktop-snapshot")]
     let mut prepared = unsafe { request.prepare_with_image(owner, session, bar0, &mut clock,
         info, &mut scratch, core_page, window_page, |owner, bar0, clock, scratch, mode| {
-            first_snapshot = Some(stage_desktop_snapshot(owner, bar0, clock, scratch, mode, 0, None, None, |_, _| Ok(()))?);
+            first_snapshot = Some(stage_desktop_snapshot(owner, bar0, clock, scratch, mode, 0, None, None, None, |_, _| Ok(()))?);
             Ok(())
         }) }?;
     #[cfg(not(feature = "diagnostic-hdmi-desktop-snapshot"))]
@@ -777,7 +778,7 @@ fn run_once(
         // outlast the bounded CRC reader, so arm its capture after staging B.
         #[cfg(feature = "diagnostic-hdmi-desktop-refresh")]
         let second_snapshot = {
-            let fresh = stage_desktop_snapshot(owner, bar0, &mut clock, &mut scratch, source.mode, 1, None, None,
+            let fresh = stage_desktop_snapshot(owner, bar0, &mut clock, &mut scratch, source.mode, 1, None, None, None,
                 |bar0, clock| {
                     if path.hpd_gpio.and_then(|gpio| gpio.sample_ga104(bar0).asserted) != Some(true) {
                         return Err(Error::Gsp("desktop refresh lost HPD"));
@@ -889,8 +890,14 @@ fn run_once(
                     let config = CoherentConfig { vaspace: 0x90fe0002,
                         channel: host.reserve(bar0, chip, &route, 0)?, runqueue: 0, copy_object: 0x7777,
                         method_bytes: session.copy_fault_method_buffer_size(bar0, &mut clock, info)?, window: 0x400000 };
-                    let pair = [owner.staged_desktop_layout().ok_or(Error::Gsp("missing A"))?.0,
-                        owner.require_complete_second_scanout()?];
+                    let first = owner.staged_desktop_layout().ok_or(Error::Gsp("missing A"))?.0;
+                    let second = owner.require_complete_second_scanout()?;
+                    let triple = [first, second, owner.third_scanout_extent().unwrap_or(first)];
+                    let pair: &[sex_gpu_nv::layout::Range] =
+                        if cfg!(feature = "diagnostic-hdmi-desktop-triple") { &triple } else { &triple[..2] };
+                    if cfg!(feature = "diagnostic-hdmi-desktop-triple") && owner.third_scanout_extent().is_none() {
+                        return Err(Error::Gsp("missing third desktop image"));
+                    }
                     let upload = unsafe { desktop::prepare(session, bar0, &mut clock, config,
                         Dma::new(_upload_tail, bus + 8192), pair) }?;
                     check_events(session, bar0, &mut clock)?;
@@ -921,7 +928,21 @@ fn run_once(
                 let mut prefetched_snapshot: Option<(u64, u64)> = None;
                 let mut sample_prefetches = 0u64;
                 let mut sample_consumer_wait = 0u64;
+                // Triple-image loop: the image whose flip is submitted but not
+                // yet BEGUN, and the previous frame's retained-strip mask.
+                #[cfg(feature = "diagnostic-hdmi-desktop-triple")]
+                let mut pending: Option<u64> = None;
+                #[cfg(feature = "diagnostic-hdmi-desktop-triple")]
+                let mut previous_mask = 0u32;
+                #[cfg(feature = "diagnostic-hdmi-desktop-triple")]
+                {
+                    unsafe { owner.retire_desktop_front(front) }?;
+                    log!("{} phase=desktop_triple images={:#x}/{:#x}/{:#x}", LABEL, front,
+                        owner.require_complete_second_scanout().map(|r| r.addr).unwrap_or(0),
+                        owner.third_scanout_extent().map(|r| r.addr).unwrap_or(0));
+                }
                 loop {
+                    #[cfg(not(feature = "diagnostic-hdmi-desktop-triple"))]
                     unsafe { owner.retire_desktop_front(front) }?;
                     let mut health = |bar0: &mut Bar0, clock: &mut GuardClock| {
                         if path.hpd_gpio.and_then(|gpio| gpio.sample_ga104(bar0).asserted) != Some(true) {
@@ -932,7 +953,14 @@ fn run_once(
                     };
                     let staged = stage_desktop_snapshot(owner, bar0, &mut clock,
                         &mut scratch, source.mode, completed, prefetched_snapshot.take(),
-                        ce2.as_mut(), &mut health)?;
+                        ce2.as_mut(), {
+                            #[cfg(feature = "diagnostic-hdmi-desktop-triple")]
+                            { Some(previous_mask) }
+                            #[cfg(not(feature = "diagnostic-hdmi-desktop-triple"))]
+                            { None }
+                        }, &mut health)?;
+                    #[cfg(feature = "diagnostic-hdmi-desktop-triple")]
+                    { previous_mask = staged.frame.retained_strips; }
                     health(bar0, &mut clock)?;
                     let sink_start = sex_pdx::get_ticks();
                     // The physical HPD, channel exception and GSP event path
@@ -956,8 +984,24 @@ fn run_once(
                         prefetched_snapshot = prefetch_desktop_snapshot(current);
                         sample_prefetches += u64::from(prefetched_snapshot.is_some());
                     }
+                    #[cfg(not(feature = "diagnostic-hdmi-desktop-triple"))]
                     let put = unsafe { prepared.channels.flip_desktop(bar0, &mut clock,
                         sync, &prepared.plan, request.sync_handle, next) }?;
+                    #[cfg(feature = "diagnostic-hdmi-desktop-triple")]
+                    let put = {
+                        // The previous frame's flip has been in flight during
+                        // this frame's upload; wait for its BEGUN only now.
+                        if let Some(shown) = pending.take() {
+                            prepared.channels.finish_desktop_flip(bar0, &mut clock, sync)?;
+                            unsafe { owner.promote_pending_desktop(shown) }?;
+                        }
+                        unsafe { owner.submit_desktop_back(next) }?;
+                        let sync = owner.sync_page().ok_or(Error::Gsp("desktop lost sync page"))?;
+                        let put = unsafe { prepared.channels.submit_desktop_flip(bar0, &mut clock,
+                            sync, &prepared.plan, request.sync_handle, next) }?;
+                        pending = Some(next);
+                        put
+                    };
                     let begun = sex_pdx::get_ticks();
                     check_events(session, bar0, &mut clock)?;
                     completed = completed.checked_add(1).ok_or(Error::Gsp("desktop request exhausted"))?;
@@ -984,6 +1028,13 @@ fn run_once(
                             sample_sink_checks);
                         log!("[nvidia.hdmi.prefetch] f={} hits={} wait={}", completed - sample_request,
                             sample_prefetches, sample_consumer_wait);
+                        if let Some(upload) = ce2.as_mut() {
+                            let (cpu, wait) = upload.take_cycles();
+                            let per_us = super::TSC_PER_US.load(core::sync::atomic::Ordering::Relaxed).max(1);
+                            log!("[nvidia.hdmi.upload] f={} cpu_ms={} ce_ms={} triple={}", completed - sample_request,
+                                cpu / per_us / 1000, wait / per_us / 1000,
+                                cfg!(feature = "diagnostic-hdmi-desktop-triple") as u8);
+                        }
                         sample_at = begun;
                         sample_request = completed;
                         sample_max_gap = 0;
@@ -1311,6 +1362,10 @@ fn stage_desktop_snapshot(
     scratch: &mut [u8; 4096], mode: sex_gpu_nv::scanout::HdmiMode, completed: u64,
     prefetched: Option<(u64, u64)>,
     mut ce2: Option<&mut sex_gpu_nv::copy_probe::desktop::Upload<'_>>,
+    // Triple-image loop: the previous frame's retained mask. The image being
+    // written last held request N-3, so a strip may be kept only if it was
+    // unchanged across N-3..N = this mask AND the previous one.
+    triple_previous: Option<u32>,
     mut health: impl FnMut(&mut Bar0, &mut GuardClock) -> Result<(), Error>,
 ) -> Result<StagedDesktop, Error> {
     use sex_pdx::nvidia_desktop_strip::{hash_opaque_pixels, Consumer, HASH_SEED,
@@ -1359,13 +1414,19 @@ fn stage_desktop_snapshot(
                 let complete = if let Some(upload) = ce2.as_deref_mut() {
                     // Each successful loop flip retires the image from request N-2.
                     // The first CE2 pass still writes and reads back every page.
-                    let retained = completed > 2 && frame.retained_strips & (1 << (first_row / MAX_ROWS)) != 0;
+                    let bit = 1 << (first_row / MAX_ROWS);
+                    let retained = match triple_previous {
+                        None => completed > 2 && frame.retained_strips & bit != 0,
+                        // Requests 3, 4 and 5 are each image's first CE2 write.
+                        Some(previous) => completed > 4 && frame.retained_strips & previous & bit != 0,
+                    };
+                    let verify = completed == 2 || triple_previous.is_some() && completed == 3;
                     if !retained {
                         uploaded_bytes += core::mem::size_of_val(copied);
                         uploaded_chunks += 1;
                     }
                     unsafe { owner.stage_retired_desktop_ce2(upload, bar0, clock,
-                        (completed == 2).then_some(&mut *scratch), frame.generation,
+                        verify.then_some(&mut *scratch), frame.generation,
                         first_row as u16, rows as u16, copied, retained) }?
                 } else if refresh {
                     unsafe { owner.stage_unpublished_second_desktop_strip(bar0, scratch,

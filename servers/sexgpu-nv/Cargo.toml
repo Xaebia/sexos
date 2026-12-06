@@ -41,6 +41,8 @@ diagnostic-hdmi-lg-second-address = ["diagnostic-hdmi-onn-two-image"]
 diagnostic-hdmi-4k30-pattern = ["diagnostic-hdmi-r535-second-stage-parity", "sex-gpu-nv/diag-r535-zero-base-image", "sex-gpu-nv/diag-r535-identity-luts", "sex-gpu-nv/diag-hdmi-gcp-unmute"]
 diagnostic-hdmi-4k60-pattern = ["diagnostic-hdmi-r535-second-stage-parity", "sex-gpu-nv/diag-r535-zero-base-image", "sex-gpu-nv/diag-r535-identity-luts", "sex-gpu-nv/diag-hdmi-gcp-unmute"]
 diagnostic-hdmi-desktop-ce2 = ["diagnostic-hdmi-desktop-continuous"]
+# Three desktop images: CE2 fills the next frame while the previous flip waits for vblank.
+diagnostic-hdmi-desktop-triple = ["diagnostic-hdmi-desktop-ce2"]
 diagnostic-hdmi-desktop-continuous = ["diagnostic-hdmi-desktop-refresh"]
 diagnostic-hdmi-desktop-refresh = ["diagnostic-hdmi-desktop-snapshot"]
 diagnostic-hdmi-gcp-unmute = ["diagnostic-hdmi-desktop-refresh", "sex-gpu-nv/diag-hdmi-gcp-unmute"]
