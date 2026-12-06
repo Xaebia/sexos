@@ -22,6 +22,7 @@ name: Kernel models and nightly fuzzing
     paths:
       - 'kernel/src/capability_table.rs'
       - 'kernel/src/ipc_v2/**'
+      - 'crates/sex-kernel-rules/src/ipc_v2/**'
       - 'crates/sex-pdx/src/program_code.rs'
       - 'crates/sex-kernel-rules/src/scheduler_queue.rs'
       - 'kernel/src/scheduler_queue_tests.rs'
@@ -43,6 +44,7 @@ name: Kernel models and nightly fuzzing
     paths:
       - 'kernel/src/capability_table.rs'
       - 'kernel/src/ipc_v2/**'
+      - 'crates/sex-kernel-rules/src/ipc_v2/**'
       - 'crates/sex-pdx/src/program_code.rs'
       - 'crates/sex-kernel-rules/src/scheduler_queue.rs'
       - 'crates/sex-kernel-rules/src/ipc_ring.rs'

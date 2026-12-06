@@ -120,7 +120,7 @@ pub mod capability { crate::capability_stub!(crate::capability_table); }
 pub mod capability_table;
 #[cfg(not(loom))]
 #[allow(dead_code)]
-#[path = "../../../kernel/src/ipc_v2"]
+#[path = "../../../crates/sex-kernel-rules/src/ipc_v2"]
 pub mod ipc_v2 {
     pub type TaskId = u64;
     pub mod endpoint;
