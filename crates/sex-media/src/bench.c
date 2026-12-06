@@ -39,6 +39,7 @@ struct sx_bench {
     uint64_t hash;      // FNV-1a of every decoded plane row, or of every packet
     uint64_t convert_cycles; // decode only: turning each picture into BGRA (as players
                         // do, bilinear) or each sound frame into 48 kHz stereo i16
+    uint64_t hash_cycles; // decode only: hashing pictures (bookkeeping, kept out of the rest)
     char codec[16];
 };
 
@@ -158,7 +159,7 @@ int sx_bench_decode(const uint8_t *data, size_t len, int show_w, int show_h, str
             while ((got = avcodec_receive_frame(cc, frame)) >= 0) {
                 spent += __rdtsc() - t0;
                 out->frames++;
-                if (video) { out->width = frame->width; out->height = frame->height; out->hash = hash_frame(out->hash, frame); }
+                if (video) { uint64_t h0 = __rdtsc(); out->width = frame->width; out->height = frame->height; out->hash = hash_frame(out->hash, frame); out->hash_cycles += __rdtsc() - h0; }
                 uint64_t c0 = __rdtsc();
                 if (video && shown) {
                     if (threads > 1) {

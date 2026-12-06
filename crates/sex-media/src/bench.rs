@@ -20,6 +20,8 @@ pub struct Run {
     /// Decode with a picture size: TSC cycles scaling pictures into BGRA (bilinear)
     /// and resampling sound to 48 kHz stereo i16, as the player bridge does.
     pub convert_cycles: u64,
+    /// Decode: TSC cycles spent hashing pictures (bench bookkeeping, not decoding).
+    pub hash_cycles: u64,
     pub codec: [u8; 16],
 }
 

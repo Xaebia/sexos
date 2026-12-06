@@ -122,8 +122,8 @@ pub extern "C" fn _start() -> ! {
         match bench::decode(&data, Some((1280, 720))) {
             Ok(r) => {
                 let ms = sex_pdx::get_ticks() - t0;
-                sex_pdx::serial_record!("[mediabench.decode] file={} codec={} simd={} frames={} w={} h={} bytes={} cycles={} convert_cycles={} ms={} hash={:016x} threads={}",
-                    name, r.codec(), mode, r.frames, r.width, r.height, r.bytes, r.cycles, r.convert_cycles, ms, r.hash, threads);
+                sex_pdx::serial_record!("[mediabench.decode] file={} codec={} simd={} frames={} w={} h={} bytes={} cycles={} convert_cycles={} ms={} hash={:016x} threads={} hash_cycles={}",
+                    name, r.codec(), mode, r.frames, r.width, r.height, r.bytes, r.cycles, r.convert_cycles, ms, r.hash, threads, r.hash_cycles);
                 let _ = writeln!(text, "{name}: {} frames of {} in {ms} ms", r.frames, r.codec());
                 decoded += 1;
             }
