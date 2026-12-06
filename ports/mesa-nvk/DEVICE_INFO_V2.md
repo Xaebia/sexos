@@ -4,7 +4,7 @@ This is a read-only, single-word PDX protocol for inspecting a GPU service's dev
 
 ## Transport and epoch
 
-Send opcode `0x4e564402` to the caller's granted GPU endpoint. The three 64-bit arguments are version `2`, selector and expected service epoch, in that order. Read selectors `0, 1, …, 12, 0`. The opening request uses expected epoch zero. Every subsequent request, including the closing selector zero, must carry the nonzero 48-bit opening epoch. The service must keep reported fields immutable for that epoch. Service restart or a change in the description requires a new epoch.
+Send opcode `0x4e564402` to the caller's granted GPU endpoint. The three 64-bit arguments are version `2`, selector and expected service epoch, in that order. Read selectors `0, 1, …, 16, 0`. The opening request uses expected epoch zero. Every subsequent request, including the closing selector zero, must carry the nonzero 48-bit opening epoch. The service must keep reported fields immutable for that epoch. Service restart or a change in the description requires a new epoch.
 
 Only a type-1 reply from PD53 on the owner's pending v2 route belongs to the reader. The raw word zero means unavailable, including unsupported selectors, malformed requests, unverified field values and stale epochs. A known answer is `((0xd200 | selector) << 48) | value` using 64-bit unsigned arithmetic. The upper tag and selector must match exactly. A tagged zero is a measured zero when the field permits it. Every tuple is atomic: if the service lacks one mandatory component, return raw zero for the entire selector. In particular, PCI config revision and BOOT0 revision are distinct.
 
@@ -29,6 +29,10 @@ Bit numbering starts at zero in the low 48-bit payload. Every omitted bit must b
 | 10 | Usable channel VA span in units of 4096 bytes. A nonempty span must fit at least one binding. |
 | 11 | GPU VA bind alignment in bytes. A power of two from 4096 through `2^31` inclusive. |
 | 12 | Service sync types. Bit 0 means timeline, bit 1 means binary. Unset bits explicitly deny support. |
+| 13 | First GPU address the program may use, in units of 4096 bytes (contract v3). |
+| 14 | End of that range (exclusive), in units of 4096 bytes. The range is nonempty and fits at least one binding. |
+| 15 | First capture/replay GPU address, in units of 4096 bytes. |
+| 16 | End of the capture/replay range (exclusive). It is nonempty and does not overlap the general range. |
 
 Selectors 7–10 require exact page multiples; a producer must refuse a larger or unaligned byte value instead of truncating it. The largest representable span is `(2^48−1) × 4096` bytes. An authenticated zero heap size differs from an unknown heap size. Different limits refer to different address spaces; the aperture and GART sizes cannot be inferred from total VRAM. A size of zero or an empty engine/sync set is representable without granting any capability.
 

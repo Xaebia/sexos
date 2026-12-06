@@ -17,7 +17,11 @@ enum sexos_nvk_info_field {
     SEXOS_NVK_INFO_ENGINES = 3, SEXOS_NVK_INFO_CLASSES_A = 4, SEXOS_NVK_INFO_CLASSES_B = 5,
     SEXOS_NVK_INFO_TOPOLOGY = 6, SEXOS_NVK_INFO_VRAM = 7, SEXOS_NVK_INFO_GART = 8,
     SEXOS_NVK_INFO_BAR = 9, SEXOS_NVK_INFO_VA = 10, SEXOS_NVK_INFO_BIND_ALIGNMENT = 11,
-    SEXOS_NVK_INFO_SYNC = 12, SEXOS_NVK_INFO_FIELD_COUNT = 13
+    SEXOS_NVK_INFO_SYNC = 12,
+    /* Contract v3: GPU address ranges the program may use, in 4 KiB pages. */
+    SEXOS_NVK_INFO_VA_START = 13, SEXOS_NVK_INFO_VA_END = 14,
+    SEXOS_NVK_INFO_REPLAY_START = 15, SEXOS_NVK_INFO_REPLAY_END = 16,
+    SEXOS_NVK_INFO_FIELD_COUNT = 17
 };
 enum sexos_nvk_info_pci_type {
     SEXOS_NVK_INFO_DISCRETE = 1, SEXOS_NVK_INFO_INTEGRATED = 2
@@ -32,6 +36,8 @@ struct sexos_nvk_device_info_v2 {
     uint8_t sm, gpc_count, sm_per_tpc, max_warps_per_sm;
     uint16_t tpc_count;
     uint64_t vram_bytes, gart_bytes, bar_bytes, va_bytes;
+    /* [start, end) in bytes: general use, and capture/replay addresses. */
+    uint64_t va_start, va_end, replay_start, replay_end;
     uint32_t bind_alignment;
 };
 struct sexos_nvk_info_request {

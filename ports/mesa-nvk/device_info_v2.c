@@ -48,12 +48,21 @@ static bool decode(const uint64_t *v, struct sexos_nvk_device_info_v2 *out)
         .gart_bytes = v[SEXOS_NVK_INFO_GART] * SEXOS_NVK_INFO_PAGE_BYTES,
         .bar_bytes = v[SEXOS_NVK_INFO_BAR] * SEXOS_NVK_INFO_PAGE_BYTES,
         .va_bytes = v[SEXOS_NVK_INFO_VA] * SEXOS_NVK_INFO_PAGE_BYTES,
+        .va_start = v[SEXOS_NVK_INFO_VA_START] * SEXOS_NVK_INFO_PAGE_BYTES,
+        .va_end = v[SEXOS_NVK_INFO_VA_END] * SEXOS_NVK_INFO_PAGE_BYTES,
+        .replay_start = v[SEXOS_NVK_INFO_REPLAY_START] * SEXOS_NVK_INFO_PAGE_BYTES,
+        .replay_end = v[SEXOS_NVK_INFO_REPLAY_END] * SEXOS_NVK_INFO_PAGE_BYTES,
         .bind_alignment = (uint32_t)align
     };
     if (!d.epoch || d.vendor != 0x10de || !d.device || !d.chipset ||
         (d.pci_type != SEXOS_NVK_INFO_DISCRETE && d.pci_type != SEXOS_NVK_INFO_INTEGRATED) ||
         !d.sm || !d.gpc_count || d.tpc_count < d.gpc_count || !d.sm_per_tpc || !d.max_warps_per_sm ||
         (d.va_bytes && d.va_bytes < align))
+        return false;
+    /* Both ranges are nonempty and apart; the general one holds a binding. */
+    if (d.va_start >= d.va_end || d.replay_start >= d.replay_end ||
+        d.va_end - d.va_start < align ||
+        (d.va_start < d.replay_end && d.replay_start < d.va_end))
         return false;
     /* BIND has no hardware class selector. All five other engine/class
      * pairs must agree, including an explicitly absent optional engine. */

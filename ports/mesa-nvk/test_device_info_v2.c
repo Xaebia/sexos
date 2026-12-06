@@ -11,7 +11,10 @@ static const uint64_t golden[] = {
     UINT64_C(0xd2063002001c0756), UINT64_C(0xd207000000200000),
     UINT64_C(0xd208000000010000), UINT64_C(0xd209000000008000),
     UINT64_C(0xd20a002000000000), UINT64_C(0xd20b000000010000),
-    UINT64_C(0xd20c000000000003), UINT64_C(0xd200000000000007)
+    UINT64_C(0xd20c000000000003),
+    UINT64_C(0xd20d000000120000), UINT64_C(0xd20e000004000000),
+    UINT64_C(0xd20f000004000000), UINT64_C(0xd210000008000000),
+    UINT64_C(0xd200000000000007)
 };
 #define COUNT (sizeof(golden) / sizeof(golden[0]))
 
@@ -64,19 +67,22 @@ int main(void)
     assert(d.vram_bytes == UINT64_C(8) << 30 && d.gart_bytes == UINT64_C(256) << 20);
     assert(d.bar_bytes == UINT64_C(128) << 20 && d.va_bytes == UINT64_C(1) << 49);
     assert(d.bind_alignment == 65536 && d.sync == 3);
+    assert(d.va_start == UINT64_C(0x120000000) && d.va_end == UINT64_C(1) << 38);
+    assert(d.replay_start == UINT64_C(1) << 38 && d.replay_end == UINT64_C(1) << 39);
     uint64_t boundaries[COUNT];
     memcpy(boundaries, golden, sizeof(boundaries));
     boundaries[3] = UINT64_C(0xd203000000000000);
     boundaries[4] = UINT64_C(0xd204000000000000);
     boundaries[5] = UINT64_C(0xd205000000000000);
     boundaries[7] = UINT64_C(0xd207000000000000);
+    boundaries[8] = UINT64_C(0xd208000000000000); /* tagged zero: measured, not unknown */
     boundaries[9] = UINT64_C(0xd209000000000000);
     boundaries[10] = UINT64_C(0xd20affffffffffff);
     boundaries[11] = UINT64_C(0xd20b000080000000);
     boundaries[12] = UINT64_C(0xd20c000000000000);
     r = (struct sexos_nvk_info_reader){0};
     assert(feed(&r, boundaries) == SEXOS_NVK_INFO_COMPLETE);
-    assert(sexos_nvk_info_snapshot(&r, &d) && !d.sync && !d.engines && !d.bar_bytes);
+    assert(sexos_nvk_info_snapshot(&r, &d) && !d.sync && !d.engines && !d.bar_bytes && !d.gart_bytes);
     assert(d.va_bytes == UINT64_C(0x0ffffffffffff000) && d.bind_alignment == UINT32_C(0x80000000));
     for (unsigned i = 0; i < COUNT; ++i)
         reject(i, 0, SEXOS_NVK_INFO_UNAVAILABLE);
@@ -91,7 +97,12 @@ int main(void)
     reject(11, golden[11] | 1, SEXOS_NVK_INFO_INVALID);
     reject(11, golden[11] | (UINT64_C(1) << 32), SEXOS_NVK_INFO_INVALID);
     reject(12, golden[12] | 4, SEXOS_NVK_INFO_INVALID);
-    reject(13, golden[13] + 1, SEXOS_NVK_INFO_INVALID);
+    reject(13, golden[14], SEXOS_NVK_INFO_INVALID); /* tag of another selector */
+    reject(13, UINT64_C(0xd20d000004000000), SEXOS_NVK_INFO_INVALID); /* empty range */
+    reject(14, UINT64_C(0xd20e000004000001), SEXOS_NVK_INFO_INVALID); /* overlaps replay */
+    reject(16, UINT64_C(0xd210000004000000), SEXOS_NVK_INFO_INVALID); /* empty replay */
+    reject(14, UINT64_C(0xd20e000000120001), SEXOS_NVK_INFO_INVALID); /* below one binding */
+    reject(17, golden[17] + 1, SEXOS_NVK_INFO_INVALID);
     reject(1, UINT64_C(0xd301017424dd10de), SEXOS_NVK_INFO_INVALID);
     reject(1, UINT64_C(0xd20d000000000001), SEXOS_NVK_INFO_INVALID);
 
@@ -101,7 +112,9 @@ int main(void)
     assert(!sexos_nvk_info_request_valid(&q));
     q.expected_epoch = 1;
     assert(sexos_nvk_info_request_valid(&q));
-    q.selector = 13;
+    q.selector = 16;
+    assert(sexos_nvk_info_request_valid(&q));
+    q.selector = 17;
     assert(!sexos_nvk_info_request_valid(&q));
     q.selector = 0; q.expected_epoch = UINT64_C(1) << 48;
     assert(!sexos_nvk_info_request_valid(&q));
