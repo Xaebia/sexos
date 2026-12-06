@@ -7953,6 +7953,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-hda-realtek"
+version = "0.1.0"
+
+[[package]]
 name = "sex-hid-touch"
 version = "0.1.0"
 
@@ -8567,6 +8571,7 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "sex-acp",
+ "sex-hda-realtek",
  "sex-pdx",
  "sex-rt721",
  "sex-sof",
