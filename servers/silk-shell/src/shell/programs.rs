@@ -53,9 +53,6 @@ pub(crate) unsafe fn open_program_in_active_scene()->bool{
     false
 }
 /// Why no row is free, row by row, for the log a refusal leaves.
-<<<<<<< ours
-fn program_rows_record(){
-=======
 /// What to tell someone when no row is free now: "every window is in use" only when
 /// every program row really runs a program (or is kept for a helper). A row still
 /// starting, being cleaned or not yet known at boot is a wait, so say so instead.
@@ -69,7 +66,6 @@ pub(crate) fn program_no_row()->u32{
     if full{sex_pdx::program_store::NO_FREE_ROW}else{sex_pdx::program_store::IMAGE_BUSY}
 }
 pub(crate) fn program_rows_record(){
->>>>>>> theirs
     use sex_pdx::app_lifecycle as a;
     let mut states=[0u8;app_catalog::COUNT];let mut n=0;
     for row in app_catalog::INCARNATIONS.iter().filter(|r|r.app==app_catalog::App::Program&&r.ordinal!=0){
@@ -404,15 +400,11 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
         return true;
     }
     let len=match result{Ok(len)=>len,Err(error)=>{sex_pdx::serial_record!("[shell.program.denied] reason=store error={}",error);program_refused(error);return true}};
-<<<<<<< ours
     if store::reply_network(msg.arg0) {
         PROGRAM_NETWORK = true;
         sex_pdx::serial_record!("[shell.program.network] source=files");
     }
-    let Some((row,slot,state))=program_free_row()else{sex_pdx::serial_record!("[shell.program.denied] reason=no_free_row");program_refused(store::NO_FREE_ROW);return true};
-=======
-    let Some((row,slot,state))=program_free_row()else{program_rows_record();program_refused(program_no_row());return true};
->>>>>>> theirs
+    let Some((row,slot,state))=program_free_row()else{sex_pdx::serial_record!("[shell.program.denied] reason=no_free_row");program_rows_record();program_refused(program_no_row());return true};
     launcher_focus_discard();
     let loaded=a::load_program(slot,len);
     if let Err(status)=loaded{sex_pdx::serial_record!("[shell.program.denied] reason=rejected status={}",status);program_refused(store::NOT_A_PROGRAM);return true}

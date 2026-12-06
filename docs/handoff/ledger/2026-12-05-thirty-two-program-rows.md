@@ -29,8 +29,6 @@ with the kernel's program manager work).
   (about 66 GiB with 33 rows). At 4x RAM, a 32 GiB machine gave every arena 128 GiB
   and 33 rows ran the shared range out (`BOOT_ARENA_NO_VA`, ram-sizes gate at 32G).
   Smaller machines keep 4x RAM. +6 kernel lines.
-<<<<<<< ours
-=======
 
 ## Server edition budget
 
@@ -49,4 +47,3 @@ recovering. `programs.rs::program_no_row` now answers NO_FREE_ROW only when ever
 program row runs a program (or is kept for a helper); otherwise IMAGE_BUSY ("Another
 program is still preparing"). Spindle retries both. Every refusal also logs the row
 states (`[shell.program.denied] reason=no_free_row rows=...`), which the gates match.
->>>>>>> theirs
