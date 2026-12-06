@@ -279,6 +279,56 @@ impl Queues {
     }
 }
 
+/// The service's own host-class (C56F) methods around program batches,
+/// encoded exactly as Nouveau's gv100_fence.c emits and syncs (Linux 6.13),
+/// with method numbers from open-gpu-doc clc56f.h. Payloads are 32-bit like
+/// Nouveau's; [`extend`] recovers the 64-bit point.
+pub mod push {
+    const SEM_ADDR_LO: u32 = 0x5c;
+    const SEM_EXECUTE: u32 = 0x6c;
+    const MEM_OP_A: u32 = 0x28;
+    const NON_STALL_INTERRUPT: u32 = 0x20;
+    /// OPERATION_RELEASE | RELEASE_WFI_EN | PAYLOAD_SIZE_32BIT | TIMESTAMP_DIS.
+    const EXECUTE_RELEASE: u32 = 1 | 1 << 20;
+    /// OPERATION_ACQ_CIRC_GEQ | ACQUIRE_SWITCH_TSG_EN | PAYLOAD_SIZE_32BIT.
+    const EXECUTE_ACQUIRE: u32 = 3 | 1 << 12;
+    /// MEM_OP_D OPERATION_MEMBAR (31:27); MEM_OP_C SYS_MEMBAR is 0.
+    const MEMBAR: u32 = 5 << 27;
+
+    /// DMA_SEC_OP_INC_METHOD header on subchannel 0.
+    pub const fn inc(method: u32, count: u32) -> u32 {
+        1 << 29 | count << 16 | method >> 2
+    }
+
+    /// Words appended after a batch: release `point` at `va`, then a system
+    /// membar and a non-stall interrupt. None if `va` is unusable.
+    pub fn release(va: u64, point: u64) -> Option<[u32; 13]> {
+        if va % 4 != 0 || va >> 40 != 0 { return None; }
+        Some([
+            inc(SEM_ADDR_LO, 3), va as u32, (va >> 32) as u32, point as u32,
+            inc(SEM_EXECUTE, 1), EXECUTE_RELEASE,
+            inc(MEM_OP_A, 4), 0, 0, 0, MEMBAR,
+            inc(NON_STALL_INTERRUPT, 1), 0,
+        ])
+    }
+
+    /// Words placed before a batch that waits for `point` at `va`.
+    pub fn acquire(va: u64, point: u64) -> Option<[u32; 6]> {
+        if va % 4 != 0 || va >> 40 != 0 { return None; }
+        Some([
+            inc(SEM_ADDR_LO, 3), va as u32, (va >> 32) as u32, point as u32,
+            inc(SEM_EXECUTE, 1), EXECUTE_ACQUIRE,
+        ])
+    }
+
+    /// The 64-bit point a 32-bit release word stands for, given the newest
+    /// point sealed for that context (at most 2^31 - 1 points outstanding).
+    pub fn extend(sealed: u64, word: u32) -> u64 {
+        let behind = (sealed as u32).wrapping_sub(word);
+        if behind >= 1 << 31 { sealed } else { sealed - u64::from(behind).min(sealed) }
+    }
+}
+
 /// Page-granular helper for callers that validate before building records.
 pub fn page_aligned(va: u64, bytes: u64) -> bool {
     bytes != 0 && va % PAGE == 0 && bytes % PAGE == 0
@@ -437,6 +487,21 @@ mod tests {
         r.push(a, Op::Seal { point: 1 });
         let mut g = FakeGpu { fail_exec: true, ..FakeGpu::default() };
         assert_eq!(q.drain(a, &r, &mut g), Drain::Lost(LOST_FAULT));
+    }
+
+    #[test]
+    fn service_methods_match_nouveau_fence_words() {
+        let va = 0x0100_0040;
+        let r = push::release(va, 0x1_0000_0005).unwrap();
+        assert_eq!(r, [0x2003_0017, 0x0100_0040, 0, 5, 0x2001_001b, 0x0010_0001,
+                       0x2004_000a, 0, 0, 0, 0x2800_0000, 0x2001_0008, 0]);
+        assert_eq!(push::acquire(va, 9).unwrap(), [0x2003_0017, 0x0100_0040, 0, 9, 0x2001_001b, 0x1003]);
+        assert_eq!(push::release(va + 2, 1), None);
+        assert_eq!(push::acquire(1 << 40, 1), None);
+        assert_eq!(push::extend(0x1_0000_0005, 5), 0x1_0000_0005);
+        assert_eq!(push::extend(0x1_0000_0002, 0xffff_fffe), 0xffff_fffe);
+        assert_eq!(push::extend(7, 0), 0);
+        assert_eq!(push::extend(7, 9), 7);
     }
 
     #[test]
