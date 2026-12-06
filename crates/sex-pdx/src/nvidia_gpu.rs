@@ -537,3 +537,9 @@ pub mod resource_v2;
 
 #[path = "nvk_submit_v2.rs"]
 pub mod submit_v2;
+
+#[path = "nvk_ring.rs"]
+pub mod ring_v3;
+
+#[path = "nvk_v3.rs"]
+pub mod v3;
