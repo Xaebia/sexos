@@ -37,6 +37,39 @@ static enum sexos_nvk_info_status feed(struct sexos_nvk_info_reader *r, const ui
     return r->status;
 }
 
+/* The words an Alienware x17 R1 (RTX 3070 Laptop, GSP 535.113.01) answered on
+ * 2026-12-06 (test image v366), with the epoch set to 7 for this test. */
+static const uint64_t x17[] = {
+    UINT64_C(0xd200000000000007), UINT64_C(0xd201017424dd10de),
+    UINT64_C(0xd20201a100010000), UINT64_C(0xd20300000000001f),
+    UINT64_C(0xd204c797902dc7b5), UINT64_C(0xd2050000c7c0a140),
+    UINT64_C(0xd206300200140656), UINT64_C(0xd207000000200000),
+    UINT64_C(0xd208000000000000), UINT64_C(0xd209000000000000),
+    UINT64_C(0xd20a000003ee0000), UINT64_C(0xd20b000000001000),
+    UINT64_C(0xd20c000000000001),
+    UINT64_C(0xd20d000000120000), UINT64_C(0xd20e000004000000),
+    UINT64_C(0xd20f000004000000), UINT64_C(0xd210000008000000),
+    UINT64_C(0xd200000000000007)
+};
+
+static void x17_facts(void)
+{
+    struct sexos_nvk_info_reader r = {0};
+    assert(feed(&r, x17) == SEXOS_NVK_INFO_COMPLETE);
+    struct sexos_nvk_device_info_v2 d;
+    assert(sexos_nvk_info_snapshot(&r, &d));
+    assert(d.device == 0x24dd && d.chipset == 0x174 && d.bus == 1 && !d.slot && !d.function);
+    assert(d.revision == 0xa1 && d.pci_type == SEXOS_NVK_INFO_DISCRETE && d.engines == 0x1f);
+    assert(d.cls_copy == 0xc7b5 && d.cls_2d == 0x902d && d.cls_3d == 0xc797);
+    assert(d.cls_m2mf == 0xa140 && d.cls_compute == 0xc7c0);
+    assert(d.sm == 86 && d.gpc_count == 6 && d.tpc_count == 20);
+    assert(d.sm_per_tpc == 2 && d.max_warps_per_sm == 48);
+    assert(d.vram_bytes == UINT64_C(8) << 30 && !d.gart_bytes && !d.bar_bytes);
+    assert(d.va_bytes == d.va_end - d.va_start && d.bind_alignment == 4096);
+    assert(d.sync == SEXOS_NVK_INFO_SYNC_TIMELINE);
+    assert(d.va_start == UINT64_C(0x120000000) && d.replay_end == UINT64_C(1) << 39);
+}
+
 static void reject(unsigned field, uint64_t word, enum sexos_nvk_info_status expected)
 {
     uint64_t words[COUNT];
@@ -105,6 +138,8 @@ int main(void)
     reject(17, golden[17] + 1, SEXOS_NVK_INFO_INVALID);
     reject(1, UINT64_C(0xd301017424dd10de), SEXOS_NVK_INFO_INVALID);
     reject(1, UINT64_C(0xd20d000000000001), SEXOS_NVK_INFO_INVALID);
+
+    x17_facts();
 
     struct sexos_nvk_info_request q = {SEXOS_NVK_INFO_OPCODE, 2, 0, 0};
     assert(sexos_nvk_info_request_valid(&q));
