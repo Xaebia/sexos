@@ -1,0 +1,30 @@
+# PR 1184 (x17 port of 1182): x17 scoreboard numbers (Spindle `score`, Display boot stamp, fetch timing).
+name = "pr-1184"
+about = "score prints boot, memory, idle and launch numbers on the x17"
+proof = "P3"
+
+[[step]]
+send = "score boot"
+wait = 6
+expect = ['score boot firmware_ms=\d+ kernel_to_desktop_ms=\d+ desktop_ms=\d+']
+
+[[step]]
+send = "score mem"
+wait = 6
+expect = ['score mem free_mib=\d+']
+
+[[step]]
+send = "score idle"
+wait = 8
+expect = ['score idle pct_x10=\d+ cores=\d+']
+
+[[step]]
+send = "score launch jot [jot.ready]"
+wait = 20
+expect = ['score launch name=jot us=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "score power"
+wait = 6
+expect = ['score power ']
