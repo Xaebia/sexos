@@ -124,6 +124,7 @@ members = [
     "servers/saddle",
     "crates/sex-laptop",
     "crates/sex-hid-touch",
+    "crates/sex-hda-realtek",
     "crates/sex-i2c-dw",
     "crates/sex-pcipm",
     "crates/sex-idle",
