@@ -644,30 +644,14 @@ fn run_trace_inner(
                     unsets0.push("__CARGO_TESTS_ONLY_SRC_ROOT");
                 }
 
-                let rc = os::run_tool_streaming("cargo", &cargo_args, root, &envs0, &unsets0)
-                    .map_err(|e| format!("[FAIL] cargo build {manifest}: {e}"))?;
-                if rc != 0 {
-                    return Err(format!("[FAIL] cargo build {manifest} exited {rc}"));
-                }
-
-                // Key-bytes check + deterministic layout seed retry (`seed = 1..=64`)
-                let src_path = root.join(src);
-                let mut seed = 0u32;
-                loop {
-                    let hits = scan_file(&src_path, false)?;
-                    if hits.is_empty() {
-                        break;
-                    }
-                    for h in &hits {
-                        println!("{src}: {} {:#x}", h.region, h.address_or_offset);
-                    }
-                    seed += 1;
-                    if seed > 64 {
-                        return Err(format!(
-                            "[FAIL] {src} holds a refused instruction at every layout tried"
-                        ));
-                    }
-                    println!("[layout] {src}: linking again with SEX_LAYOUT_SEED={seed}");
+                // One cargo build at a layout (None = the default layout). Programs read
+                // SEX_LAYOUT_SEED in build.rs; services get the same shuffle as link args.
+                let build_at = |seed: Option<u32>| -> Result<(), String> {
+                    let Some(seed) = seed else {
+                        let rc = os::run_tool_streaming("cargo", &cargo_args, root, &envs0, &unsets0)
+                            .map_err(|e| format!("[FAIL] cargo build {manifest}: {e}"))?;
+                        return if rc == 0 { Ok(()) } else { Err(format!("[FAIL] cargo build {manifest} exited {rc}")) };
+                    };
                     let shuffle = if stage_target != "x86_64-sex-app.json"
                         && stage_target != "x86_64-sex-std.json"
                     {
@@ -697,6 +681,49 @@ fn run_trace_inner(
                             "[FAIL] cargo build {manifest} (seed={seed}) exited {rc_retry}"
                         ));
                     }
+                    Ok(())
+                };
+
+                // Key-bytes check + layout seed retry, as scripts/sexos_build_trace.sh: the
+                // last clean seed (`<binary>.layout-seed`) is sticky and tried first; only
+                // when it holds a refused byte does the search start from the default layout.
+                let src_path = root.join(src);
+                let seed_file = root.join(format!("{src}.layout-seed"));
+                let saved = std::fs::read_to_string(&seed_file)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                    .filter(|s| *s > 0);
+                let mut done = false;
+                if let Some(saved) = saved {
+                    build_at(Some(saved))?;
+                    if scan_file(&src_path, false)?.is_empty() {
+                        println!("[layout] {src}: clean at saved SEX_LAYOUT_SEED={saved}");
+                        done = true;
+                    } else {
+                        println!("[layout] {src}: saved SEX_LAYOUT_SEED={saved} no longer clean, searching again");
+                    }
+                }
+                if !done {
+                    build_at(None)?;
+                    let mut seed = 0u32;
+                    loop {
+                        let hits = scan_file(&src_path, false)?;
+                        if hits.is_empty() {
+                            break;
+                        }
+                        for h in &hits {
+                            println!("{src}: {} {:#x}", h.region, h.address_or_offset);
+                        }
+                        seed += 1;
+                        if seed > 512 {
+                            return Err(format!(
+                                "[FAIL] {src} holds a refused instruction at every layout tried"
+                            ));
+                        }
+                        println!("[layout] {src}: linking again with SEX_LAYOUT_SEED={seed}");
+                        build_at(Some(seed))?;
+                    }
+                    let _ = std::fs::write(&seed_file, format!("{seed}\n"));
                 }
 
                 copy_artifact(root, src, dst)?;

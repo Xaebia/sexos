@@ -14,6 +14,7 @@ Studio ~200 s instead of ~600-870 s per image build.
 Trade-off: the seed now depends on the cache lineage, not only the source. A build from
 an empty cache can pick a lower seed than CI; within one lineage (CI master, the Mac's
 target dir) the seed stays put, so version-to-version ELF diffs stay meaningful.
-tools/sexbuild unchanged (searches from 0; nightly parity compares outputs, so a cached
-seed > 0 may differ there; watch the nightly "Rust image builder parity" job).
+tools/sexbuild/src/driver.rs does the same (reads and writes the same `.layout-seed`
+files, retry limit 512 like the shell builder) so the nightly parity job builds the same
+layouts.
 The runtime gate's [gate.build.why] now prints only the Compiling/Finished lines.
