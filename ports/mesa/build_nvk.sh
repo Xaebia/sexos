@@ -8,7 +8,7 @@ out=$(cd "$1" && pwd)
 # Same libclang arguments as the pilot: Meson hands bindgen the Rust target file.
 BINDGEN_EXTRA_CLANG_ARGS=$(cat "$out/bindgen-args")
 export BINDGEN_EXTRA_CLANG_ARGS
-ninja -C "$out/mesa-build" -k 0 -j "${JOBS:-4}" src/nouveau/vulkan/libnvk.a src/vulkan/wsi/libvulkan_wsi.a \
+ninja -C "$out/mesa-build" -k 0 -j "${JOBS:-4}" src/nouveau/vulkan/libnvk.a src/nouveau/vulkan/libvulkan_sexos.a \
     > "$out/nvk-full.log" 2>&1
 status=$?
 if [[ $status -ne 0 ]]; then
@@ -17,7 +17,7 @@ if [[ $status -ne 0 ]]; then
     grep -E "(fatal )?error[:\[]" "$out/nvk-full.log" | sed "s|$out/||g" | sort | uniq -c | sort -rn | head -150
     exit $status
 fi
-ls -l "$out/mesa-build/src/nouveau/vulkan/libnvk.a" "$out/mesa-build/src/vulkan/wsi/libvulkan_wsi.a"
+ls -l "$out/mesa-build/src/nouveau/vulkan/libnvk.a" "$out/mesa-build/src/nouveau/vulkan/libvulkan_sexos.a"
 echo "NVK for SexOS built: $(ar t "$out/mesa-build/src/nouveau/vulkan/libnvk.a" | wc -l) objects in libnvk.a"
 
 # Link it into a SexOS program. Until the program runtime has everything Mesa

@@ -13,7 +13,7 @@ index 5fd2839..83cc8a5 100644
  if with_nouveau_vk
    subdir('compiler')
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
-index f7a4b50..f0fe9af 100644
+index f7a4b50..45f576d 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
 @@ -65,16 +65,30 @@ nvk_files = files(
@@ -72,19 +72,40 @@ index f7a4b50..f0fe9af 100644
  if with_platform_android
    nvk_deps += [dep_android, idep_u_gralloc]
    nvk_flags += '-DVK_USE_PLATFORM_ANDROID_KHR'
-@@ -144,6 +161,24 @@ libnvk = static_library(
+@@ -144,6 +161,45 @@ libnvk = static_library(
    gnu_symbol_visibility : 'hidden',
  )
  
 +if host_machine.system() == 'sexos'
 +  # SexOS programs are static: the driver is the archive, linked into the
 +  # program by the Vulkan loader shim. No shared object, no ICD manifest.
++  # The public Vulkan API for static programs: libnvk.a + libvulkan_sexos.a
++  # is what a SexOS program links instead of a loader and an ICD.
++  sexos_vulkan_api = custom_target(
++    'sexos_vulkan_api',
++    input : [files('../../vulkan/util/sexos_vulkan_api_gen.py'), vk_api_xml],
++    output : 'sexos_vulkan_api.c',
++    command : [
++      prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--out-c', '@OUTPUT@',
++      '--beta', with_vulkan_beta.to_string(),
++    ],
++    depend_files : vk_entrypoints_gen_depend_files,
++  )
++  libvulkan_sexos = static_library(
++    'vulkan_sexos',
++    [sexos_vulkan_api],
++    include_directories : [inc_include, inc_src],
++    dependencies : [idep_vulkan_runtime_headers, idep_vulkan_util_headers, idep_mesautil],
++    gnu_symbol_visibility : 'hidden',
++  )
++
 +  # Not built by default: proves the archive links into a SexOS program.
 +  executable(
 +    'nvk_sexos_link_check',
 +    ['nvkmd/sexos/sexos_nvk_link_check.c'],
 +    include_directories : [inc_include],
 +    link_whole : [libnvk],
++    link_with : [libvulkan_sexos],
 +    dependencies : [idep_vulkan_util_headers],
 +    link_args : ['-Wl,--build-id=sha1', '-Wl,--error-limit=0',
 +                 '-Wl,-T,' + meson.current_source_dir() / 'sexos-build-id.ld'],
