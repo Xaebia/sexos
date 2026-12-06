@@ -56,6 +56,8 @@ fi
 # Micro numbers, measured exactly as Spindle's sweep does.
 sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || say "[note] not root: the disk read may be warm"
 args=(--save "$SAVE_DIR"); [[ -n "${BENCH_FILE:-}" ]] && args+=(--read "$BENCH_FILE")
+# A raw device (BENCH_FILE=/dev/nvme0n1, opened read-only): read as many bytes as model2.gguf.
+[[ -b "${BENCH_FILE:-}" ]] && args+=(--read-bytes "${BENCH_BYTES:-2019377376}") && say "[note] cold read from the raw device ${BENCH_FILE}, read-only"
 "$micro" "${args[@]}" | tee -a "$OUT"
 
 # Wi-Fi: the same file the SexOS run downloads, written to disk the same way.
