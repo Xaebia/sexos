@@ -161,6 +161,8 @@ def main():
   m=g['wait'](rf'\[term\.job\.exit\] name={name} code=(-?\d+)\n',s,timeout);assert m[1]==str(code),m[0];time.sleep(1)
  try:
   g['wait'](r'\[app.private.retired\] target=41 ',0,120);time.sleep(2)
+  # Workspaces start in dwindle; the terminal lines below were set at master-stack's width (Super+T).
+  g['chord']('meta_l','t',r'\[shell\.wm\.action\] action=ToggleDwindle done=1 .*layout=master')
   target,task,_=start('spindle')
   # An ordinary std program, its console in Term.
   s=len(t());term_line('stdhello alpha beta')
