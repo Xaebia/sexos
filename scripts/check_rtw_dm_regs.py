@@ -2,16 +2,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 """Compare crates/sex-wifi-rtw/src/dm_regs.rs, rfk_regs.rs, hostif_regs.rs,
 channel_regs.rs, txpwr_regs.rs, tssi_dpk_regs.rs, scan_regs.rs, tx_regs.rs, join_regs.rs,
-ra_regs.rs, track_regs.rs and ps_regs.rs with the Linux rtw89 headers.
+ra_regs.rs, track_regs.rs, ps_regs.rs and coex_regs.rs with the Linux rtw89 headers.
 
 Every `pub const NAME: T = value;` in those files carries the exact Linux
 name. This script finds `#define NAME ...` (or the enum member `NAME = ...`)
-in reg.h, mac.h, phy.h, core.h, fw.h, txrx.h, pci.h and cam.h of one pinned
+in reg.h, mac.h, phy.h, core.h, fw.h, txrx.h, pci.h, cam.h, coex.h and coex.c
+of one pinned
 Linux commit, evaluates it
 (numbers, BIT, GENMASK, references to other defines) and compares.
 
 Usage:
-  scripts/check_rtw_dm_regs.py [--src DIR]   # DIR holds the eight headers
+  scripts/check_rtw_dm_regs.py [--src DIR]   # DIR holds the ten sources
 Without --src the headers are downloaded. Exit status 1: a constant differs
 or is not in the headers. Exit status 3: the headers could not be downloaded.
 """
@@ -24,12 +25,12 @@ import urllib.request
 LINUX_COMMIT = "007722b8211f7b34fdf21b1e6a9c32497633ea29"
 BASE = ("https://raw.githubusercontent.com/torvalds/linux/" + LINUX_COMMIT
         + "/drivers/net/wireless/realtek/rtw89/")
-HEADERS = ["reg.h", "mac.h", "phy.h", "core.h", "fw.h", "txrx.h", "pci.h", "cam.h"]
+HEADERS = ["reg.h", "mac.h", "phy.h", "core.h", "fw.h", "txrx.h", "pci.h", "cam.h", "coex.h", "coex.c"]
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUST = [os.path.join(ROOT, "crates", "sex-wifi-rtw", "src", name)
         for name in ("dm_regs.rs", "rfk_regs.rs", "hostif_regs.rs", "channel_regs.rs", "txpwr_regs.rs",
                      "tssi_dpk_regs.rs", "scan_regs.rs", "tx_regs.rs", "join_regs.rs", "ra_regs.rs",
-                     "track_regs.rs", "ps_regs.rs")]
+                     "track_regs.rs", "ps_regs.rs", "coex_regs.rs")]
 
 CONST = re.compile(r"^pub const (\w+): (\w+) = (.+);$")
 DEFINE = re.compile(r"^\s*#define\s+(\w+)\s+(.+?)\s*$")
