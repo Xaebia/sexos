@@ -5,9 +5,9 @@ name: Mesa NVK
 on:
   push:
     branches: [ 'claude/project-thread-dpzlwv' ]
-    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', '.github/workflows/mesa-nvk.yml' ]
+    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', '.github/workflows/mesa-nvk.yml' ]
   pull_request:
-    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', '.github/workflows/mesa-nvk.yml' ]
+    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', '.github/workflows/mesa-nvk.yml' ]
   workflow_dispatch:
 permissions:
   contents: read
@@ -112,6 +112,8 @@ jobs:
         cd "$RUNNER_TEMP/nvk-pilot"
         mkdir gen && (cd mesa-build && find . -name '*.h' -not -path './meson-private/*' | cpio -pdm ../gen 2>/dev/null)
         cp sexos.ini *.log gen/
+        # Linked programs ride along too (artifact storage is not reachable from port containers).
+        mkdir gen/bin && cp mesa-build/src/nouveau/vulkan/nvk_sexos_*_check gen/bin/ 2>/dev/null || true
         cd gen
         git init -q -b "vendor/mesa-${MESA_VERSION}-gen"
         git config user.name "github-actions[bot]"
