@@ -561,6 +561,18 @@ impl<B: Bus> Rt721<B> {
         self.set_headset_boost([1, 1]).map(|_| ())
     }
 
+    /// A UCM capture device's EnableSequence (`enable`) or DisableSequence
+    /// (`ucm2/sof-soundwire/rt721.conf`): "Mic" sets `FU1E Capture Switch`,
+    /// "Headset" sets `FU0F Capture Switch`, on every channel. UCM runs the old
+    /// device's DisableSequence, then the new one's EnableSequence, when the
+    /// capture route moves.
+    pub fn ucm_capture(&mut self, device: Capture, enable: bool) -> Result<(), Error> {
+        match device {
+            Capture::Mic => self.set_mics_switch([enable; 4]),
+            Capture::Headset => self.set_headset_mic_switch([enable; 2]),
+        }
+    }
+
     /// The top step of a playback volume (`FU05`/`FU06 Playback Volume`): 0 dB.
     /// Each step is 0.75 dB; the bottom is -65.25 dB (S) or -92.25 dB (U).
     pub fn playback_max(&self) -> u32 { if self.is_s() { 0x57 } else { 0x7b } }
@@ -915,6 +927,27 @@ impl<B: Bus> Rt721<B> {
             self.disable_irq = false;
         }
         Ok(())
+    }
+}
+
+/// UCM's capture devices on the RT721 (`ucm2/sof-soundwire/rt721.conf`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capture {
+    /// "Mic": the built-in microphones (AIF3, codec port 6), always present.
+    Mic,
+    /// "Headset": the headset jack's microphone (AIF1 capture, codec port 2),
+    /// present while the jack reports a microphone (`JackControl "Headset Mic Jack"`).
+    Headset,
+}
+
+impl Capture {
+    /// UCM's `CapturePriority`: a plugged-in headset mic wins over the built-in ones.
+    pub const fn priority(self) -> u32 { match self { Capture::Mic => 100, Capture::Headset => 200 } }
+    pub const fn path(self) -> Path { match self { Capture::Mic => Path::Mics, Capture::Headset => Path::HeadsetMic } }
+    /// The device UCM picks for jack state `jack` (`JACK_*` bits) when nobody chose:
+    /// the highest priority one that is available.
+    pub const fn preferred(jack: u32) -> Capture {
+        if jack & JACK_MICROPHONE != 0 && Capture::Headset.priority() > Capture::Mic.priority() { Capture::Headset } else { Capture::Mic }
     }
 }
 

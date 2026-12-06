@@ -27,6 +27,12 @@
 //!   to `Rt721::interrupt`, and `Rt721::jack_detect` runs when its delay has passed.
 //!   Headphones in moves playback from the speakers to them (UCM: Headphones has the
 //!   higher priority and its jack control), out moves it back.
+//! - Capture: the built-in microphones (UCM "Mic", the codec's AIF3 on port 6,
+//!   manager port 5) or the headset's microphone (UCM "Headset", AIF1 capture on
+//!   port 2, manager port 3), one at a time through one ring. The jack's detected
+//!   mode tells a headset (it has a microphone) from headphones; UCM's capture
+//!   priority makes a plugged-in headset mic the default, and moving between them
+//!   runs UCM's Disable/EnableSequence (the FU 1E / FU 0F capture switches).
 //!
 //! Bell polls: no interrupt is unmasked here (Linux takes the ACP's INTx line).
 use sex_acp::sdw::{self, DeviceId, Link, Manager, Peripheral, PeripheralSetup, Reply, Status};
@@ -43,6 +49,7 @@ pub const RING_BYTES: usize = PERIOD_BYTES * PERIODS;
 /// Where each ring sits in the DMA pool.
 pub const SPEAKERS_AT: usize = 0;
 pub const HEADPHONES_AT: usize = RING_BYTES;
+/// The capture ring: the built-in mics or the headset mic, whichever records.
 pub const MICS_AT: usize = 2 * RING_BYTES;
 pub const POOL_BYTES: usize = 3 * RING_BYTES;
 /// The format every path runs: what Bell mixes, and what the ACP's SoundWire DMA and
@@ -60,6 +67,7 @@ pub const RT721_PART: u16 = 0x0721;
 /// Manager data ports (= DMA stream ids) on ACP 7.0, `get_acp70_cpu_pin_id`.
 pub const PIN_JACK_OUT: usize = 0;
 pub const PIN_AMP_OUT: usize = 1;
+pub const PIN_JACK_IN: usize = 3;
 pub const PIN_DMIC: usize = 5;
 
 /// Ping attempts while waiting for the codec to attach, `ATTACH_WAIT_US` apart (our
@@ -158,6 +166,10 @@ pub struct Card<M: Mmio + Clone, D: Dma> {
     /// When (ms) to run the codec's jack check, and its button check.
     jack_due: Option<u64>,
     button_due: Option<u64>,
+    /// The capture device Bell asked for (the person's or a program's pick, else
+    /// UCM's priority), and the UCM capture device whose EnableSequence ran last.
+    want_headset_mic: bool,
+    ucm_capture: Option<rt::Capture>,
 }
 
 impl<M: Mmio + Clone, D: Dma> Card<M, D> {
@@ -200,7 +212,7 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
         let mut codec = rt::Rt721::new(bus, true);
         codec.attach()?;
         let mut card = Card { acp, mgr, link, streams, codec, device: p.number, id: p.id, dma, out: None, mic: None,
-            jack: 0, auto: true, jack_due: None, button_due: None };
+            jack: 0, auto: true, jack_due: None, button_due: None, want_headset_mic: true, ucm_capture: None };
         card.play(rt::Path::Speakers)?;
         Ok(card)
     }
@@ -218,7 +230,7 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
             rt::Path::Speakers => (PIN_AMP_OUT, SPEAKERS_AT),
             rt::Path::Headphones => (PIN_JACK_OUT, HEADPHONES_AT),
             rt::Path::Mics => (PIN_DMIC, MICS_AT),
-            rt::Path::HeadsetMic => return Err(Fail::Codec(rt::Error::Unsupported)),
+            rt::Path::HeadsetMic => (PIN_JACK_IN, MICS_AT),
         };
         // hw_params: the codec DAI (its sample rate), then the ACP's DMA ring, silent.
         self.codec.set_rate(path, RATE, CHANNELS)?;
@@ -350,22 +362,66 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
         if state == self.jack { return Ok(None); }
         self.jack = state;
         if self.auto { self.follow()?; }
+        // The "Headset Mic" pin went with the plug: capture moves to the built-in mics
+        // (and back to the headset when one with a microphone comes).
+        self.mic_follow()?;
         Ok(self.playing().map(|playing| Event::Jack { state, playing }))
     }
 
-    // ── Built-in microphones (the RT721's DMIC path, AIF3) ──
+    // ── Capture: built-in microphones (AIF3) or the headset mic (AIF1) ──
 
     pub fn mic_on(&self) -> bool { self.mic.is_some() }
 
+    /// The capture device recording now.
+    pub fn mic_source(&self) -> Option<rt::Capture> {
+        self.mic.as_ref().map(|p| if p.path == rt::Path::HeadsetMic { rt::Capture::Headset } else { rt::Capture::Mic })
+    }
+
+    /// The jack reports a microphone (a headset, not headphones).
+    pub fn headset_mic(&self) -> bool { self.jack & rt::JACK_MICROPHONE != 0 }
+
+    /// The capture device to use now: the headset mic when asked for and plugged in.
+    fn capture(&self) -> rt::Capture {
+        if self.want_headset_mic && self.headset_mic() { rt::Capture::Headset } else { rt::Capture::Mic }
+    }
+
+    /// UCM moving capture to `dev`: the old device's DisableSequence, then the new one's
+    /// EnableSequence (each the device's capture switch).
+    fn ucm_switch(&mut self, dev: rt::Capture) -> Result<(), Fail> {
+        if self.ucm_capture == Some(dev) { return Ok(()); }
+        if let Some(old) = self.ucm_capture.take() { self.codec.ucm_capture(old, false)?; }
+        self.codec.ucm_capture(dev, true)?;
+        self.ucm_capture = Some(dev);
+        Ok(())
+    }
+
     pub fn mic_start(&mut self) -> Result<(), Fail> {
         if self.mic.is_some() { return Ok(()); }
-        let p = self.open_path(rt::Path::Mics)?;
+        let dev = self.capture();
+        self.ucm_switch(dev)?;
+        let p = self.open_path(dev.path())?;
         self.mic = Some(p);
         Ok(())
     }
 
     pub fn mic_stop(&mut self) -> Result<(), Fail> {
         match self.mic.take() { Some(p) => self.close_path(p), None => Ok(()) }
+    }
+
+    /// Bell's pick between the headset mic (`true`, used while one is plugged in) and
+    /// the built-in mics. A running capture moves at once. Returns whether it moved.
+    pub fn mic_select(&mut self, headset: bool) -> Result<bool, Fail> {
+        self.want_headset_mic = headset;
+        self.mic_follow()
+    }
+
+    /// Moves a running capture to the device [`Card::capture`] names.
+    fn mic_follow(&mut self) -> Result<bool, Fail> {
+        let want = self.capture();
+        if self.mic_source().is_none_or(|now| now == want) { return Ok(false); }
+        self.mic_stop()?;
+        self.mic_start()?;
+        Ok(true)
     }
 
     /// Copies the next period the microphones filled into `out`; false while the DMA

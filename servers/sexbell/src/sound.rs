@@ -566,6 +566,14 @@ impl Player {
             [mixer::INPUT_USB, mixer::INPUT_HEADSET, mixer::INPUT_BUILT_IN].into_iter().find(|&k| has(k)).unwrap_or(mixer::INPUT_AUTO)
         });
         let (use_usb, use_dsp) = (kind == mixer::INPUT_USB, kind == mixer::INPUT_BUILT_IN && dsp);
+        // The ACP's RT721 records from either its headset mic or the built-in mics.
+        if let Card::Acp(a) = &mut self.card {
+            match a.mic_select(kind == mixer::INPUT_HEADSET) {
+                Ok(true) => sex_pdx::serial_record!("[bell.acp.mic.source] input={} device={:?}", mixer::input_name(kind), a.mic_source()),
+                Ok(false) => {}
+                Err(e) => sex_pdx::serial_record!("[bell.acp.mic.error] on=1 step={}", e.name()),
+            }
+        }
         if use_usb != self.mic_usb || use_dsp != self.mic_dsp {
             if self.hearing { self.input_run(false); self.hearing = false; self.asked = 0; }
             self.mic_usb = use_usb;
@@ -641,7 +649,7 @@ impl Player {
         let now = sex_pdx::get_ticks();
         let (at, was) = unsafe { LAST };
         if at != 0 && now.wrapping_sub(at) < 1000 { return was; }
-        let plugged = match &mut self.card { Card::Hda(h) => h.jack_mic_plugged(), _ => false };
+        let plugged = match &mut self.card { Card::Hda(h) => h.jack_mic_plugged(), Card::Acp(a) => a.headset_mic(), _ => false };
         unsafe { LAST = (now.max(1), plugged) };
         plugged
     }

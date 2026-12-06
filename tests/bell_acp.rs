@@ -487,3 +487,67 @@ fn missing_pieces_fail_by_name() {
     hw.borrow_mut().regs.insert(regs::PGFSM_STATUS, u32::MAX);
     assert_eq!(open_with(&hw).err().map(|e| e.name()), Some("acp_absent"));
 }
+
+#[test]
+fn a_headset_mic_takes_over_capture_and_gives_it_back() {
+    let (hw, mut card) = a14(0x10);
+    let fu0f = |ch| ctl(FUNC_JACK, ENT_USER_FU0F, CTL_FU_MUTE, ch);
+    let fu1e = |ch| ctl(FUNC_MIC_ARRAY, ENT_USER_FU1E, CTL_FU_MUTE, ch);
+    // Built-in mics record first.
+    card.mic_start().unwrap();
+    assert_eq!(card.mic_source(), Some(rt::Capture::Mic));
+    // Headphones without a microphone change nothing.
+    jack(&hw, 0x03);
+    card.poll(0).unwrap();
+    card.poll(280).unwrap();
+    assert!(!card.headset_mic());
+    assert_eq!(card.mic_source(), Some(rt::Capture::Mic));
+    // A headset (detected mode 5): capture moves to its mic, UCM's priority 200.
+    jack(&hw, 0x05);
+    card.poll(1000).unwrap();
+    assert_eq!(card.poll(1280).unwrap(), Some(acp::Event::Jack { state: rt::JACK_HEADSET, playing: rt::Path::Headphones }));
+    assert!(card.headset_mic());
+    assert_eq!(card.mic_source(), Some(rt::Capture::Headset));
+    {
+        let h = hw.borrow();
+        let c = h.codec.as_ref().unwrap();
+        assert_eq!(c.get(ctl(FUNC_JACK, ENT_GE49, CTL_SELECTED_MODE, 0)), 0x05);
+        // DMIC stream gone: manager port 5 off, codec port 6 off, PDE 2A in PS3, and
+        // UCM's Mic DisableSequence left FU 1E switched off.
+        assert_eq!(h.get(mgr() + MANAGER_PORTS[acp::PIN_DMIC].en), 0);
+        assert_eq!(c.get(stream::dpn(6, stream::DPN_CHANNELEN)), 0);
+        assert_eq!(c.get(ctl(FUNC_MIC_ARRAY, ENT_PDE2A, CTL_REQ_POWER_STATE, 0)), 3);
+        for ch in 1..=4 { assert_eq!(c.get(fu1e(ch)), 1); }
+        // Headset mic: manager port 3 (ACP70_SW_AUDIO0_RX) from codec port 2, AIF1's
+        // rate, PDE 12 on, FU 0F unmuted; its ring is the capture ring.
+        assert_eq!(h.get(mgr() + MANAGER_PORTS[acp::PIN_JACK_IN].en), 1);
+        assert_eq!(c.get(stream::dpn(2, stream::DPN_CHANNELEN)), 3);
+        assert_eq!(c.get(ctl(FUNC_JACK, ENT_CS11, CTL_SAMPLE_FREQ_INDEX, 0)), 0x09);
+        assert_eq!(c.get(ctl(FUNC_JACK, ENT_PDE12, CTL_REQ_POWER_STATE, 0)), 0);
+        for ch in [CH_L, CH_R] { assert_eq!(c.get(fu0f(ch)), 0); }
+        assert_eq!(h.get(dma::block(1, acp::PIN_JACK_IN as u32).ring_size), acp::RING_BYTES as u32);
+    }
+    // What the headset mic records comes out of mic_take.
+    let mut buf = vec![0u8; acp::PERIOD_BYTES];
+    let start = hw.borrow().recorded;
+    hw.borrow_mut().tick(acp::PERIOD_BYTES);
+    assert!(card.mic_take(&mut buf));
+    let want: Vec<u8> = (0..acp::PERIOD_BYTES as u64).map(|i| mic_byte(start + i)).collect();
+    assert_eq!(buf, want);
+    // The person picks the built-in mics while the headset stays in.
+    assert!(card.mic_select(false).unwrap());
+    assert_eq!(card.mic_source(), Some(rt::Capture::Mic));
+    assert!(card.mic_select(true).unwrap());
+    // Unplugged: capture falls back to the built-in mics.
+    jack(&hw, 0);
+    card.poll(2000).unwrap();
+    card.poll(2300).unwrap();
+    assert_eq!(card.mic_source(), Some(rt::Capture::Mic));
+    let h = hw.borrow();
+    let c = h.codec.as_ref().unwrap();
+    assert_eq!(h.get(mgr() + MANAGER_PORTS[acp::PIN_JACK_IN].en), 0);
+    assert_eq!(h.get(mgr() + MANAGER_PORTS[acp::PIN_DMIC].en), 1);
+    assert_eq!(c.get(ctl(FUNC_JACK, ENT_PDE12, CTL_REQ_POWER_STATE, 0)), 3);
+    for ch in [CH_L, CH_R] { assert_eq!(c.get(fu0f(ch)), 1); }
+    for ch in 1..=4 { assert_eq!(c.get(fu1e(ch)), 0); }
+}

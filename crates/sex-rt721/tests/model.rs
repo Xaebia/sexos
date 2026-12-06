@@ -285,3 +285,41 @@ fn a_reset_part_gets_its_mixer_back() {
     // power-on value, so like Linux it is not rewritten.
     assert_eq!(c.regs.get(&ctl(FUNC_MIC_ARRAY, ENT_USER_FU1E, CTL_FU_MUTE, 1)), None);
 }
+
+#[test]
+fn ucm_moves_capture_from_the_mics_to_the_headset() {
+    let mut rt = attached(0x10, true);
+    // UCM's priorities: the headset mic only while the jack reports a microphone.
+    assert_eq!((Capture::Headset.priority(), Capture::Mic.priority()), (200, 100));
+    assert_eq!(Capture::preferred(JACK_HEADSET), Capture::Headset);
+    assert_eq!(Capture::preferred(JACK_HEADPHONE), Capture::Mic);
+    assert_eq!(Capture::preferred(0), Capture::Mic);
+    assert_eq!((Capture::Headset.path(), Capture::Headset.path().port()), (Path::HeadsetMic, 2));
+    // The headset capture path: AIF1's rate on CS01 and CS11, PDE 12 on, FU 0F unmuted.
+    rt.set_rate(Path::HeadsetMic, 48_000, 2).unwrap();
+    for cs in [ENT_CS01, ENT_CS11] { assert_eq!(rt.bus.regs[&ctl(FUNC_JACK, cs, CTL_SAMPLE_FREQ_INDEX, 0)], 0x09); }
+    rt.bus.log.clear();
+    rt.ucm_capture(Capture::Mic, false).unwrap();
+    rt.ucm_capture(Capture::Headset, true).unwrap();
+    rt.power_up(Path::HeadsetMic).unwrap();
+    let fu0f = |ch| ctl(FUNC_JACK, ENT_USER_FU0F, CTL_FU_MUTE, ch);
+    let fu1e = |ch| ctl(FUNC_MIC_ARRAY, ENT_USER_FU1E, CTL_FU_MUTE, ch);
+    // Mic's DisableSequence writes the four FU 1E mutes (muted), Headset's
+    // EnableSequence the two FU 0F mutes (still muted by DAPM), then DAPM: PDE 12, FU 0F.
+    assert_eq!(rt.bus.log, vec![
+        (fu1e(1), 1), (fu1e(2), 1), (fu1e(3), 1), (fu1e(4), 1),
+        (fu0f(CH_L), 1), (fu0f(CH_R), 1),
+        (ctl(FUNC_JACK, ENT_PDE12, CTL_REQ_POWER_STATE, 0), 0),
+        (fu0f(CH_L), 0), (fu0f(CH_R), 0),
+    ]);
+    // With the Mic device disabled, its path powers up muted.
+    rt.power_up(Path::Mics).unwrap();
+    for ch in 1..=4 { assert_eq!(rt.bus.regs[&fu1e(ch)], 1); }
+    // Back to the mics: the headset's switch off mutes FU 0F at once, DAPM takes PDE 12 down.
+    rt.ucm_capture(Capture::Headset, false).unwrap();
+    rt.ucm_capture(Capture::Mic, true).unwrap();
+    rt.power_down(Path::HeadsetMic).unwrap();
+    assert_eq!((rt.bus.regs[&fu0f(CH_L)], rt.bus.regs[&fu0f(CH_R)]), (1, 1));
+    for ch in 1..=4 { assert_eq!(rt.bus.regs[&fu1e(ch)], 0); }
+    assert_eq!(rt.bus.regs[&ctl(FUNC_JACK, ENT_PDE12, CTL_REQ_POWER_STATE, 0)], 3);
+}
