@@ -125,11 +125,15 @@ mod ffi {
     }
     pub type ReadFn = unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int;
     pub type SeekFn = unsafe extern "C" fn(*mut c_void, i64, c_int) -> i64;
+    pub type HaveFn = unsafe extern "C" fn(*mut c_void, i64, i64) -> c_int;
     extern "C" {
         pub fn sx_open(opaque: *mut c_void, read: ReadFn, seek: SeekFn, info: *mut RawInfo, err: *mut c_int, growing: c_int) -> *mut c_void;
         pub fn sx_next(s: *mut c_void, out: *mut u32, w: c_int, h: c_int, pcm: *mut i16, cap: c_int,
                        frames: *mut c_int, at_ms: *mut i64) -> c_int;
         pub fn sx_seek(s: *mut c_void, ms: i64) -> c_int;
+        pub fn sx_set_have(s: *mut c_void, have: HaveFn);
+        pub fn sx_lost(s: *mut c_void) -> c_int;
+        pub fn sx_sample_here(s: *mut c_void) -> c_int;
         pub fn sx_tag(s: *mut c_void, key: *const c_char, out: *mut c_char, cap: c_int) -> c_int;
         pub fn sx_audio_tracks(s: *mut c_void, current: *mut c_int) -> c_int;
         pub fn sx_set_audio_track(s: *mut c_void, n: c_int) -> c_int;
@@ -175,6 +179,18 @@ unsafe extern "C" fn io_read(opaque: *mut c_void, buf: *mut u8, size: c_int) -> 
     }
 }
 
+/// Whether `len` bytes from `pos` are here (asking for them if not), so the demuxer
+/// never starts a sample it cannot finish.
+#[cfg(ffmpeg)]
+unsafe extern "C" fn io_have(opaque: *mut c_void, pos: i64, len: i64) -> c_int {
+    let io = unsafe { &mut *opaque.cast::<Io>() };
+    if pos < 0 || len <= 0 { return 1; }
+    let (pos, len) = (pos as u64, len as u64);
+    if io.src.len().is_some_and(|total| pos >= total) { return 1; }
+    let want = io.src.len().map_or(len, |total| len.min(total - pos));
+    io.src.have(pos, want) as c_int
+}
+
 #[cfg(ffmpeg)]
 unsafe extern "C" fn io_seek(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
     let io = unsafe { &mut *opaque.cast::<Io>() };
@@ -206,6 +222,12 @@ pub struct Decoder {
     /// place in the demuxer, so it is done again.
     #[allow(dead_code)]
     sought: Option<u64>,
+    /// Packets FFmpeg lost to bytes that had not arrived, as last logged.
+    #[allow(dead_code)]
+    lost: c_int,
+    /// The last read waited for a sample still arriving (`sx_next` 4).
+    #[allow(dead_code)]
+    waiting: bool,
 }
 
 #[cfg_attr(not(ffmpeg), allow(dead_code))]
@@ -224,6 +246,10 @@ impl Decoder {
 
     /// Whether decoding can go on without reading past what has arrived.
     pub fn ready(&self) -> bool {
+        #[cfg(ffmpeg)]
+        if self.waiting && !self.s.is_null() && unsafe { ffi::sx_sample_here(self.s) } == 0 {
+            return false;
+        }
         source::ready_to_decode(self.io.src.as_ref(), self.io.at, self.parked,
                                 self.stalled, self.sought.is_some())
     }
@@ -234,7 +260,7 @@ impl Decoder {
     #[cfg(ffmpeg)]
     fn open_io(mut io: Box<Io>) -> Result<Decoder, Error> {
         let (s, info) = Self::open_raw(&mut io)?;
-        Ok(Decoder { s, io, info, parked: false, stalled: false, sought: None })
+        Ok(Decoder { s, io, info, parked: false, stalled: false, sought: None, lost: 0, waiting: false })
     }
 
     /// Opens FFmpeg on `io`, which must stay where it is while the stream is open.
@@ -249,6 +275,7 @@ impl Decoder {
         if s.is_null() {
             return Err(Error(err));
         }
+        unsafe { ffi::sx_set_have(s, io_have) };
         let pos = |v: c_int| v.max(0) as u32;
         let info = Info {
             width: pos(raw.width),
@@ -278,18 +305,21 @@ impl Decoder {
             }
         }
         let (mut frames, mut at): (c_int, i64) = (0, -1);
+        self.waiting = false;
         let r = unsafe {
             ffi::sx_next(self.s, out.as_mut_ptr(), w as c_int, h as c_int, pcm.as_mut_ptr().cast(),
                          pcm.len() as c_int, &mut frames, &mut at)
         };
         match r {
             0 => self.go_on(out, w, h, pcm),
-            1 => { self.sought = None; Ok(Next::Picture { at_ms: at }) }
-            2 => { self.sought = None; Ok(Next::Sound { frames: frames.max(0) as usize, at_ms: at }) }
+            1 => { self.sought = None; self.log_lost(); Ok(Next::Picture { at_ms: at }) }
+            2 => { self.sought = None; self.log_lost(); Ok(Next::Sound { frames: frames.max(0) as usize, at_ms: at }) }
             // Bytes still to come: wait for them. A source that says they are here
             // (a file) failed for good: the stream ends there, as before.
-            3 if self.io.src.available(self.io.at) == 0 => { self.stalled = true; Ok(Next::Later) }
+            3 if self.io.src.available(self.io.at) == 0 => { self.stalled = true; self.log_lost(); Ok(Next::Later) }
             3 => Ok(Next::End),
+            // The next sample is not all here yet; nothing was read.
+            4 => { self.waiting = true; Ok(Next::Later) }
             e => Err(Error(e)),
         }
     }
@@ -322,9 +352,20 @@ impl Decoder {
         }
     }
 
+    /// Logs packets lost to a download that fell behind (should stay at none).
+    #[cfg(ffmpeg)]
+    fn log_lost(&mut self) {
+        let lost = unsafe { ffi::sx_lost(self.s) };
+        if lost > self.lost {
+            sex_pdx::serial_record!("[media.lost] n={} at={}", lost, self.io.at);
+            self.lost = lost;
+        }
+    }
+
     /// Opens FFmpeg again on the source, which starts over (`restart`, `next_stream`).
     #[cfg(ffmpeg)]
     fn reopen(&mut self) -> Result<(), Error> {
+        self.lost = 0;
         unsafe { ffi::sx_close(self.s) };
         self.s = core::ptr::null_mut();
         self.io.at = 0;

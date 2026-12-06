@@ -2075,6 +2075,36 @@ pub fn read_media_program(name: &[u8], image: &mut [u8], remember: bool) -> Prog
         Err(code) => Program::Failed(code),
     }
 }
+/// Bind the automatic grant to the actual executable before consulting package
+/// consent. An arbitrary local or USB-seeded /bin replacement cannot inherit it.
+pub fn stream_tube_network(executable: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    let expected = sex_pkg::unhex::<32>(env!("SEXOS_STREAM_TUBE_SHA256").as_bytes()).unwrap();
+    if Sha256::digest(executable)[..] != expected {
+        sex_pdx::serial_record!("[files.streamtube.network] granted=0 reason=not_pinned_build bytes={}", executable.len());
+        return false;
+    }
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    let State::Ready(fs) = state else { return true };
+    let name = sex_pdx::program_store::STREAM_TUBE;
+    // No readable package note (no manifest, or one that doesn't parse): the default holds.
+    let Some(note) = crate::packages::note(fs, name) else {
+        sex_pdx::serial_record!("[files.streamtube.network] granted=1 note=0 unmanaged={}", crate::packages::unmanaged(fs, name) as u8);
+        return true;
+    };
+    // Stream Tube is a network program: the pinned build reaches the network by
+    // default, from every launch path (Spotlight, the launcher, Files, Spindle),
+    // unless the person has answered no for it (Andreas 2026-12-06).
+    let note = crate::packages::with_defaults(note);
+    let net = sex_pdx::package::NETWORK;
+    let granted = note.allowed & net != 0 || note.answered & net == 0;
+    sex_pdx::serial_record!("[files.streamtube.network] granted={} answered={} allowed={}",
+        granted as u8, (note.answered & net != 0) as u8, (note.allowed & net != 0) as u8);
+    if granted {
+        crate::packages::mark_used(name, sex_pdx::civil_time_ms().map_or(0, |ms| ms / 1000));
+    }
+    granted
+}
 /// A bare name looks in the program directory.
 pub fn read_named(name: &[u8], image: &mut [u8]) -> Program {
     unsafe { (*core::ptr::addr_of_mut!(LOADED)).1 = 0; (*core::ptr::addr_of_mut!(LOADED_ARGS)).1 = 0; *core::ptr::addr_of_mut!(LOADED_LAUNCHER) = None; }
@@ -2097,8 +2127,8 @@ pub fn read_named_unbound(name:&[u8], image:&mut [u8])->Program {
     read_program(&path[..at+name.len()],image,false)
 }
 /// The prepared path, once. A stale ticket finds nothing. When the path is
-/// `/bin/NAME` and no such file exists, the packed NAME comes back too, so the disk
-/// program store can serve it with the same arguments.
+/// `/bin/NAME`, return its packed NAME for the system launch policy and for the
+/// disk program store to use if the local file is absent.
 /// The program just asked for could not be loaded: a terminal waiting for it hears so.
 pub fn load_failed() {
     if let Some(k) = unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(LOADED_LAUNCHER)) } { crate::console_relay::not_started(k); }
@@ -2125,7 +2155,7 @@ pub fn read_ticket(ticket: u64, requester: u32, image: &mut [u8]) -> (Program, O
     let store_name = path.strip_prefix(sex_pdx::program_store::BIN)
         .filter(|name| !name.contains(&b'/'))
         .and_then(sex_pdx::program_store::pack_name);
-    match found { Program::Absent => (Program::Absent, store_name), other => (other, None) }
+    (found, store_name)
 }
 fn run(fs: &mut Fs<'static, Disk>, r: w::Request, path: &[u8], data: &mut [u8], owner: Option<TicketOwner>) -> Result<u32, Error> {
     // Test builds only: a path that makes Files fall over, to show it comes back.

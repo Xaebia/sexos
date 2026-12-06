@@ -2,6 +2,15 @@
 mod helper_pin;
 fn main() {
     release_key();
+    println!("cargo:rerun-if-env-changed=SEXOS_STREAM_TUBE_SHA256");
+    let stream_tube = std::env::var("SEXOS_STREAM_TUBE_SHA256").unwrap_or_else(|_| {
+        // The x17 standalone Stream Tube ELF built from 7d9ce8c9b (rebuffer, no lost
+        // samples). An image build sets SEXOS_STREAM_TUBE_SHA256 to the ELF it ships; any other ELF gets no automatic grant.
+        "8e1123dc54613a1cc1f530305a828409a2108efbcc592f52f85fb71b10473f4e".into()
+    });
+    assert!(stream_tube.len() == 64 && stream_tube.bytes().all(|b| b.is_ascii_hexdigit()),
+        "SEXOS_STREAM_TUBE_SHA256 must be 64 hexadecimal digits");
+    println!("cargo:rustc-env=SEXOS_STREAM_TUBE_SHA256={stream_tube}");
     helper_pin::generate();
     println!("cargo:rerun-if-env-changed=SEXFILES_RAMFS_PROOF");
     println!("cargo:rerun-if-env-changed=SEXOS_DISKFS_OBJECT_TABLE_PROOF");

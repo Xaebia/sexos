@@ -288,7 +288,7 @@ pub struct SpotlightApp {
 /// Curated SexOS Spotlight catalog — every tile launches a real shipped SexOS program.
 /// First 20 entries populate the default 5x4 "All" grid; all entries are searchable and
 /// browsable via category pills.
-pub const CATALOG: [SpotlightApp; 61] = [
+pub const CATALOG: [SpotlightApp; 62] = [
     SpotlightApp {
         id: "tailor",
         name: "Tailor AI",
@@ -738,6 +738,16 @@ pub const CATALOG: [SpotlightApp; 61] = [
         badge_rgb: 0x00F9_7316,
         keywords: "driftspark game arcade racing sdl2",
         target: LaunchTarget::Program("driftspark"),
+    },
+    SpotlightApp {
+        id: "streamtube",
+        name: "Stream Tube",
+        icon: "qupid",
+        monogram: "ST",
+        category: Category::Media,
+        badge_rgb: 0x00FF_0033,
+        keywords: "stream tube streamtube youtube video watch media",
+        target: LaunchTarget::Program("streamtube"),
     },
     // Command rows from the Shell palette (after the apps, so the default grid stays apps).
     SpotlightApp {
@@ -1903,6 +1913,7 @@ mod tests {
             ("kaleidoscope", Category::Apps, "kaleidoscope", LaunchTarget::Browser),
             ("tatami", Category::System, "settings", LaunchTarget::Settings),
             ("swingers", Category::Media, "swingers", LaunchTarget::Program("swingers")),
+            ("stream tube", Category::Media, "streamtube", LaunchTarget::Program("streamtube")),
         ];
         for &(query, cat, expected_id, expected_target) in cases {
             let (order_all, n_all) = filter_catalog(Category::All, query);
