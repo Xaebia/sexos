@@ -37,21 +37,21 @@ Automated head-to-head benchmark scoreboard from the GitHub Actions KVM CI lane 
 
 ## Real hardware: Alienware x17 R1, SexOS vs Linux
 
-Latest SexOS run: **not run yet** on image `none`. Linux baseline: not run yet (?, kernel ?). Same laptop, same AC/battery state, same Wi-Fi AP. Method and how to run: [X17_BENCH.md](X17_BENCH.md).
+Latest SexOS run: **2026-12-06 10:37 UTC** on image `test/x17-379`. Linux baseline: not run yet (?, kernel ?). Same laptop, same AC/battery state, same Wi-Fi AP. Method and how to run: [X17_BENCH.md](X17_BENCH.md).
 
 | Metric | SexOS | Linux | SexOS vs Linux | Better | How |
 |--------|------:|------:|---------------:|--------|-----|
-| Power-on to desktop (ms) | — | — | — | ↓ lower | TSC at first desktop frame vs `systemd-analyze` total (graphical.target) |
-| Boot, OS part (no firmware) (ms) | — | — | — | ↓ lower | kernel entry to first desktop frame vs kernel + initrd + userspace |
-| Editor launch to first frame (ms) | — | — | — | ↓ lower | Jot `[jot.ready]` vs GNOME Text Editor first committed frame, median of 5 |
-| Null syscall (ns) | — | — | — | ↓ lower | `sweep sched` null_sys p50 vs `getppid` p50 |
-| Yield (ns) | — | — | — | ↓ lower | `sweep sched` sys_yield p50 vs `sched_yield` p50 |
-| IPC round trip (other process) (ns) | — | — | — | ↓ lower | `sweep ipc` pdx102 (call + reply to Files) p50 vs pipe ping-pong p50 |
-| Big file read, cold (MiB/s) | — | — | — | ↑ higher | `sweep disk FILE` whole file vs buffered read after drop_caches |
-| Small save (create, 4 KiB, rename, sync) (µs) | — | — | — | ↓ lower | `sweep save` median vs the same steps with fsync, median of 16 |
+| Power-on to desktop (ms) | 17,946 | — | — | ↓ lower | TSC at first desktop frame vs `systemd-analyze` total (graphical.target) |
+| Boot, OS part (no firmware) (ms) | 5,207 | — | — | ↓ lower | kernel entry to first desktop frame vs kernel + initrd + userspace |
+| Editor launch to first frame (ms) | 53.4 | — | — | ↓ lower | Jot `[jot.ready]` vs GNOME Text Editor first committed frame, median of 5 |
+| Null syscall (ns) | 76 | — | — | ↓ lower | `sweep sched` null_sys p50 vs `getppid` p50 |
+| Yield (ns) | 501 | — | — | ↓ lower | `sweep sched` sys_yield p50 vs `sched_yield` p50 |
+| IPC round trip (other process) (ns) | 2,066 | — | — | ↓ lower | `sweep ipc` pdx102 (call + reply to Files) p50 vs pipe ping-pong p50 |
+| Big file read, cold (MiB/s) | 86.5 | — | — | ↑ higher | `sweep disk FILE` whole file vs buffered read after drop_caches |
+| Small save (create, 4 KiB, rename, sync) (µs) | 1,112 | — | — | ↓ lower | `sweep save` median vs the same steps with fsync, median of 16 |
 | Wi-Fi download (same file, same AP) (MiB/s) | — | — | — | ↑ higher | Spindle `fetch` vs `curl`, both from the Mac on the LAN, written to disk |
-| Desktop frame time p50 (ms) | — | — | — | ↓ lower | Display `[display.frame.meter]` p50; Linux: no like-for-like counter yet |
-| Cores idle at the desktop (%) | — | — | — | ↑ higher | `SYS_STATS` idle cycles over 2 s vs /proc/stat over 2 s |
+| Desktop frame time p50 (ms) | 7 | — | — | ↓ lower | Display `[display.frame.meter]` p50; Linux: no like-for-like counter yet |
+| Cores idle at the desktop (%) | 86.5 | — | — | ↑ higher | `SYS_STATS` idle cycles over 2 s vs /proc/stat over 2 s |
 | Idle power on battery (mW) | — | — | — | ↓ lower | ACPI `_BST` rate vs `power_now`, mean of the newest minute, same brightness |
 | Memory in use at the desktop (MiB) | — | — | — | ↓ lower | installed RAM minus free frames vs MemTotal minus MemAvailable |
 

@@ -45,7 +45,18 @@ def bench_file(folder):
     return f
 
 
-def mac_address():
+def mac_address(tether_dir):
+    """This Mac's address on the route to the x17 (the tether's peer), so the x17 can reach
+    the file server; a list of all addresses can pick a VPN or bridge the x17 cannot reach."""
+    import json, socket
+    try:
+        peer = json.loads((Path(tether_dir) / 'state.json').read_text()).get('peer')
+    except (OSError, ValueError):
+        peer = None
+    if peer and ':' not in peer:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((peer, 9))  # no packet is sent; this picks the outward address
+            return sock.getsockname()[0]
     import tether_host
     found = [a for a in tether_host.addresses() if ':' not in a]
     return found[0] if found else None
@@ -58,6 +69,7 @@ def main(argv=None):
     p.add_argument('--disk-file', default='/data/zebra/model.gguf', help='big file on sexfs for the cold read')
     p.add_argument('--save-dir', default='/data')
     p.add_argument('--no-wifi', action='store_true')
+    p.add_argument('--mac-ip', help='address the x17 reaches this Mac on (default: the route to the tether peer)')
     p.add_argument('--launches', type=int, default=5)
     p.add_argument('--host', type=Path, default=None)
     p.add_argument('--dir', type=Path, default=None)
@@ -87,14 +99,14 @@ def main(argv=None):
     send(f'sweep save {a.save_dir}', 40)
     srv = None
     if not a.no_wifi and not a.dry_run:
-        mac = mac_address()
+        mac = a.mac_ip or mac_address(a.dir or default_dir())
         if mac:
             srv = serve(bench_file(out))
             dest = f'{a.save_dir.rstrip("/")}/bench-download.bin'
             reply = send(f'fetch http://{mac}:{PORT}/{BENCH_NAME} {dest}', 10)
             end = time.time() + 300
             # Spindle prints Saved/fetch: when the download ends; keep reading the session.
-            while time.time() < end and not re.search(r'Saved \d+ bytes in|fetch: ', reply):
+            while time.time() < end and not re.search(r'Saved \d+ bytes in|fetch: (?!.*resuming)', reply):
                 reply = send('echo fetch-wait', 10)
             send(f'rm {dest}')
             srv.shutdown()
