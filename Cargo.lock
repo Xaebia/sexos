@@ -7690,6 +7690,13 @@ name = "sex-acp"
 version = "0.1.0"
 
 [[package]]
+name = "sex-amd-pm"
+version = "0.1.0"
+dependencies = [
+ "acpi",
+]
+
+[[package]]
 name = "sex-app"
 version = "0.1.0"
 dependencies = [
@@ -8563,6 +8570,7 @@ version = "0.1.0"
 dependencies = [
  "acpi",
  "linked_list_allocator",
+ "sex-amd-pm",
  "sex-hotplug",
  "sex-hwdb",
  "sex-i2c-dw",

@@ -405,6 +405,8 @@ jobs:
         bash scripts/drag_host_gate.sh
     - name: Laptop power model (embedded controller, battery, backlight, thermal, _CRS)
       run: cargo test --locked -p sex-laptop
+    - name: AMD laptop power (SMU mailbox, PMC s2idle/S0ix hints, PMF power slider) on a simulated SMU
+      run: cargo test --locked -p sex-amd-pm
     - name: Touchpad model (I2C HID, report descriptors, contacts, gestures)
       run: cargo test --locked -p sex-hid-touch
     - name: DesignWare I2C bus (simulated controller) and the touchpad hand-off wire
