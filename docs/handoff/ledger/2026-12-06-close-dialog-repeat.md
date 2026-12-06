@@ -17,3 +17,9 @@ CONFIRMED. The app asks again and declines, but a resend of that confirmed close
 Shell saw the decline) looked like the person's second Close and the app quit at once
 (`[spreadeagle.unsaved.asked]`, then the frame closed). `doc::decline_close` now notes the time,
 and `close_repeat` treats any close within 700 ms of the decline as a resend.
+
+## Shell side: an old decline no longer makes every later close final
+Shell kept `close_declined` for the rest of the run, so after one Cancel every later close
+went out as CONFIRMED. Now a close is CONFIRMED only within 60 s of the app's decline
+(`app_custody::CONFIRM_WINDOW_MS`, `Entry::declined_at`); later closes are asked about again.
+This covers every app that declines, not only the four with `doc::close_repeat`.
