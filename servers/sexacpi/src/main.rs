@@ -732,7 +732,29 @@ static GPE0: AtomicU64 = AtomicU64::new(0);
 /// Probe (HDMI hot-plug while the RTX is parked): log each GPE0 status bit that sets, then
 /// clear it (write one to clear; no GPE is enabled, so nothing else reads them). A bit
 /// is logged its first 8 times, then every 256th.
-fn gpe_watch(seen: &mut [u32; 256]) {
+/// GPEs whose firmware handler (`\_GPE._Lxx`, else `_Exx`) runs when their status sets.
+/// 0x0f set on each HDMI plug/unplug with the RTX parked (x17 v372 probe), so its handler
+/// shows (as `[sexacpi.notify]`) which device the firmware tells. The kernel keeps every
+/// GPE disabled: this is polling, the same order Linux uses (handler, then clear).
+const GPE_RUN: &[usize] = &[0x0f];
+
+fn gpe_run(aml: &Aml, n: usize) {
+    let root = name("\\_GPE");
+    for kind in ['L', 'E'] {
+        let method = alloc::format!("_{}{:02X}", kind, n);
+        let Some(root) = root.as_ref() else { return };
+        let what = match bounded(|| eval_result(aml, root, &method, Vec::new())) {
+            Ok(None) => continue,
+            Ok(Some(_)) => "ran",
+            Err(_) => "error",
+        };
+        serial_println!("[sexacpi.gpe.run] gpe={:#x} method=\\_GPE.{} result={}", n, method, what);
+        return;
+    }
+    serial_println!("[sexacpi.gpe.run] gpe={:#x} method=none", n);
+}
+
+fn gpe_watch(aml: &Aml, seen: &mut [u32; 256]) {
     let g = GPE0.load(Ordering::Relaxed);
     let (port, half) = ((g & 0xffff) as u16, ((g >> 16) & 0xff) / 2);
     if port == 0 { return; }
@@ -746,6 +768,7 @@ fn gpe_watch(seen: &mut [u32; 256]) {
             if seen[n] <= 8 || seen[n] % 256 == 0 {
                 serial_println!("[sexacpi.gpe] gpe={:#x} count={} at={}", n, seen[n], sex_pdx::get_ticks());
             }
+            if GPE_RUN.contains(&n) { gpe_run(aml, n); }
         }
         io(port + i as u16, 1, Some(v as u64));
     }
@@ -1074,7 +1097,7 @@ pub extern "C" fn _start() -> ! {
     let mut mic_mute_events = 0u8;
     let mut gpe_seen = [0u32; 256];
     loop {
-        gpe_watch(&mut gpe_seen);
+        gpe_watch(aml, &mut gpe_seen);
         while let Some(msg) = next_message() {
             if msg.type_id == w::OP_PREPARE && msg.caller_pd == 0 {
                 // \_PTS(5) lets the firmware prepare for off (Files flushes meanwhile).
