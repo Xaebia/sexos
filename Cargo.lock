@@ -7614,7 +7614,10 @@ dependencies = [
  "sex-config",
  "sex-fetch",
  "sex-font",
+ "sex-keymap",
+ "sex-l10n",
  "sex-pdx",
+ "sex-shape",
  "sex-theme",
 ]
 
@@ -8029,6 +8032,7 @@ dependencies = [
  "sex-iommu",
  "sex-pcipm",
  "sex-pdx",
+ "sex-program-rules",
  "sex-vmd",
  "spin",
  "spinning_top 0.3.0",
@@ -8190,6 +8194,13 @@ dependencies = [
 [[package]]
 name = "sex-print"
 version = "0.1.0"
+
+[[package]]
+name = "sex-program-rules"
+version = "0.1.0"
+dependencies = [
+ "sex-pdx",
+]
 
 [[package]]
 name = "sex-rfb"
@@ -8818,6 +8829,7 @@ dependencies = [
 name = "silk-shell"
 version = "0.1.0"
 dependencies = [
+ "leeloo-wink",
  "sex-config",
  "sex-graphics",
  "sex-ime",
@@ -9029,6 +9041,11 @@ dependencies = [
  "windows-sys 0.61.2",
  "x11rb",
 ]
+
+[[package]]
+name = "soma-core"
+version = "0.1.0"
+source = "git+https://github.com/xirtus/soma?rev=fde27f713de97e311ab94b9cf8c04e34169660e0#fde27f713de97e311ab94b9cf8c04e34169660e0"
 
 [[package]]
 name = "spellbook"
@@ -11014,6 +11031,7 @@ dependencies = [
  "png 0.18.1",
  "sex-egui",
  "sex-std",
+ "soma-core",
  "spindle-shell",
  "vegavis-core",
 ]
@@ -11021,7 +11039,7 @@ dependencies = [
 [[package]]
 name = "vegavis-core"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Vegavis?rev=de8e9d5969119e44b4fb1bf8e9b982fe7b65e2c8#de8e9d5969119e44b4fb1bf8e9b982fe7b65e2c8"
+source = "git+https://github.com/xirtus/Vegavis?rev=d5c2f6aca095de945f5ef100918b42fe21bbe0ba#d5c2f6aca095de945f5ef100918b42fe21bbe0ba"
 
 [[package]]
 name = "vello_common"
@@ -11900,6 +11918,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wink"
+version = "0.1.0"
+dependencies = [
+ "leeloo-wink",
+ "sex-fetch",
+ "sex-std",
+]
+
+[[package]]
 name = "winnow"
 version = "0.7.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12338,12 +12365,21 @@ dependencies = [
 [[package]]
 name = "zebra"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=416374a9ec37b3cbc26892ff90bc25d956148b56#416374a9ec37b3cbc26892ff90bc25d956148b56"
+source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
 
 [[package]]
 name = "zebra-cli"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=416374a9ec37b3cbc26892ff90bc25d956148b56#416374a9ec37b3cbc26892ff90bc25d956148b56"
+source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
+dependencies = [
+ "zebra",
+ "zebra-metal",
+]
+
+[[package]]
+name = "zebra-metal"
+version = "0.1.0"
+source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
 dependencies = [
  "zebra",
 ]
