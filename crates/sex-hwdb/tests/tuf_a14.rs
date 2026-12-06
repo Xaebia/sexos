@@ -3,7 +3,7 @@
 //! with the Radeon 8060S (Strix Halo).
 use sex_hwdb::*;
 
-fn id(vendor: u16, device: u16, class: u8, subclass: u8, prog_if: u8) -> Id { Id { vendor, device, class, subclass, prog_if } }
+fn id(vendor: u16, device: u16, class: u8, subclass: u8, prog_if: u8) -> Id { Id { vendor, device, class, subclass, prog_if, revision: 0 } }
 
 #[test]
 fn asus_tuf_a14_parts_are_named_and_owned() {
@@ -20,6 +20,16 @@ fn asus_tuf_a14_parts_are_named_and_owned() {
 
     let acp = describe(id(0x1022, 0x15e2, 0x04, 0x80, 0));
     assert_eq!((acp.service, acp.support), (Service::Bell, Support::Planned));
+    // ACP 7.0 (revision 0x70) goes to Bell at its own slot; other ACP generations with
+    // the same product id (6.3 Phoenix, 0x63) stay unleased.
+    let acp70 = Id { revision: 0x70, ..id(0x1022, 0x15e2, 0x04, 0x80, 0) };
+    let (m, e) = manifest::claim(acp70).expect("the A14's ACP is leased to Bell");
+    assert_eq!((m.service, e.lease, e.slot, manifest::ACP_SLOT), (Service::Bell, manifest::Lease::Acp, 1021, 1021));
+    assert!(manifest::claim(Id { revision: 0x63, ..acp70 }).is_none());
+    assert!(manifest::claim(Id { revision: 0x71, ..acp70 }).is_none());
+    // Any revision of the Radeon's HDMI audio still takes the sound slot.
+    let hdmi = Id { revision: 0xc3, ..id(0x1002, 0x1640, 0x04, 0x03, 0) };
+    assert_eq!(manifest::claim(hdmi).map(|(m, e)| (m.service, e.lease, e.slot)), Some((Service::Bell, manifest::Lease::Hda, 20)));
     assert_eq!(describe(id(0x1022, 0x1587, 0x0c, 0x03, 0x30)).support, Support::Driven);
     assert_eq!(describe(id(0x144d, 0xa80d, 0x01, 0x08, 0x02)).support, Support::Driven);
     assert_eq!(describe(id(0x1022, 0x17f0, 0x11, 0x80, 0)).model, "AMD XDNA 2 NPU");

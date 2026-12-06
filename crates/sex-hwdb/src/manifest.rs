@@ -53,6 +53,11 @@ pub enum Lease {
     /// memory + bus-master command grant, a 64 MiB DMA pool and the GSP firmware pack
     /// (`sex_pdx::nvidia_gpu`). Only when the boot entry starts `sexgpu-nv`.
     NvidiaGpu,
+    /// AMD Audio Coprocessor (ACP 7.0, the SoundWire audio of Strix laptops): BAR0 up to
+    /// the SoundWire DMA page tables in ACP SRAM (`sex_pdx::amd_acp::REGISTER_BYTES`),
+    /// memory + bus-master command grant, its own DMA pool at `sex_pdx::amd_acp::SLOT_DMA`
+    /// so it never meets an HD Audio pool at the service's DMA slot.
+    Acp,
     /// Any other device, for a driver built on the Harness SDK (`crates/harness`) in
     /// the Saddle service: BAR0 (at least [`GENERIC_REGISTERS_END`] bytes, at most
     /// 64 KiB of it), memory and bus-master command bits, and a DMA pool of its own
@@ -62,6 +67,8 @@ pub enum Lease {
 
 /// The smallest BAR0 a [`Lease::Generic`] device may have.
 pub const GENERIC_REGISTERS_END: u64 = 0x100;
+/// Where Bell reads AMD's ACP ([`Lease::Acp`]); `sex_pdx::amd_acp::SLOT` says the same.
+pub const ACP_SLOT: u64 = 1021;
 /// Where Saddle reads its first device ([`Lease::Generic`]).
 pub const SADDLE_SLOT: u64 = 24;
 
@@ -82,7 +89,9 @@ pub fn serial_io_i2c(vendor: u16, device: u16) -> bool { vendor == 0x8086 && SER
 /// One kind of device a service drives. `class` is `class << 16 | subclass << 8 | prog_if`
 /// compared under `class_mask`; `vendor`/`device` of 0 match any. `slot` is where the
 /// driver finds its first device of this kind (0 = no slot: identity only); further
-/// devices get the next free slot from `sex_pdx::device::EXTRA_SLOT_BASE`.
+/// devices get the next free slot from `sex_pdx::device::EXTRA_SLOT_BASE`. `revision`
+/// (when not [`ANY_REVISION`]) must equal the function's PCI revision: one product id
+/// can name generations a driver must tell apart (AMD's ACP `1022:15e2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Match {
     pub class: u32,
@@ -91,23 +100,30 @@ pub struct Match {
     pub device: u16,
     pub lease: Lease,
     pub slot: u64,
+    pub revision: u16,
 }
+
+/// A [`Match`] that takes every revision.
+pub const ANY_REVISION: u16 = 0x100;
 
 impl Match {
     pub const fn class(class: u32, class_mask: u32, lease: Lease, slot: u64) -> Match {
-        Match { class, class_mask, vendor: 0, device: 0, lease, slot }
+        Match { class, class_mask, vendor: 0, device: 0, lease, slot, revision: ANY_REVISION }
     }
     pub const fn vendor_class(vendor: u16, class: u32, class_mask: u32, lease: Lease, slot: u64) -> Match {
-        Match { class, class_mask, vendor, device: 0, lease, slot }
+        Match { class, class_mask, vendor, device: 0, lease, slot, revision: ANY_REVISION }
     }
     pub const fn id(vendor: u16, device: u16, lease: Lease, slot: u64) -> Match {
-        Match { class: 0, class_mask: 0, vendor, device, lease, slot }
+        Match { class: 0, class_mask: 0, vendor, device, lease, slot, revision: ANY_REVISION }
     }
+    /// The same match, for one PCI revision only.
+    pub const fn revision(self, revision: u8) -> Match { Match { revision: revision as u16, ..self } }
     pub fn matches(&self, id: Id) -> bool {
         let class = (id.class as u32) << 16 | (id.subclass as u32) << 8 | id.prog_if as u32;
         class & self.class_mask == self.class & self.class_mask
             && (self.vendor == 0 || self.vendor == id.vendor)
             && (self.device == 0 || self.device == id.device)
+            && (self.revision == ANY_REVISION || self.revision == id.revision as u16)
             && (self.lease != Lease::SerialIo || serial_io_i2c(id.vendor, id.device))
     }
 }
@@ -160,7 +176,7 @@ pub const NET: Manifest = Manifest {
     ],
 };
 
-/// sexbell: virtio sound, Intel HD Audio controllers.
+/// sexbell: virtio sound, Intel HD Audio controllers, AMD's ACP 7.0.
 pub const BELL: Manifest = Manifest {
     // One vector: Intel HD Audio interrupts at each period end; virtio sound keeps
     // its vector masked and polls its queues.
@@ -172,6 +188,11 @@ pub const BELL: Manifest = Manifest {
         // Intel cAVS/DSP audio (class 04:01, e.g. Tiger Lake-H 8086:43c8) exposes
         // standard HDA MMIO registers on BAR0 when operated in HDA mode.
         Match::vendor_class(0x8086, 0x04_01_00, CLASS, Lease::Hda, 20),
+        // AMD Audio Coprocessor 7.0 (Strix, Strix Halo: the ASUS TUF A14): speakers,
+        // jack and mics on SoundWire. Its own slot and pool, beside whatever HD Audio
+        // (the Radeon's HDMI audio) holds slot 20. Other ACP generations share the
+        // product id and stay unleased: Bell only knows 7.0's registers.
+        Match::id(0x1022, 0x15e2, Lease::Acp, ACP_SLOT).revision(0x70),
     ],
 };
 
