@@ -10,3 +10,10 @@ Fix: `sex_app` remembers each close request's kind (`app_lifecycle::CLOSE_ASK` /
 `CLOSE_CONFIRMED`); `doc::close_repeat(declined)` is true for an asking repeat after a decline,
 and Assuit, Spreadeagle, Gestalt and Vellum ignore it (`[<app>.close.repeat] ignored=1`).
 Only a confirmed close (Shell's next Close after the decline) is final.
+
+## Follow-up: a confirmed resend (x17 image 384)
+After Cancel on an earlier question, Shell keeps `close_declined` and sends the next close as
+CONFIRMED. The app asks again and declines, but a resend of that confirmed close (sent before
+Shell saw the decline) looked like the person's second Close and the app quit at once
+(`[spreadeagle.unsaved.asked]`, then the frame closed). `doc::decline_close` now notes the time,
+and `close_repeat` treats any close within 700 ms of the decline as a resend.
