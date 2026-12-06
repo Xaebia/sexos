@@ -26,13 +26,10 @@ pub(super) unsafe fn initialize() {
     // after a crash-restart and with a restored session too, not only on a quiet desktop.
     SPINDLE_PENDING = true;
     TETHER_PENDING = true;
+    // The BOOT Quil task stays dormant on the physical desktop and gets no frame:
+    // its surface is only reserved, never a window or a running app.
+    if sex_pdx::display_boot::quiet_desktop() { set_lifecycle_state(SURFACE_ID_QUIL, LifecycleState::Allocated); }
     if !quiet() { return; }
-    for sid in [SURFACE_ID_QUIL] {
-        if let Some(frame) = frame_for_surface(sid) {
-            set_frame_minimized(frame, true);
-            set_lifecycle_state(sid, LifecycleState::Minimized);
-        }
-    }
     FOCUSED_SURFACE_ID = 0;
 }
 

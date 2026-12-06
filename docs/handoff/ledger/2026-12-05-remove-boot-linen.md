@@ -42,3 +42,18 @@ Each stage is proven on the x17 before the next.
 
 x17 proof: boot reaches Spindle with no Linen domain, Files opens Loom, no
 `[linen.` records. Then stage 2 (Quil).
+
+## Quil menu Load erases the menu
+
+The connected-desktop gate now reopens the saved document through Quil's menu
+Load. Load already closed the menu but left its picture on screen under the
+loaded text; Quil now erases the panel the way Esc does.
+
+## No BOOT Quil window on the physical desktop (start of stage 2)
+
+x17 v369: BOOT Quil showed as a background app with an empty pane; closing
+it was accepted 128 times but the dormant task never exits. On the quiet
+(physical) desktop the Shell now creates no frame for surface 201, seeds no
+Quil demo buffers, and keeps 201 only reserved (lifecycle Allocated). Quil
+there is the editor program. `[shell.boot.windows]` now says
+`surfaces=300 boot_quil=none`. Deleting the BOOT Quil server itself follows.
