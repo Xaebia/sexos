@@ -43,8 +43,6 @@ jobs:
     outputs:
       scope: ${{ steps.scope.outputs.scope }}
       llvm: ${{ steps.scope.outputs.llvm }}
-      rustc: ${{ steps.scope.outputs.rustc }}
-      cargo: ${{ steps.scope.outputs.cargo }}
       skip: ${{ steps.scope.outputs.skip }}
     steps:
     - uses: actions/checkout@v4
@@ -69,12 +67,6 @@ jobs:
         llvm="$(bash scripts/ci_paths.sh llvm-sexos "${{ github.event_name }}")"
         echo "llvm=$llvm" >> "$GITHUB_OUTPUT"
         echo "Native LLVM cross-build: **$llvm**" >> "$GITHUB_STEP_SUMMARY"
-        rustc="$(bash scripts/ci_paths.sh native-rustc "${{ github.event_name }}")"
-        echo "rustc=$rustc" >> "$GITHUB_OUTPUT"
-        echo "Native rustc cross-build: **$rustc**" >> "$GITHUB_STEP_SUMMARY"
-        cargo="$(bash scripts/ci_paths.sh native-cargo "${{ github.event_name }}")"
-        echo "cargo=$cargo" >> "$GITHUB_OUTPUT"
-        echo "Native cargo cross-build: **$cargo**" >> "$GITHUB_STEP_SUMMARY"
         # System jobs a pull request that changes only apps does not need (",a,b,").
         # A merge queue batch compares with the branch it merges into.
         base=HEAD^1
@@ -484,7 +476,7 @@ jobs:
     needs: [changes, image]
     # About two hours: pull requests run it only when one of its inputs changed
     # (scripts/ci_paths.conf); the nightly full run is the backstop.
-    if: needs.image.outputs.full == 'true' && needs.changes.outputs.rustc == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',native-rustc,')
     timeout-minutes: 330
     steps:
     - uses: actions/checkout@v4
@@ -613,7 +605,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [changes, image]
     # Pull requests run it only when one of its inputs changed (scripts/ci_paths.conf).
-    if: needs.image.outputs.full == 'true' && needs.changes.outputs.cargo == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',native-cargo,')
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
@@ -1771,8 +1763,6 @@ jobs:
         needed = {'full': set(r), 'lite': {'host', 'truth', 'image'}, 'smoke': {'image'}, 'docs': set()}.get(scope, set(r))
         # Narrowed heavy jobs (scripts/ci_paths.conf) may be skipped when their inputs did not change.
         if '${{ needs.changes.outputs.llvm }}' != 'true': needed.discard('llvm-sexos')
-        if '${{ needs.changes.outputs.rustc }}' != 'true': needed.discard('native-rustc')
-        if '${{ needs.changes.outputs.cargo }}' != 'true': needed.discard('native-cargo')
         needed -= set(filter(None, '${{ needs.changes.outputs.skip }}'.split(',')))
         ok = ok and all(v == 'success' or (v == 'skipped' and k not in needed) for k, v in r.items())
         sys.exit(not ok)"
