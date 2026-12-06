@@ -64,7 +64,8 @@ pub const SCP_ADDRPAGE1: u32 = 0x48;
 pub const SCP_ADDRPAGE2: u32 = 0x49;
 pub const SCP_DEVID_0: u32 = 0x50;
 pub const DP0_INTMASK: u32 = 0x01;
-pub const DP0_INT: u32 = 0x02;
+/// `SDW_DP0_INT` (0x2 is DP0_PORTCTRL).
+pub const DP0_INT: u32 = 0x00;
 pub const DP0_INT_PORT_READY: u8 = 1 << 1;
 pub const DP0_INT_BRA_FAILURE: u8 = 1 << 2;
 pub const DP0_SDCA_CASCADE: u8 = 1 << 3;
@@ -73,6 +74,20 @@ pub const SCP_INTMASK1: u32 = 0x41;
 pub const SCP_INT1_PARITY: u8 = 1 << 0;
 pub const SCP_INT1_BUS_CLASH: u8 = 1 << 1;
 pub const SCP_INT1_IMPL_DEF: u8 = 1 << 2;
+/// SCP_INT1 bits 6:3: data ports 0..=3 interrupt; bit 7: SCP_INTSTAT2 has more.
+pub const SCP_INT1_PORT0_3: u8 = 0x78;
+pub const SCP_INT1_SCP2_CASCADE: u8 = 1 << 7;
+/// SCP_INTSTAT2 (ports 4..=10, bit 7: SCP_INTSTAT3 has more) and SCP_INTSTAT3 (11..=14).
+pub const SCP_INTSTAT2: u32 = 0x42;
+pub const SCP_INTSTAT2_PORT4_10: u8 = 0x7f;
+pub const SCP_INTSTAT2_SCP3_CASCADE: u8 = 1 << 7;
+pub const SCP_INTSTAT3_PORT11_14: u8 = 0x0f;
+/// A data port's own interrupt flags that the bus clears (test fail, port ready,
+/// three implementation-defined); DP0 also has BRA failure.
+pub const DPN_INTERRUPTS: u8 = 1 << 0 | 1 << 1 | 1 << 5 | 1 << 6 | 1 << 7;
+pub const DP0_INTERRUPTS: u8 = DPN_INTERRUPTS | 1 << 2;
+/// Linux `SDW_READ_INTR_CLEAR_RETRY`.
+pub const ALERT_RETRY: u32 = 10;
 pub const SCP_BUS_CLOCK_BASE: u32 = 0x4d;
 pub const SCP_SDCA_INT1: u32 = 0x58;
 pub const SCP_SDCA_INT2: u32 = 0x59;
@@ -393,6 +408,63 @@ impl Manager {
             let want = imp | DP0_INT_PORT_READY | DP0_INT_BRA_FAILURE;
             let mask = ok(self.read(m, device, DP0_INTMASK)?)?;
             ok(self.write(m, device, DP0_INTMASK, mask | want)?)?;
+        }
+        Ok(())
+    }
+
+    /// A port's interrupt register cleared the way Linux's bus does
+    /// (`sdw_handle_dp0_interrupt`, `sdw_handle_port_interrupt`): every flag it knows
+    /// is written back, reserved bits and DP0's SDCA cascade are left alone, and it
+    /// re-reads until the flags it first saw are gone (at most [`ALERT_RETRY`] times).
+    fn port_interrupt(&self, m: &mut impl Mmio, device: u8, port: u32) -> Result<(), Error> {
+        let ok = |r: Reply| match r { Reply::Ack(v) => Ok(v), _ => Err(Error::Nak) };
+        let (addr, known) = if port == 0 { (DP0_INT, DP0_INTERRUPTS) } else { (0x100 * port, DPN_INTERRUPTS) };
+        let keep = if port == 0 { DP0_INTERRUPTS | DP0_SDCA_CASCADE } else { DPN_INTERRUPTS };
+        let mut status = ok(self.read(m, device, addr)?)?;
+        for _ in 0..ALERT_RETRY {
+            let clear = status & !keep | status & known;
+            ok(self.write(m, device, addr, clear)?)?;
+            status &= ok(self.read(m, device, addr)?)?;
+            if status & known == 0 { break; }
+        }
+        Ok(())
+    }
+
+    /// A peripheral reported Alert: its interrupts handled the way Linux's
+    /// `sdw_handle_slave_alerts` does. Reads SCP_INT1, SCP_INTSTAT2/3 and (an SDCA
+    /// part, `class != 0`) DP0_INT; clears parity, bus clash and implementation-defined
+    /// flags and every port's interrupts; calls `notify(m, sdca_cascade)` when the
+    /// codec must look (an SDCA cascade, or an implementation-defined interrupt it
+    /// unmasked in `scp_int1_mask`), before acknowledging SCP_INT1; and repeats while
+    /// anything is still pending, at most [`ALERT_RETRY`] times. The codec clears its
+    /// own SDCA flags in `notify`.
+    pub fn alert<M: Mmio>(&self, m: &mut M, device: u8, class: u8, scp_int1_mask: u8,
+        mut notify: impl FnMut(&mut M, bool) -> Result<(), Error>) -> Result<(), Error>
+    {
+        let ok = |r: Reply| match r { Reply::Ack(v) => Ok(v), _ => Err(Error::Nak) };
+        let read = |s: &Self, m: &mut M| -> Result<(u8, [u8; 2], bool), Error> {
+            let int1 = ok(s.read(m, device, SCP_INT1)?)?;
+            let buf2 = [ok(s.read(m, device, SCP_INTSTAT2)?)?, ok(s.read(m, device, SCP_INTSTAT2 + 1)?)?];
+            let cascade = class != 0 && ok(s.read(m, device, DP0_INT)?)? & DP0_SDCA_CASCADE != 0;
+            Ok((int1, buf2, cascade))
+        };
+        let (mut int1, mut buf2, mut cascade) = read(self, m)?;
+        let mut clear = 0u8;
+        for _ in 0..ALERT_RETRY {
+            let mut tell = cascade;
+            clear |= int1 & (SCP_INT1_PARITY | SCP_INT1_BUS_CLASH | SCP_INT1_IMPL_DEF);
+            if int1 & SCP_INT1_IMPL_DEF != 0 && scp_int1_mask & SCP_INT1_IMPL_DEF != 0 { tell = true; }
+            for bit in 0..4 { if int1 >> 3 & 1 << bit != 0 { self.port_interrupt(m, device, bit)?; } }
+            if int1 & SCP_INT1_SCP2_CASCADE != 0 {
+                for bit in 0..7 { if buf2[0] & SCP_INTSTAT2_PORT4_10 & 1 << bit != 0 { self.port_interrupt(m, device, bit + 4)?; } }
+            }
+            if buf2[0] & SCP_INTSTAT2_SCP3_CASCADE != 0 {
+                for bit in 0..4 { if buf2[1] & SCP_INTSTAT3_PORT11_14 & 1 << bit != 0 { self.port_interrupt(m, device, bit + 11)?; } }
+            }
+            if tell { notify(m, cascade)?; }
+            ok(self.write(m, device, SCP_INT1, clear)?)?;
+            (int1, buf2, cascade) = read(self, m)?;
+            if int1 == 0 && buf2 == [0, 0] && !cascade { break; }
         }
         Ok(())
     }
