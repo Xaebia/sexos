@@ -53,9 +53,9 @@ pub mod paging;
 #[cfg(target_arch = "x86_64")]
 pub mod paging_state;
 #[cfg(target_arch = "x86_64")]
-pub mod app_resource_state;
+pub use sex_program_rules::app_resource_state;
 #[cfg(target_arch = "x86_64")]
-pub mod app_catalog_state;
+pub use sex_program_rules::app_catalog_state;
 #[cfg(target_arch = "x86_64")]
 pub mod app_resources;
 pub use sex_pdx::program_image;
@@ -75,6 +75,7 @@ pub mod history_recovery;
 pub(crate) mod pci_bar_bounds;
 pub(crate) mod nic_boot;
 pub(crate) mod device_lease;
+pub(crate) mod lease_handover;
 pub mod device_irq;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod boot_frame_reservations;
@@ -98,7 +99,6 @@ pub mod scheduler;
 #[cfg(target_arch = "x86_64")]
 pub mod elf;
 #[cfg(target_arch = "x86_64")]
-pub mod initrd;
 #[cfg(target_arch = "x86_64")]
 pub mod loader;
 #[cfg(target_arch = "x86_64")]

@@ -78,13 +78,16 @@ crates = [
   "apps/vegavis/Cargo.toml",
   "apps/abacus/Cargo.toml",
   "apps/sexport/Cargo.toml",
+  "apps/valentine/Cargo.toml",
   "apps/velvet/Cargo.toml",
   "apps/leather-samples/Cargo.toml",
   "apps/chastity-probe/Cargo.toml",
   "apps/stdspawn/Cargo.toml",
   "apps/stdnet/Cargo.toml",
+  "apps/stdnet-async/Cargo.toml",
   "apps/zebra/Cargo.toml",
   "apps/ssh/Cargo.toml",
+  "apps/sexgate/Cargo.toml",
   "apps/swingers/Cargo.toml",
   "apps/needle/Cargo.toml",
   "apps/chello/Cargo.toml",
@@ -100,6 +103,7 @@ crates = [
   "apps/lua/Cargo.toml",
   "apps/whisper-voice/Cargo.toml",
   "apps/steamy/Cargo.toml",
+  "apps/wink/Cargo.toml",
   "apps/rg/Cargo.toml",
   "apps/fd/Cargo.toml",
   "apps/bat/Cargo.toml",
@@ -515,6 +519,16 @@ manifest = "apps/stdnet/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/stdnet"
 dest_artifact = "iso_root/programs/stdnet"
 
+# Async Rust (tokio over mio, hyper) in an ordinary program: vendor/tokio-1.54.1, vendor/socket2-0.6.5.
+[[stage]]
+id = "build_stdnet_async"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/stdnet-async/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/stdnet-async"
+dest_artifact = "iso_root/programs/stdnet-async"
+
 # Zebra, our own LLM engine (github.com/xirtus/Zebra): info, run, serve (OpenAI API), pull.
 [[stage]]
 id = "build_zebra"
@@ -605,6 +619,14 @@ source_artifact = "target/x86_64-sex-app/release/sexport"
 dest_artifact = "iso_root/programs/sexport"
 
 [[stage]]
+id = "build_valentine"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/valentine/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/valentine"
+dest_artifact = "iso_root/programs/valentine"
+
+[[stage]]
 id = "build_chastity_probe"
 action = "cargo_manifest"
 target = "x86_64-sex-app.json"
@@ -620,6 +642,16 @@ build_std = "std,panic_abort"
 manifest = "apps/ssh/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/ssh"
 dest_artifact = "iso_root/programs/ssh"
+
+# sexgate: SSH/SFTP access for outside clients, held to authorized_keys caps= (crates/sexgate-core).
+[[stage]]
+id = "build_sexgate"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/sexgate/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/sexgate"
+dest_artifact = "iso_root/programs/sexgate"
 
 # Swingers: the BitTorrent client (engine in crates/sex-torrent).
 [[stage]]
@@ -692,6 +724,18 @@ build_std = "std,panic_abort"
 manifest = "apps/steamy/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/steamy"
 dest_artifact = "iso_root/programs/steamy"
+
+# Wink, the lock screen's phone sign-in helper (sex_pdx::wink_lock): the code, the
+# tunnel to the phone and the handshake; Files checks the answer. Started hidden, with
+# the network, only while the lock card's phone sheet is open.
+[[stage]]
+id = "build_wink"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/wink/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/wink"
+dest_artifact = "iso_root/programs/wink"
 
 # ripgrep 15.2.0 (vendor/ripgrep-15.2.0) and fd 10.5.2 (vendor/fd-10.5.2), upstream
 # source on the published crates (grep, ignore, globset, regex, clap, ...).
@@ -1211,6 +1255,13 @@ artifacts = ["iso_root/programs/splicy-studio"]
 id = "sof_firmware"
 action = "sof_firmware"
 artifacts = ["iso_root/firmware/sof.pack"]
+
+# The system font pack: Geist and the Noto faces of every script, one read-only copy
+# mapped into Display, the Shell and every program (sex_pdx::fonts).
+[[stage]]
+id = "font_pack"
+action = "font_pack"
+artifacts = ["iso_root/firmware/fonts.pack"]
 
 [[stage]]
 id = "boot_image"

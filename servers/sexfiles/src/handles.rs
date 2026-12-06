@@ -110,7 +110,7 @@ pub(super) fn request(index: usize, binding: Option<&Binding>, r: w::Request, re
 fn answer(index: usize, binding: Option<&Binding>, r: w::Request, region: &mut [u8], fs: Option<&mut Fs<'static, Disk>>) -> Result<u32, u8> {
     let kind = r.kind & !w::AT;
     let at = r.kind & w::AT != 0;
-    let known = if at { matches!(kind, w::STAT | w::LIST | w::MKDIR | w::CREATE | w::REMOVE | w::RENAME | w::READ | w::WRITE | w::TRUNCATE) } else { matches!(kind, w::OPEN | w::CLOSE) };
+    let known = if at { matches!(kind, w::STAT | w::LIST | w::MKDIR | w::CREATE | w::REMOVE | w::RENAME | w::READ | w::WRITE | w::TRUNCATE | w::SET_TIME | w::LOCK) } else { matches!(kind, w::OPEN | w::CLOSE) };
     if !known { return Err(w::INVALID); }
     // The client can still write its region: its words are copied before they are read.
     let area = region[..(r.path_len as usize).min(w::PATH_BYTES)].to_vec();
@@ -119,7 +119,7 @@ fn answer(index: usize, binding: Option<&Binding>, r: w::Request, region: &mut [
         if !rest.is_empty() { return Err(w::INVALID); }
         return table(index).remove(handle).map(|_| 0).ok_or(w::BAD_HANDLE);
     }
-    let noted = !matches!(kind, w::STAT | w::LIST | w::READ);
+    let noted = !matches!(kind, w::STAT | w::LIST | w::READ | w::LOCK);
     // RENAME: both handles, then the two paths with a NUL between.
     let (place, to) = if kind == w::RENAME {
         let (second, paths) = w::split_handle(rest).ok_or(w::INVALID)?;
@@ -133,7 +133,7 @@ fn answer(index: usize, binding: Option<&Binding>, r: w::Request, region: &mut [
     let wanted = flags & w::open::RIGHTS;
     let need = match kind {
         w::LIST | w::READ => w::open::READ,
-        w::WRITE | w::TRUNCATE => w::open::WRITE,
+        w::WRITE | w::TRUNCATE | w::SET_TIME => w::open::WRITE,
         w::MKDIR | w::CREATE | w::REMOVE | w::RENAME => w::open::MODIFY,
         // A new handle has no more than the one it is opened through; making the
         // entry changes the folder, and cutting the file changes the file.
@@ -144,6 +144,19 @@ fn answer(index: usize, binding: Option<&Binding>, r: w::Request, region: &mut [
     if flags & w::open::TRUNC != 0 && wanted & w::open::WRITE == 0 { return Err(w::INVALID); }
     if to.as_ref().is_some_and(|t| t.vol != place.vol) { return Err(w::OTHER_DISK); }
     if kind == w::OPEN && table(index).open() >= w::HANDLES_MAX { return Err(w::TOO_MANY); }
+    // An advisory lock names the file itself: its id on the system disk, its path
+    // elsewhere (as a LOCK by path names it), and any holder of either meets it.
+    if kind == w::LOCK {
+        let file = match place.vol {
+            Vol::System => match fs.ok_or(w::UNAVAILABLE)?.open_in(place.base, &place.rel) {
+                Ok(st) if st.kind == sexfs::Kind::File => st.id & !(1 << 63),
+                Ok(_) => return Err(w::IS_DIR),
+                Err(e) => return Err(status(e)),
+            },
+            _ => super::path_lock(&place.path),
+        };
+        return match super::lock_file(index, binding.map_or(0, |b| b.task), r.offset, file) { w::OK => Ok(0), st => Err(st) };
+    }
     let mut plain = r;
     plain.kind = kind;
     let data = &mut region[w::PATH_BYTES..w::CACHE_AT];

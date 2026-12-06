@@ -75,3 +75,17 @@ Fuchsia and WASI do.
 - QEMU (`scripts/program_std_gate.py`): `stdhello` 28 checks (was 22), `chello` 40 (was 32)
   and 43 with the network (was 35), `cxxhello` 32 on the real handles.
 - x17: owed before merge (the file service is x17-facing).
+
+## 2026-12-06: merged with master (autosave, locks, file times, pipes)
+
+- Files: SET_TIME and LOCK take the AT flag too. A LOCK through a handle names the file
+  itself (its id on the system disk, the path elsewhere), so it meets locks taken by
+  path. `fs_service::lock_file` is the shared core.
+- sex-std: open files keep their handle plus master's lock token. `flock`, `futimens`
+  and `File::set_modified` go through the handle. Renames need no path bookkeeping
+  because handles follow them.
+- Writes through a handle commit like WRITE by path (`pend`, then commit at
+  COMMIT_BYTES/COMMIT_AGE). MKDIR/CREATE/REMOVE/RENAME/TRUNCATE/SET_TIME use `settle`.
+- Not yet: a document's `.versions` history follows removes and renames by path only. One
+  done through a folder handle leaves the history where it was.
+- Gate counts: stdhello 36, chello 44 (43 with the network), cxxhello 44.

@@ -113,6 +113,11 @@ def check_manifests(tls, workspace, app, trust=None):
                                       # fork WordCraft's own workspace patches in. None does TLS.
                                       'filetime': {'path': 'vendor/filetime-0.2.29'},
                                       'tar': {'path': 'vendor/tar-0.4.46'},
+                                      # Async Rust in std programs (lane L06): tokio and socket2
+                                      # with Hermit cfgs. Sockets only; neither does TLS and
+                                      # neither is in sex-tls's bare-metal graph.
+                                      'socket2': {'path': 'vendor/socket2-0.6.5'},
+                                      'tokio': {'path': 'vendor/tokio-1.54.1'},
                                       'krilla': {'git': 'https://github.com/storytold/craft-libs',
                                                  'rev': '6e03f65bf45181db77ba6229716e6624db9eb25b'},
                                       # Gestalt (VectorCraft): the hayro PDF reader fork and the
@@ -128,12 +133,7 @@ def check_manifests(tls, workspace, app, trust=None):
                                                       'rev': '481f66d287b2a06845f3667a19daf35f0fe958ed'}}}
     # Reviewed allocation-free split discovery clocks; this does not replace
     # any TLS provider or alter the required existing patch selections.
-    # Sexport (github.com/xirtus/sexport) names these SexOS crates by git address;
-    # inside this tree they are this tree's own. No TLS provider changes.
-    reviewed_patches['https://github.com/Xaebia/sexos'] = {'weft': {'path': 'crates/weft'},
-                                                          'sex-archive': {'path': 'crates/sex-archive'},
-                                                          'sex-fetch': {'path': 'crates/sex-fetch'}}
-    with_neighbor_fix = {**reviewed_patches, 'crates-io': {**reviewed_patches['crates-io'],
+    with_neighbor_fix = {'crates-io': {**reviewed_patches['crates-io'],
                                       'smoltcp': {'path': 'vendor/smoltcp-0.14.0'}}}
     if workspace.get('patch') and workspace.get('patch') not in (reviewed_patches, with_neighbor_fix):
         errors.append('workspace dependency replacement needs TLS policy review: patch')

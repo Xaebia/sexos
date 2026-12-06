@@ -155,34 +155,22 @@ pub enum FillError {
 /// for HTTP Basic sign-ins (`authorization: Basic {{secret nas.lan base64}}` with the
 /// value `user:password`).
 pub const BASE64_SUFFIX: &[u8] = b" base64";
-/// The same placeholder inside an address, whose spaces the request line carries as
-/// `%20` (`?key={{secret%20steampowered.com}}`).
-pub const PLACEHOLDER_OPEN_IN_ADDRESS: &[u8] = b"{{secret%20";
-const BASE64_SUFFIX_IN_ADDRESS: &[u8] = b"%20base64";
 
-/// The next placeholder in `r`: where it starts, how long its opening is, and its
-/// base64 suffix.
-fn next_placeholder(r: &[u8]) -> Option<(usize, usize, &'static [u8])> {
-    let plain = find(r, PLACEHOLDER_OPEN).map(|k| (k, PLACEHOLDER_OPEN.len(), BASE64_SUFFIX));
-    let coded = find(r, PLACEHOLDER_OPEN_IN_ADDRESS).map(|k| (k, PLACEHOLDER_OPEN_IN_ADDRESS.len(), BASE64_SUFFIX_IN_ADDRESS));
-    match (plain, coded) { (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }), (a, b) => a.or(b) }
-}
-
-/// `request` with every `{{secret name}}` (or `{{secret name base64}}`, or either with
-/// `%20` for the space, as in an address) replaced by
+/// `request` with every `{{secret name}}` (or `{{secret name base64}}`) replaced by
 /// `value`. Every placeholder must name this entry, and at least one must be there.
 pub fn fill(request: &[u8], name: &[u8], value: &[u8], max: usize) -> Result<Vec<u8>, FillError> {
     let mut out = Vec::new();
     let mut at = 0;
     let mut found = false;
     let mut coded = Vec::new();
-    while let Some((k, open, suffix)) = next_placeholder(&request[at..]) {
+    while let Some(k) = find(&request[at..], PLACEHOLDER_OPEN) {
         let start = at + k;
-        let inner = start + open;
+        let inner = start + PLACEHOLDER_OPEN.len();
         let Some(len) = find(&request[inner..], PLACEHOLDER_CLOSE) else { wipe(&mut out); wipe(&mut coded); return Err(FillError::Other) };
         let said = &request[inner..inner + len];
         let v: &[u8] = if said == name { value }
-            else if said.strip_suffix(suffix) == Some(name) { if coded.is_empty() { coded = base64(value); } &coded }
+            else if said.strip_suffix(BASE64_SUFFIX) == Some(name) { wipe(&mut coded); coded = base64(value); &coded }
+            else if let Some(sasl) = sasl_form(said, name) { wipe(&mut coded); coded = sasl.encode(value); &coded }
             else { wipe(&mut out); wipe(&mut coded); return Err(FillError::Other); };
         if out.len() + (start - at) + v.len() > max { wipe(&mut out); wipe(&mut coded); return Err(FillError::TooLong); }
         out.extend_from_slice(&request[at..start]);
@@ -195,6 +183,40 @@ pub fn fill(request: &[u8], name: &[u8], value: &[u8], max: usize) -> Result<Vec
     if out.len() + request.len() - at > max { wipe(&mut out); return Err(FillError::TooLong); }
     out.extend_from_slice(&request[at..]);
     Ok(out)
+}
+
+/// What a placeholder may add after the name for a mail sign-in (SASL, RFC 4616 and
+/// Google/Microsoft's XOAUTH2), with the account's user name, which is not secret:
+/// `{{secret mail.example plain me@example.org}}` becomes base64 of
+/// `NUL me@example.org NUL value`, and `{{secret gmail xoauth2 me@gmail.com}}` base64 of
+/// `user=me@gmail.com ^A auth=Bearer value ^A ^A`. The app never holds the encoded
+/// value either, since it carries the secret.
+pub const PLAIN_SUFFIX: &[u8] = b" plain ";
+pub const XOAUTH2_SUFFIX: &[u8] = b" xoauth2 ";
+
+enum Sasl<'a> { Plain(&'a [u8]), XOAuth2(&'a [u8]) }
+impl Sasl<'_> {
+    fn encode(&self, value: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(value.len() + 96);
+        match self {
+            Sasl::Plain(user) => { raw.push(0); raw.extend_from_slice(user); raw.push(0); raw.extend_from_slice(value); }
+            Sasl::XOAuth2(user) => { raw.extend_from_slice(b"user="); raw.extend_from_slice(user); raw.extend_from_slice(b"\x01auth=Bearer "); raw.extend_from_slice(value); raw.extend_from_slice(b"\x01\x01"); }
+        }
+        let out = base64(&raw);
+        wipe(&mut raw);
+        out
+    }
+}
+/// A user name a sign-in placeholder may carry: 1 to 254 printable bytes, no spaces
+/// or braces (an e-mail address or a plain login).
+pub fn valid_user(u: &[u8]) -> bool {
+    !u.is_empty() && u.len() <= 254 && u.iter().all(|c| (0x21..0x7F).contains(c) && !matches!(c, b'{' | b'}'))
+}
+fn sasl_form<'a>(said: &'a [u8], name: &[u8]) -> Option<Sasl<'a>> {
+    let rest = said.strip_prefix(name)?;
+    if let Some(user) = rest.strip_prefix(PLAIN_SUFFIX) { return valid_user(user).then_some(Sasl::Plain(user)); }
+    if let Some(user) = rest.strip_prefix(XOAUTH2_SUFFIX) { return valid_user(user).then_some(Sasl::XOAuth2(user)); }
+    None
 }
 
 fn base64(data: &[u8]) -> Vec<u8> {

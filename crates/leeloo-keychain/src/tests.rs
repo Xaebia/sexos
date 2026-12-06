@@ -40,9 +40,22 @@ fn fill_replaces_only_this_entry() {
     assert_eq!(fill(b"authorization: Basic {{secret nas.lan base64}}\r\n", b"nas.lan", b"user:pass", 128).unwrap(), b"authorization: Basic dXNlcjpwYXNz\r\n".to_vec());
     assert_eq!(fill(b"{{secret nas.lan base64}}", b"nas.lan", b"f", 64).unwrap(), b"Zg==".to_vec());
     assert_eq!(fill(b"{{secret nas.lan hex}}", b"nas.lan", b"f", 64), Err(FillError::Other));
-    assert_eq!(fill(b"GET /x?a=1&key={{secret%20steampowered.com}} HTTP/1.1\r\n\r\n", b"steampowered.com", b"ABC", 4096).unwrap(), b"GET /x?a=1&key=ABC HTTP/1.1\r\n\r\n".to_vec());
-    assert_eq!(fill(b"{{secret%20nas.lan%20base64}} {{secret nas.lan}}", b"nas.lan", b"f", 64).unwrap(), b"Zg== f".to_vec());
-    assert_eq!(fill(b"{{secret%20other}}", b"nas.lan", b"f", 64), Err(FillError::Other));
+}
+
+#[test]
+fn fill_mail_sign_ins() {
+    // AUTHENTICATE PLAIN: base64 of NUL user NUL password (RFC 4616).
+    let line = b"v1 AUTHENTICATE PLAIN {{secret mail.example plain me@example.org}}\r\n";
+    let out = fill(line, b"mail.example", b"hunter2", 1024).unwrap();
+    assert_eq!(out, b"v1 AUTHENTICATE PLAIN AG1lQGV4YW1wbGUub3JnAGh1bnRlcjI=\r\n".to_vec());
+    // XOAUTH2: user=..^Aauth=Bearer token^A^A.
+    let out = fill(b"AUTH XOAUTH2 {{secret gmail xoauth2 a@b.c}}", b"gmail", b"tok", 1024).unwrap();
+    assert_eq!(out, b"AUTH XOAUTH2 dXNlcj1hQGIuYwFhdXRoPUJlYXJlciB0b2sBAQ==".to_vec());
+    // A user name with a space or a brace, or none, is not a placeholder of this entry.
+    assert_eq!(fill(b"{{secret gmail plain }}", b"gmail", b"x", 64), Err(FillError::Other));
+    assert_eq!(fill(b"{{secret gmail plain a b}}", b"gmail", b"x", 64), Err(FillError::Other));
+    assert_eq!(fill(b"{{secret gmailx plain a}}", b"gmail", b"x", 64), Err(FillError::Other));
+    assert!(valid_user(b"me@example.org") && !valid_user(b"a}b") && !valid_user(b""));
 }
 
 #[test]

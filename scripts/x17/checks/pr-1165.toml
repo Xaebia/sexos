@@ -1,0 +1,24 @@
+# PR 1165: sexnet READY (one call for many flows) + SEND takes the whole request.
+# Every tether reply and the screenshot upload go through the new SEND path; the
+# fetch goes through sex-std/sex-app sockets and READY-driven poll.
+name = "pr-1165"
+about = "sexnet READY + whole-request SEND: tether replies, large upload, HTTPS fetch"
+proof = "P3"
+
+[[step]]
+send = "net"
+wait = 6
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+shot = "pr-1165-upload.png"
+
+[[step]]
+send = "fetch https://example.com/ pr1165.html"
+wait = 30
+expect = ['Saved \d+ bytes']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexnet']

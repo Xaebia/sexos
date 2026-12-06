@@ -42,16 +42,41 @@ jobs:
     timeout-minutes: 5
     outputs:
       scope: ${{ steps.scope.outputs.scope }}
+      llvm: ${{ steps.scope.outputs.llvm }}
+      skip: ${{ steps.scope.outputs.skip }}
     steps:
     - uses: actions/checkout@v4
       with:
         # A pull request's merge commit and its base (first parent).
         fetch-depth: 2
     - id: scope
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         scope="$(bash scripts/ci_scope.sh "${{ github.event_name }}")"
+        # With GitHub's merge queue on master, a pull request runs the quick tier
+        # (lite: host regressions, kernel models, build and boot the image once) and
+        # the merge queue runs every gate on each batch (merge_group, scope full).
+        if [[ $scope == full && "${{ github.event_name }}" == pull_request ]] && \
+           [[ "$(gh api "repos/${{ github.repository }}/rules/branches/master" --jq 'any(.[]; .type == "merge_queue")' 2>/dev/null)" == true ]]; then
+          scope=lite
+        fi
         echo "scope=$scope" >> "$GITHUB_OUTPUT"
         echo "CI scope: **$scope**" >> "$GITHUB_STEP_SUMMARY"
+        # Heavy jobs with narrow inputs run on pull requests only when an input changed.
+        llvm="$(bash scripts/ci_paths.sh llvm-sexos "${{ github.event_name }}")"
+        echo "llvm=$llvm" >> "$GITHUB_OUTPUT"
+        echo "Native LLVM cross-build: **$llvm**" >> "$GITHUB_STEP_SUMMARY"
+        # System jobs a pull request that changes only apps does not need (",a,b,").
+        # A merge queue batch compares with the branch it merges into.
+        base=HEAD^1
+        if [[ "${{ github.event_name }}" == merge_group ]]; then
+          base="${{ github.event.merge_group.base_sha }}"
+          git fetch -q --depth=1 origin "$base" || base=unreadable
+        fi
+        skip="$(bash scripts/ci_paths.sh --skips "${{ github.event_name }}" "$base")"
+        echo "skip=$skip" >> "$GITHUB_OUTPUT"
+        echo "Skipped as not needed: **${skip}**" >> "$GITHUB_STEP_SUMMARY"
     - name: Enforce root allowlist (documents-only changes)
       if: steps.scope.outputs.scope == 'docs'
       run: bash scripts/dev/check_root_allowlist.sh --strict
@@ -59,7 +84,7 @@ jobs:
   host:
     name: Host regressions
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    if: needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite'
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-latest' }}
@@ -121,8 +146,12 @@ jobs:
       run: bash scripts/rtc_host_gate.sh
     - name: Rounded window corners and soft shadows (Display decoration pass) on the host
       run: bash scripts/display_decor_host_gate.sh
+    - name: Display library modules (damage regions, cursor plane, glass, pacing, colour) and SilkBar status pills on the host
+      run: bash scripts/display_modules_host_gate.sh
     - name: Deadline scheduling class (earliest first, share of each window) on the host
       run: bash scripts/scheduler_deadline_host_gate.sh
+    - name: SilkBar idle-wake planner (stretched quiet sleeps, clock cadence credit) on the host
+      run: rustc --edition=2021 --test servers/silkbar/src/idle_wake.rs -o "$RUNNER_TEMP/silkbar_idle_wake" && "$RUNNER_TEMP/silkbar_idle_wake"
     - name: Velvet game rules and Weft input integration
       run: cargo test --locked -p velvet --no-default-features
     - name: Moan Weft app and project editing
@@ -139,6 +168,8 @@ jobs:
       run: bash scripts/moan_host_gate.sh
     - name: Bell sound rate conversion on the host
       run: bash scripts/sound_host_gate.sh
+    - name: Input gesture, keymap-layer and pointer modules on the host
+      run: bash scripts/input_modules_host_gate.sh
     - name: Qupid keep-watching logic (episodes, skip and up-next cards) on the host
       run: bash scripts/qupid_host_gate.sh
     - name: Qupid Kodi repositories (addons.xml, versions, dependencies, checksums, addon zips) on the host
@@ -172,7 +203,7 @@ jobs:
     - name: Vegavis, the assistant (Markdown drawing, clock; core tests live in xirtus/Vegavis)
       run: cargo test --locked -p vegavis
     - name: Weft toolkit and Abacus (layout, input, menus, palette, dialogs, tabs, accessibility)
-      run: cargo test --locked -p weft --features color-emoji && cargo test --locked -p abacus --no-default-features && cargo build --locked -p sexport --no-default-features
+      run: cargo test --locked -p weft --features color-emoji && cargo test --locked -p abacus --no-default-features && cargo test --locked -p sexport --no-default-features && cargo test --locked -p valentine --no-default-features
     - name: Signed package format and store catalog
       run: cargo test --locked -p sex-pkg
     - name: Spreadeagle workbook engine and office painting (host)
@@ -228,7 +259,7 @@ jobs:
         cargo test --locked -p sex-pdx --test speech_voice
         cargo test --locked -p sex-pdx --test a11y
     - name: Screen sharing wire, picker layout, bank and Shell custody on the host
-      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image
+      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes
     - name: Tatami settings pages and pointer settings wire on the host
       run: cargo test --locked -p settings && cargo test --locked -p sex-pdx --test pointer_settings
     - name: Denim page compression (compressed RAM codec)
@@ -256,11 +287,11 @@ jobs:
     - name: Web Audio graph (mixing, params, filters, analyser FFT, microphone and stream taps) on the host
       run: cargo test --locked -p sex-webaudio
     - name: Multipass accounts, Shibari keeper (link fixtures, tokens never leave)
-      run: cargo test --locked -p shibari -p sex-multipass -p leeloo-wink -p leeloo-accounts -p leeloo-trousseau -p leeloo-keychain && cargo test --locked -p leeloo-accounts --no-default-features && cargo test --locked -p sex-config --features accounts,trousseau,keychain && cargo test --locked -p sex-pdx --test lock_name --test wink_advert
+      run: cargo test --locked -p shibari -p sex-multipass -p leeloo-wink -p leeloo-accounts -p leeloo-trousseau -p leeloo-keychain && cargo test --locked -p leeloo-accounts --no-default-features && cargo test --locked -p sex-config --features accounts,trousseau,keychain && cargo test --locked -p sex-pdx --test lock_name --test wink_advert --test wink_lock && cargo test --locked -p wink
     - name: Valentine mail (IMAP IDLE + SMTP send-then-receive fixture, MIME, threads)
       run: cargo test --locked -p sex-mail
-    - name: SexOS filesystem check and repair (injected faults)
-      run: cargo test --locked --release -p sexfs --features repair --lib
+    - name: SexOS filesystem check and repair (injected faults), versions kept on save
+      run: cargo test --locked --release -p sexfs --features repair --lib && cargo test --locked --release -p sexfs --test keep_versions && cargo test --locked -p sex-pdx --test versions
     - name: SexOS filesystem against a model (small and at scale, verify after every operation), power cuts, atomic replace and the overwrite regression (negative controls)
       run: bash scripts/sexfs_host_gate.sh
     - name: Corset disks, GPT editor, FAT32/exFAT/SexFS formatters, SMART and BDSM encryption on the host
@@ -283,6 +314,9 @@ jobs:
         sudo usermod -p '*' "$USER"
         cargo test --locked -p sex-wg
         cargo test --locked -p sex-ssh
+        # sexgate: the real OpenSSH sftp and ssh clients against the daemon core, and
+        # the xsh client core against its xsh server.
+        cargo test --locked -p sexgate-core
     - name: Loom network places (SFTP via real OpenSSH, WebDAV, S3 with SigV4) on the host
       run: |
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-server openssh-sftp-server
@@ -366,7 +400,8 @@ jobs:
   truth:
     name: Host kernel-model regressions (${{ matrix.shard }}/3)
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: (needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite') && !contains(needs.changes.outputs.skip, ',truth,')
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-latest' }}
@@ -401,6 +436,7 @@ jobs:
     outputs:
       # The jobs that test this image run only when every gate runs.
       full: ${{ needs.changes.outputs.scope == 'full' }}
+      skip: ${{ needs.changes.outputs.skip }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -465,6 +501,39 @@ jobs:
         path: ${{ runner.temp }}/sexbuild-runtime
         if-no-files-found: ignore
 
+  editions:
+    # docs/EDITIONS.md: every edition is cut from the image job's build, same kernel.
+    name: Editions (Ultralight boots at 2 GiB, Server at 1 GiB, every edition within budget)
+    runs-on: ubuntu-latest
+    needs: image
+    if: needs.image.outputs.full == 'true'
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/setup
+    - uses: ./.github/actions/image
+    - name: Every edition composes within its budget
+      run: python3 scripts/compose_edition.py --report
+    - name: Compose the Ultralight image
+      run: python3 scripts/compose_edition.py ultralight --out "$RUNNER_TEMP/editions/ultralight" --iso
+    - name: Ultralight boots to the desktop with 2 GiB of RAM
+      run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --sizes 2G --panels '' --out "$RUNNER_TEMP/editions/ram"
+    - name: Compose the Server image
+      run: python3 scripts/compose_edition.py server --out "$RUNNER_TEMP/editions/server" --iso
+    - name: Server boots to its console with 1 GiB of RAM
+      run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/server/sexos-server.iso" --sizes 1G --panels '' --out "$RUNNER_TEMP/editions/ram-server"
+    - uses: actions/upload-artifact@v4
+      if: ${{ !cancelled() }}
+      with:
+        name: sexos-editions
+        path: |
+          ${{ runner.temp }}/editions/ultralight/sexos-ultralight.iso
+          ${{ runner.temp }}/editions/ram
+          ${{ runner.temp }}/editions/server/sexos-server.iso
+          ${{ runner.temp }}/editions/ram-server
+        if-no-files-found: ignore
+        retention-days: 2
+
   boot:
     name: Boot and runtime gates
     runs-on: ubuntu-latest
@@ -501,6 +570,8 @@ jobs:
       run: |
         truncate -s 1G "$RUNNER_TEMP/blank-programs.img"
         python3 scripts/program_std_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/programs-std"
+    - name: sexgate serves SFTP to the real OpenSSH client and xsh to the real xsh client, held to the key's caps
+      run: python3 scripts/sexgate_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/sexgate"
     - name: Zebra LLM engine (pull over the network, info, OpenAI API serve)
       run: |
         # Zebra's tiny-llama test model, made by Zebra's own fixture script at the pinned commit.
@@ -583,14 +654,26 @@ jobs:
         SEXOS_GATE_ACCEL=kvm SEXOS_GATE_CPU=host SEXOS_GATE_CORES=4 python3 scripts/program_avx_gate.py --copies 4 --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/avx-kvm-4"
         out="$RUNNER_TEMP/sexos-runtime/kvm-bench"
         for run in 1 2 3; do
-          python3 scripts/program_bench_gate.py --accel kvm --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$out/1core-pku-$run"
+          python3 scripts/program_bench_gate.py --accel kvm --scoreboard-extras --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$out/1core-pku-$run"
           python3 scripts/program_bench_gate.py --accel kvm --no-pku --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$out/1core-nopku-$run"
           SEXOS_GATE_CORES=4 python3 scripts/program_bench_gate.py --accel kvm --no-pku --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$out/4core-nopku-$run"
         done
-        python3 scripts/bench_median.py "$out"
+        # App launch to first frame on KVM (3 runs of jot).
+        SEXOS_GATE_ACCEL=kvm SEXOS_GATE_CPU=host python3 scripts/program_start_gate.py --programs jot --runs 3 --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$out/start-kvm"
         # IPC v2 endpoints on the real CPU (kernel pass 2, K1a): 1 core with PKU, 4 cores.
         SEXOS_GATE_ACCEL=kvm SEXOS_GATE_CPU=host python3 scripts/ipc_v2_runtime_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/ipc2-kvm-1"
         SEXOS_GATE_ACCEL=kvm SEXOS_GATE_CPU=host SEXOS_GATE_CORES=4 python3 scripts/ipc_v2_runtime_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/ipc2-kvm-4"
+        # Ubuntu Linux baseline on the same KVM machine (-cpu host, 1 and 4 cores, median of 3).
+        sudo chmod a+r /boot/vmlinuz-* 2>/dev/null || true
+        python3 tools/bench/linux/run_kvm.py --accel kvm --runs 3 --cores 1,4 --out "$out"
+        python3 scripts/bench_median.py "$out" \
+          --boot-times "$RUNNER_TEMP/sexos-runtime/boot-time-kvm-4/boot-times.json" \
+          --start-times "$out/start-kvm/start-times.json" \
+          --ipc2-1core "$RUNNER_TEMP/sexos-runtime/ipc2-kvm-1/ipc2.json" \
+          --ipc2-4core "$RUNNER_TEMP/sexos-runtime/ipc2-kvm-4/ipc2.json" \
+          --scoreboard-md "$out/SCOREBOARD.md" \
+          --scoreboard-md docs/perf/SCOREBOARD.md \
+          --summary
     - name: Preserve runtime evidence
       if: ${{ !cancelled() }}
       uses: actions/upload-artifact@v4
@@ -686,7 +769,8 @@ jobs:
     name: Disks, power and fuzzing
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',devices,')
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
@@ -781,7 +865,8 @@ jobs:
     name: Crossdress Linux in a Drag VM
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',crossdress-linux,')
     timeout-minutes: 50
     steps:
     - uses: actions/checkout@v4
@@ -903,7 +988,8 @@ jobs:
   profiles:
     name: Proof builds (${{ matrix.gate }})
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',profiles,')
     runs-on: ubuntu-latest
     # A Cargo.lock change (crates added or removed) misses the exact build cache and
     # rebuilds cold, which takes ~45 minutes here; 40 left such PRs no way to pass.
@@ -1005,7 +1091,8 @@ jobs:
     name: Memory, lazy stacks and a heap twice the RAM (1G and 12G)
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',denim-double,')
     # The 12 GiB proof fills ~36 GiB and reads it back: hours, not minutes. It runs
     # only on the daily schedule and by hand, with the job's longest budget.
     timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 355 || 60 }}
@@ -1327,7 +1414,8 @@ jobs:
     name: Desktop latency (key to pixel, launch, resize, file open; KVM)
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',latency,')
     timeout-minutes: 50
     steps:
     - uses: actions/checkout@v4
@@ -1355,7 +1443,8 @@ jobs:
   llvm-sexos:
     name: Native LLVM tools cross-build (host proof)
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    # Pull requests run it only when one of its inputs changed (scripts/ci_paths.conf).
+    if: needs.changes.outputs.scope == 'full' && needs.changes.outputs.llvm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -1488,7 +1577,7 @@ jobs:
 
   build:
     if: ${{ !cancelled() }}
-    needs: [changes, host, truth, image, boot, web, desktop, devices, crossdress-linux, programs, media, editor, crash, profiles, input-payload-proof, js-jit, recording, productivity, terminal-editor, documents-pictures, reading, places, leaks, latency, denim-double, wild-linker, llvm-sexos]
+    needs: [changes, host, truth, image, editions, boot, web, desktop, devices, crossdress-linux, programs, media, editor, crash, profiles, input-payload-proof, js-jit, recording, productivity, terminal-editor, documents-pictures, reading, places, leaks, latency, denim-double, wild-linker, llvm-sexos]
     runs-on: ubuntu-latest
     steps:
     # Every job must pass. A job may be skipped only when the scope leaves it out:
@@ -1499,8 +1588,11 @@ jobs:
         r = {k: v['result'] for k, v in json.load(sys.stdin).items()}
         scope = '${{ needs.changes.outputs.scope }}'
         print('scope', scope, r)
-        ok = r.pop('changes') == 'success' and scope in ('full', 'smoke', 'docs')
-        needed = {'full': set(r), 'smoke': {'image'}, 'docs': set()}.get(scope, set(r))
+        ok = r.pop('changes') == 'success' and scope in ('full', 'lite', 'smoke', 'docs')
+        needed = {'full': set(r), 'lite': {'host', 'truth', 'image'}, 'smoke': {'image'}, 'docs': set()}.get(scope, set(r))
+        # Narrowed heavy jobs (scripts/ci_paths.conf) may be skipped when their inputs did not change.
+        if '${{ needs.changes.outputs.llvm }}' != 'true': needed.discard('llvm-sexos')
+        needed -= set(filter(None, '${{ needs.changes.outputs.skip }}'.split(',')))
         ok = ok and all(v == 'success' or (v == 'skipped' and k not in needed) for k, v in r.items())
         sys.exit(not ok)"
 
@@ -1508,7 +1600,8 @@ jobs:
     name: Experimental JS JIT and W^X (${{ matrix.cores }} cores)
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',js-jit,')
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -1749,7 +1842,8 @@ jobs:
   input-payload-proof:
     name: Diagnostic keyboard payload proof (UNSAFE)
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',input-payload-proof,')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

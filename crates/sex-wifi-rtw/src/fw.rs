@@ -133,6 +133,75 @@ impl<'a> Container<'a> {
     }
 }
 
+/// Elements start on this boundary after the last image.
+pub const ELEMENT_ALIGN: usize = 16;
+/// An element's fixed header (id, size, version, aid, reserved) plus the
+/// 8-byte prefix every element body starts with; `size` counts what follows.
+const ELEMENT_HDR: usize = 32;
+/// Where the element-specific part (the union) starts in an element.
+const ELEMENT_UNION: usize = 24;
+
+/// Element ids (Linux `enum rtw89_fw_element_id`) this driver reads.
+pub mod element {
+    pub const BB_REG: u32 = 2;
+    pub const BB_GAIN: u32 = 3;
+    pub const RADIO_A: u32 = 4;
+    pub const RADIO_B: u32 = 5;
+    pub const RF_NCTL: u32 = 8;
+}
+
+/// A data element appended to a container after its images (parameter
+/// tables, power limits, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Element<'a> {
+    pub id: u32,
+    pub version: [u8; 4],
+    /// Chip variant this element is for; 0 means any.
+    pub aid: u16,
+    /// From the element's union on: an 8-byte prefix, then `size` bytes.
+    pub body: &'a [u8],
+}
+
+/// Walks the elements the way rtw89 does: from the end of the last image
+/// (aligned to 16) while a whole header still fits, stopping at an element
+/// whose size runs to or past the end of the file.
+#[derive(Clone, Debug)]
+pub struct Elements<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Iterator for Elements<'a> {
+    type Item = Element<'a>;
+    fn next(&mut self) -> Option<Element<'a>> {
+        let d = self.data;
+        if self.at == 0 || self.at.checked_add(ELEMENT_HDR)? >= d.len() { return None; }
+        let id = le32(d, self.at).ok()?;
+        let size = le32(d, self.at + 4).ok()? as usize;
+        if self.at.checked_add(size)? >= d.len() { self.at = 0; return None; }
+        // Linux would read on past the file here; we stop instead.
+        let Some(body) = d.get(self.at + ELEMENT_UNION..self.at + ELEMENT_HDR + size) else { self.at = 0; return None };
+        let e = Element {
+            id,
+            version: [d[self.at + 8], d[self.at + 9], d[self.at + 10], d[self.at + 11]],
+            aid: le16(d, self.at + 12).ok()?,
+            body,
+        };
+        self.at = (self.at + ELEMENT_HDR + size).next_multiple_of(ELEMENT_ALIGN);
+        Some(e)
+    }
+}
+
+impl<'a> Container<'a> {
+    /// The elements after the images. A legacy file has none.
+    pub fn elements(&self) -> Elements<'a> {
+        if self.is_legacy() { return Elements { data: self.data, at: 0 }; }
+        let last = self.entries().last();
+        let at = last.map_or(0, |e| (e.offset as usize + e.size as usize).next_multiple_of(ELEMENT_ALIGN));
+        Elements { data: self.data, at }
+    }
+}
+
 /// What the efuse says about secure boot. `None` (blank efuse) on most retail
 /// parts; the service fills this from the efuse map once that reader exists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -227,7 +296,7 @@ impl<'a> Image<'a> {
             let (s0, s1, s2) = (le32(fw, h)?, le32(fw, h + 4)?, le32(fw, h + 8)?);
             let checksum = s1 & (1 << 28) != 0;
             let len = bits(s1, 23, 0) + if checksum { SECTION_CHECKSUM_LEN } else { 0 };
-            let body = fw.get(at..at + len as usize).ok_or(Error::Size)?;
+            let body = fw.get(at..at.checked_add(len as usize).ok_or(Error::Size)?).ok_or(Error::Size)?;
             let kind = bits(s1, 27, 24) as u8;
             let mut sec = Section { kind, dl_addr: s0 & 0x1fff_ffff, redownload: s1 & (1 << 29) != 0,
                 checksum, body, mssc: 0, key: None, ignore: false };
@@ -237,7 +306,7 @@ impl<'a> Image<'a> {
                 trailer = security(fw, at, len, &mut sec, secure, &mut have_security)?;
             }
             img.sections[i] = sec;
-            at += (len + trailer) as usize;
+            at = len.checked_add(trailer).and_then(|n| at.checked_add(n as usize)).ok_or(Error::Truncated)?;
         }
         if at != fw.len() { return Err(Error::Size); }
         Ok(img)
@@ -261,8 +330,8 @@ impl<'a> Image<'a> {
 /// and sets `key`/`ignore` the way the chip's boot ROM expects.
 fn security<'a>(fw: &'a [u8], at: usize, len: u32, sec: &mut Section<'a>, secure: Option<SecureBoot>, have: &mut bool) -> Result<u32, Error> {
     if sec.mssc & 0xff == FORMATTED_MSSC {
-        let pool = at + len as usize;
-        let hdr = fw.get(pool..pool + MSS_POOL_HDR).ok_or(Error::Truncated)?;
+        let pool = at.checked_add(len as usize).ok_or(Error::Truncated)?;
+        let hdr = fw.get(pool..pool.checked_add(MSS_POOL_HDR).ok_or(Error::Truncated)?).ok_or(Error::Truncated)?;
         if hdr[..8] != MSS_SIGNATURE || hdr[20] != 0 { return Err(Error::KeyPool); }
         let key_raw_offset = le32(hdr, 12)?;
         let defen = hdr[16] != 0;
@@ -270,13 +339,15 @@ fn security<'a>(fw: &'a [u8], at: usize, len: u32, sec: &mut Section<'a>, secure
         let keypairs = le16(hdr, 22)? as u32;
         let cust_max = le16(hdr, 24)? as u32;
         let key_max = le16(hdr, 26)? as u32;
-        let mut table = (key_max * cust_max * dev_max) >> 3;
-        if defen { table += MSS_DEFKEYSETS_SIZE; }
-        if table + MSS_POOL_HDR as u32 != key_raw_offset { return Err(Error::KeyPool); }
+        // Linux computes these in u32 and lets a hostile file wrap them; refuse instead.
+        let mut table = key_max.checked_mul(cust_max).and_then(|n| n.checked_mul(dev_max)).ok_or(Error::Truncated)? >> 3;
+        if defen { table = table.checked_add(MSS_DEFKEYSETS_SIZE).ok_or(Error::Truncated)?; }
+        if table.checked_add(MSS_POOL_HDR as u32) != Some(key_raw_offset) { return Err(Error::KeyPool); }
         // Signature length (bytes/4) sits at offset 60 of the section body.
         let sig = (le16(fw, at + 60)? as u32) >> 2;
         let sig = if sig == 0 { 512 } else { sig };
-        let trailer = MSS_POOL_HDR as u32 + table + keypairs * sig;
+        let trailer = keypairs.checked_mul(sig).and_then(|n| n.checked_add(table)).and_then(|n| n.checked_add(MSS_POOL_HDR as u32))
+            .ok_or(Error::Truncated)?;
         if let Some(s) = secure {
             let want = le32(fw, at + 58)?; // sb_sel_ver, at body offset 58
             if want != 0 && want != s.sb_sel_mgn {
@@ -294,16 +365,18 @@ fn security<'a>(fw: &'a [u8], at: usize, len: u32, sec: &mut Section<'a>, secure
             let (byte, bit) = ((sel >> 3) as usize, sel & 7);
             if byte >= rmp.len() || rmp[byte] & (1 << bit) == 0 { sec.ignore = true; return Ok(trailer); }
             let idx = rmp[..byte].iter().map(|b| b.count_ones()).sum::<u32>() + (rmp[byte] & ((1u8 << bit) - 1)).count_ones();
-            let k = pool + key_raw_offset as usize + (sig * idx) as usize;
-            sec.key = Some(fw.get(k..k + sig as usize).ok_or(Error::Truncated)?);
+            let k = sig.checked_mul(idx).and_then(|n| pool.checked_add(key_raw_offset as usize)?.checked_add(n as usize)).ok_or(Error::Truncated)?;
+            sec.key = Some(fw.get(k..k.checked_add(sig as usize).ok_or(Error::Truncated)?).ok_or(Error::Truncated)?);
         }
         if *have { sec.ignore = true; } else { *have = true; }
         Ok(trailer)
     } else {
-        let trailer = sec.mssc * SECURITY_SIGLEN;
+        // FWSECTION_HDR_W2_MSSC is the whole word 2 in Linux too (GENMASK(31, 0)); a
+        // hostile count must not wrap the trailer length.
+        let trailer = sec.mssc.checked_mul(SECURITY_SIGLEN).ok_or(Error::Truncated)?;
         if let Some(s) = secure {
             if s.mss_idx >= sec.mssc { return Err(Error::MssSlot(s.mss_idx, sec.mssc)); }
-            let k = at + len as usize + (s.mss_idx * SECURITY_SIGLEN) as usize;
+            let k = at + len as usize + (s.mss_idx * SECURITY_SIGLEN) as usize; // mss_idx < mssc, so no wrap
             sec.key = Some(fw.get(k..k + SECURITY_SIGLEN as usize).ok_or(Error::Truncated)?);
         }
         *have = true;
