@@ -15,3 +15,15 @@ The x17 tether dropped during pulls sent in 6 KiB chunks (12 KiB hex lines) afte
 - apps/stdnet-async: `TCP 8 MiB in 12 KiB writes` (the tether's pattern) through the
   echo service, content checked, `[stdnet-async.stream] bytes= ms=`; the gate needs
   13/13 and shows `[net.open.closed]` lines when a check fails.
+
+Second commit (asked for after Stream Tube on image 380 showed connect_ms 3.6-4.9 s and
+~3 Mbit/s with many empty receives):
+- `[net.engine] rx_in= tx_out= d_rx= d_tx= rx_held= rx_peak= tx_peak= cap= link_tx_full= wifi=`
+  every 10 s while frames move (`Engine::engine_report`; `link_tx_full` = times the Wi-Fi
+  TX ring had no room for a frame).
+- `[net.open.slow_connect] flow= ms= peer= tx_queued=` once when a CONNECT took 1 s or more
+  to leave Opening (sexnet's side of a client's connect_ms; ARP and SYN retries included).
+- Behaviour change: the stack now takes a received frame while its TX queue holds up to
+  twice the burst capacity (was: none once the queue was full). A received frame's reply is
+  at most an ACK, and refusing it also held back the ACKs that open the send window, so a
+  busy Wi-Fi TX ring starved receives and could time a sending flow out.

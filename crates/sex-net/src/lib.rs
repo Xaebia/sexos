@@ -65,11 +65,14 @@ impl Frame{
 }
 struct Adapter{rx:alloc::collections::VecDeque<Frame>,tx:alloc::collections::VecDeque<Frame>,capacity:usize,
     /// Times the stack could not take a received frame because the TX queue was full (diagnostics).
-    rx_held:u64}
+    rx_held:u64,
+    /// Diagnostics for `[net.engine]`: frames into and out of the stack, and the deepest
+    /// each queue got since the last report.
+    rx_in:u64,tx_out:u64,rx_peak:usize,tx_peak:usize}
 impl Adapter{
     fn new(capacity:usize)->Self{
         let cap=capacity.clamp(1,ADAPTER_MAX_BURST);
-        Self{rx:alloc::collections::VecDeque::with_capacity(cap),tx:alloc::collections::VecDeque::with_capacity(cap),capacity:cap,rx_held:0}
+        Self{rx:alloc::collections::VecDeque::with_capacity(cap),tx:alloc::collections::VecDeque::with_capacity(cap),capacity:cap,rx_held:0,rx_in:0,tx_out:0,rx_peak:0,tx_peak:0}
     }
     fn capacity(&self)->usize{self.capacity}
     fn set_capacity(&mut self,capacity:usize){
@@ -86,7 +89,7 @@ impl Adapter{
         if self.rx_is_full(){return Err(Error::Busy);}
         self.rx.push_back(frame);Ok(())
     }
-    fn pop_tx(&mut self)->Option<Frame>{self.tx.pop_front()}
+    fn pop_tx(&mut self)->Option<Frame>{let f=self.tx.pop_front();if f.is_some(){self.tx_out+=1;}f}
     fn has_tx(&self)->bool{!self.tx.is_empty()}
     fn retain_tx<F:FnMut(&Frame)->bool>(&mut self,f:F){self.tx.retain(f);}
     fn clear(&mut self){self.rx.clear();self.tx.clear();}
@@ -107,8 +110,13 @@ impl Device for Adapter{
     type RxToken<'a>=Receive where Self:'a;
     type TxToken<'a>=Transmit<'a> where Self:'a;
     fn receive(&mut self,_:Instant)->Option<(Receive,Transmit<'_>)>{
-        if self.tx.len()>=self.capacity{if !self.rx.is_empty(){self.rx_held+=1;}return None;}
-        Some((Receive(self.rx.pop_front()?),Transmit(&mut self.tx,self.capacity)))
+        // A received frame may still be taken while the TX queue is full, up to twice
+        // its capacity: its reply is at most an ACK, and refusing it would also hold back
+        // the ACKs that free the send window while the link's TX ring is busy.
+        self.tx_peak=self.tx_peak.max(self.tx.len());self.rx_peak=self.rx_peak.max(self.rx.len());
+        if self.tx.len()>=self.capacity*2{if !self.rx.is_empty(){self.rx_held+=1;}return None;}
+        let frame=self.rx.pop_front()?;self.rx_in+=1;
+        Some((Receive(frame),Transmit(&mut self.tx,self.capacity*2)))
     }
     fn transmit(&mut self,_:Instant)->Option<Transmit<'_>>{
         if self.tx.len()>=self.capacity{None}else{Some(Transmit(&mut self.tx,self.capacity))}
@@ -720,6 +728,12 @@ impl<'a> Engine<'a>{
     pub fn set_burst_capacity(&mut self,capacity:usize){self.adapter.set_capacity(capacity);}
     pub fn rx_queued(&self)->usize{self.adapter.rx_len()}
     pub fn tx_queued(&self)->usize{self.adapter.tx_len()}
+    /// For `[net.engine]`: (frames into the stack, frames out of it, received frames
+    /// held for TX room, deepest RX queue, deepest TX queue, capacity). The peaks
+    /// restart after each call.
+    pub fn engine_report(&mut self)->(u64,u64,u64,usize,usize,usize){
+        let a=&mut self.adapter;let r=(a.rx_in,a.tx_out,a.rx_held,a.rx_peak,a.tx_peak,a.capacity);a.rx_peak=0;a.tx_peak=0;r
+    }
     pub fn submit_frame(&mut self,bytes:&[u8])->Result<(),Error>{
         if self.stopped{return Err(Error::Stopped);}if self.adapter.rx_is_full(){return Err(Error::Busy);}
         if !(14..=MAX_FRAME).contains(&bytes.len()){return Err(Error::Length);}
