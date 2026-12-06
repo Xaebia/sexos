@@ -526,6 +526,7 @@ impl Ui {
             let (w, h) = { let (w, h) = window.size(); (w as i32, h as i32) };
             match window.next() {
                 Event::Close => {
+                    if doc::close_repeat(self.close_declined) { sex_std::record("[gestalt.close.repeat] ignored=1"); continue; }
                     // Unsaved changes: ask first (Shell's next Close is final).
                     if self.d.dirty() && !self.close_declined {
                         doc::decline_close(window);

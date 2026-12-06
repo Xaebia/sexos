@@ -1980,6 +1980,7 @@ impl Ui {
             match event {
                 // A cell being typed into counts: commit it, then keep.
                 Event::Close => {
+                    if doc::close_repeat(self.close_declined) { sex_std::record("[spreadeagle.close.repeat] ignored=1"); continue; }
                     self.commit();
                     // Unsaved changes: ask first (Shell's next Close is final).
                     if self.book.dirty() && !self.close_declined {

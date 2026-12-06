@@ -1851,6 +1851,7 @@ impl Ui {
             };
             match event {
                 Event::Close => {
+                    if doc::close_repeat(self.close_declined) { sex_std::record("[assuit.close.repeat] ignored=1"); continue; }
                     // Unsaved changes: ask first (Shell's next Close is final).
                     if self.book.dirty() && !self.close_declined && !self.closing_after_keep_failure {
                         doc::decline_close(window);

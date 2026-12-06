@@ -1260,7 +1260,8 @@ pub fn main() {
             let changed = match window.next() {
                 Event::Close => {
                     // Unsaved changes: ask first (Shell's next Close is final).
-                    if viewer.modified() && !viewer.close_declined {
+                    if doc::close_repeat(viewer.close_declined) { sex_std::record("[pdf.close.repeat] ignored=1"); true }
+                    else if viewer.modified() && !viewer.close_declined {
                         doc::decline_close(window);
                         viewer.close_declined = true;
                         viewer.unsaved = Some(Then::Close);
