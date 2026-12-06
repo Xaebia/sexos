@@ -20,8 +20,17 @@
 //! with their tables in `rfk_tables_8852c`). Above the rings: the receive
 //! path (`rx`: RX descriptors, packets from their segments, release
 //! reports), firmware events and command acks (`c2h`, `link`), the
-//! firmware's capability report (`phycap`), and adding the station
-//! interface (`vif`). It is `no_std`, never
+//! firmware's capability report (`phycap`), adding the station
+//! interface (`vif`), and channel switching (`chan`: the channel as Linux
+//! describes it; `channel`: the MAC/BB/RF channel setup and the channel
+//! calibrations RX DCK, IQK (`iqk`), TSSI (`tssi`, with its thermal tables
+//! from the firmware file or the generated fallback) and DPK (`dpk`), run on
+//! a small register-program engine, `prog`; `txpwr`: the TX power it sets for the channel and the
+//! regulation, with its tables in `txpwr_tables_8852c` or the firmware
+//! file), and the firmware-offloaded scan (`scan`: probe request templates,
+//! the channel list, start / stop, the scan events, the chip state saved and
+//! restored around it; `scan_chan`: the default channel list; `ppdu`: the
+//! signal strength of received frames from the PPDU status reports). It is `no_std`, never
 //! allocates, and every piece is driven one bounded step at a time against a
 //! register trait, so the host tests run it against a simulated chip
 //! (`tests/sim`). The 802.11 frames,
@@ -42,25 +51,40 @@ pub mod fw;
 pub mod h2c;
 pub mod init;
 pub mod init_regs;
+pub mod dpk;
+pub mod iqk;
 pub mod mac;
 pub mod boot;
 pub mod c2h;
+pub mod chan;
+pub mod channel;
+pub mod channel_regs;
 pub mod hostif_regs;
 pub mod link;
 pub mod pcie;
 pub mod phy;
 pub mod phycap;
 pub mod power;
+pub mod prog;
 pub mod regs;
 pub mod rf;
 pub mod rfk;
 pub mod rfk_regs;
 pub mod rfk_tables_8852c;
+pub mod ppdu;
 pub mod rx;
+pub mod scan;
+pub mod scan_chan;
+pub mod scan_regs;
 pub mod seq;
 pub mod start;
 pub mod start_regs;
 pub mod tables_8852c;
+pub mod tssi;
+pub mod tssi_dpk_regs;
+pub mod txpwr;
+pub mod txpwr_regs;
+pub mod txpwr_tables_8852c;
 pub mod vif;
 
 /// Register access to the chip's BAR. The service maps BAR2 (the MMIO BAR of

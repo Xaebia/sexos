@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Calls, answers and kernel events over a domain's inbox: the production
-# kernel/src/ipc/mailbox.rs and kernel/src/ipc_v2/inbox.rs on the host, the shape of
+# kernel/src/ipc/mailbox.rs and crates/sex-kernel-rules/src/ipc_v2/inbox.rs on the host, the shape of
 # the listen return, and compiled controls that must fail.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,7 +27,7 @@ rustc --edition=2021 -O --test "$ROOT_DIR/tests/ipc_v2_inbox.rs" -o "$TEST_DIR/i
 mutant() { # source old new test-file test
   rm -rf "$TEST_DIR/mutant"; mkdir -p "$TEST_DIR/mutant/kernel/src/ipc" "$TEST_DIR/mutant/kernel/src/ipc_v2" "$TEST_DIR/mutant/tests"
   cp "$ROOT_DIR/kernel/src/ipc/mailbox.rs" "$TEST_DIR/mutant/kernel/src/ipc/"
-  cp "$ROOT_DIR/kernel/src/ipc_v2/inbox.rs" "$TEST_DIR/mutant/kernel/src/ipc_v2/"
+  cp "$ROOT_DIR/crates/sex-kernel-rules/src/ipc_v2/inbox.rs" "$TEST_DIR/mutant/kernel/src/ipc_v2/"
   cp "$ROOT_DIR/tests/$4.rs" "$TEST_DIR/mutant/tests/"
   python3 - "$TEST_DIR/mutant/kernel/src/$1" "$2" "$3" <<'PY'
 import sys

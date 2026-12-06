@@ -269,7 +269,8 @@ fn arrive(port: &Port, work: &mut Work) {
 /// One line per arrived device naming it, the service that owns its kind and how far
 /// that support goes, as BOOT prints for the devices present at start.
 fn census_line(census: &mut sex_hwdb::Census, dev: &PciDevice) {
-    let id = sex_hwdb::Id { vendor: dev.vendor_id, device: dev.device_id, class: dev.class_id, subclass: dev.subclass_id, prog_if: dev.prog_if };
+    // The census never looks at the revision (only a manifest entry may).
+    let id = sex_hwdb::Id { vendor: dev.vendor_id, device: dev.device_id, class: dev.class_id, subclass: dev.subclass_id, prog_if: dev.prog_if, revision: 0 };
     let d = census.add(id);
     let model = if d.model.is_empty() { sex_hwdb::class_name(id.class, id.subclass, id.prog_if) } else { d.model };
     serial_println!("[hw.device] {:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}{:02x}{:02x} {} {} service={} support={}",
