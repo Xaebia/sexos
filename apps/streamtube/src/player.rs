@@ -27,7 +27,19 @@ const STALL_MS: u64 = 300;
 /// Rebuffering ends once every track holds this much ahead (or its end).
 const RESUME_VIDEO: u64 = 8 * PIECE;
 const RESUME_AUDIO: u64 = PIECE;
+/// Failures in a row (no piece arriving between them) before playback gives up.
 const RETRY_LIMIT: u8 = 5;
+/// Failures in one playback before it gives up, even with pieces arriving between:
+/// a connection that keeps half-working must not hold the network forever.
+const FAILURE_BUDGET: u32 = 30;
+/// A media request that receives nothing new for this long is dropped and retried,
+/// instead of holding the network for the transport's 60 s deadline.
+const NET_STALL_MS: u64 = 12_000;
+
+/// The wait before retry `n` (1 = the first): 250 ms doubling to 8 s.
+fn backoff_ms(n: u32) -> u64 {
+    (250u64 << n.saturating_sub(1).min(5)).min(8_000)
+}
 
 pub enum Update {
     Buffering,
@@ -188,6 +200,9 @@ struct Request {
     url: String,
     redirects: u8,
     exchange: net::Exchange,
+    /// Bytes received when they last grew, and when.
+    received: usize,
+    progress_at: u64,
 }
 
 struct Remote {
@@ -195,7 +210,10 @@ struct Remote {
     kind: &'static str,
     request: Option<Request>,
     retry_at: u64,
+    /// Failures since the last piece arrived; only a piece resets it.
     retries: u8,
+    /// Failures in this playback.
+    failures: u32,
 }
 
 impl Remote {
@@ -216,6 +234,8 @@ impl Remote {
             url: url.into(),
             redirects,
             exchange,
+            received: 0,
+            progress_at: sex_pdx::get_ticks(),
         })
     }
 
@@ -226,17 +246,30 @@ impl Remote {
     }
 
     fn retry(&mut self, cache: &mut Cache, at: u64, message: &str) -> Result<(), String> {
-        self.retries += 1;
-        if self.retries > RETRY_LIMIT {
+        self.retries = self.retries.saturating_add(1);
+        self.failures += 1;
+        if self.retries > RETRY_LIMIT || self.failures > FAILURE_BUDGET {
             sex_pdx::serial_record!(
-                "[streamtube.media.failed] track={} offset={} error={}",
+                "[streamtube.media.failed] track={} offset={} retries={} failures={} error={}",
                 self.kind,
                 at,
+                self.retries,
+                self.failures,
                 message
             );
             return Err(message.into());
         }
-        self.retry_at = sex_pdx::get_ticks().saturating_add(150);
+        let wait = backoff_ms(self.retries as u32);
+        sex_pdx::serial_record!(
+            "[streamtube.media.retry] track={} offset={} retry={} failures={} wait_ms={} error={}",
+            self.kind,
+            at,
+            self.retries,
+            self.failures,
+            wait,
+            message
+        );
+        self.retry_at = sex_pdx::get_ticks().saturating_add(wait);
         cache.want(at);
         Ok(())
     }
@@ -248,9 +281,9 @@ impl Remote {
                 .wanted
                 .is_some_and(|at| at < request.at || at >= request.at + PIECE)
         }) {
+            // A seek moved the read elsewhere: drop this piece, but keep any wait a
+            // failing connection earned (the count goes on, too).
             self.cancel(window);
-            self.retries = 0;
-            self.retry_at = 0;
         }
         if self.request.is_none() {
             if sex_pdx::get_ticks() < self.retry_at {
@@ -273,7 +306,26 @@ impl Remote {
         let result = loop {
             match request.exchange.poll(window) {
                 Ok(false) if request.exchange.idle() == 0 && sex_pdx::get_ticks() - begun < 3 => {}
-                Ok(false) => return Ok(()),
+                Ok(false) => {
+                    let now = sex_pdx::get_ticks();
+                    let received = request.exchange.received();
+                    if received != request.received {
+                        request.received = received;
+                        request.progress_at = now;
+                    } else if now.saturating_sub(request.progress_at) >= NET_STALL_MS {
+                        let at = request.at;
+                        sex_pdx::serial_record!(
+                            "[streamtube.media.stalled] track={} offset={} phase={} received={}",
+                            self.kind,
+                            at,
+                            request.exchange.phase(),
+                            received
+                        );
+                        self.cancel(window);
+                        return self.retry(&mut cache.borrow_mut(), at, "The media server stopped sending.");
+                    }
+                    return Ok(());
+                }
                 result => break result,
             }
         };
@@ -484,7 +536,7 @@ impl Hls {
             sex_pdx::serial_record!("[streamtube.live.failed] error={}", message);
             return Err(message.into());
         }
-        self.refresh_at = sex_pdx::get_ticks() + 500;
+        self.refresh_at = sex_pdx::get_ticks() + backoff_ms(self.failures as u32).max(500);
         Ok(())
     }
 
@@ -526,6 +578,7 @@ impl Track {
             request: None,
             retry_at: 0,
             retries: 0,
+            failures: 0,
         };
         remote.request = Some(Remote::start(window, 0, url, 0).map_err(|error| {
             core::str::from_utf8(logged(error))
