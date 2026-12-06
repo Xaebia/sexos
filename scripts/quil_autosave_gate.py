@@ -92,7 +92,7 @@ def _tell(text,start,tag):
  life=[l for l in text().splitlines() if re.search(r'\[(?:app|display\.app|shell\.app|shell\.program|files\.app|files\.program|net\.app|bell\.app|boot\.app)\.',l)][-200:]
  print(f'--- {tag}: program lifecycle lines over the whole run ---',*life,sep='\n',file=sys.stderr)
 
-def boot(iso,disk,out,tag,resolution,*,ready_pattern=r'\[shell.app.registered.reply\] target=15 .*committed=1',disk_pattern=None):
+def boot(iso,disk,out,tag,resolution,*,ready_pattern=r'\[shell.app.registered.reply\] target=15 .*committed=1',disk_pattern=None,settle=True):
  serial=out/f'{tag}-serial.log';sock=Path('/tmp')/f'sex-autosave-{os.getpid()}-{tag}.sock'
  cmd=['qemu-system-x86_64','-M','q35','-cpu',os.environ.get('SEXOS_GATE_CPU','max,+pku,+rdseed'),'-rtc',os.environ.get('SEXOS_GATE_RTC',RTC_NORMAL),'-smp',os.environ.get('SEXOS_GATE_CORES','1'),*(['-accel','kvm']if os.environ.get('SEXOS_GATE_ACCEL')=='kvm'else['-accel','tcg,thread=multi']if os.environ.get('SEXOS_GATE_CORES','1')!='1'else[]),'-m',os.environ.get('SEXOS_GATE_MEMORY','512M'),'-vga','none','-device','VGA,xres='+resolution.replace('x',',yres='),'-device','nec-usb-xhci,id=xhci','-device','usb-tablet,bus=xhci.0',*([]if os.environ.get('SEXOS_GATE_NO_CDROM')else['-cdrom',str(iso)]),*(['-drive','if=pflash,format=raw,readonly=on,file='+os.environ['SEXOS_GATE_FIRMWARE']]if os.environ.get('SEXOS_GATE_FIRMWARE')else[]),*disk_args(disk),'-serial',f'file:{serial}','-qmp',f'unix:{sock},server=on,wait=off','-display','none','-no-reboot','-no-shutdown',*os.environ.get('SEXOS_GATE_NIC','-nic none').split(),*os.environ.get('SEXOS_GATE_DEVICES','').split(),*os.environ.get('SEXOS_GATE_IOMMU','').split()]
  # QEMU writes the serial file from its start without cutting it: an older run's
@@ -135,6 +135,13 @@ def boot(iso,disk,out,tag,resolution,*,ready_pattern=r'\[shell.app.registered.re
   wait(ready_pattern,timeout=180)
   # A quiet (physical) desktop keeps BOOT Linen dormant, so it never publishes the disk.
   if disk_pattern:wait(disk_pattern,timeout=180)
+  # Whorl first reads its session file and reopens the last session's programs; a
+  # `run` typed meanwhile can meet a busy Files region or lose focus to a reopened
+  # window. (BOOT Linen's disk publish used to land after this.) Whorl skips the
+  # read silently when it starts late, so this wait is bounded and not fatal.
+  if settle:
+   try:wait(r'\[spindle\.session\.(?:restored\]|read\] status=\d+ programs=0\b)',timeout=60)
+   except TimeoutError:pass
  except BaseException:
   stop();raise
  def key(name,pattern):s=size();q.key(name);return wait(pattern,s)
