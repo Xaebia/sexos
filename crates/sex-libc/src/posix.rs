@@ -56,16 +56,15 @@ extern "C" {
     fn sys_usleep(usecs: u64);
     // SexOS additions to the interface (crates/sex-std).
     fn sys_rename(from: *const c_char, to: *const c_char) -> i32;
-    fn sys_openat(dirfd: i32, name: *const c_char, flags: i32, mode: i32) -> i32;
-    fn sys_mkdirat(dirfd: i32, name: *const c_char, mode: u32) -> i32;
-    fn sys_unlinkat(dirfd: i32, name: *const c_char, flags: i32) -> i32;
-    fn sys_fstatat(dirfd: i32, name: *const c_char, out: *mut HStat, flags: i32) -> i32;
-    fn sys_renameat(from_fd: i32, from: *const c_char, to_fd: i32, to: *const c_char) -> i32;
     fn sys_fsync(fd: i32) -> i32;
     fn sys_ftruncate(fd: i32, size: i64) -> i32;
     fn sys_pread(fd: i32, buf: *mut u8, len: usize, offset: i64) -> isize;
     fn sys_pwrite(fd: i32, buf: *const u8, len: usize, offset: i64) -> isize;
     fn sys_dup(fd: i32) -> i32;
+    fn sys_sexos_set_mtime(name: *const c_char, seconds: i64) -> i32;
+    fn sys_sexos_fset_mtime(fd: i32, seconds: i64) -> i32;
+    fn sys_sexos_flock(fd: i32, op: i32) -> i32;
+    fn sys_sexos_canonical(name: *const c_char, out: *mut u8, len: usize) -> isize;
     fn sys_yield();
     fn sys_read_entropy(buf: *mut u8, len: usize, flags: u32) -> isize;
 }
@@ -108,7 +107,7 @@ pub fn run(main: unsafe extern "C" fn(c_int, *mut *mut c_char) -> c_int, argv: &
 #[no_mangle]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut ap: ...) -> c_int {
     let mode = if flags & 0o100 != 0 { unsafe { ap.next_arg::<c_int>() } } else { 0 };
-    ret(unsafe { sys_open(path, flags, mode) } as i64) as c_int
+    unsafe { open_path(c_str(path).to_vec(), flags, mode) }
 }
 #[no_mangle]
 pub unsafe extern "C" fn creat(path: *const c_char, mode: c_int) -> c_int {
@@ -116,40 +115,118 @@ pub unsafe extern "C" fn creat(path: *const c_char, mode: c_int) -> c_int {
 }
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
+    folders::forget(fd);
     ret(unsafe { sys_close(fd) } as i64) as c_int
 }
 
 // ---- paths relative to an open folder (openat and friends) -----------------------------
-// A folder descriptor is a handle Files gave this run (`sex_pdx::fs::OPEN`): it names
-// the folder itself. The path of an `*at` call is walked down from that folder, so a
-// rename above it changes nothing and `..` cannot climb out of it (EACCES). AT_FDCWD
-// means the working folder, as usual; an absolute path ignores the descriptor.
+// SexOS paths are names, not inodes: a descriptor opened with O_DIRECTORY remembers the
+// path it was opened by, and `*at` calls join their relative path to it. AT_FDCWD
+// means the working folder, as usual.
 
 const O_DIRECTORY: c_int = 0o200000;
+const AT_FDCWD: c_int = -100;
+const AT_REMOVEDIR: c_int = 0x200;
+
+/// For `fcntl(F_DUPFD*)`: the duplicate names the same folder as `fd`.
+pub(crate) fn folder_dup(fd: c_int, dup: c_int) { folders::copy(fd, dup) }
+
+mod folders {
+    use super::{c_int, Vec};
+    use crate::pthread::spin_lock::Lock;
+    static LOCK: Lock = Lock::new();
+    static mut OPEN: Vec<(c_int, Vec<u8>)> = Vec::new();
+    pub fn remember(fd: c_int, path: Vec<u8>) {
+        let _held = LOCK.lock();
+        let open = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+        open.retain(|(f, _)| *f != fd);
+        open.push((fd, path));
+    }
+    pub fn forget(fd: c_int) {
+        let _held = LOCK.lock();
+        unsafe { (*core::ptr::addr_of_mut!(OPEN)).retain(|(f, _)| *f != fd) };
+    }
+    /// A duplicate `to` of the descriptor `from` names the same folder.
+    pub fn copy(from: c_int, to: c_int) {
+        if to < 0 { return; }
+        match path(from) { Some(p) => remember(to, p), None => forget(to) }
+    }
+    pub fn path(fd: c_int) -> Option<Vec<u8>> {
+        let _held = LOCK.lock();
+        unsafe { (*core::ptr::addr_of!(OPEN)).iter().find(|(f, _)| *f == fd).map(|(_, p)| p.clone()) }
+    }
+}
+
+/// `path` (no NUL) opened with `flags`; folders opened with O_DIRECTORY are remembered,
+/// by their full path: a later `chdir` must not move what the descriptor names.
+unsafe fn open_path(mut path: Vec<u8>, flags: c_int, mode: c_int) -> c_int {
+    path.push(0);
+    let fd = ret(unsafe { sys_open(path.as_ptr().cast(), flags, mode) } as i64) as c_int;
+    if fd >= 0 && flags & O_DIRECTORY != 0 {
+        path.pop();
+        folders::remember(fd, unsafe { anchored(path) });
+    }
+    fd
+}
+
+/// `path` made independent of the working folder: a relative path is joined to it.
+unsafe fn anchored(path: Vec<u8>) -> Vec<u8> {
+    if path.first() == Some(&b'/') || path.first() == Some(&b'@') { return path; }
+    let mut cwd = alloc::vec![0u8; 4096];
+    let n = unsafe { sys_sexos_getcwd(cwd.as_mut_ptr(), cwd.len()) };
+    if n < 0 { return path; }
+    cwd.truncate(cwd.iter().position(|&b| b == 0).unwrap_or(cwd.len()));
+    if cwd.is_empty() { return path; }
+    if !cwd.ends_with(b"/") { cwd.push(b'/'); }
+    cwd.extend_from_slice(&path);
+    cwd
+}
+
+/// `path` as seen from the folder `dirfd`, NUL-terminated; EBADF for a descriptor that
+/// is not an open folder.
+unsafe fn at_path(dirfd: c_int, path: *const c_char) -> Result<Vec<u8>, c_int> {
+    let p = unsafe { c_str(path) };
+    if p.first() == Some(&b'/') || p.first() == Some(&b'@') || dirfd == AT_FDCWD {
+        let mut v = p.to_vec();
+        v.push(0);
+        return Ok(v);
+    }
+    let mut base = folders::path(dirfd).ok_or(9)?;
+    if !base.ends_with(b"/") { base.push(b'/'); }
+    base.extend_from_slice(p);
+    base.push(0);
+    Ok(base)
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mut ap: ...) -> c_int {
     let mode = if flags & 0o100 != 0 { unsafe { ap.next_arg::<c_int>() } } else { 0 };
-    ret(unsafe { sys_openat(dirfd, path, flags, mode) } as i64) as c_int
+    match unsafe { at_path(dirfd, path) } {
+        Ok(mut p) => { p.pop(); unsafe { open_path(p, flags, mode) } }
+        Err(e) => { set_errno(e); -1 }
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
-    ret(unsafe { sys_unlinkat(dirfd, path, flags) } as i64) as c_int
+    match unsafe { at_path(dirfd, path) } {
+        Ok(p) if flags & AT_REMOVEDIR != 0 => unsafe { rmdir(p.as_ptr().cast()) },
+        Ok(p) => unsafe { unlink(p.as_ptr().cast()) },
+        Err(e) => { set_errno(e); -1 }
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: u32) -> c_int {
-    ret(unsafe { sys_mkdirat(dirfd, path, mode) } as i64) as c_int
+    match unsafe { at_path(dirfd, path) } {
+        Ok(p) => unsafe { mkdir(p.as_ptr().cast(), mode) },
+        Err(e) => { set_errno(e); -1 }
+    }
 }
 #[no_mangle]
-pub unsafe extern "C" fn fstatat(dirfd: c_int, path: *const c_char, out: *mut stat, flags: c_int) -> c_int {
-    let mut h: HStat = unsafe { core::mem::zeroed() };
-    let r = unsafe { sys_fstatat(dirfd, path, &mut h, flags) };
-    if r == 0 { to_musl(&h, out); }
-    ret(r as i64) as c_int
-}
-#[no_mangle]
-pub unsafe extern "C" fn renameat(from_fd: c_int, from: *const c_char, to_fd: c_int, to: *const c_char) -> c_int {
-    ret(unsafe { sys_renameat(from_fd, from, to_fd, to) } as i64) as c_int
+pub unsafe extern "C" fn fstatat(dirfd: c_int, path: *const c_char, out: *mut stat, _flags: c_int) -> c_int {
+    match unsafe { at_path(dirfd, path) } {
+        Ok(p) => unsafe { stat(p.as_ptr().cast(), out) },
+        Err(e) => { set_errno(e); -1 }
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
@@ -374,10 +451,63 @@ pub struct FILE {
     taken: usize,
     /// 0 unbuffered, 1 line, 2 full.
     mode: u8,
+    /// `open_memstream` / `fmemopen`: bytes in memory instead of a descriptor.
+    mem: Option<Box<Mem>>,
+}
+
+/// A stream over memory. `grow` (open_memstream) owns a malloc'd buffer the caller
+/// sees through `bufp`/`sizep` after each flush; otherwise (fmemopen) the buffer is
+/// the caller's, `cap` bytes.
+pub struct Mem {
+    buf: *mut u8,
+    len: usize,
+    cap: usize,
+    pos: usize,
+    grow: Option<(*mut *mut c_char, *mut usize)>,
+}
+
+impl Mem {
+    /// Writes at the position, growing the buffer (memstream) or stopping at its end.
+    unsafe fn write(&mut self, bytes: &[u8]) -> usize {
+        let end = self.pos + bytes.len();
+        if let Some((bufp, sizep)) = self.grow {
+            if end + 1 > self.cap {
+                let cap = (end + 1).max(self.cap * 2);
+                let p = unsafe { crate::mem::realloc(self.buf.cast(), cap) }.cast::<u8>();
+                if p.is_null() { return 0; }
+                self.buf = p;
+                self.cap = cap;
+            }
+            if self.pos > self.len { unsafe { core::ptr::write_bytes(self.buf.add(self.len), 0, self.pos - self.len) }; }
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.buf.add(self.pos), bytes.len()) };
+            self.pos = end;
+            self.len = self.len.max(end);
+            unsafe {
+                *self.buf.add(self.len) = 0;
+                *bufp = self.buf.cast();
+                *sizep = self.pos;
+            }
+            bytes.len()
+        } else {
+            let n = bytes.len().min(self.cap.saturating_sub(self.pos));
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.buf.add(self.pos), n) };
+            self.pos += n;
+            self.len = self.len.max(self.pos);
+            // Text mode keeps a NUL after the data when there is room.
+            if self.pos < self.cap { unsafe { *self.buf.add(self.pos) = 0 }; }
+            n
+        }
+    }
+    unsafe fn read(&mut self, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.len.saturating_sub(self.pos));
+        unsafe { core::ptr::copy_nonoverlapping(self.buf.add(self.pos), out.as_mut_ptr(), n) };
+        self.pos += n;
+        n
+    }
 }
 
 const fn console(fd: c_int, mode: u8) -> FILE {
-    FILE { fd, writable: fd != 0, readable: fd == 0, eof: false, error: false, out: Vec::new(), input: Vec::new(), taken: 0, mode }
+    FILE { fd, writable: fd != 0, readable: fd == 0, eof: false, error: false, out: Vec::new(), input: Vec::new(), taken: 0, mode, mem: None }
 }
 static mut STDIN: FILE = console(0, 1);
 static mut STDOUT: FILE = console(1, 1);
@@ -397,6 +527,13 @@ static mut OPEN: Vec<*mut FILE> = Vec::new();
 
 unsafe fn flush_stream(f: *mut FILE) -> c_int {
     let f = unsafe { &mut *f };
+    if let Some(m) = f.mem.as_mut() {
+        let n = unsafe { m.write(&f.out) };
+        let short = n < f.out.len();
+        f.out.clear();
+        if short { f.error = true; set_errno(28); return -1; }
+        return 0;
+    }
     let mut done = 0;
     while done < f.out.len() {
         let n = unsafe { sys_write(f.fd, f.out[done..].as_ptr(), f.out.len() - done) };
@@ -410,7 +547,7 @@ unsafe fn flush_stream(f: *mut FILE) -> c_int {
 /// Read-ahead belongs to where the stream was; writing or seeking first gives it back.
 unsafe fn drop_input(f: &mut FILE) {
     let ahead = f.input.len() - f.taken;
-    if ahead > 0 { unsafe { sys_lseek(f.fd, -(ahead as isize), 1) }; }
+    if let Some(m) = f.mem.as_mut() { m.pos -= ahead; } else if ahead > 0 { unsafe { sys_lseek(f.fd, -(ahead as isize), 1) }; }
     f.input.clear();
     f.taken = 0;
 }
@@ -430,7 +567,10 @@ unsafe fn fill(f: &mut FILE) -> bool {
     if f.fd == 0 { unsafe { flush_stream(core::ptr::addr_of_mut!(STDOUT)) }; }
     if !f.out.is_empty() { unsafe { flush_stream(f) }; }
     f.input.resize(BUF, 0);
-    let n = unsafe { sys_read(f.fd, f.input.as_mut_ptr(), BUF) };
+    let n = match f.mem.as_mut() {
+        Some(m) => (unsafe { m.read(&mut f.input) }) as isize,
+        None => unsafe { sys_read(f.fd, f.input.as_mut_ptr(), BUF) },
+    };
     f.taken = 0;
     if n <= 0 {
         f.input.clear();
@@ -491,11 +631,12 @@ pub unsafe extern "C" fn fclose(f: *mut FILE) -> c_int {
     if f.is_null() { return -1; }
     let r = unsafe { flush_stream(f) };
     let fd = unsafe { (*f).fd };
+    let in_memory = unsafe { (*f).mem.is_some() };
     let open = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
     if let Some(i) = open.iter().position(|p| *p == f) {
         open.swap_remove(i);
         drop(unsafe { Box::from_raw(f) });
-        unsafe { sys_close(fd) };
+        if !in_memory { unsafe { sys_close(fd) }; }
         // A `tmpfile` stream's file goes with it.
         let temps = unsafe { &mut *core::ptr::addr_of_mut!(TEMPS) };
         if let Some(i) = temps.iter().position(|(p, _)| *p == f) {
@@ -570,6 +711,46 @@ pub unsafe extern "C" fn tmpfile() -> *mut FILE {
     f
 }
 
+/// A write-only stream into a growing buffer: after each `fflush`/`fclose`, `*bufp` is
+/// the data with a NUL after it and `*sizep` the position. The caller frees `*bufp`.
+#[no_mangle]
+pub unsafe extern "C" fn open_memstream(bufp: *mut *mut c_char, sizep: *mut usize) -> *mut FILE {
+    if bufp.is_null() || sizep.is_null() { set_errno(crate::EINVAL); return null_mut(); }
+    let buf = unsafe { crate::mem::malloc(BUF) }.cast::<u8>();
+    if buf.is_null() { set_errno(12); return null_mut(); }
+    unsafe { *buf = 0; *bufp = buf.cast(); *sizep = 0; }
+    let f = stream(-1, false, true);
+    unsafe { (*f).mem = Some(Box::new(Mem { buf, len: 0, cap: BUF, pos: 0, grow: Some((bufp, sizep)) })) };
+    f
+}
+
+/// A stream over the caller's `size` bytes (or a private buffer when `buf` is NULL).
+#[no_mangle]
+pub unsafe extern "C" fn fmemopen(buf: *mut c_void, size: usize, mode: *const c_char) -> *mut FILE {
+    let mode = unsafe { c_str(mode) };
+    let Some((_, readable, writable)) = mode_flags(mode) else { set_errno(crate::EINVAL); return null_mut() };
+    if size == 0 { set_errno(crate::EINVAL); return null_mut(); }
+    let buf = if buf.is_null() {
+        let p = unsafe { crate::mem::malloc(size) }.cast::<u8>();
+        if p.is_null() { set_errno(12); return null_mut(); }
+        unsafe { *p = 0 };
+        p
+    } else {
+        buf.cast::<u8>()
+    };
+    let (len, pos) = match mode.first() {
+        Some(b'r') => (size, 0),
+        Some(b'w') => { unsafe { *buf = 0 }; (0, 0) }
+        _ => {
+            let n = (0..size).position(|i| unsafe { *buf.add(i) } == 0).unwrap_or(size);
+            (n, n)
+        }
+    };
+    let f = stream(-1, readable, writable);
+    unsafe { (*f).mem = Some(Box::new(Mem { buf, len, cap: size, pos, grow: None })) };
+    f
+}
+
 // `system`, `posix_spawn`, `waitpid` and `kill`: posix_process.rs.
 
 /// Signals do not exist for a program (no other process can send one, and faults end
@@ -619,7 +800,7 @@ pub unsafe extern "C" fn fread(p: *mut c_void, size: usize, count: usize, f: *mu
     let out = unsafe { core::slice::from_raw_parts_mut(p.cast::<u8>(), want) };
     let mut got = 0;
     while got < want {
-        if s.taken == s.input.len() && want - got >= BUF {
+        if s.taken == s.input.len() && want - got >= BUF && s.mem.is_none() {
             // Large reads go straight to the caller.
             if !s.out.is_empty() { unsafe { flush_stream(f) }; }
             let n = unsafe { sys_read(s.fd, out[got..].as_mut_ptr(), want - got) };
@@ -708,12 +889,21 @@ pub unsafe extern "C" fn fseeko(f: *mut FILE, offset: i64, whence: c_int) -> c_i
     s.input.clear();
     s.taken = 0;
     s.eof = false;
+    if let Some(m) = s.mem.as_mut() {
+        let base = match whence { 0 => 0, 1 => m.pos as i64, 2 => m.len as i64, _ => -1 };
+        let at = base + offset;
+        let limit = if m.grow.is_some() { i64::MAX } else { m.cap as i64 };
+        if base < 0 || at < 0 || at > limit { set_errno(crate::EINVAL); return -1; }
+        m.pos = at as usize;
+        if let Some((_, sizep)) = m.grow { unsafe { *sizep = m.pos.min(m.len) }; }
+        return 0;
+    }
     if unsafe { lseek(s.fd, offset, whence) } < 0 { -1 } else { 0 }
 }
 #[no_mangle]
 pub unsafe extern "C" fn ftello(f: *mut FILE) -> i64 {
     let s = unsafe { &mut *f };
-    let at = unsafe { lseek(s.fd, 0, 1) };
+    let at = match s.mem.as_ref() { Some(m) => m.pos as i64, None => unsafe { lseek(s.fd, 0, 1) } };
     if at < 0 { return -1; }
     at - (s.input.len() - s.taken) as i64 + s.out.len() as i64
 }
@@ -768,7 +958,9 @@ pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: usize, offset:
 }
 #[no_mangle]
 pub unsafe extern "C" fn dup(fd: c_int) -> c_int {
-    ret(unsafe { sys_dup(fd) } as i64) as c_int
+    let d = ret(unsafe { sys_dup(fd) } as i64) as c_int;
+    folders::copy(fd, d);
+    d
 }
 #[no_mangle]
 pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int { unsafe { fsync(fd) } }
@@ -801,15 +993,128 @@ pub unsafe extern "C" fn getentropy(buf: *mut c_void, len: usize) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn dup2(old: c_int, new: c_int) -> c_int {
     if old == new { return new; }
+    folders::forget(new);
     unsafe { sys_close(new) };
     let d = unsafe { sys_dup(old) };
     if d < 0 { return ret(d as i64) as c_int; }
     if d != new { unsafe { sys_close(d) }; set_errno(16); return -1; }
+    folders::copy(old, new);
     new
 }
-/// File times are kept by the store, not set by programs.
+// File times: the modified time is kept (whole seconds); there is no access time.
+fn now_seconds() -> i64 {
+    let mut t = [0i64; 2];
+    unsafe { sys_clock_gettime(1, &mut t) };
+    t[0]
+}
+/// The modified time a `struct timespec[2]` asks for: None to leave it as it is.
+unsafe fn asked_mtime(times: *const [i64; 2]) -> Option<i64> {
+    const UTIME_NOW: i64 = 0x3fff_ffff;
+    const UTIME_OMIT: i64 = 0x3fff_fffe;
+    if times.is_null() { return Some(now_seconds()); }
+    match unsafe { *times.add(1) } { [_, UTIME_OMIT] => None, [_, UTIME_NOW] => Some(now_seconds()), [sec, _] => Some(sec) }
+}
+/// `struct utimbuf { time_t actime, modtime; }`, or NULL for now.
 #[no_mangle]
-pub unsafe extern "C" fn utime(_path: *const c_char, _times: *const c_void) -> c_int { set_errno(crate::ENOSYS); -1 }
+pub unsafe extern "C" fn utime(path: *const c_char, times: *const [i64; 2]) -> c_int {
+    let sec = if times.is_null() { now_seconds() } else { unsafe { (*times)[1] } };
+    ret(unsafe { sys_sexos_set_mtime(path, sec) } as i64) as c_int
+}
+/// `struct timeval[2]` (access, modification), or NULL for now.
+#[no_mangle]
+pub unsafe extern "C" fn utimes(path: *const c_char, times: *const [i64; 2]) -> c_int {
+    let sec = if times.is_null() { now_seconds() } else { unsafe { (*times.add(1))[0] } };
+    ret(unsafe { sys_sexos_set_mtime(path, sec) } as i64) as c_int
+}
+/// `path` is taken from the working folder (`AT_FDCWD`) or is a full path; a path
+/// under another folder's descriptor is refused (`ENOTSUP`: there is no `openat`).
+#[no_mangle]
+pub unsafe extern "C" fn utimensat(dirfd: c_int, path: *const c_char, times: *const [i64; 2], _flags: c_int) -> c_int {
+    if path.is_null() { return ret(-14) as c_int; } // EFAULT
+    if dirfd != -100 && unsafe { *path } as u8 != b'/' { return ret(-95) as c_int; } // ENOTSUP
+    match unsafe { asked_mtime(times) } {
+        Some(sec) => ret(unsafe { sys_sexos_set_mtime(path, sec) } as i64) as c_int,
+        None => { let mut st = core::mem::MaybeUninit::<HStat>::uninit(); ret(unsafe { sys_stat(path, st.as_mut_ptr()) } as i64) as c_int }
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn futimens(fd: c_int, times: *const [i64; 2]) -> c_int {
+    match unsafe { asked_mtime(times) } {
+        Some(sec) => ret(unsafe { sys_sexos_fset_mtime(fd, sec) } as i64) as c_int,
+        None => { let mut st = core::mem::MaybeUninit::<HStat>::uninit(); ret(unsafe { sys_fstat(fd, st.as_mut_ptr()) } as i64) as c_int }
+    }
+}
+/// An advisory lock on an open file: `LOCK_SH` 1, `LOCK_EX` 2, `LOCK_UN` 8, with
+/// `LOCK_NB` 4 to fail with `EWOULDBLOCK` instead of waiting. Held between every open
+/// file of every program until unlocked, closed, or the program ends.
+#[no_mangle]
+pub unsafe extern "C" fn flock(fd: c_int, op: c_int) -> c_int { ret(unsafe { sys_sexos_flock(fd, op) } as i64) as c_int }
+// ---- shared objects (crates/sex-std/src/dl.rs) ------------------------------------------
+
+extern "C" {
+    fn sys_sexos_dlopen(path: *const c_char) -> *mut c_void;
+    fn sys_sexos_dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn sys_sexos_dlclose(handle: *mut c_void) -> c_int;
+    fn sys_sexos_dlerror(out: *mut u8, len: usize) -> usize;
+    fn sys_sexos_dl_provide(name: *const u8, len: usize, address: usize);
+}
+/// The C functions a shared object most often asks its host for, given to the loader
+/// before the first library opens. A program gives more with `sys_sexos_dl_provide`.
+mod dl_exports {
+    extern "C" {
+        #[link_name = "malloc"] pub fn f0(); #[link_name = "calloc"] pub fn f1(); #[link_name = "realloc"] pub fn f2(); #[link_name = "free"] pub fn f3();
+        #[link_name = "strcmp"] pub fn f4(); #[link_name = "strncmp"] pub fn f5(); #[link_name = "strcpy"] pub fn f6(); #[link_name = "strncpy"] pub fn f7();
+        #[link_name = "strchr"] pub fn f8(); #[link_name = "strrchr"] pub fn f9(); #[link_name = "strstr"] pub fn f10(); #[link_name = "strdup"] pub fn f11();
+        #[link_name = "memchr"] pub fn f12(); #[link_name = "printf"] pub fn f13(); #[link_name = "fprintf"] pub fn f14(); #[link_name = "snprintf"] pub fn f15();
+        #[link_name = "puts"] pub fn f16(); #[link_name = "fwrite"] pub fn f17(); #[link_name = "abort"] pub fn f18(); #[link_name = "exit"] pub fn f19();
+        #[link_name = "getenv"] pub fn f20(); #[link_name = "qsort"] pub fn f21(); #[link_name = "strtol"] pub fn f22(); #[link_name = "__errno_location"] pub fn f23();
+    }
+    pub static TABLE: &[(&str, unsafe extern "C" fn())] = &[
+        ("malloc", f0), ("calloc", f1), ("realloc", f2), ("free", f3), ("strcmp", f4), ("strncmp", f5), ("strcpy", f6), ("strncpy", f7),
+        ("strchr", f8), ("strrchr", f9), ("strstr", f10), ("strdup", f11), ("memchr", f12), ("printf", f13), ("fprintf", f14), ("snprintf", f15),
+        ("puts", f16), ("fwrite", f17), ("abort", f18), ("exit", f19), ("getenv", f20), ("qsort", f21), ("strtol", f22), ("__errno_location", f23),
+    ];
+}
+/// Loads the shared object at `path` into this program (`flags` change nothing: every
+/// symbol is bound at once, and a library's symbols serve those loaded after it). NULL
+/// when it cannot: `dlerror` says why. `path` NULL (the program itself) is not supported.
+#[no_mangle]
+pub unsafe extern "C" fn dlopen(path: *const c_char, _flags: c_int) -> *mut c_void {
+    static GIVEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !GIVEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        for (name, f) in dl_exports::TABLE { unsafe { sys_sexos_dl_provide(name.as_ptr(), name.len(), *f as *const () as usize) }; }
+    }
+    unsafe { sys_sexos_dlopen(path) }
+}
+#[no_mangle]
+pub unsafe extern "C" fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void { unsafe { sys_sexos_dlsym(handle, name) } }
+#[no_mangle]
+pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int { unsafe { sys_sexos_dlclose(handle) } }
+/// Why the last `dlopen`, `dlsym` or `dlclose` on this thread failed, or NULL if none did
+/// since the last call. The text is good until the next call from any thread.
+#[no_mangle]
+pub unsafe extern "C" fn dlerror() -> *mut c_char {
+    static mut TEXT: [u8; 384] = [0; 384];
+    let text = &raw mut TEXT as *mut u8;
+    let n = unsafe { sys_sexos_dlerror(text, 383) };
+    if n == 0 { return null_mut(); }
+    unsafe { *text.add(n) = 0 };
+    text as *mut c_char
+}
+
+/// The path in full from the program's folder, which must exist. `resolved` NULL: a
+/// `malloc`ed string the caller frees.
+#[no_mangle]
+pub unsafe extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
+    if path.is_null() { set_errno(22); return null_mut(); }
+    let mut buf = [0u8; 4096];
+    let n = unsafe { sys_sexos_canonical(path, buf.as_mut_ptr(), buf.len()) };
+    if n < 0 { set_errno(-n as c_int); return null_mut(); }
+    let out = if resolved.is_null() { unsafe { crate::mem::malloc(n as usize + 1) as *mut c_char } } else { resolved };
+    if out.is_null() { set_errno(12); return null_mut(); }
+    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), out as *mut u8, n as usize + 1) };
+    out
+}
 /// No signal ever arrives, so waiting for one would never end.
 #[no_mangle]
 pub unsafe extern "C" fn pause() -> c_int { set_errno(crate::ENOSYS); -1 }
