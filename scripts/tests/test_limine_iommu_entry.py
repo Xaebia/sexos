@@ -17,12 +17,21 @@ def entries(text):
     return out
 
 
+# The main entry runs the RTX driver parked (hybrid graphics); the recovery and report
+# entries are the same system without it, so the discrete GPU stays off there.
+GPU = ('CMDLINE=gpu=dormant', 'MODULE_PATH=boot:///servers/sexgpu-nv')
+
+
+def base(e):
+    return [l for l in e['SexOS'] if l not in GPU]
+
+
 class IommuOffEntry(unittest.TestCase):
     def test_entry_matches_main_entry_with_iommu_off(self):
         e = entries((ROOT / 'limine.cfg').read_text())
         off = e['SexOS without DMA protection']
         self.assertIn('CMDLINE=iommu=off', off)
-        self.assertEqual([l for l in off if l != 'CMDLINE=iommu=off'], e['SexOS'])
+        self.assertEqual([l for l in off if l != 'CMDLINE=iommu=off'], base(e))
         self.assertEqual(list(e)[0], 'SexOS', 'the protected entry stays the default')
 
     def test_safe_start_matches_main_entry_with_safe(self):
@@ -30,7 +39,7 @@ class IommuOffEntry(unittest.TestCase):
         e = entries((ROOT / 'limine.cfg').read_text())
         safe = e['SexOS safe start']
         self.assertIn('CMDLINE=safe', safe)
-        self.assertEqual([l for l in safe if l != 'CMDLINE=safe'], e['SexOS'])
+        self.assertEqual([l for l in safe if l != 'CMDLINE=safe'], base(e))
 
     def test_report_entries_match_main_entry_with_autorun(self):
         # apps/spindle reads `autorun` from the kernel's [iommu.boot_options] line.
@@ -38,7 +47,7 @@ class IommuOffEntry(unittest.TestCase):
         for name, cmd in (('SexOS report to the Mac (no typing)', 'CMDLINE=autorun'),
                           ('SexOS safe start, report to the Mac', 'CMDLINE=safe autorun')):
             self.assertIn(cmd, e[name])
-            self.assertEqual([l for l in e[name] if l != cmd], e['SexOS'])
+            self.assertEqual([l for l in e[name] if l != cmd], base(e))
 
 
 if __name__ == '__main__':

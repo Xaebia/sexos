@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""The "SexOS with NVIDIA GPU" entry boots the main system plus sexgpu-nv and its
+"""The main entry runs sexgpu-nv with the RTX parked (gpu=dormant, firmware read after WAKE);
+the "SexOS with NVIDIA GPU" entry boots the main system plus sexgpu-nv and its
 firmware pack (stage N4b), as does its "on demand" twin (RTX parked until woken); no other entry starts it, so they keep the dGPU off."""
 import unittest
 from pathlib import Path
@@ -22,26 +23,30 @@ class NvidiaEntry(unittest.TestCase):
     def setUp(self):
         self.e = entries((ROOT / 'limine.cfg').read_text())
 
-    def test_entry_is_the_main_entry_plus_the_gpu_service(self):
-        nv = self.e['SexOS with NVIDIA GPU']
-        for line in EXTRA:
-            self.assertIn(line, nv)
-        self.assertEqual([l for l in nv if l not in EXTRA], self.e['SexOS'])
+    def test_main_entry_runs_the_gpu_service_parked(self):
+        # Hybrid graphics: the RTX driver on every boot, the card parked until woken; no
+        # firmware module (read from the ESP through Files after WAKE).
+        main = self.e['SexOS']
+        self.assertIn('CMDLINE=gpu=dormant', main)
+        self.assertIn(EXTRA[0], main)
+        self.assertNotIn(EXTRA[1], main)
+        self.assertEqual(list(self.e)[0], 'SexOS')
 
-    def test_on_demand_entry_is_the_nvidia_entry_parked(self):
-        # Hybrid graphics H1: the RTX parked and powered off until woken. No firmware
-        # module: after WAKE the service reads /EFI/SEXOS/NVGSP.PAK through Files.
-        od = self.e['SexOS with NVIDIA GPU on demand']
-        self.assertIn('CMDLINE=gpu=dormant', od)
-        self.assertNotIn(EXTRA[1], od)
-        self.assertEqual([l for l in od if l != 'CMDLINE=gpu=dormant'], [l for l in self.e['SexOS with NVIDIA GPU'] if l != EXTRA[1]])
+    def test_nvidia_entry_is_the_main_entry_powered_with_its_pack(self):
+        nv = self.e['SexOS with NVIDIA GPU']
+        self.assertIn(EXTRA[1], nv)
+        self.assertNotIn('CMDLINE=gpu=dormant', nv)
+        self.assertEqual([l for l in nv if l != EXTRA[1]], [l for l in self.e['SexOS'] if l != 'CMDLINE=gpu=dormant'])
+
+    def test_on_demand_entry_is_the_main_entry(self):
+        # Kept (last entry) so an x17 whose default points at it keeps booting.
+        self.assertEqual(self.e['SexOS with NVIDIA GPU on demand'], self.e['SexOS'])
         self.assertEqual(list(self.e)[-1], 'SexOS with NVIDIA GPU on demand')
 
     def test_only_those_entries_start_the_gpu_service(self):
         for name, lines in self.e.items():
-            if name not in ('SexOS with NVIDIA GPU', 'SexOS with NVIDIA GPU on demand'):
+            if name not in ('SexOS', 'SexOS with NVIDIA GPU', 'SexOS with NVIDIA GPU on demand'):
                 self.assertFalse(any('sexgpu-nv' in l or 'NVGSP.PAK' in l for l in lines), name)
-        self.assertEqual(list(self.e)[0], 'SexOS')
 
     def test_kernel_and_pack_names_agree(self):
         pdx = (ROOT / 'crates/sex-pdx/src/nvidia_gpu.rs').read_text()
