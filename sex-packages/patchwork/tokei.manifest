@@ -1,0 +1,5 @@
+name=tokei
+program=tokei
+version=15.0.0
+summary=Counts lines of code, comments and blanks per language
+license=MIT OR Apache-2.0
