@@ -769,6 +769,114 @@ fn mesa_sentinel(input: u32) -> u32 {
     if input.wrapping_add(1) == OUTPUT_SENTINEL { !OUTPUT_SENTINEL } else { OUTPUT_SENTINEL }
 }
 
+impl<'a> ShaderLaunch<'a> {
+    /// Reuse this channel, after its fixture launch completed, as the first
+    /// NVK v3 context. Requires the verified completed sample (GET = PUT = 1).
+    pub fn into_v3_fixture(self, mmio: &mut impl Mmio) -> Result<V3FixtureChannel<'a>, Error> {
+        let sample = self.sample(mmio)?;
+        if !sample.completed || (sample.gp_get, sample.gp_put) != (1, 1) {
+            return Err(Error::Gsp("v3 fixture needs the completed first launch"));
+        }
+        let mut channel = V3FixtureChannel { command: self.command, userd: self.userd,
+            base: MESA_FIXTURE_VA, put: 1, published: 1 };
+        channel.write_word(V3_RELEASE_OFFSET, 0);
+        Ok(channel)
+    }
+}
+
+/// The service's release word: in the GPU read/write fence page, clear of the
+/// fixture's own fence word.
+const V3_RELEASE_OFFSET: usize = FENCE_OFFSET + 0x40;
+/// Service method slots: the second half of the push page (GPU read-only).
+const V3_SLOT_OFFSET: usize = PUSH_OFFSET + PAGE / 2;
+const V3_SLOT_BYTES: usize = 64;
+const V3_SLOTS: u32 = (PAGE / 2 / V3_SLOT_BYTES) as u32;
+const V3_RING_ENTRIES: u32 = 512;
+
+/// The fixture's channel driven by NVK v3 rings: GPFIFO entries are
+/// appended after the first launch, service methods go in slots in the push
+/// page, and the release word lives in the fence page.
+pub struct V3FixtureChannel<'a> {
+    command: Dma<'a>,
+    userd: CopyUserd<'a>,
+    base: u64,
+    /// Next entry to stage.
+    put: u32,
+    /// GP_PUT as last published.
+    published: u32,
+}
+
+impl V3FixtureChannel<'_> {
+    /// GPU addresses a program may EXEC: the fixture's push words.
+    pub fn exec_span(&self) -> (u64, u64) {
+        (self.base + PUSH_OFFSET as u64, self.base + V3_SLOT_OFFSET as u64)
+    }
+
+    pub fn release_va(&self) -> u64 { self.base + V3_RELEASE_OFFSET as u64 }
+
+    pub fn release_word(&self) -> u32 {
+        let word = read_owned_word(&self.command, V3_RELEASE_OFFSET);
+        fence(Ordering::Acquire);
+        word
+    }
+
+    pub fn put(&self) -> u32 { self.put }
+
+    fn write_word(&mut self, offset: usize, value: u32) {
+        let ptr = unsafe { self.command.cpu.as_mut_ptr().add(offset).cast::<u32>() };
+        unsafe { ptr.write_volatile(value.to_le()) };
+    }
+
+    /// Entries staged or published that the GPU has not fetched yet.
+    pub fn pending(&self, mmio: &mut impl Mmio) -> Result<u32, Error> {
+        let (get, put) = self.userd.snapshot_indices(mmio)?;
+        if put != self.published || get >= V3_RING_ENTRIES {
+            return Err(Error::Gsp("unexpected v3 fixture FIFO indices"));
+        }
+        Ok((self.put + V3_RING_ENTRIES - get) % V3_RING_ENTRIES)
+    }
+
+    /// Stage one GPFIFO entry (not yet published). At most V3_SLOTS - 1
+    /// entries may be outstanding, so a service slot is never reused early.
+    pub fn stage_entry(&mut self, mmio: &mut impl Mmio, entry: u64) -> Result<(), Error> {
+        if self.pending(mmio)? + 1 >= V3_SLOTS {
+            return Err(Error::Gsp("v3 fixture ring full"));
+        }
+        let at = RING_OFFSET + self.put as usize * 8;
+        self.write_word(at, entry as u32);
+        self.write_word(at + 4, (entry >> 32) as u32);
+        self.put = (self.put + 1) % V3_RING_ENTRIES;
+        Ok(())
+    }
+
+    /// Stage service methods in the slot of the next entry and the entry
+    /// that fetches them.
+    pub fn stage_service(&mut self, mmio: &mut impl Mmio, words: &[u32]) -> Result<(), Error> {
+        if words.is_empty() || words.len() * 4 > V3_SLOT_BYTES {
+            return Err(Error::Gsp("v3 service methods do not fit a slot"));
+        }
+        let slot = V3_SLOT_OFFSET + (self.put % V3_SLOTS) as usize * V3_SLOT_BYTES;
+        for (index, &word) in words.iter().enumerate() {
+            self.write_word(slot + index * 4, word);
+        }
+        let entry = sex_satin::push::try_gp_entry(self.base + slot as u64, words.len() as u32)
+            .ok_or(Error::Gsp("v3 service entry"))?;
+        self.stage_entry(mmio, entry)
+    }
+
+    /// Publish every staged entry and ring the doorbell.
+    ///
+    /// # Safety
+    /// Every staged entry names memory mapped in this channel's VAS, and the
+    /// caller retains all mappings until the channel is independently stopped.
+    pub unsafe fn publish(&mut self, mmio: &mut impl Mmio) -> Result<(), Error> {
+        fence(Ordering::SeqCst);
+        unsafe { self.userd.publish_and_notify(mmio, self.put)? };
+        self.published = self.put;
+        Ok(())
+    }
+}
+
 fn read_owned_word(command: &Dma<'_>, offset: usize) -> u32 {
     let ptr = unsafe { command.cpu.as_ptr().add(offset).cast::<u32>() };
     u32::from_le(unsafe { ptr.read_volatile() })
@@ -1168,6 +1276,35 @@ mod tests {
         launch.command.cpu[MESA_INPUT_OFFSET..MESA_INPUT_OFFSET + 4].fill(0);
         assert!(matches!(launch.sample(&mut io),
             Err(Error::Gsp("unexpected compute shader readback"))));
+        launch.command.cpu[MESA_INPUT_OFFSET..MESA_INPUT_OFFSET + 4]
+            .copy_from_slice(&R535_ORACLE_INPUT.to_le_bytes());
+
+        // The completed channel becomes the first NVK v3 context.
+        let mut v3 = launch.into_v3_fixture(&mut io).unwrap();
+        assert_eq!(v3.exec_span(), (0x0060_5000, 0x0060_5800));
+        assert_eq!(v3.release_va(), 0x0060_6040);
+        assert_eq!((v3.put(), v3.release_word(), v3.pending(&mut io).unwrap()), (1, 0, 0));
+        let release = crate::nvk_queue::push::release(v3.release_va(), 1).unwrap();
+        v3.stage_service(&mut io, &release).unwrap();
+        let exec = crate::nvk_queue::push::exec_entry(0x0060_5000, 64, false).unwrap();
+        v3.stage_entry(&mut io, exec).unwrap();
+        assert_eq!(v3.put(), 3);
+        let word = |at: usize| u32::from_le_bytes(v3.command.cpu[at..at + 4].try_into().unwrap());
+        // Entry 1 fetches the 13 release words from slot 1 of the push page.
+        assert_eq!((word(RING_OFFSET + 8), word(RING_OFFSET + 12)), (0x0060_5840, 13 << 10));
+        assert_eq!(word(PUSH_OFFSET + PAGE / 2 + 64), release[0]);
+        assert_eq!((word(RING_OFFSET + 16), word(RING_OFFSET + 20)), (0x0060_5000, 16 << 10));
+        assert!(v3.stage_service(&mut io, &[0; 17]).is_err());
+        let mut bell = Io::default();
+        unsafe { v3.publish(&mut bell) }.unwrap();
+        assert_eq!(bell.bell, Some((0xbb0090, 0x0001_0008)));
+        assert_eq!(v3.pending(&mut bell).unwrap(), 2);
+        v3.userd.simulate_coherent_get(3);
+        assert_eq!(v3.pending(&mut bell).unwrap(), 0);
+        v3.command.cpu[V3_RELEASE_OFFSET..V3_RELEASE_OFFSET + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(v3.release_word(), 1);
+        for _ in 0..31 { v3.stage_entry(&mut bell, exec).unwrap(); }
+        assert!(matches!(v3.stage_entry(&mut bell, exec), Err(Error::Gsp("v3 fixture ring full"))));
     }
 
     #[test]
