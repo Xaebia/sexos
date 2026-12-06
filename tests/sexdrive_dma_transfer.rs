@@ -158,6 +158,7 @@ mod driver_read {
     const BLOCK_MAX_XFER: u64 = 4096;
     const BLOCK_MAX_RUN: u64 = 128 * 1024;
     const BLOCK_CMD_RUN: u64 = BLOCK_MAX_RUN;
+    const DEVICE_RUN: u64 = 32 * 1024 * 1024;
     const BLOCK_ERR_BAD_LEN: u64 = 2;
     const BLOCK_ERR_NO_DEVICE: u64 = 4;
     const NVME_LBA_BYTES: u64 = 512;
@@ -398,6 +399,40 @@ mod driver_read {
         assert!(dest.iter().all(|&b|b==0xa5),"the device wrote the loan; nothing copied");
         unsafe{assert_eq!((NVME_IO_STATE.next_cid,NVME_IO_STATE.cq_head,NVME_IO_STATE.ready),(74,32,true));
             assert!(PRP_LEASES.iter_mut().all(|l|l.as_mut().unwrap().prepare(1).is_ok()));}
+        unrig();
+    }
+    // Files' direct read sends a whole request (DEVICE_RUN) as one batch: past
+    // BLOCK_MAX_RUN, commands are refilled as others finish, the queue never drains in
+    // between. Only into lent memory: a bounced read keeps the block buffer's limit.
+    #[test]fn a_loaned_read_longer_than_one_run_refills_the_queue_in_one_batch(){
+        let _lock=LOCK.lock().unwrap();
+        let mut r=rig(4096,0,true);
+        let loan=0x4000_0000u64;unsafe{BLOCK_LOAN=loan;}
+        let size=2*BLOCK_MAX_RUN;
+        let order:Vec<(u16,u32)>=(42..106u16).map(|c|(c,0)).collect();post(&mut r,&order);
+        assert_eq!(nvme_batch(false,0,size,0x7000_0000,loan),0);
+        for e in 0..64{assert_eq!((sqe(&r,e,0)>>16,prp1(&r,e),sqe(&r,e,10)),(42+e as u64,loan+e as u64*4096,e as u64*8));}
+        unsafe{assert_eq!((NVME_IO_STATE.next_cid,NVME_IO_STATE.cq_head,NVME_IO_STATE.cq_phase,NVME_IO_STATE.ready),(106,0,0,true));}
+        assert_eq!(nvme_batch(false,0,DEVICE_RUN+4096,0x7000_0000,loan),BLOCK_ERR_BAD_LEN);
+        assert_eq!(nvme_batch(false,0,size,0x7000_0000,0),BLOCK_ERR_BAD_LEN,"a bounced read keeps BLOCK_MAX_RUN");
+        unrig();
+    }
+    // A file in pieces on the disk (Files' run list): one batch across all runs, each
+    // command at its run's LBA, memory filled run after run, the queue never drained.
+    #[test]fn a_run_list_reads_every_run_in_one_batch(){
+        let _lock=LOCK.lock().unwrap();
+        let mut r=rig(4096,0,true);
+        let loan=0x4000_0000u64;unsafe{BLOCK_LOAN=loan;}
+        let runs=[(0x10_0000u64,3*4096u64),(0x80_0000,4096),(0x20_0000,36*4096)];
+        let order:Vec<(u16,u32)>=(42..82u16).map(|c|(c,0)).collect();post(&mut r,&order);
+        assert_eq!(nvme_batch_runs(false,3,|i|runs[i],40*4096,0x7000_0000,loan),0);
+        let lba=|d:u64|d/512;
+        let want:Vec<(u64,u64)>=(0..3).map(|k|(lba(0x10_0000)+k*8,k*4096)).chain([(lba(0x80_0000),3*4096)])
+            .chain((0..36).map(|k|(lba(0x20_0000)+k*8,(4+k)*4096))).collect();
+        for(e,(slba,at))in want.iter().enumerate(){assert_eq!((sqe(&r,e,0)>>16,sqe(&r,e,10),prp1(&r,e)),(42+e as u64,*slba,loan+at),"command {e}");}
+        unsafe{assert_eq!((NVME_IO_STATE.next_cid,NVME_IO_STATE.ready),(82,true));}
+        assert_eq!(nvme_batch_runs(false,3,|i|runs[i],40*4096,0x7000_0000,0),BLOCK_ERR_BAD_LEN,"a list only into lent memory");
+        assert_eq!(nvme_batch_runs(true,3,|i|runs[i],40*4096,0x7000_0000,0),BLOCK_ERR_BAD_LEN,"never for writes");
         unrig();
     }
     #[test]fn zero_copy_batch_puts_each_prp_list_in_its_own_slot(){
