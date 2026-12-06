@@ -46,3 +46,8 @@ Asked by the Mesa NVK port: POSIX `regcomp`/`regexec`/`regfree`/`regerror`
 `open_memstream`/`fmemopen` (memory streams in posix.rs). `fork`, `vfork` and
 `getppid` are left out on purpose (scripts/no_per_process_tables_gate.sh): the
 headers mark them unavailable.
+
+cc-rs for `x86_64-sex-std` (asked by the Rust CLI ports: delta, yazi, helix):
+`.cargo/config.toml` points `CC/CXX/AR/CFLAGS/CXXFLAGS_x86_64_sex_std` at `sdk/cc/`
+wrappers (sysroot compilers, musl fallback for C, libc++ link script in OUT_DIR);
+`sdk/cc/smoke` proves it in the sysroot workflow.
