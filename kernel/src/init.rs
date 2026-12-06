@@ -232,7 +232,7 @@ pub fn init() {
         assert_eq!(sexinput_id, sex_pdx::shell_ready::INPUT_PD_ID, "SHELL_READY_INPUT_ID_MISMATCH");
     }
     let service_ids: sex_pdx::boot_routes::Ids = [0, sexdisp_id, sexdrive_id, silkshell_id, sexinput_id, sexusb_id,
-        silkbar_id, linen_id, sexstore_id, quil_id, sexbell_id, sexfiles_id, spindle_id, sexnet_id, sext_id, kaleido_id];
+        silkbar_id, linen_id, sexstore_id, quil_id, sexbell_id, sexfiles_id, spindle_id, sexnet_id, sext_id, kaleido_id, sexgpu_id];
     grant_routes(&sex_pdx::boot_routes::EARLY, &service_ids);
 
     // Discrete GPUs no driver owns yet are powered off before leases are made.

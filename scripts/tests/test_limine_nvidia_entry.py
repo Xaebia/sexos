@@ -29,10 +29,12 @@ class NvidiaEntry(unittest.TestCase):
         self.assertEqual([l for l in nv if l not in EXTRA], self.e['SexOS'])
 
     def test_on_demand_entry_is_the_nvidia_entry_parked(self):
-        # Hybrid graphics H1: same modules, the RTX parked and powered off until woken.
+        # Hybrid graphics H1: the RTX parked and powered off until woken. No firmware
+        # module: after WAKE the service reads /EFI/SEXOS/NVGSP.PAK through Files.
         od = self.e['SexOS with NVIDIA GPU on demand']
         self.assertIn('CMDLINE=gpu=dormant', od)
-        self.assertEqual([l for l in od if l != 'CMDLINE=gpu=dormant'], self.e['SexOS with NVIDIA GPU'])
+        self.assertNotIn(EXTRA[1], od)
+        self.assertEqual([l for l in od if l != 'CMDLINE=gpu=dormant'], [l for l in self.e['SexOS with NVIDIA GPU'] if l != EXTRA[1]])
         self.assertEqual(list(self.e)[-1], 'SexOS with NVIDIA GPU on demand')
 
     def test_only_those_entries_start_the_gpu_service(self):

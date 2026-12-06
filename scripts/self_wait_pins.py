@@ -15,6 +15,7 @@ PINS = (
 
     ('timed', 'servers/sexnet/src/main.rs', 'f6b21ecfbf51aad901523fac63b1bc0bb6425480cdd46ebdcd322c50d9a6f279'),  # x17-323 tree: keychain grant words from Files in the receive loop (envelope unchanged; PR 1087), 2026-12-05
 
+    ('timed', 'kernel/src/init.rs', 'fn-v1:d84f13ac54760bebbe8a0cc21f7d8242e0cc4b1b9fc71738903fff9fdb51a9c6'),  # boot route GPU service -> Files for its firmware read (service_ids gains sexgpu_id; no wait change), 2026-12-06
     ('timed', 'kernel/src/init.rs', 'fn-v1:c862b3b3ee47fc1abe012db4ebecb41c7952164767db0580a2d7764ab5da23f0'),  # x17-323 tree: Files gets the keychain NET_SLOT capability (no wait change; PR 1087), 2026-12-05
     ('timed', 'kernel/src/interrupts.rs', 'fn-v1:040dfefd9ff3163af5a35fbc10384f844f220b78b354636c1ff80c869ab91cd6'),  # pixel pages commit on first touch beside service stacks, merged with K1e part 1 (no wait change), 2026-12-03
 

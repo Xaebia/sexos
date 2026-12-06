@@ -80,6 +80,7 @@ compile_error!("NVK execution preflight requires a standalone diagnostic without
 
 extern crate alloc;
 mod hdmi_probe;
+mod firmware_files;
 #[cfg(feature = "diagnostic-hdmi-scdc-readback")]
 mod scdc_readback;
 #[cfg(feature = "diagnostic-hdmi-i2c-402c-ports")]
@@ -788,10 +789,14 @@ pub extern "C" fn _start() -> ! {
     if chip.chipset == 0x174 { observe_sor_bank(&mut bar0, "pre_gsp"); }
 
     // Firmware: the pack BOOT loaded, each file checked against its pin.
-    let Some(pack_view) = region(n::SLOT_FIRMWARE, QUERY_VIEW | READ) else {
-        log!("[nvidia.gsp.failed] step=firmware reason=no_pack module={}", n::FIRMWARE_MODULE); park()
+    // Without a BOOT module (the default entry), read it from the ESP through Files.
+    let bytes: &'static [u8] = match region(n::SLOT_FIRMWARE, QUERY_VIEW | READ) {
+        Some(v) => unsafe { core::slice::from_raw_parts(v.virtual_address as *const u8, v.length as usize) },
+        None => match firmware_files::load() {
+            Ok(b) => b,
+            Err(why) => { log!("[nvidia.gsp.failed] step=firmware reason=no_pack module={} files={}", n::FIRMWARE_MODULE, why); park() }
+        },
     };
-    let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(pack_view.virtual_address as *const u8, pack_view.length as usize) };
     let p = match Pack::parse(bytes) {
         Ok(p) if !p.is_empty() => p,
         Ok(_) => { log!("[nvidia.gsp.failed] step=firmware reason=pack_empty hint=run_scripts/fetch_nvidia_gsp_firmware.sh_before_building"); park() }

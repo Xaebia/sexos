@@ -12,9 +12,11 @@ use core::fmt::{self, Write};
 pub enum Svc {
     Display = 1, Drive = 2, Shell = 3, Input = 4, Usb = 5, Bar = 6, Linen = 7, Store = 8,
     Quil = 9, Bell = 10, Files = 11, Spindle = 12, Net = 13, Sext = 14, Browser = 15,
+    /// The NVIDIA GPU service (`nvidia_gpu::GPU_PD`).
+    Gpu = 16,
 }
 /// Ids of the services that were spawned, indexed by `Svc`; 0 is "absent".
-pub type Ids = [u32; 16];
+pub type Ids = [u32; 17];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
@@ -98,7 +100,7 @@ pub static EARLY: [Route; 12] = [
 ];
 
 /// Made after devices are found and leased.
-pub static LATE: [Route; 21] = [
+pub static LATE: [Route; 22] = [
     // SilkBar reaches Display on its own, so its updates do not depend on the Shell.
     route(Bar, SLOT_DISPLAY, "SLOT_DISPLAY", Display, 0).before("✓ SilkBar v8: Capability SLOT_DISPLAY granted"),
     // SilkBar may only list Bell's notifications; Bell's own allowlist is the second check.
@@ -143,6 +145,10 @@ pub static LATE: [Route; 21] = [
         .after("[kernel.cap.usb_disk] files={target} usb={to} slot={slotx}"),
     // Files sends block and DMA calls to the drive service.
     route(Files, SLOT_BLOCK, "SLOT_BLOCK", Drive, OPT).before("[kernel.cap.block] sexfiles->sexdrive slot={slot}"),
+    // The GPU service reads its firmware pack from the EFI system partition after WAKE;
+    // Files answers it that one read (`fs::GPU_FIRMWARE`) and nothing else.
+    route(Gpu, SLOT_STORAGE, "SLOT_STORAGE", Files, OPT)
+        .before("[kernel.cap.storage.gpu] sexgpu-nv->sexfiles slot={slot} purpose=firmware"),
     route(Browser, SLOT_NET, "", Net, QUIET)
         .before("[slot.net.grant.browser.begin] target=kaleidoscope slot=18 pd={to}")
         .after("[slot.net.grant.browser.ok] slot=18 kaleido_pd={to}"),
