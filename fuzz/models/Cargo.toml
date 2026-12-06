@@ -21,6 +21,7 @@ path = "src/lib.rs"
 loom = "0.7"
 
 [dev-dependencies]
+sex-iommu = { path = "../../crates/sex-iommu" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 [[test]]
@@ -93,3 +94,7 @@ path = "../../tests/model_interrupt_wait.rs"
 [[test]]
 name = "model_pd_create"
 path = "../../tests/model_pd_create.rs"
+
+[[test]]
+name = "model_gpu_loan"
+path = "../../tests/model_gpu_loan.rs"
