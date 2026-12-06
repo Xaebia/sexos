@@ -1277,7 +1277,7 @@ pub extern "C" fn _start() -> ! {
             let bios = Vbios::parse(&vbios[..report.vbios_len]);
             match (qualified, booter_unload, bios) {
                 (true, Some(unload), Ok(bios)) => {
-                    let request = serve_until_release(&mut session, &mut bar0);
+                    let request = serve_until_release(&mut session, &mut bar0, &mut hotplug);
                     clean_release(session, &mut bar0, chip, baseline, &bios, unload, request)
                 }
                 (qualified, unload, _) => {
@@ -1298,8 +1298,11 @@ pub extern "C" fn _start() -> ! {
 /// Hybrid graphics: serve RM events until the broker asks this run to give
 /// the GPU back with the generation this run holds.
 #[cfg(feature = "gpu-clean-release")]
-fn serve_until_release(session: &mut Session<'_, '_>, bar0: &mut Bar0) -> sex_pdx::PdxMessage {
+fn serve_until_release(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: &mut [HdmiHotplug]) -> sex_pdx::PdxMessage {
     log!("[nvidia.release] ready holds=0");
+    // Same idle work as serve_rm_events (HDMI hot-plug reports included):
+    // this is the default build's serve loop now.
+    let mut diagnostics = IdleDiagnostics::new(session);
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             if m.type_id != n::RELEASE_OP { reply_or_reject(m); continue; }
@@ -1315,6 +1318,7 @@ fn serve_until_release(session: &mut Session<'_, '_>, bar0: &mut Bar0) -> sex_pd
             log!("[nvidia.release] stopped events={:?} holding=1", error);
             park()
         }
+        diagnostics.tick(session, bar0, hotplug, true);
         if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { park() }
     }
 }
