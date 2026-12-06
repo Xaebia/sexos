@@ -31,6 +31,9 @@
 #                      scripts/build_x264.sh; this profile's FFmpeg is therefore GPL),
 #                      Opus and AAC encoders, WebM and MP4 muxers
 set -euo pipefail
+# Edit a file in place with any sed (BSD sed on the Mac reads `-i 's/...'` as a backup
+# suffix and fails with "undefined label").
+sed_in_place() { sed "$1" "$2" > "$2.sedtmp" && mv "$2.sedtmp" "$2"; }
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 FFMPEG_TAG=${FFMPEG_TAG:-n7.1.2}
@@ -78,7 +81,7 @@ MUSL_INCLUDE=$MUSL_INCLUDE bash "$ROOT/scripts/build_dav1d.sh"
 MUSL_INCLUDE=$MUSL_INCLUDE bash "$ROOT/scripts/build_shine.sh"
 SHINE=$ROOT/target/shine
 DAV1D=$ROOT/target/dav1d
-sed -i 's/ -pthread -ldl$//' "$DAV1D/lib/pkgconfig/dav1d.pc"
+sed_in_place 's/ -pthread -ldl$//' "$DAV1D/lib/pkgconfig/dav1d.pc"
 PKG_LIBDIR=$DAV1D/lib/pkgconfig
 if [[ $FFMPEG_RECORDING == 2 ]]; then
   MUSL_INCLUDE=$MUSL_INCLUDE bash "$ROOT/scripts/build_libvpx.sh"
@@ -126,12 +129,12 @@ OFF="ACCESS FCNTL GETAUXVAL GETHRTIME GETOPT GETRUSAGE GETTIMEOFDAY GLOB ISATTY 
 ON="ATANF ATAN2F CBRT CBRTF COPYSIGN COSF ERF EXP2 EXP2F EXPF HYPOT ISFINITE ISINF ISNAN LDEXPF
  LLRINT LLRINTF LOG2 LOG2F LOG10F LRINT LRINTF POWF RINT ROUND ROUNDF SINF TRUNC TRUNCF"
 for f in $OFF; do
-  sed -i "s/^#define HAVE_$f 1$/#define HAVE_$f 0/" config.h
-  sed -i "s/^HAVE_$f=yes/!HAVE_$f=yes/" ffbuild/config.mak
+  sed_in_place "s/^#define HAVE_$f 1$/#define HAVE_$f 0/" config.h
+  sed_in_place "s/^HAVE_$f=yes/!HAVE_$f=yes/" ffbuild/config.mak
 done
 for f in $ON; do
-  sed -i "s/^#define HAVE_$f 0$/#define HAVE_$f 1/" config.h
-  sed -i "s/^!HAVE_$f=yes/HAVE_$f=yes/" ffbuild/config.mak
+  sed_in_place "s/^#define HAVE_$f 0$/#define HAVE_$f 1/" config.h
+  sed_in_place "s/^!HAVE_$f=yes/HAVE_$f=yes/" ffbuild/config.mak
 done
 
 make -j"$(nproc)" >make.log

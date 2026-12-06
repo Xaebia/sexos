@@ -17,7 +17,7 @@
   into missing bytes. Logs [media.lost] if one is lost anyway.
 - Network: sexfiles grants the pinned Stream Tube build network from every launch path
   (Spotlight included) unless the person answered no; Shell passes Files' answer on.
-  Default pin = the x17 image 377 build; image builds set SEXOS_STREAM_TUBE_SHA256.
+  Default pin = the x17 build of 7d9ce8c9b; image builds set SEXOS_STREAM_TUBE_SHA256.
 - Full screen: Shell's app full screen is not on master yet, so the player fills the
   app window instead (apps/streamtube/src/window_mode.rs).
 - Spotlight lists Stream Tube.
