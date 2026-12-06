@@ -33,8 +33,10 @@ METRICS = [
     ('yield_ns', 'Yield', 'ns', 'lower', .15, 'Kernel scheduler', '`sweep sched` sys_yield p50 vs `sched_yield` p50'),
     ('ipc_roundtrip_ns', 'IPC round trip (other process)', 'ns', 'lower', .15, 'Kernel IPC',
      '`sweep ipc` pdx102 (call + reply to Files) p50 vs pipe ping-pong p50'),
-    ('disk_read_mib_s', 'Big file read, cold', 'MiB/s', 'higher', .10, 'Disk read speed',
-     '`sweep disk FILE` whole file vs buffered read after drop_caches'),
+    ('disk_read_mib_s', 'Big file read by a program, cold', 'MiB/s', 'higher', .10, 'Disk read speed',
+     '`run zebra info @/data/zebra/model2.gguf` (std::fs::read, direct reads) vs buffered read of a same-size file after drop_caches'),
+    ('disk_read_shared_mib_s', 'Big file read, Files shared-region path (64 KiB pieces)', 'MiB/s', 'higher', .10,
+     'Disk read speed', '`sweep disk FILE` (old path, no direct reads); no Linux counterpart'),
     ('small_save_us', 'Small save (create, 4 KiB, rename, sync)', 'µs', 'lower', .20, 'Disk small saves',
      '`sweep save` median vs the same steps with fsync, median of 16'),
     ('wifi_mib_s', 'Wi-Fi download (same file, same AP)', 'MiB/s', 'higher', .20, 'Wi-Fi download speed',
@@ -81,7 +83,13 @@ def parse_sexos(text):
             out[key] = v
     v = num(r'^\s*whole\s+\d+ KiB in\s+\d+ms ->\s+(\d+) KiB/s', text)
     if v is not None:
-        out['disk_read_mib_s'] = round(v / 1024, 1)
+        out['disk_read_shared_mib_s'] = round(v / 1024, 1)
+    # Zebra's own line: a program's std::fs::read of the whole model (direct reads).
+    z = re.findall(r'\[zebra\] read \S+: (\d+) MiB in ([\d.]+) s', text)
+    if z:
+        mib, sec = int(z[-1][0]), float(z[-1][1])
+        if sec > 0:
+            out['disk_read_mib_s'] = round(mib / sec, 1)
     v = num(r'^\s*save\s+(\d+) /\s+\d+', text)
     if v is not None:
         out['small_save_us'] = v

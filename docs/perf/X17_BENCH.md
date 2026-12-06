@@ -14,7 +14,8 @@ that asks for it); Linux is a baseline, refreshed when its live image changes.
 | Editor launch | `score launch jot [jot.ready]`: TSC from asking the Shell to Jot's window being up, median of 5. | `first_frame.py`: GNOME Text Editor `--standalone` to its first `wl_surface.commit` after a buffer attach (WAYLAND_DEBUG), median of 5. |
 | Null syscall, yield | `sweep sched`: p50 of per-call TSC deltas. | `micro`: same method, `getppid`, `sched_yield`. |
 | IPC round trip | `sweep ipc` pdx102: call to Files and its reply, p50. | `micro`: one byte over a pipe to another process and back, p50 (Unix socket and futex also logged). |
-| Big file read, cold | `sweep disk FILE`: the whole file through Files, from the drive. | `micro --read FILE` after `drop_caches`: buffered 4 MiB reads. |
+| Big file read by a program, cold | `run zebra info @/data/zebra/model2.gguf`: Zebra's `std::fs::read` of the whole 1.9 GiB model (direct reads, 32 MiB requests; Files keeps no cache for them), from its `[zebra] read ...: N MiB in T s` line. `/bin/zebra` must match the image. | `micro --read FILE` after `drop_caches`: buffered 4 MiB reads of a file the same size (2,019,377,376 bytes). |
+| Big file read, old path | `sweep disk FILE`: Files' shared region in 64 KiB pieces, no direct reads. Kept to watch that path. | none |
 | Small save | `sweep save /data`: drop stale name, create, write 4 KiB, rename, sync; median of 16. | `micro --save DIR`: the same steps with `fsync` of file and folder. |
 | Wi-Fi download | `fetch` of a 256 MiB file the Mac serves on port 8177, written to `/data`. | `curl` of the same URL, written to `SAVE_DIR`. |
 | Frame time | `[display.frame.meter]` p50 (ms). | Not compared yet: GNOME composes on the GPU and has no like-for-like counter. |

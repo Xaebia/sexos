@@ -7,7 +7,7 @@ commands, keeps every reply in OUT/sexos-replies.log, and writes OUT/sexos.json
 
   scores.py board --sexos OUT/sexos.json --record --alerts OUT/alerts.md
 
-  run_sexos.py --image test/x17-N [--out DIR] [--disk-file /data/zebra/model.gguf]
+  run_sexos.py --image test/x17-N [--out DIR] [--read-file /data/zebra/model2.gguf]
                [--save-dir /data] [--no-wifi] [--launches 5] [--dry-run]
 
 Wi-Fi: serves a 256 MiB file of random bytes from this Mac on port 8177 and has Spindle
@@ -66,7 +66,9 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--image', required=True, help='the image the x17 runs (test/x17-N)')
     p.add_argument('--out', type=Path)
-    p.add_argument('--disk-file', default='/data/zebra/model.gguf', help='big file on sexfs for the cold read')
+    p.add_argument('--read-file', default='/data/zebra/model2.gguf',
+                   help='model Zebra loads for the program cold read (2,019,377,376 bytes; /bin/zebra must match the image)')
+    p.add_argument('--disk-file', default='/data/zebra/model2.gguf', help='file for `sweep disk` (old shared-region path)')
     p.add_argument('--save-dir', default='/data')
     p.add_argument('--no-wifi', action='store_true')
     p.add_argument('--mac-ip', help='address the x17 reaches this Mac on (default: the route to the tether peer)')
@@ -95,6 +97,8 @@ def main(argv=None):
     send('score idle', 10)
     send('sweep sched', 15)
     send('sweep ipc', 15)
+    # A program's cold read (std::fs::read -> direct reads), then the old shared-region path.
+    send(f'run zebra info @{a.read_file}', 40)
     send(f'sweep disk {a.disk_file}', 120)
     send(f'sweep save {a.save_dir}', 40)
     srv = None

@@ -7,7 +7,7 @@
 #   sudo BENCH_FILE=/media/.../big.bin BENCH_URL=http://MAC:8177/bench-256m.bin \
 #        SAVE_DIR=/tmp OUT=./linux-x17.json ./x17_linux_bench.sh
 #
-# BENCH_FILE  a large file (1 GiB or more) on the x17's NVMe, read cold start to end
+# BENCH_FILE  a file on the x17's NVMe the size of SexOS's model2.gguf (2,019,377,376 bytes), read cold
 # BENCH_URL   the same file the SexOS run fetches (run_sexos.py serves it from the Mac)
 # SAVE_DIR    where the small-save test writes (default /tmp; a folder on the NVMe is fairer)
 # APP         the editor timed to its first frame (default gnome-text-editor --standalone)

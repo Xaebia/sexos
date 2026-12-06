@@ -23,6 +23,8 @@ remote> sweep ipc
 remote> sweep disk /data/zebra/model.gguf
 sweep disk: /data/zebra/model.gguf (2048 MiB, whole file, read-only):
   whole    2097152 KiB in 8400ms ->  249661 KiB/s (243.8 MiB/s) p50=125000us p99=140000us
+remote> run zebra info @/data/zebra/model2.gguf
+[std.err] [zebra] read @/data/zebra/model2.gguf: 1925 MiB in 3.7 s
 remote> sweep save /data
 sweep save: 16 rounds in /data (microseconds, median / slowest):
   refused        20 /       40
@@ -77,7 +79,8 @@ class X17Scoreboard(unittest.TestCase):
         self.assertEqual(m['null_syscall_ns'], 177)
         self.assertEqual(m['yield_ns'], 390)
         self.assertEqual(m['ipc_roundtrip_ns'], 1996)
-        self.assertEqual(m['disk_read_mib_s'], 243.8)
+        self.assertEqual(m['disk_read_shared_mib_s'], 243.8)
+        self.assertEqual(m['disk_read_mib_s'], 520.3)
         self.assertEqual(m['small_save_us'], 900)
         self.assertEqual(m['wifi_mib_s'], 12.8)
         self.assertEqual(m['frame_p50_ms'], 3)
@@ -119,7 +122,8 @@ class X17Scoreboard(unittest.TestCase):
             self.assertIn('| Power-on to desktop (ms) | 6,000 | 17,000 | **2.83× ahead** |', text)
             self.assertIn('| Editor launch to first frame (ms) | 125 | 410 |', text)
             self.assertIn('| Memory in use at the desktop (MiB) | 1,744 | 2,100 |', text)
-            self.assertIn('Big file read, cold (MiB/s) | 243.8 | 1,861.8 | 7.64× behind', text)
+            self.assertIn('Big file read by a program, cold (MiB/s) | 520.3 | 1,861.8 | 3.58× behind', text)
+            self.assertIn('Files shared-region path (64 KiB pieces) (MiB/s) | 243.8 | — | — |', text)
             alerts = (d / 'a.md').read_text()
             self.assertIn('Power-on to desktop', alerts)
             self.assertIn('Owner: Quiet boot / kernel', alerts)
