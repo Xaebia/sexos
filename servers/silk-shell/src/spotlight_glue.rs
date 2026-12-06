@@ -101,8 +101,16 @@ unsafe fn sync_display() {
     let ctrl = &*core::ptr::addr_of!(CTRL);
     let (q0, q1, q2) = ctrl.wire_query();
     let _ = crate::pdx_call(sex_pdx::SLOT_DISPLAY, OP_SPOTLIGHT_QUERY, q0, q1, q2);
-    let (w0, w1, w2) = ctrl.wire();
-    let _ = crate::pdx_call(sex_pdx::SLOT_DISPLAY, OP_SPOTLIGHT, w0, w1, w2);
+    let (w0, _, w2) = ctrl.wire();
+    // The second word: the tiles this machine has no program for, so Display lists the
+    // same tiles the Shell hit-tests (`spotlight::set_absent`).
+    let _ = crate::pdx_call(sex_pdx::SLOT_DISPLAY, OP_SPOTLIGHT, w0, sex_pdx::spotlight::absent(), w2);
+}
+
+/// Files answered which launcher programs this machine has, and it differs: an open
+/// launcher redraws without the missing tiles.
+pub unsafe fn catalog_changed() {
+    if is_open() { sync_display(); }
 }
 
 pub unsafe fn is_open() -> bool {
@@ -132,6 +140,8 @@ pub unsafe fn panel_rect() -> (i16, i16, u16, u16) {
 }
 
 pub unsafe fn open() {
+    // A graft or prune since the last look changes which tiles can start.
+    crate::config_watch::ask_present();
     // Dismiss any open SilkBar dropdown or tray popup before showing Spotlight.
     crate::silkbar_menus_glue::close("spotlight");
     crate::bg_apps_glue::close("spotlight");
