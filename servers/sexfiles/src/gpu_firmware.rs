@@ -46,6 +46,9 @@ pub fn handle(index: usize, r: w::Request) -> u64 {
     let region = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) };
     let data = &mut region[w::PATH_BYTES..w::PATH_BYTES + w::GPU_FIRMWARE_HEAD + w::GPU_FIRMWARE_MAX];
     let (head, out) = data.split_at_mut(w::GPU_FIRMWARE_HEAD);
+    // Each wake reads from offset 0: open the file again then, so a pack replaced by
+    // `firmware nvidia` is never read through the old cluster chain.
+    if r.offset == 0 { unsafe { *core::ptr::addr_of_mut!(OPEN) = None; } }
     match read(r.offset, &mut out[..r.length as usize]) {
         Ok((size, n)) => {
             head.copy_from_slice(&size.to_le_bytes());
