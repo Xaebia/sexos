@@ -163,6 +163,7 @@ mod fill_damage;
 mod wallpaper_mark;
 mod desktop_widgets;
 mod decor;
+mod strip_cache;
 mod desk_theme;
 mod chrome_candy;
 mod silkbar_anim;
@@ -3174,6 +3175,8 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
     let _=focused_id;
     if total_pixels<w*h{return false;}
     let t_strip=decor::cycles_now();
+    let strip_rows=h.min(scene.metrics.bar()as usize);
+    if !strip_cache::reuse(fb,w,strip_rows,bar,&clock_lines,scene) {
     for y in 0..h.min((scene.metrics.bar()as usize)) {
         for x in 0..w {
             let c: u32 = if y < (scene.metrics.bar()as usize).saturating_sub(scene.metrics.scale()as usize) {
@@ -3183,6 +3186,8 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
             };
             unsafe { core::ptr::write_volatile(fb.add(y*w+x), c); }
         }
+    }
+    strip_cache::store(fb,w,strip_rows,bar,&clock_lines,scene);
     }
     decor::part(1,t_strip);
     raster_rows(fb,scene.metrics.bar()as usize,h,0,w,w,h,scene);
@@ -3388,6 +3393,7 @@ fn raster_strip(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot)
             }
         }
     }
+    if total_pixels>=w*h{strip_cache::store(fb,w,(scene.metrics.bar()as usize).min(h),bar,&clock_lines,scene);}
     decor::part(1,t_strip);
     // Redraw top-layer overlays that may extend into the bar area (rows 0..50).
     // Without these, a clock-tick-triggered top-strip redraw would erase cursor
