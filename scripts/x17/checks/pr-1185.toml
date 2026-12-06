@@ -1,0 +1,32 @@
+# Megawave live paths: Display damage bands + decor LUTs, sexusb unsynced-unplug log.
+name = "pr-1185"
+about = "Display redraws hover and window decorations without faults; sexusb unplug log is wired"
+proof = "P4"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '(?i)sexdisplay.*(fault|restart)', '(?i)sexusb.*(fault|restart)']
+
+[[step]]
+shot = "desktop-decor.png"
+
+[[step]]
+point = [640, 400]
+
+[[step]]
+point = [900, 500]
+
+[[step]]
+sleep = 2
+
+[[step]]
+shot = "after-hover.png"
+
+# Hands-on (Andreas, P4): corners and shadows look right at 1x and 2x with no seams;
+# write to a USB stick and pull it unsynced -> one [sexusb.storage.unplug.unsynced] line.
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
