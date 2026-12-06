@@ -2,7 +2,9 @@
 //! Media bench: how fast FFmpeg (and dav1d, x264, libvpx, libaom) decode and encode
 //! on this machine, with SSE only or with AVX/AVX2/FMA3.
 //!
-//!   run mediabench [--sse|--avx2] [--encode] [--frames N] [--size WxH] @FILE...
+//!   run mediabench [--sse|--avx2] [--threads N] [--encode] [--frames N] [--size WxH] @FILE...
+//!
+//! --threads N gives video decoders N workers (default 1); ms is then the speed to read.
 //!
 //! Each file is read into memory and every picture of its first video stream (or
 //! every sound frame) decoded, then scaled into 1280x720 BGRA (or resampled to 48 kHz
@@ -86,13 +88,15 @@ pub extern "C" fn _start() -> ! {
             Some((number(p.next().as_ref())?, number(p.next().as_ref())?))
         })
         .unwrap_or((640, 360));
-    let skip: Vec<usize> = [at(b"--frames"), at(b"--size")].into_iter().flatten().collect();
+    let threads = at(b"--threads").and_then(|i| number(words.get(i))).unwrap_or(1).max(1);
+    let skip: Vec<usize> = [at(b"--frames"), at(b"--size"), at(b"--threads")].into_iter().flatten().collect();
     let paths: Vec<&[u8]> = words.iter().enumerate()
         .filter(|(i, w)| !w.starts_with(b"--") && !skip.contains(i))
         .map(|(_, w)| *w)
         .collect();
 
     bench::simd(level);
+    bench::threads(threads);
     let mode = match level { bench::Simd::Sse => "sse", bench::Simd::Avx2 => "avx2", bench::Simd::All => "full" };
     let flags = bench::cpu_flags();
     use bench::flag::*;
@@ -118,8 +122,8 @@ pub extern "C" fn _start() -> ! {
         match bench::decode(&data, Some((1280, 720))) {
             Ok(r) => {
                 let ms = sex_pdx::get_ticks() - t0;
-                sex_pdx::serial_record!("[mediabench.decode] file={} codec={} simd={} frames={} w={} h={} bytes={} cycles={} convert_cycles={} ms={} hash={:016x}",
-                    name, r.codec(), mode, r.frames, r.width, r.height, r.bytes, r.cycles, r.convert_cycles, ms, r.hash);
+                sex_pdx::serial_record!("[mediabench.decode] file={} codec={} simd={} frames={} w={} h={} bytes={} cycles={} convert_cycles={} ms={} hash={:016x} threads={}",
+                    name, r.codec(), mode, r.frames, r.width, r.height, r.bytes, r.cycles, r.convert_cycles, ms, r.hash, threads);
                 let _ = writeln!(text, "{name}: {} frames of {} in {ms} ms", r.frames, r.codec());
                 decoded += 1;
             }

@@ -27,6 +27,9 @@ extern uint32_t x264_cpu_detect(void) __attribute__((weak));
 
 // 0: every level the CPU and kernel allow; 1: SSE only; 2: up to AVX2 (no AVX-512).
 static int level;
+// Decoder workers for video (1 unless --threads asked for more); time is then wall time.
+static int threads = 1;
+void sx_bench_threads(int n) { threads = n < 1 ? 1 : n; }
 
 struct sx_bench {
     int frames;
@@ -133,7 +136,7 @@ int sx_bench_decode(const uint8_t *data, size_t len, int show_w, int show_h, str
         cc = avcodec_alloc_context3(codec);
         r = cc ? avcodec_parameters_to_context(cc, fmt->streams[stream]->codecpar) : AVERROR(ENOMEM);
     }
-    if (r >= 0) { cc->thread_count = 1; r = avcodec_open2(cc, codec, NULL); }
+    if (r >= 0) { cc->thread_count = cc->codec_type == AVMEDIA_TYPE_VIDEO ? threads : 1; r = avcodec_open2(cc, codec, NULL); }
     if (r >= 0) {
         strncpy(out->codec, codec->name, sizeof out->codec - 1);
         int video = cc->codec_type == AVMEDIA_TYPE_VIDEO;
