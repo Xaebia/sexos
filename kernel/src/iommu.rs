@@ -541,7 +541,7 @@ pub fn init_boot() {
     let present: Vec<Bdf> = pci.iter().map(|d| Bdf::new(d.bus, d.dev, d.func)).collect();
     let max_bus = present.iter().map(|b| b.bus).max().unwrap_or(0);
     let vmd: Vec<Bdf> = pci.iter()
-        .filter(|d| sex_hwdb::is_vmd(sex_hwdb::Id { vendor: d.vendor_id, device: d.device_id, class: d.class_id, subclass: d.subclass_id, prog_if: d.prog_if }))
+        .filter(|d| sex_hwdb::is_vmd(crate::devmgr::id(d)))
         .map(|d| Bdf::new(d.bus, d.dev, d.func)).collect();
     let covers = |r: &Reserved, b: Bdf| r.first <= b.sid() && b.sid() <= r.last;
     // Upper bound on 4 KiB page-table frames for units, leased services, firmware RMRRs, and self-test.

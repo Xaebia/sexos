@@ -27,8 +27,11 @@ do from ring 3. When a feature needs a little ring-0 help, add the smallest mech
 - The kernel's code has a budget (`KERNEL_CODE_BUDGET` in the host test): code lines under
   `kernel/src` after rustfmt lays the code out its standard way. Comments and blank lines
   are free, and joining statements on one line does not lower the count, so write the
-  kernel to be read. Raising it is allowed, but the PR that raises it says why in this
-  file's table below. Rows before 2026-12-04 count non-blank lines as written.
+  kernel to be read. Raising it is allowed, but the PR that raises it says why. Since
+  2026-12-05 every change to the budget is one new file in `spec/kernel_budget/`
+  (`change = +N` or `-N` and a `reason`), so parallel PRs never edit the same line; the
+  table below is the history up to then. Rows before 2026-12-04 count non-blank lines as
+  written.
 - Firmware is untrusted input. Running it in ring 0 (where PKU does not apply) is a
   kernel-growth decision that needs Andreas's OK, not a default.
 
@@ -64,7 +67,6 @@ do from ring 3. When a feature needs a little ring-0 help, add the smallest mech
 | 2026-12-05 | 31,000 | Lowered. Program move, slice 4a: the pure program rules (who may activate, acknowledge or query an incarnation; which private pages a run gives back and a successor restores; what a valid BOOT catalog is) left `kernel/src/app_resource_state.rs` and `app_catalog_state.rs` for the crate `sex-program-rules`, which the same host tests include. The kernel calls them under the same names. Kernel 31,455 to 30,929. No behaviour change. |
 | 2026-12-05 | 30,900 | Lowered. Program move, slice 4b: programs, program records and replaced services each had their own copy of "write the file's bytes, apply relocations, scan the code pages". They now share `sex_pdx::program_image::fill` and `sex_pdx::program_code::scan_pages`, both host-tested. Kernel 30,929 to 30,855. No behaviour change. |
 | 2026-12-05 | 30,950 | Raised by 50. Two PRs crossed: #1107 (display languages) added 49 lines to `boot_memory.rs` and `init.rs` while it was checked against 31,000, and #1137 lowered the budget to 30,900 at the same time, which left master at 30,904. This row covers that and the three security round 2 fixes (+15: a restarting lender's loans end before its frames are reused; only top-level hot-plug ports open the firmware PCI window). Kernel 30,919. |
-| 2026-12-05 | 31,250 | Raised by 300. Live graphics switching, stage 1: leases that change hands without a reboot (`kernel/src/lease_handover.rs`). A function behind switched power is parked or held and carries a reset generation; a claim names the generation seen, a release and the holder's death park it the same way (bus mastering off, interrupts off, IOMMU requester detached, register view not present), and the power broker's cut is refused while a lease behind the port is held. The rules and the table are host-tested in `sex_pcipm::handover`; the kernel keeps the hardware steps and names no device. BOOT still makes every capability, view and domain. Kernel 30,919 to 31,165 (on top of the 30,950 row). |
 | 2026-11-20 | 22,700 | Unchanged. Generic device leases for Saddle (the Harness driver SDK's host service) add about 25 net kernel lines, all mechanism: a `Generic` lease kind beside HDA/AHCI/Wi-Fi/Serial IO (BAR0 view, memory and bus-master bits, its own DMA pool; the lease carries a marker bit so the command path knows its kind), BOOT spawning Saddle as domain 54, and Saddle in the restart table. Which devices Saddle gets is data (`sex_hwdb::manifest::SADDLE`, exact ids only, consulted last); every driver decision is in `servers/saddle` and the driver crates. |
 | 2026-11-29 | 24,650 | Crossdress Linux L1 (Andreas, 2026-11-29: run any Linux program at near-native speed; plan `docs/handoff/CROSSDRESS_LINUX_VM_PLAN_2026_11_29.md`). `SYS_VM` op 9 `VCPU_MSRS` switches a vCPU's STAR/LSTAR/CSTAR/SFMASK/KERNEL_GS_BASE around each entry (VMCB fields on AMD, loaded before VMLAUNCH and restored after on Intel), so a guest's own `syscall` and `swapgs` work. About 25 lines, inside the Drag allowance of 2026-11-14 (about 380 of its 1,200 lines left before this). Every MSR policy stays in `drag-vmm`. |
 

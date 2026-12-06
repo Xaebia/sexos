@@ -57,7 +57,9 @@ fn run_edu(regs: LeasedRegs, l: sex_pdx::device::Lease, pool: &mut DmaPool<'stat
 }
 
 fn id_of(l: &sex_pdx::device::Lease) -> Id {
-    Id { vendor: l.vendor, device: l.device, class: (l.class >> 16) as u8, subclass: (l.class >> 8) as u8, prog_if: l.class as u8 }
+    Id { vendor: l.vendor, device: l.device, class: (l.class >> 16) as u8, subclass: (l.class >> 8) as u8, prog_if: l.class as u8,
+        // The lease does not carry the revision; Harness drivers match any.
+        revision: 0 }
 }
 
 #[no_mangle]
