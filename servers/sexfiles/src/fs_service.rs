@@ -90,8 +90,29 @@ fn commit_writes(fs: &mut Fs<'static, Disk>) {
 }
 static mut HEAL: (u64, u64, bool) = (0, 0, false); // (steps, records moved, gave up)
 /// Misplaced records wait to be healed: the server polls rather than blocks.
-pub fn heal_pending() -> bool {
+fn misplaced_pending() -> bool {
     match unsafe { &*core::ptr::addr_of!(STATE) } { State::Ready(fs) => fs.misplaced() > 0 && !unsafe { HEAL.2 }, _ => false }
+}
+/// Healing, or reading through the tree after a mount that read only the saved
+/// free-space map (format 2): the server polls rather than blocks.
+pub fn heal_pending() -> bool {
+    misplaced_pending() || matches!(unsafe { &*core::ptr::addr_of!(STATE) }, State::Ready(fs) if !fs.scrubbed())
+}
+static mut SCRUB_STEPS: u64 = 0;
+/// Between requests, after any heal: the next few leaves of the tree read and checked
+/// (what mounting a format 1 disk did all at once). Damage found here is logged and
+/// committed as "walk me": the next start walks the tree, meets it and repairs.
+fn scrub_idle(fs: &mut Fs<'static, Disk>) {
+    let steps = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_STEPS) };
+    *steps += 1;
+    match fs.scrub_step(16) {
+        Ok(false) => {}
+        Ok(true) => sex_pdx::serial_record!("[files.fs.scrubbed] steps={}", *steps),
+        Err(e) => {
+            let saved = fs.commit();
+            sex_pdx::serial_record!("[files.fs.scrub.damaged] steps={} error={:?} repair=next_start saved={}", *steps, e, saved.is_ok() as u8);
+        }
+    }
 }
 /// Between requests: a few leaves of records an older sexfs misplaced (names whose
 /// inode or blocks "were not found") put back where lookups find them, each step its own
@@ -99,6 +120,7 @@ pub fn heal_pending() -> bool {
 pub fn heal_idle() {
     if writes_pending() || !heal_pending() { return; }
     let State::Ready(fs) = (unsafe { &mut *core::ptr::addr_of_mut!(STATE) }) else { return };
+    if !misplaced_pending() { scrub_idle(fs); return; }
     let heal = unsafe { &mut *core::ptr::addr_of_mut!(HEAL) };
     let found = fs.misplaced();
     match fs.heal_step(4).and_then(|(moved, done)| fs.commit().map(|_| (moved, done))) {
@@ -120,7 +142,7 @@ pub fn heal_idle() {
 /// Between requests: the Organizer's next event, once nothing waits to be committed.
 /// The folder layout's move-once (`layout`) waits for its turn between requests.
 pub fn layout_pending() -> bool {
-    crate::layout::pending() && !heal_pending() && matches!(unsafe { &*core::ptr::addr_of!(STATE) }, State::Ready(_))
+    crate::layout::pending() && !misplaced_pending() && matches!(unsafe { &*core::ptr::addr_of!(STATE) }, State::Ready(_))
 }
 /// Between requests, once the store has healed: the folder layout's move-once.
 pub fn layout_idle() {
@@ -715,7 +737,8 @@ fn bring_up_on(sectors: u64) -> State {
     match Fs::mount(Disk { blocks }, memory()) {
         Ok(mut fs) => {
             let s = fs.statfs();
-            sex_pdx::serial_record!("[files.fs.mounted] total={} free={} generation={} misplaced={}", s.total, s.free, s.generation, fs.misplaced());
+            sex_pdx::serial_record!("[files.fs.mounted] total={} free={} generation={} misplaced={} format={}", s.total, s.free, s.generation, fs.misplaced(), fs.version());
+            settle_format(&mut fs);
             // Records an older sexfs left where lookups miss them are put back between
             // requests (`heal_idle`), never here: on a big disk that takes a while.
             if bin_needs_seed(&mut fs) {
@@ -757,6 +780,32 @@ fn bring_up_on(sectors: u64) -> State {
 }
 
 static mut NEEDS_MEDIA_SEED: bool = false;
+
+/// Asks Files to turn this disk's format 1 filesystem into format 2 at its next start
+/// (extents, saved free space, shared blocks). A system older than format 2 cannot mount
+/// the disk after that, so the file is made only once both boot slots carry format 2.
+const UPGRADE_MARK: &[u8] = b"/system/sexfs.upgrade";
+
+/// Right after mounting: a format 1 disk is upgraded when asked (UPGRADE_MARK); a format 2
+/// disk whose last commit could not vouch for its free-space map (so the mount walked the
+/// tree) saves the map it found now, so the next start reads it instead.
+fn settle_format(fs: &mut Fs<'static, Disk>) {
+    if fs.version() == 1 {
+        if fs.open(UPGRADE_MARK).is_err() { return; }
+        let done = fs.upgrade().and_then(|_| fs.remove_path(UPGRADE_MARK)).and_then(|_| fs.commit());
+        match done {
+            Ok(()) => sex_pdx::serial_record!("[files.fs.upgraded] format={} free={}", fs.version(), fs.statfs().free),
+            Err(e) => { let _ = fs.rollback(); sex_pdx::serial_record!("[files.fs.upgrade.failed] error={:?}", e); }
+        }
+        return;
+    }
+    if fs.has_changes() {
+        match fs.commit() {
+            Ok(()) => sex_pdx::serial_record!("[files.fs.map.saved] generation={}", fs.statfs().generation),
+            Err(e) => sex_pdx::serial_record!("[files.fs.map.failed] error={:?}", e),
+        }
+    }
+}
 
 fn bin_needs_seed(fs: &mut Fs<'static, Disk>) -> bool {
     match fs.open(b"/bin") {
@@ -1207,14 +1256,15 @@ fn confine(binding: &Binding, path: &[u8], out: &mut [u8; w::PATH_BYTES]) -> Opt
                 || w::saving::is_saving_of(path, token)
         });
         let abs = &path[1..];
-        if !granted || abs.first() != Some(&b'/') || abs.split(|b| *b == b'/').any(|p| p == b".." || p == b".") || abs.len() > out.len() { return None; }
+        if !granted || abs.first() != Some(&b'/') || abs.split(|b| *b == b'/').any(|p| p == b".." || p == b"." || p == b".versions") || abs.len() > out.len() { return None; }
         out[..abs.len()].copy_from_slice(abs);
         return Some(abs.len());
     }
     let mut n = binding.len;
     out[..n].copy_from_slice(&binding.root[..n]);
     for part in path.split(|b| *b == b'/').filter(|p| !p.is_empty() && *p != b".") {
-        if part == b".." || part.contains(&0) { return None; }
+        // `.versions` is Files' revision history (`versions`): reached only through its calls.
+        if part == b".." || part == b".versions" || part.contains(&0) { return None; }
         if n + 1 + part.len() > out.len() { return None; }
         out[n] = b'/';
         out[n + 1..n + 1 + part.len()].copy_from_slice(part);
@@ -1723,7 +1773,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
                 unsafe { PREPARING_FOR = Some(relay_pipe(id, word)); }
             }
             n
-        } else if matches!(r.kind, w::RENAME | w::MOVE_IF_ID | w::ORGANIZE_MOVE) {
+        } else if matches!(r.kind, w::RENAME | w::MOVE_IF_ID | w::ORGANIZE_MOVE | w::SAVE_VERSION) {
             let Some(split) = raw[..path_len].iter().position(|b| *b == 0) else { return w::reply(r.seq, w::NAME, 0) };
             let mut second = [0u8; w::PATH_BYTES];
             let (Some(a), Some(b)) = (confine(&binding, &raw[..split], &mut own), confine(&binding, &raw[split + 1..path_len], &mut second)) else { return w::reply(r.seq, w::NAME, 0) };
@@ -1744,7 +1794,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     // alias for its new place, for every caller, both halves of a rename too.
     if crate::layout::home().is_some() && r.kind != w::PREPARE {
         let mut moved = [0u8; w::PATH_BYTES];
-        let split = if matches!(r.kind, w::RENAME | w::MOVE_IF_ID | w::ORGANIZE_MOVE) { path[..path_len].iter().position(|b| *b == 0) } else { None };
+        let split = if matches!(r.kind, w::RENAME | w::MOVE_IF_ID | w::ORGANIZE_MOVE | w::SAVE_VERSION) { path[..path_len].iter().position(|b| *b == 0) } else { None };
         let (a, b) = match split { Some(i) => (&path[..i], Some(&path[i + 1..path_len])), None => (&path[..path_len], None) };
         let n = match crate::layout::alias(a, &mut moved) { Some(n) => n, None if a.len() <= moved.len() => { moved[..a.len()].copy_from_slice(a); a.len() } None => return w::reply(r.seq, w::NAME, 0) };
         let n = match b {
@@ -1792,7 +1842,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     // Reads change nothing; a write fails before it changes anything (sexfs checks
     // first, and a device error poisons the filesystem). Every other change commits
     // waiting writes first, so its own rollback can only undo itself.
-    let read_only = matches!(r.kind, w::STAT | w::LIST | w::READ | w::STATFS | w::LOCK);
+    let read_only = matches!(r.kind, w::STAT | w::LIST | w::READ | w::STATFS | w::LOCK | w::VERSIONS | w::VERSION_READ);
     let path = &path[..path_len];
     let grouped = groups(fs, r.kind, path);
     let batched = r.kind == w::WRITE || grouped;
@@ -1803,13 +1853,13 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     if r.kind == w::LOCK { return w::reply(r.seq, lock(fs, index, program, r.offset, path), 0); }
     // Before anything changes: forget what clients were told about it.
     match r.kind {
-        w::STAT | w::LIST | w::READ | w::STATFS | w::SYNC | w::PREPARE => {}
+        w::STAT | w::LIST | w::READ | w::STATFS | w::SYNC | w::PREPARE | w::VERSIONS | w::VERSION_READ => {}
         // By file id, so every spelling of the path (`a//b`, `a/b/`) is cleared.
         w::WRITE | w::TRUNCATE | w::CREATE | w::MKDIR => { if let Ok(st) = fs.open(path) { forget_stats(Some(st.id)); } }
         _ => forget_stats(None),
     }
     // Other systems' volumes, under /media.
-    let rename_halves = matches!(r.kind, w::RENAME | w::MOVE_IF_ID | w::ORGANIZE_MOVE).then(|| path.iter().position(|b| *b == 0)).flatten().map(|i| (&path[..i], &path[i + 1..]));
+    let rename_halves = matches!(r.kind, w::RENAME | w::MOVE_IF_ID | w::ORGANIZE_MOVE | w::SAVE_VERSION).then(|| path.iter().position(|b| *b == 0)).flatten().map(|i| (&path[..i], &path[i + 1..]));
     // Checked (organizer) moves stay inside the SexOS filesystem: never into, out of or
     // within another volume or the encrypted home, whose files have other identities.
     if matches!(r.kind, w::MOVE_IF_ID | w::ORGANIZE_MOVE) {
@@ -1826,6 +1876,10 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         (w::UNMOUNT, _) => Some(crate::volumes::unmount(fs, path)),
         (w::RENAME, Some((a, b))) if crate::volumes::owns(a) || crate::volumes::owns(b) => Some(crate::volumes::rename(Some(&mut *fs), a, b)),
         (w::RENAME, _) => None,
+        // Other systems' volumes keep no versions: the caller renames as before.
+        (w::SAVE_VERSION | w::VERSIONS | w::VERSION_READ | w::VERSION_SET, Some((a, b))) if crate::volumes::owns(a) || crate::volumes::owns(b) => Some(Err(w::UNSUPPORTED)),
+        (w::SAVE_VERSION, _) => None,
+        (w::VERSIONS | w::VERSION_READ | w::VERSION_SET, _) if crate::volumes::owns(path) => Some(Err(w::UNSUPPORTED)),
         _ if crate::volumes::owns(path) => Some(crate::volumes::run(Some(&mut *fs), r, path, data)),
         _ => None,
     };
@@ -1835,9 +1889,9 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     }
     // The encrypted home: its own filesystem, reached only once unlocked.
     let home = match (r.kind, rename_halves) {
-        (w::RENAME, Some((a, b))) if crate::home::crosses(a, b) => Some(Err(w::OTHER_DISK)),
-        (w::RENAME, Some((a, _))) if crate::home::owns(a) => Some(crate::home::run(&mut *fs, r, path, data)),
-        (w::RENAME, _) => None,
+        (w::RENAME | w::SAVE_VERSION, Some((a, b))) if crate::home::crosses(a, b) => Some(Err(w::OTHER_DISK)),
+        (w::RENAME | w::SAVE_VERSION, Some((a, _))) if crate::home::owns(a) => Some(crate::home::run(&mut *fs, r, path, data)),
+        (w::RENAME | w::SAVE_VERSION, _) => None,
         (w::PREPARE | w::MOUNT | w::UNMOUNT, _) if crate::home::owns(path) => Some(Err(w::UNSUPPORTED)),
         _ if crate::home::owns(path) => Some(crate::home::run(&mut *fs, r, path, data)),
         _ => None,
@@ -2089,6 +2143,8 @@ pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[
             let (mut cursor, mut used, mut name) = (r.offset, w::LIST_HEAD, [0u8; sexfs::NAME_MAX]);
             let mut next = 0;
             while let Some((len, kind, child, after)) = fs.read_dir(id, cursor, &mut name)? {
+                // Revision history is Files' own (`versions`).
+                if &name[..len] == crate::versions::FOLDER { cursor = after; continue; }
                 if used + w::ENTRY_HEAD + len > 4000 { next = cursor; break; }
                 let size = if kind == Kind::File { fs.stat(child).map(|st| st.size).unwrap_or(0) } else { 0 };
                 data[used] = (kind == Kind::Dir) as u8;
@@ -2103,12 +2159,34 @@ pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[
         }
         w::MKDIR => { fs.mkdir(path, now)?; settle(fs)?; Ok(0) }
         w::CREATE => { fs.create(path, now)?; settle(fs)?; Ok(0) }
-        w::REMOVE => { fs.remove_path(path)?; settle(fs)?; Ok(0) }
+        w::REMOVE => { crate::versions::follow_remove(fs, path)?; fs.remove_path(path)?; settle(fs)?; Ok(0) }
         w::RENAME => {
             let split = path.iter().position(|b| *b == 0).ok_or(Error::Name)?;
             fs.rename(&path[..split], &path[split + 1..])?;
+            crate::versions::follow_rename(fs, &path[..split], &path[split + 1..], now)?;
             settle(fs)?;
             Ok(0)
+        }
+        w::SAVE_VERSION => {
+            let split = path.iter().position(|b| *b == 0).ok_or(Error::Name)?;
+            let kind = u8::try_from(r.offset).map_err(|_| Error::Name)?;
+            let kept = crate::versions::save(fs, &path[..split], &path[split + 1..], kind, now)?;
+            sex_pdx::serial_record!("[files.version.saved] kind={} kept={} path={}", kind as char, kept, core::str::from_utf8(&path[split + 1..]).unwrap_or("?"));
+            Ok(kept)
+        }
+        w::VERSIONS => crate::versions::list(fs, path, r.offset, data),
+        w::VERSION_READ | w::VERSION_SET => {
+            let len = (r.length as usize).min(w::versions::NAME_MAX).min(data.len());
+            let mut name = [0u8; w::versions::NAME_MAX];
+            name[..len].copy_from_slice(&data[..len]);
+            if r.kind == w::VERSION_READ {
+                let want = data.len().min(w::DATA_MAX);
+                crate::versions::read(fs, path, &name[..len], r.offset, &mut data[..want])
+            } else {
+                let done = crate::versions::set(fs, path, &name[..len], r.offset, now)?;
+                sex_pdx::serial_record!("[files.version.set] op={} path={} version={}", r.offset, core::str::from_utf8(path).unwrap_or("?"), core::str::from_utf8(&name[..len]).unwrap_or("?"));
+                Ok(done)
+            }
         }
         w::MOVE_IF_ID => {
             if r.length != 0 { return Err(Error::Name); }

@@ -344,6 +344,10 @@ def cmd_train(a, build):
             s.setdefault('result', 'queued')
         emit(rec, a.json)
         return 0
+    if not a.force and not any('head' in s for s in series):
+        rec['note'] = f'No series queued (label a PR `{LABEL}`): no new image.'
+        emit(rec, a.json)
+        return 0
     if not a.force and previous_key(heads) == key:
         for s in series:
             s.setdefault('result', 'unchanged')

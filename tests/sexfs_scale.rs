@@ -152,7 +152,7 @@ fn saving(path: &str) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Op { Create, Mkdir, Pwrite, Append, ReplaceInPlace, ReplaceAtomic, Truncate, Remove, Rename, Rmdir, Commit, Rollback, Remount }
+enum Op { Create, Mkdir, Pwrite, Append, ReplaceInPlace, ReplaceAtomic, SaveVersion, Truncate, Remove, Rename, Rmdir, Commit, Rollback, Remount }
 
 /// One random operation on both. Returns the path whose contents it changed.
 fn step(fs: &mut Fs<'static, Disk>, model: &mut Model, committed: &mut Model, r: &mut Rng, budget: usize) -> (Op, Option<String>) {
@@ -171,7 +171,8 @@ fn step(fs: &mut Fs<'static, Disk>, model: &mut Model, committed: &mut Model, r:
         15..=29 => Op::Pwrite,
         30..=37 => Op::Append,
         38..=47 => Op::ReplaceInPlace,
-        48..=59 => Op::ReplaceAtomic,
+        48..=53 => Op::ReplaceAtomic,
+        54..=59 => Op::SaveVersion,
         60..=66 => Op::Truncate,
         67..=75 => Op::Remove,
         76..=82 => Op::Rename,
@@ -240,6 +241,36 @@ fn step(fs: &mut Fs<'static, Disk>, model: &mut Model, committed: &mut Model, r:
                 return (op, Some(target));
             }
         }
+        // A save that keeps the version it replaces (format 2): the old file moves to a
+        // version name, the new one (the old bytes with a few changes) takes its place,
+        // and they share every block that did not change. Both stay ordinary files that
+        // every other operation then writes, cuts and removes.
+        Op::SaveVersion => if let Some(p) = file {
+            let Some(Node::File(old)) = model.get(&p).cloned() else { unreachable!() };
+            let (temp, kept) = (saving(&p), format!("{p}.v{}", r.below(1000)));
+            if model.contains_key(&temp) || model.contains_key(&kept) { return (op, None); }
+            let mut data = old.clone();
+            for _ in 0..r.below(4) {
+                if data.is_empty() { break; }
+                let at = r.below(data.len() as u64) as usize;
+                let n = (1 + r.below(9000) as usize).min(data.len() - at);
+                data[at..at + n].copy_from_slice(&bytes(r.next(), n));
+            }
+            if r.below(3) == 0 { data.extend_from_slice(&bytes(r.next(), r.below(20_000) as usize)); }
+            let id = fs.create(temp.as_bytes(), now).unwrap();
+            write_pieces(fs, id, 0, &data, 64 * 1024).unwrap();
+            let old_id = fs.open(p.as_bytes()).unwrap().id;
+            fs.rename(p.as_bytes(), kept.as_bytes()).unwrap();
+            fs.rename(temp.as_bytes(), p.as_bytes()).unwrap();
+            let mut buf = vec![0u8; 2 * BLOCK];
+            let shared = fs.share_unchanged(id, old_id, &mut buf).unwrap();
+            let same = old.chunks(BLOCK).zip(data.chunks(BLOCK)).filter(|(a, b)| a == b).count() as u64;
+            // Fewer where the old file had holes (nothing on disk to share).
+            assert!(shared <= same, "shared {shared} blocks, only {same} unchanged");
+            model.insert(kept, Node::File(old));
+            model.insert(p.clone(), Node::File(data));
+            return (op, Some(p));
+        },
         Op::Truncate => if let Some(p) = file {
             let id = fs.open(p.as_bytes()).unwrap().id;
             let Some(Node::File(c)) = model.get_mut(&p) else { unreachable!() };
@@ -271,8 +302,15 @@ fn step(fs: &mut Fs<'static, Disk>, model: &mut Model, committed: &mut Model, r:
     (op, None)
 }
 
-fn fresh(blocks: u64, cache: usize, runs: usize) -> Fs<'static, Disk> { Fs::format(Disk::new(blocks, runs), memory(blocks, cache)).unwrap() }
-fn remount(fs: Fs<'static, Disk>) -> Fs<'static, Disk> {
+fn fresh(blocks: u64, cache: usize, runs: usize) -> Fs<'static, Disk> { fresh_version(blocks, cache, runs, 2) }
+fn fresh_version(blocks: u64, cache: usize, runs: usize, version: u32) -> Fs<'static, Disk> {
+    Fs::format_version(Disk::new(blocks, runs), memory(blocks, cache), version).unwrap()
+}
+fn remount(mut fs: Fs<'static, Disk>) -> Fs<'static, Disk> {
+    // Free space in memory is exactly what the tree names (the map the commit saved).
+    let mut counts = vec![0u8; fs.statfs().total as usize];
+    let audit = fs.audit(&mut counts).expect("audit");
+    assert!(audit.clean(), "audit before remount: {audit:?}");
     let (mut dev, mem) = fs.into_parts();
     let report = check::check(&mut dev, false).expect("offline check reads the volume");
     assert!(report.clean(), "offline check: {report:?}");
@@ -289,8 +327,13 @@ fn run_seed(seed: u64, ops: u64) -> BTreeMap<Op, u64> {
     let cache = [48, 256, 1024][seed as usize % 3];
     let runs = [1, 64][seed as usize % 2];
     let budget = [48, 160][seed as usize % 2] * MIB;
-    let mut fs = fresh(blocks, cache, runs);
+    // Every third seed (the first among them) on format 1: a volume an older system wrote,
+    // which keeps one record per block. Its far bigger tree is also where the separator
+    // rules get the gate's negative control caught.
+    let version = if seed % 3 == 1 { 1 } else { 2 };
+    let mut fs = fresh_version(blocks, cache, runs, version);
     let empty_free = fs.statfs().free;
+    let empty_nodes = fs.verify().unwrap().0;
     let (mut model, mut committed) = (Model::new(), Model::new());
     let mut seen = BTreeMap::new();
     let mut peak = (0usize, 0u64, 0u64, 0usize);
@@ -323,8 +366,15 @@ fn run_seed(seed: u64, ops: u64) -> BTreeMap<Op, u64> {
     fs.commit().unwrap();
     fs = remount(fs);
     check_all(&mut fs, &Model::new(), &format!("seed {seed} emptied"));
-    assert_eq!(fs.statfs().free, empty_free, "seed {seed}: blocks lost once everything was removed");
-    eprintln!("[sexfs.scale] seed={seed} cache={cache} runs={runs} peak_names={} peak_nodes={} peak_block_records={} peak_mib={}", peak.0, peak.1, peak.2, peak.3 / MIB);
+    // Every data block comes back; the tree may keep a node or two more than it began with
+    // (underfull nodes are not merged), and its free-space map records with them.
+    let nodes = fs.verify().unwrap().0;
+    assert_eq!(fs.statfs().free + nodes, empty_free + empty_nodes, "seed {seed}: blocks lost once everything was removed");
+    let mut counts = vec![0u8; blocks as usize];
+    let audit = fs.audit(&mut counts).unwrap();
+    assert!(audit.clean(), "seed {seed}: {audit:?}");
+    assert_eq!(fs.version(), version);
+    eprintln!("[sexfs.scale] seed={seed} format={version} cache={cache} runs={runs} peak_names={} peak_nodes={} peak_block_records={} peak_mib={}", peak.0, peak.1, peak.2, peak.3 / MIB);
     seen
 }
 
@@ -408,4 +458,61 @@ fn a_power_cut_while_replacing_a_file_leaves_the_old_or_the_new_whole() {
     eprintln!("[sexfs.replace] atomic_old={atomic_old} atomic_new={atomic_new} in_place_broken={in_place_broken}");
     assert!(atomic_old > 0 && atomic_new > 0, "cuts must land both before and after the rename's commit");
     assert!(in_place_broken > 0, "the in-place control never lost the file: the cut misses the window");
+}
+
+/// A save that keeps the replaced file as a version (`rename_keeping`, autosave and
+/// revision history): a power cut anywhere in it leaves either the old file at its name
+/// and no version, or the new file at its name and the old one whole as the version.
+#[test]
+fn a_power_cut_while_saving_a_version_leaves_old_or_new_and_never_loses_the_version() {
+    let (blocks, cache) = (64 * 1024u64, 256usize);
+    let (mut before, mut after) = (0, 0);
+    for seed in 1..=120u64 {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut fs = fresh(blocks, cache, [1, 64][seed as usize % 2]);
+        fs.mkdir(b"/home", 1).unwrap();
+        fs.mkdir(b"/home/.versions", 1).unwrap();
+        fs.mkdir(b"/home/.versions/doc", 1).unwrap();
+        for i in 0..30 {
+            let p = format!("/home/n{i}");
+            let id = fs.create(p.as_bytes(), 1).unwrap();
+            write_pieces(&mut fs, id, 0, &bytes(2000 + i, r.size().min(MIB)), 64 * 1024).unwrap();
+        }
+        let old = bytes(r.next(), 50 * 1024 + r.below(2 * MIB as u64) as usize);
+        let new = bytes(r.next(), 50 * 1024 + r.below(2 * MIB as u64) as usize);
+        let id = fs.create(b"/home/doc", 1).unwrap();
+        write_pieces(&mut fs, id, 0, &old, 64 * 1024).unwrap();
+        fs.commit().unwrap();
+        let span = (new.len() / BLOCK) as u64 + 40;
+        fs.device().crash_at = Some(fs.device().writes + 1 + r.below(span));
+        fs.device().seed = r.next();
+        let _ = (|| -> Result<()> {
+            let t = fs.create(b"/home/.doc.saving", 1)?;
+            write_pieces(&mut fs, t, 0, &new, 64 * 1024)?;
+            fs.rename_keeping(b"/home/.doc.saving", b"/home/doc", b"/home/.versions/doc/v1")?;
+            fs.commit()
+        })();
+        let (mut dev, mem) = fs.into_parts();
+        dev.cut();
+        let mut fs = Fs::mount(dev, mem).expect("every cut mounts");
+        fs.verify().unwrap();
+        let read = |fs: &mut Fs<'_, _>, path: &[u8]| -> Option<Vec<u8>> {
+            let st = fs.open(path).ok()?;
+            let mut got = vec![0u8; st.size as usize];
+            fs.read(st.id, 0, &mut got).unwrap();
+            Some(got)
+        };
+        let doc = read(&mut fs, b"/home/doc").expect("the file is still there");
+        let version = read(&mut fs, b"/home/.versions/doc/v1");
+        if doc == old {
+            assert!(version.is_none(), "seed {seed}: old file in place but a version appeared");
+            before += 1;
+        } else {
+            assert!(doc == new, "seed {seed}: {} bytes at the name, neither old nor new", doc.len());
+            assert!(version.as_deref() == Some(&old[..]), "seed {seed}: new file in place but the version is not the old file");
+            after += 1;
+        }
+    }
+    eprintln!("[sexfs.keep] before={before} after={after}");
+    assert!(before > 0 && after > 0, "cuts must land both before and after the keeping save's commit");
 }

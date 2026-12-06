@@ -566,6 +566,14 @@ impl Player {
             [mixer::INPUT_USB, mixer::INPUT_HEADSET, mixer::INPUT_BUILT_IN].into_iter().find(|&k| has(k)).unwrap_or(mixer::INPUT_AUTO)
         });
         let (use_usb, use_dsp) = (kind == mixer::INPUT_USB, kind == mixer::INPUT_BUILT_IN && dsp);
+        // The ACP's RT721 records from either its headset mic or the built-in mics.
+        if let Card::Acp(a) = &mut self.card {
+            match a.mic_select(kind == mixer::INPUT_HEADSET) {
+                Ok(true) => sex_pdx::serial_record!("[bell.acp.mic.source] input={} device={:?}", mixer::input_name(kind), a.mic_source()),
+                Ok(false) => {}
+                Err(e) => sex_pdx::serial_record!("[bell.acp.mic.error] on=1 step={}", e.name()),
+            }
+        }
         if use_usb != self.mic_usb || use_dsp != self.mic_dsp {
             if self.hearing { self.input_run(false); self.hearing = false; self.asked = 0; }
             self.mic_usb = use_usb;
@@ -641,7 +649,7 @@ impl Player {
         let now = sex_pdx::get_ticks();
         let (at, was) = unsafe { LAST };
         if at != 0 && now.wrapping_sub(at) < 1000 { return was; }
-        let plugged = match &mut self.card { Card::Hda(h) => h.jack_mic_plugged(), _ => false };
+        let plugged = match &mut self.card { Card::Hda(h) => h.jack_mic_plugged(), Card::Acp(a) => a.headset_mic(), _ => false };
         unsafe { LAST = (now.max(1), plugged) };
         plugged
     }
@@ -967,6 +975,13 @@ fn acp_poll(a: &mut AcpCard) {
         Ok(None) => {}
         Err(e) => sex_pdx::serial_record!("[bell.acp.poll.error] step={} detail={:?}", e.name(), e),
     }
+    // A wired headset's buttons: keys through Input (`touchpad::OP_HOTKEY`), so the
+    // Shell's media keys handle them as a keyboard's.
+    for key in sex_rt721::keys(a.take_buttons()) {
+        let usage = crate::acp::key_usage(key);
+        let status = usage.map(|u| sex_pdx::pdx_call(sex_pdx::touchpad::ROUTE_SLOT, sex_pdx::touchpad::OP_HOTKEY, u as u64, 0, 0).0);
+        sex_pdx::serial_record!("[bell.acp.button] key={:?} usage={:#x} status={:?}", key, usage.unwrap_or(0), status);
+    }
 }
 
 // ── USB sound cards ───────────────────────────────────────────────────
@@ -1033,7 +1048,15 @@ pub fn present() -> bool { usb_check(); player().is_some() }
 
 /// The machine is going to sleep or woke: the HDA codecs go to D3 and back.
 pub fn device_sleep(asleep: bool) -> u32 {
-    match player().map(|p| &mut p.card) { Some(Card::Hda(h)) => h.power(asleep), _ => 0 }
+    match player().map(|p| &mut p.card) {
+        Some(Card::Hda(h)) => h.power(asleep),
+        Some(Card::Acp(a)) => {
+            let r = if asleep { a.suspend() } else { a.resume() };
+            sex_pdx::serial_record!("[bell.acp.sleep] asleep={} ok={} fail={:?}", asleep, r.is_ok(), r.as_ref().err());
+            r.is_ok() as u32
+        }
+        _ => 0,
+    }
 }
 
 /// Queue a note: `hz` 0 is a rest. False when there's no card or the queue is full.
