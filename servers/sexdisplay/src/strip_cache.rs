@@ -20,6 +20,8 @@ static mut PIXELS: [u32; CAP] = [0; CAP];
 /// (hash, width, rows) of PIXELS, or None.
 static mut HELD: Option<(u64, usize, usize)> = None;
 static mut REUSED: u32 = 0;
+/// Strips painted (not reused) since boot, for the periodic stats line.
+static mut PAINTED: u32 = 0;
 static mut MISSES: u32 = 0;
 const VERIFY_EVERY: u32 = 16;
 const MAX_MISSES: u32 = 3;
@@ -41,7 +43,15 @@ fn mix(h: u64, data: &[u8]) -> u64 {
 /// its trigger is drawn lit).
 fn key(bar: &SilkBar, lines: &[u8; 48], scene: &SceneSnapshot) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64;
-    h = mix(h, bytes(bar));
+    // The bar minus its civil clock: the clock's health bookkeeping (observed
+    // tick, turns) moves every loop, while the strip draws the clock only as
+    // `lines`. Hashing the whole bar missed on every frame (x17 image 378).
+    h = mix(h, bytes(&bar.layout));
+    h = mix(h, bytes(&bar.workspaces));
+    h = mix(h, bytes(&bar.chips));
+    h = mix(h, bytes(&(bar.clock_hh, bar.clock_mm, bar.clock_ss, bar.civil_enabled, bar.selected_options_mask)));
+    h = mix(h, bytes(&bar.bell_state));
+    h = mix(h, bytes(&bar.phase1));
     h = mix(h, lines);
     h = mix(h, bytes(&scene.tokens));
     h = mix(h, bytes(&scene.metrics));
@@ -90,5 +100,9 @@ pub fn store(fb: *const u32, w: usize, rows: usize, bar: &SilkBar, lines: &[u8; 
         }
         core::ptr::copy_nonoverlapping(fb, held, n);
         HELD = Some((k, w, rows));
+        PAINTED = PAINTED.wrapping_add(1);
+        if PAINTED % 64 == 0 {
+            sex_pdx::serial_record!("[display.strip.cache] painted={} reused={} misses={}", PAINTED, REUSED, MISSES);
+        }
     }
 }
