@@ -89,7 +89,8 @@ const SCP_SDCA_INT1: u32 = 0x58;
 const SCP_SDCA_INT2: u32 = 0x59;
 const SCP_SDCA_INTMASK1: u32 = 0x5c;
 const SCP_SDCA_INTMASK2: u32 = 0x5d;
-const DP0_INT: u32 = 0x02;
+// SDW_DP0_INT is 0x0 (DP0_INTMASK 0x1, DP0_PORTCTRL 0x2).
+const DP0_INT: u32 = 0x00;
 const SDCA_0: u8 = 1 << 0;
 const SDCA_8: u8 = 1 << 0;
 const DP0_SDCA_CASCADE: u8 = 1 << 3;

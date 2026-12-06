@@ -21,7 +21,7 @@ pub const GENERIC: u32 = 1 << 24;
 pub const CLASS_USB4_NHI: u32 = 0x0c_03_40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Hda, Ahci, Wifi, SerialIo, Thunderbolt, NvidiaGpu, Generic }
+pub enum Kind { Hda, Ahci, Wifi, SerialIo, Thunderbolt, NvidiaGpu, Generic, Acp }
 impl Kind {
     /// HD Audio ignores the programming interface; AHCI must say AHCI, not IDE or RAID.
     pub fn of_class(class: u32) -> Option<Kind> {
@@ -32,6 +32,8 @@ impl Kind {
             c if c & 0xffff00 == CLASS_WIFI => Some(Kind::Wifi),
             c if c & 0xffff00 == CLASS_SERIAL_IO => Some(Kind::SerialIo),
             CLASS_USB4_NHI => Some(Kind::Thunderbolt),
+            // Only `sex_hwdb::manifest::BELL` leases a multimedia "other" function: AMD's ACP.
+            c if c & 0xffff00 == crate::amd_acp::CLASS => Some(Kind::Acp),
             // Only `sex_hwdb::manifest::GPU` leases a display controller with a command
             // grant, so a display-class lease that passes `authorize` is NVIDIA's.
             c if c >> 16 == 0x03 => Some(Kind::NvidiaGpu),
@@ -48,23 +50,26 @@ impl Kind {
             Kind::Thunderbolt => CLASS_USB4_NHI,
             Kind::NvidiaGpu => code & 0xff_ffff,
             Kind::Generic => GENERIC | code & 0xff_ffff,
+            Kind::Acp => crate::amd_acp::CLASS | code & 0xff,
         }
     }
     /// HDA and Intel Wi-Fi keep their registers in BAR0; AHCI's ABAR is BAR5.
-    pub fn bar(self) -> u8 { match self { Kind::Hda | Kind::Wifi | Kind::SerialIo | Kind::Thunderbolt | Kind::NvidiaGpu | Kind::Generic => 0, Kind::Ahci => 5 } }
+    pub fn bar(self) -> u8 { match self { Kind::Hda | Kind::Wifi | Kind::SerialIo | Kind::Thunderbolt | Kind::NvidiaGpu | Kind::Generic | Kind::Acp => 0, Kind::Ahci => 5 } }
     /// Global registers plus every stream (HDA: up to 30 descriptors) or port
     /// (AHCI: 32 ports at 0x100 + n*0x80) a driver may touch.
     /// Intel Wi-Fi: the CSRs up to the RX free-ring index at 0x1c80 (8 KiB BAR minimum).
     /// Serial IO: the DesignWare block and Intel's private page (resets) at 0x200.
     /// Thunderbolt NHI: rings, then the firmware status word at 0x39944.
     /// NVIDIA: all of BAR0 (falcons at 0x110000/0x840000, PROM at 0x300000, fuses at 0x824000).
+    /// AMD ACP: through the SoundWire DMA page tables in ACP SRAM (`amd_acp::REGISTER_BYTES`).
     pub fn registers_end(self) -> u64 {
         match self { Kind::Hda => 0x180, Kind::Ahci => 0x180, Kind::Wifi => 0x2000, Kind::SerialIo => 0x300, Kind::Thunderbolt => 0x3a000,
-            Kind::NvidiaGpu => crate::nvidia_gpu::REGISTER_BYTES, Kind::Generic => GENERIC_REGISTERS_END }
+            Kind::NvidiaGpu => crate::nvidia_gpu::REGISTER_BYTES, Kind::Generic => GENERIC_REGISTERS_END, Kind::Acp => crate::amd_acp::REGISTER_BYTES }
     }
-    /// The longest register view of this kind: 64 KiB, the NHI's whole 256 KiB, or the GPU's whole BAR0.
+    /// The longest register view of this kind: 64 KiB, the NHI's whole 256 KiB, the GPU's
+    /// whole BAR0, or exactly the ACP's registers.
     pub fn view_max(self) -> u64 {
-        match self { Kind::NvidiaGpu => crate::nvidia_gpu::REGISTER_BYTES, Kind::Thunderbolt => 256 * 1024, _ => 64 * 1024 }
+        match self { Kind::NvidiaGpu => crate::nvidia_gpu::REGISTER_BYTES, Kind::Thunderbolt => 256 * 1024, Kind::Acp => crate::amd_acp::REGISTER_BYTES, _ => 64 * 1024 }
     }
     /// The DMA pool region a driver of this kind holds at SLOT_DMA_REGION.
     pub fn dma(self) -> (u32, u64) {
@@ -76,19 +81,22 @@ impl Kind {
             Kind::SerialIo => (0, 0),
             Kind::NvidiaGpu => (crate::nvidia_gpu::DMA_REGION_ID, crate::nvidia_gpu::DMA_BYTES),
             Kind::Generic => (crate::pci_command::GENERIC_DMA_REGION_ID, crate::pci_command::GENERIC_DMA_BYTES),
+            Kind::Acp => (crate::amd_acp::DMA_REGION_ID, crate::amd_acp::DMA_BYTES),
         }
     }
     /// Where that pool sits. Wi-Fi shares the network service with the wired NIC,
-    /// whose pool already holds SLOT_DMA_REGION.
+    /// whose pool already holds SLOT_DMA_REGION; the ACP shares Bell with HD Audio.
     pub fn dma_slot(self) -> u64 {
-        match self { Kind::Wifi => crate::pci_command::SLOT_WIFI_DMA, Kind::Thunderbolt => crate::pci_command::SLOT_THUNDERBOLT_DMA, _ => crate::SLOT_DMA_REGION }
+        match self { Kind::Wifi => crate::pci_command::SLOT_WIFI_DMA, Kind::Thunderbolt => crate::pci_command::SLOT_THUNDERBOLT_DMA,
+            Kind::Acp => crate::amd_acp::SLOT_DMA, _ => crate::SLOT_DMA_REGION }
     }
     /// The command bits a driver of this kind may set: Serial IO has no DMA of its own.
     pub fn command_bits(self) -> u16 {
         if self == Kind::SerialIo { crate::pci_command::MEMORY } else { crate::pci_command::NIC_BITS }
     }
-    /// Kinds firmware may leave in D3hot; BOOT puts them in D0 before reading a BAR.
+    /// Kinds firmware may leave in D3hot; BOOT puts them in D0 before reading a BAR
+    /// (the ACP as Linux's `pci_enable_device` does).
     pub fn wakes(self) -> bool {
-        matches!(self, Kind::SerialIo | Kind::Wifi | Kind::NvidiaGpu | Kind::Hda)
+        matches!(self, Kind::SerialIo | Kind::Wifi | Kind::NvidiaGpu | Kind::Hda | Kind::Acp)
     }
 }
