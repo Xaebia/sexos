@@ -460,6 +460,19 @@ pub fn init() {
             assert!(pd.find_capability(slot as u32).is_none(), "BOOT_NVIDIA_SWEEP_SLOT_COLLISION");
             pd.grant_capability(slot, crate::capability::CapabilityData::Domain(sexgpu_id));
         }
+        // Program rows reach the GPU service on the same route (NVK v3 programs: Mesa, nvkpin).
+        // Their own grants decide ring/status loans, so no extra power comes with it.
+        let mut granted = 0;
+        for row in sex_pdx::app_catalog::INCARNATIONS.iter().filter(|r| matches!(r.app, sex_pdx::app_catalog::App::Program)) {
+            let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(row.target) else { continue };
+            if pd.find_capability(slot as u32).is_some() {
+                serial_println!("[bootgraph.cap.skip] to={} slot={} purpose=nvk_program reason=occupied", row.target, slot);
+                continue;
+            }
+            pd.grant_capability(slot, crate::capability::CapabilityData::Domain(sexgpu_id));
+            granted += 1;
+        }
+        serial_println!("[bootgraph.cap.grant from=kernel slot={} target={} programs={} purpose=nvk_program]", slot, sexgpu_id, granted);
     }
     // All plans describe actual catalog Browsers. Preflight all slots before writing.
     assert_eq!(crate::ipc::BOOT_PHASE.load(core::sync::atomic::Ordering::Acquire),crate::ipc::BootPhase::RegistryBuild as u8,"BOOT_SOURCE_GENESIS_PHASE");
