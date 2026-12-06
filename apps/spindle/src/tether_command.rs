@@ -1210,6 +1210,9 @@ impl Tether {
                 self.pullfile.fs_submitted = false;
                 let path = self.pullfile.path;
                 let plen = self.pullfile.path_len;
+                // A handle Files forgot (it restarted): opened again by path, once, if
+                // the path still names the same file; the same chunk is asked again.
+                if st == sex_pdx::fs::BAD_HANDLE && crate::fs_commands::pull_may_reopen() { return; }
                 if st != sex_pdx::fs::OK {
                     self.emit_pull_err(&path[..plen], "read failed", st, sb);
                     self.pullfile_reset();
