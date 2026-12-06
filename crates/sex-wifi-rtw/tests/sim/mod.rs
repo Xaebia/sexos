@@ -128,6 +128,42 @@ pub struct SimChip {
     /// The firmware's scan offload (packet offload, channel lists, start /
     /// stop, the scan events and the frames heard).
     pub scan: ScanSim,
+    /// The data / management TX rings (ACH0-7, CH8-11).
+    pub tx: TxSim,
+}
+
+/// One frame the chip took from a TX ring: the WD page as the BD named it,
+/// and the frame gathered from its address infos.
+#[derive(Clone, Debug)]
+pub struct SentFrame {
+    pub ch: usize,
+    /// The WD page (WP info seq0 without the valid bit).
+    pub seq: u16,
+    pub qsel: u8,
+    pub mac_id: u8,
+    pub wd: Vec<u8>,
+    pub frame: Vec<u8>,
+}
+
+/// The chip's side of the TX rings.
+#[derive(Clone, Debug, Default)]
+pub struct TxSim {
+    pub frames: Vec<SentFrame>,
+    /// Take no BD (the index does not move) until `SimChip::run_tx`.
+    pub hold: bool,
+    /// After taking BDs, send one RPQ packet with a release report for
+    /// each frame, with this status; None: keep the report words in
+    /// `held` for the test to send (`SimChip::release`).
+    pub report: Option<u8>,
+    pub held: Vec<u32>,
+}
+
+impl TxSim {
+    /// The release report word (RPP: seq 30:16, status 15:13, qsel 12:8,
+    /// mac id 7:0).
+    pub fn rpp(seq: u16, status: u8, qsel: u8, mac_id: u8) -> u32 {
+        (seq as u32) << 16 | (status as u32 & 7) << 13 | (qsel as u32 & 0x1f) << 8 | mac_id as u32
+    }
 }
 
 /// One beacon the simulated air carries on a channel: delivered as an
@@ -286,7 +322,8 @@ impl SimChip {
             swsi_read_reads: Some(0), swsi_read: None, rck_code: None, rx_dck_ok: false, rx_dck_tia: BTreeMap::new(),
             dack_msbk: None, hfc_lost_pages: 0, fw_acks: false, h2c_reject: BTreeMap::new(), c2h_sent: 0,
             c2h_dropped: 0, phycap: None, h2creg_stuck: false, h2creg: Vec::new(), nctl_ok: false, nctl_cmds: Vec::new(),
-            nctl_never: Vec::new(), dpk: None, scan: ScanSim { end_status: 1, ..ScanSim::default() } }
+            nctl_never: Vec::new(), dpk: None, scan: ScanSim { end_status: 1, ..ScanSim::default() },
+            tx: TxSim::default() }
     }
 
     /// A chip whose RF calibrations answer: DRCK done with code 0x15, the
@@ -440,6 +477,76 @@ impl SimChip {
             self.rom_take(w0, &p);
             self.fw_take(w0, &p);
         }
+    }
+
+    /// The chip takes every BD of data / management channel `ch` up to the
+    /// host index (unless held or the channel is stopped), then sends the
+    /// release reports (`TxSim::report`).
+    pub fn run_tx(&mut self, ch: usize) {
+        use sex_wifi_rtw::tx_regs as t;
+        let t_ = pcie::TX_REGS[ch];
+        if self.tx.hold || !self.hci_running() { return; }
+        let stopped = match ch {
+            0..=9 => self.reg(pcie::HAXI_DMA_STOP1) & (t::B_AX_STOP_ACH0 << ch) != 0,
+            10 => self.reg(pcie::HAXI_DMA_STOP2) & t::B_AX_STOP_CH10 != 0,
+            _ => self.reg(pcie::HAXI_DMA_STOP2) & t::B_AX_STOP_CH11 != 0,
+        };
+        if stopped { return; }
+        let Some(mem) = self.mem.clone() else { return };
+        let idx = self.reg(t_.idx);
+        let host = (idx & 0xfff) as u16;
+        let mut hw = ((idx >> 16) & 0xfff) as u16;
+        let len = self.ring_len(t_.num);
+        let base = self.ring_base(t_.desa);
+        let m = mem.0.borrow();
+        let mut words = Vec::new();
+        while hw != host {
+            let b = &m[(base + hw as u64 * 8) as usize..][..8];
+            let n = u16::from_le_bytes([b[0], b[1]]) as usize;
+            let opt = u16::from_le_bytes([b[2], b[3]]);
+            assert!(opt & (1 << 14) != 0, "TX BD without last-segment flag");
+            let bus = ((opt as u64 >> 6) & 0xff) << 32 | u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as u64;
+            let wd = m[(bus - BUS_BASE) as usize..][..n].to_vec();
+            let word = |i: usize| u32::from_le_bytes(wd[i * 4..i * 4 + 4].try_into().unwrap());
+            let (w0, w1, w2) = (word(0), word(1), word(2));
+            let txwd_len = if w0 & t::RTW89_TXWD_BODY0_WD_INFO_EN != 0 { 56 } else { 32 };
+            assert_eq!((w0 & t::RTW89_TXWD_BODY0_CHANNEL_DMA) >> 16, ch as u32, "WD channel matches the ring");
+            let seq0 = u16::from_le_bytes([wd[txwd_len], wd[txwd_len + 1]]);
+            assert!(seq0 & 0x8000 != 0, "WP info without the valid bit");
+            let nr = ((w1 & t::RTW89_TXWD_BODY1_ADDR_INFO_NUM) >> 26) as usize;
+            assert_eq!(n, txwd_len + 8 + nr * 6, "BD length covers the WD page");
+            let mut frame = Vec::new();
+            for i in 0..nr {
+                let e = &wd[txwd_len + 8 + i * 6..][..6];
+                let o = u16::from_le_bytes([e[0], e[1]]) as u64;
+                let a = (o >> 11 & 0xf) << 32 | (u16::from_le_bytes([e[4], e[5]]) as u64) << 16 | u16::from_le_bytes([e[2], e[3]]) as u64;
+                assert_eq!(o & 0x8000 != 0, i + 1 == nr, "last-segment flag on the last address info only");
+                frame.extend_from_slice(&m[(a - BUS_BASE) as usize..][..(o & 0x7ff) as usize]);
+            }
+            let pkt = (w2 & t::RTW89_TXWD_BODY2_TXPKT_SIZE) as usize;
+            assert_eq!(pkt, frame.len(), "descriptor packet size matches the address infos");
+            let qsel = ((w2 & t::RTW89_TXWD_BODY2_QSEL) >> 17) as u8;
+            let mac_id = ((w2 & t::RTW89_TXWD_BODY2_MACID) >> 24) as u8;
+            let seq = seq0 & 0x7fff;
+            words.push(TxSim::rpp(seq, 0, qsel, mac_id));
+            self.tx.frames.push(SentFrame { ch, seq, qsel, mac_id, wd, frame });
+            hw = (hw + 1) % len;
+        }
+        drop(m);
+        self.regs.insert(t_.idx, (hw as u32) << 16 | host as u32);
+        match self.tx.report {
+            Some(st) => {
+                let ws: Vec<u32> = words.iter().map(|w| w | (st as u32 & 7) << 13).collect();
+                if !ws.is_empty() { self.release(&ws); }
+            }
+            None => self.tx.held.extend(words),
+        }
+    }
+
+    /// One RPQ packet carrying these release report words.
+    pub fn release(&mut self, words: &[u32]) -> bool {
+        let b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.deliver_packet(pcie::RPQ, 7, &b) // RTW89_CORE_RX_TYPE_TX_REL_HOST
     }
 
     /// The firmware reported "init ready".
@@ -651,6 +758,12 @@ impl SimChip {
                 let hw = self.reg(o) & 0xffff_0000;
                 self.regs.insert(o, hw | (value & 0xffff));
                 self.run_ch12();
+            }
+            o if pcie::TX_REGS[..12].iter().any(|x| x.idx == o) => {
+                let hw = self.reg(o) & 0xffff_0000;
+                self.regs.insert(o, hw | (value & 0xffff));
+                let ch = pcie::TX_REGS.iter().position(|x| x.idx == o).unwrap();
+                self.run_tx(ch);
             }
             o if pcie::RX_REGS.iter().any(|x| x.idx == o) => {
                 let hw = self.reg(o) & 0xffff_0000;
