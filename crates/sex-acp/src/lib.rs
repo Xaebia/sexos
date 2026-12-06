@@ -43,7 +43,7 @@ pub mod regs;
 pub mod sdca;
 
 mod acp;
-pub use acp::{Acp, Error, Generation, Pins};
+pub use acp::{Acp, Error, Generation, Pins, Sleep};
 
 /// 32-bit access to the ACP's register BAR. Offsets are bytes from BAR0.
 pub trait Mmio {
