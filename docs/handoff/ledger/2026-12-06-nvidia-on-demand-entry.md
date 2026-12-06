@@ -17,3 +17,15 @@ during four HDMI plug/unplug actions, nothing else new (0x61 fired before the te
 sexacpi now runs `\_GPE._L0F` (else `_E0F`) when 0x0f sets, then clears it, and logs
 `[sexacpi.gpe.run]`; the handler's Notify shows as `[sexacpi.notify]`, naming the device
 the firmware reports the hot-plug to. Only 0x0f runs; GPEs stay disabled in the kernel.
+
+## HDMI plug-in wakes the RTX (Auto)
+
+v374 on-demand-run1: GPE 0x0f -> `\_GPE._L0F` -> `Notify(\_SB.PC00.PEG1.PEGP, 0x81)`; at
+the next wake the driver saw HPD asserted. Now a 0x81 notify on a parked GPU's node calls
+`Policy::hotplug`: in Auto the GPU is wanted for `PLUG_MS` (15 s), long enough for the
+GSP boot and the driver to look; a lit display (`Displays` use) keeps it on after that,
+otherwise the usual idle window parks it. On and Off ignore it.
+Broker wiring: a WAKE answered "started" marks the policy Active (driver claimed), and
+`Release` runs the clean release + cut (`kept` when the driver is still busy, asked again
+after another idle window). Before this the policy never left Powered, and a reported use
+would have parked the GPU after the 15 s claim timeout.
