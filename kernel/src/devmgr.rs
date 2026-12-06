@@ -71,7 +71,7 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
         let first = slot == entry.slot;
         // Safe start: nothing that is new on real hardware and not needed to reach the
         // desktop and the disk. The firmware framebuffer still shows the picture.
-        if safe && matches!(entry.lease, Lease::Wifi | Lease::Hda | Lease::SerialIo | Lease::IntelDisplay) {
+        if safe && matches!(entry.lease, Lease::Wifi | Lease::Hda | Lease::Acp | Lease::SerialIo | Lease::IntelDisplay) {
             serial_println!("[devmgr.lease.skip] {:02x}:{:02x}.{} {:04x}:{:04x} service={} reason=safe_start",
                 dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id, manifest.service.name());
             continue;
@@ -93,6 +93,7 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
             Lease::Thunderbolt => class_lease(&dev, crate::device_lease::Kind::Thunderbolt, pd, slot, first),
             Lease::NvidiaGpu => class_lease(&dev, crate::device_lease::Kind::NvidiaGpu, pd, slot, first),
             Lease::Generic => class_lease(&dev, crate::device_lease::Kind::Generic, pd, slot, first),
+            Lease::Acp => class_lease(&dev, crate::device_lease::Kind::Acp, pd, slot, first),
             Lease::Virtio => virtio(&dev, pd, slot, first),
             Lease::Display => display_lease(&dev, pd),
             Lease::IntelDisplay => display_registers_lease(&dev, pd, slot, 0, sex_pdx::display_frames::INTEL_REGISTERS),
@@ -131,8 +132,8 @@ fn cap(dev: &crate::hal::pci::PciDevice, bar0_view: Option<sex_pdx::memory_regio
     CapabilityData::Pci(PciCapData { bus: dev.bus, dev: dev.dev, func: dev.func, vendor_id: dev.vendor_id, device_id: dev.device_id, bar0_view, command, virtio, class, window })
 }
 
-fn id(dev: &crate::hal::pci::PciDevice) -> sex_hwdb::Id {
-    sex_hwdb::Id { vendor: dev.vendor_id, device: dev.device_id, class: dev.class_id, subclass: dev.subclass_id, prog_if: dev.prog_if }
+pub fn id(dev: &crate::hal::pci::PciDevice) -> sex_hwdb::Id {
+    sex_hwdb::Id { vendor: dev.vendor_id, device: dev.device_id, class: dev.class_id, subclass: dev.subclass_id, prog_if: dev.prog_if, revision: dev.read_u32(0x08) as u8 }
 }
 
 /// The domains BOOT started for each driver service.
@@ -225,7 +226,7 @@ fn display_registers_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDoma
 /// support goes, so a first boot on new hardware says what works. Description only:
 /// leases are decided below, never by the table.
 fn census_line(census: &mut sex_hwdb::Census, dev: &crate::hal::pci::PciDevice) {
-    let id = sex_hwdb::Id { vendor: dev.vendor_id, device: dev.device_id, class: dev.class_id, subclass: dev.subclass_id, prog_if: dev.prog_if };
+    let id = id(dev);
     let d = census.add(id);
     let model = if d.model.is_empty() { sex_hwdb::class_name(id.class, id.subclass, id.prog_if) } else { d.model };
     serial_println!("[hw.device] {:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}{:02x}{:02x} {} {} service={} support={}",

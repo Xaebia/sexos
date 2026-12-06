@@ -150,7 +150,7 @@ fn dma_requests_outside_the_device_limits_never_reach_it() {
 #[test]
 fn info_is_consistent() {
     assert!(INFO.tags_ok());
-    let id = harness::manifest::Id { vendor: VENDOR, device: DEVICE, class: 0x00, subclass: 0xff, prog_if: 0 };
+    let id = harness::manifest::Id { vendor: VENDOR, device: DEVICE, class: 0x00, subclass: 0xff, prog_if: 0, revision: 0 };
     assert!(INFO.claims(id));
     assert!(!INFO.claims(harness::manifest::Id { device: 0x1111, ..id }));
 }
