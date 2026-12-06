@@ -185,7 +185,7 @@ fn exact(vendor: u16, device: u16) -> Option<Device> {
         (0x1022, 0x17e0) => known("AMD Platform Security Processor (CCP/ASP)", Kernel, Platform),
         (0x1022, 0x17f0) => known("AMD XDNA 2 NPU", Nothing, Planned),
         (0x1022, 0x1587) => known("AMD USB 3.x xHCI (Strix Halo)", Usb, Driven),
-        (0x10ec, 0xc852) => known("Realtek RTL8852CE Wi-Fi 6E", Net, Planned),
+        (0x10ec, 0xc852) => known("Realtek RTL8852CE Wi-Fi 6E", Net, InProgress),
         (0x144d, 0xa80d) => known("NVMe SSD (Samsung PM9C1a)", Drive, Driven),
         // Intel Wi-Fi (iwlwifi family). Killer AX1675 is an AX210 or AX211 module.
         (0x8086, 0x2725) => known("Wi-Fi 6E AX210 / Killer AX1675x", Net, InProgress),
@@ -299,7 +299,7 @@ pub fn advice(id: Id) -> Option<&'static str> {
         (0x03, _) if id.vendor == 0x1002 && id.device == 0x1586 => Some("Radeon 8060S runs on the firmware framebuffer until the native display takeover lands: the panel stays at its boot mode"),
         (0x03, _) if id.vendor == 0x10de => Some("NVIDIA GPU has no native driver yet: the picture comes from the firmware framebuffer. On a laptop, Hybrid mode lets the Intel GPU drive the panel"),
         (0x02, 0x80) if id.vendor == 0x8086 => Some("Intel Wi-Fi driver is new and untried on this machine: join with Spindle `wifi join N PASSWORD`; if it fails, use Ethernet and save `hw` output"),
-        (0x02, 0x80) if id.vendor == 0x10ec && id.device == 0xc852 => Some("Realtek RTL8852CE Wi-Fi driver is planned, not written: use a USB Ethernet adapter or USB tether"),
+        (0x02, 0x80) if id.vendor == 0x10ec && id.device == 0xc852 => Some("Realtek RTL8852CE Wi-Fi driver is new and untried on this machine: join with Spindle `wifi join N PASSWORD`; if it fails, use a USB Ethernet adapter or USB tether and save `hw` output"),
         (0x02, 0x80) => Some("no Wi-Fi driver for this maker yet: use Ethernet"),
         _ => None,
     }
