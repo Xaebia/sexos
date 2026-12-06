@@ -88,6 +88,15 @@ pub const ACPI_SLOT: u64 = 63;
 pub const WAKE_OP: u64 = 0x4e56_574b;
 pub const WAKE_VERSION: u64 = 1;
 pub const WAKE_STARTED: u64 = 0;
+/// Power broker -> PD53: give the GPU back so its power can be cut. arg0 =
+/// RELEASE_VERSION, arg1 = the generation it was woken with, arg2 = 0. PD53 answers
+/// RELEASE_BUSY while it has a hold (a lit HDMI screen, an open session); otherwise it
+/// unloads GSP, checks WPR2 is down, calls `lease_release`, answers RELEASED and ends
+/// (the kernel starts it again, dormant).
+pub const RELEASE_OP: u64 = 0x4e56_524c;
+pub const RELEASE_VERSION: u64 = 1;
+pub const RELEASED: u64 = 0;
+pub const RELEASE_BUSY: u64 = u64::MAX - 3;
 /// A sequence occupies 47 bits of a status receipt, below the reply tag.
 pub const SWEEP_MAX_SEQUENCE: u64 = (1 << 47) - 1;
 const SWEEP_STATUS_TAG: u64 = 1 << 63;

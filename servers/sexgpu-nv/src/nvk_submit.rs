@@ -172,6 +172,12 @@ impl Queue {
         }
     }
 
+    /// Answer one v1 call after the dispatch, without consuming anything else.
+    #[cfg(feature = "nvk-v3-fixture")]
+    pub(super) fn answer(&self, m: PdxMessage) {
+        self.respond_after_dispatch(m);
+    }
+
     fn respond_after_dispatch(&self, m: PdxMessage) {
         reply(m, self.observe(m));
     }

@@ -80,6 +80,7 @@ pub mod interrupts;
 pub mod layout;
 pub mod libos;
 pub mod msgq;
+pub mod nvk_queue;
 pub mod memory_list;
 pub mod pack;
 pub mod pde;

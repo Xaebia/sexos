@@ -616,6 +616,42 @@ impl<'m, 'a> Session<'m, 'a> {
         Ok(ComputeObjectReceipt { client: scheduled.client, channel: scheduled.channel, object })
     }
 
+    /// Allocate the engine objects NVK's queue channel carries besides compute,
+    /// in the order Mesa 25.0.3 NVK on Nouveau/R535 allocated them on the x17
+    /// (Codex's v6 capture, rm-lifecycle.json `copy` events, client 0xc1d00003):
+    /// C7B5 copy (object 0, params {version 1, engine type 9}), 902D 2D,
+    /// C797 3D, A140 inline-to-memory. The caller allocates C7C0 afterwards,
+    /// as the capture does. Each reply must echo its request exactly.
+    ///
+    /// # Safety
+    /// Same channel custody as [`Self::alloc_compute_object`].
+    pub unsafe fn alloc_queue_peer_objects(&mut self, m: &mut impl Mmio, c: &mut impl Clock,
+        scheduled: GrScheduleReceipt,
+        promoted: crate::gr_golden::PromotedGrChannel) -> Result<[u32; 4], Error> {
+        if !scheduled.matches_promoted(promoted) {
+            return Err(Error::Gsp("queue objects lack scheduled promoted GR channel"));
+        }
+        let mut done = [0u32; 4];
+        #[allow(clippy::needless_range_loop)]
+        for (index, &(object, class, params)) in QUEUE_PEER_OBJECTS.iter().enumerate() {
+            let mut frame = [0u8; ALLOC_HDR + 8];
+            let len = ALLOC_HDR + params.len();
+            alloc_request(&mut frame, scheduled.client, scheduled.channel, object, class, params);
+            let reply = self.call(m, c, FN_GSP_RM_ALLOC, &frame[..len])?;
+            if reply.len() != len || reply[..16] != frame[..16] || rd32(reply, 20) != Some(params.len() as u32) {
+                return Err(Error::Gsp("uncorrelated queue object allocation reply"));
+            }
+            match rd32(reply, 16) {
+                Some(0) if reply == &frame[..len] => {}
+                Some(0) => return Err(Error::Gsp("queue object allocation reply differs from request")),
+                Some(status) => return Err(Error::Rm { what: class, status }),
+                None => return Err(Error::Gsp("missing queue object allocation status")),
+            }
+            done[index] = class;
+        }
+        Ok(done)
+    }
+
     /// Run an RM control on `object`; returns the control's parameters as GSP-RM
     /// filled them in.
     pub fn control(&mut self, m: &mut impl Mmio, c: &mut impl Clock, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<&[u8], Error> {
@@ -1038,6 +1074,94 @@ impl<'m, 'a> Session<'m, 'a> {
         let bytes = self.control(m, c, s.internal_client, s.internal_subdevice,
                                  CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE, &[0; 4])?;
         rd32(bytes, 0).ok_or(Error::Gsp("missing copy fault method buffer size"))
+    }
+
+    /// GR engine 0's static info list, as the kernel RM reads it in
+    /// kgraphicsLoadStaticInfo (535.113.01 kernel_graphics.c): the internal
+    /// control on the internal subdevice, entries indexed by position.
+    pub fn gr_static_info(&mut self, m: &mut impl Mmio, c: &mut impl Clock,
+                          s: &StaticInfo) -> Result<GrInfo, Error> {
+        let mut request = [0u8; CONTROL_HDR + GR_INFO_PARAMS];
+        let (client, object, cmd) = (s.internal_client, s.internal_subdevice, CTRL_INTERNAL_STATIC_KGR_GET_INFO);
+        control_header(&mut request, client, object, cmd, GR_INFO_PARAMS);
+        let reply = self.call(m, c, FN_GSP_RM_CONTROL, &request)?;
+        if rd32(reply, 0) != Some(client) || rd32(reply, 4) != Some(object) || rd32(reply, 8) != Some(cmd) {
+            return Err(Error::Gsp("unexpected GR info reply"));
+        }
+        match rd32(reply, 12) {
+            Some(0) if rd32(reply, 16) == Some(GR_INFO_PARAMS as u32) && reply.len() == request.len() =>
+                GrInfo::parse(&reply[CONTROL_HDR..]),
+            Some(status) if status != 0 => Err(Error::Rm { what: cmd, status }),
+            _ => Err(Error::Gsp("invalid GR info reply length")),
+        }
+    }
+}
+
+/// NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_INFO (535.113.01 ctrl2080internal.h).
+const CTRL_INTERNAL_STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
+/// NV2080_CTRL_INTERNAL_GR_MAX_ENGINES x NV0080_CTRL_GR_INFO_MAX_SIZE x {index, data}.
+const GR_INFO_ENGINES: usize = 8;
+const GR_INFO_ENTRIES: usize = 0x35;
+const GR_INFO_PARAMS: usize = GR_INFO_ENGINES * GR_INFO_ENTRIES * 8;
+// NV0080_CTRL_GR_INFO_INDEX_* (535.113.01 ctrl0080gr.h).
+const GR_INFO_SM_VERSION: usize = 0x0c;
+const GR_INFO_MAX_WARPS_PER_SM: usize = 0x0d;
+const GR_INFO_LITTER_NUM_GPCS: usize = 0x14;
+const GR_INFO_LITTER_NUM_TPC_PER_GPC: usize = 0x17;
+const GR_INFO_LITTER_NUM_SM_PER_TPC: usize = 0x20;
+
+/// The GR facts NVK sizes its shader memory and dispatch limits by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrInfo {
+    /// NV2080_CTRL_GR_INFO_SM_VERSION_*: 0x806 is SM 8.6.
+    pub sm_version: u32,
+    pub max_warps_per_sm: u32,
+    pub sm_per_tpc: u32,
+    /// Chip design limits ("litter"), not the enabled counts.
+    pub litter_gpcs: u32,
+    pub litter_tpc_per_gpc: u32,
+}
+
+impl GrInfo {
+    fn parse(params: &[u8]) -> Result<Self, Error> {
+        let data = |index: usize| rd32(params, index * 8 + 4).ok_or(Error::Gsp("short GR info list"));
+        Ok(Self {
+            sm_version: data(GR_INFO_SM_VERSION)?,
+            max_warps_per_sm: data(GR_INFO_MAX_WARPS_PER_SM)?,
+            sm_per_tpc: data(GR_INFO_LITTER_NUM_SM_PER_TPC)?,
+            litter_gpcs: data(GR_INFO_LITTER_NUM_GPCS)?,
+            litter_tpc_per_gpc: data(GR_INFO_LITTER_NUM_TPC_PER_GPC)?,
+        })
+    }
+
+    /// Mesa's `sm` number (86 for 0x806), or None for an unknown encoding.
+    pub fn sm(&self) -> Option<u8> {
+        let (major, minor) = (self.sm_version >> 8, self.sm_version & 0xff);
+        if self.sm_version >> 16 != 0 || major == 0 || minor > 9 { return None; }
+        u8::try_from(major * 10 + minor).ok()
+    }
+}
+
+#[cfg(test)]
+mod gr_info_tests {
+    use super::*;
+
+    #[test]
+    fn reads_engine_zero_by_position_and_names_the_sm() {
+        let mut params = [0u8; GR_INFO_PARAMS];
+        for (index, value) in [(0x0c, 0x806), (0x0d, 48), (0x14, 6), (0x17, 8), (0x20, 2)] {
+            wr32(&mut params, index * 8, index as u32);
+            wr32(&mut params, index * 8 + 4, value);
+        }
+        // Engine 1 is ignored.
+        wr32(&mut params, GR_INFO_ENTRIES * 8 + 0x0c * 8 + 4, 0x700);
+        let info = GrInfo::parse(&params).unwrap();
+        assert_eq!(info, GrInfo { sm_version: 0x806, max_warps_per_sm: 48, sm_per_tpc: 2,
+                                  litter_gpcs: 6, litter_tpc_per_gpc: 8 });
+        assert_eq!(info.sm(), Some(86));
+        assert_eq!(GR_INFO_PARAMS, 3392);
+        assert_eq!(GrInfo { sm_version: 0x80a, ..info }.sm(), None);
+        assert_eq!(GrInfo { sm_version: 0, ..info }.sm(), None);
     }
 }
 
@@ -1529,6 +1653,16 @@ fn gr_schedule_ack(reply: &[u8], bound: GrBindReceipt) -> Result<(), Error> {
     Ok(())
 }
 
+/// (object handle, class, parameters) exactly as the x17 R535 NVK capture
+/// shows them; the C7B5 parameters are NVB0B5_ALLOCATION_PARAMETERS
+/// {version = 1, engineType = 9}.
+const QUEUE_PEER_OBJECTS: [(u32, u32, &[u8]); 4] = [
+    (0x0000_0000, 0xc7b5, &[1, 0, 0, 0, 9, 0, 0, 0]),
+    (0xbeff_902d, 0x902d, &[]),
+    (0xbeff_003d, 0xc797, &[]),
+    (0xbeff_323f, 0xa140, &[]),
+];
+
 fn compute_object_request(scheduled: GrScheduleReceipt, object: u32) -> [u8; ALLOC_HDR] {
     let mut frame = [0; ALLOC_HDR];
     alloc_request(&mut frame, scheduled.client, scheduled.channel, object,
@@ -1732,5 +1866,31 @@ mod error_log_tests {
         assert!(ErrorLog::decode(rpc::EV_OS_ERROR_LOG, &body[..8]).is_none());
         let unterminated = [0x41u8; 12 + 0x100];
         assert_eq!(ErrorLog::decode(rpc::EV_OS_ERROR_LOG, &unterminated).unwrap().text().len(), 120);
+    }
+}
+
+#[cfg(test)]
+mod queue_object_tests {
+    use super::*;
+
+    /// The four frames match the x17 R535 NVK capture's request bodies
+    /// (v6 copy.bin, offsets 0x1aa4 + header), with our child channel handle.
+    #[test]
+    fn queue_peer_frames_match_capture() {
+        let expect: [&str; 4] = [
+            "0300d0c11000f0f100000000b5c70000000000000800000000000000000000000100000009000000",
+            "0300d0c11000f0f12d90ffbe2d90000000000000000000000000000000000000",
+            "0300d0c11000f0f13d00ffbe97c7000000000000000000000000000000000000",
+            "0300d0c11000f0f13f32ffbe40a1000000000000000000000000000000000000",
+        ];
+        for (&(object, class, params), hex) in QUEUE_PEER_OBJECTS.iter().zip(expect) {
+            let mut frame = [0u8; ALLOC_HDR + 8];
+            let len = ALLOC_HDR + params.len();
+            alloc_request(&mut frame, 0xc1d0_0003, 0xf1f0_0010, object, class, params);
+            let want: [u8; ALLOC_HDR + 8] = core::array::from_fn(|i| if i < hex.len() / 2 {
+                u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap() } else { 0 });
+            assert_eq!(hex.len() / 2, len);
+            assert_eq!(&frame[..len], &want[..len]);
+        }
     }
 }

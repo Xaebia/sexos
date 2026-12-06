@@ -996,6 +996,19 @@ fn probe_compute_child(
                     );
                     check_events(session, bar0, &mut clock)
                         .unwrap_or_else(|error| stop(C7C0, "pre_c7c0_events", error));
+                    // NVK's queue channel carries copy, 2D, 3D and inline-to-memory
+                    // objects before compute (x17 R535 NVK capture order).
+                    #[cfg(feature = "diagnostic-nvk-queue-objects")]
+                    {
+                        // SAFETY: as for the compute object below.
+                        let classes = unsafe { session.alloc_queue_peer_objects(
+                            bar0, &mut clock, scheduled, promoted
+                        ) }.unwrap_or_else(|error| stop(C7C0, "queue_objects_alloc", error));
+                        log!("[nvidia.nvk.queue_objects] channel={:#x} classes={:x?} order=c7b5,902d,c797,a140 then c7c0 chram={:#010x}",
+                            scheduled.channel(), classes, bar0.read(chram));
+                        check_events(session, bar0, &mut clock)
+                            .unwrap_or_else(|error| stop(C7C0, "queue_objects_events", error));
+                    }
                     // SAFETY: both receipts refer to the same live adopted child,
                     // with its channel, context, VAS and backing retained through park.
                     let object = unsafe { session.alloc_compute_object(
@@ -1247,6 +1260,21 @@ fn probe_compute_child(
                                     }
                                 }
                                 core::hint::black_box((&launch, &shader_scratch));
+                                #[cfg(all(feature = "nvk-v3-fixture", not(feature = "nvk-resource-service")))]
+                                if verified {
+                                    queue.finish(true);
+                                    match launch.into_v3_fixture(bar0) {
+                                        Ok(channel) => {
+                                            let tables = super::nvk_v3_fixture::Tables {
+                                                local: image.local_extent(), root: image.levels()[0].physical,
+                                            };
+                                            let service = super::nvk_v3_fixture::Service::new(channel, 1, tables);
+                                            super::nvk_v3_fixture::serve(service, &queue, session, bar0, &mut clock);
+                                        }
+                                        Err(error) => log!("[nvidia.nvk.v3] stopped phase=fixture reason={:?}", error),
+                                    }
+                                    queue.serve_terminal();
+                                }
                                 #[cfg(feature = "nvk-submit-service")]
                                 {
                                     queue.finish(verified);

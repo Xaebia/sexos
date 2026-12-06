@@ -463,7 +463,12 @@ fn poll_one(index: usize) -> bool {
         return false;
     }
     if state.phase != crate::scheduler::task_ownership::Phase::Dead || state.owner_core.is_some() { return true; }
-    if s.pd == GPU_PD {
+    // A GPU driver that released its lease itself (GSP unloaded, WPR2 down) and then
+    // ended starts again from its first image, dormant until the broker wakes it.
+    if s.pd == GPU_PD && !GPU_QUARANTINED.load(Ordering::Acquire) && PENDING_PD.load(Ordering::Acquire) != GPU_PD
+        && crate::lease_handover::released(s.pd) {
+        if RESET_AT[index].load(Ordering::Relaxed) == 0 { crate::serial_println!("[service.restart.gpu_released] pd={} restart=pristine", s.pd); }
+    } else if s.pd == GPU_PD {
         if GPU_CONTAINMENT_DONE.load(Ordering::Acquire) { return false; }
         let staged = PENDING_PD.load(Ordering::Acquire) == GPU_PD
             && !GPU_QUARANTINED.load(Ordering::Acquire);

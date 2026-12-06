@@ -20,7 +20,11 @@ DIAGNOSTICS = {
     # The submit service carries the Mesa fixture but dispatches it only on a
     # client's PDX request (Spindle `gpu nvk add-one`).
     "nvk": ("nvk-submit-service", b"NVK fixture requires first boot epoch"),
+    # The same service, then the fixture channel driven by the NVK v3 request
+    # ring (Spindle `gpu nvk add-one`, then `gpu nvk v3`).
+    "nvk-v3": ("nvk-v3-fixture", b"[nvidia.nvk.v3]"),
 }
+NVK_PATHS = {"nvk", "nvk-v3"}
 # mtools honors SOURCE_DATE_EPOCH when creating the target's FAT entry.
 MTOOLS_EPOCH = "315532800"  # 1980-01-01T00:00:00Z, the first FAT timestamp.
 
@@ -50,10 +54,11 @@ def build(base, base_sha, replacement, output, diagnostic, expected_image_sha=No
         module_bytes = module.read_bytes()
         require(marker in module_bytes and FIXTURE.read_bytes() in module_bytes,
                 f"sexgpu-nv lacks the {feature} marker or pinned SM86 program")
-        shader_markers = [m for name, (_, m) in DIAGNOSTICS.items() if name != "nvk"]
-        allowed = {marker} | ({DIAGNOSTICS["mesa"][1]} if diagnostic == "nvk" else set())
+        shader_markers = [m for name, (_, m) in DIAGNOSTICS.items() if name not in NVK_PATHS]
+        allowed = {marker} | ({DIAGNOSTICS["mesa"][1]} if diagnostic in NVK_PATHS else set())
         require(not any(other in module_bytes for other in shader_markers if other not in allowed)
-                and (diagnostic == "nvk") == (DIAGNOSTICS["nvk"][1] in module_bytes)
+                and (diagnostic in NVK_PATHS) == (DIAGNOSTICS["nvk"][1] in module_bytes)
+                and (diagnostic == "nvk-v3") == (DIAGNOSTICS["nvk-v3"][1] in module_bytes)
                 and b"[nvidia.nvk.execution_preflight]" not in module_bytes,
                 "sexgpu-nv contains a different shader diagnostic or NVK service path")
         module_sha = digest(module)

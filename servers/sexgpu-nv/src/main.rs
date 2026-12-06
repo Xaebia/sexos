@@ -141,9 +141,11 @@ mod nvk_v2_r535;
 mod nvk_v2_startup_batch;
 #[cfg(feature = "nvk-submit-service")]
 mod nvk_submit;
-#[cfg(any(feature = "nvk-resource-v2-plan", feature = "diagnostic-vram-alloc", feature = "diagnostic-vram-memlist", feature = "diagnostic-gsp-reload", feature = "diagnostic-sysmem-copy", feature = "diagnostic-compute-admission", feature = "diagnostic-compute-gr-child", feature = "diagnostic-compute-gr-fresh-c56f", feature = "diagnostic-hdmi-prepare", feature = "diagnostic-hdmi-scdc-readback", feature = "diagnostic-hdmi-i2c-402c-ports", feature = "diagnostic-hdmi-i2c-402c-read"))]
+#[cfg(feature = "nvk-v3-fixture")]
+mod nvk_v3_fixture;
+#[cfg(any(feature = "gpu-clean-release", feature = "nvk-resource-v2-plan", feature = "diagnostic-vram-alloc", feature = "diagnostic-vram-memlist", feature = "diagnostic-gsp-reload", feature = "diagnostic-sysmem-copy", feature = "diagnostic-compute-admission", feature = "diagnostic-compute-gr-child", feature = "diagnostic-compute-gr-fresh-c56f", feature = "diagnostic-hdmi-prepare", feature = "diagnostic-hdmi-scdc-readback", feature = "diagnostic-hdmi-i2c-402c-ports", feature = "diagnostic-hdmi-i2c-402c-read"))]
 mod vtd_guard;
-#[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-copy-gsp-unload"))]
+#[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-copy-gsp-unload", feature = "gpu-clean-release"))]
 mod reload;
 #[cfg(all(feature = "diagnostic-sysmem-copy", not(feature = "diagnostic-gsp-reload")))]
 mod sysmem_copy;
@@ -223,7 +225,16 @@ fn await_wake() -> c::LeaseState {
     }
 }
 
+/// The broker waiting on a RELEASE this service has begun (0: none). Every
+/// stop on the way parks, so park answers it BUSY: the broker keeps power on.
+static RELEASE_CALLER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn park() -> ! {
+    let caller = RELEASE_CALLER.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if caller != 0 {
+        log!("[nvidia.release] answered=busy caller={} holding=1", caller);
+        let _ = sex_pdx::pdx_reply(caller, n::RELEASE_BUSY);
+    }
     loop {
         reject_unimplemented_requests();
         sex_pdx::sys_wait_self();
@@ -253,6 +264,54 @@ fn observe_sor_bank(bar: &mut Bar0, phase: &str) {
 
 static NVK_DEVICE_INFO: nvk_device_info::Store = nvk_device_info::Store::new();
 
+// GR and PCI facts for device info v2, read once during RM bring-up:
+// bit 63 read, bit 62 queue classes present, bits 0-7 PCI revision,
+// 8-15 SM number, 16-23 SMs per TPC, 24-31 max warps per SM.
+static NVK_GR_FACTS: AtomicU64 = AtomicU64::new(0);
+
+fn record_nvk_gr_facts(s: &mut Session, bar0: &mut Bar0, clock: &mut impl Clock,
+                       info: &rm::StaticInfo, classes: bool) {
+    // Config dword 0x08 (revision, class) through BAR0's PCI config mirror.
+    let class_rev = bar0.read(sex_gpu_nv::regs::PCI_CONFIG_MIRROR + 0x08);
+    let gr = match s.gr_static_info(bar0, clock, info) {
+        Ok(gr) => gr,
+        Err(e) => {
+            log!("[nvidia.nvk.facts] unavailable step=gr_info reason={:?}", e);
+            return;
+        }
+    };
+    let sm = gr.sm().unwrap_or(0);
+    log!("[nvidia.nvk.facts] sm={} sm_version={:#x} max_warps_per_sm={} sm_per_tpc={} litter_gpcs={} litter_tpc_per_gpc={} gpcs={} tpcs={} class_rev={:#010x} queue_classes={}",
+        sm, gr.sm_version, gr.max_warps_per_sm, gr.sm_per_tpc, gr.litter_gpcs, gr.litter_tpc_per_gpc,
+        info.gpcs, info.tpcs, class_rev, classes as u8);
+    if class_rev == u32::MAX || gr.sm_per_tpc > 0xff || gr.max_warps_per_sm > 0xff {
+        return;
+    }
+    let packed = 1 << 63
+        | u64::from(classes) << 62
+        | u64::from(class_rev & 0xff)
+        | u64::from(sm) << 8
+        | u64::from(gr.sm_per_tpc) << 16
+        | u64::from(gr.max_warps_per_sm) << 24;
+    let _ = NVK_GR_FACTS.compare_exchange(0, packed, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+fn nvk_hardware(bars: &n::Bars, info: &rm::StaticInfo) -> Option<nvk_device_info::Hardware> {
+    let packed = NVK_GR_FACTS.load(Ordering::Relaxed);
+    if packed >> 63 == 0 { return None; }
+    Some(nvk_device_info::Hardware {
+        bus: bars.bus,
+        devfn: bars.devfn,
+        revision: packed as u8,
+        classes_present: packed >> 62 & 1 == 1,
+        sm: (packed >> 8) as u8,
+        gpcs: info.gpcs,
+        tpcs: info.tpcs,
+        sm_per_tpc: u32::from((packed >> 16) as u8),
+        max_warps_per_sm: u32::from((packed >> 24) as u8),
+    })
+}
+
 fn nvk_info_epochs() -> Option<nvk_device_info::Epochs> {
     Some(nvk_device_info::Epochs {
         service: sex_pdx::crash_log::self_epoch().ok()?,
@@ -264,6 +323,12 @@ fn nvk_info_epochs() -> Option<nvk_device_info::Epochs> {
 static NVK_IDENTITY: AtomicU64 = AtomicU64::new(0);
 
 fn reply_or_reject(message: sex_pdx::PdxMessage) {
+    // Hybrid graphics: a run that cannot unload GSP cleanly holds the GPU.
+    if message.type_id == n::RELEASE_OP {
+        log!("[nvidia.release] answer=busy reason=build_or_state_holds_gpu");
+        let _ = sex_pdx::pdx_reply(message.caller_pd, n::RELEASE_BUSY);
+        return;
+    }
     if message.type_id == nvk_device_info::OP {
         let reply = NVK_DEVICE_INFO.reply(
             (message.caller_pd, message.caller_task),
@@ -683,7 +748,7 @@ pub extern "C" fn _start() -> ! {
 
     // Enable Memory Space decode and Bus Master BEFORE touching BAR0: firmware
     // on Optimus laptops often leaves the dGPU with Memory Decode off.
-    #[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-copy-gsp-unload"))]
+    #[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-copy-gsp-unload", feature = "gpu-clean-release"))]
     let baseline = reload::initial_vtd();
     iommu_snapshot("before_command");
     match sex_pdx::device_command(n::SLOT, c::NIC_BITS as u64, 0) {
@@ -743,7 +808,8 @@ pub extern "C" fn _start() -> ! {
     // Size the pool for both signed Booters, then disallow fallback unloading
     // of firmware this diagnostic invocation did not start.
     #[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-vram-alloc",
-        feature = "diagnostic-copy-gsp-unload", feature = "diagnostic-gr-golden-fresh-vas"))]
+        feature = "diagnostic-copy-gsp-unload", feature = "diagnostic-gr-golden-fresh-vas",
+        feature = "gpu-clean-release"))]
     let f = Firmware { booter_unload: None, ..f };
 
     // Memory: the DMA pool, cut into the boot's buffers.
@@ -847,10 +913,12 @@ pub extern "C" fn _start() -> ! {
                 if now.service == epochs.service && now.device == epochs.device)
         {
             let boot_bytes = if report.fb_size == report.layout.fb_size { report.fb_size } else { 0 };
+            let hardware = nvk_hardware(&bars, info);
             if let Some(snapshot) = nvk_device_info::Snapshot::from_ga104(
-                epochs, id.vendor, id.product, chip.chipset, boot_bytes, info.fb_length,
+                epochs, id.vendor, id.product, chip.chipset, boot_bytes, info.fb_length, hardware,
             ) {
                 NVK_DEVICE_INFO.publish(snapshot);
+                log!("[nvidia.nvk.facts] published hardware={:?}", hardware);
             }
         }
     }
@@ -1201,11 +1269,84 @@ pub extern "C" fn _start() -> ! {
             log!("[nvidia.reload] complete generations=2 pool=retained");
             serve_rm_events(&mut fresh_session, &mut bar0, &mut hotplug);
         }
-        #[cfg(not(feature = "diagnostic-gsp-reload"))]
+        #[cfg(all(feature = "gpu-clean-release", not(feature = "diagnostic-gsp-reload")))]
+        if let Some((mut session, _)) = session {
+            let qualified = framebuffer_disjoint == Ok(true)
+                && cfg.system.boot_console.is_none_or(|console| console.bytes() == 0)
+                && chip.chipset == 0x174 && !report.boot_fault_seen && !report.unloaded_wpr2;
+            let bios = Vbios::parse(&vbios[..report.vbios_len]);
+            match (qualified, booter_unload, bios) {
+                (true, Some(unload), Ok(bios)) => {
+                    let request = serve_until_release(&mut session, &mut bar0);
+                    clean_release(session, &mut bar0, chip, baseline, &bios, unload, request)
+                }
+                (qualified, unload, _) => {
+                    log!("[nvidia.release] unavailable qualified={} unload_image={} framebuffer_disjoint={:?}",
+                        qualified as u8, unload.is_some() as u8, framebuffer_disjoint);
+                    serve_rm_events(&mut session, &mut bar0, &mut hotplug);
+                }
+            }
+        }
+        #[cfg(not(any(feature = "diagnostic-gsp-reload", feature = "gpu-clean-release")))]
         if let Some((mut session, _)) = session {
             serve_rm_events(&mut session, &mut bar0, &mut hotplug);
         }
         park()
+    }
+}
+
+/// Hybrid graphics: serve RM events until the broker asks this run to give
+/// the GPU back with the generation this run holds.
+#[cfg(feature = "gpu-clean-release")]
+fn serve_until_release(session: &mut Session<'_, '_>, bar0: &mut Bar0) -> sex_pdx::PdxMessage {
+    log!("[nvidia.release] ready holds=0");
+    loop {
+        while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+            if m.type_id != n::RELEASE_OP { reply_or_reject(m); continue; }
+            let held = c::lease(n::SLOT);
+            let valid = m.arg0 == n::RELEASE_VERSION && m.arg2 == 0
+                && held.is_ok_and(|s| s.held && u64::from(s.generation) == m.arg1);
+            if valid { return m; }
+            log!("[nvidia.release] refused caller={} version={} generation={} lease={:?}", m.caller_pd, m.arg0, m.arg1, held);
+            let _ = sex_pdx::pdx_reply(m.caller_pd, n::RELEASE_BUSY);
+        }
+        let _ = sex_pdx::device::irq_take();
+        if let Err(error) = session.poll_events(bar0, &mut Tsc, 64) {
+            log!("[nvidia.release] stopped events={:?} holding=1", error);
+            park()
+        }
+        if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { park() }
+    }
+}
+
+/// Unload GSP exactly as the v132 proof did, check WPR2 is down, give the
+/// lease back, answer RELEASED and end, so the kernel restarts this service
+/// dormant. Any failure keeps the lease (the GPU stays powered) and answers busy.
+#[cfg(feature = "gpu-clean-release")]
+fn clean_release(
+    session: Session<'_, '_>, bar0: &mut Bar0, chip: Chip,
+    baseline: Result<sex_pdx::dma_lend::VtdFaultCounts, sex_gpu_nv::Error>,
+    bios: &Vbios, unload: &[u8], request: sex_pdx::PdxMessage,
+) -> ! {
+    let started = sex_pdx::get_ticks();
+    log!("[nvidia.release] begin caller={} generation={}", request.caller_pd, request.arg1);
+    RELEASE_CALLER.store(request.caller_pd, core::sync::atomic::Ordering::Relaxed);
+    if let Err(error) = reload::unload(session, bar0, chip, baseline, bios, unload) {
+        log!("[nvidia.release] stopped reason={:?} holding=1 pool=retained", error);
+        park()
+    }
+    match c::lease_release(n::SLOT) {
+        Ok(()) => {
+            RELEASE_CALLER.store(0, core::sync::atomic::Ordering::Relaxed);
+            log!("[nvidia.release] complete generation={} wpr2=down lease=released ms={}",
+                request.arg1, sex_pdx::get_ticks().wrapping_sub(started));
+            let _ = sex_pdx::pdx_reply(request.caller_pd, n::RELEASED);
+            sex_pdx::task_finish(0)
+        }
+        Err(status) => {
+            log!("[nvidia.release] stopped lease_release={} unloaded=1 holding=1", status);
+            park()
+        }
     }
 }
 
@@ -1299,9 +1440,11 @@ fn rm_bringup<'m, 'dma>(
     iommu_snapshot("rm_display");
 
     // Class presence is a capability receipt. No channel or engine is created.
+    let mut nvk_classes = false;
     match s.device_classes(bar0, clock, rm::CLIENT, rm::DEVICE) {
         Ok(classes) => {
             let entries = classes.entries();
+            nvk_classes = nvk_device_info::CLASSES.iter().all(|class| entries.contains(class));
             log!("[nvidia.rm.classes] count={} c56f={} c561={} c6b5={} c7b5={} c7c0={}",
                 entries.len(), entries.contains(&0xc56f) as u8, entries.contains(&0xc561) as u8,
                 entries.contains(&0xc6b5) as u8, entries.contains(&0xc7b5) as u8,
@@ -1309,6 +1452,7 @@ fn rm_bringup<'m, 'dma>(
         }
         Err(e) => log!("[nvidia.rm.classes] unavailable reason={:?}", e),
     }
+    record_nvk_gr_facts(&mut s, bar0, clock, &info, nvk_classes);
     report_copy_routes(&mut s, bar0, clock, &info, chip);
     if chip.chipset == 0x174 {
         match s.ga104_head_modes(bar0, clock, chip, &info, &display) {
