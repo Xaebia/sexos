@@ -321,6 +321,14 @@ pub mod push {
         ])
     }
 
+    /// GPFIFO entry for a program EXEC: Satin's main-level entry, with bit 31
+    /// of ENTRY1 (SYNC_WAIT) set for no-prefetch as Nouveau's nv50_dma_push.
+    pub fn exec_entry(va: u64, bytes: u32, no_prefetch: bool) -> Option<u64> {
+        if bytes % 4 != 0 { return None; }
+        let entry = sex_satin::push::try_gp_entry(va, bytes / 4)?;
+        Some(entry | u64::from(no_prefetch) << 63)
+    }
+
     /// The 64-bit point a 32-bit release word stands for, given the newest
     /// point sealed for that context (at most 2^31 - 1 points outstanding).
     pub fn extend(sealed: u64, word: u32) -> u64 {
@@ -498,6 +506,9 @@ mod tests {
         assert_eq!(push::acquire(va, 9).unwrap(), [0x2003_0017, 0x0100_0040, 0, 9, 0x2001_001b, 0x1003]);
         assert_eq!(push::release(va + 2, 1), None);
         assert_eq!(push::acquire(1 << 40, 1), None);
+        assert_eq!(push::exec_entry(0x1_2000_0040, 64, true), Some(0x8000_4001_2000_0040));
+        assert_eq!(push::exec_entry(0x1_2000_0040, 64, false), Some(0x0000_4001_2000_0040));
+        assert_eq!(push::exec_entry(0x1_2000_0040, 6, false), None);
         assert_eq!(push::extend(0x1_0000_0005, 5), 0x1_0000_0005);
         assert_eq!(push::extend(0x1_0000_0002, 0xffff_fffe), 0xffff_fffe);
         assert_eq!(push::extend(7, 0), 0);
