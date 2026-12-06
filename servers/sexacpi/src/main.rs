@@ -726,6 +726,31 @@ fn call_gpu_driver(op: u64, a0: u64, a1: u64, wait_ms: u64) -> Result<Option<u64
     }
 }
 
+/// GPE0 block (I/O port | length << 16), for the hot-plug probe. The kernel leaves every
+/// GPE disabled; status bits still latch, so reading them shows which event fired.
+static GPE0: AtomicU64 = AtomicU64::new(0);
+/// Probe (HDMI hot-plug while the RTX is parked): log each GPE0 status bit that sets, then
+/// clear it (write one to clear; no GPE is enabled, so nothing else reads them). A bit
+/// is logged its first 8 times, then every 256th.
+fn gpe_watch(seen: &mut [u32; 256]) {
+    let g = GPE0.load(Ordering::Relaxed);
+    let (port, half) = ((g & 0xffff) as u16, ((g >> 16) & 0xff) / 2);
+    if port == 0 { return; }
+    for i in 0..half.min(32) {
+        let v = io(port + i as u16, 1, None) as u8;
+        if v == 0 || v == 0xff { continue; }
+        for b in 0..8 {
+            if v & (1 << b) == 0 { continue; }
+            let n = (i as usize) * 8 + b;
+            seen[n] = seen[n].saturating_add(1);
+            if seen[n] <= 8 || seen[n] % 256 == 0 {
+                serial_println!("[sexacpi.gpe] gpe={:#x} count={} at={}", n, seen[n], sex_pdx::get_ticks());
+            }
+        }
+        io(port + i as u16, 1, Some(v as u64));
+    }
+}
+
 /// The generation the GPU's driver was last woken with (one discrete GPU per machine).
 static WOKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -929,6 +954,12 @@ fn load() -> Option<&'static Aml> {
         serial_println!("[sexacpi.fadt.refused] block={} reason=not_io_space", block);
         return None;
     }
+    if let Ok(Some(g)) = fadt.gpe0_block() {
+        if g.address_space == acpi::address::AddressSpace::SystemIo && g.address <= 0xffff {
+            GPE0.store(g.address | (fadt.gpe0_block_length as u64) << 16, Ordering::Relaxed);
+        }
+        serial_println!("[sexacpi.gpe.block] space={:?} address={:#x} length={}", g.address_space, g.address, fadt.gpe0_block_length);
+    }
     let registers = FixedRegisters::new(&fadt, Fw).ok()?;
     let (sig, dsdt) = table(1)?;
     if sig != u32::from_le_bytes(*b"DSDT") || dsdt.len() < 36 { return None; }
@@ -1041,7 +1072,9 @@ pub extern "C" fn _start() -> ! {
     let mut next_read = 0u64;
     let mut last = w::Sensors::default();
     let mut mic_mute_events = 0u8;
+    let mut gpe_seen = [0u32; 256];
     loop {
+        gpe_watch(&mut gpe_seen);
         while let Some(msg) = next_message() {
             if msg.type_id == w::OP_PREPARE && msg.caller_pd == 0 {
                 // \_PTS(5) lets the firmware prepare for off (Files flushes meanwhile).
