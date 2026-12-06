@@ -1873,13 +1873,14 @@ impl Browser {
                 let source = watch.playback_url.clone().or_else(|| {
                     watch_playback::source(&mut self.window, &watch.id, watch.is_live)
                 });
+                let page_bytes = html.len();
                 html = watch_ui::document(&watch, source.as_deref(), thumbnails_bridge);
                 native_watch = true;
                 let transcript = if watch.transcript.is_empty() { watch.transcript_url.take() } else { None };
                 watch_resources = Some((watch.chat.take(), transcript, bridge_origin));
-                sex_pdx::serial_record!("[web.watch] id={} live={} related={} playable={} ticks={}",
+                sex_pdx::serial_record!("[web.watch] id={} live={} related={} playable={} ticks={} page_bytes={}",
                     watch.id, watch.is_live as u8, watch.recommendations.len(), source.is_some() as u8,
-                    sex_pdx::get_ticks().saturating_sub(begun));
+                    sex_pdx::get_ticks().saturating_sub(begun), page_bytes);
             }
         }
         let dom = sex_html::parse::parse(&html);
@@ -2824,17 +2825,32 @@ impl Browser {
             // A MediaSource still filling: look again soon.
             if (m.player.is_none() || m.pending.is_some()) && m.mse.is_some() && m.state != media::State::Failed { next = Some(next.map_or(10, |n| n.min(10))); }
         }
+        // The native watch player: how its pictures reach the window, now and then.
+        let watched = self.media.iter().find(|m| m.relay.is_some() && matches!(m.frames, 1 | 30 | 300 | 1800))
+            .map(|m| (m.frames, m.picture_name()))
+            .filter(|(_, name)| changed.contains(name));
+        let mut path = "none";
         if relayout {
             self.relayout();
             self.draw();
+            path = "relayout";
         } else if !changed.is_empty() {
             let (px, pw) = self.pane();
             let pixels = &mut self.window.pixels()[..self.surface.pixels];
             if !self.full_redraw && !self.fullscreen_active && self.in_frame.is_none() && !self.surface.empty() && sex_web::repaint_pictures(&self.page, &mut self.fonts, pixels, self.surface.w, self.surface.h, self.scroll, px, pw, &changed) {
                 { FRAMES_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed); } self.window.show_pixels(self.surface.w as usize, self.surface.h as usize);
+                path = "repaint";
             } else {
                 self.draw();
+                path = "draw";
             }
+        }
+        if let Some((n, name)) = watched {
+            let image = self.fonts.images.iter().find(|(s, _)| *s == name).map(|(_, i)| (i.width, i.height, i.pixels.get(i.pixels.len() / 2).copied().unwrap_or(0)));
+            let item = self.page.items.iter().find_map(|it| match it { sex_html::layout::Item::Image { x, y, w, h, src, .. } if *src == name => Some([*x, *y, *w, *h]), _ => None });
+            sex_pdx::serial_record!("[web.watch.paint] n={} path={} image={:?} item={:?} scroll={} surface={}x{} full={} fullscreen={} visiting={} shown={}",
+                n, path, image, item, self.scroll, self.surface.w, self.surface.h, self.full_redraw as u8, self.fullscreen_active as u8, self.visiting as u8,
+                FRAMES_SHOWN.load(core::sync::atomic::Ordering::Relaxed));
         }
         // Tell the page, which may answer by changing it.
         let mut reports: Vec<String> = Vec::new();
@@ -3313,19 +3329,27 @@ impl Browser {
         let mut wanted: Vec<(String, Option<(usize, usize)>)> = core::mem::take(&mut doc.picture_asks).into_iter().map(|s| (s, None)).collect();
         if core::mem::take(&mut self.pictures.scan) {
             let dom = &doc.dom;
+            // On the native watch page: how many pictures the scan saw and why any wait.
+            let (mut seen, mut later, mut boxless) = (0u32, 0u32, 0u32);
             for n in dom.descendants(sex_html::dom::Dom::ROOT) {
                 if dom.tag(n) != Some("img") { continue; }
                 let Some(src) = dom.attr(n, "src") else { continue };
                 if src.is_empty() || self.pictures.asked.iter().any(|a| a == src) { continue; }
                 let bounds = self.page.boxes.get(n).copied().flatten();
+                seen += 1;
+                if bounds.is_none() { boxless += 1; }
                 if self.pictures.watch_scroll.is_some() && dom.attr(n, "loading") == Some("lazy")
-                    && !watch_ui::thumbnail_near_view(bounds, self.scroll, self.view) { continue; }
+                    && !watch_ui::thumbnail_near_view(bounds, self.scroll, self.view) { later += 1; continue; }
                 let fit = match bounds {
                     // Twice the box: a picture cropped to fill it (object-fit: cover) keeps its detail.
                     Some([_, _, w, h]) if w > 1 && h > 1 => ((w as usize * 2).clamp(64, self.view.0.max(64) as usize), (h as usize * 2).clamp(64, 2000)),
                     _ => LATE_PICTURE_FIT,
                 };
                 wanted.push((String::from(src), Some(fit)));
+            }
+            if self.pictures.watch_scroll.is_some() && seen > 0 {
+                sex_pdx::serial_record!("[web.watch.pictures] new={} later={} no_box={} scroll={} view={}x{}",
+                    seen, later, boxless, self.scroll, self.view.0, self.view.1);
             }
         }
         let mut told: Vec<String> = Vec::new();
@@ -3389,9 +3413,21 @@ impl Browser {
                 Some(Ok(l)) if (200..300).contains(&l.status) => {
                     if self.caching() && l.body.len() < p.max { self.http_cache.put(&mut self.window, &p.asked, &l.url, l.status, &l.headers, &l.body); }
                     if p.hops == 0 { self.allow_canvas_picture(&src, &p.asked, &l.url); }
-                    added |= self.picture_landed(&src, fit, &l.body, &mut told);
+                    let decoded = self.picture_landed(&src, fit, &l.body, &mut told);
+                    if self.pictures.watch_scroll.is_some() && !decoded {
+                        sex_pdx::serial_record!("[web.watch.picture] status={} bytes={} decoded=0", l.status, l.body.len());
+                    }
+                    added |= decoded;
                 }
-                Some(_) => told.push(alloc::format!("{src}\t0\t0\t0")),
+                Some(other) => {
+                    if self.pictures.watch_scroll.is_some() {
+                        match &other {
+                            Ok(l) => sex_pdx::serial_record!("[web.watch.picture] status={} decoded=0", l.status),
+                            Err(why) => sex_pdx::serial_record!("[web.watch.picture] failed={}", core::str::from_utf8(why).unwrap_or("?")),
+                        }
+                    }
+                    told.push(alloc::format!("{src}\t0\t0\t0"));
+                }
             }
         }
         if added {

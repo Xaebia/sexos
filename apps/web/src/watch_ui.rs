@@ -73,7 +73,7 @@ pub(crate) fn document(data: &WatchData, source: Option<&str>, bridge: Option<&s
     } else {
         if !data.thumbnail.is_empty() {
             html.push_str("<img class=\"watch-poster\" width=\"640\" height=\"360\" src=\"");
-            thumbnail(&mut html, &data.thumbnail, &data.id, bridge);
+            thumbnail(&mut html, &data.thumbnail, &data.id, bridge, "hqdefault.jpg");
             html.push_str("\" alt=\"\">");
         }
         html.push_str("<p class=\"watch-note\">Playback unavailable</p>");
@@ -131,7 +131,7 @@ pub(crate) fn document(data: &WatchData, source: Option<&str>, bridge: Option<&s
             html.push_str("\">");
             if !item.thumbnail.is_empty() {
                 html.push_str("<img loading=\"lazy\" width=\"132\" height=\"74\" src=\"");
-                thumbnail(&mut html, &item.thumbnail, &item.id, bridge);
+                thumbnail(&mut html, &item.thumbnail, &item.id, bridge, "mqdefault.jpg");
                 html.push_str("\" alt=\"\">");
             }
             html.push_str("<div><p class=\"watch-card-title\">");
@@ -181,13 +181,22 @@ fn transcript_text(lines: &[TranscriptLine]) -> String {
     text
 }
 
-fn thumbnail(html: &mut String, original: &str, id: &str, bridge: Option<&str>) {
-    if let Some(origin) = bridge.filter(|_| crate::watch_data::video_id(id)) {
+/// A video's picture: through the bridge when one is paired, otherwise YouTube's
+/// plain JPEG (`file` is mqdefault.jpg, 320x180, or hqdefault.jpg, 480x360). The
+/// address YouTube lists may be WebP or carry signed size parameters; the plain
+/// one needs neither and decodes with the built-in JPEG decoder.
+fn thumbnail(html: &mut String, original: &str, id: &str, bridge: Option<&str>, file: &str) {
+    if !crate::watch_data::video_id(id) {
+        escape(html, original);
+    } else if let Some(origin) = bridge {
         escape(html, origin);
         html.push_str("/thumb/");
         escape(html, id);
     } else {
-        escape(html, original);
+        html.push_str("https://i.ytimg.com/vi/");
+        escape(html, id);
+        html.push('/');
+        html.push_str(file);
     }
 }
 
