@@ -1,8 +1,9 @@
 """Full-screen wire opcodes never reuse another Shell/Display message number.
 
-The x17 tree had full screen at 0x10C/0x10D, the same numbers as the Save/Open
-picker (sex_pdx::file_chooser): Shell took every picker question as a full-screen
-request, so Save As never brought Loom up."""
+Full screen is 0x10C/0x10D (what Codex's apps, Stream Tube and the x17 tree send).
+The Save/Open picker (sex_pdx::file_chooser) once had the same numbers: Shell took
+every picker question as a full-screen request, so Save As never brought Loom up.
+The picker now lives at 0x1A0/0x1A1."""
 import pathlib, re, unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -29,6 +30,8 @@ class FullscreenOpcodes(unittest.TestCase):
         picker = consts(PDX / 'file_chooser.rs')
         self.assertTrue({'OP_PICKER_SHOW', 'OP_PICKER_DONE'} <= set(picker))
         self.assertFalse(set(full.values()) & {picker['OP_PICKER_SHOW'], picker['OP_PICKER_DONE']})
+        # Pinned builds (Stream Tube, Codex's apps) send these numbers; changing them breaks those ELFs.
+        self.assertEqual(full, {'OP_REQUEST': 0x10C, 'DISPLAY_SET': 0x10D})
 
 
 if __name__ == '__main__':

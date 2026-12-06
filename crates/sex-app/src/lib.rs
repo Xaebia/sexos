@@ -428,6 +428,23 @@ impl Window {
         pdx_call_checked(SLOT_SHELL, sex_pdx::fullscreen::OP_REQUEST, enabled as u64, 0, 0).is_ok()
     }
 
+    /// Ask for full screen (a game: no title bar, no SilkBar) or leave it, waiting
+    /// out a Shell that is not ready yet (games ask right after opening their window).
+    /// Same wire as `request_fullscreen`; the x17 tree's sex-sdl uses this one.
+    pub fn set_fullscreen(&self, on: bool) -> bool {
+        for _ in 0..64 {
+            match pdx_call_checked(SLOT_SHELL, sex_pdx::fullscreen::OP_REQUEST, on as u64, 0, 0) {
+                Ok(_) => return true,
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// This window's Shell surface id (what a Vulkan surface names, `VK_SEXOS_surface`).
+    pub fn surface(&self) -> u64 { self.surface }
+
     /// The next key or close if one is already waiting, otherwise `None` at once.
     /// Button-free pointer moves already queued behind one are folded into the newest, so a
     /// program that draws on each event draws once per burst, not once per move.

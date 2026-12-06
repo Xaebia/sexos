@@ -45,11 +45,13 @@ Display, so every frame drew the preset colour instead of its own candy palette.
 focused, so F5 "reload" recoloured the desktop. F5/F6 now go to the focused program;
 the look stays a Settings choice (Scene settings panel keys unchanged).
 
-## Wire numbers moved to 0x1B0/0x1B1
+## Wire numbers: 0x10C/0x10D (same as the x17 tree)
 
-Master's Save/Open picker (`sex_pdx::file_chooser::OP_PICKER_SHOW/DONE`) already uses
-0x10C/0x10D, the numbers Codex's x17 full screen used. Shell checked the full-screen
-request first, so every Save As question vanished (fork CI `files_save_picker_gate`).
-Full screen is now OP_REQUEST 0x1B0 / DISPLAY_SET 0x1B1;
-scripts/tests/test_fullscreen_opcodes_unique.py keeps them clear of every sex-pdx op.
+The first master version used 0x1B0/0x1B1 because master's Save/Open picker
+(`sex_pdx::file_chooser`) still held 0x10C/0x10D, and Shell checked the full-screen
+request first, so every Save As question vanished. PR #1094 moved the picker to
+0x1A0/0x1A1 (the x17 tree did the same), so full screen goes back to OP_REQUEST 0x10C /
+DISPLAY_SET 0x10D: the numbers Codex's apps, the pinned Stream Tube build and the x17
+tree already send. `scripts/tests/test_fullscreen_opcodes_unique.py` keeps them clear of
+every other sex-pdx op and pins the values; `test_picker_opcodes_unique.py` guards the picker.
 Super+F is now a real full-screen Space, so the Qupid gates maximize with Alt+F10.
