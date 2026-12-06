@@ -6,6 +6,8 @@ extern crate self as sex_pdx;
 #[derive(Clone,Copy)] pub struct PdxMessage {type_id:u64,caller_pd:u32,arg0:u64,arg1:u64,arg2:u64}
 pub mod clipboard{#[derive(Clone,Copy,PartialEq,Eq,Debug)]pub struct Subject{pub pd:u32,pub task:u32}}
 pub mod autofill { pub use super::clipboard::Subject; }
+static mut DORMANT_SID:u64=0;
+mod boot_windows { pub fn dormant(sid:u64)->bool { unsafe { super::DORMANT_SID!=0 && super::DORMANT_SID==sid } } }
 mod autofill_routes {
  pub unsafe fn retire(subject:super::autofill::Subject){super::AUTOFILL.retire(subject)}
 }
@@ -61,6 +63,7 @@ fn snap_capture_layout(){unsafe{RETIRES+=1}}
 fn emit_snapshot(){unsafe{assert!(!FRAMES.iter().flatten().flat_map(|f|f.tabs.iter().flatten()).any(|t|t.surface_id==300));PUBLISHED=true}}
 include!(env!("SHELL_CLEANUP_SOURCE"));
 unsafe fn reset(){
+ DORMANT_SID=0;
  APP_CUSTODY=[Some(app_custody::Entry::new(38,15,80,300)),None,None];
  FRAMES=[Some(Frame{frame_id:10,tabs:[Some(Tab{surface_id:300}),Some(Tab{surface_id:205}),Some(Tab{surface_id:300}),None],active_tab:1,tab_count:3,scene_id:0}),Some(Frame{frame_id:11,tabs:[Some(Tab{surface_id:300}),None,None,None],active_tab:0,tab_count:1,scene_id:0}),None];
  COLLAR_GRANTS=[Some(Grant{subject_id:300}),Some(Grant{subject_id:205}),None];
@@ -111,6 +114,19 @@ fn pdx_call_checked(slot:u64,op:u64,a:u64,b:u64,c:u64)->Result<u64,u64>{unsafe{C
  // Another run's record, or a Close that was taken, proves nothing.
  reset();CLOSE_SENDS.clear();INFO_TASK=81;TICK=0;shell_request_app_close(300);assert!(!APP_CUSTODY[0].unwrap().dead);
  reset();CLOSE_SENDS.clear();CLOSE_FAIL=false;TICK=0;shell_request_app_close(300);TICK=16;shell_close_poll();assert!(!APP_CUSTODY[0].unwrap().dead&&!APP_CUSTODY[0].unwrap().pending);
+}}
+// x17 v369: the boot Quil never starts on a quiet desktop; its empty stand-in frame was
+// brought back and Close went to a program that will never run, once a second for good.
+#[test]fn closing_a_dormant_boot_apps_stand_in_removes_the_frame_and_sends_nothing(){unsafe{reset();
+ APP_CUSTODY=[Some(app_custody::Entry::new(38,9,9,156)),None,None];DORMANT_SID=201;CLOSE_SENDS.clear();TICK=0;CLOSE_FAIL=false;
+ for f in FRAMES.iter_mut(){*f=None;}FRAMES[0]=Some(Frame{frame_id:11,tabs:[Some(Tab{surface_id:201}),None,None,None],active_tab:0,tab_count:1,scene_id:0});
+ for sid in [201,156]{shell_request_app_close(sid);}
+ assert!(CLOSE_SENDS.is_empty());let e=APP_CUSTODY[0].unwrap();assert!(!e.close_pending&&!e.dead&&!e.pending);
+ assert!(!FRAMES.iter().flatten().flat_map(|f|f.tabs.iter().flatten()).any(|t|t.surface_id==201));
+ for tick in 1..3_000{TICK=tick;shell_close_poll();}assert!(CLOSE_SENDS.is_empty());assert_eq!(ACKS,0);
+ // The same app where it does run (a VM's reference desktop) is asked to close as before.
+ reset();for f in FRAMES.iter_mut(){*f=None;}APP_CUSTODY=[Some(app_custody::Entry::new(38,9,9,156)),None,None];CLOSE_SENDS.clear();shell_request_app_close(201);
+ assert_eq!(CLOSE_SENDS,vec![(41,0x108,9,9,0)]);assert!(APP_CUSTODY[0].unwrap().close_pending);
 }}
 #[test]fn close_routes_derive_only_exact_boot_native_associations(){for (target,sid,slot) in [(9,156,41),(12,154,42),(15,300,43)]{let mut e=app_custody::Entry::new(38,target,80,sid);assert_eq!(e.close_slot(),Some(slot));assert!(e.request_close());}let mut wrong=app_custody::Entry::new(38,15,80,205);assert_eq!(wrong.close_slot(),None);assert!(!wrong.request_close());}
 
