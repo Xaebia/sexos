@@ -18,7 +18,7 @@ vegavis-core = { git = "https://github.com/xirtus/Vegavis", rev = "d5c2f6aca095d
 # Soma's runtime half (github.com/xirtus/soma, crates/soma-core): opens and verifies
 # .soma bundles for the Soma window: epochs and rollback, routing, the experience log.
 # no_std + alloc; `std` adds folders and signing (ed25519-dalek, already in the tree via x9).
-soma-core = { git = "https://github.com/xirtus/soma", rev = "93c3b26377e56d50db2a990c0d5f4d3dcbc43b85", features = ["std"] }
+soma-core = { git = "https://github.com/xirtus/soma", rev = "424123fb99d00522e7622ebb0e67b061457b0521", features = ["std"] }
 # Qlue, SexOS's shell engine (no_std), for the qlue tools.
 spindle-shell = { path = "../../crates/spindle-shell" }
 

@@ -9108,7 +9108,7 @@ dependencies = [
 [[package]]
 name = "soma-core"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/soma?rev=93c3b26377e56d50db2a990c0d5f4d3dcbc43b85#93c3b26377e56d50db2a990c0d5f4d3dcbc43b85"
+source = "git+https://github.com/xirtus/soma?rev=424123fb99d00522e7622ebb0e67b061457b0521#424123fb99d00522e7622ebb0e67b061457b0521"
 dependencies = [
  "ed25519-dalek",
 ]
