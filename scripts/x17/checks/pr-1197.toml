@@ -1,0 +1,11 @@
+name = "pr-1197"
+about = "Shell boots with the drag fix; manual: a dragged window stays under the pointer (USB mouse and touchpad) and stops at the screen edge"
+proof = "P3"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "desktop-after-boot.png"
