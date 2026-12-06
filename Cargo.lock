@@ -5270,6 +5270,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mosslanding-sexos"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "png 0.18.1",
+ "sex-app",
+ "sex-egui",
+ "sex-std",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

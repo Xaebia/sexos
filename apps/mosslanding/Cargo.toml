@@ -1,0 +1,21 @@
+[package]
+name = "mosslanding-sexos"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "MOSSlanding — Native Rust Noir Glass voice cloning & model manager for SexOS"
+
+[[bin]]
+name = "mosslanding"
+path = "src/main.rs"
+
+[dependencies]
+sex-egui = { path = "../../crates/sex-egui" }
+egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-app = { path = "../../crates/sex-app", default-features = false }
+sex-std = { path = "../../crates/sex-std" }
+
+[dev-dependencies]
+png = "0.18"

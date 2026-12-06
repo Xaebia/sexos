@@ -127,7 +127,8 @@ crates = [
   "apps/tailor/Cargo.toml",
   "apps/brootlite/Cargo.toml",
   "apps/tether/Cargo.toml",
-  "apps/splicy/Cargo.toml"
+  "apps/splicy/Cargo.toml",
+  "apps/mosslanding/Cargo.toml"
 ]
 
 [[stage]]
@@ -919,6 +920,16 @@ build_std = "std,panic_abort"
 manifest = "apps/moan-studio/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/moan-studio"
 dest_artifact = "iso_root/programs/moan-studio"
+
+# MOSSlanding: Native Rust Noir Glass voice cloning & MOSS-TTS model studio on sex-egui.
+[[stage]]
+id = "build_mosslanding"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/mosslanding/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/mosslanding"
+dest_artifact = "iso_root/programs/mosslanding"
 
 [[stage]]
 id = "build_moan_probe"
