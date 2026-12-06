@@ -76,10 +76,10 @@ struct SecureResolve {
 /// One flow of the service: who holds it (and under which of their own numbers) and,
 /// when encrypted, its TLS session and the wire bytes still to send. `listening` is the
 /// port a listening flow listens on.
-struct Slot { owner: Option<(Identity, u8)>, listening: u16, tls: Option<Session>, host: Vec<u8>, told: bool, told_closed: bool, out: [u8; 1400], out_at: usize, out_len: usize }
+struct Slot { owner: Option<(Identity, u8)>, listening: u16, tls: Option<Session>, host: Vec<u8>, told: bool, told_closed: bool, connect_at: u64, out: [u8; 1400], out_at: usize, out_len: usize }
 impl Slot {
     /// A slot for a new flow. Its TLS session, when it has one, sizes its own queues.
-    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, tls: None, host: Vec::new(), told: false, told_closed: false, out: [0; 1400], out_at: 0, out_len: 0 }) }
+    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, tls: None, host: Vec::new(), told: false, told_closed: false, connect_at: 0, out: [0; 1400], out_at: 0, out_len: 0 }) }
     /// Moves encrypted bytes between flow `i` and its session.
     fn pump(&mut self, i: usize, engine: &mut Engine<'static>) {
         let Some(tls) = self.tls.as_mut() else { return };
@@ -735,6 +735,7 @@ impl Service {
                 slot.out_at = 0; slot.out_len = 0;
                 let Some(to) = to.filter(|_| port != 0) else { slot.free(i, Some(engine)); return w::reply(seq, w::INVALID, 0) };
                 match engine.open_connect(i, to, port) { Ok(()) => {
+                    self.slots[i].connect_at = sex_pdx::get_ticks().max(1);
                     // Spindle's flows (the tether) may idle for minutes between commands.
                     if index < spindles.len() { engine.open_keep_alive(i, true); }
                     w::reply(seq, w::OK, 0)
@@ -775,6 +776,13 @@ impl Service {
             }
             w::STATE => {
                 self.note_closed(i, engine);
+                // A connect that took over a second says so once: the sexnet side of a
+                // client's connect_ms (SYN to open, ARP included).
+                if self.slots[i].connect_at != 0 && !matches!(engine.open_state(i), OpenState::Opening) {
+                    let ms = sex_pdx::get_ticks().saturating_sub(self.slots[i].connect_at);
+                    self.slots[i].connect_at = 0;
+                    if ms >= 1000 { sex_pdx::serial_record!("[net.open.slow_connect] flow={} ms={} peer={:?} tx_queued={}", i, ms, engine.open_peer(i), engine.tx_queued()); }
+                }
                 let state = match engine.open_state(i) {
                     OpenState::Opening => w::STATE_OPENING, OpenState::Open => w::STATE_OPEN,
                     OpenState::PeerClosed => w::STATE_PEER_CLOSED, OpenState::Closed => w::STATE_CLOSED,

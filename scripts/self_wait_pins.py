@@ -12,6 +12,9 @@ place; to retire a pin, delete its line. Order within a kind does not matter.
       a reviewed whole kernel Rust tree digest, kept as a review receipt
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '31c4c02efb3e56283b382bd8ebec539de3fd593530c6a305557b17be16323e9a'),  # [net.engine] report every 10 s + link_tx_full count (no wait change; L06), 2026-12-06
+
+    ('acpi', '8f846ae8af830a680f6134d961be167240561a1343a1bddc3eda6d136ac49cb9', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics: sexacpi skips driver-held GPUs at boot, QEMU gate loop waits for the lease hand-over (64-tick wait unchanged), 2026-12-06
 
     ('timed', 'servers/sexnet/src/main.rs', 'f6b21ecfbf51aad901523fac63b1bc0bb6425480cdd46ebdcd322c50d9a6f279'),  # x17-323 tree: keychain grant words from Files in the receive loop (envelope unchanged; PR 1087), 2026-12-05
 

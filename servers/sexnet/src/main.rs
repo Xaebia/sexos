@@ -5397,6 +5397,9 @@ pub extern "C" fn _start() -> ! {
     let mut timed_waits=0u64;
     let mut net_irq=irq_wait::NetIrq::default();
     let mut web=web::Service::new();let mut web_replies:[Option<(u32,u64)>;16]=[None;16];
+    // `[net.engine]` every 10 s while frames move: queue depths and held frames, so a slow
+    // or dropped connection shows whether the stack or the link was the bottleneck.
+    let mut engine_report_at=0u64;let mut engine_last=(0u64,0u64);let mut link_tx_full=0u64;
     loop {
         restriction.poll(&mut restricted::Kernel,|effect|match effect {
             sex_pdx::restricted_helper_provider::Effect::Scrub(subject)=>{
@@ -5411,6 +5414,16 @@ pub extern "C" fn _start() -> ! {
             sex_pdx::restricted_helper_provider::Effect::Install(_)|sex_pdx::restricted_helper_provider::Effect::Expire(_)=>true,
         });
         restricted::publish(&restriction);
+        if sex_pdx::get_ticks()>=engine_report_at{
+            engine_report_at=sex_pdx::get_ticks()+10_000;
+            if let Some(engine)=transport.as_mut(){
+                let (rx_in,tx_out,held,rx_peak,tx_peak,cap)=engine.engine_report();
+                if (rx_in,tx_out)!=engine_last{
+                    sex_pdx::serial_record!("[net.engine] rx_in={} tx_out={} d_rx={} d_tx={} rx_held={} rx_peak={} tx_peak={} cap={} link_tx_full={} wifi={}",rx_in,tx_out,rx_in-engine_last.0,tx_out-engine_last.1,held,rx_peak,tx_peak,cap,link_tx_full,wifi_transport as u8);
+                    engine_last=(rx_in,tx_out);
+                }
+            }
+        }
         let preparing = if let Some(dev) = device.as_mut() {
             let before = dev.phase();
             if dev.pending() { dev.advance(sex_pdx::get_ticks()); }
@@ -5524,7 +5537,7 @@ pub extern "C" fn _start() -> ! {
                     if pending_packet.is_none(){pending_packet=engine.take_frame();}
                     if pending_packet.as_ref().is_some_and(|f|!packet_owned_live(f,&outbound,&dns,network_config.as_ref())){pending_packet=None;continue;}
                     let Some(packet)=pending_packet.take() else{break};
-                    if w.link_send(&packet.bytes[..packet.length]){progressed=true;}else{pending_packet=Some(packet);break;}
+                    if w.link_send(&packet.bytes[..packet.length]){progressed=true;}else{pending_packet=Some(packet);link_tx_full+=1;break;}
                 }
                 wifi::note_turn(wifi::tsc().wrapping_sub(turn_began));
                 polling=true;
