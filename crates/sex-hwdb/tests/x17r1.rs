@@ -2,7 +2,7 @@
 //! The census on the bare-metal test machine and on the QEMU gate machine.
 use sex_hwdb::*;
 
-fn id(vendor: u16, device: u16, class: u8, subclass: u8, prog_if: u8) -> Id { Id { vendor, device, class, subclass, prog_if } }
+fn id(vendor: u16, device: u16, class: u8, subclass: u8, prog_if: u8) -> Id { Id { vendor, device, class, subclass, prog_if, revision: 0 } }
 
 #[test]
 fn alienware_x17_r1_parts_are_named_and_owned() {

@@ -285,3 +285,112 @@ fn a_reset_part_gets_its_mixer_back() {
     // power-on value, so like Linux it is not rewritten.
     assert_eq!(c.regs.get(&ctl(FUNC_MIC_ARRAY, ENT_USER_FU1E, CTL_FU_MUTE, 1)), None);
 }
+
+#[test]
+fn ucm_moves_capture_from_the_mics_to_the_headset() {
+    let mut rt = attached(0x10, true);
+    // UCM's priorities: the headset mic only while the jack reports a microphone.
+    assert_eq!((Capture::Headset.priority(), Capture::Mic.priority()), (200, 100));
+    assert_eq!(Capture::preferred(JACK_HEADSET), Capture::Headset);
+    assert_eq!(Capture::preferred(JACK_HEADPHONE), Capture::Mic);
+    assert_eq!(Capture::preferred(0), Capture::Mic);
+    assert_eq!((Capture::Headset.path(), Capture::Headset.path().port()), (Path::HeadsetMic, 2));
+    // The headset capture path: AIF1's rate on CS01 and CS11, PDE 12 on, FU 0F unmuted.
+    rt.set_rate(Path::HeadsetMic, 48_000, 2).unwrap();
+    for cs in [ENT_CS01, ENT_CS11] { assert_eq!(rt.bus.regs[&ctl(FUNC_JACK, cs, CTL_SAMPLE_FREQ_INDEX, 0)], 0x09); }
+    rt.bus.log.clear();
+    rt.ucm_capture(Capture::Mic, false).unwrap();
+    rt.ucm_capture(Capture::Headset, true).unwrap();
+    rt.power_up(Path::HeadsetMic).unwrap();
+    let fu0f = |ch| ctl(FUNC_JACK, ENT_USER_FU0F, CTL_FU_MUTE, ch);
+    let fu1e = |ch| ctl(FUNC_MIC_ARRAY, ENT_USER_FU1E, CTL_FU_MUTE, ch);
+    // Mic's DisableSequence writes the four FU 1E mutes (muted), Headset's
+    // EnableSequence the two FU 0F mutes (still muted by DAPM), then DAPM: PDE 12, FU 0F.
+    assert_eq!(rt.bus.log, vec![
+        (fu1e(1), 1), (fu1e(2), 1), (fu1e(3), 1), (fu1e(4), 1),
+        (fu0f(CH_L), 1), (fu0f(CH_R), 1),
+        (ctl(FUNC_JACK, ENT_PDE12, CTL_REQ_POWER_STATE, 0), 0),
+        (fu0f(CH_L), 0), (fu0f(CH_R), 0),
+    ]);
+    // With the Mic device disabled, its path powers up muted.
+    rt.power_up(Path::Mics).unwrap();
+    for ch in 1..=4 { assert_eq!(rt.bus.regs[&fu1e(ch)], 1); }
+    // Back to the mics: the headset's switch off mutes FU 0F at once, DAPM takes PDE 12 down.
+    rt.ucm_capture(Capture::Headset, false).unwrap();
+    rt.ucm_capture(Capture::Mic, true).unwrap();
+    rt.power_down(Path::HeadsetMic).unwrap();
+    assert_eq!((rt.bus.regs[&fu0f(CH_L)], rt.bus.regs[&fu0f(CH_R)]), (1, 1));
+    for ch in 1..=4 { assert_eq!(rt.bus.regs[&fu1e(ch)], 0); }
+    assert_eq!(rt.bus.regs[&ctl(FUNC_JACK, ENT_PDE12, CTL_REQ_POWER_STATE, 0)], 3);
+}
+
+#[test]
+fn buttons_are_the_machine_drivers_keys() {
+    // rt_sdca_btn_type nibble bits 0..3 → BTN_2, BTN_3, BTN_0, BTN_1, and the
+    // SoundWire machine driver's keys for them.
+    assert_eq!(keys(button_bits(&[0x04, 0x00])).collect::<Vec<_>>(), vec![Key::PlayPause]);
+    assert_eq!(keys(button_bits(&[0x08, 0x00])).collect::<Vec<_>>(), vec![Key::VoiceCommand]);
+    assert_eq!(keys(button_bits(&[0x00, 0x01])).collect::<Vec<_>>(), vec![Key::VolumeUp]);
+    assert_eq!(keys(button_bits(&[0x20, 0x00])).collect::<Vec<_>>(), vec![Key::VolumeDown]);
+    assert_eq!(keys(JACK_HEADSET).count(), 0);
+}
+
+#[test]
+fn asleep_writes_wait_in_the_cache_and_resume_syncs_them() {
+    let mut rt = attached(0x10, true);
+    // Clock-stop sleep, nothing changed meanwhile: resume re-arms the jack and
+    // writes nothing else (regcache_sync on clean maps).
+    rt.suspend().unwrap();
+    assert!(rt.asleep());
+    rt.bus.log.clear();
+    rt.resume().unwrap();
+    assert_eq!(rt.bus.log, vec![(0x5c, 1), (0x5d, 1)]);
+    assert!(!rt.asleep());
+    // A volume change while asleep reaches only the cache.
+    rt.suspend().unwrap();
+    rt.bus.log.clear();
+    assert!(rt.set_playback_volume(Path::Speakers, [0x40, 0x40]).unwrap());
+    assert!(rt.bus.log.is_empty());
+    let vol = ctl(FUNC_AMP, ENT_USER_FU06, CTL_FU_VOLUME, CH_L);
+    // Resume: the 16-bit map is dirty and syncs every cached value, defaults
+    // included (no reset was seen); the 8-bit map is clean and writes nothing.
+    rt.resume().unwrap();
+    let wrote = &rt.bus.log[2..];
+    assert!(wrote.contains(&(mbq(vol), (dac_gain(0x40, 0x7b) >> 8) as u8)));
+    assert!(wrote.contains(&(vol, dac_gain(0x40, 0x7b) as u8)));
+    // FU 1E volume 4 is still at UCM's value; FU 15 gain 1 still at its default 0: both rewritten.
+    let fu15 = ctl(FUNC_MIC_ARRAY, ENT_FU15, CTL_FU_CH_GAIN, 1);
+    assert!(wrote.contains(&(fu15, 0)) && wrote.contains(&(mbq(fu15), 0)));
+    assert!(!wrote.iter().any(|w| w.0 == ctl(FUNC_AMP, ENT_CS31, CTL_SAMPLE_FREQ_INDEX, 0)), "8-bit map was clean");
+    // In address order, high byte first for each 16-bit value.
+    let lows: Vec<u32> = wrote.iter().map(|w| w.0).filter(|a| a & (1 << 13) == 0).collect();
+    assert!(lows.windows(2).all(|w| w[0] < w[1]));
+    // Synced once: a second resume finds the maps clean.
+    rt.bus.log.clear();
+    rt.resume().unwrap();
+    assert!(rt.bus.log.is_empty());
+}
+
+#[test]
+fn a_power_off_sleep_reattaches_and_resume_leaves_the_masks_to_attach() {
+    let mut rt = attached(0x10, true);
+    rt.set_mics_boost([2; 4]).unwrap();
+    rt.suspend().unwrap();
+    // The manager is reset: the part loses its registers and attaches again.
+    rt.bus_reset();
+    rt.bus.regs.retain(|a, _| *a == index(VENDOR_REG, JD_PRODUCT_NUM) || *a == mbq(index(VENDOR_REG, JD_PRODUCT_NUM)));
+    rt.bus.log.clear();
+    rt.attach().unwrap();
+    assert!(!rt.asleep(), "io_init leaves cache-only");
+    assert_eq!(rt.bus.log[..2], [(0x5c, 1), (0x5d, 1)]);
+    assert_eq!(rt.bus.get16(ctl(FUNC_MIC_ARRAY, ENT_FU15, CTL_FU_CH_GAIN, 4)), Some(0x1400));
+    // resume: unattach_request set, so no mask writes of its own; maps already synced.
+    rt.bus.log.clear();
+    rt.resume().unwrap();
+    assert!(rt.bus.log.is_empty());
+    // Resume before the part is back is an error.
+    let mut rt = attached(0x10, true);
+    rt.suspend().unwrap();
+    rt.bus_reset();
+    assert_eq!(rt.resume(), Err(Error::Bus));
+}

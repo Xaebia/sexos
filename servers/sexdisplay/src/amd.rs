@@ -274,7 +274,7 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
     let o = readout::read_otg(&mut amd.bar, &asic, amd.chain.otg);
     let (htotal, vtotal) = (o.h.total_minus_1 + 1, o.v.total_minus_1 + 1);
     let saved = refresh::save(&mut amd.bar, &asic, amd.chain.otg);
-    amd.rate = refresh::stream_pixel_khz(&mut amd.bar, amd.chain.otg)
+    amd.rate = refresh::stream_pixel_khz(&mut amd.bar, &asic, amd.chain.otg)
         .map(|pixel_khz| Rate { pixel_khz, htotal, boot_vtotal: vtotal, vtotal, saved });
     if let Some(r) = amd.rate {
         // Variable refresh needs the panel to ignore the stream's MSA timing.
