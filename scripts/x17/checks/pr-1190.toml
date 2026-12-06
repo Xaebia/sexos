@@ -1,0 +1,12 @@
+# PR 1190: IRQ1 and the stuck-byte poller read the PS/2 port and queue keys under one
+# lock. Tether keys don't go through PS/2, so the real proof is typing on the built-in
+# keyboard (fast doubled letters, e.g. "//" and "ll"); unattended, the train must boot,
+# keep answering and record no crash.
+name = "pr-1190"
+about = "PS/2 keys queued in order under one lock: boots, answers, no crash"
+proof = "P3"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'keyboard']
