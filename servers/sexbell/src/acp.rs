@@ -27,6 +27,18 @@
 //!   to `Rt721::interrupt`, and `Rt721::jack_detect` runs when its delay has passed.
 //!   Headphones in moves playback from the speakers to them (UCM: Headphones has the
 //!   higher priority and its jack control), out moves it back.
+//! - Headset buttons: each codec report is a press and release of the key the
+//!   SoundWire machine driver assigns (play/pause, voice command, volume up/down);
+//!   Bell hands them to Input as keys ([`key_usage`]).
+//! - Sleep: [`Card::suspend`] and [`Card::resume`] run Linux's system sleep for the
+//!   card, the RT721, SoundWire manager 1 and the ACP, in its device order, and
+//!   bring back what played and recorded.
+//! - Capture: the built-in microphones (UCM "Mic", the codec's AIF3 on port 6,
+//!   manager port 5) or the headset's microphone (UCM "Headset", AIF1 capture on
+//!   port 2, manager port 3), one at a time through one ring. The jack's detected
+//!   mode tells a headset (it has a microphone) from headphones; UCM's capture
+//!   priority makes a plugged-in headset mic the default, and moving between them
+//!   runs UCM's Disable/EnableSequence (the FU 1E / FU 0F capture switches).
 //!
 //! Bell polls: no interrupt is unmasked here (Linux takes the ACP's INTx line).
 use sex_acp::sdw::{self, DeviceId, Link, Manager, Peripheral, PeripheralSetup, Reply, Status};
@@ -43,6 +55,7 @@ pub const RING_BYTES: usize = PERIOD_BYTES * PERIODS;
 /// Where each ring sits in the DMA pool.
 pub const SPEAKERS_AT: usize = 0;
 pub const HEADPHONES_AT: usize = RING_BYTES;
+/// The capture ring: the built-in mics or the headset mic, whichever records.
 pub const MICS_AT: usize = 2 * RING_BYTES;
 pub const POOL_BYTES: usize = 3 * RING_BYTES;
 /// The format every path runs: what Bell mixes, and what the ACP's SoundWire DMA and
@@ -60,6 +73,7 @@ pub const RT721_PART: u16 = 0x0721;
 /// Manager data ports (= DMA stream ids) on ACP 7.0, `get_acp70_cpu_pin_id`.
 pub const PIN_JACK_OUT: usize = 0;
 pub const PIN_AMP_OUT: usize = 1;
+pub const PIN_JACK_IN: usize = 3;
 pub const PIN_DMIC: usize = 5;
 
 /// Ping attempts while waiting for the codec to attach, `ATTACH_WAIT_US` apart (our
@@ -89,6 +103,22 @@ impl<M: Mmio> rt::Bus for CodecBus<M> {
         match self.mgr.write(&mut self.m, self.device, addr, value) { Ok(Reply::Ack(_)) => Ok(()), _ => Err(rt::Error::Bus) }
     }
     fn delay_us(&mut self, us: u32) { self.m.delay_us(us) }
+}
+
+/// Every headset button bit.
+pub const BUTTONS: u32 = rt::JACK_BTN_0 | rt::JACK_BTN_1 | rt::JACK_BTN_2 | rt::JACK_BTN_3;
+
+/// The keyboard usage Input takes for a headset key (`sex_pdx::touchpad::BELL_HOTKEYS`:
+/// the reserved usages keyboards and Cufflinks send, which Input turns into
+/// KEY_PLAY_PAUSE, KEY_VOLUME_UP and KEY_VOLUME_DOWN). Linux's KEY_VOICECOMMAND
+/// (button 1) has no key on SexOS: None.
+pub const fn key_usage(key: rt::Key) -> Option<u8> {
+    match key {
+        rt::Key::PlayPause => Some(0xE8),
+        rt::Key::VolumeUp => Some(0x80),
+        rt::Key::VolumeDown => Some(0x81),
+        rt::Key::VoiceCommand => None,
+    }
 }
 
 /// Where a step stopped.
@@ -133,6 +163,22 @@ struct Path {
     queued: [bool; PERIODS],
 }
 
+/// What firmware asks of the link across a sleep (DisCo `amd-sdw-power-mode`): not
+/// read from the A14's tables yet. Power-off is the guess: Linux's full path (clock
+/// stop, manager off, start over and number the codec again) holds whether or not
+/// the block keeps power, where clock stop needs the codec to keep its state.
+pub const POWER_MODE: sdw::PowerMode = sdw::PowerMode::PowerOff;
+/// DisCo `amd-sdw-wakeup-enable` (a jack waking the machine): not read yet; off.
+pub const WAKE_EN: bool = false;
+
+/// What sleeping put away.
+struct Asleep {
+    acp: sex_acp::Sleep,
+    /// The playback path and whether capture ran, to start again on resume.
+    out: Option<rt::Path>,
+    mic: bool,
+}
+
 /// What a poll found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -158,6 +204,14 @@ pub struct Card<M: Mmio + Clone, D: Dma> {
     /// When (ms) to run the codec's jack check, and its button check.
     jack_due: Option<u64>,
     button_due: Option<u64>,
+    /// Headset buttons pressed since [`Card::take_buttons`] (`rt::JACK_BTN_*`).
+    pressed: u32,
+    /// The machine sleeps: what to bring back.
+    asleep: Option<Asleep>,
+    /// The capture device Bell asked for (the person's or a program's pick, else
+    /// UCM's priority), and the UCM capture device whose EnableSequence ran last.
+    want_headset_mic: bool,
+    ucm_capture: Option<rt::Capture>,
 }
 
 impl<M: Mmio + Clone, D: Dma> Card<M, D> {
@@ -174,7 +228,22 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
         let link = Link::amd_default(LINK);
         let mut mgr = Manager::new(acp.generation, LINK)?;
         mgr.start(&mut acp.mmio, &link)?;
-        // The codec attaches as device 0 once the bus runs.
+        let (p, streams) = Self::find_codec(&mut acp, &mut mgr, &link)?;
+        let bus = CodecBus { m: acp.mmio.clone(), mgr: Manager::new(acp.generation, LINK)?, device: p.number };
+        // The machine driver wires the jack (`rt721_sdca_set_jack_detect`).
+        let mut codec = rt::Rt721::new(bus, true);
+        codec.attach()?;
+        let mut card = Card { acp, mgr, link, streams, codec, device: p.number, id: p.id, dma, out: None, mic: None,
+            jack: 0, auto: true, jack_due: None, button_due: None, want_headset_mic: true, ucm_capture: None, pressed: 0,
+            asleep: None };
+        card.play(rt::Path::Speakers)?;
+        Ok(card)
+    }
+
+    /// Waits for the codec to attach as device 0 on a running bus, numbers it, checks
+    /// it is the RT721, and gives it the bus core's setup (`sdw_initialize_slave`).
+    /// Returns it and a link's streams that know its clock scale.
+    fn find_codec(acp: &mut Acp<M>, mgr: &mut Manager, link: &Link) -> Result<(Peripheral, Streams), Fail> {
         let mut attached = false;
         for _ in 0..ATTACH_TRIES {
             if mgr.ping(&mut acp.mmio)?[0] == Status::Attached { attached = true; break; }
@@ -186,23 +255,16 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
         let Some(p) = found[..n.min(found.len())].iter().copied().find(|p| p.id.manufacturer == RT721_MFG && p.id.part == RT721_PART) else {
             return Err(Fail::NoCodec(found[..n.min(found.len())].first().map(|p| p.id)));
         };
-        // `sdw_initialize_slave`: what the RT721 driver's properties ask of the bus.
+        // What the RT721 driver's properties ask of the bus.
         let setup = PeripheralSetup { clock_scaling: p.id.class != 0, scp_int1_mask: rt::SCP_INT1_MASK,
             invalid_initial_parity: rt::INVALID_INITIAL_PARITY, dp0_imp_def: None };
-        mgr.initialize(&mut acp.mmio, p.number, &link, &setup)?;
+        mgr.initialize(&mut acp.mmio, p.number, link, &setup)?;
         let mut streams = Streams::new();
         if setup.clock_scaling {
             let (_, index) = sdw::clock_scale(sdw::MCLK_HZ, link.max_clock_hz).ok_or(Fail::Acp(sex_acp::Error::Unsupported(0)))?;
             streams.scaled[0] = Some((p.number, index));
         }
-        let bus = CodecBus { m: acp.mmio.clone(), mgr: Manager::new(acp.generation, LINK)?, device: p.number };
-        // The machine driver wires the jack (`rt721_sdca_set_jack_detect`).
-        let mut codec = rt::Rt721::new(bus, true);
-        codec.attach()?;
-        let mut card = Card { acp, mgr, link, streams, codec, device: p.number, id: p.id, dma, out: None, mic: None,
-            jack: 0, auto: true, jack_due: None, button_due: None };
-        card.play(rt::Path::Speakers)?;
-        Ok(card)
+        Ok((p, streams))
     }
 
     pub fn generation(&self) -> Generation { self.acp.generation }
@@ -218,7 +280,7 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
             rt::Path::Speakers => (PIN_AMP_OUT, SPEAKERS_AT),
             rt::Path::Headphones => (PIN_JACK_OUT, HEADPHONES_AT),
             rt::Path::Mics => (PIN_DMIC, MICS_AT),
-            rt::Path::HeadsetMic => return Err(Fail::Codec(rt::Error::Unsupported)),
+            rt::Path::HeadsetMic => (PIN_JACK_IN, MICS_AT),
         };
         // hw_params: the codec DAI (its sample rate), then the ACP's DMA ring, silent.
         self.codec.set_rate(path, RATE, CHANNELS)?;
@@ -249,9 +311,10 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
     }
 
     /// Moves playback to `path` (speakers or headphones). Periods queued on the old
-    /// path are dropped and count as played.
+    /// path are dropped and count as played. Asleep, the pick waits for the resume.
     pub fn play(&mut self, path: rt::Path) -> Result<(), Fail> {
         if !path.playback() { return Err(Fail::Codec(rt::Error::Unsupported)); }
+        if let Some(z) = self.asleep.as_mut() { z.out = Some(path); return Ok(()); }
         if self.playing() == Some(path) { return Ok(()); }
         if let Some(old) = self.out.take() { self.close_path(old)?; }
         let p = self.open_path(path)?;
@@ -301,6 +364,63 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
         self.out.as_ref().is_none_or(|p| !p.queued[token as usize % PERIODS])
     }
 
+    // ── Sleep ──
+
+    /// The RT721 for the bus's clock-stop sequence: its driver says it can wake
+    /// the bus; whether it has clock-stop mode 1 or the simplified state machine is
+    /// a DisCo property not read yet (neither assumed).
+    fn peers(&self) -> [sdw::ClockStopPeer; 1] {
+        [sdw::ClockStopPeer { device: self.device, mode1: false, simple: false, wake: true }]
+    }
+
+    pub fn asleep(&self) -> bool { self.asleep.is_some() }
+
+    /// The machine is going to sleep, in Linux's device order: the card's streams
+    /// stop and DAPM powers the codec paths down (ALSA's suspend), the codec masks
+    /// its jack and keeps register writes in its cache (`rt721_sdca_dev_system_suspend`),
+    /// the manager stops the clock and, in power-off mode, turns off (`amd_suspend`),
+    /// then the ACP (`snd_acp70_suspend`).
+    pub fn suspend(&mut self) -> Result<(), Fail> {
+        if self.asleep.is_some() { return Ok(()); }
+        let out = self.playing();
+        let mic = self.mic.is_some();
+        if let Some(p) = self.out.take() { self.close_path(p)?; }
+        if let Some(p) = self.mic.take() { self.close_path(p)?; }
+        self.jack_due = None;
+        self.button_due = None;
+        self.codec.suspend()?;
+        let peers = self.peers();
+        self.mgr.suspend(&mut self.acp.mmio, POWER_MODE, WAKE_EN, &peers)?;
+        let acp = self.acp.suspend()?;
+        self.asleep = Some(Asleep { acp, out, mic });
+        Ok(())
+    }
+
+    /// The machine woke, in Linux's order: the ACP (`snd_acp70_resume`), the manager
+    /// (`amd_resume_runtime`; after power-off the codec attaches again and is
+    /// numbered, set up and synced as on a first attach), the codec
+    /// (`rt721_sdca_dev_resume`), then the streams that ran start again (the DMA
+    /// set up anew, as `acp70_restore_sdw_dma_config` and a re-prepare do).
+    pub fn resume(&mut self) -> Result<(), Fail> {
+        let Some(z) = self.asleep.take() else { return Ok(()) };
+        self.acp.resume(&z.acp)?;
+        let peers = self.peers();
+        let reset = self.mgr.resume(&mut self.acp.mmio, POWER_MODE, WAKE_EN, &self.link, &peers)?;
+        if reset {
+            self.codec.bus_reset();
+            let (p, streams) = Self::find_codec(&mut self.acp, &mut self.mgr, &self.link)?;
+            if p.id != self.id { return Err(Fail::NoCodec(Some(p.id))); }
+            self.device = p.number;
+            self.codec.bus.device = p.number;
+            self.streams = streams;
+            self.codec.attach()?;
+        }
+        self.codec.resume()?;
+        if let Some(path) = z.out { self.play(path)?; }
+        if z.mic { self.mic_start()?; }
+        Ok(())
+    }
+
     // ── Outputs ──
 
     /// Bit 0 speakers, bit 1 headphones: the one playing.
@@ -326,6 +446,7 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
     /// passed to the codec; a jack check whose delay has passed runs, and a changed
     /// jack moves playback while Bell follows it. `now_ms` is Bell's clock.
     pub fn poll(&mut self, now_ms: u64) -> Result<Option<Event>, Fail> {
+        if self.asleep.is_some() { return Ok(None); }
         let status = self.mgr.ping(&mut self.acp.mmio)?;
         if status[self.device as usize] == Status::Alert {
             let mut delay = None;
@@ -336,36 +457,94 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
             })?;
             if let Some(ms) = delay { self.jack_due = Some(now_ms + ms as u64); }
         }
+        let mut event = None;
         if self.button_due.is_some_and(|t| now_ms >= t) {
             self.button_due = None;
             let r = self.codec.button_check()?;
-            if let Some(ms) = r.button_check_ms { self.button_due = Some(now_ms + ms as u64); }
+            event = self.report(r, now_ms)?;
         }
-        if !self.jack_due.is_some_and(|t| now_ms >= t) { return Ok(None); }
+        if !self.jack_due.is_some_and(|t| now_ms >= t) { return Ok(event); }
         self.jack_due = None;
-        let Some(report) = self.codec.jack_detect()? else { return Ok(None) };
+        let Some(r) = self.codec.jack_detect()? else { return Ok(event) };
+        Ok(self.report(r, now_ms)?.or(event))
+    }
+
+    /// What the codec reported (Linux `snd_soc_jack_report`): buttons pressed (each
+    /// report is a press and its release; a held button reports again after the
+    /// codec's 200 ms check), and the plug.
+    fn report(&mut self, report: rt::JackReport, now_ms: u64) -> Result<Option<Event>, Fail> {
         if let Some(ms) = report.button_check_ms { self.button_due = Some(now_ms + ms as u64); }
-        // Buttons are not keys yet: only the plug matters here.
+        self.pressed |= report.state & BUTTONS;
         let state = report.state & rt::JACK_HEADSET;
         if state == self.jack { return Ok(None); }
         self.jack = state;
         if self.auto { self.follow()?; }
+        // The "Headset Mic" pin went with the plug: capture moves to the built-in mics
+        // (and back to the headset when one with a microphone comes).
+        self.mic_follow()?;
         Ok(self.playing().map(|playing| Event::Jack { state, playing }))
     }
 
-    // ── Built-in microphones (the RT721's DMIC path, AIF3) ──
+    /// The headset buttons pressed since last asked (`rt::JACK_BTN_*`); see [`key_usage`].
+    pub fn take_buttons(&mut self) -> u32 { core::mem::take(&mut self.pressed) }
+
+    // ── Capture: built-in microphones (AIF3) or the headset mic (AIF1) ──
 
     pub fn mic_on(&self) -> bool { self.mic.is_some() }
 
+    /// The capture device recording now.
+    pub fn mic_source(&self) -> Option<rt::Capture> {
+        self.mic.as_ref().map(|p| if p.path == rt::Path::HeadsetMic { rt::Capture::Headset } else { rt::Capture::Mic })
+    }
+
+    /// The jack reports a microphone (a headset, not headphones).
+    pub fn headset_mic(&self) -> bool { self.jack & rt::JACK_MICROPHONE != 0 }
+
+    /// The capture device to use now: the headset mic when asked for and plugged in.
+    fn capture(&self) -> rt::Capture {
+        if self.want_headset_mic && self.headset_mic() { rt::Capture::Headset } else { rt::Capture::Mic }
+    }
+
+    /// UCM moving capture to `dev`: the old device's DisableSequence, then the new one's
+    /// EnableSequence (each the device's capture switch).
+    fn ucm_switch(&mut self, dev: rt::Capture) -> Result<(), Fail> {
+        if self.ucm_capture == Some(dev) { return Ok(()); }
+        if let Some(old) = self.ucm_capture.take() { self.codec.ucm_capture(old, false)?; }
+        self.codec.ucm_capture(dev, true)?;
+        self.ucm_capture = Some(dev);
+        Ok(())
+    }
+
     pub fn mic_start(&mut self) -> Result<(), Fail> {
+        if let Some(z) = self.asleep.as_mut() { z.mic = true; return Ok(()); }
         if self.mic.is_some() { return Ok(()); }
-        let p = self.open_path(rt::Path::Mics)?;
+        let dev = self.capture();
+        self.ucm_switch(dev)?;
+        let p = self.open_path(dev.path())?;
         self.mic = Some(p);
         Ok(())
     }
 
     pub fn mic_stop(&mut self) -> Result<(), Fail> {
+        if let Some(z) = self.asleep.as_mut() { z.mic = false; return Ok(()); }
         match self.mic.take() { Some(p) => self.close_path(p), None => Ok(()) }
+    }
+
+    /// Bell's pick between the headset mic (`true`, used while one is plugged in) and
+    /// the built-in mics. A running capture moves at once. Returns whether it moved.
+    pub fn mic_select(&mut self, headset: bool) -> Result<bool, Fail> {
+        self.want_headset_mic = headset;
+        self.mic_follow()
+    }
+
+    /// Moves a running capture to the device [`Card::capture`] names.
+    fn mic_follow(&mut self) -> Result<bool, Fail> {
+        if self.asleep.is_some() { return Ok(false); }
+        let want = self.capture();
+        if self.mic_source().is_none_or(|now| now == want) { return Ok(false); }
+        self.mic_stop()?;
+        self.mic_start()?;
+        Ok(true)
     }
 
     /// Copies the next period the microphones filled into `out`; false while the DMA

@@ -226,3 +226,55 @@ fn samples_become_sixteen_bit() {
     let f = [0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x80];
     assert_eq!(pdm::to_s16(f), [0x1234, i16::MIN]);
 }
+
+#[test]
+fn a_sleep_with_soundwire_running_leaves_the_block_alone() {
+    // snd_acp70_suspend: a manager still enabled (clock stop) → only the DSP clock gate.
+    let mut acp = Model::new(0x70, 16);
+    acp.init().unwrap();
+    acp.mmio.regs.insert(r::SW1_EN, 1);
+    acp.mmio.regs.insert(sex_acp::sdw::PAD_KEEPER_EN, 0x10);
+    acp.mmio.regs.insert(sex_acp::sdw::PAD_PULLDOWN_CTRL, 0x7ffa);
+    acp.mmio.writes.clear();
+    let sleep = acp.suspend().unwrap();
+    assert_eq!(sleep, sex_acp::Sleep { pad_keeper: 0x10, pad_pulldown: 0x7ffa, soundwire_on: true });
+    assert_eq!(acp.mmio.writes, vec![(r::ZSC_DSP_CTRL, 1)]);
+    // snd_acp70_resume: gate off, PME back on, nothing else.
+    acp.mmio.writes.clear();
+    acp.resume(&sleep).unwrap();
+    assert_eq!(acp.mmio.writes, vec![(r::ZSC_DSP_CTRL, 0), (r::PME_EN, 1)]);
+    // ACP 6.3 does not touch PME on the way back.
+    let mut acp63 = Model::new(0x63, 3);
+    acp63.mmio.writes.clear();
+    acp63.resume(&sleep).unwrap();
+    assert_eq!(acp63.mmio.writes, vec![(r::ZSC_DSP_CTRL, 0)]);
+}
+
+#[test]
+fn a_sleep_with_soundwire_off_resets_the_block_and_restores_its_pads() {
+    let mut acp = Model::new(0x70, 16);
+    acp.init().unwrap();
+    acp.mmio.regs.insert(sex_acp::sdw::PAD_KEEPER_EN, 0x10);
+    acp.mmio.regs.insert(sex_acp::sdw::PAD_PULLDOWN_CTRL, 0x7ffa);
+    acp.mmio.writes.clear();
+    // Both managers off (power-off mode): acp70_deinit, interrupts off, reset, DSP gate on.
+    let sleep = acp.suspend().unwrap();
+    assert!(!sleep.soundwire_on);
+    assert_eq!(acp.mmio.writes, vec![
+        (r::EXTERNAL_INTR_STAT, u32::MAX), (r::EXTERNAL_INTR_CNTL, 0), (r::EXTERNAL_INTR_ENB, 0),
+        (r::SOFT_RESET, 1), (r::SOFT_RESET, 0), (r::ZSC_DSP_CTRL, 1),
+    ]);
+    // The block lost power: tiles off, pads forgotten. acp70_init runs, then the pads come back.
+    acp.mmio.regs.clear();
+    acp.mmio.regs.insert(r::PGFSM_STATUS, 0x1f);
+    acp.mmio.power_reads = 1;
+    acp.mmio.writes.clear();
+    acp.resume(&sleep).unwrap();
+    let w = &acp.mmio.writes;
+    assert_eq!(w[0], (r::PGFSM_CONTROL, 0x1f));
+    assert_eq!(&w[w.len() - 3..], &[(r::PME_EN, 1), (sex_acp::sdw::PAD_KEEPER_EN, 0x10), (sex_acp::sdw::PAD_PULLDOWN_CTRL, 0x7ffa)]);
+    // Pads that survived are left as they are.
+    acp.mmio.writes.clear();
+    acp.resume(&sleep).unwrap();
+    assert!(acp.mmio.wrote(sex_acp::sdw::PAD_KEEPER_EN).is_empty());
+}
