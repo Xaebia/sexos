@@ -260,6 +260,7 @@ const PKT: (u8, u8) = (9, 1);
 const GENERAL: (u8, u8) = (0, 1);
 const BCNFLTR: (u8, u8) = (9, 0x1e);
 const SEC: (u8, u8) = (0xa, 1);
+const RA: (u8, u8) = (1, 0);
 
 /// Runs the operation started on `jn` to its end; counts `RfkChannel` asks.
 fn drive(rig: &mut Rig, jn: &mut Join) -> (Outcome, u32, u64) {
@@ -331,7 +332,7 @@ fn connect_and_disconnect_in_linux_order() {
     jn.sta_assoc().unwrap();
     drive(&mut rig, &mut jn);
     let c = cmds(&rig.chip, n2);
-    assert_eq!(kinds(&c), [CCTL, JOIN, ADDR_CAM, PKT, PKT, PKT, GENERAL, BCNFLTR]);
+    assert_eq!(kinds(&c), [CCTL, JOIN, ADDR_CAM, RA, PKT, PKT, PKT, GENERAL, BCNFLTR]);
     // CMAC table: 5 GHz floor OFDM 6M, padding 16 µs on 20..160, HE.
     assert_eq!(c[0].2, join::assoc_cmac_tbl_payload(0, 0, 4, &[2; 5], true).to_vec());
     // Join info: connected, HE trigger, infrastructure, station, client.
@@ -346,8 +347,11 @@ fn connect_and_disconnect_in_linux_order() {
     assert_eq!(rig.chip.scan.templates.get(&0).unwrap()[..], join::pspoll_template(3, &AP, &MAC)[..]);
     assert_eq!(rig.chip.scan.templates.get(&1).unwrap()[..], join::nullfunc_template(&AP, &MAC, false).0[..24]);
     assert_eq!(rig.chip.scan.templates.get(&2).unwrap()[..], join::nullfunc_template(&AP, &MAC, true).0[..26]);
-    assert_eq!(c[6].2, [0, 0xff, 0, 1, 2, 0xff]);
-    assert_eq!(c[7].2, join::bcn_fltr_payload(true, 0, 0, 0, true));
+    // RA after the address CAM: an HE AP at 20 MHz (no RSSI yet), "update all".
+    assert_eq!(c[3].2, sex_wifi_rtw::ra::payload(&jn.ra, false).to_vec());
+    assert!(jn.ra.upd_all && jn.ra.mode_ctrl & 0x10 != 0 && !jn.ra.er_cap);
+    assert_eq!(c[7].2, [0, 0xff, 0, 1, 2, 0xff]);
+    assert_eq!(c[8].2, join::bcn_fltr_payload(true, 0, 0, 0, true));
     assert_eq!(jn.general, [0, 1, 2]);
     // DIG resumed (not restored: PD bound 0; spatial reuse off, the count
     // went up after it), then one station associated.
@@ -570,7 +574,43 @@ fn interface_must_be_the_first() {
     let n = rig.chip.fwcmds.len();
     jn.sta_assoc().unwrap();
     drive(&mut rig, &mut jn);
-    assert_eq!(kinds(&cmds(&rig.chip, n)), [CCTL, JOIN, ADDR_CAM, PKT, PKT, PKT, GENERAL]);
+    assert_eq!(kinds(&cmds(&rig.chip, n)), [CCTL, JOIN, ADDR_CAM, RA, PKT, PKT, PKT, GENERAL]);
     assert_eq!(jn.report.bcn_fltr_skipped, 1);
     assert_eq!(j::RTW89_SEC_CAM_LEN, 20);
+}
+
+#[test]
+fn rate_adaptation_update_and_report() {
+    use sex_wifi_rtw::ra;
+    let mut rig = rig();
+    let mut jn = joined(&mut rig);
+    // After association the AP may use ER-SU (HE BSS, no 4x-LTF rule).
+    assert!(jn.er_cap);
+    assert_eq!(jn.link_mode, 2);
+    // Frames from the AP for us at 60 dB above the floor (raw 120); others
+    // (not to us, other MAC id) do not count.
+    jn.rx_rssi(0, true, 120);
+    jn.rx_rssi(0, false, 10);
+    jn.rx_rssi(5, true, 10);
+    assert_eq!(jn.avg_rssi.read(), 120);
+    let n = rig.chip.fwcmds.len();
+    jn.ra_update(ra::RC_SUPP_RATES_CHANGED).unwrap();
+    drive(&mut rig, &mut jn);
+    let c = cmds(&rig.chip, n);
+    assert_eq!(kinds(&c), [RA]);
+    let w = words(&c[0].2);
+    // ER on, mask update, no "update all", no initial level; the RSSI's
+    // sixth level leaves MCS 4.. of the 6M..: low 16 bits 0x0f00 cut.
+    assert_eq!(w[0] & (1 << 17 | 1 << 31 | 1 << 20 | 3 << 18), 1 << 17 | 1 << 31);
+    assert_eq!(c[0].2, ra::payload(&jn.ra, false).to_vec());
+    assert_eq!(jn.ra.ra_mask & 0xffff, 0x0000);
+
+    // The firmware's report for the AP's MAC id; one for another id is ignored.
+    rig.chip.deliver_c2h(&ra::report_packet(3, 3, 0x1b, 3, 2));
+    jn.advance(&mut rig.chip, &mut rig.mem, &mut rig.link, &mut rig.buf, rig.now, |_| {}).unwrap();
+    assert!(jn.ra_report.is_none());
+    rig.chip.deliver_c2h(&ra::report_packet(0, 3, 0x1b, 3, 2));
+    jn.advance(&mut rig.chip, &mut rig.mem, &mut rig.link, &mut rig.buf, rig.now, |_| {}).unwrap();
+    let r = jn.ra_report.unwrap();
+    assert_eq!((r.rate, r.bit_rate), (ra::Rate::He { mcs: 11, nss: 2, he_gi: 0 }, 12009));
 }
