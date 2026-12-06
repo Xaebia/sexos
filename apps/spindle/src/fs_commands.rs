@@ -21,6 +21,11 @@ pub static mut PUSHFILE_STATUS: Option<u8> = None;
 pub static mut PULLFILE_STAT: Option<(u8, u64)> = None;
 /// How Files answered the last tether pull-file read step: (status, bytes_read).
 pub static mut PULLFILE_READ: Option<(u8, usize)> = None;
+/// The file the last pull-file opened (a Files handle): its chunks are read through it,
+/// so a rename or move during the pull cannot lose it. Closed when the next pull opens.
+static mut PULL_HANDLE: Option<u32> = None;
+/// The open's answer, held while the previous pull's handle is closed.
+static mut PULL_OPENED: Option<(u8, u64)> = None;
 /// The last package report's lines meant for Spindle (URLs), newline separated.
 pub static mut PACKAGE_MACHINE: ([u8; 4096], usize) = ([0; 4096], 0);
 pub static mut FS: Client = Client { sent_at: 0, cmd: None, seq: 0, kind: 0, path_len: 0, offset: 0, length: 0, sent: false, cwd: [0; CWD_MAX], cwd_len: 0, carry: [0; 160], carry_len: 0, shown: 0, data_len: 0, bare: [0; 16], bare_len: 0, fnv: 0 };
@@ -183,8 +188,13 @@ impl Client {
         let Some(n) = self.join(path, &mut full) else { return false };
         if n == 0 { return false; }
         region[..n].copy_from_slice(&full[..n]);
-        unsafe { PULLFILE_STAT = None; }
-        self.start(Cmd::PullStat, w::STAT, n, 0, 0);
+        // OPEN from the namespace: the handle, then the path (a terminal's names are the
+        // filesystem's). Answered with the file's stat, as STAT is.
+        if n + w::HANDLE_BYTES > w::PATH_BYTES { return false; }
+        region[w::HANDLE_BYTES..w::HANDLE_BYTES + n].copy_from_slice(&full[..n]);
+        region[..w::HANDLE_BYTES].copy_from_slice(&w::NAMESPACE.to_le_bytes());
+        unsafe { PULLFILE_STAT = None; PULL_OPENED = None; }
+        self.start(Cmd::PullStat, w::OPEN, n + w::HANDLE_BYTES, w::open::READ | w::open::FILE, 0);
         true
     }
     /// Reads one chunk of `path` at `offset` (up to `len` bytes) into `sexfiles`'s shared region.
@@ -197,7 +207,14 @@ impl Client {
         if n == 0 { return false; }
         region[..n].copy_from_slice(&full[..n]);
         unsafe { PULLFILE_READ = None; }
-        self.start(Cmd::PullRead, w::READ, n, offset, len);
+        match unsafe { PULL_HANDLE } {
+            // Through the file itself, wherever it is now.
+            Some(h) => {
+                region[..w::HANDLE_BYTES].copy_from_slice(&h.to_le_bytes());
+                self.start(Cmd::PullRead, w::READ | w::AT, w::HANDLE_BYTES, offset, len);
+            }
+            None => self.start(Cmd::PullRead, w::READ, n, offset, len),
+        }
         true
     }
     /// Borrows the `len` bytes placed in the shared region by the last completed `PullRead`.
@@ -619,18 +636,30 @@ impl Client {
             return true;
         }
         if cmd == Cmd::PullStat {
+            if self.kind == w::CLOSE {
+                // The previous pull's handle is gone (or was already): the open stands.
+                self.cmd = None;
+                unsafe { PULLFILE_STAT = PULL_OPENED.take().or(Some((w::IO, 0))); }
+                return true;
+            }
+            let opened = if status != w::OK {
+                (status, 0)
+            } else if u64::from_le_bytes(region[data_at..data_at + 8].try_into().unwrap()) == 1 {
+                (w::IS_DIR, 0)
+            } else {
+                (w::OK, u64::from_le_bytes(region[data_at + 8..data_at + 16].try_into().unwrap()))
+            };
+            // The new handle replaces the last pull's, which is closed now (one held at most).
+            let old = if status == w::OK { unsafe { PULL_HANDLE.replace(value) } } else { None };
+            if let Some(old) = old {
+                region[..w::HANDLE_BYTES].copy_from_slice(&old.to_le_bytes());
+                self.path_len = w::HANDLE_BYTES as u16;
+                unsafe { PULL_OPENED = Some(opened); }
+                self.next(w::CLOSE, 0, 0);
+                return true;
+            }
             self.cmd = None;
-            if status != w::OK {
-                unsafe { PULLFILE_STAT = Some((status, 0)); }
-                return true;
-            }
-            let is_dir = u64::from_le_bytes(region[data_at..data_at + 8].try_into().unwrap()) == 1;
-            if is_dir {
-                unsafe { PULLFILE_STAT = Some((w::IS_DIR, 0)); }
-                return true;
-            }
-            let size = u64::from_le_bytes(region[data_at + 8..data_at + 16].try_into().unwrap());
-            unsafe { PULLFILE_STAT = Some((w::OK, size)); }
+            unsafe { PULLFILE_STAT = Some(opened); }
             return true;
         }
         if cmd == Cmd::PullRead {
