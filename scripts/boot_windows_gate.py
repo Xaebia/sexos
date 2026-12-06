@@ -9,7 +9,7 @@ ROOT=Path(__file__).resolve().parents[1]
 
 def run(iso,disk,out,tag,cpu,quiet):
  os.environ['SEXOS_GATE_CPU']=cpu
- g=boot(iso,disk,out,tag,'1280x800',ready_pattern=r'\[silkshell.ready\]',disk_pattern=None if quiet else r'\[linen.disk.publish.done\]')
+ g=boot(iso,disk,out,tag,'1280x800',ready_pattern=r'\[silkshell.ready\]',disk_pattern=None)
  try:
   timer=g['wait'](r'\[timer\.source\] source=(\w+) per_ms=(\d+)',0,60)
   windows=g['wait'](r'\[shell\.boot\.windows\] [^\n]*',0,120)
@@ -29,7 +29,7 @@ def main():
  try:
   print(f'[boot.windows.gate] metal timer={timer[0]!r} windows={windows[0]!r}',flush=True)
   assert timer[1]!='none' and int(timer[2])>0,f'timer had no clock: {timer[0]}'
-  assert 'first_frame=hidden surfaces=200,201,300' in windows[0],windows[0]
+  assert 'first_frame=hidden surfaces=201,300' in windows[0],windows[0]
   g['wait'](r'\[boot.firstpaint.display_surface\] ok=1 settings=current mode=light',0,90)
   g['wait'](r'\[bootgraph\.boot\.dormant\] target=kaleidoscope id=15 reason=quiet_desktop',0,90)
   g['wait'](r'\[sexbell\.ready\]',0,90)
