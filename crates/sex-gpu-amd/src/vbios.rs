@@ -5,10 +5,10 @@
 //! the one for the leased Radeon into Display. Inside it the AtomBIOS data
 //! tables say what the board wires to each PHY: the display object table
 //! lists every connector (eDP, HDMI, DisplayPort, USB-C) with its encoder
-//! (UNIPHY A..F = DIG transmitter), and records that name its hot-plug pin
+//! (UNIPHY A..G = DIG transmitter), and records that name its hot-plug pin
 //! and DDC/AUX line through the GPIO pin table.
 //!
-//! Layouts from AMD's MIT-licensed `atomfirmware.h` and `displayobject.h`.
+//! Layouts from AMD's MIT-licensed `atomfirmware.h`; object ids from `ObjectID.h`.
 //! Every read is bounds-checked; a damaged image yields an error, never a panic.
 
 /// "VFCT": the ACPI table carrying VBIOS images.
@@ -155,25 +155,44 @@ impl<'a> Rom<'a> {
     }
 }
 
-/// Connector kinds the display object table names (`displayobject.h`).
+/// Connector kinds the display object table names. The object ids are amdgpu's
+/// `ObjectID.h` (`CONNECTOR_OBJECT_ID_*`), which `bios_parser_common.c`
+/// (`connector_id_from_bios_object_id`) decodes atomfirmware tables with; an
+/// object id is type (bits 14:12), enum (bits 10:8) and id (bits 7:0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Connector { Edp, Hdmi, DisplayPort, Dvi, Lvds, Other(u8) }
+pub enum Connector { Edp, Hdmi, DisplayPort, UsbC, Dvi, Lvds, Other(u8) }
 impl Connector {
     pub fn from_object(object: u16) -> Connector {
-        if object >> 12 != 3 { return Connector::Other(0); }
-        match object as u8 { 6 => Connector::Edp, 3 => Connector::Hdmi, 5 => Connector::DisplayPort,
-            1 | 2 => Connector::Dvi, 4 => Connector::Lvds, o => Connector::Other(o) }
+        if (object & 0x7000) >> 12 != 3 { return Connector::Other(0); }
+        match object as u8 { 0x14 => Connector::Edp, 0x0C => Connector::Hdmi, 0x13 => Connector::DisplayPort,
+            0x17 => Connector::UsbC, 0x01..=0x04 => Connector::Dvi, 0x0E => Connector::Lvds, o => Connector::Other(o) }
     }
     pub fn name(&self) -> &'static str {
-        match self { Connector::Edp => "eDP", Connector::Hdmi => "HDMI", Connector::DisplayPort => "DP",
+        match self { Connector::Edp => "eDP", Connector::Hdmi => "HDMI", Connector::DisplayPort => "DP", Connector::UsbC => "USB-C",
             Connector::Dvi => "DVI", Connector::Lvds => "LVDS", Connector::Other(_) => "other" }
+    }
+    /// DC's `enum connector_id` (grph_object_id.h), which DC passes to the
+    /// transmitter command table as `connobj_id`.
+    pub fn dc_id(object: u16) -> u8 {
+        match Connector::from_object(object) { Connector::Edp => 20, Connector::Hdmi => 12, Connector::DisplayPort => 19,
+            Connector::UsbC => 24, Connector::Lvds => 14, Connector::Dvi => object as u8, Connector::Other(_) => 0 }
     }
 }
 
-/// The DIG transmitter (PHY A = 0 .. F = 5) an internal UNIPHY encoder object names.
+/// The DIG transmitter (PHY A = 0 .. G = 6) an internal UNIPHY encoder object names:
+/// `ENCODER_OBJECT_ID_INTERNAL_UNIPHY` (0x1E) enum 1/2 = A/B, `UNIPHY1` (0x20) = C/D,
+/// `UNIPHY2` (0x21) = E/F, `UNIPHY3` (0x25) enum 1 = G (link_factory.c
+/// `translate_encoder_to_transmitter`).
 pub fn transmitter(encoder: u16) -> Option<u8> {
-    let (kind, id, e) = (encoder >> 12, encoder as u8, ((encoder >> 8) & 0xF) as u8);
-    (kind == 2 && (1..=3).contains(&id) && (1..=2).contains(&e)).then(|| (id - 1) * 2 + (e - 1))
+    if (encoder & 0x7000) >> 12 != 2 { return None; }
+    let e = ((encoder & 0x0700) >> 8) as u8;
+    match (encoder as u8, e) {
+        (0x1E, 1) => Some(0), (0x1E, 2) => Some(1),
+        (0x20, 1) => Some(2), (0x20, 2) => Some(3),
+        (0x21, 1) => Some(4), (0x21, 2) => Some(5),
+        (0x25, 1) => Some(6),
+        _ => None,
+    }
 }
 
 /// DC_GPIO_HPD_A and DC_GPIO_DDCn_A (segment 2 dword offsets, DCN 2.0 to 3.5.1).

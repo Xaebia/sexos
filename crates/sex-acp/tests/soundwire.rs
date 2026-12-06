@@ -18,6 +18,13 @@ struct Bus {
     resp: u64,
     pending: bool,
     deaf: bool,
+    /// ACP register writes, in order.
+    writes: Vec<(u32, u32)>,
+    /// Peripherals keep SCP_STAT's clock-stop not-finished bit set.
+    not_ready: bool,
+    /// A bus reset un-numbers the parts (off for tests that place parts pre-numbered).
+    reset_unnumbers: bool,
+    slept_us: u64,
 }
 
 fn stream_en_status(rel: u32) -> bool { sex_acp::stream::MANAGER_PORTS.iter().any(|p| p.en + 4 == rel) }
@@ -45,7 +52,17 @@ impl Bus {
             // Broadcast: every attached part takes the write.
             let mut any = false;
             for p in self.parts.iter_mut().filter(|p| p.number != 0) { p.regs.insert(addr, data); any = true; }
+            // ClockStopNow: the manager sees the clock stop.
+            if any && addr == sdw::SCP_CTRL && data & sdw::SCP_CTRL_CLK_STP_NOW != 0 {
+                self.regs.insert(self.base + sdw::CLK_RESUME_CTRL, sdw::CLK_STOP_DONE);
+            }
             return any as u64;
+        }
+        if dev == 15 && cmd == 2 {
+            // Broadcast read: the parts' answers ORed; SCP_STAT holds only the not-finished bit.
+            if !self.parts.iter().any(|p| p.number != 0) { return 0; }
+            let v = if addr == sdw::SCP_STAT { self.not_ready as u64 } else { 0 };
+            return 1 | v << 7;
         }
         // Device 0 is the first unnumbered part only (the others wait their turn).
         let Some(p) = self.parts.iter_mut().find(|p| p.number == dev) else { return 0 };
@@ -86,7 +103,15 @@ impl Mmio for Bus {
     }
     fn write(&mut self, o: u32, v: u32) {
         let rel = o.wrapping_sub(self.base);
+        if rel != sdw::IMM_CMD_LOWER_QWORD && rel != sdw::IMM_CMD_UPPER_WORD && rel != sdw::IMM_CMD_STS { self.writes.push((o, v)); }
         match rel {
+            // A bus reset: every part drops its number and attaches as device 0 again.
+            sdw::BUS_RESET_CTRL if v == sdw::BUS_RESET_REQ => {
+                if self.reset_unnumbers { for p in self.parts.iter_mut() { p.number = 0; } }
+                self.regs.insert(o, v);
+            }
+            // A clock restart request is granted at once.
+            sdw::CLK_RESUME_CTRL if v & sdw::CLK_RESUME_REQ != 0 => { self.regs.insert(o, sdw::CLK_RESUME_DONE); }
             sdw::IMM_CMD_STS if v & sdw::IMM_RES_VALID != 0 => self.pending = false,
             sdw::IMM_CMD_LOWER_QWORD => {
                 let upper = self.get(self.base + sdw::IMM_CMD_UPPER_WORD);
@@ -96,7 +121,7 @@ impl Mmio for Bus {
             _ => { self.regs.insert(o, v); }
         }
     }
-    fn delay_us(&mut self, _: u32) {}
+    fn delay_us(&mut self, us: u32) { self.slept_us += us as u64; }
 }
 
 #[test]
@@ -365,4 +390,114 @@ fn fifo_layout_is_linux_and_its_overlaps_are_known() {
     assert_eq!((fifo_addr(0, 0), fifo_addr(0, 5), fifo_addr(1, 0)), (0x100, 0x600, 0x600));
     assert!(fifos_overlap((0, 5), (1, 0)) && !fifos_overlap((0, 4), (1, 1)));
     assert!(!fifos_overlap((1, 0), (1, 3)) && !fifos_overlap((0, 0), (1, 0)));
+}
+
+/// The A14's RT721 as the clock-stop sequence sees it: not on the simplified state
+/// machine, clock stop mode 0 (its DisCo values are guesses until the A14 boots),
+/// wake capable (its driver says so).
+const RT721_PEER: sdw::ClockStopPeer = sdw::ClockStopPeer { device: 1, mode1: false, simple: false, wake: true };
+
+fn a14_bus() -> (Bus, Manager) {
+    let mut bus = Bus::new(1);
+    bus.reset_unnumbers = true;
+    bus.parts.push(Part { id: rt721_id(), number: 0, regs: HashMap::new(), page1: 0, page2: 0 });
+    let mut m = Manager::new(Generation::Acp70, 1).unwrap();
+    m.start(&mut bus, &Link::amd_default(1)).unwrap();
+    let mut found = [Peripheral { number: 0, id: DeviceId::from_bytes([0; 6]) }; 2];
+    assert_eq!(m.enumerate(&mut bus, &mut found).unwrap(), 1);
+    bus.writes.clear();
+    bus.commands.clear();
+    (bus, m)
+}
+
+/// The bus commands sent, as (device, write, address, data).
+fn sent(bus: &Bus) -> Vec<(u8, bool, u16, u8)> {
+    bus.commands.iter().filter(|c| c.0 >> 12 & 7 != 0)
+        .map(|&(u, l)| ((u >> 8 & 0xf) as u8, u >> 12 & 7 == 3, ((u & 0xff) << 8 | l >> 24) as u16, (l >> 7 & 0xff) as u8)).collect()
+}
+
+#[test]
+fn power_modes_come_from_the_firmware_mask() {
+    assert_eq!(sdw::PowerMode::from_mask(0), sdw::PowerMode::Keep);
+    assert_eq!(sdw::PowerMode::from_mask(1), sdw::PowerMode::ClockStop);
+    assert_eq!(sdw::PowerMode::from_mask(2), sdw::PowerMode::PowerOff);
+    assert_eq!(sdw::PowerMode::from_mask(3), sdw::PowerMode::ClockStop, "clock stop is tested first");
+    assert_eq!(RT721_PEER.prepare_value(), 0x09);
+    assert_eq!(sdw::wake_en_reg(1), 0x1460);
+    assert_eq!(sdw::host_wake_mask(1), 1 << 23);
+}
+
+#[test]
+fn clock_stop_sleep_prepares_stops_and_comes_back() {
+    let (mut bus, mut m) = a14_bus();
+    let b = sdw::manager_base(1);
+    bus.regs.insert(sdw::DEVICE_STATE, 0);
+    m.suspend(&mut bus, sdw::PowerMode::ClockStop, false, &[RT721_PEER]).unwrap();
+    // Wake interrupt masked; SCP_SYSTEMCTRL = prepare | wake up; a broadcast read of
+    // SCP_STAT; ClockStopNow broadcast; the manager reports the stop; D3 (bits 3:2).
+    assert_eq!(sent(&bus), vec![(1, true, 0x45, 0x09), (15, false, 0x44, 0), (15, true, 0x44, 0x02)]);
+    assert_eq!(bus.writes, vec![
+        (b + sdw::STATE_CHANGE_STATUS_MASK_8TO11, sdw::IRQ_MASK_8TO11 & !sdw::WAKE_INTR_MASK),
+        (sdw::DEVICE_STATE, 3 << 2),
+    ]);
+    assert!(m.clock_stopped);
+    assert_eq!(bus.get(b + sdw::EN), 1, "the manager stays on");
+    // Resume: restart request, cleared once done, prepare bit dropped, ready wait, D0.
+    bus.writes.clear();
+    bus.commands.clear();
+    bus.parts[0].regs.insert(0x45, 0x09);
+    assert!(!m.resume(&mut bus, sdw::PowerMode::ClockStop, false, &Link::amd_default(1), &[RT721_PEER]).unwrap());
+    assert_eq!(bus.writes, vec![(b + sdw::CLK_RESUME_CTRL, 3), (b + sdw::CLK_RESUME_CTRL, 0), (sdw::DEVICE_STATE, 0)]);
+    assert_eq!(sent(&bus), vec![(1, false, 0x45, 0), (1, true, 0x45, 0x08), (15, false, 0x44, 0)]);
+    assert!(!m.clock_stopped);
+}
+
+#[test]
+fn power_off_sleep_turns_the_manager_off_and_starts_it_over() {
+    let (mut bus, mut m) = a14_bus();
+    let b = sdw::manager_base(1);
+    // Firmware enabled wake on this link: host wake goes off before the stop, the
+    // link's wake enable on after it.
+    bus.regs.insert(regs::EXTERNAL_INTR_CNTL1, 4 | sdw::host_wake_mask(1));
+    m.suspend(&mut bus, sdw::PowerMode::PowerOff, true, &[RT721_PEER]).unwrap();
+    let w = &bus.writes;
+    assert_eq!(&w[..4], &[
+        (b + sdw::STATE_CHANGE_STATUS_MASK_8TO11, sdw::IRQ_MASK_8TO11 & !sdw::WAKE_INTR_MASK),
+        (regs::EXTERNAL_INTR_CNTL1, 4),
+        (sdw::wake_en_reg(1), 1),
+        // amd_deinit_sdw_manager: the manager's interrupt line and masks off, disabled.
+        (regs::EXTERNAL_INTR_CNTL1, 0),
+    ]);
+    assert_eq!(&w[4..], &[
+        (b + sdw::STATE_CHANGE_STATUS_MASK_0TO7, 0), (b + sdw::STATE_CHANGE_STATUS_MASK_8TO11, 0),
+        (b + sdw::ERROR_INTR_MASK, 0), (b + sdw::EN, 0), (sdw::DEVICE_STATE, 3 << 2),
+    ]);
+    // Resume: wake off, the stopped clock restarted, then the manager started over.
+    bus.writes.clear();
+    assert!(m.resume(&mut bus, sdw::PowerMode::PowerOff, true, &Link::amd_default(1), &[RT721_PEER]).unwrap());
+    let w = &bus.writes;
+    assert_eq!(&w[..4], &[(sdw::wake_en_reg(1), 0), (regs::EXTERNAL_INTR_CNTL1, 0), (b + sdw::CLK_RESUME_CTRL, 3), (b + sdw::CLK_RESUME_CTRL, 0)]);
+    assert_eq!(&w[4..9], &[(b + sdw::CLK_FREQUENCY_CTRL, 1), (b + sdw::EN, 1), (b + sdw::BUS_RESET_CTRL, sdw::BUS_RESET_REQ), (b + sdw::BUS_RESET_CTRL, 0), (b + sdw::EN, 0)]);
+    assert_eq!(&w[w.len() - 3..], &[(b + sdw::EN, 1), (b + sdw::FRAMESIZE, 0x0c), (sdw::DEVICE_STATE, 0)]);
+    // The RT721 attached again as device 0 and takes number 1 again.
+    let mut found = [Peripheral { number: 0, id: DeviceId::from_bytes([0; 6]) }; 2];
+    assert_eq!(m.enumerate(&mut bus, &mut found).unwrap(), 1);
+    assert_eq!(found[0].number, 1);
+}
+
+#[test]
+fn a_peripheral_that_never_gets_ready_keeps_the_clock_running() {
+    let (mut bus, mut m) = a14_bus();
+    bus.not_ready = true;
+    assert!(!m.clock_stop(&mut bus, &[RT721_PEER], false));
+    assert!(!m.clock_stopped);
+    // 200 asks, 1 ms apart, and no ClockStopNow.
+    assert_eq!(sent(&bus).iter().filter(|c| c.0 == 15 && !c.1).count(), 200);
+    assert!(!sent(&bus).iter().any(|c| c.0 == 15 && c.1));
+    assert_eq!(bus.slept_us, 200 * 1000);
+    // A part on the simplified state machine is neither prepared nor waited for.
+    bus.commands.clear();
+    let simple = sdw::ClockStopPeer { simple: true, ..RT721_PEER };
+    assert!(m.clock_stop(&mut bus, &[simple], false));
+    assert_eq!(sent(&bus), vec![(15, true, 0x44, 0x02)]);
 }

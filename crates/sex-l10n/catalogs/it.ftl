@@ -1,5 +1,7 @@
 # SexOS system catalogue: Italian.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Lingua
@@ -29,7 +31,7 @@ language-input-vietnamese = Inserimento vietnamita (Telex)
 language-rtl = Layout da destra a sinistra
 language-spelling = Dizionari ortografici
 
-setup-welcome = Benvenuto in { -brand }
+setup-welcome = Ti diamo il benvenuto in { -brand }
 setup-pick-language = Scegli la tua lingua per iniziare.
 setup-needs-language = Scegli una lingua per continuare.
 setup-step-language = Lingua
@@ -137,3 +139,53 @@ setup-continue-no-password = Continua senza password
 setup-banner-title = Completa la configurazione di { -brand }
 setup-banner-sub = Mancano ancora fuso orario, account e blocco schermo.
 setup-banner-button = Continua configurazione
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = Aspetto
+ui-desktop-widgets = Scrivania e widget
+ui-displays = Schermi
+ui-sound = Suono
+ui-trackpad-mouse = Trackpad e mouse
+ui-keyboard = Tastiera
+ui-language-region = Lingua e area geografica
+ui-accessibility = Accessibilità
+ui-lock-screen-power = Blocco schermo ed energia
+ui-users-accounts = Utenti e account
+ui-date-time = Data e ora
+ui-privacy-security = Privacy e sicurezza
+ui-apps-notifications = App e notifiche
+ui-storage = Spazio
+ui-software-update = Aggiornamento software
+ui-about = Info
+ui-trackpad = Trackpad
+ui-scroll-spaces = Scorrimento e spazi
+ui-mouse = Mouse
+ui-output = Uscita
+ui-display = Schermo
+ui-night-light = Luce notturna
+ui-wallpaper-widgets = Sfondo e widget
+ui-hot-corners = Angoli attivi
+ui-text-input = Inserimento testo
+ui-shortcuts = Abbreviazioni
+ui-the-grafted-system-starts-with = Il sistema innestato parte con
+ui-lock-screen = Blocco schermo
+ui-energy = Energia
+ui-vision = Vista
+ui-default-apps = App predefinite
+ui-open-at-login = Apri al login
+ui-hide-notifications-from = Nascondi notifiche da
+ui-language = Lingua
+ui-menus-messages-and-apps = Menu, messaggi e app
+ui-formats = Formati
+ui-how-dates-times-and-numbers-are-written = Come si scrivono date, orari e numeri
+ui-keyboard-layout = Layout tastiera
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+Spazio cambia layout
+ui-time-zone = Fuso orario
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = Le modifiche valgono subito, senza riavvio. Le traduzioni segnate come bozza sono in revisione da madrelingua.
+ui-samples = Esempi
+ui-date = Data
+ui-time = Ora
+ui-number = Numero
+ui-week-starts-on = La settimana inizia di

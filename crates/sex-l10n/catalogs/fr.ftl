@@ -1,5 +1,7 @@
 # SexOS system catalogue: French.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Langue
@@ -97,7 +99,7 @@ setup-keyboard-sub = Choisissez la disposition qui correspond aux touches de vot
 setup-layout-us = Anglais américain (QWERTY)
 setup-zone-title = Choisissez votre fuseau horaire
 setup-zone-sub = Tapez une ville ou une région pour filtrer la liste, puis choisissez la vôtre.
-setup-zone-search = Rechercher : ville ou région
+setup-zone-search = Rechercher : ville ou région
 setup-zone-none = Aucun résultat. Effacez quelques lettres pour voir plus de fuseaux.
 setup-account-title = Créez votre compte
 setup-account-sub = Votre nom vous accueille sur l’écran de verrouillage. Un mot de passe le verrouille et protège vos fichiers.
@@ -111,12 +113,12 @@ setup-password-confirm-needed = Retapez le même mot de passe dans Confirmer.
 setup-password-confirm-now = Retapez-le maintenant dans Confirmer.
 setup-password-none = Laissez les deux vides pour utiliser { -brand } sans mot de passe.
 setup-password-match = Les mots de passe correspondent.
-setup-phone-title = Se connecter avec son téléphone
+setup-phone-title = Se connecter avec votre téléphone
 setup-phone-ready = Scannez le code avec { -leeloo } sur votre téléphone.
-setup-phone-soon = La connexion avec { -leeloo } arrive bientôt : scannez un code avec votre téléphone.
+setup-phone-soon = La connexion avec { -leeloo } arrive bientôt : scannez un code avec votre téléphone.
 setup-phone-later = Ajoutez-la plus tard dans Utilisateurs et comptes.
 setup-phone-scan = Scannez un code avec l’appareil photo du téléphone pour ajouter sa clé d’accès.
-setup-phone-optional = Facultatif : vous pourrez l’ajouter plus tard dans Utilisateurs et comptes.
+setup-phone-optional = Facultatif : vous pourrez l’ajouter plus tard dans Utilisateurs et comptes.
 setup-phone-added = Votre téléphone est ajouté. Choisissez Se connecter avec le téléphone sur l’écran de verrouillage.
 setup-phone-another = Ajoutez-en un autre plus tard dans Utilisateurs et comptes.
 setup-phone-add = Ajouter un téléphone…
@@ -137,3 +139,53 @@ setup-continue-no-password = Continuer sans mot de passe
 setup-banner-title = Terminez la configuration de { -brand }
 setup-banner-sub = Le fuseau horaire, le compte et le verrouillage de l’écran attendent encore.
 setup-banner-button = Reprendre la configuration
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = Apparence
+ui-desktop-widgets = Bureau et widgets
+ui-displays = Écrans
+ui-sound = Son
+ui-trackpad-mouse = Trackpad et souris
+ui-keyboard = Clavier
+ui-language-region = Langue et région
+ui-accessibility = Accessibilité
+ui-lock-screen-power = Écran verrouillé et énergie
+ui-users-accounts = Utilisateurs et comptes
+ui-date-time = Date et heure
+ui-privacy-security = Confidentialité et sécurité
+ui-apps-notifications = Apps et notifications
+ui-storage = Stockage
+ui-software-update = Mise à jour logicielle
+ui-about = À propos
+ui-trackpad = Trackpad
+ui-scroll-spaces = Défilement et espaces
+ui-mouse = Souris
+ui-output = Sortie
+ui-display = Écran
+ui-night-light = Éclairage nocturne
+ui-wallpaper-widgets = Fond d’écran et widgets
+ui-hot-corners = Coins actifs
+ui-text-input = Saisie de texte
+ui-shortcuts = Raccourcis
+ui-the-grafted-system-starts-with = Le système greffé démarre avec
+ui-lock-screen = Écran verrouillé
+ui-energy = Énergie
+ui-vision = Vue
+ui-default-apps = Apps par défaut
+ui-open-at-login = Ouvrir à la connexion
+ui-hide-notifications-from = Masquer les notifications de
+ui-language = Langue
+ui-menus-messages-and-apps = Menus, messages et apps
+ui-formats = Formats
+ui-how-dates-times-and-numbers-are-written = Façon d’écrire les dates, les heures et les nombres
+ui-keyboard-layout = Disposition du clavier
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+Espace change de disposition
+ui-time-zone = Fuseau horaire
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = Les changements s’appliquent tout de suite, sans redémarrer. Les traductions marquées comme brouillons sont en cours de relecture par des locuteurs natifs.
+ui-samples = Exemples
+ui-date = Date
+ui-time = Heure
+ui-number = Nombre
+ui-week-starts-on = La semaine commence le
