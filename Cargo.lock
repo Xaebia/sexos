@@ -9108,7 +9108,10 @@ dependencies = [
 [[package]]
 name = "soma-core"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/soma?rev=fde27f713de97e311ab94b9cf8c04e34169660e0#fde27f713de97e311ab94b9cf8c04e34169660e0"
+source = "git+https://github.com/xirtus/soma?rev=424123fb99d00522e7622ebb0e67b061457b0521#424123fb99d00522e7622ebb0e67b061457b0521"
+dependencies = [
+ "ed25519-dalek",
+]
 
 [[package]]
 name = "spellbook"
