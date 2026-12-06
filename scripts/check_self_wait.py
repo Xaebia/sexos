@@ -260,9 +260,11 @@ ACPI_AUX_COHORTS=(
  # PCIe hot-plug looks run from the service loop, FW_HOTPLUG added to power.rs (64-tick wait unchanged), 2026-12-05
  ('fe8b04b29a140c484d591a797ea83c732b327a8d982b238fc9777042a2c8dd59','6b42bc196926dd3d97bd2319d3673b0aebf899b145877b38b349289a28fd28fd'),
  # RTX 3070 hybrid graphics broker (sex_laptop::dgpu_policy driven each pass), _ON whatever _STA says, power::CTL_DGPU_USE (64-tick wait unchanged), 2026-12-05
- ('8f846ae8af830a680f6134d961be167240561a1343a1bddc3eda6d136ac49cb9','250978502d1d4e27c22caa60a2f2dce9c7e173208dfff18f137ef0691c4d005d'),
+ ('8f846ae8af830a680f6134d961be167240561a1343a1bddc3eda6d136ac49cb9','a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),
  # hybrid graphics broker (#1095) and hot-plug looks together (64-tick wait unchanged), 2026-12-05
- ('bcc77f2bfae18a86fe82939b226457a18ac78d42056b1ff8e83108034e8336d0','c015bdcf4c2c007a3f232c30d344f1d750cb94299dcb8c05b0cabcbe43f07d24'))
+ ('bcc77f2bfae18a86fe82939b226457a18ac78d42056b1ff8e83108034e8336d0','c015bdcf4c2c007a3f232c30d344f1d750cb94299dcb8c05b0cabcbe43f07d24'),
+ # power.rs: firmware-window PCI gate also keeps bridge prefetchable upper halves and ROM, top-level port rule (security round 2; wait loop unchanged), 2026-12-05
+ ('bcc77f2bfae18a86fe82939b226457a18ac78d42056b1ff8e83108034e8336d0','d2aa4655ffa8ed42085f5b42b927b7dd2e7b4d1d711bc88fb63659efa57f06e4'))
 
 def _acpi_wait_profile(text,root,source,seals):
     result=dict(ok=False,task=50,ticks=64,source_sha256={},scope='optional sampled ACPI wait-role admission; no inferred park or user-return proof')
@@ -411,13 +413,13 @@ def _task_ordinals_ok(records):
 PASSIVE_OBSERVER_SOURCES = {'servers/silk-shell/src/wait_observer.rs': '99900d657e10aa0aca89e34bdd2b632207aebe2e1655eeb5bc0a16a03b73c5fc',
  'servers/silk-shell/src/main.rs': 'wait-v2:0e6f27a786a0f5b098573068bfc77345fb22f6dadace57ace1c93ef7f53642c9',  # idle wait wakes every 100 ms only while boot still owes Spindle (quiet boot #1075; no observer change), 2026-12-05
  'crates/sex-pdx/src/system_stats.rs': '80a340a08a8ca1a73ec9e8ca0a719b0614e7b555870424f3cf3656c5f014f7e6',
- 'crates/sex-pdx/src/crash_log.rs': '4d69a414fb8d0132b788372a724b3e29b029b6f99ebd9eff2219f803775b2e6e',  # OP_HOTSWAP_PART + hotswap_part (no observer change), 2026-11-27
+ 'crates/sex-pdx/src/crash_log.rs': '817d25f30b2fd9be85644a4da0dcef1618a4d916c59a0e228b82bc492089302c',  # LOG_TAIL_BYTES 64 KiB -> 1 MiB (no observer change), 2026-12-05  # OP_HOTSWAP_PART + hotswap_part (no observer change), 2026-11-27
  'crates/sex-pdx/src/web.rs': '8306dfdb3d2413bd996ebfa0601ffdb35b8036da5907191794b605924e1ce4cf',  # SEND_SECRET kind 23 for the Leeloo keychain (no observer change; PR 1087), 2026-12-04  # web protocol words for H2/H3 (no observer change), 2026-11-25
  # core_view: Relaxed reads only (reviewed by the microkernel thread, 2026-11-20); #396 Denim counter merged (x17 PR sweep, 2026-11-21).
  'kernel/src/cpu_account.rs': 'bb3ecda737e713e83d364896a51d106bdee7324471278c5eb7632e5b6aecd8e2',
  'kernel/src/core_local.rs': '9f13b0943fc45d50ee0425d070124ea4f5b51d127ea3ba9b372f8831d0c15a31',  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
- 'kernel/src/app_resources.rs': 'a8fdc7c153a9acdc64de30d5f3e4f3e2f21f662b121a89beceae057dd6b045ad',  # exit watch and lent pages (no observer change), 2026-12-04  # retire returns lazy pixel pages (no observer change), 2026-12-03  # a holder given up on is not waited for (no observer change), 2026-11-30  # program memory grants logged per 64 MiB (no observer change; Zebra #963), 2026-11-30  # exit notice and release-wait log lines say what a row waits for (no observer change), 2026-11-30  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
- 'kernel/src/service_restart.rs': '34f8b441c146f0681223a1d10d2eff766ee9509cbfcbc87d7cddb0f7caf1d7b9',  # a dead holder's hand-over leases park (lease_handover::holder_died; no observer change), 2026-12-05  # MAX_PAGES 2048 -> 4096, a whole 16 MiB slot (no observer change), 2026-12-05  # starts_again and gone accessors (no observer change), 2026-11-30  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
+ 'kernel/src/app_resources.rs': '92ca590c8bf1ad54acb14f709dd5c5d769f6dba1d9659d011a01917c244e2acf',  # exit watch and lent pages (no observer change), 2026-12-04  # retire returns lazy pixel pages (no observer change), 2026-12-03  # a holder given up on is not waited for (no observer change), 2026-11-30  # program memory grants logged per 64 MiB (no observer change; Zebra #963), 2026-11-30  # exit notice and release-wait log lines say what a row waits for (no observer change), 2026-11-30  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
+ 'kernel/src/service_restart.rs': 'cb4ebb5c3e5b78731be650d85d8b04d5a87025459126eaa85457c589a7ddcd65',  # a dead holder's hand-over leases park (lease_handover::holder_died; no observer change), 2026-12-05  # MAX_PAGES 2048 -> 4096, a whole 16 MiB slot (no observer change), 2026-12-05  # starts_again and gone accessors (no observer change), 2026-11-30  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
  'kernel/src/crash_log.rs': 'b3993601fc9b62fcd055f08843a88614bd349b021eea21852a34058033a006f5',  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
  'crates/sex-pdx/src/app_catalog.rs': 'f513161fbd83ce19525cfe3d8bc94992ee96a6b48f7f8dafefe999c8fae60b92'}  # program rows 9-16 (no observer change), 2026-11-28
 
