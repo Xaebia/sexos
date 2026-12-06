@@ -366,6 +366,19 @@ index ff10e3b..2c94c9f 100644
  static inline char *secure_getenv(const char *name)
  {
     return getenv(name);
+diff --git a/src/util/u_thread.c b/src/util/u_thread.c
+index 255c5f6..706c081 100644
+--- a/src/util/u_thread.c
++++ b/src/util/u_thread.c
+@@ -105,7 +105,7 @@ util_set_thread_affinity(thrd_t thread,
+                          uint32_t *old_mask,
+                          unsigned num_mask_bits)
+ {
+-#if defined(HAVE_PTHREAD_SETAFFINITY)
++#if defined(HAVE_PTHREAD_SETAFFINITY) && !defined(__sexos__) /* SexOS has no thread affinity yet */
+    cpu_set_t cpuset;
+ 
+    if (old_mask) {
 diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
 index ac22917..bc84d3d 100644
 --- a/src/vulkan/runtime/vk_image.c
