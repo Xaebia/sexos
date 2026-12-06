@@ -19,3 +19,11 @@ ahead of it) runs every gate; shallower entries wait on one runner (git ls-remot
 quota) and cancel themselves when their branch goes (merged with the deeper group, or
 rebuilt), or run every gate if they become the deepest (a deeper entry failed). With
 HEADGREEN, one full run merges the whole queue. The stale-branch check is part of it.
+
+## Shallow entries pass with the deeper one (19:30 UTC)
+First live try: #1176's group (holding #1198..#1176) passed at 18:54, but nothing merged.
+GitHub merges queue entries in order and still waits for each entry's own `build`, so
+#1198's waiting run sat until its 145-minute timeout (19:16), failed, and #1198 left the
+queue. Now a waiting entry also reads the `build` check of each deeper branch that holds
+it (permissions checks: read); once one passed it sets MQ_MIRROR=1, its scope becomes
+`mirror` (every gate skipped, `build` passes) and the queue merges the group a minute later.

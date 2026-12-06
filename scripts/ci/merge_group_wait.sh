@@ -6,12 +6,18 @@
 # run decides. Running every gate for every entry would spend ~30 runners per PR, so:
 #
 #   * the run whose branch is the deepest in the queue goes on and runs every gate;
-#   * a shallower one waits (one runner, polling git, no API quota) until either its
-#     branch disappears (its PRs merged with a deeper group, or the queue was rebuilt):
-#     the run cancels itself; or it becomes the deepest (a deeper entry failed and
-#     left): it goes on and runs every gate.
+#   * a shallower one waits on one runner until one of:
+#     - a deeper entry's `build` check passed: that branch holds this one, so this run
+#       passes too without repeating the gates (MQ_MIRROR=1 -> scope mirror). GitHub
+#       merges entries in order and waits for each entry's own `build`, so a shallow
+#       run that only waited timed out (2026-12-06: #1198 waited 145 minutes after
+#       #1176's group passed, then failed and left the queue);
+#     - its branch disappears (merged with a deeper group, or the queue was rebuilt):
+#       the run cancels itself;
+#     - it becomes the deepest (a deeper entry failed and left): it runs every gate.
 #
-# Env: GH_TOKEN, REPO, RUN_ID, REF (the group branch name), POLL (seconds, default 60).
+# Env: GH_TOKEN (checks: read, actions: write), REPO, RUN_ID, REF (the group branch),
+# POLL (seconds, default 60). Writes MQ_MIRROR=1 to $GITHUB_ENV when a deeper entry passed.
 set -euo pipefail
 POLL="${POLL:-60}"
 me="refs/heads/$REF"
@@ -30,7 +36,15 @@ while :; do
   while read -r sha ref; do
     [ -n "$sha" ] && [ "$ref" != "$me" ] || continue
     git cat-file -e "$sha^{commit}" 2>/dev/null || git fetch -q --depth=60 origin "$sha" 2>/dev/null || continue
-    if git merge-base --is-ancestor "$mysha" "$sha" 2>/dev/null; then deeper="$ref"; break; fi
+    git merge-base --is-ancestor "$mysha" "$sha" 2>/dev/null || continue
+    deeper="$ref"
+    verdict="$(gh api "repos/$REPO/commits/$sha/check-runs?check_name=build&per_page=20" \
+      --jq 'if any(.check_runs[]; .conclusion == "success") then "success" else "" end' 2>/dev/null || true)"
+    if [ "$verdict" = success ]; then
+      echo "[merge-group] ${ref#refs/heads/} holds $REF and its build passed: this entry passes with it"
+      echo "MQ_MIRROR=1" >> "${GITHUB_ENV:-/dev/null}"
+      exit 0
+    fi
   done <<<"$refs"
   if [ -z "$deeper" ]; then
     echo "[merge-group] $REF is the deepest entry: running every gate"
