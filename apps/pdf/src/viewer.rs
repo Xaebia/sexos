@@ -373,7 +373,7 @@ impl Viewer {
         self.dialog = self.unsaved.map(|_| {
             let mut canvas = sex_office::Canvas::new(&mut out[..width * height], width, height);
             let labels: Vec<&str> = doc::UNSAVED_BUTTONS.iter().map(|b| b.0).collect();
-            sex_office::dialog::draw(&mut canvas, doc::UNSAVED_TITLE, &doc::unsaved_message(&self.name), &labels, labels.len() - 1)
+            sex_office::dialog::draw_with(&mut canvas, sex_office::dialog::Look::from_tokens(&doc::theme()), doc::UNSAVED_TITLE, &doc::unsaved_message(&self.name), &labels, labels.len() - 1)
         });
         window.show_pixels(width, height);
         let short: String = self.name.chars().take(9).collect();
@@ -1260,7 +1260,8 @@ pub fn main() {
             let changed = match window.next() {
                 Event::Close => {
                     // Unsaved changes: ask first (Shell's next Close is final).
-                    if viewer.modified() && !viewer.close_declined {
+                    if doc::close_repeat(viewer.close_declined) { sex_std::record("[pdf.close.repeat] ignored=1"); true }
+                    else if viewer.modified() && !viewer.close_declined {
                         doc::decline_close(window);
                         viewer.close_declined = true;
                         viewer.unsaved = Some(Then::Close);

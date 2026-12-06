@@ -3,6 +3,8 @@
 /// Close kinds and decline reason of the app lifecycle wire; main.rs checks
 /// at compile time that they equal sex_pdx::app_lifecycle.
 pub const CLOSE_ASK: u64 = 0;
+/// How long after a decline a close still counts as the person confirming it.
+pub const CONFIRM_WINDOW_MS: u64 = 60_000;
 pub const CLOSE_CONFIRMED: u64 = 1;
 pub const DECLINE_UNSAVED: u64 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,13 +17,16 @@ pub struct Entry {
     /// The app declined an ordinary close (unsaved work); the next user
     /// Close is sent as confirmed.
     pub close_declined: bool,
+    /// When the app last declined (ticks): a close counts as the person's confirmation
+    /// only within [`CONFIRM_WINDOW_MS`] of it.
+    pub declined_at: u64,
     pub registration_reply: bool,
     pub bounds: Option<(i32, i32, u32, u32)>,
 }
 impl Entry {
     pub const fn new(slot: usize, target: u32, task: u32, surface: u64) -> Self {
         Self { slot, target, task, surface, pending:false, dead:false,
-            retired:false, acked:false, close_pending:false, close_attempt:None, close_since:None, forced:false, close_declined:false, registration_reply:false, bounds:None }
+            retired:false, acked:false, close_pending:false, close_attempt:None, close_since:None, forced:false, close_declined:false, declined_at:0, registration_reply:false, bounds:None }
     }
     /// Fixed BOOT catalog association, not a caller-supplied ownership bind.
     pub fn shell_surface(&self) -> Option<u64> {
@@ -45,8 +50,11 @@ impl Entry {
         self.close_pending && !self.dead && self.close_attempt.map_or(true,|last|tick.wrapping_sub(last)>=16)
     }
     pub fn attempted_close(&mut self,tick:u64) { self.close_attempt=Some(tick); }
-    pub fn close_kind(&self) -> u64 {
-        if self.close_declined {CLOSE_CONFIRMED} else {CLOSE_ASK}
+    /// ASK, or CONFIRMED when the person closes again soon after the app asked about
+    /// unsaved work. An old decline does not make every later close final: after Cancel,
+    /// the person's next close (minutes later) is asked about again.
+    pub fn close_kind(&self, tick: u64) -> u64 {
+        if self.close_declined && tick.wrapping_sub(self.declined_at) <= CONFIRM_WINDOW_MS {CLOSE_CONFIRMED} else {CLOSE_ASK}
     }
     /// Only this live incarnation, only while a close is pending, and only
     /// for unsaved work. A decline ends the pending close. An app may decline

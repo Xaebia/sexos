@@ -85,7 +85,7 @@ pub(crate) unsafe fn shell_close_poll() {
             sex_pdx::serial_record!("[shell.app.force] target={} task={} ok={}",entry.target,entry.task,result.is_ok() as u8);
         }
         let accepted = pdx_call_checked(slot, sex_pdx::app_lifecycle::OP_APP_CLOSE,
-            entry.target as u64, entry.task as u64, entry.close_kind()).is_ok();
+            entry.target as u64, entry.task as u64, entry.close_kind(sex_pdx::get_ticks())).is_ok();
         sex_pdx::serial_record!("[shell.app.close.send] target={} task={} slot={} tick={} accepted={}",entry.target,entry.task,slot,tick,accepted as u8);
     }
 }
@@ -125,6 +125,7 @@ pub(crate) unsafe fn shell_close_declined_receive(msg:&sex_pdx::PdxMessage)->boo
     if msg.type_id!=sex_pdx::app_lifecycle::OP_APP_CLOSE_DECLINED {return false;}
     for entry in APP_CUSTODY.iter_mut().flatten() {
         if entry.target==msg.caller_pd && entry.task==msg.caller_task && entry.decline_close(msg.caller_pd,[msg.arg0,msg.arg1,msg.arg2]) {
+            entry.declined_at=sex_pdx::get_ticks();
             sex_pdx::serial_record!("[shell.app.close.declined] target={} task={} reason=unsaved next_close=confirmed",entry.target,entry.task);
         }
     }
