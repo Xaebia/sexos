@@ -4,8 +4,8 @@ fn main() {
     release_key();
     println!("cargo:rerun-if-env-changed=SEXOS_STREAM_TUBE_SHA256");
     let stream_tube = std::env::var("SEXOS_STREAM_TUBE_SHA256").unwrap_or_else(|_| {
-        // The exact standalone Stream Tube ELF (705536bbe, FFmpeg with mpegts), 12,062,248 bytes.
-        "899483f205ded428b5409e850300deec33e0a71a6dbf4c00d98a6e9fb79a4d9e".into()
+        // The exact standalone Stream Tube ELF (09c5f7903, FFmpeg with mpegts), 12,063,080 bytes.
+        "adf3f50a48cffa59db709489f32c1586b8024e385e47a3d6c674ea33e729fd81".into()
     });
     assert!(stream_tube.len() == 64 && stream_tube.bytes().all(|b| b.is_ascii_hexdigit()),
         "SEXOS_STREAM_TUBE_SHA256 must be 64 hexadecimal digits");
