@@ -37,6 +37,7 @@ use sex_pdx::power as w;
 use sex_laptop::dgpu_policy::{Action, Mode, Policy};
 use sex_pdx::serial_println;
 
+mod amd;
 mod fadt_check;
 #[allow(dead_code)]
 mod fan_curve;
@@ -1102,6 +1103,8 @@ pub extern "C" fn _start() -> ! {
     });
     serial_println!("[sexacpi.vendor] awcc={} hotkeys={} charge={} asus={} smbios={}", awcc.is_some() as u8, hotkeys.is_some() as u8,
         charge.is_some() as u8, asus.is_some() as u8, smbios_table.as_ref().map_or(0, |t| t.len()));
+    // AMD: LPS0 _DSMs and the S0i3 hint around sleep, and the PMF power slider.
+    let mut amd = bounded(|| amd::Amd::find(aml, &acpi_devices(aml)));
 
     let mut next_read = 0u64;
     let mut last = w::Sensors::default();
@@ -1121,7 +1124,7 @@ pub extern "C" fn _start() -> ! {
         if !touchpads.is_empty() { touchpad::send(&mut touchpads); }
         // Firmware events: EC queries run `_Qxx`, which notify devices.
         if let Some(dev) = &ec { laptop::ec_events(aml, dev); }
-        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus);
+        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus, &mut amd);
         drive_all(aml, &mut parked_gpus);
         for event in laptop::notifications(aml, &devices, &light, hotkeys.as_ref(), &mut asus) {
             match event {
@@ -1168,6 +1171,7 @@ pub extern "C" fn _start() -> ! {
                 laptop::read(aml, &devices, &light, awcc.as_ref())
             });
             s.mic_mute_events = mic_mute_events;
+            if let Some(a) = amd.as_mut() { bounded(|| a.power_source(aml, s.on_ac)); }
             // Notifications raised while reading (firmware often notifies from _BST) wait
             // for the next pass.
             if s != last {

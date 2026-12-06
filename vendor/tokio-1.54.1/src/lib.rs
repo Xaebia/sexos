@@ -584,6 +584,7 @@ cfg_process! {
     feature = "io-std",
     feature = "net",
     all(windows, feature = "process"),
+    all(target_os = "hermit", feature = "process"), // SexOS: process/hermit.rs
 ))]
 mod blocking;
 
