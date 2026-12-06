@@ -29,9 +29,21 @@ pub const OP_RETURN: u64 = 2;
 pub const OP_LEND_CLIENT: u64 = 3;
 /// rsi = region slot, rdx = device address an OP_LEND_CLIENT returned.
 pub const OP_RETURN_CLIENT: u64 = 4;
-/// Any program: rsi = page-aligned address of its own heap, rdx = bytes (0 withdraws).
-/// The next direct read may have the drive write there (Files lends it, once).
+/// Any program: rsi = page-aligned address of its own heap, rdx = bytes (0 withdraws),
+/// r10 = the one service that may lend it, r8 = what that service's devices may do
+/// (DEVICE_READ|DEVICE_WRITE). r10 = 0 and r8 = 0: the next direct read may have the drive
+/// write there (Files lends it, once). One offer stands per program and lender; a new
+/// one replaces it.
 pub const OP_OFFER: u64 = 5;
+/// A driver with a large window (`LARGE_PDS`) lends a program's offered heap pages to
+/// its own devices: rsi = client domain, rdx = client heap address, r10 = bytes (at most
+/// `SELF_STEP`), r8 = DEVICE_READ|DEVICE_WRITE, no more than the offer names. The range
+/// must start where the client's offer to this caller starts; it is taken off the
+/// offer's front, and the rest stays offered. The caller must watch the client's run
+/// (`app_lifecycle::watch`). Reply rsi = device address, rdx = pages. OP_RETURN ends it.
+/// When the client's run ends first, the device addresses reach a spare page (writes
+/// land there, reads fault) until the caller returns the loan.
+pub const OP_LEND_SELF: u64 = 6;
 
 /// The device may read the memory (the service sends it data).
 pub const DEVICE_READ: u64 = 1;
@@ -52,6 +64,16 @@ pub const UNCERTAIN: u64 = u64::MAX - 3;
 pub const MAX_LOANS: usize = 64;
 /// Device-address window per service, in bytes.
 pub const WINDOW_BYTES: u64 = 128 * 1024 * 1024;
+/// Services whose devices map program memory for long (a GPU): they get a second,
+/// large window and loan table for OP_LEND_SELF, prepared at BOOT only when the service
+/// has a device behind an IOMMU.
+pub const LARGE_PDS: [u32; 1] = [crate::nvidia_gpu::GPU_PD];
+pub const LARGE_WINDOW_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const LARGE_LOANS: usize = 1024;
+/// Most one OP_LEND_SELF lends, so the program table is held for a bounded time.
+pub const SELF_STEP: u64 = 16 * 1024 * 1024;
+/// Most of one program's memory a large-window service may hold lent at once.
+pub const CLIENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Info { pub active: bool, pub domain: u64, pub faults: u64, pub pages_lent: u64 }
@@ -101,6 +123,21 @@ pub fn offer(va: u64, bytes: u64) -> Result<(), u64> {
     let r = call(OP_OFFER, va, bytes, 0, 0);
     if r[0] != 0 { return Err(r[0]); }
     Ok(())
+}
+
+/// A program: let `lender`'s devices use `bytes` at `va` (its own heap) with `access`;
+/// the lender takes it in steps from the front. 0 bytes withdraws what is left.
+pub fn offer_to(lender: u32, va: u64, bytes: u64, access: u64) -> Result<(), u64> {
+    let r = call(OP_OFFER, va, bytes, lender as u64, access);
+    if r[0] != 0 { return Err(r[0]); }
+    Ok(())
+}
+
+/// A large-window driver: lend the front of `client`'s offer to its own devices.
+pub fn lend_self(client: u32, va: u64, bytes: u64, access: u64) -> Result<Loan, u64> {
+    let r = call(OP_LEND_SELF, client as u64, va, bytes, access);
+    if r[0] != 0 { return Err(r[0]); }
+    Ok(Loan { device_address: r[1], pages: r[2] })
 }
 
 /// Files: end a client loan once the driver answered for every read into it.

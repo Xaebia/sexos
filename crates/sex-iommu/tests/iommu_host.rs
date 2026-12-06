@@ -370,3 +370,51 @@ fn window_take_give_place() {
     assert_eq!(place(&[], 1 << 30, 1 << 30, 1 << 30, 1 << 31), Some(1 << 30));
     assert_eq!(place(&[], 1 << 30, 1 << 30, 1 << 30, (1 << 31) - 1), None);
 }
+
+/// A program's consent: who may lend its memory to devices, how much and with what
+/// access. The file service's offer is one-shot; a named lender eats its offer from the
+/// front in steps and can never take more, elsewhere, or with more access than offered.
+#[test]
+fn offers_name_their_lender_and_shrink_from_the_front() {
+    use sex_iommu::offer::{Offer, Offers};
+    const R: u64 = 1; const W: u64 = 2;
+    let mut t: Offers<3> = Offers::new();
+    let gpu = |va, bytes, access| Offer { client: 41, va, bytes, lender: 53, access };
+    assert!(t.put(gpu(0x10000, 64 * PAGE, R | W), 1 << 32, R | W));
+    assert!(t.put(Offer { client: 41, va: 0x90000, bytes: 4 * PAGE, lender: 0, access: W }, 128 << 20, R | W));
+    // Only the named lender, only from the front, only what was offered.
+    assert_eq!(t.find(41, 7, 0x10000, PAGE, R), None);
+    assert_eq!(t.find(42, 53, 0x10000, PAGE, R), None);
+    assert_eq!(t.find(41, 53, 0x11000, PAGE, R), None);
+    assert_eq!(t.find(41, 53, 0x10000, 65 * PAGE, R), None);
+    assert_eq!(t.find(41, 53, 0x10000, 0, R), None);
+    let at = t.find(41, 53, 0x10000, 16 * PAGE, R | W).unwrap();
+    t.take(at, 16 * PAGE);
+    assert_eq!(t.find(41, 53, 0x10000, PAGE, R), None);
+    let at = t.find(41, 53, 0x10000 + 16 * PAGE, 48 * PAGE, R).unwrap();
+    t.take(at, 48 * PAGE);
+    assert_eq!(t.find(41, 53, 0x10000 + 64 * PAGE, PAGE, R), None);
+    // The file service's offer is used up by one loan, however small.
+    let at = t.find(41, 0, 0x90000, PAGE, W).unwrap();
+    t.take(at, PAGE);
+    assert_eq!(t.find(41, 0, 0x90000 + PAGE, PAGE, W), None);
+    // A read-only offer gives no write; a new offer replaces the old; 0 bytes withdraws.
+    assert!(t.put(gpu(0x20000, 8 * PAGE, R), 1 << 32, R | W));
+    assert_eq!(t.find(41, 53, 0x20000, PAGE, R | W), None);
+    assert!(t.put(gpu(0x30000, 8 * PAGE, R | W), 1 << 32, R | W));
+    assert_eq!(t.find(41, 53, 0x20000, PAGE, R), None);
+    assert!(t.put(gpu(0, 0, 0), 1 << 32, R | W));
+    assert_eq!(t.find(41, 53, 0x30000, PAGE, R), None);
+    // Refused: unaligned, too large, no access, access the lender may not have, table full.
+    assert!(!t.put(gpu(0x20001, PAGE, R), 1 << 32, R | W));
+    assert!(!t.put(gpu(0x20000, PAGE + 1, R), 1 << 32, R | W));
+    assert!(!t.put(gpu(0x20000, 2 * PAGE, R), PAGE, R | W));
+    assert!(!t.put(gpu(0x20000, PAGE, 0), 1 << 32, R | W));
+    assert!(!t.put(gpu(0x20000, PAGE, R), 1 << 32, 0));
+    for client in 1..=3 { assert!(t.put(Offer { client, va: 0x1000, bytes: PAGE, lender: 53, access: R }, 1 << 32, R | W)); }
+    assert!(!t.put(Offer { client: 9, va: 0x1000, bytes: PAGE, lender: 53, access: R }, 1 << 32, R | W));
+    // A run that ends takes its offers with it and frees the row.
+    t.end(2);
+    assert_eq!(t.find(2, 53, 0x1000, PAGE, R), None);
+    assert!(t.put(Offer { client: 9, va: 0x1000, bytes: PAGE, lender: 53, access: R }, 1 << 32, R | W));
+}
