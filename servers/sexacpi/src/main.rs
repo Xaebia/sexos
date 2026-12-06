@@ -695,8 +695,12 @@ fn wake_driver(gpu: Bdf, generation: u64) {
     if generation == 0 { return; }
     WOKEN.store(generation, core::sync::atomic::Ordering::Relaxed);
     let answer = call_gpu_driver(nv::WAKE_OP, nv::WAKE_VERSION, generation, 2_000);
+    WAKE_STARTED.store(answer == Ok(Some(nv::WAKE_STARTED)), Ordering::Relaxed);
     serial_println!("[sexacpi.gpu.wake] at={} generation={} answer={:?}", gpu, generation, answer);
 }
+
+/// The last WAKE was answered "started": the driver claimed the GPU.
+static WAKE_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Messages that arrived while the service waited for the GPU driver's answer: the main
 /// loop takes them first, so none is lost. The service is single-threaded.
@@ -846,12 +850,22 @@ pub(crate) fn drive(aml: &Aml, p: &mut Parked, now: u64) {
         let Some(action) = p.policy.next(now) else { return };
         serial_println!("[sexacpi.gpu.policy] at={} action={:?} mode={:?} uses={:?}", p.g.gpu, action, p.policy.mode, p.policy.uses);
         match action {
-            Action::Wake => { let ok = gpu_on(aml, p, "broker"); p.policy.woke(ok, sex_pdx::get_ticks()); }
+            Action::Wake => {
+                let ok = gpu_on(aml, p, "broker");
+                p.policy.woke(ok, sex_pdx::get_ticks());
+                // The dormant driver answered WAKE after taking the lease: it holds the GPU.
+                if ok && WAKE_STARTED.swap(false, Ordering::Relaxed) { p.policy.claimed(); }
+            }
             Action::Park => { gpu_park(aml, p, "broker"); p.policy.parked(sex_pdx::get_ticks()); }
-            // The driver half (stage 3: sexgpu-nv claims a powered GPU and gives it back)
-            // and the kernel's lease revoke (stage 1) are not wired yet: the record says
-            // what would be asked.
-            Action::Start | Action::Release | Action::Revoke => {}
+            // gpu_park asks the driver for a clean release first and cuts power only then.
+            Action::Release => {
+                gpu_park(aml, p, "broker");
+                let now = sex_pdx::get_ticks();
+                if p.on { p.policy.kept(now); } else { p.policy.released(now); }
+            }
+            // Start: the woken driver claims by itself (WAKE). Revoke (kernel takes the
+            // lease from a silent holder) is not wired: Release waits for the answer.
+            Action::Start | Action::Revoke => {}
         }
     }
 }
@@ -1139,6 +1153,12 @@ pub extern "C" fn _start() -> ! {
                     refresh = true;
                 }
                 laptop::Event::Refresh => refresh = true,
+                laptop::Event::DisplayHotplug(node) => {
+                    for g in parked_gpus.iter_mut().filter(|g| g.gpu_node.as_ref() == Some(&node)) {
+                        g.policy.hotplug(sex_pdx::get_ticks());
+                        serial_println!("[sexacpi.gpu.hotplug] at={} node={} mode={:?} state={:?}", g.g.gpu, node.as_string(), g.policy.mode, g.policy.state);
+                    }
+                }
                 laptop::Event::None => {}
             }
         }
