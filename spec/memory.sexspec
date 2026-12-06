@@ -91,7 +91,7 @@
           "anchor": "pub fn commit("
         },
         {
-          "path": "kernel/src/fault_transaction.rs",
+          "path": "crates/sex-kernel-rules/src/fault_transaction.rs",
           "anchor": "pub struct FaultSlot"
         },
         {

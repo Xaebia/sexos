@@ -21,6 +21,13 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', '13b46d9af778b297818672a6dcc818fd3a58972494a8e3010e9719b8b388eba2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # AMD s2idle (#1163) merged with dGPU lease handover; wait loop unchanged, 2026-12-06
+
+    ('acpi', '141d89ec80747f965a056fcb768de6bf6a88ba48f76f9cfc4dfb8839d9e1c87f', 'd2aa4655ffa8ed42085f5b42b927b7dd2e7b4d1d711bc88fb63659efa57f06e4'),  # AMD s2idle path in amd.rs + laptop::lps0 split; sexacpi wait loop unchanged, 2026-12-06
+    ('acpi', '8f846ae8af830a680f6134d961be167240561a1343a1bddc3eda6d136ac49cb9', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics: sexacpi skips driver-held GPUs at boot, QEMU gate loop waits for the lease hand-over (64-tick wait unchanged), 2026-12-06
+
+    ('observer', 'kernel/src/service_restart.rs', 'cb4ebb5c3e5b78731be650d85d8b04d5a87025459126eaa85457c589a7ddcd65'),  # a dead holder's hand-over leases park (lease_handover::holder_died; no observer change), 2026-12-06
+
     ('acpi', 'bcc77f2bfae18a86fe82939b226457a18ac78d42056b1ff8e83108034e8336d0', 'd2aa4655ffa8ed42085f5b42b927b7dd2e7b4d1d711bc88fb63659efa57f06e4'),  # power.rs: firmware-window PCI gate also keeps bridge prefetchable upper halves and ROM, top-level port rule (security round 2, #1158; wait loop unchanged), 2026-12-05
 
     ('observer', 'kernel/src/service_restart.rs', '3a7c8a9fa789152e416daf980fca04622f6398fde4041860d0471c0174d9f77b'),  # a restarting lender's loans end before its frames are reused (no observer change; security round 2, #1158, reviewed there), 2026-12-05
@@ -150,9 +157,9 @@ PINS = (
 
     ('timed', 'kernel/src/scheduler.rs', '25c0bc835f30039f947f28bc79ed567e1c742e17ea3c9a8e0663b5f502c9d642'),  # per-task self-wait sampling (task_count), 2026-11-17
 
-    ('timed', 'kernel/src/self_wait.rs', '0e7b60adbce245427e67bf1bb0ba20ddb929c304efbad13ce078fa79e43e4eaf'),
+    ('timed', 'crates/sex-kernel-rules/src/self_wait.rs', '0e7b60adbce245427e67bf1bb0ba20ddb929c304efbad13ce078fa79e43e4eaf'),
 
-    ('timed', 'kernel/src/task_ownership.rs', '57e00d7269315b5810adb7d43bcc75e92a140b6fa02b1c2dd8c15533757564f6'),
+    ('timed', 'crates/sex-kernel-rules/src/task_ownership.rs', '57e00d7269315b5810adb7d43bcc75e92a140b6fa02b1c2dd8c15533757564f6'),
 
     ('timed', 'kernel/src/smp.rs', '6f70b8da98e5fe7fb49bdb660bb44fb9df784b5245ed2ae71cf4517024afcbc4'),  # spare-core placement of USB, Bell, ACPI, Cufflinks over master's preferred-core order (table only, no wait change), 2026-11-21
     ('timed', 'kernel/src/smp.rs', '73db1b08514c89695981493296c4c94fbaeca8ea4022228aeb38b7c76dca833b'),  # USB, Bell, ACPI and Cufflinks start on spare cores (placement table only, no wait change), 2026-11-19
@@ -398,7 +405,7 @@ PINS = (
 
     ('observer', 'crates/sex-pdx/src/crash_log.rs', '4d69a414fb8d0132b788372a724b3e29b029b6f99ebd9eff2219f803775b2e6e'),  # OP_HOTSWAP_PART + hotswap_part (no observer change), 2026-11-27
 
-    ('observer', 'crates/sex-pdx/src/web.rs', '8306dfdb3d2413bd996ebfa0601ffdb35b8036da5907191794b605924e1ce4cf'),  # SEND_SECRET kind 23 for the Leeloo keychain (no observer change; PR 1087), 2026-12-04  # web protocol words for H2/H3 (no observer change), 2026-11-25
+    ('observer', 'crates/sex-pdx/src/web.rs', '2fe778508a77875661857ebdc16ac9e038c76e532f3db75a5a6d0264dee1d071'),  # READY kind 24 for async readiness (no observer change; L06), 2026-12-06  # TLS_ALPN_NONE_FLAG for mail TLS (no observer change; PR 1155), 2026-12-05
 
     ('observer', 'kernel/src/cpu_account.rs', 'bb3ecda737e713e83d364896a51d106bdee7324471278c5eb7632e5b6aecd8e2'),  # core_view: Relaxed reads only (reviewed by the microkernel thread, 2026-11-20); #396 Denim counter merged (x17 PR sweep, 2026-11-21).
 

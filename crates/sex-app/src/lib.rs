@@ -1940,28 +1940,54 @@ pub mod files {
             (ticket, n)
         })
     }
+    /// How far the last [`pick`] got, for a program to show when it ends without an
+    /// answer: the log's newest part can roll over before anyone reads it.
+    static PICK_STAGE: AtomicU32 = AtomicU32::new(0);
+    static PICK_SHELL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    const STAGES: [&str; 6] = ["not asked", "Files refused", "Files asked", "Shell told", "cancelled with Esc", "answered"];
+    /// The last pick's stage and Shell's reply to the show request, e.g.
+    /// `"Shell told, Shell=ok 0"`.
+    pub fn last_pick() -> alloc::string::String {
+        let stage = STAGES.get(PICK_STAGE.load(Ordering::Relaxed) as usize).copied().unwrap_or("?");
+        let shell = PICK_SHELL.load(Ordering::Relaxed);
+        if PICK_STAGE.load(Ordering::Relaxed) >= 3 {
+            alloc::format!("{stage}, Shell={}", if shell >> 63 == 0 { alloc::format!("ok {shell}") } else { alloc::format!("err {:x}", shell & !(1 << 63)) })
+        } else { alloc::string::String::from(stage) }
+    }
     pub fn pick<'a>(window: &mut Window, mode: Pick, suggestion: &[u8], out: &'a mut [u8; w::PATH_BYTES]) -> Result<&'a [u8], Error> {
         let n = suggestion.len().min(w::PICK_HINT_MAX);
         let code = match mode { Pick::Open => w::PICK_OPEN, Pick::Save => w::PICK_SAVE, Pick::Folder => w::PICK_FOLDER };
         let ticket = exchange(Some(&mut *window), w::PICK, b"", 0, n as u64, |r| {
             r[0] = code;
             r[1..1 + n].copy_from_slice(&suggestion[..n]);
-        }, |ticket, _| ticket)?;
+        }, |ticket, _| ticket).inspect_err(|e| {
+            PICK_STAGE.store(1, Ordering::Relaxed);
+            sex_pdx::serial_record!("[files.pick.client] stage=refused mode={} status={}", code, e)
+        })?;
+        PICK_STAGE.store(2, Ordering::Relaxed);
+        sex_pdx::serial_record!("[files.pick.client] stage=asked mode={} ticket={} target={} task={}", code, ticket, window.target, window.task);
         // Loom is the dialog: Shell brings it up now and hands focus back afterwards.
-        picker_note(window, sex_pdx::file_chooser::OP_PICKER_SHOW, code);
+        let shown = picker_note(window, sex_pdx::file_chooser::OP_PICKER_SHOW, code);
+        PICK_SHELL.store(match shown { Ok(v) => v & !(1 << 63), Err(e) => e | (1 << 63) }, Ordering::Relaxed);
+        PICK_STAGE.store(3, Ordering::Relaxed);
+        sex_pdx::serial_record!("[files.pick.client] stage=shell-told ticket={} result={:x?}", ticket, shown);
         let answer = wait_picked(window, ticket, out);
-        picker_note(window, sex_pdx::file_chooser::OP_PICKER_DONE, code);
+        let _ = picker_note(window, sex_pdx::file_chooser::OP_PICKER_DONE, code);
+        if answer.is_ok() { PICK_STAGE.store(5, Ordering::Relaxed); }
+        sex_pdx::serial_record!("[files.pick.client] stage=done ticket={} ok={}", ticket, answer.is_ok() as u8);
         let len = answer?;
         Ok(&out[..len])
     }
     /// Tells Shell about this run's file question (`sex_pdx::file_chooser::OP_PICKER_*`).
-    fn picker_note(window: &Window, op: u64, code: u8) {
+    /// The call's result for the record.
+    fn picker_note(window: &Window, op: u64, code: u8) -> Result<u64, u64> {
         for _ in 0..200 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, op, window.target as u64, window.task as u64, code as u64) {
                 Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
-                _ => return,
+                r => return r,
             }
         }
+        Err(sex_pdx::ERR_SERVICE_NOT_READY)
     }
     /// Waits for Files' answer to `ticket`: the chosen path's length in `out`.
     fn wait_picked(window: &mut Window, ticket: u32, out: &mut [u8; w::PATH_BYTES]) -> Result<usize, Error> {
@@ -1982,6 +2008,13 @@ pub mod files {
                 while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
                     if let Some(event) = window.event(&m) {
                         let close = matches!(event, super::Event::Close);
+                        // Esc in the asking window gives up the question: the window has
+                        // the keys only when no dialog came up, and it must never lock.
+                        if matches!(event, super::Event::Key(k) if k.code == crate::doc::key::ESC && !k.control && !k.alt) {
+                            PICK_STAGE.store(4, Ordering::Relaxed);
+                            sex_pdx::serial_record!("[files.pick.client] stage=esc ticket={}", ticket);
+                            return Err(w::DENIED);
+                        }
                         if let Some(slot) = window.held.iter_mut().find(|e| e.is_none()) { *slot = Some(event); }
                         if close { return Err(w::DENIED); }
                     }
@@ -2453,6 +2486,19 @@ pub mod net {
             if core::mem::take(asked) { RESOLVING.store(false, Ordering::Release); }
         }
 
+        /// The readiness of many flows in one call (`w::READY_*` bits into `out`, one per
+        /// flow in `flows`, at most `w::READY_MAX`). `Err(Invalid)` from a network service
+        /// that predates the call: ask each socket instead.
+        pub fn ready(flows: &[u8], out: &mut [u8]) -> Result<(), Error> {
+            let n = flows.len().min(out.len()).min(w::READY_MAX);
+            exchange(Flow(0), w::READY, n as u64, |d| d[..n].copy_from_slice(&flows[..n]), |r, d| {
+                if r.0 == w::INVALID { return Err(Error::Failed); }
+                ok(r)?;
+                out[..n].copy_from_slice(&d[..n]);
+                Ok(())
+            })?
+        }
+
         /// A TCP connection, or a listener, or a UDP socket, by its flow.
         #[derive(Debug)]
         pub struct Socket { flow: Flow }
@@ -2460,6 +2506,8 @@ pub mod net {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum State { Opening, Open, PeerClosed, Closed }
         impl Socket {
+            /// The flow's number, for [`ready`].
+            pub fn flow(&self) -> u8 { self.flow.0 }
             /// Starts connecting; `state` says when it is open.
             pub fn connect(address: &IpAddr, port: u16) -> Result<Socket, Error> {
                 let flow = take_flow()?;
@@ -2663,6 +2711,52 @@ pub mod net {
         pub fn shutdown(&mut self, window: &mut Window) -> Result<(), Error> { ok(call_on(window, self.flow, w::SHUTDOWN, 0)?).map(|_| ()) }
         /// Closes this side and lets the connection finish on its own.
         pub fn close(mut self, window: &mut Window) { let _ = self.shutdown(window); close(window, self.flow); }
+        /// Encrypts the connection from here on (TLS from the first byte, as IMAP on
+        /// 993 and SMTP on 465 want, or after STARTTLS) and checks the certificate
+        /// against `host`; waits up to thirty seconds. `http` offers HTTP by ALPN;
+        /// other protocols offer none.
+        pub fn start_tls(&mut self, window: &mut Window, host: &[u8], http: bool) -> Result<(), Error> {
+            if host.is_empty() || host.len() > 253 { return Err(Error::Address); }
+            {
+                let _turn = Turn::take();
+                region()?[..host.len()].copy_from_slice(host);
+                let flags = if http { 0 } else { w::TLS_ALPN_NONE_FLAG };
+                ok(call_on(window, self.flow, w::TLS_START, host.len() as u64 | flags)?)?;
+            }
+            let began = sex_pdx::get_ticks();
+            loop {
+                match ok(call_on(window, self.flow, w::TLS_STAGE, 0)?)? {
+                    w::TLS_READY => return Ok(()),
+                    w::TLS_HANDSHAKE if sex_pdx::get_ticks().saturating_sub(began) < 30_000 => pause(),
+                    w::TLS_HANDSHAKE => return Err(Error::TooSlow),
+                    w::TLS_FAILED_CERTIFICATE => return Err(Error::Certificate),
+                    _ => return Err(Error::Secure),
+                }
+            }
+        }
+        /// Sends `bytes`, in which `{{secret NAME …}}` stands for the Leeloo keychain
+        /// entry `name`: the network service fills the value in, on this encrypted
+        /// connection only, and only when its host is one the entry allows. This
+        /// program never holds the value. At most `SECRET_SEND_MAX` bytes, sent whole.
+        pub fn write_secret(&mut self, window: &mut Window, name: &str, bytes: &[u8]) -> Result<(), Error> {
+            if bytes.is_empty() || bytes.len() > w::SECRET_SEND_MAX { return Err(Error::TooLarge); }
+            crate::keychain::authorize(self.flow.0, name).map_err(|_| Error::Keychain)?;
+            let began = sex_pdx::get_ticks();
+            loop {
+                let r = {
+                    let _turn = Turn::take();
+                    region()?[..bytes.len()].copy_from_slice(bytes);
+                    call_on(window, self.flow, w::SEND_SECRET, bytes.len() as u64)?
+                };
+                match r {
+                    (w::OK, _) => return Ok(()),
+                    (w::WAIT, _) if sex_pdx::get_ticks().saturating_sub(began) < 10_000 => pause(),
+                    (w::WAIT, _) => return Err(Error::TooSlow),
+                    (w::DENIED, _) => return Err(Error::Keychain),
+                    r => { ok(r)?; return Err(Error::Failed); }
+                }
+            }
+        }
     }
 
     /// A TCP port this program takes connections on, over either family. The run must
