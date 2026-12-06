@@ -625,13 +625,26 @@ impl ChipState {
             pkt_offload: [0; 8] }
     }
 
-    fn acquire_id(&mut self) -> Option<u8> {
+    /// rtw89_core_acquire_bit_map over the offload ids.
+    pub(crate) fn acquire_id(&mut self) -> Option<u8> {
         let id = (0..s::RTW89_MAX_PKT_OFLD_NUM).find(|&i| self.pkt_offload[i as usize / 32] & (1 << (i % 32)) == 0)?;
         self.pkt_offload[id as usize / 32] |= 1 << (id % 32);
         Some(id as u8)
     }
-    fn release_id(&mut self, id: u8) { self.pkt_offload[id as usize / 32] &= !(1 << (id % 32)); }
+    pub(crate) fn release_id(&mut self, id: u8) { self.pkt_offload[id as usize / 32] &= !(1 << (id % 32)); }
     pub fn id_in_use(&self, id: u8) -> bool { self.pkt_offload[id as usize / 32] & (1 << (id % 32)) != 0 }
+
+    /// rtw89_phy_dig_ctrl for PHY 0 (no fixed PD threshold): pausing
+    /// clears the PD lower bound and spatial reuse; resuming sets the bound
+    /// (`bak_dig` when restoring, else 0) and turns spatial reuse on while a
+    /// station is associated. Nothing when already in that state.
+    pub fn dig_ctrl(&mut self, m: &mut impl Mmio, pause: bool, restore: bool) {
+        if self.dig_paused == pause { return; }
+        let (en, pd) = if pause { (false, 0) } else { (self.sta_assoc, if restore { self.bak_dig as u32 } else { 0 }) };
+        bb_write(m, s::R_SEG0R_PD, s::B_SEG0R_PD_LOWER_BOUND_MSK, pd);
+        bb_write(m, s::R_SEG0R_PD, s::B_SEG0R_PD_SPATIAL_REUSE_EN_MSK, en as u32);
+        self.dig_paused = pause;
+    }
 }
 
 /// A frame received during the scan, tagged as Linux tags it
@@ -1161,14 +1174,7 @@ impl<'a> HwScan<'a> {
         m.write32(s::R_AX_RX_FLTR_OPT, (v & !s::B_AX_RX_FLTR_CFG_MASK) | (f & s::B_AX_RX_FLTR_CFG_MASK));
     }
 
-    /// rtw89_phy_dig_ctrl for PHY 0 (no fixed PD threshold).
-    fn dig_ctrl(&mut self, m: &mut impl Mmio, pause: bool, restore: bool) {
-        if self.chip.dig_paused == pause { return; }
-        let (en, pd) = if pause { (false, 0) } else { (self.chip.sta_assoc, if restore { self.chip.bak_dig as u32 } else { 0 }) };
-        bb_write(m, s::R_SEG0R_PD, s::B_SEG0R_PD_LOWER_BOUND_MSK, pd);
-        bb_write(m, s::R_SEG0R_PD, s::B_SEG0R_PD_SPATIAL_REUSE_EN_MSK, en as u32);
-        self.chip.dig_paused = pause;
-    }
+    fn dig_ctrl(&mut self, m: &mut impl Mmio, pause: bool, restore: bool) { self.chip.dig_ctrl(m, pause, restore); }
 
     fn on_rx(&mut self, rx: Rx<'_>, on: &mut impl FnMut(Out<'_>)) {
         match rx {

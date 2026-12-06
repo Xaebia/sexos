@@ -1,0 +1,52 @@
+schema = "soma.craft/0.1"
+name = "html-forms"
+version = "0.1.0"
+kind = "lora"
+description = "Accessible HTML forms: labels, aria attributes, validation messages"
+license = "Apache-2.0"
+created_at = "2026-12-05T12:00:00Z"
+
+[base]
+model_id = "mlx-community/Llama-3.2-3B-Instruct-4bit"
+hash = "blake3:e57cf5290603289111b07ddad603be30b151b704721909921c6c58090fa2eb96"
+quantization = "mlx-4bit"
+
+[adapter]
+format = "mlx-lora"
+rank = 8
+alpha = 16.0
+target_modules = [
+    "q_proj",
+    "v_proj",
+]
+layers = "all"
+fused = false
+
+[[files]]
+path = "adapters/adapter_config.json"
+size = 27
+hash = "blake3:d21a20e0254e2ada9b8d201764b4239e36b362751ec9058d62a6525a061c241d"
+role = "config"
+
+[[files]]
+path = "adapters/adapters.safetensors"
+size = 64
+hash = "blake3:c7749c16b3d8805dbd8fc8c729fe5ce24a8d938fe88b431989ea03b3a040a4af"
+role = "weights"
+
+[router]
+domains = [
+    "html",
+]
+keywords = [
+    "form",
+    "aria",
+    "label",
+    "input",
+]
+
+[provenance]
+author = "andreas"
+method = "lora-sft"
+data = "verified turns from the experience log"
+tool = "fnords recover_lora"

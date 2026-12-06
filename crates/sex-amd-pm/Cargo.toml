@@ -1,0 +1,13 @@
+[package]
+name = "sex-amd-pm"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "AMD laptop power: the SMU mailbox, PMC s2idle/S0ix hints and residency, PMF static power slider"
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+# The vendored interpreter (workspace patch) runs the fixture AML in tests/lps0_aml.rs.
+acpi = { version = "6.1.1", default-features = false, features = ["alloc", "aml"] }
