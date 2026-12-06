@@ -330,6 +330,8 @@ impl App {
                 .and_then(bridge_origin)
                 .unwrap_or_default();
         }
+        sex_pdx::serial_record!("[streamtube.start] task={} backend={:?} bridge={} args={}",
+            window.task, backend, !bridge.is_empty() as u8, args.len());
         let mut settings = [0; 5];
         let settings_len = files::read(window, b"settings", &mut settings).unwrap_or(0);
         Self {
@@ -411,7 +413,7 @@ impl App {
         }
         let url = format!("{}{path}", self.bridge);
         let (code, len) = net::get(window, url.as_bytes(), &mut self.response)
-            .map_err(|error| String::from_utf8_lossy(net::message(error)).into_owned())?;
+            .map_err(|error| net_failed("bridge", error))?;
         Ok((code, &self.response[..len]))
     }
 
@@ -949,7 +951,7 @@ impl App {
                 started: sex_pdx::get_ticks(),
                 download: false,
             }),
-            Err(e) => self.status = String::from_utf8_lossy(net::message(e)).into_owned(),
+            Err(e) => self.status = net_failed("native", e),
         }
     }
 
@@ -1125,7 +1127,7 @@ impl App {
                 }
             }
             Ok(reply) => self.status = format!("YouTube returned HTTP {}.", reply.head.status),
-            Err(e) => self.status = String::from_utf8_lossy(net::message(e)).into_owned(),
+            Err(e) => self.status = net_failed("native", e),
         }
         true
     }
@@ -1586,7 +1588,7 @@ impl App {
             }
             Err(error) => {
                 self.watch_details_loaded |= matches!(kind, Auxiliary::Details);
-                self.status = String::from_utf8_lossy(net::message(error)).into_owned();
+                self.status = net_failed("auxiliary", error);
             }
         }
     }
@@ -1695,7 +1697,7 @@ impl App {
             }
             Err(error) => {
                 self.watch_details_loaded |= matches!(kind, Auxiliary::Details);
-                self.status = String::from_utf8_lossy(net::message(error)).into_owned();
+                self.status = net_failed("auxiliary", error);
             }
         }
     }
@@ -2689,6 +2691,14 @@ fn saved_video_path(id: &str) -> String {
 
 fn media_path(id: &str, audio: bool) -> String {
     format!("{id}.{}", if audio { "m4a" } else { "mp4" })
+}
+
+/// A network failure's text for the status line, also written to the serial log
+/// so a failure seen on the device can be traced.
+fn net_failed(stage: &str, error: net::Error) -> String {
+    let text = String::from_utf8_lossy(net::message(error)).into_owned();
+    sex_pdx::serial_record!("[streamtube.net.failed] stage={} error={:?} text={}", stage, error, text);
+    text
 }
 
 fn bridge_origin(value: &str) -> Option<String> {

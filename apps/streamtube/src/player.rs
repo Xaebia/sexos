@@ -246,7 +246,7 @@ impl Remote {
             match Self::start(window, at, &self.url, 0) {
                 Ok(request) => self.request = Some(request),
                 Err(error) => {
-                    let message = core::str::from_utf8(net::message(error))
+                    let message = core::str::from_utf8(logged(error))
                         .unwrap_or("Media connection failed.");
                     return self.retry(&mut cache.borrow_mut(), at, message);
                 }
@@ -268,7 +268,7 @@ impl Remote {
             Ok(response) => response,
             Err(error) => {
                 let message =
-                    core::str::from_utf8(net::message(error)).unwrap_or("Media download failed.");
+                    core::str::from_utf8(logged(error)).unwrap_or("Media download failed.");
                 return self.retry(&mut cache, request.at, message);
             }
         };
@@ -285,7 +285,7 @@ impl Remote {
             match Self::start(window, request.at, &url, request.redirects + 1) {
                 Ok(next) => self.request = Some(next),
                 Err(error) => {
-                    let message = core::str::from_utf8(net::message(error))
+                    let message = core::str::from_utf8(logged(error))
                         .unwrap_or("Media connection failed.");
                     return self.retry(&mut cache, request.at, message);
                 }
@@ -379,7 +379,7 @@ const HLS_SEGMENT_MAX: usize = 3 * 1024 * 1024;
 impl Hls {
     fn get(window: &mut Window, url: &str, max: usize) -> Result<net::Exchange, String> {
         net::Exchange::start(window, &sex_fetch::Request::get(url), None, max).map_err(|e| {
-            core::str::from_utf8(net::message(e))
+            core::str::from_utf8(logged(e))
                 .unwrap_or("Live connection failed.")
                 .to_string()
         })
@@ -410,7 +410,7 @@ impl Hls {
             Ok(true) => {}
             Err(e) => {
                 self.request = None;
-                return self.fail(core::str::from_utf8(net::message(e)).unwrap_or("Live download failed."));
+                return self.fail(core::str::from_utf8(logged(e)).unwrap_or("Live download failed."));
             }
         }
         let kind = *kind;
@@ -418,7 +418,7 @@ impl Hls {
         let reply = match exchange.finish() {
             Ok(reply) if reply.head.status == 200 => reply,
             Ok(reply) => return self.fail(&format!("Live server returned HTTP {}.", reply.head.status)),
-            Err(e) => return self.fail(core::str::from_utf8(net::message(e)).unwrap_or("Live download failed.")),
+            Err(e) => return self.fail(core::str::from_utf8(logged(e)).unwrap_or("Live download failed.")),
         };
         self.failures = 0;
         match kind {
@@ -512,7 +512,7 @@ impl Track {
             retries: 0,
         };
         remote.request = Some(Remote::start(window, 0, url, 0).map_err(|error| {
-            core::str::from_utf8(net::message(error))
+            core::str::from_utf8(logged(error))
                 .unwrap_or("Media connection failed.")
                 .to_string()
         })?);
@@ -854,4 +854,10 @@ impl Playback {
             player.set_speed(self.speed);
         }
     }
+}
+
+/// A network failure's text, also written to the serial log.
+fn logged(error: net::Error) -> &'static [u8] {
+    sex_pdx::serial_record!("[streamtube.player.net.failed] error={:?}", error);
+    net::message(error)
 }
