@@ -91,6 +91,8 @@ diagnostic-compute-gr-fresh-control = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]
+# NVK queue channel shape: C7B5, 902D, C797, A140, then C7C0 on one channel.
+diagnostic-nvk-queue-objects = ["nvk-submit-service"]
 diagnostic-nvk-execution-preflight = ["diagnostic-compute-gr-mesa-add-one"]
 diagnostic-compute-gr-child = ["diagnostic-gr-golden"]
 diagnostic-compute-gr-control = ["diagnostic-compute-gr-child"]

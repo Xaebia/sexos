@@ -996,6 +996,19 @@ fn probe_compute_child(
                     );
                     check_events(session, bar0, &mut clock)
                         .unwrap_or_else(|error| stop(C7C0, "pre_c7c0_events", error));
+                    // NVK's queue channel carries copy, 2D, 3D and inline-to-memory
+                    // objects before compute (x17 R535 NVK capture order).
+                    #[cfg(feature = "diagnostic-nvk-queue-objects")]
+                    {
+                        // SAFETY: as for the compute object below.
+                        let classes = unsafe { session.alloc_queue_peer_objects(
+                            bar0, &mut clock, scheduled, promoted
+                        ) }.unwrap_or_else(|error| stop(C7C0, "queue_objects_alloc", error));
+                        log!("[nvidia.nvk.queue_objects] channel={:#x} classes={:x?} order=c7b5,902d,c797,a140 then c7c0 chram={:#010x}",
+                            scheduled.channel(), classes, bar0.read(chram));
+                        check_events(session, bar0, &mut clock)
+                            .unwrap_or_else(|error| stop(C7C0, "queue_objects_events", error));
+                    }
                     // SAFETY: both receipts refer to the same live adopted child,
                     // with its channel, context, VAS and backing retained through park.
                     let object = unsafe { session.alloc_compute_object(

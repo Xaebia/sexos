@@ -616,6 +616,42 @@ impl<'m, 'a> Session<'m, 'a> {
         Ok(ComputeObjectReceipt { client: scheduled.client, channel: scheduled.channel, object })
     }
 
+    /// Allocate the engine objects NVK's queue channel carries besides compute,
+    /// in the order Mesa 25.0.3 NVK on Nouveau/R535 allocated them on the x17
+    /// (Codex's v6 capture, rm-lifecycle.json `copy` events, client 0xc1d00003):
+    /// C7B5 copy (object 0, params {version 1, engine type 9}), 902D 2D,
+    /// C797 3D, A140 inline-to-memory. The caller allocates C7C0 afterwards,
+    /// as the capture does. Each reply must echo its request exactly.
+    ///
+    /// # Safety
+    /// Same channel custody as [`Self::alloc_compute_object`].
+    pub unsafe fn alloc_queue_peer_objects(&mut self, m: &mut impl Mmio, c: &mut impl Clock,
+        scheduled: GrScheduleReceipt,
+        promoted: crate::gr_golden::PromotedGrChannel) -> Result<[u32; 4], Error> {
+        if !scheduled.matches_promoted(promoted) {
+            return Err(Error::Gsp("queue objects lack scheduled promoted GR channel"));
+        }
+        let mut done = [0u32; 4];
+        #[allow(clippy::needless_range_loop)]
+        for (index, &(object, class, params)) in QUEUE_PEER_OBJECTS.iter().enumerate() {
+            let mut frame = [0u8; ALLOC_HDR + 8];
+            let len = ALLOC_HDR + params.len();
+            alloc_request(&mut frame, scheduled.client, scheduled.channel, object, class, params);
+            let reply = self.call(m, c, FN_GSP_RM_ALLOC, &frame[..len])?;
+            if reply.len() != len || reply[..16] != frame[..16] || rd32(reply, 20) != Some(params.len() as u32) {
+                return Err(Error::Gsp("uncorrelated queue object allocation reply"));
+            }
+            match rd32(reply, 16) {
+                Some(0) if reply == &frame[..len] => {}
+                Some(0) => return Err(Error::Gsp("queue object allocation reply differs from request")),
+                Some(status) => return Err(Error::Rm { what: class, status }),
+                None => return Err(Error::Gsp("missing queue object allocation status")),
+            }
+            done[index] = class;
+        }
+        Ok(done)
+    }
+
     /// Run an RM control on `object`; returns the control's parameters as GSP-RM
     /// filled them in.
     pub fn control(&mut self, m: &mut impl Mmio, c: &mut impl Clock, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<&[u8], Error> {
@@ -1529,6 +1565,16 @@ fn gr_schedule_ack(reply: &[u8], bound: GrBindReceipt) -> Result<(), Error> {
     Ok(())
 }
 
+/// (object handle, class, parameters) exactly as the x17 R535 NVK capture
+/// shows them; the C7B5 parameters are NVB0B5_ALLOCATION_PARAMETERS
+/// {version = 1, engineType = 9}.
+const QUEUE_PEER_OBJECTS: [(u32, u32, &[u8]); 4] = [
+    (0x0000_0000, 0xc7b5, &[1, 0, 0, 0, 9, 0, 0, 0]),
+    (0xbeff_902d, 0x902d, &[]),
+    (0xbeff_003d, 0xc797, &[]),
+    (0xbeff_323f, 0xa140, &[]),
+];
+
 fn compute_object_request(scheduled: GrScheduleReceipt, object: u32) -> [u8; ALLOC_HDR] {
     let mut frame = [0; ALLOC_HDR];
     alloc_request(&mut frame, scheduled.client, scheduled.channel, object,
@@ -1732,5 +1778,31 @@ mod error_log_tests {
         assert!(ErrorLog::decode(rpc::EV_OS_ERROR_LOG, &body[..8]).is_none());
         let unterminated = [0x41u8; 12 + 0x100];
         assert_eq!(ErrorLog::decode(rpc::EV_OS_ERROR_LOG, &unterminated).unwrap().text().len(), 120);
+    }
+}
+
+#[cfg(test)]
+mod queue_object_tests {
+    use super::*;
+
+    /// The four frames match the x17 R535 NVK capture's request bodies
+    /// (v6 copy.bin, offsets 0x1aa4 + header), with our child channel handle.
+    #[test]
+    fn queue_peer_frames_match_capture() {
+        let expect: [&str; 4] = [
+            "0300d0c11000f0f100000000b5c70000000000000800000000000000000000000100000009000000",
+            "0300d0c11000f0f12d90ffbe2d90000000000000000000000000000000000000",
+            "0300d0c11000f0f13d00ffbe97c7000000000000000000000000000000000000",
+            "0300d0c11000f0f13f32ffbe40a1000000000000000000000000000000000000",
+        ];
+        for (&(object, class, params), hex) in QUEUE_PEER_OBJECTS.iter().zip(expect) {
+            let mut frame = [0u8; ALLOC_HDR + 8];
+            let len = ALLOC_HDR + params.len();
+            alloc_request(&mut frame, 0xc1d0_0003, 0xf1f0_0010, object, class, params);
+            let want: [u8; ALLOC_HDR + 8] = core::array::from_fn(|i| if i < hex.len() / 2 {
+                u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap() } else { 0 });
+            assert_eq!(hex.len() / 2, len);
+            assert_eq!(&frame[..len], &want[..len]);
+        }
     }
 }
