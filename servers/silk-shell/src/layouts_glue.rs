@@ -52,8 +52,13 @@ pub unsafe fn tile(t: &wm::Tiling, frames: &[u32], rects: &mut [wm::Rect]) {
         TILE_RECORD_BUDGET -= 1;
         sex_pdx::serial_record!("[shell.layout] scene={} layout=dwindle windows={} leaves={} fresh={}", s, frames.len(), tree.len(), fresh as u8);
     }
+    // Past the tree's MAX_LEAVES a window has no leaf: it stacks in the tile of
+    // the window added last, like the windows past the size floor (x17 v358: the
+    // 25th window got a 1x1 tile).
+    let last = tree.last_added();
+    let overflow = if last == 0 { None } else { tree.place(area, t.gap_inner, t.gap_outer, last) };
     for (i, &fid) in frames.iter().enumerate() {
-        let Some(p) = tree.place(area, t.gap_inner, t.gap_outer, fid) else { continue };
+        let Some(p) = tree.place(area, t.gap_inner, t.gap_outer, fid).or(overflow) else { continue };
         if let Some(r) = rects.get_mut(i) { *r = p.rect; }
         if record {
             let sid = crate::active_surface_for_frame(fid).unwrap_or(0);

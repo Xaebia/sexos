@@ -312,3 +312,18 @@ fn a_dropped_window_trades_places_with_the_tile_under_the_pointer() {
     assert_eq!(wm::Tiling::STARTING.layout, Layout::Dwindle);
     assert_eq!(wm::Tiling::chosen(1), Layout::MasterStack);
 }
+
+#[test]
+fn windows_past_the_trees_limit_have_a_usable_tile_to_stack_in() {
+    // x17 v358: the 25th window had no leaf and was left 1x1.
+    let ids: Vec<u32> = (100..126).collect();
+    let mut t = Dwindle::new();
+    t.sync(&ids, None);
+    assert_eq!(t.len(), MAX_LEAVES);
+    let last = t.last_added();
+    assert!(last != 0 && t.contains(last));
+    let p = t.place(AREA, 6, 8, last).unwrap();
+    assert!(p.rect.w + 6 >= MIN_TILE_W && p.rect.h + 6 >= MIN_TILE_H, "{p:?}");
+    assert!(t.place(AREA, 6, 8, 125).is_none(), "the 26th window has no leaf of its own");
+    assert_eq!(Dwindle::new().last_added(), 0);
+}
