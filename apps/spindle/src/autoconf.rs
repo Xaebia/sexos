@@ -637,6 +637,7 @@ mod runtime {
                     if len > 0 && unsafe { !crate::tether_command::TETHER.active() } {
                         let target = self.pending_tether;
                         sb.push(b"boot-reconnect: starting saved tether...");
+                        sex_pdx::serial_record!("[spindle.tether.boot] auto=1");
                         unsafe {
                             let busy = crate::fetch_command::FETCH.busy()
                                 || crate::update_command::UPDATE.busy()
@@ -800,6 +801,7 @@ mod runtime {
                                     started_tether = true;
                                 } else if unsafe { !crate::tether_command::TETHER.active() } {
                                     sb.push(b"boot-reconnect: starting saved tether...");
+                                    sex_pdx::serial_record!("[spindle.tether.boot] auto=1");
                                     unsafe {
                                         let busy = crate::fetch_command::FETCH.busy()
                                             || crate::update_command::UPDATE.busy()
@@ -811,8 +813,9 @@ mod runtime {
                                 }
                             }
                         }
-                    } else if self.verbose {
-                        sb.push(b"boot-reconnect: no /data/tether.conf found.");
+                    } else {
+                        if self.verbose { sb.push(b"boot-reconnect: no /data/tether.conf found."); }
+                        sex_pdx::serial_record!("[spindle.tether.boot] auto=0 reason=no_conf");
                     }
                     if !started_tether {
                         self.boot = BootPhase::Done;
