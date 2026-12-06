@@ -6,7 +6,8 @@
 // reboots. Prints `[micro] key=value` lines; x17_linux_bench.sh turns them into JSON.
 //
 //   gcc -O2 -static -pthread -o micro micro.c
-//   ./micro [--read FILE] [--save DIR]
+//   ./micro [--read FILE] [--save DIR]      (--only-clock: TSC and uptime, then stop;
+//   --read-bytes N: read only the first N bytes, for a raw device opened read-only)
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -64,6 +65,7 @@ static void *futex_partner(void *arg) {
     return 0;
 }
 
+static unsigned long long read_cap;  /* --read-bytes: stop after this many (a raw device) */
 static void read_file(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) { printf("[micro.note] cannot open %s\n", path); return; }
@@ -72,7 +74,12 @@ static void read_file(const char *path) {
     // `echo 3 > /proc/sys/vm/drop_caches` too, which the script does).
     posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     size_t chunk = 4 << 20; char *buf = malloc(chunk); uint64_t got = 0, t0 = now_ns();
-    for (;;) { ssize_t n = read(fd, buf, chunk); if (n <= 0) break; got += n; }
+    for (;;) {
+        size_t want = chunk;
+        if (read_cap && got + want > read_cap) want = read_cap - got;
+        if (!want) break;
+        ssize_t n = read(fd, buf, want); if (n <= 0) break; got += n;
+    }
     uint64_t ns = now_ns() - t0;
     printf("[micro] name=disk_read bytes=%llu ms=%llu mib_s_x10=%llu\n", (unsigned long long)got,
            (unsigned long long)(ns / 1000000ull), (unsigned long long)(ns ? got * 10ull * 1000000000ull / ns / (1 << 20) : 0));
@@ -102,12 +109,23 @@ static void small_save(const char *dir) {
 
 int main(int argc, char **argv) {
     const char *readp = 0, *saved = 0;
+    int only_clock = argc > 1 && !strcmp(argv[1], "--only-clock");
     for (int i = 1; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--read")) readp = argv[++i];
         else if (!strcmp(argv[i], "--save")) saved = argv[++i];
+        else if (!strcmp(argv[i], "--read-bytes")) read_cap = strtoull(argv[++i], 0, 10);
     }
     khz = tsc_khz();
     printf("[micro] name=tsc khz=%llu\n", (unsigned long long)khz);
+    // The TSC counts from reset: with /proc/uptime read at the same moment this gives how
+    // long firmware and the boot loader took (as `score boot` does on SexOS).
+    {
+        unsigned long long now_ms = __rdtsc() / khz;
+        double up = 0; FILE *f = fopen("/proc/uptime", "r");
+        if (f) { if (fscanf(f, "%lf", &up) != 1) up = 0; fclose(f); }
+        printf("[micro] name=since_reset tsc_ms=%llu uptime_ms=%llu\n", now_ms, (unsigned long long)(up * 1000));
+    }
+    if (only_clock) return 0;
     MEASURE("null_syscall", syscall(SYS_getppid));
     MEASURE("yield", sched_yield());
 
