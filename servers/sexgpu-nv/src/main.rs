@@ -253,6 +253,54 @@ fn observe_sor_bank(bar: &mut Bar0, phase: &str) {
 
 static NVK_DEVICE_INFO: nvk_device_info::Store = nvk_device_info::Store::new();
 
+// GR and PCI facts for device info v2, read once during RM bring-up:
+// bit 63 read, bit 62 queue classes present, bits 0-7 PCI revision,
+// 8-15 SM number, 16-23 SMs per TPC, 24-31 max warps per SM.
+static NVK_GR_FACTS: AtomicU64 = AtomicU64::new(0);
+
+fn record_nvk_gr_facts(s: &mut Session, bar0: &mut Bar0, clock: &mut impl Clock,
+                       info: &rm::StaticInfo, classes: bool) {
+    // Config dword 0x08 (revision, class) through BAR0's PCI config mirror.
+    let class_rev = bar0.read(sex_gpu_nv::regs::PCI_CONFIG_MIRROR + 0x08);
+    let gr = match s.gr_static_info(bar0, clock, info) {
+        Ok(gr) => gr,
+        Err(e) => {
+            log!("[nvidia.nvk.facts] unavailable step=gr_info reason={:?}", e);
+            return;
+        }
+    };
+    let sm = gr.sm().unwrap_or(0);
+    log!("[nvidia.nvk.facts] sm={} sm_version={:#x} max_warps_per_sm={} sm_per_tpc={} litter_gpcs={} litter_tpc_per_gpc={} gpcs={} tpcs={} class_rev={:#010x} queue_classes={}",
+        sm, gr.sm_version, gr.max_warps_per_sm, gr.sm_per_tpc, gr.litter_gpcs, gr.litter_tpc_per_gpc,
+        info.gpcs, info.tpcs, class_rev, classes as u8);
+    if class_rev == u32::MAX || gr.sm_per_tpc > 0xff || gr.max_warps_per_sm > 0xff {
+        return;
+    }
+    let packed = 1 << 63
+        | u64::from(classes) << 62
+        | u64::from(class_rev & 0xff)
+        | u64::from(sm) << 8
+        | u64::from(gr.sm_per_tpc) << 16
+        | u64::from(gr.max_warps_per_sm) << 24;
+    let _ = NVK_GR_FACTS.compare_exchange(0, packed, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+fn nvk_hardware(bars: &n::Bars, info: &rm::StaticInfo) -> Option<nvk_device_info::Hardware> {
+    let packed = NVK_GR_FACTS.load(Ordering::Relaxed);
+    if packed >> 63 == 0 { return None; }
+    Some(nvk_device_info::Hardware {
+        bus: bars.bus,
+        devfn: bars.devfn,
+        revision: packed as u8,
+        classes_present: packed >> 62 & 1 == 1,
+        sm: (packed >> 8) as u8,
+        gpcs: info.gpcs,
+        tpcs: info.tpcs,
+        sm_per_tpc: u32::from((packed >> 16) as u8),
+        max_warps_per_sm: u32::from((packed >> 24) as u8),
+    })
+}
+
 fn nvk_info_epochs() -> Option<nvk_device_info::Epochs> {
     Some(nvk_device_info::Epochs {
         service: sex_pdx::crash_log::self_epoch().ok()?,
@@ -847,10 +895,12 @@ pub extern "C" fn _start() -> ! {
                 if now.service == epochs.service && now.device == epochs.device)
         {
             let boot_bytes = if report.fb_size == report.layout.fb_size { report.fb_size } else { 0 };
+            let hardware = nvk_hardware(&bars, info);
             if let Some(snapshot) = nvk_device_info::Snapshot::from_ga104(
-                epochs, id.vendor, id.product, chip.chipset, boot_bytes, info.fb_length,
+                epochs, id.vendor, id.product, chip.chipset, boot_bytes, info.fb_length, hardware,
             ) {
                 NVK_DEVICE_INFO.publish(snapshot);
+                log!("[nvidia.nvk.facts] published hardware={:?}", hardware);
             }
         }
     }
@@ -1299,9 +1349,11 @@ fn rm_bringup<'m, 'dma>(
     iommu_snapshot("rm_display");
 
     // Class presence is a capability receipt. No channel or engine is created.
+    let mut nvk_classes = false;
     match s.device_classes(bar0, clock, rm::CLIENT, rm::DEVICE) {
         Ok(classes) => {
             let entries = classes.entries();
+            nvk_classes = nvk_device_info::CLASSES.iter().all(|class| entries.contains(class));
             log!("[nvidia.rm.classes] count={} c56f={} c561={} c6b5={} c7b5={} c7c0={}",
                 entries.len(), entries.contains(&0xc56f) as u8, entries.contains(&0xc561) as u8,
                 entries.contains(&0xc6b5) as u8, entries.contains(&0xc7b5) as u8,
@@ -1309,6 +1361,7 @@ fn rm_bringup<'m, 'dma>(
         }
         Err(e) => log!("[nvidia.rm.classes] unavailable reason={:?}", e),
     }
+    record_nvk_gr_facts(&mut s, bar0, clock, &info, nvk_classes);
     report_copy_routes(&mut s, bar0, clock, &info, chip);
     if chip.chipset == 0x174 {
         match s.ga104_head_modes(bar0, clock, chip, &info, &display) {

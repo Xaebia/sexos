@@ -1075,6 +1075,94 @@ impl<'m, 'a> Session<'m, 'a> {
                                  CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE, &[0; 4])?;
         rd32(bytes, 0).ok_or(Error::Gsp("missing copy fault method buffer size"))
     }
+
+    /// GR engine 0's static info list, as the kernel RM reads it in
+    /// kgraphicsLoadStaticInfo (535.113.01 kernel_graphics.c): the internal
+    /// control on the internal subdevice, entries indexed by position.
+    pub fn gr_static_info(&mut self, m: &mut impl Mmio, c: &mut impl Clock,
+                          s: &StaticInfo) -> Result<GrInfo, Error> {
+        let mut request = [0u8; CONTROL_HDR + GR_INFO_PARAMS];
+        let (client, object, cmd) = (s.internal_client, s.internal_subdevice, CTRL_INTERNAL_STATIC_KGR_GET_INFO);
+        control_header(&mut request, client, object, cmd, GR_INFO_PARAMS);
+        let reply = self.call(m, c, FN_GSP_RM_CONTROL, &request)?;
+        if rd32(reply, 0) != Some(client) || rd32(reply, 4) != Some(object) || rd32(reply, 8) != Some(cmd) {
+            return Err(Error::Gsp("unexpected GR info reply"));
+        }
+        match rd32(reply, 12) {
+            Some(0) if rd32(reply, 16) == Some(GR_INFO_PARAMS as u32) && reply.len() == request.len() =>
+                GrInfo::parse(&reply[CONTROL_HDR..]),
+            Some(status) if status != 0 => Err(Error::Rm { what: cmd, status }),
+            _ => Err(Error::Gsp("invalid GR info reply length")),
+        }
+    }
+}
+
+/// NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_INFO (535.113.01 ctrl2080internal.h).
+const CTRL_INTERNAL_STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
+/// NV2080_CTRL_INTERNAL_GR_MAX_ENGINES x NV0080_CTRL_GR_INFO_MAX_SIZE x {index, data}.
+const GR_INFO_ENGINES: usize = 8;
+const GR_INFO_ENTRIES: usize = 0x35;
+const GR_INFO_PARAMS: usize = GR_INFO_ENGINES * GR_INFO_ENTRIES * 8;
+// NV0080_CTRL_GR_INFO_INDEX_* (535.113.01 ctrl0080gr.h).
+const GR_INFO_SM_VERSION: usize = 0x0c;
+const GR_INFO_MAX_WARPS_PER_SM: usize = 0x0d;
+const GR_INFO_LITTER_NUM_GPCS: usize = 0x14;
+const GR_INFO_LITTER_NUM_TPC_PER_GPC: usize = 0x17;
+const GR_INFO_LITTER_NUM_SM_PER_TPC: usize = 0x20;
+
+/// The GR facts NVK sizes its shader memory and dispatch limits by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrInfo {
+    /// NV2080_CTRL_GR_INFO_SM_VERSION_*: 0x806 is SM 8.6.
+    pub sm_version: u32,
+    pub max_warps_per_sm: u32,
+    pub sm_per_tpc: u32,
+    /// Chip design limits ("litter"), not the enabled counts.
+    pub litter_gpcs: u32,
+    pub litter_tpc_per_gpc: u32,
+}
+
+impl GrInfo {
+    fn parse(params: &[u8]) -> Result<Self, Error> {
+        let data = |index: usize| rd32(params, index * 8 + 4).ok_or(Error::Gsp("short GR info list"));
+        Ok(Self {
+            sm_version: data(GR_INFO_SM_VERSION)?,
+            max_warps_per_sm: data(GR_INFO_MAX_WARPS_PER_SM)?,
+            sm_per_tpc: data(GR_INFO_LITTER_NUM_SM_PER_TPC)?,
+            litter_gpcs: data(GR_INFO_LITTER_NUM_GPCS)?,
+            litter_tpc_per_gpc: data(GR_INFO_LITTER_NUM_TPC_PER_GPC)?,
+        })
+    }
+
+    /// Mesa's `sm` number (86 for 0x806), or None for an unknown encoding.
+    pub fn sm(&self) -> Option<u8> {
+        let (major, minor) = (self.sm_version >> 8, self.sm_version & 0xff);
+        if self.sm_version >> 16 != 0 || major == 0 || minor > 9 { return None; }
+        u8::try_from(major * 10 + minor).ok()
+    }
+}
+
+#[cfg(test)]
+mod gr_info_tests {
+    use super::*;
+
+    #[test]
+    fn reads_engine_zero_by_position_and_names_the_sm() {
+        let mut params = [0u8; GR_INFO_PARAMS];
+        for (index, value) in [(0x0c, 0x806), (0x0d, 48), (0x14, 6), (0x17, 8), (0x20, 2)] {
+            wr32(&mut params, index * 8, index as u32);
+            wr32(&mut params, index * 8 + 4, value);
+        }
+        // Engine 1 is ignored.
+        wr32(&mut params, GR_INFO_ENTRIES * 8 + 0x0c * 8 + 4, 0x700);
+        let info = GrInfo::parse(&params).unwrap();
+        assert_eq!(info, GrInfo { sm_version: 0x806, max_warps_per_sm: 48, sm_per_tpc: 2,
+                                  litter_gpcs: 6, litter_tpc_per_gpc: 8 });
+        assert_eq!(info.sm(), Some(86));
+        assert_eq!(GR_INFO_PARAMS, 3392);
+        assert_eq!(GrInfo { sm_version: 0x80a, ..info }.sm(), None);
+        assert_eq!(GrInfo { sm_version: 0, ..info }.sm(), None);
+    }
 }
 
 #[derive(Debug)]
