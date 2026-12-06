@@ -7917,9 +7917,12 @@ dependencies = [
 name = "sex-gl"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libm",
  "naga",
  "pp-rs",
+ "sex-app",
+ "sex-pdx",
 ]
 
 [[package]]
@@ -8048,6 +8051,7 @@ dependencies = [
  "sex-webaudio",
  "sha2 0.10.9",
  "wasmi",
+ "wasmparser 0.228.0",
 ]
 
 [[package]]
@@ -8502,9 +8506,11 @@ name = "sex-web"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "serde_json",
  "sex-canvas",
  "sex-fetch",
  "sex-font",
+ "sex-gl",
  "sex-html",
  "sex-image",
  "sex-js",
@@ -8544,6 +8550,13 @@ version = "0.1.0"
 [[package]]
 name = "sex-xml"
 version = "0.1.0"
+
+[[package]]
+name = "sex-youtube"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "sex-zebra"
@@ -11633,6 +11646,7 @@ dependencies = [
  "sex-uvc",
  "sex-web",
  "sex-webaudio",
+ "sex-youtube",
 ]
 
 [[package]]

@@ -52,6 +52,51 @@ fn is_answer(m: &sex_pdx::PdxMessage) -> bool { m.type_id == 1 && (m.caller_pd =
 /// A message from Shell: keys, pointer, resizes and closes for the main task's window.
 fn is_shell(m: &sex_pdx::PdxMessage) -> bool { m.caller_pd == SHELL && !launch::is_event(m) && !restricted_status::is_event(m) }
 
+/// What [`urgent`] saw arrive.
+#[derive(Clone, Copy, Default)]
+pub struct Urgent {
+    /// Escape was pressed.
+    pub escape: bool,
+    /// A key was pressed with Control or Alt held.
+    pub shortcut: bool,
+    /// Shell asked the window to close.
+    pub close: bool,
+    /// The main button went down here (window pixels).
+    pub press: Option<(i32, i32)>,
+}
+
+/// For a program in the middle of long work that cannot take events (a page script,
+/// a layout): looks at what has arrived for the window `target`/`task` without a
+/// [`Window`] and says whether the person asked for something that should end the
+/// work. Nothing is lost: every message but button-free pointer moves waits in the
+/// mailbox, in order, for the next [`Window::poll`].
+pub fn urgent(target: u32, task: u32) -> Urgent {
+    let mut seen = Urgent::default();
+    while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+        if pages::told(&m) { continue; }
+        if !is_shell(&m) { if is_answer(&m) { mailbox::put(m); } continue; }
+        let args = [m.arg0, m.arg1, m.arg2];
+        if lifecycle::close_requested(m.type_id, m.caller_pd, args, target, task) {
+            seen.close = true;
+        } else if m.type_id == 0x202 && sex_pdx::pixel_region::resize_decode(m.arg0, m.arg1, m.arg2).is_none() {
+            if let Some(p) = sex_pdx::app_pointer::Pointer::decode(m.arg0, m.arg1, m.arg2) {
+                match p.kind {
+                    sex_pdx::app_pointer::Kind::Move => continue,
+                    sex_pdx::app_pointer::Kind::Down { button: 0 } => seen.press = Some((p.x as i32, p.y as i32)),
+                    _ => {}
+                }
+            } else if Key::decode_release(m.arg0, m.arg1, m.arg2).is_none() {
+                if let Some(k) = Key::decode(m.arg0, m.arg1, m.arg2) {
+                    if k.code == 0x01 { seen.escape = true; }
+                    if k.control || k.alt { seen.shortcut = true; }
+                }
+            }
+        }
+        mailbox::put(m);
+    }
+    seen
+}
+
 pub enum Event {
     Key(Key),
     /// A key pressed in this window went up (a modifier's too): the same key the press
@@ -90,6 +135,7 @@ pub struct Window {
     sequence: u32,
     /// The pixel area Shell last reported.
     size: (usize, usize),
+    fullscreen: bool,
     /// Events that arrived while a file request waited for its answer.
     held: [Option<Event>; 16],
 }
@@ -260,6 +306,7 @@ impl Window {
             region,
             sequence: if combined { 1 } else { 0 },
             size: (w as usize, h as usize),
+            fullscreen: false,
             held: [const { None }; 16],
         };
         if !combined {
@@ -382,6 +429,11 @@ impl Window {
                 self.size = (w as usize, h as usize);
                 return Some(Event::Resize { width: w as usize, height: h as usize });
             }
+            if let Some(enabled) = sex_pdx::fullscreen::decode_state(m.arg0, m.arg1, m.arg2) {
+                self.fullscreen = enabled;
+                sex_pdx::serial_record!("[app.fullscreen] target={} active={}", self.target, enabled as u8);
+                return Some(Event::Resize { width: self.size.0, height: self.size.1 });
+            }
         }
         if m.type_id == 0x202 {
             if let Some(p) = sex_pdx::app_pointer::Pointer::decode(m.arg0, m.arg1, m.arg2) { return Some(Event::Pointer(p)); }
@@ -412,6 +464,32 @@ impl Window {
             let _ = sex_pdx::sys_wait_self_ticks(MAILBOX_LOOK_TICKS);
         }
     }
+    /// Whether Shell has confirmed exclusive display of this window.
+    pub fn fullscreen(&self) -> bool { self.fullscreen }
+
+    /// Ask Shell to enter or exit fullscreen. The return value reports request
+    /// delivery. Shell publishes actual state with a viewport redraw event.
+    pub fn request_fullscreen(&self, enabled: bool) -> bool {
+        pdx_call_checked(SLOT_SHELL, sex_pdx::fullscreen::OP_REQUEST, enabled as u64, 0, 0).is_ok()
+    }
+
+    /// Ask for full screen (a game: no title bar, no SilkBar) or leave it, waiting
+    /// out a Shell that is not ready yet (games ask right after opening their window).
+    /// Same wire as `request_fullscreen`; the x17 tree's sex-sdl uses this one.
+    pub fn set_fullscreen(&self, on: bool) -> bool {
+        for _ in 0..64 {
+            match pdx_call_checked(SLOT_SHELL, sex_pdx::fullscreen::OP_REQUEST, on as u64, 0, 0) {
+                Ok(_) => return true,
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// This window's Shell surface id (what a Vulkan surface names, `VK_SEXOS_surface`).
+    pub fn surface(&self) -> u64 { self.surface }
+
     /// The next key or close if one is already waiting, otherwise `None` at once.
     /// Button-free pointer moves already queued behind one are folded into the newest, so a
     /// program that draws on each event draws once per burst, not once per move.
@@ -2301,6 +2379,15 @@ pub mod net {
         let (family, b) = w::address_of(bytes)?;
         Some(if family == w::FAMILY_V4 { IpAddr::V4(b.try_into().ok()?) } else { IpAddr::V6(b.try_into().ok()?) })
     }
+    fn resolved_addresses(reply: (u8, u32), data: &[u8]) -> Result<[Option<IpAddr>; 2], Error> {
+        let n = ok(reply)? as usize;
+        let mut addresses = [None; 2];
+        for (slot, bytes) in addresses.iter_mut().take(n).zip(data.chunks_exact(w::ADDRESS_BYTES)) {
+            *slot = ip_of(bytes);
+        }
+        addresses[0].ok_or(Error::NoName)?;
+        Ok(addresses)
+    }
     fn endpoint(bytes: &[u8]) -> Option<(IpAddr, u16)> { Some((ip_of(bytes)?, u16::from_be_bytes([*bytes.get(17)?, *bytes.get(18)?]))) }
     /// Lets a flow number go without telling the service (it holds nothing under it).
     fn release(flow: Flow) { FLOWS_HELD[flow.0 as usize / 64].fetch_and(!(1u64 << (flow.0 % 64)), Ordering::AcqRel); }
@@ -2796,7 +2883,7 @@ pub mod net {
     pub struct Exchange {
         flow: Flow, get_head: bool, raw: alloc::vec::Vec<u8>, cap: usize, max: usize,
         head_end: Option<usize>, framing: Option<sex_fetch::Framing>, chunks: sex_fetch::ChunkScan,
-        began: u64, start: u64, idle: u32, calls: u32, empty: u32, peer_done: bool, whole: bool,
+        began: u64, start: u64, last_poll: u64, idle: u32, calls: u32, empty: u32, peer_done: bool, whole: bool,
         setup: Setup, host: alloc::string::String, port: u16, tls: bool, out: alloc::vec::Vec<u8>,
         /// Where the name led, in the order to try, and which one is being tried.
         addresses: [Option<IpAddr>; 2], trying: usize, connect_at: u64,
@@ -2809,6 +2896,20 @@ pub mod net {
         /// The Leeloo keychain entry the request names (`{{secret NAME}}`), and whether
         /// Files has authorized this flow for it.
         secret: Option<(alloc::string::String, bool)>,
+        timing: ExchangeTiming,
+    }
+    #[path = "net_exchange_timing.rs"]
+    mod exchange_timing;
+    use exchange_timing::{ExchangePhase, ExchangeTiming};
+    fn exchange_phase(setup: Setup) -> ExchangePhase {
+        match setup {
+            Setup::Up => ExchangePhase::Up,
+            Setup::Resolve { .. } => ExchangePhase::Dns,
+            Setup::Connect { .. } => ExchangePhase::Connect,
+            Setup::Tls { .. } => ExchangePhase::Tls,
+            Setup::Send { .. } => ExchangePhase::Send,
+            Setup::Done => ExchangePhase::Receive,
+        }
     }
     /// Connections whose last reply ended cleanly and that the site keeps open: host,
     /// port, TLS, the flow, and since when it has been idle.
@@ -2883,10 +2984,12 @@ pub mod net {
             let kept = idle.iter().rposition(|e| e.0 == host && e.1 == port && e.2 == tls).map(|i| idle.remove(i).3);
             let flow = match kept { Some(f) => f, None => take_flow()? };
             let now = sex_pdx::get_ticks();
+            let setup = if kept.is_some() { Setup::Send { at: 0 } } else { Setup::Up };
             Ok(Exchange { flow, get_head, raw: alloc::vec::Vec::new(), cap, max,
-                head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
-                setup: if kept.is_some() { Setup::Send { at: 0 } } else { Setup::Up }, host: alloc::string::String::from(host), port, tls, out, addresses: [None; 2], trying: 0, connect_at: 0,
-                reused: kept.is_some(), body_end: None, drained: 0, secret: None })
+                head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, last_poll: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
+                setup, host: alloc::string::String::from(host), port, tls, out, addresses: [None; 2], trying: 0, connect_at: 0,
+                reused: kept.is_some(), body_end: None, drained: 0, secret: None,
+                timing: ExchangeTiming::new(exchange_phase(setup), now) })
         }
         /// A kept connection that failed before any reply byte: the site had closed it.
         /// Start over on a new one (as browsers do), once.
@@ -2898,6 +3001,8 @@ pub mod net {
             // A keychain grant was for the old flow.
             if let Some((_, authorized)) = self.secret.as_mut() { *authorized = false; }
             self.setup = Setup::Up;
+            self.timing.enter(ExchangePhase::Up, sex_pdx::get_ticks());
+            self.timing.retries += 1;
             self.peer_done = false;
             self.began = sex_pdx::get_ticks();
             Ok(())
@@ -2916,28 +3021,31 @@ pub mod net {
                         self.setup = match known { Some(a) => { self.addresses = a; self.trying = 0; Setup::Connect { asked: false } } None => Setup::Resolve { asked: false } };
                     } else { moved = false; }
                 }
-                Setup::Resolve { asked: false } => {
+                Setup::Resolve { asked } => {
                     let held = unsafe { *core::ptr::addr_of!(RESOLVING) };
-                    if held.is_some_and(|f| f != flow) { moved = false; }
+                    if !asked && held.is_some_and(|f| f != flow) { moved = false; }
                     else {
-                        region()?[..self.host.len()].copy_from_slice(self.host.as_bytes());
-                        let r = call(window, w::RESOLVE_ALL, self.host.len() as u64)?;
-                        if r.0 == w::BUSY { moved = false; } else { ok(r)?; unsafe { RESOLVING = Some(flow); } self.setup = Setup::Resolve { asked: true }; }
-                    }
-                }
-                Setup::Resolve { asked: true } => {
-                    let r = call(window, w::RESOLVE_ALL, 0)?;
-                    if r.0 == w::WAIT { moved = false; }
-                    else {
-                        unsafe { RESOLVING = None; }
-                        let n = ok(r)? as usize;
-                        let region = region()?;
-                        self.addresses = [None; 2];
-                        for (i, slot) in self.addresses.iter_mut().enumerate().take(n) { *slot = ip_of(&region[i * w::ADDRESS_BYTES..]); }
-                        if self.addresses[0].is_none() { return Err(Error::NoName); }
-                        remember(&self.host, self.addresses);
-                        self.trying = 0;
-                        self.setup = Setup::Connect { asked: false };
+                        let data = region()?;
+                        let len = if asked { 0 } else {
+                            data[..self.host.len()].copy_from_slice(self.host.as_bytes());
+                            self.host.len() as u64
+                        };
+                        let reply = call(window, w::RESOLVE_ALL, len);
+                        if asked && !matches!(reply, Ok((w::WAIT, _))) { unsafe { RESOLVING = None; } }
+                        match reply? {
+                            (w::BUSY, _) if !asked => moved = false,
+                            (w::WAIT, _) => {
+                                unsafe { RESOLVING = Some(flow); }
+                                self.setup = Setup::Resolve { asked: true };
+                                moved = !asked;
+                            }
+                            reply => {
+                                self.addresses = resolved_addresses(reply, data)?;
+                                remember(&self.host, self.addresses);
+                                self.trying = 0;
+                                self.setup = Setup::Connect { asked: false };
+                            }
+                        }
                     }
                 }
                 Setup::Connect { asked: false } => {
@@ -3010,11 +3118,23 @@ pub mod net {
                 Setup::Done => {}
             }
             if moved { self.idle = 0; self.began = sex_pdx::get_ticks(); } else { self.idle += 1; }
+            self.timing.enter(exchange_phase(self.setup), sex_pdx::get_ticks());
             Ok(())
         }
         /// Polls in a row that found nothing new; a caller with nothing else to do
         /// yields while this is small and sleeps once it grows.
         pub fn idle(&self) -> u32 { self.idle }
+        /// The transport operation being polled, including when it just failed.
+        pub fn phase(&self) -> &'static str {
+            match exchange_phase(self.setup) {
+                ExchangePhase::Up => "up",
+                ExchangePhase::Dns => "dns",
+                ExchangePhase::Connect => "connect",
+                ExchangePhase::Tls => "tls",
+                ExchangePhase::Send => "send",
+                ExchangePhase::Receive => "receive",
+            }
+        }
         /// Bytes of the reply so far, before decoding.
         pub fn received(&self) -> usize { self.raw.len() }
         fn enough(&mut self) -> bool {
@@ -3039,8 +3159,22 @@ pub mod net {
         /// closed); the flow is closed then. An error closes it too.
         pub fn poll(&mut self, window: &mut Window) -> Result<bool, Error> {
             if self.whole { return Ok(true); }
-            // Sixty seconds without a byte is too slow; a long download that keeps moving is not.
-            if sex_pdx::get_ticks().saturating_sub(self.began) > 60_000 { self.cancel(window); return Err(Error::TooSlow); }
+            let now = sex_pdx::get_ticks();
+            let gap = now.saturating_sub(core::mem::replace(&mut self.last_poll, now));
+            let idle = now.saturating_sub(self.began);
+            let phase = self.phase();
+            let result = self.poll_ready(window);
+            if idle > 60_000 {
+                // Setup and receive advance began on progress. A peer close gets
+                // one final read for bytes that arrived with the close.
+                let expired = result == Ok(false) && !self.peer_done && now.saturating_sub(self.began) > 60_000;
+                sex_pdx::serial_record!("[net.poll.deadline] flow={} phase={} gap_ms={} idle_ms={} expired={}",
+                    self.flow.0, phase, gap, idle, expired as u8);
+                if expired { self.cancel(window); return Err(Error::TooSlow); }
+            }
+            result
+        }
+        fn poll_ready(&mut self, window: &mut Window) -> Result<bool, Error> {
             if self.setup != Setup::Done {
                 if let Err(e) = self.set_up(window) {
                     if self.reused { self.fresh(window)?; return Ok(false); }
@@ -3057,6 +3191,7 @@ pub mod net {
             };
             self.calls += 1;
             if k > 0 {
+                self.timing.first_byte(sex_pdx::get_ticks());
                 let take = k.min(self.cap.saturating_sub(self.raw.len() + self.drained));
                 let region = region().map_err(|e| { self.cancel(window); e })?;
                 self.raw.extend_from_slice(&region[..take]);
@@ -3077,7 +3212,12 @@ pub mod net {
             self.idle += 1;
             Ok(false)
         }
+        /// A person's explicit pause stops RECEIVE calls. Exclude that time
+        /// from the 60-second no-byte deadline when the same flow resumes.
+        pub fn resume_after_pause(&mut self) { self.began = sex_pdx::get_ticks(); }
         fn end(&mut self, window: &mut Window) {
+            // Take the transfer end timestamp before closing or parking the flow.
+            let now = sex_pdx::get_ticks();
             self.whole = true;
             // Keep the connection when the reply ended exactly where its framing said and
             // the site keeps it open; otherwise let it go.
@@ -3090,12 +3230,24 @@ pub mod net {
             } else {
                 close(window, self.flow);
             }
-            sex_pdx::serial_record!("[net.receive.stats] bytes={} calls={} empty={} ticks={} flow={} reused={} kept={}", self.raw.len(), self.calls, self.empty, sex_pdx::get_ticks() - self.start, self.flow.0, self.reused as u8, keep as u8);
+            sex_pdx::serial_record!("[net.receive.stats] bytes={} calls={} empty={} ticks={} flow={} reused={} kept={} retry={} up_ms={} dns_ms={} connect_ms={} tls_ms={} send_ms={} first_byte_ms={} body_ms={}", self.raw.len() + self.drained, self.calls, self.empty, now.saturating_sub(self.start), self.flow.0, self.reused as u8, keep as u8, self.timing.retries, self.timing.up, self.timing.dns, self.timing.connect, self.timing.tls, self.timing.send, self.timing.first_byte_wait(), self.timing.body_time(now));
+        }
+        /// Tighten the response limit when navigation discovers the body is media.
+        /// Keep the decompressor and the transport under the same limits as a fresh exchange.
+        pub fn limit_body(&mut self, max: usize) {
+            self.max = self.max.min(max);
+            self.cap = self.cap.min(max.saturating_add(sex_fetch::HEAD_MAX).saturating_add(max / 8 + 4096));
         }
         /// The reply's head, once it has arrived.
         pub fn head(&self) -> Option<sex_fetch::Head> {
             self.head_end?;
             sex_fetch::parse_head(&self.raw).ok().flatten().map(|(h, _)| h)
+        }
+        /// Chunked transport bytes received so far, including framing. The caller
+        /// uses an independent ChunkScan to deliver payload while poll tracks EOF.
+        pub fn chunked_body(&self) -> Option<&[u8]> {
+            if self.framing != Some(sex_fetch::Framing::Chunked) { return None; }
+            self.raw.get(self.head_end?..)
         }
         /// For a reply whose body can be used as it arrives (a length or an until-close
         /// body, not compressed, not chunked): moves the body bytes that came since the
@@ -3145,9 +3297,10 @@ pub mod net {
             let flow = take_flow()?;
             let now = sex_pdx::get_ticks();
             let ex = Exchange { flow, get_head: false, raw: alloc::vec::Vec::new(), cap: usize::MAX, max: usize::MAX,
-                head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
+                head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, last_poll: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
                 setup: Setup::Up, host: alloc::string::String::from(host), port, tls, out: first, addresses: [None; 2], trying: 0, connect_at: 0,
-                reused: false, body_end: None, drained: 0, secret: None };
+                reused: false, body_end: None, drained: 0, secret: None,
+                timing: ExchangeTiming::new(ExchangePhase::Up, now) };
             Ok(Duplex { ex, sent_first: false })
         }
         /// True once connected and the first bytes are sent.
