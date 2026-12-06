@@ -15,3 +15,5 @@ hyperfine. The same programs are also in the Deluxe image's program store.
 TUI ports (lane L20): btm (bottom), on crossterm's and sysinfo's SexOS backends
 (vendor/crossterm-0.29.0, vendor/sysinfo-0.39.6); `scripts/tui_ports_gate.py` grafts it
 and runs it full screen in Term.
+
+yazi (`^yazi` in Term) on the same backends plus Lua 5.5 through mlua.

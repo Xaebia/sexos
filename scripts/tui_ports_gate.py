@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Rust terminal (TUI) ports (lane L20): bottom grafts from Patchwork and runs full screen
-in Term, on crossterm's and sysinfo's SexOS backends.
+"""Rust terminal (TUI) ports (lane L20): bottom and yazi graft from Patchwork and run full
+screen in Term, on crossterm's and sysinfo's SexOS backends (yazi also on Lua 5.5 through
+mlua and tokio::process).
 
 * Patchwork: the host packs `btm` (sex-packages/patchwork/btm.manifest) and serves the
   signed catalog; Spindle types `pkg trust`, `pkg refresh`, `pkg get btm`.
@@ -11,6 +12,9 @@ in Term, on crossterm's and sysinfo's SexOS backends.
   columns) and a CPU row per core (sysinfo's SexOS backend, syscall 87).
 * `q` (read through crossterm's SexOS event source) ends bottom with status 0, and Term
   is back in its cooked mode.
+* yazi: `^yazi --version` (`^` passes Term's own built-in file manager by), then
+  `^yazi /data/tui` full screen: Term in raw mode, the folder's file drawn, `q` quits
+  with status 0.
 
 Output must reach the serial record; nothing panics or aborts."""
 import argparse,functools,http.server,re,shutil,threading,time
@@ -24,8 +28,9 @@ from patchwork_pack import pack,sexpkg
 from install_program import install
 ROOT=Path(__file__).resolve().parents[1]
 SURFACE={int(a):int(b)for a,b in re.findall(r'app: App::Program, ordinal: \d+, target: (\d+), surface: (\d+)',(ROOT/'crates/sex-pdx/src/app_catalog.rs').read_text())}
-TOOLS=['btm']
-VERSIONS={'btm':'0.15.0'}
+TOOLS=['btm','yazi']
+VERSIONS={'btm':'0.15.0','yazi':'26.5.6'}
+SHIFTED={'^':'6'}
 KEYS={' ':'spc','.':'dot','/':'slash','-':'minus','=':'equal',',':'comma',';':'semicolon'}
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -61,7 +66,10 @@ def main():
  def do(line,pattern,timeout=600):
   s=len(t());type_line(line);return g['wait'](pattern,s,timeout)
  def keys(text):
-  for k in text:q.key(KEYS.get(k,k));time.sleep(.05)
+  for k in text:
+   if k in SHIFTED:q.cmd('send-key',{'keys':[{'type':'qcode','data':'shift'},{'type':'qcode','data':SHIFTED[k]}],'hold-time':80})
+   else:q.key(KEYS.get(k,k))
+   time.sleep(.05)
  def term_line(line):keys(line);q.key('ret')
  def ran(name,code,s,timeout=300):
   m=g['wait'](rf'\[term\.job\.exit\] name={name} code=(-?\d+)\n',s,timeout);assert m[1]==str(code),m[0];time.sleep(1)
@@ -69,6 +77,11 @@ def main():
   g['wait'](r'\[app.private.retired\] target=41 ',0,120);time.sleep(2)
   do(f'pkg trust {key}',r'\[files\.pkg\.trusted\] key='+key[:16])
   do(f'pkg refresh {base}store',rf'\[files\.pkg\.catalog\] packages={len(TOOLS)}\n')
+  # A folder for yazi to show.
+  s=len(t());type_line('mkdir /data/tui')
+  g['wait'](r'\[spindle\.fs\.result\] kind=3 status=0 ',s,60)
+  s=len(t());type_line('write /data/tui/hello-yazi.txt hi')
+  g['wait'](r'\[spindle\.fs\.result\] kind=8 status=0 ',s,60)
   for prog in TOOLS:
    m=do(f'pkg get {prog}',r'\[files\.pkg\.(refused|installed)\] ([^\n]*)\n')
    assert m[1]=='installed' and f'name={prog} ' in m[2] and f'program={prog} upgrade=0' in m[2],m[0]
@@ -93,6 +106,19 @@ def main():
   for word in ('CPU','RAM','PID','CPU%'):assert word in drawn,f'btm drew no {word!r}'
   r=len(t());keys('q');ran('btm',0,r,120)
   assert re.search(r'\[term\.native\.mode\] name=btm mode=0\n',t()[s:]),'btm left Term in raw mode'
+  # yazi: Lua presets, the folder listing, q quits.
+  term_line('clear');s=len(t());term_line('^yazi --version')
+  g['wait'](r'\[std\.out\] Yazi '+re.escape(VERSIONS['yazi']),s,300);ran('yazi',0,s)
+  term_line('clear');s=len(t());term_line('^yazi /data/tui')
+  g['wait'](r'\[files\.console\.attached\] ',s,240)
+  g['wait'](r'\[term\.native\.mode\] name=yazi mode=7\n',s,120)
+  time.sleep(10)
+  drawn=re.sub(r'\x1b\[[0-9;?]*[ -/]*[@-~]','',''.join(re.findall(r'\[std\.out\] ([^\n]*)\n',t()[s:])))
+  print(drawn[-3000:],flush=True)
+  q.cmd('screendump',{'filename':str(a.out/'yazi.ppm')})
+  assert 'hello-yazi.txt' in drawn,'yazi drew no hello-yazi.txt'
+  r=len(t());keys('q');ran('yazi',0,r,120)
+  assert re.search(r'\[term\.native\.mode\] name=yazi mode=0\n',t()[s:]),'yazi left Term in raw mode'
   text=t();assert 'KERNEL PANIC' not in text and '[std.abort]' not in text and 'KERNEL PAGE FAULT' not in text and 'panicked at' not in text
   print({'ok':True,'grafted':TOOLS,'term':(cols,rows)})
  finally:
