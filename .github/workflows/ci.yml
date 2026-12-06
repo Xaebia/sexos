@@ -549,10 +549,11 @@ jobs:
       run: |
         # About 40 crates: minutes with KVM, far longer under emulation.
         if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm || true; fi
+        export SEXOS_GATE_CORES=4
         if [ -w /dev/kvm ] && grep -qw pku /proc/cpuinfo; then
-          export SEXOS_GATE_ACCEL=kvm SEXOS_GATE_CPU=host SEXOS_GATE_CORES=4
+          export SEXOS_GATE_ACCEL=kvm SEXOS_GATE_CPU=host
         else
-          echo "[selfbuild] no usable KVM with protection keys on this runner; emulating"
+          echo "[selfbuild] no usable KVM with protection keys on this runner; emulating 4 cores"
         fi
         timeout --signal=TERM --kill-after=1m 170m \
           python3 scripts/selfbuild/cargo_program_gate.py \

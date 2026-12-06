@@ -70,3 +70,8 @@ for `--print=sysroot`, and upstream's unsupported fallback panics.
 target spec to load without `-Zunstable-options`; CLI JSON target paths remain
 gated. Stage `target.json` under `/sysroot/lib/rustlib/x86_64-sex-std` in the
 compiler's private filesystem.
+
+`0018-same-version-text-as-the-pinned-toolchain.patch` drops bootstrap's "(built from
+a source tarball)" note, so the SexOS compiler's version text equals the pinned
+toolchain's and it accepts a std sysroot that toolchain built (the first native
+`cargo build` of a std program stopped at E0514 without it).

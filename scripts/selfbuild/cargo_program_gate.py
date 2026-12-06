@@ -34,6 +34,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+# Before the imports: lua_gate sets a 20 minute bound for whoever has none.
+os.environ.setdefault("SEXOS_GATE_BOUND", "9000")
 from install_program import fits, install  # noqa: E402
 from key_bytes import scan  # noqa: E402
 from lua_gate import qcodes  # noqa: E402
@@ -101,7 +103,6 @@ def main() -> None:
     install(disk, [("rustc", tools["rustc"])])
     os.environ["SEXOS_GATE_NIC"] = "-netdev user,id=n0 -device e1000e,netdev=n0"
     os.environ.setdefault("SEXOS_GATE_MEMORY", "6G")
-    os.environ.setdefault("SEXOS_GATE_BOUND", "9000")
     guest = boot(args.iso, disk, args.out, "cargo-program", "1280x800")
     try:
         text, qmp = guest["text"], guest["q"]

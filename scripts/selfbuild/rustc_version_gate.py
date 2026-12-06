@@ -61,6 +61,10 @@ def main() -> None:
         ]
         if not all(any(line.startswith(value) for line in output) for value in required):
             raise AssertionError(f"rustc version output incomplete: {output!r}")
+        # The version text must equal the pinned toolchain's, or this compiler refuses
+        # libraries that toolchain built (patches/rustc-sexos/0018).
+        if any("source tarball" in line for line in output):
+            raise AssertionError(f"rustc version carries the source tarball note: {output!r}")
         result = {
             "ok": True,
             "rustc_bytes": len(image),
