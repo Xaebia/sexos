@@ -23,7 +23,7 @@ echo "NVK for SexOS built: $(ar t "$out/mesa-build/src/nouveau/vulkan/libnvk.a" 
 # Link it into a SexOS program. Until the program runtime has everything Mesa
 # needs, this lists what is missing (for the shared C/C++ toolchain work) and
 # does not fail the build; set NVK_LINK_REQUIRED=1 once the list is empty.
-if ninja -C "$out/mesa-build" -j "${JOBS:-4}" src/nouveau/vulkan/nvk_sexos_link_check > "$out/nvk-link.log" 2>&1; then
+if ninja -C "$out/mesa-build" -k 0 -j "${JOBS:-4}" src/nouveau/vulkan/nvk_sexos_link_check > "$out/nvk-link.log" 2>&1; then
     echo "NVK for SexOS links into a program: $out/mesa-build/src/nouveau/vulkan/nvk_sexos_link_check"
 else
     grep -oE "undefined symbol: .*" "$out/nvk-link.log" | sed 's/undefined symbol: //' | sort -u > "$out/nvk-link-missing.log"

@@ -321,6 +321,24 @@ index 5e0572b..b4d397e 100644
  
  VkResult
  nvkmd_dev_alloc_mapped_mem(struct nvkmd_dev *dev,
+diff --git a/src/util/u_debug.h b/src/util/u_debug.h
+index ff10e3b..2c94c9f 100644
+--- a/src/util/u_debug.h
++++ b/src/util/u_debug.h
+@@ -404,7 +404,12 @@ __normal_user(void)
+ #endif
+ }
+ 
+-#ifndef HAVE_SECURE_GETENV
++#if !defined(HAVE_SECURE_GETENV) && defined(__sexos__)
++/* The C headers may declare it (C++ builds define _GNU_SOURCE) while the
++ * program runtime does not have it: SexOS has no set-id programs.
++ */
++#define secure_getenv(name) getenv(name)
++#elif !defined(HAVE_SECURE_GETENV)
+ static inline char *secure_getenv(const char *name)
+ {
+    return getenv(name);
 diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
 index ac22917..bc84d3d 100644
 --- a/src/vulkan/runtime/vk_image.c
