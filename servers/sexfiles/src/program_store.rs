@@ -22,7 +22,7 @@ const TERMINAL: &[u8] = b"spindle";
 pub fn load(name: [u64; 2], requester: u32) -> u64 {
     // A run with arguments arrives as a ticket for `/bin/NAME`; without that file it is
     // the store's program NAME, still with its arguments.
-    match try_load(name,true,requester) { Ok(len) => store::loaded(len), Err(error) => { crate::fs_service::load_failed(); store::failed(error) } }
+    match try_load(name,true,requester) { Ok(len) => store::loaded_with_rights(len, crate::fs_service::loaded_network_right()), Err(error) => { crate::fs_service::load_failed(); store::failed(error) } }
 }
 /// Image bytes only: never consume an unrelated prepared ticket or loaded latch.
 pub fn load_unbound(name:[u64;2])->u64 {

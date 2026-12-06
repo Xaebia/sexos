@@ -12,6 +12,7 @@ extern crate alloc;
 
 mod a11y_settings;
 mod about;
+mod app_rights_view;
 mod candy_gui;
 mod facts;
 mod l10n;

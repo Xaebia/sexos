@@ -621,7 +621,7 @@ mod tests {
         m.clear_search();
         for c in b"abacus" { m.type_char(*c); }
         let (rows, n) = m.rows();
-        assert_eq!((n, KEYS[rows[0].key].id, KEYS[rows[1].key].id), (2, id::STARTUP, id::NOTIFY_HIDDEN));
+        assert_eq!((n, KEYS[rows[0].key].id, KEYS[rows[1].key].id, KEYS[rows[2].key].id), (3, id::STARTUP, id::NOTIFY_HIDDEN, id::NETWORK_APPS));
     }
 
     #[test]
@@ -647,10 +647,12 @@ mod tests {
         let n = render(&m, &mut buf);
         assert!(core::str::from_utf8(&buf[..n]).unwrap().contains("No grafted program asks for anything."));
         m.set_extra(b"chello  network  allowed\nchello  microphone  not asked yet\n", 2);
-        // Two settings (first-run answers), then two program rows.
+        // Two settings (first-run answers), a switch per shipped app for the network,
+        // then two program rows.
         assert_eq!(m.selected().unwrap().id, id::FIRST_RUN_NETWORK);
-        for _ in 0..5 { m.move_row(true); }
-        assert_eq!((m.row, m.extra_row(), m.selected().is_none()), (3, Some(1), true));
+        let settings = 2 + sex_config::app_rights::apps().count();
+        for _ in 0..settings + 5 { m.move_row(true); }
+        assert_eq!((m.row, m.extra_row(), m.selected().is_none()), (settings + 1, Some(1), true));
         assert!(matches!(m.step(true, false), Change::None));
         m.move_row(false);
         let n = render(&m, &mut buf);
@@ -659,7 +661,7 @@ mod tests {
         assert!(text.contains("> chello  network  allowed <>"), "{text}");
         // Fewer rows later: the choice stays on the page.
         m.set_extra(b"", 0);
-        assert_eq!((m.row, m.extra_row()), (1, None));
+        assert_eq!((m.row, m.extra_row()), (settings - 1, None));
         // Search hides program rows.
         m.type_char(b'z');
         assert!(!m.on_privacy());

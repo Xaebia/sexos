@@ -89,6 +89,19 @@ pub(crate) unsafe fn record_spawn_poll(){
 static mut PROGRAM_BIND_PENDING: bool = false;
 /// The person asked for the run being started to reach the network.
 pub(crate) static mut PROGRAM_NETWORK: bool = false;
+/// The run being read is the Shell's own start (Spotlight, the launcher, the SilkBar):
+/// for a shipped app the person's Settings decide its network, not the caller's guess.
+static mut PROGRAM_OWN: bool = false;
+/// Files' answer carries what Settings let the program do (`sex_config::app_rights`).
+/// The person's own starts take it as it is; a run Spindle or a program asked for keeps
+/// any network it was already given (`run +net`) and gains it where Settings allow.
+unsafe fn apply_settings_rights(reply:u64){
+    let own=core::mem::take(&mut *core::ptr::addr_of_mut!(PROGRAM_OWN));
+    let Some(allowed)=sex_pdx::program_store::reply_network(reply)else{return};
+    let before=PROGRAM_NETWORK;
+    if own{PROGRAM_NETWORK=allowed;}else if allowed{PROGRAM_NETWORK=true;}
+    sex_pdx::serial_record!("[shell.program.rights] own={} settings_network={} asked={} network={}",own as u8,allowed as u8,before as u8,PROGRAM_NETWORK as u8);
+}
 /// Files may then serve the program its own folder, and the network service talk to
 /// it if the person asked, for this run alone.
 fn program_bind(target:u32,task:u32){
@@ -282,7 +295,7 @@ pub(crate) unsafe fn shell_launch_message(msg:&sex_pdx::PdxMessage)->bool{
             // Files loads a program's ticket only for the program that prepared it.
             let(status,_)=pdx_call(store::SHELL_ROUTE_SLOT,store::OP,store::TICKET,ticket,caller as u64);
             if status!=0{refuse(store::IMAGE_BUSY,"files_busy");return true}
-            PROGRAM_READING=true;PROGRAM_NETWORK=network;LAUNCH_ASKER=Some((caller,task,cookie));LAUNCH_HIDDEN=flags&store::RUN_HIDDEN!=0;
+            PROGRAM_READING=true;PROGRAM_NETWORK=network;PROGRAM_OWN=false;LAUNCH_ASKER=Some((caller,task,cookie));LAUNCH_HIDDEN=flags&store::RUN_HIDDEN!=0;
             sex_pdx::serial_record!("[shell.launch.asked] parent={} task={} cookie={} network={}",caller,task,cookie,network as u8);
         },
     }
@@ -326,6 +339,7 @@ pub(crate) unsafe fn program_start_own(name:[u64;2])->bool{
     PROGRAM_READING=pdx_call(store::SHELL_ROUTE_SLOT,store::OP,name[0],name[1],0).0==0;
     if PROGRAM_READING { bg_apps_glue::note_own_launch(name); }
     PROGRAM_NETWORK=false;PROGRAM_LAUNCHER=None;PROGRAM_TICKET=0;PROGRAM_SCENE=None;
+    PROGRAM_OWN=PROGRAM_READING;
     PROGRAM_READING
 }
 /// Spindle's `run NAME`, and Files' answer once it has read the file.
@@ -342,7 +356,7 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
         if PROGRAM_READING||restricted_routes::busy()||RECORD_SPAWN_LEFT!=0{sex_pdx::serial_record!("[shell.records.denied] reason=busy");return true}
         let(status,_)=pdx_call(store::SHELL_ROUTE_SLOT,store::OP,msg.arg0,msg.arg1,0);
         PROGRAM_READING=status==0;
-        RECORD_SPAWN_WANTED=if status==0{msg.arg2}else{0};
+        RECORD_SPAWN_WANTED=if status==0{msg.arg2}else{0};PROGRAM_OWN=false;
         return true;
     }
     if msg.type_id==store::OP_STOP_ATTACHED {
@@ -368,6 +382,7 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
         if PROGRAM_READING&&!by_program{bg_apps_glue::note_own_launch([msg.arg0,msg.arg1]);}
         // A terminal's run reaches the network only when the terminal asks (`ssh`) and the
         // terminal itself was allowed it, as a launched child inherits it (NETWORK_RUNS).
+        PROGRAM_OWN=false;
         PROGRAM_NETWORK=status==0&&msg.arg2&store::RUN_NETWORK!=0&&(!by_program||NETWORK_RUNS.contains(&Some((msg.caller_pd,msg.caller_task))));
         PROGRAM_LAUNCHER=if status==0&&by_program{running_task(msg.caller_pd).map(|t|(msg.caller_pd,t))}else{None};
         // A restored run's workspace, and the ticket Spindle keeps the session by: Spindle's runs only.
@@ -386,7 +401,8 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
         RECORD_SPAWN_WANTED=0;
         return true;
     }
-    let len=match result{Ok(len)=>len,Err(error)=>{sex_pdx::serial_record!("[shell.program.denied] reason=store error={}",error);program_refused(error);return true}};
+    let len=match result{Ok(len)=>len,Err(error)=>{PROGRAM_OWN=false;sex_pdx::serial_record!("[shell.program.denied] reason=store error={}",error);program_refused(error);return true}};
+    apply_settings_rights(msg.arg0);
     let Some((row,slot,state))=program_free_row()else{sex_pdx::serial_record!("[shell.program.denied] reason=no_free_row");program_refused(store::NO_FREE_ROW);return true};
     launcher_focus_discard();
     let loaded=a::load_program(slot,len);
