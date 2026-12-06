@@ -123,6 +123,7 @@ pub fn save<D: Device>(fs: &mut Fs<'static, D>, from: &[u8], to: &[u8], kind: u8
         match fs.open(&at) { Err(Error::NotFound) => break at, Ok(_) if n < 99 => n += 1, Ok(_) => return Err(Error::Exists), Err(e) => return Err(e) }
     };
     let kept = fs.rename_keeping(from, to, &keep_at)?;
+    if kept { share(fs, to, &keep_at)?; }
     prune(fs, to, now)?;
     if kept {
         index_add(fs, &hist, now)?;
@@ -131,6 +132,20 @@ pub fn save<D: Device>(fs: &mut Fs<'static, D>, from: &[u8], to: &[u8], kind: u8
     fs.commit()?;
     Ok(kept as u32)
 }
+
+/// The new file and the version it replaced share every block that did not change, so
+/// a kept version costs only what the save changed (sexfs format 2; format 1 shares
+/// nothing and every version keeps its own blocks).
+fn share<D: Device>(fs: &mut Fs<'static, D>, doc: &[u8], kept: &[u8]) -> R<()> {
+    let (new, old) = (fs.open(doc)?.id, fs.open(kept)?.id);
+    let mut buf = alloc::vec![0u8; 2 * sexfs::BLOCK];
+    let shared = fs.share_unchanged(new, old, &mut buf)?;
+    unsafe { SHARED = shared };
+    Ok(())
+}
+static mut SHARED: u64 = 0;
+/// Blocks the last kept version shares with the file that replaced it (for the log).
+pub fn last_shared() -> u64 { unsafe { SHARED } }
 
 /// VERSIONS: a page of `path`'s versions, newest first, from index `cursor`. The reply
 /// holds the next cursor (0: no more) then entries of `w::versions::ENTRY_HEAD` bytes
@@ -465,5 +480,24 @@ mod tests {
         // The index is never a version or a listed history.
         assert!(inside(INDEX));
         fs.verify().unwrap();
+    }
+
+    #[test]
+    fn a_kept_version_shares_the_blocks_the_save_left_alone() {
+        let mut fs = fresh();
+        let mut doc = vec![7u8; 64 * BLOCK];
+        save_as(&mut fs, &doc, b's', 1_000);
+        fs.commit().unwrap();
+        let before = fs.statfs().free;
+        doc[5 * BLOCK] = 9;
+        assert_eq!(save_as(&mut fs, &doc, b's', 2_000), 1);
+        assert_eq!(last_shared(), 63);
+        let used = before - fs.statfs().free;
+        assert!(used < 16, "version cost {used} blocks");
+        assert_eq!(get(&mut fs, b"/Docs/a.txt"), doc);
+        let v = page(&mut fs, b"/Docs/a.txt");
+        let mut old = vec![0u8; v[0].1 as usize];
+        assert_eq!(read(&mut fs, b"/Docs/a.txt", &v[0].3, 0, &mut old).unwrap() as usize, old.len());
+        assert!(old.iter().all(|b| *b == 7));
     }
 }

@@ -2171,7 +2171,7 @@ pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[
             let split = path.iter().position(|b| *b == 0).ok_or(Error::Name)?;
             let kind = u8::try_from(r.offset).map_err(|_| Error::Name)?;
             let kept = crate::versions::save(fs, &path[..split], &path[split + 1..], kind, now)?;
-            sex_pdx::serial_record!("[files.version.saved] kind={} kept={} path={}", kind as char, kept, core::str::from_utf8(&path[split + 1..]).unwrap_or("?"));
+            sex_pdx::serial_record!("[files.version.saved] kind={} kept={} shared={} path={}", kind as char, kept, if kept != 0 { crate::versions::last_shared() } else { 0 }, core::str::from_utf8(&path[split + 1..]).unwrap_or("?"));
             Ok(kept)
         }
         w::VERSIONS => crate::versions::list(fs, path, r.offset, data),
