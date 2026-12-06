@@ -29,3 +29,24 @@ with the kernel's program manager work).
   (about 66 GiB with 33 rows). At 4x RAM, a 32 GiB machine gave every arena 128 GiB
   and 33 rows ran the shared range out (`BOOT_ARENA_NO_VA`, ram-sizes gate at 32G).
   Smaller machines keep 4x RAM. +6 kernel lines.
+<<<<<<< ours
+=======
+
+## Server edition budget
+
+The Server edition measured 60.4 MiB against its 60 MiB budget on this PR (59.4 MiB on
+master): the 16 extra catalog rows grow every service that links `sex_pdx::app_catalog`
+(about 1.4 KiB each from the table alone, more in Shell, Display, Bell and Files). The
+budget in `spec/editions.toml` goes to 61 MiB. The program pool slice (agreed with the
+kernel thread) replaces the catalog's Program rows, which takes this back.
+
+## "Every program window is in use" at boot
+
+x17 v358: Spindle's session restore printed "Every program window is in use" during
+boot although no program ran yet. Shell refused with NO_FREE_ROW whenever no row was
+free *now*, including rows still starting, rows being cleaned and a pool still
+recovering. `programs.rs::program_no_row` now answers NO_FREE_ROW only when every
+program row runs a program (or is kept for a helper); otherwise IMAGE_BUSY ("Another
+program is still preparing"). Spindle retries both. Every refusal also logs the row
+states (`[shell.program.denied] reason=no_free_row rows=...`), which the gates match.
+>>>>>>> theirs
