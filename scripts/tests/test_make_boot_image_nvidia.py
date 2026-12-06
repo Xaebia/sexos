@@ -26,7 +26,7 @@ class InstalledConfig(unittest.TestCase):
         # It stays after the main entry, so an update never makes it the default.
         titles=[l for l in self.cfg.splitlines() if l.startswith(':')]
         self.assertEqual(titles[0],':SexOS')
-        self.assertEqual(titles[-1],mod.NVIDIA_ENTRY)
+        self.assertEqual(titles[-2:],[mod.NVIDIA_ENTRY,mod.NVIDIA_ENTRY+' on demand'])
         # The ESP keeps short (8.3) names only; the kernel finds the module by this suffix.
         pdx=(ROOT/'crates/sex-pdx/src/nvidia_gpu.rs').read_text()
         self.assertIn('FIRMWARE_MODULE: &str = "NVGSP.PAK"',pdx)

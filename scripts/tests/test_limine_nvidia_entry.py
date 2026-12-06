@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """The "SexOS with NVIDIA GPU" entry boots the main system plus sexgpu-nv and its
-firmware pack (stage N4b); no other entry starts it, so they keep the dGPU off."""
+firmware pack (stage N4b), as does its "on demand" twin (RTX parked until woken); no other entry starts it, so they keep the dGPU off."""
 import unittest
 from pathlib import Path
 
@@ -28,9 +28,16 @@ class NvidiaEntry(unittest.TestCase):
             self.assertIn(line, nv)
         self.assertEqual([l for l in nv if l not in EXTRA], self.e['SexOS'])
 
-    def test_only_that_entry_starts_the_gpu_service(self):
+    def test_on_demand_entry_is_the_nvidia_entry_parked(self):
+        # Hybrid graphics H1: same modules, the RTX parked and powered off until woken.
+        od = self.e['SexOS with NVIDIA GPU on demand']
+        self.assertIn('CMDLINE=gpu=dormant', od)
+        self.assertEqual([l for l in od if l != 'CMDLINE=gpu=dormant'], self.e['SexOS with NVIDIA GPU'])
+        self.assertEqual(list(self.e)[-1], 'SexOS with NVIDIA GPU on demand')
+
+    def test_only_those_entries_start_the_gpu_service(self):
         for name, lines in self.e.items():
-            if name != 'SexOS with NVIDIA GPU':
+            if name not in ('SexOS with NVIDIA GPU', 'SexOS with NVIDIA GPU on demand'):
                 self.assertFalse(any('sexgpu-nv' in l or 'NVGSP.PAK' in l for l in lines), name)
         self.assertEqual(list(self.e)[0], 'SexOS')
 
