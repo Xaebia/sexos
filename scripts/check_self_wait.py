@@ -39,8 +39,9 @@ APPROVED_TIMED_WAIT_SOURCES=_pins('timed')
 # Mechanical source closure only, not a general Rust/unsafe-code verifier.
 # Any textual writer/poller reference outside these reviewed, hash-pinned owners
 # fails closed, including references in new/uncompiled modules or comments.
+KERNEL_TREES=('kernel','crates/sex-kernel-rules')
 DEADLINE_REFERENCE_OWNERS=frozenset((
-    'kernel/src/scheduler.rs','kernel/src/self_wait.rs','kernel/src/interrupts.rs',
+    'kernel/src/scheduler.rs','crates/sex-kernel-rules/src/self_wait.rs','kernel/src/interrupts.rs',
     'kernel/src/program_workers.rs','kernel/src/program_records.rs','kernel/src/syscalls/mod.rs'))
 # Reviewed whole-tree digests, kept as review receipts; deadline_source_closure no
 # longer requires the current tree to be one of them.
@@ -97,7 +98,7 @@ def _kernel_wait_functions(text):
 # An edit that keeps those calls needs no pin; one that changes them changes the
 # table, next to the models it must pass.
 SCHEDULER_MODEL='tests/model_scheduler_wait.rs'
-MODELLED_SOURCES=frozenset(('kernel/src/scheduler.rs','kernel/src/self_wait.rs','kernel/src/task_ownership.rs'))
+MODELLED_SOURCES=frozenset(('kernel/src/scheduler.rs','crates/sex-kernel-rules/src/self_wait.rs','crates/sex-kernel-rules/src/task_ownership.rs'))
 # Snapshots only read the word, so they are left out.
 SCHEDULER_PROTOCOL_CALL=re.compile(r'interrupts::disable\(\)|\.state\.(?!snapshot\()\w+\(|\.wait_deadline\.\w+\(|SELF_WAIT_TASKS\.\w+\(|'
     r'\b(?:ParkResult|WakeResult|Admission)::\w+|\.(?:admit_task|admit)\(|\b(?:wake_owned_thread|yield_and_switch|wait_for_local_resume_or_switch|'
@@ -153,9 +154,12 @@ def wait_fingerprint(name,data):
 
 
 def deadline_source_closure(root):
-    kernel=root/'kernel';hashes={};owners={};total=0;entries=0
-    if kernel.is_symlink() or not kernel.resolve(strict=True).is_relative_to(root):raise ValueError('kernel scan escapes source root')
-    for path in kernel.rglob('*'):
+    hashes={};owners={};total=0;entries=0
+    # The kernel's pure rules (self_wait.rs among them) live in crates/sex-kernel-rules
+    # and are linked into the kernel, so the scan covers both trees.
+    for tree in KERNEL_TREES:
+        if (root/tree).is_symlink() or not (root/tree).resolve(strict=True).is_relative_to(root):raise ValueError('kernel scan escapes source root')
+    for path in (path for tree in KERNEL_TREES for path in (root/tree).rglob('*')):
         entries+=1
         if entries>4096:raise ValueError('kernel deadline source scan entry bound exceeded')
         if path.is_symlink():raise ValueError('kernel deadline source scan does not accept symlinks')

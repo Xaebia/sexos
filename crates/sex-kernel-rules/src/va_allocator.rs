@@ -1,4 +1,4 @@
-// kernel/src/memory/va_allocator.rs
+// crates/sex-kernel-rules/src/va_allocator.rs
 //! Monotonic GLOBAL_VAS address reservation only. This neither maps memory nor
 //! grants access, allocates physical frames, or creates a capability.
 use core::sync::atomic::{AtomicU64, Ordering};
