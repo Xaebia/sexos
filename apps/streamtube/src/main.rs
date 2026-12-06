@@ -290,6 +290,8 @@ struct App {
     pending: Option<PendingMedia>,
     transfer: Option<Transfer>,
     engine: Option<player::Playback>,
+    /// The window is hidden (minimised, another workspace or tab, covered, locked).
+    hidden: bool,
     playing_video: Option<Video>,
     active_video: Option<Video>,
     native_refreshes: u8,
@@ -390,6 +392,7 @@ impl App {
             pending: None,
             transfer: None,
             engine: None,
+            hidden: false,
             playing_video: None,
             active_video: None,
             native_refreshes: 0,
@@ -652,6 +655,17 @@ impl App {
         });
     }
 
+    /// Hidden: a failing video download holds its retries until shown again.
+    fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_hidden(hidden);
+        }
+    }
+
     fn check_playback(&mut self, window: &mut Window) -> bool {
         let now = sex_pdx::get_ticks();
         let Some(pending) = self.pending.take() else {
@@ -820,6 +834,7 @@ impl App {
                 engine.set_high_resolution(self.high_resolution);
                 engine.set_volume(self.volume);
                 engine.set_speed(self.speed);
+                engine.set_hidden(self.hidden);
                 self.status = format!("Buffering {}", video.title);
                 self.inline_playback = Some(PlaybackState {
                     position_ms: 0,
@@ -2885,6 +2900,15 @@ extern "C" fn run() -> ! {
             }
             Some(Event::Resize { .. }) => {
                 app.fullscreen_state(window_mode::active(&window));
+                true
+            }
+            Some(Event::Hidden(why)) => {
+                sex_pdx::serial_record!("[streamtube.window] hidden why={:?}", why);
+                app.set_hidden(true);
+                false
+            }
+            Some(Event::Shown) => {
+                app.set_hidden(false);
                 true
             }
             Some(_) => false,

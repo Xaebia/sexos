@@ -70,6 +70,9 @@ struct Cache {
     live: bool,
     /// The decoder waits for a sample that is only partly here.
     short: bool,
+    /// The window is hidden: a failed download waits for it to be shown again
+    /// instead of retrying (Event::Hidden / Shown).
+    hidden: bool,
 }
 
 impl Cache {
@@ -82,6 +85,7 @@ impl Cache {
             wanted: Some(0),
             live,
             short: false,
+            hidden: false,
         }
     }
 
@@ -289,6 +293,10 @@ impl Remote {
             if sex_pdx::get_ticks() < self.retry_at {
                 return Ok(());
             }
+            // Hidden after a failure: no more tries until the window is shown.
+            if self.retries > 0 && cache.borrow().hidden {
+                return Ok(());
+            }
             let Some(at) = cache.borrow_mut().needed() else {
                 return Ok(());
             };
@@ -454,6 +462,9 @@ impl Hls {
 
     fn pump(&mut self, window: &mut Window, cache: &Rc<RefCell<Cache>>) -> Result<(), String> {
         let now = sex_pdx::get_ticks();
+        if self.request.is_none() && self.failures > 0 && cache.borrow().hidden {
+            return Ok(());
+        }
         if self.request.is_none() {
             let hint = cache.borrow().hint;
             if let Some(&(seq, ref url)) = self.queue.front()
@@ -594,6 +605,18 @@ impl Track {
         let cache = self.cache.borrow();
         let edge = cache.reach(cache.hint);
         if cache.total.is_some_and(|total| edge >= total) { u64::MAX } else { edge - cache.hint }
+    }
+
+    fn set_hidden(&mut self, hidden: bool) {
+        self.cache.borrow_mut().hidden = hidden;
+        if !hidden {
+            // Shown again: a held retry goes now, its count kept.
+            match &mut self.input {
+                Input::Remote(net) => net.retry_at = 0,
+                Input::Hls(hls) => hls.refresh_at = 0,
+                _ => {}
+            }
+        }
     }
 
     /// The decoder is waiting on bytes that have not arrived (not for live streams,
@@ -961,6 +984,16 @@ impl Playback {
 
     pub fn source_quality(&self) -> Option<(u32, u32)> {
         self.source_quality
+    }
+
+    /// The window was hidden or shown: while hidden, a failing download holds its
+    /// retries (playback that is going well goes on, so sound keeps playing).
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.primary.set_hidden(hidden);
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_hidden(hidden);
+        }
+        sex_pdx::serial_record!("[streamtube.hidden] hidden={}", hidden as u8);
     }
 
     pub fn set_volume(&mut self, volume: u8) {
