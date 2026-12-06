@@ -214,7 +214,9 @@ const PUSHFILE_IDLE: PushfileRx = PushfileRx {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PullPhase { Idle, Stat, Reading }
 
-const PULL_CHUNK_BYTES: usize = 1024;
+/// One Files read per hex line: 6 KiB (12 KiB of hex) still leaves room in `out` for
+/// the frame and other output, and makes six times fewer round trips than 1 KiB.
+const PULL_CHUNK_BYTES: usize = 6 * 1024;
 const PULL_OUT_HEADROOM: usize = PULL_CHUNK_BYTES * 2 + 64;
 
 struct PullfileTx {
