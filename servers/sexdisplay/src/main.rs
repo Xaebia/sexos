@@ -162,6 +162,7 @@ mod bitmap_stores;
 mod fill_damage;
 mod wallpaper_mark;
 mod desktop_widgets;
+mod decor_lut;
 mod decor;
 mod strip_cache;
 mod desk_theme;
