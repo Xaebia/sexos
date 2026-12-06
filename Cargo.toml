@@ -38,6 +38,7 @@ members = [
     "apps/view",
     "apps/wasm",
     "apps/heaptest",
+    "apps/nvkpin",
     "apps/jit",
     "apps/threads",
     "apps/monitor",

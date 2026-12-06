@@ -1,0 +1,11 @@
+[package]
+name = "nvkpin"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "nvkpin"
+path = "src/main.rs"
+
+[dependencies]
+sex-pdx = { path = "../../crates/sex-pdx" }

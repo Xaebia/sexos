@@ -62,6 +62,7 @@ crates = [
   "apps/talk/Cargo.toml",
   "apps/view/Cargo.toml",
   "apps/heaptest/Cargo.toml",
+  "apps/nvkpin/Cargo.toml",
   "apps/bench/Cargo.toml",
   "apps/wasm/Cargo.toml",
   "apps/monitor/Cargo.toml",
@@ -402,6 +403,14 @@ target = "x86_64-sex-app.json"
 manifest = "apps/heaptest/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/heaptest"
 dest_artifact = "iso_root/programs/heaptest"
+
+[[stage]]
+id = "build_nvkpin"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/nvkpin/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/nvkpin"
+dest_artifact = "iso_root/programs/nvkpin"
 
 [[stage]]
 id = "build_bench"
