@@ -194,6 +194,12 @@ impl<const N: usize> Table<N> {
         for r in self.rows.iter_mut().flatten().filter(|r| r.group == group) { r.lease.power_restored(); generation = r.lease.generation(); }
         generation
     }
+    /// The owner gave back every lease it had by itself (none held, none dirty): its end
+    /// left the hardware as a release does, so it may start again from its first image.
+    pub fn released(&self, owner: u32) -> bool {
+        let mut rows = self.rows.iter().flatten().filter(|r| r.owner == owner).peekable();
+        rows.peek().is_some() && rows.all(|r| r.lease.state() == State::Parked && !r.lease.dirty())
+    }
     /// (a lease is enrolled in the group, one of them is held).
     pub fn group_state(&self, group: u8) -> (bool, bool) {
         self.rows.iter().flatten().filter(|r| r.group == group).fold((false, false), |s, r| (true, s.1 || r.lease.state() == State::Held))
@@ -314,6 +320,21 @@ mod tests {
         assert_eq!(t.claim(10, 160, 3, false), Ok((1, 3)));
         assert_eq!(t.find(9, 30).unwrap().1.lease.generation(), 1, "another group is untouched");
         assert_eq!(t.power_restored(2), 0, "nothing enrolled");
+    }
+
+    #[test]
+    fn only_a_holder_that_gave_everything_back_is_released() {
+        let mut t: Table<4> = Table::new();
+        assert!(!t.released(53), "nothing enrolled");
+        t.enroll(53, 16, 0, false, true);
+        assert!(t.released(53), "dormant: parked from BOOT, never claimed");
+        t.claim(53, 16, 1, false).unwrap();
+        assert!(!t.released(53), "held");
+        t.release(53, 16).unwrap();
+        assert!(t.released(53));
+        t.claim(53, 16, 1, false).unwrap();
+        t.holder_died(53);
+        assert!(!t.released(53), "died holding it: dirty");
     }
 
     #[test]
