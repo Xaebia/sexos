@@ -134,7 +134,7 @@ a947e57a405316312fe334d17fdfdb2d3e6b59e708b4d61f416a4db6275ee4cb  kernel/src/app
 
 99e2089130ccb63dec906a478946d6c18939b21c2554895e49fb6789033c1ada  kernel/src/app_resource_state.rs
 
-68e4be9fd608f787cc8d7ae12ae1462f39daf053b262137034d5df5ea6c85f53  kernel/src/app_resources.rs
+608c7e73c3c83e9f0d6bb9dee8754d5647db1a2242031acc78f4a716c623512b  kernel/src/app_resources.rs
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
