@@ -961,7 +961,7 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
                 // Controls fade a moment after the last key even while paused.
                 let _ = sex_pdx::sys_wait_self_ticks(30);
             }
-            Step::Ended if ui.next_label.is_none() && !player.picture().is_empty() => {
+            Step::Ended if ui.next_label.is_none() && ui.item.1 == 1 && !player.picture().is_empty() => {
                 // The final decoded picture remains the window's content after EOF.
                 // Keep the live Player and Ui so resize/fullscreen input can repaint it;
                 // do no decode or scaling work while there is no event.
