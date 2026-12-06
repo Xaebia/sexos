@@ -30,7 +30,12 @@
 //! file), and the firmware-offloaded scan (`scan`: probe request templates,
 //! the channel list, start / stop, the scan events, the chip state saved and
 //! restored around it; `scan_chan`: the default channel list; `ppdu`: the
-//! signal strength of received frames from the PPDU status reports). It is `no_std`, never
+//! signal strength of received frames from the PPDU status reports), and the
+//! transmit path (`tx`: WD descriptors, the TX rings and WD pages, release
+//! reports that recycle them), and joining a BSS as a station (`join`: the
+//! address / security CAM and DMAC key fields, the association CMAC table,
+//! the PS-Poll and null templates, the beacon filter, the port for the
+//! BSS). It is `no_std`, never
 //! allocates, and every piece is driven one bounded step at a time against a
 //! register trait, so the host tests run it against a simulated chip
 //! (`tests/sim`). The 802.11 frames,
@@ -53,6 +58,8 @@ pub mod init;
 pub mod init_regs;
 pub mod dpk;
 pub mod iqk;
+pub mod join;
+pub mod join_regs;
 pub mod mac;
 pub mod boot;
 pub mod c2h;
@@ -82,6 +89,8 @@ pub mod start_regs;
 pub mod tables_8852c;
 pub mod tssi;
 pub mod tssi_dpk_regs;
+pub mod tx;
+pub mod tx_regs;
 pub mod txpwr;
 pub mod txpwr_regs;
 pub mod txpwr_tables_8852c;
