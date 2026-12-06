@@ -12,8 +12,15 @@ Changes, all mechanical:
 - Except where WASI's rule is about threads, kept WASI-only: `src/runtime/io/driver.rs`
   (the I/O driver's mio waker; without it a worker parked in `poll` is never woken and
   the runtime stalls) and the task-dump thread in `src/runtime/handle.rs`.
+- `tokio::process` on Hermit (2026-12-06, for yazi): `src/process/hermit.rs` (new), the
+  `imp` module for Hermit in `src/process/mod.rs`, `cfg_process!` excludes only WASI again,
+  and `cfg_io_blocking!` + `mod blocking` in `src/lib.rs` include `all(hermit, process)`.
+  Like Windows: child pipes (sex-std relay slots, not pollable descriptors) are read and
+  written on the blocking pool; exit is a blocking-pool task asking `try_wait` with a
+  1-16 ms backoff (no SIGCHLD). Passing a tokio child pipe on to another child
+  (`TryInto<Stdio>`) answers Unsupported.
 - Cargo.toml: `libc` is a dependency for Hermit as for WASI; the `[[test]]`/`[[bench]]`
   targets and `tests/` were dropped (not built here), as was CHANGELOG.md.
 
 To update: copy the new release, redo the sed (`s/target_os = "wasi"/any(target_os = "wasi", target_os = "hermit")/g`
-over `src/`), undo it in the two thread-related files above, and redo the libc target line, rebuild `apps/stdnet-async`.
+over `src/`), undo it in the two thread-related files above and in `cfg_process!`, re-add the process/hermit.rs lines, and redo the libc target line, rebuild `apps/stdnet-async`.
