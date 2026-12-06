@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('observer', 'kernel/src/app_resources.rs', '04ce1d15d9d2932849776c818da8edefe94dc54e4d39b03b72bd1e38ad9970d5'),  # capture_boot_image takes the image spans from the one shared loader instead of parsing the ELF again; no wait or notice code changed, 2026-12-06
+
     ('acpi', '8f846ae8af830a680f6134d961be167240561a1343a1bddc3eda6d136ac49cb9', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics: sexacpi skips driver-held GPUs at boot, QEMU gate loop waits for the lease hand-over (64-tick wait unchanged), 2026-12-06
 
     ('observer', 'kernel/src/service_restart.rs', 'cb4ebb5c3e5b78731be650d85d8b04d5a87025459126eaa85457c589a7ddcd65'),  # a dead holder's hand-over leases park (lease_handover::holder_died; no observer change), 2026-12-06
