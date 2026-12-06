@@ -65,6 +65,37 @@ pub unsafe fn read_page(
     })
 }
 
+/// Replace one 64-bit page-table entry in owned VRAM, returning the old one.
+/// An entry becoming valid gets its high word first; one becoming invalid
+/// loses its low (VALID) word first, so the walker never sees half of a new
+/// translation. Nouveau writes leaves the same way (nvkm_wo64), then flushes.
+///
+/// # Safety
+/// The caller owns the table page, has exclusive use of the selector, keeps
+/// the old target alive until it has invalidated the GPU TLB, and only
+/// removes a translation no engine still uses.
+pub unsafe fn replace_entry(
+    mmio: &mut impl Mmio, owned_vram: Range<u64>, address: u64, value: u64,
+) -> Result<u64, Error> {
+    check_owned_page(owned_vram, address & !(PAGE_BYTES as u64 - 1))?;
+    if address % 8 != 0 { return Err(Error::Gsp("PRAMIN entry not 8-byte aligned")); }
+    with_window(mmio, address, |mmio, at| {
+        let old = u64::from(mmio.read(at)) | u64::from(mmio.read(at + 4)) << 32;
+        let (low, high) = (value as u32, (value >> 32) as u32);
+        if value & 1 != 0 {
+            mmio.write(at + 4, high);
+            mmio.write(at, low);
+        } else {
+            mmio.write(at, low);
+            mmio.write(at + 4, high);
+        }
+        if mmio.read(at) != low || mmio.read(at + 4) != high {
+            return Err(Error::Gsp("PRAMIN entry readback mismatch"));
+        }
+        Ok(old)
+    })
+}
+
 fn check_owned_page(owned_vram: Range<u64>, address: u64) -> Result<(), Error> {
     let page = PAGE_BYTES as u64;
     let fits = address.checked_add(page).is_some_and(|end| end <= owned_vram.end.min(1 << 37));
@@ -143,5 +174,37 @@ mod tests {
         assert_eq!(&page[..4], &(APERTURE + 0xf_f000).to_le_bytes());
         assert_eq!(&page[PAGE_BYTES - 4..], &(APERTURE + WINDOW as u32 - 4).to_le_bytes());
         assert_eq!((mmio.selector, mmio.reads, mmio.writes), (7, PAGE_BYTES / 4, 2));
+    }
+
+    extern crate std;
+    struct Entries { selector: u32, words: [u32; 4], log: std::vec::Vec<u32> }
+
+    impl Mmio for Entries {
+        fn read(&mut self, offset: u32) -> u32 {
+            if offset == SELECTOR { return self.selector; }
+            self.words[((offset - APERTURE - 0xf_3010) / 4) as usize]
+        }
+        fn write(&mut self, offset: u32, value: u32) {
+            if offset == SELECTOR { self.selector = value; return; }
+            self.log.push(offset);
+            self.words[((offset - APERTURE - 0xf_3010) / 4) as usize] = value;
+        }
+    }
+
+    #[test]
+    fn entries_go_valid_high_first_and_invalid_low_first() {
+        let owned = 0x2f_0000..0x30_0000;
+        let at = 0x2f_3010;
+        let mut io = Entries { selector: 7, words: [0; 4], log: std::vec::Vec::new() };
+        let old = unsafe { replace_entry(&mut io, owned.clone(), at, 0x1234_5678_9abc_def1) }.unwrap();
+        assert_eq!(old, 0);
+        assert_eq!(io.log, [APERTURE + 0xf_3014, APERTURE + 0xf_3010]);
+        assert_eq!((io.words[0], io.words[1], io.selector), (0x9abc_def1, 0x1234_5678, 7));
+        io.log.clear();
+        let old = unsafe { replace_entry(&mut io, owned.clone(), at, 0) }.unwrap();
+        assert_eq!(old, 0x1234_5678_9abc_def1);
+        assert_eq!(io.log, [APERTURE + 0xf_3010, APERTURE + 0xf_3014]);
+        assert!(unsafe { replace_entry(&mut io, owned.clone(), at + 4, 1) }.is_err());
+        assert!(unsafe { replace_entry(&mut io, owned, 0x30_0000, 1) }.is_err());
     }
 }
