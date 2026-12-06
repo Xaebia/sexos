@@ -30,39 +30,6 @@ fn clock() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
 
-fn file_for(root: &Path, url: &str) -> Option<PathBuf> {
-    let rest = url.split_once("://")?.1;
-    let rest = rest.split(['?', '#']).next()?;
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let mut p = root.join(host).join(path);
-    if path.is_empty() || path.ends_with('/') { p = p.join("index.html"); }
-    Some(p)
-}
-
-fn load(root: &Path, url: &str) -> Option<Vec<u8>> { std::fs::read(file_for(root, url)?).ok() }
-
-/// One request on the real network (curl), for SITE_LIVE runs.
-fn live(url: &str, ask: &sex_js::FetchAsk) -> (u16, Vec<u8>) {
-    let dir = std::env::temp_dir();
-    let (body_file, out_file) = (dir.join(format!("site-body-{}", ask.id)), dir.join(format!("site-out-{}", ask.id)));
-    let mut c = std::process::Command::new("curl");
-    c.args(["-sS", "--compressed", "-o"]).arg(&out_file).args(["-w", "%{http_code}", "-X", if ask.method.is_empty() { "GET" } else { &ask.method }]);
-    c.args(["-A", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"]);
-    for (k, v) in ask.header_pairs() { c.arg("-H").arg(format!("{k}: {v}")); }
-    if !ask.body.is_empty() { std::fs::write(&body_file, &ask.body).unwrap(); c.arg("--data-binary").arg(format!("@{}", body_file.display())); }
-    c.arg(url);
-    let _ = std::fs::remove_file(&out_file);
-    let out = c.output().ok();
-    let status = out.as_ref().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or(0);
-    let body = std::fs::read(&out_file).unwrap_or_default();
-    eprintln!("live {status} {} bytes {} {url}", body.len(), if ask.method.is_empty() { "GET" } else { &ask.method });
-    if status == 0 || status >= 400 {
-        eprintln!("  live reply: {} | curl: {}", String::from_utf8_lossy(&body[..body.len().min(400)]).replace('\n', " "), out.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default());
-        if !ask.body.is_empty() { eprintln!("  asked with: {} | {}", ask.headers.replace('\n', " ; "), String::from_utf8_lossy(&ask.body[..ask.body.len().min(600)])); }
-    }
-    (status, body)
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|s| s == "--mac-render") {
