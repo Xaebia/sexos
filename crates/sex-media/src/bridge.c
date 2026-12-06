@@ -13,6 +13,14 @@
 
 typedef int (*sx_read_fn)(void *opaque, uint8_t *buf, int size);
 typedef int64_t (*sx_seek_fn)(void *opaque, int64_t offset, int whence);
+// Whether `len` bytes from `pos` have arrived (a download still coming in).
+typedef int (*sx_have_fn)(void *opaque, int64_t pos, int64_t len);
+
+// Streams whose next sample is checked before a read (`sample_here`).
+#define SX_TRACKED 8
+// Bytes past the last indexed sample that must be here before the demuxer reads on
+// into the next MP4 fragment (its moof and the start of its mdat).
+#define SX_FRAGMENT_GUARD (256 * 1024)
 
 struct sx_info {
     int width, height;          // 0 when there is no picture
@@ -42,10 +50,36 @@ struct sx {
     // The resampler's tail has been given out at the end.
     int flushed;
     int absolute;               // times are the stream's own (Media Source), not from its start
+    // A download (not Media Source) may still be arriving. FFmpeg's MP4 reader takes a
+    // sample off its list before reading it, and a read that runs into missing bytes
+    // drops that sample for good (or hands on a cut-short packet): a lost reference
+    // frame smears the picture until the next key frame. So before each read the
+    // next sample of every stream must be here whole (`have`).
+    sx_have_fn have;
+    void *opaque;
+    sx_read_fn rd;
+    sx_seek_fn sk;
+    int read_failed;                // reads that found their bytes missing
+    // Where each stream's last packet started: -1 unknown, -2 the next is its first.
+    int64_t last_pos[SX_TRACKED];
+    int lost;                       // packets cut short or lost anyway (logged by the caller)
     int scale_w, scale_h, scale_from_w, scale_from_h, scale_fmt;
 };
 
 void sx_close(struct sx *s);
+
+// The caller's read, counting the reads that found their bytes not here yet.
+static int counted_read(void *opaque, uint8_t *buf, int size) {
+    struct sx *s = opaque;
+    int r = s->rd(s->opaque, buf, size);
+    if (r < 0 && r != AVERROR_EOF) s->read_failed++;
+    return r;
+}
+
+static int64_t passed_seek(void *opaque, int64_t offset, int whence) {
+    struct sx *s = opaque;
+    return s->sk(s->opaque, offset, whence);
+}
 
 static int open_decoder(struct sx *s, enum AVMediaType type, struct decoder *d, const char **name, int wanted) {
     const AVCodec *codec = NULL;
@@ -83,7 +117,10 @@ struct sx *sx_open(void *opaque, sx_read_fn rd, sx_seek_fn sk, struct sx_info *i
     // checks against what has arrived) stays close to what the demuxer has taken.
     int io_size = growing ? 16384 : 65536;
     unsigned char *buf = av_malloc(io_size);
-    s->io = buf ? avio_alloc_context(buf, io_size, 0, opaque, rd, NULL, sk) : NULL;
+    s->opaque = opaque;
+    s->rd = rd;
+    s->sk = sk;
+    s->io = buf ? avio_alloc_context(buf, io_size, 0, s, counted_read, NULL, passed_seek) : NULL;
     s->format = avformat_alloc_context();
     if (!s->io || !s->format) { *err = AVERROR(ENOMEM); sx_close(s); return NULL; }
     s->format->pb = s->io;
@@ -94,11 +131,21 @@ struct sx *sx_open(void *opaque, sx_read_fn rd, sx_seek_fn sk, struct sx_info *i
     // A Media Source stream may start anywhere (a seek, a live edge): its times are
     // presentation times as they stand, not counted from its first packet.
     s->absolute = growing;
+    for (int i = 0; i < SX_TRACKED; i++) s->last_pos[i] = -1;
     if ((*err = avformat_open_input(&s->format, NULL, NULL, NULL)) < 0) { s->format = NULL; sx_close(s); return NULL; }
     // A stream still arriving (Media Source, a download: Source::growing) is not probed further: probing
     // reads ahead until it runs into bytes that have not come yet, and the container
     // parser loses its place there. Its header (an fMP4 moov) names the codecs.
+    s->read_failed = 0;
     if (!growing && (*err = avformat_find_stream_info(s->format, NULL)) < 0) { sx_close(s); return NULL; }
+    // Probing a download ran into bytes not here yet: the packets it read ahead and
+    // keeps may include one cut short there. Start over from the first sample, now
+    // read one whole sample at a time (`sample_here`).
+    if (!growing && s->read_failed) {
+        int64_t start = s->format->start_time != AV_NOPTS_VALUE ? s->format->start_time : 0;
+        if (avformat_seek_file(s->format, -1, INT64_MIN, start, start, 0) >= 0)
+            for (int i = 0; i < SX_TRACKED; i++) s->last_pos[i] = -2;
+    }
     const char *vname = NULL, *aname = NULL;
     if ((*err = open_decoder(s, AVMEDIA_TYPE_VIDEO, &s->video, &vname, -1)) < 0) { sx_close(s); return NULL; }
     if ((*err = open_decoder(s, AVMEDIA_TYPE_AUDIO, &s->audio, &aname, -1)) < 0) { sx_close(s); return NULL; }
@@ -169,6 +216,51 @@ static int sound(struct sx *s, int16_t *pcm, int cap, int *frames) {
     return 2;
 }
 
+// The index entry of `st` that starts at byte `pos`, or -1. Entries are in time order,
+// and in an MP4 the samples of one stream also lie in file order.
+static int entry_at(AVStream *st, int64_t pos) {
+    int lo = 0, hi = avformat_index_get_entries_count(st) - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        const AVIndexEntry *e = avformat_index_get_entry(st, mid);
+        if (!e) return -1;
+        if (e->pos == pos) return mid;
+        if (e->pos < pos) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+
+// Whether the MP4 reader can take its next sample without running into bytes that have
+// not arrived. Each stream's next sample (the entry after its last packet) must be here
+// whole; when every known stream is at the end of its list, the reader goes on into
+// the next fragment, so SX_FRAGMENT_GUARD bytes past the furthest end must be here.
+static int sample_here(struct sx *s) {
+    if (!s->have || s->absolute || strncmp(s->format->iformat->name, "mov", 3)) return 1;
+    int known = 0, exhausted = 0;
+    int64_t end = 0;
+    for (unsigned i = 0; i < s->format->nb_streams && i < SX_TRACKED; i++) {
+        AVStream *st = s->format->streams[i];
+        if (st->discard == AVDISCARD_ALL || s->last_pos[i] == -1) continue;
+        const AVIndexEntry *next;
+        if (s->last_pos[i] == -2) {
+            next = avformat_index_get_entry(st, 0);
+            if (!next) continue;
+            known++;
+        } else {
+            int k = entry_at(st, s->last_pos[i]);
+            if (k < 0) continue;
+            known++;
+            const AVIndexEntry *last = avformat_index_get_entry(st, k);
+            if (last->pos + last->size > end) end = last->pos + last->size;
+            next = avformat_index_get_entry(st, k + 1);
+        }
+        if (!next) { exhausted++; continue; }
+        if (!s->have(s->opaque, next->pos, next->size)) return 0;
+    }
+    if (known && exhausted == known && !s->have(s->opaque, end, SX_FRAGMENT_GUARD)) return 0;
+    return 1;
+}
+
 // The next thing to present. Returns 1 for a picture scaled to out_w x out_h into
 // `out`, 2 for `*frames` frames of 48 kHz stereo i16 sound in `pcm` (room for `cap`),
 // 0 at the end, or an AVERROR. `*at_ms` is its time from the stream's start, or -1.
@@ -215,10 +307,15 @@ int sx_next(struct sx *s, uint32_t *out, int out_w, int out_h, int16_t *pcm, int
         // A growing source (Media Source) answers EIO for bytes that have not arrived
         // yet: forget it and read again, now that more may have come.
         if (s->io->error == AVERROR(EIO) || s->io->eof_reached) { s->io->error = 0; s->io->eof_reached = 0; }
+        // The next sample is not all here yet: wait without reading, so none is lost.
+        if (!sample_here(s)) return 4;
         int r = av_read_frame(s->format, s->packet);
         // A download read where its bytes have not come yet (a seek ahead): not the
         // end; the caller waits for them and asks again.
-        if (r == AVERROR(EIO) && !s->absolute) return 3;
+        if (r == AVERROR(EIO) && !s->absolute) {
+            for (int i = 0; i < SX_TRACKED; i++) if (s->last_pos[i] >= 0) { s->lost++; break; }
+            return 3;
+        }
         if (r == AVERROR_EOF || r == AVERROR(EIO)) {
             s->draining = 1;
             if (!s->video.done) avcodec_send_packet(s->video.codec, NULL);
@@ -226,6 +323,10 @@ int sx_next(struct sx *s, uint32_t *out, int out_w, int out_h, int16_t *pcm, int
             continue;
         }
         if (r < 0) return r;
+        if (s->packet->stream_index < SX_TRACKED) s->last_pos[s->packet->stream_index] = s->packet->pos;
+        // Cut short by bytes that had not arrived (`sample_here` should prevent it):
+        // counted for the log; the decoder conceals what it can.
+        if ((s->packet->flags & AV_PKT_FLAG_CORRUPT) && !s->absolute) s->lost++;
         struct decoder *d = s->packet->stream_index == s->video.stream ? &s->video
                           : s->packet->stream_index == s->audio.stream ? &s->audio : NULL;
         if (d && !d->done) r = avcodec_send_packet(d->codec, s->packet);
@@ -249,6 +350,7 @@ int sx_seek(struct sx *s, int64_t ms) {
         ds[i]->done = 0;
     }
     if (s->resample) swr_init(s->resample);
+    for (int i = 0; i < SX_TRACKED; i++) s->last_pos[i] = -1;
     s->draining = 0;
     s->flushed = 0;
     return 0;
@@ -447,3 +549,12 @@ int sx_frames_audio(struct sx_frames *f, const uint8_t *data, int len, int16_t *
     }
     return n;
 }
+
+// Lets reads wait for a download's next sample (see `sample_here`).
+void sx_set_have(struct sx *s, sx_have_fn have) { s->have = have; }
+
+// Whether the next read can go ahead (the caller asks before decoding again).
+int sx_sample_here(struct sx *s) { return sample_here(s); }
+
+// Packets lost to bytes that had not arrived, since the stream was opened.
+int sx_lost(struct sx *s) { return s->lost; }
