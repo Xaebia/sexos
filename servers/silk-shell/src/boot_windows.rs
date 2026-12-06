@@ -15,10 +15,20 @@ const SPINDLE_GIVE_UP_TICKS: u64 = 20_000;
 /// When boot first owed Spindle, and whether the wait was reported.
 static mut WAIT_SINCE: u64 = 0;
 static mut WAIT_TOLD: u8 = 0;
+/// The Tether app is owed once Spindle has started: every boot, so the x17 can be
+/// reached and its tray shows the link without anyone opening it.
+static mut TETHER_PENDING: bool = false;
+static mut TETHER_SINCE: u64 = 0;
+/// Give up on the Tether app after this long (the Spindle tether is the one that matters).
+const TETHER_GIVE_UP_TICKS: u64 = 60_000;
 
 pub(super) unsafe fn initialize() {
     sex_pdx::serial_record!("[shell.boot.quiet] desktop={} restarts={}",
         sex_pdx::display_boot::quiet_desktop() as u8, sex_pdx::crash_log::restarts());
+    // Spindle (and with it the saved tether) and the Tether app start on every boot:
+    // after a crash-restart and with a restored session too, not only on a quiet desktop.
+    SPINDLE_PENDING = true;
+    TETHER_PENDING = true;
     if !quiet() { return; }
     for sid in [SURFACE_ID_LINEN, SURFACE_ID_QUIL] {
         if let Some(frame) = frame_for_surface(sid) {
@@ -27,12 +37,11 @@ pub(super) unsafe fn initialize() {
         }
     }
     FOCUSED_SURFACE_ID = 0;
-    SPINDLE_PENDING = true;
 }
 
 /// While boot still owes Spindle, the Shell's idle wait wakes every 100 ms to try
 /// again: a free program row or the settings can come without any message to the Shell.
-pub(super) unsafe fn next_wake() -> Option<u64> { SPINDLE_PENDING.then_some(100) }
+pub(super) unsafe fn next_wake() -> Option<u64> { (SPINDLE_PENDING || TETHER_PENDING).then_some(100) }
 
 /// A running Spindle program (the terminal, not Whorl), if any.
 unsafe fn spindle_running() -> bool {
@@ -40,13 +49,36 @@ unsafe fn spindle_running() -> bool {
         && crate::program_notify::name(entry.target) == Some("spindle"))
 }
 
+/// A running program by store name.
+unsafe fn program_running(name: &str) -> bool {
+    APP_CUSTODY.iter().flatten().any(|entry| !entry.dead && !entry.retired && !entry.close_pending
+        && crate::program_notify::name(entry.target) == Some(name))
+}
+
+/// After Spindle: the Tether app, unless one already runs (a restored session).
+unsafe fn poll_tether(now: u64) {
+    if !TETHER_PENDING || SPINDLE_PENDING || crate::lock::locked() { return; }
+    if TETHER_SINCE == 0 { TETHER_SINCE = now.max(1); }
+    if program_running("tether") {
+        TETHER_PENDING = false;
+        sex_pdx::serial_record!("[shell.boot.tether] open=0 reason=running");
+    } else if crate::spotlight_glue::start_program("tether") {
+        TETHER_PENDING = false;
+        sex_pdx::serial_record!("[shell.boot.tether] open=1 program=tether waited_ms={}", now.wrapping_sub(TETHER_SINCE));
+    } else if now.wrapping_sub(TETHER_SINCE) >= TETHER_GIVE_UP_TICKS {
+        TETHER_PENDING = false;
+        sex_pdx::serial_record!("[shell.boot.tether] open=0 reason=gave_up");
+    }
+}
+
 /// Boot opens the desktop and Spindle, nothing else. Whorl stays a hidden recovery
 /// console (Super+Enter, Scroll Lock). Spindle starts once the settings are read, so
 /// its first frame is in the saved theme, and once no other start holds the program
 /// store (a restored session's programs take turns with it).
 pub(super) unsafe fn poll() {
-    if !SPINDLE_PENDING { return; }
     let now = sex_pdx::get_ticks();
+    poll_tether(now);
+    if !SPINDLE_PENDING { return; }
     if WAIT_SINCE == 0 { WAIT_SINCE = now.max(1); }
     // Once, if Spindle is still owed after a few seconds: what it waits for.
     let waited = now.wrapping_sub(WAIT_SINCE);
@@ -59,10 +91,11 @@ pub(super) unsafe fn poll() {
     }
     if crate::lock::locked() || !crate::config_watch::current() { return; }
     if SPINDLE_SINCE == 0 { SPINDLE_SINCE = now.max(1); }
-    // Someone already opened a window (or a restored session brought Spindle back).
-    if (FOCUSED_SURFACE_ID != 0 && FOCUSED_SURFACE_ID != SURFACE_ID_SPINDLE) || spindle_running() {
+    // A restored session brought Spindle back. Another focused window does not stop
+    // it: Spindle carries the saved tether, which must come up on every boot.
+    if spindle_running() {
         SPINDLE_PENDING = false;
-        sex_pdx::serial_record!("[shell.boot.spindle] open=0 reason={}", if spindle_running() { "running" } else { "focused" });
+        sex_pdx::serial_record!("[shell.boot.spindle] open=0 reason=running");
         return;
     }
     let started = sex_pdx::program_store::pack_name(b"spindle").is_some_and(|name| program_start_own(name));
