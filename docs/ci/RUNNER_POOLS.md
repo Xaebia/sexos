@@ -21,6 +21,10 @@ SexOS CI has two pools of GitHub-hosted runners:
    sha the batch held. Red: each member is told and runs alone next. At most `FORK_GATE_PARALLEL`
    (default 2) fork runs at once. By hand: `bash /mnt/project-files/ci/fork_gate.sh start <PR>`
    (refuses when the Xaebia run has runners), `fork_gate.sh merge <PR>` when green.
+2a. **Merge queue (when on).** With GitHub's merge queue on Xaebia master, a pull request runs only
+   the quick tier (`lite`: host regressions, kernel models, build and boot the image once) and the
+   merge queue runs every gate on each batch (`merge_group`). `ci.yml` detects the queue from the
+   branch rules; the fork queue stands down then, since its direct merges would skip the batch run.
 3. **x17 test images.** The OTA thread is the only one that builds them. It pushes `test/x17-N` to the
    pool `scripts/ci/pick_pool.sh` names (the one with more free slots); `x17-image.yml` builds there and
    uploads `sexos-image`. Never cancel the OTA thread's current x17 image run.

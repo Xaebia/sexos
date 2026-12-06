@@ -49,8 +49,17 @@ jobs:
         # A pull request's merge commit and its base (first parent).
         fetch-depth: 2
     - id: scope
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         scope="$(bash scripts/ci_scope.sh "${{ github.event_name }}")"
+        # With GitHub's merge queue on master, a pull request runs the quick tier
+        # (lite: host regressions, kernel models, build and boot the image once) and
+        # the merge queue runs every gate on each batch (merge_group, scope full).
+        if [[ $scope == full && "${{ github.event_name }}" == pull_request ]] && \
+           [[ "$(gh api "repos/${{ github.repository }}/rules/branches/master" --jq 'any(.[]; .type == "merge_queue")' 2>/dev/null)" == true ]]; then
+          scope=lite
+        fi
         echo "scope=$scope" >> "$GITHUB_OUTPUT"
         echo "CI scope: **$scope**" >> "$GITHUB_STEP_SUMMARY"
         # Heavy jobs with narrow inputs run on pull requests only when an input changed.
@@ -64,7 +73,7 @@ jobs:
   host:
     name: Host regressions
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    if: needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite'
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-latest' }}
@@ -380,7 +389,7 @@ jobs:
   truth:
     name: Host kernel-model regressions (${{ matrix.shard }}/3)
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    if: needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite'
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-latest' }}
@@ -1561,8 +1570,8 @@ jobs:
         r = {k: v['result'] for k, v in json.load(sys.stdin).items()}
         scope = '${{ needs.changes.outputs.scope }}'
         print('scope', scope, r)
-        ok = r.pop('changes') == 'success' and scope in ('full', 'smoke', 'docs')
-        needed = {'full': set(r), 'smoke': {'image'}, 'docs': set()}.get(scope, set(r))
+        ok = r.pop('changes') == 'success' and scope in ('full', 'lite', 'smoke', 'docs')
+        needed = {'full': set(r), 'lite': {'host', 'truth', 'image'}, 'smoke': {'image'}, 'docs': set()}.get(scope, set(r))
         # Narrowed heavy jobs (scripts/ci_paths.conf) may be skipped when their inputs did not change.
         if '${{ needs.changes.outputs.llvm }}' != 'true': needed.discard('llvm-sexos')
         ok = ok and all(v == 'success' or (v == 'skipped' and k not in needed) for k, v in r.items())
