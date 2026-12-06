@@ -94,6 +94,7 @@ pub mod rfk_tables_8852c;
 pub mod ppdu;
 pub mod rx;
 pub mod rxdck;
+pub mod driver;
 pub mod scan;
 pub mod scan_chan;
 pub mod scan_regs;

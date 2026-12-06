@@ -93,8 +93,8 @@ impl RxDckTrack {
     /// `_ch_setting(path, ch, band, is_dav)` for step `i`: path `(i / 2) % 2`,
     /// DAV for even `i`; RR_CFGCH read whole, then rewritten.
     fn ch_setting(&mut self, i: u8, ch: u8) {
-        let path = if (i / 2) % 2 == 0 { RfPath::A } else { RfPath::B };
-        let addr = if i % 2 == 0 { CFGCH_DAV } else { CFGCH_DDV };
+        let path = if (i / 2).is_multiple_of(2) { RfPath::A } else { RfPath::B };
+        let addr = if i.is_multiple_of(2) { CFGCH_DAV } else { CFGCH_DDV };
         let (b1, b0) = cfgch_band(self.band);
         self.prog.push(Act::RfRead(path, addr, RFREG_MASK));
         self.prog.push(Act::RfKept { path, addr, mask: RFREG_MASK, idx: 0,
