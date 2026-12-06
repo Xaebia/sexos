@@ -92,6 +92,10 @@ pub const SLOT_WIFI_FIRMWARE: u64 = 24;
 pub const WIFI_DMA_REGION_ID: u32 = 0x4400;
 /// Firmware sections (up to 1.75 MB), context tables, rings and receive pages.
 pub const WIFI_DMA_BYTES: u64 = 4 * 1024 * 1024;
+/// Realtek rtw89 Wi-Fi (RTL8852CE) in the same slots: Linux's ring sizes (256 BDs per
+/// TX ring, 256 RX and release buffers of 11454 bytes) and the WD pages need 7.24 MB
+/// (`sex_wifi_rtw::pool`), so its pool is 8 MiB. Intel's stays 4 MiB.
+pub const RTW_DMA_BYTES: u64 = 8 * 1024 * 1024;
 pub const WIFI_FIRMWARE_REGION_ID: u32 = 0x4401;
 /// The boot module holding the firmware pack (`sex_wifi::pack`).
 pub const WIFI_FIRMWARE_MODULE: &str = "wifi.pack";

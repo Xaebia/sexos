@@ -912,7 +912,7 @@ pub fn class_dma(pd_id:u32,kind:crate::device_lease::Kind){
     if matches!(kind,crate::device_lease::Kind::Ahci|crate::device_lease::Kind::SerialIo) { return; }
     let (region,bytes)=kind.dma();
     dma_at(pd_id,kind.dma_slot(),region,bytes);
-    if kind==crate::device_lease::Kind::Wifi { firmware_pack(pd_id, sex_pdx::pci_command::SLOT_WIFI_FIRMWARE, sex_pdx::pci_command::WIFI_FIRMWARE_REGION_ID); }
+    if matches!(kind,crate::device_lease::Kind::Wifi|crate::device_lease::Kind::WifiRtw) { firmware_pack(pd_id, sex_pdx::pci_command::SLOT_WIFI_FIRMWARE, sex_pdx::pci_command::WIFI_FIRMWARE_REGION_ID); }
     if kind==crate::device_lease::Kind::NvidiaGpu {
         use sex_pdx::nvidia_gpu as n;
         module_region(pd_id, n::SLOT_FIRMWARE, n::FIRMWARE_REGION_ID, n::FIRMWARE_MODULE);

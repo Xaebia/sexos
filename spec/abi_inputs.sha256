@@ -146,7 +146,7 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-1011cf9fffd74ff493fd86bca5db80b940d8a22bc5de895ed992312890db7eb3  kernel/src/boot_memory.rs
+fa2fea54ec61f3f1a0bdaca5ff0939c352134500b94923a84ebcd6a2bc5114d0  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 
@@ -174,7 +174,7 @@ f25562e67603fc36890b49da80e63df399abc735214e9c6486594cd49f06b536  kernel/src/ipc
 
 cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc/sender.rs
 
-646e93c11650a16204f4026de1936432986934aa392c45ed3ce25af9f09300d3  kernel/src/pci_command.rs
+29a10683810d948ab8d909fc928ea0ce652542e0a256e3caea121fd416e85d66  kernel/src/pci_command.rs
 
 cb4ebb5c3e5b78731be650d85d8b04d5a87025459126eaa85457c589a7ddcd65  kernel/src/service_restart.rs
 
