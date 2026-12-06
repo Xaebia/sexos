@@ -32,3 +32,31 @@ Automated head-to-head benchmark scoreboard from the GitHub Actions KVM CI lane 
 3. **Boot to desktop:** SexOS measures wall-clock ms from QEMU start to painted desktop (`[linen.fast_paint] ... remote_ready`, 4-core KVM, 3 cold boots via `scripts/boot_time_gate.py`). Linux measures wall-clock ms from QEMU start to `/init` first instruction (`boot_to_init`, 4-core KVM, 3 cold boots, no systemd/display manager).
 4. **Loopback TCP throughput:** `127.0.0.1` TCP stream (SexOS `run +net bench tcp` 2 MiB via `sex_app::net`; Linux `bench.c` 16 MiB over `lo`).
 5. **Idle wakeups per second:** Linux measures `/proc/stat` `intr` delta over a 2-second idle `nanosleep`. SexOS does not yet expose kernel `IDLE_USAGE` (HLT/MWAIT wakeup count) to ring-3; `run bench idle` reports ring-3 idle CPU % via `SYS_STATS OP_OVERVIEW`, and the required ~15-line kernel probe is specified in [`docs/handoff/2026-11-30-scoreboard-kernel-probes.md`](../handoff/2026-11-30-scoreboard-kernel-probes.md).
+
+<!-- x17-scoreboard:begin -->
+
+## Real hardware: Alienware x17 R1, SexOS vs Linux
+
+Latest SexOS run: **not run yet** on image `none`. Linux baseline: not run yet (?, kernel ?). Same laptop, same AC/battery state, same Wi-Fi AP. Method and how to run: [X17_BENCH.md](X17_BENCH.md).
+
+| Metric | SexOS | Linux | SexOS vs Linux | Better | How |
+|--------|------:|------:|---------------:|--------|-----|
+| Power-on to desktop (ms) | — | — | — | ↓ lower | TSC at first desktop frame vs `systemd-analyze` total (graphical.target) |
+| Boot, OS part (no firmware) (ms) | — | — | — | ↓ lower | kernel entry to first desktop frame vs kernel + initrd + userspace |
+| Editor launch to first frame (ms) | — | — | — | ↓ lower | Jot `[jot.ready]` vs GNOME Text Editor first committed frame, median of 5 |
+| Null syscall (ns) | — | — | — | ↓ lower | `sweep sched` null_sys p50 vs `getppid` p50 |
+| Yield (ns) | — | — | — | ↓ lower | `sweep sched` sys_yield p50 vs `sched_yield` p50 |
+| IPC round trip (other process) (ns) | — | — | — | ↓ lower | `sweep ipc` pdx102 (call + reply to Files) p50 vs pipe ping-pong p50 |
+| Big file read, cold (MiB/s) | — | — | — | ↑ higher | `sweep disk FILE` whole file vs buffered read after drop_caches |
+| Small save (create, 4 KiB, rename, sync) (µs) | — | — | — | ↓ lower | `sweep save` median vs the same steps with fsync, median of 16 |
+| Wi-Fi download (same file, same AP) (MiB/s) | — | — | — | ↑ higher | Spindle `fetch` vs `curl`, both from the Mac on the LAN, written to disk |
+| Desktop frame time p50 (ms) | — | — | — | ↓ lower | Display `[display.frame.meter]` p50; Linux: no like-for-like counter yet |
+| Cores idle at the desktop (%) | — | — | — | ↑ higher | `SYS_STATS` idle cycles over 2 s vs /proc/stat over 2 s |
+| Idle power on battery (mW) | — | — | — | ↓ lower | ACPI `_BST` rate vs `power_now`, mean of the newest minute, same brightness |
+| Memory in use at the desktop (MiB) | — | — | — | ↓ lower | installed RAM minus free frames vs MemTotal minus MemAvailable |
+
+SexOS ahead on 0 of 0 metrics measured on both. A dash means not measured yet.
+
+Trend of every SexOS run: [x17/history.jsonl](x17/history.jsonl).
+
+<!-- x17-scoreboard:end -->
