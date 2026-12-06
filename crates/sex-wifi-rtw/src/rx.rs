@@ -210,7 +210,7 @@ impl RxQueue {
         }
         if n > 0 {
             self.ring.wp = (self.ring.wp + n) % self.ring.len;
-            m.write16(pcie::RX_REGS[self.ring.q].idx, self.ring.wp);
+            m.write16(pcie::rx_idx_reg(self.ring.q, self.ring.low_power), self.ring.wp);
         }
         n
     }
@@ -342,7 +342,7 @@ impl ReleaseQueue {
         }
         if n > 0 {
             self.ring.wp = (self.ring.wp + n) % self.ring.len;
-            m.write16(pcie::RX_REGS[q].idx, self.ring.wp);
+            m.write16(pcie::rx_idx_reg(q, self.ring.low_power), self.ring.wp);
         }
         n
     }

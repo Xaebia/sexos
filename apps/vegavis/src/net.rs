@@ -273,6 +273,12 @@ fn http(method: &str, url: &str, headers: &[(String, String)], body: &str, secre
     }
 }
 
+/// A JSON call to a local service (Soma's learn service): the status and the body.
+pub fn json_call(method: &str, url: &str, body: Option<&str>) -> Result<(u16, String), String> {
+    let p = vegavis_core::web::request(&mut Net, method, url, &[("Content-Type", "application/json"), ("Accept", "application/json")], body)?;
+    Ok((p.status, String::from_utf8_lossy(&p.body).into_owned()))
+}
+
 /// A JSON answer from Hugging Face's API as text.
 fn get_text(url: &str) -> Result<String, String> {
     let p = vegavis_core::web::request(&mut Net, "GET", url, &[("Accept", "application/json")], None)?;
