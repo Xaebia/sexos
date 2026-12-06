@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Production timer functions, with observable scheduler callbacks.
 #[allow(dead_code)]
-#[path = "../kernel/src/self_wait.rs"]
+#[path = "../crates/sex-kernel-rules/src/self_wait.rs"]
 mod self_wait;
 use self_wait::Deadline;
 use std::sync::atomic::{AtomicUsize, Ordering};

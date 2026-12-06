@@ -5174,6 +5174,8 @@ pub extern "C" fn _start() -> ! {
         assert!(unsafe { render(FB_PTR as *mut u32, FB_W as usize, FB_H as usize, &bar) },
             "DISPLAY_FIRST_FRAME_PUBLICATION");
         serial_println!("[boot.firstpaint.display_surface] ok=1");
+        #[cfg(target_arch = "x86_64")]
+        serial_println!("[boot.desktop.shown] tsc={}", unsafe { core::arch::x86_64::_rdtsc() });
     }
     // ── Silk glass safe color pass markers ──────────────────────────────
     serial_println!("[silk.glass.color] name=focus_surface argb=0x0089B4FA ok=1");
@@ -6995,6 +6997,9 @@ pub extern "C" fn _start() -> ! {
             let (mode, _) = sex_pdx::desktop_look::theme();
             sex_pdx::serial_record!("[boot.firstpaint.display_surface] ok=1 settings={} mode={}",
                 if settings_current { "current" } else { "timeout" }, sex_pdx::desktop_look::theme_name(mode));
+            // Power-on to the first desktop frame, by the TSC (counts from reset): `score boot`.
+            #[cfg(target_arch = "x86_64")]
+            sex_pdx::serial_record!("[boot.desktop.shown] tsc={}", unsafe { core::arch::x86_64::_rdtsc() });
         }
         let render_cycles=decor::cycles_now().wrapping_sub(render_start);
         let render_ms=sex_pdx::get_ticks().saturating_sub(render_ms_start);

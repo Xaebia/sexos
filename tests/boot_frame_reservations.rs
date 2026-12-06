@@ -1,4 +1,4 @@
-#[path = "../kernel/src/boot_frame_reservations.rs"] mod reservations;
+#[path = "../crates/sex-kernel-rules/src/boot_frame_reservations.rs"] mod reservations;
 use reservations::*;
 
 #[test]

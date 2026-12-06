@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Unit tests of `kernel/src/ipc_ring.rs`, included there under `cfg(test)`.
+//! Unit tests of `crates/sex-kernel-rules/src/ipc_ring.rs`, included there under `cfg(test)`.
 use super::*;
 #[test]fn consumed_payload_bytes_are_zero_before_wrap_reuse(){
     let ring=RingBuffer::<u64,2>::new();ring.enqueue(u64::MAX).unwrap();ring.enqueue(19).unwrap();

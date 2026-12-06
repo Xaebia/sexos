@@ -11,10 +11,11 @@ for t in ipc_v2_endpoint ipc_v2_reply ipc_v2_notification sex_pdx_endpoint; do
 done
 # Controls: each mutant breaks one guarantee; its named test must fail.
 mutant() { # file old new test
-  rm -rf "$T/m"; mkdir -p "$T/m/kernel/src/ipc_v2" "$T/m/tests"
+  rm -rf "$T/m"; mkdir -p "$T/m/crates/sex-kernel-rules/src/ipc_v2" "$T/m/kernel/src/ipc_v2" "$T/m/tests"
+  cp "$ROOT_DIR"/crates/sex-kernel-rules/src/ipc_v2/*.rs "$T/m/crates/sex-kernel-rules/src/ipc_v2/"
   cp "$ROOT_DIR"/kernel/src/ipc_v2/*.rs "$T/m/kernel/src/ipc_v2/"
   cp "$ROOT_DIR"/tests/ipc_v2_*.rs "$T/m/tests/"
-  python3 - "$T/m/kernel/src/ipc_v2/$1" "$2" "$3" <<'PY'
+  python3 - "$T/m/crates/sex-kernel-rules/src/ipc_v2/$1" "$2" "$3" <<'PY'
 import sys
 p,old,new=sys.argv[1:];s=open(p).read();assert s.count(old)==1,old
 open(p,'w').write(s.replace(old,new))

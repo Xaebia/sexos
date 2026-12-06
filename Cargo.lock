@@ -7690,6 +7690,13 @@ name = "sex-acp"
 version = "0.1.0"
 
 [[package]]
+name = "sex-amd-pm"
+version = "0.1.0"
+dependencies = [
+ "acpi",
+]
+
+[[package]]
 name = "sex-app"
 version = "0.1.0"
 dependencies = [
@@ -7959,6 +7966,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-hda-realtek"
+version = "0.1.0"
+
+[[package]]
 name = "sex-hid-touch"
 version = "0.1.0"
 
@@ -8086,6 +8097,7 @@ dependencies = [
  "sex-hwdb",
  "sex-idle",
  "sex-iommu",
+ "sex-kernel-rules",
  "sex-pcipm",
  "sex-pdx",
  "sex-program-rules",
@@ -8102,6 +8114,10 @@ dependencies = [
 
 [[package]]
 name = "sex-kernel-arm64"
+version = "0.1.0"
+
+[[package]]
+name = "sex-kernel-rules"
 version = "0.1.0"
 
 [[package]]
@@ -8572,6 +8588,7 @@ version = "0.1.0"
 dependencies = [
  "acpi",
  "linked_list_allocator",
+ "sex-amd-pm",
  "sex-hotplug",
  "sex-hwdb",
  "sex-i2c-dw",
@@ -8585,6 +8602,7 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "sex-acp",
+ "sex-hda-realtek",
  "sex-pdx",
  "sex-rt721",
  "sex-sof",
