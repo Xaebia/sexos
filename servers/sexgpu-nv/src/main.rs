@@ -200,6 +200,10 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 /// Dormant start: answer nothing but WAKE until a WAKE names the current
 /// generation of a powered lease. Returns that lease state for the claim; the
 /// reply goes after the claim, so a refused claim reaches the broker at once.
+/// This run claimed the GPU on a WAKE: the broker powered it on fresh for this run
+/// (dirty claims are refused), so it is as new as the first boot's.
+pub(crate) static WOKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn await_wake() -> c::LeaseState {
     log!("[nvidia.lease] dormant=1 waiting=wake");
     loop {
@@ -222,7 +226,10 @@ fn await_wake() -> c::LeaseState {
         let claimed = c::lease_claim(n::SLOT, state.generation, false);
         sex_pdx::pdx_reply(m.caller_pd, match claimed { Ok(_) => n::WAKE_STARTED, Err((status, _)) => status });
         log!("[nvidia.lease] wake=1 caller={} generation={} claimed={:?}", m.caller_pd, state.generation, claimed);
-        if claimed.is_ok() { return c::LeaseState { held: true, ..state }; }
+        if claimed.is_ok() {
+            WOKEN.store(true, core::sync::atomic::Ordering::Relaxed);
+            return c::LeaseState { held: true, ..state };
+        }
     }
 }
 
@@ -955,6 +962,16 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "diagnostic-hdmi-prepare")]
     {
         if let Some((mut session, info)) = session {
+            // Hybrid graphics: light HDMI only when a sink is there; else give the
+            // GPU back when asked, as a build without HDMI does.
+            #[cfg(all(feature = "gpu-clean-release", not(feature = "diagnostic-gsp-reload")))]
+            if !hdmi_prepare::sink_present(&mut bar0, &vbios[..report.vbios_len]) {
+                log!("[nvidia.hdmi.prepare] skipped reason=no_sink then=release_when_asked");
+                let mut hotplug = report_board_routes(&vbios[..report.vbios_len], chip, &mut bar0);
+                let console_empty = cfg.system.boot_console.is_none_or(|console| console.bytes() == 0);
+                release_when_asked(session, &mut bar0, chip, &report, console_empty, framebuffer_disjoint,
+                    &vbios[..report.vbios_len], booter_unload, baseline, &mut hotplug)
+            }
             hdmi_prepare::probe(&mut session, &mut bar0, &report, chip, &info,
                 id, bars, framebuffer_disjoint.ok(), &vbios[..report.vbios_len], runtime_dma);
         }
@@ -1275,28 +1292,41 @@ pub extern "C" fn _start() -> ! {
             serve_rm_events(&mut fresh_session, &mut bar0, &mut hotplug);
         }
         #[cfg(all(feature = "gpu-clean-release", not(feature = "diagnostic-gsp-reload")))]
-        if let Some((mut session, _)) = session {
-            let qualified = framebuffer_disjoint == Ok(true)
-                && cfg.system.boot_console.is_none_or(|console| console.bytes() == 0)
-                && chip.chipset == 0x174 && !report.boot_fault_seen && !report.unloaded_wpr2;
-            let bios = Vbios::parse(&vbios[..report.vbios_len]);
-            match (qualified, booter_unload, bios) {
-                (true, Some(unload), Ok(bios)) => {
-                    let request = serve_until_release(&mut session, &mut bar0, &mut hotplug);
-                    clean_release(session, &mut bar0, chip, baseline, &bios, unload, request)
-                }
-                (qualified, unload, _) => {
-                    log!("[nvidia.release] unavailable qualified={} unload_image={} framebuffer_disjoint={:?}",
-                        qualified as u8, unload.is_some() as u8, framebuffer_disjoint);
-                    serve_rm_events(&mut session, &mut bar0, &mut hotplug);
-                }
-            }
+        if let Some((session, _)) = session {
+            let console_empty = cfg.system.boot_console.is_none_or(|console| console.bytes() == 0);
+            release_when_asked(session, &mut bar0, chip, &report, console_empty, framebuffer_disjoint,
+                &vbios[..report.vbios_len], booter_unload, baseline, &mut hotplug)
         }
         #[cfg(not(any(feature = "diagnostic-gsp-reload", feature = "gpu-clean-release")))]
         if let Some((mut session, _)) = session {
             serve_rm_events(&mut session, &mut bar0, &mut hotplug);
         }
         park()
+    }
+}
+
+/// Serve until the broker asks for the GPU back, then unload GSP cleanly; a run
+/// that does not qualify for a clean unload serves on and answers busy.
+#[cfg(all(feature = "gpu-clean-release", not(feature = "diagnostic-gsp-reload")))]
+#[allow(clippy::too_many_arguments)]
+fn release_when_asked(
+    mut session: Session<'_, '_>, bar0: &mut Bar0, chip: Chip, report: &Report, console_empty: bool,
+    framebuffer_disjoint: Result<bool, u64>, rom: &[u8], booter_unload: Option<&[u8]>,
+    baseline: Result<sex_pdx::dma_lend::VtdFaultCounts, sex_gpu_nv::Error>, hotplug: &mut [HdmiHotplug],
+) -> ! {
+    let qualified = framebuffer_disjoint == Ok(true) && console_empty
+        && chip.chipset == 0x174 && !report.boot_fault_seen && !report.unloaded_wpr2;
+    let bios = Vbios::parse(rom);
+    match (qualified, booter_unload, bios) {
+        (true, Some(unload), Ok(bios)) => {
+            let request = serve_until_release(&mut session, bar0, hotplug);
+            clean_release(session, bar0, chip, baseline, &bios, unload, request)
+        }
+        (qualified, unload, _) => {
+            log!("[nvidia.release] unavailable qualified={} unload_image={} framebuffer_disjoint={:?}",
+                qualified as u8, unload.is_some() as u8, framebuffer_disjoint);
+            serve_rm_events(&mut session, bar0, hotplug);
+        }
     }
 }
 

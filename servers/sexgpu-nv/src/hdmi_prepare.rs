@@ -144,6 +144,17 @@ fn restore_tmds_scdc(session: &mut Session<'_, '_>, bar0: &mut Bar0,
     Ok(())
 }
 
+/// The one physical HDMI TMDS path has its sink asserted (HPD), read-only.
+pub(super) fn sink_present(bar0: &mut Bar0, rom: &[u8]) -> bool {
+    let Ok(vbios) = Vbios::parse(rom) else { return false };
+    let Ok(topology) = vbios.digital_topology() else { return false };
+    let mut paths = topology.paths.iter().copied().filter(|path| path.is_hdmi_tmds());
+    let (Some(path), None) = (paths.next(), paths.next()) else { return false };
+    let asserted = path.hpd_gpio.and_then(|gpio| gpio.sample_ga104(bar0).asserted);
+    log!("{} sink hpd={:?}", LABEL, asserted);
+    asserted == Some(true)
+}
+
 pub(super) fn probe(
     session: &mut Session<'_, '_>, bar0: &mut Bar0, report: &Report, chip: Chip,
     info: &StaticInfo, id: Identity, bars: n::Bars, framebuffer_disjoint: Option<bool>,
@@ -206,9 +217,13 @@ fn run_once(
         .map_err(|_| Error::Gsp("missing HDMI allocator service epoch"))?;
     let gpu_epoch = n::current_epoch(n::SLOT)
         .map_err(|_| Error::Gsp("missing HDMI allocator GPU epoch"))?;
-    if service_epoch != 1 || gpu_epoch != 1 {
+    // A run woken by the broker got a freshly powered GPU (a dirty lease is never
+    // claimed), the same state as the first boot's.
+    let woken = super::WOKEN.load(core::sync::atomic::Ordering::Relaxed);
+    if !woken && (service_epoch != 1 || gpu_epoch != 1) {
         return Err(Error::Gsp("HDMI preparation requires the original GPU epoch"));
     }
+    log!("{} epochs service={} gpu={} woken={}", LABEL, service_epoch, gpu_epoch, woken as u8);
     if runtime_dma.bus & 0xfff != 0 || runtime_dma.len() < 8192 {
         return Err(Error::Gsp("HDMI preparation requires two mapped DMA pages"));
     }
