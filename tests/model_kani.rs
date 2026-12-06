@@ -164,8 +164,8 @@ fn key_scan_split_matches_bytewise() {
     assert!(got == want);
 }
 
-// Scheduler custody word (kernel/src/task_ownership.rs) and timed-wait deadlines
-// (kernel/src/self_wait.rs), kernel pass 2 K6. tests/model_scheduler_wait.rs visits
+// Scheduler custody word (crates/sex-kernel-rules/src/task_ownership.rs) and timed-wait deadlines
+// (crates/sex-kernel-rules/src/self_wait.rs), kernel pass 2 K6. tests/model_scheduler_wait.rs visits
 // every reachable state concretely; these prove the same invariants symbolically.
 
 use crate::self_wait::{Deadline, MAX_TICKS};
