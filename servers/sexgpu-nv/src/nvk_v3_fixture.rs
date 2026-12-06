@@ -102,6 +102,11 @@ struct Context {
     slot: usize,
     ring_va: u64,
     status_va: u64,
+    /// The channel's release payload when this context was made. The release
+    /// word outlives contexts (x17 nvk-loan-run2: a second program's point 1
+    /// read as done from the first program's word = 1), so the GPU writes
+    /// `base + point` and points are read back relative to it.
+    base: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +128,8 @@ pub(super) struct Service<'a> {
     pins: [Option<Pin>; MAX_PINS],
     next_object: u64,
     tables: Tables,
+    /// The last release payload staged on the channel, across every context.
+    released: u32,
 }
 
 struct FixtureRings<'s> {
@@ -208,6 +215,7 @@ struct FixtureGpu<'s, 'a> {
     tables: &'s Tables,
     pins: &'s mut [Option<Pin>; MAX_PINS],
     compute: Option<usize>,
+    base: u32,
     sealed: u64,
     bind_sealed: u64,
     published: bool,
@@ -228,7 +236,8 @@ impl Gpu for FixtureGpu<'_, '_> {
     fn acquire(&mut self, _: usize, _: usize, _: u64) -> Result<(), ()> { Err(()) }
 
     fn release(&mut self, _: usize, point: u64) -> Result<(), ()> {
-        let words = push::release(self.channel.release_va(), point).ok_or(())?;
+        let payload = self.base.wrapping_add(point as u32);
+        let words = push::release(self.channel.release_va(), u64::from(payload)).ok_or(())?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())?;
         // SAFETY: every staged entry names the fixture's own mapped pages or
         // a bound pin, whose entries stay until its work has completed.
@@ -246,7 +255,9 @@ impl Gpu for FixtureGpu<'_, '_> {
     }
 
     fn completed(&self, slot: usize) -> u64 {
-        if Some(slot) == self.compute { push::extend(self.sealed, self.channel.release_word()) } else { self.bind_sealed }
+        if Some(slot) == self.compute {
+            push::extend(self.sealed, self.channel.release_word().wrapping_sub(self.base))
+        } else { self.bind_sealed }
     }
 
     fn object_bytes(&self, object: u64) -> Option<u64> {
@@ -289,6 +300,7 @@ impl<'a> Service<'a> {
             queues: Queues::new(Ranges { usable: (start, end), replay: (BIND_VA, BIND_END) }),
             channel, epoch, owner: None, task: None, contexts: [None; 2],
             pins: [None; MAX_PINS], next_object: 1, tables,
+            released: 0,
         }
     }
 
@@ -297,7 +309,8 @@ impl<'a> Service<'a> {
     fn completed(&self, k: usize) -> u64 {
         let Some(slot) = self.slot(k) else { return 0 };
         let sealed = self.queues.sealed(slot).unwrap_or(0);
-        if k == 0 { push::extend(sealed, self.channel.release_word()) } else { sealed }
+        let base = self.contexts[k].map_or(0, |c| c.base);
+        if k == 0 { push::extend(sealed, self.channel.release_word().wrapping_sub(base)) } else { sealed }
     }
 
     fn publish_status(&self) {
@@ -401,7 +414,9 @@ impl<'a> Service<'a> {
             Ok((ring_va, status_va)) => {
                 log!("{} phase=context token={:#x} engines={:#x} caller={} task={:?} ring={:#x} status={:#x}",
                     LABEL, token, ENGINES[k], caller, self.task, ring_va, status_va);
-                self.contexts[k] = Some(Context { token, slot, ring_va, status_va });
+                let base = if k == 0 { self.released } else { 0 };
+                log!("{} phase=context_base token={:#x} base={:#x} release_word={:#x}", LABEL, token, base, self.channel.release_word());
+                self.contexts[k] = Some(Context { token, slot, ring_va, status_va, base });
                 token
             }
             Err((step, status)) => {
@@ -465,12 +480,14 @@ impl<'a> Service<'a> {
         let compute = self.slot(0);
         let sealed = compute.and_then(|s| self.queues.sealed(s)).unwrap_or(0);
         let bind_sealed = self.slot(1).and_then(|s| self.queues.sealed(s)).unwrap_or(0);
+        let base = self.contexts[0].map_or(0, |c| c.base);
         let mut gpu = FixtureGpu {
             channel: &mut self.channel, bar0, clock, tables: &self.tables, pins: &mut self.pins,
-            compute, sealed, bind_sealed, published: false,
+            compute, base, sealed, bind_sealed, published: false,
         };
         let drained = self.queues.drain(slot, &FixtureRings { contexts: &self.contexts }, &mut gpu);
         let published = gpu.published;
+        if published { self.released = base.wrapping_add(gpu.sealed as u32); }
         log!("{} phase=kick slot={} drained={:?} head={:?} sealed={:?} put={} published={}",
             LABEL, slot, drained, self.queues.head(slot), self.queues.sealed(slot), self.channel.put(), published as u8);
         self.publish_status();
