@@ -13,4 +13,4 @@
 - sexnet SEND took 1 KiB of the request per call (a stack copy); it now takes the whole
   request from the shared region (up to 64 KiB), so a large write is one round trip
   per send-buffer's worth instead of one per KiB.
-- check_self_wait.py: new digest for crates/sex-pdx/src/web.rs (constants only).
+- self_wait_pins.py: new digest for crates/sex-pdx/src/web.rs (constants only).
