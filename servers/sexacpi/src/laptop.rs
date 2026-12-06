@@ -353,6 +353,22 @@ fn integers(o: &Option<WrappedObject>) -> Option<Vec<Option<u64>>> {
 static BAT_DIAG_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static LID_DIAG_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+static BAT_RATE_READS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The battery's own draw (`_BST` rate, summed) every tenth read while discharging, for
+/// Spindle's `score power` (the x17 scoreboard's idle power). Assumes the firmware reports
+/// power units (mW / mWh, as Dell's do); a mA battery would show its current here.
+fn battery_rate_line(raws: &[battery::Raw]) {
+    let discharging = raws.iter().any(|r| r.state & battery::DISCHARGING != 0);
+    if !discharging { return; }
+    if BAT_RATE_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 10 != 0 { return; }
+    let known = |v: u64| if v == battery::UNKNOWN { 0 } else { v };
+    let mw: u64 = raws.iter().map(|r| known(r.rate)).sum();
+    let mwh: u64 = raws.iter().map(|r| known(r.remaining)).sum();
+    let state = raws.iter().fold(0, |a, r| a | r.state);
+    serial_println!("[sexacpi.battery.rate] mw={} mwh={} state={}", mw, mwh, state);
+}
+
 pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi::Awcc>) -> w::Sensors {
     let mut s = w::Sensors::default();
     let mut raws = Vec::new();
@@ -378,6 +394,7 @@ pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi:
                 b, sta, bst_res.err(), bix_res.err(), bif_res.err());
         }
     }
+    battery_rate_line(&raws);
     if let Some(ac) = d.ac.first() { s.on_ac = eval_int(aml, ac, "_PSR").map(|v| v != 0); }
     if let Some(r) = battery::combine(&raws) {
         s.battery_percent = Some(r.percent);
