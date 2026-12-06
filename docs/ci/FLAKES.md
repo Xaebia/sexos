@@ -54,6 +54,13 @@ press, press, release, release: Shell takes the second press as the keyboard's o
 repeat of the held key (`key_repeat.rs`) and drops it. Fix: IRQ1 and the poller read the
 port and queue the byte under one lock, and the poller's byte goes through the ring too.
 
+Second cause (2026-12-06, from the x17): `lock::input` ate the first input event after
+the screen dimmed or blanked, keys included. Over Tether `keys ctrl+n` at a dim screen
+lost the Ctrl press and typed `n`; `alt+space` lost Alt. A gate that waits long enough
+for the dim and then types (`r` in Moan, `run chastity-probe`) loses its first key the
+same way. Now waking eats only pointer events and a non-modifier key typed at a blank
+screen; modifiers, releases and any key at a merely dim screen go through.
+
 Evidence to watch: the extension gate's retype now prints `[gate.extensions.lost_key]`
 counts of `[kernel.ps2.polled]`, `[ps2.input_ring.drop]`, `[sexinput.key.uncertain]`,
 `[sexinput.key.rejected]` and `[shell.app.input.full]` into the job log. A lost key with
