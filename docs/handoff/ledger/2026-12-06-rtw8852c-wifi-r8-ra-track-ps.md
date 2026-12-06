@@ -105,12 +105,188 @@ Changed:
   computed (`RaReport`) but nothing applies them yet (mac80211's
   `ieee80211_sta_recalc_aggregates`).
 - **`avg_rssi` is fed by the caller** (`Join::rx_rssi`) with the PPDU
-  status's average RSSI, its MAC id and A1 match (the PPDU parse does not
-  carry those to `Join` by itself).
+  status's average RSSI, its MAC id and A1 match (since R8b `ppdu::PhyPpdu`
+  carries `to_self` and `mac_id`; the caller still makes the call).
 
 ### Guesses
 
 None for R8a.
+
+## R8b: DM tracking
+
+New files:
+
+- `src/track.rs`: `Track` (the DM state kept between runs and the run in
+  progress), `Inputs` (scanning, channel, `total_sta_assoc`, the AP's
+  `avg_rssi`, the interface, `hal.cv`, `DpkTrack` from `dpk::DpkState`,
+  thermal trims, `Lps`), `Step` / `Request`, `TrafficStats` with `EwmaTp`
+  (`DECLARE_EWMA(tp, 10, 2)`), `tp_offload_packet`, `EnvState`, `DigState`,
+  `CfoState`; pure helpers `bytes_to_mbps`, `traffic_level`,
+  `ccx_ms_to_period_unit`, `edcca_threshold`, `rx_dck_channel`,
+  `dig_ofdm_pd_low`, `dig_igi_offset`.
+- `src/track_regs.rs`: 110 constants under Linux's names (reg.h, phy.h,
+  core.h, txrx.h, fw.h). `scripts/check_rtw_dm_regs.py` now also reads C
+  octal literals (`CFO_TRK_STOP_TH_1 (03 << 2)`) and enum members without a
+  trailing comma (the last member, e.g. `RTW89_CCX_32_US = 3`): 1553
+  constants match.
+- `tests/track.rs`: 9 tests.
+
+Changed:
+
+- `src/ppdu.rs`: `PhyPpdu` gets `to_self`, `mac_id`, `rate` (from the
+  report's descriptor), `hdr_2_en`, `sts_valid` (Linux's `phy_ppdu->valid`)
+  and the IE01 preamble CFOs (`cfo_sum`, `cfo_cnt`); `parse` walks the PHY
+  status IEs (`ie_len`). `valid` keeps its meaning (header parsed).
+- `src/dm.rs`: `RfStep` and `THERMAL_READ` are `pub(crate)` (the track
+  work reads the thermal meter the same way).
+- `src/lib.rs`, `scripts/wifi_rtw_host_gate.sh`: `track`.
+
+### How the service drives it
+
+- Every 2 s: `track(now_ms, inputs)`, then `advance(m, dma, link, chip,
+  now_us)` until `Step::Done`. `Step::Request(r)`: the caller does `r`
+  and calls `pass()`:
+  - `LeaveLps`: `rtw89_leave_lps` (R8c; nothing when not in LPS);
+  - `RxDck { channel }`: the RX DCK re-run (see "What remains");
+  - `RaUpdate`: `Join::ra_update(ra::RC_SUPP_RATES_CHANGED)` to its end;
+  - `EnterLps`: `rtw89_enter_lps` (R8c).
+- Every 100 ms: `ps_track(&inputs)` (no register access) may return
+  `Request::EnterLps`.
+- When `cfo_work_due(now_ms)`: `cfo_work(now_ms, inputs)`, then `advance`
+  (one `Request::LeavePsMode`, then the CFO step).
+- The data path feeds `on_tx_data`, `on_rx_data`, `on_trigger_frame`
+  (unicast data frames, as `rtw89_traffic_stats_accu` counts them) and
+  `on_ppdu` (each parsed PPDU status).
+- `chip` is the `ChipState` shared with scan and join: DIG skips while
+  `dig_paused`, and writes `bak_dig`.
+
+### What it does (one run, in `rtw89_track_work`'s order)
+
+1. **Traffic** (`rtw89_traffic_stats_track`): bytes >> 18 per 2 s
+   (`* 10 >> 17` per 100 ms), `ewma_tp`, levels (at least 100 / 5 packets,
+   then > 50 / 10 / 2 Mbps), average lengths, `rx_tf_periodic`. Device and
+   interface statistics; the throughput offload for an infrastructure
+   interface: MAC / FW_OFLD / OFLD_TP (0x20), done ack, w0 = MAC id 7:0,
+   TX Mbps 17:8, RX Mbps 27:18. Then scanning ends the run.
+2. **Leave LPS** (request). A changed traffic level counts a coex
+   notification.
+3. **Stat** (`rtw89_phy_stat_track`): both thermal meters
+   (`rtw8852c_get_thermal`, trim corrected) into `ewma_thermal` (nonzero
+   only), `last_thermal_max`; `rssi_min` = the AP's `avg_rssi` (255
+   without a station); a change of more than 3 << 1 counts a coex
+   notification.
+4. **Environment monitor** (`__rtw89_phy_env_monitor_track`): IFS-CLM result
+   when `R_IFSCNT` bit 16 says done: TX / EDCCA, CCA, FA (CCK 15:0, OFDM
+   31:16), the four histograms, averages, CCA times, total, read in
+   Linux's order; ratios and permils (`(r * score + period / 2) / period`,
+   at most score - 1, 0 without a period); EDCCA-CLM when ready. Race
+   released, level 1; on the first run the 1900 ms period: 32 * 1900 / 2097
+   = 28 -> 32 µs unit (3), period 1900 * 250 >> 3 = 59375 into
+   `R_IFS_COUNTER` 31:16 / 15:14; thresholds unchanged (the application
+   stays BACKGROUND). Trigger: counter clear 0, measurement trigger 0,
+   clear 1, trigger 1.
+5. **DIG** (`__rtw89_phy_dig`): `igi_rssi` = `rssi_min >> 1` linked, 22
+   not; nothing more while paused. On the first linked / unlinked run the
+   band's parameters (2.4 GHz FA thresholds 22/44/66/88 linked, 5/6 GHz
+   4/8/12/16 and forced gain code, 196/352/440/528 unlinked; dynamic PD
+   on) and `igi_fa_rssi = igi_rssi`. Noise level from CCK + OFDM FA
+   permil against the thresholds (-1..3), offset += level * 2 (0 at level
+   -1 below 2), at most 25; `igi_min = max(igi_rssi - 10, 0)`, max = min(
+   igi_min + 25, 0x5a), min = max(igi_min, 0xc), `igi_fa_rssi` clamped
+   (or max). PD diag counter. No IGI writes (no `support_igi`). PD: under
+   region 16 + 7 + width (0/3/6/9); OFDM bound `(clamp(min(rssi, igi), 8 +
+   u, 70 + u) - u - 8) >> 1` and spatial reuse = enable into `R_SEG0R_PD`
+   (`bak_dig`); CCK: limit enable, bound `max(min(rssi, igi) - u, -18) -
+   110`. SDAGC follows PAGC (4 fields) when enabled and `igi_fa_rssi` >
+   `igi_rssi`.
+6. **RF calibration tracking** (`rtw8852c_rfk_track`):
+   - DPK (`_dpk_track`), each path: TX AGC reads, KIP report select 0xf,
+     the report reads; delta = (`ther_dpk` - average) / 2 when the DPK
+     channel and the average are nonzero; with `R_DPK_WR` bit 29 clear,
+     TX AGC nonzero and a CAV chip, `R_DPD_BND + path * 0x100 + kidx * 4`
+     bits 26:18 = 0x78 - delta.
+   - LCK (`rtw8852c_lck_track`): a path's average 8 or more from the LCK
+     value: RR_CFGCH of A and B read, then on path A (no DBCC) RR_LCK_TRG
+     bit 8 up, RR_CFGCH written back, bit 8 down; both values kept.
+   - RX DCK (`rtw8852c_rx_dck_track`): not on 2.4 GHz, not scanning; a
+     path 12 or more away: `Request::RxDck` with `_rx_dck_channel_calc`
+     (5 GHz 36-64 -> 100, 100-144 -> +32 or +33 past 144, 149-177 -> -33;
+     6 GHz > 125 -> -32 else +32). On `pass` the RX DCK values become the
+     averages (as `_rx_dck` keeps them).
+7. **RA update** (request) when a station is added.
+8. **CFO** (`rtw89_phy_cfo_track`): NORMAL -> ENHANCE at TX >= 100 Mbps
+   (the 250 ms work starts), back at <= 50; HOLD after 15 periods with
+   UL-OFDMA (`rx_tf_periodic` > 300). While the work runs the track run
+   skips the CFO step. The step (`rtw89_phy_cfo_dm`): no station -> one
+   capacitance step toward the default; no packets or no new ones ->
+   nothing; average CFO and `dcfo_avg = (sum << 12) / count`; divergence
+   lock for 15 periods (stepping back), entered at the bounds (default
+   ± 64, 1..127); adjust on (> 8) / off (<= 8), ±3 above 80, ±1 above 12;
+   capacitance through XTAL SI (SC_XO, SC_XI, read both, SC_XI is the
+   new value); `dcfo_avg ∓= 8 << 12` when it moved; DCFO compensation
+   (linked, nonzero): `R_DCFO` 7:0 read, `cfo / 625 + sign * dcfo` into
+   `R_DCFO_COMP_S0_V1` 13:0; statistics reset. The PPDU side
+   (`rtw89_core_parse_phy_status_ie01`): IE01 of a frame to us at OFDM 6M
+   or above, preamble CFO W1 31:20 sign-extended from bit 11 (the 8852C's
+   `cfo_src_fd` is false), per MAC id below 64.
+9. **EDCCA** (`rtw89_phy_edcca_thre_calc`): linked `max((rssi_min >> 1) -
+   110 + 128 - 3, 66)`, else 249; written to `R_SEG0R_EDCCA_LVL` 7:0,
+   15:8, 31:24 when it changed.
+10. **LPS** (`rtw89_enter_lps_track`): LPS enabled, coex not holding it,
+    not off-channel, the interface's 100 ms TX and RX levels below MID,
+    `bcn_track_can_lps`: `Request::EnterLps`.
+
+PHY status IE walk (`rtw89_core_rx_parse_phy_sts`): only for an IE page of
+11 (CCK) or more; IEs start after the header (+8 with HDR_2_EN); lengths
+from the 802.11ax table or the IE's own field (11:5, 8-byte units); a
+length of 0 or past the end fails; with IE09 seen, a final 8 zero bytes
+end it; IEs are read only for a frame to us or IE01.
+
+### Provenance
+
+| Item | Linux source (007722b8211f) |
+|---|---|
+| Track work | core.c `rtw89_track_work`, `rtw89_track_ps_work`, `rtw89_traffic_stats_track`, `rtw89_traffic_stats_calc`, `rtw89_get_traffic_level`, `rtw89_traffic_stats_accu`, `rtw89_stats_trigger_frame`, `rtw89_enter_lps_track`, `rtw89_core_bcn_track_can_lps`, `rtw89_core_proto_stats_can_lps`, `rtw89_core_rfk_track`; core.h `rtw89_bytes_to_mbps`, `DECLARE_EWMA(tp, 10, 2)`, `enum rtw89_tfc_lv`, `RTW89_TRACK_WORK_PERIOD`, `RTW89_TRACK_PS_WORK_PERIOD` |
+| TP offload | fw.c `rtw89_fw_h2c_tp_offload`; fw.h `RTW89_H2C_OFLD_W0_*`, `H2C_FUNC_OFLD_TP` |
+| Stat | phy.c `rtw89_phy_stat_track`, `rtw89_phy_stat_thermal_update`, `__rtw89_phy_stat_rssi_update_iter`, `rtw89_phy_thermal_protect(_vcore)`, `rtw89_phy_stat_update`; core.c (thermal_prot_th by DMI quirk); rtw8852c.c `rtw8852c_get_thermal` |
+| Env monitor | phy.c `__rtw89_phy_env_monitor_track`, `rtw89_phy_ifs_clm_get_result`, `rtw89_phy_ifs_clm_get_utility`, `rtw89_phy_edcca_clm_get_result`, `rtw89_phy_ccx_get_report`, `rtw89_phy_ccx_ms_to_period_unit`, `rtw89_phy_ccx_racing_release`, `rtw89_phy_ccx_racing_ctrl`, `rtw89_phy_ifs_clm_set`, `rtw89_phy_ifs_clm_th_update_check`, `rtw89_phy_ccx_trigger`, `rtw89_phy_ccx_top_setting_init`, `rtw89_phy_ifs_clm_setting_init`, `rtw89_ccx_regs_ax`; reg.h `R_IFS_*`, `R_CLM_EDCCA_*`, `B_IFS_*` |
+| DIG | phy.c `__rtw89_phy_dig`, `rtw89_phy_dig_update_rssi_info`, `rtw89_phy_dig_update_para`, `fa_th_*`, `rtw89_phy_cal_igi_fa_rssi`, `rtw89_phy_dig_igi_offset_by_env`, `IGI_OFFSET_MAX/MUL`, `IGI_RSSI_MIN`, `ABS_IGI_MIN`, `rtw89_phy_dig_diag`, `rtw89_phy_dig_config_igi`, `rtw89_phy_dig_dyn_pd_th`, `__rtw89_phy_dig_dyn_pd_th`, `rtw89_phy_dig_cal_under_region`, `rtw89_phy_dig_sdagc_follow_pagc_config`; rtw8852c.c `rtw8852c_dig_regs`; core.h `enum rtw89_dig_noisy_level` |
+| RF tracking | rtw8852c.c `rtw8852c_rfk_track`; rtw8852c_rfk.c `_dpk_track`, `rtw8852c_lck_track`, `_lck`, `_lck_keep_thermal`, `RTW8852C_LCK_TH`, `rtw8852c_rx_dck_track`, `RTW8852C_RX_DCK_TH`, `_rx_dck_channel_calc`, `_rx_dck` (thermal kept) |
+| CFO | phy.c `rtw89_phy_cfo_track`, `rtw89_phy_cfo_track_work`, `rtw89_phy_cfo_start_work`, `rtw89_phy_cfo_dm`, `rtw89_phy_cfo_reset`, `rtw89_phy_average_cfo_calc`, `rtw89_phy_cfo_crystal_cap_adjust`, `rtw89_phy_cfo_set_crystal_cap`, `rtw89_dcfo_comp`, `rtw89_phy_cfo_statistics_reset`, `rtw89_phy_cfo_parse`, `rtw89_phy_cfo_init`; core.c `rtw89_core_parse_phy_status_ie01`; rtw8852c.c `rtw8852c_dcfo_comp`, `dcfo_comp_sft`, `cfo_src_fd`, `cfo_hw_comp`; phy.h `CFO_*` |
+| EDCCA | phy.c `rtw89_phy_edcca_track`, `rtw89_phy_edcca_thre_calc`, `rtw89_phy_edcca_get_thre_by_rssi`, `rtw89_phy_edcca_log` (debug only), `rtw89_phy_edcca_init` (`th_old` 0); rtw8852c.c `rtw8852c_edcca_regs` |
+| IE walk | core.c `rtw89_core_rx_parse_phy_sts`, `rtw89_core_get_phy_status_ie_len`, `rtw89_core_process_phy_status_ie`, `rtw89_core_parse_phy_status_ie09`, `rtw89_core_update_phy_ppdu`, `rtw89_core_rx_process_ppdu_sts`; phy.c `rtw89_phy_gen_ax.physt_ie_len`; txrx.h `RTW89_PHY_STS_IEHDR_*`, `RTW89_PHY_STS_IE01_W1_PREMB_CFO` |
+
+Constants local to .c files (not in the headers, so not checked by the
+script) are in `track.rs` with their names: `fa_th_2g/5g/nolink`,
+`igi_max_performance_mode`, `IGI_OFFSET_MAX` 25, `IGI_OFFSET_MUL` 2,
+`IGI_RSSI_MIN` 10, `ABS_IGI_MIN` 0xc, `RTW89_DIAG_BB_PD_MAX_PERIOD` 5, the
+1900 ms IFS-CLM time, `RTW8852C_LCK_TH` 8, `RTW8852C_RX_DCK_TH` 12,
+`dcfo_comp_sft` 12, the initial `cfo_timer_ms` 2000, the DPK pwsf base 0x78
+and mask 0x07FC0000. `enum rtw89_tfc_lv` is implicitly numbered (Rust enum).
+
+### Deviations
+
+- **One station, one interface, PHY 0, no MCC / MLO / DBCC.** With more
+  than one station Linux averages CFO per station
+  (`rtw89_phy_multi_sta_cfo_calc`); `track` uses the one-station average.
+  `rtw89_chanctx_paused` is not an input (no channel contexts).
+- **The per-interface protocol histogram** (TCP / UDP counts,
+  `burst_active`) is not kept: only the 8852A reads it.
+- **Coex notifications are counted** (`Report::btc_wl_sta`), not sent
+  (coex is out of scope).
+- **The thermal / CFO / LCK values come from the caller's state**:
+  `Track::new` takes `dm::State` and `rfk::State`; the channel calibration
+  path's RX DCK (`channel::SetChannel`) keeps its own thermal values, which
+  the caller should copy into `Track::rx_dck_thermal` after a channel
+  switch (Linux has one `rx_dck->thermal`), and the channel switch should
+  take `Track::avg_thermal` as its thermal averages (Linux has one
+  `phystat.avg_thermal`).
+- **XTAL SI**: polled every 50 µs up to `power::XTAL_WAIT_US` as in `dm`; a
+  read nobody answered gives 0, as Linux leaves its value.
+
+### Guesses
+
+None for R8b.
 
 ## Coex (BT) hooks on these paths, for the coex slice
 
