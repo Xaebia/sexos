@@ -224,12 +224,13 @@ fn v3_pin(sb: &mut Scrollback) {
         let status_va = match ok(v3call(v3::Call::CtxPage { context: token, which: v3::PAGE_STATUS })) { Ok(v) => v, Err(e) => return fail(sb, "status_page", e) };
         contexts[k] = (token, ring_va, status_va);
     }
-    // One fresh heap page of this run, offered to the GPU service.
-    let page = match sex_pdx::program_memory::grow(1) {
-        Ok(m) if m.pages != 0 => m.end() - 4096,
-        Ok(_) => return fail(sb, "grow", "empty"),
-        Err(_) => return fail(sb, "grow", "refused"),
-    };
+    // One whole heap page from this run's own allocator (a raw grow would be
+    // taken into the allocator's arena later), offered to the GPU service.
+    // Never freed: the loan stays out until the run ends.
+    let layout = core::alloc::Layout::from_size_align(4096, 4096).unwrap();
+    // SAFETY: nonzero layout; the page is leaked on purpose.
+    let page = unsafe { alloc::alloc::alloc_zeroed(layout) } as u64;
+    if page == 0 { return fail(sb, "alloc", "refused"); }
     let words = page as *mut u32;
     // The pushbuffer (open-gpu-doc clc56f.h methods, as Nouveau gv100_fence):
     // SEM_ADDR_LO/HI + PAYLOAD_LO, then SEM_EXECUTE = RELEASE | WFI.
