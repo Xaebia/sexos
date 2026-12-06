@@ -694,8 +694,61 @@ fn wake_driver(gpu: Bdf, generation: u64) {
     use sex_pdx::nvidia_gpu as nv;
     if generation == 0 { return; }
     WOKEN.store(generation, core::sync::atomic::Ordering::Relaxed);
-    let answer = sex_pdx::pdx_call_checked(nv::ACPI_SLOT, nv::WAKE_OP, nv::WAKE_VERSION, generation, 0);
+    let answer = call_gpu_driver(nv::WAKE_OP, nv::WAKE_VERSION, generation, 2_000);
     serial_println!("[sexacpi.gpu.wake] at={} generation={} answer={:?}", gpu, generation, answer);
+}
+
+/// Messages that arrived while the service waited for the GPU driver's answer: the main
+/// loop takes them first, so none is lost. The service is single-threaded.
+struct Stash(core::cell::RefCell<Vec<sex_pdx::PdxMessage>>);
+unsafe impl Sync for Stash {}
+static STASH: Stash = Stash(core::cell::RefCell::new(Vec::new()));
+/// The next message for the main loop: stashed ones first, then the inbox.
+fn next_message() -> Option<sex_pdx::PdxMessage> {
+    let stashed = { let mut s = STASH.0.borrow_mut(); if s.is_empty() { None } else { Some(s.remove(0)) } };
+    stashed.or_else(|| sex_pdx::pdx_try_listen_raw(0))
+}
+/// Send one request to the GPU driver (PD 53) and wait up to `wait_ms` for its answer,
+/// which comes back as its own message (type 1 from PD 53), not as the call's status.
+/// Err: not delivered (no route, driver down). Ok(None): no answer in time.
+fn call_gpu_driver(op: u64, a0: u64, a1: u64, wait_ms: u64) -> Result<Option<u64>, u64> {
+    use sex_pdx::nvidia_gpu as nv;
+    let deadline = sex_pdx::get_ticks().saturating_add(wait_ms);
+    let mut got = sex_pdx::ipc_recv::pdx_call_recv(nv::ACPI_SLOT, op, a0, a1, 0)?;
+    loop {
+        if let Some(m) = got {
+            if m.type_id == 1 && m.caller_pd == nv::GPU_PD { return Ok(Some(m.arg0)); }
+            STASH.0.borrow_mut().push(m);
+        }
+        if sex_pdx::get_ticks() > deadline { return Ok(None); }
+        got = sex_pdx::pdx_try_listen_raw(0);
+        if got.is_none() { sex_pdx::sys_yield(); }
+    }
+}
+
+/// GPE0 block (I/O port | length << 16), for the hot-plug probe. The kernel leaves every
+/// GPE disabled; status bits still latch, so reading them shows which event fired.
+static GPE0: AtomicU64 = AtomicU64::new(0);
+/// Probe (HDMI hot-plug while the RTX is parked): log each GPE0 status bit that sets, then
+/// clear it (write one to clear; no GPE is enabled, so nothing else reads them). A bit
+/// is logged its first 8 times, then every 256th.
+fn gpe_watch(seen: &mut [u32; 256]) {
+    let g = GPE0.load(Ordering::Relaxed);
+    let (port, half) = ((g & 0xffff) as u16, ((g >> 16) & 0xff) / 2);
+    if port == 0 { return; }
+    for i in 0..half.min(32) {
+        let v = io(port + i as u16, 1, None) as u8;
+        if v == 0 || v == 0xff { continue; }
+        for b in 0..8 {
+            if v & (1 << b) == 0 { continue; }
+            let n = (i as usize) * 8 + b;
+            seen[n] = seen[n].saturating_add(1);
+            if seen[n] <= 8 || seen[n] % 256 == 0 {
+                serial_println!("[sexacpi.gpe] gpe={:#x} count={} at={}", n, seen[n], sex_pdx::get_ticks());
+            }
+        }
+        io(port + i as u16, 1, Some(v as u64));
+    }
 }
 
 /// The generation the GPU's driver was last woken with (one discrete GPU per machine).
@@ -707,9 +760,10 @@ fn release_driver(gpu: Bdf) -> bool {
     use sex_pdx::nvidia_gpu as nv;
     let generation = WOKEN.load(core::sync::atomic::Ordering::Relaxed);
     if generation == 0 { return true; }
-    let answer = sex_pdx::pdx_call_checked(nv::ACPI_SLOT, nv::RELEASE_OP, nv::RELEASE_VERSION, generation, 0);
+    // GSP unload takes 5 to 10 s; no answer in 20 s counts as busy (power stays on).
+    let answer = call_gpu_driver(nv::RELEASE_OP, nv::RELEASE_VERSION, generation, 20_000);
     serial_println!("[sexacpi.gpu.release] at={} generation={} answer={:?}", gpu, generation, answer);
-    if answer == Ok(nv::RELEASE_BUSY) { return false; }
+    if matches!(answer, Ok(None) | Ok(Some(nv::RELEASE_BUSY))) { return false; }
     WOKEN.store(0, core::sync::atomic::Ordering::Relaxed);
     true
 }
@@ -900,6 +954,12 @@ fn load() -> Option<&'static Aml> {
         serial_println!("[sexacpi.fadt.refused] block={} reason=not_io_space", block);
         return None;
     }
+    if let Ok(Some(g)) = fadt.gpe0_block() {
+        if g.address_space == acpi::address::AddressSpace::SystemIo && g.address <= 0xffff {
+            GPE0.store(g.address | (fadt.gpe0_block_length as u64) << 16, Ordering::Relaxed);
+        }
+        serial_println!("[sexacpi.gpe.block] space={:?} address={:#x} length={}", g.address_space, g.address, fadt.gpe0_block_length);
+    }
     let registers = FixedRegisters::new(&fadt, Fw).ok()?;
     let (sig, dsdt) = table(1)?;
     if sig != u32::from_le_bytes(*b"DSDT") || dsdt.len() < 36 { return None; }
@@ -1012,8 +1072,10 @@ pub extern "C" fn _start() -> ! {
     let mut next_read = 0u64;
     let mut last = w::Sensors::default();
     let mut mic_mute_events = 0u8;
+    let mut gpe_seen = [0u32; 256];
     loop {
-        while let Some(msg) = sex_pdx::pdx_try_listen_raw(0) {
+        gpe_watch(&mut gpe_seen);
+        while let Some(msg) = next_message() {
             if msg.type_id == w::OP_PREPARE && msg.caller_pd == 0 {
                 // \_PTS(5) lets the firmware prepare for off (Files flushes meanwhile).
                 if msg.arg0 == w::OFF {

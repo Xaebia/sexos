@@ -54,8 +54,11 @@ pub fn command(args: &[u8], sb: &mut Scrollback) {
     if args == b"v3" {
         return v3_ring(sb);
     }
+    if args == b"v3 pin" {
+        return v3_pin(sb);
+    }
     if args != b"add-one" {
-        sb.push(b"Usage: gpu nvk add-one | v3   (needs the NVIDIA boot with the NVK submit service)");
+        sb.push(b"Usage: gpu nvk add-one | v3 | v3 pin   (needs the NVIDIA boot with the NVK submit service)");
         return;
     }
     let started = sex_pdx::get_ticks();
@@ -182,5 +185,112 @@ fn v3_ring(sb: &mut Scrollback) {
         say!(sb, "RTX 3070 v3 ring: 2 batches completed by GPU release, bad record refused, {} ms.", ms);
     } else {
         say!(sb, "gpu nvk v3: bad record was not refused (lost={})", lost);
+    }
+}
+
+/// Fixture bind window of the GPU service's v3 step B (nvk_v3_fixture.rs BIND_VA).
+const PIN_BIND_VA: u64 = 0x0070_0000;
+/// Where this run's own pushbuffer asks the GPU to write, inside the pinned page.
+const PIN_TARGET: u64 = 0x800;
+const PIN_WORD: u32 = 0x5ec0_0001;
+
+/// `gpu nvk v3 pin`: kernel GPU memory loan (step B). This run offers one heap
+/// page to the GPU service, which pins it (dma_lend::lend_self) and binds it
+/// through a bind context. The page holds this run's own pushbuffer: one
+/// semaphore release that writes PIN_WORD back into the same page. The loan
+/// stays out on purpose: closing Spindle must make the service give it back.
+fn v3_pin(sb: &mut Scrollback) {
+    use sex_pdx::nvidia_gpu::{ring_v3 as ring, v3};
+    let v3call = |call: v3::Call| {
+        let w = call.wire();
+        call_on(w.opcode, w.args[0], w.args[1], w.args[2])
+    };
+    let ok = |r: Result<u64, &'static str>| match r {
+        Ok(w) if !v3::is_error(w) => Ok(w),
+        Ok(w) => Err(match w { v3::BUSY => "busy", v3::STALE => "stale", v3::LOST => "lost",
+            v3::DENIED => "denied", v3::UNSUPPORTED => "unsupported", _ => "invalid" }),
+        Err(e) => Err(e),
+    };
+    let started = sex_pdx::get_ticks();
+    let fail = |sb: &mut Scrollback, step: &str, why: &str| {
+        sex_pdx::serial_record!("[spindle.gpu.nvk.v3] pin stopped step={} reason={}", step, why);
+        say!(sb, "gpu nvk v3 pin: {} refused ({})", step, why);
+    };
+    let epoch = match ok(v3call(v3::Call::Open)) { Ok(e) => e, Err(e) => return fail(sb, "open", e) };
+    let mut contexts = [(0u64, 0u64, 0u64); 2];
+    for (k, engines) in [v3::ENGINE_COMPUTE, v3::ENGINE_BIND].into_iter().enumerate() {
+        let token = match ok(v3call(v3::Call::CtxCreate { epoch, engines })) { Ok(t) => t, Err(e) => return fail(sb, "ctx_create", e) };
+        let ring_va = match ok(v3call(v3::Call::CtxPage { context: token, which: v3::PAGE_RING })) { Ok(v) => v, Err(e) => return fail(sb, "ring_page", e) };
+        let status_va = match ok(v3call(v3::Call::CtxPage { context: token, which: v3::PAGE_STATUS })) { Ok(v) => v, Err(e) => return fail(sb, "status_page", e) };
+        contexts[k] = (token, ring_va, status_va);
+    }
+    // One whole heap page from this run's own allocator (a raw grow would be
+    // taken into the allocator's arena later), offered to the GPU service.
+    // Never freed: the loan stays out until the run ends.
+    let layout = core::alloc::Layout::from_size_align(4096, 4096).unwrap();
+    // SAFETY: nonzero layout; the page is leaked on purpose.
+    let page = unsafe { alloc::alloc::alloc_zeroed(layout) } as u64;
+    if page == 0 { return fail(sb, "alloc", "refused"); }
+    let words = page as *mut u32;
+    // The pushbuffer (open-gpu-doc clc56f.h methods, as Nouveau gv100_fence):
+    // SEM_ADDR_LO/HI + PAYLOAD_LO, then SEM_EXECUTE = RELEASE | WFI.
+    let target = PIN_BIND_VA + PIN_TARGET;
+    let inc = |method: u32, count: u32| 1u32 << 29 | count << 16 | method >> 2;
+    let push = [inc(0x5c, 3), target as u32, (target >> 32) as u32, PIN_WORD, inc(0x6c, 1), 1 | 1 << 20];
+    // SAFETY: this run's own fresh heap page.
+    unsafe {
+        core::ptr::write_bytes(page as *mut u8, 0, 4096);
+        for (i, w) in push.iter().enumerate() { words.add(i).write_volatile(*w); }
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let access = sex_pdx::dma_lend::DEVICE_READ | sex_pdx::dma_lend::DEVICE_WRITE;
+    if let Err(status) = sex_pdx::dma_lend::offer_to(sex_pdx::nvidia_gpu::GPU_PD, page, 4096, access) {
+        sex_pdx::serial_record!("[spindle.gpu.nvk.v3] pin stopped step=offer status={:#x}", status);
+        return fail(sb, "offer", "kernel");
+    }
+    let object = match ok(v3call(v3::Call::MemPin { epoch, address: page, pages: 1 })) { Ok(o) => o, Err(e) => return fail(sb, "mem_pin", e) };
+    sex_pdx::serial_record!("[spindle.gpu.nvk.v3] pin object={} page={:#x} compute={:#x} bind={:#x}",
+        object, page, contexts[0].0, contexts[1].0);
+    // One batch per context: BIND then SEAL 1 on the bind context, EXEC of
+    // the page then SEAL 1 on the compute context.
+    let run = |k: usize, records: &[ring::Record]| -> Result<u64, &'static str> {
+        let (token, ring_va, status_va) = contexts[k];
+        let ring = ring_va as *mut ring::Ring;
+        let status = status_va as *const ring::Status;
+        // SAFETY: the service lent these pages to this run: ring read/write, status read-only.
+        unsafe {
+            for (i, r) in records.iter().enumerate() {
+                core::ptr::addr_of_mut!((*ring).records[i % ring::RECORDS]).write_volatile(*r);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            core::ptr::addr_of_mut!((*ring).tail).write_volatile(records.len() as u32);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        ok(v3call(v3::Call::Kick { context: token }))?;
+        let mut answer = Err("timeout");
+        for _ in 0..10 {
+            answer = ok(v3call(v3::Call::WaitPoint { context: token, point: 1 }));
+            if answer != Ok(v3::WAIT_AGAIN) { break; }
+        }
+        let completed = unsafe { core::ptr::addr_of!((*status).completed).read_volatile() };
+        let lost = unsafe { core::ptr::addr_of!((*status).lost).read_volatile() };
+        sex_pdx::serial_record!("[spindle.gpu.nvk.v3] pin context={} wait={:?} completed={} lost={}", k, answer, completed, lost);
+        if answer != Ok(v3::WAIT_DONE) { return Err(if lost != 0 { "lost" } else { "not_completed" }); }
+        Ok(completed)
+    };
+    let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [1, 0, 0, 0, 0, 0, 0] };
+    let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [PIN_BIND_VA, object, 0, 4096, 0, 0, 0] };
+    if let Err(e) = run(1, &[bind, seal]) { return fail(sb, "bind", e); }
+    let exec = ring::Record { op: ring::OP_EXEC, flags: 0, w: [PIN_BIND_VA, (push.len() * 4) as u64, 0, 0, 0, 0, 0] };
+    if let Err(e) = run(0, &[exec, seal]) { return fail(sb, "exec", e); }
+    // SAFETY: this run's page; the GPU wrote it before the service's release.
+    let word = unsafe { words.add(PIN_TARGET as usize / 4).read_volatile() };
+    let ms = sex_pdx::get_ticks().saturating_sub(started);
+    sex_pdx::serial_record!("[spindle.gpu.nvk.v3] pin word={:#010x} expected={:#010x} ms={}", word, PIN_WORD, ms);
+    if word == PIN_WORD {
+        sex_pdx::serial_record!("[spindle.gpu.nvk.v3] pin complete page={:#x} loan=out ms={}", page, ms);
+        say!(sb, "RTX 3070 ran this window's own pushbuffer from loaned memory and wrote back {:#x} ({} ms). Close Spindle to return the loan.", word, ms);
+    } else {
+        say!(sb, "gpu nvk v3 pin: GPU did not write the page (word {:#x})", word);
     }
 }
