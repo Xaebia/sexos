@@ -5,6 +5,7 @@ OUT ?= /tmp/sexos-mesa-check
 CFLAGS = -std=c11 -D_ISOC11_SOURCE -Wall -Wextra -Werror -O1 -g $(SANITIZE)
 check:
 	mkdir -p $(OUT)
+	python3 check_wire.py
 	$(CC) $(CFLAGS) winsys/test_ring.c -o $(OUT)/test_ring
 	$(OUT)/test_ring
 	$(CC) $(CFLAGS) winsys/test_mem.c winsys/sexos_nvk_mem.c -o $(OUT)/test_mem
