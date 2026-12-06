@@ -26,6 +26,7 @@ mod encode_proof;
 mod kodi;
 mod library;
 mod thumb;
+mod viewport;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -449,6 +450,7 @@ enum Outcome { Ended, Next, Previous, Closed }
 /// (state, time, place in the playlist, speed) for a moment after each key and while
 /// paused.
 struct Ui {
+    viewport: viewport::Viewport,
     subs: Option<Subs>,
     controls: Option<captions::Painter>,
     controls_until: u64,
@@ -550,10 +552,12 @@ fn clock(out: &mut alloc::string::String, ms: u64) {
 
 /// The current picture with subtitles and controls over it.
 fn present(window: &mut Window, player: &mut Player, ui: &mut Ui, at_ms: i64) {
-    let (w, h) = player.size();
-    if w == 0 || player.picture().len() < w * h { return; }
-    // Every pixel is the new picture: no need to carry the last frame over.
-    window.frame(w, h).copy_from_slice(player.picture());
+    let info = player.info();
+    let aspect = (u64::from(info.width), u64::from(info.height));
+    if aspect.0 == 0 || aspect.1 == 0 { return; }
+    let (w, h) = window.size();
+    let pixels = window.frame(w, h);
+    if !ui.viewport.draw(pixels, (w, h), player.picture(), player.size(), aspect) { return; }
     let showing = player.paused() || sex_pdx::get_ticks() < ui.controls_until;
     // Captions sit above the controls band while it shows, never under it.
     let reserve = match (ui.controls.as_ref(), showing) { (Some(c), true) => c.controls_band(h), _ => 0 };
@@ -564,7 +568,7 @@ fn present(window: &mut Window, player: &mut Player, ui: &mut Ui, at_ms: i64) {
             sex_pdx::serial_record!("[play.caption] at_ms={} text={}", at_ms, text.replace('\n', " / "));
             s.painter.shown.clone_from(&text);
         }
-        s.painter.draw(&mut window.pixels()[..w * h], w, h, &text, reserve);
+        s.painter.draw(pixels, w, h, &text, reserve);
         s.text = text;
     }
     if let (Some(c), true) = (ui.controls.as_mut(), showing) {
@@ -577,7 +581,7 @@ fn present(window: &mut Window, player: &mut Player, ui: &mut Ui, at_ms: i64) {
         if ui.item.1 > 1 { let _ = write!(text, "   {} of {}", ui.item.0 + 1, ui.item.1); }
         if player.speed() != 100 { let _ = write!(text, "   {}%", player.speed()); }
         let progress = if total > 0 { (at_ms.max(0) as u64).min(total) * 1000 / total } else { 0 };
-        c.controls(&mut window.pixels()[..w * h], w, h, &text, progress as u32);
+        c.controls(pixels, w, h, &text, progress as u32);
         if text != c.shown {
             sex_pdx::serial_record!("[play.controls] text={}", text);
             c.shown = text;
@@ -590,18 +594,20 @@ fn present(window: &mut Window, player: &mut Player, ui: &mut Ui, at_ms: i64) {
             sex_pdx::serial_record!("[qupid.card] at_ms={} text={}", at_ms, text.replace('\n', " / "));
             c.shown.clone_from(&text);
         }
-        if !text.is_empty() { c.card(&mut window.pixels()[..w * h], w, h, &text); }
+        if !text.is_empty() { c.card(pixels, w, h, &text); }
     }
     ui.drawn_ms = at_ms;
-    window.show_pixels(w, h);
+    window.show_frame(w, h);
 }
 
 /// Handles keys and close; an outcome when this item is done.
 fn keys(window: &mut Window, player: &mut Player, ui: &mut Ui) -> Option<Outcome> {
     let mut any = false;
+    let mut resized = false;
     while let Some(e) = window.poll() {
         match e {
             Event::Close => return Some(Outcome::Closed),
+            Event::Resize { .. } => resized = true,
             Event::Key(k) => {
                 any = true;
                 // The sound menu takes the arrows while it is open.
@@ -740,13 +746,38 @@ fn keys(window: &mut Window, player: &mut Player, ui: &mut Ui) -> Option<Outcome
     }
     if any {
         ui.controls_until = sex_pdx::get_ticks() + CONTROLS_MS;
+    }
+    if resized || any {
         let at = player.time_ms();
         present(window, player, ui, at);
     }
     None
 }
 
-struct Played { pictures: u32, sound_frames: u64, outcome: Outcome, at_ms: i64, duration_ms: u64 }
+struct Still {
+    pixels: Vec<u32>,
+    size: (usize, usize),
+    aspect: (u64, u64),
+}
+
+impl Still {
+    fn show(&self, window: &mut Window) {
+        let size = window.size();
+        let pixels = window.frame(size.0, size.1);
+        if viewport::Viewport::default().draw(pixels, size, &self.pixels, self.size, self.aspect) {
+            window.show_frame(size.0, size.1);
+        }
+    }
+}
+
+struct Played {
+    pictures: u32,
+    sound_frames: u64,
+    outcome: Outcome,
+    at_ms: i64,
+    duration_ms: u64,
+    still: Option<Still>,
+}
 
 /// Plays the stream from `start_ms`; returns what was shown and heard and how it
 /// ended, or FFmpeg's error. `progress` is called now and then with the time, to save it.
@@ -857,7 +888,12 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
         sex_pdx::serial_record!("[play.done] frames={} ms={} w={} h={} sound_frames={} played={} late_ms={}",
             player.shown, ms, w, h, player.heard, player.played(), player.late_ms);
     }
-    Ok(Played { pictures: player.shown, sound_frames: player.heard, outcome, at_ms, duration_ms: player.duration_ms() })
+    let still = (outcome == Outcome::Ended && player.shown > 0).then(|| Still {
+        pixels: player.picture().to_vec(),
+        size: player.size(),
+        aspect: (u64::from(info.width), u64::from(info.height)),
+    });
+    Ok(Played { pictures: player.shown, sound_frames: player.heard, outcome, at_ms, duration_ms: player.duration_ms(), still })
 }
 
 /// Where each video was left, in Play's own folder: "ms<TAB>path" lines, newest first.
@@ -902,7 +938,7 @@ fn is_subtitles(w: &[u8]) -> bool {
 }
 
 /// Plays the playlist: each video, with the subtitle file named right after it.
-fn playlist(window: &mut Window, words: &[&[u8]]) {
+fn playlist(window: &mut Window, words: &[&[u8]]) -> Option<Still> {
     let mut items: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
     for w in words.iter().copied().filter(|w| !w.starts_with(b"--")) {
         match items.last_mut() {
@@ -910,13 +946,18 @@ fn playlist(window: &mut Window, words: &[&[u8]]) {
             _ => items.push((w.to_vec(), None)),
         }
     }
-    if items.is_empty() { return fail(window, b"Usage: run qupid @VIDEO.mp4 [@SUBTITLES.srt] [@MORE.mp4 ...], or run qupid --library @FOLDER"); }
+    if items.is_empty() {
+        fail(window, b"Usage: run qupid @VIDEO.mp4 [@SUBTITLES.srt] [@MORE.mp4 ...], or run qupid --library @FOLDER");
+        return None;
+    }
     let mut resume = Resume::load(window);
-    let mut ui = Ui { subs: None, controls: captions::Painter::new(), controls_until: 0, item: (0, items.len()), drawn_ms: 0,
+    let mut ui = Ui { viewport: viewport::Viewport::default(), subs: None, controls: captions::Painter::new(), controls_until: 0, item: (0, items.len()), drawn_ms: 0,
         chapters: Vec::new(), segments: Vec::new(), card: captions::Painter::new(), chapter_list_until: 0, muted: false,
         next_label: None, up_next: None, up_next_left: None, sound_menu: None, effects: AudioDspConfig::default() };
     let mut i = 0usize;
+    let mut still = None;
     while i < items.len() {
+        still = None;
         // At the playlist's end, the show's next episode from the same folder, when
         // Qupid may read that folder.
         if i + 1 == items.len() {
@@ -977,6 +1018,7 @@ fn playlist(window: &mut Window, words: &[&[u8]]) {
                     Outcome::Previous => { i = i.saturating_sub(1); continue; }
                     Outcome::Next | Outcome::Ended => {}
                 }
+                still = p.still;
                 if p.pictures == 0 && p.sound_frames == 0 { fail(window, b"That file has nothing to play."); }
                 else if p.pictures == 0 && i + 1 == items.len() { say(window, b"Finished playing."); }
             }
@@ -991,6 +1033,7 @@ fn playlist(window: &mut Window, words: &[&[u8]]) {
         i += 1;
     }
     sex_pdx::serial_record!("[play.playlist.done] items={}", items.len());
+    still
 }
 
 /// How the "Up next" card names an item: its episode ("S01E04"), else its file name.
@@ -1132,6 +1175,7 @@ pub extern "C" fn _start() -> ! {
     if words.is_empty() { library::run(&mut window, &[]); }
     if words.first() == Some(&&b"--library"[..]) { library::run(&mut window, &words[1..]); }
     if matches!(words.first().copied(), Some(b"--addons" | b"--add-repo" | b"--graft" | b"--install")) { kodi::run(&mut window, &words); }
+    let mut still = None;
     let file = if words.first() == Some(&&b"--encode-proof"[..]) {
         match encode_proof::run(&mut window, words.get(1).copied().unwrap_or(b"")) {
             Ok(()) => say(&mut window, b"Synthetic encoder proof saved. This is not a desktop recording."),
@@ -1156,7 +1200,7 @@ pub extern "C" fn _start() -> ! {
                 let raw = core::str::from_utf8(&buf[..n]).unwrap_or("").trim();
                 if !raw.is_empty() {
                     let url_bytes = raw.as_bytes();
-                    playlist(&mut window, &[url_bytes]);
+                    still = playlist(&mut window, &[url_bytes]);
                 } else {
                     fail(&mut window, b"URL file is empty.");
                 }
@@ -1170,13 +1214,19 @@ pub extern "C" fn _start() -> ! {
             words.get(3) == Some(&&b"live"[..]));
         None
     } else { words.first().map(|f| f.to_vec()) };
-    if file.is_some() { playlist(&mut window, &words); }
+    if file.is_some() { still = playlist(&mut window, &words); }
     else if !words.first().is_some_and(|w| w.starts_with(b"--")) { fail(&mut window, b"Usage: run qupid @VIDEO.mp4 [@SUBTITLES.srt] [@MORE.mp4 ...], or run qupid --library @FOLDER"); }
     sex_pdx::serial_record!("[play.ready] target={} task={}", window.target, window.task);
     loop {
-        if let Event::Close = window.next() {
-            sex_pdx::serial_record!("[play.closed] target={} task={}", window.target, window.task);
-            window.close()
+        match window.next() {
+            Event::Resize { .. } => {
+                if let Some(last) = &still { last.show(&mut window); }
+            }
+            Event::Close => {
+                sex_pdx::serial_record!("[play.closed] target={} task={}", window.target, window.task);
+                window.close()
+            }
+            _ => {}
         }
     }
 }
