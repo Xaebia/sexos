@@ -118,6 +118,14 @@ def check_manifests(tls, workspace, app, trust=None):
                                       # neither is in sex-tls's bare-metal graph.
                                       'socket2': {'path': 'vendor/socket2-0.6.5'},
                                       'tokio': {'path': 'vendor/tokio-1.54.1'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'home': {'path': 'vendor/home-0.5.12'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'ctrlc': {'path': 'vendor/ctrlc-3.5.2'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'terminal_size': {'path': 'vendor/terminal_size-0.4.4'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'dirs-sys': {'path': 'vendor/dirs-sys-0.5.0'},
                                       'krilla': {'git': 'https://github.com/storytold/craft-libs',
                                                  'rev': '6e03f65bf45181db77ba6229716e6624db9eb25b'},
                                       # Gestalt (VectorCraft): the hayro PDF reader fork and the

@@ -1,0 +1,5 @@
+name=dust
+program=dust
+version=1.2.8
+summary=Shows what takes the space in a folder (du with a bar chart)
+license=Apache-2.0

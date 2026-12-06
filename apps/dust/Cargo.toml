@@ -1,0 +1,70 @@
+# du-dust 1.2.8 from crates.io, vendored in vendor/du-dust-1.2.8 (only `src`, licences, build script and
+# data); every SexOS change there is marked `SexOS:`. Dependencies are upstream's list.
+bin = [
+    { name = "dust", path = "../../vendor/du-dust-1.2.8/src/main.rs" },
+]
+
+[package]
+name = "dust-app"
+version = "1.2.8"
+edition = "2024"
+license = "Apache-2.0"
+description = "du-dust 1.2.8 (vendor/du-dust-1.2.8) as a SexOS program"
+build = "build.rs"
+
+[dependencies.chrono]
+version = "0.4"
+
+[dependencies.clap]
+version = "4"
+features = [
+    "derive",
+]
+
+[dependencies.config-file]
+version = "0.2"
+
+[dependencies.ctrlc]
+version = "3"
+
+[dependencies.lscolors]
+version = "0.21"
+
+[dependencies.nu-ansi-term]
+version = "0.50"
+
+[dependencies.rayon]
+version = "1"
+
+[dependencies.regex]
+version = "1"
+
+[dependencies.rustc-hash]
+version = "2"
+
+[dependencies.serde]
+version = "1.0"
+features = [
+    "derive",
+]
+
+[dependencies.serde_json]
+version = "1.0"
+
+[dependencies.stfu8]
+version = "0.2"
+
+[dependencies.terminal_size]
+version = "0.4"
+
+[dependencies.thousands]
+version = "0.2"
+
+[dependencies.unicode-width]
+version = "0.2"
+
+[target."cfg(not(target_has_atomic = \"64\"))".dependencies.portable-atomic]
+version = "1.4"
+
+[target."cfg(target_os = \"hermit\")".dependencies.sex-std]
+path = "../../crates/sex-std"

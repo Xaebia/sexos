@@ -1,0 +1,30 @@
+[package]
+name = "jaq-app"
+version = "3.2.0"
+edition = "2021"
+# jaq's own licence (vendor/jaq-3.2.0/LICENSE-MIT); the SexOS lines in it are tagged.
+license = "MIT"
+description = "jaq 3.2.0 (vendor/jaq-3.2.0), a jq clone, as a SexOS program"
+
+# jaq's binary source, unchanged but for lines marked `SexOS:`.
+[[bin]]
+name = "jaq"
+path = "../../vendor/jaq-3.2.0/src/main.rs"
+
+# jaq 3.2.0's own dependency list (its Cargo.toml), plus sex-std. No mimalloc: the
+# program's heap is sex-std's.
+[dependencies]
+dirs = "7.0"
+env_logger = { version = "0.10.0", default-features = false }
+jaq-all = { version = "0.4.0", default-features = false, features = ["formats", "std-all"] }
+log = "0.4.17"
+tempfile = "3.3.0"
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-std = { path = "../../crates/sex-std" }
+
+[target.'cfg(not(target_os = "hermit"))'.dependencies]
+rustyline = { version = "18.0.1", default-features = false, features = ["with-file-history"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("mimalloc"))'] }

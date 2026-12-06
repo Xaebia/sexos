@@ -1,0 +1,5 @@
+name=jaq
+program=jaq
+version=3.2.0
+summary=JSON query tool (a jq clone): filters, maps and reshapes JSON
+license=MIT

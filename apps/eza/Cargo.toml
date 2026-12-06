@@ -1,0 +1,139 @@
+# eza 0.23.5 from crates.io, vendored in vendor/eza-0.23.5 (only `src`, licences, build script and
+# data); every SexOS change there is marked `SexOS:`. Dependencies are upstream's list.
+bin = [
+    { name = "eza", path = "../../vendor/eza-0.23.5/src/main.rs" },
+]
+
+[package]
+name = "eza-app"
+version = "0.23.5"
+edition = "2024"
+license = "EUPL-1.2"
+description = "eza 0.23.5 (vendor/eza-0.23.5) as a SexOS program"
+build = "../../vendor/eza-0.23.5/build.rs"
+
+[lib]
+name = "eza"
+path = "../../vendor/eza-0.23.5/src/lib.rs"
+
+[features]
+default = []
+git = []
+nix = []
+nix-generated = []
+nix-local = []
+powertest = []
+vendored-libgit2 = []
+vendored-openssl = []
+
+[dependencies.ansi-width]
+version = "0.1.0"
+
+[dependencies.backtrace]
+version = "0.3"
+
+[dependencies.chrono]
+version = "0.4.40"
+features = [
+    "clock",
+]
+default-features = false
+
+[dependencies.clap]
+version = "4.5.38"
+features = [
+    "cargo",
+    "derive",
+]
+
+[dependencies.dirs]
+version = "6.0.0"
+
+[dependencies.glob]
+version = "0.3"
+
+[dependencies.libc]
+version = "0.2"
+
+[dependencies.locale]
+version = "0.2"
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.natord-plus-plus]
+version = "2.0"
+
+[dependencies.nu-ansi-term]
+version = "0.50.1"
+features = [
+    "serde",
+    "derive_serde_style",
+]
+
+[dependencies.palette]
+version = "=0.7.5"
+features = [
+    "std",
+]
+default-features = false
+
+[dependencies.path-clean]
+version = "1.0.1"
+
+[dependencies.percent-encoding]
+version = "2.3.1"
+
+[dependencies.phf]
+version = "0.13.1"
+features = [
+    "macros",
+]
+
+[dependencies.plist]
+version = "1.7.0"
+default-features = false
+
+[dependencies.rayon]
+version = "1.10.0"
+
+[dependencies.serde]
+version = "1.0.219"
+features = [
+    "derive",
+]
+
+[dependencies.serde_norway]
+version = "0.9"
+
+[dependencies.terminal_size]
+version = "0.4.2"
+
+[dependencies.timeago]
+version = "0.6.0"
+default-features = false
+
+[dependencies.unicode-width]
+version = "0.2"
+
+[dependencies.unit-prefix]
+version = "0.5.2"
+
+[dependencies.uutils_term_grid]
+version = "0.7.0"
+
+[build-dependencies.chrono]
+version = "0.4.40"
+features = [
+    "clock",
+]
+default-features = false
+
+[target."cfg(target_os = \"linux\")".dependencies.proc-mounts]
+version = "0.3"
+
+[target."cfg(unix)".dependencies.uzers]
+version = "0.12.1"
+
+[target."cfg(target_os = \"hermit\")".dependencies.sex-std]
+path = "../../crates/sex-std"
