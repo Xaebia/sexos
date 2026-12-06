@@ -142,6 +142,8 @@ macro_rules! cfg_io_blocking {
                 feature = "io-std",
                 feature = "fs",
                 all(windows, feature = "process"),
+                // SexOS: process/hermit.rs uses the blocking pool for child pipes.
+                all(target_os = "hermit", feature = "process"),
         ))] $item )*
     }
 }
@@ -397,7 +399,8 @@ macro_rules! cfg_process {
             #[cfg(feature = "process")]
             #[cfg_attr(docsrs, doc(cfg(feature = "process")))]
             #[cfg(not(loom))]
-            #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+            // SexOS: tokio::process on Hermit (process/hermit.rs); WASI still has none.
+            #[cfg(not(target_os = "wasi"))]
             #[cfg(not(target_os = "emscripten"))]
             $item
         )*

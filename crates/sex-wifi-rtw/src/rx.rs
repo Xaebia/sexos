@@ -310,6 +310,15 @@ impl ReleaseQueue {
     /// (rtw89_pci_release_tx / rtw89_pci_release_tx_skbs). Returns the
     /// buffers handed back to the chip.
     pub fn poll(&mut self, m: &mut impl Mmio, dma: &mut impl Dma, l: &Layout, mut visit: impl FnMut(ReleaseReport)) -> u16 {
+        self.poll_with(m, dma, l, |_, r| visit(r))
+    }
+
+    /// `poll`, handing `visit` the register access too: releasing a TX
+    /// descriptor page can read a TX ring's index (`rtw89_pci_release_rpp`
+    /// -> `rtw89_pci_reclaim_txbd`).
+    pub fn poll_with<M: Mmio>(&mut self, m: &mut M, dma: &mut impl Dma, l: &Layout, mut visit: impl FnMut(&mut M, ReleaseReport))
+        -> u16
+    {
         let q = self.ring.q;
         let n = self.ring.ready(m);
         for k in 0..n {
@@ -327,7 +336,7 @@ impl ReleaseQueue {
                 let mut w = [0u8; RPP_BYTES];
                 dma.read(off + at as u64, &mut w);
                 self.reports += 1;
-                visit(ReleaseReport::from_word(u32::from_le_bytes(w)));
+                visit(m, ReleaseReport::from_word(u32::from_le_bytes(w)));
                 at += RPP_BYTES;
             }
         }

@@ -2395,6 +2395,19 @@ pub mod net {
             if core::mem::take(asked) { RESOLVING.store(false, Ordering::Release); }
         }
 
+        /// The readiness of many flows in one call (`w::READY_*` bits into `out`, one per
+        /// flow in `flows`, at most `w::READY_MAX`). `Err(Invalid)` from a network service
+        /// that predates the call: ask each socket instead.
+        pub fn ready(flows: &[u8], out: &mut [u8]) -> Result<(), Error> {
+            let n = flows.len().min(out.len()).min(w::READY_MAX);
+            exchange(Flow(0), w::READY, n as u64, |d| d[..n].copy_from_slice(&flows[..n]), |r, d| {
+                if r.0 == w::INVALID { return Err(Error::Failed); }
+                ok(r)?;
+                out[..n].copy_from_slice(&d[..n]);
+                Ok(())
+            })?
+        }
+
         /// A TCP connection, or a listener, or a UDP socket, by its flow.
         #[derive(Debug)]
         pub struct Socket { flow: Flow }
@@ -2402,6 +2415,8 @@ pub mod net {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum State { Opening, Open, PeerClosed, Closed }
         impl Socket {
+            /// The flow's number, for [`ready`].
+            pub fn flow(&self) -> u8 { self.flow.0 }
             /// Starts connecting; `state` says when it is open.
             pub fn connect(address: &IpAddr, port: u16) -> Result<Socket, Error> {
                 let flow = take_flow()?;
@@ -2605,6 +2620,52 @@ pub mod net {
         pub fn shutdown(&mut self, window: &mut Window) -> Result<(), Error> { ok(call_on(window, self.flow, w::SHUTDOWN, 0)?).map(|_| ()) }
         /// Closes this side and lets the connection finish on its own.
         pub fn close(mut self, window: &mut Window) { let _ = self.shutdown(window); close(window, self.flow); }
+        /// Encrypts the connection from here on (TLS from the first byte, as IMAP on
+        /// 993 and SMTP on 465 want, or after STARTTLS) and checks the certificate
+        /// against `host`; waits up to thirty seconds. `http` offers HTTP by ALPN;
+        /// other protocols offer none.
+        pub fn start_tls(&mut self, window: &mut Window, host: &[u8], http: bool) -> Result<(), Error> {
+            if host.is_empty() || host.len() > 253 { return Err(Error::Address); }
+            {
+                let _turn = Turn::take();
+                region()?[..host.len()].copy_from_slice(host);
+                let flags = if http { 0 } else { w::TLS_ALPN_NONE_FLAG };
+                ok(call_on(window, self.flow, w::TLS_START, host.len() as u64 | flags)?)?;
+            }
+            let began = sex_pdx::get_ticks();
+            loop {
+                match ok(call_on(window, self.flow, w::TLS_STAGE, 0)?)? {
+                    w::TLS_READY => return Ok(()),
+                    w::TLS_HANDSHAKE if sex_pdx::get_ticks().saturating_sub(began) < 30_000 => pause(),
+                    w::TLS_HANDSHAKE => return Err(Error::TooSlow),
+                    w::TLS_FAILED_CERTIFICATE => return Err(Error::Certificate),
+                    _ => return Err(Error::Secure),
+                }
+            }
+        }
+        /// Sends `bytes`, in which `{{secret NAME …}}` stands for the Leeloo keychain
+        /// entry `name`: the network service fills the value in, on this encrypted
+        /// connection only, and only when its host is one the entry allows. This
+        /// program never holds the value. At most `SECRET_SEND_MAX` bytes, sent whole.
+        pub fn write_secret(&mut self, window: &mut Window, name: &str, bytes: &[u8]) -> Result<(), Error> {
+            if bytes.is_empty() || bytes.len() > w::SECRET_SEND_MAX { return Err(Error::TooLarge); }
+            crate::keychain::authorize(self.flow.0, name).map_err(|_| Error::Keychain)?;
+            let began = sex_pdx::get_ticks();
+            loop {
+                let r = {
+                    let _turn = Turn::take();
+                    region()?[..bytes.len()].copy_from_slice(bytes);
+                    call_on(window, self.flow, w::SEND_SECRET, bytes.len() as u64)?
+                };
+                match r {
+                    (w::OK, _) => return Ok(()),
+                    (w::WAIT, _) if sex_pdx::get_ticks().saturating_sub(began) < 10_000 => pause(),
+                    (w::WAIT, _) => return Err(Error::TooSlow),
+                    (w::DENIED, _) => return Err(Error::Keychain),
+                    r => { ok(r)?; return Err(Error::Failed); }
+                }
+            }
+        }
     }
 
     /// A TCP port this program takes connections on, over either family. The run must
