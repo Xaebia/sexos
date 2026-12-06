@@ -8144,6 +8144,9 @@ dependencies = [
 [[package]]
 name = "sex-mail"
 version = "0.1.0"
+dependencies = [
+ "leeloo-keychain",
+]
 
 [[package]]
 name = "sex-map"
@@ -8228,6 +8231,7 @@ dependencies = [
  "sex-config",
  "sex-net-config",
  "sex-trust-config",
+ "sexfs",
  "spin",
  "x86_64",
 ]
@@ -10694,6 +10698,16 @@ dependencies = [
  "js-sys",
  "serde_core",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "valentine"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-mail",
+ "sex-pdx",
+ "weft",
 ]
 
 [[package]]

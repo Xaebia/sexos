@@ -1,5 +1,7 @@
 # SexOS system catalogue: Chinese (PRC, Simplified).
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = 语言
@@ -83,6 +85,8 @@ app-vegavis = AI 助手
 app-vegavis-search = 助手, 聊天, 人工智能, zhushou
 app-sexport = 游戏启动器
 app-sexport-search = 游戏, youxi
+app-valentine = 邮件
+app-valentine-search = 邮件, 电子邮件, youjian
 app-mesh = 系统监视器
 app-mesh-search = 任务, 进程, 活动监视器, renwu
 app-whorl = 恢复控制台
@@ -146,7 +150,7 @@ ui-trackpad-mouse = 触控板与鼠标
 ui-keyboard = 键盘
 ui-language-region = 语言与地区
 ui-accessibility = 辅助功能
-ui-lock-screen-power = 锁定屏幕与电源
+ui-lock-screen-power = 锁屏与电源
 ui-users-accounts = 用户与账户
 ui-date-time = 日期与时间
 ui-privacy-security = 隐私与安全性
@@ -165,7 +169,7 @@ ui-hot-corners = 触发角
 ui-text-input = 文本输入
 ui-shortcuts = 快捷键
 ui-the-grafted-system-starts-with = 嫁接后的系统将使用
-ui-lock-screen = 锁定屏幕
+ui-lock-screen = 锁屏
 ui-energy = 能耗
 ui-vision = 视觉
 ui-default-apps = 默认应用
@@ -178,7 +182,7 @@ ui-how-dates-times-and-numbers-are-written = 日期、时间和数字的写法
 ui-keyboard-layout = 键盘布局
 ui-super-ctrl-space-switches-layouts = Super+Ctrl+空格 切换布局
 ui-time-zone = 时区
-ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = 更改立即生效，无需重新启动。标为草稿的翻译正由母语人士审校。
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = 更改立即生效，无需重启。标为草稿的翻译正由母语人士审校。
 ui-samples = 示例
 ui-date = 日期
 ui-time = 时间

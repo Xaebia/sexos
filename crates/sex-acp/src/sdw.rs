@@ -46,6 +46,19 @@ pub const ERROR_INTR_MASK: u32 = 0x270;
 
 pub const BUS_RESET_REQ: u32 = 1;
 pub const BUS_RESET_DONE: u32 = 2;
+/// `CLK_RESUME_CTRL` values (Linux uses them as masks): the clock stopped, ask
+/// for it back, it came back.
+pub const CLK_STOP_DONE: u32 = 1;
+pub const CLK_RESUME_REQ: u32 = 2;
+pub const CLK_RESUME_DONE: u32 = 3;
+/// In `STATE_CHANGE_STATUS_MASK_8TO11`: a peripheral's wake.
+pub const WAKE_INTR_MASK: u32 = 1 << 16;
+/// Manager `i`'s wake enable (`ACP_SW_WAKE_EN(i)`, ACP-wide).
+pub const fn wake_en_reg(instance: u32) -> u32 { 0x1458 + instance * 8 }
+/// Manager `i`'s host wake interrupt in `EXTERNAL_INTR_CNTL1` (ACP 7.x).
+pub const fn host_wake_mask(instance: u32) -> u32 { 1 << (22 + instance) }
+pub const DEVICE_STATE_D0: u32 = 0;
+pub const DEVICE_STATE_D3: u32 = 3;
 pub const IMM_RES_VALID: u32 = 1;
 pub const IMM_CMD_BUSY: u32 = 2;
 pub const IRQ_MASK_0TO7: u32 = 0x7777_7777;
@@ -88,6 +101,23 @@ pub const DPN_INTERRUPTS: u8 = 1 << 0 | 1 << 1 | 1 << 5 | 1 << 6 | 1 << 7;
 pub const DP0_INTERRUPTS: u8 = DPN_INTERRUPTS | 1 << 2;
 /// Linux `SDW_READ_INTR_CLEAR_RETRY`.
 pub const ALERT_RETRY: u32 = 10;
+/// SCP_CTRL (write) and SCP_STAT (read) share 0x44.
+pub const SCP_CTRL: u32 = 0x44;
+pub const SCP_CTRL_CLK_STP_NOW: u8 = 1 << 1;
+pub const SCP_STAT: u32 = 0x44;
+/// Some peripheral has not finished preparing (or de-preparing) for clock stop.
+pub const SCP_STAT_CLK_STP_NF: u8 = 1 << 0;
+pub const SCP_SYSTEMCTRL: u32 = 0x45;
+pub const SCP_SYSTEMCTRL_CLK_STP_PREP: u8 = 1 << 0;
+pub const SCP_SYSTEMCTRL_CLK_STP_MODE1: u8 = 1 << 2;
+pub const SCP_SYSTEMCTRL_WAKE_UP_EN: u8 = 1 << 3;
+/// The device number every attached peripheral answers.
+pub const BROADCAST: u8 = 15;
+/// How often the bus asks whether every peripheral is ready for clock stop, and
+/// how long it sleeps between (the AMD manager's `bus.clk_stop_timeout` of 200
+/// tries, `usleep_range(1000, 1500)` each).
+pub const CLK_STOP_TRIES: u32 = 200;
+pub const CLK_STOP_WAIT_US: u32 = 1000;
 pub const SCP_BUS_CLOCK_BASE: u32 = 0x4d;
 pub const SCP_SDCA_INT1: u32 = 0x58;
 pub const SCP_SDCA_INT2: u32 = 0x59;
@@ -97,6 +127,40 @@ pub const SCP_BUSCLOCK_SCALE_B0: u32 = 0x62;
 pub const SCP_BUSCLOCK_SCALE_B1: u32 = 0x72;
 /// Addresses at or above this need the two address-page registers.
 pub const NO_PAGE_END: u32 = 0x8000;
+
+/// What firmware asks the manager to do across a sleep (DisCo `amd-sdw-power-mode`
+/// of the link): Linux tests the clock-stop bit first, then the power-off bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerMode {
+    /// Neither bit: the manager only goes to D3 and back.
+    Keep,
+    /// `AMD_SDW_CLK_STOP_MODE` (1): peripherals prepared, the clock stopped; the
+    /// bus keeps its state and peripherals stay numbered.
+    ClockStop,
+    /// `AMD_SDW_POWER_OFF_MODE` (2): the clock stopped, then the manager turned off;
+    /// on resume it starts over and peripherals attach and are numbered again.
+    PowerOff,
+}
+
+impl PowerMode {
+    pub const fn from_mask(mask: u32) -> PowerMode {
+        if mask & 1 != 0 { PowerMode::ClockStop } else if mask & 2 != 0 { PowerMode::PowerOff } else { PowerMode::Keep }
+    }
+}
+
+/// A peripheral on the bus as the clock-stop sequence sees it (its DisCo and driver
+/// properties: `mipi-sdw-clock-stop-mode1-supported`,
+/// `mipi-sdw-simplified-clockstopprepare-sm-supported`, `wake_capable`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockStopPeer { pub device: u8, pub mode1: bool, pub simple: bool, pub wake: bool }
+
+impl ClockStopPeer {
+    /// What `sdw_slave_clk_stop_prepare` writes to SCP_SYSTEMCTRL to prepare.
+    pub const fn prepare_value(&self) -> u8 {
+        SCP_SYSTEMCTRL_CLK_STP_PREP | if self.mode1 { SCP_SYSTEMCTRL_CLK_STP_MODE1 } else { 0 }
+            | if self.wake { SCP_SYSTEMCTRL_WAKE_UP_EN } else { 0 }
+    }
+}
 
 /// What a peripheral needs from the bus once it is numbered (Linux
 /// `sdw_initialize_slave`). The values come from the codec's driver and the
@@ -218,19 +282,21 @@ const STEP_US: u32 = 10;
 /// One SoundWire manager of the ACP.
 pub struct Manager {
     pub instance: u32,
+    pub generation: Generation,
     /// The bank the bus plays from (0 after reset).
     pub bank: u32,
     base: u32,
     /// Device numbers handed out (bit n = number n).
     numbers: u16,
+    /// The bus clock is stopped (Linux `clk_stopped`).
+    pub clock_stopped: bool,
 }
 
 impl Manager {
     pub fn new(generation: Generation, instance: u32) -> Result<Manager, Error> {
         // ACP 6.3 and 7.x both have two managers.
-        let _ = generation;
         if instance > 1 { return Err(Error::Unsupported(instance as u8)); }
-        Ok(Manager { instance, bank: 0, base: manager_base(instance), numbers: 0 })
+        Ok(Manager { instance, generation, bank: 0, base: manager_base(instance), numbers: 0, clock_stopped: false })
     }
 
     fn r(&self, m: &mut impl Mmio, o: u32) -> u32 { m.read(self.base + o) }
@@ -256,7 +322,14 @@ impl Manager {
         let shift = self.instance * 2;
         let v = m.read(DEVICE_STATE);
         m.write(DEVICE_STATE, v & !(3 << shift));
+        self.bring_up(m, divider, framesize)
+    }
 
+    /// Clock divider, manager reset, interrupts, enable, frame shape: Linux
+    /// `amd_sdw_clk_init_ctrl`, `amd_init_sdw_manager`, `amd_enable_sdw_interrupts`,
+    /// `amd_enable_sdw_manager`, `amd_sdw_set_frameshape`, in that order (start and
+    /// resume from power-off alike).
+    fn bring_up(&mut self, m: &mut impl Mmio, divider: u32, framesize: u32) -> Result<(), Error> {
         self.w(m, CLK_FREQUENCY_CTRL, divider);
         // Enable, reset the bus, then disable again: the reset needs the manager on.
         self.w(m, EN, 1);
@@ -293,6 +366,155 @@ impl Manager {
         // A manager that stopped the clock skips the enable status.
         if self.r(m, CLK_RESUME_CTRL) != 0 { return Ok(()); }
         self.wait(m, EN_STATUS, |v| v == 0).map(|_| ())
+    }
+
+    // ── Sleep (Linux `amd_suspend` / `amd_resume_runtime`) ──
+
+    /// `amd_sdw_set_device_state`: this manager's two bits of `DEVICE_STATE`.
+    pub fn set_device_state(&self, m: &mut impl Mmio, state: u32) {
+        let shift = self.instance * 2;
+        let v = m.read(DEVICE_STATE);
+        m.write(DEVICE_STATE, v & !(3 << shift) | (state & 3) << shift);
+        let _ = m.read(DEVICE_STATE);
+    }
+
+    /// `amd_sdw_wake_enable`: the peripheral wake interrupt in the state-change mask.
+    pub fn wake_enable(&self, m: &mut impl Mmio, on: bool) {
+        let v = self.r(m, STATE_CHANGE_STATUS_MASK_8TO11);
+        self.w(m, STATE_CHANGE_STATUS_MASK_8TO11, if on { v | WAKE_INTR_MASK } else { v & !WAKE_INTR_MASK });
+    }
+
+    /// `amd_sdw_host_wake_enable`: only when firmware enabled wake for the link
+    /// (`amd-sdw-wakeup-enable`); both managers' bits live in `EXTERNAL_INTR_CNTL1`.
+    pub fn host_wake_enable(&self, m: &mut impl Mmio, wake_en: bool, on: bool) {
+        if !wake_en { return; }
+        let bit = host_wake_mask(self.instance);
+        let v = m.read(crate::regs::EXTERNAL_INTR_CNTL1);
+        m.write(crate::regs::EXTERNAL_INTR_CNTL1, if on { v | bit } else { v & !bit });
+    }
+
+    /// Waits for every peripheral to finish (de)preparing for clock stop
+    /// (`sdw_bus_wait_for_clk_prep_deprep`): a broadcast read of SCP_STAT until its
+    /// not-finished bit is clear. No answer at all ends it like Linux's -ENODATA.
+    fn wait_clock_stop_ready(&self, m: &mut impl Mmio) -> Result<(), Error> {
+        for _ in 0..CLK_STOP_TRIES {
+            match self.read(m, BROADCAST, SCP_STAT)? {
+                Reply::Ack(v) if v & SCP_STAT_CLK_STP_NF == 0 => return Ok(()),
+                Reply::Ack(_) => {}
+                Reply::Ignored => return Ok(()),
+                Reply::Nak => return Err(Error::Nak),
+            }
+            m.delay_us(CLK_STOP_WAIT_US);
+        }
+        Err(Error::Timeout(SCP_STAT))
+    }
+
+    /// `sdw_bus_prep_clk_stop`: each peripheral without the simplified clock-stop
+    /// state machine gets SCP_SYSTEMCTRL = prepare (| mode 1) (| wake up), then the
+    /// bus waits for all of them. A peripheral that does not answer is passed over.
+    pub fn prepare_clock_stop(&self, m: &mut impl Mmio, peers: &[ClockStopPeer]) -> Result<(), Error> {
+        if peers.is_empty() { return Ok(()); }
+        let mut simple = true;
+        for p in peers.iter().filter(|p| !p.simple) {
+            simple = false;
+            if self.write(m, p.device, SCP_SYSTEMCTRL, p.prepare_value())? == Reply::Nak { return Err(Error::Nak); }
+        }
+        if simple { Ok(()) } else { self.wait_clock_stop_ready(m) }
+    }
+
+    /// `amd_sdw_clock_stop`: peripherals prepared, ClockStopNow broadcast, then the
+    /// manager reports the clock stopped; with wake enabled the link's wake goes on.
+    /// Like Linux a failed step only logs: the sleep goes on with the clock running.
+    /// Returns whether the clock stopped.
+    pub fn clock_stop(&mut self, m: &mut impl Mmio, peers: &[ClockStopPeer], wake_en: bool) -> bool {
+        // Nobody answering the broadcast (Linux -ENODATA) does not stop the sequence.
+        let stopped = self.prepare_clock_stop(m, peers).is_ok()
+            && matches!(self.write(m, BROADCAST, SCP_CTRL, SCP_CTRL_CLK_STP_NOW), Ok(Reply::Ack(_) | Reply::Ignored))
+            && self.wait(m, CLK_RESUME_CTRL, |v| v & CLK_STOP_DONE != 0).is_ok();
+        if !stopped { return false; }
+        self.clock_stopped = true;
+        if wake_en { m.write(wake_en_reg(self.instance), 1); }
+        true
+    }
+
+    /// `sdw_bus_exit_clk_stop`: each peripheral without the simplified state machine
+    /// has its prepare bit cleared (read, then written back), and the bus waits for
+    /// them. Failures are only warnings in Linux.
+    pub fn exit_clock_stop(&self, m: &mut impl Mmio, peers: &[ClockStopPeer]) -> Result<(), Error> {
+        if peers.is_empty() { return Ok(()); }
+        let mut simple = true;
+        for p in peers.iter().filter(|p| !p.simple) {
+            simple = false;
+            if let Reply::Ack(v) = self.read(m, p.device, SCP_SYSTEMCTRL)? {
+                self.write(m, p.device, SCP_SYSTEMCTRL, v & !SCP_SYSTEMCTRL_CLK_STP_PREP)?;
+            }
+        }
+        if !simple { let _ = self.wait_clock_stop_ready(m); }
+        Ok(())
+    }
+
+    /// Asks the manager to restart a stopped clock (the request on top of what
+    /// `CLK_RESUME_CTRL` holds) and waits; when it is back the register is cleared.
+    /// Returns whether it came back.
+    fn clock_resume(&mut self, m: &mut impl Mmio) -> bool {
+        let v = self.r(m, CLK_RESUME_CTRL) | CLK_RESUME_REQ;
+        self.w(m, CLK_RESUME_CTRL, v);
+        let back = self.wait(m, CLK_RESUME_CTRL, |v| v & CLK_RESUME_DONE != 0).is_ok();
+        if back {
+            self.w(m, CLK_RESUME_CTRL, 0);
+            self.clock_stopped = false;
+        }
+        back
+    }
+
+    /// `amd_sdw_clock_stop_exit`.
+    pub fn clock_stop_exit(&mut self, m: &mut impl Mmio, peers: &[ClockStopPeer]) -> Result<(), Error> {
+        if self.clock_stopped && self.clock_resume(m) { self.exit_clock_stop(m, peers)?; }
+        Ok(())
+    }
+
+    /// System suspend of the manager (`amd_suspend`), after its peripherals' own
+    /// suspend: by `mode`, wake interrupts off and the clock stopped (and the
+    /// manager turned off); on ACP 7.x the manager then goes to D3.
+    pub fn suspend(&mut self, m: &mut impl Mmio, mode: PowerMode, wake_en: bool, peers: &[ClockStopPeer]) -> Result<(), Error> {
+        let acp70 = self.generation == Generation::Acp70;
+        if mode != PowerMode::Keep {
+            self.wake_enable(m, false);
+            if acp70 { self.host_wake_enable(m, wake_en, false); }
+            self.clock_stop(m, peers, wake_en);
+            if mode == PowerMode::PowerOff { self.stop(m)?; }
+        }
+        if acp70 { self.set_device_state(m, DEVICE_STATE_D3); }
+        Ok(())
+    }
+
+    /// System resume of the manager (`amd_resume_runtime`), after the ACP's own:
+    /// clock stop left (`ClockStop`), or the manager started over (`PowerOff`: wake
+    /// off, a stopped clock restarted, every peripheral unattached and unnumbered,
+    /// then clock, reset, interrupts, enable, frame shape); on ACP 7.x back to D0.
+    /// Returns true when the bus was reset and peripherals must be numbered again.
+    pub fn resume(&mut self, m: &mut impl Mmio, mode: PowerMode, wake_en: bool, link: &Link, peers: &[ClockStopPeer]) -> Result<bool, Error> {
+        let acp70 = self.generation == Generation::Acp70;
+        let reset = match mode {
+            PowerMode::Keep => false,
+            PowerMode::ClockStop => {
+                self.clock_stop_exit(m, peers)?;
+                if acp70 { self.host_wake_enable(m, wake_en, false); }
+                false
+            }
+            PowerMode::PowerOff => {
+                m.write(wake_en_reg(self.instance), 0);
+                if acp70 { self.host_wake_enable(m, wake_en, false); }
+                if self.r(m, CLK_RESUME_CTRL) != 0 { self.clock_resume(m); }
+                // `sdw_clear_slave_status`: every peripheral counts as unattached.
+                self.numbers = 0;
+                let (divider, _cols, framesize) = link.shape().ok_or(Error::Unsupported(0))?;
+                self.bring_up(m, divider, framesize)?;
+                true
+            }
+        };
+        if acp70 { self.set_device_state(m, DEVICE_STATE_D0); }
+        Ok(reset)
     }
 
     /// One immediate command: the 64-bit response.

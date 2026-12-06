@@ -1,5 +1,7 @@
 # SexOS system catalogue: Spanish.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Idioma
@@ -86,6 +88,8 @@ app-vegavis = Asistente de IA
 app-vegavis-search = asistente, chat, ia
 app-sexport = Lanzador de juegos
 app-sexport-search = juegos, jugar
+app-valentine = Correo
+app-valentine-search = correo, email, bandeja
 app-mesh = Monitor del sistema
 app-mesh-search = tareas, procesos, actividad
 app-whorl = Consola de recuperación
@@ -177,7 +181,7 @@ ui-hide-notifications-from = Ocultar notificaciones de
 ui-language = Idioma
 ui-menus-messages-and-apps = Menús, mensajes y apps
 ui-formats = Formatos
-ui-how-dates-times-and-numbers-are-written = Cómo se escriben fechas, horas y números
+ui-how-dates-times-and-numbers-are-written = Cómo se escriben las fechas, las horas y los números
 ui-keyboard-layout = Distribución del teclado
 ui-super-ctrl-space-switches-layouts = Super+Ctrl+Espacio cambia de distribución
 ui-time-zone = Zona horaria

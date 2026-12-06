@@ -1,5 +1,7 @@
 # SexOS system catalogue: Russian.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Язык
@@ -88,6 +90,8 @@ app-vegavis = ИИ-ассистент
 app-vegavis-search = Вегавис, ассистент, чат, ИИ
 app-sexport = Игровой лаунчер
 app-sexport-search = Секспорт, игры
+app-valentine = Почта
+app-valentine-search = Валентайн, почта, письма
 app-mesh = Системный монитор
 app-mesh-search = Меш, задачи, процессы
 app-whorl = Консоль восстановления
@@ -102,7 +106,7 @@ setup-zone-sub = Введите город или регион, чтобы су�
 setup-zone-search = Поиск: город или регион
 setup-zone-none = Ничего не найдено. Сотрите несколько букв, чтобы увидеть больше поясов.
 setup-account-title = Создайте учётную запись
-setup-account-sub = Ваше имя встречает вас на экране блокировки. Пароль запирает его и защищает ваши файлы.
+setup-account-sub = Ваше имя встречает вас на экране блокировки. Пароль блокирует экран и защищает ваши файлы.
 setup-name = Ваше имя
 setup-name-missing = Ваше имя (ещё не заполнено)
 setup-name-placeholder = Показывается на экране блокировки
