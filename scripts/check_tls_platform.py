@@ -119,6 +119,16 @@ def check_manifests(tls, workspace, app, trust=None):
                                       'socket2': {'path': 'vendor/socket2-0.6.5'},
                                       'tokio': {'path': 'vendor/tokio-1.54.1'},
                                       # Rust command-line ports (lane L20): no TLS.
+                                      'memmap2': {'path': 'vendor/memmap2-0.9.12'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'io-close': {'path': 'vendor/io-close-0.3.7'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'gix-sec': {'path': 'vendor/gix-sec-0.17.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'gix-config-value': {'path': 'vendor/gix-config-value-0.21.2'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'gix-transport': {'path': 'vendor/gix-transport-0.63.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
                                       'home': {'path': 'vendor/home-0.5.12'},
                                       # Rust command-line ports (lane L20): no TLS.
                                       'ctrlc': {'path': 'vendor/ctrlc-3.5.2'},

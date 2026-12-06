@@ -111,6 +111,7 @@ crates = [
   "apps/dust/Cargo.toml",
   "apps/tokei/Cargo.toml",
   "apps/hyperfine/Cargo.toml",
+  "apps/git/Cargo.toml",
   "apps/chastity/Cargo.toml",
   "apps/python/Cargo.toml",
   "apps/store/Cargo.toml",
@@ -811,6 +812,16 @@ build_std = "std,panic_abort"
 manifest = "apps/hyperfine/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/hyperfine"
 dest_artifact = "iso_root/programs/hyperfine"
+# git on gitoxide (apps/git): init, clone, fetch, status, add, commit, log; smart HTTP(S)
+# through vendor/gix-transport-0.63.0's std-socket back end (TLS by SexOS's network service).
+[[stage]]
+id = "build_git"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/git/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/git"
+dest_artifact = "iso_root/programs/git"
 
 # Chastity, the password vault: KDBX4 vaults (keepass-rs, pure Rust) in its folder.
 [[stage]]
