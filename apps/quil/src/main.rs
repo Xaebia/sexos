@@ -200,7 +200,7 @@ extern "C" fn main() -> ! {
                 if kind == sex_pdx::dnd::FILE { app.dropped_file(&bytes, &mut host); } else { app.tab().ed.type_text(&bytes); }
                 true
             }
-            Some(Event::DragEnded { .. }) => false,
+            Some(Event::DragEnded { .. } | Event::Hidden(_) | Event::Shown) => false,
             Some(Event::Menu(m)) => match menu {
                 Some((token, x, y)) if token == m.token() => {
                     menu = None;

@@ -4203,7 +4203,7 @@ pub extern "C" fn _start() -> ! {
                 if key.code == 0x21 { b.fullscreen_f_down = false; }
                 if b.editing.is_none() && !b.finding && b.naming.is_none() { b.page_key(key, "keyup"); }
             }
-            Event::Drop { .. } | Event::DragEnded { .. } | Event::Menu(_) => {}
+            Event::Drop { .. } | Event::DragEnded { .. } | Event::Hidden(_) | Event::Shown | Event::Menu(_) => {}
         }
         pace.event(began);
         let now = sex_pdx::get_ticks();

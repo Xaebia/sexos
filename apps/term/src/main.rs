@@ -3095,7 +3095,7 @@ extern "C" fn main() -> ! {
             Some(Event::Key(key)) => if !spindle.key(&mut window, key) { if let Some(t) = spindle.focused().key(&mut window, key) { spindle.clipboard = t; } },
             Some(Event::Pointer(p)) => spindle.pointer(p),
             Some(Event::Menu(m)) => spindle.menu_answer(&mut window, m),
-            Some(Event::Drop { .. } | Event::DragEnded { .. } | Event::KeyUp(_)) => {}
+            Some(Event::Drop { .. } | Event::DragEnded { .. } | Event::Hidden(_) | Event::Shown | Event::KeyUp(_)) => {}
             None => {}
         }
         spindle.pump();

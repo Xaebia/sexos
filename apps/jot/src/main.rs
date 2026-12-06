@@ -1533,7 +1533,7 @@ extern "C" fn main() -> ! {
                 }
             }
             Event::Menu(m) => menu_answer(&mut window, &mut jot, m),
-            Event::DragEnded { .. } | Event::KeyUp(_) => continue,
+            Event::DragEnded { .. } | Event::KeyUp(_) | Event::Hidden(_) | Event::Shown => continue,
             Event::Drop { kind, .. } => {
                 let bytes = sex_app::dnd::dropped().to_vec();
                 if kind == sex_pdx::dnd::FILE {
