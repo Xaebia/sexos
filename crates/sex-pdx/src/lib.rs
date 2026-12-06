@@ -1354,6 +1354,7 @@ pub mod config;
 pub mod clock_zone;
 pub mod screen_state;
 pub mod app_scroll;
+pub mod app_visibility;
 pub mod bitmap_batch;
 pub mod search;
 pub mod speech_voice;
