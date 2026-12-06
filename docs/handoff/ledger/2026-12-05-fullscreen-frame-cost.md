@@ -22,3 +22,15 @@ Changes (Display only, no ABI change, no DSF2 change):
 
 Next (stage 2): direct scanout of one full-screen program page (no compose,
 no copy), aimed at the 360 Hz panel (2.78 ms a frame).
+
+## Stage 1b (2026-12-06): SilkBar strip reuse
+
+x17 v369 `parts=` showed the SilkBar strip at 35M of a 50M-cycle full frame
+(15 of 21 ms): `top_strip_pixel` lays the bar out again for each pixel.
+`strip_cache` keeps the last painted strip (1920 x 32 max, 240 KB taken from
+the glyph cache so Display stays under service_restart's 2048 pages) with a
+hash of everything the strip reads (SilkBar, clock text, tokens, metrics,
+focus + title, notice, battery, tray status, bar animation, background-apps
+state, theme). A full frame copies it when the hash matches. Every 16th reuse
+paints fresh and compares; a difference logs `[display.strip.cache] miss=`
+and three misses turn reuse off until reboot.
