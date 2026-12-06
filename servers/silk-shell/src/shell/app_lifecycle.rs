@@ -85,7 +85,7 @@ pub(crate) unsafe fn shell_close_poll() {
             sex_pdx::serial_record!("[shell.app.force] target={} task={} ok={}",entry.target,entry.task,result.is_ok() as u8);
         }
         let accepted = pdx_call_checked(slot, sex_pdx::app_lifecycle::OP_APP_CLOSE,
-            entry.target as u64, entry.task as u64, entry.close_kind()).is_ok();
+            entry.target as u64, entry.task as u64, entry.close_kind(sex_pdx::get_ticks())).is_ok();
         sex_pdx::serial_record!("[shell.app.close.send] target={} task={} slot={} tick={} accepted={}",entry.target,entry.task,slot,tick,accepted as u8);
     }
 }
