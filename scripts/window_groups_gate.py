@@ -108,6 +108,11 @@ def main():
         if sorted(tiles) != list(range(count)): raise RuntimeError(f'dwindle tiles {sorted(tiles)}, want 0..{count - 1}')
         for n in range(count - 1):
             a1, b1 = tiles[n], tiles[n + 1]
+            # Past the size floor (layouts::MIN_TILE_*) dwindle stops splitting and the
+            # rest stack in one tile.
+            if all(a1[k] == b1[k] for k in 'xywh'):
+                if a1['w'] < 2 * 240 and a1['h'] < 2 * 160: continue
+                raise RuntimeError(f'tile {n + 1} stacked on a tile big enough to split: {a1} {b1}')
             if n % 2 == 0 and b1['x'] < a1['x'] + a1['w']: raise RuntimeError(f'tile {n + 1} not right of tile {n}: {a1} {b1}')
             if n % 2 == 1 and b1['y'] < a1['y'] + a1['h']: raise RuntimeError(f'tile {n + 1} not below tile {n}: {a1} {b1}')
         for n, tile in tiles.items():
