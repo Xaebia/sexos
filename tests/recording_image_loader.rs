@@ -141,6 +141,8 @@ mod fs_service {
     fn bring_up() -> State {
         State::Ready(FakeFs)
     }
+    /// Settings' network answer (`sex_config::app_rights`): the loader tests name no shipped app.
+    pub fn loaded_network_right() -> Option<bool> { None }
     pub fn read_media_program(_: &[u8], _: &mut [u8], _: bool) -> Program {
         Program::Absent
     }
