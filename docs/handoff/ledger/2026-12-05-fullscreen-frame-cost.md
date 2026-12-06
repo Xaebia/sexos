@@ -34,3 +34,15 @@ focus + title, notice, battery, tray status, bar animation, background-apps
 state, theme). A full frame copies it when the hash matches. Every 16th reuse
 paints fresh and compares; a difference logs `[display.strip.cache] miss=`
 and three misses turn reuse off until reboot.
+
+## Stage 1c: fade-in fast path (2026-12-06)
+
+Image 378 (x17) showed the 23-73M-cycle decor frames are the opening fade of
+the full-screen window: a fading window marks every pixel of its rows, and each
+went through coverage + shadow walk + stack walk. decorate_row now takes a
+short path when the top window is focused and fading, the pixel is inside its
+fully covered span and lies over a settled, unfocused window's fully covered
+span with no other focused window above it: out = blend(cur, under, fade),
+which is what the general path computes there (cover = fade, no shadow).
+Host bench (1920x1080, fading full window over 3 windows): 47.4 -> 30.1 ms per
+frame, framebuffer FNV identical (a57bddaa00456dd4).
