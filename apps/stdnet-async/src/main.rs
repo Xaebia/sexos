@@ -120,6 +120,45 @@ async fn smoke(args: &[String]) {
         e => { println!("TCP echo: {e:?}"); check("TCP echo 64 KiB", false) }
     }
 
+    // A long stream in 12 KiB writes, as Spindle's tether sends a pull: the send
+    // window stays full for the whole run, and the flow must stay up.
+    step("tcp-stream");
+    const STREAM: usize = 8 * 1024 * 1024;
+    let chunk: Vec<u8> = (0..12 * 1024).map(|i| (i * 13 % 251) as u8).collect();
+    let began = Instant::now();
+    let stream = async {
+        let mut s = TcpStream::connect(&target).await?;
+        s.set_nodelay(true)?;
+        let (mut r, mut w) = s.split();
+        let send = async {
+            let mut sent = 0;
+            while sent < STREAM { let n = chunk.len().min(STREAM - sent); w.write_all(&chunk[..n]).await?; sent += n; }
+            Ok::<_, std::io::Error>(())
+        };
+        let recv = async {
+            let (mut got, mut buf, mut same) = (0usize, vec![0u8; 64 * 1024], true);
+            while got < STREAM {
+                let n = r.read(&mut buf).await?;
+                if n == 0 { break; }
+                for (k, b) in buf[..n].iter().enumerate() { if *b != chunk[(got + k) % chunk.len()] { same = false; } }
+                got += n;
+            }
+            Ok::<_, std::io::Error>((got, same))
+        };
+        let (a, b) = tokio::join!(send, recv);
+        a?;
+        b
+    };
+    match tokio::time::timeout(Duration::from_secs(180), stream).await {
+        Ok(Ok((got, same))) => {
+            let secs = began.elapsed().as_secs_f64();
+            println!("stream: {got} bytes back in {secs:.1} s ({:.0} KiB/s)", got as f64 / 1024.0 / secs);
+            record(&format!("[stdnet-async.stream] bytes={got} ms={}", began.elapsed().as_millis()));
+            check("TCP 8 MiB in 12 KiB writes", got == STREAM && same);
+        }
+        e => { println!("stream: {e:?}"); check("TCP 8 MiB in 12 KiB writes", false) }
+    }
+
     // Sixteen connections at once.
     let mut set = tokio::task::JoinSet::new();
     for k in 0..16u8 {
