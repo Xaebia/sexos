@@ -20,6 +20,8 @@ static mut PIXELS: [u32; CAP] = [0; CAP];
 /// (hash, width, rows) of PIXELS, or None.
 static mut HELD: Option<(u64, usize, usize)> = None;
 static mut REUSED: u32 = 0;
+/// Full frames that found the inputs changed since the held strip (clock tick, chip, menu...).
+static mut CHANGED: u32 = 0;
 /// Strips painted (not reused) since boot, for the periodic stats line.
 static mut PAINTED: u32 = 0;
 static mut MISSES: u32 = 0;
@@ -77,8 +79,9 @@ pub fn reuse(fb: *mut u32, w: usize, rows: usize, bar: &SilkBar, lines: &[u8; 48
     unsafe {
         if MISSES >= MAX_MISSES { return false; }
         let Some((held, hw, hr)) = HELD else { return false };
-        if (hw, hr) != (w, rows) || held != key(bar, lines, scene) { return false; }
+        if (hw, hr) != (w, rows) || held != key(bar, lines, scene) { CHANGED = CHANGED.wrapping_add(1); return false; }
         REUSED = REUSED.wrapping_add(1);
+        if REUSED % 256 == 0 { report(); }
         if REUSED % VERIFY_EVERY == 0 { return false; }
         core::ptr::copy_nonoverlapping(core::ptr::addr_of!(PIXELS) as *const u32, fb, n);
     }
@@ -101,8 +104,12 @@ pub fn store(fb: *const u32, w: usize, rows: usize, bar: &SilkBar, lines: &[u8; 
         core::ptr::copy_nonoverlapping(fb, held, n);
         HELD = Some((k, w, rows));
         PAINTED = PAINTED.wrapping_add(1);
-        if PAINTED % 64 == 0 {
-            sex_pdx::serial_record!("[display.strip.cache] painted={} reused={} misses={}", PAINTED, REUSED, MISSES);
-        }
+        if PAINTED % 64 == 0 { report(); }
     }
+}
+
+/// painted = strips drawn (changed inputs, every 16th reuse re-checked, and
+/// partial-frame strips); reused counts hits including the re-checked ones.
+fn report() {
+    unsafe { sex_pdx::serial_record!("[display.strip.cache] painted={} reused={} changed={} misses={}", PAINTED, REUSED, CHANGED, MISSES); }
 }

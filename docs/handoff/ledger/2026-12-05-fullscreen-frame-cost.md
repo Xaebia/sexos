@@ -46,3 +46,17 @@ span with no other focused window above it: out = blend(cur, under, fade),
 which is what the general path computes there (cover = fade, no shadow).
 Host bench (1920x1080, fading full window over 3 windows): 47.4 -> 30.1 ms per
 frame, framebuffer FNV identical (a57bddaa00456dd4).
+
+## Stage 1d: fade over wallpaper, runs, exact packed blend (2026-12-06)
+
+x17 image 380 showed 0004 did not lower fade frames: there the opening
+window fades over the wallpaper, which 0004 left on the general path. Now the
+fast path also takes wallpaper (with or without other windows' shadow bands),
+works out where its answer changes (window edges, insets, shadow bands) and
+paints whole runs in one loop. window_shape::blend divides red and blue in
+16-bit lanes with (v + 1 + (v >> 8)) >> 8, exact for every v <= 255*255
+(new test compares it with the per-channel division). decorate_row marks
+whole words. Host callgrind, instructions per 1920x1080 fade frame
+(before 0004 / now): over windows 689M / 248M, over wallpaper 383M / 102M,
+mid-zoom 468M / 190M; framebuffers identical. [display.strip.cache] now also
+reports every 256 reuses and counts changed= (inputs moved, e.g. clock tick).

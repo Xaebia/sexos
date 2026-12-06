@@ -212,7 +212,15 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
     let mut any = false;
     let mut set = |a: i32, b: i32| {
         let (a, b) = (a.max(x0i) as usize, b.min(x1i).max(0) as usize);
-        for x in a..b.max(a) { mark[x / 64] |= 1 << (x % 64); any = true; }
+        // Whole words at a time: bits a..b.
+        let mut x = a;
+        while x < b {
+            let word_end = ((x / 64 + 1) * 64).min(b);
+            let n = word_end - x;
+            mark[x / 64] |= (if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << (x % 64) });
+            any = true;
+            x = word_end;
+        }
     };
     for v in wins {
         let reach = v.shadow.reach() as i32;
@@ -254,11 +262,13 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
     let mut held = [(0u8, 0i32); MAX_SURFACES];
     let mut n_held = 0;
     let mut fast = (0i32, 0i32);
+    let mut wall_ok = false;
     if let Some(f) = wins.first().filter(|f| f.focused && f.fade < 255 && yi >= f.y && yi < f.y + f.h as i32) {
         let inset = shape::row_inset(yi - f.y, f.w, f.h, f.r) as i32;
         fast = (f.x + inset, f.x + f.w as i32 - inset);
         // Windows below that cast on others: none may sit above the one read.
         let caster = wins.iter().skip(1).position(|v| v.focused).map_or(wins.len(), |i| i + 1);
+        wall_ok = caster == wins.len() && wins.len() <= MAX_SURFACES;
         for (i, v) in wins.iter().enumerate().take(caster.min(MAX_SURFACES)).skip(1) {
             if yi >= v.y && yi < v.y + v.h as i32 { held[n_held] = (i as u8, shape::row_inset(yi - v.y, v.w, v.h, v.r) as i32); n_held += 1; }
         }
@@ -267,27 +277,85 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
             held[n_held] = (caster as u8, 0); n_held += 1;
         }
     }
-    let under_settled = |xi: i32| -> Option<usize> {
+    // Some(Some(b)): a settled window's covered span; Some(None): wallpaper
+    // (only when no focused window sits below); None: take the general path.
+    let under_settled = |xi: i32| -> Option<Option<usize>> {
         for &(i, inset) in &held[..n_held] {
             let v = &wins[i as usize];
             if xi < v.x || xi >= v.x + v.w as i32 { continue; }
             if v.focused || v.fade < 255 { return None; }
-            return (xi >= v.x + inset && xi < v.x + v.w as i32 - inset).then_some(i as usize);
+            return (xi >= v.x + inset && xi < v.x + v.w as i32 - inset).then_some(Some(i as usize));
         }
-        None
+        wall_ok.then_some(None)
     };
+    // The answer of under_settled only changes at a window edge or inset, or
+    // at a shadow band edge (for the wallpaper): runs up to the next one share it.
+    let seg_end = |xi: i32| -> i32 {
+        let mut end = fast.1;
+        let mut edge = |e: i32| if e > xi && e < end { end = e; };
+        for &(i, inset) in &held[..n_held] {
+            let v = &wins[i as usize];
+            let r = v.x + v.w as i32;
+            edge(v.x); edge(v.x + inset); edge(r - inset); edge(r);
+        }
+        for v in wins.iter().skip(1) {
+            let spread = v.shadow.spread as i32;
+            let ly = yi - v.y - v.shadow.offset_y;
+            if v.shadow.alpha == 0 || ly < -spread || ly >= v.h as i32 + spread { continue; }
+            edge(v.x - spread); edge(v.x + v.w as i32 + spread);
+        }
+        end
+    };
+    // Whether any shadow band covers xi (else the wallpaper there is unshaded).
+    let in_band = |xi: i32| wins.iter().skip(1).any(|v| {
+        let spread = v.shadow.spread as i32;
+        let ly = yi - v.y - v.shadow.offset_y;
+        v.shadow.alpha != 0 && ly >= -spread && ly < v.h as i32 + spread && xi >= v.x - spread && xi < v.x + v.w as i32 + spread
+    });
+    // (end, kind): 0 general path, 1 window `seg_win`, 2 wallpaper, 3 shaded wallpaper.
+    let (mut seg_to, mut seg_kind, mut seg_win) = (i32::MIN, 0u8, 0usize);
+    // Pixels before `done` were painted as a run (all marked: a fading window
+    // marks its whole rows).
+    let mut done = 0usize;
     for word in x0 / 64..=(x1 - 1) / 64 {
+        if (word + 1) * 64 <= done { continue; }
         let mut bits = mark[word];
         while bits != 0 {
             let x = word * 64 + bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            if x < x0 || x >= x1 { continue; }
+            if x < x0 || x >= x1 || x < done { continue; }
             let xi = x as i32;
             if overlay.is_some_and(|o| o.holds(xi, yi)) { continue; }
             let cur = unsafe { core::ptr::read_volatile(row_ptr.add(x)) };
             if xi >= fast.0 && xi < fast.1 {
-                if let Some(b) = under_settled(xi) {
-                    let out = shape::blend(cur, crate::selected_pixel(x, y, w, h, wins[b].id, scene), wins[0].fade);
+                if xi >= seg_to {
+                    seg_to = seg_end(xi);
+                    (seg_kind, seg_win) = match under_settled(xi) {
+                        Some(Some(b)) => (1, b),
+                        Some(None) => (if in_band(xi) { 3 } else { 2 }, 0),
+                        None => (0, 0),
+                    };
+                }
+                let run_end = (seg_to as usize).min(x1);
+                let clear = overlay.is_none_or(|o| yi < o.y || yi >= o.y + o.h as i32 || o.x >= run_end as i32 || o.x + o.w as i32 <= xi);
+                if (seg_kind == 1 || seg_kind == 2) && clear && run_end > x + 1 {
+                    let fade = wins[0].fade;
+                    for px in x..run_end {
+                        let cur = unsafe { core::ptr::read_volatile(row_ptr.add(px)) };
+                        let under = if seg_kind == 1 { crate::selected_pixel(px, y, w, h, wins[seg_win].id, scene) } else { wall(px) };
+                        let out = shape::blend(cur, under, fade);
+                        if out != cur { unsafe { core::ptr::write_volatile(row_ptr.add(px), out); } }
+                    }
+                    done = run_end;
+                    continue;
+                }
+                if seg_kind != 0 {
+                    let under = match seg_kind {
+                        1 => crate::selected_pixel(x, y, w, h, wins[seg_win].id, scene),
+                        2 => wall(x),
+                        _ => shape::darken(wall(x), shade_under(xi, None)),
+                    };
+                    let out = shape::blend(cur, under, wins[0].fade);
                     if out != cur { unsafe { core::ptr::write_volatile(row_ptr.add(x), out); } }
                     continue;
                 }
