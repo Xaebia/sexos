@@ -2,18 +2,19 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """SexOS builds and runs a std program: native cargo, rustc and wild, no other machine.
 
-`stage_program_tree.py` packs the program (apps/selfhello), the crates sex-std needs,
-89 vendored crates.io packages and a std sysroot into one tar file. On SexOS:
+`stage_program_tree.py` packs the program (apps/selfhello), its vendored crates.io
+packages and a std sysroot into one tar file. On SexOS:
 
   run sexbuild unpack /stage.tar /
   run sexbuild run cargo build --offline --release --target x86_64-sex-std ...
   run sexbuild run /sexos/target/x86_64-sex-std/release/selfhello one two
 
-The build compiles about 40 crates. Two are procedural macros (const_fn, rustversion):
-rustc builds each as a shared object, wild links it, and rustc loads it with
-sex_std::dl. Build scripts (sex-std's, rustversion's and others) are linked and run as
-child programs. wild links the program itself. sexbuild is the parent of it all, so
-every tool shares one folder, /data/sexbuild, which each of them sees as `/`.
+Two of the crates are procedural macros (const_fn, rustversion): rustc builds each as
+a shared object, wild links it, and rustc loads it with sex_std::dl. Build scripts
+(generic-array's, typenum's, const_fn's, which itself runs rustc) are linked and run as
+child programs; like the program, they name no SexOS crate and get the runtime from the
+sysroot (sexrt.o). sexbuild is the parent of it all, so every tool shares one folder,
+/data/sexbuild, which each of them sees as `/`.
 
 A second build must find everything fresh. The program is then read back from the
 disk and checked here: static, no refused bytes.
@@ -44,7 +45,7 @@ from quil_autosave_gate import boot  # noqa: E402
 HOME = "/data/sexbuild"
 PROGRAM = "/sexos/target/x86_64-sex-std/release/selfhello"
 BUILD = "run sexbuild run cargo build --offline --release --target x86_64-sex-std --manifest-path /sexos/Cargo.toml"
-EXPECTED = "selfhello: built=1 by=1 on=1 sexos=2 args=3"
+EXPECTED = "selfhello: built=1 by=1 on=1 sexos=2 args=3 macros=macro42 array=4 find=Some(6) roundtrip=true"
 
 
 def evidence(section: str) -> str:
@@ -171,7 +172,7 @@ def main() -> None:
 
         _, first, build_seconds = sexbuild(BUILD, "the first build", 7200)
         compiled = [entry.split()[1] for entry in first if entry.strip().startswith("Compiling ")]
-        for crate in ("const_fn", "rustversion", "sex-pdx", "sex-std", "selfhello"):
+        for crate in ("const_fn", "rustversion", "generic-array", "typenum", "miniz_oxide", "selfhello"):
             if crate not in compiled:
                 raise AssertionError(f"the first build did not compile {crate}: {compiled!r}")
         if not any("Finished" in entry for entry in first):

@@ -4,21 +4,28 @@
 
 The archive unpacks (with `sexbuild unpack`) to:
 
-  sexos/      a small workspace: apps/selfhello, the crates sex-std needs (copied from
-              this checkout), a pruned Cargo.lock, vendor/ (every crates.io package of
-              the lock, from `cargo vendor`) and .cargo/config.toml that replaces
-              crates.io with vendor/ and sets the build offline
-  sysroot/    lib/rustlib/x86_64-sex-std: target.json and std, built here from the
-              pinned source with the same overlay as every std program
+  sexos/      a small workspace: apps/selfhello, a pruned Cargo.lock, vendor/ (every
+              crates.io package of the lock, from `cargo vendor`) and
+              .cargo/config.toml that replaces crates.io with vendor/, offline
+  sysroot/    lib/rustlib/x86_64-sex-std: target.json, std built here from the pinned
+              source with the same overlay as every std program, and sexrt.o
   tmp/ home/  the tools' scratch folder and cargo's home (home/.cargo/config.toml
               names the same sources by full path)
 
-The target description on SexOS differs from x86_64-sex-std.json in three fields:
-the linker is `wild` (the native one), and `dynamic-linking` with thread-locals in
-the global-dynamic model, which a procedural macro needs (rustc refuses to build one
-otherwise, and sex_std::dl refuses a shared object with static-model thread-locals).
-std here is built for that description, so one std serves programs and macros; for
-a program the linker relaxes those thread-local accesses.
+The target description on SexOS differs from x86_64-sex-std.json in four fields:
+
+- the linker is `wild` (the native one);
+- `dynamic-linking` with thread-locals in the global-dynamic model, which a
+  procedural macro needs (rustc refuses to build one otherwise, and sex_std::dl
+  refuses a shared object with static-model thread-locals). std here is built for
+  that description, so one std serves programs and macros; for a program the linker
+  relaxes those thread-local accesses;
+- `pre-link-objects`: every executable links sexrt.o from the sysroot. That object is
+  crates/sex-std and all it depends on (the program entry and the `sys_*` calls std
+  makes), linked into one relocatable file. On other systems a program names sex-std
+  as a dependency; a build script or a ported program does not, and on SexOS it must
+  still start. Shared objects (procedural macros) do not get it: they take `sys_*`
+  from the compiler that loads them.
 """
 
 import argparse
@@ -35,42 +42,16 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = "x86_64-sex-std"
 APP = "apps/selfhello"
+RUNTIME = "sexrt.o"
 INCLUDED = re.compile(r'include(?:_bytes|_str)?!\(\s*"([^"]+)"')
 
 
 def native_target() -> dict:
     spec = json.loads((ROOT / f"{TARGET}.json").read_text())
     spec.update({"linker": "wild", "dynamic-linking": True, "tls-model": "global-dynamic"})
+    spec["pre-link-objects"] = {kind: [RUNTIME] for kind in
+                                ("dynamic-nopic-exe", "dynamic-pic-exe", "static-nopic-exe", "static-pic-exe")}
     return spec
-
-
-def path_closure(start: Path) -> list[Path]:
-    """`start` and every crate it reaches by `path =`, as checkout-relative folders."""
-    seen: dict[Path, None] = {}
-
-    def walk(folder: Path) -> None:
-        folder = folder.resolve()
-        if folder in seen:
-            return
-        seen[folder] = None
-        manifest = tomllib.loads((folder / "Cargo.toml").read_text())
-        tables = [manifest]
-        tables += list(manifest.get("target", {}).values())
-        for table in tables:
-            for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
-                for value in table.get(kind, {}).values():
-                    if isinstance(value, dict) and "path" in value:
-                        walk(folder / value["path"])
-
-    walk(start)
-    return [folder.relative_to(ROOT) for folder in seen]
-
-
-def tracked(folder: Path) -> list[Path]:
-    out = subprocess.run(
-        ["git", "ls-files", "-z", "--", str(folder)], cwd=ROOT, check=True, capture_output=True
-    ).stdout
-    return [Path(name) for name in out.decode().split("\0") if name]
 
 
 def run(command: list[str], **kwargs) -> None:
@@ -86,21 +67,6 @@ def toolchain_env() -> dict:
 
 
 def make_workspace(tree: Path) -> None:
-    crates = path_closure(ROOT / "crates/sex-std")
-    for crate in crates:
-        for name in tracked(crate):
-            target = tree / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, target)
-    # Files a crate includes from outside its own folder (fonts, tables).
-    for source in sorted(tree.rglob("*.rs")):
-        folder = (ROOT / source.relative_to(tree)).parent
-        for name in INCLUDED.findall(source.read_text(errors="replace")):
-            wanted = Path(os.path.normpath(folder / name))
-            if wanted.is_file() and wanted.is_relative_to(ROOT):
-                target = tree / wanted.relative_to(ROOT)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(wanted, target)
     shutil.copytree(ROOT / "scripts/selfbuild/selfhello", tree / APP)
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())
     licence = workspace["workspace"]["package"]["license"]
@@ -168,20 +134,61 @@ def make_sysroot(sysroot: Path, work: Path) -> None:
     # A target found by name through RUST_TARGET_PATH needs this (the flag is not
     # part of any crate's hash).
     env["RUSTFLAGS"] = "-Zunstable-options"
-    run(["cargo", "build", "--release", "--target", TARGET,
-         "-Z", "build-std=std,panic_abort,proc_macro", "-Z", "build-std-features=compiler-builtins-mem",
-         "--manifest-path", str(crate / "Cargo.toml"), "--target-dir", str(work / "std-target")], env=env)
+    command = ["cargo", "build", "--release", "--target", TARGET,
+               "-Z", "build-std=std,panic_abort,proc_macro", "-Z", "build-std-features=compiler-builtins-mem",
+               "--target-dir", str(work / "std-target")]
+    run(command + ["--manifest-path", str(crate / "Cargo.toml")], env=env)
+    built = work / "std-target" / TARGET / "release/deps"
+    std_libs = sorted(path for path in built.glob("*.rlib") if not path.name.startswith("libstd_build-"))
     libs = sysroot / "lib/rustlib" / TARGET / "lib"
     libs.mkdir(parents=True)
-    count = 0
-    for built in sorted((work / "std-target" / TARGET / "release/deps").iterdir()):
-        # The .rmeta files beside them only serve cargo's pipelining; a library holds its own.
-        if built.suffix == ".rlib" and not built.name.startswith("libstd_build-"):
-            shutil.copyfile(built, libs / built.name)
-            count += 1
-    if count < 15 or not list(libs.glob("libproc_macro-*.rlib")) or not list(libs.glob("libstd-*.rlib")):
-        raise SystemExit(f"std build left {count} libraries; std or proc_macro is missing")
+    # The .rmeta files beside them only serve cargo's pipelining; a library holds its own.
+    for path in std_libs:
+        shutil.copyfile(path, libs / path.name)
+    if len(std_libs) < 15 or not list(libs.glob("libproc_macro-*.rlib")) or not list(libs.glob("libstd-*.rlib")):
+        raise SystemExit(f"std build left {len(std_libs)} libraries; std or proc_macro is missing")
     (libs.parent / "target.json").write_text(json.dumps(native_target(), indent=2) + "\n")
+
+    # The runtime: sex-std and all it reaches, built against that same std (same target
+    # folder, so the std libraries are the very files above), as one relocatable object.
+    runtime = work / "runtime-build"
+    (runtime / "src").mkdir(parents=True)
+    (runtime / "Cargo.toml").write_text(
+        '[package]\nname = "runtime-build"\nversion = "0.0.0"\nedition = "2021"\n\n[workspace]\n\n'
+        f'[dependencies]\nsex-std = {{ path = "{ROOT / "crates/sex-std"}" }}\n\n'
+        '[profile.release]\npanic = "abort"\n'
+    )
+    (runtime / "src/lib.rs").write_text("pub use sex_std as _;\n")
+    shutil.copyfile(ROOT / "Cargo.lock", runtime / "Cargo.lock")
+    run(command + ["--manifest-path", str(runtime / "Cargo.toml")], env=env)
+    after = sorted(path for path in built.glob("*.rlib") if not path.name.startswith("libstd_build-"))
+    if not set(std_libs) <= set(after) or any(
+        path.read_bytes() != (libs / path.name).read_bytes() for path in std_libs
+    ):
+        raise SystemExit("the runtime build rebuilt std: its libraries no longer match the sysroot's")
+    parts = [path for path in after if path not in std_libs and not path.name.startswith("libruntime_build-")]
+    if not any(path.name.startswith("libsex_std-") for path in parts):
+        raise SystemExit("the runtime build left no sex-std library")
+    objects = []
+    for index, path in enumerate(parts):
+        folder = work / "runtime-objects" / f"{index:03}-{path.stem}"
+        folder.mkdir(parents=True)
+        subprocess.run(["llvm-ar", "x", str(path)], cwd=folder, check=True)
+        # Each library also holds its metadata (lib.rmeta), which is not code.
+        objects += sorted(str(member) for member in folder.iterdir() if member.suffix == ".o")
+    host = subprocess.run(["rustc", "-vV"], env=env, check=True, capture_output=True, text=True).stdout
+    triple = re.search(r"^host: (\S+)$", host, re.M)[1]
+    sysroot_host = subprocess.run(["rustc", "--print", "sysroot"], env=env, check=True, capture_output=True,
+                                  text=True).stdout.strip()
+    lld = Path(sysroot_host) / "lib/rustlib" / triple / "bin/rust-lld"
+    response = work / "runtime-objects.rsp"
+    response.write_text("\n".join(objects) + "\n")
+    run([str(lld), "-flavor", "gnu", "-r", "-o", str(libs / RUNTIME), f"@{response}"])
+    symbols = subprocess.run(["llvm-nm", "--defined-only", str(libs / RUNTIME)], check=True, capture_output=True,
+                             text=True).stdout
+    if not re.search(r"\bT _start$", symbols, re.M) or not re.search(r"\bT sys_write$", symbols, re.M):
+        raise SystemExit(f"{RUNTIME} lacks the program entry or the std calls")
+    print(f"{RUNTIME}: {len(parts)} libraries, {len(objects)} objects, {(libs / RUNTIME).stat().st_size} bytes")
 
 
 def pack(stage: Path, out: Path) -> dict:
