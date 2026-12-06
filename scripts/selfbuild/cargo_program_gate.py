@@ -47,6 +47,18 @@ BUILD = "run sexbuild run cargo build --offline --release --target x86_64-sex-st
 EXPECTED = "selfhello: built=1 by=1 on=1 sexos=2 args=3"
 
 
+def evidence(section: str) -> str:
+    """What a failed step left on the serial line. The job log is the only copy a
+    cloud session can read, so it carries the tools' output and the system's notes
+    around the failure (window repaint lines left out)."""
+    lines = section.splitlines()
+    tools = [entry for entry in lines if entry.startswith("[std.")]
+    noise = ("[spindle.view", "[shell.app.viewport]", "[spindle.fs", "[shell.spindle")
+    system = [entry[:300] for entry in lines if not entry.startswith(noise)]
+    return "\n".join(["-- tool output (last 80) --", *tools[-80:], "-- serial (first 150 of this step) --",
+                      *system[:150], "-- serial (last 250) --", *system[-250:]])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--iso", required=True, type=Path)
@@ -131,15 +143,13 @@ def main() -> None:
                     rf"\[std.exit\] target={loaded[1]} task={loaded[2]} status=(\d+)\n", start, timeout
                 )
             except Exception as error:
-                tail = re.findall(r"\[std.(?:err|out|abort|dl)[^\n]*", text()[start:])[-60:]
-                raise AssertionError(f"{what} did not finish: {error}\n" + "\n".join(tail)) from error
+                raise AssertionError(f"{what} did not finish: {error}\n" + evidence(text()[start:])) from error
             seconds = time.monotonic() - began
             section = text()[start:]
             out = re.findall(r"\[std.out\] ([^\n]*)", section)
             err = re.findall(r"\[std.err\] ([^\n]*)", section)
             if exited[1] != "0":
-                tail = re.findall(r"\[std.(?:err|out|abort|dl)[^\n]*", section)[-60:]
-                raise AssertionError(f"{what} exited {exited[1]}:\n" + "\n".join(tail))
+                raise AssertionError(f"{what} exited {exited[1]}:\n" + evidence(section))
             return out, err, seconds
 
         for directory in ("/bin", "/data", HOME):
