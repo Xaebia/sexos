@@ -1,8 +1,8 @@
 # Stream Tube for SexOS
 
-Stream Tube is a native Rust YouTube client for SexOS. This port uses the Apple Silicon branch of Stream Tube Desktop at `4866ef2ca57ae767c643a24439e626c93ba6e03d` as its feature reference. Silk draws the interface and SexOS decodes, presents, and plays the media in the watch view. A small LAN bridge handles YouTube discovery, thumbnails, stream preparation, and optional public services. [Upstream Apple Silicon branch](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/tree/community/macos-apple-silicon)
+Stream Tube is a native Rust YouTube client for SexOS. It works entirely on the device: no Mac or other companion is needed. Silk draws the interface, and SexOS decodes, presents and plays the media in the watch view. The feature reference is the Apple Silicon branch of Stream Tube Desktop at `4866ef2ca57ae767c643a24439e626c93ba6e03d` ([upstream](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/tree/community/macos-apple-silicon)).
 
-## Run on the x17
+## Run
 
 ```text
 run streamtube
@@ -10,53 +10,64 @@ run streamtube https://www.youtube.com/watch?v=aqz-KE-bpKQ
 run streamtube rust programming
 ```
 
-With the updated SexFiles and Silk Shell, the exact Stream Tube 0.1.8 executable deployed with x17 v320 has network access from Spotlight or `run streamtube` when copied directly to `/bin/streamtube`. If you installed that executable as a signed package, accept the network prompt in Spindle or run `pkg allow streamtube network` before opening it from Spotlight. SexOS remembers your answer.
+Stream Tube is also in Spotlight. It reaches the network on every launch path (Spotlight, the launcher, Files, `run`) when the executable is the one SexFiles is pinned to (see [Network grant](#network-grant)) and the person has not answered no for it. For a one-time test of another build, use `run +net streamtube`.
 
-To enable the same Spotlight behavior for a different trusted Stream Tube build, set `SEXOS_STREAM_TUBE_SHA256` to the SHA-256 of that executable when building SexFiles. For a one-time test with another executable, use `run +net streamtube`.
+Use Enter or click a card to watch. Click the resolution in the watch toolbar to cycle the quality limit through 240p, 360p, 480p, 720p and 1080p (new settings start at 720p). By default the player fits frames within 960×540; turn on **High-resolution output** in Settings to fit up to 1920×1080 on a large window. While playing, Space pauses, Left and Right seek, Up and Down change volume, M mutes, C toggles English captions, brackets change speed, and F toggles full screen. Until Shell full screen for apps reaches master, F fills the app window (`src/window_mode.rs`). Ctrl+S saves to Watch later, Ctrl+B toggles Favorites, Ctrl+U follows the creator, Ctrl+D downloads to the app's data folder, Ctrl+T saves an English transcript, and Ctrl+F focuses search.
 
-Stream Tube uses native standalone playback by default, even when an older launch saved a bridge address. To opt into companion features, pass the bridge address explicitly, for example `run streamtube http://MAC-IP:8797`, or reuse the saved address with `run streamtube --bridge`. Stream Tube saves an explicitly supplied address to its own data folder.
+## What runs on the device
 
-Use Enter or click a card to watch. Click the resolution in the watch toolbar to cycle the source quality limit through 240p, 360p, 480p, 720p, and 1080p. New settings start at 720p. Where space permits, the toolbar shows the active source height and frame rate next to the limit. By default the player fits decoded frames within 960×540. Turn on **High-resolution output** in Settings before starting playback to fit up to 1920×1080 on a large window. The footer shows the video buffer size separately from source quality. The window and screen mode still limit the number of visible pixels. **Stream** plays a recorded video in 30-second H.264/AAC segments, prefetches the next segment, and supports seeking across the video. Changing quality during a stream reloads the current position. A cold segment can pause playback while the Mac prepares it. Stream mode uses the original timeline and leaves SponsorBlock cuts to full-file mode. While playing, Space pauses, Left and Right seek, Up and Down change volume, M mutes, C toggles English captions, brackets change speed, and F fills the app window. Ctrl+S saves to Watch later, Ctrl+B toggles Favorites, Ctrl+U follows the creator locally, Ctrl+D downloads to the app's SexOS data folder, and Ctrl+T saves an English transcript from the watch view. Ctrl+F focuses search.
+- **Search:** YouTube's compact search service, with further pages as you scroll (up to 400 results) and search suggestions.
+- **Thumbnails:** YouTube's image host (`i.ytimg.com/vi/ID/mqdefault.jpg`).
+- **Watch page:** video details, related videos, and Top or Newest comments from the watch-next service.
+- **Following creators:** public upload feeds (all followed creators, newest first).
+- **Extras:**
+  - Return YouTube Dislike votes.
+  - DeArrow titles.
+  - SponsorBlock skips during playback, on the original timeline, so captions keep working.
+  - English captions and transcripts from the player's caption track.
+- **Playback:** YouTube's player API (`IOS_PRODUCER` client) gives signed H.264 and AAC sources within the quality limit. Both tracks are read from Googlevideo with HTTPS range requests and play on one clock. A muxed H.264/AAC source is the fallback.
+  - Downloads run up to 6 MiB ahead.
+  - If the network can't keep up, playback pauses with "Buffering..." until a few seconds are buffered again, instead of the picture drifting behind the sound.
+- **Live broadcasts:** YouTube's HLS stream (MPEG-TS segments; needs FFmpeg archives with the `mpegts` demuxer, which `scripts/build_ffmpeg.sh` enables). Live chat (Top or all messages) is shown alongside.
+- **Downloads:** picture and sound saved as `ID.v.mp4` and `ID.m4a`, played back together.
 
-## Build and run the bridge
+The shared parsing for player answers, captions and HLS lives in `crates/sex-youtube`, which Kaleidoscope's YouTube view also uses.
 
-Build with a current SexOS SDK checkout that provides `x86_64-sex-app.json`, `sex-media`, and the higher-level SDK window and networking APIs. The x17 build used SDK commit `a195c7679` and the playback profile of the SDK's FFmpeg archives. Install Clang, LLVM, and the SDK Rust toolchain, then build the FFmpeg archives with the SDK's `scripts/build_ffmpeg.sh`. On a Mac, `scripts/build_ffmpeg.sh` needs Homebrew LLVM clang first on `PATH` (`/opt/homebrew/opt/llvm/bin`; Apple clang picks `ld64.lld`, which rejects `--unresolved-symbols`), GNU sed first on `PATH` (Homebrew `gnu-sed` gnubin; BSD `sed -i` breaks the script), and `MUSL_INCLUDE` set to the Homebrew musl-cross include directory. The network grant is pinned to the built ELF's SHA-256 in `servers/sexfiles/build.rs` (`SEXOS_STREAM_TUBE_SHA256`); a new build needs a new pin, or test it with `run +net streamtube`.
+Not yet done: Google sign-in and account sync, posting to live chat, picture-in-picture, customizable captions, import/export. An older Mac companion protocol (`--bridge`) is still understood by the app but is no longer shipped or needed.
+
+## Build
+
+Build the FFmpeg archives with `scripts/build_ffmpeg.sh`, then:
 
 ```sh
-SEXOS_FFMPEG=/path/to/sexos/target/ffmpeg apps/streamtube/build.sh /path/to/sexos
+SEXOS_FFMPEG=$PWD/target/ffmpeg apps/streamtube/build.sh $PWD
 ```
 
-The build output is `target/streamtube/x86_64-sex-app/release/streamtube`. The build includes the SexOS loader's executable scan. Use the SDK's `sexpkg` tool and a trusted publisher's signing key to package the executable:
+On a Mac, `scripts/build_ffmpeg.sh` also needs:
+
+- Homebrew LLVM clang first on `PATH` (`/opt/homebrew/opt/llvm/bin`). Apple clang picks `ld64.lld`, which rejects `--unresolved-symbols`.
+- GNU sed first on `PATH` (Homebrew `gnu-sed`, gnubin). BSD `sed -i` breaks the script.
+- `MUSL_INCLUDE` set to the Homebrew musl-cross include directory.
+
+The output is `target/streamtube/x86_64-sex-app/release/streamtube`, already passed through the loader's executable scan. To package it with a trusted publisher key:
 
 ```sh
 sexpkg build /path/to/signing-key apps/streamtube/package.manifest streamtube.sexpkg \
   bin/streamtube=target/streamtube/x86_64-sex-app/release/streamtube
 ```
 
-On the device, run `pkg graft /path/to/streamtube.sexpkg`. If the publisher is new to the device, register its verified public key once with `pkg trust PUBLIC_KEY`. If `/bin/streamtube` was copied manually, move that executable to a backup path before grafting. Keep `/data/streamtube` to retain the bridge address and library.
+On the device, `pkg graft /path/to/streamtube.sexpkg`.
 
-On the Mac, install Python 3, yt-dlp, FFmpeg, and a yt-dlp-supported JavaScript runtime such as Deno. Bind the bridge to the Mac's LAN IP and allow the x17's current IP:
+## Network grant
 
-```sh
-python3 apps/streamtube/bridge.py --bind MAC_IP --allow X17_IP --cache target/streamtube-cache
-```
+SexFiles grants Stream Tube the network only for one exact executable: the SHA-256 in `servers/sexfiles/build.rs`, or `SEXOS_STREAM_TUBE_SHA256` when SexFiles is built. A copied or USB-seeded replacement can't inherit the grant by name. An image that ships a new Stream Tube build sets that variable to the build's hash. Each decision is logged as `[files.streamtube.network]`.
 
-## Feature coverage
+## Tests
 
-The port includes discovery feeds, search and suggestions, public playlist links, video details and comments, related recommendations, public read-only live chat, local history, Watch later, Favorites, creator following, quality and audio-only settings, and inline video. SponsorBlock can prepare a copy with supported segment categories removed. DeArrow and Return YouTube Dislike are optional public lookups. Captions and transcripts currently use English. Cold videos may need to be prepared and cached on the Mac before playback. For on-demand media, the bridge selects compatible formats up to the requested resolution and skips known sources larger than 96 MiB. The prepared file must fit within 128 MiB. Use **Stream** to play a long video without caching the full file. Download and ordinary playback still use the full-file limit.
+`cargo +stable test --manifest-path apps/streamtube/tests/native/Cargo.toml` runs the parser fixtures (search, suggestions, feeds, votes, transcripts, captions, SponsorBlock, DeArrow, chat, HLS). The ignored tests fetch live answers from YouTube.
 
-Full upstream parity remains open. Google sign-in and account sync, posting to live chat, picture-in-picture, independent tabs, customizable captions, and import/export are among the missing features. The public discovery topics use YouTube search and local subscriptions use public channel feeds.
+### x17 results
 
-## Standalone (native) mode
-
-Stream Tube works on its own; the Mac bridge is optional and being retired. Without a bridge it searches through YouTube's compact search service with further pages as you scroll (up to 400 results), loads thumbnails from YouTube's image host, shows search suggestions, reads video details, related videos and Top or Newest comments from the watch-next service, follows creators through their public upload feeds (all followed creators, newest first), shows Return YouTube Dislike votes, and loads English captions and transcripts from the player's caption track. It also plays live broadcasts from YouTube's HLS stream (MPEG-TS segments, which needs SexOS FFmpeg archives built with the `mpegts` demuxer), polls live chat (Top or all messages), shows DeArrow titles, skips SponsorBlock segments during playback on the original timeline (so captions keep working), and downloads videos onto SexOS (picture and sound saved as `ID.v.mp4` and `ID.m4a`, played back together). The bridge is no longer needed for any feature.
-
-Use `run streamtube --native jNQXAC9IVRw` to try a watch URL or video ID while ignoring a saved bridge. Use `run streamtube --native animation` for native YouTube search. Fresh installations use this path by default. Explicitly configured bridges still provide the companion features.
-
-The native path fetches public search results and calls YouTube's player API on SexOS. It uses the public `IOS_PRODUCER` player client for signed H.264 and AAC MP4 sources within the selected quality limit, reads both tracks directly from Googlevideo with HTTPS range requests, and plays them on one clock. It falls back to a compatible muxed H.264/AAC source when one is available. This client is an observed working source, not a guaranteed long-term YouTube API. SABR-only responses, signature-cipher transforms, live video, and native downloads remain open.
-
-Run the parser fixtures with `cargo +stable test --manifest-path apps/streamtube/tests/native/Cargo.toml`. For device qualification, stop the Mac bridge and capture a fresh `run +net streamtube --native KnpBK6mWcvM` x17 launch. Run `python3 apps/streamtube/tests/native/check_x17_long.py SERIAL_LOG KnpBK6mWcvM`. The long gate requires successful 256 KiB audio and video ranges starting at byte 1 MiB and continuing picture and PCM beyond 60 seconds. A short preview or a URL refresh does not qualify.
-
-### x17 native playback result (2026-12-04)
-
-Signed Stream Tube 0.1.4 was installed on the x17 under signed SexOS v273. With the Mac bridge stopped and port 8797 refusing connections, `run +net streamtube --native KnpBK6mWcvM` selected H.264 video and a separate AAC track, opened a 960×540 picture, and advanced to frame 1800 at 30,030 ms with `pcm_played=1440786`. The user saw picture on the x17 and LG and heard audio from the laptop. Raw serial evidence and manifest are in private `sexosdotfiles` commit `3643cdc`. This qualifies standalone playback for that public video. HDMI audio, broader source compatibility, source quality above 1080p, and native 4K video remain open. The installed package is runnable directly but did not appear in Spotlight during this test.
+- Image 358 (2026-12-06): Kaleidoscope's on-device YouTube view showed picture and real related thumbnails.
+- Image 377: Stream Tube with no companion. The home feed loaded 43 results in 4.9 s, and Big Buck Bunny played at 60 fps (1800 frames in 30 s, worst lateness 42 ms). Close and reopen worked.
+- Image 380: opened from Spotlight with network (`[files.streamtube.network] granted=1`).

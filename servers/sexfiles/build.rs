@@ -4,8 +4,9 @@ fn main() {
     release_key();
     println!("cargo:rerun-if-env-changed=SEXOS_STREAM_TUBE_SHA256");
     let stream_tube = std::env::var("SEXOS_STREAM_TUBE_SHA256").unwrap_or_else(|_| {
-        // The exact Stream Tube 0.1.8 ELF deployed with x17 v320.
-        "e3fde54f35afc7f1a313915f05731b34a51a063df7526ca72822daba463b23bf".into()
+        // The x17-proven standalone Stream Tube ELF (image 377). An image build sets
+        // SEXOS_STREAM_TUBE_SHA256 to the ELF it ships; any other ELF gets no automatic grant.
+        "adf3f50a48cffa59db709489f32c1586b8024e385e47a3d6c674ea33e729fd81".into()
     });
     assert!(stream_tube.len() == 64 && stream_tube.bytes().all(|b| b.is_ascii_hexdigit()),
         "SEXOS_STREAM_TUBE_SHA256 must be 64 hexadecimal digits");

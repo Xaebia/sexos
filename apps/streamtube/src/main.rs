@@ -6,6 +6,7 @@ extern crate alloc;
 
 mod captions;
 mod fullscreen_ui;
+mod window_mode;
 mod launch;
 mod native;
 mod player;
@@ -825,7 +826,7 @@ impl App {
                     duration_ms: 0,
                     paused: false,
                     muted: false,
-                    fullscreen: window.fullscreen(),
+                    fullscreen: window_mode::active(window),
                     seekable: !video.live,
                 });
                 self.active_video = Some(video.copy_metadata());
@@ -842,8 +843,8 @@ impl App {
     }
 
     fn stop_engine_inner(&mut self, window: &mut Window, exit_fullscreen: bool) {
-        if exit_fullscreen && window.fullscreen() {
-            let _ = window.request_fullscreen(false);
+        if exit_fullscreen && window_mode::active(window) {
+            let _ = window_mode::request(window, false);
         }
         if let Some(mut engine) = self.engine.take() {
             engine.cancel(window);
@@ -1257,13 +1258,16 @@ impl App {
 
     fn fullscreen(&mut self, window: &Window) {
         if self.engine.is_some() {
-            let enabled = !window.fullscreen();
-            let delivered = window.request_fullscreen(enabled);
+            let enabled = !window_mode::active(window);
+            let delivered = window_mode::request(window, enabled);
             sex_pdx::serial_record!(
                 "[streamtube.fullscreen.request] enabled={} delivered={}",
                 enabled as u8,
                 delivered as u8
             );
+            // Filling the window takes effect at once; Shell full screen reports back
+            // through a resize, which sets the same state.
+            self.fullscreen_state(window_mode::active(window));
         }
     }
 
@@ -1290,7 +1294,7 @@ impl App {
     }
 
     fn reveal_fullscreen_controls(&mut self, window: &Window) -> bool {
-        if !window.fullscreen() || self.engine.is_none() {
+        if !window_mode::active(window) || self.engine.is_none() {
             return false;
         }
         let was_hidden = !self.fullscreen_controls_visible();
@@ -2117,7 +2121,18 @@ impl App {
         state.paused = engine.paused() || self.playback_ended;
         let mut dirty = false;
         match update {
+            // Rebuffering mid-video: say so until pictures come again.
+            player::Update::Buffering if self.first_frame_seen => {
+                if self.status != REBUFFERING {
+                    self.status = REBUFFERING.into();
+                    dirty = true;
+                }
+            }
             player::Update::Frame => {
+                if self.status == REBUFFERING {
+                    self.status.clear();
+                    dirty = true;
+                }
                 if let Some((_, width, height)) = engine.picture() {
                     if !self.first_frame_seen {
                         self.first_frame_seen = true;
@@ -2695,6 +2710,9 @@ fn media_path(id: &str, audio: bool) -> String {
 
 /// A network failure's text for the status line, also written to the serial log
 /// so a failure seen on the device can be traced.
+/// The status line while playback waits for the download to catch up.
+const REBUFFERING: &str = "Buffering...";
+
 fn net_failed(stage: &str, error: net::Error) -> String {
     let text = String::from_utf8_lossy(net::message(error)).into_owned();
     sex_pdx::serial_record!("[streamtube.net.failed] stage={} error={:?} text={}", stage, error, text);
@@ -2866,7 +2884,7 @@ extern "C" fn run() -> ! {
                 if revealed { true } else { app.pointer(&mut window, &mut ui, pointer) }
             }
             Some(Event::Resize { .. }) => {
-                app.fullscreen_state(window.fullscreen());
+                app.fullscreen_state(window_mode::active(&window));
                 true
             }
             Some(_) => false,
