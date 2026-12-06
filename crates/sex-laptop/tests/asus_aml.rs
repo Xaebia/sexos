@@ -88,7 +88,7 @@ fn asus_wmnb_end_to_end() {
     assert_eq!(wmi::known(&wmi::guids::ASUS_MGMT), Some("asus_mgmt"));
 
     let mut fw = Wmnb(&aml);
-    let inv = asus::probe(&mut fw).expect("WMNB answers");
+    let inv = asus::probe(&mut fw, Some("ATK")).expect("WMNB answers");
     assert_eq!(as_int(eval(&aml, "\\_SB.ATKD.INIT", vec![])), 1);
     assert_eq!(inv.read_method, asus::DSTS);
     assert_eq!(inv.spec, Some(0x0008_0000));
@@ -99,7 +99,8 @@ fn asus_wmnb_end_to_end() {
 
     assert!(asus::set_mode(&mut fw, &inv, asus::Mode::for_profile(Profile::Saver)));
     assert_eq!(as_int(eval(&aml, "\\_SB.ATKD.THRM", vec![])), 2);
-    assert!(!asus::set(&mut fw, asus::dev::THERMAL_POLICY, 7));
+    assert_eq!(asus::set(&mut fw, asus::dev::THERMAL_POLICY, 7), Some(0));
+    assert_eq!(as_int(eval(&aml, "\\_SB.ATKD.THRM", vec![])), 2);
 
     assert!(asus::set_charge_limit(&mut fw, &inv, asus::charge_stop(2).unwrap()));
     assert_eq!(as_int(eval(&aml, "\\_SB.ATKD.RSOC", vec![])), 80);

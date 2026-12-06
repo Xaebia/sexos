@@ -246,7 +246,7 @@ impl Charging {
 /// ASUS laptop controls (`WMNB`): thermal modes, charge limit, keyboard light, fan speeds
 /// and hotkeys. The protocol is in `sex_laptop::asus`.
 pub struct Asus { dev: AmlName, method: [u8; 4], event: Option<(AmlName, u8)>, pub inventory: asus::Inventory,
-    pub mode: asus::Mode, kbd: u8, kbd_on: u8, kbd_before_sleep: Option<u8>, reads: u32 }
+    pub mode: asus::Mode, kbd: u8, kbd_before_sleep: Option<u8>, reads: u32 }
 
 struct Wmnb<'a> { aml: &'a Aml, dev: &'a AmlName, method: [u8; 4] }
 
@@ -274,21 +274,28 @@ impl Asus {
             bounded(|| crate::eval_result(aml, dev, name, alloc::vec![WrappedObject::new(Object::Integer(1))])).is_ok()
         });
         let mut fw = Wmnb { aml, dev: &dev.path, method };
-        let Some(inventory) = asus::probe(&mut fw) else {
+        // `_UID` "ASUSWMI" devices read with DCTS, the rest (ATK) with DSTS.
+        let uid = match eval(aml, &dev.path, "_UID", Vec::new()).as_deref() {
+            Some(Object::String(u)) => Some(u.clone()),
+            _ => None,
+        };
+        let Some(inventory) = asus::probe(&mut fw, uid.as_deref()) else {
             serial_println!("[sexacpi.asus] path={} method={} answered=0", dev.path, core::str::from_utf8(&method).unwrap_or("?"));
             return None;
         };
         let kbd = asus::kbd_level(&mut fw, &inventory).unwrap_or(0);
-        let mode = inventory.policy
-            .and_then(|p| asus::read(&mut fw, &inventory, p.device()).and_then(|v| p.mode(v & 0xFF)))
-            .unwrap_or(asus::Mode::Balanced);
-        serial_println!("[sexacpi.asus] path={} method={} read={} spec={:#x} policy={} mode={} charge_limit={} kbd_light={} kbd={} fans={}{}{} hotkeys={} events_enabled={}",
-            dev.path, core::str::from_utf8(&method).unwrap_or("?"), if inventory.read_method == asus::DSTS { "DSTS" } else { "DCTS" },
-            inventory.spec.unwrap_or(0), match inventory.policy { Some(asus::Policy::Tuf) => "tuf", Some(asus::Policy::Vivo) => "vivo", None => "none" },
-            mode.name(), inventory.charge_limit as u8, inventory.kbd_light as u8, kbd,
+        // The thermal mode cannot be trusted as read; start balanced, or firmware often
+        // stays in quiet mode and the machine runs slow.
+        let mode = asus::Mode::Balanced;
+        let balanced = asus::set_mode(&mut fw, &inventory, mode);
+        let spec = inventory.spec.unwrap_or(0);
+        serial_println!("[sexacpi.asus] path={} uid={} method={} read={} spec={}.{} sfun={:#x} policy={} mode={} set={} charge_limit={} kbd_light={} kbd={} fans={}{}{} hotkeys={} events_enabled={}",
+            dev.path, uid.as_deref().unwrap_or("?"), core::str::from_utf8(&method).unwrap_or("?"), if inventory.read_method == asus::DSTS { "DSTS" } else { "DCTS" },
+            spec >> 16, spec & 0xFF, inventory.sfun.unwrap_or(0), match inventory.policy { Some(asus::Policy::Tuf) => "tuf", Some(asus::Policy::Vivo) => "vivo", None => "none" },
+            mode.name(), balanced as u8, inventory.charge_limit as u8, inventory.kbd_light as u8, kbd,
             inventory.fans[0] as u8, inventory.fans[1] as u8, inventory.fans[2] as u8, event.is_some() as u8,
             events_enabled.map_or(-1, |e| e as i8));
-        let mut a = Self { dev: dev.path.clone(), method, event, inventory, mode, kbd, kbd_on: kbd.max(1), kbd_before_sleep: None, reads: 0 };
+        let mut a = Self { dev: dev.path.clone(), method, event, inventory, mode, kbd, kbd_before_sleep: None, reads: 0 };
         a.refresh(aml);
         Some(a)
     }
@@ -335,7 +342,7 @@ impl Asus {
     fn set_kbd(&mut self, aml: &Aml, level: u8, why: &str) {
         let inv = self.inventory;
         let ok = asus::set_kbd_level(&mut self.fw(aml), &inv, level);
-        if ok { self.kbd = level; if level > 0 { self.kbd_on = level; } }
+        if ok { self.kbd = level; }
         serial_println!("[sexacpi.asus.kbd] level={} by={} ok={}", level, why, ok as u8);
     }
 
@@ -361,7 +368,7 @@ impl Asus {
         if let Some(k) = key {
             let raw = code.unwrap_or(0) & 0xFFFF;
             serial_println!("[sexacpi.hotkey] vendor=asus key={} code={:#06x}", k.name(), raw);
-            if let Some(l) = asus::kbd_after(k, self.kbd, self.kbd_on) { self.set_kbd(aml, l, "key"); return Some(None); }
+            if let Some(l) = asus::kbd_after(k, self.kbd) { self.set_kbd(aml, l, "key"); return Some(None); }
             if k == asus::Key::FanMode { let m = self.mode.next(); self.set_mode(aml, m, "key"); return Some(None); }
         }
         Some(key)

@@ -144,7 +144,8 @@ pub fn notifications(aml: &Aml, d: &Devices, light: &Backlight, hotkeys: Option<
                     Some(sex_laptop::asus::Key::BrightnessUp) => out.push(Event::Brightness(true)),
                     Some(sex_laptop::asus::Key::BrightnessDown) => out.push(Event::Brightness(false)),
                     Some(sex_laptop::asus::Key::MicMute) => out.push(Event::MicMute),
-                    _ => out.push(Event::Refresh),
+                    Some(sex_laptop::asus::Key::PowerSource) => out.push(Event::Refresh),
+                    _ => {}
                 }
                 continue;
             }
