@@ -16,16 +16,26 @@ const SPINDLE_GIVE_UP_TICKS: u64 = 20_000;
 static mut WAIT_SINCE: u64 = 0;
 static mut WAIT_TOLD: u8 = 0;
 
+/// On a quiet desktop the kernel never starts the old boot Linen and Quil
+/// (`[bootgraph.boot.dormant]`). Their Shell frames are empty stand-ins with no program
+/// behind them: nothing may bring one back on screen, and closing one only removes it.
+pub(crate) fn dormant(sid: u64) -> bool {
+    sex_pdx::display_boot::quiet_desktop() && (sid == SURFACE_ID_LINEN || sid == SURFACE_ID_QUIL)
+}
+
 pub(super) unsafe fn initialize() {
     sex_pdx::serial_record!("[shell.boot.quiet] desktop={} restarts={}",
         sex_pdx::display_boot::quiet_desktop() as u8, sex_pdx::crash_log::restarts());
-    if !quiet() { return; }
+    // A Shell started again after a crash hides the stand-ins too: their programs are
+    // as dormant as at boot.
     for sid in [SURFACE_ID_LINEN, SURFACE_ID_QUIL] {
+        if !dormant(sid) { continue; }
         if let Some(frame) = frame_for_surface(sid) {
             set_frame_minimized(frame, true);
             set_lifecycle_state(sid, LifecycleState::Minimized);
         }
     }
+    if !quiet() { return; }
     FOCUSED_SURFACE_ID = 0;
     SPINDLE_PENDING = true;
 }
