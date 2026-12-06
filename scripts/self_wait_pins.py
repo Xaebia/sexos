@@ -21,6 +21,10 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', '8f846ae8af830a680f6134d961be167240561a1343a1bddc3eda6d136ac49cb9', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics: sexacpi skips driver-held GPUs at boot, QEMU gate loop waits for the lease hand-over (64-tick wait unchanged), 2026-12-06
+
+    ('observer', 'kernel/src/service_restart.rs', 'cb4ebb5c3e5b78731be650d85d8b04d5a87025459126eaa85457c589a7ddcd65'),  # a dead holder's hand-over leases park (lease_handover::holder_died; no observer change), 2026-12-06
+
     ('acpi', 'bcc77f2bfae18a86fe82939b226457a18ac78d42056b1ff8e83108034e8336d0', 'd2aa4655ffa8ed42085f5b42b927b7dd2e7b4d1d711bc88fb63659efa57f06e4'),  # power.rs: firmware-window PCI gate also keeps bridge prefetchable upper halves and ROM, top-level port rule (security round 2, #1158; wait loop unchanged), 2026-12-05
 
     ('observer', 'kernel/src/service_restart.rs', '3a7c8a9fa789152e416daf980fca04622f6398fde4041860d0471c0174d9f77b'),  # a restarting lender's loans end before its frames are reused (no observer change; security round 2, #1158, reviewed there), 2026-12-05
