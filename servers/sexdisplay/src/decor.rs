@@ -262,6 +262,36 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
         a
     };
     let row_ptr = unsafe { fb.add(y * w) };
+    // Fading focused window on top: inside its fully covered span, over a
+    // settled window's fully covered span, the general path below reduces to
+    // blend(cur, under, fade) with no shadow (only the focused window casts on
+    // a window, and it covers these pixels). Same numbers, without the
+    // per-pixel coverage and shadow walk.
+    let mut held = [(0u8, 0i32); MAX_SURFACES];
+    let mut n_held = 0;
+    let mut fast = (0i32, 0i32);
+    if let Some(f) = wins.first().filter(|f| f.focused && f.fade < 255 && yi >= f.y && yi < f.y + f.h as i32) {
+        let inset = shape::row_inset(yi - f.y, f.w, f.h, f.r) as i32;
+        fast = (f.x + inset, f.x + f.w as i32 - inset);
+        // Windows below that cast on others: none may sit above the one read.
+        let caster = wins.iter().skip(1).position(|v| v.focused).map_or(wins.len(), |i| i + 1);
+        for (i, v) in wins.iter().enumerate().take(caster.min(MAX_SURFACES)).skip(1) {
+            if yi >= v.y && yi < v.y + v.h as i32 { held[n_held] = (i as u8, shape::row_inset(yi - v.y, v.w, v.h, v.r) as i32); n_held += 1; }
+        }
+        if caster < wins.len() && wins[caster].focused && n_held < MAX_SURFACES {
+            // Stop marker: a focused window below; pixels under it take the general path.
+            held[n_held] = (caster as u8, 0); n_held += 1;
+        }
+    }
+    let under_settled = |xi: i32| -> Option<usize> {
+        for &(i, inset) in &held[..n_held] {
+            let v = &wins[i as usize];
+            if xi < v.x || xi >= v.x + v.w as i32 { continue; }
+            if v.focused || v.fade < 255 { return None; }
+            return (xi >= v.x + inset && xi < v.x + v.w as i32 - inset).then_some(i as usize);
+        }
+        None
+    };
     for word in x0 / 64..=(x1 - 1) / 64 {
         let mut bits = mark[word];
         while bits != 0 {
@@ -271,6 +301,13 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
             let xi = x as i32;
             if overlay.is_some_and(|o| o.holds(xi, yi)) { continue; }
             let cur = unsafe { core::ptr::read_volatile(row_ptr.add(x)) };
+            if xi >= fast.0 && xi < fast.1 {
+                if let Some(b) = under_settled(xi) {
+                    let out = shape::blend(cur, crate::selected_pixel(x, y, w, h, wins[b].id, scene), wins[0].fade);
+                    if out != cur { unsafe { core::ptr::write_volatile(row_ptr.add(x), out); } }
+                    continue;
+                }
+            }
             let top = wins.iter().position(|v| v.holds(xi, yi));
             let out = match top {
                 None => shape::darken(cur, shade_under(xi, None)),
