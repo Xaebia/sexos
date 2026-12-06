@@ -315,10 +315,9 @@ impl Remote {
                     } else if now.saturating_sub(request.progress_at) >= NET_STALL_MS {
                         let at = request.at;
                         sex_pdx::serial_record!(
-                            "[streamtube.media.stalled] track={} offset={} phase={} received={}",
+                            "[streamtube.media.stalled] track={} offset={} received={}",
                             self.kind,
                             at,
-                            request.exchange.phase(),
                             received
                         );
                         self.cancel(window);
