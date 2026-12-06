@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'kernel/src/init.rs', 'fn-v1:ea50813f6b29c1a070ab256a2cc966cdec52f272cdf3a7901070070ac7a4e44b'),  # three plain route grants to the network service became rows of sex_pdx::boot_routes::SEALED; no wait, park or timer line changed, 2026-12-06
+
     ('acpi', '8f846ae8af830a680f6134d961be167240561a1343a1bddc3eda6d136ac49cb9', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics: sexacpi skips driver-held GPUs at boot, QEMU gate loop waits for the lease hand-over (64-tick wait unchanged), 2026-12-06
 
     ('observer', 'kernel/src/service_restart.rs', 'cb4ebb5c3e5b78731be650d85d8b04d5a87025459126eaa85457c589a7ddcd65'),  # a dead holder's hand-over leases park (lease_handover::holder_died; no observer change), 2026-12-06
