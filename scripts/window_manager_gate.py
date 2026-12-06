@@ -12,7 +12,7 @@ ACTION=r'\[shell.wm.action\] action={} done=(\d) scene=(\d)->(\d) focus=(\d+)->(
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--source-disk',required=True,type=Path);p.add_argument('--out',required=True,type=Path);p.add_argument('--resolution',default='1280x800');a=p.parse_args()
  a.out.mkdir(parents=True,exist_ok=True);disk=a.out/'nvme.img';shutil.copyfile(a.source_disk,disk)
- g=boot(a.iso,disk,a.out,'wm',a.resolution);t=g['text'];q=g['q']
+ g=boot(a.iso,disk,a.out,'wm',a.resolution,layout='dwindle');t=g['text'];q=g['q']
  def send(down,keys):q.cmd('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':k}}}for k in keys]});time.sleep(.08)
  def chord(keys,action):
   """Press keys in order, release in reverse; wait for the shell's record of the action."""

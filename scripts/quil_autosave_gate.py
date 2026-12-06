@@ -92,7 +92,7 @@ def _tell(text,start,tag):
  life=[l for l in text().splitlines() if re.search(r'\[(?:app|display\.app|shell\.app|shell\.program|files\.app|files\.program|net\.app|bell\.app|boot\.app)\.',l)][-200:]
  print(f'--- {tag}: program lifecycle lines over the whole run ---',*life,sep='\n',file=sys.stderr)
 
-def boot(iso,disk,out,tag,resolution,*,ready_pattern=r'\[shell.app.registered.reply\] target=15 .*committed=1',disk_pattern=r'\[linen.disk.publish.done\]'):
+def boot(iso,disk,out,tag,resolution,*,ready_pattern=r'\[shell.app.registered.reply\] target=15 .*committed=1',disk_pattern=r'\[linen.disk.publish.done\]',layout='master'):
  serial=out/f'{tag}-serial.log';sock=Path('/tmp')/f'sex-autosave-{os.getpid()}-{tag}.sock'
  cmd=['qemu-system-x86_64','-M','q35','-cpu',os.environ.get('SEXOS_GATE_CPU','max,+pku,+rdseed'),'-rtc',os.environ.get('SEXOS_GATE_RTC',RTC_NORMAL),'-smp',os.environ.get('SEXOS_GATE_CORES','1'),*(['-accel','kvm']if os.environ.get('SEXOS_GATE_ACCEL')=='kvm'else['-accel','tcg,thread=multi']if os.environ.get('SEXOS_GATE_CORES','1')!='1'else[]),'-m',os.environ.get('SEXOS_GATE_MEMORY','512M'),'-vga','none','-device','VGA,xres='+resolution.replace('x',',yres='),'-device','nec-usb-xhci,id=xhci','-device','usb-tablet,bus=xhci.0',*([]if os.environ.get('SEXOS_GATE_NO_CDROM')else['-cdrom',str(iso)]),*(['-drive','if=pflash,format=raw,readonly=on,file='+os.environ['SEXOS_GATE_FIRMWARE']]if os.environ.get('SEXOS_GATE_FIRMWARE')else[]),*disk_args(disk),'-serial',f'file:{serial}','-qmp',f'unix:{sock},server=on,wait=off','-display','none','-no-reboot','-no-shutdown',*os.environ.get('SEXOS_GATE_NIC','-nic none').split(),*os.environ.get('SEXOS_GATE_DEVICES','').split(),*os.environ.get('SEXOS_GATE_IOMMU','').split()]
  # QEMU writes the serial file from its start without cutting it: an older run's
@@ -140,7 +140,17 @@ def boot(iso,disk,out,tag,resolution,*,ready_pattern=r'\[shell.app.registered.re
  def key(name,pattern):s=size();q.key(name);return wait(pattern,s)
  def chord(mod,k,pattern):
   s=size();q.cmd('input-send-event',{'events':[{'type':'key','data':{'down':dn,'key':{'type':'qcode','data':x}}}for dn,ks in((True,(mod,k)),(False,(k,mod)))for x in ks]});return wait(pattern,s)
- return dict(q=q,proc=proc,text=text,since=since,size=size,wait=wait,key=key,chord=chord,stop=stop,focus=lambda sid:focus_surface(sid,text,key))
+ # Workspaces start in dwindle (automatic tiling). Program gates were written for
+ # master-stack's window sizes, so once the desktop is up (BOOT's first app retired)
+ # Super+T takes workspace 1 there; layout='dwindle' keeps the start layout.
+ arranged={'done':layout!='master'}
+ def desktop_wait(pattern,start=0,timeout=120,*,raw=False):
+  match=wait(pattern,start,timeout,raw=raw)
+  if not arranged['done'] and 'app.private.retired' in pattern and 'target=41' in pattern:
+   arranged['done']=True;time.sleep(1.5)
+   chord('meta_l','t',r'\[shell\.wm\.action\] action=ToggleDwindle done=1 [^\n]*layout=master')
+  return match
+ return dict(q=q,proc=proc,text=text,since=since,size=size,wait=desktop_wait,key=key,chord=chord,stop=stop,focus=lambda sid:focus_surface(sid,text,key))
 
 def settle(g,timeout):
  """Wait until Display applied Quil's latest admitted paint."""

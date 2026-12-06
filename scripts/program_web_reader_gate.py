@@ -45,8 +45,6 @@ def main():
  loaded=r'\[web.loaded\] bytes_ok=1 '
  try:
   g['wait'](r'\[app.private.retired\] target=41 ',0,120);time.sleep(2)
-  # Workspaces start in dwindle; the cream count below was set for master-stack (Super+T).
-  g['chord']('meta_l','t',r'\[shell\.wm\.action\] action=ToggleDwindle done=1 .*layout=master')
   g['focus'](153);time.sleep(.5);s=len(t());keys(f'fetch {base}/web /bin/kaleidoscope');q.key('ret')
   m=g['wait'](r'\[spindle.fetch.line\] (Saved \d+ bytes|fetch: [^\n]*)',s,240);assert m[1].startswith('Saved'),m[1]
   g['focus'](153);time.sleep(.5);s=len(t());keys(f'run +net kaleidoscope {page}');q.key('ret')

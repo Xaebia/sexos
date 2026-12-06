@@ -42,9 +42,6 @@ def main():
    # Whole spans: a region needs no more than its size in 2 MiB spans, plus one per region,
    # and BOOT's image and stack (claimed with the successor, logged apart) add their own.
    assert int(spans)<=int(pages)//512+8+int(boot_spans),f'row {target}: {spans} spans for {pages} pages'
-  # Workspaces start in dwindle, whose sixth tile is too small for the program's text;
-  # Super+T takes this one to master-stack, where every stacked window keeps full width.
-  g['chord']('meta_l','t',r'\[shell\.wm\.action\] action=ToggleDwindle done=1 .*layout=master')
   live=[]
   for _ in range(a.live):
    palette_select(g['key'],'FocusProgram',commands)

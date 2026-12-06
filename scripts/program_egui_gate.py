@@ -57,9 +57,7 @@ def main():
   s=len(t());g['focus'](surface);time.sleep(.3);q.key('f11')
   g['wait'](rf'\[app.private.retired\] target={target} task={task} ',s,120)
  try:
-  g['wait'](r'\[app.private.retired\] target=41 ',0,120);time.sleep(2)
-  # Workspaces start in dwindle; the probe's offsets below were set for master-stack (Super+T).
-  g['chord']('meta_l','t',r'\[shell\.wm\.action\] action=ToggleDwindle done=1 .*layout=master')
+  g['wait'](r'\[app.private.retired\] target=41 ',0,120)
   target,task,surface,tile,frame=start('probe')
   ox,oy=tile[0]+8,tile[1]+36
   s=len(t());click(ox+60,oy+24);g['wait'](r'\[tassel.clicked\] count=1\n',s,60)

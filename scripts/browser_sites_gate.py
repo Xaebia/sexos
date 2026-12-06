@@ -99,9 +99,6 @@ def main():
   s=len(t());q.key('slash');time.sleep(.3);keys(url);q.key('ret');return s
  try:
   g['wait'](r'\[app.private.retired\] target=41 ',0,120);time.sleep(2)
-  # Workspaces start in dwindle; the find counts below were set at master-stack's width
-  # (Super+T). In a narrower window "inter-process" wraps at its hyphen and Find misses it.
-  g['chord']('meta_l','t',r'\[shell\.wm\.action\] action=ToggleDwindle done=1 .*layout=master')
   g['focus'](153);time.sleep(.5);s=len(t());keys(f'fetch {BASE}/web /bin/kaleidoscope');q.key('ret')
   m=g['wait'](r'\[spindle.fetch.line\] (Saved \d+ bytes|fetch: [^\n]*)',s,240);assert m[1].startswith('Saved'),m[1]
   for i,(name,local,live,text,least) in enumerate([row for row in SUITE if not a.site or row[0] in a.site]):
