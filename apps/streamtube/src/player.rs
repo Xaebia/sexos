@@ -56,6 +56,8 @@ struct Cache {
     hint: u64,
     wanted: Option<u64>,
     live: bool,
+    /// The decoder waits for a sample that is only partly here.
+    short: bool,
 }
 
 impl Cache {
@@ -67,6 +69,7 @@ impl Cache {
             hint: 0,
             wanted: Some(0),
             live,
+            short: false,
         }
     }
 
@@ -159,6 +162,12 @@ impl Source for BufferedSource {
             cache.want(at);
         }
         edge - at
+    }
+
+    fn have(&self, at: u64, len: u64) -> bool {
+        let here = self.available(at) >= len;
+        self.0.borrow_mut().short = !here;
+        here
     }
 
     fn ahead(&self) -> u64 {
@@ -538,7 +547,7 @@ impl Track {
     /// The decoder is waiting on bytes that have not arrived (not for live streams,
     /// whose edge is the broadcast itself).
     fn starved(&self) -> bool {
-        !self.cache.borrow().live && self.ahead() == 0
+        !self.cache.borrow().live && (self.cache.borrow().short || self.ahead() == 0)
     }
 
     fn pump(&mut self, window: &mut Window) -> Result<(), String> {
