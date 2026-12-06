@@ -20,7 +20,7 @@ Use Enter or click a card to watch. Click the resolution in the watch toolbar to
 
 ## Build and run the bridge
 
-Build with a current SexOS SDK checkout that provides `x86_64-sex-app.json`, `sex-media`, and the higher-level SDK window and networking APIs. The x17 build used SDK commit `a195c7679` and the playback profile of the SDK's FFmpeg archives. Install Clang, LLVM, and the SDK Rust toolchain, then build the FFmpeg archives with the SDK's `scripts/build_ffmpeg.sh`.
+Build with a current SexOS SDK checkout that provides `x86_64-sex-app.json`, `sex-media`, and the higher-level SDK window and networking APIs. The x17 build used SDK commit `a195c7679` and the playback profile of the SDK's FFmpeg archives. Install Clang, LLVM, and the SDK Rust toolchain, then build the FFmpeg archives with the SDK's `scripts/build_ffmpeg.sh`. On a Mac, `scripts/build_ffmpeg.sh` needs Homebrew LLVM clang first on `PATH` (`/opt/homebrew/opt/llvm/bin`; Apple clang picks `ld64.lld`, which rejects `--unresolved-symbols`), GNU sed first on `PATH` (Homebrew `gnu-sed` gnubin; BSD `sed -i` breaks the script), and `MUSL_INCLUDE` set to the Homebrew musl-cross include directory. The network grant is pinned to the built ELF's SHA-256 in `servers/sexfiles/build.rs` (`SEXOS_STREAM_TUBE_SHA256`); a new build needs a new pin, or test it with `run +net streamtube`.
 
 ```sh
 SEXOS_FFMPEG=/path/to/sexos/target/ffmpeg apps/streamtube/build.sh /path/to/sexos
