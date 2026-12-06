@@ -224,6 +224,7 @@ members = [
     "apps/fd",
     "apps/bat",
     "apps/jaq",
+    "apps/yazi",
     "apps/btm",
     "apps/git",
     "apps/hyperfine",
@@ -546,6 +547,22 @@ socket2 = { path = "vendor/socket2-0.6.5" }
 tokio = { path = "vendor/tokio-1.54.1" }
 # git (L20): tempfile on std's Hermit target with plain std::fs (vendor/tempfile-3.27.0/SEXOS_CHANGES.md).
 tempfile = { path = "vendor/tempfile-3.27.0" }
+# yazi-config-26.5.6: Hermit like Unix (yazi)
+yazi-config = { path = "vendor/yazi-config-26.5.6" }
+# yazi-fs-26.5.6: Hermit like Unix (yazi)
+yazi-fs = { path = "vendor/yazi-fs-26.5.6" }
+# yazi-tty 26.5.9: the console through sex-std (yazi)
+yazi-tty = { path = "vendor/yazi-tty-26.5.9" }
+# yazi-shared-26.5.6: Hermit like Unix (yazi)
+yazi-shared = { path = "vendor/yazi-shared-26.5.6" }
+# typed-path 0.12.4: Hermit paths are Unix paths (yazi)
+typed-path = { path = "vendor/typed-path-0.12.4" }
+# lua-src 550.0.0: builds Lua 5.5 for x86_64-sex-std (yazi through mlua)
+lua-src = { path = "vendor/lua-src-550.0.0" }
+# yazi 26.5.6: SFTP without russh (its rc crypto pins clash with sex-ssh's ml-kem)
+yazi-vfs = { path = "vendor/yazi-vfs-26.5.6" }
+# yazi 26.5.6: SFTP without russh (its rc crypto pins clash with sex-ssh's ml-kem)
+yazi-sftp = { path = "vendor/yazi-sftp-26.5.6" }
 # sysinfo 0.39.6 with a SexOS backend (syscall 87: CPU, memory, program runs)
 sysinfo = { path = "vendor/sysinfo-0.39.6" }
 # crossterm 0.29 with a SexOS console backend (TUI programs)

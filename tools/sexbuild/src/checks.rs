@@ -1431,6 +1431,22 @@ fn build_reviewed_workspace_patches() -> (TomlValue, TomlValue) {
         ("tokio", "vendor/tokio-1.54.1"),
         // Rust command-line ports (lane L20): no TLS.
         ("tempfile", "vendor/tempfile-3.27.0"),
+        ("yazi-config", "vendor/yazi-config-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-fs", "vendor/yazi-fs-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-tty", "vendor/yazi-tty-26.5.9"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-shared", "vendor/yazi-shared-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("typed-path", "vendor/typed-path-0.12.4"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("lua-src", "vendor/lua-src-550.0.0"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-vfs", "vendor/yazi-vfs-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-sftp", "vendor/yazi-sftp-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
         ("sysinfo", "vendor/sysinfo-0.39.6"),
         // Rust command-line ports (lane L20): no TLS.
         ("crossterm", "vendor/crossterm-0.29.0"),
