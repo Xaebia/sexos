@@ -2655,6 +2655,19 @@ pub mod net {
             if core::mem::take(asked) { RESOLVING.store(false, Ordering::Release); }
         }
 
+        /// The readiness of many flows in one call (`w::READY_*` bits into `out`, one per
+        /// flow in `flows`, at most `w::READY_MAX`). `Err(Invalid)` from a network service
+        /// that predates the call: ask each socket instead.
+        pub fn ready(flows: &[u8], out: &mut [u8]) -> Result<(), Error> {
+            let n = flows.len().min(out.len()).min(w::READY_MAX);
+            exchange(Flow(0), w::READY, n as u64, |d| d[..n].copy_from_slice(&flows[..n]), |r, d| {
+                if r.0 == w::INVALID { return Err(Error::Failed); }
+                ok(r)?;
+                out[..n].copy_from_slice(&d[..n]);
+                Ok(())
+            })?
+        }
+
         /// A TCP connection, or a listener, or a UDP socket, by its flow.
         #[derive(Debug)]
         pub struct Socket { flow: Flow }
@@ -2662,6 +2675,8 @@ pub mod net {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum State { Opening, Open, PeerClosed, Closed }
         impl Socket {
+            /// The flow's number, for [`ready`].
+            pub fn flow(&self) -> u8 { self.flow.0 }
             /// Starts connecting; `state` says when it is open.
             pub fn connect(address: &IpAddr, port: u16) -> Result<Socket, Error> {
                 let flow = take_flow()?;

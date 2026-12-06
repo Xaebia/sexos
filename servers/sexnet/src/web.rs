@@ -427,6 +427,36 @@ impl Service {
         let mine = self.slots.iter().position(|s| s.owner == Some((who, number)));
         let socket = self.sockets.iter().position(|s| *s == Some((who, number)));
         match kind {
+            // Many flows at once, for `poll` and async runtimes: one call, not one per flow.
+            w::READY => {
+                let n = (value as usize).min(w::READY_MAX);
+                let mut flows = [0u8; w::READY_MAX];
+                flows[..n].copy_from_slice(&region[..n]);
+                let mut any = 0u32;
+                for (at, &f) in flows[..n].iter().enumerate() {
+                    let bits = if let Some(j) = self.slots.iter().position(|s| s.owner == Some((who, f))) {
+                        let slot = &self.slots[j];
+                        if slot.tls.is_some() { w::READY_UNKNOWN }
+                        else if slot.listening != 0 { if engine.open_connected(j) { w::READY_READABLE } else { 0 } }
+                        else {
+                            let (readable, writable) = engine.open_flow_ready(j);
+                            let room = if writable { w::READY_WRITABLE } else { 0 };
+                            match engine.open_state(j) {
+                                OpenState::Opening => w::READY_OPENING,
+                                OpenState::Open => room | if readable { w::READY_READABLE } else { 0 },
+                                OpenState::PeerClosed => room | w::READY_READABLE | w::READY_HUP,
+                                OpenState::Closed => w::READY_READABLE | w::READY_HUP,
+                            }
+                        }
+                    } else if let Some(k) = self.sockets.iter().position(|s| *s == Some((who, f))) {
+                        let (readable, writable) = engine.open_udp_ready(k);
+                        (if readable { w::READY_READABLE } else { 0 }) | if writable { w::READY_WRITABLE } else { 0 }
+                    } else { w::READY_READABLE | w::READY_HUP };
+                    if bits & (w::READY_READABLE | w::READY_WRITABLE | w::READY_HUP) != 0 { any += 1; }
+                    region[at] = bits;
+                }
+                return w::reply(seq, w::OK, any);
+            }
             w::UDP_BIND => {
                 let Some(k) = socket.or_else(|| self.sockets.iter().position(|s| s.is_none())).or_else(|| self.grow_sockets(engine)) else { return w::reply(seq, w::BUSY, 0) };
                 if value > u16::MAX as u64 { return w::reply(seq, w::INVALID, 0); }
@@ -776,17 +806,16 @@ impl Service {
                 w::reply(seq, w::OK, len as u32)
             }
             w::SEND => {
-                let len = (value as usize).min(w::REGION_BYTES);
-                let mut own = [0u8; 1024];
-                let take = len.min(own.len());
-                own[..take].copy_from_slice(&region[..take]);
+                // The whole request straight from the shared region (it was copied 1 KiB at
+                // a time, so a 64 KiB write took 64 round trips).
+                let take = (value as usize).min(w::REGION_BYTES);
                 if let Some(tls) = self.slots[i].tls.as_mut() {
                     // A session whose task has ended takes nothing more (a kept connection
                     // the site closed): fail, so the caller starts over on a new one.
                     if !matches!(tls.stage(), Stage::Handshake | Stage::Ready) { return w::reply(seq, w::FAILED, 0); }
-                    return w::reply(seq, w::OK, tls.send(&own[..take]) as u32);
+                    return w::reply(seq, w::OK, tls.send(&region[..take]) as u32);
                 }
-                match engine.open_send(i, &own[..take]) { Ok(n) => w::reply(seq, w::OK, n as u32), Err(_) => w::reply(seq, w::FAILED, 0) }
+                match engine.open_send(i, &region[..take]) { Ok(n) => w::reply(seq, w::OK, n as u32), Err(_) => w::reply(seq, w::FAILED, 0) }
             }
             w::RECEIVE => {
                 let len = (value as usize).min(w::REGION_BYTES);

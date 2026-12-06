@@ -509,32 +509,65 @@ pub(crate) fn set_nonblocking(sock: &Sock, on: bool) { sock.state().nonblocking 
 pub(crate) fn nonblocking(sock: &Sock) -> bool { sock.state().nonblocking }
 
 /// What `poll` would report now for `events`.
-pub(crate) fn ready(sock: &Sock, events: i16) -> i16 {
+pub(crate) fn ready(sock: &Sock, events: i16) -> i16 { ready_hinted(sock, events, None) }
+
+/// Whether the network service answers `READY` (one call for many flows); an older one
+/// does not, and then each socket is asked on its own as before.
+static BATCH_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// One look at many sockets' flows through the network service, in one call: for each
+/// socket its `READY_*` bits, or None where it has no flow yet (or the service could
+/// not say). Fewer than two flows are not worth the call.
+pub(crate) fn hints(socks: &[&Sock]) -> Vec<Option<u8>> {
+    use sex_pdx::web as w;
+    let mut out = vec![None; socks.len()];
+    if !BATCH_READY.load(core::sync::atomic::Ordering::Relaxed) { return out; }
+    let mut flows = Vec::new();
+    let mut at = Vec::new();
+    for (i, s) in socks.iter().enumerate() {
+        if flows.len() == w::READY_MAX { break; }
+        if let Some(f) = s.state().socket.as_ref().map(|x| x.flow()) { flows.push(f); at.push(i); }
+    }
+    if flows.len() < 2 { return out; }
+    let mut bits = vec![0u8; flows.len()];
+    match direct::ready(&flows, &mut bits) {
+        Ok(()) => for (k, i) in at.into_iter().enumerate() { out[i] = Some(bits[k]); },
+        Err(NetError::Failed) => BATCH_READY.store(false, core::sync::atomic::Ordering::Relaxed),
+        Err(_) => {}
+    }
+    out
+}
+
+/// `ready`, skipping the service calls a `hints` answer says would find nothing.
+pub(crate) fn ready_hinted(sock: &Sock, events: i16, hint: Option<u8>) -> i16 {
+    use sex_pdx::web as w;
+    // Whether the hint allows any of `bits` (no hint: ask, as before).
+    let may = |bits: u8| hint.map_or(true, |h| h & (bits | w::READY_UNKNOWN) != 0);
     let mut st = sock.state();
     let mut got = 0i16;
     match st.role {
-        Role::Connecting => match finish_connect(&mut st) {
+        Role::Connecting => if may(!w::READY_OPENING & 0x7F) { match finish_connect(&mut st) {
             None => {}
             Some(Ok(_)) => got |= abi::POLLOUT & events,
             Some(Err(_)) => got |= abi::POLLHUP | abi::POLLERR,
-        },
+        } },
         Role::Stream => {
-            if events & abi::POLLIN != 0 && st.inbox.is_empty() && !st.peer_closed { let _ = fill(&mut st); }
+            if events & abi::POLLIN != 0 && st.inbox.is_empty() && !st.peer_closed && may(w::READY_READABLE | w::READY_HUP) { let _ = fill(&mut st); }
             if !st.inbox.is_empty() || st.peer_closed || st.read_shut { got |= abi::POLLIN & events; }
             if st.peer_closed { got |= abi::POLLRDHUP & events; }
-            if !st.write_shut { got |= abi::POLLOUT & events; }
+            if !st.write_shut && may(w::READY_WRITABLE | w::READY_HUP) { got |= abi::POLLOUT & events; }
         }
         Role::Listening => {
             // A waiting connection is only found by taking it: keep it for `accept`.
-            if events & abi::POLLIN != 0 && st.pending.is_none() {
+            if events & abi::POLLIN != 0 && st.pending.is_none() && may(w::READY_READABLE) {
                 if let Some(Ok(Some(found))) = st.socket.as_ref().map(|s| s.accept()) { st.pending = Some(found); }
             }
             if st.pending.is_some() { got |= abi::POLLIN & events; }
         }
         Role::Udp => {
-            if events & abi::POLLIN != 0 { let _ = next_datagram(&mut st); }
+            if events & abi::POLLIN != 0 && st.datagram.is_none() && may(w::READY_READABLE) { let _ = next_datagram(&mut st); }
             if st.datagram.is_some() { got |= abi::POLLIN & events; }
-            got |= abi::POLLOUT & events;
+            if may(w::READY_WRITABLE) { got |= abi::POLLOUT & events; }
         }
         Role::Fresh => got |= abi::POLLOUT & events,
     }

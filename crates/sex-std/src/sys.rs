@@ -930,6 +930,10 @@ pub unsafe extern "C" fn sys_poll(fds: *mut abi::pollfd, n: abi::nfds_t, timeout
     let mut round = 0u32;
     loop {
         let mut count = 0;
+        // Every socket's flow in one call to the network service, not one or two each.
+        let socks: Vec<Arc<net::Sock>> = fds.iter().filter_map(|p| match table().get(p.fd as usize) { Some(Some(Open::Socket(s))) if p.fd >= 0 => Some(s.clone()), _ => None }).collect();
+        let hints = { let refs: Vec<&net::Sock> = socks.iter().map(|s| &**s).collect(); net::hints(&refs) };
+        let hint_of = |s: &Arc<net::Sock>| socks.iter().position(|x| Arc::ptr_eq(x, s)).and_then(|i| hints[i]);
         for p in fds.iter_mut() {
             p.revents = if p.fd < 0 { 0 } else {
                 enum Is { Sock(Arc<net::Sock>), Input, Output, Other }
@@ -940,7 +944,7 @@ pub unsafe extern "C" fn sys_poll(fds: *mut abi::pollfd, n: abi::nfds_t, timeout
                     _ => Is::Other,
                 }));
                 match entry {
-                    Some(Some(Is::Sock(s))) => net::ready(&s, p.events),
+                    Some(Some(Is::Sock(s))) => net::ready_hinted(&s, p.events, hint_of(&s)),
                     Some(Some(Is::Input)) => if p.events & abi::POLLIN != 0 && console::input_ready() { abi::POLLIN } else { 0 },
                     Some(Some(Is::Output)) => p.events & abi::POLLOUT,
                     Some(Some(Is::Other)) => p.events & (abi::POLLIN | abi::POLLOUT),
