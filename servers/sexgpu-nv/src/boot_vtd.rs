@@ -3,7 +3,10 @@
 
 use core::sync::atomic::Ordering;
 use sex_gpu_nv::{boot::Wait, Clock};
-use sex_pdx::{dma_lend::{self, VtdFaultCounts}, serial_record as log};
+use sex_pdx::{
+    dma_lend::{self, VtdFaultCounts},
+    serial_record as log,
+};
 
 use super::{rdtsc, Tsc, TSC_PER_US};
 
@@ -32,9 +35,12 @@ impl SampleClock {
     pub(super) fn new(enabled: bool) -> Self {
         let now = rdtsc();
         Self {
-            enabled, started: now, phase_started: now,
+            enabled,
+            started: now,
+            phase_started: now,
             cycles_per_us: TSC_PER_US.load(Ordering::Relaxed),
-            phase: Wait::Prelude, sampled_at: None,
+            phase: Wait::Prelude,
+            sampled_at: None,
             samples: [PhaseSamples::default(); Wait::COUNT],
         }
     }
@@ -44,10 +50,14 @@ impl SampleClock {
     }
 
     fn sample(&mut self, now: u64, edge: Option<&str>) {
-        if !self.remaining() { return; }
-        if edge.is_none() && self.sampled_at.is_some_and(|at| {
-            now.wrapping_sub(at) < u64::from(INTERVAL_US) * self.cycles_per_us
-        }) {
+        if !self.remaining() {
+            return;
+        }
+        if edge.is_none()
+            && self.sampled_at.is_some_and(|at| {
+                now.wrapping_sub(at) < u64::from(INTERVAL_US) * self.cycles_per_us
+            })
+        {
             return;
         }
 
@@ -95,7 +105,9 @@ impl Clock for SampleClock {
     }
 
     fn boot_wait(&mut self, phase: Wait) {
-        if !self.enabled { return; }
+        if !self.enabled {
+            return;
+        }
         let first = self.samples[phase as usize].last.is_none();
         let prior = &mut self.samples[self.phase as usize];
         if self.phase != phase && !prior.exit_sampled {

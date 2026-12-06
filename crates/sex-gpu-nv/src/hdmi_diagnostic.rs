@@ -45,6 +45,9 @@ pub struct HdmiMonitor {
     /// Identity of two matching, complete GET_EDID_V2 replies.
     pub edid_bytes: usize,
     pub edid_fingerprint: u64,
+    /// First base-block bytes used to correlate a raw DDC port read with this
+    /// exact RM display inventory. Includes vendor/product/serial identity.
+    pub edid_prefix: [u8; 16],
     pub dfp: DfpInfo,
     pub mode: Option<HdmiMode>,
 }
@@ -98,23 +101,33 @@ impl HdmiInventory {
         let (display_id, link, connector) =
             matched.ok_or(Error::Gsp("no RM display matches HDMI path"))?;
         let connected = s.display_connected(m, c, display_id)?;
-        observe(HdmiConnection { display_id, connector, link, connected });
+        observe(HdmiConnection {
+            display_id,
+            connector,
+            link,
+            connected,
+        });
         if !connected {
             return Ok(None);
         }
         // Nouveau R535 probes DFP capabilities after GET_CONNECT_STATE and
         // obtains EDID separately via its TMDS output.
         let dfp = s.dfp_info(m, c, display_id)?;
-        let snapshot = s.stable_tmds_edid(m, c, display_id)?
+        let snapshot = s
+            .stable_tmds_edid(m, c, display_id)?
             .ok_or(Error::Gsp("HDMI monitor disconnected during EDID read"))?;
         validate_hdmi_edid(&snapshot.edid)?;
         let mode = scanout::select_hdmi_mode(&snapshot.edid).ok();
+        let edid_prefix = snapshot.raw[..16]
+            .try_into()
+            .map_err(|_| Error::Gsp("short HDMI EDID identity"))?;
         Ok(Some(HdmiMonitor {
             display_id,
             connector,
             edid: snapshot.edid,
             edid_bytes: snapshot.bytes,
             edid_fingerprint: snapshot.fingerprint,
+            edid_prefix,
             dfp,
             mode,
         }))
@@ -293,14 +306,25 @@ impl PreparedHdmi {
     /// Keep this prepared owner and both BOOT-mapped DMA pages alive after
     /// success or timeout until a confirmed GPU teardown or reset.
     pub unsafe fn probe_isolated_core_notifier(
-        &mut self, owner: &DisplayVram, session: &mut Session<'_, '_>,
-        m: &mut impl Mmio, c: &mut impl Clock, info: &StaticInfo, split_arm: bool,
+        &mut self,
+        owner: &DisplayVram,
+        session: &mut Session<'_, '_>,
+        m: &mut impl Mmio,
+        c: &mut impl Clock,
+        info: &StaticInfo,
+        split_arm: bool,
     ) -> Result<(), Error> {
-        let sync = owner.sync_page()
+        let sync = owner
+            .sync_page()
             .filter(|sync| sync.extent() == self.sync_extent)
-            .ok_or(Error::Gsp("isolated notifier sync context does not match owner"))?;
+            .ok_or(Error::Gsp(
+                "isolated notifier sync context does not match owner",
+            ))?;
         unsafe { self.channels.open_core_only(session, m, c, info) }?;
-        unsafe { self.channels.probe_core_notifier(m, c, sync, self.sync_handle, split_arm) }
+        unsafe {
+            self.channels
+                .probe_core_notifier(m, c, sync, self.sync_handle, split_arm)
+        }
     }
 
     /// Test the full Nouveau-style core initialization before an isolated
@@ -309,14 +333,32 @@ impl PreparedHdmi {
     /// Keep the prepared owner and both DMA pages pinned until a confirmed
     /// GPU teardown or reset, including after any timeout.
     pub unsafe fn probe_core_init_notifier(
-        &mut self, owner: &DisplayVram, session: &mut Session<'_, '_>,
-        m: &mut impl Mmio, c: &mut impl Clock, info: &StaticInfo, wait_idle: bool, trace_fe: bool,
+        &mut self,
+        owner: &DisplayVram,
+        session: &mut Session<'_, '_>,
+        m: &mut impl Mmio,
+        c: &mut impl Clock,
+        info: &StaticInfo,
+        wait_idle: bool,
+        trace_fe: bool,
     ) -> Result<(), Error> {
-        let sync = owner.sync_page()
+        let sync = owner
+            .sync_page()
             .filter(|sync| sync.extent() == self.sync_extent)
-            .ok_or(Error::Gsp("isolated notifier sync context does not match owner"))?;
+            .ok_or(Error::Gsp(
+                "isolated notifier sync context does not match owner",
+            ))?;
         unsafe { self.channels.open_core_only(session, m, c, info) }?;
-        unsafe { self.channels.probe_core_init_notifier(m, c, sync, self.sync_handle, wait_idle, trace_fe) }
+        unsafe {
+            self.channels.probe_core_init_notifier(
+                m,
+                c,
+                sync,
+                self.sync_handle,
+                wait_idle,
+                trace_fe,
+            )
+        }
     }
 
     /// Open the reserved channel pair, configure the acquired HDMI route, and
@@ -460,8 +502,17 @@ impl PreparedHdmi {
         rgb_quant_selectable: bool,
         hdmi2_sink: bool,
     ) -> Result<(), Error> {
-        unsafe { self.publish_staged_observed(owner, session, m, c,
-            rgb_quant_selectable, hdmi2_sink, false) }
+        unsafe {
+            self.publish_staged_observed(
+                owner,
+                session,
+                m,
+                c,
+                rgb_quant_selectable,
+                hdmi2_sink,
+                false,
+            )
+        }
     }
 
     /// As `publish_staged`, optionally capture FE transitions for only the
@@ -482,7 +533,10 @@ impl PreparedHdmi {
             .sync_page()
             .filter(|sync| sync.extent() == self.sync_extent)
             .ok_or(Error::Gsp("HDMI diagnostic sync page does not match owner"))?;
-        let completed = unsafe { self.channels.commit_notified_hdmi_with_trace(m, c, sync, trace_owner) }?;
+        let completed = unsafe {
+            self.channels
+                .commit_notified_hdmi_with_trace(m, c, sync, trace_owner)
+        }?;
         unsafe { completed.send_avi(session, m, c, rgb_quant_selectable, hdmi2_sink) }?;
         #[cfg(feature = "diag-hdmi-gcp-unmute")]
         unsafe { completed.send_gcp_unmute(session, m, c) }?;
@@ -527,7 +581,10 @@ impl PreparedHdmi {
                 return Err(Error::Gsp("HDMI target head or display is already active"));
             }
             let resource = output.resource;
-            if resource.resource_type != 2 || resource.index >= 4 || present_sors & (1 << resource.index) == 0 {
+            if resource.resource_type != 2
+                || resource.index >= 4
+                || present_sors & (1 << resource.index) == 0
+            {
                 return Err(Error::Gsp("cannot exclude RM's active output resource"));
             }
             unavailable |= 1 << resource.index;
@@ -577,15 +634,26 @@ impl HdmiDiagnostic<'_> {
         core_page: Dma<'static>,
         window_page: Dma<'static>,
     ) -> Result<PreparedHdmi, Error> {
-        unsafe { self.prepare_with_image(owner, session, m, c, info, scratch, core_page,
-            window_page, |owner, m, _, scratch, _| {
-                owner.stage_scanout_test_pattern(m, scratch)?;
-                if self.second_scanout_override.is_some() {
-                    owner.stage_second_scanout_test_pattern(m, scratch)?;
-                    owner.require_complete_second_scanout()?;
-                }
-                Ok(())
-            }) }
+        unsafe {
+            self.prepare_with_image(
+                owner,
+                session,
+                m,
+                c,
+                info,
+                scratch,
+                core_page,
+                window_page,
+                |owner, m, _, scratch, _| {
+                    owner.stage_scanout_test_pattern(m, scratch)?;
+                    if self.second_scanout_override.is_some() {
+                        owner.stage_second_scanout_test_pattern(m, scratch)?;
+                        owner.require_complete_second_scanout()?;
+                    }
+                    Ok(())
+                },
+            )
+        }
     }
 
     /// Same fresh-epoch preparation, with one caller-supplied unpublished
@@ -606,7 +674,13 @@ impl HdmiDiagnostic<'_> {
         scratch: &mut [u8; PAGE_BYTES],
         core_page: Dma<'static>,
         window_page: Dma<'static>,
-        stage: impl FnOnce(&mut DisplayVram, &mut M, &mut C, &mut [u8; PAGE_BYTES], HdmiMode) -> Result<(), Error>,
+        stage: impl FnOnce(
+            &mut DisplayVram,
+            &mut M,
+            &mut C,
+            &mut [u8; PAGE_BYTES],
+            HdmiMode,
+        ) -> Result<(), Error>,
     ) -> Result<PreparedHdmi, Error> {
         scanout::validate_head_window(
             self.head,
@@ -630,16 +704,23 @@ impl HdmiDiagnostic<'_> {
         if self.instance_override.is_some() {
             // Preserve v231's scanout/sync placement while testing only the
             // instance address. The low page was v231's instance allocation.
-            if info.fb_length != 0x2_0000_0000 || firmware.ceiling != 0x1_f5a0_0000
+            if info.fb_length != 0x2_0000_0000
+                || firmware.ceiling != 0x1_f5a0_0000
                 || !self.live_vram.is_empty()
                 || qualify_boot_copy_pool(info, self.boot_report)?
-                    != (Range { addr: 0x208_0000, size: 0x1f086_0000 })
+                    != (Range {
+                        addr: 0x208_0000,
+                        size: 0x1f086_0000,
+                    })
                 || firmware.bar1_root.addr != 0x1_f44a_6000
                 || info.bar2_pde_base != 0x1_f599_3000
             {
                 return Err(Error::Gsp("exact x17 instance comparator unavailable"));
             }
-            exclusions.push(Range { addr: 0x208_0000, size: 0x1_0000 });
+            exclusions.push(Range {
+                addr: 0x208_0000,
+                size: 0x1_0000,
+            });
         }
         let live = Some(exclusions.as_slice());
         let limit = firmware.ceiling.min(info.fb_length).min(1 << 37);
@@ -659,10 +740,15 @@ impl HdmiDiagnostic<'_> {
         let edid = current_hdmi_edid(session, m, c, self.display_id)?
             .ok_or(Error::Gsp("HDMI diagnostic has no connected monitor"))?;
         let mode = if self.plain_tmds_4k30 {
-            if self.instance_override.is_some() || self.scanout_override.is_some()
-                || self.second_scanout_override.is_some() || self.head != 0 || self.window != 0
+            if self.instance_override.is_some()
+                || self.scanout_override.is_some()
+                || self.second_scanout_override.is_some()
+                || self.head != 0
+                || self.window != 0
             {
-                return Err(Error::Gsp("4K30 pattern requires an unmodified single-image head0/window0"));
+                return Err(Error::Gsp(
+                    "4K30 pattern requires an unmodified single-image head0/window0",
+                ));
             }
             scanout::qualify_plain_tmds_4k30(&edid)?
         } else {
@@ -671,19 +757,24 @@ impl HdmiDiagnostic<'_> {
         let timing = mode.timing();
         let scanout_extent = if let Some(address) = self.scanout_override {
             if self.instance_override != Some(0x1_f262_0000)
-                || mode != HdmiMode::P1080p60 || address != 0x220_0000
+                || mode != HdmiMode::P1080p60
+                || address != 0x220_0000
             {
                 return Err(Error::Gsp("exact x17 image comparator unavailable"));
             }
-            owner.reserve_linear_scanout_at(info, limit, live,
-                timing.hdisplay, timing.vdisplay, address)?
+            owner.reserve_linear_scanout_at(
+                info,
+                limit,
+                live,
+                timing.hdisplay,
+                timing.vdisplay,
+                address,
+            )?
         } else {
-            owner.reserve_linear_scanout(info, limit, live,
-                timing.hdisplay, timing.vdisplay)?
-        }.extent();
-        let sync_extent = owner
-            .reserve_sync_page(info, limit, live)?
-            .extent();
+            owner.reserve_linear_scanout(info, limit, live, timing.hdisplay, timing.vdisplay)?
+        }
+        .extent();
+        let sync_extent = owner.reserve_sync_page(info, limit, live)?.extent();
         let second_extent = if let Some(address) = self.second_scanout_override {
             if self.scanout_override != Some(0x220_0000)
                 || mode != HdmiMode::P1080p60
@@ -691,9 +782,21 @@ impl HdmiDiagnostic<'_> {
             {
                 return Err(Error::Gsp("exact x17 second image comparator unavailable"));
             }
-            Some(owner.reserve_second_scanout_at(info, limit, live,
-                timing.hdisplay, timing.vdisplay, address)?.extent())
-        } else { None };
+            Some(
+                owner
+                    .reserve_second_scanout_at(
+                        info,
+                        limit,
+                        live,
+                        timing.hdisplay,
+                        timing.vdisplay,
+                        address,
+                    )?
+                    .extent(),
+            )
+        } else {
+            None
+        };
         #[cfg(feature = "diag-r535-live-crc")]
         {
             owner.reserve_crc_page(info, limit, live)?;
@@ -703,11 +806,27 @@ impl HdmiDiagnostic<'_> {
         // allocator therefore selects the next safe sync page at 0x2090000;
         // image and sync addresses both change in this comparator.
         let expected_extents = if self.scanout_override.is_some() {
-            (Range { addr: 0x220_0000, size: 0x7f_0000 },
-             Range { addr: 0x209_0000, size: 0x1000 })
+            (
+                Range {
+                    addr: 0x220_0000,
+                    size: 0x7f_0000,
+                },
+                Range {
+                    addr: 0x209_0000,
+                    size: 0x1000,
+                },
+            )
         } else {
-            (Range { addr: 0x209_0000, size: 0x7f_0000 },
-             Range { addr: 0x288_0000, size: 0x1000 })
+            (
+                Range {
+                    addr: 0x209_0000,
+                    size: 0x7f_0000,
+                },
+                Range {
+                    addr: 0x288_0000,
+                    size: 0x1000,
+                },
+            )
         };
         if self.instance_override.is_some()
             && (scanout_extent != expected_extents.0 || sync_extent != expected_extents.1)
@@ -715,9 +834,11 @@ impl HdmiDiagnostic<'_> {
             return Err(Error::Gsp("x17 display comparator changed VRAM placement"));
         }
         if self.second_scanout_override.is_some()
-            && second_extent != self.second_scanout_override.map(|addr| Range {
-                addr, size: 0x7f_0000,
-            })
+            && second_extent
+                != self.second_scanout_override.map(|addr| Range {
+                    addr,
+                    size: 0x7f_0000,
+                })
         {
             return Err(Error::Gsp("x17 second image placement changed"));
         }
@@ -739,10 +860,17 @@ impl HdmiDiagnostic<'_> {
         }?;
         #[cfg(feature = "diag-r535-live-crc")]
         let image = unsafe {
-            owner.bind_r535_scanout_sync_crc(m, scratch, self.window,
-                self.image_handle, self.sync_handle,
-                self.sync_handle.checked_add(2).ok_or(Error::Gsp("CRC handle overflow"))?,
-                info.fb_length)
+            owner.bind_r535_scanout_sync_crc(
+                m,
+                scratch,
+                self.window,
+                self.image_handle,
+                self.sync_handle,
+                self.sync_handle
+                    .checked_add(2)
+                    .ok_or(Error::Gsp("CRC handle overflow"))?,
+                info.fb_length,
+            )
         }?;
         let plan = scanout::plan_mode(
             mode,

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One-shot x17 R535 VAS handoff with optional golden channel admission.
 
+#[cfg(any(
+    feature = "diagnostic-gr-golden-fresh-c56f",
+    feature = "diagnostic-gr-golden-fresh-promotion",
+))]
+use sex_gpu_nv::channel::{HostChannelReservation, HostCopyChannels};
 use sex_gpu_nv::{
     boot::Report,
     chip::Chip,
@@ -19,14 +24,7 @@ use sex_gpu_nv::{
     Error,
 };
 #[cfg(feature = "diagnostic-compute-gr-fresh-c56f")]
-use sex_gpu_nv::{
-    gr_channel_context::ChannelContextOwner, gr_child_dma::ChildDma, Dma, Mmio,
-};
-#[cfg(any(
-    feature = "diagnostic-gr-golden-fresh-c56f",
-    feature = "diagnostic-gr-golden-fresh-promotion",
-))]
-use sex_gpu_nv::channel::{HostChannelReservation, HostCopyChannels};
+use sex_gpu_nv::{gr_channel_context::ChannelContextOwner, gr_child_dma::ChildDma, Dma, Mmio};
 use sex_pdx::{nvidia_gpu as n, serial_record as log};
 
 use super::{graphics_smoke, park, Bar0, Tsc};
@@ -133,20 +131,35 @@ pub(super) fn probe(
         }, Some(&mut control_trace))
     };
     if let Some(request) = control_trace.request() {
-        log!("{} phase=control_raw side=request bytes={} rows={} complete=1",
-            LABEL, request.len(), request.len() / 16);
+        log!(
+            "{} phase=control_raw side=request bytes={} rows={} complete=1",
+            LABEL,
+            request.len(),
+            request.len() / 16
+        );
         for (index, row) in request.chunks_exact(16).enumerate() {
-            log!("{} phase=control_raw_row side=request offset={:#04x} data={:02x?}",
-                LABEL, index * 16, row);
+            log!(
+                "{} phase=control_raw_row side=request offset={:#04x} data={:02x?}",
+                LABEL,
+                index * 16,
+                row
+            );
         }
     }
-    log!("{} phase=control_raw side=reply bytes={:?} complete={}", LABEL,
+    log!(
+        "{} phase=control_raw side=reply bytes={:?} complete={}",
+        LABEL,
         control_trace.reply_len(),
-        (control_trace.reply_len() == Some(sex_gpu_nv::reserved_pdes::FRAME_BYTES)) as u8);
+        (control_trace.reply_len() == Some(sex_gpu_nv::reserved_pdes::FRAME_BYTES)) as u8
+    );
     if let Some(reply) = control_trace.reply() {
         for (index, row) in reply.chunks(16).enumerate() {
-            log!("{} phase=control_raw_row side=reply offset={:#04x} data={:02x?}",
-                LABEL, index * 16, row);
+            log!(
+                "{} phase=control_raw_row side=reply offset={:#04x} data={:02x?}",
+                LABEL,
+                index * 16,
+                row
+            );
         }
     }
     log!(
@@ -165,8 +178,12 @@ pub(super) fn probe(
         .unwrap_or_else(|error| stopped("after_control", error));
     log!("{} phase=after_control pages_verified={} root={:#x} pd1_slot={} pd1_word={:#018x} changed={} submission=none",
         LABEL, gr_vm::TABLE_PAGES, root.physical, pd1_slot, word, (word != 0) as u8);
-    log!("{} phase=after_control_root root={:#x} root_bytes={:02x?}",
-        LABEL, root.physical, root_bytes);
+    log!(
+        "{} phase=after_control_root root={:#x} root_bytes={:02x?}",
+        LABEL,
+        root.physical,
+        root_bytes
+    );
     match session.poll_events(bar0, &mut clock, 16) {
         Ok(count) if count < 16 && session.first_fault().is_none() => {}
         Ok(_) => stopped(
@@ -185,23 +202,46 @@ pub(super) fn probe(
         // SAFETY: standalone first-epoch preflight ran before any host channel
         // ALLOC. The golden key and any child key share this one allocator.
         let mut channels = unsafe { HostCopyChannels::new() };
-        let golden_reservation = channels.reserve_gr(bar0, chip, &_route, 0)
+        let golden_reservation = channels
+            .reserve_gr(bar0, chip, &_route, 0)
             .unwrap_or_else(|error| stopped("golden_reservation", error));
-        let channel = allocate_fresh(&mut golden, &tree, &vas, session, bar0, &mut clock,
-            &golden_reservation).unwrap_or_else(|error| stopped("golden_c56f", error));
+        let channel = allocate_fresh(
+            &mut golden,
+            &tree,
+            &vas,
+            session,
+            bar0,
+            &mut clock,
+            &golden_reservation,
+        )
+        .unwrap_or_else(|error| stopped("golden_c56f", error));
         #[cfg(feature = "diagnostic-gr-golden-fresh-promotion")]
         {
             promote_fresh(&mut golden, &tree, session, bar0, &mut clock, channel)
                 .unwrap_or_else(|error| stopped("golden_promotion", error));
-            log!("{} complete context=promoted c797=initialized backing=retained submission=none", LABEL);
+            log!(
+                "{} complete context=promoted c797=initialized backing=retained submission=none",
+                LABEL
+            );
         }
         // RM's correlated allocation reply does not expose installed RAMIN/PDB.
         #[cfg(feature = "diagnostic-gr-golden-fresh-c56f")]
         log!("{} complete channel={:#x} c56f=allocated pdb=unverified context=unpromoted c797=unallocated backing=retained submission=none", LABEL, channel);
         core::hint::black_box((&tables, &golden, &image, &tree, &vas, &golden_reservation));
         #[cfg(feature = "diagnostic-compute-gr-fresh-c56f")]
-        probe_compute_child(session, bar0, chip, info, &mut golden, &tree, runtime_dma, &mut channels,
-            &_route, channel, &vas);
+        probe_compute_child(
+            session,
+            bar0,
+            chip,
+            info,
+            &mut golden,
+            &tree,
+            runtime_dma,
+            &mut channels,
+            &_route,
+            channel,
+            &vas,
+        );
         #[cfg(not(feature = "diagnostic-compute-gr-fresh-c56f"))]
         {
             core::hint::black_box(&channels);
@@ -213,7 +253,10 @@ pub(super) fn probe(
         feature = "diagnostic-gr-golden-fresh-promotion"
     )))]
     {
-        log!("{} complete capture=verified backing=retained submission=none", LABEL);
+        log!(
+            "{} complete capture=verified backing=retained submission=none",
+            LABEL
+        );
         core::hint::black_box((&tables, &golden, &image, &tree, &vas));
         park()
     }
@@ -234,25 +277,45 @@ fn allocate_fresh(
 ) -> Result<u32, Error> {
     // KGR and channel backing were zeroed before the R535 VAS handoff.
     unsafe { golden.accept_fresh_vas(tree, vas, GOLDEN_VA) }?;
-    log!("{} phase=golden_vas admitted=1 client={:#x} vas={:#x} retained=1",
-        LABEL, rm_tree::FRESH_CLIENT, r535_vas::VAS_HANDLE);
+    log!(
+        "{} phase=golden_vas admitted=1 client={:#x} vas={:#x} retained=1",
+        LABEL,
+        rm_tree::FRESH_CLIENT,
+        r535_vas::VAS_HANDLE
+    );
 
     let channel = 0xf1f0_0000;
     let mut allocation = None;
-    let allocated = unsafe { golden.allocate_channel_fresh(tree, session, bar0,
-        clock, channel, reservation, &mut allocation) };
+    let allocated = unsafe {
+        golden.allocate_channel_fresh(
+            tree,
+            session,
+            bar0,
+            clock,
+            channel,
+            reservation,
+            &mut allocation,
+        )
+    };
     if let Some(record) = allocation {
         log!("{} phase=golden_channel_reply bytes={} expected={} status={:?} params={:?} changes={} captured={}",
             LABEL, record.reply_len, record.expected_len, record.reply_status,
             record.reply_param_bytes, record.changed_words, record.captured_changes);
         for change in record.changed.into_iter().flatten() {
-            log!("{} phase=golden_channel_reply_diff offset={:#x} request={:#x} reply={:#x}",
-                LABEL, change.offset, change.requested, change.returned);
+            log!(
+                "{} phase=golden_channel_reply_diff offset={:#x} request={:#x} reply={:#x}",
+                LABEL,
+                change.offset,
+                change.requested,
+                change.returned
+            );
         }
     }
     allocated?;
     if session.poll_events(bar0, clock, 16)? == 16 || session.first_fault().is_some() {
-        return Err(Error::Gsp("GSP fault or saturated events after fresh golden channel allocation"));
+        return Err(Error::Gsp(
+            "GSP fault or saturated events after fresh golden channel allocation",
+        ));
     }
     graphics_smoke::clean_vtd()?;
     log!("{} phase=golden_channel client={:#x} handle={:#x} allocated=1 schedule_rpc=none submission=none",
@@ -272,28 +335,47 @@ fn promote_fresh(
 ) -> Result<(), Error> {
     let mapped = golden.mapping_plan(GOLDEN_VA)?.mapped_va;
     let mut request = None;
-    let promoted = unsafe { golden.promote_fresh(tree, session, bar0, clock,
-        channel, mapped, &mut request) };
+    let promoted =
+        unsafe { golden.promote_fresh(tree, session, bar0, clock, channel, mapped, &mut request) };
     if let Some(bytes) = request {
-        log!("{} phase=promotion_request bytes={} rows={} control={:#x}",
-            LABEL, bytes.len(), bytes.len() / 16, gr_context::PROMOTE_CTX);
+        log!(
+            "{} phase=promotion_request bytes={} rows={} control={:#x}",
+            LABEL,
+            bytes.len(),
+            bytes.len() / 16,
+            gr_context::PROMOTE_CTX
+        );
         for (index, row) in bytes.chunks_exact(16).enumerate() {
-            log!("{} phase=promotion_request_row offset={:#04x} data={:02x?}",
-                LABEL, index * 16, row);
+            log!(
+                "{} phase=promotion_request_row offset={:#04x} data={:02x?}",
+                LABEL,
+                index * 16,
+                row
+            );
         }
     }
     let receipt = promoted?;
     graphics_smoke::clean_vtd()?;
-    log!("{} phase=golden_promoted client={:#x} channel={:#x} entries={} submission=none",
-        LABEL, receipt.client(), receipt.channel(), receipt.entries());
-    let free = unsafe { golden.initialize_object_fresh(tree, session, bar0,
-        clock, channel, 0xf1f0_0001) }?;
+    log!(
+        "{} phase=golden_promoted client={:#x} channel={:#x} entries={} submission=none",
+        LABEL,
+        receipt.client(),
+        receipt.channel(),
+        receipt.entries()
+    );
+    let free = unsafe {
+        golden.initialize_object_fresh(tree, session, bar0, clock, channel, 0xf1f0_0001)
+    }?;
     graphics_smoke::clean_vtd()?;
     if golden.lease().is_none() {
         return Err(Error::Gsp("fresh golden GR lease not ready"));
     }
-    log!("{} phase=c797_initialized client={:#x} free={:?} submission=none",
-        LABEL, rm_tree::FRESH_CLIENT, free);
+    log!(
+        "{} phase=c797_initialized client={:#x} free={:?} submission=none",
+        LABEL,
+        rm_tree::FRESH_CLIENT,
+        free
+    );
     Ok(())
 }
 
@@ -319,25 +401,31 @@ fn probe_compute_child(
 
     let baseline = vtd_guard::establish_baseline(session, bar0, CHILD)
         .unwrap_or_else(|error| stop(CHILD, "baseline", error));
-    if baseline.drained != 0 || baseline.page_zero_reads != 0
-        || baseline.unit_overflows != Some(0)
+    if baseline.drained != 0 || baseline.page_zero_reads != 0 || baseline.unit_overflows != Some(0)
     {
-        stop(CHILD, "baseline", Error::Gsp("fresh GR child requires zero VT-d faults"));
+        stop(
+            CHILD,
+            "baseline",
+            Error::Gsp("fresh GR child requires zero VT-d faults"),
+        );
     }
     let mut clock = GuardClock(baseline, CHILD);
     let (route, reservation) = reserve_route(session, bar0, &mut clock, chip, info, channels)
         .unwrap_or_else(|error| stop(CHILD, "route", error));
-    let geometry = route.ga104_geometry(bar0, chip)
+    let geometry = route
+        .ga104_geometry(bar0, chip)
         .unwrap_or_else(|error| stop(CHILD, "geometry", error));
     let chram = geometry.channel_ram + u32::from(CHID) * 4;
-    let method_bytes = session.copy_fault_method_buffer_size(bar0, &mut clock, info)
+    let method_bytes = session
+        .copy_fault_method_buffer_size(bar0, &mut clock, info)
         .unwrap_or_else(|error| stop(CHILD, "method_bytes", error));
 
-    let (dma, _unused) = ChildDma::reserve(tail, method_bytes)
-        .unwrap_or_else(|error| stop(CHILD, "dma", error));
-    let commands = command_spans(&dma.command)
-        .unwrap_or_else(|error| stop(CHILD, "command_spans", error));
-    let tables = golden.reserve_child_buffer(IMAGE_BYTES as u64, PAGE as u64)
+    let (dma, _unused) =
+        ChildDma::reserve(tail, method_bytes).unwrap_or_else(|error| stop(CHILD, "dma", error));
+    let commands =
+        command_spans(&dma.command).unwrap_or_else(|error| stop(CHILD, "command_spans", error));
+    let tables = golden
+        .reserve_child_buffer(IMAGE_BYTES as u64, PAGE as u64)
         .unwrap_or_else(|error| stop(CHILD, "tables", error));
     let requirements = golden.plan().requirements;
     let mut owner = ChannelContextOwner::reserve(golden, requirements, CONTEXT_VA)
@@ -382,20 +470,29 @@ fn probe_compute_child(
         })
     }
     .unwrap_or_else(|error| stop(CHILD, "vas_stage", error));
-    let reserved_word = image.capture_after_control(|address, page| read(bar0, &image, address, page))
+    let reserved_word = image
+        .capture_after_control(|address, page| read(bar0, &image, address, page))
         .unwrap_or_else(|error| stop(CHILD, "vas_readback", error));
     check_events(session, bar0, &mut clock)
         .unwrap_or_else(|error| stop(CHILD, "post_vas_events", error));
     log!(
         "{} phase=vas_verified client={:#x} vas={:#x} root={:#x} pages={} reserved_word={:#018x}",
-        CHILD, client, r535_vas::VAS_HANDLE, image.levels()[0].physical,
-        gr_vm::TABLE_PAGES, reserved_word
+        CHILD,
+        client,
+        r535_vas::VAS_HANDLE,
+        image.levels()[0].physical,
+        gr_vm::TABLE_PAGES,
+        reserved_word
     );
 
     unsafe { owner.accept_fresh_vas(&tree, &vas, dma.command, dma.channel, &commands) }
         .unwrap_or_else(|error| stop(CHILD, "vas_admit", error));
     if bar0.read(chram) != 0 {
-        stop(CHILD, "pre_c56f", Error::Gsp("private GR CHRAM slot changed"));
+        stop(
+            CHILD,
+            "pre_c56f",
+            Error::Gsp("private GR CHRAM slot changed"),
+        );
     }
     let channel = 0xf1f0_0000 | u32::from(CHID);
     log!(
@@ -480,9 +577,9 @@ fn probe_compute_child(
                     .unwrap_or_else(|error| stop(PROMOTE, "pre_promotion_events", error));
                 // SAFETY: this scheduled receipt refers to the retained child,
                 // its VAS, and the same live session used for allocation.
-                let receipt = unsafe { owner.promote(
-                    session, bar0, &mut clock, subdevice, scheduled
-                ) }.unwrap_or_else(|error| stop(PROMOTE, "promotion", error));
+                let receipt =
+                    unsafe { owner.promote(session, bar0, &mut clock, subdevice, scheduled) }
+                        .unwrap_or_else(|error| stop(PROMOTE, "promotion", error));
                 log!(
                     "{} phase=promotion_reply client={:#x} subdevice={:#x} channel={:#x} command=0x2080012b status=0 params={} entries={} echo=exact correlated=1",
                     PROMOTE, receipt.client(), subdevice, receipt.channel(),
@@ -505,9 +602,13 @@ fn probe_compute_child(
 
                     const C797: &str = "[nvidia.graphics.fresh_c797]";
                     const OBJECT: u32 = 0xbeff_003d;
-                    let promoted = owner.promoted_identity().unwrap_or_else(|| stop(
-                        C797, "promotion_identity", Error::Gsp("fresh GR child promotion missing"),
-                    ));
+                    let promoted = owner.promoted_identity().unwrap_or_else(|| {
+                        stop(
+                            C797,
+                            "promotion_identity",
+                            Error::Gsp("fresh GR child promotion missing"),
+                        )
+                    });
                     log!(
                         "{} phase=c797_attempt client={:#x} vas={:#x} channel={:#x} object={:#x} chram_before={:#010x}",
                         C797, scheduled.client(), r535_vas::VAS_HANDLE, scheduled.channel(),
@@ -517,9 +618,12 @@ fn probe_compute_child(
                         .unwrap_or_else(|error| stop(C797, "pre_c797_events", error));
                     // SAFETY: the scheduled and promoted receipts name the same live
                     // child. This diagnostic retains its RM and DMA ownership through park.
-                    let object = unsafe { GraphicsObjectReceipt::allocate(
-                        session, bar0, &mut clock, promoted, scheduled, OBJECT
-                    ) }.unwrap_or_else(|error| stop(C797, "c797_alloc", error));
+                    let object = unsafe {
+                        GraphicsObjectReceipt::allocate(
+                            session, bar0, &mut clock, promoted, scheduled, OBJECT,
+                        )
+                    }
+                    .unwrap_or_else(|error| stop(C797, "c797_alloc", error));
                     log!(
                         "{} phase=c797_reply client={:#x} channel={:#x} object={:#x} class=0xc797 status=0 params=0 body=32 echo=exact correlated=1",
                         C797, object.client(), object.channel(), object.object()
@@ -537,45 +641,73 @@ fn probe_compute_child(
                         const CONTROL: &str = "[nvidia.graphics.fresh_control]";
                         check_events(session, bar0, &mut clock)
                             .unwrap_or_else(|error| stop(CONTROL, "pre_token_events", error));
-                        let (get, put) = owner.observe_fresh_graphics_userd(&reservation, &route, object)
+                        let (get, put) = owner
+                            .observe_fresh_graphics_userd(&reservation, &route, object)
                             .unwrap_or_else(|error| stop(CONTROL, "pre_token_userd", error));
                         let before = bar0.read(chram);
                         super::token_serial::owner(
-                            CONTROL, object.client(), r535_vas::VAS_HANDLE, object.channel(),
-                            object.object(), (route.runlist, CHID), sex_pdx::write_serial_record
+                            CONTROL,
+                            object.client(),
+                            r535_vas::VAS_HANDLE,
+                            object.channel(),
+                            object.object(),
+                            (route.runlist, CHID),
+                            sex_pdx::write_serial_record,
                         );
                         super::token_serial::state(
-                            CONTROL, "before", before, Some((get, put)), sex_pdx::write_serial_record
+                            CONTROL,
+                            "before",
+                            before,
+                            Some((get, put)),
+                            sex_pdx::write_serial_record,
                         );
-                        if (get, put) != (0, 0) || route.runlist >= 128
+                        if (get, put) != (0, 0)
+                            || route.runlist >= 128
                             || !sex_gpu_nv::fifo::gr_channel_ready(before)
                                 .unwrap_or_else(|error| stop(CONTROL, "pre_token_chram", error))
                         {
-                            stop(CONTROL, "pre_token_state", Error::Gsp("fresh C797 requires an idle empty channel"));
+                            stop(
+                                CONTROL,
+                                "pre_token_state",
+                                Error::Gsp("fresh C797 requires an idle empty channel"),
+                            );
                         }
                         let pf_candidate = (route.runlist << 16) | u32::from(CHID);
                         let mut trace = sex_gpu_nv::rm::WorkSubmitTokenTrace::new(
-                            object.client(), object.channel()
+                            object.client(),
+                            object.channel(),
                         );
                         log!(
                             "{} phase=token_request function=76 command=0xc36f0108 pf_candidate={:#010x} layer=rm_body",
                             CONTROL, pf_candidate
                         );
                         super::token_serial::body(
-                            CONTROL, "request", Some(trace.request().len()), Some(trace.request()),
-                            sex_pdx::write_serial_record
+                            CONTROL,
+                            "request",
+                            Some(trace.request().len()),
+                            Some(trace.request()),
+                            sex_pdx::write_serial_record,
                         );
-                        let result = session.channel_work_submit_token_observed(bar0, &mut clock, &mut trace);
-                        let userd_after = owner.observe_fresh_graphics_userd(&reservation, &route, object);
+                        let result = session
+                            .channel_work_submit_token_observed(bar0, &mut clock, &mut trace);
+                        let userd_after =
+                            owner.observe_fresh_graphics_userd(&reservation, &route, object);
                         let after = bar0.read(chram);
                         log!("{} phase=token_reply layer=rm_body", CONTROL);
                         super::token_serial::body(
-                            CONTROL, "reply", trace.reply_len(), trace.reply(), sex_pdx::write_serial_record
+                            CONTROL,
+                            "reply",
+                            trace.reply_len(),
+                            trace.reply(),
+                            sex_pdx::write_serial_record,
                         );
                         log!("{} phase=token_result result={:x?}", CONTROL, result);
                         super::token_serial::state(
-                            CONTROL, "after", after, userd_after.as_ref().ok().copied(),
-                            sex_pdx::write_serial_record
+                            CONTROL,
+                            "after",
+                            after,
+                            userd_after.as_ref().ok().copied(),
+                            sex_pdx::write_serial_record,
                         );
                         if let (Err(error), None) = (&result, trace.reply_len()) {
                             stop(CONTROL, "token_transport", *error);
@@ -584,53 +716,89 @@ fn probe_compute_child(
                         // window before rejecting any outcome with a captured reply.
                         wait_child_quiet(session, bar0, &mut clock)
                             .unwrap_or_else(|error| stop(CONTROL, "post_token_quiet", error));
-                        let token = result.unwrap_or_else(|error| stop(CONTROL, "token_rpc", error));
+                        let token =
+                            result.unwrap_or_else(|error| stop(CONTROL, "token_rpc", error));
                         if token != 0 && token != pf_candidate {
-                            stop(CONTROL, "token_conflict", Error::Gsp("fresh C797 token differs from PF route"));
+                            stop(
+                                CONTROL,
+                                "token_conflict",
+                                Error::Gsp("fresh C797 token differs from PF route"),
+                            );
                         }
                         let (get, put) = userd_after
                             .unwrap_or_else(|error| stop(CONTROL, "post_token_userd", error));
-                        if (get, put) != (0, 0) || !sex_gpu_nv::fifo::gr_channel_ready(after)
-                            .unwrap_or_else(|error| stop(CONTROL, "post_token_chram", error))
+                        if (get, put) != (0, 0)
+                            || !sex_gpu_nv::fifo::gr_channel_ready(after)
+                                .unwrap_or_else(|error| stop(CONTROL, "post_token_chram", error))
                         {
-                            stop(CONTROL, "post_token_state", Error::Gsp("fresh C797 state changed after token query"));
+                            stop(
+                                CONTROL,
+                                "post_token_state",
+                                Error::Gsp("fresh C797 state changed after token query"),
+                            );
                         }
                         super::token_serial::control_attempt(
-                            CONTROL, object.channel(), route.runlist, CHID, pf_candidate,
-                            sex_pdx::write_serial_record
+                            CONTROL,
+                            object.channel(),
+                            route.runlist,
+                            CHID,
+                            pf_candidate,
+                            sex_pdx::write_serial_record,
                         );
                         // SAFETY: the C797 receipt and token identify this same retained
                         // fresh VAS and reservation. Every backing lease survives park.
-                        let control = unsafe { owner.submit_fresh_graphics_control(
-                            bar0, chip, &vas, &reservation, &route, object, token
-                        ) }.unwrap_or_else(|error| stop_control(CONTROL, "publication", error, false));
+                        let control = unsafe {
+                            owner.submit_fresh_graphics_control(
+                                bar0,
+                                chip,
+                                &vas,
+                                &reservation,
+                                &route,
+                                object,
+                                token,
+                            )
+                        }
+                        .unwrap_or_else(|error| stop_control(CONTROL, "publication", error, false));
                         let started = sex_pdx::get_ticks();
                         log!(
                             "{} phase=control_published slot=0 entry={:#018x} push_bytes={} put=1 shader_dispatches=0",
                             CONTROL, control.ring_entry(), sex_gpu_nv::graphics_probe::PACKET_BYTES
                         );
-                        wait_fresh_control(CONTROL, session, bar0, &mut clock, &control,
-                            started, chip, &route);
+                        wait_fresh_control(
+                            CONTROL, session, bar0, &mut clock, &control, started, chip, &route,
+                        );
                         log!("{} complete c797=allocated shader_dispatches=0 backing=retained submission=control_fenced", CONTROL);
                         #[cfg(feature = "diagnostic-graphics-gr-fresh-stop")]
                         {
                             const STOP: &str = "[nvidia.graphics.fresh_stop]";
-                            check_events(session, bar0, &mut clock)
-                                .unwrap_or_else(|error| stop_control(STOP, "pre_stop_events", error, true));
-                            let before = route.ga104_channel_state(bar0, chip, CHID)
-                                .unwrap_or_else(|error| stop_control(STOP, "pre_stop_chram", error, true));
+                            check_events(session, bar0, &mut clock).unwrap_or_else(|error| {
+                                stop_control(STOP, "pre_stop_events", error, true)
+                            });
+                            let before =
+                                route.ga104_channel_state(bar0, chip, CHID).unwrap_or_else(
+                                    |error| stop_control(STOP, "pre_stop_chram", error, true),
+                                );
                             log!("{} phase=attempt client={:#x} channel={:#x} command=0xa06f0112 b_immediate=0 chram_before={:#010x} backing=retained",
                                 STOP, object.client(), object.channel(), before);
-                            stop_fresh_gr_channel(session, bar0, &mut clock, object.client(), object.channel())
-                                .unwrap_or_else(|error| stop_control(STOP, "stop_rpc", error, true));
+                            stop_fresh_gr_channel(
+                                session,
+                                bar0,
+                                &mut clock,
+                                object.client(),
+                                object.channel(),
+                            )
+                            .unwrap_or_else(|error| stop_control(STOP, "stop_rpc", error, true));
                             log!("{} phase=ack client={:#x} channel={:#x} command=0xa06f0112 status=0 params=1 echo=exact backing=retained",
                                 STOP, object.client(), object.channel());
-                            wait_child_quiet(session, bar0, &mut clock)
-                                .unwrap_or_else(|error| stop_control(STOP, "post_stop_quiet", error, true));
-                            let after = route.ga104_channel_state(bar0, chip, CHID)
-                                .unwrap_or_else(|error| stop_control(STOP, "post_stop_chram", error, true));
-                            let sample = control.sample(bar0)
-                                .unwrap_or_else(|error| stop_control(STOP, "post_stop_fence", error, true));
+                            wait_child_quiet(session, bar0, &mut clock).unwrap_or_else(|error| {
+                                stop_control(STOP, "post_stop_quiet", error, true)
+                            });
+                            let after = route.ga104_channel_state(bar0, chip, CHID).unwrap_or_else(
+                                |error| stop_control(STOP, "post_stop_chram", error, true),
+                            );
+                            let sample = control.sample(bar0).unwrap_or_else(|error| {
+                                stop_control(STOP, "post_stop_fence", error, true)
+                            });
                             log!("{} complete chram_before={:#010x} chram_after={:#010x} get={} put={} fence={:#x} guard={:#x} quiet_ms={} backing=retained object_free=none channel_free=none",
                                 STOP, before, after, sample.gp_get, sample.gp_put, sample.fence,
                                 sample.guard, vtd_guard::QUIET_MS);
@@ -638,120 +806,239 @@ fn probe_compute_child(
                             {
                                 const CLOSE: &str = "[nvidia.graphics.fresh_close]";
                                 if after != 0 || !sample.completed {
-                                    stop_control(CLOSE, "pre_close_state", Error::Gsp("fresh GR channel did not stop cleanly"), true);
+                                    stop_control(
+                                        CLOSE,
+                                        "pre_close_state",
+                                        Error::Gsp("fresh GR channel did not stop cleanly"),
+                                        true,
+                                    );
                                 }
                                 log!("{} phase=object_attempt client={:#x} object={:#x} backing=retained",
                                     CLOSE, object.client(), object.object());
-                                let object_free = session.free_receipt(bar0, &mut clock, object.client(), object.object())
-                                    .unwrap_or_else(|error| stop_control(CLOSE, "object_free", error, true));
+                                let object_free = session
+                                    .free_receipt(
+                                        bar0,
+                                        &mut clock,
+                                        object.client(),
+                                        object.object(),
+                                    )
+                                    .unwrap_or_else(|error| {
+                                        stop_control(CLOSE, "object_free", error, true)
+                                    });
                                 let object_identified = matches!(object_free,
                                     sex_gpu_nv::rm::FreeReply::Object { client, object: handle }
                                     if client == object.client() && handle == object.object());
-                                check_events(session, bar0, &mut clock)
-                                    .unwrap_or_else(|error| stop_control(CLOSE, "object_events", error, true));
-                                log!("{} phase=object_ack identified={} backing=retained", CLOSE, object_identified as u8);
+                                check_events(session, bar0, &mut clock).unwrap_or_else(|error| {
+                                    stop_control(CLOSE, "object_events", error, true)
+                                });
+                                log!(
+                                    "{} phase=object_ack identified={} backing=retained",
+                                    CLOSE,
+                                    object_identified as u8
+                                );
                                 if !object_identified {
                                     stop_control(CLOSE, "object_identity", Error::Gsp("fresh GR object FREE reply did not identify its handle"), true);
                                 }
                                 log!("{} phase=channel_attempt client={:#x} channel={:#x} backing=retained",
                                     CLOSE, object.client(), object.channel());
-                                let channel_free = session.free_receipt(bar0, &mut clock, object.client(), object.channel())
-                                    .unwrap_or_else(|error| stop_control(CLOSE, "channel_free", error, true));
+                                let channel_free = session
+                                    .free_receipt(
+                                        bar0,
+                                        &mut clock,
+                                        object.client(),
+                                        object.channel(),
+                                    )
+                                    .unwrap_or_else(|error| {
+                                        stop_control(CLOSE, "channel_free", error, true)
+                                    });
                                 let channel_identified = matches!(channel_free,
                                     sex_gpu_nv::rm::FreeReply::Object { client, object: handle }
                                     if client == object.client() && handle == object.channel());
                                 if !channel_identified {
                                     stop_control(CLOSE, "channel_identity", Error::Gsp("fresh GR channel FREE reply did not identify its handle"), true);
                                 }
-                                wait_child_quiet(session, bar0, &mut clock)
-                                    .unwrap_or_else(|error| stop_control(CLOSE, "post_close_quiet", error, true));
-                                let chram = route.ga104_channel_state(bar0, chip, CHID)
-                                    .unwrap_or_else(|error| stop_control(CLOSE, "post_close_chram", error, true));
-                                let sample = control.sample(bar0)
-                                    .unwrap_or_else(|error| stop_control(CLOSE, "post_close_fence", error, true));
+                                wait_child_quiet(session, bar0, &mut clock).unwrap_or_else(
+                                    |error| stop_control(CLOSE, "post_close_quiet", error, true),
+                                );
+                                let chram = route
+                                    .ga104_channel_state(bar0, chip, CHID)
+                                    .unwrap_or_else(|error| {
+                                        stop_control(CLOSE, "post_close_chram", error, true)
+                                    });
+                                let sample = control.sample(bar0).unwrap_or_else(|error| {
+                                    stop_control(CLOSE, "post_close_fence", error, true)
+                                });
                                 log!("{} complete object_id={} channel_id={} chram={:#010x} get={} put={} fence={:#x} guard={:#x} backing=retained",
                                     CLOSE, object_identified as u8, channel_identified as u8, chram, sample.gp_get,
                                     sample.gp_put, sample.fence, sample.guard);
                                 #[cfg(feature = "diagnostic-graphics-gr-fresh-free-vas")]
                                 {
                                     const VAS_FREE: &str = "[nvidia.graphics.fresh_vas_free]";
-                                    if !object_identified || !channel_identified || chram != 0
+                                    if !object_identified
+                                        || !channel_identified
+                                        || chram != 0
                                         || !sample.completed
-                                        || vas.attached_identity() != Some((object.client(), r535_vas::VAS_HANDLE))
+                                        || vas.attached_identity()
+                                            != Some((object.client(), r535_vas::VAS_HANDLE))
                                     {
-                                        stop_control(VAS_FREE, "pre_vas_free", Error::Gsp("fresh GR close is not qualified for VAS FREE"), true);
+                                        stop_control(
+                                            VAS_FREE,
+                                            "pre_vas_free",
+                                            Error::Gsp(
+                                                "fresh GR close is not qualified for VAS FREE",
+                                            ),
+                                            true,
+                                        );
                                     }
-                                    log!("{} phase=attempt client={:#x} vas={:#x} backing=retained",
-                                        VAS_FREE, object.client(), r535_vas::VAS_HANDLE);
-                                    let freed = session.free_receipt(bar0, &mut clock, object.client(), r535_vas::VAS_HANDLE)
-                                        .unwrap_or_else(|error| stop_control(VAS_FREE, "rm_free", error, true));
+                                    log!(
+                                        "{} phase=attempt client={:#x} vas={:#x} backing=retained",
+                                        VAS_FREE,
+                                        object.client(),
+                                        r535_vas::VAS_HANDLE
+                                    );
+                                    let freed = session
+                                        .free_receipt(
+                                            bar0,
+                                            &mut clock,
+                                            object.client(),
+                                            r535_vas::VAS_HANDLE,
+                                        )
+                                        .unwrap_or_else(|error| {
+                                            stop_control(VAS_FREE, "rm_free", error, true)
+                                        });
                                     let identified = matches!(freed,
                                         sex_gpu_nv::rm::FreeReply::Object { client, object: handle }
                                         if client == object.client() && handle == r535_vas::VAS_HANDLE);
-                                    log!("{} phase=ack identified={} backing=retained", VAS_FREE, identified as u8);
+                                    log!(
+                                        "{} phase=ack identified={} backing=retained",
+                                        VAS_FREE,
+                                        identified as u8
+                                    );
                                     if !identified {
                                         stop_control(VAS_FREE, "vas_identity", Error::Gsp("fresh GR VAS FREE reply did not identify its handle"), true);
                                     }
-                                    wait_child_quiet(session, bar0, &mut clock)
-                                        .unwrap_or_else(|error| stop_control(VAS_FREE, "post_free_quiet", error, true));
-                                    let chram = route.ga104_channel_state(bar0, chip, CHID)
-                                        .unwrap_or_else(|error| stop_control(VAS_FREE, "post_free_chram", error, true));
-                                    let sample = control.sample(bar0)
-                                        .unwrap_or_else(|error| stop_control(VAS_FREE, "post_free_fence", error, true));
+                                    wait_child_quiet(session, bar0, &mut clock).unwrap_or_else(
+                                        |error| {
+                                            stop_control(VAS_FREE, "post_free_quiet", error, true)
+                                        },
+                                    );
+                                    let chram = route
+                                        .ga104_channel_state(bar0, chip, CHID)
+                                        .unwrap_or_else(|error| {
+                                            stop_control(VAS_FREE, "post_free_chram", error, true)
+                                        });
+                                    let sample = control.sample(bar0).unwrap_or_else(|error| {
+                                        stop_control(VAS_FREE, "post_free_fence", error, true)
+                                    });
                                     log!("{} complete identified={} chram={:#010x} get={} put={} fence={:#x} guard={:#x} backing=retained root_free=none",
                                         VAS_FREE, identified as u8, chram, sample.gp_get,
                                         sample.gp_put, sample.fence, sample.guard);
                                     #[cfg(feature = "diagnostic-graphics-gr-fresh-free-root")]
                                     {
                                         const ROOT_FREE: &str = "[nvidia.graphics.fresh_root_free]";
-                                        if !identified || chram != 0 || !sample.completed
-                                            || tree.identity().map(|identity| identity.0) != Some(object.client())
+                                        if !identified
+                                            || chram != 0
+                                            || !sample.completed
+                                            || tree.identity().map(|identity| identity.0)
+                                                != Some(object.client())
                                         {
                                             stop_control(ROOT_FREE, "pre_root_free", Error::Gsp("fresh GR VAS free is not qualified for root FREE"), true);
                                         }
                                         log!("{} phase=attempt client={:#x} root={:#x} backing=retained",
                                             ROOT_FREE, object.client(), object.client());
-                                        let freed = session.free_receipt(bar0, &mut clock, object.client(), object.client())
-                                            .unwrap_or_else(|error| stop_control(ROOT_FREE, "rm_free", error, true));
+                                        let freed = session
+                                            .free_receipt(
+                                                bar0,
+                                                &mut clock,
+                                                object.client(),
+                                                object.client(),
+                                            )
+                                            .unwrap_or_else(|error| {
+                                                stop_control(ROOT_FREE, "rm_free", error, true)
+                                            });
                                         let identified = matches!(freed,
                                             sex_gpu_nv::rm::FreeReply::Object { client, object: handle }
                                             if client == object.client() && handle == object.client());
-                                        log!("{} phase=ack identified={} backing=retained", ROOT_FREE, identified as u8);
+                                        log!(
+                                            "{} phase=ack identified={} backing=retained",
+                                            ROOT_FREE,
+                                            identified as u8
+                                        );
                                         if !identified {
                                             stop_control(ROOT_FREE, "root_identity", Error::Gsp("fresh GR root FREE reply did not identify its handle"), true);
                                         }
-                                        wait_child_quiet(session, bar0, &mut clock)
-                                            .unwrap_or_else(|error| stop_control(ROOT_FREE, "post_free_quiet", error, true));
-                                        let chram = route.ga104_channel_state(bar0, chip, CHID)
-                                            .unwrap_or_else(|error| stop_control(ROOT_FREE, "post_free_chram", error, true));
-                                        let sample = control.sample(bar0)
-                                            .unwrap_or_else(|error| stop_control(ROOT_FREE, "post_free_fence", error, true));
+                                        wait_child_quiet(session, bar0, &mut clock).unwrap_or_else(
+                                            |error| {
+                                                stop_control(
+                                                    ROOT_FREE,
+                                                    "post_free_quiet",
+                                                    error,
+                                                    true,
+                                                )
+                                            },
+                                        );
+                                        let chram = route
+                                            .ga104_channel_state(bar0, chip, CHID)
+                                            .unwrap_or_else(|error| {
+                                                stop_control(
+                                                    ROOT_FREE,
+                                                    "post_free_chram",
+                                                    error,
+                                                    true,
+                                                )
+                                            });
+                                        let sample = control.sample(bar0).unwrap_or_else(|error| {
+                                            stop_control(ROOT_FREE, "post_free_fence", error, true)
+                                        });
                                         if chram != 0 || !sample.completed {
                                             stop_control(ROOT_FREE, "post_free_state", Error::Gsp("fresh GR root FREE left channel or fence active"), true);
                                         }
-                                        check_events(session, bar0, &mut clock)
-                                            .unwrap_or_else(|error| stop_control(ROOT_FREE, "post_free_events", error, true));
-                                        graphics_smoke::clean_vtd()
-                                            .unwrap_or_else(|error| stop_control(ROOT_FREE, "post_free_vtd", error, true));
+                                        check_events(session, bar0, &mut clock).unwrap_or_else(
+                                            |error| {
+                                                stop_control(
+                                                    ROOT_FREE,
+                                                    "post_free_events",
+                                                    error,
+                                                    true,
+                                                )
+                                            },
+                                        );
+                                        graphics_smoke::clean_vtd().unwrap_or_else(|error| {
+                                            stop_control(ROOT_FREE, "post_free_vtd", error, true)
+                                        });
                                         log!("{} complete identified={} chram={:#010x} get={} put={} fence={:#x} guard={:#x} backing=retained",
                                             ROOT_FREE, identified as u8, chram, sample.gp_get,
                                             sample.gp_put, sample.fence, sample.guard);
-                                        #[cfg(feature = "diagnostic-graphics-gr-fresh-golden-observe")]
+                                        #[cfg(
+                                            feature = "diagnostic-graphics-gr-fresh-golden-observe"
+                                        )]
                                         {
                                             const GOLDEN: &str = "[nvidia.graphics.golden_observe]";
                                             if _golden_channel != 0xf1f0_0000 {
-                                                stop_control(GOLDEN, "owner", Error::Gsp("fresh golden GR owner changed"), true);
+                                                stop_control(
+                                                    GOLDEN,
+                                                    "owner",
+                                                    Error::Gsp("fresh golden GR owner changed"),
+                                                    true,
+                                                );
                                             }
-                                            let chram = _golden_route.ga104_channel_state(bar0, chip, 0)
-                                                .unwrap_or_else(|error| stop_control(GOLDEN, "chram", error, true));
-                                            check_events(session, bar0, &mut clock)
-                                                .unwrap_or_else(|error| stop_control(GOLDEN, "events", error, true));
-                                            graphics_smoke::clean_vtd()
-                                                .unwrap_or_else(|error| stop_control(GOLDEN, "vtd", error, true));
+                                            let chram = _golden_route
+                                                .ga104_channel_state(bar0, chip, 0)
+                                                .unwrap_or_else(|error| {
+                                                    stop_control(GOLDEN, "chram", error, true)
+                                                });
+                                            check_events(session, bar0, &mut clock).unwrap_or_else(
+                                                |error| stop_control(GOLDEN, "events", error, true),
+                                            );
+                                            graphics_smoke::clean_vtd().unwrap_or_else(|error| {
+                                                stop_control(GOLDEN, "vtd", error, true)
+                                            });
                                             log!("{} complete client={:#x} channel={:#x} runlist={} chid=0 chram={:#010x} lease=ready submission=none backing=retained",
                                                 GOLDEN, rm_tree::FRESH_CLIENT, _golden_channel,
                                                 _golden_route.runlist, chram);
-                                            #[cfg(feature = "diagnostic-graphics-gr-fresh-golden-free")]
+                                            #[cfg(
+                                                feature = "diagnostic-graphics-gr-fresh-golden-free"
+                                            )]
                                             {
                                                 const FREE: &str = "[nvidia.graphics.golden_free]";
                                                 if chram != 0 {
@@ -759,87 +1046,221 @@ fn probe_compute_child(
                                                 }
                                                 log!("{} phase=attempt client={:#x} channel={:#x} chram=0 submission=none backing=retained",
                                                     FREE, rm_tree::FRESH_CLIENT, _golden_channel);
-                                                let reply = session.free_receipt(bar0, &mut clock,
-                                                    rm_tree::FRESH_CLIENT, _golden_channel)
-                                                    .unwrap_or_else(|error| stop_control(FREE, "rm_free", error, true));
+                                                let reply = session
+                                                    .free_receipt(
+                                                        bar0,
+                                                        &mut clock,
+                                                        rm_tree::FRESH_CLIENT,
+                                                        _golden_channel,
+                                                    )
+                                                    .unwrap_or_else(|error| {
+                                                        stop_control(FREE, "rm_free", error, true)
+                                                    });
                                                 if !matches!(reply, sex_gpu_nv::rm::FreeReply::Object { client, object }
                                                     if client == rm_tree::FRESH_CLIENT && object == _golden_channel)
                                                 {
                                                     stop_control(FREE, "identity", Error::Gsp("golden GR channel FREE reply did not identify its handle"), true);
                                                 }
                                                 wait_child_quiet(session, bar0, &mut clock)
-                                                    .unwrap_or_else(|error| stop_control(FREE, "post_free_quiet", error, true));
-                                                let after = _golden_route.ga104_channel_state(bar0, chip, 0)
-                                                    .unwrap_or_else(|error| stop_control(FREE, "post_free_chram", error, true));
+                                                    .unwrap_or_else(|error| {
+                                                        stop_control(
+                                                            FREE,
+                                                            "post_free_quiet",
+                                                            error,
+                                                            true,
+                                                        )
+                                                    });
+                                                let after = _golden_route
+                                                    .ga104_channel_state(bar0, chip, 0)
+                                                    .unwrap_or_else(|error| {
+                                                        stop_control(
+                                                            FREE,
+                                                            "post_free_chram",
+                                                            error,
+                                                            true,
+                                                        )
+                                                    });
                                                 if after != 0 {
                                                     stop_control(FREE, "post_free_state", Error::Gsp("golden GR channel remained resident after FREE"), true);
                                                 }
                                                 check_events(session, bar0, &mut clock)
-                                                    .unwrap_or_else(|error| stop_control(FREE, "post_free_events", error, true));
-                                                graphics_smoke::clean_vtd()
-                                                    .unwrap_or_else(|error| stop_control(FREE, "post_free_vtd", error, true));
+                                                    .unwrap_or_else(|error| {
+                                                        stop_control(
+                                                            FREE,
+                                                            "post_free_events",
+                                                            error,
+                                                            true,
+                                                        )
+                                                    });
+                                                graphics_smoke::clean_vtd().unwrap_or_else(
+                                                    |error| {
+                                                        stop_control(
+                                                            FREE,
+                                                            "post_free_vtd",
+                                                            error,
+                                                            true,
+                                                        )
+                                                    },
+                                                );
                                                 log!("{} complete client={:#x} channel={:#x} identified=1 chram={:#010x} backing=retained vas_free=none",
                                                     FREE, rm_tree::FRESH_CLIENT, _golden_channel, after);
-                                                #[cfg(feature = "diagnostic-graphics-gr-fresh-golden-vas-free")]
+                                                #[cfg(
+                                                    feature = "diagnostic-graphics-gr-fresh-golden-vas-free"
+                                                )]
                                                 {
-                                                    const VAS_FREE: &str = "[nvidia.graphics.golden_vas_free]";
+                                                    const VAS_FREE: &str =
+                                                        "[nvidia.graphics.golden_vas_free]";
                                                     if _golden_vas.attached_identity()
-                                                        != Some((rm_tree::FRESH_CLIENT, r535_vas::VAS_HANDLE))
+                                                        != Some((
+                                                            rm_tree::FRESH_CLIENT,
+                                                            r535_vas::VAS_HANDLE,
+                                                        ))
                                                     {
-                                                        stop_control(VAS_FREE, "identity", Error::Gsp("golden GR VAS identity changed"), true);
+                                                        stop_control(
+                                                            VAS_FREE,
+                                                            "identity",
+                                                            Error::Gsp(
+                                                                "golden GR VAS identity changed",
+                                                            ),
+                                                            true,
+                                                        );
                                                     }
                                                     log!("{} phase=attempt client={:#x} vas={:#x} golden_channel=freed backing=retained",
                                                         VAS_FREE, rm_tree::FRESH_CLIENT, r535_vas::VAS_HANDLE);
-                                                    let reply = session.free_receipt(bar0, &mut clock,
-                                                        rm_tree::FRESH_CLIENT, r535_vas::VAS_HANDLE)
-                                                        .unwrap_or_else(|error| stop_control(VAS_FREE, "rm_free", error, true));
+                                                    let reply = session
+                                                        .free_receipt(
+                                                            bar0,
+                                                            &mut clock,
+                                                            rm_tree::FRESH_CLIENT,
+                                                            r535_vas::VAS_HANDLE,
+                                                        )
+                                                        .unwrap_or_else(|error| {
+                                                            stop_control(
+                                                                VAS_FREE, "rm_free", error, true,
+                                                            )
+                                                        });
                                                     if !matches!(reply, sex_gpu_nv::rm::FreeReply::Object { client, object }
                                                         if client == rm_tree::FRESH_CLIENT && object == r535_vas::VAS_HANDLE)
                                                     {
                                                         stop_control(VAS_FREE, "free_identity", Error::Gsp("golden GR VAS FREE reply did not identify its handle"), true);
                                                     }
                                                     wait_child_quiet(session, bar0, &mut clock)
-                                                        .unwrap_or_else(|error| stop_control(VAS_FREE, "post_free_quiet", error, true));
-                                                    let after = _golden_route.ga104_channel_state(bar0, chip, 0)
-                                                        .unwrap_or_else(|error| stop_control(VAS_FREE, "post_free_chram", error, true));
+                                                        .unwrap_or_else(|error| {
+                                                            stop_control(
+                                                                VAS_FREE,
+                                                                "post_free_quiet",
+                                                                error,
+                                                                true,
+                                                            )
+                                                        });
+                                                    let after = _golden_route
+                                                        .ga104_channel_state(bar0, chip, 0)
+                                                        .unwrap_or_else(|error| {
+                                                            stop_control(
+                                                                VAS_FREE,
+                                                                "post_free_chram",
+                                                                error,
+                                                                true,
+                                                            )
+                                                        });
                                                     if after != 0 {
                                                         stop_control(VAS_FREE, "post_free_state", Error::Gsp("golden GR channel resident after VAS FREE"), true);
                                                     }
                                                     check_events(session, bar0, &mut clock)
-                                                        .unwrap_or_else(|error| stop_control(VAS_FREE, "post_free_events", error, true));
-                                                    graphics_smoke::clean_vtd()
-                                                        .unwrap_or_else(|error| stop_control(VAS_FREE, "post_free_vtd", error, true));
+                                                        .unwrap_or_else(|error| {
+                                                            stop_control(
+                                                                VAS_FREE,
+                                                                "post_free_events",
+                                                                error,
+                                                                true,
+                                                            )
+                                                        });
+                                                    graphics_smoke::clean_vtd().unwrap_or_else(
+                                                        |error| {
+                                                            stop_control(
+                                                                VAS_FREE,
+                                                                "post_free_vtd",
+                                                                error,
+                                                                true,
+                                                            )
+                                                        },
+                                                    );
                                                     log!("{} complete client={:#x} vas={:#x} identified=1 chram={:#010x} backing=retained root_free=none",
                                                         VAS_FREE, rm_tree::FRESH_CLIENT, r535_vas::VAS_HANDLE, after);
-                                                    #[cfg(feature = "diagnostic-graphics-gr-fresh-golden-root-free")]
+                                                    #[cfg(
+                                                        feature = "diagnostic-graphics-gr-fresh-golden-root-free"
+                                                    )]
                                                     {
-                                                        const ROOT_FREE: &str = "[nvidia.graphics.golden_root_free]";
-                                                        if golden_tree.identity().map(|identity| identity.0)
+                                                        const ROOT_FREE: &str =
+                                                            "[nvidia.graphics.golden_root_free]";
+                                                        if golden_tree
+                                                            .identity()
+                                                            .map(|identity| identity.0)
                                                             != Some(rm_tree::FRESH_CLIENT)
                                                         {
                                                             stop_control(ROOT_FREE, "root_identity", Error::Gsp("golden GR root identity changed"), true);
                                                         }
                                                         log!("{} phase=attempt client={:#x} root={:#x} golden_vas=freed chram=0 backing=retained",
                                                             ROOT_FREE, rm_tree::FRESH_CLIENT, rm_tree::FRESH_CLIENT);
-                                                        let reply = session.free_receipt(bar0, &mut clock,
-                                                            rm_tree::FRESH_CLIENT, rm_tree::FRESH_CLIENT)
-                                                            .unwrap_or_else(|error| stop_control(ROOT_FREE, "rm_free", error, true));
+                                                        let reply = session
+                                                            .free_receipt(
+                                                                bar0,
+                                                                &mut clock,
+                                                                rm_tree::FRESH_CLIENT,
+                                                                rm_tree::FRESH_CLIENT,
+                                                            )
+                                                            .unwrap_or_else(|error| {
+                                                                stop_control(
+                                                                    ROOT_FREE, "rm_free", error,
+                                                                    true,
+                                                                )
+                                                            });
                                                         if !matches!(reply, sex_gpu_nv::rm::FreeReply::Object { client, object }
                                                             if client == rm_tree::FRESH_CLIENT && object == rm_tree::FRESH_CLIENT)
                                                         {
                                                             stop_control(ROOT_FREE, "free_identity", Error::Gsp("golden GR root FREE reply did not identify its handle"), true);
                                                         }
                                                         wait_child_quiet(session, bar0, &mut clock)
-                                                            .unwrap_or_else(|error| stop_control(ROOT_FREE, "post_free_quiet", error, true));
-                                                        let after = _golden_route.ga104_channel_state(bar0, chip, 0)
-                                                            .unwrap_or_else(|error| stop_control(ROOT_FREE, "post_free_chram", error, true));
+                                                            .unwrap_or_else(|error| {
+                                                                stop_control(
+                                                                    ROOT_FREE,
+                                                                    "post_free_quiet",
+                                                                    error,
+                                                                    true,
+                                                                )
+                                                            });
+                                                        let after = _golden_route
+                                                            .ga104_channel_state(bar0, chip, 0)
+                                                            .unwrap_or_else(|error| {
+                                                                stop_control(
+                                                                    ROOT_FREE,
+                                                                    "post_free_chram",
+                                                                    error,
+                                                                    true,
+                                                                )
+                                                            });
                                                         if after != 0 {
                                                             stop_control(ROOT_FREE, "post_free_state", Error::Gsp("golden GR channel resident after root FREE"), true);
                                                         }
                                                         check_events(session, bar0, &mut clock)
-                                                            .unwrap_or_else(|error| stop_control(ROOT_FREE, "post_free_events", error, true));
-                                                        graphics_smoke::clean_vtd()
-                                                            .unwrap_or_else(|error| stop_control(ROOT_FREE, "post_free_vtd", error, true));
+                                                            .unwrap_or_else(|error| {
+                                                                stop_control(
+                                                                    ROOT_FREE,
+                                                                    "post_free_events",
+                                                                    error,
+                                                                    true,
+                                                                )
+                                                            });
+                                                        graphics_smoke::clean_vtd().unwrap_or_else(
+                                                            |error| {
+                                                                stop_control(
+                                                                    ROOT_FREE,
+                                                                    "post_free_vtd",
+                                                                    error,
+                                                                    true,
+                                                                )
+                                                            },
+                                                        );
                                                         log!("{} complete client={:#x} root={:#x} identified=1 chram={:#010x} backing=retained gsp=retained",
                                                             ROOT_FREE, rm_tree::FRESH_CLIENT, rm_tree::FRESH_CLIENT, after);
                                                     }
@@ -857,9 +1278,13 @@ fn probe_compute_child(
                 {
                     const C7C0: &str = "[nvidia.compute.fresh_c7c0]";
                     const OBJECT: u32 = 0xbeff_00c0;
-                    let promoted = owner.promoted_identity().unwrap_or_else(|| stop(
-                        C7C0, "promotion_identity", Error::Gsp("fresh GR child promotion missing"),
-                    ));
+                    let promoted = owner.promoted_identity().unwrap_or_else(|| {
+                        stop(
+                            C7C0,
+                            "promotion_identity",
+                            Error::Gsp("fresh GR child promotion missing"),
+                        )
+                    });
                     log!(
                         "{} phase=c7c0_attempt client={:#x} vas={:#x} channel={:#x} object={:#x} chram_before={:#010x}",
                         C7C0, scheduled.client(), r535_vas::VAS_HANDLE, scheduled.channel(),
@@ -869,9 +1294,10 @@ fn probe_compute_child(
                         .unwrap_or_else(|error| stop(C7C0, "pre_c7c0_events", error));
                     // SAFETY: both receipts refer to the same live adopted child,
                     // with its channel, context, VAS and backing retained through park.
-                    let object = unsafe { session.alloc_compute_object(
-                        bar0, &mut clock, scheduled, promoted, OBJECT
-                    ) }.unwrap_or_else(|error| stop(C7C0, "c7c0_alloc", error));
+                    let object = unsafe {
+                        session.alloc_compute_object(bar0, &mut clock, scheduled, promoted, OBJECT)
+                    }
+                    .unwrap_or_else(|error| stop(C7C0, "c7c0_alloc", error));
                     log!(
                         "{} phase=c7c0_reply client={:#x} channel={:#x} object={:#x} class=0xc7c0 status=0 params=0 body=32 echo=exact correlated=1",
                         C7C0, object.client(), object.channel(), object.object()
@@ -893,9 +1319,9 @@ fn probe_compute_child(
                         #[cfg(feature = "diagnostic-compute-gr-fresh-token")]
                         check_events(session, bar0, &mut clock)
                             .unwrap_or_else(|error| stop(TOKEN, "before_events", error));
-                        let (gp_get, gp_put) = owner.observe_fresh_compute_userd(
-                            &reservation, &route, object
-                        ).unwrap_or_else(|error| stop(USERD, "observe_userd", error));
+                        let (gp_get, gp_put) = owner
+                            .observe_fresh_compute_userd(&reservation, &route, object)
+                            .unwrap_or_else(|error| stop(USERD, "observe_userd", error));
                         #[cfg(not(feature = "diagnostic-compute-gr-fresh-token"))]
                         log!(
                             "{} complete client={:#x} vas={:#x} channel={:#x} object={:#x} runlist={} chid={} chram={:#010x} gp_get={} gp_put={} token_rpc=none backing=retained submission=none",
@@ -906,56 +1332,78 @@ fn probe_compute_child(
                         {
                             let chram_before = bar0.read(chram);
                             super::token_serial::owner(
-                                TOKEN, object.client(), r535_vas::VAS_HANDLE, object.channel(),
-                                object.object(), (route.runlist, CHID), sex_pdx::write_serial_record
+                                TOKEN,
+                                object.client(),
+                                r535_vas::VAS_HANDLE,
+                                object.channel(),
+                                object.object(),
+                                (route.runlist, CHID),
+                                sex_pdx::write_serial_record,
                             );
                             super::token_serial::state(
-                                TOKEN, "before", chram_before, Some((gp_get, gp_put)),
-                                sex_pdx::write_serial_record
+                                TOKEN,
+                                "before",
+                                chram_before,
+                                Some((gp_get, gp_put)),
+                                sex_pdx::write_serial_record,
                             );
-                            if route.runlist >= 128 || (gp_get, gp_put) != (0, 0)
+                            if route.runlist >= 128
+                                || (gp_get, gp_put) != (0, 0)
                                 || !sex_gpu_nv::fifo::gr_channel_ready(chram_before)
                                     .unwrap_or_else(|error| stop(TOKEN, "before_chram", error))
                             {
-                                stop(TOKEN, "before_state", Error::Gsp("fresh GR token requires idle empty channel"));
+                                stop(
+                                    TOKEN,
+                                    "before_state",
+                                    Error::Gsp("fresh GR token requires idle empty channel"),
+                                );
                             }
                             let pf_candidate = (route.runlist << 16) | u32::from(CHID);
                             let mut trace = sex_gpu_nv::rm::WorkSubmitTokenTrace::new(
-                                object.client(), object.channel()
+                                object.client(),
+                                object.channel(),
                             );
                             log!(
                                 "{} phase=token_request function=76 command=0xc36f0108 pf_candidate={:#010x} layer=rm_body",
                                 TOKEN, pf_candidate
                             );
                             super::token_serial::body(
-                                TOKEN, "request", Some(trace.request().len()), Some(trace.request()),
-                                sex_pdx::write_serial_record
+                                TOKEN,
+                                "request",
+                                Some(trace.request().len()),
+                                Some(trace.request()),
+                                sex_pdx::write_serial_record,
                             );
                             // This control may generate internal token state. No
                             // subsequent operation publishes work or consumes it.
-                            let result = session.channel_work_submit_token_observed(
-                                bar0, &mut clock, &mut trace
-                            );
+                            let result = session
+                                .channel_work_submit_token_observed(bar0, &mut clock, &mut trace);
                             // Sample immediately after the RPC, before serial
                             // output delays either read. Preserve the trace even
                             // if the USERD observation itself fails.
-                            let userd_after = owner.observe_fresh_compute_userd(
-                                &reservation, &route, object
-                            );
+                            let userd_after =
+                                owner.observe_fresh_compute_userd(&reservation, &route, object);
                             let chram_after = bar0.read(chram);
                             log!("{} phase=token_reply layer=rm_body", TOKEN);
                             super::token_serial::body(
-                                TOKEN, "reply", trace.reply_len(), trace.reply(),
-                                sex_pdx::write_serial_record
+                                TOKEN,
+                                "reply",
+                                trace.reply_len(),
+                                trace.reply(),
+                                sex_pdx::write_serial_record,
                             );
                             log!("{} phase=token_result result={:x?}", TOKEN, result);
                             let (get_after, put_after) = userd_after
                                 .unwrap_or_else(|error| stop(TOKEN, "after_userd", error));
                             super::token_serial::state(
-                                TOKEN, "after", chram_after, Some((get_after, put_after)),
-                                sex_pdx::write_serial_record
+                                TOKEN,
+                                "after",
+                                chram_after,
+                                Some((get_after, put_after)),
+                                sex_pdx::write_serial_record,
                             );
-                            let token = result.unwrap_or_else(|error| stop(TOKEN, "token_rpc", error));
+                            let token =
+                                result.unwrap_or_else(|error| stop(TOKEN, "token_rpc", error));
                             let conflict = token != 0 && token != pf_candidate;
                             if conflict {
                                 log!(
@@ -976,7 +1424,11 @@ fn probe_compute_child(
                                 || !sex_gpu_nv::fifo::gr_channel_ready(chram_after)
                                     .unwrap_or_else(|error| stop(TOKEN, "after_chram", error))
                             {
-                                stop(TOKEN, "after_state", Error::Gsp("GR state changed after token query"));
+                                stop(
+                                    TOKEN,
+                                    "after_state",
+                                    Error::Gsp("GR state changed after token query"),
+                                );
                             }
                             #[cfg(not(feature = "diagnostic-compute-gr-fresh-control"))]
                             log!(
@@ -987,24 +1439,42 @@ fn probe_compute_child(
                             {
                                 const CONTROL: &str = "[nvidia.compute.fresh_control]";
                                 super::token_serial::control_attempt(
-                                    CONTROL, object.channel(), route.runlist, CHID, pf_candidate,
-                                    sex_pdx::write_serial_record
+                                    CONTROL,
+                                    object.channel(),
+                                    route.runlist,
+                                    CHID,
+                                    pf_candidate,
+                                    sex_pdx::write_serial_record,
                                 );
-                                check_events(session, bar0, &mut clock)
-                                    .unwrap_or_else(|error| stop(CONTROL, "pre_control_events", error));
+                                check_events(session, bar0, &mut clock).unwrap_or_else(|error| {
+                                    stop(CONTROL, "pre_control_events", error)
+                                });
                                 // SAFETY: the fresh VAS, admitted object, token and
                                 // host reservation still refer to this child. All
                                 // owners remain live through the terminal park.
-                                let control = unsafe { owner.submit_fresh_compute_control(
-                                    bar0, chip, &vas, &reservation, &route, object, token
-                                ) }.unwrap_or_else(|error| stop_control(CONTROL, "publication", error, false));
+                                let control = unsafe {
+                                    owner.submit_fresh_compute_control(
+                                        bar0,
+                                        chip,
+                                        &vas,
+                                        &reservation,
+                                        &route,
+                                        object,
+                                        token,
+                                    )
+                                }
+                                .unwrap_or_else(|error| {
+                                    stop_control(CONTROL, "publication", error, false)
+                                });
                                 let started = sex_pdx::get_ticks();
                                 log!(
                                     "{} phase=control_published slot=0 entry={:#018x} push_bytes=32 put=1 shader_dispatches=0",
                                     CONTROL, control.ring_entry()
                                 );
-                                wait_fresh_control(CONTROL, session, bar0, &mut clock, &control,
-                                    started, chip, &route);
+                                wait_fresh_control(
+                                    CONTROL, session, bar0, &mut clock, &control, started, chip,
+                                    &route,
+                                );
                                 log!(
                                     "{} complete c7c0=allocated shader_dispatches=0 backing=retained submission=control_fenced",
                                     CONTROL
@@ -1017,7 +1487,15 @@ fn probe_compute_child(
             }
         }
     }
-    core::hint::black_box((&owner, &tree, &vas, &tables, &image, &channels, &reservation));
+    core::hint::black_box((
+        &owner,
+        &tree,
+        &vas,
+        &tables,
+        &image,
+        &channels,
+        &reservation,
+    ));
     park()
 }
 
@@ -1060,7 +1538,8 @@ fn prepare<'a>(
     ),
     Error,
 > {
-    let route = graphics_smoke::preflight(session, bar0, report, chip, info, vendor, product, bars)?;
+    let route =
+        graphics_smoke::preflight(session, bar0, report, chip, info, vendor, product, bars)?;
     let host = qualify_boot_copy_pool(info, report)?;
     let display = session.display_static_info(bar0, clock, info)?;
     let heads = session.ga104_head_modes(bar0, clock, chip, info, &display)?;
@@ -1187,26 +1666,35 @@ fn stop(label: &str, phase: &str, error: Error) -> ! {
     park()
 }
 
-
 #[cfg(any(
     feature = "diagnostic-compute-gr-fresh-control",
     feature = "diagnostic-graphics-gr-fresh-control",
 ))]
 #[allow(clippy::too_many_arguments)]
 fn wait_fresh_control(
-    label: &str, session: &mut Session<'_, '_>, bar0: &mut Bar0,
-    clock: &mut super::vtd_guard::GuardClock, control: &sex_gpu_nv::gr_compute_control::GrControl<'_>,
-    started: u64, chip: Chip, route: &GrRoute,
+    label: &str,
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    clock: &mut super::vtd_guard::GuardClock,
+    control: &sex_gpu_nv::gr_compute_control::GrControl<'_>,
+    started: u64,
+    chip: Chip,
+    route: &GrRoute,
 ) {
-    use super::{compute_child::CHID, vtd_guard::{check_events, QUIET_MS}};
+    use super::{
+        compute_child::CHID,
+        vtd_guard::{check_events, QUIET_MS},
+    };
 
     let mut quiet_since = None;
     loop {
         check_events(session, bar0, clock)
             .unwrap_or_else(|error| stop_control(label, "control_events", error, true));
-        let sample = control.sample(bar0)
+        let sample = control
+            .sample(bar0)
             .unwrap_or_else(|error| stop_control(label, "control_fence", error, true));
-        let chram = route.ga104_channel_state(bar0, chip, CHID)
+        let chram = route
+            .ga104_channel_state(bar0, chip, CHID)
             .unwrap_or_else(|error| stop_control(label, "control_chram", error, true));
         let idle = sex_gpu_nv::fifo::gr_channel_fence_quiet(chram)
             .unwrap_or_else(|error| stop_control(label, "control_chram", error, true));
@@ -1240,7 +1728,12 @@ fn wait_fresh_control(
                 }
                 Err(error) => log!("{} phase=control_timeout_runlist error={:?}", label, error),
             }
-            stop_control(label, "control_wait", Error::Gsp("fresh GR control completion timeout"), true);
+            stop_control(
+                label,
+                "control_wait",
+                Error::Gsp("fresh GR control completion timeout"),
+                true,
+            );
         }
         if sample.completed && idle {
             let since = *quiet_since.get_or_insert(now);
@@ -1254,7 +1747,8 @@ fn wait_fresh_control(
         } else {
             quiet_since = None;
         }
-        clock.pause()
+        clock
+            .pause()
             .unwrap_or_else(|error| stop_control(label, "control_wait", error, true));
     }
 }
@@ -1263,22 +1757,29 @@ fn wait_fresh_control(
 /// never releases the fresh GR channel's DMA or RM object backing.
 #[cfg(feature = "diagnostic-graphics-gr-fresh-stop")]
 fn stop_fresh_gr_channel(
-    session: &mut Session<'_, '_>, bar0: &mut Bar0,
-    clock: &mut super::vtd_guard::GuardClock, client: u32, channel: u32,
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    clock: &mut super::vtd_guard::GuardClock,
+    client: u32,
+    channel: u32,
 ) -> Result<(), Error> {
     use sex_gpu_nv::rm;
     const STOP_CHANNEL: u32 = 0xa06f_0112;
     let mut request = [0u8; rm::CONTROL_HDR + 1];
     rm::control_request(&mut request, client, channel, STOP_CHANNEL, &[0]);
     let reply = session.call(bar0, clock, rm::FN_GSP_RM_CONTROL, &request)?;
-    if reply.len() != request.len() || reply.get(..12) != Some(&request[..12])
+    if reply.len() != request.len()
+        || reply.get(..12) != Some(&request[..12])
         || reply.get(16..) != Some(&request[16..])
     {
         return Err(Error::Gsp("uncorrelated fresh GR STOP_CHANNEL reply"));
     }
     let status = u32::from_le_bytes(reply[12..16].try_into().unwrap());
     if status != 0 {
-        return Err(Error::Rm { what: STOP_CHANNEL, status });
+        return Err(Error::Rm {
+            what: STOP_CHANNEL,
+            status,
+        });
     }
     if session.first_fault().is_some() {
         return Err(Error::Gsp("GSP fault during fresh GR channel stop"));
@@ -1291,11 +1792,17 @@ fn stop_fresh_gr_channel(
     feature = "diagnostic-graphics-gr-fresh-control",
 ))]
 fn stop_control(label: &str, phase: &str, error: Error, published: bool) -> ! {
-    let submission = if published { "control_published" } else { "uncertain" };
+    let submission = if published {
+        "control_published"
+    } else {
+        "uncertain"
+    };
     log!("{} phase=control_error reason={:?}", label, error);
     log!(
         "{} stopped phase={} backing=retained submission={}",
-        label, phase, submission
+        label,
+        phase,
+        submission
     );
     park()
 }

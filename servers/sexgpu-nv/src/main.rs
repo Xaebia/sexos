@@ -24,39 +24,88 @@
 #![no_std]
 #![no_main]
 
-#[cfg(all(feature = "diagnostic-vram-alloc", any(feature = "diagnostic-sysmem-copy", feature = "diagnostic-gsp-reload")))]
+#[cfg(all(
+    feature = "diagnostic-vram-alloc",
+    any(feature = "diagnostic-sysmem-copy", feature = "diagnostic-gsp-reload")
+))]
 compile_error!("diagnostic-vram-alloc requires an allocation-only GPU build");
-#[cfg(all(feature = "diagnostic-vram-memlist", any(feature = "diagnostic-vram-alloc", feature = "diagnostic-sysmem-copy", feature = "diagnostic-gsp-reload")))]
+#[cfg(all(
+    feature = "diagnostic-vram-memlist",
+    any(
+        feature = "diagnostic-vram-alloc",
+        feature = "diagnostic-sysmem-copy",
+        feature = "diagnostic-gsp-reload"
+    )
+))]
 compile_error!("diagnostic-vram-memlist requires a standalone fresh GPU build");
-#[cfg(all(feature = "diagnostic-vram-roundtrip", any(feature = "diagnostic-sysmem-sweep", feature = "diagnostic-gsp-reload")))]
+#[cfg(all(
+    feature = "diagnostic-vram-roundtrip",
+    any(feature = "diagnostic-sysmem-sweep", feature = "diagnostic-gsp-reload")
+))]
 compile_error!("diagnostic-vram-roundtrip requires one fresh copy generation");
-#[cfg(all(feature = "diagnostic-gr-preflight", any(feature = "diagnostic-compute-admission", feature = "diagnostic-sysmem-copy", feature = "diagnostic-gsp-reload", feature = "diagnostic-vram-alloc", feature = "diagnostic-vram-memlist")))]
+#[cfg(all(
+    feature = "diagnostic-gr-preflight",
+    any(
+        feature = "diagnostic-compute-admission",
+        feature = "diagnostic-sysmem-copy",
+        feature = "diagnostic-gsp-reload",
+        feature = "diagnostic-vram-alloc",
+        feature = "diagnostic-vram-memlist"
+    )
+))]
 compile_error!("diagnostic-gr-preflight requires its own fresh, read-only GPU build");
-#[cfg(all(feature = "diagnostic-compute-admission", any(feature = "diagnostic-gr-preflight", feature = "diagnostic-sysmem-copy", feature = "diagnostic-vram-memlist", feature = "diagnostic-vram-alloc", feature = "diagnostic-gsp-reload")))]
+#[cfg(all(
+    feature = "diagnostic-compute-admission",
+    any(
+        feature = "diagnostic-gr-preflight",
+        feature = "diagnostic-sysmem-copy",
+        feature = "diagnostic-vram-memlist",
+        feature = "diagnostic-vram-alloc",
+        feature = "diagnostic-gsp-reload"
+    )
+))]
 compile_error!("diagnostic-compute-admission requires an exclusive fresh GPU epoch");
-#[cfg(all(feature = "diagnostic-compute-admission", not(feature = "diagnostic-ga104-flush-page")))]
+#[cfg(all(
+    feature = "diagnostic-compute-admission",
+    not(feature = "diagnostic-ga104-flush-page")
+))]
 compile_error!("diagnostic-compute-admission requires the GA104 flush page");
-#[cfg(all(feature = "diagnostic-hdmi-prepare", any(
-    feature = "diagnostic-compute-admission", feature = "diagnostic-sysmem-copy",
-    feature = "diagnostic-gr-preflight", feature = "diagnostic-vram-alloc",
-    feature = "diagnostic-vram-memlist", feature = "diagnostic-gsp-reload",
-)))]
+#[cfg(all(
+    feature = "diagnostic-hdmi-prepare",
+    any(
+        feature = "diagnostic-compute-admission",
+        feature = "diagnostic-sysmem-copy",
+        feature = "diagnostic-gr-preflight",
+        feature = "diagnostic-vram-alloc",
+        feature = "diagnostic-vram-memlist",
+        feature = "diagnostic-gsp-reload",
+    )
+))]
 compile_error!("diagnostic-hdmi-prepare requires its own fresh GA104 GPU epoch");
-#[cfg(all(feature = "diagnostic-hdmi-notifier-isolation", feature = "diagnostic-hdmi-scanout"))]
+#[cfg(all(
+    feature = "diagnostic-hdmi-notifier-isolation",
+    feature = "diagnostic-hdmi-scanout"
+))]
 compile_error!("isolated HDMI notifier trial cannot submit scanout");
 
-#[cfg(all(feature = "diagnostic-graphics-gr-control", any(
-    feature = "diagnostic-compute-gr-control",
-    feature = "diagnostic-gsp-empty-start",
-    feature = "diagnostic-hdmi-rm-inventory",
-)))]
+#[cfg(all(
+    feature = "diagnostic-graphics-gr-control",
+    any(
+        feature = "diagnostic-compute-gr-control",
+        feature = "diagnostic-gsp-empty-start",
+        feature = "diagnostic-hdmi-rm-inventory",
+    )
+))]
 compile_error!("diagnostic-graphics-gr-control requires an exclusive fresh C797 diagnostic");
 
-#[cfg(all(feature = "diagnostic-gr-golden-fresh-vas", any(
-    feature = "diagnostic-gr-golden",
-    feature = "diagnostic-gsp-empty-start",
-    feature = "diagnostic-hdmi-rm-inventory",
-)))]
+#[cfg(all(
+    feature = "diagnostic-gr-golden-fresh-vas",
+    any(
+        feature = "diagnostic-gr-golden",
+        feature = "diagnostic-gsp-empty-start",
+        feature = "diagnostic-hdmi-rm-inventory",
+    )
+))]
 compile_error!("diagnostic-gr-golden-fresh-vas requires a standalone GA104 VAS capture");
 
 #[cfg(all(
@@ -65,56 +114,95 @@ compile_error!("diagnostic-gr-golden-fresh-vas requires a standalone GA104 VAS c
 ))]
 compile_error!("fresh golden C56F-only and promotion diagnostics are mutually exclusive");
 
-#[cfg(all(feature = "diagnostic-graphics-gr-fresh-c797", feature = "diagnostic-compute-gr-fresh-c7c0"))]
+#[cfg(all(
+    feature = "diagnostic-graphics-gr-fresh-c797",
+    feature = "diagnostic-compute-gr-fresh-c7c0"
+))]
 compile_error!("fresh C797 and C7C0 allocation diagnostics are mutually exclusive");
 
 extern crate alloc;
-mod hdmi_probe;
-#[cfg(feature = "diagnostic-hdmi-prepare")]
-mod hdmi_prepare;
-#[cfg(feature = "diagnostic-hdmi-raw-push")]
-mod hdmi_raw_push;
-#[cfg(feature = "diagnostic-compute-admission")]
-mod compute_smoke;
-#[cfg(any(feature = "diagnostic-vram-roundtrip", feature = "diagnostic-hdmi-desktop-ce2"))]
-mod copy_preflight;
-mod inventory;
-#[cfg(feature = "diagnostic-gr-preflight")]
-mod graphics_smoke;
-#[cfg(feature = "diagnostic-gr-golden")]
-mod graphics_golden;
-#[cfg(feature = "diagnostic-gr-golden-fresh-vas")]
-mod graphics_fresh_vas;
-#[cfg(any(
-    feature = "diagnostic-compute-gr-fresh-token",
-    feature = "diagnostic-graphics-gr-fresh-control",
-))]
-mod token_serial;
+#[cfg(feature = "diagnostic-boot-vtd-samples")]
+mod boot_vtd;
 #[cfg(any(
     feature = "diagnostic-compute-gr-child",
     feature = "diagnostic-compute-gr-fresh-c56f",
 ))]
 mod compute_child;
-#[cfg(feature = "diagnostic-boot-vtd-samples")]
-mod boot_vtd;
+#[cfg(feature = "diagnostic-compute-admission")]
+mod compute_smoke;
+#[cfg(any(
+    feature = "diagnostic-vram-roundtrip",
+    feature = "diagnostic-hdmi-desktop-ce2"
+))]
+mod copy_preflight;
+#[cfg(any(
+    all(
+        feature = "diagnostic-sysmem-copy",
+        not(feature = "diagnostic-gsp-reload")
+    ),
+    feature = "diagnostic-hdmi-desktop-ce2"
+))]
+mod copy_route;
+#[cfg(all(
+    feature = "diagnostic-sysmem-sweep",
+    not(feature = "diagnostic-gsp-reload")
+))]
+mod copy_status;
+#[cfg(all(
+    feature = "diagnostic-sysmem-sweep",
+    not(feature = "diagnostic-gsp-reload")
+))]
+mod copy_sweep;
+#[cfg(feature = "diagnostic-gr-golden-fresh-vas")]
+mod graphics_fresh_vas;
+#[cfg(feature = "diagnostic-gr-golden")]
+mod graphics_golden;
+#[cfg(feature = "diagnostic-gr-preflight")]
+mod graphics_smoke;
+#[cfg(feature = "diagnostic-hdmi-prepare")]
+mod hdmi_prepare;
+mod hdmi_probe;
+#[cfg(feature = "diagnostic-hdmi-raw-push")]
+mod hdmi_raw_push;
+mod inventory;
+#[cfg(any(
+    feature = "diagnostic-gsp-reload",
+    feature = "diagnostic-copy-gsp-unload"
+))]
+mod reload;
+#[cfg(feature = "diagnostic-hdmi-scdc-readback")]
+mod scdc_readback;
+#[cfg(all(
+    feature = "diagnostic-sysmem-copy",
+    not(feature = "diagnostic-gsp-reload")
+))]
+mod sysmem_copy;
+#[cfg(any(
+    feature = "diagnostic-compute-gr-fresh-token",
+    feature = "diagnostic-graphics-gr-fresh-control",
+))]
+mod token_serial;
 #[cfg(feature = "diagnostic-vram-alloc")]
 mod vram_alloc;
-#[cfg(any(feature = "diagnostic-vram-memlist", feature = "diagnostic-vram-roundtrip"))]
+#[cfg(any(
+    feature = "diagnostic-vram-memlist",
+    feature = "diagnostic-vram-roundtrip"
+))]
 mod vram_memlist;
-#[cfg(any(feature = "diagnostic-vram-alloc", feature = "diagnostic-vram-memlist", feature = "diagnostic-gsp-reload", feature = "diagnostic-sysmem-copy", feature = "diagnostic-compute-admission", feature = "diagnostic-compute-gr-child", feature = "diagnostic-compute-gr-fresh-c56f", feature = "diagnostic-hdmi-prepare"))]
+#[cfg(any(
+    feature = "diagnostic-vram-alloc",
+    feature = "diagnostic-vram-memlist",
+    feature = "diagnostic-gsp-reload",
+    feature = "diagnostic-sysmem-copy",
+    feature = "diagnostic-compute-admission",
+    feature = "diagnostic-compute-gr-child",
+    feature = "diagnostic-compute-gr-fresh-c56f",
+    feature = "diagnostic-hdmi-prepare"
+))]
 mod vtd_guard;
-#[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-copy-gsp-unload"))]
-mod reload;
-#[cfg(all(feature = "diagnostic-sysmem-copy", not(feature = "diagnostic-gsp-reload")))]
-mod sysmem_copy;
-#[cfg(any(all(feature = "diagnostic-sysmem-copy", not(feature = "diagnostic-gsp-reload")), feature = "diagnostic-hdmi-desktop-ce2"))]
-mod copy_route;
-#[cfg(all(feature = "diagnostic-sysmem-sweep", not(feature = "diagnostic-gsp-reload")))]
-mod copy_status;
-#[cfg(all(feature = "diagnostic-sysmem-sweep", not(feature = "diagnostic-gsp-reload")))]
-mod copy_sweep;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use sex_gpu_nv::boot::{self, Config, Firmware, Memory, Report, Sizes, Step};
 use sex_gpu_nv::dcb::{DigitalPath, HpdGpio, HpdSample};
 use sex_gpu_nv::hdmi_diagnostic::HdmiInventory;
@@ -126,7 +214,6 @@ use sex_pdx::memory_region::{DMA_ADDRESS, QUERY_VIEW, READ, WRITE};
 use sex_pdx::nvidia_gpu as n;
 use sex_pdx::pci_command as c;
 use sex_pdx::serial_record as log;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 const HEAP_BYTES: usize = 64 * 1024;
 #[repr(align(4096))]
@@ -147,7 +234,10 @@ const MAX_USER_VA: u64 = 0x7fff_ffff_f000;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    #[cfg(all(feature = "diagnostic-sysmem-sweep", not(feature = "diagnostic-gsp-reload")))]
+    #[cfg(all(
+        feature = "diagnostic-sysmem-sweep",
+        not(feature = "diagnostic-gsp-reload")
+    ))]
     copy_status::finish(n::SweepOutcome::Stopped, n::SweepReason::ServiceFault);
     log!("[sexgpu-nv.panic] {}", info);
     park()
@@ -178,13 +268,22 @@ fn observe_sor_bank(bar: &mut Bar0, phase: &str) {
         log!("[nvidia.copy.sor_observe] phase={} id={} assembly={:#010x} armed={:#010x} caps={:#010x} count={:#010x}",
             phase, id, assembly, armed, caps, count);
     }
-    log!("[nvidia.copy.sor_observe] phase={} privring_before={:#010x} privring_after={:#010x}",
-        phase, intr_before, bar.read(0x120058));
+    log!(
+        "[nvidia.copy.sor_observe] phase={} privring_before={:#010x} privring_after={:#010x}",
+        phase,
+        intr_before,
+        bar.read(0x120058)
+    );
 }
 
 fn reply_or_reject(message: sex_pdx::PdxMessage) {
-    #[cfg(all(feature = "diagnostic-sysmem-sweep", not(feature = "diagnostic-gsp-reload")))]
-    if copy_status::reply(message) { return; }
+    #[cfg(all(
+        feature = "diagnostic-sysmem-sweep",
+        not(feature = "diagnostic-gsp-reload")
+    ))]
+    if copy_status::reply(message) {
+        return;
+    }
     if message.type_id > 1 {
         let _ = sex_pdx::pdx_reply(message.caller_pd, u64::MAX);
     }
@@ -229,14 +328,26 @@ impl IdleDiagnostics {
     fn new(session: &Session<'_, '_>) -> Self {
         report_producers(session, "idle_start");
         let now = sex_pdx::get_ticks();
-        Self { started: now, next_checkpoint: 0, hotplug_sampled: now,
-            first_monitor_probe: true, inventory: HdmiInventory::default() }
+        Self {
+            started: now,
+            next_checkpoint: 0,
+            hotplug_sampled: now,
+            first_monitor_probe: true,
+            inventory: HdmiInventory::default(),
+        }
     }
 
-    fn baseline_complete(&self) -> bool { self.next_checkpoint == IDLE_CHECKPOINTS.len() }
+    fn baseline_complete(&self) -> bool {
+        self.next_checkpoint == IDLE_CHECKPOINTS.len()
+    }
 
-    fn tick(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0,
-            hotplug: &mut [HdmiHotplug], allow_monitor_rpc: bool) {
+    fn tick(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        hotplug: &mut [HdmiHotplug],
+        allow_monitor_rpc: bool,
+    ) {
         let now = sex_pdx::get_ticks();
         if let Some(&(after, phase)) = IDLE_CHECKPOINTS.get(self.next_checkpoint) {
             if now.wrapping_sub(self.started) >= after {
@@ -246,8 +357,9 @@ impl IdleDiagnostics {
             }
         }
         let probe_ready = allow_monitor_rpc && self.baseline_complete();
-        if hotplug.is_empty() || (!(self.first_monitor_probe && probe_ready)
-            && now.wrapping_sub(self.hotplug_sampled) < 250)
+        if hotplug.is_empty()
+            || (!(self.first_monitor_probe && probe_ready)
+                && now.wrapping_sub(self.hotplug_sampled) < 250)
         {
             return;
         }
@@ -263,7 +375,11 @@ impl IdleDiagnostics {
                 }
             }
             // RM connection state is available independently of the GPIO.
-            if probe_ready && route.probe.take(self.first_monitor_probe, route.last, plugged) {
+            if probe_ready
+                && route
+                    .probe
+                    .take(self.first_monitor_probe, route.last, plugged)
+            {
                 let disconnected =
                     report_hdmi_monitor(&mut self.inventory, session, bar0, route.path, route.last);
                 route.probe.complete(disconnected);
@@ -275,7 +391,11 @@ impl IdleDiagnostics {
     }
 }
 
-fn serve_rm_events(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: &mut [HdmiHotplug]) -> ! {
+fn serve_rm_events(
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    hotplug: &mut [HdmiHotplug],
+) -> ! {
     let mut diagnostics = IdleDiagnostics::new(session);
     let mut fault_logged = false;
     loop {
@@ -300,7 +420,11 @@ fn serve_rm_events(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: &mut
         diagnostics.tick(session, bar0, hotplug, true);
         // No GPU interrupt route has been qualified. Sleep rather than spin
         // and shorten this pause only when a complete drain budget was used.
-        let ticks = if handled == BUDGET { 10 } else { sex_pdx::SELF_WAIT_MAX_TICKS };
+        let ticks = if handled == BUDGET {
+            10
+        } else {
+            sex_pdx::SELF_WAIT_MAX_TICKS
+        };
         if let Err(error) = sex_pdx::sys_wait_self_ticks(ticks) {
             log!("[nvidia.rm.events] stopped timer_error={}", error);
             park()
@@ -309,8 +433,11 @@ fn serve_rm_events(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: &mut
 }
 
 fn report_hdmi_monitor(
-    inventory: &mut HdmiInventory, session: &mut Session<'_, '_>, bar0: &mut Bar0,
-    path: DigitalPath, hpd: Option<bool>,
+    inventory: &mut HdmiInventory,
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    path: DigitalPath,
+    hpd: Option<bool>,
 ) -> bool {
     let result = inventory.probe(session, bar0, &mut Tsc, path, |route| {
         log!("[nvidia.display.hdmi_route] path={} connector={} location={} hpd={:?} display={:#x} link={:?} connected={}",
@@ -334,14 +461,21 @@ fn report_hdmi_monitor(
             true
         }
         Err(error) => {
-            log!("[nvidia.display.hdmi_edid] path={} connector={} hpd={:?} unavailable={:?}",
-                path.dcb_index, path.connector_index, hpd, error);
+            log!(
+                "[nvidia.display.hdmi_edid] path={} connector={} hpd={:?} unavailable={:?}",
+                path.dcb_index,
+                path.connector_index,
+                hpd,
+                error
+            );
             // A sink may settle its DDC bytes after HPD rises. Retry only
             // these locally verified observations on the existing bounded
             // hotplug cadence; an uncertain RM reply still stops probing.
-            matches!(error,
+            matches!(
+                error,
                 sex_gpu_nv::Error::Gsp("HDMI EDID changed between reads")
-                | sex_gpu_nv::Error::Gsp("HDMI monitor disconnected during EDID read"))
+                    | sex_gpu_nv::Error::Gsp("HDMI monitor disconnected during EDID read")
+            )
         }
     }
 }
@@ -349,58 +483,90 @@ fn report_hdmi_monitor(
 // ── Time: the TSC, measured against the kernel's millisecond tick ───────────
 
 static TSC_PER_US: AtomicU64 = AtomicU64::new(3000);
-fn rdtsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+fn rdtsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
 fn calibrate() {
     let start = sex_pdx::get_ticks();
     let mut t = start;
-    while t == start { core::hint::spin_loop(); t = sex_pdx::get_ticks(); }
+    while t == start {
+        core::hint::spin_loop();
+        t = sex_pdx::get_ticks();
+    }
     let (t0, c0) = (t, rdtsc());
-    while sex_pdx::get_ticks() < t0 + 20 { core::hint::spin_loop(); }
-    TSC_PER_US.store(((rdtsc() - c0) / 20_000).clamp(100, 10_000), Ordering::Relaxed);
+    while sex_pdx::get_ticks() < t0 + 20 {
+        core::hint::spin_loop();
+    }
+    TSC_PER_US.store(
+        ((rdtsc() - c0) / 20_000).clamp(100, 10_000),
+        Ordering::Relaxed,
+    );
 }
 struct Tsc;
 impl Clock for Tsc {
     fn delay_us(&mut self, us: u32) {
         let end = rdtsc().saturating_add(us as u64 * TSC_PER_US.load(Ordering::Relaxed));
-        while rdtsc() < end { core::hint::spin_loop(); }
+        while rdtsc() < end {
+            core::hint::spin_loop();
+        }
     }
 }
 
 // ── Registers: the leased BAR0 view ─────────────────────────────────────────
 
-struct Bar0 { base: u64, length: u64 }
+struct Bar0 {
+    base: u64,
+    length: u64,
+}
 impl Mmio for Bar0 {
     fn read(&mut self, offset: u32) -> u32 {
-        if offset as u64 + 4 > self.length || offset % 4 != 0 { return u32::MAX; }
+        if offset as u64 + 4 > self.length || offset % 4 != 0 {
+            return u32::MAX;
+        }
         unsafe { core::ptr::read_volatile((self.base + offset as u64) as *const u32) }
     }
     fn write(&mut self, offset: u32, value: u32) {
-        if offset as u64 + 4 > self.length || offset % 4 != 0 { return; }
+        if offset as u64 + 4 > self.length || offset % 4 != 0 {
+            return;
+        }
         unsafe { core::ptr::write_volatile((self.base + offset as u64) as *mut u32, value) }
     }
 }
 
 fn region(slot: u64, rights: u8) -> Option<sex_pdx::memory_region::RegionView> {
     let info = sex_pdx::memory_region_info(slot).ok()?;
-    if info.rights & rights != rights { return None; }
-    sex_pdx::memory_region_full_view(slot, rights).ok().filter(|v| v.virtual_address != 0 && v.length != 0)
+    if info.rights & rights != rights {
+        return None;
+    }
+    sex_pdx::memory_region_full_view(slot, rights)
+        .ok()
+        .filter(|v| v.virtual_address != 0 && v.length != 0)
 }
 
-fn hex8(b: &[u8; 32]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) }
+fn hex8(b: &[u8; 32]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
 
 /// A pinned file of the pack whose bytes really hash to the pin.
 fn firmware<'a>(p: &Pack<'a>, name: &str) -> Option<&'a [u8]> {
     use sha2::Digest;
     let f = match p.pinned(name) {
         Ok(f) => f,
-        Err(e) => { log!("[nvidia.gsp.failed] step=firmware file={} reason={:?} hint=run_scripts/fetch_nvidia_gsp_firmware.sh_before_building", name, e); return None; }
+        Err(e) => {
+            log!("[nvidia.gsp.failed] step=firmware file={} reason={:?} hint=run_scripts/fetch_nvidia_gsp_firmware.sh_before_building", name, e);
+            return None;
+        }
     };
     let digest: [u8; 32] = sha2::Sha256::digest(f.data).into();
     if digest != f.sha256 {
         log!("[nvidia.gsp.failed] step=firmware file={} reason=sha256_mismatch have={:08x} want={:08x}", name, hex8(&digest), hex8(&f.sha256));
         return None;
     }
-    log!("[nvidia.firmware] file={} bytes={} sha256=ok", name, f.data.len());
+    log!(
+        "[nvidia.firmware] file={} bytes={} sha256=ok",
+        name,
+        f.data.len()
+    );
     Some(f.data)
 }
 
@@ -415,7 +581,12 @@ fn iommu_snapshot(phase: &str) {
     }
     let info = sex_pdx::dma_lend::info();
     if info.active {
-        log!("[nvidia.iommu] phase={} did={} drained_faults={}", phase, info.domain, info.faults);
+        log!(
+            "[nvidia.iommu] phase={} did={} drained_faults={}",
+            phase,
+            info.domain,
+            info.faults
+        );
     } else {
         log!("[nvidia.iommu] phase={} active=0", phase);
     }
@@ -423,17 +594,52 @@ fn iommu_snapshot(phase: &str) {
 
 fn step_line(s: Step, r: &Report) {
     match s {
-        Step::Chip => log!("[nvidia.gsp] step=chip boot0={:#010x} chipset={:#x} vram_mib={} unloaded_wpr2={}", r.boot0, r.chipset, r.fb_size >> 20, r.unloaded_wpr2 as u8),
-        Step::Vbios => log!("[nvidia.gsp] step=vbios bytes={} version={:02x}.{:02x}.{:02x}.{:02x}.{:02x}", r.vbios_len,
-            r.vbios_version[0], r.vbios_version[1], r.vbios_version[2], r.vbios_version[3], r.vbios_version[4]),
-        Step::Layout => log!("[nvidia.gsp] step=layout frts={:#x} wpr2={:#x}+{:#x} heap_mib={} elf={:#x}", r.layout.frts.addr,
-            r.layout.wpr2.addr, r.layout.wpr2.size, r.layout.heap.size >> 20, r.layout.elf.addr),
-        Step::Fwsec => log!("[nvidia.gsp] step=fwsec_frts signature={} wpr2_lo={:#x} wpr2_hi={:#x}", r.fwsec_sig, r.wpr2_lo, r.wpr2_hi),
-        Step::Booter => log!("[nvidia.gsp] step=booter signature={} app_version={:#x}", r.booter_sig, r.app_version),
-        Step::InitDone => log!("[nvidia.gsp] step=init_done events={} sequencer_runs={}", r.events, r.sequencer_runs),
+        Step::Chip => log!(
+            "[nvidia.gsp] step=chip boot0={:#010x} chipset={:#x} vram_mib={} unloaded_wpr2={}",
+            r.boot0,
+            r.chipset,
+            r.fb_size >> 20,
+            r.unloaded_wpr2 as u8
+        ),
+        Step::Vbios => log!(
+            "[nvidia.gsp] step=vbios bytes={} version={:02x}.{:02x}.{:02x}.{:02x}.{:02x}",
+            r.vbios_len,
+            r.vbios_version[0],
+            r.vbios_version[1],
+            r.vbios_version[2],
+            r.vbios_version[3],
+            r.vbios_version[4]
+        ),
+        Step::Layout => log!(
+            "[nvidia.gsp] step=layout frts={:#x} wpr2={:#x}+{:#x} heap_mib={} elf={:#x}",
+            r.layout.frts.addr,
+            r.layout.wpr2.addr,
+            r.layout.wpr2.size,
+            r.layout.heap.size >> 20,
+            r.layout.elf.addr
+        ),
+        Step::Fwsec => log!(
+            "[nvidia.gsp] step=fwsec_frts signature={} wpr2_lo={:#x} wpr2_hi={:#x}",
+            r.fwsec_sig,
+            r.wpr2_lo,
+            r.wpr2_hi
+        ),
+        Step::Booter => log!(
+            "[nvidia.gsp] step=booter signature={} app_version={:#x}",
+            r.booter_sig,
+            r.app_version
+        ),
+        Step::InitDone => log!(
+            "[nvidia.gsp] step=init_done events={} sequencer_runs={}",
+            r.events,
+            r.sequencer_runs
+        ),
         other => log!("[nvidia.gsp] step={}", other.name()),
     }
-    if matches!(s, Step::Prepare | Step::Fwsec | Step::Booter | Step::InitDone) {
+    if matches!(
+        s,
+        Step::Prepare | Step::Fwsec | Step::Booter | Step::InitDone
+    ) {
         iommu_snapshot(s.name());
     }
 }
@@ -450,7 +656,10 @@ struct BootLog {
 impl BootLog {
     fn new(started: u64) -> Self {
         Self {
-            started, last_faults: None, idle_records: 0, event_records: 0,
+            started,
+            last_faults: None,
+            idle_records: 0,
+            event_records: 0,
             #[cfg(feature = "diagnostic-ga104-flush-page")]
             flush_page: None,
         }
@@ -464,10 +673,19 @@ impl boot::Log for BootLog {
             if let Some((mmio, expected)) = &mut self.flush_page {
                 let regs = sex_gpu_nv::flush_page::Registers::read(mmio);
                 let ok = regs.matches(*expected);
-                log!("[nvidia.fb_flush] phase={} low={:#010x} high={:#010x} expected={:#010x} ok={}",
-                    step.name(), regs.low, regs.high, *expected, ok as u8);
+                log!(
+                    "[nvidia.fb_flush] phase={} low={:#010x} high={:#010x} expected={:#010x} ok={}",
+                    step.name(),
+                    regs.low,
+                    regs.high,
+                    *expected,
+                    ok as u8
+                );
                 if !ok {
-                    log!("[nvidia.gsp.failed] step=fb_flush reason=readback phase={}", step.name());
+                    log!(
+                        "[nvidia.gsp.failed] step=fb_flush reason=readback phase={}",
+                        step.name()
+                    );
                     park();
                 }
             }
@@ -476,41 +694,86 @@ impl boot::Log for BootLog {
     }
 
     fn init_checkpoint(&mut self, mem: &Memory<'_>, event: Option<sex_gpu_nv::msgq::Rpc>) {
-        let records = if event.is_some() { &mut self.event_records } else { &mut self.idle_records };
-        if *records >= 16 { return; }
-        let Ok(faults) = sex_pdx::dma_lend::vtd_fault_counts() else { return; };
+        let records = if event.is_some() {
+            &mut self.event_records
+        } else {
+            &mut self.idle_records
+        };
+        if *records >= 16 {
+            return;
+        }
+        let Ok(faults) = sex_pdx::dma_lend::vtd_fault_counts() else {
+            return;
+        };
         if event.is_none() {
-            if self.last_faults == Some(faults.drained) { return; }
+            if self.last_faults == Some(faults.drained) {
+                return;
+            }
             self.last_faults = Some(faults.drained);
         }
         *records += 1;
         use sex_gpu_nv::{libos::log_put, msgq};
         let queues = msgq::Queues::new(msgq::shared_layout()).indices(mem.shm.cpu);
-        let puts = [log_put(&mem.loginit), log_put(&mem.logintr), log_put(&mem.logrm)];
+        let puts = [
+            log_put(&mem.loginit),
+            log_put(&mem.logintr),
+            log_put(&mem.logrm),
+        ];
         log!("[nvidia.gsp.dma_onset] ms={} event={:?} seq={:?} did={} drained={} zero={} queues={:?} log_put={:?}",
             sex_pdx::get_ticks().wrapping_sub(self.started), event.map(|msg| msg.function),
             event.map(|msg| msg.sequence), faults.domain, faults.drained, faults.page_zero_reads, queues, puts);
     }
 
-    fn sequencer(&mut self, msg: &sex_gpu_nv::msgq::Rpc, result: Option<&Result<u32, sex_gpu_nv::Error>>) {
-        let phase = if result.is_some() { "after_sequencer" } else { "before_sequencer" };
-        log!("[nvidia.gsp.sequencer] phase={} sequence={} bytes={} result={:?} ms={}",
-            phase, msg.sequence, msg.len, result, sex_pdx::get_ticks().wrapping_sub(self.started));
+    fn sequencer(
+        &mut self,
+        msg: &sex_gpu_nv::msgq::Rpc,
+        result: Option<&Result<u32, sex_gpu_nv::Error>>,
+    ) {
+        let phase = if result.is_some() {
+            "after_sequencer"
+        } else {
+            "before_sequencer"
+        };
+        log!(
+            "[nvidia.gsp.sequencer] phase={} sequence={} bytes={} result={:?} ms={}",
+            phase,
+            msg.sequence,
+            msg.len,
+            result,
+            sex_pdx::get_ticks().wrapping_sub(self.started)
+        );
         iommu_snapshot(phase);
     }
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    unsafe { ALLOCATOR.lock().init(core::ptr::addr_of_mut!(HEAP) as *mut u8, HEAP_BYTES); }
+    unsafe {
+        ALLOCATOR
+            .lock()
+            .init(core::ptr::addr_of_mut!(HEAP) as *mut u8, HEAP_BYTES);
+    }
     log!("[sexgpu-nv.start] firmware={}", boot::FW_VERSION);
-    log!("[nvidia.driver.epoch] pd={} epoch={:?}", n::GPU_PD, sex_pdx::crash_log::self_epoch());
-    let Ok(id) = sex_pdx::device_identity(n::SLOT) else { log!("[sexgpu-nv.idle] gpu=none"); park() };
-    let bars = n::bars(n::SLOT);
-    let Some(view) = region(n::SLOT, QUERY_VIEW | READ | WRITE).filter(|v| v.dma_address.is_none() && v.length >= n::REGISTER_BYTES) else {
-        log!("[nvidia.gsp.failed] step=lease reason=register_view_missing"); park()
+    log!(
+        "[nvidia.driver.epoch] pd={} epoch={:?}",
+        n::GPU_PD,
+        sex_pdx::crash_log::self_epoch()
+    );
+    let Ok(id) = sex_pdx::device_identity(n::SLOT) else {
+        log!("[sexgpu-nv.idle] gpu=none");
+        park()
     };
-    let Ok(bars) = bars else { log!("[nvidia.gsp.failed] step=lease reason=bars_unreadable"); park() };
+    let bars = n::bars(n::SLOT);
+    let Some(view) = region(n::SLOT, QUERY_VIEW | READ | WRITE)
+        .filter(|v| v.dma_address.is_none() && v.length >= n::REGISTER_BYTES)
+    else {
+        log!("[nvidia.gsp.failed] step=lease reason=register_view_missing");
+        park()
+    };
+    let Ok(bars) = bars else {
+        log!("[nvidia.gsp.failed] step=lease reason=bars_unreadable");
+        park()
+    };
     #[cfg(feature = "diagnostic-gr-golden-fresh-vas")]
     if (id.vendor, id.product, bars.bus, bars.devfn) != (0x10de, 0x24dd, 1, 0)
         || sex_pdx::crash_log::self_epoch().ok() != Some(1)
@@ -523,7 +786,10 @@ pub extern "C" fn _start() -> ! {
 
     let frames = n::boot_console(n::SLOT, bars).ok();
     let framebuffer_disjoint = n::boot_framebuffers_disjoint(n::SLOT);
-    log!("[nvidia.boot_framebuffers] gpu_apertures_disjoint={:?}", framebuffer_disjoint);
+    log!(
+        "[nvidia.boot_framebuffers] gpu_apertures_disjoint={:?}",
+        framebuffer_disjoint
+    );
     let boot_console = frames.and_then(|(count, matched)| {
         use sex_gpu_nv::boot_console::{BootConsole, BootFramebuffer};
         let row = matched.map(|f| BootFramebuffer { physical_base: f.base, pitch_bytes: f.pitch, height: f.height });
@@ -536,25 +802,46 @@ pub extern "C" fn _start() -> ! {
         log!("[nvidia.boot_console] frames_checked={} console_bytes={} inventory=complete aperture={}", count, console.bytes(), aperture);
         Some(console)
     });
-    if boot_console.is_none() { log!("[nvidia.boot_console] inventory=unknown"); }
+    if boot_console.is_none() {
+        log!("[nvidia.boot_console] inventory=unknown");
+    }
 
     // Enable Memory Space decode and Bus Master BEFORE touching BAR0: firmware
     // on Optimus laptops often leaves the dGPU with Memory Decode off.
-    #[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-copy-gsp-unload"))]
+    #[cfg(any(
+        feature = "diagnostic-gsp-reload",
+        feature = "diagnostic-copy-gsp-unload"
+    ))]
     let baseline = reload::initial_vtd();
     iommu_snapshot("before_command");
     match sex_pdx::device_command(n::SLOT, c::NIC_BITS as u64, 0) {
         Ok(r) if r.after & c::NIC_BITS == c::NIC_BITS => {}
-        other => { log!("[nvidia.gsp.failed] step=command ok={}", other.is_ok() as u8); park() }
+        other => {
+            log!(
+                "[nvidia.gsp.failed] step=command ok={}",
+                other.is_ok() as u8
+            );
+            park()
+        }
     }
 
-    let mut bar0 = Bar0 { base: view.virtual_address, length: view.length };
+    let mut bar0 = Bar0 {
+        base: view.virtual_address,
+        length: view.length,
+    };
     let boot0 = bar0.read(sex_gpu_nv::regs::PMC_BOOT_0);
     if boot0 == u32::MAX {
-        log!("[nvidia.gsp.failed] step=chip reason=reads_all_ones hint=gpu_powered_off_or_link_down"); park()
+        log!(
+            "[nvidia.gsp.failed] step=chip reason=reads_all_ones hint=gpu_powered_off_or_link_down"
+        );
+        park()
     }
     let Some(chip) = Chip::decode(boot0).filter(|c| c.gsp_boot_supported()) else {
-        log!("[nvidia.gsp.failed] step=chip reason=unsupported boot0={:#010x}", boot0); park()
+        log!(
+            "[nvidia.gsp.failed] step=chip reason=unsupported boot0={:#010x}",
+            boot0
+        );
+        park()
     };
     #[cfg(feature = "diagnostic-copy-elf-swap")]
     if chip.chipset == 0x174 {
@@ -569,48 +856,109 @@ pub extern "C" fn _start() -> ! {
             }
             let fb = bar0.read(sex_gpu_nv::regs::PFB_VIDMEM_SIZE_MB);
             let workspace = bar0.read(sex_gpu_nv::regs::PDISP_VGA_WORKSPACE_BASE);
-            log!("[nvidia.swap.fb_wait] ms={} fb_mib={:#010x} workspace={:#010x}",
-                sex_pdx::get_ticks().saturating_sub(began), fb, workspace);
-            if fb == 0x2000 && workspace == 1 { ready = true; break; }
+            log!(
+                "[nvidia.swap.fb_wait] ms={} fb_mib={:#010x} workspace={:#010x}",
+                sex_pdx::get_ticks().saturating_sub(began),
+                fb,
+                workspace
+            );
+            if fb == 0x2000 && workspace == 1 {
+                ready = true;
+                break;
+            }
         }
-        if !ready { log!("[nvidia.swap.image] stopped reason=fb_control_not_ready"); park() }
+        if !ready {
+            log!("[nvidia.swap.image] stopped reason=fb_control_not_ready");
+            park()
+        }
     }
     #[cfg(feature = "diagnostic-copy-gsp-unload")]
-    if chip.chipset == 0x174 { observe_sor_bank(&mut bar0, "pre_gsp"); }
+    if chip.chipset == 0x174 {
+        observe_sor_bank(&mut bar0, "pre_gsp");
+    }
 
     // Firmware: the pack BOOT loaded, each file checked against its pin.
     let Some(pack_view) = region(n::SLOT_FIRMWARE, QUERY_VIEW | READ) else {
-        log!("[nvidia.gsp.failed] step=firmware reason=no_pack module={}", n::FIRMWARE_MODULE); park()
+        log!(
+            "[nvidia.gsp.failed] step=firmware reason=no_pack module={}",
+            n::FIRMWARE_MODULE
+        );
+        park()
     };
-    let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(pack_view.virtual_address as *const u8, pack_view.length as usize) };
+    let bytes: &'static [u8] = unsafe {
+        core::slice::from_raw_parts(
+            pack_view.virtual_address as *const u8,
+            pack_view.length as usize,
+        )
+    };
     let p = match Pack::parse(bytes) {
         Ok(p) if !p.is_empty() => p,
-        Ok(_) => { log!("[nvidia.gsp.failed] step=firmware reason=pack_empty hint=run_scripts/fetch_nvidia_gsp_firmware.sh_before_building"); park() }
-        Err(e) => { log!("[nvidia.gsp.failed] step=firmware reason={:?}", e); park() }
+        Ok(_) => {
+            log!("[nvidia.gsp.failed] step=firmware reason=pack_empty hint=run_scripts/fetch_nvidia_gsp_firmware.sh_before_building");
+            park()
+        }
+        Err(e) => {
+            log!("[nvidia.gsp.failed] step=firmware reason={:?}", e);
+            park()
+        }
     };
-    let (Some(booter_load), Some(bootloader), Some(gsp)) =
-        (firmware(&p, pack::BOOTER_LOAD), firmware(&p, pack::BOOTLOADER), firmware(&p, pack::GSP_RM)) else { park() };
+    let (Some(booter_load), Some(bootloader), Some(gsp)) = (
+        firmware(&p, pack::BOOTER_LOAD),
+        firmware(&p, pack::BOOTLOADER),
+        firmware(&p, pack::GSP_RM),
+    ) else {
+        park()
+    };
     let booter_unload = firmware(&p, pack::BOOTER_UNLOAD);
-    let f = Firmware { booter_load, booter_unload, bootloader, gsp };
+    let f = Firmware {
+        booter_load,
+        booter_unload,
+        bootloader,
+        gsp,
+    };
     let sizes = match Sizes::for_firmware(&chip, &f) {
         Ok(s) => s,
-        Err(e) => { log!("[nvidia.gsp.failed] step=firmware reason={:?}", e); park() }
+        Err(e) => {
+            log!("[nvidia.gsp.failed] step=firmware reason={:?}", e);
+            park()
+        }
     };
     // Size the pool for both signed Booters, then disallow fallback unloading
     // of firmware this diagnostic invocation did not start.
-    #[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-vram-alloc",
-        feature = "diagnostic-copy-gsp-unload", feature = "diagnostic-gr-golden-fresh-vas"))]
-    let f = Firmware { booter_unload: None, ..f };
+    #[cfg(any(
+        feature = "diagnostic-gsp-reload",
+        feature = "diagnostic-vram-alloc",
+        feature = "diagnostic-copy-gsp-unload",
+        feature = "diagnostic-gr-golden-fresh-vas"
+    ))]
+    let f = Firmware {
+        booter_unload: None,
+        ..f
+    };
 
     // Memory: the DMA pool, cut into the boot's buffers.
     let pool = region(n::SLOT_DMA, QUERY_VIEW | READ | WRITE | DMA_ADDRESS)
-        .filter(|v| v.length == n::DMA_BYTES).and_then(|v| v.dma_address.map(|bus| (v, bus)));
-    let Some((pool, bus)) = pool else { log!("[nvidia.gsp.failed] step=dma reason=no_pool"); park() };
-    let pool_bytes: &'static mut [u8] = unsafe { core::slice::from_raw_parts_mut(pool.virtual_address as *mut u8, pool.length as usize) };
+        .filter(|v| v.length == n::DMA_BYTES)
+        .and_then(|v| v.dma_address.map(|bus| (v, bus)));
+    let Some((pool, bus)) = pool else {
+        log!("[nvidia.gsp.failed] step=dma reason=no_pool");
+        park()
+    };
+    let pool_bytes: &'static mut [u8] = unsafe {
+        core::slice::from_raw_parts_mut(pool.virtual_address as *mut u8, pool.length as usize)
+    };
     let scratch: &'static mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) };
     let (mut mem, runtime_dma) = match Memory::carve_with_tail(pool_bytes, bus, &sizes, scratch) {
         Ok(m) => m,
-        Err(e) => { log!("[nvidia.gsp.failed] step=dma reason={:?} pool={} need={}", e, pool.length, sizes.total()); park() }
+        Err(e) => {
+            log!(
+                "[nvidia.gsp.failed] step=dma reason={:?} pool={} need={}",
+                e,
+                pool.length,
+                sizes.total()
+            );
+            park()
+        }
     };
     #[cfg(feature = "diagnostic-ga104-flush-page")]
     let (mut flush_dma, flush_readback, runtime_dma) = if chip.chipset == 0x174 {
@@ -626,7 +974,10 @@ pub extern "C" fn _start() -> ! {
         log!("[nvidia.wpr2.preboot] boot0={:#010x} wpr2_lo={:#010x} wpr2_hi={:#010x} reset_verified=0 pool=retained",
             chip.boot0, preboot_wpr2.lo, preboot_wpr2.hi);
         let wpr2 = preboot_wpr2.hi;
-        if !iommu.active || iommu.domain == 0 || iommu.pages_lent != 0 || wpr2 != 0
+        if !iommu.active
+            || iommu.domain == 0
+            || iommu.pages_lent != 0
+            || wpr2 != 0
             || runtime_dma.len() < PAGE_BYTES
         {
             log!("[nvidia.fb_flush.failed] reason=precondition iommu={} did={} lent={} wpr2={:#x} tail={}",
@@ -642,26 +993,53 @@ pub extern "C" fn _start() -> ! {
         let (word, before, after) = match flush_page::publish(&mut bar0, &mut page) {
             Ok(receipt) => receipt,
             Err(e) => {
-                log!("[nvidia.fb_flush.failed] reason={:?} bus={:#x}", e, flush_bus);
+                log!(
+                    "[nvidia.fb_flush.failed] reason={:?} bus={:#x}",
+                    e,
+                    flush_bus
+                );
                 log!("[nvidia.gsp.failed] step=fb_flush reason=publish");
                 park();
             }
         };
         log!("[nvidia.fb_flush] phase=published bus={:#x} did={} before_low={:#010x} before_high={:#010x} low={:#010x} high={:#010x}",
             flush_bus, iommu.domain, before.low, before.high, after.low, after.high);
-        (Some(page), Some((Bar0 { base: bar0.base, length: bar0.length }, word)),
-            sex_gpu_nv::Dma::new(rest, flush_bus + PAGE_BYTES as u64))
+        (
+            Some(page),
+            Some((
+                Bar0 {
+                    base: bar0.base,
+                    length: bar0.length,
+                },
+                word,
+            )),
+            sex_gpu_nv::Dma::new(rest, flush_bus + PAGE_BYTES as u64),
+        )
     } else {
         (None, None, runtime_dma)
     };
-    log!("[nvidia.dma] pool_bytes={} need={} bus={:#x} runtime_bytes={}",
-        pool.length, sizes.total(), bus, runtime_dma.len());
+    log!(
+        "[nvidia.dma] pool_bytes={} need={} bus={:#x} runtime_bytes={}",
+        pool.length,
+        sizes.total(),
+        bus,
+        runtime_dma.len()
+    );
 
     calibrate();
     let cfg = Config {
-        system: SystemInfo { bar0: bars.bar0, bar1: bars.bar1, bar_inst: bars.bar3, bus: bars.bus, devfn: bars.devfn, boot_console, max_user_va: MAX_USER_VA },
+        system: SystemInfo {
+            bar0: bars.bar0,
+            bar1: bars.bar1,
+            bar_inst: bars.bar3,
+            bus: bars.bus,
+            devfn: bars.devfn,
+            boot_console,
+            max_user_va: MAX_USER_VA,
+        },
         init_polls: INIT_POLLS,
-        observe_before_init_rpcs: cfg!(feature = "diagnostic-gsp-empty-start") && chip.chipset == 0x174,
+        observe_before_init_rpcs: cfg!(feature = "diagnostic-gsp-empty-start")
+            && chip.chipset == 0x174,
     };
     let vbios: &'static mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(VBIOS) };
     let started = sex_pdx::get_ticks();
@@ -671,33 +1049,78 @@ pub extern "C" fn _start() -> ! {
     let mut boot_clock = Tsc;
     let mut boot_log = BootLog::new(started);
     #[cfg(feature = "diagnostic-ga104-flush-page")]
-    { boot_log.flush_page = flush_readback; }
-    let result = boot::boot(&mut bar0, &mut boot_clock, &cfg, &f, vbios, &mut mem, &mut boot_log);
+    {
+        boot_log.flush_page = flush_readback;
+    }
+    let result = boot::boot(
+        &mut bar0,
+        &mut boot_clock,
+        &cfg,
+        &f,
+        vbios,
+        &mut mem,
+        &mut boot_log,
+    );
     #[cfg(feature = "diagnostic-boot-vtd-samples")]
     boot_clock.finish();
     let report = match result {
         Ok(r) => {
             #[cfg(feature = "diagnostic-copy-gsp-unload")]
-            if chip.chipset == 0x174 { observe_sor_bank(&mut bar0, "after_gsp"); }
+            if chip.chipset == 0x174 {
+                observe_sor_bank(&mut bar0, "after_gsp");
+            }
             log!("[nvidia.gsp.ready] chipset={:#x} vram_mib={} wpr2_lo={:#x} wpr2_hi={:#x} events={} ms={}", r.chipset, r.fb_size >> 20,
                 r.wpr2_lo, r.wpr2_hi, r.events, sex_pdx::get_ticks() - started);
             r
         }
         Err(e) => {
-            log!("[nvidia.gsp.failed] step={} reason={:?} ms={}", e.step.name(), e.error, sex_pdx::get_ticks() - started);
-            if matches!(e.step, Step::Fwsec | Step::Riscv | Step::Booter | Step::InitDone) {
+            log!(
+                "[nvidia.gsp.failed] step={} reason={:?} ms={}",
+                e.step.name(),
+                e.error,
+                sex_pdx::get_ticks() - started
+            );
+            if matches!(
+                e.step,
+                Step::Fwsec | Step::Riscv | Step::Booter | Step::InitDone
+            ) {
                 report_firmware_log_puts(&mem, "boot_failed");
             }
             park()
         }
     };
     report_firmware_log_puts(&mem, "init_done");
-    let session = rm_bringup(&mut bar0, &mut Tsc, &mut mem, &report, chip, framebuffer_disjoint.ok());
+    let session = rm_bringup(
+        &mut bar0,
+        &mut Tsc,
+        &mut mem,
+        &report,
+        chip,
+        framebuffer_disjoint.ok(),
+    );
+    #[cfg(feature = "diagnostic-hdmi-scdc-readback")]
+    {
+        if let Some((mut session, _)) = session {
+            scdc_readback::probe(&mut session, &mut bar0, chip, &vbios[..report.vbios_len]);
+        }
+        log!("[nvidia.scdc.readback] unavailable reason=rm_bringup_failed writes=0");
+        park()
+    }
     #[cfg(feature = "diagnostic-hdmi-prepare")]
     {
         if let Some((mut session, info)) = session {
-            hdmi_prepare::probe(&mut session, &mut bar0, &report, chip, &info,
-                id, bars, framebuffer_disjoint.ok(), &vbios[..report.vbios_len], runtime_dma);
+            hdmi_prepare::probe(
+                &mut session,
+                &mut bar0,
+                &report,
+                chip,
+                &info,
+                id,
+                bars,
+                framebuffer_disjoint.ok(),
+                &vbios[..report.vbios_len],
+                runtime_dma,
+            );
         }
         log!("[nvidia.hdmi.prepare] unavailable reason=rm_bringup_failed");
         park()
@@ -705,8 +1128,18 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "diagnostic-gr-golden")]
     {
         if let Some((mut session, info)) = session {
-            graphics_golden::probe(&mut session, &mut bar0, &report, chip,
-                &info, id.vendor, id.product, bars, framebuffer_disjoint.ok(), runtime_dma);
+            graphics_golden::probe(
+                &mut session,
+                &mut bar0,
+                &report,
+                chip,
+                &info,
+                id.vendor,
+                id.product,
+                bars,
+                framebuffer_disjoint.ok(),
+                runtime_dma,
+            );
         }
         log!("[nvidia.gr.golden] unavailable reason=rm_bringup_failed submission=none");
         park()
@@ -714,22 +1147,47 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "diagnostic-gr-golden-fresh-vas")]
     {
         if let Some((mut session, info)) = session {
-            graphics_fresh_vas::probe(&mut session, &mut bar0, &report, chip,
-                &info, id.vendor, id.product, bars, framebuffer_disjoint.ok(),
+            graphics_fresh_vas::probe(
+                &mut session,
+                &mut bar0,
+                &report,
+                chip,
+                &info,
+                id.vendor,
+                id.product,
+                bars,
+                framebuffer_disjoint.ok(),
                 #[cfg(feature = "diagnostic-compute-gr-fresh-c56f")]
-                runtime_dma);
+                runtime_dma,
+            );
         }
         log!("[nvidia.gr.fresh_vas] unavailable reason=rm_bringup_failed submission=none");
         park()
     }
-    #[cfg(all(feature = "diagnostic-gr-preflight", not(any(
-        feature = "diagnostic-gr-golden", feature = "diagnostic-gr-golden-fresh-vas",
-    ))))]
+    #[cfg(all(
+        feature = "diagnostic-gr-preflight",
+        not(any(
+            feature = "diagnostic-gr-golden",
+            feature = "diagnostic-gr-golden-fresh-vas",
+        ))
+    ))]
     {
         if let Some((mut session, info)) = session {
-            match graphics_smoke::preflight(&mut session, &mut bar0, &report, chip, &info, id.vendor, id.product, bars) {
+            match graphics_smoke::preflight(
+                &mut session,
+                &mut bar0,
+                &report,
+                chip,
+                &info,
+                id.vendor,
+                id.product,
+                bars,
+            ) {
                 Ok(_) => log!("[nvidia.gr.preflight] complete mode=read_only submission=none"),
-                Err(error) => log!("[nvidia.gr.preflight] stopped reason={:?} submission=none", error),
+                Err(error) => log!(
+                    "[nvidia.gr.preflight] stopped reason={:?} submission=none",
+                    error
+                ),
             }
         } else {
             log!("[nvidia.gr.preflight] unavailable reason=rm_bringup_failed submission=none");
@@ -739,8 +1197,15 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "diagnostic-compute-admission")]
     {
         if let Some((mut session, info)) = session {
-            compute_smoke::serve(&mut session, &mut bar0, &report, chip, &info,
-                runtime_dma, flush_dma);
+            compute_smoke::serve(
+                &mut session,
+                &mut bar0,
+                &report,
+                chip,
+                &info,
+                runtime_dma,
+                flush_dma,
+            );
         }
         log!("[nvidia.compute.admission] unavailable reason=rm_bringup_failed");
         park()
@@ -748,7 +1213,16 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "diagnostic-vram-memlist")]
     {
         if let Some((mut session, info)) = session {
-            vram_memlist::probe(&mut session, &mut bar0, &report, chip, &info, id, bars, framebuffer_disjoint.ok());
+            vram_memlist::probe(
+                &mut session,
+                &mut bar0,
+                &report,
+                chip,
+                &info,
+                id,
+                bars,
+                framebuffer_disjoint.ok(),
+            );
         }
         log!("[nvidia.vram.memlist] unavailable reason=rm_bringup_failed");
         park()
@@ -761,28 +1235,55 @@ pub extern "C" fn _start() -> ! {
         log!("[nvidia.vram.alloc] unavailable reason=rm_bringup_failed");
         park()
     }
-    #[cfg(all(feature = "diagnostic-sysmem-copy", not(feature = "diagnostic-sysmem-sweep"), not(feature = "diagnostic-gsp-reload")))]
+    #[cfg(all(
+        feature = "diagnostic-sysmem-copy",
+        not(feature = "diagnostic-sysmem-sweep"),
+        not(feature = "diagnostic-gsp-reload")
+    ))]
     {
         #[cfg(feature = "diagnostic-copy-elf-swap")]
         let boot_epoch = match n::current_epoch(n::SLOT) {
             Ok(epoch @ 1..=3) => epoch,
-            other => { log!("[nvidia.swap.image] stopped reason=epoch_query result={:?}", other); park() }
+            other => {
+                log!(
+                    "[nvidia.swap.image] stopped reason=epoch_query result={:?}",
+                    other
+                );
+                park()
+            }
         };
         #[cfg(feature = "diagnostic-copy-elf-swap")]
-        log!("[nvidia.swap.image] variant={} epoch={} rm_ready={} pool=retained",
-            if cfg!(feature = "diagnostic-copy-elf-swap-b") { "B" } else { "A" },
-            boot_epoch, session.is_some() as u8);
+        log!(
+            "[nvidia.swap.image] variant={} epoch={} rm_ready={} pool=retained",
+            if cfg!(feature = "diagnostic-copy-elf-swap-b") {
+                "B"
+            } else {
+                "A"
+            },
+            boot_epoch,
+            session.is_some() as u8
+        );
         #[cfg(feature = "diagnostic-copy-elf-swap")]
         let mut copy = match sysmem_copy::Sweep::new_for_firmware_epoch(runtime_dma, boot_epoch) {
             Ok(copy) => copy,
-            Err(e) => { log!("[nvidia.swap.image] stopped reason={:?}", e); park() }
+            Err(e) => {
+                log!("[nvidia.swap.image] stopped reason={:?}", e);
+                park()
+            }
         };
         #[cfg(not(feature = "diagnostic-copy-elf-swap"))]
         let mut copy = sysmem_copy::Sweep::new(runtime_dma);
         if let Some((mut session, info)) = session {
             let result = sysmem_copy::run(
-                &mut copy, &mut session, &mut bar0, &report, chip, &info,
-                id.vendor, id.product, bars,
+                &mut copy,
+                &mut session,
+                &mut bar0,
+                &report,
+                chip,
+                &info,
+                id.vendor,
+                id.product,
+                bars,
                 #[cfg(feature = "diagnostic-vram-roundtrip")]
                 framebuffer_disjoint.ok(),
             );
@@ -959,54 +1460,125 @@ pub extern "C" fn _start() -> ! {
                     #[cfg(not(feature = "diagnostic-copy-retire-vas"))]
                     log!("{} complete pool=retained vas=attached", sysmem_copy::LABEL);
                 }
-                Err(e) => log!("{} stopped reason={:?} pool=retained", sysmem_copy::LABEL, e),
+                Err(e) => log!(
+                    "{} stopped reason={:?} pool=retained",
+                    sysmem_copy::LABEL,
+                    e
+                ),
             }
         } else {
-            log!("{} unavailable reason=rm_bringup_failed", sysmem_copy::LABEL);
+            log!(
+                "{} unavailable reason=rm_bringup_failed",
+                sysmem_copy::LABEL
+            );
         }
         park()
     }
-    #[cfg(all(feature = "diagnostic-sysmem-sweep", not(feature = "diagnostic-gsp-reload")))]
+    #[cfg(all(
+        feature = "diagnostic-sysmem-sweep",
+        not(feature = "diagnostic-gsp-reload")
+    ))]
     {
         if let Some((mut session, info)) = session {
             let mut hotplug = report_board_routes(&vbios[..report.vbios_len], chip, &mut bar0);
             iommu_snapshot("after_rm");
-            copy_sweep::serve(&mut session, &mut bar0, &report, chip, &info,
-                id.vendor, id.product, bars, runtime_dma, &mut hotplug);
+            copy_sweep::serve(
+                &mut session,
+                &mut bar0,
+                &report,
+                chip,
+                &info,
+                id.vendor,
+                id.product,
+                bars,
+                runtime_dma,
+                &mut hotplug,
+            );
         }
         log!("[nvidia.copy.sweep] unavailable reason=rm_bringup_failed");
         park()
     }
     #[cfg(all(feature = "diagnostic-sysmem-copy", feature = "diagnostic-gsp-reload"))]
     log!("[nvidia.copy.sysmem] unavailable reason=conflicting_reload_diagnostic");
-    #[cfg(all(not(feature = "diagnostic-compute-admission"), not(feature = "diagnostic-gr-preflight"), not(feature = "diagnostic-vram-alloc"), not(feature = "diagnostic-vram-memlist"), not(feature = "diagnostic-hdmi-prepare"), any(not(feature = "diagnostic-sysmem-copy"), feature = "diagnostic-gsp-reload")))]
+    #[cfg(all(
+        not(feature = "diagnostic-compute-admission"),
+        not(feature = "diagnostic-gr-preflight"),
+        not(feature = "diagnostic-vram-alloc"),
+        not(feature = "diagnostic-vram-memlist"),
+        not(feature = "diagnostic-hdmi-prepare"),
+        any(
+            not(feature = "diagnostic-sysmem-copy"),
+            feature = "diagnostic-gsp-reload"
+        )
+    ))]
     {
         let mut hotplug = report_board_routes(&vbios[..report.vbios_len], chip, &mut bar0);
         iommu_snapshot("after_rm");
         #[cfg(feature = "diagnostic-gsp-reload")]
         if let Some((session, _)) = session {
-            if framebuffer_disjoint != Ok(true) || cfg.system.boot_console.is_none_or(|console| console.bytes() != 0) || chip.chipset != 0x174 || report.boot_fault_seen || report.unloaded_wpr2 {
+            if framebuffer_disjoint != Ok(true)
+                || cfg
+                    .system
+                    .boot_console
+                    .is_none_or(|console| console.bytes() != 0)
+                || chip.chipset != 0x174
+                || report.boot_fault_seen
+                || report.unloaded_wpr2
+            {
                 log!("[nvidia.reload] blocked initial_evidence framebuffer_disjoint={:?} boot_fault={}", framebuffer_disjoint, report.boot_fault_seen);
                 let mut session = session;
                 serve_rm_events(&mut session, &mut bar0, &mut hotplug);
             }
-            let (Some(unload), Ok(bios)) = (booter_unload, Vbios::parse(&vbios[..report.vbios_len])) else {
+            let (Some(unload), Ok(bios)) =
+                (booter_unload, Vbios::parse(&vbios[..report.vbios_len]))
+            else {
                 log!("[nvidia.reload] blocked missing_authenticated_image_or_vbios");
                 park()
             };
-            let mut clock = match reload::unload(session, &mut bar0, chip, baseline, &bios, unload) {
+            let mut clock = match reload::unload(session, &mut bar0, chip, baseline, &bios, unload)
+            {
                 Ok(clock) => clock,
-                Err(error) => { log!("[nvidia.reload] stopped reason={:?} pool=retained", error); park() }
+                Err(error) => {
+                    log!("[nvidia.reload] stopped reason={:?} pool=retained", error);
+                    park()
+                }
             };
             log!("[nvidia.reload] unloaded pool=retained");
             let observe_clock = vtd_guard::GuardClock(clock.0, clock.1);
-            let mut repack_log = reload::RepackLog(&observe_clock, BootLog::new(sex_pdx::get_ticks()));
-            let fresh = match boot::boot(&mut bar0, &mut clock, &cfg, &f, vbios, &mut mem, &mut repack_log) {
+            let mut repack_log =
+                reload::RepackLog(&observe_clock, BootLog::new(sex_pdx::get_ticks()));
+            let fresh = match boot::boot(
+                &mut bar0,
+                &mut clock,
+                &cfg,
+                &f,
+                vbios,
+                &mut mem,
+                &mut repack_log,
+            ) {
                 Ok(r) if !r.boot_fault_seen && !r.unloaded_wpr2 => r,
-                result => { log!("[nvidia.reload] stopped fresh_boot={:?} pool=retained", result); park() }
+                result => {
+                    log!(
+                        "[nvidia.reload] stopped fresh_boot={:?} pool=retained",
+                        result
+                    );
+                    park()
+                }
             };
-            if clock.check().is_err() { log!("[nvidia.reload] stopped fresh_iommu pool=retained"); park() }
-            let Some((mut fresh_session, _)) = rm_bringup(&mut bar0, &mut clock, &mut mem, &fresh, chip, framebuffer_disjoint.ok()) else { park() };
+            if clock.check().is_err() {
+                log!("[nvidia.reload] stopped fresh_iommu pool=retained");
+                park()
+            }
+            let Some((mut fresh_session, _)) = rm_bringup(
+                &mut bar0,
+                &mut clock,
+                &mut mem,
+                &fresh,
+                chip,
+                framebuffer_disjoint.ok(),
+            ) else {
+                park()
+            };
             if vtd_guard::check_events(&mut fresh_session, &mut bar0, &mut clock).is_err() {
                 log!("[nvidia.reload] stopped fresh_rm_or_iommu pool=retained");
                 park()
@@ -1024,8 +1596,13 @@ pub extern "C" fn _start() -> ! {
 
 fn report_firmware_log_puts(mem: &Memory<'_>, phase: &str) {
     use sex_gpu_nv::libos::log_put;
-    log!("[nvidia.gsp.log_put] phase={} init={:x?} intr={:x?} rm={:x?}",
-        phase, log_put(&mem.loginit), log_put(&mem.logintr), log_put(&mem.logrm));
+    log!(
+        "[nvidia.gsp.log_put] phase={} init={:x?} intr={:x?} rm={:x?}",
+        phase,
+        log_put(&mem.loginit),
+        log_put(&mem.logintr),
+        log_put(&mem.logrm)
+    );
 }
 
 fn report_board_routes(rom: &[u8], chip: Chip, bar0: &mut Bar0) -> Vec<HdmiHotplug> {
@@ -1036,7 +1613,11 @@ fn report_board_routes(rom: &[u8], chip: Chip, bar0: &mut Bar0) -> Vec<HdmiHotpl
             return Vec::new();
         }
     };
-    log!("[nvidia.vbios.dcb] version={:#x} paths={}", topology.dcb_version, topology.paths.len());
+    log!(
+        "[nvidia.vbios.dcb] version={:#x} paths={}",
+        topology.dcb_version,
+        topology.paths.len()
+    );
     let mut hotplug = Vec::new();
     for path in topology.paths {
         log!("[nvidia.vbios.path] index={} output={:#x} connector={} type={:#x} edid={} heads={:#x} assignment={:#x} links={:#x} hdmi={} hpd_gpio={:?}",
@@ -1046,7 +1627,11 @@ fn report_board_routes(rom: &[u8], chip: Chip, bar0: &mut Bar0) -> Vec<HdmiHotpl
         if chip.chipset != 0x174 || !path.is_hdmi_tmds() {
             continue;
         }
-        let mut route = HdmiHotplug { path, last: None, probe: hdmi_probe::HdmiProbe::default() };
+        let mut route = HdmiHotplug {
+            path,
+            last: None,
+            probe: hdmi_probe::HdmiProbe::default(),
+        };
         if let Some(gpio) = route.path.hpd_gpio {
             let sample = gpio.sample_ga104(bar0);
             route.last = sample.asserted;
@@ -1063,20 +1648,28 @@ fn report_board_routes(rom: &[u8], chip: Chip, bar0: &mut Bar0) -> Vec<HdmiHotpl
 /// Stage N4c: ask GSP-RM what it found, then open our own client, device and subdevice
 /// and read the display engine's shape (heads), which N5 builds on.
 fn rm_bringup<'m, 'dma>(
-    bar0: &mut Bar0, clock: &mut impl Clock, mem: &'m mut Memory<'dma>, report: &Report, chip: Chip,
+    bar0: &mut Bar0,
+    clock: &mut impl Clock,
+    mem: &'m mut Memory<'dma>,
+    report: &Report,
+    chip: Chip,
     boot_framebuffers_disjoint: Option<bool>,
 ) -> Option<(Session<'m, 'dma>, rm::StaticInfo)> {
     let mut s = Session::new(mem, report.cmdq_seq, report.app_version);
     let info = match s.static_info(bar0, clock) {
         Ok(i) => i,
-        Err(e) => { log!("[nvidia.rm.failed] step=static_info reason={:?}", e); return None }
+        Err(e) => {
+            log!("[nvidia.rm.failed] step=static_info reason={:?}", e);
+            return None;
+        }
     };
     log!("[nvidia.rm] name=\"{}\" chip={} vram_mib={} usable_mib={} bus_bits={} ram_type={} l2_kib={} gpcs={} tpcs={} mobile={} vbios_valid={} subsystem={:04x}:{:04x}",
         info.name_str(), info.short_name_str(), info.fb_length >> 20, info.fb_usable >> 20, info.fb_bus_width, info.fb_ram_type,
         info.l2_cache_size >> 10, info.gpcs, info.tpcs, info.mobile as u8, info.vbios_valid as u8, info.vbios_sub_vendor, info.vbios_sub_device);
     inventory::emit(&info, &report.layout, sex_pdx::write_serial_record);
     if chip.chipset == 0x174 {
-        let exclusions = sex_gpu_nv::display_vram::FirmwareVramExclusions::from_reports(&info, report);
+        let exclusions =
+            sex_gpu_nv::display_vram::FirmwareVramExclusions::from_reports(&info, report);
         log!("[nvidia.rm.vram_firmware] vga_workspace_raw={:x?} bar1_pde={:#x} bar2_pde={:#x} known_exclusions={:?}",
             report.vga_workspace_raw, info.bar1_pde_base, info.bar2_pde_base, exclusions);
         use sex_gpu_nv::{display_vram::hdmi_vram_candidate, scanout::HdmiMode};
@@ -1093,9 +1686,15 @@ fn rm_bringup<'m, 'dma>(
     }
     iommu_snapshot("rm_static");
     if let Err(e) = s.open_device(bar0, clock) {
-        log!("[nvidia.rm.failed] step=device reason={:?}", e); return None
+        log!("[nvidia.rm.failed] step=device reason={:?}", e);
+        return None;
     }
-    log!("[nvidia.rm.device] client={:#x} device={:#x} subdevice={:#x}", rm::CLIENT, rm::DEVICE, rm::SUBDEVICE);
+    log!(
+        "[nvidia.rm.device] client={:#x} device={:#x} subdevice={:#x}",
+        rm::CLIENT,
+        rm::DEVICE,
+        rm::SUBDEVICE
+    );
     iommu_snapshot("rm_device");
     let display = match s.display_static_info(bar0, clock, &info) {
         Ok(d) => {
@@ -1115,10 +1714,15 @@ fn rm_bringup<'m, 'dma>(
     match s.device_classes(bar0, clock, rm::CLIENT, rm::DEVICE) {
         Ok(classes) => {
             let entries = classes.entries();
-            log!("[nvidia.rm.classes] count={} c56f={} c561={} c6b5={} c7b5={} c7c0={}",
-                entries.len(), entries.contains(&0xc56f) as u8, entries.contains(&0xc561) as u8,
-                entries.contains(&0xc6b5) as u8, entries.contains(&0xc7b5) as u8,
-                entries.contains(&sex_gpu_nv::compute_probe::COMPUTE_CLASS) as u8);
+            log!(
+                "[nvidia.rm.classes] count={} c56f={} c561={} c6b5={} c7b5={} c7c0={}",
+                entries.len(),
+                entries.contains(&0xc56f) as u8,
+                entries.contains(&0xc561) as u8,
+                entries.contains(&0xc6b5) as u8,
+                entries.contains(&0xc7b5) as u8,
+                entries.contains(&sex_gpu_nv::compute_probe::COMPUTE_CLASS) as u8
+            );
         }
         Err(e) => log!("[nvidia.rm.classes] unavailable reason={:?}", e),
     }
@@ -1129,7 +1733,12 @@ fn rm_bringup<'m, 'dma>(
                 log!("[nvidia.rm.head_modes] ip={:#x} present={:#x} sleep={:#x} snooze={:#x} awake={:#x}",
                     modes.ip_version, modes.present, modes.sleep, modes.snooze, modes.awake);
                 let pool = sex_gpu_nv::display_vram::observe_headless_copy_pool(
-                    bar0, &info, report, boot_framebuffers_disjoint, modes, s.first_fault().is_some(),
+                    bar0,
+                    &info,
+                    report,
+                    boot_framebuffers_disjoint,
+                    modes,
+                    s.first_fault().is_some(),
                 );
                 match pool {
                     Ok(evidence) => log!("[nvidia.copy.vram_preflight] candidate={:#x}+{:#x} pramin_base={:#x} gap=inherited_allocation_handoff",
@@ -1142,7 +1751,9 @@ fn rm_bringup<'m, 'dma>(
                 match s.inspect_sor_routes(bar0, clock, modes.present) {
                     Ok(routes) => {
                         for (head, output) in routes.active.iter().enumerate() {
-                            if modes.present & (1 << head) == 0 { continue; }
+                            if modes.present & (1 << head) == 0 {
+                                continue;
+                            }
                             if let Some(output) = output {
                                 log!("[nvidia.display.rm_route] head={} display={:#x} type={} index={} protocol={} dcb={}",
                                     head, output.display, output.resource.resource_type, output.resource.index,
@@ -1153,13 +1764,20 @@ fn rm_bringup<'m, 'dma>(
                         }
                         match routes.saved {
                             Ok(map) => {
-                                log!("[nvidia.display.rm_sor_map] panel_reserved={:#x}", map.panel_reserved);
-                                for (id, (display_mask, kind)) in map.entries.into_iter().enumerate() {
+                                log!(
+                                    "[nvidia.display.rm_sor_map] panel_reserved={:#x}",
+                                    map.panel_reserved
+                                );
+                                for (id, (display_mask, kind)) in
+                                    map.entries.into_iter().enumerate()
+                                {
                                     log!("[nvidia.display.rm_sor_map] id={} display_mask={:#x} type={}",
                                         id, display_mask, kind);
                                 }
                             }
-                            Err(e) => log!("[nvidia.display.rm_sor_map] unavailable reason={:?}", e),
+                            Err(e) => {
+                                log!("[nvidia.display.rm_sor_map] unavailable reason={:?}", e)
+                            }
                         }
                     }
                     Err(e) => {
@@ -1177,8 +1795,12 @@ fn rm_bringup<'m, 'dma>(
     }
     if chip.chipset == 0x174 {
         if let Some(lease) = sex_pdx::device::at_slot(n::SLOT) {
-            log!("[nvidia.irq.pci] mode={} vectors={} notification_bits={:#x}",
-                lease.mode.name(), lease.vectors, lease.bits());
+            log!(
+                "[nvidia.irq.pci] mode={} vectors={} notification_bits={:#x}",
+                lease.mode.name(),
+                lease.vectors,
+                lease.bits()
+            );
         } else {
             log!("[nvidia.irq.pci] unavailable reason=no_device_record");
         }
@@ -1190,8 +1812,12 @@ fn rm_bringup<'m, 'dma>(
             if chip.chipset == 0x174 {
                 match table.ga104_gsp_route() {
                     Ok(route) => {
-                        log!("[nvidia.irq.gsp] stall={} nonstall={} pmc_mask={:#x}",
-                            route.stall(), route.nonstall, route.pmc_intr_mask);
+                        log!(
+                            "[nvidia.irq.gsp] stall={} nonstall={} pmc_mask={:#x}",
+                            route.stall(),
+                            route.nonstall,
+                            route.pmc_intr_mask
+                        );
                         match route.observe(bar0) {
                             Ok(sample) => log!("[nvidia.irq.gsp_state] falcon={:#x} riscv_mask={:#x} vfn_top={:#x} vfn_leaf={:?} message_irq={} routed_pending={}",
                                 sample.falcon_status, sample.riscv_mask, sample.vfn_top,
@@ -1211,9 +1837,17 @@ fn rm_bringup<'m, 'dma>(
                 }
             }
             for entry in table.entries() {
-                if matches!(entry.engine, Engine::Other(_)) { continue; }
-                log!("[nvidia.rm.interrupt] engine={:?} idx={} pmc={:#x} stall={:#x} nonstall={:#x}",
-                    entry.engine, entry.engine_idx, entry.pmc_intr_mask, entry.stall, entry.nonstall);
+                if matches!(entry.engine, Engine::Other(_)) {
+                    continue;
+                }
+                log!(
+                    "[nvidia.rm.interrupt] engine={:?} idx={} pmc={:#x} stall={:#x} nonstall={:#x}",
+                    entry.engine,
+                    entry.engine_idx,
+                    entry.pmc_intr_mask,
+                    entry.stall,
+                    entry.nonstall
+                );
             }
         }
         Err(e) => log!("[nvidia.rm.interrupts] unavailable reason={:?}", e),
@@ -1229,9 +1863,18 @@ fn report_sor_banks(modes: sex_gpu_nv::head_state::HeadModes, bar0: &mut Bar0) {
             return;
         }
     };
-    for (phase, state) in [("before", sample.before), ("after_assembly", sample.after_assembly), ("after_armed", sample.after_armed)] {
-        log!("[nvidia.display.sor_privring] phase={} intr0={:#010x} intr1={:#010x} hub_count={:#x}",
-            phase, state.intr0, state.intr1, state.hub_count);
+    for (phase, state) in [
+        ("before", sample.before),
+        ("after_assembly", sample.after_assembly),
+        ("after_armed", sample.after_armed),
+    ] {
+        log!(
+            "[nvidia.display.sor_privring] phase={} intr0={:#010x} intr1={:#010x} hub_count={:#x}",
+            phase,
+            state.intr0,
+            state.intr1,
+            state.hub_count
+        );
         for (id, fault) in state.hub.into_iter().enumerate() {
             if let Some(fault) = fault {
                 log!("[nvidia.display.sor_privring.hub] phase={} hub={} address={:#010x} data={:#010x} status={:#010x}",
@@ -1240,7 +1883,9 @@ fn report_sor_banks(modes: sex_gpu_nv::head_state::HeadModes, bar0: &mut Bar0) {
         }
     }
     for id in 0..4 {
-        if sample.present_sors & (1 << id) == 0 { continue; }
+        if sample.present_sors & (1 << id) == 0 {
+            continue;
+        }
         log!("[nvidia.display.sor_banks] id={} assembly_reg={:#x} assembly={:#010x} armed_reg={:#x} armed={:#010x}",
             id, 0x680300 + id * 0x20, sample.assembly[id], 0x688300 + id * 0x20, sample.armed[id]);
     }
@@ -1266,7 +1911,13 @@ fn report_sor_banks(modes: sex_gpu_nv::head_state::HeadModes, bar0: &mut Bar0) {
     }
 }
 
-fn report_copy_routes(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut impl Clock, info: &rm::StaticInfo, chip: Chip) {
+fn report_copy_routes(
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    clock: &mut impl Clock,
+    info: &rm::StaticInfo,
+    chip: Chip,
+) {
     let mut base = 0;
     let mut caps_routes = [const { None }; 10];
     loop {
@@ -1278,8 +1929,13 @@ fn report_copy_routes(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mu
             }
         };
         for route in page.copy_routes() {
-            log!("[nvidia.rm.copy_route] ce={} descriptor={:#x} runlist={} runlist_base={:#x}",
-                route.index, route.descriptor, route.runlist, route.runlist_base);
+            log!(
+                "[nvidia.rm.copy_route] ce={} descriptor={:#x} runlist={} runlist_base={:#x}",
+                route.index,
+                route.descriptor,
+                route.runlist,
+                route.runlist_base
+            );
             if chip.chipset == 0x174 {
                 match route.ga104_geometry(bar0, chip) {
                     Ok(geometry) => log!("[nvidia.rm.copy_geometry] ce={} channels={} chram={:#x} pbdma0={:?} pbdma1={:?}",
@@ -1287,8 +1943,16 @@ fn report_copy_routes(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mu
                     Err(e) => log!("[nvidia.rm.copy_geometry] ce={} unavailable reason={:?}", route.index, e),
                 }
                 match route.ga104_channel_state(bar0, chip, 0) {
-                    Ok(state) => log!("[nvidia.rm.copy_channel] ce={} chid=0 state={:#x}", route.index, state),
-                    Err(e) => log!("[nvidia.rm.copy_channel] ce={} chid=0 unavailable reason={:?}", route.index, e),
+                    Ok(state) => log!(
+                        "[nvidia.rm.copy_channel] ce={} chid=0 state={:#x}",
+                        route.index,
+                        state
+                    ),
+                    Err(e) => log!(
+                        "[nvidia.rm.copy_channel] ce={} chid=0 unavailable reason={:?}",
+                        route.index,
+                        e
+                    ),
                 }
                 let index = route.index as usize;
                 caps_routes[index] = Some(route);
@@ -1303,9 +1967,18 @@ fn report_copy_routes(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mu
     }
     for route in caps_routes.iter().flatten() {
         match session.physical_copy_caps(bar0, clock, info, route) {
-            Ok(caps) => log!("[nvidia.rm.copy_caps] ce={} engine={:#x} raw={:02x?} async_sysmem={}",
-                route.index, caps.engine_type, caps.table, caps.supports_async_sysmem_copy() as u8),
-            Err(e) => log!("[nvidia.rm.copy_caps] ce={} unavailable reason={:?}", route.index, e),
+            Ok(caps) => log!(
+                "[nvidia.rm.copy_caps] ce={} engine={:#x} raw={:02x?} async_sysmem={}",
+                route.index,
+                caps.engine_type,
+                caps.table,
+                caps.supports_async_sysmem_copy() as u8
+            ),
+            Err(e) => log!(
+                "[nvidia.rm.copy_caps] ce={} unavailable reason={:?}",
+                route.index,
+                e
+            ),
         }
     }
 }

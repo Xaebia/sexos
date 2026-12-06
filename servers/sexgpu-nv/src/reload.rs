@@ -2,9 +2,15 @@
 //! Explicit diagnostic build only. No external client is ever accepted by
 //! this sole BOOT-leased loader. A copy diagnostic may invoke unload only
 //! after its channels and mappings have returned identified retirement replies.
-use super::{park, reject_unimplemented_requests, vtd_guard::{self, check_events, GuardClock},
-    Bar0, Chip, Session, Vbios};
-use sex_gpu_nv::{boot::{self, Step}, rpc, Error};
+use super::{
+    park, reject_unimplemented_requests,
+    vtd_guard::{self, check_events, GuardClock},
+    Bar0, Chip, Session, Vbios,
+};
+use sex_gpu_nv::{
+    boot::{self, Step},
+    rpc, Error,
+};
 use sex_pdx::{dma_lend::VtdFaultCounts, serial_record as log};
 
 const LABEL: &str = "[nvidia.reload]";
@@ -25,9 +31,15 @@ pub(super) fn unload(
     // Only the pre-boot, fault-and-overflow-free baseline can authorize unload.
     let baseline = vtd_guard::establish_baseline(&mut session, bar, LABEL)?;
     let mut clock = GuardClock(baseline, LABEL);
-    log!("{} observation_vtd initial={:?} current={:?}", LABEL, initial, baseline);
+    log!(
+        "{} observation_vtd initial={:?} current={:?}",
+        LABEL,
+        initial,
+        baseline
+    );
 
-    let can_unload = initial == Ok(baseline) && baseline.drained == 0 && baseline.unit_overflows == Some(0);
+    let can_unload =
+        initial == Ok(baseline) && baseline.drained == 0 && baseline.unit_overflows == Some(0);
     if can_unload {
         let start = sex_pdx::get_ticks();
         loop {
@@ -50,8 +62,15 @@ pub(super) fn unload(
     // The pinned GET_ACTIVE control includes inherited firmware routes. It
     // identifies active displays but does not certify an otherwise opaque SOR.
     let active = session.inspect_active_displays(bar, &mut clock, heads.present);
-    log!("{} display present={:#x} sleep={:#x} snooze={:#x} awake={:#x} active_with_cleanup={:x?}",
-        LABEL, heads.present, heads.sleep, heads.snooze, heads.awake, active);
+    log!(
+        "{} display present={:#x} sleep={:#x} snooze={:#x} awake={:#x} active_with_cleanup={:x?}",
+        LABEL,
+        heads.present,
+        heads.sleep,
+        heads.snooze,
+        heads.awake,
+        active
+    );
     let active = active?;
     check_events(&mut session, bar, &mut clock)?;
     // Keep the raw BAR0 ambiguity separate from RM's saved crossbar map.
@@ -60,7 +79,12 @@ pub(super) fn unload(
     let routes = session.inspect_sor_routes(bar, &mut clock, heads.present)?;
     #[cfg(feature = "diagnostic-copy-gsp-unload")]
     {
-        log!("{} sor_routes active={:?} saved={:?}", LABEL, routes.active, routes.saved);
+        log!(
+            "{} sor_routes active={:?} saved={:?}",
+            LABEL,
+            routes.active,
+            routes.saved
+        );
         check_events(&mut session, bar, &mut clock)?;
     }
     let mut raw_sors = [0; 4];
@@ -70,7 +94,9 @@ pub(super) fn unload(
         seen_sors[id] = true;
         log!("{} raw_armed_sor id={} word={:#010x}", LABEL, id, word);
     });
-    if heads.sleep != heads.present || heads.snooze != 0 || heads.awake != 0
+    if heads.sleep != heads.present
+        || heads.snooze != 0
+        || heads.awake != 0
         || active.iter().any(Option::is_some)
     {
         return Err(Error::Gsp("active display or non-sleeping head"));
@@ -82,7 +108,10 @@ pub(super) fn unload(
         // Accept an opaque bank only for a stable repeat sample and an RM map
         // with no active routes. Never accept an all-ones MMIO read.
         if routes.active.iter().any(Option::is_some)
-            || !routes.saved.as_ref().is_ok_and(|map| map.entries.iter().all(|&(display, _)| display == 0))
+            || !routes
+                .saved
+                .as_ref()
+                .is_ok_and(|map| map.entries.iter().all(|&(display, _)| display == 0))
             || seen_sors != [true; 4]
             || raw_sors.iter().any(|&word| word == u32::MAX)
         {
@@ -99,8 +128,10 @@ pub(super) fn unload(
         }
         match (sors, second) {
             (Ok(sors), Ok(_)) if sors.control.iter().all(|&word| word as u8 == 0) => {}
-            (Err(Error::Gsp("invalid GA104 armed SOR owner mask")),
-             Err(Error::Gsp("invalid GA104 armed SOR owner mask"))) => {
+            (
+                Err(Error::Gsp("invalid GA104 armed SOR owner mask")),
+                Err(Error::Gsp("invalid GA104 armed SOR owner mask")),
+            ) => {
                 log!("{} opaque_armed_sor accepted_by_zero_rm_map=1", LABEL);
             }
             _ => return Err(Error::Gsp("armed SOR not qualified for unload")),
@@ -111,7 +142,9 @@ pub(super) fn unload(
         return Err(Error::Gsp("armed SOR in use"));
     }
     if !can_unload {
-        return Err(Error::Gsp("no unchanged fault-free pre-boot VT-d baseline for unload"));
+        return Err(Error::Gsp(
+            "no unchanged fault-free pre-boot VT-d baseline for unload",
+        ));
     }
 
     check_events(&mut session, bar, &mut clock)?;
@@ -125,7 +158,12 @@ pub(super) struct RepackLog<'a>(pub &'a GuardClock, pub super::BootLog);
 impl RepackLog<'_> {
     fn check(&self, stage: &str) {
         if let Err(error) = self.0.check() {
-            log!("{} stopped repack_step={} reason={:?} pool=retained", LABEL, stage, error);
+            log!(
+                "{} stopped repack_step={} reason={:?} pool=retained",
+                LABEL,
+                stage,
+                error
+            );
             park()
         }
     }
@@ -139,7 +177,12 @@ impl boot::Log for RepackLog<'_> {
 
     fn init_checkpoint(&mut self, mem: &boot::Memory<'_>, event: Option<sex_gpu_nv::msgq::Rpc>) {
         self.check("init");
-        if event.is_some_and(|msg| matches!(msg.function, rpc::EV_RC_TRIGGERED | rpc::EV_MMU_FAULT_QUEUED)) {
+        if event.is_some_and(|msg| {
+            matches!(
+                msg.function,
+                rpc::EV_RC_TRIGGERED | rpc::EV_MMU_FAULT_QUEUED
+            )
+        }) {
             log!("{} stopped fault_during_fresh_init pool=retained", LABEL);
             park()
         }

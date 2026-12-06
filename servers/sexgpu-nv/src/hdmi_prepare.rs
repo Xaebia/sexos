@@ -2,20 +2,24 @@
 //! Fresh-epoch HDMI preparation. This stops before SOR acquisition or scanout
 //! submission, retaining every VRAM and DMA allocation through service park.
 
+use super::{
+    vtd_guard::{self, check_events, GuardClock, QUIET_MS},
+    Bar0,
+};
+#[cfg(feature = "diagnostic-hdmi-scanout")]
+use sex_gpu_nv::hdmi::SinkCaps;
+use sex_gpu_nv::pramin;
 use sex_gpu_nv::{
-    boot::{self, Report}, chip::{Chip, GA104_LAPTOP_IDS},
+    boot::{self, Report},
+    chip::{Chip, GA104_LAPTOP_IDS},
     display_dma::ChannelStage,
     display_vram::{observe_headless_copy_pool, DisplayVram, HostVramEpoch},
     hdmi_diagnostic::{AcquiredHdmi, HdmiDiagnostic, HdmiInventory, PreparedHdmi},
     rm::{Session, StaticInfo},
-    vbios::Vbios, Clock, Dma, Error, Mmio,
+    vbios::Vbios,
+    Clock, Dma, Error, Mmio,
 };
 use sex_pdx::{device, nvidia_gpu as n, pci_command::Identity, serial_record as log};
-use super::{vtd_guard::{self, check_events, GuardClock, QUIET_MS}, Bar0};
-#[cfg(feature = "diagnostic-hdmi-scanout")]
-use sex_gpu_nv::hdmi::SinkCaps;
-use sex_gpu_nv::pramin;
-
 
 const LABEL: &str = "[nvidia.hdmi.prepare]";
 
@@ -25,25 +29,52 @@ struct ProbeState {
 }
 
 pub(super) fn probe(
-    session: &mut Session<'_, '_>, bar0: &mut Bar0, report: &Report, chip: Chip,
-    info: &StaticInfo, id: Identity, bars: n::Bars, framebuffer_disjoint: Option<bool>,
-    rom: &[u8], runtime_dma: Dma<'static>,
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    report: &Report,
+    chip: Chip,
+    info: &StaticInfo,
+    id: Identity,
+    bars: n::Bars,
+    framebuffer_disjoint: Option<bool>,
+    rom: &[u8],
+    runtime_dma: Dma<'static>,
 ) -> ! {
     let mut owner = DisplayVram::default();
-    let state = match run_once(session, bar0, report, chip, info, id, bars,
-        framebuffer_disjoint, rom, runtime_dma, &mut owner)
-    {
+    let state = match run_once(
+        session,
+        bar0,
+        report,
+        chip,
+        info,
+        id,
+        bars,
+        framebuffer_disjoint,
+        rom,
+        runtime_dma,
+        &mut owner,
+    ) {
         Ok(state) => {
             #[cfg(feature = "diagnostic-hdmi-notifier-isolation")]
             log!("{} finished stage=isolated_core_trial result=see_phase_receipt scanout=not_submitted vram=retained dma=retained", LABEL);
-            #[cfg(all(not(feature = "diagnostic-hdmi-scanout"), not(feature = "diagnostic-hdmi-notifier-isolation")))]
+            #[cfg(all(
+                not(feature = "diagnostic-hdmi-scanout"),
+                not(feature = "diagnostic-hdmi-notifier-isolation")
+            ))]
             log!("{} complete stage=prepared sor=unassigned update=not_submitted vram=retained dma=retained", LABEL);
             #[cfg(feature = "diagnostic-hdmi-scanout")]
-            log!("{} complete stage=scanout_committed source=qualified vram=retained dma=retained", LABEL);
+            log!(
+                "{} complete stage=scanout_committed source=qualified vram=retained dma=retained",
+                LABEL
+            );
             Some(state)
         }
         Err(error) => {
-            log!("{} stopped reason={:?} stage=see_phase_receipts vram=retained dma=retained", LABEL, error);
+            log!(
+                "{} stopped reason={:?} stage=see_phase_receipts vram=retained dma=retained",
+                LABEL,
+                error
+            );
             None
         }
     };
@@ -57,42 +88,70 @@ pub(super) fn probe(
 }
 
 fn run_once(
-    session: &mut Session<'_, '_>, bar0: &mut Bar0, report: &Report, chip: Chip,
-    info: &StaticInfo, id: Identity, bars: n::Bars, framebuffer_disjoint: Option<bool>,
-    rom: &[u8], runtime_dma: Dma<'static>, owner: &mut DisplayVram,
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    report: &Report,
+    chip: Chip,
+    info: &StaticInfo,
+    id: Identity,
+    bars: n::Bars,
+    framebuffer_disjoint: Option<bool>,
+    rom: &[u8],
+    runtime_dma: Dma<'static>,
+    owner: &mut DisplayVram,
 ) -> Result<ProbeState, Error> {
     let lease = device::at_slot(n::SLOT).ok_or(Error::Gsp("missing NVIDIA BOOT PCI lease"))?;
-    if id.vendor != 0x10de || !GA104_LAPTOP_IDS.contains(&id.product)
-        || lease.vendor != id.vendor || lease.device != id.product || lease.class >> 16 != 3
-        || lease.bus != bars.bus || (lease.dev << 3 | lease.func) != bars.devfn
-        || n::bars(n::SLOT) != Ok(bars) || chip.chipset != 0x174
-        || report.chipset != chip.chipset || report.boot0 != chip.boot0
+    if id.vendor != 0x10de
+        || !GA104_LAPTOP_IDS.contains(&id.product)
+        || lease.vendor != id.vendor
+        || lease.device != id.product
+        || lease.class >> 16 != 3
+        || lease.bus != bars.bus
+        || (lease.dev << 3 | lease.func) != bars.devfn
+        || n::bars(n::SLOT) != Ok(bars)
+        || chip.chipset != 0x174
+        || report.chipset != chip.chipset
+        || report.boot0 != chip.boot0
         || bar0.read(sex_gpu_nv::regs::PMC_BOOT_0) != chip.boot0
-        || report.boot_fault_seen || report.unloaded_wpr2 || !report.init_done
-        || boot::FW_VERSION != "535.113.01" || !info.vbios_valid
-        || info.fb_length != report.fb_size || session.first_fault().is_some()
+        || report.boot_fault_seen
+        || report.unloaded_wpr2
+        || !report.init_done
+        || boot::FW_VERSION != "535.113.01"
+        || !info.vbios_valid
+        || info.fb_length != report.fb_size
+        || session.first_fault().is_some()
         || framebuffer_disjoint != Some(true)
     {
         return Err(Error::Gsp("unqualified fresh GA104/R535 HDMI lease"));
     }
     let service_epoch = sex_pdx::crash_log::self_epoch()
         .map_err(|_| Error::Gsp("missing HDMI allocator service epoch"))?;
-    let gpu_epoch = n::current_epoch(n::SLOT)
-        .map_err(|_| Error::Gsp("missing HDMI allocator GPU epoch"))?;
+    let gpu_epoch =
+        n::current_epoch(n::SLOT).map_err(|_| Error::Gsp("missing HDMI allocator GPU epoch"))?;
     if service_epoch != 1 || gpu_epoch != 1 {
-        return Err(Error::Gsp("HDMI preparation requires the original GPU epoch"));
+        return Err(Error::Gsp(
+            "HDMI preparation requires the original GPU epoch",
+        ));
     }
     if runtime_dma.bus & 0xfff != 0 || runtime_dma.len() < 8192 {
         return Err(Error::Gsp("HDMI preparation requires two mapped DMA pages"));
     }
     let vbios = Vbios::parse(rom)?;
     let topology = vbios.digital_topology()?;
-    let mut paths = topology.paths.iter().copied().filter(|path| path.is_hdmi_tmds());
-    let path = paths.next().ok_or(Error::Gsp("no physical HDMI TMDS path"))?;
+    let mut paths = topology
+        .paths
+        .iter()
+        .copied()
+        .filter(|path| path.is_hdmi_tmds());
+    let path = paths
+        .next()
+        .ok_or(Error::Gsp("no physical HDMI TMDS path"))?;
     if paths.next().is_some() {
         return Err(Error::Gsp("ambiguous physical HDMI TMDS paths"));
     }
-    let hpd = path.hpd_gpio.ok_or(Error::Gsp("HDMI HPD GPIO unavailable"))?
+    let hpd = path
+        .hpd_gpio
+        .ok_or(Error::Gsp("HDMI HPD GPIO unavailable"))?
         .sample_ga104(bar0);
     if hpd.asserted != Some(true) {
         return Err(Error::Gsp("powered HDMI sink not asserted"));
@@ -102,11 +161,20 @@ fn run_once(
     let heads = session.ga104_head_modes(bar0, &mut clock, chip, info, &display)?;
     check_events(session, bar0, &mut clock)?;
     let aperture = observe_headless_copy_pool(
-        bar0, info, report, framebuffer_disjoint, heads, session.first_fault().is_some(),
+        bar0,
+        info,
+        report,
+        framebuffer_disjoint,
+        heads,
+        session.first_fault().is_some(),
     )?;
-    log!("{} pramin_local_base={:#x} firmware_pool_candidate={:#x}+{:#x}",
-        LABEL, aperture.current_pramin_base, aperture.firmware_pool_candidate.addr,
-        aperture.firmware_pool_candidate.size);
+    log!(
+        "{} pramin_local_base={:#x} firmware_pool_candidate={:#x}+{:#x}",
+        LABEL,
+        aperture.current_pramin_base,
+        aperture.firmware_pool_candidate.addr,
+        aperture.firmware_pool_candidate.size
+    );
 
     // This branch starts on the first exclusive BOOT GPU lease. GSP's FB
     // region table and boot report describe firmware allocations; the boot
@@ -114,12 +182,14 @@ fn run_once(
     // host VRAM allocator or display submission runs before this point.
     // SAFETY: this is the sole host allocator of this fresh GPU generation;
     // no host GPU-local allocations are inherited. Retain `owner` in probe.
-    let epoch = unsafe { HostVramEpoch::establish(
-        owner, info, report, framebuffer_disjoint, heads, &[],
-    ) }?;
+    let epoch =
+        unsafe { HostVramEpoch::establish(owner, info, report, framebuffer_disjoint, heads, &[]) }?;
     drop(epoch);
-    log!("{} admitted epoch=1 head_sleep={:#x} framebuffer_disjoint=1 host_vram_inherited=0",
-        LABEL, heads.sleep);
+    log!(
+        "{} admitted epoch=1 head_sleep={:#x} framebuffer_disjoint=1 host_vram_inherited=0",
+        LABEL,
+        heads.sleep
+    );
 
     let mut inventory = HdmiInventory::default();
     let mut monitor = None;
@@ -127,10 +197,20 @@ fn run_once(
     // retry bounded; each probe closes its temporary display-common object.
     for attempt in 0..6 {
         let candidate = inventory.probe(session, bar0, &mut clock, path, |connection| {
-            log!("{} inventory attempt={} connection={:?}", LABEL, attempt, connection);
+            log!(
+                "{} inventory attempt={} connection={:?}",
+                LABEL,
+                attempt,
+                connection
+            );
         })?;
         let hpd_after = path.hpd_gpio.map(|gpio| gpio.sample_ga104(bar0));
-        log!("{} inventory attempt={} hpd_after={:?}", LABEL, attempt, hpd_after);
+        log!(
+            "{} inventory attempt={} hpd_after={:?}",
+            LABEL,
+            attempt,
+            hpd_after
+        );
         if candidate.is_some() {
             monitor = candidate;
             break;
@@ -143,19 +223,21 @@ fn run_once(
             check_events(session, bar0, &mut clock)?;
         }
     }
-    let monitor = monitor
-        .ok_or(Error::Gsp("HDMI monitor disconnected during inventory"))?;
+    let monitor = monitor.ok_or(Error::Gsp("HDMI monitor disconnected during inventory"))?;
     if !monitor.dfp.hdmi_capable() || !monitor.dfp.hdmi_allowed() {
         return Err(Error::Gsp("HDMI monitor not admitted"));
     }
     let mode = if cfg!(feature = "diagnostic-hdmi-4k30-pattern") {
-        if cfg!(any(feature = "diagnostic-hdmi-instance-oracle",
+        if cfg!(any(
+            feature = "diagnostic-hdmi-instance-oracle",
             feature = "diagnostic-hdmi-desktop-snapshot",
             feature = "diagnostic-hdmi-notifier-isolation",
             feature = "diagnostic-hdmi-same-mode-second-pass",
-            feature = "diagnostic-hdmi-live-crc"))
-        {
-            return Err(Error::Gsp("4K30 pattern requires the single-image diagnostic profile"));
+            feature = "diagnostic-hdmi-live-crc"
+        )) {
+            return Err(Error::Gsp(
+                "4K30 pattern requires the single-image diagnostic profile",
+            ));
         }
         sex_gpu_nv::scanout::qualify_plain_tmds_4k30(&monitor.edid)?
     } else {
@@ -163,11 +245,13 @@ fn run_once(
     };
     let possible = path.possible_heads & heads.present & heads.sleep;
     let head = u8::try_from(possible.trailing_zeros())
-        .ok().filter(|head| *head < 4)
+        .ok()
+        .filter(|head| *head < 4)
         .ok_or(Error::Gsp("no sleeping head for HDMI path"))?;
     let windows = display.window_mask & (3 << (u32::from(head) * 2));
     let window = u8::try_from(windows.trailing_zeros())
-        .ok().filter(|window| *window < 8)
+        .ok()
+        .filter(|window| *window < 8)
         .ok_or(Error::Gsp("no window for HDMI head"))?;
     check_events(session, bar0, &mut clock)?;
     log!("{} route path={} connector={} display={:#x} head={} window={} mode={:?} edid_fnv64={:016x}",
@@ -180,17 +264,28 @@ fn run_once(
     let core_page = Dma::new(core_cpu, bus);
     let window_page = Dma::new(window_cpu, bus + 4096);
     let request = HdmiDiagnostic {
-        path, connector: monitor.connector, display_id: monitor.display_id,
-        head, window, present_heads: heads.present,
-        present_windows: display.window_mask, boot_report: report,
-        live_vram: &[], plain_tmds_4k30: cfg!(feature = "diagnostic-hdmi-4k30-pattern"),
-        image_handle: 0xfb00_0000, sync_handle: 0xf000_0000,
+        path,
+        connector: monitor.connector,
+        display_id: monitor.display_id,
+        head,
+        window,
+        present_heads: heads.present,
+        present_windows: display.window_mask,
+        boot_report: report,
+        live_vram: &[],
+        plain_tmds_4k30: cfg!(feature = "diagnostic-hdmi-4k30-pattern"),
+        image_handle: 0xfb00_0000,
+        sync_handle: 0xf000_0000,
         instance_override: if cfg!(feature = "diagnostic-hdmi-instance-oracle") {
             Some(0x1_f262_0000)
-        } else { None },
+        } else {
+            None
+        },
         scanout_override: if cfg!(feature = "diagnostic-hdmi-oracle-image-placement") {
             Some(0x220_0000)
-        } else { None },
+        } else {
+            None
+        },
         // LG's visible 1080p frame used 0x4200000 after a 4K startup. This
         // comparator keeps the ONN 1080p window-only second packet; it does
         // not reproduce the LG 4K-to-1080 C67D/C67E paired modeset.
@@ -202,11 +297,16 @@ fn run_once(
             Some(0x420_0000)
         } else if cfg!(feature = "diagnostic-hdmi-onn-two-image") {
             Some(0x2a0_0000)
-        } else { None },
+        } else {
+            None
+        },
         native_bar_flush: cfg!(feature = "diagnostic-hdmi-bar-flush"),
     };
     if request.native_bar_flush {
-        log!("{} comparator=native_bar0_flush stage=after_ramht_before_reserve", LABEL);
+        log!(
+            "{} comparator=native_bar0_flush stage=after_ramht_before_reserve",
+            LABEL
+        );
     }
     let mut scratch = [0u8; 4096];
     // SAFETY: fresh exclusive GPU/host VRAM epoch qualified above, and both
@@ -215,27 +315,66 @@ fn run_once(
     #[cfg(feature = "diagnostic-hdmi-desktop-snapshot")]
     let mut first_snapshot = None;
     #[cfg(feature = "diagnostic-hdmi-desktop-snapshot")]
-    let mut prepared = unsafe { request.prepare_with_image(owner, session, bar0, &mut clock,
-        info, &mut scratch, core_page, window_page, |owner, bar0, clock, scratch, mode| {
-            first_snapshot = Some(stage_desktop_snapshot(owner, bar0, clock, scratch, mode, 0, None, |_, _| Ok(()))?);
-            Ok(())
-        }) }?;
+    let mut prepared = unsafe {
+        request.prepare_with_image(
+            owner,
+            session,
+            bar0,
+            &mut clock,
+            info,
+            &mut scratch,
+            core_page,
+            window_page,
+            |owner, bar0, clock, scratch, mode| {
+                first_snapshot = Some(stage_desktop_snapshot(
+                    owner,
+                    bar0,
+                    clock,
+                    scratch,
+                    mode,
+                    0,
+                    None,
+                    |_, _| Ok(()),
+                )?);
+                Ok(())
+            },
+        )
+    }?;
     #[cfg(not(feature = "diagnostic-hdmi-desktop-snapshot"))]
-    let mut prepared = unsafe { request.prepare(owner, session, bar0, &mut clock,
-        info, &mut scratch, core_page, window_page) }?;
+    let mut prepared = unsafe {
+        request.prepare(
+            owner,
+            session,
+            bar0,
+            &mut clock,
+            info,
+            &mut scratch,
+            core_page,
+            window_page,
+        )
+    }?;
     #[cfg(feature = "diagnostic-hdmi-4k30-pattern")]
     {
-        let (vram, pitch, width) = owner.staged_scanout_layout()
+        let (vram, pitch, width) = owner
+            .staged_scanout_layout()
             .ok_or(Error::Gsp("missing verified 4K30 pattern"))?;
         let timing = prepared.plan.mode().timing();
         log!("{} phase=4k30_pattern width={} height={} pitch={} clock_khz={} image={:#x} bytes={} readback=verified",
             LABEL, width, timing.vdisplay, pitch, timing.clock_khz, vram.addr, vram.size);
     }
     #[cfg(feature = "diagnostic-hdmi-identity-luts")]
-    log!("{} identity_luts readback=verified ilut={:#x} olut={:#x}", LABEL,
-        prepared.identity_lut_addresses[0], prepared.identity_lut_addresses[1]);
+    log!(
+        "{} identity_luts readback=verified ilut={:#x} olut={:#x}",
+        LABEL,
+        prepared.identity_lut_addresses[0],
+        prepared.identity_lut_addresses[1]
+    );
     if let Some(status) = prepared.native_bar_flush_status {
-        log!("{} comparator=native_bar0_flush result=complete status={:#010x}", LABEL, status);
+        log!(
+            "{} comparator=native_bar0_flush result=complete status={:#010x}",
+            LABEL,
+            status
+        );
     }
     if prepared.channels.stage() != ChannelStage::Reserved {
         return Err(Error::Gsp("HDMI channels not retained after preparation"));
@@ -246,37 +385,81 @@ fn run_once(
         check_events(session, bar0, &mut clock)?;
         clock.pause()?;
     }
-    log!("{} prepared mode={:?} instance={:#x} core_dma={:#x} window_dma={:#x} channels={:?}",
-        LABEL, prepared.plan.mode(), owner.instance().unwrap().address(), bus, bus + 4096,
-        prepared.channels.stage());
+    log!(
+        "{} prepared mode={:?} instance={:#x} core_dma={:#x} window_dma={:#x} channels={:?}",
+        LABEL,
+        prepared.plan.mode(),
+        owner.instance().unwrap().address(),
+        bus,
+        bus + 4096,
+        prepared.channels.stage()
+    );
 
     #[cfg(feature = "diagnostic-hdmi-notifier-isolation")]
     {
         log!("{} phase=isolated_core begin route=not_acquired sor=not_configured window=not_open scanout=not_submitted", LABEL);
         let outcome = if cfg!(feature = "diagnostic-hdmi-notifier-core-init") {
-            unsafe { prepared.probe_core_init_notifier(owner, session, bar0, &mut clock, info,
-                cfg!(feature = "diagnostic-hdmi-notifier-core-idle"),
-                cfg!(feature = "diagnostic-hdmi-notifier-fe-trace")) }
+            unsafe {
+                prepared.probe_core_init_notifier(
+                    owner,
+                    session,
+                    bar0,
+                    &mut clock,
+                    info,
+                    cfg!(feature = "diagnostic-hdmi-notifier-core-idle"),
+                    cfg!(feature = "diagnostic-hdmi-notifier-fe-trace"),
+                )
+            }
         } else {
-            unsafe { prepared.probe_isolated_core_notifier(owner, session, bar0, &mut clock,
-                info, cfg!(feature = "diagnostic-hdmi-notifier-split-arm")) }
+            unsafe {
+                prepared.probe_isolated_core_notifier(
+                    owner,
+                    session,
+                    bar0,
+                    &mut clock,
+                    info,
+                    cfg!(feature = "diagnostic-hdmi-notifier-split-arm"),
+                )
+            }
         };
-        log!("{} phase=isolated_core_init enabled={} readback={:08x?}", LABEL,
-            cfg!(feature = "diagnostic-hdmi-notifier-core-init"), prepared.channels.isolated_init());
-        log!("{} phase=isolated_core_init_idle enabled={} readback={:08x?}", LABEL,
-            cfg!(feature = "diagnostic-hdmi-notifier-core-idle"), prepared.channels.isolated_init_idle());
-        log!("{} phase=isolated_core_fe_trace enabled={} readback={:08x?}", LABEL,
-            cfg!(feature = "diagnostic-hdmi-notifier-fe-trace"), prepared.channels.isolated_fe_trace());
-        log!("{} phase=isolated_core_arm split={} readback={:08x?}", LABEL,
-            cfg!(feature = "diagnostic-hdmi-notifier-split-arm"), prepared.channels.isolated_arm());
+        log!(
+            "{} phase=isolated_core_init enabled={} readback={:08x?}",
+            LABEL,
+            cfg!(feature = "diagnostic-hdmi-notifier-core-init"),
+            prepared.channels.isolated_init()
+        );
+        log!(
+            "{} phase=isolated_core_init_idle enabled={} readback={:08x?}",
+            LABEL,
+            cfg!(feature = "diagnostic-hdmi-notifier-core-idle"),
+            prepared.channels.isolated_init_idle()
+        );
+        log!(
+            "{} phase=isolated_core_fe_trace enabled={} readback={:08x?}",
+            LABEL,
+            cfg!(feature = "diagnostic-hdmi-notifier-fe-trace"),
+            prepared.channels.isolated_fe_trace()
+        );
+        log!(
+            "{} phase=isolated_core_arm split={} readback={:08x?}",
+            LABEL,
+            cfg!(feature = "diagnostic-hdmi-notifier-split-arm"),
+            prepared.channels.isolated_arm()
+        );
         let core_put = sex_gpu_nv::display_dma::user_cursor(bar0.read(0x680000));
         let core_get = sex_gpu_nv::display_dma::user_cursor(bar0.read(0x680004));
         let fe = bar0.read(0x610630);
-        let exception = [bar0.read(0x611020), bar0.read(0x611024), bar0.read(0x611028)];
+        let exception = [
+            bar0.read(0x611020),
+            bar0.read(0x611024),
+            bar0.read(0x611028),
+        ];
         let blocks = bar0.read(0x611408);
         let supervisor = [bar0.read(0x6107a8), bar0.read(0x6107ac)];
         let event_error = bar0.read(0x611848);
-        let notifier = owner.sync_page().map(|sync| unsafe { sync.core_words(bar0) });
+        let notifier = owner
+            .sync_page()
+            .map(|sync| unsafe { sync.core_words(bar0) });
         log!("{} phase=isolated_core outcome={:?} stage={:?} put={} get={} fe={:#010x} exception={:08x?} blocks={:#010x} supervisor={:08x?} event_error={:#010x} notifier={:?} vtd_fault={}",
             LABEL, outcome, prepared.channels.stage(), core_put, core_get, fe,
             exception, blocks, supervisor, event_error, notifier,
@@ -290,20 +473,27 @@ fn run_once(
                 let owned = base..base + sex_gpu_nv::display_vram::INSTANCE_SIZE;
                 let binding = (|| {
                     unsafe { pramin::read_page(bar0, owned.clone(), base, &mut scratch) }?;
-                    let entry = [0x918usize, 0x91c].map(|at| u32::from_le_bytes(
-                        scratch[at..at + 4].try_into().unwrap()));
+                    let entry = [0x918usize, 0x91c]
+                        .map(|at| u32::from_le_bytes(scratch[at..at + 4].try_into().unwrap()));
                     unsafe { pramin::read_page(bar0, owned, base + 0x2000, &mut scratch) }?;
-                    let descriptor = [0usize, 4, 8, 12, 16].map(|at| u32::from_le_bytes(
-                        scratch[0x20 + at..0x24 + at].try_into().unwrap()));
+                    let descriptor = [0usize, 4, 8, 12, 16].map(|at| {
+                        u32::from_le_bytes(scratch[0x20 + at..0x24 + at].try_into().unwrap())
+                    });
                     Ok::<_, Error>((entry, descriptor))
                 })();
                 log!("{} phase=isolated_core_binding ramht_slot=0x123 descriptor_offset=0x2020 readback={:08x?}",
                     LABEL, binding);
             }
         } else {
-            log!("{} phase=isolated_core_binding skipped=channel_not_idle vram=retained", LABEL);
+            log!(
+                "{} phase=isolated_core_binding skipped=channel_not_idle vram=retained",
+                LABEL
+            );
         }
-        return Ok(ProbeState { prepared, acquired: None });
+        return Ok(ProbeState {
+            prepared,
+            acquired: None,
+        });
     }
 
     #[cfg(feature = "diagnostic-hdmi-scanout")]
@@ -316,33 +506,59 @@ fn run_once(
         if request.plain_tmds_4k30 {
             // The full PRAMIN upload can take long enough for the sink to
             // change. Recheck the selected connection before taking a SOR.
-            if path.hpd_gpio.and_then(|gpio| gpio.sample_ga104(bar0).asserted) != Some(true) {
+            if path
+                .hpd_gpio
+                .and_then(|gpio| gpio.sample_ga104(bar0).asserted)
+                != Some(true)
+            {
                 return Err(Error::Gsp("4K30 pattern lost HPD after staging"));
             }
-            session.verify_tmds_snapshot(bar0, &mut clock, monitor.display_id,
-                monitor.edid_bytes, monitor.edid_fingerprint)?;
+            session.verify_tmds_snapshot(
+                bar0,
+                &mut clock,
+                monitor.display_id,
+                monitor.edid_bytes,
+                monitor.edid_fingerprint,
+            )?;
             clock.check()?;
             check_events(session, bar0, &mut clock)?;
         }
-        let scdc = request.plain_tmds_4k30
-            && monitor.edid.hdmi_forum.is_some_and(|caps| caps.scdc);
-        let plain_tmds = SinkCaps { scdc, scrambling: false, scramble_low_rates: false };
-        log!("{} phase=acquire attempt=1 excluded=0x0 panel_reserved=rm_inventory",
-            LABEL);
-        let mut acquired = unsafe {
-            prepared.acquire_tmds(owner, session, bar0, &mut clock, &heads, 0)
-        }?;
+        let scdc = request.plain_tmds_4k30 && monitor.edid.hdmi_forum.is_some_and(|caps| caps.scdc);
+        let plain_tmds = SinkCaps {
+            scdc,
+            scrambling: false,
+            scramble_low_rates: false,
+        };
+        log!(
+            "{} phase=acquire attempt=1 excluded=0x0 panel_reserved=rm_inventory",
+            LABEL
+        );
+        let mut acquired =
+            unsafe { prepared.acquire_tmds(owner, session, bar0, &mut clock, &heads, 0) }?;
         check_events(session, bar0, &mut clock)?;
-        log!("{} phase=acquire complete sor={} link={:?}", LABEL,
-            acquired.sor(), acquired.link());
+        log!(
+            "{} phase=acquire complete sor={} link={:?}",
+            LABEL,
+            acquired.sor(),
+            acquired.link()
+        );
 
         log!("{} phase=stage_channels attempt=1", LABEL);
         let puts = unsafe {
             prepared.stage_acquired(&mut acquired, session, bar0, &mut clock, info, plain_tmds)
         }?;
         check_events(session, bar0, &mut clock)?;
-        log!("{} phase=stage_channels complete puts={:?} channels={:?}", LABEL,
-            (puts.core_init, puts.owner_update, puts.window_update, puts.core_update), prepared.channels.stage());
+        log!(
+            "{} phase=stage_channels complete puts={:?} channels={:?}",
+            LABEL,
+            (
+                puts.core_init,
+                puts.owner_update,
+                puts.window_update,
+                puts.core_update
+            ),
+            prepared.channels.stage()
+        );
 
         #[cfg(feature = "diagnostic-hdmi-raw-push")]
         {
@@ -350,46 +566,93 @@ fn run_once(
             super::hdmi_raw_push::staged(puts, core, window, |args| log!("{}", args))?;
         }
 
-        session.verify_tmds_snapshot(bar0, &mut clock, monitor.display_id,
-            monitor.edid_bytes, monitor.edid_fingerprint)?;
+        session.verify_tmds_snapshot(
+            bar0,
+            &mut clock,
+            monitor.display_id,
+            monitor.edid_bytes,
+            monitor.edid_fingerprint,
+        )?;
         check_events(session, bar0, &mut clock)?;
 
-        log!("{} phase=publish attempt=1 mode={:?} sor={} plain_tmds=1",
-            LABEL, prepared.plan.mode(), acquired.sor());
-        let published = unsafe { prepared.publish_staged_observed(owner, session, bar0, &mut clock,
-            false, monitor.edid.hdmi_forum.is_some(),
-            cfg!(feature = "diagnostic-hdmi-owner-fe-trace")) };
+        log!(
+            "{} phase=publish attempt=1 mode={:?} sor={} plain_tmds=1",
+            LABEL,
+            prepared.plan.mode(),
+            acquired.sor()
+        );
+        let published = unsafe {
+            prepared.publish_staged_observed(
+                owner,
+                session,
+                bar0,
+                &mut clock,
+                false,
+                monitor.edid.hdmi_forum.is_some(),
+                cfg!(feature = "diagnostic-hdmi-owner-fe-trace"),
+            )
+        };
         if let Some(trace) = prepared.channels.owner_fe_trace() {
             log!("{} phase=publish_owner_fe_summary first={:#010x} last={:#010x} samples={} transitions={} notify_pending={}",
                 LABEL, trace.first, trace.last, trace.samples, trace.transitions,
                 trace.notifier_write_pending_seen);
             log!("{} phase=publish_owner_fe_states stage1={:#06x} stage2={:#06x} channel={:#010x} get={}",
                 LABEL, trace.stage1_seen, trace.stage2_seen, trace.channel_state_seen, trace.get);
-            log!("{} phase=publish_owner_fe_fault exception={:08x?} event_error={:#010x}",
-                LABEL, trace.exception, trace.event_error);
+            log!(
+                "{} phase=publish_owner_fe_fault exception={:08x?} event_error={:#010x}",
+                LABEL,
+                trace.exception,
+                trace.event_error
+            );
         }
         if let Err(error) = published {
-            log!("{} phase=publish_owner_kick sample={:08x?} block_after={:#010x}",
-                LABEL, prepared.channels.owner_kick(), bar0.read(0x611408));
+            log!(
+                "{} phase=publish_owner_kick sample={:08x?} block_after={:#010x}",
+                LABEL,
+                prepared.channels.owner_kick(),
+                bar0.read(0x611408)
+            );
             if let Some(sync) = owner.sync_page() {
                 match unsafe { sync.core_words(bar0) } {
                     Ok(words) => log!("{} phase=publish_core_notifier words={:08x?}", LABEL, words),
-                    Err(read_error) => log!("{} phase=publish_core_notifier error={:?}", LABEL, read_error),
+                    Err(read_error) => log!(
+                        "{} phase=publish_core_notifier error={:?}",
+                        LABEL,
+                        read_error
+                    ),
                 }
                 let record = sex_gpu_nv::display_notifier::Record::Window {
-                    id: window, alternate: false,
+                    id: window,
+                    alternate: false,
                 };
                 match unsafe { sync.record_words(bar0, record) } {
-                    Ok(words) => log!("{} phase=publish_window_notifier window={} words={:08x?}", LABEL, window, words),
-                    Err(read_error) => log!("{} phase=publish_window_notifier window={} error={:?}", LABEL, window, read_error),
+                    Ok(words) => log!(
+                        "{} phase=publish_window_notifier window={} words={:08x?}",
+                        LABEL,
+                        window,
+                        words
+                    ),
+                    Err(read_error) => log!(
+                        "{} phase=publish_window_notifier window={} error={:?}",
+                        LABEL,
+                        window,
+                        read_error
+                    ),
                 }
             }
             let win_fe = 0x610664 + u32::from(window) * 4;
             let win_except = 0x611020 + (1 + u32::from(window)) * 12;
-            log!("{} phase=publish_window_fe window={} state={:#010x} exception={:08x?}",
-                LABEL, window, bar0.read(win_fe), [
-                    bar0.read(win_except), bar0.read(win_except + 4), bar0.read(win_except + 8),
-                ]);
+            log!(
+                "{} phase=publish_window_fe window={} state={:#010x} exception={:08x?}",
+                LABEL,
+                window,
+                bar0.read(win_fe),
+                [
+                    bar0.read(win_except),
+                    bar0.read(win_except + 4),
+                    bar0.read(win_except + 8),
+                ]
+            );
             // Nouveau gv100_disp_exception decodes chid 0 from these three
             // registers; leave them untouched so GSP-RM retains custody.
             log!("{} phase=publish_exception intr={:#010x} other={:#010x} core_stat={:#010x} core_data={:#010x} core_code={:#010x} ctrl={:#010x}",
@@ -405,8 +668,12 @@ fn run_once(
             log!("{} phase=publish_core_methods update={:#010x} context={:#010x} notify={:#010x} interlock={:#010x}",
                 LABEL, bar0.read(0x680200), bar0.read(0x680208),
                 bar0.read(0x68020c), bar0.read(0x68021c));
-            log!("{} phase=publish_core_owner owner={:#010x} head={:#010x}",
-                LABEL, bar0.read(0x681000), bar0.read(0x613878));
+            log!(
+                "{} phase=publish_core_owner owner={:#010x} head={:#010x}",
+                LABEL,
+                bar0.read(0x681000),
+                bar0.read(0x613878)
+            );
             let core_put = sex_gpu_nv::display_dma::user_cursor(bar0.read(0x680000));
             let core_get = sex_gpu_nv::display_dma::user_cursor(bar0.read(0x680004));
             let fe = bar0.read(0x610630);
@@ -418,27 +685,41 @@ fn run_once(
                     // before the first owner UPDATE. Read the GPU-visible
                     // image only after this timed-out channel has drained.
                     const SLOTS: [usize; 19] = [
-                        0x303, 0x302, 0x343, 0x342, 0x383, 0x382,
-                        0x3c3, 0x3c2, 0x203, 0x202, 0x243, 0x242,
-                        0x283, 0x282, 0x2c3, 0x2c2, 0x103, 0x102, 0x3f3,
+                        0x303, 0x302, 0x343, 0x342, 0x383, 0x382, 0x3c3, 0x3c2, 0x203, 0x202,
+                        0x243, 0x242, 0x283, 0x282, 0x2c3, 0x2c2, 0x103, 0x102, 0x3f3,
                     ];
                     let binding = (|| {
                         let mut entries = [[0u32; 2]; 19];
                         for page in 0..2usize {
-                            unsafe { pramin::read_page(bar0, owned.clone(), base + (page * 4096) as u64, &mut scratch) }?;
+                            unsafe {
+                                pramin::read_page(
+                                    bar0,
+                                    owned.clone(),
+                                    base + (page * 4096) as u64,
+                                    &mut scratch,
+                                )
+                            }?;
                             for (index, slot) in SLOTS.iter().copied().enumerate() {
                                 let byte = slot * 8;
-                                if byte / 4096 != page { continue; }
+                                if byte / 4096 != page {
+                                    continue;
+                                }
                                 let at = byte % 4096;
-                                entries[index] = [0usize, 4].map(|word| u32::from_le_bytes(
-                                    scratch[at + word..at + word + 4].try_into().unwrap()));
+                                entries[index] = [0usize, 4].map(|word| {
+                                    u32::from_le_bytes(
+                                        scratch[at + word..at + word + 4].try_into().unwrap(),
+                                    )
+                                });
                             }
                         }
                         unsafe { pramin::read_page(bar0, owned, base + 0x2000, &mut scratch) }?;
                         let descriptors = core::array::from_fn::<_, 19, _>(|index| {
                             let at = index * 32;
-                            [0usize, 4, 8, 12, 16].map(|word| u32::from_le_bytes(
-                                scratch[at + word..at + word + 4].try_into().unwrap()))
+                            [0usize, 4, 8, 12, 16].map(|word| {
+                                u32::from_le_bytes(
+                                    scratch[at + word..at + word + 4].try_into().unwrap(),
+                                )
+                            })
                         });
                         Ok::<_, Error>((entries, descriptors))
                     })();
@@ -449,7 +730,11 @@ fn run_once(
                                     LABEL, index, SLOTS[index], entries[index], descriptors[index]);
                             }
                         }
-                        Err(e) => log!("{} phase=publish_r535_binding readback_error={:?}", LABEL, e),
+                        Err(e) => log!(
+                            "{} phase=publish_r535_binding readback_error={:?}",
+                            LABEL,
+                            e
+                        ),
                     }
                 }
             }
@@ -459,8 +744,13 @@ fn run_once(
                 let window_raw = [bar0.read(window_base), bar0.read(window_base + 4)];
                 let [core_put, core_get] = core_raw.map(sex_gpu_nv::display_dma::user_cursor);
                 let [window_put, window_get] = window_raw.map(sex_gpu_nv::display_dma::user_cursor);
-                log!("{} phase=publish_cursor_raw sample={} core={:08x?} window={:08x?}",
-                    LABEL, sample, core_raw, window_raw);
+                log!(
+                    "{} phase=publish_cursor_raw sample={} core={:08x?} window={:08x?}",
+                    LABEL,
+                    sample,
+                    core_raw,
+                    window_raw
+                );
                 log!("{} phase=publish_readback sample={} core_put={} core_get={} window_put={} window_get={} expected_owner_put={} expected_window_put={} expected_core_put={}",
                     LABEL, sample, core_put, core_get, window_put, window_get,
                     puts.owner_update, puts.window_update, puts.core_update);
@@ -469,33 +759,85 @@ fn run_once(
             return Err(error);
         }
         check_events(session, bar0, &mut clock)?;
-        log!("{} phase=publish complete channels={:?}", LABEL, prepared.channels.stage());
-        #[cfg(any(feature = "diagnostic-hdmi-gcp-unmute", feature = "diagnostic-hdmi-4k30-pattern"))]
-        log!("{} phase=gcp_unmute hdmi_ctrl={:#010x} avi_ctrl={:#010x} avi_status={:#010x}",
-            LABEL, bar0.read(0x6165c0), bar0.read(0x6f0000), bar0.read(0x6f0004));
+        log!(
+            "{} phase=publish complete channels={:?}",
+            LABEL,
+            prepared.channels.stage()
+        );
+        #[cfg(any(
+            feature = "diagnostic-hdmi-gcp-unmute",
+            feature = "diagnostic-hdmi-4k30-pattern"
+        ))]
+        log!(
+            "{} phase=gcp_unmute hdmi_ctrl={:#010x} avi_ctrl={:#010x} avi_status={:#010x}",
+            LABEL,
+            bar0.read(0x6165c0),
+            bar0.read(0x6f0000),
+            bar0.read(0x6f0004)
+        );
 
         let post_heads = session.ga104_head_modes(bar0, &mut clock, chip, info, &display)?;
-        let source = prepared.qualify_source(&acquired, &topology, &post_heads,
-            session, bar0, &mut clock)?;
+        let source = prepared.qualify_source(
+            &acquired,
+            &topology,
+            &post_heads,
+            session,
+            bar0,
+            &mut clock,
+        )?;
         check_events(session, bar0, &mut clock)?;
-        log!("{} phase=source complete display={:#x} head={} sor={} mode={:?} scanlines={:?}",
-            LABEL, source.display_id, source.head, source.sor, source.mode, source.scanlines);
+        log!(
+            "{} phase=source complete display={:#x} head={} sor={} mode={:?} scanlines={:?}",
+            LABEL,
+            source.display_id,
+            source.head,
+            source.sor,
+            source.mode,
+            source.scanlines
+        );
         #[cfg(feature = "diagnostic-hdmi-post-commit-health")]
-        post_commit_health(owner, session, bar0, &mut clock, &prepared, &acquired,
-            &topology, &post_heads, &monitor, path, source.head, window, &mut scratch);
+        post_commit_health(
+            owner,
+            session,
+            bar0,
+            &mut clock,
+            &prepared,
+            &acquired,
+            &topology,
+            &post_heads,
+            &monitor,
+            path,
+            source.head,
+            window,
+            &mut scratch,
+        );
         // Qualify A first. PRAMIN verification of an entire second frame can
         // outlast the bounded CRC reader, so arm its capture after staging B.
         #[cfg(feature = "diagnostic-hdmi-desktop-refresh")]
         let second_snapshot = {
-            let fresh = stage_desktop_snapshot(owner, bar0, &mut clock, &mut scratch, source.mode, 1, None,
+            let fresh = stage_desktop_snapshot(
+                owner,
+                bar0,
+                &mut clock,
+                &mut scratch,
+                source.mode,
+                1,
+                None,
                 |bar0, clock| {
-                    if path.hpd_gpio.and_then(|gpio| gpio.sample_ga104(bar0).asserted) != Some(true) {
+                    if path
+                        .hpd_gpio
+                        .and_then(|gpio| gpio.sample_ga104(bar0).asserted)
+                        != Some(true)
+                    {
                         return Err(Error::Gsp("desktop refresh lost HPD"));
                     }
                     prepared.channels.check_window_exception(bar0)?;
                     check_events(session, bar0, clock)
-                })?;
-            if first_snapshot.as_ref().is_none_or(|first| first.frame.qualification_hash == fresh.frame.qualification_hash) {
+                },
+            )?;
+            if first_snapshot.as_ref().is_none_or(|first| {
+                first.frame.qualification_hash == fresh.frame.qualification_hash
+            }) {
                 return Err(Error::Gsp("desktop refresh pixels unchanged"));
             }
             check_events(session, bar0, &mut clock)?;
@@ -506,106 +848,245 @@ fn run_once(
             if source.sor != 0 || source.head != 0 {
                 return Err(Error::Gsp("live CRC probe only admits head0 SOR0"));
             }
-            session.verify_tmds_snapshot(bar0, &mut clock, monitor.display_id,
-                monitor.edid_bytes, monitor.edid_fingerprint)?;
-            let crc = owner.crc_page().ok_or(Error::Gsp("CRC notifier not retained"))?;
-            let handle = request.sync_handle.checked_add(2)
+            session.verify_tmds_snapshot(
+                bar0,
+                &mut clock,
+                monitor.display_id,
+                monitor.edid_bytes,
+                monitor.edid_fingerprint,
+            )?;
+            let crc = owner
+                .crc_page()
+                .ok_or(Error::Gsp("CRC notifier not retained"))?;
+            let handle = request
+                .sync_handle
+                .checked_add(2)
                 .ok_or(Error::Gsp("CRC handle overflow"))?;
-            let crc_commit = unsafe { prepared.channels.commit_crc_probe(
-                bar0, &mut clock, crc, source.head, handle,
-                sex_gpu_nv::display_crc::Source::Sor0) };
+            let crc_commit = unsafe {
+                prepared.channels.commit_crc_probe(
+                    bar0,
+                    &mut clock,
+                    crc,
+                    source.head,
+                    handle,
+                    sex_gpu_nv::display_crc::Source::Sor0,
+                )
+            };
             if let Err(error) = &crc_commit {
                 log!("{} phase=crc_fault reason={:?} trace={:?} notifier_extent={:?} handle={:#x} core_raw=[{:08x},{:08x}] fe=[{:08x},{:08x},{:08x}] event={:08x}",
                     LABEL, error, prepared.channels.crc_probe_trace(), crc.extent(), handle,
                     bar0.read(0x680000), bar0.read(0x680004),
                     bar0.read(0x611020), bar0.read(0x611024), bar0.read(0x611028),
                     bar0.read(0x611848));
-                log_crc_ramht_readback(owner, bar0, &mut scratch, window,
-                    request.image_handle, request.sync_handle, handle, info.fb_length);
+                log_crc_ramht_readback(
+                    owner,
+                    bar0,
+                    &mut scratch,
+                    window,
+                    request.image_handle,
+                    request.sync_handle,
+                    handle,
+                    info.fb_length,
+                );
             }
             let core_put = crc_commit?;
-            log_crc_ramht_readback(owner, bar0, &mut scratch, window,
-                request.image_handle, request.sync_handle, handle, info.fb_length);
-            log!("{} phase=crc_arm core_put={} core_get={} exception={:08x?} trace={:?}",
-                LABEL, core_put,
+            log_crc_ramht_readback(
+                owner,
+                bar0,
+                &mut scratch,
+                window,
+                request.image_handle,
+                request.sync_handle,
+                handle,
+                info.fb_length,
+            );
+            log!(
+                "{} phase=crc_arm core_put={} core_get={} exception={:08x?} trace={:?}",
+                LABEL,
+                core_put,
                 sex_gpu_nv::display_dma::user_cursor(bar0.read(0x680004)),
-                [bar0.read(0x611020), bar0.read(0x611024), bar0.read(0x611028)],
-                prepared.channels.crc_probe_trace());
+                [
+                    bar0.read(0x611020),
+                    bar0.read(0x611024),
+                    bar0.read(0x611028)
+                ],
+                prepared.channels.crc_probe_trace()
+            );
             check_events(session, bar0, &mut clock)?;
             log_window_fetch_sweep(bar0, &mut clock, "first_image", window)?;
-            let progress = crc_snapshot(owner, bar0, &mut clock,
-                "first_image", CrcProgress::default(), window, false)?;
+            let progress = crc_snapshot(
+                owner,
+                bar0,
+                &mut clock,
+                "first_image",
+                CrcProgress::default(),
+                window,
+                false,
+            )?;
             check_events(session, bar0, &mut clock)?;
             progress
         };
         #[cfg(feature = "diagnostic-hdmi-desktop-snapshot")]
         {
-            let (image, _, _, generation) = owner.staged_desktop_layout()
+            let (image, _, _, generation) = owner
+                .staged_desktop_layout()
                 .ok_or(Error::Gsp("committed desktop backing missing"))?;
-            let hash = first_snapshot.ok_or(Error::Gsp("missing first desktop receipt"))?.frame.qualification_hash;
+            let hash = first_snapshot
+                .ok_or(Error::Gsp("missing first desktop receipt"))?
+                .frame
+                .qualification_hash;
             log!("{} phase=desktop_committed generation={} image={:#x} crc_records={} crc={:08x?} argb_fnv64={:016x}",
                 LABEL, generation, image.addr, crc_progress.next, crc_progress.latest, hash);
         }
         #[cfg(feature = "diagnostic-hdmi-desktop-refresh")]
         {
-            let baseline = crc_progress.latest.ok_or(Error::Gsp("desktop A CRC unavailable"))?;
-            if path.hpd_gpio.and_then(|gpio| gpio.sample_ga104(bar0).asserted) != Some(true) {
+            let baseline = crc_progress
+                .latest
+                .ok_or(Error::Gsp("desktop A CRC unavailable"))?;
+            if path
+                .hpd_gpio
+                .and_then(|gpio| gpio.sample_ga104(bar0).asserted)
+                != Some(true)
+            {
                 return Err(Error::Gsp("desktop refresh lost HPD"));
             }
-            session.verify_tmds_snapshot(bar0, &mut clock, monitor.display_id,
-                monitor.edid_bytes, monitor.edid_fingerprint)?;
+            session.verify_tmds_snapshot(
+                bar0,
+                &mut clock,
+                monitor.display_id,
+                monitor.edid_bytes,
+                monitor.edid_fingerprint,
+            )?;
             check_events(session, bar0, &mut clock)?;
-            let sync = owner.sync_page().ok_or(Error::Gsp("desktop refresh sync unavailable"))?;
+            let sync = owner
+                .sync_page()
+                .ok_or(Error::Gsp("desktop refresh sync unavailable"))?;
             let address = owner.require_complete_second_scanout()?.addr;
-            let crc = owner.crc_page().ok_or(Error::Gsp("desktop refresh CRC unavailable"))?;
+            let crc = owner
+                .crc_page()
+                .ok_or(Error::Gsp("desktop refresh CRC unavailable"))?;
             if unsafe { crc.status_word(bar0) }? & 0x7f != 0 {
-                return Err(Error::Gsp("desktop refresh CRC context ended or overflowed"));
+                return Err(Error::Gsp(
+                    "desktop refresh CRC context ended or overflowed",
+                ));
             }
             prepared.channels.check_window_exception(bar0)?;
-            let put = unsafe { prepared.channels.commit_same_mode_second_window_at(
-                bar0, &mut clock, sync, &prepared.plan, request.sync_handle, Some(address)) }?;
-            let post = crc_snapshot(owner, bar0, &mut clock, "desktop_refresh", crc_progress, window, true)?;
+            let put = unsafe {
+                prepared.channels.commit_same_mode_second_window_at(
+                    bar0,
+                    &mut clock,
+                    sync,
+                    &prepared.plan,
+                    request.sync_handle,
+                    Some(address),
+                )
+            }?;
+            let post = crc_snapshot(
+                owner,
+                bar0,
+                &mut clock,
+                "desktop_refresh",
+                crc_progress,
+                window,
+                true,
+            )?;
             check_events(session, bar0, &mut clock)?;
             prepared.channels.check_window_exception(bar0)?;
-            if post.next <= crc_progress.next || !post.alt_begun || post.latest.is_none_or(|v| v[2] == baseline[2])
-                || unsafe { crc.status_word(bar0) }? & 0x7f != 0 {
-                return Err(Error::Gsp("second desktop missing fresh changed output CRC"));
+            if post.next <= crc_progress.next
+                || !post.alt_begun
+                || post.latest.is_none_or(|v| v[2] == baseline[2])
+                || unsafe { crc.status_word(bar0) }? & 0x7f != 0
+            {
+                return Err(Error::Gsp(
+                    "second desktop missing fresh changed output CRC",
+                ));
             }
             log!("{} phase=desktop_refresh generation={} argb_fnv64={:016x} image={:#x} put={} crc_first={:08x?} crc_second={:08x?}",
                 LABEL, second_snapshot.frame.generation, second_snapshot.frame.qualification_hash, address, put, baseline, post.latest);
             #[cfg(feature = "diagnostic-hdmi-desktop-continuous")]
             {
-                let stop_put = unsafe { prepared.channels.stop_crc_probe(bar0, &mut clock, crc, source.head) }?;
+                let stop_put = unsafe {
+                    prepared
+                        .channels
+                        .stop_crc_probe(bar0, &mut clock, crc, source.head)
+                }?;
                 check_events(session, bar0, &mut clock)?;
-                log!("{} phase=desktop_crc_stop put={} finished=true overflow=false", LABEL, stop_put);
+                log!(
+                    "{} phase=desktop_crc_stop put={} finished=true overflow=false",
+                    LABEL,
+                    stop_put
+                );
                 #[cfg(feature = "diagnostic-hdmi-desktop-ce2")]
                 let mut ce2 = {
-                    use sex_gpu_nv::{channel::HostCopyChannels, copy_probe::{CoherentConfig, desktop}, rm};
-                    if !super::copy_preflight::fault_free(clock.0.drained, clock.0.page_zero_reads, clock.0.unit_overflows) {
+                    use sex_gpu_nv::{
+                        channel::HostCopyChannels,
+                        copy_probe::{desktop, CoherentConfig},
+                        rm,
+                    };
+                    if !super::copy_preflight::fault_free(
+                        clock.0.drained,
+                        clock.0.page_zero_reads,
+                        clock.0.unit_overflows,
+                    ) {
                         return Err(Error::Gsp("desktop CE2 requires clean VT-d baseline"));
                     }
-                    let classes = session.device_classes(bar0, &mut clock, rm::CLIENT, rm::DEVICE)?;
-                    if ![0xc56f, 0xc7b5].iter().all(|c| classes.entries().contains(c)) {
+                    let classes =
+                        session.device_classes(bar0, &mut clock, rm::CLIENT, rm::DEVICE)?;
+                    if ![0xc56f, 0xc7b5]
+                        .iter()
+                        .all(|c| classes.entries().contains(c))
+                    {
                         return Err(Error::Gsp("desktop CE2 classes unavailable"));
                     }
-                    let route = super::copy_route::select_route(session, bar0, &mut clock, info, chip, Some(2), LABEL)?
-                        .ok_or(Error::Gsp("desktop CE2 route unavailable"))?;
+                    let route = super::copy_route::select_route(
+                        session,
+                        bar0,
+                        &mut clock,
+                        info,
+                        chip,
+                        Some(2),
+                        LABEL,
+                    )?
+                    .ok_or(Error::Gsp("desktop CE2 route unavailable"))?;
                     if route.runlist != 1 || route.ga104_channel_state(bar0, chip, 0)? != 0 {
                         return Err(Error::Gsp("desktop CE2 fixed channel unavailable"));
                     }
                     // The HDMI diagnostic has allocated only display channels. This
                     // is the epoch's first and only host FIFO channel allocation.
                     let mut host = unsafe { HostCopyChannels::new() };
-                    let config = CoherentConfig { vaspace: 0x90fe0002,
-                        channel: host.reserve(bar0, chip, &route, 0)?, runqueue: 0, copy_object: 0x7777,
-                        method_bytes: session.copy_fault_method_buffer_size(bar0, &mut clock, info)?, window: 0x400000 };
-                    let pair = [owner.staged_desktop_layout().ok_or(Error::Gsp("missing A"))?.0,
-                        owner.require_complete_second_scanout()?];
-                    let upload = unsafe { desktop::prepare(session, bar0, &mut clock, config,
-                        Dma::new(_upload_tail, bus + 8192), pair) }?;
+                    let config = CoherentConfig {
+                        vaspace: 0x90fe0002,
+                        channel: host.reserve(bar0, chip, &route, 0)?,
+                        runqueue: 0,
+                        copy_object: 0x7777,
+                        method_bytes: session
+                            .copy_fault_method_buffer_size(bar0, &mut clock, info)?,
+                        window: 0x400000,
+                    };
+                    let pair = [
+                        owner
+                            .staged_desktop_layout()
+                            .ok_or(Error::Gsp("missing A"))?
+                            .0,
+                        owner.require_complete_second_scanout()?,
+                    ];
+                    let upload = unsafe {
+                        desktop::prepare(
+                            session,
+                            bar0,
+                            &mut clock,
+                            config,
+                            Dma::new(_upload_tail, bus + 8192),
+                            pair,
+                        )
+                    }?;
                     check_events(session, bar0, &mut clock)?;
-                    log!("{} phase=desktop_ce2_ready chid=0 runlist=1 chunk_bytes={} images={:x?}",
-                        LABEL, desktop::STRIP_BYTES, pair);
+                    log!(
+                        "{} phase=desktop_ce2_ready chid=0 runlist=1 chunk_bytes={} images={:x?}",
+                        LABEL,
+                        desktop::STRIP_BYTES,
+                        pair
+                    );
                     Some(upload)
                 };
                 #[cfg(not(feature = "diagnostic-hdmi-desktop-ce2"))]
@@ -618,26 +1099,55 @@ fn run_once(
                 loop {
                     unsafe { owner.retire_desktop_front(front) }?;
                     let mut health = |bar0: &mut Bar0, clock: &mut GuardClock| {
-                        if path.hpd_gpio.and_then(|gpio| gpio.sample_ga104(bar0).asserted) != Some(true) {
+                        if path
+                            .hpd_gpio
+                            .and_then(|gpio| gpio.sample_ga104(bar0).asserted)
+                            != Some(true)
+                        {
                             return Err(Error::Gsp("continuous desktop lost HPD"));
                         }
                         prepared.channels.check_window_exception(bar0)?;
                         check_events(session, bar0, clock)
                     };
-                    let staged = stage_desktop_snapshot(owner, bar0, &mut clock,
-                        &mut scratch, source.mode, completed, ce2.as_mut(), &mut health)?;
+                    let staged = stage_desktop_snapshot(
+                        owner,
+                        bar0,
+                        &mut clock,
+                        &mut scratch,
+                        source.mode,
+                        completed,
+                        ce2.as_mut(),
+                        &mut health,
+                    )?;
                     health(bar0, &mut clock)?;
                     let sink_start = sex_pdx::get_ticks();
-                    session.verify_tmds_snapshot(bar0, &mut clock, monitor.display_id,
-                        monitor.edid_bytes, monitor.edid_fingerprint)?;
+                    session.verify_tmds_snapshot(
+                        bar0,
+                        &mut clock,
+                        monitor.display_id,
+                        monitor.edid_bytes,
+                        monitor.edid_fingerprint,
+                    )?;
                     let sink_done = sex_pdx::get_ticks();
                     let next = owner.require_complete_second_scanout()?.addr;
-                    let sync = owner.sync_page().ok_or(Error::Gsp("desktop lost sync page"))?;
-                    let put = unsafe { prepared.channels.flip_desktop(bar0, &mut clock,
-                        sync, &prepared.plan, request.sync_handle, next) }?;
+                    let sync = owner
+                        .sync_page()
+                        .ok_or(Error::Gsp("desktop lost sync page"))?;
+                    let put = unsafe {
+                        prepared.channels.flip_desktop(
+                            bar0,
+                            &mut clock,
+                            sync,
+                            &prepared.plan,
+                            request.sync_handle,
+                            next,
+                        )
+                    }?;
                     let begun = sex_pdx::get_ticks();
                     check_events(session, bar0, &mut clock)?;
-                    completed = completed.checked_add(1).ok_or(Error::Gsp("desktop request exhausted"))?;
+                    completed = completed
+                        .checked_add(1)
+                        .ok_or(Error::Gsp("desktop request exhausted"))?;
                     if desktop_receipt_due(completed) {
                         log!("{} phase=desktop_flip request={} generation={} image={:#x} retired={:#x} put={} begun=true capture_to_begun_ticks={} ready_to_begun_ticks={} sink_check_ticks={} flip_wait_ticks={} inter_flip_ticks={} sample_frames={} sample_ticks={}",
                             LABEL, completed, staged.frame.generation, next, front, put,
@@ -652,21 +1162,46 @@ fn run_once(
                 }
             }
         }
-        #[cfg(all(feature = "diagnostic-hdmi-same-mode-second-pass", not(feature = "diagnostic-hdmi-desktop-snapshot")))]
+        #[cfg(all(
+            feature = "diagnostic-hdmi-same-mode-second-pass",
+            not(feature = "diagnostic-hdmi-desktop-snapshot")
+        ))]
         {
-            session.verify_tmds_snapshot(bar0, &mut clock, monitor.display_id,
-                monitor.edid_bytes, monitor.edid_fingerprint)?;
-            let sync = owner.sync_page()
+            session.verify_tmds_snapshot(
+                bar0,
+                &mut clock,
+                monitor.display_id,
+                monitor.edid_bytes,
+                monitor.edid_fingerprint,
+            )?;
+            let sync = owner
+                .sync_page()
                 .ok_or(Error::Gsp("same-mode window has no retained sync page"))?;
-            log!("{} phase=same_mode_second begin first_window_put={} alternate_notifier=0x70",
-                LABEL, puts.window_update);
+            log!(
+                "{} phase=same_mode_second begin first_window_put={} alternate_notifier=0x70",
+                LABEL,
+                puts.window_update
+            );
             let second_offset = if cfg!(feature = "diagnostic-hdmi-onn-two-image") {
                 Some(owner.require_complete_second_scanout()?.addr)
-            } else { None };
-            log!("{} phase=same_mode_second image_offset={:?}", LABEL, second_offset);
-            let second_put = unsafe { prepared.channels.commit_same_mode_second_window_at(
-                bar0, &mut clock, sync, &prepared.plan, request.sync_handle,
-                second_offset) }?;
+            } else {
+                None
+            };
+            log!(
+                "{} phase=same_mode_second image_offset={:?}",
+                LABEL,
+                second_offset
+            );
+            let second_put = unsafe {
+                prepared.channels.commit_same_mode_second_window_at(
+                    bar0,
+                    &mut clock,
+                    sync,
+                    &prepared.plan,
+                    request.sync_handle,
+                    second_offset,
+                )
+            }?;
             log!("{} phase=same_mode_second complete window_put={} window_get={} notifier={:?} exception={:08x?}",
                 LABEL, second_put,
                 sex_gpu_nv::display_dma::user_cursor(bar0.read(0x690004 + u32::from(window) * 0x1000)),
@@ -679,8 +1214,15 @@ fn run_once(
             {
                 check_events(session, bar0, &mut clock)?;
                 log_window_fetch_sweep(bar0, &mut clock, "second_image", window)?;
-                let post = crc_snapshot(owner, bar0, &mut clock,
-                    "second_image", crc_progress, window, true)?;
+                let post = crc_snapshot(
+                    owner,
+                    bar0,
+                    &mut clock,
+                    "second_image",
+                    crc_progress,
+                    window,
+                    true,
+                )?;
                 log!("{} phase=crc_compare baseline={:08x?} latest={:08x?} changed={} fresh_after_flip={} alt_begun={} frontier={} conclusion={}",
                     LABEL, crc_progress.latest, post.latest,
                     post.changed_from_baseline, post.next.saturating_sub(crc_progress.next),
@@ -697,61 +1239,125 @@ fn run_once(
                     // treats those exact values as evidence for image identity.
                     const A: [u32; 3] = [0x20dd7f75, 0x48857edd, 0xdb3509a3];
                     const B: [u32; 3] = [0xf1bd8287, 0x0e656630, 0x1f7fe23e];
-                    if crc_progress.latest != Some(A) || post.latest != Some(B)
-                        || post.next <= crc_progress.next || !post.alt_begun {
+                    if crc_progress.latest != Some(A)
+                        || post.latest != Some(B)
+                        || post.next <= crc_progress.next
+                        || !post.alt_begun
+                    {
                         return Err(Error::Gsp("return flip requires fresh v261 A and B CRCs"));
                     }
-                    let crc = owner.crc_page().ok_or(Error::Gsp("return flip lost CRC page"))?;
+                    let crc = owner
+                        .crc_page()
+                        .ok_or(Error::Gsp("return flip lost CRC page"))?;
                     if unsafe { crc.status_word(bar0) }? & 0x7f != 0 {
                         return Err(Error::Gsp("return flip CRC context ended or overflowed"));
                     }
-                    if path.hpd_gpio.and_then(|gpio| gpio.sample_ga104(bar0).asserted) != Some(true) {
+                    if path
+                        .hpd_gpio
+                        .and_then(|gpio| gpio.sample_ga104(bar0).asserted)
+                        != Some(true)
+                    {
                         return Err(Error::Gsp("return flip lost HDMI HPD"));
                     }
-                    session.verify_tmds_snapshot(bar0, &mut clock, monitor.display_id,
-                        monitor.edid_bytes, monitor.edid_fingerprint)?;
+                    session.verify_tmds_snapshot(
+                        bar0,
+                        &mut clock,
+                        monitor.display_id,
+                        monitor.edid_bytes,
+                        monitor.edid_fingerprint,
+                    )?;
                     check_events(session, bar0, &mut clock)?;
-                    let put = unsafe { prepared.channels.return_to_first_window(
-                        bar0, &mut clock, sync, &prepared.plan, request.sync_handle) }?;
-                    let from = CrcProgress { next: post.next, ..CrcProgress::default() };
-                    let back = crc_snapshot(owner, bar0, &mut clock, "first_image_return",
-                        from, window, false)?;
-                    session.verify_tmds_snapshot(bar0, &mut clock, monitor.display_id,
-                        monitor.edid_bytes, monitor.edid_fingerprint)?;
+                    let put = unsafe {
+                        prepared.channels.return_to_first_window(
+                            bar0,
+                            &mut clock,
+                            sync,
+                            &prepared.plan,
+                            request.sync_handle,
+                        )
+                    }?;
+                    let from = CrcProgress {
+                        next: post.next,
+                        ..CrcProgress::default()
+                    };
+                    let back = crc_snapshot(
+                        owner,
+                        bar0,
+                        &mut clock,
+                        "first_image_return",
+                        from,
+                        window,
+                        false,
+                    )?;
+                    session.verify_tmds_snapshot(
+                        bar0,
+                        &mut clock,
+                        monitor.display_id,
+                        monitor.edid_bytes,
+                        monitor.edid_fingerprint,
+                    )?;
                     check_events(session, bar0, &mut clock)?;
-                    if back.next <= post.next || back.latest != Some(A)
-                        || unsafe { crc.status_word(bar0) }? & 0x7f != 0 {
+                    if back.next <= post.next
+                        || back.latest != Some(A)
+                        || unsafe { crc.status_word(bar0) }? & 0x7f != 0
+                    {
                         return Err(Error::Gsp("return flip missing fresh original image CRC"));
                     }
-                    log!("{} phase=return_flip put={} notifier=0x60 fresh={} crc={:08x?}",
-                        LABEL, put, back.next - post.next, A);
+                    log!(
+                        "{} phase=return_flip put={} notifier=0x60 fresh={} crc={:08x?}",
+                        LABEL,
+                        put,
+                        back.next - post.next,
+                        A
+                    );
                 }
             }
             #[cfg(feature = "diagnostic-hdmi-onn-two-image")]
-            for (name, layout) in [("first", owner.staged_scanout_layout()),
-                                   ("second", owner.staged_second_scanout_layout())] {
+            for (name, layout) in [
+                ("first", owner.staged_scanout_layout()),
+                ("second", owner.staged_second_scanout_layout()),
+            ] {
                 if let Some((extent, pitch, width)) = layout {
                     let pixels = core::array::from_fn::<_, 8, _>(|bar| {
                         let x = ((2 * bar + 1) * usize::from(width) / 16) as u64;
                         let address = extent.addr + x * 4;
                         let page = address & !4095;
-                        unsafe { pramin::read_page(bar0, extent.addr..extent.end(), page, &mut scratch) }
-                            .map(|()| u32::from_le_bytes(
+                        unsafe {
+                            pramin::read_page(bar0, extent.addr..extent.end(), page, &mut scratch)
+                        }
+                        .map(|()| {
+                            u32::from_le_bytes(
                                 scratch[(address - page) as usize..(address - page) as usize + 4]
-                                    .try_into().unwrap()))
+                                    .try_into()
+                                    .unwrap(),
+                            )
+                        })
                     });
                     log!("{} phase=same_mode_second_readback image={} base={:#x} pitch={} pixels={:?}",
                         LABEL, name, extent.addr, pitch, pixels);
                 } else {
-                    log!("{} phase=same_mode_second_readback image={} skipped=incomplete", LABEL, name);
+                    log!(
+                        "{} phase=same_mode_second_readback image={} skipped=incomplete",
+                        LABEL,
+                        name
+                    );
                 }
             }
         }
         #[cfg(not(feature = "diagnostic-hdmi-desktop-continuous"))]
-        return Ok(ProbeState { prepared, acquired: Some(acquired) });
+        return Ok(ProbeState {
+            prepared,
+            acquired: Some(acquired),
+        });
     }
-    #[cfg(all(not(feature = "diagnostic-hdmi-scanout"), not(feature = "diagnostic-hdmi-notifier-isolation")))]
-    Ok(ProbeState { prepared, acquired: None })
+    #[cfg(all(
+        not(feature = "diagnostic-hdmi-scanout"),
+        not(feature = "diagnostic-hdmi-notifier-isolation")
+    ))]
+    Ok(ProbeState {
+        prepared,
+        acquired: None,
+    })
 }
 
 /// Advance an indexed CRC frontier so old first-image entries are never
@@ -777,9 +1383,15 @@ struct CrcProgress {
 /// `NV_PDISP_IHUB_WINDOW_REQ`, `NV_PDISP_IHUB_WINDOW_SWITCH_CTLB`, and
 /// `NV_PDISP_IHUB_WINDOW_THREAD_GROUP`.
 #[cfg(feature = "diagnostic-hdmi-live-crc")]
-fn log_window_fetch_sweep(bar0: &mut Bar0, clock: &mut GuardClock,
-    image: &str, window: u8) -> Result<(), Error> {
-    if window >= 32 { return Err(Error::Gsp("invalid window fetch probe index")); }
+fn log_window_fetch_sweep(
+    bar0: &mut Bar0,
+    clock: &mut GuardClock,
+    image: &str,
+    window: u8,
+) -> Result<(), Error> {
+    if window >= 32 {
+        return Err(Error::Gsp("invalid window fetch probe index"));
+    }
     let base = 0x628000 + u32::from(window) * 512;
     let mut first = 0u16;
     let mut last = 0u16;
@@ -794,8 +1406,11 @@ fn log_window_fetch_sweep(bar0: &mut Bar0, clock: &mut GuardClock,
         let line = (bar0.read(base + 0x78) & 0xffff) as u16;
         switch_last = bar0.read(base + 0x34);
         group_last = bar0.read(base + 0x74);
-        if sample == 0 { first = line; }
-        else if line != last { transitions += 1; }
+        if sample == 0 {
+            first = line;
+        } else if line != last {
+            transitions += 1;
+        }
         last = line;
         min = min.min(line);
         max = max.max(line);
@@ -810,10 +1425,18 @@ fn log_window_fetch_sweep(bar0: &mut Bar0, clock: &mut GuardClock,
 }
 
 #[cfg(feature = "diagnostic-hdmi-live-crc")]
-fn crc_snapshot(owner: &DisplayVram, bar0: &mut Bar0,
-    clock: &mut GuardClock, image: &str, mut progress: CrcProgress,
-    window: u8, second_window: bool) -> Result<CrcProgress, Error> {
-    let crc = owner.crc_page().ok_or(Error::Gsp("CRC notifier not retained"))?;
+fn crc_snapshot(
+    owner: &DisplayVram,
+    bar0: &mut Bar0,
+    clock: &mut GuardClock,
+    image: &str,
+    mut progress: CrcProgress,
+    window: u8,
+    second_window: bool,
+) -> Result<CrcProgress, Error> {
+    let crc = owner
+        .crc_page()
+        .ok_or(Error::Gsp("CRC notifier not retained"))?;
     for sample in 0..10 {
         // The selected EDID mode is 60 Hz; 50 ms spans at least two frames.
         clock.delay_us(50_000);
@@ -837,16 +1460,25 @@ fn crc_snapshot(owner: &DisplayVram, bar0: &mut Bar0,
             }
             progress.next += 1;
         }
-        let alt = second_window.then(|| owner.sync_page()).flatten().map(|sync| unsafe {
-            sync.status(bar0, sex_gpu_nv::display_notifier::Record::Window {
-                id: window, alternate: true,
-            })
-        });
+        let alt = second_window
+            .then(|| owner.sync_page())
+            .flatten()
+            .map(|sync| unsafe {
+                sync.status(
+                    bar0,
+                    sex_gpu_nv::display_notifier::Record::Window {
+                        id: window,
+                        alternate: true,
+                    },
+                )
+            });
         // Nouveau's C67E path deliberately waits for BEGUN, not FINISHED.
         // The observed 0x40000000 is the expected accepted-update receipt.
-        progress.alt_begun |= matches!(&alt, Some(Ok(
-            sex_gpu_nv::display_notifier::Status::Begun |
-            sex_gpu_nv::display_notifier::Status::Finished)));
+        progress.alt_begun |= matches!(
+            &alt,
+            Some(Ok(sex_gpu_nv::display_notifier::Status::Begun
+                | sex_gpu_nv::display_notifier::Status::Finished))
+        );
         // GA102's documented, read-only FE state and IHUB window request
         // line show whether the selected window is still processing methods
         // and issuing surface fetches after each flip. A 1 ms pair avoids
@@ -863,38 +1495,75 @@ fn crc_snapshot(owner: &DisplayVram, bar0: &mut Bar0,
             first_crc, progress.latest, first_changed, alt,
             sex_gpu_nv::display_dma::user_cursor(bar0.read(0x680000)),
             sex_gpu_nv::display_dma::user_cursor(bar0.read(0x680004)));
-        log!("{} phase=crc_window_hw image={} sample={} fe={:08x} req={:04x}>{:04x} ex={:08x}",
-            LABEL, image, sample, window_fe, request_before & 0xffff,
-            request_after & 0xffff, window_exception);
+        log!(
+            "{} phase=crc_window_hw image={} sample={} fe={:08x} req={:04x}>{:04x} ex={:08x}",
+            LABEL,
+            image,
+            sample,
+            window_fe,
+            request_before & 0xffff,
+            request_after & 0xffff,
+            window_exception
+        );
     }
-    if !second_window { progress.baseline = progress.latest; }
+    if !second_window {
+        progress.baseline = progress.latest;
+    }
     Ok(progress)
 }
 
 #[cfg(feature = "diagnostic-hdmi-live-crc")]
-fn log_crc_ramht_readback(owner: &DisplayVram, bar0: &mut Bar0,
-    scratch: &mut [u8; 4096], window: u8, image_handle: u32,
-    sync_handle: u32, crc_handle: u32, fb_bytes: u64) {
+fn log_crc_ramht_readback(
+    owner: &DisplayVram,
+    bar0: &mut Bar0,
+    scratch: &mut [u8; 4096],
+    window: u8,
+    image_handle: u32,
+    sync_handle: u32,
+    crc_handle: u32,
+    fb_bytes: u64,
+) {
     use sex_gpu_nv::{display_ramht, rm};
     let Some(instance) = owner.instance() else {
-        log!("{} phase=crc_ramht_readback skipped=missing_instance", LABEL);
+        log!(
+            "{} phase=crc_ramht_readback skipped=missing_instance",
+            LABEL
+        );
         return;
     };
-    let Some(image) = owner.staged_scanout_layout().map(|layout| layout.0)
-        .or_else(|| owner.staged_desktop_layout().map(|layout| layout.0)) else {
+    let Some(image) = owner
+        .staged_scanout_layout()
+        .map(|layout| layout.0)
+        .or_else(|| owner.staged_desktop_layout().map(|layout| layout.0))
+    else {
         log!("{} phase=crc_ramht_readback skipped=missing_image", LABEL);
         return;
     };
     let (Some(sync), Some(crc)) = (owner.sync_page(), owner.crc_page()) else {
-        log!("{} phase=crc_ramht_readback skipped=missing_owned_pages", LABEL);
+        log!(
+            "{} phase=crc_ramht_readback skipped=missing_owned_pages",
+            LABEL
+        );
         return;
     };
-    let expected = match display_ramht::fresh_r535_bindings_with_crc(window,
-        image_handle, sync_handle, crc_handle, rm::CLIENT, image, sync.extent(),
-        crc.extent(), fb_bytes) {
+    let expected = match display_ramht::fresh_r535_bindings_with_crc(
+        window,
+        image_handle,
+        sync_handle,
+        crc_handle,
+        rm::CLIENT,
+        image,
+        sync.extent(),
+        crc.extent(),
+        fb_bytes,
+    ) {
         Ok(bindings) => bindings[19],
         Err(error) => {
-            log!("{} phase=crc_ramht_readback expected_error={:?}", LABEL, error);
+            log!(
+                "{} phase=crc_ramht_readback expected_error={:?}",
+                LABEL,
+                error
+            );
             return;
         }
     };
@@ -907,15 +1576,21 @@ fn log_crc_ramht_readback(owner: &DisplayVram, bar0: &mut Bar0,
     let descriptor = match unsafe { pramin::read_page(bar0, owned.clone(), desc_page, scratch) } {
         Ok(()) => core::array::from_fn::<_, 5, _>(|i| read_word(scratch, 0x260 + i * 4)),
         Err(error) => {
-            log!("{} phase=crc_ramht_readback descriptor_error={:?}", LABEL, error);
+            log!(
+                "{} phase=crc_ramht_readback descriptor_error={:?}",
+                LABEL,
+                error
+            );
             return;
         }
     };
     let table_offset = expected.slot * 8;
     let table_page = extent.addr + (table_offset & !4095) as u64;
     let entry = match unsafe { pramin::read_page(bar0, owned, table_page, scratch) } {
-        Ok(()) => [read_word(scratch, table_offset & 4095),
-                   read_word(scratch, (table_offset & 4095) + 4)],
+        Ok(()) => [
+            read_word(scratch, table_offset & 4095),
+            read_word(scratch, (table_offset & 4095) + 4),
+        ],
         Err(error) => {
             log!("{} phase=crc_ramht_readback entry_error={:?}", LABEL, error);
             return;
@@ -941,22 +1616,30 @@ fn desktop_receipt_due(request: u64) -> bool {
 
 #[cfg(feature = "diagnostic-hdmi-desktop-snapshot")]
 fn stage_desktop_snapshot(
-    owner: &mut DisplayVram, bar0: &mut Bar0, clock: &mut GuardClock,
-    scratch: &mut [u8; 4096], mode: sex_gpu_nv::scanout::HdmiMode, completed: u64,
+    owner: &mut DisplayVram,
+    bar0: &mut Bar0,
+    clock: &mut GuardClock,
+    scratch: &mut [u8; 4096],
+    mode: sex_gpu_nv::scanout::HdmiMode,
+    completed: u64,
     mut ce2: Option<&mut sex_gpu_nv::copy_probe::desktop::Upload<'_>>,
     mut health: impl FnMut(&mut Bar0, &mut GuardClock) -> Result<(), Error>,
 ) -> Result<StagedDesktop, Error> {
-    use sex_pdx::nvidia_desktop_strip::{hash_opaque_pixels, Consumer, HASH_SEED,
-        MAX_HEIGHT, MAX_ROWS, MAX_WIDTH};
+    use sex_pdx::nvidia_desktop_strip::{
+        hash_opaque_pixels, Consumer, HASH_SEED, MAX_HEIGHT, MAX_ROWS, MAX_WIDTH,
+    };
     if mode != sex_gpu_nv::scanout::HdmiMode::P1080p60 {
         return Err(Error::Gsp("desktop snapshot requires 1080p60"));
     }
     // SAFETY: Desktop staging runs sequentially on the exclusive HDMI
     // service thread and drops its consumer before the next request.
-    let mut bank = unsafe { Consumer::open() }.ok_or(Error::Gsp("desktop snapshot CPU grants unavailable"))?;
+    let mut bank =
+        unsafe { Consumer::open() }.ok_or(Error::Gsp("desktop snapshot CPU grants unavailable"))?;
     let refresh = completed != 0;
     let requested_at = sex_pdx::get_ticks();
-    let request = bank.request_after(completed).ok_or(Error::Gsp("desktop request unavailable"))?;
+    let request = bank
+        .request_after(completed)
+        .ok_or(Error::Gsp("desktop request unavailable"))?;
     let mut last_health = requested_at;
     loop {
         let now = sex_pdx::get_ticks();
@@ -1036,34 +1719,63 @@ fn stage_desktop_snapshot(
 /// than changing ownership or the already committed display state.
 #[cfg(feature = "diagnostic-hdmi-post-commit-health")]
 fn post_commit_health(
-    owner: &DisplayVram, session: &mut Session<'_, '_>, bar0: &mut Bar0,
-    clock: &mut GuardClock, prepared: &PreparedHdmi, acquired: &AcquiredHdmi,
+    owner: &DisplayVram,
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    clock: &mut GuardClock,
+    prepared: &PreparedHdmi,
+    acquired: &AcquiredHdmi,
     topology: &sex_gpu_nv::dcb::DigitalTopology,
     heads: &sex_gpu_nv::head_state::HeadModes,
     monitor: &sex_gpu_nv::hdmi_diagnostic::HdmiMonitor,
-    path: sex_gpu_nv::dcb::DigitalPath, head: u8, window: u8,
+    path: sex_gpu_nv::dcb::DigitalPath,
+    head: u8,
+    window: u8,
     scratch: &mut [u8; 4096],
 ) {
     let hpd = path.hpd_gpio.map(|gpio| gpio.sample_ga104(bar0));
-    let sink = session.verify_tmds_snapshot(bar0, clock, monitor.display_id,
-        monitor.edid_bytes, monitor.edid_fingerprint);
+    let sink = session.verify_tmds_snapshot(
+        bar0,
+        clock,
+        monitor.display_id,
+        monitor.edid_bytes,
+        monitor.edid_fingerprint,
+    );
     let route = prepared.qualify_source(acquired, topology, heads, session, bar0, clock);
-    log!("{} phase=post_health_sink hpd={:?} connection_edid={:?} route_scanlines={:?} gsp_fault={}",
-        LABEL, hpd, sink, route, session.first_fault().is_some());
+    log!(
+        "{} phase=post_health_sink hpd={:?} connection_edid={:?} route_scanlines={:?} gsp_fault={}",
+        LABEL,
+        hpd,
+        sink,
+        route,
+        session.first_fault().is_some()
+    );
 
     // SOR power is indexed by SOR. Nouveau's R535/GV100 AVI path indexes SF
     // by active head, not SOR. These bits do not prove visible pixels.
     let sor = acquired.sor();
     if sor == 0 {
         let sor_power = bar0.read(0x61c004);
-        log!("{} phase=post_health_sor sor=0 power={:#010x}", LABEL, sor_power);
+        log!(
+            "{} phase=post_health_sor sor=0 power={:#010x}",
+            LABEL,
+            sor_power
+        );
     } else {
-        log!("{} phase=post_health_sor sor={} skipped=nonzero_sor", LABEL, sor);
+        log!(
+            "{} phase=post_health_sor sor={} skipped=nonzero_sor",
+            LABEL,
+            sor
+        );
     }
     if head == 0 {
         let avi_status = bar0.read(0x6f0004);
-        log!("{} phase=post_health_hdmi head=0 avi_status={:#010x} avi_sent_done={}",
-            LABEL, avi_status, avi_status & 1 != 0);
+        log!(
+            "{} phase=post_health_hdmi head=0 avi_status={:#010x} avi_sent_done={}",
+            LABEL,
+            avi_status,
+            avi_status & 1 != 0
+        );
         // R535 Nouveau programs SF0 directly after mode set. Distinguish an
         // accepted RM SET_OD_PACKET reply from an enabled hardware packet.
         log!("{} phase=post_health_avi_sf0 ctrl={:#010x} status={:#010x} header={:#010x} payload={:08x?} hdmi_ctrl={:#010x}",
@@ -1071,7 +1783,11 @@ fn post_commit_health(
             [bar0.read(0x6f000c), bar0.read(0x6f0010),
              bar0.read(0x6f0014), bar0.read(0x6f0018)], bar0.read(0x6165c0));
     } else {
-        log!("{} phase=post_health_hdmi head={} skipped=nonzero_head_sf_index", LABEL, head);
+        log!(
+            "{} phase=post_health_hdmi head={} skipped=nonzero_head_sf_index",
+            LABEL,
+            head
+        );
     }
     let window_fe = bar0.read(0x610664 + u32::from(window) * 4);
     let window_base = 0x690000 + u32::from(window) * 0x1000;
@@ -1081,20 +1797,42 @@ fn post_commit_health(
         bar0.read(0x610630), window_fe,
         [bar0.read(0x680000), bar0.read(0x680004)],
         [bar0.read(window_base), bar0.read(window_base + 4)]);
-    log!("{} phase=post_health_exception core={:08x?} window={} record={:08x?} event_error={:#010x}",
-        LABEL, [bar0.read(0x611020), bar0.read(0x611024), bar0.read(0x611028)],
-        window, [bar0.read(window_exception), bar0.read(window_exception + 4),
-                 bar0.read(window_exception + 8)], bar0.read(0x611848));
+    log!(
+        "{} phase=post_health_exception core={:08x?} window={} record={:08x?} event_error={:#010x}",
+        LABEL,
+        [
+            bar0.read(0x611020),
+            bar0.read(0x611024),
+            bar0.read(0x611028)
+        ],
+        window,
+        [
+            bar0.read(window_exception),
+            bar0.read(window_exception + 4),
+            bar0.read(window_exception + 8)
+        ],
+        bar0.read(0x611848)
+    );
 
     if let Some(sync) = owner.sync_page() {
         let core = unsafe { sync.core_words(bar0) };
         let window_record = sex_gpu_nv::display_notifier::Record::Window {
-            id: window, alternate: false,
+            id: window,
+            alternate: false,
         };
         let win = unsafe { sync.record_words(bar0, window_record) };
-        log!("{} phase=post_health_notifier core={:?} window={} record={:?}", LABEL, core, window, win);
+        log!(
+            "{} phase=post_health_notifier core={:?} window={} record={:?}",
+            LABEL,
+            core,
+            window,
+            win
+        );
     } else {
-        log!("{} phase=post_health_notifier skipped=no_owned_sync_page", LABEL);
+        log!(
+            "{} phase=post_health_notifier skipped=no_owned_sync_page",
+            LABEL
+        );
     }
 
     // Read the GPU-visible image descriptor after the completed display
@@ -1104,13 +1842,18 @@ fn post_commit_health(
     if let Some(instance) = owner.instance() {
         let base = instance.address();
         let owned = base..base + sex_gpu_nv::display_vram::INSTANCE_SIZE;
-        let descriptor = unsafe { pramin::read_page(bar0, owned, base + 0x2000, scratch) }
-            .map(|()| {
+        let descriptor =
+            unsafe { pramin::read_page(bar0, owned, base + 0x2000, scratch) }.map(|()| {
                 let at = 0x240usize; // R535 selected-window image descriptor.
-                core::array::from_fn::<_, 5, _>(|i| u32::from_le_bytes(
-                    scratch[at + i * 4..at + i * 4 + 4].try_into().unwrap()))
+                core::array::from_fn::<_, 5, _>(|i| {
+                    u32::from_le_bytes(scratch[at + i * 4..at + i * 4 + 4].try_into().unwrap())
+                })
             });
-        log!("{} phase=post_health_image_descriptor offset=0x2240 words={:08x?}", LABEL, descriptor);
+        log!(
+            "{} phase=post_health_image_descriptor offset=0x2240 words={:08x?}",
+            LABEL,
+            descriptor
+        );
     }
 
     // Sample one first-row pixel near the center of every RGB bar. Each page
@@ -1125,12 +1868,27 @@ fn post_commit_health(
             unsafe { pramin::read_page(bar0, extent.addr..end, page, scratch) }
                 .map(|()| u32::from_le_bytes(scratch[at..at + 4].try_into().unwrap()))
         });
-        log!("{} phase=post_health_pixels base={:#x} pitch={} width={} rgb_bar_centers={:?}",
-            LABEL, extent.addr, pitch, width, pixels);
+        log!(
+            "{} phase=post_health_pixels base={:#x} pitch={} width={} rgb_bar_centers={:?}",
+            LABEL,
+            extent.addr,
+            pitch,
+            width,
+            pixels
+        );
     } else if let Some((image, pitch, width, generation)) = owner.staged_desktop_layout() {
-        log!("{} phase=post_health_pixels source=desktop base={:#x} pitch={} width={} generation={}",
-            LABEL, image.addr, pitch, width, generation);
+        log!(
+            "{} phase=post_health_pixels source=desktop base={:#x} pitch={} width={} generation={}",
+            LABEL,
+            image.addr,
+            pitch,
+            width,
+            generation
+        );
     } else {
-        log!("{} phase=post_health_pixels skipped=no_complete_owned_scanout", LABEL);
+        log!(
+            "{} phase=post_health_pixels skipped=no_complete_owned_scanout",
+            LABEL
+        );
     }
 }
