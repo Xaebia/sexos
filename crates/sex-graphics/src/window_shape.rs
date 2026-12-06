@@ -113,13 +113,36 @@ pub fn blend(fg: u32, bg: u32, coverage: u8) -> u32 {
     if coverage == 255 { return fg; }
     if coverage == 0 { return bg; }
     let (a, inv) = (coverage as u32, 255 - coverage as u32);
-    let ch = |s: u32| ((((fg >> s) & 0xFF) * a + ((bg >> s) & 0xFF) * inv) / 255) << s;
-    (fg & 0xFF00_0000) | ch(16) | ch(8) | ch(0)
+    // Red and blue side by side in 16-bit lanes; each lane sum is at most
+    // 255 * 255, where (v + 1 + (v >> 8)) >> 8 == v / 255 exactly.
+    let div = |v: u32, lanes: u32| ((v + (0x0001_0001 & lanes) + ((v >> 8) & lanes)) >> 8) & lanes;
+    let rb = div((fg & 0x00FF_00FF) * a + (bg & 0x00FF_00FF) * inv, 0x00FF_00FF);
+    let g = div(((fg >> 8) & 0xFF) * a + ((bg >> 8) & 0xFF) * inv, 0xFF);
+    (fg & 0xFF00_0000) | rb | (g << 8)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blend_matches_per_channel_division() {
+        let reference = |fg: u32, bg: u32, c: u8| {
+            if c == 255 { return fg; }
+            if c == 0 { return bg; }
+            let (a, inv) = (c as u32, 255 - c as u32);
+            let ch = |s: u32| ((((fg >> s) & 0xFF) * a + ((bg >> s) & 0xFF) * inv) / 255) << s;
+            (fg & 0xFF00_0000) | ch(16) | ch(8) | ch(0)
+        };
+        for c in 0..=255u8 {
+            for f in 0..=255u32 {
+                for b in (0..=255u32).step_by(3) {
+                    let (fg, bg) = (0xAB00_0000 | f << 16 | (255 - f) << 8 | f, 0x1200_0000 | b << 16 | b << 8 | (255 - b));
+                    assert_eq!(blend(fg, bg, c), reference(fg, bg, c));
+                }
+            }
+        }
+    }
 
     #[test]
     fn isqrt_is_exact_floor() {
