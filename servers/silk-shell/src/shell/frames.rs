@@ -723,8 +723,14 @@ pub(crate) unsafe fn restore_minimized_frame_inner(frame_id: u32, focus:bool) ->
             return false;
         }
     }
-    if surface_id == SURFACE_ID_LINEN && sex_pdx::display_boot::quiet_desktop() {
-        return focus && open_loom();
+    // On a quiet desktop the old boot Linen and Quil never started: their frames are
+    // empty stand-ins. Asking for one opens today's program instead (Loom, the Quil
+    // editor); the stand-in stays hidden. (x17 v369: an empty Quil pane came back and
+    // could not be closed.)
+    if boot_windows::dormant(surface_id) {
+        let opened = focus && if surface_id == SURFACE_ID_LINEN { open_loom() } else { open_quil_in_active_scene() };
+        sex_pdx::serial_record!("[shell.boot.dormant.restore] frame={} sid={} stand_in=hidden opened={}", frame_id, surface_id, opened as u8);
+        return opened;
     }
     // Recreated display slots scrub partial text. A fresh viewport sequence
     // lets the exact live client abandon its obsolete upload and repaint.
@@ -733,9 +739,6 @@ pub(crate) unsafe fn restore_minimized_frame_inner(frame_id: u32, focus:bool) ->
     }
     for (index,frame) in app_catalog::spindle_views().map(|i|i.frame()).enumerate(){
         if surface_id==frame {SPINDLE_VIEWS[index].refresh();}
-    }
-    if surface_id == SURFACE_ID_QUIL && sex_pdx::display_boot::quiet_desktop() {
-        if pdx_call_checked(SLOT_DISPLAY, sex_pdx::display_boot::OP_REVEAL_BOOT_FRAME, surface_id, 0, 0).is_err() { return false; }
     }
     // Clear minimized flag.
     set_frame_minimized(frame_id, false);
