@@ -72,6 +72,9 @@ def main():
     time.sleep(.25)
    if typed and typed[-1]==url:break
    print(f'[gate.extensions.retype] attempt={attempt} wanted={url} typed={typed[-1] if typed else None}',flush=True)
+   # Where a lost key went (docs/ci/FLAKES.md "Lost keys"): these reach the job log.
+   for m in ('[kernel.ps2.polled]','[ps2.input_ring.drop]','[sexinput.key.uncertain]','[sexinput.key.rejected]','[shell.app.input.full]'):
+    print(f'[gate.extensions.lost_key] {m} count={t()[s:].count(m)} before={t()[:s].count(m)}',flush=True)
    if attempt==2:raise AssertionError(f'omnibox holds {typed[-1] if typed else None!r}, not {url!r}')
    q.key('esc');time.sleep(.5)
   q.key('ret');return s
