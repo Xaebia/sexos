@@ -14,12 +14,19 @@ use sex_app::{Window, files, net};
 use sex_media::{Decoder, Player, Source, Step};
 
 const PIECE: u64 = 256 * 1024;
-const CACHE: usize = 4 * 1024 * 1024;
+const CACHE: usize = 16 * 1024 * 1024;
 const VIDEO_START: u64 = 2 * PIECE;
 const LIVE_START: u64 = 128 * 1024;
 const AHEAD: u64 = 192 * 1024;
 const LIVE_AHEAD: u64 = 192 * 1024;
-const PREFETCH: u64 = 2 * PIECE;
+/// How far ahead of the decoder downloads run: several seconds of video, so a slow
+/// stretch of network is absorbed instead of stalling the picture.
+const PREFETCH: u64 = 24 * PIECE;
+/// Decoder waiting on missing bytes this long: pause the clock and rebuffer.
+const STALL_MS: u64 = 300;
+/// Rebuffering ends once every track holds this much ahead (or its end).
+const RESUME_VIDEO: u64 = 8 * PIECE;
+const RESUME_AUDIO: u64 = PIECE;
 const RETRY_LIMIT: u8 = 5;
 
 pub enum Update {
@@ -521,6 +528,19 @@ impl Track {
         Ok(playback)
     }
 
+    /// Bytes held ahead of where the decoder reads, `u64::MAX` once that reaches the end.
+    fn ahead(&self) -> u64 {
+        let cache = self.cache.borrow();
+        let edge = cache.reach(cache.hint);
+        if cache.total.is_some_and(|total| edge >= total) { u64::MAX } else { edge - cache.hint }
+    }
+
+    /// The decoder is waiting on bytes that have not arrived (not for live streams,
+    /// whose edge is the broadcast itself).
+    fn starved(&self) -> bool {
+        !self.cache.borrow().live && self.ahead() == 0
+    }
+
     fn pump(&mut self, window: &mut Window) -> Result<(), String> {
         match &mut self.input {
             Input::Remote(net) => net.pump(window, &self.cache),
@@ -598,6 +618,10 @@ pub struct Playback {
     source_quality: Option<(u32, u32)>,
     queued_seek: Option<u64>,
     high_resolution: bool,
+    /// When the decoder first found its bytes missing, and whether playback is paused
+    /// to rebuffer (the person's own pause is `pause`).
+    stall_since: Option<u64>,
+    rebuffering: Option<u64>,
 }
 
 impl Playback {
@@ -616,6 +640,8 @@ impl Playback {
             source_quality: None,
             queued_seek: None,
             high_resolution: false,
+            stall_since: None,
+            rebuffering: None,
         }
     }
 
@@ -758,7 +784,40 @@ impl Playback {
             }
             self.player = Some(player);
         }
+        // The download fell behind: hold the clock until a few seconds are here again,
+        // rather than letting the picture drift ever later behind the sound.
+        let now = sex_pdx::get_ticks();
+        let tracks = || core::iter::once(&self.primary).chain(self.audio.iter());
+        let starved = tracks().any(Track::starved);
         let player = self.player.as_mut().unwrap();
+        if let Some(since) = self.rebuffering {
+            let ready = self.primary.ahead() >= RESUME_VIDEO
+                && self.audio.as_ref().is_none_or(|a| a.ahead() >= RESUME_AUDIO);
+            if !ready {
+                return Update::Buffering;
+            }
+            sex_pdx::serial_record!("[streamtube.rebuffer.done] ms={}", now.saturating_sub(since));
+            self.rebuffering = None;
+            self.stall_since = None;
+            if !self.pause {
+                player.play();
+            }
+        } else if starved && !player.paused() {
+            let since = *self.stall_since.get_or_insert(now);
+            if now.saturating_sub(since) >= STALL_MS {
+                sex_pdx::serial_record!(
+                    "[streamtube.rebuffer.start] at_ms={} video_ahead={} audio_ahead={}",
+                    player.time_ms().max(0),
+                    self.primary.ahead().min(u32::MAX as u64),
+                    self.audio.as_ref().map_or(0, |a| a.ahead().min(u32::MAX as u64))
+                );
+                player.pause();
+                self.rebuffering = Some(now);
+                return Update::Buffering;
+            }
+        } else {
+            self.stall_since = None;
+        }
         let step = player.step();
         self.position = player.time_ms().max(0) as u64;
         if let Some(error) = player.error() {
@@ -802,10 +861,19 @@ impl Playback {
     }
 
     pub fn paused(&self) -> bool {
+        if self.rebuffering.is_some() {
+            return self.pause;
+        }
         self.player.as_ref().map_or(self.pause, Player::paused)
     }
 
     pub fn toggle_pause(&mut self) {
+        // While rebuffering the clock is held: only the person's wish changes, and
+        // playing resumes (or not) when the bytes are here.
+        if self.rebuffering.is_some() {
+            self.pause = !self.pause;
+            return;
+        }
         self.pause = !self.paused();
         if let Some(player) = self.player.as_mut() {
             if self.pause {

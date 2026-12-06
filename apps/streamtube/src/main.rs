@@ -2117,7 +2117,18 @@ impl App {
         state.paused = engine.paused() || self.playback_ended;
         let mut dirty = false;
         match update {
+            // Rebuffering mid-video: say so until pictures come again.
+            player::Update::Buffering if self.first_frame_seen => {
+                if self.status != REBUFFERING {
+                    self.status = REBUFFERING.into();
+                    dirty = true;
+                }
+            }
             player::Update::Frame => {
+                if self.status == REBUFFERING {
+                    self.status.clear();
+                    dirty = true;
+                }
                 if let Some((_, width, height)) = engine.picture() {
                     if !self.first_frame_seen {
                         self.first_frame_seen = true;
@@ -2695,6 +2706,9 @@ fn media_path(id: &str, audio: bool) -> String {
 
 /// A network failure's text for the status line, also written to the serial log
 /// so a failure seen on the device can be traced.
+/// The status line while playback waits for the download to catch up.
+const REBUFFERING: &str = "Buffering...";
+
 fn net_failed(stage: &str, error: net::Error) -> String {
     let text = String::from_utf8_lossy(net::message(error)).into_owned();
     sex_pdx::serial_record!("[streamtube.net.failed] stage={} error={:?} text={}", stage, error, text);
