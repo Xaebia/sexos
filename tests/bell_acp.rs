@@ -112,6 +112,17 @@ impl Hw {
         if dev == 15 && cmd == 3 {
             if c.number == 0 { return 0; }
             c.regs.insert(addr, data);
+            self.log.push(Ev::Write(15, addr, data));
+            // ClockStopNow: the manager reports the clock stopped.
+            if addr == sdw::SCP_CTRL && data & sdw::SCP_CTRL_CLK_STP_NOW != 0 {
+                self.regs.insert(mgr() + sdw::CLK_RESUME_CTRL, sdw::CLK_STOP_DONE);
+            }
+            return 1;
+        }
+        if dev == 15 && cmd == 2 {
+            // Broadcast read of SCP_STAT: the RT721 finished preparing at once.
+            if c.number == 0 { return 0; }
+            self.log.push(Ev::Read(15, addr));
             return 1;
         }
         if dev != c.number { return 0; }
@@ -199,6 +210,19 @@ impl Mmio for Regs {
         let rel = o.wrapping_sub(mgr());
         match rel {
             sdw::IMM_CMD_STS if v & sdw::IMM_RES_VALID != 0 => h.pending = false,
+            // A bus reset: the codec loses its number, paging and SCP masks and
+            // attaches as device 0 again; its SDCA registers keep their values.
+            sdw::BUS_RESET_CTRL if v == sdw::BUS_RESET_REQ => {
+                h.log.push(Ev::Acp(o, v));
+                h.regs.insert(o, v);
+                if let Some(c) = h.codec.as_mut() {
+                    c.number = 0;
+                    (c.page1, c.page2) = (0, 0);
+                    for a in [sdw::SCP_INTMASK1, sdw::SCP_SDCA_INTMASK1, sdw::SCP_SDCA_INTMASK2] { c.regs.remove(&a); }
+                }
+            }
+            // A clock restart request is granted at once.
+            sdw::CLK_RESUME_CTRL if v & sdw::CLK_RESUME_REQ != 0 => { h.log.push(Ev::Acp(o, v)); h.regs.insert(o, sdw::CLK_RESUME_DONE); }
             sdw::IMM_CMD_LOWER_QWORD => {
                 let upper = h.get(mgr() + sdw::IMM_CMD_UPPER_WORD);
                 h.resp = h.command(upper, v);
@@ -486,4 +510,226 @@ fn missing_pieces_fail_by_name() {
     let hw = machine(Some(Codec::new(RT721_ID, 0x10)));
     hw.borrow_mut().regs.insert(regs::PGFSM_STATUS, u32::MAX);
     assert_eq!(open_with(&hw).err().map(|e| e.name()), Some("acp_absent"));
+}
+
+#[test]
+fn a_headset_mic_takes_over_capture_and_gives_it_back() {
+    let (hw, mut card) = a14(0x10);
+    let fu0f = |ch| ctl(FUNC_JACK, ENT_USER_FU0F, CTL_FU_MUTE, ch);
+    let fu1e = |ch| ctl(FUNC_MIC_ARRAY, ENT_USER_FU1E, CTL_FU_MUTE, ch);
+    // Built-in mics record first.
+    card.mic_start().unwrap();
+    assert_eq!(card.mic_source(), Some(rt::Capture::Mic));
+    // Headphones without a microphone change nothing.
+    jack(&hw, 0x03);
+    card.poll(0).unwrap();
+    card.poll(280).unwrap();
+    assert!(!card.headset_mic());
+    assert_eq!(card.mic_source(), Some(rt::Capture::Mic));
+    // A headset (detected mode 5): capture moves to its mic, UCM's priority 200.
+    jack(&hw, 0x05);
+    card.poll(1000).unwrap();
+    assert_eq!(card.poll(1280).unwrap(), Some(acp::Event::Jack { state: rt::JACK_HEADSET, playing: rt::Path::Headphones }));
+    assert!(card.headset_mic());
+    assert_eq!(card.mic_source(), Some(rt::Capture::Headset));
+    {
+        let h = hw.borrow();
+        let c = h.codec.as_ref().unwrap();
+        assert_eq!(c.get(ctl(FUNC_JACK, ENT_GE49, CTL_SELECTED_MODE, 0)), 0x05);
+        // DMIC stream gone: manager port 5 off, codec port 6 off, PDE 2A in PS3, and
+        // UCM's Mic DisableSequence left FU 1E switched off.
+        assert_eq!(h.get(mgr() + MANAGER_PORTS[acp::PIN_DMIC].en), 0);
+        assert_eq!(c.get(stream::dpn(6, stream::DPN_CHANNELEN)), 0);
+        assert_eq!(c.get(ctl(FUNC_MIC_ARRAY, ENT_PDE2A, CTL_REQ_POWER_STATE, 0)), 3);
+        for ch in 1..=4 { assert_eq!(c.get(fu1e(ch)), 1); }
+        // Headset mic: manager port 3 (ACP70_SW_AUDIO0_RX) from codec port 2, AIF1's
+        // rate, PDE 12 on, FU 0F unmuted; its ring is the capture ring.
+        assert_eq!(h.get(mgr() + MANAGER_PORTS[acp::PIN_JACK_IN].en), 1);
+        assert_eq!(c.get(stream::dpn(2, stream::DPN_CHANNELEN)), 3);
+        assert_eq!(c.get(ctl(FUNC_JACK, ENT_CS11, CTL_SAMPLE_FREQ_INDEX, 0)), 0x09);
+        assert_eq!(c.get(ctl(FUNC_JACK, ENT_PDE12, CTL_REQ_POWER_STATE, 0)), 0);
+        for ch in [CH_L, CH_R] { assert_eq!(c.get(fu0f(ch)), 0); }
+        assert_eq!(h.get(dma::block(1, acp::PIN_JACK_IN as u32).ring_size), acp::RING_BYTES as u32);
+    }
+    // What the headset mic records comes out of mic_take.
+    let mut buf = vec![0u8; acp::PERIOD_BYTES];
+    let start = hw.borrow().recorded;
+    hw.borrow_mut().tick(acp::PERIOD_BYTES);
+    assert!(card.mic_take(&mut buf));
+    let want: Vec<u8> = (0..acp::PERIOD_BYTES as u64).map(|i| mic_byte(start + i)).collect();
+    assert_eq!(buf, want);
+    // The person picks the built-in mics while the headset stays in.
+    assert!(card.mic_select(false).unwrap());
+    assert_eq!(card.mic_source(), Some(rt::Capture::Mic));
+    assert!(card.mic_select(true).unwrap());
+    // Unplugged: capture falls back to the built-in mics.
+    jack(&hw, 0);
+    card.poll(2000).unwrap();
+    card.poll(2300).unwrap();
+    assert_eq!(card.mic_source(), Some(rt::Capture::Mic));
+    let h = hw.borrow();
+    let c = h.codec.as_ref().unwrap();
+    assert_eq!(h.get(mgr() + MANAGER_PORTS[acp::PIN_JACK_IN].en), 0);
+    assert_eq!(h.get(mgr() + MANAGER_PORTS[acp::PIN_DMIC].en), 1);
+    assert_eq!(c.get(ctl(FUNC_JACK, ENT_PDE12, CTL_REQ_POWER_STATE, 0)), 3);
+    for ch in [CH_L, CH_R] { assert_eq!(c.get(fu0f(ch)), 1); }
+    for ch in 1..=4 { assert_eq!(c.get(fu1e(ch)), 0); }
+}
+
+/// A headset button: the codec's HID message (report id 0x11, two bytes of button
+/// nibbles) and its button interrupt (SDCA_8).
+fn button(hw: &Rc<RefCell<Hw>>, msg: [u8; 2]) {
+    let mut h = hw.borrow_mut();
+    let c = h.codec.as_mut().unwrap();
+    c.regs.insert(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_CURRENT_OWNER, 0), 0);
+    c.regs.insert(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_MESSAGE_OFFSET, 0), 0);
+    for (i, b) in [0x11, msg[0], msg[1]].into_iter().enumerate() { c.regs.insert(BUF_ADDR_HID1 + i as u32, b); }
+    c.regs.insert(sdw::SCP_SDCA_INT2, 1);
+}
+
+#[test]
+fn headset_buttons_become_media_keys() {
+    let (hw, mut card) = a14(0x10);
+    jack(&hw, 0x05);
+    card.poll(0).unwrap();
+    card.poll(280).unwrap();
+    assert_eq!(card.take_buttons(), 0);
+    // Play/pause (nibble bit 2 → BTN_0): one press, reported with the jack unchanged.
+    button(&hw, [0x04, 0x00]);
+    card.poll(1000).unwrap();
+    assert_eq!(card.poll(1280).unwrap(), None);
+    let b = card.take_buttons();
+    assert_eq!(b, rt::JACK_BTN_0);
+    let usages: Vec<_> = rt::keys(b).map(acp::key_usage).collect();
+    assert_eq!(usages, vec![Some(0xE8)]);
+    {
+        let h = hw.borrow();
+        let c = h.codec.as_ref().unwrap();
+        // The message buffer went back to the codec, the interrupt was cleared.
+        assert_eq!(c.get(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_CURRENT_OWNER, 0)), 1);
+        assert_eq!(c.get(sdw::SCP_SDCA_INT2), 0);
+    }
+    // Still held at the codec's 200 ms check: pressed again (Linux repeats every 200 ms).
+    card.poll(1480).unwrap();
+    assert_eq!(card.take_buttons(), rt::JACK_BTN_0);
+    // Let go: the check finds no button and stops.
+    {
+        let mut h = hw.borrow_mut();
+        let c = h.codec.as_mut().unwrap();
+        for i in 1..3 { c.regs.insert(BUF_ADDR_HID1 + i, 0); }
+    }
+    card.poll(1680).unwrap();
+    assert_eq!(card.take_buttons(), 0);
+    card.poll(5000).unwrap();
+    assert_eq!(card.take_buttons(), 0);
+    // Volume up (bit 0 → BTN_2) and down (bit 1 → BTN_3); the voice command button
+    // (bit 3 → BTN_1) has no key here.
+    for (msg, bit, usage) in [([0x00, 0x01], rt::JACK_BTN_2, Some(0x80)), ([0x02, 0x00], rt::JACK_BTN_3, Some(0x81)), ([0x08, 0x00], rt::JACK_BTN_1, None)] {
+        button(&hw, msg);
+        card.poll(10_000).unwrap();
+        card.poll(10_280).unwrap();
+        let b = card.take_buttons();
+        assert_eq!(b, bit);
+        assert_eq!(rt::keys(b).map(acp::key_usage).collect::<Vec<_>>(), vec![usage]);
+        { let mut h = hw.borrow_mut(); for i in 1..3 { h.codec.as_mut().unwrap().regs.insert(BUF_ADDR_HID1 + i, 0); } }
+        card.poll(10_480).unwrap();
+        card.take_buttons();
+    }
+    // An empty jack has no buttons (Linux drops them while jack_type is 0).
+    jack(&hw, 0);
+    card.poll(20_000).unwrap();
+    card.poll(20_280).unwrap();
+    button(&hw, [0x04, 0x00]);
+    card.poll(21_000).unwrap();
+    card.poll(21_280).unwrap();
+    assert_eq!(card.jack, 0);
+    assert_eq!(card.take_buttons(), 0);
+}
+
+#[test]
+fn a_system_sleep_runs_linux_order_and_brings_sound_back() {
+    let (hw, mut card) = a14(0x10);
+    card.mic_start().unwrap();
+    hw.borrow_mut().log.clear();
+    card.suspend().unwrap();
+    assert!(card.asleep());
+    {
+        let h = hw.borrow();
+        let at = |e: Ev| h.log.iter().position(|x| *x == e).unwrap_or_else(|| panic!("{e:x?} never happened"));
+        let m = mgr();
+        let steps = [
+            // ALSA: the streams stop, DAPM powers the paths down.
+            at(Ev::Acp(m + MANAGER_PORTS[acp::PIN_AMP_OUT].en, 0)),
+            at(Ev::Write(1, ctl(FUNC_AMP, ENT_PDE41, CTL_REQ_POWER_STATE, 0), 3)),
+            at(Ev::Acp(m + MANAGER_PORTS[acp::PIN_DMIC].en, 0)),
+            at(Ev::Write(1, ctl(FUNC_MIC_ARRAY, ENT_PDE2A, CTL_REQ_POWER_STATE, 0), 3)),
+            // rt721_sdca_dev_system_suspend: SDCA interrupts masked.
+            at(Ev::Write(1, sdw::SCP_SDCA_INTMASK1, 0)),
+            at(Ev::Write(1, sdw::SCP_SDCA_INTMASK2, 0)),
+            // amd_suspend (power-off): wake masked, clock stop prepared and broadcast,
+            // manager off, D3.
+            at(Ev::Acp(m + sdw::STATE_CHANGE_STATUS_MASK_8TO11, sdw::IRQ_MASK_8TO11 & !sdw::WAKE_INTR_MASK)),
+            at(Ev::Write(1, sdw::SCP_SYSTEMCTRL, 0x09)),
+            at(Ev::Read(15, sdw::SCP_STAT)),
+            at(Ev::Write(15, sdw::SCP_CTRL, sdw::SCP_CTRL_CLK_STP_NOW)),
+            at(Ev::Acp(m + sdw::EN, 0)),
+            at(Ev::Acp(sdw::DEVICE_STATE, 3 << 2)),
+            // snd_acp70_suspend: no manager enabled, so acp70_deinit (reset, DSP gate on).
+            at(Ev::Acp(regs::SOFT_RESET, 1)),
+            at(Ev::Acp(regs::ZSC_DSP_CTRL, 1)),
+        ];
+        for w in steps.windows(2) { assert!(w[0] < w[1], "out of order: {steps:?}"); }
+    }
+    // Asleep: nothing plays, the jack is not looked at, a pick waits.
+    assert!(!card.room());
+    let commands = hw.borrow().log.len();
+    assert_eq!(card.poll(100_000).unwrap(), None);
+    assert_eq!(hw.borrow().log.len(), commands, "no bus traffic while asleep");
+    assert!(card.select(2));
+    // While asleep the codec's mixer may change: the change waits in the cache.
+    card.codec.set_mics_boost([3; 4]).unwrap();
+    let fu15 = ctl(FUNC_MIC_ARRAY, ENT_FU15, CTL_FU_CH_GAIN, 1);
+    assert_eq!(hw.borrow().codec.as_ref().unwrap().get16(fu15), 0);
+    hw.borrow_mut().log.clear();
+    card.resume().unwrap();
+    assert!(!card.asleep());
+    let h = hw.borrow();
+    let at = |e: Ev| h.log.iter().position(|x| *x == e).unwrap_or_else(|| panic!("{e:x?} never happened"));
+    let m = mgr();
+    let steps = [
+        // snd_acp70_resume: acp70_init again.
+        at(Ev::Acp(regs::CONTROL, 1)),
+        at(Ev::Acp(regs::PME_EN, 1)),
+        // amd_resume_runtime (power-off): wake off, clock restarted, manager started over, D0.
+        at(Ev::Acp(sdw::wake_en_reg(1), 0)),
+        at(Ev::Acp(m + sdw::CLK_RESUME_CTRL, sdw::CLK_STOP_DONE | sdw::CLK_RESUME_REQ)),
+        at(Ev::Acp(m + sdw::CLK_RESUME_CTRL, 0)),
+        at(Ev::Acp(m + sdw::BUS_RESET_CTRL, sdw::BUS_RESET_REQ)),
+        at(Ev::Acp(m + sdw::FRAMESIZE, 0x0c)),
+        at(Ev::Acp(sdw::DEVICE_STATE, 0)),
+        // The codec attaches again, is numbered and set up by the bus core and its driver.
+        at(Ev::Write(0, sdw::SCP_DEVNUMBER, 1)),
+        at(Ev::Write(1, sdw::SCP_INTMASK1, rt::SCP_INT1_MASK)),
+        at(Ev::Write(1, sdw::SCP_SDCA_INTMASK1, 1)),
+        // Its mixer synced, the boost changed while asleep included.
+        at(Ev::Write(1, mbq(fu15), 0x1e)),
+        // Playback starts again, on the output picked while asleep, then the mics.
+        at(Ev::Acp(m + MANAGER_PORTS[acp::PIN_JACK_OUT].en, 1)),
+        at(Ev::Acp(m + MANAGER_PORTS[acp::PIN_DMIC].en, 1)),
+    ];
+    for w in steps.windows(2) { assert!(w[0] < w[1], "out of order: {steps:?}"); }
+    let c = h.codec.as_ref().unwrap();
+    assert_eq!(c.get16(fu15), 0x1e00);
+    assert_eq!((c.get(sdw::SCP_SDCA_INTMASK1), c.get(sdw::SCP_SDCA_INTMASK2)), (1, 1));
+    assert_eq!(c.get16(index(HDA_SDCA_FLOAT, HDA_LEGACY_MUX_CTL0)), 0x00e4);
+    drop(h);
+    assert_eq!((card.on(), card.mic_on(), card.device), (2, true, 1));
+    // Sound flows again, and the jack is looked at again.
+    card.submit(&period(7)).unwrap();
+    hw.borrow_mut().tick(2 * acp::PERIOD_BYTES);
+    let played = hw.borrow().played[acp::PIN_JACK_OUT].clone();
+    assert_eq!(&played[played.len() - acp::PERIOD_BYTES..], &period(7)[..]);
+    jack(&hw, 0x05);
+    card.poll(200_000).unwrap();
+    assert_eq!(card.poll(200_280).unwrap(), Some(acp::Event::Jack { state: rt::JACK_HEADSET, playing: rt::Path::Headphones }));
 }

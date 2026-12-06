@@ -66,6 +66,19 @@ impl Pins {
     }
 }
 
+/// What the ACP kept across a system sleep (Linux `snd_acp70_suspend` on a
+/// SoundWire machine).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sleep {
+    /// `ACP_SW0_PAD_KEEPER_EN` and `ACP_PAD_PULLDOWN_CTRL` as they were, put back if
+    /// the block comes back with the keepers off.
+    pub pad_keeper: u32,
+    pub pad_pulldown: u32,
+    /// A SoundWire manager was still enabled: the block was left as it was (only
+    /// the DSP clock gate went on), not reset.
+    pub soundwire_on: bool,
+}
+
 /// Polls 5 µs apart, 2000 times (10 ms): ACP 7.0's longest documented wait.
 const TRIES: u32 = 2000;
 const STEP_US: u32 = 5;
@@ -108,6 +121,38 @@ impl<M: Mmio> Acp<M> {
         self.reset()?;
         if self.generation == Generation::Acp70 { self.mmio.write(r::ZSC_DSP_CTRL, 1); }
         Ok(())
+    }
+
+    /// System suspend of the block (`snd_acp63_suspend` / `snd_acp70_suspend`), after
+    /// its SoundWire managers' own: the pads are noted; a manager still enabled (clock
+    /// stop) leaves the block alone with the DSP clock gate on, else it is turned off
+    /// and reset ([`Acp::deinit`]).
+    pub fn suspend(&mut self) -> Result<Sleep, Error> {
+        let sleep = Sleep {
+            pad_keeper: self.mmio.read(crate::sdw::PAD_KEEPER_EN),
+            pad_pulldown: self.mmio.read(crate::sdw::PAD_PULLDOWN_CTRL),
+            soundwire_on: self.mmio.read(r::SW0_EN) != 0 || self.mmio.read(r::SW1_EN) != 0,
+        };
+        if sleep.soundwire_on { self.mmio.write(r::ZSC_DSP_CTRL, 1); } else { self.deinit()?; }
+        Ok(sleep)
+    }
+
+    /// System resume of the block (`snd_acp63_resume` / `snd_acp70_resume`), before its
+    /// managers': a block left alone gets the DSP clock gate off (and on 7.x PME back
+    /// on); a reset one is set up again ([`Acp::init`]) and gets its pads back if it
+    /// came up with the keepers off.
+    pub fn resume(&mut self, sleep: &Sleep) -> Result<(), Error> {
+        if sleep.soundwire_on {
+            self.mmio.write(r::ZSC_DSP_CTRL, 0);
+            if self.generation == Generation::Acp70 { self.mmio.write(r::PME_EN, 1); }
+            return Ok(());
+        }
+        let ok = self.init().map(|_| ());
+        if self.mmio.read(crate::sdw::PAD_KEEPER_EN) == 0 {
+            self.mmio.write(crate::sdw::PAD_KEEPER_EN, sleep.pad_keeper);
+            self.mmio.write(crate::sdw::PAD_PULLDOWN_CTRL, sleep.pad_pulldown);
+        }
+        ok
     }
 
     pub fn pins(&mut self) -> Pins { Pins::decode(self.generation, self.mmio.read(r::PIN_CONFIG)) }

@@ -8235,6 +8235,7 @@ dependencies = [
  "sex-config",
  "sex-net-config",
  "sex-trust-config",
+ "sexfs",
  "spin",
  "x86_64",
 ]
