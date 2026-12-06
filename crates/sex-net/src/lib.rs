@@ -63,11 +63,13 @@ impl Frame{
   if port>config.source_base{Some((port-config.source_base)as u32)}else{None}
  }
 }
-struct Adapter{rx:alloc::collections::VecDeque<Frame>,tx:alloc::collections::VecDeque<Frame>,capacity:usize}
+struct Adapter{rx:alloc::collections::VecDeque<Frame>,tx:alloc::collections::VecDeque<Frame>,capacity:usize,
+    /// Times the stack could not take a received frame because the TX queue was full (diagnostics).
+    rx_held:u64}
 impl Adapter{
     fn new(capacity:usize)->Self{
         let cap=capacity.clamp(1,ADAPTER_MAX_BURST);
-        Self{rx:alloc::collections::VecDeque::with_capacity(cap),tx:alloc::collections::VecDeque::with_capacity(cap),capacity:cap}
+        Self{rx:alloc::collections::VecDeque::with_capacity(cap),tx:alloc::collections::VecDeque::with_capacity(cap),capacity:cap,rx_held:0}
     }
     fn capacity(&self)->usize{self.capacity}
     fn set_capacity(&mut self,capacity:usize){
@@ -105,7 +107,7 @@ impl Device for Adapter{
     type RxToken<'a>=Receive where Self:'a;
     type TxToken<'a>=Transmit<'a> where Self:'a;
     fn receive(&mut self,_:Instant)->Option<(Receive,Transmit<'_>)>{
-        if self.tx.len()>=self.capacity{return None;}
+        if self.tx.len()>=self.capacity{if !self.rx.is_empty(){self.rx_held+=1;}return None;}
         Some((Receive(self.rx.pop_front()?),Transmit(&mut self.tx,self.capacity)))
     }
     fn transmit(&mut self,_:Instant)->Option<Transmit<'_>>{
@@ -596,6 +598,22 @@ impl<'a> Engine<'a>{
             State::CloseWait|State::Closing|State::LastAck|State::TimeWait=>OpenState::PeerClosed,
             _=>OpenState::Closed,
         }
+    }
+    /// Why flow `flow` is no longer open, for the record: "reset" (the peer's RST),
+    /// "timeout" (closed with its peer still set: 30 s with nothing from the peer, or a
+    /// local abort), "fin" (the peer closed its side), or None while open; then its
+    /// unsent and unread bytes, the TX frame queue and its capacity, and how often a
+    /// received frame waited because that queue was full.
+    pub fn open_close_detail(&self,flow:usize)->Option<(&'static str,usize,usize,usize,usize,u64)>{
+        let h=self.tcp_handle(flow).ok()?;
+        let f=self.flows.get::<tcp::Socket>(h);
+        let why=match f.state(){
+            State::Closed if f.remote_endpoint().is_none()=>"reset",
+            State::Closed=>"timeout",
+            State::CloseWait|State::LastAck|State::Closing|State::TimeWait=>"fin",
+            _=>return None,
+        };
+        Some((why,f.send_queue(),f.recv_queue(),self.adapter.tx_len(),self.adapter.capacity(),self.adapter.rx_held))
     }
     pub fn open_send(&mut self,flow:usize,bytes:&[u8])->Result<usize,Error>{
         let flow=self.flows.get_mut::<tcp::Socket>(self.tcp_handle(flow)?);

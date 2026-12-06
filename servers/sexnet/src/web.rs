@@ -76,10 +76,10 @@ struct SecureResolve {
 /// One flow of the service: who holds it (and under which of their own numbers) and,
 /// when encrypted, its TLS session and the wire bytes still to send. `listening` is the
 /// port a listening flow listens on.
-struct Slot { owner: Option<(Identity, u8)>, listening: u16, tls: Option<Session>, host: Vec<u8>, told: bool, out: [u8; 1400], out_at: usize, out_len: usize }
+struct Slot { owner: Option<(Identity, u8)>, listening: u16, tls: Option<Session>, host: Vec<u8>, told: bool, told_closed: bool, out: [u8; 1400], out_at: usize, out_len: usize }
 impl Slot {
     /// A slot for a new flow. Its TLS session, when it has one, sizes its own queues.
-    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, tls: None, host: Vec::new(), told: false, out: [0; 1400], out_at: 0, out_len: 0 }) }
+    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, tls: None, host: Vec::new(), told: false, told_closed: false, out: [0; 1400], out_at: 0, out_len: 0 }) }
     /// Moves encrypted bytes between flow `i` and its session.
     fn pump(&mut self, i: usize, engine: &mut Engine<'static>) {
         let Some(tls) = self.tls.as_mut() else { return };
@@ -111,6 +111,7 @@ impl Slot {
     fn free(&mut self, i: usize, engine: Option<&mut Engine<'static>>) {
         self.owner = None;
         self.listening = 0;
+        self.told_closed = false;
         self.tls = None;
         self.host.clear();
         self.out_at = 0; self.out_len = 0;
@@ -174,6 +175,15 @@ fn program_index(target: u32) -> Option<usize> {
     sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i| i.app == sex_pdx::app_catalog::App::Program).position(|i| i.target == target)
 }
 impl Service {
+    /// Records once per flow why it closed, so a dropped connection (a tether, a long
+    /// download) says whether the peer reset it, it timed out, or the peer finished.
+    fn note_closed(&mut self, i: usize, engine: &Engine<'static>) {
+        if self.slots[i].told_closed { return; }
+        if let Some((why, unsent, unread, tx, cap, held)) = engine.open_close_detail(i) {
+            self.slots[i].told_closed = true;
+            sex_pdx::serial_record!("[net.open.closed] flow={} why={} unsent={} unread={} tx_frames={}/{} rx_held={}", i, why, unsent, unread, tx, cap, held);
+        }
+    }
     pub const fn new() -> Self {
         Self {
             bound: [0; PROGRAM_ROWS],
@@ -764,6 +774,7 @@ impl Service {
                 w::reply(seq, w::OK, if drained { w::STATE_PEER_CLOSED } else { w::STATE_OPEN })
             }
             w::STATE => {
+                self.note_closed(i, engine);
                 let state = match engine.open_state(i) {
                     OpenState::Opening => w::STATE_OPENING, OpenState::Open => w::STATE_OPEN,
                     OpenState::PeerClosed => w::STATE_PEER_CLOSED, OpenState::Closed => w::STATE_CLOSED,
@@ -815,7 +826,7 @@ impl Service {
                     if !matches!(tls.stage(), Stage::Handshake | Stage::Ready) { return w::reply(seq, w::FAILED, 0); }
                     return w::reply(seq, w::OK, tls.send(&region[..take]) as u32);
                 }
-                match engine.open_send(i, &region[..take]) { Ok(n) => w::reply(seq, w::OK, n as u32), Err(_) => w::reply(seq, w::FAILED, 0) }
+                match engine.open_send(i, &region[..take]) { Ok(n) => w::reply(seq, w::OK, n as u32), Err(_) => { self.note_closed(i, engine); w::reply(seq, w::FAILED, 0) } }
             }
             w::RECEIVE => {
                 let len = (value as usize).min(w::REGION_BYTES);
