@@ -40,7 +40,7 @@ b1018b600797885f519a469c00eed0818ed927c1ffaeb0bde47b137541b8c2fa  crates/sex-pdx
 
 164249ea4f01c7ffed97bec436f261a03c4a9a12834862eecc52a464dd4ca8ee  crates/sex-pdx/src/display_ready.rs
 
-e88767da86049a95ccbe92a06c8365e811c3ecb9842b8634479eaeb543b7510e  crates/sex-pdx/src/dma_lend.rs
+fdeb47a464ea739afbbb68b9d2e6e0ded7eab165575be805cbd931a89ec97942  crates/sex-pdx/src/dma_lend.rs
 
 b16768a8983ba57d17b51949bede4bdb4b6dcfd3981d47d64420680edd45f655  crates/sex-pdx/src/document.rs
 
@@ -54,7 +54,7 @@ e1a8e5b73c48cfd4cc079510a2c51eacd7f371f00dffabb5968962ca9f462e30  crates/sex-pdx
 
 3f377a4a91b79e25d50737cd939c37ec76f0a9d6ee7d2cd282901a014c7c05f4  crates/sex-pdx/src/entropy_source.rs
 
-e74d84038e799202e30b1e6dbc2e64a01ea605fad98dd25bd8268d23b821d6f4  crates/sex-pdx/src/fs.rs
+a977cae9e08c80c46b7c70267c98329d53fd31d5a949e693b0c19c6cab2ef0cf  crates/sex-pdx/src/fs.rs
 
 a0f555cd3af59954d4dce9ae913d16ac90089c8fa1dd61ecfda1a25a85de899d  crates/sex-pdx/src/history_recovery.rs
 
@@ -134,11 +134,11 @@ a947e57a405316312fe334d17fdfdb2d3e6b59e708b4d61f416a4db6275ee4cb  kernel/src/app
 
 99e2089130ccb63dec906a478946d6c18939b21c2554895e49fb6789033c1ada  kernel/src/app_resource_state.rs
 
-68e4be9fd608f787cc8d7ae12ae1462f39daf053b262137034d5df5ea6c85f53  kernel/src/app_resources.rs
+f3a9b5445df36c87e3b33de634d74a8da97674134663cc99fb57d8b9da21ad22  kernel/src/app_resources.rs
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-6e4052db1f4dfb5a3b994271ae9527ae1e59906b793feac0b75bc1ad3abe28c4  kernel/src/boot_memory.rs
+f30a7e1891a3d4b45580609914b5728dc3ed5988c32940bcff9b39d47d26bf70  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 
@@ -176,7 +176,7 @@ bb237163e8c9f3e59c9b639001218d7094e3ef2bf6fc48afb0fb25c2cc4c672d  kernel/src/ipc
 
 eb14704cd787ba7061537300fe69d1b8f19471e4ba0646f2eccad470eab5a5b0  kernel/src/pci_command.rs
 
-a30c87b51d8cb59e2069a541e61a8f5608c323da8d5f0e3d34a95086445dfa10  kernel/src/service_restart.rs
+c2bd9a41c78c33ec81a473d1600956cc47d55b059005487444d657ef95409689  kernel/src/service_restart.rs
 
 ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
 
