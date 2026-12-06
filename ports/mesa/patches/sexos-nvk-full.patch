@@ -13,7 +13,7 @@ index 5fd2839..83cc8a5 100644
  if with_nouveau_vk
    subdir('compiler')
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
-index f7a4b50..83d77ea 100644
+index f7a4b50..f0fe9af 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
 @@ -65,16 +65,30 @@ nvk_files = files(
@@ -85,7 +85,7 @@ index f7a4b50..83d77ea 100644
 +    ['nvkmd/sexos/sexos_nvk_link_check.c'],
 +    include_directories : [inc_include],
 +    link_whole : [libnvk],
-+    dependencies : [nvk_deps, idep_nouveau_codegen],
++    dependencies : [idep_vulkan_util_headers],
 +    link_args : ['-Wl,--build-id=sha1', '-Wl,--error-limit=0',
 +                 '-Wl,-T,' + meson.current_source_dir() / 'sexos-build-id.ld'],
 +    link_depends : files('sexos-build-id.ld'),
