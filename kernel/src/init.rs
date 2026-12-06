@@ -339,6 +339,8 @@ pub fn init() {
     crate::boot_memory::init_fs_regions(sexfiles_id);
     // Denim's store grows with what it holds.
     crate::service_memory::reserve(denim_id);
+    // The GPU service lends pages it grows here to the programs it serves (NVK rings).
+    crate::service_memory::reserve(sexgpu_id);
     crate::boot_memory::init_boot_image(sexfiles_id);
     crate::boot_memory::init_boot_facts(sexfiles_id);
     crate::boot_memory::init_web_regions(sexnet_id);
