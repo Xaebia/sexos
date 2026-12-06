@@ -23,8 +23,6 @@ vendored-lua = [
 [dependencies.anyhow]
 version = "1.0.102"
 
-[dependencies.better-panic]
-version = "0.3.0"
 
 [dependencies.crossterm]
 version = "0.29.0"
@@ -177,3 +175,7 @@ path = "../../crates/sex-std"
 # SexOS: Lua (mlua's vendored C) links the C library.
 [target."cfg(target_os = \"hermit\")".dependencies.sex-libc]
 path = "../../crates/sex-libc"
+
+# SexOS: better-panic's console 0.15 has no Hermit terminal; a plain panic message there.
+[target.'cfg(not(target_os = "hermit"))'.dependencies.better-panic]
+version = "0.3.0"

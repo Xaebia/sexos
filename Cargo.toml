@@ -547,6 +547,18 @@ socket2 = { path = "vendor/socket2-0.6.5" }
 tokio = { path = "vendor/tokio-1.54.1" }
 # git (L20): tempfile on std's Hermit target with plain std::fs (vendor/tempfile-3.27.0/SEXOS_CHANGES.md).
 tempfile = { path = "vendor/tempfile-3.27.0" }
+# yazi-scheduler 26.5.6: openers run without sh on SexOS
+yazi-scheduler = { path = "vendor/yazi-scheduler-26.5.6" }
+# symlink 0.1.0: no symbolic links on SexOS (yazi's log appender)
+symlink = { path = "vendor/symlink-0.1.0" }
+# yazi-runner-26.5.6: Hermit like Unix (yazi)
+yazi-runner = { path = "vendor/yazi-runner-26.5.6" }
+# yazi-plugin-26.5.6: Hermit like Unix (yazi)
+yazi-plugin = { path = "vendor/yazi-plugin" }
+# yazi-binding-26.5.6: Hermit like Unix (yazi)
+yazi-binding = { path = "vendor/yazi-binding-26.5.6" }
+# yazi-widgets 26.5.6: clipboard on SexOS (yazi)
+yazi-widgets = { path = "vendor/yazi-widgets-26.5.6" }
 # yazi-config-26.5.6: Hermit like Unix (yazi)
 yazi-config = { path = "vendor/yazi-config-26.5.6" }
 # yazi-fs-26.5.6: Hermit like Unix (yazi)

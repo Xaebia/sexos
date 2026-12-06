@@ -46,7 +46,7 @@ impl Signals {
 		true
 	}
 
-	#[cfg(windows)]
+	#[cfg(any(windows, target_os = "hermit"))] // SexOS: no signals
 	#[inline]
 	fn handle_sys(_: ()) -> bool { unreachable!() }
 
@@ -80,7 +80,7 @@ impl Signals {
 			// Job control signals (Ctrl-Z, fg/bg)
 			SIGTSTP, SIGCONT,
 		])?;
-		#[cfg(windows)]
+		#[cfg(any(windows, target_os = "hermit"))] // SexOS: no signals (Ctrl+C is a key in raw mode)
 		let mut sys = tokio_stream::empty();
 
 		let mut term = Some(EventStream::new());

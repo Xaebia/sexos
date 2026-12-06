@@ -4,6 +4,7 @@ pub(super) struct Panic;
 
 impl Panic {
 	pub(super) fn install() {
+		#[cfg(not(target_os = "hermit"))] // SexOS
 		better_panic::install();
 
 		let hook = std::panic::take_hook();

@@ -120,6 +120,18 @@ def check_manifests(tls, workspace, app, trust=None):
                                       'tokio': {'path': 'vendor/tokio-1.54.1'},
                                       # Rust command-line ports (lane L20): no TLS.
                                       'tempfile': {'path': 'vendor/tempfile-3.27.0'},
+                                      'yazi-scheduler': {'path': 'vendor/yazi-scheduler-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'symlink': {'path': 'vendor/symlink-0.1.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-runner': {'path': 'vendor/yazi-runner-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-plugin': {'path': 'vendor/yazi-plugin'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-binding': {'path': 'vendor/yazi-binding-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-widgets': {'path': 'vendor/yazi-widgets-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
                                       'yazi-config': {'path': 'vendor/yazi-config-26.5.6'},
                                       # Rust command-line ports (lane L20): no TLS.
                                       'yazi-fs': {'path': 'vendor/yazi-fs-26.5.6'},

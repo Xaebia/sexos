@@ -5,6 +5,12 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[cfg(target_os = "hermit")]
 use {sex_libc as _, sex_std as _}; // SexOS: program entry and the C library (Lua)
 
+// SexOS: programs abort on panic, but mlua's `extern "C-unwind"` calls into Lua still name
+// the unwinding personality. Nothing ever unwinds, so it is never called.
+#[cfg(target_os = "hermit")]
+#[unsafe(no_mangle)]
+extern "C" fn rust_eh_personality() { std::process::abort() }
+
 yazi_macro::mod_pub!(app cmp confirm help input mgr notify pick spot tasks which);
 
 yazi_macro::mod_flat!(dispatcher executor logs panic root router signals);
