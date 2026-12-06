@@ -60,17 +60,22 @@ fn a_fresh_tree_is_the_dwindle_spiral_and_splits_alternate() {
         assert!(t.sync(&ids, Some(10)));
         assert_eq!(t.len(), n as usize);
         let p = rects(&t, &ids, 6, 8);
-        // Halving 24 times leaves no room; up to 8 windows every tile is real.
-        let roomy = n <= 8;
         for (i, a) in p.iter().enumerate() {
             assert!(inside(&a.rect), "{a:?}");
-            if roomy { for b in &p[i + 1..] { assert!(apart(&a.rect, &b.rect), "{a:?} {b:?}"); } }
-            // Window i sits i splits deep (the last two share a depth), and
-            // the split that made it alternates with depth.
+            // No tile is cut below a usable size (x17 v357: the tenth window was
+            // 9x14); windows past that floor share the last tile, stacked.
+            assert!(a.rect.w + 6 >= MIN_TILE_W && a.rect.h + 6 >= MIN_TILE_H, "window {i} of {n}: {a:?}");
+            for b in &p[i + 1..] { assert!(a.rect == b.rect || apart(&a.rect, &b.rect), "{a:?} {b:?}"); }
+            // Window i sits i splits deep in the tree (the last two share a depth),
+            // and the split that made it alternates with depth.
             let want = if n == 1 { 0 } else { (i + 1).min(n as usize - 1) };
             assert_eq!(a.depth as usize, want);
             if a.depth > 0 { assert_eq!(a.split, Some(Split::at_depth(a.depth - 1))); }
         }
+        // Stacking starts only once a split would be too small: 1280x752 holds five tiles.
+        let shown = { let mut r: Vec<Rect> = p.iter().map(|a| a.rect).collect(); r.dedup(); r.len() };
+        assert_eq!(shown, n.min(5) as usize, "{n} windows");
+        let roomy = n <= 5;
         // Each next window lies right of (even step) or below (odd step) the one before.
         for i in 0..if roomy { p.len().saturating_sub(1) } else { 0 } {
             let (a, b) = (&p[i].rect, &p[i + 1].rect);

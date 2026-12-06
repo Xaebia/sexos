@@ -52,6 +52,18 @@ const FREE: Node = Node { used: false, leaf: 0, a: NONE, b: NONE, parent: NONE, 
 /// A split's first half never gets less than this share, or more than 100 minus it.
 pub const SPLIT_MIN: u8 = 10;
 
+/// The smallest tile dwindle splits down to; past it, windows stack in the last tile.
+pub const MIN_TILE_W: u32 = 240;
+pub const MIN_TILE_H: u32 = 160;
+
+/// Whether the tile `r`, split at tree depth `depth`, still gives two usable halves.
+pub fn splittable(r: Rect, depth: usize) -> bool {
+    match Split::at_depth(depth as u8) {
+        Split::Side => r.w >= 2 * MIN_TILE_W && r.h >= MIN_TILE_H,
+        Split::Stack => r.h >= 2 * MIN_TILE_H && r.w >= MIN_TILE_W,
+    }
+}
+
 /// Where a window of the tree goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placed {
@@ -206,6 +218,9 @@ impl Dwindle {
         let work = area.inset(gap_outer);
         let mut r = work;
         for d in 0..len - 1 {
+            // A tile too small to halve into two usable windows is not split on
+            // screen: the windows below it stack in this tile, the focused one on top.
+            if !splittable(r, d) { break; }
             let (a, b) = self.halves(chain[d], d, r);
             r = if self.nodes[chain[d] as usize].b == chain[d + 1] { b } else { a };
         }
