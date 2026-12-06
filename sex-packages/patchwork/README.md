@@ -11,3 +11,7 @@ catalog. `scripts/cli_ports_gate.py` grafts each one through `pkg get` in QEMU.
 
 Pack 1 of the Rust command-line ports (mega wave lane L20): jaq, eza, dust, tokei,
 hyperfine. The same programs are also in the Deluxe image's program store.
+
+TUI ports (lane L20): btm (bottom), on crossterm's and sysinfo's SexOS backends
+(vendor/crossterm-0.29.0, vendor/sysinfo-0.39.6); `scripts/tui_ports_gate.py` grafts it
+and runs it full screen in Term.

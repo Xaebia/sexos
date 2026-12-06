@@ -224,6 +224,7 @@ members = [
     "apps/fd",
     "apps/bat",
     "apps/jaq",
+    "apps/btm",
     "apps/git",
     "apps/hyperfine",
     "apps/tokei",
@@ -545,6 +546,10 @@ socket2 = { path = "vendor/socket2-0.6.5" }
 tokio = { path = "vendor/tokio-1.54.1" }
 # git (L20): tempfile on std's Hermit target with plain std::fs (vendor/tempfile-3.27.0/SEXOS_CHANGES.md).
 tempfile = { path = "vendor/tempfile-3.27.0" }
+# sysinfo 0.39.6 with a SexOS backend (syscall 87: CPU, memory, program runs)
+sysinfo = { path = "vendor/sysinfo-0.39.6" }
+# crossterm 0.29 with a SexOS console backend (TUI programs)
+crossterm = { path = "vendor/crossterm-0.29.0" }
 # git (L20): memmap2 maps by copying on std's Hermit target instead of failing (vendor/memmap2-0.9.12/SEXOS_CHANGES.md).
 memmap2 = { path = "vendor/memmap2-0.9.12" }
 # git (L20): io-close closes files on std's Hermit target (marked SexOS:).

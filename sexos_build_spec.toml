@@ -113,6 +113,7 @@ crates = [
   "apps/tokei/Cargo.toml",
   "apps/hyperfine/Cargo.toml",
   "apps/git/Cargo.toml",
+  "apps/btm/Cargo.toml",
   "apps/chastity/Cargo.toml",
   "apps/python/Cargo.toml",
   "apps/store/Cargo.toml",
@@ -831,6 +832,16 @@ build_std = "std,panic_abort"
 manifest = "apps/git/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/git"
 dest_artifact = "iso_root/programs/git"
+# bottom 0.15.0 (vendor/bottom-0.15.0), a terminal system monitor: crossterm and sysinfo
+# with SexOS backends (vendor/crossterm-0.29.0, vendor/sysinfo-0.39.6).
+[[stage]]
+id = "build_btm"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/btm/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/btm"
+dest_artifact = "iso_root/programs/btm"
 
 # Chastity, the password vault: KDBX4 vaults (keepass-rs, pure Rust) in its folder.
 [[stage]]

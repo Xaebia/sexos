@@ -1431,6 +1431,9 @@ fn build_reviewed_workspace_patches() -> (TomlValue, TomlValue) {
         ("tokio", "vendor/tokio-1.54.1"),
         // Rust command-line ports (lane L20): no TLS.
         ("tempfile", "vendor/tempfile-3.27.0"),
+        ("sysinfo", "vendor/sysinfo-0.39.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("crossterm", "vendor/crossterm-0.29.0"),
         // Rust command-line ports (lane L20): no TLS.
         ("memmap2", "vendor/memmap2-0.9.12"),
         // Rust command-line ports (lane L20): no TLS.

@@ -120,6 +120,9 @@ def check_manifests(tls, workspace, app, trust=None):
                                       'tokio': {'path': 'vendor/tokio-1.54.1'},
                                       # Rust command-line ports (lane L20): no TLS.
                                       'tempfile': {'path': 'vendor/tempfile-3.27.0'},
+                                      'sysinfo': {'path': 'vendor/sysinfo-0.39.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'crossterm': {'path': 'vendor/crossterm-0.29.0'},
                                       # Rust command-line ports (lane L20): no TLS.
                                       'memmap2': {'path': 'vendor/memmap2-0.9.12'},
                                       # Rust command-line ports (lane L20): no TLS.
