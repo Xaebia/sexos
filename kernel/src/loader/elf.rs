@@ -65,12 +65,13 @@ impl ElfLoader {
         let entry = {
             let mut vas_lock = crate::memory::manager::GLOBAL_VAS.lock();
             let vas = vas_lock.as_mut().ok_or("loader: VAS not initialized")?;
-            let entry =
+            let loaded =
                 crate::elf::load_elf_for_pd(elf_data, vas, pku_key, VirtAddr::new(code_base))?;
             checkpoint = "loader.after_memory_mapping";
             boot_trace!("loader: checkpoint={}", checkpoint);
-            entry
+            loaded
         };
+        let (entry, image) = entry;
 
         boot_trace!("loader: ELF header parsed. Entry at {:#x}", entry.as_u64());
         checkpoint = "loader.after_elf_header";
@@ -95,7 +96,7 @@ impl ElfLoader {
         // program slots keep theirs in their arenas.
         if !crate::app_resources::is_program_slot(pd_id) { crate::service_stack::register(pd_id, stack_top); }
 
-        crate::app_resources::capture_boot_image(pd_id,pku_key,elf_data,code_base,stack_top)?;
+        crate::app_resources::capture_boot_image(pd_id,pku_key,image.segments[..image.count].iter().map(|s|(s.window,s.memory)),code_base,stack_top)?;
 
         // 5. Verify entrypoint mapping contract before task creation
         Self::assert_user_rip_mapped_executable(0, entry)?;
