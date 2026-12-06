@@ -2140,6 +2140,9 @@ fn render_privacy(
     draw_segmented(buf, w, h, g, gui, pal, x + 150, y + 74, cw - 164, &[b"Ask", b"Deny", b"Allow"], mic_v, |i| UiAction::SetSettingValue(id::FIRST_RUN_MICROPHONE, i as i32));
     y += 130;
 
+    // Network access for each shipped app (`sex_config::app_rights`), however it starts.
+    y += render_network_access(buf, w, h, g, gui, m, pal, x, y, cw) + 12;
+
     // Per-App Permissions List (`grants::Row`).
     let rows_h = if gui.grant_count == 0 { 64 } else { 36 + gui.grant_count as i32 * 40 };
     draw_noir_card(buf, w, h, x, y, cw, rows_h, 10, pal);
@@ -2184,6 +2187,77 @@ fn render_privacy(
     }
     y += rows_h + 12;
     y - start_y
+}
+
+/// Columns of the Network Access card at this content width.
+fn network_columns(cw: i32) -> i32 { if cw >= 560 { 2 } else { 1 } }
+const NETWORK_ROW_H: i32 = 44;
+const NETWORK_HEAD_H: i32 = 58;
+
+/// The "Network Access" card: one switch per shipped app, in two columns. Each switch
+/// writes the app's bit in `privacy.network_apps(_more)`; Files applies it the next time
+/// the app starts, whether from Spotlight, the dock, the SilkBar, Loom or Spindle.
+#[allow(clippy::too_many_arguments)]
+fn render_network_access(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    g: &mut Glyphs,
+    gui: &mut GuiState,
+    m: &Model,
+    pal: &CandyPalette,
+    x: i32,
+    y: i32,
+    cw: i32,
+) -> i32 {
+    use sex_config::app_rights;
+    let cols = network_columns(cw);
+    let count = app_rights::apps().count() as i32;
+    let rows = (count + cols - 1) / cols;
+    let card_h = NETWORK_HEAD_H + rows * NETWORK_ROW_H + 10;
+    draw_noir_card(buf, w, h, x, y, cw, card_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 140, 13, b"Network Access", pal.text);
+    let on_count = app_rights::apps().filter(|a| app_rights::network_allowed(a.as_bytes(), |k| m.values.value(k)) == Some(true)).count();
+    let mut tally = [0u8; 24];
+    let tl = fmt_count(&mut tally, on_count, b" apps online");
+    draw_candy_badge(buf, w, h, x + cw - 124, y + 9, 110, 20, pal.accent, pal);
+    draw_sans_bold(buf, w, h, g, x + cw - 116, y + 12, 100, 11, &tally[..tl], pal.text_on_accent);
+    draw_sans_sm(buf, w, h, g, x + 14, y + 32, cw - 28, b"Applies from the app's next start, from Spotlight, the dock, Loom or Spindle. run +net still grants one run.", pal.text_dim);
+    let col_w = (cw - 28) / cols;
+    for (i, app) in app_rights::apps().enumerate() {
+        let (col, row) = (i as i32 % cols, i as i32 / cols);
+        let cx = x + 14 + col * col_w;
+        let ry = y + NETWORK_HEAD_H + row * NETWORK_ROW_H;
+        if row > 0 { fill_solid(buf, w, h, cx, ry, col_w - 10, 1, pal.hairline); }
+        let face = crate::app_rights_view::face(app);
+        // The app's own colour, rounded like its launcher tile, with its monogram.
+        fill_rounded_rect(buf, w, h, cx, ry + 8, 28, 28, 8, face.rgb);
+        let mono = face.monogram.as_bytes();
+        let mw = g.measure(1, 11, mono).min(26);
+        g.draw_text(buf, w, h, cx + (28 - mw) / 2, ry + 16, 26, 11, 1, mono, 0x00FF_FFFF);
+        let on = app_rights::network_allowed(app.as_bytes(), |k| m.values.value(k)) == Some(true);
+        draw_sans(buf, w, h, g, cx + 38, ry + 9, col_w - 110, face.name.as_bytes(), pal.text);
+        let sub: &[u8] = if on { b"Can reach the network" } else { b"Offline" };
+        draw_sans_sm(buf, w, h, g, cx + 38, ry + 26, col_w - 110, sub, if on { pal.mint } else { pal.text_dim });
+        if let Some((key, value)) = app_rights::with_network(app.as_bytes(), !on, |k| m.values.value(k)) {
+            let act = UiAction::SetSettingValue(key, value);
+            let tx = cx + col_w - 62;
+            draw_noir_toggle(buf, w, h, tx, ry + 11, 42, 22, on, gui.btn_state(act), pal);
+            gui.push_hit(cx, ry + 2, col_w - 10, NETWORK_ROW_H - 4, act);
+        }
+    }
+    card_h
+}
+
+/// `n` then `tail`, as text.
+fn fmt_count(out: &mut [u8], n: usize, tail: &[u8]) -> usize {
+    let mut digits = [0u8; 10];
+    let (mut k, mut v) = (0, n);
+    loop { digits[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
+    let mut at = 0;
+    while k > 0 && at < out.len() { k -= 1; out[at] = digits[k]; at += 1; }
+    for b in tail { if at < out.len() { out[at] = *b; at += 1; } }
+    at
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4624,6 +4698,38 @@ mod tests {
             s.next();
         }
         render_setup_gui(&mut buf, 920, 640, &mut g, &mut gui, &s, b"Done");
+    }
+
+    #[test]
+    fn privacy_page_switches_each_app_network() {
+        use sex_config::app_rights;
+        let mut m = Model::new(Config::new());
+        let mut gui = GuiState::new();
+        gui.view = SidebarView::Privacy;
+        let mut g = Glyphs::new();
+        let (w, h) = (1100usize, 1500usize);
+        let mut buf = vec![0u32; w * h];
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m);
+        let has = |gui: &GuiState, act: UiAction| gui.hits[..gui.hit_count].iter().flatten().any(|hit| hit.action == act);
+        // Stream Tube is on out of the box: its switch turns it off and leaves the rest.
+        let (key, off) = app_rights::with_network(b"streamtube", false, |k| m.values.value(k)).unwrap();
+        assert!(has(&gui, UiAction::SetSettingValue(key, off)));
+        // Gestalt is off: its switch turns it on.
+        let (key, on) = app_rights::with_network(b"gestalt", true, |k| m.values.value(k)).unwrap();
+        assert!(has(&gui, UiAction::SetSettingValue(key, on)));
+        m.values.set(key, on).unwrap();
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m);
+        let (key, back) = app_rights::with_network(b"gestalt", false, |k| m.values.value(k)).unwrap();
+        assert!(has(&gui, UiAction::SetSettingValue(key, back)));
+        assert!(gui.hit_count < MAX_HITS);
+        // SETTINGS_SHOT=path.ppm saves the page for a person to look at.
+        if let Ok(path) = std::env::var("SETTINGS_SHOT") {
+            gui.scroll_y = std::env::var("SETTINGS_SCROLL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            render_gui(&mut buf, w, h, &mut g, &mut gui, &m);
+            let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+            for p in &buf { out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]); }
+            std::fs::write(path, out).unwrap();
+        }
     }
 
     #[test]

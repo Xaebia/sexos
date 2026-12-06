@@ -81,7 +81,6 @@ pub const TICKET: u64 = 0;
 pub const STREAM_TUBE: &[u8] = b"streamtube";
 
 pub const REPLY_TAG: u64 = 0x50;
-const REPLY_NETWORK: u64 = 1 << 49;
 pub const NOT_FOUND: u32 = 1;
 pub const TOO_LARGE: u32 = 2;
 pub const IO: u32 = 3;
@@ -108,10 +107,22 @@ pub fn refusal(code: u64) -> &'static [u8] {
     }
 }
 pub const fn loaded(len: u32) -> u64 { REPLY_TAG << 56 | 1 << 48 | len as u64 }
-pub const fn loaded_with_network(len: u32) -> u64 { loaded(len) | REPLY_NETWORK }
-pub const fn reply_network(value: u64) -> bool {
-    value >> 56 == REPLY_TAG && value & (1 << 48 | REPLY_NETWORK) == (1 << 48 | REPLY_NETWORK)
+/// In a loaded reply: the program is a shipped app the person's Settings name
+/// (`sex_config::app_rights`), and the next bit says whether it may reach the network.
+pub const LOADED_RIGHTS_KNOWN: u64 = 1 << 49;
+pub const LOADED_NETWORK: u64 = 1 << 50;
+/// A loaded reply that also carries what Settings let the program do (`None`: Settings
+/// say nothing about it, so whoever started it decides).
+pub const fn loaded_with_rights(len: u32, network: Option<bool>) -> u64 {
+    loaded(len) | match network { Some(true) => LOADED_RIGHTS_KNOWN | LOADED_NETWORK, Some(false) => LOADED_RIGHTS_KNOWN, None => 0 }
 }
+/// What a loaded reply says Settings let the program do with the network.
+pub const fn reply_network(value: u64) -> Option<bool> {
+    if value >> 56 != REPLY_TAG || value >> 48 & 1 != 1 || value & LOADED_RIGHTS_KNOWN == 0 { return None; }
+    Some(value & LOADED_NETWORK != 0)
+}
+/// A loaded reply that grants the network (Stream Tube's own grant).
+pub const fn loaded_with_network(len: u32) -> u64 { loaded_with_rights(len, Some(true)) }
 pub const fn failed(error: u32) -> u64 { REPLY_TAG << 56 | error as u64 }
 pub fn decode_reply(value: u64) -> Option<Result<u32, u32>> {
     if value >> 56 != REPLY_TAG { return None; }

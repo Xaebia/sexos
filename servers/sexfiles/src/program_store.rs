@@ -22,14 +22,8 @@ const TERMINAL: &[u8] = b"spindle";
 pub fn load(name: [u64; 2], requester: u32) -> u64 {
     // A run with arguments arrives as a ticket for `/bin/NAME`; without that file it is
     // the store's program NAME, still with its arguments.
-    match try_load(name, true, requester) {
-        Ok((len, true)) => store::loaded_with_network(len),
-        Ok((len, false)) => store::loaded(len),
-        Err(error) => {
-            crate::fs_service::load_failed();
-            store::failed(error)
-        }
-    }
+    // Settings decide first; with nothing said there, Stream Tube's own grant still applies.
+    match try_load(name,true,requester) { Ok((len,stream_tube)) => store::loaded_with_rights(len, crate::fs_service::loaded_network_right().or(if stream_tube { Some(true) } else { None })), Err(error) => { crate::fs_service::load_failed(); store::failed(error) } }
 }
 /// Image bytes only: never consume an unrelated prepared ticket or loaded latch.
 pub fn load_unbound(name:[u64;2])->u64 {

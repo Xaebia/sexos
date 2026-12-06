@@ -141,10 +141,10 @@ fn the_directory_finds_names_and_nothing_else() {
 fn program_load_reply_carries_an_optional_network_grant() {
     let granted = program_store::loaded_with_network(0x1234);
     assert_eq!(program_store::decode_reply(granted), Some(Ok(0x1234)));
-    assert!(program_store::reply_network(granted));
-    assert!(!program_store::reply_network(program_store::loaded(0x1234)));
-    assert!(!program_store::reply_network(program_store::failed(4)));
-    assert!(!program_store::reply_network(0));
+    assert_eq!(program_store::reply_network(granted), Some(true));
+    assert_ne!(program_store::reply_network(program_store::loaded(0x1234)), Some(true));
+    assert_ne!(program_store::reply_network(program_store::failed(4)), Some(true));
+    assert_ne!(program_store::reply_network(0), Some(true));
 }
 #[test]
 fn the_directory_spans_the_sectors_its_head_names() {

@@ -23,6 +23,7 @@ pub mod secret;
 pub mod account;
 pub mod trousseau;
 pub mod keychain;
+pub mod app_rights;
 
 /// What values a key takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +184,9 @@ pub mod id {
     pub const ARRANGE: u16 = 64;
     /// The tiling layout a workspace uses for its windows.
     pub const TILE_LAYOUT: u16 = 65;
+    /// Shipped apps that may reach the network when started (`app_rights`), two lists.
+    pub const NETWORK_APPS: u16 = 66;
+    pub const NETWORK_APPS_MORE: u16 = 67;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -335,6 +339,8 @@ pub const KEYS: &[Key] = &[
     Key { id: id::NOTIFY_HIDDEN, name: "notifications.hidden", label: "Hide notifications", kind: Kind::Set(PROGRAMS), default: 0 },
     Key { id: id::FIRST_RUN_NETWORK, name: "privacy.network_first_run", label: "New programs asking for the network", kind: Kind::Choice(FIRST_RUN), default: 0 },
     Key { id: id::FIRST_RUN_MICROPHONE, name: "privacy.microphone_first_run", label: "New programs asking for the microphone", kind: Kind::Choice(FIRST_RUN), default: 0 },
+    Key { id: id::NETWORK_APPS, name: "privacy.network_apps", label: "Apps that may use the network", kind: app_rights::NETWORK_KIND, default: app_rights::default_mask(app_rights::NETWORK_APPS) },
+    Key { id: id::NETWORK_APPS_MORE, name: "privacy.network_apps_more", label: "More apps that may use the network", kind: app_rights::NETWORK_MORE_KIND, default: app_rights::default_mask(app_rights::NETWORK_APPS_MORE) },
     Key { id: id::BLUETOOTH, name: "bluetooth.on", label: "Bluetooth", kind: Kind::Bool, default: 1 },
     Key { id: id::LANGUAGE, name: "locale.language", label: "Language", kind: Kind::Choice(LANGUAGES), default: 0 },
     Key { id: id::FORMATS, name: "locale.formats", label: "Date, time and number formats", kind: Kind::Choice(FORMATS), default: 0 },
@@ -709,7 +715,7 @@ mod tests {
         // Everything chosen still fits the file.
         let mut full = Config::new();
         for k in KEYS {
-            let v = match k.kind { Kind::Set(names) => (1 << names.len()) - 1, Kind::Choice(names) => (0..names.len()).max_by_key(|&i| names[i].len()).unwrap() as i32, _ => k.default };
+            let v = match k.kind { Kind::Set(names) => ((1i64 << names.len()) - 1) as i32, Kind::Choice(names) => (0..names.len()).max_by_key(|&i| names[i].len()).unwrap() as i32, _ => k.default };
             full.set(k.id, v).unwrap();
         }
         assert!(full.write(&mut buf).is_some());
