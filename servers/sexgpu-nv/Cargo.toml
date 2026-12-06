@@ -93,7 +93,10 @@ diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]
 # Hybrid graphics H1: the plain service serves RM events until the broker's
 # RELEASE, then unloads GSP (v132 path), releases its lease and ends.
-gpu-clean-release = []
+# Unload needs a fault-free VT-d record since boot; without the FB sysmem
+# flush page the FBHUB reads device address 0 (~26/s, x17 v351 and
+# dgpu-release-run1), so the flush page is part of every release build.
+gpu-clean-release = ["diagnostic-ga104-flush-page"]
 # NVK contract v3 first step: after the fixture add-one, the same channel is
 # driven through the v3 request ring (one program, one compute context).
 nvk-v3-fixture = ["nvk-submit-service"]

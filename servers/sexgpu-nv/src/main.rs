@@ -225,7 +225,16 @@ fn await_wake() -> c::LeaseState {
     }
 }
 
+/// The broker waiting on a RELEASE this service has begun (0: none). Every
+/// stop on the way parks, so park answers it BUSY: the broker keeps power on.
+static RELEASE_CALLER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn park() -> ! {
+    let caller = RELEASE_CALLER.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if caller != 0 {
+        log!("[nvidia.release] answered=busy caller={} holding=1", caller);
+        let _ = sex_pdx::pdx_reply(caller, n::RELEASE_BUSY);
+    }
     loop {
         reject_unimplemented_requests();
         sex_pdx::sys_wait_self();
@@ -1321,13 +1330,14 @@ fn clean_release(
 ) -> ! {
     let started = sex_pdx::get_ticks();
     log!("[nvidia.release] begin caller={} generation={}", request.caller_pd, request.arg1);
+    RELEASE_CALLER.store(request.caller_pd, core::sync::atomic::Ordering::Relaxed);
     if let Err(error) = reload::unload(session, bar0, chip, baseline, bios, unload) {
         log!("[nvidia.release] stopped reason={:?} holding=1 pool=retained", error);
-        let _ = sex_pdx::pdx_reply(request.caller_pd, n::RELEASE_BUSY);
         park()
     }
     match c::lease_release(n::SLOT) {
         Ok(()) => {
+            RELEASE_CALLER.store(0, core::sync::atomic::Ordering::Relaxed);
             log!("[nvidia.release] complete generation={} wpr2=down lease=released ms={}",
                 request.arg1, sex_pdx::get_ticks().wrapping_sub(started));
             let _ = sex_pdx::pdx_reply(request.caller_pd, n::RELEASED);
@@ -1335,7 +1345,6 @@ fn clean_release(
         }
         Err(status) => {
             log!("[nvidia.release] stopped lease_release={} unloaded=1 holding=1", status);
-            let _ = sex_pdx::pdx_reply(request.caller_pd, n::RELEASE_BUSY);
             park()
         }
     }
