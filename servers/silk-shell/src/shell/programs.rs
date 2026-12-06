@@ -53,6 +53,18 @@ pub(crate) unsafe fn open_program_in_active_scene()->bool{
     false
 }
 /// Why no row is free, row by row, for the log a refusal leaves.
+/// What to tell someone when no row is free now: "every window is in use" only when
+/// every program row really runs a program (or is kept for a helper). A row still
+/// starting, being cleaned or not yet known at boot is a wait, so say so instead.
+pub(crate) fn program_no_row()->u32{
+    use sex_pdx::app_lifecycle as a;
+    let in_use=|row:&app_catalog::Incarnation|restricted_pool::reserved(row.target)
+        ||sex_pdx::desktop_recording::ENABLED&&row.target==sex_pdx::desktop_recording::TARGET
+        ||row.activation_slot.and_then(|slot|a::activation(slot,false).ok()).is_some_and(|i|i.state==a::ACTIVATION_ACTIVE);
+    let full=(restricted_pool::normal()||restricted_pool::lost())
+        &&app_catalog::INCARNATIONS.iter().filter(|r|r.app==app_catalog::App::Program&&r.ordinal!=0).all(in_use);
+    if full{sex_pdx::program_store::NO_FREE_ROW}else{sex_pdx::program_store::IMAGE_BUSY}
+}
 pub(crate) fn program_rows_record(){
     use sex_pdx::app_lifecycle as a;
     let mut states=[0u8;app_catalog::COUNT];let mut n=0;
@@ -279,7 +291,7 @@ pub(crate) unsafe fn shell_launch_message(msg:&sex_pdx::PdxMessage)->bool{
             if network&&!NETWORK_RUNS.contains(&Some((caller,task))){refuse(store::NOT_ALLOWED,"network");return true}
             if LAUNCH_RUNS.iter().flatten().count()>=launch::MAX_RUNS{refuse(store::NO_FREE_ROW,"runs");return true}
             if PROGRAM_READING||restricted_routes::busy()||PROGRAM_REBIRTH.is_some()||RECORD_SPAWN_LEFT!=0{refuse(store::IMAGE_BUSY,"busy");return true}
-            if program_free_row().is_none(){refuse(store::NO_FREE_ROW,"no_free_row");return true}
+            if program_free_row().is_none(){program_rows_record();refuse(program_no_row(),"no_free_row");return true}
             // Files loads a program's ticket only for the program that prepared it.
             let(status,_)=pdx_call(store::SHELL_ROUTE_SLOT,store::OP,store::TICKET,ticket,caller as u64);
             if status!=0{refuse(store::IMAGE_BUSY,"files_busy");return true}
@@ -361,7 +373,7 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
             sex_pdx::serial_record!("[shell.program.denied] reason=busy reading={} rebirth={}",PROGRAM_READING as u8,PROGRAM_REBIRTH.is_some() as u8);reader_glue::refuse_other(store::IMAGE_BUSY);return true;
         }
         if program_free_row().is_none(){
-            program_rows_record();reader_glue::refuse_other(store::NO_FREE_ROW);return true;
+            program_rows_record();reader_glue::refuse_other(program_no_row());return true;
         }
         let(status,_)=pdx_call(store::SHELL_ROUTE_SLOT,store::OP,msg.arg0,msg.arg1,if by_program{msg.caller_pd as u64}else{0});
         PROGRAM_READING=status==0;
@@ -388,7 +400,7 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
         return true;
     }
     let len=match result{Ok(len)=>len,Err(error)=>{sex_pdx::serial_record!("[shell.program.denied] reason=store error={}",error);program_refused(error);return true}};
-    let Some((row,slot,state))=program_free_row()else{sex_pdx::serial_record!("[shell.program.denied] reason=no_free_row");program_refused(store::NO_FREE_ROW);return true};
+    let Some((row,slot,state))=program_free_row()else{program_rows_record();program_refused(program_no_row());return true};
     launcher_focus_discard();
     let loaded=a::load_program(slot,len);
     if let Err(status)=loaded{sex_pdx::serial_record!("[shell.program.denied] reason=rejected status={}",status);program_refused(store::NOT_A_PROGRAM);return true}
