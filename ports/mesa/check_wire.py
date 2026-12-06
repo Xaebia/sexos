@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Keeps the C side of NVK service contract v3 equal to the Rust definition.
 
-Compares every constant of crates/sex-pdx/src/nvk_ring.rs and nvk_v3.rs (or,
-until the GPU service owner has applied them, the draft copies in
-ports/mesa/contract/) with ports/mesa/winsys/sexos_nvk_ring.h and
-sexos_nvk_wire.h. Struct layout is pinned on both sides by their own size
+Compares every constant of crates/sex-pdx/src/nvk_ring.rs and nvk_v3.rs with
+ports/mesa/winsys/sexos_nvk_ring.h and sexos_nvk_wire.h. Struct layout is pinned on both sides by their own size
 and offset asserts.
 """
 import pathlib
@@ -17,8 +15,7 @@ repo = here.parent.parent
 
 
 def rust(name):
-    live = repo / 'crates/sex-pdx/src' / name
-    text = (live if live.exists() else here / 'contract' / name).read_text()
+    text = (repo / 'crates/sex-pdx/src' / name).read_text()
     out = {}
     for key, expr in re.findall(r'^pub const (\w+): \w+ = ([^;]+);', text, re.M):
         expr = expr.replace('_', '').replace('u64::MAX', str(2**64 - 1))

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* NVK service contract v3: the plain calls to the GPU service around the
- * request ring. Mirror of crates/sex-pdx/src/nvk_v3.rs (draft copy in
- * ports/mesa/contract/); ports/mesa/check_wire.py keeps the two equal.
+ * request ring. Mirror of crates/sex-pdx/src/nvk_v3.rs (contract: crates/sex-pdx/NVK_V3.md);
+ * ports/mesa/check_wire.py keeps the two equal.
  *
  * One opcode, arg0 = (VERSION << 32) | method, two argument words, one reply
  * word. Replies at or above SEXOS_NVK3_ERROR_FLOOR are errors.
