@@ -94,6 +94,9 @@ pub fn open_target(window: &mut Window) -> Result<Vec<u8>, files::Error> {
 /// The last part of a path, for titles and the Save As suggestion.
 pub fn file_name(path: &[u8]) -> &[u8] { path.rsplit(|b| *b == b'/').next().unwrap_or(path) }
 
+/// The person's light or dark theme, for drawing the unsaved-changes card to match it.
+pub fn theme() -> sex_theme::Tokens { crate::settings::theme() }
+
 static CLOSE_CONFIRMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Remembers the kind of the newest close request (`app_lifecycle::CLOSE_ASK` or `CLOSE_CONFIRMED`).
 pub(crate) fn note_close(kind: u64) {
