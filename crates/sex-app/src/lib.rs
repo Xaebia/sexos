@@ -69,6 +69,12 @@ pub enum Event {
     Drop { kind: u8, x: i16, y: i16 },
     /// A drag this window started is over: `target` is the row that took it, 0 if none.
     DragEnded { target: u32 },
+    /// The person can no longer see the window (minimised, another workspace, another
+    /// tab, under a full-screen window, or locked): a good moment to pause network,
+    /// playback and drawing ([`sex_pdx::app_visibility`]).
+    Hidden(sex_pdx::app_visibility::Why),
+    /// The window can be seen again after [`Event::Hidden`].
+    Shown,
 }
 
 /// Retries only while the service queue is full; anything else ends the program.
@@ -385,6 +391,11 @@ impl Window {
         }
         if m.type_id == 0x202 {
             if let Some(p) = sex_pdx::app_pointer::Pointer::decode(m.arg0, m.arg1, m.arg2) { return Some(Event::Pointer(p)); }
+        }
+        if m.type_id == 0x202 {
+            if let Some(hidden) = sex_pdx::app_visibility::decode(m.arg0, m.arg1, m.arg2) {
+                return Some(match hidden { Some(why) => Event::Hidden(why), None => Event::Shown });
+            }
         }
         if m.type_id == sex_pdx::dnd::OP_DROP { return dnd::receive(m); }
         // Tray items and notification answers wait for `tray::take` or `next_any`.
