@@ -728,7 +728,7 @@ pub(crate) unsafe fn restore_minimized_frame_inner(frame_id: u32, focus:bool) ->
     // editor); the stand-in stays hidden. (x17 v369: an empty Quil pane came back and
     // could not be closed.)
     if boot_windows::dormant(surface_id) {
-        let opened = focus && if surface_id == SURFACE_ID_LINEN { open_loom() } else { open_quil_in_active_scene() };
+        let opened = focus && open_quil_in_active_scene();
         sex_pdx::serial_record!("[shell.boot.dormant.restore] frame={} sid={} stand_in=hidden opened={}", frame_id, surface_id, opened as u8);
         return opened;
     }

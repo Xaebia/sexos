@@ -19,11 +19,11 @@ static mut TETHER_SINCE: u64 = 0;
 /// Give up on the Tether app after this long (the Spindle tether is the one that matters).
 const TETHER_GIVE_UP_TICKS: u64 = 60_000;
 
-/// On a quiet desktop the kernel never starts the old boot Linen and Quil
+/// On a quiet desktop the kernel never starts the old boot Quil (Linen is gone on the x17)
 /// (`[bootgraph.boot.dormant]`). Their Shell frames are empty stand-ins with no program
 /// behind them: nothing may bring one back on screen, and closing one only removes it.
 pub(crate) fn dormant(sid: u64) -> bool {
-    sex_pdx::display_boot::quiet_desktop() && (sid == SURFACE_ID_LINEN || sid == SURFACE_ID_QUIL)
+    sex_pdx::display_boot::quiet_desktop() && sid == SURFACE_ID_QUIL
 }
 
 pub(super) unsafe fn initialize() {
@@ -38,7 +38,7 @@ pub(super) unsafe fn initialize() {
     if sex_pdx::display_boot::quiet_desktop() { set_lifecycle_state(SURFACE_ID_QUIL, LifecycleState::Allocated); }
     // A Shell started again after a crash hides the stand-ins too: their programs are
     // as dormant as at boot.
-    for sid in [SURFACE_ID_LINEN, SURFACE_ID_QUIL] {
+    for sid in [SURFACE_ID_QUIL] {
         if !dormant(sid) { continue; }
         if let Some(frame) = frame_for_surface(sid) {
             set_frame_minimized(frame, true);
