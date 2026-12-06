@@ -494,6 +494,8 @@ impl Browser {
         };
         if self.surface == surface { return; }
         self.surface = surface;
+        // The card is laid out for the window's width: say where it went.
+        self.capture_card_record();
         self.view = self.page_view();
         let doc = match &mut self.doc { Doc::Plain(d) => d, Doc::Scripted(s) => s.page_mut() };
         doc.viewport = self.view;
@@ -1793,6 +1795,15 @@ impl Browser {
         if let Some(due) = pictures_next { self.timer = Some(self.timer.map_or(due, |t| t.min(due))); }
     }
 
+    /// Where the open camera/microphone card and its buttons are, for this width.
+    fn capture_card_record(&self) {
+        if let Some(card) = self.capture.prompt() {
+            let (r, b) = sex_web::permission_rects(&card, self.surface.w, self.show_bookmarks_bar);
+            let at = |i: usize| b.get(i).map_or((0, 0), |r| (r[0] + r[2] / 2, r[1] + r[3] / 2));
+            sex_pdx::serial_record!("[web.capture.card] x={} y={} w={} h={} allow={},{} block={},{}", r[0], r[1], r[2], r[3], at(0).0, at(0).1, at(1).0, at(1).1);
+        }
+    }
+
     /// Takes the page's `getUserMedia` calls and which devices its tracks still use.
     fn capture_requests(&mut self) {
         let framed = self.in_frame.is_some();
@@ -1805,11 +1816,7 @@ impl Browser {
         if let Some(on) = screen { self.capture.uses_screen(owner, on); }
         if asks.is_empty() && uses.is_none() && screen.is_none() { return; }
         let shown = self.capture.take(owner, asks, framed);
-        if let Some(card) = self.capture.prompt().filter(|_| shown) {
-            let (r, b) = sex_web::permission_rects(&card, self.surface.w, self.show_bookmarks_bar);
-            let at = |i: usize| b.get(i).map_or((0, 0), |r| (r[0] + r[2] / 2, r[1] + r[3] / 2));
-            sex_pdx::serial_record!("[web.capture.card] x={} y={} w={} h={} allow={},{} block={},{}", r[0], r[1], r[2], r[3], at(0).0, at(0).1, at(1).0, at(1).1);
-        }
+        if shown { self.capture_card_record(); }
         self.timer = Some(sex_pdx::get_ticks());
         if shown || uses.is_some() { self.full_redraw = true; self.frame_dirty = true; }
     }

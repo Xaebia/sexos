@@ -145,7 +145,11 @@ def main():
   # Shell starts again in place: Display starts with it, the running apps keep their
   # windows, and Spindle (which kept running) still takes commands.
   # Shell keeps the desktop across its own restart: change the layout first.
-  m=chord(g,['meta_l','spc'],'CycleLayout');layout=m[1];assert layout!='master',m[0]
+  # Workspaces start in dwindle; Super+Space goes dwindle -> monocle -> grid. Monocle
+  # shows only the focused window, so land on grid, where every window shows.
+  m=chord(g,['meta_l','spc'],'CycleLayout')
+  if m[1]=='monocle':m=chord(g,['meta_l','spc'],'CycleLayout')
+  layout=m[1];assert layout not in('dwindle','monocle'),m[0]
   time.sleep(2);shot(g,a.out/'before-shell.ppm')
   s=len(g['text']());spindle(g,'crash shell',r'\[crash.probe.service\] pd=3')
   g['wait'](r'\[service.restarted\] pd=3 ',s,60);g['wait'](r'\[service.restarted\] pd=1 ',s,60)
