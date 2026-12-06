@@ -225,3 +225,55 @@ Linux's quirks are kept on purpose:
 - the scan band is kept after the scan.
 
 No guesses in R9a.
+
+## R9b: sexnet hookup — stopped, kernel change needed
+
+Nothing under `servers/sexnet`, `crates/sex-hwdb`, `crates/sex-pdx` or
+`kernel` was changed. Three things stand between the driver and the Wi-Fi
+lease. All three are kernel-side (or `sex-pdx` constants the kernel acts
+on):
+
+1. **The register BAR is BAR2.** Linux maps `bar_id = 2`
+   (`rtw89_pci_setup_mapped_mem`). BAR0 of the RTL8852CE is an I/O BAR.
+   - `sex_pdx::lease_kind::Kind::Wifi.bar()` is 0 for every Wi-Fi chip.
+   - `PciDevice::probe_boot_bar_any` refuses I/O BARs, so a
+     `Match::id(0x10ec, 0xc852, .., Lease::Wifi, 22)` entry would only log
+     `[kernel.cap.class.skip] reason=invalid_bar`.
+   - The fix: a Realtek-aware BAR choice in `class_lease` / `class_bar`, or a
+     lease kind of its own.
+2. **The register view is too small.**
+   - `Kind::Wifi.view_max()` is 64 KiB and `registers_end()` is 0x2000.
+   - The BB window starts at 0x10000 (`phy::CR_BASE`) and runs to 0x1ffff.
+     The driver needs at least 128 KiB of the 1 MiB BAR2.
+3. **The DMA pool is too small.**
+   - `WIFI_DMA_BYTES` is 4 MiB.
+   - Linux's ring sizes need more: 256 BDs per TX ring, and 256 RXQ + 256
+     RPQ buffers of 11454 bytes. `pcie::Layout::standard` is 6,455,296
+     bytes. With `tx::WdLayout::standard` (512 WD pages per channel) the
+     end is at 7,241,728 bytes.
+   - The pool needs 8 MiB, or a separate Realtek pool size. A smaller
+     `Layout::plan` would depart from Linux's ring sizes.
+
+One build-side item, not kernel: `scripts/make_wifi_firmware_pack.py` packs
+only `iwlwifi-*` / `ibt-*`. `rtw89/rtw8852c_fw.bin` (and `_fw-1`, `_fw-2`
+for newer cuts) must be added to `wifi.pack`. `scripts/fetch_rtw_firmware.sh`
+already fetches them for the host tests.
+
+The service-facing driver object depends on the pool decision in item 3
+(its memory plan), so it was not written either. Still to do once the
+kernel side is decided:
+
+- the driver object: Boot → efuse → phycap → Start → AddInterface →
+  SetChannel → HwScan → Join → keys, TX/RX, track every 2 s with RX DCK
+  wrapped in `coex.wl_rfk`, LPS/IPS with the coex `LeaveLps` handshake;
+- an end-to-end sim test: scan → join → EAPOL out/in → keys → data;
+- the sexnet Wi-Fi driver seam: today `servers/sexnet/src/wifi.rs` is
+  Intel-only, and its public surface (`open`, `pending`, `advance`,
+  `link_*`, `request`) is the de-facto interface;
+- the hwdb entry, moving the hwdb status/advice from Planned.
+
+License note for that work: the shared supplicant (`sex-wifi`: `eapol`,
+`sae`, `wpa3_sae`) is GPL-3.0-only, and `sex-wifi-rtw` is GPL-2.0-or-later OR
+MIT. The supplicant should therefore meet the Realtek driver in sexnet
+(GPL-3.0), not as a dependency of `sex-wifi-rtw`. The crate exposes raw
+802.11 frames, EAPOL included.
