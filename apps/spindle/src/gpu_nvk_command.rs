@@ -34,8 +34,12 @@ fn name(word: u64) -> &'static str {
 
 /// One request and the GPU service's one-word reply, other inbox traffic skipped.
 fn call(op: u64, a0: u64, a1: u64) -> Result<u64, &'static str> {
+    call_on(s::OP, op, a0, a1)
+}
+
+fn call_on(opcode: u64, op: u64, a0: u64, a1: u64) -> Result<u64, &'static str> {
     let deadline = sex_pdx::get_ticks().saturating_add(TIMEOUT_MS);
-    let mut cur = sex_pdx::ipc_recv::pdx_call_recv(SWEEP_SLOT, s::OP, op, a0, a1).map_err(|_| "no_route")?;
+    let mut cur = sex_pdx::ipc_recv::pdx_call_recv(SWEEP_SLOT, opcode, op, a0, a1).map_err(|_| "no_route")?;
     loop {
         if let Some(m) = cur {
             if m.type_id == 1 && m.caller_pd == GPU_PD { return Ok(m.arg0); }
@@ -47,8 +51,11 @@ fn call(op: u64, a0: u64, a1: u64) -> Result<u64, &'static str> {
 }
 
 pub fn command(args: &[u8], sb: &mut Scrollback) {
+    if args == b"v3" {
+        return v3_ring(sb);
+    }
     if args != b"add-one" {
-        sb.push(b"Usage: gpu nvk add-one   (needs the NVIDIA boot with the NVK submit service)");
+        sb.push(b"Usage: gpu nvk add-one | v3   (needs the NVIDIA boot with the NVK submit service)");
         return;
     }
     let started = sex_pdx::get_ticks();
@@ -79,5 +86,101 @@ pub fn command(args: &[u8], sb: &mut Scrollback) {
             }
             Err(e) => { say!(sb, "gpu nvk: poll failed ({})", e); return; }
         }
+    }
+}
+
+/// `gpu nvk v3`: the agreed NVK v3 request ring, run after `gpu nvk add-one`.
+/// Two sealed batches the service must complete through its own GPU release
+/// (points 1 and 2), then one EXEC outside the allowed range that it must
+/// refuse by losing the context.
+fn v3_ring(sb: &mut Scrollback) {
+    use sex_pdx::nvidia_gpu::{ring_v3 as ring, v3};
+    let v3call = |call: v3::Call| {
+        let w = call.wire();
+        call_on(w.opcode, w.args[0], w.args[1], w.args[2])
+    };
+    let ok = |r: Result<u64, &'static str>| match r {
+        Ok(w) if !v3::is_error(w) => Ok(w),
+        Ok(w) => Err(match w { v3::BUSY => "busy", v3::STALE => "stale", v3::LOST => "lost",
+            v3::DENIED => "denied", v3::UNSUPPORTED => "unsupported", _ => "invalid" }),
+        Err(e) => Err(e),
+    };
+    let started = sex_pdx::get_ticks();
+    let steps = (|| -> Result<(u64, u64, u64), (&'static str, &'static str)> {
+        let epoch = ok(v3call(v3::Call::Open)).map_err(|e| ("open", e))?;
+        let token = ok(v3call(v3::Call::CtxCreate { epoch, engines: v3::ENGINE_COMPUTE }))
+            .map_err(|e| ("ctx_create", e))?;
+        let ring_va = ok(v3call(v3::Call::CtxPage { context: token, which: v3::PAGE_RING }))
+            .map_err(|e| ("ring_page", e))?;
+        let status_va = ok(v3call(v3::Call::CtxPage { context: token, which: v3::PAGE_STATUS }))
+            .map_err(|e| ("status_page", e))?;
+        Ok((token, ring_va, status_va))
+    })();
+    let (token, ring_va, status_va) = match steps {
+        Ok(t) => t,
+        Err((step, why)) => {
+            sex_pdx::serial_record!("[spindle.gpu.nvk.v3] stopped step={} reason={}", step, why);
+            say!(sb, "gpu nvk v3: {} refused ({})", step, why);
+            return;
+        }
+    };
+    let ring = ring_va as *mut ring::Ring;
+    let status = status_va as *const ring::Status;
+    // SAFETY: the service lent these pages to this run: ring read/write, status read-only.
+    let (magic, release_va) = unsafe {
+        (core::ptr::addr_of!((*status).magic).read_volatile(), core::ptr::addr_of!((*status).release_va).read_volatile())
+    };
+    sex_pdx::serial_record!("[spindle.gpu.nvk.v3] context token={:#x} ring={:#x} status={:#x} magic={:#x} release_va={:#x}",
+        token, ring_va, status_va, magic, release_va);
+    if magic != ring::MAGIC {
+        say!(sb, "gpu nvk v3: status page magic {:#x} is wrong", magic);
+        return;
+    }
+    let mut tail = 0u32;
+    let mut push = |records: &[ring::Record]| {
+        for r in records {
+            // SAFETY: as above; one writer (this run).
+            unsafe { core::ptr::addr_of_mut!((*ring).records[tail as usize % ring::RECORDS]).write_volatile(*r) };
+            tail = tail.wrapping_add(1);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        unsafe { core::ptr::addr_of_mut!((*ring).tail).write_volatile(tail) };
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let awake = unsafe { core::ptr::addr_of!((*status).awake).read_volatile() };
+        if awake == 0 { ok(v3call(v3::Call::Kick { context: token })) } else { Ok(0) }
+    };
+    let seal = |point: u64| ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
+    for point in 1..=2u64 {
+        let t0 = sex_pdx::get_ticks();
+        if let Err(e) = push(&[seal(point)]) {
+            sex_pdx::serial_record!("[spindle.gpu.nvk.v3] stopped step=kick point={} reason={}", point, e);
+            say!(sb, "gpu nvk v3: kick for point {} refused ({})", point, e);
+            return;
+        }
+        let mut answer = Err("timeout");
+        for _ in 0..10 {
+            answer = ok(v3call(v3::Call::WaitPoint { context: token, point }));
+            if answer != Ok(v3::WAIT_AGAIN) { break; }
+        }
+        let completed = unsafe { core::ptr::addr_of!((*status).completed).read_volatile() };
+        let head = unsafe { core::ptr::addr_of!((*status).head).read_volatile() };
+        sex_pdx::serial_record!("[spindle.gpu.nvk.v3] point={} wait={:?} completed={} head={} ms={}",
+            point, answer, completed, head, sex_pdx::get_ticks().saturating_sub(t0));
+        if answer != Ok(v3::WAIT_DONE) || completed < point {
+            say!(sb, "gpu nvk v3: point {} not completed ({:?}, completed {})", point, answer, completed);
+            return;
+        }
+    }
+    // The service must refuse an EXEC outside its allowed range.
+    let bad = ring::Record { op: ring::OP_EXEC, flags: 0, w: [0x1000, 64, 0, 0, 0, 0, 0] };
+    let refused = push(&[bad, seal(3)]);
+    let lost = unsafe { core::ptr::addr_of!((*status).lost).read_volatile() };
+    let ms = sex_pdx::get_ticks().saturating_sub(started);
+    sex_pdx::serial_record!("[spindle.gpu.nvk.v3] refusal kick={:?} lost={} total_ms={}", refused, lost, ms);
+    if lost == ring::LOST_RECORD {
+        sex_pdx::serial_record!("[spindle.gpu.nvk.v3] complete points=2 refusal=ok ms={}", ms);
+        say!(sb, "RTX 3070 v3 ring: 2 batches completed by GPU release, bad record refused, {} ms.", ms);
+    } else {
+        say!(sb, "gpu nvk v3: bad record was not refused (lost={})", lost);
     }
 }
