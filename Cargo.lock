@@ -8580,6 +8580,7 @@ dependencies = [
  "acpi",
  "linked_list_allocator",
  "sex-amd-pm",
+ "sex-gpu-amd",
  "sex-hotplug",
  "sex-hwdb",
  "sex-i2c-dw",

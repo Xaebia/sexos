@@ -99,6 +99,7 @@ pub fn report() -> bool {
             }
             Err(e) => sex_pdx::serial_record!("[display.amd.edid] aux=0 error={:?}", e),
         }
+        backlight_receipt(&mut bar, &asic);
     }
     wiring(&mut bar);
     sex_pdx::serial_record!("[display.amd] device={:04x} otgs_lit={} registers={} writes={}",
@@ -277,6 +278,8 @@ pub struct Amd {
     rate: Option<Rate>,
     /// The clone head, when MODESET lit one.
     external: Option<External>,
+    /// The eDP panel's PWM backlight (slice A6), when its path is PWM.
+    backlight: Option<Backlight>,
 }
 
 #[derive(Clone, Copy)]
@@ -331,7 +334,7 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
     let cursor = Cursor::new(&mut bar, &asic, &chain, 64, place.display_at(2));
     sex_pdx::serial_record!("[display.amd.takeover] takeover=1 otg={} pipes={} width={} height={} stride={} buffers={:#x},{:#x} firmware_surface={:#x} cursor_plane={} source=boot_copy modeset=0",
         chain.otg, chain.pipes.iter().flatten().count(), width, height, place.stride, buffers[0], buffers[1], chain.firmware, cursor.is_some() as u8);
-    let mut amd = Amd { bar, asic, chain, cursor, cursor_scale: 0, va: so.virtual_address, place, height: h, width: w, behind: (0, 0), rate: None, external: None };
+    let mut amd = Amd { bar, asic, chain, cursor, cursor_scale: 0, va: so.virtual_address, place, height: h, width: w, behind: (0, 0), rate: None, external: None, backlight: None };
     let o = readout::read_otg(&mut amd.bar, &asic, amd.chain.otg);
     let (htotal, vtotal) = (o.h.total_minus_1 + 1, o.v.total_minus_1 + 1);
     let saved = refresh::save(&mut amd.bar, &asic, amd.chain.otg);
@@ -353,6 +356,7 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
     // The panel's fastest rate: firmware's own timing on every panel seen so far.
     if amd.rate.is_some() { let _ = amd.set_refresh(0); }
     if MODESET { amd.panel_mode(); }
+    amd.backlight = backlight_take(&mut amd.bar, &amd.asic);
     Ok(amd)
 }
 
@@ -620,4 +624,77 @@ impl Amd {
         self.chain.release(&mut self.bar, &self.asic);
         sex_pdx::serial_record!("[display.amd.fallback] reason={} flips={} firmware_surface={:#x}", reason, self.chain.flips, self.chain.firmware);
     }
+}
+
+// ---- eDP backlight (slice A6) ------------------------------------------------
+
+use sex_gpu_amd::backlight::{self as bl, Backlight, Caps};
+
+/// The panel's power sequencer: DC's panel_cntl for the first eDP.
+const PWRSEQ: u32 = 0;
+
+/// DCN 3.5.x: the PWRSEQ0 offsets `sex_gpu_amd::backlight` uses.
+fn has_pwrseq(asic: &Asic) -> bool { asic.apu && asic.dcn.0 == 3 && asic.dcn.1 == 5 }
+
+/// The panel's backlight path: `DP_SOURCE_SINK_CAP` over AUX 0 (None if unread).
+fn sink_ext_caps(bar: &mut Bar) -> Option<u8> {
+    let mut b = [0u8; 1];
+    aux::dpcd_read(bar, 0, bl::DPCD_SOURCE_SINK_CAP, &mut b).ok().map(|_| b[0])
+}
+
+/// Receipt only (reads): the PWM firmware left on PWRSEQ0 and the sink's
+/// backlight kind, so the A14's first boot shows which path amdgpu would take.
+fn backlight_receipt(bar: &mut Bar, asic: &Asic) {
+    if !has_pwrseq(asic) { return; }
+    let s = bl::read_state(bar, PWRSEQ);
+    let ext = sink_ext_caps(bar);
+    sex_pdx::serial_record!("[display.amd.backlight] pwrseq={} blon={} powered={} pwm_cntl={:#010x} period_cntl={:#010x} ref_div1={:#010x} level16={} sink_ext_caps={} path={}",
+        PWRSEQ, s.blon as u8, s.powered as u8, s.cntl, s.period_cntl, s.ref_div, s.level, ext.map_or(-1, |e| e as i32),
+        match ext { Some(e) if bl::aux_support(e) => "aux", Some(_) => "pwm", None => "unknown" });
+}
+
+/// At takeover (amdgpu's `init_hw` time): the panel's PWM backlight when the
+/// eDP sink is not an AUX (OLED) one. Caps are amdgpu_dm's defaults: ATIF is
+/// read by sexacpi, which has no channel to Display yet (ledger).
+fn backlight_take(bar: &mut Bar, asic: &Asic) -> Option<Backlight> {
+    if !has_pwrseq(asic) || wired_path(|p| p.is_panel()).is_none() { return None; }
+    let ext = sink_ext_caps(bar);
+    if ext.map_or(true, bl::aux_support) {
+        sex_pdx::serial_record!("[display.amd.backlight.init] pwrseq={} refused={}", PWRSEQ, if ext.is_some() { "aux_backlight_not_done" } else { "sink_caps_unread" });
+        return None;
+    }
+    let caps = Caps::resolve(None);
+    let b = Backlight::init(bar, PWRSEQ, caps);
+    let (min, max) = caps.range();
+    sex_pdx::serial_record!("[display.amd.backlight.init] pwrseq={} user={} percent={} caps={} range={}..{} lut={},{},{}",
+        PWRSEQ, b.user, b.percent(), if caps.from_firmware { "atif" } else { "default" }, min, max, b.lut.pwm[0], b.lut.pwm[50], b.lut.pwm[100]);
+    Some(b)
+}
+
+/// A brightness key from Shell (`OP_DISPLAY_BACKLIGHT`): the new percent, or
+/// None when Display holds no AMD panel backlight.
+pub fn backlight_step(up: bool) -> Option<u32> {
+    let amd = unsafe { (*core::ptr::addr_of_mut!(crate::AMD)).as_mut() }?;
+    let b = amd.backlight.as_mut()?;
+    match b.step(&mut amd.bar, up, bl::PENDING_TRIES) {
+        Ok((from, to, a)) => {
+            sex_pdx::serial_record!("[display.amd.backlight.step] up={} from={} to={} user={} millipercent={} pwm={} duty={} ok=1",
+                up as u8, from, to, a.user, a.millipercent, a.pwm, a.duty);
+            Some(to)
+        }
+        Err(e) => {
+            sex_pdx::serial_record!("[display.amd.backlight.step] up={} ok=0 error={:?}", up as u8, e);
+            None
+        }
+    }
+}
+
+/// Suspend to idle begins (true) or ends: keep the PWM registers, and on wake
+/// restore them if they came back reset, then the level. False without an AMD panel backlight.
+pub fn device_sleep(asleep: bool) -> bool {
+    let Some(amd) = (unsafe { (*core::ptr::addr_of_mut!(crate::AMD)).as_mut() }) else { return false };
+    let Some(b) = amd.backlight.as_mut() else { return false };
+    let ok = if asleep { b.sleep(&mut amd.bar); true } else { b.wake(&mut amd.bar, bl::PENDING_TRIES).is_ok() };
+    sex_pdx::serial_record!("[display.amd.backlight.sleep] asleep={} user={} ok={}", asleep as u8, b.user, ok as u8);
+    true
 }
