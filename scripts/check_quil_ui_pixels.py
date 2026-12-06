@@ -28,6 +28,15 @@ def view(text,target=9):
  if published:
   x,y,w,h=map(int,published[-1]);v['x']=x;v['y']=y
   if(v['w'],v['h'])!=(w,h):raise ValueError('view not current published viewport')
+  # The frame can move the content later without a new publication (its own
+  # geometry record follows): the later of the two is where the pixels are.
+  if target==9:
+   last_pub=list(re.finditer(rf'\[shell.document.viewport\] target=9 ',text))[-1].start()
+   moved=[m for m in re.finditer(r'\[shell.app.viewport\] target=9 sid=156 x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)',text)if m.start()>last_pub]
+   if moved:
+    x,y,w,h=map(int,moved[-1].groups())
+    if(v['w'],v['h'])!=(w,h):raise ValueError('view not current content geometry')
+    v['x']=x;v['y']=y
  elif target==9:
   g=re.findall(r'\[shell.app.viewport\] target=9 sid=156 x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)',text)
   if not g:raise ValueError('missing current owned-content geometry')
