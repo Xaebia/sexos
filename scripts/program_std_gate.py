@@ -92,7 +92,7 @@ SURFACE={int(a):int(b)for a,b in re.findall(r'app: App::Program, ordinal: \d+, t
 PROGRAMS=[
  ('stdhello','alpha beta',r'\[std\.out\] arguments: \["alpha", "beta"\]\n',r'\[stdhello\.(ok|fail)\] passed=(\d+)/(\d+)\n',30),
  ('chello','one two',r'\[std\.out\] arguments: \[one\] \[two\]\n',r'\[chello\.(ok|fail)\] passed=(\d+)/(\d+)\n',36),
- ('cxxhello','one two',r'\[std\.out\] arguments: \[one\] \[two\]\n',r'\[cxxhello\.(ok|fail)\] passed=(\d+)/(\d+)\n',44),
+ ('cxxhello','one two',r'\[std\.out\] arguments: \[one\] \[two\]\n',r'\[cxxhello\.(ok|fail)\] passed=(\d+)/(\d+)\n',46),
 ]
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--source-disk',required=True,type=Path);p.add_argument('--binding',type=Path);p.add_argument('--out',required=True,type=Path);p.add_argument('--resolution',default='1280x800');a=p.parse_args()

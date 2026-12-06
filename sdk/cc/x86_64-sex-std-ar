@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+# Archiver for build scripts of Rust programs built for x86_64-sex-std.json (cc-rs
+# reads AR_x86_64_sex_std): the sysroot's llvm-ar, else the llvm-ar matching the
+# clang scripts/sexos_clang.sh picks, else any llvm-ar or ar.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd "$here/../.." && pwd)
+sysroot=${SEXOS_SYSROOT:-$root/target/sexos-sysroot}
+if [ -x "$sysroot/bin/x86_64-sexos-ar" ]; then exec "$sysroot/bin/x86_64-sexos-ar" "$@"; fi
+version=$(. "$root/scripts/sexos_clang.sh" >/dev/null 2>&1 && echo "${SEXOS_CLANG_VERSION:-}" || true)
+for tool in ${version:+llvm-ar-$version} llvm-ar ar; do
+  if command -v "$tool" >/dev/null 2>&1; then exec "$tool" "$@"; fi
+done
+echo "x86_64-sex-std-ar: no llvm-ar or ar found" >&2
+exit 1

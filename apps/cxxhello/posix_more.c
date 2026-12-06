@@ -9,6 +9,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <pwd.h>
+#include <regex.h>
 #include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -137,4 +138,32 @@ void sysroot_more_checks(check_fn check) {
   check("writev, asprintf, wctype", writev(1, parts, 2) == 0 && asprintf(&text, "%d-%s", 7, "x") == 3 && strcmp(text, "7-x") == 0 &&
                                          towupper(0xe4) == 0xc4 && iswblank(' '));
   free(text);
+
+  // Mesa's driconf matches application names with regcomp; its shader logs print to
+  // open_memstream.
+  regex_t re;
+  regmatch_t rm[3];
+  int rx = regcomp(&re, "^(nv|ra)([a-z]+)_[0-9]{2,}$", REG_EXTENDED) == 0 && re.re_nsub == 2 &&
+           regexec(&re, "nvk_25", 3, rm, 0) == 0 && rm[0].rm_eo == 6 && rm[2].rm_so == 2 && rm[2].rm_eo == 3 &&
+           regexec(&re, "nvk_2", 0, 0, 0) == REG_NOMATCH;
+  regfree(&re);
+  rx = rx && regcomp(&re, "a\\(b*\\)c\\1", REG_ICASE) == 0 && regexec(&re, "xAbbCbb", 0, 0, 0) == 0;
+  regfree(&re);
+  check("regcomp and regexec", rx);
+
+  char *mem = 0;
+  size_t mem_size = 0;
+  FILE *ms = open_memstream(&mem, &mem_size);
+  fprintf(ms, "shader %d", 42);
+  fflush(ms);
+  int ms_ok = mem_size == 9 && strcmp(mem, "shader 42") == 0;
+  fputs(" ok", ms);
+  fclose(ms);
+  ms_ok = ms_ok && mem_size == 12 && strcmp(mem, "shader 42 ok") == 0;
+  free(mem);
+  char fixed[8] = "abc";
+  FILE *fm = fmemopen(fixed, sizeof fixed, "r");
+  ms_ok = ms_ok && fm && fgetc(fm) == 'a' && fgetc(fm) == 'b';
+  if (fm) fclose(fm);
+  check("open_memstream and fmemopen", ms_ok);
 }
