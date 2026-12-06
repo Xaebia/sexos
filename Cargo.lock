@@ -7967,6 +7967,10 @@ name = "sex-hda-realtek"
 version = "0.1.0"
 
 [[package]]
+name = "sex-hid-sensor"
+version = "0.1.0"
+
+[[package]]
 name = "sex-hid-touch"
 version = "0.1.0"
 
