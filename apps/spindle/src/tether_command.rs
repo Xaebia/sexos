@@ -214,9 +214,9 @@ const PUSHFILE_IDLE: PushfileRx = PushfileRx {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PullPhase { Idle, Stat, Reading }
 
-/// One Files read per hex line: 6 KiB (12 KiB of hex) still leaves room in `out` for
-/// the frame and other output, and makes six times fewer round trips than 1 KiB.
-const PULL_CHUNK_BYTES: usize = 6 * 1024;
+/// One Files read per hex line. Kept at 1 KiB: 6 KiB lines (12 KiB of hex) dropped the
+/// x17's tether mid-pull (image 380), so bigger chunks wait for a fix in the send path.
+const PULL_CHUNK_BYTES: usize = 1024;
 const PULL_OUT_HEADROOM: usize = PULL_CHUNK_BYTES * 2 + 64;
 
 struct PullfileTx {
