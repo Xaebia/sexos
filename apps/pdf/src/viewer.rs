@@ -635,7 +635,7 @@ impl Viewer {
         if let Some((d, _)) = &mut self.asking { d.draw(&mut canvas, &mut pen, &mut self.bold, palette.dialog(), w, fh); }
         self.dialog = self.unsaved.map(|_| {
             let labels: Vec<&str> = doc::UNSAVED_BUTTONS.iter().map(|b| b.0).collect();
-            sex_office::dialog::draw(&mut canvas, doc::UNSAVED_TITLE, &doc::unsaved_message(&self.name), &labels, labels.len() - 1)
+            sex_office::dialog::draw_with(&mut canvas, sex_office::dialog::Look::from_tokens(&doc::theme()), doc::UNSAVED_TITLE, &doc::unsaved_message(&self.name), &labels, labels.len() - 1)
         });
         window.show_pixels(width, full_h);
         let short: String = self.name.chars().take(9).collect();

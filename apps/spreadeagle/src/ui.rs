@@ -786,7 +786,7 @@ impl Ui {
         if let Some((f, _)) = &mut self.form { f.draw(&mut canvas, &mut self.pen, &mut self.bold, palette.form(), w, full_h as i32); }
         self.dialog = self.unsaved.map(|_| {
             let labels: Vec<&str> = doc::UNSAVED_BUTTONS.iter().map(|b| b.0).collect();
-            sex_office::dialog::draw(&mut canvas, doc::UNSAVED_TITLE, &doc::unsaved_message(&self.name), &labels, labels.len() - 1)
+            sex_office::dialog::draw_with(&mut canvas, sex_office::dialog::Look::from_tokens(&doc::theme()), doc::UNSAVED_TITLE, &doc::unsaved_message(&self.name), &labels, labels.len() - 1)
         });
         window.show_pixels(width, full_h);
         let short: String = self.name.chars().take(15).collect();
