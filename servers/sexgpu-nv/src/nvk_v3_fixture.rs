@@ -29,14 +29,23 @@ const ENGINES: u64 = v3::ENGINE_COMPUTE;
 /// WaitPoint holds its reply at most this long before WAIT_AGAIN.
 const WAIT_BOUND_MS: u64 = 200;
 
-#[repr(C, align(4096))]
-struct Page([u8; ring::PAGE]);
+use core::sync::atomic::{AtomicU64, Ordering};
 
-static mut RING: Page = Page([0; ring::PAGE]);
-static mut STATUS: Page = Page([0; ring::PAGE]);
+/// Base of the two pages grown from this service's arena (only arena pages can
+/// be lent to a program): ring, then status. A restarted run adopts them.
+static PAGES: AtomicU64 = AtomicU64::new(0);
 
-fn ring_page() -> *mut ring::Ring { addr_of_mut!(RING).cast() }
-fn status_page() -> *mut ring::Status { addr_of_mut!(STATUS).cast() }
+fn arena_pages() -> Result<u64, u64> {
+    let base = PAGES.load(Ordering::Relaxed);
+    if base != 0 { return Ok(base); }
+    let held = sex_pdx::program_memory::grow(0)?;
+    let memory = if held.pages >= 2 { held } else { sex_pdx::program_memory::grow(2 - held.pages)? };
+    PAGES.store(memory.base, Ordering::Relaxed);
+    Ok(memory.base)
+}
+
+fn ring_page() -> *mut ring::Ring { PAGES.load(Ordering::Relaxed) as *mut ring::Ring }
+fn status_page() -> *mut ring::Status { (PAGES.load(Ordering::Relaxed) + ring::PAGE as u64) as *mut ring::Status }
 
 struct Context {
     token: u64,
@@ -184,12 +193,16 @@ impl<'a> Service<'a> {
 
     fn create_context(&mut self, caller: u32) -> u64 {
         let token = (self.epoch << 32) | (1 << 20);
+        if let Err(status) = arena_pages() {
+            log!("{} phase=context_refused step=grow caller={} status={:#x}", LABEL, caller, status);
+            return v3::DENIED;
+        }
         let Some(slot) = self.queues.create(token, ENGINES) else { return v3::BUSY };
         let s = status_page();
-        // SAFETY: neither page is lent yet.
+        // SAFETY: two arena pages of this service; neither is lent yet.
         unsafe {
-            addr_of_mut!(RING).write_bytes(0, 1);
-            addr_of_mut!(STATUS).write_bytes(0, 1);
+            (ring_page() as *mut u8).write_bytes(0, ring::PAGE);
+            (s as *mut u8).write_bytes(0, ring::PAGE);
             addr_of_mut!((*s).magic).write_volatile(ring::MAGIC);
             addr_of_mut!((*s).version).write_volatile(ring::VERSION);
             addr_of_mut!((*s).epoch).write_volatile(self.epoch);
@@ -197,9 +210,9 @@ impl<'a> Service<'a> {
             addr_of_mut!((*s).release_va).write_volatile(self.channel.release_va());
         }
         use sex_pdx::app_lifecycle as life;
-        let lent = life::watch(caller).and_then(|task| {
-            let ring_va = life::lend(caller, ring_page() as u64, true)?;
-            let status_va = life::lend(caller, status_page() as u64, false)?;
+        let lent = life::watch(caller).map_err(|e| ("watch", e)).and_then(|task| {
+            let ring_va = life::lend(caller, ring_page() as u64, true).map_err(|e| ("lend_ring", e))?;
+            let status_va = life::lend(caller, status_page() as u64, false).map_err(|e| ("lend_status", e))?;
             Ok((task, ring_va, status_va))
         });
         match lent {
@@ -209,8 +222,8 @@ impl<'a> Service<'a> {
                 self.context = Some(Context { token, slot, ring_va, status_va });
                 token
             }
-            Err(status) => {
-                log!("{} phase=context_refused caller={} status={:#x}", LABEL, caller, status);
+            Err((step, status)) => {
+                log!("{} phase=context_refused step={} caller={} status={:#x}", LABEL, step, caller, status);
                 self.queues.destroy(slot);
                 v3::DENIED
             }
