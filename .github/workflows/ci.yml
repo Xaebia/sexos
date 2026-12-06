@@ -517,13 +517,13 @@ jobs:
     - name: Compose the Ultralight image
       run: python3 scripts/compose_edition.py ultralight --out "$RUNNER_TEMP/editions/ultralight" --iso
     - name: Ultralight boots to the desktop with 2 GiB of RAM
-      run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --sizes 2G --panels '' --out "$RUNNER_TEMP/editions/ram"
+      run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --sizes 2G --panels '' --memory --out "$RUNNER_TEMP/editions/ram"
     - name: The launcher shows only the programs a machine has
       run: python3 scripts/edition_launcher_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --programs "$RUNNER_TEMP/editions/ultralight/iso_root/programs" --out "$RUNNER_TEMP/editions/launcher"
     - name: Compose the Server image
       run: python3 scripts/compose_edition.py server --out "$RUNNER_TEMP/editions/server" --iso
     - name: Server boots to its console with 1 GiB of RAM
-      run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/server/sexos-server.iso" --sizes 1G --panels '' --out "$RUNNER_TEMP/editions/ram-server"
+      run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/server/sexos-server.iso" --sizes 1G --panels '' --memory --out "$RUNNER_TEMP/editions/ram-server"
     - uses: actions/upload-artifact@v4
       if: ${{ !cancelled() }}
       with:

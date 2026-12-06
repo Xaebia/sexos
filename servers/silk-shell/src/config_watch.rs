@@ -167,6 +167,12 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
                 let shift = chunk * sex_pdx::spotlight::PRESENT_CHUNK;
                 w.absent = w.absent & !(0xFFFF_FFFFu64 << shift) | (r.value as u32 as u64) << shift;
             }
+            // Once per start, with the desktop up and nothing opened yet: the memory still
+            // free, for the editions' memory report (scripts/ram_sizes_gate.py).
+            static mut MEMORY_SHOWN: bool = false;
+            if w.present_owed == 0 && !unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(MEMORY_SHOWN), true) } {
+                sex_pdx::serial_record!("[shell.desktop.memory] free_pages={}", sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages));
+            }
             if w.present_owed == 0 && sex_pdx::spotlight::set_absent(w.absent) {
                 sex_pdx::serial_record!("[shell.launcher.present] absent={:#x} hidden={}", sex_pdx::spotlight::absent(), sex_pdx::spotlight::absent().count_ones());
                 unsafe { crate::spotlight_glue::catalog_changed(); }

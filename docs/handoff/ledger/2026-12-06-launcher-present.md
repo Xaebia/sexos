@@ -34,6 +34,9 @@
 - `scripts/edition_launcher_gate.py` (CI `editions` job): boots the Lite ISO with a store
   holding three programs and requires `[shell.launcher.present]` to name exactly the
   other 35 launcher programs.
+- `[shell.desktop.memory] free_pages=N` (Shell, once per start) feeds the editions memory report:
+  `scripts/ram_sizes_gate.py --memory` prints memory in use for the Lite and Server boots
+  (report only until a first CI number exists; then enforce the 128 MiB Server target).
 - x17: full image must show every tile as before (`[files.launcher.present] ... absent=0x0`).
 
 **Not proven here**: no QEMU boot in the cloud container; CI and the x17 are the proof.
