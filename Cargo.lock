@@ -8710,6 +8710,7 @@ dependencies = [
  "sex-rt",
  "sex-tls",
  "sex-wifi",
+ "sex-wifi-rtw",
  "spin",
 ]
 

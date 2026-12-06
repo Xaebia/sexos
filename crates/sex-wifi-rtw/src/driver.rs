@@ -43,7 +43,7 @@ use crate::channel::{self, ChannelState, SetChannel};
 use crate::coex::{self, Coex, LinkInfo, Notice, RoleState};
 use crate::dm;
 use crate::efuse::{self, Efuse};
-use crate::fw::{Image, SecureBoot};
+use crate::fw::{Container, Image, SecureBoot};
 use crate::init_regs::DEFAULT_AX_RX_FLTR;
 use crate::join::{self, Bss, FwFeatures, Join, StaInfo};
 use crate::link::Rx;
@@ -304,6 +304,7 @@ pub struct Driver<'a> {
     img: &'a Image<'a>,
     tables: Tables<'a>,
     rfe: txpwr::Rfe<'a>,
+    container: Option<&'a Container<'a>>,
     cfg: Config,
     pub pool: Pool,
     stage: Stage,
@@ -366,7 +367,7 @@ impl<'a> Driver<'a> {
         let pool = Pool::plan(cfg.region_bytes).ok_or(Error::Pool)?;
         let (a, b, c, d) = ver(img);
         Ok(Self {
-            img, tables, rfe, cfg, pool, stage: Stage::Boot, first, boot: None, efuse_rd: efuse::Reader::new(),
+            img, tables, rfe, container: None, cfg, pool, stage: Stage::Boot, first, boot: None, efuse_rd: efuse::Reader::new(),
             maps: efuse::Maps::default(), efuse: None, phycap: Phycap::new(cfg.one_ant), hal: None, start: None,
             store: Store::new(), vif: Vif::station(mac), chan_state: None, op_chan: None,
             chip: ChipState::initial(DEFAULT_AX_RX_FLTR), coex: None, btc_for: Who::None,
@@ -376,6 +377,16 @@ impl<'a> Driver<'a> {
             queue: [None; QUEUE], child: Child::None, restart: false, radio_cmd: None, settle: false, basic_rates: 0, announce_ready: false,
             buf: [0; pcie::RX_BUF_BYTES as usize], report: Report::default(),
         })
+    }
+
+    /// The tables and TX power elements of the firmware file (`Tables::with_firmware`
+    /// now; `txpwr::Rfe::with_firmware` once the efuse names the RFE type),
+    /// as `rtw89_fw_recognize_elements` takes them. Chip AID 0: the 8852C
+    /// sets none.
+    pub fn with_container(mut self, c: &'a Container<'a>) -> Self {
+        self.tables = Tables::with_firmware(c, 0);
+        self.container = Some(c);
+        self
     }
 
     pub fn stage(&self) -> Stage { self.stage }
@@ -805,6 +816,11 @@ impl<'a> Driver<'a> {
                 Progress::More { wait_us } => Ok(Some(wait_us)),
                 Progress::Done => {
                     self.efuse = self.efuse_rd.efuse().copied();
+                    if let Some(e) = self.efuse {
+                        if let Some(c) = self.container { self.rfe = txpwr::Rfe::with_firmware(c, e.info.rfe_type, 0); }
+                        // No address given: the card's own (efuse MAC_ADDR).
+                        if self.vif.mac_addr == [0; 6] { self.vif = Vif::station(e.info.mac_addr); }
+                    }
                     self.stage = Stage::Phycap;
                     Ok(None)
                 }

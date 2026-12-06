@@ -368,6 +368,8 @@ impl<'a> Station<'a> {
 
     /// The state machine, after the driver ran.
     fn after(&mut self, drv: &mut Driver<'a>, m: &mut impl Mmio, dma: &mut impl Dma, now: u64) {
+        // Made before the efuse was read: the card's address once it is.
+        if self.me == [0; 6] && self.phase != Phase::Starting { self.me = drv.vif.mac_addr; }
         let inbox = self.inbox;
         self.inbox.n = 0;
         for i in 0..inbox.n {
