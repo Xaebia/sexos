@@ -144,6 +144,14 @@ mod fs_service {
     pub fn read_media_program(_: &[u8], _: &mut [u8], _: bool) -> Program {
         Program::Absent
     }
+    // The pinned Stream Tube build gets network from Files; no test image is that build.
+    pub fn stream_tube_network(_: &[u8]) -> bool {
+        false
+    }
+    // No per-app network right is set for the programs these tests load.
+    pub fn loaded_network_right() -> Option<bool> {
+        None
+    }
     include!(env!("RECORDING_IMAGE_LOADER_SOURCE"));
     pub fn seed() {
         unsafe {
