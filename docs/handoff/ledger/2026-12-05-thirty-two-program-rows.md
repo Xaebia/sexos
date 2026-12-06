@@ -29,3 +29,11 @@ with the kernel's program manager work).
   (about 66 GiB with 33 rows). At 4x RAM, a 32 GiB machine gave every arena 128 GiB
   and 33 rows ran the shared range out (`BOOT_ARENA_NO_VA`, ram-sizes gate at 32G).
   Smaller machines keep 4x RAM. +6 kernel lines.
+
+## Server edition budget
+
+The Server edition measured 60.4 MiB against its 60 MiB budget on this PR (59.4 MiB on
+master): the 16 extra catalog rows grow every service that links `sex_pdx::app_catalog`
+(about 1.4 KiB each from the table alone, more in Shell, Display, Bell and Files). The
+budget in `spec/editions.toml` goes to 61 MiB. The program pool slice (agreed with the
+kernel thread) replaces the catalog's Program rows, which takes this back.
