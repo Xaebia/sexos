@@ -11,3 +11,8 @@ Now IRQ1 (`keyboard::read_scancode(queue)`) and the poller read the port and pus
 through the ring. `[kernel.ps2.polled]` gains `queued=`. The MV3 extension gate prints
 `[gate.extensions.lost_key]` input counters when it has to retype. x17-facing (built-in
 keyboard is PS/2): goes on an x17 train before it merges.
+
+Also `servers/silk-shell/src/lock.rs`: the event that wakes a dim or blank screen was
+eaten, keys included, so Tether's `keys ctrl+n` after the dim typed `n` (x17 377) and
+`alt+space` lost Alt. Waking now eats only pointer events and a non-modifier key at a
+blank screen.
