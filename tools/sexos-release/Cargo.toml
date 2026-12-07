@@ -9,6 +9,7 @@ description = "Makes and signs SexOS release indexes for `update`"
 [workspace]
 
 [dependencies]
-sex-disk = { path = "../../crates/sex-disk" }
+sex-disk = { path = "../../crates/sex-disk", features = ["hybrid-ota"] }
+sex-crypt = { path = "../../crates/sex-crypt", features = ["hybrid"] }
 ed25519-compact = { version = "2.6", default-features = false, features = ["random"] }
 sha2 = "0.10"
