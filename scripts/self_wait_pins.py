@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('observer', 'kernel/src/service_restart.rs', 'cc11fdab4d2b04d1278d34b8590a83217fedd2229b31805c8728d84e5eb5c880'),  # Pure state/table extraction into sex-kernel-rules; wait/wake protocol unchanged, 2026-12-06
+
     ('acpi', '13b46d9af778b297818672a6dcc818fd3a58972494a8e3010e9719b8b388eba2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # AMD s2idle (#1163) merged with dGPU lease handover; wait loop unchanged, 2026-12-06
 
     ('acpi', '141d89ec80747f965a056fcb768de6bf6a88ba48f76f9cfc4dfb8839d9e1c87f', 'd2aa4655ffa8ed42085f5b42b927b7dd2e7b4d1d711bc88fb63659efa57f06e4'),  # AMD s2idle path in amd.rs + laptop::lps0 split; sexacpi wait loop unchanged, 2026-12-06
