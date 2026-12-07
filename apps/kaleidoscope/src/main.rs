@@ -30,6 +30,7 @@ mod asset_presentation;
 mod text_delivery;
 mod browser_command;
 mod html_text;
+use sex_web::sex_js::regexp_engine;
 mod regex;
 mod fmath;
 mod script;
