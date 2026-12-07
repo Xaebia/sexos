@@ -1,0 +1,19 @@
+# PR 1302: score syscalls measures a plain 10s delta with top-5 domains and no wait loop.
+name = "pr-1302"
+about = "score syscalls reports plain 10s delta and top-5 domains without spinning its own wait loop"
+proof = "P3"
+
+[[step]]
+send = "score syscalls"
+wait = 5
+expect = ['score syscalls domains=\d+ dt_ms=\d+ syscalls_per_s=\d+ total_syscalls=\d+ top5=']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+sleep = 10
+
+[[step]]
+send = "score syscalls"
+wait = 5
+expect = ['score syscalls domains=\d+ dt_ms=[9]\d{3}|dt_ms=1\d{4}', 'syscalls_per_s=[0-9]{1,5}\b', 'top5=pd\d+:\d+']
+forbid = ['(?i)panic', 'fault']
