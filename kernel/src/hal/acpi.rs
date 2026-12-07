@@ -500,13 +500,10 @@ pub fn idle() {
     }
     let tickless = crate::apic::is_tsc_deadline();
     if tickless {
-        let sleep_ms = if core == 0 {
-            let now = crate::apic::sync_ticks();
-            let earliest = crate::scheduler::earliest_self_wait_deadline();
-            earliest.saturating_sub(now).clamp(1, 50)
-        } else {
-            100
-        };
+        let now = crate::apic::sync_ticks();
+        let earliest = crate::scheduler::earliest_self_wait_deadline();
+        let max_ms = if core == 0 { 50 } else { 100 };
+        let sleep_ms = sex_kernel_rules::self_wait::tickless_sleep_ms(now, earliest, u64::MAX, max_ms);
         crate::apic::arm_oneshot_ms(sleep_ms);
     }
     let tsc0 = if tickless { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
