@@ -21,4 +21,4 @@ Replaced Kaleidoscope's hand-rolled 350-line backtracking regular expression AST
 - `rustc --edition=2021 --test tests/browser_html_text.rs`: **37 passed, 0 failed**.
 - `cargo check -p kaleidoscope --target x86_64-sex.json -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem`: **passed** (0 errors).
 - `python3 scripts/self_wait_pin.py check`: **passed** (`every self-wait pin matches the tree`).
-- `x17` check added in `scripts/x17/checks/pr-<N>.toml` opening real pages in Kaleidoscope.
+- `x17` check added in `scripts/x17/checks/pr-1295.toml` opening real pages (`https://example.com/` and `https://en.wikipedia.org/wiki/Main_Page`) in Kaleidoscope.
