@@ -1,0 +1,2 @@
+change = -100
+reason = "Lowered. Reuse sex_pcipm::pm and drop ring-0 NVIDIA chip table from kernel/src/hal/dgpu.rs (-110 formatted lines, zero added Ring-0 crate lines)."
