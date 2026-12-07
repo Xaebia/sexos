@@ -1,0 +1,9 @@
+[package]
+name = "sex-prefetch-2m"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Speculative 2 MiB huge-page prefetcher (sexfs -> zebra / NVK) with PKU ownership handoff"
+
+[lib]
+path = "src/lib.rs"
