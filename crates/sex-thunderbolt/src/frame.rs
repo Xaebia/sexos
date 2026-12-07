@@ -24,12 +24,7 @@ pub const MAX_WORDS: usize = (FRAME_SIZE - 4) / 4;
 
 /// CRC-32C (Castagnoli), as the control channel uses it.
 pub fn crc32c(data: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &b in data {
-        c ^= b as u32;
-        for _ in 0..8 { c = if c & 1 != 0 { (c >> 1) ^ 0x82f6_3b78 } else { c >> 1 }; }
-    }
-    !c
+    sex_disk::crc32::crc32c(data)
 }
 
 /// Writes `words` as a frame into `out`; returns its length with the CRC, or None
