@@ -2967,8 +2967,18 @@ pub extern "C" fn _start() -> ! {
             }
             if sb.total_lines!=before{unsafe{content_render(&line,sb);}}
         }
-        let msg=if registration_pending || presentation_pending || storage_owner!=0 || unsafe{DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy()} || unsafe{fs_commands::FS.busy()||play_command::PLAY.busy()||fetch_command::FETCH.busy()||update_command::UPDATE.busy()||pkg_command::PKG.busy()} || unsafe{capture_command::CAPTURE.busy()||record_command::RECORD.sending()||session_command::SESSION.wants_turn()||autoconf::AUTOCONF.busy()||HELD_LEN!=0} || unsafe{tether_command::TETHER.active()||hw_command::recording()||(*core::ptr::addr_of!(wifi_command::WIFI)).busy()||(*core::ptr::addr_of!(desk::DESK)).busy()}{
+        let fast_busy = registration_pending || presentation_pending || storage_owner!=0
+            || unsafe{DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy()}
+            || unsafe{fs_commands::FS.busy()||play_command::PLAY.busy()||fetch_command::FETCH.busy()||update_command::UPDATE.busy()||pkg_command::PKG.busy()}
+            || unsafe{capture_command::CAPTURE.busy()||record_command::RECORD.sending()||session_command::SESSION.wants_turn()||autoconf::AUTOCONF.busy()||HELD_LEN!=0}
+            || unsafe{tether_command::TETHER.sweeping()||(*core::ptr::addr_of!(wifi_command::WIFI)).busy()||(*core::ptr::addr_of!(desk::DESK)).busy()};
+        let periodic_poll = unsafe{tether_command::TETHER.active()||hw_command::recording()};
+        let msg=if fast_busy{
             match sex_pdx::pdx_try_listen_raw(0){Some(msg)=>msg,None=>{sex_pdx::sys_yield();continue}}
+        }else if periodic_poll{
+            // Idle tether / periodic recorder: sleep up to 10 ms instead of spinning sys_yield()
+            // at ~4.87M syscalls/s. Any incoming IPC message wakes sys_wait_self_ticks immediately.
+            match sex_pdx::pdx_try_listen_raw(0){Some(msg)=>msg,None=>{let _=sex_pdx::sys_wait_self_ticks(10);continue}}
         }else{sex_pdx::pdx_listen_raw(0)};
         let capture_lines=sb.total_lines;
         if msg.type_id==1&&unsafe{record_command::RECORD.receive(msg.caller_pd,msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
