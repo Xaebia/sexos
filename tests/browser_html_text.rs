@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Host tests of the Browser's bounded HTML reading view.
 extern crate alloc;
+#[path="../crates/sex-js/src/regexp_engine.rs"] mod regexp_engine;
 #[path="../apps/kaleidoscope/src/html_text.rs"] mod html_text;
 #[path="../apps/kaleidoscope/src/regex.rs"] mod regex;
 #[path="../apps/kaleidoscope/src/fmath.rs"] mod fmath;
