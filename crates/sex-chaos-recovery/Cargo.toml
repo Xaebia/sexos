@@ -1,0 +1,11 @@
+[package]
+name = "sex-chaos-recovery"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Microkernel fault-isolation Kill-a-Driver chaos suite and invariant audit engine for SexOS"
+
+[dependencies]
+
+[lib]
+path = "src/lib.rs"
