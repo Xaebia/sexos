@@ -1,7 +1,6 @@
 
 use crate::interrupts::SyscallRegs;
 use core::sync::atomic::Ordering;
-use x86_64::VirtAddr;
 
 const RAW_PRINT_MAX: usize = 4096;
 
@@ -285,7 +284,6 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
                         crate::interrupts::INPUT_RING.dequeue().or_else(crate::keyboard::take_pending)
                             .map(|scancode| [0x201, 1, scancode as u64, 0, 0, 0])
                     }
-                    Some(CapabilityData::MessageQueue) => pd.inbox.take_message(),
                     _ => None,
                 }.unwrap_or([0; 6]);
                 crate::service_restart::inbox(pd.id, event[0] != 0);

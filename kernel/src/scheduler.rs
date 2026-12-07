@@ -1454,10 +1454,6 @@ pub unsafe fn debug_dump_user_entry_bytes(next_ctx: *const TaskContext) {
     );
 }
 
-/// Legacy hint only. Actual yield requires a saved user frame and the unified
-/// switch boundary; it must never publish a still-attached current task.
-pub fn yield_now() { core::hint::spin_loop(); }
-
 /// Cooperative yield + context switch for runtime reachability proof.
 /// Saves current PD context from syscall stack, picks next runnable PD,
 /// and switches to it. Never returns to caller.

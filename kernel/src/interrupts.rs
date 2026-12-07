@@ -108,22 +108,6 @@ pub struct SyscallRegs {
     pub r10: u64, pub r8:  u64, pub r9:  u64, pub rcx: u64, pub r11: u64,
 }
 
-
-#[no_mangle]
-pub extern "C" fn syscall_stub_after_swapgs() {
-    serial_println!("syscall.stub.enter.raw");
-}
-
-#[no_mangle]
-pub extern "C" fn syscall_stub_after_kstack_switch() {
-    serial_println!("syscall.stub.after.kstack.switch");
-}
-
-#[no_mangle]
-pub extern "C" fn syscall_stub_before_dispatch() {
-    serial_println!("syscall.stub.before.dispatch");
-}
-
 #[unsafe(naked)]
 pub unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(

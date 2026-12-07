@@ -69,7 +69,7 @@ pub enum CapabilityData {
     Machine(sex_pdx::vm::Grant),
     /// Shell's right to start and stop program records. Held once, from BOOT.
     RecordPool,
-    InputRing, MessageQueue,
+    InputRing,
 }
 
 #[derive(Debug, Clone, Copy)]

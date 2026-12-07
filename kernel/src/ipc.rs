@@ -49,11 +49,6 @@ impl BootController {
         self.phase = next;
         BOOT_PHASE.store(next as u8, Ordering::SeqCst);
     }
-
-    #[inline(always)]
-    pub fn require(&self, min: BootPhase) {
-        assert!(self.phase as u8 >= min as u8, "BOOT_PHASE_GATED");
-    }
 }
 
 pub static mut BOOT_CONTROLLER: BootController = BootController::new();
