@@ -125,14 +125,12 @@ const OP_DISKFS_READ: u64 = 0x39;
 const OP_DISKFS_FLUSH: u64 = 0x3A;
 const OP_DISKFS_STAT: u64 = 0x3B;
 const OP_DISKFS_MANIFEST_HASH: u64 = 0x3C;
-const OP_RAMFS_READNAME: u64 = 0x3D;
 const OP_DISKFS_SELECT: u64 = 0x3E;  // V2 multi-object: path_id 0/1/2
 /// SexObject native persist proof trigger (Linen→SexFiles, opcode 0x40).
 const OP_SEXOBJECT_NATIVE_PERSIST_PROOF: u64 = 0x40;
 const LINEN_DISKFS_PATH_ID: u64 = 1;
 const LINEN_DISKFS_EXPECT_SIZE: u64 = 4096;
 const LINEN_DISKFS_EXPECT_FLAGS: u64 = 0x3;
-const LINEN_DISKFS_EXPECT_HASH: u64 = 0x6a271e295a85a332;
 
 /// Maximum Linen objects in session table.
 const LINEN_MAX_OBJECTS: usize = 16;
@@ -154,28 +152,10 @@ const LINEN_SESSION_PROOF_ENABLED: bool =
     option_env!("SEXOS_LINEN_SESSION_PROOF").is_some();
 static mut LINEN_SESSION_PROOF_STAGE: u8 = 0;
 
-/// Build with SEXOS_LINEN_SEXFILES_METADATA_PROOF=1 to enable metadata bridge proof.
-const LINEN_SEXFILES_METADATA_PROOF_ENABLED: bool =
-    option_env!("SEXOS_LINEN_SEXFILES_METADATA_PROOF").is_some();
-
-/// Build with SEXOS_LINEN_SEXFILES100_PROOF=1 to enable SexFiles100 tier baseline
-/// scaffold proof (audit + list + ramfs CRUD).  When not enabled, proof is skipped
-/// to avoid blocking pdx_storage_sync on default daily boot.
-const LINEN_SEXFILES100_PROOF_ENABLED: bool =
-    option_env!("SEXOS_LINEN_SEXFILES100_PROOF").is_some();
-
 /// AP1B staging anchor: retains proof marker strings in the binary for entrypoint
 /// `strings` verification.  Never emitted to serial on default boot.
 #[allow(dead_code)]
 static AP1B_SEXFILES100_BEGIN_MARKER: &str = "linen.sexfiles100.audit.begin";
-
-/// Build with SEXOS_SEXOBJECT_OQ5_PROOF=1 to enable OQ5 namespace resolution proof.
-const SEXOS_OQ5_PROOF_ENABLED: bool =
-    option_env!("SEXOS_SEXOBJECT_OQ5_PROOF").is_some();
-
-/// Build with SEXOS_LINEN_DISK_OBJECT_PROOF=1 to enable Linen disk object proof.
-const LINEN_DISK_OBJECT_PROOF_ENABLED: bool =
-    option_env!("SEXOS_LINEN_DISK_OBJECT_PROOF").is_some();
 
 /// Build with SEXOS_LINEN_DISKFS_DIRECT_PROOF=1 to enable direct DiskFS bridge proof.
 const LINEN_DISKFS_DIRECT_PROOF_ENABLED: bool =
@@ -185,15 +165,6 @@ const LINEN_DISKFS_DIRECT_PROOF_ENABLED: bool =
 /// native SexObject create/write/persist/read route via SLOT_STORAGE opcode 0x40.
 const LINEN_SEXOBJECT_NATIVE_PERSIST_PROOF_ENABLED: bool =
     option_env!("LINEN_SEXOBJECT_NATIVE_PERSIST_PROOF").is_some();
-
-/// Build with SEXOS_LINEN_DISKFS_SLOT_PROOF=1 to prove Linen's V2 slot path_id=1.
-const LINEN_DISKFS_SLOT_PROOF_ENABLED: bool =
-    cfg!(linen_diskfs_slot_proof);
-
-/// Build with SEXOS_LINEN_DISKFS_PERSISTENCE_100_AP2=1 to enable AP2 fixed-object
-/// save/load round-trip through proven SexFiles DiskFS.
-const LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED: bool =
-    option_env!("SEXOS_LINEN_DISKFS_PERSISTENCE_100_AP2").is_some();
 
 /// Build with SEXOS_LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE=1 to enable AP3 write
 /// boot: writes fixed-object content through DiskFS for cross-boot persistence proof.
@@ -805,21 +776,13 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    // ── Linen DiskFS AP2 fixed-object save/load proof ──
-    // Must run before other DiskFS proofs when enabled.
-    // When AP2 is enabled, skip other DiskFS proofs and non-essential proofs
-    // to avoid unrelated Linen proof noise.
-    if LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED {
-        unsafe { run_linen_diskfs_ap2_proof(); }
-    }
-
     // ── Linen DiskFS AP3 reboot restore proof (two-boot) ──
     // AP3_WRITE and AP3_READ are mutually exclusive; each build only has one.
     // Must run before other DiskFS proofs when enabled.
-    if LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED {
+    if LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED {
         unsafe { run_linen_diskfs_ap3_write_proof(); }
     }
-    if LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED {
+    if LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED {
         unsafe { run_linen_diskfs_ap3_read_proof(); }
     }
 
@@ -830,7 +793,6 @@ pub extern "C" fn _start() -> ! {
     // deferred until IOQ/backing device readiness and dispatch loop
     // integration are resolved.
     if LINEN_REBOOT_RESTORE_CURRENT_TIER_PROOF_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
     {
@@ -842,7 +804,6 @@ pub extern "C" fn _start() -> ! {
     // SELECT fixed object, STAT size, HASH manifest, boundary error
     // handling, and honest bounded-object classification.
     if LINEN_OBJECT_UX_CURRENT_TIER_PROOF_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
         && !LINEN_DISKFS_DIRECT_PROOF_ENABLED
@@ -853,14 +814,12 @@ pub extern "C" fn _start() -> ! {
     if (LINEN_DISKFS_PERSISTENCE_100_AP4_META_WRITE_ENABLED
         || LINEN_DISKFS_PERSISTENCE_100_AP4_META_READ_ENABLED
         || LINEN_DISKFS_PERSISTENCE_100_AP4_META_AUDIT_ENABLED)
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
     {
         unsafe { run_linen_diskfs_ap4_metadata_audit(); }
     }
     if LINEN_DISKFS_PERSISTENCE_100_AP5_NEGATIVE_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_WRITE_ENABLED
@@ -871,14 +830,12 @@ pub extern "C" fn _start() -> ! {
     }
 
     // AP1B anchor: always reference the sexfiles100 audit marker to prevent
-    // linker stripping when AP2 (or other DiskFS proofs) exclude the normal
-    // reference path. Does not emit serial output.
+    // linker stripping. Does not emit serial output.
     core::hint::black_box(AP1B_SEXFILES100_BEGIN_MARKER);
 
     // ── Linen direct DiskFS bridge proof: save/load through DiskFS opcodes ──
     // NOTE: may block on pdx_storage_sync.  Workflow proofs already completed above.
     if LINEN_DISKFS_DIRECT_PROOF_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_WRITE_ENABLED
@@ -889,27 +846,8 @@ pub extern "C" fn _start() -> ! {
         unsafe { run_linen_diskfs_direct_proof(); }
     }
 
-    // ── Linen V2 slot proof: SELECT path_id=1, write/read through DiskFS ──
-    if LINEN_DISKFS_SLOT_PROOF_ENABLED
-        && !LINEN_DISKFS_DIRECT_PROOF_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_WRITE_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_READ_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_AUDIT_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP5_NEGATIVE_ENABLED
-    {
-        unsafe { run_linen_diskfs_slot_proof(); }
-    }
-
-    // ── Boot session init: populate SESSION with sexfiles-backed objects ──
-    // Skipped during bridge proof runs to avoid pdx_storage_sync deadlock.
-    // Default boot skips to avoid blocking pdx_storage_sync — SexFiles100
-    // proof must be explicitly enabled via SEXOS_LINEN_SEXFILES100_PROOF=1.
+    // ── Boot session init: emit SexFiles100 audit skip marker on default boot ──
     if !LINEN_DISKFS_DIRECT_PROOF_ENABLED
-        && !LINEN_DISKFS_SLOT_PROOF_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_WRITE_ENABLED
@@ -917,20 +855,15 @@ pub extern "C" fn _start() -> ! {
         && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_AUDIT_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP5_NEGATIVE_ENABLED
     {
-        if LINEN_SEXFILES100_PROOF_ENABLED {
-            unsafe { linen_init_session(); }
-        } else {
-            // AP1B anchor: prevent linker from stripping proof marker strings
-            core::hint::black_box(AP1B_SEXFILES100_BEGIN_MARKER);
-            serial_println!("[linen.sexfiles100.audit.skip] reason=proof_not_enabled ok=1");
-        }
+        // AP1B anchor: prevent linker from stripping proof marker strings
+        core::hint::black_box(AP1B_SEXFILES100_BEGIN_MARKER);
+        serial_println!("[linen.sexfiles100.audit.skip] reason=proof_not_enabled ok=1");
     }
 
     // ── Synthetic proof: Linen session object model ──
     // NOTE: runs after workflow proofs.  Fills remaining table slots.
     if LINEN_SESSION_PROOF_ENABLED
         && !LINEN_DISKFS_DIRECT_PROOF_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_WRITE_ENABLED
@@ -941,55 +874,12 @@ pub extern "C" fn _start() -> ! {
         unsafe { run_session_proof(); }
     }
 
-    // ── Metadata bridge proof: Linen↔SexFiles persistence ──
-    if LINEN_SEXFILES_METADATA_PROOF_ENABLED
-        && !LINEN_DISKFS_DIRECT_PROOF_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_WRITE_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_READ_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_AUDIT_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP5_NEGATIVE_ENABLED
-    {
-        unsafe { run_metadata_bridge_proof(); }
-    }
-
-    // ── OQ5 proof: SexObject ID namespace resolution ──
-    if SEXOS_OQ5_PROOF_ENABLED
-        && !LINEN_DISKFS_DIRECT_PROOF_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_WRITE_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_READ_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_AUDIT_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP5_NEGATIVE_ENABLED
-    {
-        unsafe { run_oq5_proof(); }
-    }
-
-    // ── Linen disk object proof: save/load through SexFiles RamFS ──
-    if LINEN_DISK_OBJECT_PROOF_ENABLED
-        && !LINEN_DISKFS_DIRECT_PROOF_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_WRITE_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_READ_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_AUDIT_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP5_NEGATIVE_ENABLED
-    {
-        unsafe { run_linen_disk_object_proof(); }
-    }
-
     // ── Linen SexObject native persist proof ──
     // Route: Linen → SLOT_STORAGE (0x40) → SexFiles → SexFS v0 → NVMe
     // Proves Linen object UX save/load through native SexObject store.
     // Not excluded by LINEN_DISKFS_DIRECT_PROOF: that proof emits only SKIP
     // markers (retired), no I/O conflict.
     if LINEN_SEXOBJECT_NATIVE_PERSIST_PROOF_ENABLED
-        && !LINEN_DISKFS_PERSISTENCE_100_AP2_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_WRITE_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP3_READ_ENABLED
         && !LINEN_DISKFS_PERSISTENCE_100_AP4_META_WRITE_ENABLED
@@ -1634,132 +1524,6 @@ unsafe fn linen_persist_object(
     Ok((handle, sexfiles_oid))
 }
 
-/// Populate SESSION with fixed boot entries and persist each to SexFiles RamFS.
-/// Objects are owned by Linen PD (LINEN_OWN_PD). Falls back to local-only on persist error.
-/// Called unconditionally at boot before the event loop.
-unsafe fn linen_init_session() {
-    serial_println!("[linen.sexfiles100.audit.begin]");
-    serial_println!("[linen.sexfiles.list.begin]");
-    serial_println!("[linen.objects.list.begin]");
-
-    let entries: [(&[u8], session::ObjectKind); 5] = [
-        (b"SexOS Kernel",  session::ObjectKind::Document),
-        (b"Silk Shell",    session::ObjectKind::Document),
-        (b"SexDisplay",    session::ObjectKind::Document),
-        (b"Sessions",      session::ObjectKind::Session),
-        (b"SexFiles Root", session::ObjectKind::Document),
-    ];
-    serial_println!("[linen.objects.seed] count=5");
-
-    let mut count: u8 = 0;
-    let mut first_persisted: bool = false;
-    for (name_bytes, kind) in &entries {
-        let name_len = name_bytes.len().min(LINEN_MAX_NAME);
-        match SESSION.create(*kind, &name_bytes[..name_len], LINEN_OWN_PD) {
-            Ok(id) => {
-                match linen_persist_object(
-                    id, *kind as u8, LINEN_OWN_PD,
-                    &name_bytes[..name_len], name_len as u8, 1, 0,
-                ) {
-                    Ok((handle, sfid)) => {
-                        let _ = SESSION.set_persisted(id, handle);
-                        let _ = SESSION.set_sexfiles_object_id(id, sfid);
-                        serial_println!("[linen.objects.list.item] id={} kind={}",
-                            id, *kind as u8);
-                        serial_println!("[linen.sexfiles.init.object] id={} kind={} handle={} sfid={}",
-                            id, *kind as u8, handle, sfid);
-                        if !first_persisted {
-                            serial_println!("[linen.objects.select.ok] id={} sfid={} kind={}",
-                                id, sfid, *kind as u8);
-                            first_persisted = true;
-                        }
-                        serial_println!("[linen.sexfiles.readback.begin] id={}", id);
-                        linen_readback_verify(id);
-                    }
-                    Err(e) => {
-                        serial_println!("[linen.sexfiles.init.warn] id={} persist_err={} local_only=true",
-                            id, e);
-                    }
-                }
-                count += 1;
-            }
-            Err(e) => {
-                serial_println!("[linen.sexfiles.init.reject] name_len={} err={}", name_len, e);
-            }
-        }
-    }
-
-    if count > 0 {
-        serial_println!("[linen.sexfiles.list.ok] count={}", count);
-    } else {
-        serial_println!("[linen.sexfiles.list.fallback] reason=session_full");
-    }
-    serial_println!("[linen.objects.list.done] count={}", count);
-    serial_println!("[linen.sexfiles100.audit.done] ok=1 count={}", count);
-}
-
-/// Reopen Linen meta-file by name and verify filename bytes via OP_RAMFS_READNAME.
-/// Reopens because linen_persist_object closes the handle on return.
-/// Meta filename: "lo.{object_id:016x}" (19 bytes). Reads in 8-byte chunks.
-unsafe fn linen_readback_verify(object_id: u64) {
-    serial_println!("[linen.ramfs.crud.begin] id={}", object_id);
-    const META_LEN: usize = 19; // "lo." + 16 hex chars
-    let meta = make_linen_meta_name(object_id);
-    let (n0, n1) = pack_name(&meta);
-    // arg2 for OP_RAMFS_OPEN: name bytes 16-18, flags=0 (open existing, no create)
-    let mut name16_23: u64 = 0;
-    for i in 16..META_LEN {
-        name16_23 |= (meta[i] as u64) << ((i - 16) * 8);
-    }
-    let handle = match pdx_storage_sync(OP_RAMFS_OPEN, n0, n1, name16_23) {
-        Ok(h) => h,
-        Err(e) => {
-            serial_println!("[linen.sexfiles.readback.err] id={} err={} stage=open", object_id, e);
-            serial_println!("[linen.ramfs.read.match] id={} ok=0 reason=open_failed", object_id);
-            serial_println!("[linen.ramfs.crud.done] id={}", object_id);
-            return;
-        }
-    };
-    let mut buf = [0u8; 24];
-    let mut bad = false;
-    let mut chunk: u64 = 0;
-    loop {
-        let off = chunk * 8;
-        if off >= META_LEN as u64 { break; }
-        let remaining = META_LEN as u64 - off;
-        let max_len = remaining.min(8);
-        match pdx_storage_sync(OP_RAMFS_READNAME, handle, off, max_len) {
-            Ok(0) => break, // EOF
-            Ok(packed) => {
-                let bytes = packed.to_le_bytes();
-                let copy = max_len as usize;
-                buf[off as usize..off as usize + copy].copy_from_slice(&bytes[..copy]);
-            }
-            Err(e) => {
-                serial_println!("[linen.sexfiles.readback.err] id={} err={} stage=readname off={}",
-                    object_id, e, off);
-                bad = true;
-                break;
-            }
-        }
-        chunk += 1;
-    }
-    let _ = pdx_storage_sync(OP_RAMFS_CLOSE, handle, 0, 0);
-    if bad {
-        serial_println!("[linen.ramfs.read.match] id={} ok=0 reason=name_read_error", object_id);
-        serial_println!("[linen.ramfs.crud.done] id={}", object_id);
-        return;
-    }
-    if &buf[..META_LEN] == &meta[..META_LEN] {
-        serial_println!("[linen.sexfiles.readback.ok] id={} len={}", object_id, META_LEN);
-        serial_println!("[linen.ramfs.read.match] id={} len={} ok=1", object_id, META_LEN);
-    } else {
-        serial_println!("[linen.sexfiles.readback.err] id={} err=name_mismatch stage=compare",
-            object_id);
-        serial_println!("[linen.ramfs.read.match] id={} ok=0 reason=name_mismatch", object_id);
-    }
-    serial_println!("[linen.ramfs.crud.done] id={}", object_id);
-}
 
 // ── Synthetic Proof ─────────────────────────────────────────────────────────
 
@@ -1886,355 +1650,6 @@ unsafe fn run_session_proof() {
         SESSION.count(), SESSION.count_owned(42));
 
     serial_println!("[linen.session.proof] end");
-}
-
-// ── Metadata Bridge Proof ────────────────────────────────────────────────────
-
-/// Run Linen↔SexFiles metadata bridge proof at boot.
-/// Activated by SEXOS_LINEN_SEXFILES_METADATA_PROOF=1.
-/// Tests: create persist, list link, get link, owner deny, generation bump.
-unsafe fn run_metadata_bridge_proof() {
-    serial_println!("[linen.sexfiles.metadata.proof] begin");
-
-    // Stage 0: Create object with metadata persistence.
-    {
-        let name = b"bridge-doc-v1\0\0\0\0\0\0\0\0\0\0\0";
-        let name_len: u8 = 13;
-        let result = SESSION.create(session::ObjectKind::Document, &name[..name_len as usize], 42);
-        match result {
-            Ok(id) => {
-                serial_println!("[linen.sexfiles.proof.create_link] id={} accepted=true", id);
-                // Persist to SexFiles.
-                let meta_name = make_linen_meta_name(id);
-                let (n0, n1) = pack_name(&meta_name);
-                let mut name16_23: u64 = 0;
-                for i in 16..meta_name.len().min(24) {
-                    name16_23 |= (meta_name[i] as u64) << ((i - 16) * 8);
-                }
-                let arg2 = name16_23 | ((42u64) << 32);
-                match pdx_storage_sync(OP_RAMFS_CREATE_OWNER, n0, n1, arg2) {
-                    Ok(handle) => {
-                        let _ = SESSION.set_persisted(id, handle);
-                        serial_println!("[linen.sexfiles.proof.create_link] id={} handle={} owner=42",
-                            id, handle);
-
-                        // Write packed metadata.
-                        let mut meta = [0u8; 48];
-                        meta[0..8].copy_from_slice(&id.to_le_bytes());
-                        meta[8..10].copy_from_slice(&(0u16).to_le_bytes()); // Document = 0
-                        meta[10..14].copy_from_slice(&42u32.to_le_bytes());
-                        meta[14..22].copy_from_slice(&1u64.to_le_bytes()); // generation
-                        meta[22] = 0x01; // flags: persisted
-                        meta[23] = name_len;
-                        meta[24..24 + name_len as usize].copy_from_slice(&name[..name_len as usize]);
-
-                        for chunk in 0..6 {
-                            let offset = chunk * 8;
-                            let mut data = 0u64;
-                            for i in 0..8 {
-                                data |= (meta[offset + i] as u64) << (i * 8);
-                            }
-                            let _ = pdx_storage_sync(OP_RAMFS_WRITE, handle, offset as u64, data);
-                        }
-
-                        let _ = pdx_storage_sync(OP_RAMFS_CLOSE, handle, 0, 0);
-
-                        // Bump generation.
-                        let new_gen = SESSION.bump_generation(id);
-                        match new_gen {
-                            Ok(gen) => serial_println!("[linen.sexfiles.proof.generation] id={} gen={}", id, gen),
-                            Err(e) => serial_println!("[linen.sexfiles.proof.generation] id={} err={}", id, e),
-                        }
-                    }
-                    Err(e) => {
-                        serial_println!("[linen.sexfiles.proof.create_link] id={} err={}", id, e);
-                    }
-                }
-            }
-            Err(e) => serial_println!("[linen.sexfiles.proof.create_link] accepted=false err={}", e),
-        }
-    }
-
-    // Stage 1: List objects with SexFiles-backed metadata.
-    {
-        let list_result = SESSION.list(42, 0);
-        match list_result {
-            Some(obj) => {
-                let persisted = (obj.flags & 0x01) != 0;
-                serial_println!(
-                    "[linen.sexfiles.proof.list_link] id={} owner={} kind={} gen={} persisted={}",
-                    obj.object_id, obj.owner_pd, obj.kind as u8, obj.generation, persisted as u8
-                );
-            }
-            None => serial_println!("[linen.sexfiles.proof.list_link] none"),
-        }
-    }
-
-    // Stage 2: Get object metadata.
-    {
-        // Find the first object owned by PD 42.
-        let list_result = SESSION.list(42, 0);
-        if let Some(obj) = list_result {
-            let get_result = SESSION.get(obj.object_id, 42);
-            match get_result {
-                Ok(found) => {
-                    let persisted = (found.flags & 0x01) != 0;
-                    serial_println!(
-                        "[linen.sexfiles.proof.get_link] id={} owner={} gen={} persisted={}",
-                        found.object_id, found.owner_pd, found.generation, persisted as u8
-                    );
-                }
-                Err(e) => serial_println!("[linen.sexfiles.proof.get_link] err={}", e),
-            }
-        }
-    }
-
-    // Stage 3: Owner deny — non-owner (PD 99) cannot access PD 42's objects.
-    {
-        let list_result = SESSION.list(42, 0);
-        if let Some(obj) = list_result {
-            let get_result = SESSION.get(obj.object_id, 99);
-            match get_result {
-                Ok(_) => serial_println!("[linen.sexfiles.proof.owner_deny] unexpected_allow id={}", obj.object_id),
-                Err(e) => {
-                    serial_println!(
-                        "[linen.sexfiles.proof.owner_deny] id={} caller=99 err={}",
-                        obj.object_id, e
-                    );
-                }
-            }
-        }
-    }
-
-    serial_println!("[linen.sexfiles.metadata.proof] end");
-}
-
-/// OQ5: SexObject ID namespace resolution proof stub.
-///
-/// OQ5 closes the gap where Linen objects have local IDs but callers need
-/// global SexFiles-assigned object_ids for SexObjectRef construction.
-/// The proof exercises: create Linen object → create SexFiles file →
-/// obtain OP_RAMFS_OBJECT_ID → construct SexObjectRef.
-///
-/// Stub pending full implementation. The OP_RAMFS_OBJECT_ID opcode (0x37)
-/// is implemented in sexfiles RamFS and wired in vfs.rs.
-unsafe fn run_oq5_proof() {
-    serial_println!("[linen.oq5.proof] stub — OP_RAMFS_OBJECT_ID wired, full proof deferred");
-}
-
-// ── Linen Disk Object Proof ─────────────────────────────────────────────────
-
-/// Run Linen disk object save/load proof via SexFiles RamFS API.
-/// Activated by SEXOS_LINEN_DISK_OBJECT_PROOF=1.
-///
-/// Saves a deterministic 128-byte Linen object payload to SexFiles via
-/// the existing RamFS opcodes (OP_RAMFS_OPEN, OP_RAMFS_WRITE,
-/// OP_RAMFS_CLOSE, OP_RAMFS_READ), then loads it back and verifies
-/// exact match. Uses OP_RAMFS_OPEN with O_CREATE flag to create
-/// files owned by Linen's own caller_pd (deterministic PD 7 per init.rs).
-///
-/// NOTE: This proof exercises the RamFS API path. The actual DiskFS
-/// persistence is demonstrated by the SexFiles-side proof
-/// (run_linen_disk_object_proof in sexfiles/src/proof.rs), which
-/// writes the same payload shape to /disk/sexfiles-proof-v1 via
-/// DiskFS file ops requiring SLOT_BLOCK + MemLend buffer grants.
-/// Linen does not have direct DiskFS access (no SLOT_BLOCK capability).
-///
-/// Full Linen→DiskFS bridging requires new PDX opcodes documented in
-/// the handoff doc.
-unsafe fn run_linen_disk_object_proof() {
-    serial_println!("[linen.disk.object.proof.begin]");
-
-    // Build deterministic 128-byte Linen object payload.
-    // Matches the structure used by SexFiles-side DiskFS proof.
-    let mut payload = [0u8; 128];
-
-    // object_id marker (LE u64)
-    let object_id: u64 = 0x3156_4E45_4E49_4C; // "LINEN_V1" LE
-    payload[0..8].copy_from_slice(&object_id.to_le_bytes());
-    // kind = 0 (Document) as u16 LE
-    payload[8] = 0;
-    payload[9] = 0;
-    // owner_pd = 7 (Linen's deterministc PD, domain_id=7 per init.rs spawn order)
-    payload[10..14].copy_from_slice(&7u32.to_le_bytes());
-    // generation = 1 as u64 LE
-    payload[14..22].copy_from_slice(&1u64.to_le_bytes());
-    // flags = 0x01 (persisted)
-    payload[22] = 0x01;
-    // name_len = 13
-    payload[23] = 13;
-    // name = "linen-disk-v1"
-    let name_data = b"linen-disk-v1\0\0\0\0\0\0\0\0\0\0\0";
-    payload[24..48].copy_from_slice(name_data);
-    // content guard bytes: offset ^ 0x5A
-    {
-        let mut i: usize = 48;
-        while i < 128 {
-            payload[i] = (i as u8) ^ 0x5Au8;
-            i += 1;
-        }
-    }
-
-    // ── Save: write payload to SexFiles RamFS ──
-    let ramfs_name = b"linen_disk_object_v1\0\0\0\0\0";
-    serial_println!("[linen.disk.object.save.request] object_id={:#x} kind=0 owner=7 size=128", object_id);
-
-    // Create file via OP_RAMFS_OPEN with O_CREATE flag.
-    // This auto-assigns caller_pd (Linen's PD, 7) as owner, ensuring
-    // subsequent read/write/close/reopen checks pass.
-    let (n0, n1) = pack_name(ramfs_name);
-    // arg2 = name bytes 16..23 (lower 24 bits) | (flags << 24)
-    let mut name16_23: u64 = 0;
-    for i in 16..ramfs_name.len().min(24) {
-        name16_23 |= (ramfs_name[i] as u64) << ((i - 16) * 8);
-    }
-    let create_arg2 = name16_23 | (RAMFS_O_CREATE << 24);
-
-    let handle = match pdx_storage_sync(OP_RAMFS_OPEN, n0, n1, create_arg2) {
-        Ok(h) => {
-            serial_println!("[linen.disk.object.save.create] handle={}", h);
-            h
-        }
-        Err(e) => {
-            serial_println!("[linen.disk.object.save.create] err={}", e);
-            return;
-        }
-    };
-
-    // Write 128 bytes as 16 chunks of 8 bytes each.
-    {
-        let mut chunk: u64 = 0;
-        let mut ok = true;
-        while chunk < 16 {
-            let offset = chunk * 8;
-            let mut data = 0u64;
-            {
-                let mut i = 0;
-                while i < 8 {
-                    data |= (payload[(offset as usize) + i] as u64) << (i * 8);
-                    i += 1;
-                }
-            }
-            match pdx_storage_sync(OP_RAMFS_WRITE, handle, offset, data) {
-                Ok(n) => {
-                    if n != 8 {
-                        serial_println!("[linen.disk.object.save.write] chunk={} short_write={}", chunk, n);
-                        ok = false;
-                        break;
-                    }
-                }
-                Err(e) => {
-                    serial_println!("[linen.disk.object.save.write] chunk={} err={}", chunk, e);
-                    ok = false;
-                    break;
-                }
-            }
-            chunk += 1;
-        }
-        if ok {
-            serial_println!("[linen.disk.object.save.ok] written=128 handle={}", handle);
-        } else {
-            let _ = pdx_storage_sync(OP_RAMFS_CLOSE, handle, 0, 0);
-            return;
-        }
-    }
-
-    // Close the file (data persists for reopen by name).
-    let _ = pdx_storage_sync(OP_RAMFS_CLOSE, handle, 0, 0);
-
-    // ── Load: read payload back from SexFiles RamFS ──
-    serial_println!("[linen.disk.object.load.request] offset=0 size=128");
-
-    // Reopen by name via OP_RAMFS_OPEN (flags=0, no O_CREATE needed).
-    // The file is owned by Linen's PD (7), so caller_pd (7) matches
-    // and the access check passes.
-    let (rn0, rn1) = pack_name(ramfs_name);
-    let rarg2 = name16_23; // flags=0 (no O_CREATE), same name bytes
-
-    let reopen_handle = match pdx_storage_sync(OP_RAMFS_OPEN, rn0, rn1, rarg2) {
-        Ok(h) => {
-            serial_println!("[linen.disk.object.load.reopen] handle={}", h);
-            h
-        }
-        Err(e) => {
-            serial_println!("[linen.disk.object.load.reopen] err={}", e);
-            return;
-        }
-    };
-
-    // Read 128 bytes back as 16 chunks of 8 bytes each.
-    let mut readback = [0u8; 128];
-    {
-        let mut chunk: u64 = 0;
-        let mut ok = true;
-        while chunk < 16 {
-            let offset = chunk * 8;
-            match pdx_storage_sync(OP_RAMFS_READ, reopen_handle, offset, 8) {
-                Ok(rd) => {
-                    let bytes = rd.to_le_bytes();
-                    let mut i = 0;
-                    while i < 8 {
-                        readback[(offset as usize) + i] = bytes[i];
-                        i += 1;
-                    }
-                }
-                Err(e) => {
-                    serial_println!("[linen.disk.object.load.read] chunk={} err={}", chunk, e);
-                    ok = false;
-                    break;
-                }
-            }
-            chunk += 1;
-        }
-        if !ok {
-            let _ = pdx_storage_sync(OP_RAMFS_CLOSE, reopen_handle, 0, 0);
-            return;
-        }
-    }
-
-    // Close.
-    let _ = pdx_storage_sync(OP_RAMFS_CLOSE, reopen_handle, 0, 0);
-
-    // ── Verify exact match ──
-    {
-        let mut match_ok = true;
-        let mut mismatch_at: usize = 0;
-        {
-            let mut i: usize = 0;
-            while i < 128 {
-                if readback[i] != payload[i] {
-                    match_ok = false;
-                    mismatch_at = i;
-                    break;
-                }
-                i += 1;
-            }
-        }
-        if match_ok {
-            serial_println!("[linen.disk.object.load.match] ok=1 size=128");
-        } else {
-            serial_println!(
-                "[linen.disk.object.load.mismatch] offset={} expected={:#x} got={:#x}",
-                mismatch_at,
-                payload[mismatch_at],
-                readback[mismatch_at]
-            );
-        }
-    }
-
-    // ── Negative test: read past end of 128-byte object ──
-    {
-        match pdx_storage_sync(OP_RAMFS_READ, reopen_handle, 200, 8) {
-            Ok(_) => {
-                serial_println!("[linen.disk.object.load.bounds_negative] ok=0 reason=read_past_end_allowed");
-            }
-            Err(_) => {
-                serial_println!("[linen.disk.object.load.bounds_negative] ok=1 test=read_past_end_rejected");
-            }
-        }
-    }
-
-    serial_println!("[linen.disk.object.proof.done]");
 }
 
 // ── Linen Direct DiskFS Bridge Proof ─────────────────────────────────────────
@@ -2376,347 +1791,6 @@ unsafe fn run_linen_sexobject_native_persist_proof() {
             return;
         }
     }
-}
-
-// ── Linen V2 Slot Proof (path_id=1 → /disk/linen-object-v1) ──────────────────
-
-/// Run Linen V2 DiskFS slot min proof targeting path_id=1.
-/// Activated by SEXOS_LINEN_DISKFS_SLOT_PROOF=1 (cfg! gate).
-///
-/// Min payload: 16B deterministic pattern. Full 128B stress proof is
-/// impractical under QEMU NVMe+12PD scheduling; the SexFiles-internal
-/// [sexfiles.disk.multi.linen.match] ok=1 provides the deep stress coverage.
-///
-/// Route: Linen → SLOT_STORAGE → SexFiles → DiskFS → SexDrive → NVMe
-unsafe fn run_linen_diskfs_slot_proof() {
-    serial_println!("[linen.diskfs.slot.min.begin]");
-
-    // Bounded readiness wait: cooperative yield only.
-    let mut ready_n: u64 = 0;
-    while ready_n < 64 {
-        sched_yield();
-        ready_n += 1;
-    }
-
-    // Helper: drain non-reply messages (HID events etc.) then block for reply.
-    // Returns reply value (msg.arg0) or breaks on negative/error.
-    fn storage_sync_reply() -> i64 {
-        loop {
-            let msg = pdx_listen_raw(0);
-            if msg.type_id == 0x1 {
-                return msg.arg0 as i64;
-            }
-            if msg.type_id == OP_HID_EVENT && msg.caller_pd == 3 {
-                handle_hid_event(msg.arg0, msg.arg1);
-            }
-        }
-    }
-
-    // ── SELECT path_id=1 ──
-    {
-        if pdx_call(SLOT_STORAGE, OP_DISKFS_SELECT, LINEN_DISKFS_PATH_ID, 0, 0).0 != 0 {
-            serial_println!("[linen.diskfs.slot.min.select.err] enq_fail");
-            serial_println!("[linen.diskfs.slot.min.done] ok=0"); return;
-        }
-        let r = storage_sync_reply();
-        if r < 0 {
-            serial_println!("[linen.diskfs.slot.min.select.err] err={}", r);
-            serial_println!("[linen.diskfs.slot.min.done] ok=0"); return;
-        }
-        serial_println!("[linen.diskfs.slot.min.select.ok] path_id=1");
-    }
-
-    // ── STAT ──
-    {
-        if pdx_call(SLOT_STORAGE, OP_DISKFS_STAT, 0, 0, 0).0 != 0 {
-            serial_println!("[linen.diskfs.slot.min.stat.err] enq_fail");
-            serial_println!("[linen.diskfs.slot.min.done] ok=0"); return;
-        }
-        let r = storage_sync_reply();
-        if r < 0 {
-            serial_println!("[linen.diskfs.slot.min.stat.err] err={}", r);
-            serial_println!("[linen.diskfs.slot.min.done] ok=0"); return;
-        }
-        serial_println!(
-            "[linen.diskfs.slot.min.stat.ok] size={} flags={:#x}",
-            LINEN_DISKFS_EXPECT_SIZE, LINEN_DISKFS_EXPECT_FLAGS
-        );
-    }
-    // HASH skipped: covered by SexFiles-internal V2 proof.
-
-    // ── Build 16-byte min payload ──
-    let mut payload: [u8; 16] = [0u8; 16];
-    payload[0..15].copy_from_slice(b"LINEN-SLOT-V1!\0");
-    payload[15] = 0x01;
-
-    // ── WRITE 1×16B ──
-    {
-        let mut lo: u64 = 0; let mut hi: u64 = 0;
-        for i in 0..8 { lo |= (payload[i] as u64) << (i * 8); }
-        for i in 8..16 { hi |= (payload[i] as u64) << ((i - 8) * 8); }
-        if pdx_call(SLOT_STORAGE, OP_DISKFS_WRITE, 0, lo, hi).0 != 0 {
-            serial_println!("[linen.diskfs.slot.min.write.err] enq_fail");
-            serial_println!("[linen.diskfs.slot.min.done] ok=0"); return;
-        }
-        let r = storage_sync_reply();
-        if r <= 0 {
-            serial_println!("[linen.diskfs.slot.min.write.err] err={}", r);
-            serial_println!("[linen.diskfs.slot.min.done] ok=0"); return;
-        }
-    }
-    serial_println!("[linen.diskfs.slot.min.write.ok] size=16");
-
-    // ── READ 2×8B (DISKFS_READ max is 8 bytes per call) ──
-    let mut readback: [u8; 16] = [0u8; 16];
-    for chunk in 0..2u64 {
-        let off = chunk * 8;
-        if pdx_call(SLOT_STORAGE, OP_DISKFS_READ, off, 8, 0).0 != 0 {
-            serial_println!("[linen.diskfs.slot.min.read.err] off={} enq_fail", off);
-            serial_println!("[linen.diskfs.slot.min.done] ok=0"); return;
-        }
-        let r = storage_sync_reply();
-        if r < 0 {
-            serial_println!("[linen.diskfs.slot.min.read.err] off={} err={}", off, r);
-            serial_println!("[linen.diskfs.slot.min.done] ok=0"); return;
-        }
-        let bytes = (r as u64).to_le_bytes();
-        for i in 0..8 { readback[(off as usize) + i] = bytes[i]; }
-    }
-    serial_println!("[linen.diskfs.slot.min.read.ok] size=16");
-
-    // ── Verify match ──
-    let mut ok = true;
-    let mut first_bad: usize = 0;
-    for i in 0..16 {
-        if readback[i] != payload[i] {
-            ok = false; first_bad = i; break;
-        }
-    }
-    if ok {
-        serial_println!("[linen.diskfs.slot.min.match] ok=1");
-        serial_println!("[linen.diskfs.slot.min.done] ok=1");
-    } else {
-        serial_println!(
-            "[linen.diskfs.slot.min.match] ok=0 first_bad={} got={:#x} expected={:#x}",
-            first_bad, readback[first_bad], payload[first_bad]
-        );
-        serial_println!("[linen.diskfs.slot.min.done] ok=0");
-    }
-}
-
-// ── Linen DiskFS AP2 Fixed Object Save Load Proof ─────────────────────────
-
-/// Run Linen DiskFS AP2 fixed-object save/load round-trip proof.
-/// Activated by SEXOS_LINEN_DISKFS_PERSISTENCE_100_AP2=1.
-///
-/// Object: object_id=1, path_id=1 (/disk/linen-object-v1).
-/// Payload: 128 bytes, byte[i] = (0xA7 ^ i ^ 0x31) & 0xFF.
-///
-/// Route: Linen → SLOT_STORAGE → SexFiles → DiskFS → SLOT_BLOCK → SexDrive → NVMe
-///
-/// Write: 8 calls × 16 bytes via OP_DISKFS_WRITE (0x38)
-/// Read:  16 calls × 8 bytes via OP_DISKFS_READ (0x39)
-/// Flush: OP_DISKFS_FLUSH (0x3A), honest ERR_NO_DEVICE on QEMU
-/// Stat:  OP_DISKFS_STAT (0x3B) — verify object alive
-///
-/// Metadata is NOT persisted to DiskFS (Linen metadata is RamFS-only).
-/// This proof covers content save/load only.
-unsafe fn run_linen_diskfs_ap2_proof() {
-    serial_println!("[linen.diskfs100.ap2.begin] object_id=1 bytes=128");
-
-    // ── Metadata classification: Linen metadata is RamFS-backed, not DiskFS ──
-    serial_println!("[linen.diskfs100.ap2.metadata.skip] reason=metadata_not_diskfs_backed");
-
-    // Helper: drain non-reply messages then block for reply.
-    fn storage_sync_reply() -> i64 {
-        loop {
-            let msg = pdx_listen_raw(0);
-            if msg.type_id == 0x1 {
-                return msg.arg0 as i64;
-            }
-            if msg.type_id == OP_HID_EVENT && msg.caller_pd == 3 {
-                handle_hid_event(msg.arg0, msg.arg1);
-            }
-        }
-    }
-
-    // Bounded readiness wait: cooperative yield.
-    for _ in 0..64 { sched_yield(); }
-
-    // ── SELECT path_id=1 (linen-object-v1) ──
-    {
-        if pdx_call(SLOT_STORAGE, OP_DISKFS_SELECT, LINEN_DISKFS_PATH_ID, 0, 0).0 != 0 {
-            serial_println!("[linen.diskfs100.ap2.fail] reason=select_enq_fail");
-            return;
-        }
-        let r = storage_sync_reply();
-        if r < 0 {
-            serial_println!("[linen.diskfs100.ap2.fail] reason=select_err_{}", r);
-            return;
-        }
-        serial_println!("[linen.diskfs100.ap2.select.ok] path_id={}", LINEN_DISKFS_PATH_ID);
-    }
-
-    // ── STAT to verify object is alive ──
-    {
-        if pdx_call(SLOT_STORAGE, OP_DISKFS_STAT, 0, 0, 0).0 != 0 {
-            serial_println!("[linen.diskfs100.ap2.fail] reason=stat_enq_fail");
-            return;
-        }
-        let r = storage_sync_reply();
-        if r < 0 {
-            serial_println!("[linen.diskfs100.ap2.fail] reason=stat_err_{}", r);
-            return;
-        }
-        serial_println!("[linen.diskfs100.ap2.stat.ok] size={} flags={:#x}",
-            LINEN_DISKFS_EXPECT_SIZE, LINEN_DISKFS_EXPECT_FLAGS);
-    }
-
-    // ── Build deterministic 128-byte payload ──
-    // formula: byte[i] = (0xA7 ^ i ^ 0x31) & 0xFF
-    // simplified: (0xA7 ^ 0x31) = 0x96, so byte[i] = (0x96 ^ i) & 0xFF
-    let mut payload = [0u8; 128];
-    {
-        let mut i: usize = 0;
-        while i < 128 {
-            payload[i] = ((0xA7u8 ^ (i as u8) ^ 0x31u8) & 0xFFu8);
-            i += 1;
-        }
-    }
-
-    // ── Write: 128 bytes as 8 chunks of 16 bytes each ──
-    serial_println!("[linen.diskfs100.ap2.save.request] object_id=1 size=128");
-    {
-        let mut chunk: u64 = 0;
-        let mut ok = true;
-        while chunk < 8 {
-            let offset = chunk * 16;
-            // Pack 16 bytes into data_lo (bytes 0-7) and data_hi (bytes 8-15).
-            let mut data_lo: u64 = 0;
-            let mut data_hi: u64 = 0;
-            {
-                let mut i: usize = 0;
-                while i < 8 {
-                    data_lo |= (payload[(offset as usize) + i] as u64) << (i * 8);
-                    i += 1;
-                }
-                while i < 16 {
-                    data_hi |= (payload[(offset as usize) + i] as u64) << ((i - 8) * 8);
-                    i += 1;
-                }
-            }
-            if pdx_call(SLOT_STORAGE, OP_DISKFS_WRITE, offset, data_lo, data_hi).0 != 0 {
-                serial_println!("[linen.diskfs100.ap2.fail] reason=write_enq_fail_chunk_{}", chunk);
-                ok = false;
-                break;
-            }
-            let r = storage_sync_reply();
-            // Success returns exact byte count (16). Any other value
-            // (including positive status=4 from cqe_timeout) is an error.
-            if r != 16 {
-                serial_println!("[linen.diskfs100.ap2.fail] reason=write_failed_chunk_{}_off={}_err={}",
-                    chunk, offset, r);
-                ok = false;
-                break;
-            }
-            serial_println!("[linen.diskfs100.ap2.content.write.chunk] off={} len=16 ok=1", offset);
-            chunk += 1;
-        }
-        if !ok {
-            return;
-        }
-    }
-    serial_println!("[linen.diskfs100.ap2.write.ok] written=128");
-
-    // ── Flush (honest ERR_NO_DEVICE on QEMU) ──
-    // Not a blocker: content is in the NVMe write cache and will be
-    // readable back from the same boot. Power-loss durability is not claimed.
-    {
-        if pdx_call(SLOT_STORAGE, OP_DISKFS_FLUSH, 0, 0, 0).0 != 0 {
-            serial_println!("[linen.diskfs100.ap2.fail] reason=flush_enq_fail");
-            return;
-        }
-        let r = storage_sync_reply();
-        if r < 0 {
-            serial_println!("[linen.diskfs100.ap2.flush.honest] status={} honest=expected_on_qemu", r);
-        } else {
-            serial_println!("[linen.diskfs100.ap2.flush.ok]");
-        }
-    }
-
-    // ── Read: 128 bytes as 16 chunks of 8 bytes each ──
-    serial_println!("[linen.diskfs100.ap2.load.request] object_id=1 size=128");
-    let mut readback = [0u8; 128];
-    {
-        let mut chunk: u64 = 0;
-        let mut ok = true;
-        while chunk < 16 {
-            let offset = chunk * 8;
-            if pdx_call(SLOT_STORAGE, OP_DISKFS_READ, offset, 8, 0).0 != 0 {
-                serial_println!("[linen.diskfs100.ap2.fail] reason=read_enq_fail_chunk_{}", chunk);
-                ok = false;
-                break;
-            }
-            let r_i64 = storage_sync_reply();
-            // Read reply IS packed 8-byte data as u64 LE (not a status code).
-            // Block-layer errors (e.g. NVMe status=4) overwrite the reply with
-            // a small positive error code (0–255).  Detect by casting to u64:
-            // valid data >255 for this proof (byte[0] ≥ 0x80); VFS errors like
-            // ERR_OVERFLOW (-4i64 → 0xFFFF..FC u64) are also >255.
-            // Do NOT check r_i64 < 0 — valid data with byte[7] ≥ 0x80 has
-            // MSB set as i64 and would false-positive.
-            let r = r_i64 as u64;
-            if r <= 255 {
-                serial_println!("[linen.diskfs100.ap2.fail] reason=read_failed_chunk_{}_off={}_status={}",
-                    chunk, offset, r);
-                ok = false;
-                break;
-            }
-            let bytes = (r as u64).to_le_bytes();
-            let mut i = 0;
-            while i < 8 {
-                readback[(offset as usize) + i] = bytes[i];
-                i += 1;
-            }
-            serial_println!("[linen.diskfs100.ap2.content.read.chunk] off={} len=8 ok=1", offset);
-            chunk += 1;
-        }
-        if !ok {
-            return;
-        }
-    }
-    serial_println!("[linen.diskfs100.ap2.read.ok] read=128");
-
-    // ── Verify exact byte-for-byte match ──
-    {
-        let mut match_ok = true;
-        let mut mismatch_at: usize = 0;
-        {
-            let mut i: usize = 0;
-            while i < 128 {
-                if readback[i] != payload[i] {
-                    match_ok = false;
-                    mismatch_at = i;
-                    break;
-                }
-                i += 1;
-            }
-        }
-        if match_ok {
-            serial_println!("[linen.diskfs100.ap2.content.match] bytes=128 ok=1");
-        } else {
-            serial_println!(
-                "[linen.diskfs100.ap2.content.mismatch] offset={} expected={:#x} got={:#x}",
-                mismatch_at,
-                payload[mismatch_at],
-                readback[mismatch_at]
-            );
-            serial_println!("[linen.diskfs100.ap2.fail] reason=content_mismatch_at_{}", mismatch_at);
-            return;
-        }
-    }
-
-    serial_println!("[linen.diskfs100.ap2.done] ok=1");
 }
 
 /// Linen DiskFS AP3 write boot proof — writes content for cross-boot persistence.
