@@ -18,6 +18,8 @@ PINS = (
     ('timed', 'apps/spindle/src/main.rs', '6b168862631a088d087f0b137ddd337bba93b59169ae2a94605c8d32c6b86442'),  # x17-392 tree: Spindle earliest-timer idle sleep (#1323), 2026-12-07
     ('timed', 'servers/sexusb/src/main.rs', 'f33c306f6777f957612e2a0ec11f5972640fa112316560a02de46909f5dcce1d'),  # x17-392 tree: sexusb interrupt-driven xHCI idle wait (#1321), 2026-12-07
     ('timed', 'servers/sexnet/src/main.rs', 'a013964cfb1ed358e13cd00e49154b06740040d72de94411c120cf25bf640982'),  # x17-392 tree: sexnet Wi-Fi MSI-X/MSI + 64-tick idle sleep (#1324), 2026-12-07
+    ('timed', 'apps/spindle/src/main.rs', '764688aa4d8f1ab3431ee1d8575831b34fd694b49ac0b37e47110638f4a42a29'),  # Pass cached loop tick to TETHER.receive; bounded sys_wait_self_ticks(1..=64) wait loop unchanged, 2026-12-07
+
     ('timed', 'apps/spindle/src/main.rs', 'f005173b49f0e553d51d9b11cbf61ce979ca1d76925058c6ff53c622df1560d7'),  # Main loop sleeps via bounded sys_wait_self_ticks(1..=64) computed from earliest subsystem timer and wakes immediately on any incoming PDX message, 2026-12-07
 
     ('timed', 'apps/spindle/src/main.rs', '2732ab771350b7fba1b396d809b1241de32fccd0b82f738115b6c77f9c535634'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) (keeping TETHER.in_call() on fast path) and wakes immediately on any incoming PDX message, 2026-12-07
