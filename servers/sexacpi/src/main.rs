@@ -352,12 +352,17 @@ fn cstates(aml: &Aml, cpu: &AmlName) -> (Vec<(u8, u16, u32)>, Option<CstDiag>) {
         if state.len() < 4 { continue; }
         let Object::Buffer(reg) = &*state[0] else { continue };
         let (Some(kind), Some(latency)) = (int_of(&state[1]), int_of(&state[2])) else { continue };
-        if entries == 0 && reg.len() >= 6 { first = (reg[3], reg[4], reg[5], kind, latency); }
+        let (space, width, offset) = if reg.len() >= 6 { (reg[3], reg[4], reg[5]) } else { (0, 0, 0) };
+        if entries == 0 && reg.len() >= 6 { first = (space, width, offset, kind, latency); }
+        let idx = entries;
         entries += 1;
         // Generic register descriptor: 0x82, len(2), space, width, offset, access, address(8).
-        if reg.len() < 12 || reg[0] != 0x82 || reg[3] != 0x7F || reg[4] != 1 || reg[5] != 2 { continue; }
-        let hint = u32::from_le_bytes([reg[7], reg[8], reg[9], reg[10]]);
-        if kind >= 2 && latency <= 1000 { out.push((kind as u8, latency as u16, hint)); }
+        let ffh = reg.len() >= 12 && reg[0] == 0x82 && space == 0x7F && width == 1 && offset == 2;
+        let hint = if reg.len() >= 11 { u32::from_le_bytes([reg[7], reg[8], reg[9], reg[10]]) } else { 0 };
+        let accepted = ffh && kind >= 2 && latency <= u16::MAX as u64;
+        serial_println!("[sexacpi.cst.raw] index={} kind={} latency_us={} hint={:#x} space={:#x} width={} offset={} accepted={}",
+            idx, kind, latency, hint, space, width, offset, accepted as u8);
+        if accepted { out.push((kind as u8, latency as u16, hint)); }
     }
     let diag = if out.is_empty() {
         Some(CstDiag::Filtered { entries, first_space: first.0, first_width: first.1, first_offset: first.2, first_kind: first.3, first_latency: first.4 })
