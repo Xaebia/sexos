@@ -57,8 +57,10 @@ mod tests {
  fn tickless_sleep_caps_at_earliest_deadline_on_every_core() {
   assert_eq!(tickless_sleep_ms(1000, 1005, u64::MAX, 50), 5);
   assert_eq!(tickless_sleep_ms(1000, 1005, u64::MAX, 100), 5);
-  assert_eq!(tickless_sleep_ms(1000, 1020, 1003, 100), 3);
-  assert_eq!(tickless_sleep_ms(1000, 1000, u64::MAX, 100), 1);
+  // Local deferred deadline (worker/record poll) earlier than global wait wins.
+  assert_eq!(tickless_sleep_ms(1000, 1020, 1003, 50), 3);
+  assert_eq!(tickless_sleep_ms(1000, u64::MAX, 1007, 100), 7);
+  // Due or overdue deadline wakes in 1 ms.
   assert_eq!(tickless_sleep_ms(1000, 990, u64::MAX, 100), 1);
   assert_eq!(tickless_sleep_ms(1000, u64::MAX, u64::MAX, 50), 50);
   assert_eq!(tickless_sleep_ms(1000, u64::MAX, u64::MAX, 100), 100);

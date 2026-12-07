@@ -195,16 +195,28 @@ fn wake_at(table: &mut Table, target: u32, at: u64, most: u64) -> u64 {
 
 /// Core 0's timer, every tick: timed waits whose deadline has passed wake up. Skipped
 /// if the table is busy; the next tick looks again.
+static EARLIEST_DEADLINE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+pub fn earliest_deadline() -> u64 { EARLIEST_DEADLINE.load(Ordering::Acquire) }
+
 pub fn poll(now: u64) {
+    if now < EARLIEST_DEADLINE.load(Ordering::Acquire) { return; }
     let Some(mut table) = TABLE.try_lock() else { return };
+    EARLIEST_DEADLINE.store(u64::MAX, Ordering::Release);
+    let mut next_earliest = u64::MAX;
     let mut i = 0;
     while i < table.waiters.len() {
         let task = table.waiters[i].task;
         if unsafe { (*task).wait_deadline.take_due(now) }.is_some() {
             table.waiters.swap_remove(i);
             crate::scheduler::unpark_thread(task);
-        } else { i += 1; }
+        } else {
+            if let Some(d) = unsafe { (*task).wait_deadline.peek() } {
+                if d < next_earliest { next_earliest = d; }
+            }
+            i += 1;
+        }
     }
+    if next_earliest != u64::MAX { EARLIEST_DEADLINE.fetch_min(next_earliest, Ordering::AcqRel); }
 }
 
 /// Syscall 83. May not return (EXIT, or WAIT that sleeps).
@@ -254,7 +266,9 @@ pub fn call(regs: &mut crate::interrupts::SyscallRegs, op: u64, a: u64, b: u64, 
                     (*current).wait_deadline.cancel();
                     if c != 0 {
                         let ticks = c.min(crate::scheduler::self_wait::MAX_TICKS);
-                        (*current).wait_deadline.arm(crate::interrupts::TICKS.load(Ordering::Relaxed), ticks);
+                        if let Some(d) = (*current).wait_deadline.arm(crate::apic::sync_ticks(), ticks) {
+                            EARLIEST_DEADLINE.fetch_min(d, Ordering::AcqRel);
+                        }
                     }
                 }
             }
