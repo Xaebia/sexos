@@ -132,10 +132,11 @@ pub fn page(pool: &mut DmaRegionPool, pages: u64) -> Result<(u64, u64), Failure>
 /// not drained yet, so the loop must look again before its long idle wait.
 pub static SLEPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn sleep_ticks(ticks: u64) {
-    SLEPT.store(true, core::sync::atomic::Ordering::Relaxed);
     let end = sex_pdx::get_ticks().saturating_add(ticks);
     loop {
-        let _ = sex_pdx::device::irq_take();
+        if sex_pdx::device::irq_take() != 0 {
+            SLEPT.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         let now = sex_pdx::get_ticks();
         if now >= end { return; }
         let _ = sex_pdx::sys_wait_self_ticks(end - now);
@@ -289,6 +290,14 @@ impl Xhci {
     pub fn doorbell(&self, target: u32, value: u32) {
         unsafe { core::arch::asm!("sfence"); }
         mmio_write32(self.db, target as u64 * 4, value);
+    }
+
+    /// Acknowledge the interrupter so edge-triggered MSI/MSI-X fires again on the next
+    /// event: W1C USBSTS.EINT, W1C IMAN.IP (keeping IMAN.IE), and clear ERDP.EHB.
+    pub fn ack_interrupt(&self) {
+        mmio_write32(self.op, 0x04, 1 << 3);
+        mmio_write32(self.rt + 0x20, 0x00, 0x3);
+        write64(self.rt + 0x20, 0x18, (self.ev_phys + self.ev_idx as u64 * 16) | (1 << 3));
     }
 
     fn next_hw_event(&mut self) -> Option<Event> {

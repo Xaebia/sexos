@@ -138,11 +138,11 @@ class SourceBoundSelfWaitTests(unittest.TestCase):
         self.assertIn(wait_fingerprint(name,data+b'\npub mod another_service;\n'),APPROVED_TIMED_WAIT_SOURCES[name])
         self.assertNotIn(wait_fingerprint(name,data+b'\npub fn f()->u64{0}\n'),APPROVED_TIMED_WAIT_SOURCES[name])
 
-    def test_quiet_usb_32_is_only_allowed_with_exact_reviewed_predicate(self):
-        usb='[scheduler.self_wait.park] task=5 ticks=32 deadline=200 count=2\n'
+    def test_quiet_usb_64_is_only_allowed_with_exact_reviewed_predicate(self):
+        usb='[scheduler.self_wait.park] task=5 ticks=64 deadline=200 count=2\n'
         self.assertFalse(inspect(SAMPLED+usb)['ok'])
         self.assertTrue(self.check(SAMPLED+usb)['ok'])
-        for bad in (usb.replace('ticks=32','ticks=31'),usb.replace('task=5','task=7')):
+        for bad in (usb.replace('ticks=64','ticks=63'),usb.replace('task=5','task=7')):
             self.assertFalse(self.check(SAMPLED+bad)['ok'])
 
     def test_changed_cancellation_interrupt_clock_quiet_and_deadline_sources_fail_closed(self):
@@ -166,7 +166,7 @@ class SourceBoundSelfWaitTests(unittest.TestCase):
             ('crates/sex-pdx/src/lib.rs','inlateout("rax") SYSCALL_GET_TICKS => ret','inlateout("rax") 99u64 => ret'),
             ('servers/sexnet/src/main.rs','let before=sex_pdx::get_ticks();','let before=0;'),
             ('servers/sexnet/src/main.rs','sex_pdx::sys_wait_self_ticks(2).expect','sex_pdx::sys_wait_self_ticks(1).expect'),
-            ('servers/sexusb/src/main.rs','let quiet = irq && !queued && !usb.changed && !slept && !usb.ether_active() && !usb.bt_hid_active() && !usb.uvc_active();',
+            ('servers/sexusb/src/main.rs','let quiet = irq && !queued && !usb.changed && !slept && !bolt_active && !usb.ether_active() && !usb.bt_hid_active() && !usb.uvc_active();',
              'let quiet = true;'),
         ]
         with tempfile.TemporaryDirectory()as directory:
