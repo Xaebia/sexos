@@ -1,0 +1,30 @@
+# PR 1283: unify 16 hand-rolled SHA-256 copies onto locked sha2 crate.
+# Covers Bell's hotswap server path, HTTPS fetch, and opening a page in Kaleidoscope.
+name = "pr-1283"
+about = "SHA-256 unification: sexbell hotswap check and opening a page"
+proof = "P3"
+
+[[step]]
+send = "hotswap sexbell"
+wait = 6
+expect = ['hotswap: sexbell -> pd=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "fetch https://example.com/ pr1283.html"
+wait = 30
+expect = ['Saved \d+ bytes']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run kaleidoscope https://example.com/"
+wait = 15
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexbell']
+
+[[step]]
+shot = "pr-1283-page.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexbell', 'kaleidoscope']
