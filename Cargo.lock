@@ -415,8 +415,11 @@ name = "assuit"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "sex-font",
+ "sex-icons",
  "sex-office",
  "sex-std",
+ "sex-theme",
  "sha2 0.10.9",
  "wordcraft-engine",
 ]
@@ -9635,6 +9638,13 @@ name = "sex-acp"
 version = "0.1.0"
 
 [[package]]
+name = "sex-amd-pm"
+version = "0.1.0"
+dependencies = [
+ "acpi",
+]
+
+[[package]]
 name = "sex-app"
 version = "0.1.0"
 dependencies = [
@@ -9901,6 +9911,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-hda-realtek"
+version = "0.1.0"
+
+[[package]]
 name = "sex-hid-touch"
 version = "0.1.0"
 
@@ -10027,6 +10041,7 @@ dependencies = [
  "sex-hwdb",
  "sex-idle",
  "sex-iommu",
+ "sex-kernel-rules",
  "sex-pcipm",
  "sex-pdx",
  "sex-program-rules",
@@ -10043,6 +10058,10 @@ dependencies = [
 
 [[package]]
 name = "sex-kernel-arm64"
+version = "0.1.0"
+
+[[package]]
+name = "sex-kernel-rules"
 version = "0.1.0"
 
 [[package]]
@@ -10161,6 +10180,8 @@ name = "sex-office"
 version = "0.1.0"
 dependencies = [
  "sex-font",
+ "sex-icons",
+ "sex-pdx",
 ]
 
 [[package]]
@@ -10502,6 +10523,7 @@ version = "0.1.0"
 dependencies = [
  "acpi",
  "linked_list_allocator",
+ "sex-amd-pm",
  "sex-hotplug",
  "sex-hwdb",
  "sex-i2c-dw",
@@ -10515,6 +10537,7 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "sex-acp",
+ "sex-hda-realtek",
  "sex-pdx",
  "sex-rt721",
  "sex-sof",
@@ -10816,6 +10839,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11072,7 +11105,10 @@ dependencies = [
 [[package]]
 name = "soma-core"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/soma?rev=fde27f713de97e311ab94b9cf8c04e34169660e0#fde27f713de97e311ab94b9cf8c04e34169660e0"
+source = "git+https://github.com/xirtus/soma?rev=424123fb99d00522e7622ebb0e67b061457b0521#424123fb99d00522e7622ebb0e67b061457b0521"
+dependencies = [
+ "ed25519-dalek",
+]
 
 [[package]]
 name = "spellbook"
@@ -12295,6 +12331,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

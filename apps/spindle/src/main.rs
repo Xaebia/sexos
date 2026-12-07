@@ -114,6 +114,7 @@ mod silk_command;
 mod sweep_math;
 mod sweep_command;
 mod power_command;
+mod score_command;
 mod play_command;
 static mut HISTORY_STATUS:sex_pdx::spindle_status::Publisher=sex_pdx::spindle_status::Publisher::new(0,0);
 static mut HISTORY_IO:history_persistence::Client=history_persistence::Client::new();
@@ -871,6 +872,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"play"=>{unsafe{play_command::PLAY.command(args,sb);}true},
         b"sweep"=>{sweep_command::command(args,sb);true},
         b"power"=>{power_command::power_command(sb);true},
+        b"score"=>{score_command::command(args,sb);true},
         // Restarts the machine (Files flushes first): after `update`, to try the new slot.
         b"restart"=>{match sex_pdx::power::request(sex_pdx::power::RESTART){Ok(())=>{sex_pdx::serial_record!("[spindle.restart] ok=1");sb.push(b"Restarting...");}Err(e)=>{sex_pdx::serial_record!("[spindle.restart] ok=0 status={:#x}",e);sb.push(b"restart: not allowed or busy");}}true},
         b"profile"=>{power_command::profile_command(args,sb);true},
@@ -925,6 +927,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  tether HOST[:PORT]|off|sweep  stream Spindle to tether_host.py or run Wi-Fi sweep");
             sb.push(b"  sweep sched|ipc|nvme|all  real-hardware syscall, IPC v2, and NVMe read benchmarks");
             sb.push(b"  power | profile [NAME] | fan  ACPI sensors, AWCC fan RPMs, and thermal profiles");
+            sb.push(b"  score [boot|mem|idle|power|launch NAME TAG]  numbers for the x17 vs Linux scoreboard");
             sb.push(b"  about        Spindle version + identity");
             sb.push(b"  route        input/surface route info");
             sb.push(b"  close        session lifecycle status");

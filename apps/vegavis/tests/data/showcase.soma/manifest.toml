@@ -1,0 +1,6 @@
+schema = "soma.manifest/0.1"
+bundle = "coder"
+active_epoch = 3
+active_epoch_hash = "blake3:58a2723942a88c108c48edffbd714051301603451ba8586a77fe3be5a794522a"
+previous_epoch = 4
+updated_at = "2026-12-05T08:42:00Z"

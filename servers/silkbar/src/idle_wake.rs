@@ -13,7 +13,7 @@
 
 /// Responsive sleep interval when active, booting, or on synthetic/stalled ticks.
 pub const ACTIVE_WAIT_TICKS: u64 = 8;
-/// Maximum quiet sleep interval, matching `kernel/src/self_wait.rs::MAX_TICKS`.
+/// Maximum quiet sleep interval, matching `crates/sex-kernel-rules/src/self_wait.rs::MAX_TICKS`.
 pub const QUIET_MAX_WAIT_TICKS: u64 = 64;
 
 /// Snapshot of SilkBar's current loop activity used to choose the next sleep interval.

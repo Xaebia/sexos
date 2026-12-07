@@ -177,20 +177,21 @@ run_stage() {
           --target "$effective_target" \
           --profile "${stage_profile:-release}"
       }
-      # Saved seed: the clean layout the last search found sits next to the binary (it
-      # rides the target cache). Build at that layout first: when the binary comes out
-      # byte for byte as it was, nothing it is made of changed and the search from 0
-      # would end at the same seed, so it is skipped (no relinks, and for services no
-      # rebuild of every crate under other RUSTFLAGS). Anything else searches from 0,
-      # so the result never depends on what the cache held.
-      local seed=0 seedfile="$src.layout-seed" saved="" before=""
+      # Sticky seed: the last clean layout is saved next to the binary (it rides the
+      # target cache) and tried first; only when the code holds a refused byte there
+      # does the search start again from the default layout. A new commit nearly always
+      # changes a binary, so searching from 0 every run paid every failed layout again
+      # (and for services a rebuild of every crate under other RUSTFLAGS). Same cache
+      # lineage, same seed, so version-to-version diffs stay meaningful.
+      local seed=0 seedfile="$src.layout-seed" saved=""
       saved="$(cat "$seedfile" 2>/dev/null || true)"
-      if [[ $saved =~ ^[1-9][0-9]*$ && -f $src ]]; then
-        before="$(sha256sum "$src" | cut -d' ' -f1)"
+      if [[ $saved =~ ^[1-9][0-9]*$ ]]; then
         layout_build "$saved"
-        if [[ "$(sha256sum "$src" | cut -d' ' -f1)" == "$before" ]] && python3 scripts/key_bytes.py "$src" >/dev/null; then
-          echo "[layout] $src: unchanged at saved SEX_LAYOUT_SEED=$saved"
+        if python3 scripts/key_bytes.py "$src" >/dev/null; then
+          echo "[layout] $src: clean at saved SEX_LAYOUT_SEED=$saved"
           seed=-1
+        else
+          echo "[layout] $src: saved SEX_LAYOUT_SEED=$saved no longer clean, searching again"
         fi
       fi
       if [[ $seed -eq 0 ]]; then

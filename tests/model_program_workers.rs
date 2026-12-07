@@ -23,7 +23,7 @@ fn production_wait_protocol_still_matches_model() {
         assert!(source.contains(part), "worker protocol changed: {part}");
     }
     assert!(source.contains("c.min(crate::scheduler::self_wait::MAX_TICKS)"));
-    assert!(include_str!("../kernel/src/self_wait.rs").contains("pub const MAX_TICKS:u64=64;"));
+    assert!(include_str!("../crates/sex-kernel-rules/src/self_wait.rs").contains("pub const MAX_TICKS:u64=64;"));
 }
 
 #[test]

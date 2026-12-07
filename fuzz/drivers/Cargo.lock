@@ -382,6 +382,10 @@ name = "sex-gpu-nv"
 version = "0.1.0"
 
 [[package]]
+name = "sex-hda-realtek"
+version = "0.1.0"
+
+[[package]]
 name = "sex-hid-touch"
 version = "0.1.0"
 
@@ -473,6 +477,7 @@ dependencies = [
  "p256",
  "sex-gpu-intel",
  "sex-gpu-nv",
+ "sex-hda-realtek",
  "sex-hid-touch",
  "sex-i2c-dw",
  "sex-imsm",

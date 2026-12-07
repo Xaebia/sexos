@@ -27,6 +27,18 @@ impl Mmio for Bar {
         unsafe { ((self.va + off as u64) as *mut u32).write_volatile(v) }
     }
 }
+impl sex_gpu_amd::atom::Host for Bar {
+    fn delay_us(&mut self, us: u32) { delay_us(us) }
+    fn register_dwords(&self) -> u32 { (self.len / 4) as u32 }
+}
+
+/// Wait about `us` microseconds: whole milliseconds sleep on the timer, the
+/// rest spins against the 1 ms tick (as Intel's path does).
+fn delay_us(us: u32) {
+    if us >= 1000 { let _ = sex_pdx::sys_wait_self_ticks(us.div_ceil(1000) as u64); return; }
+    let t0 = sex_pdx::get_ticks();
+    for i in 0..us.saturating_mul(400) { core::hint::spin_loop(); if i % 4096 == 0 && sex_pdx::get_ticks() > t0 + 1 { break; } }
+}
 
 /// Print the receipt. Returns false when no known AMD display engine was leased.
 pub fn report() -> bool {
@@ -149,12 +161,32 @@ fn wiring(bar: &mut Bar) {
     unsafe { WIRED = Some(Wired { paths, count, watch }); }
 }
 
-/// A plugged external DisplayPort sink: its DPCD and EDID over its AUX line.
-/// HDMI's EDID needs the DC_I2C engine, which comes with the modeset slice.
+/// A plugged external sink: a DisplayPort monitor's DPCD and EDID over its
+/// AUX line; an HDMI sink's EDID over its DDC line through DC's I2C engine
+/// (that writes engine registers, so only with [`MODESET`]).
 fn sink(bar: &mut Bar, index: usize, p: &vbios::Path) {
     let Some(ch) = p.ddc.map(|d| d as u32) else { return };
+    if p.connector == vbios::Connector::Hdmi {
+        if !MODESET {
+            sex_pdx::serial_record!("[display.amd.sink] index={} kind={} edid=ddc_gated_by_modeset", index, p.connector.name());
+            return;
+        }
+        let mut edid = [0u8; EDID_BYTES];
+        match ddc::read_edid(bar, ddc::Line { line: ch, crystal_khz: CRYSTAL_KHZ }, &mut edid) {
+            Ok(len) => {
+                let id = u16::from_be_bytes([edid[8], edid[9]]);
+                let l = |s: u16| (b'A' - 1 + (s & 0x1f) as u8) as char;
+                let caps = infoframe::parse_cta(&edid[..len]);
+                sex_pdx::serial_record!("[display.amd.sink.edid] index={} ddc={} bytes={} vendor={}{}{} product={:#06x} hdmi={} scdc={} lte_340_scramble={} qs={}",
+                    index, ch, len, l(id >> 10), l(id >> 5), l(id), u16::from_le_bytes([edid[10], edid[11]]), caps.is_hdmi as u8,
+                    caps.scdc_present as u8, caps.lte_340_scramble as u8, caps.qs as u8);
+            }
+            Err(e) => sex_pdx::serial_record!("[display.amd.sink.edid] index={} ddc={} error={:?}", index, ch, e),
+        }
+        return;
+    }
     if p.connector != vbios::Connector::DisplayPort {
-        sex_pdx::serial_record!("[display.amd.sink] index={} kind={} edid=later_dc_i2c", index, p.connector.name());
+        sex_pdx::serial_record!("[display.amd.sink] index={} kind={} edid=not_read", index, p.connector.name());
         return;
     }
     match aux::caps(bar, ch) {
@@ -183,17 +215,44 @@ pub fn poll_hotplug() {
         let plugged = on & 1 << b != 0;
         sex_pdx::serial_record!("[display.amd.hotplug] index={} kind={} plugged={}", i, p.connector.name(), plugged as u8);
         if plugged && !p.is_panel() { sink(&mut bar, i, &p); }
+        if MODESET && !p.is_panel() {
+            if let Some(amd) = unsafe { (*core::ptr::addr_of_mut!(crate::AMD)).as_mut() } {
+                if plugged { amd.clone_to(i, &p); } else { amd.unplugged(i); }
+            }
+        }
     }
 }
 
+use sex_gpu_amd::cmdtable::Bios;
+use sex_gpu_amd::modeset::{self, Clocks, Ctx, Hdmi, Lit, Panel, Request};
+use sex_gpu_amd::pipe::Template;
 use sex_gpu_amd::scanout::{self, Placement};
 use sex_gpu_amd::takeover::{Chain, Cursor};
-use sex_gpu_amd::Asic;
+use sex_gpu_amd::wire::{self, Mirror, Scanout};
+use sex_gpu_amd::{ddc, infoframe, Asic};
 
 /// Native takeover (own flipped buffers and cursor plane in the carve-out) on a
 /// Ryzen APU. Off until the ASUS TUF A14's first `[display.amd.*]` receipt and
 /// `[boot.display.amd_scanout]` line are checked; `report()` always runs.
 pub const TAKEOVER: bool = false;
+
+/// Native modesets (slice A5d), a second gate inside [`TAKEOVER`]: the panel
+/// is set to its EDID's preferred mode when firmware runs another timing
+/// (seamless otherwise), and a plugged external sink is lit in clone mode on
+/// the next free pipe, scanning Display's own buffers. Off until the A14's
+/// takeover receipt is checked; every guess it rests on is in
+/// docs/handoff/ledger/2026-12-06-amd-display-a5d-wire.md.
+pub const MODESET: bool = false;
+/// MPC's segment base (IP discovery is not leased to Display; ledger G2).
+const SEG3: u32 = sex_gpu_amd::dcn35::SEG3_GUESS;
+/// The VBIOS crystal, only used if firmware left the I2C timebase divider at 0 (ledger G5).
+const CRYSTAL_KHZ: u32 = 48_000;
+/// EDID bytes read over DDC: the base block and up to three extensions.
+const EDID_BYTES: usize = 512;
+
+/// A head lit in clone mode.
+#[derive(Clone, Copy)]
+struct External { index: usize, lit: Lit, mirror: Mirror, shown: bool }
 
 /// Register reads a single wait may spend before sleeping a tick.
 const LATCH_READS: u32 = 64;
@@ -216,6 +275,8 @@ pub struct Amd {
     behind: (usize, usize),
     /// Refresh control: firmware's raster and pixel clock, the total running now.
     rate: Option<Rate>,
+    /// The clone head, when MODESET lit one.
+    external: Option<External>,
 }
 
 #[derive(Clone, Copy)]
@@ -270,7 +331,7 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
     let cursor = Cursor::new(&mut bar, &asic, &chain, 64, place.display_at(2));
     sex_pdx::serial_record!("[display.amd.takeover] takeover=1 otg={} pipes={} width={} height={} stride={} buffers={:#x},{:#x} firmware_surface={:#x} cursor_plane={} source=boot_copy modeset=0",
         chain.otg, chain.pipes.iter().flatten().count(), width, height, place.stride, buffers[0], buffers[1], chain.firmware, cursor.is_some() as u8);
-    let mut amd = Amd { bar, asic, chain, cursor, cursor_scale: 0, va: so.virtual_address, place, height: h, width: w, behind: (0, 0), rate: None };
+    let mut amd = Amd { bar, asic, chain, cursor, cursor_scale: 0, va: so.virtual_address, place, height: h, width: w, behind: (0, 0), rate: None, external: None };
     let o = readout::read_otg(&mut amd.bar, &asic, amd.chain.otg);
     let (htotal, vtotal) = (o.h.total_minus_1 + 1, o.v.total_minus_1 + 1);
     let saved = refresh::save(&mut amd.bar, &asic, amd.chain.otg);
@@ -291,7 +352,18 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
     }
     // The panel's fastest rate: firmware's own timing on every panel seen so far.
     if amd.rate.is_some() { let _ = amd.set_refresh(0); }
+    if MODESET { amd.panel_mode(); }
     Ok(amd)
+}
+
+/// The VBIOS copy BOOT granted and the board's paths (from `wiring`).
+fn rom_image() -> Option<&'static [u8]> {
+    let view = sex_pdx::memory_region_full_view(df::AMD_VBIOS_SLOT, m::QUERY_VIEW | m::READ).ok()?;
+    Some(unsafe { core::slice::from_raw_parts(view.virtual_address as *const u8, view.length as usize) })
+}
+fn wired_path(pred: impl Fn(&vbios::Path) -> bool) -> Option<(usize, vbios::Path)> {
+    let w = unsafe { (*core::ptr::addr_of!(WIRED)).as_ref() }?;
+    w.paths[..w.count].iter().copied().enumerate().find(|(_, p)| pred(p))
 }
 
 impl Amd {
@@ -309,6 +381,10 @@ impl Amd {
             let _ = sex_pdx::sys_wait_self_ticks(1);
         }
         let back = back?;
+        if let Some(ext) = self.external.filter(|e| e.shown) {
+            // The clone head must have left the back buffer too (bounded: never blocks the panel).
+            let _ = ext.mirror.wait(&mut self.bar, &self.asic, LATCH_READS);
+        }
         let (first, end) = self.behind;
         if end > first {
             let row = self.place.stride;
@@ -326,6 +402,9 @@ impl Amd {
         let end = end.min(self.height);
         if end > first { flush(self.buffer(back) + first as u64 * self.place.stride, (end - first) as u64 * self.place.stride); }
         self.chain.flip(&mut self.bar, &self.asic).map_err(|_| "flip")?;
+        if let Some(ext) = self.external.filter(|e| e.shown) {
+            let _ = ext.mirror.flip(&mut self.bar, &self.asic, self.chain.buffers[self.chain.front]);
+        }
         self.behind = (first, end);
         let n = self.chain.flips;
         if n <= 4 || n % 256 == 0 {
@@ -399,6 +478,140 @@ impl Amd {
     fn vertical_total(&mut self, r: &Rate, vt: u32) -> Result<(), refresh::Refusal> {
         if vt == r.boot_vtotal { refresh::restore(&mut self.bar, &self.asic, self.chain.otg, &r.saved, 400_000) }
         else { refresh::apply(&mut self.bar, &self.asic, self.chain.otg, vt, 400_000) }
+    }
+
+    /// The surface the heads scan now (display address space).
+    fn scanout(&self) -> Scanout {
+        Scanout { address: self.chain.buffers[self.chain.front], pitch_px: self.place.stride as u32 / 4, width: self.width as u32, height: self.height as u32 }
+    }
+
+    /// Run `f` with the VBIOS command tables and an AUX engine (slice A5d).
+    fn with_ctx<R>(&mut self, aux: u32, f: impl FnOnce(&mut Ctx<'_, '_, '_, Bar, modeset::Engine>, &Asic) -> R) -> Option<R> {
+        let image = rom_image()?;
+        let rom = vbios::Rom::parse(image).ok()?;
+        let (cmds, data) = rom.master_tables();
+        let mut scratch = [0u32; 64];
+        let mut work = [0u32; 256];
+        let mut bios = Bios::new(sex_gpu_amd::atom::Interpreter::new(image, cmds, data), &mut scratch, &mut work, 200_000);
+        let mut engine = modeset::Engine(aux);
+        let asic = self.asic;
+        let mut ctx = Ctx::new(&mut self.bar, &mut bios, &mut engine, Panel::LIT);
+        Some(f(&mut ctx, &asic))
+    }
+
+    /// The panel at its EDID's preferred mode: nothing to do when firmware runs
+    /// it already (seamless boot); a modeset when the size matches Display's
+    /// buffers; otherwise firmware's mode stays.
+    fn panel_mode(&mut self) {
+        let mut edid = [0u8; 256];
+        let Ok(len) = aux::read_edid(&mut self.bar, 0, &mut edid) else { return };
+        let Ok(pref) = sex_gpu_amd::edid::preferred(&edid[..len]) else { return };
+        let t = pref.timing;
+        if wire::seamless(&mut self.bar, &self.asic, self.chain.otg, &t) {
+            sex_pdx::serial_record!("[display.amd.modeset] head=panel seamless=1 width={} height={} refresh_mhz={}", t.h_active, t.v_active, t.refresh_mhz());
+            return;
+        }
+        let s = self.scanout();
+        if t.h_active != s.width || t.v_active != s.height {
+            sex_pdx::serial_record!("[display.amd.modeset] head=panel seamless=0 action=keep_firmware reason=size_differs preferred={}x{}", t.h_active, t.v_active);
+            return;
+        }
+        let Some((_, path)) = wired_path(|p| p.is_panel()) else { return };
+        let n = self.chain.pipes.iter().flatten().count() as u32;
+        let opps = [self.chain.pipes[0].unwrap_or(0), self.chain.pipes[1].unwrap_or(0)];
+        let Some(head) = wire::head_for(&path, self.chain.otg, opps, n) else { return };
+        let otg = self.chain.otg;
+        let o = readout::read_otg(&mut self.bar, &self.asic, otg);
+        let fw_khz = refresh::stream_pixel_khz(&mut self.bar, &self.asic, otg).unwrap_or(0);
+        let Some(fw) = wire::firmware_timing(&o, fw_khz) else { return };
+        let Some(dpref) = modeset::firmware_dprefclk_khz(&mut self.bar, otg) else { return };
+        let tpl = Template::read(&mut self.bar, opps[0]);
+        let sync = wire::borrowed_sync(&modeset::read_global_sync(&mut self.bar, otg), &t);
+        let req = Request { head, timing: t, sync, clocks: Clocks { dprefclk_khz: dpref } };
+        let lit = Lit { head, timing: fw, link: None };
+        let r = self.with_ctx(0, |ctx, asic| {
+            let sink = modeset::read_sink(ctx, true)?;
+            wire::light(ctx, asic, SEG3, Some(&lit), &req, Some(&sink), None, &s, &tpl)
+        });
+        match r {
+            Some(Ok(_)) => sex_pdx::serial_record!("[display.amd.modeset] head=panel seamless=0 width={} height={} refresh_mhz={} modeset=1", t.h_active, t.v_active, t.refresh_mhz()),
+            Some(Err(e)) => sex_pdx::serial_record!("[display.amd.modeset] head=panel modeset=0 step={} why={:?}", e.step, e.why),
+            None => sex_pdx::serial_record!("[display.amd.modeset] head=panel modeset=0 step=vbios"),
+        }
+    }
+
+    /// Light a plugged external sink as a clone of the panel.
+    fn clone_to(&mut self, index: usize, p: &vbios::Path) {
+        if let Some(ext) = self.external {
+            if ext.index != index { sex_pdx::serial_record!("[display.amd.clone] index={} refused=second_external", index); return; }
+        }
+        if p.connector != vbios::Connector::Hdmi {
+            // DP clone: the same flow with link training; not lit until a DP sink is on the bench.
+            sex_pdx::serial_record!("[display.amd.clone] index={} kind={} refused=dp_clone_untested", index, p.connector.name());
+            return;
+        }
+        let Some(line) = p.ddc.map(|d| ddc::Line { line: d as u32, crystal_khz: CRYSTAL_KHZ }) else { return };
+        let mut edid = [0u8; EDID_BYTES];
+        let Ok(len) = ddc::read_edid(&mut self.bar, line, &mut edid) else {
+            sex_pdx::serial_record!("[display.amd.clone] index={} refused=edid", index);
+            return;
+        };
+        let s = self.scanout();
+        let Some(mode) = wire::choose(&edid[..len], Some(&s)) else {
+            sex_pdx::serial_record!("[display.amd.clone] index={} refused=no_mode_fits", index);
+            return;
+        };
+        let t = mode.timing;
+        if let Some(ext) = self.external.as_mut() {
+            // HDMI teardown is not written: the head kept running; resume only at the same timing.
+            if ext.lit.timing != t {
+                sex_pdx::serial_record!("[display.amd.clone] index={} refused=hdmi_teardown_not_written", index);
+                return;
+            }
+            let tpl = Template::read(&mut self.bar, self.chain.pipes[0].unwrap_or(0));
+            let sync = modeset::read_global_sync(&mut self.bar, ext.lit.head.otg);
+            let r = wire::front_end(&mut self.bar, &self.asic, SEG3, &ext.lit.head, &t, &sync, &s, &tpl, false);
+            ext.shown = r.is_ok();
+            sex_pdx::serial_record!("[display.amd.clone] index={} resumed={}", index, ext.shown as u8);
+            return;
+        }
+        let Some(pipe) = wire::free_pipe(&mut self.bar, &self.asic) else {
+            sex_pdx::serial_record!("[display.amd.clone] index={} refused=no_free_pipe", index);
+            return;
+        };
+        if sex_gpu_amd::pipe::det_size(&mut self.bar, pipe) == 0 {
+            sex_pdx::serial_record!("[display.amd.clone] index={} pipe={} refused=det_unallocated", index, pipe);
+            return;
+        }
+        let Some(head) = wire::head_for(p, pipe, [pipe, 0], 1) else { return };
+        let caps = infoframe::parse_cta(&edid[..len]);
+        let vic = infoframe::vic(&t, &caps);
+        let hdmi = Hdmi { ddc: Some(line), sink: caps, avi: infoframe::avi(&t, vic, infoframe::limited_range(&caps, vic), caps.qs) };
+        let tpl = Template::read(&mut self.bar, self.chain.pipes[0].unwrap_or(0));
+        let sync = wire::borrowed_sync(&modeset::read_global_sync(&mut self.bar, self.chain.otg), &t);
+        let dpref = modeset::firmware_dprefclk_khz(&mut self.bar, self.chain.otg).unwrap_or(0);
+        let req = Request { head, timing: t, sync, clocks: Clocks { dprefclk_khz: dpref } };
+        let r = self.with_ctx(line.line, |ctx, asic| wire::light(ctx, asic, SEG3, None, &req, None, Some(&hdmi), &s, &tpl));
+        match r {
+            Some(Ok(lit)) => {
+                let mirror = Mirror::new(&head, &t);
+                self.external = Some(External { index, lit, mirror, shown: true });
+                sex_pdx::serial_record!("[display.amd.clone] index={} pipe={} otg={} dig={} width={} height={} pixel_khz={} vic={} scdc={} limited={} modeset=1",
+                    index, pipe, head.otg, head.dig, t.h_active, t.v_active, t.pixel_khz, vic, caps.scdc_present as u8, infoframe::limited_range(&caps, vic) as u8);
+            }
+            Some(Err(e)) => sex_pdx::serial_record!("[display.amd.clone] index={} modeset=0 step={} why={:?}", index, e.step, e.why),
+            None => sex_pdx::serial_record!("[display.amd.clone] index={} modeset=0 step=vbios", index),
+        }
+    }
+
+    /// The clone sink left: stop fetching for it (its OTG keeps running; HDMI teardown is not written).
+    fn unplugged(&mut self, index: usize) {
+        let Some(ext) = self.external.as_mut() else { return };
+        if ext.index != index || !ext.shown { return; }
+        let mirror = ext.mirror;
+        ext.shown = false;
+        mirror.blank(&mut self.bar);
+        sex_pdx::serial_record!("[display.amd.clone] index={} blanked=1", index);
     }
 
     /// Give the panel back to firmware's surface.

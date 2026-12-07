@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Unit tests of `kernel/src/fault_transaction.rs`, included there under `cfg(test)`.
+//! Unit tests of `crates/sex-kernel-rules/src/fault_transaction.rs`, included there under `cfg(test)`.
 use super::*;
 
 #[test]
