@@ -1,51 +1,39 @@
 {
- "version": 371,
- "branch": null,
- "base": "test/x17-370",
- "base_sha": "e519cb9188b101f6d8358448ff21cab4b1673404",
- "cutoff": "2026-12-06T07:48Z",
- "inputs": "b98633d629c4228e",
+ "version": 386,
+ "base": "test/x17-384",
+ "base_sha": "5555793f8d21a4ac91bdcc88fe70c3fc5f27e4c9",
+ "cutoff": "2026-12-07T08:13Z",
+ "branch": "test/x17-386",
  "series": [
   {
-   "name": "pr-1165",
-   "pr": 1165,
-   "check": null,
-   "head": "eeb0ac9ec41c0d1079d94de68a98b796bb46c2e0",
-   "commits": 5,
-   "skipped": 0,
-   "result": "dropped",
-   "why": "21ec627931 does not apply: crates/sex-std/src/sys.rs, docs/handoff/ledger/2026-12-05-net-ready-op.md, spec/abi_inputs.sha256"
+   "name": "pr-1270",
+   "pr": 1270,
+   "result": "in",
+   "check": "scripts/x17/checks/pr-1270.toml"
   },
   {
-   "name": "pr-1173",
-   "pr": 1173,
-   "check": null,
-   "head": "2e122d3eb58d0b46dd6124245f9e48c4a29d003d",
-   "commits": 1,
-   "skipped": 0,
-   "result": "dropped",
-   "why": "2e122d3eb5 does not apply: scripts/x17/run_checks.py, servers/silk-shell/src/boot_windows.rs"
+   "name": "pr-1273",
+   "pr": 1273,
+   "result": "in",
+   "check": "scripts/x17/checks/pr-1273.toml"
   },
   {
-   "name": "pr-1179",
-   "pr": 1179,
-   "check": null,
-   "head": "224ba52da6d35ccf79277f7ba236106d4270d10f",
-   "commits": 2,
-   "skipped": 0,
-   "result": "dropped",
-   "why": "407713bba7 does not apply: servers/sexusb/src/usb.rs"
+   "name": "pr-1274",
+   "pr": 1274,
+   "result": "in",
+   "check": "scripts/x17/checks/pr-1274.toml"
   },
   {
-   "name": "pr-1182",
-   "pr": 1182,
-   "check": null,
-   "head": "5eb0a4e2e1387c80e1887384069714e0dedfd191",
-   "commits": 2,
-   "skipped": 0,
-   "result": "dropped",
-   "why": "6c045c1486 does not apply: docs/perf/SCOREBOARD.md, scripts/bench_median.py"
+   "name": "pr-1275",
+   "pr": 1275,
+   "result": "in",
+   "check": "scripts/x17/checks/pr-1275.toml"
+  },
+  {
+   "name": "pr-1277",
+   "pr": 1277,
+   "result": "in",
+   "check": "scripts/x17/checks/pr-1277.toml"
   }
- ],
- "fixups": []
+ ]
 }

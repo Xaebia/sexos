@@ -1085,7 +1085,6 @@ pub extern "C" fn _start() -> ! {
                     if let Some(kind) = target_kind {
                         bounded(|| {
                             if let Some(a) = awcc.as_mut() { a.set_kind(aml, kind); }
-                            if let Some(a) = asus.as_mut() { a.set_kind(aml, kind); }
                         });
                     }
                     serial_println!(
