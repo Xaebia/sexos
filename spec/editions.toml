@@ -62,4 +62,7 @@ programs = [
 # Wired and virtio networks first: no Wi-Fi, sound DSP or NVIDIA firmware.
 firmware = []
 menu_drop = ["SexOS with NVIDIA GPU"]
-budget_mib = 60
+# 61 while master sits at 60.0: the L20 Hermit patches (memmap2, ctrlc, terminal_size, home)
+# made rg 42 KB (its map-read path is live now), fd and bat 7 KB each bigger. Back to 60
+# when the server tools are trimmed (editions thread).
+budget_mib = 61

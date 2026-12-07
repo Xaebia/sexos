@@ -64,3 +64,9 @@ port), bottom/yazi/helix (full-screen TUIs: need crossterm on SexOS), git itself
   checks the log ids, adds and commits on SexOS, then fetches a host commit.
 - One refused byte pattern (`e8 0f ae 28 ..`, a call displacement) shows at some layouts;
   sexbuild's layout seeds handle it (seed 2 is clean locally).
+- Merge-queue fixes (2026-12-07): a plain `eza` waited for file names on the console
+  because std's Hermit `is_terminal` is always false (hermit-abi); eza now asks sex-std's
+  `sys_isatty` for standard input. The Server edition went just over 60 MiB: the shared
+  Hermit patches made rg 42 KB (memmap2 maps by copying, so its slice search is live) and
+  fd and bat 7 KB each bigger (measured locally, master vs branch). spec/editions.toml
+  server budget is 61 MiB until the editions thread trims the server tools.
