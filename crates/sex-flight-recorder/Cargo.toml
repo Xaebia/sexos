@@ -1,0 +1,9 @@
+[package]
+name = "sex-flight-recorder"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Deterministic ring-3 server crash flight recorder and SXFR v1 binary replayer"
+
+[lib]
+path = "src/lib.rs"
