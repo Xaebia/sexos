@@ -83,38 +83,10 @@ impl From<JsonError> for ObsWsError {
     }
 }
 
-const B64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// Encodes arbitrary bytes into standard Base64 with `=` padding.
 pub fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i < input.len() {
-        let b0 = input[i];
-        let b1 = input.get(i + 1).copied();
-        let b2 = input.get(i + 2).copied();
-
-        let n0 = (b0 >> 2) & 0x3f;
-        let n1 = ((b0 & 0x03) << 4) | (b1.unwrap_or(0) >> 4);
-        let n2 = ((b1.unwrap_or(0) & 0x0f) << 2) | (b2.unwrap_or(0) >> 6);
-        let n3 = b2.unwrap_or(0) & 0x3f;
-
-        out.push(B64_ALPHABET[usize::from(n0)] as char);
-        out.push(B64_ALPHABET[usize::from(n1)] as char);
-        out.push(if b1.is_some() {
-            B64_ALPHABET[usize::from(n2)] as char
-        } else {
-            '='
-        });
-        out.push(if b2.is_some() {
-            B64_ALPHABET[usize::from(n3)] as char
-        } else {
-            '='
-        });
-        i += 3;
-    }
-    out
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(input)
 }
 
 /// Computes the OBS WebSocket v5 authentication response string:
