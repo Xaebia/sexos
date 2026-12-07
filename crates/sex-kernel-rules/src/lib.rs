@@ -7,6 +7,7 @@
 //! the mechanism that needs the machine (page tables, context switches, interrupts);
 //! host tests in `tests/` include these files directly and run them without one.
 #![cfg_attr(not(test), no_std)]
+extern crate alloc;
 
 pub mod boot_frame_reservations;
 pub mod console_font;
@@ -18,5 +19,6 @@ pub mod scheduler_deadline;
 pub mod scheduler_queue;
 pub mod self_wait;
 pub mod task_ownership;
+pub mod trap_elf_rules;
 pub mod va_allocator;
 pub mod views_rules;
