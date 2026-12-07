@@ -265,7 +265,7 @@ source_artifact = "target/x86_64-sex/release/sexfiles"
 dest_artifact = "iso_root/servers/sexfiles"
 # The encrypted home's AES and Wink's AES-GCM (phone sign-in): the software ones,
 # servers keep no SSE state. ChaCha20-Poly1305 (backup) the same way.
-rustflags = "--cfg aes_force_soft --cfg polyval_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft"
+rustflags = "--cfg aes_force_soft --cfg polyval_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg curve25519_dalek_backend=\"serial\""
 
 [[stage]]
 id = "build_spindle"
@@ -280,7 +280,7 @@ action = "cargo_manifest"
 manifest = "servers/sexnet/Cargo.toml"
 source_artifact = "target/x86_64-sex/release/sexnet"
 dest_artifact = "iso_root/servers/sexnet"
-rustflags = "--cfg aes_force_soft --cfg polyval_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft"
+rustflags = "--cfg aes_force_soft --cfg polyval_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg curve25519_dalek_backend=\"serial\""
 
 [[stage]]
 id = "build_kaleidoscope"
