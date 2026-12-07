@@ -1,0 +1,9 @@
+[package]
+name = "sex-display-fast"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "HDMI overlapping copy-engine strip scheduler, tear-free triple-buffer swapchain, direct-scanout gate, and 360 Hz vblank late-latching engine"
+
+[lib]
+path = "src/lib.rs"
