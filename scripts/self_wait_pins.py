@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '5a2c81e31228f136b32981541c1f5a82c9abaa222477b500fab8100dc55dab35'),  # TCP SYN/ACK/PSH+ACK Ethernet+IPv4+TCP framing moved to sex_net::frame (smoltcp::wire); receive loop and two-tick envelope unchanged, 2026-12-07
+
     ('timed', 'servers/sexnet/src/main.rs', '9956476279737d47e44c2e604dd8cd6896dec61d503b06f776fad9240c57c46a'),  # HTTP GET builder, status-line parser, and header terminator moved to sex_http::h1; receive loop and two-tick envelope unchanged, 2026-12-07
 
     ('timed', 'servers/sexnet/src/main.rs', 'ae573609b27c5c578cf61dfd1e684bfdeb9031dbf67bd28dfff6d0562c8977ac'),  # DNS wire moved to sex_net::dns_wire; receive loop and two-tick envelope unchanged, 2026-12-07

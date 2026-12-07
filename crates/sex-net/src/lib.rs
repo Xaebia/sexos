@@ -12,6 +12,7 @@ pub use smoltcp::socket::tcp::State;
 pub use smoltcp::iface::SocketStorage as Storage;
 pub use smoltcp::socket::udp::PacketMetadata as DnsMetadata;
 pub mod dns_wire;
+pub mod frame;
 pub mod v6config;
 pub mod dns_secure;
 pub mod firewall;

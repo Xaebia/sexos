@@ -373,6 +373,18 @@ unsafe fn proof_build(status: u32, bytes: u16, source: u8) {
     }
 }
 
+unsafe fn write_tcp_frame_volatile(
+    dst_va: u64,
+    spec: &sex_net::frame::Ipv4TcpFrame<'_>,
+) -> (u16, u16) {
+    let mut frame = [0u8; 512];
+    let (len, csum) = sex_net::frame::build_ipv4_tcp_frame(spec, &mut frame).unwrap_or((0, 0));
+    for (i, &b) in frame[..len].iter().enumerate() {
+        core::ptr::write_volatile((dst_va + i as u64) as *mut u8, b);
+    }
+    (len as u16, csum)
+}
+
 unsafe fn http_get_build(host: &[u8], path: &[u8]) -> usize {
     let dst = core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(HTTP_GET_BUF) as *mut u8, HTTP_GET_BUF_CAP);
     let Some(len) = sex_http::h1::write_get_request(dst, host, path, b"sexnet/phase-i") else {
@@ -2519,161 +2531,45 @@ pub extern "C" fn _start() -> ! {
                                     } else {
                                         [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
                                     };
-                                    unsafe {
-                                        // dst MAC: gateway or broadcast
-                                        core::ptr::write_volatile((tx_va + 0) as *mut u8, dst_mac[0]);
-                                        core::ptr::write_volatile((tx_va + 1) as *mut u8, dst_mac[1]);
-                                        core::ptr::write_volatile((tx_va + 2) as *mut u8, dst_mac[2]);
-                                        core::ptr::write_volatile((tx_va + 3) as *mut u8, dst_mac[3]);
-                                        core::ptr::write_volatile((tx_va + 4) as *mut u8, dst_mac[4]);
-                                        core::ptr::write_volatile((tx_va + 5) as *mut u8, dst_mac[5]);
-                                        // src MAC: NIC
-                                        core::ptr::write_volatile((tx_va + 6) as *mut u8, nic_mac[0]);
-                                        core::ptr::write_volatile((tx_va + 7) as *mut u8, nic_mac[1]);
-                                        core::ptr::write_volatile((tx_va + 8) as *mut u8, nic_mac[2]);
-                                        core::ptr::write_volatile((tx_va + 9) as *mut u8, nic_mac[3]);
-                                        core::ptr::write_volatile((tx_va + 10) as *mut u8, nic_mac[4]);
-                                        core::ptr::write_volatile((tx_va + 11) as *mut u8, nic_mac[5]);
-                                        core::ptr::write_volatile((tx_va + 12) as *mut u8, 0x08);
-                                        core::ptr::write_volatile((tx_va + 13) as *mut u8, 0x00);
-                                    }
-                                    // IPv4 header: src=10.0.2.15, dst=gateway, proto=6
-                                    let ipv4_total: u16 = 20 + 20; // IPv4 + TCP headers, no options
-                                    unsafe {
-                                        core::ptr::write_volatile((tx_va + 14) as *mut u8, 0x45); // ver=4 ihl=5
-                                        core::ptr::write_volatile((tx_va + 15) as *mut u8, 0x00); // DSCP+ECN
-                                        core::ptr::write_volatile((tx_va + 16) as *mut u8, ((ipv4_total >> 8) & 0xFF) as u8);
-                                        core::ptr::write_volatile((tx_va + 17) as *mut u8, (ipv4_total & 0xFF) as u8);
-                                        core::ptr::write_volatile((tx_va + 18) as *mut u8, 0x00); // ID=0
-                                        core::ptr::write_volatile((tx_va + 19) as *mut u8, 0x00);
-                                        core::ptr::write_volatile((tx_va + 20) as *mut u8, 0x00); // flags+frag
-                                        core::ptr::write_volatile((tx_va + 21) as *mut u8, 0x00);
-                                        core::ptr::write_volatile((tx_va + 22) as *mut u8, 64);  // ttl
-                                        core::ptr::write_volatile((tx_va + 23) as *mut u8, 6);   // proto=6 TCP
-                                        core::ptr::write_volatile((tx_va + 24) as *mut u8, 0x00); // csum placeholder
-                                        core::ptr::write_volatile((tx_va + 25) as *mut u8, 0x00);
-                                        core::ptr::write_volatile((tx_va + 26) as *mut u8, 10);  // src=10.0.2.15
-                                        core::ptr::write_volatile((tx_va + 27) as *mut u8, 0);
-                                        core::ptr::write_volatile((tx_va + 28) as *mut u8, 2);
-                                        core::ptr::write_volatile((tx_va + 29) as *mut u8, 15);
-                                        let rip = unsafe { TCP_REMOTE_IP };
-                                        core::ptr::write_volatile((tx_va + 30) as *mut u8, rip[0]);
-                                        core::ptr::write_volatile((tx_va + 31) as *mut u8, rip[1]);
-                                        core::ptr::write_volatile((tx_va + 32) as *mut u8, rip[2]);
-                                        core::ptr::write_volatile((tx_va + 33) as *mut u8, rip[3]);
-                                    }
-                                    // IPv4 checksum
-                                    {
-                                        let mut ipv4_sum = 0u32;
-                                        let mut ck = 0usize;
-                                        while ck < 10 {
-                                            let off = 14 + ck * 2;
-                                            let w_hi = unsafe { core::ptr::read_volatile((tx_va + off as u64) as *const u8) } as u16;
-                                            let w_lo = unsafe { core::ptr::read_volatile((tx_va + off as u64 + 1) as *const u8) } as u16;
-                                            ipv4_sum += ((w_hi << 8) | w_lo) as u32;
-                                            ck += 1;
-                                        }
-                                        while (ipv4_sum >> 16) != 0 {
-                                            ipv4_sum = (ipv4_sum & 0xFFFF) + (ipv4_sum >> 16);
-                                        }
-                                        let ipv4_csum = !(ipv4_sum as u16);
-                                        unsafe {
-                                            core::ptr::write_volatile((tx_va + 24) as *mut u8, ((ipv4_csum >> 8) & 0xFF) as u8);
-                                            core::ptr::write_volatile((tx_va + 25) as *mut u8, (ipv4_csum & 0xFF) as u8);
-                                        }
-                                    }
-                                    // TCP header
+                                    // Build Ethernet + IPv4 + TCP SYN frame via `sex_net::frame` (smoltcp::wire).
+                                    let ipv4_total: u16 = 20 + 20;
                                     let local_port = unsafe { TCP_LOCAL_PORT };
                                     let remote_port = unsafe { TCP_REMOTE_PORT };
                                     let local_seq = unsafe { TCP_LOCAL_SEQ };
-                                    let data_offset: u8 = 5; // 20-byte header, no options
-                                    let tcp_flags: u8 = 0x02; // SYN
-                                    unsafe {
-                                        core::ptr::write_volatile((tx_va + 34) as *mut u8, ((local_port >> 8) & 0xFF) as u8);
-                                        core::ptr::write_volatile((tx_va + 35) as *mut u8, (local_port & 0xFF) as u8);
-                                        core::ptr::write_volatile((tx_va + 36) as *mut u8, ((remote_port >> 8) & 0xFF) as u8);
-                                        core::ptr::write_volatile((tx_va + 37) as *mut u8, (remote_port & 0xFF) as u8);
-                                        core::ptr::write_volatile((tx_va + 38) as *mut u8, ((local_seq >> 24) & 0xFF) as u8);
-                                        core::ptr::write_volatile((tx_va + 39) as *mut u8, ((local_seq >> 16) & 0xFF) as u8);
-                                        core::ptr::write_volatile((tx_va + 40) as *mut u8, ((local_seq >> 8) & 0xFF) as u8);
-                                        core::ptr::write_volatile((tx_va + 41) as *mut u8, (local_seq & 0xFF) as u8);
-                                        // ack=0
-                                        core::ptr::write_volatile((tx_va + 42) as *mut u8, 0x00);
-                                        core::ptr::write_volatile((tx_va + 43) as *mut u8, 0x00);
-                                        core::ptr::write_volatile((tx_va + 44) as *mut u8, 0x00);
-                                        core::ptr::write_volatile((tx_va + 45) as *mut u8, 0x00);
-                                        // data_offset | flags
-                                        let dof = (data_offset << 4) | ((tcp_flags >> 0) & 0x01);
-                                        let reserved_flags = (tcp_flags & 0x3F);
-                                        core::ptr::write_volatile((tx_va + 46) as *mut u8, dof);
-                                        core::ptr::write_volatile((tx_va + 47) as *mut u8, reserved_flags);
-                                        // window = 65535
-                                        core::ptr::write_volatile((tx_va + 48) as *mut u8, 0xFF);
-                                        core::ptr::write_volatile((tx_va + 49) as *mut u8, 0xFF);
-                                        // checksum placeholder
-                                        core::ptr::write_volatile((tx_va + 50) as *mut u8, 0x00);
-                                        core::ptr::write_volatile((tx_va + 51) as *mut u8, 0x00);
-                                        // urgent = 0
-                                        core::ptr::write_volatile((tx_va + 52) as *mut u8, 0x00);
-                                        core::ptr::write_volatile((tx_va + 53) as *mut u8, 0x00);
-                                    }
-                                    // TCP checksum over pseudo-header + TCP header
-                                    {
-                                        let mut tcp_sum = 0u32;
-                                        // pseudo-header: src IP
-                                        tcp_sum += ((10u16 << 8) | 0u16) as u32;
-                                        tcp_sum += ((2u16 << 8) | 15u16) as u32;
-                                        // pseudo-header: dst IP
-                                        let rip = unsafe { TCP_REMOTE_IP };
-                                        tcp_sum += ((rip[0] as u16) << 8 | (rip[1] as u16)) as u32;
-                                        tcp_sum += ((rip[2] as u16) << 8 | (rip[3] as u16)) as u32;
-                                        // pseudo-header: zero + proto=6
-                                        tcp_sum += 6u32;
-                                        // pseudo-header: TCP length = 20
-                                        tcp_sum += 20u32;
-                                        // TCP header words (10 words)
-                                        let mut cw = 0usize;
-                                        while cw < 10 {
-                                            let off = 34 + cw * 2;
-                                            let w_hi = unsafe { core::ptr::read_volatile((tx_va + off as u64) as *const u8) } as u16;
-                                            let w_lo = unsafe { core::ptr::read_volatile((tx_va + off as u64 + 1) as *const u8) } as u16;
-                                            tcp_sum += ((w_hi << 8) | w_lo) as u32;
-                                            cw += 1;
-                                        }
-                                        while (tcp_sum >> 16) != 0 {
-                                            tcp_sum = (tcp_sum & 0xFFFF) + (tcp_sum >> 16);
-                                        }
-                                        let tcp_csum = !(tcp_sum as u16);
-                                        unsafe {
-                                            core::ptr::write_volatile((tx_va + 50) as *mut u8, ((tcp_csum >> 8) & 0xFF) as u8);
-                                            core::ptr::write_volatile((tx_va + 51) as *mut u8, (tcp_csum & 0xFF) as u8);
-                                        }
-                                        serial_println!(
-                                            "[sexnet.tcp.syn.checksum] checksum=0x{:04X} ok=1",
-                                            tcp_csum
-                                        );
-                                    }
+                                    let rip = unsafe { TCP_REMOTE_IP };
+                                    let (tx_frame_len, tcp_csum) = unsafe {
+                                        write_tcp_frame_volatile(
+                                            tx_va,
+                                            &sex_net::frame::Ipv4TcpFrame {
+                                                dst_mac,
+                                                src_mac: nic_mac,
+                                                ip_ident: 0,
+                                                ttl: 64,
+                                                src_ip: [10, 0, 2, 15],
+                                                dst_ip: rip,
+                                                src_port: local_port,
+                                                dst_port: remote_port,
+                                                seq: local_seq,
+                                                ack: 0,
+                                                flags: 0x02,
+                                                window: 65535,
+                                                payload: &[],
+                                            },
+                                        )
+                                    };
+                                    serial_println!(
+                                        "[sexnet.tcp.syn.checksum] checksum=0x{:04X} ok=1",
+                                        tcp_csum
+                                    );
                                     serial_println!(
                                         "[sexnet.tcp.syn.build] src_port={} dst_port={} seq={} flags=SYN data_offset=5 window=65535 ok=1",
                                         local_port, remote_port, local_seq
                                     );
                                     serial_println!(
                                         "[sexnet.ipv4.tx.tcp_syn.build] src=10.0.2.15 dst={}.{}.{}.{} total_len={} checksum=ok ok=1",
-                                        unsafe { TCP_REMOTE_IP[0] }, unsafe { TCP_REMOTE_IP[1] },
-                                        unsafe { TCP_REMOTE_IP[2] }, unsafe { TCP_REMOTE_IP[3] },
-                                        ipv4_total
+                                        rip[0], rip[1], rip[2], rip[3], ipv4_total
                                     );
                                     tcp_syn_built = 1;
-                                    // Pad to 60 bytes if needed
-                                    let frame_len = (14 + ipv4_total as u64) as u16;
-                                    if frame_len < 60 {
-                                        let mut pad = frame_len as u64;
-                                        while pad < 60 {
-                                            unsafe { core::ptr::write_volatile((tx_va + pad) as *mut u8, 0u8); }
-                                            pad += 1;
-                                        }
-                                    }
-                                    let tx_frame_len = if frame_len < 60 { 60u16 } else { frame_len };
                                     // TX descriptor 5 (offset 80) for TCP SYN
                                     let tx_desc5 = unsafe { TX_PERM_DESC_VA + 80 };
                                     unsafe {
@@ -3631,142 +3527,41 @@ pub extern "C" fn _start() -> ! {
                                                                     (rah & 0xFF) as u8,
                                                                     ((rah >> 8) & 0xFF) as u8,
                                                                 ];
-                                                                // Read src MAC from RX frame for Ethernet reply dst
-                                                                let src_mac0 = unsafe { core::ptr::read_volatile((pkt_buf + 6) as *const u8) };
-                                                                let src_mac1 = unsafe { core::ptr::read_volatile((pkt_buf + 7) as *const u8) };
-                                                                let src_mac2 = unsafe { core::ptr::read_volatile((pkt_buf + 8) as *const u8) };
-                                                                let src_mac3 = unsafe { core::ptr::read_volatile((pkt_buf + 9) as *const u8) };
-                                                                let src_mac4 = unsafe { core::ptr::read_volatile((pkt_buf + 10) as *const u8) };
-                                                                let src_mac5 = unsafe { core::ptr::read_volatile((pkt_buf + 11) as *const u8) };
-                                                                // Ethernet header
-                                                                unsafe {
-                                                                    core::ptr::write_volatile((tx_va + 0) as *mut u8, src_mac0);
-                                                                    core::ptr::write_volatile((tx_va + 1) as *mut u8, src_mac1);
-                                                                    core::ptr::write_volatile((tx_va + 2) as *mut u8, src_mac2);
-                                                                    core::ptr::write_volatile((tx_va + 3) as *mut u8, src_mac3);
-                                                                    core::ptr::write_volatile((tx_va + 4) as *mut u8, src_mac4);
-                                                                    core::ptr::write_volatile((tx_va + 5) as *mut u8, src_mac5);
-                                                                    core::ptr::write_volatile((tx_va + 6) as *mut u8, nic_mac[0]);
-                                                                    core::ptr::write_volatile((tx_va + 7) as *mut u8, nic_mac[1]);
-                                                                    core::ptr::write_volatile((tx_va + 8) as *mut u8, nic_mac[2]);
-                                                                    core::ptr::write_volatile((tx_va + 9) as *mut u8, nic_mac[3]);
-                                                                    core::ptr::write_volatile((tx_va + 10) as *mut u8, nic_mac[4]);
-                                                                    core::ptr::write_volatile((tx_va + 11) as *mut u8, nic_mac[5]);
-                                                                    core::ptr::write_volatile((tx_va + 12) as *mut u8, 0x08);
-                                                                    core::ptr::write_volatile((tx_va + 13) as *mut u8, 0x00);
+                                                                // Read src MAC from RX frame for Ethernet reply dst, then build ACK via `sex_net::frame`.
+                                                                let mut reply_dst_mac = [0u8; 6];
+                                                                for (i, slot) in reply_dst_mac.iter_mut().enumerate() {
+                                                                    *slot = unsafe { core::ptr::read_volatile((pkt_buf + 6 + i as u64) as *const u8) };
                                                                 }
-                                                                let ack_ipv4_total: u16 = 20 + 20;
-                                                                unsafe {
-                                                                    core::ptr::write_volatile((tx_va + 14) as *mut u8, 0x45);
-                                                                    core::ptr::write_volatile((tx_va + 15) as *mut u8, 0x00);
-                                                                    core::ptr::write_volatile((tx_va + 16) as *mut u8, ((ack_ipv4_total >> 8) & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 17) as *mut u8, (ack_ipv4_total & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 18) as *mut u8, 0x00);
-                                                                    core::ptr::write_volatile((tx_va + 19) as *mut u8, 0x01);
-                                                                    core::ptr::write_volatile((tx_va + 20) as *mut u8, 0x00);
-                                                                    core::ptr::write_volatile((tx_va + 21) as *mut u8, 0x00);
-                                                                    core::ptr::write_volatile((tx_va + 22) as *mut u8, 64);
-                                                                    core::ptr::write_volatile((tx_va + 23) as *mut u8, 6);
-                                                                    core::ptr::write_volatile((tx_va + 24) as *mut u8, 0x00);
-                                                                    core::ptr::write_volatile((tx_va + 25) as *mut u8, 0x00);
-                                                                    core::ptr::write_volatile((tx_va + 26) as *mut u8, 10);
-                                                                    core::ptr::write_volatile((tx_va + 27) as *mut u8, 0);
-                                                                    core::ptr::write_volatile((tx_va + 28) as *mut u8, 2);
-                                                                    core::ptr::write_volatile((tx_va + 29) as *mut u8, 15);
-                                                                    core::ptr::write_volatile((tx_va + 30) as *mut u8, src0);
-                                                                    core::ptr::write_volatile((tx_va + 31) as *mut u8, src1);
-                                                                    core::ptr::write_volatile((tx_va + 32) as *mut u8, src2);
-                                                                    core::ptr::write_volatile((tx_va + 33) as *mut u8, src3);
-                                                                }
-                                                                // IPv4 checksum
-                                                                {
-                                                                    let mut ipv4_sum = 0u32;
-                                                                    let mut ck = 0usize;
-                                                                    while ck < 10 {
-                                                                        let off = 14 + ck * 2;
-                                                                        let w_hi = unsafe { core::ptr::read_volatile((tx_va + off as u64) as *const u8) } as u16;
-                                                                        let w_lo = unsafe { core::ptr::read_volatile((tx_va + off as u64 + 1) as *const u8) } as u16;
-                                                                        ipv4_sum += ((w_hi << 8) | w_lo) as u32;
-                                                                        ck += 1;
-                                                                    }
-                                                                    while (ipv4_sum >> 16) != 0 {
-                                                                        ipv4_sum = (ipv4_sum & 0xFFFF) + (ipv4_sum >> 16);
-                                                                    }
-                                                                    let ipv4_csum = !(ipv4_sum as u16);
-                                                                    unsafe {
-                                                                        core::ptr::write_volatile((tx_va + 24) as *mut u8, ((ipv4_csum >> 8) & 0xFF) as u8);
-                                                                        core::ptr::write_volatile((tx_va + 25) as *mut u8, (ipv4_csum & 0xFF) as u8);
-                                                                    }
-                                                                }
-                                                                // TCP ACK header
                                                                 let ack_seq = local_seq + 1;
                                                                 let ack_ack = unsafe { TCP_REMOTE_SEQ + 1 };
-                                                                unsafe {
-                                                                    core::ptr::write_volatile((tx_va + 34) as *mut u8, ((local_port >> 8) & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 35) as *mut u8, (local_port & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 36) as *mut u8, ((remote_port >> 8) & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 37) as *mut u8, (remote_port & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 38) as *mut u8, ((ack_seq >> 24) & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 39) as *mut u8, ((ack_seq >> 16) & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 40) as *mut u8, ((ack_seq >> 8) & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 41) as *mut u8, (ack_seq & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 42) as *mut u8, ((ack_ack >> 24) & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 43) as *mut u8, ((ack_ack >> 16) & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 44) as *mut u8, ((ack_ack >> 8) & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 45) as *mut u8, (ack_ack & 0xFF) as u8);
-                                                                    core::ptr::write_volatile((tx_va + 46) as *mut u8, 0x50); // data_offset=5 << 4
-                                                                    core::ptr::write_volatile((tx_va + 47) as *mut u8, 0x10); // ACK flag
-                                                                    core::ptr::write_volatile((tx_va + 48) as *mut u8, 0xFF); // window=65535
-                                                                    core::ptr::write_volatile((tx_va + 49) as *mut u8, 0xFF);
-                                                                    core::ptr::write_volatile((tx_va + 50) as *mut u8, 0x00); // csum placeholder
-                                                                    core::ptr::write_volatile((tx_va + 51) as *mut u8, 0x00);
-                                                                    core::ptr::write_volatile((tx_va + 52) as *mut u8, 0x00); // urgent=0
-                                                                    core::ptr::write_volatile((tx_va + 53) as *mut u8, 0x00);
-                                                                }
-                                                                // TCP checksum
-                                                                {
-                                                                    let mut tcp_sum = 0u32;
-                                                                    tcp_sum += ((10u16 << 8) | 0u16) as u32;
-                                                                    tcp_sum += ((2u16 << 8) | 15u16) as u32;
-                                                                    tcp_sum += ((src0 as u16) << 8 | (src1 as u16)) as u32;
-                                                                    tcp_sum += ((src2 as u16) << 8 | (src3 as u16)) as u32;
-                                                                    tcp_sum += 6u32;
-                                                                    tcp_sum += 20u32;
-                                                                    let mut cw = 0usize;
-                                                                    while cw < 10 {
-                                                                        let off = 34 + cw * 2;
-                                                                        let w_hi = unsafe { core::ptr::read_volatile((tx_va + off as u64) as *const u8) } as u16;
-                                                                        let w_lo = unsafe { core::ptr::read_volatile((tx_va + off as u64 + 1) as *const u8) } as u16;
-                                                                        tcp_sum += ((w_hi << 8) | w_lo) as u32;
-                                                                        cw += 1;
-                                                                    }
-                                                                    while (tcp_sum >> 16) != 0 {
-                                                                        tcp_sum = (tcp_sum & 0xFFFF) + (tcp_sum >> 16);
-                                                                    }
-                                                                    let tcp_csum = !(tcp_sum as u16);
-                                                                    unsafe {
-                                                                        core::ptr::write_volatile((tx_va + 50) as *mut u8, ((tcp_csum >> 8) & 0xFF) as u8);
-                                                                        core::ptr::write_volatile((tx_va + 51) as *mut u8, (tcp_csum & 0xFF) as u8);
-                                                                    }
-                                                                    serial_println!(
-                                                                        "[sexnet.tcp.ack.checksum] checksum=0x{:04X} ok=1",
-                                                                        tcp_csum
-                                                                    );
-                                                                }
+                                                                let (tx_frame_len_ack, tcp_csum) = unsafe {
+                                                                    write_tcp_frame_volatile(
+                                                                        tx_va,
+                                                                        &sex_net::frame::Ipv4TcpFrame {
+                                                                            dst_mac: reply_dst_mac,
+                                                                            src_mac: nic_mac,
+                                                                            ip_ident: 1,
+                                                                            ttl: 64,
+                                                                            src_ip: [10, 0, 2, 15],
+                                                                            dst_ip: [src0, src1, src2, src3],
+                                                                            src_port: local_port,
+                                                                            dst_port: remote_port,
+                                                                            seq: ack_seq,
+                                                                            ack: ack_ack,
+                                                                            flags: 0x10,
+                                                                            window: 65535,
+                                                                            payload: &[],
+                                                                        },
+                                                                    )
+                                                                };
+                                                                serial_println!(
+                                                                    "[sexnet.tcp.ack.checksum] checksum=0x{:04X} ok=1",
+                                                                    tcp_csum
+                                                                );
                                                                 serial_println!(
                                                                     "[sexnet.tcp.ack.build] seq={} ack={} flags=ACK ok=1",
                                                                     ack_seq, ack_ack
                                                                 );
-                                                                // Pad frame
-                                                                let frame_len_ack = (14 + ack_ipv4_total as u64) as u16;
-                                                                if frame_len_ack < 60 {
-                                                                    let mut pad = frame_len_ack as u64;
-                                                                    while pad < 60 {
-                                                                        unsafe { core::ptr::write_volatile((tx_va + pad) as *mut u8, 0u8); }
-                                                                        pad += 1;
-                                                                    }
-                                                                }
-                                                                let tx_frame_len_ack = if frame_len_ack < 60 { 60u16 } else { frame_len_ack };
                                                                 // TX descriptor 6 (offset 96) for TCP ACK
                                                                 let tx_desc6 = unsafe { TX_PERM_DESC_VA + 96 };
                                                                 unsafe {
@@ -4734,122 +4529,36 @@ pub extern "C" fn _start() -> ! {
                                                         let tcp_seq2 = unsafe { TCP_LOCAL_SEQ + 1 };
                                                         let tcp_ack2 = unsafe { TCP_REMOTE_SEQ + 1 };
                                                         let http_payload_len = http_get_len2b as u16;
-                                                        let http_ipv4_total: u16 = 20 + 20 + http_payload_len;
                                                         let tx_vb2 = unsafe { TX_PERM_FRAME_VA };
-                                                        // ETH + IPv4 + TCP + HTTP headers
-                                                        unsafe {
-                                                            core::ptr::write_volatile((tx_vb2 + 0) as *mut u8, gw_mac2[0]);
-                                                            core::ptr::write_volatile((tx_vb2 + 1) as *mut u8, gw_mac2[1]);
-                                                            core::ptr::write_volatile((tx_vb2 + 2) as *mut u8, gw_mac2[2]);
-                                                            core::ptr::write_volatile((tx_vb2 + 3) as *mut u8, gw_mac2[3]);
-                                                            core::ptr::write_volatile((tx_vb2 + 4) as *mut u8, gw_mac2[4]);
-                                                            core::ptr::write_volatile((tx_vb2 + 5) as *mut u8, gw_mac2[5]);
-                                                            core::ptr::write_volatile((tx_vb2 + 6) as *mut u8, nic_mac2[0]);
-                                                            core::ptr::write_volatile((tx_vb2 + 7) as *mut u8, nic_mac2[1]);
-                                                            core::ptr::write_volatile((tx_vb2 + 8) as *mut u8, nic_mac2[2]);
-                                                            core::ptr::write_volatile((tx_vb2 + 9) as *mut u8, nic_mac2[3]);
-                                                            core::ptr::write_volatile((tx_vb2 + 10) as *mut u8, nic_mac2[4]);
-                                                            core::ptr::write_volatile((tx_vb2 + 11) as *mut u8, nic_mac2[5]);
-                                                            core::ptr::write_volatile((tx_vb2 + 12) as *mut u8, 0x08);
-                                                            core::ptr::write_volatile((tx_vb2 + 13) as *mut u8, 0x00);
-                                                            core::ptr::write_volatile((tx_vb2 + 14) as *mut u8, 0x45);
-                                                            core::ptr::write_volatile((tx_vb2 + 15) as *mut u8, 0x00);
-                                                            core::ptr::write_volatile((tx_vb2 + 16) as *mut u8, ((http_ipv4_total >> 8) & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 17) as *mut u8, (http_ipv4_total & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 18) as *mut u8, 0x00);
-                                                            core::ptr::write_volatile((tx_vb2 + 19) as *mut u8, 0x05);
-                                                            core::ptr::write_volatile((tx_vb2 + 20) as *mut u8, 0x00);
-                                                            core::ptr::write_volatile((tx_vb2 + 21) as *mut u8, 0x00);
-                                                            core::ptr::write_volatile((tx_vb2 + 22) as *mut u8, 64);
-                                                            core::ptr::write_volatile((tx_vb2 + 23) as *mut u8, 6);
-                                                            core::ptr::write_volatile((tx_vb2 + 24) as *mut u8, 0x00);
-                                                            core::ptr::write_volatile((tx_vb2 + 25) as *mut u8, 0x00);
-                                                            core::ptr::write_volatile((tx_vb2 + 26) as *mut u8, 10);
-                                                            core::ptr::write_volatile((tx_vb2 + 27) as *mut u8, 0);
-                                                            core::ptr::write_volatile((tx_vb2 + 28) as *mut u8, 2);
-                                                            core::ptr::write_volatile((tx_vb2 + 29) as *mut u8, 15);
-                                                            core::ptr::write_volatile((tx_vb2 + 30) as *mut u8, rip2[0]);
-                                                            core::ptr::write_volatile((tx_vb2 + 31) as *mut u8, rip2[1]);
-                                                            core::ptr::write_volatile((tx_vb2 + 32) as *mut u8, rip2[2]);
-                                                            core::ptr::write_volatile((tx_vb2 + 33) as *mut u8, rip2[3]);
-                                                        }
-                                                        // IPv4 checksum
-                                                        {
-                                                            let mut ips2 = 0u32;
-                                                            let mut ck4 = 0usize;
-                                                            while ck4 < 10 {
-                                                                let o4 = 14 + ck4 * 2;
-                                                                let wh4 = unsafe { core::ptr::read_volatile((tx_vb2 + o4 as u64) as *const u8) } as u16;
-                                                                let wl4 = unsafe { core::ptr::read_volatile((tx_vb2 + o4 as u64 + 1) as *const u8) } as u16;
-                                                                ips2 += ((wh4 << 8) | wl4) as u32;
-                                                                ck4 += 1;
-                                                            }
-                                                            while (ips2 >> 16) != 0 { ips2 = (ips2 & 0xFFFF) + (ips2 >> 16); }
-                                                            let ic2 = !(ips2 as u16);
-                                                            unsafe {
-                                                                core::ptr::write_volatile((tx_vb2 + 24) as *mut u8, ((ic2 >> 8) & 0xFF) as u8);
-                                                                core::ptr::write_volatile((tx_vb2 + 25) as *mut u8, (ic2 & 0xFF) as u8);
-                                                            }
-                                                        }
-                                                        // TCP header PSH+ACK
-                                                        unsafe {
-                                                            core::ptr::write_volatile((tx_vb2 + 34) as *mut u8, ((local_port2 >> 8) & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 35) as *mut u8, (local_port2 & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 36) as *mut u8, ((remote_port2 >> 8) & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 37) as *mut u8, (remote_port2 & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 38) as *mut u8, ((tcp_seq2 >> 24) & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 39) as *mut u8, ((tcp_seq2 >> 16) & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 40) as *mut u8, ((tcp_seq2 >> 8) & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 41) as *mut u8, (tcp_seq2 & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 42) as *mut u8, ((tcp_ack2 >> 24) & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 43) as *mut u8, ((tcp_ack2 >> 16) & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 44) as *mut u8, ((tcp_ack2 >> 8) & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 45) as *mut u8, (tcp_ack2 & 0xFF) as u8);
-                                                            core::ptr::write_volatile((tx_vb2 + 46) as *mut u8, 0x50);
-                                                            core::ptr::write_volatile((tx_vb2 + 47) as *mut u8, 0x18);
-                                                            core::ptr::write_volatile((tx_vb2 + 48) as *mut u8, 0xFA);
-                                                            core::ptr::write_volatile((tx_vb2 + 49) as *mut u8, 0xF0);
-                                                            core::ptr::write_volatile((tx_vb2 + 50) as *mut u8, 0x00);
-                                                            core::ptr::write_volatile((tx_vb2 + 51) as *mut u8, 0x00);
-                                                            core::ptr::write_volatile((tx_vb2 + 52) as *mut u8, 0x00);
-                                                            core::ptr::write_volatile((tx_vb2 + 53) as *mut u8, 0x00);
-                                                        }
-                                                        // Copy HTTP payload
-                                                        {
-                                                            let mut pi = 0usize;
-                                                            while pi < http_get_len2b as usize {
-                                                                unsafe { core::ptr::write_volatile((tx_vb2 + 54 + pi as u64) as *mut u8, HTTP_GET_BUF[pi]); }
-                                                                pi += 1;
-                                                            }
-                                                        }
-                                                        // TCP checksum with pseudo-header
-                                                        {
-                                                            let mut tcs2 = 0u32;
-                                                            tcs2 += (10 << 8) as u32; tcs2 += 0; tcs2 += 2; tcs2 += 15;
-                                                            tcs2 += rip2[0] as u32; tcs2 += rip2[1] as u32; tcs2 += rip2[2] as u32; tcs2 += rip2[3] as u32;
-                                                            tcs2 += 0; tcs2 += 6;
-                                                            let tcp_seg_len = 20u32 + http_payload_len as u32;
-                                                            tcs2 += tcp_seg_len;
-                                                            let mut ck5 = 0usize;
-                                                            while ck5 < ((20 + http_payload_len as usize + 1) / 2) {
-                                                                let o5 = 34 + ck5 * 2;
-                                                                let wh5 = unsafe { core::ptr::read_volatile((tx_vb2 + o5 as u64) as *const u8) as u16 };
-                                                                let wl5: u16 = if o5 + 1 < (34 + 20 + http_payload_len as usize) {
-                                                                    let b = unsafe { core::ptr::read_volatile((tx_vb2 + o5 as u64 + 1) as *const u8) };
-                                                                    b as u16
-                                                                } else { 0u16 };
-                                                                tcs2 += ((wh5 << 8) | wl5) as u32;
-                                                                ck5 += 1;
-                                                            }
-                                                            while (tcs2 >> 16) != 0 { tcs2 = (tcs2 & 0xFFFF) + (tcs2 >> 16); }
-                                                            let tc2 = !(tcs2 as u16);
-                                                            unsafe {
-                                                                core::ptr::write_volatile((tx_vb2 + 50) as *mut u8, ((tc2 >> 8) & 0xFF) as u8);
-                                                                core::ptr::write_volatile((tx_vb2 + 51) as *mut u8, (tc2 & 0xFF) as u8);
-                                                            }
-                                                        }
+                                                        // ETH + IPv4 + TCP + HTTP headers via `sex_net::frame` (smoltcp::wire).
+                                                        let http_payload_slice = unsafe {
+                                                            core::slice::from_raw_parts(
+                                                                core::ptr::addr_of!(HTTP_GET_BUF) as *const u8,
+                                                                http_get_len2b,
+                                                            )
+                                                        };
+                                                        let (http_frame_total_u16, _) = unsafe {
+                                                            write_tcp_frame_volatile(
+                                                                tx_vb2,
+                                                                &sex_net::frame::Ipv4TcpFrame {
+                                                                    dst_mac: gw_mac2,
+                                                                    src_mac: nic_mac2,
+                                                                    ip_ident: 5,
+                                                                    ttl: 64,
+                                                                    src_ip: [10, 0, 2, 15],
+                                                                    dst_ip: rip2,
+                                                                    src_port: local_port2,
+                                                                    dst_port: remote_port2,
+                                                                    seq: tcp_seq2,
+                                                                    ack: tcp_ack2,
+                                                                    flags: 0x18,
+                                                                    window: 0xFAF0,
+                                                                    payload: http_payload_slice,
+                                                                },
+                                                            )
+                                                        };
                                                         // TX descriptor 7
-                                                        let http_frame_total = 54 + http_payload_len as usize;
+                                                        let http_frame_total = http_frame_total_u16 as usize;
                                                         {
                                                             let tx_desc7b = unsafe { TX_PERM_DESC_VA + 7 * 16 };
                                                             unsafe {
