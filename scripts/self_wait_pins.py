@@ -49,6 +49,10 @@ PINS = (
     ('timed', 'apps/spindle/src/main.rs', '2732ab771350b7fba1b396d809b1241de32fccd0b82f738115b6c77f9c535634'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) (keeping TETHER.in_call() on fast path) and wakes immediately on any incoming PDX message, 2026-12-07
 
     ('timed', 'apps/spindle/src/main.rs', 'bf930e96656c92a84e5871b5ac8d2cad77d78ae7b3c427cbe8a98a0a7be08a79'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) and wakes immediately on any incoming PDX message, 2026-12-07
+    ('acpi', 'c641b035679f8cc39d958ca6d72ec38cc60d050e80d20fdc3313f300aa67d3bc', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only _OSC/_PDC + _CST fallback; main loop self-wait unchanged, 2026-12-07
+
+    ('acpi', 'cce0148487b0f240206a90c8077b75d270240cec94cbcddaa90802b6e01f19ec', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only _OSC/_PDC + _CST fallback; main loop self-wait unchanged, 2026-12-07
+
     ('acpi', '60ef59d415591cd7bb9ad75ed3dbc89dcd37b73b9c1e631d86efa491436e5cf4', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only Tiger Lake MWAIT fallback; main loop self-wait unchanged, 2026-12-07
 
     ('acpi', '94a8b19c94d65fbf93e4785d9d054e4aa2ad484308f635b415f2fd91d192dd0b', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only Tiger Lake MWAIT fallback; main loop self-wait unchanged, 2026-12-07

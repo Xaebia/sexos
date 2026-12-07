@@ -28,7 +28,12 @@
   `AccessAs`. Upstream hit `todo!()` on all three, which killed the whole AML namespace
   on the Alienware x17 R1 (its DSDT declares GPIO/I2C fields with them): no touchpad,
   battery, lid or brightness.
-- `aml/mod.rs`: every remaining `todo!()` (CopyObject, Match, Load, LoadTable, some
+- `aml/mod.rs`: `Opcode::Load` (`Load(Object, DdbHandle)`, ACPI 6.5 §19.6.75) now loads
+  dynamic AML definition blocks from `SystemMemory` `OperationRegion`s and `Buffer`s on an
+  isolated context stack, storing `1` on success (`0` on failure) into `DdbHandle`. Intel
+  `CpuSsdt` firmware uses `Load(CST0, HCST)` inside `\_SB_.PR00._OSC` / `_PDC` to publish
+  `Cpu0Cst` / `Cpu0Ist`.
+- `aml/mod.rs`: every remaining `todo!()` (CopyObject, Match, LoadTable, some
   reference and store forms) returns `AmlError::LibUnimplemented` instead of panicking.
   In `sexacpi` a panic sets all AML aside for the boot; an error fails only the method or
   table that used the construct.

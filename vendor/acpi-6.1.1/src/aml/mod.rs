@@ -914,6 +914,61 @@ where
                         self.handler.stall(usec.as_integer()?);
                         context.retire_op(op);
                     }
+                    Opcode::Load => {
+                        /*
+                         * SexOS: AML `Load(Object, DdbHandle)` (ACPI 6.5 §19.6.75). Intel's
+                         * `CpuSsdt` loads `Cpu0Cst`/`Cpu0Ist` dynamically from a SystemMemory
+                         * `OperationRegion` when the OS evaluates `\_SB_.PR00._OSC` / `_PDC`.
+                         */
+                        let [Argument::Object(src), target] = &op.arguments[..] else {
+                            return Err(AmlError::LibUnimplemented);
+                        };
+                        let src = src.clone().unwrap_transparent_reference();
+                        let aml_body: Option<Vec<u8>> = match &*src {
+                            Object::OpRegion(region) if region.space == RegionSpace::SystemMemory => {
+                                let max_len = (region.length as usize).min(256 * 1024);
+                                if max_len >= 36 {
+                                    let mut hdr = [0u8; 36];
+                                    for (i, b) in hdr.iter_mut().enumerate() {
+                                        *b = self.handler.read_u8(region.base as usize + i);
+                                    }
+                                    let table_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+                                    if table_len >= 36 && table_len <= max_len {
+                                        let mut body = Vec::with_capacity(table_len - 36);
+                                        for i in 36..table_len {
+                                            body.push(self.handler.read_u8(region.base as usize + i));
+                                        }
+                                        Some(body)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            Object::Buffer(buf) => {
+                                if buf.len() >= 36 {
+                                    let table_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+                                    (table_len >= 36 && table_len <= buf.len()).then(|| buf[36..table_len].to_vec())
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        let mut handle = 0u64;
+                        if let Some(body) = aml_body {
+                            let stream: &'static [u8] = Box::leak(body.into_boxed_slice());
+                            let outer = mem::take(&mut *self.context_stack.lock());
+                            let res = self.load_table(stream);
+                            let _ = mem::replace(&mut *self.context_stack.lock(), outer);
+                            if res.is_ok() {
+                                handle = 1;
+                            }
+                        }
+                        self.do_store(target, Object::Integer(handle).wrap())?;
+                        context.retire_op(op);
+                    }
                     Opcode::Acquire => {
                         let [Argument::Object(mutex)] = &op.arguments[..] else { return Err(AmlError::LibUnimplemented) };
                         let Object::Mutex { mutex, sync_level: _ } = **mutex else {
@@ -1369,7 +1424,10 @@ where
                     self.namespace.lock().insert(name, Object::Event(Arc::new(AtomicU64::new(0))).wrap())?;
                 }
                 Opcode::LoadTable => return Err(AmlError::LibUnimplemented),
-                Opcode::Load => return Err(AmlError::LibUnimplemented),
+                Opcode::Load => context.start(OpInFlight::new(
+                    Opcode::Load,
+                    &[ResolveBehaviour::SuperName, ResolveBehaviour::Target],
+                )),
                 Opcode::Stall => context.start(OpInFlight::new(Opcode::Stall, &[ResolveBehaviour::TermArg])),
                 Opcode::Sleep => context.start(OpInFlight::new(Opcode::Sleep, &[ResolveBehaviour::TermArg])),
                 Opcode::Acquire => context.start(OpInFlight::new(opcode, &[ResolveBehaviour::SuperName])),
