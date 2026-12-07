@@ -24,4 +24,4 @@ Batch 1d of the approved dead-switch retirement series (archived at tag `archive
 ## Verification
 - `cargo check -p spindle -p sexdrive -p quil -p sexdisplay --target x86_64-sex.json -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem`: **passed** (0 errors).
 - `python3 scripts/self_wait_pin.py check`: **passed** (`every self-wait pin matches the tree`).
-- `x17` check added in `scripts/x17/checks/pr-<N>.toml` verifying Spindle `status`, desktop/display render, and zero crashes.
+- `x17` check added in `scripts/x17/checks/pr-1301.toml` verifying Spindle `status`, desktop/display render, and zero crashes.
