@@ -50,8 +50,6 @@ const PHASES: i32 = 4;
 pub struct Fonts {
     /// The eight Geist faces, by [`Face::id`].
     geist: [Font<'static>; 8],
-    #[cfg(feature = "fallback-fonts")]
-    fallback: Option<alloc::boxed::Box<sex_font::fallback::Fallback<'static>>>,
     cache: BTreeMap<Key, Glyph>,
     cached_bytes: usize,
     acc: Vec<i32>,
@@ -81,8 +79,6 @@ impl Fonts {
                 let style = Style { bold: i & 1 != 0, italic: i & 2 != 0 };
                 Font::new(sex_font::geist(i >= 4, style)).expect("Geist parses")
             }),
-            #[cfg(feature = "fallback-fonts")]
-            fallback: sex_font::fallback::Fallback::embedded().map(alloc::boxed::Box::new),
             cache: BTreeMap::new(),
             cached_bytes: 0,
             acc: Vec::new(),
@@ -133,9 +129,6 @@ impl Fonts {
         match id {
             0..=7 => Some(&self.geist[id as usize]),
             STACK.. => sex_font::stack::picked(id - STACK),
-            #[cfg(feature = "fallback-fonts")]
-            n => self.fallback.as_ref().and_then(|f| f.font(n - 10)),
-            #[cfg(not(feature = "fallback-fonts"))]
             _ => None,
         }
     }
@@ -147,10 +140,6 @@ impl Fonts {
         if let Some(g) = self.primary(face).glyph(c as u32) { return Some((first, g)); }
         let other = Face { mono: !face.mono, style: face.style }.id();
         if let Some(g) = self.font(other).and_then(|f| f.glyph(c as u32)) { return Some((other, g)); }
-        #[cfg(feature = "fallback-fonts")]
-        if let Some(fb) = &self.fallback {
-            if let Some((id, f)) = fb.outline(c as u32) { return f.glyph(c as u32).map(|g| (10 + id, g)); }
-        }
         // Colour emoji come before the stack's symbol face (as in sex_font::fallback),
         // so a heart is the emoji, not Symbols 2's outline.
         #[cfg(feature = "color-emoji")]
