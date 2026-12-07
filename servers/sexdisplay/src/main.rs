@@ -5044,14 +5044,24 @@ pub extern "C" fn _start() -> ! {
     // the firmware framebuffer exactly as it was.
     if intel::report()&&intel::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()}{
         match intel::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
-            Ok(gpu)=>unsafe{FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;INTEL=Some(gpu);},
+            Ok(gpu)=>unsafe{
+                let hz_mhz = gpu.active_refresh_mhz();
+                (*core::ptr::addr_of_mut!(PACER)).set_refresh_mhz(hz_mhz);
+                (*core::ptr::addr_of_mut!(FRAME_METER)).set_refresh_mhz(hz_mhz);
+                FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;INTEL=Some(gpu);
+            },
             Err(reason)=>sex_pdx::serial_record!("[display.intel.takeover] takeover=0 reason={}",reason),
         }
     }
     // AMD display engine: the same receipt for Ryzen APUs and Radeon (slice A2).
     if amd::report()&&amd::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()&&(*core::ptr::addr_of!(INTEL)).is_none()}{
         match amd::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
-            Ok(gpu)=>unsafe{FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;AMD=Some(gpu);},
+            Ok(gpu)=>unsafe{
+                let hz_mhz = gpu.active_refresh_mhz();
+                (*core::ptr::addr_of_mut!(PACER)).set_refresh_mhz(hz_mhz);
+                (*core::ptr::addr_of_mut!(FRAME_METER)).set_refresh_mhz(hz_mhz);
+                FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;AMD=Some(gpu);
+            },
             Err(reason)=>sex_pdx::serial_record!("[display.amd.takeover] takeover=0 reason={}",reason),
         }
     }
@@ -6965,8 +6975,8 @@ pub extern "C" fn _start() -> ! {
                     if FRAME_METER_BUDGET > 0 {
                         FRAME_METER_BUDGET -= 1;
                         sex_pdx::serial_record!(
-                            "[display.frame.meter] frames={} last_ms={} p50={} p95={} p99={} max_ms={} slow={}",
-                            meter.total_frames(), meter.last_ms(), meter.percentile(50), meter.percentile(95), meter.percentile(99), meter.max_ms(), meter.slow_frames()
+                            "[display.frame.meter] frames={} hz={} last_ms={} p50={} p95={} p99={} max_ms={} slow={}",
+                            meter.total_frames(), meter.refresh_hz(), meter.last_ms(), meter.percentile(50), meter.percentile(95), meter.percentile(99), meter.max_ms(), meter.slow_frames()
                         );
                     }
                 }

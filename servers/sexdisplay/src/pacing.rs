@@ -8,13 +8,17 @@
 //! `presented` from its flip instead. Each paced frame's interval is kept
 //! for the frame-time gate (`[display.frame.time]`).
 
-/// Three frames per 50 ms = 60 Hz.
-const STEP_X3: u64 = 50;
+/// Three frames per 50 ms = 60 Hz default.
+const STEP_X3_60HZ: u64 = 50;
 /// Intervals kept for percentiles.
 const KEEP: usize = 128;
 
 pub struct Pacer {
-    /// Next frame due, in ms times three (exact 16.67 ms steps).
+    /// Step per frame in ms times three (50 = 60 Hz, 25 = 120 Hz, 8 = 360 Hz).
+    step_x3: u64,
+    /// Active panel refresh rate in Hz (for telemetry).
+    refresh_hz: u32,
+    /// Next frame due, in ms times three.
     next3: u64,
     last: u64,
     running: bool,
@@ -23,7 +27,17 @@ pub struct Pacer {
 }
 
 impl Pacer {
-    pub const fn new() -> Self { Self { next3: 0, last: 0, running: false, intervals: [0; KEEP], count: 0 } }
+    pub const fn new() -> Self {
+        Self { step_x3: STEP_X3_60HZ, refresh_hz: 60, next3: 0, last: 0, running: false, intervals: [0; KEEP], count: 0 }
+    }
+    /// Configure pacing from the active display engine's refresh rate in millihertz (e.g. `360_000` = 360 Hz).
+    pub fn set_refresh_mhz(&mut self, mhz: u32) {
+        let clamped = mhz.clamp(30_000, 360_000) as u64;
+        self.step_x3 = (3_000_000 / clamped).max(8);
+        self.refresh_hz = ((clamped + 500) / 1000) as u32;
+        self.running = false;
+    }
+    pub const fn refresh_hz(&self) -> u32 { self.refresh_hz }
     /// True when the next animation frame may be drawn at `now` (ms).
     pub fn due(&self, now: u64) -> bool { !self.running || now * 3 >= self.next3 }
     /// Ms until the next frame is due (0 when due or not animating).
@@ -34,8 +48,9 @@ impl Pacer {
     /// the previous one (None for the first frame of an animation).
     pub fn presented(&mut self, now: u64) -> Option<u64> {
         let interval = if self.running { Some(now.saturating_sub(self.last)) } else { None };
-        // Stay on the 60 Hz grid; after a slow frame start again from now.
-        self.next3 = if self.running && self.next3 + STEP_X3 > now * 3 { self.next3 + STEP_X3 } else { now * 3 + STEP_X3 };
+        // Stay on the active panel refresh grid; after a slow frame start again from now.
+        let step = self.step_x3;
+        self.next3 = if self.running && self.next3 + step > now * 3 { self.next3 + step } else { now * 3 + step };
         self.last = now;
         self.running = true;
         if let Some(i) = interval { self.intervals[self.count % KEEP] = i.min(u16::MAX as u64) as u16; self.count += 1; }
@@ -64,6 +79,8 @@ pub struct FrameMeter {
     count: usize,
     total_frames: u64,
     slow_frames: u64,
+    slow_threshold_ms: u16,
+    refresh_hz: u32,
     last_ms: u16,
     max_ms: u16,
     hud: bool,
@@ -71,8 +88,24 @@ pub struct FrameMeter {
 
 impl FrameMeter {
     pub const fn new() -> Self {
-        Self { samples: [0; METER_KEEP], count: 0, total_frames: 0, slow_frames: 0, last_ms: 0, max_ms: 0, hud: false }
+        Self {
+            samples: [0; METER_KEEP],
+            count: 0,
+            total_frames: 0,
+            slow_frames: 0,
+            slow_threshold_ms: SLOW_THRESHOLD_MS,
+            refresh_hz: 60,
+            last_ms: 0,
+            max_ms: 0,
+            hud: false,
+        }
     }
+    pub fn set_refresh_mhz(&mut self, mhz: u32) {
+        let clamped = mhz.clamp(30_000, 360_000);
+        self.refresh_hz = (clamped + 500) / 1000;
+        self.slow_threshold_ms = ((1_000_000 / clamped) + 1).max(3) as u16;
+    }
+    pub const fn refresh_hz(&self) -> u32 { self.refresh_hz }
     pub fn set_hud(&mut self, on: bool) -> bool {
         let changed = self.hud != on;
         self.hud = on;
@@ -84,7 +117,7 @@ impl FrameMeter {
         self.samples[self.count % METER_KEEP] = ms;
         self.count = self.count.wrapping_add(1);
         self.total_frames = self.total_frames.wrapping_add(1);
-        if ms >= SLOW_THRESHOLD_MS { self.slow_frames = self.slow_frames.wrapping_add(1); }
+        if ms >= self.slow_threshold_ms { self.slow_frames = self.slow_frames.wrapping_add(1); }
         self.last_ms = ms;
         if ms > self.max_ms { self.max_ms = ms; }
     }
