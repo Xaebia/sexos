@@ -7947,6 +7947,7 @@ dependencies = [
 name = "sex-gpu-intel"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "sex-kms",
 ]
 
@@ -8550,6 +8551,7 @@ name = "sex-wifi"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
+ "harness",
  "hmac 0.12.1",
  "miniz_oxide 0.8.9",
  "p256",
