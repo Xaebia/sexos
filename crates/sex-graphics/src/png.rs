@@ -44,14 +44,11 @@ fn be32(b: &[u8]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) }
 fn be16(b: &[u8]) -> u32 { u16::from_be_bytes([b[0], b[1]]) as u32 }
 
 fn crc32(parts: [&[u8]; 2]) -> u32 {
-    let mut c = !0u32;
+    let mut h = crc32fast::Hasher::new();
     for part in parts {
-        for &b in part {
-            c ^= b as u32;
-            for _ in 0..8 { c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 }; }
-        }
+        h.update(part);
     }
-    !c
+    h.finalize()
 }
 
 /// Decode `input` into `out` (row-major, `width * height` pixels used).

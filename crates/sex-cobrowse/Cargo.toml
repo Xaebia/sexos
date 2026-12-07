@@ -7,6 +7,7 @@ description = "Kaleidoscope agent control: an MCP server (Streamable HTTP) for V
 
 [dependencies]
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+crc32fast = { version = "1.5.4", default-features = false }
 sex-html = { path = "../sex-html" }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }

@@ -7,5 +7,6 @@ description = "Native Bluetooth host stack core for SexOS (Cufflinks): HCI, Inte
 
 [dependencies]
 sex-gamepad = { path = "../sex-gamepad" }
+crc32fast = { version = "1.5.4", default-features = false }
 aes = { version = "=0.8.4", default-features = false }
 p256 = { version = "=0.13.2", default-features = false, features = ["arithmetic"] }
