@@ -1,0 +1,2 @@
+change = 24
+reason = "Raised. Reading and raising MSR_PKG_CST_CONFIG_CONTROL (0xE2) per core during cpu_init_local() on Intel Tiger Lake requires ring-0 RDMSR/WRMSR access on every core at bring-up and cannot live in a ring-3 server."
