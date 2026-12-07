@@ -1,0 +1,9 @@
+[package]
+name = "sex-hw-replay"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Deterministic hardware register, MMIO, PCIe config, and IRQ trace recorder/replayer for CI verification"
+
+[lib]
+path = "src/lib.rs"
