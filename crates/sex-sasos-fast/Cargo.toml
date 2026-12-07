@@ -1,0 +1,9 @@
+[package]
+name = "sex-sasos-fast"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "SexOS SASOS + PKU direct-switch IPC, 2 MiB huge-page zero-copy transfer, and parallel boot DAG planner"
+
+[lib]
+path = "src/lib.rs"
