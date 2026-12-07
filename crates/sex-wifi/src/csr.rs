@@ -59,7 +59,34 @@ pub const INT_SW_ERR: u32 = 1 << 25;
 pub const INT_HW_ERR: u32 = 1 << 29;
 pub const INT_FH_RX: u32 = 1 << 31;
 pub const INT_RF_KILL: u32 = 1 << 7;
+pub const INT_MASK_INIT: u32 = INT_ALIVE | INT_SW_ERR | INT_HW_ERR | INT_FH_RX | INT_RF_KILL;
 pub const HOST_INT_TIMEOUT_DEF: u32 = 0x40;
+
+/// MSI-X CSR block (`CSR_MSIX_BASE = 0x2000`, Linux `iwlwifi` `iwl-csr.h`).
+pub const CSR_MSIX_BASE: u32 = 0x2000;
+pub const CSR_MSIX_FH_INT_CAUSES_AD: u32 = CSR_MSIX_BASE + 0x800;
+pub const CSR_MSIX_FH_INT_MASK_AD: u32 = CSR_MSIX_BASE + 0x804;
+pub const CSR_MSIX_HW_INT_CAUSES_AD: u32 = CSR_MSIX_BASE + 0x808;
+pub const CSR_MSIX_HW_INT_MASK_AD: u32 = CSR_MSIX_BASE + 0x80c;
+pub const CSR_MSIX_AUTOMASK_ST_AD: u32 = CSR_MSIX_BASE + 0x810;
+pub const CSR_MSIX_RX_IVAR_AD_REG: u32 = CSR_MSIX_BASE + 0x880;
+pub const CSR_MSIX_IVAR_AD_REG: u32 = CSR_MSIX_BASE + 0x890;
+pub const CSR_MSIX_MIN_BAR_BYTES: u64 = 0x2900;
+
+/// UMAC chicken register (`UREG_CHICK`, Linux `iwlwifi` `iwl-prph.h`).
+pub const UREG_CHICK: u32 = 0xa0_5c00;
+pub const UREG_CHICK_MSI_ENABLE: u32 = 1 << 24;
+pub const UREG_CHICK_MSIX_ENABLE: u32 = 1 << 25;
+
+pub const MSIX_NON_AUTO_CLEAR_CAUSE: u8 = 1 << 7;
+pub const MSIX_IVAR_NOT_ASSOCIATED: u8 = 0xff;
+pub const MSIX_FH_INT_CAUSES_Q0: u32 = 1 << 0;
+pub const MSIX_HW_INT_CAUSES_REG_ALIVE: u32 = 1 << 0;
+pub const MSIX_HW_INT_CAUSES_REG_RF_KILL: u32 = 1 << 7;
+pub const MSIX_HW_INT_CAUSES_REG_SW_ERR: u32 = 1 << 25;
+pub const MSIX_HW_INT_CAUSES_REG_HW_ERR: u32 = 1 << 29;
+pub const MSIX_HW_INT_MASK_INIT: u32 =
+    MSIX_HW_INT_CAUSES_REG_RF_KILL | MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR;
 
 pub const UREG_CPU_INIT_RUN: u32 = 0xa0_5c44;
 pub const HPM_DEBUG: u32 = 0xa0_3440;
@@ -91,6 +118,10 @@ pub fn stop(r: &mut impl Registers) -> bool {
     r.write(INT_MASK, 0);
     r.write(INT, u32::MAX);
     r.write(FH_INT_STATUS, u32::MAX);
+    r.write(CSR_MSIX_FH_INT_MASK_AD, u32::MAX);
+    r.write(CSR_MSIX_HW_INT_MASK_AD, u32::MAX);
+    r.write(CSR_MSIX_FH_INT_CAUSES_AD, u32::MAX);
+    r.write(CSR_MSIX_HW_INT_CAUSES_AD, u32::MAX);
     r.clear(GP_CNTRL, GP_MAC_ACCESS_REQ);
     r.set(RESET, RESET_STOP_MASTER);
     let mut stopped = false;
@@ -103,6 +134,90 @@ pub fn stop(r: &mut impl Registers) -> bool {
     r.write(INT_MASK, 0);
     r.write(INT, u32::MAX);
     stopped
+}
+
+/// Arms MSI-X (`iwl_pcie_conf_msix_hw`) or legacy/MSI interrupts once the chip
+/// is running. In MSI-X mode, maps RX queue 0 and non-RX FH/HW causes to vector 0
+/// with non-auto-clear and unmasks RX queue 0 + error/RF-kill causes. Returns
+/// `false` if `nic_lock` could not be acquired for `UREG_CHICK`.
+pub fn enable_interrupts(r: &mut impl Registers, family: Family, msix: bool) -> bool {
+    if !msix {
+        r.write(INT, u32::MAX);
+        r.write(FH_INT_STATUS, u32::MAX);
+        r.write(INT_MASK, INT_MASK_INIT);
+        return true;
+    }
+    if !nic_lock(r) { return false; }
+    r.write(INT_MASK, 0);
+    r.write(INT, u32::MAX);
+    r.write(FH_INT_STATUS, u32::MAX);
+    let chick = umac_prph(family, UREG_CHICK);
+    let v = read_prph(r, family, chick);
+    write_prph(r, family, chick, (v & !UREG_CHICK_MSI_ENABLE) | UREG_CHICK_MSIX_ENABLE);
+    nic_unlock(r);
+    // Mask all MSI-X causes while programming IVAR tables, then clear stale causes.
+    r.write(CSR_MSIX_FH_INT_MASK_AD, u32::MAX);
+    r.write(CSR_MSIX_HW_INT_MASK_AD, u32::MAX);
+    r.write(CSR_MSIX_FH_INT_CAUSES_AD, u32::MAX);
+    r.write(CSR_MSIX_HW_INT_CAUSES_AD, u32::MAX);
+    r.write(CSR_MSIX_AUTOMASK_ST_AD, u32::MAX);
+    // Route RX queue 0 to vector 0 (non-auto-clear); leave queues 1..15 unassociated.
+    let rx_q0 = u32::from_le_bytes([
+        MSIX_NON_AUTO_CLEAR_CAUSE,
+        MSIX_IVAR_NOT_ASSOCIATED,
+        MSIX_IVAR_NOT_ASSOCIATED,
+        MSIX_IVAR_NOT_ASSOCIATED,
+    ]);
+    r.write(CSR_MSIX_RX_IVAR_AD_REG, rx_q0);
+    for off in [4u32, 8, 12] {
+        r.write(CSR_MSIX_RX_IVAR_AD_REG + off, u32::MAX);
+    }
+    // Route non-RX causes to vector 0 (non-auto-clear); only unmasked causes fire.
+    let non_rx = u32::from_le_bytes([MSIX_NON_AUTO_CLEAR_CAUSE; 4]);
+    for i in 0..8u32 {
+        r.write(CSR_MSIX_IVAR_AD_REG + i * 4, non_rx);
+    }
+    // Bit = 0 unmasks in CSR_MSIX_*_INT_MASK_AD.
+    r.write(CSR_MSIX_FH_INT_MASK_AD, !MSIX_FH_INT_CAUSES_Q0);
+    r.write(CSR_MSIX_HW_INT_MASK_AD, !MSIX_HW_INT_MASK_INIT);
+    r.write(CSR_MSIX_AUTOMASK_ST_AD, 1);
+    true
+}
+
+/// Acknowledges pending interrupt causes and re-arms automask for vector 0.
+/// Returns `(fh_or_int_cause, hw_cause)`.
+pub fn acknowledge_interrupts(r: &mut impl Registers, msix: bool) -> (u32, u32) {
+    if !msix {
+        let cause = r.read(INT);
+        if cause != u32::MAX && cause & 0xffff_fff0 != 0xa5a5_a5a0 && cause != 0 {
+            r.write(INT, cause);
+            if cause & INT_FH_RX != 0 { r.write(FH_INT_STATUS, u32::MAX); }
+        }
+        return (cause, 0);
+    }
+    let fh = r.read(CSR_MSIX_FH_INT_CAUSES_AD);
+    let hw = r.read(CSR_MSIX_HW_INT_CAUSES_AD);
+    if fh != u32::MAX && fh & 0xffff_fff0 != 0xa5a5_a5a0 && fh != 0 {
+        r.write(CSR_MSIX_FH_INT_CAUSES_AD, fh);
+    }
+    if hw != u32::MAX && hw & 0xffff_fff0 != 0xa5a5_a5a0 && hw != 0 {
+        r.write(CSR_MSIX_HW_INT_CAUSES_AD, hw);
+    }
+    r.write(CSR_MSIX_AUTOMASK_ST_AD, 1);
+    (fh, hw)
+}
+
+/// Masks and clears MSI-X or legacy/MSI interrupts.
+pub fn disarm_interrupts(r: &mut impl Registers, msix: bool) {
+    if msix {
+        r.write(CSR_MSIX_FH_INT_MASK_AD, u32::MAX);
+        r.write(CSR_MSIX_HW_INT_MASK_AD, u32::MAX);
+        r.write(CSR_MSIX_FH_INT_CAUSES_AD, u32::MAX);
+        r.write(CSR_MSIX_HW_INT_CAUSES_AD, u32::MAX);
+        r.write(CSR_MSIX_AUTOMASK_ST_AD, u32::MAX);
+    }
+    r.write(INT_MASK, 0);
+    r.write(INT, u32::MAX);
 }
 
 fn prph_mask(family: Family) -> u32 { if family == Family::Ax210 { 0x00ff_ffff } else { 0x000f_ffff } }

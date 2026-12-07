@@ -132,13 +132,13 @@ fn poll_source_denials(outbox:&mut source_denial::Outbox){
 }
 /// Preserve the active source lease during uncertain lifecycle queries. Its
 /// original deadline still applies; uncertainty never permits provider work.
-fn maintain_seed_source(seed:&mut entropy::Machine,source_bindings:&[Option<source_binding::Binding>]){
+fn maintain_seed_source(seed:&mut entropy::Machine,source_bindings:&[Option<source_binding::Binding>],now:u64){
     let before_seed=seed.snapshot();
     if let Some(owner)=seed.owner(){
         match source_receipt_live(source_denial::Identity{pd:owner.pd,task:owner.task}){
             Some(false)=>{seed.retire(owner);},
-            Some(true)=>seed.advance(sex_pdx::get_ticks(),||source_binding::lookup(source_bindings,owner.pd,owner.task).ok_or(sex_pdx::entropy_source::DENIED).and_then(|b|sex_pdx::entropy_word(b.entropy_slot())).map(|word|word.value)),
-            None=>{seed.maintain_lease(sex_pdx::get_ticks());},
+            Some(true)=>seed.advance(now,||source_binding::lookup(source_bindings,owner.pd,owner.task).ok_or(sex_pdx::entropy_source::DENIED).and_then(|b|sex_pdx::entropy_word(b.entropy_slot())).map(|word|word.value)),
+            None=>{seed.maintain_lease(now);},
         }
     }
     let after_seed=seed.snapshot();
@@ -146,12 +146,12 @@ fn maintain_seed_source(seed:&mut entropy::Machine,source_bindings:&[Option<sour
 }
 /// Every pending word keeps its original identity and source-machine floor.
 /// A delayed query/Full rotates; only exact held terminal proof retires it.
-fn poll_source_receipts(seed:&mut entropy::Machine,clock:&mut certificate_time::Machine,trust:&mut trust_policy::Machine){
+fn poll_source_receipts(seed:&mut entropy::Machine,clock:&mut certificate_time::Machine,trust:&mut trust_policy::Machine,now:u64){
     // Queries can outlast a lease. Select only owner metadata first, then
     // recheck current ticks after liveness and before copying any secret word.
     if let Some(owner)=seed.pending_owner(){
         let live=source_receipt_live(source_denial::Identity{pd:owner.pd,task:owner.task});
-        seed.maintain_lease(sex_pdx::get_ticks());
+        seed.maintain_lease(now);
         match live{
             Some(false)=>{seed.retire(owner);},
             Some(true)=>{
@@ -162,7 +162,7 @@ fn poll_source_receipts(seed:&mut entropy::Machine,clock:&mut certificate_time::
             },
             None=>seed.reply_deferred(),
         }
-    }else{seed.maintain_lease(sex_pdx::get_ticks());}
+    }else{seed.maintain_lease(now);}
     if let Some((owner,word))=clock.pending_reply(){
         match source_receipt_live(source_denial::Identity{pd:owner.pd,task:owner.task}){
             Some(false)=>{clock.retire(owner);},
@@ -5396,26 +5396,33 @@ pub extern "C" fn _start() -> ! {
     let mut transfer_changes=0u64;
     let mut timed_waits=0u64;
     let mut net_irq=irq_wait::NetIrq::default();
+    let mut wifi_irq=irq_wait::NetIrq::default();
+    let mut last_restriction_poll=0u64;
+    let mut last_turn_active=true;
     let mut web=web::Service::new();let mut web_replies:[Option<(u32,u64)>;16]=[None;16];
     // `[net.engine]` every 10 s while frames move: queue depths and held frames, so a slow
     // or dropped connection shows whether the stack or the link was the bottleneck.
     let mut engine_report_at=0u64;let mut engine_last=(0u64,0u64);let mut link_tx_full=0u64;
     loop {
-        restriction.poll(&mut restricted::Kernel,|effect|match effect {
-            sex_pdx::restricted_helper_provider::Effect::Scrub(subject)=>{
-                if let Some(owner)=outbound.owner().filter(|owner|owner.pd==subject.pd){outbound.retire(owner,&mut ClientWire(transport.as_mut(),false));}
-                if let Some(owner)=dns.owner().filter(|owner|owner.pd==subject.pd){dns.retire(owner,&mut DnsWire(transport.as_mut()));}
-                web.quarantine(subject.pd,transport.as_mut());
-                for slot in web_replies.iter_mut(){if slot.is_some_and(|(pd,_)|pd==subject.pd){*slot=None;}}
-                source_denials.retire(source_denial::Identity{pd:subject.pd,task:subject.task});
-                if pending_packet.as_ref().is_some_and(|f|!packet_owned_live(f,&outbound,&dns,network_config.as_ref())){pending_packet=None;}
-                restricted::scrub(subject)
-            },
-            sex_pdx::restricted_helper_provider::Effect::Install(_)|sex_pdx::restricted_helper_provider::Effect::Expire(_)=>true,
-        });
-        restricted::publish(&restriction);
-        if sex_pdx::get_ticks()>=engine_report_at{
-            engine_report_at=sex_pdx::get_ticks()+10_000;
+        let now=sex_pdx::get_ticks();
+        if last_turn_active||restriction.pending()||now.saturating_sub(last_restriction_poll)>=1000 {
+            last_restriction_poll=now;
+            restriction.poll(&mut restricted::Kernel,|effect|match effect {
+                sex_pdx::restricted_helper_provider::Effect::Scrub(subject)=>{
+                    if let Some(owner)=outbound.owner().filter(|owner|owner.pd==subject.pd){outbound.retire(owner,&mut ClientWire(transport.as_mut(),false));}
+                    if let Some(owner)=dns.owner().filter(|owner|owner.pd==subject.pd){dns.retire(owner,&mut DnsWire(transport.as_mut()));}
+                    web.quarantine(subject.pd,transport.as_mut());
+                    for slot in web_replies.iter_mut(){if slot.is_some_and(|(pd,_)|pd==subject.pd){*slot=None;}}
+                    source_denials.retire(source_denial::Identity{pd:subject.pd,task:subject.task});
+                    if pending_packet.as_ref().is_some_and(|f|!packet_owned_live(f,&outbound,&dns,network_config.as_ref())){pending_packet=None;}
+                    restricted::scrub(subject)
+                },
+                sex_pdx::restricted_helper_provider::Effect::Install(_)|sex_pdx::restricted_helper_provider::Effect::Expire(_)=>true,
+            });
+            restricted::publish(&restriction);
+        }
+        if now>=engine_report_at{
+            engine_report_at=now+10_000;
             if let Some(engine)=transport.as_mut(){
                 let (rx_in,tx_out,held,rx_peak,tx_peak,cap)=engine.engine_report();
                 if (rx_in,tx_out)!=engine_last{
@@ -5426,19 +5433,19 @@ pub extern "C" fn _start() -> ! {
         }
         let preparing = if let Some(dev) = device.as_mut() {
             let before = dev.phase();
-            if dev.pending() { dev.advance(sex_pdx::get_ticks()); }
+            if dev.pending() { dev.advance(now); }
             if dev.phase() != before {
                 sex_pdx::serial_record!("[sexnet.nic.prepare] from={:?} to={:?} failure={:?} status={} mac={:02x}{:02x}{:02x}{:02x}{:02x}{:02x} dma=0 packets=0",before,dev.phase(),dev.failure(),dev.status,dev.mac[0],dev.mac[1],dev.mac[2],dev.mac[3],dev.mac[4],dev.mac[5]);
             }
             dev.pending()
         } else { false };
         let preparing = preparing | match wifi.as_mut() {
-            Some(w) if w.pending() => { w.advance(sex_pdx::get_ticks()); w.pending() }
+            Some(w) if w.pending() => { w.advance(now); w.pending() }
             _ => false,
         };
         if device.as_ref().is_some_and(|dev|dev.phase()==nic::Phase::Quiescent) {
             let (hardware,mac)=device.take().unwrap().into_quiescent().expect("NIC_PREPARATION_CUSTODY");
-            ethernet=Some(link::Link::Pci(ethernet::Driver::new(hardware,mac,sex_pdx::get_ticks())));
+            ethernet=Some(link::Link::Pci(ethernet::Driver::new(hardware,mac,now)));
         }
         // The USB adapter was pulled out: forget it and its connections; a new one starts afresh.
         if ethernet.as_ref().is_some_and(|l|matches!(l,link::Link::Usb(_))&&!l.active()){
@@ -5446,8 +5453,8 @@ pub extern "C" fn _start() -> ! {
             sex_pdx::serial_record!("[sexnet.usb.link.gone]");
         }
         // A USB network adapter, when there is no card of our own: looked for every 100 ticks.
-        if ethernet.is_none()&&device.is_none()&&usb_config.is_some()&&sex_pdx::get_ticks()>=usb_look{
-            usb_look=sex_pdx::get_ticks()+100;
+        if ethernet.is_none()&&device.is_none()&&usb_config.is_some()&&now>=usb_look{
+            usb_look=now+100;
             if let Some(usb)=link::Usb::open(){
                 let m=usb.mac;
                 sex_pdx::serial_record!("[sexnet.usb.link] mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",m[0],m[1],m[2],m[3],m[4],m[5]);
@@ -5459,10 +5466,10 @@ pub extern "C" fn _start() -> ! {
             if network_owner(owner.pd)!=Some(owner){outbound.retire(owner,&mut ClientWire(transport.as_mut(),false));}
         }
         if let Some(owner)=dns.owner(){if network_owner(owner.pd)!=Some(owner){dns.retire(owner,&mut DnsWire(transport.as_mut()));}}
-        maintain_seed_source(&mut seed,&source_bindings);
+        maintain_seed_source(&mut seed,&source_bindings,now);
         // Released DNS observations retain no active socket. Check their exact
         // live identities and nominal-tick expiry even on transport-offline turns.
-        dns.maintain_records(sex_pdx::get_ticks(),|owner|network_owner(owner.pd)==Some(owner));
+        dns.maintain_records(now,|owner|network_owner(owner.pd)==Some(owner));
         if pending_packet.as_ref().is_some_and(|f|!packet_owned_live(f,&outbound,&dns,network_config.as_ref())){pending_packet=None;}
         // Several frames each turn, not one: a download needs a frame in and an ACK
         // out for every 1.4 KB, and a turn costs a yield or a timer wait.
@@ -5488,11 +5495,14 @@ pub extern "C" fn _start() -> ! {
             };
             sex_pdx::serial_record!("[sexnet.wifi.transport] up=0 reason=link_down wired={}",wired as u8);
         }
-        // The wired card's interrupt (MSI or MSI-X vector 0 of SLOT_NIC): take the bit
-        // and clear the card's causes before draining the ring; arm it once the card runs.
-        if net_irq.armed {
+        // Take pending interrupt bits once for both wired NIC (SLOT_NIC) and Wi-Fi (SLOT_WIFI),
+        // acknowledging each device's causes before draining its ring.
+        if net_irq.armed || wifi_irq.armed {
             let bits=sex_pdx::device::irq_take();
             if net_irq.took(bits){if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){d.acknowledge_interrupts();}}
+            if wifi_irq.took(bits){if let Some(w)=wifi.as_mut(){w.acknowledge_interrupts();}}
+        }
+        if net_irq.armed {
             if !ethernet.as_ref().is_some_and(|l|l.active()&&l.has_irq()){
                 let _=sex_pdx::device::irq_mask(sex_pdx::SLOT_NIC,0);net_irq.reset();
                 sex_pdx::serial_record!("[sexnet.irq] armed=0 reason=link_gone polling=1");
@@ -5506,7 +5516,7 @@ pub extern "C" fn _start() -> ! {
                             net_irq.gave_up=true;
                             sex_pdx::serial_record!("[sexnet.irq] armed=0 mode={} model={:?} reason=registers polling=1",lease.mode.name(),d.model());
                         }else{match sex_pdx::device::irq_unmask(sex_pdx::SLOT_NIC,0){
-                            Ok(())=>{net_irq.armed();sex_pdx::serial_record!("[sexnet.irq] armed=1 mode={} model={:?} quiet_ticks={} polling=0",lease.mode.name(),d.model(),irq_wait::QUIET_TICKS);},
+                            Ok(())=>{net_irq.armed_bits(lease.bits());sex_pdx::serial_record!("[sexnet.irq] armed=1 mode={} model={:?} quiet_ticks={} polling=0",lease.mode.name(),d.model(),irq_wait::QUIET_TICKS);},
                             Err(e)=>{d.disarm_interrupts();net_irq.gave_up=true;sex_pdx::serial_record!("[sexnet.irq] armed=0 mode={} unmask_error={:#x} polling=1",lease.mode.name(),e);},
                         }}
                     },
@@ -5514,7 +5524,31 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         }
-        let mut burst=0u32;let mut burst_full=false;
+        if wifi_irq.armed {
+            if !wifi_up {
+                let _=sex_pdx::device::irq_mask(sex_pdx::pci_command::SLOT_WIFI,0);
+                if let Some(w)=wifi.as_mut(){w.disarm_interrupts();}
+                wifi_irq.reset();
+                sex_pdx::serial_record!("[sexnet.wifi.irq] armed=0 reason=link_down");
+            }
+        } else if wifi_irq.may_arm() && wifi_up {
+            if let Some(w)=wifi.as_mut() {
+                use sex_pdx::device::Mode;
+                match sex_pdx::device::at_slot(sex_pdx::pci_command::SLOT_WIFI).filter(|l|l.vectors>0&&l.mode!=Mode::None) {
+                    Some(lease)=>{
+                        if !w.arm_interrupts(lease.mode==Mode::MsiX){
+                            wifi_irq.gave_up=true;
+                            sex_pdx::serial_record!("[sexnet.wifi.irq] armed=0 mode={} reason=registers fallback_ticks={}",lease.mode.name(),irq_wait::WIFI_IDLE_TICKS);
+                        }else{match sex_pdx::device::irq_unmask(sex_pdx::pci_command::SLOT_WIFI,0){
+                            Ok(())=>{wifi_irq.armed_bits(lease.bits());sex_pdx::serial_record!("[sexnet.wifi.irq] armed=1 mode={} bits={:#x} idle_ticks={} polling=0",lease.mode.name(),lease.bits(),irq_wait::WIFI_IDLE_TICKS);},
+                            Err(e)=>{w.disarm_interrupts();wifi_irq.gave_up=true;sex_pdx::serial_record!("[sexnet.wifi.irq] armed=0 mode={} unmask_error={:#x} fallback_ticks={}",lease.mode.name(),e,irq_wait::WIFI_IDLE_TICKS);},
+                        }}
+                    },
+                    None=>{wifi_irq.gave_up=true;sex_pdx::serial_record!("[sexnet.wifi.irq] armed=0 mode=none fallback_ticks={}",irq_wait::WIFI_IDLE_TICKS);},
+                }
+            }
+        }
+        let mut burst=0u32;let mut burst_full=false;let mut any_progressed=false;let mut wifi_active=false;
         loop {
             let mut progressed=false;
             if wifi_transport { if let (Some(w),Some(engine))=(wifi.as_mut(),transport.as_mut()) {
@@ -5522,12 +5556,20 @@ pub extern "C" fn _start() -> ! {
                 // A burst a turn into the stack (WIFI_BURST frames, then one ACK for
                 // them all rather than one per frame: each ACK costs the air a
                 // contention round), the rest wait in the link's queue.
-                progressed|=w.link_receive(|frame|engine.can_receive()&&engine.submit_frame(frame).is_ok());
-                engine.advance(sex_pdx::get_ticks());
+                let rx_progressed=w.link_receive(now,|frame|engine.can_receive()&&engine.submit_frame(frame).is_ok());
+                if rx_progressed {
+                    progressed=true;
+                    if wifi_irq.received()==irq_wait::Verdict::Silent {
+                        let _=sex_pdx::device::irq_mask(sex_pdx::pci_command::SLOT_WIFI,0);
+                        w.disarm_interrupts();
+                        sex_pdx::serial_record!("[sexnet.wifi.irq.silent] missed={} wakes=0 fallback_ticks={}",irq_wait::SILENT_LIMIT,irq_wait::WIFI_IDLE_TICKS);
+                    }
+                }
+                engine.advance(now);
                 web.pump(unsafe{&mut *(engine as *mut sex_net::Engine<'static>)});
                 let duplex=outbound.is_duplex();
-                outbound.advance(sex_pdx::get_ticks(),&mut ClientWire(Some(&mut *engine),duplex));
-                dns.advance(sex_pdx::get_ticks(),&mut DnsWire(Some(&mut *engine)));
+                outbound.advance(now,&mut ClientWire(Some(&mut *engine),duplex));
+                dns.advance(now,&mut DnsWire(Some(&mut *engine)));
                 if engine.failure().is_some(){pending_packet=None;}
                 else if pending_packet.is_none(){pending_packet=engine.take_frame();}
                 if pending_packet.as_ref().is_some_and(|f|!packet_owned_live(f,&outbound,&dns,network_config.as_ref())){pending_packet=None;}
@@ -5540,12 +5582,13 @@ pub extern "C" fn _start() -> ! {
                     if w.link_send(&packet.bytes[..packet.length]){progressed=true;}else{pending_packet=Some(packet);link_tx_full+=1;break;}
                 }
                 wifi::note_turn(wifi::tsc().wrapping_sub(turn_began));
-                polling=true;
+                wifi_active=progressed||pending_packet.is_some()||w.has_rx_queued()||engine.has_frame()||outbound.owner().is_some()||dns.owner().is_some();
+                polling|=wifi_active;
             }}
             if let Some(driver)=ethernet.as_mut().filter(|_|!wifi_transport) {
                 let before=driver.phase();
                 let receive=transport.as_ref().is_none_or(|engine|engine.can_receive());
-                let event=driver.advance_with_receive(sex_pdx::get_ticks(),receive);progressed|=event.is_some();
+                let event=driver.advance_with_receive(now,receive);progressed|=event.is_some();
                 if driver.phase()!=before {
                     sex_pdx::serial_record!("[sexnet.ether.phase] from={:?} to={:?} failure={:?}",before,driver.phase(),driver.failure());
                     if driver.phase()==ethernet::Phase::Running {
@@ -5581,7 +5624,7 @@ pub extern "C" fn _start() -> ! {
                 }
                 if let Some(engine)=transport.as_mut(){
                     let before=engine.state();let stats=engine.statistics();let failure=engine.failure();
-                    engine.advance(sex_pdx::get_ticks());let after=engine.statistics();
+                    engine.advance(now);let after=engine.statistics();
                     if engine.state()!=before {
                         transport_changes=transport_changes.saturating_add(1);
                         if transport_changes<=64||transport_changes.is_power_of_two(){sex_pdx::serial_record!("[sexnet.transport.state] from={:?} to={:?} flow={} received={} queued={} receive_hash={:#x} queue_hash={:#x}",before,engine.state(),after.flow,after.flow_received,after.flow_queued,after.flow_receive_hash,after.flow_queue_hash);}
@@ -5594,13 +5637,13 @@ pub extern "C" fn _start() -> ! {
                     if engine.failure()!=failure{sex_pdx::serial_record!("[sexnet.transport.failed] error={:?}",engine.failure());}
                     let previous=outbound.snapshot();
                     let duplex=outbound.is_duplex();
-                    outbound.advance(sex_pdx::get_ticks(),&mut ClientWire(Some(&mut *engine),duplex));
+                    outbound.advance(now,&mut ClientWire(Some(&mut *engine),duplex));
                     let current=outbound.snapshot();
                     if previous.state!=current.state{
                         outbound_changes=outbound_changes.saturating_add(1);
                         if outbound_changes<=64||outbound_changes.is_power_of_two(){sex_pdx::serial_record!("[net.job.state] owner={:?} ticket={} from={:?} to={:?} staged={} queued={} received={} scope=private_job",outbound.owner(),current.ticket,previous.state,current.state,current.staged,current.sent,current.received);}
                     }
-                    let before_dns=dns.state();dns.advance(sex_pdx::get_ticks(),&mut DnsWire(Some(&mut *engine)));
+                    let before_dns=dns.state();dns.advance(now,&mut DnsWire(Some(&mut *engine)));
                     if before_dns!=dns.state(){dns_changes=dns_changes.saturating_add(1);if dns_changes<=64||dns_changes.is_power_of_two(){sex_pdx::serial_record!("[net.dns.state] owner={:?} ticket={} from={:?} to={:?} scope=controlled_query",dns.owner(),dns.ticket(),before_dns,dns.state());}}
                     // Transport stop also revokes private egress already collected
                     // here. Submitted DMA remains in the driver's custody.
@@ -5611,7 +5654,7 @@ pub extern "C" fn _start() -> ! {
                 let transport_healthy=transport.as_ref().is_some_and(|engine|engine.failure().is_none());
                 if transport_healthy&&driver.phase()==ethernet::Phase::Running&&!driver.busy(){
                     if let Some(packet)=pending_packet.take(){
-                        match driver.send(&packet.bytes[..packet.length],sex_pdx::get_ticks()){
+                        match driver.send(&packet.bytes[..packet.length],now){
                             Ok((sequence,index,length,hash))=>{progressed=true;
                                 let sampled=sequence<=64||sequence.is_power_of_two();
                                 if sampled{sex_pdx::serial_record!("[sexnet.ether.tx.submit] sequence={} index={} length={} hash={:#x}",sequence,index,length,hash);}
@@ -5631,6 +5674,7 @@ pub extern "C" fn _start() -> ! {
                 polling=driver.active();
                 if !polling{pending_packet=None;if let Some(engine)=transport.as_mut(){engine.stop(sex_net::Error::Stopped);}}
             }
+            any_progressed|=progressed;
             burst+=1;
             if !progressed||!polling||burst>=NET_BURST{burst_full=progressed&&polling&&burst>=NET_BURST;break;}
         }
@@ -5643,16 +5687,17 @@ pub extern "C" fn _start() -> ! {
             if network_owner(owner.pd)!=Some(owner){dns.retire(owner,&mut DnsWire(transport.as_mut()));}
             else if pdx_reply(owner.pd,word)==0{dns.reply_accepted();}else{dns.reply_deferred();}
         }
-        poll_source_receipts(&mut seed,&mut clock,&mut trust);
+        poll_source_receipts(&mut seed,&mut clock,&mut trust,now);
         poll_source_denials(source_denials);
         for slot in web_replies.iter_mut(){if let Some((pd,word))=*slot{if restricted::denied(pd)||pdx_reply(pd,word)==0{*slot=None;}}}
         let reply_pending=web_replies.iter().any(Option::is_some)||outbound.pending_reply().is_some()||dns.pending_reply().is_some()||seed.pending_reply().is_some()||clock.pending_reply().is_some()||trust.pending_reply().is_some()||source_denials.pending_reply().is_some();
-        let pending=restriction.pending()||preparing||polling||reply_pending||seed.busy();
+        let pending=restriction.pending()||preparing||polling||wifi_transport||reply_pending||seed.busy();
+        last_turn_active=any_progressed;
         let req = if pending {
             // One message per device turn; no startup polling loop can starve
             // cleanup or ordinary service calls. try_listen yields when empty.
             match sex_pdx::pdx_try_listen_raw(0) {
-                Some(req) => { sex_pdx::sys_yield(); req },
+                Some(req) => { last_turn_active=true; sex_pdx::sys_yield(); req },
                 None => {
                     // A full burst with frames still waiting: straight back to the
                     // ring (try-listen already yielded once), no 2-tick stall.
@@ -5664,6 +5709,29 @@ pub extern "C" fn _start() -> ! {
                         let bits=sex_pdx::device::irq_take();net_irq.slept(bits);
                         if net_irq.took(bits){if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){d.acknowledge_interrupts();}}
                         continue;
+                    }
+                    // Wi-Fi link up: sleep 64 ticks when idle (woken immediately by MSI-X/MSI
+                    // or IPC, and safe slow fallback if wakes == 0 or IRQ is silent); sleep 10 ticks
+                    // when active with IRQ armed. Never 2-tick poll an idle Wi-Fi link.
+                    if wifi_transport&&!restriction.pending()&&!preparing&&!reply_pending&&!seed.busy(){
+                        let sleep_ticks = if !wifi_active {
+                            Some(irq_wait::WIFI_IDLE_TICKS)
+                        } else if wifi_irq.armed {
+                            Some(irq_wait::QUIET_TICKS)
+                        } else {
+                            None
+                        };
+                        if let Some(ticks) = sleep_ticks {
+                            sex_pdx::sys_wait_self_ticks(ticks).expect("BOOT_SELF_WAIT_AUTHORITY");
+                            if wifi_irq.armed || net_irq.armed {
+                                let bits=sex_pdx::device::irq_take();
+                                wifi_irq.slept(bits);
+                                if wifi_irq.took(bits){if let Some(w)=wifi.as_mut(){w.acknowledge_interrupts();}}
+                                if net_irq.took(bits){if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){d.acknowledge_interrupts();}}
+                            }
+                            wifi::note_sleep(ticks);
+                            continue;
+                        }
                     }
                     // Existing try-listen yields once; then bounded own-task
                     // wait retains IPC publication and guarantees a later poll.
@@ -5679,10 +5747,10 @@ pub extern "C" fn _start() -> ! {
             // Waiting for a USB adapter to be plugged in (or to forget one pulled out):
             // look again every 100 ticks.
             match sex_pdx::pdx_try_listen_raw(0) {
-                Some(req) => req,
+                Some(req) => { last_turn_active=true; req },
                 None => { let _ = sex_pdx::sys_wait_self_ticks(100); continue; }
             }
-        } else { unsafe { pdx_listen_raw(0) } };
+        } else { last_turn_active=true; unsafe { pdx_listen_raw(0) } };
         if req.type_id==sex_pdx::power::OP_DEVICE_SLEEP&&req.caller_pd==0{sex_pdx::serial_record!("[sexnet.sleep] asleep={}",req.arg0);continue;}
         if restriction.message(sex_pdx::restricted_helper_provider::Message{caller:sex_pdx::restricted_helper::Subject{pd:req.caller_pd,task:req.caller_task},opcode:req.type_id,words:[req.arg0,req.arg1,req.arg2]},&restricted::JOURNAL,&mut restricted::Kernel){restricted::publish(&restriction);continue;}
         if restricted::denied(req.caller_pd){

@@ -478,8 +478,10 @@ impl Link {
         if self.down.is_some() { return false; }
         let cause = r.read(csr::INT);
         if cause == u32::MAX { self.down = Some(Down::Failed(Failure::Gone)); return false; }
-        if cause & (csr::INT_SW_ERR | csr::INT_HW_ERR) != 0 { self.down = Some(Down::Failed(Failure::Crashed { cause })); return false; }
-        if cause != 0 { r.write(csr::INT, cause); }
+        if cause & 0xffff_fff0 != 0xa5a5_a5a0 {
+            if cause & (csr::INT_SW_ERR | csr::INT_HW_ERR) != 0 { self.down = Some(Down::Failed(Failure::Crashed { cause })); return false; }
+            if cause != 0 { r.write(csr::INT, cause); }
+        }
         let (family, me, bssid, protected) = (self.family, self.me, self.target.bssid, self.protected);
         let (mut freed, mut gone, mut error, mut rate) = (None, None, None, None);
         let (mut tx_ok, mut tx_failed, mut tx_failure) = (0u64, 0u64, None);
