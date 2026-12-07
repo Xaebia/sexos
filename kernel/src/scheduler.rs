@@ -47,16 +47,9 @@ pub use pair::wake_answer;
 static SELF_WAIT_TASKS:self_wait::BootInventory<Task,{self_wait::BOOT_MAIN_CAPACITY}>=self_wait::BootInventory::new();
 static TIMED_PARKS:AtomicU64=AtomicU64::new(0);
 static TIMER_WAKES:AtomicU64=AtomicU64::new(0);
-// Per-task sampling: each BOOT task (id < 64) logs its first SELF_WAIT_TASK_FIRST
-// parks and expiries, then its powers of two, besides the global samples. A busy
-// neighbour can no longer crowd one task's records out of the log.
-const SELF_WAIT_TASK_FIRST:u32=32;
 static TASK_PARKS:[AtomicU32;64]=[const{AtomicU32::new(0)};64];
 static TASK_WAKES:[AtomicU32;64]=[const{AtomicU32::new(0)};64];
-fn self_wait_sample(global:u64,per_task:&[AtomicU32;64],task:u32)->(bool,u32){
-    let own=match per_task.get(task as usize){Some(slot)=>slot.fetch_add(1,Ordering::Relaxed).saturating_add(1),None=>0};
-    (global<=4||global.is_power_of_two()||(own!=0&&(own<=SELF_WAIT_TASK_FIRST||own.is_power_of_two())),own)
-}
+use sex_program_rules::scheduler_telemetry::{self as sched_telem, self_wait_sample};
 pub use task_exit::{register_paging_exit_watch, validate_dead_target, acknowledge_dead_cleanup, poll_paging_exit_notifications};
 use task_ownership::{Admission, ParkResult, TaskOwnership, WakeResult};
 
@@ -285,19 +278,17 @@ pub fn fault_report(core: usize) -> (u32, Option<task_ownership::Snapshot>, *mut
     if cur.is_null() { return (0, None, cur, out); }
     unsafe { ((*cur).id, Some((*cur).state.snapshot()), cur, out) }
 }
-/// Per core, the last 16 switches: task, saved frame, and that frame's rip and cs<<32|rflags.
-static SWITCHES: [[[AtomicU64; 4]; 16]; 128] = [const { [const { [const { AtomicU64::new(0) }; 4] }; 16] }; 128];
-static SWITCH_AT: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
 unsafe fn note_switch(core: usize, next: &Task) {
     let f = next.context.kstack_top as *const u64;
     let Some([rip, cs, flags]) = (!f.is_null()).then(|| unsafe { [*f.add(16), *f.add(17), *f.add(18)] }) else { return };
-    for (s, v) in SWITCHES[core][SWITCH_AT[core].fetch_add(1, Ordering::Relaxed) as usize % 16].iter().zip([next.id as u64, f as u64, rip, cs << 32 | flags & 0xFFFF_FFFF]) { s.store(v, Ordering::Relaxed); }
+    sched_telem::record_switch(core, next.id as u64, f as u64, rip, cs, flags);
     if rip == 0 { print_switches(core); panic!("SWITCH_TO_NULL_RIP task={} frame={:p}", next.id, f); }
 }
 /// The core's recent switches, oldest first, for a kernel fault report.
 pub fn print_switches(core: usize) {
-    let end = SWITCH_AT[core].load(Ordering::Relaxed) as usize;
-    for (i, w) in (end.saturating_sub(16)..end).map(|i| (i, SWITCHES[core][i % 16].each_ref().map(|a| a.load(Ordering::Relaxed)))) { serial_println!("KERNEL SWITCH: core={} n={} task={} frame={:#x} rip={:#x} cs={:#x} rflags={:#x}", core, i, w[0], w[1], w[2], w[3] >> 32, w[3] & 0xFFFF_FFFF); }
+    sched_telem::for_each_recent_switch(core, |i, w| {
+        serial_println!("KERNEL SWITCH: core={} n={} task={} frame={:#x} rip={:#x} cs={:#x} rflags={:#x}", core, i, w[0], w[1], w[2], w[3] >> 32, w[3] & 0xFFFF_FFFF);
+    });
 }
 
 /// Per core: the task whose x87/SSE registers are in the core right now, if any.
@@ -309,26 +300,7 @@ pub const QUEUE_SIZE: usize = 512;
 #[path = "scheduler_queue.rs"]
 pub mod scheduler_queue;
 pub type WorkStealingQueue = scheduler_queue::BoundedQueue<Task, QUEUE_SIZE>;
-/// Latency classes. Interactive tasks (input, display, the desktop) run ahead of
-/// everything else queued on their core, so a key press or a frame never waits behind
-/// disk work or a busy program. A streak limit keeps them from starving the rest.
-pub const CLASS_INTERACTIVE: usize = 0;
-pub const CLASS_NORMAL: usize = 1;
-/// sexdisplay, silk-shell, sexinput, sexusb, silkbar. Sound (sexbell) stays normal:
-/// its device ring covers a scheduling delay, and it needs a deadline class instead.
-const INTERACTIVE_DOMAINS: [u64; 5] = [1, 3, 4, 5, 6];
-/// Mechanism-only priority hint: one domain nominated by an interactive domain (e.g.
-/// silk-shell's focused window) receives interactive class, bounded by URGENT_STREAK.
-static PRIORITY_HINT_DOMAIN: AtomicU64 = AtomicU64::new(0);
-pub fn class_of(pd: u64) -> usize {
-    if INTERACTIVE_DOMAINS.contains(&pd)
-        || (pd != 0 && pd == PRIORITY_HINT_DOMAIN.load(Ordering::Relaxed))
-    {
-        CLASS_INTERACTIVE
-    } else {
-        CLASS_NORMAL
-    }
-}
+pub use sex_program_rules::scheduler_telemetry::{class_of, CLASS_INTERACTIVE, CLASS_NORMAL};
 /// Interactive tasks may run this many times in a row ahead of a waiting normal one.
 const URGENT_STREAK: u32 = 16;
 /// An interactive task whose time ran out keeps its class this many turns in a row,
@@ -336,36 +308,21 @@ const URGENT_STREAK: u32 = 16;
 /// services still get a fair share while the desktop draws (boot, busy screens).
 const SLICED_KEEP: u32 = 4;
 pub type UrgentQueue = scheduler_queue::BoundedQueue<Task, 64>;
-/// Wake-to-run latency per class: wakes, total and worst TSC cycles, and a histogram
-/// by powers of two from 1024 cycles (bucket i holds waits below 1024 << i).
-static LATENCY: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
-const BUCKETS: usize = 24;
-static HISTOGRAM: [[AtomicU64; BUCKETS]; 2] = [const { [const { AtomicU64::new(0) }; BUCKETS] }; 2];
 fn note_latency(task: &Task) {
     let woken = task.woken_at.swap(0, Ordering::Relaxed);
     if woken == 0 { return; }
     let cycles = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(woken);
-    if cycles > 1 << 40 { return; }
-    let class = class_of(task.context.pd_id);
-    let [count, total, worst] = &LATENCY[class];
-    let bucket = ((64 - (cycles >> 10).leading_zeros()) as usize).min(BUCKETS - 1);
-    HISTOGRAM[class][bucket].fetch_add(1, Ordering::Relaxed);
-    count.fetch_add(1, Ordering::Relaxed);
-    total.fetch_add(cycles, Ordering::Relaxed);
-    worst.fetch_max(cycles, Ordering::Relaxed);
+    sched_telem::note_latency_cycles(task.context.pd_id, cycles);
 }
 /// Logs the latency counters; the timekeeper calls it every couple of seconds.
 pub fn report_latency() {
     let donated = DONATIONS.load(Ordering::Relaxed);
     if donated != 0 { serial_println!("[sched.donation] wakes={}", donated); }
     for class in [CLASS_INTERACTIVE, CLASS_NORMAL] {
-        let [count, total, worst] = &LATENCY[class];
-        let n = count.load(Ordering::Relaxed);
-        if n == 0 { continue; }
-        let mut hist = [0u64; BUCKETS];
-        for (i, b) in HISTOGRAM[class].iter().enumerate() { hist[i] = b.load(Ordering::Relaxed); }
-        serial_println!("[sched.latency] class={} wakes={} avg_cycles={} max_cycles={} preemptions={} hist={:?}",
-            ["interactive", "normal"][class], n, total.load(Ordering::Relaxed) / n, worst.load(Ordering::Relaxed), PREEMPTIONS.load(Ordering::Relaxed), hist);
+        if let Some((n, avg, worst, hist)) = sched_telem::latency_snapshot(class) {
+            serial_println!("[sched.latency] class={} wakes={} avg_cycles={} max_cycles={} preemptions={} hist={:?}",
+                ["interactive", "normal"][class], n, avg, worst, PREEMPTIONS.load(Ordering::Relaxed), hist);
+        }
     }
 }
 
@@ -1156,8 +1113,8 @@ pub fn sched_syscall(op: u64, arg: u64) -> u64 {
         }
         2 => {
             let caller_pd = unsafe { (*task).context.pd_id };
-            if !INTERACTIVE_DOMAINS.contains(&caller_pd) { return u64::MAX; }
-            PRIORITY_HINT_DOMAIN.store(arg, Ordering::Relaxed);
+            if !sched_telem::INTERACTIVE_DOMAINS.contains(&caller_pd) { return u64::MAX; }
+            sched_telem::set_priority_hint(arg);
             0
         }
         _ => u64::MAX,
@@ -1484,36 +1441,10 @@ pub unsafe fn finish_current_task(regs_ptr: *const crate::interrupts::SyscallReg
     yield_and_switch(regs_ptr)
 }
 
-/// How many domains actually run close together, which is how many hardware
-/// keys they would want at once. Measurement only: decides nothing.
-static ACTIVE_WINDOW_MASK: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_SECOND_MASK: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_WINDOW_START: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_SECOND_START: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_WINDOW_PEAK: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_SWITCHES: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_LOG_BUDGET: AtomicU32 = AtomicU32::new(600);
-const ACTIVE_WINDOW_TICKS: u64 = 10;
-const ACTIVE_SECOND_TICKS: u64 = 1000;
 fn note_dispatch(pd: u64) {
-    let bit = 1u64 << (pd & 63);
-    ACTIVE_WINDOW_MASK.fetch_or(bit, Ordering::Relaxed);
-    ACTIVE_SECOND_MASK.fetch_or(bit, Ordering::Relaxed);
-    ACTIVE_SWITCHES.fetch_add(1, Ordering::Relaxed);
     let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
-    if now.wrapping_sub(ACTIVE_WINDOW_START.load(Ordering::Relaxed)) >= ACTIVE_WINDOW_TICKS {
-        ACTIVE_WINDOW_START.store(now, Ordering::Relaxed);
-        let distinct = ACTIVE_WINDOW_MASK.swap(0, Ordering::Relaxed).count_ones() as u64;
-        ACTIVE_WINDOW_PEAK.fetch_max(distinct, Ordering::Relaxed);
-    }
-    if now.wrapping_sub(ACTIVE_SECOND_START.load(Ordering::Relaxed)) >= ACTIVE_SECOND_TICKS {
-        ACTIVE_SECOND_START.store(now, Ordering::Relaxed);
-        if ACTIVE_LOG_BUDGET.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1)).is_ok() {
-            let mask = ACTIVE_SECOND_MASK.swap(0, Ordering::Relaxed);
-            serial_println!("[sched.active] tick={} second_distinct={} window_peak={} switches={} domains={:#x}", now,
-                mask.count_ones(),
-                ACTIVE_WINDOW_PEAK.swap(0, Ordering::Relaxed), ACTIVE_SWITCHES.swap(0, Ordering::Relaxed), mask);
-        }
+    if let Some((distinct, peak, switches, mask)) = sched_telem::note_dispatch(pd, now) {
+        serial_println!("[sched.active] tick={} second_distinct={} window_peak={} switches={} domains={:#x}", now, distinct, peak, switches, mask);
     }
 }
 

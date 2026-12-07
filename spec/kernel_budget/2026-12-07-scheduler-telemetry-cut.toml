@@ -1,0 +1,2 @@
+change = -80
+reason = "Lowered. Extracted pure scheduler classification, latency histogram, switch trace ring, active-domain windowing, and self-wait sampling into sex-program-rules::scheduler_telemetry (-84 formatted lines in kernel/src; total kernel-mode code stays 259 lines under the 38,550 ceiling)."
