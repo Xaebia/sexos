@@ -6,6 +6,7 @@ license.workspace = true
 description = "Cabaret effects, transitions, captions, overlays and multi-canvas tools in pure Rust"
 
 [dependencies]
+crc32fast = { version = "1.5.4", default-features = false }
 libm = "0.2"
 sex-color = { path = "../sex-color" }
 cabaret-core = { path = "../cabaret-core" }

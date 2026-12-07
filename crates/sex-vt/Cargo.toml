@@ -7,6 +7,7 @@ description = "A VT100/xterm terminal screen for SexOS: escape parsing, cells, s
 
 [dependencies]
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+crc32fast = { version = "1.5.4", default-features = false }
 # MIT/Apache-2.0, no_std without its default `std` feature: the escape-sequence state
 # machine (Paul Williams' DEC parser) that Alacritty uses.
 vte = { version = "0.15", default-features = false }

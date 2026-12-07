@@ -135,19 +135,7 @@ pub struct UvTransform {
 // ---------------------------------------------------------------- PNG
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut table = [0u32; 256];
-    for (n, e) in table.iter_mut().enumerate() {
-        let mut c = n as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
-        }
-        *e = c;
-    }
-    let mut c = 0xffff_ffffu32;
-    for &b in data {
-        c = table[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
-    }
-    c ^ 0xffff_ffff
+    crc32fast::hash(data)
 }
 
 fn adler32(data: &[u8]) -> u32 {
