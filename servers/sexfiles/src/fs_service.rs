@@ -2167,6 +2167,71 @@ pub fn has_program(name: &[u8]) -> bool {
     }
     crate::volumes::has_program(fs, name)
 }
+
+/// Hand-pushed test override path (`/bin/override/<name>`), checked before the boot slot
+/// and cleared automatically when `[files.update.healthy]` commits a new OTA version.
+const BIN_OVERRIDE: &[u8] = b"/bin/override/";
+
+/// Reads `/bin/override/<name>` if present, logging `[files.program.override] name=` when used.
+pub fn read_override(name: &[u8], image: &mut [u8], remember: bool) -> Program {
+    use sex_pdx::program_store as store;
+    if name.is_empty() || name.len() > store::NAME_BYTES || name.iter().any(|b| matches!(*b, b'/' | 0)) {
+        return Program::Absent;
+    }
+    if remember {
+        unsafe { (*core::ptr::addr_of_mut!(LOADED)).1 = 0; (*core::ptr::addr_of_mut!(LOADED_ARGS)).1 = 0; *core::ptr::addr_of_mut!(LOADED_LAUNCHER) = None; }
+    }
+    let mut path = [0u8; 48];
+    let at = BIN_OVERRIDE.len();
+    path[..at].copy_from_slice(BIN_OVERRIDE);
+    path[at..at + name.len()].copy_from_slice(name);
+    let res = read_program(&path[..at + name.len()], image, remember);
+    if let Program::Loaded(len) = res {
+        sex_pdx::serial_record!("[files.program.override] name={} bytes={}", core::str::from_utf8(name).unwrap_or("?"), len);
+    }
+    res
+}
+
+/// Clears every file inside `/bin/override/` after a new OTA version is marked healthy,
+/// so hand-pushed test binaries never shadow a freshly installed boot slot.
+pub fn clear_bin_overrides() -> usize {
+    let State::Ready(fs) = (unsafe { &mut *core::ptr::addr_of_mut!(STATE) }) else { return 0 };
+    if writes_pending() { commit_writes(fs); }
+    let dir_path = BIN_OVERRIDE.strip_suffix(b"/").unwrap_or(b"/bin/override");
+    let Ok(dir) = fs.open(dir_path) else { return 0 };
+    if dir.kind != sexfs::Kind::Dir { return 0; }
+    let mut names: [[u8; 64]; 32] = [[0; 64]; 32];
+    let mut lens = [0usize; 32];
+    let mut count = 0usize;
+    let mut cursor = 0u64;
+    let mut entry = [0u8; 255];
+    while count < names.len() {
+        let Ok(Some((len, _, _, next))) = fs.read_dir(dir.id, cursor, &mut entry) else { break };
+        if len > 0 && len <= 64 {
+            names[count][..len].copy_from_slice(&entry[..len]);
+            lens[count] = len;
+            count += 1;
+        }
+        cursor = next;
+    }
+    if count == 0 { return 0; }
+    let mut removed = 0usize;
+    for i in 0..count {
+        let mut full = [0u8; 96];
+        let at = BIN_OVERRIDE.len();
+        let nlen = lens[i].min(full.len() - at);
+        full[..at].copy_from_slice(BIN_OVERRIDE);
+        full[at..at + nlen].copy_from_slice(&names[i][..nlen]);
+        if fs.remove_path(&full[..at + nlen]).is_ok() { removed += 1; }
+    }
+    if removed > 0 {
+        if fs.commit().is_err() { let _ = fs.rollback(); removed = 0; }
+        forget_stats(None);
+        sex_pdx::serial_record!("[files.program.override.cleared] removed={}", removed);
+    }
+    removed
+}
+
 /// A bare name looks in the program directory.
 pub fn read_named(name: &[u8], image: &mut [u8]) -> Program {
     unsafe { (*core::ptr::addr_of_mut!(LOADED)).1 = 0; (*core::ptr::addr_of_mut!(LOADED_ARGS)).1 = 0; *core::ptr::addr_of_mut!(LOADED_LAUNCHER) = None; }

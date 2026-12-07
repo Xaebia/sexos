@@ -39,37 +39,39 @@ fn try_load(mut name: [u64; 2], remember:bool, requester: u32) -> Result<(u32, b
     let room = sex_pdx::memory_region_info(store::IMAGE_SLOT_FILES).map_err(|_| store::IO)?.length;
     let view = sex_pdx::memory_region_view(store::IMAGE_SLOT_FILES, 0, room, QUERY_VIEW | READ | WRITE).map_err(|_| store::IO)?;
     let image = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, room as usize) };
-    // A ticket names a path Spindle prepared. A bare name tries the program directory.
-    // Shell asks by bare name only for the person's own launches (Spotlight, the Control
-    // Hub, the SilkBar): the system terminal opened that way may start programs, as one
-    // opened with Spindle's `spindle` command does. Programs' runs come as tickets.
+    // A ticket names a path Spindle prepared. A bare name follows:
+    //   1. `/bin/override/<name>` (hand-pushed test override, cleared on next OTA healthy boot)
+    //   2. Boot slot's disk program store (wins for every system program the image ships)
+    //   3. `/bin/<name>` (only for user-installed programs not in the boot slot)
+    //   4. Live USB `/media/<vol>/programs/<name>`
     let terminal = remember && name[0] != store::TICKET && Some(name) == store::pack_name(TERMINAL);
-    let (found, store_name) = if name[0] == store::TICKET {
-        crate::fs_service::read_ticket(name[1], requester, image)
-    } else {
-        let (a, b) = (name[0].to_le_bytes(), name[1].to_le_bytes());
-        let mut bytes = [0u8; store::NAME_BYTES];
-        bytes[..8].copy_from_slice(&a);
-        bytes[8..].copy_from_slice(&b);
-        let len = bytes.iter().position(|b| *b == 0).unwrap_or(store::NAME_BYTES);
-        let found = if remember { crate::fs_service::read_named(&bytes[..len], image) }
-            else { crate::fs_service::read_named_unbound(&bytes[..len], image) };
-        (found, Some(name))
-    };
-    let own_stream_tube = remember && requester == 0 && store_name == store::pack_name(store::STREAM_TUBE);
+    if name[0] == store::TICKET {
+        let (found, fallback) = crate::fs_service::read_ticket(name[1], requester, image);
+        match found {
+            crate::fs_service::Program::Loaded(len) => return Ok((len, false)),
+            crate::fs_service::Program::Failed(error) => return Err(error),
+            crate::fs_service::Program::Absent => match fallback {
+                Some(packed) => name = packed,
+                None => return Err(store::NOT_FOUND),
+            },
+        }
+    }
+    let own_stream_tube = remember && requester == 0 && Some(name) == store::pack_name(store::STREAM_TUBE);
     let stream_tube_network = |image: &[u8], len: u32| {
         own_stream_tube && crate::fs_service::stream_tube_network(&image[..len as usize])
     };
-    match found {
+    let (a, b) = (name[0].to_le_bytes(), name[1].to_le_bytes());
+    let mut name_bytes = [0u8; store::NAME_BYTES];
+    name_bytes[..8].copy_from_slice(&a); name_bytes[8..].copy_from_slice(&b);
+    let name_len = name_bytes.iter().position(|b| *b == 0).unwrap_or(store::NAME_BYTES);
+    let short = &name_bytes[..name_len];
+
+    match crate::fs_service::read_override(short, image, remember) {
         crate::fs_service::Program::Loaded(len) => {
             if terminal { crate::fs_service::grant_terminal_launch(); }
             return Ok((len, stream_tube_network(image, len)));
         }
         crate::fs_service::Program::Failed(error) => return Err(error),
-        crate::fs_service::Program::Absent if name[0] == store::TICKET => match store_name {
-            Some(packed) => name = packed,
-            None => return Err(store::NOT_FOUND),
-        },
         crate::fs_service::Program::Absent => {}
     }
     match try_load_from_disk_store(name, remember, image, last) {
@@ -78,12 +80,17 @@ fn try_load(mut name: [u64; 2], remember:bool, requester: u32) -> Result<(u32, b
             Ok((len, stream_tube_network(image, len)))
         }
         Err(err) if matches!(err, store::NOT_FOUND | store::IO) => {
+            let bin_res = if remember { crate::fs_service::read_named(short, image) } else { crate::fs_service::read_named_unbound(short, image) };
+            match bin_res {
+                crate::fs_service::Program::Loaded(len) => {
+                    if terminal { crate::fs_service::grant_terminal_launch(); }
+                    return Ok((len, stream_tube_network(image, len)));
+                }
+                crate::fs_service::Program::Failed(code) => return Err(code),
+                crate::fs_service::Program::Absent => {}
+            }
             // Live USB / removable media fallback: search mounted `/media/<vol>/programs/<name>`.
-            let (a, b) = (name[0].to_le_bytes(), name[1].to_le_bytes());
-            let mut bytes = [0u8; store::NAME_BYTES];
-            bytes[..8].copy_from_slice(&a); bytes[8..].copy_from_slice(&b);
-            let len = bytes.iter().position(|b| *b == 0).unwrap_or(store::NAME_BYTES);
-            match crate::fs_service::read_media_program(&bytes[..len], image, remember) {
+            match crate::fs_service::read_media_program(short, image, remember) {
                 crate::fs_service::Program::Loaded(sz) => Ok((sz, false)),
                 crate::fs_service::Program::Failed(code) => Err(code),
                 crate::fs_service::Program::Absent => Err(err),
