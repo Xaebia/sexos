@@ -9,4 +9,4 @@ description = "Patchwork OTA feed model: hybrid CNSA 2.0 (SLH-DSA root + Ed25519
 path = "src/lib.rs"
 
 [dependencies]
-sex-crypt = { path = "../../crates/sex-crypt" }
+sex-crypt = { path = "../../crates/sex-crypt", features = ["hybrid"] }
