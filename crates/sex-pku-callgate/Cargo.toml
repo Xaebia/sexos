@@ -1,0 +1,9 @@
+[package]
+name = "sex-pku-callgate"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "CET-guarded Ring-3-to-Ring-3 PKU trampoline call-gate for ~25-40 ns zero-syscall SASOS cross-domain IPC"
+
+[lib]
+path = "src/lib.rs"
