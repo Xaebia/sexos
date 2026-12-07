@@ -1,23 +1,29 @@
-# PR 1291: Tiger Lake MWAIT C6/C8/C10 fallback & C-state residency MSR telemetry.
+# PR 1291: Tiger Lake processor _OSC/_PDC + AML Load (_CST) & C-state residency MSR telemetry.
 # Baseline on v387 before fix (Alienware x17 R1, i9-11980HK, model 0x8D):
 #   - [sexacpi.idle.fallback] idle=hlt reason=no_cst cpu=\_SB_.PR00
 #   - power: idle=C1(1us,hlt)
 #   - idle C6/C8/C10 MWAIT entries: 0
 #   - idle CPU package temp: 86 C (spiking 99-100 C)
 name = "pr-1291"
-about = "Tiger Lake no_cst fallback enables MWAIT C6/C8/C10 and reports core_c6 + pkg_c2..c10 residency MSRs and idle temp"
+about = "Processor _OSC/_PDC + AML Load loads firmware _CST (or named-guess fallback) enabling deep MWAIT C-states and residency MSRs"
 proof = "P3"
 
 [[step]]
-send = "hw sexacpi.idle.fallback"
+send = "hw sexacpi.tables"
 wait = 6
-expect = ['idle=mwait source=intel_model model=0x8d states=3']
-forbid = ['idle=hlt', '(?i)panic', 'fault']
+expect = ['\[sexacpi\.tables\] loaded=\d+ of=\d+ oems=\[']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "hw sexacpi.cpu.osc"
+wait = 6
+expect = ['\[sexacpi\.cpu\.osc\] cpu=.*method=_(OSC|PDC) ok=1']
+forbid = ['(?i)panic', 'fault']
 
 [[step]]
 send = "hw acpi.firmware.idle"
 wait = 6
-expect = ['\[acpi\.firmware\.idle\] c=3 latency_us=230 hint=0x60 states=3']
+expect = ['\[acpi\.firmware\.idle\] c=[23] latency_us=\d+ hint=0x[0-9a-f]+ states=[1-9]\d*']
 forbid = ['(?i)panic', 'fault']
 
 [[step]]
@@ -26,13 +32,13 @@ sleep = 3
 [[step]]
 send = "power"
 wait = 6
-expect = ['idle=C3\(230us,mwait\)', 'thermal:']
+expect = ['idle=C[23]\(\d+us,mwait\)', 'thermal:']
 forbid = ['idle=C1\(1us,hlt\)', '(?i)panic', 'fault']
 
 [[step]]
 send = "hw acpi.idle.residency"
 wait = 6
-expect = ['core_c6=[1-9]\d*', 'pkg_c2=\d+', 'pkg_c3=\d+', 'pkg_c6=\d+', 'pkg_c8=\d+', 'pkg_c10=\d+', 'states=3']
+expect = ['core_c6=[1-9]\d*', 'pkg_c2=\d+', 'pkg_c3=\d+', 'pkg_c6=\d+', 'pkg_c8=\d+', 'pkg_c10=\d+', 'states=[1-9]\d*']
 forbid = ['(?i)panic', 'fault']
 
 [[step]]

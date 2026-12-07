@@ -21,6 +21,10 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', 'c641b035679f8cc39d958ca6d72ec38cc60d050e80d20fdc3313f300aa67d3bc', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only _OSC/_PDC + _CST fallback; main loop self-wait unchanged, 2026-12-07
+
+    ('acpi', 'cce0148487b0f240206a90c8077b75d270240cec94cbcddaa90802b6e01f19ec', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only _OSC/_PDC + _CST fallback; main loop self-wait unchanged, 2026-12-07
+
     ('acpi', '60ef59d415591cd7bb9ad75ed3dbc89dcd37b73b9c1e631d86efa491436e5cf4', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only Tiger Lake MWAIT fallback; main loop self-wait unchanged, 2026-12-07
 
     ('acpi', '94a8b19c94d65fbf93e4785d9d054e4aa2ad484308f635b415f2fd91d192dd0b', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only Tiger Lake MWAIT fallback; main loop self-wait unchanged, 2026-12-07
