@@ -1,0 +1,8 @@
+[package]
+name = "sex-delta-ota"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Signed binary delta OTA (SXDP) and TUF-style M-of-N supply-chain verifier (SXOT) for SexOS"
+
+[dependencies]
