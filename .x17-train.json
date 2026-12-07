@@ -1,20 +1,27 @@
 {
- "train": "test/x17-387",
- "base": "x17-proven (6e5ba2624c)",
+ "train": "test/x17-388",
+ "base": "x17-proven (test/x17-387, 1b2d595ca)",
  "series": [
   {
-   "name": "pr-1289",
-   "pr": 1289,
-   "head": "32664b3040",
+   "name": "pr-1300",
+   "pr": 1300,
+   "head": "4589dbd23",
    "result": "in",
-   "check": "scripts/x17/checks/pr-1289.toml"
+   "check": "scripts/x17/checks/pr-1300.toml"
   },
   {
-   "name": "pr-1291",
-   "pr": 1291,
-   "head": "55cdb36bcb",
+   "name": "pr-1302",
+   "pr": 1302,
+   "head": "fef50541c",
    "result": "in",
-   "check": "scripts/x17/checks/pr-1291.toml"
+   "check": "scripts/x17/checks/pr-1302.toml"
+  },
+  {
+   "name": "pr-1304",
+   "pr": 1304,
+   "head": "479cccb7d",
+   "result": "in",
+   "check": "scripts/x17/checks/pr-1304.toml"
   }
  ]
 }
