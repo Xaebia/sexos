@@ -366,6 +366,50 @@ fn cstates(aml: &Aml, cpu: &AmlName) -> (Vec<(u8, u16, u32)>, Option<CstDiag>) {
     (out, diag)
 }
 
+/// CPU-model MWAIT table used only when firmware omits `_CST` (e.g. Alienware x17 R1
+/// Tiger Lake-H where `\_SB_.PR00._CST` is absent). Linux `drivers/idle/intel_idle.c`
+/// matches Tiger Lake (`INTEL_TIGERLAKE_L = 0x8C`, `INTEL_TIGERLAKE = 0x8D`) via
+/// `intel_mwait_ids` + ACPI `_CST` using the Intel client MWAIT hints shared by
+/// `skl_cstates[]` (lines 736-803) and `adl_l_cstates[]` (lines 918-958):
+///   - C6  (ACPI C2, hint 0x20): exit_latency = 85 us  (`skl_cstates[]` & Dell TGL-H)
+///   - C8  (ACPI C3, hint 0x40): exit_latency = 200 us (`skl_cstates[]` & `adl_l_cstates[]`)
+///   - C10 (ACPI C3, hint 0x60): exit_latency = 230 us (`adl_l_cstates[]`; `skl_cstates[]`
+///     uses 890 us and Dell TGL-H `_CST` uses 253 us — 230 us is chosen so `2 * latency`
+///     stays under the current 1 ms periodic LAPIC tick until tickless idle lands).
+/// Every entry is gated on `CPUID(5, 0).edx` reporting >= 1 hardware sub-state for that
+/// hint's C-state nibble; non-matching CPUs return `None` and keep the HLT fallback.
+fn intel_fallback_cstates() -> Option<(u8, Vec<(u8, u16, u32)>)> {
+    let leaf0 = core::arch::x86_64::__cpuid_count(0, 0);
+    if leaf0.eax < 5 || leaf0.ebx != u32::from_le_bytes(*b"Genu")
+        || leaf0.edx != u32::from_le_bytes(*b"ineI")
+        || leaf0.ecx != u32::from_le_bytes(*b"ntel")
+    {
+        return None;
+    }
+    let sig = core::arch::x86_64::__cpuid_count(1, 0).eax;
+    let base_fam = (sig >> 8) & 0xF;
+    let ext_fam = (sig >> 20) & 0xFF;
+    let family = if base_fam == 0xF { base_fam + ext_fam } else { base_fam };
+    let base_mod = (sig >> 4) & 0xF;
+    let ext_mod = (sig >> 16) & 0xF;
+    let model = if base_fam == 6 || base_fam == 0xF { (ext_mod << 4) | base_mod } else { base_mod } as u8;
+    if family != 6 || !matches!(model, 0x8C | 0x8D) { return None; }
+    let mwait_edx = core::arch::x86_64::__cpuid_count(5, 0).edx;
+    const TIGERLAKE: [(u8, u16, u32); 3] = [
+        (2, 85, 0x20),  // C6  (intel_idle.c skl_cstates[])
+        (3, 200, 0x40), // C8  (intel_idle.c skl_cstates[] / adl_l_cstates[])
+        (3, 230, 0x60), // C10 (intel_idle.c adl_l_cstates[])
+    ];
+    let mut out = Vec::new();
+    for &(kind, latency, hint) in &TIGERLAKE {
+        let cstate = (hint >> 4) & 0xF;
+        let substate = hint & 0xF;
+        let supported = (mwait_edx >> ((cstate + 1) * 4)) & 0xF;
+        if supported > substate { out.push((kind, latency, hint)); }
+    }
+    (!out.is_empty()).then_some((model, out))
+}
+
 // ── Discrete GPU power (D3cold) ────────────────────────────────────────────
 //
 // The kernel parks a discrete GPU nothing drives in D3hot at boot and lists it under
@@ -938,14 +982,29 @@ pub extern "C" fn _start() -> ! {
         | (devices.thermal.len().min(255) as u64) << 16 | (devices.i2c_hid.len().min(255) as u64) << 24 | 1 << 32;
     let _ = w::call4(w::FW_INVENTORY, counts, s5, 0);
     let mut last_idle_err = w::OK;
-    let idle = cstate.iter().fold(u64::MAX, |any, &(kind, latency, hint)| {
+    let mut fallback_model: Option<(u8, usize)> = None;
+    let effective_cstates = if cstate.is_empty() && matches!(cst_diag, Some(CstDiag::NoCst) | None) {
+        if let Some((model, states)) = intel_fallback_cstates() {
+            fallback_model = Some((model, states.len()));
+            states
+        } else {
+            cstate
+        }
+    } else {
+        cstate
+    };
+    let idle = effective_cstates.iter().fold(u64::MAX, |any, &(kind, latency, hint)| {
         let r = w::call4(w::FW_IDLE, kind as u64 | (latency as u64) << 8 | (hint as u64) << 32, 0, 0)[0];
         if r == w::OK { r } else { last_idle_err = r; any }
     });
-    if idle != w::OK {
+    if idle == w::OK {
+        if let Some((model, count)) = fallback_model {
+            serial_println!("[sexacpi.idle.fallback] idle=mwait source=intel_model model={:#x} states={} reason=no_cst", model, count);
+        }
+    } else {
         if devices.processors.is_empty() {
             serial_println!("[sexacpi.idle.fallback] idle=hlt reason=no_processors");
-        } else if cstate.is_empty() {
+        } else if effective_cstates.is_empty() {
             let cpu = &devices.processors[0];
             match cst_diag {
                 Some(CstDiag::NoCst) | None => serial_println!("[sexacpi.idle.fallback] idle=hlt reason=no_cst cpu={}", cpu),
@@ -956,7 +1015,7 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         } else {
-            serial_println!("[sexacpi.idle.fallback] idle=hlt reason=fw_idle_rejected states={} err={:#x}", cstate.len(), last_idle_err);
+            serial_println!("[sexacpi.idle.fallback] idle=hlt reason=fw_idle_rejected states={} err={:#x}", effective_cstates.len(), last_idle_err);
         }
     }
     serial_println!("[sexacpi.ready] aml=1 batteries={} ac={} lids={} thermal={} processors={} i2c_hid={} s5={:#x} idle={} ec={} backlight={}",
