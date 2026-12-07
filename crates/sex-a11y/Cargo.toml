@@ -1,0 +1,8 @@
+[package]
+name = "sex-a11y"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "SexOS system-wide accessibility tree, screen reader speech queue, Q16.16 integer magnifier, and visual assist policy"
+
+[dependencies]
