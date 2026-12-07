@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Host tests of the Browser's bounded inline script subset.
 extern crate alloc;
+#[path="../crates/sex-js/src/regexp_engine.rs"] mod regexp_engine;
 #[path="../apps/kaleidoscope/src/regex.rs"] mod regex;
 #[path="../apps/kaleidoscope/src/fmath.rs"] mod fmath;
 #[path="../apps/kaleidoscope/src/script.rs"] mod script;
@@ -238,7 +239,8 @@ fn regular_expressions() {
     assert_eq!(out(r"var n = 10 / 2 / 5; document.write(n)").unwrap(), "1", "division still divides");
     assert_eq!(out(r"'a'.replaceAll(/a/, 'b')").err(), Some(Error::Unsupported));
     assert_eq!(out(r"document.write(/(/.test('x'))").err(), Some(Error::Syntax));
-    assert_eq!(out(r"document.write(/(a*)*b/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'))").err(), Some(Error::Limit));
+    // Linear-time PikeVM (sex-js::regexp_engine) finishes adversarial ReDoS patterns without backtracking.
+    assert_eq!(out(r"document.write(/(a*)*b/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'))").unwrap(), "false");
 }
 
 #[test]
