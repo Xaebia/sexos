@@ -33,4 +33,4 @@ Extracted the allocation-free HTTP/1.x wire helpers from `servers/sexnet/src/mai
 - `cargo test -p sex-http --lib`: **145 passed, 0 failed** (141 existing + 4 new `h1::tests::*`).
 - `cargo check -p sexnet --target x86_64-sex.json -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem`: **passed** (0 errors, warnings reduced 25 → 23).
 - `python3 scripts/self_wait_pin.py check`: **passed** (`every self-wait pin matches the tree`).
-- `x17` check added in `scripts/x17/checks/pr-<N>.toml` covering DHCP (`net`), DNS + HTTPS fetch (`fetch https://example.com/`), and tether staying up (`shot` + `crashes`).
+- `x17` check added in `scripts/x17/checks/pr-1290.toml` covering DHCP (`net`), DNS + HTTPS fetch (`fetch https://example.com/`), and tether staying up (`shot` + `crashes`).
