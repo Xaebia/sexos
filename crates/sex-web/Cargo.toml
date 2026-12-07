@@ -7,6 +7,7 @@ description = "Draws sex-html pages: Geist text through sex-font, boxes, list ma
 
 [dependencies]
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+crc32fast = { version = "1.5.4", default-features = false }
 sex-html = { path = "../sex-html" }
 sex-font = { path = "../sex-font" }
 sex-image = { path = "../sex-image" }
