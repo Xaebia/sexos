@@ -178,14 +178,19 @@ pub fn command(args: &[u8], sb: &mut Scrollback) {
         Some(i) => (&args[..i], &args[i + 1..]),
         None => (args, &[][..]),
     };
-    let khz = crate::sweep_command::calibrate_khz();
     match kind {
-        b"boot" => boot(khz, sb),
+        b"boot" => boot(crate::sweep_command::calibrate_khz(), sb),
         b"mem" => mem(sb),
         b"idle" => idle(sb),
         b"power" => power(sb),
-        b"launch" => launch(rest, khz, sb),
-        b"" | b"all" => { boot(khz, sb); mem(sb); idle(sb); power(sb); }
+        b"launch" => launch(rest, crate::sweep_command::calibrate_khz(), sb),
+        b"" | b"all" => {
+            let khz = crate::sweep_command::calibrate_khz();
+            boot(khz, sb);
+            mem(sb);
+            idle(sb);
+            power(sb);
+        }
         _ => {
             sb.push(b"Usage: score [all|boot|mem|idle|power|launch NAME TAG]");
             sb.push(b"  the x17 scoreboard's numbers (tools/bench/x17), one 'score ...' line each");
