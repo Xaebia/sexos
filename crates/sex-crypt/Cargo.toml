@@ -6,7 +6,7 @@ license = "GPL-3.0-only"
 description = "XTS-AES-256 volume encryption, Argon2id key wrapping, and hybrid CNSA 2.0 post-quantum cryptography (Ed25519+ML-DSA-87, X25519+ML-KEM-1024, SLH-DSA, SHA-384/BLAKE3)"
 
 [features]
-default = ["hybrid"]
+default = []
 hybrid = [
     "dep:ed25519-dalek",
     "dep:x25519-dalek",
