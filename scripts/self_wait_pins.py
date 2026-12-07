@@ -40,6 +40,7 @@ PINS = (
     ('timed', 'servers/sexnet/src/main.rs', '28489b45c466eb552704e842c8231609a4902cc2c9782b305edbb9707383969d'),  # O(1) lifecycle owner lookup, cached region VA, and shared tick timestamp (two-tick fallback envelope unchanged), 2026-12-07
 
     ('timed', 'servers/sexnet/src/main.rs', 'fb66778aeb3572287571b4639a30f57eb7ce0c168ae9f00472e5dcef7ca531df'),  # Wi-Fi MSI-X/MSI interrupt arming and 64-tick idle sleep (two-tick fallback envelope unchanged), 2026-12-07
+    ('timed', 'servers/sexnet/src/main.rs', 'bc6b4554c2fb6b28191e5bcb50156eb133e1dffcd1ca653d26204f5a4df1e791'),  # Retired dead SEXNET_PROOF_PROFILE_ENABLED block and helpers (archived at archive/sexnet-proof-profile-2026-12-07); live sex_net::Engine receive loop and two-tick envelope unchanged, 2026-12-07
 
     ('acpi', '13b46d9af778b297818672a6dcc818fd3a58972494a8e3010e9719b8b388eba2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # AMD s2idle (#1163) merged with dGPU lease handover; wait loop unchanged, 2026-12-06
 
