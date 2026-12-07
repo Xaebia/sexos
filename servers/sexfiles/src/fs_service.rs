@@ -2195,7 +2195,9 @@ pub fn read_override(name: &[u8], image: &mut [u8], remember: bool) -> Program {
 /// Clears every file inside `/bin/override/` after a new OTA version is marked healthy,
 /// so hand-pushed test binaries never shadow a freshly installed boot slot.
 pub fn clear_bin_overrides() -> usize {
-    let State::Ready(fs) = (unsafe { &mut *core::ptr::addr_of_mut!(STATE) }) else { return 0 };
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    if matches!(state, State::Untried) { *state = bring_up(); }
+    let State::Ready(fs) = state else { return 0 };
     if writes_pending() { commit_writes(fs); }
     let dir_path = BIN_OVERRIDE.strip_suffix(b"/").unwrap_or(b"/bin/override");
     let Ok(dir) = fs.open(dir_path) else { return 0 };
