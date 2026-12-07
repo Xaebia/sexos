@@ -8679,6 +8679,7 @@ name = "sexgate-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "sex-crypt",
  "sex-ssh",
  "spindle-shell",
  "sxp-cap",

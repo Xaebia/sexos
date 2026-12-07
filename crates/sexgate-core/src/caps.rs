@@ -35,11 +35,54 @@ impl Ops {
     pub fn contains(self, o: Ops) -> bool { self.0 & o.0 == o.0 }
 }
 
+use sex_crypt::hybrid::{HybridSignKey, HybridSignature, HybridVerifyKey};
+
+/// Domain string bound into dual-mandatory `Ed25519 + ML-DSA-87` `cap://` signatures.
+pub const CAP_TOKEN_DOMAIN: &[u8] = b"x9.cap.token.v2";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileCap { pub prefix: String, pub ops: Ops, pub expires: Option<u64> }
+pub struct FileCap { pub prefix: String, pub ops: Ops, pub expires: Option<u64>, pub hybrid_signed: bool }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CapSet { pub files: Vec<FileCap>, pub other: Vec<String> }
+pub struct CapSet { pub files: Vec<FileCap>, pub other: Vec<String>, pub legacy_unsigned: usize }
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use core::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || s.len() % 2 != 0 { return None; }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().chunks(2) {
+        let nib = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        };
+        out.push(nib(pair[0])? << 4 | nib(pair[1])?);
+    }
+    Some(out)
+}
+
+/// Dual-signs an unsigned `cap://` token with `Ed25519 + ML-DSA-87` via `sex-crypt::hybrid`,
+/// returning `<unsigned_token>&hsig=<hex>`.
+pub fn sign_cap_token(unsigned_token: &str, sk: &HybridSignKey) -> Result<String, String> {
+    if unsigned_token.contains("&hsig=") {
+        return Err("cap token is already signed".into());
+    }
+    // Validate syntax before signing so malformed tokens are never attested.
+    CapSet::parse_verified(&[unsigned_token.to_string()], None, true)?;
+    let sig = sk
+        .sign(CAP_TOKEN_DOMAIN, unsigned_token.as_bytes())
+        .map_err(|e| format!("hybrid cap sign failed: {e:?}"))?;
+    Ok(format!("{unsigned_token}&hsig={}", hex_encode(&sig.to_bytes())))
+}
 
 /// Normalises a path: absolute, no `.`/`..`/empty segments. `None` if it tries to climb.
 pub fn clean(path: &str) -> Option<String> {
@@ -56,11 +99,42 @@ fn within(path: &str, prefix: &str) -> bool {
 }
 
 impl CapSet {
-    /// Reads the caps of an authorized key. Errors name the first bad token.
+    /// Reads the caps of an authorized key (accepting legacy unsigned tokens for one release
+    /// transition; refuses any token carrying an unverified `&hsig=`).
     pub fn parse(tokens: &[String]) -> Result<CapSet, String> {
+        Self::parse_verified(tokens, None, true)
+    }
+
+    /// Reads and verifies `cap://` tokens. Tokens carrying `&hsig=` must pass dual-mandatory
+    /// `Ed25519 + ML-DSA-87` verification against `authority`; unsigned tokens are accepted
+    /// only when `allow_legacy_unsigned` is true (one-release transition window).
+    pub fn parse_verified(
+        tokens: &[String],
+        authority: Option<&HybridVerifyKey>,
+        allow_legacy_unsigned: bool,
+    ) -> Result<CapSet, String> {
         let mut set = CapSet::default();
         for t in tokens {
-            let rest = t.strip_prefix("cap://").ok_or_else(|| format!("not a cap:// token: {t}"))?;
+            let (unsigned, hsig_hex) = match t.rsplit_once("&hsig=") {
+                Some((body, sig_hex)) => (body, Some(sig_hex)),
+                None => (t.as_str(), None),
+            };
+            let hybrid_signed = if let Some(sig_hex) = hsig_hex {
+                let vk = authority.ok_or_else(|| format!("{t}: hybrid-signed cap requires authority key"))?;
+                let sig_bytes = hex_decode(sig_hex).ok_or_else(|| format!("{t}: bad hsig hex"))?;
+                let sig = HybridSignature::from_bytes(&sig_bytes).map_err(|_| format!("{t}: bad hsig length"))?;
+                vk.verify(CAP_TOKEN_DOMAIN, unsigned.as_bytes(), &sig)
+                    .map_err(|_| format!("{t}: invalid Ed25519+ML-DSA-87 cap signature"))?;
+                true
+            } else {
+                if !allow_legacy_unsigned {
+                    return Err(format!("{t}: unsigned legacy cap token refused"));
+                }
+                set.legacy_unsigned += 1;
+                false
+            };
+
+            let rest = unsigned.strip_prefix("cap://").ok_or_else(|| format!("not a cap:// token: {t}"))?;
             let Some(rest) = rest.strip_prefix("sexfiles/") else { set.other.push(t.clone()); continue };
             let (path, query) = rest.split_once('?').ok_or_else(|| format!("{t}: missing ?ops="))?;
             let prefix = clean(path).ok_or_else(|| format!("{t}: bad path"))?;
@@ -72,7 +146,7 @@ impl CapSet {
                     _ => return Err(format!("{t}: unknown or repeated field {kv}")),
                 }
             }
-            set.files.push(FileCap { prefix, ops: ops.ok_or_else(|| format!("{t}: missing ops"))?, expires });
+            set.files.push(FileCap { prefix, ops: ops.ok_or_else(|| format!("{t}: missing ops"))?, expires, hybrid_signed });
         }
         Ok(set)
     }
@@ -119,5 +193,31 @@ mod tests {
         }
         assert_eq!(clean("/a/./b//c"), Some("/a/b/c".into()));
         assert_eq!(clean("a/../b"), None);
+    }
+
+    #[test]
+    fn dual_signed_hybrid_cap_tokens_and_legacy_compat() {
+        let sk = HybridSignKey::from_seeds([0x51; 32], [0x52; 32]);
+        let vk = sk.verifying_key();
+
+        let unsigned = "cap://sexfiles/zima/backups?ops=rw&exp=2000";
+        let signed = sign_cap_token(unsigned, &sk).unwrap();
+        assert!(signed.contains("&hsig="));
+
+        // Strict verification succeeds for dual-signed token.
+        let set = CapSet::parse_verified(&[signed.clone()], Some(&vk), false).unwrap();
+        assert_eq!(set.legacy_unsigned, 0);
+        assert!(set.files[0].hybrid_signed);
+        assert!(set.allows("/zima/backups/a", Ops::W, 1500));
+
+        // Tampering with ops widens nothing — rejected.
+        let tampered = signed.replacen("ops=rw", "ops=rwd", 1);
+        assert!(CapSet::parse_verified(&[tampered], Some(&vk), false).is_err());
+
+        // Legacy unsigned token stays readable for one release when allowed, refused when strict.
+        let legacy = CapSet::parse_verified(&[unsigned.to_string()], Some(&vk), true).unwrap();
+        assert_eq!(legacy.legacy_unsigned, 1);
+        assert!(!legacy.files[0].hybrid_signed);
+        assert!(CapSet::parse_verified(&[unsigned.to_string()], Some(&vk), false).is_err());
     }
 }
