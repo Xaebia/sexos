@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `score [boot|mem|idle|power|frame|ipc|launch NAME TAG|all]`: the x17 scoreboard's numbers, one
+//! `score [boot|mem|idle|power|frame|syscalls|launch NAME TAG|all]`: the x17 scoreboard's numbers, one
 //! machine-readable `score KIND key=value ...` line each, for `tools/bench/x17/run_sexos.py`
 //! (which drives this over the tether) and for the person reading along.
 //!
@@ -155,13 +155,12 @@ fn sum_domain_syscalls() -> (u32, u64) {
     (domains, total)
 }
 
-fn ipc(sb: &mut Scrollback) {
+fn syscalls(sb: &mut Scrollback) {
     let (_, before) = sum_domain_syscalls();
-    let t0 = sex_pdx::get_ticks();
-    while sex_pdx::get_ticks() < t0 + 1_000 { sex_pdx::sys_yield(); }
+    let _ = sex_pdx::sys_wait_self_ticks(1_000);
     let (domains, after) = sum_domain_syscalls();
     let rate = after.saturating_sub(before);
-    say!(sb, "score ipc domains={} syscalls_per_s={} total_syscalls={}", domains, rate, after);
+    say!(sb, "score syscalls domains={} syscalls_per_s={} total_syscalls={}", domains, rate, after);
 }
 
 /// Bytes logged so far.
@@ -234,11 +233,11 @@ pub fn command(args: &[u8], sb: &mut Scrollback) {
         b"idle" => idle(sb),
         b"power" => power(sb),
         b"frame" => frame(sb),
-        b"ipc" => ipc(sb),
+        b"syscalls" => syscalls(sb),
         b"launch" => launch(rest, khz, sb),
-        b"" | b"all" => { boot(khz, sb); mem(sb); idle(sb); power(sb); frame(sb); ipc(sb); }
+        b"" | b"all" => { boot(khz, sb); mem(sb); idle(sb); power(sb); frame(sb); syscalls(sb); }
         _ => {
-            sb.push(b"Usage: score [all|boot|mem|idle|power|frame|ipc|launch NAME TAG]");
+            sb.push(b"Usage: score [all|boot|mem|idle|power|frame|syscalls|launch NAME TAG]");
             sb.push(b"  the x17 scoreboard's numbers (tools/bench/x17), one 'score ...' line each");
         }
     }
