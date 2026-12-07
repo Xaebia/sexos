@@ -985,6 +985,7 @@ pub extern "C" fn _start() -> ! {
     let mut governor = power_governor::AcpiPowerGovernor::new();
     let mut gov_thermal_override = false;
     let mut gov_low_battery = false;
+    let mut gov_saved_kind: Option<sex_laptop::awcc::Kind> = None;
     loop {
         while let Some(msg) = sex_pdx::pdx_try_listen_raw(0) {
             if msg.type_id == w::OP_PREPARE && msg.caller_pd == 0 {
@@ -1038,57 +1039,65 @@ pub extern "C" fn _start() -> ! {
                 laptop::read(aml, &devices, &light, awcc.as_ref())
             });
             s.mic_mute_events = mic_mute_events;
-            // Drive the live thermal & battery governor from real ACPI sensors, acting on
-            // AWCC / ASUS fan profiles when thermal override (>= 95 C) or low-battery saver
-            // (<= 15% discharging) transitions.
-            let dt_ms = if last_gov_tick == 0 { 1000 } else { now.saturating_sub(last_gov_tick).clamp(1, 60_000) as u32 };
-            last_gov_tick = now;
-            let temp_mc = s
-                .hottest_decikelvin
-                .map(|dk| ((dk as i32) - 2732) * 100)
-                .unwrap_or(45 * power_governor::MC_PER_C);
-            let tick = governor.update(
-                power_governor::GovernorInput {
-                    now_ms: now,
-                    dt_ms,
-                    temp_mc,
-                    on_ac: s.on_ac,
-                    lid_open: s.lid_open,
-                    battery_percent: s.battery_percent,
-                    charging: s.charging,
-                    discharging: !s.charging && s.on_ac == Some(false),
-                    rate_mw: 0,
-                    remaining_mwh: 0,
-                    full_mwh: 0,
-                    idle_secs: 0,
-                },
-                |_, _| Ok(()),
-                |_, _| Ok(()),
-            );
-            let snap = tick.snapshot;
-            if snap.thermal_critical_override != gov_thermal_override || snap.low_battery_saver_active != gov_low_battery {
-                gov_thermal_override = snap.thermal_critical_override;
-                gov_low_battery = snap.low_battery_saver_active;
-                let target_kind = if gov_thermal_override {
-                    sex_laptop::awcc::Kind::GMode
-                } else if gov_low_battery {
-                    sex_laptop::awcc::Kind::Quiet
-                } else {
-                    sex_laptop::awcc::Kind::Balanced
-                };
-                bounded(|| {
-                    if let Some(a) = awcc.as_mut() { a.set_kind(aml, target_kind); }
-                    if let Some(a) = asus.as_mut() { a.set_kind(aml, target_kind); }
-                });
-                serial_println!(
-                    "[sexacpi.governor] profile={:?} fan_duty={} temp_c={} bat={} override={} low_bat={}",
-                    snap.active_profile,
-                    snap.fan_duty_pct,
-                    snap.temp_mc / power_governor::MC_PER_C,
-                    snap.battery_percent.map_or(-1, |v| v as i32),
-                    gov_thermal_override as u8,
-                    gov_low_battery as u8
+            // Drive the live thermal & battery governor only when a real temperature sensor
+            // reading is present; on >= 95 C critical thermal override switch to `Cool` (never
+            // `GMode`, which raises power limits), and remember/restore the user's chosen profile.
+            if let Some(dk) = s.hottest_decikelvin {
+                let dt_ms = if last_gov_tick == 0 { 1000 } else { now.saturating_sub(last_gov_tick).clamp(1, 60_000) as u32 };
+                last_gov_tick = now;
+                let temp_mc = ((dk as i32) - 2732) * 100;
+                let tick = governor.update(
+                    power_governor::GovernorInput {
+                        now_ms: now,
+                        dt_ms,
+                        temp_mc,
+                        on_ac: s.on_ac,
+                        lid_open: s.lid_open,
+                        battery_percent: s.battery_percent,
+                        charging: s.charging,
+                        discharging: !s.charging && s.on_ac == Some(false),
+                        rate_mw: 0,
+                        remaining_mwh: 0,
+                        full_mwh: 0,
+                        idle_secs: 0,
+                    },
+                    |_, _| Ok(()),
+                    |_, _| Ok(()),
                 );
+                let snap = tick.snapshot;
+                if snap.thermal_critical_override != gov_thermal_override || snap.low_battery_saver_active != gov_low_battery {
+                    let was_overridden = gov_thermal_override || gov_low_battery;
+                    gov_thermal_override = snap.thermal_critical_override;
+                    gov_low_battery = snap.low_battery_saver_active;
+                    let now_overridden = gov_thermal_override || gov_low_battery;
+                    if !was_overridden && now_overridden {
+                        gov_saved_kind = awcc
+                            .as_ref()
+                            .and_then(|a| a.last.profile.and_then(sex_laptop::awcc::kind));
+                    }
+                    let target_kind = if gov_thermal_override {
+                        Some(sex_laptop::awcc::Kind::Cool)
+                    } else if gov_low_battery {
+                        Some(sex_laptop::awcc::Kind::Quiet)
+                    } else {
+                        gov_saved_kind.take()
+                    };
+                    if let Some(kind) = target_kind {
+                        bounded(|| {
+                            if let Some(a) = awcc.as_mut() { a.set_kind(aml, kind); }
+                            if let Some(a) = asus.as_mut() { a.set_kind(aml, kind); }
+                        });
+                    }
+                    serial_println!(
+                        "[sexacpi.governor] profile={:?} fan_duty={} temp_c={} bat={} override={} low_bat={}",
+                        snap.active_profile,
+                        snap.fan_duty_pct,
+                        snap.temp_mc / power_governor::MC_PER_C,
+                        snap.battery_percent.map_or(-1, |v| v as i32),
+                        gov_thermal_override as u8,
+                        gov_low_battery as u8
+                    );
+                }
             }
             // Notifications raised while reading (firmware often notifies from _BST) wait
             // for the next pass.

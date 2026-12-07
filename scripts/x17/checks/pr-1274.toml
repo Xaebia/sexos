@@ -1,0 +1,15 @@
+# PR 1274: sexacpi live AcpiPowerGovernor (Cool on >=95C override, restores user profile, skips missing temp).
+name = "pr-1274"
+about = "sexacpi live power/thermal governor reads sensors cleanly and preserves user AWCC profile"
+proof = "P3"
+
+[[step]]
+send = "power"
+wait = 8
+expect = ['power:', 'profile:']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexacpi']
