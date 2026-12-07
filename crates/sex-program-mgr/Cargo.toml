@@ -1,0 +1,9 @@
+[package]
+name = "sex-program-mgr"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Ring-3 Program Manager core extracted from kernel ring 0 (Phase K-Ext 2)"
+
+[lib]
+path = "src/lib.rs"
