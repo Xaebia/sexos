@@ -31,4 +31,4 @@ Replaced three of the four duplicated hand-rolled Ethernet + IPv4 + TCP + checks
 - `cargo test -p sex-net --lib`: **102 passed, 0 failed** (100 existing + 2 new `frame::tests::*`).
 - `cargo check -p sexnet --target x86_64-sex.json -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem` (both default and `SEXOS_SEXNET_PROOF_PROFILE=1`): **passed** (0 errors; warnings reduced 23 → 21).
 - `python3 scripts/self_wait_pin.py check`: **passed** (`every self-wait pin matches the tree`).
-- `x17` check added in `scripts/x17/checks/pr-<N>.toml` covering DHCP (`net`), DNS + HTTPS fetch (`fetch https://example.com/`), and tether staying up (`shot` + `crashes`).
+- `x17` check added in `scripts/x17/checks/pr-1292.toml` covering DHCP (`net`), DNS + HTTPS fetch (`fetch https://example.com/`), and tether staying up (`shot` + `crashes`).

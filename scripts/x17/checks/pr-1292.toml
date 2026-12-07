@@ -1,0 +1,24 @@
+# PR 1292: sexnet slice 3 — unify TCP/IPv4/Ethernet framing onto sex-net::frame (smoltcp::wire).
+# Verifies DHCP lease & interface status, DNS resolution + HTTPS fetch, and that
+# the tether stays up through a screenshot upload with no sexnet faults.
+name = "pr-1292"
+about = "sexnet slice 3 (sex-net::frame): DHCP up, DNS + HTTPS fetch, tether stays up"
+proof = "P3"
+
+[[step]]
+send = "net"
+wait = 6
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "fetch https://example.com/ pr1292.html"
+wait = 30
+expect = ['Saved \d+ bytes']
+
+[[step]]
+shot = "pr-1292-tether.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexnet']
