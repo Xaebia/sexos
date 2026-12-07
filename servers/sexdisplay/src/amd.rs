@@ -230,7 +230,7 @@ use sex_gpu_amd::pipe::Template;
 use sex_gpu_amd::scanout::{self, Placement};
 use sex_gpu_amd::takeover::{Chain, Cursor};
 use sex_gpu_amd::wire::{self, Mirror, Scanout};
-use sex_gpu_amd::{ddc, infoframe, Asic};
+use sex_gpu_amd::{audio, ddc, infoframe, Asic};
 
 /// Native takeover (own flipped buffers and cursor plane in the carve-out) on a
 /// Ryzen APU. Off until the ASUS TUF A14's first `[display.amd.*]` receipt and
@@ -251,9 +251,14 @@ const CRYSTAL_KHZ: u32 = 48_000;
 /// EDID bytes read over DDC: the base block and up to three extensions.
 const EDID_BYTES: usize = 512;
 
+/// The audio a clone head carries, for the serial log.
+fn audio_note(a: Option<&audio::Stream>) -> &'static str {
+    match a { Some(a) if a.signal.is_dp() => "dp", Some(_) => "hdmi", None => "none" }
+}
+
 /// A head lit in clone mode.
 #[derive(Clone, Copy)]
-struct External { index: usize, lit: Lit, mirror: Mirror, shown: bool }
+struct External { index: usize, lit: Lit, mirror: Mirror, shown: bool, audio: Option<audio::Stream> }
 
 /// Register reads a single wait may spend before sleeping a tick.
 const LATCH_READS: u32 = 64;
@@ -576,7 +581,16 @@ impl Amd {
             let sync = modeset::read_global_sync(&mut self.bar, ext.lit.head.otg);
             let r = wire::front_end(&mut self.bar, &self.asic, SEG3, &ext.lit.head, &t, &sync, &s, &tpl, false);
             ext.shown = r.is_ok();
-            sex_pdx::serial_record!("[display.amd.clone] index={} resumed={}", index, ext.shown as u8);
+            // The sink may be another one at the same timing: its audio from its own EDID.
+            let dpref = modeset::firmware_dprefclk_khz(&mut self.bar, self.chain.otg).unwrap_or(0);
+            ext.audio = audio::AudioInfo::from_edid(&edid[..len])
+                .and_then(|i| audio::Stream::new(i, ext.lit.head.signal, ext.lit.head.dig, ext.lit.head.otg, &t, dpref));
+            if let Some(a) = ext.audio {
+                audio::program(&mut self.bar, &a);
+                audio::hdmi_audio_infoframe(&mut self.bar, a.dig);
+                audio::enable_audio_stream(&mut self.bar, &a);
+            }
+            sex_pdx::serial_record!("[display.amd.clone] index={} resumed={} audio={}", index, ext.shown as u8, audio_note(ext.audio.as_ref()));
             return;
         }
         let Some(pipe) = wire::free_pipe(&mut self.bar, &self.asic) else {
@@ -595,13 +609,16 @@ impl Amd {
         let sync = wire::borrowed_sync(&modeset::read_global_sync(&mut self.bar, self.chain.otg), &t);
         let dpref = modeset::firmware_dprefclk_khz(&mut self.bar, self.chain.otg).unwrap_or(0);
         let req = Request { head, timing: t, sync, clocks: Clocks { dprefclk_khz: dpref } };
-        let r = self.with_ctx(line.line, |ctx, asic| wire::light(ctx, asic, SEG3, None, &req, None, Some(&hdmi), &s, &tpl));
+        // The sink's audio endpoint (slice A14): only when its EDID lists audio.
+        let sound = audio::AudioInfo::from_edid(&edid[..len]).and_then(|i| audio::Stream::new(i, head.signal, head.dig, head.otg, &t, dpref));
+        let r = self.with_ctx(line.line, |ctx, asic| wire::light_with_audio(ctx, asic, SEG3, None, &req, None, Some(&hdmi), sound.as_ref(), &s, &tpl));
         match r {
             Some(Ok(lit)) => {
                 let mirror = Mirror::new(&head, &t);
-                self.external = Some(External { index, lit, mirror, shown: true });
-                sex_pdx::serial_record!("[display.amd.clone] index={} pipe={} otg={} dig={} width={} height={} pixel_khz={} vic={} scdc={} limited={} modeset=1",
-                    index, pipe, head.otg, head.dig, t.h_active, t.v_active, t.pixel_khz, vic, caps.scdc_present as u8, infoframe::limited_range(&caps, vic) as u8);
+                self.external = Some(External { index, lit, mirror, shown: true, audio: sound });
+                sex_pdx::serial_record!("[display.amd.clone] index={} pipe={} otg={} dig={} width={} height={} pixel_khz={} vic={} scdc={} limited={} audio={} modeset=1",
+                    index, pipe, head.otg, head.dig, t.h_active, t.v_active, t.pixel_khz, vic, caps.scdc_present as u8, infoframe::limited_range(&caps, vic) as u8,
+                    audio_note(sound.as_ref()));
             }
             Some(Err(e)) => sex_pdx::serial_record!("[display.amd.clone] index={} modeset=0 step={} why={:?}", index, e.step, e.why),
             None => sex_pdx::serial_record!("[display.amd.clone] index={} modeset=0 step=vbios", index),
@@ -614,8 +631,11 @@ impl Amd {
         if ext.index != index || !ext.shown { return; }
         let mirror = ext.mirror;
         ext.shown = false;
+        let sound = ext.audio.take();
         mirror.blank(&mut self.bar);
-        sex_pdx::serial_record!("[display.amd.clone] index={} blanked=1", index);
+        // The codec sees the sink gone: the audio stream and endpoint off.
+        if let Some(a) = sound { audio::disable_audio_stream(&mut self.bar, &a); }
+        sex_pdx::serial_record!("[display.amd.clone] index={} blanked=1 audio_off={}", index, sound.is_some() as u8);
     }
 
     /// Give the panel back to firmware's surface.

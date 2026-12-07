@@ -123,6 +123,115 @@ pub fn audio_infoframe(channels: u8) -> [u8; 14] {
     f
 }
 
+/// What a display pin's sense says (Linux `hdmi_present_sense_via_verbs`): a monitor
+/// is there, and its ELD is valid only while one is.
+pub const fn sensed(pin_sense: u32) -> (bool, bool) {
+    let present = pin_sense & SENSE_PRESENT != 0;
+    (present, present && pin_sense & SENSE_ELD_VALID != 0)
+}
+
+// ── AMD (ATI) display codecs: the ELD built from vendor verbs ─────────
+// These codecs keep no ELD buffer; the display driver writes the monitor's speaker
+// allocation, audio descriptors and sink info into the audio endpoint, and the
+// codec answers vendor verbs with them (Linux `sound/hda/codecs/hdmi/atihdmi.c`).
+pub const ATI_SET_AUDIO_DESCRIPTOR: u32 = 0x776;
+pub const ATI_SET_SINK_INFO_INDEX: u32 = 0x780;
+pub const ATI_GET_SPEAKER_ALLOCATION: u32 = 0xf70;
+pub const ATI_GET_AUDIO_DESCRIPTOR: u32 = 0xf76;
+pub const ATI_GET_AUDIO_VIDEO_DELAY: u32 = 0xf7b;
+pub const ATI_GET_SINK_INFO_DATA: u32 = 0xf81;
+pub const ATI_SPKALLOC_SPKALLOC: u32 = 0x007f;
+pub const ATI_SPKALLOC_TYPE_DISPLAYPORT: u32 = 0x0200;
+pub const ATI_AUDIODESC_CHANNELS: u32 = 0x0000_0007;
+pub const ATI_AUDIODESC_RATES: u32 = 0x0000_ff00;
+pub const ATI_AUDIODESC_LPCM_STEREO_RATES: u32 = 0xff00_0000;
+pub const ATI_DELAY_VIDEO_LATENCY: u32 = 0x0000_00ff;
+pub const ATI_DELAY_AUDIO_LATENCY: u32 = 0x0000_ff00;
+/// Sink info indices.
+pub const ATI_INFO_MANUFACTURER_ID: u32 = 0;
+pub const ATI_INFO_PRODUCT_ID: u32 = 1;
+pub const ATI_INFO_SINK_DESC_LEN: u32 = 2;
+pub const ATI_INFO_PORT_ID_LOW: u32 = 3;
+pub const ATI_INFO_PORT_ID_HIGH: u32 = 4;
+pub const ATI_INFO_SINK_DESC_FIRST: u32 = 5;
+/// ELD sizes (`include/sound/hda_eld.h`): fixed header, longest name, most SADs.
+pub const ELD_FIXED_BYTES: usize = 20;
+pub const ELD_MAX_MNL: usize = 16;
+pub const ELD_MAX_SAD: usize = 16;
+pub const ATI_ELD_BYTES: usize = ELD_FIXED_BYTES + ELD_MAX_MNL + ELD_MAX_SAD * 3;
+/// CEA audio coding types the codec is asked about: LPCM (1) to WMA Pro (14), but
+/// not SACD (9) or DST (13).
+pub const CODING_LPCM: u32 = 1;
+pub const CODING_SACD: u32 = 9;
+pub const CODING_DST: u32 = 13;
+pub const CODING_WMAPRO: u32 = 14;
+
+/// AMD codec revision 3 and later also report the sink's port id, manufacturer,
+/// product and name (`is_amdhdmi_rev3_or_later`: vendor `1002:aa01`, revision id
+/// bits 15:8 at least 3).
+pub const fn ati_rev3_or_later(vendor: u32, revision: u32) -> bool { vendor == 0x1002_aa01 && revision & 0xff00 >= 0x0300 }
+
+/// Builds the ELD of an AMD display pin from its vendor verbs, in Linux's order.
+/// `verb(verb, payload)` sends one verb to the pin and returns the codec's answer
+/// (None when it gave none; Linux reads that as -1). Returns the ELD's length in
+/// `buf`, or None where Linux gives up (no speaker allocation, no descriptors).
+pub fn ati_eld(rev3: bool, mut verb: impl FnMut(u32, u32) -> Option<u32>, buf: &mut [u8; ATI_ELD_BYTES]) -> Option<usize> {
+    let mut read = |v: u32, p: u32| verb(v, p).map_or(-1, |x| x as i32);
+    let spkalloc = read(ATI_GET_SPEAKER_ALLOCATION, 0);
+    if spkalloc <= 0 { return None; }
+    let spkalloc = spkalloc as u32;
+    *buf = [0; ATI_ELD_BYTES];
+    buf[0] = 2 << 3; // ELD version: CEA-861-D
+    buf[7] = (spkalloc & ATI_SPKALLOC_SPKALLOC) as u8;
+    if spkalloc & ATI_SPKALLOC_TYPE_DISPLAYPORT != 0 { buf[5] |= 0x04; }
+    let mut pos = ELD_FIXED_BYTES;
+    // Signed, as Linux keeps it: a failed read (-1) names no bytes but still marks byte 4.
+    let mut desc_len = 0i32;
+    if rev3 {
+        let mut info = |index: u32| { let _ = read(ATI_SET_SINK_INFO_INDEX, index); read(ATI_GET_SINK_INFO_DATA, 0) as u32 };
+        buf[8..12].copy_from_slice(&info(ATI_INFO_PORT_ID_LOW).to_le_bytes());
+        buf[12..16].copy_from_slice(&info(ATI_INFO_PORT_ID_HIGH).to_le_bytes());
+        buf[16..18].copy_from_slice(&(info(ATI_INFO_MANUFACTURER_ID) as u16).to_le_bytes());
+        buf[18..20].copy_from_slice(&(info(ATI_INFO_PRODUCT_ID) as u16).to_le_bytes());
+        desc_len = (info(ATI_INFO_SINK_DESC_LEN) as i32).min(ELD_MAX_MNL as i32);
+        buf[4] |= desc_len as u8;
+        for i in 0..desc_len.max(0) {
+            buf[pos] = info(ATI_INFO_SINK_DESC_FIRST + i as u32) as u8;
+            pos += 1;
+        }
+    }
+    for coding in CODING_LPCM..=CODING_WMAPRO {
+        if coding == CODING_SACD || coding == CODING_DST { continue; }
+        let _ = read(ATI_SET_AUDIO_DESCRIPTOR, coding << 3);
+        let sad = read(ATI_GET_AUDIO_DESCRIPTOR, 0);
+        if sad <= 0 { continue; }
+        let sad = sad as u32;
+        if sad & ATI_AUDIODESC_RATES != 0 {
+            buf[pos..pos + 3].copy_from_slice(&sad.to_le_bytes()[..3]);
+            pos += 3;
+        }
+        let stereo = sad & ATI_AUDIODESC_LPCM_STEREO_RATES;
+        if coding == CODING_LPCM && stereo != 0 && stereo >> 16 != sad & ATI_AUDIODESC_RATES {
+            // PCM's own two-channel rates, as a second descriptor.
+            buf[pos] = ((sad & 0xff) & !ATI_AUDIODESC_CHANNELS) as u8 | 0x1;
+            buf[pos + 1] = (sad >> 24) as u8;
+            buf[pos + 2] = (sad >> 16) as u8;
+            pos += 3;
+        }
+    }
+    if pos as i32 == ELD_FIXED_BYTES as i32 + desc_len { return None; }
+    let synch = read(ATI_GET_AUDIO_VIDEO_DELAY, 0) as u32;
+    if synch & ATI_DELAY_VIDEO_LATENCY != 0 && synch & ATI_DELAY_AUDIO_LATENCY != 0 {
+        let video = synch & ATI_DELAY_VIDEO_LATENCY;
+        let audio = (synch & ATI_DELAY_AUDIO_LATENCY) >> 8;
+        if video <= 0xfb && audio <= 0xfb && video > audio { buf[6] = (video - audio) as u8; }
+    }
+    buf[5] |= (((pos as i32 - ELD_FIXED_BYTES as i32 - desc_len) / 3) as u8) << 4;
+    let pos = pos.next_multiple_of(4);
+    buf[2] = ((pos - 4) / 4) as u8;
+    Some(pos)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
