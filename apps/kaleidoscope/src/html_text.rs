@@ -170,49 +170,13 @@ fn attribute<'b>(attrs: &'b [u8], want: &[u8]) -> Option<&'b [u8]> {
     None
 }
 
-/// Decode one character reference starting after `&`; returns the bytes to
-/// emit and how many input bytes (after `&`) it consumed.
-fn entity(input: &[u8], out: &mut [u8; 4]) -> Option<(usize, usize)> {
-    let end = input.iter().take(12).position(|&b| b == b';')?;
-    let name = &input[..end];
-    let code: u32 = if let Some(num) = name.strip_prefix(b"#") {
-        let (digits, radix) = match num.first() { Some(b'x' | b'X') => (&num[1..], 16), _ => (num, 10) };
-        if digits.is_empty() { return None; }
-        let mut v: u32 = 0;
-        for &d in digits { v = v.checked_mul(radix)?.checked_add((d as char).to_digit(radix)?)?; }
-        v
-    } else {
-        match name {
-            b"amp" => b'&' as u32, b"lt" => b'<' as u32, b"gt" => b'>' as u32, b"quot" => b'"' as u32,
-            b"apos" => b'\'' as u32, b"nbsp" => b' ' as u32, b"copy" => 0xA9, b"mdash" => 0x2014,
-            b"ndash" => 0x2013, b"hellip" => 0x2026, b"lsquo" => 0x2018, b"rsquo" => 0x2019,
-            b"ldquo" => 0x201c, b"rdquo" => 0x201d, b"bull" => 0x2022, b"middot" => 0xb7, b"times" => 0xd7,
-            b"divide" => 0xf7, b"deg" => 0xb0, b"euro" => 0x20ac, b"pound" => 0xa3, b"yen" => 0xa5,
-            b"cent" => 0xa2, b"sect" => 0xa7, b"para" => 0xb6, b"reg" => 0xae, b"trade" => 0x2122,
-            b"larr" => 0x2190, b"rarr" => 0x2192, b"uarr" => 0x2191, b"darr" => 0x2193, b"plusmn" => 0xb1,
-            b"frac12" => 0xbd, b"laquo" => 0xab, b"raquo" => 0xbb, b"iexcl" => 0xa1, b"iquest" => 0xbf,
-            b"shy" | b"zwnj" | b"zwj" | b"lrm" | b"rlm" => return Some((0, end + 1)),
-            _ => named(name)?,
-        }
-    };
-    // Controls and surrogates are not readable text.
-    let ch = char::from_u32(code).filter(|c| !c.is_control() || matches!(*c, '\n' | '\t'))?;
-    Some((ch.encode_utf8(out).len(), end + 1))
-}
-
-/// Latin-1 letters U+00C0..U+00FF by entity name (the two operators too).
-const LATIN1: [&[u8]; 64] = [b"Agrave", b"Aacute", b"Acirc", b"Atilde", b"Auml", b"Aring", b"AElig", b"Ccedil", b"Egrave", b"Eacute", b"Ecirc", b"Euml", b"Igrave", b"Iacute", b"Icirc", b"Iuml", b"ETH", b"Ntilde", b"Ograve", b"Oacute", b"Ocirc", b"Otilde", b"Ouml", b"times", b"Oslash", b"Ugrave", b"Uacute", b"Ucirc", b"Uuml", b"Yacute", b"THORN", b"szlig", b"agrave", b"aacute", b"acirc", b"atilde", b"auml", b"aring", b"aelig", b"ccedil", b"egrave", b"eacute", b"ecirc", b"euml", b"igrave", b"iacute", b"icirc", b"iuml", b"eth", b"ntilde", b"ograve", b"oacute", b"ocirc", b"otilde", b"ouml", b"divide", b"oslash", b"ugrave", b"uacute", b"ucirc", b"uuml", b"yacute", b"thorn", b"yuml"];
-/// Greek lower case U+03B1..U+03C9 (`sigmaf` is U+03C2); capitalised names are
-/// U+0391.. (there is no capital final sigma).
-const GREEK: [&[u8]; 25] = [b"alpha", b"beta", b"gamma", b"delta", b"epsilon", b"zeta", b"eta", b"theta", b"iota", b"kappa", b"lambda", b"mu", b"nu", b"xi", b"omicron", b"pi", b"rho", b"sigmaf", b"sigma", b"tau", b"upsilon", b"phi", b"chi", b"psi", b"omega"];
-/// Other common named references.
-const NAMED: [(&[u8], u32); 89] = [(b"le", 0x2264), (b"ge", 0x2265), (b"ne", 0x2260), (b"micro", 0xb5), (b"check", 0x2713), (b"infin", 0x221e), (b"minus", 0x2212), (b"asymp", 0x2248), (b"equiv", 0x2261), (b"sum", 0x2211), (b"prod", 0x220f), (b"radic", 0x221a), (b"part", 0x2202), (b"nabla", 0x2207), (b"isin", 0x2208), (b"notin", 0x2209), (b"cap", 0x2229), (b"cup", 0x222a), (b"forall", 0x2200), (b"exist", 0x2203), (b"empty", 0x2205), (b"harr", 0x2194), (b"rArr", 0x21d2), (b"lArr", 0x21d0), (b"hArr", 0x21d4), (b"uArr", 0x21d1), (b"dArr", 0x21d3), (b"crarr", 0x21b5), (b"sup1", 0xb9), (b"sup2", 0xb2), (b"sup3", 0xb3), (b"frac14", 0xbc), (b"frac34", 0xbe), (b"ensp", 0x2002), (b"emsp", 0x2003), (b"thinsp", 0x2009), (b"dagger", 0x2020), (b"Dagger", 0x2021), (b"permil", 0x2030), (b"prime", 0x2032), (b"Prime", 0x2033), (b"lsaquo", 0x2039), (b"rsaquo", 0x203a), (b"sbquo", 0x201a), (b"bdquo", 0x201e), (b"loz", 0x25ca), (b"spades", 0x2660), (b"clubs", 0x2663), (b"hearts", 0x2665), (b"diams", 0x2666), (b"curren", 0xa4), (b"brvbar", 0xa6), (b"uml", 0xa8), (b"ordf", 0xaa), (b"ordm", 0xba), (b"macr", 0xaf), (b"acute", 0xb4), (b"cedil", 0xb8), (b"oline", 0x203e), (b"frasl", 0x2044), (b"lowast", 0x2217), (b"sim", 0x223c), (b"cong", 0x2245), (b"sub", 0x2282), (b"sup", 0x2283), (b"perp", 0x22a5), (b"sdot", 0x22c5), (b"lceil", 0x2308), (b"rceil", 0x2309), (b"lfloor", 0x230a), (b"rfloor", 0x230b), (b"lang", 0x27e8), (b"rang", 0x27e9), (b"OElig", 0x152), (b"oelig", 0x153), (b"Scaron", 0x160), (b"scaron", 0x161), (b"Yuml", 0x178), (b"fnof", 0x192), (b"circ", 0x2c6), (b"tilde", 0x2dc), (b"star", 0x2606), (b"starf", 0x2605), (b"cross", 0x2717), (b"hyphen", 0x2010), (b"ang", 0x2220), (b"there4", 0x2234), (b"prop", 0x221d), (b"int", 0x222b)];
-fn named(name: &[u8]) -> Option<u32> {
-    if let Some(i) = LATIN1.iter().position(|n| *n == name) { return Some(0xC0 + i as u32); }
-    if let Some(i) = GREEK.iter().position(|n| *n == name) { return Some(0x3B1 + i as u32); }
-    if let Some(i) = GREEK.iter().position(|n| n.len() == name.len() && n[0].to_ascii_uppercase() == name[0] && n[1..] == name[1..]) { return (i != 17).then_some(0x391 + i as u32); }
-    NAMED.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
-}
+#[cfg(feature = "sexos")]
+use sex_web::sex_html::entities::{cp1252, decode_entity_bytes as entity};
+#[cfg(not(feature = "sexos"))]
+#[path = "../../../crates/sex-html/src/entities.rs"]
+mod html_entities;
+#[cfg(not(feature = "sexos"))]
+use html_entities::{cp1252, decode_entity_bytes as entity};
 
 const INLINE: [(&[u8], u8); 7] = [(b"code", b'`'), (b"kbd", b'`'), (b"strong", b'*'), (b"b", b'*'), (b"em", b'_'), (b"i", b'_'), (b"cite", b'_')];
 /// Two-character markers: highlighted, deleted and inserted text.
@@ -225,13 +189,6 @@ const BLOCK: [&[u8]; 19] = [b"p", b"div", b"section", b"article", b"header", b"f
 
 /// Convert `html` into readable text in `out`. Link targets are appended as a
 /// numbered list; at most MAX_LINKS are kept.
-/// Windows-1252 (a superset of ISO-8859-1's printable range) to Unicode.
-fn cp1252(b: u8) -> char {
-    const HIGH: [u16; 32] = [0x20ac, 0xfffd, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0xfffd, 0x017d, 0xfffd,
-        0xfffd, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0xfffd, 0x017e, 0x0178];
-    let code = if (0x80..0xa0).contains(&b) { HIGH[(b - 0x80) as usize] as u32 } else { b as u32 };
-    char::from_u32(code).unwrap_or('\u{fffd}')
-}
 
 /// Whether the document declares a single-byte Latin charset in a `<meta>`
 /// near its start (pages without one are read as UTF-8).
