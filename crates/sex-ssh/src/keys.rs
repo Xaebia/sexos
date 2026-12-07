@@ -55,26 +55,25 @@ pub fn fingerprint(blob: &[u8]) -> String {
     s.trim_end_matches('=').into()
 }
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 pub fn base64(b: &[u8]) -> String {
-    let mut s = String::new();
-    for c in b.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 { if i <= c.len() { s.push(B64[(n >> (18 - 6 * i)) as usize & 63] as char); } else { s.push('='); } }
-    }
-    s
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(b)
 }
 pub fn unbase64(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0u32, 0);
-    for c in s.bytes().filter(|c| !c.is_ascii_whitespace()) {
-        if c == b'=' { break; }
-        let v = B64.iter().position(|x| *x == c)? as u32;
-        acc = acc << 6 | v;
-        bits += 6;
-        if bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); }
-    }
-    Some(out)
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use base64::{alphabet::STANDARD, Engine};
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let cleaned: Vec<u8> = s
+        .bytes()
+        .filter(|c| !c.is_ascii_whitespace())
+        .take_while(|&c| c != b'=')
+        .collect();
+    ENGINE.decode(&cleaned).ok()
 }
 
 /// An Ed25519 user key.
