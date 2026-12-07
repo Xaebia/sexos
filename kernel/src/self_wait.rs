@@ -40,3 +40,27 @@ impl<T,const N:usize> BootInventory<T,N>{
   for slot in &self.tasks{let task=slot.load(Ordering::Acquire);if !task.is_null(){f(task);}}
  }
 }
+
+/// Maximum safe one-shot sleep (ms) on any core so no armed timed wait or local
+/// deferred deadline fires more than 1 ms late.
+pub fn tickless_sleep_ms(now: u64, earliest_wait: u64, local_deferred: u64, max_ms: u64) -> u64 {
+ let next = earliest_wait.min(local_deferred);
+ if next <= now { return 1; }
+ next.saturating_sub(now).clamp(1, max_ms.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+ use super::*;
+
+ #[test]
+ fn tickless_sleep_caps_at_earliest_deadline_on_every_core() {
+  assert_eq!(tickless_sleep_ms(1000, 1005, u64::MAX, 50), 5);
+  assert_eq!(tickless_sleep_ms(1000, 1005, u64::MAX, 100), 5);
+  assert_eq!(tickless_sleep_ms(1000, 1020, 1003, 100), 3);
+  assert_eq!(tickless_sleep_ms(1000, 1000, u64::MAX, 100), 1);
+  assert_eq!(tickless_sleep_ms(1000, 990, u64::MAX, 100), 1);
+  assert_eq!(tickless_sleep_ms(1000, u64::MAX, u64::MAX, 50), 50);
+  assert_eq!(tickless_sleep_ms(1000, u64::MAX, u64::MAX, 100), 100);
+ }
+}

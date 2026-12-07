@@ -17,7 +17,7 @@ FAIL=r'KERNEL PANIC|KERNEL PAGE FAULT|DOUBLE FAULT|GP FAULT|panicked at|\[acpi\.
 
 def launch(iso,disk,out,tag,reboot):
  serial=out/f'{tag}-serial.log';sock=Path('/tmp')/f'sex-power-{os.getpid()}-{tag}.sock'
- cmd=['qemu-system-x86_64','-M','q35','-cpu','max,+pku,+rdseed','-smp',os.environ.get('SEXOS_GATE_CORES','1'),'-m','512M','-vga','none','-device','VGA,xres=1280,yres=800',
+ cmd=['qemu-system-x86_64','-M','q35','-cpu','max,+pku,+rdseed,+invtsc,+tsc-deadline','-smp',os.environ.get('SEXOS_GATE_CORES','1'),'-m','512M','-vga','none','-device','VGA,xres=1280,yres=800',
       '-device','nec-usb-xhci,id=xhci','-device','usb-tablet,bus=xhci.0','-cdrom',str(iso),'-drive',f'if=none,id=nvm,file={disk},format=raw','-device','nvme,serial=sexos01,drive=nvm',
       '-serial',f'file:{serial}','-qmp',f'unix:{sock},server=on,wait=off','-display','none','-nic','none',*([]if reboot else['-no-reboot'])]
  proc=subprocess.Popen(cmd,stdout=(out/f'{tag}-qemu.log').open('w'),stderr=subprocess.STDOUT);began=time.monotonic()
@@ -46,6 +46,7 @@ def launch(iso,disk,out,tag,reboot):
  return dict(q=q,proc=proc,text=text,wait=wait,ended=ended,stop=stop,began=began)
 
 def desktop(g,start=0):
+ g['wait'](r'\[timer\.mode\] tsc_deadline=1 .* invariant_tsc=1 arat=1',start)
  g['wait'](r'\[acpi\.power\] s5=1 ',start)
  g['wait'](r'\[shell.app.registered.reply\] target=15 .*committed=1',start,240)
 def main():
