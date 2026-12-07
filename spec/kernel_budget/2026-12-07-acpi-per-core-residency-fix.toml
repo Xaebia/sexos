@@ -1,2 +1,2 @@
-change = 51
+change = 57
 reason = "Raised. Per-core C-state residency sampling on every idle exit, CPUID leaf 0xB SMT topology deduplication (PHYS_CORE_OF), and per-core d_core_c7 delta logging require ring-0 CPUID/RDMSR access on each core and cannot live in a ring-3 server."

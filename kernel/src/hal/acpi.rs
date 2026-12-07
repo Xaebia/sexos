@@ -416,15 +416,16 @@ fn note_highest(highest: u64) {
     let core = crate::core_local::CoreLocal::get().core_id as usize;
     if let Some(p) = HIGHEST_PERF.get(core) { p.store(highest as u8, Ordering::Release); }
 }
+fn record_phys_core(core: usize) {
+    if core >= 64 { return; }
+    let phys = if max_leaf() >= 0xB { let l = cpuid(0xB, 0); if l.ebx != 0 { l.edx >> (l.eax & 0x1F) } else { core as u32 } } else { core as u32 };
+    PHYS_CORE_OF[core].store(phys, Ordering::Release);
+}
 
 /// Hands frequency choice to the CPU: Intel HWP or AMD CPPC, balanced bias. Per core.
 pub fn cpu_init_local() -> u64 {
     use x86_64::registers::model_specific::Msr;
-    let core = this_core();
-    if (core as usize) < 64 {
-        let phys = if max_leaf() >= 0xB { let l = cpuid(0xB, 0); if l.ebx != 0 { l.edx >> (l.eax & 0x1F) } else { core } } else { core };
-        PHYS_CORE_OF[core as usize].store(phys, Ordering::Release);
-    }
+    record_phys_core(crate::core_local::CoreLocal::get().core_id as usize);
     let mut flags = 0;
     if max_leaf() >= 6 {
         let eax = cpuid(6, 0).eax;
@@ -542,6 +543,7 @@ pub fn idle() {
         if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after }
     };
     IDLE_HISTORY[core].lock().record(slept);
+    if PHYS_CORE_OF[core].load(Ordering::Relaxed) == u32::MAX { record_phys_core(core); }
     if is_intel_tigerlake() {
         use x86_64::registers::model_specific::Msr;
         let (c3, c6, c7) = unsafe { (Msr::new(0x3FC).read(), Msr::new(0x3FD).read(), Msr::new(0x3FE).read()) };
