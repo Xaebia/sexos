@@ -538,9 +538,14 @@ pub extern "C" fn timer_interrupt_handler(stack_frame: &mut InterruptStackFrame)
     {
         serial_println!("timer.tick.enter");
     }
-    // One clock for the whole machine, kept by core 0.
+    // One clock for the whole machine, kept by core 0 (caught up from invariant TSC in K4 mode).
     let timekeeper = crate::core_local::CoreLocal::get().core_id == 0;
-    if timekeeper { TICKS.fetch_add(1, Ordering::Relaxed); }
+    if crate::apic::is_tsc_deadline() {
+        crate::apic::sync_ticks();
+        crate::apic::arm_oneshot_ms(1);
+    } else if timekeeper {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+    }
     // Boot-phase guard: skip scheduler tick until SchedulerRunning.
     // Early LAPIC timer interrupts fire before userland PDs are spawned.
     // Accumulate TICKS harmlessly; defer sched.tick() until the boot
