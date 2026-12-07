@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
 
+[features]
+default = []
+hybrid-ota = ["dep:sex-crypt"]
+
 [dependencies]
 sha2 = { version = "0.10", default-features = false }
 ed25519-compact = { version = "2.6", default-features = false }
+sex-crypt = { path = "../sex-crypt", features = ["hybrid"], optional = true }

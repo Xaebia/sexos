@@ -174,9 +174,18 @@ pub fn restate(menu: &[u8], state: &State) -> Result<Vec<u8>, Error> {
     }
 }
 
-/// A signed index: which image, how big, its hash, and its version.
+/// A signed index: which image, how big, its hashes, and its version.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Index { pub version: u64, pub image: String, pub sha256: [u8; 32], pub bytes: u64 }
+pub struct Index {
+    pub version: u64,
+    pub image: String,
+    pub sha256: [u8; 32],
+    pub sha384: Option<[u8; 48]>,
+    pub blake3: Option<[u8; 32]>,
+    pub bytes: u64,
+}
+
+pub const HYBRID_INDEX_DOMAIN: &[u8] = b"sexos.update.index.v2";
 
 fn hex_nibble(b: u8) -> Option<u8> {
     match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None }
@@ -188,11 +197,18 @@ pub fn unhex<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
     for (i, pair) in text.chunks(2).enumerate() { out[i] = hex_nibble(pair[0])? << 4 | hex_nibble(pair[1])?; }
     Some(out)
 }
+pub fn unhex_vec(text: &[u8]) -> Option<Vec<u8>> {
+    let text = text.trim_ascii();
+    if text.is_empty() || text.len() % 2 != 0 { return None; }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.chunks(2) { out.push(hex_nibble(pair[0])? << 4 | hex_nibble(pair[1])?); }
+    Some(out)
+}
 
 impl Index {
     pub fn parse(text: &[u8]) -> Result<Self, Error> {
         let text = core::str::from_utf8(text).map_err(|_| Error::Corrupt)?;
-        let (mut version, mut image, mut sha256, mut bytes) = (None, None, None, None);
+        let (mut version, mut image, mut sha256, mut sha384, mut blake3, mut bytes) = (None, None, None, None, None, None);
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') { continue; }
@@ -201,13 +217,22 @@ impl Index {
                 "version" => version = v.trim().parse().ok(),
                 "image" => image = Some(String::from(v.trim())),
                 "sha256" => sha256 = unhex::<32>(v.as_bytes()),
+                "sha384" => sha384 = unhex::<48>(v.as_bytes()),
+                "blake3" => blake3 = unhex::<32>(v.as_bytes()),
                 "bytes" => bytes = v.trim().parse().ok(),
                 _ => {}
             }
         }
         let bytes: u64 = bytes.ok_or(Error::Corrupt)?;
         if bytes == 0 || bytes % SECTOR as u64 != 0 { return Err(Error::Corrupt); }
-        Ok(Index { version: version.ok_or(Error::Corrupt)?, image: image.ok_or(Error::Corrupt)?, sha256: sha256.ok_or(Error::Corrupt)?, bytes })
+        Ok(Index {
+            version: version.ok_or(Error::Corrupt)?,
+            image: image.ok_or(Error::Corrupt)?,
+            sha256: sha256.ok_or(Error::Corrupt)?,
+            sha384,
+            blake3,
+            bytes,
+        })
     }
 }
 
@@ -216,6 +241,22 @@ pub fn verify_index(index: &[u8], sig: &[u8], key: &[u8; 32]) -> Result<Index, E
     let sig: [u8; 64] = if sig.len() == 64 { sig.try_into().unwrap() } else { unhex::<64>(sig).ok_or(Error::BadSignature)? };
     let pk = ed25519_compact::PublicKey::new(*key);
     pk.verify(index, &ed25519_compact::Signature::new(sig)).map_err(|_| Error::BadSignature)?;
+    Index::parse(index)
+}
+
+/// Checks a dual-mandatory `Ed25519 + ML-DSA-87` hybrid signature (raw bytes or hex) over
+/// `index` with `vk_bytes` (2624 bytes), then parses the index.
+#[cfg(feature = "hybrid-ota")]
+pub fn verify_hybrid_index(index: &[u8], sig: &[u8], vk_bytes: &[u8]) -> Result<Index, Error> {
+    use sex_crypt::hybrid::{HybridSignature, HybridVerifyKey, HYBRID_SIG_LEN};
+    let vk = HybridVerifyKey::from_bytes(vk_bytes).map_err(|_| Error::BadSignature)?;
+    let sig_bytes = if sig.len() == HYBRID_SIG_LEN {
+        sig.to_vec()
+    } else {
+        unhex_vec(sig).ok_or(Error::BadSignature)?
+    };
+    let hsig = HybridSignature::from_bytes(&sig_bytes).map_err(|_| Error::BadSignature)?;
+    vk.verify(HYBRID_INDEX_DOMAIN, index, &hsig).map_err(|_| Error::BadSignature)?;
     Index::parse(index)
 }
 
