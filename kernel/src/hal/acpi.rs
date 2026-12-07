@@ -525,6 +525,31 @@ pub fn idle_usage() -> ([u64; sex_idle::MAX + 1], usize) {
     (sum, IDLE_COUNT.load(Ordering::Acquire))
 }
 
+static LAST_RESIDENCY_TICK: AtomicU64 = AtomicU64::new(0);
+/// Logs Intel Tiger Lake C-state residency MSRs and per-state entry counts (rate-limited).
+fn log_idle_residency() {
+    let n = IDLE_COUNT.load(Ordering::Acquire);
+    let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
+    let prev = LAST_RESIDENCY_TICK.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 500 || LAST_RESIDENCY_TICK.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
+    let (usage, _) = idle_usage();
+    let l0 = cpuid(0, 0);
+    let intel = l0.ebx == u32::from_le_bytes(*b"Genu") && l0.edx == u32::from_le_bytes(*b"ineI") && l0.ecx == u32::from_le_bytes(*b"ntel");
+    let sig = cpuid(1, 0).eax;
+    let fam = (sig >> 8) & 0xF;
+    let model = if fam == 6 || fam == 0xF { (((sig >> 16) & 0xF) << 4) | ((sig >> 4) & 0xF) } else { (sig >> 4) & 0xF };
+    if intel && fam == 6 && matches!(model, 0x8C | 0x8D) {
+        use x86_64::registers::model_specific::Msr;
+        let (c6, p2, p3, p6, p8, p10) = unsafe {
+            (Msr::new(0x3FD).read(), Msr::new(0x60D).read(), Msr::new(0x3F8).read(), Msr::new(0x3F9).read(), Msr::new(0x630).read(), Msr::new(0x632).read())
+        };
+        serial_println!("[acpi.idle.residency] core_c6={} pkg_c2={} pkg_c3={} pkg_c6={} pkg_c8={} pkg_c10={} states={} entries={:?}",
+            c6, p2, p3, p6, p8, p10, n, &usage[..=n]);
+    } else if n > 0 {
+        serial_println!("[acpi.idle.residency] states={} entries={:?}", n, &usage[..=n]);
+    }
+}
+
 // ── Bring-up ──────────────────────────────────────────────────────────────
 
 pub fn init(rsdp: u64, hhdm: u64) {
@@ -847,7 +872,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
     if grant.holder_pd != pd.id { return denied; }
     let has = |right: u8| grant.rights & right != 0;
     match op {
-        w::INFO => INFO.lock().encode(),
+        w::INFO => { log_idle_residency(); INFO.lock().encode() }
         w::RESTART if has(w::RESTART_ONLY) && !has(w::REQUEST) => if begin(op, "spindle") { [w::OK, 0, 0, 0, 0] } else { [w::BUSY, 0, 0, 0, 0] },
         w::OFF | w::RESTART if has(w::REQUEST) => {
             let info = INFO.lock().flags;
