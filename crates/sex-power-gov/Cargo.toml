@@ -1,0 +1,9 @@
+[package]
+name = "sex-power-gov"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Thermal, fan-curve, Intel RAPL / AMD SMU power-cap, and 80% battery charge-limit governor"
+
+[lib]
+path = "src/lib.rs"
