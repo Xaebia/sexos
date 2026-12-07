@@ -1,0 +1,9 @@
+[package]
+name = "sex-dgpu-policy"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Ring-3 discrete GPU power-state, Optimus RTD3 wake/park, ownership handover, and fault fallback policy"
+
+[lib]
+path = "src/lib.rs"
