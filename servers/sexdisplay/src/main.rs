@@ -170,6 +170,8 @@ mod noir_spaces;
 mod glass;
 mod frost;
 mod pacing;
+#[allow(dead_code)]
+mod fast_scanout;
 mod damage;
 static mut TEXT_STAGES: [text_transaction::Stage; MAX_SURFACES] = [text_transaction::Stage::EMPTY; MAX_SURFACES];
 static mut BITMAP_STORES: bitmap_stores::Stores<{sex_pdx::app_catalog::count(sex_pdx::app_catalog::App::Browser)}> = bitmap_stores::Stores::UNBOUND;
@@ -236,6 +238,9 @@ static mut MOTION: sex_pdx::window_motion::Motion<32> = sex_pdx::window_motion::
 static mut PACER: pacing::Pacer = pacing::Pacer::new();
 /// Frame times for the Super+Shift+F HUD and the periodic serial summary.
 static mut FRAME_METER: pacing::FrameMeter = pacing::FrameMeter::new();
+/// Fast scanout pipeline: overlapping DMA strips, triple-buffer swapchain,
+/// direct-scanout gate, and vblank late-latch pacing (`fast_scanout.rs`).
+static mut FAST_SCANOUT: fast_scanout::FastScanoutEngine = fast_scanout::FastScanoutEngine::new();
 /// Draws moving windows at their tweened geometry in this frame's scene.
 fn motion_place(scene: &mut scene::SceneSnapshot) {
     let now = sex_pdx::get_ticks();
@@ -2666,6 +2671,8 @@ fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>
     if !valid_scanout(fb,w,h)||w.checked_mul(h)!=Some(pixels.len()){return false;}
     if frame.previous.is_some_and(|old|old.len()!=pixels.len())||frame.rows.end>h{return false;}
     let pitch=unsafe{FB_PITCH} as usize;
+    let _strip_plan=unsafe{(*core::ptr::addr_of_mut!(FAST_SCANOUT)).plan_publish_strips(
+        w as u32,h as u32,pitch as u32,frame.rows.first as u32,frame.rows.end as u32)};
     let mut written=0usize;
     let(mut touched_first,mut touched_end)=(usize::MAX,0usize);
     // A new night light level repaints every pixel: what the output shows was
@@ -2708,6 +2715,9 @@ fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // virtio-gpu: the host shows the changed rows only now, all at once.
     if touched_end>touched_first&&!gpu_present(touched_first,touched_end){return false;}
+    let (dirty_y0,dirty_y1)=if touched_end>touched_first{(touched_first as u32,touched_end as u32)}else{(0,0)};
+    let now_us=sex_pdx::get_ticks().saturating_mul(1_000);
+    unsafe{(*core::ptr::addr_of_mut!(FAST_SCANOUT)).finish_present(dirty_y0,dirty_y1,0,now_us);}
     true
 }
 
@@ -2981,6 +2991,40 @@ fn raster_batch(target:&frame_output::Target<'_>,scene: &scene::SceneSnapshot,pl
     true
 }
 
+fn fast_scanout_begin_frame(w:usize,h:usize,scene:&scene::SceneSnapshot,now_ms:u64)->fast_scanout::FrameScanoutPlan{
+    let mut visible=0usize;
+    let mut sole:Option<fast_scanout::DirectScanoutCandidate>=None;
+    for s in scene.surfaces.iter().filter(|s|s.active&&s.w>0&&s.h>0){
+        visible+=1;
+        if visible==1{
+            sole=Some(fast_scanout::DirectScanoutCandidate{
+                surface_id:s.surface_id,
+                x:s.x,
+                y:s.y,
+                width:s.w,
+                height:s.h,
+                opaque:true,
+                has_backing_buffer:true,
+            });
+        }else{
+            sole=None;
+        }
+    }
+    let overlays=fast_scanout::SceneOverlayFlags{
+        silkbar_visible:scene.metrics.bar()>0,
+        ruffle_active:false,
+        toast_active:false,
+        blur_or_glass_active:glass_panels(w,h,scene).iter().any(|p|p.is_some()),
+        access_view_active:sex_pdx::access_view::active(),
+        capture_or_share_active:false,
+        recording_active:scene.recording.is_some(),
+        lock_screen_active:sex_pdx::screen_state::lock().locked,
+        software_cursor_active:unsafe{CURSOR_UNDER_VALID},
+    };
+    unsafe{(*core::ptr::addr_of_mut!(FAST_SCANOUT)).begin_frame(
+        now_ms.saturating_mul(1_000),w as u32,h as u32,visible,sole,overlays)}
+}
+
 fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Option<PublishedFrame>{
     if requested.is_empty()||!valid_scanout(fb,w,h){return None;}
     // Reject reentry before creating another exclusive frame-store reference.
@@ -2998,13 +3042,14 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
     if plan.is_full(){RENDER_FRAME_COUNTER.fetch_add(1,core::sync::atomic::Ordering::Relaxed);}
     let Some(lease)=SceneLease::capture(w,h,bar)else{drop(preparation);backup.restore();return None;};
     let scene=lease.view();
+    let _fast_scanout_plan=fast_scanout_begin_frame(w,h,scene,sex_pdx::get_ticks());
     decor::begin_frame(w,h,scene);
     let canon_ss=unsafe{CLOCK_CANON_SS};
     if !settle_only{unsafe{APP_PRESENT_BITS=0;PREPARED_CURSOR=None;}}
     let arrow_before=unsafe{CURSOR_UNDER_VALID.then_some(CURSOR_UNDER_Y)};
     let prepared={let target=preparation.target();raster_batch(&target,scene,plan)};
     decor::end_frame();
-    if !prepared{drop(preparation);backup.restore();return None;}
+    if !prepared{unsafe{(*core::ptr::addr_of_mut!(FAST_SCANOUT)).cancel_frame();}drop(preparation);backup.restore();return None;}
     // A cursor-only frame wrote only where the arrow was and where it is now (the
     // lock screen, a recording marker and the magnifier paint more): publication
     // compares those rows, not both whole frames, for every pointer move.
@@ -3015,7 +3060,7 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
             if r.is_empty(){frame_output::Rows{first:y,end:y+span}}else{frame_output::Rows{first:r.first.min(y),end:r.end.max(y+span)}});
         preparation.limit_rows(rows);
     }
-    if !preparation.commit(|frame|publish_frame(fb,w,h,frame)){backup.restore();return None;}
+    if !preparation.commit(|frame|publish_frame(fb,w,h,frame)){unsafe{(*core::ptr::addr_of_mut!(FAST_SCANOUT)).cancel_frame();}backup.restore();return None;}
     if let Some(front)=store.front_pixels(){unsafe{
         // Only a real full/strip CPU publication can establish the visible marker.
         if plan.clock_dirty(){RECORDING_CAPTURE.published(scene.recording,
