@@ -1,0 +1,34 @@
+# PR 1304: K4 tickless one-shot TSC-deadline timer (MSR 0x6E0) + ARAT gate + earliest-deadline skip.
+# Baseline on v388 before K4:
+#   - periodic 1 ms LAPIC timer on all 16 cores
+#   - idle CPU package temp: 66 C (NVIDIA on), 61 C (RTX off)
+#   - package C-state residency (PC2..PC10): 0
+name = "pr-1304"
+about = "Enables tickless one-shot TSC-deadline timer (MSR 0x6E0) on ARAT CPUs, unlocking deep package C-states and lowering idle temp"
+proof = "P3"
+
+[[step]]
+send = "hw timer.mode"
+wait = 6
+expect = ['\[timer\.mode\] tsc_deadline=1 x2apic=\d+ invariant_tsc=1 arat=1']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "power"
+wait = 6
+expect = ['idle=C[23]\(\d+us,mwait\)', 'thermal:']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+sleep = 10
+
+[[step]]
+send = "power"
+wait = 6
+expect = ['\[acpi\.idle\.residency\.delta\] dt_ms=\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
