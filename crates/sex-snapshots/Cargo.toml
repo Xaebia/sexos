@@ -1,0 +1,9 @@
+[package]
+name = "sex-snapshots"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Copy-on-Write content-addressed snapshot store, GFS retention pruner, and SXBK v1 incremental backup stream engine for SexOS sexfs v2"
+
+[lib]
+path = "src/lib.rs"
