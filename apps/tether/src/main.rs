@@ -49,6 +49,14 @@ const CONFIG_PATH: &[u8] = b"tether.cfg";
 const HEARTBEAT_INTERVAL_TICKS: u64 = 10_000;
 /// Tear down and reconnect if no frames arrive for 45s despite 10s pings.
 const HEARTBEAT_TIMEOUT_TICKS: u64 = 45_000;
+/// Delay between automatic reconnect attempts when disconnected.
+const RECONNECT_INTERVAL_TICKS: u64 = 3_000;
+/// Fast network poll cadence while connecting, streaming, or recently active.
+const ACTIVE_POLL_MS: u64 = 40;
+/// Relaxed network poll cadence when connected and idle (keeps idle syscalls < 100/s).
+const IDLE_POLL_MS: u64 = 320;
+/// Quiet duration before stepping down from `ACTIVE_POLL_MS` to `IDLE_POLL_MS`.
+const IDLE_BACKOFF_AFTER_TICKS: u64 = 2_000;
 
 enum StreamUploadKind {
     FsWrite {
@@ -99,6 +107,7 @@ struct TetherApp {
     last_reconnect_tick: u64,
     last_ping_tick: u64,
     last_rx_tick: u64,
+    last_activity_tick: u64,
     vault: Keeper,
     pin_knot: Option<Knot>,
     phase: ConnPhase,
@@ -143,6 +152,7 @@ impl TetherApp {
             last_reconnect_tick: 0,
             last_ping_tick: 0,
             last_rx_tick: 0,
+            last_activity_tick: 0,
             vault,
             pin_knot,
             phase: ConnPhase::Disconnected,
@@ -287,9 +297,14 @@ impl TetherApp {
 
     fn send_frame(&mut self, window: &mut Window, frame: Frame) {
         if let Some(d) = self.duplex.as_mut() {
-            if d.ready() && d.send(window, &frame.to_bytes()).is_err() {
-                self.push_console("Send failed; closing Tether connection.");
-                self.disconnect(window);
+            if d.ready() {
+                if !matches!(frame.kind, FrameKind::Heartbeat) {
+                    self.last_activity_tick = sex_pdx::get_ticks();
+                }
+                if d.send(window, &frame.to_bytes()).is_err() {
+                    self.push_console("Send failed; closing Tether connection.");
+                    self.disconnect(window);
+                }
             }
         }
     }
@@ -365,9 +380,11 @@ impl TetherApp {
                 let text = String::from_utf8_lossy(&out).into_owned();
                 return rpc_ok_json(id, &format!("{{\"code\":null,\"still_running\":true,\"output\":\"{}\"}}", json_escape(&text)));
             }
-            // Ask Files again in 25 ms, not in a tight loop.
-            let next = sex_pdx::get_ticks() + 25;
-            while sex_pdx::get_ticks() < next { sex_pdx::sys_yield(); }
+            // Ask Files again in 25 ms, sleeping instead of spinning sys_yield().
+            let before = sex_pdx::get_ticks();
+            if sex_pdx::sys_wait_self_ticks(25).is_err() || sex_pdx::get_ticks() == before {
+                sex_pdx::sys_yield();
+            }
         }
     }
 
@@ -427,7 +444,7 @@ impl TetherApp {
         let Some(d) = self.duplex.as_mut() else {
             if self.auto_reconnect && !self.host.is_empty() && !self.kill_switch {
                 let now = sex_pdx::get_ticks();
-                if now.saturating_sub(self.last_reconnect_tick) >= 3_000 {
+                if now.saturating_sub(self.last_reconnect_tick) >= RECONNECT_INTERVAL_TICKS {
                     self.last_reconnect_tick = now;
                     self.connect(window);
                     return true;
@@ -453,7 +470,11 @@ impl TetherApp {
                     loop {
                         match self.decoder.next_frame() {
                             Ok(Some(frame)) => {
-                                self.last_rx_tick = sex_pdx::get_ticks();
+                                let now = sex_pdx::get_ticks();
+                                self.last_rx_tick = now;
+                                if !matches!(frame.kind, FrameKind::Heartbeat) {
+                                    self.last_activity_tick = now;
+                                }
                                 self.handle_frame(window, frame);
                                 changed = true;
                                 if self.phase == ConnPhase::Disconnected {
@@ -489,6 +510,24 @@ impl TetherApp {
                 true
             }
         }
+    }
+
+    /// How long the main loop may sleep before the next network or timer check.
+    /// `None` means completely idle (no connection and no auto-reconnect timer),
+    /// so the main loop can block in `sys_wait_self()` until a UI or tray message arrives.
+    fn idle_wait_ms(&self) -> Option<u64> {
+        if self.duplex.is_none() {
+            if self.auto_reconnect && !self.host.is_empty() && !self.kill_switch {
+                let elapsed = sex_pdx::get_ticks().saturating_sub(self.last_reconnect_tick);
+                return Some(RECONNECT_INTERVAL_TICKS.saturating_sub(elapsed));
+            }
+            return None;
+        }
+        if self.phase != ConnPhase::Live || !self.uploads.is_empty() {
+            return Some(ACTIVE_POLL_MS);
+        }
+        let quiet = sex_pdx::get_ticks().saturating_sub(self.last_activity_tick);
+        Some(if quiet < IDLE_BACKOFF_AFTER_TICKS { ACTIVE_POLL_MS } else { IDLE_POLL_MS })
     }
 
     fn handle_frame(&mut self, window: &mut Window, frame: Frame) {
@@ -1575,7 +1614,7 @@ pub extern "C" fn _start() -> ! {
     loop {
         let mut dirty = app.poll_network(&mut window);
 
-        if let Some(tray_ev) = tray::take() {
+        while let Some(tray_ev) = tray::take() {
             match tray_ev {
                 tray::Event::MenuChosen { row: 0, .. } => {
                     app.toggle_kill_switch(&mut window);
@@ -1589,7 +1628,38 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        if let Some(ev) = window.next_within(40) {
+        if dirty {
+            app.render(&mut window);
+            dirty = false;
+        }
+
+        let ev = match app.idle_wait_ms() {
+            Some(0) => window.poll(),
+            Some(ms) => window.next_within(ms),
+            None => loop {
+                if let Some(e) = window.poll() {
+                    break Some(e);
+                }
+                // `window.poll()` drains `OP_TRAY_EVENT` into `tray::take()`.
+                if let Some(tray_ev) = tray::take() {
+                    match tray_ev {
+                        tray::Event::MenuChosen { row: 0, .. } => {
+                            app.toggle_kill_switch(&mut window);
+                            dirty = true;
+                        }
+                        tray::Event::MenuChosen { row: 1, .. } => {
+                            app.disconnect(&mut window);
+                            dirty = true;
+                        }
+                        _ => {}
+                    }
+                    break None;
+                }
+                sex_pdx::sys_wait_self();
+            },
+        };
+
+        if let Some(ev) = ev {
             // A plain move (no button held) changes nothing this window draws: redrawing
             // the whole window for each one made the cursor stutter over it. Drags (a
             // button held, e.g. selecting text) and everything else still redraw.
