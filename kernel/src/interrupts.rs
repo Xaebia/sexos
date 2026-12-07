@@ -258,7 +258,7 @@ pub extern "C" fn syscall_handler(regs: &mut SyscallRegs) -> u64 {
     // syscall_entry already opened every key; a second write only costs time.
     crate::scheduler::observe_user_entry();
     if crate::gate::inside(regs) { return sex_pdx::gate::IN_GATE; }
-    crate::jitter::delay(crate::jitter::Site::Entry);
+    // Kernel entry point.
     crate::syscalls::dispatch(regs)
 }
 
@@ -595,7 +595,6 @@ fn reschedule(stack_frame: &mut InterruptStackFrame) {
     // the same stack and will corrupt the saved frame before this task is rescheduled.
     // Skip the context switch; the task finishes its syscall and yields cooperatively.
     if stack_frame.code_segment.0 as u64 & 3 == 0 {
-        crate::scheduler::proof_kernel_timer_wake();
         unsafe { send_eoi(); }
         return;
     }
