@@ -2808,7 +2808,7 @@ pub extern "C" fn _start() -> ! {
             || unsafe{DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy()}
             || unsafe{fs_commands::FS.busy()||play_command::PLAY.busy()||fetch_command::FETCH.busy()||update_command::UPDATE.busy()||pkg_command::PKG.busy()}
             || unsafe{capture_command::CAPTURE.busy()||record_command::RECORD.sending()||session_command::SESSION.wants_turn()||autoconf::AUTOCONF.busy()||HELD_LEN!=0}
-            || unsafe{tether_command::TETHER.sweeping()||(*core::ptr::addr_of!(wifi_command::WIFI)).busy()||(*core::ptr::addr_of!(desk::DESK)).busy()};
+            || unsafe{tether_command::TETHER.sweeping()||tether_command::TETHER.in_call()||(*core::ptr::addr_of!(wifi_command::WIFI)).busy()||(*core::ptr::addr_of!(desk::DESK)).busy()};
         let periodic_poll = unsafe{tether_command::TETHER.active()||hw_command::recording()};
         let msg=if fast_busy{
             match sex_pdx::pdx_try_listen_raw(0){Some(msg)=>msg,None=>{sex_pdx::sys_yield();continue}}

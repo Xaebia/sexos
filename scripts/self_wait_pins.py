@@ -15,6 +15,8 @@ PINS = (
     ('timed', 'servers/sexnet/src/main.rs', '31c4c02efb3e56283b382bd8ebec539de3fd593530c6a305557b17be16323e9a'),  # [net.engine] report every 10 s + link_tx_full count (no wait change; L06), 2026-12-06
     ('observer', 'kernel/src/app_resources.rs', '04ce1d15d9d2932849776c818da8edefe94dc54e4d39b03b72bd1e38ad9970d5'),  # capture_boot_image takes the image spans from the one shared loader instead of parsing the ELF again; no wait or notice code changed, 2026-12-06
     ('timed', 'kernel/src/init.rs', 'fn-v1:ea50813f6b29c1a070ab256a2cc966cdec52f272cdf3a7901070070ac7a4e44b'),  # three plain route grants to the network service became rows of sex_pdx::boot_routes::SEALED; no wait, park or timer line changed, 2026-12-06
+    ('timed', 'apps/spindle/src/main.rs', '2732ab771350b7fba1b396d809b1241de32fccd0b82f738115b6c77f9c535634'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) (keeping TETHER.in_call() on fast path) and wakes immediately on any incoming PDX message, 2026-12-07
+
     ('timed', 'apps/spindle/src/main.rs', 'bf930e96656c92a84e5871b5ac8d2cad77d78ae7b3c427cbe8a98a0a7be08a79'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) and wakes immediately on any incoming PDX message, 2026-12-07
 
     ('acpi', '13b46d9af778b297818672a6dcc818fd3a58972494a8e3010e9719b8b388eba2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # AMD s2idle (#1163) merged with dGPU lease handover; wait loop unchanged, 2026-12-06
