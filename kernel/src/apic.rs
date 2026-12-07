@@ -6,6 +6,11 @@ use crate::serial_println;
 use alloc::vec::Vec;
 use spin::Mutex;
 use lazy_static::lazy_static;
+use sex_kernel_rules::smp_mem_rules::apic as apic_rules;
+
+pub use sex_kernel_rules::smp_mem_rules::apic::{
+    CpuClocks, IoApicInfo, IsoOverride, ProcessorInfo, SexPciRegion, TICK_US,
+};
 
 #[derive(Clone, Copy)]
 pub struct SexAcpiHandler {
@@ -56,34 +61,8 @@ impl Handler for SexAcpiHandler {
     fn release(&self, _: acpi::Handle) { /* no-op */ }
 }
 
-pub struct ProcessorInfo {
-    pub id: u32,
-    pub local_apic_id: u8,
-    pub is_bsp: bool,
-}
-
-pub struct IoApicInfo {
-    pub id: u8,
-    pub address: u32,
-    pub global_system_interrupt_base: u32,
-}
-
-pub struct SexPciRegion {
-    pub segment: u16,
-    pub bus_start: u8,
-    pub bus_end: u8,
-    pub phys_addr: usize,
-}
-
-/// Stored MADT Interrupt Source Override entry for IOAPIC polarity/trigger correction.
-#[derive(Clone, Copy)]
-pub struct IsoOverride {
-    pub isa_source: u8,
-    pub gsi: u32,
-    pub active_low: bool,
-    pub level_triggered: bool,
-}
-
+/// Stored MADT Interrupt Source Override entry for IOAPIC polarity/trigger correction
+/// (defined in `sex_kernel_rules::smp_mem_rules::apic`).
 lazy_static! {
     pub static ref PROCESSORS: Mutex<Vec<ProcessorInfo>> = Mutex::new(Vec::new());
     pub static ref IO_APICS: Mutex<Vec<IoApicInfo>> = Mutex::new(Vec::new());
@@ -149,17 +128,9 @@ pub fn init_apic(rsdp_addr: u64, physical_memory_offset: VirtAddr) {
             let mut iso_map = ISO_OVERRIDES.lock();
             for iso in apic_info.interrupt_source_overrides.iter() {
                 let gsi = iso.global_system_interrupt;
-                if (gsi as usize) < 256 {
-                    let active_low = matches!(iso.polarity,
-                        acpi::platform::interrupt::Polarity::ActiveLow);
-                    let level = matches!(iso.trigger_mode,
-                        acpi::platform::interrupt::TriggerMode::Level);
-                    iso_map[gsi as usize] = Some(IsoOverride {
-                        isa_source: iso.isa_source,
-                        gsi,
-                        active_low,
-                        level_triggered: level,
-                    });
+                let active_low = matches!(iso.polarity, acpi::platform::interrupt::Polarity::ActiveLow);
+                let level = matches!(iso.trigger_mode, acpi::platform::interrupt::TriggerMode::Level);
+                if apic_rules::record_iso_override(&mut iso_map, iso.isa_source, gsi, active_low, level) {
                     serial_println!("APIC: ISO GSI {} <- ISA {} (active_low={}, level={})",
                         gsi, iso.isa_source, active_low, level);
                 }
@@ -193,54 +164,32 @@ unsafe fn init_local_apic(lapic_virt: VirtAddr) {
 /// Maps an IRQ to a vector on a specific I/O APIC.
 pub unsafe fn map_irq(irq: u8, vector: u8, dest_lapic_id: u8, physical_memory_offset: VirtAddr) {
     let io_apics = IO_APICS.lock();
-    
-    // Find the correct I/O APIC based on the Global System Interrupt (GSI) base
+    // Find the correct I/O APIC based on the Global System Interrupt (GSI) base.
     // An ISA IRQ (0-15) sits on the GSI a MADT source override names, else on its own number.
-    let gsi = if irq < 16 {
-        ISO_OVERRIDES.lock().iter().flatten().find(|o| o.isa_source == irq).map_or(irq as u32, |o| o.gsi)
-    } else { irq as u32 };
-    let io_apic = io_apics.iter()
-        .find(|io| gsi >= io.global_system_interrupt_base && gsi < io.global_system_interrupt_base + 24)
-        .or_else(|| io_apics.first()) // Fallback to first
-        .expect("APIC: No suitable I/O APIC found");
+    // Construct low 32-bit RTE: apply ISO override for polarity (bit 13) and trigger (bit 15).
+    let route = {
+        let iso_map = ISO_OVERRIDES.lock();
+        apic_rules::plan_ioapic_route(irq, vector, dest_lapic_id, &io_apics, &iso_map)
+            .expect("APIC: No suitable I/O APIC found")
+    };
 
-    let io_apic_virt = physical_memory_offset + io_apic.address as u64;
+    let io_apic_virt = physical_memory_offset + route.io_apic_address as u64;
     let io_apic_ptr = io_apic_virt.as_u64() as *mut u32;
-
     let reg_sel = io_apic_ptr;
     let reg_win = io_apic_ptr.offset(0x10 / 4);
 
-    // Redirection table entry for this IRQ (starts at 0x10, 2 registers per IRQ)
-    let relative_irq = gsi - io_apic.global_system_interrupt_base;
-    let low_index = 0x10 + relative_irq * 2;
-    let high_index = low_index + 1;
-
-    // Construct low 32-bit RTE: apply ISO override for polarity (bit 13) and trigger (bit 15).
-    let mut low_val = vector as u32;
-    {
-        let iso_map = ISO_OVERRIDES.lock();
-        if (gsi as usize) < 256 {
-            if let Some(ref iso) = iso_map[gsi as usize] {
-                if iso.active_low {
-                    low_val |= 1 << 13; // INT_POL = active-low
-                }
-                if iso.level_triggered {
-                    low_val |= 1 << 15; // TRIGGER_MODE = level
-                }
-            }
-        }
-    }
-
     // Write low part: vector, delivery mode (000 = fixed), dest mode (0 = physical)
-    reg_sel.write_volatile(low_index);
-    reg_win.write_volatile(low_val);
+    reg_sel.write_volatile(route.low_index);
+    reg_win.write_volatile(route.low_val);
 
     // Write high part: destination (LAPIC ID)
-    reg_sel.write_volatile(high_index);
-    reg_win.write_volatile((dest_lapic_id as u32) << 24);
-    
-    serial_println!("APIC: Mapped GSI {} (IOAPIC {}) to Vector {} (Dest LAPIC {}, low={:#x})",
-        gsi, io_apic.id, vector, dest_lapic_id, low_val);
+    reg_sel.write_volatile(route.high_index);
+    reg_win.write_volatile(route.high_val);
+
+    serial_println!(
+        "APIC: Mapped GSI {} (IOAPIC {}) to Vector {} (Dest LAPIC {}, low={:#x})",
+        route.gsi, route.io_apic_id, vector, dest_lapic_id, route.low_val
+    );
 }
 
 
@@ -265,46 +214,63 @@ pub fn init_timer() {
         return;
     }
     let lapic_ptr = lapic_vaddr as *mut u32;
-    const CALIB_MS: u64 = 10;
     // Divide by 16 (bus clock / 16)
-    unsafe { lapic_ptr.offset(0x3E0 / 4).write_volatile(0x3); }
+    unsafe { lapic_write(lapic_ptr, apic_rules::LAPIC_TIMER_DIV_OFFSET, apic_rules::LAPIC_DIVIDE_BY_16); }
 
     let clocks = cpu_clocks();
-    let (per_ms, source) = if let Some(hz) = clocks.crystal_hz.filter(|_| !clocks.hypervisor) {
-        ((hz / 16 / 1000) as u32, "crystal")
-    } else if let Some(n) = unsafe { lapic_counts_over(lapic_ptr, || pit_wait(CALIB_MS)) } {
-        (n / CALIB_MS as u32, "pit")
-    } else if let Some(tsc) = clocks.tsc_hz {
-        let n = unsafe { lapic_counts_over(lapic_ptr, || tsc_wait(tsc, CALIB_MS)) };
-        (n.map_or(0, |n| n / CALIB_MS as u32), "tsc")
-    } else { (0, "none") };
+    let (per_ms, source, validated) = apic_rules::calibrate_timer_ticks(
+        clocks,
+        |ms| unsafe { lapic_counts_over(lapic_ptr, || pit_wait(ms)) },
+        |tsc, ms| unsafe { lapic_counts_over(lapic_ptr, || tsc_wait(tsc, ms)) },
+    );
     serial_println!("[timer.source] source={} per_ms={} crystal_hz={} tsc_hz={} hypervisor={}",
         source, per_ms, clocks.crystal_hz.unwrap_or(0), clocks.tsc_hz.unwrap_or(0), clocks.hypervisor as u8);
 
     unsafe {
-        if per_ms == 0 || per_ms > 10_000_000 {
-            serial_println!("APIC: LAPIC timer calibration failed (source={}); using fallback=1000000", source);
-            lapic_ptr.offset(0x320 / 4).write_volatile(0x20000 | 0x20);
-            lapic_ptr.offset(0x380 / 4).write_volatile(1_000_000);
-        } else {
-            serial_println!("APIC: LAPIC timer calibrated: {} ticks/ms (source={})", per_ms, source);
-            lapic_ptr.offset(0x320 / 4).write_volatile(0x20000 | 0x20);
-            lapic_ptr.offset(0x380 / 4).write_volatile(per_ms);
-            TIMER_COUNT.store(per_ms, core::sync::atomic::Ordering::Release);
-        }
+        let ticks = match validated {
+            Err(fallback) => {
+                serial_println!("APIC: LAPIC timer calibration failed (source={}); using fallback=1000000", source);
+                fallback
+            }
+            Ok(valid) => {
+                serial_println!("APIC: LAPIC timer calibrated: {} ticks/ms (source={})", valid, source);
+                TIMER_COUNT.store(valid, core::sync::atomic::Ordering::Release);
+                valid
+            }
+        };
+        lapic_write(lapic_ptr, apic_rules::LAPIC_LVT_TIMER_OFFSET, apic_rules::LAPIC_TIMER_PERIODIC_VEC20);
+        lapic_write(lapic_ptr, apic_rules::LAPIC_TIMER_INIT_OFFSET, ticks);
 
         serial_println!("APIC: LAPIC Timer initialized at Vector 0x20.");
         // Runtime reachability proof v1: dump LAPIC timer registers to verify delivery path.
-        let lvt_val = lapic_ptr.offset(0x320 / 4).read_volatile();
-        let cur_cnt = lapic_ptr.offset(0x390 / 4).read_volatile();
+        let lvt_val = lapic_read(lapic_ptr, apic_rules::LAPIC_LVT_TIMER_OFFSET);
+        let cur_cnt = lapic_read(lapic_ptr, apic_rules::LAPIC_TIMER_CUR_OFFSET);
         serial_println!("timer.init.done lapic={:#x} vector=0x20 ticks={} lvt={:#x} cur_count={}",
             lapic_vaddr, per_ms, lvt_val, cur_cnt);
     }
 }
 
-/// What CPUID says about this machine's clocks.
-#[derive(Clone, Copy)]
-pub struct CpuClocks { pub crystal_hz: Option<u64>, pub tsc_hz: Option<u64>, pub hypervisor: bool }
+#[inline(always)]
+unsafe fn lapic_read(lapic: *const u32, off: isize) -> u32 {
+    lapic.offset(off).read_volatile()
+}
+
+#[inline(always)]
+unsafe fn lapic_write(lapic: *mut u32, off: isize, val: u32) {
+    lapic.offset(off).write_volatile(val);
+}
+
+#[inline(always)]
+unsafe fn wait_icr_idle(lapic: *const u32, max_spins: Option<u32>) {
+    let mut spins = 0u32;
+    while lapic_read(lapic, apic_rules::LAPIC_ICR_LOW_OFFSET) & apic_rules::LAPIC_ICR_DELIVERY_PENDING != 0 {
+        if let Some(limit) = max_spins {
+            spins += 1;
+            if spins >= limit { break; }
+        }
+        core::hint::spin_loop();
+    }
+}
 
 /// The core crystal clock and TSC rate, from CPUID leaves 0x15 (TSC/crystal ratio and
 /// crystal Hz) and 0x16 (base MHz), as Linux's `native_calibrate_tsc` reads them.
@@ -312,23 +278,14 @@ pub struct CpuClocks { pub crystal_hz: Option<u64>, pub tsc_hz: Option<u64>, pub
 pub fn cpu_clocks() -> CpuClocks {
     use core::arch::x86_64::__cpuid;
     let v = __cpuid(0);
-    let intel = (v.ebx, v.edx, v.ecx) == (0x756e_6547, 0x4965_6e69, 0x6c65_746e); // "GenuineIntel"
-    let hypervisor = __cpuid(1).ecx & (1 << 31) != 0;
-    if !intel || v.eax < 0x15 { return CpuClocks { crystal_hz: None, tsc_hz: None, hypervisor }; }
+    let l1 = __cpuid(1);
+    let hypervisor = l1.ecx & (1 << 31) != 0;
+    if !apic_rules::is_genuine_intel(v.ebx, v.edx, v.ecx) || v.eax < 0x15 {
+        return CpuClocks { crystal_hz: None, tsc_hz: None, hypervisor };
+    }
     let l15 = __cpuid(0x15);
-    let (den, num) = (l15.eax as u64, l15.ebx as u64);
-    let base_hz = if v.eax >= 0x16 { (__cpuid(0x16).eax & 0xFFFF) as u64 * 1_000_000 } else { 0 };
-    let family_model = __cpuid(1).eax;
-    let model = ((family_model >> 4) & 0xF) | ((family_model >> 12) & 0xF0);
-    let family = (family_model >> 8) & 0xF;
-    let crystal_hz = if l15.ecx != 0 { Some(l15.ecx as u64) }
-        // Leaf 0x15 without the crystal: derive it from the base clock (Linux does too).
-        else if den != 0 && num != 0 && base_hz != 0 { Some(base_hz * den / num) }
-        // Skylake and Kaby Lake client parts report a ratio but no crystal: 24 MHz.
-        else if family == 6 && matches!(model, 0x4E | 0x5E | 0x8E | 0x9E) { Some(24_000_000) }
-        else { None };
-    let tsc_hz = match crystal_hz { Some(c) if den != 0 && num != 0 => Some(c * num / den), _ => (base_hz != 0).then_some(base_hz) };
-    CpuClocks { crystal_hz, tsc_hz, hypervisor }
+    let l16_eax = (v.eax >= 0x16).then(|| __cpuid(0x16).eax);
+    apic_rules::decode_intel_clocks(l1.eax, hypervisor, l15.eax, l15.ebx, l15.ecx, l16_eax)
 }
 
 /// LAPIC timer counts (divide 16) while `wait` runs, which says whether it measured
@@ -337,19 +294,18 @@ unsafe fn lapic_counts_over(lapic_ptr: *mut u32, wait: impl FnOnce() -> bool) ->
     use x86_64::instructions::interrupts;
     interrupts::disable();
     // Masked one-shot from the top: counts down without raising an interrupt.
-    lapic_ptr.offset(0x320 / 4).write_volatile(0x10000 | 0x20);
-    lapic_ptr.offset(0x380 / 4).write_volatile(0xFFFF_FFFF);
+    lapic_ptr.offset(apic_rules::LAPIC_LVT_TIMER_OFFSET).write_volatile(apic_rules::LAPIC_TIMER_MASKED_ONESHOT_VEC20);
+    lapic_ptr.offset(apic_rules::LAPIC_TIMER_INIT_OFFSET).write_volatile(0xFFFF_FFFF);
     let ok = wait();
-    let remaining = lapic_ptr.offset(0x390 / 4).read_volatile();
+    let remaining = lapic_ptr.offset(apic_rules::LAPIC_TIMER_CUR_OFFSET).read_volatile();
     interrupts::enable();
-    (ok && remaining < 0xFFFF_FFFE).then(|| 0xFFFF_FFFFu32.wrapping_sub(remaining).wrapping_add(1))
+    apic_rules::lapic_elapsed_counts(ok, remaining)
 }
 
 /// `ms` milliseconds by PIT channel 2 (one-shot); false if its output never went high.
 fn pit_wait(ms: u64) -> bool {
     use x86_64::instructions::port::Port;
-    const PIT_FREQ: u64 = 1_193_182;
-    let count = ((PIT_FREQ * ms) / 1000).min(65535) as u16;
+    let count = apic_rules::pit_channel2_count(ms);
     let mut pit_cmd: Port<u8> = Port::new(0x43);
     let mut pit_ch2: Port<u8> = Port::new(0x42);
     let mut spk: Port<u8> = Port::new(0x61);
@@ -375,52 +331,50 @@ fn pit_wait(ms: u64) -> bool {
 /// `ms` milliseconds by the TSC at `hz`.
 fn tsc_wait(hz: u64, ms: u64) -> bool {
     let start = unsafe { core::arch::x86_64::_rdtsc() };
-    let until = hz / 1000 * ms;
+    let until = apic_rules::tsc_wait_ticks(hz, ms);
     while unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) < until { core::hint::spin_loop(); }
     true
 }
 
-/// The periodic timer's period, microseconds (one tick).
-pub const TICK_US: u32 = 1000;
 /// Microseconds until this core's next timer tick, from the timer's current count.
 pub fn until_tick_us() -> u32 {
     let lapic = LAPIC_ADDR.load(core::sync::atomic::Ordering::Acquire) as *const u32;
     if lapic.is_null() { return 0; }
-    let per = TIMER_COUNT.load(core::sync::atomic::Ordering::Relaxed).max(1) as u64;
-    let left = unsafe { lapic.offset(0x390 / 4).read_volatile() } as u64;
-    (left * TICK_US as u64 / per).min(TICK_US as u64) as u32
+    let per = TIMER_COUNT.load(core::sync::atomic::Ordering::Relaxed);
+    let left = unsafe { lapic.offset(apic_rules::LAPIC_TIMER_CUR_OFFSET).read_volatile() };
+    apic_rules::until_tick_us(left, per)
 }
 
 /// Turn on this core's local APIC, for a core started after the boot core set it up.
-static TIMER_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1_000_000);
+static TIMER_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(apic_rules::FALLBACK_TICKS_PER_MS);
 /// This core's timer, at the rate core 0 measured.
 pub fn start_local_timer() {
     let lapic = LAPIC_ADDR.load(core::sync::atomic::Ordering::Acquire) as *mut u32;
     unsafe {
-        lapic.offset(0x3E0 / 4).write_volatile(0x3);
-        lapic.offset(0x320 / 4).write_volatile(0x20000 | 0x20);
-        lapic.offset(0x380 / 4).write_volatile(TIMER_COUNT.load(core::sync::atomic::Ordering::Acquire));
+        lapic.offset(apic_rules::LAPIC_TIMER_DIV_OFFSET).write_volatile(apic_rules::LAPIC_DIVIDE_BY_16);
+        lapic.offset(apic_rules::LAPIC_LVT_TIMER_OFFSET).write_volatile(apic_rules::LAPIC_TIMER_PERIODIC_VEC20);
+        lapic.offset(apic_rules::LAPIC_TIMER_INIT_OFFSET).write_volatile(TIMER_COUNT.load(core::sync::atomic::Ordering::Acquire));
     }
 }
 pub fn enable_local() {
     let lapic = LAPIC_ADDR.load(core::sync::atomic::Ordering::Acquire) as *mut u32;
     assert!(!lapic.is_null(), "SMP_NO_LAPIC");
     unsafe {
-        lapic.offset(0x080 / 4).write_volatile(0);
-        let svr = lapic.offset(0x0F0 / 4);
+        lapic.offset(apic_rules::LAPIC_TPR_OFFSET).write_volatile(0);
+        let svr = lapic.offset(apic_rules::LAPIC_SVR_OFFSET);
         svr.write_volatile(svr.read_volatile() | 0x1FF);
     }
 }
 pub fn local_id() -> u32 {
     let lapic = LAPIC_ADDR.load(core::sync::atomic::Ordering::Acquire) as *const u32;
-    unsafe { lapic.offset(0x020 / 4).read_volatile() >> 24 }
+    unsafe { lapic.offset(apic_rules::LAPIC_ID_OFFSET).read_volatile() >> 24 }
 }
 /// Fixed delivery to every core but this one.
 pub fn send_to_others(vector: u8) {
     let lapic = LAPIC_ADDR.load(core::sync::atomic::Ordering::Acquire) as *mut u32;
     unsafe {
-        while lapic.offset(0x300 / 4).read_volatile() & (1 << 12) != 0 { core::hint::spin_loop(); }
-        lapic.offset(0x300 / 4).write_volatile((0b11 << 18) | (1 << 14) | vector as u32);
+        wait_icr_idle(lapic, None);
+        lapic_write(lapic, apic_rules::LAPIC_ICR_LOW_OFFSET, apic_rules::icr_fixed_others(vector));
     }
 }
 /// An NMI to every core but this one: the machine is stopping, and they halt in the NMI
@@ -429,8 +383,8 @@ pub fn stop_others() {
     let lapic = LAPIC_ADDR.load(core::sync::atomic::Ordering::Acquire) as *mut u32;
     if lapic.is_null() { return; }
     unsafe {
-        for _ in 0..1_000_000 { if lapic.offset(0x300 / 4).read_volatile() & (1 << 12) == 0 { break; } core::hint::spin_loop(); }
-        lapic.offset(0x300 / 4).write_volatile((0b11 << 18) | (1 << 14) | (0b100 << 8));
+        wait_icr_idle(lapic, Some(1_000_000));
+        lapic_write(lapic, apic_rules::LAPIC_ICR_LOW_OFFSET, apic_rules::icr_nmi_others());
     }
 }
 /// Fixed delivery to one core. Core ids follow start order, so the table maps them.
@@ -438,8 +392,8 @@ pub fn send_to_core(core: u32, vector: u8) {
     let Some(id) = crate::smp::local_apic_of(core) else { return };
     let lapic = LAPIC_ADDR.load(core::sync::atomic::Ordering::Acquire) as *mut u32;
     x86_64::instructions::interrupts::without_interrupts(|| unsafe {
-        while lapic.offset(0x300 / 4).read_volatile() & (1 << 12) != 0 { core::hint::spin_loop(); }
-        lapic.offset(0x310 / 4).write_volatile(id << 24);
-        lapic.offset(0x300 / 4).write_volatile((1 << 14) | vector as u32);
+        wait_icr_idle(lapic, None);
+        lapic_write(lapic, apic_rules::LAPIC_ICR_HIGH_OFFSET, apic_rules::icr_dest_high(id));
+        lapic_write(lapic, apic_rules::LAPIC_ICR_LOW_OFFSET, apic_rules::icr_fixed_dest(vector));
     });
 }

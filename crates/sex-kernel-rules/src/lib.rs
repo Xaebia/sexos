@@ -17,6 +17,7 @@ pub mod paging_state;
 pub mod scheduler_deadline;
 pub mod scheduler_queue;
 pub mod self_wait;
+pub mod smp_mem_rules;
 pub mod task_ownership;
 pub mod va_allocator;
 pub mod views_rules;

@@ -3,6 +3,7 @@ use crate::pku;
 use super::allocator;
 use spin::Mutex;
 use lazy_static::lazy_static;
+use sex_kernel_rules::smp_mem_rules::mem_manager as mem_rules;
 
 pub struct BootInfoFrameAllocator {
     memory_map: &'static limine::request::MemmapResponse,
@@ -22,18 +23,15 @@ impl BootInfoFrameAllocator {
     /// Reject collision with the entire consumed prefix across usable memmap
     /// entries before data is zeroed; then exclude every page from future walks.
     pub fn reserve_boot_region(&mut self, physical: u64, length: u64) -> Result<(), &'static str> {
-        let mut remaining = self.next as u64;
+        let consumed = self.next as u64;
         let regions = self.memory_map.entries();
         self.owned_regions.reserve(physical, length, |range| {
-            for region in regions.iter().filter(|r| r.type_ == 0) {
-                let consumed = remaining.min(region.length / 4096);
-                if consumed != 0 && range.overlaps(crate::boot_frame_reservations::Range {
-                    start: region.base, end: region.base + consumed * 4096,
-                }) { return true; }
-                remaining -= consumed;
-                if remaining == 0 { break; }
-            }
-            false
+            mem_rules::consumed_prefix_overlaps(
+                consumed,
+                regions.iter().filter(|r| r.type_ == 0).map(|r| (r.base, r.length)),
+                range.start,
+                range.end,
+            )
         })
     }
 
@@ -51,38 +49,31 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
         if self.buddy {
             return crate::memory::allocator::GLOBAL_ALLOCATOR.alloc(0).map(|p| PhysFrame::containing_address(PhysAddr::new(p)));
         }
-        'next_candidate: loop {
         let regions = self.memory_map.entries();
-        let mut frame_index = 0usize;
-        for region in regions.iter().filter(|r| r.type_ == 0) {
-            let frames_in_region = (region.length / 4096) as usize;
-            if frame_index + frames_in_region > self.next {
-                let offset = self.next.saturating_sub(frame_index) as u64;
-                let phys_addr = region.base + offset * 4096;
-                self.next += 1;
-                if self.owned_regions.contains(phys_addr) { continue 'next_candidate; }
-                // AP1 diagnostic: record boot-frame allocation for overlap detection.
-                // PERF_LOG_NOISE_ABLATION_V1: first 4 lines, then power-of-two summaries
-                // (67790 per-event lines dominated serial volume; diag_record + reserve
-                // still run every call — logging gated only).
-                let n = self.next as u64;
-                if n <= 4 {
-                    crate::serial_println!("[kernel.mem.boot_frame.alloc] phys={:#x} idx={}",
-                        phys_addr, self.next);
-                } else if n & (n - 1) == 0 {
-                    crate::serial_println!("[perf.noise.summary] name=boot_frame.alloc count={} suppressed={}",
-                        n, n - 4);
-                }
-                crate::memory::allocator::diag_record_boot_frame(phys_addr);
-                // AP2 fix: reserve this frame in GLOBAL_ALLOCATOR metadata so the
-                // buddy allocator cannot reissue page-table frames as data/DMA buffers.
-                unsafe { crate::memory::allocator::GLOBAL_ALLOCATOR.reserve_frame(phys_addr); }
-                return Some(PhysFrame::containing_address(PhysAddr::new(phys_addr)));
+        let phys_addr = mem_rules::next_boot_frame(
+            &mut self.next,
+            regions.iter().filter(|r| r.type_ == 0).map(|r| (r.base, r.length)),
+            |phys| self.owned_regions.contains(phys),
+        )?;
+        // AP1 diagnostic: record boot-frame allocation for overlap detection.
+        // PERF_LOG_NOISE_ABLATION_V1: first 4 lines, then power-of-two summaries
+        // (67790 per-event lines dominated serial volume; diag_record + reserve
+        // still run every call — logging gated only).
+        let n = self.next as u64;
+        match mem_rules::boot_frame_log_kind(n) {
+            mem_rules::BootFrameLog::FirstFour => {
+                crate::serial_println!("[kernel.mem.boot_frame.alloc] phys={:#x} idx={}", phys_addr, self.next);
             }
-            frame_index += frames_in_region;
+            mem_rules::BootFrameLog::PowerOfTwoSummary => {
+                crate::serial_println!("[perf.noise.summary] name=boot_frame.alloc count={} suppressed={}", n, n - 4);
+            }
+            mem_rules::BootFrameLog::Quiet => {}
         }
-        return None;
-        }
+        crate::memory::allocator::diag_record_boot_frame(phys_addr);
+        // AP2 fix: reserve this frame in GLOBAL_ALLOCATOR metadata so the
+        // buddy allocator cannot reissue page-table frames as data/DMA buffers.
+        unsafe { crate::memory::allocator::GLOBAL_ALLOCATOR.reserve_frame(phys_addr); }
+        Some(PhysFrame::containing_address(PhysAddr::new(phys_addr)))
     }
 }
 
@@ -92,16 +83,23 @@ pub struct GlobalVas {
 }
 
 impl GlobalVas {
-    pub fn map_pku_range(&mut self, va: VirtAddr, size: u64, flags: PageTableFlags, pkey: u8) -> Result<(), &'static str> {
-        let start_page = x86_64::structures::paging::Page::<Size4KiB>::containing_address(va);
-        let end_page = x86_64::structures::paging::Page::<Size4KiB>::containing_address(va + size - 1u64);
-
-        for page in x86_64::structures::paging::Page::range_inclusive(start_page, end_page) {
-            let frame = self.frame_allocator.allocate_frame().ok_or("Out of memory")?;
+    fn map_range(
+        &mut self,
+        va: VirtAddr,
+        size: u64,
+        flags: PageTableFlags,
+        pkey: u8,
+        err: &'static str,
+        mut next_frame: impl FnMut(&mut BootInfoFrameAllocator) -> Result<PhysFrame, &'static str>,
+    ) -> Result<(), &'static str> {
+        use x86_64::structures::paging::{Mapper, Page};
+        let start_page = Page::<Size4KiB>::containing_address(va);
+        let end_page = Page::<Size4KiB>::containing_address(va + size - 1u64);
+        for page in Page::range_inclusive(start_page, end_page) {
+            let frame = next_frame(&mut self.frame_allocator)?;
             unsafe {
-                use x86_64::structures::paging::Mapper;
                 self.mapper.map_to(page, frame, flags, &mut self.frame_allocator)
-                    .map_err(|_| "Mapping failed")?.flush();
+                    .map_err(|_| err)?.flush();
                 pku::tag_virtual_address(page.start_address().as_u64(), pkey);
             }
         }
@@ -109,22 +107,19 @@ impl GlobalVas {
         Ok(())
     }
 
+    pub fn map_pku_range(&mut self, va: VirtAddr, size: u64, flags: PageTableFlags, pkey: u8) -> Result<(), &'static str> {
+        self.map_range(va, size, flags, pkey, "Mapping failed", |fa| {
+            fa.allocate_frame().ok_or("Out of memory")
+        })
+    }
+
     pub fn map_physical_range(&mut self, va: VirtAddr, pa: u64, size: u64, flags: PageTableFlags, pkey: u8) -> Result<(), &'static str> {
-        use x86_64::structures::paging::{Page, Mapper};
-        let start_page = Page::<Size4KiB>::containing_address(va);
-        let end_page   = Page::<Size4KiB>::containing_address(va + size - 1u64);
         let mut phys = pa & !0xFFF;
-        for page in Page::range_inclusive(start_page, end_page) {
+        self.map_range(va, size, flags, pkey, "FB map failed", |_| {
             let frame = PhysFrame::containing_address(PhysAddr::new(phys));
-            unsafe {
-                self.mapper.map_to(page, frame, flags, &mut self.frame_allocator)
-                    .map_err(|_| "FB map failed")?.flush();
-                pku::tag_virtual_address(page.start_address().as_u64(), pkey);
-            }
             phys += 4096;
-        }
-        crate::views::mapped(va.as_u64(), size);
-        Ok(())
+            Ok(frame)
+        })
     }
 }
 
@@ -157,33 +152,17 @@ pub fn init(memmap: &'static limine::request::MemmapResponse, hhdm_offset: u64) 
 
     // AP1 diagnostic: log all memory map entries
     for entry in entries.iter() {
-        let kind = match entry.type_ {
-            0 => "usable",
-            1 => "reserved",
-            2 => "acpi_reclaimable",
-            3 => "acpi_nvs",
-            4 => "bad_memory",
-            5 => "bootloader_reclaimable",
-            6 => "kernel_and_modules",
-            7 => "framebuffer",
-            _ => "unknown",
-        };
+        let kind = mem_rules::memmap_kind_name(entry.type_);
         crate::serial_println!("[kernel.mem.boot_frame.region] start={:#x} end={:#x} kind={}",
             entry.base, entry.base + entry.length, kind);
     }
 
     // Size metadata against highest *usable* physical address only.
     // Including non-usable high regions can over-allocate metadata and prevent allocator bootstrap.
-    let mut max_usable_phys_addr = 0u64;
-    for entry in entries.iter().filter(|e| e.type_ == 0) {
-        let end = entry.base + entry.length;
-        if end > max_usable_phys_addr {
-            max_usable_phys_addr = end;
-        }
-    }
-    let total_pages = (max_usable_phys_addr + 4095) / 4096;
-    let metadata_bytes = total_pages * core::mem::size_of::<crate::memory::allocator::PageMetadata>() as u64;
-    let metadata_pages = (metadata_bytes + 4095) / 4096;
+    let (total_pages, metadata_pages) = mem_rules::metadata_sizing(
+        entries.iter().filter(|e| e.type_ == 0).map(|e| (e.base, e.length)),
+        core::mem::size_of::<crate::memory::allocator::PageMetadata>() as u64,
+    );
 
     // Seed GLOBAL_ALLOCATOR (LockFreeBuddyAllocator) with remaining usable physical regions.
     // Use the actual BootInfoFrameAllocator cursor (frame_allocator.next), not a
@@ -193,26 +172,17 @@ pub fn init(memmap: &'static limine::request::MemmapResponse, hhdm_offset: u64) 
     // the boot frame allocator.
     let consumed_by_init = frame_allocator.next as u64;
     crate::serial_println!("[kernel.mem.global.skip.consumed_by_init] frames={}", consumed_by_init);
-    let mut plan = crate::boot_frame_reservations::BootstrapPlanner::new(
-        consumed_by_init, metadata_pages * 4096);
+    // The kept-stop pages split their region: neither the buddy nor the metadata
+    // may land on them, though the boot allocator counted them as it walked.
     let mut pending_regions = alloc::vec::Vec::new();
-    for entry in entries.iter().filter(|e| e.type_ == 0) {
-        let whole = crate::boot_frame_reservations::Range { start: entry.base, end: entry.base + entry.length };
-        // The kept-stop pages split their region: neither the buddy nor the metadata
-        // may land on them, though the boot allocator counted them as it walked.
-        let pieces = match pstore {
-            Some(p) if p.overlaps(whole) => [(whole.start, p.start - whole.start, false), (p.start, p.end - p.start, true), (p.end, whole.end - p.end, false)],
-            _ => [(whole.start, whole.end - whole.start, false), (0, 0, false), (0, 0, false)],
-        };
-        for (base, length, kept) in pieces {
-            if length == 0 { continue; }
-            if kept { plan.skip(length); continue; }
-            if let Some(free) = plan.region(base, length).expect("BOOT_MEMORY_PLAN_INVALID") {
-                pending_regions.push(free);
-            }
-        }
-    }
-    let metadata = plan.metadata.expect("BOOT_ALLOCATOR_METADATA_UNAVAILABLE");
+    let metadata = mem_rules::plan_bootstrap_regions(
+        entries.iter().filter(|e| e.type_ == 0).map(|e| (e.base, e.length)),
+        consumed_by_init,
+        metadata_pages * 4096,
+        pstore.map(|p| (p.start, p.end)),
+        |free| pending_regions.push(free),
+    )
+    .expect("BOOT_MEMORY_PLAN_INVALID");
     // Physical placement may be in a later region. Protect the actual interval,
     // never an equivalent page count from the current frame-allocator cursor.
     frame_allocator.reserve_boot_region(metadata.start, metadata.end - metadata.start)
@@ -256,48 +226,12 @@ pub unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static
 
 pub fn read_pte_flags(va: VirtAddr) -> Result<u64, &'static str> {
     use x86_64::registers::control::Cr3;
-    let hhdm = crate::HHDM_REQUEST
-        .response()
-        .ok_or("HHDM missing")?
-        .offset;
-
+    let hhdm = crate::HHDM_REQUEST.response().ok_or("HHDM missing")?.offset;
     let (cr3_frame, _) = Cr3::read();
-    let pml4 = (cr3_frame.start_address().as_u64() + hhdm) as *const u64;
-
-    let pml4_i = ((va.as_u64() >> 39) & 0x1ff) as usize;
-    let pdpt_i = ((va.as_u64() >> 30) & 0x1ff) as usize;
-    let pd_i = ((va.as_u64() >> 21) & 0x1ff) as usize;
-    let pt_i = ((va.as_u64() >> 12) & 0x1ff) as usize;
-
-    unsafe {
-        let pml4e = *pml4.add(pml4_i);
-        if (pml4e & 1) == 0 {
-            return Err("pml4e not present");
-        }
-        let pdpt = ((pml4e & 0x000f_ffff_ffff_f000) + hhdm) as *const u64;
-        let pdpte = *pdpt.add(pdpt_i);
-        if (pdpte & 1) == 0 {
-            return Err("pdpte not present");
-        }
-        if (pdpte & (1 << 7)) != 0 {
-            return Ok(pdpte);
-        }
-        let pd = ((pdpte & 0x000f_ffff_ffff_f000) + hhdm) as *const u64;
-        let pde = *pd.add(pd_i);
-        if (pde & 1) == 0 {
-            return Err("pde not present");
-        }
-        if (pde & (1 << 7)) != 0 {
-            return Ok(pde);
-        }
-        let pt = ((pde & 0x000f_ffff_ffff_f000) + hhdm) as *const u64;
-        let pte = *pt.add(pt_i);
-        if (pte & 1) == 0 {
-            return Err("pte not present");
-        }
-        // User and write hold only where every level grants them, as the CPU sees it:
-        // a closed span (`program_tenancy`) leaves its leaves set.
-        Ok(pte & (pml4e & pdpte & pde | !0b110))
-    }
+    // User and write hold only where every level grants them, as the CPU sees it:
+    // a closed span (`program_tenancy`) leaves its leaves set.
+    mem_rules::walk_pte_flags(va.as_u64(), cr3_frame.start_address().as_u64(), |table_phys, idx| unsafe {
+        *((table_phys + hhdm) as *const u64).add(idx)
+    })
 }
 
