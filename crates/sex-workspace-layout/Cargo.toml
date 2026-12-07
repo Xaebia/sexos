@@ -1,0 +1,9 @@
+[package]
+name = "sex-workspace-layout"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Mixed-DPI multi-monitor layout manager and deterministic audio sink/mic auto-router"
+
+[lib]
+path = "src/lib.rs"
