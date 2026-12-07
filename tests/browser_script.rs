@@ -371,7 +371,7 @@ fn number_formatting_regex_exec_and_object_helpers() {
     assert_eq!(out("document.write((1234.5).toLocaleString(), ' ', (-1234567.891).toLocaleString(), ' ', (0.0004).toLocaleString(), ' ', (12.345).toPrecision(3), ' ', (123456).toPrecision(2), ' ', (0.000001234).toPrecision(2), ' ', (9.99).toPrecision(2), ' ', (0).toPrecision(3))").unwrap(), "1234.5 -1234567.891 0.0004 12.3 1.2e+5 0.0000012 10 0.00");
     assert_eq!(out(r"var re = /(\w)(\d)/g; var m; var t = ''; while ((m = re.exec('a1 b2')) !== null) t += m[1] + re.lastIndex; document.write(t, re.lastIndex, ' ', /x(y)/.exec('axy'), ' ', [...'a1b2'.matchAll(/(\w)(\d)/g)].map(m => m[2]).join('+'))").unwrap(), "a2b50 xy,y 1+2");
     assert_eq!(out("document.write('b'.localeCompare('a'), ['b', 'a', 'C', 'A'].sort((x, y) => x.localeCompare(y)))").unwrap(), "1A,C,a,b");
-    assert_eq!(out("var o = Object.freeze({a: 1}); o.a = 2; o.b = 3; var a = [7, 8]; var t = ''; for (const [i, v] of a.entries()) t += i + '' + v; document.write(o.a, o.b, Object.isFrozen(o), ' ', Number.MAX_SAFE_INTEGER, ' ', t, a.keys(), ' ', ({a: 1}).hasOwnProperty('a'), Object.hasOwn({k: 0}, 'z'))").unwrap(), "1undefinedtrue 9007199254740991 07180,1 truefalse");
+    assert_eq!(out("var o = Object.freeze({a: 1}); try { o.a = 2; } catch (e) {} try { o.b = 3; } catch (e) {} var a = [7, 8]; var t = ''; for (const [i, v] of a.entries()) t += i + '' + v; document.write(o.a, o.b, Object.isFrozen(o), ' ', Number.MAX_SAFE_INTEGER, ' ', t, [...a.keys()], ' ', ({a: 1}).hasOwnProperty('a'), Object.hasOwn({k: 0}, 'z'))").unwrap(), "1undefinedtrue 9007199254740991 07180,1 truefalse");
 }
 
 #[test]
