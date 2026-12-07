@@ -366,16 +366,22 @@ fn cstates(aml: &Aml, cpu: &AmlName) -> (Vec<(u8, u16, u32)>, Option<CstDiag>) {
 }
 
 /// Evaluates processor `_OSC` (or `_PDC` fallback) on ACPI processor objects so Intel
-/// `CpuSsdt` firmware dynamically loads `Cpu0Cst` / `Cpu0Ist` / `ApCst` SSDTs via AML `Load`
-/// before `_CST` is queried (matching Linux `acpi_processor_osc` / `acpi_processor_set_pdc`
-/// with `ACPI_PDC_C_C2C3_FFH` and friends, `0x1BFF`).
+/// `CpuSsdt` firmware dynamically loads `Cpu0Cst` / `ApCst` SSDTs via AML `Load` before
+/// `_CST` is queried. Advertises ONLY `ACPI_PROC_CAP_C_CAPABILITY_SMP` (`0x031A`) from
+/// Linux `include/acpi/proc_cap_intel.h` (used by `arch_acpi_set_proc_cap_bits()` in
+/// `arch/x86/include/asm/acpi.h`), omitting P-state, HWP, and T-state/throttling bits
+/// so firmware does not expect SexOS to manage `Cpu0Ist`/`Cpu0Hwp`/`Cpu0Tst`.
+/// A failed `_OSC`/`_PDC` or `Load` only logs and falls back without panicking `sexacpi`.
 fn processor_osc(aml: &Aml, cpus: &[AmlName]) {
     // Intel processor _OSC UUID: 4077A616-290C-47BE-9EBD-D87058713953 (mixed-endian).
     const UUID: [u8; 16] = [0x16, 0xA6, 0x77, 0x40, 0x0C, 0x29, 0xBE, 0x47, 0x9E, 0xBD, 0xD8, 0x70, 0x58, 0x71, 0x39, 0x53];
-    // ACPI_PDC_P_FFH(0x1) | C1_HALT(0x2) | T_FFH(0x4) | SMP_C1PT(0x8) | SMP_C2C3(0x10)
-    // | SMP_P_SWCOORD(0x20) | SMP_C_SWCOORD(0x40) | SMP_T_SWCOORD(0x80) | C1_FFH(0x100)
-    // | C2C3_FFH(0x200) | SMP_P_HWCOORD(0x800) | COLLAB_PROC_PERF(0x1000).
-    const CAPS: u32 = 0x1BFF;
+    // Linux include/acpi/proc_cap_intel.h: ACPI_PROC_CAP_C_CAPABILITY_SMP
+    //   0x0002 = ACPI_PROC_CAP_C_C1_HALT   (C1 via HLT)
+    //   0x0008 = ACPI_PROC_CAP_SMP_C1PT    (SMP C1)
+    //   0x0010 = ACPI_PROC_CAP_SMP_C2C3    (SMP C2/C3)
+    //   0x0100 = ACPI_PROC_CAP_C_C1_FFH    (C1 via MWAIT/FFH)
+    //   0x0200 = ACPI_PROC_CAP_C_C2C3_FFH  (C2/C3 via MWAIT/FFH)
+    const CAPS: u32 = 0x0002 | 0x0008 | 0x0010 | 0x0100 | 0x0200; // 0x031A
     for (idx, cpu) in cpus.iter().enumerate() {
         let mut osc_buf = [0u8; 8];
         osc_buf[4..8].copy_from_slice(&CAPS.to_le_bytes());
@@ -385,23 +391,34 @@ fn processor_osc(aml: &Aml, cpus: &[AmlName]) {
             WrappedObject::new(Object::Integer(2)),
             WrappedObject::new(Object::Buffer(osc_buf.to_vec())),
         ];
-        if let Some(res) = eval(aml, cpu, "_OSC", osc_args) {
-            if idx == 0 {
-                let status = if let Object::Buffer(b) = &*res {
-                    if b.len() >= 4 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { 0 }
-                } else { 0 };
-                serial_println!("[sexacpi.cpu.osc] cpu={} method=_OSC ok=1 caps={:#x} status={:#x}", cpu, CAPS, status);
+        match eval_result(aml, cpu, "_OSC", osc_args) {
+            Ok(Some(res)) => {
+                if idx == 0 {
+                    let status = if let Object::Buffer(b) = &*res {
+                        if b.len() >= 4 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { 0 }
+                    } else { 0 };
+                    serial_println!("[sexacpi.cpu.osc] cpu={} method=_OSC ok=1 caps={:#x} status={:#x}", cpu, CAPS, status);
+                }
+                continue;
             }
-            continue;
+            Err(e) => {
+                if idx == 0 {
+                    serial_println!("[sexacpi.cpu.osc] cpu={} method=_OSC ok=0 caps={:#x} err={:?}", cpu, CAPS, e);
+                }
+                continue;
+            }
+            Ok(None) => {}
         }
         let mut pdc_buf = [0u8; 12];
         pdc_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
         pdc_buf[4..8].copy_from_slice(&1u32.to_le_bytes());
         pdc_buf[8..12].copy_from_slice(&CAPS.to_le_bytes());
         let pdc_args = alloc::vec![WrappedObject::new(Object::Buffer(pdc_buf.to_vec()))];
-        let ok = eval(aml, cpu, "_PDC", pdc_args).is_some();
-        if idx == 0 {
-            serial_println!("[sexacpi.cpu.osc] cpu={} method=_PDC ok={} caps={:#x}", cpu, ok as u8, CAPS);
+        match eval_result(aml, cpu, "_PDC", pdc_args) {
+            Ok(Some(_)) if idx == 0 => serial_println!("[sexacpi.cpu.osc] cpu={} method=_PDC ok=1 caps={:#x}", cpu, CAPS),
+            Ok(None) if idx == 0 => serial_println!("[sexacpi.cpu.osc] cpu={} method=none ok=0 caps={:#x}", cpu, CAPS),
+            Err(e) if idx == 0 => serial_println!("[sexacpi.cpu.osc] cpu={} method=_PDC ok=0 caps={:#x} err={:?}", cpu, CAPS, e),
+            _ => {}
         }
     }
 }
