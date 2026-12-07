@@ -26,6 +26,7 @@
 use super::acpi::stall_us;
 use crate::pci_power::Hw;
 use crate::serial_println;
+use alloc::string::String;
 use alloc::vec::Vec;
 pub use sex_pcipm::Bdf;
 use sex_pcipm::{pm, Config};
@@ -52,6 +53,29 @@ fn bridge_forwards(b: Bdf, pa: u64) -> bool {
     let base = ((p & 0xFFF0) as u64) << 16 | if wide { (rd(b, 0x28) as u64) << 32 } else { 0 };
     let limit = ((p & 0xFFF0_0000) as u64 | 0xF_FFFF) | if wide { (rd(b, 0x2C) as u64) << 32 } else { 0 };
     base <= limit && (base..=limit).contains(&pa)
+}
+
+/// The GPU's chip, from its own PMC_BOOT_0 register (BAR0 + 0). Read only when BAR0 is
+/// below 4 GiB, memory decode is on and the kernel's direct map covers it.
+fn nvidia_chip(gpu: Bdf, hhdm: u64) -> Option<(u32, &'static str)> {
+    let bar = rd(gpu, 0x10);
+    if bar & 1 != 0 || (bar >> 1) & 3 == 2 && rd(gpu, 0x14) != 0 { return None; }
+    let pa = (bar & 0xFFFF_FFF0) as u64;
+    if pa == 0 || rd(gpu, 0x04) & 2 == 0 { return None; }
+    let va = hhdm + pa;
+    let flags = crate::memory::manager::read_pte_flags(x86_64::VirtAddr::new(va)).ok()?;
+    if flags & 1 == 0 { return None; }
+    let boot0 = unsafe { core::ptr::read_volatile(va as *const u32) };
+    if boot0 == u32::MAX || boot0 == 0 { return None; }
+    let chip = (boot0 >> 20) & 0x1FF;
+    let label = match chip {
+        0x162 => "TU102", 0x164 => "TU104", 0x166 => "TU106", 0x167 => "TU117", 0x168 => "TU116",
+        0x170 => "GA100", 0x172 => "GA102", 0x173 => "GA103", 0x174 => "GA104", 0x176 => "GA106", 0x177 => "GA107",
+        0x192 => "AD102", 0x193 => "AD103", 0x194 => "AD104", 0x196 => "AD106", 0x197 => "AD107",
+        0x1B2 => "GB202", 0x1B3 => "GB203", 0x1B5 => "GB205", 0x1B6 => "GB206", 0x1B7 => "GB207",
+        _ => "unknown",
+    };
+    Some((chip, label))
 }
 
 // ── State kept for `power_on` ─────────────────────────────────────────────
@@ -96,10 +120,9 @@ pub fn init(nvidia_driven: bool) {
     for d in all.iter().filter(|d| d.class >> 8 == 0x03 && d.at.func == 0) {
         let gpu = d.at;
         let name = w::gpu_product(d.vendor, d.device);
-        serial_println!(
-            "[gpu.found] at={} vendor={:04x} device={:04x} class={:04x} name=\"{}\"",
-            gpu, d.vendor, d.device, d.class, name
-        );
+        let chip = if d.vendor == 0x10DE { nvidia_chip(gpu, hhdm) } else { None };
+        serial_println!("[gpu.found] at={} vendor={:04x} device={:04x} class={:04x} name=\"{}\" chip={}", gpu, d.vendor, d.device, d.class,
+            name, chip.map_or(String::from("unread"), |(c, l)| alloc::format!("{}:{:#x}", l, c)));
         // The bridges above it, root port first.
         let mut chain = Vec::new();
         let mut bus = gpu.bus;
