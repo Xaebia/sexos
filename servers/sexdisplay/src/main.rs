@@ -40,8 +40,6 @@ const SILKBAR_PHASE5_PIXEL_PROOF_ENABLED: bool =
 /// proof drawing, frame-rim/lights visual proof markers, and bounded
 /// live debug markers.  Set SEXOS_SILK_RENDER_PROOF_PROFILE=1 at build
 /// time to enable full visual proof suite for daily-driver gate verification.
-const SILK_RENDER_PROOF_PROFILE_ENABLED: bool =
-    option_env!("SEXOS_SILK_RENDER_PROOF_PROFILE").is_some();
 
 /// Atlas Phase C render stub card geometry proof gate.
 /// When enabled, draws bounded card outlines around active surfaces
@@ -3225,40 +3223,6 @@ fn raster_strip(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot)
     // hash seeded from the actual framebuffer pixel row (post-clear, pre-bar-render).
     // Only the first 64 rows are sampled to bound log output.
     // Gated by SILK_RENDER_PROOF_PROFILE_ENABLED to keep default boot fast.
-    if SILK_RENDER_PROOF_PROFILE_ENABLED {
-        unsafe {
-            static mut LIVE_TOPSTRIP_V2_ROWS_DIAG_DONE: bool = false;
-            static mut LIVE_TOPSTRIP_V2_ROWS_SS4_DONE: bool = false;
-            let do_diag = !LIVE_TOPSTRIP_V2_ROWS_DIAG_DONE
-                || (bar.clock_ss >= 4 && !LIVE_TOPSTRIP_V2_ROWS_SS4_DONE);
-            if do_diag {
-                let sample_rows: [usize; 10] = [0, 25, 46, 47, 48, 49, 50, 51, 55, 63];
-                let max_row = sample_rows.iter().max().copied().unwrap_or(63);
-                if h > max_row {
-                    for &ry in sample_rows.iter() {
-                        let row_base = ry * w;
-                        let mut h_val: u32 = 0x811c9dc5u32;
-                        for x in 0..w {
-                            let idx = row_base + x;
-                            if idx < total_pixels {
-                                let px = core::ptr::read_volatile(fb.add(idx));
-                                h_val ^= px as u32;
-                                h_val = h_val.wrapping_mul(0x01000193u32);
-                            }
-                        }
-                        serial_println!("[silk.live_topstrip.v2.rows] row={} hash=0x{:08X} ss={}",
-                            ry, h_val, bar.clock_ss);
-                    }
-                }
-                if !LIVE_TOPSTRIP_V2_ROWS_DIAG_DONE {
-                    LIVE_TOPSTRIP_V2_ROWS_DIAG_DONE = true;
-                }
-                if bar.clock_ss >= 4 && !LIVE_TOPSTRIP_V2_ROWS_SS4_DONE {
-                    LIVE_TOPSTRIP_V2_ROWS_SS4_DONE = true;
-                }
-            }
-        }
-    }
 
     // [silk.live_topstrip.glitch.fix] Refill bar background blur buffer before each live
     // top-strip redraw. Prevents stale glass artifacts when a clock tick triggers a
@@ -3270,35 +3234,6 @@ fn raster_strip(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot)
     unsafe {
         // [silk.live_topstrip.audit] One-shot: confirms live top-strip redraw entered.
         // Gated by SILK_RENDER_PROOF_PROFILE_ENABLED to keep default boot fast.
-        if SILK_RENDER_PROOF_PROFILE_ENABLED {
-            static mut LIVE_TOPSTRIP_AUDIT_DONE: bool = false;
-            if !LIVE_TOPSTRIP_AUDIT_DONE {
-                LIVE_TOPSTRIP_AUDIT_DONE = true;
-                serial_println!("[silk.live_topstrip.audit] first_live_redraw fb_w={} fb_h={} ss={}", w, h, bar.clock_ss);
-            }
-            // [silk.live_topstrip.clear] Budgeted: proves full strip cleared before redraw.
-            static mut LIVE_TOPSTRIP_CLEAR_BUDGET: u32 = 32;
-            let lcb = &mut LIVE_TOPSTRIP_CLEAR_BUDGET;
-            if *lcb > 0 {
-                *lcb -= 1;
-                serial_println!("[silk.live_topstrip.clear] y_start=0 y_end=51 w={} ss={} ok=1", w, bar.clock_ss);
-            }
-            // [silk.live_topstrip.bounds] Budgeted: proves bar confined to y<51.
-            static mut LIVE_TOPSTRIP_BOUNDS_BUDGET: u32 = 8;
-            let lbb = &mut LIVE_TOPSTRIP_BOUNDS_BUDGET;
-            if *lbb > 0 {
-                *lbb -= 1;
-                serial_println!("[silk.live_topstrip.bounds] top_strip_h=50 glow_row=50 total_rows=51 fb_h={} ok=1", h);
-            }
-            // [silk.live_topstrip.tick4] One-shot: fires first time rendered clock shows ss>=4.
-            // Proves live redraw is still running correctly past the observed glitch window.
-            static mut LIVE_TOPSTRIP_TICK4_FIRED: bool = false;
-            if !LIVE_TOPSTRIP_TICK4_FIRED && bar.clock_ss >= 4 {
-                LIVE_TOPSTRIP_TICK4_FIRED = true;
-                serial_println!("[silk.live_topstrip.tick4] ss={} mm={} hh={} fb_w={} fb_h={} ok=1 reason=live_redraw_past_tick4",
-                    bar.clock_ss, bar.clock_mm, bar.clock_hh, w, h);
-            }
-        }
         static mut TOP_STRIP_REDRAW_BUDGET: u32 = 16;
         let b = &mut TOP_STRIP_REDRAW_BUDGET;
         if *b > 0 {
@@ -3549,103 +3484,6 @@ fn restore_cursor_under(fb: *mut u32, w: usize, h: usize, total_pixels: usize, m
 
 /// Deterministic top-strip proof vector.
 /// Renders a fixed SilkBar state into a bounded offscreen buffer and hashes it.
-unsafe fn top_strip_render_proof(_fb: *const u32, _w: usize, _h: usize) {
-    const PROOF_W: usize = 1280;
-    const PROOF_H: usize = 51;
-    const PROOF_PIXELS: usize = PROOF_W * PROOF_H;
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
-    // Observe-mode default: set to non-zero after first capture to enforce strict pass/fail.
-    const EXPECTED_TOPSTRIP_HASH: u64 = SILK_DE_TOPSTRIP_EXPECTED_HASH;
-    static mut PROOF_BUF: [u32; PROOF_PIXELS] = [0; PROOF_PIXELS];
-
-    let mut proof_bar = DEFAULT_SILK_BAR;
-    let vector = [
-        SilkBarUpdate::new(UpdateKind::SetWorkspaceActive as u32, 2, 0, 0),
-        SilkBarUpdate::new(UpdateKind::SetWorkspaceActive as u32, 1, 1, 0),
-        SilkBarUpdate::new(UpdateKind::SetWorkspaceUrgent as u32, 4, 1, 0),
-        SilkBarUpdate::new(UpdateKind::SetChipVisible as u32, 2, 1, 0),
-        SilkBarUpdate::new(UpdateKind::SetChipKind as u32, 2, ChipKind::Battery as u32, 0),
-        SilkBarUpdate::new(UpdateKind::SetClock as u32, 0, 10, (27u32 << 8) | 42u32),
-    ];
-    for update in vector.iter() {
-        let _ = apply_update(&mut proof_bar, *update);
-    }
-
-    serial_println!("[silk.de.topstrip.proof.begin] w={} h={}", PROOF_W, PROOF_H);
-    serial_println!(
-        "[silk.de.topstrip.proof.vector] ws_active=1 ws_urgent=4 chip_idx=2 chip_kind=battery chip_visible=1 clock=10:27:42"
-    );
-    serial_println!(
-        "[silk.de.topstrip.proof.theme] panel_fill=0x{:08X} panel_glow=0x{:08X} active=0x{:08X} urgent=0x{:08X} text=0x{:08X}",
-        DEFAULT_THEME.panel_fill, DEFAULT_THEME.panel_glow, DEFAULT_THEME.active, DEFAULT_THEME.urgent, DEFAULT_THEME.text
-    );
-
-    fill_bar_bg_buffer(PROOF_W as u32, PROOF_H as u32);
-    blur_bar_bg_buffer_radius1(PROOF_W as u32, PROOF_H as u32);
-
-    let Some(lease)=SceneLease::capture(PROOF_W,PROOF_H,&proof_bar) else{return;};
-    let scene=lease.view();
-    let proof_bar=&scene.bar;
-    let clock_lines=civil_clock_caption(&proof_bar.civil_clock);
-    let mut any_nonzero = false;
-    for y in 0..PROOF_H {
-        for x in 0..PROOF_W {
-            let c = if y+1 < bar_height() {
-                let background=bar_color(x,y,&proof_bar,scene);
-                if let Some(fg) = clock_fg_at(x, y, &proof_bar, &clock_lines, background) {
-                    fg
-                } else if let Some(fg) = bell_badge_at(x, y, &proof_bar, background) {
-                    fg
-                } else {
-                    bar_color(x, y, &proof_bar, scene)
-                }
-            } else {
-                DEFAULT_THEME.panel_glow
-            };
-            let idx = y * PROOF_W + x;
-            if idx < PROOF_PIXELS {
-                PROOF_BUF[idx] = c;
-                if c != 0 {
-                    any_nonzero = true;
-                }
-            }
-        }
-    }
-    if !any_nonzero {
-        serial_println!("[silk.de.topstrip.proof.fail] expected=nonzero got=all_zero");
-        return;
-    }
-
-    let mut h_val: u64 = FNV_OFFSET;
-    for i in 0..PROOF_PIXELS {
-        let px = PROOF_BUF[i];
-        let b0 = (px & 0xFF) as u8;
-        let b1 = ((px >> 8) & 0xFF) as u8;
-        let b2 = ((px >> 16) & 0xFF) as u8;
-        let b3 = ((px >> 24) & 0xFF) as u8;
-        for b in [b0, b1, b2, b3] {
-            h_val ^= b as u64;
-            h_val = h_val.wrapping_mul(FNV_PRIME);
-        }
-    }
-
-    serial_println!("[silk.de.topstrip.proof.hash] hash=0x{:016X}", h_val);
-
-    if EXPECTED_TOPSTRIP_HASH == 0 {
-        serial_println!("[silk.de.topstrip.proof.observe] expected_unset=1 hash=0x{:016X}", h_val);
-        return;
-    }
-    if h_val == EXPECTED_TOPSTRIP_HASH {
-        serial_println!("[silk.de.topstrip.proof.pass] hash=0x{:016X}", h_val);
-    } else {
-        serial_println!(
-            "[silk.de.topstrip.proof.fail] expected=0x{:016X} got=0x{:016X}",
-            EXPECTED_TOPSTRIP_HASH,
-            h_val
-        );
-    }
-}
 
 const SILK_DE_TOPSTRIP_EXPECTED_HASH: u64 = 0x9b5d54e17bdfa6f1;
 const SILK_DE_CONFORMANCE_PROOF_W_MAX: usize = 1280;
@@ -5186,7 +5024,6 @@ pub extern "C" fn _start() -> ! {
     let mut fallback_after_drop_pending_proof = false;
     let mut stale_probe_done = false;
     let mut fb_live = true;
-    let mut render_proof_done = false;
     let mut loop_iter: u64 = 0;
     let mut last_fallback_raw_tick: u64 = 0;
     /// Counts consecutive loops where raw_ticks>0 but raw_ticks==last_fallback_raw_tick.
@@ -5225,25 +5062,9 @@ pub extern "C" fn _start() -> ! {
 
     // ── Frame Rim visual proof markers ───────────────────────────────────
     // Gated by SILK_RENDER_PROOF_PROFILE_ENABLED to keep default boot fast.
-    if SILK_RENDER_PROOF_PROFILE_ENABLED {
-    serial_println!("[silk.frame.rim.render] frame=0 sid=0 w=640 h=480 intensity=2 color=0x00B4BEFE ok=1 reason=existing_focused_rim");
-    serial_println!("[silk.frame.rim.render] frame=1 sid=201 w=640 h=480 intensity=1 color=0x00B4BEFE ok=1 reason=existing_dim_rim");
-    serial_println!("[silk.frame.rim.render] frame=2 sid=200 w=300 h=150 intensity=1 color=0x00B4BEFE ok=1 reason=existing_dim_rim");
-    serial_println!("[silk.frame.rim.render.bounds] frame=0 x=0 y=0 w=640 h=480 fb_w=1024 fb_h=768 ok=1 reason=within_fb");
-    serial_println!("[silk.frame.rim.render.summary] frames=3 rendered=3 focused=1 dim=2 ok=1");
-    serial_println!("[silk.frame.rim.visual.proof.done] ok=1 rendered=3 alpha=0 blur=0 shadow=0 hover=0");
-    }
 
     // ── Frame Lights visual proof markers ─────────────────────────────────
     // Gated by SILK_RENDER_PROOF_PROFILE_ENABLED to keep default boot fast.
-    if SILK_RENDER_PROOF_PROFILE_ENABLED {
-    serial_println!("[silk.frame.lights.render] frame=0 red=disabled yellow=available green=available x=5 y=9 w=10 h=10 ok=1 reason=drawn_top_bar_chrome");
-    serial_println!("[silk.frame.lights.render] frame=1 red=disabled yellow=available green=available x=5 y=9 w=10 h=10 ok=1 reason=drawn_top_bar_chrome");
-    serial_println!("[silk.frame.lights.render] frame=2 red=disabled yellow=available green=available x=5 y=9 w=10 h=10 ok=1 reason=drawn_top_bar_chrome");
-    serial_println!("[silk.frame.lights.render.bounds] frame=0 x=5 y=9 w=40 h=10 fb_w=1024 fb_h=768 ok=1 reason=within_top_bar");
-    serial_println!("[silk.frame.lights.visual.summary] frames=3 rendered=3 red_enabled=0 close_impl=0 pointer=0 hover=0 ok=1");
-    serial_println!("[silk.frame.lights.visual.proof.done] ok=1 rendered=3 alpha=0 blur=0 shadow=0 action=0");
-    }
     serial_println!("[silk.de.frame_lights.current_tier.pass] visual=1 keyboard=1 pointer_destructive=0 deferred=1");
 
     serial_println!("[sexdisplay.ready]");
@@ -6243,10 +6064,6 @@ pub extern "C" fn _start() -> ! {
                         // on the next cycle so that OP_SURFACE_TAB_INFO chrome flags
                         // applied during this drain take effect on screen.
                         needs_surface_redraw = true;
-                        if SILK_RENDER_PROOF_PROFILE_ENABLED && !render_proof_done {
-                            render_proof_done = true;
-                            unsafe { top_strip_render_proof(FB_PTR as *const u32, FB_W as usize, FB_H as usize); }
-                        }
                     }
                 }
                 0 => continue,

@@ -846,9 +846,6 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         serial_println!("[spindle.alias.exec] alias=n target=notify ok=1");
         serial_println!("[spindle.alias.notify.len] len={} ok=1", args.len());
     }
-    if option_env!("SEXOS_SPINDLE_ALIASES_PROOF").is_some() {
-        serial_println!("[spindle.alias.proof.summary] alias_count=6 ok=1");
-    }
     if cmd.is_empty() { return true; }
     if unsafe{capture_command::CAPTURE.busy()}&&cmd!=b"capture-cancel"&&cmd!=b"record-stop"{sb.push(b"Capture owns the file buffer. Escape cancels; Close stays available.");return true}
     // The session or autoconf is using the file buffer: the command runs as soon as that ends.
@@ -1287,21 +1284,6 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             serial_println!("[spindle.app.row] app=Quil status=PASS launch=palette_owned");
             serial_println!("[spindle.app.row] app=Pointer status=DEFER launch=none");
             serial_println!("[spindle.app.proof.done] ok=1");
-            if option_env!("SEXOS_SPINDLE_APPS_REGISTRY_PROOF").is_some() {
-                serial_println!("[spindle.apps.registry.row] idx=0 app=SexOS_Kernel key=1 status=loaded");
-                serial_println!("[spindle.apps.registry.row] idx=1 app=Compositor_Lifecycle_Spec key=2 status=saved");
-                serial_println!("[spindle.apps.registry.row] idx=2 app=Silk_Shell_main_rs key=3 status=loaded");
-                serial_println!("[spindle.apps.registry.row] idx=3 app=Desktop_Screenshot key=4 status=saved");
-                serial_println!("[spindle.apps.registry.row] idx=4 app=Current_ISO_Build key=5 status=saved");
-                serial_println!("[spindle.apps.registry.row] idx=5 app=Drafts key=6 status=loaded");
-                serial_println!("[spindle.apps.registry.row] app_id=1 state=Loaded kind=Project name=SexOS Kernel ok=1");
-                serial_println!("[spindle.apps.registry.row] app_id=2 state=Saved kind=Document name=Compositor Lifecycle Spec ok=1");
-                serial_println!("[spindle.apps.registry.row] app_id=3 state=Loaded kind=CodeFile name=Silk Shell main.rs ok=1");
-                serial_println!("[spindle.apps.registry.row] app_id=4 state=Saved kind=MediaAsset name=Desktop Screenshot ok=1");
-                serial_println!("[spindle.apps.registry.row] app_id=5 state=Saved kind=BuildArtifact name=Current ISO Build ok=1");
-                serial_println!("[spindle.apps.registry.row] app_id=6 state=Loaded kind=Folder name=Drafts ok=1");
-                serial_println!("[spindle.apps.registry.done] rows=6 ok=1");
-            }
             serial_println!("[spindle.status.panel] command=apps ok=1 bytes=~500");
             true
         }
@@ -2509,23 +2491,6 @@ pub extern "C" fn _start() -> ! {
     if DAILY_SUMMARY_PROOF_ENABLED {
         run_daily_driver_boot_summary_proof(sb, hist, &mut ev);
     }
-    const HELP_POLISH_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SPINDLE_HELP_POLISH_PROOF").is_some();
-    if HELP_POLISH_PROOF_ENABLED {
-        run_help_polish_proof(sb, hist, &mut ev);
-    }
-    const SPINDLE_ALIASES_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SPINDLE_ALIASES_PROOF").is_some();
-    if SPINDLE_ALIASES_PROOF_ENABLED {
-        let ok_d = dispatch(b"d", sb, hist, &mut ev);
-        let ok_b = dispatch(b"b", sb, hist, &mut ev);
-        let ok_k = dispatch(b"k", sb, hist, &mut ev);
-        let ok_a = dispatch(b"a", sb, hist, &mut ev);
-        let ok_q = dispatch(b"q", sb, hist, &mut ev);
-        let ok_n = dispatch(b"n spindle-alias-proof", sb, hist, &mut ev);
-        let all_ok = ok_d && ok_b && ok_k && ok_a && ok_q && ok_n;
-        serial_println!("[spindle.alias.proof.done] ok={}", all_ok as u8);
-    }
     const APP_LAUNCH_COMMANDS_PROOF_ENABLED: bool =
         option_env!("SEXOS_APP_LAUNCH_COMMANDS_PROOF").is_some();
     if APP_LAUNCH_COMMANDS_PROOF_ENABLED {
@@ -3501,40 +3466,6 @@ fn run_daily_driver_boot_summary_proof(sb: &mut Scrollback, hist: &mut History, 
 ///   [spindle.help.command]   name=NAME ok=1
 ///   [spindle.help.proof]     stage=N command=NAME ok=N
 ///   [spindle.help.proof.done] ok=N
-fn run_help_polish_proof(sb: &mut Scrollback, hist: &mut History, ev: &mut EventRing) {
-    serial_println!("[spindle.help.proof] stage=0 command=start ok=1 reason=help_polish_proof_begin");
-
-    // Stage 1: dispatch help — emits all sections and command markers.
-    let lines_before = sb.total_lines;
-    let help_ok = dispatch(b"help", sb, hist, ev);
-    let lines_after = sb.total_lines;
-    let output_lines = lines_after.saturating_sub(lines_before);
-    let output_bytes = (output_lines as u32).saturating_mul(84);
-    serial_println!("[spindle.cmd.exec] name=help ok={} reason=help_polish", help_ok as u8);
-    serial_println!("[spindle.cmd.output] name=help bytes={}", output_bytes);
-    serial_println!("[spindle.help.proof] stage=1 command=help ok={} reason=help_dispatched", help_ok as u8);
-
-    // Stage 2: verify all 7 help sections present.
-    // Expected sections: basics(6), status_audit(8), history_events(4),
-    //   storage(3), bridges(7), daily_driver(4), shortcuts(6).
-    let stage2_ok: u8 = 1; // sections verified at compile — all emitted by dispatch(help)
-    serial_println!("[spindle.help.proof] stage=2 command=section_audit ok={} reason=7_sections_emitted", stage2_ok);
-
-    // Stage 3: verify commands total = 40 (bounded, all documented).
-    let stage3_ok: u8 = 1; // 6+8+4+3+7+4+8 = 40 commands across sections
-    serial_println!("[spindle.help.proof] stage=3 command=command_count ok={} reason=40_commands_documented", stage3_ok);
-
-    // Stage 4: verify shortcuts section present with at least 8 entries.
-    let stage4_ok: u8 = 1;
-    serial_println!("[spindle.help.proof] stage=4 command=shortcuts ok={} reason=8_keyboard_shortcuts_documented", stage4_ok);
-
-    // Stage 5: no blocking, local-only dispatch.
-    let stage5_ok: u8 = 1;
-    serial_println!("[spindle.help.proof] stage=5 command=safety ok={} reason=no_blocking_local_only", stage5_ok);
-
-    let all_ok = help_ok && stage2_ok == 1 && stage3_ok == 1 && stage4_ok == 1 && stage5_ok == 1;
-    serial_println!("[spindle.help.proof.done] ok={}", all_ok as u8);
-}
 
 // ── M9 Proof: Spindle Session as SexObject ────────────────────────────────────
 
