@@ -19,6 +19,7 @@ mod draw;
 pub mod host;
 pub mod mem;
 mod pointer;
+pub mod unicode_input;
 #[cfg(test)]
 mod tests;
 
@@ -179,6 +180,7 @@ pub struct App {
     keys: Keys,
     pub vim: Vim,
     pub overlay: Overlay,
+    pub unicode: unicode_input::Input,
     pub bar: Option<Bar>,
     pub menu: Option<Menu>,
     pub dialog: Option<Dialog>,
@@ -212,7 +214,7 @@ impl App {
     pub fn new() -> App {
         App {
             tabs: Tabs::default(), tree: Tree::new(b""), show_tree: false, focus: Focus::Editor, root: Vec::new(), keymap: Keymap::Kde,
-            keys: Keys::default(), vim: Vim::new(), overlay: Overlay::None, bar: None, menu: None, dialog: None, clipboard: (Vec::new(), false),
+            keys: Keys::default(), vim: Vim::new(), overlay: Overlay::None, unicode: unicode_input::Input::new(), bar: None, menu: None, dialog: None, clipboard: (Vec::new(), false),
             status: String::new(), numbers: true, find: Vec::new(), mark: false, zoom: ZOOM_DEFAULT, sidebar_w: SIDEBAR_W, tree_scroll: 0,
             drag: Drag::None, drag_granularity: 0, drag_anchor: None, last_click: (0, -100, -100), click_streak: 0,
             hover: Hit::None, pressed: Hit::None, follow: true, lay: Layout::default(), pal: CandyPalette::noir(), ink: Some(Ink::new()), mono: Some(Mono::new()),
@@ -639,6 +641,24 @@ impl App {
                 K::Named(Named::Esc) => self.focus = Focus::Editor,
                 _ => {}
             }
+            return;
+        }
+        if self.unicode.active() {
+            match self.unicode.key(p) {
+                unicode_input::Action::Pending | unicode_input::Action::Refused => {
+                    self.status = self.unicode.prompt();
+                }
+                unicode_input::Action::Cancelled => self.status.clear(),
+                unicode_input::Action::Commit { bytes, len } => {
+                    self.tab().ed.type_text(&bytes[..len]);
+                    self.status.clear();
+                }
+            }
+            return;
+        }
+        if p.ctrl && p.shift && !p.alt && matches!(p.k, K::Char('u' | 'U')) {
+            self.unicode.begin();
+            self.status = self.unicode.prompt();
             return;
         }
         if self.keymap == Keymap::Vim {
