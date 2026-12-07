@@ -540,7 +540,7 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         },
 
         34 => { // SYSCALL_GET_TICKS — exposes kernel TICKS counter
-            crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed)
+            crate::apic::sync_ticks()
         },
 
         42 => 0, // SYS_SET_STATE: nothing to record.
