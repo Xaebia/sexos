@@ -24,7 +24,7 @@
 //! SSH key exchange is post-quantum (mlkem768x25519-sha256, OpenSSH 9.9+); `--classic-kex`
 //! also lets older clients in with curve25519-sha256.
 use sex_ssh::{authorized, keys::Ed25519, server::Config};
-use sexgate_core::{files::{Files, Platform, StdFiles}, xsh::Identity, xshd::{parse_authorized, XshConnection, XshKey}, Connection};
+use sexgate_core::{caps::CapPolicy, files::{Files, Platform, StdFiles}, xsh::Identity, xshd::{parse_authorized_with_policy, XshConnection, XshKey}, Connection};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -95,12 +95,12 @@ fn platform() -> Platform {
     }
 }
 
-fn serve(mut sock: TcpStream, config: Config, share: String, rng: Box<dyn FnMut(&mut [u8])>) {
+fn serve(mut sock: TcpStream, config: Config, cap_policy: CapPolicy, share: String, rng: Box<dyn FnMut(&mut [u8])>) {
     let peer = sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
     let files = match StdFiles::on(Path::new(&share), platform()) { Ok(f) => f, Err(e) => { log(&format!("files: {e}")); return } };
     let clock = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let mut c = Connection::new(config, Box::new(files), rng, Box::new(clock));
+    let mut c = Connection::new(config, Box::new(files), rng, Box::new(clock)).with_cap_policy(cap_policy);
     let mut buf = vec![0u8; 64 << 10];
     loop {
         let out = c.output();
@@ -136,12 +136,12 @@ fn xsh_identity(dir: &Path, fresh: [u8; 64]) -> Identity {
     Identity::from_seed(&seed)
 }
 
-fn serve_xsh(mut sock: TcpStream, identity: Arc<Identity>, keys: Arc<Vec<XshKey>>, share: String, rng: Box<dyn FnMut(&mut [u8])>) {
+fn serve_xsh(mut sock: TcpStream, identity: Arc<Identity>, keys: Arc<Vec<XshKey>>, cap_policy: CapPolicy, share: String, rng: Box<dyn FnMut(&mut [u8])>) {
     let peer = sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     let _ = sock.set_read_timeout(Some(Duration::from_secs(900)));
     let files: Box<dyn Files> = match StdFiles::on(Path::new(&share), platform()) { Ok(f) => Box::new(f), Err(e) => { log(&format!("files: {e}")); return } };
     let clock = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let mut c = XshConnection::new(identity, keys, Rc::new(RefCell::new(files)), rng, Rc::new(clock));
+    let mut c = XshConnection::new(identity, keys, Rc::new(RefCell::new(files)), rng, Rc::new(clock)).with_cap_policy(cap_policy);
     let mut buf = vec![0u8; 64 << 10];
     loop {
         let n = match sock.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
@@ -161,9 +161,31 @@ fn own_rng(seed: [u8; 32]) -> Box<dyn FnMut(&mut [u8])> {
     Box::new(move |out: &mut [u8]| { own(out); for (i, b) in out.iter_mut().enumerate() { *b ^= mix[i % 32]; } mix = Sha256::digest(mix).into(); })
 }
 
+fn load_cap_policy(dir: &Path, cli_signed_only: bool) -> CapPolicy {
+    let mut signed_only = cli_signed_only;
+    if let Ok(conf) = std::fs::read_to_string(dir.join("sexgate.conf")) {
+        for line in conf.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') { continue; }
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "cap_tokens_signed_only" {
+                    signed_only = signed_only || matches!(v.trim(), "1" | "true" | "yes" | "on");
+                }
+            }
+        }
+    }
+    let authority = std::fs::read_to_string(dir.join("cap_authority.hpub")).ok().and_then(|text| {
+        match CapPolicy::parse_authority_hex(&text) {
+            Ok(vk) => Some(vk),
+            Err(why) => { log(&format!("ignoring bad cap_authority.hpub: {why}")); None }
+        }
+    });
+    CapPolicy { cap_tokens_signed_only: signed_only, authority }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut port, mut dir, mut share, mut classic) = (22u16, "/system/sexgate".to_string(), "/".to_string(), false);
+    let (mut port, mut dir, mut share, mut classic, mut signed_only) = (22u16, "/system/sexgate".to_string(), "/".to_string(), false, false);
     let mut xsh_port = 9022u16;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -173,10 +195,13 @@ fn main() {
             "--dir" => dir = it.next().unwrap_or(dir),
             "--share" => share = it.next().unwrap_or(share),
             "--classic-kex" => classic = true,
-            _ => { println!("usage: sexgate [--port N] [--xsh-port N] [--dir FOLDER] [--share FOLDER] [--classic-kex]"); std::process::exit(2) }
+            "--cap-tokens-signed-only" => signed_only = true,
+            _ => { println!("usage: sexgate [--port N] [--xsh-port N] [--dir FOLDER] [--share FOLDER] [--classic-kex] [--cap-tokens-signed-only]"); std::process::exit(2) }
         }
     }
     let dir = Path::new(&dir);
+    let cap_policy = load_cap_policy(dir, signed_only);
+    log(&format!("cap policy: cap_tokens_signed_only={} authority={}", cap_policy.cap_tokens_signed_only, cap_policy.authority.is_some()));
     let mut rng = random();
     let key = host_key(dir, &mut *rng);
     log(&format!("host key for clients' known_hosts: {}", key.authorized_line()));
@@ -187,12 +212,12 @@ fn main() {
     let listener = match TcpListener::bind(("0.0.0.0", port)) { Ok(l) => l, Err(e) => { log(&format!("can't listen on port {port}: {e}")); std::process::exit(1) } };
     if let Err(e) = StdFiles::on(Path::new(&share), platform()) { log(&format!("can't serve the folder {share}: {e}")); std::process::exit(1); }
     // xsh, on its own port, when someone is listed for it.
-    let (xsh_keys, errors) = parse_authorized(&std::fs::read_to_string(dir.join("xsh_authorized")).unwrap_or_default());
+    let (xsh_keys, errors) = parse_authorized_with_policy(&std::fs::read_to_string(dir.join("xsh_authorized")).unwrap_or_default(), &cap_policy);
     for (line, why) in errors { log(&format!("xsh_authorized line {line}: {why} (line ignored)")); }
     if !xsh_keys.is_empty() {
         let mut fresh = [0u8; 64];
         rng(&mut fresh);
-        let (dir, share) = (dir.to_path_buf(), share.clone());
+        let (dir, share, xsh_policy) = (dir.to_path_buf(), share.clone(), cap_policy.clone());
         // Its own threads, with room on the stack: ML-DSA-87 and ML-KEM-1024 work on large arrays.
         let started = std::thread::Builder::new().stack_size(XSH_STACK).spawn(move || {
             let identity = Arc::new(xsh_identity(&dir, fresh));
@@ -205,8 +230,8 @@ fn main() {
                 let Ok(sock) = sock else { continue };
                 let mut seed = [0u8; 32];
                 seeds(&mut seed);
-                let (identity, keys, share) = (identity.clone(), keys.clone(), share.clone());
-                let _ = std::thread::Builder::new().stack_size(XSH_STACK).spawn(move || serve_xsh(sock, identity, keys, share, own_rng(seed)));
+                let (identity, keys, share, policy) = (identity.clone(), keys.clone(), share.clone(), xsh_policy.clone());
+                let _ = std::thread::Builder::new().stack_size(XSH_STACK).spawn(move || serve_xsh(sock, identity, keys, policy, share, own_rng(seed)));
             }
         });
         if started.is_err() { log("can't start the xsh listener"); }
@@ -218,7 +243,7 @@ fn main() {
         // Each connection draws from its own generator, seeded fresh.
         let mut seed = [0u8; 32];
         rng(&mut seed);
-        let share = share.clone();
-        std::thread::spawn(move || serve(sock, config, share, own_rng(seed)));
+        let (share, policy) = (share.clone(), cap_policy.clone());
+        std::thread::spawn(move || serve(sock, config, policy, share, own_rng(seed)));
     }
 }

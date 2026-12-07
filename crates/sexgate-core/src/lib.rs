@@ -20,7 +20,7 @@ pub mod shell;
 pub mod x9files;
 pub mod xshd;
 
-use caps::CapSet;
+use caps::{CapPolicy, CapSet};
 use files::Files;
 use sex_ssh::server::{Config, Server, ServerEvent};
 use sftp::Sftp;
@@ -35,6 +35,7 @@ enum Channel { Waiting, Sftp(Sftp) }
 pub struct Connection {
     server: Server,
     caps: Option<CapSet>,
+    cap_policy: CapPolicy,
     channels: BTreeMap<u32, Channel>,
     files: Box<dyn Files>,
     clock: Box<dyn Fn() -> u64>,
@@ -48,7 +49,12 @@ const NO_SHELL: &[u8] = b"sexgate: no shell or commands over SSH on SexOS. Use s
 impl Connection {
     /// `clock` gives unix seconds (cap expiry); `rng` fills buffers with random bytes.
     pub fn new(config: Config, files: Box<dyn Files>, rng: Box<dyn FnMut(&mut [u8])>, clock: Box<dyn Fn() -> u64>) -> Self {
-        Self { server: Server::new(config, rng), caps: None, channels: BTreeMap::new(), files, clock, log: Vec::new(), exiting: BTreeMap::new() }
+        Self { server: Server::new(config, rng), caps: None, cap_policy: CapPolicy::default(), channels: BTreeMap::new(), files, clock, log: Vec::new(), exiting: BTreeMap::new() }
+    }
+    /// Sets the `cap://` token verification policy (e.g. `cap_tokens_signed_only` + authority key).
+    pub fn with_cap_policy(mut self, policy: CapPolicy) -> Self {
+        self.cap_policy = policy;
+        self
     }
     pub fn output(&mut self) -> Vec<u8> { self.server.output() }
     pub fn closed(&self) -> bool { self.server.closed() }
@@ -68,7 +74,10 @@ impl Connection {
             match e {
                 ServerEvent::Authenticated { user, key } => {
                     let k = &self.server.authorized_key().expect("authenticated").clone();
-                    let caps = CapSet::parse(&k.caps).unwrap_or_else(|why| { self.log.push(format!("key {key} ({}) has unusable caps, granting none: {why}", k.comment)); CapSet::default() });
+                    let caps = CapSet::parse_with_policy(&k.caps, &self.cap_policy).unwrap_or_else(|why| { self.log.push(format!("key {key} ({}) has unusable caps, granting none: {why}", k.comment)); CapSet::default() });
+                    for tok in &caps.unsigned_tokens {
+                        self.log.push(format!("[sexgate.cap.unsigned] proto=ssh key={key} ({}) token={tok}", k.comment));
+                    }
                     self.log.push(format!("{user} logged in with key {key} ({}), {} file caps", k.comment, caps.files.len()));
                     self.caps = Some(caps);
                 }

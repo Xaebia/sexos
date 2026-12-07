@@ -13,7 +13,7 @@
 //!
 //! Over TCP every handshake message and record has its length in front (4 bytes, big
 //! endian). Grants (`Delegate`) are not honoured yet: only listed keys get in.
-use crate::caps::CapSet;
+use crate::caps::{CapPolicy, CapSet};
 use crate::shell::{self, CapHost, Next, Terminal};
 use crate::x9files::{Clock, SharedFiles, X9Stream};
 use std::collections::BTreeMap;
@@ -36,6 +36,11 @@ pub struct XshKey { pub fingerprint: Fingerprint, pub caps: Vec<String>, pub not
 /// Reads `xsh_authorized`: `xsh-sha384:<hex> [cap://... ...] [note]` per line, `#` comments.
 /// Returns the keys and, by line number, what was wrong with the lines left out.
 pub fn parse_authorized(text: &str) -> (Vec<XshKey>, Vec<(usize, String)>) {
+    parse_authorized_with_policy(text, &CapPolicy::default())
+}
+
+/// Reads `xsh_authorized` enforcing `policy` (`cap_tokens_signed_only` + authority key).
+pub fn parse_authorized_with_policy(text: &str, policy: &CapPolicy) -> (Vec<XshKey>, Vec<(usize, String)>) {
     let (mut keys, mut errors) = (Vec::new(), Vec::new());
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -44,7 +49,7 @@ pub fn parse_authorized(text: &str) -> (Vec<XshKey>, Vec<(usize, String)>) {
         let Some(fingerprint) = words.next().and_then(parse_fingerprint) else { errors.push((i + 1, "does not start with an xsh-sha384: fingerprint".to_string())); continue };
         let (caps, note): (Vec<&str>, Vec<&str>) = words.partition(|w| w.starts_with("cap://"));
         let caps: Vec<String> = caps.into_iter().map(str::to_string).collect();
-        if let Err(why) = CapSet::parse(&caps) { errors.push((i + 1, why)); continue; }
+        if let Err(why) = CapSet::parse_with_policy(&caps, policy) { errors.push((i + 1, why)); continue; }
         keys.push(XshKey { fingerprint, caps, note: note.join(" ") });
     }
     (keys, errors)
@@ -64,6 +69,7 @@ pub struct XshConnection {
     out: Vec<u8>,
     log: Vec<String>,
     caps: Rc<CapSet>,
+    cap_policy: CapPolicy,
     shell: bool,
     streams: BTreeMap<u32, Stream>,
 }
@@ -71,7 +77,12 @@ pub struct XshConnection {
 impl XshConnection {
     /// `clock` gives unix seconds (cap expiry); `rng` fills buffers with random bytes.
     pub fn new(identity: Arc<Identity>, keys: Arc<Vec<XshKey>>, files: SharedFiles, rng: Box<dyn FnMut(&mut [u8])>, clock: Clock) -> Self {
-        Self { identity, keys, files, clock, rng, state: State::Hello, input: Vec::new(), out: Vec::new(), log: Vec::new(), caps: Rc::new(CapSet::default()), shell: false, streams: BTreeMap::new() }
+        Self { identity, keys, files, clock, rng, state: State::Hello, input: Vec::new(), out: Vec::new(), log: Vec::new(), caps: Rc::new(CapSet::default()), cap_policy: CapPolicy::default(), shell: false, streams: BTreeMap::new() }
+    }
+    /// Sets the `cap://` token verification policy (e.g. `cap_tokens_signed_only` + authority key).
+    pub fn with_cap_policy(mut self, policy: CapPolicy) -> Self {
+        self.cap_policy = policy;
+        self
     }
     pub fn output(&mut self) -> Vec<u8> { std::mem::take(&mut self.out) }
     pub fn closed(&self) -> bool { matches!(self.state, State::Closed) }
@@ -123,7 +134,13 @@ impl XshConnection {
                     self.message(&no);
                     return;
                 };
-                let caps = CapSet::parse(&key.caps).unwrap_or_default();
+                let caps = CapSet::parse_with_policy(&key.caps, &self.cap_policy).unwrap_or_else(|why| {
+                    self.log.push(format!("key {} ({}) has unusable caps, granting none: {why}", fingerprint_text(&fingerprint), key.note));
+                    CapSet::default()
+                });
+                for tok in &caps.unsigned_tokens {
+                    self.log.push(format!("[sexgate.cap.unsigned] proto=xsh key={} ({}) token={tok}", fingerprint_text(&fingerprint), key.note));
+                }
                 self.shell = caps.other.iter().any(|t| t == SHELL_CAP);
                 self.log.push(format!("{} ({}) came in over xsh: {} file caps{}", fingerprint_text(&fingerprint), key.note, caps.files.len(), if self.shell { ", shell" } else { "" }));
                 self.caps = Rc::new(caps);

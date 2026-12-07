@@ -36,15 +36,43 @@ impl Ops {
 }
 
 use sex_crypt::hybrid::{HybridSignKey, HybridSignature, HybridVerifyKey};
+use std::sync::Arc;
 
 /// Domain string bound into dual-mandatory `Ed25519 + ML-DSA-87` `cap://` signatures.
 pub const CAP_TOKEN_DOMAIN: &[u8] = b"x9.cap.token.v2";
+
+/// Verification policy for `cap://` tokens in `sexgate`.
+#[derive(Clone, Debug, Default)]
+pub struct CapPolicy {
+    /// When `true`, unsigned `cap://` tokens are refused; only dual-signed
+    /// `Ed25519 + ML-DSA-87` tokens verified against `authority` are accepted.
+    /// Defaults to `false` for one transition release while unsigned tokens are logged.
+    pub cap_tokens_signed_only: bool,
+    /// Authority verifying key (`Ed25519 + ML-DSA-87`) for `&hsig=` cap tokens.
+    pub authority: Option<Arc<HybridVerifyKey>>,
+}
+
+impl CapPolicy {
+    /// Decodes a hex-encoded `Ed25519 + ML-DSA-87` verifying key (skipping `#` comments).
+    pub fn parse_authority_hex(text: &str) -> Result<Arc<HybridVerifyKey>, String> {
+        let cleaned: String = text.lines().filter(|l| !l.trim_start().starts_with('#')).map(str::trim).collect();
+        let bytes = hex_decode(&cleaned).ok_or_else(|| "cap authority key is not valid hex".to_string())?;
+        let vk = HybridVerifyKey::from_bytes(&bytes).map_err(|e| format!("bad cap authority key: {e:?}"))?;
+        Ok(Arc::new(vk))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileCap { pub prefix: String, pub ops: Ops, pub expires: Option<u64>, pub hybrid_signed: bool }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CapSet { pub files: Vec<FileCap>, pub other: Vec<String>, pub legacy_unsigned: usize }
+pub struct CapSet {
+    pub files: Vec<FileCap>,
+    pub other: Vec<String>,
+    pub legacy_unsigned: usize,
+    /// Every unsigned `cap://` token accepted during the transition window, so sexgate can log each one.
+    pub unsigned_tokens: Vec<String>,
+}
 
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -105,6 +133,11 @@ impl CapSet {
         Self::parse_verified(tokens, None, true)
     }
 
+    /// Reads and verifies `cap://` tokens according to `policy`.
+    pub fn parse_with_policy(tokens: &[String], policy: &CapPolicy) -> Result<CapSet, String> {
+        Self::parse_verified(tokens, policy.authority.as_deref(), !policy.cap_tokens_signed_only)
+    }
+
     /// Reads and verifies `cap://` tokens. Tokens carrying `&hsig=` must pass dual-mandatory
     /// `Ed25519 + ML-DSA-87` verification against `authority`; unsigned tokens are accepted
     /// only when `allow_legacy_unsigned` is true (one-release transition window).
@@ -128,14 +161,15 @@ impl CapSet {
                 true
             } else {
                 if !allow_legacy_unsigned {
-                    return Err(format!("{t}: unsigned legacy cap token refused"));
+                    return Err(format!("{t}: unsigned legacy cap token refused (cap_tokens_signed_only=true)"));
                 }
                 set.legacy_unsigned += 1;
+                set.unsigned_tokens.push(t.clone());
                 false
             };
 
             let rest = unsigned.strip_prefix("cap://").ok_or_else(|| format!("not a cap:// token: {t}"))?;
-            let Some(rest) = rest.strip_prefix("sexfiles/") else { set.other.push(t.clone()); continue };
+            let Some(rest) = rest.strip_prefix("sexfiles/") else { set.other.push(unsigned.to_string()); continue };
             let (path, query) = rest.split_once('?').ok_or_else(|| format!("{t}: missing ?ops="))?;
             let prefix = clean(path).ok_or_else(|| format!("{t}: bad path"))?;
             let (mut ops, mut expires) = (None, None);

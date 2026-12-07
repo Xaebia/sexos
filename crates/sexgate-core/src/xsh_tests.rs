@@ -309,3 +309,50 @@ fn the_real_xsh_client_round_trips_files_and_runs_the_shell() {
     assert!(code != Some(0) && !out.contains("private") && !err.contains("private"), "{out}{err}");
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn unsigned_cap_tokens_are_logged_and_signed_only_refuses_them() {
+    use crate::caps::{sign_cap_token, CapPolicy};
+    use crate::xshd::parse_authorized_with_policy;
+    use sex_crypt::hybrid::HybridSignKey;
+
+    let root = tmp("signed_only");
+    // 1. Default policy (cap_tokens_signed_only = false): unsigned tokens accepted AND every one is logged.
+    let mut client = connect(&root, 1).unwrap();
+    let logs = client.conn.take_log();
+    let unsigned_logs: Vec<&String> = logs.iter().filter(|l| l.contains("[sexgate.cap.unsigned]")).collect();
+    assert_eq!(unsigned_logs.len(), 2, "expected 2 unsigned token logs (file + shell), got {logs:?}");
+    assert!(unsigned_logs.iter().any(|l| l.contains("cap://sexfiles/zima/backups?ops=rwcd")));
+    assert!(unsigned_logs.iter().any(|l| l.contains("cap://sexshell")));
+
+    // 2. cap_tokens_signed_only = true: unsigned tokens refused at parse_authorized_with_policy and at login.
+    let sk = HybridSignKey::from_seeds([0xA1; 32], [0xA2; 32]);
+    let strict = CapPolicy { cap_tokens_signed_only: true, authority: Some(Arc::new(sk.verifying_key())) };
+    let (strict_keys, strict_errs) = parse_authorized_with_policy(&keys(), &strict);
+    assert_eq!(strict_keys.len(), 1, "only key 4 with 0 caps passes when all caps are unsigned");
+    assert_eq!(strict_errs.len(), 4);
+
+    // 3. Dual-signed Ed25519+ML-DSA-87 tokens pass under cap_tokens_signed_only = true with 0 unsigned warnings.
+    let signed_files = sign_cap_token("cap://sexfiles/zima/backups?ops=rwcd", &sk).unwrap();
+    let signed_shell = sign_cap_token("cap://sexshell", &sk).unwrap();
+    let auth_line = format!("{} {signed_files} {signed_shell} signed-admin\n", text(1));
+    let (signed_keys, errs) = parse_authorized_with_policy(&auth_line, &strict);
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(signed_keys.len(), 1);
+    let files: Box<dyn crate::files::Files> = Box::new(StdFiles::new(&root).unwrap());
+    let mut conn = XshConnection::new(Arc::new(identity(9)), Arc::new(signed_keys), Rc::new(RefCell::new(files)), Box::new(rng(5)), Rc::new(|| 1_000))
+        .with_cap_policy(strict);
+    let mut r = rng(99);
+    let (mut hs, m1) = ClientHandshake::start(&mut r);
+    conn.receive(&framed(&m1)).unwrap();
+    let m2 = messages(&conn.output()).remove(0);
+    let (m3, _) = hs.hello(&m2, &identity(1), Some(&identity(9).public().fingerprint()), &mut r).unwrap();
+    let _ = conn.receive(&framed(&m3));
+    let m4 = messages(&conn.output()).remove(0);
+    assert!(hs.finish(&m4).is_ok());
+    let logs = conn.take_log();
+    assert!(!logs.iter().any(|l| l.contains("[sexgate.cap.unsigned]")), "unexpected unsigned log: {logs:?}");
+    assert!(logs.iter().any(|l| l.contains("1 file caps, shell")), "expected file + shell caps: {logs:?}");
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
