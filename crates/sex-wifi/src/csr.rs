@@ -142,6 +142,12 @@ pub fn stop(r: &mut impl Registers) -> bool {
 /// `false` if `nic_lock` could not be acquired for `UREG_CHICK`.
 pub fn enable_interrupts(r: &mut impl Registers, family: Family, msix: bool) -> bool {
     if !msix {
+        if nic_lock(r) {
+            let chick = umac_prph(family, UREG_CHICK);
+            let v = read_prph(r, family, chick);
+            write_prph(r, family, chick, (v & !UREG_CHICK_MSIX_ENABLE) | UREG_CHICK_MSI_ENABLE);
+            nic_unlock(r);
+        }
         r.write(INT, u32::MAX);
         r.write(FH_INT_STATUS, u32::MAX);
         r.write(INT_MASK, INT_MASK_INIT);
@@ -172,9 +178,10 @@ pub fn enable_interrupts(r: &mut impl Registers, family: Family, msix: bool) -> 
     for off in [4u32, 8, 12] {
         r.write(CSR_MSIX_RX_IVAR_AD_REG + off, u32::MAX);
     }
-    // Route non-RX causes to vector 0 (non-auto-clear); only unmasked causes fire.
+    // Route all 48 non-RX causes (16 FH causes at 0..15 + 32 HW causes at 16..47,
+    // including SW_ERR at 41 and HW_ERR at 45) to vector 0 (non-auto-clear).
     let non_rx = u32::from_le_bytes([MSIX_NON_AUTO_CLEAR_CAUSE; 4]);
-    for i in 0..8u32 {
+    for i in 0..12u32 {
         r.write(CSR_MSIX_IVAR_AD_REG + i * 4, non_rx);
     }
     // Bit = 0 unmasks in CSR_MSIX_*_INT_MASK_AD.

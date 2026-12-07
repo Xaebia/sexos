@@ -2433,6 +2433,8 @@ fn msix_and_msi_interrupt_enable_ack_and_disarm() {
     assert!(hw.prph_writes.iter().any(|&(a, v)| a == (chick_addr & 0x00ff_ffff) && (v & csr::UREG_CHICK_MSIX_ENABLE) != 0 && (v & csr::UREG_CHICK_MSI_ENABLE) == 0));
     assert_eq!(hw.regs.get(&csr::CSR_MSIX_RX_IVAR_AD_REG), Some(&0xffff_ff80));
     assert_eq!(hw.regs.get(&csr::CSR_MSIX_IVAR_AD_REG), Some(&0x8080_8080));
+    // All 48 non-RX IVAR entries (including SW_ERR at +41 and HW_ERR at +45) mapped.
+    assert_eq!(hw.regs.get(&(csr::CSR_MSIX_IVAR_AD_REG + 44)), Some(&0x8080_8080));
     assert_eq!(hw.regs.get(&csr::CSR_MSIX_FH_INT_MASK_AD), Some(&!csr::MSIX_FH_INT_CAUSES_Q0));
     assert_eq!(hw.regs.get(&csr::CSR_MSIX_HW_INT_MASK_AD), Some(&!csr::MSIX_HW_INT_MASK_INIT));
     assert_eq!(hw.regs.get(&csr::INT_MASK), Some(&0));
