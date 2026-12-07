@@ -10,6 +10,7 @@
 
 pub mod boot_frame_reservations;
 pub mod console_font;
+pub mod console_screen;
 pub mod fault_transaction;
 pub mod ipc_ring;
 pub mod ipc_v2;
