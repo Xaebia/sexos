@@ -9,6 +9,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod boot_frame_reservations;
+pub mod boot_memory_plan;
 pub mod console_font;
 pub mod fault_transaction;
 pub mod ipc_ring;
