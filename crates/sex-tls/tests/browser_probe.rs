@@ -1,6 +1,7 @@
 //! Actual Browser coordinator, held clients, ABI and brokers. Source providers
 //! are public fixtures; this is not native entropy, time or network evidence.
 extern crate self as sex_pdx;
+#[path="../../../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 pub use sex_trust_config as trust_config;
 #[path="../../sex-pdx/src/trust_source.rs"]pub mod trust_source;
 #[path="../../sex-pdx/src/trust_policy.rs"]pub mod trust_policy;

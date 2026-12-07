@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Actual ABI, source validator, service machine and application client.
 extern crate self as sex_pdx;
+#[path="../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 #[path = "../crates/sex-pdx/src/app_catalog.rs"]
 mod app_catalog;
 #[path="../crates/sex-pdx/src/clock_source.rs"]pub mod clock_source;

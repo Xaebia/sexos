@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Actual bounded broker + both register ABIs, with explicit counted providers.
 extern crate self as sex_pdx;
+#[path="../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 #[path="../crates/sex-pdx/src/network_job.rs"]pub mod network_job;
 #[path="../crates/sex-pdx/src/entropy_source.rs"]pub mod entropy_source;
 #[path="../crates/sex-pdx/src/entropy_seed.rs"]pub mod entropy_seed;

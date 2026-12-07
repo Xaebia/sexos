@@ -3,6 +3,7 @@
 //! also use the actual bounded job machine and its RELEASE receipts; none of
 //! this constitutes native BOOT or guest endpoint authority evidence.
 extern crate self as sex_pdx;
+#[path="../../../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 #[path="../../sex-pdx/src/network_job.rs"]pub mod network_job;
 #[path="../../../servers/sexnet/src/jobs.rs"]mod jobs;
 #[path="../../../apps/kaleidoscope/src/tls_exchange.rs"]mod exchange;

@@ -1,6 +1,7 @@
 //! Actual TLS-session transport coordinator, ABI and owned job machine. The
 //! public-seeded ClientHello and malformed-wire tests prove no authenticated peer.
 extern crate self as sex_pdx;
+#[path="../../../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 #[path="../../sex-pdx/src/network_job.rs"]pub mod network_job;
 #[path="../../../servers/sexnet/src/jobs.rs"]mod jobs;
 #[path="../../../apps/kaleidoscope/src/tls_exchange.rs"]mod exchange;

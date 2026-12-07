@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Actual Browser DNS client, register ABI, DNS codec and private job machine.
 extern crate self as sex_pdx;
+#[path="../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 extern crate self as sex_net;
 #[path="../crates/sex-pdx/src/network_job.rs"]pub mod network_job;
 #[path="../crates/sex-pdx/src/network_dns.rs"]pub mod network_dns;

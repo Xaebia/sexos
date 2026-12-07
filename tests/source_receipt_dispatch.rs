@@ -2,6 +2,7 @@
 //! Finite held-query/provider/IPC callbacks are host controls, not authority.
 #![allow(dead_code)]
 extern crate self as sex_pdx;
+#[path="../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 pub use sex_trust_config as trust_config;
 #[cfg(not(browser_source_catalog))]
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;

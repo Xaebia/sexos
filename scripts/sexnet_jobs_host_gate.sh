@@ -6,6 +6,7 @@ trap 'rm -rf "$TEST_DIR"' EXIT
 rustc --edition=2021 --crate-name sex_net_config --crate-type rlib "$ROOT_DIR/crates/sex-net-config/src/lib.rs" -o "$TEST_DIR/libsex_net_config.rlib"
 cat > "$TEST_DIR/test.rs" <<RS
 extern crate self as sex_pdx;
+#[path="$ROOT_DIR/crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 #[path="$ROOT_DIR/crates/sex-pdx/src/network_job.rs"]pub mod network_job;
 #[path="$ROOT_DIR/servers/sexnet/src/jobs.rs"]mod jobs;
 RS
@@ -23,6 +24,7 @@ rustc --edition=2021 --extern sex_net_config="$TEST_DIR/libsex_net_config.rlib" 
 cat > "$TEST_DIR/dns.rs" <<RS
 extern crate self as sex_pdx;
 extern crate self as sex_net;
+#[path="$ROOT_DIR/crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 #[path="$ROOT_DIR/crates/sex-pdx/src/network_job.rs"]pub mod network_job;
 #[path="$ROOT_DIR/crates/sex-pdx/src/network_dns.rs"]pub mod network_dns;
 #[path="$ROOT_DIR/crates/sex-net/src/dns_wire.rs"]pub mod dns_wire;

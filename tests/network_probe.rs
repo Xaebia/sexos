@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Actual Browser client + register ABI + job machine; explicit transport model.
 extern crate self as sex_pdx;
+#[path="../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 #[path="../crates/sex-pdx/src/network_job.rs"]pub mod network_job;
 #[path="../servers/sexnet/src/jobs.rs"]mod jobs;
 #[path="../apps/kaleidoscope/src/network_probe.rs"]mod probe;

@@ -2,6 +2,7 @@
 //! client and bounded job machine. Host sockets implement only this test peer;
 //! this is not guest capability, native desktop or public-Internet evidence.
 extern crate self as sex_pdx;
+#[path="../../../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 #[path="../../sex-pdx/src/network_job.rs"]pub mod network_job;
 #[path="../../../servers/sexnet/src/jobs.rs"]mod jobs;
 #[path="../../../apps/kaleidoscope/src/tls_exchange.rs"]mod exchange_client;

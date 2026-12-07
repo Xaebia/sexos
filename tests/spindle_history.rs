@@ -1,5 +1,6 @@
 #![allow(dead_code,static_mut_refs)]
 extern crate alloc;extern crate self as spin;extern crate self as sex_pdx;
+#[path="../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 #[macro_export]macro_rules! serial_record{($($a:tt)*)=>{{let _=format_args!($($a)*);}};}
 pub const SPINDLE_HISTORY_BASE_LBA:u64=1808;pub const SPINDLE_HISTORY_SECTORS:u64=18;
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;

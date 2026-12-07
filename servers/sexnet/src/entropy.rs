@@ -4,10 +4,10 @@
 //! held-source Info. No caller address, source selector, fallback or resampling.
 use sex_pdx::entropy_seed::{self as a, Identity, Request, State};
 use sex_pdx::entropy_source::{self as source, Info};
+use sex_pdx::reply_fence::{zero_word, Admit, ReplayOutbox};
 
 pub const TOTAL_TICKS:u64=2000; // Raw nominal ticks; no wall-clock guarantee.
 const OWNERS:usize=6;
-struct Receipt { owner:Identity, request:Request, word:u64 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Snapshot {
     pub owner:Option<Identity>,pub ticket:u32,pub state:Option<State>,
@@ -17,47 +17,37 @@ pub struct Machine {
     owner:Option<Identity>,ticket:u32,next_ticket:u32,state:Option<State>,
     seed:[u8;a::SEED_BYTES],produced:usize,consumed:usize,
     last_word:u64,last_word_valid:bool,deadline:u64,last_tick:u64,failure:u32,
-    pending:[Option<Receipt>;OWNERS],cached:[Option<Receipt>;OWNERS],cursor:usize,
+    outbox:ReplayOutbox<Identity,Request,OWNERS>,
 }
 // Volatile stores prevent dead-store elimination of private secret erasure.
 // These pointers derive solely from internal exclusive references, never ABI
 // words/caller addresses. This is not a register/CPU-cache or DMA erasure claim.
-fn zero_word(word:&mut u64) { unsafe{core::ptr::write_volatile(word,0)} }
 fn zero_bytes(bytes:&mut[u8]) {for byte in bytes {unsafe{core::ptr::write_volatile(byte,0)}}}
-fn clear(slot:&mut Option<Receipt>) {
-    if let Some(receipt)=slot.as_mut(){zero_word(&mut receipt.word);}
-    *slot=None;
-}
 impl Machine {
     pub const fn new()->Self {
         Self{owner:None,ticket:0,next_ticket:1,state:None,seed:[0;a::SEED_BYTES],
             produced:0,consumed:0,last_word:0,last_word_valid:false,deadline:0,last_tick:0,failure:0,
-            pending:[const{None};OWNERS],cached:[const{None};OWNERS],cursor:0}
+            outbox:ReplayOutbox::new()}
     }
     pub fn owner(&self)->Option<Identity>{self.owner}
     pub fn busy(&self)->bool{self.owner.is_some()}
     pub fn snapshot(&self)->Snapshot {
         Snapshot{owner:self.owner,ticket:self.ticket,state:self.state,produced:self.produced,consumed:self.consumed,failure:self.failure}
     }
-    fn selected(&self)->Option<usize>{(0..OWNERS).map(|n|(self.cursor+n)%OWNERS).find(|i|self.pending[*i].is_some())}
     /// Select metadata before a potentially contended liveness query; no seed word is copied.
-    pub fn pending_owner(&self)->Option<Identity>{self.selected().and_then(|i|self.pending[i].as_ref()).map(|r|r.owner)}
-    pub fn pending_reply(&self)->Option<(Identity,u64)>{self.selected().and_then(|i|self.pending[i].as_ref()).map(|r|(r.owner,r.word))}
-    pub fn reply_accepted(&mut self){if let Some(i)=self.selected(){clear(&mut self.pending[i]);self.cursor=(i+1)%OWNERS;}}
-    pub fn reply_deferred(&mut self){if let Some(i)=self.selected(){self.cursor=(i+1)%OWNERS;}}
+    pub fn pending_owner(&self)->Option<Identity>{self.outbox.pending_owner()}
+    pub fn pending_reply(&self)->Option<(Identity,u64)>{self.outbox.pending_reply()}
+    pub fn reply_accepted(&mut self){self.outbox.reply_accepted()}
+    pub fn reply_deferred(&mut self){self.outbox.reply_deferred()}
     fn redact_reads(&mut self,owner:Identity){
-        for slots in [&mut self.pending,&mut self.cached] {
-            for slot in slots {
-                if let Some(receipt)=slot.as_mut(){
-                    if receipt.owner==owner&&receipt.request.kind==a::READ {
-                        zero_word(&mut receipt.word);
-                        // Preserve the replay fence/correlation, with no secret
-                        // value after failure or terminal cleanup.
-                        receipt.word=a::error(receipt.request.seq,a::INVALID);
-                    }
-                }
+        self.outbox.for_each_receipt_mut(|receipt| {
+            if receipt.owner==owner&&receipt.request.kind==a::READ {
+                zero_word(&mut receipt.word);
+                // Preserve the replay fence/correlation, with no secret
+                // value after failure or terminal cleanup.
+                receipt.word=a::error(receipt.request.seq,a::INVALID);
             }
-        }
+        });
     }
     fn scrub(&mut self){
         zero_bytes(&mut self.seed);zero_word(&mut self.last_word);self.last_word_valid=false;
@@ -75,8 +65,7 @@ impl Machine {
     }
     fn respond(&mut self,i:usize,owner:Identity,r:Request,result:Result<u32,u32>)->bool {
         let mut word=match result{Ok(value)=>a::reply(r.seq,value),Err(error)=>a::error(r.seq,error)};
-        clear(&mut self.pending[i]);self.pending[i]=Some(Receipt{owner,request:r,word});
-        if self.cached[i].as_ref().is_none_or(|old|r.seq>old.request.seq){clear(&mut self.cached[i]);self.cached[i]=Some(Receipt{owner,request:r,word});}
+        self.outbox.respond(i,owner,r,r.seq,word,|q|q.seq);
         zero_word(&mut word);true
     }
     /// False has no effect: no slot, malformed correlation or same-owner Full.
@@ -84,20 +73,13 @@ impl Machine {
     /// always retains its own cleanup slot even when other owners fill theirs.
     pub fn handle(&mut self,owner:Identity,r:Request,now:u64,info:Option<Info>)->bool {
         if !owner.valid()||r.seq==0||r.seq>a::MAX_SEQ{return false;}
-        let Some(i)=self.cached.iter().position(|c|c.as_ref().is_some_and(|c|c.owner==owner))
-            .or_else(||self.cached.iter().position(Option::is_none))else{return false;};
-        if let Some(p)=self.pending[i].as_ref(){
-            if p.request!=r{return false;}
-            self.duplicate_clock(owner,r,now);return true;
-        }
-        if let Some(c)=self.cached[i].as_ref(){
-            if c.request==r {
-                self.duplicate_clock(owner,r,now);
-                let mut word=self.cached[i].as_ref().unwrap().word;
-                self.pending[i]=Some(Receipt{owner,request:r,word});zero_word(&mut word);return true;
-            }
-            if r.seq<=c.request.seq{return self.respond(i,owner,r,Err(a::STALE));}
-        }
+        let i=match self.outbox.admit(owner,&r,r.seq,|q|q.seq){
+            Admit::Full=>return false,
+            Admit::PendingDup(_)=>{self.duplicate_clock(owner,r,now);return true;}
+            Admit::CachedDup(i)=>{self.duplicate_clock(owner,r,now);self.outbox.replay_cached(i);return true;}
+            Admit::Stale(i)=>return self.respond(i,owner,r,Err(a::STALE)),
+            Admit::Fresh(i)=>i,
+        };
         let result=self.apply(owner,r,now,info);self.respond(i,owner,r,result)
     }
     fn apply(&mut self,owner:Identity,r:Request,now:u64,info:Option<Info>)->Result<u32,u32>{
@@ -158,16 +140,13 @@ impl Machine {
     pub fn retire(&mut self,owner:Identity)->bool {
         let held=self.owner==Some(owner);
         if held{self.scrub();self.owner=None;self.ticket=0;self.state=None;self.failure=0;}
-        for i in 0..OWNERS {
-            if self.cached[i].as_ref().is_some_and(|r|r.owner==owner){clear(&mut self.cached[i]);}
-            if self.pending[i].as_ref().is_some_and(|r|r.owner==owner){clear(&mut self.pending[i]);}
-        }
+        self.outbox.retire(owner);
         held
     }
     #[cfg(test)]
     pub fn private_scrubbed(&self)->bool {
         self.seed.iter().all(|b|*b==0)&&self.last_word==0&&!self.last_word_valid
-            &&self.pending.iter().chain(self.cached.iter()).all(|slot|slot.as_ref().is_none_or(|r|r.request.kind!=a::READ||r.word>>56!=0x7A))
+            &&self.outbox.all_receipts_match(|r|r.request.kind!=a::READ||r.word>>56!=0x7A)
     }
 }
 

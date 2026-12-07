@@ -1,44 +1,32 @@
 //! Catalogued BOOT subjects, private names and owner-checked RamFS leases.
 //! Staging is unpublished until complete snapshot validation + atomic swap.
-use sex_pdx::{app_catalog::{self,SPINDLE_COUNT,SPINDLE_TARGETS},spindle_history::*};
+use sex_pdx::{app_catalog::{self,SPINDLE_COUNT,SPINDLE_TARGETS},reply_fence::{poll_subjects,SubjectFence},spindle_history::*};
 use crate::history_journal::Store;
 use crate::{backends::{FsBackend,ramfs::RamFs},messages};
 #[derive(Clone,Copy,PartialEq,Eq)]enum Mode{Idle,Save,Load}
-struct Session{handle:u32,mode:Mode,bytes:[u8;MAX],len:usize,last:Option<Request>,receipt:u64,pending:Option<u64>,dead:bool}
-impl Session{const fn new()->Self{Self{handle:0,mode:Mode::Idle,bytes:[0;MAX],len:0,last:None,receipt:0,pending:None,dead:false}}}
+struct Session{handle:u32,mode:Mode,bytes:[u8;MAX],len:usize,fence:SubjectFence<Request>}
+impl Session{const fn new()->Self{Self{handle:0,mode:Mode::Idle,bytes:[0;MAX],len:0,fence:SubjectFence::new()}}}
 pub struct Service{sessions:[Session;SPINDLE_COUNT],cursor:usize}
 impl Service{
  pub const fn new()->Self{Self{sessions:[const{Session::new()};SPINDLE_COUNT],cursor:0}}
  fn index(caller:u32)->Option<usize>{SPINDLE_TARGETS.iter().position(|target|*target==caller)}
- pub fn retire(&mut self,caller:u32){if let Some(i)=Self::index(caller){let s=&mut self.sessions[i];s.dead=true;s.pending=None;s.last=None;s.handle=0;s.mode=Mode::Idle;s.len=0;s.bytes.fill(0);sex_pdx::serial_record!("[files.history.retire] target={} staged=0 pending=0 terminal=1",caller);}}
- pub fn pending(&self)->bool{self.sessions.iter().any(|s|s.pending.is_some())}
+ pub fn retire(&mut self,caller:u32){if let Some(i)=Self::index(caller){let s=&mut self.sessions[i];s.fence.retire();s.handle=0;s.mode=Mode::Idle;s.len=0;s.bytes.fill(0);sex_pdx::serial_record!("[files.history.retire] target={} staged=0 pending=0 terminal=1",caller);}}
+ pub fn pending(&self)->bool{self.sessions.iter().any(|s|s.fence.pending.is_some())}
  /// At most two reply attempts per turn; Full retains the exact receipt.
  /// The cursor reaches every reserved subject without allocation or receive.
- pub fn poll(&mut self,mut send:impl FnMut(u32,u64)->u64){
-  let mut attempts=0;
-  for _ in 0..SPINDLE_COUNT {
-   if attempts==2{break}
-   let index=self.cursor;self.cursor=(self.cursor+1)%SPINDLE_COUNT;
-   let s=&mut self.sessions[index];
-   if let Some(value)=s.pending{attempts+=1;if send(SPINDLE_TARGETS[index],value)==0{s.pending=None;}}
-  }
+ pub fn poll(&mut self,send:impl FnMut(u32,u64)->u64){
+  poll_subjects(&mut self.cursor,&mut self.sessions,&SPINDLE_TARGETS,2,|s|&mut s.fence.pending,send);
  }
  pub fn handle(&mut self,fs:&RamFs,caller:u32,live:bool,header:u64,a:u64,b:u64,store:&mut impl Store)->Option<u64>{
   let req=Request::decode(header,a,b)?;let Some(i)=Self::index(caller)else{return Some(reply(req.seq,Err(DENIED)))};
-  let s=&mut self.sessions[i];if s.dead||!live{return Some(reply(req.seq,Err(DENIED)))}
-  // Never overwrite an undelivered receipt. Legitimate clients have only one
-  // admitted request; exact retries keep the original effect and receipt.
-  if s.pending.is_some(){
-   // A fresh own-session abort may supersede an undelivered receipt. It has
-   // no caller-selected lease and cannot address another subject's state.
-   if req.kind!=ABORT||req.a!=0||req.b!=0||s.last.map_or(true,|old|req.seq<=old.seq){return None}
-   s.pending=None;
-  }
-  let value=if let Some(old)=s.last{
-   if req==old{s.receipt}else if req.seq<=old.seq{reply(req.seq,Err(STALE))}else{Self::execute(fs,caller,s,req,store)}
+  let s=&mut self.sessions[i];if s.fence.dead||!live{return Some(reply(req.seq,Err(DENIED)))}
+  // Never overwrite an undelivered receipt; a fresh own-session abort may supersede it.
+  let fresh_abort=req.kind==ABORT&&req.a==0&&req.b==0;
+  if !s.fence.check_pending(req.seq,fresh_abort,|q|q.seq){return None}
+  let value=if let Some(old)=s.fence.last{
+   if req==old{s.fence.receipt}else if req.seq<=old.seq{reply(req.seq,Err(STALE))}else{Self::execute(fs,caller,s,req,store)}
   }else{Self::execute(fs,caller,s,req,store)};
-  if s.last.map_or(true,|old|req.seq>old.seq){s.last=Some(req);s.receipt=value;}
-  s.pending=Some(value);None
+  s.fence.record(req,req.seq,value,|q|q.seq);None
  }
  fn execute(fs:&RamFs,caller:u32,s:&mut Session,r:Request,store:&mut impl Store)->u64{reply(r.seq,Self::operation(fs,caller,s,r,store))}
  fn operation(fs:&RamFs,caller:u32,s:&mut Session,r:Request,store:&mut impl Store)->Result<u32,u32>{

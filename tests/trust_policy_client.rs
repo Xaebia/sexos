@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Compile the actual held-route client and ABI; no live BOOT or network claim.
 extern crate self as sex_pdx;
+#[path="../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 pub use sex_trust_config as trust_config;
 #[path="../crates/sex-pdx/src/trust_policy.rs"]pub mod trust_policy;
 #[path="../apps/kaleidoscope/src/trust_probe.rs"]mod probe;

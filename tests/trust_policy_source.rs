@@ -3,6 +3,7 @@
 //! mechanics require the native sealed image; these tests do not pretend a host
 //! fixture can establish live task authority or BOOT capability custody.
 extern crate self as sex_pdx;
+#[path="../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 pub use sex_trust_config as trust_config;
 #[path="../crates/sex-pdx/src/trust_source.rs"]pub mod trust_source;
 #[path="../crates/sex-pdx/src/trust_policy.rs"]pub mod trust_policy;

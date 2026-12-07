@@ -2,6 +2,7 @@
 //! Actual Spindle wrapper, shared client, ABI and service machine. The wire is
 //! an explicit partial-I/O peer; it provides no caller authority or DNS policy.
 extern crate self as sex_pdx;
+#[path="../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 #[path = "../crates/sex-pdx/src/network_job.rs"] pub mod network_job;
 #[path = "../servers/sexnet/src/jobs.rs"] mod jobs;
 #[path = "../apps/spindle/src/network_probe.rs"] mod probe;

@@ -2,6 +2,7 @@
 //! Private bounded state. The caller authenticates the exact live BOOT identity
 //! before every operation/advance. Neither a ticket nor a generation grants access.
 use sex_pdx::network_job::{self as abi, Request, State, MAX_BYTES, TURN};
+use sex_pdx::reply_fence::{Admit, ReplayOutbox};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity { pub pd: u32, pub task: u32 }
@@ -32,8 +33,6 @@ pub struct Snapshot {
 /// Finite private byte custody only, never a delivery or durability receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamSnapshot { pub produced: usize, pub consumed: usize, pub buffered: usize }
-#[derive(Clone, Copy)]
-struct Receipt { owner: Identity, request: Request, word: u64 }
 pub struct Machine {
     owner: Option<Identity>, ticket: u32, next_ticket: u32, seq: u32,
     state: State, request: [u8; MAX_BYTES], response: [u8; MAX_BYTES],
@@ -43,10 +42,9 @@ pub struct Machine {
     /// graceful close, and already received bytes stay readable.
     peer_fin: bool,
     streaming: bool, duplex: bool, finish_requested: bool, consumed: usize, idle_deadline: u64,
-    pending: [Option<Receipt>; 6], reply_cursor: usize,
     // One replay fence for each identity in the finite six-app BOOT roster.
     // Entries survive Release and are reclaimed only by exact retirement.
-    cached: [Option<Receipt>; 6],
+    outbox: ReplayOutbox<Identity, Request, 6>,
     resolution: Option<Resolution>,
 }
 impl Machine {
@@ -55,7 +53,7 @@ impl Machine {
             request: [0; MAX_BYTES], response: [0; MAX_BYTES], request_len: 0,
             staged: 0, sent: 0, response_len: 0, deadline: 0, last_now: 0,
             finished_send: false, peer_fin: false, streaming: false, duplex: false, finish_requested: false, consumed: 0, idle_deadline: 0,
-            pending: [None; 6], reply_cursor: 0, cached: [None; 6], resolution: None }
+            outbox: ReplayOutbox::new(), resolution: None }
     }
     pub fn is_duplex(&self) -> bool { self.duplex }
     pub fn finish_requested(&self) -> bool { self.finish_requested }
@@ -73,25 +71,10 @@ impl Machine {
         self.owner.is_some() && self.ticket == ticket
             && matches!(self.state, State::Connecting | State::Sending | State::Receiving | State::Complete)
     }
-    fn pending_slot(&self) -> Option<usize> {
-        (0..self.pending.len()).map(|offset| (self.reply_cursor + offset) % self.pending.len())
-            .find(|slot| self.pending[*slot].is_some())
-    }
-    pub fn pending_reply(&self) -> Option<(Identity, u64)> {
-        self.pending_slot().and_then(|slot| self.pending[slot]).map(|r| (r.owner, r.word))
-    }
-    pub fn reply_accepted(&mut self) {
-        if let Some(slot) = self.pending_slot() {
-            self.pending[slot] = None;
-            self.reply_cursor = (slot + 1) % self.pending.len();
-        }
-    }
+    pub fn pending_reply(&self) -> Option<(Identity, u64)> { self.outbox.pending_reply() }
+    pub fn reply_accepted(&mut self) { self.outbox.reply_accepted() }
     /// Full keeps the selected receipt intact while giving other owners a turn.
-    pub fn reply_deferred(&mut self) {
-        if let Some(slot) = self.pending_slot() {
-            self.reply_cursor = (slot + 1) % self.pending.len();
-        }
-    }
+    pub fn reply_deferred(&mut self) { self.outbox.reply_deferred() }
     fn scrub(&mut self, wire: &mut impl Wire) {
         self.request.fill(0); self.response.fill(0);
         self.request_len = 0; self.staged = 0; self.sent = 0; self.response_len = 0;
@@ -104,12 +87,7 @@ impl Machine {
     pub fn retire(&mut self, owner: Identity, wire: &mut impl Wire) -> bool {
         let held = self.owner == Some(owner);
         if held { self.scrub(wire); self.owner = None; self.ticket = 0; self.seq = 0; self.state = State::Idle; }
-        for slot in 0..self.cached.len() {
-            if self.cached[slot].map(|r| r.owner) == Some(owner) {
-                self.cached[slot] = None;
-                self.pending[slot] = None;
-            }
-        }
+        self.outbox.retire(owner);
         held
     }
     /// False means no reply capacity; no bytes, wire state, or receipts change.
@@ -126,16 +104,13 @@ impl Machine {
         admission: Result<Resolution, u32>, wire: &mut impl Wire) -> bool {
         // Reserve a replay-fence slot before applying any operation. There is
         // no eviction: another live identity must never erase an old sequence.
-        let slot = match self.cached.iter().position(|c| c.map(|c| c.owner) == Some(owner))
-            .or_else(|| self.cached.iter().position(Option::is_none)) {
-                Some(slot) => slot, None => return false,
-            };
-        // Only this owner's outstanding reply applies backpressure to it.
-        if let Some(p) = self.pending[slot] { return p.request == r; }
-        if let Some(c) = self.cached[slot] {
-            if c.request == r { self.pending[slot] = Some(c); return true; }
-            if r.seq <= c.request.seq { return self.respond(slot, owner, r, Err(abi::STALE)); }
-        }
+        let slot = match self.outbox.admit(owner, &r, r.seq, |q| q.seq) {
+            Admit::Full => return false,
+            Admit::PendingDup(_) => return true,
+            Admit::CachedDup(slot) => { self.outbox.replay_cached(slot); return true; }
+            Admit::Stale(slot) => return self.respond(slot, owner, r, Err(abi::STALE)),
+            Admit::Fresh(slot) => slot,
+        };
         // The held watermark additionally fences the current job's sequence.
         if self.owner == Some(owner) && r.seq <= self.seq {
             return self.respond(slot, owner, r, Err(abi::STALE));
@@ -147,12 +122,7 @@ impl Machine {
     }
     fn respond(&mut self, slot: usize, owner: Identity, r: Request, value: Result<u32, u32>) -> bool {
         let word = match value { Ok(v) => abi::reply(r.seq, v), Err(e) => abi::error(r.seq, e) };
-        let receipt = Receipt { owner, request: r, word };
-        self.pending[slot] = Some(receipt);
-        // An older/changed-sequence rejection must not regress the replay fence.
-        if !self.cached[slot].map(|c| r.seq <= c.request.seq).unwrap_or(false) {
-            self.cached[slot] = Some(receipt);
-        }
+        self.outbox.respond(slot, owner, r, r.seq, word, |q| q.seq);
         true
     }
     fn apply(&mut self, owner: Identity, r: Request, now: u64, admission: Result<Resolution,u32>, wire: &mut impl Wire) -> Result<u32, u32> {
@@ -497,7 +467,7 @@ mod tests {
         let mut begin=req(1,abi::BEGIN,0); begin.length=1; assert!(m.handle(B,begin,20,&mut w));
         assert_eq!(m.ticket,t+1); scrubbed(&m); assert!(!m.retire(A,&mut w)); assert_eq!(m.owner(),Some(B));
         m.request[MAX_BYTES-1]=1; m.response[MAX_BYTES-1]=2;
-        assert!(m.retire(B,&mut w)); scrubbed(&m); assert_eq!(m.pending_reply(),None); assert!(m.cached.iter().all(Option::is_none));
+        assert!(m.retire(B,&mut w)); scrubbed(&m); assert_eq!(m.pending_reply(),None); assert_eq!(m.outbox.cached_count(),0);
         assert!(!m.can_transmit(t+1));
     }
     #[test] fn opening_blocks_send_and_deadline_overflow_scrubs() {
@@ -564,7 +534,7 @@ mod tests {
         assert_eq!(call(&mut m,&mut w,prior,req(1,abi::STATUS,1)),Err(abi::DENIED));
         assert!(!m.retire(prior,&mut w));
         assert_eq!(call(&mut m,&mut w,A,begin),Ok(next_ticket));
-        assert_eq!(m.cached.iter().filter(|c| c.is_some()).count(),6);
+        assert_eq!(m.outbox.cached_count(),6);
         assert_eq!(w.aborts,0);
     }
 
@@ -598,12 +568,12 @@ mod tests {
         assert_eq!(m.pending_reply(),Some((A,abi::reply(1,1))));
         assert!(m.retire(A,&mut w)); assert_eq!(m.pending_reply(),Some(receipt_b));
         assert_eq!(m.owner(),None); assert_eq!(w.aborts,1); scrubbed(&m);
-        assert_eq!(m.cached.iter().filter(|r| r.is_some()).count(),1);
+        assert_eq!(m.outbox.cached_count(),1);
         assert!(m.handle(B,begin,10,&mut w)); assert_eq!(m.pending_reply(),Some(receipt_b));
         m.reply_accepted();
         assert!(m.handle(B,begin,11,&mut w)); assert_eq!(m.pending_reply(),Some(receipt_b));
         assert!(!m.retire(B,&mut w)); assert_eq!(m.pending_reply(),None);
-        assert!(m.cached.iter().all(Option::is_none));
+        assert_eq!(m.outbox.cached_count(),0);
     }
 
     #[test] fn held_other_protocol_blocks_begin_with_retained_replay_receipt() {
@@ -765,7 +735,7 @@ mod tests {
     }
     #[test] fn stream_cancel_release_retire_scrub_whole_buffers_and_exact_pending_receipts() {
         for cleanup in [abi::CANCEL,abi::RELEASE,0]{let(mut m,mut w,t)=streaming();w.incoming=vec![0x61;1024];m.advance(12,&mut w);m.request[MAX_BYTES-1]=9;m.response[MAX_BYTES-1]=8;
-            if cleanup==0{assert!(m.handle(A,read(4,t,0,4),12,&mut w));assert!(!m.retire(B,&mut w));assert_eq!(m.consumed,4);assert!(m.retire(A,&mut w));assert_eq!(m.pending_reply(),None);assert!(m.cached.iter().all(Option::is_none));assert_eq!(m.owner(),None);}
+            if cleanup==0{assert!(m.handle(A,read(4,t,0,4),12,&mut w));assert!(!m.retire(B,&mut w));assert_eq!(m.consumed,4);assert!(m.retire(A,&mut w));assert_eq!(m.pending_reply(),None);assert_eq!(m.outbox.cached_count(),0);assert_eq!(m.owner(),None);}
             else{assert_eq!(call_at(&mut m,&mut w,A,req(4,cleanup,t),12),Ok(0));if cleanup==abi::CANCEL{assert_eq!(m.state,State::Cancelled);assert_eq!(m.owner(),Some(A));assert_eq!(call_at(&mut m,&mut w,A,req(5,abi::RELEASE,t),13),Ok(0));}assert_eq!(m.owner(),None);}
             scrubbed(&m);assert_eq!((m.response_len,m.consumed),(0,0));assert!(!m.streaming);assert_eq!(m.idle_deadline,0);assert!(!m.can_transmit(t));assert_eq!(w.begins,1);}
     }
@@ -874,7 +844,7 @@ mod tests {
     }
     #[test]fn duplex_deadlines_and_cleanup_scrub_both_rings_and_clear_mode(){
         for cleanup in [abi::CANCEL,abi::RELEASE,0,255]{let(mut m,mut w,t,seq)=duplex(1);m.advance(11,&mut w);w.incoming=b"secret ciphertext".to_vec();m.advance(12,&mut w);
-            if cleanup==0{assert!(m.retire(A,&mut w));assert_eq!(m.pending_reply(),None);assert!(m.cached.iter().all(Option::is_none));}
+            if cleanup==0{assert!(m.retire(A,&mut w));assert_eq!(m.pending_reply(),None);assert_eq!(m.outbox.cached_count(),0);}
             else if cleanup==255{m.advance(5012,&mut w);assert_eq!(m.state,State::Failed);}
             else{assert_eq!(call_at(&mut m,&mut w,A,req(seq,cleanup,t),12),Ok(0));}
             scrubbed(&m);assert!(!m.is_duplex());assert!(!m.finish_requested());assert_eq!((m.staged,m.sent,m.consumed,m.response_len),(0,0,0,0));assert!(!m.can_transmit(t));

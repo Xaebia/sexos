@@ -2,6 +2,7 @@
 //! Public host fixtures supply policy, seed words and UTC. No network, native
 //! memory reclamation, peer authentication or source authority is simulated.
 extern crate self as sex_pdx;
+#[path="../../../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 pub use sex_trust_config as trust_config;
 #[path="../../sex-pdx/src/network_job.rs"]pub mod network_job;
 #[path="../../sex-pdx/src/trust_source.rs"]pub mod trust_source;

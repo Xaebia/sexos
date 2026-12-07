@@ -2,6 +2,7 @@
 //! Fixed-name DNS custody. Parent authenticates the exact live BOOT identity.
 use crate::jobs::Identity;
 use sex_pdx::network_dns::{self as a,Request,State};
+use sex_pdx::reply_fence::{Admit, ReplayOutbox};
 use sex_net::dns_wire;
 // get_ticks is a raw timer counter. Calibrated LAPIC cadence is nominally 1ms;
 // fallback timing is approximate. These are bounded nominal lifetimes, not a
@@ -14,12 +15,11 @@ pub struct Resolved {
  pub observed_tick:u64,pub expires_tick:u64,
 }
 pub trait Wire{fn begin(&mut self,ticket:u32)->Result<(),u32>;fn receive(&mut self,out:&mut[u8;512])->Result<Option<usize>,u32>;fn abort(&mut self);}
-#[derive(Clone,Copy)]struct Receipt{owner:Identity,request:Request,word:u64}
 pub struct Machine{owner:Option<Identity>,ticket:u32,next_ticket:u32,state:State,deadline:u64,last:u64,
  answer:Option<dns_wire::Answer>,candidate:Option<Resolved>,records:[Option<Resolved>;6],records_clock:u64,
- failure:u32,receive:[u8;512],pending:[Option<Receipt>;6],cached:[Option<Receipt>;6],cursor:usize}
+ failure:u32,receive:[u8;512],outbox:ReplayOutbox<Identity,Request,6>}
 impl Machine{
- pub const fn new()->Self{Self{owner:None,ticket:0,next_ticket:1,state:State::Idle,deadline:0,last:0,answer:None,candidate:None,records:[None;6],records_clock:0,failure:0,receive:[0;512],pending:[None;6],cached:[None;6],cursor:0}}
+ pub const fn new()->Self{Self{owner:None,ticket:0,next_ticket:1,state:State::Idle,deadline:0,last:0,answer:None,candidate:None,records:[None;6],records_clock:0,failure:0,receive:[0;512],outbox:ReplayOutbox::new()}}
  pub fn owner(&self)->Option<Identity>{self.owner}
  pub fn state(&self)->State{self.state}
  pub fn ticket(&self)->u32{self.ticket}
@@ -47,7 +47,7 @@ impl Machine{
    if self.records[i].is_some_and(|r|now<r.observed_tick||now>=r.expires_tick){self.records[i]=None;}
    // A fresh BEGIN cleared this owner's released record. Candidate and released
    // record therefore consume at most one liveness query per replay-fence slot.
-   let candidate_here=self.candidate.is_some_and(|r|self.cached[i].map(|c|c.owner)==Some(r.owner));
+   let candidate_here=self.candidate.is_some_and(|r|self.outbox.owner_at(i)==Some(r.owner));
    let owner=self.records[i].map(|r|r.owner).or_else(||if candidate_here{self.candidate.map(|r|r.owner)}else{None});
    if owner.is_some_and(|owner|!live(owner)){
     self.records[i]=None;if candidate_here{self.candidate=None;}
@@ -61,29 +61,31 @@ impl Machine{
    observed_tick:now,expires_tick:now.checked_add(lifetime)?})
  }
  pub fn can_transmit(&self,ticket:u32)->bool{self.owner.is_some()&&self.ticket==ticket&&self.state==State::Waiting}
- fn slot(&self)->Option<usize>{(0..6).map(|n|(self.cursor+n)%6).find(|i|self.pending[*i].is_some())}
- pub fn pending_reply(&self)->Option<(Identity,u64)>{self.slot().and_then(|i|self.pending[i]).map(|r|(r.owner,r.word))}
- pub fn reply_accepted(&mut self){if let Some(i)=self.slot(){self.pending[i]=None;self.cursor=(i+1)%6;}}
- pub fn reply_deferred(&mut self){if let Some(i)=self.slot(){self.cursor=(i+1)%6;}}
+ pub fn pending_reply(&self)->Option<(Identity,u64)>{self.outbox.pending_reply()}
+ pub fn reply_accepted(&mut self){self.outbox.reply_accepted()}
+ pub fn reply_deferred(&mut self){self.outbox.reply_deferred()}
  fn scrub(&mut self,wire:&mut impl Wire){self.receive.fill(0);self.answer=None;self.candidate=None;self.deadline=0;self.last=0;wire.abort();}
  fn fail(&mut self,why:u32,wire:&mut impl Wire){self.scrub(wire);self.failure=why;self.state=State::Failed;}
  pub fn retire(&mut self,owner:Identity,wire:&mut impl Wire)->bool{
   let held=self.owner==Some(owner);if held{self.scrub(wire);self.owner=None;self.ticket=0;self.failure=0;self.state=State::Idle;}
   if self.candidate.is_some_and(|r|r.owner==owner){self.candidate=None;}
-  for i in 0..6{
-   if self.records[i].is_some_and(|r|r.owner==owner){self.records[i]=None;}
-   if self.cached[i].map(|r|r.owner)==Some(owner){self.cached[i]=None;self.pending[i]=None;}
-  }held
+  for i in 0..6{if self.records[i].is_some_and(|r|r.owner==owner){self.records[i]=None;}}
+  self.outbox.retire(owner);
+  held
  }
  pub fn handle(&mut self,owner:Identity,r:Request,now:u64,other_held:bool,wire:&mut impl Wire)->bool{
-  let Some(i)=self.cached.iter().position(|c|c.map(|c|c.owner)==Some(owner)).or_else(||self.cached.iter().position(Option::is_none))else{return false;};
-  if let Some(p)=self.pending[i]{return p.request==r;}
-  if let Some(c)=self.cached[i]{if c.request==r{self.pending[i]=Some(c);return true;}if r.seq<=c.request.seq{return self.respond(i,owner,r,Err(a::STALE));}}
+  let i=match self.outbox.admit(owner,&r,r.seq,|q|q.seq){
+   Admit::Full=>return false,
+   Admit::PendingDup(_)=>return true,
+   Admit::CachedDup(i)=>{self.outbox.replay_cached(i);return true;}
+   Admit::Stale(i)=>return self.respond(i,owner,r,Err(a::STALE)),
+   Admit::Fresh(i)=>i,
+  };
   let result=self.apply(owner,r,now,other_held,wire);self.respond(i,owner,r,result)
  }
  fn respond(&mut self,i:usize,owner:Identity,r:Request,result:Result<u32,u32>)->bool{
-  let receipt=Receipt{owner,request:r,word:match result{Ok(v)=>a::reply(r.seq,v),Err(e)=>a::error(r.seq,e)}};
-  self.pending[i]=Some(receipt);if self.cached[i].is_none_or(|c|r.seq>c.request.seq){self.cached[i]=Some(receipt);}true
+  let word=match result{Ok(v)=>a::reply(r.seq,v),Err(e)=>a::error(r.seq,e)};
+  self.outbox.respond(i,owner,r,r.seq,word,|q|q.seq);true
  }
  fn apply(&mut self,owner:Identity,r:Request,now:u64,other_held:bool,wire:&mut impl Wire)->Result<u32,u32>{
   if owner.pd==0||owner.task==0||Request::decode(r.encode())!=Ok(r){return Err(a::INVALID);}
@@ -93,7 +95,7 @@ impl Machine{
    let deadline=now.checked_add(5000).ok_or(a::TIMEOUT)?;
    // Only a fresh admitted BEGIN invalidates its owner's preceding record.
    // Pending/duplicate/stale admission already returned above without effects.
-   for i in 0..6{if self.cached[i].map(|c|c.owner)==Some(owner){self.records[i]=None;}}
+   if let Some(i)=self.outbox.slot_of(owner){self.records[i]=None;}
    self.candidate=None;
    self.ticket=self.next_ticket;self.next_ticket+=1;self.owner=Some(owner);self.state=State::Waiting;
    self.deadline=deadline;self.last=now;self.answer=None;self.failure=0;self.receive.fill(0);
@@ -109,7 +111,7 @@ impl Machine{
    a::RELEASE=>{
     let promoted=self.candidate.filter(|r|self.state==State::Complete&&r.owner==owner
      &&r.generation==self.ticket&&self.valid_time(r,now));
-    if let Some(i)=self.cached.iter().position(|c|c.map(|c|c.owner)==Some(owner)){self.records[i]=promoted;}
+    if let Some(i)=self.outbox.slot_of(owner){self.records[i]=promoted;}
     self.records_clock=self.records_clock.max(now);
     self.scrub(wire);self.owner=None;self.ticket=0;self.failure=0;self.state=State::Idle;Ok(0)
    },
@@ -147,7 +149,7 @@ impl Machine{
  #[test]fn foreign_owner_task_and_ticket_have_no_effect(){let mut m=Machine::new();let mut p=Peer::new();call(&mut m,&mut p,A,r(1,a::BEGIN,0)).unwrap();for o in[B,Identity{pd:15,task:99}]{assert_eq!(call(&mut m,&mut p,o,r(1,a::CANCEL,1)),Err(a::DENIED));}assert_eq!(call(&mut m,&mut p,A,r(2,a::CANCEL,2)),Err(a::STALE));assert_eq!(m.owner(),Some(A));assert_eq!(p.aborts,0);}
  #[test]fn timeout_backward_clock_malformed_and_transport_fail_scrub(){for which in 0..4{let mut m=Machine::new();let mut p=Peer::new();call(&mut m,&mut p,A,r(1,a::BEGIN,0)).unwrap();let now=match which{0=>5010,1=>9,2=>{p.response=Some(vec![0;4]);11},_=>{p.error=Some(a::IO);11}};m.advance(now,&mut p);assert_eq!(m.state(),State::Failed);clean(&m);assert!(!m.can_transmit(1));assert_eq!(call(&mut m,&mut p,A,r(2,a::RESULT,1)),Err(if which<2{a::TIMEOUT}else{a::IO}));}}
  #[test]fn unrelated_response_ignored_then_matching_answer_accepted(){let mut m=Machine::new();let mut p=Peer::new();call(&mut m,&mut p,A,r(1,a::BEGIN,0)).unwrap();p.response=Some(response(2));m.advance(11,&mut p);assert_eq!(m.state(),State::Waiting);p.response=Some(response(1));m.advance(12,&mut p);assert_eq!(m.state(),State::Complete);}
- #[test]fn cancellation_retirement_and_late_old_response_cannot_resurrect(){let mut m=Machine::new();let mut p=Peer::new();call(&mut m,&mut p,A,r(1,a::BEGIN,0)).unwrap();call(&mut m,&mut p,A,r(2,a::CANCEL,1)).unwrap();p.response=Some(response(1));m.advance(11,&mut p);assert_eq!(m.state(),State::Cancelled);clean(&m);call(&mut m,&mut p,A,r(3,a::RELEASE,1)).unwrap();assert_eq!(call(&mut m,&mut p,A,r(4,a::BEGIN,0)),Ok(2));p.response=Some(response(1));m.advance(11,&mut p);assert_eq!(m.state(),State::Waiting);assert!(!m.retire(Identity{pd:15,task:99},&mut p));assert!(m.retire(A,&mut p));assert_eq!(m.pending_reply(),None);assert!(m.cached.iter().all(Option::is_none));clean(&m);}
+ #[test]fn cancellation_retirement_and_late_old_response_cannot_resurrect(){let mut m=Machine::new();let mut p=Peer::new();call(&mut m,&mut p,A,r(1,a::BEGIN,0)).unwrap();call(&mut m,&mut p,A,r(2,a::CANCEL,1)).unwrap();p.response=Some(response(1));m.advance(11,&mut p);assert_eq!(m.state(),State::Cancelled);clean(&m);call(&mut m,&mut p,A,r(3,a::RELEASE,1)).unwrap();assert_eq!(call(&mut m,&mut p,A,r(4,a::BEGIN,0)),Ok(2));p.response=Some(response(1));m.advance(11,&mut p);assert_eq!(m.state(),State::Waiting);assert!(!m.retire(Identity{pd:15,task:99},&mut p));assert!(m.retire(A,&mut p));assert_eq!(m.pending_reply(),None);assert_eq!(m.outbox.cached_count(),0);clean(&m);}
  #[test]fn full_receipt_retained_and_other_owner_served_fairly(){let mut m=Machine::new();let mut p=Peer::new();assert!(m.handle(A,r(1,a::BEGIN,0),10,false,&mut p));let receipt=m.pending_reply();assert!(!m.handle(A,r(2,a::CANCEL,1),10,false,&mut p));assert!(m.handle(B,r(1,a::BEGIN,0),10,false,&mut p));assert_eq!(m.pending_reply(),receipt);m.reply_deferred();assert_eq!(m.pending_reply(),Some((B,a::error(1,a::BUSY))));m.reply_accepted();assert_eq!(m.pending_reply(),receipt);assert_eq!(p.begins.len(),1);}
  #[test]fn other_protocol_hold_and_overflow_reject_before_effects(){let mut m=Machine::new();let mut p=Peer::new();assert!(m.handle(A,r(1,a::BEGIN,0),10,true,&mut p));assert_eq!(m.pending_reply(),Some((A,a::error(1,a::BUSY))));m.reply_accepted();assert!(m.handle(A,r(2,a::BEGIN,0),u64::MAX,false,&mut p));assert_eq!(m.pending_reply(),Some((A,a::error(2,a::TIMEOUT))));assert!(p.begins.is_empty());assert_eq!(m.owner(),None);}
  #[test]fn failed_begin_still_yields_ticket_for_release(){let mut m=Machine::new();let mut p=Peer::new();p.error=Some(a::OFFLINE);assert_eq!(call(&mut m,&mut p,A,r(1,a::BEGIN,0)),Ok(1));assert_eq!(m.state(),State::Failed);assert_eq!(m.owner(),Some(A));assert_eq!(call(&mut m,&mut p,A,r(2,a::RESULT,1)),Err(a::OFFLINE));assert_eq!(call(&mut m,&mut p,A,r(3,a::RELEASE,1)),Ok(0));clean(&m);}
@@ -214,17 +216,17 @@ impl Machine{
   assert_eq!(m.owner(),None);assert_eq!(m.owned_records(A),1);assert_eq!(m.owned_records(B),1);
   assert!(!m.retire(Identity{pd:A.pd,task:A.task+1},&mut p));assert!(m.resolved(A,first,112).is_some());
   let aborts=p.aborts;assert!(!m.retire(A,&mut p));assert_eq!(p.aborts,aborts);assert_eq!(m.owned_records(A),0);
-  assert!(m.resolved(B,second,112).is_some());assert!(!m.cached.iter().flatten().any(|r|r.owner==A));
-  assert!(m.cached.iter().flatten().any(|r|r.owner==B));
+  assert!(m.resolved(B,second,112).is_some());assert!(m.outbox.slot_of(A).is_none());
+  assert!(m.outbox.slot_of(B).is_some());
  }
  #[test]fn record_maintenance_is_bounded_preserves_fences_and_does_not_evict_dead_owner_slots(){
   let mut m=Machine::new();let mut p=Peer::new();
   for n in 0..6{let owner=Identity{pd:100+n,task:200+n};publish(&mut m,&mut p,owner,1,100+u64::from(n)*10,60);}
   let mut calls=0;m.maintain_records(200,|_|{calls+=1;true});assert_eq!(calls,6);
   let dead=Identity{pd:100,task:200};m.maintain_records(201,|owner|owner!=dead);
-  assert_eq!(m.owned_records(dead),0);assert_eq!(m.records.iter().flatten().count(),5);assert_eq!(m.cached.iter().flatten().count(),6);
+  assert_eq!(m.owned_records(dead),0);assert_eq!(m.records.iter().flatten().count(),5);assert_eq!(m.outbox.cached_count(),6);
   let begins=p.begins.len();assert!(!m.handle(A,r(1,a::BEGIN,0),202,false,&mut p));assert_eq!(p.begins.len(),begins);
-  m.maintain_records(70_000,|_|true);assert!(m.records.iter().all(Option::is_none));assert_eq!(m.cached.iter().flatten().count(),6);
+  m.maintain_records(70_000,|_|true);assert!(m.records.iter().all(Option::is_none));assert_eq!(m.outbox.cached_count(),6);
  }
  #[test]fn maintenance_clock_rollback_revokes_records_and_candidates_without_replay_resurrection(){
   let mut m=Machine::new();let mut p=Peer::new();let ticket=publish(&mut m,&mut p,A,1,100,60);

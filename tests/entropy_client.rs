@@ -2,6 +2,7 @@
 //! Actual client/ABIs/private broker. Provider values are public test fixtures;
 //! there is no live CPU entropy source, guest pointer, hash or serial output.
 extern crate self as sex_pdx;
+#[path="../crates/sex-pdx/src/reply_fence.rs"]pub mod reply_fence;
 #[path="../crates/sex-pdx/src/network_job.rs"]pub mod network_job;
 #[path="../crates/sex-pdx/src/entropy_source.rs"]pub mod entropy_source;
 #[path="../crates/sex-pdx/src/entropy_seed.rs"]pub mod entropy_seed;

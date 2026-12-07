@@ -4,32 +4,29 @@
 //! fallback. Cached queries are historical snapshots, not fresh time checks.
 use sex_pdx::certificate_time::{self as a,Request};
 use sex_pdx::clock_source::{self as source,Identity,Info,Snapshot as SourceSnapshot};
+use sex_pdx::reply_fence::{Admit, ReplayOutbox};
 const OWNERS:usize=6;
-#[derive(Clone,Copy)]
-struct Receipt {owner:Identity,request:Request,word:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Snapshot {pub high_water:Option<u64>,pub rollback:bool}
 pub struct Machine {
     high_water:Option<u64>,rollback:bool,
-    pending:[Option<Receipt>;OWNERS],cached:[Option<Receipt>;OWNERS],cursor:usize,
+    outbox:ReplayOutbox<Identity,Request,OWNERS>,
 }
 impl Machine {
-    pub const fn new()->Self {Self {high_water:None,rollback:false,pending:[None;OWNERS],cached:[None;OWNERS],cursor:0}}
+    pub const fn new()->Self {Self {high_water:None,rollback:false,outbox:ReplayOutbox::new()}}
     pub fn snapshot(&self)->Snapshot {Snapshot {high_water:self.high_water,rollback:self.rollback}}
-    fn selected(&self)->Option<usize> {(0..OWNERS).map(|n|(self.cursor+n)%OWNERS).find(|i|self.pending[*i].is_some())}
-    pub fn pending_reply(&self)->Option<(Identity,u64)> {self.selected().and_then(|i|self.pending[i]).map(|r|(r.owner,r.word))}
-    pub fn reply_accepted(&mut self) {if let Some(i)=self.selected(){self.pending[i]=None;self.cursor=(i+1)%OWNERS;}}
-    pub fn reply_deferred(&mut self) {if let Some(i)=self.selected(){self.cursor=(i+1)%OWNERS;}}
+    pub fn pending_reply(&self)->Option<(Identity,u64)> {self.outbox.pending_reply()}
+    pub fn reply_accepted(&mut self) {self.outbox.reply_accepted()}
+    pub fn reply_deferred(&mut self) {self.outbox.reply_deferred()}
     fn poison(&mut self) {
         self.rollback=true;
-        for slots in [&mut self.pending,&mut self.cached] {for slot in slots {
-            if let Some(r)=slot.as_mut() {if a::decode_reply(r.word,r.request.seq).is_ok() {r.word=a::error(r.request.seq,a::ROLLBACK);}}
-        }}
+        self.outbox.for_each_receipt_mut(|r| {
+            if a::decode_reply(r.word,r.request.seq).is_ok() {r.word=a::error(r.request.seq,a::ROLLBACK);}
+        });
     }
     fn respond(&mut self,i:usize,owner:Identity,r:Request,result:Result<u32,u32>)->bool {
-        let receipt=Receipt {owner,request:r,word:match result {Ok(v)=>a::reply(r.seq,v),Err(e)=>a::error(r.seq,e)}};
-        self.pending[i]=Some(receipt);
-        if self.cached[i].is_none_or(|c|r.seq>c.request.seq) {self.cached[i]=Some(receipt);}
+        let word=match result {Ok(v)=>a::reply(r.seq,v),Err(e)=>a::error(r.seq,e)};
+        self.outbox.respond(i,owner,r,r.seq,word,|q|q.seq);
         true
     }
     /// False means no source call or state effect: invalid correlation, six
@@ -38,13 +35,13 @@ impl Machine {
     /// receipt slot before invoking the source; never evict an owner fence.
     pub fn handle(&mut self,owner:Identity,r:Request,info:Option<Info>,provider:impl FnOnce()->Result<SourceSnapshot,u64>)->bool {
         if !owner.valid()||!r.valid() {return false;}
-        let Some(i)=self.cached.iter().position(|c|c.is_some_and(|c|c.owner==owner))
-            .or_else(||self.cached.iter().position(Option::is_none)) else {return false;};
-        if let Some(p)=self.pending[i] {return p.request==r;}
-        if let Some(c)=self.cached[i] {
-            if c.request==r {self.pending[i]=Some(c);return true;}
-            if r.seq<c.request.seq {return self.respond(i,owner,r,Err(a::STALE));}
-        }
+        let i=match self.outbox.admit(owner,&r,r.seq,|q|q.seq) {
+            Admit::Full=>return false,
+            Admit::PendingDup(_)=>return true,
+            Admit::CachedDup(i)=>{self.outbox.replay_cached(i);return true;}
+            Admit::Stale(i)=>return self.respond(i,owner,r,Err(a::STALE)),
+            Admit::Fresh(i)=>i,
+        };
         // The exclusive machine borrow and selected empty pending/fence slot
         // reserve capacity before source work; no fallible delivery occurs here.
         let result=self.sample(owner,info,provider);
@@ -64,13 +61,7 @@ impl Machine {
     }
     /// Exact terminal retirement removes this owner's receipts/fence only.
     /// The boot-global high-water and poison survive every owner retirement.
-    pub fn retire(&mut self,owner:Identity)->bool {
-        let mut removed=false;
-        for i in 0..OWNERS {if self.cached[i].is_some_and(|r|r.owner==owner) {
-            self.cached[i]=None;self.pending[i]=None;removed=true;
-        }}
-        removed
-    }
+    pub fn retire(&mut self,owner:Identity)->bool {self.outbox.retire(owner)}
 }
 #[cfg(test)] mod tests {
     use super::*;
@@ -86,7 +77,7 @@ impl Machine {
     #[test] fn authorization_and_full_slot_reservation_precede_source() {
         let mut m=Machine::new();
         for metadata in [None,info(B),Some(Info {consumer:A,source:2})] {
-            let seq=m.cached.iter().flatten().map(|r|r.request.seq).max().unwrap_or(0)+1;
+            let seq=m.outbox.max_cached_seq(|r|r.seq)+1;
             assert!(m.handle(A,Request {seq},metadata,forbidden));assert_eq!(a::decode_reply(m.pending_reply().unwrap().1,seq),Err(a::DENIED));m.reply_accepted();
         }
         for owner in [Identity {pd:0,task:15},Identity {pd:15,task:0}] {assert!(!m.handle(owner,Request {seq:1},info(owner),forbidden));}
