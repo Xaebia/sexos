@@ -1,0 +1,9 @@
+[package]
+name = "sex-daily-essentials"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Daily-driver essentials: captive-portal detector, authenticated NTS clock discipline, and UVC webcam/shutter controller"
+
+[lib]
+path = "src/lib.rs"
