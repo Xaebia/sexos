@@ -384,6 +384,7 @@ jobs:
         rustc --edition=2021 -O -C overflow-checks=on --test tests/web_viewport.rs -o "$RUNNER_TEMP/web-viewport"
         "$RUNNER_TEMP/web-viewport"
         cargo test --locked -p sex-web --test viewport
+        cargo test --locked --offline -p kaleidoscope --no-default-features --release --test browser_script --test browser_html_text
     - name: Intel Wi-Fi driver core (crypto vectors, handshakes, firmware files, power-up)
       run: bash scripts/wifi_host_gate.sh
     - name: Realtek RTL8852CE Wi-Fi driver core (firmware files, PCIe power-on on a simulated chip)

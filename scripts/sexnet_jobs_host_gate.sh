@@ -127,7 +127,7 @@ echo '[sexnet.document.reader.host] PASS scope=actual_viewport_reader_and_shared
 
 rustc --edition=2021 --test "$ROOT_DIR/tests/browser_asset.rs" -o "$TEST_DIR/browser-asset-tests"
 "$TEST_DIR/browser-asset-tests"
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p kaleidoscope --no-default-features --release --test browser_script --test browser_html_text
+cargo test --locked --offline --manifest-path "$ROOT_DIR/Cargo.toml" -p kaleidoscope --no-default-features --release --test browser_script --test browser_html_text
 rustc --edition=2021 --test "$ROOT_DIR/tests/png_decode.rs" -o "$TEST_DIR/png-decode-tests"
 "$TEST_DIR/png-decode-tests"
 rustc --edition=2021 --test "$ROOT_DIR/tests/browser_bitmap_delivery.rs" -o "$TEST_DIR/browser-bitmap-tests"

@@ -100,7 +100,7 @@ class HtmlPeer(doc.ControlledHTTPSPeer):
    except socket.timeout:pass
 
 def expected_text(root,page=PAGE):
- r=subprocess.run(['cargo','run','-q','--manifest-path',str(root/'Cargo.toml'),'-p','kaleidoscope','--no-default-features','--release','--example','html_text_oracle'],input=page,capture_output=True,check=True);links,cut=map(int,r.stderr.split())
+ r=subprocess.run(['cargo','run','-q','--locked','--offline','--manifest-path',str(root/'Cargo.toml'),'-p','kaleidoscope','--no-default-features','--release','--example','html_text_oracle'],input=page,capture_output=True,check=True);links,cut=map(int,r.stderr.split())
  return r.stdout,links,cut
 
 def geometry(trace,contract,text,request=REQUEST,path=b'/page.html'):
