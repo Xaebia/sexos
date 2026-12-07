@@ -1,0 +1,21 @@
+# PR 1289: Spindle idle tether self-wait (fixes 4.87M syscalls/s idle spin).
+name = "pr-1289"
+about = "Spindle idle tether waits via sys_wait_self_ticks(10) instead of spinning sys_yield(), dropping idle syscall rate and CPU package temperature"
+proof = "P3"
+
+[[step]]
+send = "score syscalls"
+wait = 8
+expect = ['score syscalls domains=\d+ syscalls_per_s=[0-9]{1,5}\b']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "power"
+wait = 6
+expect = ['power:', 'thermal:']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'spindle']
