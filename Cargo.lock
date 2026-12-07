@@ -548,6 +548,7 @@ dependencies = [
 name = "batik-core"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "libm",
  "miniz_oxide 0.9.1",
  "sex-archive",
@@ -916,6 +917,7 @@ name = "cabaret-plugins"
 version = "0.1.0"
 dependencies = [
  "cabaret-core",
+ "crc32fast",
  "libm",
  "sex-color",
  "sex-wasm",
@@ -1410,6 +1412,7 @@ dependencies = [
 name = "corset-core"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "sex-crypt",
  "sex-disk",
  "sex-volumes",
@@ -6540,6 +6543,7 @@ dependencies = [
 name = "polyamour"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "png 0.18.1",
  "polyamour-wasm",
  "sex-3d",
@@ -7734,6 +7738,7 @@ name = "sex-bt"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
+ "crc32fast",
  "p256",
 ]
 
@@ -7753,6 +7758,7 @@ dependencies = [
 name = "sex-cobrowse"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "miniz_oxide 0.9.1",
  "serde_json",
  "sex-html",
@@ -7825,6 +7831,7 @@ version = "0.1.0"
 name = "sex-disk"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "ed25519-compact",
  "sha2 0.10.9",
 ]
@@ -7958,6 +7965,7 @@ version = "0.1.0"
 name = "sex-graphics"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "sex-pdx",
  "sex-theme",
 ]
@@ -7977,6 +7985,9 @@ version = "0.1.0"
 [[package]]
 name = "sex-hotswap"
 version = "0.1.0"
+dependencies = [
+ "crc32fast",
+]
 
 [[package]]
 name = "sex-html"
@@ -7986,6 +7997,7 @@ version = "0.1.0"
 name = "sex-http"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "psl",
  "sex-net-config",
 ]
@@ -8420,6 +8432,9 @@ dependencies = [
 [[package]]
 name = "sex-thunderbolt"
 version = "0.1.0"
+dependencies = [
+ "sex-disk",
+]
 
 [[package]]
 name = "sex-time"
@@ -8459,6 +8474,7 @@ name = "sex-torrent"
 version = "0.1.0"
 dependencies = [
  "crypto-bigint",
+ "sex-disk",
  "sex-episodes",
  "sha1 0.10.7",
  "sha2 0.10.9",
@@ -8490,11 +8506,15 @@ version = "0.1.0"
 [[package]]
 name = "sex-volumes"
 version = "0.1.0"
+dependencies = [
+ "sex-disk",
+]
 
 [[package]]
 name = "sex-vt"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "miniz_oxide 0.8.9",
  "regex-automata",
  "rustybuzz",
@@ -8517,6 +8537,7 @@ dependencies = [
 name = "sex-web"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "libm",
  "sex-canvas",
  "sex-fetch",
@@ -8747,6 +8768,7 @@ dependencies = [
  "libsys",
  "linked_list_allocator",
  "serde",
+ "sex-disk",
  "sex-pdx",
  "sex-rt",
  "spin",
@@ -9227,6 +9249,7 @@ dependencies = [
 name = "splicy"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "sex-app",
  "sex-media",
  "sex-office",

@@ -57,22 +57,8 @@ impl State {
 }
 
 /// crc32c as ext4 uses it: the raw update, no inversion before or after.
-const fn crc_table() -> [u32; 256] {
-    let mut t = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 { c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 }; k += 1; }
-        t[i] = c;
-        i += 1;
-    }
-    t
-}
-static CRC: [u32; 256] = crc_table();
-pub(crate) fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
-    for b in data { crc = CRC[((crc ^ *b as u32) & 0xFF) as usize] ^ (crc >> 8); }
-    crc
+pub(crate) fn crc32c(crc: u32, data: &[u8]) -> u32 {
+    sex_disk::crc32::crc32c_raw(crc, data)
 }
 
 fn put16(b: &mut [u8], at: usize, v: u16) { b[at..at + 2].copy_from_slice(&v.to_le_bytes()); }

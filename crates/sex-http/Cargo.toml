@@ -5,6 +5,7 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+crc32fast = { version = "1.5.4", default-features = false }
 sex-net-config = { path = "../sex-net-config" }
 # Mozilla Public Suffix List (MIT/Apache-2.0, no_std), as in sex-fetch: site and cookie
 # scoping must not treat `github.io` or `co.uk` as a registrable domain.

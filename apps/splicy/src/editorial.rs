@@ -626,17 +626,9 @@ pub struct X9EditDeltaPacket {
     pub ops: Vec<RemoteEditOp>,
 }
 
-/// Standard IEEE 802.3 CRC32 (tableless bitwise implementation, `no_std` + safe).
+/// Standard IEEE 802.3 CRC32.
 fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 fn push_str(buf: &mut Vec<u8>, s: &str) {

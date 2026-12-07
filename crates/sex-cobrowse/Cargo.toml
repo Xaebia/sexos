@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 description = "Kaleidoscope agent control: an MCP server (Streamable HTTP) for Vegavis or any MCP client to drive a browser tab the person watches, with handoff for logins (no_std + alloc, no I/O)"
 
 [dependencies]
+crc32fast = { version = "1.5.4", default-features = false }
 sex-html = { path = "../sex-html" }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
