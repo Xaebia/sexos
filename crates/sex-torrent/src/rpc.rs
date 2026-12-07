@@ -245,39 +245,35 @@ pub mod json {
 
 pub use json::Json;
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// Standard base64 with padding.
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for k in 0..4 {
-            if k <= c.len() { s.push(B64[(n >> (18 - 6 * k)) as usize & 63] as char); } else { s.push('='); }
-        }
-    }
-    s
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(data)
 }
 
 /// Decodes base64 (standard or URL alphabet); whitespace is skipped, padding optional.
 pub fn base64_decode(s: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    let (mut acc, mut bits) = (0u32, 0u32);
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use base64::{alphabet::STANDARD, Engine};
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let mut cleaned = Vec::with_capacity(s.len());
     let mut pad = false;
     for &c in s {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62, b'/' | b'_' => 63,
-            b'=' => { pad = true; continue; }
+        match c {
             b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => return None,
-        };
-        if pad { return None; }
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); acc &= (1 << bits) - 1; }
+            b'=' => { pad = true; continue; }
+            _ if pad => return None,
+            b'-' => cleaned.push(b'+'),
+            b'_' => cleaned.push(b'/'),
+            _ => cleaned.push(c),
+        }
     }
-    Some(out)
+    ENGINE.decode(&cleaned).ok()
 }
 
 /// Compares secrets without an early exit on the first difference.

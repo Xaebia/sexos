@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 description = "A VT100/xterm terminal screen for SexOS: escape parsing, cells, scrollback, selection, keys and drawing"
 
 [dependencies]
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 # MIT/Apache-2.0, no_std without its default `std` feature: the escape-sequence state
 # machine (Paul Williams' DEC parser) that Alacritty uses.
 vte = { version = "0.15", default-features = false }
