@@ -1,0 +1,26 @@
+# PR 1296: Kaleidoscope slice 2 — unify web_page::resolve onto sex-html::url.
+# Opens real pages (including HTTP->HTTPS redirect & relative links) in Kaleidoscope.
+name = "pr-1296"
+about = "Kaleidoscope slice 2 (web_page::resolve -> sex-html::url): open real pages and redirects"
+proof = "P3"
+
+[[step]]
+send = "run kaleidoscope http://example.com/"
+wait = 15
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "pr-1296-redirect.png"
+
+[[step]]
+send = "run kaleidoscope https://en.wikipedia.org/wiki/Main_Page"
+wait = 20
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "pr-1296-wikipedia.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
