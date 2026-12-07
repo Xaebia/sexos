@@ -27,6 +27,7 @@ PINS = (
     ('acpi', '60ef59d415591cd7bb9ad75ed3dbc89dcd37b73b9c1e631d86efa491436e5cf4', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only Tiger Lake MWAIT fallback; main loop self-wait unchanged, 2026-12-07
 
     ('acpi', '94a8b19c94d65fbf93e4785d9d054e4aa2ad484308f635b415f2fd91d192dd0b', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only Tiger Lake MWAIT fallback; main loop self-wait unchanged, 2026-12-07
+    ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:ff2aeddd212dcab5441d148dc5a8192b64135bcdedac9abf016ef108b589be49'),  # Retired 25 zero-ref proof switches (batch 1g); main event loop and observer waits unchanged, 2026-12-07
 
     ('acpi', '13b46d9af778b297818672a6dcc818fd3a58972494a8e3010e9719b8b388eba2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # AMD s2idle (#1163) merged with dGPU lease handover; wait loop unchanged, 2026-12-06
 
