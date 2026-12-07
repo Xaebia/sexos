@@ -9,7 +9,7 @@ python3 - "$ROOT_DIR" "$TEST_DIR/dispatch.rs" <<'PY'
 from pathlib import Path
 import sys
 root=Path(sys.argv[1]);s=(root/'servers/sexnet/src/main.rs').read_text()
-a=s.index('const SEXNET_GET_STATUS:');b=s.index('\n#[allow(dead_code)]',a);parts=[s[a:b]]
+a=s.index('const SEXNET_GET_STATUS:');b=s.index('\nunsafe fn sys_net_diag(',a);parts=[s[a:b]]
 a=s.index('fn handle_call(');i=s.index('{',a)+1;depth=1
 while depth:depth+=(s[i]=='{')-(s[i]=='}');i+=1
 parts.append(s[a:i]);Path(sys.argv[2]).write_text('\n'.join(parts))

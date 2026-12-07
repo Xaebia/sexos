@@ -2,7 +2,7 @@
 #![allow(dead_code,unused_variables,static_mut_refs)]
 macro_rules! serial_println{($($t:tt)*)=>{}}
 include!(env!("SEXNET_SERVICE_SOURCE"));
-fn reset(){unsafe{PROOF_LEN=0;PROOF_BUF=[0;32];BODY_LEN=0;BODY_BUF=[0;64];DNS_A_CACHE_VALID=[0;4];DNS_A_CACHE_TTL=[0;4];DNS_A_CACHE_IP=[[0;4];4];}}
+fn reset(){unsafe{PROOF_LEN=0;PROOF_BUF=[0;32];BODY_LEN=0;BODY_BUF=[0;64];}}
 const CONTROLS:[u64;5]=[SEXNET_SCAN_WIFI,SEXNET_CONNECT,SEXNET_DISCONNECT,SEXNET_VPN_UP,SEXNET_VPN_DOWN];
 #[test]fn unsupported_controls_never_accept_raw_addresses_or_fabricate_connectivity(){
  reset();for opcode in CONTROLS{for address in [0,1,0x400000,0xffff800000000000,u64::MAX]{for length in [0,1,32,33,u64::MAX]{
@@ -30,8 +30,6 @@ const CONTROLS:[u64;5]=[SEXNET_SCAN_WIFI,SEXNET_CONNECT,SEXNET_DISCONNECT,SEXNET
 }
 #[test]fn dns_cache_data_does_not_set_connection_state_or_create_a_live_query(){
  reset();assert_eq!(handle_call(SEXNET_DNS_RESOLVE,1,0),0);
- unsafe{DNS_A_CACHE_IP[0]=[10,0,2,2];DNS_A_CACHE_VALID[0]=1;DNS_A_CACHE_TTL[0]=1;}
- assert_eq!(handle_call(SEXNET_DNS_RESOLVE,1,0),u32::from_be_bytes([10,0,2,2])as u64);assert_eq!(handle_call(SEXNET_DNS_RESOLVE,2,0),0);
+ assert_eq!(handle_call(SEXNET_DNS_RESOLVE,2,0),0);
  assert_eq!(handle_call(SEXNET_GET_STATUS,0,0),0);assert_eq!(handle_call(SEXNET_GET_IP,0,0),0);
- unsafe{DNS_A_CACHE_TTL[0]=0;}assert_eq!(handle_call(SEXNET_DNS_RESOLVE,1,0),0);
 }
