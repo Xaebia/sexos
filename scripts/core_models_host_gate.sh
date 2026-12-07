@@ -15,6 +15,7 @@ cargo test --locked \
     -p sex-trust-config \
     -p sex-volumes \
     -p sex-crypt \
+    -p patchwork \
     -p sex-canvas \
     -p sex-gl
 
