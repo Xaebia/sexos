@@ -469,6 +469,8 @@ jobs:
         save-cache: "true"
     - name: Build and boot via single entrypoint (mandatory)
       run: GATE_DIR="$RUNNER_TEMP/sexos-runtime" bash scripts/master_runtime_gate.sh --probe 60 --keep-log
+    - name: Scan built Ring-3 ELF64 binaries for forbidden WRPKRU opcodes
+      run: python3 scripts/check_wrpkru_safety.py --allowlist sex-kernel -q iso_root
     - name: Pack the image for the gate jobs
       run: |
         mkdir -p "$RUNNER_TEMP/sexos-image"
