@@ -403,3 +403,37 @@ fn changed_files_compare_the_folder_with_the_git_index() {
     assert!(items.iter().any(|i| i.detail == "Deleted"));
     a.draw(&mut px, W, H);
 }
+
+#[test]
+fn ctrl_shift_u_unicode_hex_entry_commits_edits_and_rejects_invalid() {
+    let (mut a, mut h, _px) = app_with(&[]);
+    let csu = KeyIn { k: K::Char('u'), ctrl: true, shift: true, alt: false, sup: false };
+
+    // Ctrl+Shift+U 00e9 Enter -> "é"
+    a.key(csu, &mut h);
+    assert!(a.unicode.active());
+    assert!(a.status.starts_with("Unicode U+"));
+    typed(&mut a, &mut h, "00e9");
+    assert_eq!(a.status, "Unicode U+00E9_ | Enter / Esc");
+    a.key(KeyIn::named(Named::Enter), &mut h);
+    assert!(!a.unicode.active());
+    assert_eq!(a.tab().ed.text(), "é".as_bytes());
+
+    // Backspace edits a hex digit; Space commits a supplementary-plane emoji (U+1F600)
+    a.key(csu, &mut h);
+    typed(&mut a, &mut h, "1f609");
+    a.key(KeyIn::named(Named::Backspace), &mut h);
+    typed(&mut a, &mut h, "0");
+    a.key(KeyIn::ch(' '), &mut h);
+    assert_eq!(a.tab().ed.text(), "é😀".as_bytes());
+
+    // Surrogate U+D800 is refused; Esc cancels without changing the buffer
+    a.key(csu, &mut h);
+    typed(&mut a, &mut h, "d800");
+    a.key(KeyIn::named(Named::Enter), &mut h);
+    assert!(a.unicode.active());
+    assert!(a.status.contains("invalid"));
+    a.key(KeyIn::named(Named::Esc), &mut h);
+    assert!(!a.unicode.active());
+    assert_eq!(a.tab().ed.text(), "é😀".as_bytes());
+}
