@@ -88,4 +88,4 @@ Fuchsia and WASI do.
   COMMIT_BYTES/COMMIT_AGE). MKDIR/CREATE/REMOVE/RENAME/TRUNCATE/SET_TIME use `settle`.
 - Not yet: a document's `.versions` history follows removes and renames by path only. One
   done through a folder handle leaves the history where it was.
-- Gate counts: stdhello 36, chello 44 (43 with the network), cxxhello 44.
+- Gate counts: stdhello 36, chello 44 (43 with the network), cxxhello 46 (after #1183).

@@ -1270,6 +1270,7 @@ impl App {
     /// Opens the Soma window, reading the last bundle the first time.
     pub fn open_soma(&mut self) {
         self.soma.open = true;
+        if self.soma.learn.url.is_empty() { self.soma.learn.url = self.settings.learn.clone(); }
         if self.soma.state.is_none() && !self.soma.busy() && !self.settings.soma.is_empty() { let path = self.settings.soma.clone(); self.soma.load(&path); }
     }
 
@@ -1281,6 +1282,16 @@ impl App {
                 crate::soma::Action::CraftsChanged => if let Some(e) = self.current_entry() { e.unsaved = true; e.keep(); },
                 crate::soma::Action::Remember(path) => if self.settings.soma != path { self.settings.soma = path; let _ = self.settings.save(); },
                 crate::soma::Action::Choose => if let Some(f) = platform::pick_folder() { self.soma.load(&f); },
+                crate::soma::Action::LearnFile => if let Some(f) = platform::pick_open() {
+                    match std::fs::read_to_string(&f) {
+                        Ok(text) => {
+                            if self.soma.learn.name.trim().is_empty() { self.soma.learn.name = std::path::Path::new(&f).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(); }
+                            self.soma.learn.text = text;
+                        }
+                        Err(e) => self.status = format!("Couldn't read {f} as text: {e}"),
+                    }
+                },
+                crate::soma::Action::LearnUrl(url) => if self.settings.learn != url { self.settings.learn = url; let _ = self.settings.save(); },
             }
         }
     }
@@ -1569,6 +1580,7 @@ impl App {
         let mut edit_send: Option<(usize, String)> = None;
         let mut regenerate = false;
         let mut branch: Option<(Option<usize>, Option<String>)> = None;
+        let mut learn: Option<String> = None;
         let now_t = ui.input(|i| i.time);
         let live_here = self.live.as_ref().filter(|l| l.chat == id).map(|l| (l.asm.message.clone(), l.first_token.is_none(), if l.sent > 0.0 { now_t - l.sent } else { 0.0 }, l.local_cpu));
         let waiting: Vec<Pending> = self.waiting.as_ref().filter(|w| w.chat == id).map(|w| w.calls.clone()).unwrap_or_default();
@@ -1609,6 +1621,7 @@ impl App {
                                     if !busy { r.context_menu(|ui| {
                                         if ui.button("Edit and Resend").clicked() { *editing = Some((i, m.content.clone())); ui.close(); }
                                         if ui.button("Branch From Here").on_hover_text("A new chat with everything before this question, to ask it another way").clicked() { branch = Some((i.checked_sub(1), Some(m.content.clone()))); ui.close(); }
+                                        if ui.button("Learn This").on_hover_text("Teach the model this text: Soma trains a small craft from it and keeps it only if it passes its test").clicked() { learn = Some(m.content.clone()); ui.close(); }
                                         if ui.button("Copy").clicked() { ui.ctx().copy_text(m.content.clone()); ui.close(); } }); }
                                 });
                             }
@@ -1668,6 +1681,7 @@ impl App {
         if let Some((allow, always)) = approve { self.approve(allow, always); }
         if regenerate { self.regenerate(); }
         if let Some((at, draft)) = branch { self.branch(id, at, draft); }
+        if let Some(text) = learn { self.soma.learn.text = text; self.soma.tab = crate::soma::Tab::Learn; self.open_soma(); }
         if let Some((at, text)) = edit_send {
             self.editing = None;
             if let Some(e) = self.entry(id) {

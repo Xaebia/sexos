@@ -37,6 +37,25 @@ shared libraries, `dlopen` only for the std target's own `.so` rules. The code m
 is SSE2 without AVX and without a red zone (the program target's rules); a port that
 wants AVX uses run-time dispatch with target attributes.
 
+## C inside Rust programs (cc-rs, -sys crates)
+
+A Rust program built for `x86_64-sex-std.json` whose dependencies compile C or C++
+through the `cc` crate (libgit2-sys, lua-src, tree-sitter grammars, ...) needs no
+per-crate setup: `.cargo/config.toml` sets `CC_x86_64_sex_std`, `CXX_x86_64_sex_std`,
+`AR_x86_64_sex_std` (and `CFLAGS`/`CXXFLAGS_x86_64_sex_std = -O2`) to the wrappers in
+`sdk/cc/`.
+
+* With the sysroot built (or `SEXOS_SYSROOT` set) they are the sysroot's compilers, so
+  a missing libc function is a compile-time error naming sex-libc. Without it, C still
+  compiles against plain musl headers (`musl-dev` / `MUSL_INCLUDE`); C++ needs the
+  sysroot. The `--target` cc-rs derives (`x86_64-unknown-hermit`) is dropped.
+* C++ links with no extra flags: the C++ wrapper leaves `libc++.a` in the build
+  script's `OUT_DIR` (a linker script for the sysroot's libc++ and libc++abi), so
+  cc-rs's `-lc++` resolves.
+* The program links the C library itself: depend on `sex-std` and `sex-libc` and write
+  `use sex_std as _; use sex_libc as _;` in `main.rs` (as apps/chello does).
+* Proof: `sdk/cc/smoke` (plain `cc::Build`, C and C++), built in `.github/workflows/sysroot.yml`.
+
 ## Rules for port threads
 
 * Never copy headers or libraries next to the sysroot: `CMAKE_SYSROOT` hides every
