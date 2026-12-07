@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 description = "Draws sex-html pages: Geist text through sex-font, boxes, list markers and sex-image pictures into a pixel buffer, integer-only"
 
 [dependencies]
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 sex-html = { path = "../sex-html" }
 sex-font = { path = "../sex-font" }
 sex-image = { path = "../sex-image" }
