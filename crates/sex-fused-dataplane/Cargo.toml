@@ -1,0 +1,9 @@
+[package]
+name = "sex-fused-dataplane"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "L1/L2 cache-hot fused data-plane pipeline executor and whole-OS ThinLTO/PGO 2 MiB .text huge-page layout planner"
+
+[lib]
+path = "src/lib.rs"
