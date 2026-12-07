@@ -157,9 +157,15 @@ fn sum_domain_syscalls() -> (u32, u64) {
 
 fn syscalls(sb: &mut Scrollback) {
     let (_, before) = sum_domain_syscalls();
-    let _ = sex_pdx::sys_wait_self_ticks(1_000);
+    let t0 = sex_pdx::get_ticks();
+    loop {
+        let elapsed = sex_pdx::get_ticks().saturating_sub(t0);
+        if elapsed >= 1_000 { break; }
+        let _ = sex_pdx::sys_wait_self_ticks((1_000 - elapsed).min(64));
+    }
     let (domains, after) = sum_domain_syscalls();
-    let rate = after.saturating_sub(before);
+    let elapsed_ms = sex_pdx::get_ticks().saturating_sub(t0).max(1);
+    let rate = after.saturating_sub(before).saturating_mul(1_000) / elapsed_ms;
     say!(sb, "score syscalls domains={} syscalls_per_s={} total_syscalls={}", domains, rate, after);
 }
 
