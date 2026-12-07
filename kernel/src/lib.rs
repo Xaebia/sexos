@@ -37,6 +37,8 @@ pub mod capability;
 pub mod capability_slot;
 pub mod capability_table;
 #[cfg(target_arch = "x86_64")]
+pub use sex_kernel_rules::cap_gate_rules;
+#[cfg(target_arch = "x86_64")]
 pub mod pci_command;
 pub mod virtio_boot;
 pub mod entropy_source;
