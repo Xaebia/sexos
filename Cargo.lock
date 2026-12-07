@@ -8404,6 +8404,7 @@ dependencies = [
  "ed25519-compact",
  "ml-kem",
  "p256",
+ "p384",
  "rsa",
  "sha2 0.10.9",
 ]

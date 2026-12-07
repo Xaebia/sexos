@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use wire::{Reader, Writer};
 
 pub const VERSION: &[u8] = b"SSH-2.0-SexOS_1.0";
-const KEX: &[&str] = &[hybrid::MLKEM1024, hybrid::MLKEM, hybrid::CURVE, hybrid::CURVE_LIBSSH];
+const KEX: &[&str] = &[hybrid::MLKEM1024_NISTP384, hybrid::MLKEM1024, hybrid::MLKEM, hybrid::CURVE, hybrid::CURVE_LIBSSH];
 const HOST_KEYS: &[&str] = &["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512", "rsa-sha2-256"];
 const CIPHERS: &[&str] = &["aes256-gcm@openssh.com", "aes128-gcm@openssh.com"];
 const WINDOW: u32 = 2 << 20;

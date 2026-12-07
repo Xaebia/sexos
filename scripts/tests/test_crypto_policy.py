@@ -28,8 +28,8 @@ class CryptoPolicyTest(unittest.TestCase):
     def test_sex_ssh_prefers_mlkem1024_hybrid_kex(self):
         lib_src = (ROOT / "crates" / "sex-ssh" / "src" / "lib.rs").read_text(encoding="utf-8")
         srv_src = (ROOT / "crates" / "sex-ssh" / "src" / "server.rs").read_text(encoding="utf-8")
-        self.assertIn("hybrid::MLKEM1024, hybrid::MLKEM", lib_src)
-        self.assertIn("hybrid::MLKEM1024, hybrid::MLKEM", srv_src)
+        self.assertIn("hybrid::MLKEM1024_NISTP384, hybrid::MLKEM1024, hybrid::MLKEM", lib_src)
+        self.assertIn("hybrid::MLKEM1024_NISTP384, hybrid::MLKEM1024, hybrid::MLKEM", srv_src)
 
 
 if __name__ == "__main__":
