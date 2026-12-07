@@ -3,29 +3,28 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 pub fn encode(data: &[u8]) -> String {
-    let mut out = String::new();
-    for c in data.chunks(3) {
-        let n = c.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
-        for i in 0..4 { out.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' }); }
-    }
-    out
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(data)
 }
 
 /// Decodes, skipping whitespace (MIME bodies are wrapped at 76 columns).
 pub fn decode(s: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0u32, 0);
-    for &c in s {
-        if c.is_ascii_whitespace() { continue; }
-        if c == b'=' { break; }
-        let v = A.iter().position(|a| *a == c)? as u32;
-        acc = acc << 6 | v; bits += 6;
-        if bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); }
-    }
-    Some(out)
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use base64::{alphabet::STANDARD, Engine};
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let cleaned: Vec<u8> = s
+        .iter()
+        .copied()
+        .filter(|c| !c.is_ascii_whitespace())
+        .take_while(|&c| c != b'=')
+        .collect();
+    ENGINE.decode(&cleaned).ok()
 }
 
 #[cfg(test)]

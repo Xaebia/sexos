@@ -242,38 +242,10 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
-const BASE64URL_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
 /// Encodes `input` using RFC 4648 §5 Base64URL without `=` padding.
 pub fn base64url_encode_no_pad(input: &[u8]) -> String {
-    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
-    let mut i = 0;
-
-    while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16)
-            | ((input[i + 1] as u32) << 8)
-            | (input[i + 2] as u32);
-        out.push(BASE64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
-        out.push(BASE64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
-        out.push(BASE64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
-        out.push(BASE64URL_ALPHABET[(n & 0x3f) as usize] as char);
-        i += 3;
-    }
-
-    let rem = input.len() - i;
-    if rem == 1 {
-        let n = (input[i] as u32) << 16;
-        out.push(BASE64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
-        out.push(BASE64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
-    } else if rem == 2 {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-        out.push(BASE64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
-        out.push(BASE64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
-        out.push(BASE64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
-    }
-
-    out
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input)
 }
 
 /// Constant-time byte slice equality comparison.
