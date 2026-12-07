@@ -18,10 +18,12 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256, Sha384};
 
 pub const NAME_MAX: usize = 64;
 pub const VALUE_MAX: usize = 512;
@@ -443,5 +445,159 @@ impl Opener {
     }
 }
 
+// ── CNSA 2.0 v2 sealing: HKDF-SHA384 + AES-256-GCM ───────────────────────────
+
+/// Magic header for CNSA 2.0 v2 sealed files (`HKDF-SHA384` per-file key + `AES-256-GCM`).
+pub const SEAL_MAGIC_V2: &[u8; 8] = b"LKSEAL02";
+
+/// CNSA 2.0 per-program sealing key derived via `HKDF-SHA384`.
+pub fn program_key_v2(master: &[u8; 32], program: &[u8]) -> [u8; 32] {
+    let hk = Hkdf::<Sha384>::new(Some(b"leeloo keychain v2 seal"), master);
+    let mut info = Vec::with_capacity(program.len() + 1);
+    info.push(0);
+    info.extend_from_slice(program);
+    let mut out = [0u8; 32];
+    hk.expand(&info, &mut out).expect("32-byte HKDF-SHA384 output");
+    out
+}
+
+/// CNSA 2.0 key identifier derived via `SHA-384`.
+pub fn key_id_v2(key: &[u8; 32]) -> [u8; 8] {
+    let mut h = Sha384::new();
+    h.update(b"leeloo keychain v2 id");
+    h.update(key);
+    let digest = h.finalize();
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&digest[..8]);
+    id
+}
+
+fn file_key_v2(program_key: &[u8; 32], salt: &[u8; 16]) -> [u8; 32] {
+    let hk = Hkdf::<Sha384>::new(Some(salt), program_key);
+    let mut out = [0u8; 32];
+    hk.expand(b"leeloo keychain v2 aes256gcm file key", &mut out)
+        .expect("32-byte HKDF-SHA384 output");
+    out
+}
+
+fn nonce_v2(counter: u64, last: bool) -> AesNonce<aes_gcm::aes::cipher::typenum::U12> {
+    let mut n = [0u8; 12];
+    n[4..].copy_from_slice(&(counter | if last { LAST } else { 0 }).to_le_bytes());
+    *AesNonce::from_slice(&n)
+}
+
+/// CNSA 2.0 v2 streaming file sealer (`HKDF-SHA384` per-file key + `AES-256-GCM`).
+pub struct SealerV2 {
+    cipher: Aes256Gcm,
+    header: [u8; SEAL_HEADER],
+    counter: u64,
+    done: bool,
+}
+
+impl SealerV2 {
+    /// A v2 sealer under `key` and 16 random salt bytes; the 32-byte header goes first.
+    pub fn new(key: &[u8; 32], salt: [u8; 16]) -> Self {
+        let mut header = [0u8; SEAL_HEADER];
+        header[..8].copy_from_slice(SEAL_MAGIC_V2);
+        header[8..16].copy_from_slice(&key_id_v2(key));
+        header[16..].copy_from_slice(&salt);
+        let mut fk = file_key_v2(key, &salt);
+        let cipher = Aes256Gcm::new((&fk).into());
+        wipe(&mut fk);
+        Self { cipher, header, counter: 0, done: false }
+    }
+
+    pub fn header(&self) -> &[u8; SEAL_HEADER] { &self.header }
+
+    pub fn seal(&mut self, plain: &[u8], last: bool) -> Result<Vec<u8>, SealError> {
+        if self.done || plain.len() > CHUNK || (!last && plain.len() != CHUNK) || self.counter >= LAST - 1 {
+            return Err(SealError::TooBig);
+        }
+        let out = self
+            .cipher
+            .encrypt(&nonce_v2(self.counter, last), Payload { msg: plain, aad: &self.header })
+            .map_err(|_| SealError::TooBig)?;
+        self.counter += 1;
+        self.done = last;
+        Ok(out)
+    }
+}
+
+/// CNSA 2.0 v2 streaming file opener (`HKDF-SHA384` per-file key + `AES-256-GCM`).
+pub struct OpenerV2 {
+    cipher: Aes256Gcm,
+    header: [u8; SEAL_HEADER],
+    counter: u64,
+    done: bool,
+}
+
+impl OpenerV2 {
+    pub fn new(key: &[u8; 32], header: &[u8]) -> Result<Self, SealError> {
+        if header.len() != SEAL_HEADER || &header[..8] != SEAL_MAGIC_V2 {
+            return Err(SealError::Damaged);
+        }
+        if header[8..16] != key_id_v2(key) {
+            return Err(SealError::WrongKey);
+        }
+        let salt: [u8; 16] = header[16..].try_into().unwrap();
+        let mut fk = file_key_v2(key, &salt);
+        let cipher = Aes256Gcm::new((&fk).into());
+        wipe(&mut fk);
+        Ok(Self { cipher, header: header.try_into().unwrap(), counter: 0, done: false })
+    }
+
+    pub fn open(&mut self, sealed: &[u8], last: bool) -> Result<Vec<u8>, SealError> {
+        if self.done || sealed.len() < TAG || sealed.len() > CHUNK + TAG || (!last && sealed.len() != CHUNK + TAG) {
+            return Err(SealError::Damaged);
+        }
+        let out = self
+            .cipher
+            .decrypt(&nonce_v2(self.counter, last), Payload { msg: sealed, aad: &self.header })
+            .map_err(|_| SealError::Damaged)?;
+        self.counter += 1;
+        self.done = last;
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+
+    #[test]
+    fn v2_hkdf_sha384_and_aes256gcm_seal_roundtrip_and_tamper() {
+        let master = [0x42u8; 32];
+        let k_notes = program_key_v2(&master, b"notes");
+        let k_mail = program_key_v2(&master, b"mail");
+        assert_ne!(k_notes, k_mail);
+        assert_ne!(key_id_v2(&k_notes), key_id_v2(&k_mail));
+
+        let mut sealer = SealerV2::new(&k_notes, [0x99u8; 16]);
+        let hdr = *sealer.header();
+        assert_eq!(&hdr[..8], SEAL_MAGIC_V2);
+        let chunk0 = alloc::vec![0xABu8; CHUNK];
+        let chunk1 = b"final secret tail";
+        let c0 = sealer.seal(&chunk0, false).unwrap();
+        let c1 = sealer.seal(chunk1, true).unwrap();
+
+        // Wrong program key refused immediately on header check.
+        assert_eq!(OpenerV2::new(&k_mail, &hdr).err(), Some(SealError::WrongKey));
+
+        // Valid open succeeds.
+        let mut opener = OpenerV2::new(&k_notes, &hdr).unwrap();
+        assert_eq!(opener.open(&c0, false).unwrap(), chunk0);
+        assert_eq!(opener.open(&c1, true).unwrap(), chunk1);
+
+        // Reordering / truncation rejected.
+        let mut opener2 = OpenerV2::new(&k_notes, &hdr).unwrap();
+        assert_eq!(opener2.open(&c0, true), Err(SealError::Damaged));
+        let mut bad_c1 = c1;
+        bad_c1[0] ^= 0x01;
+        let mut opener3 = OpenerV2::new(&k_notes, &hdr).unwrap();
+        let _ = opener3.open(&c0, false).unwrap();
+        assert_eq!(opener3.open(&bad_c1, true), Err(SealError::Damaged));
+    }
+}

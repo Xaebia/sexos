@@ -21,7 +21,7 @@ fn test_header_validation_and_corruption() {
 
     // Unsupported version
     let mut bad_ver = h;
-    bad_ver[8..12].copy_from_slice(&2u32.to_le_bytes());
+    bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
     assert_eq!(cost(&bad_ver), Err(Error::Corrupt));
 
     // Memory bound too low (< 8 KiB)
