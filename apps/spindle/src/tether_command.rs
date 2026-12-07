@@ -41,7 +41,7 @@ const LISTEN_FLOW: u8 = 2;
 const ACCEPT_MS: u64 = 250;
 pub const DEFAULT_PORT: u16 = 7177;
 /// Between receives while nothing arrives.
-const POLL_MS: u64 = 40;
+const POLL_MS: u64 = 50;
 const OUT_MAX: usize = 16 * 1024;
 /// Bytes handed to the network per send: a 16 KiB send filled the flow's whole
 /// send buffer at once and stalled the x17's first tether over Wi-Fi.
@@ -419,6 +419,47 @@ impl Tether {
     pub fn sweeping(&self) -> bool { self.sweep.active }
     /// Has a network call out (the shared region is in use).
     pub fn in_call(&self) -> bool { self.sent }
+    /// Ticks until the tether next needs a turn, or `None` when idle.
+    ///
+    /// Note that `sys_wait_self_ticks` wakes immediately on any incoming IPC reply,
+    /// so waiting up to 64 ms while an idle heartbeat/receive call is in flight or
+    /// `POLL_MS` (40 ms) between idle polls keeps latency instant while dropping idle
+    /// wakes to ~25/s. Bulk transfers (`push-file`, `pull-file`, `hotswap`, `sweep`,
+    /// log dump, or active sends/receives) keep a short 1..=4 tick ceiling.
+    pub fn next_wait_ms(&self, now: u64) -> Option<u64> {
+        if self.phase == Phase::Idle { return None; }
+        if matches!(self.phase, Phase::Close | Phase::CloseListener | Phase::RetryClose) {
+            if self.sent {
+                let close_rem = self.closing_at.saturating_add(CLOSE_GIVE_UP_MS).saturating_sub(now);
+                let resend_rem = self.sent_at.saturating_add(LOST_MS).saturating_sub(now);
+                return Some(close_rem.min(resend_rem).clamp(1, 64));
+            }
+            return Some(self.next_at.saturating_sub(now).clamp(1, 64));
+        }
+        if self.phase == Phase::Live {
+            let bulk = self.sweep.active
+                || self.hotswap.active
+                || self.pushfile.phase != PushPhase::Idle
+                || self.pullfile.phase != PullPhase::Idle
+                || self.out_len > 0
+                || self.log_at != usize::MAX
+                || self.queue_count > 0;
+            if self.sent {
+                if bulk { return Some(2); }
+                if self.call == Call::Send || self.empty_receives == 0 { return Some(4); }
+                return Some(self.sent_at.saturating_add(LOST_MS).saturating_sub(now).clamp(1, 64));
+            }
+            if now < self.next_at {
+                return Some(self.next_at.saturating_sub(now).clamp(1, 64));
+            }
+            return Some(if bulk { 1 } else { 4 });
+        }
+        if self.sent {
+            Some(self.sent_at.saturating_add(LOST_MS).saturating_sub(now).clamp(1, 64))
+        } else {
+            Some(self.next_at.saturating_sub(now).clamp(1, 64))
+        }
+    }
     /// True while a live control tether has >= 512 unsent scrollback lines, so `cat`
     /// paces its reads instead of overflowing the 1024-line scrollback ring.
     pub fn backpressure(&self, sb: &Scrollback) -> bool {
@@ -737,22 +778,22 @@ impl Tether {
         if self.connect_attempt <= CONNECT_MAX_ATTEMPTS { CONNECT_RETRY_MS * self.connect_attempt as u64 } else { LONG_RETRY_MS }
     }
 
-    fn net_call(&mut self, kind: u8, value: u64, call: Call) { self.net_call_on(FLOW, kind, value, call) }
-    fn net_call_on(&mut self, flow: u8, kind: u8, value: u64, call: Call) {
+    fn net_call(&mut self, kind: u8, value: u64, call: Call, now: u64) { self.net_call_on(FLOW, kind, value, call, now) }
+    fn net_call_on(&mut self, flow: u8, kind: u8, value: u64, call: Call, now: u64) {
         // High bit 0x80_0000 keeps tether sequence numbers disjoint from `fetch` (0x00_0001..=0x7F_FFFF).
         self.seq = 0x80_0000 | ((self.seq + 1) & 0x7F_FFFF);
         if sex_pdx::pdx_call_checked(sex_pdx::SLOT_NET, w::OP, w::request_on(self.seq, kind, flow), value, 0).is_ok() {
             self.sent = true;
-            self.sent_at = sex_pdx::get_ticks();
+            self.sent_at = now;
             self.call = call;
         } else {
-            self.next_at = sex_pdx::get_ticks() + POLL_MS;
+            self.next_at = now + POLL_MS;
         }
     }
 
     /// Fills `out` with the next text to send: the boot log head, then new scrollback lines.
-    fn fill(&mut self, sb: &Scrollback) {
-        if self.sweep.active { self.fill_sweep(); return; }
+    fn fill(&mut self, sb: &Scrollback, now: u64) {
+        if self.sweep.active { self.fill_sweep(now); return; }
         if self.log_at != usize::MAX {
             if self.log_at == 0 && self.out_len == 0 {
                 self.put(b"SEXOS-TETHER 1\n--- boot log head ---\n");
@@ -799,9 +840,8 @@ impl Tether {
     }
 
     /// Sends the next call when one is due. True when the screen may need drawing.
-    pub fn step(&mut self, sb: &mut Scrollback, region_busy: bool) -> bool {
+    pub fn step(&mut self, sb: &mut Scrollback, region_busy: bool, now: u64) -> bool {
         if self.phase == Phase::Idle { return false; }
-        let now = sex_pdx::get_ticks();
         // A close the network never answers still ends: the flow is dropped on its side
         // when the next connect reuses it.
         if matches!(self.phase, Phase::Close | Phase::CloseListener) && !self.sweep.active && now.saturating_sub(self.closing_at) >= CLOSE_GIVE_UP_MS {
@@ -849,46 +889,57 @@ impl Tether {
             return true;
         }
         if region_busy { return false; }
-        let Some(region) = net() else { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true };
         match self.phase {
-            Phase::Up => self.net_call(w::UP, 0, Call::Plain),
-            Phase::V4Wait => self.net_call(w::ADDRESSES, 0, Call::Plain),
-            Phase::ResolveAsk => { region[..self.host_len].copy_from_slice(&self.host[..self.host_len]); self.net_call(w::RESOLVE, self.host_len as u64, Call::Plain); }
-            Phase::ResolveWait => self.net_call(w::RESOLVE, 0, Call::Plain),
+            Phase::Up => {
+                if net().is_none() { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true; }
+                self.net_call(w::UP, 0, Call::Plain, now);
+            }
+            Phase::V4Wait => self.net_call(w::ADDRESSES, 0, Call::Plain, now),
+            Phase::ResolveAsk => {
+                let Some(region) = net() else { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true };
+                region[..self.host_len].copy_from_slice(&self.host[..self.host_len]);
+                self.net_call(w::RESOLVE, self.host_len as u64, Call::Plain, now);
+            }
+            Phase::ResolveWait => self.net_call(w::RESOLVE, 0, Call::Plain, now),
             Phase::Connect => match numeric6(&self.host[..self.host_len]) {
-                Some(a) => { w::put_address(region, w::FAMILY_V6, &a); self.net_call(w::CONNECT_TO, self.port as u64, Call::Plain) }
-                None => self.net_call(w::CONNECT, w::address_port(self.address, self.port), Call::Plain),
+                Some(a) => {
+                    let Some(region) = net() else { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true };
+                    w::put_address(region, w::FAMILY_V6, &a);
+                    self.net_call(w::CONNECT_TO, self.port as u64, Call::Plain, now);
+                }
+                None => self.net_call(w::CONNECT, w::address_port(self.address, self.port), Call::Plain, now),
             },
-            Phase::Opening => self.net_call(w::STATE, 0, Call::Plain),
-            Phase::RetryClose => self.net_call(w::CLOSE, 0, Call::Close),
-            Phase::Close => self.net_call(w::CLOSE, 0, Call::Close),
-            Phase::Listen => self.net_call_on(LISTEN_FLOW, w::LISTEN, self.port as u64, Call::Plain),
-            Phase::Addresses => self.net_call_on(LISTEN_FLOW, w::ADDRESSES, 0, Call::Plain),
-            Phase::Accept => self.net_call_on(LISTEN_FLOW, w::ACCEPT, FLOW as u64, Call::Plain),
-            Phase::Drop => self.net_call(w::CLOSE, 0, Call::Plain),
-            Phase::CloseListener => self.net_call_on(LISTEN_FLOW, w::CLOSE, 0, Call::Close),
+            Phase::Opening => self.net_call(w::STATE, 0, Call::Plain, now),
+            Phase::RetryClose => self.net_call(w::CLOSE, 0, Call::Close, now),
+            Phase::Close => self.net_call(w::CLOSE, 0, Call::Close, now),
+            Phase::Listen => self.net_call_on(LISTEN_FLOW, w::LISTEN, self.port as u64, Call::Plain, now),
+            Phase::Addresses => self.net_call_on(LISTEN_FLOW, w::ADDRESSES, 0, Call::Plain, now),
+            Phase::Accept => self.net_call_on(LISTEN_FLOW, w::ACCEPT, FLOW as u64, Call::Plain, now),
+            Phase::Drop => self.net_call(w::CLOSE, 0, Call::Plain, now),
+            Phase::CloseListener => self.net_call_on(LISTEN_FLOW, w::CLOSE, 0, Call::Close, now),
             Phase::Live => {
                 self.step_pushfile(sb);
                 self.step_pullfile(sb);
-                if self.out_len == 0 { self.fill(sb); }
+                if self.out_len == 0 { self.fill(sb, now); }
                 let push_rx = matches!(self.pushfile.phase, PushPhase::Ready | PushPhase::Discard);
                 let push_wait = matches!(self.pushfile.phase, PushPhase::Opening | PushPhase::Writing)
                     || (self.pushfile.phase == PushPhase::Ready && unsafe { crate::fs_commands::FS.busy() });
                 // Receives and sends take turns, so commands get through during the log dump.
                 self.recv_turn = !self.recv_turn;
                 if self.out_len > 0 && (!self.recv_turn || push_wait) {
+                    let Some(region) = net() else { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true };
                     // At most SEND_MAX a call, the size the Wi-Fi sweep proved on the x17.
                     let n = self.out_len.min(SEND_MAX);
                     region[..n].copy_from_slice(&self.out[..n]);
-                    self.net_call(w::SEND, n as u64, Call::Send);
+                    self.net_call(w::SEND, n as u64, Call::Send, now);
                 } else if push_wait {
                     self.next_at = now + 2;
                 } else if self.empty_receives >= STATE_EVERY {
                     self.empty_receives = 0;
-                    self.net_call(w::STATE, 0, Call::State);
+                    self.net_call(w::STATE, 0, Call::State, now);
                 } else {
                     let room = if self.sweep.active || self.hotswap.active || push_rx { w::REGION_BYTES } else { (IN_MAX - self.in_len).max(1).min(w::REGION_BYTES) };
-                    self.net_call(w::RECEIVE, room as u64, Call::Receive);
+                    self.net_call(w::RECEIVE, room as u64, Call::Receive, now);
                 }
             }
             Phase::Idle | Phase::Gap | Phase::RetryWait => {}
@@ -897,12 +948,11 @@ impl Tether {
     }
 
     /// True if `word` was the answer to our call.
-    pub fn receive(&mut self, caller: u32, word: u64, sb: &mut Scrollback) -> bool {
+    pub fn receive(&mut self, caller: u32, word: u64, now: u64, sb: &mut Scrollback) -> bool {
         if !self.sent || self.phase == Phase::Idle || caller != 13 { return false; }
         let Some((seq, status, value)) = w::decode_reply(word) else { return false };
         if seq != self.seq { return false; }
         self.sent = false;
-        let now = sex_pdx::get_ticks();
         if self.phase == Phase::RetryClose {
             if self.call != Call::Close { return true; }
             self.phase = Phase::RetryWait;
@@ -975,7 +1025,6 @@ impl Tether {
             }
             return true;
         }
-        let Some(region) = net() else { self.phase = Phase::Idle; return true };
         match self.phase {
             Phase::Up => {
                 if status == w::WAIT { self.next_at = now + POLL_MS * 5; return true; }
@@ -993,6 +1042,7 @@ impl Tether {
                 }
             }
             Phase::V4Wait => {
+                let Some(region) = net() else { self.phase = Phase::Idle; return true };
                 let n = (value as usize).min(w::REGION_BYTES / (w::ADDRESS_BYTES + 1));
                 let v4 = (0..n).any(|k| region[k * (w::ADDRESS_BYTES + 1)] == w::FAMILY_V4);
                 if v4 { self.phase = Phase::Connect; }
@@ -1004,6 +1054,7 @@ impl Tether {
             Phase::ResolveAsk => { self.phase = Phase::ResolveWait; self.next_at = now + POLL_MS; }
             Phase::ResolveWait => {
                 if status == w::WAIT { self.next_at = now + POLL_MS; return true; }
+                let Some(region) = net() else { self.phase = Phase::Idle; return true };
                 self.address.copy_from_slice(&region[..4]);
                 self.phase = Phase::Connect;
             }
@@ -1031,6 +1082,7 @@ impl Tether {
             },
             Phase::Listen => { self.phase = Phase::Addresses; }
             Phase::Addresses => {
+                let Some(region) = net() else { self.phase = Phase::Idle; return true };
                 // Say this machine's IPv4 addresses, so a photo of the screen names it too.
                 let mut shown = 0;
                 for k in 0..(value as usize).min(4) {
@@ -1048,6 +1100,7 @@ impl Tether {
             }
             Phase::Accept => {
                 if status == w::WAIT { self.next_at = now + ACCEPT_MS; return true; }
+                let Some(region) = net() else { self.phase = Phase::Idle; return true };
                 self.reset(sb);
                 self.phase = Phase::Live;
                 let a = &region[1..5];
@@ -1079,12 +1132,15 @@ impl Tether {
                         self.sweep.bytes_in += n as u64;
                         self.sweep.progress_at = self.sweep.progress_at.max(now);
                     } else if self.hotswap.active {
+                        let Some(region) = net() else { self.phase = Phase::Idle; return true };
                         self.empty_receives = 0;
                         self.feed_hotswap(&region[..n], sb);
                     } else if push_rx {
+                        let Some(region) = net() else { self.phase = Phase::Idle; return true };
                         self.empty_receives = 0;
                         self.feed_pushfile(&region[..n], sb);
                     } else {
+                        let Some(region) = net() else { self.phase = Phase::Idle; return true };
                         self.empty_receives = 0;
                         self.inbound[self.in_len..self.in_len + n].copy_from_slice(&region[..n]);
                         self.in_len += n;
@@ -1520,8 +1576,7 @@ impl Tether {
     }
 
     /// Sweep data for the Mac: a header naming the trial, then filler lines.
-    fn fill_sweep(&mut self) {
-        let now = sex_pdx::get_ticks();
+    fn fill_sweep(&mut self, now: u64) {
         let (s, (ba, replay), _) = self.plan();
         if !self.sweep.header_sent {
             self.sweep.header_sent = true;

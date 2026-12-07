@@ -538,17 +538,26 @@ impl Client {
         self.start(Cmd::Plugin(workspace, key), w::PREPARE, path.len(), 0, m as u64);
     }
     /// Delivers the current request. Retries a full queue on the next pass.
-    pub fn send(&mut self, sb: &Scrollback) -> bool {
+    pub fn send(&mut self, sb: &Scrollback, now: u64) -> bool {
         if self.cmd.is_none() || self.sent { return false; }
         if self.cmd == Some(Cmd::Cat) && unsafe { crate::tether_command::TETHER.backpressure(sb) } { return false; }
         let r = w::Request { seq: self.seq, kind: self.kind, path_len: self.path_len, offset: self.offset, length: self.length };
         let a = r.args();
         match sex_pdx::pdx_call_checked(sex_pdx::SLOT_STORAGE, w::OP, a[0], a[1], a[2]) {
-            Ok(_) => { self.sent = true; self.sent_at = sex_pdx::get_ticks(); }
+            Ok(_) => { self.sent = true; self.sent_at = now; }
             Err(sex_pdx::ERR_SERVICE_NOT_READY) => {}
             Err(_) => { self.cmd = None; }
         }
         self.sent
+    }
+    /// Ticks until `FS` next needs a turn, or `None` when idle.
+    pub fn next_wait_ms(&self, now: u64) -> Option<u64> {
+        if self.cmd.is_none() { return None; }
+        if self.sent {
+            Some(self.sent_at.saturating_add(15_000).saturating_sub(now).clamp(1, 64))
+        } else {
+            Some(2)
+        }
     }
     /// A request Files never answers, because it restarted, ends rather than holding the
     /// terminal busy for good. True if it just ended.
