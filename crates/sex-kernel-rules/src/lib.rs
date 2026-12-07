@@ -20,3 +20,4 @@ pub mod self_wait;
 pub mod task_ownership;
 pub mod va_allocator;
 pub mod views_rules;
+pub mod vm_decode;
