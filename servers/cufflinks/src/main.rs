@@ -300,6 +300,9 @@ fn canon(h: &Host, addr: Addr) -> Addr { h.bonds.le_for(&addr).map(|b| b.addr).u
 
 /// Longest a reconnect page may stay unanswered before it counts as failed (ms).
 const RECONNECT_PAGE_MS: u64 = 15_000;
+/// Maximum idle sleep in ticks (matches kernel `SELF_WAIT_MAX_TICKS`, 15.6 Hz poll of
+/// `bt_hci` and `bt_ui` shared rings when no timers or audio streams are active).
+const IDLE_MAX_TICKS: u64 = 64;
 
 /// Map a Bluetooth panel device kind to a `reconnect::DeviceClass`.
 fn reconnect_class(kind: u8) -> reconnect::DeviceClass {
@@ -766,7 +769,33 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
             let out = sex_gamepad::Out { low: (o.low as u16) << 8 | o.low as u16, high: (o.high as u16) << 8 | o.high as u16, rgb: Some(o.rgb), player: o.player };
             h.pad_output(handle, out, false);
         }
-        if !moved { serve(); let _ = sex_pdx::sys_wait_self_ticks(1); }
+        if !moved {
+            serve();
+            let wait_ticks = if sound.is_streaming(&h) || mic.is_open() {
+                1
+            } else {
+                let mut wait = IDLE_MAX_TICKS;
+                let mut arm = |deadline: u64| {
+                    let rem = deadline.saturating_sub(now).clamp(1, IDLE_MAX_TICKS);
+                    if rem < wait { wait = rem; }
+                };
+                if let Some(since) = stopping { arm(since.saturating_add(OFF_GRACE)); }
+                if let Some(d) = desk.next_deadline(now) { arm(d); }
+                if let Some(p) = pending { arm(p.deadline()); }
+                if let Some(d) = requests.next_deadline() { arm(d); }
+                if let Some((_, since)) = reconnect_paging { arm(since.saturating_add(RECONNECT_PAGE_MS)); }
+                if h.ready() && stopping.is_none() && reconnect_paging.is_none() {
+                    if let Some(d) = reconnect.next_retry_at() { arm(d); }
+                }
+                for &(_, since, open) in quiet.iter() {
+                    arm(since.saturating_add(if open { 2_000 } else { 30_000 }));
+                }
+                if let Some(d) = buttons.next_deadline() { arm(d); }
+                if let Some(d) = mic.next_deadline() { arm(d); }
+                wait
+            };
+            let _ = sex_pdx::sys_wait_self_ticks(wait_ticks);
+        }
     }
     if let Some(handle) = sound.handle() { sound.gone(handle); }
     ring.set_sco_wanted(0);
