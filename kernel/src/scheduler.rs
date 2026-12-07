@@ -1269,6 +1269,7 @@ pub unsafe fn wait_for_message_ticks(regs_ptr:*const crate::interrupts::SyscallR
     // wait, then woken it. That deadline can only be stale: its owner is running here.
     (*task).wait_deadline.cancel();
     let Some(deadline)=(*task).wait_deadline.arm(now,ticks)else{return false;};
+    EARLIEST_SELF_WAIT.fetch_min(deadline,Ordering::AcqRel);
     if record{crate::program_records::armed((*task).context.pd_id,deadline);}
     match (*task).state.park(core.core_id){
         ParkResult::WakeConsumed=>{(*task).wait_deadline.cancel();true},
@@ -1286,7 +1287,13 @@ pub unsafe fn wait_for_message_ticks(regs_ptr:*const crate::interrupts::SyscallR
 
 /// Called for both user and kernel timer frames. BOOT inventory reads and
 /// atomic wake/admission only: no domain registry lock or context-frame edit.
+static EARLIEST_SELF_WAIT: AtomicU64 = AtomicU64::new(u64::MAX);
+pub fn earliest_self_wait_deadline() -> u64 { EARLIEST_SELF_WAIT.load(Ordering::Acquire) }
+
 pub fn poll_self_wait_deadlines(now:u64){
+    if now < EARLIEST_SELF_WAIT.load(Ordering::Acquire) { return; }
+    EARLIEST_SELF_WAIT.store(u64::MAX, Ordering::Release);
+    let mut next_earliest = u64::MAX;
     SELF_WAIT_TASKS.visit(|task|unsafe{
         if let Some(deadline)=(*task).wait_deadline.take_due(now){
             let n=TIMER_WAKES.fetch_add(1,Ordering::Relaxed)+1;
@@ -1295,8 +1302,11 @@ pub fn poll_self_wait_deadlines(now:u64){
             // take_due already retired this deadline. Do not cancel a later
             // arm if another lane has meanwhile resumed and waited again.
             wake_owned_thread(task);
+        } else if let Some(d) = (*task).wait_deadline.peek() {
+            if d < next_earliest { next_earliest = d; }
         }
     });
+    if next_earliest != u64::MAX { EARLIEST_SELF_WAIT.fetch_min(next_earliest, Ordering::AcqRel); }
 }
 
 /// A record's sleep ended or it was stopped. Waking a task that is not parked is
