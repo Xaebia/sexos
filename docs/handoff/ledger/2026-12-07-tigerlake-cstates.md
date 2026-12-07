@@ -1,28 +1,32 @@
-# Tiger Lake MWAIT Deep C-State Fallback & Residency Telemetry
+# Tiger Lake ACPI `_OSC`/`_PDC` + AML `Load` (`_CST`) & C-State Residency Telemetry
 
 ## Problem
 
-On the Alienware x17 R1 (Intel Core i9-11980HK, Tiger Lake-H, family `6`, model `0x8D`), firmware omits ACPI `\_SB_.PR00._CST`, causing `sexacpi` to log:
+On the Alienware x17 R1 (Intel Core i9-11980HK, Tiger Lake-H, family `6`, model `0x8D`), `sexacpi` logged:
 
 ```text
 [sexacpi.idle.fallback] idle=hlt reason=no_cst cpu=\_SB_.PR00
 ```
 
-As a result, `power` reported `idle=C1(1us,hlt)` and idle cores never entered deep MWAIT C-states (C6/C8/C10), keeping idle CPU package temperature at **86 °C** (spiking 99–100 °C).
+As a result, `power` reported `idle=C1(1us,hlt)` and idle cores never entered deep MWAIT C-states, keeping idle CPU package temperature at **86 °C** (spiking 99–100 °C).
 
-## Linux `drivers/idle/intel_idle.c` Citations
+## Root Cause
 
-In upstream `torvalds/linux` `drivers/idle/intel_idle.c`:
-- Tiger Lake (`INTEL_TIGERLAKE_L = 0x8C`, `INTEL_TIGERLAKE = 0x8D`) does not have a dedicated static table array in `intel_idle_ids[]`; Linux matches it via `intel_mwait_ids` (`X86_FEATURE_MWAIT`) + ACPI `_CST` (or `_LPI` in `drivers/acpi/processor_idle.c`), using the Intel client MWAIT hints shared with `skl_cstates[]` (lines 736–803) and `adl_l_cstates[]` (lines 918–958).
-- **C6 (`kind = 2`, MWAIT hint `0x20`):** `exit_latency = 85 us` (`skl_cstates[]` lines 760–766; matches Dell Tiger Lake-H `_CST` cited in `crates/sex-idle/src/lib.rs:103`).
-- **C8 (`kind = 3`, MWAIT hint `0x40`):** `exit_latency = 200 us` (`skl_cstates[]` lines 776–782 and `adl_l_cstates[]` lines 942–948).
-- **C10 (`kind = 3`, MWAIT hint `0x60`):** `exit_latency = 230 us` (`adl_l_cstates[]` lines 949–955). **Explicit choice/guess:** `skl_cstates[]` lists 890 us for C10 and Dell Tiger Lake-H `_CST` lists 253 us; we chose `adl_l_cstates[]`'s `230 us` (close to Dell's 253 us) so `residency_us() = 2 * latency_us = 460 us` fits comfortably inside the current 1 ms periodic LAPIC tick until the follow-up tickless timer PR lands.
+Upstream Linux `drivers/idle/intel_idle.c` has **no static Tiger Lake table** (`intel_idle_ids` omits TGL). On Tiger Lake laptops, Linux obtains C-states from firmware ACPI `_CST`, which Intel `CpuSsdt` firmware does not expose in the static DSDT: it dynamically loads extra SSDTs (`Cpu0Cst`, `Cpu0Ist`, `ApCst`) via AML `Load(CST0, HCST)` only after the OS evaluates processor `_OSC` (or `_PDC`) with `ACPI_PDC_C_C2C3_FFH` and related capability bits (`acpi_processor_osc`).
 
-## Safety & Fallbacks
+In SexOS:
+1. `servers/sexacpi/src/main.rs` never evaluated `_OSC` or `_PDC` on processor objects (`\_SB_.PR00`).
+2. `vendor/acpi-6.1.1/src/aml/mod.rs` returned `Err(AmlError::LibUnimplemented)` for `Opcode::Load`.
 
-- `servers/sexacpi/src/main.rs` (`intel_fallback_cstates()`) runs **only** on the `no_cst` path, checks `CPUID(0,0)` == `"GenuineIntel"`, `family == 6 && model in {0x8C, 0x8D}`, and filters each hint against `CPUID(5,0).edx` sub-state nibble `(edx >> ((cstate + 1) * 4)) & 0xF > substate`.
-- Non-matching CPUs, VMs (QEMU), or systems without MONITOR/MWAIT/ARAT keep the existing HLT fallback unchanged.
-- `kernel/src/hal/acpi.rs` (`log_idle_residency()`) reads `MSR_CORE_C6_RESIDENCY` (`0x3FD`), `MSR_PKG_C2_RESIDENCY` (`0x60D`), `MSR_PKG_C3_RESIDENCY` (`0x3F8`), `MSR_PKG_C6_RESIDENCY` (`0x3F9`), `MSR_PKG_C8_RESIDENCY` (`0x630`), `MSR_PKG_C10_RESIDENCY` (`0x632`) only on `GenuineIntel` family 6 model `0x8C | 0x8D` (rate-limited to 500 ms on `w::INFO`), and `spindle`'s `power` command displays `[acpi.idle.residency]`.
+## Changes
+
+1. **AML `Opcode::Load` (`vendor/acpi-6.1.1/src/aml/mod.rs`)**: Implements `Load(Object, DdbHandle)` (ACPI 6.5 §19.6.75) for `SystemMemory` `OperationRegion`s and `Buffer`s on an isolated context stack, storing `1` on success (`0` on failure).
+2. **Processor `_OSC`/`_PDC` + SSDT OEM table dump (`servers/sexacpi/src/main.rs`)**:
+   - Logs all loaded DSDT/SSDT OEM Table IDs in `[sexacpi.tables] loaded=... of=... oems=[...]`.
+   - Evaluates `_OSC` (UUID `4077A616-290C-47BE-9EBD-D87058713953`, rev `1`, count `2`, caps `0x1BFF` matching Linux `acpi_processor_osc`, with `_PDC` fallback) on processor objects before evaluating `_CST`, logging `[sexacpi.cpu.osc]`.
+   - When firmware's own `_CST` loads, `sexacpi` submits the firmware's exact MWAIT hints and latencies directly to `FW_IDLE` (nothing guessed).
+3. **Named-guess fallback (`intel_fallback_cstates()`)**: Only if `_CST` is STILL absent after `_OSC`/`_PDC`, falls back on `GenuineIntel` family `6` models `0x8C`/`0x8D` (gated on `CPUID(5,0).edx`) to an explicitly named guess (`source=intel_model_guess`) adapted from `skl_cstates[]` (`0x20 / 85 us`, `0x40 / 200 us`) and `adl_l_cstates[]` (`0x60 / 230 us`). Non-matching CPUs/VMs keep HLT.
+4. **C-state residency MSR telemetry (`kernel/src/hal/acpi.rs` & `apps/spindle/src/power_command.rs`)**: Rate-limited `log_idle_residency()` on `w::INFO` reads `MSR_CORE_C6_RESIDENCY` (`0x3FD`) and `MSR_PKG_C2/C3/C6/C8/C10_RESIDENCY` (`0x60D`, `0x3F8`, `0x3F9`, `0x630`, `0x632`) strictly on `GenuineIntel` family 6 models `0x8C | 0x8D` and logs `[acpi.idle.residency]`, surfaced in `power`.
 
 ## Baseline (v387 Before Fix)
 

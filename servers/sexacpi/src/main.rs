@@ -365,18 +365,58 @@ fn cstates(aml: &Aml, cpu: &AmlName) -> (Vec<(u8, u16, u32)>, Option<CstDiag>) {
     (out, diag)
 }
 
-/// CPU-model MWAIT table used only when firmware omits `_CST` (e.g. Alienware x17 R1
-/// Tiger Lake-H where `\_SB_.PR00._CST` is absent). Linux `drivers/idle/intel_idle.c`
-/// matches Tiger Lake (`INTEL_TIGERLAKE_L = 0x8C`, `INTEL_TIGERLAKE = 0x8D`) via
-/// `intel_mwait_ids` + ACPI `_CST` using the Intel client MWAIT hints shared by
-/// `skl_cstates[]` (lines 736-803) and `adl_l_cstates[]` (lines 918-958):
-///   - C6  (ACPI C2, hint 0x20): exit_latency = 85 us  (`skl_cstates[]` & Dell TGL-H)
-///   - C8  (ACPI C3, hint 0x40): exit_latency = 200 us (`skl_cstates[]` & `adl_l_cstates[]`)
-///   - C10 (ACPI C3, hint 0x60): exit_latency = 230 us (`adl_l_cstates[]`; `skl_cstates[]`
-///     uses 890 us and Dell TGL-H `_CST` uses 253 us — 230 us is chosen so `2 * latency`
-///     stays under the current 1 ms periodic LAPIC tick until tickless idle lands).
-/// Every entry is gated on `CPUID(5, 0).edx` reporting >= 1 hardware sub-state for that
-/// hint's C-state nibble; non-matching CPUs return `None` and keep the HLT fallback.
+/// Evaluates processor `_OSC` (or `_PDC` fallback) on ACPI processor objects so Intel
+/// `CpuSsdt` firmware dynamically loads `Cpu0Cst` / `Cpu0Ist` / `ApCst` SSDTs via AML `Load`
+/// before `_CST` is queried (matching Linux `acpi_processor_osc` / `acpi_processor_set_pdc`
+/// with `ACPI_PDC_C_C2C3_FFH` and friends, `0x1BFF`).
+fn processor_osc(aml: &Aml, cpus: &[AmlName]) {
+    // Intel processor _OSC UUID: 4077A616-290C-47BE-9EBD-D87058713953 (mixed-endian).
+    const UUID: [u8; 16] = [0x16, 0xA6, 0x77, 0x40, 0x0C, 0x29, 0xBE, 0x47, 0x9E, 0xBD, 0xD8, 0x70, 0x58, 0x71, 0x39, 0x53];
+    // ACPI_PDC_P_FFH(0x1) | C1_HALT(0x2) | T_FFH(0x4) | SMP_C1PT(0x8) | SMP_C2C3(0x10)
+    // | SMP_P_SWCOORD(0x20) | SMP_C_SWCOORD(0x40) | SMP_T_SWCOORD(0x80) | C1_FFH(0x100)
+    // | C2C3_FFH(0x200) | SMP_P_HWCOORD(0x800) | COLLAB_PROC_PERF(0x1000).
+    const CAPS: u32 = 0x1BFF;
+    for (idx, cpu) in cpus.iter().enumerate() {
+        let mut osc_buf = [0u8; 8];
+        osc_buf[4..8].copy_from_slice(&CAPS.to_le_bytes());
+        let osc_args = alloc::vec![
+            WrappedObject::new(Object::Buffer(UUID.to_vec())),
+            WrappedObject::new(Object::Integer(1)),
+            WrappedObject::new(Object::Integer(2)),
+            WrappedObject::new(Object::Buffer(osc_buf.to_vec())),
+        ];
+        if let Some(res) = eval(aml, cpu, "_OSC", osc_args) {
+            if idx == 0 {
+                let status = if let Object::Buffer(b) = &*res {
+                    if b.len() >= 4 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { 0 }
+                } else { 0 };
+                serial_println!("[sexacpi.cpu.osc] cpu={} method=_OSC ok=1 caps={:#x} status={:#x}", cpu, CAPS, status);
+            }
+            continue;
+        }
+        let mut pdc_buf = [0u8; 12];
+        pdc_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        pdc_buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        pdc_buf[8..12].copy_from_slice(&CAPS.to_le_bytes());
+        let pdc_args = alloc::vec![WrappedObject::new(Object::Buffer(pdc_buf.to_vec()))];
+        let ok = eval(aml, cpu, "_PDC", pdc_args).is_some();
+        if idx == 0 {
+            serial_println!("[sexacpi.cpu.osc] cpu={} method=_PDC ok={} caps={:#x}", cpu, ok as u8, CAPS);
+        }
+    }
+}
+
+/// Named-guess CPU-model MWAIT fallback used ONLY if firmware still omits `_CST` after
+/// `_OSC`/`_PDC` + AML `Load`. Upstream Linux `drivers/idle/intel_idle.c` has NO Tiger Lake
+/// table (`intel_idle_ids` omits TGL; Linux relies on firmware `_CST` loaded via `_OSC`).
+/// These entries are an explicit guess adapted from `skl_cstates[]` (lines 736-803) and
+/// `adl_l_cstates[]` (lines 918-958) for `INTEL_TIGERLAKE_L (0x8C)` / `INTEL_TIGERLAKE (0x8D)`:
+///   - C6  (ACPI C2, hint 0x20): exit_latency = 85 us  (guess from `skl_cstates[]` & Dell TGL-H)
+///   - C8  (ACPI C3, hint 0x40): exit_latency = 200 us (guess from `skl_cstates[]` & `adl_l_cstates[]`)
+///   - C10 (ACPI C3, hint 0x60): exit_latency = 230 us (guess from `adl_l_cstates[]`; `skl_cstates[]`
+///     uses 890 us and Dell TGL-H `_CST` uses 253 us — 230 us keeps `2 * latency <= 1000 us`).
+/// Every entry is gated on `CPUID(5, 0).edx` reporting >= 1 hardware sub-state; non-matching
+/// CPUs return `None` and keep the HLT fallback.
 fn intel_fallback_cstates() -> Option<(u8, Vec<(u8, u16, u32)>)> {
     let leaf0 = core::arch::x86_64::__cpuid_count(0, 0);
     if leaf0.eax < 5 || leaf0.ebx != u32::from_le_bytes(*b"Genu")
@@ -930,17 +970,19 @@ fn load() -> Option<&'static Aml> {
     }
     let tables = streams.len();
     let mut loaded = 0;
+    let mut oems: Vec<&'static str> = Vec::new();
     for (i, stream) in streams.into_iter().enumerate() {
+        // ACPI SDT header bytes 16..24 hold the 8-byte OEM Table ID.
+        let oem = core::str::from_utf8(&stream[16..24]).unwrap_or("?").trim_end_matches(['\0', ' ']);
+        oems.push(oem);
         match bounded(|| aml.load_table(&stream[36..])) {
             Ok(()) => loaded += 1,
             Err(e) => {
-                // ACPI SDT header bytes 16..24 hold the 8-byte OEM Table ID.
-                let oem = core::str::from_utf8(&stream[16..24]).unwrap_or("?").trim_end_matches(['\0', ' ']);
                 serial_println!("[sexacpi.table.err] index={} oem={} len={} err={:?}", i, oem, stream.len(), e);
             }
         }
     }
-    serial_println!("[sexacpi.tables] loaded={} of={}", loaded, tables);
+    serial_println!("[sexacpi.tables] loaded={} of={} oems={:?}", loaded, tables, oems);
     (loaded > 0).then_some(aml)
 }
 
@@ -973,6 +1015,7 @@ pub extern "C" fn _start() -> ! {
             }
         }
         let devices = inventory(aml);
+        processor_osc(aml, &devices.processors);
         let (cstate, cst_diag) = match devices.processors.first() {
             Some(cpu) => cstates(aml, cpu),
             None => (Vec::new(), None),
@@ -1001,7 +1044,7 @@ pub extern "C" fn _start() -> ! {
     });
     if idle == w::OK {
         if let Some((model, count)) = fallback_model {
-            serial_println!("[sexacpi.idle.fallback] idle=mwait source=intel_model model={:#x} states={} reason=no_cst", model, count);
+            serial_println!("[sexacpi.idle.fallback] idle=mwait source=intel_model_guess model={:#x} states={} reason=no_cst", model, count);
         }
     } else {
         if devices.processors.is_empty() {
