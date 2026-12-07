@@ -116,6 +116,10 @@ mod sweep_command;
 mod power_command;
 mod score_command;
 mod play_command;
+#[allow(dead_code)]
+mod perf_flight;
+static mut PERF_RING: perf_flight::PerfSummaryRing = perf_flight::PerfSummaryRing::new();
+static mut FLIGHT_RING: perf_flight::FlightRecorderRing = perf_flight::FlightRecorderRing::new();
 static mut HISTORY_STATUS:sex_pdx::spindle_status::Publisher=sex_pdx::spindle_status::Publisher::new(0,0);
 static mut HISTORY_IO:history_persistence::Client=history_persistence::Client::new();
 
@@ -873,6 +877,28 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"sweep"=>{sweep_command::command(args,sb);true},
         b"power"=>{power_command::power_command(sb);true},
         b"score"=>{score_command::command(args,sb);true},
+        b"perf"=>{
+            let ring = unsafe { &*core::ptr::addr_of!(PERF_RING) };
+            perf_flight::dispatch_perf(args, ring, &mut |line| {
+                sb.push(line);
+                sex_pdx::serial_record!(
+                    "[spindle.perf.line] {}",
+                    core::str::from_utf8(line).unwrap_or("?")
+                );
+            });
+            true
+        },
+        b"flight"=>{
+            let ring = unsafe { &*core::ptr::addr_of!(FLIGHT_RING) };
+            perf_flight::dispatch_flight(args, ring, &mut |line| {
+                sb.push(line);
+                sex_pdx::serial_record!(
+                    "[spindle.flight.line] {}",
+                    core::str::from_utf8(line).unwrap_or("?")
+                );
+            });
+            true
+        },
         // Restarts the machine (Files flushes first): after `update`, to try the new slot.
         b"restart"=>{match sex_pdx::power::request(sex_pdx::power::RESTART){Ok(())=>{sex_pdx::serial_record!("[spindle.restart] ok=1");sb.push(b"Restarting...");}Err(e)=>{sex_pdx::serial_record!("[spindle.restart] ok=0 status={:#x}",e);sb.push(b"restart: not allowed or busy");}}true},
         b"profile"=>{power_command::profile_command(args,sb);true},
@@ -928,6 +954,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  sweep sched|ipc|nvme|all  real-hardware syscall, IPC v2, and NVMe read benchmarks");
             sb.push(b"  power | profile [NAME] | fan  ACPI sensors, AWCC fan RPMs, and thermal profiles");
             sb.push(b"  score [boot|mem|idle|power|launch NAME TAG]  numbers for the x17 vs Linux scoreboard");
+            sb.push(b"  perf [status|boot|ipc|frame] | flight [dump|status]  on-device perf trace & SXFR flight recorder");
             sb.push(b"  about        Spindle version + identity");
             sb.push(b"  route        input/surface route info");
             sb.push(b"  close        session lifecycle status");
@@ -2585,7 +2612,7 @@ pub extern "C" fn _start() -> ! {
     assert!(catalog.task_id!=0,"SPINDLE_EXACT_NETWORK_TASK");
     assert_eq!(sex_pdx::device_network_config(sex_pdx::SLOT_NET),Err(sex_pdx::pci_command::DENIED),"SPINDLE_ROUTE_HAS_NO_NIC_METADATA");
     sex_pdx::serial_record!("[spindle.net.idle] target={} task={} explicit_intent=1 nic_metadata=0",catalog.target_pd,catalog.task_id);
-    unsafe{HISTORY_IO.init(catalog.target_pd);session_command::SESSION.init(catalog.target_pd);autoconf::AUTOCONF.init(catalog.target_pd);HISTORY_STATUS=sex_pdx::spindle_status::Publisher::new(catalog.target_pd,catalog.task_id);DISPLAY_IO.bind(catalog.target_pd);if let Ok(region)=sex_pdx::text_region_client(){DISPLAY_IO.use_region(region);}}
+    unsafe{HISTORY_IO.init(catalog.target_pd);session_command::SESSION.init(catalog.target_pd);autoconf::AUTOCONF.init(catalog.target_pd);HISTORY_STATUS=sex_pdx::spindle_status::Publisher::new(catalog.target_pd,catalog.task_id);DISPLAY_IO.bind(catalog.target_pd);if let Ok(region)=sex_pdx::text_region_client(){DISPLAY_IO.use_region(region);} (*core::ptr::addr_of_mut!(PERF_RING)).record_boot_span(perf_flight::BootSpan::new(b"spindle.init",0,0,0)); (*core::ptr::addr_of_mut!(FLIGHT_RING)).push(0,catalog.target_pd as u16,perf_flight::FlightEventKind::Marker,catalog.task_id as u32,b"spindle.start");}
     sex_pdx::serial_record!("[spindle.incarnation.start] target={} task={} surface={} fresh=1",catalog.target_pd,catalog.task_id,catalog.surface_id);
     serial_println!("[spindle.init.start]");
     serial_println!("[spindle.boot]");
