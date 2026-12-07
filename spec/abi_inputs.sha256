@@ -178,11 +178,11 @@ cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc
 
 cb4ebb5c3e5b78731be650d85d8b04d5a87025459126eaa85457c589a7ddcd65  kernel/src/service_restart.rs
 
-ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
+579261a7f95f4681598afd56cd7bd514af282787a9da53933cee89f8e9e6e7fa  kernel/src/svm.rs
 
 3cc3eccfa13e4f1acc1105424920f4636eb433473ae2269fe27b9d74103b7f5f  kernel/src/syscalls/mod.rs
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 
-97f731a20f57fee85d3c6f7cc17e55102a781f69f318abf347af92dc9cdfd283  kernel/src/vmx.rs
+a3a1093ade8ce4a9df1f0e39b7b1a49af3e38e36e5ac84f98ebe076647d66e9d  kernel/src/vmx.rs
 
