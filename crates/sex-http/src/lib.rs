@@ -11,6 +11,7 @@ extern crate std;
 mod codec;
 pub mod conn_coalesce;
 pub mod cookie_jar;
+pub mod h1;
 pub mod h2;
 pub mod h2_h3_mux;
 pub mod h3;

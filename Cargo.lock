@@ -8703,6 +8703,7 @@ dependencies = [
  "libsys",
  "linked_list_allocator",
  "serde",
+ "sex-http",
  "sex-net",
  "sex-ntp",
  "sex-pdx",

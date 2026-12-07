@@ -374,21 +374,12 @@ unsafe fn proof_build(status: u32, bytes: u16, source: u8) {
 }
 
 unsafe fn http_get_build(host: &[u8], path: &[u8]) -> usize {
-    let p0 = b"GET ";
-    let p1 = b" HTTP/1.1\r\nHost: ";
-    let p2 = b"\r\nConnection: close\r\nUser-Agent: sexnet/phase-i\r\n\r\n";
-    let needed = p0.len() + path.len() + p1.len() + host.len() + p2.len();
-    if needed > HTTP_GET_BUF_CAP {
+    let dst = core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(HTTP_GET_BUF) as *mut u8, HTTP_GET_BUF_CAP);
+    let Some(len) = sex_http::h1::write_get_request(dst, host, path, b"sexnet/phase-i") else {
         return 0;
-    }
-    let mut o = 0usize;
-    for &b in p0 { HTTP_GET_BUF[o] = b; o += 1; }
-    for &b in path { HTTP_GET_BUF[o] = b; o += 1; }
-    for &b in p1 { HTTP_GET_BUF[o] = b; o += 1; }
-    for &b in host { HTTP_GET_BUF[o] = b; o += 1; }
-    for &b in p2 { HTTP_GET_BUF[o] = b; o += 1; }
-    HTTP_GET_LEN = o;
-    o
+    };
+    HTTP_GET_LEN = len;
+    len
 }
 
 const SEXNET_DNS_EXAMPLE_WIRE: &[u8] = b"\x07example\x03com\x00";
@@ -426,17 +417,6 @@ fn build_dns_query_frame_source3(out: &mut [u8; SEXNET_DNS_QUERY_FRAME_LEN]) -> 
     SEXNET_DNS_QUERY_FRAME_LEN
 }
 
-fn find_crlf(buf: &[u8], len: usize) -> usize {
-    let mut i = 0usize;
-    while i + 1 < len {
-        if buf[i] == b'\r' && buf[i + 1] == b'\n' {
-            return i;
-        }
-        i += 1;
-    }
-    len
-}
-
 fn build_hex_peek(buf: &[u8], len: usize, out: &mut [u8]) -> usize {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut o = 0usize;
@@ -471,57 +451,6 @@ fn build_ascii_peek(buf: &[u8], len: usize, out: &mut [u8]) -> usize {
         i += 1;
     }
     o
-}
-
-fn parse_http_status_line(buf: &[u8], len: usize) -> (u16, usize, &'static str, &'static str) {
-    const MAX_STATUS_LINE: usize = 128;
-    if len == 0 {
-        return (0, 0, "", "empty");
-    }
-    let scan_cap = if len < MAX_STATUS_LINE { len } else { MAX_STATUS_LINE };
-    let mut line_end = scan_cap;
-    let mut i = 0usize;
-    while i < scan_cap {
-        let b = buf[i];
-        if b == b'\n' || b == b'\r' {
-            line_end = i;
-            break;
-        }
-        i += 1;
-    }
-    if line_end == scan_cap {
-        if len >= MAX_STATUS_LINE {
-            return (0, line_end, "", "status_line_too_long");
-        }
-        return (0, line_end, "", "missing_line_ending");
-    }
-    if line_end < 12 {
-        return (0, line_end, "", "status_line_too_short");
-    }
-    if buf[0] != b'H' || buf[1] != b'T' || buf[2] != b'T' || buf[3] != b'P' || buf[4] != b'/' || buf[5] != b'1' || buf[6] != b'.' {
-        return (0, line_end, "", "bad_http_prefix");
-    }
-    let version = if buf[7] == b'0' {
-        "HTTP/1.0"
-    } else if buf[7] == b'1' {
-        "HTTP/1.1"
-    } else {
-        return (0, line_end, "", "unsupported_http_version");
-    };
-    if buf[8] != b' ' {
-        return (0, line_end, "", "missing_status_space");
-    }
-    let d0 = buf[9];
-    let d1 = buf[10];
-    let d2 = buf[11];
-    if !d0.is_ascii_digit() || !d1.is_ascii_digit() || !d2.is_ascii_digit() {
-        return (0, line_end, "", "status_digits_invalid");
-    }
-    if line_end > 12 && buf[12] != b' ' {
-        return (0, line_end, "", "missing_reason_separator");
-    }
-    let status = ((d0 - b'0') as u16) * 100 + ((d1 - b'0') as u16) * 10 + ((d2 - b'0') as u16);
-    (status, line_end, version, "")
 }
 
 unsafe fn dns_source3_try_parse_and_cache(pkt_buf: u64, rx_len: usize) -> u32 {
@@ -4531,18 +4460,17 @@ pub extern "C" fn _start() -> ! {
                                                 peek_len,
                                                 ascii_txt
                                             );
-                                            let mut status_code = 0u16;
-                                            let mut status_line_len = 0usize;
-                                            let mut status_version: &'static str = "";
-                                            let mut status_reject: &'static str = "empty";
-                                            if resp_total > 0 {
-                                                let (parsed_status, parsed_line_len, parsed_version, reject_reason) =
-                                                    parse_http_status_line(unsafe { &HTTP_RESPONSE_BUF }, resp_total);
-                                                status_code = parsed_status;
-                                                status_line_len = parsed_line_len;
-                                                status_version = parsed_version;
-                                                status_reject = reject_reason;
-                                            }
+                                            let resp_slice = unsafe {
+                                                core::slice::from_raw_parts(
+                                                    core::ptr::addr_of!(HTTP_RESPONSE_BUF) as *const u8,
+                                                    resp_total.min(HTTP_RESPONSE_BUF_CAP),
+                                                )
+                                            };
+                                            let (status_code, status_line_len, status_version, status_reject) =
+                                                match sex_http::h1::parse_status_line(resp_slice) {
+                                                    Ok(sl) => (sl.status, sl.line_len, sl.version, ""),
+                                                    Err((len, reason)) => (0, len, "", reason),
+                                                };
                                             unsafe { HTTP_STATUS_CODE = status_code; }
                                             if status_code > 0 {
                                                 serial_println!(
@@ -4563,39 +4491,23 @@ pub extern "C" fn _start() -> ! {
                                                     status_reject
                                                 );
                                             }
-                                            let mut body_start = resp_total;
-                                            let mut used_header_sep = 0u32;
-                                            let mut bi = 0usize;
-                                            while bi + 3 < resp_total {
-                                                if unsafe { HTTP_RESPONSE_BUF[bi] } == b'\r'
-                                                    && unsafe { HTTP_RESPONSE_BUF[bi + 1] } == b'\n'
-                                                    && unsafe { HTTP_RESPONSE_BUF[bi + 2] } == b'\r'
-                                                    && unsafe { HTTP_RESPONSE_BUF[bi + 3] } == b'\n'
-                                                {
-                                                    body_start = bi + 4;
-                                                    used_header_sep = 1;
-                                                    break;
-                                                }
-                                                bi += 1;
-                                            }
-                                            if used_header_sep == 0 && status_line_len > 0 && status_line_len < resp_total {
+                                            let mut body_start = sex_http::h1::find_header_end(resp_slice).unwrap_or(resp_total);
+                                            if body_start == resp_total && status_line_len > 0 && status_line_len < resp_total {
                                                 body_start = status_line_len;
                                                 while body_start < resp_total
-                                                    && (unsafe { HTTP_RESPONSE_BUF[body_start] } == b'\r'
-                                                        || unsafe { HTTP_RESPONSE_BUF[body_start] } == b'\n')
+                                                    && matches!(resp_slice[body_start], b'\r' | b'\n')
                                                 {
                                                     body_start += 1;
                                                 }
                                             }
-                                            let mut body_bytes = 0usize;
-                                            if body_start < resp_total {
-                                                let mut ri = body_start;
-                                                while ri < resp_total {
-                                                    if body_bytes < HTTP_BODY_BUF_CAP {
-                                                        unsafe { HTTP_BODY_PREFIX_BUF[body_bytes] = HTTP_RESPONSE_BUF[ri]; }
-                                                        body_bytes += 1;
-                                                    }
-                                                    ri += 1;
+                                            let body_bytes = resp_total.saturating_sub(body_start).min(HTTP_BODY_BUF_CAP);
+                                            if body_bytes > 0 {
+                                                unsafe {
+                                                    core::slice::from_raw_parts_mut(
+                                                        core::ptr::addr_of_mut!(HTTP_BODY_PREFIX_BUF) as *mut u8,
+                                                        body_bytes,
+                                                    )
+                                                    .copy_from_slice(&resp_slice[body_start..body_start + body_bytes]);
                                                 }
                                             }
                                             unsafe { HTTP_BODY_PREFIX_LEN = body_bytes; }
@@ -5024,17 +4936,13 @@ pub extern "C" fn _start() -> ! {
                                                         }
                                                         // Parse response
                                                         if got_rx2 == 1 && rx_body_len2 > 0 {
-                                                            let (ps2, _, _, _) = parse_http_status_line(&rx_body_buf2, rx_body_len2);
-                                                            multi_status2 = ps2;
-                                                            let mut body_start2 = rx_body_len2;
-                                                            let mut bi2 = 0usize;
-                                                            while bi2 + 3 < rx_body_len2 {
-                                                                if rx_body_buf2[bi2] == b'\r' && rx_body_buf2[bi2 + 1] == b'\n'
-                                                                    && rx_body_buf2[bi2 + 2] == b'\r' && rx_body_buf2[bi2 + 3] == b'\n'
-                                                                { body_start2 = bi2 + 4; break; }
-                                                                bi2 += 1;
+                                                            let resp2 = &rx_body_buf2[..rx_body_len2];
+                                                            if let Ok(sl) = sex_http::h1::parse_status_line(resp2) {
+                                                                multi_status2 = sl.status;
                                                             }
-                                                            if body_start2 < rx_body_len2 { multi_body2 = rx_body_len2 - body_start2; }
+                                                            if let Some(body_start2) = sex_http::h1::find_header_end(resp2) {
+                                                                multi_body2 = rx_body_len2 - body_start2;
+                                                            }
                                                         }
                                                         if multi_status2 == 200 && multi_body2 == 13 {
                                                             multi_success += 1;
