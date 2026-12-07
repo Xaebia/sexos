@@ -12,476 +12,517 @@
 //! masked interrupt vectors put back. Calls made while it is down are refused (callers
 //! retry), and a caller whose call the dead run took gets `PEER_RESTARTED` from a
 //! service that answers every call, so it can send it again: exactly one answer each.
-use core::sync::atomic::{AtomicU32, Ordering};
+//!
+//! Pure lifecycle policy, watchdog state, crash-loop accounting, and hotswap page
+//! staging live in `crate::service_lifecycle`; this module keeps Ring-0 PD/task
+//! teardown, page-table/frame handoff, and lock orchestration.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
-/// Code and data of one service fit its 16 MiB slot; the stack is 64 KiB under its top
-/// (as BOOT maps it; it grows on touch below that, `service_stack`, and pages it grew
-/// stay as the last run left them).
-const SLOT_BYTES: u64 = 0x0100_0000;
-const STACK_BYTES: u64 = 64 * 1024;
-const MAX_PAGES: usize = 4096;
-/// A service that keeps dying is left down rather than restarted forever: this many
-/// restarts, each within `CRASH_LOOP_TICKS` of the one before. A service that runs
-/// that long between faults starts a new count, so a long uptime never runs out.
-const MAX_RESTARTS: u32 = 8;
-const CRASH_LOOP_TICKS: u64 = 60_000;
-const PTE_FRAME: u64 = 0x000f_ffff_ffff_f000;
+pub(crate) use crate::service_lifecycle::{
+    answers_every_call, desk_limit, desk_verdict, hang_limit, Desk, SADDLE_PD,
+};
+use crate::service_lifecycle::{
+    classify_peer_life, code_base, coordinated_restart, peer_restarted_reply, resets_devices,
+    swap_image_pages, CallerNotify, DeadAction, Liveness, PeerLifeKind, PendingSwap,
+    RestartTracker, ServiceRecord, SwapError, SwapSegment, Watchdog, DESKTOP, MAX_RESTARTS,
+    SERVICES, SLOT_BYTES,
+};
 
-#[derive(Clone, Copy)]
-struct Page { frame: u64, pristine: u64 }
-/// `kept`: frames of the pages the run asked to keep, in the order it asked. A hot swap
-/// moves them to `carried`, and the new image's own keep calls, in the same order, take
-/// their contents: a swap is a restart, so a session or ledger survives it as it would one.
-struct Service { pd: u32, entry: u64, stack_top: u64, pages: [Page; MAX_PAGES], count: usize, kept: [u64; KEPT], carried: [u64; KEPT] }
-const KEPT: usize = 32;
-// Net, Files, Input, Bell, Display, Shell, Denim, Saddle, Drive, USB, ACPI, Cufflinks, GPU.
-const SERVICES: usize = 13;
-static SERVICE: [Mutex<Service>; SERVICES] = [const { Mutex::new(Service { pd: 0, entry: 0, stack_top: 0, pages: [Page { frame: 0, pristine: 0 }; MAX_PAGES], count: 0, kept: [0; KEPT], carried: [0; KEPT] }) }; SERVICES];
+static SERVICE: [Mutex<ServiceRecord>; SERVICES] = [const { Mutex::new(ServiceRecord::empty()) }; SERVICES];
 // BOOT publishes immutable identity separately; self count cannot contend with its own rearm.
-static SERVICE_IDS:[AtomicU32;SERVICES]=[const{AtomicU32::new(0)};SERVICES];
+static SERVICE_IDS: [AtomicU32; SERVICES] = [const { AtomicU32::new(0) }; SERVICES];
 static RESTARTS: [AtomicU32; SERVICES] = [const { AtomicU32::new(0) }; SERVICES];
 static LOOP: [AtomicU32; SERVICES] = [const { AtomicU32::new(0) }; SERVICES];
-static LAST_RESTART: [core::sync::atomic::AtomicU64; SERVICES] = [const { core::sync::atomic::AtomicU64::new(0) }; SERVICES];
-static GAVE_UP: [core::sync::atomic::AtomicBool; SERVICES] = [const { core::sync::atomic::AtomicBool::new(false) }; SERVICES];
-/// The tick a dead service's device reset settles; 0 while it is not being reset.
-static RESET_AT: [core::sync::atomic::AtomicU64; SERVICES] = [const { core::sync::atomic::AtomicU64::new(0) }; SERVICES];
+static TRACKER: RestartTracker = RestartTracker::new();
+static WATCHDOG: Watchdog = Watchdog::new();
+/// Domains asked to end at their next syscall, as a fault would end them (one bit each).
+static END_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static PENDING: Mutex<PendingSwap> = Mutex::new(PendingSwap::empty());
+static PENDING_PD: AtomicU32 = AtomicU32::new(0);
 
-const DISPLAY_PD: u32 = 1;
-const DRIVE_PD: u32 = 2;
-const SHELL_PD: u32 = 3;
-const INPUT_PD: u32 = 4;
-const USB_PD: u32 = 5;
-const BELL_PD: u32 = 10;
-const NET_PD: u32 = 13;
-/// `sex_pdx::pci_command::SADDLE_PD` (init.rs asserts they match).
-pub(crate) const SADDLE_PD: u32 = 54;
-/// How long a service may hold one message before it counts as hung, in ticks; 0: not
-/// watched. Drive's own command deadline is 30 s, so it gets longer than that.
-pub(crate) fn hang_limit(pd: u32) -> u64 {
-    match pd {
-        DRIVE_PD => 45_000,
-        INPUT_PD | USB_PD | BELL_PD | NET_PD => 10_000,
-        _ => 0,
-    }
-}
-const FILES_PD: u32 = 11;
-/// Files, Display and Shell can be busy for a long time without coming back to their
-/// inbox (a big save, a slow frame under emulation), so holding a message is not enough
-/// to call them hung: `desk_verdict` also asks whether their own code has run. 60 s.
-pub(crate) fn desk_limit(pd: u32) -> u64 { if matches!(pd, FILES_PD | DISPLAY_PD | SHELL_PD) { 60_000 } else { 0 } }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Desk { Fine, Slow, Hung }
-/// `took`: the tick it took the message it still holds; `ran`: the tick its code last made
-/// a syscall; `parked`: its task is blocked, with no wake pending and on no core.
-/// Hung only when all three say so: holding past the limit, no syscall for the whole
-/// limit, and parked now. A task that is computing (on a core or queued) is only Slow:
-/// it is reported, never ended. A task waiting for an answer is never holding (each
-/// receive, and the reply wait, marks the inbox visited).
-pub(crate) fn desk_verdict(limit: u64, now: u64, took: u64, ran: u64, parked: bool) -> Desk {
-    if limit == 0 || took == 0 || now.saturating_sub(took) <= limit { return Desk::Fine; }
-    if parked && now.saturating_sub(ran) > limit { Desk::Hung } else { Desk::Slow }
-}
-/// By desk service (Files, Display, Shell): the tick its code last made a syscall, one
-/// cache line each so the cores they run on never share it.
-#[repr(align(64))]
-struct Stamp(core::sync::atomic::AtomicU64);
-static RAN_AT: [Stamp; 3] = [const { Stamp(core::sync::atomic::AtomicU64::new(0)) }; 3];
-static SLOW_AT: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
-#[inline(always)]
-fn desk_index(pd: u32) -> Option<usize> { match pd { FILES_PD => Some(0), DISPLAY_PD => Some(1), SHELL_PD => Some(2), _ => None } }
 /// Syscall entry: a desk service's code ran. Written at most once a tick.
 #[inline(always)]
 pub fn ran(pd: u32) {
-    let Some(i) = desk_index(pd) else { return };
-    let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
-    if RAN_AT[i].0.load(Ordering::Relaxed) != now { RAN_AT[i].0.store(now, Ordering::Relaxed); }
+    WATCHDOG.note_ran(pd, crate::interrupts::TICKS.load(Ordering::Relaxed));
 }
-/// Services that answer every call they take, so every owed reply was really awaited.
-pub(crate) fn answers_every_call(pd: u32) -> bool { matches!(pd, DRIVE_PD | USB_PD) }
-/// Drivers whose devices get a function-level reset before they run again (Saddle too,
-/// for the outside drivers it hosts; not Display: that would drop the firmware's screen).
-fn resets_devices(pd: u32) -> bool { matches!(pd, DRIVE_PD | USB_PD | BELL_PD | NET_PD | SADDLE_PD) }
-
-/// By domain id: the tick it last looked at its inbox, and whether it then took something.
-static INBOX_AT: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
-/// By domain id: the tick the watch first saw calls waiting in its inbox (0: none).
-static QUEUED_SINCE: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
-static HOLDING: [core::sync::atomic::AtomicBool; 64] = [const { core::sync::atomic::AtomicBool::new(false) }; 64];
-/// Domains that are down (dead, or being reset): calls to them are refused until they run.
-static DOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// Test builds: domains stopped mid-request by the hang probe.
-static FROZEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// From the inbox syscalls: `pd` looked at its inbox and took a message (or not).
 pub fn inbox(pd: u32, took: bool) {
-    if pd == 0 || pd >= 64 { return; }
-    INBOX_AT[pd as usize].store(crate::interrupts::TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
-    HOLDING[pd as usize].store(took, Ordering::Relaxed);
+    WATCHDOG.note_inbox(pd, crate::interrupts::TICKS.load(Ordering::Relaxed), took);
 }
-/// Whether `pd` holds a message it took and has not come back to its inbox since.
-pub fn holding(pd: u32) -> bool { pd != 0 && pd < 64 && HOLDING[pd as usize].load(Ordering::Relaxed) }
-/// Whether calls to `pd` are refused because it is down. Checked under its credit lock.
-pub fn down(pd: u32) -> bool { pd != 0 && pd < 64 && DOWN.load(Ordering::Acquire) & 1 << pd != 0 }
-/// Test builds: stop `pd` at its syscalls from now on, as a driver stuck on its device.
-pub fn freeze(pd: u32) { if pd != 0 && pd < 64 { FROZEN.fetch_or(1 << pd, Ordering::AcqRel); } }
-pub fn frozen(pd: u32) -> bool { pd != 0 && pd < 64 && FROZEN.load(Ordering::Relaxed) & 1 << pd != 0 }
 
-fn code_base(domain_id: u8) -> u64 { 0x4000_0000 + (domain_id as u64).saturating_sub(1) * SLOT_BYTES }
-fn stack_top(domain_id: u8) -> u64 { 0x7000_0000_0000 + (domain_id as u64).saturating_sub(1) * SLOT_BYTES + 0x0010_0000 }
+/// Whether `pd` holds a message it took and has not come back to its inbox since.
+pub fn holding(pd: u32) -> bool {
+    WATCHDOG.holding(pd)
+}
+
+/// Whether calls to `pd` are refused because it is down. Checked under its credit lock.
+pub fn down(pd: u32) -> bool {
+    WATCHDOG.is_down(pd)
+}
+
+/// Test builds: stop `pd` at its syscalls from now on, as a driver stuck on its device.
+pub fn freeze(pd: u32) {
+    WATCHDOG.freeze(pd);
+}
+
+pub fn frozen(pd: u32) -> bool {
+    WATCHDOG.is_frozen(pd)
+}
+
+fn read_pte(va: u64) -> Option<u64> {
+    let leaf = crate::boot_memory::existing_leaf_address(va)?;
+    Some(unsafe { core::ptr::read_volatile(leaf as *const u64) })
+}
 
 /// At BOOT, before the service first runs: remember every writable page it owns as it is now.
 pub fn capture(pd_id: u32, domain_id: u8) {
-    if pd_id == 0 { return; }
+    if pd_id == 0 {
+        return;
+    }
     let pd = crate::ipc::DOMAIN_REGISTRY.get(pd_id).expect("SERVICE_RESTART_DOMAIN");
     let main = pd.main_task.load(Ordering::Acquire);
     assert!(!main.is_null(), "SERVICE_RESTART_TASK");
-    let (index,mut s)=SERVICE.iter().enumerate().map(|(i,m)|(i,m.lock())).find(|(_,s)|s.pd==0).expect("SERVICE_RESTART_SLOTS");
-    let (base, top) = (code_base(domain_id), stack_top(domain_id));
-    let ranges = [(base, base + SLOT_BYTES), (top - STACK_BYTES, top)];
-    for (start, end) in ranges {
-        for va in (start..end).step_by(4096) {
-            let Some(leaf) = crate::boot_memory::existing_leaf_address(va) else { continue };
-            let value = unsafe { core::ptr::read_volatile(leaf as *const u64) };
-            // Present, user, on this service's key: its own page.
-            if value & 5 != 5 || (value >> 59) & 15 != pd.pku_key as u64 { continue; }
-            // Read-only pages (code, constants, fonts) cannot change, so a restart has
-            // nothing to put back there; only writable pages are copied.
-            if value & 2 == 0 { continue; }
-            assert!(s.count < MAX_PAGES, "SERVICE_RESTART_PAGES");
-            let n = s.count;
-            s.pages[n] = Page { frame: value & PTE_FRAME, pristine: 0 };
-            s.count += 1;
-        }
-    }
+    let (index, mut s) = SERVICE
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (i, m.lock()))
+        .find(|(_, s)| s.pd == 0)
+        .expect("SERVICE_RESTART_SLOTS");
+    assert!(s.capture_pages(domain_id, pd.pku_key, read_pte), "SERVICE_RESTART_PAGES");
     // One reservation holds every copy.
-    let count = s.count;
-    let copies = crate::boot_memory::backing(count as u64 * 4096);
-    for (i, page) in s.pages[..count].iter_mut().enumerate() {
-        page.pristine = copies + i as u64 * 4096;
-        crate::boot_memory::copy_frame(page.frame, page.pristine);
-    }
+    let copies = crate::boot_memory::backing(s.count as u64 * 4096);
+    s.bind_pristine(copies, crate::boot_memory::copy_frame);
     s.pd = pd_id;
     s.entry = unsafe { (*main).context.rip };
     s.stack_top = unsafe { (*main).context.rsp };
     crate::device_irq::snapshot(pd_id);
     SERVICE_IDS[index].store(pd_id,Ordering::Release);
-    crate::serial_println!("[boot.service.restartable] pd={} task={} pages={} entry={:#x}", pd_id, unsafe{(*main).id}, s.count, s.entry);
+    crate::serial_println!(
+        "[boot.service.restartable] pd={} task={} pages={} entry={:#x}",
+        pd_id,
+        unsafe { (*main).id },
+        s.count,
+        s.entry
+    );
 }
 
 /// A service keeps `pages` of its own pages from `va` across its restarts: a restart
 /// leaves them as the last run wrote them, so the next run can pick its session up.
 /// Only pages BOOT captured for this very service, at most 4.
 pub fn keep(pd: u32, va: u64, pages: u64) -> bool {
-    if pd == 0 || va & 0xfff != 0 || !(1..=4).contains(&pages) { return false; }
-    let Some(mut s) = SERVICE.iter().map(|m| m.lock()).find(|s| s.pd == pd) else { return false };
-    let mut found = [usize::MAX; 4];
-    for (n, slot) in found.iter_mut().enumerate().take(pages as usize) {
-        let Some(leaf) = crate::boot_memory::existing_leaf_address(va + n as u64 * 4096) else { return false };
-        let frame = unsafe { core::ptr::read_volatile(leaf as *const u64) } & PTE_FRAME;
-        let count = s.count;
-        let Some(i) = s.pages[..count].iter().position(|p| p.frame == frame) else { return false };
-        *slot = i;
+    if pd == 0 {
+        return false;
     }
-    for i in found.into_iter().filter(|&i| i != usize::MAX) {
-        s.pages[i].pristine = 0;
-        let frame = s.pages[i].frame;
-        if s.kept.contains(&frame) { continue; }
-        // Past KEPT pages the page is still kept for crash restarts, just not carried by a swap.
-        let Some(n) = s.kept.iter().position(|&f| f == 0) else { continue };
-        s.kept[n] = frame;
-        // The run before a hot swap kept a page here: its contents come with it.
-        if s.carried[n] != 0 { crate::boot_memory::copy_frame(s.carried[n], frame); s.carried[n] = 0; }
-    }
-    true
+    let Some(mut s) = SERVICE.iter().map(|m| m.lock()).find(|s| s.pd == pd) else {
+        return false;
+    };
+    s.keep_pages(va, pages, read_pte, crate::boot_memory::copy_frame)
 }
 
-/// How many times the service in domain `pd` has been started again.
 /// Whether `pd` is a service that starts again when its task ends: restartable, and
 /// not given up on. Its demand pages and its place as a holder outlive each run.
 pub fn starts_again(pd: u32) -> bool {
-    SERVICE_IDS.iter().position(|id| pd != 0 && id.load(Ordering::Acquire) == pd).is_some_and(|i| !GAVE_UP[i].load(Ordering::Acquire))
+    SERVICE_IDS
+        .iter()
+        .position(|id| pd != 0 && id.load(Ordering::Acquire) == pd)
+        .is_some_and(|i| !TRACKER.is_gave_up(i))
 }
+
 /// Whether `pd` is a service given up on: it runs no more and holds nothing of any run.
 pub fn gone(pd: u32) -> bool {
-    SERVICE_IDS.iter().position(|id| pd != 0 && id.load(Ordering::Acquire) == pd).is_some_and(|i| GAVE_UP[i].load(Ordering::Acquire))
+    SERVICE_IDS
+        .iter()
+        .position(|id| pd != 0 && id.load(Ordering::Acquire) == pd)
+        .is_some_and(|i| TRACKER.is_gave_up(i))
 }
+
+/// How many times the service in domain `pd` has been started again.
 pub fn restarts_of(pd: u32) -> u32 {
     SERVICE_IDS.iter().position(|id|pd!=0&&id.load(Ordering::Acquire)==pd)
-        .map_or(0,|i|RESTARTS[i].load(Ordering::Acquire))
+        .map_or(0, |i| RESTARTS[i].load(Ordering::Acquire))
 }
 
 /// Snapshot only a genuinely held route, under the same lock as peer rearm.
-pub fn peer_state(holder:&crate::capability::ProtectionDomain,slot:u64)->Result<sex_pdx::crash_log::PeerState,u64>{
-    use sex_pdx::crash_log::{self as w,PeerLife as L,PeerState};
+pub fn peer_state(
+    holder: &crate::capability::ProtectionDomain,
+    slot: u64,
+) -> Result<sex_pdx::crash_log::PeerState, u64> {
     use crate::scheduler::task_ownership::Phase;
-    let slot=crate::capability_slot::decode_capability_slot(slot).ok_or(w::INVALID)?;
-    let target=match holder.find_capability(slot).map(|c|c.data){Some(crate::capability::CapabilityData::Domain(pd))=>pd,_=>return Err(w::DENIED)};
-    let mut contended=false;
-    for index in 0..SERVICES{
-        let Some(service)=SERVICE[index].try_lock()else{contended=true;continue};
-        if service.pd==0 || service.pd!=target{continue}
-        let domain=crate::ipc::DOMAIN_REGISTRY.get(target).ok_or(w::NOT_FOUND)?;
-        let main=domain.main_task.load(Ordering::Acquire);
-        let main=unsafe{main.as_ref()}.ok_or(w::INVALID)?;
-        if main.id==0 || main.context.pd_id!=target as u64 || main.context.pd_ptr!=domain as *const _{return Err(w::INVALID)}
-        let state=main.state.snapshot();
+    use sex_pdx::crash_log::{self as w, PeerLife as L, PeerState};
+    let slot = crate::capability_slot::decode_capability_slot(slot).ok_or(w::INVALID)?;
+    let target = match holder.find_capability(slot).map(|c| c.data) {
+        Some(crate::capability::CapabilityData::Domain(pd))=>pd,_=>return Err(w::DENIED)
+    };
+    let mut contended = false;
+    for index in 0..SERVICES {
+        let Some(service) = SERVICE[index].try_lock() else {
+            contended = true;
+            continue;
+        };
+        if service.pd == 0 || service.pd != target {
+            continue;
+        }
+        let domain = crate::ipc::DOMAIN_REGISTRY.get(target).ok_or(w::NOT_FOUND)?;
+        let main = unsafe { domain.main_task.load(Ordering::Acquire).as_ref() }.ok_or(w::INVALID)?;
+        if main.id == 0
+            || main.context.pd_id != target as u64
+            || main.context.pd_ptr != domain as *const _
+        {
+            return Err(w::INVALID);
+        }
+        let state = main.state.snapshot();
         let ending=target<64 && END_REQUESTS.load(Ordering::Acquire)&(1u64<<target)!=0;
-        let life=if GAVE_UP[index].load(Ordering::Acquire){L::GaveUp}
-            else if state.exited{if state.phase==Phase::Dead&&state.owner_core.is_none(){L::Dead}else{L::Exited}}
-            else if state.phase==Phase::Dead{return Err(w::INVALID)}
-            else if ending{L::Ending}else if state.fault_blocked{L::FaultBlocked}
-            else if state.phase==Phase::Constructed{L::Starting}else{L::Live};
-        let epoch=(RESTARTS[index].load(Ordering::Acquire) as u64).checked_add(1).ok_or(w::INVALID)?;
-        return Ok(PeerState{epoch,life})
+        let kind = classify_peer_life(
+            TRACKER.is_gave_up(index),
+            state.exited,
+            state.phase == Phase::Dead,
+            state.owner_core.is_some(),
+            ending,
+            state.fault_blocked,
+            state.phase == Phase::Constructed,
+        )
+        .ok_or(w::INVALID)?;
+        let life = match kind {
+            PeerLifeKind::GaveUp => L::GaveUp,
+            PeerLifeKind::Dead => L::Dead,
+            PeerLifeKind::Exited => L::Exited,
+            PeerLifeKind::Ending => L::Ending,
+            PeerLifeKind::FaultBlocked => L::FaultBlocked,
+            PeerLifeKind::Starting => L::Starting,
+            PeerLifeKind::Live => L::Live,
+        };
+        let epoch = (RESTARTS[index].load(Ordering::Acquire) as u64).checked_add(1).ok_or(w::INVALID)?;
+        return Ok(PeerState { epoch, life });
     }
     Err(if contended{w::RETRY}else{w::NOT_FOUND})
 }
 
-/// Domains asked to end at their next syscall, as a fault would end them (one bit each).
-static END_REQUESTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Ask domain `pd` to end at its next syscall, and wake it so it makes one.
 pub fn request_end(pd: u32) {
-    if pd == 0 || pd >= 64 { return; }
+    if pd == 0 || pd >= 64 {
+        return;
+    }
     END_REQUESTS.fetch_or(1 << pd, Ordering::AcqRel);
     if let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(pd) {
         crate::scheduler::unpark_thread(domain.main_task.load(Ordering::Acquire));
     }
 }
+
 /// From syscall entry: whether the caller was asked to end (and forget the request).
 pub fn end_requested(pd: u32) -> bool {
-    if pd == 0 || pd >= 64 || END_REQUESTS.load(Ordering::Relaxed) & (1 << pd) == 0 { return false; }
+    if pd == 0 || pd >= 64 || END_REQUESTS.load(Ordering::Relaxed) & (1 << pd) == 0 {
+        return false;
+    }
     END_REQUESTS.fetch_and(!(1 << pd), Ordering::AcqRel) & (1 << pd) != 0
 }
-
-/// Display and Shell hold the whole desktop. Both start again in place; one that
-/// keeps dying is given up on, and then the machine stops (screen, record,
-/// restart) instead of leaving a frozen desktop.
-const DESKTOP: [u32; 2] = [DISPLAY_PD, SHELL_PD];
-static DESKTOP_STOPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// From the timer, IF masked: a service whose task has ended starts again.
 /// Returns whether a service end is still being handled (or a slot was busy).
 pub fn poll() -> bool {
     let mut busy = false;
-    for index in 0..SERVICES { busy |= poll_one(index); }
+    for index in 0..SERVICES {
+        busy |= poll_one(index);
+    }
     // New crash records (a fault, this restart) go to Files for the disk ring.
     crate::crash_log::poll();
     for pd_id in DESKTOP {
         let mut held = false;
-        let slot = (0..SERVICES).find(|&i| match SERVICE[i].try_lock() { Some(s) => s.pd == pd_id, None => { held = true; false } });
-        if held || slot.is_some_and(|i| !GAVE_UP[i].load(Ordering::Relaxed)) { continue; }
+        let slot = (0..SERVICES).find(|&i| match SERVICE[i].try_lock() {
+            Some(s) => s.pd == pd_id,
+            None => {
+                held = true;
+                false
+            }
+        });
+        if held || slot.is_some_and(|i| !TRACKER.is_gave_up(i)) {
+            continue;
+        }
         let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(pd_id) else { continue };
         let main = pd.main_task.load(Ordering::Acquire);
-        if main.is_null() { continue; }
+        if main.is_null() {
+            continue;
+        }
         let state = unsafe { (*main).state.snapshot() };
-        if state.exited && state.phase == crate::scheduler::task_ownership::Phase::Dead
-            && !DESKTOP_STOPPED.swap(true, Ordering::AcqRel) {
-            crate::console::stop(format_args!("{} ended and keeps ending. The desktop cannot go on without it, so the machine restarts.",
-                sex_pdx::crash_log::domain_name(pd_id)));
+        if state.exited
+            && state.phase == crate::scheduler::task_ownership::Phase::Dead
+            && TRACKER.try_stop_desktop()
+        {
+            crate::console::stop(format_args!(
+                "{} ended and keeps ending. The desktop cannot go on without it, so the machine restarts.",
+                sex_pdx::crash_log::domain_name(pd_id)
+            ));
         }
     }
     busy
 }
-#[derive(Clone, Copy)]
-struct SwapPage { leaf: u64, pte: u64, pristine: u64 }
-struct PendingSwap { pd: u32, entry: u64, count: usize, pages: [SwapPage; MAX_PAGES] }
-static PENDING: Mutex<PendingSwap> = Mutex::new(PendingSwap { pd: 0, entry: 0, count: 0, pages: [SwapPage { leaf: 0, pte: 0, pristine: 0 }; MAX_PAGES] });
-static PENDING_PD: AtomicU32 = AtomicU32::new(0);
 
 /// Stage a validated, relocated, PKU-scanned PIE ELF for restartable server `target_pd` and end it cleanly.
 pub fn replace_image(target_pd: u32, elf: &[u8]) -> Result<u64, u64> {
     use sex_pdx::crash_log as w;
-    let err = |r: &str, c: u64| { crate::serial_println!("[service.hotswap.err] pd={} reason={}", target_pd, r); Err(c) };
-    let Some(index) = SERVICE_IDS.iter().position(|id| target_pd != 0 && id.load(Ordering::Acquire) == target_pd) else { return err("not_restartable", w::NOT_FOUND) };
-    let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(target_pd) else { return err("no_domain", w::NOT_FOUND) };
+    let err = |r: &str, c: u64| {
+        crate::serial_println!("[service.hotswap.err] pd={} reason={}", target_pd, r);
+        Err(c)
+    };
+    let Some(index) = SERVICE_IDS
+        .iter()
+        .position(|id| target_pd != 0 && id.load(Ordering::Acquire) == target_pd)
+    else {
+        return err("not_restartable", w::NOT_FOUND);
+    };
+    let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(target_pd) else {
+        return err("no_domain", w::NOT_FOUND);
+    };
     let (pkey, base) = (domain.pku_key, code_base(target_pd as u8));
-    let Ok(parsed) = crate::program_image::parse(elf, SLOT_BYTES) else { return err("bad_elf", w::INVALID) };
-    let (mut image_pages, mut writable_pages) = (0usize, 0usize);
-    for seg in &parsed.segments[..parsed.count] {
-        let (first, last) = ((seg.window / 4096) as usize, ((seg.window + seg.memory - 1) / 4096) as usize);
-        image_pages = image_pages.max(last + 1);
-        if seg.writable { writable_pages += last - first + 1; }
+    let Ok(parsed) = crate::program_image::parse(elf, SLOT_BYTES) else {
+        return err("bad_elf", w::INVALID);
+    };
+    let segs: alloc::vec::Vec<SwapSegment> = parsed.segments[..parsed.count]
+        .iter()
+        .map(|s| SwapSegment {
+            window: s.window,
+            memory: s.memory,
+            writable: s.writable,
+            executable: s.executable,
+        })
+        .collect();
+    let Some(image_pages) = swap_image_pages(&segs) else {
+        return err(SwapError::TooManyPages.reason(), w::INVALID);
+    };
+    let Some(mut pending) = PENDING.try_lock() else {
+        return err("busy", w::RETRY);
+    };
+    if pending.pd != 0 {
+        return err("busy", w::RETRY);
     }
-    if image_pages == 0 || image_pages > MAX_PAGES || writable_pages + (STACK_BYTES / 4096) as usize > MAX_PAGES { return err("too_many_pages", w::INVALID); }
-    let Some(mut pending) = PENDING.try_lock() else { return err("busy", w::RETRY) };
-    if pending.pd != 0 { return err("busy", w::RETRY); }
-    let (mut frames, mut pristines, mut ptes, mut exec) = (alloc::vec![0u64; image_pages], alloc::vec![0u64; image_pages], alloc::vec![0u64; image_pages], alloc::vec![false; image_pages]);
-    let free_all = |f: &[u64], p: &[u64]| { for &x in f.iter().chain(p.iter()) { if x != 0 { crate::program_frames::give(x); } } };
-    for seg in &parsed.segments[..parsed.count] {
-        for idx in (seg.window / 4096) as usize..=((seg.window + seg.memory - 1) / 4096) as usize {
-            if frames[idx] == 0 {
-                let Some(f) = crate::program_frames::take() else { free_all(&frames, &pristines); return err("no_memory", w::FULL) };
-                frames[idx] = f; ptes[idx] = f | 5 | ((pkey as u64) << 59) | if seg.writable { 2 } else { 0 } | if !seg.executable { 1 << 63 } else { 0 };
+    let (mut frames, mut pristines, mut ptes, mut exec) = (
+        alloc::vec![0u64; image_pages],
+        alloc::vec![0u64; image_pages],
+        alloc::vec![0u64; image_pages],
+        alloc::vec![false; image_pages],
+    );
+    let entry = match pending.stage_image(
+        target_pd,
+        base + parsed.entry,
+        base,
+        pkey,
+        &segs,
+        &mut frames,
+        &mut pristines,
+        &mut ptes,
+        &mut exec,
+        crate::program_frames::take,
+        crate::program_frames::give,
+        |f| {
+            crate::program_image::fill(elf, &parsed, base, |page, inside, bytes| {
+                f.get(page as usize)
+                    .copied()
+                    .filter(|&x| x != 0)
+                    .map(|x| crate::boot_memory::write_frames(x + inside as u64, bytes))
+                    .is_some()
+            })
+            .map_err(|step| {
+                if step == crate::program_image::Fill::Segment {
+                    SwapError::FillSegment
+                } else {
+                    SwapError::FillRelocation
+                }
+            })
+        },
+        |f, ex| {
+            let hhdm = crate::HHDM_REQUEST.response().map(|r| r.offset).ok_or(SwapError::NoHhdm)?;
+            let code = |page: u64| {
+                f.get(page as usize)
+                    .copied()
+                    .filter(|&x| x != 0 && ex[page as usize])
+                    .map(|x| unsafe { core::slice::from_raw_parts((x + hhdm) as *const u8, 4096) })
+            };
+            if sex_pdx::program_code::scan_pages(image_pages as u64, code).is_some() {
+                return Err(SwapError::KeyInstruction);
             }
-            exec[idx] |= seg.executable;
+            Ok(())
+        },
+        crate::boot_memory::arena_leaf,
+        crate::boot_memory::copy_frame,
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            let code = match e {
+                SwapError::NoMemory | SwapError::NoPageTable => w::FULL,
+                SwapError::KeyInstruction => w::DENIED,
+                _ => w::INVALID,
+            };
+            return err(e.reason(), code);
         }
-    }
-    let frame = |page: u64| frames.get(page as usize).copied().filter(|&f| f != 0);
-    if let Err(step) = crate::program_image::fill(elf, &parsed, base, |page, inside, bytes| frame(page).map(|f| crate::boot_memory::write_frames(f + inside as u64, bytes)).is_some()) {
-        free_all(&frames, &pristines);
-        return err(if step == crate::program_image::Fill::Segment { "segment" } else { "relocation" }, w::INVALID);
-    }
-    let Some(hhdm) = crate::HHDM_REQUEST.response().map(|r| r.offset) else { free_all(&frames, &pristines); return err("no_hhdm", w::INVALID) };
-    let code = |page: u64| frame(page).filter(|_| exec[page as usize]).map(|f| unsafe { core::slice::from_raw_parts((f + hhdm) as *const u8, 4096) });
-    if sex_pdx::program_code::scan_pages(image_pages as u64, code).is_some() { free_all(&frames, &pristines); return err("key_instruction", w::DENIED); }
-    let mut count = 0usize;
-    for idx in 0..image_pages {
-        if frames[idx] == 0 { continue; }
-        let Some(leaf) = crate::boot_memory::arena_leaf(base + idx as u64 * 4096, pkey) else { free_all(&frames, &pristines); return err("no_pt", w::FULL) };
-        if ptes[idx] & 2 != 0 {
-            let Some(pf) = crate::program_frames::take() else { free_all(&frames, &pristines); return err("no_memory", w::FULL) };
-            crate::boot_memory::copy_frame(frames[idx], pf); pristines[idx] = pf;
-        }
-        pending.pages[count] = SwapPage { leaf, pte: ptes[idx], pristine: pristines[idx] }; count += 1;
-    }
-    let entry = base + parsed.entry;
-    (pending.entry, pending.count, pending.pd) = (entry, count, target_pd); PENDING_PD.store(target_pd, Ordering::Release); drop(pending);
-    GAVE_UP[index].store(false, Ordering::Release); LOOP[index].store(0, Ordering::Release); request_end(target_pd);
+    };
+    PENDING_PD.store(target_pd, Ordering::Release);
+    drop(pending);
+    TRACKER.clear_gave_up(index);
+    LOOP[index].store(0, Ordering::Release);
+    request_end(target_pd);
     crate::serial_println!("[service.hotswap.ok] pd={} entry={:#x} bytes={}", target_pd, entry, elf.len());
     Ok(entry)
 }
 
-fn apply_swap(s: &mut Service, pd: &crate::capability::ProtectionDomain, swap: &PendingSwap) {
-    let (mut stack, mut n_stack, base) = ([Page { frame: 0, pristine: 0 }; (STACK_BYTES / 4096) as usize], 0usize, code_base(s.pd as u8));
-    for va in (s.stack_top.saturating_sub(STACK_BYTES)..s.stack_top).step_by(4096) {
-        let Some(leaf) = crate::boot_memory::existing_leaf_address(va) else { continue };
-        let frame = unsafe { core::ptr::read_volatile(leaf as *const u64) } & PTE_FRAME;
-        if let Some(&p) = s.pages[..s.count].iter().find(|p| p.frame == frame) { if n_stack < stack.len() { stack[n_stack] = p; n_stack += 1; } }
-    }
-    for va in (base..base + SLOT_BYTES).step_by(4096) {
-        let Some(leaf) = crate::boot_memory::existing_leaf_address(va) else { continue };
-        let val = unsafe { core::ptr::read_volatile(leaf as *const u64) };
-        if val & 5 == 5 && (val >> 59) & 15 == pd.pku_key as u64 { unsafe { core::ptr::write_volatile(leaf as *mut u64, 0) }; }
-    }
-    let mut n = 0usize;
-    for sp in &swap.pages[..swap.count] {
-        unsafe { core::ptr::write_volatile(sp.leaf as *mut u64, sp.pte) };
-        if sp.pristine != 0 && n < MAX_PAGES { s.pages[n] = Page { frame: sp.pte & PTE_FRAME, pristine: sp.pristine }; n += 1; }
-    }
-    for &p in &stack[..n_stack] { if n < MAX_PAGES { s.pages[n] = p; n += 1; } }
-    (s.count, s.entry) = (n, swap.entry);
-    // The old image's kept frames are unmapped now, but still hold what it kept.
-    (s.carried, s.kept) = (s.kept, [0; KEPT]);
+fn apply_swap(s: &mut ServiceRecord, pd: &crate::capability::ProtectionDomain, swap: &PendingSwap) {
+    s.apply_swap(
+        pd.pku_key,
+        swap,
+        |va| {
+            let leaf = crate::boot_memory::existing_leaf_address(va)?;
+            Some((leaf, unsafe { core::ptr::read_volatile(leaf as *const u64) }))
+        },
+        |leaf, val| unsafe { core::ptr::write_volatile(leaf as *mut u64, val) },
+    );
     crate::smp::tlb::flush_pages(usize::MAX, core::iter::empty());
 }
 
 fn poll_one(index: usize) -> bool {
     let Some(mut s) = SERVICE[index].try_lock() else { return true };
-    if s.pd == 0 || GAVE_UP[index].load(Ordering::Relaxed) { return false; }
+    if s.pd == 0 || TRACKER.is_gave_up(index) {
+        return false;
+    }
     let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(s.pd) else { return false };
     let main = pd.main_task.load(Ordering::Acquire);
-    if main.is_null() { return false; }
+    if main.is_null() {
+        return false;
+    }
     let state = unsafe { (*main).state.snapshot() };
     let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
     if !state.exited {
         // A driver that took a message and has not been back to its inbox for its limit
         // (or leaves a full inbox untouched) is stuck: end it, as a fault would.
-        let (limit, at) = (hang_limit(s.pd), INBOX_AT[s.pd as usize].load(Ordering::Relaxed));
-        // Queued work counts from when the watch first saw it, not from the last empty
-        // look: a driver parked idle for minutes is not late for a call that just came.
-        let queued = &QUEUED_SINCE[s.pd as usize];
-        if pd.inbox.queued() == 0 { queued.store(0, Ordering::Relaxed); }
-        else if queued.load(Ordering::Relaxed) == 0 { queued.store(now, Ordering::Relaxed); }
-        let since = if HOLDING[s.pd as usize].load(Ordering::Relaxed) { at }
-            else { match queued.load(Ordering::Relaxed) { 0 => now, q => q.max(at) } };
-        if let Some(i) = desk_index(s.pd).filter(|_| HOLDING[s.pd as usize].load(Ordering::Relaxed)) {
-            let parked = state.blocked && !state.pending && state.owner_core.is_none();
-            match desk_verdict(desk_limit(s.pd), now, at, RAN_AT[i].0.load(Ordering::Relaxed), parked) {
-                Desk::Fine => {}
-                Desk::Slow => if SLOW_AT[i].swap(at, Ordering::Relaxed) != at {
-                    crate::serial_println!("[service.slow] pd={} held_ticks={} queued={} parked={}", s.pd, now - at, pd.inbox.queued(), parked as u8);
-                },
-                Desk::Hung => if unsafe { (*main).state.exit() } {
-                    crate::scheduler::purge_handoff_for_task(main);
-                    crate::serial_println!("[service.hung] pd={} held_ticks={} queued={} desk=1", s.pd, now - at, pd.inbox.queued());
-                    crate::crash_log::fault(s.pd, 0xfd, unsafe { (*main).context.rip }, 0, now - at, "no answer (stuck)");
-                    crate::scheduler::unpark_thread(main);
-                    return true;
-                },
+        let parked = state.blocked && !state.pending && state.owner_core.is_none();
+        match WATCHDOG.check_live(s.pd, now, pd.inbox.queued(), parked) {
+            Liveness::Fine => {}
+            Liveness::DeskSlow { held_ticks } => {
+                crate::serial_println!(
+                    "[service.slow] pd={} held_ticks={} queued={} parked={}",
+                    s.pd, held_ticks, pd.inbox.queued(), parked as u8
+                );
             }
-        }
-        if limit != 0 && at != 0 && now.saturating_sub(since) > limit && unsafe { (*main).state.exit() } {
-            crate::scheduler::purge_handoff_for_task(main);
-            crate::serial_println!("[service.hung] pd={} held_ticks={} queued={}", s.pd, now - since, pd.inbox.queued());
-            crate::crash_log::fault(s.pd, 0xfd, unsafe { (*main).context.rip }, 0, now - since, "no answer (hung)");
-            crate::scheduler::unpark_thread(main);
-            return true;
+            Liveness::DeskHung { held_ticks } | Liveness::DriverHung { held_ticks }
+                if unsafe { (*main).state.exit() } =>
+            {
+                let desk = desk_limit(s.pd) != 0;
+                crate::scheduler::purge_handoff_for_task(main);
+                crate::serial_println!(
+                    "[service.hung] pd={} held_ticks={} queued={}{}",
+                    s.pd, held_ticks, pd.inbox.queued(), if desk { " desk=1" } else { "" }
+                );
+                let msg = if desk { "no answer (stuck)" } else { "no answer (hung)" };
+                crate::crash_log::fault(s.pd, 0xfd, unsafe { (*main).context.rip }, 0, held_ticks, msg);
+                crate::scheduler::unpark_thread(main);
+                return true;
+            }
+            Liveness::DeskHung { .. } | Liveness::DriverHung { .. } => {}
         }
         return false;
     }
-    if state.phase != crate::scheduler::task_ownership::Phase::Dead || state.owner_core.is_some() { return true; }
-    if now.saturating_sub(LAST_RESTART[index].load(Ordering::Relaxed)) > CRASH_LOOP_TICKS { LOOP[index].store(0, Ordering::Relaxed); }
-    if LOOP[index].load(Ordering::Relaxed) >= MAX_RESTARTS {
-        GAVE_UP[index].store(true, Ordering::Relaxed);
-        DOWN.fetch_or(1 << s.pd, Ordering::AcqRel);
-        crate::scheduler::purge_handoff_for_pd(s.pd);
-        let _ = crate::ipc_v2::syscall::teardown_pd(s.pd, sex_pdx::endpoint::E_CLOSED);
-        crate::crash_log::service(s.pd, MAX_RESTARTS, true);
-        return false;
-    }
-    // First the device: no more DMA, no loans, and a reset where it has one.
-    if RESET_AT[index].load(Ordering::Relaxed) == 0 {
-        DOWN.fetch_or(1 << s.pd, Ordering::AcqRel);
-        crate::scheduler::purge_handoff_for_pd(s.pd);
-        // Worker tasks the dead run started (per-core driver queues) end with it.
-        crate::program_workers::end(s.pd);
-        let v2_woken = crate::ipc_v2::syscall::teardown_pd(s.pd, sex_pdx::endpoint::E_RESTARTED);
-        if v2_woken != 0 { crate::serial_println!("[service.restart.ipc_v2] pd={} woken={}", s.pd, v2_woken); }
-        crate::pci_command::quiesce(pd);
-        crate::iommu::revoke(s.pd);
-        crate::lease_handover::holder_died(pd);
-        let flr = resets_devices(s.pd) && crate::device_irq::reset_begin(s.pd);
-        RESET_AT[index].store(now + if flr { 100 } else { 1 }, Ordering::Relaxed);
+    if state.phase != crate::scheduler::task_ownership::Phase::Dead || state.owner_core.is_some() {
         return true;
     }
-    if now < RESET_AT[index].load(Ordering::Relaxed) || !crate::program_workers::all_dead(s.pd) { return true; }
+    let late = match TRACKER.step_dead(
+        index,
+        now,
+        LOOP[index].load(Ordering::Relaxed),
+        crate::program_workers::all_dead(s.pd),
+    ) {
+        DeadAction::GiveUp => {
+            WATCHDOG.set_down(s.pd);
+            crate::scheduler::purge_handoff_for_pd(s.pd);
+            let _ = crate::ipc_v2::syscall::teardown_pd(s.pd, sex_pdx::endpoint::E_CLOSED);
+            crate::crash_log::service(s.pd, MAX_RESTARTS, true);
+            return false;
+        }
+        action @ (DeadAction::ResetWindowAndBegin | DeadAction::BeginReset) => {
+            if action == DeadAction::ResetWindowAndBegin {
+                LOOP[index].store(0, Ordering::Relaxed);
+            }
+            // First the device: no more DMA, no loans, and a reset where it has one.
+            WATCHDOG.set_down(s.pd);
+            crate::scheduler::purge_handoff_for_pd(s.pd);
+            // Worker tasks the dead run started (per-core driver queues) end with it.
+            crate::program_workers::end(s.pd);
+            let v2_woken = crate::ipc_v2::syscall::teardown_pd(s.pd, sex_pdx::endpoint::E_RESTARTED);
+            if v2_woken != 0 {
+                crate::serial_println!("[service.restart.ipc_v2] pd={} woken={}", s.pd, v2_woken);
+            }
+            crate::pci_command::quiesce(pd);
+            crate::iommu::revoke(s.pd);
+            crate::lease_handover::holder_died(pd);
+            let flr = resets_devices(s.pd) && crate::device_irq::reset_begin(s.pd);
+            TRACKER.begin_reset(index, now, flr);
+            return true;
+        }
+        DeadAction::Waiting => return true,
+        DeadAction::Ready { late } => late,
+    };
     // Calls are refused from the tick this service went down, and an admission still
     // under way holds the inbox lock: once this takes it, every accepted call is seen.
     // A caller of a service that answers every call is waiting for each one: it hears
     // that the run it called is gone, once, and may send the same call again. Each
     // needs room for that answer; this runs in the timer, so it waits for no lock, and
     // a caller that keeps its answers unread for a whole second is passed over.
-    let late = now > RESET_AT[index].load(Ordering::Relaxed) + 1000;
-    let (mut told, mut missed) = (0, 0);
+    let mut notify = CallerNotify::default();
+    let reply = peer_restarted_reply(s.pd, sex_pdx::crash_log::PEER_RESTARTED);
     let tell = |caller: u32| {
-        if !answers_every_call(s.pd) { return true; }
-        let Some(c) = crate::ipc::DOMAIN_REGISTRY.get(caller) else { return true };
-        match c.inbox.try_answer([1, s.pd as u64, sex_pdx::crash_log::PEER_RESTARTED, 0, 0, 0]) {
-            Some(true) => { crate::scheduler::unpark_thread(c.main_task.load(Ordering::Acquire)); told += 1; true }
-            _ if late => { missed += 1; true }
-            _ => false,
+        if !answers_every_call(s.pd) {
+            return true;
         }
+        let Some(c) = crate::ipc::DOMAIN_REGISTRY.get(caller) else { return true };
+        notify.notify_one(s.pd, late, || {
+            let sent = c.inbox.try_answer(reply);
+            if sent == Some(true) {
+                crate::scheduler::unpark_thread(c.main_task.load(Ordering::Acquire));
+            }
+            sent
+        })
     };
-    if pd.inbox.try_tell(tell).is_none() { return true; }
-    if missed != 0 { crate::serial_println!("[service.restart.callers.missed] pd={} missed={}", s.pd, missed); }
+    if pd.inbox.try_tell(tell).is_none() {
+        return true;
+    }
+    if notify.missed != 0 {
+        crate::serial_println!("[service.restart.callers.missed] pd={} missed={}", s.pd, notify.missed);
+    }
     crate::device_irq::reset_end(s.pd);
     if PENDING_PD.load(Ordering::Acquire) == s.pd {
         let Some(mut swap) = PENDING.try_lock() else { return true };
-        if swap.pd == s.pd { apply_swap(&mut s, pd, &swap); swap.pd = 0; PENDING_PD.store(0, Ordering::Release); }
+        if swap.pd == s.pd {
+            apply_swap(&mut s, pd, &swap);
+            swap.pd = 0;
+            PENDING_PD.store(0, Ordering::Release);
+        }
     }
     // Pages the dead run lent to programs leave their sight before the new run reuses them.
-    if crate::app_resources::end_loans_of(s.pd).is_none() { return true; }
-    for page in s.pages[..s.count].iter().filter(|p| p.pristine != 0) { crate::boot_memory::copy_frame(page.pristine, page.frame); }
+    if crate::app_resources::end_loans_of(s.pd).is_none() {
+        return true;
+    }
+    s.restore_pristine(crate::boot_memory::copy_frame);
     // Requests to the dead run, and answers it was owed, belong to that run.
     let (dropped, _) = pd.inbox.clear();
-    FROZEN.fetch_and(!(1 << s.pd), Ordering::AcqRel);
-    INBOX_AT[s.pd as usize].store(now, Ordering::Relaxed);
-    HOLDING[s.pd as usize].store(false, Ordering::Relaxed);
-    QUEUED_SINCE[s.pd as usize].store(0, Ordering::Relaxed);
+    WATCHDOG.reset_for_restart(s.pd, now);
     let count = RESTARTS[index].fetch_add(1, Ordering::Relaxed) + 1;
     let id = unsafe { (*main).id };
-    unsafe { (*main).rearm(id, s.entry, s.stack_top, pd); }
-    DOWN.fetch_and(!(1 << s.pd), Ordering::AcqRel);
-    RESET_AT[index].store(0, Ordering::Relaxed);
+    unsafe { (*main).rearm(id, s.entry, s.stack_top, pd) };
+    WATCHDOG.clear_down(s.pd);
+    TRACKER.finish_restart(index, now);
     LOOP[index].fetch_add(1, Ordering::Relaxed);
-    LAST_RESTART[index].store(now, Ordering::Relaxed);
     let admitted = crate::scheduler::SCHEDULERS[0].activate_task(main);
-    crate::serial_println!("[service.restarted] pd={} task={} restarts={} pages={} dropped_messages={} admitted={}", s.pd, id, count, s.count, dropped, admitted as u8);
-    if told != 0 { crate::serial_println!("[service.restart.callers] pd={} told={}", s.pd, told); }
+    crate::serial_println!(
+        "[service.restarted] pd={} task={} restarts={} pages={} dropped_messages={} admitted={}",
+        s.pd, id, count, s.count, dropped, admitted as u8
+    );
+    if notify.told != 0 {
+        crate::serial_println!("[service.restart.callers] pd={} told={}", s.pd, notify.told);
+    }
     crate::crash_log::service(s.pd, count, false);
     // A new Shell starts from nothing: Display starts again too, so that it forgets
     // the old windows and announces itself ready to the new Shell.
-    if s.pd == SHELL_PD { request_end(DISPLAY_PD); }
+    if let Some(dependent) = coordinated_restart(s.pd) {
+        request_end(dependent);
+    }
     false
 }

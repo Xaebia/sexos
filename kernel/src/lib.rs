@@ -67,6 +67,7 @@ pub mod program_frames;
 pub mod program_workers;
 pub mod denim;
 pub mod service_memory;
+pub use sex_kernel_rules::service_lifecycle;
 pub mod service_restart;
 pub mod service_stack;
 pub mod pixel_pages;

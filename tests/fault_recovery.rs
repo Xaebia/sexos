@@ -58,6 +58,8 @@ mod capability_slot;
 
 #[path = "../crates/sex-kernel-rules/src/task_ownership.rs"]
 pub mod task_ownership;
+#[path = "../crates/sex-kernel-rules/src/service_lifecycle.rs"]
+pub mod service_lifecycle;
 
 #[path = "../crates/sex-kernel-rules/src/ipc_v2"]
 pub mod ipc_v2_objs {

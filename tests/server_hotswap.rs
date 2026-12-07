@@ -40,6 +40,8 @@ pub mod program_code;
 mod capability_slot;
 #[path = "../crates/sex-kernel-rules/src/task_ownership.rs"]
 pub mod task_ownership;
+#[path = "../crates/sex-kernel-rules/src/service_lifecycle.rs"]
+pub mod service_lifecycle;
 
 #[macro_export]
 macro_rules! serial_println { ($($t:tt)*) => {{ let _ = format_args!($($t)*); }}; }

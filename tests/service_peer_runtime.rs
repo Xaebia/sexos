@@ -12,6 +12,7 @@ pub mod program_store{pub const DIRECTORY_LBA:u64=2048;}
 pub mod crash_log{pub use crate::wire::*;pub fn poll(){}pub fn service(_:u32,_:u32,_:bool){}pub fn fault(_:u32,_:u64,_:u64,_:u64,_:u64,_:&str){}}
 #[path="../kernel/src/capability_slot.rs"]mod capability_slot;
 #[path="../crates/sex-kernel-rules/src/task_ownership.rs"]pub mod task_ownership;
+#[path="../crates/sex-kernel-rules/src/service_lifecycle.rs"]pub mod service_lifecycle;
 #[macro_export]macro_rules! serial_println{($($t:tt)*)=>{{let _=format_args!($($t)*);}};}
 pub mod endpoint{pub const E_CLOSED:u64=0xFFFF_FFFF_FFFF_FFF3;pub const E_RESTARTED:u64=0xFFFF_FFFF_FFFF_FFF7;}
 mod ipc_v2{pub mod syscall{pub fn teardown_pd(_:u32,_:u64)->usize{0}}}
