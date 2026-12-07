@@ -18,6 +18,8 @@ PINS = (
     ('timed', 'apps/spindle/src/main.rs', '2732ab771350b7fba1b396d809b1241de32fccd0b82f738115b6c77f9c535634'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) (keeping TETHER.in_call() on fast path) and wakes immediately on any incoming PDX message, 2026-12-07
 
     ('timed', 'apps/spindle/src/main.rs', 'bf930e96656c92a84e5871b5ac8d2cad77d78ae7b3c427cbe8a98a0a7be08a79'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) and wakes immediately on any incoming PDX message, 2026-12-07
+    ('acpi', 'f1d4db0b20e4c181b3bd2b3e72bea4244bbbda7177d8ec33bdb38ad7e8ed07a7', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi logs raw _CST entries and drops 1000us _CST filter; self-wait unchanged, 2026-12-07
+
     ('acpi', '743793c85941e88d60a4ecfc2d72c12085483b0bd8c59a9bc7886e93fa1a5485', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only _OSC/_PDC (0x031A) + _CST fallback; main loop self-wait unchanged, 2026-12-07
 
     ('acpi', 'c641b035679f8cc39d958ca6d72ec38cc60d050e80d20fdc3313f300aa67d3bc', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only _OSC/_PDC + _CST fallback; main loop self-wait unchanged, 2026-12-07
