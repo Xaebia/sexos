@@ -1,0 +1,23 @@
+# PR 1303: Batch 1e — retire 6 zero-ref proof switches in servers/linen.
+# Verifies boot markers, Shell/Files/Linen status, desktop render, and zero crashes.
+name = "pr-1303"
+about = "Batch 1e (linen): boot markers, status up, desktop rendered, no crashes"
+proof = "P3"
+
+[[step]]
+send = "score boot"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "status"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "pr-1303-desktop.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'linen', 'sexfiles', 'silk-shell']
