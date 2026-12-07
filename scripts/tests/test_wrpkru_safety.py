@@ -9,6 +9,7 @@ import io
 import json
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -19,6 +20,7 @@ SPEC = importlib.util.spec_from_file_location(
 )
 SCANNER = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
+sys.modules[SPEC.name] = SCANNER
 SPEC.loader.exec_module(SCANNER)
 
 PF_X = 0x1
