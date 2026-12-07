@@ -57,17 +57,6 @@ static mut REAL_USB_POINTER_SEEN: bool = false;
 /// Equivalent to the previous three individual `USB_PROOF_DISABLE_*` constants,
 /// merged into one gate to simplify toggling.
 ///
-/// Normal desktop images never inject input. Synthetic input is available only
-/// when the sealed build_sexinput stage explicitly declares
-/// `rustflags = "--cfg sexos_synthetic_input_proof"` in the build specification.
-/// The legacy disable variable can further suppress a declared proof profile.
-const SYNTHETIC_INPUT_PROOFS_DISABLED: bool = !cfg!(sexos_synthetic_input_proof)
-    || option_env!("SEXOS_PROOFS_DISABLED").is_some();
-/// Enables synthetic SilkBar click proof (launcher/status/clock/bell click script).
-/// Default (unset): disabled to avoid recurring panel toggle behavior during
-/// interactive use.
-/// Set env var `SEXOS_SILKBAR_CLICK_PROOF=1` at build time to re-enable.
-const SILKBAR_CLICK_PROOF_ENABLED: bool = option_env!("SEXOS_SILKBAR_CLICK_PROOF").is_some();
 /// Dev-only keyboard cursor fallback. When enabled, arrow keys and WASD
 /// emit EV_REL events to move the cursor, bypassing broken QEMU USB HID input.
 /// Set env var `SEXOS_KEYBOARD_CURSOR=1` at build time to enable.
@@ -78,20 +67,10 @@ const KEYBOARD_CURSOR_ENABLED: bool = option_env!("SEXOS_KEYBOARD_CURSOR").is_so
 /// Default (unset): no behavior change.
 /// Only affects sexinput; no kernel changes.
 const KEYBOARD_PROOF_ENABLED: bool = option_env!("SEXOS_KEYBOARD_PROOF").is_some();
-/// Autonomous cursor demo gate. Drives silk-shell cursor demo via OP_AUTODEMO_TICK.
-/// Gate: SEXOS_CURSOR_AUTODEMO=1 at build time.
-/// Decoupled from SEXOS_KEYBOARD_CURSOR: keyboard cursor fallback no longer implies autodemo.
 /// Loops after which boot's timed input proofs are all done.
 const IDLE_AFTER_TICKS: u64 = 1024;
 /// Longest sleep with nothing queued: a lost wake costs at most this much latency.
 const IDLE_WAIT_TICKS: u64 = 32;
-const CURSOR_AUTODEMO_ENABLED: bool = option_env!("SEXOS_CURSOR_AUTODEMO").is_some();
-const OP_AUTODEMO_TICK: u64 = 0x2A0;
-// One-shot gate: set true after synthetic drag proof stages 0→1→2 complete.
-// Prevents the drag proof from wrapping and replaying endlessly every 120 ticks.
-// Also set true when a real USB mouse input arrives, cancelling remaining proofs.
-static mut SYNTHETIC_DRAG_PROOF_DONE: bool = false;
-static mut SYNTHETIC_SILKBAR_CLICK_PROOF_DONE: bool = false;
 
 /// Tatami's mouse tracking speed in tenths (10 as shipped) and its sub-pixel remainder.
 static mut MOUSE_SPEED: u8 = sex_pdx::pointer_settings::SPEED_DEFAULT;
@@ -669,18 +648,7 @@ pub extern "C" fn _start() -> ! {
     // in 0..=32767 (bit 32 of arg2 = is_abs) and button bits within 0x07.
     serial_println!("[sexinput.usb.contract] op=0x260 raw_max=32767 buttons_mask=0x7 ok=1");
 
-    // Budgeted proof gate state diagnostic.
-    // Fires once at boot to confirm whether synthetic input proofs are enabled.
-    unsafe {
-        static mut PROOF_GATE_BUDGET: u32 = 1;
-        let remaining = &mut PROOF_GATE_BUDGET;
-        if *remaining > 0 {
-            *remaining -= 1;
-            let state = if SYNTHETIC_INPUT_PROOFS_DISABLED { 0 } else { 1 };
-            let source = if SYNTHETIC_INPUT_PROOFS_DISABLED { "desktop_default" } else { "declared_cfg" };
-            serial_println!("[proof.gate.state] enabled={} source={}", state, source);
-        }
-    }
+    serial_println!("[proof.gate.state] enabled=0 source=desktop_default");
 
     // Budgeted keyboard cursor gate diagnostic.
     // Fires once at boot to confirm whether keyboard cursor fallback is enabled.
@@ -695,13 +663,9 @@ pub extern "C" fn _start() -> ! {
         }
     }
     // Cursor autodemo gate diagnostic. Fires once at boot.
-    serial_println!("[cursor.autodemo.gate] enabled={}", CURSOR_AUTODEMO_ENABLED as u8);
-    // Autodemo decoupling proof: keyboard_cursor and autodemo are now independent.
+    serial_println!("[cursor.autodemo.gate] enabled=0");
     if KEYBOARD_CURSOR_ENABLED {
-        serial_println!(
-            "[cursor.input.autodemo.decoupled] keyboard_cursor=1 autodemo={} ok=1",
-            CURSOR_AUTODEMO_ENABLED as u8
-        );
+        serial_println!("[cursor.input.autodemo.decoupled] keyboard_cursor=1 autodemo=0 ok=1");
     }
     // Ready is logged before the service starts accepting calls, so a sender's first
     // report can never appear in the log ahead of it.
@@ -717,11 +681,7 @@ pub extern "C" fn _start() -> ! {
     let mut pad_outbox = sex_pdx::app_pad::Outbox::new();
     let mut input_arrival = InputArrival::new();
     let mut tick: u64 = 0;
-    let mut drag_proof_stage: u8 = 0;
-    let mut synth_click_stage: u8 = 0;
-    let mut silkbar_click_stage: u8 = 0;
     let mut kbd_proof_stage: u8 = 0;
-    let mut ev_key_edge_stage: u8 = 0;
 
     // No synthetic, PS/2, or USB producer may send shell work until the
     // authenticated shell has completed initialization. Retain received USB
@@ -745,19 +705,6 @@ pub extern "C" fn _start() -> ! {
         }
 
         // 0a. One-shot abs translation proof: fires at tick 0 before REAL_USB_POINTER_SEEN.
-        //     Sends center-of-range raw coords (16000, 12000) via EV_ABS to shell to prove:
-        //     normalize_abs_coord(0..32767) → screen coord, abs.init, abs.delta, abs.pass.
-        //     Uses coords that survive the zero_init and edge_before_ready poison filters.
-        //     Gated by !SYNTHETIC_INPUT_PROOFS_DISABLED only — independent of USB state.
-        unsafe {
-            static mut ABS_TRANSLATION_PROOF_FIRED: bool = false;
-            if !ABS_TRANSLATION_PROOF_FIRED && !SYNTHETIC_INPUT_PROOFS_DISABLED {
-                ABS_TRANSLATION_PROOF_FIRED = true;
-                serial_println!("[sexinput.abs.translation.proof] x_raw=16000 y_raw=12000 ok=1");
-                pdx_call(SLOT_SHELL, OP_HID_EVENT, 16000u64, 12000u64, EV_ABS);
-            }
-        }
-
         // 0. Local USB->sexinput PDX proof path (no shell routing in this phase).
         // Reserve enough key slots before consuming a possible USB snapshot.
         // A final modifier-up must remain in the actual input ring on backpressure.
@@ -1196,227 +1143,11 @@ pub extern "C" fn _start() -> ! {
         //    with % 3 forever, causing endless drag.start/move/end cycles every
         //    120 ticks that flood the shell and starve visual updates.
         tick = tick.wrapping_add(1);
-        // Ticks 5, 6, 7: one stage per tick, no overlap with EV_KEY (3/4) or click-focus (10/14/15).
-        // Original threshold was tick%120 (~171s to complete); reduced for CI 25s probe window.
-        const DRAG_TICKS: [u64; 3] = [5, 6, 7];
-        if !SYNTHETIC_INPUT_PROOFS_DISABLED
-            && !unsafe { REAL_USB_POINTER_SEEN }
-            && !unsafe { SYNTHETIC_DRAG_PROOF_DONE }
-            && drag_proof_stage < 3 && tick == DRAG_TICKS[drag_proof_stage as usize]
-        {
-            let report = match drag_proof_stage {
-                0 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 200, 200, EV_ABS);
-                    serial_println!("[sexinput.drag_proof.start]");
-                    HidPointerRawReport { dx: 0, dy: 0, buttons: 0x01, wheel: 0, is_abs: false } // left down edge
-                }
-                1 => HidPointerRawReport { dx: 6, dy: 4, buttons: 0x01, wheel: 0, is_abs: false }, // drag move
-                _ => {
-                    // Stage 2 (final): button up. Set DONE to prevent wrap/replay.
-                    unsafe { SYNTHETIC_DRAG_PROOF_DONE = true; }
-                    serial_println!("[sexinput.drag_proof.done]");
-                    HidPointerRawReport { dx: 0, dy: 0, buttons: 0x00, wheel: 0, is_abs: false } // left up edge
-                }
-            };
-
-            normalize_pointer_report_v1(report, unsafe { &mut *core::ptr::addr_of_mut!(LAST_BUTTONS) }, |arg0, arg1, arg2| {
-                pdx_call(SLOT_SHELL, OP_HID_EVENT, arg0, arg1, arg2);
-                if arg2 == EV_BTN && arg0 == 1 && arg1 == 1 {
-                    serial_println!("[sexinput.drag_proof.down]");
-                } else if arg2 == EV_REL {
-                    serial_println!("[sexinput.drag_proof.move]");
-                } else if arg2 == EV_BTN && arg0 == 1 && arg1 == 0 {
-                    serial_println!("[sexinput.drag_proof.up]");
-                }
-            });
-
-            drag_proof_stage = (drag_proof_stage + 1) % 3;
-        }
-
-        // 4. Synthetic SilkBar click proof via HID_EVENT path.
-        //    Fires clicks on launcher, workspace, status chip, clock.
-        //    Resets CLICK_ACTIVE before each click to avoid drag-proof interference.
-        if !SYNTHETIC_INPUT_PROOFS_DISABLED && SILKBAR_CLICK_PROOF_ENABLED
-            && !unsafe { SYNTHETIC_SILKBAR_CLICK_PROOF_DONE } {
-            match silkbar_click_stage {
-                // Reset CLICK_ACTIVE from drag proof (stage 0 at tick 0 sets left held)
-                0 if tick == 2 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 0, EV_BTN);
-                    silkbar_click_stage = 1;
-                }
-                // Click launcher at (100, 25)
-                1 if tick == 3 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 100, 25, EV_ABS);
-                    silkbar_click_stage = 2;
-                }
-                2 if tick == 4 => {
-                    serial_println!("[sexinput.synthetic.silkbar_click] target=launcher");
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 1, EV_BTN);
-                    silkbar_click_stage = 3;
-                }
-                3 if tick == 5 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 0, EV_BTN);
-                    silkbar_click_stage = 4;
-                }
-                // Click workspace 2 (index=2) at (635, 25) — SwitchWorkspace(3), ws_idx=2
-                4 if tick == 7 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 635, 25, EV_ABS);
-                    silkbar_click_stage = 5;
-                }
-                5 if tick == 8 => {
-                    serial_println!("[sexinput.synthetic.silkbar_click] target=workspace index=3");
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 1, EV_BTN);
-                    silkbar_click_stage = 6;
-                }
-                6 if tick == 9 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 0, EV_BTN);
-                    silkbar_click_stage = 7;
-                }
-                // Click status chip at (940, 25)
-                7 if tick == 11 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 940, 25, EV_ABS);
-                    silkbar_click_stage = 8;
-                }
-                8 if tick == 12 => {
-                    serial_println!("[sexinput.synthetic.silkbar_click] target=status");
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 1, EV_BTN);
-                    silkbar_click_stage = 9;
-                }
-                9 if tick == 13 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 0, EV_BTN);
-                    silkbar_click_stage = 10;
-                }
-                // Click clock at (1100, 25)
-                10 if tick == 15 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1100, 25, EV_ABS);
-                    silkbar_click_stage = 11;
-                }
-                11 if tick == 16 => {
-                    serial_println!("[sexinput.synthetic.silkbar_click] target=clock");
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 1, EV_BTN);
-                    silkbar_click_stage = 12;
-                }
-                12 if tick == 17 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 0, EV_BTN);
-                    silkbar_click_stage = 13;
-                }
-                // Close launcher panel (click launcher button again to dismiss)
-                13 if tick == 19 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 100, 25, EV_ABS);
-                    silkbar_click_stage = 14;
-                }
-                14 if tick == 20 => {
-                    serial_println!("[sexinput.synthetic.silkbar_click] target=launcher_close");
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 1, EV_BTN);
-                    silkbar_click_stage = 15;
-                }
-                15 if tick == 21 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 0, EV_BTN);
-                    silkbar_click_stage = 16;
-                }
-                // Close status panel (second click on status chip at 940, 25)
-                16 if tick == 23 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 940, 25, EV_ABS);
-                    silkbar_click_stage = 17;
-                }
-                17 if tick == 24 => {
-                    serial_println!("[sexinput.synthetic.silkbar_click] target=status_close");
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 1, EV_BTN);
-                    silkbar_click_stage = 18;
-                }
-                18 if tick == 25 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 0, EV_BTN);
-                    silkbar_click_stage = 19;
-                }
-                // Close clock panel (second click on clock at 1100, 25)
-                19 if tick == 27 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1100, 25, EV_ABS);
-                    silkbar_click_stage = 20;
-                }
-                20 if tick == 28 => {
-                    serial_println!("[sexinput.synthetic.silkbar_click] target=clock_close");
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 1, EV_BTN);
-                    silkbar_click_stage = 21;
-                }
-                21 if tick == 29 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 0, EV_BTN);
-                    silkbar_click_stage = 22;
-                }
-                // Click bell at (1025, 25) — centered in CHIP_X_BELL=1020..1038
-                22 if tick == 31 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1025, 25, EV_ABS);
-                    silkbar_click_stage = 23;
-                }
-                23 if tick == 32 => {
-                    serial_println!("[sexinput.synthetic.silkbar_click] target=bell");
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 1, EV_BTN);
-                    silkbar_click_stage = 24;
-                }
-                24 if tick == 33 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 1, 0, EV_BTN);
-                    silkbar_click_stage = 25;
-                    unsafe { SYNTHETIC_SILKBAR_CLICK_PROOF_DONE = true; }
-                }
-                _ => {}
-            }
-        } else {
-            unsafe {
-                static mut SILKBAR_CLICK_DISABLED_MARKER_EMITTED: bool = false;
-                if !SILKBAR_CLICK_DISABLED_MARKER_EMITTED {
-                    SILKBAR_CLICK_DISABLED_MARKER_EMITTED = true;
-                    serial_println!("[sexinput.synthetic.silkbar_click.disabled]");
-                }
-            }
-        }
-
-        // 5. One-shot synthetic click proof via USB mouse path.
-        //    Sets cursor to (940,560) ∈ SURFACE_ID_LINEN, then clicks.
-        //    Proves sexinput→shell click_focus chain.
-        //    Uses EV_ABS for positioning (not delta accumulation) to avoid
-        //    coordinate corruption from concurrent silkbar proof EV_ABS events.
-        if !SYNTHETIC_INPUT_PROOFS_DISABLED && !unsafe { REAL_USB_POINTER_SEEN } {
-            match synth_click_stage {
-                0 if tick == 10 => {
-                    // Init cursor (POINTER_USB_STATE_INIT → 640,400)
-                    serial_println!("[sexinput.synthetic.click_focus.start]");
-                    let _ = pdx_call_checked(SLOT_SHELL, OP_USB_MOUSE_REPORT, 0, 0u64, 0u64);
-                    synth_click_stage = 1;
-                }
-                1 if tick == 14 => {
-                    // EV_ABS anchors cursor at (940,560) ∈ LINEN [900,1200)×[500,650)
-                    // This explicit positioning is immune to EV_ABS interference from
-                    // the synthetic silkbar click proof (ticks 2-33).
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 940, 560, EV_ABS);
-                    // Button down — triggers click_focus hit on SURFACE_ID_LINEN
-                    serial_println!("[sexinput.synthetic.click_focus.down]");
-                    let _ = pdx_call_checked(SLOT_SHELL, OP_USB_MOUSE_REPORT, 0, 0x01u64, 0u64);
-                    synth_click_stage = 2;
-                }
-                2 if tick == 15 => {
-                    // Button up — resets CLICK_ACTIVE
-                    serial_println!("[sexinput.synthetic.click_focus.up]");
-                    let _ = pdx_call_checked(SLOT_SHELL, OP_USB_MOUSE_REPORT, 0, 0u64, 0u64);
-                    synth_click_stage = 3;
-                }
-                _ => {}
-            }
-        }
-
-        // 6a. KEYBOARD_EDGE_PROOF_V1: one-shot EV_KEY down+up for Enter (scancode 0x1C).
-        //     Available only in the declared synthetic-input proof profile.
-        if !SYNTHETIC_INPUT_PROOFS_DISABLED {
-            match ev_key_edge_stage {
-                0 if tick == 3 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 0x1Cu64, 1, EV_KEY);
-                    serial_println!("[sexinput.key.ev_key.down code=0x1c]");
-                    ev_key_edge_stage = 1;
-                }
-                1 if tick == 4 => {
-                    pdx_call(SLOT_SHELL, OP_HID_EVENT, 0x1Cu64, 0, EV_KEY);
-                    serial_println!("[sexinput.key.ev_key.up code=0x1c]");
-                    ev_key_edge_stage = 2;
-                }
-                _ => {}
+        unsafe {
+            static mut SILKBAR_CLICK_DISABLED_MARKER_EMITTED: bool = false;
+            if !SILKBAR_CLICK_DISABLED_MARKER_EMITTED {
+                SILKBAR_CLICK_DISABLED_MARKER_EMITTED = true;
+                serial_println!("[sexinput.synthetic.silkbar_click.disabled]");
             }
         }
 
@@ -1461,13 +1192,6 @@ pub extern "C" fn _start() -> ! {
                 }
                 _ => {}
             }
-        }
-
-        // Autonomous cursor demo: send OP_AUTODEMO_TICK to shell every 30 ticks.
-        // Wakes shell main loop so maybe_run_cursor_autodemo() advances the demo.
-        // Gate: CURSOR_AUTODEMO_ENABLED. Bounded: ticks 30..=750 only (24 pings max).
-        if CURSOR_AUTODEMO_ENABLED && tick >= 30 && tick <= 750 && (tick - 30) % 30 == 0 {
-            pdx_call(SLOT_SHELL, OP_AUTODEMO_TICK, 0, 0, 0);
         }
 
         // The laptop touchpad, when one was found. Its interrupt bit is taken even when
