@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Host-testable live browser session and 1-Click Cinema Mode handoff modules
-//! for Kaleidoscope (`#![no_std]` + `alloc`).
+//! Host-testable Kaleidoscope reader modules (compiled with `--no-default-features`).
 #![no_std]
 extern crate alloc;
 
-pub mod browser_session;
-pub mod cinema_bridge;
-pub mod local_ai_copilot;
-pub mod site_compat_harness;
-pub mod x9_tab_teleport;
+pub mod html_text;
+pub mod regex;
+pub mod script;

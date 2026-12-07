@@ -100,11 +100,8 @@ class HtmlPeer(doc.ControlledHTTPSPeer):
    except socket.timeout:pass
 
 def expected_text(root,page=PAGE):
- with tempfile.TemporaryDirectory()as d:
-  src=Path(d)/'oracle.rs';src.write_text('extern crate alloc;\n#[path='+json.dumps(str(root/'apps/kaleidoscope/src/regex.rs'))+']mod regex;\n#[path='+json.dumps(str(root/'apps/kaleidoscope/src/fmath.rs'))+']mod fmath;\n#[path='+json.dumps(str(root/'apps/kaleidoscope/src/script.rs'))+']mod script;\n#[path='+json.dumps(str(root/'apps/kaleidoscope/src/html_text.rs'))+']mod html_text;\nuse std::io::{Read,Write};fn main(){let mut i=Vec::new();std::io::stdin().read_to_end(&mut i).unwrap();let mut o=vec![0u8;12288];let c=html_text::convert(&i,&mut o);eprintln!("{} {}",c.links,c.truncated as u8);std::io::stdout().write_all(&o[..c.len]).unwrap();}\n')
-  subprocess.run(['rustc','--edition=2021','-O',str(src),'-o',str(Path(d)/'oracle')],check=True,capture_output=True)
-  r=subprocess.run([str(Path(d)/'oracle')],input=page,capture_output=True,check=True);links,cut=map(int,r.stderr.split())
-  return r.stdout,links,cut
+ r=subprocess.run(['cargo','run','-q','--manifest-path',str(root/'Cargo.toml'),'-p','kaleidoscope','--no-default-features','--release','--example','html_text_oracle'],input=page,capture_output=True,check=True);links,cut=map(int,r.stderr.split())
+ return r.stdout,links,cut
 
 def geometry(trace,contract,text,request=REQUEST,path=b'/page.html'):
  rel=list(re.finditer(rf'\[browser.https.released\] ticket=(\d+) tx=\d+ rx=\d+ request_bytes={len(request)} body_bytes=(\d+) body_hash=(0x[0-9a-f]+) positive_release=1 authenticated=1 public_test_root=1',trace));assert rel,'missing positive authenticated HTML release'

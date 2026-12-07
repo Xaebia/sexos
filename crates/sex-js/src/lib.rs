@@ -28,6 +28,7 @@ pub mod fast_vm;
 pub mod generational_gc;
 pub mod idb_store;
 pub mod promise_microtask;
+pub mod reader_script;
 pub mod regexp_engine;
 pub mod shape_ic;
 pub mod storage;
@@ -463,31 +464,49 @@ impl<P: Page + 'static> Script<P> {
         {
             let mut vm = native::Native::new(page, limits.memory_bytes)?;
             if vm.init(limits.heap_bytes as i32)? != 0 { return Err(Error::Engine(String::from("init"))); }
-            return Self::start(Vm::Native(vm), limits);
+            return Self::start(Vm::Native(vm), limits, true);
         }
         #[allow(unreachable_code)]
         Self::with_engine(QUICKJS_WASM, page, limits)
     }
 
+    /// Loads the engine without running the full DOM prelude (for lightweight isolated
+    /// evaluation such as reader-mode `document.write`).
+    pub fn new_bare(page: P, limits: Limits) -> Result<Self, Error> {
+        #[cfg(sexjs_native)]
+        {
+            let mut vm = native::Native::new(page, limits.memory_bytes)?;
+            if vm.init(limits.heap_bytes as i32)? != 0 { return Err(Error::Engine(String::from("init"))); }
+            return Self::start(Vm::Native(vm), limits, false);
+        }
+        #[allow(unreachable_code)]
+        Self::with_engine_mode(QUICKJS_WASM, page, limits, false)
+    }
+
     /// Whether this build runs scripts as machine code rather than on the interpreter.
     pub const NATIVE: bool = cfg!(sexjs_native);
 
-    fn start(vm: Vm<P>, limits: Limits) -> Result<Self, Error> {
+    fn start(vm: Vm<P>, limits: Limits, run_prelude: bool) -> Result<Self, Error> {
         let mut script = Self { vm, worlds: 1, budget_ms: 0, load_budget_ms: 0, #[cfg(feature = "baseline-jit")] execution_ns: 0 };
-        // The prelude is ours: no time budget, which a slow machine could exceed.
-        #[cfg(feature = "baseline-jit")]
-        script.set_jit_enabled(false);
-        script.eval(prelude(), "prelude.js")?;
-        #[cfg(feature = "baseline-jit")]
-        script.set_jit_enabled(true);
+        if run_prelude {
+            // The prelude is ours: no time budget, which a slow machine could exceed.
+            #[cfg(feature = "baseline-jit")]
+            script.set_jit_enabled(false);
+            script.eval(prelude(), "prelude.js")?;
+            #[cfg(feature = "baseline-jit")]
+            script.set_jit_enabled(true);
+        }
         script.budget_ms = limits.budget_ms as i32;
         script.load_budget_ms = limits.load_budget_ms as i32;
         Ok(script)
     }
 
     /// Loads `wasm` (a quickjs.wasm build) on the wasmi interpreter.
-
     pub fn with_engine(wasm: &[u8], page: P, limits: Limits) -> Result<Self, Error> {
+        Self::with_engine_mode(wasm, page, limits, true)
+    }
+
+    fn with_engine_mode(wasm: &[u8], page: P, limits: Limits, run_prelude: bool) -> Result<Self, Error> {
         let e = |m: &str| Error::Engine(String::from(m));
         let mut config = Config::default();
         // Translate each function when it first runs: a page uses a small part of the engine.
@@ -516,7 +535,7 @@ impl<P: Page + 'static> Script<P> {
             store, memory,
         };
         if start.call(&mut w.store, limits.heap_bytes as i32).map_err(|x| Error::Engine(format!("{x}")))? != 0 { return Err(e("init")); }
-        Self::start(Vm::Wasmi(w), limits)
+        Self::start(Vm::Wasmi(w), limits, run_prelude)
     }
 
     pub fn page(&self) -> &P { self.vm.page() }
