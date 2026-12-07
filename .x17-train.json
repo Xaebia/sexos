@@ -1,39 +1,20 @@
 {
- "version": 386,
- "base": "test/x17-384",
- "base_sha": "5555793f8d21a4ac91bdcc88fe70c3fc5f27e4c9",
- "cutoff": "2026-12-07T08:13Z",
- "branch": "test/x17-386",
+ "train": "test/x17-387",
+ "base": "x17-proven (6e5ba2624c)",
  "series": [
   {
-   "name": "pr-1270",
-   "pr": 1270,
+   "name": "pr-1289",
+   "pr": 1289,
+   "head": "32664b3040",
    "result": "in",
-   "check": "scripts/x17/checks/pr-1270.toml"
+   "check": "scripts/x17/checks/pr-1289.toml"
   },
   {
-   "name": "pr-1273",
-   "pr": 1273,
+   "name": "pr-1291",
+   "pr": 1291,
+   "head": "55cdb36bcb",
    "result": "in",
-   "check": "scripts/x17/checks/pr-1273.toml"
-  },
-  {
-   "name": "pr-1274",
-   "pr": 1274,
-   "result": "in",
-   "check": "scripts/x17/checks/pr-1274.toml"
-  },
-  {
-   "name": "pr-1275",
-   "pr": 1275,
-   "result": "in",
-   "check": "scripts/x17/checks/pr-1275.toml"
-  },
-  {
-   "name": "pr-1277",
-   "pr": 1277,
-   "result": "in",
-   "check": "scripts/x17/checks/pr-1277.toml"
+   "check": "scripts/x17/checks/pr-1291.toml"
   }
  ]
 }
