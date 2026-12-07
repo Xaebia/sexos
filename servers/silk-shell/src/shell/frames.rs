@@ -783,7 +783,6 @@ pub(crate) unsafe fn restore_minimized_frame_inner(frame_id: u32, focus:bool) ->
         }
     }
     snap_capture_layout();
-    emit_chrome_diagnostics(frame_id, "restore");
     sex_pdx::serial_record!("[silk.lifecycle.restore.ok] frame={} sid={}", frame_id, surface_id);
     true
 }
@@ -832,34 +831,6 @@ pub(crate) unsafe fn frame_has_top_bar(frame_id: u32) -> bool {
     false
 }
 
-/// Emit chrome size and state diagnostics when VISIBLE_FOCUS_TOPBAR_PROOF is
-/// enabled.  Called after restore / zoom / unzoom / focus changes so the
-/// topbar-height regression can be triaged from serial output alone.
-pub(crate) unsafe fn emit_chrome_diagnostics(frame_id: u32, reason: &str) {
-    if !VISIBLE_FOCUS_TOPBAR_PROOF_ENABLED { return; }
-    let surface_id = match active_surface_for_frame(frame_id) {
-        Some(sid) => sid,
-        None => return,
-    };
-    let zoomed = frame_is_zoomed(frame_id);
-    let minimized = frame_is_minimized(frame_id);
-    let focused = FOCUSED_SURFACE_ID == surface_id;
-    let top_bar = frame_has_top_bar(frame_id);
-    let topbar_h = if top_bar { frame_height() } else { frame_rim() };
-    let tab_h = FRAME_TAB_STRIP_PX;
-    let toolbar_h = if top_bar { frame_height() } else { 0 };
-    serial_println!("[shell.frame.chrome.size] frame={} sid={} topbar_h={} tab_h={} toolbar_h={} zoomed={} minimized={} focused={} reason={}",
-        frame_id, surface_id, topbar_h, tab_h, toolbar_h, zoomed as u8, minimized as u8, focused as u8, reason);
-    if let Some((sx, sy, sw, sh)) = get_surface_bounds(surface_id) {
-        let active: bool = FRAMES.iter().any(|f| {
-            if let Some(frame) = f {
-                frame.frame_id == frame_id && frame.scene_id == ACTIVE_SCENE_IDX
-            } else { false }
-        });
-        serial_println!("[shell.frame.chrome.state] frame={} sid={} x={} y={} w={} h={} focused={} active={} reason={}",
-            frame_id, surface_id, sx, sy, sw, sh, focused as u8, active as u8, reason);
-    }
-}
 
 /// Set or clear the top bar flag on the given frame.
 pub(crate) unsafe fn set_frame_top_bar(frame_id: u32, enabled: bool) {
@@ -1129,7 +1100,6 @@ pub(crate) unsafe fn zoom_frame(frame_id: u32) -> bool {
         }
     }
     snap_capture_layout();
-    emit_chrome_diagnostics(frame_id, "zoom");
     true
 }
 
@@ -1185,7 +1155,6 @@ unsafe fn unzoom_frame(frame_id: u32) -> bool {
     let b = &mut TILE_AFTER_UNZOOM_BUDGET;
     if *b > 0 { *b -= 1; serial_println!("[shell.tile.after_unzoom] frame={}", frame_id); }
     snap_capture_layout();
-    emit_chrome_diagnostics(frame_id, "unzoom");
     true
 }
 

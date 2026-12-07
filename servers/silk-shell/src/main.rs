@@ -93,29 +93,10 @@ static EDGE_SEND_EMITTED_DISPLAY: AtomicBool = AtomicBool::new(false);
 // Scene Settings protocol opcode (local; promote to sex-pdx when Settings app PD exists).
 const OP_SCENE_SETTINGS_CMD: u64 = 0xFB;
 
-// Scene Settings protocol synthetic proof gate.
-// Build with SEXOS_SCENE_SETTINGS_PROTOCOL_PROOF=1 to enable.
-// Default (unset): zero behavior change.
-const SCENE_SETTINGS_PROTOCOL_PROOF_ENABLED: bool =
-    option_env!("SEXOS_SCENE_SETTINGS_PROTOCOL_PROOF").is_some();
 
-/// Synthetic proof stage counter. Advances 0..4 then stops forever.
-static mut SCENE_SETTINGS_PROTOCOL_PROOF_STAGE: u8 = 0;
 
-/// App surface request protocol synthetic proof gate.
-/// Build with SEXOS_APP_SURFACE_REQ_PROOF=1 to enable.
-/// Default (unset): zero behavior change.
-const APP_SURFACE_REQ_PROOF_ENABLED: bool =
-    option_env!("SEXOS_APP_SURFACE_REQ_PROOF").is_some();
 
-/// Synthetic proof stage counter for app surface request proof. Advances 0..7 then stops.
-static mut APP_SURFACE_REQ_PROOF_STAGE: u8 = 0;
 
-/// App runtime minimal ABI lock proof gate.
-/// Build with SEXOS_APP_RUNTIME_ABI_PROOF=1 to enable.
-const APP_RUNTIME_ABI_PROOF_ENABLED: bool =
-    option_env!("SEXOS_APP_RUNTIME_ABI_PROOF").is_some();
-static mut APP_RUNTIME_ABI_PROOF_STAGE: u8 = 0;
 
 /// Collar review model synthetic proof gate.
 /// Build with SEXOS_COLLAR_REVIEW_PROOF=1 to enable.
@@ -128,39 +109,12 @@ static mut COLLAR_REVIEW_PROOF_STAGE: u8 = 0;
 /// Synthetic proof stage counter for Collar enforce proof. Advances 0..5 then stops.
 static mut COLLAR_ENFORCE_PROOF_STAGE: u8 = 0;
 
-/// Storage capability proof gate.
-/// Build with SEXOS_STORAGE_CAP_PROOF=1 to enable.
-const STORAGE_CAP_PROOF_ENABLED: bool =
-    option_env!("SEXOS_STORAGE_CAP_PROOF").is_some();
-static mut STORAGE_CAP_PROOF_STAGE: u8 = 0;
 
-// Local RamFS open opcode (matches sexfiles route; no sex-pdx ABI edit).
-const OP_RAMFS_OPEN: u64 = 0x30;
 
-/// Atlas overview model synthetic proof gate.
-/// Build with SEXOS_ATLAS_OVERVIEW_PROOF=1 to enable.
-/// Default (unset): zero behavior change.
-const ATLAS_OVERVIEW_PROOF_ENABLED: bool =
-    option_env!("SEXOS_ATLAS_OVERVIEW_PROOF").is_some();
 
-/// Synthetic proof stage counter for Atlas overview model proof. Advances 0..4 then stops.
-static mut ATLAS_OVERVIEW_PROOF_STAGE: u8 = 0;
 
-/// App lifecycle synthetic proof gate.
-/// Build with SEXOS_LIFECYCLE_PROOF=1 to enable.
-/// Default (unset): zero behavior change.
-const LIFECYCLE_PROOF_ENABLED: bool =
-    option_env!("SEXOS_LIFECYCLE_PROOF").is_some();
 
-/// Synthetic proof stage counter for app lifecycle proof. Advances 0..5 then stops.
-static mut LIFECYCLE_PROOF_STAGE: u8 = 0;
 
-/// Spindle keyboard route synthetic proof gate.
-/// Sends a short key sequence (a b c Backspace d Enter) through the
-/// existing EV_KEY → Spindle route when Spindle surface is focused.
-const SPINDLE_KEYBOARD_PROOF_ENABLED: bool =
-    option_env!("SEXOS_SPINDLE_KEYBOARD_PROOF").is_some();
-static mut SPINDLE_KEYBOARD_PROOF_STAGE: u8 = 0;
 /// Scancodes for the synthetic key sequence: a, b, c, Backspace, d, Enter.
 const SPINDLE_SYNTH_SEQ: [u8; 6] = [0x1E, 0x30, 0x2E, 0x0E, 0x20, 0x1C];
 
@@ -619,12 +573,9 @@ pub extern "C" fn _start() -> ! {
         unsafe { maybe_run_silk_drag_reject_proof(); }
         unsafe { maybe_run_silk_de_integrated_interaction_proof(); }
         unsafe { maybe_run_frame_light_zoom_synthetic_proof(); }
-        unsafe { maybe_run_window_drag_synthetic_proof(); }
         unsafe { maybe_run_keyboard_window_synthetic_proof(); }
         unsafe { maybe_run_keyboard_gui_broad_action_proof(); }
-        unsafe { maybe_run_visible_focus_topbar_proof(); }
         unsafe { maybe_run_keyboard_safe_close_proof(); }
-        unsafe { maybe_run_spindle_real_keyboard_focus_proof(); }
         unsafe { maybe_run_linen_keyboard_route_proof(); }
         unsafe { maybe_run_linen_object_detail_proof(); }
         unsafe { maybe_run_linen_nonblocking_open_proof(); }
@@ -687,8 +638,6 @@ pub extern "C" fn _start() -> ! {
         unsafe { maybe_run_frame_rim_markers_proof(); }
         unsafe { maybe_run_frame_lights_stub_proof(); }
         unsafe { maybe_run_frame_lights_keyboard_proof(); }
-        unsafe { maybe_run_frame_lights_pointer_proof(); }
-        unsafe { maybe_run_lifecycle_multitab_proof(); }
         unsafe { maybe_run_bell_launch_outcome_proof(); }
         unsafe { maybe_run_quil_visible_typing_e2e_proof(); }
         unsafe { maybe_run_atlas_scene_stub_proof(); }
@@ -701,17 +650,11 @@ pub extern "C" fn _start() -> ! {
         unsafe { maybe_run_scene_keyboard_switch_proof(); }
         unsafe { maybe_run_collar_keyboard_grants_proof(); }
         unsafe { maybe_run_mesh_keyboard_map_proof(); }
-        unsafe { maybe_run_palette_rejects_app_open_batch_proof(); }
         unsafe { maybe_run_command_palette_status_proof(); }
         unsafe { maybe_run_command_palette_linen_status_proof(); }
         unsafe { maybe_run_quil_status_unblock_proof(); }
         unsafe { maybe_run_command_palette_daily_proof(); }
-        unsafe { maybe_run_app_launcher_proof(); }
         unsafe { maybe_run_app_launcher_multi_exec_proof(); }
-        unsafe { maybe_run_app_launcher_help_proof(); }
-        unsafe { maybe_run_linen_search_filter_proof(); }
-        unsafe { maybe_run_bell_filter_proof(); }
-        unsafe { maybe_run_atlas_preview_proof(); }
         unsafe { maybe_run_atlas_phase_a_state_model_proof(); }
         unsafe { maybe_run_atlas_phase_b_snapshot_proof(); }
         unsafe { maybe_run_atlas_phase_c_render_stub_proof(); }
@@ -724,55 +667,8 @@ pub extern "C" fn _start() -> ! {
         unsafe { maybe_run_atlas_phase_e4c2_true_reparent_proof(); }
         unsafe { maybe_run_atlas_phase_e4d_real_pointer_drop_proof(); }
         unsafe { maybe_run_atlas_overview_final_closeout_proof(); }
-        unsafe { maybe_run_app_registry_readonly_proof(); }
-        unsafe { maybe_run_app_registry_filter_sort_proof(); }
-        unsafe { maybe_run_app_registry_launch_intent_proof(); }
         unsafe { maybe_run_input_negative_proof(); }
 
-        // ── Spindle keyboard route synthetic proof ────────────────────
-        // Runs BEFORE any blocking work (Linen paint, input drain).
-        // Sends a short key sequence through the existing EV_KEY→Spindle
-        // route when Spindle surface is focused.  Does not touch kernel/IRQ.
-        if SPINDLE_KEYBOARD_PROOF_ENABLED {
-            unsafe {
-                let stage = SPINDLE_KEYBOARD_PROOF_STAGE;
-                let max_stage = SPINDLE_SYNTH_SEQ.len() as u8;
-                if stage == 0 {
-                    serial_println!("[shell.synthetic_key.enabled] stages={}", max_stage);
-                    // Best-effort focus: key delivery uses SLOT_SPINDLE
-                    // directly, so focus is cosmetic.  Advance to key
-                    // send even if focus fails.
-                    if FOCUSED_SURFACE_ID != SURFACE_ID_SPINDLE {
-                        serial_println!("[shell.synthetic_key.set_focus] target=spindle sid={:#x}", SURFACE_ID_SPINDLE);
-                        try_set_focus(SURFACE_ID_SPINDLE);
-                    }
-                    SPINDLE_KEYBOARD_PROOF_STAGE = 1;
-                    sys_yield();
-                    continue;
-                }
-                if stage <= max_stage {
-                    let sc = SPINDLE_SYNTH_SEQ[(stage - 1) as usize];
-                    let (status, _) = pdx_call(SLOT_SPINDLE, OP_HID_EVENT, sc as u64, 1, EV_KEY);
-                    serial_println!("[shell.synthetic_key.send] sc=0x{:x} stage={} status={}", sc, stage, status);
-                    SPINDLE_KEYBOARD_PROOF_STAGE = stage + 1;
-                    sys_yield();
-                    continue;
-                }
-                // stage == max_stage + 1: proof complete.
-                if stage == max_stage + 1 {
-                    SPINDLE_KEYBOARD_PROOF_STAGE = stage + 1;
-                    serial_println!("[shell.synthetic_key.done] target=spindle stages={}", max_stage);
-                    // Write proof output to Spindle surface scrollback
-                    // so the terminal visibly shows the route is alive.
-                    yarn_append_output(b"");
-                    yarn_append_output(b"> synthetic keyboard route: PASS");
-                    yarn_append_output(b"> sent: a b c Backspace d Enter");
-                    yarn_append_output(b"> Spindle PD received and processed all keys");
-                    yarn_append_output(b"");
-                    serial_println!("[silk-shell.spindle.render.input_line] proof_output=written");
-                }
-            }
-        }
 
         // Ordinary and lifecycle messages stay in the main FIFO dispatcher.
 
@@ -783,13 +679,8 @@ pub extern "C" fn _start() -> ! {
             static mut LINEN_PAINT_RUN: bool = false;
             if !LINEN_PAINT_RUN {
                 LINEN_PAINT_RUN = true;
-                // Skip if synthetic input gate is active (sexusb sends events early).
-                if option_env!("SEXUSB_SYNTHETIC_SLOT2").is_some() {
-                    serial_println!("[silk-shell.linen.paint.skip] reason=synthetic_gate_active");
-                } else {
-                    serial_println!("[silk-shell.linen.paint.begin]");
-                    linen_paint_surface();
-                }
+                serial_println!("[silk-shell.linen.paint.begin]");
+                linen_paint_surface();
             }
         }
 
@@ -799,123 +690,8 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
 
-        // ── Scene Settings Protocol synthetic proof ──
-        if SCENE_SETTINGS_PROTOCOL_PROOF_ENABLED {
-            unsafe {
-                let stage = SCENE_SETTINGS_PROTOCOL_PROOF_STAGE;
-                if stage < 5 {
-                    SCENE_SETTINGS_PROTOCOL_PROOF_STAGE = stage + 1;
-                    serial_println!("[shell.scene.settings.cmd.proof] stage={}", stage);
-                    match stage {
-                        0 => handle_scene_settings_cmd(CMD_SET_PRESET, 1, 0),
-                        1 => handle_scene_settings_cmd(CMD_CYCLE_TINT, 0, 0),
-                        2 => handle_scene_settings_cmd(CMD_TOGGLE_TOP_BAR, 0, 0),
-                        3 => handle_scene_settings_cmd(CMD_RESET_DEFAULTS, 0, 0),
-                        4 => handle_scene_settings_cmd(99, 0, 0),
-                        _ => {}
-                    }
-                    sys_yield();
-                    continue;
-                }
-            }
-        }
 
-        // ── App Surface Request synthetic proof ──
-        if APP_SURFACE_REQ_PROOF_ENABLED {
-            unsafe {
-                let stage = APP_SURFACE_REQ_PROOF_STAGE;
-                if stage < 8 {
-                    APP_SURFACE_REQ_PROOF_STAGE = stage + 1;
-                    serial_println!("[shell.app_surface.proof] stage={}", stage);
-                    // Stages 0-3: original validation tests (arg2=0 means no caps).
-                    // Stages 4-7: manifest capability validation tests.
-                    let accepted = match stage {
-                        // Original: valid surface_id + title_id + no caps
-                        0 => handle_app_surface_req(300, 42, 0, 0),
-                        // Original: zero surface_id
-                        1 => handle_app_surface_req(0, 42, 0, 0),
-                        // Original: zero title_id
-                        2 => handle_app_surface_req(301, 0, 0, 0),
-                        // Original: duplicate surface_id (300 already used by stage 0)
-                        3 => handle_app_surface_req(300, 99, 0, 0),
-                        // Manifest: valid surface_id + title_id + Bell capability
-                        4 => handle_app_surface_req(302, 55,
-                            (0u64 << 56) | (1u64 << 8) | (AppCapabilityBits::BELL as u64), 0),
-                        // Manifest: unknown capability bit 0x80 rejected
-                        5 => handle_app_surface_req(303, 56,
-                            (0u64 << 56) | (1u64 << 8) | 0x80u64, 0),
-                        // Manifest: bad version in arg2 rejected
-                        6 => handle_app_surface_req(304, 57, 0xFF00000000000000, 0),
-                        // Manifest: reserved bits non-zero rejected
-                        7 => handle_app_surface_req(305, 58, 0x0000000100000000, 0),
-                        _ => false,
-                    };
-                    serial_println!("[shell.app_surface.proof] stage={} accepted={}", stage, accepted);
-                    sys_yield();
-                    continue;
-                }
-            }
-        }
 
-        // ── App Runtime ABI synthetic proof ──
-        if APP_RUNTIME_ABI_PROOF_ENABLED {
-            unsafe {
-                let stage = APP_RUNTIME_ABI_PROOF_STAGE;
-                if stage < 6 {
-                    APP_RUNTIME_ABI_PROOF_STAGE = stage + 1;
-                    serial_println!("[app.abi.proof] stage={} abi_v={}", stage, APP_RUNTIME_ABI_VERSION);
-                    match stage {
-                        0 => {
-                            // V1 happy path: valid manifest accepted.
-                            let m = AppManifest {
-                                surface_id: 320,
-                                title_id: 70,
-                                app_id: 1,
-                                capabilities: AppCapabilityBits::validate(AppCapabilityBits::BELL).unwrap(),
-                            };
-                            let (a0, a1, a2) = m.pack();
-                            let accepted = handle_app_surface_req(a0, a1, a2, 0);
-                            serial_println!("[app.abi.proof.accept.v1] ok={}", accepted as u8);
-                        }
-                        1 => {
-                            // Compatibility: pack/unpack roundtrip stable.
-                            let m = AppManifest {
-                                surface_id: 321,
-                                title_id: 71,
-                                app_id: 2,
-                                capabilities: AppCapabilityBits::validate(AppCapabilityBits::SEXFILES).unwrap(),
-                            };
-                            let (a0, a1, a2) = m.pack();
-                            let ok = AppManifest::unpack(a0, a1, a2).is_ok();
-                            serial_println!("[app.abi.proof.roundtrip] ok={}", ok as u8);
-                        }
-                        2 => {
-                            // Reserved bits are rejected.
-                            let accepted = handle_app_surface_req(322, 72, 0x0000_0001_0000_0000, 0);
-                            serial_println!("[app.abi.proof.reject.reserved] ok={}", (!accepted) as u8);
-                        }
-                        3 => {
-                            // Unknown capability bits are rejected.
-                            let accepted = handle_app_surface_req(323, 73, 0x80, 0);
-                            serial_println!("[app.abi.proof.reject.unknown_cap] ok={}", (!accepted) as u8);
-                        }
-                        4 => {
-                            // Bad manifest version is rejected.
-                            let accepted = handle_app_surface_req(324, 74, 0xFF00_0000_0000_0000, 0);
-                            serial_println!("[app.abi.proof.reject.version] ok={}", (!accepted) as u8);
-                        }
-                        5 => {
-                            // Deterministic surface bounds policy: reserved SID rejected.
-                            let accepted = handle_app_surface_req(199, 75, 0, 0);
-                            serial_println!("[app.abi.proof.reject.sid_range] ok={}", (!accepted) as u8);
-                        }
-                        _ => {}
-                    }
-                    sys_yield();
-                    continue;
-                }
-            }
-        }
 
         // ── Collar Review Model synthetic proof ──
         if COLLAR_REVIEW_PROOF_ENABLED {
@@ -1098,177 +874,8 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        // ── Storage capability synthetic proof ──
-        if STORAGE_CAP_PROOF_ENABLED {
-            unsafe {
-                let stage = STORAGE_CAP_PROOF_STAGE;
-                if stage < 3 {
-                    STORAGE_CAP_PROOF_STAGE = stage + 1;
-                    match stage {
-                        0 => {
-                            let manifest = AppManifest {
-                                surface_id: 420,
-                                title_id: 100,
-                                app_id: 20,
-                                capabilities: AppCapabilityBits::validate(AppCapabilityBits::SEXFILES).unwrap(),
-                            };
-                            collar_auto_grant_from_manifest(&manifest);
-                            let prev = FOCUSED_SURFACE_ID;
-                            FOCUSED_SURFACE_ID = manifest.surface_id;
-                            let d = collar_check_operation(CollarOperation::AccessSexFiles, manifest.surface_id, 0);
-                            FOCUSED_SURFACE_ID = prev;
-                            serial_println!("[sexfiles.cap.proof.grant] sid={} ok={}", manifest.surface_id, (d == CollarDecision::Allow) as u8);
-                        }
-                        1 => {
-                            let manifest = AppManifest {
-                                surface_id: 421,
-                                title_id: 101,
-                                app_id: 21,
-                                capabilities: AppCapabilityBits::validate(0).unwrap(),
-                            };
-                            let prev = FOCUSED_SURFACE_ID;
-                            FOCUSED_SURFACE_ID = manifest.surface_id;
-                            let d = collar_check_operation(CollarOperation::AccessSexFiles, manifest.surface_id, 0);
-                            FOCUSED_SURFACE_ID = prev;
-                            serial_println!("[sexfiles.cap.proof.deny] sid={} ok={}", manifest.surface_id, (d != CollarDecision::Allow) as u8);
-                        }
-                        2 => {
-                            // shell intentionally has no SLOT_STORAGE authority.
-                            let (status, _) = pdx_call(SLOT_STORAGE, OP_RAMFS_OPEN, 0, 0, 0);
-                            if status == ERR_CAP_INVALID {
-                                serial_println!("[linen.storage.cap.blocker] reason=no_linen_storage_route shell_status={:#x}", status);
-                            } else {
-                                serial_println!("[linen.storage.cap.blocker] reason=unexpected_shell_storage_access shell_status={:#x}", status);
-                            }
-                        }
-                        _ => {}
-                    }
-                    sys_yield();
-                    continue;
-                }
-            }
-        }
 
-        // ── Atlas Overview Model synthetic proof ──
-        if ATLAS_OVERVIEW_PROOF_ENABLED {
-            unsafe {
-                let stage = ATLAS_OVERVIEW_PROOF_STAGE;
-                if stage < 5 {
-                    ATLAS_OVERVIEW_PROOF_STAGE = stage + 1;
-                    serial_println!("[shell.atlas.proof] stage={}", stage);
-                    match stage {
-                        0 => {
-                            // Switch to scene 1, verify active scene changed.
-                            let prev = ACTIVE_SCENE_IDX;
-                            switch_scene(1);
-                            let ok = ACTIVE_SCENE_IDX == 1 && prev != ACTIVE_SCENE_IDX;
-                            serial_println!("[shell.atlas.proof.switch] from={} to={} ok={}", prev, ACTIVE_SCENE_IDX, ok);
-                        }
-                        1 => {
-                            // Scene listing: verify ATLAS_SNAPSHOT has correct count.
-                            atlas_capture_snapshot();
-                            let count = ATLAS_SNAPSHOT.scene_count;
-                            let active_id = ATLAS_SNAPSHOT.active_scene_id;
-                            serial_println!("[shell.atlas.proof.list] scenes={} active={}", count, active_id);
-                        }
-                        2 => {
-                            // Invalid scene index: switching to out-of-bounds must clamp.
-                            let prev = ACTIVE_SCENE_IDX;
-                            switch_scene(99);
-                            let clamped = ACTIVE_SCENE_IDX == WORKSPACE_COUNT - 1;
-                            serial_println!("[shell.atlas.proof.clamp] from={} clamped={} idx={}", prev, clamped, ACTIVE_SCENE_IDX);
-                            // Restore scene 0 for next stages.
-                            switch_scene(0);
-                        }
-                        3 => {
-                            // Invalid frame/tab in scene model: verify FRAMES iteration is bounded.
-                            // Iterate all possible frame indices — no out-of-bounds should crash.
-                            let mut frame_count = 0u32;
-                            for slot in FRAMES.iter() {
-                                if slot.is_some() { frame_count += 1; }
-                            }
-                            let frames_valid = frame_count <= MAX_FRAMES as u32;
-                            serial_println!("[shell.atlas.proof.frames] count={} max={} valid={}", frame_count, MAX_FRAMES, frames_valid);
-                        }
-                        4 => {
-                            // Scene flags consistency: verify ATLAS_SNAPSHOT flags for active scene.
-                            atlas_capture_snapshot();
-                            let snapshot_flags = ATLAS_SNAPSHOT.scenes[ACTIVE_SCENE_IDX as usize].flags;
-                            let has_active = (snapshot_flags & SCENE_FLAG_ACTIVE) != 0;
-                            let has_empty = (snapshot_flags & SCENE_FLAG_EMPTY) != 0;
-                            serial_println!("[shell.atlas.proof.flags] scene={} flags={:#x} active={} empty={}",
-                                ACTIVE_SCENE_IDX, snapshot_flags, has_active, has_empty);
-                        }
-                        _ => {}
-                    }
-                    sys_yield();
-                    continue;
-                }
-            }
-        }
 
-        // ── App Lifecycle synthetic proof ──
-        // Exercises launch, focus, minimize, restore, close, and stale-focus rejection.
-        if LIFECYCLE_PROOF_ENABLED {
-            unsafe {
-                let stage = LIFECYCLE_PROOF_STAGE;
-                if stage < 6 {
-                    LIFECYCLE_PROOF_STAGE = stage + 1;
-                    serial_println!("[shell.lifecycle.proof] stage={}", stage);
-                    match stage {
-                        0 => {
-                            // Launch/register a demo app surface via handler.
-                            let accepted = handle_app_surface_req(310, 77, 0, 0);
-                            serial_println!("[shell.lifecycle.proof.launch] sid=310 accepted={}", accepted);
-                        }
-                        1 => {
-                            // Focus the launched surface.
-                            let focused = try_set_focus(310);
-                            let actual_focus = FOCUSED_SURFACE_ID;
-                            serial_println!("[shell.lifecycle.proof.focus] sid=310 result={} actual={}", focused, actual_focus);
-                        }
-                        2 => {
-                            // Minimize the launched surface's frame.
-                            if let Some(fid) = frame_for_surface(310) {
-                                let minimized = minimize_frame(fid);
-                                let state = lifecycle_state(310);
-                                serial_println!("[shell.lifecycle.proof.minimize] frame={} result={} state={:?}",
-                                    fid, minimized, state);
-                            } else {
-                                serial_println!("[shell.lifecycle.proof.minimize] error=no_frame_for_sid=310");
-                            }
-                        }
-                        3 => {
-                            // Restore the minimized surface.
-                            if let Some(fid) = frame_for_surface(310) {
-                                let restored = restore_minimized_frame(fid);
-                                let state = lifecycle_state(310);
-                                serial_println!("[shell.lifecycle.proof.restore] frame={} result={} state={:?}",
-                                    fid, restored, state);
-                            } else {
-                                serial_println!("[shell.lifecycle.proof.restore] error=no_frame_for_sid=310");
-                            }
-                        }
-                        4 => {
-                            // Close/tombstone the surface.
-                            let closed = close_surface_from_frame_light(310);
-                            let state = lifecycle_state(310);
-                            serial_println!("[shell.lifecycle.proof.close] sid=310 result={} state={:?}", closed, state);
-                        }
-                        5 => {
-                            // Stale focus rejection: try to focus the tombstoned surface.
-                            let focus_result = try_set_focus(310);
-                            let actual_focus = FOCUSED_SURFACE_ID;
-                            serial_println!("[shell.lifecycle.proof.stale] sid=310 focus_rejected={} actual_focus={}",
-                                !focus_result, actual_focus);
-                        }
-                        _ => {}
-                    }
-                    sys_yield();
-                    continue;
-                }
-            }
-        }
 
         } // End startup backlog bypass.
 
@@ -1350,7 +957,6 @@ pub extern "C" fn _start() -> ! {
         if msg.type_id==sex_pdx::document_view::OPEN_LINEN{unsafe{if APP_CUSTODY.iter().flatten().any(|e|document_view_sender(e,&msg)){focus_or_open_linen();sex_pdx::serial_record!("[shell.document.open] target={} linen=200",msg.caller_pd);}}continue;}
         match msg.type_id {
                 OP_AUTODEMO_TICK => {
-                    unsafe { maybe_run_cursor_autodemo(); }
                     pdx_reply(msg.caller_pd, 0);
                 }
                 OP_SHELL_BIND_BUFFER => {

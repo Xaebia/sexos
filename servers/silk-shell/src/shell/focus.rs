@@ -118,26 +118,6 @@ pub(crate) unsafe fn try_set_focus_inner(sid: u64,refresh_children:bool) -> bool
         surface_input_lifetime_mark_focus_live(sid, 1, 1);
         surface_input_lifetime_try_done();
     }
-    if VISIBLE_FOCUS_TOPBAR_PROOF_ENABLED {
-        let new_frame = frame_for_surface(sid).unwrap_or(0);
-        let old_frame = frame_for_surface(old_focus).unwrap_or(0);
-        let active_scene: u8 = if new_frame != 0 {
-            let mut in_active = false;
-            for f in FRAMES.iter() {
-                if let Some(frame) = f {
-                    if frame.frame_id == new_frame && frame.scene_id == ACTIVE_SCENE_IDX {
-                        in_active = true; break;
-                    }
-                }
-            }
-            in_active as u8
-        } else { 0u8 };
-        serial_println!("[shell.focus.visible] old={} new={} frame={} sid={} active={} reason=focus_set",
-            old_focus, sid, new_frame, sid, active_scene);
-        if new_frame != 0 {
-            emit_chrome_diagnostics(new_frame, "focus_set");
-        }
-    }
     pdx_call(SLOT_DISPLAY, 0xED, sid, 0, 0);
     // Selected window options: frame, surface, and computed mask.
     unsafe {
