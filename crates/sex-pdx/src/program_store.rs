@@ -115,9 +115,7 @@ pub fn pack_name(name: &[u8]) -> Option<[u64; 2]> {
     Some([u64::from_le_bytes(bytes[..8].try_into().ok()?), u64::from_le_bytes(bytes[8..].try_into().ok()?)])
 }
 pub fn fnv(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in bytes { hash = (hash ^ *byte as u64).wrapping_mul(0x100000001b3); }
-    hash
+    crate::fnv::fnv1a64(bytes)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry { pub lba: u64, pub len: u32, pub hash: u64 }

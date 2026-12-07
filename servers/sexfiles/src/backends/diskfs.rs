@@ -487,14 +487,7 @@ impl DiskFs {
 
     pub fn proof_manifest_name_hash(name: &[u8]) -> u64 {
         // FNV-1a 64-bit, deterministic and bounded.
-        let mut hash = 0xcbf29ce484222325u64;
-        let mut i = 0usize;
-        while i < name.len() {
-            hash ^= name[i] as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-            i += 1;
-        }
-        hash
+        sex_pdx::fnv::fnv1a64(name)
     }
 
     pub fn proof_manifest_build_single_entry_sector() -> [u8; 512] {

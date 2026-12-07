@@ -79,7 +79,7 @@ impl Error {
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))
+    sex_pdx::fnv::fnv1a64(bytes)
 }
 
 struct W(Vec<u8>);

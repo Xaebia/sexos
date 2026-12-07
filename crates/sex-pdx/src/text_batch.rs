@@ -102,9 +102,7 @@ impl Request {
     }
 }
 pub fn hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325, |h, &v| {
-        (h ^ v as u64).wrapping_mul(0x100000001b3)
-    })
+    crate::fnv::fnv1a64(bytes)
 }
 
 /// Integrity binding for an optional Select transaction. This is a corruption

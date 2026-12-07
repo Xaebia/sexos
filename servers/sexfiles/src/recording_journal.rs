@@ -84,13 +84,11 @@ impl Journal {
     }
     fn hash(generation: u64, body: [u64; BODY_WORDS]) -> u64 {
         // Corruption check only; private KEEP bytes confer no identity/authority.
-        let mut hash = 0xcbf29ce484222325u64;
+        let mut hasher = sex_pdx::fnv::Fnv1a64::new();
         for word in [generation, VERSION].into_iter().chain(body) {
-            for byte in word.to_le_bytes() {
-                hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
-            }
+            hasher.update(&word.to_le_bytes());
         }
-        hash
+        hasher.finish()
     }
     fn record(&self, slot: usize) -> Result<Option<Record>, Error> {
         let at = slot * SLOT_WORDS;

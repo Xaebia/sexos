@@ -18,7 +18,7 @@ pub fn decode_reply(value:u64,seq:u32)->Option<Result<u32,u32>>{
 }
 pub fn io(handle:u32,offset:usize,len:usize)->u64{handle as u64|((offset as u64)<<32)|((len as u64)<<48)}
 pub fn split_io(arg:u64)->(u32,usize,usize){(arg as u32,((arg>>32)&0xFFFF)as usize,(arg>>48)as usize)}
-pub fn hash(bytes:&[u8])->u64{let mut h=0xcbf29ce484222325u64;for &b in bytes{h=(h^b as u64).wrapping_mul(0x100000001b3);}h}
+pub fn hash(bytes:&[u8])->u64{crate::fnv::fnv1a64(bytes)}
 pub fn seal(buf:&mut[u8],owner:u32,count:usize,total:usize)->bool{
  if total<HEADER||total>MAX||buf.len()<total||count>128{return false}
  buf[..4].copy_from_slice(b"SHI1");buf[4..8].copy_from_slice(&owner.to_le_bytes());

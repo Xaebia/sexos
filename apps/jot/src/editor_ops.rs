@@ -385,12 +385,7 @@ pub enum RecoveryError {
 
 /// Standard 64-bit FNV-1a hash.
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+    sex_pdx::fnv::fnv1a64(bytes)
 }
 
 /// Encode a [`RecoveryDraft`] into a self-describing, checksummed binary frame.

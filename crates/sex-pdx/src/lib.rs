@@ -7,6 +7,7 @@
 #![no_std]
 
 pub mod mem;
+pub mod fnv;
 pub mod ipc_recv;
 pub mod sched;
 pub mod pagefault;

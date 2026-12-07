@@ -231,9 +231,7 @@ pub fn layout_plugin(args: &[u8]) -> Option<Result<(u8, &[u8]), &'static str>> {
 /// The key a plugin goes by: FNV-1a of its absolute path (or built-in name),
 /// never 0. One plugin run serves every workspace that names the same key.
 pub fn plugin_key(what: &[u8]) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    for &b in what { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
-    h.max(1)
+    crate::fnv::fnv1a64(what).max(1)
 }
 
 // ── Shell -> Spindle: the answer in pieces ──────────────────────────────────

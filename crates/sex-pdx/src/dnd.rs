@@ -121,4 +121,4 @@ impl Payload {
 }
 
 /// FNV-1a of the path, so Files gives only the path Shell carries.
-pub fn hash(bytes: &[u8]) -> u64 { bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) }
+pub fn hash(bytes: &[u8]) -> u64 { crate::fnv::fnv1a64(bytes) }
