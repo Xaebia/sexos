@@ -1199,26 +1199,38 @@ pub extern "C" fn _start() -> ! {
                             .as_ref()
                             .and_then(|a| a.last.profile.and_then(sex_laptop::awcc::kind));
                     }
+                    let pick_supported = |order: &[sex_laptop::awcc::Kind]| -> Option<sex_laptop::awcc::Kind> {
+                        if let Some(a) = awcc.as_ref() {
+                            order.iter().copied().find(|&k| a.supports_kind(k))
+                        } else {
+                            order.first().copied()
+                        }
+                    };
                     let target_kind = if gov_thermal_override {
-                        Some(sex_laptop::awcc::Kind::Cool)
+                        use sex_laptop::awcc::Kind::*;
+                        pick_supported(&[Cool, Quiet, LowPower])
                     } else if gov_low_battery {
-                        Some(sex_laptop::awcc::Kind::Quiet)
+                        use sex_laptop::awcc::Kind::*;
+                        pick_supported(&[Quiet, LowPower, Cool])
                     } else {
                         gov_saved_kind.take()
                     };
+                    let mut applied_ok = false;
                     if let Some(kind) = target_kind {
                         bounded(|| {
-                            if let Some(a) = awcc.as_mut() { a.set_kind(aml, kind); }
+                            if let Some(a) = awcc.as_mut() { applied_ok |= a.set_kind(aml, kind); }
                         });
                     }
                     serial_println!(
-                        "[sexacpi.governor] profile={:?} fan_duty={} temp_c={} bat={} override={} low_bat={}",
+                        "[sexacpi.governor] profile={:?} fan_duty={} temp_c={} bat={} override={} low_bat={} kind={} ok={}",
                         snap.active_profile,
                         snap.fan_duty_pct,
                         snap.temp_mc / power_governor::MC_PER_C,
                         snap.battery_percent.map_or(-1, |v| v as i32),
                         gov_thermal_override as u8,
-                        gov_low_battery as u8
+                        gov_low_battery as u8,
+                        target_kind.map_or("none", sex_laptop::awcc::kind_name),
+                        applied_ok as u8
                     );
                 }
             }
