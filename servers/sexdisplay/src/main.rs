@@ -7193,7 +7193,6 @@ pub extern "C" fn _start() -> ! {
             if desktop_widgets::has_periodic_refresh()
                 || (bar.civil_enabled && bar.civil_clock.state() == silkbar_model::civil_clock::State::Snapshot)
                 || (!bar.civil_enabled && !clock_from_silkbar)
-                || unsafe { (*core::ptr::addr_of!(AMD)).is_some() }
             {
                 want_wake(64);
             }
