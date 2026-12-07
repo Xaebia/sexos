@@ -52,13 +52,12 @@ fn new_engine(config:sex_pdx::network_config::Config,mac:[u8;6],seed:u64)->sex_n
         &mut *core::ptr::addr_of_mut!(DNS_RX_META),&mut *core::ptr::addr_of_mut!(DNS_RX),&mut *core::ptr::addr_of_mut!(DNS_TX_META),&mut *core::ptr::addr_of_mut!(DNS_TX))}.expect("FIXED_TRANSPORT_CONFIG")
 }
 fn network_owner(caller:u32)->Option<jobs::Identity>{
-    if restricted::denied(caller){return None;}
+    if caller==0||restricted::denied(caller){return None;}
     use sex_pdx::app_lifecycle as a;
-    for slot in a::SLOTS{
-        let Ok(c)=a::catalog(slot)else{continue;};
-        if c.target_pd==caller&&caller!=0&&c.task_id!=0&&a::info(slot)==Err(a::LIVE){
-            return Some(jobs::Identity{pd:caller,task:c.task_id});
-        }
+    let slot=sex_pdx::app_catalog::by_target(caller)?.lifecycle_slot;
+    let c=a::catalog(slot).ok()?;
+    if c.target_pd==caller&&c.task_id!=0&&a::info(slot)==Err(a::LIVE){
+        return Some(jobs::Identity{pd:caller,task:c.task_id});
     }
     None
 }
@@ -5398,11 +5397,11 @@ pub extern "C" fn _start() -> ! {
     let mut net_irq=irq_wait::NetIrq::default();
     let mut wifi_irq=irq_wait::NetIrq::default();
     let mut last_restriction_poll=0u64;
-    let mut last_turn_active=true;
+    let mut ipc_burst=0u32;
     let mut web=web::Service::new();let mut web_replies:[Option<(u32,u64)>;16]=[None;16];
     loop {
         let now=sex_pdx::get_ticks();
-        if last_turn_active||restriction.pending()||now.saturating_sub(last_restriction_poll)>=1000 {
+        if restriction.pending()||now.saturating_sub(last_restriction_poll)>=1000 {
             last_restriction_poll=now;
             restriction.poll(&mut restricted::Kernel,|effect|match effect {
                 sex_pdx::restricted_helper_provider::Effect::Scrub(subject)=>{
@@ -5535,7 +5534,7 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         }
-        let mut burst=0u32;let mut burst_full=false;let mut any_progressed=false;let mut wifi_active=false;
+        let mut burst=0u32;let mut burst_full=false;let mut wifi_active=false;
         loop {
             let mut progressed=false;
             if wifi_transport { if let (Some(w),Some(engine))=(wifi.as_mut(),transport.as_mut()) {
@@ -5553,7 +5552,7 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 engine.advance(now);
-                web.pump(unsafe{&mut *(engine as *mut sex_net::Engine<'static>)});
+                web.pump(unsafe{&mut *(engine as *mut sex_net::Engine<'static>)},now);
                 let duplex=outbound.is_duplex();
                 outbound.advance(now,&mut ClientWire(Some(&mut *engine),duplex));
                 dns.advance(now,&mut DnsWire(Some(&mut *engine)));
@@ -5620,7 +5619,7 @@ pub extern "C" fn _start() -> ! {
                         transfer_changes=transfer_changes.saturating_add(1);
                         if transfer_changes<=64||transfer_changes.is_power_of_two(){sex_pdx::serial_record!("[sexnet.transport.bytes] flow={} received={} queued={} receive_hash={:#x} queue_hash={:#x} scope=private_custody_not_delivery",after.flow,after.flow_received,after.flow_queued,after.flow_receive_hash,after.flow_queue_hash);}
                     }
-                    web.pump(unsafe{&mut *(engine as *mut sex_net::Engine<'static>)});
+                    web.pump(unsafe{&mut *(engine as *mut sex_net::Engine<'static>)},now);
                     if engine.failure()!=failure{sex_pdx::serial_record!("[sexnet.transport.failed] error={:?}",engine.failure());}
                     let previous=outbound.snapshot();
                     let duplex=outbound.is_duplex();
@@ -5661,7 +5660,6 @@ pub extern "C" fn _start() -> ! {
                 polling=driver.active();
                 if !polling{pending_packet=None;if let Some(engine)=transport.as_mut(){engine.stop(sex_net::Error::Stopped);}}
             }
-            any_progressed|=progressed;
             burst+=1;
             if !progressed||!polling||burst>=NET_BURST{burst_full=progressed&&polling&&burst>=NET_BURST;break;}
         }
@@ -5679,13 +5677,17 @@ pub extern "C" fn _start() -> ! {
         for slot in web_replies.iter_mut(){if let Some((pd,word))=*slot{if restricted::denied(pd)||pdx_reply(pd,word)==0{*slot=None;}}}
         let reply_pending=web_replies.iter().any(Option::is_some)||outbound.pending_reply().is_some()||dns.pending_reply().is_some()||seed.pending_reply().is_some()||clock.pending_reply().is_some()||trust.pending_reply().is_some()||source_denials.pending_reply().is_some();
         let pending=restriction.pending()||preparing||polling||wifi_transport||reply_pending||seed.busy();
-        last_turn_active=any_progressed;
         let req = if pending {
             // One message per device turn; no startup polling loop can starve
             // cleanup or ordinary service calls. try_listen yields when empty.
             match sex_pdx::pdx_try_listen_raw(0) {
-                Some(req) => { last_turn_active=true; sex_pdx::sys_yield(); req },
+                Some(req) => {
+                    ipc_burst=ipc_burst.wrapping_add(1);
+                    if ipc_burst&15==0 { sex_pdx::sys_yield(); }
+                    req
+                },
                 None => {
+                    ipc_burst=0;
                     // A full burst with frames still waiting: straight back to the
                     // ring (try-listen already yielded once), no 2-tick stall.
                     if burst_full{continue;}
@@ -5734,10 +5736,10 @@ pub extern "C" fn _start() -> ! {
             // Waiting for a USB adapter to be plugged in (or to forget one pulled out):
             // look again every 100 ticks.
             match sex_pdx::pdx_try_listen_raw(0) {
-                Some(req) => { last_turn_active=true; req },
+                Some(req) => req,
                 None => { let _ = sex_pdx::sys_wait_self_ticks(100); continue; }
             }
-        } else { last_turn_active=true; unsafe { pdx_listen_raw(0) } };
+        } else { unsafe { pdx_listen_raw(0) } };
         if req.type_id==sex_pdx::power::OP_DEVICE_SLEEP&&req.caller_pd==0{sex_pdx::serial_record!("[sexnet.sleep] asleep={}",req.arg0);continue;}
         if restriction.message(sex_pdx::restricted_helper_provider::Message{caller:sex_pdx::restricted_helper::Subject{pd:req.caller_pd,task:req.caller_task},opcode:req.type_id,words:[req.arg0,req.arg1,req.arg2]},&restricted::JOURNAL,&mut restricted::Kernel){restricted::publish(&restriction);continue;}
         if restricted::denied(req.caller_pd){
@@ -5776,7 +5778,7 @@ pub extern "C" fn _start() -> ! {
         if app_custody.is_retired(req.caller_pd) {continue}
         if req.type_id==sex_pdx::wifi_status::OP{
             // The desktop's view of Wi-Fi (Spindle's `wifi`): one word, answered at once.
-            pdx_reply(req.caller_pd,wifi::request(wifi.as_mut(),req.caller_pd as u32,req.arg0,req.arg1,req.arg2,sex_pdx::get_ticks()));
+            pdx_reply(req.caller_pd,wifi::request(wifi.as_mut(),req.caller_pd as u32,req.arg0,req.arg1,req.arg2,now));
             continue;
         }
         if req.type_id==sex_pdx::network_time::OP{
@@ -5785,7 +5787,7 @@ pub extern "C" fn _start() -> ! {
             let reply=match req.arg0{
                 nt::SET_ENABLED if req.caller_pd==3=>{web.time.set_enabled(req.arg1!=0);nt::OK},
                 nt::SYNC_NOW if req.caller_pd==3=>{web.time.sync_now();nt::OK},
-                nt::STATUS=>web.time.status(sex_pdx::get_ticks()),
+                nt::STATUS=>web.time.status(now),
                 _=>nt::DENIED,
             };
             pdx_reply(req.caller_pd,reply);
@@ -5793,7 +5795,7 @@ pub extern "C" fn _start() -> ! {
         }
         if req.type_id==sex_pdx::web::OP{
             let word=match network_request_owner(req.caller_pd,req.caller_task){
-                Some(owner)=>web.handle(owner,req.arg0,req.arg1,transport.as_mut()),
+                Some(owner)=>web.handle(owner,req.arg0,req.arg1,transport.as_mut(),now),
                 None=>sex_pdx::web::reply((req.arg0&0xFF_FFFF)as u32,sex_pdx::web::DENIED,0),
             };
             if pdx_reply(req.caller_pd,word)!=0{
