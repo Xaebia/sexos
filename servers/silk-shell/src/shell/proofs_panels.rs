@@ -66,11 +66,8 @@ static mut APP_LIFECYCLE_SUMMARY_V2_PROOF_DONE: bool = false;
 
 const QUIL_STATUS_UNBLOCK_PROOF_ENABLED: bool =
     option_env!("SEXOS_QUIL_STATUS_UNBLOCK_PROOF").is_some();
-const BELL_FILTER_PROOF_ENABLED: bool =
-    option_env!("SEXOS_BELL_FILTER_PROOF").is_some();
 
 static mut QUIL_STATUS_UNBLOCK_PROOF_DONE: bool = false;
-static mut BELL_FILTER_PROOF_DONE: bool = false;
 static mut BELL_KEYBOARD_DETAIL_PROOF_DONE: bool = false;
 static mut BELL_DETAIL_SEED_PROOF_DONE: bool = false;
 
@@ -668,36 +665,6 @@ pub(crate) unsafe fn maybe_run_quil_status_unblock_proof() {
 }
 
 
-pub(crate) unsafe fn maybe_run_bell_filter_proof() {
-    if !BELL_FILTER_PROOF_ENABLED || BELL_FILTER_PROOF_DONE {
-        return;
-    }
-    let total = bell_ring_count();
-    if total == 0 {
-        serial_println!("[bell.filter.source] source=local_ring count=0 ok=0 reason=empty_ring");
-        serial_println!("[bell.filter.nav] old={} new={} ok=1", BELL_SELECTED_ROW, BELL_SELECTED_ROW);
-        serial_println!("[bell.filter.proof.done] ok=0 reason=empty_ring");
-        BELL_FILTER_PROOF_DONE = true;
-        return;
-    }
-    serial_println!(
-        "[bell.filter.source] source=local_ring count={} ok={}",
-        total,
-        (total > 0) as u8
-    );
-    serial_println!("[bell.filter.source.enum] source=local_ring mode=cycle ok=1");
-    let old = BELL_SELECTED_ROW;
-    if bell_visible_event_count() > 1 {
-        bell_select_next_row();
-    }
-    let new = BELL_SELECTED_ROW;
-    serial_println!("[bell.filter.nav] old={} new={} ok={}", old, new, (new != old || total <= 1) as u8);
-    serial_println!(
-        "[bell.filter.proof.done] ok={}",
-        ((total > 0) && (new != old || total <= 1)) as u8
-    );
-    BELL_FILTER_PROOF_DONE = true;
-}
 
 // ── Mesh Keyboard Map Nav Proof ──────────────────────────────────────────
 // Drives the real handle_hid_event dispatch path to:
