@@ -1,0 +1,640 @@
+{
+  "schema_version": 1,
+  "abi_version": "1.0",
+  "policy": "additive-only",
+  "syscalls": {
+    "0": "SYSCALL_PDX_CALL",
+    "28": "SYSCALL_PDX_LISTEN",
+    "29": "SYSCALL_PDX_REPLY",
+    "30": "RESERVED_SYSCALL_30",
+    "31": "RESERVED_SYSCALL_31",
+    "32": "SYSCALL_YIELD",
+    "34": "SYSCALL_GET_TICKS",
+    "40": "RESERVED_SYSCALL_40",
+    "42": "SYS_SET_STATE",
+    "43": "sex_pdx::memory_region::resolve_register_view",
+    "50": "RESERVED_SYSCALL_50",
+    "51": "RESERVED_SYSCALL_51",
+    "52": "SYS_NET_DIAG",
+    "53": "PDX_WAIT_SELF",
+    "54": "fn::region_query#54",
+    "55": "fn::region_query#55",
+    "56": "crate::paging::commit",
+    "57": "crate::paging::query",
+    "58": "crate::paging::reject",
+    "59": "crate::paging::info",
+    "60": "crate::paging::reclaim",
+    "61": "crate::paging::cleanup",
+    "62": "crate::scheduler::finish_current_task",
+    "63": "crate::app_resources::watch",
+    "64": "crate::app_resources::unwatch",
+    "65": "crate::app_resources::retire",
+    "66": "crate::app_resources::activation",
+    "67": "crate::history_recovery::query",
+    "68": "crate::pci_command::invoke",
+    "69": "crate::pci_command::identity",
+    "70": "PDX_WAIT_SELF_TICKS",
+    "71": "crate::pci_command::network_config",
+    "72": "crate::entropy_source::invoke",
+    "73": "crate::clock_source::invoke",
+    "74": "crate::trust_source::invoke",
+    "75": "crate::pci_command::virtio_layout",
+    "76": "crate::clock_source::set_civil",
+    "79": "crate::program_records::call",
+    "80": "crate::app_resources::force_end",
+    "81": "SYS_PROGRAM_MEMORY",
+    "82": "SYS_PROGRAM_CODE",
+    "83": "SYS_PROGRAM_THREAD",
+    "84": "SYS_POWER",
+    "85": "crate::crash_log::syscall",
+    "86": "SYS_DEVICE",
+    "87": "SYS_STATS",
+    "88": "SYS_DENIM",
+    "90": "SYS_DMA",
+    "100": "PDX_CALL_WAIT",
+    "101": "PDX_REPLY_WAIT",
+    "102": "PDX_CALL_RECV",
+    "103": "PDX_REPLY_RECV",
+    "104": "SYS_SCHED",
+    "105": "SYS_ENDPOINT",
+    "106": "SYS_NOTIFY",
+    "110": "SYS_VM",
+    "111": "SYS_GATE"
+  },
+  "pdx_opcodes": {
+    "OP_QUIL_OPEN_DISK_DOC": 74,
+    "OP_BELL_NOTIFY": 192,
+    "OP_BELL_CLOSE": 193,
+    "OP_BELL_ACTION": 194,
+    "OP_BELL_LIST": 195,
+    "OP_BELL_CLEAR": 196,
+    "OP_BELL_SUBSCRIBE": 197,
+    "OP_BELL_SET_POLICY": 198,
+    "OP_BELL_MUTE_SENDER": 199,
+    "OP_BELL_TONE": 200,
+    "OP_BELL_PCM": 207,
+    "OP_QUIL_PING": 208,
+    "OP_WINDOW_CREATE": 228,
+    "OP_WINDOW_SUBMIT": 229,
+    "OP_WINDOW_VBLANK": 230,
+    "OP_WINDOW_MAP": 231,
+    "OP_WINDOW_WRITE": 232,
+    "OP_SILKBAR_PING": 240,
+    "OP_SILKBAR_GET_ABI": 241,
+    "OP_SILKBAR_UPDATE": 242,
+    "OP_SILKBAR_WORKSPACE_ACTIVE": 243,
+    "OP_SILKBAR_FOCUS_STATE": 244,
+    "OP_TEXT_CLEAR": 250,
+    "OP_TEXT_DRAW": 251,
+    "OP_APPEARANCE_TOKENS": 252,
+    "OP_SURFACE_TAB_INFO": 253
+  },
+  "repr_c_structs": {
+    "FrameContext": {
+      "file": "crates/sex-pdx/src/lib.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "tick",
+          "u64"
+        ],
+        [
+          "snapshot_version",
+          "u32"
+        ]
+      ],
+      "signature_hash": "87386ff5806bf68779914d67481d2a9a6ff2b986e862f163e3e741d431001c43"
+    },
+    "Layer": {
+      "file": "crates/sex-pdx/src/lib.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "win_id",
+          "u32"
+        ],
+        [
+          "rect",
+          "[i32; 4]"
+        ],
+        [
+          "buf_ptr",
+          "u64"
+        ],
+        [
+          "stride",
+          "usize"
+        ]
+      ],
+      "signature_hash": "fbeae45f61198e4559ed406f6f70b11d14495c1ccded3e5f62bb1ae5f3eec3c6"
+    },
+    "PdxMessage": {
+      "file": "crates/sex-pdx/src/lib.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "type_id",
+          "u64"
+        ],
+        [
+          "arg0",
+          "u64"
+        ],
+        [
+          "arg1",
+          "u64"
+        ],
+        [
+          "arg2",
+          "u64"
+        ],
+        [
+          "caller_pd",
+          "u32"
+        ],
+        [
+          "caller_task",
+          "u32"
+        ]
+      ],
+      "signature_hash": "5618c0e87cedc9b23e31674c4f79c7df8b3efd9857b79e9d9ec5493dae010c58"
+    },
+    "Rect": {
+      "file": "crates/sex-pdx/src/lib.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "x",
+          "u32"
+        ],
+        [
+          "y",
+          "u32"
+        ],
+        [
+          "width",
+          "u32"
+        ],
+        [
+          "height",
+          "u32"
+        ]
+      ],
+      "signature_hash": "4d6018bf80d2ad571b396d14e0e2d90a9f2741215e3a60da93fccd222c8e2f28"
+    },
+    "SceneSnapshot": {
+      "file": "crates/sex-pdx/src/lib.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "layers_ptr",
+          "u64"
+        ],
+        [
+          "layers_len",
+          "u32"
+        ],
+        [
+          "cursor_x",
+          "i32"
+        ],
+        [
+          "cursor_y",
+          "i32"
+        ],
+        [
+          "is_incremental",
+          "u32"
+        ],
+        [
+          "damage_rects_ptr",
+          "u64"
+        ],
+        [
+          "damage_rects_len",
+          "u32"
+        ]
+      ],
+      "signature_hash": "6fd3a6a6351b12ecfcff423bd4c1f5515c2cf50fa237dc913b73c13010b84239"
+    },
+    "ShellEvent": {
+      "file": "crates/sex-pdx/src/lib.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "op",
+          "WindowOp"
+        ]
+      ],
+      "signature_hash": "2f5646e9ad2570beb87078c2039a016f31d78ea792472ee37c099f1733c80961"
+    },
+    "Window": {
+      "file": "crates/sex-pdx/src/lib.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "id",
+          "u32"
+        ],
+        [
+          "pid",
+          "u32"
+        ],
+        [
+          "x",
+          "i32"
+        ],
+        [
+          "y",
+          "i32"
+        ],
+        [
+          "w",
+          "u32"
+        ],
+        [
+          "h",
+          "u32"
+        ],
+        [
+          "layer",
+          "u8"
+        ],
+        [
+          "buffer_cap",
+          "u64"
+        ]
+      ],
+      "signature_hash": "f183659f9fe97905acbb2054c4ec9adf61842a2ce611e4ffdf9793d027b107a7"
+    },
+    "WindowDescriptor": {
+      "file": "crates/sex-pdx/src/lib.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "window_id",
+          "u64"
+        ],
+        [
+          "buffer_handle",
+          "u64"
+        ],
+        [
+          "x",
+          "i32"
+        ],
+        [
+          "y",
+          "i32"
+        ],
+        [
+          "width",
+          "u32"
+        ],
+        [
+          "height",
+          "u32"
+        ],
+        [
+          "z_index",
+          "u32"
+        ],
+        [
+          "focus_state",
+          "u32"
+        ]
+      ],
+      "signature_hash": "48d483b01242b9eb837ac7669ef6193bdc1cd8f89826d104ae17495572ba8cf0"
+    },
+    "restricted_helper_journal::Journal": {
+      "file": "crates/sex-pdx/src/restricted_helper_journal.rs",
+      "repr": "repr(C, align(4096))",
+      "fields": [
+        [
+          "words",
+          "[AtomicU64; WORDS]"
+        ]
+      ],
+      "signature_hash": "aa8414f4b1ced4772b290335ee4a33409dbab2f62580efaa22a318faa86db4a5"
+    },
+    "ring::PdxReply": {
+      "file": "crates/sex-pdx/src/ring.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "status",
+          "i64"
+        ],
+        [
+          "size",
+          "u64"
+        ]
+      ],
+      "signature_hash": "522549f0ba524b2164f95df61c926a1124fe38eae7c76dace4f8a618a02172a5"
+    },
+    "uiir::Cursor": {
+      "file": "crates/sex-pdx/src/uiir.rs",
+      "repr": "repr(C, align(64))",
+      "fields": [
+        [
+          "consumed",
+          "AtomicU64"
+        ]
+      ],
+      "signature_hash": "f387a6175e7e1c9822a08073dfd9bdd6de24685990783d55d808cab5c1ba80ff"
+    },
+    "uiir::Header": {
+      "file": "crates/sex-pdx/src/uiir.rs",
+      "repr": "repr(C, align(64))",
+      "fields": [
+        [
+          "magic",
+          "AtomicU64"
+        ],
+        [
+          "version",
+          "AtomicU64"
+        ],
+        [
+          "committed",
+          "AtomicU64"
+        ],
+        [
+          "epoch",
+          "AtomicU64"
+        ],
+        [
+          "_reserved",
+          "[u64; 4]"
+        ]
+      ],
+      "signature_hash": "5297d4144cadea795e3e255c30d217eb205457147d92892f727bf9a44f813acc"
+    },
+    "uiir::Record": {
+      "file": "crates/sex-pdx/src/uiir.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "sequence",
+          "u64"
+        ],
+        [
+          "epoch",
+          "u64"
+        ],
+        [
+          "kind",
+          "u64"
+        ],
+        [
+          "payload",
+          "u64"
+        ]
+      ],
+      "signature_hash": "0c84b0068d03e0dee37eff053344e7f34432f7771f19f16e1008a48617e1eeb4"
+    },
+    "vm::Exit": {
+      "file": "crates/sex-pdx/src/vm.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "reason",
+          "u32"
+        ],
+        [
+          "instruction_len",
+          "u32"
+        ],
+        [
+          "qualification",
+          "u64"
+        ],
+        [
+          "guest_physical",
+          "u64"
+        ],
+        [
+          "guest_linear",
+          "u64"
+        ],
+        [
+          "instruction_info",
+          "u32"
+        ],
+        [
+          "interruption_info",
+          "u32"
+        ],
+        [
+          "interruption_error",
+          "u32"
+        ],
+        [
+          "port",
+          "u16"
+        ],
+        [
+          "io_size",
+          "u8"
+        ],
+        [
+          "io_flags",
+          "u8"
+        ],
+        [
+          "regs",
+          "Regs"
+        ]
+      ],
+      "signature_hash": "e08d75b060166d2dedab8ffc56e94a762037a1625f1051f0805ef633e9e4891d"
+    },
+    "vm::Regs": {
+      "file": "crates/sex-pdx/src/vm.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "rax",
+          "u64"
+        ],
+        [
+          "rbx",
+          "u64"
+        ],
+        [
+          "rcx",
+          "u64"
+        ],
+        [
+          "rdx",
+          "u64"
+        ],
+        [
+          "rsi",
+          "u64"
+        ],
+        [
+          "rdi",
+          "u64"
+        ],
+        [
+          "rbp",
+          "u64"
+        ],
+        [
+          "r8",
+          "u64"
+        ],
+        [
+          "r9",
+          "u64"
+        ],
+        [
+          "r10",
+          "u64"
+        ],
+        [
+          "r11",
+          "u64"
+        ],
+        [
+          "r12",
+          "u64"
+        ],
+        [
+          "r13",
+          "u64"
+        ],
+        [
+          "r14",
+          "u64"
+        ],
+        [
+          "r15",
+          "u64"
+        ],
+        [
+          "rsp",
+          "u64"
+        ],
+        [
+          "rip",
+          "u64"
+        ],
+        [
+          "rflags",
+          "u64"
+        ]
+      ],
+      "signature_hash": "a98cfb7eb81f602a2fe176bd18fc00c01dd2ce128f167a1429909d82499e569d"
+    },
+    "vm::Segment": {
+      "file": "crates/sex-pdx/src/vm.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "base",
+          "u64"
+        ],
+        [
+          "limit",
+          "u32"
+        ],
+        [
+          "access",
+          "u32"
+        ],
+        [
+          "selector",
+          "u16"
+        ],
+        [
+          "_pad",
+          "[u16; 3]"
+        ]
+      ],
+      "signature_hash": "460e05df66c13325a057c32fe7e12025a2be79cf31c46beed8e7e5a90183fb93"
+    },
+    "vm::State": {
+      "file": "crates/sex-pdx/src/vm.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "regs",
+          "Regs"
+        ],
+        [
+          "cr0",
+          "u64"
+        ],
+        [
+          "guest_cr3",
+          "u64"
+        ],
+        [
+          "cr4",
+          "u64"
+        ],
+        [
+          "efer",
+          "u64"
+        ],
+        [
+          "segments",
+          "[Segment; 8]"
+        ],
+        [
+          "gdtr_base",
+          "u64"
+        ],
+        [
+          "idtr_base",
+          "u64"
+        ],
+        [
+          "gdtr_limit",
+          "u32"
+        ],
+        [
+          "idtr_limit",
+          "u32"
+        ],
+        [
+          "interruptibility",
+          "u32"
+        ],
+        [
+          "activity",
+          "u32"
+        ]
+      ],
+      "signature_hash": "eced945aca70943bc032bf04a5d93dee37f7f23d9e86d37932bf775a99e73f48"
+    },
+    "vm::SyscallMsrs": {
+      "file": "crates/sex-pdx/src/vm.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "star",
+          "u64"
+        ],
+        [
+          "lstar",
+          "u64"
+        ],
+        [
+          "cstar",
+          "u64"
+        ],
+        [
+          "sfmask",
+          "u64"
+        ],
+        [
+          "kernel_gs_base",
+          "u64"
+        ]
+      ],
+      "signature_hash": "bb916f656c000e5881472b8ddafb38dbfadeb3f6d2aea7830f419bf93305079a"
+    }
+  }
+}
