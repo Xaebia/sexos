@@ -94,6 +94,14 @@ const WIDGET_SELECTOR: u32 = 3;
 const WIDGET_PIN: u32 = 4;
 const AUDIO_FUNCTION: u32 = 1;
 
+/// The Realtek crate's view of this controller's current codec.
+struct RealtekBus<'a>(&'a mut Hda);
+impl sex_hda_realtek::Codec for RealtekBus<'_> {
+    fn verb(&mut self, nid: u8, verb: u32, payload: u32) -> Option<u32> { self.0.verb(nid as u32, verb, payload) }
+    // The survey only reads; nothing waits yet.
+    fn delay_ms(&mut self, _ms: u32) {}
+}
+
 // ── Ring of periods ───────────────────────────────────────────────────
 pub const PERIOD_BYTES: usize = 8192;
 /// 16 periods of 8 KiB is 683 ms around the ring; Bell keeps at most 12 queued.
@@ -567,6 +575,8 @@ impl Hda {
             for afg in (root >> 16 & 0xff)..(root >> 16 & 0xff) + (root & 0xff) {
                 if h.param(afg, P_FUNCTION) & 0xff != AUDIO_FUNCTION { continue; }
                 let _ = h.verb(afg, SET_POWER, 0);
+                // Realtek laptop codecs: log which fixup Linux's tables pick (lane L17).
+                h.realtek_survey(afg, vendor);
                 let mut routes = [None; 8];
                 let n = h.routes(afg, &mut routes);
                 h.mic_routes(afg);
@@ -605,6 +615,44 @@ impl Hda {
         h.tail = h.position();
         h.head = (h.tail + 1) % PERIODS;
         Ok(h)
+    }
+
+    /// Realtek ALC2xx laptop codecs: find the per-laptop fixup (sex-hda-realtek,
+    /// tables from Linux) and log the plan. Survey only: nothing is written but the
+    /// coefficient index, so no machine sounds different until the plan is proven
+    /// on hardware (x17 first). The PCI subsystem id is not in Bell's lease, so the
+    /// codec's own (verb F20) is used, which Linux falls back to as well.
+    fn realtek_survey(&mut self, afg: u32, vendor: u32) {
+        use sex_hda_realtek as rt;
+        if !rt::is_alc269_family(vendor) { return; }
+        let nodes = self.param(afg, P_NODES);
+        let mut pins = [(0u8, 0u32); 24];
+        let mut n = 0;
+        for nid in (nodes >> 16 & 0xff)..(nodes >> 16 & 0xff) + (nodes & 0xff) {
+            if self.param(nid, P_WIDGET) >> 20 & 0xf != WIDGET_PIN || n == pins.len() { continue; }
+            pins[n] = (nid as u8, self.verb(nid, GET_CONFIG_DEFAULT, 0).unwrap_or(0));
+            n += 1;
+        }
+        let ssid = self.verb(afg, rt::coef::verb::GET_SUBSYSTEM_ID, 0).unwrap_or(0);
+        let coef0 = {
+            use rt::Codec;
+            RealtekBus(self).coef(0).unwrap_or(0)
+        };
+        let variant = rt::chip::Variant::of(vendor, coef0);
+        let ids = rt::Ids { vendor_id: vendor, pci_ssid: (0, 0), codec_ssid: ssid };
+        let pick = rt::pick(&ids, &pins[..n]);
+        let plan = rt::Plan::new(pick);
+        let (fixup, laptop) = pick.map_or(("none", ""), |p| (p.fixup_name(), p.name));
+        sex_pdx::serial_record!("[bell.realtek] vendor={:#010x} variant={:?} init={:?} ssid={:#010x} coef0={:#06x} pins={} fixup={} how={:?} laptop=\"{}\" pin_overrides={} verbs={} pinctls={} gpio={:#04x} mute_led={:?} mic_led={:?} headset_mode={} limit_mic_boost={} amp={} applied=no",
+            vendor, variant, variant.map(|v| v.init()), ssid, coef0, n, fixup, pick.map(|p| p.how), laptop,
+            plan.pins().len(), plan.verbs().len(), plan.pinctls().len(), plan.gpio_mask, plan.mute_led, plan.mic_led,
+            plan.headset_mode, plan.limit_int_mic_boost, plan.external_amp.unwrap_or("none"));
+        for f in plan.not_carried.iter().flatten() {
+            sex_pdx::serial_record!("[bell.realtek.not_carried] fixup={} function={}", fixup, f.name());
+        }
+        for &(nid, cfg) in &pins[..n] {
+            sex_pdx::serial_record!("[bell.realtek.pin] nid={:#04x} config={:#010x}", nid, cfg);
+        }
     }
 
     /// Plays to the outputs in `mask` (bit k is output k) and silences the rest.

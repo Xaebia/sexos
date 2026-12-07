@@ -27,3 +27,10 @@ GitHub merges queue entries in order and still waits for each entry's own `build
 queue. Now a waiting entry also reads the `build` check of each deeper branch that holds
 it (permissions checks: read); once one passed it sets MQ_MIRROR=1, its scope becomes
 `mirror` (every gate skipped, `build` passes) and the queue merges the group a minute later.
+
+## Merged with master's own stale check (2026-12-07)
+#1186 landed a stale-group check in `changes`; merge_group_wait.sh already does it (git
+ls-remote, then cancel), so the merged ci.yml keeps the waiter only. Runs on the busy pool
+took 3+ hours (8 full runs at once), past the queue's 150-minute check timeout, so groups
+that passed (#1177 23:45, #1138 02:22, #1200 04:54) still never merged; one full run per
+queue keeps a run near 80 minutes.
