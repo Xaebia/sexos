@@ -159,6 +159,31 @@ pub extern "C" fn _start() -> ! {
         window.show(text.as_bytes());
         loop { if let Event::Close = window.next() { window.close() } }
     }
+    if args == b"keychain" {
+        const SECRET: &[u8] = b"sexos-lkseal02-roundtrip-secret";
+        let res: Result<(), &'static str> = (|| {
+            files::write(&mut window, b"lkseal02.in", SECRET).map_err(|_| "write failed")?;
+            let sealed_len = sex_app::keychain::seal("lkseal02.in", "lkseal02.lk", |_, _| {}).map_err(|_| "seal failed")?;
+            let mut hdr = [0u8; 8];
+            let n = files::read(&mut window, b"lkseal02.lk", &mut hdr).map_err(|_| "read sealed failed")?;
+            if n < 8 || &hdr != b"LKSEAL02" { return Err("sealed magic != LKSEAL02"); }
+            let opened_len = sex_app::keychain::open("lkseal02.lk", "lkseal02.out", |_, _| {}).map_err(|_| "open failed")?;
+            let mut back = [0u8; 64];
+            let got = files::read(&mut window, b"lkseal02.out", &mut back).map_err(|_| "read out failed")?;
+            if opened_len as usize != SECRET.len() || &back[..got] != SECRET { return Err("plaintext mismatch"); }
+            sex_pdx::serial_record!("[bench.keychain] lkseal02=1 sealed={} opened={} ok=1", sealed_len, opened_len);
+            Ok(())
+        })();
+        let text = match res {
+            Ok(()) => "Keychain LKSEAL02 seal+open OK. F11 closes.\n",
+            Err(why) => {
+                sex_pdx::serial_record!("[bench.keychain] lkseal02=0 ok=0 why={}", why);
+                "Keychain LKSEAL02 check failed. F11 closes.\n"
+            }
+        };
+        window.show(text.as_bytes());
+        loop { if let Event::Close = window.next() { window.close() } }
+    }
     if args == b"idle" {
         let text = match idle::run(&mut window) {
             Ok((ms, cores, idle_pct_x10)) => {
