@@ -140,33 +140,87 @@ fn frame(sb: &mut Scrollback) {
     }
 }
 
-fn sum_domain_syscalls() -> (u32, u64) {
+const MAX_TRACKED_DOMAINS: usize = 64;
+
+struct SyscallSnapshot {
+    ticks: u64,
+    total: u64,
+    rows: [(u32, u64); MAX_TRACKED_DOMAINS],
+    len: usize,
+}
+
+static mut LAST_SYSCALLS: Option<SyscallSnapshot> = None;
+
+fn snapshot_domain_syscalls() -> (u32, u64, [(u32, u64); MAX_TRACKED_DOMAINS], usize) {
     let mut domains = 0u32;
     let mut total = 0u64;
+    let mut rows = [(0u32, 0u64); MAX_TRACKED_DOMAINS];
+    let mut len = 0usize;
     let mut cur = 0u32;
     for _ in 0..256 {
         let Some(pd) = system_stats::next(cur) else { break };
         if let Some(d) = system_stats::domain(pd) {
             domains += 1;
             total = total.saturating_add(d.syscalls);
+            if len < MAX_TRACKED_DOMAINS {
+                rows[len] = (pd, d.syscalls);
+                len += 1;
+            }
         }
         cur = pd;
     }
-    (domains, total)
+    (domains, total, rows, len)
 }
 
-fn syscalls(sb: &mut Scrollback) {
-    let (_, before) = sum_domain_syscalls();
-    let t0 = sex_pdx::get_ticks();
-    loop {
-        let elapsed = sex_pdx::get_ticks().saturating_sub(t0);
-        if elapsed >= 1_000 { break; }
-        let _ = sex_pdx::sys_wait_self_ticks((1_000 - elapsed).min(64));
+fn top_five_rates(prev: &[(u32, u64)], cur: &[(u32, u64)], dt_ms: u64) -> ([(u32, u64); 5], usize) {
+    let mut top = [(0u32, 0u64); 5];
+    let mut count = 0usize;
+    let dt = dt_ms.max(1);
+    for &(pd, after) in cur {
+        let before = prev.iter().find(|&&(p, _)| p == pd).map_or(0, |&(_, v)| v);
+        let rate = after.saturating_sub(before).saturating_mul(1_000) / dt;
+        if rate == 0 { continue; }
+        let mut pos = count;
+        while pos > 0 && top[pos - 1].1 < rate {
+            if pos < 5 { top[pos] = top[pos - 1]; }
+            pos -= 1;
+        }
+        if pos < 5 {
+            top[pos] = (pd, rate);
+            if count < 5 { count += 1; }
+        }
     }
-    let (domains, after) = sum_domain_syscalls();
-    let elapsed_ms = sex_pdx::get_ticks().saturating_sub(t0).max(1);
-    let rate = after.saturating_sub(before).saturating_mul(1_000) / elapsed_ms;
-    say!(sb, "score syscalls domains={} syscalls_per_s={} total_syscalls={}", domains, rate, after);
+    (top, count)
+}
+
+/// Measures a plain `total_syscalls` delta between consecutive `score syscalls` calls
+/// (no internal wait loop that could spin when IPC is queued), plus the top-5 domains.
+fn syscalls(sb: &mut Scrollback) {
+    let now = sex_pdx::get_ticks();
+    let (domains, total, rows, len) = snapshot_domain_syscalls();
+    let prev = unsafe {
+        core::ptr::replace(
+            core::ptr::addr_of_mut!(LAST_SYSCALLS),
+            Some(SyscallSnapshot { ticks: now, total, rows, len }),
+        )
+    };
+    match prev {
+        None => {
+            say!(sb, "score syscalls domains={} dt_ms=0 syscalls_per_s=0 total_syscalls={} top5=baseline", domains, total);
+        }
+        Some(p) => {
+            let dt_ms = now.saturating_sub(p.ticks).max(1);
+            let rate = total.saturating_sub(p.total).saturating_mul(1_000) / dt_ms;
+            let (top, n) = top_five_rates(&p.rows[..p.len], &rows[..len], dt_ms);
+            let mut list = Text { buf: [0; 160], len: 0 };
+            for i in 0..n {
+                if i > 0 { let _ = core::fmt::Write::write_str(&mut list, ","); }
+                let _ = core::fmt::Write::write_fmt(&mut list, format_args!("pd{}:{}", top[i].0, top[i].1));
+            }
+            let top_s = if n == 0 { "none" } else { core::str::from_utf8(&list.buf[..list.len]).unwrap_or("?") };
+            say!(sb, "score syscalls domains={} dt_ms={} syscalls_per_s={} total_syscalls={} top5={}", domains, dt_ms, rate, total, top_s);
+        }
+    }
 }
 
 /// Bytes logged so far.
@@ -263,5 +317,14 @@ mod tests {
     fn ms_divides_by_khz() {
         assert_eq!(ms(2_300_000_000, 2_300_000), 1000);
         assert_eq!(ms(5, 0), 0);
+    }
+
+    #[test]
+    fn top_five_orders_domain_deltas() {
+        let prev = [(1, 100), (2, 200), (3, 50), (4, 10), (5, 0), (6, 500)];
+        let cur  = [(1, 10100), (2, 2200), (3, 50050), (4, 1010), (5, 30000), (6, 1500)];
+        let (top, n) = top_five_rates(&prev, &cur, 10_000);
+        assert_eq!(n, 5);
+        assert_eq!(top, [(3, 5000), (5, 3000), (1, 1000), (2, 200), (4, 100)]);
     }
 }
