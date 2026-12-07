@@ -1,5 +1,7 @@
 # SexOS system catalogue: Polish.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Język
@@ -88,6 +90,8 @@ app-vegavis = Asystent AI
 app-vegavis-search = asystent, czat, SI
 app-sexport = Launcher gier
 app-sexport-search = gry, grać
+app-valentine = Poczta
+app-valentine-search = poczta, e-mail, skrzynka
 app-mesh = Monitor systemu
 app-mesh-search = zadania, procesy, aktywność
 app-whorl = Konsola odzyskiwania

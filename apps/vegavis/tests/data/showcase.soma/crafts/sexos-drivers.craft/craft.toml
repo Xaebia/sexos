@@ -1,0 +1,54 @@
+schema = "soma.craft/0.1"
+name = "sexos-drivers"
+version = "0.1.0"
+kind = "lora"
+description = "SexOS drivers: PCI probing, MMIO registers, IRQ and DMA rings"
+license = "Apache-2.0"
+created_at = "2026-12-04T12:00:00Z"
+
+[base]
+model_id = "mlx-community/Llama-3.2-3B-Instruct-4bit"
+hash = "blake3:e57cf5290603289111b07ddad603be30b151b704721909921c6c58090fa2eb96"
+quantization = "mlx-4bit"
+
+[adapter]
+format = "mlx-lora"
+rank = 8
+alpha = 16.0
+target_modules = [
+    "q_proj",
+    "v_proj",
+]
+layers = "all"
+fused = false
+
+[[files]]
+path = "adapters/adapter_config.json"
+size = 27
+hash = "blake3:d21a20e0254e2ada9b8d201764b4239e36b362751ec9058d62a6525a061c241d"
+role = "config"
+
+[[files]]
+path = "adapters/adapters.safetensors"
+size = 64
+hash = "blake3:dcf398ce73702add324456b16410884fd1be97249c3ae83ba3a502cc70931cb8"
+role = "weights"
+
+[router]
+domains = [
+    "sexos",
+    "kernel",
+]
+keywords = [
+    "pci",
+    "mmio",
+    "irq",
+    "dma",
+    "hwdb",
+]
+
+[provenance]
+author = "andreas"
+method = "lora-sft"
+data = "verified turns from the experience log"
+tool = "fnords recover_lora"

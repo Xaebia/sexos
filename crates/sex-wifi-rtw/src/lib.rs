@@ -23,8 +23,24 @@
 //! firmware's capability report (`phycap`), adding the station
 //! interface (`vif`), and channel switching (`chan`: the channel as Linux
 //! describes it; `channel`: the MAC/BB/RF channel setup and the channel
-//! calibrations RX DCK and IQK (`iqk`), run on a small register-program
-//! engine, `prog`). It is `no_std`, never
+//! calibrations RX DCK, IQK (`iqk`), TSSI (`tssi`, with its thermal tables
+//! from the firmware file or the generated fallback) and DPK (`dpk`), run on
+//! a small register-program engine, `prog`; `txpwr`: the TX power it sets for the channel and the
+//! regulation, with its tables in `txpwr_tables_8852c` or the firmware
+//! file), and the firmware-offloaded scan (`scan`: probe request templates,
+//! the channel list, start / stop, the scan events, the chip state saved and
+//! restored around it; `scan_chan`: the default channel list; `ppdu`: the
+//! signal strength of received frames from the PPDU status reports), and the
+//! transmit path (`tx`: WD descriptors, the TX rings and WD pages, release
+//! reports that recycle them), and joining a BSS as a station (`join`: the
+//! address / security CAM and DMAC key fields, the association CMAC table,
+//! the PS-Poll and null templates, the beacon filter, the port for the
+//! BSS), with rate adaptation (`ra`: the RA command from the AP's
+//! capabilities, the firmware's RA report as a TX rate), and the periodic DM
+//! tracking (`track`: traffic statistics, environment monitor, DIG, EDCCA,
+//! the RF calibration tracking, CFO and the crystal, the LPS gate), and power
+//! save (`ps`: LPS for the connected station with the RPWM / CPWM handshake
+//! and the PCIe low-power mode, IPS with the power-off path). It is `no_std`, never
 //! allocates, and every piece is driven one bounded step at a time against a
 //! register trait, so the host tests run it against a simulated chip
 //! (`tests/sim`). The 802.11 frames,
@@ -45,7 +61,10 @@ pub mod fw;
 pub mod h2c;
 pub mod init;
 pub mod init_regs;
+pub mod dpk;
 pub mod iqk;
+pub mod join;
+pub mod join_regs;
 pub mod mac;
 pub mod boot;
 pub mod c2h;
@@ -59,16 +78,33 @@ pub mod phy;
 pub mod phycap;
 pub mod power;
 pub mod prog;
+pub mod ps;
+pub mod ps_regs;
+pub mod ra;
+pub mod ra_regs;
+pub mod track;
+pub mod track_regs;
 pub mod regs;
 pub mod rf;
 pub mod rfk;
 pub mod rfk_regs;
 pub mod rfk_tables_8852c;
+pub mod ppdu;
 pub mod rx;
+pub mod scan;
+pub mod scan_chan;
+pub mod scan_regs;
 pub mod seq;
 pub mod start;
 pub mod start_regs;
 pub mod tables_8852c;
+pub mod tssi;
+pub mod tssi_dpk_regs;
+pub mod tx;
+pub mod tx_regs;
+pub mod txpwr;
+pub mod txpwr_regs;
+pub mod txpwr_tables_8852c;
 pub mod vif;
 
 /// Register access to the chip's BAR. The service maps BAR2 (the MMIO BAR of

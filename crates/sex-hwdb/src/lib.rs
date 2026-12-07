@@ -12,8 +12,10 @@
 
 pub mod manifest;
 
+/// A PCI function's identity: ids, class code and revision (config offset 0x08 bits
+/// 7:0). Only a manifest entry that names a revision looks at it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Id { pub vendor: u16, pub device: u16, pub class: u8, pub subclass: u8, pub prog_if: u8 }
+pub struct Id { pub vendor: u16, pub device: u16, pub class: u8, pub subclass: u8, pub prog_if: u8, pub revision: u8 }
 
 /// The SexOS service that owns a device kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

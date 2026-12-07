@@ -12,7 +12,7 @@ pub mod boot_cost;
 #[cfg(target_arch = "x86_64")]
 pub mod console;
 #[cfg(target_arch = "x86_64")]
-pub mod console_font;
+pub use sex_kernel_rules::console_font;
 #[cfg(target_arch = "x86_64")]
 pub mod crash_log;
 #[cfg(target_arch = "x86_64")]
@@ -51,7 +51,7 @@ pub mod boot_network;
 #[cfg(target_arch = "x86_64")]
 pub mod paging;
 #[cfg(target_arch = "x86_64")]
-pub mod paging_state;
+pub use sex_kernel_rules::paging_state;
 #[cfg(target_arch = "x86_64")]
 pub use sex_program_rules::app_resource_state;
 #[cfg(target_arch = "x86_64")]
@@ -62,7 +62,7 @@ pub use sex_pdx::program_image;
 pub mod program_records;
 pub mod program_tenancy;
 pub mod views;
-pub mod views_rules;
+pub use sex_kernel_rules::views_rules;
 pub mod program_frames;
 pub mod program_workers;
 pub mod denim;
@@ -75,13 +75,14 @@ pub mod history_recovery;
 pub(crate) mod pci_bar_bounds;
 pub(crate) mod nic_boot;
 pub(crate) mod device_lease;
+pub(crate) mod lease_handover;
 pub mod device_irq;
 #[cfg(target_arch = "x86_64")]
-pub(crate) mod boot_frame_reservations;
+pub(crate) use sex_kernel_rules::boot_frame_reservations;
 #[cfg(target_arch = "x86_64")]
 pub mod ipc;
 #[cfg(target_arch = "x86_64")]
-pub mod ipc_ring;
+pub use sex_kernel_rules::ipc_ring;
 pub mod ipc_v2;
 #[cfg(target_arch = "x86_64")]
 pub mod gdt;

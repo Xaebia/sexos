@@ -98,7 +98,7 @@ pub static EARLY: [Route; 12] = [
 ];
 
 /// Made after devices are found and leased.
-pub static LATE: [Route; 17] = [
+pub static LATE: [Route; 18] = [
     // SilkBar reaches Display on its own, so its updates do not depend on the Shell.
     route(Bar, SLOT_DISPLAY, "SLOT_DISPLAY", Display, 0).before("✓ SilkBar v8: Capability SLOT_DISPLAY granted"),
     // SilkBar may only list Bell's notifications; Bell's own allowlist is the second check.
@@ -119,6 +119,9 @@ pub static LATE: [Route; 17] = [
     route(Bell, SLOT_SHELL, "SLOT_SHELL", Shell, OPT).before("[kernel.sexbell.cap] self slot=12")
         .tail(" reason=notifications"),
     route(Bell, SLOT_BELL, "SLOT_BELL", Bell, OPT),
+    // Bell hands a wired headset's buttons to Input as keys (`touchpad::OP_HOTKEY`).
+    route(Bell, crate::touchpad::ROUTE_SLOT, "INPUT_ROUTE", Input, OPT | FRESH)
+        .before("[kernel.sexbell.cap.input] bell->sexinput slot={slot} reason=headset_buttons"),
     // Spindle's console bridges.
     route(Spindle, SLOT_DISPLAY, "SLOT_DISPLAY", Display, 0)
         .before("[kernel.cap.display.spindle] spindle->sexdisplay slot={slot}"),

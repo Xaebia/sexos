@@ -45,6 +45,19 @@ pub const READ_DIRECT: u8 = 52;
 pub const DIRECT_DONE: u64 = 0x5345_5844_4952_4543;
 /// Most bytes one direct read moves.
 pub const DIRECT_MAX: u64 = 32 << 20;
+/// Largest single direct read Files sends SexDrive (`BLOCK_READ_DEVICE`): a whole
+/// DIRECT_MAX request of side-by-side blocks goes as one batch, so the drive's queue
+/// stays full from the first command to the last instead of draining every
+/// `BLOCK_MAX_RUN`. The data goes to lent program memory, not the block buffer.
+pub const DEVICE_RUN: u64 = DIRECT_MAX;
+/// Files' direct read of a file whose blocks lie in several places on the disk, as one
+/// SexDrive batch so the drive's queue stays full across them: arg0 = how many runs,
+/// arg1 = bytes in all (at most DEVICE_RUN), arg2 = device address of the lent memory.
+/// The runs are (device byte offset, bytes) pairs of little-endian u64 at the start of
+/// the block buffer, filled into the lent memory one after another.
+pub const BLOCK_READ_DEVICE_RUNS: u64 = 10;
+/// Most runs one BLOCK_READ_DEVICE_RUNS names: one per block of a DEVICE_RUN read.
+pub const DEVICE_RUNS_MAX: u64 = DEVICE_RUN / 4096;
 #[inline]
 fn sum_word(hash: u64, word: &[u8]) -> u64 {
     (hash ^ u64::from_le_bytes(word.try_into().unwrap())).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29)
@@ -369,6 +382,58 @@ pub mod runs {
             assert!(is_grant(b"@/x") && is_grant(PACKAGES) && !is_grant(b"spin") && !is_grant(b"@"));
         }
     }
+}
+/// Revision history (`sex_app::files::save_document`, Files `versions.rs`). The path
+/// region holds `saving name\0document`, like RENAME; `offset` is the save's kind
+/// (`versions::SAVED`, `AUTO`). The saving name goes over the document and the file it
+/// replaces is kept as a version when the rules allow (value 1), in one commit. Volumes
+/// under /media answer UNSUPPORTED: the caller renames as before.
+pub const SAVE_VERSION: u8 = 56;
+/// A page of the document's versions, newest first, from index `offset`:
+/// `versions::LIST_HEAD` (next index, 0 = no more), then entries (`versions::entries`).
+pub const VERSIONS: u8 = 57;
+/// Bytes of one version from byte `offset`. Data in: the version's name, `length` bytes;
+/// data out: its bytes, up to `DATA_MAX`. The value is the count.
+pub const VERSION_READ: u8 = 58;
+/// `offset` `versions::RESTORE` (what the document held is kept as a version first) or
+/// `versions::DROP`; data: the version's name, `length` bytes.
+pub const VERSION_SET: u8 = 59;
+pub mod versions {
+    pub const SAVED: u64 = b's' as u64;
+    pub const AUTO: u64 = b'a' as u64;
+    /// A version made by restoring another.
+    pub const RESTORED: u8 = b'r';
+    pub const RESTORE: u64 = 0;
+    pub const DROP: u64 = 1;
+    pub const LIST_HEAD: usize = 8;
+    /// stamp (u64 Unix seconds), size (u64), kind, name length.
+    pub const ENTRY_HEAD: usize = 18;
+    pub const LIST_MAX: usize = 4000;
+    pub const NAME_MAX: usize = 20;
+    pub fn put(out: &mut [u8], stamp: u64, size: u64, kind: u8, name: &[u8]) {
+        out[..8].copy_from_slice(&stamp.to_le_bytes());
+        out[8..16].copy_from_slice(&size.to_le_bytes());
+        out[16] = kind;
+        out[17] = name.len() as u8;
+        out[ENTRY_HEAD..ENTRY_HEAD + name.len()].copy_from_slice(name);
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Entry<'a> { pub stamp: u64, pub size: u64, pub kind: u8, pub name: &'a [u8] }
+    /// The entries of a VERSIONS reply of `len` bytes (`page[..len]`).
+    pub fn entries(page: &[u8]) -> impl Iterator<Item = Entry<'_>> {
+        let mut at = LIST_HEAD;
+        core::iter::from_fn(move || {
+            if at + ENTRY_HEAD > page.len() { return None; }
+            let h = &page[at..];
+            let n = h[17] as usize;
+            if at + ENTRY_HEAD + n > page.len() { return None; }
+            let e = Entry { stamp: u64::from_le_bytes(h[..8].try_into().unwrap()), size: u64::from_le_bytes(h[8..16].try_into().unwrap()), kind: h[16], name: &h[ENTRY_HEAD..ENTRY_HEAD + n] };
+            at += ENTRY_HEAD + n;
+            Some(e)
+        })
+    }
+    /// The next page's index in a VERSIONS reply (0: none).
+    pub fn next(page: &[u8]) -> u64 { page.get(..8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap())) }
 }
 /// Whole-file replace (`sex_app::files::write`): the new bytes go to `.NAME.saving`
 /// beside the file, then RENAME puts them over it in one commit, so a crash or a full

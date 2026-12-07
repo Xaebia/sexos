@@ -65,6 +65,8 @@ fn a_full_boot_logs_what_it_always_did() {
         "[kernel.sexbell.cap] self slot=12",
         "[bootgraph.cap.grant from=kernel to=10 slot=SLOT_SHELL target=3 ok=1 optional=1 reason=notifications]",
         "[bootgraph.cap.grant from=kernel to=10 slot=SLOT_BELL target=10 ok=1 optional=1]",
+        "[kernel.sexbell.cap.input] bell->sexinput slot=61 reason=headset_buttons",
+        "[bootgraph.cap.grant from=kernel to=10 slot=INPUT_ROUTE target=4 ok=1 optional=1]",
         "[kernel.cap.display.spindle] spindle->sexdisplay slot=5",
         "[bootgraph.cap.grant from=kernel to=12 slot=SLOT_DISPLAY target=1 ok=1]",
         "[kernel.cap.storage.spindle] spindle->sexfiles slot=1",

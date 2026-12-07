@@ -529,7 +529,7 @@
         "bash",
         "scripts/protection_views_host_gate.sh"
       ],
-      "scope": "Production view page-table rules (kernel/src/views_rules.rs) compiled natively on tables in ordinary memory: a view opens only its spans, shares every page table with the canonical root, never sees another view's spans, follows canonical table growth; CR3/PCID and stale-mark arithmetic. Not CPU TLB, cross-core or hostile-code evidence."
+      "scope": "Production view page-table rules (crates/sex-kernel-rules/src/views_rules.rs) compiled natively on tables in ordinary memory: a view opens only its spans, shares every page table with the canonical root, never sees another view's spans, follows canonical table growth; CR3/PCID and stale-mark arithmetic. Not CPU TLB, cross-core or hostile-code evidence."
     },
     {
       "id": "capability_revocation",

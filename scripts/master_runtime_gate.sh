@@ -260,6 +260,15 @@ else
         fi
         # Layout-seed relinks (programs whose code held refused bytes at the default layout).
         grep -a '^\[layout\]' "$BUILD_LOG" | tail -40 || true
+        grep -a '^\[splicy.time\]' "$BUILD_LOG" || true
+        # Why Splicy Studio (the slowest stage) rebuilt: cargo's first fingerprint reasons.
+        fp=target/splicy-studio/x86_64-sex-std/release/splicy-studio.fingerprint.log
+        if [[ -f $fp ]]; then
+            echo "[gate.build.why] splicy-studio compiled: $(sed 's/\x1b\[[0-9;]*m//g' "$fp" | grep -c ' Compiling ' || true) crates"
+            sed 's/\x1b\[[0-9;]*m//g' "$fp" | grep -E '^ *(Compiling|Finished)' | tail -8 | sed 's/^/[gate.build.why] /' || true
+        else
+            echo "[gate.build.why] no fingerprint log at $fp"
+        fi
     else
         BUILD_GATE="FAIL"
         echo "[gate] BUILD: FAIL"

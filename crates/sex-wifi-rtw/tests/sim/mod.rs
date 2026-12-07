@@ -115,10 +115,183 @@ pub struct SimChip {
     pub nctl_ok: bool,
     /// NCTL commands started (writes to BB 0x8000, R_NCTL_CFG).
     pub nctl_cmds: Vec<u32>,
+    /// NCTL commands the engine never reports done for (0xbff8 stays off
+    /// 0x55 while one of them is the last command), even with `nctl_ok`.
+    pub nctl_never: Vec<u32>,
+    /// The DPK report engine (`R_RPT_COM`, `R_RPT_PER`); None: they read
+    /// as plain registers (0 unless written).
+    pub dpk: Option<DpkSim>,
     /// The firmware never clears the H2C register trigger.
     pub h2creg_stuck: bool,
     /// Register messages taken: the four H2C data registers.
     pub h2creg: Vec<[u32; 4]>,
+    /// The firmware's scan offload (packet offload, channel lists, start /
+    /// stop, the scan events and the frames heard).
+    pub scan: ScanSim,
+    /// The data / management TX rings (ACH0-7, CH8-11).
+    pub tx: TxSim,
+    /// The firmware's power-save side (RPWM / CPWM, the leave ack).
+    pub ps: PsSim,
+}
+
+/// The firmware's answers to power-save requests.
+#[derive(Clone, Debug)]
+pub struct PsSim {
+    /// Answer an RPWM request at once (deep states through R_AX_LDM,
+    /// the others through R_AX_PCIE_CRPWM).
+    pub respond: bool,
+    /// The firmware's CPWM sequence number (3 after a download).
+    pub cpwm_seq: u8,
+    /// Every RPWM request written.
+    pub rpwm: Vec<u16>,
+    /// Answer "LPS parameters, active" in the C2H registers
+    /// (RTW89_FWCMD_C2HREG_FUNC_PS_LEAVE_ACK) with this return code.
+    pub leave_ack: Option<u8>,
+    /// The LPS parameter commands taken (payload words).
+    pub lps_parm: Vec<[u32; 2]>,
+}
+
+impl Default for PsSim {
+    fn default() -> Self { Self { respond: true, cpwm_seq: 3, rpwm: Vec::new(), leave_ack: None, lps_parm: Vec::new() } }
+}
+
+/// R_AX_DRV_FW_HSK_0-7 (rtw8852c_bd_idx_addr_low_power) stand for these
+/// index registers in low-power mode.
+fn hsk_alias(off: u32) -> Option<u32> {
+    use sex_wifi_rtw::ps_regs as p;
+    let i = match off {
+        p::R_AX_DRV_FW_HSK_0..=p::R_AX_DRV_FW_HSK_7 if off.is_multiple_of(4) => ((off - p::R_AX_DRV_FW_HSK_0) / 4) as usize,
+        _ => return None,
+    };
+    Some(match i {
+        0..=3 => pcie::TX_REGS[i].idx,
+        4 => pcie::TX_REGS[8].idx,
+        5 => pcie::TX_REGS[pcie::CH12].idx,
+        6 => pcie::RX_REGS[0].idx,
+        _ => pcie::RX_REGS[1].idx,
+    })
+}
+
+/// One frame the chip took from a TX ring: the WD page as the BD named it,
+/// and the frame gathered from its address infos.
+#[derive(Clone, Debug)]
+pub struct SentFrame {
+    pub ch: usize,
+    /// The WD page (WP info seq0 without the valid bit).
+    pub seq: u16,
+    pub qsel: u8,
+    pub mac_id: u8,
+    pub wd: Vec<u8>,
+    pub frame: Vec<u8>,
+}
+
+/// The chip's side of the TX rings.
+#[derive(Clone, Debug, Default)]
+pub struct TxSim {
+    pub frames: Vec<SentFrame>,
+    /// Take no BD (the index does not move) until `SimChip::run_tx`.
+    pub hold: bool,
+    /// After taking BDs, send one RPQ packet with a release report for
+    /// each frame, with this status; None: keep the report words in
+    /// `held` for the test to send (`SimChip::release`).
+    pub report: Option<u8>,
+    pub held: Vec<u32>,
+}
+
+impl TxSim {
+    /// The release report word (RPP: seq 30:16, status 15:13, qsel 12:8,
+    /// mac id 7:0).
+    pub fn rpp(seq: u16, status: u8, qsel: u8, mac_id: u8) -> u32 {
+        (seq as u32) << 16 | (status as u32 & 7) << 13 | (qsel as u32 & 0x1f) << 8 | mac_id as u32
+    }
+}
+
+/// One beacon the simulated air carries on a channel: delivered as an
+/// 802.11 frame (long descriptor, management) and then its PPDU status
+/// report (PHY status header only) when the firmware enters the channel.
+#[derive(Clone, Debug)]
+pub struct AirFrame {
+    /// enum rtw89_band and the primary channel it is heard on.
+    pub band: u8,
+    pub ch: u8,
+    pub frame: Vec<u8>,
+    /// Raw RSSI of path A and B in the report; None: no report follows.
+    pub rssi: Option<(u8, u8)>,
+    /// PPDU counter, data rate and bandwidth of descriptor and report.
+    pub ppdu_cnt: u8,
+    pub data_rate: u16,
+}
+
+/// What the simulated firmware does with scan commands. The default model
+/// answers every packet offload with its length, acks the commands (through
+/// `fw_acks`) and, when `autorun`, walks the channel list of the last list
+/// command on start: per channel an "enter" event, the `air` frames for it,
+/// a "leave" event; then "end of scan". A stop command answers with "end of
+/// scan". (Model choices, not firmware measurements: the event order and
+/// that a delete is answered with the template's length.)
+#[derive(Clone, Debug, Default)]
+pub struct ScanSim {
+    pub autorun: bool,
+    /// Templates the firmware holds: id -> bytes.
+    pub templates: BTreeMap<u8, Vec<u8>>,
+    /// Every packet offload command: (id, op, length field, bytes after the word).
+    pub pkt_cmds: Vec<(u8, u8, u16, Vec<u8>)>,
+    /// Answer the next this many packet offload adds with length 0 (refused).
+    pub refuse_adds: u32,
+    /// Never answer packet offload commands.
+    pub pkt_silent: bool,
+    /// Each list command's payload.
+    pub lists: Vec<Vec<u8>>,
+    /// Each scan offload command's payload.
+    pub starts: Vec<Vec<u8>>,
+    pub air: Vec<AirFrame>,
+    /// Status of the end-of-scan event (1 = success).
+    pub end_status: u8,
+    /// Do not answer a stop with an end-of-scan event.
+    pub stop_silent: bool,
+}
+
+/// What the KIP reports during DPK. `R_RPT_COM` (BB 0x80fc) shows, by the
+/// report select in `R_KIP_RPT1` (BB 0x80d4 bits 21:16):
+/// - 0x00: the digital gain (27:16), correlation value (15:8) and index
+///   (7:0);
+/// - 0x09: the sync DC, I in 27:16 and Q in 11:0 (12-bit signed);
+/// - 0x08: the RX BB gain (5:0);
+/// - 0x06: with `R_DPK_CFG2` bit 14 set, the gain loss index (7:4) of the
+///   latest D_GAIN_LOSS one-shot (`gl[n]`, the last entry repeating);
+///   else the PA scan sample `R_DPK_CFG3` byte 3 selects (0x00: `pas[0]`,
+///   0x1f: `pas[1]`), I in 31:16 and Q in 15:0;
+/// - 0x0f: the sync error bit (30) of the latest D_MDPK_IDL one-shot
+///   (`synerr[n]`, the last entry repeating).
+/// `R_RPT_PER` (BB 0x81fc + path * 0x100) bits 31:29 read `kset`.
+#[derive(Clone, Debug, Default)]
+pub struct DpkSim {
+    pub corr_idx: u8,
+    pub corr_val: u8,
+    pub dc_i: u16,
+    pub dc_q: u16,
+    pub dgain: u16,
+    pub rxbb: u8,
+    pub gl: Vec<u8>,
+    pub pas: [(u16, u16); 2],
+    pub synerr: Vec<bool>,
+    pub kset: u8,
+    /// D_GAIN_LOSS and D_MDPK_IDL one-shots seen (both paths).
+    pub gl_shots: usize,
+    pub idl_shots: usize,
+}
+
+impl DpkSim {
+    /// A KIP whose sync passes, digital gain in range, gain loss `gl`,
+    /// a flat PA scan, sync errors `synerr`, k set 1 (reported as 2).
+    pub fn good(gl: Vec<u8>, synerr: Vec<bool>) -> Self {
+        Self { corr_idx: 0x10, corr_val: 0xc8, dc_i: 0xff6, dc_q: 0x00c, dgain: 0x5a0, rxbb: 0x12, gl, pas: [(0x100, 0x80), (0x100, 0x80)],
+            synerr, kset: 2, gl_shots: 0, idl_shots: 0 }
+    }
+
+    fn pick<T: Copy + Default>(v: &[T], n: usize) -> T {
+        if v.is_empty() { T::default() } else { v[(n.max(1) - 1).min(v.len() - 1)] }
+    }
 }
 
 /// The two efuses. The main one ("DDV", 2048 cells behind EFUSE_CTRL's 11
@@ -188,7 +361,9 @@ impl SimChip {
             swsi: Vec::new(), swsi_busy_reads: 0, swsi_left: 0, rf: [[0; 256]; 2], rf_log: Vec::new(),
             swsi_read_reads: Some(0), swsi_read: None, rck_code: None, rx_dck_ok: false, rx_dck_tia: BTreeMap::new(),
             dack_msbk: None, hfc_lost_pages: 0, fw_acks: false, h2c_reject: BTreeMap::new(), c2h_sent: 0,
-            c2h_dropped: 0, phycap: None, h2creg_stuck: false, h2creg: Vec::new(), nctl_ok: false, nctl_cmds: Vec::new() }
+            c2h_dropped: 0, phycap: None, h2creg_stuck: false, h2creg: Vec::new(), nctl_ok: false, nctl_cmds: Vec::new(),
+            nctl_never: Vec::new(), dpk: None, scan: ScanSim { end_status: 1, ..ScanSim::default() },
+            tx: TxSim::default(), ps: PsSim::default() }
     }
 
     /// A chip whose RF calibrations answer: DRCK done with code 0x15, the
@@ -344,6 +519,76 @@ impl SimChip {
         }
     }
 
+    /// The chip takes every BD of data / management channel `ch` up to the
+    /// host index (unless held or the channel is stopped), then sends the
+    /// release reports (`TxSim::report`).
+    pub fn run_tx(&mut self, ch: usize) {
+        use sex_wifi_rtw::tx_regs as t;
+        let t_ = pcie::TX_REGS[ch];
+        if self.tx.hold || !self.hci_running() { return; }
+        let stopped = match ch {
+            0..=9 => self.reg(pcie::HAXI_DMA_STOP1) & (t::B_AX_STOP_ACH0 << ch) != 0,
+            10 => self.reg(pcie::HAXI_DMA_STOP2) & t::B_AX_STOP_CH10 != 0,
+            _ => self.reg(pcie::HAXI_DMA_STOP2) & t::B_AX_STOP_CH11 != 0,
+        };
+        if stopped { return; }
+        let Some(mem) = self.mem.clone() else { return };
+        let idx = self.reg(t_.idx);
+        let host = (idx & 0xfff) as u16;
+        let mut hw = ((idx >> 16) & 0xfff) as u16;
+        let len = self.ring_len(t_.num);
+        let base = self.ring_base(t_.desa);
+        let m = mem.0.borrow();
+        let mut words = Vec::new();
+        while hw != host {
+            let b = &m[(base + hw as u64 * 8) as usize..][..8];
+            let n = u16::from_le_bytes([b[0], b[1]]) as usize;
+            let opt = u16::from_le_bytes([b[2], b[3]]);
+            assert!(opt & (1 << 14) != 0, "TX BD without last-segment flag");
+            let bus = ((opt as u64 >> 6) & 0xff) << 32 | u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as u64;
+            let wd = m[(bus - BUS_BASE) as usize..][..n].to_vec();
+            let word = |i: usize| u32::from_le_bytes(wd[i * 4..i * 4 + 4].try_into().unwrap());
+            let (w0, w1, w2) = (word(0), word(1), word(2));
+            let txwd_len = if w0 & t::RTW89_TXWD_BODY0_WD_INFO_EN != 0 { 56 } else { 32 };
+            assert_eq!((w0 & t::RTW89_TXWD_BODY0_CHANNEL_DMA) >> 16, ch as u32, "WD channel matches the ring");
+            let seq0 = u16::from_le_bytes([wd[txwd_len], wd[txwd_len + 1]]);
+            assert!(seq0 & 0x8000 != 0, "WP info without the valid bit");
+            let nr = ((w1 & t::RTW89_TXWD_BODY1_ADDR_INFO_NUM) >> 26) as usize;
+            assert_eq!(n, txwd_len + 8 + nr * 6, "BD length covers the WD page");
+            let mut frame = Vec::new();
+            for i in 0..nr {
+                let e = &wd[txwd_len + 8 + i * 6..][..6];
+                let o = u16::from_le_bytes([e[0], e[1]]) as u64;
+                let a = (o >> 11 & 0xf) << 32 | (u16::from_le_bytes([e[4], e[5]]) as u64) << 16 | u16::from_le_bytes([e[2], e[3]]) as u64;
+                assert_eq!(o & 0x8000 != 0, i + 1 == nr, "last-segment flag on the last address info only");
+                frame.extend_from_slice(&m[(a - BUS_BASE) as usize..][..(o & 0x7ff) as usize]);
+            }
+            let pkt = (w2 & t::RTW89_TXWD_BODY2_TXPKT_SIZE) as usize;
+            assert_eq!(pkt, frame.len(), "descriptor packet size matches the address infos");
+            let qsel = ((w2 & t::RTW89_TXWD_BODY2_QSEL) >> 17) as u8;
+            let mac_id = ((w2 & t::RTW89_TXWD_BODY2_MACID) >> 24) as u8;
+            let seq = seq0 & 0x7fff;
+            words.push(TxSim::rpp(seq, 0, qsel, mac_id));
+            self.tx.frames.push(SentFrame { ch, seq, qsel, mac_id, wd, frame });
+            hw = (hw + 1) % len;
+        }
+        drop(m);
+        self.regs.insert(t_.idx, (hw as u32) << 16 | host as u32);
+        match self.tx.report {
+            Some(st) => {
+                let ws: Vec<u32> = words.iter().map(|w| w | (st as u32 & 7) << 13).collect();
+                if !ws.is_empty() { self.release(&ws); }
+            }
+            None => self.tx.held.extend(words),
+        }
+    }
+
+    /// One RPQ packet carrying these release report words.
+    pub fn release(&mut self, words: &[u32]) -> bool {
+        let b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.deliver_packet(pcie::RPQ, 7, &b) // RTW89_CORE_RX_TYPE_TX_REL_HOST
+    }
+
     /// The firmware reported "init ready".
     pub fn fw_ready(&self) -> bool { (self.reg(r::WCPU_FW_CTRL) & r::FWDL_STS_MASK) >> r::FWDL_STS_SHIFT == 7 }
 
@@ -359,6 +604,96 @@ impl SimChip {
             let ret = self.h2c_reject.get(&(hdr.class, hdr.func)).copied().unwrap_or(0);
             self.deliver_c2h(&c2h::done_ack_packet(cmd, ret));
         }
+        if hdr.cat == 1 && hdr.class == 0x9 { self.scan_take(hdr.func, &payload[8..]); }
+        if hdr.cat == 1 && hdr.class == 0x2 && hdr.func == 0 && payload.len() >= 16 {
+            let w = |i: usize| u32::from_le_bytes(payload[8 + 4 * i..12 + 4 * i].try_into().unwrap());
+            let (w0, w1) = (w(0), w(1));
+            self.ps.lps_parm.push([w0, w1]);
+            if let (0, Some(ret)) = ((w0 >> 8) & 0xff, self.ps.leave_ack) {
+                // The C2H register answer (id in 6:0, length in 11:8, MAC
+                // ID in 31:16; return code in word 1).
+                self.regs.insert(0x7150, (w0 & 0xff) << 16 | 2 << 8 | 0xd);
+                self.regs.insert(0x7154, ret as u32);
+                self.regs.insert(0x7164, self.reg(0x7164) | 1);
+            }
+        }
+    }
+
+    /// The firmware's side of the scan offload commands.
+    fn scan_take(&mut self, func: u8, p: &[u8]) {
+        use sex_wifi_rtw::scan::{self, PktOfldRsp, Reason, ScanNotify};
+        match func {
+            0x1 => {
+                let w = u32::from_le_bytes(p[..4].try_into().unwrap());
+                let (id, op, len) = ((w & 0xff) as u8, ((w >> 8) & 7) as u8, (w >> 16) as u16);
+                self.scan.pkt_cmds.push((id, op, len, p[4..].to_vec()));
+                if self.scan.pkt_silent { return; }
+                let rlen = if op == 0 {
+                    if self.scan.refuse_adds > 0 { self.scan.refuse_adds -= 1; 0 } else {
+                        self.scan.templates.insert(id, p[4..].to_vec());
+                        len
+                    }
+                } else {
+                    self.scan.templates.remove(&id).map(|t| t.len() as u16).unwrap_or(1)
+                };
+                self.deliver_c2h(&scan::pkt_ofld_rsp_c2h(&PktOfldRsp { id, op, len: rlen }));
+            }
+            0x16 => self.scan.lists.push(p.to_vec()),
+            0x17 => {
+                self.scan.starts.push(p.to_vec());
+                let w0 = u32::from_le_bytes(p[..4].try_into().unwrap());
+                let enable = (w0 >> 20) & 3 != 0;
+                let note = |reason, ch: u8, band: u8, status| ScanNotify { pri_ch: ch, reason, status, period: 0, tx_fail: 0,
+                    air_density: 0, band, mac_idx: 0 };
+                if !enable {
+                    if !self.scan.stop_silent {
+                        let st = self.scan.end_status;
+                        self.deliver_c2h(&scan::scan_notify_c2h(&note(Reason::EndScan, 0, 0, st)));
+                    }
+                    return;
+                }
+                if !self.scan.autorun { return; }
+                let list = self.scan.lists.last().cloned().unwrap_or_default();
+                let n = list[0] as usize;
+                for i in 0..n {
+                    let e = &list[4 + i * 28..4 + (i + 1) * 28];
+                    let w0 = u32::from_le_bytes(e[..4].try_into().unwrap());
+                    let w1 = u32::from_le_bytes(e[4..8].try_into().unwrap());
+                    let (pri, band) = ((w0 >> 24) as u8, ((w1 >> 14) & 3) as u8);
+                    self.deliver_c2h(&scan::scan_notify_c2h(&note(Reason::EnterCh, pri, band, 0)));
+                    for f in self.scan.air.clone() {
+                        if f.band == band && f.ch == pri { self.deliver_air(&f); }
+                    }
+                    self.deliver_c2h(&scan::scan_notify_c2h(&note(Reason::LeaveCh, pri, band, 0)));
+                }
+                let st = self.scan.end_status;
+                self.deliver_c2h(&scan::scan_notify_c2h(&note(Reason::EndScan, 0, 0, st)));
+            }
+            _ => {}
+        }
+    }
+
+    /// An 802.11 frame behind a long RX descriptor (management), then its
+    /// PPDU status report behind a short one.
+    pub fn deliver_air(&mut self, f: &AirFrame) -> bool {
+        let w1 = (f.ppdu_cnt as u32 & 7) << 4 | (f.data_rate as u32 & 0x1ff) << 16;
+        let mut d = [0u8; 32];
+        d[..4].copy_from_slice(&(f.frame.len() as u32 | 1 << 31).to_le_bytes());
+        d[4..8].copy_from_slice(&w1.to_le_bytes());
+        let mut b = d.to_vec();
+        b.extend_from_slice(&f.frame);
+        let ok = self.deliver(pcie::RXQ, true, true, &b);
+        let Some((a, bb)) = f.rssi else { return ok };
+        let avg = ((a as u32 + bb as u32) / 2) & 0xff;
+        let hw0: u32 = 11 | 1 << 7 | 1 << 8 | avg << 24;
+        let hw1: u32 = a as u32 | (bb as u32) << 8;
+        let mut r = [0u8; 16];
+        r[..4].copy_from_slice(&(8u32 | 1 << 24).to_le_bytes());
+        r[4..8].copy_from_slice(&w1.to_le_bytes());
+        let mut b = r.to_vec();
+        b.extend_from_slice(&hw0.to_le_bytes());
+        b.extend_from_slice(&hw1.to_le_bytes());
+        ok && self.deliver(pcie::RXQ, true, true, &b)
     }
 
     /// A short RX descriptor (16 bytes): packet length in word 0 bits 13:0,
@@ -425,7 +760,33 @@ impl SimChip {
     }
 
     fn store(&mut self, off: u32, value: u32) {
+        if let Some(o) = hsk_alias(off) { return self.store(o, value); }
         match off {
+            // The power-off function asks for MAC off; the chip is there at once.
+            r::SYS_PW_CTRL if value & sex_wifi_rtw::ps_regs::B_AX_APFM_OFFMAC != 0 => {
+                self.regs.insert(off, value & !sex_wifi_rtw::ps_regs::B_AX_APFM_OFFMAC);
+                let s = self.reg(r::IC_PWR_STATE) & !r::WLMAC_PWR_STE_MASK;
+                self.regs.insert(r::IC_PWR_STATE, s);
+            }
+            // An RPWM request: R_AX_RPWM follows it; the firmware answers.
+            0x30c0 => {
+                use sex_wifi_rtw::ps_regs as p;
+                self.regs.insert(off, value);
+                let req = value as u16;
+                self.ps.rpwm.push(req);
+                self.regs.insert(p::R_AX_RPWM, (self.reg(p::R_AX_RPWM) & 0xffff_0000) | req as u32);
+                if self.ps.respond {
+                    let state = req as u32 & p::PS_RPWM_STATE;
+                    if state >= p::RTW89_MAC_RPWM_REQ_PWR_STATE_CLK_GATED {
+                        self.regs.insert(p::R_AX_LDM, self.reg(p::R_AX_LDM) | p::B_AX_EN_32K);
+                    } else {
+                        self.regs.insert(p::R_AX_LDM, self.reg(p::R_AX_LDM) & !p::B_AX_EN_32K);
+                        self.ps.cpwm_seq = (self.ps.cpwm_seq + 1) & 3;
+                        let rsp = (req as u32 >> 12) & 3;
+                        self.regs.insert(p::R_AX_PCIE_CRPWM, rsp << 8 | (self.ps.cpwm_seq as u32) << 12 | state);
+                    }
+                }
+            }
             r::SYS_PW_CTRL => {
                 let before = self.reg(off);
                 let mut v = value & !r::RDY_SYSPWR; // read-only status
@@ -475,6 +836,12 @@ impl SimChip {
                 let hw = self.reg(o) & 0xffff_0000;
                 self.regs.insert(o, hw | (value & 0xffff));
                 self.run_ch12();
+            }
+            o if pcie::TX_REGS[..12].iter().any(|x| x.idx == o) => {
+                let hw = self.reg(o) & 0xffff_0000;
+                self.regs.insert(o, hw | (value & 0xffff));
+                let ch = pcie::TX_REGS.iter().position(|x| x.idx == o).unwrap();
+                self.run_tx(ch);
             }
             o if pcie::RX_REGS.iter().any(|x| x.idx == o) => {
                 let hw = self.reg(o) & 0xffff_0000;
@@ -572,7 +939,17 @@ impl SimChip {
                 self.swsi_read = Some((v, self.swsi_read_reads.unwrap_or(u32::MAX)));
                 self.regs.insert(off, value);
             }
-            0x1_8000 => { self.nctl_cmds.push(value); self.regs.insert(off, value); }
+            0x1_8000 => {
+                self.nctl_cmds.push(value);
+                if let Some(d) = self.dpk.as_mut() {
+                    match (value >> 8) & 0xff {
+                        0x2c => d.gl_shots += 1,
+                        0x2d => d.idl_shots += 1,
+                        _ => {}
+                    }
+                }
+                self.regs.insert(off, value);
+            }
             _ => { self.regs.insert(off, value); }
         }
     }
@@ -580,6 +957,7 @@ impl SimChip {
 
 impl Mmio for SimChip {
     fn read32(&mut self, off: u32) -> u32 {
+        if let Some(o) = hsk_alias(off) { return self.read32(o); }
         match off {
             r::SYS_PW_CTRL => {
                 let mut v = self.reg(off);
@@ -620,7 +998,26 @@ impl Mmio for SimChip {
                 None => self.reg(off),
             },
             r::INDIR_ACCESS => { let a = self.reg(r::FILTER_MODEL_ADDR); self.cpu_mem.get(&a).copied().unwrap_or(0) }
-            0x1_bff8 if self.nctl_ok => (self.reg(off) & !0xff) | 0x55,
+            0x1_bff8 if self.nctl_ok && !self.nctl_never.contains(&self.reg(0x1_8000)) => (self.reg(off) & !0xff) | 0x55,
+            0x1_80fc if self.dpk.is_some() => {
+                let d = self.dpk.as_ref().unwrap();
+                let sel = (self.reg(0x1_80d4) >> 16) & 0x3f;
+                match sel {
+                    0x00 => (d.dgain as u32 & 0xfff) << 16 | (d.corr_val as u32) << 8 | d.corr_idx as u32,
+                    0x09 => (d.dc_i as u32 & 0xfff) << 16 | (d.dc_q as u32 & 0xfff),
+                    0x08 => d.rxbb as u32 & 0x3f,
+                    0x06 if self.reg(0x1_80bc) & 1 << 14 != 0 => (DpkSim::pick(&d.gl, d.gl_shots) as u32 & 0xf) << 4,
+                    0x06 => {
+                        let (i, q) = if self.reg(0x1_80c0) >> 24 == 0x1f { d.pas[1] } else { d.pas[0] };
+                        (i as u32) << 16 | q as u32
+                    }
+                    0x0f => (DpkSim::pick(&d.synerr, d.idl_shots) as u32) << 30,
+                    _ => 0,
+                }
+            }
+            0x1_81fc | 0x1_82fc if self.dpk.is_some() => {
+                (self.reg(off) & 0x1fff_ffff) | (self.dpk.as_ref().unwrap().kset as u32 & 7) << 29
+            }
             // DAC calibration read-back: the MSBK entry selected for this path and I/Q.
             0x1_c05c | 0x1_c080 | 0x1_c15c | 0x1_c180 if self.dack_msbk.is_some() => {
                 let (p, iq, sel) = match off {

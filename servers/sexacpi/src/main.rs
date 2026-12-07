@@ -37,6 +37,7 @@ use sex_pdx::power as w;
 use sex_laptop::dgpu_policy::{Action, Mode, Policy};
 use sex_pdx::serial_println;
 
+mod amd;
 mod fadt_check;
 #[allow(dead_code)]
 mod fan_curve;
@@ -599,9 +600,26 @@ fn power_off_gpus(aml: &Aml) -> Vec<Parked> {
         if len == 0 { continue; }
         let chain = (0..len.min(8)).map(|i| unpack(info[2 + i / 4] >> ((i % 4) * 16) & 0xFFFF)).collect();
         let g = Gpu { index, gpu: unpack(info[1] & 0xFFFF), label: w::gpu_product((info[1] >> 32) as u16, info[4] as u16), chain, port_alone: (info[1] >> 16) & 1 != 0 };
+        // Powered for the driver this boot started: its power is not the broker's yet
+        // (the kernel also refuses `DGPU_PREPARE` while the driver holds its lease).
+        if (info[1] >> 17) & 1 != 0 { serial_println!("[sexacpi.gpu] at={} name=\"{}\" action=keep reason=driver_held", g.gpu, g.label); continue; }
         let (gpu_node, port_node, gate, cut) = gpu_off(aml, &g);
         let mut p = Parked { g, gpu_node, port_node, cut, on: false, policy: Policy::new() };
-        if gate && gpu_on(aml, &mut p, "gate") { gpu_park(aml, &mut p, "gate"); }
+        if gate && gpu_on(aml, &mut p, "gate") {
+            // The gate's GPU may carry a function whose lease changes hands: its driver
+            // claims it once powered and keeps it until the kernel refuses a power cut.
+            if (info[1] >> 19) & 1 != 0 {
+                let (mut held, mut refused, mut prepared) = (false, false, false);
+                for _ in 0..2000 {
+                    held = held || (dgpu(w::DGPU_INFO, index, 0, 0)[1] >> 18) & 1 != 0;
+                    if held { match dgpu(w::DGPU_PREPARE, index, 0, 0)[0] { w::BUSY => refused = true, status => { prepared = status == w::OK; break } } }
+                    stall_us(10_000);
+                }
+                serial_println!("[sexacpi.gpu.gate] at={} lease_claimed={} cut_refused_while_held={} cut_after_release={}", p.g.gpu, held as u8, refused as u8, prepared as u8);
+                if prepared { let (gpu_node, port_node, _, cut) = gpu_off(aml, &p.g); (p.gpu_node, p.port_node, p.cut, p.on) = (gpu_node, port_node, cut, false); }
+            }
+            gpu_park(aml, &mut p, "gate");
+        }
         parked.push(p);
     }
     parked
@@ -957,6 +975,8 @@ pub extern "C" fn _start() -> ! {
     });
     serial_println!("[sexacpi.vendor] awcc={} hotkeys={} charge={} asus={} smbios={}", awcc.is_some() as u8, hotkeys.is_some() as u8,
         charge.is_some() as u8, asus.is_some() as u8, smbios_table.as_ref().map_or(0, |t| t.len()));
+    // AMD: LPS0 _DSMs and the S0i3 hint around sleep, and the PMF power slider.
+    let mut amd = bounded(|| amd::Amd::find(aml, &acpi_devices(aml)));
 
     let mut next_read = 0u64;
     let mut last = w::Sensors::default();
@@ -974,7 +994,7 @@ pub extern "C" fn _start() -> ! {
         if !touchpads.is_empty() { touchpad::send(&mut touchpads); }
         // Firmware events: EC queries run `_Qxx`, which notify devices.
         if let Some(dev) = &ec { laptop::ec_events(aml, dev); }
-        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus);
+        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus, &mut amd);
         drive_all(aml, &mut parked_gpus);
         for event in laptop::notifications(aml, &devices, &light, hotkeys.as_ref(), &mut asus) {
             match event {
@@ -1015,6 +1035,7 @@ pub extern "C" fn _start() -> ! {
                 laptop::read(aml, &devices, &light, awcc.as_ref())
             });
             s.mic_mute_events = mic_mute_events;
+            if let Some(a) = amd.as_mut() { bounded(|| a.power_source(aml, s.on_ac)); }
             // Notifications raised while reading (firmware often notifies from _BST) wait
             // for the next pass.
             if s != last {
