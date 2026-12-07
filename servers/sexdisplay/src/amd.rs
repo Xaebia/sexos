@@ -463,6 +463,10 @@ impl Amd {
     /// the vertical total: same link, same pixel clock, no blank frame. The new
     /// rate is measured; more than 3 % off and the boot total comes back.
     /// Returns the refresh now running, millihertz.
+    pub fn active_refresh_mhz(&self) -> u32 {
+        self.rate.map_or(60_000, |r| refresh::refresh_mhz(r.pixel_khz, r.htotal, r.vtotal))
+    }
+
     pub fn set_refresh(&mut self, mhz: u32) -> Result<u32, &'static str> {
         let Some(mut r) = self.rate else { return Err("no_refresh_control") };
         let target = if mhz == 0 { refresh::refresh_mhz(r.pixel_khz, r.htotal, r.boot_vtotal) } else { mhz };
