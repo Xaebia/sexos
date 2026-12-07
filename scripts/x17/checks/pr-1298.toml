@@ -1,0 +1,19 @@
+# PR 1298: Batch 1b — remove zero-ref proof switches in sexstore/sexbell/sexinput/silkbar.
+# Verifies sexbell hotswap, live desktop/silkbar render, and zero service crashes.
+name = "pr-1298"
+about = "Batch 1b (sexstore/sexbell/sexinput/silkbar): hotswap sexbell, desktop up, no crashes"
+proof = "P3"
+
+[[step]]
+send = "hotswap sexbell"
+wait = 6
+expect = ['hotswap: sexbell -> pd=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "pr-1298-desktop.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexstore', 'sexbell', 'sexinput', 'silkbar']
