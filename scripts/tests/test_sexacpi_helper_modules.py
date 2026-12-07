@@ -10,7 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / 'servers' / 'sexacpi' / 'src'
-MODULES = ('fan_curve', 'power_profile', 'sleep_state', 'power_governor',)
+MODULES = ('fan_curve', 'power_profile', 'sleep_state', 'power_governor', 'power_gov')
 
 
 class SexacpiHelperModules(unittest.TestCase):

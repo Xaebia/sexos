@@ -19,6 +19,10 @@ use sex_laptop::{backlight, battery, ec, thermal};
 use sex_pdx::power as w;
 use sex_pdx::serial_println;
 
+#[allow(dead_code)]
+#[path = "power_gov.rs"]
+pub mod power_gov;
+
 // ── Embedded controller ───────────────────────────────────────────────────
 
 struct FwPorts { data: u16, command: u16 }
