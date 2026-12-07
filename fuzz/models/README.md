@@ -6,9 +6,9 @@ here is linked into the kernel and no kernel line changes.
 
 | Structure | proptest model | loom | Kani |
 |---|---|---|---|
-| `kernel/src/ipc_v2/inbox.rs` (a domain's mailbox and the answers it owes) | `model_inbox.rs` (post, settle, refund, answer, take, restart tell, clear vs queues and a map, incl. a full caller table) | n/a (under its lock; threads in `tests/ipc_v2_inbox.rs`) | 2 proofs, symbolic caller ids |
-| `kernel/src/scheduler_queue.rs` | `model_scheduler_queue.rs` (vs bounded FIFO, N=2/4/64, threads) | 3 models | FIFO proof, N=2 |
-| `kernel/src/ipc_ring.rs` | `model_ipc_ring.rs` (vs bounded FIFO, N=1/2/3/256, MPSC threads) | 3 models | FIFO proof, N=2 |
+| `crates/sex-kernel-rules/src/ipc_v2/inbox.rs` (a domain's mailbox and the answers it owes) | `model_inbox.rs` (post, settle, refund, answer, take, restart tell, clear vs queues and a map, incl. a full caller table) | n/a (under its lock; threads in `tests/ipc_v2_inbox.rs`) | 2 proofs, symbolic caller ids |
+| `crates/sex-kernel-rules/src/scheduler_queue.rs` | `model_scheduler_queue.rs` (vs bounded FIFO, N=2/4/64, threads) | 3 models | FIFO proof, N=2 |
+| `crates/sex-kernel-rules/src/ipc_ring.rs` | `model_ipc_ring.rs` (vs bounded FIFO, N=1/2/3/256, MPSC threads) | 3 models | FIFO proof, N=2 |
 | `kernel/src/capability_table.rs` (authority v2) | `model_capability_table.rs` (3 domains: create, derive, install, revoke slot/object, destroy, reply caps, incarnation end vs a reference) | 3 models (seqlock slot, racing installs, racing create/revoke), 4 slots | `derive_only_narrows`, `next_generation_moves_and_skips_zero` |
 | `kernel/src/ipc_v2/{endpoint,notification,reply}.rs` | `model_ipc_v2.rs` (endpoint, notification, IRQ routes, reply slot vs references) | 5 models (lost wakeup, cancel race, close, park/signal, two signals) | n/a |
 | `crates/sex-pdx/src/program_code.rs` (WRPKRU/XRSTOR/XRSTORS scan) | `model_program_code.rs` (vs a byte-by-byte search, random pieces, priming, every offset) | n/a | `key_scan_split_matches_bytewise` (all 10-byte codes, every split; ~11 min, nightly only) |

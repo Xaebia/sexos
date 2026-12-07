@@ -611,7 +611,7 @@ fn close_scrubs_four_reads_and_late_replies_cannot_revive_client(){
     assert!(c.bytes.iter().all(|&v|v==0));assert_eq!(c.len,0);
     c.step(|_|panic!("closed client issued work"));assert!(!c.load(3,100));assert!(!c.cancel());
 }
-#[path="../kernel/src/ipc_ring.rs"]mod production_ring;
+#[path="../crates/sex-kernel-rules/src/ipc_ring.rs"]mod production_ring;
 #[path="../crates/sex-pdx/src/app_lifecycle.rs"]pub mod app_lifecycle;
 #[path="../servers/sexfiles/src/defer_queue.rs"]mod production_deferred;
 fn queued_document_drive(c:&mut Client,s:&mut Service,b:&mut WindowBackend)->(client::Event,Vec<w::Request>){

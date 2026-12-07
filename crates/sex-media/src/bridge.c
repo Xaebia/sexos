@@ -9,6 +9,8 @@
 #include <libswresample/swresample.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/cpu.h>
+#include <libavutil/opt.h>
 #include <string.h>
 
 typedef int (*sx_read_fn)(void *opaque, uint8_t *buf, int size);
@@ -81,6 +83,30 @@ static int64_t passed_seek(void *opaque, int64_t offset, int whence) {
     return s->sk(s->opaque, offset, whence);
 }
 
+// How many cores a video decoder gets. Sound always decodes on the caller's core.
+// Small pictures keep one thread too: every hand-off between workers is a sleep and a
+// wake in the kernel, and played in the browser a pool sized to the cores starved the
+// sound (the YouTube-shaped MSE gate heard gaps). Up to 1080p30, AV1, VP9 and HEVC
+// decode faster than real time on one core. Above that the work per frame is large
+// enough that the hand-offs cost little, and one core cannot keep up: 4K60 is eight
+// times the pixels per second of 1080p30. The decoder then gets about one and a half
+// workers per 1080p30 of work, never every core: one stays for sound and the window.
+static int video_threads(const AVStream *st) {
+    int64_t w = st->codecpar->width, h = st->codecpar->height;
+    AVRational rate = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
+    // A Media Source stream is not probed, so its rate is often unknown: assume 60
+    // from 1440p up (YouTube's high rates), 30 below.
+    int64_t fps = rate.num > 0 && rate.den > 0 ? (rate.num + rate.den - 1) / rate.den : (h >= 1440 ? 60 : 30);
+    if (fps > 240) fps = 240;
+    int64_t work = w * h * fps, unit = 1920LL * 1088 * 30;
+    if (work <= unit) return 1;
+    int64_t want = (work * 3 + unit * 2 - 1) / (unit * 2) + 1;
+    int cores = av_cpu_count();
+    int most = cores > 2 ? cores - 1 : cores;
+    if (most > 16) most = 16;  // dav1d and FFmpeg gain little past this at 4K
+    return want < most ? (int)want : most;
+}
+
 static int open_decoder(struct sx *s, enum AVMediaType type, struct decoder *d, const char **name, int wanted) {
     const AVCodec *codec = NULL;
     d->stream = av_find_best_stream(s->format, type, wanted, -1, &codec, 0);
@@ -90,12 +116,11 @@ static int open_decoder(struct sx *s, enum AVMediaType type, struct decoder *d, 
     d->codec = avcodec_alloc_context3(codec);
     if (!d->codec) return AVERROR(ENOMEM);
     int r = avcodec_parameters_to_context(d->codec, st->codecpar);
-    // One thread. FFmpeg's own decoders are built without threads; dav1d (AV1) would
-    // start a pool sized to the cores and hand every frame between its workers, and
-    // each hand-off is a sleep and a wake in the kernel. Played in the browser, that
-    // starved the sound (the YouTube-shaped MSE gate heard gaps). 320x240 to 1080p
-    // AV1 decodes faster than real time on one core.
-    if (r >= 0) { d->codec->pkt_timebase = st->time_base; d->codec->thread_count = 1; r = avcodec_open2(d->codec, codec, NULL); }
+    if (r >= 0) {
+        d->codec->pkt_timebase = st->time_base;
+        d->codec->thread_count = type == AVMEDIA_TYPE_VIDEO ? video_threads(st) : 1;
+        r = avcodec_open2(d->codec, codec, NULL);
+    }
     if (r < 0) { avcodec_free_context(&d->codec); d->stream = -1; return r; }
     d->done = 0;
     *name = codec->name;
@@ -184,16 +209,47 @@ static int64_t pts_ms(struct sx *s, int stream, AVFrame *f) {
     return ms;
 }
 
+// The caller owns the pixels a frame is scaled into.
+static void keep_buffer(void *opaque, uint8_t *data) { (void)opaque; (void)data; }
+
 static int picture(struct sx *s, uint32_t *out, int out_w, int out_h) {
     AVFrame *f = s->frame;
     if (!s->scale || s->scale_w != out_w || s->scale_h != out_h || s->scale_from_w != f->width ||
         s->scale_from_h != f->height || s->scale_fmt != f->format) {
         sws_freeContext(s->scale);
-        s->scale = sws_getContext(f->width, f->height, f->format, out_w, out_h, AV_PIX_FMT_BGRA,
-                                  SWS_BILINEAR, NULL, NULL, NULL);
-        if (!s->scale) return AVERROR(EINVAL);
+        // Turning a 4K picture into pixels is as much work as a fair part of decoding it:
+        // the scaler gets the decoder's workers too, each taking a band of rows.
+        s->scale = sws_alloc_context();
+        if (!s->scale) return AVERROR(ENOMEM);
+        av_opt_set_int(s->scale, "srcw", f->width, 0);
+        av_opt_set_int(s->scale, "srch", f->height, 0);
+        av_opt_set_int(s->scale, "src_format", f->format, 0);
+        av_opt_set_int(s->scale, "dstw", out_w, 0);
+        av_opt_set_int(s->scale, "dsth", out_h, 0);
+        av_opt_set_int(s->scale, "dst_format", AV_PIX_FMT_BGRA, 0);
+        av_opt_set_int(s->scale, "sws_flags", SWS_BILINEAR, 0);
+        av_opt_set_int(s->scale, "threads", s->video.codec ? s->video.codec->thread_count : 1, 0);
+        if (sws_init_context(s->scale, NULL, NULL) < 0) { sws_freeContext(s->scale); s->scale = NULL; return AVERROR(EINVAL); }
         s->scale_w = out_w; s->scale_h = out_h;
         s->scale_from_w = f->width; s->scale_from_h = f->height; s->scale_fmt = f->format;
+    }
+    if (s->video.codec && s->video.codec->thread_count > 1) {
+        // Only the frame calls split the rows between the scaler's workers; they write
+        // straight into the caller's pixels, wrapped (never freed) as the frame's buffer.
+        AVFrame *to = av_frame_alloc();
+        int r = to ? 0 : AVERROR(ENOMEM);
+        if (to) {
+            to->buf[0] = av_buffer_create((uint8_t *)out, (size_t)out_w * out_h * 4, keep_buffer, NULL, 0);
+            if (!to->buf[0]) r = AVERROR(ENOMEM);
+        }
+        if (r == 0) {
+            to->data[0] = (uint8_t *)out;
+            to->linesize[0] = out_w * 4;
+            to->width = out_w; to->height = out_h; to->format = AV_PIX_FMT_BGRA;
+            r = sws_scale_frame(s->scale, to, f);
+        }
+        av_frame_free(&to);
+        return r < 0 ? r : 1;
     }
     uint8_t *dst[4] = { (uint8_t *)out, NULL, NULL, NULL };
     int stride[4] = { out_w * 4, 0, 0, 0 };

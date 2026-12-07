@@ -108,9 +108,9 @@ PKG_CONFIG_LIBDIR="$PKG_LIBDIR:$SHINE/lib/pkgconfig" PKG_CONFIG_PATH= "$FFMPEG_S
   --extra-cflags="$CFLAGS" \
   --extra-ldflags="--target=x86_64-unknown-none-elf -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all" \
   --x86asmexe=nasm --enable-pic \
-  --enable-runtime-cpudetect --disable-avx512 --disable-avx512icl --disable-fma4 --disable-xop \
+  --enable-runtime-cpudetect --disable-fma4 --disable-xop \
   --disable-everything --disable-autodetect --disable-debug \
-  --disable-pthreads --disable-w32threads --disable-os2threads \
+  --enable-pthreads --disable-w32threads --disable-os2threads \
   --disable-network --disable-programs --disable-doc --disable-avdevice --disable-avfilter \
   --enable-static --disable-shared --enable-swscale --enable-swresample --enable-libdav1d --enable-libshine \
   --enable-encoder=pcm_s16le,flac,libshine --enable-muxer=wav,flac,mp3 \
@@ -124,7 +124,8 @@ PKG_CONFIG_LIBDIR="$PKG_LIBDIR:$SHINE/lib/pkgconfig" PKG_CONFIG_PATH= "$FFMPEG_S
 # Link tests always pass with no C library at configure time, so configure believes
 # in every POSIX call. Turn off what sex-libc does not offer; turn on the maths it does.
 OFF="ACCESS FCNTL GETAUXVAL GETHRTIME GETOPT GETRUSAGE GETTIMEOFDAY GLOB ISATTY LSTAT MKSTEMP MMAP
- MPROTECT NANOSLEEP PRCTL SCHED_GETAFFINITY SETRLIMIT STRERROR_R SYSCONF SYSCTL TEMPNAM USLEEP
+ MPROTECT NANOSLEEP PRCTL SCHED_GETAFFINITY SETRLIMIT STRERROR_R SYSCTL TEMPNAM USLEEP
+ PTHREAD_SETNAME_NP
  POSIX_IOCTL XMM_CLOBBERS MEMALIGN STRUCT_RUSAGE_RU_MAXRSS"
 ON="ATANF ATAN2F CBRT CBRTF COPYSIGN COSF ERF EXP2 EXP2F EXPF HYPOT ISFINITE ISINF ISNAN LDEXPF
  LLRINT LLRINTF LOG2 LOG2F LOG10F LRINT LRINTF POWF RINT ROUND ROUNDF SINF TRUNC TRUNCF"
