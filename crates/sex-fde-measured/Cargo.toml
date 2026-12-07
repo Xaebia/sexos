@@ -1,0 +1,9 @@
+[package]
+name = "sex-fde-measured"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Full-Disk Encryption (Leeloo Unlock) and TPM2 Measured-Boot PCR Verifier"
+
+[lib]
+path = "src/lib.rs"
