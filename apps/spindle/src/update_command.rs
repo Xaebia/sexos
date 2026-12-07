@@ -7,12 +7,12 @@ use crate::fs_commands::{FS, UPDATE_STATUS};
 use crate::Scrollback;
 use sex_pdx::fs as w;
 
-pub const DEFAULT_BASE: &[u8] = b"https://github.com/xirtus/sexos/releases/latest/download/";
-const NAMES: [&[u8]; 3] = [b"sexos-update.txt", b"sexos-update.sig", b"sexos-boot.img"];
-const FILES: [&[u8]; 3] = [b"/sexos-update.txt", b"/sexos-update.sig", b"/sexos-boot.img"];
+pub const DEFAULT_BASE: &[u8] = b"https://github.com/Xaebia/sexos/releases/latest/download/";
+const NAMES: [&[u8]; 4] = [b"sexos-update.txt", b"sexos-update.sig", b"sexos-update.hsig", b"sexos-boot.img"];
+const FILES: [&[u8]; 4] = [b"/sexos-update.txt", b"/sexos-update.sig", b"/sexos-update.hsig", b"/sexos-boot.img"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Stage { Idle, Index, Sig, Check, Image, Apply }
+enum Stage { Idle, Index, Sig, HybridSig, Check, Image, Apply }
 pub struct Update { stage: Stage, base: [u8; 400], base_len: usize, asked: bool }
 pub static mut UPDATE: Update = Update { stage: Stage::Idle, base: [0; 400], base_len: 0, asked: false };
 
@@ -35,14 +35,15 @@ impl Update {
         let (b, n, f) = (&self.base[..self.base_len], NAMES[which], FILES[which]);
         let mut at = 0;
         for part in [b, n, b" ", f] { line[at..at + part.len()].copy_from_slice(part); at += part.len(); }
-        self.stage = [Stage::Index, Stage::Sig, Stage::Image][which];
-        if which == 2 { sb.push(b"Downloading the system image. It takes a while; the terminal keeps working."); }
+        self.stage = [Stage::Index, Stage::Sig, Stage::HybridSig, Stage::Image][which];
+        if which == 3 { sb.push(b"Downloading the system image. It takes a while; the terminal keeps working."); }
         unsafe { FETCH.start(&line[..at], sb, |p, o| { let k = p.len(); if k > o.len() { return None; } o[..k].copy_from_slice(p); Some(k) }); }
         if unsafe { !FETCH.busy() } { self.stop(sb, "the download could not start"); }
     }
     fn ask(&mut self, apply: bool, sb: &mut Scrollback) -> bool {
-        let paths: &[&[u8]] = if apply { &FILES } else { &FILES[..2] };
-        unsafe { FS.start_update(paths, sb) }
+        let paths: [&[u8]; 3] = [FILES[0], FILES[1], FILES[3]];
+        let slice: &[&[u8]] = if apply { &paths } else { &paths[..2] };
+        unsafe { FS.start_update(slice, sb) }
     }
     fn stop(&mut self, sb: &mut Scrollback, why: &str) {
         let mut t = [0u8; 120];
@@ -58,12 +59,16 @@ impl Update {
     pub fn step(&mut self, sb: &mut Scrollback) -> bool {
         match self.stage {
             Stage::Idle => false,
-            Stage::Index | Stage::Sig | Stage::Image => {
+            Stage::Index | Stage::Sig | Stage::HybridSig | Stage::Image => {
                 if unsafe { FETCH.busy() } { return false; }
-                if unsafe { FETCH.result } != Some(true) { self.stop(sb, "a download failed"); return true; }
+                let ok = unsafe { FETCH.result } == Some(true);
+                // Hybrid signature (.hsig) is optional while legacy servers transition; Files
+                // enforces it whenever a hybrid release key is pinned.
+                if !ok && self.stage != Stage::HybridSig { self.stop(sb, "a download failed"); return true; }
                 match self.stage {
                     Stage::Index => self.fetch(1, sb),
-                    Stage::Sig => { self.stage = Stage::Check; self.asked = false; }
+                    Stage::Sig => self.fetch(2, sb),
+                    Stage::HybridSig => { self.stage = Stage::Check; self.asked = false; }
                     _ => { self.stage = Stage::Apply; self.asked = false; }
                 }
                 true
@@ -78,7 +83,7 @@ impl Update {
                 let Some(status) = (unsafe { UPDATE_STATUS }) else { return false };
                 unsafe { UPDATE_STATUS = None; }
                 match (self.stage, status) {
-                    (Stage::Check, w::OK) => self.fetch(2, sb),
+                    (Stage::Check, w::OK) => self.fetch(3, sb),
                     (Stage::Apply, w::OK) => { sex_pdx::serial_record!("[spindle.update.done]"); self.stage = Stage::Idle; }
                     _ => self.stage = Stage::Idle,
                 }

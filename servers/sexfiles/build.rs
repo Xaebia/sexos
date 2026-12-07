@@ -109,4 +109,14 @@ fn release_key() {
         panic!("release key must be 64 hex digits (an Ed25519 public key), got {key:?}");
     }
     println!("cargo:rustc-env=SEXOS_RELEASE_KEY_HEX={key}");
+    // Optional hybrid CNSA 2.0 (Ed25519 + ML-DSA-87) release public key (5248 hex digits).
+    println!("cargo:rerun-if-env-changed=SEXOS_HYBRID_RELEASE_KEY");
+    let hfile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../keys/release-hybrid.pub");
+    println!("cargo:rerun-if-changed={}", hfile.display());
+    let hkey = std::env::var("SEXOS_HYBRID_RELEASE_KEY").ok().or_else(|| std::fs::read_to_string(&hfile).ok()).unwrap_or_default();
+    let hkey: String = hkey.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<String>().trim().to_string();
+    if !hkey.is_empty() && (hkey.len() != 5248 || !hkey.bytes().all(|b| b.is_ascii_hexdigit())) {
+        panic!("hybrid release key must be 5248 hex digits (Ed25519+ML-DSA-87), got len {}", hkey.len());
+    }
+    println!("cargo:rustc-env=SEXOS_HYBRID_RELEASE_KEY_HEX={hkey}");
 }
