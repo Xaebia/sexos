@@ -502,8 +502,15 @@ pub fn idle() {
     if tickless {
         let now = crate::apic::sync_ticks();
         let earliest = crate::scheduler::earliest_self_wait_deadline();
+        let local_deferred = if core == 0 {
+            crate::program_workers::earliest_deadline()
+        } else if core as u32 == crate::smp::guest_core() {
+            crate::program_records::earliest_deadline()
+        } else {
+            u64::MAX
+        };
         let max_ms = if core == 0 { 50 } else { 100 };
-        let sleep_ms = sex_kernel_rules::self_wait::tickless_sleep_ms(now, earliest, u64::MAX, max_ms);
+        let sleep_ms = sex_kernel_rules::self_wait::tickless_sleep_ms(now, earliest, local_deferred, max_ms);
         crate::apic::arm_oneshot_ms(sleep_ms);
     }
     let tsc0 = if tickless { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
