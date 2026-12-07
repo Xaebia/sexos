@@ -1,0 +1,8 @@
+[package]
+name = "sex-perf-trace"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "On-device no_std PMU profiler ring buffer, exact integer percentile engine, boot critical-path waterfall analyzer, and SXPT v1 binary trace exporter for SexOS"
+
+[dependencies]
