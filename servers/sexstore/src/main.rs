@@ -326,16 +326,9 @@ fn store_validate_value(key: u32, value: u64) -> bool {
 
 // ── E13: CRC helpers (no_std, no lookup tables) ──────────────────────────────
 
-/// CRC-32C (Castagnoli) bit-by-bit. Polynomial 0x1EDC6F41, reversed 0x82F63B78.
+/// CRC-32C (Castagnoli). Polynomial 0x1EDC6F41, reversed 0x82F63B78.
 fn crc32c(buf: &[u8]) -> u32 {
-    let mut crc = 0xFFFFFFFFu32;
-    for &b in buf {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0x82F63B78 } else { crc >> 1 };
-        }
-    }
-    !crc
+    sex_disk::crc32::crc32c(buf)
 }
 
 /// CRC-16-IBM bit-by-bit. Polynomial 0x8005, initial 0x0000, no XOR out.
