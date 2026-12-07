@@ -961,7 +961,15 @@ where
                             let stream: &'static [u8] = Box::leak(body.into_boxed_slice());
                             let outer = mem::take(&mut *self.context_stack.lock());
                             let res = self.load_table(stream);
-                            let _ = mem::replace(&mut *self.context_stack.lock(), outer);
+                            let abandoned = mem::replace(&mut *self.context_stack.lock(), outer);
+                            if !abandoned.is_empty() {
+                                let mut namespace = self.namespace.lock();
+                                for frame in abandoned.iter().rev() {
+                                    if let Some(scope) = frame.method_scope() {
+                                        let _ = namespace.remove_level(scope);
+                                    }
+                                }
+                            }
                             if res.is_ok() {
                                 handle = 1;
                             }
