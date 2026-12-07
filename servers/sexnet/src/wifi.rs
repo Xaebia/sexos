@@ -125,6 +125,8 @@ pub struct Wifi {
     /// line says it: Spindle's `wifi` shows it (`wifi_status::WHY`), since the boot
     /// log may have moved past that line by the time anyone asks.
     why: Why,
+    /// True when MSI-X interrupt registers (`0x2800..`) are armed rather than legacy/MSI `CSR_INT`.
+    irq_msix: bool,
 }
 
 /// The newest failure's text, cut at `ws::WHY_BYTES`.
@@ -354,7 +356,7 @@ impl Wifi {
         sex_pdx::serial_record!("[wifi.prepared] pool={} used={} rx_pages={} bus={:#x}",
             dma.length, bringup.layout.end, context::RX_BUFFERS, bus);
         Some(Wifi { mmio, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, link: None, rx: RxQueue::EMPTY, finished: false,
-            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE })
+            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE, irq_msix: false })
     }
 
     /// True while the chip is busy (starting, scanning, joining) or recovering.
@@ -504,6 +506,7 @@ impl Wifi {
     /// Stops the chip and starts it again from the beginning; a scan follows its init.
     fn restart(&mut self, now_ticks: u64) {
         self.restart_at = None;
+        self.irq_msix = false;
         let stopped = csr::stop(&mut self.mmio);
         self.init = None; self.last_init = None; self.scan = None; self.join = None; self.assoc = None; self.rsna = None;
         self.link = None; self.rx = RxQueue::EMPTY; self.joined_bss = None; self.dhcp_ip = None;
@@ -596,6 +599,7 @@ impl Wifi {
         if !on {
             if !self.enabled { return; }
             self.enabled = false;
+            self.irq_msix = false;
             let _ = csr::stop(&mut self.mmio);
             self.init = None; self.last_init = None; self.scan = None;
             self.join = None; self.assoc = None; self.rsna = None;
@@ -868,6 +872,24 @@ impl Wifi {
     pub fn link_up(&self) -> bool { self.link.as_ref().is_some_and(|l| l.up()) }
     pub fn link_mac(&self) -> Option<[u8; 6]> { self.link.as_ref().map(|l| l.me()) }
     pub fn link_ready(&self) -> bool { self.link.as_ref().is_some_and(|l| l.ready()) }
+    pub fn has_rx_queued(&self) -> bool { self.rx.count > 0 }
+
+    /// Arms MSI-X (`msix = true`) or MSI (`msix = false`) interrupts on the chip.
+    pub fn arm_interrupts(&mut self, msix: bool) -> bool {
+        if msix && self.mmio.length < csr::CSR_MSIX_MIN_BAR_BYTES { return false; }
+        let ok = csr::enable_interrupts(&mut self.mmio, self.bringup.boot.chip.family, msix);
+        if ok { self.irq_msix = msix; }
+        ok
+    }
+    /// Masks and clears chip interrupts.
+    pub fn disarm_interrupts(&mut self) {
+        csr::disarm_interrupts(&mut self.mmio, self.irq_msix);
+        self.irq_msix = false;
+    }
+    /// Acknowledges pending chip interrupt causes and clears MSI-X automask.
+    pub fn acknowledge_interrupts(&mut self) {
+        let _ = csr::acknowledge_interrupts(&mut self.mmio, self.irq_msix);
+    }
     /// Logs the link's counters now (`[wifi.link.now]`, `[wifi.link.now2]`): Spindle's
     /// `wifi` shows them, since typing alone can push older lines out of the log's tail.
     pub fn log_link_now(&self) {
@@ -949,7 +971,7 @@ impl Wifi {
     /// Reads the air into the receive queue, then offers queued frames, oldest
     /// first, to `submit` (the IP stack) until it refuses one; each leaves the queue
     /// when taken. Returns whether a frame was taken. Logs a link loss.
-    pub fn link_receive(&mut self, mut submit: impl FnMut(&[u8]) -> bool) -> bool {
+    pub fn link_receive(&mut self, now_ticks: u64, mut submit: impl FnMut(&[u8]) -> bool) -> bool {
         let (Some(l), Some(i)) = (self.link.as_mut(), self.init.as_mut()) else { return false };
         let before = (l.received, l.dropped);
         let keys = (l.rekey_messages, l.rekeyed);
@@ -964,7 +986,7 @@ impl Wifi {
         // SAFETY: sexnet runs one thread, and only this link touches BA_SLOTS.
         let slots = unsafe { &mut *core::ptr::addr_of_mut!(BA_SLOTS) };
         let (t0, had) = (tsc(), q.count as u64 + q.overflow);
-        let up = l.poll_with(&mut self.bringup, &mut i.cmdq, &mut self.mmio, &mut self.pool, sex_pdx::get_ticks() * 1000, Some(slots), |frame| {
+        let up = l.poll_with(&mut self.bringup, &mut i.cmdq, &mut self.mmio, &mut self.pool, now_ticks * 1000, Some(slots), |frame| {
             // Frames to us alone (not broadcast or multicast): on the x17 none were seen.
             if frame[0] & 1 == 0 {
                 q.unicast_in += 1;
