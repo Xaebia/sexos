@@ -1,0 +1,9 @@
+[package]
+name = "sex-collar-net"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Collar per-app default-deny firewall, kill-switch WireGuard policy engine, and Keyholder capability broker"
+
+[lib]
+path = "src/lib.rs"
