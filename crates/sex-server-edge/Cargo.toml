@@ -1,0 +1,8 @@
+[package]
+name = "sex-server-edge"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "SexOS Server zero-dependency no_std edge stack: L7 reverse proxy, ACME auto-cert, and local DNS resolver"
+
+[dependencies]
