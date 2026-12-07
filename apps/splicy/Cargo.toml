@@ -14,6 +14,7 @@ default = ["sexos"]
 sexos = ["dep:sex-pdx", "dep:sex-app", "dep:sex-media"]
 
 [dependencies]
+crc32fast = { version = "1.5.4", default-features = false }
 sex-splice = { path = "../../crates/sex-splice" }
 sex-office = { path = "../../crates/sex-office" }
 sex-pdx = { path = "../../crates/sex-pdx", optional = true }

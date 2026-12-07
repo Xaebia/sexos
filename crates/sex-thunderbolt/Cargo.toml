@@ -6,3 +6,4 @@ license = "GPL-3.0-only"
 description = "Thunderbolt 4 / USB4 host (Intel NHI) driver core for SexOS: rings, control frames, firmware connection manager"
 
 [dependencies]
+sex-disk = { path = "../sex-disk" }
