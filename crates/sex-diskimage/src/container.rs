@@ -373,14 +373,7 @@ impl Vhd {
 
 /// CRC-32C (Castagnoli), as VHDX checksums its headers.
 pub fn crc32c(data: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &b in data {
-        c ^= b as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 };
-        }
-    }
-    !c
+    sex_disk::crc32::crc32c(data)
 }
 
 const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
