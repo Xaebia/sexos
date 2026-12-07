@@ -22,4 +22,4 @@ Batch 1b of the approved dead-switch retirement series (archived at tag `archive
 ## Verification
 - `cargo check -p sexstore -p sexbell -p sexinput -p silkbar --target x86_64-sex.json -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem`: **passed** (0 errors).
 - `python3 scripts/self_wait_pin.py check`: **passed** (`every self-wait pin matches the tree`).
-- `x17` check added in `scripts/x17/checks/pr-<N>.toml` covering `sexbell` hotswap, live desktop/silkbar screenshot, and `crashes`.
+- `x17` check added in `scripts/x17/checks/pr-1298.toml` covering `sexbell` hotswap, live desktop/silkbar screenshot, and `crashes`.
