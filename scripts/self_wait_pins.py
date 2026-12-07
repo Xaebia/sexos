@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'apps/spindle/src/main.rs', 'f005173b49f0e553d51d9b11cbf61ce979ca1d76925058c6ff53c622df1560d7'),  # Main loop sleeps via bounded sys_wait_self_ticks(1..=64) computed from earliest subsystem timer and wakes immediately on any incoming PDX message, 2026-12-07
+
     ('timed', 'apps/spindle/src/main.rs', '2732ab771350b7fba1b396d809b1241de32fccd0b82f738115b6c77f9c535634'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) (keeping TETHER.in_call() on fast path) and wakes immediately on any incoming PDX message, 2026-12-07
 
     ('timed', 'apps/spindle/src/main.rs', 'bf930e96656c92a84e5871b5ac8d2cad77d78ae7b3c427cbe8a98a0a7be08a79'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) and wakes immediately on any incoming PDX message, 2026-12-07

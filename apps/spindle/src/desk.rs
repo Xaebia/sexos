@@ -41,6 +41,15 @@ impl Desk {
     pub fn wake(&mut self) { self.wake = true; }
     /// Whorl should keep stepping rather than sleep until a message.
     pub fn busy(&self) -> bool { self.wake || self.phase != Phase::Idle }
+    /// Ticks until `DESK` next needs a turn, or `None` when idle.
+    pub fn next_wait_ms(&self, now: u64) -> Option<u64> {
+        if self.wake { return Some(2); }
+        match self.phase {
+            Phase::Idle => None,
+            Phase::Asking | Phase::Sending | Phase::Ending => Some(64),
+            Phase::Running => Some(self.last_output.saturating_add(QUIET_MS).saturating_sub(now).clamp(1, 64)),
+        }
+    }
 
     /// One step. `files_free`: nothing else of Whorl's uses Files now; `settled`: nothing a
     /// command started is still working. `run` runs a line as if typed, true if known.

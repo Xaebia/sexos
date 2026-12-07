@@ -159,9 +159,8 @@ impl Play {
     }
 
     /// Advances WAV reading and paced `OP_BELL_PCM` streaming. Returns true if scrollback changed.
-    pub fn step(&mut self, sb: &mut Scrollback) -> bool {
+    pub fn step(&mut self, sb: &mut Scrollback, now: u64) -> bool {
         if self.phase == Phase::Idle { return false; }
-        let now = sex_pdx::get_ticks();
         match self.phase {
             Phase::Idle => false,
             Phase::ReadHeader => {
