@@ -20,6 +20,7 @@ static WAKES:AtomicUsize=AtomicUsize::new(0);
 #[macro_export]macro_rules! serial_println{($($arg:tt)*)=>{{let _=format_args!($($arg)*);}};}
 #[path="../crates/sex-program-rules/src/app_resource_state.rs"]mod app_resource_state;
 #[path="../crates/sex-program-rules/src/app_catalog_state.rs"]mod app_catalog_state;
+#[path="../crates/sex-kernel-rules/src/app_quotas.rs"]mod app_quotas;
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;
 #[path="../crates/sex-pdx/src/organs.rs"]pub mod organs;
 #[path="../kernel/src/capability_slot.rs"]mod capability_slot;
