@@ -322,6 +322,143 @@ pub const BYTE_OPS: u32 = 64;
 /// script they took seconds on a large response.
 pub const OP_UTF8_DECODE: u32 = 90;
 pub const OP_UTF8_ENCODE: u32 = 91;
+pub const OP_TO_FIXED: u32 = 92;
+
+/// Exact ECMA-262 §21.1.3.3 `Number.prototype.toFixed` (half away from zero) for finite
+/// `|x| < 1e21` and `0 <= f <= 100`. Works around musl/quickjs.wasm's round-to-even `snprintf`.
+pub fn format_to_fixed(x: f64, f: usize) -> String {
+    if x == 0.0 {
+        let mut s = String::with_capacity(f + 2);
+        s.push('0');
+        if f > 0 {
+            s.push('.');
+            for _ in 0..f { s.push('0'); }
+        }
+        return s;
+    }
+    let neg = x.is_sign_negative();
+    let bits = x.abs().to_bits();
+    let raw_exp = ((bits >> 52) & 0x7FF) as i32;
+    let raw_frac = bits & ((1u64 << 52) - 1);
+    let (mut m, mut e): (u64, i32) = if raw_exp == 0 {
+        (raw_frac, 1 - 1023 - 52)
+    } else {
+        ((1u64 << 52) | raw_frac, raw_exp - 1023 - 52)
+    };
+    let tz = m.trailing_zeros();
+    m >>= tz;
+    e += tz as i32;
+
+    // Represent big unsigned integer in little-endian base 2^32 limbs.
+    let mut limbs: Vec<u32> = alloc::vec![m as u32, (m >> 32) as u32];
+    while limbs.len() > 1 && *limbs.last().unwrap() == 0 { limbs.pop(); }
+    let mul_u32 = |v: &mut Vec<u32>, k: u32| {
+        let mut carry = 0u64;
+        for d in v.iter_mut() {
+            let p = (*d as u64) * (k as u64) + carry;
+            *d = p as u32;
+            carry = p >> 32;
+        }
+        if carry != 0 { v.push(carry as u32); }
+    };
+    let shl_bits = |v: &mut Vec<u32>, n: usize| {
+        let words = n / 32;
+        let rem = n % 32;
+        if rem != 0 {
+            let mut carry = 0u32;
+            for d in v.iter_mut() {
+                let next = *d >> (32 - rem);
+                *d = (*d << rem) | carry;
+                carry = next;
+            }
+            if carry != 0 { v.push(carry); }
+        }
+        if words != 0 {
+            let mut out = alloc::vec![0u32; words];
+            out.extend_from_slice(v);
+            *v = out;
+        }
+    };
+    let add_bit = |v: &mut Vec<u32>, bit: usize| {
+        let w = bit / 32;
+        let b = bit % 32;
+        if v.len() <= w { v.resize(w + 1, 0); }
+        let mut carry = 1u64 << b;
+        for d in v[w..].iter_mut() {
+            let s = (*d as u64) + carry;
+            *d = s as u32;
+            carry = s >> 32;
+            if carry == 0 { break; }
+        }
+        if carry != 0 { v.push(carry as u32); }
+    };
+    let shr_bits = |v: &mut Vec<u32>, n: usize| {
+        let words = n / 32;
+        let rem = n % 32;
+        if words >= v.len() { v.clear(); v.push(0); return; }
+        v.drain(0..words);
+        if rem != 0 {
+            let mut carry = 0u32;
+            for d in v.iter_mut().rev() {
+                let next = *d << (32 - rem);
+                *d = (*d >> rem) | carry;
+                carry = next;
+            }
+        }
+        while v.len() > 1 && *v.last().unwrap() == 0 { v.pop(); }
+    };
+
+    // Multiply by 10^f in chunks of 10^9.
+    let mut rem_f = f;
+    while rem_f >= 9 { mul_u32(&mut limbs, 1_000_000_000); rem_f -= 9; }
+    if rem_f > 0 { mul_u32(&mut limbs, 10u32.pow(rem_f as u32)); }
+
+    if e >= 0 {
+        shl_bits(&mut limbs, e as usize);
+    } else {
+        let shift = (-e) as usize;
+        // Round half away from zero: add 2^(shift - 1), then >> shift.
+        add_bit(&mut limbs, shift - 1);
+        shr_bits(&mut limbs, shift);
+    }
+
+    // Convert big-uint limbs to decimal string.
+    let is_zero = limbs.len() == 1 && limbs[0] == 0;
+    let mut rev_digits = Vec::new();
+    if is_zero {
+        rev_digits.push(b'0');
+    } else {
+        while !(limbs.len() == 1 && limbs[0] == 0) {
+            let mut rem = 0u64;
+            for d in limbs.iter_mut().rev() {
+                let cur = (rem << 32) | (*d as u64);
+                *d = (cur / 1_000_000_000) as u32;
+                rem = cur % 1_000_000_000;
+            }
+            while limbs.len() > 1 && *limbs.last().unwrap() == 0 { limbs.pop(); }
+            let more = !(limbs.len() == 1 && limbs[0] == 0);
+            let mut r = rem as u32;
+            for _ in 0..9 {
+                rev_digits.push(b'0' + (r % 10) as u8);
+                r /= 10;
+                if !more && r == 0 { break; }
+            }
+        }
+    }
+    rev_digits.reverse();
+    while rev_digits.len() <= f { rev_digits.insert(0, b'0'); }
+    let mut out = String::with_capacity(rev_digits.len() + 2);
+    if neg && !is_zero { out.push('-'); }
+    if f == 0 {
+        out.push_str(core::str::from_utf8(&rev_digits).unwrap());
+    } else {
+        let split = rev_digits.len() - f;
+        out.push_str(core::str::from_utf8(&rev_digits[..split]).unwrap());
+        out.push('.');
+        out.push_str(core::str::from_utf8(&rev_digits[split..]).unwrap());
+    }
+    out
+}
 
 /// The engine's own ops; `None` when `op` is the page's.
 fn engine_op(op: u32, args: &[&[u8]]) -> Option<Option<Vec<u8>>> {
@@ -339,6 +476,14 @@ fn engine_op(op: u32, args: &[&[u8]]) -> Option<Option<Vec<u8>>> {
                 } else { out.push(b[i]); i += 1; }
             }
             Some(Some(out))
+        }
+        OP_TO_FIXED => {
+            let raw = args.first().copied().unwrap_or(b"");
+            let f_bytes = args.get(1).copied().unwrap_or(b"0");
+            if raw.len() != 8 { return Some(None); }
+            let x = f64::from_le_bytes(raw.try_into().unwrap());
+            let f = core::str::from_utf8(f_bytes).ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0).min(100);
+            Some(Some(format_to_fixed(x, f).into_bytes()))
         }
         _ => None,
     }

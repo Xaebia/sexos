@@ -24,6 +24,52 @@ const SHIM: &str = r#"(function () {
   const H = globalThis.__host;
   const S = globalThis.String;
   delete globalThis.__host;
+  {
+    const origToFixed = Number.prototype.toFixed;
+    const f64Buf = new Float64Array(1);
+    const f64Bytes = new Uint8Array(f64Buf.buffer);
+    Number.prototype.toFixed = function toFixed(fractionDigits) {
+      const x = Number.prototype.valueOf.call(this);
+      let f = fractionDigits === undefined ? 0 : Math.trunc(Number(fractionDigits));
+      if (Number.isNaN(f)) f = 0;
+      if (f < 0 || f > 100) throw new RangeError('toFixed() digits argument must be between 0 and 100');
+      if (!Number.isFinite(x) || Math.abs(x) >= 1e21) return origToFixed.call(x, f);
+      f64Buf[0] = x;
+      return H(92, f64Bytes.buffer, '' + f);
+    };
+    Number.prototype.toLocaleString = function toLocaleString() {
+      const x = Number.prototype.valueOf.call(this);
+      if (!Number.isFinite(x) || Math.abs(x) >= 1e21) return S(x);
+      let s = x.toFixed(3);
+      if (s.indexOf('.') >= 0) s = s.replace(/\.?0+$/, '');
+      if (s === '-0') s = '0';
+      const neg = s.startsWith('-');
+      const body = neg ? s.slice(1) : s;
+      const dot = body.indexOf('.');
+      const intPart = dot >= 0 ? body.slice(0, dot) : body;
+      const fracPart = dot >= 0 ? body.slice(dot) : '';
+      let grouped = '';
+      for (let i = 0; i < intPart.length; i++) {
+        if (i > 0 && (intPart.length - i) % 3 === 0) grouped += ',';
+        grouped += intPart[i];
+      }
+      return (neg ? '-' : '') + grouped + fracPart;
+    };
+    String.prototype.localeCompare = function localeCompare(other) {
+      const a = S(this), b = S(other);
+      const al = a.toLowerCase(), bl = b.toLowerCase();
+      if (al < bl) return -1;
+      if (al > bl) return 1;
+      for (let i = 0; i < a.length && i < b.length; i++) {
+        if (a[i] !== b[i]) {
+          const aLower = a[i] === al[i], bLower = b[i] === bl[i];
+          if (aLower !== bLower) return aLower ? -1 : 1;
+          return a.charCodeAt(i) < b.charCodeAt(i) ? -1 : 1;
+        }
+      }
+      return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+    };
+  }
   const write = (...a) => {
     let s = '';
     for (let i = 0; i < a.length; i++) s += S(a[i]);

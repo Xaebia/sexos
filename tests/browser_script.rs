@@ -141,7 +141,8 @@ fn null_undefined_typeof_and_to_fixed() {
     assert_eq!(out("var a; document.write(a)").unwrap(), "undefined");
     assert_eq!(out("var n = null; document.write(n, ' ', n == undefined, ' ', n === undefined, ' ', n === null, ' ', n + 1, ' ', !n)").unwrap(), "null true false true 1 true");
     assert_eq!(out("document.write(typeof 1, typeof 'x', typeof true, typeof undefined, typeof nothing, typeof null, typeof [1], typeof {a: 1})").unwrap(), "numberstringbooleanundefinedundefinedobjectobjectobject");
-    assert_eq!(out("document.write((3.14159).toFixed(2), ' ', (2.5).toFixed(0), ' ', (-1.005).toFixed(2), ' ', (1e-7).toFixed(3), ' ', (12).toFixed(1), ' ', (0.000001).toFixed(7))").unwrap(), "3.14 2 -1.00 0.000 12.0 0.0000010");
+    assert_eq!(out("document.write((3.14159).toFixed(2), ' ', (2.5).toFixed(0), ' ', (-1.005).toFixed(2), ' ', (1e-7).toFixed(3), ' ', (12).toFixed(1), ' ', (0.000001).toFixed(7))").unwrap(), "3.14 3 -1.00 0.000 12.0 0.0000010");
+    assert_eq!(out("document.write((1.005).toFixed(2), ' ', (1.45).toFixed(1), ' ', (-2.5).toFixed(0), ' ', (2.25).toFixed(1))").unwrap(), "1.00 1.4 -3 2.3");
     assert_eq!(out("var x = 1.23456; document.write(x.toFixed(4))").unwrap(), "1.2346");
     assert_eq!(out("document.write(JSON.stringify({a: null, b: [null, 1]}))").unwrap(), "{\"a\":null,\"b\":[null,1]}");
 }
@@ -368,9 +369,9 @@ fn sets_maps_and_assignment_expressions() {
 
 #[test]
 fn number_formatting_regex_exec_and_object_helpers() {
-    assert_eq!(out("document.write((1234.5).toLocaleString(), ' ', (-1234567.891).toLocaleString(), ' ', (0.0004).toLocaleString(), ' ', (12.345).toPrecision(3), ' ', (123456).toPrecision(2), ' ', (0.000001234).toPrecision(2), ' ', (9.99).toPrecision(2), ' ', (0).toPrecision(3))").unwrap(), "1234.5 -1234567.891 0.0004 12.3 1.2e+5 0.0000012 10 0.00");
+    assert_eq!(out("document.write((1234.5).toLocaleString(), ' ', (-1234567.891).toLocaleString(), ' ', (0.0004).toLocaleString(), ' ', (12.345).toPrecision(3), ' ', (123456).toPrecision(2), ' ', (0.000001234).toPrecision(2), ' ', (9.99).toPrecision(2), ' ', (0).toPrecision(3))").unwrap(), "1,234.5 -1,234,567.891 0 12.3 1.2e+5 0.0000012 10 0.00");
     assert_eq!(out(r"var re = /(\w)(\d)/g; var m; var t = ''; while ((m = re.exec('a1 b2')) !== null) t += m[1] + re.lastIndex; document.write(t, re.lastIndex, ' ', /x(y)/.exec('axy'), ' ', [...'a1b2'.matchAll(/(\w)(\d)/g)].map(m => m[2]).join('+'))").unwrap(), "a2b50 xy,y 1+2");
-    assert_eq!(out("document.write('b'.localeCompare('a'), ['b', 'a', 'C', 'A'].sort((x, y) => x.localeCompare(y)))").unwrap(), "1A,C,a,b");
+    assert_eq!(out("document.write('b'.localeCompare('a'), ['b', 'a', 'C', 'A'].sort((x, y) => x.localeCompare(y)))").unwrap(), "1a,A,b,C");
     assert_eq!(out("var o = Object.freeze({a: 1}); try { o.a = 2; } catch (e) {} try { o.b = 3; } catch (e) {} var a = [7, 8]; var t = ''; for (const [i, v] of a.entries()) t += i + '' + v; document.write(o.a, o.b, Object.isFrozen(o), ' ', Number.MAX_SAFE_INTEGER, ' ', t, [...a.keys()], ' ', ({a: 1}).hasOwnProperty('a'), Object.hasOwn({k: 0}, 'z'))").unwrap(), "1undefinedtrue 9007199254740991 07180,1 truefalse");
 }
 
