@@ -23,4 +23,4 @@ Retires the dead historical `SEXNET_PROOF_PROFILE_ENABLED` e1000/ARP/ICMP/UDP/TC
 - `cargo test --manifest-path tools/sexbuild/Cargo.toml`: **15 passed, 0 failed** (including `pipeline_guard_passes_on_real_repo` and `all_three_checks_pass_on_real_repository`).
 - `python3 scripts/tests/test_nic_discovery.py`: **3 passed, 0 failed**.
 - `python3 scripts/self_wait_pin.py check`: **passed** (`every self-wait pin matches the tree`).
-- `x17` check added in `scripts/x17/checks/pr-<N>.toml` covering DHCP (`net`), DNS + HTTPS fetch (`fetch https://example.com/`), and tether staying up (`shot` + `crashes`).
+- `x17` check added in `scripts/x17/checks/pr-1293.toml` covering DHCP (`net`), DNS + HTTPS fetch (`fetch https://example.com/`), and tether staying up (`shot` + `crashes`).
