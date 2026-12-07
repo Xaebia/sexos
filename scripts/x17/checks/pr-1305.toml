@@ -1,0 +1,23 @@
+# PR 1305: Batch 1f — retire 10 zero-ref proof switches in servers/sexfiles.
+# Verifies boot markers, Files/Shell status, desktop render, and zero crashes.
+name = "pr-1305"
+about = "Batch 1f (sexfiles): boot markers, status up, desktop rendered, no crashes"
+proof = "P3"
+
+[[step]]
+send = "score boot"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "status"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "pr-1305-desktop.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexfiles', 'silk-shell']
