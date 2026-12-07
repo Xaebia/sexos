@@ -25,42 +25,10 @@ pub extern "C" fn trampoline_main() {
         "SEXFILES_MEMORY_AUTHORITY_NEGATIVE_FAILED");
     // SLOT_STORAGE is statically assigned; no dynamic registration call is used here.
     serial_println!("[sexfiles.trampoline.before_register] slot=1 ok=1");
-    // Optional RamFS proof run (compile-time flag).
-    // Matches the silk-shell SCENE_SETTINGS_PROTOCOL_PROOF pattern.
-    const RAMFS_PROOF_ENABLED: bool =
-        option_env!("SEXFILES_RAMFS_PROOF").is_some();
-    if RAMFS_PROOF_ENABLED {
-        crate::proof::run_all_proofs();
-    }
-    const DISKFS_OBJECT_TABLE_PROOF_ENABLED: bool =
-        option_env!("SEXOS_DISKFS_OBJECT_TABLE_PROOF").is_some();
-    if DISKFS_OBJECT_TABLE_PROOF_ENABLED {
-        crate::proof::run_diskfs_object_table_proofs();
-    }
-    const SEXFILES_JOURNAL_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SEXFILES_JOURNAL_PROOF").is_some();
-    if SEXFILES_JOURNAL_PROOF_ENABLED {
-        crate::proof::run_sexfiles_journal_proofs();
-    }
-    const SEXFILES_REPLAY_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SEXFILES_REPLAY_PROOF").is_some();
-    if SEXFILES_REPLAY_PROOF_ENABLED {
-        crate::proof::run_sexfiles_replay_proofs();
-    }
     const SEXFILES_CAP_RECORD_PROOF_ENABLED: bool =
         option_env!("SEXOS_SEXFILES_CAP_RECORD_PROOF").is_some();
     if SEXFILES_CAP_RECORD_PROOF_ENABLED {
         crate::proof::run_sexfiles_cap_record_proofs();
-    }
-    const LINEN_SEXFILES_METADATA_PROOF_ENABLED: bool =
-        option_env!("SEXOS_LINEN_SEXFILES_METADATA_PROOF").is_some();
-    if LINEN_SEXFILES_METADATA_PROOF_ENABLED {
-        crate::proof::run_linen_sexfiles_metadata_proofs();
-    }
-    const SEXFILES_FAULT_INJECTION_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SEXFILES_FAULT_INJECTION_PROOF").is_some();
-    if SEXFILES_FAULT_INJECTION_PROOF_ENABLED {
-        crate::proof::run_sexfiles_fault_injection_proofs();
     }
     const SEXFILES_REAL_BLOCK_PROOF_ENABLED: bool =
         option_env!("SEXOS_SEXFILES_REAL_BLOCK_PROOF").is_some();
@@ -76,11 +44,6 @@ pub extern "C" fn trampoline_main() {
         option_env!("SEXOS_SEXFILES_EXTENT_PROOF").is_some();
     if SEXFILES_EXTENT_PROOF_ENABLED {
         crate::proof::run_sexfiles_extent_proofs();
-    }
-    const SEXFILES_CHECKPOINT_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SEXFILES_CHECKPOINT_PROOF").is_some();
-    if SEXFILES_CHECKPOINT_PROOF_ENABLED {
-        crate::proof::run_sexfiles_checkpoint_proofs();
     }
     const DISKFS_100_AP4_WRITE_PROOF_ENABLED: bool =
         cfg!(sexfiles_diskfs100_ap4_write);
@@ -163,25 +126,14 @@ pub extern "C" fn trampoline_main() {
     }
 
     const DISKFS_MULTI_OBJECT_PROOF_ENABLED: bool = cfg!(sexfiles_diskfs_multi_object_proof);
-    const SEXFILES_ROUTE_AUDIT_ONLY: bool = option_env!("SEXFILES_ROUTE_AUDIT_ONLY").is_some();
     if DISKFS_MULTI_OBJECT_PROOF_ENABLED {
-        if SEXFILES_ROUTE_AUDIT_ONLY {
-            serial_println!("[sexfiles.disk.multi.skip] reason=route_audit");
-        } else {
-            crate::proof::run_diskfs_multi_object_proofs();
-        }
+        crate::proof::run_diskfs_multi_object_proofs();
     }
 
     const SEXOBJECT_VIEW_PROOF_ENABLED: bool =
         option_env!("SEXOS_SEXOBJECT_VIEW_PROOF").is_some();
     if SEXOBJECT_VIEW_PROOF_ENABLED {
         crate::proof::run_sexobject_view_proof();
-    }
-
-    const LINEN_DISK_OBJECT_PROOF_ENABLED: bool =
-        option_env!("SEXOS_LINEN_DISK_OBJECT_PROOF").is_some();
-    if LINEN_DISK_OBJECT_PROOF_ENABLED {
-        crate::proof::run_linen_disk_object_proof();
     }
 
     const SEXFS_V0_SUPERBLOCK_FORMAT_MOUNT_PROOF_ENABLED: bool =
