@@ -8,6 +8,7 @@
 //! host tests in `tests/` include these files directly and run them without one.
 #![cfg_attr(not(test), no_std)]
 
+pub mod acpi_tables;
 pub mod boot_frame_reservations;
 pub mod console_font;
 pub mod fault_transaction;
