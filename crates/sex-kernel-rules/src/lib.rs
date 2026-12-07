@@ -14,6 +14,7 @@ pub mod fault_transaction;
 pub mod ipc_ring;
 pub mod ipc_v2;
 pub mod paging_state;
+pub mod pci_rules;
 pub mod scheduler_deadline;
 pub mod scheduler_queue;
 pub mod self_wait;

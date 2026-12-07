@@ -1,147 +1,240 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Transition mechanism for immutable device-command authority, not a PCI API.
-use crate::capability::{CapabilityData,ProtectionDomain};
-use sex_pdx::{pci_command as w,memory_region as m};
+use crate::capability::{CapabilityData, ProtectionDomain};
+use sex_kernel_rules::pci_rules;
+use sex_pdx::{display_frames as df, memory_region as m, pci_command as w};
 
-fn held(pd:&ProtectionDomain,slot:u64,set:u64,clear:u64)->Option<(u32,w::Update)> {
-    held_device(pd,slot,set,clear).map(|(slot,update,_)|(slot,update))
-}
+const IDENTITY_CFG: pci_rules::IdentityConfig = pci_rules::IdentityConfig {
+    denied: w::DENIED,
+    query_window: w::QUERY_WINDOW,
+    query_subsystem: w::QUERY_SUBSYSTEM,
+    query_nvidia_bars: sex_pdx::nvidia_gpu::QUERY_BARS,
+    lease_state: w::LEASE_STATE,
+    lease_claim: w::LEASE_CLAIM,
+    lease_release: w::LEASE_RELEASE,
+    intel_slot: df::INTEL_SLOT,
+    intel_max: df::INTEL_REGISTERS,
+    amd_slot: df::AMD_SLOT,
+    amd_max: df::AMD_REGISTERS,
+};
 
-fn held_device(pd:&ProtectionDomain,slot:u64,set:u64,clear:u64)->Option<(u32,w::Update,crate::capability::PciCapData)> {
-    let slot=crate::capability_slot::decode_capability_slot(slot)?;
-    let CapabilityData::Pci(device)=pd.find_capability(slot)?.data else {return None;};
-    // A lease that changes hands answers only while this domain holds it.
-    if !crate::lease_handover::held(pd.id,slot) {return None;}
-    let update=w::authorize(device.command.as_ref(),pd.id,set,clear).ok()?;
-    let g=update.grant();
-    if (g.bus,g.device,g.function,g.vendor_id,g.device_id)!=(device.bus,device.dev,device.func,device.vendor_id,device.device_id) {return None;}
-    let view=device.bar0_view?;
-    let expected=pd.id.checked_mul(1024).and_then(|n|n.checked_add(0x10000)).and_then(|n|n.checked_add(slot));
-    if expected!=Some(view.region_id) || m::resolve_info(Some(&view)).is_err()
-        || view.rights!=m::QUERY_VIEW|m::READ|m::WRITE || view.dma_base.is_some() || view.peer_pd.is_some()
-        || view.length>crate::device_lease::Kind::of_class(device.class).map_or(65536,|k|k.view_max()) {return None;}
-    // A virtio lease is sized by its register layout, a NIC's by its fixed registers.
-    let complete=match device.virtio {
-        Some(layout)=>crate::virtio_boot::supported(device.vendor_id,device.device_id)&&layout.valid(view.length),
-        None=>match crate::device_lease::Kind::of_class(device.class) {
-            Some(kind)=>view.length>=kind.registers_end(),
-            None=>view.length>=crate::nic_boot::registers_end(device.vendor_id,device.device_id),
-        },
-    };
-    if !complete {return None;}
-    Some((slot,update,device))
-}
+const USB_NET_CFG: pci_rules::UsbNetConfig = pci_rules::UsbNetConfig {
+    denied: w::DENIED,
+    slot: sex_pdx::usb_net::SLOT,
+    region_id: sex_pdx::usb_net::REGION_ID,
+    bytes: sex_pdx::usb_net::BYTES,
+};
 
-pub fn identity(pd:&ProtectionDomain,slot:u64,a:u64,b:u64,c:u64,d:u64)->[u64;5] {
-    let fail=[w::DENIED,0,0,0,0];
-    if a==w::QUERY_WINDOW && b|c|d==0 { return window(pd,slot); }
-    if a==w::QUERY_SUBSYSTEM && b|c|d==0 { return subsystem(pd,slot); }
-    if a==sex_pdx::nvidia_gpu::QUERY_BARS && b|c|d==0 { return nvidia_bars(pd,slot); }
-    if matches!(a,w::LEASE_STATE|w::LEASE_CLAIM|w::LEASE_RELEASE) && d==0 {
-        return crate::capability_slot::decode_capability_slot(slot).map_or(fail,|slot|crate::lease_handover::call(pd,slot,a,b,c));
+struct Host<'a>(&'a ProtectionDomain);
+
+impl Host<'_> {
+    fn pci_cap(&self, slot: u32) -> Option<crate::capability::PciCapData> {
+        match self.0.find_capability(slot)?.data {
+            CapabilityData::Pci(d) => Some(d),
+            _ => None,
+        }
     }
-    if a|b|c|d!=0{return fail;}
-    let Some((slot,vendor,product))=held(pd,slot,0,0).map(|(s,u)|(s,u.grant().vendor_id,u.grant().device_id)).or_else(||display_registers(pd,slot))else{return fail;};
-    crate::serial_println!("[pci.device.identity] pd={} slot={} vendor={} product={} runtime_mint=0",pd.id,slot,vendor,product);[0,vendor as u64,product as u64,0,0]
 }
 
-fn display_registers(pd:&ProtectionDomain,raw:u64)->Option<(u32,u16,u16)>{use sex_pdx::display_frames as df;let max=match raw{df::INTEL_SLOT=>df::INTEL_REGISTERS,df::AMD_SLOT=>df::AMD_REGISTERS,_=>return None};let slot=crate::capability_slot::decode_capability_slot(raw)?;let CapabilityData::Pci(d)=pd.find_capability(slot)?.data else {return None;};let v=d.bar0_view?;
-    (d.command.is_none()&&d.virtio.is_none()&&d.class>>16==0x03&&!matches!(d.vendor_id,0|0xffff)&&v.region_id==pd.id*1024+0x10000+slot&&m::resolve_info(Some(&v)).is_ok()&&v.rights==m::QUERY_VIEW|m::READ|m::WRITE&&v.dma_base.is_none()&&v.peer_pd.is_none()&&v.length>0&&v.length<=max).then_some((slot,d.vendor_id,d.device_id))} // command-less Intel/AMD display register lease, which held_device refuses
+impl pci_rules::CommandHost for Host<'_> {
+    type Update = w::Update;
+
+    fn pd_id(&self) -> u32 {
+        self.0.id
+    }
+
+    fn decode_slot(&self, raw: u64) -> Option<u32> {
+        crate::capability_slot::decode_capability_slot(raw)
+    }
+
+    fn pci_lease(&self, slot: u32) -> Option<pci_rules::PciLeaseInfo> {
+        let d = self.pci_cap(slot)?;
+        let kind = crate::device_lease::Kind::of_class(d.class);
+        let view = d.bar0_view.map(|v| pci_rules::ViewInfo {
+            region_id: v.region_id,
+            length: v.length,
+            info_ok: m::resolve_info(Some(&v)).is_ok(),
+            rights_exact: v.rights == m::QUERY_VIEW | m::READ | m::WRITE,
+            has_dma_base: v.dma_base.is_some(),
+            has_peer_pd: v.peer_pd.is_some(),
+        });
+        // A virtio lease is sized by its register layout, a NIC's by its fixed registers.
+        let complete = view.is_some_and(|v| match d.virtio {
+            Some(l) => crate::virtio_boot::supported(d.vendor_id, d.device_id) && l.valid(v.length),
+            None => v.length >= kind.map_or_else(
+                || crate::nic_boot::registers_end(d.vendor_id, d.device_id),
+                |k| k.registers_end(),
+            ),
+        });
+        let (dma_region_id, dma_bytes) = pci_rules::select_dma_pool(
+            d.virtio.is_some(),
+            d.device_id == sex_pdx::virtio::NET,
+            (sex_pdx::virtio::DMA_REGION_ID, sex_pdx::virtio::DMA_BYTES),
+            kind.map(|k| k.dma()),
+            (w::DMA_REGION_ID, w::DMA_BYTES),
+        );
+        Some(pci_rules::PciLeaseInfo {
+            bus: d.bus,
+            dev: d.dev,
+            func: d.func,
+            vendor_id: d.vendor_id,
+            device_id: d.device_id,
+            class: d.class,
+            window: d.window,
+            has_command: d.command.is_some(),
+            has_virtio: d.virtio.is_some(),
+            view,
+            view_max: kind.map_or(65536, |k| k.view_max()),
+            complete,
+            dma_slot: kind.map_or(sex_pdx::SLOT_DMA_REGION, |k| k.dma_slot()) as u32,
+            dma_region_id,
+            dma_bytes,
+            is_nvidia_gpu: kind == Some(crate::device_lease::Kind::NvidiaGpu),
+        })
+    }
+
+    fn region_info(&self, slot: u32) -> Option<pci_rules::RegionInfo> {
+        let CapabilityData::Region(g) = self.0.find_capability(slot)?.data else {
+            return None;
+        };
+        let req = m::ViewRequest {
+            offset: 0,
+            length: g.length,
+            rights: m::QUERY_VIEW | m::READ | m::WRITE | m::DMA_ADDRESS,
+        };
+        Some(pci_rules::RegionInfo {
+            region_id: g.region_id,
+            length: g.length,
+            has_peer_pd: g.peer_pd.is_some(),
+            dma_view_ok: m::resolve_view(Some(&g), req).is_ok(),
+        })
+    }
+
+    fn lease_held(&self, slot: u32) -> bool {
+        // A lease that changes hands answers only while this domain holds it.
+        crate::lease_handover::held(self.0.id, slot)
+    }
+
+    fn authorize(&self, slot: u32, set: u64, clear: u64) -> Option<(w::Update, (u8, u8, u8, u16, u16), bool)> {
+        let d = self.pci_cap(slot)?;
+        let u = w::authorize(d.command.as_ref(), self.0.id, set, clear).ok()?;
+        let g = u.grant();
+        Some((u, (g.bus, g.device, g.function, g.vendor_id, g.device_id), u.needs_dma()))
+    }
+
+    fn virtio_page(&self, slot: u32, page: u64) -> Option<[u64; 4]> {
+        self.pci_cap(slot)?.virtio?.page(page)
+    }
+
+    fn config_read(&self, bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+        unsafe { crate::hal::pci::pci_config_read(bus, dev, func, offset) }
+    }
+
+    fn lease_handover(&self, slot: u32, a: u64, b: u64, c: u64) -> [u64; 5] {
+        crate::lease_handover::call(self.0, slot, a, b, c)
+    }
+
+    fn boot_network(&self) -> Option<[u64; 4]> {
+        crate::boot_network::query(self.0.id)
+    }
+
+    fn apply_command(&self, slot: u32, update: w::Update, set: u64, clear: u64) -> [u64; 5] {
+        match crate::hal::pci::apply_command(update) {
+            Ok(r) => {
+                crate::serial_println!(
+                    "[pci.command.apply] pd={} slot={} before={} after={} set={} clear={} changed={}",
+                    self.0.id, slot, r.before, r.after, set, clear, r.changed as u8
+                );
+                [0, r.before as u64, r.after as u64, r.changed as u64, 0]
+            }
+            Err(error) => [error, 0, 0, 0, 0],
+        }
+    }
+}
+
+/// Dispatch device identity, window, subsystem, NVIDIA BARs, and lease handover queries.
+/// Also supports command-less Intel/AMD display register leases, which `held_device` refuses.
+pub fn identity(pd: &ProtectionDomain, slot: u64, a: u64, b: u64, c: u64, d: u64) -> [u64; 5] {
+    match pci_rules::handle_identity(&Host(pd), &IDENTITY_CFG, slot, a, b, c, d) {
+        pci_rules::IdentityResult::Reply(reply) => reply,
+        pci_rules::IdentityResult::Resolved { slot, vendor, product } => {
+            crate::serial_println!(
+                "[pci.device.identity] pd={} slot={} vendor={} product={} runtime_mint=0",
+                pd.id, slot, vendor, product
+            );
+            [0, vendor as u64, product as u64, 0, 0]
+        }
+    }
+}
 
 /// Where the held virtio device's register blocks sit inside its leased view.
-pub fn virtio_layout(pd:&ProtectionDomain,slot:u64,page:u64,a:u64,b:u64,c:u64)->[u64;5]{
-    let fail=[w::DENIED,0,0,0,0];
-    if a|b|c!=0{return fail;}
-    let Some((_,_,device))=held_device(pd,slot,0,0)else{return fail;};
-    let Some(words)=device.virtio.and_then(|layout|layout.page(page))else{return fail;};
-    [0,words[0],words[1],words[2],words[3]]
-}
-
-/// A USB network adapter's frames come through BOOT's shared region with SexUSB, not a
-/// PCI lease: holding that exact region also lets the network owner read its settings.
-fn usb_link(pd:&ProtectionDomain,slot:u64)->bool{
-    slot==sex_pdx::usb_net::SLOT&&matches!(pd.find_capability(slot as u32).map(|c|c.data),
-        Some(CapabilityData::Region(g)) if g.region_id==sex_pdx::usb_net::REGION_ID&&g.length==sex_pdx::usb_net::BYTES)
+pub fn virtio_layout(
+    pd: &ProtectionDomain,
+    slot: u64,
+    page: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> [u64; 5] {
+    pci_rules::handle_virtio_layout(&Host(pd), w::DENIED, slot, page, a, b, c)
 }
 
 /// Read BOOT data only after the exact held device lease passes sex-pdx checks.
-pub fn network_config(pd:&ProtectionDomain,slot:u64,a:u64,b:u64,c:u64,d:u64)->[u64;5]{
-    let fail=[w::DENIED,0,0,0,0];
-    if a|b|c|d!=0||(held(pd,slot,0,0).is_none()&&!usb_link(pd,slot)){return fail;}
-    let Some(words)=crate::boot_network::query(pd.id)else{return fail;};
-    crate::serial_println!("[pci.network.config] pd={} slot={} origin=boot_descriptor runtime_mint=0",pd.id,slot);
-    [0,words[0],words[1],words[2],words[3]]
+/// A USB network adapter's frames come through BOOT's shared region with SexUSB, not a
+/// PCI lease: holding that exact region also lets the network owner read its settings.
+pub fn network_config(pd: &ProtectionDomain, slot: u64, a: u64, b: u64, c: u64, d: u64) -> [u64; 5] {
+    let Some(reply) = pci_rules::handle_network_config(&Host(pd), &USB_NET_CFG, slot, a, b, c, d)
+    else {
+        return [w::DENIED, 0, 0, 0, 0];
+    };
+    crate::serial_println!(
+        "[pci.network.config] pd={} slot={} origin=boot_descriptor runtime_mint=0",
+        pd.id, slot
+    );
+    reply
 }
 
-pub fn invoke(pd:&ProtectionDomain,slot:u64,set:u64,clear:u64,reserved0:u64,reserved1:u64)->[u64;5] {
-    let fail=[w::DENIED,0,0,0,0];
-    if reserved0!=0 || reserved1!=0 { return fail; }
-    let Some((slot,update,device))=held_device(pd,slot,set,clear)else{return fail;};
-    let (region_id,bytes)=if device.virtio.is_some() && device.device_id != sex_pdx::virtio::NET {(sex_pdx::virtio::DMA_REGION_ID,sex_pdx::virtio::DMA_BYTES)}
-        else if let Some(kind)=crate::device_lease::Kind::of_class(device.class){kind.dma()}
-        else{(w::DMA_REGION_ID,w::DMA_BYTES)};
-    // Only bus-master enable needs DMA authority; querying or disabling a
-    // controller remains possible when DMA metadata is absent or invalid.
-    let dma_slot=crate::device_lease::Kind::of_class(device.class).map_or(sex_pdx::SLOT_DMA_REGION,|k|k.dma_slot());
-    if update.needs_dma() {
-        let dma=match pd.find_capability(dma_slot as u32).map(|c|c.data) {
-            Some(CapabilityData::Region(g))=>g,_=>return fail,
-        };
-        if dma.region_id!=region_id || dma.length!=bytes || dma.peer_pd.is_some()
-            || m::resolve_view(Some(&dma),m::ViewRequest {offset:0,length:dma.length,
-                rights:m::QUERY_VIEW|m::READ|m::WRITE|m::DMA_ADDRESS}).is_err() {return fail;}
-    }
-    match crate::hal::pci::apply_command(update) {
-        Ok(r)=>{
-            crate::serial_println!("[pci.command.apply] pd={} slot={} before={} after={} set={} clear={} changed={}",pd.id,slot,r.before,r.after,set,clear,r.changed as u8);
-            [0,r.before as u64,r.after as u64,r.changed as u64,0]
-        },
-        Err(error)=>[error,0,0,0,0],
-    }
+/// Only bus-master enable needs DMA authority; querying or disabling a
+/// controller remains possible when DMA metadata is absent or invalid.
+pub fn invoke(
+    pd: &ProtectionDomain,
+    slot: u64,
+    set: u64,
+    clear: u64,
+    reserved0: u64,
+    reserved1: u64,
+) -> [u64; 5] {
+    pci_rules::handle_invoke(&Host(pd), w::DENIED, slot, set, clear, reserved0, reserved1)
 }
 
 /// When the kernel restarts a service, devices it held stop DMA first: the new run
 /// finds them idle, as at BOOT, and proves custody again before enabling them.
-pub fn quiesce(pd:&ProtectionDomain){ for slot in 0..1024u32 { quiesce_slot(pd,slot); } }
-/// One leased device stops DMA (also as its lease is parked).
-pub fn quiesce_slot(pd:&ProtectionDomain,slot:u32){
-    let Some(CapabilityData::Pci(device))=pd.find_capability(slot).map(|c|c.data)else{return};
-    let Ok(update)=w::authorize(device.command.as_ref(),pd.id,0,w::BUS_MASTER as u64)else{return};
-    match crate::hal::pci::apply_command(update) {
-        Ok(r)=>{crate::serial_println!("[pci.command.quiesce] pd={} slot={} before={} after={}",pd.id,slot,r.before,r.after);}
-        Err(error)=>{crate::serial_println!("[pci.command.quiesce] pd={} slot={} error={}",pd.id,slot,error);}
+pub fn quiesce(pd: &ProtectionDomain) {
+    for slot in 0..1024u32 {
+        quiesce_slot(pd, slot);
     }
 }
 
-/// Where the held device's registers sit inside its leased view: the whole view,
-/// or for a BAR smaller than a page, its offset and length inside that page.
-/// Subsystem vendor and device (config offset 0x2c) of the exact held device.
-fn subsystem(pd:&ProtectionDomain,slot:u64)->[u64;5]{
-    let Some((_,_,device))=held_device(pd,slot,0,0)else{return [w::DENIED,0,0,0,0];};
-    let id=unsafe{crate::hal::pci::pci_config_read(device.bus,device.dev,device.func,0x2c)};
-    [0,(id&0xffff) as u64,(id>>16) as u64,0,0]
-}
-
-fn window(pd:&ProtectionDomain,slot:u64)->[u64;5]{
-    let Some((_,_,device))=held_device(pd,slot,0,0)else{return [w::DENIED,0,0,0,0];};
-    let Some(view)=device.bar0_view else{return [w::DENIED,0,0,0,0];};
-    let (offset,length)=match device.window { (0,0)=>(0,view.length), (o,l)=>(o as u64,l as u64) };
-    [0,offset,length,0,0]
-}
-
-/// The held NVIDIA GPU's BAR0, BAR1 and BAR3 bus addresses and bus/devfn: GSP-RM is
-/// told them at boot (`GSP_SET_SYSTEM_INFO`). Read-only facts, no mapping.
-fn nvidia_bars(pd:&ProtectionDomain,slot:u64)->[u64;5]{
-    let Some((_,_,device))=held_device(pd,slot,0,0)else{return [w::DENIED,0,0,0,0];};
-    if crate::device_lease::Kind::of_class(device.class)!=Some(crate::device_lease::Kind::NvidiaGpu)||device.vendor_id!=0x10de{return [w::DENIED,0,0,0,0];}
-    let bar=|n:u8|->u64{
-        let at=0x10+4*n;
-        let lo=unsafe{crate::hal::pci::pci_config_read(device.bus,device.dev,device.func,at)};
-        if lo&1!=0{return 0;}
-        let hi=if (lo>>1)&3==2{unsafe{crate::hal::pci::pci_config_read(device.bus,device.dev,device.func,at+4)}}else{0};
-        (hi as u64)<<32|(lo&!0xf) as u64
+/// One leased device stops DMA (also as its lease is parked).
+pub fn quiesce_slot(pd: &ProtectionDomain, slot: u32) {
+    let Some(CapabilityData::Pci(device)) = pd.find_capability(slot).map(|c| c.data) else {
+        return;
     };
-    // GA10x: BAR0 32-bit registers, BAR1 64-bit framebuffer (config 0x14), BAR3 64-bit
-    // instance memory (config 0x1c).
-    [0,bar(0),bar(1),bar(3),(device.bus as u64)<<8|(device.dev as u64)<<3|device.func as u64]
+    let Ok(update) = w::authorize(device.command.as_ref(), pd.id, 0, w::BUS_MASTER as u64) else {
+        return;
+    };
+    match crate::hal::pci::apply_command(update) {
+        Ok(r) => {
+            crate::serial_println!(
+                "[pci.command.quiesce] pd={} slot={} before={} after={}",
+                pd.id, slot, r.before, r.after
+            );
+        }
+        Err(error) => {
+            crate::serial_println!(
+                "[pci.command.quiesce] pd={} slot={} error={}",
+                pd.id, slot, error
+            );
+        }
+    }
 }
