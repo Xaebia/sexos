@@ -1,0 +1,15 @@
+# PR 1270: CNSA 2.0 LKSEAL02 (HKDF-SHA384 + AES-256-GCM) live keychain sealing + LKSEAL01 read compat.
+name = "pr-1270"
+about = "live keychain boots cleanly with LKSEAL02 sealing and zero sexfiles/sex-config crashes"
+proof = "P3"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexfiles']
+
+[[step]]
+send = "score mem"
+wait = 8
+expect = ['score mem free_mib=']
+forbid = ['(?i)panic', 'fault']
