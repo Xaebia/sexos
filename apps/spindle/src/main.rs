@@ -2748,7 +2748,8 @@ pub extern "C" fn _start() -> ! {
     let mut presentation_pending=false;let mut presentation_sent=false;
     let mut storage_owner=0u8;
     loop {
-        unsafe{NETWORK_PROBE.advance(sex_pdx::get_ticks());}
+        let now = sex_pdx::get_ticks();
+        unsafe{NETWORK_PROBE.advance(now);}
         if unsafe{NETWORK_GENERATION!=NETWORK_PROBE.status_generation()} {network_note(sb);unsafe{content_render(&line,sb);}}
         let display_result=unsafe{DISPLAY_IO.poll(128,|op|sex_pdx::pdx_call_checked(SLOT_DISPLAY,op.opcode,op.surface,op.a,op.b).map(|_|()))};
         if let Err(error)=display_result{sex_pdx::serial_record!("[spindle.display.denied] target={} status={}",instance_pd(),error);sex_pdx::task_finish(3);}
@@ -2756,17 +2757,17 @@ pub extern "C" fn _start() -> ! {
             match sex_pdx::pdx_call_checked(SLOT_SHELL,0xFA,catalog.surface_id,1,(catalog.target_pd as u64)<<8){Ok(_)=>registration_pending=false,Err(sex_pdx::ERR_SERVICE_NOT_READY)=>{},Err(_)=>sex_pdx::task_finish(3)}
         }
         if storage_owner==0{storage_owner=unsafe{storage_probe::choose_owner(HISTORY_IO.busy(),HISTORY_IO.fenced(),STORAGE_PROBE.busy(),STORAGE_PROBE.fenced())};}
-        if storage_owner==1{if let Some(event)=unsafe{HISTORY_IO.step_at(hist,sex_pdx::get_ticks(),|r|sex_pdx::pdx_call_checked(SLOT_STORAGE,sex_pdx::spindle_history::OP,r.header(),r.a,r.b).map(|_|()))}{storage_owner=0;history_event(event,sb);unsafe{content_render(&line,sb);}}}
-        if storage_owner==2{if let Some(e)=unsafe{STORAGE_PROBE.step(sex_pdx::get_ticks(),|r|sex_pdx::pdx_call_checked(SLOT_STORAGE,sex_pdx::spindle_probe::OP,r.header(),r.a,r.b).map(|_|()))}{storage_owner=0;probe_event(e,sb);unsafe{content_render(&line,sb);}}}
+        if storage_owner==1{if let Some(event)=unsafe{HISTORY_IO.step_at(hist,now,|r|sex_pdx::pdx_call_checked(SLOT_STORAGE,sex_pdx::spindle_history::OP,r.header(),r.a,r.b).map(|_|()))}{storage_owner=0;history_event(event,sb);unsafe{content_render(&line,sb);}}}
+        if storage_owner==2{if let Some(e)=unsafe{STORAGE_PROBE.step(now,|r|sex_pdx::pdx_call_checked(SLOT_STORAGE,sex_pdx::spindle_probe::OP,r.header(),r.a,r.b).map(|_|()))}{storage_owner=0;probe_event(e,sb);unsafe{content_render(&line,sb);}}}
         unsafe{HISTORY_STATUS.update(desktop_storage_state(storage_owner));HISTORY_STATUS.poll(|n|{let a=n.args();sex_pdx::pdx_call_checked(SLOT_SHELL,sex_pdx::spindle_status::OP,a[0],a[1],a[2]).map(|_|())});}
         if presentation_pending && !unsafe{DISPLAY_IO.pending()} && sex_pdx::pdx_call_checked(SLOT_DISPLAY,sex_pdx::app_lifecycle::OP_APP_PRESENT,catalog.surface_id,1,0).is_ok(){presentation_pending=false;presentation_sent=true;}
         unsafe{record_command::RECORD.poll();}
-        if unsafe{capture_command::CAPTURE.step(sb,!DISPLAY_IO.pending())}{unsafe{content_render(&line,sb);}}
-        if unsafe{fs_commands::FS.send(sb)}{}
+        if unsafe{capture_command::CAPTURE.step(sb,!DISPLAY_IO.pending(),now)}{unsafe{content_render(&line,sb);}}
+        if unsafe{fs_commands::FS.send(sb,now)}{}
         {
             let idle=unsafe{!fs_commands::FS.busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&!record_command::RECORD.sending()};
             // A line held while the session file was busy runs before the session opens more.
-            if unsafe{session_command::SESSION.step(idle&&HELD_LEN==0,sb)}{unsafe{content_render(&line,sb);}}
+            if unsafe{session_command::SESSION.step(idle&&HELD_LEN==0,now,sb)}{unsafe{content_render(&line,sb);}}
         }
         if unsafe{HELD_LEN!=0&&!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()}{
             let held=unsafe{let n=HELD_LEN;HELD_LEN=0;let mut b=[0u8;CMD_MAX];b[..n].copy_from_slice(&HELD[..n]);(b,n)};
@@ -2778,45 +2779,65 @@ pub extern "C" fn _start() -> ! {
             // Spindle's lines for Whorl (`desk`): run here, their output goes back.
             let files_free=unsafe{!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!record_command::RECORD.sending()};
             let settled=unsafe{!fs_commands::FS.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&HELD_LEN==0};
-            let ran=unsafe{(*core::ptr::addr_of_mut!(desk::DESK)).step(sb,files_free,settled,sex_pdx::get_ticks(),|l,sb|dispatch(l,sb,hist,&mut ev))};
+            let ran=unsafe{(*core::ptr::addr_of_mut!(desk::DESK)).step(sb,files_free,settled,now,|l,sb|dispatch(l,sb,hist,&mut ev))};
             if ran{unsafe{content_render(&line,sb);}}
         }
-        if unsafe{fs_commands::FS.expired(sex_pdx::get_ticks(),sb)}{unsafe{content_render(&line,sb);}}
-        if unsafe{play_command::PLAY.step(sb)}{unsafe{content_render(&line,sb);}}
+        if unsafe{fs_commands::FS.expired(now,sb)}{unsafe{content_render(&line,sb);}}
+        if unsafe{play_command::PLAY.step(sb,now)}{unsafe{content_render(&line,sb);}}
         // A download's steps redraw only when they print: a full redraw per 64 KiB
         // chunk held `fetch` to about 2 MB/s.
-        {let before=sb.total_lines;let _=unsafe{fetch_command::FETCH.step(sb,tether_command::TETHER.in_call())};if sb.total_lines!=before{unsafe{content_render(&line,sb);}}}
+        {let before=sb.total_lines;let _=unsafe{fetch_command::FETCH.step(sb,tether_command::TETHER.in_call(),now)};if sb.total_lines!=before{unsafe{content_render(&line,sb);}}}
         if unsafe{update_command::UPDATE.step(sb)}{unsafe{content_render(&line,sb);}}
         if unsafe{pkg_command::PKG.step(sb)}{unsafe{content_render(&line,sb);}}
         {
             // The tether and `hw record` poll on their own clocks: draw only when they said something.
             let before=sb.total_lines;
-            unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).step(sb,fetch_command::FETCH.region_in_use());}
+            unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).step(sb,fetch_command::FETCH.region_in_use(),now);}
             // Tether's hands follow the live tether (`tether input off` keeps them off).
             unsafe{let live=(*core::ptr::addr_of!(tether_command::TETHER)).live_control();(*core::ptr::addr_of_mut!(silk_command::SILK)).hands(live,sb);}
-            unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).step(sb);}
+            unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).step(sb,now);}
             let files_free=unsafe{!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&!record_command::RECORD.sending()&&HELD_LEN==0};
-            hw_command::tick(sb,files_free);
-            unsafe{(*core::ptr::addr_of_mut!(autoconf::AUTOCONF)).step(files_free&&!fs_commands::FS.busy(),sb);}
+            hw_command::tick(sb,files_free,now);
+            unsafe{(*core::ptr::addr_of_mut!(autoconf::AUTOCONF)).step(files_free&&!fs_commands::FS.busy(),now,sb);}
             if unsafe{HELD_LEN==0&&!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()}{
                 let mut remote=[0u8;tether_command::CMD_MAX];
                 if let Some(n)=unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).next_command(&mut remote, files_free && !fs_commands::FS.busy())}{run_remote(&remote[..n],sb,hist,&mut ev);}
             }
             if sb.total_lines!=before{unsafe{content_render(&line,sb);}}
         }
-        let fast_busy = registration_pending || presentation_pending || storage_owner!=0
-            || unsafe{DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy()}
-            || unsafe{fs_commands::FS.busy()||play_command::PLAY.busy()||fetch_command::FETCH.busy()||update_command::UPDATE.busy()||pkg_command::PKG.busy()}
-            || unsafe{capture_command::CAPTURE.busy()||record_command::RECORD.sending()||session_command::SESSION.wants_turn()||autoconf::AUTOCONF.busy()||HELD_LEN!=0}
-            || unsafe{tether_command::TETHER.sweeping()||tether_command::TETHER.in_call()||(*core::ptr::addr_of!(wifi_command::WIFI)).busy()||(*core::ptr::addr_of!(desk::DESK)).busy()};
-        let periodic_poll = unsafe{tether_command::TETHER.active()||hw_command::recording()};
-        let msg=if fast_busy{
-            match sex_pdx::pdx_try_listen_raw(0){Some(msg)=>msg,None=>{sex_pdx::sys_yield();continue}}
-        }else if periodic_poll{
-            // Idle tether / periodic recorder: sleep up to 10 ms instead of spinning sys_yield()
-            // at ~4.87M syscalls/s. Any incoming IPC message wakes sys_wait_self_ticks immediately.
-            match sex_pdx::pdx_try_listen_raw(0){Some(msg)=>msg,None=>{let _=sex_pdx::sys_wait_self_ticks(10);continue}}
-        }else{sex_pdx::pdx_listen_raw(0)};
+        let mut wait_ticks: Option<u64> = None;
+        let mut need_wait = |t: Option<u64>| {
+            if let Some(t) = t {
+                let t = t.clamp(1, 64);
+                wait_ticks = Some(wait_ticks.map_or(t, |cur| cur.min(t)));
+            }
+        };
+        need_wait(unsafe { tether_command::TETHER.next_wait_ms(now) });
+        need_wait(unsafe { (*core::ptr::addr_of!(wifi_command::WIFI)).next_wait_ms(now) });
+        need_wait(unsafe { autoconf::AUTOCONF.next_wait_ms(now) });
+        need_wait(unsafe { session_command::SESSION.next_wait_ms(now) });
+        need_wait(unsafe { (*core::ptr::addr_of!(desk::DESK)).next_wait_ms(now) });
+        need_wait(unsafe { fs_commands::FS.next_wait_ms(now) });
+        need_wait(unsafe { fetch_command::FETCH.next_wait_ms(now) });
+        need_wait(hw_command::next_wait_ms(now));
+        if registration_pending || presentation_pending || storage_owner != 0
+            || unsafe { DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy() }
+            || unsafe { play_command::PLAY.busy() || update_command::UPDATE.busy() || pkg_command::PKG.busy() }
+            || unsafe { capture_command::CAPTURE.busy() || record_command::RECORD.sending() || HELD_LEN != 0 }
+        {
+            need_wait(Some(2));
+        }
+        let msg = if let Some(wait) = wait_ticks {
+            // Sleep until the earliest subsystem timer or any incoming IPC message.
+            // `sys_wait_self_ticks` wakes immediately on any incoming PDX message, so
+            // interactive typing, remote tether commands, and bulk transfers stay instant.
+            match sex_pdx::pdx_try_listen_raw(0) {
+                Some(msg) => msg,
+                None => { let _ = sex_pdx::sys_wait_self_ticks(wait); continue }
+            }
+        } else {
+            sex_pdx::pdx_listen_raw(0)
+        };
         let capture_lines=sb.total_lines;
         if msg.type_id==1&&unsafe{record_command::RECORD.receive(msg.caller_pd,msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1&&unsafe{capture_command::CAPTURE.receive(msg.caller_pd,msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
