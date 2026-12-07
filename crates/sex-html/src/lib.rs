@@ -19,6 +19,7 @@ pub mod css_animations;
 pub mod css_modern;
 pub mod dom;
 pub mod editing_forms;
+pub mod entities;
 pub mod event_dispatch;
 pub mod flexbox_layout;
 pub mod grid;
