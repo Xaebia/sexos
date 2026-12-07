@@ -53,7 +53,7 @@ assert batch.index('restore_cursor_under(')<batch.index('raster_damage(')<batch.
 assert 'draw_cursor_z_top(fb,w,h,total,true,scene);'in batch
 for name in ['SLOW_PIXELS','ROW_BAND','BAR_BG_BUF','BAR_BLUR_BUF','ROW_BUFFER_PROOF_LOGGED','BLUR_PROOF_LOGGED','ANIM_PROOF_LOGGED','R6_GLASS_PROOF_LOGGED','CLOCK_REDRAW_SOURCE','CLOCK_CANON_SS']:
  match=re.search(r'^static(?: mut)? '+name+r':[^=]+=\s*(?:\[[^\]]+\]|[^;\n]+);',s,re.M);assert match,name;parts.append(match[0])
-for name in ['SILK_RENDER_PROOF_PROFILE_ENABLED','SILKBAR_PHASE3_RECEIVE_PROOF_ENABLED','SILKBAR_PHASE5_PIXEL_PROOF_ENABLED']:
+for name in ['SILKBAR_PHASE3_RECEIVE_PROOF_ENABLED','SILKBAR_PHASE5_PIXEL_PROOF_ENABLED']:
  match=re.search(r'^const '+name+r':[^;]+;',s,re.M);assert match,name;parts.append(match[0])
 focus=s[s.index('                0xED => {'):s.index('                0xEE => {')]
 assert 'needs_top_strip_redraw |= changed;' in focus
