@@ -34,7 +34,14 @@ impl core::fmt::Write for Text {
 macro_rules! say { ($sb:expr, $($arg:tt)*) => {{
     let mut t = Text { buf: [0; 160], len: 0 };
     let _ = core::fmt::Write::write_fmt(&mut t, format_args!($($arg)*));
-    $sb.push(&t.buf[..t.len.min(110)]);
+    if t.len <= 110 {
+        $sb.push(&t.buf[..t.len]);
+    } else {
+        let split = t.buf[..110].iter().rposition(|&b| b == b' ').unwrap_or(110);
+        $sb.push(&t.buf[..split]);
+        let rest = if split < t.len && t.buf[split] == b' ' { split + 1 } else { split };
+        if rest < t.len { $sb.push(&t.buf[rest..t.len]); }
+    }
     sex_pdx::serial_record!("[spindle.score.line] {}", core::str::from_utf8(&t.buf[..t.len]).unwrap_or("?"));
 }}}
 
