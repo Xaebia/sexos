@@ -277,8 +277,15 @@ pub fn init_timer() {
     let x2apic_active = (unsafe { x86_64::registers::model_specific::Msr::new(0x1B).read() } & (1 << 10)) != 0;
     let invariant_tsc = max_ext >= 0x8000_0007 && (core::arch::x86_64::__cpuid(0x8000_0007).edx & (1 << 8)) != 0;
     let arat = max_l >= 6 && (core::arch::x86_64::__cpuid(6).eax & (1 << 2)) != 0;
-    let tsc_hz = clocks.tsc_hz.unwrap_or(0);
-    let use_tsc_deadline = tsc_deadline_cap && invariant_tsc && arat && tsc_hz >= 100_000_000 && !clocks.hypervisor;
+    let mut tsc_hz = clocks.tsc_hz.unwrap_or(0);
+    if tsc_hz < 100_000_000 && tsc_deadline_cap && invariant_tsc && arat {
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        if pit_wait(CALIB_MS) {
+            let dt = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+            tsc_hz = dt.saturating_mul(1000 / CALIB_MS);
+        }
+    }
+    let use_tsc_deadline = tsc_deadline_cap && invariant_tsc && arat && tsc_hz >= 100_000_000;
     serial_println!("[timer.mode] tsc_deadline={} x2apic={} invariant_tsc={} arat={} tsc_hz={}",
         use_tsc_deadline as u8, x2apic_active as u8, invariant_tsc as u8, arat as u8, tsc_hz);
 
