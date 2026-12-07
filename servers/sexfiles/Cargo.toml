@@ -14,7 +14,7 @@ sex-disk = { path = "../../crates/sex-disk" }
 sex-pkg = { path = "../../crates/sex-pkg" }
 sex-langpacks = { path = "../../crates/sex-langpacks" }
 sex-volumes = { path = "../../crates/sex-volumes" }
-sex-crypt = { path = "../../crates/sex-crypt", default-features = false }
+sex-crypt = { path = "../../crates/sex-crypt" }
 sex-rt = { path = "../../sex-rt" }
 sex-object-model = { path = "../../crates/sex-object-model" }
 
