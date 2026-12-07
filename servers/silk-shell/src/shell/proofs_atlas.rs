@@ -18,8 +18,6 @@ const ATLAS_SCENE_STUB_PROOF_ENABLED: bool =
     option_env!("SEXOS_ATLAS_SCENE_STUB_PROOF").is_some();
 static mut ATLAS_SCENE_STUB_PROOF_DONE: bool = false;
 
-const ATLAS_PREVIEW_PROOF_ENABLED: bool =
-    option_env!("SEXOS_ATLAS_PREVIEW_PROOF").is_some();
 
 /// Atlas Phase A state model synthetic proof gate.
 /// Build with SEXOS_ATLAS_PHASE_A_STATE_MODEL_PROOF=1 to enable.
@@ -158,7 +156,6 @@ static mut ATLAS_PHASE_E4D_PROOF_RESTORED_OK: u8 = 0;
 const ATLAS_OVERVIEW_FINAL_CLOSEOUT_PROOF_ENABLED: bool =
     option_env!("SEXOS_ATLAS_OVERVIEW_FINAL_CLOSEOUT_PROOF").is_some();
 static mut ATLAS_OVERVIEW_FINAL_CLOSEOUT_PROOF_DONE: bool = false;
-static mut ATLAS_PREVIEW_PROOF_DONE: bool = false;
 
 pub(crate) unsafe fn maybe_run_atlas_scene_keyboard_proof() {
     if !ATLAS_SCENE_KEYBOARD_PROOF_ENABLED || ATLAS_SCENE_KEYBOARD_PROOF_DONE {
@@ -718,20 +715,6 @@ pub(crate) unsafe fn maybe_run_scene_keyboard_switch_proof() {
     SCENE_KEYBOARD_SWITCH_PROOF_DONE = true;
 }
 
-pub(crate) unsafe fn maybe_run_atlas_preview_proof() {
-    if !ATLAS_PREVIEW_PROOF_ENABLED || ATLAS_PREVIEW_PROOF_DONE {
-        return;
-    }
-    let preset = ACTIVE_SCENE_IDX;
-    let accent = SCENES[preset as usize].accent;
-    let color = ATLAS_ACCENT_COLORS[(accent as usize) % (ATLAS_ACCENT_COLORS.len())];
-    serial_println!(
-        "[atlas.preview] preset={} accent={} color={:#010x} ok=1 reason=pre_apply_marker",
-        preset, accent, color
-    );
-    serial_println!("[atlas.preview.proof.done] ok=1 reason=preview_marker_emitted");
-    ATLAS_PREVIEW_PROOF_DONE = true;
-}
 
 /// Atlas Phase A state model proof: explicit shell-owned Atlas state model with
 /// runtime proof markers. Phase A is state model only — no Atlas renderer,
