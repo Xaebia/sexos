@@ -370,7 +370,7 @@ fn fw_idle(arg: u64) -> [u64; 5] {
     let (kind, latency, hint) = (arg as u8, (arg >> 8) as u16, (arg >> 32) as u32);
     let monitor = cpuid(1, 0).ecx & (1 << 3) != 0;
     let arat = max_leaf() >= 6 && cpuid(6, 0).eax & (1 << 2) != 0;
-    if !(monitor && arat && latency <= 1000) { return [w::INVALID, 0, 0, 0, 0]; }
+    if !(monitor && arat) { return [w::INVALID, 0, 0, 0, 0]; }
     let mut table = IDLE_STATES.lock();
     let mut t = *table;
     if !t.add(sex_idle::State { kind, hint, latency_us: latency as u32 }) { return [w::INVALID, 0, 0, 0, 0]; }
@@ -399,7 +399,7 @@ static IDLE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicU
 static IDLE_HISTORY: [spin::Mutex<sex_idle::History>; 64] = [const { spin::Mutex::new(sex_idle::History::new()) }; 64];
 static IDLE_USAGE: [[AtomicU64; sex_idle::MAX + 1]; 64] = [const { [const { AtomicU64::new(0) }; sex_idle::MAX + 1] }; 64];
 /// Longest exit latency each profile accepts (performance, balanced, saver), microseconds.
-const PROFILE_IDLE_LIMIT_US: [u32; 3] = [100, 500, 1000];
+const PROFILE_IDLE_LIMIT_US: [u32; 3] = [100, 1500, u32::MAX];
 #[repr(align(64))]
 struct Line([AtomicU64; 8]);
 static MONITOR_LINES: [Line; 64] = [const { Line([const { AtomicU64::new(0) }; 8]) }; 64];
@@ -516,6 +516,13 @@ pub fn idle() {
     let after = crate::apic::until_tick_us();
     let slept = if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after };
     IDLE_HISTORY[core].lock().record(slept);
+    if is_intel_tigerlake() && (IDLE_USAGE[core][pick.map_or(0, |i| i + 1)].load(Ordering::Relaxed) & 0xF) == 0 {
+        use x86_64::registers::model_specific::Msr;
+        let (c3, c6, c7) = unsafe { (Msr::new(0x3FC).read(), Msr::new(0x3FD).read(), Msr::new(0x3FE).read()) };
+        CORE_RESIDENCY[core][0].store(c3, Ordering::Relaxed);
+        CORE_RESIDENCY[core][1].store(c6, Ordering::Relaxed);
+        CORE_RESIDENCY[core][2].store(c7, Ordering::Relaxed);
+    }
 }
 
 /// Idle entries per state over all cores since boot: `[hlt, table order...]`, and how many states.
@@ -525,26 +532,51 @@ pub fn idle_usage() -> ([u64; sex_idle::MAX + 1], usize) {
     (sum, IDLE_COUNT.load(Ordering::Acquire))
 }
 
+static IS_TGL: AtomicU8 = AtomicU8::new(0);
+static CORE_RESIDENCY: [[AtomicU64; 3]; 64] = [const { [const { AtomicU64::new(0) }; 3] }; 64];
+static PREV_RESIDENCY: spin::Mutex<Option<(u64, [u64; 8])>> = spin::Mutex::new(None);
 static LAST_RESIDENCY_TICK: AtomicU64 = AtomicU64::new(0);
-/// Logs Intel Tiger Lake C-state residency MSRs and per-state entry counts (rate-limited).
+fn is_intel_tigerlake() -> bool {
+    match IS_TGL.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let l0 = cpuid(0, 0);
+    let intel = l0.ebx == u32::from_le_bytes(*b"Genu") && l0.edx == u32::from_le_bytes(*b"ineI") && l0.ecx == u32::from_le_bytes(*b"ntel");
+    let sig = cpuid(1, 0).eax;
+    let fam = (sig >> 8) & 0xF;
+    let model = if fam == 6 || fam == 0xF { (((sig >> 16) & 0xF) << 4) | ((sig >> 4) & 0xF) } else { (sig >> 4) & 0xF };
+    let ok = intel && fam == 6 && matches!(model, 0x8C | 0x8D);
+    IS_TGL.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
+/// Logs per-core (0x3FC/0x3FD/0x3FE) and package (PC2..PC10) residency MSRs plus deltas.
 fn log_idle_residency() {
     let n = IDLE_COUNT.load(Ordering::Acquire);
     let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
     let prev = LAST_RESIDENCY_TICK.load(Ordering::Relaxed);
     if now.saturating_sub(prev) < 500 || LAST_RESIDENCY_TICK.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
     let (usage, _) = idle_usage();
-    let l0 = cpuid(0, 0);
-    let intel = l0.ebx == u32::from_le_bytes(*b"Genu") && l0.edx == u32::from_le_bytes(*b"ineI") && l0.ecx == u32::from_le_bytes(*b"ntel");
-    let sig = cpuid(1, 0).eax;
-    let fam = (sig >> 8) & 0xF;
-    let model = if fam == 6 || fam == 0xF { (((sig >> 16) & 0xF) << 4) | ((sig >> 4) & 0xF) } else { (sig >> 4) & 0xF };
-    if intel && fam == 6 && matches!(model, 0x8C | 0x8D) {
+    if is_intel_tigerlake() {
         use x86_64::registers::model_specific::Msr;
-        let (c6, p2, p3, p6, p8, p10) = unsafe {
-            (Msr::new(0x3FD).read(), Msr::new(0x60D).read(), Msr::new(0x3F8).read(), Msr::new(0x3F9).read(), Msr::new(0x630).read(), Msr::new(0x632).read())
+        let (mut c3, mut c6, mut c7, mut cores) = (0u64, 0u64, 0u64, 0u32);
+        for row in CORE_RESIDENCY.iter() {
+            let (r3, r6, r7) = (row[0].load(Ordering::Relaxed), row[1].load(Ordering::Relaxed), row[2].load(Ordering::Relaxed));
+            if (r3 | r6 | r7) != 0 { cores += 1; }
+            c3 = c3.saturating_add(r3); c6 = c6.saturating_add(r6); c7 = c7.saturating_add(r7);
+        }
+        let (p2, p3, p6, p8, p10) = unsafe {
+            (Msr::new(0x60D).read(), Msr::new(0x3F8).read(), Msr::new(0x3F9).read(), Msr::new(0x630).read(), Msr::new(0x632).read())
         };
-        serial_println!("[acpi.idle.residency] core_c6={} pkg_c2={} pkg_c3={} pkg_c6={} pkg_c8={} pkg_c10={} states={} entries={:?}",
-            c6, p2, p3, p6, p8, p10, n, &usage[..=n]);
+        let cur = [c3, c6, c7, p2, p3, p6, p8, p10];
+        serial_println!("[acpi.idle.residency] cores={} core_c3={} core_c6={} core_c7={} pkg_c2={} pkg_c3={} pkg_c6={} pkg_c8={} pkg_c10={} states={} entries={:?}",
+            cores, c3, c6, c7, p2, p3, p6, p8, p10, n, &usage[..=n]);
+        if let Some((pt, pv)) = PREV_RESIDENCY.lock().replace((now, cur)) {
+            serial_println!("[acpi.idle.residency.delta] dt_ms={} d_core_c3={} d_core_c6={} d_core_c7={} d_pkg_c2={} d_pkg_c3={} d_pkg_c6={} d_pkg_c8={} d_pkg_c10={}",
+                now.saturating_sub(pt), c3.saturating_sub(pv[0]), c6.saturating_sub(pv[1]), c7.saturating_sub(pv[2]),
+                p2.saturating_sub(pv[3]), p3.saturating_sub(pv[4]), p6.saturating_sub(pv[5]), p8.saturating_sub(pv[6]), p10.saturating_sub(pv[7]));
+        }
     } else if n > 0 {
         serial_println!("[acpi.idle.residency] states={} entries={:?}", n, &usage[..=n]);
     }
