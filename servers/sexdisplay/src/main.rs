@@ -1579,8 +1579,7 @@ fn panel_title_fit(text:&[u8],avail:usize,scale:u32)->(usize,bool){
 static mut PANEL_BATTERY: ([u8; 24], usize, usize) = ([0; 24], 0, 0);
 static mut PANEL_BATTERY_NEXT: u64 = 0;
 /// Polls the sensors every two seconds; true when the text changed.
-fn panel_battery_poll(scale: u32) -> bool {
-    let now = sex_pdx::get_ticks();
+fn panel_battery_poll(scale: u32, now: u64) -> bool {
     unsafe { if now < PANEL_BATTERY_NEXT { return false; } PANEL_BATTERY_NEXT = now + 2000; }
     let Ok(s) = sex_pdx::power::sensors() else { return false };
     let mut text = [0u8; 24];
@@ -4946,10 +4945,10 @@ fn browser_text_binding_live(lifecycle: &surface_lifecycle::Lifecycle, owner: u3
     binding.admits(owner, task, sid) && bitmap_binding_live(lifecycle, binding)
 }
 
-fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut SilkBar) -> bool {
+fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut SilkBar, now: u64) -> bool {
     // A retained scene cannot be retired or release cleanup custody.
     if unsafe{(*core::ptr::addr_of!(RENDER_SCENE)).is_valid()}{return false;}
-    unsafe{RECORDING_CAPTURE.reconcile(sex_pdx::get_ticks());}
+    unsafe{RECORDING_CAPTURE.reconcile(now);}
     let mut changed = false;
     for index in 0..surface_lifecycle::CATALOG_CAPACITY {
         let Some(catalog) = lifecycle.catalog(index) else { continue; };
@@ -5029,10 +5028,10 @@ fn commit_published_text(published:&PublishedFrame)->usize{
     committed
 }
 
-fn finish_display_transactions(lifecycle: &mut surface_lifecycle::Lifecycle, published: Option<&PublishedFrame>) {
+fn finish_display_transactions(lifecycle: &mut surface_lifecycle::Lifecycle, published: Option<&PublishedFrame>, now: u64) {
     // A retained scene cannot be retired or release cleanup custody.
     if unsafe{(*core::ptr::addr_of!(RENDER_SCENE)).is_valid()}{return;}
-    unsafe{SCREEN_CAPTURE.reconcile(lifecycle,sex_pdx::get_ticks());RECORDING_CAPTURE.reconcile(sex_pdx::get_ticks());}
+    unsafe{SCREEN_CAPTURE.reconcile(lifecycle,now);RECORDING_CAPTURE.reconcile(now);}
     if let Some(published)=published{
         // This receipt belongs to the just-finished Main drain. No intake runs
         // between its scene capture, CPU publication and completion handling.
@@ -5264,12 +5263,21 @@ pub extern "C" fn _start() -> ! {
     };
 
     // 2. Listen for runtime FB handoff and SilkBar updates
+    let mut last_restriction_poll: u64 = 0;
+    let mut prev_drained: usize = 1;
+    let mut last_cleanup_scan: u64 = 0;
+    let mut lifecycle_ipc_seen = true;
+    let mut ready_done_mask: u8 = 0;
     loop {
-        restriction.poll(&mut restricted::Kernel,|effect|match effect {
-            sex_pdx::restricted_helper_provider::Effect::Scrub(subject)=>restricted::quiet(subject),
-            sex_pdx::restricted_helper_provider::Effect::Install(_)|sex_pdx::restricted_helper_provider::Effect::Expire(_)=>true,
-        });
-        restricted::publish(&restriction);
+        let now = sex_pdx::get_ticks();
+        if prev_drained > 0 || now.saturating_sub(last_restriction_poll) >= 1000 {
+            last_restriction_poll = now;
+            restriction.poll(&mut restricted::Kernel,|effect|match effect {
+                sex_pdx::restricted_helper_provider::Effect::Scrub(subject)=>restricted::quiet(subject),
+                sex_pdx::restricted_helper_provider::Effect::Install(_)|sex_pdx::restricted_helper_provider::Effect::Expire(_)=>true,
+            });
+            restricted::publish(&restriction);
+        }
         // Consume the Shell's committed UiIR records strictly in order. This
         // first stream is observed and checked; it drives no rendering yet.
         while let Some(stream)=uiir.as_mut() {
@@ -5286,6 +5294,7 @@ pub extern "C" fn _start() -> ! {
         // Announce only after the initialized renderer can drain ordinary work.
         // Retry each full recipient at most once per pass; never block draining.
         let ready_sent = ready_publisher.poll();
+        ready_done_mask |= ready_sent;
         if ready_sent & 1 != 0 {
             serial_println!("[display.ready.sent] to=silk-shell version=1");
         }
@@ -5297,7 +5306,6 @@ pub extern "C" fn _start() -> ! {
         // and the last opcode names the work it last accepted.
         unsafe {
             static mut HEARTBEAT_TICK: u64 = 0;
-            let now = sex_pdx::get_ticks();
             if now.wrapping_sub(HEARTBEAT_TICK) >= 6000 {
                 HEARTBEAT_TICK = now;
                 sex_pdx::serial_record!("[display.heartbeat] ticks={} loops={} last_op={:#x} last_caller={}", now, display_loop_counter, DISPLAY_LAST_OP, DISPLAY_LAST_CALLER);
@@ -5317,9 +5325,13 @@ pub extern "C" fn _start() -> ! {
         let mut cursor_only_moved = false;
         let mut needs_full_redraw = false;
         let mut drained: usize = 0;
-        if prepare_app_cleanup(&mut lifecycle, &mut bar) {
-            needs_surface_redraw = true;
-            needs_top_strip_redraw = true;
+        if lifecycle_ipc_seen || now.saturating_sub(last_cleanup_scan) >= 1000 {
+            lifecycle_ipc_seen = false;
+            last_cleanup_scan = now;
+            if prepare_app_cleanup(&mut lifecycle, &mut bar, now) {
+                needs_surface_redraw = true;
+                needs_top_strip_redraw = true;
+            }
         }
         if !fb_live {
             unsafe {
@@ -5331,8 +5343,8 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        if panel_battery_poll(sex_pdx::desktop_style::ui_scale()) { needs_top_strip_redraw = true; }
-        let raw_ticks = sex_pdx::get_ticks();
+        if panel_battery_poll(sex_pdx::desktop_style::ui_scale(), now) { needs_top_strip_redraw = true; }
+        let raw_ticks = now;
         let sec_now = raw_ticks / 62;
         if bar.civil_enabled&&bar.civil_clock.health(raw_ticks){
             needs_top_strip_redraw=true;
@@ -5597,7 +5609,7 @@ pub extern "C" fn _start() -> ! {
 
         // ── Bounded drain: process up to DRAIN_MAX messages ──
         // The message whose handling first asked for a full frame this cycle.
-        pixel_log_flush(sex_pdx::get_ticks());
+        pixel_log_flush(now);
         let mut full_cause: (u64, u32) = (0, 0);
         let mut prev_msg: (u64, u32) = (0, 0);
         for _drain_i in 0..DRAIN_MAX {
@@ -5605,6 +5617,19 @@ pub extern "C" fn _start() -> ! {
                 break;
             };
             drained += 1;
+            if matches!(
+                msg.type_id,
+                sex_pdx::app_lifecycle::OP_APP_EXIT
+                    | sex_pdx::app_lifecycle::OP_APP_REBORN
+                    | 0xEC
+                    | sex_pdx::app_lifecycle::OP_WINDOW_OPEN_COMBINED
+                    | 0xED
+                    | 0xEE
+                    | 0xEF
+            ) || (msg.type_id == 0xEB && msg.arg0 != CURSOR_SURFACE_ID)
+            {
+                lifecycle_ipc_seen = true;
+            }
             if needs_full_redraw && full_cause.0 == 0 { full_cause = prev_msg; }
             prev_msg = (msg.type_id, msg.caller_pd);
             if msg.type_id == sex_pdx::power::OP_DISPLAY_BACKLIGHT && msg.caller_pd == sex_pdx::uiir::SHELL_PD {
@@ -5631,16 +5656,16 @@ pub extern "C" fn _start() -> ! {
             if restricted::denied(msg.caller_pd){continue;}
             if msg.type_id==sex_pdx::desktop_recording_capture::OP_CONTROL{
                 let placement=recording_indicator::rect(&bar,unsafe{FB_W as usize},unsafe{FB_H as usize},chrome_metrics().scale()).is_some();
-                unsafe{RECORDING_CAPTURE.control(msg,sex_pdx::get_ticks(),placement);}
+                unsafe{RECORDING_CAPTURE.control(msg,now,placement);}
                 continue;
             }
             if msg.type_id==sex_pdx::desktop_recording_capture::OP_FRAME{
-                unsafe{RECORDING_CAPTURE.frame(msg,sex_pdx::get_ticks());}
+                unsafe{RECORDING_CAPTURE.frame(msg,now);}
                 continue;
             }
 
             if msg.type_id==sex_pdx::screen_capture::OP{
-                if unsafe{SCREEN_CAPTURE.request(msg,&lifecycle,sex_pdx::get_ticks(),FB_W as usize,FB_H as usize)}{pending_paint.request_full();}
+                if unsafe{SCREEN_CAPTURE.request(msg,&lifecycle,now,FB_W as usize,FB_H as usize)}{pending_paint.request_full();}
                 continue;
             }
 
@@ -5661,8 +5686,11 @@ pub extern "C" fn _start() -> ! {
             if msg.type_id == sex_pdx::app_lifecycle::OP_APP_EXIT {
                 if sex_pdx::app_lifecycle::ExitNotice::decode(msg.type_id, msg.caller_pd as u64,
                     [msg.arg0, msg.arg1, msg.arg2]).is_ok()
-                    && prepare_app_cleanup(&mut lifecycle, &mut bar) {
-                    needs_surface_redraw = true; needs_top_strip_redraw = true;
+                {
+                    last_cleanup_scan = now;
+                    if prepare_app_cleanup(&mut lifecycle, &mut bar, now) {
+                        needs_surface_redraw = true; needs_top_strip_redraw = true;
+                    }
                 }
                 continue;
             }
@@ -6920,7 +6948,7 @@ pub extern "C" fn _start() -> ! {
             ||(0..surface_lifecycle::CATALOG_CAPACITY).any(|i|lifecycle.phase(i)==Some(surface_lifecycle::Phase::Prepared));
         let (w,h)=unsafe{(FB_W as usize,FB_H as usize)};
         // A window still moving: draw the next frame of its animation.
-        let motion_now = sex_pdx::get_ticks();
+        let motion_now = now;
         // SilkBar macOS-style interactive animations: hover capsules, active/press
         // highlights, workspace pill transitions, and tray dropdown reveal.
         // Zero idle cost when settled; snaps immediately when animations are off.
@@ -6995,7 +7023,7 @@ pub extern "C" fn _start() -> ! {
         // Frame cost: from here to the completed publication.
         decor::take_cycles();decor::take_tally(0);decor::take_tally(1);decor::take_tally(2);decor::take_tally(3);decor::take_split();decor::take_parts();
         let render_start=decor::cycles_now();
-        let render_ms_start=sex_pdx::get_ticks();
+        let render_ms_start=now;
         // Why a full frame: the message above, else 1 menu/slide/motion settling after the
         // drain, 2 bitmap or lifecycle transaction, 3 scale receipt, 4 recording, 5 other.
         let full_why = if full_cause.0 != 0 { full_cause } else if needs_full_redraw { (1, 0) } else if transaction_full_render { (2, 0) }
@@ -7003,13 +7031,13 @@ pub extern "C" fn _start() -> ! {
         if needs_full_redraw||transaction_full_render||scale_receipts.needs_publication(){pending_paint.request_full();}
         if needs_surface_redraw{pending_paint.request_area();}
         if let Some(rect)=geom_damage_rect.rect(){pending_paint.request_damage(rect,w,h,bar_height());}
-        if let Some(r)=desktop_widgets::tick(&bar.civil_clock,w,h){text_damage.add(r,w,h);}
+        if let Some(r)=desktop_widgets::tick(&bar.civil_clock,w,h,now){text_damage.add(r,w,h);}
         if let Some(rect)=text_damage.rect(){pending_paint.request_damage(rect,w,h,bar_height());}
         if cursor_only_moved{pending_paint.request_cursor();}
         // A recording in progress repaints in full; decided before the strip and
         // pending-text joins so those stay last before the plan.
         unsafe{RECORDING_CAPTURE.placement(recording_indicator::rect(&bar,w,h,chrome_metrics().scale()).is_some());}
-        if unsafe{RECORDING_CAPTURE.needs_publication(sex_pdx::get_ticks())}{pending_paint.request_full();}
+        if unsafe{RECORDING_CAPTURE.needs_publication(now)}{pending_paint.request_full();}
         // Hover bands alone paint band by band; with any other damage (pending text
         // joins below) they join it. The strip is painted on its own either way.
         let bands_alone=!hover_bands.is_empty()&&!typed_completion_needs_publication()
@@ -7024,6 +7052,7 @@ pub extern "C" fn _start() -> ! {
         });
         if first_paint_wait.is_some() && paint_allowed { pending_paint.request_full(); }
         let plan=pending_paint.plan(w,h);
+        let paint_start_ms = if fb_live && paint_allowed && !plan.is_empty() { sex_pdx::get_ticks() } else { now };
         let published=if fb_live&&paint_allowed&&!plan.is_empty(){
             clock_canon_apply_to_bar(&mut bar);
             unsafe{render_prepared(FB_PTR as *mut u32,w,h,&bar,plan)}
@@ -7040,7 +7069,8 @@ pub extern "C" fn _start() -> ! {
             sex_pdx::serial_record!("[boot.desktop.shown] tsc={}", unsafe { core::arch::x86_64::_rdtsc() });
         }
         let render_cycles=decor::cycles_now().wrapping_sub(render_start);
-        let render_ms=sex_pdx::get_ticks().saturating_sub(render_ms_start);
+        let post_now = if published.is_some() { sex_pdx::get_ticks() } else { now };
+        let render_ms = if published.is_some() { post_now.saturating_sub(paint_start_ms) } else { 0 };
         if published.is_some() {
             let meter = unsafe { &mut *core::ptr::addr_of_mut!(FRAME_METER) };
             meter.record(render_ms);
@@ -7072,7 +7102,7 @@ pub extern "C" fn _start() -> ! {
         static mut FRAME_COST_BUDGET: u32 = 64;
         static mut FRAME_SLOW_BUDGET: u32 = 64;
         let paced_frame = (animating && paced || landing) && published.is_some();
-        if published.is_some() { if plan.is_full() { let r = run_stats(); r.full_op = full_why.0; r.full_pd = full_why.1; } run_stats_frame(sex_pdx::get_ticks(), render_ms, paced_frame, plan, unsafe { LAST_WRITTEN }); }
+        if published.is_some() { if plan.is_full() { let r = run_stats(); r.full_op = full_why.0; r.full_pd = full_why.1; } run_stats_frame(post_now, render_ms, paced_frame, plan, unsafe { LAST_WRITTEN }); }
         let budget = if paced_frame { core::ptr::addr_of_mut!(FRAME_COST_BUDGET) } else if published.is_some() && render_ms >= 20 { core::ptr::addr_of_mut!(FRAME_SLOW_BUDGET) } else { core::ptr::null_mut() };
         unsafe { if !budget.is_null() && *budget > 0 { *budget -= 1;
             let decor = decor::take_cycles();
@@ -7103,8 +7133,8 @@ pub extern "C" fn _start() -> ! {
                 sex_pdx::serial_record!("[display.scale.reply.sent] target={} receipt={:#x}",target,value);
             }
         }
-        finish_display_transactions(&mut lifecycle,published.as_ref());
-        unsafe{SCREEN_CAPTURE.poll();RECORDING_CAPTURE.poll(sex_pdx::get_ticks());}
+        finish_display_transactions(&mut lifecycle,published.as_ref(),post_now);
+        unsafe{SCREEN_CAPTURE.poll();RECORDING_CAPTURE.poll(post_now);}
         unsafe { for stage in &mut TEXT_STAGES { stage.poll_reply(sex_pdx::pdx_reply); } }
         unsafe { BITMAP_STORES.poll_reply(sex_pdx::pdx_reply); }
         pixel_shown_flush();
@@ -7129,12 +7159,49 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        // ── Yield once regardless of whether messages remain queued ──
+        prev_drained = drained;
         loop_iter = loop_iter.wrapping_add(1);
-        // Nothing arrived and nothing was painted: sleep until a message or the
-        // next clock check, so an idle desktop does not spin.
-        if drained==0 && (plan.is_empty() || !paint_allowed) { let _=sex_pdx::sys_wait_self_ticks(if animating { pacer.wait(sex_pdx::get_ticks()).clamp(1, 8) } else { 8 }); }
-        else { sex_pdx::sys_yield(); }
+        // Only yield when a deferred paint or full drain batch remains. Otherwise
+        // sleep until IPC or the nearest active timed deadline.
+        let deferred_paint = published.is_none() && !plan.is_empty() && paint_allowed;
+        if deferred_paint || drained >= DRAIN_MAX {
+            sex_pdx::sys_yield();
+        } else {
+            let mut next_wake: Option<u64> = None;
+            let mut want_wake = |ticks: u64| {
+                next_wake = Some(match next_wake {
+                    Some(cur) => cur.min(ticks),
+                    None => ticks,
+                });
+            };
+            if animating {
+                want_wake(pacer.wait(post_now).clamp(1, 8));
+            }
+            if let Some(rem) = unsafe { RECORDING_CAPTURE.next_wake(post_now) } {
+                want_wake(rem);
+            }
+            if let Some(rem) = noir_spaces::overview_next_wake(post_now) {
+                want_wake(rem);
+            }
+            if let Some(started) = first_paint_wait {
+                let rem = started.saturating_add(SETTINGS_WAIT_TICKS).saturating_sub(post_now);
+                want_wake(rem.clamp(1, 64));
+            }
+            if ready_done_mask != 0b11 {
+                want_wake(8);
+            }
+            if desktop_widgets::has_periodic_refresh()
+                || (bar.civil_enabled && bar.civil_clock.state() == silkbar_model::civil_clock::State::Snapshot)
+                || (!bar.civil_enabled && !clock_from_silkbar)
+                || unsafe { (*core::ptr::addr_of!(AMD)).is_some() }
+            {
+                want_wake(64);
+            }
+            match next_wake {
+                Some(ticks) => { let _ = sex_pdx::sys_wait_self_ticks(ticks); }
+                None => sex_pdx::sys_wait_self(),
+            }
+        }
     }
 }
 
