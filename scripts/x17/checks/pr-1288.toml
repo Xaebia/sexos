@@ -1,0 +1,24 @@
+# PR 1288: sexnet slice 1 — unify DNS wire query/parse onto sex-net::dns_wire.
+# Verifies DHCP lease & interface status, DNS resolution + HTTPS fetch, and that
+# the tether stays up through a screenshot upload with no sexnet faults.
+name = "pr-1288"
+about = "sexnet slice 1 (dns_wire): DHCP up, DNS + HTTPS fetch, tether stays up"
+proof = "P3"
+
+[[step]]
+send = "net"
+wait = 6
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "fetch https://example.com/ pr1288.html"
+wait = 30
+expect = ['Saved \d+ bytes']
+
+[[step]]
+shot = "pr-1288-tether.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexnet']

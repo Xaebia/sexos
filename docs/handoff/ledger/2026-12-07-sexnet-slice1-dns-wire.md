@@ -20,4 +20,4 @@ Replaced the duplicate hand-rolled RFC 1035 DNS query builder and response parse
 ## Verification
 - `cargo test -p sex-net --lib`: **100 passed, 0 failed** (including all `dns_wire::tests::*` compression, truncation, CNAME, and malformed-packet tests).
 - `cargo check -p sexnet --target x86_64-sex.json -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem`: **passed** (0 errors, 0 new warnings).
-- `x17` check added in `scripts/x17/checks/pr-<N>.toml` covering DHCP (`net`), DNS + HTTPS fetch (`fetch https://example.com/`), and tether staying up (`shot` + `crashes`).
+- `x17` check added in `scripts/x17/checks/pr-1288.toml` covering DHCP (`net`), DNS + HTTPS fetch (`fetch https://example.com/`), and tether staying up (`shot` + `crashes`).
