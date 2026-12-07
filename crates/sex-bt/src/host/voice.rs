@@ -34,6 +34,8 @@ pub mod code {
 pub const SCO: u8 = 0x03;
 /// Voice Setting: CVSD on the air, 16-bit two's complement linear PCM to the host.
 pub const VOICE_SETTING_CVSD: u16 = 0x0060;
+/// Voice Setting: transparent air mode (mSBC wide-band speech frames).
+pub const VOICE_SETTING_MSBC: u16 = 0x0003;
 /// Microphone samples kept for the reader: one second at 8 kHz.
 pub const MIC_BUFFER: usize = 8000;
 /// Speaker data per SCO packet (24 samples, 3 ms), as USB alternate setting 2 frames it.
@@ -45,6 +47,8 @@ const USER_ENDED: u8 = 0x13;
 
 /// eSCO, HFP S3: EV3 or 2-EV3, 10 ms latency, retransmit for power. Then SCO, D1: HV3.
 const SETTINGS: [(u16, u16, u8); 2] = [(0x0388, 0x000A, 0x01), (0x03C4, 0xFFFF, 0xFF)];
+/// eSCO for mSBC: HFP 1.8 T2 (EV3/2-EV3, 13 ms, retransmit for quality), then T1 (EV3, 8 ms).
+const MSBC_SETTINGS: [(u16, u16, u8); 2] = [(0x0388, 0x000D, 0x02), (0x03C8, 0x0008, 0x02)];
 
 /// One link's Hands-Free state.
 pub(super) struct Voice {
@@ -61,19 +65,33 @@ pub(super) struct Voice {
     /// The DLC the AT commands use (the first that opened).
     dlc: Option<u8>,
     ag: Ag,
+    /// Negotiated HFP codec (`hfp::CVSD` or `hfp::MSBC`).
+    codec: u8,
     /// The desktop wants the microphone.
-    wanted: bool,
+    pub(super) wanted: bool,
     /// The synchronous link's handle, once up.
-    sco: Option<u16>,
-    /// Setup Synchronous Connection sent: which of `SETTINGS`.
-    attempt: Option<usize>,
+    pub(super) sco: Option<u16>,
+    /// Setup Synchronous Connection sent: which of `SETTINGS` / `MSBC_SETTINGS`.
+    pub(super) attempt: Option<usize>,
     mic: VecDeque<i16>,
 }
 
 impl Voice {
     fn new(initiator: bool) -> Voice {
-        Voice { sdp: None, l2cap: None, mux: Session::new(initiator, l2cap::DEFAULT_MTU), hf_channel: None, outgoing: None, dlc: None,
-            ag: Ag::new(false), wanted: false, sco: None, attempt: None, mic: VecDeque::new() }
+        Voice {
+            sdp: None,
+            l2cap: None,
+            mux: Session::new(initiator, l2cap::DEFAULT_MTU),
+            hf_channel: None,
+            outgoing: None,
+            dlc: None,
+            ag: Ag::new(true),
+            codec: hfp::CVSD,
+            wanted: false,
+            sco: None,
+            attempt: None,
+            mic: VecDeque::new(),
+        }
     }
 }
 
@@ -175,6 +193,7 @@ impl Host {
         let sco = c.voice.take().and_then(|v| v.sco);
         if let Some(s) = sco { self.disconnect_sco(s); }
         self.notes.push_back(Note::VoiceClosed { handle });
+        self.resume_audio_after_voice(handle);
     }
 
     /// RFCOMM data from the headset.
@@ -202,10 +221,14 @@ impl Host {
                 rfcomm::Event::Closed { channel } => {
                     if v.dlc == Some(channel) {
                         v.dlc = None;
-                        v.ag = Ag::new(false);
+                        v.ag = Ag::new(true);
+                        v.codec = hfp::CVSD;
+                        v.wanted = false;
+                        v.attempt = None;
                         let sco = v.sco.take();
                         if let Some(s) = sco { self.disconnect_sco(s); }
                         self.notes.push_back(Note::VoiceClosed { handle });
+                        self.resume_audio_after_voice(handle);
                     }
                 }
                 rfcomm::Event::SessionClosed => {
@@ -234,10 +257,24 @@ impl Host {
                 }
                 hfp::Event::SpeakerGain(g) => self.notes.push_back(Note::VoiceGain { handle, mic: false, gain: g }),
                 hfp::Event::MicGain(g) => self.notes.push_back(Note::VoiceGain { handle, mic: true, gain: g }),
-                hfp::Event::CodecReady(_) | hfp::Event::AudioWanted => {
+                hfp::Event::CodecReady(codec) => {
+                    v.codec = codec;
+                    let can_setup = v.sco.is_none() && v.attempt.is_none();
+                    self.preempt_audio_for_voice(handle);
+                    if can_setup { self.setup_sco(handle, 0); }
+                }
+                hfp::Event::AudioWanted => {
                     // The headset asking for audio (AT+BCC) wants the link kept, too.
-                    if matches!(e, hfp::Event::AudioWanted) { v.wanted = true; }
-                    if v.sco.is_none() && v.attempt.is_none() { self.setup_sco(handle, 0); }
+                    v.wanted = true;
+                    let negotiate_msbc = v.ag.best_codec() == hfp::MSBC && v.ag.codec.is_none();
+                    let can_setup = v.sco.is_none() && v.attempt.is_none();
+                    self.preempt_audio_for_voice(handle);
+                    if negotiate_msbc {
+                        let out = self.conn(handle).and_then(|c| c.voice.as_mut()).map(|v| v.ag.start_call()).unwrap_or_default();
+                        self.hfp_out(handle, out);
+                    } else if can_setup {
+                        self.setup_sco(handle, 0);
+                    }
                 }
                 hfp::Event::Button(button) => self.notes.push_back(Note::VoiceButton { handle, button }),
             }
@@ -247,12 +284,14 @@ impl Host {
     fn setup_sco(&mut self, handle: u16, attempt: usize) {
         let Some(v) = self.conn(handle).and_then(|c| c.voice.as_mut()) else { return };
         v.attempt = Some(attempt);
-        let (packets, latency, retransmit) = SETTINGS[attempt];
+        let msbc = v.codec == hfp::MSBC;
+        let (packets, latency, retransmit) = if msbc { MSBC_SETTINGS[attempt] } else { SETTINGS[attempt] };
+        let voice_setting = if msbc { VOICE_SETTING_MSBC } else { VOICE_SETTING_CVSD };
         let mut p = handle.to_le_bytes().to_vec();
         p.extend_from_slice(&8000u32.to_le_bytes());
         p.extend_from_slice(&8000u32.to_le_bytes());
         p.extend_from_slice(&latency.to_le_bytes());
-        p.extend_from_slice(&VOICE_SETTING_CVSD.to_le_bytes());
+        p.extend_from_slice(&voice_setting.to_le_bytes());
         p.push(retransmit);
         p.extend_from_slice(&packets.to_le_bytes());
         self.send_command(hci::command(code::SETUP_SYNCHRONOUS_CONNECTION, &p));
@@ -264,26 +303,47 @@ impl Host {
         self.send_command(hci::command(super::code::DISCONNECT, &p));
     }
 
+    /// Whether HFP voice/SCO is currently active or being established on this link.
+    pub(super) fn voice_active(&self, handle: u16) -> bool {
+        self.conns.iter().find(|c| c.handle == handle)
+            .and_then(|c| c.voice.as_ref())
+            .is_some_and(|v| v.wanted || v.sco.is_some() || v.attempt.is_some())
+    }
+
+    /// Negotiated HFP codec (`hfp::CVSD` or `hfp::MSBC`), once the SLC is up.
+    pub fn voice_codec(&self, handle: u16) -> Option<u8> {
+        let v = self.conns.iter().find(|c| c.handle == handle)?.voice.as_ref()?;
+        v.ag.connected().then_some(v.codec)
+    }
+
     /// The desktop starts listening to the headset's microphone. With the Service Level
     /// Connection not up yet, it opens as soon as it is.
     pub fn start_voice(&mut self, handle: u16) {
         if !self.secure(handle) { return; }
-        let Some(v) = self.conn(handle).and_then(|c| c.voice.as_mut()) else { return };
-        v.wanted = true;
-        if !v.ag.connected() || v.sco.is_some() || v.attempt.is_some() { return; }
-        let out = v.ag.start_call();
+        let out = {
+            let Some(v) = self.conn(handle).and_then(|c| c.voice.as_mut()) else { return };
+            v.wanted = true;
+            if !v.ag.connected() || v.sco.is_some() || v.attempt.is_some() { return; }
+            v.ag.start_call()
+        };
+        self.preempt_audio_for_voice(handle);
         self.hfp_out(handle, out);
     }
 
     /// The desktop stopped listening: the call ends and the audio link goes.
     pub fn stop_voice(&mut self, handle: u16) {
-        let Some(v) = self.conn(handle).and_then(|c| c.voice.as_mut()) else { return };
-        v.wanted = false;
-        v.mic.clear();
-        let sco = v.sco;
-        let out = v.ag.end_call();
+        let (sco, out) = {
+            let Some(v) = self.conn(handle).and_then(|c| c.voice.as_mut()) else { return };
+            v.wanted = false;
+            v.mic.clear();
+            (v.sco, v.ag.end_call())
+        };
         self.hfp_out(handle, out);
-        if let Some(s) = sco { self.disconnect_sco(s); }
+        if let Some(s) = sco {
+            self.disconnect_sco(s);
+        } else {
+            self.resume_audio_after_voice(handle);
+        }
     }
 
     /// Links whose Service Level Connection is up.
@@ -329,9 +389,18 @@ impl Host {
     pub(super) fn sco_setup_refused(&mut self, status: u8) {
         let Some(c) = self.conns.iter_mut().find(|c| c.voice.as_ref().is_some_and(|v| v.attempt.is_some())) else { return };
         let handle = c.handle;
-        let Some(a) = c.voice.as_mut().and_then(|v| v.attempt.take()) else { return };
-        if a + 1 < SETTINGS.len() { self.setup_sco(handle, a + 1); }
-        else { self.notes.push_back(Note::VoiceFailed { handle, code: status as u16 }); }
+        let Some(v) = c.voice.as_mut() else { return };
+        let Some(a) = v.attempt.take() else { return };
+        let limit = if v.codec == hfp::MSBC { MSBC_SETTINGS.len() } else { SETTINGS.len() };
+        if a + 1 < limit {
+            self.setup_sco(handle, a + 1);
+        } else {
+            v.wanted = false;
+            let out = v.ag.end_call();
+            self.hfp_out(handle, out);
+            self.notes.push_back(Note::VoiceFailed { handle, code: status as u16 });
+            self.resume_audio_after_voice(handle);
+        }
     }
 
     /// A synchronous data packet (with its type byte) from the controller.
@@ -364,10 +433,17 @@ impl Host {
             return;
         };
         let attempt = v.attempt.take();
+        let limit = if v.codec == hfp::MSBC { MSBC_SETTINGS.len() } else { SETTINGS.len() };
         if status != 0 {
             match attempt {
-                Some(a) if a + 1 < SETTINGS.len() => self.setup_sco(handle, a + 1),
-                _ => self.notes.push_back(Note::VoiceFailed { handle, code: status as u16 }),
+                Some(a) if a + 1 < limit => self.setup_sco(handle, a + 1),
+                _ => {
+                    v.wanted = false;
+                    let out = v.ag.end_call();
+                    self.hfp_out(handle, out);
+                    self.notes.push_back(Note::VoiceFailed { handle, code: status as u16 });
+                    self.resume_audio_after_voice(handle);
+                }
             }
             return;
         }
@@ -381,9 +457,18 @@ impl Host {
     pub(super) fn sco_gone(&mut self, sco: u16) -> bool {
         let Some(c) = self.conns.iter_mut().find(|c| c.voice.as_ref().is_some_and(|v| v.sco == Some(sco))) else { return false };
         let handle = c.handle;
-        if let Some(v) = c.voice.as_mut() { v.sco = None; v.mic.clear(); }
+        let out = if let Some(v) = c.voice.as_mut() {
+            v.sco = None;
+            v.wanted = false;
+            v.mic.clear();
+            v.ag.end_call()
+        } else {
+            Vec::new()
+        };
         self.sco_out.retain(|p| p.len() < 3 || u16::from_le_bytes([p[1], p[2]]) & 0xFFF != sco);
+        self.hfp_out(handle, out);
         self.notes.push_back(Note::VoiceClosed { handle });
+        self.resume_audio_after_voice(handle);
         true
     }
 
@@ -395,13 +480,18 @@ impl Host {
         let ok = handle.is_some_and(|h| self.secure(h) && self.voice_ready(h));
         let mut p = addr.0.to_vec();
         if ok {
+            let h = handle.unwrap();
+            let voice_setting = self.conn(h).and_then(|c| c.voice.as_mut()).map(|v| {
+                v.wanted = true;
+                if v.codec == hfp::MSBC { VOICE_SETTING_MSBC } else { VOICE_SETTING_CVSD }
+            }).unwrap_or(VOICE_SETTING_CVSD);
+            self.preempt_audio_for_voice(h);
             p.extend_from_slice(&8000u32.to_le_bytes());
             p.extend_from_slice(&8000u32.to_le_bytes());
             p.extend_from_slice(&0xFFFFu16.to_le_bytes());
-            p.extend_from_slice(&VOICE_SETTING_CVSD.to_le_bytes());
+            p.extend_from_slice(&voice_setting.to_le_bytes());
             p.push(0xFF);
             p.extend_from_slice(&0x03BFu16.to_le_bytes());
-            if let Some(v) = handle.and_then(|h| self.conn(h)).and_then(|c| c.voice.as_mut()) { v.wanted = true; }
             self.send_command(hci::command(code::ACCEPT_SYNCHRONOUS_CONNECTION, &p));
         } else {
             p.push(0x0D); // limited resources

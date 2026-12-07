@@ -326,11 +326,30 @@ impl Source {
     /// Close the stream.
     pub fn close(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
-        if matches!(self.state, State::Open | State::Streaming | State::Configured) {
+        if matches!(self.state, State::Configured | State::Opening | State::Open | State::Streaming) {
             self.state = State::Closing;
             let p = [self.remote << 2];
             self.command(signal::CLOSE, &p, &mut out);
         }
+        out
+    }
+    /// Abort a stream in any non-Idle state to recover from a wedged peer or dropped
+    /// transport channel (AVDTP 1.3 §8.15). If no remote SEID is known yet, resets
+    /// locally to `Idle` and emits `Out::Closed`.
+    pub fn abort(&mut self) -> Vec<Out> {
+        let mut out = Vec::new();
+        if matches!(self.state, State::Idle | State::Aborting) { return out; }
+        self.candidates.clear();
+        if self.remote == 0 {
+            self.state = State::Idle;
+            self.config = None;
+            self.pending = None;
+            out.push(Out::Closed);
+            return out;
+        }
+        self.state = State::Aborting;
+        let p = [self.remote << 2];
+        self.command(signal::ABORT, &p, &mut out);
         out
     }
 
@@ -440,7 +459,7 @@ impl Source {
                 if p.len() < 2 { return self.reply(l, kind::REJECT, s, &[0, error::BAD_LENGTH], out); }
                 if !ours(p) { return self.reply(l, kind::REJECT, s, &[0, error::BAD_ACP_SEID], out); }
                 let int = p[1] >> 2;
-                if !matches!(self.state, State::Idle | State::Discovering | State::Capabilities) || !(1..=0x3E).contains(&int) {
+                if !matches!(self.state, State::Idle | State::Discovering | State::Capabilities | State::Configuring) || !(1..=0x3E).contains(&int) {
                     return self.reply(l, kind::REJECT, s, &[0, error::SEP_IN_USE], out);
                 }
                 let Some(caps) = parse_capabilities(&p[2..]) else { return self.reply(l, kind::REJECT, s, &[0, error::BAD_PAYLOAD_FORMAT], out) };
