@@ -16,6 +16,7 @@ impl Deadline{
   self.at.compare_exchange(0,at,Ordering::AcqRel,Ordering::Acquire).ok().map(|_|at)
  }
  pub fn cancel(&self){self.at.store(0,Ordering::Release);}
+ pub fn peek(&self)->Option<u64>{let d=self.at.load(Ordering::Acquire);(d!=0).then_some(d)}
  /// One claim only; competing IPC wake/cancellation can win instead. A timer
  /// wake may coalesce with another event and never means an inbox was consumed.
  pub fn take_due(&self,now:u64)->Option<u64>{
