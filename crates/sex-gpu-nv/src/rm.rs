@@ -58,8 +58,13 @@ const GR_SCHEDULE_ENABLE: [u8; 2] = [1, 0]; // bEnable, bSkipSubmit
 pub const CMD_INTERNAL_PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
 pub const PERF_BOOST_SET_2X_SIZE: usize = 8;
 /// `NV2080_CTRL_PERF_BOOST_FLAGS_CMD_*`: clear or assert a P-state/clock boost.
-pub const PERF_BOOST_FLAG_CLEAR: u32 = 0;
-pub const PERF_BOOST_FLAG_BOOST: u32 = 1;
+/// On Ampere (GA104, GSP-RM 535.113.01), `BOOST_TO_MAX` (`0x02`) and
+/// `BOOST_TO_MAX | CUDA` (`0x12`) return `NV_OK`, whereas `BOOST_1LEVEL` (`0x01`)
+/// returns `NV_ERR_INVALID_ARGUMENT`.
+pub const PERF_BOOST_FLAG_CLEAR: u32 = 0x00;
+pub const PERF_BOOST_FLAG_BOOST: u32 = 0x02;
+pub const PERF_BOOST_FLAG_BOOST_TO_MAX: u32 = 0x02;
+pub const PERF_BOOST_FLAG_CUDA: u32 = 0x10;
 /// `NV2080_CTRL_PERF_BOOST_DURATION_*` (seconds).
 pub const PERF_BOOST_DURATION_MAX: u32 = 3600;
 pub const PERF_BOOST_DURATION_INFINITE: u32 = 0xffff_ffff;
