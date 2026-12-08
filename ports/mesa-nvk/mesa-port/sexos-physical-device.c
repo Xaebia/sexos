@@ -46,6 +46,7 @@ nvk_sexos_get_device_features(const struct nv_device_info *info,
 {
    *features = (struct vk_features) {
       /* Vulkan 1.0 */
+      .samplerAnisotropy = true,
       .shaderFloat64 = true,
       .shaderInt64 = true,
       .shaderInt16 = true,

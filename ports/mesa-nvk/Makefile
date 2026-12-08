@@ -62,8 +62,12 @@ $(OUT)/test_device_info_v2: test_device_info_v2.c device_info_v2.c device_info_v
 $(OUT)/test_nvkmd_n1: test_nvkmd_n1.c mesa-port/nvkmd_sexos.c mesa-port/nvkmd_sexos.h mesa-port/sexos-enumerate.c mesa-port/sexos-enumerate.h device_info_v2.c device_info_v2.h v3_ring.h identity.h | $(OUT)
 	$(HOST_CC) $(WARN) -D_POSIX_C_SOURCE=200809L -I. -Itest_mesa_shims test_nvkmd_n1.c mesa-port/nvkmd_sexos.c mesa-port/sexos-enumerate.c device_info_v2.c -o $@
 
-check: all $(OUT)/test_nvkmd_n1 $(OUT)/test_device_info_v2 $(OUT)/test_device_admission $(OUT)/test_dispatcher $(OUT)/test_bound_memory $(OUT)/test_submit $(OUT)/test_identity $(OUT)/test_query $(OUT)/test_presentation $(OUT)/test_resource
+$(OUT)/test_graphics_descriptors: test_graphics_descriptors.c mesa-port/sexos-graphics.c mesa-port/sexos-graphics.h | $(OUT)
+	$(HOST_CC) $(WARN) -DSEXOS_GRAPHICS_HOST_TEST -Imesa-port test_graphics_descriptors.c mesa-port/sexos-graphics.c -o $@
+
+check: all $(OUT)/test_nvkmd_n1 $(OUT)/test_graphics_descriptors $(OUT)/test_device_info_v2 $(OUT)/test_device_admission $(OUT)/test_dispatcher $(OUT)/test_bound_memory $(OUT)/test_submit $(OUT)/test_identity $(OUT)/test_query $(OUT)/test_presentation $(OUT)/test_resource
 	$(OUT)/test_nvkmd_n1
+	$(OUT)/test_graphics_descriptors
 	$(OUT)/test_device_info_v2
 	$(OUT)/test_device_admission
 	$(OUT)/test_dispatcher

@@ -30,13 +30,23 @@
 #define NVK_SEXOS_MAX_SETS              8u
 #define NVK_SEXOS_MAX_BINDINGS_PER_SET  16u
 #define NVK_SEXOS_MAX_COLOR_ATTACHMENTS 8u
-#define NVK_SEXOS_MAX_PUSH_3D_WORDS     256u
+#define NVK_SEXOS_MAX_VERTEX_BINDINGS   16u
+#define NVK_SEXOS_MAX_VERTEX_ATTRS      32u
+#define NVK_SEXOS_MAX_VIEWPORTS         16u
+#define NVK_SEXOS_MAX_PUSH_3D_WORDS     1024u
 
-/* Ampere subchannels and hardware class IDs */
+/* Ampere subchannels, pushbuffer headers, and hardware class IDs */
 #define NVK_SUBC_3D                     UINT32_C(0)
 #define NVK_SUBC_COMPUTE                UINT32_C(1)
 #define NVK_AMPERE_3D_B                 UINT32_C(0xc797)
 #define NVK_AMPERE_COMPUTE_B            UINT32_C(0xc7c0)
+
+#define NVK_PUSH_HDR(sec_op, subc, method, count) \
+   (((uint32_t)(sec_op) << 29) | ((uint32_t)(count) << 16) | \
+    ((uint32_t)(subc) << 13) | ((uint32_t)(method) >> 2))
+
+#define NVK_SEC_OP_INC                  UINT32_C(1)
+#define NVK_SEC_OP_IMMD                 UINT32_C(4)
 
 struct nvk_sexos_queue {
    struct vk_queue vk;
@@ -65,6 +75,11 @@ struct nvk_sexos_image {
    uint64_t addr;
    uint32_t stride_bytes;
    uint64_t size_bytes;
+   uint64_t layer_stride_bytes;
+   uint32_t bpp;
+   uint8_t gob_height_log2;
+   uint8_t gob_depth_log2;
+   bool is_block_linear;
    bool is_swapchain;
 };
 
@@ -74,6 +89,7 @@ struct nvk_sexos_image_view {
    VkImageViewType view_type;
    VkFormat format;
    VkImageSubresourceRange subresource_range;
+   uint32_t tic[8];
 };
 
 struct nvk_sexos_descriptor_binding {
@@ -100,6 +116,10 @@ struct nvk_sexos_descriptor_slot {
    VkDescriptorType type;
    uint64_t buffer_va;
    uint64_t buffer_range;
+   bool has_tic;
+   bool has_tsc;
+   uint32_t tic[8];
+   uint32_t tsc[8];
 };
 
 struct nvk_sexos_descriptor_set {
@@ -109,11 +129,61 @@ struct nvk_sexos_descriptor_set {
    struct nvk_sexos_descriptor_slot slots[NVK_SEXOS_MAX_BINDINGS_PER_SET];
 };
 
+struct nvk_sexos_graphics_state {
+   /* Vertex input */
+   uint32_t vertex_binding_count;
+   VkVertexInputBindingDescription vertex_bindings[NVK_SEXOS_MAX_VERTEX_BINDINGS];
+   uint32_t vertex_attr_count;
+   VkVertexInputAttributeDescription vertex_attrs[NVK_SEXOS_MAX_VERTEX_ATTRS];
+
+   /* Input assembly */
+   VkPrimitiveTopology topology;
+   bool primitive_restart_enable;
+
+   /* Rasterization */
+   bool depth_clamp_enable;
+   bool rasterizer_discard_enable;
+   VkPolygonMode polygon_mode;
+   VkCullModeFlags cull_mode;
+   VkFrontFace front_face;
+   bool depth_bias_enable;
+   float line_width;
+
+   /* Multisample */
+   VkSampleCountFlagBits rasterization_samples;
+   bool sample_shading_enable;
+   bool alpha_to_coverage_enable;
+
+   /* Depth / stencil */
+   bool depth_test_enable;
+   bool depth_write_enable;
+   VkCompareOp depth_compare_op;
+   bool stencil_test_enable;
+
+   /* Color blend */
+   bool logic_op_enable;
+   VkLogicOp logic_op;
+   uint32_t color_blend_attachment_count;
+   VkPipelineColorBlendAttachmentState color_blend_attachments[NVK_SEXOS_MAX_COLOR_ATTACHMENTS];
+   float blend_constants[4];
+};
+
 struct nvk_sexos_pipeline {
    struct vk_object_base base;
+   bool is_graphics;
    struct nak_shader_bin *bin;
+   struct nak_shader_bin *vs_bin;
+   struct nak_shader_bin *fs_bin;
+   struct nvk_sexos_graphics_state gfx;
    uint32_t qmd[64];
    uint64_t first_qword;
+};
+
+struct nvk_sexos_vertex_binding_state {
+   bool bound;
+   uint64_t addr;
+   uint64_t size;
+   uint32_t stride;
 };
 
 struct nvk_sexos_cmd_buffer {
@@ -126,7 +196,7 @@ struct nvk_sexos_cmd_buffer {
    bool has_dispatch;
    uint32_t dispatch_groups[3];
 
-   /* Ampere 0xC797 3D dynamic rendering & draw state */
+   /* Ampere 0xC797 3D dynamic rendering, pipeline & draw state */
    bool in_rendering;
    bool has_3d_cmds;
    VkRect2D render_area;
@@ -134,10 +204,25 @@ struct nvk_sexos_cmd_buffer {
    struct nvk_sexos_image_view *color_attachments[NVK_SEXOS_MAX_COLOR_ATTACHMENTS];
    VkClearColorValue clear_colors[NVK_SEXOS_MAX_COLOR_ATTACHMENTS];
    bool clear_color_enabled[NVK_SEXOS_MAX_COLOR_ATTACHMENTS];
+   struct nvk_sexos_vertex_binding_state vertex_buffers[NVK_SEXOS_MAX_VERTEX_BINDINGS];
+   bool index_buffer_bound;
+   uint64_t index_buffer_va;
+   VkIndexType index_type;
+   uint32_t viewport_count;
+   VkViewport viewports[NVK_SEXOS_MAX_VIEWPORTS];
+   uint32_t scissor_count;
+   VkRect2D scissors[NVK_SEXOS_MAX_VIEWPORTS];
    uint32_t draw_count;
    uint32_t push_3d_count;
    uint32_t push_3d[NVK_SEXOS_MAX_PUSH_3D_WORDS];
 };
+
+static inline void
+nvk_sexos_push_3d_word(struct nvk_sexos_cmd_buffer *cmd, uint32_t word)
+{
+   if (cmd->push_3d_count < NVK_SEXOS_MAX_PUSH_3D_WORDS)
+      cmd->push_3d[cmd->push_3d_count++] = word;
+}
 
 struct nvk_sexos_device {
    struct vk_device vk;

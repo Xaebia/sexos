@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "sexos-device.h"
+#include "sexos-graphics.h"
 
 #include "nvk_entrypoints.h"
 
@@ -74,6 +75,14 @@ nvk_sexos_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
    memset(cmd->color_attachments, 0, sizeof(cmd->color_attachments));
    memset(cmd->clear_colors, 0, sizeof(cmd->clear_colors));
    memset(cmd->clear_color_enabled, 0, sizeof(cmd->clear_color_enabled));
+   memset(cmd->vertex_buffers, 0, sizeof(cmd->vertex_buffers));
+   cmd->index_buffer_bound = false;
+   cmd->index_buffer_va = 0;
+   cmd->index_type = VK_INDEX_TYPE_UINT32;
+   cmd->viewport_count = 0;
+   memset(cmd->viewports, 0, sizeof(cmd->viewports));
+   cmd->scissor_count = 0;
+   memset(cmd->scissors, 0, sizeof(cmd->scissors));
    cmd->draw_count = 0;
    cmd->push_3d_count = 0;
 }
@@ -98,20 +107,6 @@ static const struct vk_command_buffer_ops nvk_sexos_cmd_buffer_ops = {
 /* -------------------------------------------------------------------------
  * Ampere 0xC7C0 compute & 0xC797 3D pushbuffer helpers
  * ------------------------------------------------------------------------- */
-
-#define NVK_PUSH_HDR(sec_op, subc, method, count) \
-   (((uint32_t)(sec_op) << 29) | ((uint32_t)(count) << 16) | \
-    ((uint32_t)(subc) << 13) | ((uint32_t)(method) >> 2))
-
-#define NVK_SEC_OP_INC       UINT32_C(1)
-#define NVK_SEC_OP_IMMD      UINT32_C(4)
-
-static inline void
-nvk_sexos_push_3d_word(struct nvk_sexos_cmd_buffer *cmd, uint32_t word)
-{
-   if (cmd->push_3d_count < NVK_SEXOS_MAX_PUSH_3D_WORDS)
-      cmd->push_3d[cmd->push_3d_count++] = word;
-}
 
 static inline uint32_t
 nvk_sexos_color_format_hw(VkFormat format)
@@ -850,6 +845,14 @@ nvk_DestroyPipeline(VkDevice _device,
       nak_shader_bin_destroy(pipe->bin);
       pipe->bin = NULL;
    }
+   if (pipe->vs_bin != NULL) {
+      nak_shader_bin_destroy(pipe->vs_bin);
+      pipe->vs_bin = NULL;
+   }
+   if (pipe->fs_bin != NULL) {
+      nak_shader_bin_destroy(pipe->fs_bin);
+      pipe->fs_bin = NULL;
+   }
    vk_object_free(&dev->vk, pAllocator, pipe);
 }
 
@@ -1130,6 +1133,41 @@ nvk_UpdateDescriptorSets(VkDevice _device,
          }
          break;
       }
+      case VK_DESCRIPTOR_TYPE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+         for (uint32_t d = 0; d < w->descriptorCount; d++) {
+            uint32_t idx = w->dstBinding + w->dstArrayElement + d;
+            if (idx >= NVK_SEXOS_MAX_BINDINGS_PER_SET)
+               break;
+            const VkDescriptorImageInfo *ii = &w->pImageInfo[d];
+            struct nvk_sexos_descriptor_slot slot;
+            memset(&slot, 0, sizeof(slot));
+            slot.valid = true;
+            slot.type = w->descriptorType;
+
+            if (w->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER &&
+                ii->imageView != VK_NULL_HANDLE) {
+               VK_FROM_HANDLE(nvk_sexos_image_view, view, ii->imageView);
+               if (view != NULL) {
+                  nvk_sexos_image_view_encode_tic(view, slot.tic);
+                  slot.has_tic = true;
+               }
+            }
+            if ((w->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                 w->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
+                ii->sampler != VK_NULL_HANDLE) {
+               VK_FROM_HANDLE(nvk_sexos_sampler, samp, ii->sampler);
+               if (samp != NULL) {
+                  memcpy(slot.tsc, samp->tsc, sizeof(slot.tsc));
+                  slot.has_tsc = true;
+               }
+            }
+            set->slots[idx] = slot;
+         }
+         break;
+      }
       default:
          break;
       }
@@ -1216,11 +1254,31 @@ nvk_CreateImage(VkDevice _device,
    uint32_t width = pCreateInfo->extent.width ? pCreateInfo->extent.width : 1u;
    uint32_t height = pCreateInfo->extent.height ? pCreateInfo->extent.height : 1u;
    uint32_t depth = pCreateInfo->extent.depth ? pCreateInfo->extent.depth : 1u;
+   uint32_t mips = pCreateInfo->mipLevels ? pCreateInfo->mipLevels : 1u;
    uint32_t layers = pCreateInfo->arrayLayers ? pCreateInfo->arrayLayers : 1u;
+   uint32_t bpp = nvk_sexos_vk_format_bpp(pCreateInfo->format);
+   bool block_linear = (pCreateInfo->tiling != VK_IMAGE_TILING_LINEAR);
+   enum nvk_amp_image_dim dim =
+      nvk_sexos_vk_image_type_to_dim(pCreateInfo->imageType,
+                                     pCreateInfo->flags, layers);
 
-   img->stride_bytes = align(width * 4u, 256u);
-   img->size_bytes =
-      align64((uint64_t)img->stride_bytes * height * depth * layers, 4096u);
+   struct nvk_amp_tiling_layout layout;
+   if (nvk_amp_calc_tiling_layout(block_linear, dim, bpp, width, height, depth,
+                                  mips, layers, &layout)) {
+      img->is_block_linear = layout.block_linear;
+      img->gob_height_log2 = layout.gob_height_log2;
+      img->gob_depth_log2 = layout.gob_depth_log2;
+      img->bpp = layout.bpp;
+      img->stride_bytes = layout.pitch_bytes;
+      img->layer_stride_bytes = layout.layer_stride_bytes;
+      img->size_bytes = layout.total_size_bytes;
+   } else {
+      img->bpp = bpp;
+      img->stride_bytes = align(width * bpp, 256u);
+      img->layer_stride_bytes = (uint64_t)img->stride_bytes * height * depth;
+      img->size_bytes =
+         align64(img->layer_stride_bytes * layers, 4096u);
+   }
 
    *pImage = nvk_sexos_image_to_handle(img);
    return VK_SUCCESS;
@@ -1253,9 +1311,22 @@ nvk_GetDeviceImageMemoryRequirements(
    uint32_t width = ci->extent.width ? ci->extent.width : 1u;
    uint32_t height = ci->extent.height ? ci->extent.height : 1u;
    uint32_t depth = ci->extent.depth ? ci->extent.depth : 1u;
+   uint32_t mips = ci->mipLevels ? ci->mipLevels : 1u;
    uint32_t layers = ci->arrayLayers ? ci->arrayLayers : 1u;
-   uint32_t stride = align(width * 4u, 256u);
-   uint64_t size = align64((uint64_t)stride * height * depth * layers, 4096u);
+   uint32_t bpp = nvk_sexos_vk_format_bpp(ci->format);
+   bool block_linear = (ci->tiling != VK_IMAGE_TILING_LINEAR);
+   enum nvk_amp_image_dim dim =
+      nvk_sexos_vk_image_type_to_dim(ci->imageType, ci->flags, layers);
+
+   struct nvk_amp_tiling_layout layout;
+   uint64_t size = 0;
+   if (nvk_amp_calc_tiling_layout(block_linear, dim, bpp, width, height, depth,
+                                  mips, layers, &layout)) {
+      size = layout.total_size_bytes;
+   } else {
+      uint32_t stride = align(width * bpp, 256u);
+      size = align64((uint64_t)stride * height * depth * layers, 4096u);
+   }
 
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
       .size = size,
@@ -1316,6 +1387,7 @@ nvk_CreateImageView(VkDevice _device,
    view->view_type = pCreateInfo->viewType;
    view->format = pCreateInfo->format;
    view->subresource_range = pCreateInfo->subresourceRange;
+   nvk_sexos_image_view_encode_tic(view, view->tic);
 
    *pView = nvk_sexos_image_view_to_handle(view);
    return VK_SUCCESS;
@@ -1382,7 +1454,11 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          nvk_sexos_push_3d_word(cmd, view->image->stride_bytes);
          nvk_sexos_push_3d_word(cmd, view->image->vk.extent.height);
          nvk_sexos_push_3d_word(cmd, nvk_sexos_color_format_hw(view->format));
-         nvk_sexos_push_3d_word(cmd, UINT32_C(1) << 4); /* LAYOUT_PITCH */
+         nvk_sexos_push_3d_word(
+            cmd,
+            view->image->is_block_linear
+               ? ((uint32_t)(view->image->gob_height_log2 & 0x7u) << 4)
+               : (UINT32_C(1) << 4)); /* LAYOUT_BLOCKLINEAR vs LAYOUT_PITCH */
       }
 
       if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
