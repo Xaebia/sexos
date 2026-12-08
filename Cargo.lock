@@ -8932,6 +8932,7 @@ dependencies = [
  "sex-config",
  "sex-graphics",
  "sex-ime",
+ "sex-init",
  "sex-keymap",
  "sex-pdx",
  "sex-rt",
@@ -9193,6 +9194,7 @@ version = "0.1.0"
 name = "spindle-shell"
 version = "0.1.0"
 dependencies = [
+ "sex-init",
  "sex-shape",
 ]
 
