@@ -90,6 +90,7 @@ pub mod pde;
 pub mod pramin;
 pub mod pte;
 pub mod radix3;
+pub mod raytracing;
 pub mod regs;
 pub mod retirement_gate;
 pub mod rm;
