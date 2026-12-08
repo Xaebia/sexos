@@ -36,7 +36,7 @@ fn perf_boost_wire_bytes_and_rm_control_header() {
 
     // Boost with infinite duration.
     let boost_inf = rm::perf_boost_params(PERF_BOOST_FLAG_BOOST, PERF_BOOST_DURATION_INFINITE).unwrap();
-    assert_eq!(boost_inf, [0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]);
+    assert_eq!(boost_inf, [0x02, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]);
 
     // Clear with bounded duration (60 s).
     let clear_60 = rm::perf_boost_params(PERF_BOOST_FLAG_CLEAR, 60).unwrap();
@@ -65,7 +65,7 @@ fn perf_boost_wire_bytes_and_rm_control_header() {
     assert_eq!(r32(&ctrl, 12), 0); // status
     assert_eq!(r32(&ctrl, 16), 8); // paramsSize
     assert_eq!(r32(&ctrl, 20), 0); // flags
-    assert_eq!(&ctrl[CONTROL_HDR..], &[0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]);
+    assert_eq!(&ctrl[CONTROL_HDR..], &[0x02, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]);
 }
 
 /// Write a GSP->driver message onto `msgq` in `shm` at `slot`, returning the next slot.
@@ -182,7 +182,7 @@ fn session_set_perf_boost_sends_exact_rm_control() {
     assert_eq!(sim.seen_controls.len(), 3);
     assert_eq!(
         sim.seen_controls[0],
-        (CLIENT, SUBDEVICE, CMD_INTERNAL_PERF_BOOST_SET_2X, vec![1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff])
+        (CLIENT, SUBDEVICE, CMD_INTERNAL_PERF_BOOST_SET_2X, vec![2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff])
     );
     assert_eq!(
         sim.seen_controls[1],
@@ -190,7 +190,7 @@ fn session_set_perf_boost_sends_exact_rm_control() {
     );
     assert_eq!(
         sim.seen_controls[2],
-        (CLIENT, SUBDEVICE, CMD_INTERNAL_PERF_BOOST_SET_2X, vec![1, 0, 0, 0, 30, 0, 0, 0])
+        (CLIENT, SUBDEVICE, CMD_INTERNAL_PERF_BOOST_SET_2X, vec![2, 0, 0, 0, 30, 0, 0, 0])
     );
 }
 
