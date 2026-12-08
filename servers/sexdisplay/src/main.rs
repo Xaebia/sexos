@@ -5044,14 +5044,24 @@ pub extern "C" fn _start() -> ! {
     // the firmware framebuffer exactly as it was.
     if intel::report()&&intel::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()}{
         match intel::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
-            Ok(gpu)=>unsafe{FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;INTEL=Some(gpu);},
+            Ok(gpu)=>unsafe{
+                let hz_mhz = gpu.active_refresh_mhz();
+                (*core::ptr::addr_of_mut!(PACER)).set_refresh_mhz(hz_mhz);
+                (*core::ptr::addr_of_mut!(FRAME_METER)).set_refresh_mhz(hz_mhz);
+                FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;INTEL=Some(gpu);
+            },
             Err(reason)=>sex_pdx::serial_record!("[display.intel.takeover] takeover=0 reason={}",reason),
         }
     }
     // AMD display engine: the same receipt for Ryzen APUs and Radeon (slice A2).
     if amd::report()&&amd::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()&&(*core::ptr::addr_of!(INTEL)).is_none()}{
         match amd::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
-            Ok(gpu)=>unsafe{FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;AMD=Some(gpu);},
+            Ok(gpu)=>unsafe{
+                let hz_mhz = gpu.active_refresh_mhz();
+                (*core::ptr::addr_of_mut!(PACER)).set_refresh_mhz(hz_mhz);
+                (*core::ptr::addr_of_mut!(FRAME_METER)).set_refresh_mhz(hz_mhz);
+                FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;AMD=Some(gpu);
+            },
             Err(reason)=>sex_pdx::serial_record!("[display.amd.takeover] takeover=0 reason={}",reason),
         }
     }
@@ -5144,6 +5154,8 @@ pub extern "C" fn _start() -> ! {
         assert!(unsafe { render(FB_PTR as *mut u32, FB_W as usize, FB_H as usize, &bar) },
             "DISPLAY_FIRST_FRAME_PUBLICATION");
         serial_println!("[boot.firstpaint.display_surface] ok=1");
+        #[cfg(target_arch = "x86_64")]
+        serial_println!("[boot.desktop.shown] tsc={}", unsafe { core::arch::x86_64::_rdtsc() });
     }
     // ── Silk glass safe color pass markers ──────────────────────────────
     serial_println!("[silk.glass.color] name=focus_surface argb=0x0089B4FA ok=1");
@@ -5535,12 +5547,13 @@ pub extern "C" fn _start() -> ! {
             if needs_full_redraw && full_cause.0 == 0 { full_cause = prev_msg; }
             prev_msg = (msg.type_id, msg.caller_pd);
             if msg.type_id == sex_pdx::power::OP_DISPLAY_BACKLIGHT && msg.caller_pd == sex_pdx::uiir::SHELL_PD {
-                let _ = intel::backlight_step(msg.arg0 == 1);
+                if intel::backlight_step(msg.arg0 == 1).is_none() { let _ = amd::backlight_step(msg.arg0 == 1); }
                 continue;
             }
             if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && msg.caller_pd == 0 {
                 let intel = intel::device_sleep(msg.arg0 == 1);
                 sex_pdx::serial_record!("[sexdisplay.sleep] asleep={} intel={}", msg.arg0, intel as u8);
+                let _ = amd::device_sleep(msg.arg0 == 1);
                 continue;
             }
             unsafe {
@@ -6948,6 +6961,9 @@ pub extern "C" fn _start() -> ! {
             let (mode, _) = sex_pdx::desktop_look::theme();
             sex_pdx::serial_record!("[boot.firstpaint.display_surface] ok=1 settings={} mode={}",
                 if settings_current { "current" } else { "timeout" }, sex_pdx::desktop_look::theme_name(mode));
+            // Power-on to the first desktop frame, by the TSC (counts from reset): `score boot`.
+            #[cfg(target_arch = "x86_64")]
+            sex_pdx::serial_record!("[boot.desktop.shown] tsc={}", unsafe { core::arch::x86_64::_rdtsc() });
         }
         let render_cycles=decor::cycles_now().wrapping_sub(render_start);
         let render_ms=sex_pdx::get_ticks().saturating_sub(render_ms_start);
@@ -6960,8 +6976,8 @@ pub extern "C" fn _start() -> ! {
                     if FRAME_METER_BUDGET > 0 {
                         FRAME_METER_BUDGET -= 1;
                         sex_pdx::serial_record!(
-                            "[display.frame.meter] frames={} last_ms={} p50={} p95={} p99={} max_ms={} slow={}",
-                            meter.total_frames(), meter.last_ms(), meter.percentile(50), meter.percentile(95), meter.percentile(99), meter.max_ms(), meter.slow_frames()
+                            "[display.frame.meter] frames={} hz={} last_ms={} p50={} p95={} p99={} max_ms={} slow={}",
+                            meter.total_frames(), meter.refresh_hz(), meter.last_ms(), meter.percentile(50), meter.percentile(95), meter.percentile(99), meter.max_ms(), meter.slow_frames()
                         );
                     }
                 }

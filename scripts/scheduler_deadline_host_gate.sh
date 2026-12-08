@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host tests of the scheduler's deadline class (kernel/src/scheduler_deadline.rs).
+# Host tests of the scheduler's deadline class (crates/sex-kernel-rules/src/scheduler_deadline.rs).
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sexos-deadline.XXXXXX")"

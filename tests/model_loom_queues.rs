@@ -3,7 +3,7 @@
 //! scenario under every interleaving of atomic operations (bounded by
 //! LOOM_MAX_PREEMPTIONS) and models weak memory ordering for the atomics, so a
 //! missing Release/Acquire pair shows up as a wrong value.
-//! The queues are the real kernel/src/scheduler_queue.rs and kernel/src/ipc_ring.rs,
+//! The queues are the real crates/sex-kernel-rules/src/scheduler_queue.rs and crates/sex-kernel-rules/src/ipc_ring.rs,
 //! rewritten by fuzz/models/build.rs only to use loom's atomics and, for the ring's
 //! payload, a loom-tracked cell (an unordered payload access fails the model).
 //! Mutation-checked: publishing a run-queue value before writing it, a Relaxed
