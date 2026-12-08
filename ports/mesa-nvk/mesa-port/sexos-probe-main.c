@@ -106,6 +106,14 @@ static bool probe_lower_descriptors(nir_builder *b,
     switch (intrin->intrinsic) {
     case nir_intrinsic_vulkan_resource_index: {
         b->cursor = nir_before_instr(&intrin->instr);
+        nir_def *zero = nir_imm_zero(b, intrin->def.num_components,
+                                     intrin->def.bit_size);
+        nir_def_rewrite_uses(&intrin->def, zero);
+        nir_instr_remove(&intrin->instr);
+        return true;
+    }
+    case nir_intrinsic_load_vulkan_descriptor: {
+        b->cursor = nir_before_instr(&intrin->instr);
         /* 64-bit SSBO base address in cbuf 1 offset 0, paired with
          * (size=0x1000, offset=0) for nir_address_format_64bit_global_32bit_offset. */
         nir_def *base = nir_ldc_nv(b, 2, 32,
@@ -122,13 +130,6 @@ static bool probe_lower_descriptors(nir_builder *b,
         nir_instr_remove(&intrin->instr);
         return true;
     }
-    case nir_intrinsic_load_vulkan_descriptor: {
-        b->cursor = nir_before_instr(&intrin->instr);
-        nir_def *val = nir_mov(b, intrin->src[0].ssa);
-        nir_def_rewrite_uses(&intrin->def, val);
-        nir_instr_remove(&intrin->instr);
-        return true;
-    }
     default:
         return false;
     }
@@ -142,6 +143,7 @@ static VkResult probe_run_nak_compile(const struct nv_device_info *dev_info)
     struct nak_shader_bin *bin = NULL;
     uint32_t qmd[64] = {0};
     uint64_t first_qword = 0;
+    uint64_t t0 = sexos_nvk_probe_ticks_ms();
 
     glsl_type_singleton_init_or_ref();
 
@@ -165,11 +167,11 @@ static VkResult probe_run_nak_compile(const struct nv_device_info *dev_info)
 
     NIR_PASS(_, nir, nir_lower_io_to_temporaries,
              nir_shader_get_entrypoint(nir), true, false);
-    nak_preprocess_nir(nir, nak);
     NIR_PASS(_, nir, nir_shader_intrinsics_pass,
              probe_lower_descriptors, nir_metadata_none, NULL);
     NIR_PASS(_, nir, nir_lower_explicit_io,
              nir_var_mem_ssbo, nir_address_format_64bit_global_32bit_offset);
+    nak_preprocess_nir(nir, nak);
 
     bin = nak_compile_shader(nir, false, nak, 0, NULL);
     if (!bin || bin->code_size == 0 || !bin->code)
@@ -188,14 +190,15 @@ static VkResult probe_run_nak_compile(const struct nv_device_info *dev_info)
     res = VK_SUCCESS;
 
 out:
-    probe_logf("step=nak_compile res=%d sm=%u code_size=%u instrs=%u gprs=%u first_qword=0x%016" PRIx64 " qmd_dw0=0x%08" PRIx32,
+    probe_logf("step=nak_compile res=%d sm=%u code_size=%u instrs=%u gprs=%u first_qword=0x%016" PRIx64 " qmd_dw0=0x%08" PRIx32 " ms=%" PRIu64,
                (int)res,
                bin ? (unsigned)bin->info.sm : (unsigned)dev_info->sm,
                bin ? bin->code_size : 0u,
                bin ? bin->info.num_instrs : 0u,
                bin ? (unsigned)bin->info.num_gprs : 0u,
                first_qword,
-               qmd[0]);
+               qmd[0],
+               sexos_nvk_probe_ticks_ms() - t0);
 
     if (bin)
         nak_shader_bin_destroy(bin);
