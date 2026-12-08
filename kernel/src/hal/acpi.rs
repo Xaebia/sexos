@@ -425,7 +425,8 @@ fn record_phys_core(core: usize) {
 /// Hands frequency choice to the CPU: Intel HWP or AMD CPPC, balanced bias. Per core.
 pub fn cpu_init_local() -> u64 {
     use x86_64::registers::model_specific::Msr;
-    record_phys_core(crate::core_local::CoreLocal::get().core_id as usize);
+    let core = crate::core_local::CoreLocal::get().core_id as usize;
+    record_phys_core(core);
     let mut flags = 0;
     if max_leaf() >= 6 {
         let eax = cpuid(6, 0).eax;
@@ -455,6 +456,25 @@ pub fn cpu_init_local() -> u64 {
             EPP_MSR.store(0xC001_02B3, Ordering::Relaxed);
         }
         flags |= w::CPPC;
+    }
+    if is_intel_tigerlake() {
+        let mut msr = Msr::new(0xE2);
+        let v = unsafe { msr.read() };
+        let (limit, locked, demote) = (v & 0xF, (v >> 15) & 1, (v >> 25) & 0xF);
+        let after = if locked == 0 && limit < 0x8 {
+            unsafe {
+                msr.write((v & !0xFu64) | 0x8);
+                msr.read()
+            }
+        } else {
+            v
+        };
+        if core == 0 {
+            serial_println!(
+                "[acpi.pkg_cst] raw={:#x} limit={} locked={} demote={:#x} after={:#x}",
+                v, limit, locked, demote, after
+            );
+        }
     }
     flags
 }
