@@ -155,6 +155,8 @@ jobs:
           llvm-readelf -n "$PROBE" | rg 'NT_GNU_BUILD_ID'
           llvm-nm "$PROBE" | rg ' [tT] (nvk_CreateInstance|vk_common_EnumeratePhysicalDevices|nvk_sexos_enumerate)$'
           llvm-nm "$PROBE" | rg ' [tT] (nvk_create_sexos_physical_device|nvk_GetPhysicalDeviceMemoryProperties2|nvk_GetPhysicalDeviceQueueFamilyProperties2)$'
+          llvm-nm "$PROBE" | rg ' [tT] (nvk_CreateDevice|nvk_DestroyDevice|nvk_AllocateMemory|nvk_MapMemory2KHR|nvk_CreateComputePipelines|nvk_CmdDispatchBase)$'
+          llvm-nm "$PROBE" | rg ' [tT] (vk_common_GetDeviceQueue|vk_common_CreateShaderModule|vk_common_QueueSubmit|vk_common_QueueWaitIdle)$'
 
           python3 - "$PROBE" <<'PY'
           import pathlib, struct, sys

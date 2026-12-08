@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
+#include "compute_add_one_spv.h"
 #include "nvkmd_sexos.h"
-#include "sexos-enumerate.h"
 #include "runtime.h"
+#include "sexos-device.h"
+#include "sexos-enumerate.h"
 #include <vulkan/vulkan.h>
+
 #include <errno.h>
 #include <inttypes.h>
 #include <sched.h>
@@ -12,17 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef __sexos__
-#include "compute_add_one_spv.h"
-#include "nak.h"
-#include "compiler/glsl_types.h"
-#include "compiler/nir/nir.h"
-#include "compiler/nir/nir_builder.h"
-#include "compiler/spirv/nir_spirv.h"
-#include "util/macros.h"
-#include "util/ralloc.h"
-#endif
 
 extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
 
@@ -35,10 +27,6 @@ extern uint64_t sexos_nvk_probe_v3_call(uint64_t opcode, uint64_t arg0,
 extern void *sexos_nvk_probe_alloc_pages(size_t pages);
 extern void sexos_nvk_probe_yield(void);
 extern uint64_t sexos_nvk_probe_ticks_ms(void);
-
-#define NVK_PROBE_FIXTURE_VA UINT64_C(0x00700000)
-#define NVK_PROBE_TARGET_OFF UINT64_C(0x800)
-#define NVK_PROBE_EXPECTED_WORD UINT32_C(0x5ec00001)
 
 static void probe_logf(const char *fmt, ...)
 {
@@ -97,128 +85,6 @@ static void live_free_pages(void *ctx, void *addr, size_t pages)
     (void)pages;
 }
 
-#ifdef __sexos__
-static bool probe_lower_descriptors(nir_builder *b,
-                                    nir_intrinsic_instr *intrin,
-                                    void *data)
-{
-    (void)data;
-    switch (intrin->intrinsic) {
-    case nir_intrinsic_vulkan_resource_index: {
-        b->cursor = nir_before_instr(&intrin->instr);
-        nir_def *zero = nir_imm_zero(b, intrin->def.num_components,
-                                     intrin->def.bit_size);
-        nir_def_rewrite_uses(&intrin->def, zero);
-        nir_instr_remove(&intrin->instr);
-        return true;
-    }
-    case nir_intrinsic_load_vulkan_descriptor: {
-        b->cursor = nir_before_instr(&intrin->instr);
-        /* 64-bit SSBO base address in cbuf 1 offset 0, paired with
-         * (size=0x1000, offset=0) for nir_address_format_64bit_global_32bit_offset. */
-        nir_def *base = nir_ldc_nv(b, 2, 32,
-                                   nir_imm_int(b, 1), nir_imm_int(b, 0),
-                                   .align_mul = 8, .align_offset = 0);
-        nir_def *desc = nir_vec4(b,
-                                 nir_channel(b, base, 0),
-                                 nir_channel(b, base, 1),
-                                 nir_imm_int(b, 0x1000),
-                                 nir_imm_int(b, 0));
-        if (intrin->def.num_components < 4)
-            desc = nir_trim_vector(b, desc, intrin->def.num_components);
-        nir_def_rewrite_uses(&intrin->def, desc);
-        nir_instr_remove(&intrin->instr);
-        return true;
-    }
-    default:
-        return false;
-    }
-}
-
-static VkResult probe_run_nak_compile(const struct nv_device_info *dev_info)
-{
-    VkResult res = VK_ERROR_INITIALIZATION_FAILED;
-    struct nak_compiler *nak = NULL;
-    nir_shader *nir = NULL;
-    struct nak_shader_bin *bin = NULL;
-    uint32_t qmd[64] = {0};
-    uint64_t first_qword = 0;
-    uint64_t t0 = sexos_nvk_probe_ticks_ms();
-
-    glsl_type_singleton_init_or_ref();
-    probe_logf("step=nak_sub phase=create_compiler sm=%u", (unsigned)dev_info->sm);
-
-    nak = nak_compiler_create(dev_info);
-    if (!nak)
-        goto out;
-    probe_logf("step=nak_sub phase=spirv_to_nir words=%u", (unsigned)ARRAY_SIZE(compute_add_one_spv));
-
-    const struct spirv_to_nir_options spirv_opts = {
-        .ssbo_addr_format = nir_address_format_64bit_global_32bit_offset,
-        .phys_ssbo_addr_format = nir_address_format_64bit_global,
-        .ubo_addr_format = nir_address_format_64bit_global_32bit_offset,
-        .shared_addr_format = nir_address_format_32bit_offset,
-        .min_ssbo_alignment = 16,
-        .min_ubo_alignment = 64,
-    };
-    nir = spirv_to_nir(compute_add_one_spv, ARRAY_SIZE(compute_add_one_spv),
-                       NULL, 0, MESA_SHADER_COMPUTE, "main",
-                       &spirv_opts, nak_nir_options(nak));
-    if (!nir)
-        goto out;
-    probe_logf("step=nak_sub phase=lower_io");
-
-    NIR_PASS(_, nir, nir_lower_returns);
-    NIR_PASS(_, nir, nir_lower_io_to_temporaries,
-             nir_shader_get_entrypoint(nir), true, false);
-    NIR_PASS(_, nir, nir_shader_intrinsics_pass,
-             probe_lower_descriptors, nir_metadata_none, NULL);
-    NIR_PASS(_, nir, nir_lower_explicit_io,
-             nir_var_mem_ssbo, nir_address_format_64bit_global_32bit_offset);
-    NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
-    probe_logf("step=nak_sub phase=preprocess_nir");
-    nak_preprocess_nir(nir, nak);
-    probe_logf("step=nak_sub phase=compile_shader");
-
-    bin = nak_compile_shader(nir, false, nak, 0, NULL);
-    if (!bin || bin->code_size == 0 || !bin->code)
-        goto out;
-    probe_logf("step=nak_sub phase=fill_qmd code_size=%u", bin->code_size);
-
-    if (bin->code_size >= sizeof(first_qword))
-        memcpy(&first_qword, bin->code, sizeof(first_qword));
-
-    struct nak_qmd_info qmd_info = {
-        .addr = NVK_PROBE_FIXTURE_VA,
-        .smem_size = bin->info.cs.smem_size,
-        .smem_max = 48 * 1024,
-        .global_size = {1, 1, 1},
-    };
-    nak_fill_qmd(dev_info, &bin->info, &qmd_info, qmd, sizeof(qmd));
-    res = VK_SUCCESS;
-
-out:
-    probe_logf("step=nak_compile res=%d sm=%u code_size=%u instrs=%u gprs=%u first_qword=0x%016" PRIx64 " qmd_dw0=0x%08" PRIx32 " ms=%" PRIu64,
-               (int)res,
-               bin ? (unsigned)bin->info.sm : (unsigned)dev_info->sm,
-               bin ? bin->code_size : 0u,
-               bin ? bin->info.num_instrs : 0u,
-               bin ? (unsigned)bin->info.num_gprs : 0u,
-               first_qword,
-               qmd[0],
-               sexos_nvk_probe_ticks_ms() - t0);
-
-    if (bin)
-        nak_shader_bin_destroy(bin);
-    if (nir)
-        ralloc_free(nir);
-    if (nak)
-        nak_compiler_destroy(nak);
-    glsl_type_singleton_decref();
-    return res;
-}
-#endif
-
 /* Supports both `nvk_sexos_probe <owner> <slot>` CLI mode and zero-arg
  * `run nvk_sexos_probe` on SexOS (auto-discovering owner & GPU slot). */
 int main(int argc, char **argv)
@@ -255,197 +121,325 @@ int main(int argc, char **argv)
 
     int ok = 0;
     VkInstance instance = VK_NULL_HANDLE;
-    struct nvkmd_pdev *pdev = NULL;
-    struct nvkmd_dev *dev = NULL;
-    struct nvkmd_mem *mem = NULL;
-    struct nvkmd_va *va = NULL;
-    struct nvkmd_ctx *ctx = NULL;
-    void *cpu = NULL;
-    bool bound = false;
+    VkPhysicalDevice phys_dev = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void *mapped = NULL;
+    VkShaderModule shader_mod = VK_NULL_HANDLE;
+    VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
 
-    /* Step 1: Real Mesa vkCreateInstance via ICD entrypoint. */
-    PFN_vkCreateInstance create = (PFN_vkCreateInstance)
+    PFN_vkGetDeviceProcAddr get_dev_proc = NULL;
+    PFN_vkDestroyDevice pfn_DestroyDevice = NULL;
+    PFN_vkFreeMemory pfn_FreeMemory = NULL;
+    PFN_vkUnmapMemory pfn_UnmapMemory = NULL;
+    PFN_vkDestroyShaderModule pfn_DestroyShaderModule = NULL;
+    PFN_vkDestroyPipelineLayout pfn_DestroyPipelineLayout = NULL;
+    PFN_vkDestroyPipeline pfn_DestroyPipeline = NULL;
+    PFN_vkFreeCommandBuffers pfn_FreeCommandBuffers = NULL;
+    PFN_vkDestroyCommandPool pfn_DestroyCommandPool = NULL;
+
+    /* Step 1: Standard Vulkan 1.3 vkCreateInstance via ICD entrypoint. */
+    PFN_vkCreateInstance pfn_CreateInstance = (PFN_vkCreateInstance)
         vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
     VkApplicationInfo app_info = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "nvk_sexos_probe",
         .apiVersion = VK_API_VERSION_1_3,
     };
-    VkInstanceCreateInfo info = {
+    VkInstanceCreateInfo inst_ci = {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &app_info,
     };
-    VkResult inst_res = create ? create(&info, NULL, &instance)
-                               : VK_ERROR_INITIALIZATION_FAILED;
-    probe_logf("step=vkCreateInstance res=%d", (int)inst_res);
-
-    /* Step 1b: Real Vulkan vkEnumeratePhysicalDevices + properties/memory/queue queries. */
-    bool vk_enum_ok = false;
-    if (inst_res == VK_SUCCESS && instance != VK_NULL_HANDLE) {
-        PFN_vkEnumeratePhysicalDevices enum_devs = (PFN_vkEnumeratePhysicalDevices)
-            vk_icdGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices");
-        PFN_vkGetPhysicalDeviceProperties get_props = (PFN_vkGetPhysicalDeviceProperties)
-            vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties");
-        PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)
-            vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties");
-        PFN_vkGetPhysicalDeviceQueueFamilyProperties get_qprops = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)
-            vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceQueueFamilyProperties");
-
-        uint32_t phys_count = 0;
-        VkPhysicalDevice phys_dev = VK_NULL_HANDLE;
-        VkPhysicalDeviceProperties props = {0};
-        VkPhysicalDeviceMemoryProperties mem_props = {0};
-        uint32_t qf_count = 0;
-        uint64_t vram_heap = 0;
-
-        VkResult enum_res = enum_devs ? enum_devs(instance, &phys_count, NULL)
+    VkResult res = pfn_CreateInstance ? pfn_CreateInstance(&inst_ci, NULL, &instance)
                                       : VK_ERROR_INITIALIZATION_FAILED;
-        if (enum_res == VK_SUCCESS && phys_count >= 1) {
-            uint32_t one = 1;
-            enum_res = enum_devs(instance, &one, &phys_dev);
-            if ((enum_res == VK_SUCCESS || enum_res == VK_INCOMPLETE) &&
-                phys_dev != VK_NULL_HANDLE && get_props && get_mem_props) {
-                get_props(phys_dev, &props);
-                get_mem_props(phys_dev, &mem_props);
-                for (uint32_t i = 0; i < mem_props.memoryHeapCount; i++) {
-                    if (mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
-                        vram_heap = mem_props.memoryHeaps[i].size;
-                        break;
-                    }
-                }
-                if (get_qprops)
-                    get_qprops(phys_dev, &qf_count, NULL);
-                if (phys_count == 1 && props.vendorID == 0x10de &&
-                    props.deviceID != 0 && vram_heap > 0 && qf_count >= 1) {
-                    vk_enum_ok = true;
+    probe_logf("step=vkCreateInstance res=%d", (int)res);
+    if (res != VK_SUCCESS || instance == VK_NULL_HANDLE)
+        goto cleanup;
+
+    /* Step 2: vkEnumeratePhysicalDevices + properties/memory/queue queries. */
+    PFN_vkEnumeratePhysicalDevices pfn_EnumDevs = (PFN_vkEnumeratePhysicalDevices)
+        vk_icdGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices");
+    PFN_vkGetPhysicalDeviceProperties pfn_GetProps = (PFN_vkGetPhysicalDeviceProperties)
+        vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties");
+    PFN_vkGetPhysicalDeviceMemoryProperties pfn_GetMemProps = (PFN_vkGetPhysicalDeviceMemoryProperties)
+        vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties");
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties pfn_GetQProps = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)
+        vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+    PFN_vkCreateDevice pfn_CreateDevice = (PFN_vkCreateDevice)
+        vk_icdGetInstanceProcAddr(instance, "vkCreateDevice");
+    get_dev_proc = (PFN_vkGetDeviceProcAddr)
+        vk_icdGetInstanceProcAddr(instance, "vkGetDeviceProcAddr");
+
+    uint32_t phys_count = 0;
+    VkPhysicalDeviceProperties props = {0};
+    VkPhysicalDeviceMemoryProperties mem_props = {0};
+    uint32_t qf_count = 0;
+    uint64_t vram_heap = 0;
+
+    res = pfn_EnumDevs ? pfn_EnumDevs(instance, &phys_count, NULL)
+                       : VK_ERROR_INITIALIZATION_FAILED;
+    if (res == VK_SUCCESS && phys_count >= 1) {
+        uint32_t one = 1;
+        res = pfn_EnumDevs(instance, &one, &phys_dev);
+        if ((res == VK_SUCCESS || res == VK_INCOMPLETE) &&
+            phys_dev != VK_NULL_HANDLE && pfn_GetProps && pfn_GetMemProps) {
+            pfn_GetProps(phys_dev, &props);
+            pfn_GetMemProps(phys_dev, &mem_props);
+            for (uint32_t i = 0; i < mem_props.memoryHeapCount; i++) {
+                if (mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                    vram_heap = mem_props.memoryHeaps[i].size;
+                    break;
                 }
             }
+            if (pfn_GetQProps)
+                pfn_GetQProps(phys_dev, &qf_count, NULL);
         }
-        probe_logf("step=vkEnumeratePhysicalDevices count=%u vendor=0x%04x device=0x%04x api=0x%x vram_heap=%" PRIu64 " name=%s",
-                   phys_count, props.vendorID, props.deviceID, props.apiVersion,
-                   vram_heap, props.deviceName);
+    }
+    probe_logf("step=vkEnumeratePhysicalDevices count=%u vendor=0x%04x device=0x%04x api=0x%x vram_heap=%" PRIu64 " name=%s",
+               phys_count, props.vendorID, props.deviceID, props.apiVersion,
+               vram_heap, props.deviceName);
+    if (phys_count < 1 || phys_dev == VK_NULL_HANDLE || props.vendorID != 0x10de ||
+        props.deviceID == 0 || vram_heap == 0 || qf_count < 1 ||
+        !pfn_CreateDevice || !get_dev_proc) {
+        goto cleanup;
     }
 
-    /* Step 2: Query authenticated device_info_v2 snapshot from PD53. */
-    struct nvkmd_sexos_candidate cand = {0};
-    VkResult cand_res = nvkmd_sexos_query_candidate_v2(&cand);
-    probe_logf("step=device_info_v2 res=%d missing=0x%x chipset=0x%x dev=0x%x sm=%u gpc=%u tpc=%u vram=%" PRIu64,
-               (int)cand_res, cand.missing, cand.info.chipset,
-               cand.info.device_id, (unsigned)cand.info.sm,
-               (unsigned)cand.info.gpc_count, (unsigned)cand.info.tpc_count,
-               cand.info.vram_size_B);
+    /* Step 3: vkCreateDevice + vkGetDeviceQueue. */
+    float queue_prio = 1.0f;
+    VkDeviceQueueCreateInfo queue_ci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = 0,
+        .queueCount = 1,
+        .pQueuePriorities = &queue_prio,
+    };
+    VkDeviceCreateInfo dev_ci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queue_ci,
+    };
+    res = pfn_CreateDevice(phys_dev, &dev_ci, NULL, &device);
+    probe_logf("step=vkCreateDevice res=%d", (int)res);
+    if (res != VK_SUCCESS || device == VK_NULL_HANDLE)
+        goto cleanup;
 
-    /* Step 3: Create physical device. */
-    VkResult pdev_res = nvkmd_sexos_try_create_pdev(NULL, &pdev);
-    probe_logf("step=create_pdev res=%d pdev=%d", (int)pdev_res, pdev != NULL ? 1 : 0);
+    PFN_vkGetDeviceQueue pfn_GetDeviceQueue = (PFN_vkGetDeviceQueue)
+        get_dev_proc(device, "vkGetDeviceQueue");
+    PFN_vkAllocateMemory pfn_AllocateMemory = (PFN_vkAllocateMemory)
+        get_dev_proc(device, "vkAllocateMemory");
+    PFN_vkMapMemory pfn_MapMemory = (PFN_vkMapMemory)
+        get_dev_proc(device, "vkMapMemory");
+    PFN_vkCreateShaderModule pfn_CreateShaderModule = (PFN_vkCreateShaderModule)
+        get_dev_proc(device, "vkCreateShaderModule");
+    PFN_vkCreatePipelineLayout pfn_CreatePipelineLayout = (PFN_vkCreatePipelineLayout)
+        get_dev_proc(device, "vkCreatePipelineLayout");
+    PFN_vkCreateComputePipelines pfn_CreateComputePipelines = (PFN_vkCreateComputePipelines)
+        get_dev_proc(device, "vkCreateComputePipelines");
+    PFN_vkCreateCommandPool pfn_CreateCommandPool = (PFN_vkCreateCommandPool)
+        get_dev_proc(device, "vkCreateCommandPool");
+    PFN_vkAllocateCommandBuffers pfn_AllocateCommandBuffers = (PFN_vkAllocateCommandBuffers)
+        get_dev_proc(device, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer pfn_BeginCommandBuffer = (PFN_vkBeginCommandBuffer)
+        get_dev_proc(device, "vkBeginCommandBuffer");
+    PFN_vkCmdBindPipeline pfn_CmdBindPipeline = (PFN_vkCmdBindPipeline)
+        get_dev_proc(device, "vkCmdBindPipeline");
+    PFN_vkCmdDispatch pfn_CmdDispatch = (PFN_vkCmdDispatch)
+        get_dev_proc(device, "vkCmdDispatch");
+    PFN_vkEndCommandBuffer pfn_EndCommandBuffer = (PFN_vkEndCommandBuffer)
+        get_dev_proc(device, "vkEndCommandBuffer");
+    PFN_vkQueueSubmit pfn_QueueSubmit = (PFN_vkQueueSubmit)
+        get_dev_proc(device, "vkQueueSubmit");
+    PFN_vkQueueWaitIdle pfn_QueueWaitIdle = (PFN_vkQueueWaitIdle)
+        get_dev_proc(device, "vkQueueWaitIdle");
 
-    /* Step 4: Create logical device (v3 Open). */
-    if (pdev != NULL) {
-        VkResult dev_res = pdev->ops->create_dev(pdev, NULL, &dev);
-        probe_logf("step=create_dev res=%d dev=%d", (int)dev_res, dev != NULL ? 1 : 0);
+    pfn_DestroyDevice = (PFN_vkDestroyDevice)get_dev_proc(device, "vkDestroyDevice");
+    pfn_FreeMemory = (PFN_vkFreeMemory)get_dev_proc(device, "vkFreeMemory");
+    pfn_UnmapMemory = (PFN_vkUnmapMemory)get_dev_proc(device, "vkUnmapMemory");
+    pfn_DestroyShaderModule = (PFN_vkDestroyShaderModule)get_dev_proc(device, "vkDestroyShaderModule");
+    pfn_DestroyPipelineLayout = (PFN_vkDestroyPipelineLayout)get_dev_proc(device, "vkDestroyPipelineLayout");
+    pfn_DestroyPipeline = (PFN_vkDestroyPipeline)get_dev_proc(device, "vkDestroyPipeline");
+    pfn_FreeCommandBuffers = (PFN_vkFreeCommandBuffers)get_dev_proc(device, "vkFreeCommandBuffers");
+    pfn_DestroyCommandPool = (PFN_vkDestroyCommandPool)get_dev_proc(device, "vkDestroyCommandPool");
+
+    if (!pfn_GetDeviceQueue || !pfn_AllocateMemory || !pfn_MapMemory ||
+        !pfn_CreateShaderModule || !pfn_CreatePipelineLayout ||
+        !pfn_CreateComputePipelines || !pfn_CreateCommandPool ||
+        !pfn_AllocateCommandBuffers || !pfn_BeginCommandBuffer ||
+        !pfn_CmdBindPipeline || !pfn_CmdDispatch || !pfn_EndCommandBuffer ||
+        !pfn_QueueSubmit || !pfn_QueueWaitIdle) {
+        probe_logf("step=get_dev_proc res=missing");
+        goto cleanup;
     }
 
-    /* Step 5: Full N1 lifecycle (alloc_mem -> map -> alloc_va -> bind_mem ->
-     * create_ctx -> push Ampere semaphore release -> exec -> sync -> readback). */
-    if (dev != NULL) {
-        uint64_t t0 = sexos_nvk_probe_ticks_ms();
-        VkResult r = dev->ops->alloc_mem(dev, NULL, 4096, 4096,
-                                         NVKMD_MEM_LOCAL | NVKMD_MEM_CAN_MAP,
-                                         &mem);
-        if (r != VK_SUCCESS || !mem) {
-            probe_logf("step=alloc_mem res=%d", (int)r);
-            goto cleanup;
-        }
-
-        r = mem->ops->map(mem, NULL, NVKMD_MEM_MAP_RDWR, NULL, &cpu);
-        if (r != VK_SUCCESS || !cpu) {
-            probe_logf("step=map res=%d", (int)r);
-            goto cleanup;
-        }
-
-        r = dev->ops->alloc_va(dev, NULL, NVKMD_VA_ALLOC_FIXED, 0,
-                               4096, 4096, NVK_PROBE_FIXTURE_VA, &va);
-        if (r != VK_SUCCESS || !va) {
-            probe_logf("step=alloc_va res=%d", (int)r);
-            goto cleanup;
-        }
-
-        r = va->ops->bind_mem(va, NULL, 0, mem, 0, 4096);
-        if (r != VK_SUCCESS) {
-            probe_logf("step=bind_mem res=%d va=0x%" PRIx64, (int)r, va->addr);
-            goto cleanup;
-        }
-        bound = true;
-
-        r = dev->ops->create_ctx(dev, NULL, NVKMD_ENGINE_COMPUTE, &ctx);
-        if (r != VK_SUCCESS || !ctx) {
-            probe_logf("step=create_ctx res=%d", (int)r);
-            goto cleanup;
-        }
-
-        /* 6-word Ampere semaphore release pushbuffer (open-gpu-doc clc56f.h):
-         * SEM_ADDR_LO/HI = va->addr + 0x800, PAYLOAD_LO = 0x5ec00001,
-         * SEM_EXECUTE = RELEASE (1) | RELEASE_WFI (1 << 20). */
-        const uint64_t target = va->addr + NVK_PROBE_TARGET_OFF;
-        const uint32_t push[6] = {
-            (UINT32_C(1) << 29) | (UINT32_C(3) << 16) | (UINT32_C(0x5c) >> 2),
-            (uint32_t)(target & UINT32_MAX),
-            (uint32_t)(target >> 32),
-            NVK_PROBE_EXPECTED_WORD,
-            (UINT32_C(1) << 29) | (UINT32_C(1) << 16) | (UINT32_C(0x6c) >> 2),
-            UINT32_C(1) | (UINT32_C(1) << 20),
-        };
-        volatile uint32_t *words = (volatile uint32_t *)cpu;
-        for (unsigned i = 0; i < 6; i++)
-            words[i] = push[i];
-        words[NVK_PROBE_TARGET_OFF / 4] = 0;
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-
-        struct nvkmd_ctx_exec exec = {
-            .addr = va->addr,
-            .size_B = (uint32_t)sizeof(push),
-            .no_prefetch = false,
-        };
-        r = ctx->ops->exec(ctx, NULL, 1, &exec);
-        if (r == VK_SUCCESS)
-            r = ctx->ops->sync(ctx, NULL);
-
-        uint64_t ms = sexos_nvk_probe_ticks_ms() - t0;
-        uint32_t word = *(volatile uint32_t *)((uint8_t *)cpu + NVK_PROBE_TARGET_OFF);
-        probe_logf("step=n1_exec res=%d word=0x%08" PRIx32 " expected=0x%08" PRIx32 " ms=%" PRIu64,
-                   (int)r, word, NVK_PROBE_EXPECTED_WORD, ms);
-        if (inst_res == VK_SUCCESS && vk_enum_ok && r == VK_SUCCESS && word == NVK_PROBE_EXPECTED_WORD)
-            ok = 1;
+    pfn_GetDeviceQueue(device, 0, 0, &queue);
+    if (queue == VK_NULL_HANDLE) {
+        probe_logf("step=vkGetDeviceQueue res=null");
+        goto cleanup;
     }
+
+    /* Step 4: vkAllocateMemory (4 KiB host-visible) + vkMapMemory. */
+    uint32_t mem_type_idx = 0;
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+        VkMemoryPropertyFlags flags = mem_props.memoryTypes[i].propertyFlags;
+        if ((flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            mem_type_idx = i;
+            break;
+        }
+    }
+
+    VkMemoryAllocateInfo alloc_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 4096,
+        .memoryTypeIndex = mem_type_idx,
+    };
+    res = pfn_AllocateMemory(device, &alloc_info, NULL, &memory);
+    if (res != VK_SUCCESS || memory == VK_NULL_HANDLE) {
+        probe_logf("step=vkAllocateMemory res=%d", (int)res);
+        goto cleanup;
+    }
+
+    res = pfn_MapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+    if (res != VK_SUCCESS || mapped == NULL) {
+        probe_logf("step=vkMapMemory res=%d", (int)res);
+        goto cleanup;
+    }
+
+    /* Step 5: vkCreateShaderModule + vkCreatePipelineLayout + vkCreateComputePipelines
+     * (runs real SPIR-V -> NIR -> NAK SM 86 SASS + Ampere Qmd3_0 compilation). */
+    VkShaderModuleCreateInfo shader_ci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof(compute_add_one_spv),
+        .pCode = compute_add_one_spv,
+    };
+    res = pfn_CreateShaderModule(device, &shader_ci, NULL, &shader_mod);
+    if (res != VK_SUCCESS || shader_mod == VK_NULL_HANDLE) {
+        probe_logf("step=vkCreateShaderModule res=%d", (int)res);
+        goto cleanup;
+    }
+
+    VkPipelineLayoutCreateInfo layout_ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+    };
+    res = pfn_CreatePipelineLayout(device, &layout_ci, NULL, &pipe_layout);
+    if (res != VK_SUCCESS || pipe_layout == VK_NULL_HANDLE) {
+        probe_logf("step=vkCreatePipelineLayout res=%d", (int)res);
+        goto cleanup;
+    }
+
+    uint64_t t_pipe = sexos_nvk_probe_ticks_ms();
+    VkComputePipelineCreateInfo pipe_ci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = shader_mod,
+            .pName = "main",
+        },
+        .layout = pipe_layout,
+    };
+    res = pfn_CreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipe_ci,
+                                     NULL, &pipeline);
+    struct nvk_sexos_pipeline_stats stats = {0};
+    (void)nvk_sexos_pipeline_get_stats(pipeline, &stats);
+    probe_logf("step=vkCreateComputePipelines res=%d sm=%u code_size=%u instrs=%u gprs=%u first_qword=0x%016" PRIx64 " qmd_dw0=0x%08" PRIx32 " ms=%" PRIu64,
+               (int)res, (unsigned)stats.sm, stats.code_size, stats.num_instrs,
+               (unsigned)stats.num_gprs, stats.first_qword, stats.qmd_dw0,
+               sexos_nvk_probe_ticks_ms() - t_pipe);
+    if (res != VK_SUCCESS || pipeline == VK_NULL_HANDLE || stats.code_size == 0)
+        goto cleanup;
+
+    /* Step 6: vkCreateCommandPool -> vkAllocateCommandBuffers -> vkBeginCommandBuffer ->
+     * vkCmdBindPipeline -> vkCmdDispatch(1, 1, 1) -> vkEndCommandBuffer ->
+     * vkQueueSubmit -> vkQueueWaitIdle -> readback 0x5ec00001. */
+    VkCommandPoolCreateInfo pool_ci = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .queueFamilyIndex = 0,
+    };
+    res = pfn_CreateCommandPool(device, &pool_ci, NULL, &cmd_pool);
+    if (res != VK_SUCCESS || cmd_pool == VK_NULL_HANDLE) {
+        probe_logf("step=vkCreateCommandPool res=%d", (int)res);
+        goto cleanup;
+    }
+
+    VkCommandBufferAllocateInfo cmd_ai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = cmd_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    res = pfn_AllocateCommandBuffers(device, &cmd_ai, &cmd_buf);
+    if (res != VK_SUCCESS || cmd_buf == VK_NULL_HANDLE) {
+        probe_logf("step=vkAllocateCommandBuffers res=%d", (int)res);
+        goto cleanup;
+    }
+
+    VkCommandBufferBeginInfo begin_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    res = pfn_BeginCommandBuffer(cmd_buf, &begin_info);
+    if (res != VK_SUCCESS) {
+        probe_logf("step=vkBeginCommandBuffer res=%d", (int)res);
+        goto cleanup;
+    }
+
+    pfn_CmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    pfn_CmdDispatch(cmd_buf, 1, 1, 1);
+
+    res = pfn_EndCommandBuffer(cmd_buf);
+    if (res != VK_SUCCESS) {
+        probe_logf("step=vkEndCommandBuffer res=%d", (int)res);
+        goto cleanup;
+    }
+
+    uint64_t t_submit = sexos_nvk_probe_ticks_ms();
+    VkSubmitInfo submit_info = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd_buf,
+    };
+    res = pfn_QueueSubmit(queue, 1, &submit_info, VK_NULL_HANDLE);
+    if (res == VK_SUCCESS)
+        res = pfn_QueueWaitIdle(queue);
+    uint64_t submit_ms = sexos_nvk_probe_ticks_ms() - t_submit;
+
+    uint32_t word = *(volatile uint32_t *)((uint8_t *)mapped + NVK_SEXOS_FIXTURE_TARGET_OFF);
+    probe_logf("step=vkQueueSubmit res=%d word=0x%08" PRIx32 " expected=0x%08" PRIx32 " ms=%" PRIu64,
+               (int)res, word, NVK_SEXOS_FIXTURE_EXPECTED_WORD, submit_ms);
+
+    if (res == VK_SUCCESS && word == NVK_SEXOS_FIXTURE_EXPECTED_WORD)
+        ok = 1;
 
 cleanup:
-    if (ctx)
-        ctx->ops->destroy(ctx);
-    if (va && bound)
-        (void)va->ops->unbind(va, NULL, 0, 4096);
-    if (va)
-        va->ops->free(va);
-    if (mem && cpu)
-        mem->ops->unmap(mem, NVKMD_MEM_MAP_RDWR, cpu);
-    if (mem)
-        mem->ops->free(mem);
-    if (dev)
-        dev->ops->destroy(dev);
-    if (pdev)
-        pdev->ops->destroy(pdev);
-#ifdef __sexos__
-    /* Step 6: Run on-device SPIR-V -> NIR -> NAK SM 86 SASS + QMD compilation
-     * after releasing the v3 session so any assert never leaks GPU pins. */
-    if (ok) {
-        if (probe_run_nak_compile(&cand.info) != VK_SUCCESS)
-            ok = 0;
+    if (device != VK_NULL_HANDLE) {
+        if (mapped != NULL && pfn_UnmapMemory)
+            pfn_UnmapMemory(device, memory);
+        if (cmd_buf != VK_NULL_HANDLE && cmd_pool != VK_NULL_HANDLE && pfn_FreeCommandBuffers)
+            pfn_FreeCommandBuffers(device, cmd_pool, 1, &cmd_buf);
+        if (cmd_pool != VK_NULL_HANDLE && pfn_DestroyCommandPool)
+            pfn_DestroyCommandPool(device, cmd_pool, NULL);
+        if (pipeline != VK_NULL_HANDLE && pfn_DestroyPipeline)
+            pfn_DestroyPipeline(device, pipeline, NULL);
+        if (pipe_layout != VK_NULL_HANDLE && pfn_DestroyPipelineLayout)
+            pfn_DestroyPipelineLayout(device, pipe_layout, NULL);
+        if (shader_mod != VK_NULL_HANDLE && pfn_DestroyShaderModule)
+            pfn_DestroyShaderModule(device, shader_mod, NULL);
+        if (memory != VK_NULL_HANDLE && pfn_FreeMemory)
+            pfn_FreeMemory(device, memory, NULL);
+        if (pfn_DestroyDevice)
+            pfn_DestroyDevice(device, NULL);
     }
-#endif
     if (instance != VK_NULL_HANDLE) {
-        PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)
+        PFN_vkDestroyInstance pfn_DestroyInstance = (PFN_vkDestroyInstance)
             vk_icdGetInstanceProcAddr(instance, "vkDestroyInstance");
-        if (destroy)
-            destroy(instance, NULL);
+        if (pfn_DestroyInstance)
+            pfn_DestroyInstance(instance, NULL);
     }
     nvk_sexos_set_v3_transport(NULL);
     nvk_sexos_set_inbox(NULL);

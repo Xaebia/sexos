@@ -11,7 +11,7 @@
 +if host_machine.system() == 'sexos'
 +  executable(
 +    'nvk_sexos_probe',
-+    [nvk_entrypoints, 'nvk_instance.c', 'sexos-physical-device.c', 'sexos-enumerate.c', 'nvkmd/nvkmd.c', 'nvkmd_sexos.c', 'sexos-probe-main.c'],
++    [nvk_entrypoints, 'nvk_instance.c', 'sexos-physical-device.c', 'sexos-device.c', 'sexos-enumerate.c', 'nvkmd/nvkmd.c', 'nvkmd_sexos.c', 'sexos-probe-main.c'],
 +    c_args : ['-I' + meson.current_source_dir() / 'sexos-pdx'],
 +    dependencies : [idep_mesautil, idep_nir, idep_nak, idep_vulkan_runtime, idep_vulkan_util],
 +    include_directories : [inc_include, inc_src, include_directories('../headers')],

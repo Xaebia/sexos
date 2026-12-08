@@ -608,7 +608,8 @@ const struct vk_sync_type vk_sync_sexos_type = {
                VK_SYNC_FEATURE_CPU_WAIT |
                VK_SYNC_FEATURE_CPU_RESET |
                VK_SYNC_FEATURE_CPU_SIGNAL |
-               VK_SYNC_FEATURE_WAIT_ANY,
+               VK_SYNC_FEATURE_WAIT_ANY |
+               VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL,
    .init = vk_sync_sexos_init,
    .finish = vk_sync_sexos_finish,
    .signal = vk_sync_sexos_signal,
