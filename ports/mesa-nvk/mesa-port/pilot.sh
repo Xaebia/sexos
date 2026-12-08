@@ -76,7 +76,8 @@ PYCRT
 # Use the integration branch's locked versions when resolving the runtime.
 cp "$repo/Cargo.lock" "$out/Cargo.lock"
 std_source=$(python3 "$repo/scripts/sex_std_source.py" "$out/std-src")
-(cd "$repo" && __CARGO_TESTS_ONLY_SRC_ROOT="$std_source" cargo build --offline -Zbuild-std=std,panic_abort -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec \
+cargo_offline_flag="${PILOT_CARGO_OFFLINE---offline}"
+(cd "$repo" && __CARGO_TESTS_ONLY_SRC_ROOT="$std_source" cargo build ${cargo_offline_flag:+"$cargo_offline_flag"} -Zbuild-std=std,panic_abort -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec \
     --release --target "$repo/x86_64-sex-std.json" \
     --workspace --manifest-path "$out/Cargo.toml" --target-dir "$out/rust-build") \
     2>&1 | tee "$out/bitview.log"

@@ -135,6 +135,7 @@ jobs:
           cbindgen --version
           clang --version
           MESA_WRAP_CACHE="$HOME/.cache/mesa-nvk-sources/wraps" \
+          PILOT_CARGO_OFFLINE="" \
           bash ports/mesa-nvk/mesa-port/pilot.sh \
             "$HOME/.cache/mesa-nvk-sources/mesa-${MESA_VERSION}.tar.xz" \
             "$RUNNER_TEMP/sexos-nvk-sdk" \
