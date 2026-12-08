@@ -111,6 +111,110 @@ pub trait Mmio {
         self.write(offset, (v & !clear) | set);
         v
     }
+    /// Write a contiguous 4-byte-aligned byte slice starting at `offset` in
+    /// BAR0 (for example, inside the PRAMIN aperture).
+    ///
+    /// The default implementation emits 32-bit little-endian [`Mmio::write`]
+    /// calls. Hardware BAR0 implementations should override this with
+    /// [`write_volatile_burst`] to issue 64-bit volatile stores in one burst
+    /// without `memcpy` lowering hazards.
+    fn write_burst(&mut self, offset: u32, bytes: &[u8]) {
+        debug_assert!(offset % 4 == 0 && bytes.len() % 4 == 0);
+        for (index, word) in bytes.chunks_exact(4).enumerate() {
+            let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            self.write(offset + (index as u32) * 4, value);
+        }
+    }
+}
+
+/// Write a 4-byte-aligned byte slice to a 4-byte-aligned MMIO or coherent DMA
+/// destination using 64-bit volatile stores (with 32-bit volatile head/tail
+/// when only 4-byte aligned).
+///
+/// Using explicit `write_volatile` prevents LLVM from lowering the copy to
+/// `memcpy`, which is unsafe on uncached MMIO and write-combining BARs.
+///
+/// # Safety
+/// `dst` must be valid for writes of `bytes.len()` bytes, `dst` must be
+/// 4-byte aligned, and `bytes.len()` must be a multiple of 4.
+pub unsafe fn write_volatile_burst(dst: *mut u8, bytes: &[u8]) {
+    debug_assert!((dst as usize) % 4 == 0 && bytes.len() % 4 == 0);
+    let mut cursor = dst;
+    let mut rest = bytes;
+    if (cursor as usize) % 8 != 0 && rest.len() >= 4 {
+        let word = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+        unsafe { core::ptr::write_volatile(cursor.cast::<u32>(), word.to_le()) };
+        cursor = unsafe { cursor.add(4) };
+        rest = &rest[4..];
+    }
+    let mut chunks = rest.chunks_exact(8);
+    for chunk in &mut chunks {
+        let qword = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3],
+            chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        unsafe { core::ptr::write_volatile(cursor.cast::<u64>(), qword.to_le()) };
+        cursor = unsafe { cursor.add(8) };
+    }
+    let rem = chunks.remainder();
+    if rem.len() == 4 {
+        let word = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+        unsafe { core::ptr::write_volatile(cursor.cast::<u32>(), word.to_le()) };
+    }
+}
+
+/// Write a contiguous slice of 32-bit little-endian words to a 4-byte-aligned
+/// coherent DMA destination using 64-bit volatile stores (packing pairs of
+/// `u32` words into each `u64` store).
+///
+/// # Safety
+/// `dst` must be valid for writes of `words.len() * 4` bytes and 4-byte aligned.
+pub unsafe fn write_volatile_words(dst: *mut u8, words: &[u32]) {
+    debug_assert!((dst as usize) % 4 == 0);
+    let mut cursor = dst;
+    let mut rest = words;
+    if (cursor as usize) % 8 != 0 {
+        if let Some((&first, tail)) = rest.split_first() {
+            unsafe { core::ptr::write_volatile(cursor.cast::<u32>(), first.to_le()) };
+            cursor = unsafe { cursor.add(4) };
+            rest = tail;
+        }
+    }
+    let mut pairs = rest.chunks_exact(2);
+    for pair in &mut pairs {
+        let qword = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+        unsafe { core::ptr::write_volatile(cursor.cast::<u64>(), qword.to_le()) };
+        cursor = unsafe { cursor.add(8) };
+    }
+    if let [last] = pairs.remainder() {
+        unsafe { core::ptr::write_volatile(cursor.cast::<u32>(), last.to_le()) };
+    }
+}
+
+/// Zero a 4-byte-aligned coherent DMA or page-table buffer using 64-bit
+/// volatile stores (with 32-bit volatile head/tail if only 4-byte aligned),
+/// avoiding `memset` lowering hazards.
+///
+/// # Safety
+/// `dst` must be valid for writes of `len` bytes, 4-byte aligned, and `len`
+/// must be a multiple of 4.
+pub unsafe fn zero_volatile_burst(dst: *mut u8, len: usize) {
+    debug_assert!((dst as usize) % 4 == 0 && len % 4 == 0);
+    let mut cursor = dst;
+    let mut rem = len;
+    if (cursor as usize) % 8 != 0 && rem >= 4 {
+        unsafe { core::ptr::write_volatile(cursor.cast::<u32>(), 0) };
+        cursor = unsafe { cursor.add(4) };
+        rem -= 4;
+    }
+    while rem >= 8 {
+        unsafe { core::ptr::write_volatile(cursor.cast::<u64>(), 0) };
+        cursor = unsafe { cursor.add(8) };
+        rem -= 8;
+    }
+    if rem == 4 {
+        unsafe { core::ptr::write_volatile(cursor.cast::<u32>(), 0) };
+    }
 }
 
 /// Time, for the waits the hardware needs. Tests count instead of sleeping.
@@ -135,6 +239,53 @@ impl<'a> Dma<'a> {
     pub fn new(cpu: &'a mut [u8], bus: u64) -> Self { Dma { cpu, bus } }
     pub fn len(&self) -> usize { self.cpu.len() }
     pub fn is_empty(&self) -> bool { self.cpu.is_empty() }
+
+    /// Write a contiguous 4-byte-aligned byte slice at `offset` using 64-bit
+    /// volatile bursts (no `memcpy` lowering hazard).
+    pub fn write_burst(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        if offset % 4 != 0
+            || bytes.len() % 4 != 0
+            || self.cpu.as_ptr().align_offset(4) != 0
+            || offset.checked_add(bytes.len()).is_none_or(|end| end > self.cpu.len())
+        {
+            return Err(Error::Gsp("unaligned or out-of-bounds DMA burst write"));
+        }
+        // SAFETY: alignment and bounds were checked above.
+        unsafe { write_volatile_burst(self.cpu.as_mut_ptr().add(offset), bytes) };
+        Ok(())
+    }
+
+    /// Write a contiguous slice of 32-bit little-endian words at `offset`
+    /// using 64-bit volatile bursts (packing pairs of `u32` words).
+    pub fn write_words(&mut self, offset: usize, words: &[u32]) -> Result<(), Error> {
+        let Some(byte_len) = words.len().checked_mul(4) else {
+            return Err(Error::Gsp("DMA word burst length overflow"));
+        };
+        if offset % 4 != 0
+            || self.cpu.as_ptr().align_offset(4) != 0
+            || offset.checked_add(byte_len).is_none_or(|end| end > self.cpu.len())
+        {
+            return Err(Error::Gsp("unaligned or out-of-bounds DMA word burst"));
+        }
+        // SAFETY: alignment and bounds were checked above.
+        unsafe { write_volatile_words(self.cpu.as_mut_ptr().add(offset), words) };
+        Ok(())
+    }
+
+    /// Zero a 4-byte-aligned range using 64-bit volatile bursts (no `memset`
+    /// lowering hazard).
+    pub fn zero_range(&mut self, offset: usize, len: usize) -> Result<(), Error> {
+        if offset % 4 != 0
+            || len % 4 != 0
+            || self.cpu.as_ptr().align_offset(4) != 0
+            || offset.checked_add(len).is_none_or(|end| end > self.cpu.len())
+        {
+            return Err(Error::Gsp("unaligned or out-of-bounds DMA zero range"));
+        }
+        // SAFETY: alignment and bounds were checked above.
+        unsafe { zero_volatile_burst(self.cpu.as_mut_ptr().add(offset), len) };
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

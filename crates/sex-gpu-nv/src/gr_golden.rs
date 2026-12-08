@@ -200,16 +200,16 @@ impl<'a> GoldenContext<'a> {
             for offset in (0..extent.size).step_by(4096) {
                 pages += 1;
                 if pages > 1024 { return Err(Error::Gsp("golden GR zeroing page budget exceeded")); }
-                unsafe { pramin::stage_page(mmio, extent.addr..extent.end(),
-                    extent.addr + offset, scratch) }?;
+                unsafe { pramin::zero_page(mmio, extent.addr..extent.end(),
+                    extent.addr + offset) }?;
             }
         }
         let backing = self.channel_backing.extent();
         for offset in (0..backing.size).step_by(4096) {
             pages += 1;
             if pages > 1024 { return Err(Error::Gsp("golden GR zeroing page budget exceeded")); }
-            unsafe { pramin::stage_page(mmio, backing.addr..backing.end(),
-                backing.addr + offset, scratch) }?;
+            unsafe { pramin::zero_page(mmio, backing.addr..backing.end(),
+                backing.addr + offset) }?;
         }
         self.zero_state = ZeroState::Verified;
         Ok(())

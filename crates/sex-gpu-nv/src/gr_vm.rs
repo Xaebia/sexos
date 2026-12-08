@@ -106,6 +106,28 @@ impl R535LocalImage<'_> {
 
     pub fn levels(&self) -> [Level; 3] { self.levels }
 
+    /// Stage the entire local page-table hierarchy into owned VRAM through
+    /// PRAMIN using batched [`crate::pramin::zero_page`] / [`crate::pramin::stage_page`]
+    /// burst writes (one burst per 4 KiB page instead of 1024 word writes).
+    ///
+    /// # Safety
+    /// Same safety preconditions as [`crate::pramin::stage_page`] for the
+    /// entire `self.local_extent()` range.
+    pub unsafe fn stage_to_vram(&self, mmio: &mut impl crate::Mmio) -> Result<(), Error> {
+        for (index, page) in self.bytes.chunks_exact(PAGE as usize).enumerate() {
+            let address = self.local.start + (index as u64) * PAGE;
+            let page_arr: &[u8; PAGE as usize] = page
+                .try_into()
+                .map_err(|_| Error::Gsp("invalid local GR table page"))?;
+            if *page_arr == crate::pramin::ZERO_PAGE {
+                unsafe { crate::pramin::zero_page(mmio, self.local.clone(), address)? };
+            } else {
+                unsafe { crate::pramin::stage_page(mmio, self.local.clone(), address, page_arr)? };
+            }
+        }
+        Ok(())
+    }
+
     /// Require every byte to match before sending the reserved-PDE control.
     /// The reader must supply genuine VRAM readback from this pinned range.
     pub fn verify_before_control(
@@ -425,7 +447,10 @@ fn stage_image_with_limit(
         if last >= MAX_WINDOWS { return Err(invalid); }
         used[first..=last].fill(true);
     }
-    bytes[..required].fill(0);
+    // SAFETY: `bytes` is verified 8-byte aligned and at least `required` bytes
+    // (a multiple of 4096). Using volatile 64-bit stores avoids `memset`
+    // lowering hazards on coherent DMA backing.
+    unsafe { crate::zero_volatile_burst(bytes.as_mut_ptr(), required) };
     let pd0_index = MAX_WINDOWS;
     for (index, present) in used.into_iter().enumerate() {
         if !present { continue; }
@@ -841,5 +866,62 @@ mod tests {
             pte::gr_context_leaf(span.backing.clone(), 0x0210_0000, Access::ReadWrite).unwrap());
         assert!(stage_local_image(&mut bytes,
             0x0210_0000..0x0210_0000 + TABLE_PAGES as u64 * PAGE, &[span]).is_err());
+    }
+
+    #[test]
+    fn r535_local_image_stages_to_vram_with_one_burst_per_page_and_matches_word_by_word() {
+        const SELECTOR: u32 = 0x001700;
+        const APERTURE: u32 = 0x700000;
+        struct VramIo {
+            selector: u32,
+            base: u64,
+            vram: std::vec::Vec<u8>,
+            burst_calls: usize,
+            word_writes: usize,
+        }
+        impl crate::Mmio for VramIo {
+            fn read(&mut self, offset: u32) -> u32 {
+                if offset == SELECTOR { return self.selector; }
+                let idx = ((u64::from(self.selector) << 16) + u64::from(offset - APERTURE) - self.base) as usize;
+                u32::from_le_bytes(self.vram[idx..idx + 4].try_into().unwrap())
+            }
+            fn write(&mut self, offset: u32, value: u32) {
+                if offset == SELECTOR { self.selector = value; return; }
+                self.word_writes += 1;
+                let idx = ((u64::from(self.selector) << 16) + u64::from(offset - APERTURE) - self.base) as usize;
+                self.vram[idx..idx + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            fn write_burst(&mut self, offset: u32, bytes: &[u8]) {
+                self.burst_calls += 1;
+                let idx = ((u64::from(self.selector) << 16) + u64::from(offset - APERTURE) - self.base) as usize;
+                unsafe { crate::write_volatile_burst(self.vram.as_mut_ptr().add(idx), bytes) };
+            }
+        }
+
+        let mut bytes = std::vec![0xff; TABLE_PAGES * PAGE as usize];
+        let local = 0x0400_0000..0x0400_0000 + TABLE_PAGES as u64 * PAGE;
+        let spans = [
+            MappedExtent { gpu_va: 0x0200_0000, backing: 0x0210_0000..0x0210_1000,
+                aperture: Aperture::LocalVideo, access: Access::ReadWrite, privileged: true },
+            MappedExtent { gpu_va: 0x0200_1000, backing: 0x1000_0000..0x1000_1000,
+                aperture: Aperture::CoherentSystem, access: Access::ReadOnly, privileged: false },
+        ];
+        let image = stage_r535_local_image(&mut bytes, local.clone(), &spans).unwrap();
+
+        let mut io = VramIo {
+            selector: 9,
+            base: local.start,
+            vram: std::vec![0xaa; TABLE_PAGES * PAGE as usize],
+            burst_calls: 0,
+            word_writes: 0,
+        };
+        unsafe { image.stage_to_vram(&mut io) }.unwrap();
+
+        // 1 batched write_burst call per 4 KiB page (132 total) instead of
+        // 132 * 1024 = 135,168 individual 32-bit BAR0 MMIO writes.
+        assert_eq!(io.burst_calls, TABLE_PAGES);
+        assert_eq!(io.word_writes, 0);
+        assert_eq!(io.selector, 9);
+        assert_eq!(io.vram.as_slice(), image.bytes());
     }
 }

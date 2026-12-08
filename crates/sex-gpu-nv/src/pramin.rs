@@ -10,6 +10,9 @@ const SELECTOR: u32 = 0x001700;
 const APERTURE: u32 = 0x700000;
 const WINDOW: u64 = 1 << 20;
 
+/// Static 4 KiB zero page for single-burst PRAMIN page-table and context zeroing.
+pub static ZERO_PAGE: [u8; PAGE_BYTES] = [0u8; PAGE_BYTES];
+
 /// Inspect the existing window selector. No aperture access or remap occurs.
 pub(crate) fn observe_ga104_local_window(
     mmio: &mut impl Mmio, expected_boot0: u32, fb_bytes: u64,
@@ -34,7 +37,8 @@ pub(crate) fn observe_ga104_local_window(
     Ok(base)
 }
 
-/// Write and verify one unpublished VRAM page, then restore the selector.
+/// Write and verify one unpublished VRAM page using a single 4 KiB burst write,
+/// then restore the selector.
 ///
 /// # Safety
 /// The caller owns the allocation in local VRAM, has verified that the enabled
@@ -45,7 +49,54 @@ pub unsafe fn stage_page(
     mmio: &mut impl Mmio, owned_vram: Range<u64>, address: u64, bytes: &[u8; PAGE_BYTES],
 ) -> Result<(), Error> {
     check_owned_page(owned_vram, address)?;
-    with_window(mmio, address, |mmio, offset| write_and_verify(mmio, offset, bytes))
+    with_window(mmio, address, |mmio, offset| write_slice_and_verify(mmio, offset, bytes))
+}
+
+/// Zero and verify one unpublished VRAM page through PRAMIN using a single
+/// 4 KiB burst write of [`ZERO_PAGE`], then restore the selector.
+///
+/// # Safety
+/// Same safety preconditions as [`stage_page`].
+pub unsafe fn zero_page(
+    mmio: &mut impl Mmio, owned_vram: Range<u64>, address: u64,
+) -> Result<(), Error> {
+    unsafe { stage_page(mmio, owned_vram, address, &ZERO_PAGE) }
+}
+
+/// Write and verify a contiguous 4-byte-aligned byte slice in owned,
+/// unpublished local VRAM through PRAMIN using batched [`Mmio::write_burst`]
+/// calls (one per 1 MiB PRAMIN window crossed), then restore the selector.
+///
+/// # Safety
+/// The caller owns `owned_vram`, has verified that the enabled aperture
+/// targets local VRAM, and has exclusive use of the selector for the
+/// transaction. Engines must have no reference to the range during the write.
+/// An error leaves the range unpublished with potentially incomplete contents.
+pub unsafe fn write_burst(
+    mmio: &mut impl Mmio, owned_vram: Range<u64>, address: u64, bytes: &[u8],
+) -> Result<(), Error> {
+    if bytes.is_empty() || bytes.len() % 4 != 0 || address % 4 != 0 {
+        return Err(Error::Gsp("PRAMIN burst not 4-byte aligned or empty"));
+    }
+    let end = address
+        .checked_add(bytes.len() as u64)
+        .ok_or(Error::Gsp("PRAMIN burst address overflow"))?;
+    if address < owned_vram.start || end > owned_vram.end.min(1 << 37) {
+        return Err(Error::Gsp("PRAMIN burst outside owned VRAM"));
+    }
+    let mut cursor = address;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let window_end = (cursor & !(WINDOW - 1)) + WINDOW;
+        let chunk_len = ((window_end - cursor) as usize).min(rest.len());
+        let (chunk, tail) = rest.split_at(chunk_len);
+        with_window(mmio, cursor, |mmio, offset| {
+            write_slice_and_verify(mmio, offset, chunk)
+        })?;
+        cursor += chunk_len as u64;
+        rest = tail;
+    }
+    Ok(())
 }
 
 /// Read one owned local VRAM page through PRAMIN, then restore the selector.
@@ -126,12 +177,13 @@ pub(crate) fn with_window<M: Mmio, T>(
     result
 }
 
-fn write_and_verify(mmio: &mut impl Mmio, start: u32, bytes: &[u8; PAGE_BYTES]) -> Result<(), Error> {
-    let words = || bytes.chunks_exact(4).enumerate().map(|(index, word)| {
-        (start + index as u32 * 4, u32::from_le_bytes(word.try_into().unwrap()))
+fn write_slice_and_verify(mmio: &mut impl Mmio, start: u32, bytes: &[u8]) -> Result<(), Error> {
+    mmio.write_burst(start, bytes);
+    let matches = bytes.chunks_exact(4).enumerate().all(|(index, word)| {
+        let expected = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        mmio.read(start + index as u32 * 4) == expected
     });
-    for (at, word) in words() { mmio.write(at, word); }
-    if !words().all(|(at, word)| mmio.read(at) == word) {
+    if !matches {
         return Err(Error::Gsp("PRAMIN page readback mismatch"));
     }
     Ok(())
@@ -206,5 +258,134 @@ mod tests {
         assert_eq!(io.log, [APERTURE + 0xf_3010, APERTURE + 0xf_3014]);
         assert!(unsafe { replace_entry(&mut io, owned.clone(), at + 4, 1) }.is_err());
         assert!(unsafe { replace_entry(&mut io, owned, 0x30_0000, 1) }.is_err());
+    }
+
+    struct BurstVram {
+        selector: u32,
+        base: u64,
+        mem: std::vec::Vec<u8>,
+        word_writes: usize,
+        burst_calls: usize,
+        burst_bytes: usize,
+    }
+
+    impl BurstVram {
+        fn new(base: u64, len: usize, fill: u8) -> Self {
+            Self {
+                selector: 7,
+                base,
+                mem: std::vec![fill; len],
+                word_writes: 0,
+                burst_calls: 0,
+                burst_bytes: 0,
+            }
+        }
+
+        fn vram_index(&self, offset: u32) -> usize {
+            let vram_addr = (u64::from(self.selector) << 16) + u64::from(offset - APERTURE);
+            (vram_addr - self.base) as usize
+        }
+    }
+
+    impl Mmio for BurstVram {
+        fn read(&mut self, offset: u32) -> u32 {
+            if offset == SELECTOR {
+                return self.selector;
+            }
+            let idx = self.vram_index(offset);
+            u32::from_le_bytes(self.mem[idx..idx + 4].try_into().unwrap())
+        }
+
+        fn write(&mut self, offset: u32, value: u32) {
+            if offset == SELECTOR {
+                self.selector = value;
+                return;
+            }
+            self.word_writes += 1;
+            let idx = self.vram_index(offset);
+            self.mem[idx..idx + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn write_burst(&mut self, offset: u32, bytes: &[u8]) {
+            assert_ne!(offset, SELECTOR);
+            self.burst_calls += 1;
+            self.burst_bytes += bytes.len();
+            let idx = self.vram_index(offset);
+            // Exercise the real volatile 64-bit burst helper to prove equivalence.
+            unsafe { crate::write_volatile_burst(self.mem.as_mut_ptr().add(idx), bytes) };
+        }
+    }
+
+    #[test]
+    fn zero_page_uses_single_burst_write_and_matches_word_by_word() {
+        let base = 0x0400_0000;
+        let owned = base..base + PAGE_BYTES as u64;
+        let mut batched = BurstVram::new(base, PAGE_BYTES, 0xa5);
+        unsafe { zero_page(&mut batched, owned.clone(), base) }.unwrap();
+
+        // 1 batched write_burst call per 4 KiB page instead of 1024 word writes.
+        assert_eq!(batched.burst_calls, 1);
+        assert_eq!(batched.burst_bytes, PAGE_BYTES);
+        assert_eq!(batched.word_writes, 0);
+        assert_eq!(batched.selector, 7);
+        assert_eq!(batched.mem.as_slice(), &ZERO_PAGE);
+
+        // Compare byte-for-byte against a word-by-word Mmio implementation.
+        struct WordOnly(BurstVram);
+        impl Mmio for WordOnly {
+            fn read(&mut self, offset: u32) -> u32 { self.0.read(offset) }
+            fn write(&mut self, offset: u32, value: u32) { self.0.write(offset, value) }
+        }
+        let mut word_only = WordOnly(BurstVram::new(base, PAGE_BYTES, 0xa5));
+        unsafe { zero_page(&mut word_only, owned.clone(), base) }.unwrap();
+        assert_eq!(word_only.0.word_writes, PAGE_BYTES / 4);
+        assert_eq!(word_only.0.burst_calls, 0);
+        assert_eq!(batched.mem, word_only.0.mem);
+
+        // Out-of-bounds zero_page is rejected without touching VRAM.
+        assert!(unsafe { zero_page(&mut batched, owned, base + PAGE_BYTES as u64) }.is_err());
+        assert_eq!(batched.burst_calls, 1);
+    }
+
+    #[test]
+    fn write_burst_stages_contiguous_slices_across_window_and_matches_word_by_word() {
+        // Span across a 1 MiB PRAMIN window boundary (0x040f_f800..0x0410_0800).
+        let base = 0x040f_f000u64;
+        let len = 2 * PAGE_BYTES;
+        let owned = base..base + len as u64;
+        let payload: std::vec::Vec<u8> = (0..PAGE_BYTES).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+
+        // Intra-window burst: 1 write_burst call.
+        let mut intra = BurstVram::new(base, len, 0);
+        unsafe { write_burst(&mut intra, owned.clone(), base + 0x104, &payload[..256]) }.unwrap();
+        assert_eq!(intra.burst_calls, 1);
+        assert_eq!(intra.word_writes, 0);
+        assert_eq!(&intra.mem[0x104..0x204], &payload[..256]);
+
+        // Cross-window burst: splits cleanly into 2 write_burst calls.
+        let mut cross = BurstVram::new(base, len, 0xff);
+        let start = base + 0x800;
+        unsafe { write_burst(&mut cross, owned.clone(), start, &payload) }.unwrap();
+        assert_eq!(cross.burst_calls, 2);
+        assert_eq!(cross.burst_bytes, PAGE_BYTES);
+        assert_eq!(cross.word_writes, 0);
+        assert_eq!(cross.selector, 7);
+
+        // Byte-for-byte equivalence with default word-by-word writes.
+        struct WordOnly(BurstVram);
+        impl Mmio for WordOnly {
+            fn read(&mut self, offset: u32) -> u32 { self.0.read(offset) }
+            fn write(&mut self, offset: u32, value: u32) { self.0.write(offset, value) }
+        }
+        let mut word_only = WordOnly(BurstVram::new(base, len, 0xff));
+        unsafe { write_burst(&mut word_only, owned.clone(), start, &payload) }.unwrap();
+        assert_eq!(word_only.0.word_writes, PAGE_BYTES / 4);
+        assert_eq!(cross.mem, word_only.0.mem);
+
+        // Rejects empty, unaligned, or out-of-bounds slices.
+        assert!(unsafe { write_burst(&mut cross, owned.clone(), start, &[]) }.is_err());
+        assert!(unsafe { write_burst(&mut cross, owned.clone(), start + 2, &payload[..4]) }.is_err());
+        assert!(unsafe { write_burst(&mut cross, owned.clone(), start, &payload[..6]) }.is_err());
+        assert!(unsafe { write_burst(&mut cross, owned, base + len as u64 - 4, &payload[..8]) }.is_err());
     }
 }

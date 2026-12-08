@@ -99,6 +99,18 @@ impl Mmio for Bar0 {
         if offset as u64 + 4 > self.length || offset % 4 != 0 { return; }
         unsafe { core::ptr::write_volatile((self.base + offset as u64) as *mut u32, value) }
     }
+    fn write_burst(&mut self, offset: u32, bytes: &[u8]) {
+        if bytes.is_empty()
+            || offset % 4 != 0
+            || bytes.len() % 4 != 0
+            || (offset as u64)
+                .checked_add(bytes.len() as u64)
+                .is_none_or(|end| end > self.length)
+        {
+            return;
+        }
+        unsafe { sex_gpu_nv::write_volatile_burst((self.base + offset as u64) as *mut u8, bytes) };
+    }
 }
 
 fn region(slot: u64, rights: u8) -> Option<sex_pdx::memory_region::RegionView> {

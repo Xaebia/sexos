@@ -129,14 +129,10 @@ impl<'a> ComputePages<'a> {
             .map_err(|_| Error::Gsp("invalid compute output descriptor"))?;
         self.phase = Phase::Prepared;
         self.token = token;
-        self.dma.cpu.fill(0);
-        for (index, word) in root.0.iter().enumerate() {
-            self.dma.cpu[PAGE + index * 4..PAGE + index * 4 + 4]
-                .copy_from_slice(&word.to_le_bytes());
-        }
-        self.dma.cpu[INPUT_OFFSET..INPUT_OFFSET + 4].copy_from_slice(&input.to_le_bytes());
-        self.dma.cpu[OUTPUT_OFFSET..OUTPUT_OFFSET + 4]
-            .copy_from_slice(&OUTPUT_SENTINEL.to_le_bytes());
+        self.dma.zero_range(0, COMMAND_BYTES)?;
+        self.dma.write_words(PAGE, &root.0)?;
+        self.dma.write_words(INPUT_OFFSET, &[input])?;
+        self.dma.write_words(OUTPUT_OFFSET, &[OUTPUT_SENTINEL])?;
         fence(Ordering::Release);
         let windows = Windows {
             program: page(0)..page(1),
@@ -209,12 +205,10 @@ impl<'a> ComputePages<'a> {
 
     fn prepare_mesa_input(&mut self, input: u32, token: u32, scratch: &ScratchPages<'_>) -> Result<PreparedPlan, Error> {
         let plan = self.prepare_mesa_layout(input, token, scratch)?;
-        self.dma.cpu[MESA_INPUT_OFFSET..MESA_INPUT_OFFSET + 4]
-            .copy_from_slice(&input.to_le_bytes());
-        self.dma.cpu[MESA_OUTPUT_OFFSET..MESA_OUTPUT_OFFSET + 4]
-            .copy_from_slice(&mesa_sentinel(input).to_le_bytes());
-        self.dma.cpu[MESA_GUARD_OFFSET..MESA_GUARD_OFFSET + 4]
-            .copy_from_slice(&MESA_GUARD.to_le_bytes());
+        self.dma.write_words(
+            MESA_INPUT_OFFSET,
+            &[input, mesa_sentinel(input), MESA_GUARD],
+        )?;
         fence(Ordering::Release);
         Ok(plan)
     }
@@ -257,13 +251,10 @@ impl<'a> ComputePages<'a> {
                 "compute fixture does not match owned command pages",
             ));
         }
-        self.dma.cpu[..program.len()].copy_from_slice(program);
+        self.dma.write_burst(0, program)?;
         let qmd = draft.qmd().bytes();
-        self.dma.cpu[2 * PAGE..2 * PAGE + qmd.len()].copy_from_slice(&qmd);
-        for (index, word) in draft.packet().iter().enumerate() {
-            let offset = PUSH_OFFSET + index * 4;
-            self.dma.cpu[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
-        }
+        self.dma.write_burst(2 * PAGE, &qmd)?;
+        self.dma.write_words(PUSH_OFFSET, draft.packet())?;
         fence(Ordering::Release);
         self.phase = Phase::Staged;
         Ok(())
@@ -281,11 +272,9 @@ impl<'a> ComputePages<'a> {
             return Err(Error::Gsp("Satin QMD differs from Mesa fixture"));
         }
         self.stage_unpublished(draft, MESA_PROGRAM)?;
-        self.dma.cpu[PAGE..PAGE + MESA_ROOT.len()].copy_from_slice(&mesa_root(self.base_va));
-        self.dma.cpu[SET0_OFFSET..SET0_OFFSET + MESA_SET0.len()]
-            .copy_from_slice(&mesa_set0(storage));
-        self.dma.cpu[RING_OFFSET..RING_OFFSET + 8]
-            .copy_from_slice(&draft.gp_fifo_entry().to_le_bytes());
+        self.dma.write_burst(PAGE, &mesa_root(self.base_va))?;
+        self.dma.write_burst(SET0_OFFSET, &mesa_set0(storage))?;
+        self.dma.write_burst(RING_OFFSET, &draft.gp_fifo_entry().to_le_bytes())?;
         fence(Ordering::SeqCst);
         Ok(())
     }
@@ -843,8 +832,7 @@ impl V3FixtureChannel<'_> {
             return Err(Error::Gsp("v3 fixture ring full"));
         }
         let at = RING_OFFSET + self.put as usize * 8;
-        self.write_word(at, entry as u32);
-        self.write_word(at + 4, (entry >> 32) as u32);
+        self.command.write_burst(at, &entry.to_le_bytes())?;
         self.put = (self.put + 1) % V3_RING_ENTRIES;
         Ok(())
     }
@@ -856,9 +844,7 @@ impl V3FixtureChannel<'_> {
             return Err(Error::Gsp("v3 service methods do not fit a slot"));
         }
         let slot = V3_SLOT_OFFSET + (self.put % V3_SLOTS) as usize * V3_SLOT_BYTES;
-        for (index, &word) in words.iter().enumerate() {
-            self.write_word(slot + index * 4, word);
-        }
+        self.command.write_words(slot, words)?;
         let entry = sex_satin::push::try_gp_entry(self.base + slot as u64, words.len() as u32)
             .ok_or(Error::Gsp("v3 service entry"))?;
         self.stage_entry(mmio, entry)
@@ -1472,5 +1458,114 @@ mod tests {
         assert!(ScratchPages::new(
             Dma::new(&mut empty, 0x5200_0000), 0x0080_0000, 0,
         ).is_err());
+    }
+
+    #[test]
+    fn batched_compute_staging_matches_word_by_word_for_4_and_8_byte_alignment() {
+        // Test both 8-byte-aligned and 4-byte-only-aligned DMA buffers to verify
+        // the 32-bit head/tail + 64-bit body volatile burst path matches byte-for-byte.
+        #[repr(align(8))]
+        struct Storage([u8; COMMAND_BYTES + 4]);
+        let mut scratch_bytes = [0u8; SLM_TPC_STRIDE];
+        let scratch = ScratchPages::new(
+            Dma::new(&mut scratch_bytes, 0x5200_0000), 0x0080_0000, 1,
+        ).unwrap();
+
+        let mut aligned8 = Storage([0xa5; COMMAND_BYTES + 4]);
+        let mut aligned4 = Storage([0xa5; COMMAND_BYTES + 4]);
+        let mut owner8 = ComputePages::new(
+            Dma::new(&mut aligned8.0[..COMMAND_BYTES], 0x5100_0000), MESA_FIXTURE_VA,
+        ).unwrap();
+        let mut owner4 = ComputePages::new(
+            Dma::new(&mut aligned4.0[4..4 + COMMAND_BYTES], 0x5100_0000), MESA_FIXTURE_VA,
+        ).unwrap();
+
+        let plan8 = owner8.prepare_mesa_fixture_with_scratch(0xc7c0_0001, &scratch).unwrap();
+        let plan4 = owner4.prepare_mesa_fixture_with_scratch(0xc7c0_0001, &scratch).unwrap();
+        let draft8 = plan8.mesa_draft(&[0xc56f, 0xc7c0], &scratch).unwrap();
+        let draft4 = plan4.mesa_draft(&[0xc56f, 0xc7c0], &scratch).unwrap();
+        owner8.stage_mesa_fixture(&draft8).unwrap();
+        owner4.stage_mesa_fixture(&draft4).unwrap();
+
+        let dma8 = owner8.into_dma().unwrap();
+        let dma4 = owner4.into_dma().unwrap();
+        assert_eq!(dma8.cpu, dma4.cpu);
+
+        // Verify byte-for-byte match against manual word-by-word staging of
+        // program, root, set0, QMD, pushbuffer packet, and GPFIFO entry.
+        let mut expected = [0u8; COMMAND_BYTES];
+        expected[..MESA_PROGRAM.len()].copy_from_slice(MESA_PROGRAM);
+        expected[PAGE..PAGE + MESA_ROOT.len()].copy_from_slice(&mesa_root(MESA_FIXTURE_VA));
+        expected[SET0_OFFSET..SET0_OFFSET + MESA_SET0.len()]
+            .copy_from_slice(&mesa_set0(MESA_FIXTURE_VA + MESA_INPUT_OFFSET as u64));
+        expected[2 * PAGE..2 * PAGE + MESA_QMD.len()].copy_from_slice(&draft8.qmd().bytes());
+        expected[MESA_INPUT_OFFSET..MESA_INPUT_OFFSET + 4]
+            .copy_from_slice(&R535_ORACLE_INPUT.to_le_bytes());
+        expected[MESA_OUTPUT_OFFSET..MESA_OUTPUT_OFFSET + 4]
+            .copy_from_slice(&mesa_sentinel(R535_ORACLE_INPUT).to_le_bytes());
+        expected[MESA_GUARD_OFFSET..MESA_GUARD_OFFSET + 4]
+            .copy_from_slice(&MESA_GUARD.to_le_bytes());
+        for (index, &w) in draft8.packet().iter().enumerate() {
+            let off = PUSH_OFFSET + index * 4;
+            expected[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        expected[RING_OFFSET..RING_OFFSET + 8]
+            .copy_from_slice(&draft8.gp_fifo_entry().to_le_bytes());
+        assert_eq!(dma8.cpu, &expected[..]);
+    }
+
+    #[test]
+    fn external_add_one_initialize_uses_single_pramin_burst_per_page() {
+        const CLASSES: &[u32] = &[compute_probe::CHANNEL_CLASS, compute_probe::COMPUTE_CLASS];
+        const SELECTOR: u32 = 0x001700;
+        const APERTURE: u32 = 0x700000;
+        struct CountingVram {
+            selector: u32,
+            bytes: [u8; PAGE],
+            burst_calls: usize,
+            word_writes: usize,
+        }
+        impl Mmio for CountingVram {
+            fn read(&mut self, reg: u32) -> u32 {
+                if reg == SELECTOR { return self.selector; }
+                let idx = (reg - APERTURE) as usize;
+                u32::from_le_bytes(self.bytes[idx..idx + 4].try_into().unwrap())
+            }
+            fn write(&mut self, reg: u32, value: u32) {
+                if reg == SELECTOR { self.selector = value; return; }
+                self.word_writes += 1;
+                let idx = (reg - APERTURE) as usize;
+                self.bytes[idx..idx + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            fn write_burst(&mut self, reg: u32, bytes: &[u8]) {
+                self.burst_calls += 1;
+                let idx = (reg - APERTURE) as usize;
+                unsafe { crate::write_volatile_burst(self.bytes.as_mut_ptr().add(idx), bytes) };
+            }
+        }
+
+        #[repr(align(8))]
+        struct Command([u8; COMMAND_BYTES]);
+        let mut command = Command([0; COMMAND_BYTES]);
+        let mut scratch_bytes = [0u8; SLM_TPC_STRIDE];
+        let scratch = ScratchPages::new(
+            Dma::new(&mut scratch_bytes, 0x5200_0000), 0x0080_0000, 1,
+        ).unwrap();
+        let lease = CopyVramReservation::modeled(0x0500_0000, 8 * PAGE as u64);
+        let mut pages = ComputePages::new(
+            Dma::new(&mut command.0, 0x5100_0000), MESA_FIXTURE_VA,
+        ).unwrap();
+        let external = pages.stage_external_add_one(CLASSES, 19, 1, &scratch, &lease).unwrap();
+
+        let mut io = CountingVram { selector: 7, bytes: [0xff; PAGE], burst_calls: 0, word_writes: 0 };
+        let mut buf = [0u8; PAGE];
+        unsafe { external.initialize(&mut io, &mut buf) }.unwrap();
+        assert_eq!(io.burst_calls, 1);
+        assert_eq!(io.word_writes, 0);
+        assert_eq!(io.selector, 7);
+        assert_eq!(&io.bytes[..4], &19u32.to_le_bytes());
+        assert_eq!(&io.bytes[4..8], &OUTPUT_SENTINEL.to_le_bytes());
+        assert_eq!(&io.bytes[8..12], &MESA_GUARD.to_le_bytes());
+        assert!(io.bytes[12..].iter().all(|&b| b == 0));
     }
 }

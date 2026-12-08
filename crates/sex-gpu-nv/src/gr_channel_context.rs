@@ -192,8 +192,8 @@ impl<'golden, 'epoch, 'dma> ChannelContextOwner<'golden, 'epoch, 'dma> {
         for reservation in &self._private {
             let extent = reservation.extent();
             for offset in (0..extent.size).step_by(4096) {
-                unsafe { pramin::stage_page(mmio, extent.addr..extent.end(),
-                    extent.addr + offset, scratch) }?;
+                unsafe { pramin::zero_page(mmio, extent.addr..extent.end(),
+                    extent.addr + offset) }?;
             }
         }
         self.private_zeroed = true;
