@@ -8331,6 +8331,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-scene-gpu"
+version = "0.1.0"
+
+[[package]]
 name = "sex-sdl"
 version = "0.1.0"
 dependencies = [

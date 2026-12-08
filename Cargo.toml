@@ -281,6 +281,7 @@ members = [
     "apps/tether",
     "crates/sex-hotswap",
     "crates/sex-arch-aarch64",
+    "crates/sex-scene-gpu",
     "servers/patchwork",
 ]
 [workspace.package]
