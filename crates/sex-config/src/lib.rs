@@ -179,12 +179,15 @@ pub mod id {
     /// How dates, times and numbers are written: "same" as the language, or another
     /// language's conventions (English menus with German dates).
     pub const FORMATS: u16 = 63;
-    /// Show window title bars (1 = KDE style title bars, 0 = Hyprland borderless).
+    /// Show window title bars (1 = Classic bordered title bars, 0 = Compact borderless).
     pub const WINDOW_TITLE_BARS: u16 = 64;
     /// Float windows freely instead of auto-tiling (0 = tiled, 1 = free float).
     pub const WINDOWS_FLOAT_FREELY: u16 = 65;
     /// Master audio output mute (0 = unmuted, 1 = muted).
     pub const MUTE: u16 = 66;
+    /// True (1) once the user explicitly edited `startup.programs` in Settings.
+    /// While 0, pre-existing disks with legacy `programs = []` still merge in `DEFAULT_STARTUP_MASK`.
+    pub const STARTUP_CUSTOMIZED: u16 = 67;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -197,6 +200,12 @@ pub const PROGRAMS: &[&str] = &[
 /// Default bitmask for `startup.programs`: `tether` (index 11) and `spindle` (index 19),
 /// matching the apps the Shell starts at login by default so Settings reflects the truth.
 pub const DEFAULT_STARTUP_MASK: i32 = (1 << 11) | (1 << 19);
+/// Effective `startup.programs` bitmask: until the user explicitly edits Open at Login
+/// (`startup.customized == 1`), pre-existing disks that saved `programs = []` before
+/// `DEFAULT_STARTUP_MASK` existed still get `DEFAULT_STARTUP_MASK` merged in.
+pub const fn effective_startup_mask(raw_mask: i32, customized: bool) -> i32 {
+    if customized { raw_mask } else { raw_mask | DEFAULT_STARTUP_MASK }
+}
 /// The place of a program store name in [`PROGRAMS`].
 pub fn program_index(name: &[u8]) -> Option<usize> { PROGRAMS.iter().position(|p| p.as_bytes() == name) }
 
@@ -275,8 +284,15 @@ impl Config {
     pub fn formats_language(&self) -> &'static str {
         match self.choice(id::FORMATS) { Some("same") | None => self.language(), Some(t) => t }
     }
+    /// Effective `startup.programs` bitmask, honouring [`id::STARTUP_CUSTOMIZED`].
+    pub fn effective_startup_mask(&self) -> i32 {
+        effective_startup_mask(self.value(id::STARTUP), self.value(id::STARTUP_CUSTOMIZED) != 0)
+    }
     /// True when the set `id` holds item `index` (false for any other kind of key).
     pub fn holds(&self, id: u16, index: usize) -> bool {
+        if id == id::STARTUP {
+            return index < 31 && (self.effective_startup_mask() >> index) & 1 == 1;
+        }
         matches!(key(id).map(|k| k.kind), Some(Kind::Set(_))) && index < 31 && self.value(id) >> index & 1 == 1
     }
 }
@@ -301,7 +317,7 @@ pub const KEYS: &[Key] = &[
     Key { id: id::CORNER_BOTTOM_RIGHT, name: "desktop.corner_bottom_right", label: "Bottom-right corner", kind: Kind::Choice(CORNER_ACTIONS), default: 0 },
     Key { id: id::WIDGETS, name: "desktop.widgets", label: "Clock, weather and system widgets on the desktop", kind: Kind::Bool, default: 0 },
     Key { id: id::WEATHER, name: "desktop.weather", label: "Weather widget (asks Open-Meteo about your clock's city)", kind: Kind::Bool, default: 1 },
-    Key { id: id::WINDOW_TITLE_BARS, name: "desktop.window_title_bars", label: "Window title bars (off for Hyprland borderless)", kind: Kind::Bool, default: 1 },
+    Key { id: id::WINDOW_TITLE_BARS, name: "desktop.window_title_bars", label: "Window title bars (Classic or Compact)", kind: Kind::Bool, default: 1 },
     Key { id: id::WINDOWS_FLOAT_FREELY, name: "desktop.windows_float_freely", label: "Float windows freely (off for auto-tiling)", kind: Kind::Bool, default: 0 },
     Key { id: id::SCALE, name: "display.scale", label: "Scale (0 automatic)", kind: int(0, 3), default: 0 },
     Key { id: id::LAYOUT, name: "keyboard.layout", label: "Keyboard layout", kind: Kind::Choice(LAYOUTS), default: 0 },
@@ -345,6 +361,7 @@ pub const KEYS: &[Key] = &[
     Key { id: id::OPEN_AUDIO, name: "open.audio", label: "Open music with", kind: Kind::Choice(AUDIO_PROGRAMS), default: 0 },
     Key { id: id::OPEN_PAGE, name: "open.page", label: "Open web pages with", kind: Kind::Choice(PAGE_PROGRAMS), default: 0 },
     Key { id: id::STARTUP, name: "startup.programs", label: "Start at login", kind: Kind::Set(PROGRAMS), default: DEFAULT_STARTUP_MASK },
+    Key { id: id::STARTUP_CUSTOMIZED, name: "startup.customized", label: "Startup apps customized", kind: Kind::Bool, default: 0 },
     Key { id: id::SHORTCUT_LAUNCHER, name: "shortcuts.launcher", label: "Launcher (Super+D)", kind: Kind::Choice(SHORTCUT_KEYS), default: 0 },
     Key { id: id::SHORTCUT_TERMINAL, name: "shortcuts.terminal", label: "Terminal (Super+Enter)", kind: Kind::Choice(SHORTCUT_KEYS), default: 0 },
     Key { id: id::SHORTCUT_OVERVIEW, name: "shortcuts.overview", label: "Overview (Super+W)", kind: Kind::Choice(SHORTCUT_KEYS), default: 0 },
@@ -736,14 +753,24 @@ mod tests {
         assert!(c.holds(id::STARTUP, tether) && c.holds(id::STARTUP, spindle));
         let n = c.write(&mut buf).unwrap();
         assert!(core::str::from_utf8(&buf[..n]).unwrap().contains("[startup]\nprograms = [\"tether\", \"spindle\"]\n"));
-        // Unticking both persists an empty list and overrides the default on read-back.
+        // Legacy disk with `programs = []` and no `customized = true` still gets defaults merged in.
+        let mut legacy = Config::new();
+        assert_eq!(legacy.read(b"[startup]\nprograms = []\n").invalid, 0);
+        assert_eq!(legacy.value(id::STARTUP), 0);
+        assert_eq!(legacy.value(id::STARTUP_CUSTOMIZED), 0);
+        assert_eq!(legacy.effective_startup_mask(), DEFAULT_STARTUP_MASK);
+        assert!(legacy.holds(id::STARTUP, tether) && legacy.holds(id::STARTUP, spindle));
+        // Once the user explicitly customizes startup apps and unticks both, opt-out persists.
+        c.set(id::STARTUP_CUSTOMIZED, 1).unwrap();
         c.set(id::STARTUP, 0).unwrap();
         let n_empty = c.write(&mut buf).unwrap();
         let empty_text = core::str::from_utf8(&buf[..n_empty]).unwrap();
-        assert!(empty_text.contains("[startup]\nprograms = []\n"), "{empty_text}");
+        assert!(empty_text.contains("[startup]\nprograms = []\ncustomized = true\n"), "{empty_text}");
         let mut opted_out = Config::new();
         assert_eq!(opted_out.read(empty_text.as_bytes()).invalid, 0);
         assert_eq!(opted_out.value(id::STARTUP), 0);
+        assert_eq!(opted_out.value(id::STARTUP_CUSTOMIZED), 1);
+        assert_eq!(opted_out.effective_startup_mask(), 0);
         assert!(!opted_out.holds(id::STARTUP, tether) && !opted_out.holds(id::STARTUP, spindle));
         let mesh = program_index(b"mesh").unwrap();
         c.set(id::STARTUP, 1 | 1 << mesh).unwrap();

@@ -453,19 +453,20 @@ pub(crate) unsafe fn click_hit_test_and_focus(px: i32, py: i32, buttons_val: u8)
             if frame_accepts_input(frame_id) {
                 if let Some((sx, sy, sw, sh)) = get_surface_bounds(sid) {
                     let top_bar = frame_has_top_bar(frame_id);
-                    let band_height = if top_bar { frame_height() } else { frame_rim() };
+                    let rim = if top_bar { frame_rim() } else { (chrome_metrics().px(2) as i32).max(2) };
+                    let band_height = if top_bar { frame_height() } else { rim };
                     let tab_exclusion = if top_bar { frame_controls_end() } else { FRAME_TAB_LIGHT_EXCLUSION_PX };
                     let right = sx + sw as i32 - 1;
                     let bottom = sy + sh as i32 - 1;
                     let in_rim =
-                        (px >= sx && px < sx + frame_rim())
-                        || (px > right - frame_rim() && px <= right)
+                        (px >= sx && px < sx + rim)
+                        || (px > right - rim && px <= right)
                         || (py >= sy && py < sy + band_height)
-                        || (py > bottom - frame_rim() && py <= bottom);
-                    let in_tab_strip = if FRAME_TAB_STRIP_PX > 0 || top_bar {
-                        let strip_bot = sy + if top_bar { frame_height() } else { FRAME_TAB_STRIP_PX };
+                        || (py > bottom - rim && py <= bottom);
+                    let in_tab_strip = if top_bar {
+                        let strip_bot = sy + frame_height();
                         let tab_strip_start = sx + tab_exclusion;
-                        let right_rim_start = sx + sw as i32 - frame_rim();
+                        let right_rim_start = sx + sw as i32 - rim;
                         py >= sy && py < strip_bot && px >= tab_strip_start && px < right_rim_start
                             && frame_tab_at(frame_id, px, py).is_some()
                     } else {

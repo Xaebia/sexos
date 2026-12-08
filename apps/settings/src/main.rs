@@ -695,6 +695,9 @@ fn show_setup(window: &mut Window, gui: &mut GuiState, s: &setup::Setup, status:
 }
 
 fn persist_setting(m: &mut Model, key_id: u16, value: i32, generation: &mut u64) -> bool {
+    if key_id == id::STARTUP && m.values.value(id::STARTUP_CUSTOMIZED) == 0 {
+        let _ = persist_setting(m, id::STARTUP_CUSTOMIZED, 1, generation);
+    }
     let result = settings::set(key_id, value);
     sex_pdx::serial_record!("[settings.set] key={} value={} status={}", key_id, value, result.err().unwrap_or(0));
     let ok = match result {
@@ -1382,7 +1385,11 @@ pub extern "C" fn _start() -> ! {
                                 }
                             }
                             UiAction::ToggleSetBit(kid, bit) => {
-                                let cur = m.values.value(kid);
+                                let cur = if kid == id::STARTUP {
+                                    m.values.effective_startup_mask()
+                                } else {
+                                    m.values.value(kid)
+                                };
                                 let next = cur ^ (1i32 << (bit as u32));
                                 persist_setting(&mut m, kid, next, &mut generation);
                             }

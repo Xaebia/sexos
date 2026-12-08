@@ -2243,7 +2243,7 @@ fn render_appearance(
         x + 14,
         y + 86,
         cw - 28,
-        &[b"Borderless (Hyprland)", b"Title Bars (KDE)"],
+        &[b"Compact", b"Classic"],
         tb_idx,
         |i| UiAction::SetSettingValue(id::WINDOW_TITLE_BARS, i as i32),
     );

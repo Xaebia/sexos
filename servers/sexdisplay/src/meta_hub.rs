@@ -1032,7 +1032,7 @@ pub fn draw(fb: *mut u32, w: usize, h: usize, total: usize, scale: u32, bar: usi
         };
         draw_text_ui(fb, w, h, total, wf_lbl, wf_tx, wf.1 + wf.3.saturating_sub(ui_h) / 2, wf_fg, sc, wf_tmax, true);
 
-        // Right pill: Window Title Bars On (KDE) vs Off / Borderless (Hyprland)
+        // Right pill: Window Title Bars Classic (bordered) vs Compact (borderless)
         let tb = l.tile_title_bars;
         let tb_hov = hov == HitTarget::TileTitleBars.hover_code();
         let tb_act = st.window_title_bars;
@@ -1052,11 +1052,11 @@ pub fn draw(fb: *mut u32, w: usize, h: usize, total: usize, scale: u32, bar: usi
         let tb_tx = tb_ix + ico_sz + 6 * s;
         let tb_tmax = (tb.0 + tb.2).saturating_sub(tb_tx + 5 * s);
         let tb_lbl: &[u8] = if l.compact {
-            if tb_act { b"Bars: On" } else { b"Bars: Off" }
+            if tb_act { b"Classic" } else { b"Compact" }
         } else if tb_act {
-            b"Title Bars: KDE"
+            b"Title Bars: Classic"
         } else {
-            b"Borderless"
+            b"Title Bars: Compact"
         };
         draw_text_ui(fb, w, h, total, tb_lbl, tb_tx, tb.1 + tb.3.saturating_sub(ui_h) / 2, tb_fg, sc, tb_tmax, true);
     }

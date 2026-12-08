@@ -184,11 +184,11 @@ fn window_title_bars_toggle_sits_beside_tiling_float_and_round_trips() {
         assert_eq!(HitTarget::from_u8(HitTarget::TileTitleBars.hover_code()), HitTarget::TileTitleBars);
     }
 
-    // Wire round-trip for window_title_bars (KDE vs Hyprland) & windows_float (Tile vs Float).
+    // Wire round-trip for window_title_bars (Classic vs Compact) & windows_float (Tile vs Float).
     let mut rx = Receiver::new();
     let mut s = MetaHubState::DEFAULT;
     s.visible = true;
-    s.window_title_bars = false; // Hyprland borderless
+    s.window_title_bars = false; // Compact borderless
     s.windows_float = true;      // Float freely
     s.hover_target = HitTarget::TileTitleBars.hover_code();
     let (p0, p1, p2) = s.pack_state();
@@ -197,10 +197,15 @@ fn window_title_bars_toggle_sits_beside_tiling_float_and_round_trips() {
     assert!(rx.current.windows_float);
     assert_eq!(rx.current.hover_target, HitTarget::TileTitleBars.hover_code());
 
-    // Quick commands for titlebars & window float/tile.
+    // Quick commands for titlebars & window float/tile (Classic / Compact labels).
     assert_eq!(parse_quick_command("titlebars"), Some(QuickCommand::TitleBarsToggle));
     assert_eq!(parse_quick_command("titlebars on"), Some(QuickCommand::TitleBarsSet(true)));
     assert_eq!(parse_quick_command("borderless"), Some(QuickCommand::TitleBarsSet(false)));
     assert_eq!(parse_quick_command("window float"), Some(QuickCommand::WindowFloatSet(true)));
     assert_eq!(parse_quick_command("window tile"), Some(QuickCommand::WindowFloatSet(false)));
+    let mut lbl = [0u8; 48];
+    let n_on = format_quick_command(QuickCommand::TitleBarsSet(true), &mut lbl);
+    assert_eq!(&lbl[..n_on], b"Title Bars: Classic");
+    let n_off = format_quick_command(QuickCommand::TitleBarsSet(false), &mut lbl);
+    assert_eq!(&lbl[..n_off], b"Title Bars: Compact");
 }

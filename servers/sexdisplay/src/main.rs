@@ -532,10 +532,11 @@ fn composite_pixel_source(x: usize, y: usize, w: usize, h: usize, bg: u32, sourc
         let ly = y - sy;  // local y within clamped surface
 
         // Edge detection with saturating_sub to prevent underflow
-        // on tiny surfaces (rim fills entire surface if sw/sh < RIM_PX).
-        let rim_right = sw.saturating_sub((scene.metrics.px(8)as usize));
-        let rim_bottom = sh.saturating_sub((scene.metrics.px(8)as usize));
+        // on tiny surfaces (rim fills entire surface if sw/sh < border).
         let top_bar_active = (surf.chrome_flags & SURFACE_CHROME_TOP_BAR) != 0;
+        let border = chrome_candy::frame_border_px(scene.metrics, top_bar_active);
+        let rim_right = sw.saturating_sub(border);
+        let rim_bottom = sh.saturating_sub(border);
         let frame_hovered = (surf.chrome_flags & SURFACE_CHROME_FRAME_HOVER) != 0;
         let light_hovered = (surf.chrome_flags & SURFACE_CHROME_LIGHT_HOVER) != 0;
         let hovered_light_kind = (surf.chrome_flags & SURFACE_CHROME_LIGHT_KIND_MASK) >> SURFACE_CHROME_LIGHT_KIND_SHIFT;
@@ -628,48 +629,15 @@ fn composite_pixel_source(x: usize, y: usize, w: usize, h: usize, bg: u32, sourc
                 }
             }
         }
-        // ── RIM BAND (minimal mode top edge, or left/right/bottom edges always) ──
-        else if ly < (scene.metrics.px(8)as usize) || lx < (scene.metrics.px(8)as usize)
-            || lx >= rim_right || ly >= rim_bottom
-        {
-            if ly < (scene.metrics.px(8)as usize) && !top_bar_active {
-                let l1_alpha: u8 = if close_allowed { 224 } else { FRAME_LIGHT_CLOSE_DISABLED_BASE_ALPHA };
-                if lx >= FRAME_LIGHT_GAP_PX
-                    && lx < FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX
-                {
-                    c = glass_over_bg(scene.tokens.close_light_color, x, y, l1_alpha, scene);
-                }
-                else if lx >= FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX
-                    && lx < FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX
-                {
-                    c = glass_over_bg(scene.tokens.minimize_light_color, x, y, 224, scene);
-                }
-                else if lx >= FRAME_LIGHT_GAP_PX + 2 * (FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX)
-                    && lx < FRAME_LIGHT_GAP_PX + 2 * (FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX) + FRAME_LIGHT_SIZE_PX
-                {
-                    c = glass_over_bg(scene.tokens.zoom_light_color, x, y, 224, scene);
-                }
-                else if surf.tab_count > 0
-                    && lx >= TAB_STRIP_LIGHT_EXCLUSION_PX
-                    && lx < rim_right
-                {
-                    let available = rim_right - TAB_STRIP_LIGHT_EXCLUSION_PX;
-                    let slot_w = available / surf.tab_count as usize;
-                    if slot_w > 0 {
-                        let tab_idx = (lx - TAB_STRIP_LIGHT_EXCLUSION_PX) / slot_w;
-                        let tab_color = if tab_idx == surf.active_tab as usize {
-                            bar_color_tok
-                        } else {
-                            inactive_tok
-                        };
-                        let tab_alpha: u8 = if tab_idx == surf.active_tab as usize { 220 } else { 180 };
-                        c = glass_over_bg(tab_color, x, y, tab_alpha, scene);
-                    } else {
-                        c = glass_over_bg(rim_tok, x, y, 196, scene);
-                    }
-                } else {
-                    c = glass_over_bg(rim_tok, x, y, 196, scene);
-                }
+        // ── BORDER / RIM BAND (Compact 2px border on all 4 edges, or Classic 8px left/right/bottom rim) ──
+        else if chrome_candy::in_frame_border(lx, ly, sw, sh, border) {
+            if !top_bar_active {
+                let (bcol, balpha) = chrome_candy::compact_border_style(
+                    scene.tokens.focus_surface_color,
+                    scene.tokens.frame_rim_color,
+                    focused,
+                );
+                c = glass_over_bg(bcol, x, y, balpha, scene);
             } else {
                 let edge=scene.metrics.scale()as usize;
                 let outer_edge = lx<edge||ly<edge||lx>=sw.saturating_sub(edge)||ly>=sh.saturating_sub(edge);
@@ -716,9 +684,11 @@ fn fast_content_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,sourc
     if !surf.active||sw==0||sh==0||x0<sx||x1>sx+sw||y<sy||y>=sy+sh{return false;}
     let content=if source.chrome{
         let ly=y-sy;
-        let top=if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(scene.metrics.title()as usize)}else{(scene.metrics.px(8)as usize)};
-        if y<(scene.metrics.bar()as usize)||ly<top||ly>=sh.saturating_sub((scene.metrics.px(8)as usize))
-            ||x0-sx<(scene.metrics.px(8)as usize)||x1-sx>sw.saturating_sub((scene.metrics.px(8)as usize)){return false;}
+        let top_bar_active=surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0;
+        let border=chrome_candy::frame_border_px(scene.metrics,top_bar_active);
+        let top=if top_bar_active{scene.metrics.title()as usize}else{border};
+        if y<(scene.metrics.bar()as usize)||ly<top||ly>=sh.saturating_sub(border)
+            ||x0-sx<border||x1-sx>sw.saturating_sub(border){return false;}
         source.content
     }else{surf};
     let bitmap=unsafe{scene.bitmaps.matches_surface(content.owner_pd,content.surface_id)};
@@ -838,11 +808,12 @@ fn fast_chrome_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,source
     if !surf.active||sw==0||sh==0||x0<sx||x1>sx+sw||x0>=x1||y<sy||y>=sy+sh{return false;}
     let m=scene.metrics;
     if y<(m.bar()as usize){return false;}
-    let (ly,px8)=(y-sy,m.px(8)as usize);
-    let (l0,l1)=(x0-sx,x1-sx);
-    let rim_right=sw.saturating_sub(px8);
-    let rim_bottom=sh.saturating_sub(px8);
     let top_bar_active=surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0;
+    let border=chrome_candy::frame_border_px(m,top_bar_active);
+    let ly=y-sy;
+    let (l0,l1)=(x0-sx,x1-sx);
+    let rim_right=sw.saturating_sub(border);
+    let rim_bottom=sh.saturating_sub(border);
     let frame_hovered=surf.chrome_flags&SURFACE_CHROME_FRAME_HOVER!=0;
     let focused=surf.surface_id==scene.focus;
     let use_candy=scene.tokens.chrome_follows_theme;
@@ -908,10 +879,23 @@ fn fast_chrome_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,source
             }
             unsafe{core::ptr::write_volatile(row.add(sx+lx),c);}
         }
+    }else if !top_bar_active{
+        let band_row=ly<border||ly>=rim_bottom;
+        let (c0,c1)=(l0.max(border),l1.min(rim_right));
+        if !band_row&&c0<c1&&!fast_content_row(row,sx+c0,sx+c1,y,w,h,source,scene){return false;}
+        let (bcol,balpha)=chrome_candy::compact_border_style(
+            scene.tokens.focus_surface_color,
+            scene.tokens.frame_rim_color,
+            focused,
+        );
+        let border_px=glass_over_bg(bcol,x0,y,balpha,scene);
+        for lx in l0..l1{
+            if !band_row&&lx>=c0&&lx<c1{continue;}
+            unsafe{core::ptr::write_volatile(row.add(sx+lx),border_px);}
+        }
     }else{
-        let band_row=ly<px8||ly>=rim_bottom;
-        if ly<px8&&!top_bar_active{return false;}
-        let (c0,c1)=(l0.max(px8),l1.min(rim_right));
+        let band_row=ly<border||ly>=rim_bottom;
+        let (c0,c1)=(l0.max(border),l1.min(rim_right));
         if !band_row&&c0<c1&&!fast_content_row(row,sx+c0,sx+c1,y,w,h,source,scene){return false;}
         let edge=m.scale()as usize;
         let edge_row=ly<edge||ly>=sh.saturating_sub(edge);
@@ -6806,7 +6790,7 @@ pub extern "C" fn _start() -> ! {
                                 match SURFACES.iter().find(|s| s.active && s.surface_id == surface_id) {
                                     Some(s) if hover_only => {
                                         let m = chrome_metrics();
-                                        let top = if s.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 { m.title() } else { m.px(8) } as usize;
+                                        let top = if s.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 { m.title() as usize } else { chrome_candy::frame_border_px(m, false) };
                                         // The rounded corners reach a little past the rim.
                                         let edge = m.px(12) as usize;
                                         hover_bands.add_edges(FRAME_GROUPS.rect(s, w, h), top.max(edge), edge, w, h, bar_height());

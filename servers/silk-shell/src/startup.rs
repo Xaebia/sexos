@@ -48,7 +48,10 @@ static mut DONE: bool = false;
 pub unsafe fn poll() {
     if DONE || !crate::config_watch::current() || crate::lock::locked() || crate::boot_windows::spindle_pending() { return; }
     if sex_pdx::crash_log::restarts() > 0 { DONE = true; sex_pdx::serial_record!("[shell.startup.skipped] reason=restarted"); return; }
-    let mask = crate::config_watch::value(id::STARTUP);
+    let mask = sex_config::effective_startup_mask(
+        crate::config_watch::value(id::STARTUP),
+        crate::config_watch::value(id::STARTUP_CUSTOMIZED) != 0,
+    );
     let Some((idx, name)) = next_startup_program(mask, NEXT, crate::boot_windows::quiet()) else {
         NEXT = PROGRAMS.len();
         DONE = true;
@@ -118,5 +121,22 @@ mod tests {
         assert!(should_boot_spindle(cfg.value(id::STARTUP)));
         assert_eq!(collect(cfg.value(id::STARTUP), true), vec!["mesh"]);
         assert_eq!(collect(cfg.value(id::STARTUP), false), vec!["mesh", "spindle"]);
+    }
+
+    #[test]
+    fn legacy_empty_programs_on_disk_still_boots_defaults_until_customized() {
+        let mut legacy = Config::new();
+        assert_eq!(legacy.read(b"[startup]\nprograms = []\n").invalid, 0);
+        let eff = legacy.effective_startup_mask();
+        assert_eq!(eff, DEFAULT_STARTUP_MASK);
+        assert!(should_boot_spindle(eff));
+        assert_eq!(collect(eff, true), vec!["tether"]);
+
+        // Once customized = true, empty list truly disables both.
+        legacy.set(id::STARTUP_CUSTOMIZED, 1).unwrap();
+        let eff_after = legacy.effective_startup_mask();
+        assert_eq!(eff_after, 0);
+        assert!(!should_boot_spindle(eff_after));
+        assert!(collect(eff_after, true).is_empty());
     }
 }

@@ -1139,8 +1139,8 @@ pub fn format_quick_command(cmd: QuickCommand, out: &mut [u8; 48]) -> usize {
             push_u8(out, &mut n, &[b'1' + idx.min(4)]);
         }
         QuickCommand::TitleBarsToggle => push_u8(out, &mut n, b"Toggle Window Title Bars"),
-        QuickCommand::TitleBarsSet(true) => push_u8(out, &mut n, b"Title Bars: On (KDE)"),
-        QuickCommand::TitleBarsSet(false) => push_u8(out, &mut n, b"Title Bars: Off (Hyprland)"),
+        QuickCommand::TitleBarsSet(true) => push_u8(out, &mut n, b"Title Bars: Classic"),
+        QuickCommand::TitleBarsSet(false) => push_u8(out, &mut n, b"Title Bars: Compact"),
         QuickCommand::WindowFloatToggle => push_u8(out, &mut n, b"Toggle Window Float / Tile"),
         QuickCommand::WindowFloatSet(true) => push_u8(out, &mut n, b"Windows: Float Freely"),
         QuickCommand::WindowFloatSet(false) => push_u8(out, &mut n, b"Windows: Auto-Tile"),
@@ -1165,7 +1165,7 @@ pub const fn quick_command_keywords(cmd: QuickCommand) -> &'static str {
         QuickCommand::Screenshot => "shot snip screenshot",
         QuickCommand::SwitchSpace(_) => "space workspace desktop",
         QuickCommand::TitleBarsToggle | QuickCommand::TitleBarsSet(_) => {
-            "titlebars title bars topbars borderless hyprland kde chrome"
+            "titlebars title bars topbars classic compact bordered borderless chrome"
         }
         QuickCommand::WindowFloatToggle | QuickCommand::WindowFloatSet(_) => {
             "window windows float floating tile tiling freely hyprland kde"

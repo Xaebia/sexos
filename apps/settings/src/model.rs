@@ -250,6 +250,7 @@ impl Model {
         let (pages, _) = pages();
         let query = &self.query[..self.query_len];
         for (i, k) in KEYS.iter().enumerate() {
+            if k.id == sex_config::id::STARTUP_CUSTOMIZED { continue; }
             let page = !self.searching() && k.section() == pages[self.page];
             let whole = page || self.searching() && matches(k, query);
             match k.kind {
@@ -349,7 +350,11 @@ impl Model {
     pub fn step(&self, forward: bool, big: bool) -> Change {
         let Some(row) = self.selected_row() else { return Change::None };
         let k = &KEYS[row.key];
-        let v = self.values.value(k.id);
+        let v = if k.id == sex_config::id::STARTUP {
+            self.values.effective_startup_mask()
+        } else {
+            self.values.value(k.id)
+        };
         match row.item {
             Some(i) => Change::Set(k.id, if forward { v | 1 << i } else { v & !(1 << i) }),
             None => Change::Set(k.id, step_value(k, v, forward, big)),
@@ -621,7 +626,8 @@ mod tests {
         let Change::Set(k2, v2) = m.step(false, false) else { panic!() };
         assert_eq!((k2, v2), (id::STARTUP, base));
         m.values.set(k2, v2).unwrap();
-        // Unticking tether and spindle removes them from the startup mask.
+        // Unticking tether and spindle removes them from the startup mask once customized.
+        m.values.set(id::STARTUP_CUSTOMIZED, 1).unwrap();
         m.row = tether_idx;
         let Change::Set(kt, vt) = m.step(false, false) else { panic!() };
         assert_eq!((kt, vt), (id::STARTUP, base & !(1 << tether_idx)));
@@ -629,6 +635,17 @@ mod tests {
         m.row = spindle_idx;
         let Change::Set(ks, vs) = m.step(false, false) else { panic!() };
         assert_eq!((ks, vs), (id::STARTUP, 0));
+        // Legacy disk with `programs = []` and `customized = 0` still shows tether & spindle ON,
+        // and stepping spindle off produces tether-only (not 0).
+        let mut legacy = Config::new();
+        assert_eq!(legacy.read(b"[startup]\nprograms = []\n").invalid, 0);
+        let mut ml = Model::new(legacy);
+        go(&mut ml, "startup");
+        assert!(ml.values.holds(id::STARTUP, tether_idx));
+        assert!(ml.values.holds(id::STARTUP, spindle_idx));
+        ml.row = spindle_idx;
+        let Change::Set(lk, lv) = ml.step(false, false) else { panic!() };
+        assert_eq!((lk, lv), (id::STARTUP, 1 << tether_idx));
         go(&mut m, "notifications");
         m.move_row(true); m.move_row(true); m.move_row(true);
         assert!(matches!(m.step(true, false), Change::Set(id::NOTIFY_HIDDEN, 8)), "abacus is fourth");
