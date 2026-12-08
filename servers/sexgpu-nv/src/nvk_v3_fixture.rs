@@ -28,7 +28,7 @@ use core::ptr::{addr_of, addr_of_mut};
 use sex_gpu_nv::{
     compute_owned::V3FixtureChannel,
     nvk_queue::{push, Drain, Gpu, Op, Queues, Ranges, Rings},
-    pramin, pte, rm::Session, tlb,
+    pramin, pte, rm::{self, Session}, tlb,
 };
 use sex_pdx::{
     dma_lend,
@@ -193,6 +193,8 @@ pub(super) struct Service<'a> {
     tables: Tables,
     /// The last release payload staged on the channel, across every context.
     released: u32,
+    /// Whether GA104 perf boost (`BOOST_TO_MAX | CUDA`) is currently asserted.
+    boosted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -399,6 +401,7 @@ impl<'a> Service<'a> {
             next_ctx_id: 1,
             pins: [None; MAX_PINS], next_object: 1, tables,
             released: 0,
+            boosted: false,
         }
     }
 
@@ -478,6 +481,20 @@ impl<'a> Service<'a> {
             }
             v3::Call::Kick { context } => {
                 let Some((_, c)) = self.context_for(&m, context) else { return v3::STALE };
+                if !c.is_bind && !self.boosted {
+                    if session
+                        .set_perf_boost(
+                            bar0,
+                            clock,
+                            rm::PERF_BOOST_FLAG_BOOST_TO_MAX | rm::PERF_BOOST_FLAG_CUDA,
+                            30,
+                        )
+                        .is_ok()
+                    {
+                        self.boosted = true;
+                        log!("{} phase=perf_boost on=1 flags=0x12 dur=30", LABEL);
+                    }
+                }
                 self.kick(session, bar0, clock, c.slot)
             }
             v3::Call::WaitPoint { context, point } => {
@@ -716,6 +733,11 @@ impl<'a> Service<'a> {
         }
         for k in 0..MAX_CONTEXTS {
             if let Some(c) = self.contexts[k].take() { self.queues.destroy(c.slot); }
+        }
+        if self.boosted {
+            let _ = session.set_perf_boost(bar0, clock, rm::PERF_BOOST_FLAG_CLEAR, 0);
+            self.boosted = false;
+            log!("{} phase=perf_boost on=0", LABEL);
         }
         self.owner = None;
         self.task = None;
