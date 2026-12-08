@@ -8693,6 +8693,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sexinit"
+version = "0.1.0"
+dependencies = [
+ "linked_list_allocator",
+ "sex-init",
+ "sex-pdx",
+]
+
+[[package]]
 name = "sexinput"
 version = "0.1.0"
 dependencies = [

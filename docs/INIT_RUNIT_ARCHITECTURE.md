@@ -110,3 +110,13 @@ Disabled: kaleidoscope, linen, quil, tether
 | `sv doctor` | Audit `/system/sv.cfg` and supervisor state without mutating |
 | `sv fix` | Automatically repair all detected config and runtime issues |
 | `sv config` | Dump canonical `/system/sv.cfg` |
+
+---
+
+## 5. Microkernel vs. Userspace Split (`servers/sexinit`)
+
+Following the seL4 / Fuchsia / QNX principle — and matching how `servers/denim` and `servers/sexacpi` already operate in SexOS — **mechanism stays in Ring 0, policy moves to Ring 3**:
+
+- **Kernel Stage-0 (Ring 0 — Mechanism & Static Sealing):** MMU/IOMMU/PKU setup, hardware device leases, and static capability sealing (`runtime_mint=0` before `BootPhase::RegistryFrozen`).
+- **`servers/sexinit` (Ring 3 — Policy & Supervision):** Tiny `#![no_std]` + `alloc` runit-style daemon backed by `crates/sex-init`. Self-heals on boot via `Doctor::fix`, computes parallel boot waves (`plan_boot_waves`), drives 20 Hz exponential backoff & quarantine (`Supervisor::tick`), and serves typed PDX control opcodes (`OP_PING`, `OP_STATUS_SUMMARY`, `OP_DOCTOR`, `OP_FIX`, `OP_REPORT_EXIT`, `OP_RESTART`, `OP_UNQUARANTINE`).
+- **Spindle (`crates/spindle-shell`) & `servers/silk-shell`:** Expose `sv` directly in the terminal and plan login startup apps through `sex-init` instead of hardcoded lists or 31-bit bitmasks.
