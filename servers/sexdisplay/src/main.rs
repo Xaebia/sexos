@@ -7074,6 +7074,9 @@ pub extern "C" fn _start() -> ! {
             if let Some(rem) = unsafe { RECORDING_CAPTURE.next_wake(post_now) } {
                 want_wake(rem);
             }
+            if unsafe { SCREEN_CAPTURE.has_pending() } {
+                want_wake(2);
+            }
             if let Some(rem) = noir_spaces::overview_next_wake(post_now) {
                 want_wake(rem);
             }
