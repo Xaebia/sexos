@@ -11,6 +11,18 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+#ifdef __sexos__
+#include "compute_add_one_spv.h"
+#include "nak.h"
+#include "compiler/glsl_types.h"
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+#include "compiler/spirv/nir_spirv.h"
+#include "util/macros.h"
+#include "util/ralloc.h"
+#endif
 
 extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
 
@@ -84,6 +96,117 @@ static void live_free_pages(void *ctx, void *addr, size_t pages)
     (void)addr;
     (void)pages;
 }
+
+#ifdef __sexos__
+static bool probe_lower_descriptors(nir_builder *b,
+                                    nir_intrinsic_instr *intrin,
+                                    void *data)
+{
+    (void)data;
+    switch (intrin->intrinsic) {
+    case nir_intrinsic_vulkan_resource_index: {
+        b->cursor = nir_before_instr(&intrin->instr);
+        /* 64-bit SSBO base address in cbuf 1 offset 0, paired with
+         * (size=0x1000, offset=0) for nir_address_format_64bit_global_32bit_offset. */
+        nir_def *base = nir_ldc_nv(b, 2, 32,
+                                   nir_imm_int(b, 1), nir_imm_int(b, 0),
+                                   .align_mul = 8, .align_offset = 0);
+        nir_def *desc = nir_vec4(b,
+                                 nir_channel(b, base, 0),
+                                 nir_channel(b, base, 1),
+                                 nir_imm_int(b, 0x1000),
+                                 nir_imm_int(b, 0));
+        if (intrin->def.num_components < 4)
+            desc = nir_trim_vector(b, desc, intrin->def.num_components);
+        nir_def_rewrite_uses(&intrin->def, desc);
+        nir_instr_remove(&intrin->instr);
+        return true;
+    }
+    case nir_intrinsic_load_vulkan_descriptor: {
+        b->cursor = nir_before_instr(&intrin->instr);
+        nir_def *val = nir_mov(b, intrin->src[0].ssa);
+        nir_def_rewrite_uses(&intrin->def, val);
+        nir_instr_remove(&intrin->instr);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static VkResult probe_run_nak_compile(const struct nv_device_info *dev_info)
+{
+    VkResult res = VK_ERROR_INITIALIZATION_FAILED;
+    struct nak_compiler *nak = NULL;
+    nir_shader *nir = NULL;
+    struct nak_shader_bin *bin = NULL;
+    uint32_t qmd[64] = {0};
+    uint64_t first_qword = 0;
+
+    glsl_type_singleton_init_or_ref();
+
+    nak = nak_compiler_create(dev_info);
+    if (!nak)
+        goto out;
+
+    const struct spirv_to_nir_options spirv_opts = {
+        .ssbo_addr_format = nir_address_format_64bit_global_32bit_offset,
+        .phys_ssbo_addr_format = nir_address_format_64bit_global,
+        .ubo_addr_format = nir_address_format_64bit_global_32bit_offset,
+        .shared_addr_format = nir_address_format_32bit_offset,
+        .min_ssbo_alignment = 16,
+        .min_ubo_alignment = 64,
+    };
+    nir = spirv_to_nir(compute_add_one_spv, ARRAY_SIZE(compute_add_one_spv),
+                       NULL, 0, MESA_SHADER_COMPUTE, "main",
+                       &spirv_opts, nak_nir_options(nak));
+    if (!nir)
+        goto out;
+
+    NIR_PASS(_, nir, nir_lower_io_to_temporaries,
+             nir_shader_get_entrypoint(nir), true, false);
+    nak_preprocess_nir(nir, nak);
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+             probe_lower_descriptors, nir_metadata_none, NULL);
+    NIR_PASS(_, nir, nir_lower_explicit_io,
+             nir_var_mem_ssbo, nir_address_format_64bit_global_32bit_offset);
+
+    bin = nak_compile_shader(nir, false, nak, 0, NULL);
+    if (!bin || bin->code_size == 0 || !bin->code)
+        goto out;
+
+    if (bin->code_size >= sizeof(first_qword))
+        memcpy(&first_qword, bin->code, sizeof(first_qword));
+
+    struct nak_qmd_info qmd_info = {
+        .addr = NVK_PROBE_FIXTURE_VA,
+        .smem_size = bin->info.cs.smem_size,
+        .smem_max = 48 * 1024,
+        .global_size = {1, 1, 1},
+    };
+    nak_fill_qmd(dev_info, &bin->info, &qmd_info, qmd, sizeof(qmd));
+    res = VK_SUCCESS;
+
+out:
+    probe_logf("step=nak_compile res=%d sm=%u code_size=%u instrs=%u gprs=%u first_qword=0x%016" PRIx64 " qmd_dw0=0x%08" PRIx32,
+               (int)res,
+               bin ? (unsigned)bin->info.sm : (unsigned)dev_info->sm,
+               bin ? bin->code_size : 0u,
+               bin ? bin->info.num_instrs : 0u,
+               bin ? (unsigned)bin->info.num_gprs : 0u,
+               first_qword,
+               qmd[0]);
+
+    if (bin)
+        nak_shader_bin_destroy(bin);
+    if (nir)
+        ralloc_free(nir);
+    if (nak)
+        nak_compiler_destroy(nak);
+    glsl_type_singleton_decref();
+    return res;
+}
+#endif
 
 /* Supports both `nvk_sexos_probe <owner> <slot>` CLI mode and zero-arg
  * `run nvk_sexos_probe` on SexOS (auto-discovering owner & GPU slot). */
@@ -225,8 +348,15 @@ int main(int argc, char **argv)
         uint32_t word = *(volatile uint32_t *)((uint8_t *)cpu + NVK_PROBE_TARGET_OFF);
         probe_logf("step=n1_exec res=%d word=0x%08" PRIx32 " expected=0x%08" PRIx32 " ms=%" PRIu64,
                    (int)r, word, NVK_PROBE_EXPECTED_WORD, ms);
-        if (inst_res == VK_SUCCESS && r == VK_SUCCESS && word == NVK_PROBE_EXPECTED_WORD)
+        if (inst_res == VK_SUCCESS && r == VK_SUCCESS && word == NVK_PROBE_EXPECTED_WORD) {
+#ifdef __sexos__
+            /* Step 6: Live on-device SPIR-V -> NIR -> NAK SM 86 SASS + QMD compilation. */
+            if (probe_run_nak_compile(&cand.info) == VK_SUCCESS)
+                ok = 1;
+#else
             ok = 1;
+#endif
+        }
     }
 
 cleanup:

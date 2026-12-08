@@ -13,10 +13,10 @@
 +    'nvk_sexos_probe',
 +    [nvk_entrypoints, 'nvk_instance.c', 'sexos-enumerate.c', 'nvkmd_sexos.c', 'sexos-probe-main.c'],
 +    c_args : ['-I' + meson.current_source_dir() / 'sexos-pdx'],
-+    dependencies : [idep_mesautil, idep_vulkan_runtime, idep_vulkan_util],
++    dependencies : [idep_mesautil, idep_nir, idep_nak, idep_vulkan_runtime, idep_vulkan_util],
 +    include_directories : [inc_include, inc_src, include_directories('../headers')],
 +    link_args : [meson.get_external_property('sexos_discovery_archive'),
-+                 '-Wl,--build-id=sha1', '-Wl,-T,' + meson.current_source_dir() / 'sexos-build-id.ld'],
++                 '-Wl,--allow-multiple-definition', '-Wl,--build-id=sha1', '-Wl,-T,' + meson.current_source_dir() / 'sexos-build-id.ld'],
 +    link_depends : [files('sexos-build-id.ld'), meson.get_external_property('sexos_discovery_archive')],
 +  )
 +  subdir_done()
