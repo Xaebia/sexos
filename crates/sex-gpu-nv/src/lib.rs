@@ -80,6 +80,7 @@ pub mod interrupts;
 pub mod layout;
 pub mod libos;
 pub mod media_engines;
+pub mod msi_doorbell;
 pub mod msgq;
 pub mod nvdec_session;
 pub mod nvenc_session;
@@ -108,6 +109,7 @@ pub mod tsg_preempt;
 pub mod userd_ring;
 pub mod vbios;
 pub mod vram_alloc;
+pub mod vram_paging;
 
 /// 32-bit register access to BAR0 (the 16 MiB register window).
 pub trait Mmio {
