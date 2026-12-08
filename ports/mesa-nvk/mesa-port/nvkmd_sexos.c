@@ -1017,8 +1017,12 @@ nvkmd_sexos_dev_alloc_mem(struct nvkmd_dev *dev,
       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   nvkmd_mem_init(dev, &smem->base, &nvkmd_sexos_mem_ops, flags,
-                  rounded, (uint32_t)NVKMD_SEXOS_PAGE_SIZE);
+   smem->base.ops = &nvkmd_sexos_mem_ops;
+   smem->base.dev = dev;
+   smem->base.refcnt = 1;
+   smem->base.flags = flags;
+   smem->base.size_B = rounded;
+   smem->base.bind_align_B = (uint32_t)NVKMD_SEXOS_PAGE_SIZE;
    smem->backing = backing;
    smem->pages = (size_t)pages;
    smem->object = object;
