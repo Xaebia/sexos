@@ -81,6 +81,8 @@ pub mod layout;
 pub mod libos;
 pub mod media_engines;
 pub mod msgq;
+pub mod nvdec_session;
+pub mod nvenc_session;
 pub mod nvk_queue;
 pub mod memory_list;
 pub mod pack;
