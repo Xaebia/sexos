@@ -270,3 +270,142 @@ fn cold_direct_map_groups_nearby_leaves_and_retries_a_failed_prefetch() {
     counts.corrupt_runs.set(true);
     assert_eq!(fs.block_map_with_scratch(id, 0, &mut actual, &mut buffer), Err(sexfs::Error::Corrupt));
 }
+
+#[test]
+fn mount_tree_walk_batches_metadata_reads_and_preserves_integrity() {
+    struct SingleBlockDisk {
+        blocks: Vec<[u8; BLOCK]>,
+        reads: Rc<Cell<u64>>,
+    }
+    impl Device for SingleBlockDisk {
+        fn blocks(&self) -> u64 { self.blocks.len() as u64 }
+        fn read(&mut self, b: u64, out: &mut [u8; BLOCK]) -> Result<(), ()> {
+            self.reads.set(self.reads.get() + 1);
+            *out = self.blocks[b as usize];
+            Ok(())
+        }
+        fn write(&mut self, b: u64, d: &[u8; BLOCK]) -> Result<(), ()> {
+            self.blocks[b as usize] = *d;
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), ()> { Ok(()) }
+        fn run_blocks(&self) -> usize { 1 }
+    }
+
+    // Build a 3-level tree with hundreds of leaves across multiple commits.
+    let counts = Rc::new(Counts::default());
+    let disk = Disk { blocks: vec![[0; BLOCK]; 32768], counts: counts.clone(), keep: false, held: None };
+    let (mut cache, mut slots) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut used, mut pending, mut scratch) = (vec![0u64; 512], vec![0u64; 512], [0; BLOCK]);
+    let memory = Memory { cache: &mut cache, slots: &mut slots, used: &mut used, pending: &mut pending, scratch: &mut scratch };
+    let mut fs = Fs::format(disk, memory).unwrap();
+    let payload = [0xA5u8; BLOCK];
+    for f in 0..2500u32 {
+        let name = format!("/file_with_long_name_for_many_leaves_{f:05}");
+        let id = fs.create(name.as_bytes(), f as u64).unwrap();
+        // Sparse 2-block writes (separated by a hole) create distinct K_EXT records per file.
+        fs.write(id, 0, &payload, f as u64).unwrap();
+        fs.write(id, 2 * BLOCK as u64, &payload, f as u64).unwrap();
+        if f % 250 == 249 {
+            fs.commit().unwrap();
+        }
+    }
+    fs.commit().unwrap();
+
+    // Force a full tree walk on mount (as format=1 or a format=2 volume without FLAG_MAP does):
+    // clear superblock flags (offset 48) and recompute the superblock checksum (offset 56).
+    let (mut disk, _) = fs.into_parts();
+    for sb in 0..2usize {
+        if u64::from_le_bytes(disk.blocks[sb][0..8].try_into().unwrap()) == 0x3142_5346_5845_53 {
+            disk.blocks[sb][48..56].copy_from_slice(&0u64.to_le_bytes());
+            let sum = sexfs::checksum(&disk.blocks[sb][..56]);
+            disk.blocks[sb][56..64].copy_from_slice(&sum.to_le_bytes());
+        }
+    }
+    let image = disk.blocks.clone();
+
+    // 1. Baseline: mount with run_blocks() == 1 (1 block per device read).
+    let single_reads = Rc::new(Cell::new(0u64));
+    let (mut c1, mut s1) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u1, mut p1, mut sc1) = (vec![0u64; 512], vec![0u64; 512], [0; BLOCK]);
+    let mem1 = Memory { cache: &mut c1, slots: &mut s1, used: &mut u1, pending: &mut p1, scratch: &mut sc1 };
+    let mut single_fs = Fs::mount(
+        SingleBlockDisk { blocks: image.clone(), reads: single_reads.clone() },
+        mem1,
+    ).unwrap();
+    let single_stat = single_fs.statfs();
+    let single_misplaced = single_fs.misplaced();
+    let mut single_audit_buf = vec![0u8; image.len()];
+    let single_audit = single_fs.audit(&mut single_audit_buf).unwrap();
+    let single_calls = single_reads.get();
+
+    // 2. Batched: mount with run_blocks() == 1024 (matching sexfiles 4 MiB DMA window).
+    let batch_counts = Rc::new(Counts::default());
+    let (mut c2, mut s2) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u2, mut p2, mut sc2) = (vec![0u64; 512], vec![0u64; 512], [0; BLOCK]);
+    let mem2 = Memory { cache: &mut c2, slots: &mut s2, used: &mut u2, pending: &mut p2, scratch: &mut sc2 };
+    let mut batched_fs = Fs::mount(
+        Disk { blocks: image.clone(), counts: batch_counts.clone(), keep: false, held: None },
+        mem2,
+    ).unwrap();
+    let batched_calls = batch_counts.tree_reads.get();
+    let batched_runs = batch_counts.tree_runs.get();
+    let batched_stat = batched_fs.statfs();
+    let batched_misplaced = batched_fs.misplaced();
+    let mut batched_audit_buf = vec![0u8; image.len()];
+    let batched_audit = batched_fs.audit(&mut batched_audit_buf).unwrap();
+
+    eprintln!(
+        "mount walk_mark: single={single_calls} reads, batched={batched_calls} reads ({batched_runs} runs)"
+    );
+    assert_eq!(batched_stat, single_stat);
+    assert_eq!(batched_misplaced, single_misplaced);
+    assert_eq!(batched_audit.nodes, single_audit.nodes);
+    assert_eq!(batched_audit.data, single_audit.data);
+    assert_eq!(batched_audit.leaked, 0);
+    assert_eq!(batched_audit.missing, 0);
+    assert_eq!(batched_audit.bad_counts, 0);
+    assert_eq!(batched_audit.double, 0);
+    assert_eq!(batched_audit_buf, single_audit_buf);
+    assert!(batched_runs >= 1, "expected batched read_run calls during walk_mark");
+    assert!(
+        batched_calls * 10 < single_calls,
+        "expected >10x reduction in mount reads: batched={batched_calls}, single={single_calls}"
+    );
+
+    // 3. Fallback safety: if read_run fails (e.g. unreadable speculative gap block), mount still succeeds.
+    let fail_counts = Rc::new(Counts::default());
+    fail_counts.fail_runs.set(true);
+    let (mut c3, mut s3) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u3, mut p3, mut sc3) = (vec![0u64; 512], vec![0u64; 512], [0; BLOCK]);
+    let mem3 = Memory { cache: &mut c3, slots: &mut s3, used: &mut u3, pending: &mut p3, scratch: &mut sc3 };
+    let fallback_fs = Fs::mount(
+        Disk { blocks: image.clone(), counts: fail_counts.clone(), keep: false, held: None },
+        mem3,
+    ).unwrap();
+    assert_eq!(fallback_fs.statfs(), single_stat);
+
+    // 4. Integrity: corrupting a real tree leaf is still caught as Error::Corrupt.
+    let mut bad_image = image;
+    // Find a valid tree leaf block (magic "SXN1" = 0x314E_5853, level == 0) and corrupt its checksum.
+    let leaf_idx = (2..bad_image.len())
+        .find(|&b| {
+            u32::from_le_bytes(bad_image[b][0..4].try_into().unwrap()) == 0x314E_5853
+                && bad_image[b][4] == 0
+                && single_audit_buf[b] != 0
+        })
+        .expect("at least one live leaf");
+    bad_image[leaf_idx][24] ^= 0xFF;
+    let corrupt_counts = Rc::new(Counts::default());
+    let (mut c4, mut s4) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u4, mut p4, mut sc4) = (vec![0u64; 512], vec![0u64; 512], [0; BLOCK]);
+    let mem4 = Memory { cache: &mut c4, slots: &mut s4, used: &mut u4, pending: &mut p4, scratch: &mut sc4 };
+    assert_eq!(
+        Fs::mount(
+            Disk { blocks: bad_image, counts: corrupt_counts, keep: false, held: None },
+            mem4,
+        )
+        .err(),
+        Some(sexfs::Error::Corrupt)
+    );
+}

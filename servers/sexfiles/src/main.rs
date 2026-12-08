@@ -45,6 +45,7 @@ mod facts;
 mod packages;
 mod console_relay;
 mod volumes;
+mod usb_rescan;
 mod fs_disks;
 mod home;
 mod document;
