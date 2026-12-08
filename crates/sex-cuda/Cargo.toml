@@ -1,0 +1,13 @@
+[package]
+name = "sex-cuda"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Native SexOS Compute / AI / CUDA runtime crate backed by sex-gpu-nv and zero-syscall Ampere USERD rings"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+sex-gpu-nv = { path = "../sex-gpu-nv" }
+sex-satin = { path = "../sex-satin" }

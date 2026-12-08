@@ -7818,6 +7818,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-cuda"
+version = "0.1.0"
+dependencies = [
+ "sex-gpu-nv",
+ "sex-satin",
+]
+
+[[package]]
 name = "sex-dav"
 version = "0.1.0"
 

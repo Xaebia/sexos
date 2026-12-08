@@ -92,6 +92,7 @@ members = [
     "crates/sex-kernel-rules",
     "crates/sex-program-rules",
     "crates/sex-gpu-nv",
+    "crates/sex-cuda",
     "crates/sex-bobbin",
     "crates/sex-satin",
     "crates/sex-vmd",
