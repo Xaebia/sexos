@@ -4881,10 +4881,10 @@ fn browser_text_binding_live(lifecycle: &surface_lifecycle::Lifecycle, owner: u3
     binding.admits(owner, task, sid) && bitmap_binding_live(lifecycle, binding)
 }
 
-fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut SilkBar, now: u64) -> bool {
+fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut SilkBar) -> bool {
     // A retained scene cannot be retired or release cleanup custody.
     if unsafe{(*core::ptr::addr_of!(RENDER_SCENE)).is_valid()}{return false;}
-    unsafe{RECORDING_CAPTURE.reconcile(now);}
+    unsafe{RECORDING_CAPTURE.reconcile(sex_pdx::get_ticks());}
     let mut changed = false;
     for index in 0..surface_lifecycle::CATALOG_CAPACITY {
         let Some(catalog) = lifecycle.catalog(index) else { continue; };
@@ -4961,9 +4961,10 @@ fn commit_published_text(published:&PublishedFrame)->usize{
     committed
 }
 
-fn finish_display_transactions(lifecycle: &mut surface_lifecycle::Lifecycle, published: Option<&PublishedFrame>, now: u64) {
+fn finish_display_transactions(lifecycle: &mut surface_lifecycle::Lifecycle, published: Option<&PublishedFrame>) {
     // A retained scene cannot be retired or release cleanup custody.
     if unsafe{(*core::ptr::addr_of!(RENDER_SCENE)).is_valid()}{return;}
+    let now = sex_pdx::get_ticks();
     unsafe{SCREEN_CAPTURE.reconcile(lifecycle,now);RECORDING_CAPTURE.reconcile(now);}
     if let Some(published)=published{
         // This receipt belongs to the just-finished Main drain. No intake runs
@@ -5257,7 +5258,7 @@ pub extern "C" fn _start() -> ! {
         if lifecycle_ipc_seen || now.saturating_sub(last_cleanup_scan) >= 1000 {
             lifecycle_ipc_seen = false;
             last_cleanup_scan = now;
-            if prepare_app_cleanup(&mut lifecycle, &mut bar, now) {
+            if prepare_app_cleanup(&mut lifecycle, &mut bar) {
                 needs_surface_redraw = true;
                 needs_top_strip_redraw = true;
             }
@@ -5617,7 +5618,7 @@ pub extern "C" fn _start() -> ! {
                     [msg.arg0, msg.arg1, msg.arg2]).is_ok()
                 {
                     last_cleanup_scan = now;
-                    if prepare_app_cleanup(&mut lifecycle, &mut bar, now) {
+                    if prepare_app_cleanup(&mut lifecycle, &mut bar) {
                         needs_surface_redraw = true; needs_top_strip_redraw = true;
                     }
                 }
@@ -6967,7 +6968,7 @@ pub extern "C" fn _start() -> ! {
         if needs_top_strip_redraw{pending_paint.request_strip();}
         if typed_completion_needs_publication(){join_pending_text(&mut pending_paint,w,h);}
         let plan=pending_paint.plan(w,h);
-        let paint_start_ms = if fb_live && !plan.is_empty() { sex_pdx::get_ticks() } else { now };
+        let paint_start_ms = if fb_live && !plan.is_empty() { sex_pdx::get_ticks() } else { 0 };
         let published=if fb_live&&!plan.is_empty(){
             clock_canon_apply_to_bar(&mut bar);
             unsafe{render_prepared(FB_PTR as *mut u32,w,h,&bar,plan)}
@@ -7047,7 +7048,7 @@ pub extern "C" fn _start() -> ! {
                 sex_pdx::serial_record!("[display.scale.reply.sent] target={} receipt={:#x}",target,value);
             }
         }
-        finish_display_transactions(&mut lifecycle,published.as_ref(),post_now);
+        finish_display_transactions(&mut lifecycle,published.as_ref());
         unsafe{SCREEN_CAPTURE.poll();RECORDING_CAPTURE.poll(post_now);}
         unsafe { for stage in &mut TEXT_STAGES { stage.poll_reply(sex_pdx::pdx_reply); } }
         unsafe { BITMAP_STORES.poll_reply(sex_pdx::pdx_reply); }
