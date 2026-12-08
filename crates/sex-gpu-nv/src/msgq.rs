@@ -35,6 +35,8 @@ pub const ELEM_HDR: usize = 48;
 pub const RPC_HDR: usize = 32;
 /// GSP-RM accepts messages of up to 16 pages; bigger ones need continuation records.
 pub const MAX_MSG: usize = PAGE * 16;
+/// Maximum RPC payload bytes in a single queue element (`MAX_MSG - ELEM_HDR - RPC_HDR`).
+pub const MAX_RPC_PAYLOAD: usize = MAX_MSG - ELEM_HDR - RPC_HDR;
 pub const RPC_SIGNATURE: u32 = u32::from_le_bytes(*b"VRPC");
 pub const RPC_HEADER_VERSION: u32 = 0x0300_0000;
 
@@ -132,6 +134,19 @@ impl Queues {
     /// Queue an RPC. The caller rings the doorbell (`QUEUE_HEAD0` on the GSP
     /// falcon) afterwards. `scratch` holds the assembled element (>= 16 pages).
     pub fn push(&mut self, s: &mut [u8], scratch: &mut [u8], function: u32, payload: &[u8]) -> Result<(), Error> {
+        self.push_record(s, scratch, function, payload, 0)
+    }
+
+    /// Queue a single RPC record with an explicit RPC header `sequence` (`rpc_seq`).
+    /// Used for both single-element RPCs and multi-element continuation records.
+    pub fn push_record(
+        &mut self,
+        s: &mut [u8],
+        scratch: &mut [u8],
+        function: u32,
+        payload: &[u8],
+        rpc_seq: u32,
+    ) -> Result<(), Error> {
         let rpc_len = RPC_HDR + payload.len();
         let len = (ELEM_HDR + crate::align_up(rpc_len as u64, 8) as usize).div_ceil(PAGE) * PAGE;
         if len > MAX_MSG || scratch.len() < len { return Err(Error::QueueFull); }
@@ -148,6 +163,7 @@ impl Queues {
         wr32(e, r + 12, function);
         wr32(e, r + 16, 0xffff_ffff);
         wr32(e, r + 20, 0xffff_ffff);
+        wr32(e, r + 24, rpc_seq);
         e[r + RPC_HDR..r + rpc_len].copy_from_slice(payload);
         let c = checksum(e);
         wr32(e, 32, c);
@@ -164,12 +180,48 @@ impl Queues {
         Ok(())
     }
 
+    /// Split `payload` across 1..=[`crate::rpc::RPC_LARGE_MAX_RECORDS`] queue elements:
+    /// record 0 carries `function` with `first_seq`; records `1..N` carry
+    /// [`crate::rpc::FN_CONTINUATION_RECORD`] with sequential RPC sequence numbers.
+    /// Returns the number of records pushed.
+    pub fn push_large(
+        &mut self,
+        s: &mut [u8],
+        scratch: &mut [u8],
+        function: u32,
+        payload: &[u8],
+        first_seq: u32,
+    ) -> Result<usize, Error> {
+        let records = crate::rpc::rpc_records(payload.len());
+        if records > crate::rpc::RPC_LARGE_MAX_RECORDS {
+            return Err(Error::QueueFull);
+        }
+        for k in 0..records {
+            let f = crate::rpc::rpc_record_function(function, k);
+            let span = crate::rpc::rpc_record_span(payload.len(), k);
+            let seq = first_seq.wrapping_add(k as u32);
+            self.push_record(s, scratch, f, &payload[span], seq)?;
+        }
+        Ok(records)
+    }
+
     /// Whether GSP-RM has written a message we have not read.
     pub fn pending(&self, s: &[u8]) -> bool { self.msgq_wptr(s) % ENTRIES != self.msgq_rptr(s) % ENTRIES }
 
     /// Take the next message: copies its payload into `out` (truncated to
     /// `out.len()`) and advances our read pointer past all its pages.
     pub fn recv(&mut self, s: &mut [u8], out: &mut [u8]) -> Result<Option<Rpc>, Error> {
+        self.recv_inner(s, out, false)
+    }
+
+    /// Take the next message without silent truncation: if the message's payload
+    /// exceeds `out.len()`, advances the read pointer past the element (so the
+    /// queue does not wedge) and returns [`Error::BufferTooSmall`].
+    pub fn recv_checked(&mut self, s: &mut [u8], out: &mut [u8]) -> Result<Option<Rpc>, Error> {
+        self.recv_inner(s, out, true)
+    }
+
+    fn recv_inner(&mut self, s: &mut [u8], out: &mut [u8], fail_on_overflow: bool) -> Result<Option<Rpc>, Error> {
         if !self.pending(s) { return Ok(None); }
         let r = self.msgq_rptr(s) % ENTRIES;
         let entry = |i: u32| self.l.msgq_off + PAGE + (i % ENTRIES) as usize * PAGE;
@@ -181,7 +233,19 @@ impl Queues {
         let pages = (ELEM_HDR + length).div_ceil(PAGE) as u32;
         let avail = (self.msgq_wptr(s) % ENTRIES + ENTRIES - r) % ENTRIES;
         if avail < pages { return Ok(None); } // still being written
-        let msg = Rpc { function: rd32(s, rpc + 12).unwrap_or(0), result: rd32(s, rpc + 16).unwrap_or(0), sequence: rd32(s, rpc + 24).unwrap_or(0), len: (length - RPC_HDR).min(out.len()) };
+        let payload_len = length - RPC_HDR;
+        if fail_on_overflow && payload_len > out.len() {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            wr32v(s, self.l.cmdq_off + RX_READ_PTR, (r + pages) % ENTRIES);
+            return Err(Error::BufferTooSmall { need: payload_len, have: out.len() });
+        }
+        let copy_len = payload_len.min(out.len());
+        let msg = Rpc {
+            function: rd32(s, rpc + 12).unwrap_or(0),
+            result: rd32(s, rpc + 16).unwrap_or(0),
+            sequence: rd32(s, rpc + 24).unwrap_or(0),
+            len: copy_len,
+        };
         // Copy the payload byte-wise through the wrap (logical offset -> page).
         for (i, b) in out[..msg.len].iter_mut().enumerate() {
             let logical = ELEM_HDR + RPC_HDR + i;

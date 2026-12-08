@@ -53,6 +53,17 @@ pub const CTRL_GPFIFO_BIND: u32 = 0xa06f_0104;
 pub const CTRL_GPFIFO_SCHEDULE: u32 = 0xa06f_0103;
 const GR_SCHEDULE_ENABLE: [u8; 2] = [1, 0]; // bEnable, bSkipSubmit
 
+/// `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X` (8 B physical/GSP-RM control:
+/// `NvBool flags` + 3 pad bytes at offset 0, `NvU32 duration` in seconds at offset 4).
+pub const CMD_INTERNAL_PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
+pub const PERF_BOOST_SET_2X_SIZE: usize = 8;
+/// `NV2080_CTRL_PERF_BOOST_FLAGS_CMD_*`: clear or assert a P-state/clock boost.
+pub const PERF_BOOST_FLAG_CLEAR: u32 = 0;
+pub const PERF_BOOST_FLAG_BOOST: u32 = 1;
+/// `NV2080_CTRL_PERF_BOOST_DURATION_*` (seconds).
+pub const PERF_BOOST_DURATION_MAX: u32 = 3600;
+pub const PERF_BOOST_DURATION_INFINITE: u32 = 0xffff_ffff;
+
 const WORK_SUBMIT_TOKEN_BODY_BYTES: usize = CONTROL_HDR + 4;
 
 /// One bounded RM_CONTROL body exchange. The transport handles its outer
@@ -1047,6 +1058,23 @@ impl<'m, 'a> Session<'m, 'a> {
         })
     }
 
+    /// Boost or clear GA10x P-state / clocks via `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X`
+    /// on the opened subdevice (`CLIENT`, `SUBDEVICE`).
+    ///
+    /// `flags`: `PERF_BOOST_FLAG_BOOST` (`1`) to boost, `PERF_BOOST_FLAG_CLEAR` (`0`) to clear.
+    /// `duration_s`: bounded seconds (`<= 3600`) or `PERF_BOOST_DURATION_INFINITE` (`0xffff_ffff`).
+    pub fn set_perf_boost(
+        &mut self,
+        m: &mut impl Mmio,
+        c: &mut impl Clock,
+        flags: u32,
+        duration_s: u32,
+    ) -> Result<(), Error> {
+        let params = perf_boost_params(flags, duration_s)?;
+        self.control(m, c, CLIENT, SUBDEVICE, CMD_INTERNAL_PERF_BOOST_SET_2X, &params)?;
+        Ok(())
+    }
+
     pub fn fifo_devices(&mut self, m: &mut impl Mmio, c: &mut impl Clock,
                         s: &StaticInfo, base: u32) -> Result<crate::fifo::DevicePage<'_>, Error> {
         use crate::fifo::{DevicePage, DEVICE_TABLE_BYTES, DEVICE_TABLE_ENTRIES, DEVICE_TABLE_LIMIT};
@@ -1562,6 +1590,21 @@ impl GrPromotionReceipt {
     pub fn client(self) -> u32 { self.client }
     pub fn channel(self) -> u32 { self.channel }
     pub fn entries(self) -> u32 { self.entries }
+}
+
+/// Encode `NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X` (8 bytes:
+/// `flags & 0xff` (`NvBool` + 3 zero pad bytes) at offset 0, `duration_s` at offset 4).
+/// Rejects finite durations above [`PERF_BOOST_DURATION_MAX`] (`3600` s) unless
+/// [`PERF_BOOST_DURATION_INFINITE`] (`0xffff_ffff`) is passed.
+pub fn perf_boost_params(flags: u32, duration_s: u32) -> Result<[u8; PERF_BOOST_SET_2X_SIZE], Error> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    if duration_s != PERF_BOOST_DURATION_INFINITE && duration_s > PERF_BOOST_DURATION_MAX {
+        return Err(Error::Rm { what: CMD_INTERNAL_PERF_BOOST_SET_2X, status: NV_ERR_INVALID_ARGUMENT });
+    }
+    let mut out = [0u8; PERF_BOOST_SET_2X_SIZE];
+    wr32(&mut out, 0, flags & 0xff);
+    wr32(&mut out, 4, duration_s);
+    Ok(out)
 }
 
 /// `rpc_gsp_rm_alloc_v03_00` + params.

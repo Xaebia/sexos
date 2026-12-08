@@ -97,3 +97,209 @@ pub fn registry(out: &mut [u8], entries: &[(&str, u32)]) -> Result<usize, Error>
     let _ = wr16; // (kept for future payloads with u16 fields)
     Ok(total)
 }
+
+/// Maximum payload bytes carried in a single GSP message-queue element.
+pub const MAX_RPC_PAYLOAD: usize = crate::msgq::MAX_RPC_PAYLOAD;
+
+/// Maximum payload bytes carried in a single GSP message-queue element.
+pub const fn max_rpc_payload() -> usize { MAX_RPC_PAYLOAD }
+
+/// Most records a large RPC may use: a two-element scratch splits into at most
+/// 3 records of [`MAX_RPC_PAYLOAD`].
+pub const RPC_LARGE_MAX_RECORDS: usize = 3;
+
+/// Slots of a transport's stale-reply ring: `(function, sequence)` pairs whose
+/// late replies are dropped when they arrive.
+pub const RPC_STALE_SLOTS: usize = 8;
+
+/// Number of queue-element records needed for a `len`-byte RPC payload, matching
+/// NVIDIA OpenRM `rpc.c _issueRpcLarge` (at least 1; records after record 0 are
+/// `FN_CONTINUATION_RECORD`).
+pub const fn rpc_records(len: usize) -> usize {
+    if len == 0 {
+        1
+    } else {
+        len.div_ceil(MAX_RPC_PAYLOAD)
+    }
+}
+
+/// Payload byte range of record `k` within a `len`-byte large RPC.
+pub fn rpc_record_span(len: usize, k: usize) -> core::ops::Range<usize> {
+    let start = k.saturating_mul(MAX_RPC_PAYLOAD).min(len);
+    start..start.saturating_add(MAX_RPC_PAYLOAD).min(len)
+}
+
+/// Function id carried by record `k`: `function` for record 0,
+/// [`FN_CONTINUATION_RECORD`] (`71`) for records `1..N`.
+pub const fn rpc_record_function(function: u32, k: usize) -> u32 {
+    if k == 0 { function } else { FN_CONTINUATION_RECORD }
+}
+
+/// Remaining slice range in a `buf_len`-byte reply buffer after `got` bytes have
+/// already been joined.
+pub fn rpc_reply_slot(buf_len: usize, got: usize) -> core::ops::Range<usize> {
+    got.min(buf_len)..buf_len
+}
+
+/// Record indices already on the queue whose replies will not be awaited when
+/// sending or receiving stops at record `k`.
+pub fn rpc_large_dropped(records: usize, k: usize, pushed: bool) -> core::ops::Range<usize> {
+    if pushed {
+        k.saturating_add(1).min(records)..records
+    } else {
+        0..k.min(records)
+    }
+}
+
+/// Receive-loop decision after reply record `k` of `n` payload bytes arrives at
+/// offset `got` in a `buf_len`-byte buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LargeReply {
+    /// Wait for record `k + 1`; this many bytes are joined so far.
+    Next(usize),
+    /// The reply is complete with this many joined bytes.
+    Done(usize),
+    /// The record does not fit the buffer: total reply bytes needed (saturated).
+    Overflow(usize),
+}
+
+/// Why [`rpc_large`] failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LargeRpcErr {
+    /// Request requires more than [`RPC_LARGE_MAX_RECORDS`] records.
+    TooLarge,
+    /// Pushing a record failed: underlying error and whether an earlier record is
+    /// already queued on the GPU.
+    Push(Error, bool),
+    /// Waiting for a reply record failed.
+    Wait(Error),
+    /// A reply record did not fit the caller's buffer: total reply bytes needed.
+    Overflow(usize),
+}
+
+/// Transport backing [`rpc_large`], matching `nvdriver` commit `e496340f`.
+pub trait LargeRpcIo {
+    /// Allocate the next RPC sequence number.
+    fn take_seq(&mut self) -> u32;
+    /// Push one record (`function` for record 0, `FN_CONTINUATION_RECORD` after).
+    fn push_record(&mut self, function: u32, payload: &[u8], seq: u32) -> Result<(), Error>;
+    /// Wait for reply `(function, seq)` and copy up to `rx.len()` payload bytes
+    /// into `rx`. Returns `(rpc_result, wire_payload_len)` where `wire_payload_len`
+    /// is the full payload length carried by the record (may exceed `rx.len()`,
+    /// causing [`LargeRpcErr::Overflow`] instead of silent truncation).
+    fn wait_record(&mut self, function: u32, seq: u32, rx: &mut [u8]) -> Result<(u32, usize), Error>;
+    /// Mark `(function, seq)` stale so its late reply is dropped when it arrives.
+    fn mark_stale_record(&mut self, function: u32, seq: u32);
+    /// Note a reply that ended before `tx_len` bytes were joined.
+    fn note_early_end(&mut self, _function: u32, _joined: usize, _tx_len: usize) {}
+}
+
+/// Receive step of a large RPC, matching OpenRM `rpc.c _issueRpcLarge` and
+/// `nvdriver` `e496340f`. The reply ends when joined bytes reach `tx_len`, on a
+/// short record (`n < MAX_RPC_PAYLOAD`), or on the last record (`k + 1 >= records`).
+pub fn rpc_large_reply(
+    records: usize,
+    tx_len: usize,
+    buf_len: usize,
+    k: usize,
+    got: usize,
+    n: usize,
+) -> LargeReply {
+    let Some(joined) = got.checked_add(n).filter(|&j| j <= buf_len) else {
+        return LargeReply::Overflow(got.saturating_add(n));
+    };
+    if joined >= tx_len || n < MAX_RPC_PAYLOAD || k + 1 >= records {
+        LargeReply::Done(joined)
+    } else {
+        LargeReply::Next(joined)
+    }
+}
+
+/// Send `buf[..tx_len]` as 1..=[`RPC_LARGE_MAX_RECORDS`] records (record 0 with
+/// `function`, records `1..N` with [`FN_CONTINUATION_RECORD`], sequential
+/// sequence numbers) and join the reply records back into `buf`.
+///
+/// Returns `(rpc_result, joined_bytes)` from the final received record. Any
+/// unsent/unawaited in-flight records on early end, wait error, or overflow are
+/// marked stale via [`LargeRpcIo::mark_stale_record`].
+pub fn rpc_large<T: LargeRpcIo>(
+    io: &mut T,
+    function: u32,
+    buf: &mut [u8],
+    tx_len: usize,
+) -> Result<(u32, usize), LargeRpcErr> {
+    let tx_len = tx_len.min(buf.len());
+    let records = rpc_records(tx_len);
+    if records > RPC_LARGE_MAX_RECORDS {
+        return Err(LargeRpcErr::TooLarge);
+    }
+    let mut first = 0u32;
+    for k in 0..records {
+        let f = rpc_record_function(function, k);
+        let span = rpc_record_span(tx_len, k);
+        let seq = io.take_seq();
+        if k == 0 {
+            first = seq;
+        }
+        if let Err(e) = io.push_record(f, &buf[span], seq) {
+            for j in rpc_large_dropped(records, k, false) {
+                io.mark_stale_record(
+                    rpc_record_function(function, j),
+                    first.wrapping_add(j as u32),
+                );
+            }
+            return Err(LargeRpcErr::Push(e, k > 0));
+        }
+    }
+
+    let mut got = 0usize;
+    let mut result = 0u32;
+    let mut k = 0usize;
+    while k < records {
+        let f = rpc_record_function(function, k);
+        let seq = first.wrapping_add(k as u32);
+        let slot = rpc_reply_slot(buf.len(), got);
+        match io.wait_record(f, seq, &mut buf[slot]) {
+            Ok((res, n)) => {
+                result = res;
+                match rpc_large_reply(records, tx_len, buf.len(), k, got, n) {
+                    LargeReply::Next(joined) => {
+                        got = joined;
+                        k += 1;
+                    }
+                    LargeReply::Done(joined) => {
+                        if joined < tx_len {
+                            io.note_early_end(function, joined, tx_len);
+                        }
+                        for j in rpc_large_dropped(records, k, true) {
+                            io.mark_stale_record(
+                                rpc_record_function(function, j),
+                                first.wrapping_add(j as u32),
+                            );
+                        }
+                        return Ok((result, joined));
+                    }
+                    LargeReply::Overflow(len) => {
+                        for j in rpc_large_dropped(records, k, true) {
+                            io.mark_stale_record(
+                                rpc_record_function(function, j),
+                                first.wrapping_add(j as u32),
+                            );
+                        }
+                        return Err(LargeRpcErr::Overflow(len));
+                    }
+                }
+            }
+            Err(e) => {
+                for j in rpc_large_dropped(records, k, true) {
+                    io.mark_stale_record(
+                        rpc_record_function(function, j),
+                        first.wrapping_add(j as u32),
+                    );
+                }
+                return Err(LargeRpcErr::Wait(e));
+            }
+        }
+    }
+    Ok((result, got))
+}
