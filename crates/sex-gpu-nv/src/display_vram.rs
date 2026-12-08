@@ -841,8 +841,16 @@ impl DisplayVram {
         let back = self.second_scanout.as_mut().ok_or(Error::Gsp("missing retired desktop"))?;
         let (start, _, _, _) = Self::desktop_row_range(back, generation, first_row, rows, pixels)?;
         back.content = ScanoutContent::Incomplete;
-        if !retained || verify.is_some() {
+        let next_row = first_row + rows;
+        if verify.is_some() {
             unsafe { uploader.write(io, clock, back.extent.addr, start, pixels) }?;
+        } else {
+            if !retained {
+                unsafe { uploader.enqueue(io, clock, back.extent.addr, start, pixels) }?;
+            }
+            if next_row == 1080 {
+                unsafe { uploader.flush(io, clock) }?;
+            }
         }
         if let Some(page) = verify {
             for (index, chunk) in pixels.chunks_exact(1024).enumerate() {
@@ -854,7 +862,6 @@ impl DisplayVram {
                 }
             }
         }
-        let next_row = first_row + rows;
         back.content = if next_row == 1080 { ScanoutContent::DesktopComplete { generation } }
             else { ScanoutContent::DesktopRows { generation, next_row } };
         Ok(next_row == 1080)

@@ -146,8 +146,16 @@ impl<'a> SmokeDma<'a> {
     /// The terminal fence was zero at launch and only this copy's terminal packet
     /// can write it.
     pub(crate) unsafe fn terminal_fence_reached(&self, token: u32) -> bool {
-        let offset = Page::Fence.offset() + TERMINAL_FENCE_OFFSET;
-        // reserve checked alignment and this is the second word of the fence page.
+        unsafe { self.terminal_fence_reached_at(0, token) }
+    }
+
+    /// # Safety
+    /// `byte_offset` must be 4-byte aligned with 8 bytes inside `Page::Fence`.
+    /// Only the matching submission's terminal packet writes this slot.
+    pub(crate) unsafe fn terminal_fence_reached_at(&self, byte_offset: usize, token: u32) -> bool {
+        assert!(byte_offset % 4 == 0 && byte_offset + 2 * size_of::<u32>() <= PAGE);
+        let offset = Page::Fence.offset() + byte_offset + TERMINAL_FENCE_OFFSET;
+        // reserve checked alignment and byte_offset is 4-byte aligned inside Page::Fence.
         let ptr = unsafe { self.data.cpu.as_ptr().add(offset).cast::<u32>() };
         if token == 0 || u32::from_le(unsafe { ptr.read_volatile() }) != token {
             return false;
@@ -157,7 +165,14 @@ impl<'a> SmokeDma<'a> {
     }
 
     pub(crate) fn fence_words(&self) -> (u32, u32) {
-        let ptr = unsafe { self.data.cpu.as_ptr().add(Page::Fence.offset()).cast::<u32>() };
+        self.fence_words_at(0)
+    }
+
+    pub(crate) fn fence_words_at(&self, byte_offset: usize) -> (u32, u32) {
+        assert!(byte_offset % 4 == 0 && byte_offset + 2 * size_of::<u32>() <= PAGE);
+        let ptr = unsafe {
+            self.data.cpu.as_ptr().add(Page::Fence.offset() + byte_offset).cast::<u32>()
+        };
         let first = u32::from_le(unsafe { ptr.read_volatile() });
         let terminal = u32::from_le(unsafe { ptr.add(1).read_volatile() });
         (first, terminal)

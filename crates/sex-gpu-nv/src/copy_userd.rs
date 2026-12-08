@@ -143,10 +143,19 @@ impl<'a> CopyUserd<'a> {
         Ok(get == put)
     }
 
+    /// Up to `max_in_flight` outstanding entries in a ring, returning the
+    /// number still pending (`0` means drained: `GP_GET == GP_PUT`).
+    pub(crate) fn upload_in_flight(
+        &self, mmio: &mut impl Mmio, expected: u32, max_in_flight: u32,
+    ) -> Result<u32, Error> {
+        upload_indices_in_flight(self.indices(mmio)?, expected, max_in_flight)
+    }
+
     /// One outstanding entry in a previously drained ring. At the boundary,
     /// GET may still be 511 while PUT has wrapped to zero.
+    #[allow(dead_code)]
     pub(crate) fn upload_consumed(&self, mmio: &mut impl Mmio, expected: u32) -> Result<bool, Error> {
-        upload_indices(self.indices(mmio)?, expected)
+        Ok(self.upload_in_flight(mmio, expected, 1)? == 0)
     }
 
     pub(crate) fn indices_at(&self, mmio: &mut impl Mmio, expected_put: u32)
@@ -196,12 +205,24 @@ impl<'a> CopyUserd<'a> {
     }
 }
 
-fn upload_indices((get, put): (u32, u32), expected: u32) -> Result<bool, Error> {
-    if expected >= RING_ENTRIES || put != expected
-        || (get != expected && get != (expected + RING_ENTRIES - 1) % RING_ENTRIES) {
+pub(crate) fn upload_indices_in_flight(
+    (get, put): (u32, u32), expected: u32, max_in_flight: u32,
+) -> Result<u32, Error> {
+    if expected >= RING_ENTRIES || put != expected || get >= RING_ENTRIES
+        || max_in_flight >= RING_ENTRIES
+    {
         return Err(Error::Gsp("unexpected desktop CE2 FIFO indices"));
     }
-    Ok(get == expected)
+    let pending = (expected + RING_ENTRIES - get) % RING_ENTRIES;
+    if pending > max_in_flight {
+        return Err(Error::Gsp("unexpected desktop CE2 FIFO indices"));
+    }
+    Ok(pending)
+}
+
+#[cfg(test)]
+fn upload_indices((get, put): (u32, u32), expected: u32) -> Result<bool, Error> {
+    Ok(upload_indices_in_flight((get, put), expected, 1)? == 0)
 }
 
 fn require_ga104(mmio: &mut impl Mmio) -> Result<(), Error> {
@@ -224,6 +245,40 @@ mod tests {
         assert!(upload_indices((0, 511), 0).is_err());
         assert!(upload_indices((512, 0), 0).is_err());
         assert_eq!(upload_indices((2, 3), 3), Ok(false));
+    }
+
+    #[test]
+    fn upload_in_flight_tracks_up_to_max_entries_across_ring_wrap() {
+        // 3-slot window wrapping across RING_ENTRIES = 512.
+        assert_eq!(upload_indices_in_flight((509, 0), 0, 3), Ok(3));
+        assert_eq!(upload_indices_in_flight((510, 0), 0, 3), Ok(2));
+        assert_eq!(upload_indices_in_flight((511, 0), 0, 3), Ok(1));
+        assert_eq!(upload_indices_in_flight((0, 0), 0, 3), Ok(0));
+        assert!(upload_indices_in_flight((508, 0), 0, 3).is_err());
+
+        // Mid-wrap boundaries (PUT = 1 and PUT = 2).
+        assert_eq!(upload_indices_in_flight((510, 1), 1, 3), Ok(3));
+        assert_eq!(upload_indices_in_flight((511, 1), 1, 3), Ok(2));
+        assert_eq!(upload_indices_in_flight((0, 1), 1, 3), Ok(1));
+        assert_eq!(upload_indices_in_flight((1, 1), 1, 3), Ok(0));
+        assert!(upload_indices_in_flight((509, 1), 1, 3).is_err());
+
+        assert_eq!(upload_indices_in_flight((511, 2), 2, 3), Ok(3));
+        assert_eq!(upload_indices_in_flight((0, 2), 2, 3), Ok(2));
+        assert_eq!(upload_indices_in_flight((1, 2), 2, 3), Ok(1));
+        assert_eq!(upload_indices_in_flight((2, 2), 2, 3), Ok(0));
+        assert!(upload_indices_in_flight((510, 2), 2, 3).is_err());
+
+        // Zero max_in_flight requires a completely drained ring.
+        assert_eq!(upload_indices_in_flight((42, 42), 42, 0), Ok(0));
+        assert!(upload_indices_in_flight((41, 42), 42, 0).is_err());
+
+        // Rejects GET ahead of PUT, mismatched PUT, and out-of-range inputs.
+        assert!(upload_indices_in_flight((4, 3), 3, 3).is_err());
+        assert!(upload_indices_in_flight((2, 4), 3, 3).is_err());
+        assert!(upload_indices_in_flight((512, 0), 0, 3).is_err());
+        assert!(upload_indices_in_flight((0, 512), 512, 3).is_err());
+        assert!(upload_indices_in_flight((0, 0), 0, RING_ENTRIES).is_err());
     }
 
     #[test]
