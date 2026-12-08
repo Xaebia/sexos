@@ -5,6 +5,7 @@
 #[cfg(test)]
 extern crate alloc;
 
+use alloc::format;
 use alloc::string::String;
 use tether_proto::frame::DEFAULT_PORT;
 use tether_proto::rpc::CapabilityMode;
@@ -19,6 +20,8 @@ pub const RECONNECT_INTERVAL_TICKS: u64 = 3_000;
 pub const CONNECT_TIMEOUT_TICKS: u64 = 6_000;
 /// Tear down a stalled post-TCP handshake stage (`WaitingHello` / `WaitingChallenge` / `WaitingAuthOk`) after 6s.
 pub const HANDSHAKE_TIMEOUT_TICKS: u64 = 6_000;
+/// Check `/data/tether/instance.gen` every 500ms so a superseded Tether exits cleanly.
+pub const INSTANCE_CHECK_INTERVAL_TICKS: u64 = 500;
 
 /// The agents the host bridge can run behind ACP (`tether/agent`): its own names, and
 /// what the toolbar shows. Antigravity (Gemini), Claude and Codex all drive SexOS through
@@ -264,6 +267,111 @@ pub fn parse_config(text: &str) -> (String, u16, Option<String>, CapabilityMode,
     (host, port, pin, cap, agent)
 }
 
+/// Monotonic instance identity written to `/data/tether/instance.gen` on launch.
+/// Combining an incremented generation counter with `boot_tick` uniquely identifies
+/// each Tether launch even if two launches race on the same prior generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstanceToken {
+    pub gen: u64,
+    pub tick: u64,
+}
+
+impl InstanceToken {
+    pub fn next_after(existing: Option<InstanceToken>, boot_tick: u64) -> Self {
+        let prev_gen = existing.map(|t| t.gen).unwrap_or(0);
+        Self {
+            gen: prev_gen.saturating_add(1),
+            tick: boot_tick,
+        }
+    }
+
+    pub fn format(self) -> String {
+        format!("gen={}\ntick={}\n", self.gen, self.tick)
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut gen = None;
+        let mut tick = 0u64;
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("gen=") {
+                if let Ok(g) = v.trim().parse::<u64>() {
+                    if g > 0 {
+                        gen = Some(g);
+                    }
+                }
+            } else if let Some(v) = line.strip_prefix("tick=") {
+                if let Ok(t) = v.trim().parse::<u64>() {
+                    tick = t;
+                }
+            }
+        }
+        gen.map(|g| Self { gen: g, tick })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleInstanceAction {
+    None,
+    Claim,
+    Check,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstanceCheckResult {
+    Active,
+    Superseded { active: InstanceToken },
+}
+
+/// Pure single-instance replace state machine.
+/// Every new launch bumps `instance.gen`; any older instance polling `instance.gen`
+/// sees `active != self.token`, disconnects cleanly, and exits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SingleInstanceState {
+    pub token: InstanceToken,
+    pub claimed: bool,
+    pub last_check_tick: u64,
+}
+
+impl SingleInstanceState {
+    pub fn claim(existing: Option<InstanceToken>, boot_tick: u64, write_ok: bool) -> Self {
+        let token = InstanceToken::next_after(existing, boot_tick);
+        Self {
+            token,
+            claimed: write_ok,
+            last_check_tick: boot_tick,
+        }
+    }
+
+    pub fn on_claimed(&mut self, token: InstanceToken, now: u64) {
+        self.token = token;
+        self.claimed = true;
+        self.last_check_tick = now;
+    }
+
+    pub fn poll(&mut self, now: u64) -> SingleInstanceAction {
+        if now.saturating_sub(self.last_check_tick) < INSTANCE_CHECK_INTERVAL_TICKS {
+            return SingleInstanceAction::None;
+        }
+        self.last_check_tick = now;
+        if !self.claimed {
+            SingleInstanceAction::Claim
+        } else {
+            SingleInstanceAction::Check
+        }
+    }
+
+    pub fn evaluate(&self, active_on_disk: Option<InstanceToken>) -> InstanceCheckResult {
+        if !self.claimed {
+            return InstanceCheckResult::Active;
+        }
+        match active_on_disk {
+            Some(active) if active != self.token => InstanceCheckResult::Superseded { active },
+            _ => InstanceCheckResult::Active,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +561,64 @@ mod tests {
             ac.poll_disconnected(5_000, true, false),
             DisconnectedAction::Reconnect { elapsed_ms: 4_000 }
         );
+    }
+
+    #[test]
+    fn single_instance_first_launch_claims_gen1_and_second_supersedes_it() {
+        // First launch: no instance.gen exists yet -> claims gen=1.
+        let mut first = SingleInstanceState::claim(None, 1_000, true);
+        assert!(first.claimed);
+        assert_eq!(first.token, InstanceToken { gen: 1, tick: 1_000 });
+        let disk_v1 = first.token.format();
+        assert_eq!(InstanceToken::parse(&disk_v1), Some(first.token));
+
+        // Before 500ms, poll does nothing; at 500ms, first checks and stays active.
+        assert_eq!(first.poll(1_499), SingleInstanceAction::None);
+        assert_eq!(first.poll(1_500), SingleInstanceAction::Check);
+        assert_eq!(first.evaluate(InstanceToken::parse(&disk_v1)), InstanceCheckResult::Active);
+
+        // Second launch at t=2_200ms reads gen=1 and bumps to gen=2.
+        let mut second = SingleInstanceState::claim(InstanceToken::parse(&disk_v1), 2_200, true);
+        assert!(second.claimed);
+        assert_eq!(second.token, InstanceToken { gen: 2, tick: 2_200 });
+        let disk_v2 = second.token.format();
+        assert_eq!(InstanceToken::parse(&disk_v2), Some(second.token));
+
+        // First launch polls at t=2_500ms, reads gen=2 != gen=1 -> Superseded!
+        assert_eq!(first.poll(2_500), SingleInstanceAction::Check);
+        assert_eq!(
+            first.evaluate(InstanceToken::parse(&disk_v2)),
+            InstanceCheckResult::Superseded {
+                active: second.token,
+            }
+        );
+
+        // Second launch polls at t=2_700ms, reads gen=2 == gen=2 -> stays Active!
+        assert_eq!(second.poll(2_700), SingleInstanceAction::Check);
+        assert_eq!(
+            second.evaluate(InstanceToken::parse(&disk_v2)),
+            InstanceCheckResult::Active
+        );
+    }
+
+    #[test]
+    fn single_instance_deferred_claim_after_early_boot_fs_mount() {
+        // Early boot: sexfiles not mounted yet so initial write fails.
+        let mut inst = SingleInstanceState::claim(None, 10, false);
+        assert!(!inst.claimed);
+        // Must not spuriously exit before claiming.
+        assert_eq!(inst.evaluate(None), InstanceCheckResult::Active);
+        assert_eq!(inst.poll(509), SingleInstanceAction::None);
+        assert_eq!(inst.poll(510), SingleInstanceAction::Claim);
+
+        // FS mounts with stale gen=4 from a previous boot; claim bumps to gen=5.
+        let next = InstanceToken::next_after(InstanceToken::parse("gen=4\ntick=99999\n"), 510);
+        assert_eq!(next, InstanceToken { gen: 5, tick: 510 });
+        inst.on_claimed(next, 510);
+        assert!(inst.claimed);
+        assert_eq!(inst.poll(1_010), SingleInstanceAction::Check);
+        assert_eq!(inst.evaluate(Some(next)), InstanceCheckResult::Active);
+        // Transient unreadable file after claiming does not kill the active instance.
+        assert_eq!(inst.evaluate(None), InstanceCheckResult::Active);
     }
 }

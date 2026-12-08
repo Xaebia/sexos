@@ -22,7 +22,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use config::{
     parse_config, ActiveTimeoutAction, AutoConnectState, ConfigLoadErr, ConnPhase,
-    DisconnectedAction, AGENTS,
+    DisconnectedAction, InstanceCheckResult, InstanceToken, SingleInstanceAction,
+    SingleInstanceState, AGENTS,
 };
 use sex_app::{files, launch, net, tray, Event, Window};
 use shibari::{Keeper, Knot, Owner};
@@ -46,6 +47,9 @@ use ui::{
 const TRAY_ID: u8 = 0;
 const MAX_READ_BYTES: usize = 256 * 1024;
 const CONFIG_PATH: &[u8] = b"tether.cfg";
+const CONFIG_FALLBACK_PATH: &[u8] = b"@/data/tether/tether.cfg";
+const INSTANCE_PATH: &[u8] = b"instance.gen";
+const INSTANCE_FALLBACK_PATH: &[u8] = b"@/data/tether/instance.gen";
 /// Send a Ping every 10s so `sexnet`'s 30s smoltcp inactivity timeout never drops an idle link.
 const HEARTBEAT_INTERVAL_TICKS: u64 = 10_000;
 /// Tear down and reconnect if no frames arrive for 45s despite 10s pings.
@@ -87,6 +91,8 @@ struct TetherApp {
     port: u16,
     use_tls: bool,
     ac: AutoConnectState,
+    instance: SingleInstanceState,
+    superseded: bool,
     vault: Keeper,
     pin_knot: Option<Knot>,
     duplex: Option<net::Duplex>,
@@ -123,6 +129,7 @@ impl TetherApp {
         port: u16,
         initial_pin: Option<String>,
         ac: AutoConnectState,
+        instance: SingleInstanceState,
     ) -> Self {
         let mut vault = Keeper::new(sex_pdx::get_ticks() ^ 0x7E74_E202_0001, 8);
         let pin_knot = initial_pin.and_then(|p| vault.tie(owner, "tether.pin", p.as_bytes()).ok());
@@ -132,6 +139,8 @@ impl TetherApp {
             port,
             use_tls: false,
             ac,
+            instance,
+            superseded: false,
             vault,
             pin_knot,
             duplex: None,
@@ -236,9 +245,10 @@ impl TetherApp {
         let mut first = Vec::new();
         first.extend_from_slice(&MAGIC);
         let hello = format!(
-            "{{\"role\":\"sexos-tether\",\"version\":{},\"capability\":{}}}",
+            "{{\"role\":\"sexos-tether\",\"version\":{},\"capability\":{},\"instance_gen\":{}}}",
             tether_proto::frame::PROTOCOL_VERSION,
-            self.capability as u8
+            self.capability as u8,
+            self.instance.token.gen
         );
         Frame::control(FrameKind::Hello, hello.into_bytes()).encode(&mut first);
 
@@ -426,7 +436,56 @@ impl TetherApp {
         id
     }
 
+    fn check_instance_now(&mut self, window: &mut Window, now: u64) -> bool {
+        if self.superseded || !self.instance.claimed {
+            return self.superseded;
+        }
+        let active = read_instance_token(window);
+        if let InstanceCheckResult::Superseded { active } = self.instance.evaluate(active) {
+            sex_pdx::serial_record!(
+                "[tether.instance] event=superseded mine={}:{} active={}:{} tick={}",
+                self.instance.token.gen,
+                self.instance.token.tick,
+                active.gen,
+                active.tick,
+                now
+            );
+            self.superseded = true;
+            self.disconnect(window);
+            let _ = tray::remove(TRAY_ID);
+            return true;
+        }
+        false
+    }
+
+    fn poll_instance(&mut self, window: &mut Window) -> bool {
+        if self.superseded {
+            return true;
+        }
+        let now = sex_pdx::get_ticks();
+        match self.instance.poll(now) {
+            SingleInstanceAction::None => false,
+            SingleInstanceAction::Claim => {
+                let existing = read_instance_token(window);
+                let token = InstanceToken::next_after(existing, now);
+                if write_instance_token(window, token) {
+                    self.instance.on_claimed(token, now);
+                    sex_pdx::serial_record!(
+                        "[tether.instance] event=claimed gen={} tick={} deferred=1",
+                        token.gen,
+                        token.tick
+                    );
+                }
+                false
+            }
+            SingleInstanceAction::Check => self.check_instance_now(window, now),
+        }
+    }
+
     fn poll_network(&mut self, window: &mut Window) -> bool {
+        if self.poll_instance(window) {
+            return false;
+        }
         let Some(d) = self.duplex.as_mut() else {
             let now = sex_pdx::get_ticks();
             match self.ac.poll_disconnected(now, !self.host.is_empty(), self.kill_switch) {
@@ -605,6 +664,9 @@ impl TetherApp {
                     stage_before,
                     now
                 );
+                if self.check_instance_now(window, now) {
+                    return false;
+                }
                 self.push_console(format!("Connection closed by host ({:?}).", e));
                 self.disconnect(window);
                 true
@@ -1580,11 +1642,45 @@ fn execute_hotswap(id: u64, server: &str, pd: u32, elf: &[u8]) -> String {
     }
 }
 
+fn read_instance_token(window: &mut Window) -> Option<InstanceToken> {
+    let mut buf = [0u8; 128];
+    let n = match files::read(window, INSTANCE_PATH, &mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => match files::read(window, INSTANCE_FALLBACK_PATH, &mut buf) {
+            Ok(n) if n > 0 => n,
+            _ => return None,
+        },
+    };
+    let text = core::str::from_utf8(&buf[..n]).ok()?;
+    InstanceToken::parse(text)
+}
+
+fn write_instance_token(window: &mut Window, token: InstanceToken) -> bool {
+    let data = token.format();
+    let wrote = files::write(window, INSTANCE_PATH, data.as_bytes()).is_ok()
+        || files::write(window, INSTANCE_FALLBACK_PATH, data.as_bytes()).is_ok();
+    if wrote {
+        let _ = files::sync(window);
+    }
+    wrote
+}
+
 fn load_config(
     window: &mut Window,
 ) -> Result<(String, u16, Option<String>, CapabilityMode, usize), ConfigLoadErr> {
     let mut buf = [0u8; 1024];
-    let n = files::read(window, CONFIG_PATH, &mut buf).map_err(ConfigLoadErr::Fs)?;
+    let n = match files::read(window, CONFIG_PATH, &mut buf) {
+        Ok(n) if n > 0 => n,
+        primary => match files::read(window, CONFIG_FALLBACK_PATH, &mut buf) {
+            Ok(n) if n > 0 => n,
+            _ => {
+                return match primary {
+                    Ok(_) => Err(ConfigLoadErr::EmptyHost),
+                    Err(e) => Err(ConfigLoadErr::Fs(e)),
+                };
+            }
+        },
+    };
     let text = core::str::from_utf8(&buf[..n]).map_err(|_| ConfigLoadErr::InvalidUtf8)?;
     let parsed = parse_config(text);
     if parsed.0.is_empty() {
@@ -1636,6 +1732,17 @@ pub extern "C" fn _start() -> ! {
     window.title(b"Tether");
 
     let boot_tick = sex_pdx::get_ticks();
+    let existing_instance = read_instance_token(&mut window);
+    let my_token = InstanceToken::next_after(existing_instance, boot_tick);
+    let instance_wrote = write_instance_token(&mut window, my_token);
+    let instance = SingleInstanceState::claim(existing_instance, boot_tick, instance_wrote);
+    sex_pdx::serial_record!(
+        "[tether.instance] event=claimed gen={} tick={} ok={}",
+        instance.token.gen,
+        instance.token.tick,
+        instance.claimed as u8
+    );
+
     let cfg_res = load_config(&mut window);
     let cfg_status = match &cfg_res {
         Ok(_) => String::from("ok"),
@@ -1672,7 +1779,7 @@ pub extern "C" fn _start() -> ! {
         deferred_cli_pin,
     );
     let owner = Owner(window.target);
-    let mut app = TetherApp::new(owner, host, port, pin, ac);
+    let mut app = TetherApp::new(owner, host, port, pin, ac, instance);
     app.capability = initial_cap;
     app.agent = saved_agent;
     app.agent_name = String::from(AGENTS[app.agent].1);
@@ -1705,6 +1812,9 @@ pub extern "C" fn _start() -> ! {
 
     loop {
         let mut dirty = app.poll_network(&mut window);
+        if app.superseded {
+            window.close();
+        }
 
         if let Some(tray_ev) = tray::take() {
             match tray_ev {
@@ -1729,8 +1839,8 @@ pub extern "C" fn _start() -> ! {
             app.input.observe_event(&ev);
             match ev {
                 Event::Close => {
-                    let _ = tray::remove(TRAY_ID);
                     app.disconnect(&mut window);
+                    let _ = tray::remove(TRAY_ID);
                     window.close();
                 }
                 Event::Resize { .. } => {}
