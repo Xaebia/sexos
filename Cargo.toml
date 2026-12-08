@@ -175,6 +175,7 @@ members = [
     "crates/sex-object-model",
     "crates/sex-time",
     "crates/sex-config",
+    "crates/sex-init",
     "crates/sex-disk",
     "crates/sex-pkg",
     "crates/sex-wasm",
