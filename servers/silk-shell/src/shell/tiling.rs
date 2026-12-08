@@ -33,7 +33,7 @@ pub(crate) unsafe fn silkbar_is_visible() -> bool {
     let bar_h = desktop_bar_height();
     let trigger_h = (4 * chrome_metrics().scale() as i32).max(4);
     let keep_open = TRAY_VIEW.menu != sex_pdx::tray::Menu::None
-        || meta_hub_glue::is_visible()
+        || meta_hub_glue::is_open()
         || (*core::ptr::addr_of!(OVERVIEW)).is_open()
         || DESKTOP_RECORDING.stop_target();
     let _ = st.step(sex_pdx::get_ticks(), POINTER_Y, bar_h, trigger_h, keep_open);
@@ -45,7 +45,7 @@ pub(crate) unsafe fn set_silkbar_autohide(enabled: bool) {
     let st = &mut *core::ptr::addr_of_mut!(SILKBAR_AUTOHIDE);
     st.set_enabled(enabled, sex_pdx::get_ticks());
     let _ = pdx_call(SLOT_DISPLAY, silkbar_model::OP_SILKBAR_AUTOHIDE, enabled as u64, 0, 0);
-    tile_active_scene();
+    tile_active_scene_frames();
     sex_pdx::serial_record!("[shell.silkbar.autohide] enabled={}", enabled as u8);
 }
 

@@ -741,7 +741,7 @@ pub(crate) unsafe fn restore_minimized_frame_inner(frame_id: u32, focus:bool) ->
         if surface_id==frame {SPINDLE_VIEWS[index].refresh();}
     }
     if surface_id == SURFACE_ID_QUIL && sex_pdx::display_boot::quiet_desktop() {
-        if pdx_call_checked(SLOT_DISPLAY, sex_pdx::display_boot::OP_REVEAL_BOOT_FRAME, surface_id, 0, 0).is_err() { return false; }
+        return focus && open_quil_in_active_scene();
     }
     // Clear minimized flag.
     set_frame_minimized(frame_id, false);

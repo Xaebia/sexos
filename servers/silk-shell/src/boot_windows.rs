@@ -23,8 +23,8 @@ pub(super) unsafe fn initialize() {
         for sid in [SURFACE_ID_LINEN, SURFACE_ID_QUIL] {
             if let Some(frame) = frame_for_surface(sid) {
                 set_frame_minimized(frame, true);
-                set_lifecycle_state(sid, LifecycleState::Minimized);
             }
+            set_lifecycle_state(sid, LifecycleState::Minimized);
         }
         FOCUSED_SURFACE_ID = 0;
     }
