@@ -356,7 +356,8 @@ int main(int argc, char **argv)
 
     /* Step 6: vkCreateCommandPool -> vkAllocateCommandBuffers -> vkBeginCommandBuffer ->
      * vkCmdBindPipeline -> vkCmdDispatch(1, 1, 1) -> vkEndCommandBuffer ->
-     * vkQueueSubmit -> vkQueueWaitIdle -> readback 0x5ec00001. */
+     * vkQueueSubmit -> vkQueueWaitIdle -> readback SSBO output_value (0xa5a55a5a)
+     * and C7C0 semaphore release (0x5ec00001). */
     VkCommandPoolCreateInfo pool_ci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .queueFamilyIndex = 0,
@@ -398,6 +399,15 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
+    volatile uint32_t *ssbo =
+        (volatile uint32_t *)((uint8_t *)mapped + NVK_SEXOS_FIXTURE_SSBO_OFF);
+    volatile uint32_t *sem_ptr =
+        (volatile uint32_t *)((uint8_t *)mapped + NVK_SEXOS_FIXTURE_SEM_OFF);
+    ssbo[0] = NVK_SEXOS_FIXTURE_INPUT_WORD;
+    ssbo[1] = UINT32_C(0xdecafbad);
+    *sem_ptr = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
     uint64_t t_submit = sexos_nvk_probe_ticks_ms();
     VkSubmitInfo submit_info = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -409,12 +419,18 @@ int main(int argc, char **argv)
         res = pfn_QueueWaitIdle(queue);
     uint64_t submit_ms = sexos_nvk_probe_ticks_ms() - t_submit;
 
-    uint32_t word = *(volatile uint32_t *)((uint8_t *)mapped + NVK_SEXOS_FIXTURE_TARGET_OFF);
-    probe_logf("step=vkQueueSubmit res=%d word=0x%08" PRIx32 " expected=0x%08" PRIx32 " ms=%" PRIu64,
-               (int)res, word, NVK_SEXOS_FIXTURE_EXPECTED_WORD, submit_ms);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t out = ssbo[1];
+    uint32_t sem = *sem_ptr;
+    probe_logf("step=vkCmdDispatch res=%d input=0x%08" PRIx32 " output=0x%08" PRIx32
+               " expected=0x%08" PRIx32 " sem=0x%08" PRIx32 " ms=%" PRIu64,
+               (int)res, NVK_SEXOS_FIXTURE_INPUT_WORD, out,
+               NVK_SEXOS_FIXTURE_OUTPUT_WORD, sem, submit_ms);
 
-    if (res == VK_SUCCESS && word == NVK_SEXOS_FIXTURE_EXPECTED_WORD)
+    if (res == VK_SUCCESS && out == NVK_SEXOS_FIXTURE_OUTPUT_WORD &&
+        sem == NVK_SEXOS_FIXTURE_EXPECTED_WORD) {
         ok = 1;
+    }
 
 cleanup:
     if (device != VK_NULL_HANDLE) {

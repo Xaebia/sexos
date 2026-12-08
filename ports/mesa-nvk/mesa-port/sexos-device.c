@@ -83,6 +83,19 @@ static const struct vk_command_buffer_ops nvk_sexos_cmd_buffer_ops = {
 };
 
 /* -------------------------------------------------------------------------
+ * Ampere 0xC7C0 compute pushbuffer helpers (clc56f.h / clc7c0.h)
+ * ------------------------------------------------------------------------- */
+
+#define NVK_PUSH_HDR(sec_op, subc, method, count) \
+   (((uint32_t)(sec_op) << 29) | ((uint32_t)(count) << 16) | \
+    ((uint32_t)(subc) << 13) | ((uint32_t)(method) >> 2))
+
+#define NVK_SEC_OP_INC       UINT32_C(1)
+#define NVK_SEC_OP_IMMD      UINT32_C(4)
+#define NVK_SUBC_COMPUTE     UINT32_C(1)
+#define NVK_AMPERE_COMPUTE_B UINT32_C(0xc7c0)
+
+/* -------------------------------------------------------------------------
  * Queue submission hook (called by Mesa vk_common_QueueSubmit2 / WaitIdle)
  * ------------------------------------------------------------------------- */
 
@@ -92,6 +105,7 @@ nvk_sexos_queue_submit(struct vk_queue *vk_queue,
 {
    struct nvk_sexos_device *dev =
       container_of(vk_queue->base.device, struct nvk_sexos_device, vk);
+   struct nvk_sexos_physical_device *pdev = nvk_sexos_device_physical(dev);
    struct nvkmd_ctx *ctx = dev->compute_ctx;
    VkResult res = VK_SUCCESS;
 
@@ -110,6 +124,17 @@ nvk_sexos_queue_submit(struct vk_queue *vk_queue,
       if (!cmd->has_dispatch)
          continue;
 
+      struct nvk_sexos_pipeline *pipe = cmd->bound_compute;
+      if (!pipe || !pipe->bin || !pipe->bin->code || pipe->bin->code_size == 0) {
+         return vk_queue_set_lost(vk_queue,
+                                  "no compute pipeline bound for dispatch");
+      }
+      if (pipe->bin->code_size >
+          (NVK_SEXOS_FIXTURE_QMD_OFF - NVK_SEXOS_FIXTURE_SHADER_OFF)) {
+         return vk_queue_set_lost(vk_queue,
+                                  "compute shader exceeds fixture page slot");
+      }
+
       struct nvk_sexos_device_memory *fmem = dev->fixture_mem;
       if (!fmem || !fmem->va || !fmem->mem) {
          return vk_queue_set_lost(vk_queue,
@@ -126,30 +151,82 @@ nvk_sexos_queue_submit(struct vk_queue *vk_queue,
          temp_map = true;
       }
 
-      /* 6-word Ampere GPFIFO semaphore-release pushbuffer (clc56f.h):
-       * SEM_ADDR_LO/HI = va + 0x800, PAYLOAD_LO = 0x5ec00001,
-       * SEM_EXECUTE = RELEASE (1) | RELEASE_WFI (1 << 20). */
-      const uint64_t target = fmem->va->addr + NVK_SEXOS_FIXTURE_TARGET_OFF;
-      const uint32_t push[6] = {
-         (UINT32_C(1) << 29) | (UINT32_C(3) << 16) | (UINT32_C(0x5c) >> 2),
-         (uint32_t)(target & UINT32_MAX),
-         (uint32_t)(target >> 32),
+      /* Single 4 KiB page layout at NVK_SEXOS_FIXTURE_VA (0x00700000):
+       *   0x000: NAK-compiled GA104 SM 86 SASS binary (256-byte aligned)
+       *   0x400: 256-byte Ampere Qmd3_0 (256-byte aligned)
+       *   0x800: 256-byte cbuf[1] holding 64-bit ssbo_va at offset 0
+       *   0xc00: SSBO (u32 input_value at +0, u32 output_value at +4)
+       *   0xd00: C7C0 completion semaphore release word (0x5ec00001)
+       *   0xe00: Ampere 0xC7C0 compute dispatch pushbuffer */
+      const uint64_t shader_va = fmem->va->addr + NVK_SEXOS_FIXTURE_SHADER_OFF;
+      const uint64_t qmd_va    = fmem->va->addr + NVK_SEXOS_FIXTURE_QMD_OFF;
+      const uint64_t cbuf1_va  = fmem->va->addr + NVK_SEXOS_FIXTURE_CBUF1_OFF;
+      const uint64_t ssbo_va   = fmem->va->addr + NVK_SEXOS_FIXTURE_SSBO_OFF;
+      const uint64_t sem_va    = fmem->va->addr + NVK_SEXOS_FIXTURE_SEM_OFF;
+      const uint64_t push_va   = fmem->va->addr + NVK_SEXOS_FIXTURE_PUSH_OFF;
+
+      uint8_t *base = (uint8_t *)cpu;
+      memcpy(base + NVK_SEXOS_FIXTURE_SHADER_OFF, pipe->bin->code,
+             pipe->bin->code_size);
+
+      memset(base + NVK_SEXOS_FIXTURE_CBUF1_OFF, 0, 256);
+      memcpy(base + NVK_SEXOS_FIXTURE_CBUF1_OFF, &ssbo_va, sizeof(ssbo_va));
+
+      struct nak_qmd_info qmd_info = {
+         .addr = shader_va,
+         .smem_size = pipe->bin->info.cs.smem_size,
+         .smem_max = 48 * 1024,
+         .global_size = {
+            cmd->dispatch_groups[0] ? cmd->dispatch_groups[0] : 1,
+            cmd->dispatch_groups[1] ? cmd->dispatch_groups[1] : 1,
+            cmd->dispatch_groups[2] ? cmd->dispatch_groups[2] : 1,
+         },
+         .num_cbufs = 2,
+         .cbufs = {
+            [0] = { .index = 0, .size = 256, .addr = cbuf1_va },
+            [1] = { .index = 1, .size = 256, .addr = cbuf1_va },
+         },
+      };
+      uint32_t qmd[64];
+      memset(qmd, 0, sizeof(qmd));
+      nak_fill_qmd(&pdev->info, &pipe->bin->info, &qmd_info, qmd, sizeof(qmd));
+      memcpy(base + NVK_SEXOS_FIXTURE_QMD_OFF, qmd, sizeof(qmd));
+
+      /* Ampere 0xC7C0 compute dispatch pushbuffer (matching sex-satin/push.rs
+       * and Mesa 25.0.3 nvk_cmd_dispatch.c): bind C7C0 on subchannel 1,
+       * invalidate SKED + shader caches, launch QMD via SEND_PCAS_A +
+       * SEND_SIGNALING_PCAS2_B(INVALIDATE_COPY_SCHEDULE=3), WAIT_FOR_IDLE,
+       * and flush-release the C7C0 one-word semaphore to sem_va. */
+      const uint32_t push[15] = {
+         NVK_PUSH_HDR(NVK_SEC_OP_INC, NVK_SUBC_COMPUTE, 0x0000u, 1u),
+         NVK_AMPERE_COMPUTE_B,
+         NVK_PUSH_HDR(NVK_SEC_OP_IMMD, NVK_SUBC_COMPUTE, 0x0298u, 0u),
+         NVK_PUSH_HDR(NVK_SEC_OP_INC, NVK_SUBC_COMPUTE, 0x1698u, 1u),
+         UINT32_C(0x1011),
+         NVK_PUSH_HDR(NVK_SEC_OP_INC, NVK_SUBC_COMPUTE, 0x02b4u, 1u),
+         (uint32_t)(qmd_va >> 8),
+         NVK_PUSH_HDR(NVK_SEC_OP_INC, NVK_SUBC_COMPUTE, 0x02c0u, 1u),
+         UINT32_C(3),
+         NVK_PUSH_HDR(NVK_SEC_OP_IMMD, NVK_SUBC_COMPUTE, 0x0110u, 0u),
+         NVK_PUSH_HDR(NVK_SEC_OP_INC, NVK_SUBC_COMPUTE, 0x1b00u, 4u),
+         (uint32_t)(sem_va >> 32),
+         (uint32_t)(sem_va & UINT32_MAX),
          NVK_SEXOS_FIXTURE_EXPECTED_WORD,
-         (UINT32_C(1) << 29) | (UINT32_C(1) << 16) | (UINT32_C(0x6c) >> 2),
-         UINT32_C(1) | (UINT32_C(1) << 20),
+         UINT32_C(1) << 28,
       };
 
-      volatile uint32_t *words = (volatile uint32_t *)cpu;
-      for (unsigned w = 0; w < 6; w++)
-         words[w] = push[w];
-      words[NVK_SEXOS_FIXTURE_TARGET_OFF / 4] = 0;
+      volatile uint32_t *push_dst =
+         (volatile uint32_t *)(base + NVK_SEXOS_FIXTURE_PUSH_OFF);
+      for (unsigned w = 0; w < ARRAY_SIZE(push); w++)
+         push_dst[w] = push[w];
+      *(volatile uint32_t *)(base + NVK_SEXOS_FIXTURE_SEM_OFF) = 0;
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
       if (temp_map)
          fmem->mem->ops->unmap(fmem->mem, NVKMD_MEM_MAP_RDWR, cpu);
 
       struct nvkmd_ctx_exec exec = {
-         .addr = fmem->va->addr,
+         .addr = push_va,
          .size_B = (uint32_t)sizeof(push),
          .no_prefetch = false,
       };
