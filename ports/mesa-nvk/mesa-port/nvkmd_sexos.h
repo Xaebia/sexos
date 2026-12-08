@@ -3,6 +3,7 @@
 #define NVKMD_SEXOS_H
 
 #include "nvkmd/nvkmd.h"
+#include "vk_sync.h"
 #include "sexos-enumerate.h"
 
 enum nvk_sexos_missing {
@@ -20,12 +21,26 @@ enum nvk_sexos_missing {
 struct nvkmd_sexos_candidate {
    struct nv_device_info info;
    uint64_t epoch, engines, gart_bytes, va_bytes, sync;
+   uint64_t va_usable_start, va_usable_end;
+   uint64_t va_replay_start, va_replay_end;
+   uint32_t bind_align_B;
    unsigned missing;
 };
 
-/* Internal, unpublishable staging data. Only fields supplied by PD53 v1
- * are populated. A zero in an absent field is not a hardware value. */
+extern const struct nvkmd_pdev_ops nvkmd_sexos_pdev_ops;
+extern const struct nvkmd_dev_ops nvkmd_sexos_dev_ops;
+extern const struct nvkmd_mem_ops nvkmd_sexos_mem_ops;
+extern const struct nvkmd_va_ops nvkmd_sexos_va_ops;
+extern const struct nvkmd_ctx_ops nvkmd_sexos_ctx_ops;
+extern const struct vk_sync_type vk_sync_sexos_type;
+
+/* Query an authenticated device_info_v2 snapshot (selectors 0..=16) and
+ * populate candidate hardware info and missing-capability bitmask. */
+VkResult nvkmd_sexos_query_candidate_v2(struct nvkmd_sexos_candidate *candidate);
+
+/* Compatibility alias for nvkmd_sexos_query_candidate_v2. */
 VkResult nvkmd_sexos_query_candidate(struct nvkmd_sexos_candidate *candidate);
+
 VkResult nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj,
                                      struct nvkmd_pdev **pdev_out);
 #endif
