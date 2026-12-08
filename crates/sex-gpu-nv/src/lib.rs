@@ -79,6 +79,7 @@ pub mod hdmi_diagnostic;
 pub mod interrupts;
 pub mod layout;
 pub mod libos;
+pub mod media_engines;
 pub mod msgq;
 pub mod nvk_queue;
 pub mod memory_list;
@@ -100,6 +101,7 @@ pub mod scdc;
 pub mod sor;
 pub mod sequencer;
 pub mod tlb;
+pub mod tsg_preempt;
 pub mod vbios;
 
 /// 32-bit register access to BAR0 (the 16 MiB register window).
