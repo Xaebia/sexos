@@ -8,6 +8,7 @@
 use sex_pdx::silkbar_menus::{
     Controller, MenuAction, MenuKind, MenuState, PressResult, TopBarTrigger,
     FLAG_CHARGING, FLAG_FLOATING, FLAG_GROUPED, FLAG_MAXIMIZED, FLAG_MUTED, FLAG_ON_AC,
+    FLAG_SILKBAR_AUTOHIDE, FLAG_TITLE_BARS,
     OP_SILKBAR_MENU, PROFILE_BALANCED, PROFILE_PERFORMANCE, PROFILE_QUIET,
     rect_contains, top_bar_menu_rects,
 };
@@ -54,25 +55,37 @@ unsafe fn build_state(kind: MenuKind, anchor_x: i32, anchor_y: i32) -> MenuState
     let mut st = MenuState::new(kind, anchor_x, anchor_y);
     let tray = *core::ptr::addr_of!(crate::TRAY);
     let mut flags = 0u8;
-    if let Some(fid) = crate::selected_frame_id() {
-        if crate::frame_is_zoomed(fid) {
-            flags |= FLAG_MAXIMIZED;
+    if kind == MenuKind::SilkBarContext {
+        if crate::silkbar_autohide_enabled() {
+            flags |= FLAG_SILKBAR_AUTOHIDE;
         }
-        if crate::wm_frame_flags(fid).map_or(false, |f| f & crate::FRAME_FLAG_FLOATING != 0) {
+        if crate::config_watch::value(sex_config::id::WINDOWS_FLOAT_FREELY) != 0 {
             flags |= FLAG_FLOATING;
         }
-        if crate::layouts_glue::tab_count(fid) > 1 {
-            flags |= FLAG_GROUPED;
+        if crate::config_watch::value(sex_config::id::WINDOW_TITLE_BARS) != 0 {
+            flags |= FLAG_TITLE_BARS;
         }
-    }
-    if tray.muted {
-        flags |= FLAG_MUTED;
-    }
-    if tray.on_ac == Some(true) {
-        flags |= FLAG_ON_AC;
-    }
-    if tray.charging {
-        flags |= FLAG_CHARGING;
+    } else {
+        if let Some(fid) = crate::selected_frame_id() {
+            if crate::frame_is_zoomed(fid) {
+                flags |= FLAG_MAXIMIZED;
+            }
+            if crate::wm_frame_flags(fid).map_or(false, |f| f & crate::FRAME_FLAG_FLOATING != 0) {
+                flags |= FLAG_FLOATING;
+            }
+            if crate::layouts_glue::tab_count(fid) > 1 {
+                flags |= FLAG_GROUPED;
+            }
+        }
+        if tray.muted {
+            flags |= FLAG_MUTED;
+        }
+        if tray.on_ac == Some(true) {
+            flags |= FLAG_ON_AC;
+        }
+        if tray.charging {
+            flags |= FLAG_CHARGING;
+        }
     }
     st.flags = flags;
     st = st.with_power_profile(*core::ptr::addr_of!(POWER_PROFILE));
@@ -304,6 +317,24 @@ unsafe fn dispatch_action(action: MenuAction) {
                 let _ = crate::bg_apps_glue::close_window(sid);
             }
         }
+        MenuAction::ToggleSilkbarAutohide => {
+            let next = !crate::silkbar_autohide_enabled();
+            crate::set_silkbar_autohide(next);
+            crate::config_watch::changed_here(sex_config::id::SILKBAR_AUTOHIDE, next as i32);
+            crate::meta_hub_glue::mark_dirty();
+        }
+        MenuAction::ToggleWindowTitleBars => {
+            let next = crate::config_watch::value(sex_config::id::WINDOW_TITLE_BARS) == 0;
+            crate::set_all_frames_top_bar(next);
+            crate::config_watch::changed_here(sex_config::id::WINDOW_TITLE_BARS, next as i32);
+            crate::meta_hub_glue::mark_dirty();
+        }
+        MenuAction::ToggleWindowsFloat => {
+            let next = crate::config_watch::value(sex_config::id::WINDOWS_FLOAT_FREELY) == 0;
+            crate::set_all_frames_floating(next);
+            crate::config_watch::changed_here(sex_config::id::WINDOWS_FLOAT_FREELY, next as i32);
+            crate::meta_hub_glue::mark_dirty();
+        }
         MenuAction::QuitApp => {
             let sid = crate::FOCUSED_SURFACE_ID;
             if sid != 0 {
@@ -489,8 +520,28 @@ pub unsafe fn button(button: u8, pressed: bool) -> bool {
         {
             return open;
         }
+        // Right-clicking the visible top SilkBar opens the SilkBar Context Menu.
+        if y >= 0 && y < crate::desktop_bar_height() && crate::silkbar_is_visible() {
+            crate::bg_apps_glue::close("silkbar_context");
+            if crate::TRAY_VIEW.menu != sex_pdx::tray::Menu::None {
+                crate::tray_close();
+            }
+            crate::wifi_popover_glue::close("right_click");
+            let anchor_y = crate::desktop_bar_height() + 4 * scale() as i32;
+            let st = build_state(MenuKind::SilkBarContext, x, anchor_y);
+            (*core::ptr::addr_of_mut!(CTRL)).open(st);
+            send_menu();
+            sex_pdx::serial_record!(
+                "[shell.silkbar_menu] open=1 kind=silkbar_context x={} y={}",
+                st.x,
+                st.y
+            );
+            return true;
+        }
         // Right-clicking the desktop background opens the frosted Noir Desktop Context Menu.
-        if y >= crate::desktop_bar_height() && matches!(crate::hit_test_at(x, y), crate::HitTarget::None) {
+        if (y >= crate::desktop_bar_height() || !crate::silkbar_is_visible())
+            && matches!(crate::hit_test_at(x, y), crate::HitTarget::None)
+        {
             crate::bg_apps_glue::close("desktop_context");
             if crate::TRAY_VIEW.menu != sex_pdx::tray::Menu::None {
                 crate::tray_close();
@@ -529,7 +580,7 @@ pub unsafe fn key(code: u8, value: u64) -> bool {
 
 /// Main loop poll: updates row hover highlight and performs macOS-style top-bar hover switching.
 pub unsafe fn poll() {
-    let _ = crate::silkbar_is_visible();
+    crate::tick_silkbar_autohide();
     crate::wifi_popover_glue::poll();
     let (px, py) = (crate::POINTER_X, crate::POINTER_Y);
     let bar_h = crate::desktop_bar_height();

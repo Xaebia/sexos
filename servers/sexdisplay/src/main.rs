@@ -2337,12 +2337,13 @@ fn program_pixel_at_for(x:usize,y:usize,surf:&Surface,metrics:sex_pdx::desktop_s
     if !app_catalog::by_surface(surf.owner_pd,surf.surface_id).is_some_and(|r|r.app==app_catalog::App::Program){return None;}
     let (w,h)=unsafe{PIXEL_SIZE[k]};let base=pixel_page_base(k);
     if w==0||h==0||base==0{return None;}
-    let bx=(surf.x.max(0) as usize).saturating_add(metrics.px(sex_pdx::desktop_style::INSET)as usize);
-    let top=if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(metrics.title()as usize)+(metrics.px(8)as usize)}else{metrics.px(sex_pdx::desktop_style::TEXT_TOP)as usize};
-    let by=(surf.y.max(0) as usize).saturating_add(top);
+    let top_bar_active = surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0;
+    let body = metrics.body_for_chrome(surf.w, surf.h, top_bar_active);
+    let bx = (surf.x.max(0) as usize).saturating_add(body.x as usize);
+    let by = (surf.y.max(0) as usize).saturating_add(body.y as usize);
     // Inside the frame's border, whatever size the program asked for.
-    let right=(surf.x.max(0) as usize+surf.w as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize);
-    let bottom=(surf.y.max(0) as usize+surf.h as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize);
+    let right = bx.saturating_add(body.w as usize);
+    let bottom = by.saturating_add(body.h as usize);
     if x<bx||y<by||x>=bx+w||y>=by+h||x>=right||y>=bottom{return Some(None);}
     Some(Some(unsafe{core::ptr::read_volatile((base as *const u32).add((y-by)*w+(x-bx)))}&0x00FF_FFFF))
 }
@@ -2357,11 +2358,12 @@ fn program_pixel_row_for(y:usize,x0:usize,x1:usize,surf:&Surface,metrics:sex_pdx
     if !app_catalog::by_surface(surf.owner_pd,surf.surface_id).is_some_and(|r|r.app==app_catalog::App::Program){return None;}
     let (w,h)=unsafe{PIXEL_SIZE[k]};let base=pixel_page_base(k);
     if w==0||h==0||base==0{return None;}
-    let bx=(surf.x.max(0) as usize).saturating_add(metrics.px(sex_pdx::desktop_style::INSET)as usize);
-    let top=if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(metrics.title()as usize)+(metrics.px(8)as usize)}else{metrics.px(sex_pdx::desktop_style::TEXT_TOP)as usize};
-    let by=(surf.y.max(0) as usize).saturating_add(top);
-    let right=(surf.x.max(0) as usize+surf.w as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize).min(bx+w).min(x1);
-    let bottom=(surf.y.max(0) as usize+surf.h as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize).min(by+h);
+    let top_bar_active = surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0;
+    let body = metrics.body_for_chrome(surf.w, surf.h, top_bar_active);
+    let bx = (surf.x.max(0) as usize).saturating_add(body.x as usize);
+    let by = (surf.y.max(0) as usize).saturating_add(body.y as usize);
+    let right = bx.saturating_add(body.w as usize).min(bx + w).min(x1);
+    let bottom = by.saturating_add(body.h as usize).min(by + h);
     let from=x0.max(bx);
     if y<by||y>=bottom||from>=right{return None;}
     Some((unsafe{(base as *const u32).add((y-by)*w+(from-bx))},from,right))
@@ -6902,8 +6904,10 @@ pub extern "C" fn _start() -> ! {
                 .map_or(i32::MAX, |c| c.y);
             let trigger_h = (4 * chrome_metrics().scale() as i32).max(4);
             let keep_open = open_menu_slot.is_some()
+                || silkbar_menus::active_kind().is_some()
                 || tray_menu != sex_pdx::tray::Menu::None
                 || wifi_popover::is_open()
+                || bg_apps::is_open()
                 || meta_hub::is_visible()
                 || launcher_open;
             let (slide_dirty, slide_anim) = (*core::ptr::addr_of_mut!(SILKBAR_ANIM)).step_autohide(
@@ -6936,7 +6940,11 @@ pub extern "C" fn _start() -> ! {
             let pad = 16;
             damage::Rect { x: (l - pad).max(0) as usize, y: (t - pad).max(0) as usize, right: (r + pad).max(0) as usize, bottom: (b + pad).max(0) as usize }
         });
-        if let Some(rect) = motion_damage { pending_paint.request_damage(decor::grow(rect, w, h, bar_height(), chrome_metrics().scale()), w, h, bar_height()); }
+        let cur_vis_bar_h = silkbar_anim::visible_bar_height(
+            bar_height(),
+            unsafe { (*core::ptr::addr_of!(SILKBAR_ANIM)).snapshot().bar_reveal },
+        );
+        if let Some(rect) = motion_damage { pending_paint.request_damage(decor::grow(rect, w, h, cur_vis_bar_h, chrome_metrics().scale()), w, h, cur_vis_bar_h); }
         if motion_active {
             if paced {
             static mut MOTION_FRAME_BUDGET: u32 = 96;
@@ -6957,9 +6965,9 @@ pub extern "C" fn _start() -> ! {
             else if scale_receipts.needs_publication() { (3, 0) } else { (5, 0) };
         if needs_full_redraw||transaction_full_render||scale_receipts.needs_publication(){pending_paint.request_full();}
         if needs_surface_redraw{pending_paint.request_area();}
-        if let Some(rect)=geom_damage_rect.rect(){pending_paint.request_damage(rect,w,h,bar_height());}
+        if let Some(rect)=geom_damage_rect.rect(){pending_paint.request_damage(rect,w,h,cur_vis_bar_h);}
         if let Some(r)=desktop_widgets::tick(&bar.civil_clock,w,h){text_damage.add(r,w,h);}
-        if let Some(rect)=text_damage.rect(){pending_paint.request_damage(rect,w,h,bar_height());}
+        if let Some(rect)=text_damage.rect(){pending_paint.request_damage(rect,w,h,cur_vis_bar_h);}
         if cursor_only_moved{pending_paint.request_cursor();}
         // A recording in progress repaints in full; decided before the strip and
         // pending-text joins so those stay last before the plan.
@@ -6969,7 +6977,7 @@ pub extern "C" fn _start() -> ! {
         // joins below) they join it. The strip is painted on its own either way.
         let bands_alone=!hover_bands.is_empty()&&!typed_completion_needs_publication()
             &&matches!(pending_paint.plan(w,h).content,paint_batch::Content::None|paint_batch::Content::Settle|paint_batch::Content::Cursor);
-        if let Some(rect)=hover_bands.bounds(){pending_paint.request_damage(rect,w,h,bar_height());}
+        if let Some(rect)=hover_bands.bounds(){pending_paint.request_damage(rect,w,h,cur_vis_bar_h);}
         damage::sparse_set(bands_alone.then_some(hover_bands));
         if !hover_bands.is_empty(){run_stats().hover+=1;run_stats().hover_px+=if bands_alone{hover_bands.pixels()}else{0} as u32;}
         // A quiet boot holds every paint until the saved look is current (or the
@@ -7071,7 +7079,8 @@ pub extern "C" fn _start() -> ! {
         loop_iter = loop_iter.wrapping_add(1);
         // Nothing arrived and nothing was painted: sleep until a message or the
         // next clock check, so an idle desktop does not spin.
-        if drained==0 && (plan.is_empty() || !paint_allowed) { let _=sex_pdx::sys_wait_self_ticks(if animating { pacer.wait(sex_pdx::get_ticks()).clamp(1, 8) } else { 8 }); }
+        let lingering = unsafe { (*core::ptr::addr_of!(SILKBAR_ANIM)).is_lingering() };
+        if drained==0 && (plan.is_empty() || !paint_allowed) { let _=sex_pdx::sys_wait_self_ticks(if animating { pacer.wait(sex_pdx::get_ticks()).clamp(1, 8) } else if lingering { 8 } else { 8 }); }
         else { sex_pdx::sys_yield(); }
     }
 }

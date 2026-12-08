@@ -77,7 +77,7 @@ pub(crate) unsafe fn click_hit_test_and_focus(px: i32, py: i32, buttons_val: u8)
     if buttons_val&1!=0{if let HitTarget::Surface(frame)=target{
         if let Some((_,row))=app_catalog::document_view_frame(frame).filter(|(_,row)|row.app==app_catalog::App::Quil){
             if let Some((x,y,w,h))=get_surface_bounds(frame){
-                let(cx,cy,vw,vh)=if row.shell_surface.is_some(){{let b=chrome_metrics().body(w,h);(x+b.x as i32,y+b.y as i32,b.w,b.h)}}else{(x,y,w,h)};
+                let(cx,cy,vw,vh)=if row.shell_surface.is_some(){{let top_bar=frame_for_surface(frame).map_or(true,|fid|frame_has_top_bar(fid));let b=chrome_metrics().body_for_chrome(w,h,top_bar);(x+b.x as i32,y+b.y as i32,b.w,b.h)}}else{(x,y,w,h)};
                 if let Some(action)=sex_pdx::document_view::Layout::new(row.target,vw,vh).hit(px.saturating_sub(cx)as u32,py.saturating_sub(cy)as u32){
                     if let Some(sequence)=DOCUMENT_POINTER_SEQUENCE.checked_add(1){DOCUMENT_POINTER_SEQUENCE=sequence;if DOCUMENT_POINTER.is_none(){DOCUMENT_POINTER=Some((row.route_slot,row.target,action,sequence));}let _=try_set_focus(frame);return(HitTarget::Surface(frame),true);}
                 }

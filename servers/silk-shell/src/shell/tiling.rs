@@ -12,6 +12,8 @@ pub(crate) fn desktop_bar_height()->i32 {chrome_metrics().bar()as i32}
 
 /// Collapsible SilkBar auto-hide state mirrored in `silk-shell` for hit-testing & work area.
 static mut SILKBAR_AUTOHIDE: silkbar_model::AutoHideState = silkbar_model::AutoHideState::new();
+/// True when `OP_SILKBAR_AUTOHIDE` needs to be (re-)sent to `sexdisplay` (e.g. Display was busy at boot).
+static mut SILKBAR_AUTOHIDE_OWED: bool = false;
 
 pub(crate) fn silkbar_autohide_enabled() -> bool {
     unsafe { (*core::ptr::addr_of!(SILKBAR_AUTOHIDE)).enabled }
@@ -33,20 +35,43 @@ pub(crate) unsafe fn silkbar_is_visible() -> bool {
     let bar_h = desktop_bar_height();
     let trigger_h = (4 * chrome_metrics().scale() as i32).max(4);
     let keep_open = TRAY_VIEW.menu != sex_pdx::tray::Menu::None
+        || silkbar_menus_glue::is_open()
+        || wifi_popover_glue::is_open()
+        || bg_apps_glue::is_open()
+        || bt_panel::is_open()
+        || notify_center_glue::is_open()
         || meta_hub_glue::is_open()
         || (*core::ptr::addr_of!(OVERVIEW)).is_open()
+        || LAUNCHER_ACTIVE
+        || CLOCK_ACTIVE
+        || STATUS_ACTIVE
+        || BELL_ACTIVE
+        || SCENE_SETTINGS_ACTIVE
         || DESKTOP_RECORDING.stop_target();
     let _ = st.step(sex_pdx::get_ticks(), POINTER_Y, bar_h, trigger_h, keep_open);
     st.is_visible()
+}
+
+/// Main-loop tick: flushes any pending `OP_SILKBAR_AUTOHIDE` IPC to Display and steps linger state.
+pub(crate) unsafe fn tick_silkbar_autohide() {
+    if SILKBAR_AUTOHIDE_OWED {
+        let on = silkbar_autohide_enabled();
+        let (status, _) = pdx_call(SLOT_DISPLAY, silkbar_model::OP_SILKBAR_AUTOHIDE, on as u64, 0, 0);
+        if status == 0 {
+            SILKBAR_AUTOHIDE_OWED = false;
+        }
+    }
+    let _ = silkbar_is_visible();
 }
 
 /// Apply SilkBar auto-hide setting live: notifies `sexdisplay` and retiles active scene.
 pub(crate) unsafe fn set_silkbar_autohide(enabled: bool) {
     let st = &mut *core::ptr::addr_of_mut!(SILKBAR_AUTOHIDE);
     st.set_enabled(enabled, sex_pdx::get_ticks());
-    let _ = pdx_call(SLOT_DISPLAY, silkbar_model::OP_SILKBAR_AUTOHIDE, enabled as u64, 0, 0);
+    let (status, _) = pdx_call(SLOT_DISPLAY, silkbar_model::OP_SILKBAR_AUTOHIDE, enabled as u64, 0, 0);
+    SILKBAR_AUTOHIDE_OWED = status != 0;
     tile_active_scene_frames();
-    sex_pdx::serial_record!("[shell.silkbar.autohide] enabled={}", enabled as u8);
+    sex_pdx::serial_record!("[shell.silkbar.autohide] enabled={} ok={}", enabled as u8, (status == 0) as u8);
 }
 
 pub(crate) fn frame_height()->i32 {chrome_metrics().title()as i32}

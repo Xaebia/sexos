@@ -172,6 +172,9 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
                     if w.copy.value(id::ANIMATIONS) == 0 { w.motion_owed = true; }
                     if w.copy.value(id::MUTE) != 0 { w.mute_owed = true; }
                     if w.copy.value(id::SCALE) != 0 { request_scale(w); }
+                    if w.copy.value(id::SILKBAR_AUTOHIDE) != 0 {
+                        unsafe { crate::set_silkbar_autohide(true); }
+                    }
                 }
                 w.seen = Some(w.target);
                 w.walked = true;

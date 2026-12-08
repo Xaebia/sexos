@@ -211,6 +211,11 @@ pub(crate) unsafe fn toggle_top_bar_for_active_frame() -> bool {
     let new_state = !frame_has_top_bar(frame_id);
     set_frame_top_bar(frame_id, new_state);
     send_frame_tab_info(frame_id);
+    if let Some(sid) = active_surface_for_frame(frame_id) {
+        if let Some((_x, _y, w, h)) = get_surface_bounds(sid) {
+            program_resize_note(sid, w, h);
+        }
+    }
     // Chrome mode changed (top bar ↔ minimal) — all light positions have
     // shifted. Clear hover light to prevent stale light from a different
     // chrome geometry. Hover is re-evaluated on the next pointer event.
@@ -259,6 +264,11 @@ pub(crate) unsafe fn set_all_frames_top_bar(enabled: bool) {
     for &fid in &ids[..n] {
         set_frame_top_bar(fid, enabled);
         send_frame_tab_info(fid);
+        if let Some(sid) = active_surface_for_frame(fid) {
+            if let Some((_x, _y, w, h)) = get_surface_bounds(sid) {
+                program_resize_note(sid, w, h);
+            }
+        }
     }
     HOVERED_FRAME_LIGHT = FRAME_LIGHT_NONE;
     snap_capture_layout();

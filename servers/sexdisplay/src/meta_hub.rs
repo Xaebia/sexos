@@ -1079,11 +1079,11 @@ pub fn draw(fb: *mut u32, w: usize, h: usize, total: usize, scale: u32, bar: usi
         let ah_tx = ah_ix + ico_sz + 5 * s;
         let ah_tmax = (ah.0 + ah.2).saturating_sub(ah_tx + 4 * s);
         let ah_lbl: &[u8] = if l.compact {
-            if ah_act { b"Auto" } else { b"Pin" }
+            if ah_act { b"Bar: Auto" } else { b"Bar: Pin" }
         } else if ah_act {
-            b"Auto-Hide"
+            b"Bar: Auto-Hide"
         } else {
-            b"Pin Bar"
+            b"Bar: Pinned"
         };
         draw_text_ui(fb, w, h, total, ah_lbl, ah_tx, ah.1 + ah.3.saturating_sub(ui_h) / 2, ah_fg, sc, ah_tmax, true);
     }

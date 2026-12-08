@@ -111,6 +111,11 @@ impl SilkBarAnim {
         self.autohide.enabled
     }
 
+    /// True while auto-hide is counting down the post-leave linger window.
+    pub const fn is_lingering(&self) -> bool {
+        self.autohide.is_lingering()
+    }
+
     /// Current immutable visual snapshot for rasterizing a frame.
     pub const fn snapshot(&self) -> AnimSnapshot {
         AnimSnapshot {

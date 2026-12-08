@@ -558,6 +558,7 @@ mod tests {
         }
         assert_eq!(pane_of(id::WINDOWS_FLOAT_FREELY), Some(SidebarView::Desktop));
         assert_eq!(pane_of(id::WINDOW_TITLE_BARS), Some(SidebarView::Desktop));
+        assert_eq!(pane_of(id::SILKBAR_AUTOHIDE), Some(SidebarView::Desktop));
         assert_eq!(SidebarView::from_section("pointer", 4), SidebarView::Trackpad);
         assert_eq!(SidebarView::from_section("time", 6), SidebarView::DateTime);
     }

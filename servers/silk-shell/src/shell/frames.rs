@@ -891,7 +891,7 @@ pub(crate) unsafe fn native_child_geometry(frame:u64,x:i32,y:i32,w:u32,h:u32) {
             SPINDLE_VIEWS[index].queue(e.target,e.task,w,h);
         }
     }
-    if let Some((index,view))=app_catalog::document_view_frame(frame){if let Some(e)=APP_CUSTODY.iter().flatten().find(|e|!e.dead&&!e.close_pending&&e.owns_surface(frame)){let(vw,vh)=if view.shell_surface.is_some(){{let b=chrome_metrics().body(w,h);(b.w,b.h)}}else{(w,h)};DOCUMENT_VIEWS[index].queue(e.target,e.task,vw,vh);}}
+    if let Some((index,view))=app_catalog::document_view_frame(frame){if let Some(e)=APP_CUSTODY.iter().flatten().find(|e|!e.dead&&!e.close_pending&&e.owns_surface(frame)){let(vw,vh)=if view.shell_surface.is_some(){{let top_bar=frame_for_surface(frame).map_or(true,|fid|frame_has_top_bar(fid));let b=chrome_metrics().body_for_chrome(w,h,top_bar);(b.w,b.h)}}else{(w,h)};DOCUMENT_VIEWS[index].queue(e.target,e.task,vw,vh);}}
     for child in desktop_content::children(frame,x,y,w,h).iter().flatten() {
         if child.w>0 && child.h>0 {pdx_call(SLOT_DISPLAY,0xEC,child.sid,
             ((child.y as u32 as u64)<<32)|(child.x as u32 as u64),

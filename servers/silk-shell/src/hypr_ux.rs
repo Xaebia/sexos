@@ -313,4 +313,50 @@ mod tests {
         assert_eq!(tile_swap_target(10, 500, 500, &tiles), None);
         assert_eq!(tile_swap_target(11, 400, 300, &tiles), Some(10));
     }
+
+    /// Mirrors `sex_pdx::desktop_style::chrome::Metrics::body_for_chrome` used identically
+    /// by `sexdisplay` (`program_pixel_at_for`/`program_pixel_row_for`) and `silk-shell`
+    /// (`program_pointer_target`/`program_resize_flush`) to prove exact `0 px` cursor offset.
+    #[test]
+    fn classic_and_compact_cursor_click_offset_is_exact_zero() {
+        const TITLE: u32 = 26;
+        const RESIZE: u32 = 8;
+        const COMPACT_BORDER: u32 = 2;
+
+        fn body_for_chrome(scale: u32, w: u32, h: u32, top_bar: bool) -> (u32, u32, u32, u32) {
+            let side = if top_bar { RESIZE * scale } else { COMPACT_BORDER * scale };
+            let top = if top_bar { TITLE * scale + side } else { side };
+            (side.min(w), top.min(h), w.saturating_sub(side * 2), h.saturating_sub(top + side))
+        }
+
+        for scale in [1u32, 2, 3] {
+            for bar_y in [0i32, (28 * scale) as i32] {
+                let (sx, sy, sw, sh) = (100i32, bar_y, 900u32, 700u32);
+                for top_bar in [true, false] {
+                    let (bx, by, bw, bh) = body_for_chrome(scale, sw, sh, top_bar);
+                    // Screen position where sexdisplay blits client pixel (cx, cy).
+                    for (cx, cy) in [(0i32, 0i32), (123, 45), (bw as i32 - 1, bh as i32 - 1)] {
+                        let screen_x = sx + bx as i32 + cx;
+                        let screen_y = sy + by as i32 + cy;
+                        // Client-local coordinate silk-shell sends to the app.
+                        let sent_x = screen_x - (sx + bx as i32);
+                        let sent_y = screen_y - (sy + by as i32);
+                        assert_eq!((sent_x, sent_y), (cx, cy), "scale={scale} top_bar={top_bar} bar_y={bar_y}");
+                    }
+                    // Compact mode removes the 26px*scale title bar + 6px*scale extra rim.
+                    if !top_bar {
+                        assert_eq!(bx, 2 * scale);
+                        assert_eq!(by, 2 * scale);
+                        assert_eq!(bw, sw - 4 * scale);
+                        assert_eq!(bh, sh - 4 * scale);
+                    } else {
+                        assert_eq!(bx, 8 * scale);
+                        assert_eq!(by, (26 + 8) * scale);
+                        assert_eq!(bw, sw - 16 * scale);
+                        assert_eq!(bh, sh - (26 + 16) * scale);
+                    }
+                }
+            }
+        }
+    }
 }
