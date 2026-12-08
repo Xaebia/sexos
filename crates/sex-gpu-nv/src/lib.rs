@@ -100,7 +100,9 @@ pub mod scdc;
 pub mod sor;
 pub mod sequencer;
 pub mod tlb;
+pub mod userd_ring;
 pub mod vbios;
+pub mod vram_alloc;
 
 /// 32-bit register access to BAR0 (the 16 MiB register window).
 pub trait Mmio {
