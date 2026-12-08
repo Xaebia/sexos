@@ -44,35 +44,65 @@ pub fn retain_image_source(bytes:&[u8])->crate::app_resource_state::ImageSource{
 
 /// The screen BOOT found, so program pixel surfaces can cover all of it.
 static SCREEN_PIXELS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static PROGRAM_IMAGE_PHYSICAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PROGRAM_IMAGE_PD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static PROGRAM_IMAGE_PKEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static PROGRAM_IMAGE_VA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static PROGRAM_IMAGE_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The one region Files reads program files into. Shell's load call decides when
 /// the kernel looks at it; Files gets no say over what the kernel does with it.
+/// No physical frames or page tables are allocated at BOOT: pages are committed on
+/// first touch (`program_image_commit`), and the kernel copy window builds its tables
+/// on demand per load.
 pub fn init_program_image(files: u32) {
-    use sex_pdx::program_store::{image_bytes, IMAGE_BYTES, IMAGE_REGION_ID, IMAGE_SLOT_FILES};
+    use sex_pdx::program_store::{image_bytes, IMAGE_REGION_ID, IMAGE_SLOT_FILES};
     require_boot();
     if files == 0 { return; }
     let pd = DOMAIN_REGISTRY.get(files).expect("BOOT_PROGRAM_IMAGE_FILES");
     // Sized to the machine (sex_pdx::program_store::image_bytes); a load checks this length.
-    let mut length = image_bytes(crate::memory::allocator::debug_global_free_frames() as u64 * 4096) as u64;
-    let physical = loop { match try_backing(length) { Some(p) => break p, None if length > IMAGE_BYTES as u64 => length /= 2, None => panic!("BOOT_REGION_NO_FRAMES") } };
-    PROGRAM_IMAGE_BYTES.store(length, core::sync::atomic::Ordering::Release);
-    let virtual_base = alias(pd, physical, length, true, false);
-    grant(pd, IMAGE_SLOT_FILES, RegionGrant::view(IMAGE_REGION_ID, virtual_base, length, QUERY_VIEW | READ | WRITE));
-    PROGRAM_IMAGE_PHYSICAL.store(physical, core::sync::atomic::Ordering::Release);
-    // A kernel-only window as large as the region, for the copy each load makes. Its tables
-    // are made now (mapped over the region itself); a load points its leaves at single
-    // frames, so the copy never needs one large free block, which fragmentation takes away.
+    let length = image_bytes(crate::memory::allocator::debug_global_free_frames() as u64 * 4096) as u64;
+    let virtual_base = region_va(pd, length);
     let window = crate::memory::va_allocator::allocate_va(length as usize).expect("BOOT_PROGRAM_COPY_NO_VA");
-    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-    crate::memory::manager::GLOBAL_VAS.lock().as_mut().expect("BOOT_REGION_NO_VAS")
-        .map_physical_range(VirtAddr::new(window), physical, length, flags, 0).expect("BOOT_PROGRAM_COPY_MAP");
+    PROGRAM_IMAGE_PD.store(files, core::sync::atomic::Ordering::Release);
+    PROGRAM_IMAGE_PKEY.store(pd.pku_key, core::sync::atomic::Ordering::Release);
+    PROGRAM_IMAGE_VA.store(virtual_base, core::sync::atomic::Ordering::Release);
+    PROGRAM_IMAGE_BYTES.store(length, core::sync::atomic::Ordering::Release);
     PROGRAM_COPY_WINDOW.store(window, core::sync::atomic::Ordering::Release);
+    grant(pd, IMAGE_SLOT_FILES, RegionGrant::view(IMAGE_REGION_ID, virtual_base, length, QUERY_VIEW | READ | WRITE));
+    crate::serial_println!("[boot.program.image] pd={} slot={} region={} bytes={} lazy=1 runtime_mint=0",
+        files, IMAGE_SLOT_FILES, IMAGE_REGION_ID, length);
 }
 static PROGRAM_COPY_WINDOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// One load at a time uses the window.
 static PROGRAM_COPY: spin::Mutex<()> = spin::Mutex::new(());
 const LEAF_FRAME: u64 = 0x000f_ffff_ffff_f000;
+/// A not-present touch of `va` by Files in its program image region: allocates one
+/// zeroed frame and maps it with Files's PKU key. Nothing is minted: view, key and
+/// rights were fixed at BOOT.
+pub fn program_image_commit(pd: u32, va: u64) -> Option<bool> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    if pd == 0 || pd != PROGRAM_IMAGE_PD.load(Ordering::Acquire) { return None; }
+    let base = PROGRAM_IMAGE_VA.load(Ordering::Acquire);
+    let len = PROGRAM_IMAGE_BYTES.load(Ordering::Acquire);
+    let va = va & !0xFFF;
+    if base == 0 || va.wrapping_sub(base) >= len { return None; }
+    let pkey = PROGRAM_IMAGE_PKEY.load(Ordering::Acquire);
+    let leaf = arena_leaf(va, pkey)?;
+    let leaf_ref = unsafe { &*(leaf as *const AtomicU64) };
+    match leaf_ref.load(Ordering::Acquire) {
+        0 => {}
+        v if v & 1 != 0 => return Some(true),
+        _ => return None,
+    }
+    // Files is a system service; allow past FLOOR just like Display in pixel_pages.
+    let frame = crate::program_frames::take_past_floor()?;
+    let entry = (frame & LEAF_FRAME) | 7 | ((pkey as u64 & 15) << 59) | (1 << 63);
+    if let Err(now) = leaf_ref.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire) {
+        crate::program_frames::give(frame);
+        return (now & 1 != 0).then_some(true);
+    }
+    x86_64::instructions::tlb::flush(VirtAddr::new(va));
+    Some(true)
+}
 /// The boot image Limine loaded beside the kernel, if any, mapped read-only into Files
 /// so `install` can write the very system that is running. It grants only reading it.
 pub fn init_boot_image(files: u32) {
@@ -167,38 +197,53 @@ impl core::ops::Deref for ImageCopy {
 impl Drop for ImageCopy {
     fn drop(&mut self) { copy_window_restore(&self.frames); }
 }
-/// Points the window's first `frames.len()` leaves back at the region and returns the frames.
+/// Clears the window's first `frames.len()` leaves and returns the frames.
 fn copy_window_restore(frames: &[u64]) {
     let window = PROGRAM_COPY_WINDOW.load(core::sync::atomic::Ordering::Acquire);
-    let physical = PROGRAM_IMAGE_PHYSICAL.load(core::sync::atomic::Ordering::Acquire);
     for i in 0..frames.len() {
         let leaf = existing_leaf_address(window + i as u64 * 4096).expect("PROGRAM_COPY_LEAF") as *mut u64;
-        unsafe { leaf.write_volatile((leaf.read_volatile() & !LEAF_FRAME) | (physical + i as u64 * 4096)); }
+        unsafe { leaf.write_volatile(0); }
     }
     crate::smp::tlb::flush_pages(frames.len(), (0..frames.len()).map(|i| window + i as u64 * 4096));
     for &frame in frames { crate::program_frames::give(frame); }
 }
 pub fn program_image(len: usize) -> Option<ImageCopy> {
-    let physical = PROGRAM_IMAGE_PHYSICAL.load(core::sync::atomic::Ordering::Acquire);
+    let va = PROGRAM_IMAGE_VA.load(core::sync::atomic::Ordering::Acquire);
     let window = PROGRAM_COPY_WINDOW.load(core::sync::atomic::Ordering::Acquire);
-    if physical == 0 || window == 0 || len == 0 || len as u64 > PROGRAM_IMAGE_BYTES.load(core::sync::atomic::Ordering::Acquire) { return None; }
+    if va == 0 || window == 0 || len == 0 || len as u64 > PROGRAM_IMAGE_BYTES.load(core::sync::atomic::Ordering::Acquire) { return None; }
     let held = PROGRAM_COPY.try_lock()?;
     let pages = len.div_ceil(4096);
     let mut frames = alloc::vec::Vec::new();
     frames.try_reserve_exact(pages).ok()?;
+    let hhdm = crate::HHDM_REQUEST.response()?.offset;
+    // Kernel-only: Present, Writable, No-Execute, key 0 (no User bit).
+    const WINDOW_FLAGS: u64 = 0b11 | (1 << 63);
     for i in 0..pages {
         let Some(frame) = crate::program_frames::take_unzeroed() else { copy_window_restore(&frames); return None };
-        let leaf = existing_leaf_address(window + i as u64 * 4096).expect("PROGRAM_COPY_LEAF") as *mut u64;
-        unsafe { leaf.write_volatile((leaf.read_volatile() & !LEAF_FRAME) | frame); }
+        let Some(leaf) = arena_leaf(window + i as u64 * 4096, 0) else {
+            crate::program_frames::give(frame);
+            copy_window_restore(&frames);
+            return None;
+        };
+        let copy_len = (len - i * 4096).min(4096);
+        let src_frame = existing_leaf_address(va + i as u64 * 4096)
+            .map(|l| unsafe { core::ptr::read_volatile(l as *const u64) })
+            .filter(|&e| e & 1 != 0)
+            .map(|e| e & LEAF_FRAME);
+        unsafe {
+            let dst = (frame + hhdm) as *mut u8;
+            match src_frame {
+                Some(src) => core::ptr::copy_nonoverlapping((src + hhdm) as *const u8, dst, copy_len),
+                None => core::ptr::write_bytes(dst, 0, copy_len),
+            }
+            if copy_len < 4096 {
+                core::ptr::write_bytes(dst.add(copy_len), 0, 4096 - copy_len);
+            }
+            (leaf as *mut u64).write_volatile((frame & LEAF_FRAME) | WINDOW_FLAGS);
+        }
         frames.push(frame);
     }
     crate::smp::tlb::flush_pages(pages, (0..pages).map(|i| window + i as u64 * 4096));
-    let hhdm = crate::HHDM_REQUEST.response()?.offset;
-    unsafe {
-        core::ptr::copy_nonoverlapping((physical + hhdm) as *const u8, window as *mut u8, len);
-        let tail = pages * 4096 - len;
-        if tail != 0 { core::ptr::write_bytes((window as *mut u8).add(len), 0, tail); }
-    }
     Some(ImageCopy { frames, len, _held: held })
 }
 /// The page table for a 2 MiB span, with all of its entries clear.
