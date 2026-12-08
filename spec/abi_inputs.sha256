@@ -146,7 +146,7 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-1011cf9fffd74ff493fd86bca5db80b940d8a22bc5de895ed992312890db7eb3  kernel/src/boot_memory.rs
+8d477144bb475f0ab7f29b0cdab47cd52a4da1fbf8d36875e1acf4fd3a2ab335  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 
@@ -166,7 +166,7 @@ b3993601fc9b62fcd055f08843a88614bd349b021eea21852a34058033a006f5  kernel/src/cra
 
 cf020f742459f6862a152fbed48da11da00a0b3a12c95e2f755c84ff6441be74  kernel/src/history_recovery.rs
 
-fec055e08b02b19c077c20a9cb50bb6f5015efbde228e61d8e672b03b86d3f4d  kernel/src/interrupts.rs
+1933e8847a765fecf5c2c78ded1ee47d7ba3e3486f9a154e1b362154d1305c5b  kernel/src/interrupts.rs
 
 f25562e67603fc36890b49da80e63df399abc735214e9c6486594cd49f06b536  kernel/src/ipc.rs
 
@@ -180,7 +180,7 @@ cb4ebb5c3e5b78731be650d85d8b04d5a87025459126eaa85457c589a7ddcd65  kernel/src/ser
 
 ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
 
-3cc3eccfa13e4f1acc1105424920f4636eb433473ae2269fe27b9d74103b7f5f  kernel/src/syscalls/mod.rs
+ea1dfe8a31dbf33332670ab1e6a41e066be14464ff46a92e0a94f7c36c03a1cf  kernel/src/syscalls/mod.rs
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 
