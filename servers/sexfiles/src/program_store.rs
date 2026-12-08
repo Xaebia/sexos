@@ -20,6 +20,7 @@ static mut LAST_IMAGE: Option<([u64; 2], u32, u64)> = None;
 /// The system terminal (apps/term, `/bin/spindle`): see `try_load`.
 const TERMINAL: &[u8] = b"spindle";
 static mut PERM_BUF: [u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES] = [0; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+static mut PERM_OUT_BUF: [u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES] = [0; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
 
 fn live_net_override(name: [u64; 2]) -> Option<bool> {
     let mut bytes = [0u8; store::NAME_BYTES];
@@ -35,6 +36,87 @@ fn live_net_override(name: [u64; 2]) -> Option<bool> {
         sex_pdx::serial_record!("[files.rights.network] program={} override={}", prog, allow as u8);
     }
     ov
+}
+
+/// Handles Shell's `sex_pdx::app_permissions::OP` request (query, set, toggle, or reset
+/// a program's live `+net` override in `/system/app-permissions.cfg`).
+pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
+    use sex_pdx::app_permissions as ap;
+    let mut bytes = [0u8; store::NAME_BYTES];
+    bytes[..8].copy_from_slice(&name[0].to_le_bytes());
+    bytes[8..].copy_from_slice(&name[1].to_le_bytes());
+    let len = bytes.iter().position(|b| *b == 0).unwrap_or(store::NAME_BYTES);
+    let Ok(prog) = core::str::from_utf8(&bytes[..len]) else {
+        return ap::encode_reply(false, false, false, false);
+    };
+    if prog.is_empty() {
+        return ap::encode_reply(false, false, false, false);
+    }
+
+    let cfg_buf = unsafe { &mut *core::ptr::addr_of_mut!(PERM_BUF) };
+    let mut table = match crate::fs_service::read_own(ap::CONFIG_PATH, cfg_buf) {
+        Some(n) => ap::PermissionTable::parse(&cfg_buf[..n]),
+        None => ap::PermissionTable::new(),
+    };
+    let default_net = ap::default_network(prog);
+    let mut ok = true;
+    let mut dirty = false;
+
+    match verb {
+        ap::VERB_GET => {}
+        ap::VERB_SET_NET_OFF => {
+            if !default_net {
+                table.clear_net(prog);
+            } else {
+                ok = table.set_net(prog, false);
+            }
+            dirty = ok;
+        }
+        ap::VERB_SET_NET_ON => {
+            if default_net {
+                table.clear_net(prog);
+            } else {
+                ok = table.set_net(prog, true);
+            }
+            dirty = ok;
+        }
+        ap::VERB_RESET => {
+            table.clear_net(prog);
+            dirty = true;
+        }
+        ap::VERB_TOGGLE_NET => {
+            let next = !table.effective_network(prog);
+            if next == default_net {
+                table.clear_net(prog);
+            } else {
+                ok = table.set_net(prog, next);
+            }
+            dirty = ok;
+        }
+        _ => {
+            ok = false;
+        }
+    }
+
+    if dirty {
+        let out = unsafe { &mut *core::ptr::addr_of_mut!(PERM_OUT_BUF) };
+        let written = table.serialize(out);
+        ok = crate::fs_service::replace_own(ap::CONFIG_PATH, &out[..written]);
+    }
+
+    let effective = table.effective_network(prog);
+    let overridden = table.override_of(prog).and_then(|e| e.net).is_some();
+    if verb != ap::VERB_GET {
+        sex_pdx::serial_record!(
+            "[files.rights.spotlight] program={} verb={} net={} overridden={} ok={}",
+            prog,
+            verb,
+            effective as u8,
+            overridden as u8,
+            ok as u8
+        );
+    }
+    ap::encode_reply(ok, effective, overridden, default_net)
 }
 
 pub fn load(name: [u64; 2], requester: u32) -> u64 {

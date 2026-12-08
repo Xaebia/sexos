@@ -414,6 +414,59 @@ impl PermissionTable {
     }
 }
 
+/// Shell -> Files PDX opcode for querying and persisting per-app `+net` overrides
+/// from Spotlight right-click without leaving the launcher.
+///
+/// Request: `arg0`, `arg1` = 16-byte packed program name (`program_store::pack_name`),
+/// `arg2` = one of `VERB_*`.
+pub const OP: u64 = 0x307;
+
+/// Top reply-tag byte (`word >> 56`) distinguishing `app_permissions::OP` replies
+/// from other `FILES_PD` responses.
+pub const REPLY_TAG: u64 = 0xA9;
+
+pub const VERB_GET: u64 = 0;
+pub const VERB_SET_NET_OFF: u64 = 1;
+pub const VERB_SET_NET_ON: u64 = 2;
+pub const VERB_RESET: u64 = 3;
+pub const VERB_TOGGLE_NET: u64 = 4;
+
+/// Decoded reply from `sexfiles` for `app_permissions::OP`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermissionReply {
+    pub ok: bool,
+    pub effective_net: bool,
+    pub overridden: bool,
+    pub default_net: bool,
+}
+
+/// Encodes a `PermissionReply` into a single 64-bit PDX reply word.
+pub const fn encode_reply(
+    ok: bool,
+    effective_net: bool,
+    overridden: bool,
+    default_net: bool,
+) -> u64 {
+    (REPLY_TAG << 56)
+        | (ok as u64)
+        | ((effective_net as u64) << 1)
+        | ((overridden as u64) << 2)
+        | ((default_net as u64) << 3)
+}
+
+/// Decodes a 64-bit PDX reply word if it carries [`REPLY_TAG`].
+pub const fn decode_reply(word: u64) -> Option<PermissionReply> {
+    if (word >> 56) != REPLY_TAG || ((word >> 4) & 0x000F_FFFF_FFFF_FFFF) != 0 {
+        return None;
+    }
+    Some(PermissionReply {
+        ok: (word & 1) != 0,
+        effective_net: ((word >> 1) & 1) != 0,
+        overridden: ((word >> 2) & 1) != 0,
+        default_net: ((word >> 3) & 1) != 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

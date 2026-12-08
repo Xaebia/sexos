@@ -1316,6 +1316,7 @@ pub extern "C" fn _start() -> ! {
             if shell_keys_message(&msg) { continue; }
             if shell_share_message(&msg) { continue; }
             if config_watch::receive(&msg) { continue; }
+            if unsafe { spotlight_glue::receive_files(&msg) } { continue; }
             if lock::receive(&msg) { continue; }
             if autofill_routes::receive(&mut msg) {continue;}
             if bt_panel::receive(&msg) { continue; }

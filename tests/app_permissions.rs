@@ -60,3 +60,20 @@ fn spotlight_live_override_flow_simulation() {
             .unwrap_or_else(|| default_network("streamtube"))
     );
 }
+
+#[test]
+fn spotlight_right_click_permission_reply_round_trip() {
+    let w = encode_reply(true, true, true, false);
+    assert_eq!(
+        decode_reply(w),
+        Some(PermissionReply {
+            ok: true,
+            effective_net: true,
+            overridden: true,
+            default_net: false,
+        })
+    );
+    // Reject wrong tag or reserved bits.
+    assert_eq!(decode_reply(0), None);
+    assert_eq!(decode_reply(w | (1 << 12)), None);
+}

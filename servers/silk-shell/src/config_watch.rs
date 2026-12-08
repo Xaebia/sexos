@@ -175,6 +175,14 @@ fn take(w: &mut Watch, key: u16, value: i32) {
         id::TRACKPAD_SPEED | id::TRACKPAD_ACCEL | id::SCROLL_SPEED | id::NATURAL_SCROLL | id::TAP_TO_CLICK | id::GESTURES | id::MOUSE_SPEED => give_pointer(w),
         id::WIDGETS => unsafe { crate::widgets_glue::set(value != 0) },
         id::WEATHER => unsafe { crate::widgets_glue::weather(value != 0) },
+        id::WINDOW_TITLE_BARS => unsafe {
+            crate::set_all_frames_top_bar(value != 0);
+            crate::meta_hub_glue::mark_dirty();
+        },
+        id::WINDOWS_FLOAT_FREELY => unsafe {
+            crate::set_all_frames_floating(value != 0);
+            crate::meta_hub_glue::mark_dirty();
+        },
         id::MAGNIFIER_ZOOM | id::COLOUR_FILTER | id::STICKY_KEYS | id::SLOW_KEYS | id::BOUNCE_KEYS | id::SCREEN_READER => unsafe { crate::access_glue::setting(key, value) },
         _ => {}
     }

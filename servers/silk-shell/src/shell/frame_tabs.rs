@@ -229,6 +229,71 @@ pub(crate) unsafe fn toggle_top_bar_for_active_frame() -> bool {
     true
 }
 
+/// Default `FRAME_FLAG_TOP_BAR | FRAME_FLAG_FLOATING` flags for newly created windows,
+/// honoring the user's Control Hub / Settings preferences (`desktop.window_title_bars`,
+/// `desktop.windows_float_freely`).
+pub(crate) unsafe fn default_frame_window_flags() -> u32 {
+    let mut flags = 0u32;
+    if crate::config_watch::value(sex_config::id::WINDOW_TITLE_BARS) != 0 {
+        flags |= FRAME_FLAG_TOP_BAR;
+    }
+    if crate::config_watch::value(sex_config::id::WINDOWS_FLOAT_FREELY) != 0 {
+        flags |= FRAME_FLAG_FLOATING;
+    }
+    flags
+}
+
+/// Applies `FRAME_FLAG_TOP_BAR` (`enabled = true` for KDE title bars, `false` for
+/// Hyprland borderless chrome) live across every open frame and repaints Display.
+pub(crate) unsafe fn set_all_frames_top_bar(enabled: bool) {
+    let mut ids = [0u32; 32];
+    let mut n = 0usize;
+    for slot in FRAMES.iter() {
+        if let Some(frame) = slot {
+            if n < ids.len() {
+                ids[n] = frame.frame_id;
+                n += 1;
+            }
+        }
+    }
+    for &fid in &ids[..n] {
+        set_frame_top_bar(fid, enabled);
+        send_frame_tab_info(fid);
+    }
+    HOVERED_FRAME_LIGHT = FRAME_LIGHT_NONE;
+    snap_capture_layout();
+    sex_pdx::serial_record!(
+        "[shell.frame.topbar.all] enabled={} frames={}",
+        enabled as u8,
+        n
+    );
+}
+
+/// Applies `FRAME_FLAG_FLOATING` (`floating = true` for free-floating windows,
+/// `false` for Hyprland-style auto-tiling) live across all frames.
+pub(crate) unsafe fn set_all_frames_floating(floating: bool) {
+    let mut n = 0usize;
+    for slot in FRAMES.iter_mut() {
+        if let Some(frame) = slot {
+            if floating {
+                frame.flags |= FRAME_FLAG_FLOATING;
+            } else {
+                frame.flags &= !FRAME_FLAG_FLOATING;
+            }
+            n += 1;
+        }
+    }
+    if !floating {
+        tile_active_scene_frames();
+    }
+    snap_capture_layout();
+    sex_pdx::serial_record!(
+        "[shell.frame.float.all] floating={} frames={}",
+        floating as u8,
+        n
+    );
+}
+
 /// Switch the active tab of the given frame to `tab_index`.
 /// Hides the old tab's surface via 0xEE, shows the new tab's surface via 0xEC
 /// at the current frame geometry, updates focus, and notifies sexdisplay.

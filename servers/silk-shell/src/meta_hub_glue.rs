@@ -85,10 +85,16 @@ unsafe fn current_layout() -> Option<Layout> {
 /// Captures live audio mixer word (`volume`, `speaker_muted`, `mic_gain`, `mic_muted`).
 pub unsafe fn sync_mixer_word(word: u64) {
     let g = glue();
-    g.state.volume_pct = mixer::state_volume(word).min(100);
-    g.state.speaker_muted = mixer::state_muted(word);
+    if (*core::ptr::addr_of!(crate::TRAY_OWED_VOLUME)).is_none() {
+        g.state.volume_pct = mixer::state_volume(word).min(100);
+    }
+    if (*core::ptr::addr_of!(crate::TRAY_OWED_MUTE)).is_none() {
+        g.state.speaker_muted = mixer::state_muted(word);
+    }
     g.state.mic_gain_pct = mixer::state_mic_volume(word).min(100);
-    g.state.mic_muted = mixer::state_mic_muted(word);
+    if g.owed_mic_mute.is_none() {
+        g.state.mic_muted = mixer::state_mic_muted(word);
+    }
     g.dirty = true;
 }
 
@@ -126,7 +132,7 @@ unsafe fn refresh_state(force_sensors: bool) {
     if (*core::ptr::addr_of!(crate::TRAY_OWED_VOLUME)).is_none() {
         g.state.volume_pct = crate::TRAY.volume.min(100);
     }
-    if !crate::TRAY_OWED_MUTE {
+    if (*core::ptr::addr_of!(crate::TRAY_OWED_MUTE)).is_none() {
         g.state.speaker_muted = crate::TRAY.muted;
     }
     let any_playing = (*core::ptr::addr_of!(crate::SOUND_PANEL))
@@ -150,9 +156,11 @@ unsafe fn refresh_state(force_sensors: bool) {
     g.state.bt_enabled = bt_on;
     g.state.bt_connected_count = bt_conn;
 
-    // Look, accent, workspace & app counts
+    // Look, accent, window style, workspace & app counts
     g.state.night_light_level = crate::DESKTOP_LOOK.1 % meta_hub::NIGHT_LEVELS;
     g.state.noir_accent = crate::ACTIVE_TINT_IDX % meta_hub::ACCENT_COUNT;
+    g.state.window_title_bars = crate::config_watch::value(id::WINDOW_TITLE_BARS) != 0;
+    g.state.windows_float = crate::config_watch::value(id::WINDOWS_FLOAT_FREELY) != 0;
     g.state.active_space = crate::ACTIVE_SCENE_IDX.min(4);
     let (open_w, parked_w) = crate::bg_apps_glue::summary_counts();
     g.state.open_windows = open_w;
@@ -285,6 +293,7 @@ pub unsafe fn poll() {
     }
     refresh_state(false);
     if g.state.visible {
+        crate::tray_send_owed();
         let p = (crate::POINTER_X, crate::POINTER_Y);
         if p != g.last_pointer || g.dirty {
             g.last_pointer = p;
@@ -309,15 +318,29 @@ unsafe fn close_launchers() {
 }
 
 unsafe fn set_brightness(pct: u8, send_hw: bool) {
-    let pct = pct.min(100);
+    let pct = pct.clamp(5, 100);
     let g = glue();
     let now = sex_pdx::get_ticks();
     g.state.brightness_pct = pct;
     g.brightness_hold_until = now + 800;
     if send_hw {
         g.last_drag_hw_send = now;
+        // Drive GPU eDP/panel backlight PWM in sexdisplay (Intel/AMD laptops) AND ACPI fallback.
+        let disp_status = crate::pdx_call(
+            sex_pdx::SLOT_DISPLAY,
+            pwr::OP_DISPLAY_BACKLIGHT,
+            pwr::BACKLIGHT_SET_PERCENT,
+            pct as u64,
+            0,
+        )
+        .0;
         let r = pwr::control(pwr::CTL_BRIGHTNESS_SET, pct);
-        sex_pdx::serial_record!("[shell.meta_hub.brightness] pct={} ok={}", pct, r.is_ok() as u8);
+        sex_pdx::serial_record!(
+            "[shell.meta_hub.brightness] pct={} disp_ok={} acpi_ok={}",
+            pct,
+            (disp_status == 0) as u8,
+            r.is_ok() as u8
+        );
     }
     sync_display(false);
 }
@@ -326,6 +349,7 @@ unsafe fn set_volume(pct: u8, commit: bool) {
     let pct = pct.min(100);
     let g = glue();
     let now = sex_pdx::get_ticks();
+    let was_muted = g.state.speaker_muted || crate::TRAY.muted;
     g.state.volume_pct = pct;
     g.state.speaker_muted = false;
     crate::TRAY.volume = pct;
@@ -333,6 +357,10 @@ unsafe fn set_volume(pct: u8, commit: bool) {
     if commit {
         g.last_drag_hw_send = now;
         crate::TRAY_OWED_VOLUME = Some(pct);
+        if was_muted {
+            // SET_MASTER in sexbell does not clear m.muted: explicitly unmute too.
+            crate::TRAY_OWED_MUTE = Some(false);
+        }
         crate::tray_send_owed();
         crate::config_watch::changed_here(id::VOLUME, pct as i32);
         sex_pdx::serial_record!("[shell.meta_hub.volume] pct={}", pct);
@@ -343,12 +371,10 @@ unsafe fn set_volume(pct: u8, commit: bool) {
 
 unsafe fn set_speaker_mute(mute: bool) {
     let g = glue();
-    if crate::TRAY.muted != mute {
-        crate::TRAY.muted = mute;
-        crate::TRAY_OWED_MUTE = !crate::TRAY_OWED_MUTE;
-        crate::tray_send_owed();
-    }
+    crate::TRAY.muted = mute;
+    crate::TRAY_OWED_MUTE = Some(mute);
     g.state.speaker_muted = mute;
+    crate::tray_send_owed();
     crate::tray_publish();
     sync_display(false);
     sex_pdx::serial_record!("[shell.meta_hub.mute] speaker={}", mute as u8);
@@ -423,6 +449,24 @@ unsafe fn set_dnd(enabled: bool) {
     g.state.dnd_enabled = enabled;
     sync_display(false);
     sex_pdx::serial_record!("[shell.meta_hub.dnd] enabled={}", enabled as u8);
+}
+
+unsafe fn set_window_title_bars(enabled: bool) {
+    let g = glue();
+    g.state.window_title_bars = enabled;
+    crate::set_all_frames_top_bar(enabled);
+    crate::config_watch::changed_here(id::WINDOW_TITLE_BARS, enabled as i32);
+    sync_display(false);
+    sex_pdx::serial_record!("[shell.meta_hub.titlebars] enabled={}", enabled as u8);
+}
+
+unsafe fn set_windows_float(floating: bool) {
+    let g = glue();
+    g.state.windows_float = floating;
+    crate::set_all_frames_floating(floating);
+    crate::config_watch::changed_here(id::WINDOWS_FLOAT_FREELY, floating as i32);
+    sync_display(false);
+    sex_pdx::serial_record!("[shell.meta_hub.windows_float] floating={}", floating as u8);
 }
 
 unsafe fn launch_named_program(name: &str, network: bool) -> bool {
@@ -533,6 +577,16 @@ pub unsafe fn execute_quick_command(cmd: QuickCommand) -> bool {
             refresh_state(false);
             sync_display(false);
         }
+        QuickCommand::TitleBarsToggle => {
+            let next = !glue().state.window_title_bars;
+            set_window_title_bars(next);
+        }
+        QuickCommand::TitleBarsSet(on) => set_window_title_bars(on),
+        QuickCommand::WindowFloatToggle => {
+            let next = !glue().state.windows_float;
+            set_windows_float(next);
+        }
+        QuickCommand::WindowFloatSet(float) => set_windows_float(float),
     }
     true
 }
@@ -593,6 +647,14 @@ pub unsafe fn press(px: i32, py: i32) -> bool {
         HitTarget::TileDnd => {
             let next = !g.state.dnd_enabled;
             set_dnd(next);
+        }
+        HitTarget::TileWindowFloat => {
+            let next = !g.state.windows_float;
+            set_windows_float(next);
+        }
+        HitTarget::TileTitleBars => {
+            let next = !g.state.window_title_bars;
+            set_window_title_bars(next);
         }
         HitTarget::BtnLock => {
             close_launchers();

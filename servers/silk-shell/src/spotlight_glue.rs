@@ -6,12 +6,18 @@
 //! minimal hook calls (preserving passive-wait / self-wait source fingerprints).
 
 use sex_pdx::spotlight::{
-    ClickOutcome, Controller, KeyOutcome, LaunchTarget, OP_SPOTLIGHT, OP_SPOTLIGHT_QUERY,
-    OP_SPOTLIGHT_ROW, Query, RESULT_ROWS, resolve_program_alias, row_part,
+    ClickOutcome, ContextMenuHit, ContextMenuLayout, ContextMenuState, Controller, CTX_ROW_NET,
+    CTX_ROW_OPEN, CTX_ROW_RESET, KeyOutcome, LaunchTarget, OP_SPOTLIGHT, OP_SPOTLIGHT_CTX,
+    OP_SPOTLIGHT_QUERY, OP_SPOTLIGHT_ROW, Query, RESULT_ROWS, resolve_program_alias, row_part,
 };
 use crate::voyeur::{self, SpotRow};
 
+const FILES_PD: u32 = 11;
+
 static mut CTRL: Controller = Controller::new();
+static mut CTX_MENU: ContextMenuState = ContextMenuState::CLOSED;
+static mut CTX_PROG: Option<&'static str> = None;
+static mut CTX_TARGET: Option<LaunchTarget> = None;
 /// The query Voyeur last searched for Spotlight (kept after close so Enter on a
 /// result row can still carry it out).
 static mut LAST_QUERY: Query = Query::new();
@@ -96,6 +102,53 @@ fn scale() -> u32 {
     crate::chrome_metrics().scale()
 }
 
+unsafe fn sync_ctx() {
+    let w0 = (*core::ptr::addr_of!(CTX_MENU)).wire();
+    let _ = crate::pdx_call(sex_pdx::SLOT_DISPLAY, OP_SPOTLIGHT_CTX, w0, 0, 0);
+}
+
+unsafe fn close_ctx() {
+    let ctx = &mut *core::ptr::addr_of_mut!(CTX_MENU);
+    if ctx.open {
+        *ctx = ContextMenuState::CLOSED;
+        CTX_PROG = None;
+        CTX_TARGET = None;
+        sync_ctx();
+    }
+}
+
+unsafe fn send_perm_request(prog: &str, verb: u64) -> bool {
+    let Some(packed) = sex_pdx::program_store::pack_name(prog.as_bytes()) else {
+        return false;
+    };
+    crate::pdx_call(
+        sex_pdx::program_store::SHELL_ROUTE_SLOT,
+        sex_pdx::app_permissions::OP,
+        packed[0],
+        packed[1],
+        verb,
+    )
+    .0 == 0
+}
+
+/// Receives tagged `sexfiles` replies for `sex_pdx::app_permissions::OP`.
+pub unsafe fn receive_files(msg: &sex_pdx::PdxMessage) -> bool {
+    if msg.type_id != 1 || msg.caller_pd != FILES_PD {
+        return false;
+    }
+    let Some(rep) = sex_pdx::app_permissions::decode_reply(msg.arg0) else {
+        return false;
+    };
+    let ctx = &mut *core::ptr::addr_of_mut!(CTX_MENU);
+    if ctx.open && rep.ok {
+        ctx.net_enabled = rep.effective_net;
+        ctx.net_overridden = rep.overridden;
+        ctx.default_net = rep.default_net;
+        sync_ctx();
+    }
+    true
+}
+
 unsafe fn sync_display() {
     sync_results();
     let ctrl = &*core::ptr::addr_of!(CTRL);
@@ -133,15 +186,20 @@ pub unsafe fn open() {
     }
     crate::notify_center_glue::close("spotlight");
     (*core::ptr::addr_of_mut!(CTRL)).open();
+    CTX_MENU = ContextMenuState::CLOSED;
+    CTX_PROG = None;
+    CTX_TARGET = None;
     LAST_QUERY = Query::new();
     LOGGED_QUERY = Query::new();
     ROWS_SENT = [false; RESULT_ROWS];
+    sync_ctx();
     sync_display();
     crate::meta_hub_glue::sync_visibility();
     sex_pdx::serial_record!("[shell.spotlight] open=1");
 }
 
 pub unsafe fn close(reason: &str) {
+    close_ctx();
     if (*core::ptr::addr_of_mut!(CTRL)).close() {
         sync_display();
         crate::meta_hub_glue::sync_visibility();
@@ -246,6 +304,15 @@ pub unsafe fn key(code: u8, value: u64) -> bool {
     if !ctrl.is_open() {
         return false;
     }
+    if (*core::ptr::addr_of!(CTX_MENU)).open {
+        if code == 0x01 && value == 1 {
+            close_ctx();
+            return true;
+        }
+        if value == 1 {
+            close_ctx();
+        }
+    }
     if (code == 0x1C || code == 0x9C) && value == 1 && ctrl.state().result_sel.is_none() {
         let q = ctrl.state().query;
         if let Some(qcmd) = sex_pdx::meta_hub::parse_quick_command(q.as_str()) {
@@ -295,7 +362,45 @@ pub unsafe fn key(code: u8, value: u64) -> bool {
     }
 }
 
-/// Handles a left mouse press while Spotlight is open (tile launch, category switch, or outside dismiss).
+/// Handles mouse button events while Spotlight is open (right-click on app tiles
+/// opens the inline `+net` permissions popover).
+pub unsafe fn button(btn: u8, pressed: bool) -> bool {
+    let ctrl = &*core::ptr::addr_of!(CTRL);
+    if !ctrl.is_open() || btn != 2 || !pressed {
+        return false;
+    }
+    let (px, py) = (crate::POINTER_X, crate::POINTER_Y);
+    let (w, h, bar_h) = (
+        crate::desktop_width().max(0) as usize,
+        crate::desktop_height().max(0) as usize,
+        crate::desktop_bar_height().max(0) as usize,
+    );
+    if let Some((idx, prog, target)) = ctrl.right_click_tile(px, py, w, h, bar_h, scale()) {
+        let def = sex_pdx::app_permissions::default_network(prog);
+        CTX_MENU = ContextMenuState {
+            open: true,
+            tile_index: idx as u8,
+            net_enabled: def,
+            net_overridden: false,
+            default_net: def,
+            hover_row: None,
+        };
+        CTX_PROG = Some(prog);
+        CTX_TARGET = Some(target);
+        sync_ctx();
+        let _ = send_perm_request(prog, sex_pdx::app_permissions::VERB_GET);
+        sex_pdx::serial_record!("[shell.spotlight.ctx] open=1 tile={} prog={}", idx, prog);
+        return true;
+    }
+    if (*core::ptr::addr_of!(CTX_MENU)).open {
+        close_ctx();
+        return true;
+    }
+    false
+}
+
+/// Handles a left mouse press while Spotlight is open (permissions popover, tile launch,
+/// category switch, or outside dismiss).
 pub unsafe fn press(px: i32, py: i32) -> bool {
     let ctrl = &mut *core::ptr::addr_of_mut!(CTRL);
     if !ctrl.is_open() {
@@ -306,6 +411,66 @@ pub unsafe fn press(px: i32, py: i32) -> bool {
         crate::desktop_height().max(0) as usize,
         crate::desktop_bar_height().max(0) as usize,
     );
+    if (*core::ptr::addr_of!(CTX_MENU)).open {
+        if let Some(layout) = sex_pdx::spotlight::Layout::new(w, h, bar_h, scale()) {
+            let tile_idx = (*core::ptr::addr_of!(CTX_MENU)).tile_index as usize;
+            if let Some(cl) = ContextMenuLayout::compute(&layout, tile_idx) {
+                match cl.hit(px, py) {
+                    ContextMenuHit::Row(CTX_ROW_NET) => {
+                        let ctx = &mut *core::ptr::addr_of_mut!(CTX_MENU);
+                        let next = !ctx.net_enabled;
+                        ctx.net_enabled = next;
+                        ctx.net_overridden = next != ctx.default_net;
+                        sync_ctx();
+                        if let Some(prog) = *core::ptr::addr_of!(CTX_PROG) {
+                            let verb = if next {
+                                sex_pdx::app_permissions::VERB_SET_NET_ON
+                            } else {
+                                sex_pdx::app_permissions::VERB_SET_NET_OFF
+                            };
+                            let _ = send_perm_request(prog, verb);
+                            sex_pdx::serial_record!(
+                                "[shell.spotlight.ctx.net] prog={} net={}",
+                                prog,
+                                next as u8
+                            );
+                        }
+                        return true;
+                    }
+                    ContextMenuHit::Row(CTX_ROW_RESET) => {
+                        let ctx = &mut *core::ptr::addr_of_mut!(CTX_MENU);
+                        ctx.net_enabled = ctx.default_net;
+                        ctx.net_overridden = false;
+                        sync_ctx();
+                        if let Some(prog) = *core::ptr::addr_of!(CTX_PROG) {
+                            let _ = send_perm_request(prog, sex_pdx::app_permissions::VERB_RESET);
+                            sex_pdx::serial_record!("[shell.spotlight.ctx.reset] prog={}", prog);
+                        }
+                        return true;
+                    }
+                    ContextMenuHit::Row(CTX_ROW_OPEN) => {
+                        let target = (*core::ptr::addr_of_mut!(CTX_TARGET)).take();
+                        close_ctx();
+                        let _ = ctrl.close();
+                        sync_display();
+                        crate::meta_hub_glue::sync_visibility();
+                        if let Some(t) = target {
+                            dispatch_launch(t);
+                        }
+                        return true;
+                    }
+                    ContextMenuHit::Header => return true,
+                    ContextMenuHit::Outside => {
+                        close_ctx();
+                        return true;
+                    }
+                    _ => return true,
+                }
+            }
+        }
+        close_ctx();
+        return true;
+    }
     match ctrl.handle_press(px, py, w, h, bar_h, scale()) {
         ClickOutcome::Ignored => false,
         ClickOutcome::Inside => true,
@@ -348,6 +513,22 @@ pub unsafe fn poll() {
         crate::desktop_height().max(0) as usize,
         crate::desktop_bar_height().max(0) as usize,
     );
+    if (*core::ptr::addr_of!(CTX_MENU)).open {
+        if let Some(layout) = sex_pdx::spotlight::Layout::new(w, h, bar_h, scale()) {
+            let ctx = &mut *core::ptr::addr_of_mut!(CTX_MENU);
+            if let Some(cl) = ContextMenuLayout::compute(&layout, ctx.tile_index as usize) {
+                let next_hov = match cl.hit(px, py) {
+                    ContextMenuHit::Row(r) => Some(r),
+                    _ => None,
+                };
+                if ctx.hover_row != next_hov {
+                    ctx.hover_row = next_hov;
+                    sync_ctx();
+                }
+            }
+        }
+        return;
+    }
     if ctrl.handle_hover(px, py, w, h, bar_h, scale()) {
         sync_display();
     }

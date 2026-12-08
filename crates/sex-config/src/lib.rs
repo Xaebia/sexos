@@ -179,6 +179,10 @@ pub mod id {
     /// How dates, times and numbers are written: "same" as the language, or another
     /// language's conventions (English menus with German dates).
     pub const FORMATS: u16 = 63;
+    /// Show window title bars (1 = KDE style title bars, 0 = Hyprland borderless).
+    pub const WINDOW_TITLE_BARS: u16 = 64;
+    /// Float windows freely instead of auto-tiling (0 = tiled, 1 = free float).
+    pub const WINDOWS_FLOAT_FREELY: u16 = 65;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -275,6 +279,8 @@ pub const KEYS: &[Key] = &[
     Key { id: id::CORNER_BOTTOM_RIGHT, name: "desktop.corner_bottom_right", label: "Bottom-right corner", kind: Kind::Choice(CORNER_ACTIONS), default: 0 },
     Key { id: id::WIDGETS, name: "desktop.widgets", label: "Clock, weather and system widgets on the desktop", kind: Kind::Bool, default: 0 },
     Key { id: id::WEATHER, name: "desktop.weather", label: "Weather widget (asks Open-Meteo about your clock's city)", kind: Kind::Bool, default: 1 },
+    Key { id: id::WINDOW_TITLE_BARS, name: "desktop.window_title_bars", label: "Window title bars (off for Hyprland borderless)", kind: Kind::Bool, default: 1 },
+    Key { id: id::WINDOWS_FLOAT_FREELY, name: "desktop.windows_float_freely", label: "Float windows freely (off for auto-tiling)", kind: Kind::Bool, default: 0 },
     Key { id: id::SCALE, name: "display.scale", label: "Scale (0 automatic)", kind: int(0, 3), default: 0 },
     Key { id: id::LAYOUT, name: "keyboard.layout", label: "Keyboard layout", kind: Kind::Choice(LAYOUTS), default: 0 },
     Key { id: id::REPEAT_DELAY, name: "keyboard.repeat_delay_ms", label: "Repeat delay (ms)", kind: int(150, 1000), default: 400 },

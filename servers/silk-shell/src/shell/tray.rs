@@ -81,7 +81,7 @@ pub unsafe fn tray_wake() -> Option<u64> {
 /// answer is in. The kernel keeps one unread reply per domain, so a second answer
 /// arriving before Shell reads the first is lost (and the tray would show the old state).
 pub(crate) static mut TRAY_OWED_VOLUME: Option<u8> = None;
-pub(crate) static mut TRAY_OWED_MUTE: bool = false;
+pub(crate) static mut TRAY_OWED_MUTE: Option<bool> = None;
 /// Whether an answer from Bell or sexnet may still be on its way to Shell.
 unsafe fn tray_answer_owed() -> bool {
     MEDIA_ASKS.pending() || wifi_popover_glue::answer_owed() || TRAY_WIFI_ASKED.is_some_and(|t| sex_pdx::get_ticks().saturating_sub(t) < 5_000) || net_time_owed()
@@ -103,7 +103,7 @@ pub(crate) unsafe fn net_time_receive(msg: &sex_pdx::PdxMessage) -> bool {
 pub(crate) unsafe fn tray_send_owed() {
     if tray_answer_owed() { return; }
     let (action, a, ask) = if let Some(v) = TRAY_OWED_VOLUME.take() { (sex_pdx::sound_mixer::SET_MASTER, v as u64, media_keys::Ask::Tray) }
-        else if core::mem::take(&mut TRAY_OWED_MUTE) { (sex_pdx::sound_mixer::MUTE_MASTER, 2, media_keys::Ask::Tray) }
+        else if let Some(mute) = TRAY_OWED_MUTE.take() { (sex_pdx::sound_mixer::MUTE_MASTER, mute as u64, media_keys::Ask::Tray) }
         else if let Some(mic_mute) = meta_hub_glue::take_owed_mic_mute() { (sex_pdx::sound_mixer::MUTE_MIC, mic_mute as u64, media_keys::Ask::MicVolume) }
         else { return };
     if pdx_call(SLOT_BELL, sex_pdx::sound_mixer::OP_MIXER, action, a, 0).0 == 0 { MEDIA_ASKS.push(ask); }
@@ -161,7 +161,7 @@ unsafe fn tray_volume(word: u64) {
     use sex_pdx::sound_mixer as mixer;
     // A click still waiting to go to Bell keeps what it shows.
     if TRAY_OWED_VOLUME.is_none() { TRAY.volume = mixer::state_volume(word).min(100); }
-    if !TRAY_OWED_MUTE { TRAY.muted = mixer::state_muted(word); }
+    if TRAY_OWED_MUTE.is_none() { TRAY.muted = mixer::state_muted(word); }
     TRAY.sound = true;
     meta_hub_glue::sync_mixer_word(word);
     tray_publish();
@@ -225,8 +225,8 @@ pub(crate) unsafe fn tray_click(px: i32, py: i32) {
             if let Some((action, a)) = ask {
                 // Show the choice at once; Bell's answer confirms it.
                 if action == mixer::SET_MASTER { TRAY.volume = a as u8; } else { TRAY.muted = !TRAY.muted; }
-                // The latest volume wins; two mute clicks while waiting undo each other.
-                if action == mixer::SET_MASTER { TRAY_OWED_VOLUME = Some(a as u8); } else { TRAY_OWED_MUTE = !TRAY_OWED_MUTE; }
+                // The latest volume/mute state wins explicitly (never a blind toggle).
+                if action == mixer::SET_MASTER { TRAY_OWED_VOLUME = Some(a as u8); } else { TRAY_OWED_MUTE = Some(TRAY.muted); }
                 tray_send_owed();
                 tray_publish();
             }

@@ -380,7 +380,7 @@ unsafe fn dispatch_action(action: MenuAction) {
         }
         MenuAction::VolumeMuteToggle => {
             crate::TRAY.muted = !crate::TRAY.muted;
-            crate::TRAY_OWED_MUTE = !crate::TRAY_OWED_MUTE;
+            crate::TRAY_OWED_MUTE = Some(crate::TRAY.muted);
             crate::tray_send_owed();
             crate::tray_publish();
             if let Some(cur) = (*core::ptr::addr_of!(CTRL)).state() {

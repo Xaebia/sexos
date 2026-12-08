@@ -5547,7 +5547,12 @@ pub extern "C" fn _start() -> ! {
             if needs_full_redraw && full_cause.0 == 0 { full_cause = prev_msg; }
             prev_msg = (msg.type_id, msg.caller_pd);
             if msg.type_id == sex_pdx::power::OP_DISPLAY_BACKLIGHT && msg.caller_pd == sex_pdx::uiir::SHELL_PD {
-                if intel::backlight_step(msg.arg0 == 1).is_none() { let _ = amd::backlight_step(msg.arg0 == 1); }
+                if msg.arg0 == sex_pdx::power::BACKLIGHT_SET_PERCENT {
+                    let pct = (msg.arg1 as u32).clamp(5, 100);
+                    if intel::backlight_set_percent(pct).is_none() { let _ = amd::backlight_set_percent(pct); }
+                } else if intel::backlight_step(msg.arg0 == 1).is_none() {
+                    let _ = amd::backlight_step(msg.arg0 == 1);
+                }
                 continue;
             }
             if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && msg.caller_pd == 0 {
@@ -5752,6 +5757,7 @@ pub extern "C" fn _start() -> ! {
                 sex_pdx::spotlight::OP_SPOTLIGHT_QUERY => { if spotlight::receive_query(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; } }
                 sex_pdx::spotlight::OP_SPOTLIGHT => { if spotlight::receive(msg.caller_pd, msg.arg0) { needs_full_redraw = true; } }
                 sex_pdx::spotlight::OP_SPOTLIGHT_ROW => { if spotlight::receive_row(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; } }
+                sex_pdx::spotlight::OP_SPOTLIGHT_CTX => { if spotlight::receive_ctx(msg.caller_pd, msg.arg0) { needs_full_redraw = true; } }
                 sex_pdx::spotlight::notify_center::OP_NOTIFY_CENTER => { if spotlight::receive_center(msg.caller_pd, msg.arg0) { needs_full_redraw = true; } }
                 sex_pdx::spotlight::notify_center::OP_NOTIFY_CENTER_ROW => { if spotlight::receive_card(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; } }
                 sex_pdx::meta_hub::OP_META_HUB => { if meta_hub::receive(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; } }
