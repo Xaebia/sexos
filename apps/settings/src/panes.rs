@@ -113,6 +113,10 @@ pub const DISPLAY: &[Group] = &[
 ];
 
 pub const DESKTOP: &[Group] = &[
+    Group { title: "Window Management", note: "Applies immediately to open windows and stays in sync with Control Hub.", rows: &[
+        row(id::WINDOWS_FLOAT_FREELY, "Window mode", "Auto-tile windows or float freely across the desktop", Ctl::Seg(&["Auto-Tile", "Float Freely"])),
+        row(id::WINDOW_TITLE_BARS, "Window title bars", "KDE-style title bars or Hyprland borderless chrome", Ctl::Seg(&["Borderless (Hyprland)", "Title Bars (KDE)"])),
+    ] },
     Group { title: "Wallpaper & Widgets", note: "", rows: &[
         row(id::WALLPAPER, "Wallpaper", "", Ctl::Menu),
         row(id::WIDGETS, "Desktop widgets", "Clock, weather and system widgets", Ctl::Toggle),
@@ -209,7 +213,7 @@ pub const APPS: &[Group] = &[
         row(id::OPEN_VIDEO, "Videos", "", Ctl::Menu),
         row(id::OPEN_AUDIO, "Music & audio", "", Ctl::Menu),
     ] },
-    Group { title: "Open at Login", note: "", rows: &[row(id::STARTUP, "", "", Ctl::Set)] },
+    Group { title: "Open at Login", note: "Apps ticked on start automatically at login. Turn any off to stop it launching at boot.", rows: &[row(id::STARTUP, "", "", Ctl::Set)] },
     Group { title: "Hide Notifications From", note: "", rows: &[row(id::NOTIFY_HIDDEN, "", "", Ctl::Set)] },
 ];
 
@@ -379,7 +383,9 @@ fn render_row(
             gui.push_hit(sx0 - 8, y + 4, sx1 - sx0 + 16, rh - 8, act);
         }
         Ctl::Seg(labels) => {
-            let sw = (cw / 2).min(80 * labels.len() as i32 + 8).max(160);
+            let max_lbl = labels.iter().map(|l| g.measure(0, 12, l.as_bytes())).max().unwrap_or(60);
+            let need = (max_lbl + 22) * labels.len() as i32 + 8;
+            let sw = need.max(80 * labels.len() as i32 + 8).min(cw / 2 + 64).max(160);
             let mut bytes: [&[u8]; 6] = [b""; 6];
             let n = labels.len().min(6);
             for (b, l) in bytes.iter_mut().zip(labels) { *b = l.as_bytes(); }
@@ -532,6 +538,7 @@ mod tests {
                     let k = sex_config::key(r.key).unwrap_or_else(|| panic!("no key {}", r.key));
                     let fits = match (r.ctl, k.kind) {
                         (Ctl::Toggle, Kind::Bool) | (Ctl::Slider(..), Kind::Int { .. }) | (Ctl::Menu, Kind::Choice(_)) | (Ctl::Set, Kind::Set(_)) => true,
+                        (Ctl::Seg(labels), Kind::Bool) => labels.len() == 2,
                         (Ctl::Seg(labels), Kind::Choice(names)) => labels.len() == names.len(),
                         (Ctl::Seg(labels), Kind::Int { min, max }) => labels.len() as i32 == max - min + 1,
                         _ => false,
@@ -540,12 +547,40 @@ mod tests {
                 }
             }
         }
-        // The pointer keys live on Trackpad & Mouse.
+        // The pointer keys live on Trackpad & Mouse; window mode & title bars live on Desktop.
         for k in [id::TRACKPAD_SPEED, id::TRACKPAD_ACCEL, id::SCROLL_SPEED, id::NATURAL_SCROLL, id::TAP_TO_CLICK, id::GESTURES, id::MOUSE_SPEED] {
             assert_eq!(pane_of(k), Some(SidebarView::Trackpad));
         }
+        assert_eq!(pane_of(id::WINDOWS_FLOAT_FREELY), Some(SidebarView::Desktop));
+        assert_eq!(pane_of(id::WINDOW_TITLE_BARS), Some(SidebarView::Desktop));
         assert_eq!(SidebarView::from_section("pointer", 4), SidebarView::Trackpad);
         assert_eq!(SidebarView::from_section("time", 6), SidebarView::DateTime);
+    }
+
+    #[test]
+    fn window_mode_title_bars_and_startup_controls_render_and_hit_test() {
+        let m = Model::new(Config::new());
+        let mut gui = GuiState::new();
+        frame(&mut gui, &m, SidebarView::Desktop);
+        // Both Window Mode (Auto-Tile / Float Freely) and Title Bars (Borderless / Title Bars) emit SetSettingValue hits.
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOWS_FLOAT_FREELY, 0)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOWS_FLOAT_FREELY, 1)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOW_TITLE_BARS, 0)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOW_TITLE_BARS, 1)));
+
+        // Appearance pane also exposes Window Mode & Title Bars quick controls.
+        frame(&mut gui, &m, SidebarView::Appearance);
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOWS_FLOAT_FREELY, 1)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOW_TITLE_BARS, 0)));
+
+        // Open at Login has Tether & Spindle ticked ON by default and exposes ToggleSetBit hits for both.
+        let tether_idx = sex_config::program_index(b"tether").unwrap() as u8;
+        let spindle_idx = sex_config::program_index(b"spindle").unwrap() as u8;
+        assert!(m.values.holds(id::STARTUP, tether_idx as usize));
+        assert!(m.values.holds(id::STARTUP, spindle_idx as usize));
+        frame(&mut gui, &m, SidebarView::Apps);
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ToggleSetBit(id::STARTUP, tether_idx)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ToggleSetBit(id::STARTUP, spindle_idx)));
     }
 
     #[test]

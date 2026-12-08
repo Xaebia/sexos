@@ -190,8 +190,11 @@ pub mod id {
 /// `notifications.hidden`. Append-only, at most 31.
 pub const PROGRAMS: &[&str] = &[
     "jot", "loom", "mesh", "abacus", "gaze", "qupid", "vellum", "date", "quil", "gossip", "chastity",
-    "tether", "tailor", "swingers", "tatami", "sexshop", "kaleidoscope", "flash", "aftercare",
+    "tether", "tailor", "swingers", "tatami", "sexshop", "kaleidoscope", "flash", "aftercare", "spindle",
 ];
+/// Default bitmask for `startup.programs`: `tether` (index 11) and `spindle` (index 19),
+/// matching the apps the Shell starts at login by default so Settings reflects the truth.
+pub const DEFAULT_STARTUP_MASK: i32 = (1 << 11) | (1 << 19);
 /// The place of a program store name in [`PROGRAMS`].
 pub fn program_index(name: &[u8]) -> Option<usize> { PROGRAMS.iter().position(|p| p.as_bytes() == name) }
 
@@ -321,7 +324,7 @@ pub const KEYS: &[Key] = &[
     Key { id: id::OPEN_VIDEO, name: "open.video", label: "Open videos with", kind: Kind::Choice(VIDEO_PROGRAMS), default: 0 },
     Key { id: id::OPEN_AUDIO, name: "open.audio", label: "Open music with", kind: Kind::Choice(AUDIO_PROGRAMS), default: 0 },
     Key { id: id::OPEN_PAGE, name: "open.page", label: "Open web pages with", kind: Kind::Choice(PAGE_PROGRAMS), default: 0 },
-    Key { id: id::STARTUP, name: "startup.programs", label: "Start at login", kind: Kind::Set(PROGRAMS), default: 0 },
+    Key { id: id::STARTUP, name: "startup.programs", label: "Start at login", kind: Kind::Set(PROGRAMS), default: DEFAULT_STARTUP_MASK },
     Key { id: id::SHORTCUT_LAUNCHER, name: "shortcuts.launcher", label: "Launcher (Super+D)", kind: Kind::Choice(SHORTCUT_KEYS), default: 0 },
     Key { id: id::SHORTCUT_TERMINAL, name: "shortcuts.terminal", label: "Terminal (Super+Enter)", kind: Kind::Choice(SHORTCUT_KEYS), default: 0 },
     Key { id: id::SHORTCUT_OVERVIEW, name: "shortcuts.overview", label: "Overview (Super+W)", kind: Kind::Choice(SHORTCUT_KEYS), default: 0 },
@@ -682,8 +685,21 @@ mod tests {
         assert!(PROGRAMS.len() <= 31);
         let mut c = Config::new();
         let mut buf = [0u8; TEXT_MAX];
+        let tether = program_index(b"tether").unwrap();
+        let spindle = program_index(b"spindle").unwrap();
+        assert_eq!(c.value(id::STARTUP), DEFAULT_STARTUP_MASK);
+        assert!(c.holds(id::STARTUP, tether) && c.holds(id::STARTUP, spindle));
         let n = c.write(&mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().contains("[startup]\nprograms = []\n"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().contains("[startup]\nprograms = [\"tether\", \"spindle\"]\n"));
+        // Unticking both persists an empty list and overrides the default on read-back.
+        c.set(id::STARTUP, 0).unwrap();
+        let n_empty = c.write(&mut buf).unwrap();
+        let empty_text = core::str::from_utf8(&buf[..n_empty]).unwrap();
+        assert!(empty_text.contains("[startup]\nprograms = []\n"), "{empty_text}");
+        let mut opted_out = Config::new();
+        assert_eq!(opted_out.read(empty_text.as_bytes()).invalid, 0);
+        assert_eq!(opted_out.value(id::STARTUP), 0);
+        assert!(!opted_out.holds(id::STARTUP, tether) && !opted_out.holds(id::STARTUP, spindle));
         let mesh = program_index(b"mesh").unwrap();
         c.set(id::STARTUP, 1 | 1 << mesh).unwrap();
         c.set(id::NOTIFY_HIDDEN, 1 << program_index(b"abacus").unwrap()).unwrap();
@@ -709,6 +725,24 @@ mod tests {
             full.set(k.id, v).unwrap();
         }
         assert!(full.write(&mut buf).is_some());
+    }
+
+    #[test]
+    fn window_mode_and_title_bars_round_trip() {
+        let mut c = Config::new();
+        assert_eq!(c.value(id::WINDOW_TITLE_BARS), 1);
+        assert_eq!(c.value(id::WINDOWS_FLOAT_FREELY), 0);
+        c.set(id::WINDOW_TITLE_BARS, 0).unwrap();
+        c.set(id::WINDOWS_FLOAT_FREELY, 1).unwrap();
+        let mut buf = [0u8; TEXT_MAX];
+        let n = c.write(&mut buf).unwrap();
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.contains("window_title_bars = false\n"), "{text}");
+        assert!(text.contains("windows_float_freely = true\n"), "{text}");
+        let mut d = Config::new();
+        assert_eq!(d.read(text.as_bytes()).invalid, 0);
+        assert_eq!(d.value(id::WINDOW_TITLE_BARS), 0);
+        assert_eq!(d.value(id::WINDOWS_FLOAT_FREELY), 1);
     }
 
     #[test]

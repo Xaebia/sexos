@@ -33,6 +33,9 @@ pub(super) unsafe fn initialize() {
 /// While boot still owes Spindle, the Shell's idle wait wakes every 100 ms to try
 /// again: a free program row or the settings can come without any message to the Shell.
 pub(super) unsafe fn next_wake() -> Option<u64> { SPINDLE_PENDING.then_some(100) }
+/// True while boot_windows is still deciding or starting Spindle (so `startup::poll`
+/// lets Spindle open first without another startup window stealing initial focus).
+pub(super) unsafe fn spindle_pending() -> bool { SPINDLE_PENDING }
 
 /// A running Spindle program (the terminal, not Whorl), if any.
 unsafe fn spindle_running() -> bool {
@@ -58,6 +61,11 @@ pub(super) unsafe fn poll() {
             LAUNCH_ASKER.is_some() as u8, (RECORD_SPAWN_WANTED != 0) as u8, program_free_row().is_some() as u8, restricted_routes::busy() as u8);
     }
     if crate::lock::locked() || !crate::config_watch::current() { return; }
+    if !crate::startup::should_boot_spindle(crate::config_watch::value(sex_config::id::STARTUP)) {
+        SPINDLE_PENDING = false;
+        sex_pdx::serial_record!("[shell.boot.spindle] open=0 reason=disabled_in_settings");
+        return;
+    }
     if SPINDLE_SINCE == 0 { SPINDLE_SINCE = now.max(1); }
     // Someone already opened a window (or a restored session brought Spindle back).
     if (FOCUSED_SURFACE_ID != 0 && FOCUSED_SURFACE_ID != SURFACE_ID_SPINDLE) || spindle_running() {

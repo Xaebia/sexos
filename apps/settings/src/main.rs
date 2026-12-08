@@ -1576,11 +1576,7 @@ pub extern "C" fn _start() -> ! {
                             UiAction::ToggleDotfilesAutoSync => {
                                 gui.updates.config.auto_sync = !gui.updates.config.auto_sync;
                                 sex_pdx::serial_record!("[settings.dotfiles.autosync] enabled={}", gui.updates.config.auto_sync as u8);
-                                m.say(if gui.updates.config.auto_sync {
-                                    "Dotfiles auto-sync enabled (click Save Config to persist)."
-                                } else {
-                                    "Dotfiles auto-sync disabled (click Save Config to persist)."
-                                });
+                                let _ = save_dotfiles_config(&mut window, gui, &mut m);
                             }
                             UiAction::WifiScan => {
                                 let _ = wifi_rpc(sex_pdx::wifi_status::SCAN, 0, 0);

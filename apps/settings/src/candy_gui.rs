@@ -2099,7 +2099,44 @@ fn render_appearance(
         UiAction::ToggleAnimations,
         true,
     );
-    y += 118;
+    y += 110;
+
+    // Window Mode & Title Bars Card (live-synced with Desktop & Control Hub).
+    draw_noir_card(buf, w, h, x, y, cw, 118, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 12, b"Window mode", pal.text);
+    let float_idx = if m.values.value(id::WINDOWS_FLOAT_FREELY) != 0 { 1 } else { 0 };
+    draw_segmented(
+        buf,
+        w,
+        h,
+        g,
+        gui,
+        pal,
+        x + 14,
+        y + 28,
+        cw - 28,
+        &[b"Auto-Tile", b"Float Freely"],
+        float_idx,
+        |i| UiAction::SetSettingValue(id::WINDOWS_FLOAT_FREELY, i as i32),
+    );
+    fill_solid(buf, w, h, x + 14, y + 62, cw - 28, 1, pal.hairline);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 68, cw - 28, 12, b"Window title bars", pal.text);
+    let tb_idx = if m.values.value(id::WINDOW_TITLE_BARS) != 0 { 1 } else { 0 };
+    draw_segmented(
+        buf,
+        w,
+        h,
+        g,
+        gui,
+        pal,
+        x + 14,
+        y + 86,
+        cw - 28,
+        &[b"Borderless (Hyprland)", b"Title Bars (KDE)"],
+        tb_idx,
+        |i| UiAction::SetSettingValue(id::WINDOW_TITLE_BARS, i as i32),
+    );
+    y += 130;
 
     // One-click Noir Presets.
     draw_sans_bold(buf, w, h, g, x + 2, y, cw, 12, b"Presets", pal.text_dim);
