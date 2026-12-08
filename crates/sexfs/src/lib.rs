@@ -552,9 +552,19 @@ impl<'a, D: Device> Fs<'a, D> {
         self.shared = self.v2 && self.any_shared()?;
         self.scrub_from = None;
         if self.v2 && flags & FLAG_MAP != 0 && flags & FLAG_HEAL == 0 {
-            self.load_map()?;
-            // Nodes the map did not need are read later, between requests (`scrub_step`).
-            self.scrubbed = false;
+            if self.load_map().is_ok() {
+                // Nodes the map did not need are read later, between requests (`scrub_step`).
+                self.scrubbed = false;
+            } else {
+                // Saved free-space map failed validation or read: reset free-space state
+                // and fall back cleanly to walking the tree; rewrite the map on next commit.
+                self.reset_maps();
+                self.misplaced = 0;
+                self.heal_from = None;
+                self.walk_mark(root, 0, (None, None))?;
+                self.map_full = true;
+                self.scrubbed = true;
+            }
         } else {
             self.walk_mark(root, 0, (None, None))?;
             // Written whole at the next commit, from what the walk found.
@@ -636,16 +646,23 @@ impl<'a, D: Device> Fs<'a, D> {
     /// batches using unpinned slots of `self.mem.cache` as staging memory.
     ///
     /// Only valid nodes (matching magic, owner, and checksum) are admitted into the cache;
-    /// invalid or unreadable blocks are left uncached so `walk_mark`'s normal deterministic
-    /// traversal reports the exact `Error::Corrupt` / `Error::Io`.
+    /// invalid or unreadable blocks are left uncached so `walk_mark` / `load_map`'s normal
+    /// deterministic traversal reports the exact `Error::Corrupt` / `Error::Io`.
     fn prefetch_children(&mut self, parent_slot: usize) {
+        let c = count(&self.mem.cache[parent_slot]);
+        self.prefetch_children_range(parent_slot, 0, c);
+    }
+
+    pub(crate) fn prefetch_children_range(&mut self, parent_slot: usize, start: usize, end: usize) {
         let run_max = self.dev.run_blocks().min(WALK_SPAN_MAX);
         if run_max < 2 { return; }
 
         let mut children = [0u64; WALK_CHILDREN_MAX];
         let mut n = 0usize;
-        let c = count(&self.mem.cache[parent_slot]).min(WALK_CHILDREN_MAX);
-        for i in 0..c {
+        let c = count(&self.mem.cache[parent_slot]);
+        let end = end.min(c);
+        for i in start..end {
+            if n >= WALK_CHILDREN_MAX { break; }
             let b = child_at(&self.mem.cache[parent_slot], i);
             if b < SB_SLOTS || b >= self.total || self.find_slot(b).is_some() { continue; }
             children[n] = b;

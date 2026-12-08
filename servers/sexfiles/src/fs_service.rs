@@ -128,7 +128,12 @@ pub fn heal_idle() {
             heal.0 += 1;
             heal.1 += moved;
             if moved != 0 { forget_stats(None); }
-            if done { sex_pdx::serial_record!("[files.fs.healed] steps={} moved={}", heal.0, heal.1); }
+            if done {
+                sex_pdx::serial_record!("[files.fs.healed] steps={} moved={}", heal.0, heal.1);
+                if fs.version() == 1 && fs.misplaced() == 0 {
+                    settle_format(fs);
+                }
+            }
             else if heal.0.is_power_of_two() { sex_pdx::serial_record!("[files.fs.heal.progress] steps={} moved={} misplaced_at_mount={}", heal.0, heal.1, found); }
         }
         Err(e) => {
@@ -825,16 +830,33 @@ static mut NEEDS_MEDIA_SEED: bool = false;
 /// the disk after that, so the file is made only once both boot slots carry format 2.
 const UPGRADE_MARK: &[u8] = b"/system/sexfs.upgrade";
 
-/// Right after mounting: a format 1 disk is upgraded when asked (UPGRADE_MARK); a format 2
-/// disk whose last commit could not vouch for its free-space map (so the mount walked the
+/// Right after mounting: a clean format 1 disk is upgraded automatically in place to
+/// format 2 (`FLAG_MAP`) so subsequent mounts load the persisted free-space map in a few
+/// batched `read_run` commands instead of walking the entire B+tree. A format 2 disk
+/// whose last commit could not vouch for its free-space map (so the mount walked the
 /// tree) saves the map it found now, so the next start reads it instead.
 fn settle_format(fs: &mut Fs<'static, Disk>) {
     if fs.version() == 1 {
-        if fs.open(UPGRADE_MARK).is_err() { return; }
-        let done = fs.upgrade().and_then(|_| fs.remove_path(UPGRADE_MARK)).and_then(|_| fs.commit());
+        if fs.misplaced() != 0 {
+            sex_pdx::serial_record!("[files.fs.upgrade.deferred] misplaced={}", fs.misplaced());
+            return;
+        }
+        let had_mark = fs.open(UPGRADE_MARK).is_ok();
+        let done = fs
+            .upgrade()
+            .and_then(|_| if had_mark { fs.remove_path(UPGRADE_MARK) } else { Ok(()) })
+            .and_then(|_| fs.commit());
         match done {
-            Ok(()) => sex_pdx::serial_record!("[files.fs.upgraded] format={} free={}", fs.version(), fs.statfs().free),
-            Err(e) => { let _ = fs.rollback(); sex_pdx::serial_record!("[files.fs.upgrade.failed] error={:?}", e); }
+            Ok(()) => sex_pdx::serial_record!(
+                "[files.fs.upgraded] format={} generation={} free={}",
+                fs.version(),
+                fs.statfs().generation,
+                fs.statfs().free
+            ),
+            Err(e) => {
+                let _ = fs.rollback();
+                sex_pdx::serial_record!("[files.fs.upgrade.failed] error={:?}", e);
+            }
         }
         return;
     }
