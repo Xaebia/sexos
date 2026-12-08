@@ -7,6 +7,10 @@ use std::sync::Mutex;
 mod production_store;
 #[path = "../crates/sex-pdx/src/program_store.rs"]
 pub mod program_store;
+#[path = "../crates/sex-pdx/src/app_permissions.rs"]
+pub mod app_permissions;
+#[path = "../crates/sex-pdx/src/spotlight.rs"]
+pub mod spotlight;
 // Finite single-writer backend: this fixture exercises image loading, not admission.
 mod restricted_image {
     pub struct Writer;
@@ -143,6 +147,9 @@ mod fs_service {
     }
     pub fn read_media_program(_: &[u8], _: &mut [u8], _: bool) -> Program {
         Program::Absent
+    }
+    pub fn read_own(_: &[u8], _: &mut [u8]) -> Option<usize> {
+        None
     }
     include!(env!("RECORDING_IMAGE_LOADER_SOURCE"));
     pub fn seed() {
