@@ -168,6 +168,7 @@ static VkResult probe_run_nak_compile(const struct nv_device_info *dev_info)
         goto out;
     probe_logf("step=nak_sub phase=lower_io");
 
+    NIR_PASS(_, nir, nir_lower_returns);
     NIR_PASS(_, nir, nir_lower_io_to_temporaries,
              nir_shader_get_entrypoint(nir), true, false);
     NIR_PASS(_, nir, nir_shader_intrinsics_pass,
