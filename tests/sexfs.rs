@@ -30,7 +30,7 @@ impl Device for Disk {
             }
             self.held = Some((at, data));
         }
-        self.read_run(first, out)?; self.data_bytes += out.len() as u64; Ok(())
+        self.read_run_raw(first, out)?; self.data_bytes += out.len() as u64; Ok(())
     }
     fn read_data_ahead(&mut self, first: u64, out: &mut [u8], ahead: usize) -> std::result::Result<(), ()> {
         if !self.ahead_on || self.held.as_ref().is_some_and(|(at, d)| first >= *at && first + (out.len() / BLOCK) as u64 <= at + (d.len() / BLOCK) as u64) {
@@ -55,11 +55,12 @@ impl Device for Disk {
     }
     // Every other read uses the one shared buffer in Files, so it drops what was held.
     fn read_run(&mut self, first: u64, out: &mut [u8]) -> std::result::Result<(), ()> {
-        assert!(out.len() % BLOCK == 0 && out.len() / BLOCK <= self.runs.max(1));
-        self.run_cmds += 1;
-        self.held = None;
-        for (i, c) in out.chunks_exact_mut(BLOCK).enumerate() { self.raw(first + i as u64, c.try_into().unwrap())?; }
-        Ok(())
+        let n = (out.len() / BLOCK) as u64;
+        self.meta_reads += n;
+        if let Some(log) = self.read_log.as_mut() {
+            for i in 0..n { log.push(first + i); }
+        }
+        self.read_run_raw(first, out)
     }
     fn read(&mut self, block: u64, out: &mut [u8; BLOCK]) -> std::result::Result<(), ()> {
         self.held = None;
@@ -85,6 +86,13 @@ impl Device for Disk {
 }
 impl Disk {
     fn new(size: u64) -> Self { Disk { size, ..Default::default() } }
+    fn read_run_raw(&mut self, first: u64, out: &mut [u8]) -> std::result::Result<(), ()> {
+        assert!(out.len() % BLOCK == 0 && out.len() / BLOCK <= self.runs.max(1));
+        self.run_cmds += 1;
+        self.held = None;
+        for (i, c) in out.chunks_exact_mut(BLOCK).enumerate() { self.raw(first + i as u64, c.try_into().unwrap())?; }
+        Ok(())
+    }
     fn raw(&self, block: u64, out: &mut [u8; BLOCK]) -> std::result::Result<(), ()> {
         if self.fail_reads { return Err(()); }
         if let Some((_, b)) = self.volatile.iter().rev().find(|(i, _)| *i == block) { *out = **b; return Ok(()); }
