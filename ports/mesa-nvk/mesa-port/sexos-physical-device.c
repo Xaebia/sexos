@@ -5,6 +5,7 @@
 #include "nvk_instance.h"
 #include "nvkmd_sexos.h"
 
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/mesa-sha1.h"
 #include "util/os_misc.h"
