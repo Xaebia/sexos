@@ -70,7 +70,8 @@ def path(p):
     '[package]\nname="sexos_mesa_crt"\nversion="0.0.0"\nedition="2021"\n'
     '[lib]\ncrate-type=["staticlib"]\npath=' + path(here/'crt.rs') +
     '\n[dependencies]\nsex-std={path=' + path(repo/'crates/sex-std') + '}\n'
-    'sex-libc={path=' + path(repo/'crates/sex-libc') + '}\n')
+    'sex-libc={path=' + path(repo/'crates/sex-libc') + '}\n'
+    'sex-pdx={path=' + path(repo/'crates/sex-pdx') + '}\n')
 (out/'Cargo.toml').write_text('[workspace]\nresolver="2"\nmembers=["bitview", "crt"]\n')
 PYCRT
 # Use the integration branch's locked versions when resolving the runtime.

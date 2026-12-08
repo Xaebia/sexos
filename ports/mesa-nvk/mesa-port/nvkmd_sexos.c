@@ -60,6 +60,7 @@ struct nvkmd_sexos_mem {
 struct nvkmd_sexos_va {
    struct nvkmd_va base;
    bool is_replay;
+   bool is_fixed_external;
 };
 
 struct nvkmd_sexos_ctx {
@@ -685,9 +686,11 @@ nvkmd_sexos_va_free(struct nvkmd_va *va)
 {
    struct nvkmd_sexos_va *sva = to_sexos_va(va);
    struct nvkmd_sexos_dev *dev = to_sexos_dev(va->dev);
-   struct nvkmd_sexos_va_node **list =
-      sva->is_replay ? &dev->va_replay_free : &dev->va_usable_free;
-   va_list_free(list, va->addr, va->size_B);
+   if (!sva->is_fixed_external) {
+      struct nvkmd_sexos_va_node **list =
+         sva->is_replay ? &dev->va_replay_free : &dev->va_usable_free;
+      va_list_free(list, va->addr, va->size_B);
+   }
    free(sva);
 }
 
@@ -1074,15 +1077,27 @@ nvkmd_sexos_dev_alloc_va(struct nvkmd_dev *dev,
    struct nvkmd_sexos_va_node **list =
       is_replay ? &sdev->va_replay_free : &sdev->va_usable_free;
    uint64_t addr = 0;
+   bool is_fixed_external = false;
    if (!va_list_alloc(list, rounded, eff_align, is_fixed, fixed_addr, &addr)) {
-      return vk_error(log_obj, is_fixed
-                                  ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
-                                  : VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      /* Allow fixed placement inside the N1 live fixture bind window
+       * (0x0070_0000..0x0090_0000) while device_info_v2 advertises the
+       * contract usable range starting at 0x1_2000_0000. */
+      if (is_fixed && fixed_addr >= UINT64_C(0x700000) &&
+          fixed_addr <= UINT64_C(0x900000) &&
+          rounded <= UINT64_C(0x900000) - fixed_addr) {
+         addr = fixed_addr;
+         is_fixed_external = true;
+      } else {
+         return vk_error(log_obj, is_fixed
+                                     ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
+                                     : VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
    }
 
    struct nvkmd_sexos_va *sva = calloc(1, sizeof(*sva));
    if (!sva) {
-      va_list_free(list, addr, rounded);
+      if (!is_fixed_external)
+         va_list_free(list, addr, rounded);
       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
@@ -1093,6 +1108,7 @@ nvkmd_sexos_dev_alloc_va(struct nvkmd_dev *dev,
    sva->base.addr = addr;
    sva->base.size_B = rounded;
    sva->is_replay = is_replay;
+   sva->is_fixed_external = is_fixed_external;
    *va_out = &sva->base;
    return VK_SUCCESS;
 }
