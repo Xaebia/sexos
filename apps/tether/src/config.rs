@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Pure `tether.cfg` parser and agent table, kept free of SexOS syscalls so it
-//! can be unit-tested on the host.
+//! Pure `tether.cfg` parser, agent table, and early-boot auto-connect state machine,
+//! kept free of SexOS syscalls so it can be unit-tested on the host.
 
 #[cfg(test)]
 extern crate alloc;
@@ -8,6 +8,17 @@ extern crate alloc;
 use alloc::string::String;
 use tether_proto::frame::DEFAULT_PORT;
 use tether_proto::rpc::CapabilityMode;
+
+/// Retry `tether.cfg` every 1s during early boot in case Tether launched before NVMe/`sexfiles` mounted `/data/tether`.
+pub const CONFIG_RETRY_INTERVAL_TICKS: u64 = 1_000;
+/// Stop retrying `tether.cfg` after 60s of Tether runtime if the user genuinely has no config file.
+pub const CONFIG_RETRY_DEADLINE_TICKS: u64 = 60_000;
+/// Delay between automatic reconnect attempts when disconnected.
+pub const RECONNECT_INTERVAL_TICKS: u64 = 3_000;
+/// Tear down a stalled TCP/DNS/pre-Wi-Fi `Connecting` socket after 6s so auto-reconnect retries.
+pub const CONNECT_TIMEOUT_TICKS: u64 = 6_000;
+/// Tear down a stalled post-TCP handshake stage (`WaitingHello` / `WaitingChallenge` / `WaitingAuthOk`) after 6s.
+pub const HANDSHAKE_TIMEOUT_TICKS: u64 = 6_000;
 
 /// The agents the host bridge can run behind ACP (`tether/agent`): its own names, and
 /// what the toolbar shows. Antigravity (Gemini), Claude and Codex all drive SexOS through
@@ -17,6 +28,201 @@ pub const AGENTS: [(&str, &str); 3] = [
     ("claude", "Claude"),
     ("codex", "Codex"),
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnPhase {
+    Disconnected,
+    Connecting,
+    WaitingHello,
+    WaitingChallenge,
+    WaitingAuthOk,
+    Live,
+}
+
+impl ConnPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConnPhase::Disconnected => "disconnected",
+            ConnPhase::Connecting => "connecting",
+            ConnPhase::WaitingHello => "waiting_hello",
+            ConnPhase::WaitingChallenge => "waiting_challenge",
+            ConnPhase::WaitingAuthOk => "waiting_auth_ok",
+            ConnPhase::Live => "live",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigLoadErr {
+    Fs(u8),
+    InvalidUtf8,
+    EmptyHost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisconnectedAction {
+    None,
+    ConfigDeadlineExpired { elapsed_ms: u64, attempts: u32 },
+    RetryConfig { attempt: u32 },
+    Reconnect { elapsed_ms: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveTimeoutAction {
+    None,
+    SendPing,
+    HeartbeatTimeout { elapsed_ms: u64 },
+    PhaseTimeout { phase: ConnPhase, elapsed_ms: u64 },
+}
+
+/// Pure early-boot config-retry and auto-reconnect state machine.
+pub struct AutoConnectState {
+    pub config_pending: bool,
+    pub config_retry_start_tick: u64,
+    pub last_config_retry_tick: u64,
+    pub config_retry_attempts: u32,
+    pub cli_cap_override: Option<CapabilityMode>,
+    pub cli_pin_override: Option<String>,
+    pub auto_reconnect: bool,
+    pub last_reconnect_tick: u64,
+    pub phase: ConnPhase,
+    pub phase_since_tick: u64,
+    pub last_ping_tick: u64,
+    pub last_rx_tick: u64,
+}
+
+impl AutoConnectState {
+    pub fn new(
+        now: u64,
+        has_host: bool,
+        has_cli_host: bool,
+        cli_cap_override: Option<CapabilityMode>,
+        cli_pin_override: Option<String>,
+    ) -> Self {
+        Self {
+            // Keep retrying `tether.cfg` whenever we still have no host and no explicit CLI host.
+            config_pending: !has_host && !has_cli_host,
+            config_retry_start_tick: now,
+            last_config_retry_tick: now,
+            config_retry_attempts: 0,
+            cli_cap_override,
+            cli_pin_override,
+            auto_reconnect: has_host,
+            last_reconnect_tick: now,
+            phase: ConnPhase::Disconnected,
+            phase_since_tick: now,
+            last_ping_tick: now,
+            last_rx_tick: now,
+        }
+    }
+
+    /// Never overwrite `tether.cfg` at startup with an empty host (e.g. when launched
+    /// with flag-only CLI args like `--full` before `sexfiles` finishes mounting).
+    pub fn should_save_startup_config(has_host: bool, has_cli_override: bool) -> bool {
+        has_host && has_cli_override
+    }
+
+    pub fn on_config_loaded(&mut self, now: u64, has_host: bool) {
+        if has_host {
+            self.config_pending = false;
+            self.auto_reconnect = true;
+            self.last_reconnect_tick = now;
+        }
+    }
+
+    pub fn on_manual_connect(&mut self, now: u64, has_host: bool) {
+        self.config_pending = false;
+        self.auto_reconnect = has_host;
+        self.last_reconnect_tick = now;
+    }
+
+    pub fn on_phase_change(&mut self, now: u64, next: ConnPhase) {
+        self.phase = next;
+        self.phase_since_tick = now;
+        match next {
+            ConnPhase::Live => {
+                self.last_rx_tick = now;
+                self.last_ping_tick = now;
+            }
+            ConnPhase::Disconnected => {
+                self.last_reconnect_tick = now;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn poll_disconnected(
+        &mut self,
+        now: u64,
+        has_host: bool,
+        kill_switch: bool,
+    ) -> DisconnectedAction {
+        if self.config_pending && !has_host {
+            let elapsed = now.saturating_sub(self.config_retry_start_tick);
+            if elapsed >= CONFIG_RETRY_DEADLINE_TICKS {
+                self.config_pending = false;
+                return DisconnectedAction::ConfigDeadlineExpired {
+                    elapsed_ms: elapsed,
+                    attempts: self.config_retry_attempts,
+                };
+            }
+            if now.saturating_sub(self.last_config_retry_tick) >= CONFIG_RETRY_INTERVAL_TICKS {
+                self.last_config_retry_tick = now;
+                self.config_retry_attempts = self.config_retry_attempts.saturating_add(1);
+                return DisconnectedAction::RetryConfig {
+                    attempt: self.config_retry_attempts,
+                };
+            }
+            return DisconnectedAction::None;
+        }
+        if self.auto_reconnect && has_host && !kill_switch {
+            let elapsed = now.saturating_sub(self.last_reconnect_tick);
+            if elapsed >= RECONNECT_INTERVAL_TICKS {
+                self.last_reconnect_tick = now;
+                return DisconnectedAction::Reconnect {
+                    elapsed_ms: elapsed,
+                };
+            }
+        }
+        DisconnectedAction::None
+    }
+
+    pub fn poll_active_timeout(
+        &mut self,
+        now: u64,
+        heartbeat_interval: u64,
+        heartbeat_timeout: u64,
+    ) -> ActiveTimeoutAction {
+        if self.phase == ConnPhase::Live {
+            let rx_elapsed = now.saturating_sub(self.last_rx_tick);
+            if rx_elapsed >= heartbeat_timeout {
+                return ActiveTimeoutAction::HeartbeatTimeout {
+                    elapsed_ms: rx_elapsed,
+                };
+            }
+            if now.saturating_sub(self.last_ping_tick) >= heartbeat_interval {
+                self.last_ping_tick = now;
+                return ActiveTimeoutAction::SendPing;
+            }
+            return ActiveTimeoutAction::None;
+        }
+        if self.phase != ConnPhase::Disconnected {
+            let limit = if self.phase == ConnPhase::Connecting {
+                CONNECT_TIMEOUT_TICKS
+            } else {
+                HANDSHAKE_TIMEOUT_TICKS
+            };
+            let elapsed = now.saturating_sub(self.phase_since_tick);
+            if elapsed >= limit {
+                return ActiveTimeoutAction::PhaseTimeout {
+                    phase: self.phase,
+                    elapsed_ms: elapsed,
+                };
+            }
+        }
+        ActiveTimeoutAction::None
+    }
+}
 
 pub fn parse_config(text: &str) -> (String, u16, Option<String>, CapabilityMode, usize) {
     let mut host = String::new();
@@ -122,5 +328,130 @@ mod tests {
         assert_eq!(pin.as_deref(), Some("654321"));
         assert_eq!(cap, CapabilityMode::FullControl);
         assert_eq!(agent, 2);
+    }
+
+    #[test]
+    fn late_config_at_10s_and_late_wifi_at_15s_autoconnects() {
+        // Boot at t=2ms: sexfiles not mounted yet, so host is empty.
+        let mut ac = AutoConnectState::new(2, false, false, None, None);
+        assert!(ac.config_pending);
+        assert!(!ac.auto_reconnect);
+
+        // Retries every 1s until t=10s when tether.cfg becomes readable.
+        for sec in 1..10u64 {
+            let t = 2 + sec * 1_000;
+            assert_eq!(
+                ac.poll_disconnected(t, false, false),
+                DisconnectedAction::RetryConfig { attempt: sec as u32 }
+            );
+            // Still no host (empty/fs err): config_pending stays true.
+            assert!(ac.config_pending);
+        }
+
+        // At t=10,002ms: config retry triggers and loads host.
+        assert_eq!(
+            ac.poll_disconnected(10_002, false, false),
+            DisconnectedAction::RetryConfig { attempt: 10 }
+        );
+        ac.on_config_loaded(10_002, true);
+        assert!(!ac.config_pending);
+        assert!(ac.auto_reconnect);
+
+        // App dials immediately at t=10,002ms, but Wi-Fi isn't up yet.
+        ac.on_phase_change(10_002, ConnPhase::Connecting);
+        // At t=15,500ms (still < 6s connect timeout): Wi-Fi DHCP finishes and TCP connects!
+        assert_eq!(
+            ac.poll_active_timeout(15_500, 10_000, 45_000),
+            ActiveTimeoutAction::None
+        );
+        ac.on_phase_change(15_500, ConnPhase::WaitingHello);
+        // At t=16,100ms (would have tripped old 6s timeout from 10,002ms!):
+        // phase_since_tick reset on WaitingHello so handshake is NOT killed!
+        assert_eq!(
+            ac.poll_active_timeout(16_100, 10_000, 45_000),
+            ActiveTimeoutAction::None
+        );
+
+        // Handshake completes at t=16,200ms.
+        ac.on_phase_change(16_200, ConnPhase::Live);
+        assert_eq!(ac.phase, ConnPhase::Live);
+    }
+
+    #[test]
+    fn stalled_connect_times_out_and_retries_every_3s_until_wifi_up() {
+        let mut ac = AutoConnectState::new(100, true, false, None, None);
+        ac.on_phase_change(100, ConnPhase::Connecting);
+
+        // At t=6,099ms: not timed out yet.
+        assert_eq!(
+            ac.poll_active_timeout(6_099, 10_000, 45_000),
+            ActiveTimeoutAction::None
+        );
+        // At t=6,100ms: 6s connect timeout fires.
+        assert_eq!(
+            ac.poll_active_timeout(6_100, 10_000, 45_000),
+            ActiveTimeoutAction::PhaseTimeout {
+                phase: ConnPhase::Connecting,
+                elapsed_ms: 6_000,
+            }
+        );
+        ac.on_phase_change(6_100, ConnPhase::Disconnected);
+
+        // Before 3s backoff: no reconnect yet.
+        assert_eq!(ac.poll_disconnected(9_099, true, false), DisconnectedAction::None);
+        // At 3s backoff (t=9,100ms): reconnect fires.
+        assert_eq!(
+            ac.poll_disconnected(9_100, true, false),
+            DisconnectedAction::Reconnect { elapsed_ms: 3_000 }
+        );
+    }
+
+    #[test]
+    fn relative_config_deadline_works_after_60s_uptime() {
+        // Tether restarted at t=120s uptime (past absolute 60s!).
+        let mut ac = AutoConnectState::new(120_000, false, false, None, None);
+        assert!(ac.config_pending);
+
+        // At t=121s: must retry, NOT expire immediately.
+        assert_eq!(
+            ac.poll_disconnected(121_000, false, false),
+            DisconnectedAction::RetryConfig { attempt: 1 }
+        );
+        assert!(ac.config_pending);
+
+        // At t=180s (60s after Tether started): deadline expires cleanly.
+        assert_eq!(
+            ac.poll_disconnected(180_000, false, false),
+            DisconnectedAction::ConfigDeadlineExpired {
+                elapsed_ms: 60_000,
+                attempts: 1,
+            }
+        );
+        assert!(!ac.config_pending);
+    }
+
+    #[test]
+    fn flag_only_cli_override_preserves_config_pending_and_does_not_wipe_cfg() {
+        let ac = AutoConnectState::new(
+            10,
+            false,
+            false,
+            Some(CapabilityMode::FullControl),
+            None,
+        );
+        assert!(ac.config_pending);
+        assert!(!AutoConnectState::should_save_startup_config(false, true));
+        assert!(AutoConnectState::should_save_startup_config(true, true));
+        assert!(!AutoConnectState::should_save_startup_config(true, false));
+    }
+
+    #[test]
+    fn kill_switch_pauses_and_resumes_auto_reconnect() {
+        let mut ac = AutoConnectState::new(1_000, true, false, None, None);
+        assert_eq!(ac.poll_disconnected(5_000, true, true), DisconnectedAction::None);
+        assert_eq!(
+            ac.poll_disconnected(5_000, true, false),
+            DisconnectedAction::Reconnect { elapsed_ms: 4_000 }
+        );
     }
 }

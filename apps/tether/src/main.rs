@@ -20,7 +20,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use config::{parse_config, AGENTS};
+use config::{
+    parse_config, ActiveTimeoutAction, AutoConnectState, ConfigLoadErr, ConnPhase,
+    DisconnectedAction, AGENTS,
+};
 use sex_app::{files, launch, net, tray, Event, Window};
 use shibari::{Keeper, Knot, Owner};
 use tether_proto::acp::{
@@ -43,10 +46,6 @@ use ui::{
 const TRAY_ID: u8 = 0;
 const MAX_READ_BYTES: usize = 256 * 1024;
 const CONFIG_PATH: &[u8] = b"tether.cfg";
-/// Retry `tether.cfg` every 1s during early boot in case Tether launched before NVMe/`sexfiles` mounted `/data/tether`.
-const CONFIG_RETRY_INTERVAL_TICKS: u64 = 1_000;
-/// Stop retrying `tether.cfg` after 60s of uptime if the user genuinely has no config file.
-const CONFIG_RETRY_DEADLINE_TICKS: u64 = 60_000;
 /// Send a Ping every 10s so `sexnet`'s 30s smoltcp inactivity timeout never drops an idle link.
 const HEARTBEAT_INTERVAL_TICKS: u64 = 10_000;
 /// Tear down and reconnect if no frames arrive for 45s despite 10s pings.
@@ -82,30 +81,14 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     sex_pdx::task_finish(1);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConnPhase {
-    Disconnected,
-    Connecting,
-    WaitingHello,
-    WaitingChallenge,
-    WaitingAuthOk,
-    Live,
-}
-
 struct TetherApp {
     owner: Owner,
     host: String,
     port: u16,
     use_tls: bool,
-    auto_reconnect: bool,
-    config_pending: bool,
-    last_config_retry_tick: u64,
-    last_reconnect_tick: u64,
-    last_ping_tick: u64,
-    last_rx_tick: u64,
+    ac: AutoConnectState,
     vault: Keeper,
     pin_knot: Option<Knot>,
-    phase: ConnPhase,
     duplex: Option<net::Duplex>,
     decoder: FrameDecoder,
     rx_buf: Vec<u8>,
@@ -134,24 +117,23 @@ struct TetherApp {
 }
 
 impl TetherApp {
-    fn new(owner: Owner, host: String, port: u16, initial_pin: Option<String>) -> Self {
+    fn new(
+        owner: Owner,
+        host: String,
+        port: u16,
+        initial_pin: Option<String>,
+        ac: AutoConnectState,
+    ) -> Self {
         let mut vault = Keeper::new(sex_pdx::get_ticks() ^ 0x7E74_E202_0001, 8);
         let pin_knot = initial_pin.and_then(|p| vault.tie(owner, "tether.pin", p.as_bytes()).ok());
-        let auto_reconnect = !host.is_empty();
         Self {
             owner,
             host,
             port,
             use_tls: false,
-            auto_reconnect,
-            config_pending: false,
-            last_config_retry_tick: 0,
-            last_reconnect_tick: 0,
-            last_ping_tick: 0,
-            last_rx_tick: 0,
+            ac,
             vault,
             pin_knot,
-            phase: ConnPhase::Disconnected,
             duplex: None,
             decoder: FrameDecoder::new(true),
             rx_buf: Vec::new(),
@@ -186,7 +168,6 @@ impl TetherApp {
     }
 
     fn set_pin(&mut self, pin: &str) {
-        self.config_pending = false;
         if let Some(old) = self.pin_knot.take() {
             let _ = self.vault.untie(self.owner, old);
         }
@@ -233,7 +214,7 @@ impl TetherApp {
     fn update_tray(&self) {
         let (label, color, tip): (&[u8], u32, &[u8]) = if self.kill_switch {
             (b"TH!", 0x00F8_7171, b"Tether: KILL SWITCH ACTIVE")
-        } else if self.phase == ConnPhase::Live {
+        } else if self.ac.phase == ConnPhase::Live {
             match self.capability {
                 CapabilityMode::Observe => (b"TTH", 0x0038_BDF8, b"Tether: Connected (Observe)"),
                 CapabilityMode::Dev => (b"TH*", 0x00F5_B971, b"Tether: Connected (Dev)"),
@@ -251,6 +232,7 @@ impl TetherApp {
             self.status_line = String::from("No host configured. Type /connect 192.168.1.20 [PIN]");
             return;
         }
+        let now = sex_pdx::get_ticks();
         let mut first = Vec::new();
         first.extend_from_slice(&MAGIC);
         let hello = format!(
@@ -260,17 +242,32 @@ impl TetherApp {
         );
         Frame::control(FrameKind::Hello, hello.into_bytes()).encode(&mut first);
 
+        sex_pdx::serial_record!(
+            "[tether.autoconnect] event=dial host={} port={} tls={} tick={}",
+            self.host,
+            self.port,
+            self.use_tls as u8,
+            now
+        );
         match net::Duplex::start(window, &self.host, self.port, self.use_tls, first) {
             Ok(d) => {
                 self.duplex = Some(d);
                 self.decoder = FrameDecoder::new(true);
                 self.rx_buf.clear();
-                self.phase = ConnPhase::Connecting;
+                self.ac.on_phase_change(now, ConnPhase::Connecting);
                 self.status_line = format!("Connecting to {}:{}...", self.host, self.port);
                 self.push_console(format!("Dialing {}:{} (tls={})", self.host, self.port, self.use_tls));
             }
-            Err(_) => {
+            Err(e) => {
+                sex_pdx::serial_record!(
+                    "[tether.autoconnect] event=dial_err err={:?} host={} port={} tick={}",
+                    e,
+                    self.host,
+                    self.port,
+                    now
+                );
                 self.status_line = String::from("Connect failed (launch Tether with +net grant).");
+                self.push_console(format!("Duplex::start failed: {:?}", e));
                 self.push_chat("[err] Network grant unavailable. Launch from Spotlight or `run +net tether`.");
             }
         }
@@ -281,13 +278,12 @@ impl TetherApp {
         if let Some(mut d) = self.duplex.take() {
             d.close(window);
         }
-        self.phase = ConnPhase::Disconnected;
+        self.ac.on_phase_change(sex_pdx::get_ticks(), ConnPhase::Disconnected);
         self.decoder.clear();
         self.rx_buf.clear();
         self.uploads.clear();
         self.session_id.clear();
         self.approval = None;
-        self.last_reconnect_tick = sex_pdx::get_ticks();
         self.status_line = String::from("Disconnected.");
         self.update_tray();
     }
@@ -310,7 +306,7 @@ impl TetherApp {
         self.status_line = format!("Capability tier -> {}", self.capability.label());
         self.push_console(format!("Capability changed to {}", self.capability.label()));
         self.save_config(window);
-        if self.phase == ConnPhase::Live {
+        if self.ac.phase == ConnPhase::Live {
             self.send_frame(
                 window,
                 Frame::control(FrameKind::CapabilitySync, vec![self.capability as u8]),
@@ -395,7 +391,7 @@ impl TetherApp {
         self.status_line = format!("Agent -> {}", AGENTS[self.agent].1);
         self.push_chat(format!("Switching to {}...", AGENTS[self.agent].1));
         self.save_config(window);
-        if self.phase == ConnPhase::Live { self.start_agent(window); } else { self.agent_name = String::from(AGENTS[self.agent].1); }
+        if self.ac.phase == ConnPhase::Live { self.start_agent(window); } else { self.agent_name = String::from(AGENTS[self.agent].1); }
     }
 
     fn toggle_kill_switch(&mut self, window: &mut Window) {
@@ -409,7 +405,7 @@ impl TetherApp {
             self.status_line = String::from("Kill switch released.");
             self.push_chat("[kill] Kill switch released.");
         }
-        if self.phase == ConnPhase::Live {
+        if self.ac.phase == ConnPhase::Live {
             self.send_frame(
                 window,
                 Frame::control(FrameKind::KillSwitch, vec![self.kill_switch as u8]),
@@ -433,51 +429,108 @@ impl TetherApp {
     fn poll_network(&mut self, window: &mut Window) -> bool {
         let Some(d) = self.duplex.as_mut() else {
             let now = sex_pdx::get_ticks();
-            if self.config_pending && self.host.is_empty() {
-                if now >= CONFIG_RETRY_DEADLINE_TICKS {
-                    self.config_pending = false;
-                } else if now.saturating_sub(self.last_config_retry_tick) >= CONFIG_RETRY_INTERVAL_TICKS {
-                    self.last_config_retry_tick = now;
-                    if let Some((host, port, pin, cap, agent)) = load_config(window) {
-                        self.host = host;
-                        self.port = port;
-                        if let Some(p) = pin {
-                            self.set_pin(&p);
+            match self.ac.poll_disconnected(now, !self.host.is_empty(), self.kill_switch) {
+                DisconnectedAction::ConfigDeadlineExpired { elapsed_ms, attempts } => {
+                    sex_pdx::serial_record!(
+                        "[tether.autoconnect] event=config_deadline elapsed_ms={} attempts={} tick={}",
+                        elapsed_ms,
+                        attempts,
+                        now
+                    );
+                    return false;
+                }
+                DisconnectedAction::RetryConfig { attempt } => {
+                    match load_config(window) {
+                        Ok((host, port, pin, cap, agent)) => {
+                            self.host = host;
+                            self.port = port;
+                            let effective_pin = self.ac.cli_pin_override.take().or(pin);
+                            if let Some(p) = effective_pin {
+                                self.set_pin(&p);
+                            }
+                            let had_cli_cap = self.ac.cli_cap_override.is_some();
+                            self.capability = self.ac.cli_cap_override.take().unwrap_or(cap);
+                            self.agent = agent;
+                            self.agent_name = String::from(AGENTS[self.agent].1);
+                            self.ac.on_config_loaded(now, !self.host.is_empty());
+                            sex_pdx::serial_record!(
+                                "[tether.autoconnect] event=config_loaded attempt={} host={} port={} pin={} cap={} agent={} tick={}",
+                                attempt,
+                                self.host,
+                                self.port,
+                                self.pin_knot.is_some() as u8,
+                                self.capability.label(),
+                                AGENTS[self.agent].0,
+                                now
+                            );
+                            self.push_console(format!(
+                                "Loaded deferred tether.cfg (host={}:{}, cap={}, agent={})",
+                                self.host,
+                                self.port,
+                                self.capability.label(),
+                                AGENTS[self.agent].0
+                            ));
+                            if had_cli_cap {
+                                self.save_config(window);
+                            }
+                            self.update_tray();
+                            if !self.host.is_empty() {
+                                self.connect(window);
+                            }
+                            return true;
                         }
-                        self.capability = cap;
-                        self.agent = agent;
-                        self.agent_name = String::from(AGENTS[self.agent].1);
-                        self.auto_reconnect = !self.host.is_empty();
-                        self.config_pending = false;
-                        self.push_console(format!(
-                            "Loaded deferred tether.cfg (host={}:{}, cap={}, agent={})",
-                            self.host,
-                            self.port,
-                            self.capability.label(),
-                            AGENTS[self.agent].0
-                        ));
-                        self.update_tray();
-                        if !self.host.is_empty() {
-                            self.connect(window);
+                        Err(err) => {
+                            if attempt == 1 || attempt % 5 == 0 {
+                                match err {
+                                    ConfigLoadErr::Fs(code) => sex_pdx::serial_record!(
+                                        "[tether.autoconnect] event=config_retry attempt={} err=fs:{} tick={}",
+                                        attempt,
+                                        code,
+                                        now
+                                    ),
+                                    ConfigLoadErr::InvalidUtf8 => sex_pdx::serial_record!(
+                                        "[tether.autoconnect] event=config_retry attempt={} err=utf8 tick={}",
+                                        attempt,
+                                        now
+                                    ),
+                                    ConfigLoadErr::EmptyHost => sex_pdx::serial_record!(
+                                        "[tether.autoconnect] event=config_retry attempt={} err=empty_host tick={}",
+                                        attempt,
+                                        now
+                                    ),
+                                }
+                            }
+                            return false;
                         }
-                        return true;
                     }
                 }
-            }
-            if self.auto_reconnect && !self.host.is_empty() && !self.kill_switch {
-                if now.saturating_sub(self.last_reconnect_tick) >= 3_000 {
-                    self.last_reconnect_tick = now;
+                DisconnectedAction::Reconnect { elapsed_ms } => {
+                    sex_pdx::serial_record!(
+                        "[tether.autoconnect] event=reconnect_due host={} port={} elapsed_ms={} tick={}",
+                        self.host,
+                        self.port,
+                        elapsed_ms,
+                        now
+                    );
                     self.connect(window);
                     return true;
                 }
+                DisconnectedAction::None => return false,
             }
-            return false;
         };
         let mut changed = false;
+        let stage_before = d.stage();
         match d.poll(window, &mut self.rx_buf) {
             Ok(activity) => {
-                if self.phase == ConnPhase::Connecting && d.ready() {
-                    self.phase = ConnPhase::WaitingHello;
+                let stage_now = d.stage();
+                if self.ac.phase == ConnPhase::Connecting && d.ready() {
+                    let now = sex_pdx::get_ticks();
+                    self.ac.on_phase_change(now, ConnPhase::WaitingHello);
+                    sex_pdx::serial_record!(
+                        "[tether.autoconnect] event=phase from=connecting to=waiting_hello stage={} tick={}",
+                        stage_now,
+                        now
+                    );
                     self.status_line = String::from("Connected; handshaking with tether-bridge...");
                     changed = true;
                 }
@@ -491,10 +544,10 @@ impl TetherApp {
                     loop {
                         match self.decoder.next_frame() {
                             Ok(Some(frame)) => {
-                                self.last_rx_tick = sex_pdx::get_ticks();
+                                self.ac.last_rx_tick = sex_pdx::get_ticks();
                                 self.handle_frame(window, frame);
                                 changed = true;
-                                if self.phase == ConnPhase::Disconnected {
+                                if self.ac.phase == ConnPhase::Disconnected {
                                     return true;
                                 }
                             }
@@ -507,30 +560,51 @@ impl TetherApp {
                         }
                     }
                 }
-                if self.phase == ConnPhase::Live {
-                    let now = sex_pdx::get_ticks();
-                    if now.saturating_sub(self.last_rx_tick) >= HEARTBEAT_TIMEOUT_TICKS {
+                let now = sex_pdx::get_ticks();
+                match self.ac.poll_active_timeout(now, HEARTBEAT_INTERVAL_TICKS, HEARTBEAT_TIMEOUT_TICKS) {
+                    ActiveTimeoutAction::HeartbeatTimeout { elapsed_ms } => {
+                        sex_pdx::serial_record!(
+                            "[tether.autoconnect] event=heartbeat_timeout elapsed_ms={} tick={}",
+                            elapsed_ms,
+                            now
+                        );
                         self.push_console("Heartbeat timeout (45s idle); reconnecting.");
                         self.disconnect(window);
                         return true;
                     }
-                    if now.saturating_sub(self.last_ping_tick) >= HEARTBEAT_INTERVAL_TICKS {
-                        self.last_ping_tick = now;
+                    ActiveTimeoutAction::SendPing => {
                         self.send_frame(window, Frame::heartbeat_ping(now));
                     }
-                } else {
-                    // Tear down stalled pre-Wi-Fi Connecting/handshake sockets after 6s so
-                    // auto_reconnect retries once DHCP/Wi-Fi is up.
-                    let now = sex_pdx::get_ticks();
-                    if now.saturating_sub(self.last_reconnect_tick) >= 6_000 {
-                        self.push_console("Connect/handshake timeout (6s); retrying.");
+                    ActiveTimeoutAction::PhaseTimeout { phase, elapsed_ms } => {
+                        let stage = self.duplex.as_ref().map(|d| d.stage()).unwrap_or("none");
+                        sex_pdx::serial_record!(
+                            "[tether.autoconnect] event=timeout phase={} stage={} elapsed_ms={} tick={}",
+                            phase.as_str(),
+                            stage,
+                            elapsed_ms,
+                            now
+                        );
+                        self.push_console(format!(
+                            "Connect/handshake timeout ({} stage={}); retrying.",
+                            phase.as_str(),
+                            stage
+                        ));
                         self.disconnect(window);
                         return true;
                     }
+                    ActiveTimeoutAction::None => {}
                 }
                 changed || activity
             }
             Err(e) => {
+                let now = sex_pdx::get_ticks();
+                sex_pdx::serial_record!(
+                    "[tether.autoconnect] event=poll_err err={:?} phase={} stage={} tick={}",
+                    e,
+                    self.ac.phase.as_str(),
+                    stage_before,
+                    now
+                );
                 self.push_console(format!("Connection closed by host ({:?}).", e));
                 self.disconnect(window);
                 true
@@ -541,7 +615,8 @@ impl TetherApp {
     fn handle_frame(&mut self, window: &mut Window, frame: Frame) {
         match frame.kind {
             FrameKind::Hello => {
-                self.phase = ConnPhase::WaitingChallenge;
+                let now = sex_pdx::get_ticks();
+                self.ac.on_phase_change(now, ConnPhase::WaitingChallenge);
                 self.push_console("Host Hello received.");
             }
             FrameKind::AuthChallenge => {
@@ -549,7 +624,7 @@ impl TetherApp {
                     self.nonce.copy_from_slice(&frame.payload);
                     let pin = self.current_pin();
                     let tag = compute_auth_tag(&pin, &self.nonce, b"sexos-client");
-                    self.phase = ConnPhase::WaitingAuthOk;
+                    self.ac.on_phase_change(sex_pdx::get_ticks(), ConnPhase::WaitingAuthOk);
                     self.send_frame(window, Frame::control(FrameKind::AuthResponse, tag.to_vec()));
                 } else {
                     self.disconnect(window);
@@ -567,9 +642,15 @@ impl TetherApp {
                     }
                 }
                 let now = sex_pdx::get_ticks();
-                self.last_rx_tick = now;
-                self.last_ping_tick = now;
-                self.phase = ConnPhase::Live;
+                self.ac.on_phase_change(now, ConnPhase::Live);
+                sex_pdx::serial_record!(
+                    "[tether.autoconnect] event=live host={} port={} cap={} agent={} tick={}",
+                    self.host,
+                    self.port,
+                    self.capability.label(),
+                    AGENTS[self.agent].0,
+                    now
+                );
                 self.status_line = format!("Paired & live with {}:{}", self.host, self.port);
                 self.push_console(format!("Authenticated! Initializing {} ACP session...", AGENTS[self.agent].1));
                 self.update_tray();
@@ -577,6 +658,11 @@ impl TetherApp {
             }
             FrameKind::AuthErr => {
                 let msg = String::from_utf8_lossy(&frame.payload).into_owned();
+                sex_pdx::serial_record!(
+                    "[tether.autoconnect] event=auth_err msg={} tick={}",
+                    msg,
+                    sex_pdx::get_ticks()
+                );
                 self.push_chat(format!("[err] Pairing rejected: {}", msg));
                 self.disconnect(window);
             }
@@ -1287,8 +1373,7 @@ impl TetherApp {
             if let Some(pin) = parts.next() {
                 self.set_pin(pin);
             }
-            self.config_pending = false;
-            self.auto_reconnect = !self.host.is_empty();
+            self.ac.on_manual_connect(sex_pdx::get_ticks(), !self.host.is_empty());
             self.save_config(window);
             self.connect(window);
             return;
@@ -1312,7 +1397,7 @@ impl TetherApp {
         }
 
         self.push_chat(format!("You: {}", text));
-        if self.phase != ConnPhase::Live {
+        if self.ac.phase != ConnPhase::Live {
             self.push_chat("[err] Not connected to tether-bridge. Run `/connect HOST PIN` first.");
             return;
         }
@@ -1330,7 +1415,7 @@ impl TetherApp {
     fn handle_action(&mut self, window: &mut Window, action: HitAction) {
         match action {
             HitAction::ToggleConnect => {
-                if self.phase == ConnPhase::Disconnected {
+                if self.ac.phase == ConnPhase::Disconnected {
                     self.connect(window);
                 } else {
                     self.disconnect(window);
@@ -1379,7 +1464,7 @@ impl TetherApp {
             }
             HitAction::SendPrompt => self.submit_input(window),
             HitAction::CancelPrompt => {
-                if self.phase == ConnPhase::Live && !self.session_id.is_empty() {
+                if self.ac.phase == ConnPhase::Live && !self.session_id.is_empty() {
                     let sid = self.session_id.clone();
                     self.send_acp(window, acp_session_cancel(&sid));
                     self.status_line = String::from("Sent ACP cancel.");
@@ -1396,7 +1481,7 @@ impl TetherApp {
         };
         self.ui.render(
             window,
-            self.phase == ConnPhase::Live,
+            self.ac.phase == ConnPhase::Live,
             &host_label,
             &self.agent_name,
             AGENTS[self.agent].1,
@@ -1495,11 +1580,17 @@ fn execute_hotswap(id: u64, server: &str, pd: u32, elf: &[u8]) -> String {
     }
 }
 
-fn load_config(window: &mut Window) -> Option<(String, u16, Option<String>, CapabilityMode, usize)> {
+fn load_config(
+    window: &mut Window,
+) -> Result<(String, u16, Option<String>, CapabilityMode, usize), ConfigLoadErr> {
     let mut buf = [0u8; 1024];
-    let n = files::read(window, CONFIG_PATH, &mut buf).ok()?;
-    let text = core::str::from_utf8(&buf[..n]).ok()?;
-    Some(parse_config(text))
+    let n = files::read(window, CONFIG_PATH, &mut buf).map_err(ConfigLoadErr::Fs)?;
+    let text = core::str::from_utf8(&buf[..n]).map_err(|_| ConfigLoadErr::InvalidUtf8)?;
+    let parsed = parse_config(text);
+    if parsed.0.is_empty() {
+        return Err(ConfigLoadErr::EmptyHost);
+    }
+    Ok(parsed)
 }
 
 fn parse_args(raw: &[u8]) -> (String, u16, Option<String>, Option<CapabilityMode>) {
@@ -1544,15 +1635,23 @@ pub extern "C" fn _start() -> ! {
     let mut window = Window::open();
     window.title(b"Tether");
 
-    let loaded = load_config(&mut window);
-    let config_loaded = loaded.is_some();
+    let boot_tick = sex_pdx::get_ticks();
+    let cfg_res = load_config(&mut window);
+    let cfg_status = match &cfg_res {
+        Ok(_) => String::from("ok"),
+        Err(ConfigLoadErr::Fs(code)) => format!("fs:{}", code),
+        Err(ConfigLoadErr::InvalidUtf8) => String::from("utf8"),
+        Err(ConfigLoadErr::EmptyHost) => String::from("empty_host"),
+    };
     let (saved_host, saved_port, saved_pin, saved_cap, saved_agent) =
-        loaded.unwrap_or_else(|| (String::new(), DEFAULT_PORT, None, CapabilityMode::Observe, 0));
+        cfg_res.unwrap_or_else(|_| (String::new(), DEFAULT_PORT, None, CapabilityMode::Observe, 0));
     let mut args_buf = [0u8; sex_pdx::fs::ARGS_MAX];
-    let (cli_host, cli_port, cli_pin, cli_cap) = parse_args(files::args(&mut window, &mut args_buf));
+    let raw_args = files::args(&mut window, &mut args_buf);
+    let (cli_host, cli_port, cli_pin, cli_cap) = parse_args(raw_args);
 
-    let has_cli_override = !cli_host.is_empty() || cli_pin.is_some() || cli_cap.is_some();
-    let host = if !cli_host.is_empty() { cli_host } else { saved_host };
+    let has_cli_host = !cli_host.is_empty();
+    let has_cli_override = has_cli_host || cli_pin.is_some() || cli_cap.is_some();
+    let host = if has_cli_host { cli_host } else { saved_host };
     let port = if !host.is_empty() && has_cli_override && cli_port != DEFAULT_PORT {
         cli_port
     } else if !has_cli_override {
@@ -1560,19 +1659,39 @@ pub extern "C" fn _start() -> ! {
     } else {
         cli_port
     };
+    let deferred_cli_pin = if host.is_empty() { cli_pin.clone() } else { None };
+    let deferred_cli_cap = if host.is_empty() { cli_cap } else { None };
     let pin = cli_pin.or(saved_pin);
     let initial_cap = cli_cap.unwrap_or(saved_cap);
 
+    let ac = AutoConnectState::new(
+        boot_tick,
+        !host.is_empty(),
+        has_cli_host,
+        deferred_cli_cap,
+        deferred_cli_pin,
+    );
     let owner = Owner(window.target);
-    let mut app = TetherApp::new(owner, host, port, pin);
+    let mut app = TetherApp::new(owner, host, port, pin, ac);
     app.capability = initial_cap;
     app.agent = saved_agent;
     app.agent_name = String::from(AGENTS[app.agent].1);
-    app.config_pending = !config_loaded && !has_cli_override;
-    app.last_config_retry_tick = sex_pdx::get_ticks();
-    if has_cli_override {
+    if AutoConnectState::should_save_startup_config(!app.host.is_empty(), has_cli_override) {
         app.save_config(&mut window);
     }
+    sex_pdx::serial_record!(
+        "[tether.boot] cfg={} host={} port={} pin={} cap={} agent={} pending={} auto={} args_len={} tick={}",
+        cfg_status,
+        if app.host.is_empty() { "none" } else { app.host.as_str() },
+        app.port,
+        app.pin_knot.is_some() as u8,
+        app.capability.label(),
+        AGENTS[app.agent].0,
+        app.ac.config_pending as u8,
+        app.ac.auto_reconnect as u8,
+        raw_args.len(),
+        boot_tick
+    );
     app.push_chat("SexOS Tether v2 — Antigravity / Claude ACP client & remote machine control");
     app.push_chat("Agent: click the agent pill or type /agent claude | /agent codex | /agent antigravity");
     app.push_chat("System: /run LINE (or $ LINE) runs it in the system console; /update URL, /restart, /hw [TEXT]");
