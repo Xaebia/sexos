@@ -1,0 +1,194 @@
+name: Mesa NVK 25.0.3 SexOS pilot
+
+# Builds the freestanding ports/mesa-nvk archives, runs the 10 host C11 -Werror
+# suites, and runs ports/mesa-nvk/mesa-port/pilot.sh to cross-compile Mesa 25.0.3
+# libnak_rs.a + nvk_sexos_probe (static PIE for x86_64-sex-std) and upload it.
+on:
+  pull_request:
+    paths:
+      - "ports/mesa-nvk/**"
+      - ".github/workflows/mesa-nvk-pilot.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mesa-nvk-pilot-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MESA_VERSION: "25.0.3"
+  MESA_SHA256: "5ff426ed6ce0588fd96d18975bdff451ae2ab2fe98b5d1528842ee71ec66711b"
+  BINDGEN_VERSION: "0.72.1"
+  CBINDGEN_VERSION: "0.28.0"
+
+jobs:
+  mesa-nvk-pilot:
+    name: Mesa NVK 25.0.3 pilot (nvk_sexos_probe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup
+        with:
+          qemu: "false"
+          media: "false"
+          limine: "false"
+          target-cache: none
+
+      - name: Install Mesa NVK host build dependencies
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            pkg-config libclang-dev bison flex xz-utils patch python3-venv
+
+      - name: Cache Meson and Mesa Python dependencies
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mesa-nvk-venv
+          key: mesa-nvk-venv-${{ runner.os }}-py312-meson1.7plus-mako1.3.10-yaml6.0.3
+
+      - name: Prepare Meson and Mesa Python venv
+        run: |
+          if [[ ! -x "$HOME/.cache/mesa-nvk-venv/bin/meson" ]]; then
+            python3 -m venv "$HOME/.cache/mesa-nvk-venv"
+            "$HOME/.cache/mesa-nvk-venv/bin/pip" install --no-cache-dir \
+              "meson>=1.7.0" Mako==1.3.10 packaging==25.0 MarkupSafe==3.0.3 PyYAML==6.0.3
+          fi
+          echo "$HOME/.cache/mesa-nvk-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Cache bindgen-cli and cbindgen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mesa-nvk-tools
+          key: mesa-nvk-tools-${{ runner.os }}-bindgen-${{ env.BINDGEN_VERSION }}-cbindgen-${{ env.CBINDGEN_VERSION }}
+
+      - name: Install bindgen-cli and cbindgen
+        run: |
+          if [[ ! -x "$HOME/.cache/mesa-nvk-tools/bin/bindgen" ]] || [[ ! -x "$HOME/.cache/mesa-nvk-tools/bin/cbindgen" ]]; then
+            rustup toolchain install stable --profile minimal --no-self-update
+            cargo +stable install --locked --version "$BINDGEN_VERSION" --root "$HOME/.cache/mesa-nvk-tools" bindgen-cli
+            cargo +stable install --locked --version "$CBINDGEN_VERSION" --root "$HOME/.cache/mesa-nvk-tools" cbindgen
+          fi
+          echo "$HOME/.cache/mesa-nvk-tools/bin" >> "$GITHUB_PATH"
+
+      - name: Cache SexOS libc++ and musl headers
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/libcxx/lib
+            target/libcxx/include
+            target/libcxx/include-c
+          key: libcxx-${{ hashFiles('scripts/build_libcxx.sh') }}
+
+      - name: Build SexOS libc++ SDK and stage pilot sysroot
+        run: |
+          bash scripts/build_libcxx.sh
+          mkdir -p "$RUNNER_TEMP/sexos-nvk-sdk"
+          ln -sfn "$GITHUB_WORKSPACE/target/libcxx/include-c" "$RUNNER_TEMP/sexos-nvk-sdk/include-c"
+          ln -sfn "$GITHUB_WORKSPACE/target/libcxx" "$RUNNER_TEMP/sexos-nvk-sdk/libcxx"
+          test -f "$RUNNER_TEMP/sexos-nvk-sdk/include-c/stdio.h"
+          test -f "$RUNNER_TEMP/sexos-nvk-sdk/libcxx/include/c++/v1/vector"
+
+      - name: Cache Mesa 25.0.3 tarball and NAK wraps
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mesa-nvk-sources
+          key: mesa-${{ env.MESA_VERSION }}-wraps-${{ env.MESA_SHA256 }}
+
+      - name: Fetch and verify Mesa 25.0.3 tarball and 5 NAK wraps
+        run: |
+          set -euo pipefail
+          SRC_CACHE="$HOME/.cache/mesa-nvk-sources"
+          WRAP_CACHE="$SRC_CACHE/wraps"
+          TARBALL="$SRC_CACHE/mesa-${MESA_VERSION}.tar.xz"
+          mkdir -p "$WRAP_CACHE"
+
+          if [[ ! -f "$TARBALL" ]]; then
+            curl -fsSL --retry 5 --retry-delay 3 \
+              "https://archive.mesa3d.org/mesa-${MESA_VERSION}.tar.xz" \
+              -o "$TARBALL.tmp"
+            mv "$TARBALL.tmp" "$TARBALL"
+          fi
+          printf '%s  %s\n' "$MESA_SHA256" "$TARBALL" | sha256sum -c -
+
+          for name in paste proc-macro2 quote syn unicode-ident; do
+            wrap=$(tar -xOf "$TARBALL" "mesa-${MESA_VERSION}/subprojects/${name}.wrap")
+            url=$(printf '%s\n' "$wrap" | sed -n 's/^source_url = //p')
+            file=$(printf '%s\n' "$wrap" | sed -n 's/^source_filename = //p')
+            hash=$(printf '%s\n' "$wrap" | sed -n 's/^source_hash = //p')
+            if [[ ! -f "$WRAP_CACHE/$file" ]]; then
+              curl -fsSL --retry 5 --retry-delay 3 "$url" -o "$WRAP_CACHE/$file.tmp"
+              mv "$WRAP_CACHE/$file.tmp" "$WRAP_CACHE/$file"
+            fi
+            printf '%s  %s\n' "$hash" "$WRAP_CACHE/$file" | sha256sum -c -
+          done
+
+      - name: Run ports/mesa-nvk host tests and freestanding archives
+        run: make -C ports/mesa-nvk check
+
+      - name: Run Mesa NVK 25.0.3 SexOS pilot build
+        run: |
+          meson --version
+          bindgen --version
+          cbindgen --version
+          clang --version
+          MESA_WRAP_CACHE="$HOME/.cache/mesa-nvk-sources/wraps" \
+          bash ports/mesa-nvk/mesa-port/pilot.sh \
+            "$HOME/.cache/mesa-nvk-sources/mesa-${MESA_VERSION}.tar.xz" \
+            "$RUNNER_TEMP/sexos-nvk-sdk" \
+            "$RUNNER_TEMP/nvk-pilot"
+
+      - name: Verify libnak_rs.a and nvk_sexos_probe outputs
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nvk-pilot"
+          PROBE="$OUT/mesa-build/src/nouveau/vulkan/nvk_sexos_probe"
+          NAK="$OUT/mesa-build/src/nouveau/compiler/libnak_rs.a"
+
+          test -f "$PROBE"
+          test -f "$NAK"
+
+          llvm-nm --defined-only "$NAK" | rg ' T nak_(compiler_create|compile_shader)$'
+          llvm-readelf -n "$PROBE" | rg 'NT_GNU_BUILD_ID'
+          llvm-nm "$PROBE" | rg ' [tT] (nvk_CreateInstance|vk_common_EnumeratePhysicalDevices|nvk_sexos_enumerate)$'
+
+          python3 - "$PROBE" <<'PY'
+          import pathlib, struct, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          assert data[:6] == b'\x7fELF\x02\x01', 'expected little-endian ELF64'
+          kind, machine = struct.unpack_from('<HH', data, 16)
+          entry, phoff = struct.unpack_from('<QQ', data, 24)
+          entsize, count = struct.unpack_from('<HH', data, 54)
+          types = [struct.unpack_from('<I', data, phoff + i * entsize)[0] for i in range(count)]
+          assert (kind, machine) == (3, 62), f'expected x86-64 ET_DYN PIE, got {(kind, machine)}'
+          assert entry != 0, 'expected nonzero entry point'
+          assert 3 not in types, 'unexpected PT_INTERP in static PIE'
+          print(f'nvk_sexos_probe: verified x86-64 static PIE ({len(data)} bytes, entry {entry:#x})')
+          PY
+
+          sha256sum "$PROBE" "$NAK" > "$OUT/SHA256SUMS"
+          cat "$OUT/SHA256SUMS"
+
+      - name: Upload nvk_sexos_probe and libnak_rs.a
+        uses: actions/upload-artifact@v4
+        with:
+          name: nvk-sexos-probe
+          path: |
+            ${{ runner.temp }}/nvk-pilot/mesa-build/src/nouveau/vulkan/nvk_sexos_probe
+            ${{ runner.temp }}/nvk-pilot/mesa-build/src/nouveau/compiler/libnak_rs.a
+            ${{ runner.temp }}/nvk-pilot/SHA256SUMS
+
+      - name: Upload pilot build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nvk-sexos-pilot-logs
+          path: |
+            ${{ runner.temp }}/nvk-pilot/bitview.log
+            ${{ runner.temp }}/nvk-pilot/configure.log
+            ${{ runner.temp }}/nvk-pilot/nak.log
+            ${{ runner.temp }}/nvk-pilot/build.log
+          if-no-files-found: ignore
