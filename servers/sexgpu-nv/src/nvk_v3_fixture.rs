@@ -38,8 +38,10 @@ use sex_pdx::{
 };
 
 const LABEL: &str = "[nvidia.nvk.v3]";
-/// The fixture channel is a compute channel: it offers compute (and binds).
-const ENGINES: [u64; 2] = [v3::ENGINE_COMPUTE, v3::ENGINE_BIND];
+const MAX_CONTEXTS: usize = 3;
+const MAIN_CTX: usize = 0;
+const COPY_CTX: usize = 1;
+const BIND_CTX: usize = 2;
 /// WaitPoint holds its reply at most this long before WAIT_AGAIN.
 const WAIT_BOUND_MS: u64 = 200;
 /// A departed owner's sealed work gets this long before its pins go anyway.
@@ -47,21 +49,36 @@ const EXIT_DRAIN_MS: u64 = 1_000;
 
 const PAGE: u64 = 4096;
 const WINDOW: u64 = 1 << 21;
-/// Fixture bind window: inside the fixture's own 2 MiB table window
+/// Fixture bind window: starts in the fixture's 2 MiB table window
 /// (0x0060_0000), above its eight command pages. Every slot must read zero
 /// before a bind writes it.
 pub const BIND_VA: u64 = 0x0070_0000;
-pub const BIND_PAGES: u64 = 16;
+pub const BIND_PAGES: u64 = 512;
 const BIND_END: u64 = BIND_VA + BIND_PAGES * PAGE;
-const MAX_PINS: usize = 4;
+const MAX_PINS: usize = 16;
+const PENDING_POINTS: usize = 32;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Base of the pages grown from this service's arena (only arena pages can
-/// be lent to a program): ring then status for the compute context, then the
-/// same for the bind context. A restarted run adopts them.
+/// be lent to a program): ring then status for each of the 3 context slots
+/// (main, copy, bind). A restarted run adopts them.
 static PAGES: AtomicU64 = AtomicU64::new(0);
-const ARENA_PAGES: u64 = 4;
+const ARENA_PAGES: u64 = (MAX_CONTEXTS as u64) * 2;
+
+fn context_slot(engines: u64) -> Option<usize> {
+    if engines == v3::ENGINE_COMPUTE
+        || engines == (v3::ENGINE_COPY | v3::ENGINE_3D | v3::ENGINE_COMPUTE)
+    {
+        Some(MAIN_CTX)
+    } else if engines == v3::ENGINE_COPY {
+        Some(COPY_CTX)
+    } else if engines == v3::ENGINE_BIND {
+        Some(BIND_CTX)
+    } else {
+        None
+    }
+}
 
 fn arena_pages() -> Result<u64, u64> {
     let base = PAGES.load(Ordering::Relaxed);
@@ -102,11 +119,56 @@ struct Context {
     slot: usize,
     ring_va: u64,
     status_va: u64,
-    /// The channel's release payload when this context was made. The release
-    /// word outlives contexts (x17 nvk-loan-run2: a second program's point 1
-    /// read as done from the first program's word = 1), so the GPU writes
-    /// `base + point` and points are read back relative to it.
-    base: u32,
+    is_bind: bool,
+    completed: u64,
+    /// In-flight (point, channel_release_payload) pairs for hardware contexts.
+    /// The shared channel release word outlives contexts (x17 nvk-loan-run2),
+    /// so every hardware seal allocates the next monotonic channel payload and
+    /// maps each context's timeline points against it.
+    pending: [(u64, u32); PENDING_POINTS],
+    pending_len: usize,
+}
+
+impl Context {
+    fn advance(&mut self, hw_word: u32) -> u64 {
+        if self.is_bind {
+            return self.completed;
+        }
+        let mut retired = 0;
+        while retired < self.pending_len
+            && hw_word.wrapping_sub(self.pending[retired].1) < (1u32 << 31)
+        {
+            self.completed = self.completed.max(self.pending[retired].0);
+            retired += 1;
+        }
+        if retired > 0 {
+            self.pending.copy_within(retired..self.pending_len, 0);
+            self.pending_len -= retired;
+        }
+        self.completed
+    }
+
+    fn peek_completed(&self, hw_word: u32) -> u64 {
+        if self.is_bind {
+            return self.completed;
+        }
+        let mut done = self.completed;
+        for &(point, payload) in &self.pending[..self.pending_len] {
+            if hw_word.wrapping_sub(payload) < (1u32 << 31) {
+                done = done.max(point);
+            } else {
+                break;
+            }
+        }
+        done
+    }
+
+    fn payload_for(&self, point: u64) -> Option<u32> {
+        self.pending[..self.pending_len]
+            .iter()
+            .find(|&&(p, _)| p >= point)
+            .map(|&(_, payload)| payload)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -124,7 +186,8 @@ pub(super) struct Service<'a> {
     epoch: u64,
     owner: Option<u32>,
     task: Option<u32>,
-    contexts: [Option<Context>; 2],
+    contexts: [Option<Context>; MAX_CONTEXTS],
+    next_ctx_id: u64,
     pins: [Option<Pin>; MAX_PINS],
     next_object: u64,
     tables: Tables,
@@ -132,17 +195,22 @@ pub(super) struct Service<'a> {
     released: u32,
 }
 
-struct FixtureRings<'s> {
-    contexts: &'s [Option<Context>; 2],
+#[derive(Clone, Copy)]
+struct FixtureRings {
+    slots: [Option<usize>; MAX_CONTEXTS],
 }
 
-impl FixtureRings<'_> {
+impl FixtureRings {
+    fn from_contexts(contexts: &[Option<Context>; MAX_CONTEXTS]) -> Self {
+        Self { slots: core::array::from_fn(|k| contexts[k].map(|c| c.slot)) }
+    }
+
     fn kind(&self, slot: usize) -> usize {
-        self.contexts.iter().position(|c| c.is_some_and(|c| c.slot == slot)).unwrap_or(0)
+        self.slots.iter().position(|&s| s == Some(slot)).unwrap_or(0)
     }
 }
 
-impl Rings for FixtureRings<'_> {
+impl Rings for FixtureRings {
     fn tail(&self, slot: usize) -> u32 {
         // SAFETY: the page is this service's; the program writes it through its loan.
         unsafe { addr_of!((*ring_page(self.kind(slot))).tail).read_volatile() }
@@ -214,16 +282,22 @@ struct FixtureGpu<'s, 'a> {
     clock: &'s mut GuardClock,
     tables: &'s Tables,
     pins: &'s mut [Option<Pin>; MAX_PINS],
-    compute: Option<usize>,
-    base: u32,
-    sealed: u64,
-    bind_sealed: u64,
+    contexts: &'s mut [Option<Context>; MAX_CONTEXTS],
+    released: &'s mut u32,
     published: bool,
 }
 
 impl FixtureGpu<'_, '_> {
     fn pin(&mut self, object: u64) -> Option<&mut Pin> {
         self.pins.iter_mut().flatten().find(|p| p.object == object)
+    }
+
+    fn ctx(&self, slot: usize) -> Option<&Context> {
+        self.contexts.iter().flatten().find(|c| c.slot == slot)
+    }
+
+    fn ctx_mut(&mut self, slot: usize) -> Option<&mut Context> {
+        self.contexts.iter_mut().flatten().find(|c| c.slot == slot)
     }
 }
 
@@ -233,31 +307,54 @@ impl Gpu for FixtureGpu<'_, '_> {
         self.channel.stage_entry(self.bar0, entry).map_err(|_| ())
     }
 
-    fn acquire(&mut self, _: usize, _: usize, _: u64) -> Result<(), ()> { Err(()) }
+    fn acquire(&mut self, _slot: usize, waited: usize, point: u64) -> Result<(), ()> {
+        let hw = self.channel.release_word();
+        let Some(w) = self.ctx_mut(waited) else { return Err(()) };
+        if w.advance(hw) >= point {
+            return Ok(());
+        }
+        if w.is_bind {
+            return Err(());
+        }
+        let payload = w.payload_for(point).ok_or(())?;
+        let words = push::acquire(self.channel.release_va(), u64::from(payload)).ok_or(())?;
+        self.channel.stage_service(self.bar0, &words).map_err(|_| ())
+    }
 
-    fn release(&mut self, _: usize, point: u64) -> Result<(), ()> {
-        let payload = self.base.wrapping_add(point as u32);
+    fn release(&mut self, slot: usize, point: u64) -> Result<(), ()> {
+        let hw = self.channel.release_word();
+        {
+            let ctx = self.ctx_mut(slot).ok_or(())?;
+            if ctx.is_bind { return Err(()); }
+            ctx.advance(hw);
+            if ctx.pending_len >= PENDING_POINTS { return Err(()); }
+        }
+        let payload = self.released.wrapping_add(1);
         let words = push::release(self.channel.release_va(), u64::from(payload)).ok_or(())?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())?;
         // SAFETY: every staged entry names the fixture's own mapped pages or
         // a bound pin, whose entries stay until its work has completed.
         unsafe { self.channel.publish(self.bar0) }.map_err(|_| ())?;
-        self.sealed = point;
+        *self.released = payload;
+        if let Some(ctx) = self.ctx_mut(slot) {
+            ctx.pending[ctx.pending_len] = (point, payload);
+            ctx.pending_len += 1;
+        }
         self.published = true;
         Ok(())
     }
 
     /// Bind contexts: their table writes are done when the record ran.
     fn release_now(&mut self, slot: usize, point: u64) -> Result<(), ()> {
-        if Some(slot) == self.compute { return Err(()); }
-        self.bind_sealed = point;
+        let ctx = self.ctx_mut(slot).ok_or(())?;
+        if !ctx.is_bind { return Err(()); }
+        ctx.completed = point;
         Ok(())
     }
 
     fn completed(&self, slot: usize) -> u64 {
-        if Some(slot) == self.compute {
-            push::extend(self.sealed, self.channel.release_word().wrapping_sub(self.base))
-        } else { self.bind_sealed }
+        let hw = self.channel.release_word();
+        self.ctx(slot).map_or(0, |c| c.peek_completed(hw))
     }
 
     fn object_bytes(&self, object: u64) -> Option<u64> {
@@ -298,7 +395,8 @@ impl<'a> Service<'a> {
         Self {
             // The fixture names its two EXEC places in the two range slots.
             queues: Queues::new(Ranges { usable: (start, end), replay: (BIND_VA, BIND_END) }),
-            channel, epoch, owner: None, task: None, contexts: [None; 2],
+            channel, epoch, owner: None, task: None, contexts: [None; MAX_CONTEXTS],
+            next_ctx_id: 1,
             pins: [None; MAX_PINS], next_object: 1, tables,
             released: 0,
         }
@@ -307,14 +405,19 @@ impl<'a> Service<'a> {
     fn slot(&self, k: usize) -> Option<usize> { self.contexts[k].map(|c| c.slot) }
 
     fn completed(&self, k: usize) -> u64 {
-        let Some(slot) = self.slot(k) else { return 0 };
-        let sealed = self.queues.sealed(slot).unwrap_or(0);
-        let base = self.contexts[k].map_or(0, |c| c.base);
-        if k == 0 { push::extend(sealed, self.channel.release_word().wrapping_sub(base)) } else { sealed }
+        let hw = self.channel.release_word();
+        self.contexts[k].map_or(0, |c| c.peek_completed(hw))
+    }
+
+    fn advance_completed(&mut self) {
+        let hw = self.channel.release_word();
+        for c in self.contexts.iter_mut().flatten() {
+            c.advance(hw);
+        }
     }
 
     fn publish_status(&self) {
-        for k in 0..2 {
+        for k in 0..MAX_CONTEXTS {
             let Some(c) = &self.contexts[k] else { continue };
             let s = status_page(k);
             // SAFETY: the status page is written only here; the program's alias is read-only.
@@ -329,7 +432,7 @@ impl<'a> Service<'a> {
 
     fn context_for(&self, m: &PdxMessage, token: u64) -> Option<(usize, Context)> {
         if self.owner != Some(m.caller_pd) { return None; }
-        (0..2).find_map(|k| self.contexts[k].filter(|c| c.token == token).map(|c| (k, c)))
+        (0..MAX_CONTEXTS).find_map(|k| self.contexts[k].filter(|c| c.token == token).map(|c| (k, c)))
     }
 
     fn ensure_watch(&mut self, caller: u32) -> Result<(), u64> {
@@ -354,17 +457,25 @@ impl<'a> Service<'a> {
                 Some(pd) if pd == m.caller_pd => self.epoch,
                 Some(_) => v3::BUSY,
             },
+            v3::Call::Close { epoch } => {
+                if !mine(epoch) { return v3::STALE; }
+                self.close(session, bar0, clock, m.caller_pd)
+            }
             v3::Call::CtxCreate { epoch, engines } => {
                 if !mine(epoch) { return v3::STALE; }
-                let Some(k) = ENGINES.iter().position(|&e| e == engines) else { return v3::UNSUPPORTED };
+                let Some(k) = context_slot(engines) else { return v3::UNSUPPORTED };
                 if self.contexts[k].is_some() { return v3::BUSY; }
-                self.create_context(m.caller_pd, k)
+                self.create_context(m.caller_pd, k, engines)
             }
             v3::Call::CtxPage { context, which } => match self.context_for(&m, context) {
                 Some((_, c)) if which == v3::PAGE_RING => c.ring_va,
                 Some((_, c)) => c.status_va,
                 None => v3::STALE,
             },
+            v3::Call::CtxDestroy { context } => {
+                let Some((k, c)) = self.context_for(&m, context) else { return v3::STALE };
+                self.destroy_context(session, bar0, clock, k, c)
+            }
             v3::Call::Kick { context } => {
                 let Some((_, c)) = self.context_for(&m, context) else { return v3::STALE };
                 self.kick(session, bar0, clock, c.slot)
@@ -381,18 +492,22 @@ impl<'a> Service<'a> {
                 if !mine(epoch) { return v3::STALE; }
                 self.unpin(object)
             }
-            v3::Call::Close { .. } | v3::Call::CtxDestroy { .. } => v3::BUSY,
-            _ => v3::UNSUPPORTED,
+            v3::Call::Timestamp { epoch } => {
+                if !mine(epoch) { return v3::STALE; }
+                sex_pdx::get_ticks().saturating_mul(1_000_000) & ((1u64 << 63) - 1)
+            }
         }
     }
 
-    fn create_context(&mut self, caller: u32, k: usize) -> u64 {
-        let token = (self.epoch << 32) | ((k as u64 + 1) << 20);
+    fn create_context(&mut self, caller: u32, k: usize, engines: u64) -> u64 {
+        let ctx_id = self.next_ctx_id;
+        let token = (self.epoch << 32) | ((ctx_id & 0x0fff_ffff) << 4) | (k as u64 + 1);
         if let Err(status) = arena_pages() {
             log!("{} phase=context_refused step=grow caller={} status={:#x}", LABEL, caller, status);
             return v3::DENIED;
         }
-        let Some(slot) = self.queues.create(token, ENGINES[k]) else { return v3::BUSY };
+        let Some(slot) = self.queues.create(token, engines) else { return v3::BUSY };
+        let is_bind = engines == v3::ENGINE_BIND;
         let s = status_page(k);
         // SAFETY: two arena pages of this service; neither is lent yet.
         unsafe {
@@ -402,7 +517,7 @@ impl<'a> Service<'a> {
             addr_of_mut!((*s).version).write_volatile(ring::VERSION);
             addr_of_mut!((*s).epoch).write_volatile(self.epoch);
             addr_of_mut!((*s).context).write_volatile(token);
-            addr_of_mut!((*s).release_va).write_volatile(if k == 0 { self.channel.release_va() } else { 0 });
+            addr_of_mut!((*s).release_va).write_volatile(if !is_bind { self.channel.release_va() } else { 0 });
         }
         use sex_pdx::app_lifecycle as life;
         let lent = self.ensure_watch(caller).map_err(|e| ("watch", e)).and_then(|()| {
@@ -412,11 +527,15 @@ impl<'a> Service<'a> {
         });
         match lent {
             Ok((ring_va, status_va)) => {
+                self.next_ctx_id = self.next_ctx_id.wrapping_add(1).max(1);
                 log!("{} phase=context token={:#x} engines={:#x} caller={} task={:?} ring={:#x} status={:#x}",
-                    LABEL, token, ENGINES[k], caller, self.task, ring_va, status_va);
-                let base = if k == 0 { self.released } else { 0 };
-                log!("{} phase=context_base token={:#x} base={:#x} release_word={:#x}", LABEL, token, base, self.channel.release_word());
-                self.contexts[k] = Some(Context { token, slot, ring_va, status_va, base });
+                    LABEL, token, engines, caller, self.task, ring_va, status_va);
+                log!("{} phase=context_base token={:#x} released={:#x} release_word={:#x}",
+                    LABEL, token, self.released, self.channel.release_word());
+                self.contexts[k] = Some(Context {
+                    token, slot, ring_va, status_va, is_bind,
+                    completed: 0, pending: [(0, 0); PENDING_POINTS], pending_len: 0,
+                });
                 token
             }
             Err((step, status)) => {
@@ -425,6 +544,27 @@ impl<'a> Service<'a> {
                 v3::DENIED
             }
         }
+    }
+
+    fn destroy_context(
+        &mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, k: usize, c: Context,
+    ) -> u64 {
+        let sealed = self.queues.sealed(c.slot).unwrap_or(0);
+        let lost = self.queues.lost(c.slot).unwrap_or(0) != 0;
+        if !c.is_bind && !lost {
+            let started = sex_pdx::get_ticks();
+            while self.completed(k) < sealed && sex_pdx::get_ticks().wrapping_sub(started) < EXIT_DRAIN_MS {
+                let _ = check_events(session, bar0, clock);
+                if clock.wait().is_err() { break; }
+            }
+            if self.completed(k) < sealed {
+                return v3::BUSY;
+            }
+        }
+        self.contexts[k] = None;
+        self.queues.destroy(c.slot);
+        log!("{} phase=ctx_destroy token={:#x} slot={}", LABEL, c.token, k);
+        0
     }
 
     /// MemPin: take the caller's kernel offer (it names PD 53, read and
@@ -472,24 +612,25 @@ impl<'a> Service<'a> {
         0
     }
 
+    fn drain_slot(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, slot: usize) -> (Drain, bool) {
+        let rings = FixtureRings::from_contexts(&self.contexts);
+        let mut gpu = FixtureGpu {
+            channel: &mut self.channel, bar0, clock, tables: &self.tables, pins: &mut self.pins,
+            contexts: &mut self.contexts, released: &mut self.released, published: false,
+        };
+        let drained = self.queues.drain(slot, &rings, &mut gpu);
+        (drained, gpu.published)
+    }
+
     fn kick(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, slot: usize) -> u64 {
         if let Err(error) = check_events(session, bar0, clock) {
             log!("{} phase=kick_events reason={:?}", LABEL, error);
             return v3::LOST;
         }
-        let compute = self.slot(0);
-        let sealed = compute.and_then(|s| self.queues.sealed(s)).unwrap_or(0);
-        let bind_sealed = self.slot(1).and_then(|s| self.queues.sealed(s)).unwrap_or(0);
-        let base = self.contexts[0].map_or(0, |c| c.base);
-        let mut gpu = FixtureGpu {
-            channel: &mut self.channel, bar0, clock, tables: &self.tables, pins: &mut self.pins,
-            compute, base, sealed, bind_sealed, published: false,
-        };
-        let drained = self.queues.drain(slot, &FixtureRings { contexts: &self.contexts }, &mut gpu);
-        let published = gpu.published;
-        if published { self.released = base.wrapping_add(gpu.sealed as u32); }
+        let (drained, published) = self.drain_slot(bar0, clock, slot);
         log!("{} phase=kick slot={} drained={:?} head={:?} sealed={:?} put={} published={}",
             LABEL, slot, drained, self.queues.head(slot), self.queues.sealed(slot), self.channel.put(), published as u8);
+        self.advance_completed();
         self.publish_status();
         match drained {
             Drain::Lost(_) => v3::LOST,
@@ -499,12 +640,21 @@ impl<'a> Service<'a> {
 
     fn wait(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, k: usize, point: u64) -> u64 {
         let Some(slot) = self.slot(k) else { return v3::STALE };
+        let is_bind = self.contexts[k].is_some_and(|c| c.is_bind);
         let started = sex_pdx::get_ticks();
         loop {
             if self.queues.lost(slot).unwrap_or(0) != 0 { return v3::LOST; }
             if let Err(error) = check_events(session, bar0, clock) {
                 log!("{} phase=wait_events point={} reason={:?}", LABEL, point, error);
                 return v3::LOST;
+            }
+            self.advance_completed();
+            if is_bind && self.completed(k) < point {
+                let (drained, _) = self.drain_slot(bar0, clock, slot);
+                if let Drain::Lost(_) = drained {
+                    self.publish_status();
+                    return v3::LOST;
+                }
             }
             let completed = self.completed(k);
             let sealed = self.queues.sealed(slot).unwrap_or(0);
@@ -515,7 +665,7 @@ impl<'a> Service<'a> {
                     sex_pdx::get_ticks().wrapping_sub(started));
                 return v3::WAIT_DONE;
             }
-            if point > sealed || sex_pdx::get_ticks().wrapping_sub(started) >= WAIT_BOUND_MS {
+            if (!is_bind && point > sealed) || sex_pdx::get_ticks().wrapping_sub(started) >= WAIT_BOUND_MS {
                 log!("{} phase=wait_again context={} point={} completed={} sealed={} pending={:?}",
                     LABEL, k, point, completed, sealed, self.channel.pending(bar0));
                 return v3::WAIT_AGAIN;
@@ -524,24 +674,27 @@ impl<'a> Service<'a> {
         }
     }
 
-    /// The owner's run ended (OP_APP_EXIT to this watcher). Let its sealed
-    /// compute work finish, unmap and give back every pin, drop its contexts
-    /// and wait for the next program.
-    fn owner_exit(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, target: u32, task: u32) {
-        if self.owner != Some(target) || self.task != Some(task) {
-            log!("{} phase=exit_other target={} task={}", LABEL, target, task);
-            let _ = sex_pdx::app_lifecycle::unwatch(target, task);
-            return;
-        }
+    fn hw_drained(&self) -> bool {
+        (0..MAX_CONTEXTS).all(|k| {
+            let Some(c) = self.contexts[k] else { return true };
+            if c.is_bind || self.queues.lost(c.slot).unwrap_or(0) != 0 { return true; }
+            self.completed(k) >= self.queues.sealed(c.slot).unwrap_or(0)
+        })
+    }
+
+    fn teardown_owner(
+        &mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+        target: u32, task: Option<u32>, why: &str,
+    ) {
         let started = sex_pdx::get_ticks();
-        let sealed = self.slot(0).and_then(|s| self.queues.sealed(s)).unwrap_or(0);
-        while self.completed(0) < sealed && sex_pdx::get_ticks().wrapping_sub(started) < EXIT_DRAIN_MS {
+        while !self.hw_drained() && sex_pdx::get_ticks().wrapping_sub(started) < EXIT_DRAIN_MS {
             let _ = check_events(session, bar0, clock);
             if clock.wait().is_err() { break; }
         }
-        let drained = self.completed(0) >= sealed;
-        log!("{} phase=owner_exit caller={} task={} sealed={} completed={} drained={} pins={}",
-            LABEL, target, task, sealed, self.completed(0), drained as u8,
+        self.advance_completed();
+        let drained = self.hw_drained();
+        log!("{} phase=teardown why={} caller={} task={:?} drained={} pins={}",
+            LABEL, why, target, task, drained as u8,
             self.pins.iter().flatten().filter(|p| p.caller == target).count());
         for i in 0..MAX_PINS {
             let Some(pin) = self.pins[i].filter(|p| p.caller == target) else { continue };
@@ -553,22 +706,40 @@ impl<'a> Service<'a> {
                     continue;
                 }
                 let result = map_entries(bar0, clock, &self.tables, va, bytes / PAGE, None);
-                log!("{} phase=unbind va={:#x} bytes={:#x} result={:?} why=exit", LABEL, va, bytes, result);
+                log!("{} phase=unbind va={:#x} bytes={:#x} result={:?} why={}", LABEL, va, bytes, result, why);
                 if result.is_err() { continue; }
             }
             let back = dma_lend::give_back(pin.device_address);
-            log!("{} phase=give_back object={} device={:#x} pages={} result={:?} why=exit",
-                LABEL, pin.object, pin.device_address, pin.pages, back);
+            log!("{} phase=give_back object={} device={:#x} pages={} result={:?} why={}",
+                LABEL, pin.object, pin.device_address, pin.pages, back, why);
             if back.is_ok() { self.pins[i] = None; }
         }
-        for k in 0..2 {
+        for k in 0..MAX_CONTEXTS {
             if let Some(c) = self.contexts[k].take() { self.queues.destroy(c.slot); }
         }
         self.owner = None;
         self.task = None;
-        let unwatched = sex_pdx::app_lifecycle::unwatch(target, task);
-        log!("{} phase=owner_gone caller={} pins_left={} unwatch={:?} ms={}", LABEL, target,
+        let unwatched = task.map(|t| sex_pdx::app_lifecycle::unwatch(target, t));
+        log!("{} phase=owner_gone why={} caller={} pins_left={} unwatch={:?} ms={}", LABEL, why, target,
             self.pins.iter().flatten().count(), unwatched, sex_pdx::get_ticks().wrapping_sub(started));
+    }
+
+    fn close(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, caller: u32) -> u64 {
+        let task = self.task.take();
+        self.teardown_owner(session, bar0, clock, caller, task, "close");
+        0
+    }
+
+    /// The owner's run ended (OP_APP_EXIT to this watcher). Let its sealed
+    /// hardware work finish, unmap and give back every pin, drop its contexts
+    /// and wait for the next program.
+    fn owner_exit(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, target: u32, task: u32) {
+        if self.owner != Some(target) || self.task != Some(task) {
+            log!("{} phase=exit_other target={} task={}", LABEL, target, task);
+            let _ = sex_pdx::app_lifecycle::unwatch(target, task);
+            return;
+        }
+        self.teardown_owner(session, bar0, clock, target, Some(task), "exit");
     }
 }
 

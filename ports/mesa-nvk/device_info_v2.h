@@ -17,7 +17,10 @@ enum sexos_nvk_info_field {
     SEXOS_NVK_INFO_ENGINES = 3, SEXOS_NVK_INFO_CLASSES_A = 4, SEXOS_NVK_INFO_CLASSES_B = 5,
     SEXOS_NVK_INFO_TOPOLOGY = 6, SEXOS_NVK_INFO_VRAM = 7, SEXOS_NVK_INFO_GART = 8,
     SEXOS_NVK_INFO_BAR = 9, SEXOS_NVK_INFO_VA = 10, SEXOS_NVK_INFO_BIND_ALIGNMENT = 11,
-    SEXOS_NVK_INFO_SYNC = 12, SEXOS_NVK_INFO_FIELD_COUNT = 13
+    SEXOS_NVK_INFO_SYNC = 12,
+    SEXOS_NVK_INFO_VA_USABLE_START = 13, SEXOS_NVK_INFO_VA_USABLE_END = 14,
+    SEXOS_NVK_INFO_VA_REPLAY_START = 15, SEXOS_NVK_INFO_VA_REPLAY_END = 16,
+    SEXOS_NVK_INFO_FIELD_COUNT = 17
 };
 enum sexos_nvk_info_pci_type {
     SEXOS_NVK_INFO_DISCRETE = 1, SEXOS_NVK_INFO_INTEGRATED = 2
@@ -32,6 +35,7 @@ struct sexos_nvk_device_info_v2 {
     uint8_t sm, gpc_count, sm_per_tpc, max_warps_per_sm;
     uint16_t tpc_count;
     uint64_t vram_bytes, gart_bytes, bar_bytes, va_bytes;
+    uint64_t va_usable_start, va_usable_end, va_replay_start, va_replay_end;
     uint32_t bind_alignment;
 };
 struct sexos_nvk_info_request {

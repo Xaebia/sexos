@@ -18,8 +18,9 @@ const VALUE_MASK: u64 = (1 << 48) - 1;
 const WRITING: u64 = u64::MAX;
 const PAGE_SIZE: u64 = 4096;
 
-// Mesa nvkmd engine bits (nvkmd.h): copy, 2D, 3D, M2MF, compute.
-const ENGINES_HARDWARE: u64 = 1 | 2 | 4 | 8 | 16;
+// Mesa nvkmd engine bits (nvkmd.h): copy, 2D, 3D, M2MF, compute, bind.
+const ENGINE_BIND: u64 = 1 << 5;
+const ENGINES_HARDWARE: u64 = 1 | 2 | 4 | 8 | 16 | ENGINE_BIND;
 const SYNC_TIMELINE: u64 = 1;
 const PCI_DISCRETE: u64 = 1;
 /// GPU address ranges in bytes (NVK_V3.md): usable, then capture/replay.
@@ -229,7 +230,7 @@ mod tests {
         );
         let read = |selector| store.reply((2, 8), (2, selector, 3), || Some(EPOCHS));
         assert_eq!(read(2), 0xd202_01a1_0001_0000);
-        assert_eq!(read(3), 0xd203_0000_0000_001f);
+        assert_eq!(read(3), 0xd203_0000_0000_003f);
         assert_eq!(read(4), 0xd204_c797_902d_c7b5);
         assert_eq!(read(5), 0xd205_0000_c7c0_a140);
         assert_eq!(read(6), 0xd206_3002_0014_0656);
