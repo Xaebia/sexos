@@ -111,10 +111,12 @@ pub enum HitTarget {
     QuickLaunch5 = 24,
     /// Sun/moon button on the Accent tile: flips Light and Dark.
     BtnTheme = 25,
-    /// Window layout pill: toggles Tiled (Hyprland) vs Free Float (KDE).
+    /// Window layout pill: toggles Auto-Tile vs Float Freely.
     TileWindowFloat = 26,
-    /// Window title bar pill: toggles Title Bars On (KDE) vs Off / Borderless (Hyprland).
+    /// Window title bar pill: toggles Classic (bordered) vs Compact (borderless).
     TileTitleBars = 27,
+    /// SilkBar auto-hide pill: toggles collapsible top bar vs always visible.
+    TileSilkbarAutohide = 28,
 }
 
 impl HitTarget {
@@ -147,6 +149,7 @@ impl HitTarget {
             25 => Self::BtnTheme,
             26 => Self::TileWindowFloat,
             27 => Self::TileTitleBars,
+            28 => Self::TileSilkbarAutohide,
             _ => Self::Outside,
         }
     }
@@ -215,10 +218,12 @@ pub struct MetaHubState {
     pub charging: bool,
     pub hover_target: u8,
     pub active_drag_slider: DragSlider,
-    /// True = KDE-style window title bars visible; false = Hyprland borderless chrome.
+    /// True = Classic bordered window title bars; false = Compact borderless chrome.
     pub window_title_bars: bool,
-    /// True = windows float freely; false = Hyprland-style auto-tiling.
+    /// True = windows float freely; false = auto-tiling.
     pub windows_float: bool,
+    /// True = SilkBar auto-hides and reveals on top-edge hover for 2.5s.
+    pub silkbar_autohide: bool,
 }
 
 impl MetaHubState {
@@ -254,6 +259,7 @@ impl MetaHubState {
         active_drag_slider: DragSlider::None,
         window_title_bars: true,
         windows_float: false,
+        silkbar_autohide: false,
     };
 
     /// Clean printable ASCII slice of the connected Wi-Fi SSID (up to 16 bytes).
@@ -332,7 +338,8 @@ impl MetaHubState {
             | (((self.active_drag_slider as u64) & 0x7) << 48)
             | ((self.bt_available as u64) << 51)
             | ((self.window_title_bars as u64) << 52)
-            | ((self.windows_float as u64) << 53);
+            | ((self.windows_float as u64) << 53)
+            | ((self.silkbar_autohide as u64) << 54);
         (w, 0, 0)
     }
 }
@@ -394,7 +401,7 @@ impl Receiver {
                     self.current.active_drag_slider = DragSlider::None;
                     return Some(prev.visible);
                 }
-                if (arg0 >> 54) != 0 || (arg0 & 1) == 0 || arg1 != 0 || arg2 != 0 {
+                if (arg0 >> 55) != 0 || (arg0 & 1) == 0 || arg1 != 0 || arg2 != 0 {
                     return None;
                 }
                 let drag = ((arg0 >> 48) & 0x7) as u8;
@@ -407,7 +414,7 @@ impl Receiver {
                 let bars = ((arg0 >> 27) & 0x7) as u8;
                 let space = ((arg0 >> 38) & 0x7) as u8;
                 let hover = ((arg0 >> 42) & 0x3F) as u8;
-                if bright > 100 || vol > 100 || mic > 100 || bars > 4 || space > 4 || hover > 27 {
+                if bright > 100 || vol > 100 || mic > 100 || bars > 4 || space > 4 || hover > 28 {
                     return None;
                 }
                 self.current.visible = true;
@@ -432,6 +439,7 @@ impl Receiver {
                 self.current.bt_available = ((arg0 >> 51) & 1) != 0;
                 self.current.window_title_bars = ((arg0 >> 52) & 1) != 0;
                 self.current.windows_float = ((arg0 >> 53) & 1) != 0;
+                self.current.silkbar_autohide = ((arg0 >> 54) & 1) != 0;
                 Some(self.current != prev)
             }
             _ => None,
@@ -453,10 +461,12 @@ pub struct Layout {
     pub btn_theme: Rect,
     pub btn_lock: Rect,
     pub btn_shot: Rect,
-    /// Left pill of the Window Mode row: Tiled (Hyprland) vs Free Float (KDE).
+    /// Left pill of the Window Mode row: Auto-Tile vs Float Freely.
     pub tile_window_float: Rect,
-    /// Right pill of the Window Mode row: Title Bars On (KDE) vs Off (Hyprland).
+    /// Middle pill of the Window Mode row: Classic vs Compact title bars.
     pub tile_title_bars: Rect,
+    /// Right pill of the Window Mode row: SilkBar Auto-Hide vs Always Visible.
+    pub tile_silkbar_autohide: Rect,
     pub slider_brightness: Rect,
     pub volume_pill: Rect,
     pub btn_speaker_mute: Rect,
@@ -650,9 +660,13 @@ impl Layout {
 
         cy += tile_h * 3 + tile_gap * 2 + gap_y;
 
-        // Window Mode 1x2 Pill Row: Tiling/Floating freely + Window Title Bars (KDE vs Hyprland).
-        let tile_window_float = (inner_x, cy, tile_w, win_row_h);
-        let tile_title_bars = (inner_x + tile_w + tile_gap, cy, tile_w, win_row_h);
+        // Window Mode 1x3 Pill Row: Auto-Tile/Float, Classic/Compact Title Bars, SilkBar Auto-Hide.
+        let pill_gap = tile_gap.min(6 * s);
+        let pill_w = inner_w.saturating_sub(pill_gap * 2) / 3;
+        let pill_w_last = inner_w.saturating_sub(pill_w * 2 + pill_gap * 2);
+        let tile_window_float = (inner_x, cy, pill_w, win_row_h);
+        let tile_title_bars = (inner_x + pill_w + pill_gap, cy, pill_w, win_row_h);
+        let tile_silkbar_autohide = (inner_x + (pill_w + pill_gap) * 2, cy, pill_w_last, win_row_h);
         cy += win_row_h + gap_y;
 
         // Display Brightness Pill Slider.
@@ -706,6 +720,7 @@ impl Layout {
             btn_shot,
             tile_window_float,
             tile_title_bars,
+            tile_silkbar_autohide,
             slider_brightness,
             volume_pill,
             btn_speaker_mute,
@@ -766,6 +781,9 @@ impl Layout {
         }
         if rect_contains(self.tile_title_bars, ux, uy) {
             return HitTarget::TileTitleBars;
+        }
+        if rect_contains(self.tile_silkbar_autohide, ux, uy) {
+            return HitTarget::TileSilkbarAutohide;
         }
         if rect_contains(self.slider_brightness, ux, uy) {
             return HitTarget::SliderBrightness;
@@ -844,6 +862,8 @@ pub enum QuickCommand {
     TitleBarsSet(bool),
     WindowFloatToggle,
     WindowFloatSet(bool),
+    SilkbarAutohideToggle,
+    SilkbarAutohideSet(bool),
 }
 
 fn eq_ci(a: &[u8], b: &[u8]) -> bool {
@@ -1065,6 +1085,21 @@ pub fn parse_quick_command(query: &str) -> Option<QuickCommand> {
     if eq_ci(q, b"window tile") || eq_ci(q, b"windows tile") || eq_ci(q, b"tile windows") {
         return Some(QuickCommand::WindowFloatSet(false));
     }
+    if eq_ci(q, b"silkbar") || eq_ci(q, b"autohide") || eq_ci(q, b"auto-hide")
+        || eq_ci(q, b"auto hide") || eq_ci(q, b"silkbar autohide") || eq_ci(q, b"bar autohide")
+    {
+        return Some(QuickCommand::SilkbarAutohideToggle);
+    }
+    if eq_ci(q, b"autohide on") || eq_ci(q, b"silkbar hide") || eq_ci(q, b"hide bar")
+        || eq_ci(q, b"hide silkbar") || eq_ci(q, b"collapse bar") || eq_ci(q, b"collapse silkbar")
+    {
+        return Some(QuickCommand::SilkbarAutohideSet(true));
+    }
+    if eq_ci(q, b"autohide off") || eq_ci(q, b"silkbar show") || eq_ci(q, b"show bar")
+        || eq_ci(q, b"show silkbar") || eq_ci(q, b"pin bar") || eq_ci(q, b"pin silkbar")
+    {
+        return Some(QuickCommand::SilkbarAutohideSet(false));
+    }
 
     None
 }
@@ -1144,6 +1179,9 @@ pub fn format_quick_command(cmd: QuickCommand, out: &mut [u8; 48]) -> usize {
         QuickCommand::WindowFloatToggle => push_u8(out, &mut n, b"Toggle Window Float / Tile"),
         QuickCommand::WindowFloatSet(true) => push_u8(out, &mut n, b"Windows: Float Freely"),
         QuickCommand::WindowFloatSet(false) => push_u8(out, &mut n, b"Windows: Auto-Tile"),
+        QuickCommand::SilkbarAutohideToggle => push_u8(out, &mut n, b"Toggle SilkBar Auto-Hide"),
+        QuickCommand::SilkbarAutohideSet(true) => push_u8(out, &mut n, b"SilkBar: Auto-Hide"),
+        QuickCommand::SilkbarAutohideSet(false) => push_u8(out, &mut n, b"SilkBar: Always Visible"),
     }
     n
 }
@@ -1168,7 +1206,10 @@ pub const fn quick_command_keywords(cmd: QuickCommand) -> &'static str {
             "titlebars title bars topbars classic compact bordered borderless chrome"
         }
         QuickCommand::WindowFloatToggle | QuickCommand::WindowFloatSet(_) => {
-            "window windows float floating tile tiling freely hyprland kde"
+            "window windows float floating tile tiling freely"
+        }
+        QuickCommand::SilkbarAutohideToggle | QuickCommand::SilkbarAutohideSet(_) => {
+            "silkbar bar topbar panel autohide auto-hide collapse hide pin"
         }
     }
 }

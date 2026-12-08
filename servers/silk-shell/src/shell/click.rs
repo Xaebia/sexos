@@ -383,8 +383,26 @@ pub(crate) unsafe fn click_hit_test_and_focus(px: i32, py: i32, buttons_val: u8)
                         if let Some((bx, by, bw, bh)) = get_surface_bounds(surface_id) {
                             let edge = compute_resize_edge(px, py, bx, by, bw, bh);
                             serial_println!("[silk.resize.hit] frame={} surface={} edge={:?} x={} y={}", frame_id, surface_id, edge, px, py);
-                            // A window sized by hand stays that size: the tiling leaves it be.
-                            if !frame_is_zoomed(frame_id) { set_frame_floating(frame_id, true); }
+                            // If dragging an inner horizontal split edge between tiled windows in
+                            // MasterStack/Dwindle, resize the tiled split live instead of floating.
+                            let is_tiled = wm_frame_flags(frame_id)
+                                .is_some_and(|f| (f & (FRAME_FLAG_FLOATING | FRAME_FLAG_ZOOMED)) == 0);
+                            let tiling = wm_tiling();
+                            let tiled_split = is_tiled
+                                && matches!(tiling.layout, wm::Layout::MasterStack | wm::Layout::Dwindle)
+                                && {
+                                    let mut vis = [(0u32, 0u64, wm::Rect::default()); MAX_FRAMES];
+                                    let n = wm_visible_frames(&mut vis, true);
+                                    let work = wm_work_area();
+                                    hypr_ux::is_tiled_horizontal_split_edge(
+                                        matches!(edge, ResizeEdge::Left),
+                                        matches!(edge, ResizeEdge::Right),
+                                        bx, bw, work.x, work.w, tiling.gap_outer as i32, n,
+                                    )
+                                };
+                            RESIZE_TILED_SPLIT = tiled_split;
+                            // A window sized by hand (outside a tiled split) stays that size: tiling leaves it be.
+                            if !tiled_split && !frame_is_zoomed(frame_id) { set_frame_floating(frame_id, true); }
                             try_transition(InteractionState::Resizing {
                                 surface_id,
                                 edge,
@@ -453,34 +471,44 @@ pub(crate) unsafe fn click_hit_test_and_focus(px: i32, py: i32, buttons_val: u8)
             if frame_accepts_input(frame_id) {
                 if let Some((sx, sy, sw, sh)) = get_surface_bounds(sid) {
                     let top_bar = frame_has_top_bar(frame_id);
-                    let rim = if top_bar { frame_rim() } else { (chrome_metrics().px(2) as i32).max(2) };
-                    let band_height = if top_bar { frame_height() } else { rim };
-                    let tab_exclusion = if top_bar { frame_controls_end() } else { FRAME_TAB_LIGHT_EXCLUSION_PX };
-                    let right = sx + sw as i32 - 1;
-                    let bottom = sy + sh as i32 - 1;
-                    let in_rim =
-                        (px >= sx && px < sx + rim)
-                        || (px > right - rim && px <= right)
-                        || (py >= sy && py < sy + band_height)
-                        || (py > bottom - rim && py <= bottom);
-                    let in_tab_strip = if top_bar {
-                        let strip_bot = sy + frame_height();
-                        let tab_strip_start = sx + tab_exclusion;
-                        let right_rim_start = sx + sw as i32 - rim;
-                        py >= sy && py < strip_bot && px >= tab_strip_start && px < right_rim_start
-                            && frame_tab_at(frame_id, px, py).is_some()
-                    } else {
-                        false
-                    };
-                    let light = frame_light_at(frame_id, px, py);
-                    let in_light = light == FRAME_LIGHT_CLOSE || light == FRAME_LIGHT_MINIMIZE || light == FRAME_LIGHT_ZOOM;
-                    if in_rim && !in_tab_strip && !in_light {
+                    let super_held = WM_CHORDS.super_held();
+                    let alt_held = APP_MODIFIERS.key(0).alt;
+                    if left_held && hypr_ux::modifier_drag_allowed(super_held, alt_held, top_bar) {
+                        if super_held {
+                            WM_CHORDS.mark_super_used();
+                        }
                         chrome_owned_drag = true;
-                        chrome_owned_reason = "surface_rim_topbar_zone";
-                    } else if in_tab_strip {
-                        chrome_owned_reason = "tab_strip";
-                    } else if in_light {
-                        chrome_owned_reason = "frame_light";
+                        chrome_owned_reason = "modifier_drag";
+                    } else {
+                        let rim = if top_bar { frame_rim() } else { (chrome_metrics().px(6) as i32).max(FRAME_RESIZE_ZONE_PX) };
+                        let band_height = if top_bar { frame_height() } else { (chrome_metrics().px(10) as i32).max(10) };
+                        let tab_exclusion = if top_bar { frame_controls_end() } else { FRAME_TAB_LIGHT_EXCLUSION_PX };
+                        let right = sx + sw as i32 - 1;
+                        let bottom = sy + sh as i32 - 1;
+                        let in_rim =
+                            (px >= sx && px < sx + rim)
+                            || (px > right - rim && px <= right)
+                            || (py >= sy && py < sy + band_height)
+                            || (py > bottom - rim && py <= bottom);
+                        let in_tab_strip = if top_bar {
+                            let strip_bot = sy + frame_height();
+                            let tab_strip_start = sx + tab_exclusion;
+                            let right_rim_start = sx + sw as i32 - rim;
+                            py >= sy && py < strip_bot && px >= tab_strip_start && px < right_rim_start
+                                && frame_tab_at(frame_id, px, py).is_some()
+                        } else {
+                            false
+                        };
+                        let light = frame_light_at(frame_id, px, py);
+                        let in_light = light == FRAME_LIGHT_CLOSE || light == FRAME_LIGHT_MINIMIZE || light == FRAME_LIGHT_ZOOM;
+                        if in_rim && !in_tab_strip && !in_light {
+                            chrome_owned_drag = true;
+                            chrome_owned_reason = "surface_rim_topbar_zone";
+                        } else if in_tab_strip {
+                            chrome_owned_reason = "tab_strip";
+                        } else if in_light {
+                            chrome_owned_reason = "frame_light";
+                        }
                     }
                 }
             }
@@ -662,7 +690,7 @@ pub(crate) unsafe fn recording_stop_hit(px:i32,py:i32)->bool {
 /// then dispatches the action (workspace switch, launcher, etc.).
 pub(crate) fn handle_silkbar_click(px: i32, py: i32) -> bool {
     if unsafe{recording_stop_hit(px,py)}{return true;}
-    if py < 0 || py >= desktop_bar_height() || px < 0 {
+    if py < 0 || py >= desktop_bar_height() || px < 0 || !unsafe { silkbar_is_visible() } {
         return false;
     }
     if unsafe { silkbar_menus_glue::handle_top_bar_click(px, py) } {

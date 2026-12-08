@@ -26,9 +26,10 @@ pub(crate) unsafe fn wm_tiling() -> wm::Tiling {
     t.gap_inner=chrome_metrics().px(t.gap_inner);t.gap_outer=chrome_metrics().px(t.gap_outer);t
 }
 pub(crate) unsafe fn wm_tiling_mut() -> &'static mut wm::Tiling { &mut WM_TILING[(ACTIVE_SCENE_IDX as usize).min(ATLAS_MAX_SCENES - 1)] }
-/// The desktop below the panel.
+/// The desktop below the panel (or full screen when SilkBar auto-hide is on).
 pub(crate) fn wm_work_area() -> wm::Rect {
-    wm::Rect::new(0, desktop_bar_height(), desktop_width() as u32, (desktop_height() - desktop_bar_height()).max(1) as u32)
+    let top = desktop_work_top();
+    wm::Rect::new(0, top, desktop_width() as u32, (desktop_height() - top).max(1) as u32)
 }
 /// Visible, live frames of the active scene with their bounds; floating ones too.
 pub(crate) unsafe fn wm_visible_frames(out: &mut [(u32, u64, wm::Rect); MAX_FRAMES], tiled_only: bool) -> usize {

@@ -117,6 +117,7 @@ pub const DESKTOP: &[Group] = &[
     Group { title: "Window Management", note: "Applies immediately to open windows and stays in sync with Control Hub.", rows: &[
         row(id::WINDOWS_FLOAT_FREELY, "Window mode", "Auto-tile windows or float freely across the desktop", Ctl::Seg(&["Auto-Tile", "Float Freely"])),
         row(id::WINDOW_TITLE_BARS, "Window title bars", "Classic bordered title bars or Compact borderless windows", Ctl::Seg(&["Compact", "Classic"])),
+        row(id::SILKBAR_AUTOHIDE, "Auto-hide SilkBar", "Collapse the top bar and reveal it on top-edge hover for 2.5s", Ctl::Toggle),
     ] },
     Group { title: "Wallpaper & Widgets", note: "", rows: &[
         row(id::WALLPAPER, "Wallpaper", "", Ctl::Menu),

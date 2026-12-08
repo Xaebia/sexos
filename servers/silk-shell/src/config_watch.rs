@@ -224,6 +224,10 @@ fn take(w: &mut Watch, key: u16, value: i32) {
             crate::set_all_frames_floating(value != 0);
             crate::meta_hub_glue::mark_dirty();
         },
+        id::SILKBAR_AUTOHIDE => unsafe {
+            crate::set_silkbar_autohide(value != 0);
+            crate::meta_hub_glue::mark_dirty();
+        },
         id::MAGNIFIER_ZOOM | id::COLOUR_FILTER | id::STICKY_KEYS | id::SLOW_KEYS | id::BOUNCE_KEYS | id::SCREEN_READER => unsafe { crate::access_glue::setting(key, value) },
         _ => {}
     }

@@ -83,6 +83,12 @@ unsafe fn current_layout() -> Option<Layout> {
 }
 
 /// Captures live audio mixer word (`volume`, `speaker_muted`, `mic_gain`, `mic_muted`).
+/// True while the Meta Control Center / Bento Hub overlay is open or visible.
+pub unsafe fn is_open() -> bool {
+    let g = &*core::ptr::addr_of!(GLUE);
+    g.shown || g.state.visible
+}
+
 pub unsafe fn sync_mixer_word(word: u64) {
     let g = glue();
     if (*core::ptr::addr_of!(crate::TRAY_OWED_VOLUME)).is_none() {
@@ -161,6 +167,7 @@ unsafe fn refresh_state(force_sensors: bool) {
     g.state.noir_accent = crate::ACTIVE_TINT_IDX % meta_hub::ACCENT_COUNT;
     g.state.window_title_bars = crate::config_watch::value(id::WINDOW_TITLE_BARS) != 0;
     g.state.windows_float = crate::config_watch::value(id::WINDOWS_FLOAT_FREELY) != 0;
+    g.state.silkbar_autohide = crate::config_watch::value(id::SILKBAR_AUTOHIDE) != 0;
     g.state.active_space = crate::ACTIVE_SCENE_IDX.min(4);
     let (open_w, parked_w) = crate::bg_apps_glue::summary_counts();
     g.state.open_windows = open_w;
@@ -471,6 +478,15 @@ unsafe fn set_windows_float(floating: bool) {
     sex_pdx::serial_record!("[shell.meta_hub.windows_float] floating={}", floating as u8);
 }
 
+unsafe fn set_silkbar_autohide(enabled: bool) {
+    let g = glue();
+    g.state.silkbar_autohide = enabled;
+    crate::set_silkbar_autohide(enabled);
+    crate::config_watch::changed_here(id::SILKBAR_AUTOHIDE, enabled as i32);
+    sync_display(false);
+    sex_pdx::serial_record!("[shell.meta_hub.silkbar_autohide] enabled={}", enabled as u8);
+}
+
 unsafe fn launch_named_program(name: &str, network: bool) -> bool {
     let Some(packed) = sex_pdx::program_store::pack_name(name.as_bytes()) else {
         return false;
@@ -589,6 +605,11 @@ pub unsafe fn execute_quick_command(cmd: QuickCommand) -> bool {
             set_windows_float(next);
         }
         QuickCommand::WindowFloatSet(float) => set_windows_float(float),
+        QuickCommand::SilkbarAutohideToggle => {
+            let next = !glue().state.silkbar_autohide;
+            set_silkbar_autohide(next);
+        }
+        QuickCommand::SilkbarAutohideSet(on) => set_silkbar_autohide(on),
     }
     true
 }
@@ -657,6 +678,10 @@ pub unsafe fn press(px: i32, py: i32) -> bool {
         HitTarget::TileTitleBars => {
             let next = !g.state.window_title_bars;
             set_window_title_bars(next);
+        }
+        HitTarget::TileSilkbarAutohide => {
+            let next = !g.state.silkbar_autohide;
+            set_silkbar_autohide(next);
         }
         HitTarget::BtnLock => {
             close_launchers();

@@ -56,6 +56,11 @@ static mut ICONS: IconCache = IconCache {
 
 static mut RECEIVER: Receiver = Receiver::new();
 
+/// True while the Spotlight / Control Hub panel is currently visible.
+pub fn is_visible() -> bool {
+    unsafe { (*core::ptr::addr_of!(RECEIVER)).current.visible }
+}
+
 /// Handles an incoming `OP_META_HUB` PDX packet from Shell.
 pub fn receive(caller: u32, arg0: u64, arg1: u64, arg2: u64) -> bool {
     if caller != SHELL_PD {
@@ -999,10 +1004,10 @@ pub fn draw(fb: *mut u32, w: usize, h: usize, total: usize, scale: u32, bar: usi
         );
     }
 
-    // 3b. Window Mode 1x2 Pill Row: Windows Tiling/Floating Freely + Window Title Bars (KDE vs Hyprland).
+    // 3b. Window Mode 1x3 Pill Row: Auto-Tile/Float, Classic/Compact Title Bars, SilkBar Auto-Hide.
     {
         let pill_rad = 9 * s;
-        let ico_sz = (13 * s).min(l.tile_window_float.3.saturating_sub(10 * s)).max(8);
+        let ico_sz = (12 * s).min(l.tile_window_float.3.saturating_sub(10 * s)).max(8);
 
         // Left pill: Windows Tile / Free Float
         let wf = l.tile_window_float;
@@ -1018,21 +1023,21 @@ pub fn draw(fb: *mut u32, w: usize, h: usize, total: usize, scale: u32, bar: usi
         let wf_fg = if wf_act { p.on_accent } else { p.ink };
         fill_rounded(fb, w, h, total, wf, pill_rad, wf_bg);
         stroke_rounded(fb, w, h, total, wf, pill_rad, s, if wf_hov { p.accent } else if wf_act { mix_u8(p.accent_fill, 0x00FF_FFFF, 50) } else { p.divider });
-        let wf_ix = wf.0 + (if l.compact { 7 * s } else { 9 * s });
+        let wf_ix = wf.0 + (if l.compact { 5 * s } else { 7 * s });
         let wf_iy = wf.1 + wf.3.saturating_sub(ico_sz) / 2;
         draw_window_mode_icon(fb, w, h, total, wf_ix, wf_iy, ico_sz, s, wf_fg, wf_act);
-        let wf_tx = wf_ix + ico_sz + 6 * s;
-        let wf_tmax = (wf.0 + wf.2).saturating_sub(wf_tx + 5 * s);
+        let wf_tx = wf_ix + ico_sz + 5 * s;
+        let wf_tmax = (wf.0 + wf.2).saturating_sub(wf_tx + 4 * s);
         let wf_lbl: &[u8] = if l.compact {
-            if wf_act { b"Float" } else { b"Tiled" }
+            if wf_act { b"Float" } else { b"Tile" }
         } else if wf_act {
-            b"Float Freely"
+            b"Float"
         } else {
             b"Auto-Tile"
         };
         draw_text_ui(fb, w, h, total, wf_lbl, wf_tx, wf.1 + wf.3.saturating_sub(ui_h) / 2, wf_fg, sc, wf_tmax, true);
 
-        // Right pill: Window Title Bars Classic (bordered) vs Compact (borderless)
+        // Middle pill: Window Title Bars Classic (bordered) vs Compact (borderless)
         let tb = l.tile_title_bars;
         let tb_hov = hov == HitTarget::TileTitleBars.hover_code();
         let tb_act = st.window_title_bars;
@@ -1046,19 +1051,41 @@ pub fn draw(fb: *mut u32, w: usize, h: usize, total: usize, scale: u32, bar: usi
         let tb_fg = if tb_act { p.on_accent } else { p.ink };
         fill_rounded(fb, w, h, total, tb, pill_rad, tb_bg);
         stroke_rounded(fb, w, h, total, tb, pill_rad, s, if tb_hov { p.accent } else if tb_act { mix_u8(p.accent_fill, 0x00FF_FFFF, 50) } else { p.divider });
-        let tb_ix = tb.0 + (if l.compact { 7 * s } else { 9 * s });
+        let tb_ix = tb.0 + (if l.compact { 5 * s } else { 7 * s });
         let tb_iy = tb.1 + tb.3.saturating_sub(ico_sz) / 2;
         draw_title_bar_icon(fb, w, h, total, tb_ix, tb_iy, ico_sz, s, tb_fg, tb_act);
-        let tb_tx = tb_ix + ico_sz + 6 * s;
-        let tb_tmax = (tb.0 + tb.2).saturating_sub(tb_tx + 5 * s);
-        let tb_lbl: &[u8] = if l.compact {
-            if tb_act { b"Classic" } else { b"Compact" }
-        } else if tb_act {
-            b"Title Bars: Classic"
-        } else {
-            b"Title Bars: Compact"
-        };
+        let tb_tx = tb_ix + ico_sz + 5 * s;
+        let tb_tmax = (tb.0 + tb.2).saturating_sub(tb_tx + 4 * s);
+        let tb_lbl: &[u8] = if tb_act { b"Classic" } else { b"Compact" };
         draw_text_ui(fb, w, h, total, tb_lbl, tb_tx, tb.1 + tb.3.saturating_sub(ui_h) / 2, tb_fg, sc, tb_tmax, true);
+
+        // Right pill: SilkBar Auto-Hide (collapsible top bar) vs Pin Bar (always visible)
+        let ah = l.tile_silkbar_autohide;
+        let ah_hov = hov == HitTarget::TileSilkbarAutohide.hover_code();
+        let ah_act = st.silkbar_autohide;
+        let ah_bg = if ah_act {
+            if ah_hov { mix_u8(p.accent_fill, 0x00FF_FFFF, 28) } else { p.accent_fill }
+        } else if ah_hov {
+            p.tile_hover
+        } else {
+            p.tile_bg
+        };
+        let ah_fg = if ah_act { p.on_accent } else { p.ink };
+        fill_rounded(fb, w, h, total, ah, pill_rad, ah_bg);
+        stroke_rounded(fb, w, h, total, ah, pill_rad, s, if ah_hov { p.accent } else if ah_act { mix_u8(p.accent_fill, 0x00FF_FFFF, 50) } else { p.divider });
+        let ah_ix = ah.0 + (if l.compact { 5 * s } else { 7 * s });
+        let ah_iy = ah.1 + ah.3.saturating_sub(ico_sz) / 2;
+        draw_title_bar_icon(fb, w, h, total, ah_ix, ah_iy, ico_sz, s, ah_fg, !ah_act);
+        let ah_tx = ah_ix + ico_sz + 5 * s;
+        let ah_tmax = (ah.0 + ah.2).saturating_sub(ah_tx + 4 * s);
+        let ah_lbl: &[u8] = if l.compact {
+            if ah_act { b"Auto" } else { b"Pin" }
+        } else if ah_act {
+            b"Auto-Hide"
+        } else {
+            b"Pin Bar"
+        };
+        draw_text_ui(fb, w, h, total, ah_lbl, ah_tx, ah.1 + ah.3.saturating_sub(ui_h) / 2, ah_fg, sc, ah_tmax, true);
     }
 
     // 4. Display Brightness Pill Slider.

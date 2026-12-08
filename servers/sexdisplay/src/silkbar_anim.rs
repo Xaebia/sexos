@@ -24,6 +24,8 @@ pub struct StepResult {
     pub bar_dirty: bool,
     /// True when the SilkBar tray dropdown reveal progressed.
     pub menu_dirty: bool,
+    /// True when the collapsible SilkBar slide height changed (needs full top-strip + window repaint).
+    pub bar_slide_dirty: bool,
     /// True while any animation is in flight; false at rest (zero idle cost).
     pub animating: bool,
 }
@@ -36,6 +38,8 @@ pub struct AnimSnapshot {
     pub ws_expand: [u8; WS_COUNT],
     pub press_slot: Option<u8>,
     pub menu_progress: u8,
+    /// Collapsible SilkBar slide progress (`0` = fully collapsed, `255` = fully revealed).
+    pub bar_reveal: u8,
 }
 
 impl AnimSnapshot {
@@ -45,7 +49,20 @@ impl AnimSnapshot {
         ws_expand: [0; WS_COUNT],
         press_slot: None,
         menu_progress: 255,
+        bar_reveal: 255,
     };
+}
+
+/// Visible SilkBar height in physical pixels for slide progress `bar_reveal` (`0..=255`).
+#[inline]
+pub const fn visible_bar_height(full_bar_h: usize, bar_reveal: u8) -> usize {
+    if bar_reveal == 255 {
+        full_bar_h
+    } else if bar_reveal == 0 {
+        0
+    } else {
+        (full_bar_h * bar_reveal as usize + 127) / 255
+    }
 }
 
 /// Stateful SilkBar animator owned by `sexdisplay`.
@@ -60,6 +77,8 @@ pub struct SilkBarAnim {
     last_tray_open: bool,
     last_tick: u64,
     initialized: bool,
+    autohide: silkbar_model::AutoHideState,
+    bar_reveal: u8,
 }
 
 impl SilkBarAnim {
@@ -74,7 +93,22 @@ impl SilkBarAnim {
             last_tray_open: false,
             last_tick: 0,
             initialized: false,
+            autohide: silkbar_model::AutoHideState::new(),
+            bar_reveal: 255,
         }
+    }
+
+    /// Enable or disable auto-hide mode.
+    pub fn set_autohide(&mut self, enabled: bool, now_ms: u64) {
+        self.autohide.set_enabled(enabled, now_ms);
+        if !enabled {
+            self.bar_reveal = 255;
+        }
+    }
+
+    /// True when auto-hide mode is enabled.
+    pub const fn autohide_enabled(&self) -> bool {
+        self.autohide.enabled
     }
 
     /// Current immutable visual snapshot for rasterizing a frame.
@@ -88,6 +122,7 @@ impl SilkBarAnim {
                 None => None,
             },
             menu_progress: self.menu_progress,
+            bar_reveal: self.bar_reveal,
         }
     }
 
@@ -211,7 +246,39 @@ impl SilkBarAnim {
             animating |= act;
         }
 
-        StepResult { bar_dirty, menu_dirty, animating }
+        StepResult { bar_dirty, menu_dirty, bar_slide_dirty: false, animating }
+    }
+
+    /// Steps the collapsible SilkBar auto-hide state machine and animates `bar_reveal`
+    /// smoothly between `0` (collapsed) and `255` (revealed).
+    /// Returns `(bar_slide_dirty, animating)`.
+    pub fn step_autohide(
+        &mut self,
+        now_ms: u64,
+        animations_on: bool,
+        pointer_y: i32,
+        bar_h: i32,
+        trigger_h: i32,
+        keep_open: bool,
+    ) -> (bool, bool) {
+        let _ = self.autohide.step(now_ms, pointer_y, bar_h, trigger_h, keep_open);
+        let target: u8 = if self.autohide.is_visible() { 255 } else { 0 };
+        if self.bar_reveal == target {
+            return (false, false);
+        }
+        if !animations_on {
+            self.bar_reveal = target;
+            return (true, false);
+        }
+        // ~150ms smooth slide at 60 Hz (~28 units per 16ms frame).
+        let diff = self.bar_reveal.abs_diff(target);
+        let step = 28u8.min(diff).max(1);
+        if self.bar_reveal < target {
+            self.bar_reveal = self.bar_reveal.saturating_add(step);
+        } else {
+            self.bar_reveal = self.bar_reveal.saturating_sub(step);
+        }
+        (true, self.bar_reveal != target)
     }
 
     /// Vertical slide-in offset (px) for SilkBar tray dropdown reveal.

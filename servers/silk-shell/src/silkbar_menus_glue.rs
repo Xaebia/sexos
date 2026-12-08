@@ -529,6 +529,7 @@ pub unsafe fn key(code: u8, value: u64) -> bool {
 
 /// Main loop poll: updates row hover highlight and performs macOS-style top-bar hover switching.
 pub unsafe fn poll() {
+    let _ = crate::silkbar_is_visible();
     crate::wifi_popover_glue::poll();
     let (px, py) = (crate::POINTER_X, crate::POINTER_Y);
     let bar_h = crate::desktop_bar_height();

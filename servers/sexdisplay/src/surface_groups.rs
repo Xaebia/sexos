@@ -9,9 +9,9 @@ impl Group {
     }
 }
 #[derive(Clone, Copy)]
-pub struct FrameGroups { boot_hidden: u8, metrics:sex_pdx::desktop_style::chrome::Metrics, groups: [Option<Group>; CATALOG_CAPACITY] }
+pub struct FrameGroups { boot_hidden: u8, autohide_bar: bool, metrics:sex_pdx::desktop_style::chrome::Metrics, groups: [Option<Group>; CATALOG_CAPACITY] }
 impl FrameGroups {
-    pub const fn new() -> Self { Self { boot_hidden: 0, metrics:sex_pdx::desktop_style::chrome::Metrics::new(1), groups: [None; CATALOG_CAPACITY] } }
+    pub const fn new() -> Self { Self { boot_hidden: 0, autohide_bar: false, metrics:sex_pdx::desktop_style::chrome::Metrics::new(1), groups: [None; CATALOG_CAPACITY] } }
     pub fn begin_quiet_boot(&mut self) { self.boot_hidden = 7; }
     fn boot_bit(sid: u64) -> u8 {
         match sid { 200 => 1, 201 | 156 => 2, 300 => 4, _ => 0 }
@@ -20,9 +20,11 @@ impl FrameGroups {
         if sid == 201 { self.boot_hidden &= !Self::boot_bit(sid); }
     }
     pub fn boot_hidden(&self, sid: u64) -> bool { self.boot_hidden & Self::boot_bit(sid) != 0 }
+    pub fn set_autohide_bar(&mut self, on: bool) { self.autohide_bar = on; }
+    pub fn clip_top(&self) -> usize { if self.autohide_bar { 0 } else { self.metrics.bar() as usize } }
     pub fn set_scale(&mut self,scale:u32){self.metrics=sex_pdx::desktop_style::chrome::Metrics::new(scale);}
     pub fn metrics(&self)->sex_pdx::desktop_style::chrome::Metrics{self.metrics}
-    pub fn rect(&self,s:&Surface,w:usize,h:usize)->(usize,usize,usize,usize){rect_below(s,w,h,self.metrics.bar()as usize)}
+    pub fn rect(&self,s:&Surface,w:usize,h:usize)->(usize,usize,usize,usize){rect_below(s,w,h,self.clip_top())}
     pub fn register(&mut self, catalog: Catalog) {
         if catalog.frame_surface_id().is_none() { return; }
         if self.groups.iter().flatten().any(|g| g.catalog == catalog) { return; }

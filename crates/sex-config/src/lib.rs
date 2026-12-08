@@ -188,6 +188,8 @@ pub mod id {
     /// True (1) once the user explicitly edited `startup.programs` in Settings.
     /// While 0, pre-existing disks with legacy `programs = []` still merge in `DEFAULT_STARTUP_MASK`.
     pub const STARTUP_CUSTOMIZED: u16 = 67;
+    /// Auto-hide SilkBar (0 = always visible, 1 = collapse & reveal on top-edge hover for 2.5s).
+    pub const SILKBAR_AUTOHIDE: u16 = 68;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -319,6 +321,7 @@ pub const KEYS: &[Key] = &[
     Key { id: id::WEATHER, name: "desktop.weather", label: "Weather widget (asks Open-Meteo about your clock's city)", kind: Kind::Bool, default: 1 },
     Key { id: id::WINDOW_TITLE_BARS, name: "desktop.window_title_bars", label: "Window title bars (Classic or Compact)", kind: Kind::Bool, default: 1 },
     Key { id: id::WINDOWS_FLOAT_FREELY, name: "desktop.windows_float_freely", label: "Float windows freely (off for auto-tiling)", kind: Kind::Bool, default: 0 },
+    Key { id: id::SILKBAR_AUTOHIDE, name: "desktop.silkbar_autohide", label: "Auto-hide SilkBar", kind: Kind::Bool, default: 0 },
     Key { id: id::SCALE, name: "display.scale", label: "Scale (0 automatic)", kind: int(0, 3), default: 0 },
     Key { id: id::LAYOUT, name: "keyboard.layout", label: "Keyboard layout", kind: Kind::Choice(LAYOUTS), default: 0 },
     Key { id: id::REPEAT_DELAY, name: "keyboard.repeat_delay_ms", label: "Repeat delay (ms)", kind: int(150, 1000), default: 400 },
@@ -804,17 +807,21 @@ mod tests {
         let mut c = Config::new();
         assert_eq!(c.value(id::WINDOW_TITLE_BARS), 1);
         assert_eq!(c.value(id::WINDOWS_FLOAT_FREELY), 0);
+        assert_eq!(c.value(id::SILKBAR_AUTOHIDE), 0);
         c.set(id::WINDOW_TITLE_BARS, 0).unwrap();
         c.set(id::WINDOWS_FLOAT_FREELY, 1).unwrap();
+        c.set(id::SILKBAR_AUTOHIDE, 1).unwrap();
         let mut buf = [0u8; TEXT_MAX];
         let n = c.write(&mut buf).unwrap();
         let text = core::str::from_utf8(&buf[..n]).unwrap();
         assert!(text.contains("window_title_bars = false\n"), "{text}");
         assert!(text.contains("windows_float_freely = true\n"), "{text}");
+        assert!(text.contains("silkbar_autohide = true\n"), "{text}");
         let mut d = Config::new();
         assert_eq!(d.read(text.as_bytes()).invalid, 0);
         assert_eq!(d.value(id::WINDOW_TITLE_BARS), 0);
         assert_eq!(d.value(id::WINDOWS_FLOAT_FREELY), 1);
+        assert_eq!(d.value(id::SILKBAR_AUTOHIDE), 1);
     }
 
     #[test]
