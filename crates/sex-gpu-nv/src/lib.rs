@@ -96,6 +96,7 @@ pub mod reserved_pdes;
 pub mod r535_vas;
 pub mod rm_vram;
 pub mod rpc;
+pub mod runtime_stack;
 pub mod scanout;
 pub mod scdc;
 pub mod sor;
