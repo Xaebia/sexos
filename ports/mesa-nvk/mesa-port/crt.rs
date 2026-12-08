@@ -142,3 +142,28 @@ pub unsafe extern "C" fn open_memstream(
     }
     core::ptr::null_mut()
 }
+
+/// Forward C `assert()` failures straight to the SexOS boot log before exiting.
+#[no_mangle]
+pub unsafe extern "C" fn __assert_fail(
+    expr: *const c_char,
+    file: *const c_char,
+    line: c_int,
+    func: *const c_char,
+) -> ! {
+    let s = |p: *const c_char| {
+        if p.is_null() {
+            "<null>"
+        } else {
+            CStr::from_ptr(p).to_str().unwrap_or("<utf8>")
+        }
+    };
+    sex_pdx::serial_record!(
+        "[mesa.nvk.probe] ASSERT {}:{} ({}): {}",
+        s(file),
+        line,
+        s(func),
+        s(expr)
+    );
+    sex_pdx::task_finish(134);
+}

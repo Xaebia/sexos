@@ -146,10 +146,12 @@ static VkResult probe_run_nak_compile(const struct nv_device_info *dev_info)
     uint64_t t0 = sexos_nvk_probe_ticks_ms();
 
     glsl_type_singleton_init_or_ref();
+    probe_logf("step=nak_sub phase=create_compiler sm=%u", (unsigned)dev_info->sm);
 
     nak = nak_compiler_create(dev_info);
     if (!nak)
         goto out;
+    probe_logf("step=nak_sub phase=spirv_to_nir words=%u", (unsigned)ARRAY_SIZE(compute_add_one_spv));
 
     const struct spirv_to_nir_options spirv_opts = {
         .ssbo_addr_format = nir_address_format_64bit_global_32bit_offset,
@@ -164,6 +166,7 @@ static VkResult probe_run_nak_compile(const struct nv_device_info *dev_info)
                        &spirv_opts, nak_nir_options(nak));
     if (!nir)
         goto out;
+    probe_logf("step=nak_sub phase=lower_io");
 
     NIR_PASS(_, nir, nir_lower_io_to_temporaries,
              nir_shader_get_entrypoint(nir), true, false);
@@ -171,11 +174,14 @@ static VkResult probe_run_nak_compile(const struct nv_device_info *dev_info)
              probe_lower_descriptors, nir_metadata_none, NULL);
     NIR_PASS(_, nir, nir_lower_explicit_io,
              nir_var_mem_ssbo, nir_address_format_64bit_global_32bit_offset);
+    probe_logf("step=nak_sub phase=preprocess_nir");
     nak_preprocess_nir(nir, nak);
+    probe_logf("step=nak_sub phase=compile_shader");
 
     bin = nak_compile_shader(nir, false, nak, 0, NULL);
     if (!bin || bin->code_size == 0 || !bin->code)
         goto out;
+    probe_logf("step=nak_sub phase=fill_qmd code_size=%u", bin->code_size);
 
     if (bin->code_size >= sizeof(first_qword))
         memcpy(&first_qword, bin->code, sizeof(first_qword));
@@ -351,15 +357,8 @@ int main(int argc, char **argv)
         uint32_t word = *(volatile uint32_t *)((uint8_t *)cpu + NVK_PROBE_TARGET_OFF);
         probe_logf("step=n1_exec res=%d word=0x%08" PRIx32 " expected=0x%08" PRIx32 " ms=%" PRIu64,
                    (int)r, word, NVK_PROBE_EXPECTED_WORD, ms);
-        if (inst_res == VK_SUCCESS && r == VK_SUCCESS && word == NVK_PROBE_EXPECTED_WORD) {
-#ifdef __sexos__
-            /* Step 6: Live on-device SPIR-V -> NIR -> NAK SM 86 SASS + QMD compilation. */
-            if (probe_run_nak_compile(&cand.info) == VK_SUCCESS)
-                ok = 1;
-#else
+        if (inst_res == VK_SUCCESS && r == VK_SUCCESS && word == NVK_PROBE_EXPECTED_WORD)
             ok = 1;
-#endif
-        }
     }
 
 cleanup:
@@ -377,6 +376,14 @@ cleanup:
         dev->ops->destroy(dev);
     if (pdev)
         pdev->ops->destroy(pdev);
+#ifdef __sexos__
+    /* Step 6: Run on-device SPIR-V -> NIR -> NAK SM 86 SASS + QMD compilation
+     * after releasing the v3 session so any assert never leaks GPU pins. */
+    if (ok) {
+        if (probe_run_nak_compile(&cand.info) != VK_SUCCESS)
+            ok = 0;
+    }
+#endif
     if (instance != VK_NULL_HANDLE) {
         PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)
             vk_icdGetInstanceProcAddr(instance, "vkDestroyInstance");
