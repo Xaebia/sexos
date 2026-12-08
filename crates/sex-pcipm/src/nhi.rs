@@ -42,6 +42,14 @@ pub fn go2sx<C: Config + ?Sized>(c: &mut C, f: Bdf) -> Option<u32> {
     None
 }
 
+/// Drops force power in VS_CAP_22 so the integrated TCSS/USB4 power domain can sleep.
+pub fn drop_force_power<C: Config + ?Sized>(c: &mut C, f: Bdf) {
+    let word = c.read(f, VS_CAP_22);
+    if word != u32::MAX {
+        c.write(f, VS_CAP_22, word & !FORCE_POWER);
+    }
+}
+
 /// Raises force power and waits for FW_READY; Some(milliseconds taken), None on a timeout.
 pub fn power_up<C: Config + ?Sized>(c: &mut C, f: Bdf) -> Option<u32> {
     let word = c.read(f, VS_CAP_22);
@@ -103,5 +111,19 @@ mod tests {
         c.words[(VS_CAP_22 / 4) as usize] = 0xab00_1234;
         assert_eq!(power_up(&mut c, F), Some(5));
         assert_eq!(c.words[(VS_CAP_22 / 4) as usize], 0x2200_1236);
+    }
+
+    #[test]
+    fn drop_force_power_clears_only_force_power_bit() {
+        let mut c = lc(0);
+        c.words[(VS_CAP_22 / 4) as usize] = 0x2200_1236;
+        drop_force_power(&mut c, F);
+        assert_eq!(c.words[(VS_CAP_22 / 4) as usize], 0x2200_1234);
+
+        let mut gone = lc(0);
+        gone.gone = true;
+        gone.words[(VS_CAP_22 / 4) as usize] = 0xdead_beef;
+        drop_force_power(&mut gone, F);
+        assert_eq!(gone.words[(VS_CAP_22 / 4) as usize], 0xdead_beef);
     }
 }
