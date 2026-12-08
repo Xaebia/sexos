@@ -215,6 +215,32 @@ python3 "$here/cc.py" "$(command -v clang)" \
 ninja -C "$out/mesa-build" -j4 src/nouveau/compiler/libnak_rs.a 2>&1 | tee "$out/nak.log"
 meson compile -C "$out/mesa-build" -j 4 nvk_sexos_probe 2>&1 | tee "$out/build.log"
 
+# Relink with shifted .text alignment (0.3s each) if any RIP-relative displacement
+# accidentally contains a refused WRPKRU/XRSTOR/XRSTORS byte sequence (scripts/key_bytes.py).
+probe="$out/mesa-build/src/nouveau/vulkan/nvk_sexos_probe"
+ld_script="$src/src/nouveau/vulkan/sexos-build-id.ld"
+seed=0
+while ! python3 "$repo/scripts/key_bytes.py" "$probe"; do
+    seed=$((seed + 1))
+    [[ $seed -le 32 ]] || { echo "nvk_sexos_probe: no key_bytes-clean layout after 32 seeds" >&2; exit 1; }
+    pad=$((seed * 16))
+    echo "[layout] nvk_sexos_probe: relinking with seed=$seed (pad=$pad bytes)"
+    cat > "$ld_script" <<LD
+/* LLD emits one GNU SHA-1 note. Keep the direct-linked image's note mapped. */
+SECTIONS {
+  .note.gnu.build-id : {
+    HIDDEN(nvk_sexos_build_id_note = .);
+    *(.note.gnu.build-id)
+    . = . + $pad;
+  }
+}
+INSERT BEFORE .text;
+ASSERT(SIZEOF(.note.gnu.build-id) >= 36, "NVK needs a GNU build ID of at least 20 bytes")
+LD
+    ninja -C "$out/mesa-build" -j 4 src/nouveau/vulkan/nvk_sexos_probe 2>&1 | tee -a "$out/build.log"
+done
+echo "[layout] nvk_sexos_probe: key_bytes clean at seed=$seed"
+
 # Exercise the constructor with Mesa's real NVKMD structures on the build host.
 cc -std=gnu11 -DHAVE_STRUCT_TIMESPEC -DHAVE_PTHREAD -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -I"$here/.." \
     -I"$src/src" -I"$src/include" -I"$src/src/nouveau/vulkan" \
