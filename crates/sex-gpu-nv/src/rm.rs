@@ -37,6 +37,17 @@ pub const STATIC_INFO_SIZE: usize = 2168;
 pub const CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO: u32 = 0x2080_0a01;
 pub const DISPLAY_STATIC_INFO_SIZE: usize = 28;
 
+/// `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X` (8 B physical/GSP-RM control:
+/// `NvBool flags` + 3 pad bytes at offset 0, `NvU32 duration` in seconds at offset 4).
+pub const CMD_INTERNAL_PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
+pub const PERF_BOOST_SET_2X_SIZE: usize = 8;
+/// `NV2080_CTRL_PERF_BOOST_FLAGS_CMD_*`: clear or assert a P-state/clock boost.
+pub const PERF_BOOST_FLAG_CLEAR: u32 = 0;
+pub const PERF_BOOST_FLAG_BOOST: u32 = 1;
+/// `NV2080_CTRL_PERF_BOOST_DURATION_*` (seconds).
+pub const PERF_BOOST_DURATION_MAX: u32 = 3600;
+pub const PERF_BOOST_DURATION_INFINITE: u32 = 0xffff_ffff;
+
 /// Messages are awaited this many times 10 us (nouveau allows seconds per RPC).
 pub const DEFAULT_POLLS: u32 = 200_000;
 
@@ -158,6 +169,38 @@ impl<'m, 'a> Session<'m, 'a> {
             internal_active_mask: rd32(r, 24).unwrap_or(0),
         })
     }
+
+    /// Boost or clear GA10x P-state / clocks via `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X`
+    /// on the opened subdevice (`CLIENT`, `SUBDEVICE`).
+    ///
+    /// `flags`: `PERF_BOOST_FLAG_BOOST` (`1`) to boost, `PERF_BOOST_FLAG_CLEAR` (`0`) to clear.
+    /// `duration_s`: bounded seconds (`<= 3600`) or `PERF_BOOST_DURATION_INFINITE` (`0xffff_ffff`).
+    pub fn set_perf_boost(
+        &mut self,
+        m: &mut impl Mmio,
+        c: &mut impl Clock,
+        flags: u32,
+        duration_s: u32,
+    ) -> Result<(), Error> {
+        let params = perf_boost_params(flags, duration_s)?;
+        self.control(m, c, CLIENT, SUBDEVICE, CMD_INTERNAL_PERF_BOOST_SET_2X, &params)?;
+        Ok(())
+    }
+}
+
+/// Encode `NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X` (8 bytes:
+/// `flags & 0xff` (`NvBool` + 3 zero pad bytes) at offset 0, `duration_s` at offset 4).
+/// Rejects finite durations above [`PERF_BOOST_DURATION_MAX`] (`3600` s) unless
+/// [`PERF_BOOST_DURATION_INFINITE`] (`0xffff_ffff`) is passed.
+pub fn perf_boost_params(flags: u32, duration_s: u32) -> Result<[u8; PERF_BOOST_SET_2X_SIZE], Error> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    if duration_s != PERF_BOOST_DURATION_INFINITE && duration_s > PERF_BOOST_DURATION_MAX {
+        return Err(Error::Rm { what: CMD_INTERNAL_PERF_BOOST_SET_2X, status: NV_ERR_INVALID_ARGUMENT });
+    }
+    let mut out = [0u8; PERF_BOOST_SET_2X_SIZE];
+    wr32(&mut out, 0, flags & 0xff);
+    wr32(&mut out, 4, duration_s);
+    Ok(out)
 }
 
 /// `rpc_gsp_rm_alloc_v03_00` + params.
