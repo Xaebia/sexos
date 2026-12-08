@@ -16,6 +16,28 @@ const BIND_VA: u64 = 0x0070_0000;
 const TARGET: u64 = 0x800;
 const WORD: u32 = 0x5ec0_0001;
 const TIMEOUT_MS: u64 = 3000;
+const BENCH_DISPATCHES: u64 = 64;
+
+#[inline(always)]
+fn rdtsc() -> u64 {
+    // SAFETY: x86_64 RDTSC is always available on SexOS targets.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+fn calibrate_tsc_per_us() -> u64 {
+    let start = sex_pdx::get_ticks();
+    let mut t = start;
+    while t == start {
+        core::hint::spin_loop();
+        t = sex_pdx::get_ticks();
+    }
+    let (t0, c0) = (t, rdtsc());
+    while sex_pdx::get_ticks() < t0.saturating_add(5) {
+        core::hint::spin_loop();
+    }
+    let cycles = rdtsc().saturating_sub(c0);
+    (cycles / 5_000).clamp(100, 10_000)
+}
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
@@ -121,9 +143,57 @@ pub extern "C" fn _start() -> ! {
     let word = unsafe { words.add(TARGET as usize / 4).read_volatile() };
     let ms = sex_pdx::get_ticks().saturating_sub(started);
     sex_pdx::serial_record!("[nvkpin] word={:#010x} expected={:#010x} ms={}", word, WORD, ms);
-    if word == WORD {
-        sex_pdx::serial_record!("[nvkpin] complete page={:#x} loan=out ms={} (ending now: the service must give the loan back)", page, ms);
-        sex_pdx::task_finish(0);
+    if word != WORD {
+        stop("word", "gpu_did_not_write");
     }
-    stop("word", "gpu_did_not_write");
+
+    // 64-dispatch back-to-back micro-benchmark on the live compute context.
+    let tsc_per_us = calibrate_tsc_per_us();
+    let (compute_token, compute_ring_va, compute_status_va) = contexts[0];
+    let compute_ring = compute_ring_va as *mut ring::Ring;
+    let compute_status = compute_status_va as *const ring::Status;
+    let mut tail = 2u32;
+    let mut next_point = 2u64;
+    let bench_ticks_start = sex_pdx::get_ticks();
+    let bench_tsc_start = rdtsc();
+    for _ in 0..BENCH_DISPATCHES {
+        let bench_seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [next_point, 0, 0, 0, 0, 0, 0] };
+        // SAFETY: lent compute ring page; writes wrap modulo ring::RECORDS.
+        unsafe {
+            core::ptr::addr_of_mut!((*compute_ring).records[tail as usize % ring::RECORDS])
+                .write_volatile(exec);
+            core::ptr::addr_of_mut!((*compute_ring).records[tail.wrapping_add(1) as usize % ring::RECORDS])
+                .write_volatile(bench_seal);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            tail = tail.wrapping_add(2);
+            core::ptr::addr_of_mut!((*compute_ring).tail).write_volatile(tail);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if let Err(e) = call(v3::Call::Kick { context: compute_token }) {
+            stop("bench_kick", e);
+        }
+        let mut answer = Err("timeout");
+        for _ in 0..10 {
+            answer = call(v3::Call::WaitPoint { context: compute_token, point: next_point });
+            if answer != Ok(v3::WAIT_AGAIN) { break; }
+        }
+        if answer != Ok(v3::WAIT_DONE) {
+            let lost = unsafe { core::ptr::addr_of!((*compute_status).lost).read_volatile() };
+            stop("bench_wait", if lost != 0 { "lost" } else { "not_completed" });
+        }
+        next_point += 1;
+    }
+    let bench_tsc_elapsed = rdtsc().saturating_sub(bench_tsc_start);
+    let bench_ticks_ms = sex_pdx::get_ticks().saturating_sub(bench_ticks_start);
+    let total_us = bench_tsc_elapsed / tsc_per_us;
+    let total_ms = if bench_ticks_ms > 0 { bench_ticks_ms } else { total_us / 1_000 };
+    let avg_us = total_us / BENCH_DISPATCHES;
+    sex_pdx::serial_record!(
+        "[nvkpin] bench dispatches={} total_ms={} avg_us={}",
+        BENCH_DISPATCHES, total_ms, avg_us
+    );
+
+    let total_run_ms = sex_pdx::get_ticks().saturating_sub(started);
+    sex_pdx::serial_record!("[nvkpin] complete page={:#x} loan=out ms={} (ending now: the service must give the loan back)", page, total_run_ms);
+    sex_pdx::task_finish(0);
 }

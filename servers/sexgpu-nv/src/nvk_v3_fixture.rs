@@ -18,6 +18,16 @@
 //! boost only on `1 -> 0` when the last boosted client closes, exits, or
 //! faults.
 //!
+//! Live `USERD` direct-doorbell fast-path (`direct_doorbell_fastpath`):
+//! - Batched multi-kick submission (`batch_kick`) drains up to
+//!   `BATCH_KICK_MAX_RECORDS` (32) ring records per `USERD` doorbell write.
+//! - Sub-millisecond TSC spin-then-yield completion polls coherent `release_word`
+//!   before yielding or falling back to timer sleep, eliminating the 1–10 ms
+//!   `sys_wait_self_ticks` floor on short compute dispatches.
+//! - Per-client microsecond latency counters (`total_kicks`,
+//!   `sub_ms_completions`, `last_tsc_cycles`) exposed via `QueryDoorbellInfo`
+//!   and `[nvidia.nvk.v3] phase=bench kicks=<n> total_ms=<ms> avg_us=<us>`.
+//!
 //! Receipt lines: `[nvidia.nvk.v3] ...`.
 
 #[cfg(not(test))]
@@ -77,6 +87,18 @@ pub const CLIENT_BIND_PAGES: u64 = BIND_PAGES / (MAX_CLIENTS as u64);
 pub const CLIENT_BIND_BYTES: u64 = CLIENT_BIND_PAGES * PAGE;
 const MAX_PINS: usize = 16;
 const PENDING_POINTS: usize = 32;
+/// Maximum ring records drained per `USERD` doorbell write in `batch_kick`.
+pub const BATCH_KICK_MAX_RECORDS: usize = 32;
+/// Sub-millisecond TSC spin window before cooperative yield in `direct_doorbell_fastpath`.
+const FASTPATH_SPIN_US: u64 = 500;
+/// Cooperative yield budget after TSC spin before falling back to `clock.wait()`.
+const FASTPATH_YIELD_LIMIT: u32 = 32;
+/// Periodic hardware benchmark telemetry interval (in kicks).
+#[cfg(not(test))]
+const BENCH_LOG_INTERVAL: u64 = 64;
+/// Safe GPFIFO staging watermark below `V3_SLOTS` (32) before an intermediate doorbell flush.
+#[cfg(not(test))]
+const V3_SAFE_STAGE_LIMIT: u32 = 30;
 
 /// Returns the disjoint `[start, end)` GPU VA bind slice for `client_slot`
 /// (`0..MAX_CLIENTS`). Slot 0 is `0x0070_0000..0x0074_0000`.
@@ -197,6 +219,68 @@ struct TeardownReport {
     boosted_clients: u8,
 }
 
+/// Snapshot returned by the `QueryDoorbellInfo` helper for live hardware
+/// latency telemetry (`[nvidia.nvk.v3] phase=bench ...`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DoorbellInfo {
+    pub slot: usize,
+    pub fastpath_enabled: bool,
+    pub gp_put: u32,
+    pub release_word: u32,
+    pub total_kicks: u64,
+    pub total_batched_records: u64,
+    pub doorbell_writes: u64,
+    pub sub_ms_completions: u64,
+    pub last_tsc_cycles: u64,
+    pub total_ms: u64,
+    pub avg_us: u64,
+}
+
+/// Completion polling action chosen by `direct_doorbell_fastpath`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PollAction {
+    /// Hardware `release_word` has reached or passed the waited timeline point.
+    Complete,
+    /// Stay in a zero-syscall coherent RAM poll loop using `spin_loop()`.
+    Spin,
+    /// Cooperatively yield CPU without entering the 1–10 ms timer sleep path.
+    Yield,
+    /// Fall back to `clock.wait()` / RM event check for long-running dispatches.
+    Sleep,
+}
+
+/// Spin-then-yield completion policy for `direct_doorbell_fastpath`.
+fn fastpath_poll_action(
+    fastpath_enabled: bool,
+    completed: u64,
+    target: u64,
+    elapsed_cycles: u64,
+    spin_budget_cycles: u64,
+    yields_done: u32,
+) -> PollAction {
+    if completed >= target {
+        return PollAction::Complete;
+    }
+    if !fastpath_enabled {
+        return PollAction::Sleep;
+    }
+    if elapsed_cycles < spin_budget_cycles {
+        PollAction::Spin
+    } else if yields_done < FASTPATH_YIELD_LIMIT {
+        PollAction::Yield
+    } else {
+        PollAction::Sleep
+    }
+}
+
+/// Caps a ring drain chunk to at most `max_records` (32) records per doorbell write.
+/// Returns `(capped_tail, batch_count)` using modular `u32` ring arithmetic.
+fn plan_batch_drain(head: u32, tail: u32, max_records: usize) -> (u32, u32) {
+    let pending = tail.wrapping_sub(head);
+    let cap = (max_records as u32).min(pending);
+    (head.wrapping_add(cap), cap)
+}
+
 struct ClientSession {
     slot: usize,
     owner_pd: u32,
@@ -209,6 +293,26 @@ struct ClientSession {
     /// Set by `fault_client_state`; blocks further kicks/binds/pins until close or re-open.
     faulted: bool,
     fault_reason: u32,
+    /// Enables batched multi-kick doorbell coalescing and TSC spin-then-yield completion.
+    direct_doorbell_fastpath: bool,
+    /// Last hardware `GP_PUT` observed/published for this client.
+    last_gp_put: u32,
+    /// Last hardware `release_word` observed for this client.
+    last_release_word: u32,
+    /// Total hardware kicks submitted by this client.
+    total_kicks: u64,
+    /// Total ring records drained across batched kicks.
+    total_batched_records: u64,
+    /// Total hardware `USERD` doorbell writes issued for this client.
+    doorbell_writes: u64,
+    /// Completions finished in under 1 ms (via sub-ms TSC spin-then-yield).
+    sub_ms_completions: u64,
+    /// TSC cycles measured on the most recent completed dispatch.
+    last_tsc_cycles: u64,
+    /// Cumulative TSC cycles across completed dispatches.
+    total_tsc_cycles: u64,
+    /// TSC timestamp of the most recent doorbell kick (0 if already accounted).
+    last_kick_tsc: u64,
 }
 
 impl ClientSession {
@@ -223,6 +327,82 @@ impl ClientSession {
             boosted: false,
             faulted: false,
             fault_reason: 0,
+            direct_doorbell_fastpath: true,
+            last_gp_put: 0,
+            last_release_word: 0,
+            total_kicks: 0,
+            total_batched_records: 0,
+            doorbell_writes: 0,
+            sub_ms_completions: 0,
+            last_tsc_cycles: 0,
+            total_tsc_cycles: 0,
+            last_kick_tsc: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn set_direct_doorbell_fastpath(&mut self, enabled: bool) {
+        self.direct_doorbell_fastpath = enabled;
+    }
+
+    fn record_kick(
+        &mut self,
+        gp_put: u32,
+        release_word: u32,
+        records_drained: u32,
+        doorbell_writes: u64,
+        now_tsc: u64,
+    ) {
+        self.last_gp_put = gp_put;
+        self.last_release_word = release_word;
+        self.total_batched_records = self.total_batched_records.saturating_add(u64::from(records_drained));
+        if doorbell_writes > 0 {
+            self.total_kicks = self.total_kicks.saturating_add(1);
+            self.doorbell_writes = self.doorbell_writes.saturating_add(doorbell_writes);
+            self.last_kick_tsc = now_tsc;
+        }
+    }
+
+    fn record_completion(
+        &mut self,
+        gp_put: u32,
+        release_word: u32,
+        elapsed_cycles: u64,
+        tsc_per_us: u64,
+    ) -> (u64, bool) {
+        self.last_gp_put = gp_put;
+        self.last_release_word = release_word;
+        self.last_tsc_cycles = elapsed_cycles;
+        self.total_tsc_cycles = self.total_tsc_cycles.saturating_add(elapsed_cycles);
+        self.last_kick_tsc = 0;
+        let elapsed_us = elapsed_cycles / tsc_per_us.max(1);
+        let sub_ms = elapsed_us < 1_000;
+        if sub_ms {
+            self.sub_ms_completions = self.sub_ms_completions.saturating_add(1);
+        }
+        (elapsed_us, sub_ms)
+    }
+
+    fn query_doorbell_info(&self, tsc_per_us: u64) -> DoorbellInfo {
+        let total_us = self.total_tsc_cycles / tsc_per_us.max(1);
+        let total_ms = total_us / 1_000;
+        let avg_us = if self.total_kicks > 0 {
+            total_us / self.total_kicks
+        } else {
+            0
+        };
+        DoorbellInfo {
+            slot: self.slot,
+            fastpath_enabled: self.direct_doorbell_fastpath,
+            gp_put: self.last_gp_put,
+            release_word: self.last_release_word,
+            total_kicks: self.total_kicks,
+            total_batched_records: self.total_batched_records,
+            doorbell_writes: self.doorbell_writes,
+            sub_ms_completions: self.sub_ms_completions,
+            last_tsc_cycles: self.last_tsc_cycles,
+            total_ms,
+            avg_us,
         }
     }
 
@@ -615,6 +795,15 @@ impl SessionTable {
             boosted_clients: self.boosted_clients,
         })
     }
+
+    /// `QueryDoorbellInfo` helper: returns a client's current fast-path
+    /// `USERD` doorbell tracking and microsecond latency counters.
+    fn query_doorbell_info(&self, client_slot: usize, tsc_per_us: u64) -> Option<DoorbellInfo> {
+        self.clients
+            .get(client_slot)?
+            .as_ref()
+            .map(|c| c.query_doorbell_info(tsc_per_us))
+    }
 }
 
 // ============================================================================
@@ -712,27 +901,44 @@ pub(super) struct Service<'a> {
 struct FixtureRings {
     client_slot: usize,
     slots: [Option<usize>; MAX_CONTEXTS],
+    /// Optional `(q_slot, capped_tail)` limit so `batch_kick` drains at most
+    /// `BATCH_KICK_MAX_RECORDS` (32) records per doorbell write.
+    batch_cap: Option<(usize, u32)>,
 }
 
 #[cfg(not(test))]
 impl FixtureRings {
-    fn from_contexts(client_slot: usize, contexts: &[Option<Context>; MAX_CONTEXTS]) -> Self {
+    fn from_contexts(
+        client_slot: usize,
+        contexts: &[Option<Context>; MAX_CONTEXTS],
+        batch_cap: Option<(usize, u32)>,
+    ) -> Self {
         Self {
             client_slot,
             slots: core::array::from_fn(|k| contexts[k].map(|c| c.slot)),
+            batch_cap,
         }
     }
 
     fn kind(&self, slot: usize) -> usize {
         self.slots.iter().position(|&s| s == Some(slot)).unwrap_or(0)
     }
+
+    fn raw_tail(&self, slot: usize) -> u32 {
+        // SAFETY: the page is this service's; the program writes it through its loan.
+        unsafe { addr_of!((*ring_page(self.client_slot, self.kind(slot))).tail).read_volatile() }
+    }
 }
 
 #[cfg(not(test))]
 impl Rings for FixtureRings {
     fn tail(&self, slot: usize) -> u32 {
-        // SAFETY: the page is this service's; the program writes it through its loan.
-        unsafe { addr_of!((*ring_page(self.client_slot, self.kind(slot))).tail).read_volatile() }
+        if let Some((capped_slot, capped_tail)) = self.batch_cap {
+            if capped_slot == slot {
+                return capped_tail;
+            }
+        }
+        self.raw_tail(slot)
     }
 
     fn copy(&self, slot: usize, index: u32) -> Option<Op> {
@@ -807,6 +1013,13 @@ struct FixtureGpu<'s, 'a> {
     client: &'s mut ClientSession,
     released: &'s mut u32,
     published: bool,
+    /// When true (`direct_doorbell_fastpath`), `release()` stages GPFIFO entries
+    /// without ringing `USERD` immediately; `flush_pending_doorbell()` commits
+    /// the whole batch with a single doorbell write.
+    defer_publish: bool,
+    staged_uncommitted: bool,
+    staged_entries: u32,
+    doorbell_writes: u64,
 }
 
 #[cfg(not(test))]
@@ -822,13 +1035,38 @@ impl FixtureGpu<'_, '_> {
     fn ctx_mut(&mut self, slot: usize) -> Option<&mut Context> {
         self.client.contexts.iter_mut().flatten().find(|c| c.slot == slot)
     }
+
+    /// Commits all staged GPFIFO entries with a single `USERD` doorbell write.
+    fn flush_pending_doorbell(&mut self) -> Result<(), ()> {
+        if !self.staged_uncommitted {
+            return Ok(());
+        }
+        // SAFETY: every staged entry names the fixture's own mapped pages or
+        // a bound pin, whose entries stay until its work has completed.
+        unsafe { self.channel.publish(self.bar0) }.map_err(|_| ())?;
+        self.staged_uncommitted = false;
+        self.staged_entries = 0;
+        self.published = true;
+        self.doorbell_writes = self.doorbell_writes.saturating_add(1);
+        Ok(())
+    }
+
+    fn flush_if_near_full(&mut self) -> Result<(), ()> {
+        if self.defer_publish && self.staged_uncommitted && self.staged_entries >= V3_SAFE_STAGE_LIMIT {
+            self.flush_pending_doorbell()?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(test))]
 impl Gpu for FixtureGpu<'_, '_> {
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
+        self.flush_if_near_full()?;
         let entry = push::exec_entry(va, bytes, no_prefetch).ok_or(())?;
-        self.channel.stage_entry(self.bar0, entry).map_err(|_| ())
+        self.channel.stage_entry(self.bar0, entry).map_err(|_| ())?;
+        self.staged_entries = self.staged_entries.saturating_add(1);
+        Ok(())
     }
 
     fn acquire(&mut self, _slot: usize, waited: usize, point: u64) -> Result<(), ()> {
@@ -841,8 +1079,11 @@ impl Gpu for FixtureGpu<'_, '_> {
             return Err(());
         }
         let payload = w.payload_for(point).ok_or(())?;
+        self.flush_if_near_full()?;
         let words = push::acquire(self.channel.release_va(), u64::from(payload)).ok_or(())?;
-        self.channel.stage_service(self.bar0, &words).map_err(|_| ())
+        self.channel.stage_service(self.bar0, &words).map_err(|_| ())?;
+        self.staged_entries = self.staged_entries.saturating_add(1);
+        Ok(())
     }
 
     fn release(&mut self, slot: usize, point: u64) -> Result<(), ()> {
@@ -853,18 +1094,26 @@ impl Gpu for FixtureGpu<'_, '_> {
             ctx.advance(hw);
             if ctx.pending_len >= PENDING_POINTS { return Err(()); }
         }
+        self.flush_if_near_full()?;
         let payload = self.released.wrapping_add(1);
         let words = push::release(self.channel.release_va(), u64::from(payload)).ok_or(())?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())?;
-        // SAFETY: every staged entry names the fixture's own mapped pages or
-        // a bound pin, whose entries stay until its work has completed.
-        unsafe { self.channel.publish(self.bar0) }.map_err(|_| ())?;
+        self.staged_entries = self.staged_entries.saturating_add(1);
         *self.released = payload;
         if let Some(ctx) = self.ctx_mut(slot) {
             ctx.pending[ctx.pending_len] = (point, payload);
             ctx.pending_len += 1;
         }
-        self.published = true;
+        if self.defer_publish {
+            self.staged_uncommitted = true;
+        } else {
+            // SAFETY: every staged entry names the fixture's own mapped pages or
+            // a bound pin, whose entries stay until its work has completed.
+            unsafe { self.channel.publish(self.bar0) }.map_err(|_| ())?;
+            self.staged_entries = 0;
+            self.published = true;
+            self.doorbell_writes = self.doorbell_writes.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -1291,17 +1540,54 @@ impl<'a> Service<'a> {
         0
     }
 
-    fn drain_slot(
+    /// `QueryDoorbellInfo` v3 helper: returns a client's live `USERD` doorbell
+    /// state and microsecond latency counters.
+    pub(super) fn query_doorbell_info(&self, client_slot: usize) -> Option<DoorbellInfo> {
+        let tsc_per_us = super::TSC_PER_US.load(Ordering::Relaxed).max(1);
+        self.sessions.query_doorbell_info(client_slot, tsc_per_us)
+    }
+
+    /// Emits `[nvidia.nvk.v3] phase=bench kicks=<n> total_ms=<ms> avg_us=<us>`
+    /// hardware telemetry for `client_slot`.
+    fn log_doorbell_bench(&self, client_slot: usize) {
+        if let Some(info) = self.query_doorbell_info(client_slot) {
+            if info.total_kicks > 0 {
+                log!(
+                    "{} phase=bench kicks={} total_ms={} avg_us={} sub_ms={} doorbells={} gp_put={} release_word={:#x}",
+                    LABEL,
+                    info.total_kicks,
+                    info.total_ms,
+                    info.avg_us,
+                    info.sub_ms_completions,
+                    info.doorbell_writes,
+                    info.gp_put,
+                    info.release_word
+                );
+            }
+        }
+    }
+
+    fn drain_slot_batched(
         &mut self,
         bar0: &mut Bar0,
         clock: &mut GuardClock,
         client_slot: usize,
         q_slot: usize,
-    ) -> (Drain, bool) {
+        defer_publish: bool,
+    ) -> (Drain, bool, u64, u32) {
+        let q_head = self.queues(client_slot).head(q_slot).unwrap_or(0);
         let Some(client) = self.sessions.clients[client_slot].as_mut() else {
-            return (Drain::Lost(ring::LOST_RECORD), false);
+            return (Drain::Lost(ring::LOST_RECORD), false, 0, 0);
         };
-        let rings = FixtureRings::from_contexts(client_slot, &client.contexts);
+        let probe_rings = FixtureRings::from_contexts(client_slot, &client.contexts, None);
+        let raw_tail = probe_rings.raw_tail(q_slot);
+        let (capped_tail, _planned) = plan_batch_drain(q_head, raw_tail, BATCH_KICK_MAX_RECORDS);
+        let batch_cap = if defer_publish {
+            Some((q_slot, capped_tail))
+        } else {
+            None
+        };
+        let rings = FixtureRings::from_contexts(client_slot, &client.contexts, batch_cap);
         let mut gpu = FixtureGpu {
             channel: &mut self.channel,
             bar0,
@@ -1310,14 +1596,37 @@ impl<'a> Service<'a> {
             client,
             released: &mut self.released,
             published: false,
+            defer_publish,
+            staged_uncommitted: false,
+            staged_entries: 0,
+            doorbell_writes: 0,
         };
         // SAFETY: `CLIENT_QUEUES[client_slot]` is disjoint from `self.sessions` and `self.channel`.
         let queues = unsafe { &mut (*addr_of_mut!(CLIENT_QUEUES))[client_slot] };
-        let drained = queues.drain(q_slot, &rings, &mut gpu);
-        (drained, gpu.published)
+        let mut drained = queues.drain(q_slot, &rings, &mut gpu);
+        if !matches!(drained, Drain::Lost(_)) && gpu.flush_pending_doorbell().is_err() {
+            drained = Drain::Lost(ring::LOST_FAULT);
+        }
+        let remaining = raw_tail.wrapping_sub(queues.head(q_slot).unwrap_or(q_head));
+        (drained, gpu.published, gpu.doorbell_writes, remaining)
     }
 
-    fn kick(
+    fn drain_slot(
+        &mut self,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        client_slot: usize,
+        q_slot: usize,
+    ) -> (Drain, bool) {
+        let (drained, published, _, _) =
+            self.drain_slot_batched(bar0, clock, client_slot, q_slot, false);
+        (drained, published)
+    }
+
+    /// Batched multi-kick submission: drains up to `BATCH_KICK_MAX_RECORDS` (32)
+    /// ring records per `USERD` doorbell write and updates per-client kick/latency
+    /// counters (`total_kicks`, `doorbell_writes`, `last_gp_put`, `last_release_word`).
+    fn batch_kick(
         &mut self,
         session: &mut Session<'_, '_>,
         bar0: &mut Bar0,
@@ -1331,20 +1640,69 @@ impl<'a> Service<'a> {
             self.fault_client(session, bar0, clock, caller, ring::LOST_FAULT);
             return v3::LOST;
         }
-        let (drained, published) = self.drain_slot(bar0, clock, client_slot, q_slot);
+        let fastpath = self.sessions.clients[client_slot]
+            .as_ref()
+            .is_some_and(|c| c.direct_doorbell_fastpath);
+        let mut total_consumed = 0u32;
+        let mut any_published = false;
+        let mut total_doorbells = 0u64;
+        let mut last_drain = Drain::Consumed(0);
+        // Drain in batches of up to BATCH_KICK_MAX_RECORDS (32) per doorbell write.
+        for _ in 0..4 {
+            let (drained, published, doorbells, remaining) =
+                self.drain_slot_batched(bar0, clock, client_slot, q_slot, fastpath);
+            any_published |= published;
+            total_doorbells = total_doorbells.saturating_add(doorbells);
+            last_drain = drained;
+            match drained {
+                Drain::Consumed(n) => {
+                    total_consumed = total_consumed.saturating_add(n);
+                    if n == 0 || remaining == 0 || !fastpath {
+                        break;
+                    }
+                }
+                Drain::Parked | Drain::Lost(_) => break,
+            }
+        }
+        let now_tsc = super::rdtsc();
+        let gp_put = self.channel.put();
+        let release_word = self.channel.release_word();
+        if let Some(client) = self.sessions.clients[client_slot].as_mut() {
+            client.record_kick(gp_put, release_word, total_consumed, total_doorbells, now_tsc);
+        }
         let head = self.queues(client_slot).head(q_slot);
         let sealed = self.queues(client_slot).sealed(q_slot);
-        log!("{} phase=kick client_slot={} q_slot={} drained={:?} head={:?} sealed={:?} put={} published={}",
-            LABEL, client_slot, q_slot, drained, head, sealed, self.channel.put(), published as u8);
+        let total_kicks = self.sessions.clients[client_slot]
+            .as_ref()
+            .map_or(0, |c| c.total_kicks);
+        // Log initial kick and non-fastpath kicks; suppress per-kick UART chatter during fastpath bursts.
+        if !fastpath || total_kicks <= 1 || matches!(last_drain, Drain::Lost(_)) {
+            log!(
+                "{} phase=kick client_slot={} q_slot={} drained={:?} head={:?} sealed={:?} put={} published={} doorbells={}",
+                LABEL, client_slot, q_slot, last_drain, head, sealed, gp_put, any_published as u8, total_doorbells
+            );
+        }
         self.advance_completed();
         self.publish_status(client_slot);
-        match drained {
+        match last_drain {
             Drain::Lost(why) => {
                 self.fault_client(session, bar0, clock, caller, why);
                 v3::LOST
             }
             _ => 0,
         }
+    }
+
+    fn kick(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        client_slot: usize,
+        caller: u32,
+        q_slot: usize,
+    ) -> u64 {
+        self.batch_kick(session, bar0, clock, client_slot, caller, q_slot)
     }
 
     fn wait(
@@ -1357,14 +1715,18 @@ impl<'a> Service<'a> {
         k: usize,
         point: u64,
     ) -> u64 {
-        let Some((q_slot, is_bind)) = self.sessions.clients[client_slot]
+        let Some((q_slot, is_bind, fastpath, kick_tsc)) = self.sessions.clients[client_slot]
             .as_ref()
-            .and_then(|c| c.contexts[k])
-            .map(|c| (c.slot, c.is_bind))
+            .and_then(|s| s.contexts[k].map(|c| (c.slot, c.is_bind, s.direct_doorbell_fastpath, s.last_kick_tsc)))
         else {
             return v3::STALE;
         };
         let started = sex_pdx::get_ticks();
+        let wait_start_tsc = super::rdtsc();
+        let tsc_per_us = super::TSC_PER_US.load(Ordering::Relaxed).max(1);
+        let spin_budget_cycles = FASTPATH_SPIN_US.saturating_mul(tsc_per_us);
+        let mut yields_done = 0u32;
+
         loop {
             let client_lost = self.sessions.clients[client_slot]
                 .as_ref()
@@ -1372,13 +1734,6 @@ impl<'a> Service<'a> {
             if client_lost || self.queues(client_slot).lost(q_slot).unwrap_or(0) != 0 {
                 return v3::LOST;
             }
-            if let Err(error) = check_events(session, bar0, clock) {
-                log!("{} phase=wait_events caller={} slot={} point={} reason={:?}",
-                    LABEL, caller, client_slot, point, error);
-                self.fault_client(session, bar0, clock, caller, ring::LOST_FAULT);
-                return v3::LOST;
-            }
-            self.advance_completed();
             if is_bind && self.completed(client_slot, k) < point {
                 let (drained, _) = self.drain_slot(bar0, clock, client_slot, q_slot);
                 if let Drain::Lost(why) = drained {
@@ -1388,21 +1743,87 @@ impl<'a> Service<'a> {
             }
             let completed = self.completed(client_slot, k);
             let sealed = self.queues(client_slot).sealed(q_slot).unwrap_or(0);
-            self.publish_status(client_slot);
-            if completed >= point {
-                log!("{} phase=completed client_slot={} context={} point={} release_word={:#x} pending={:?} ms={}",
-                    LABEL, client_slot, k, point, self.channel.release_word(), self.channel.pending(bar0),
-                    sex_pdx::get_ticks().wrapping_sub(started));
-                return v3::WAIT_DONE;
-            }
-            if (!is_bind && point > sealed) || sex_pdx::get_ticks().wrapping_sub(started) >= WAIT_BOUND_MS {
-                log!("{} phase=wait_again client_slot={} context={} point={} completed={} sealed={} pending={:?}",
-                    LABEL, client_slot, k, point, completed, sealed, self.channel.pending(bar0));
+            if !is_bind && point > sealed && completed < point {
+                self.publish_status(client_slot);
+                log!(
+                    "{} phase=wait_again client_slot={} context={} point={} completed={} sealed={} pending={:?}",
+                    LABEL, client_slot, k, point, completed, sealed, self.channel.pending(bar0)
+                );
                 return v3::WAIT_AGAIN;
             }
-            if clock.wait().is_err() {
-                self.fault_client(session, bar0, clock, caller, ring::LOST_TIMEOUT);
-                return v3::LOST;
+
+            let now_tsc = super::rdtsc();
+            let action = fastpath_poll_action(
+                fastpath && !is_bind,
+                completed,
+                point,
+                now_tsc.saturating_sub(wait_start_tsc),
+                spin_budget_cycles,
+                yields_done,
+            );
+            match action {
+                PollAction::Complete => {
+                    self.advance_completed();
+                    self.publish_status(client_slot);
+                    let gp_put = self.channel.put();
+                    let hw = self.channel.release_word();
+                    let ref_tsc = if kick_tsc != 0 { kick_tsc } else { wait_start_tsc };
+                    let elapsed_cycles = now_tsc.saturating_sub(ref_tsc);
+                    let (elapsed_us, total_kicks) = if !is_bind {
+                        if let Some(client) = self.sessions.clients[client_slot].as_mut() {
+                            let (us, _) = client.record_completion(gp_put, hw, elapsed_cycles, tsc_per_us);
+                            (us, client.total_kicks)
+                        } else {
+                            (elapsed_cycles / tsc_per_us, 0)
+                        }
+                    } else {
+                        (elapsed_cycles / tsc_per_us, 0)
+                    };
+                    if !fastpath || is_bind || total_kicks <= 1 {
+                        log!(
+                            "{} phase=completed client_slot={} context={} point={} release_word={:#x} pending={:?} ms={} us={}",
+                            LABEL, client_slot, k, point, hw, self.channel.pending(bar0),
+                            sex_pdx::get_ticks().wrapping_sub(started), elapsed_us
+                        );
+                    }
+                    if !is_bind && total_kicks > 0 && total_kicks % BENCH_LOG_INTERVAL == 0 {
+                        self.log_doorbell_bench(client_slot);
+                    }
+                    return v3::WAIT_DONE;
+                }
+                PollAction::Spin => {
+                    core::hint::spin_loop();
+                }
+                PollAction::Yield => {
+                    yields_done = yields_done.saturating_add(1);
+                    sex_pdx::sys_yield();
+                }
+                PollAction::Sleep => {
+                    if let Err(error) = check_events(session, bar0, clock) {
+                        log!(
+                            "{} phase=wait_events caller={} slot={} point={} reason={:?}",
+                            LABEL, caller, client_slot, point, error
+                        );
+                        self.fault_client(session, bar0, clock, caller, ring::LOST_FAULT);
+                        return v3::LOST;
+                    }
+                    self.advance_completed();
+                    self.publish_status(client_slot);
+                    if self.completed(client_slot, k) >= point {
+                        continue;
+                    }
+                    if sex_pdx::get_ticks().wrapping_sub(started) >= WAIT_BOUND_MS {
+                        log!(
+                            "{} phase=wait_again client_slot={} context={} point={} completed={} sealed={} pending={:?}",
+                            LABEL, client_slot, k, point, self.completed(client_slot, k), sealed, self.channel.pending(bar0)
+                        );
+                        return v3::WAIT_AGAIN;
+                    }
+                    if clock.wait().is_err() {
+                        self.fault_client(session, bar0, clock, caller, ring::LOST_TIMEOUT);
+                        return v3::LOST;
+                    }
+                }
             }
         }
     }
@@ -1511,6 +1932,7 @@ impl<'a> Service<'a> {
             .as_ref()
             .map_or(0, |c| c.pins.iter().flatten().count());
         let task = task_override.or_else(|| self.sessions.clients[client_slot].as_ref().and_then(|c| c.task));
+        self.log_doorbell_bench(client_slot);
         log!("{} phase=teardown why={} slot={} caller={} task={:?} drained={} pins={}",
             LABEL, why, client_slot, target, task, drained as u8, pin_count);
 
@@ -1962,5 +2384,97 @@ mod tests {
         assert_eq!(ctx.pending_len, 1);
         assert_eq!(ctx.advance(11), 2);
         assert_eq!(ctx.pending_len, 0);
+    }
+
+    #[test]
+    fn direct_doorbell_fastpath_spin_then_yield_policy() {
+        let spin_budget = FASTPATH_SPIN_US * 3_000; // 500 us @ 3 GHz
+
+        // Already completed always returns Complete immediately regardless of mode.
+        assert_eq!(fastpath_poll_action(true, 5, 5, 0, spin_budget, 0), PollAction::Complete);
+        assert_eq!(fastpath_poll_action(true, 6, 5, spin_budget * 2, spin_budget, 99), PollAction::Complete);
+        assert_eq!(fastpath_poll_action(false, 5, 5, 0, spin_budget, 0), PollAction::Complete);
+
+        // Fastpath disabled goes straight to legacy timer Sleep.
+        assert_eq!(fastpath_poll_action(false, 4, 5, 0, spin_budget, 0), PollAction::Sleep);
+
+        // Fastpath enabled: sub-ms TSC spin while elapsed < spin_budget.
+        assert_eq!(fastpath_poll_action(true, 4, 5, 0, spin_budget, 0), PollAction::Spin);
+        assert_eq!(fastpath_poll_action(true, 4, 5, spin_budget - 1, spin_budget, 0), PollAction::Spin);
+
+        // Once spin budget elapses, cooperatively yield up to FASTPATH_YIELD_LIMIT.
+        assert_eq!(fastpath_poll_action(true, 4, 5, spin_budget, spin_budget, 0), PollAction::Yield);
+        assert_eq!(
+            fastpath_poll_action(true, 4, 5, spin_budget + 1000, spin_budget, FASTPATH_YIELD_LIMIT - 1),
+            PollAction::Yield
+        );
+
+        // After exhausting yield budget, fall back to Sleep.
+        assert_eq!(
+            fastpath_poll_action(true, 4, 5, spin_budget + 1000, spin_budget, FASTPATH_YIELD_LIMIT),
+            PollAction::Sleep
+        );
+    }
+
+    #[test]
+    fn batch_kick_plan_drains_up_to_32_records_and_wraps_u32() {
+        // Empty ring.
+        assert_eq!(plan_batch_drain(10, 10, BATCH_KICK_MAX_RECORDS), (10, 0));
+        // Small batch (2 records: EXEC + SEAL) drained in full.
+        assert_eq!(plan_batch_drain(0, 2, BATCH_KICK_MAX_RECORDS), (2, 2));
+        // Exact 32-record batch drained in one doorbell write.
+        assert_eq!(plan_batch_drain(4, 36, BATCH_KICK_MAX_RECORDS), (36, 32));
+        // Oversized 60-record burst capped to 32 records per doorbell write.
+        assert_eq!(plan_batch_drain(100, 160, BATCH_KICK_MAX_RECORDS), (132, 32));
+        // Modular u32 wraparound across u32::MAX.
+        let head = u32::MAX - 9;
+        let tail = head.wrapping_add(48);
+        let (capped, count) = plan_batch_drain(head, tail, BATCH_KICK_MAX_RECORDS);
+        assert_eq!(count, 32);
+        assert_eq!(capped, head.wrapping_add(32));
+    }
+
+    #[test]
+    fn doorbell_info_and_microsecond_latency_counters() {
+        let mut table = SessionTable::new(1);
+        let (slot, _, _) = table.open(700).unwrap();
+        let tsc_per_us = 3_000u64; // 3.0 GHz
+
+        // Fastpath enabled by default with zeroed counters.
+        let info0 = table.query_doorbell_info(slot, tsc_per_us).unwrap();
+        assert!(info0.fastpath_enabled);
+        assert_eq!(info0.total_kicks, 0);
+        assert_eq!(info0.sub_ms_completions, 0);
+        assert_eq!(info0.avg_us, 0);
+
+        // Simulate 64 micro-dispatches: 63 sub-ms (25 us each) + 1 longer (1500 us).
+        {
+            let client = table.clients[slot].as_mut().unwrap();
+            for i in 1..=64u32 {
+                client.record_kick(i * 2, i - 1, 2, 1, u64::from(i) * 100_000);
+                let elapsed_us = if i < 64 { 25 } else { 1_500 };
+                let (us, sub_ms) =
+                    client.record_completion(i * 2, i, elapsed_us * tsc_per_us, tsc_per_us);
+                assert_eq!(us, elapsed_us);
+                assert_eq!(sub_ms, i < 64);
+            }
+        }
+
+        let info = table.query_doorbell_info(slot, tsc_per_us).unwrap();
+        assert_eq!(info.slot, slot);
+        assert_eq!(info.gp_put, 128);
+        assert_eq!(info.release_word, 64);
+        assert_eq!(info.total_kicks, 64);
+        assert_eq!(info.total_batched_records, 128);
+        assert_eq!(info.doorbell_writes, 64);
+        assert_eq!(info.sub_ms_completions, 63);
+        assert_eq!(info.last_tsc_cycles, 1_500 * tsc_per_us);
+        // Total us = 63 * 25 + 1500 = 3075 us => total_ms = 3, avg_us = 3075 / 64 = 48.
+        assert_eq!(info.total_ms, 3);
+        assert_eq!(info.avg_us, 48);
+
+        // Toggle fastpath off and verify QueryDoorbellInfo reflects it.
+        table.clients[slot].as_mut().unwrap().set_direct_doorbell_fastpath(false);
+        assert!(!table.query_doorbell_info(slot, tsc_per_us).unwrap().fastpath_enabled);
     }
 }
