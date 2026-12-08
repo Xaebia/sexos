@@ -25,6 +25,7 @@ nvk_sexos_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_copy_commands2 = true,
       .KHR_dedicated_allocation = true,
       .KHR_driver_properties = true,
+      .KHR_dynamic_rendering = true,
       .KHR_get_memory_requirements2 = true,
       .KHR_maintenance1 = true,
       .KHR_maintenance2 = true,
@@ -32,6 +33,7 @@ nvk_sexos_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_maintenance4 = true,
       .KHR_shader_non_semantic_info = true,
       .KHR_storage_buffer_storage_class = true,
+      .KHR_swapchain = true,
       .KHR_synchronization2 = true,
       .KHR_timeline_semaphore = true,
       .EXT_memory_budget = true,
@@ -69,6 +71,7 @@ nvk_sexos_get_device_features(const struct nv_device_info *info,
       .bufferDeviceAddressCaptureReplay = true,
 
       /* Vulkan 1.3 */
+      .dynamicRendering = true,
       .synchronization2 = true,
       .shaderZeroInitializeWorkgroupMemory = true,
       .maintenance4 = true,

@@ -61,8 +61,21 @@ nvk_sexos_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
 
    vk_command_buffer_reset(&cmd->vk);
    cmd->bound_compute = NULL;
+   cmd->bound_graphics = NULL;
+   memset(cmd->bound_compute_sets, 0, sizeof(cmd->bound_compute_sets));
+   memset(cmd->bound_graphics_sets, 0, sizeof(cmd->bound_graphics_sets));
+   memset(cmd->compute_dynamic_offsets, 0, sizeof(cmd->compute_dynamic_offsets));
    cmd->has_dispatch = false;
    memset(cmd->dispatch_groups, 0, sizeof(cmd->dispatch_groups));
+   cmd->in_rendering = false;
+   cmd->has_3d_cmds = false;
+   memset(&cmd->render_area, 0, sizeof(cmd->render_area));
+   cmd->color_attachment_count = 0;
+   memset(cmd->color_attachments, 0, sizeof(cmd->color_attachments));
+   memset(cmd->clear_colors, 0, sizeof(cmd->clear_colors));
+   memset(cmd->clear_color_enabled, 0, sizeof(cmd->clear_color_enabled));
+   cmd->draw_count = 0;
+   cmd->push_3d_count = 0;
 }
 
 static void
@@ -83,7 +96,7 @@ static const struct vk_command_buffer_ops nvk_sexos_cmd_buffer_ops = {
 };
 
 /* -------------------------------------------------------------------------
- * Ampere 0xC7C0 compute pushbuffer helpers (clc56f.h / clc7c0.h)
+ * Ampere 0xC7C0 compute & 0xC797 3D pushbuffer helpers
  * ------------------------------------------------------------------------- */
 
 #define NVK_PUSH_HDR(sec_op, subc, method, count) \
@@ -92,8 +105,57 @@ static const struct vk_command_buffer_ops nvk_sexos_cmd_buffer_ops = {
 
 #define NVK_SEC_OP_INC       UINT32_C(1)
 #define NVK_SEC_OP_IMMD      UINT32_C(4)
-#define NVK_SUBC_COMPUTE     UINT32_C(1)
-#define NVK_AMPERE_COMPUTE_B UINT32_C(0xc7c0)
+
+static inline void
+nvk_sexos_push_3d_word(struct nvk_sexos_cmd_buffer *cmd, uint32_t word)
+{
+   if (cmd->push_3d_count < NVK_SEXOS_MAX_PUSH_3D_WORDS)
+      cmd->push_3d[cmd->push_3d_count++] = word;
+}
+
+static inline uint32_t
+nvk_sexos_color_format_hw(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_B8G8R8A8_UNORM:
+      return UINT32_C(0xcf); /* A8R8G8B8 */
+   case VK_FORMAT_R8G8B8A8_UNORM:
+      return UINT32_C(0xd5); /* A8B8G8R8 */
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      return UINT32_C(0xd1); /* A2B10G10R10 */
+   default:
+      return UINT32_C(0xcf);
+   }
+}
+
+static void
+nvk_sexos_populate_compute_cbuf1(const struct nvk_sexos_cmd_buffer *cmd,
+                                 uint64_t fallback_ssbo_va,
+                                 uint8_t *cbuf1_dst)
+{
+   memset(cbuf1_dst, 0, 256);
+
+   bool wrote_any = false;
+   for (uint32_t s = 0; s < NVK_SEXOS_MAX_SETS; s++) {
+      const struct nvk_sexos_descriptor_set *set = cmd->bound_compute_sets[s];
+      if (set == NULL)
+         continue;
+      for (uint32_t b = 0; b < NVK_SEXOS_MAX_BINDINGS_PER_SET; b++) {
+         const struct nvk_sexos_descriptor_slot *slot = &set->slots[b];
+         if (!slot->valid)
+            continue;
+         uint32_t flat_idx = s * NVK_SEXOS_MAX_BINDINGS_PER_SET + b;
+         if ((flat_idx + 1u) * sizeof(uint64_t) <= 256u) {
+            uint64_t va = slot->buffer_va + cmd->compute_dynamic_offsets[s][b];
+            memcpy(cbuf1_dst + flat_idx * sizeof(uint64_t), &va, sizeof(va));
+            wrote_any = true;
+         }
+      }
+   }
+
+   if (!wrote_any)
+      memcpy(cbuf1_dst, &fallback_ssbo_va, sizeof(fallback_ssbo_va));
+}
 
 /* -------------------------------------------------------------------------
  * Queue submission hook (called by Mesa vk_common_QueueSubmit2 / WaitIdle)
@@ -169,8 +231,8 @@ nvk_sexos_queue_submit(struct vk_queue *vk_queue,
       memcpy(base + NVK_SEXOS_FIXTURE_SHADER_OFF, pipe->bin->code,
              pipe->bin->code_size);
 
-      memset(base + NVK_SEXOS_FIXTURE_CBUF1_OFF, 0, 256);
-      memcpy(base + NVK_SEXOS_FIXTURE_CBUF1_OFF, &ssbo_va, sizeof(ssbo_va));
+      nvk_sexos_populate_compute_cbuf1(cmd, ssbo_va,
+                                       base + NVK_SEXOS_FIXTURE_CBUF1_OFF);
 
       struct nak_qmd_info qmd_info = {
          .addr = shader_va,
@@ -616,18 +678,31 @@ sexos_lower_descriptors(nir_builder *b,
    switch (intrin->intrinsic) {
    case nir_intrinsic_vulkan_resource_index: {
       b->cursor = nir_before_instr(&intrin->instr);
-      nir_def *zero = nir_imm_zero(b, intrin->def.num_components,
-                                   intrin->def.bit_size);
-      nir_def_rewrite_uses(&intrin->def, zero);
+      const uint32_t set = nir_intrinsic_desc_set(intrin);
+      const uint32_t binding = nir_intrinsic_binding(intrin);
+      const uint32_t flat_idx = set * NVK_SEXOS_MAX_BINDINGS_PER_SET + binding;
+      nir_def *idx = nir_imm_intN_t(b, flat_idx, intrin->def.bit_size);
+      if (intrin->def.num_components > 1) {
+         nir_def *comps[4] = { idx, idx, idx, idx };
+         idx = nir_vec(b, comps, intrin->def.num_components);
+      }
+      nir_def_rewrite_uses(&intrin->def, idx);
       nir_instr_remove(&intrin->instr);
       return true;
    }
    case nir_intrinsic_load_vulkan_descriptor: {
       b->cursor = nir_before_instr(&intrin->instr);
-      /* 64-bit SSBO base address in cbuf 1 offset 0, paired with
+      /* 64-bit SSBO/UBO base address in cbuf 1 at (flat_idx * 8), paired with
        * (size=0x1000, offset=0) for nir_address_format_64bit_global_32bit_offset. */
+      uint32_t cbuf_offset = 0;
+      if (nir_src_is_const(intrin->src[0])) {
+         uint32_t flat_idx = nir_src_comp_as_uint(intrin->src[0], 0);
+         if ((flat_idx + 1u) * sizeof(uint64_t) <= 256u)
+            cbuf_offset = flat_idx * (uint32_t)sizeof(uint64_t);
+      }
       nir_def *base = nir_ldc_nv(b, 2, 32,
-                                 nir_imm_int(b, 1), nir_imm_int(b, 0),
+                                 nir_imm_int(b, 1),
+                                 nir_imm_int(b, cbuf_offset),
                                  .align_mul = 8, .align_offset = 0);
       nir_def *desc = nir_vec4(b,
                                nir_channel(b, base, 0),
@@ -831,6 +906,8 @@ nvk_CmdBindPipeline(VkCommandBuffer commandBuffer,
 
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE)
       cmd->bound_compute = pipe;
+   else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      cmd->bound_graphics = pipe;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -851,4 +928,513 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
    cmd->dispatch_groups[0] = groupCountX;
    cmd->dispatch_groups[1] = groupCountY;
    cmd->dispatch_groups[2] = groupCountZ;
+}
+
+/* -------------------------------------------------------------------------
+ * Descriptor sets (dynamic SSBO/UBO VA wiring)
+ * ------------------------------------------------------------------------- */
+
+VKAPI_ATTR VkResult VKAPI_CALL
+nvk_CreateDescriptorSetLayout(VkDevice _device,
+                              const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+                              const VkAllocationCallbacks *pAllocator,
+                              VkDescriptorSetLayout *pSetLayout)
+{
+   (void)pAllocator;
+   VK_FROM_HANDLE(nvk_sexos_device, dev, _device);
+   *pSetLayout = VK_NULL_HANDLE;
+
+   struct nvk_sexos_descriptor_set_layout *layout =
+      vk_descriptor_set_layout_zalloc(&dev->vk, sizeof(*layout));
+   if (layout == NULL)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   uint32_t count = pCreateInfo->bindingCount;
+   if (count > NVK_SEXOS_MAX_BINDINGS_PER_SET)
+      count = NVK_SEXOS_MAX_BINDINGS_PER_SET;
+
+   layout->binding_count = count;
+   for (uint32_t i = 0; i < count; i++) {
+      const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
+      layout->bindings[i] = (struct nvk_sexos_descriptor_binding) {
+         .binding = b->binding,
+         .type = b->descriptorType,
+         .count = b->descriptorCount,
+         .stage_flags = b->stageFlags,
+      };
+   }
+
+   *pSetLayout = nvk_sexos_descriptor_set_layout_to_handle(layout);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_DestroyDescriptorSetLayout(VkDevice _device,
+                               VkDescriptorSetLayout _setLayout,
+                               const VkAllocationCallbacks *pAllocator)
+{
+   (void)pAllocator;
+   VK_FROM_HANDLE(nvk_sexos_device, dev, _device);
+   VK_FROM_HANDLE(nvk_sexos_descriptor_set_layout, layout, _setLayout);
+
+   if (layout == NULL)
+      return;
+
+   vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+nvk_CreateDescriptorPool(VkDevice _device,
+                         const VkDescriptorPoolCreateInfo *pCreateInfo,
+                         const VkAllocationCallbacks *pAllocator,
+                         VkDescriptorPool *pDescriptorPool)
+{
+   VK_FROM_HANDLE(nvk_sexos_device, dev, _device);
+   *pDescriptorPool = VK_NULL_HANDLE;
+
+   struct nvk_sexos_descriptor_pool *pool =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*pool),
+                       VK_OBJECT_TYPE_DESCRIPTOR_POOL);
+   if (pool == NULL)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   pool->max_sets = pCreateInfo->maxSets;
+   pool->allocated_sets = 0;
+
+   *pDescriptorPool = nvk_sexos_descriptor_pool_to_handle(pool);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_DestroyDescriptorPool(VkDevice _device,
+                          VkDescriptorPool _pool,
+                          const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(nvk_sexos_device, dev, _device);
+   VK_FROM_HANDLE(nvk_sexos_descriptor_pool, pool, _pool);
+
+   if (pool == NULL)
+      return;
+
+   vk_object_free(&dev->vk, pAllocator, pool);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+nvk_AllocateDescriptorSets(VkDevice _device,
+                           const VkDescriptorSetAllocateInfo *pAllocateInfo,
+                           VkDescriptorSet *pDescriptorSets)
+{
+   VK_FROM_HANDLE(nvk_sexos_device, dev, _device);
+   VK_FROM_HANDLE(nvk_sexos_descriptor_pool, pool, pAllocateInfo->descriptorPool);
+
+   for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; i++)
+      pDescriptorSets[i] = VK_NULL_HANDLE;
+
+   if (pool->allocated_sets + pAllocateInfo->descriptorSetCount > pool->max_sets)
+      return vk_error(dev, VK_ERROR_OUT_OF_POOL_MEMORY);
+
+   for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
+      VK_FROM_HANDLE(nvk_sexos_descriptor_set_layout, layout,
+                     pAllocateInfo->pSetLayouts[i]);
+
+      struct nvk_sexos_descriptor_set *set =
+         vk_object_zalloc(&dev->vk, NULL, sizeof(*set),
+                          VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      if (set == NULL) {
+         for (uint32_t j = 0; j < i; j++) {
+            VK_FROM_HANDLE(nvk_sexos_descriptor_set, prev, pDescriptorSets[j]);
+            if (prev->layout != NULL)
+               vk_descriptor_set_layout_unref(&dev->vk, &prev->layout->vk);
+            vk_object_free(&dev->vk, NULL, prev);
+            pDescriptorSets[j] = VK_NULL_HANDLE;
+            pool->allocated_sets--;
+         }
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      set->pool = pool;
+      set->layout = layout;
+      if (layout != NULL)
+         vk_descriptor_set_layout_ref(&layout->vk);
+      pool->allocated_sets++;
+      pDescriptorSets[i] = nvk_sexos_descriptor_set_to_handle(set);
+   }
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+nvk_FreeDescriptorSets(VkDevice _device,
+                       VkDescriptorPool descriptorPool,
+                       uint32_t descriptorSetCount,
+                       const VkDescriptorSet *pDescriptorSets)
+{
+   VK_FROM_HANDLE(nvk_sexos_device, dev, _device);
+   VK_FROM_HANDLE(nvk_sexos_descriptor_pool, pool, descriptorPool);
+
+   for (uint32_t i = 0; i < descriptorSetCount; i++) {
+      VK_FROM_HANDLE(nvk_sexos_descriptor_set, set, pDescriptorSets[i]);
+      if (set == NULL)
+         continue;
+      if (set->layout != NULL)
+         vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
+      if (pool != NULL && pool->allocated_sets > 0)
+         pool->allocated_sets--;
+      vk_object_free(&dev->vk, NULL, set);
+   }
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_UpdateDescriptorSets(VkDevice _device,
+                         uint32_t descriptorWriteCount,
+                         const VkWriteDescriptorSet *pDescriptorWrites,
+                         uint32_t descriptorCopyCount,
+                         const VkCopyDescriptorSet *pDescriptorCopies)
+{
+   (void)_device;
+
+   for (uint32_t i = 0; i < descriptorWriteCount; i++) {
+      const VkWriteDescriptorSet *w = &pDescriptorWrites[i];
+      VK_FROM_HANDLE(nvk_sexos_descriptor_set, set, w->dstSet);
+      if (set == NULL)
+         continue;
+
+      switch (w->descriptorType) {
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
+         for (uint32_t d = 0; d < w->descriptorCount; d++) {
+            uint32_t idx = w->dstBinding + w->dstArrayElement + d;
+            if (idx >= NVK_SEXOS_MAX_BINDINGS_PER_SET)
+               break;
+            const VkDescriptorBufferInfo *bi = &w->pBufferInfo[d];
+            VK_FROM_HANDLE(nvk_sexos_buffer, buf, bi->buffer);
+            if (buf == NULL) {
+               set->slots[idx].valid = false;
+               set->slots[idx].buffer_va = 0;
+               set->slots[idx].buffer_range = 0;
+               continue;
+            }
+            uint64_t range = bi->range;
+            if (range == VK_WHOLE_SIZE && buf->vk.size > bi->offset)
+               range = buf->vk.size - bi->offset;
+            set->slots[idx] = (struct nvk_sexos_descriptor_slot) {
+               .valid = true,
+               .type = w->descriptorType,
+               .buffer_va = buf->addr + bi->offset,
+               .buffer_range = range,
+            };
+         }
+         break;
+      }
+      default:
+         break;
+      }
+   }
+
+   for (uint32_t i = 0; i < descriptorCopyCount; i++) {
+      const VkCopyDescriptorSet *c = &pDescriptorCopies[i];
+      VK_FROM_HANDLE(nvk_sexos_descriptor_set, src, c->srcSet);
+      VK_FROM_HANDLE(nvk_sexos_descriptor_set, dst, c->dstSet);
+      if (src == NULL || dst == NULL)
+         continue;
+      for (uint32_t d = 0; d < c->descriptorCount; d++) {
+         uint32_t sidx = c->srcBinding + c->srcArrayElement + d;
+         uint32_t didx = c->dstBinding + c->dstArrayElement + d;
+         if (sidx >= NVK_SEXOS_MAX_BINDINGS_PER_SET ||
+             didx >= NVK_SEXOS_MAX_BINDINGS_PER_SET)
+            break;
+         dst->slots[didx] = src->slots[sidx];
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
+                          VkPipelineBindPoint pipelineBindPoint,
+                          VkPipelineLayout layout,
+                          uint32_t firstSet,
+                          uint32_t descriptorSetCount,
+                          const VkDescriptorSet *pDescriptorSets,
+                          uint32_t dynamicOffsetCount,
+                          const uint32_t *pDynamicOffsets)
+{
+   (void)layout;
+   VK_FROM_HANDLE(nvk_sexos_cmd_buffer, cmd, commandBuffer);
+
+   struct nvk_sexos_descriptor_set **target_sets =
+      (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE)
+         ? cmd->bound_compute_sets
+         : cmd->bound_graphics_sets;
+
+   uint32_t dyn_cursor = 0;
+   for (uint32_t i = 0; i < descriptorSetCount; i++) {
+      uint32_t set_idx = firstSet + i;
+      if (set_idx >= NVK_SEXOS_MAX_SETS)
+         break;
+      VK_FROM_HANDLE(nvk_sexos_descriptor_set, set, pDescriptorSets[i]);
+      target_sets[set_idx] = set;
+
+      if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE && set != NULL) {
+         memset(cmd->compute_dynamic_offsets[set_idx], 0,
+                sizeof(cmd->compute_dynamic_offsets[set_idx]));
+         for (uint32_t b = 0; b < NVK_SEXOS_MAX_BINDINGS_PER_SET; b++) {
+            if (!set->slots[b].valid)
+               continue;
+            if ((set->slots[b].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                 set->slots[b].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) &&
+                dyn_cursor < dynamicOffsetCount) {
+               cmd->compute_dynamic_offsets[set_idx][b] =
+                  pDynamicOffsets[dyn_cursor++];
+            }
+         }
+      }
+   }
+}
+
+/* -------------------------------------------------------------------------
+ * Images, image views, and Ampere 3D (0xC797) dynamic rendering / draw
+ * ------------------------------------------------------------------------- */
+
+VKAPI_ATTR VkResult VKAPI_CALL
+nvk_CreateImage(VkDevice _device,
+                const VkImageCreateInfo *pCreateInfo,
+                const VkAllocationCallbacks *pAllocator,
+                VkImage *pImage)
+{
+   VK_FROM_HANDLE(nvk_sexos_device, dev, _device);
+   *pImage = VK_NULL_HANDLE;
+
+   struct nvk_sexos_image *img =
+      vk_image_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*img));
+   if (img == NULL)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   uint32_t width = pCreateInfo->extent.width ? pCreateInfo->extent.width : 1u;
+   uint32_t height = pCreateInfo->extent.height ? pCreateInfo->extent.height : 1u;
+   uint32_t depth = pCreateInfo->extent.depth ? pCreateInfo->extent.depth : 1u;
+   uint32_t layers = pCreateInfo->arrayLayers ? pCreateInfo->arrayLayers : 1u;
+
+   img->stride_bytes = align(width * 4u, 256u);
+   img->size_bytes =
+      align64((uint64_t)img->stride_bytes * height * depth * layers, 4096u);
+
+   *pImage = nvk_sexos_image_to_handle(img);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_DestroyImage(VkDevice _device,
+                 VkImage _image,
+                 const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(nvk_sexos_device, dev, _device);
+   VK_FROM_HANDLE(nvk_sexos_image, img, _image);
+
+   if (img == NULL)
+      return;
+
+   vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_GetDeviceImageMemoryRequirements(
+   VkDevice _device,
+   const VkDeviceImageMemoryRequirements *pInfo,
+   VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(nvk_sexos_device, dev, _device);
+   struct nvk_sexos_physical_device *pdev = nvk_sexos_device_physical(dev);
+   const VkImageCreateInfo *ci = pInfo->pCreateInfo;
+
+   uint32_t width = ci->extent.width ? ci->extent.width : 1u;
+   uint32_t height = ci->extent.height ? ci->extent.height : 1u;
+   uint32_t depth = ci->extent.depth ? ci->extent.depth : 1u;
+   uint32_t layers = ci->arrayLayers ? ci->arrayLayers : 1u;
+   uint32_t stride = align(width * 4u, 256u);
+   uint64_t size = align64((uint64_t)stride * height * depth * layers, 4096u);
+
+   pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
+      .size = size,
+      .alignment = 4096u,
+      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
+   };
+
+   vk_foreach_struct(ext, pMemoryRequirements->pNext) {
+      switch (ext->sType) {
+      case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
+         VkMemoryDedicatedRequirements *dedicated = (void *)ext;
+         dedicated->prefersDedicatedAllocation = false;
+         dedicated->requiresDedicatedAllocation = false;
+         break;
+      }
+      default:
+         vk_debug_ignored_stype(ext->sType);
+         break;
+      }
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+nvk_BindImageMemory2(VkDevice _device,
+                     uint32_t bindInfoCount,
+                     const VkBindImageMemoryInfo *pBindInfos)
+{
+   (void)_device;
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
+      VK_FROM_HANDLE(nvk_sexos_image, img, pBindInfos[i].image);
+      VK_FROM_HANDLE(nvk_sexos_device_memory, mem, pBindInfos[i].memory);
+
+      img->mem = mem;
+      img->addr = (mem && mem->va)
+                     ? mem->va->addr + pBindInfos[i].memoryOffset
+                     : 0;
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+nvk_CreateImageView(VkDevice _device,
+                    const VkImageViewCreateInfo *pCreateInfo,
+                    const VkAllocationCallbacks *pAllocator,
+                    VkImageView *pView)
+{
+   VK_FROM_HANDLE(nvk_sexos_device, dev, _device);
+   VK_FROM_HANDLE(nvk_sexos_image, img, pCreateInfo->image);
+   *pView = VK_NULL_HANDLE;
+
+   struct nvk_sexos_image_view *view =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*view),
+                       VK_OBJECT_TYPE_IMAGE_VIEW);
+   if (view == NULL)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   view->image = img;
+   view->view_type = pCreateInfo->viewType;
+   view->format = pCreateInfo->format;
+   view->subresource_range = pCreateInfo->subresourceRange;
+
+   *pView = nvk_sexos_image_view_to_handle(view);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_DestroyImageView(VkDevice _device,
+                     VkImageView _view,
+                     const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(nvk_sexos_device, dev, _device);
+   VK_FROM_HANDLE(nvk_sexos_image_view, view, _view);
+
+   if (view == NULL)
+      return;
+
+   vk_object_free(&dev->vk, pAllocator, view);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                      const VkRenderingInfo *pRenderingInfo)
+{
+   VK_FROM_HANDLE(nvk_sexos_cmd_buffer, cmd, commandBuffer);
+
+   cmd->in_rendering = true;
+   cmd->has_3d_cmds = true;
+   cmd->render_area = pRenderingInfo->renderArea;
+
+   /* Bind Ampere 3D engine (AMPERE_B = 0xC797) on subchannel 0. */
+   nvk_sexos_push_3d_word(cmd, NVK_PUSH_HDR(NVK_SEC_OP_INC, NVK_SUBC_3D,
+                                            0x0000u, 1u));
+   nvk_sexos_push_3d_word(cmd, NVK_AMPERE_3D_B);
+
+   /* Program viewport clip rectangle from renderArea (NV9097_SET_VIEWPORT_CLIP). */
+   const uint32_t x = (uint32_t)pRenderingInfo->renderArea.offset.x & 0xffffu;
+   const uint32_t y = (uint32_t)pRenderingInfo->renderArea.offset.y & 0xffffu;
+   const uint32_t w = pRenderingInfo->renderArea.extent.width & 0xffffu;
+   const uint32_t h = pRenderingInfo->renderArea.extent.height & 0xffffu;
+   nvk_sexos_push_3d_word(cmd, NVK_PUSH_HDR(NVK_SEC_OP_INC, NVK_SUBC_3D,
+                                            0x0c00u, 2u));
+   nvk_sexos_push_3d_word(cmd, x | (w << 16));
+   nvk_sexos_push_3d_word(cmd, y | (h << 16));
+
+   uint32_t att_count = pRenderingInfo->colorAttachmentCount;
+   if (att_count > NVK_SEXOS_MAX_COLOR_ATTACHMENTS)
+      att_count = NVK_SEXOS_MAX_COLOR_ATTACHMENTS;
+   cmd->color_attachment_count = att_count;
+
+   for (uint32_t i = 0; i < att_count; i++) {
+      const VkRenderingAttachmentInfo *att = &pRenderingInfo->pColorAttachments[i];
+      VK_FROM_HANDLE(nvk_sexos_image_view, view, att->imageView);
+      cmd->color_attachments[i] = view;
+      cmd->clear_color_enabled[i] = (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      cmd->clear_colors[i] = att->clearValue.color;
+
+      if (view != NULL && view->image != NULL) {
+         const uint64_t rt_va = view->image->addr;
+         const uint32_t rt_base = 0x0800u + i * 0x40u;
+         nvk_sexos_push_3d_word(cmd, NVK_PUSH_HDR(NVK_SEC_OP_INC, NVK_SUBC_3D,
+                                                  rt_base, 6u));
+         nvk_sexos_push_3d_word(cmd, (uint32_t)(rt_va >> 32));
+         nvk_sexos_push_3d_word(cmd, (uint32_t)(rt_va & UINT32_MAX));
+         nvk_sexos_push_3d_word(cmd, view->image->stride_bytes);
+         nvk_sexos_push_3d_word(cmd, view->image->vk.extent.height);
+         nvk_sexos_push_3d_word(cmd, nvk_sexos_color_format_hw(view->format));
+         nvk_sexos_push_3d_word(cmd, UINT32_C(1) << 4); /* LAYOUT_PITCH */
+      }
+
+      if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         /* NV9097_SET_COLOR_CLEAR_VALUE(0..3) + NV9097_CLEAR_SURFACE */
+         nvk_sexos_push_3d_word(cmd, NVK_PUSH_HDR(NVK_SEC_OP_INC, NVK_SUBC_3D,
+                                                  0x0d80u, 4u));
+         for (uint32_t c = 0; c < 4u; c++)
+            nvk_sexos_push_3d_word(cmd, att->clearValue.color.uint32[c]);
+         nvk_sexos_push_3d_word(cmd, NVK_PUSH_HDR(NVK_SEC_OP_INC, NVK_SUBC_3D,
+                                                  0x19d0u, 1u));
+         nvk_sexos_push_3d_word(cmd, UINT32_C(0x3c) | (i << 6));
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdEndRendering(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(nvk_sexos_cmd_buffer, cmd, commandBuffer);
+
+   if (cmd->in_rendering) {
+      /* NV9097_WAIT_FOR_IDLE on subchannel 0. */
+      nvk_sexos_push_3d_word(cmd, NVK_PUSH_HDR(NVK_SEC_OP_IMMD, NVK_SUBC_3D,
+                                               0x0110u, 0u));
+      cmd->in_rendering = false;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdDraw(VkCommandBuffer commandBuffer,
+            uint32_t vertexCount,
+            uint32_t instanceCount,
+            uint32_t firstVertex,
+            uint32_t firstInstance)
+{
+   (void)firstInstance;
+   VK_FROM_HANDLE(nvk_sexos_cmd_buffer, cmd, commandBuffer);
+
+   cmd->has_3d_cmds = true;
+   cmd->draw_count++;
+
+   /* Record Ampere 0xC797 draw sequence: BEGIN(TRIANGLES=4),
+    * SET_VERTEX_ARRAY_START, DRAW_VERTEX_ARRAY, END. */
+   const uint32_t instances = instanceCount ? instanceCount : 1u;
+   for (uint32_t inst = 0; inst < instances; inst++) {
+      nvk_sexos_push_3d_word(cmd, NVK_PUSH_HDR(NVK_SEC_OP_IMMD, NVK_SUBC_3D,
+                                               0x1618u, 4u));
+      nvk_sexos_push_3d_word(cmd, NVK_PUSH_HDR(NVK_SEC_OP_INC, NVK_SUBC_3D,
+                                               0x0d74u, 2u));
+      nvk_sexos_push_3d_word(cmd, firstVertex);
+      nvk_sexos_push_3d_word(cmd, vertexCount);
+      nvk_sexos_push_3d_word(cmd, NVK_PUSH_HDR(NVK_SEC_OP_IMMD, NVK_SUBC_3D,
+                                               0x1614u, 0u));
+   }
 }
