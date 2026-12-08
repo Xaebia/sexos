@@ -68,9 +68,8 @@ jobs:
       - name: Install bindgen-cli and cbindgen
         run: |
           if [[ ! -x "$HOME/.cache/mesa-nvk-tools/bin/bindgen" ]] || [[ ! -x "$HOME/.cache/mesa-nvk-tools/bin/cbindgen" ]]; then
-            rustup toolchain install stable --profile minimal --no-self-update
-            cargo +stable install --locked --version "$BINDGEN_VERSION" --root "$HOME/.cache/mesa-nvk-tools" bindgen-cli
-            cargo +stable install --locked --version "$CBINDGEN_VERSION" --root "$HOME/.cache/mesa-nvk-tools" cbindgen
+            cargo install --locked --version "$BINDGEN_VERSION" --root "$HOME/.cache/mesa-nvk-tools" bindgen-cli
+            cargo install --locked --version "$CBINDGEN_VERSION" --root "$HOME/.cache/mesa-nvk-tools" cbindgen
           fi
           echo "$HOME/.cache/mesa-nvk-tools/bin" >> "$GITHUB_PATH"
 
