@@ -7,6 +7,7 @@ pub mod color_temp;
 pub mod cursor_plane;
 pub mod damage_regions;
 pub mod decor_lut;
+pub mod direct_scanout;
 pub mod frame_pace;
 pub mod frame_pipeline;
 pub mod fullscreen;
