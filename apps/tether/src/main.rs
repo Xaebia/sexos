@@ -13,12 +13,14 @@
 #![no_main]
 
 extern crate alloc;
+mod config;
 mod ui;
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use config::{parse_config, AGENTS};
 use sex_app::{files, launch, net, tray, Event, Window};
 use shibari::{Keeper, Knot, Owner};
 use tether_proto::acp::{
@@ -39,12 +41,12 @@ use ui::{
 };
 
 const TRAY_ID: u8 = 0;
-/// The agents the host bridge can run behind ACP (`tether/agent`): its own names, and
-/// what the toolbar shows. Antigravity (Gemini), Claude and Codex all drive SexOS through
-/// the bridge's MCP tools, gated by this app's capability tier and kill switch.
-const AGENTS: [(&str, &str); 3] = [("antigravity", "Antigravity"), ("claude", "Claude"), ("codex", "Codex")];
 const MAX_READ_BYTES: usize = 256 * 1024;
 const CONFIG_PATH: &[u8] = b"tether.cfg";
+/// Retry `tether.cfg` every 1s during early boot in case Tether launched before NVMe/`sexfiles` mounted `/data/tether`.
+const CONFIG_RETRY_INTERVAL_TICKS: u64 = 1_000;
+/// Stop retrying `tether.cfg` after 60s of uptime if the user genuinely has no config file.
+const CONFIG_RETRY_DEADLINE_TICKS: u64 = 60_000;
 /// Send a Ping every 10s so `sexnet`'s 30s smoltcp inactivity timeout never drops an idle link.
 const HEARTBEAT_INTERVAL_TICKS: u64 = 10_000;
 /// Tear down and reconnect if no frames arrive for 45s despite 10s pings.
@@ -96,6 +98,8 @@ struct TetherApp {
     port: u16,
     use_tls: bool,
     auto_reconnect: bool,
+    config_pending: bool,
+    last_config_retry_tick: u64,
     last_reconnect_tick: u64,
     last_ping_tick: u64,
     last_rx_tick: u64,
@@ -140,6 +144,8 @@ impl TetherApp {
             port,
             use_tls: false,
             auto_reconnect,
+            config_pending: false,
+            last_config_retry_tick: 0,
             last_reconnect_tick: 0,
             last_ping_tick: 0,
             last_rx_tick: 0,
@@ -180,6 +186,7 @@ impl TetherApp {
     }
 
     fn set_pin(&mut self, pin: &str) {
+        self.config_pending = false;
         if let Some(old) = self.pin_knot.take() {
             let _ = self.vault.untie(self.owner, old);
         }
@@ -425,8 +432,39 @@ impl TetherApp {
 
     fn poll_network(&mut self, window: &mut Window) -> bool {
         let Some(d) = self.duplex.as_mut() else {
+            let now = sex_pdx::get_ticks();
+            if self.config_pending && self.host.is_empty() {
+                if now >= CONFIG_RETRY_DEADLINE_TICKS {
+                    self.config_pending = false;
+                } else if now.saturating_sub(self.last_config_retry_tick) >= CONFIG_RETRY_INTERVAL_TICKS {
+                    self.last_config_retry_tick = now;
+                    if let Some((host, port, pin, cap, agent)) = load_config(window) {
+                        self.host = host;
+                        self.port = port;
+                        if let Some(p) = pin {
+                            self.set_pin(&p);
+                        }
+                        self.capability = cap;
+                        self.agent = agent;
+                        self.agent_name = String::from(AGENTS[self.agent].1);
+                        self.auto_reconnect = !self.host.is_empty();
+                        self.config_pending = false;
+                        self.push_console(format!(
+                            "Loaded deferred tether.cfg (host={}:{}, cap={}, agent={})",
+                            self.host,
+                            self.port,
+                            self.capability.label(),
+                            AGENTS[self.agent].0
+                        ));
+                        self.update_tray();
+                        if !self.host.is_empty() {
+                            self.connect(window);
+                        }
+                        return true;
+                    }
+                }
+            }
             if self.auto_reconnect && !self.host.is_empty() && !self.kill_switch {
-                let now = sex_pdx::get_ticks();
                 if now.saturating_sub(self.last_reconnect_tick) >= 3_000 {
                     self.last_reconnect_tick = now;
                     self.connect(window);
@@ -1240,6 +1278,7 @@ impl TetherApp {
             if let Some(pin) = parts.next() {
                 self.set_pin(pin);
             }
+            self.config_pending = false;
             self.auto_reconnect = !self.host.is_empty();
             self.save_config(window);
             self.connect(window);
@@ -1447,52 +1486,11 @@ fn execute_hotswap(id: u64, server: &str, pd: u32, elf: &[u8]) -> String {
     }
 }
 
-/// The agent `tether.cfg` names (`agent=claude`), as an index into `AGENTS`.
-fn load_agent(window: &mut Window) -> usize {
+fn load_config(window: &mut Window) -> Option<(String, u16, Option<String>, CapabilityMode, usize)> {
     let mut buf = [0u8; 1024];
-    let Ok(n) = files::read(window, CONFIG_PATH, &mut buf) else { return 0 };
-    core::str::from_utf8(&buf[..n]).unwrap_or("").lines()
-        .find_map(|l| l.trim().strip_prefix("agent=")).and_then(|v| AGENTS.iter().position(|(k, _)| *k == v.trim()))
-        .unwrap_or(0)
-}
-
-fn load_config(window: &mut Window) -> (String, u16, Option<String>, CapabilityMode) {
-    let mut buf = [0u8; 1024];
-    let Ok(n) = files::read(window, CONFIG_PATH, &mut buf) else {
-        return (String::new(), DEFAULT_PORT, None, CapabilityMode::Observe);
-    };
-    let text = core::str::from_utf8(&buf[..n]).unwrap_or("");
-    let mut host = String::new();
-    let mut port = DEFAULT_PORT;
-    let mut pin = None;
-    let mut cap = CapabilityMode::Observe;
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(v) = line.strip_prefix("host=") {
-            let v = v.trim();
-            if !v.is_empty() {
-                host = String::from(v);
-            }
-        } else if let Some(v) = line.strip_prefix("port=") {
-            if let Ok(p) = v.trim().parse::<u16>() {
-                if p > 0 {
-                    port = p;
-                }
-            }
-        } else if let Some(v) = line.strip_prefix("pin=") {
-            let v = v.trim();
-            if !v.is_empty() {
-                pin = Some(String::from(v));
-            }
-        } else if let Some(v) = line.strip_prefix("capability=") {
-            if let Ok(c) = v.trim().parse::<u8>() {
-                if let Some(mode) = CapabilityMode::from_u8(c) {
-                    cap = mode;
-                }
-            }
-        }
-    }
-    (host, port, pin, cap)
+    let n = files::read(window, CONFIG_PATH, &mut buf).ok()?;
+    let text = core::str::from_utf8(&buf[..n]).ok()?;
+    Some(parse_config(text))
 }
 
 fn parse_args(raw: &[u8]) -> (String, u16, Option<String>, Option<CapabilityMode>) {
@@ -1537,7 +1535,10 @@ pub extern "C" fn _start() -> ! {
     let mut window = Window::open();
     window.title(b"Tether");
 
-    let (saved_host, saved_port, saved_pin, saved_cap) = load_config(&mut window);
+    let loaded = load_config(&mut window);
+    let config_loaded = loaded.is_some();
+    let (saved_host, saved_port, saved_pin, saved_cap, saved_agent) =
+        loaded.unwrap_or_else(|| (String::new(), DEFAULT_PORT, None, CapabilityMode::Observe, 0));
     let mut args_buf = [0u8; sex_pdx::fs::ARGS_MAX];
     let (cli_host, cli_port, cli_pin, cli_cap) = parse_args(files::args(&mut window, &mut args_buf));
 
@@ -1556,8 +1557,10 @@ pub extern "C" fn _start() -> ! {
     let owner = Owner(window.target);
     let mut app = TetherApp::new(owner, host, port, pin);
     app.capability = initial_cap;
-    app.agent = load_agent(&mut window);
+    app.agent = saved_agent;
     app.agent_name = String::from(AGENTS[app.agent].1);
+    app.config_pending = !config_loaded && !has_cli_override;
+    app.last_config_retry_tick = sex_pdx::get_ticks();
     if has_cli_override {
         app.save_config(&mut window);
     }
