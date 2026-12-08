@@ -518,6 +518,15 @@ impl TetherApp {
                         self.last_ping_tick = now;
                         self.send_frame(window, Frame::heartbeat_ping(now));
                     }
+                } else {
+                    // Tear down stalled pre-Wi-Fi Connecting/handshake sockets after 6s so
+                    // auto_reconnect retries once DHCP/Wi-Fi is up.
+                    let now = sex_pdx::get_ticks();
+                    if now.saturating_sub(self.last_reconnect_tick) >= 6_000 {
+                        self.push_console("Connect/handshake timeout (6s); retrying.");
+                        self.disconnect(window);
+                        return true;
+                    }
                 }
                 changed || activity
             }
