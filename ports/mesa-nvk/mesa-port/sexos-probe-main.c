@@ -175,6 +175,7 @@ static VkResult probe_run_nak_compile(const struct nv_device_info *dev_info)
              probe_lower_descriptors, nir_metadata_none, NULL);
     NIR_PASS(_, nir, nir_lower_explicit_io,
              nir_var_mem_ssbo, nir_address_format_64bit_global_32bit_offset);
+    NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
     probe_logf("step=nak_sub phase=preprocess_nir");
     nak_preprocess_nir(nir, nak);
     probe_logf("step=nak_sub phase=compile_shader");

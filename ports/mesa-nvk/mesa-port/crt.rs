@@ -128,19 +128,28 @@ pub unsafe extern "C" fn stpcpy(mut dst: *mut c_char, mut src: *const c_char) ->
     }
 }
 
-/// POSIX `open_memstream` stub needed by Mesa `libmesa_util.a` (`memstream.c` debug helper).
+/// POSIX `open_memstream` backed by a sink `sex-libc` `FILE *` so Mesa's
+/// `u_memstream_open` / `NirInstrPrinter::new()` succeeds cleanly on SexOS.
 #[no_mangle]
 pub unsafe extern "C" fn open_memstream(
     bufp: *mut *mut c_char,
     sizep: *mut usize,
 ) -> *mut c_void {
+    extern "C" {
+        fn fdopen(fd: c_int, mode: *const c_char) -> *mut c_void;
+        fn malloc(size: usize) -> *mut c_void;
+    }
     if !bufp.is_null() {
-        *bufp = core::ptr::null_mut();
+        let empty = malloc(1) as *mut c_char;
+        if !empty.is_null() {
+            *empty = 0;
+        }
+        *bufp = empty;
     }
     if !sizep.is_null() {
         *sizep = 0;
     }
-    core::ptr::null_mut()
+    fdopen(-1, b"w\0".as_ptr().cast())
 }
 
 /// Forward C `assert()` failures straight to the SexOS boot log before exiting.
