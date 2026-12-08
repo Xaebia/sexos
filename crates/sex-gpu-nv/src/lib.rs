@@ -110,6 +110,7 @@ pub mod userd_ring;
 pub mod vbios;
 pub mod vram_alloc;
 pub mod vram_paging;
+pub mod workgraph;
 
 /// 32-bit register access to BAR0 (the 16 MiB register window).
 pub trait Mmio {
