@@ -43,4 +43,6 @@ VkResult nvkmd_sexos_query_candidate(struct nvkmd_sexos_candidate *candidate);
 
 VkResult nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj,
                                      struct nvkmd_pdev **pdev_out);
+
+uint64_t nvkmd_sexos_pdev_gart_bytes(struct nvkmd_pdev *pdev);
 #endif

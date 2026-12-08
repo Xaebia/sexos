@@ -11,7 +11,7 @@
 +if host_machine.system() == 'sexos'
 +  executable(
 +    'nvk_sexos_probe',
-+    [nvk_entrypoints, 'nvk_instance.c', 'sexos-enumerate.c', 'nvkmd_sexos.c', 'sexos-probe-main.c'],
++    [nvk_entrypoints, 'nvk_instance.c', 'sexos-physical-device.c', 'sexos-enumerate.c', 'nvkmd/nvkmd.c', 'nvkmd_sexos.c', 'sexos-probe-main.c'],
 +    c_args : ['-I' + meson.current_source_dir() / 'sexos-pdx'],
 +    dependencies : [idep_mesautil, idep_nir, idep_nak, idep_vulkan_runtime, idep_vulkan_util],
 +    include_directories : [inc_include, inc_src, include_directories('../headers')],
@@ -24,53 +24,53 @@
 +
 --- a/src/nouveau/vulkan/nvk_instance.c
 +++ b/src/nouveau/vulkan/nvk_instance.c
-@@ -7,0 +8,5 @@
+@@ -7,0 +8,6 @@
 +#ifdef __sexos__
 +#include "nvkmd_sexos.h"
++#include "sexos-physical-device.h"
 +#include "vk_alloc.h"
 +#include <string.h>
 +#else
-@@ -8,0 +14 @@
+@@ -8,0 +15 @@
 +#endif
-@@ -60 +66 @@
+@@ -60 +67 @@
 -#ifndef VK_USE_PLATFORM_WIN32_KHR
 +#if !defined(VK_USE_PLATFORM_WIN32_KHR) && !defined(__sexos__)
-@@ -101,0 +108 @@
+@@ -101,0 +109 @@
 +#ifndef __sexos__
-@@ -134,0 +142,21 @@
+@@ -134,0 +143,19 @@
 +#endif
 +
 +#ifdef __sexos__
 +static VkResult
 +nvk_sexos_enumerate(struct vk_instance *instance)
 +{
-+   struct nvkmd_pdev *pdev;
-+   VkResult result = nvkmd_sexos_try_create_pdev(&instance->base, &pdev);
++   struct vk_physical_device *pdevice = NULL;
++   VkResult result = nvk_create_sexos_physical_device(instance, &pdevice);
 +   /* An explicitly closed, authenticated gate is a successful empty list. */
 +   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
 +      return VK_SUCCESS;
 +   if (result != VK_SUCCESS)
 +      return result;
 +
-+   /* A future NVKMD constructor alone cannot publish Vulkan queues. */
-+   if (pdev)
-+      nvkmd_pdev_destroy(pdev);
-+   return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
++   list_addtail(&pdevice->link, &instance->physical_devices.list);
++   return VK_SUCCESS;
 +}
 +#endif
 +
-@@ -154,0 +183 @@
+@@ -154,0 +182 @@
 +#ifndef __sexos__
-@@ -157,0 +187 @@
+@@ -157,0 +186 @@
 +#endif
-@@ -164,0 +195 @@
+@@ -164,0 +194 @@
 +#ifndef __sexos__
-@@ -166 +197,20 @@
+@@ -166 +196,21 @@
 -
 +#endif
 +
 +#ifdef __sexos__
 +   instance->vk.physical_devices.enumerate = nvk_sexos_enumerate;
++   instance->vk.physical_devices.destroy = nvk_sexos_physical_device_destroy;
 +   /* Linker script locates this image's mapped GNU build-id note. */
 +   extern const struct {
 +      uint32_t namesz, descsz, type;
@@ -93,6 +93,19 @@
 @@ -222,0 +275 @@
 +#ifndef __sexos__
 @@ -224,0 +278 @@
++#endif
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.c
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
+@@ -7 +7,3 @@
+-#include "nouveau/nvkmd_nouveau.h"
++#ifndef __sexos__
++#include "nouveau/nvkmd_nouveau.h"
++#endif
+@@ -90,0 +93,3 @@
++#ifdef __sexos__
++   return VK_ERROR_INCOMPATIBLE_DRIVER;
++#else
+@@ -92,0 +98 @@
 +#endif
 --- a/src/util/log.c
 +++ b/src/util/log.c

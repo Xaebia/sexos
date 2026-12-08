@@ -154,6 +154,7 @@ jobs:
           llvm-nm --defined-only "$NAK" | rg ' T nak_(compiler_create|compile_shader)$'
           llvm-readelf -n "$PROBE" | rg 'NT_GNU_BUILD_ID'
           llvm-nm "$PROBE" | rg ' [tT] (nvk_CreateInstance|vk_common_EnumeratePhysicalDevices|nvk_sexos_enumerate)$'
+          llvm-nm "$PROBE" | rg ' [tT] (nvk_create_sexos_physical_device|nvk_GetPhysicalDeviceMemoryProperties2|nvk_GetPhysicalDeviceQueueFamilyProperties2)$'
 
           python3 - "$PROBE" <<'PY'
           import pathlib, struct, sys

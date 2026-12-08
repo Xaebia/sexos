@@ -266,10 +266,65 @@ int main(int argc, char **argv)
     /* Step 1: Real Mesa vkCreateInstance via ICD entrypoint. */
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)
         vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
-    VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    VkApplicationInfo app_info = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "nvk_sexos_probe",
+        .apiVersion = VK_API_VERSION_1_3,
+    };
+    VkInstanceCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app_info,
+    };
     VkResult inst_res = create ? create(&info, NULL, &instance)
                                : VK_ERROR_INITIALIZATION_FAILED;
     probe_logf("step=vkCreateInstance res=%d", (int)inst_res);
+
+    /* Step 1b: Real Vulkan vkEnumeratePhysicalDevices + properties/memory/queue queries. */
+    bool vk_enum_ok = false;
+    if (inst_res == VK_SUCCESS && instance != VK_NULL_HANDLE) {
+        PFN_vkEnumeratePhysicalDevices enum_devs = (PFN_vkEnumeratePhysicalDevices)
+            vk_icdGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices");
+        PFN_vkGetPhysicalDeviceProperties get_props = (PFN_vkGetPhysicalDeviceProperties)
+            vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties");
+        PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)
+            vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties");
+        PFN_vkGetPhysicalDeviceQueueFamilyProperties get_qprops = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)
+            vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+
+        uint32_t phys_count = 0;
+        VkPhysicalDevice phys_dev = VK_NULL_HANDLE;
+        VkPhysicalDeviceProperties props = {0};
+        VkPhysicalDeviceMemoryProperties mem_props = {0};
+        uint32_t qf_count = 0;
+        uint64_t vram_heap = 0;
+
+        VkResult enum_res = enum_devs ? enum_devs(instance, &phys_count, NULL)
+                                      : VK_ERROR_INITIALIZATION_FAILED;
+        if (enum_res == VK_SUCCESS && phys_count >= 1) {
+            uint32_t one = 1;
+            enum_res = enum_devs(instance, &one, &phys_dev);
+            if ((enum_res == VK_SUCCESS || enum_res == VK_INCOMPLETE) &&
+                phys_dev != VK_NULL_HANDLE && get_props && get_mem_props) {
+                get_props(phys_dev, &props);
+                get_mem_props(phys_dev, &mem_props);
+                for (uint32_t i = 0; i < mem_props.memoryHeapCount; i++) {
+                    if (mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                        vram_heap = mem_props.memoryHeaps[i].size;
+                        break;
+                    }
+                }
+                if (get_qprops)
+                    get_qprops(phys_dev, &qf_count, NULL);
+                if (phys_count == 1 && props.vendorID == 0x10de &&
+                    props.deviceID != 0 && vram_heap > 0 && qf_count >= 1) {
+                    vk_enum_ok = true;
+                }
+            }
+        }
+        probe_logf("step=vkEnumeratePhysicalDevices count=%u vendor=0x%04x device=0x%04x api=0x%x vram_heap=%" PRIu64 " name=%s",
+                   phys_count, props.vendorID, props.deviceID, props.apiVersion,
+                   vram_heap, props.deviceName);
+    }
 
     /* Step 2: Query authenticated device_info_v2 snapshot from PD53. */
     struct nvkmd_sexos_candidate cand = {0};
@@ -359,7 +414,7 @@ int main(int argc, char **argv)
         uint32_t word = *(volatile uint32_t *)((uint8_t *)cpu + NVK_PROBE_TARGET_OFF);
         probe_logf("step=n1_exec res=%d word=0x%08" PRIx32 " expected=0x%08" PRIx32 " ms=%" PRIu64,
                    (int)r, word, NVK_PROBE_EXPECTED_WORD, ms);
-        if (inst_res == VK_SUCCESS && r == VK_SUCCESS && word == NVK_PROBE_EXPECTED_WORD)
+        if (inst_res == VK_SUCCESS && vk_enum_ok && r == VK_SUCCESS && word == NVK_PROBE_EXPECTED_WORD)
             ok = 1;
     }
 

@@ -13,6 +13,7 @@
 struct nvkmd_sexos_pdev {
    struct nvkmd_pdev base;
    uint64_t epoch;
+   uint64_t gart_bytes;
    uint64_t va_usable_start;
    uint64_t va_usable_end;
    uint64_t va_replay_start;
@@ -1370,6 +1371,7 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj,
    spdev->base.sync_types = nvkmd_sexos_sync_types;
 
    spdev->epoch = candidate.epoch;
+   spdev->gart_bytes = candidate.gart_bytes;
    spdev->va_usable_start = candidate.va_usable_start;
    spdev->va_usable_end = candidate.va_usable_end;
    spdev->va_replay_start = candidate.va_replay_start;
@@ -1378,4 +1380,12 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj,
 
    *pdev_out = &spdev->base;
    return VK_SUCCESS;
+}
+
+uint64_t
+nvkmd_sexos_pdev_gart_bytes(struct nvkmd_pdev *pdev)
+{
+   if (!pdev)
+      return 0;
+   return to_sexos_pdev(pdev)->gart_bytes;
 }
