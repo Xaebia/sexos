@@ -67,7 +67,25 @@ fn load() -> (Config, u64) {
 
 /// The Privacy page's program rows, from Files. Files lets this program, and no other,
 /// list grants and change the person's answers (`sex_pdx::package`).
+fn load_app_perms(window: &mut Window, gui: &mut GuiState) {
+    let mut buf = [0u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+    gui.app_perms = match sex_app::files::read(window, sex_pdx::app_permissions::CONFIG_PATH_AT, &mut buf) {
+        Ok(n) => sex_pdx::app_permissions::PermissionTable::parse(&buf[..n]),
+        Err(_) => sex_pdx::app_permissions::PermissionTable::new(),
+    };
+}
+
+fn save_app_perms(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &str) {
+    let mut buf = [0u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+    let n = gui.app_perms.serialize(&mut buf);
+    match sex_app::files::write(window, sex_pdx::app_permissions::CONFIG_PATH_AT, &buf[..n]) {
+        Ok(()) => m.say(notice),
+        Err(_) => m.say("Could not save Spotlight app permissions."),
+    }
+}
+
 fn load_grants(window: &mut Window, m: &mut Model, gui: &mut GuiState, rows: &mut [grants::Row; grants::ROWS_MAX]) -> usize {
+    load_app_perms(window, gui);
     let (status, report) = sex_app::files::package(window, pkg::GRANTS, b"", 0);
     let n = if status == sex_pdx::fs::OK { grants::parse(&report, rows) } else { 0 };
     let defaults = [m.values.value(sex_config::id::FIRST_RUN_NETWORK), m.values.value(sex_config::id::FIRST_RUN_MICROPHONE)];
@@ -1423,6 +1441,51 @@ pub extern "C" fn _start() -> ! {
                                     let row = rows[idx];
                                     change_grant(&mut window, &mut m, &row, allow);
                                     load_grants(&mut window, &mut m, gui, &mut rows);
+                                }
+                            }
+                            UiAction::ToggleAppNet(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        let next = !gui.app_perms.effective_network(name);
+                                        if gui.app_perms.set_net(name, next) {
+                                            save_app_perms(
+                                                &mut window,
+                                                &mut m,
+                                                gui,
+                                                if next {
+                                                    "Saved +net default for Spotlight launch (live immediately)."
+                                                } else {
+                                                    "Disabled +net for Spotlight launch (live immediately)."
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            UiAction::ResetAppNet(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        if gui.app_perms.clear_net(name) {
+                                            save_app_perms(
+                                                &mut window,
+                                                &mut m,
+                                                gui,
+                                                "Reset app to built-in Spotlight +net default.",
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             UiAction::StartPassword => {

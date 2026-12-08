@@ -175,29 +175,8 @@ unsafe fn launch_named_program(name: &str, network: bool) -> bool {
     ok
 }
 
-fn program_needs_network(name: &str) -> bool {
-    matches!(
-        name,
-        "kaleidoscope"
-            | "vegavis"
-            | "sexport"
-            | "valentine"
-            | "tailor"
-            | "tether"
-            | "flirt"
-            | "gossip"
-            | "sexshop"
-            | "brootlite"
-            | "qupid"
-            | "swingers"
-            | "tatami"
-            | "cabaret"
-            | "rendezvous"
-            | "hookup"
-            | "lurk"
-            | "needle"
-            | "moan-studio"
-    )
+pub(crate) fn program_needs_network(name: &str) -> bool {
+    sex_pdx::app_permissions::default_network(name)
 }
 
 unsafe fn dispatch_launch(target: LaunchTarget) {
@@ -206,36 +185,36 @@ unsafe fn dispatch_launch(target: LaunchTarget) {
             let _ = crate::spotlight_glue::start_program("kaleidoscope");
         }
         LaunchTarget::Spindle => {
-            if !launch_named_program("spindle", true) {
+            if !launch_named_program("spindle", program_needs_network("spindle")) {
                 let _ = crate::open_spindle_in_active_scene();
             }
         }
         LaunchTarget::Quil => {
             // The Quil program (Kate-style window); the built-in editor only if it is missing.
-            if !launch_named_program("quil", false) {
+            if !launch_named_program("quil", program_needs_network("quil")) {
                 let _ = crate::open_quil_in_active_scene();
             }
         }
         LaunchTarget::PdGraph => {
             // The Mesh program (system monitor); the Shell's text view only if it cannot start.
-            if !launch_named_program("mesh", false) {
+            if !launch_named_program("mesh", program_needs_network("mesh")) {
                 let _ = crate::open_mesh_in_active_scene();
             }
         }
         LaunchTarget::Files => {
             if sex_pdx::display_boot::quiet_desktop() {
                 let _ = crate::open_loom();
-            } else if !launch_named_program("loom", false) {
+            } else if !launch_named_program("loom", program_needs_network("loom")) {
                 let _ = crate::open_linen_in_active_scene();
             }
         }
         LaunchTarget::Settings => {
-            if !launch_named_program("tatami", true) {
+            if !launch_named_program("tatami", program_needs_network("tatami")) {
                 crate::toggle_scene_settings_panel();
             }
         }
         LaunchTarget::Audio => {
-            if !launch_named_program("qupid", true) {
+            if !launch_named_program("qupid", program_needs_network("qupid")) {
                 crate::tray_toggle(sex_pdx::tray::Menu::Quick);
             }
         }
@@ -252,9 +231,9 @@ unsafe fn dispatch_launch(target: LaunchTarget) {
         }
         LaunchTarget::QueryProgram(query) => {
             let name = resolve_program_alias(query.as_str());
-            if !name.is_empty() && !launch_named_program(name, true) {
+            if !name.is_empty() && !launch_named_program(name, program_needs_network(name)) {
                 if let Some(smaller) = sex_pdx::spotlight::program_fallback(name) {
-                    let _ = launch_named_program(smaller, true);
+                    let _ = launch_named_program(smaller, program_needs_network(smaller));
                 }
             }
         }

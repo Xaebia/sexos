@@ -19,10 +19,41 @@ static mut LAST_IMAGE: Option<([u64; 2], u32, u64)> = None;
 /// `requester`: the program Shell starts a ticket for, 0 for Spindle.
 /// The system terminal (apps/term, `/bin/spindle`): see `try_load`.
 const TERMINAL: &[u8] = b"spindle";
+static mut PERM_BUF: [u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES] = [0; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+
+fn live_net_override(name: [u64; 2]) -> Option<bool> {
+    let mut bytes = [0u8; store::NAME_BYTES];
+    bytes[..8].copy_from_slice(&name[0].to_le_bytes());
+    bytes[8..].copy_from_slice(&name[1].to_le_bytes());
+    let len = bytes.iter().position(|b| *b == 0).unwrap_or(store::NAME_BYTES);
+    let prog = core::str::from_utf8(&bytes[..len]).ok()?;
+    let cfg_buf = unsafe { &mut *core::ptr::addr_of_mut!(PERM_BUF) };
+    let n = crate::fs_service::read_own(sex_pdx::app_permissions::CONFIG_PATH, cfg_buf)?;
+    let table = sex_pdx::app_permissions::PermissionTable::parse(&cfg_buf[..n]);
+    let ov = table.override_of(prog).and_then(|e| e.net);
+    if let Some(allow) = ov {
+        sex_pdx::serial_record!("[files.rights.network] program={} override={}", prog, allow as u8);
+    }
+    ov
+}
+
 pub fn load(name: [u64; 2], requester: u32) -> u64 {
     // A run with arguments arrives as a ticket for `/bin/NAME`; without that file it is
     // the store's program NAME, still with its arguments.
-    match try_load(name,true,requester) { Ok(len) => store::loaded(len), Err(error) => { crate::fs_service::load_failed(); store::failed(error) } }
+    match try_load(name, true, requester) {
+        Ok(len) => {
+            let net_override = if requester == 0 && name[0] != store::TICKET {
+                live_net_override(name)
+            } else {
+                None
+            };
+            store::loaded_with_net_override(len, net_override)
+        }
+        Err(error) => {
+            crate::fs_service::load_failed();
+            store::failed(error)
+        }
+    }
 }
 /// Image bytes only: never consume an unrelated prepared ticket or loaded latch.
 pub fn load_unbound(name:[u64;2])->u64 {

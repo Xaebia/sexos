@@ -1221,6 +1221,8 @@ pub enum UiAction {
     SelectRow(usize),
     StepRow(usize, bool),
     SetGrant(usize, bool),
+    ToggleAppNet(usize),
+    ResetAppNet(usize),
     StartPassword,
     CancelPassword,
     SelectInstallPart(usize),
@@ -1518,6 +1520,7 @@ pub struct GuiState {
     pub about: AboutState,
     pub grant_rows: [grants::Row; grants::ROWS_MAX],
     pub grant_count: usize,
+    pub app_perms: sex_pdx::app_permissions::PermissionTable,
     pub account: AccountState,
     pub keychain: KeychainState,
     /// "Add your phone" (Wink) while its sheet is open.
@@ -1571,6 +1574,7 @@ impl GuiState {
             about: AboutState::new(),
             grant_rows: [grants::Row::EMPTY; grants::ROWS_MAX],
             grant_count: 0,
+            app_perms: sex_pdx::app_permissions::PermissionTable::new(),
             account: AccountState::new(),
             keychain: KeychainState::new(),
             wink: None,
@@ -1581,6 +1585,40 @@ impl GuiState {
         let n = rows.len().min(grants::ROWS_MAX);
         self.grant_rows[..n].copy_from_slice(&rows[..n]);
         self.grant_count = n;
+    }
+
+    /// Number of rows shown in the Spotlight App Launch Permissions card:
+    /// curated apps plus any custom entries saved in `/system/app-permissions.cfg`.
+    pub fn spotlight_perm_row_count(&self) -> usize {
+        use sex_pdx::app_permissions::MANAGED_APPS;
+        let mut extra = 0usize;
+        for e in self.app_perms.entries() {
+            let name = e.name_str();
+            if !MANAGED_APPS.iter().any(|(b, _)| *b == name) {
+                extra += 1;
+            }
+        }
+        MANAGED_APPS.len() + extra
+    }
+
+    /// Returns `(binary_name, display_label)` for row `idx` in the Spotlight App Permissions card.
+    pub fn spotlight_perm_row(&self, idx: usize) -> Option<(&str, &str)> {
+        use sex_pdx::app_permissions::MANAGED_APPS;
+        if let Some(&(bin, label)) = MANAGED_APPS.get(idx) {
+            return Some((bin, label));
+        }
+        let mut rem = idx - MANAGED_APPS.len();
+        for e in self.app_perms.entries() {
+            let name = e.name_str();
+            if MANAGED_APPS.iter().any(|(b, _)| *b == name) {
+                continue;
+            }
+            if rem == 0 {
+                return Some((name, name));
+            }
+            rem -= 1;
+        }
+        None
     }
 
     pub fn snapshot(&self, values: &Config) -> PrefSnapshot {
@@ -2170,6 +2208,69 @@ fn render_privacy(
         }
     }
     y += rows_h + 12;
+
+    // Spotlight App Launch Permissions (+net) — persisted live to `/system/app-permissions.cfg`.
+    let perm_count = gui.spotlight_perm_row_count();
+    let perm_card_h = 56 + perm_count as i32 * 40;
+    draw_noir_card(buf, w, h, x, y, cw, perm_card_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Spotlight App Launch Permissions (+net)", pal.text);
+    draw_sans_sm(
+        buf, w, h, g, x + 14, y + 29, cw - 28,
+        b"Choose which apps Spotlight launches with network access (run +net). Takes effect immediately.",
+        pal.text_dim,
+    );
+    for i in 0..perm_count {
+        let ry = y + 52 + i as i32 * 40;
+        if ry + 40 < _top - 40 || ry > _bot + 40 {
+            continue;
+        }
+        let (bin, label) = match gui.spotlight_perm_row(i) {
+            Some(pair) => (pair.0, pair.1),
+            None => continue,
+        };
+        let mut label_buf = [0u8; 32];
+        let label_len = label.len().min(label_buf.len());
+        label_buf[..label_len].copy_from_slice(&label.as_bytes()[..label_len]);
+        let net_override = gui.app_perms.override_of(bin).and_then(|e| e.net);
+        let eff_net = gui.app_perms.effective_network(bin);
+
+        if i > 0 {
+            fill_solid(buf, w, h, x + 14, ry, cw - 28, 1, pal.hairline);
+        }
+        draw_sans_bold(buf, w, h, g, x + 14, ry + 11, 148, 13, &label_buf[..label_len], pal.text);
+
+        let (st_lbl, st_col, st_fg): (&[u8], u32, u32) = match (eff_net, net_override.is_some()) {
+            (true, true) => (b"+net saved", pal.mint, 0x000B_0D12),
+            (true, false) => (b"+net default", 0x003B_82F6, 0x00FF_FFFF),
+            (false, true) => (b"offline saved", pal.danger, pal.text),
+            (false, false) => (b"offline", pal.control, pal.text_dim),
+        };
+        draw_candy_badge(buf, w, h, x + 166, ry + 9, 98, 20, st_col, pal);
+        draw_sans_bold(buf, w, h, g, x + 174, ry + 12, 86, 11, st_lbl, st_fg);
+
+        let toggle_act = UiAction::ToggleAppNet(i);
+        let has_override = net_override.is_some();
+        let toggle_w = 96;
+        let reset_w = 56;
+        let tx = if has_override { x + cw - toggle_w - reset_w - 20 } else { x + cw - toggle_w - 14 };
+        let (btn_style, btn_lbl): (ButtonStyle, &[u8]) = if eff_net {
+            (ButtonStyle::Active, b"Disable +net")
+        } else {
+            (ButtonStyle::Normal, b"Save +net")
+        };
+        draw_candy_button(buf, w, h, tx, ry + 8, toggle_w, 22, 6, btn_style, gui.btn_state(toggle_act), pal);
+        draw_sans_sm(buf, w, h, g, tx + 10, ry + 12, toggle_w - 16, btn_lbl, pal.text);
+        gui.push_hit(tx, ry + 6, toggle_w, 26, toggle_act);
+
+        if has_override {
+            let reset_act = UiAction::ResetAppNet(i);
+            let rx = x + cw - reset_w - 14;
+            draw_candy_button(buf, w, h, rx, ry + 8, reset_w, 22, 6, ButtonStyle::Normal, gui.btn_state(reset_act), pal);
+            draw_sans_sm(buf, w, h, g, rx + 10, ry + 12, reset_w - 12, b"Reset", pal.text_dim);
+            gui.push_hit(rx, ry + 6, reset_w, 26, reset_act);
+        }
+    }
+    y += perm_card_h + 12;
     y - start_y
 }
 

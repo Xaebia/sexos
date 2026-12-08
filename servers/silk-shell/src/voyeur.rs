@@ -451,17 +451,17 @@ pub unsafe fn enter() -> Enter {
             let ok = match target {
                 LaunchTarget::Browser => crate::spotlight_glue::start_program("kaleidoscope"),
                 LaunchTarget::Spindle => crate::open_spindle_in_active_scene(),
-                LaunchTarget::Quil => launch_program("quil", false) || crate::open_quil_in_active_scene(),
-                LaunchTarget::PdGraph => launch_program("mesh", false) || crate::open_mesh_in_active_scene(),
+                LaunchTarget::Quil => launch_program("quil", crate::spotlight_glue::program_needs_network("quil")) || crate::open_quil_in_active_scene(),
+                LaunchTarget::PdGraph => launch_program("mesh", crate::spotlight_glue::program_needs_network("mesh")) || crate::open_mesh_in_active_scene(),
                 LaunchTarget::Files => if sex_pdx::display_boot::quiet_desktop() { crate::open_loom() }
-                    else { launch_program("loom", false) || crate::open_linen_in_active_scene() },
-                LaunchTarget::Settings => launch_program("tatami", true),
-                LaunchTarget::Audio => launch_program("qupid", true),
+                    else { launch_program("loom", crate::spotlight_glue::program_needs_network("loom")) || crate::open_linen_in_active_scene() },
+                LaunchTarget::Settings => launch_program("tatami", crate::spotlight_glue::program_needs_network("tatami")),
+                LaunchTarget::Audio => launch_program("qupid", crate::spotlight_glue::program_needs_network("qupid")),
                 LaunchTarget::Program(name) => {
                     let resolved = resolve_program_alias(name);
-                    launch_program(resolved, true)
+                    launch_program(resolved, crate::spotlight_glue::program_needs_network(resolved))
                         || match sex_pdx::spotlight::program_fallback(resolved) {
-                            Some(smaller) => launch_program(smaller, true),
+                            Some(smaller) => launch_program(smaller, crate::spotlight_glue::program_needs_network(smaller)),
                             None => false,
                         }
                 }
