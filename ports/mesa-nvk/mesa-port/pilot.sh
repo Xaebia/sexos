@@ -215,9 +215,10 @@ ninja -C "$out/mesa-build" -j4 src/nouveau/compiler/libnak_rs.a 2>&1 | tee "$out
 meson compile -C "$out/mesa-build" -j 4 nvk_sexos_probe 2>&1 | tee "$out/build.log"
 
 # Exercise the constructor with Mesa's real NVKMD structures on the build host.
-cc -std=gnu11 -DHAVE_STRUCT_TIMESPEC -DHAVE_PTHREAD -I"$here/.." \
+cc -std=gnu11 -DHAVE_STRUCT_TIMESPEC -DHAVE_PTHREAD -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -I"$here/.." \
     -I"$src/src" -I"$src/include" -I"$src/src/nouveau/vulkan" \
     -I"$src/src/nouveau/headers" -I"$src/src/vulkan/runtime" -I"$src/src/vulkan/util" \
     -I"$out/mesa-build/src/vulkan/runtime" -I"$out/mesa-build/src/vulkan/util" \
     "$here/test-nvkmd.c" "$here/nvkmd_sexos.c" -o "$out/test-nvkmd"
+"$out/test-nvkmd"
 "$out/test-nvkmd"
