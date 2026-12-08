@@ -74,6 +74,7 @@ pub mod gr_vm;
 pub mod graphics_probe;
 pub mod graphics_clear_state;
 pub mod graphics_offscreen;
+pub mod hardware_mesh;
 pub mod head_state;
 pub mod hdmi;
 pub mod hdmi_diagnostic;
