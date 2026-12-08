@@ -360,6 +360,7 @@ unsafe fn set_volume(pct: u8, commit: bool) {
         if was_muted {
             // SET_MASTER in sexbell does not clear m.muted: explicitly unmute too.
             crate::TRAY_OWED_MUTE = Some(false);
+            crate::config_watch::changed_here(id::MUTE, 0);
         }
         crate::tray_send_owed();
         crate::config_watch::changed_here(id::VOLUME, pct as i32);
@@ -375,6 +376,7 @@ unsafe fn set_speaker_mute(mute: bool) {
     crate::TRAY_OWED_MUTE = Some(mute);
     g.state.speaker_muted = mute;
     crate::tray_send_owed();
+    crate::config_watch::changed_here(id::MUTE, mute as i32);
     crate::tray_publish();
     sync_display(false);
     sex_pdx::serial_record!("[shell.meta_hub.mute] speaker={}", mute as u8);

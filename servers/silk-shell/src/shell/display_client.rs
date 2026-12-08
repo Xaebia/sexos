@@ -98,6 +98,7 @@ pub(crate) unsafe fn display_scale_receive(msg:&sex_pdx::PdxMessage)->bool {
         if let Some((x,y,w,h))=get_surface_bounds(row.frame()){native_child_geometry(row.frame(),x,y,w,h);program_resize_note(row.frame(),w,h);}
     }
     sex_pdx::serial_record!("[shell.display.scale.applied] scale={} receipt={:#x} cpu_publication=1",scale,msg.arg0);
+    config_watch::on_display_scale_applied(scale);
     true
 }
 

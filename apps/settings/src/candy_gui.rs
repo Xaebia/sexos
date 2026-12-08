@@ -121,6 +121,8 @@ pub struct ProfilePreset {
     pub accent: i32,
     pub reduce_transparency: i32,
     pub animations: i32,
+    pub windows_float_freely: i32,
+    pub window_title_bars: i32,
     pub corner_radius_idx: usize,
     pub tab_bar: TabBarStyle,
     pub tiling: TilingStyle,
@@ -135,6 +137,8 @@ pub const PROFILES: [ProfilePreset; 4] = [
         accent: 0x00F4_3F5E,
         reduce_transparency: 0,
         animations: 1,
+        windows_float_freely: 0,
+        window_title_bars: 1,
         corner_radius_idx: 2,
         tab_bar: TabBarStyle::SilkPill,
         tiling: TilingStyle::HybridCandy,
@@ -147,6 +151,8 @@ pub const PROFILES: [ProfilePreset; 4] = [
         accent: 0x00A7_8BFA,
         reduce_transparency: 0,
         animations: 1,
+        windows_float_freely: 0,
+        window_title_bars: 1,
         corner_radius_idx: 2,
         tab_bar: TabBarStyle::SilkPill,
         tiling: TilingStyle::HybridCandy,
@@ -154,11 +160,13 @@ pub const PROFILES: [ProfilePreset; 4] = [
     },
     ProfilePreset {
         name: "Ice Cyan Studio",
-        subtitle: "Dark theme, Ice Cyan tint, frosted glass",
+        subtitle: "Dark theme, Ice Cyan tint, Hyprland borderless tiling",
         theme: 1,
         accent: 0x0038_BDF8,
         reduce_transparency: 0,
         animations: 1,
+        windows_float_freely: 0,
+        window_title_bars: 0,
         corner_radius_idx: 0,
         tab_bar: TabBarStyle::SilkPill,
         tiling: TilingStyle::HyprlandMaster,
@@ -166,11 +174,13 @@ pub const PROFILES: [ProfilePreset; 4] = [
     },
     ProfilePreset {
         name: "Graphite Minimal",
-        subtitle: "Graphite tint, opaque surfaces, calm motion",
+        subtitle: "Graphite tint, opaque surfaces, floating title bars",
         theme: 1,
         accent: 0x0064_748B,
         reduce_transparency: 1,
         animations: 1,
+        windows_float_freely: 1,
+        window_title_bars: 1,
         corner_radius_idx: 1,
         tab_bar: TabBarStyle::Classic,
         tiling: TilingStyle::KdeFloat,
@@ -935,6 +945,8 @@ pub struct PrefSnapshot {
     pub accent: i32,
     pub reduce_transparency: i32,
     pub animations: i32,
+    pub windows_float_freely: i32,
+    pub window_title_bars: i32,
     pub corner_radius_idx: usize,
     pub tab_bar: TabBarStyle,
     pub tiling: TilingStyle,
@@ -1265,6 +1277,10 @@ pub enum UiAction {
     /// Wink: open the "Add your phone" sheet, or close it.
     WinkAddPhone,
     WinkClose,
+    /// Clear all remembered close-to-tray / quit overrides (`CLOSE_KEEP`, `CLOSE_QUIT`).
+    ResetCloseOverrides,
+    /// Clear one remembered per-app close override bit (`0..=30`).
+    ResetCloseOverride(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1627,6 +1643,8 @@ impl GuiState {
             accent: values.value(id::ACCENT),
             reduce_transparency: values.value(id::REDUCE_TRANSPARENCY),
             animations: values.value(id::ANIMATIONS),
+            windows_float_freely: values.value(id::WINDOWS_FLOAT_FREELY),
+            window_title_bars: values.value(id::WINDOW_TITLE_BARS),
             corner_radius_idx: self.corner_radius_idx,
             tab_bar: self.tab_bar,
             tiling: self.tiling,
@@ -1704,7 +1722,7 @@ impl GuiState {
         }
     }
 
-    pub fn apply_profile(&mut self, idx: usize, values: &Config) -> [(u16, i32); 4] {
+    pub fn apply_profile(&mut self, idx: usize, values: &Config) -> [(u16, i32); 6] {
         let p = PROFILES[idx.min(PROFILES.len() - 1)];
         self.save_undo(values);
         self.corner_radius_idx = p.corner_radius_idx;
@@ -1717,10 +1735,12 @@ impl GuiState {
             (id::ACCENT, p.accent),
             (id::REDUCE_TRANSPARENCY, p.reduce_transparency),
             (id::ANIMATIONS, p.animations),
+            (id::WINDOWS_FLOAT_FREELY, p.windows_float_freely),
+            (id::WINDOW_TITLE_BARS, p.window_title_bars),
         ]
     }
 
-    pub fn take_undo(&mut self) -> Option<[(u16, i32); 4]> {
+    pub fn take_undo(&mut self) -> Option<[(u16, i32); 6]> {
         let snap = self.undo.take()?;
         self.corner_radius_idx = snap.corner_radius_idx;
         self.tab_bar = snap.tab_bar;
@@ -1732,10 +1752,12 @@ impl GuiState {
             (id::ACCENT, snap.accent),
             (id::REDUCE_TRANSPARENCY, snap.reduce_transparency),
             (id::ANIMATIONS, snap.animations),
+            (id::WINDOWS_FLOAT_FREELY, snap.windows_float_freely),
+            (id::WINDOW_TITLE_BARS, snap.window_title_bars),
         ])
     }
 
-    pub fn reset_defaults(&mut self, values: &Config) -> [(u16, i32); 4] {
+    pub fn reset_defaults(&mut self, values: &Config) -> [(u16, i32); 6] {
         self.apply_profile(0, values)
     }
 
@@ -1747,6 +1769,91 @@ impl GuiState {
     pub fn scroll_by(&mut self, delta: i32) {
         self.scroll_y = (self.scroll_y + delta).clamp(0, 900);
     }
+}
+
+/// Renders the remembered per-app Close-to-Tray / Quit overrides card under Apps & Notifications.
+/// Exposes every non-zero bit in `id::CLOSE_KEEP` / `id::CLOSE_QUIT` with per-app Reset and Reset All.
+#[allow(clippy::too_many_arguments)]
+fn render_close_overrides_card(
+    buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, m: &Model, pal: &CandyPalette,
+    x: i32, mut y: i32, cw: i32, top: i32, bot: i32,
+) -> i32 {
+    let start = y;
+    let keep_mask = m.values.value(id::CLOSE_KEEP);
+    let quit_mask = m.values.value(id::CLOSE_QUIT);
+
+    // Collect remembered overrides: program store indices (0..PROGRAMS.len()) plus built-ins (28 spindle, 29 browser).
+    let mut rows: [(u8, &'static str, bool); 24] = [(0, "", false); 24];
+    let mut count = 0usize;
+    let mut push_bit = |bit: u8, name: &'static str| {
+        if bit >= 31 || count >= rows.len() { return; }
+        let mask = 1i32 << bit;
+        if (quit_mask & mask) != 0 {
+            rows[count] = (bit, name, false);
+            count += 1;
+        } else if (keep_mask & mask) != 0 {
+            rows[count] = (bit, name, true);
+            count += 1;
+        }
+    };
+    for (i, &name) in sex_config::PROGRAMS.iter().enumerate() {
+        push_bit(i as u8, name);
+    }
+    push_bit(28, "spindle");
+    push_bit(29, "browser");
+
+    draw_sans_bold(buf, w, h, g, x + 4, y, cw - 110, 13, b"Remembered Close Behavior", pal.text);
+    if count > 0 {
+        let rw = 84;
+        let rx = x + cw - rw;
+        let ry = y - 4;
+        let act = UiAction::ResetCloseOverrides;
+        draw_candy_button(buf, w, h, rx, ry, rw, 24, 6, ButtonStyle::Normal, gui.btn_state(act), pal);
+        draw_sans_sm(buf, w, h, g, rx + 14, ry + 5, rw - 16, b"Reset All", pal.text);
+        gui.push_hit(rx, ry, rw, 24, act);
+    }
+    y += 24;
+
+    let row_h = 38;
+    let card_h = (count.max(1) as i32) * row_h;
+    if y + card_h >= top - 40 && y <= bot + 40 {
+        draw_noir_card(buf, w, h, x, y, cw, card_h, 12, pal);
+        if count == 0 {
+            draw_sans_sm(
+                buf, w, h, g, x + 16, y + 12, cw - 32,
+                b"No remembered close overrides. Apps ask or use their default close behavior.",
+                pal.text_dim,
+            );
+        } else {
+            for (idx, &(bit, name, is_keep)) in rows[..count].iter().enumerate() {
+                let ry = y + idx as i32 * row_h;
+                if idx > 0 {
+                    fill_solid(buf, w, h, x + 16, ry, cw - 32, 1, pal.hairline);
+                }
+                let pretty = panes::pretty(name);
+                draw_sans(buf, w, h, g, x + 16, ry + 11, (cw / 2).max(120), pretty.as_bytes(), pal.text);
+                let badge = if is_keep { &b"Keep in SilkBar"[..] } else { &b"Quit App"[..] };
+                let reset_w = 56;
+                let reset_x = x + cw - 16 - reset_w;
+                let badge_w = g.measure(0, 11, badge) + 16;
+                let badge_x = reset_x - badge_w - 10;
+                fill_rounded_rect(buf, w, h, badge_x, ry + 8, badge_w, 22, 6, pal.well);
+                draw_sans_sm(buf, w, h, g, badge_x + 8, ry + 12, badge_w - 12, badge, pal.text_dim);
+                let act = UiAction::ResetCloseOverride(bit);
+                draw_candy_button(buf, w, h, reset_x, ry + 7, reset_w, 24, 6, ButtonStyle::Normal, gui.btn_state(act), pal);
+                draw_sans_sm(buf, w, h, g, reset_x + 11, ry + 12, reset_w - 12, b"Reset", pal.text);
+                gui.push_hit(reset_x, ry + 7, reset_w, 24, act);
+            }
+        }
+    }
+    y += card_h;
+    draw_sans_sm(
+        buf, w, h, g, x + 6, y + 8, cw - 12,
+        b"Apps where you ticked 'Remember my choice' when closing. Reset restores the prompt.",
+        pal.text_dim,
+    );
+    y += 48;
+    y - start
 }
 
 /// Renders the whole Tatami window: sidebar of panes, the chosen pane, any open menu.
@@ -1881,7 +1988,11 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
     let total_h = if banner { SETUP_BANNER_H } else { 0 } + if m.searching() {
         render_search_results(buf, w, h, g, gui, m, &pal, cx, content_y, cw, body_top, body_bottom)
     } else if let Some(groups) = panes::groups(gui.view) {
-        panes::render_groups(buf, w, h, g, gui, m, &pal, cx, content_y, cw, groups, body_top, body_bottom)
+        let mut used = panes::render_groups(buf, w, h, g, gui, m, &pal, cx, content_y, cw, groups, body_top, body_bottom);
+        if gui.view == SidebarView::Apps {
+            used += render_close_overrides_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
+        }
+        used
     } else {
         match gui.view {
             SidebarView::Appearance => render_appearance(buf, w, h, g, gui, m, &pal, cx, content_y, cw, body_top, body_bottom),

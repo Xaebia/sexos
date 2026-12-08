@@ -183,6 +183,8 @@ pub mod id {
     pub const WINDOW_TITLE_BARS: u16 = 64;
     /// Float windows freely instead of auto-tiling (0 = tiled, 1 = free float).
     pub const WINDOWS_FLOAT_FREELY: u16 = 65;
+    /// Master audio output mute (0 = unmuted, 1 = muted).
+    pub const MUTE: u16 = 66;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -226,8 +228,13 @@ pub const VIDEO_PROGRAMS: &[&str] = &["qupid"];
 pub const AUDIO_PROGRAMS: &[&str] = &["qupid"];
 pub const PAGE_PROGRAMS: &[&str] = &["kaleidoscope"];
 
-/// The `open.*` setting for a file name, by its extension.
+/// The `open.*` setting for a URL or file name (by scheme or extension).
 pub fn kind_of(name: &[u8]) -> Option<u16> {
+    if name.len() >= 7 && name[..7].eq_ignore_ascii_case(b"http://")
+        || name.len() >= 8 && name[..8].eq_ignore_ascii_case(b"https://")
+    {
+        return Some(id::OPEN_PAGE);
+    }
     let dot = name.iter().rposition(|b| *b == b'.')?;
     let ext = &name[dot + 1..];
     let is = |list: &[&str]| list.iter().any(|e| e.as_bytes().eq_ignore_ascii_case(ext));
@@ -237,6 +244,18 @@ pub fn kind_of(name: &[u8]) -> Option<u16> {
         else if is(&["mp3", "ogg", "opus", "flac", "wav", "m4a", "aac"]) { id::OPEN_AUDIO }
         else if is(&["html", "htm", "svg"]) { id::OPEN_PAGE }
         else { return None })
+}
+
+/// Resolves `display.scale` (`0` = Automatic, `1`..=`3` = explicit 100%/200%/300%)
+/// to an effective integer UI scale factor (`1`..=`3`) for a screen of `width` pixels.
+/// Automatic resolves to `1` on 1080p/1440p (`width < 3200`) and `2` on 4K (`width >= 3200`).
+pub const fn resolve_display_scale(setting: i32, width: u32) -> u32 {
+    match setting {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        _ => if width >= 3200 { 2 } else { 1 },
+    }
 }
 
 impl Config {
@@ -301,6 +320,7 @@ pub const KEYS: &[Key] = &[
     Key { id: id::GESTURES, name: "pointer.gestures", label: "Three-finger swipes and pinch to zoom", kind: Kind::Bool, default: 1 },
     Key { id: id::MOUSE_SPEED, name: "pointer.mouse_speed", label: "Mouse tracking speed", kind: int(1, 20), default: 10 },
     Key { id: id::VOLUME, name: "sound.volume", label: "Volume (%)", kind: int(0, 100), default: 100 },
+    Key { id: id::MUTE, name: "sound.mute", label: "Mute output", kind: Kind::Bool, default: 0 },
     Key { id: id::ZONE, name: "time.zone", label: "Time zone", kind: Kind::Choice(ZONES), default: 0 },
     Key { id: id::NTP, name: "time.network_time", label: "Set time from the network", kind: Kind::Bool, default: 1 },
     Key { id: id::HOUR24, name: "time.hour24", label: "24-hour clock", kind: Kind::Bool, default: 1 },
@@ -674,10 +694,35 @@ mod tests {
         assert_eq!(c.program_for(b"film.mkv"), Some("qupid"));
         assert_eq!(c.program_for(b"song.flac"), Some("qupid"));
         assert_eq!(c.program_for(b"index.html"), Some("kaleidoscope"));
+        assert_eq!(c.program_for(b"https://example.com/docs"), Some("kaleidoscope"));
+        assert_eq!(c.program_for(b"HTTP://sexos.org"), Some("kaleidoscope"));
         assert_eq!(c.program_for(b"notes"), None);
         assert_eq!(c.program_for(b"archive.tar.gz"), None);
         c.set(id::OPEN_PDF, 1).unwrap();
         assert_eq!(c.program_for(b"report.pdf"), Some("kaleidoscope"));
+        c.set(id::OPEN_IMAGE, 1).unwrap();
+        assert_eq!(c.program_for(b"photo.png"), Some("kaleidoscope"));
+    }
+
+    #[test]
+    fn sound_mute_and_display_scale_resolve_and_round_trip() {
+        assert_eq!(resolve_display_scale(0, 1920), 1);
+        assert_eq!(resolve_display_scale(0, 2560), 1);
+        assert_eq!(resolve_display_scale(0, 3840), 2);
+        assert_eq!(resolve_display_scale(1, 3840), 1);
+        assert_eq!(resolve_display_scale(2, 1920), 2);
+        assert_eq!(resolve_display_scale(3, 3840), 3);
+
+        let mut c = Config::new();
+        assert_eq!(c.value(id::MUTE), 0);
+        c.set(id::MUTE, 1).unwrap();
+        let mut buf = [0u8; TEXT_MAX];
+        let n = c.write(&mut buf).unwrap();
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.contains("mute = true\n"), "{text}");
+        let mut d = Config::new();
+        assert_eq!(d.read(text.as_bytes()).invalid, 0);
+        assert_eq!(d.value(id::MUTE), 1);
     }
 
     #[test]

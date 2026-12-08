@@ -246,7 +246,7 @@ unsafe fn dispatch_action(action: MenuAction) {
             crate::bg_apps_glue::open_about();
         }
         MenuAction::LaunchBrowser => {
-            let _ = crate::spotlight_glue::start_program("kaleidoscope");
+            let _ = crate::spotlight_glue::start_program(crate::config_watch::default_browser());
         }
         MenuAction::LaunchTerminal | MenuAction::NewWindow => {
             if !launch_named_program("spindle", true) {

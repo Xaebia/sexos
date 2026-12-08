@@ -240,7 +240,8 @@ pub(crate) fn program_needs_network(name: &str) -> bool {
 unsafe fn dispatch_launch(target: LaunchTarget) {
     match target {
         LaunchTarget::Browser => {
-            let _ = crate::spotlight_glue::start_program("kaleidoscope");
+            let browser = crate::config_watch::default_browser();
+            let _ = crate::spotlight_glue::start_program(browser);
         }
         LaunchTarget::Spindle => {
             if !launch_named_program("spindle", program_needs_network("spindle")) {
@@ -272,7 +273,8 @@ unsafe fn dispatch_launch(target: LaunchTarget) {
             }
         }
         LaunchTarget::Audio => {
-            if !launch_named_program("qupid", program_needs_network("qupid")) {
+            let audio = crate::config_watch::default_audio();
+            if !launch_named_program(audio, program_needs_network(audio)) {
                 crate::tray_toggle(sex_pdx::tray::Menu::Quick);
             }
         }
@@ -288,7 +290,8 @@ unsafe fn dispatch_launch(target: LaunchTarget) {
             let _ = crate::launcher_command(name);
         }
         LaunchTarget::QueryProgram(query) => {
-            let name = resolve_program_alias(query.as_str());
+            let name = crate::config_watch::program_for(query.as_str().as_bytes())
+                .unwrap_or_else(|| resolve_program_alias(query.as_str()));
             if !name.is_empty() && !launch_named_program(name, program_needs_network(name)) {
                 if let Some(smaller) = sex_pdx::spotlight::program_fallback(name) {
                     let _ = launch_named_program(smaller, program_needs_network(smaller));

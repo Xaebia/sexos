@@ -429,10 +429,9 @@ pub(crate) unsafe fn program_rebirth_poll(){
     }
 }
 pub(crate) unsafe fn open_browser_in_active_scene()->bool{
-    // The physical desktop's browser is the Kaleidoscope program; the BOOT reader stays dormant.
-    if sex_pdx::display_boot::quiet_desktop() { return spotlight_glue::start_program("kaleidoscope"); }
+    // The physical desktop's browser follows the user's Default Apps setting (`open.page`).
     if sex_pdx::display_boot::quiet_desktop() {
-        return spotlight_glue::start_program("kaleidoscope");
+        return spotlight_glue::start_program(config_watch::default_browser());
     }
     if app_catalog::count(app_catalog::App::Browser)>1 {
         let Ok(instance)=browser_activation_info(false)else{return false};

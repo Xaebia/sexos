@@ -44,6 +44,18 @@ pub unsafe fn volume_restore(volume:u8)->bool{
     let (status,_)=pdx_call(SLOT_BELL,sex_pdx::sound_mixer::OP_MIXER,sex_pdx::sound_mixer::SET_MASTER,volume.min(100) as u64,0);
     status==0&&MEDIA_ASKS.push(media_keys::Ask::Restore)
 }
+/// The master mute state from settings to Bell (`MUTE_MASTER` `0`/`1`); false if Bell did not take the request.
+pub unsafe fn mute_restore(muted:bool)->bool{
+    if net_time_owed()||wifi_popover_glue::answer_owed()||TRAY_WIFI_ASKED.is_some_and(|t| sex_pdx::get_ticks().saturating_sub(t) < 5_000){return false}
+    let (status,_)=pdx_call(SLOT_BELL,sex_pdx::sound_mixer::OP_MIXER,sex_pdx::sound_mixer::MUTE_MASTER,muted as u64,0);
+    if status==0&&MEDIA_ASKS.push(media_keys::Ask::Restore) {
+        TRAY.muted = muted;
+        meta_hub_glue::mark_dirty();
+        true
+    } else {
+        false
+    }
+}
 /// Mixer answers Shell asked for: what each is for, in Bell's answering order.
 pub(crate) static mut MEDIA_ASKS:media_keys::Asks=media_keys::Asks::new();
 /// A player key: Bell names the program it is for (the focused one if it plays).
@@ -269,8 +281,9 @@ pub(crate) unsafe fn media_keys_receive(msg:&sex_pdx::PdxMessage)->bool{
             let shown=notify_panel(&text[..n]);
             if shown{NOTIFY_NOTICE_UNTIL=sex_pdx::get_ticks()+media_keys::OSD_TICKS;}
             sex_pdx::serial_record!("[shell.osd] text={} shown={}",core::str::from_utf8(&text[..n]).unwrap_or("?"),shown as u8);
-            // Kept in settings, so the volume lasts across restarts.
+            // Kept in settings, so the volume and mute state last across restarts.
             config_watch::changed_here(sex_config::id::VOLUME,sex_pdx::sound_mixer::state_volume(word) as i32);
+            config_watch::changed_here(sex_config::id::MUTE,sex_pdx::sound_mixer::state_muted(word) as i32);
         }
         Some(media_keys::Ask::MicVolume) if !media_keys::refused(word)=>{
             meta_hub_glue::sync_mixer_word(word);
@@ -292,7 +305,7 @@ pub(crate) unsafe fn media_keys_receive(msg:&sex_pdx::PdxMessage)->bool{
             // The whole refresh is in: show it.
             if !MEDIA_ASKS.pending()&&SOUND_PANEL_NEXT.is_none()&&bell_frame_id().is_some(){bell_render_lane_text();}
         }
-        Some(media_keys::Ask::Restore) if !media_keys::refused(word)=>{}
+        Some(media_keys::Ask::Restore) if !media_keys::refused(word)=>tray_volume(word),
         ask=>sex_pdx::serial_record!("[shell.media.refused] ask={:?}",ask),
     }
     tray_send_owed();

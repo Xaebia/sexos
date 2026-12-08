@@ -1497,6 +1497,21 @@ pub extern "C" fn _start() -> ! {
                             UiAction::SaveAccountName => save_account_name(&mut m, gui),
                             UiAction::WinkAddPhone => wink_open(gui, &mut m),
                             UiAction::WinkClose => wink_close(&mut window, gui),
+                            UiAction::ResetCloseOverrides => {
+                                persist_setting(&mut m, id::CLOSE_KEEP, 0, &mut generation);
+                                persist_setting(&mut m, id::CLOSE_QUIT, 0, &mut generation);
+                                m.say("Reset all remembered close behaviors.");
+                            }
+                            UiAction::ResetCloseOverride(bit) => {
+                                if bit < 31 {
+                                    let mask = !(1i32 << (bit as u32));
+                                    let keep = m.values.value(id::CLOSE_KEEP) & mask;
+                                    let quit = m.values.value(id::CLOSE_QUIT) & mask;
+                                    persist_setting(&mut m, id::CLOSE_KEEP, keep, &mut generation);
+                                    persist_setting(&mut m, id::CLOSE_QUIT, quit, &mut generation);
+                                    m.say("Cleared remembered close behavior.");
+                                }
+                            }
                             UiAction::SetAvatarColour(c) => {
                                 let p = sex_config::account::Picture { colour: c, lips: gui.account.picture.lips };
                                 save_account_picture(&mut m, gui, p);

@@ -100,6 +100,7 @@ pub const BLUETOOTH: &[Group] = &[
 pub const SOUND: &[Group] = &[
     Group { title: "Output", note: "", rows: &[
         row(id::VOLUME, "Output volume", "", Ctl::Slider("", "", Fmt::Percent)),
+        row(id::MUTE, "Mute output", "Silence master audio output (syncs with Control Hub)", Ctl::Toggle),
     ] },
 ];
 
@@ -236,6 +237,9 @@ pub fn groups(view: SidebarView) -> Option<&'static [Group]> {
 
 /// Every key a pane shows (search jumps to its pane).
 pub fn pane_of(key: u16) -> Option<SidebarView> {
+    if matches!(key, id::CLOSE_KEEP | id::CLOSE_QUIT) {
+        return Some(SidebarView::Apps);
+    }
     for item in SIDEBAR_ITEMS.iter() {
         if let Some(gs) = groups(item.view) {
             if gs.iter().any(|g| g.rows.iter().any(|r| r.key == key)) { return Some(item.view); }
@@ -581,6 +585,45 @@ mod tests {
         frame(&mut gui, &m, SidebarView::Apps);
         assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ToggleSetBit(id::STARTUP, tether_idx)));
         assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ToggleSetBit(id::STARTUP, spindle_idx)));
+    }
+
+    #[test]
+    fn sound_mute_close_overrides_and_preset_persistence_work_end_to_end() {
+        // 1. Sound pane renders both Output Volume slider and Mute toggle.
+        let mut cfg = Config::new();
+        let mut gui = GuiState::new();
+        let m = Model::new(cfg.clone());
+        frame(&mut gui, &m, SidebarView::Sound);
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::Slider(id::VOLUME)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ToggleBoolSetting(id::MUTE)));
+        assert_eq!(pane_of(id::MUTE), Some(SidebarView::Sound));
+
+        // 2. Apps pane exposes remembered close-to-tray / quit overrides with per-app Reset & Reset All.
+        let tether_bit = sex_config::program_index(b"tether").unwrap() as u8;
+        let quil_bit = sex_config::program_index(b"quil").unwrap() as u8;
+        cfg.set(id::CLOSE_KEEP, 1 << tether_bit).unwrap();
+        cfg.set(id::CLOSE_QUIT, (1 << quil_bit) | (1 << 28)).unwrap();
+        let m_overrides = Model::new(cfg.clone());
+        gui.scroll_y = 600;
+        frame(&mut gui, &m_overrides, SidebarView::Apps);
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ResetCloseOverrides));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ResetCloseOverride(tether_bit)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ResetCloseOverride(quil_bit)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ResetCloseOverride(28)));
+        assert_eq!(pane_of(id::CLOSE_KEEP), Some(SidebarView::Apps));
+        assert_eq!(pane_of(id::CLOSE_QUIT), Some(SidebarView::Apps));
+
+        // 3. Appearance presets persist WINDOWS_FLOAT_FREELY & WINDOW_TITLE_BARS alongside theme/accent, and Undo restores them.
+        let base = Config::new();
+        let hypr = gui.apply_profile(2, &base); // Ice Cyan Studio: Hyprland borderless auto-tile
+        assert!(hypr.contains(&(id::WINDOWS_FLOAT_FREELY, 0)));
+        assert!(hypr.contains(&(id::WINDOW_TITLE_BARS, 0)));
+        let kde = gui.apply_profile(3, &base); // Graphite Minimal: KDE floating title bars
+        assert!(kde.contains(&(id::WINDOWS_FLOAT_FREELY, 1)));
+        assert!(kde.contains(&(id::WINDOW_TITLE_BARS, 1)));
+        let undone = gui.take_undo().expect("undo snapshot");
+        assert!(undone.contains(&(id::WINDOWS_FLOAT_FREELY, base.value(id::WINDOWS_FLOAT_FREELY))));
+        assert!(undone.contains(&(id::WINDOW_TITLE_BARS, base.value(id::WINDOW_TITLE_BARS))));
     }
 
     #[test]
