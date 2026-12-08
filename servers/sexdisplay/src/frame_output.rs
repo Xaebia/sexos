@@ -34,6 +34,8 @@ pub struct Store {
     generation:u64,
     /// Rows where the non-front span may differ from the front.
     behind:Rows,
+    /// True while an in-flight `Preparation` is a full-frame overwrite.
+    preparing_full:bool,
 }
 impl Store {
     /// # Safety
@@ -44,10 +46,12 @@ impl Store {
     /// does not provide two exclusive owners; !Copy is not physical uniqueness.
     pub unsafe fn new(backing:FrameBacking)->Self{
         let height=backing.layout().height();
-        Self{backing,front:None,generation:0,behind:Rows{first:0,end:height}}
+        Self{backing,front:None,generation:0,behind:Rows{first:0,end:height},preparing_full:false}
     }
     pub fn layout(&self)->Layout{self.backing.layout()}
     pub fn generation(&self)->u64{self.generation}
+    /// True while a full-frame preparation is actively being published.
+    pub fn is_preparing_full(&self)->bool{self.preparing_full}
     pub fn front_pixels(&self)->Option<&[u32]>{
         let index=self.front?;
         // A front becomes valid only after its complete visible span has been
@@ -81,11 +85,12 @@ impl Store {
             self.behind=Rows::NONE;
             for offset in self.len()..self.span_len(){unsafe{core::ptr::write_volatile(self.pointer(candidate).add(offset),0);}}
         }
+        self.preparing_full=full;
         Some(Preparation{store:self,candidate,next_generation,full,committed:false,within:None})
     }
     /// Cleanup removes both visible payloads and page padding. The generation
     /// is not reset: a later publication cannot reuse an old generation value.
-    pub fn scrub(&mut self){self.front=None;self.erase(0);self.erase(1);self.behind=self.all_rows();}
+    pub fn scrub(&mut self){self.front=None;self.preparing_full=false;self.erase(0);self.erase(1);self.behind=self.all_rows();}
     #[cfg(test)]
     pub(crate) fn set_generation_for_test(&mut self,value:u64){self.generation=value;}
 }
@@ -145,12 +150,16 @@ impl Preparation<'_>{
         self.store.front=Some(self.candidate);
         self.store.generation=self.next_generation;
         self.store.behind=behind;
+        self.store.preparing_full=false;
         self.committed=true;
         true
     }
 }
 impl Drop for Preparation<'_>{
-    fn drop(&mut self){if !self.committed{self.store.erase(self.candidate);}}
+    fn drop(&mut self){
+        self.store.preparing_full=false;
+        if !self.committed{self.store.erase(self.candidate);}
+    }
 }
 
 /// Non-Copy, non-Clone borrowed drawing target; not a capability or new region.

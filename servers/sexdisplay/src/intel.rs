@@ -260,17 +260,23 @@ impl Intel {
     pub fn pitch(&self) -> usize { self.layout.stride as usize / 4 }
     pub fn front_address(&self) -> u64 { self.buffer(self.chain.front) }
 
+    /// Wait (bounded) for the last flip to latch and return the back buffer index.
+    fn wait_back_index(&mut self) -> Result<usize, &'static str> {
+        // Sleep a tick at a time instead of spinning while the engine scans.
+        for _ in 0..LATCH_TICKS {
+            if let Ok(b) = self.chain.back(&mut self.bar, LATCH_READS) {
+                return Ok(b);
+            }
+            let _ = sex_pdx::sys_wait_self_ticks(1);
+        }
+        Err("flip_never_latched")
+    }
+
     /// The buffer the next publication writes, brought up to date with the
     /// front where the last flip changed it. Waits (bounded) for that flip to
     /// latch, which also holds the desktop to one frame per refresh.
     pub fn back(&mut self) -> Result<u64, &'static str> {
-        // Sleep a tick at a time instead of spinning while the engine scans.
-        let mut back = Err("flip_never_latched");
-        for _ in 0..LATCH_TICKS {
-            if let Ok(b) = self.chain.back(&mut self.bar, LATCH_READS) { back = Ok(b); break; }
-            let _ = sex_pdx::sys_wait_self_ticks(1);
-        }
-        let back = back?;
+        let back = self.wait_back_index()?;
         let (first, end) = self.behind;
         if end > first {
             let row = self.layout.stride;
@@ -280,6 +286,30 @@ impl Intel {
             self.behind = (0, 0);
         }
         Ok(self.buffer(back))
+    }
+
+    /// Back buffer for a full-frame overwrite / direct-scanout publication:
+    /// waits for the previous flip to latch, then skips the redundant `behind`
+    /// row copy and `clflush` because the caller overwrites every row.
+    pub fn back_direct(&mut self) -> Result<u64, &'static str> {
+        let back = self.wait_back_index()?;
+        self.behind = (0, 0);
+        Ok(self.buffer(back))
+    }
+
+    /// Active panel refresh rate in whole Hz (rounded), if known from EDID or
+    /// boot-time frame-counter measurement.
+    pub fn active_refresh_hz(&self) -> Option<u32> {
+        let mhz = if let Some(rf) = self.refresh {
+            rf.running.refresh_mhz()
+        } else {
+            let panel = unsafe { &*core::ptr::addr_of!(PANEL) };
+            *panel.measured_mhz.get(self.chain.pipe as usize)?
+        };
+        if mhz < 1_000 {
+            return None;
+        }
+        Some((mhz + 500) / 1_000)
     }
 
     /// Rows `first..end` of the back buffer are drawn: make them visible to
