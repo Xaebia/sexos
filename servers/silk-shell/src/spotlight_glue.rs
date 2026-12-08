@@ -197,6 +197,7 @@ fn program_needs_network(name: &str) -> bool {
             | "lurk"
             | "needle"
             | "moan-studio"
+            | "streamtube"
     )
 }
 
