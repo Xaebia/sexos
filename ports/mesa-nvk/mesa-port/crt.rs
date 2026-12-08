@@ -113,3 +113,32 @@ pub extern "C" fn sexos_nvk_probe_yield() {
 pub extern "C" fn sexos_nvk_probe_ticks_ms() -> u64 {
     sex_pdx::get_ticks()
 }
+
+/// POSIX `stpcpy` needed by Mesa `libvtn.a` (`vtn_opencl.c`).
+#[no_mangle]
+pub unsafe extern "C" fn stpcpy(mut dst: *mut c_char, mut src: *const c_char) -> *mut c_char {
+    loop {
+        let ch = *src;
+        *dst = ch;
+        if ch == 0 {
+            return dst;
+        }
+        dst = dst.add(1);
+        src = src.add(1);
+    }
+}
+
+/// POSIX `open_memstream` stub needed by Mesa `libmesa_util.a` (`memstream.c` debug helper).
+#[no_mangle]
+pub unsafe extern "C" fn open_memstream(
+    bufp: *mut *mut c_char,
+    sizep: *mut usize,
+) -> *mut c_void {
+    if !bufp.is_null() {
+        *bufp = core::ptr::null_mut();
+    }
+    if !sizep.is_null() {
+        *sizep = 0;
+    }
+    core::ptr::null_mut()
+}
