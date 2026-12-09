@@ -6,9 +6,10 @@
 //! `default_sexos_table()` and merging Settings' `startup.programs`), runs
 //! `Doctor::fix` to enforce quiet-desktop hygiene and DAG integrity, computes the
 //! topological `BootPlan`, and launches each enabled login `ServiceKind::App` in
-//! wave order (leaving `spindle` to `boot_windows` when quiet boot already owns
-//! the primary terminal window). A Shell started again after a crash starts
-//! nothing: the programs from before are still running.
+//! wave order (leaving `spindle` to `boot_windows` / BOOT surfaces, since the
+//! primary terminal window is boot-owned rather than a user startup app). A Shell
+//! started again after a crash starts nothing: the programs from before are still
+//! running.
 use alloc::string::String;
 use alloc::vec::Vec;
 use sex_config::{id, PROGRAMS};
@@ -17,13 +18,13 @@ use sex_init::{
     Supervisor,
 };
 
-/// Planned `(program_name, wave)` pairs ready to launch at login.
-static mut PLAN: Option<Vec<(String, usize)>> = None;
+/// Planned program names ready to launch at login, in DAG wave order.
+static mut PLAN: Option<Vec<String>> = None;
 /// The next index into `PLAN` to launch.
 static mut NEXT: usize = 0;
 static mut DONE: bool = false;
 
-unsafe fn build_plan() -> Vec<(String, usize)> {
+unsafe fn build_plan() -> Vec<String> {
     let mut table = default_sexos_table();
 
     // Merge user choices from Settings' `startup.programs` bitmask so existing
@@ -57,15 +58,17 @@ unsafe fn build_plan() -> Vec<(String, usize)> {
     if let Ok(boot_plan) = plan_boot_waves(&table) {
         for wave in boot_plan.waves {
             for name in wave.entries {
-                // `boot_windows` already manages the primary `spindle` window on quiet boot.
-                if quiet && name == "spindle" {
+                // `boot_windows` (quiet boot) and BOOT surfaces (non-quiet boot)
+                // already own the primary terminal; never auto-spawn an extra
+                // `spindle` from the user startup-app planner.
+                if name == "spindle" {
                     continue;
                 }
                 if table
                     .get(&name)
                     .is_some_and(|e| e.kind == ServiceKind::App && e.enabled)
                 {
-                    ordered.push((name, wave.wave));
+                    ordered.push(name);
                 }
             }
         }
@@ -90,7 +93,7 @@ pub unsafe fn poll() {
     }
     let plan_slot = &mut *core::ptr::addr_of_mut!(PLAN);
     let plan = plan_slot.get_or_insert_with(|| build_plan());
-    let Some((name, wave)) = plan.get(NEXT) else {
+    let Some(name) = plan.get(NEXT) else {
         DONE = true;
         sex_pdx::serial_record!("[shell.startup.done] chosen={}", plan.len());
         return;
@@ -103,6 +106,6 @@ pub unsafe fn poll() {
     if !crate::program_start_own(packed) {
         return;
     }
-    sex_pdx::serial_record!("[shell.startup.run] program={} wave={}", name, *wave);
+    sex_pdx::serial_record!("[shell.startup.run] program={}", name);
     NEXT += 1;
 }
