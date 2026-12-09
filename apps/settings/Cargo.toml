@@ -16,7 +16,7 @@ leeloo-trousseau = { path = "../../crates/leeloo-trousseau" }
 leeloo-keychain = { path = "../../crates/leeloo-keychain" }
 leeloo-wink = { path = "../../crates/leeloo-wink" }
 sex-theme = { path = "../../crates/sex-theme" }
-sex-font = { path = "../../crates/sex-font" }
+sex-font = { path = "../../crates/sex-font", default-features = false }
 sex-shape = { path = "../../crates/sex-shape" }
 sex-l10n = { path = "../../crates/sex-l10n" }
 sex-keymap = { path = "../../crates/sex-keymap" }

@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use sex_canvas::{Canvas, Color, Rect};
-use sex_font::{Font, GEIST_MONO, GEIST_SANS};
+use sex_font::Weight;
 
 pub use crate::animation::{BuildEffect, BuildStep, BuildTrigger};
 use crate::deck::{Deck, Slide};
@@ -522,7 +522,7 @@ pub fn render_light_table(
 
     canvas.clear(bg);
 
-    let sans = Font::new(GEIST_SANS);
+    let sans = sex_font::resolve_font(false, Weight::Regular, false);
     let w = width as f32;
     let h = height as f32;
 
@@ -689,8 +689,8 @@ pub fn render_build_timeline_strip(
     canvas.line(0.0, y0, w, y0, 1.5, Color::rgb(0x38, 0xBD, 0xF8));
 
     let tl = BuildTimeline::from_slide(slide);
-    let sans = Font::new(GEIST_SANS);
-    let mono = Font::new(GEIST_MONO);
+    let sans = sex_font::resolve_font(false, Weight::Regular, false);
+    let mono = sex_font::resolve_font(true, Weight::Regular, false);
 
     if tl.items.is_empty() {
         if let Some(ref font) = sans {

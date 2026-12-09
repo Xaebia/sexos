@@ -18,7 +18,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use sex_canvas::{Canvas, Color, Rect};
-use sex_font::{Font, GEIST_SANS};
+use sex_font::Weight;
 
 use crate::animation::BuildTrigger;
 use crate::deck::{Deck, Slide};
@@ -679,7 +679,7 @@ impl LivePresentationSource {
             accent,
         );
 
-        let Some(font) = Font::new(GEIST_SANS) else {
+        let Some(font) = sex_font::resolve_font(false, Weight::Regular, false) else {
             return;
         };
 

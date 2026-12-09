@@ -176,8 +176,8 @@ impl RichTextInput {
             menu_item_rects: Vec::new(),
             menu_hover: None,
             clipboard_known: true,
-            font_sans: Font::new(sex_font::GEIST_SANS),
-            font_mono: Font::new(sex_font::GEIST_MONO),
+            font_sans: sex_font::resolve_font(false, sex_font::Weight::Regular, false),
+            font_mono: sex_font::resolve_font(true, sex_font::Weight::Regular, false),
             acc: Vec::new(),
             glyph: Vec::new(),
         }
@@ -742,12 +742,8 @@ impl RichTextInput {
         text: &str,
         color: u32,
     ) {
-        let font_data = if self.editor.mode == TextMode::Code || self.editor.mode == TextMode::Terminal {
-            sex_font::GEIST_MONO
-        } else {
-            sex_font::GEIST_SANS
-        };
-        let Some(font) = Font::new(font_data) else { return };
+        let mono = self.editor.mode == TextMode::Code || self.editor.mode == TextMode::Terminal;
+        let Some(font) = sex_font::resolve_font(mono, sex_font::Weight::Regular, false) else { return };
         let px_size = self.font_px.max(10) as usize;
         let size = (px_size * 64) as u32;
         let asc = font.ascender(size);

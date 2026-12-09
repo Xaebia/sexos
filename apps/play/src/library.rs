@@ -228,7 +228,7 @@ struct TextPainter {
 impl TextPainter {
     fn new() -> Self {
         Self {
-            font: Font::new(sex_font::GEIST_SANS),
+            font: sex_font::resolve_font(false, sex_font::Weight::Regular, false),
             acc: Vec::new(),
             glyph: Vec::new(),
         }

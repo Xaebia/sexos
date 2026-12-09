@@ -11,7 +11,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use sex_canvas::{Canvas, Color, Rect};
-use sex_font::{Font, GEIST_SANS};
+use sex_font::Weight;
 
 use crate::deck::Deck;
 use crate::elements::{Background, SlideElement};
@@ -474,7 +474,7 @@ pub fn render_review_toast(report: &ReviewReport, buffer: &mut [u32], width: u32
     canvas.fill_round_rect(rect, 6.0, bg);
     canvas.stroke_round_rect(rect, 6.0, 1.5, border);
 
-    if let Some(font) = Font::new(GEIST_SANS) {
+    if let Some(font) = sex_font::resolve_font(false, Weight::Regular, false) {
         let msg = report.summary_line();
         let clipped: String = msg.chars().take(((banner_w - 20.0) / 6.5).max(16.0) as usize).collect();
         draw_text_run(

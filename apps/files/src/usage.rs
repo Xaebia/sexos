@@ -66,7 +66,7 @@ const SIZE: u32 = 13 * 64;
 impl State {
     fn font(&mut self) -> bool {
         if self.font.is_none() {
-            self.font = Font::new(sex_font::GEIST_SANS);
+            self.font = sex_font::resolve_font(false, sex_font::Weight::Regular, false);
             self.acc = vec![0; sex_font::raster::scratch_len(GLYPH_W, GLYPH_H)];
             self.cover = vec![0; GLYPH_W * GLYPH_H];
         }

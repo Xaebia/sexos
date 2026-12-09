@@ -239,6 +239,52 @@ pub fn geist_weight(mono: bool, weight: Weight, italic: bool) -> &'static [u8] {
     }
 }
 
+/// Resolves a Geist Sans or Geist Mono face zero-copy from the system [`SharedFontPool`]
+/// (installed via [`stack::set_source`]), falling back to the statically bundled face
+/// when the `bundled-fonts` feature is enabled.
+pub fn resolve_geist(mono: bool, weight: Weight, italic: bool) -> Option<&'static [u8]> {
+    let family = if mono { FAMILY_GEIST_MONO } else { FAMILY_GEIST_SANS };
+    if let Some(bytes) = stack::pack_face(family, weight.number(), italic) {
+        return Some(bytes);
+    }
+    #[cfg(feature = "bundled-fonts")]
+    {
+        return Some(geist_weight(mono, weight, italic));
+    }
+    #[cfg(not(feature = "bundled-fonts"))]
+    None
+}
+
+/// Resolves a Geist Sans or Geist Mono face by legacy [`Style`], preferring the
+/// system [`SharedFontPool`] and falling back to bundled fonts when compiled in.
+pub fn resolve_geist_style(mono: bool, style: Style) -> Option<&'static [u8]> {
+    resolve_geist(mono, style.weight(), style.italic)
+}
+
+/// Resolves a JetBrains Mono face by [`Style`], preferring the system [`SharedFontPool`]
+/// and falling back to bundled fonts when compiled in.
+pub fn resolve_jetbrains_mono(style: Style) -> Option<&'static [u8]> {
+    if let Some(bytes) = stack::pack_face(FAMILY_JETBRAINS_MONO, style.weight().number(), style.italic) {
+        return Some(bytes);
+    }
+    #[cfg(feature = "bundled-fonts")]
+    {
+        return Some(match (style.bold, style.italic) {
+            (false, false) => JETBRAINS_MONO,
+            (true, false) => JETBRAINS_MONO_BOLD,
+            (false, true) => JETBRAINS_MONO_ITALIC,
+            (true, true) => JETBRAINS_MONO_BOLD_ITALIC,
+        });
+    }
+    #[cfg(not(feature = "bundled-fonts"))]
+    None
+}
+
+/// Resolves and parses a Geist Sans or Geist Mono [`Font`].
+pub fn resolve_font(mono: bool, weight: Weight, italic: bool) -> Option<Font<'static>> {
+    resolve_geist(mono, weight, italic).and_then(Font::new)
+}
+
 /// Bold and italic made from a regular face, for fonts that have no such faces
 /// (the Noto fallbacks): italic leans the outline, bold smears it sideways.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

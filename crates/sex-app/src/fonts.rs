@@ -9,7 +9,7 @@
 pub fn install() { sex_font::stack::set_source(source); }
 
 fn source(_s: &mut sex_font::stack::Stack) {
-    #[cfg(target_os = "none")]
+    #[cfg(any(target_os = "none", target_os = "hermit"))]
     {
         if !_s.has_pack() { if let Some(pack) = sex_pdx::fonts::pack() { _s.set_pack(pack); } }
         if let Ok(v) = crate::settings::get(sex_config::id::LANGUAGE) {

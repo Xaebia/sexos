@@ -147,7 +147,7 @@ impl Glyphs {
     }
     /// The coverage of one cell, `CELL_W * CELL_H` bytes.
     pub fn cell(&mut self, c: u8) -> Option<&[u8]> {
-        if !self.loaded { self.font = Font::new(sex_font::GEIST_MONO); self.loaded = true; }
+        if !self.loaded { self.font = sex_font::resolve_font(true, sex_font::Weight::Regular, false); self.loaded = true; }
         let font = self.font.as_ref()?;
         let acc = &mut self.acc;
         let key = Key { font: 0, scalar: c as u32, size: 0, phase: 0, w: CELL_W as u8, h: CELL_H as u8 };

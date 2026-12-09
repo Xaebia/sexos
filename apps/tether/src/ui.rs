@@ -117,7 +117,7 @@ pub struct TetherUi {
 impl TetherUi {
     pub fn new() -> Self {
         Self {
-            font: Font::new(sex_font::GEIST_SANS),
+            font: sex_font::resolve_font(false, sex_font::Weight::Regular, false),
             acc: Vec::new(),
             glyph: Vec::new(),
             hits: Vec::new(),

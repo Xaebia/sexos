@@ -316,7 +316,7 @@ impl Painter {
     fn font(&mut self, bold: bool) -> Option<&Font<'static>> {
         let i = bold as usize;
         if self.fonts[i].is_none() {
-            self.fonts[i] = Font::new(if bold { sex_font::GEIST_SANS_SEMIBOLD } else { sex_font::GEIST_SANS });
+            self.fonts[i] = sex_font::resolve_font(false, if bold { sex_font::Weight::SemiBold } else { sex_font::Weight::Regular }, false);
         }
         self.fonts[i].as_ref().or(self.fonts[0].as_ref())
     }

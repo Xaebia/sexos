@@ -56,7 +56,7 @@ pub struct Painter {
 
 impl Painter {
     pub fn new() -> Option<Painter> {
-        Some(Painter { font: Font::new(sex_font::GEIST_SANS)?, acc: Vec::new(), glyph: Vec::new(), line: Vec::new(), line_w: 0, shown: String::new() })
+        Some(Painter { font: sex_font::resolve_font(false, sex_font::Weight::Regular, false)?, acc: Vec::new(), glyph: Vec::new(), line: Vec::new(), line_w: 0, shown: String::new() })
     }
 
     /// Draws `text` (lines split by '\n') over `px`, a `w` x `h` picture, with its

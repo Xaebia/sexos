@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use sex_font::raster::scratch_len;
-use sex_font::{Font, GEIST_MONO, GEIST_SANS};
+use sex_font::{Font, Weight};
 use sex_image::Image;
 
 #[derive(Clone, Copy, Debug)]
@@ -88,7 +88,7 @@ impl FontPainter {
             }
         }
 
-        let font_bytes = if mono { GEIST_MONO } else { GEIST_SANS };
+        let Some(font_bytes) = sex_font::resolve_geist(mono, Weight::Regular, false) else { return None; };
         let primary = Font::new(font_bytes)?;
         // Characters Geist lacks come from the shared stack (`sex_font::stack`).
         let (font, glyph, _) = sex_font::stack::pick(&primary, char::from_u32(scalar)?, false)?;

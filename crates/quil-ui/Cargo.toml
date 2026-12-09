@@ -8,5 +8,8 @@ description = "Quil's window apart from SexOS: a Kate-style editor GUI (toolbar,
 [dependencies]
 quil-core = { path = "../quil-core" }
 sex-theme = { path = "../sex-theme", features = ["chrome"] }
-sex-font = { path = "../sex-font" }
+sex-font = { path = "../sex-font", default-features = false }
 sex-icons = { path = "../sex-icons" }
+
+[dev-dependencies]
+sex-font = { path = "../sex-font", features = ["bundled-fonts"] }

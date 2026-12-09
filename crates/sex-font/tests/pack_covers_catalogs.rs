@@ -15,8 +15,9 @@ fn pack_draws_every_catalog_character_and_fits_its_budget() {
     let bytes: Vec<Vec<u8>> = ALL.iter().map(|f| std::fs::read(root.join("assets/fonts/noto").join(f.pack_file())).unwrap()).collect();
     let total: usize = bytes.iter().map(|b| b.len()).sum();
     assert!(total <= PACK_BUDGET, "pack faces are {total} bytes, budget {PACK_BUDGET}");
+    let geist_bytes = std::fs::read(root.join("assets/fonts/geist/Geist-Regular.ttf")).unwrap();
     let mut faces: Vec<Font> = bytes.iter().map(|b| Font::new(b).unwrap()).collect();
-    faces.push(Font::new(sex_font::GEIST_SANS).unwrap());
+    faces.push(Font::new(&geist_bytes).unwrap());
     let mut missing = std::collections::BTreeSet::new();
     let dir = root.join("crates/sex-l10n");
     // Files only: catalogs/more/ holds the waiting languages, which no program embeds
