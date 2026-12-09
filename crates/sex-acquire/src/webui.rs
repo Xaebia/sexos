@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Embedded Unified Swingers WebUI (`sex-acquire`).
 //!
-//! Zero-CDN, single-document dark-mode HTML5/CSS/JS acquisition workspace uniting:
+//! Zero-CDN, single-document Bottleglass Hyprland-tiling HTML5/CSS/JS acquisition workspace uniting:
 //! - Active Downloads (qBittorrent / Qui view + VPN Kill-Switch badge)
 //! - Search & Indexers (Prowlarr Torznab/Newznab/RSS fan-out)
 //! - Wanted & Library (*Arr TV/Movie/Music/Books)
@@ -14,169 +14,422 @@ use sex_torrent::rpc::Response;
 /// Content-Type header for the embedded Swingers WebUI.
 pub const WEBUI_CONTENT_TYPE: &str = "text/html; charset=UTF-8";
 
-/// Self-contained zero-CDN Swingers dark-mode HTML5/CSS/JS workspace.
+/// Self-contained zero-CDN Swingers Bottleglass Hyprland-tiling HTML5/CSS/JS workspace.
 pub const SWINGERS_WEBUI_HTML: &str = r##"<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="bottleglass">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Swingers — SexOS Unified Acquisition Engine</title>
 <style>
   :root {
-    --bg: #0b0d12;
-    --panel: #131722;
-    --panel-alt: #1a2030;
-    --border: #263046;
-    --text: #e6ecf8;
-    --muted: #8b98b8;
-    --accent: #a855f7;
-    --accent-2: #38bdf8;
-    --ok: #22c55e;
-    --warn: #f59e0b;
-    --danger: #ef4444;
-    --radius: 10px;
+    --bg: #07080f;
+    --bg-minimal: #0d0f14;
+    --glass-bar: rgba(16, 18, 30, 0.48);
+    --glass-panel: rgba(14, 16, 26, 0.42);
+    --glass-panel-hover: rgba(18, 22, 36, 0.54);
+    --glass-inset: rgba(8, 10, 18, 0.52);
+    --border: rgba(255, 255, 255, 0.13);
+    --border-bar: rgba(255, 255, 255, 0.14);
+    --border-strong: rgba(255, 255, 255, 0.22);
+    --text: #eef2ff;
+    --muted: #93a1c2;
+    --magenta: #b829dd;
+    --cyan: #00e5ff;
+    --violet: #c084fc;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --danger: #f87171;
+    --gap: 14px;
+    --radius: 16px;
+    --pill: 999px;
+    --blur: blur(20px) saturate(150%);
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
+
+  html[data-theme="clear"] {
+    --glass-bar: rgba(18, 22, 38, 0.36);
+    --glass-panel: rgba(16, 20, 34, 0.30);
+    --glass-panel-hover: rgba(22, 28, 46, 0.42);
+    --glass-inset: rgba(10, 14, 24, 0.40);
+    --border: rgba(255, 255, 255, 0.18);
+    --border-bar: rgba(255, 255, 255, 0.20);
+  }
+
+  html[data-theme="minimal"] {
+    --bg: #0d0f14;
+    --glass-bar: rgba(20, 23, 34, 0.88);
+    --glass-panel: rgba(18, 21, 31, 0.84);
+    --glass-panel-hover: rgba(24, 28, 41, 0.92);
+    --glass-inset: rgba(12, 14, 20, 0.86);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-bar: rgba(255, 255, 255, 0.11);
+  }
+
   * { box-sizing: border-box; }
+  html, body { min-height: 100%; margin: 0; }
   body {
-    margin: 0;
-    background: var(--bg);
+    background-color: var(--bg);
     color: var(--text);
     font-family: var(--sans);
     font-size: 14px;
     line-height: 1.45;
+    position: relative;
+    overflow-x: hidden;
   }
-  header {
+
+  /* Pure-CSS Bottleglass Cosmic Starfield + Magenta/Cyan Nebula Backdrop */
+  .bg-canvas {
+    position: fixed;
+    inset: 0;
+    z-index: -2;
+    pointer-events: none;
+    background:
+      radial-gradient(62% 52% at 14% 12%, rgba(184, 41, 221, 0.24) 0%, rgba(184, 41, 221, 0.05) 45%, transparent 74%),
+      radial-gradient(56% 48% at 86% 18%, rgba(0, 229, 255, 0.20) 0%, rgba(0, 229, 255, 0.04) 46%, transparent 74%),
+      radial-gradient(52% 44% at 52% 92%, rgba(184, 41, 221, 0.14) 0%, rgba(0, 229, 255, 0.08) 42%, transparent 72%),
+      linear-gradient(160deg, #07080f 0%, #0a0c18 52%, #07080f 100%);
+    transition: opacity 0.3s ease;
+  }
+  .bg-stars {
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    opacity: 0.72;
+    background-image:
+      radial-gradient(1.2px 1.2px at 18px 24px, rgba(255,255,255,0.85), transparent 60%),
+      radial-gradient(1px 1px at 92px 68px, rgba(0,229,255,0.75), transparent 60%),
+      radial-gradient(1.4px 1.4px at 164px 36px, rgba(255,255,255,0.65), transparent 60%),
+      radial-gradient(1px 1px at 228px 118px, rgba(184,41,221,0.80), transparent 60%),
+      radial-gradient(1.1px 1.1px at 56px 144px, rgba(255,255,255,0.55), transparent 60%),
+      radial-gradient(1.3px 1.3px at 138px 186px, rgba(0,229,255,0.60), transparent 60%),
+      radial-gradient(1px 1px at 272px 72px, rgba(255,255,255,0.70), transparent 60%);
+    background-size: 290px 210px;
+    transition: opacity 0.3s ease;
+  }
+  html[data-theme="clear"] .bg-canvas {
+    background:
+      radial-gradient(70% 60% at 18% 10%, rgba(0, 229, 255, 0.22) 0%, transparent 65%),
+      radial-gradient(66% 56% at 84% 85%, rgba(184, 41, 221, 0.22) 0%, transparent 65%),
+      linear-gradient(145deg, #090d1a 0%, #0d1326 50%, #080b16 100%);
+  }
+  html[data-theme="clear"] .bg-stars { opacity: 0.08; }
+  html[data-theme="minimal"] .bg-canvas {
+    background: radial-gradient(60% 45% at 50% 0%, rgba(184, 41, 221, 0.06), transparent 68%), #0d0f14;
+  }
+  html[data-theme="minimal"] .bg-stars { opacity: 0; }
+
+  .shell {
+    max-width: 1420px;
+    margin: 0 auto;
+    padding: 14px 14px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap);
+  }
+
+  /* Floating Translucent Pill Top Bar */
+  header.topbar {
+    position: sticky;
+    top: 14px;
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 14px;
+    border-radius: var(--pill);
+    background: var(--glass-bar);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    border: 1px solid var(--border-bar);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: 0.25px;
+    white-space: nowrap;
+    padding-left: 4px;
+  }
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, var(--magenta), var(--cyan));
+    box-shadow: 0 0 12px rgba(0, 229, 255, 0.7), 0 0 18px rgba(184, 41, 221, 0.65);
+  }
+  .brand-tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--cyan);
+    padding: 2px 8px;
+    border-radius: var(--pill);
+    background: rgba(0, 229, 255, 0.10);
+    border: 1px solid rgba(0, 229, 255, 0.28);
+  }
+
+  nav.tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 2px;
+  }
+  nav.tabs::-webkit-scrollbar { display: none; }
+  nav.tabs button {
+    appearance: none;
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    border-radius: var(--pill);
+    padding: 6px 12px;
+    font-weight: 600;
+    font-size: 12.5px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.18s ease;
+  }
+  nav.tabs button:hover {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.12);
+  }
+  nav.tabs button.active {
+    color: #fff;
+    background: linear-gradient(135deg, rgba(184, 41, 221, 0.34), rgba(0, 229, 255, 0.22));
+    border-color: rgba(0, 229, 255, 0.42);
+    box-shadow: 0 0 14px rgba(184, 41, 221, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  }
+
+  .bar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .theme-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: var(--pill);
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.18s ease;
+  }
+  .theme-pill:hover {
+    border-color: rgba(0, 229, 255, 0.45);
+    box-shadow: 0 0 14px rgba(0, 229, 255, 0.22);
+  }
+  .theme-pill kbd {
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: rgba(0, 229, 255, 0.14);
+    color: var(--cyan);
+    border: 1px solid rgba(0, 229, 255, 0.28);
+  }
+
+  .mp-avatar {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 3px 10px 3px 4px;
+    border-radius: var(--pill);
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .mp-avatar-orb {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 700;
+    color: #fff;
+    background: linear-gradient(135deg, var(--magenta), var(--cyan));
+    box-shadow: 0 0 10px rgba(184, 41, 221, 0.45);
+  }
+
+  /* Hyprland Status Ribbon */
+  .vpn-ribbon {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 14px 22px;
-    background: linear-gradient(90deg, #121623 0%, #191328 100%);
-    border-bottom: 1px solid var(--border);
-  }
-  .brand {
-    display: flex;
-    align-items: center;
     gap: 10px;
-    font-weight: 700;
-    font-size: 17px;
-    letter-spacing: 0.2px;
+    padding: 10px 16px;
+    border-radius: var(--radius);
+    background: var(--glass-panel);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    border: 1px solid var(--border);
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
   }
-  .brand-dot {
-    width: 11px;
-    height: 11px;
-    border-radius: 50%;
-    background: var(--accent);
-    box-shadow: 0 0 12px var(--accent);
+  .vpn-ribbon:hover {
+    border-color: rgba(0, 229, 255, 0.30);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.34), 0 0 18px rgba(0, 229, 255, 0.12), 0 0 22px rgba(184, 41, 221, 0.10);
   }
-  .brand small {
-    font-weight: 500;
+  .vpn-sub {
+    font-family: var(--mono);
     font-size: 12px;
     color: var(--muted);
-    font-family: var(--mono);
   }
   .vpn-bar {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
   }
+
   .badge {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     padding: 4px 10px;
-    border-radius: 999px;
-    font-size: 12px;
+    border-radius: var(--pill);
+    font-size: 11.5px;
     font-weight: 600;
     font-family: var(--mono);
     border: 1px solid var(--border);
-    background: var(--panel-alt);
+    background: rgba(255, 255, 255, 0.05);
   }
-  .badge.ok { color: #86efac; border-color: rgba(34,197,94,.45); background: rgba(34,197,94,.12); }
-  .badge.danger { color: #fca5a5; border-color: rgba(239,68,68,.55); background: rgba(239,68,68,.15); }
-  .badge.warn { color: #fcd34d; border-color: rgba(245,158,11,.5); background: rgba(245,158,11,.12); }
-  .badge.info { color: #7dd3fc; border-color: rgba(56,189,248,.45); background: rgba(56,189,248,.12); }
-  nav.tabs {
-    display: flex;
-    gap: 6px;
-    padding: 10px 22px 0;
-    border-bottom: 1px solid var(--border);
-    background: var(--panel);
-    overflow-x: auto;
-  }
-  nav.tabs button {
-    appearance: none;
-    background: transparent;
-    color: var(--muted);
-    border: none;
-    border-bottom: 2px solid transparent;
-    padding: 10px 14px;
-    font-weight: 600;
-    font-size: 13px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  nav.tabs button:hover { color: var(--text); }
-  nav.tabs button.active {
-    color: var(--text);
-    border-bottom-color: var(--accent);
-  }
+  .badge.ok { color: #6ee7b7; border-color: rgba(52, 211, 153, 0.42); background: rgba(52, 211, 153, 0.12); }
+  .badge.danger { color: #fca5a5; border-color: rgba(248, 113, 113, 0.48); background: rgba(248, 113, 113, 0.14); }
+  .badge.warn { color: #fde68a; border-color: rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.12); }
+  .badge.info { color: #7dd3fc; border-color: rgba(0, 229, 255, 0.38); background: rgba(0, 229, 255, 0.10); }
+
   main {
-    max-width: 1360px;
-    margin: 0 auto;
-    padding: 20px 22px 48px;
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap);
   }
-  .tab-panel { display: none; }
-  .tab-panel.active { display: block; }
+  .tab-panel { display: none; flex-direction: column; gap: var(--gap); }
+  .tab-panel.active { display: flex; }
+
   .grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-    gap: 14px;
-    margin-bottom: 18px;
+    gap: var(--gap);
   }
+
+  /* Hyprland-Style Tiled Glassy Panel */
   .card {
-    background: var(--panel);
+    background: var(--glass-panel);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    padding: 16px;
-    margin-bottom: 16px;
+    padding: 16px 18px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+  }
+  .card:hover {
+    background: var(--glass-panel-hover);
+    border-color: rgba(0, 229, 255, 0.32);
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.40), 0 0 22px rgba(184, 41, 221, 0.14), 0 0 18px rgba(0, 229, 255, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.14);
   }
   .card h2, .card h3 {
     margin: 0 0 12px;
-    font-size: 15px;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    color: var(--text);
   }
-  .stat-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
-  .stat-val { font-size: 22px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
+  .stat-label {
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.7px;
+  }
+  .stat-val {
+    font-size: 24px;
+    font-weight: 700;
+    margin-top: 6px;
+    font-family: var(--mono);
+    background: linear-gradient(90deg, #ffffff 0%, #c8f5ff 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
   input, select {
-    background: var(--bg);
+    background: var(--glass-inset);
     color: var(--text);
     border: 1px solid var(--border);
-    border-radius: 7px;
-    padding: 8px 10px;
+    border-radius: 10px;
+    padding: 8px 12px;
     font-size: 13px;
+    outline: none;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease;
+  }
+  input:focus, select:focus {
+    border-color: rgba(0, 229, 255, 0.55);
+    box-shadow: 0 0 0 3px rgba(0, 229, 255, 0.14);
   }
   input.grow { flex: 1 1 260px; }
+
   button.btn {
-    background: var(--accent);
+    background: linear-gradient(135deg, var(--magenta), #7c3aed);
     color: #fff;
-    border: none;
-    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 10px;
     padding: 8px 14px;
     font-weight: 600;
-    font-size: 13px;
+    font-size: 12.5px;
     cursor: pointer;
+    transition: all 0.18s ease;
   }
-  button.btn.secondary { background: var(--panel-alt); border: 1px solid var(--border); color: var(--text); }
-  button.btn.danger { background: var(--danger); }
-  button.btn.sm { padding: 4px 9px; font-size: 12px; }
+  button.btn:hover {
+    box-shadow: 0 0 18px rgba(184, 41, 221, 0.45);
+    transform: translateY(-1px);
+  }
+  button.btn.secondary {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  button.btn.secondary:hover {
+    border-color: rgba(0, 229, 255, 0.42);
+    box-shadow: 0 0 14px rgba(0, 229, 255, 0.18);
+  }
+  button.btn.danger {
+    background: rgba(248, 113, 113, 0.18);
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fecaca;
+  }
+  button.btn.danger:hover {
+    background: var(--danger);
+    color: #fff;
+  }
+  button.btn.sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+
   table {
     width: 100%;
     border-collapse: collapse;
@@ -185,195 +438,272 @@ pub const SWINGERS_WEBUI_HTML: &str = r##"<!DOCTYPE html>
   th, td {
     text-align: left;
     padding: 9px 10px;
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   }
-  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
-  tr:hover td { background: rgba(255,255,255,.02); }
+  th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover td { background: rgba(0, 229, 255, 0.04); }
+
   .mono { font-family: var(--mono); font-size: 12px; }
   .muted { color: var(--muted); }
   .progress {
-    width: 110px;
+    width: 116px;
     height: 7px;
-    background: var(--bg);
-    border-radius: 99px;
+    background: var(--glass-inset);
+    border-radius: var(--pill);
     overflow: hidden;
     border: 1px solid var(--border);
   }
-  .progress > span { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+  .progress > span {
+    display: block;
+    height: 100%;
+    background: linear-gradient(90deg, var(--magenta), var(--cyan));
+    box-shadow: 0 0 10px rgba(0, 229, 255, 0.45);
+  }
+
   #toast {
     position: fixed;
     right: 18px;
     bottom: 18px;
-    background: var(--panel-alt);
-    border: 1px solid var(--accent);
-    padding: 10px 14px;
-    border-radius: 8px;
+    background: var(--glass-bar);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    border: 1px solid rgba(0, 229, 255, 0.45);
+    padding: 10px 16px;
+    border-radius: 12px;
     display: none;
     font-size: 13px;
-    box-shadow: 0 8px 24px rgba(0,0,0,.45);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 18px rgba(184, 41, 221, 0.22);
+    z-index: 60;
+  }
+
+  @media (max-width: 1080px) {
+    header.topbar { border-radius: 20px; flex-wrap: wrap; }
   }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <span class="brand-dot"></span>
-    <span>Swingers</span>
-    <small>sex-acquire · qBit + *Arr + Prowlarr + Seerr + Bazarr</small>
+<div class="bg-canvas" aria-hidden="true"></div>
+<div class="bg-stars" aria-hidden="true"></div>
+
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>Swingers</span>
+      <span class="brand-tag">sex-acquire</span>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="active" data-tab="downloads" onclick="switchTab('downloads', this)">Active Downloads</button>
+      <button data-tab="indexers" onclick="switchTab('indexers', this)">Search &amp; Indexers</button>
+      <button data-tab="library" onclick="switchTab('library', this)">Wanted &amp; Library</button>
+      <button data-tab="requests" onclick="switchTab('requests', this)">Requests</button>
+      <button data-tab="subtitles" onclick="switchTab('subtitles', this)">Subtitles</button>
+      <button data-tab="profiles" onclick="switchTab('profiles', this)">Quality Profiles &amp; Blocklist</button>
+    </nav>
+
+    <div class="bar-right">
+      <button class="theme-pill" id="btn-theme" onclick="cycleTheme()" title="Cycle Bottleglass theme (T)">
+        <span id="theme-label">Bottleglass</span>
+        <kbd>T</kbd>
+      </button>
+      <div class="mp-avatar" title="Multipass Identity">
+        <span class="mp-avatar-orb">MP</span>
+        <span>admin</span>
+      </div>
+    </div>
+  </header>
+
+  <div class="vpn-ribbon">
+    <span class="vpn-sub">qBit WebAPI v2 &middot; *Arr &middot; Prowlarr &middot; Seerr &middot; Bazarr &middot; VPN Fail-Closed Guard</span>
+    <div class="vpn-bar">
+      <span id="vpn-badge" class="badge danger">VPN KILL-SWITCH: STRICT · DOWN</span>
+      <span id="vpn-region" class="badge info">wg0 · nl-ams-01</span>
+      <button class="btn secondary sm" onclick="toggleTunnel()">Toggle Tunnel</button>
+      <button class="btn secondary sm" onclick="refreshAll()">Refresh</button>
+    </div>
   </div>
-  <div class="vpn-bar">
-    <span id="vpn-badge" class="badge danger">VPN KILL-SWITCH: STRICT · DOWN</span>
-    <span id="vpn-region" class="badge info">wg0 · nl-ams-01</span>
-    <button class="btn secondary sm" onclick="toggleTunnel()">Toggle Tunnel</button>
-    <button class="btn secondary sm" onclick="refreshAll()">Refresh</button>
-  </div>
-</header>
 
-<nav class="tabs" role="tablist">
-  <button class="active" data-tab="downloads" onclick="switchTab('downloads', this)">Active Downloads</button>
-  <button data-tab="indexers" onclick="switchTab('indexers', this)">Search &amp; Indexers</button>
-  <button data-tab="library" onclick="switchTab('library', this)">Wanted &amp; Library</button>
-  <button data-tab="requests" onclick="switchTab('requests', this)">Requests</button>
-  <button data-tab="subtitles" onclick="switchTab('subtitles', this)">Subtitles</button>
-  <button data-tab="profiles" onclick="switchTab('profiles', this)">Quality Profiles &amp; Blocklist</button>
-</nav>
-
-<main>
-  <section id="tab-downloads" class="tab-panel active">
-    <div class="grid">
-      <div class="card"><div class="stat-label">Download Speed</div><div id="st-dl" class="stat-val">0 B/s</div></div>
-      <div class="card"><div class="stat-label">Upload Speed</div><div id="st-up" class="stat-val">0 B/s</div></div>
-      <div class="card"><div class="stat-label">Active Torrents</div><div id="st-torrents" class="stat-val">0</div></div>
-      <div class="card"><div class="stat-label">VPN Blocked Leaks</div><div id="st-blocked" class="stat-val">0</div></div>
-    </div>
-    <div class="card">
-      <h2>Add Magnet / Torrent (qBittorrent WebAPI v2)</h2>
-      <div class="row">
-        <input id="magnet-input" class="grow mono" placeholder="magnet:?xt=urn:btih:...&dn=Release.Name" />
-        <select id="magnet-cat">
-          <option value="movies">movies</option>
-          <option value="tv">tv</option>
-          <option value="music">music</option>
-          <option value="books">books</option>
-        </select>
-        <button class="btn" onclick="addMagnet()">Add Magnet</button>
+  <main>
+    <section id="tab-downloads" class="tab-panel active">
+      <div class="grid">
+        <div class="card"><div class="stat-label">Download Speed</div><div id="st-dl" class="stat-val">0 B/s</div></div>
+        <div class="card"><div class="stat-label">Upload Speed</div><div id="st-up" class="stat-val">0 B/s</div></div>
+        <div class="card"><div class="stat-label">Active Torrents</div><div id="st-torrents" class="stat-val">0</div></div>
+        <div class="card"><div class="stat-label">VPN Blocked Leaks</div><div id="st-blocked" class="stat-val">0</div></div>
       </div>
-    </div>
-    <div class="card">
-      <h2>Active Downloads</h2>
-      <table>
-        <thead><tr><th>Name</th><th>Category</th><th>Size</th><th>Progress</th><th>State</th><th>Actions</th></tr></thead>
-        <tbody id="torrents-body"><tr><td colspan="6" class="muted">Loading torrents...</td></tr></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section id="tab-indexers" class="tab-panel">
-    <div class="card">
-      <h2>Unified Torznab / Newznab / RSS Search Fan-Out</h2>
-      <div class="row">
-        <select id="search-mode">
-          <option value="movie">Movie</option>
-          <option value="tvsearch">TV</option>
-          <option value="music">Music</option>
-          <option value="book">Book</option>
-          <option value="search">All</option>
-        </select>
-        <input id="search-q" class="grow" placeholder="Search title, TVDB/TMDB/IMDB/MusicBrainz..." />
-        <button class="btn" onclick="runIndexerSearch()">Fan-Out Search</button>
+      <div class="card">
+        <h2>Add Magnet / Torrent (qBittorrent WebAPI v2)</h2>
+        <div class="row">
+          <input id="magnet-input" class="grow mono" placeholder="magnet:?xt=urn:btih:...&dn=Release.Name" />
+          <select id="magnet-cat">
+            <option value="movies">movies</option>
+            <option value="tv">tv</option>
+            <option value="music">music</option>
+            <option value="books">books</option>
+          </select>
+          <button class="btn" onclick="addMagnet()">Add Magnet</button>
+        </div>
       </div>
-      <div id="search-results" style="margin-top:14px" class="muted">Enter a query to fan out across healthy VPN-guarded indexers.</div>
-    </div>
-    <div class="card">
-      <h2>Configured Indexers (Rate-Limit &amp; Health Backoff)</h2>
-      <table>
-        <thead><tr><th>Name</th><th>Protocol</th><th>Health</th><th>Rate Window</th><th>Failures</th><th>URL</th></tr></thead>
-        <tbody id="indexers-body"><tr><td colspan="6" class="muted">Loading indexers...</td></tr></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section id="tab-library" class="tab-panel">
-    <div class="card">
-      <h2>Monitored Library (*Arr TV / Movie / Music / Books)</h2>
-      <table>
-        <thead><tr><th>ID</th><th>Title</th><th>Kind</th><th>Profile</th><th>Root Folder</th><th>Monitored</th></tr></thead>
-        <tbody id="library-body"><tr><td colspan="6" class="muted">Loading library...</td></tr></tbody>
-      </table>
-    </div>
-    <div class="card">
-      <h2>Wanted / Cutoff-Unmet Queue</h2>
-      <table>
-        <thead><tr><th>Item</th><th>Kind</th><th>Profile</th><th>Target</th></tr></thead>
-        <tbody id="wanted-body"><tr><td colspan="4" class="muted">Loading wanted queue...</td></tr></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section id="tab-requests" class="tab-panel">
-    <div class="card">
-      <h2>Submit Media Request (Seerr · Multipass Role Quotas)</h2>
-      <div class="row">
-        <select id="req-user">
-          <option value="mp-admin">admin (Admin · Unlimited)</option>
-          <option value="mp-bob">bob (PowerUser · Auto-Approve)</option>
-          <option value="mp-alice">alice (Member · Approval Required)</option>
-        </select>
-        <select id="req-kind">
-          <option value="movie">Movie</option>
-          <option value="tv">TV Season</option>
-          <option value="music">Music Album</option>
-          <option value="book">Book</option>
-        </select>
-        <input id="req-title" class="grow" placeholder="Title (e.g. Dune Part Two)" />
-        <input id="req-year" style="width:90px" placeholder="Year" />
-        <button class="btn" onclick="submitRequest()">Submit Request</button>
+      <div class="card">
+        <h2>Active Downloads</h2>
+        <table>
+          <thead><tr><th>Name</th><th>Category</th><th>Size</th><th>Progress</th><th>State</th><th>Actions</th></tr></thead>
+          <tbody id="torrents-body"><tr><td colspan="6" class="muted">Loading torrents...</td></tr></tbody>
+        </table>
       </div>
-    </div>
-    <div class="card">
-      <h2>Requests Lifecycle (Pending → Approved → Searching → Downloading → Available)</h2>
-      <table>
-        <thead><tr><th>ID</th><th>Title</th><th>Type</th><th>Requester</th><th>Status</th><th>Actions</th></tr></thead>
-        <tbody id="requests-body"><tr><td colspan="6" class="muted">Loading requests...</td></tr></tbody>
-      </table>
-    </div>
-  </section>
+    </section>
 
-  <section id="tab-subtitles" class="tab-panel">
-    <div class="card">
-      <h2>Language Profiles (OpenSubtitles · Subdl · Embedded · Whisper GPU)</h2>
-      <table>
-        <thead><tr><th>Profile</th><th>Languages</th><th>Min Score</th><th>Format</th><th>Whisper GPU Fallback</th></tr></thead>
-        <tbody id="sub-profiles-body"><tr><td colspan="5" class="muted">Loading subtitle profiles...</td></tr></tbody>
-      </table>
-    </div>
-    <div class="card">
-      <h2>Subtitle Jobs &amp; Sidecar Placement (.srt / .vtt)</h2>
-      <table>
-        <thead><tr><th>Media Path</th><th>Language</th><th>Provider</th><th>Score</th><th>Status</th><th>Sidecar</th></tr></thead>
-        <tbody id="sub-tasks-body"><tr><td colspan="6" class="muted">Loading subtitle tasks...</td></tr></tbody>
-      </table>
-    </div>
-  </section>
+    <section id="tab-indexers" class="tab-panel">
+      <div class="card">
+        <h2>Unified Torznab / Newznab / RSS Search Fan-Out</h2>
+        <div class="row">
+          <select id="search-mode">
+            <option value="movie">Movie</option>
+            <option value="tvsearch">TV</option>
+            <option value="music">Music</option>
+            <option value="book">Book</option>
+            <option value="search">All</option>
+          </select>
+          <input id="search-q" class="grow" placeholder="Search title, TVDB/TMDB/IMDB/MusicBrainz..." />
+          <button class="btn" onclick="runIndexerSearch()">Fan-Out Search</button>
+        </div>
+        <div id="search-results" style="margin-top:14px" class="muted">Enter a query to fan out across healthy VPN-guarded indexers.</div>
+      </div>
+      <div class="card">
+        <h2>Configured Indexers (Rate-Limit &amp; Health Backoff)</h2>
+        <table>
+          <thead><tr><th>Name</th><th>Protocol</th><th>Health</th><th>Rate Window</th><th>Failures</th><th>URL</th></tr></thead>
+          <tbody id="indexers-body"><tr><td colspan="6" class="muted">Loading indexers...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
 
-  <section id="tab-profiles" class="tab-panel">
-    <div class="card">
-      <h2>Quality Profiles &amp; Custom Format Scoring</h2>
-      <table>
-        <thead><tr><th>Profile</th><th>Cutoff Tier</th><th>Upgrade Allowed</th><th>Min Seeders</th><th>Custom Formats</th></tr></thead>
-        <tbody id="profiles-body"><tr><td colspan="5" class="muted">Loading profiles...</td></tr></tbody>
-      </table>
-    </div>
-    <div class="card">
-      <h2>Blocklist</h2>
-      <div id="blocklist-body" class="muted">Loading blocklist...</div>
-    </div>
-  </section>
-</main>
+    <section id="tab-library" class="tab-panel">
+      <div class="card">
+        <h2>Monitored Library (*Arr TV / Movie / Music / Books)</h2>
+        <table>
+          <thead><tr><th>ID</th><th>Title</th><th>Kind</th><th>Profile</th><th>Root Folder</th><th>Monitored</th></tr></thead>
+          <tbody id="library-body"><tr><td colspan="6" class="muted">Loading library...</td></tr></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Wanted / Cutoff-Unmet Queue</h2>
+        <table>
+          <thead><tr><th>Item</th><th>Kind</th><th>Profile</th><th>Target</th></tr></thead>
+          <tbody id="wanted-body"><tr><td colspan="4" class="muted">Loading wanted queue...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-requests" class="tab-panel">
+      <div class="card">
+        <h2>Submit Media Request (Seerr · Multipass Role Quotas)</h2>
+        <div class="row">
+          <select id="req-user">
+            <option value="mp-admin">admin (Admin · Unlimited)</option>
+            <option value="mp-bob">bob (PowerUser · Auto-Approve)</option>
+            <option value="mp-alice">alice (Member · Approval Required)</option>
+          </select>
+          <select id="req-kind">
+            <option value="movie">Movie</option>
+            <option value="tv">TV Season</option>
+            <option value="music">Music Album</option>
+            <option value="book">Book</option>
+          </select>
+          <input id="req-title" class="grow" placeholder="Title (e.g. Dune Part Two)" />
+          <input id="req-year" style="width:90px" placeholder="Year" />
+          <button class="btn" onclick="submitRequest()">Submit Request</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Requests Lifecycle (Pending → Approved → Searching → Downloading → Available)</h2>
+        <table>
+          <thead><tr><th>ID</th><th>Title</th><th>Type</th><th>Requester</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody id="requests-body"><tr><td colspan="6" class="muted">Loading requests...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-subtitles" class="tab-panel">
+      <div class="card">
+        <h2>Language Profiles (OpenSubtitles · Subdl · Embedded · Whisper GPU)</h2>
+        <table>
+          <thead><tr><th>Profile</th><th>Languages</th><th>Min Score</th><th>Format</th><th>Whisper GPU Fallback</th></tr></thead>
+          <tbody id="sub-profiles-body"><tr><td colspan="5" class="muted">Loading subtitle profiles...</td></tr></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Subtitle Jobs &amp; Sidecar Placement (.srt / .vtt)</h2>
+        <table>
+          <thead><tr><th>Media Path</th><th>Language</th><th>Provider</th><th>Score</th><th>Status</th><th>Sidecar</th></tr></thead>
+          <tbody id="sub-tasks-body"><tr><td colspan="6" class="muted">Loading subtitle tasks...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-profiles" class="tab-panel">
+      <div class="card">
+        <h2>Quality Profiles &amp; Custom Format Scoring</h2>
+        <table>
+          <thead><tr><th>Profile</th><th>Cutoff Tier</th><th>Upgrade Allowed</th><th>Min Seeders</th><th>Custom Formats</th></tr></thead>
+          <tbody id="profiles-body"><tr><td colspan="5" class="muted">Loading profiles...</td></tr></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Blocklist</h2>
+        <div id="blocklist-body" class="muted">Loading blocklist...</div>
+      </div>
+    </section>
+  </main>
+</div>
 
 <div id="toast"></div>
 
 <script>
+const THEMES = [
+  { id: 'bottleglass', label: 'Bottleglass' },
+  { id: 'clear', label: 'Clear Blur' },
+  { id: 'minimal', label: 'Minimal Dark' }
+];
+let themeIdx = 0;
+
+function applyTheme(idx) {
+  themeIdx = ((idx % THEMES.length) + THEMES.length) % THEMES.length;
+  const t = THEMES[themeIdx];
+  document.documentElement.setAttribute('data-theme', t.id);
+  const lbl = document.getElementById('theme-label');
+  if (lbl) lbl.textContent = t.label;
+  try { localStorage.setItem('sexos_acquire_theme', t.id); } catch (_) {}
+}
+
+function cycleTheme() {
+  applyTheme(themeIdx + 1);
+  toast('Theme: ' + THEMES[themeIdx].label);
+}
+
+(() => {
+  try {
+    const saved = localStorage.getItem('sexos_acquire_theme');
+    const found = THEMES.findIndex(t => t.id === saved);
+    if (found >= 0) applyTheme(found);
+  } catch (_) {}
+  window.addEventListener('keydown', (e) => {
+    if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 't' || e.key === 'T')) {
+      e.preventDefault();
+      cycleTheme();
+    }
+  });
+})();
+
 let vpnUp = false;
 
 function toast(msg) {
