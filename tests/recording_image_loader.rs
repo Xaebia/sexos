@@ -216,7 +216,7 @@ fn unbound_fs_image_preserves_unrelated_loaded_name_arguments_and_ticket() {
     assert_eq!(fs_service::snapshot(), before);
     assert_eq!(
         WORLD.lock().unwrap().as_ref().unwrap().opened,
-        [b"/bin/record".to_vec()]
+        [b"/bin/override/record".to_vec()]
     );
 }
 #[test]
