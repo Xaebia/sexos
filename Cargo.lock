@@ -7750,6 +7750,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-build"
+version = "0.1.0"
+
+[[package]]
+name = "sex-build-gpu"
+version = "0.1.0"
+
+[[package]]
 name = "sex-calendar"
 version = "0.1.0"
 
@@ -8757,6 +8765,18 @@ dependencies = [
  "sex-app",
  "sex-pdx",
 ]
+
+[[package]]
+name = "sexbuild"
+version = "0.1.0"
+dependencies = [
+ "sex-build",
+ "sex-std",
+]
+
+[[package]]
+name = "sexc-pool"
+version = "0.1.0"
 
 [[package]]
 name = "sexdisplay"
