@@ -1017,7 +1017,7 @@ class TestTier1F8CliAndPortParity(unittest.TestCase):
         self.assertEqual(help_p.returncode, 0, help_p.stderr)
         self.assertIn("serve", help_p.stdout)
         documented_flags = MarkdownValidator.extract_cli_flags_for_binary(readme, "sex-edge")
-        allowed_flags = {"--http", "--dns", "--admin", "--multipass-secret", "--lan-ip", "--help"}
+        allowed_flags = {"--http", "--dns", "--admin", "--multipass-secret", "--admin-token", "--auth-token", "--lan-ip", "--help"}
         unknown = sorted(documented_flags - allowed_flags)
         self.assertEqual(unknown, [], f"Hallucinated flags in servers/sex-edge/README.md: {unknown}")
 
@@ -1045,23 +1045,23 @@ class TestTier1F8CliAndPortParity(unittest.TestCase):
         specs = {
             "sex-vault": (
                 ctx.worktree / "servers" / "sex-vault" / "README.md",
-                {"--bind", "--data-dir", "--s3-access-key", "--s3-secret-key", "--smb-bind"},
-                {"SEX_VAULT_BIND", "SEX_VAULT_DATA_DIR", "SEX_VAULT_S3_ACCESS_KEY", "SEX_VAULT_S3_SECRET_KEY", "SEX_VAULT_SMB_BIND", "SEX_LAYOUT_SEED"},
+                {"--bind", "--data-dir", "--s3-access-key", "--s3-secret-key", "--auth-token", "--smb-bind"},
+                {"SEX_VAULT_BIND", "SEX_VAULT_DATA_DIR", "SEX_VAULT_S3_ACCESS_KEY", "SEX_VAULT_S3_SECRET_KEY", "SEX_VAULT_AUTH_TOKEN", "SEX_VAULT_SMB_BIND", "SEX_LAYOUT_SEED"},
             ),
             "sex-media-srv": (
                 ctx.worktree / "servers" / "sex-media-srv" / "README.md",
-                {"--bind", "--base-url", "--server-name", "--tuners", "--hw-accel", "--media-dir", "--m3u", "--xmltv"},
-                {"SEX_LAYOUT_SEED"},
+                {"--bind", "--base-url", "--server-name", "--tuners", "--hw-accel", "--media-dir", "--m3u", "--xmltv", "--auth-token"},
+                {"SEX_MEDIA_AUTH_TOKEN", "SEX_LAYOUT_SEED"},
             ),
             "sex-acquire": (
                 ctx.worktree / "servers" / "sex-acquire" / "README.md",
-                {"--bind", "--vpn-interface", "--vpn-region", "--downloads-root", "--vpn-up"},
-                {"SEX_LAYOUT_SEED"},
+                {"--bind", "--vpn-interface", "--vpn-region", "--downloads-root", "--auth-token", "--vpn-up"},
+                {"SEX_ACQUIRE_AUTH_TOKEN", "SEX_LAYOUT_SEED"},
             ),
             "sex-comms": (
                 ctx.worktree / "servers" / "sex-comms" / "README.md",
                 set(),
-                {"SEX_COMMS_BIND", "SEX_COMMS_SERVER_NAME", "SEX_COMMS_PUBLIC_URL", "SEX_COMMS_DATA_DIR", "SEX_COMMS_TURN_HOST", "SEX_COMMS_TURN_SECRET", "SEX_LAYOUT_SEED"},
+                {"SEX_COMMS_BIND", "SEX_COMMS_SERVER_NAME", "SEX_COMMS_PUBLIC_URL", "SEX_COMMS_DATA_DIR", "SEX_COMMS_TURN_HOST", "SEX_COMMS_TURN_SECRET", "SEX_COMMS_MULTIPASS_SECRET", "SEX_LAYOUT_SEED"},
             ),
             "sex-agent": (
                 ctx.worktree / "servers" / "sex-agent" / "README.md",

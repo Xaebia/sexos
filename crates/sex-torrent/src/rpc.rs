@@ -375,7 +375,11 @@ pub fn parse_request(buf: &[u8]) -> Result<(Request, usize), HttpError> {
             let rest = &buf[at..];
             let le = find(&rest[..rest.len().min(64)], b"\r\n").ok_or(if rest.len() >= 64 { HttpError::BadRequest } else { HttpError::Incomplete })?;
             let size_s = core::str::from_utf8(&rest[..le]).map_err(|_| HttpError::BadRequest)?;
-            let size = usize::from_str_radix(size_s.split(';').next().unwrap_or("").trim(), 16).map_err(|_| HttpError::BadRequest)?;
+            let size_tok = size_s.split(';').next().unwrap_or("").trim();
+            if size_tok.is_empty() || !size_tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(HttpError::BadRequest);
+            }
+            let size = usize::from_str_radix(size_tok, 16).map_err(|_| HttpError::BadRequest)?;
             if size > MAX_BODY || req.body.len() + size > MAX_BODY { return Err(HttpError::TooLarge); }
             at += le + 2;
             if size == 0 {
@@ -1688,6 +1692,14 @@ mod tests {
         ));
         assert!(matches!(
             parse_request(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n"),
+            Err(HttpError::BadRequest)
+        ));
+    }
+
+    #[test]
+    fn tier5_rejects_signed_chunk_size_prefix() {
+        assert!(matches!(
+            parse_request(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n"),
             Err(HttpError::BadRequest)
         ));
     }

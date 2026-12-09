@@ -327,14 +327,14 @@ class MdParser:
         + r"[^'\r\n]{6,}?\\?')"
     )
     _CREDENTIAL_KEYS = r"(?:OPENVPN_PASSWORD|PG_PASSWORD|DB_PASSWORD|SECRET_ENCRYPTION_KEY|TURN_SECRET|API_KEY)"
-    _SECRET_KEY_CORE = r"(?:api_?key|secret(?:_?key)?|password|passwd|passphrase|token|private_?key|session_?secret|preauth_?key|noise_?key|jwt_?secret|signing_?key|client_?secret|access_?token|refresh_?token|id_?token)"
+    _SECRET_KEY_CORE = r"(?:api[-_]?key|secret(?:_?key)?|password|passwd|passphrase|token|private_?key|preshared_?key|auth_?key|session_?secret|preauth_?key|noise_?key|jwt_?secret|signing_?key|client_?secret|access_?token|refresh_?token|id_?token)"
 
     SECRET_PATTERNS = [
         ("PEM private key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
         (
             "WireGuard PrivateKey",
             re.compile(
-                r"(?i)(?:([\"'])(?:PrivateKey|private_key)\1|(?:PrivateKey|private_key))[ \t]*[:=][ \t]*[\"']?"
+                r"(?i)(?:([\"'])(?:PrivateKey|private_key|PresharedKey|preshared_key)\1|(?:PrivateKey|private_key|PresharedKey|preshared_key))[ \t]*[:=][ \t]*[\"']?"
                 + _NEG_SECRET
                 + r"[A-Za-z0-9+/]{40,}=*[\"']?"
             ),
@@ -428,6 +428,7 @@ class MdParser:
             "password=" "collabAdminPw_9911",
             "password=" "cronQuotedJavaPw_9911",
             "password=" "cronUnquotedJavaPw_9911",
+            "pre_authkey: " '\\"rawPreAuthNoHskey_9911\\"',
         ),
         "tools/sex-migrate/src/scanner.rs": (
             "ND_LISTENBRAINZ_TOKEN=" "lb-secret-tok",
@@ -466,6 +467,8 @@ class MdParser:
             "password=" "FSTAB_PW_10",
             "password = " "SMB_PW_11",
             "UNIT_SECRET=" "unit_secret_val",
+            "pre_authkey: " '\\"rawPreAuthNoHskey_9911\\"',
+            "PresharedKey = " "WG_PSK_2",
         ),
         "crates/sex-multipass/tests/link_fixtures.rs": (
             '"client_secret":' '"csecret"',
@@ -502,6 +505,9 @@ class MdParser:
             '"refreshToken":' '"sk-ant-ort01-nref"',
             '\\"refresh_token\\":' '\\"sk-ant-ort01-test\\"',
             '\\"refresh_token\\":' '\\"rt-openai-test\\"',
+            "api-key: " "sk-ant-api03-example-key",
+            "api-key: " "proxy-secret",
+            "api-key: " "sk-ant-api03-existing",
         ),
         "crates/sex-ssh/src/keys.rs": (
             "-----BEGIN " "OPENSSH PRIVATE KEY-----",
@@ -1425,16 +1431,16 @@ def verify_all(
                 )
                 for h in file_hits:
                     text_secret_hits.append(f"{rel_fp}: {h}")
-    # Also scan repo-root .env* and config/script files
-    root_config_suffixes = {".env", ".toml", ".yaml", ".yml", ".json", ".sh", ".conf", ".ini"}
+    # Also scan repo-root .env* and config/script files (and forbidden artifacts at root)
+    root_config_suffixes = {".env", ".toml", ".yaml", ".yml", ".json", ".sh", ".conf", ".ini", ".pem", ".key"}
     for fp in sorted(root.iterdir()):
         if not fp.is_file():
             continue
         fn = fp.name
-        if not (fn.startswith(".env") or fp.suffix.lower() in root_config_suffixes):
-            continue
         if fp.suffix.lower() in forbidden_suffixes:
             artifact_hits.append(f"forbidden artifact extension: {fn}")
+            continue
+        if not (fn.startswith(".env") or fp.suffix.lower() in root_config_suffixes):
             continue
         try:
             raw_bytes = fp.read_bytes()

@@ -73,6 +73,7 @@ struct DaemonState {
 }
 
 impl DaemonState {
+    #[cfg(test)]
     fn new(lan_ip: Ipv4Addr, multipass_secret: &str) -> Self {
         Self::with_admin_policy(lan_ip, multipass_secret, false, None, false)
     }
@@ -297,6 +298,10 @@ struct HttpParseErr {
     msg: &'static str,
 }
 
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
 fn read_http_request_checked(
     stream: &mut TcpStream,
 ) -> std::result::Result<Option<RawHttpRequest>, HttpParseErr> {
@@ -328,45 +333,94 @@ fn read_http_request_checked(
         .map_err(|_| HttpParseErr { status: 400, msg: "non-UTF8 headers" })?;
     let mut lines = head_str.split("\r\n");
     let req_line = lines.next().unwrap_or("");
+    if req_line.is_empty() || req_line.bytes().any(|b| b.is_ascii_control()) {
+        return Err(HttpParseErr {
+            status: 400,
+            msg: "invalid HTTP request line",
+        });
+    }
     let mut rl_parts = req_line.split_whitespace();
-    let method = rl_parts.next().unwrap_or("GET").to_string();
-    let path = rl_parts.next().unwrap_or("/").to_string();
+    let Some(method_tok) = rl_parts.next() else {
+        return Err(HttpParseErr {
+            status: 400,
+            msg: "missing HTTP method",
+        });
+    };
+    let Some(path_tok) = rl_parts.next() else {
+        return Err(HttpParseErr {
+            status: 400,
+            msg: "missing HTTP request target",
+        });
+    };
+    if !method_tok.bytes().all(is_http_token_byte)
+        || path_tok.is_empty()
+        || path_tok.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(HttpParseErr {
+            status: 400,
+            msg: "invalid HTTP method or target",
+        });
+    }
+    let method = method_tok.to_string();
+    let path = path_tok.to_string();
 
     let mut headers = Vec::new();
     let mut content_len: Option<usize> = None;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            if key.eq_ignore_ascii_case("transfer-encoding") {
-                return Err(HttpParseErr { status: 501, msg: "Transfer-Encoding not supported" });
+        if line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(HttpParseErr {
+                status: 400,
+                msg: "invalid control character in HTTP header",
+            });
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(HttpParseErr {
+                status: 400,
+                msg: "malformed HTTP header line",
+            });
+        };
+        if k.is_empty() || !k.bytes().all(is_http_token_byte) {
+            return Err(HttpParseErr {
+                status: 400,
+                msg: "invalid HTTP header name",
+            });
+        }
+        if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(HttpParseErr {
+                status: 400,
+                msg: "invalid control character in HTTP header value",
+            });
+        }
+        let key = k.to_string();
+        let val = v.trim().to_string();
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(HttpParseErr { status: 501, msg: "Transfer-Encoding not supported" });
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpParseErr { status: 400, msg: "invalid Content-Length" });
             }
-            if key.eq_ignore_ascii_case("content-length") {
-                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(HttpParseErr { status: 400, msg: "invalid Content-Length" });
-                }
-                let parsed = val.parse::<usize>().map_err(|_| HttpParseErr {
-                    status: 413,
-                    msg: "Content-Length overflow",
-                })?;
-                if let Some(prev) = content_len {
-                    if prev != parsed {
-                        return Err(HttpParseErr {
-                            status: 400,
-                            msg: "conflicting Content-Length",
-                        });
-                    }
-                }
-                if parsed > MAX_HTTP_BODY_BYTES {
+            let parsed = val.parse::<usize>().map_err(|_| HttpParseErr {
+                status: 413,
+                msg: "Content-Length overflow",
+            })?;
+            if let Some(prev) = content_len {
+                if prev != parsed {
                     return Err(HttpParseErr {
-                        status: 413,
-                        msg: "HTTP request body exceeds 4 MiB limit",
+                        status: 400,
+                        msg: "conflicting Content-Length",
                     });
                 }
-                content_len = Some(parsed);
             }
-            headers.push((key, val));
+            if parsed > MAX_HTTP_BODY_BYTES {
+                return Err(HttpParseErr {
+                    status: 413,
+                    msg: "HTTP request body exceeds 4 MiB limit",
+                });
+            }
+            content_len = Some(parsed);
         }
+        headers.push((key, val));
     }
 
     let target_len = content_len.unwrap_or(0);
@@ -601,6 +655,17 @@ fn handle_proxy_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>
                     return;
                 };
                 let _ = upstream.set_write_timeout(Some(IO_TIMEOUT));
+                let mut connection_hop_headers: Vec<String> = Vec::new();
+                for (k, v) in raw.headers.iter().chain(proxied.headers.iter()) {
+                    if k.eq_ignore_ascii_case("connection") {
+                        for tok in v.split(',') {
+                            let name = tok.trim();
+                            if !name.is_empty() {
+                                connection_hop_headers.push(name.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
                 let mut req_wire = format!("{} {} HTTP/1.1\r\n", proxied.method, proxied.path)
                     .into_bytes();
                 for (k, v) in &proxied.headers {
@@ -613,6 +678,9 @@ fn handle_proxy_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>
                         || k.eq_ignore_ascii_case("transfer-encoding")
                         || k.eq_ignore_ascii_case("upgrade")
                         || k.eq_ignore_ascii_case("content-length")
+                        || connection_hop_headers
+                            .iter()
+                            .any(|h| k.eq_ignore_ascii_case(h))
                     {
                         continue;
                     }
@@ -1141,5 +1209,76 @@ mod tests {
             "GET /api/v1/routes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer edge-admin-secret\r\nConnection: close\r\n\r\n",
         );
         assert!(r200.starts_with("HTTP/1.1 200 OK"));
+    }
+
+    #[test]
+    fn tier5_proxy_rejects_bare_lf_cr_nul_invalid_headers_and_strips_connection_tokens() {
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for mut conn in upstream_listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                captured_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = conn.write_all(resp.as_bytes());
+            }
+        });
+
+        let state = Arc::new(Mutex::new(DaemonState::new(
+            Ipv4Addr::new(127, 0, 0, 1),
+            "test-secret-key",
+        )));
+        {
+            let mut guard = state.lock().unwrap();
+            let mut rule = RouteRule::new(
+                "echo-route",
+                "echo.zima.lan",
+                UpstreamTarget::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: upstream_addr.port(),
+                },
+            );
+            rule.tls_mode = TlsMode::Plain;
+            guard.engine.router.add_route(rule).unwrap();
+        }
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let s1 = Arc::clone(&state);
+        thread::spawn(move || run_http_proxy_loop(http_listener, s1));
+
+        for bad_req in [
+            "GET /api/status HTTP/1.1\r\nHost: echo.zima.lan\r\nX-Foo: bar\nTransfer-Encoding: chunked\r\n\r\n",
+            "GET /check HTTP/1.1\r\nHost: echo.zima.lan\r\nX-Innocent: foo\nX-Injected-Admin: true\r\n\r\n",
+            "GET /b HTTP/1.1\r\nHost: echo.zima.lan\r\nX-Foo: 1\rX-Evil: true\r\n\r\n",
+            "GET /nul HTTP/1.1\r\nHost: echo.zima.lan\r\nX-Foo: 1\0evil\r\n\r\n",
+            "GET /badname HTTP/1.1\r\nHost: echo.zima.lan\r\nX Bad: val\r\n\r\n",
+            "GET /emptyname HTTP/1.1\r\nHost: echo.zima.lan\r\n: val\r\n\r\n",
+            "GET /bad\nline HTTP/1.1\r\nHost: echo.zima.lan\r\n\r\n",
+        ] {
+            let resp = send_http(http_addr, bad_req);
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request"),
+                "expected 400 for {bad_req:?}, got: {resp}"
+            );
+        }
+
+        // Connection-nominated hop-by-hop headers (RFC 9110 §7.6.1) must be stripped upstream
+        let ok_resp = send_http(
+            http_addr,
+            "GET /c HTTP/1.1\r\nHost: echo.zima.lan\r\nConnection: keep-alive, X-Hop-Custom\r\nX-Hop-Custom: should_strip\r\nX-End-To-End: keep-me\r\n\r\n",
+        );
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {ok_resp}");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1, "bad requests must never reach upstream: {reqs:?}");
+        assert!(!reqs[0].contains("X-Hop-Custom"), "X-Hop-Custom leaked upstream: {}", reqs[0]);
+        assert!(!reqs[0].contains("should_strip"), "X-Hop-Custom value leaked upstream: {}", reqs[0]);
+        assert!(reqs[0].contains("X-End-To-End: keep-me"), "end-to-end header missing: {}", reqs[0]);
     }
 }

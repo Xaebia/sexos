@@ -120,5 +120,5 @@
   <line x1="690" y1="388" x2="730" y2="380" stroke="#c084fc" stroke-width="1.5" marker-end="url(#arrowPurple)"/>
 
   <!-- Footer -->
-  <text x="32" y="496" fill="#94a3b8" font-size="11">Default bind: 0.0.0.0:8096 · No runtime env vars · Flags: --bind, --base-url, --server-name, --tuners, --hw-accel, --media-dir, --m3u, --xmltv (21/21 tests)</text>
+  <text x="32" y="496" fill="#94a3b8" font-size="11">Default: 0.0.0.0:8096 · Env: SEX_MEDIA_AUTH_TOKEN · Flags: --bind, --base-url, --server-name, --tuners, --hw-accel, --media-dir, --m3u, --xmltv, --auth-token (21/21 tests)</text>
 </svg>

@@ -95,9 +95,10 @@ flowchart LR
 # Build the daemon (package: sex-media-srv-server, binary: sex-media-srv)
 cargo build -p sex-media-srv-server --release
 
-# Start on default 0.0.0.0:8096 with QuickSync/VAAPI and 4 IPTV tuners
+# Start locally on 127.0.0.1:8096 with QuickSync/VAAPI and 4 IPTV tuners
+# (Default bind is 0.0.0.0:8096; non-loopback binds fail closed on ingest unless --auth-token or SEX_MEDIA_AUTH_TOKEN is set)
 cargo run -p sex-media-srv-server -- \
-  --bind 0.0.0.0:8096 \
+  --bind 127.0.0.1:8096 \
   --server-name "Zima Brootlite / Qupid Media Cloud" \
   --hw-accel qsv \
   --tuners 4
@@ -105,20 +106,21 @@ cargo run -p sex-media-srv-server -- \
 
 Open **`http://127.0.0.1:8096/`** in your browser for the 7-tab WebUI (`Home`, `Movies & TV`, `Music & Koito`, `Books & Audiobooks`, `Live TV & EPG/DVR`, `Unified Upload & Docs`, `Live Streams (Tracearr)`). Default seeded admin credentials: username `admin`, password `sexos`.
 
-### CLI Flags (No Runtime Environment Variables)
+### CLI Flags & Environment Variables
 
-> **Note:** `servers/sex-media-srv/src/main.rs` has **no runtime environment variables** (`SEX_LAYOUT_SEED` is build-time only) and does **not** implement `--help` or `-h` (unknown flags are ignored).
+> **Note:** `servers/sex-media-srv/src/main.rs` reads `SEX_MEDIA_AUTH_TOKEN` (`SEX_LAYOUT_SEED` is build-time only) and does **not** implement `--help` or `-h` (unknown flags are ignored). Non-loopback `--bind` (including the `0.0.0.0:8096` default) fails closed (`401`) on `POST /api/v1/upload` and `POST /api/v1/ingest/cow-reflink` unless `--auth-token` / `SEX_MEDIA_AUTH_TOKEN` is configured and presented via `Authorization: Bearer` or `X-Multipass-Session`.
 
-| CLI Flag | Default | Purpose |
-| :--- | :--- | :--- |
-| `--bind <addr>` | `0.0.0.0:8096` | HTTP listener address. |
-| `--base-url <url>` | `http://<bind>` | Advertised base URL for HDHomeRun, Watch Party, and Jellyfin metadata. |
-| `--server-name <name>` | `Brootlite / Qupid Media Cloud` | Display name in `/System/Info/Public` and WebUI hero banner. |
-| `--tuners <N>` | `4` | Virtual HDHomeRun IPTV/DVR tuner count (minimum `1`). |
-| `--hw-accel <backend>` | `qsv` | Hardware accel backend: `nvenc`/`nvidia`/`nvdec`, `sw`/`software`/`cpu`, or `qsv` (default `vaapi-qsv`). |
-| `--media-dir <dir>` | *(none)* | Repeatable flag; recursively scans directory entries into the unified catalog at startup. |
-| `--m3u <path>` | *(none)* | Loads `#EXTM3U`/`#EXTINF` IPTV channel lineup at startup. |
-| `--xmltv <path>` | *(none)* | Loads XMLTV `<tv>` EPG programme schedule at startup. |
+| CLI Flag | Environment Variable | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `--bind <addr>` | *(CLI only)* | `0.0.0.0:8096` | HTTP listener address (use `127.0.0.1:8096` for local-only unauthenticated ingest). |
+| `--base-url <url>` | *(CLI only)* | `http://<bind>` | Advertised base URL for HDHomeRun, Watch Party, and Jellyfin metadata. |
+| `--server-name <name>` | *(CLI only)* | `Brootlite / Qupid Media Cloud` | Display name in `/System/Info/Public` and WebUI hero banner. |
+| `--tuners <N>` | *(CLI only)* | `4` | Virtual HDHomeRun IPTV/DVR tuner count (minimum `1`). |
+| `--hw-accel <backend>` | *(CLI only)* | `qsv` | Hardware accel backend: `nvenc`/`nvidia`/`nvdec`, `sw`/`software`/`cpu`, or `qsv` (default `vaapi-qsv`). |
+| `--media-dir <dir>` | *(CLI only)* | *(none)* | Repeatable flag; recursively scans directory entries into the unified catalog at startup. |
+| `--m3u <path>` | *(CLI only)* | *(none)* | Loads `#EXTM3U`/`#EXTINF` IPTV channel lineup at startup. |
+| `--xmltv <path>` | *(CLI only)* | *(none)* | Loads XMLTV `<tv>` EPG programme schedule at startup. |
+| `--auth-token <token>` | `SEX_MEDIA_AUTH_TOKEN` | *(unset)* | Bearer / `X-Multipass-Session` token for `/api/v1/upload` and `/api/v1/ingest/cow-reflink` (CLI overrides env). |
 
 ---
 
@@ -229,6 +231,6 @@ Verified passing **21/21** tests (`13` protocol tests in `crates/sex-media-srv/t
 
 ### What Works Today & Current Scope
 
-- **Default bind is `0.0.0.0:8096`:** Pass `--bind 127.0.0.1:8096` when exposing only over localhost or behind `sex-edge`.
+- **Default bind is `0.0.0.0:8096`:** Pass `--bind 127.0.0.1:8096` when running locally without `--auth-token` / `SEX_MEDIA_AUTH_TOKEN`, or supply `--auth-token` when binding non-loopback interfaces so `/api/v1/upload` and `/api/v1/ingest/cow-reflink` remain authenticated.
 - **Stream descriptors on host:** Endpoints like `/Videos/{id}/hls/{seg}.ts` and `/auto/v{guide}` return host `StreamDescriptor` metadata (`HlsSegment` / `LiveIptv`) suitable for `sex-io-ring` / SexOS DMA playback; static files ingested from real paths stream directly via OPDS/Subsonic download paths.
 - **Background reaper:** Every 5 seconds the daemon automatically ticks DVR schedules and reaps expired tuner leases (`120s`) and stale Tracearr sessions (`120s`).

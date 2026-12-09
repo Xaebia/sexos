@@ -86,11 +86,11 @@ cargo build -p sex-edge-server --release
 # Print exact CLI usage
 cargo run -p sex-edge-server -- --help
 
-# Start the 3 listeners on default ports (:8081 HTTP, :5353 UDP DNS/mDNS, :8082 Admin)
+# Start the 3 listeners on default ports (:8081 HTTP, :5353 UDP DNS/mDNS, 127.0.0.1:8082 Admin)
 cargo run -p sex-edge-server -- serve \
   --http 0.0.0.0:8081 \
   --dns 0.0.0.0:5353 \
-  --admin 0.0.0.0:8082 \
+  --admin 127.0.0.1:8082 \
   --lan-ip 127.0.0.1
 ```
 
@@ -109,14 +109,15 @@ For isolated local testing without privileged ports, bind explicit localhost add
 
 `sex-edge` accepts `serve` (the only runtime subcommand) and `--help` / `-h` / `help`. Bare `:port` values (such as `:8081`) are automatically normalized to `0.0.0.0:8081`.
 
-> **Environment Variables:** `servers/sex-edge` reads **zero** runtime `SEX_*` environment variables; all daemon parameters are passed via the CLI flags below.
+> **Environment Variables & Admin Auth:** `servers/sex-edge` reads `SEX_EDGE_ADMIN_TOKEN` (optional). Admin API (`/api/v1/*`) authentication is enforced (`401`) whenever `--admin-token` / `--auth-token` / `SEX_EDGE_ADMIN_TOKEN` is set, `--multipass-secret` is explicitly passed, or `--admin` binds a non-loopback address (default `127.0.0.1:8082`; `/health` remains unauthenticated).
 
 | Flag | Default | Purpose |
 | :--- | :--- | :--- |
 | `--http <addr>` | `0.0.0.0:8081` | TCP HTTP/1.1 reverse-proxy listener with Multipass/Shibari auth, ACME HTTP-01, rate limits, and HTML/CSS transforms. |
 | `--dns <addr>` | `0.0.0.0:5353` | UDP split-horizon DNS + `*.zima.lan` mDNS / DNS-SD responder. |
 | `--admin <addr>` | `127.0.0.1:8082` | TCP Admin JSON API (`/health`, `/api/v1/routes`, `/api/v1/dns/*`, `/api/v1/auth/*`, `/api/v1/tailnet/*`). |
-| `--multipass-secret <secret>` | `sex-edge-dev-multipass-secret` | HMAC-SHA256 signing secret for `MultipassShibariVerifier` (`passport.xirtus.com`). |
+| `--multipass-secret <secret>` | `sex-edge-dev-multipass-secret` | HMAC-SHA256 signing secret for `MultipassShibariVerifier` (`passport.xirtus.com`); setting explicitly also enables `/api/v1/*` admin auth. |
+| `--admin-token <token>` / `--auth-token <token>` | `SEX_EDGE_ADMIN_TOKEN` *(unset)* | Configures Bearer / `X-Multipass-Session` token required on `/api/v1/*` admin endpoints. |
 | `--lan-ip <ipv4>` | `127.0.0.1` | Seeds initial `edge.zima.lan` & `zima.zima.lan` `A` records, mDNS defaults, and DERP region `901` (`zima-lan`). |
 | `--help` | *(prints usage)* | Prints `Usage: sex-edge serve --http :8081 --dns :5353 --admin :8082 [--multipass-secret <secret>] [--lan-ip 127.0.0.1]` and exits `0`. |
 
@@ -239,7 +240,7 @@ curl -sf "$ADMIN/api/v1/tailnet/derp"
 cargo test -p sex-edge -p sex-edge-server
 ```
 
-Verified passing **28/28** tests (`25` unit tests in `crates/sex-edge` and `3` CLI + live daemon integration tests in `servers/sex-edge`).
+Verified passing **29/29** tests (`25` unit tests in `crates/sex-edge` and `4` CLI + live daemon integration tests in `servers/sex-edge`).
 
 ### Active Daemon Listeners vs. `#![no_std]` Library Modules
 

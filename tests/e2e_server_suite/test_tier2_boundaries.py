@@ -923,7 +923,7 @@ class TestTier2F8CliDocParityBoundaries(unittest.TestCase):
         wt = get_context().worktree
         for bin_name, rel, allowed in (
             ("sex-migrate", "tools/sex-migrate/README.md", {"--host", "--root", "--out", "--inventory", "--phrase", "--key-file", "--key-out", "--server-toml", "--bundle", "--target", "--verify-only", "--help"}),
-            ("sex-edge", "servers/sex-edge/README.md", {"--http", "--dns", "--admin", "--multipass-secret", "--lan-ip", "--help"}),
+            ("sex-edge", "servers/sex-edge/README.md", {"--http", "--dns", "--admin", "--multipass-secret", "--admin-token", "--auth-token", "--lan-ip", "--help"}),
             ("sex-ops", "apps/sex-ops/README.md", {"--bind", "--preset", "--config", "--auth-mode", "--auth-token", "--backend", "--no-color", "--help"}),
         ):
             doc_p = wt / rel
@@ -936,8 +936,10 @@ class TestTier2F8CliDocParityBoundaries(unittest.TestCase):
     def test_f8_undocumented_env_var_detector(self) -> None:
         wt = get_context().worktree
         allowed_envs = {
-            "SEX_VAULT_BIND", "SEX_VAULT_DATA_DIR", "SEX_VAULT_S3_ACCESS_KEY", "SEX_VAULT_S3_SECRET_KEY", "SEX_VAULT_SMB_BIND",
-            "SEX_COMMS_BIND", "SEX_COMMS_SERVER_NAME", "SEX_COMMS_PUBLIC_URL", "SEX_COMMS_DATA_DIR", "SEX_COMMS_TURN_HOST", "SEX_COMMS_TURN_SECRET",
+            "SEX_EDGE_ADMIN_TOKEN",
+            "SEX_VAULT_BIND", "SEX_VAULT_DATA_DIR", "SEX_VAULT_S3_ACCESS_KEY", "SEX_VAULT_S3_SECRET_KEY", "SEX_VAULT_AUTH_TOKEN", "SEX_VAULT_SMB_BIND",
+            "SEX_MEDIA_AUTH_TOKEN", "SEX_ACQUIRE_AUTH_TOKEN",
+            "SEX_COMMS_BIND", "SEX_COMMS_SERVER_NAME", "SEX_COMMS_PUBLIC_URL", "SEX_COMMS_DATA_DIR", "SEX_COMMS_TURN_HOST", "SEX_COMMS_TURN_SECRET", "SEX_COMMS_MULTIPASS_SECRET",
             "SEX_AGENT_BIND", "SEX_OPS_AUTH_TOKEN", "SEX_OPS_BACKEND",
             "SEX_LAYOUT_SEED", "SEXOS_E2E_WORKTREE", "SEXOS_TRACE_ACTIVE", "SEXOS_ENTRYPOINT_ACTIVE",
         }

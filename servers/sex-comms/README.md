@@ -106,6 +106,7 @@ Open **`http://127.0.0.1:8008/`** in your browser, click **Multipass SSO**, ente
 | `SEX_COMMS_DATA_DIR` | `./sex-comms-data` | Directory holding atomic `state.json` snapshots (written on every mutating `< 400` HTTP call). |
 | `SEX_COMMS_TURN_HOST` | `edge.sexos.local` | STUN/TURN hostname embedded in `/_sex/rtc/v1/ice-credentials` and SDP answers. |
 | `SEX_COMMS_TURN_SECRET` | `sex-edge-turn-dev-secret-rotate-me` | HMAC-SHA1 shared secret for minting ephemeral TURN credentials. |
+| `SEX_COMMS_MULTIPASS_SECRET` | *(unset)* | Shared secret gating `POST /_sex/multipass/v1/sso-token` (`Authorization: Bearer` or `X-Multipass-Secret`; auto-required on non-loopback binds). |
 
 ---
 

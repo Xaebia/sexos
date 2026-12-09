@@ -102,5 +102,5 @@
   <line x1="684" y1="392" x2="722" y2="392" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrowGreen)"/>
 
   <!-- Footer -->
-  <text x="32" y="476" fill="#8b93a7" font-size="10.5">Zero CLI flags · Env: SEX_COMMS_{BIND,SERVER_NAME,PUBLIC_URL,DATA_DIR,TURN_HOST,TURN_SECRET} · cargo test -p sex-comms -p sex-comms-server (9/9)</text>
+  <text x="32" y="476" fill="#8b93a7" font-size="10.5">Zero CLI flags · Env: SEX_COMMS_{BIND,SERVER_NAME,PUBLIC_URL,DATA_DIR,TURN_HOST,TURN_SECRET,MULTIPASS_SECRET} · cargo test (9/9)</text>
 </svg>

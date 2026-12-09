@@ -110,17 +110,18 @@ cargo run -p sex-acquire-server -- \
 
 Open **`http://127.0.0.1:8085/`** in your browser for the 6-tab Swingers WebUI (`Active Downloads`, `Search & Indexers`, `Wanted & Library`, `Requests`, `Subtitles`, `Quality Profiles & Blocklist`).
 
-### CLI Flags (No Runtime Environment Variables)
+### CLI Flags & Environment Variables
 
-> **Note:** `servers/sex-acquire/src/main.rs` reads **zero runtime environment variables** (`SEX_LAYOUT_SEED` is build-time only) and does **not** implement `--help` or `-h` (unrecognized flags are ignored).
+> **Note:** `servers/sex-acquire/src/main.rs` reads `SEX_ACQUIRE_AUTH_TOKEN` (`SEX_LAYOUT_SEED` is build-time only) and does **not** implement `--help` or `-h` (unrecognized flags are ignored). Control endpoints (`POST /api/acquire/vpn/tunnel`, `/api/acquire/requests/approve`, `/api/acquire/requests/deny`) require Bearer / `X-Multipass-Session` auth whenever `--auth-token` / `SEX_ACQUIRE_AUTH_TOKEN` is set or `--bind` is non-loopback.
 
-| CLI Flag | Default | Purpose |
-| :--- | :--- | :--- |
-| `--bind <addr>` | `127.0.0.1:8085` | HTTP/1.1 TCP listener address. |
-| `--vpn-interface <iface>` | `wg0` | WireGuard/VPN interface enforced by `VpnGuard`. |
-| `--vpn-region <region>` | `nl-ams-01` | Initial VPN exit region tag. |
-| `--downloads-root <dir>` | `/srv/media/downloads` | Base path seeding `tv`, `movies`, `music`, and `books` categories. |
-| `--vpn-up` | `false` (`Down`) | Marks the VPN tunnel `Up` at boot; omitting starts fail-closed `Down`. |
+| CLI Flag | Environment Variable | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `--bind <addr>` | *(CLI only)* | `127.0.0.1:8085` | HTTP/1.1 TCP listener address. |
+| `--vpn-interface <iface>` | *(CLI only)* | `wg0` | WireGuard/VPN interface enforced by `VpnGuard`. |
+| `--vpn-region <region>` | *(CLI only)* | `nl-ams-01` | Initial VPN exit region tag. |
+| `--downloads-root <dir>` | *(CLI only)* | `/srv/media/downloads` | Base path seeding `tv`, `movies`, `music`, and `books` categories. |
+| `--auth-token <token>` | `SEX_ACQUIRE_AUTH_TOKEN` | *(unset)* | Bearer / `X-Multipass-Session` token protecting control endpoints (CLI overrides env). |
+| `--vpn-up` | *(CLI only)* | `false` (`Down`) | Marks the VPN tunnel `Up` at boot; omitting starts fail-closed `Down`. |
 
 ---
 

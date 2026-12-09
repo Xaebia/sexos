@@ -39,7 +39,7 @@
 
   <rect x="32" y="220" width="236" height="96" rx="10" fill="#151923" stroke="#a855f7" stroke-opacity="0.7" stroke-width="1.3"/>
   <text x="48" y="244" fill="#c084fc" font-size="13" font-weight="700">Admin JSON API</text>
-  <text x="48" y="263" fill="#e6edf7" font-size="11" font-family="ui-monospace, monospace">--admin 0.0.0.0:8082 (TCP)</text>
+  <text x="48" y="263" fill="#e6edf7" font-size="11" font-family="ui-monospace, monospace">--admin 127.0.0.1:8082 (TCP)</text>
   <text x="48" y="282" fill="#8a96ad" font-size="10.5">/health · /api/v1/routes · /dns/*</text>
   <text x="48" y="299" fill="#8a96ad" font-size="10.5">/api/v1/auth/* · /tailnet/*</text>
 
@@ -119,5 +119,5 @@
   <line x1="698" y1="350" x2="736" y2="380" stroke="#22c55e" stroke-width="1.6" marker-end="url(#arrowGreen)"/>
 
   <!-- Footer -->
-  <text x="32" y="492" fill="#8a96ad" font-size="11">CLI: sex-edge serve --http :8081 --dns :5353 --admin 127.0.0.1:8082 · Zero runtime env vars · Tests: cargo test -p sex-edge -p sex-edge-server (28/28)</text>
+  <text x="32" y="492" fill="#8a96ad" font-size="11">CLI: sex-edge serve --http :8081 --dns :5353 --admin 127.0.0.1:8082 · Env: SEX_EDGE_ADMIN_TOKEN · Flags: --admin-token/--auth-token · Tests: 29/29</text>
 </svg>

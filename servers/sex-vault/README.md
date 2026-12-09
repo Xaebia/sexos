@@ -125,6 +125,7 @@ Open **`http://127.0.0.1:8084/`** in your browser for the zero-CDN 4-tab WebUI (
 | `--data-dir <path>` | `SEX_VAULT_DATA_DIR` | `./sex-vault-data` | Persistent `DiskObjectStorage` directory (`buckets/` and `multipart/`). |
 | `--s3-access-key <key>` | `SEX_VAULT_S3_ACCESS_KEY` | `sexvault` | Default S3 SigV4 access key ID. |
 | `--s3-secret-key <secret>` | `SEX_VAULT_S3_SECRET_KEY` | `sexvault-secret` | Default S3 SigV4 secret key. |
+| `--auth-token <token>` | `SEX_VAULT_AUTH_TOKEN` | *(unset)* | Bearer / `X-Multipass-Session` token for `/s3/*`, `/api/files*`, `/api/quil/*`, `/api/assets*`, `/dav/*`, `/caldav/*`, `/carddav/*` (enforced whenever credentials/token are configured or `--bind` is non-loopback). |
 | `--smb-bind <addr>` | `SEX_VAULT_SMB_BIND` | *(disabled)* | Enables the SMB 3.1.1 Direct-TCP listener (e.g., `0.0.0.0:4450`). |
 
 At startup, `sex-vault` automatically creates the `cloud`, `photos`, and `media` buckets plus `/dav/files/`, `/caldav/personal/`, and `/carddav/contacts/` DAV collections.
