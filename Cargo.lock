@@ -8203,6 +8203,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-media-srv-server"
+version = "0.1.0"
+dependencies = [
+ "sex-media-srv",
+]
+
+[[package]]
 name = "sex-mesh"
 version = "0.1.0"
 dependencies = [

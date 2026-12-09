@@ -276,6 +276,29 @@ pub struct LiveChannelMeta {
     pub hd: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhotoMeta {
+    pub width: u32,
+    pub height: u32,
+    pub taken_epoch: u64,
+    pub camera_model: String,
+    pub location: Option<String>,
+    pub album: String,
+    pub is_video: bool,
+    pub thumbnail_url: Option<String>,
+    pub file: FileLendRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentMeta {
+    pub author: String,
+    pub format: String,
+    pub page_count: u32,
+    pub tags: Vec<String>,
+    pub summary: String,
+    pub file: FileLendRef,
+}
+
 /// Discriminant tag for filtering catalog queries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KindTag {
@@ -289,6 +312,8 @@ pub enum KindTag {
     Book,
     Audiobook,
     LiveChannel,
+    Photo,
+    Document,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,6 +328,8 @@ pub enum MediaKind {
     Book(BookMeta),
     Audiobook(AudiobookMeta),
     LiveChannel(LiveChannelMeta),
+    Photo(PhotoMeta),
+    Document(DocumentMeta),
 }
 
 impl MediaKind {
@@ -318,6 +345,8 @@ impl MediaKind {
             MediaKind::Book(_) => KindTag::Book,
             MediaKind::Audiobook(_) => KindTag::Audiobook,
             MediaKind::LiveChannel(_) => KindTag::LiveChannel,
+            MediaKind::Photo(_) => KindTag::Photo,
+            MediaKind::Document(_) => KindTag::Document,
         }
     }
 
@@ -333,6 +362,8 @@ impl MediaKind {
             MediaKind::Book(_) => "Book",
             MediaKind::Audiobook(_) => "AudioBook",
             MediaKind::LiveChannel(_) => "TvChannel",
+            MediaKind::Photo(_) => "Photo",
+            MediaKind::Document(_) => "Document",
         }
     }
 }
@@ -355,6 +386,8 @@ impl CatalogItem {
             MediaKind::Track(t) => Some(&t.file),
             MediaKind::Book(b) => Some(&b.file),
             MediaKind::Audiobook(a) => Some(&a.file),
+            MediaKind::Photo(p) => Some(&p.file),
+            MediaKind::Document(d) => Some(&d.file),
             _ => None,
         }
     }
@@ -419,6 +452,9 @@ pub struct UserAccount {
     pub is_admin: bool,
     pub active_token: Option<String>,
 }
+
+/// Alias for [`Catalog`] used by the unified Brootlite / Qupid Media Cloud API.
+pub type MediaCatalog = Catalog;
 
 /// Unified Media Catalog & Playback State Store.
 #[derive(Clone, Debug, Default)]
@@ -718,6 +754,61 @@ impl Catalog {
     pub fn add_live_channel(&mut self, name: impl Into<String>, meta: LiveChannelMeta) -> ItemId {
         let extra = format!("{} {} {}", meta.guide_number, meta.group, meta.tvg_id);
         self.insert_item(name, &extra, MediaKind::LiveChannel(meta))
+    }
+
+    pub fn add_photo(&mut self, title: impl Into<String>, meta: PhotoMeta) -> ItemId {
+        let extra = format!("{} {}", meta.album, meta.camera_model);
+        self.insert_item(title, &extra, MediaKind::Photo(meta))
+    }
+
+    pub fn add_document(&mut self, title: impl Into<String>, meta: DocumentMeta) -> ItemId {
+        let extra = format!("{} {} {}", meta.author, meta.format, meta.tags.join(" "));
+        self.insert_item(title, &extra, MediaKind::Document(meta))
+    }
+
+    pub fn find_or_create_artist(&mut self, name: &str, genres: Vec<String>) -> ItemId {
+        if let Some(it) = self
+            .items
+            .values()
+            .find(|it| matches!(it.kind, MediaKind::Artist(_)) && it.title.eq_ignore_ascii_case(name))
+        {
+            return it.id;
+        }
+        self.add_artist(name, genres)
+    }
+
+    pub fn find_or_create_album(
+        &mut self,
+        artist_id: ItemId,
+        artist_name: &str,
+        album_title: &str,
+        year: u16,
+        genre: &str,
+        cover_art_id: Option<String>,
+        created_epoch: u64,
+    ) -> ItemId {
+        if let Some(it) = self.items.values().find(|it| {
+            matches!(&it.kind, MediaKind::Album(a) if a.artist_id == artist_id)
+                && it.title.eq_ignore_ascii_case(album_title)
+        }) {
+            return it.id;
+        }
+        self.add_album(
+            album_title,
+            AlbumMeta {
+                artist_id,
+                artist_name: String::from(artist_name),
+                year,
+                genre: String::from(genre),
+                cover_art_id,
+                created_epoch,
+                starred: false,
+            },
+        )
+    }
+
+    pub fn all_users(&self) -> impl Iterator<Item = &UserAccount> {
+        self.users.values()
     }
 
     /// Update per-user playback progress (movies, episodes, audiobooks, books).
