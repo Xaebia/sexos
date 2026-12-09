@@ -7690,6 +7690,17 @@ name = "sex-acp"
 version = "0.1.0"
 
 [[package]]
+name = "sex-agent"
+version = "0.1.0"
+
+[[package]]
+name = "sex-agent-server"
+version = "0.1.0"
+dependencies = [
+ "sex-agent",
+]
+
+[[package]]
 name = "sex-amd-pm"
 version = "0.1.0"
 dependencies = [
@@ -7782,6 +7793,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-comms"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sex-ice",
+ "sex-rtc",
+ "sex-sdp",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "shibari",
+]
+
+[[package]]
+name = "sex-comms-server"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sex-comms",
+]
+
+[[package]]
 name = "sex-config"
 version = "0.1.0"
 dependencies = [
@@ -7823,6 +7859,21 @@ name = "sex-dav"
 version = "0.1.0"
 
 [[package]]
+name = "sex-debrid"
+version = "0.1.0"
+dependencies = [
+ "sex-torrent",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "sex-debrid-server"
+version = "0.1.0"
+dependencies = [
+ "sex-debrid",
+]
+
+[[package]]
 name = "sex-disk"
 version = "0.1.0"
 dependencies = [
@@ -7861,6 +7912,23 @@ dependencies = [
  "sex-image",
  "sex-xml",
  "zune-inflate",
+]
+
+[[package]]
+name = "sex-edge"
+version = "0.1.0"
+dependencies = [
+ "sex-http",
+ "sex-ice",
+ "sex-shields",
+ "sex-wg",
+]
+
+[[package]]
+name = "sex-edge-server"
+version = "0.1.0"
+dependencies = [
+ "sex-edge",
 ]
 
 [[package]]
@@ -8203,6 +8271,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-media-srv"
+version = "0.1.0"
+dependencies = [
+ "sex-ebook",
+ "sex-episodes",
+ "sex-xml",
+]
+
+[[package]]
+name = "sex-media-srv-server"
+version = "0.1.0"
+dependencies = [
+ "sex-media-srv",
+]
+
+[[package]]
 name = "sex-mesh"
 version = "0.1.0"
 dependencies = [
@@ -8211,14 +8295,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-migrate"
+version = "0.1.0"
+dependencies = [
+ "leeloo-trousseau",
+ "serde",
+ "serde_json",
+ "sex-multipass",
+ "sha2 0.10.9",
+ "shibari",
+ "tempfile",
+]
+
+[[package]]
 name = "sex-multipass"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
+ "hmac 0.12.1",
+ "leeloo-trousseau",
  "p256",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "shibari",
+ "zeroize",
 ]
 
 [[package]]
@@ -8248,6 +8349,18 @@ dependencies = [
  "sex-font",
  "sex-icons",
  "sex-pdx",
+]
+
+[[package]]
+name = "sex-ops"
+version = "0.1.0"
+
+[[package]]
+name = "sex-ops-app"
+version = "0.1.0"
+dependencies = [
+ "sex-ops",
+ "sex-std",
 ]
 
 [[package]]
@@ -8491,6 +8604,25 @@ name = "sex-uvc"
 version = "0.1.0"
 dependencies = [
  "sex-image",
+]
+
+[[package]]
+name = "sex-vault"
+version = "0.1.0"
+dependencies = [
+ "hmac 0.12.1",
+ "sex-calendar",
+ "sex-dav",
+ "sex-vcard",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "sex-vault-server"
+version = "0.1.0"
+dependencies = [
+ "sex-vault",
+ "sha2 0.10.9",
 ]
 
 [[package]]
