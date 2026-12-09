@@ -113,6 +113,11 @@ impl Remote {
         Some(Do::SetVolume(to_headset(m)))
     }
 
+    /// Deadline (ticks) when a held button will be auto-released, if any.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.held.map(|(_, since)| since.saturating_add(RELEASE_TICKS))
+    }
+
     /// AVRCP or the link went: true when it was ours (release what it held).
     pub fn gone(&mut self, handle: u16) -> bool {
         if !self.ours(handle) { return false; }
