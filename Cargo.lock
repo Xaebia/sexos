@@ -7738,6 +7738,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-build"
+version = "0.1.0"
+
+[[package]]
 name = "sex-calendar"
 version = "0.1.0"
 
@@ -8607,6 +8611,14 @@ dependencies = [
  "sha2 0.10.9",
  "virtio-drivers",
  "zerocopy 0.8.63",
+]
+
+[[package]]
+name = "sexbuild"
+version = "0.1.0"
+dependencies = [
+ "sex-build",
+ "sex-std",
 ]
 
 [[package]]

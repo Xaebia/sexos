@@ -283,6 +283,8 @@ members = [
     "crates/sex-arch-aarch64",
     "crates/sex-scene-gpu",
     "servers/patchwork",
+    "crates/sex-build",
+    "tools/sexbuild",
 ]
 [workspace.package]
 license = "GPL-3.0-only"
