@@ -422,7 +422,7 @@ fn mirror_aggregator_ranks_cached_then_web_then_torznab_and_deduplicates() {
     eng.add_torznab_indexer(TorznabIndexer::new(
         "Prowlarr",
         "http://127.0.0.1:9696/1/api",
-        "prowlarr-key",
+        "<REDACTED_IN_MULTIPASS>",
     ));
 
     // Verify fetch planning for movie + series
@@ -434,7 +434,7 @@ fn mirror_aggregator_ranks_cached_then_web_then_torznab_and_deduplicates() {
     ));
     assert!(matches!(
         &tasks[2],
-        FetchTask::TorznabIndexer { name, url } if name == "Prowlarr" && url.contains("t=movie") && url.contains("imdbid=15239678") && url.contains("apikey=prowlarr-key")
+        FetchTask::TorznabIndexer { name, url } if name == "Prowlarr" && url.contains("t=movie") && url.contains("imdbid=15239678") && url.contains("REDACTED_IN_MULTIPASS")
     ));
 
     let series_tasks = eng.plan_mirror_fetches("series", "tt0944947:1:2");
