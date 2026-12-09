@@ -7690,6 +7690,17 @@ name = "sex-acp"
 version = "0.1.0"
 
 [[package]]
+name = "sex-agent"
+version = "0.1.0"
+
+[[package]]
+name = "sex-agent-server"
+version = "0.1.0"
+dependencies = [
+ "sex-agent",
+]
+
+[[package]]
 name = "sex-amd-pm"
 version = "0.1.0"
 dependencies = [
