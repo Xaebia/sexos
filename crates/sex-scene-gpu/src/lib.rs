@@ -17,9 +17,18 @@
 
 extern crate alloc;
 
+pub mod app_bridge;
 pub mod compositor_spv;
 pub mod scene;
 pub mod tiler;
+
+pub use app_bridge::{
+    AppPresentBridge, DamageSummary, DirectScanoutStatus, DirectScanoutTransition,
+    DirtyRectTracker, FramePacing, OverlayState, PresentPacket, SurfaceBacking, MAX_DIRTY_RECTS,
+    PRESENT_FLAG_DIRECT_SCANOUT, PRESENT_FLAG_FULLSCREEN, PRESENT_FLAG_FULL_DAMAGE,
+    PRESENT_FLAG_HAS_VRAM_CAP, PRESENT_FLAG_OPAQUE, PRESENT_FLAG_VSYNC_TEAR_FREE,
+    PRESENT_PACKET_MAGIC, PRESENT_PACKET_VERSION,
+};
 
 pub use compositor_spv::{
     emit_compositor_spv_bytes, emit_compositor_spv_words, reference_render_frame,
