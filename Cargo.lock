@@ -7704,6 +7704,7 @@ dependencies = [
  "sex-fetch",
  "sex-font",
  "sex-pdx",
+ "sex-scene-gpu",
  "sex-spell",
  "sex-textedit",
  "sex-theme",
