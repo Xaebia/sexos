@@ -467,6 +467,13 @@ impl NetworkAdminState {
         if p.is_empty() || t.is_empty() {
             return Err(String::from("DNS rewrite requires pattern and target"));
         }
+        if p.chars()
+            .any(|c| matches!(c, '<' | '>' | '\'' | '"' | '(' | ')' | ';') || c.is_whitespace() || c.is_control())
+            || t.chars()
+                .any(|c| matches!(c, '<' | '>' | '\'' | '"' | '(' | ')' | ';') || c.is_whitespace() || c.is_control())
+        {
+            return Err(String::from("DNS rewrite pattern/target contains invalid characters"));
+        }
         let rtype = if record_type.trim().is_empty() {
             "A"
         } else {

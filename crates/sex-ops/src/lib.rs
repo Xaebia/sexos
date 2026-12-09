@@ -758,4 +758,149 @@ retries = 3
         let ok_shibari = handle_http_with_auth(&mut ws, &shibari_req, &auth, 1300);
         assert_eq!(ok_shibari.status, 200);
     }
+
+    #[test]
+    fn pure_glass_webui_dynamic_presets_and_wallpaper_assets() {
+        let mut ws = OpsWorkspace::preset_zima(1000);
+
+        // 1. Dynamic GET / for zima embeds zima wallpaper and pure-glass markers.
+        let zima_root = handle_http(&mut ws, &HttpRequest::new(HttpMethod::Get, "/", ""), 1100);
+        assert_eq!(zima_root.status, 200);
+        assert!(zima_root.body.contains("SexOS Server Workspace"));
+        assert!(zima_root.body.contains("data-preset=\"zima\""));
+        assert!(zima_root
+            .body
+            .contains("/assets/server-wallpapers/zima-homarr-bg.webp"));
+        assert!(zima_root.body.contains("backdrop-filter:blur(18px) saturate(140%)"));
+        assert!(zima_root.body.contains("Dreamroot Mayan Calendar"));
+        assert!(zima_root.body.contains("GMT 584283"));
+        for ring in ["#00e5ff", "#ff00ff", "#ff9100", "#00ff88"] {
+            assert!(zima_root.body.contains(ring), "missing neon ring {}", ring);
+        }
+
+        // 2. Active wallpaper switches from zima to narwal after POST /api/v1/preset/narwal.
+        let active_zima = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Get, "/api/v1/wallpaper/active", ""),
+            1150,
+        );
+        assert_eq!(active_zima.status, 200);
+        assert_eq!(active_zima.content_type, "image/webp");
+        assert_eq!(
+            active_zima.body_bytes.as_deref(),
+            Some(webui::ZIMA_WALLPAPER_WEBP)
+        );
+
+        let sw = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Post, "/api/v1/preset/narwal", ""),
+            1200,
+        );
+        assert_eq!(sw.status, 200);
+
+        let narwal_root = handle_http(&mut ws, &HttpRequest::new(HttpMethod::Get, "/", ""), 1250);
+        assert_eq!(narwal_root.status, 200);
+        assert!(narwal_root.body.contains("data-preset=\"narwal\""));
+        assert!(narwal_root
+            .body
+            .contains("/assets/server-wallpapers/narwal-homarr-bg.webp"));
+
+        let active_narwal = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Get, "/api/v1/wallpaper/active", ""),
+            1300,
+        );
+        assert_eq!(active_narwal.status, 200);
+        assert_eq!(
+            active_narwal.body_bytes.as_deref(),
+            Some(webui::NARWAL_WALLPAPER_WEBP)
+        );
+
+        // 3. Binary HTTP serialization for WebP/PNG assets and 404 on unknown paths.
+        let logo = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Get, "/assets/server-wallpapers/xaebia-logo.png", ""),
+            1350,
+        );
+        assert_eq!(logo.status, 200);
+        assert_eq!(logo.content_type, "image/png");
+        let wire_logo = logo.to_http1_bytes();
+        assert!(wire_logo.ends_with(webui::XAEBIA_LOGO_PNG));
+
+        // 4. Static /assets/* stays accessible under Multipass auth, while missing paths return 404.
+        let auth = AuthMiddleware::multipass(Some(String::from("mp_secret_123")));
+        let zima_asset = handle_http_with_auth(
+            &mut ws,
+            &HttpRequest::new(
+                HttpMethod::Get,
+                "/assets/server-wallpapers/zima-homarr-bg.webp",
+                "",
+            ),
+            &auth,
+            1400,
+        );
+        assert_eq!(zima_asset.status, 200);
+        assert_eq!(zima_asset.content_type, "image/webp");
+
+        let missing_asset = handle_http_with_auth(
+            &mut ws,
+            &HttpRequest::new(
+                HttpMethod::Get,
+                "/assets/server-wallpapers/nonexistent.webp",
+                "",
+            ),
+            &auth,
+            1450,
+        );
+        assert_eq!(missing_asset.status, 404);
+
+        let mut authed_missing = HttpRequest::new(HttpMethod::Get, "/api/v1/wallpaper/nonexistent", "");
+        authed_missing.headers.insert(
+            String::from("authorization"),
+            String::from("Bearer mp_secret_123"),
+        );
+        let missing_api = handle_http_with_auth(&mut ws, &authed_missing, &auth, 1500);
+        assert_eq!(missing_api.status, 404);
+    }
+
+    #[test]
+    fn tier5_auth_multipass_none_fails_closed_and_webui_xss_mayan_hardening() {
+        let mut ws = OpsWorkspace::preset_zima(1000);
+        let fail_closed_auth = AuthMiddleware::multipass(None);
+
+        // X-Shibari-User without expected token MUST fail closed with 401.
+        let mut shibari_forged = HttpRequest::new(HttpMethod::Get, "/api/v1/status", "");
+        shibari_forged
+            .headers
+            .insert(String::from("x-shibari-user"), String::from("admin"));
+        assert_eq!(
+            handle_http_with_auth(&mut ws, &shibari_forged, &fail_closed_auth, 1100).status,
+            401
+        );
+
+        // Prefix-only Bearer mp_... without expected token MUST fail closed with 401.
+        let mut bearer_forged = HttpRequest::new(HttpMethod::Get, "/api/v1/status", "");
+        bearer_forged
+            .headers
+            .insert(String::from("authorization"), String::from("Bearer mp_forged"));
+        assert_eq!(
+            handle_http_with_auth(&mut ws, &bearer_forged, &fail_closed_auth, 1100).status,
+            401
+        );
+
+        // Hostname HTML-injection must be escaped in render_dashboard_html and rejected by validate().
+        ws.manifest.server.hostname = String::from("<img src=x onerror=alert(1)>");
+        assert!(ws.manifest.validate().is_err());
+        let html = webui::render_dashboard_html(&ws);
+        assert!(!html.contains("<img src=x onerror=alert(1)>"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(html.contains("&#39;"));
+        assert!(html.contains("const mod=(n,m)=>((n%m)+m)%m;"));
+
+        // DNS rewrite injection characters must be rejected.
+        assert!(ws
+            .network
+            .add_rewrite("a');alert(1)//", "1.2.3.4", "A", "")
+            .is_err());
+    }
 }

@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 560" width="1040" height="560" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0d12"/>
+      <stop offset="100%" stop-color="#111520"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#c084fc"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <rect width="1040" height="560" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1038" height="558" rx="15" fill="none" stroke="#262f45" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" fill="#f5aa8d" font-size="18" font-weight="700">sex-agent · Agent Gateway, Voice, Local GPU AI, Radicle &amp; drag-vmm</text>
+  <text x="32" y="58" fill="#8a96b0" font-size="12">#![no_std] · #![forbid(unsafe_code)] · Zero Crate Deps · HTTP 127.0.0.1:8097 · Replaces Eliza/Tether + Dograh + Radicle + Firecracker</text>
+  <rect x="802" y="22" width="206" height="28" rx="14" fill="#131722" stroke="#c084fc" stroke-width="1"/>
+  <text x="905" y="40" fill="#e6ebf5" font-size="11" font-weight="700" text-anchor="middle">Denim 4:1 LZ4 DeepFreeze</text>
+
+  <!-- Tier 1: Ingress -->
+  <rect x="32" y="78" width="976" height="62" rx="10" fill="#131722" stroke="#262f45" stroke-width="1.2"/>
+  <text x="52" y="102" fill="#38bdf8" font-size="13" font-weight="700">Ingress &amp; Transport Layer (sex-edge / Clients / Git Smart-HTTP / WebUI)</text>
+  <text x="52" y="122" fill="#8a96b0" font-size="11.5">GET / (Zero-CDN Control Panel) · GET /health &amp; /api/status · POST /api/vmm/{id}/{wake,freeze} · POST /api/pollers/tick · GET/POST /git/{repo}/*</text>
+
+  <!-- Arrow down -->
+  <line x1="520" y1="140" x2="520" y2="162" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+
+  <!-- Tier 2: Router -->
+  <rect x="32" y="166" width="976" height="44" rx="10" fill="#171c2b" stroke="url(#accentGrad)" stroke-width="1.5"/>
+  <text x="520" y="193" fill="#e6ebf5" font-size="13.5" font-weight="700" text-anchor="middle">AgentEngine Router (127.0.0.1:8097 · --bind / -b / SEX_AGENT_BIND) · bootstrap_default()</text>
+
+  <!-- Tier 3: 6 Subsystems (2x3 Grid) -->
+  <!-- Row 1 -->
+  <rect x="32" y="226" width="312" height="106" rx="10" fill="#131722" stroke="#c084fc" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="48" y="250" fill="#c084fc" font-size="13.5" font-weight="700">1. gateway.rs · Agent Gateway</text>
+  <text x="48" y="270" fill="#cbd5e1" font-size="11">Eliza · Tether · Vegavis Soma</text>
+  <text x="48" y="287" fill="#cbd5e1" font-size="11">narhorn-bridge WS Multiplexer</text>
+  <text x="48" y="306" fill="#8a96b0" font-size="10.5">Shibari Caps · Token Budgets (250k / 500k)</text>
+
+  <rect x="364" y="226" width="312" height="106" rx="10" fill="#131722" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="380" y="250" fill="#38bdf8" font-size="13.5" font-weight="700">2. pollers.rs · Cron &amp; Denim Idle</text>
+  <text x="380" y="270" fill="#cbd5e1" font-size="11">tweet-fetcher (60s) · iss-proxy (30s)</text>
+  <text x="380" y="287" fill="#cbd5e1" font-size="11">FNV-1a Dedup + Exponential Backoff</text>
+  <text x="380" y="306" fill="#8a96b0" font-size="10.5">Emits DenimSleepHint (AggressiveIdle)</text>
+
+  <rect x="696" y="226" width="312" height="106" rx="10" fill="#131722" stroke="#34d399" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="712" y="250" fill="#34d399" font-size="13.5" font-weight="700">3. local_ai.rs · Local GPU AI</text>
+  <text x="712" y="270" fill="#cbd5e1" font-size="11">sexgpu-nv (16 GiB) -&gt; sex-cuda (8 GiB)</text>
+  <text x="712" y="287" fill="#cbd5e1" font-size="11">-&gt; SexOS Host CPU Fallback (AVX2/NEON)</text>
+  <text x="712" y="306" fill="#8a96b0" font-size="10.5">Whisper STT · CLIP ViT-B/32 · Local LLM</text>
+
+  <!-- Row 2 -->
+  <rect x="32" y="346" width="312" height="106" rx="10" fill="#131722" stroke="#fbbf24" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="48" y="370" fill="#fbbf24" font-size="13.5" font-weight="700">4. voice.rs · Dograh + Whisper</text>
+  <text x="48" y="390" fill="#cbd5e1" font-size="11">Realtime VAD (Pcm16Le / Opus / Mulaw)</text>
+  <text x="48" y="407" fill="#cbd5e1" font-size="11">Batch Subtitle Queue (WebVTT / SRT)</text>
+  <text x="48" y="426" fill="#8a96b0" font-size="10.5">Meeting Notes -&gt; sex-comms Rooms</text>
+
+  <rect x="364" y="346" width="312" height="106" rx="10" fill="#131722" stroke="#a855f7" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="380" y="370" fill="#c084fc" font-size="13.5" font-weight="700">5. radicle.rs · Git Seed Node</text>
+  <text x="380" y="390" fill="#cbd5e1" font-size="11">zima.sexos.local (did:key:z6MkZima...)</text>
+  <text x="380" y="407" fill="#cbd5e1" font-size="11">Repo: sexos (rad:z3gqcJU... · 48 MiB)</text>
+  <text x="380" y="426" fill="#8a96b0" font-size="10.5">Smart-HTTP git-upload-pack (Read-Only)</text>
+
+  <rect x="696" y="346" width="312" height="106" rx="10" fill="#131722" stroke="#38bdf8" stroke-opacity="0.8" stroke-width="1.4"/>
+  <text x="712" y="370" fill="#38bdf8" font-size="13.5" font-weight="700">6. vmm_escape.rs · drag-vmm</text>
+  <text x="712" y="390" fill="#cbd5e1" font-size="11">xmeta-edge (512M) · dresby-staging (1G)</text>
+  <text x="712" y="407" fill="#cbd5e1" font-size="11">~35ms Wake on Hit · 300s Idle Sweep</text>
+  <text x="712" y="426" fill="#8a96b0" font-size="10.5">Denim DeepFreeze (4:1 Compressed RAM)</text>
+
+  <!-- Tier 4: Suite Integration Bus -->
+  <rect x="32" y="472" width="976" height="50" rx="10" fill="#151a28" stroke="#262f45" stroke-width="1.2"/>
+  <text x="52" y="501" fill="#34d399" font-size="12" font-weight="700">Suite Bus:</text>
+  <text x="128" y="501" fill="#cbd5e1" font-size="11.5">sex-media-srv (:8096 WebVTT)  ·  sex-comms (:8008 Notes)  ·  sex-vault (:8084 Gaze CLIP)  ·  sex-ops (:8080 Fleet)  ·  Denim RAM</text>
+
+  <!-- Footer -->
+  <text x="32" y="544" fill="#8a96b0" font-size="11">Default bind: 127.0.0.1:8097 (moved from :8096 in M1) · Flags: --bind / -b · Env: SEX_AGENT_BIND · Tests: cargo test -p sex-agent -p sex-agent-server (9/9)</text>
+</svg>

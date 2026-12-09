@@ -1,12 +1,31 @@
 # SexOS: Sensitive and Environment Ignores
 .env
 .env.*
+*.env
 *.pem
 *.key
 *.pub
+*.p12
+*.pfx
+id_ed25519
+id_rsa
+id_ecdsa
 credentials
 secrets.json
 config.local.json
+
+# SexOS Server Trousseau & migration secret artifacts (keep in private sexosdotfiles / STROUS01 only)
+*.trousseau
+*.phrase
+*sexosdotfiles*
+migration-secrets/
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+*.sqlite-shm
+*.sqlite-wal
 
 # Rust and Build Artifacts
 /target

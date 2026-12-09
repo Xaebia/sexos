@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use sex_std as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sex_acquire::{
     render_webui_response, AcquireEngine, EgressBlockedReason, EpisodeEntry, IndexerClient,
@@ -517,16 +519,131 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn handle_client(mut stream: TcpStream, state: &mut DaemonState) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = vec![0u8; 64 * 1024];
-    let n = match stream.read(&mut buf) {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
+const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+
+fn declared_content_length(head_bytes: &[u8]) -> Option<usize> {
+    let head = core::str::from_utf8(head_bytes).ok()?;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("Content-Length") {
+                return v.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn read_http_request_from<R: Read>(stream: &mut R) -> Result<Option<Request>, Response> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if Instant::now() > deadline {
+            return Err(json_error(408, "HTTP request header timeout"));
+        }
+        if !buf.is_empty() {
+            match rpc::parse_request(&buf) {
+                Ok((req, _)) => return Ok(Some(req)),
+                Err(rpc::HttpError::Incomplete) => {
+                    if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Some(cl) = declared_content_length(&buf[..head_end]) {
+                            if cl > MAX_REQUEST_BYTES
+                                || head_end.saturating_add(4).saturating_add(cl) > MAX_REQUEST_BYTES
+                            {
+                                return Err(json_error(413, "HTTP request too large"));
+                            }
+                        }
+                    }
+                }
+                Err(rpc::HttpError::TooLarge) => {
+                    return Err(json_error(413, "HTTP request too large"));
+                }
+                Err(rpc::HttpError::BadRequest) => {
+                    return Err(json_error(400, "malformed HTTP request"));
+                }
+            }
+        }
+        if buf.len() >= MAX_REQUEST_BYTES {
+            return Err(json_error(413, "HTTP request too large"));
+        }
+        let avail = (MAX_REQUEST_BYTES - buf.len()).min(tmp.len());
+        match stream.read(&mut tmp[..avail]) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(json_error(400, "incomplete HTTP request"));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(json_error(400, "HTTP request read error"));
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+}
+
+fn is_loopback_bind(bind: &str) -> bool {
+    let host = bind
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(bind)
+        .trim_matches(|c| c == '[' || c == ']');
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_control_auth_ok(req: &Request, expected: Option<&str>) -> bool {
+    let Some(exp) = expected else {
+        return false;
     };
-    let resp = match rpc::parse_request(&buf[..n]) {
-        Ok((req, _)) => state.handle_request(&req, now_millis()),
-        Err(_) => json_error(400, "malformed HTTP request"),
+    if exp.is_empty() {
+        return false;
+    }
+    req.header("Authorization")
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .is_some_and(|tok| constant_time_eq(tok.trim().as_bytes(), exp.as_bytes()))
+}
+
+fn handle_client(
+    mut stream: TcpStream,
+    state: &Arc<Mutex<DaemonState>>,
+    require_control_auth: bool,
+    auth_token: Option<&str>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let resp = match read_http_request_from(&mut stream) {
+        Ok(Some(req)) => {
+            let is_protected_control = req.method == "POST"
+                && matches!(
+                    req.path.as_str(),
+                    "/api/acquire/vpn/tunnel"
+                        | "/api/acquire/requests/approve"
+                        | "/api/acquire/requests/deny"
+                );
+            if require_control_auth && is_protected_control && !is_control_auth_ok(&req, auth_token) {
+                json_error(401, "authentication required for acquire control endpoint")
+            } else {
+                let mut guard = state.lock().unwrap();
+                guard.handle_request(&req, now_millis())
+            }
+        }
+        Ok(None) => return,
+        Err(err_resp) => err_resp,
     };
     let _ = stream.write_all(&resp.to_bytes());
     let _ = stream.flush();
@@ -538,6 +655,9 @@ fn main() {
     let mut vpn_region = String::from("nl-ams-01");
     let mut downloads_root = String::from("/srv/media/downloads");
     let mut start_tunnel_up = false;
+    let mut auth_token: Option<String> = std::env::var("SEX_ACQUIRE_AUTH_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -562,15 +682,26 @@ fn main() {
                     downloads_root = v;
                 }
             }
+            "--auth-token" => {
+                if let Some(v) = args.next() {
+                    if !v.is_empty() {
+                        auth_token = Some(v);
+                    }
+                }
+            }
             "--vpn-up" => start_tunnel_up = true,
             _ => {}
         }
     }
 
-    let mut state = DaemonState::new(&vpn_iface, &vpn_region, &downloads_root);
+    let require_control_auth = auth_token.is_some() || !is_loopback_bind(&bind_addr);
+    let mut init_state = DaemonState::new(&vpn_iface, &vpn_region, &downloads_root);
     if start_tunnel_up {
-        state.engine.vpn.mark_tunnel_up(now_millis());
+        init_state.engine.vpn.mark_tunnel_up(now_millis());
     }
+    let state = Arc::new(Mutex::new(init_state));
+    let auth_tok = Arc::new(auth_token);
+    let active_workers = Arc::new(AtomicUsize::new(0));
 
     let listener = TcpListener::bind(&bind_addr).expect("failed to bind sex-acquire listener");
     eprintln!(
@@ -579,13 +710,26 @@ fn main() {
     );
 
     for stream in listener.incoming().flatten() {
-        handle_client(stream, &mut state);
+        if active_workers.load(Ordering::Relaxed) >= 64 {
+            let mut s = stream;
+            let _ = s.write_all(&json_error(503, "too many concurrent connections").to_bytes());
+            continue;
+        }
+        active_workers.fetch_add(1, Ordering::Relaxed);
+        let st = Arc::clone(&state);
+        let tok = Arc::clone(&auth_tok);
+        let workers = Arc::clone(&active_workers);
+        std::thread::spawn(move || {
+            handle_client(stream, &st, require_control_auth, tok.as_deref());
+            workers.fetch_sub(1, Ordering::Relaxed);
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     fn req(raw: &str) -> Request {
         rpc::parse_request(raw.as_bytes()).unwrap().0
@@ -641,5 +785,197 @@ mod tests {
         );
         assert_eq!(sse.status, 200);
         assert!(String::from_utf8_lossy(&sse.body).contains("event: request.auto_approved"));
+    }
+
+    struct SplitChunkReader<'a> {
+        chunks: &'a [Result<&'a [u8], std::io::ErrorKind>],
+        idx: usize,
+    }
+
+    impl<'a> Read for SplitChunkReader<'a> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.idx >= self.chunks.len() {
+                return Ok(0);
+            }
+            let item = &self.chunks[self.idx];
+            self.idx += 1;
+            match item {
+                Ok(bytes) => {
+                    let n = bytes.len().min(out.len());
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                Err(kind) => Err(std::io::Error::new(*kind, "simulated read error")),
+            }
+        }
+    }
+
+    #[test]
+    fn split_reads_and_tcp_client_succeed_200_ok() {
+        let body = b"{\"method\":\"session-get\"}";
+        let h1 = b"POST /api/acquire/vpn/tunnel?action=up HTTP/1.1\r\n";
+        let h2 = format!("Host: localhost\r\nContent-Length: {}\r\n\r\n", body.len());
+        let (b1, b2) = body.split_at(11);
+        let chunks = [
+            Ok(&h1[..]),
+            Err(std::io::ErrorKind::Interrupted),
+            Ok(h2.as_bytes()),
+            Ok(b1),
+            Ok(b2),
+        ];
+        let mut reader = SplitChunkReader {
+            chunks: &chunks,
+            idx: 0,
+        };
+        let parsed = read_http_request_from(&mut reader)
+            .expect("split read must succeed")
+            .expect("non-empty request");
+        assert_eq!(parsed.method, "POST");
+        assert_eq!(parsed.path, "/api/acquire/vpn/tunnel");
+        assert_eq!(parsed.body, body);
+
+        let mut st = DaemonState::new("wg0", "nl-ams-01", "/srv/media/downloads");
+        let resp = st.handle_request(&parsed, 1_000);
+        assert_eq!(resp.status, 200);
+
+        // Truncated EOF returns 400
+        let trunc_chunks = [Ok(b"POST /api/acquire/vpn/tunnel?action=up HTTP/1.1\r\nContent-Length: 20\r\n\r\nhi".as_slice())];
+        let mut trunc = SplitChunkReader {
+            chunks: &trunc_chunks,
+            idx: 0,
+        };
+        let err = read_http_request_from(&mut trunc).unwrap_err();
+        assert_eq!(err.status, 400);
+
+        // Real TCP split-write round-trip via TcpListener + handle_client
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let _ = client.set_nodelay(true);
+        let (srv_stream, _) = listener.accept().expect("accept");
+
+        let req_h = format!(
+            "POST /api/acquire/requests?user=mp-bob&kind=movie&title=Heat&year=1995 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        client.write_all(&req_h.as_bytes()[..25]).unwrap();
+        client.flush().unwrap();
+        client.write_all(&req_h.as_bytes()[25..]).unwrap();
+        client.flush().unwrap();
+        client.write_all(&body[..10]).unwrap();
+        client.flush().unwrap();
+        client.write_all(&body[10..]).unwrap();
+        client.flush().unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+
+        let shared_st = Arc::new(Mutex::new(st));
+        handle_client(srv_stream, &shared_st, false, None);
+
+        let mut raw_resp = String::new();
+        client.read_to_string(&mut raw_resp).unwrap();
+        assert!(raw_resp.starts_with("HTTP/1.1 200 OK"), "got: {raw_resp}");
+        assert!(raw_resp.contains("\"status\":\"approved\""), "got: {raw_resp}");
+    }
+
+    #[test]
+    fn rejects_conflicting_malformed_cl_te_and_immediate_413() {
+        let bad_cases: [&[u8]; 4] = [
+            b"POST /api/acquire/requests?user=mp-bob&kind=movie&title=Heat&year=1995 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+            b"POST /api/acquire/requests?user=mp-bob&kind=movie&title=Heat&year=1995 HTTP/1.1\r\nHost: localhost\r\nContent-Length: +5\r\n\r\nhello",
+            b"POST /api/acquire/requests?user=mp-bob&kind=movie&title=Heat&year=1995 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST /api/acquire/requests?user=mp-bob&kind=movie&title=Heat&year=1995 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+        ];
+        for raw in bad_cases {
+            let chunks = [Ok(raw)];
+            let mut reader = SplitChunkReader {
+                chunks: &chunks,
+                idx: 0,
+            };
+            let err = read_http_request_from(&mut reader).unwrap_err();
+            assert_eq!(err.status, 400, "expected 400 for {:?}", String::from_utf8_lossy(raw));
+        }
+
+        // Immediate 413 on open TCP socket when Content-Length > MAX_REQUEST_BYTES (2 MiB)
+        // without shutting down the client write side or waiting for the 5s read timeout.
+        let st = Arc::new(Mutex::new(DaemonState::new("wg0", "nl-ams-01", "/srv/media/downloads")));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let _ = client.set_nodelay(true);
+        let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+        let (srv_stream, _) = listener.accept().expect("accept");
+
+        let oversized_headers = b"POST /api/acquire/requests HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3000000\r\n\r\n";
+        client.write_all(oversized_headers).unwrap();
+        client.flush().unwrap();
+
+        let started = SystemTime::now();
+        handle_client(srv_stream, &st, false, None);
+        let elapsed = started.elapsed().unwrap_or(Duration::ZERO);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "handle_client blocked instead of returning 413 immediately ({elapsed:?})"
+        );
+
+        let mut resp_buf = [0u8; 512];
+        let n = client.read(&mut resp_buf).unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_str.starts_with("HTTP/1.1 413 Payload Too Large"), "got: {resp_str}");
+    }
+
+    #[test]
+    fn tier5_slowloris_does_not_starve_concurrent_status_and_control_auth_enforces_token() {
+        let st = Arc::new(Mutex::new(DaemonState::new("wg0", "nl-ams-01", "/srv/media/downloads")));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+
+        let mut slow_client = TcpStream::connect(addr).expect("connect slow");
+        let (srv_slow, _) = listener.accept().expect("accept slow");
+        slow_client.write_all(b"GET /api/acquire/status HTTP/1.1\r\nHost: localhost\r\n").unwrap();
+        slow_client.flush().unwrap();
+
+        let st_slow = Arc::clone(&st);
+        let slow_thread = thread::spawn(move || {
+            handle_client(srv_slow, &st_slow, false, None);
+        });
+
+        let mut fast_client = TcpStream::connect(addr).expect("connect fast");
+        fast_client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (srv_fast, _) = listener.accept().expect("accept fast");
+        fast_client.write_all(b"GET /api/acquire/status HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        fast_client.flush().unwrap();
+        let _ = fast_client.shutdown(std::net::Shutdown::Write);
+
+        let started = SystemTime::now();
+        handle_client(srv_fast, &st, false, None);
+        let elapsed = started.elapsed().unwrap_or(Duration::ZERO);
+        assert!(elapsed < Duration::from_millis(500), "fast client stalled: {elapsed:?}");
+
+        let mut fast_resp = String::new();
+        fast_client.read_to_string(&mut fast_resp).unwrap();
+        assert!(fast_resp.starts_with("HTTP/1.1 200 OK"), "got: {fast_resp}");
+
+        drop(slow_client);
+        let _ = slow_thread.join();
+
+        let mut unauth = TcpStream::connect(addr).expect("connect unauth");
+        let (srv_unauth, _) = listener.accept().expect("accept unauth");
+        unauth.write_all(b"POST /api/acquire/vpn/tunnel?action=down HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let _ = unauth.shutdown(std::net::Shutdown::Write);
+        handle_client(srv_unauth, &st, true, Some("acq-secret-123"));
+        let mut unauth_resp = String::new();
+        unauth.read_to_string(&mut unauth_resp).unwrap();
+        assert!(unauth_resp.starts_with("HTTP/1.1 401 Unauthorized"), "got: {unauth_resp}");
+
+        let mut authed = TcpStream::connect(addr).expect("connect authed");
+        let (srv_authed, _) = listener.accept().expect("accept authed");
+        authed
+            .write_all(b"POST /api/acquire/vpn/tunnel?action=down HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer acq-secret-123\r\n\r\n")
+            .unwrap();
+        let _ = authed.shutdown(std::net::Shutdown::Write);
+        handle_client(srv_authed, &st, true, Some("acq-secret-123"));
+        let mut authed_resp = String::new();
+        authed.read_to_string(&mut authed_resp).unwrap();
+        assert!(authed_resp.starts_with("HTTP/1.1 200 OK"), "got: {authed_resp}");
     }
 }

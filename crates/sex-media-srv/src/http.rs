@@ -287,6 +287,14 @@ impl HttpResponse {
         Self::json(401, j.into_string())
     }
 
+    pub fn forbidden(msg: &str) -> Self {
+        let mut j = crate::json::JsonBuf::new();
+        j.begin_object();
+        j.field_str("error", msg);
+        j.end_object();
+        Self::json(403, j.into_string())
+    }
+
     pub fn service_unavailable(msg: &str) -> Self {
         let mut j = crate::json::JsonBuf::new();
         j.begin_object();

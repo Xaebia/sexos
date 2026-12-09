@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Embedded Single-Binary Server Dashboard Workspace (zero-CDN dark-mode
-//! HTML5/CSS/JS + strict CSP) and full JSON REST + SSE (`/api/v1/events`)
-//! router. Pure `#![no_std]` + `alloc`.
+//! Embedded Single-Binary Server Dashboard Workspace (zero-CDN pure-glass
+//! frosted-wallpaper HTML5/CSS/JS + strict CSP) and full JSON REST + SSE
+//! (`/api/v1/events`) router. Pure `#![no_std]` + `alloc`.
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -12,10 +13,20 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::fleet::PatchworkChannel;
-use crate::manifest::{DenimPolicy, KillSwitchMode};
+use crate::manifest::{DenimPolicy, KillSwitchMode, ServerProfile};
 use crate::network_admin::AclAction;
 use crate::supervisor::{OpsEvent, OpsWorkspace};
 use crate::tui::{execute_command, strip_ansi};
+
+/// Embedded Homarr wallpaper for `zima` preset (`1024x1024` WebP).
+pub const ZIMA_WALLPAPER_WEBP: &[u8] =
+    include_bytes!("../../../assets/server-wallpapers/zima-homarr-bg.webp");
+/// Embedded Homarr wallpaper for `narwal` preset (`1024x1024` WebP).
+pub const NARWAL_WALLPAPER_WEBP: &[u8] =
+    include_bytes!("../../../assets/server-wallpapers/narwal-homarr-bg.webp");
+/// Embedded Xaebia workspace logo (`824x805` RGBA PNG).
+pub const XAEBIA_LOGO_PNG: &[u8] =
+    include_bytes!("../../../assets/server-wallpapers/xaebia-logo.png");
 
 /// Strict Content-Security-Policy blocking all external origins and framing.
 pub const STRICT_CSP: &str = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
@@ -70,6 +81,7 @@ pub struct HttpResponse {
     pub content_type: &'static str,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    pub body_bytes: Option<Cow<'static, [u8]>>,
 }
 
 impl HttpResponse {
@@ -83,6 +95,7 @@ impl HttpResponse {
                 (String::from("X-Content-Type-Options"), String::from("nosniff")),
             ],
             body,
+            body_bytes: None,
         }
     }
 
@@ -98,6 +111,7 @@ impl HttpResponse {
                 (String::from("Cache-Control"), String::from("no-cache")),
             ],
             body,
+            body_bytes: None,
         }
     }
 
@@ -108,6 +122,21 @@ impl HttpResponse {
             content_type: "text/plain; charset=utf-8",
             headers: vec![(String::from("Cache-Control"), String::from("no-store"))],
             body,
+            body_bytes: None,
+        }
+    }
+
+    pub fn ok_binary(content_type: &'static str, bytes: &'static [u8]) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            content_type,
+            headers: vec![
+                (String::from("Cache-Control"), String::from("public, max-age=3600")),
+                (String::from("X-Content-Type-Options"), String::from("nosniff")),
+            ],
+            body: String::new(),
+            body_bytes: Some(Cow::Borrowed(bytes)),
         }
     }
 
@@ -122,6 +151,7 @@ impl HttpResponse {
                 (String::from("X-Accel-Buffering"), String::from("no")),
             ],
             body,
+            body_bytes: None,
         }
     }
 
@@ -132,17 +162,22 @@ impl HttpResponse {
             content_type: "application/json; charset=utf-8",
             headers: vec![(String::from("Cache-Control"), String::from("no-store"))],
             body: format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg)),
+            body_bytes: None,
         }
     }
 
     /// Serialize into wire HTTP/1.1 bytes.
     pub fn to_http1_bytes(&self) -> Vec<u8> {
+        let payload: &[u8] = match &self.body_bytes {
+            Some(bytes) => bytes.as_ref(),
+            None => self.body.as_bytes(),
+        };
         let mut out = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             self.status,
             self.reason,
             self.content_type,
-            self.body.len()
+            payload.len()
         );
         for (k, v) in &self.headers {
             out.push_str(k);
@@ -151,8 +186,9 @@ impl HttpResponse {
             out.push_str("\r\n");
         }
         out.push_str("\r\n");
-        out.push_str(&self.body);
-        out.into_bytes()
+        let mut raw = out.into_bytes();
+        raw.extend_from_slice(payload);
+        raw
     }
 }
 
@@ -232,9 +268,19 @@ impl AuthModePolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthMiddleware {
     pub mode: AuthModePolicy,
-    /// Optional expected token secret; if `None` in `Multipass` mode, accepts
-    /// any non-empty `mp_` / `shibari_` / `leeloo-` prefixed token or `X-Shibari-User`.
+    /// Expected token secret; `None` in `Multipass` mode fails closed with `401 Unauthorized`.
     pub expected_token: Option<String>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 impl Default for AuthMiddleware {
@@ -276,23 +322,16 @@ impl AuthMiddleware {
             return Ok(None);
         }
 
-        // 1. Check Shibari reverse-proxy authenticated user + token headers.
+        // 1. Check Shibari reverse-proxy authenticated user + verified expected token.
         if let Some(shibari_user) = req.headers.get("x-shibari-user").filter(|u| !u.trim().is_empty()) {
             let sig = req
                 .headers
                 .get("x-shibari-token")
                 .or_else(|| req.headers.get("x-multipass-token"));
-            match (&self.expected_token, sig) {
-                (Some(expected), Some(actual)) if actual == expected => {
+            if let (Some(expected), Some(actual)) = (&self.expected_token, sig) {
+                if !expected.is_empty() && constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
                     return Ok(Some(shibari_user.clone()));
                 }
-                (None, Some(actual)) if !actual.trim().is_empty() => {
-                    return Ok(Some(shibari_user.clone()));
-                }
-                (None, None) => {
-                    return Ok(Some(shibari_user.clone()));
-                }
-                _ => {}
             }
         }
 
@@ -306,16 +345,8 @@ impl AuthMiddleware {
         let query_tok = req.query.get("token").map(|s| s.as_str());
         let presented = bearer.or(header_tok).or(query_tok);
 
-        if let Some(tok) = presented {
-            let valid = match &self.expected_token {
-                Some(expected) => tok == expected,
-                None => {
-                    tok.starts_with("mp_")
-                        || tok.starts_with("shibari_")
-                        || tok.starts_with("leeloo-")
-                }
-            };
-            if valid {
+        if let (Some(expected), Some(tok)) = (&self.expected_token, presented) {
+            if !expected.is_empty() && constant_time_eq(tok.as_bytes(), expected.as_bytes()) {
                 return Ok(Some(String::from("multipass-user")));
             }
         }
@@ -353,12 +384,88 @@ pub fn handle_http_with_auth(
     handle_http(ws, req, now_ms)
 }
 
+/// Returns `true` if the active workspace corresponds to the `narwal` VPS preset.
+pub fn is_narwal_workspace(ws: &OpsWorkspace) -> bool {
+    ws.manifest.server.hostname.eq_ignore_ascii_case("narwal")
+        || matches!(ws.manifest.server.profile, ServerProfile::Vps)
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Render the embedded Dashboard Workspace HTML customized for the active preset/host.
+pub fn render_dashboard_html(ws: &OpsWorkspace) -> String {
+    let preset = if is_narwal_workspace(ws) {
+        "narwal"
+    } else {
+        "zima"
+    };
+    let wp_url = if preset == "narwal" {
+        "/assets/server-wallpapers/narwal-homarr-bg.webp"
+    } else {
+        "/assets/server-wallpapers/zima-homarr-bg.webp"
+    };
+    DASHBOARD_HTML
+        .replace("data-preset=\"zima\"", &format!("data-preset=\"{}\"", preset))
+        .replace(
+            "url('/assets/server-wallpapers/zima-homarr-bg.webp')",
+            &format!("url('{}')", wp_url),
+        )
+        .replace(
+            "const INITIAL_PRESET=\"zima\"",
+            &format!("const INITIAL_PRESET=\"{}\"", preset),
+        )
+        .replace(
+            "id=\"host-pill\" class=\"pill acc\">zima",
+            &format!(
+                "id=\"host-pill\" class=\"pill acc\">{}",
+                html_escape(&ws.manifest.server.hostname)
+            ),
+        )
+}
+
 /// Route an HTTP request against the live [`OpsWorkspace`].
 pub fn handle_http(ws: &mut OpsWorkspace, req: &HttpRequest, now_ms: u64) -> HttpResponse {
     let path = req.path.as_str();
     match (req.method, path) {
         (HttpMethod::Get, "/") | (HttpMethod::Get, "/index.html") => {
-            HttpResponse::ok_html(DASHBOARD_HTML.to_string())
+            HttpResponse::ok_html(render_dashboard_html(ws))
+        }
+        (HttpMethod::Get, "/assets/server-wallpapers/zima-homarr-bg.webp")
+        | (HttpMethod::Get, "/api/v1/wallpaper/zima")
+        | (HttpMethod::Get, "/api/v1/wallpaper/zima-homarr-bg.webp") => {
+            HttpResponse::ok_binary("image/webp", ZIMA_WALLPAPER_WEBP)
+        }
+        (HttpMethod::Get, "/assets/server-wallpapers/narwal-homarr-bg.webp")
+        | (HttpMethod::Get, "/api/v1/wallpaper/narwal")
+        | (HttpMethod::Get, "/api/v1/wallpaper/narwal-homarr-bg.webp") => {
+            HttpResponse::ok_binary("image/webp", NARWAL_WALLPAPER_WEBP)
+        }
+        (HttpMethod::Get, "/assets/server-wallpapers/xaebia-logo.png")
+        | (HttpMethod::Get, "/api/v1/wallpaper/logo") => {
+            HttpResponse::ok_binary("image/png", XAEBIA_LOGO_PNG)
+        }
+        (HttpMethod::Get, "/api/v1/wallpaper/active") => {
+            if is_narwal_workspace(ws) {
+                HttpResponse::ok_binary("image/webp", NARWAL_WALLPAPER_WEBP)
+            } else {
+                HttpResponse::ok_binary("image/webp", ZIMA_WALLPAPER_WEBP)
+            }
+        }
+        (HttpMethod::Get, p) if p.starts_with("/assets/") || p.starts_with("/api/v1/wallpaper/") => {
+            HttpResponse::error_json(404, "Not Found", &format!("unknown wallpaper asset '{}'", p))
         }
         (HttpMethod::Get, "/api/v1/auth/status") => {
             HttpResponse::ok_json(String::from("{\"mode\":\"none\",\"required\":false}"))
@@ -1518,41 +1625,102 @@ fn extract_param(req: &HttpRequest, key: &str) -> Option<String> {
     None
 }
 
-/// Self-contained, zero-external-CDN dark-mode HTML5/CSS/JS Server Dashboard Workspace
-/// with tabbed navigation: Overview & Engines, Fleet (`zima`↔`narwal` + Replication + Patchwork OTA),
-/// Leeloo Tailnet / Headscale & `sexdns` AdBlock, Media/Acquire/Cloud Quick-Launch,
-/// Live Logs / Journal, and Web Terminal (`/api/v1/terminal/exec`).
+/// Self-contained, zero-external-CDN pure-glass frosted-wallpaper HTML5/CSS/JS
+/// Server Dashboard Workspace with tabbed navigation: Overview & Engines,
+/// Fleet (`zima`↔`narwal` + Replication + Patchwork OTA), Leeloo Tailnet /
+/// Headscale & `sexdns` AdBlock, Symbolic Quick-Launch Dock, Live Logs /
+/// Journal, Web Terminal (`/api/v1/terminal/exec`), Dreamroot Mayan Calendar
+/// (GMT 584283), and 4 Neon Health Rings over customizable Homarr wallpapers.
 pub const DASHBOARD_HTML: &str = r##"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en" data-preset="zima"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SexOS Server Workspace — sex-ops</title>
 <style>
-:root{--bg:#0d0f14;--panel:#151922;--card:#1b212d;--line:#2a3244;--fg:#e8ecf4;--mut:#8b95ab;--acc:#c084fc;--cyan:#38bdf8;--ok:#4ade80;--warn:#fbbf24;--err:#f87171;--bar:#242c3d}
+:root{
+  --bg:#475569;
+  --glass:rgba(255,255,255,0.08);
+  --glass-soft:rgba(255,255,255,0.06);
+  --glass-tint:rgba(18,18,24,0.12);
+  --glass-hover:rgba(255,255,255,0.16);
+  --glass-border:rgba(255,255,255,0.18);
+  --glass-shadow:0 10px 36px rgba(15,23,42,0.22);
+  --fg:#f8fafc;
+  --mut:rgba(241,245,249,0.82);
+  --acc:#c084fc;
+  --cyan:#38bdf8;
+  --ok:#4ade80;
+  --warn:#fbbf24;
+  --err:#f87171;
+  --ring-cpu:#00e5ff;
+  --ring-mem:#ff00ff;
+  --ring-temp:#ff9100;
+  --ring-gpu:#00ff88;
+  --bar:rgba(255,255,255,0.14);
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:13.5px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:11px 18px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:20}
-.brand{font-weight:700;font-size:16px;letter-spacing:.02em;display:flex;align-items:center;gap:8px}
+html{background:var(--bg);min-height:100%}
+body{margin:0;min-height:100vh;background:transparent;color:var(--fg);font:13.5px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;text-shadow:0 1px 3px rgba(0,0,0,0.45)}
+.bg-wallpaper{position:fixed;inset:0;z-index:-2;background-image:url('/assets/server-wallpapers/zima-homarr-bg.webp');background-size:cover;background-position:center;background-repeat:no-repeat;transition:background-image .35s ease,filter .2s ease,opacity .2s ease}
+.bg-scrim{position:fixed;inset:0;z-index:-1;background:rgba(18,18,24,0.12);pointer-events:none}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:11px 18px;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border-bottom:1px solid var(--glass-border);position:sticky;top:0;z-index:20}
+.brand{font-weight:700;font-size:16px;letter-spacing:.02em;display:flex;align-items:center;gap:9px}
+.brand-logo{width:28px;height:28px;border-radius:8px;object-fit:cover;border:1px solid rgba(255,255,255,0.28);box-shadow:0 2px 10px rgba(0,0,0,0.25)}
 .brand b{color:var(--acc)}
-.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;font-size:11.5px;font-weight:600;background:var(--card);border:1px solid var(--line)}
-.pill.ok{color:var(--ok);border-color:#22543d}.pill.warn{color:var(--warn);border-color:#78350f}.pill.err{color:var(--err);border-color:#7f1d1d}.pill.acc{color:var(--acc);border-color:#581c87}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:600;background:rgba(255,255,255,0.10);border:1px solid rgba(255,255,255,0.20)}
+.pill.ok{color:var(--ok);border-color:rgba(74,222,128,0.45)}.pill.warn{color:var(--warn);border-color:rgba(251,191,36,0.45)}.pill.err{color:var(--err);border-color:rgba(248,113,113,0.45)}.pill.acc{color:#e9d5ff;border-color:rgba(192,132,252,0.55)}
 .spacer{flex:1}
-button,select,input{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:5px 10px;font:inherit}
+button,select,input{background:rgba(255,255,255,0.10);color:var(--fg);border:1px solid rgba(255,255,255,0.20);border-radius:10px;padding:6px 11px;font:inherit;backdrop-filter:blur(16px) saturate(140%);-webkit-backdrop-filter:blur(16px) saturate(140%)}
 button,select{cursor:pointer}
-button:hover,select:hover{border-color:var(--acc)}
-button.primary{background:var(--acc);color:#0d0f14;border-color:var(--acc);font-weight:600}
-nav.tabs{display:flex;gap:6px;flex-wrap:wrap;padding:9px 18px;background:#11151e;border-bottom:1px solid var(--line);position:sticky;top:53px;z-index:15}
-nav.tabs button{background:transparent;border:1px solid transparent;color:var(--mut);font-weight:600;padding:6px 12px}
-nav.tabs button.active{background:var(--card);color:var(--fg);border-color:var(--acc)}
+button:hover,select:hover{border-color:rgba(255,255,255,0.42);background:rgba(255,255,255,0.16)}
+input::placeholder{color:rgba(248,250,252,0.68)}
+option{background:#475569;color:#f8fafc}
+button.primary{background:linear-gradient(135deg,rgba(192,132,252,0.85),rgba(56,189,248,0.85));color:#0f172a;border-color:rgba(255,255,255,0.36);font-weight:700;text-shadow:none}
+nav.tabs{display:flex;gap:6px;flex-wrap:wrap;padding:9px 18px;background:var(--glass-soft);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border-bottom:1px solid var(--glass-border);position:sticky;top:55px;z-index:15}
+nav.tabs button{background:transparent;border:1px solid transparent;color:var(--mut);font-weight:600;padding:6px 12px;backdrop-filter:none}
+nav.tabs button.active{background:rgba(255,255,255,0.14);color:var(--fg);border-color:rgba(255,255,255,0.30)}
 main{max-width:1380px;margin:0 auto;padding:16px 18px 48px}
-.tab-panel{display:none;flex-direction:column;gap:16px}
+.tab-panel{display:none;flex-direction:column;gap:14px}
 .tab-panel.active{display:flex}
+.glass-widget{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;box-shadow:var(--glass-shadow);padding:14px 16px}
+.wp-drawer{display:none;flex-wrap:wrap;align-items:center;gap:12px;margin-bottom:14px}
+.wp-drawer.open{display:flex}
+.wp-group{display:flex;align-items:center;gap:7px;font-size:12px}
+.wp-group input[type="range"]{padding:0;width:92px;accent-color:#c084fc;backdrop-filter:none;border:none;background:transparent}
+.search-bar{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;box-shadow:var(--glass-shadow);margin-bottom:14px}
+.search-bar input{flex:1;background:transparent;border:none;outline:none;padding:2px 4px;font-size:14px;backdrop-filter:none}
+.hero-hud{display:grid;grid-template-columns:1.05fr 1.2fr;gap:14px;margin-bottom:14px}
+@media(max-width:980px){.hero-hud{grid-template-columns:1fr}}
+.clock-widget{display:flex;flex-direction:column;justify-content:space-between;gap:8px;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;box-shadow:var(--glass-shadow);padding:14px 18px}
+.clock-top{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.clock-time{font-size:34px;font-weight:700;letter-spacing:.02em;font-variant-numeric:tabular-nums;line-height:1.1}
+.clock-date{color:var(--mut);font-size:12.5px}
+.maya-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut)}
+.maya-row{display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+.rings-widget{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;align-items:center;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;box-shadow:var(--glass-shadow);padding:12px 14px}
+@media(max-width:600px){.rings-widget{grid-template-columns:repeat(2,1fr)}}
+.ring-card{display:flex;flex-direction:column;align-items:center;gap:4px;text-align:center}
+.ring-wrap{position:relative;width:78px;height:78px;display:flex;align-items:center;justify-content:center}
+.ring-wrap svg{transform:rotate(-90deg)}
+.ring-track{fill:none;stroke:rgba(255,255,255,0.16);stroke-width:7}
+.ring-fill{fill:none;stroke-width:7;stroke-linecap:round;transition:stroke-dashoffset .4s ease}
+.ring-val{position:absolute;font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
+.ring-lbl{font-size:11.5px;font-weight:600;color:var(--fg)}
+.ring-sub{font-size:10.5px;color:var(--mut)}
+.app-dock{display:flex;flex-direction:column;gap:10px}
+.dock-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
+.dock-row{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}
+.launch-btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:10px 12px;min-width:92px;flex:1 1 92px;max-width:136px;background:rgba(255,255,255,0.08);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;color:var(--fg);text-decoration:none;transition:transform .16s ease,border-color .16s ease,background .16s ease}
+.launch-btn:hover{transform:translateY(-2px);border-color:rgba(255,255,255,0.42);background:var(--glass-hover)}
+.launch-btn svg{width:22px;height:22px;opacity:.95}
+.launch-btn span{font-size:11.5px;font-weight:600;letter-spacing:.01em;text-align:center}
+.launch-btn small{font-size:10px;color:var(--mut)}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
-.kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 13px}
+.kpi{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;padding:11px 13px;box-shadow:var(--glass-shadow)}
 .kpi label{display:block;color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
 .kpi strong{display:block;font-size:19px;margin-top:3px;font-variant-numeric:tabular-nums}
 .kpi small{color:var(--mut);font-size:11.5px}
-section h2{margin:0 0 10px;font-size:14px;letter-spacing:.03em;text-transform:uppercase;color:var(--mut);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+section h2{margin:0 0 10px;font-size:13.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--mut);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:12px}
-.tile{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.tile{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;box-shadow:var(--glass-shadow)}
 .tile-head{display:flex;align-items:center;gap:8px;justify-content:space-between}
 .tile-name{font-weight:700;font-size:15px}
 .desc{color:var(--mut);font-size:12px;min-height:28px}
@@ -1563,32 +1731,42 @@ section h2{margin:0 0 10px;font-size:14px;letter-spacing:.03em;text-transform:up
 .actions button,.actions select,.actions input{padding:4px 8px;font-size:12px}
 .split{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 @media(max-width:900px){.split{grid-template-columns:1fr}}
-.box{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:12px 14px;overflow:auto}
+.box{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;padding:12px 14px;overflow:auto;box-shadow:var(--glass-shadow)}
 .waves{display:flex;gap:10px;flex-wrap:wrap}
-.wave{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-width:140px}
-.wave b{display:block;color:var(--acc);font-size:11.5px;margin-bottom:4px}
+.wave{background:var(--glass-soft);backdrop-filter:blur(16px) saturate(140%);-webkit-backdrop-filter:blur(16px) saturate(140%);border:1px solid var(--glass-border);border-radius:12px;padding:8px 11px;min-width:140px}
+.wave b{display:block;color:#e9d5ff;font-size:11.5px;margin-bottom:4px}
 table{width:100%;border-collapse:collapse;font-size:12.5px}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:middle}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid rgba(255,255,255,0.14);vertical-align:middle}
 th{color:var(--mut);font-weight:600;font-size:11.5px;text-transform:uppercase}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-#events,#journal-list{max-height:420px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;display:flex;flex-direction:column;gap:4px}
-.ev{padding:5px 8px;background:var(--card);border-radius:5px;border-left:3px solid var(--acc);white-space:pre-wrap;word-break:break-word}
-.term-out{background:#090b10;border:1px solid var(--line);border-radius:8px;padding:12px;min-height:340px;max-height:520px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;white-space:pre-wrap;color:#d8e3f5}
+#events,#journal-list{max-height:420px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;display:flex;flex-direction:column;gap:5px}
+.ev{padding:6px 9px;background:rgba(255,255,255,0.08);border-radius:8px;border-left:3px solid var(--acc);white-space:pre-wrap;word-break:break-word}
+.term-out{background:rgba(15,23,42,0.62);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:12px;padding:12px;min-height:340px;max-height:520px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;white-space:pre-wrap;color:#e2e8f0}
 .term-row{display:flex;gap:8px;margin-top:10px;align-items:center}
 .term-row input{flex:1;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
-.launch-card{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:14px;display:flex;flex-direction:column;gap:8px}
-.launch-card a{color:var(--cyan);text-decoration:none;font-weight:600}
-.launch-card a:hover{text-decoration:underline}
+.launch-grid-sym{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.launch-card{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;padding:14px;display:flex;flex-direction:column;gap:10px;box-shadow:var(--glass-shadow)}
+.launch-card-top{display:flex;align-items:center;gap:12px}
+.launch-card a.route-link{color:#bae6fd;text-decoration:none;font-weight:600;font-size:12px}
+.launch-card a.route-link:hover{text-decoration:underline}
 .inline-form{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-#toast{position:fixed;bottom:16px;right:16px;background:var(--acc);color:#0d0f14;padding:8px 14px;border-radius:8px;font-weight:600;display:none;z-index:50}
+#toast{position:fixed;bottom:16px;right:16px;background:rgba(192,132,252,0.92);color:#0f172a;padding:8px 14px;border-radius:10px;font-weight:700;display:none;z-index:50;text-shadow:none}
+.hidden{display:none!important}
 </style></head><body>
+<div id="bg-wallpaper" class="bg-wallpaper"></div>
+<div id="bg-scrim" class="bg-scrim"></div>
 <header>
-  <div class="brand"><b>SexOS</b> Server Workspace <span id="host-pill" class="pill acc">...</span></div>
+  <div class="brand">
+    <img src="/assets/server-wallpapers/xaebia-logo.png" alt="Xaebia" class="brand-logo">
+    <span><b>SexOS</b> Server Workspace</span>
+    <span id="host-pill" class="pill acc">zima</span>
+  </div>
   <span id="sse-pill" class="pill">SSE: connecting</span>
   <span id="doc-pill" class="pill">doctor: ...</span>
   <span id="backend-pill" class="pill">backend: ...</span>
   <div class="spacer"></div>
+  <button onclick="toggleWallpaperPanel()" id="wp-btn" title="Customize or toggle background wallpaper">Wallpaper</button>
   <button onclick="setMultipassToken()" id="auth-btn" title="Configure Multipass Bearer Token">Auth</button>
   <button onclick="switchPreset('zima')">Preset: zima</button>
   <button onclick="switchPreset('narwal')">Preset: narwal</button>
@@ -1605,8 +1783,150 @@ th{color:var(--mut);font-weight:600;font-size:11.5px;text-transform:uppercase}
   <button data-tab="terminal" onclick="showTab('terminal')">Web Terminal</button>
 </nav>
 <main>
+  <!-- COLLAPSIBLE BACKGROUND & GLASS CUSTOMIZER -->
+  <section id="wp-drawer" class="wp-drawer glass-widget" aria-label="Wallpaper and Glass Controls">
+    <div class="wp-group">
+      <button id="wp-toggle" onclick="toggleWallpaperBg()">Wallpaper: ON</button>
+      <button onclick="switchPreset('zima')">Zima</button>
+      <button onclick="switchPreset('narwal')">Narwal</button>
+    </div>
+    <div class="wp-group">
+      <label for="wp-glass-alpha">Glass</label>
+      <input id="wp-glass-alpha" type="range" min="4" max="22" value="8" oninput="updateGlassStyle()">
+    </div>
+    <div class="wp-group">
+      <label for="wp-glass-blur">Blur</label>
+      <input id="wp-glass-blur" type="range" min="16" max="30" value="18" oninput="updateGlassStyle()">
+    </div>
+    <div class="wp-group">
+      <label for="wp-bg-blur">BG Blur</label>
+      <input id="wp-bg-blur" type="range" min="0" max="16" value="0" oninput="updateGlassStyle()">
+    </div>
+    <div class="wp-group" style="flex:1;min-width:220px">
+      <input id="wp-custom-url" placeholder="Custom wallpaper URL or data:image/..." style="flex:1;min-width:140px">
+      <button onclick="applyCustomWallpaperUrl()">Apply</button>
+      <label class="pill" style="cursor:pointer">Upload<input id="wp-file" type="file" accept="image/*" style="display:none" onchange="uploadWallpaperFile(this)"></label>
+      <button onclick="resetWallpaper()">Reset</button>
+    </div>
+  </section>
+
+  <!-- FLOATING SEARCH BAR -->
+  <div class="search-bar glass-widget">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+    <input id="global-search" type="search" placeholder="Search engines, routes, apps, or sv commands (e.g. sex-vault, *.zima.lan, sv status)..." oninput="applyGlobalSearch()" onkeydown="searchKey(event)">
+    <span class="pill acc" id="preset-badge">preset: zima</span>
+  </div>
+
   <!-- TAB 1: OVERVIEW & ENGINES -->
   <div id="tab-overview" class="tab-panel active">
+    <div class="hero-hud">
+      <!-- FLOATING GLASSY CLOCK & SEXOS DREAMROOT MAYAN CALENDAR -->
+      <section class="clock-widget glass-widget" aria-label="Dreamroot Mayan Clock">
+        <div class="clock-top">
+          <div>
+            <div class="clock-time" id="clock-time">--:--:--</div>
+            <div class="clock-date" id="clock-date">Loading local time...</div>
+          </div>
+          <span class="pill" id="uptime-pill">uptime --</span>
+        </div>
+        <div class="maya-head">
+          <span>SexOS Dreamroot Mayan Calendar</span>
+          <span class="mono">GMT 584283</span>
+        </div>
+        <div class="maya-row">
+          <span class="pill acc mono" id="maya-lc">Long Count 13.0.14.2.10</span>
+          <span class="pill" id="maya-tz">Tzolk'in 11 Ok</span>
+          <span class="pill" id="maya-hb">Haab' 3 Mak</span>
+        </div>
+      </section>
+
+      <!-- 4 NEON HEALTH RINGS -->
+      <section class="rings-widget glass-widget" aria-label="Neon Health Rings">
+        <div class="ring-card">
+          <div class="ring-wrap">
+            <svg viewBox="0 0 84 84" width="78" height="78"><circle class="ring-track" cx="42" cy="42" r="34"/><circle id="ring-cpu" class="ring-fill" cx="42" cy="42" r="34" stroke="#00e5ff" stroke-dasharray="213.6" stroke-dashoffset="160"/></svg>
+            <span class="ring-val" id="val-cpu" style="color:#00e5ff">25%</span>
+          </div>
+          <span class="ring-lbl">CPU</span>
+          <span class="ring-sub" id="sub-cpu">0 cores</span>
+        </div>
+        <div class="ring-card">
+          <div class="ring-wrap">
+            <svg viewBox="0 0 84 84" width="78" height="78"><circle class="ring-track" cx="42" cy="42" r="34"/><circle id="ring-mem" class="ring-fill" cx="42" cy="42" r="34" stroke="#ff00ff" stroke-dasharray="213.6" stroke-dashoffset="128"/></svg>
+            <span class="ring-val" id="val-mem" style="color:#ff00ff">40%</span>
+          </div>
+          <span class="ring-lbl">Memory</span>
+          <span class="ring-sub" id="sub-mem">Denim RAM</span>
+        </div>
+        <div class="ring-card">
+          <div class="ring-wrap">
+            <svg viewBox="0 0 84 84" width="78" height="78"><circle class="ring-track" cx="42" cy="42" r="34"/><circle id="ring-temp" class="ring-fill" cx="42" cy="42" r="34" stroke="#ff9100" stroke-dasharray="213.6" stroke-dashoffset="120"/></svg>
+            <span class="ring-val" id="val-temp" style="color:#ff9100">38&deg;C</span>
+          </div>
+          <span class="ring-lbl">Temp</span>
+          <span class="ring-sub" id="sub-temp">NVMe SMART</span>
+        </div>
+        <div class="ring-card">
+          <div class="ring-wrap">
+            <svg viewBox="0 0 84 84" width="78" height="78"><circle class="ring-track" cx="42" cy="42" r="34"/><circle id="ring-gpu" class="ring-fill" cx="42" cy="42" r="34" stroke="#00ff88" stroke-dasharray="213.6" stroke-dashoffset="54"/></svg>
+            <span class="ring-val" id="val-gpu" style="color:#00ff88">3.4x</span>
+          </div>
+          <span class="ring-lbl">GPU / Denim</span>
+          <span class="ring-sub" id="sub-gpu">VA-API + Slab</span>
+        </div>
+      </section>
+    </div>
+
+    <!-- MINIMAL SYMBOLIC VECTOR APP DOCK -->
+    <section class="app-dock glass-widget" aria-label="Symbolic App Dock">
+      <div class="dock-head">
+        <span>Symbolic Quick-Launch Dock</span>
+        <small id="dock-sub">Direct engine routes &amp; workspace shortcuts</small>
+      </div>
+      <div class="dock-row" id="app-dock-row">
+        <a class="launch-btn" data-eng="sex-media-srv" href="#launch" onclick="openDockEngine('sex-media-srv',event)" title="Media Streaming">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="3"/><polygon points="10,8 16,11 10,14" fill="currentColor" stroke="none"/><line x1="8" y1="21" x2="16" y2="21"/></svg>
+          <span>Media</span>
+          <small>sex-media-srv</small>
+        </a>
+        <a class="launch-btn" data-eng="sex-acquire" href="#launch" onclick="openDockEngine('sex-acquire',event)" title="Acquire Automation">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 11 12 16 17 11"/><rect x="4" y="18" width="16" height="3" rx="1.5"/></svg>
+          <span>Acquire</span>
+          <small>sex-acquire</small>
+        </a>
+        <a class="launch-btn" data-eng="sex-vault" href="#launch" onclick="openDockEngine('sex-vault',event)" title="Vault Cloud &amp; Photos">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.7 4 4 0 0 0 7 18z"/></svg>
+          <span>Vault</span>
+          <small>sex-vault</small>
+        </a>
+        <a class="launch-btn" data-eng="sex-edge" href="#launch" onclick="openDockEngine('sex-edge',event)" title="Edge Proxy &amp; SSO">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><line x1="3" y1="12" x2="21" y2="12"/></svg>
+          <span>Edge</span>
+          <small>sex-edge</small>
+        </a>
+        <a class="launch-btn" data-eng="sex-agent" href="#launch" onclick="openDockEngine('sex-agent',event)" title="Agent &amp; Local AI">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="3"/><circle cx="12" cy="12" r="2.5"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/></svg>
+          <span>Agent</span>
+          <small>sex-agent</small>
+        </a>
+        <a class="launch-btn" data-eng="sex-comms" href="#launch" onclick="openDockEngine('sex-comms',event)" title="Comms &amp; SFU">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4v-4H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></svg>
+          <span>Comms</span>
+          <small>sex-comms</small>
+        </a>
+        <button class="launch-btn" onclick="showTab('fleet')" title="Fleet Peers">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="4" width="7" height="6" rx="1.5"/><rect x="8.5" y="14" width="7" height="6" rx="1.5"/><line x1="6.5" y1="10" x2="12" y2="14"/><line x1="17.5" y1="10" x2="12" y2="14"/></svg>
+          <span>Fleet</span>
+          <small>zima &harr; narwal</small>
+        </button>
+        <button class="launch-btn" onclick="showTab('terminal')" title="Web Terminal">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><polyline points="7 10 10 13 7 16"/><line x1="12" y1="16" x2="17" y2="16"/></svg>
+          <span>Terminal</span>
+          <small>sv shell</small>
+        </button>
+      </div>
+    </section>
+
     <div class="kpis" id="kpis"></div>
     <section>
       <h2><span>PKU-Isolated Server Engines</span><span id="eng-summary"></span></h2>
@@ -1707,8 +2027,8 @@ th{color:var(--mut);font-weight:600;font-size:11.5px;text-transform:uppercase}
   <!-- TAB 4: QUICK-LAUNCH -->
   <div id="tab-launch" class="tab-panel">
     <section>
-      <h2><span>Media, Acquire &amp; Cloud Services Quick-Launch</span></h2>
-      <div class="grid" id="launch-grid"></div>
+      <h2><span>Media, Acquire, Cloud &amp; Edge Symbolic App Launcher</span></h2>
+      <div class="launch-grid-sym" id="launch-grid"></div>
     </section>
   </div>
 
@@ -1744,7 +2064,7 @@ th{color:var(--mut);font-weight:600;font-size:11.5px;text-transform:uppercase}
       </div>
       <div id="term-out" class="term-out">SexOS Server Workspace Web Terminal ready. Type 'sv help' or click a quick command above.</div>
       <div class="term-row">
-        <span id="term-prompt" class="mono" style="color:var(--acc)">sv&gt;</span>
+        <span id="term-prompt" class="mono" style="color:#e9d5ff">sv&gt;</span>
         <input id="term-in" placeholder="sv status" onkeydown="termKey(event)">
         <button class="primary" onclick="submitTerm()">Run</button>
       </div>
@@ -1755,14 +2075,121 @@ th{color:var(--mut);font-weight:600;font-size:11.5px;text-transform:uppercase}
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
-let activeTab="overview", termHist=[], termIdx=-1;
+const INITIAL_PRESET="zima";
+let activeTab="overview", termHist=[], termIdx=-1, activePreset=INITIAL_PRESET, customWallpaper=null, wallpaperEnabled=true;
+const TZOLKIN_NAMES=["Imix","Ik'","Ak'bal","K'an","Chikchan","Kimi","Manik'","Lamat","Muluk","Ok","Chuwen","Eb","Ben","Ix","Men","Kib","Kaban","Etz'nab","Kawak","Ajaw"];
+const HAAB_MONTHS=["Pop","Wo'","Sip","Sotz'","Sek","Xul","Yaxk'in","Mol","Ch'en","Yax","Sak'","Keh","Mak","K'ank'in","Muwan","Pax","K'ayab","Kumk'u","Wayeb'"];
+const UNIX_EPOCH_LONG_COUNT_DAYS=1856305; // JDN 2440588 - GMT 584283
+
+function computeDreamrootMayan(d){
+  const unixDay=Math.floor(Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())/86400000);
+  const days=unixDay+UNIX_EPOCH_LONG_COUNT_DAYS;
+  const mod=(n,m)=>((n%m)+m)%m;
+  const baktun=Math.floor(days/144000);
+  const katun=Math.floor(mod(days,144000)/7200);
+  const tun=Math.floor(mod(days,7200)/360);
+  const winal=Math.floor(mod(days,360)/20);
+  const kin=mod(days,20);
+  const tzNum=mod(days+3,13)+1;
+  const tzName=TZOLKIN_NAMES[mod(days+19,20)];
+  const haabAt=mod(days+348,365);
+  const haabDay=haabAt%20;
+  const haabMonth=HAAB_MONTHS[Math.floor(haabAt/20)];
+  return {
+    longCount:`${baktun}.${katun}.${tun}.${winal}.${kin}`,
+    tzolkin:`${tzNum} ${tzName}`,
+    haab:`${haabDay} ${haabMonth}`
+  };
+}
+function updateDreamrootClock(){
+  const now=new Date();
+  $("clock-time").textContent=now.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+  $("clock-date").textContent=now.toLocaleDateString([],{weekday:"short",year:"numeric",month:"short",day:"numeric"});
+  const m=computeDreamrootMayan(now);
+  $("maya-lc").textContent="Long Count "+m.longCount;
+  $("maya-tz").textContent="Tzolk'in "+m.tzolkin;
+  $("maya-hb").textContent="Haab' "+m.haab;
+}
+function setRing(id,pct){
+  const circ=213.628;
+  const clamped=Math.max(0,Math.min(100,pct));
+  $(id).style.strokeDashoffset=(circ*(1-clamped/100)).toFixed(1);
+}
+function applyWallpaperUrl(url){
+  const el=$("bg-wallpaper");
+  if(!wallpaperEnabled){el.style.backgroundImage="none";return}
+  el.style.backgroundImage=`url('${url}')`;
+}
+function syncPresetWallpaper(hostname,profile){
+  const next=(String(hostname).toLowerCase()==="narwal"||String(profile).toLowerCase()==="vps")?"narwal":"zima";
+  activePreset=next;
+  document.documentElement.setAttribute("data-preset",next);
+  $("preset-badge").textContent="preset: "+next;
+  if(!customWallpaper){
+    applyWallpaperUrl(`/assets/server-wallpapers/${next}-homarr-bg.webp`);
+  }
+}
+function toggleWallpaperPanel(){$("wp-drawer").classList.toggle("open")}
+function toggleWallpaperBg(){
+  wallpaperEnabled=!wallpaperEnabled;
+  $("wp-toggle").textContent="Wallpaper: "+(wallpaperEnabled?"ON":"OFF");
+  applyWallpaperUrl(customWallpaper||`/assets/server-wallpapers/${activePreset}-homarr-bg.webp`);
+}
+function updateGlassStyle(){
+  const alpha=Math.min(22,Math.max(4,Number($("wp-glass-alpha").value||8)))/100;
+  const blurPx=Math.min(30,Math.max(16,Number($("wp-glass-blur").value||18)));
+  const bgBlur=Math.min(16,Math.max(0,Number($("wp-bg-blur").value||0)));
+  document.documentElement.style.setProperty("--glass",`rgba(255,255,255,${alpha.toFixed(2)})`);
+  $("bg-wallpaper").style.filter=bgBlur>0?`blur(${bgBlur}px)`:"none";
+  document.querySelectorAll(".glass-widget,.tile,.kpi,.box,.launch-btn,.launch-card,.clock-widget,.search-bar,.rings-widget").forEach(el=>{
+    el.style.backdropFilter=`blur(${blurPx}px) saturate(140%)`;
+    el.style.webkitBackdropFilter=`blur(${blurPx}px) saturate(140%)`;
+  });
+}
+function applyCustomWallpaperUrl(){
+  const u=$("wp-custom-url").value.trim();
+  if(!u)return;
+  customWallpaper=u;wallpaperEnabled=true;$("wp-toggle").textContent="Wallpaper: ON";
+  applyWallpaperUrl(u);toast("Applied custom wallpaper");
+}
+function uploadWallpaperFile(inp){
+  const f=inp.files&&inp.files[0];if(!f)return;
+  const r=new FileReader();
+  r.onload=()=>{if(typeof r.result==="string"){customWallpaper=r.result;wallpaperEnabled=true;$("wp-toggle").textContent="Wallpaper: ON";applyWallpaperUrl(r.result);toast("Loaded local wallpaper")}};
+  r.readAsDataURL(f);
+}
+function resetWallpaper(){
+  customWallpaper=null;wallpaperEnabled=true;$("wp-toggle").textContent="Wallpaper: ON";$("wp-custom-url").value="";
+  $("wp-glass-alpha").value=8;$("wp-glass-blur").value=18;$("wp-bg-blur").value=0;
+  updateGlassStyle();applyWallpaperUrl(`/assets/server-wallpapers/${activePreset}-homarr-bg.webp`);toast("Reset wallpaper & glass");
+}
+function applyGlobalSearch(){
+  const q=($("global-search").value||"").trim().toLowerCase();
+  document.querySelectorAll("#engines .tile, #app-dock-row .launch-btn, #launch-grid .launch-card, #routes tr").forEach(el=>{
+    el.classList.toggle("hidden",Boolean(q)&&!el.textContent.toLowerCase().includes(q));
+  });
+}
+function searchKey(e){
+  if(e.key==="Enter"){
+    const q=$("global-search").value.trim();
+    if(q.startsWith("sv ")){showTab("terminal");runTermCmd(q)}
+  }
+}
+function openDockEngine(eng,ev){
+  if(ev)ev.preventDefault();
+  showTab("launch");
+  const card=document.querySelector(`#launch-grid [data-eng="${eng}"]`);
+  if(card)card.scrollIntoView({behavior:"smooth",block:"center"});
+}
+
 function authToken(){return sessionStorage.getItem("sex_ops_token")||""}
 function authHeaders(extra){const h=Object.assign({},extra||{});const t=authToken();if(t)h["Authorization"]="Bearer "+t;return h}
 function setMultipassToken(){const t=prompt("Enter Leeloo Multipass / Shibari Bearer token (blank to clear):",authToken());if(t!==null){sessionStorage.setItem("sex_ops_token",t.trim());toast(t.trim()?"Multipass token saved":"Token cleared");refresh();}}
 function toast(msg){const t=$("toast");t.textContent=msg;t.style.display="block";clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display="none",2600)}
 function mib(kib){return (kib/1024).toFixed(1)+" MiB"}
 function gib(bytes){return (bytes/1073741824).toFixed(2)+" GiB"}
-function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function jsAttr(s){return esc(String(s).replace(/\\/g,"\\\\").replace(/'/g,"\\'").replace(/\r/g,"").replace(/\n/g,""))}
 function stateCls(s){return (s==="Healthy"||s==="Online"||s==="Mounted"||s==="Succeeded"||s==="Verified")?"ok":(s==="Degraded"||s==="Backoff"||s==="Hotswapping"||s==="Staged"||s==="RollingOut"||s==="Reconnecting")?"warn":(s==="Quarantined"||s==="Failed"||s==="Unreachable"||s==="Unmounted")?"err":""}
 async function apiGet(url){const r=await fetch(url,{headers:authHeaders()});if(r.status===401){toast("401: Multipass token required (click Auth)");throw new Error("401")}if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
 async function post(url,body){const r=await fetch(url,{method:"POST",headers:authHeaders({"Content-Type":"application/json"}),body:body?JSON.stringify(body):"{}"});if(r.status===401){toast("401: Multipass token required (click Auth)");throw new Error("401")}if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
@@ -1784,12 +2211,37 @@ async function refresh(){
     $("term-prompt").textContent="sv("+st.hostname+")>";
     $("backend-pill").textContent="backend: "+backend.name;
     const dp=$("doc-pill");dp.textContent=st.doctor_healthy?"doctor: OK":"doctor: "+st.doctor_findings+" issue(s)";dp.className="pill "+(st.doctor_healthy?"ok":"warn");
+    syncPresetWallpaper(st.hostname,st.profile);
+    renderRings(st);
     renderOverview(st,engs,plan,routes,collar,snaps);
     renderFleet(fleet);
     renderNetwork(net);
     renderQuickLaunch(engs,routes);
+    applyGlobalSearch();
     if(activeTab==="logs")loadLogs();
   }catch(e){}
+}
+function renderRings(st){
+  const cpuPct=st.cpu_usage_pct_x10/10;
+  setRing("ring-cpu",cpuPct);
+  $("val-cpu").textContent=cpuPct.toFixed(0)+"%";
+  $("sub-cpu").textContent=st.cpu_cores+" cores";
+
+  const memPct=st.ram_total_mib>0?(st.ram_resident_kib/(st.ram_total_mib*1024))*100:0;
+  setRing("ring-mem",memPct);
+  $("val-mem").textContent=memPct.toFixed(0)+"%";
+  $("sub-mem").textContent=mib(st.ram_resident_kib);
+
+  const maxTemp=(st.disks&&st.disks.length)?Math.max(...st.disks.map(d=>d.temp_c||0)):34;
+  setRing("ring-temp",(maxTemp/85)*100);
+  $("val-temp").textContent=maxTemp+"°C";
+  $("sub-temp")&&( $("sub-temp").textContent=(st.disks&&st.disks.length?st.disks[0].protocol:"NVMe")+" SMART" );
+
+  const ratio=st.denim_ratio_x100/100;
+  setRing("ring-gpu",Math.min(100,(ratio/5)*100));
+  $("val-gpu").textContent=ratio.toFixed(1)+"x";
+  $("sub-gpu").textContent=st.engines_healthy+"/"+st.engines_enabled+" healthy";
+  $("uptime-pill").textContent="uptime "+Math.floor(st.uptime_secs/3600)+"h";
 }
 function renderOverview(st,engs,plan,routes,collar,snaps){
   $("kpis").innerHTML=[
@@ -1817,12 +2269,12 @@ function renderOverview(st,engs,plan,routes,collar,snaps){
         <div class="bar"><div class="bar-active" style="width:${actPct}%"></div><div class="bar-slab" style="width:${slabPct}%"></div></div>
       </div>
       <div class="actions">
-        <button onclick="engAct('${esc(e.name)}','start')">Start</button>
-        <button onclick="engAct('${esc(e.name)}','stop')">Stop</button>
-        <button onclick="engAct('${esc(e.name)}','restart')">Restart</button>
-        <button onclick="engAct('${esc(e.name)}','toggle')">${e.enabled?"Disable":"Enable"}</button>
-        <button onclick="engAct('${esc(e.name)}','hotswap')">Hotswap</button>
-        <select onchange="setDenim('${esc(e.name)}',this.value)">
+        <button onclick="engAct('${jsAttr(e.name)}','start')">Start</button>
+        <button onclick="engAct('${jsAttr(e.name)}','stop')">Stop</button>
+        <button onclick="engAct('${jsAttr(e.name)}','restart')">Restart</button>
+        <button onclick="engAct('${jsAttr(e.name)}','toggle')">${e.enabled?"Disable":"Enable"}</button>
+        <button onclick="engAct('${jsAttr(e.name)}','hotswap')">Hotswap</button>
+        <select onchange="setDenim('${jsAttr(e.name)}',this.value)">
           ${["Pinned","Standard","AggressiveIdle","DeepFreeze"].map(p=>`<option ${p===e.denim_policy?"selected":""}>${p}</option>`).join("")}
         </select>
       </div>
@@ -1831,7 +2283,7 @@ function renderOverview(st,engs,plan,routes,collar,snaps){
   $("waves").innerHTML=(plan.waves||[]).map(w=>`<div class="wave"><b>Wave ${w.wave}</b>${w.engines.map(n=>`<div>${esc(n)}</div>`).join("")}</div>`).join("");
   $("routes").innerHTML=routes.map(r=>`<tr><td>${esc(r.host)}</td><td>${esc(r.engine)}</td><td class="mono">${esc(r.upstream)}</td><td>${esc(r.tls)}</td><td>${esc(r.auth)}</td></tr>`).join("");
   $("collar").innerHTML=collar.map(c=>`<tr><td>${esc(c.engine)}</td><td>PKEY_${c.pku_key}</td><td>${c.vpn_egress?esc(c.vpn_egress)+" ("+esc(c.kill_switch)+")":"direct"}</td><td>${c.capabilities.length}</td><td><span class="pill ${c.audit_ok?"ok":"err"}">${c.audit_ok?"OK":"WARN"}</span></td></tr>`).join("");
-  $("snaps").innerHTML=snaps.slice().reverse().map(s=>`<tr><td class="mono">${esc(s.id)}</td><td>${s.root_txg}</td><td>${esc(s.reason)}</td><td><button onclick="rollback('${esc(s.id)}')">Rollback</button></td></tr>`).join("");
+  $("snaps").innerHTML=snaps.slice().reverse().map(s=>`<tr><td class="mono">${esc(s.id)}</td><td>${s.root_txg}</td><td>${esc(s.reason)}</td><td><button onclick="rollback('${jsAttr(s.id)}')">Rollback</button></td></tr>`).join("");
 }
 function renderFleet(f){
   const s=f.summary;
@@ -1850,13 +2302,13 @@ function renderFleet(f){
     <td class="mono">${esc(m.id)}</td><td class="mono">${esc(m.source_node)}:${esc(m.source_export)}</td>
     <td class="mono">${esc(m.target_node)}:${esc(m.mount_point)}</td><td>${m.read_only?"ro":"rw"}</td>
     <td>${(m.latency_us/1000).toFixed(1)} ms</td><td><span class="pill ${stateCls(m.state)}">${esc(m.state)}</span></td>
-    <td class="actions"><button onclick="fleetAct('/api/v1/fleet/x9/${esc(m.id)}/remount','Remounted ${esc(m.id)}')">Remount</button><button onclick="fleetAct('/api/v1/fleet/x9/${esc(m.id)}/unmount','Unmounted ${esc(m.id)}')">Unmount</button></td>
+    <td class="actions"><button onclick="fleetAct('/api/v1/fleet/x9/${jsAttr(m.id)}/remount','Remounted ${jsAttr(m.id)}')">Remount</button><button onclick="fleetAct('/api/v1/fleet/x9/${jsAttr(m.id)}/unmount','Unmounted ${jsAttr(m.id)}')">Unmount</button></td>
   </tr>`).join("");
   $("replications").innerHTML=f.replications.map(r=>`<tr>
     <td class="mono">${esc(r.id)}</td><td class="mono">${esc(r.source_node)}:${esc(r.source_dataset)} &rarr; ${esc(r.target_node)}:${esc(r.target_dataset)}</td>
     <td class="mono">${esc(r.schedule)}</td><td class="mono">txg ${r.last_txg}</td><td>${gib(r.bytes_transferred)}</td>
     <td><span class="pill ${stateCls(r.state)}">${esc(r.state)}</span></td>
-    <td class="actions"><button onclick="fleetAct('/api/v1/fleet/replication/${esc(r.id)}/trigger','Synced ${esc(r.id)}')">Run Now</button><button onclick="fleetAct('/api/v1/fleet/replication/${esc(r.id)}/toggle','Toggled ${esc(r.id)}')">${r.enabled?"Pause":"Resume"}</button></td>
+    <td class="actions"><button onclick="fleetAct('/api/v1/fleet/replication/${jsAttr(r.id)}/trigger','Synced ${jsAttr(r.id)}')">Run Now</button><button onclick="fleetAct('/api/v1/fleet/replication/${jsAttr(r.id)}/toggle','Toggled ${jsAttr(r.id)}')">${r.enabled?"Pause":"Resume"}</button></td>
   </tr>`).join("");
   const o=f.ota;
   $("ota-sig").textContent=o.signature_verified?"Signed ("+o.signing_key_fingerprint+")":"UNVERIFIED";
@@ -1881,7 +2333,7 @@ function renderNetwork(net){
     ["Tailnet Nodes",net.nodes.filter(n=>n.online).length+" / "+net.nodes.length,"Leeloo Multipass + Headscale"],
     ["sexdns Queries",d.total_queries.toLocaleString(),"avg latency "+d.avg_latency_us+" us"],
     ["AdBlock Blocked",d.blocked_queries.toLocaleString(),(d.block_rate_pct_x10/10).toFixed(1)+"% block rate ("+(d.adblock_enabled?"ON":"OFF")+")"],
-    ["Custom Rewrites",net.rewrites.length,"*.zima.lan & *.narwallagram.com"]
+    ["Custom Rewrites",(d.rewrites||[]).length,"*.zima.lan & *.narwallagram.com"]
   ].map(k=>`<div class="kpi"><label>${k[0]}</label><strong>${esc(k[1])}</strong><small>${esc(k[2])}</small></div>`).join("");
   $("hs-nodes").innerHTML=net.nodes.map(n=>{
     const pending=n.advertised_routes.filter(r=>!n.approved_routes.includes(r));
@@ -1891,36 +2343,67 @@ function renderNetwork(net){
       <td class="mono">approved: ${esc(n.approved_routes.join(", ")||"-")}<br><small style="color:var(--mut)">adv: ${esc(n.advertised_routes.join(", ")||"-")}</small></td>
       <td><span class="pill ${n.exit_node_approved?"ok":""}">${n.exit_node_approved?"Approved":"Off"}</span></td>
       <td class="actions">
-        <button onclick="netAct('/api/v1/network/nodes/${esc(n.id)}/exit-node',{},'Toggled exit node on ${esc(n.hostname)}')">${n.exit_node_approved?"Disable Exit":"Approve Exit"}</button>
-        ${pending.map(r=>`<button class="primary" onclick="netAct('/api/v1/network/nodes/${esc(n.id)}/approve-route',{cidr:'${esc(r)}'},'Approved ${esc(r)}')">Approve ${esc(r)}</button>`).join("")}
+        <button onclick="netAct('/api/v1/network/nodes/${jsAttr(n.id)}/exit-node',{},'Toggled exit node on ${jsAttr(n.hostname)}')">${n.exit_node_approved?"Disable Exit":"Approve Exit"}</button>
+        ${pending.map(r=>`<button class="primary" onclick="netAct('/api/v1/network/nodes/${jsAttr(n.id)}/approve-route',{cidr:'${jsAttr(r)}'},'Approved ${jsAttr(r)}')">Approve ${esc(r)}</button>`).join("")}
       </td>
     </tr>`;
   }).join("");
   $("tok-list").innerHTML=net.tokens.slice().reverse().map(t=>`<div class="ev"><b>${esc(t.id)}</b> (${esc(t.user)})<br>Wink: ${esc(t.wink_uri)}<br>Key: ${esc(t.token)}</div>`).join("")||'<small style="color:var(--mut)">No active join tokens generated yet.</small>';
-  $("acl-rows").innerHTML=net.acls.map(a=>`<tr><td class="mono">${esc(a.id)}</td><td><span class="pill ${a.action==="allow"?"ok":"err"}">${esc(a.action)}</span></td><td class="mono">${esc(a.src.join(","))}</td><td class="mono">${esc(a.dst.join(","))}</td><td><button onclick="netAct('/api/v1/network/acls/${esc(a.id)}/delete',{},'Deleted ${esc(a.id)}')">Del</button></td></tr>`).join("");
+  $("acl-rows").innerHTML=net.acls.map(a=>`<tr><td class="mono">${esc(a.id)}</td><td><span class="pill ${a.action==="allow"?"ok":"err"}">${esc(a.action)}</span></td><td class="mono">${esc(a.src.join(","))}</td><td class="mono">${esc(a.dst.join(","))}</td><td><button onclick="netAct('/api/v1/network/acls/${jsAttr(a.id)}/delete',{},'Deleted ${jsAttr(a.id)}')">Del</button></td></tr>`).join("");
   $("adblock-toggle").textContent=d.adblock_enabled?"AdBlock: ON":"AdBlock: OFF";
-  $("dns-lists").innerHTML=d.blocklists.map(b=>`<tr><td>${esc(b.name)}</td><td>${b.entries.toLocaleString()}</td><td>${b.hits.toLocaleString()}</td><td><span class="pill ${b.enabled?"ok":"warn"}">${b.enabled?"Enabled":"Paused"}</span></td><td><button onclick="netAct('/api/v1/network/dns/blocklists/${esc(b.id)}/toggle',{},'Toggled ${esc(b.name)}')">${b.enabled?"Pause":"Enable"}</button></td></tr>`).join("");
-  $("dns-rewrites").innerHTML=d.rewrites.map(r=>`<tr><td class="mono">${esc(r.pattern)}</td><td class="mono">${esc(r.target)}</td><td>${esc(r.record_type)}</td><td><button onclick="netAct('/api/v1/network/dns/rewrites/${esc(r.id)}/delete',{},'Removed ${esc(r.pattern)}')">Del</button></td></tr>`).join("");
+  $("dns-lists").innerHTML=d.blocklists.map(b=>`<tr><td>${esc(b.name)}</td><td>${b.entries.toLocaleString()}</td><td>${b.hits.toLocaleString()}</td><td><span class="pill ${b.enabled?"ok":"warn"}">${b.enabled?"Enabled":"Paused"}</span></td><td><button onclick="netAct('/api/v1/network/dns/blocklists/${jsAttr(b.id)}/toggle',{},'Toggled ${jsAttr(b.name)}')">${b.enabled?"Pause":"Enable"}</button></td></tr>`).join("");
+  $("dns-rewrites").innerHTML=d.rewrites.map(r=>`<tr><td class="mono">${esc(r.pattern)}</td><td class="mono">${esc(r.target)}</td><td>${esc(r.record_type)}</td><td><button onclick="netAct('/api/v1/network/dns/rewrites/${jsAttr(r.id)}/delete',{},'Removed ${jsAttr(r.pattern)}')">Del</button></td></tr>`).join("");
+}
+function svgIcon(kind){
+  const icons={
+    "sex-media-srv":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="3"/><polygon points="10,8 16,11 10,14" fill="currentColor" stroke="none"/><line x1="8" y1="21" x2="16" y2="21"/></svg>',
+    "sex-acquire":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 11 12 16 17 11"/><rect x="4" y="18" width="16" height="3" rx="1.5"/></svg>',
+    "sex-vault":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.7 4 4 0 0 0 7 18z"/></svg>',
+    "sex-edge":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><line x1="3" y1="12" x2="21" y2="12"/></svg>',
+    "sex-agent":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="3"/><circle cx="12" cy="12" r="2.5"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/></svg>',
+    "sex-comms":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4v-4H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></svg>'
+  };
+  return icons[kind]||icons["sex-edge"];
 }
 function renderQuickLaunch(engs,routes){
   const byEng={};routes.forEach(r=>{(byEng[r.engine]=byEng[r.engine]||[]).push(r)});
   const catalog=[
-    {eng:"sex-media-srv",cat:"Media",title:"SexOS Media & Fin Streaming",blurb:"Hardware-transcoded 4K HDR library & live TV"},
-    {eng:"sex-acquire",cat:"Acquire",title:"Acquire (Torrent / Arr Automation)",blurb:"Strict VPN kill-switch downloads & media indexing"},
-    {eng:"sex-vault",cat:"Cloud",title:"SexOS Cloud, Files & Photos",blurb:"SEXFS2 CoW drive, Immich-class photos & WebDAV"},
-    {eng:"sex-edge",cat:"Edge",title:"Edge Reverse Proxy & Shibari SSO",blurb:"Zero-copy ACME TLS ingress & Multipass auth"},
-    {eng:"sex-agent",cat:"AI / Ops",title:"SexOS Agent & Local Inference",blurb:"Autonomous maintenance & local LLM runner"},
-    {eng:"sex-comms",cat:"Comms",title:"Self-Hosted Comms & Mail",blurb:"Encrypted chat, voice & federation gateway"}
+    {eng:"sex-media-srv",cat:"Media",short:"Media",title:"SexOS Media & Fin Streaming",blurb:"Hardware-transcoded 4K HDR library & live TV"},
+    {eng:"sex-acquire",cat:"Acquire",short:"Acquire",title:"Acquire (Torrent / Arr Automation)",blurb:"Strict VPN kill-switch downloads & media indexing"},
+    {eng:"sex-vault",cat:"Cloud",short:"Vault",title:"SexOS Cloud, Files & Photos",blurb:"SEXFS2 CoW drive, Immich-class photos & WebDAV"},
+    {eng:"sex-edge",cat:"Edge",short:"Edge",title:"Edge Reverse Proxy & Shibari SSO",blurb:"Zero-copy ACME TLS ingress & Multipass auth"},
+    {eng:"sex-agent",cat:"AI / Ops",short:"Agent",title:"SexOS Agent & Local Inference",blurb:"Autonomous maintenance & local LLM runner"},
+    {eng:"sex-comms",cat:"Comms",short:"Comms",title:"Self-Hosted Comms & Mail",blurb:"Encrypted chat, voice & federation gateway"}
   ];
+  document.querySelectorAll("#app-dock-row a.launch-btn").forEach(btn=>{
+    const eng=btn.dataset.eng;
+    const rs=byEng[eng]||[];
+    if(rs.length){
+      btn.href="https://"+rs[0].host;
+      btn.target="_blank";
+      btn.rel="noreferrer";
+      btn.onclick=null;
+    }
+  });
   $("launch-grid").innerHTML=catalog.map(c=>{
     const e=engs.find(x=>x.name===c.eng);
     const rs=byEng[c.eng]||[];
     const st=e?e.state:"Stopped";
-    return `<div class="launch-card">
+    const primaryUrl=rs.length?("https://"+esc(rs[0].host)):"#overview";
+    const primaryTarget=rs.length?' target="_blank" rel="noreferrer"':"";
+    return `<div class="launch-card" data-eng="${esc(c.eng)}">
       <div class="tile-head"><span class="pill acc">${c.cat}</span><span class="pill ${stateCls(st)}">${esc(st)}</span></div>
-      <div class="tile-name">${c.title}</div>
-      <div class="desc">${c.blurb}</div>
-      <div class="meta">${rs.map(r=>`<a href="https://${esc(r.host)}" target="_blank" rel="noreferrer">https://${esc(r.host)} &nearr;</a>`).join(" &middot; ")||'<small style="color:var(--mut)">No public route declared</small>'}</div>
+      <div class="launch-card-top">
+        <a class="launch-btn" href="${primaryUrl}"${primaryTarget} title="${esc(c.title)}">
+          ${svgIcon(c.eng)}
+          <span>${esc(c.short)}</span>
+        </a>
+        <div>
+          <div class="tile-name">${c.title}</div>
+          <div class="desc">${c.blurb}</div>
+        </div>
+      </div>
+      <div class="meta">${rs.map(r=>`<a class="route-link" href="https://${esc(r.host)}" target="_blank" rel="noreferrer">https://${esc(r.host)} &nearr;</a>`).join(" &middot; ")||'<small style="color:var(--mut)">No public route declared</small>'}</div>
     </div>`;
   }).join("");
 }
@@ -1956,7 +2439,7 @@ function termKey(e){
 function clearTerm(){$("term-out").textContent=""}
 async function engAct(n,a){await post(`/api/v1/engines/${n}/${a}`);toast(`${n}: ${a}`);refresh()}
 async function setDenim(n,p){await post(`/api/v1/engines/${n}/denim`,{policy:p});toast(`${n}: Denim=${p}`);refresh()}
-async function switchPreset(p){await post(`/api/v1/preset/${p}`);toast(`Loaded preset ${p}`);refresh()}
+async function switchPreset(p){await post(`/api/v1/preset/${p}`);customWallpaper=null;toast(`Loaded preset ${p}`);refresh()}
 async function runDoctor(){const d=await apiGet("/api/v1/doctor");toast(d.healthy?"sv doctor: all checks passed":"sv doctor: "+d.findings.length+" finding(s)");refresh()}
 async function runFix(){const f=await post("/api/v1/doctor/fix");toast("sv fix: "+f.actions_taken.length+" action(s)");refresh()}
 async function createSnapshot(){const s=await post("/api/v1/snapshots",{reason:"webui-manual"});toast("Snapshot "+s.id);refresh()}
@@ -1982,6 +2465,7 @@ function addEv(kind,msg){
   const box=$("events");const d=document.createElement("div");d.className="ev";d.textContent=`[${kind}] ${msg}`;
   box.prepend(d);while(box.children.length>40)box.removeChild(box.lastChild);
 }
+updateDreamrootClock();setInterval(updateDreamrootClock,1000);
 refresh();connectSSE();setInterval(refresh,5000);
 </script></body></html>
 "##;

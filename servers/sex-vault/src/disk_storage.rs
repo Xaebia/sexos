@@ -97,6 +97,11 @@ impl DiskObjectStorage {
         if rel.as_os_str().is_empty() {
             return Err(S3Error::NoSuchKey);
         }
+        if let Some(s) = rel.to_str() {
+            if s.ends_with(META_SUFFIX) || s.to_ascii_lowercase().ends_with(META_SUFFIX) {
+                return Err(S3Error::AccessDenied);
+            }
+        }
         Ok(rel)
     }
 
@@ -581,7 +586,7 @@ mod tests {
         }
 
         // Re-open from disk and verify persistence + range GET + ListObjectsV2 + path traversal guard
-        let store = DiskObjectStorage::open(&root).unwrap();
+        let mut store = DiskObjectStorage::open(&root).unwrap();
         assert!(store.bucket_exists("cloud"));
         let slice = store
             .get_object("cloud", "docs/hello.txt", Some("bytes=4-7"))
@@ -606,9 +611,22 @@ mod tests {
             .unwrap();
         assert_eq!(list.common_prefixes, vec!["docs/", "video/"]);
 
-        // Path traversal rejected
+        // Path traversal and .sexvault.meta sidecar overwrite rejected
         assert_eq!(
             store.get_object("cloud", "../etc/passwd", None).unwrap_err(),
+            S3Error::AccessDenied
+        );
+        assert_eq!(
+            store
+                .put_object(
+                    "cloud",
+                    "docs/hello.txt.sexvault.meta",
+                    "text/plain",
+                    BTreeMap::new(),
+                    b"content_type=text/html\n".to_vec(),
+                    4_000,
+                )
+                .unwrap_err(),
             S3Error::AccessDenied
         );
 

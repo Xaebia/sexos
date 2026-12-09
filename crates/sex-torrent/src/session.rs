@@ -50,7 +50,7 @@ use crate::storage::{Allocation, BlockDone, DiskOp, LayoutError, ReadStart, Stor
 use crate::{InfoHashes, Millis, PeerAddr, PeerId};
 
 /// Checks a whole piece against the torrent's hashes.
-pub trait PieceVerifier {
+pub trait PieceVerifier: Send + Sync {
     fn verify(&self, piece: u32, data: &[u8]) -> bool;
 }
 

@@ -486,6 +486,16 @@ impl ServerManifest {
         let mut errors = Vec::new();
         if self.server.hostname.trim().is_empty() {
             errors.push(ManifestError::new(0, "[server].hostname must not be empty"));
+        } else if self
+            .server
+            .hostname
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | '\'' | '"' | '&') || c.is_control())
+        {
+            errors.push(ManifestError::new(
+                0,
+                "[server].hostname contains disallowed HTML/control characters",
+            ));
         }
         if self.server.ram_total_mib == 0 {
             errors.push(ManifestError::new(0, "[server].ram_total_mib must be > 0"));

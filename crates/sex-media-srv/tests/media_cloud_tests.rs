@@ -435,3 +435,25 @@ fn webui_dark_mode_tabs_watch_party_and_koito_endpoint() {
     assert_ne!(KindTag::Photo, KindTag::Document);
     let _ = UserId(1);
 }
+
+#[test]
+fn tier5_upload_and_cow_reflink_reject_arbitrary_or_traversal_paths() {
+    let mut srv = MediaServer::default();
+    let bad_upload = srv.handle(&HttpRequest::post(
+        "/api/v1/upload",
+        r#"{"filename":"probe.epub","path":"/etc/passwd","category":"book","size_bytes":26}"#,
+    ));
+    assert_eq!(bad_upload.status, 403);
+
+    let bad_trav = srv.handle(&HttpRequest::post(
+        "/api/v1/upload",
+        r#"{"filename":"../../etc/shadow","category":"book","size_bytes":26}"#,
+    ));
+    assert_eq!(bad_trav.status, 400);
+
+    let bad_cow = srv.handle(&HttpRequest::post(
+        "/api/v1/ingest/cow-reflink",
+        r#"{"dest_path":"/etc/passwd","inode":999,"size_bytes":128}"#,
+    ));
+    assert_eq!(bad_cow.status, 403);
+}

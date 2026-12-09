@@ -42,6 +42,8 @@ struct ServeConfig {
     dns_bind: String,
     admin_bind: String,
     multipass_secret: String,
+    explicit_multipass_secret: bool,
+    admin_token: Option<String>,
     lan_ip: Ipv4Addr,
 }
 
@@ -50,8 +52,12 @@ impl Default for ServeConfig {
         Self {
             http_bind: "0.0.0.0:8081".to_string(),
             dns_bind: "0.0.0.0:5353".to_string(),
-            admin_bind: "0.0.0.0:8082".to_string(),
+            admin_bind: "127.0.0.1:8082".to_string(),
             multipass_secret: "sex-edge-dev-multipass-secret".to_string(),
+            explicit_multipass_secret: false,
+            admin_token: std::env::var("SEX_EDGE_ADMIN_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty()),
             lan_ip: Ipv4Addr::new(127, 0, 0, 1),
         }
     }
@@ -60,10 +66,24 @@ impl Default for ServeConfig {
 struct DaemonState {
     engine: EdgeEngine,
     multipass: MultipassShibariVerifier,
+    admin_token: Option<String>,
+    multipass_secret: String,
+    explicit_multipass_secret: bool,
+    require_admin_auth: bool,
 }
 
 impl DaemonState {
     fn new(lan_ip: Ipv4Addr, multipass_secret: &str) -> Self {
+        Self::with_admin_policy(lan_ip, multipass_secret, false, None, false)
+    }
+
+    fn with_admin_policy(
+        lan_ip: Ipv4Addr,
+        multipass_secret: &str,
+        explicit_multipass_secret: bool,
+        admin_token: Option<String>,
+        require_admin_auth: bool,
+    ) -> Self {
         let mut engine = EdgeEngine::new(
             "https://acme-v02.api.letsencrypt.org/directory",
             "sex-edge-jwk-thumbprint",
@@ -97,8 +117,35 @@ impl DaemonState {
         let multipass = MultipassShibariVerifier::for_passport_xirtus(multipass_secret.as_bytes());
         multipass.set_now_ms(now_epoch_ms());
 
-        Self { engine, multipass }
+        Self {
+            engine,
+            multipass,
+            admin_token,
+            multipass_secret: multipass_secret.to_string(),
+            explicit_multipass_secret,
+            require_admin_auth,
+        }
     }
+}
+
+fn is_loopback_bind(bind: &str) -> bool {
+    let host = bind
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(bind)
+        .trim_matches(|c| c == '[' || c == ']');
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn normalize_bind(raw: &str) -> String {
@@ -143,6 +190,14 @@ fn parse_cli(args: &[String]) -> Result<Option<ServeConfig>, String> {
                 i += 1;
                 let v = args.get(i).ok_or("missing value for --multipass-secret")?;
                 cfg.multipass_secret = v.clone();
+                cfg.explicit_multipass_secret = true;
+            }
+            "--admin-token" | "--auth-token" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for --admin-token")?;
+                if !v.is_empty() {
+                    cfg.admin_token = Some(v.clone());
+                }
             }
             "--lan-ip" => {
                 i += 1;
@@ -183,9 +238,15 @@ fn main() {
         }
     };
 
-    let state = Arc::new(Mutex::new(DaemonState::new(
+    let require_admin_auth = cfg.admin_token.is_some()
+        || cfg.explicit_multipass_secret
+        || !is_loopback_bind(&cfg.admin_bind);
+    let state = Arc::new(Mutex::new(DaemonState::with_admin_policy(
         cfg.lan_ip,
         &cfg.multipass_secret,
+        cfg.explicit_multipass_secret,
+        cfg.admin_token.clone(),
+        require_admin_auth,
     )));
 
     let http_listener = TcpListener::bind(&cfg.http_bind).unwrap_or_else(|e| {
@@ -231,29 +292,40 @@ struct RawHttpRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<RawHttpRequest>> {
+struct HttpParseErr {
+    status: u16,
+    msg: &'static str,
+}
+
+fn read_http_request_checked(
+    stream: &mut TcpStream,
+) -> std::result::Result<Option<RawHttpRequest>, HttpParseErr> {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
         if let Some(pos) = find_crlfcrlf(&buf) {
+            if pos > MAX_HTTP_HEADER_BYTES {
+                return Err(HttpParseErr { status: 431, msg: "HTTP headers too large" });
+            }
             break pos;
         }
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "HTTP headers too large",
-            ));
+            return Err(HttpParseErr { status: 431, msg: "HTTP headers too large" });
         }
-        let n = stream.read(&mut tmp)?;
+        let n = stream.read(&mut tmp).map_err(|_| HttpParseErr { status: 400, msg: "read timeout or error" })?;
         if n == 0 {
-            return Ok(None);
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                Err(HttpParseErr { status: 400, msg: "incomplete HTTP headers" })
+            };
         }
         buf.extend_from_slice(&tmp[..n]);
     };
 
     let head_str = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF8 headers"))?;
+        .map_err(|_| HttpParseErr { status: 400, msg: "non-UTF8 headers" })?;
     let mut lines = head_str.split("\r\n");
     let req_line = lines.next().unwrap_or("");
     let mut rl_parts = req_line.split_whitespace();
@@ -261,29 +333,61 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<RawHttpRe
     let path = rl_parts.next().unwrap_or("/").to_string();
 
     let mut headers = Vec::new();
-    let mut content_len = 0usize;
+    let mut content_len: Option<usize> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_string();
             let val = v.trim().to_string();
+            if key.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(HttpParseErr { status: 501, msg: "Transfer-Encoding not supported" });
+            }
             if key.eq_ignore_ascii_case("content-length") {
-                content_len = val.parse().unwrap_or(0).min(MAX_HTTP_BODY_BYTES);
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(HttpParseErr { status: 400, msg: "invalid Content-Length" });
+                }
+                let parsed = val.parse::<usize>().map_err(|_| HttpParseErr {
+                    status: 413,
+                    msg: "Content-Length overflow",
+                })?;
+                if let Some(prev) = content_len {
+                    if prev != parsed {
+                        return Err(HttpParseErr {
+                            status: 400,
+                            msg: "conflicting Content-Length",
+                        });
+                    }
+                }
+                if parsed > MAX_HTTP_BODY_BYTES {
+                    return Err(HttpParseErr {
+                        status: 413,
+                        msg: "HTTP request body exceeds 4 MiB limit",
+                    });
+                }
+                content_len = Some(parsed);
             }
             headers.push((key, val));
         }
     }
 
+    let target_len = content_len.unwrap_or(0);
     let body_start = header_end + 4;
-    let mut body = buf[body_start..].to_vec();
-    while body.len() < content_len {
-        let need = (content_len - body.len()).min(tmp.len());
-        let n = stream.read(&mut tmp[..need])?;
-        if n == 0 {
-            break;
+    let mut body = Vec::with_capacity(target_len.min(64 * 1024));
+    let tail = &buf[body_start..];
+    if tail.len() >= target_len {
+        body.extend_from_slice(&tail[..target_len]);
+    } else {
+        body.extend_from_slice(tail);
+        while body.len() < target_len {
+            let need = (target_len - body.len()).min(tmp.len());
+            let n = stream
+                .read(&mut tmp[..need])
+                .map_err(|_| HttpParseErr { status: 400, msg: "body read error" })?;
+            if n == 0 {
+                return Err(HttpParseErr { status: 400, msg: "truncated HTTP body" });
+            }
+            body.extend_from_slice(&tmp[..n]);
         }
-        body.extend_from_slice(&tmp[..n]);
     }
-    body.truncate(content_len);
 
     Ok(Some(RawHttpRequest {
         method,
@@ -399,7 +503,10 @@ fn status_reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         _ => "Internal Server Error",
     }
@@ -425,8 +532,18 @@ fn handle_proxy_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>
         .peer_addr()
         .map(|a| a.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let Ok(Some(raw)) = read_http_request(&mut stream) else {
-        return;
+    let raw = match read_http_request_checked(&mut stream) {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(e) => {
+            let resp = HttpResponse {
+                status: e.status,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: format!("{{\"error\":\"{}\"}}", e.msg).into_bytes(),
+            };
+            let _ = write_http_response(&mut stream, &resp);
+            return;
+        }
     };
     let host = raw
         .headers
@@ -448,7 +565,7 @@ fn handle_proxy_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>
     let decision = {
         let mut guard = state.lock().unwrap();
         guard.multipass.set_now_ms(now_ms);
-        let DaemonState { engine, multipass } = &mut *guard;
+        let DaemonState { engine, multipass, .. } = &mut *guard;
         engine.route_request(&edge_req, Some(multipass), now_ms)
     };
 
@@ -487,12 +604,24 @@ fn handle_proxy_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>
                 let mut req_wire = format!("{} {} HTTP/1.1\r\n", proxied.method, proxied.path)
                     .into_bytes();
                 for (k, v) in &proxied.headers {
-                    if k.eq_ignore_ascii_case("connection") {
+                    if k.eq_ignore_ascii_case("connection")
+                        || k.eq_ignore_ascii_case("keep-alive")
+                        || k.eq_ignore_ascii_case("proxy-authenticate")
+                        || k.eq_ignore_ascii_case("proxy-authorization")
+                        || k.eq_ignore_ascii_case("te")
+                        || k.eq_ignore_ascii_case("trailers")
+                        || k.eq_ignore_ascii_case("transfer-encoding")
+                        || k.eq_ignore_ascii_case("upgrade")
+                        || k.eq_ignore_ascii_case("content-length")
+                    {
                         continue;
                     }
                     req_wire.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
                 }
-                req_wire.extend_from_slice(b"Connection: close\r\n\r\n");
+                req_wire.extend_from_slice(
+                    format!("Content-Length: {}\r\nConnection: close\r\n\r\n", raw.body.len())
+                        .as_bytes(),
+                );
                 req_wire.extend_from_slice(&raw.body);
 
                 if upstream.write_all(&req_wire).is_err() {
@@ -540,18 +669,75 @@ fn run_admin_loop(listener: TcpListener, state: Arc<Mutex<DaemonState>>) {
 }
 
 fn handle_admin_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
-    let Ok(Some(raw)) = read_http_request(&mut stream) else {
-        return;
+    let raw = match read_http_request_checked(&mut stream) {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(e) => {
+            let resp = HttpResponse {
+                status: e.status,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: format!("{{\"error\":\"{}\"}}", e.msg).into_bytes(),
+            };
+            let _ = write_http_response(&mut stream, &resp);
+            return;
+        }
     };
     let body_str = String::from_utf8_lossy(&raw.body);
     let now_ms = now_epoch_ms();
-    let api_resp = dispatch_admin(&state, &raw.method, &raw.path, &body_str, now_ms);
+    let clean_path = raw.path.split('?').next().unwrap_or(&raw.path).trim_end_matches('/');
+    let api_resp = if clean_path != "/health" && !is_admin_authorized(&state, &raw.headers, now_ms) {
+        AdminApiResponse::err_json(401, "admin authentication required")
+    } else {
+        dispatch_admin(&state, &raw.method, &raw.path, &body_str, now_ms)
+    };
     let http_resp = HttpResponse {
         status: api_resp.status,
         headers: vec![("Content-Type".into(), api_resp.content_type.into())],
         body: api_resp.body.into_bytes(),
     };
     let _ = write_http_response(&mut stream, &http_resp);
+}
+
+fn is_admin_authorized(
+    state: &Arc<Mutex<DaemonState>>,
+    headers: &[(String, String)],
+    now_ms: u64,
+) -> bool {
+    let guard = state.lock().unwrap();
+    if !guard.require_admin_auth {
+        return true;
+    }
+    guard.multipass.set_now_ms(now_ms);
+    let bearer = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, v)| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim);
+    let sess_hdr = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-multipass-session"))
+        .map(|(_, v)| v.trim());
+    let presented = bearer.or(sess_hdr);
+
+    if let Some(ref exp) = guard.admin_token {
+        return presented.is_some_and(|tok| constant_time_eq(tok.as_bytes(), exp.as_bytes()));
+    }
+    if guard.explicit_multipass_secret {
+        if presented.is_some_and(|tok| {
+            constant_time_eq(tok.as_bytes(), guard.multipass_secret.as_bytes())
+        }) {
+            return true;
+        }
+        if let Some(tok) = presented {
+            if let Some(claims) = guard.multipass.inspect_token(tok, now_ms) {
+                return claims.role == MultipassRole::Admin;
+            }
+        }
+    }
+    false
 }
 
 fn dispatch_admin(
@@ -791,7 +977,7 @@ mod tests {
         let upstream_addr = upstream_listener.local_addr().unwrap();
         thread::spawn(move || {
             for mut conn in upstream_listener.incoming().flatten() {
-                let _ = read_http_request(&mut conn);
+                let _ = read_http_request_checked(&mut conn);
                 let body = "<html><head><title>App</title></head><body>Hello</body></html>";
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -908,5 +1094,52 @@ mod tests {
             decoded.answers[0].rdata,
             RData::Ptr("zima-s3._s3._tcp.zima.lan".into())
         );
+    }
+
+    #[test]
+    fn tier5_admin_auth_enforced_when_configured_or_non_loopback_and_defaults_to_loopback() {
+        assert_eq!(ServeConfig::default().admin_bind, "127.0.0.1:8082");
+
+        // Non-loopback without explicit token fails closed (401)
+        let st_net = Arc::new(Mutex::new(DaemonState::with_admin_policy(
+            Ipv4Addr::LOCALHOST,
+            "sex-edge-dev-multipass-secret",
+            false,
+            None,
+            true,
+        )));
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let s1 = Arc::clone(&st_net);
+        thread::spawn(move || run_admin_loop(l1, s1));
+
+        let unauth = send_http(
+            a1,
+            "POST /api/v1/auth/session HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"), "got: {unauth}");
+
+        // Explicit --admin-token enforces Bearer auth on /api/v1/* while /health stays 200
+        let st_tok = Arc::new(Mutex::new(DaemonState::with_admin_policy(
+            Ipv4Addr::LOCALHOST,
+            "sex-edge-dev-multipass-secret",
+            false,
+            Some("edge-admin-secret".into()),
+            true,
+        )));
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let s2 = Arc::clone(&st_tok);
+        thread::spawn(move || run_admin_loop(l2, s2));
+
+        let hz = send_http(a2, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert!(hz.starts_with("HTTP/1.1 200 OK"));
+        let r401 = send_http(a2, "GET /api/v1/routes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert!(r401.starts_with("HTTP/1.1 401 Unauthorized"));
+        let r200 = send_http(
+            a2,
+            "GET /api/v1/routes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer edge-admin-secret\r\nConnection: close\r\n\r\n",
+        );
+        assert!(r200.starts_with("HTTP/1.1 200 OK"));
     }
 }

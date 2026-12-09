@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 500" width="980" height="500" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d0f14"/>
+      <stop offset="100%" stop-color="#111520"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#c084fc"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+  </defs>
+
+  <rect width="980" height="500" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="978" height="498" rx="15" fill="none" stroke="#262b3d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" fill="#f5aa8d" font-size="18" font-weight="700">sex-comms · Matrix v1.11 Homeserver &amp; E2EE WebRTC SFU Architecture</text>
+  <text x="32" y="58" fill="#8b93a7" font-size="12">#![no_std] · #![forbid(unsafe_code)] · HTTP 127.0.0.1:8008 · Replaces Matrix Synapse + LiveKit + Element Call</text>
+  <rect x="742" y="22" width="206" height="28" rx="14" fill="#141722" stroke="#22c55e" stroke-width="1"/>
+  <text x="845" y="40" fill="#86efac" font-size="11" font-weight="700" text-anchor="middle">Olm/Megolm + SFrame 4K60</text>
+
+  <!-- Left Column: Clients -->
+  <text x="32" y="92" fill="#8b93a7" font-size="11" font-weight="700" letter-spacing="0.8">CLIENTS &amp; GUESTS</text>
+
+  <rect x="32" y="106" width="224" height="78" rx="10" fill="#141722" stroke="#c084fc" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="48" y="130" fill="#c084fc" font-size="13" font-weight="700">Embedded WebUI (/)</text>
+  <text x="48" y="149" fill="#cbd5e1" font-size="11">Multipass SSO · Room Switcher</text>
+  <text x="48" y="166" fill="#8b93a7" font-size="10.5">4K60 Video Stage · Screen Share</text>
+
+  <rect x="32" y="198" width="224" height="78" rx="10" fill="#141722" stroke="#22c55e" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="48" y="222" fill="#22c55e" font-size="13" font-weight="700">1-Click Guest Pass</text>
+  <text x="48" y="241" fill="#cbd5e1" font-size="11">GET /join/mp_guest_*</text>
+  <text x="48" y="258" fill="#8b93a7" font-size="10.5">Zero-Account Browser Join</text>
+
+  <rect x="32" y="290" width="224" height="78" rx="10" fill="#141722" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="48" y="314" fill="#38bdf8" font-size="13" font-weight="700">Matrix v1.11 / Federation</text>
+  <text x="48" y="333" fill="#cbd5e1" font-size="11">Element · /_matrix/client/v3/*</text>
+  <text x="48" y="350" fill="#8b93a7" font-size="10.5">/_matrix/federation/v1/send/*</text>
+
+  <rect x="32" y="382" width="224" height="58" rx="10" fill="#141722" stroke="#262b3d" stroke-width="1.2"/>
+  <text x="48" y="405" fill="#fbbf24" font-size="13" font-weight="700">Multipass Keeper SSO</text>
+  <text x="48" y="423" fill="#8b93a7" font-size="10.5">/_sex/multipass/v1/sso-token</text>
+
+  <!-- Center Column: CommsEngine -->
+  <rect x="298" y="96" width="386" height="346" rx="14" fill="#141722" stroke="url(#accentGrad)" stroke-width="1.8"/>
+  <text x="318" y="122" fill="#e6e9f2" font-size="15" font-weight="700">CommsEngine (#![forbid(unsafe_code)])</text>
+  <text x="318" y="139" fill="#8b93a7" font-size="11" font-family="ui-monospace, monospace">SEX_COMMS_BIND=127.0.0.1:8008 · Env-Configured</text>
+
+  <rect x="316" y="154" width="350" height="120" rx="10" fill="#1a1f2e" stroke="#c084fc" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="332" y="177" fill="#c084fc" font-size="13" font-weight="700">MatrixCore (Matrix v1.11 + MSC2965/3401/4143)</text>
+  <text x="332" y="196" fill="#cbd5e1" font-size="10.5">• Shibari Single-Use SSO Tickets + Password Auth + /sync DAG</text>
+  <text x="332" y="213" fill="#cbd5e1" font-size="11">• Olm / Megolm E2EE Device Keys (/keys/upload, query, claim)</text>
+  <text x="332" y="230" fill="#cbd5e1" font-size="11">• Idempotent txnId Message Send · Typing · Read Receipts</text>
+  <text x="332" y="247" fill="#8b93a7" font-size="10.5">• Pushers + Cross-Homeserver PDU Federation Ingest</text>
+
+  <rect x="316" y="286" width="350" height="136" rx="10" fill="#1a1f2e" stroke="#22c55e" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="332" y="309" fill="#22c55e" font-size="13" font-weight="700">RtcSfu (E2EE WebRTC SFU &amp; Guest Passes)</text>
+  <text x="332" y="328" fill="#cbd5e1" font-size="11">• sex-sdp JSEP Offer/Answer + sex-ice / sex-rtc Media Plane</text>
+  <text x="332" y="345" fill="#cbd5e1" font-size="10.5">• Simulcast: q / h / f / uhd (4K60 AV1 + VP9 + Opus 48k)</text>
+  <text x="332" y="362" fill="#cbd5e1" font-size="10.5">• SFrame E2EE Key Epoch Rotation on Kick + Moderation</text>
+  <text x="332" y="379" fill="#8b93a7" font-size="10">• HMAC Guest Passes (TTL, max_uses, revoke) · In-Memory SFU</text>
+  <text x="332" y="398" fill="#38bdf8" font-size="10">• Ephemeral HMAC-SHA1 TURN Auth (:3478 UDP / :5349 TLS)</text>
+
+  <!-- Right Column: Infrastructure & Persistence -->
+  <text x="726" y="92" fill="#8b93a7" font-size="11" font-weight="700" letter-spacing="0.8">PERSISTENCE &amp; EDGE</text>
+
+  <rect x="726" y="106" width="222" height="104" rx="10" fill="#141722" stroke="#262b3d" stroke-width="1.2"/>
+  <text x="742" y="130" fill="#c084fc" font-size="13" font-weight="700">Atomic Snapshot Store</text>
+  <text x="742" y="149" fill="#cbd5e1" font-size="11">&lt;DATA_DIR&gt;/state.json</text>
+  <text x="742" y="166" fill="#cbd5e1" font-size="11">Atomic .tmp -&gt; rename</text>
+  <text x="742" y="185" fill="#8b93a7" font-size="10.5">Users, rooms, E2EE keys, DAG</text>
+
+  <rect x="726" y="224" width="222" height="104" rx="10" fill="#141722" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="742" y="248" fill="#38bdf8" font-size="13" font-weight="700">sex-edge STUN/TURN</text>
+  <text x="742" y="267" fill="#cbd5e1" font-size="11">SEX_COMMS_TURN_HOST</text>
+  <text x="742" y="284" fill="#cbd5e1" font-size="11">HMAC-SHA1 Ephemeral Auth</text>
+  <text x="742" y="303" fill="#8b93a7" font-size="10.5">stun:3478 · turn:3478 · turns:5349</text>
+
+  <rect x="726" y="342" width="222" height="100" rx="10" fill="#141722" stroke="#22c55e" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="742" y="366" fill="#22c55e" font-size="13" font-weight="700">Suite Integrations</text>
+  <text x="742" y="385" fill="#cbd5e1" font-size="11">sex-agent (:8097) Notes</text>
+  <text x="742" y="402" fill="#cbd5e1" font-size="11">sex-ops (:8080) /healthz</text>
+  <text x="742" y="421" fill="#8b93a7" font-size="10.5">/.well-known/matrix/{client,server}</text>
+
+  <!-- Arrows -->
+  <line x1="256" y1="145" x2="294" y2="180" stroke="#c084fc" stroke-width="1.5" marker-end="url(#arrowPurple)"/>
+  <line x1="256" y1="237" x2="294" y2="335" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrowGreen)"/>
+  <line x1="256" y1="329" x2="294" y2="230" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrowCyan)"/>
+  <line x1="256" y1="411" x2="294" y2="255" stroke="#c084fc" stroke-width="1.5" marker-end="url(#arrowPurple)"/>
+
+  <line x1="684" y1="190" x2="722" y2="158" stroke="#c084fc" stroke-width="1.5" marker-end="url(#arrowPurple)"/>
+  <line x1="684" y1="320" x2="722" y2="276" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrowCyan)"/>
+  <line x1="684" y1="392" x2="722" y2="392" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrowGreen)"/>
+
+  <!-- Footer -->
+  <text x="32" y="476" fill="#8b93a7" font-size="10.5">Zero CLI flags · Env: SEX_COMMS_{BIND,SERVER_NAME,PUBLIC_URL,DATA_DIR,TURN_HOST,TURN_SECRET} · cargo test -p sex-comms -p sex-comms-server (9/9)</text>
+</svg>

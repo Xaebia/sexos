@@ -4,7 +4,7 @@
 
 ### A single-address-space Rust microkernel
 
-[Website](https://sexos.dev) · [Architecture](ARCHITECTURE.md) · [Manual](docs/handoff_html/index.html) · [YouTube](https://youtube.com/playlist?list=PLtv6PF9o7eC59PC5cn49Wia-8ogZ6AxUn) · [Releases](https://github.com/Xaebia/sexos/releases)
+[Website](https://sexos.dev) · [Architecture](ARCHITECTURE.md) · [Server & Cloud Suite](docs/SERVER_CLOUD_SUITE.md) · [Manual](docs/handoff_html/index.html) · [YouTube](https://youtube.com/playlist?list=PLtv6PF9o7eC59PC5cn49Wia-8ogZ6AxUn) · [Releases](https://github.com/Xaebia/sexos/releases)
 
 ![SexOS](docs/hero.jpg)
 
@@ -110,7 +110,7 @@ The website lists strong comparative claims (for example, “96× smaller than L
 
 ```
 kernel/          kernel and arch ports
-servers/         sex-pdx servers and shell/display/input stack
+servers/         sex-pdx OS servers, shell/display/input stack, and Server & Cloud Suite (servers/README.md)
 crates/          shared crates (sex-pdx, graphics, models)
 apps/            user-space apps
 docs/            handoff notes, manual, architecture material
@@ -118,6 +118,17 @@ scripts/         build and QEMU entrypoints
 website/         sexos.dev source
 ARCHITECTURE.md  canonical system invariants
 ```
+
+## Server & Cloud Suite
+
+The **SexOS Server & Cloud Suite** composes 8 `#![no_std]` engines (`sex-edge`, `sex-ops`, `sex-vault`, `sex-acquire`, `sex-media-srv`, `sex-comms`, `sex-agent`, and `drag-vmm`), Ring-3 `sexinit` supervision, and `sex-migrate` (`STROUS01` encrypted migration) onto one SASOS kernel image (`128 MiB` Server Edition).
+
+![sex-ops Pure-Glass Control Plane over zima wallpaper](docs/assets/server/sex-ops/webui-zima.png)
+
+- [Server & Cloud Suite Overview & Quickstart](docs/SERVER_CLOUD_SUITE.md)
+- [Server Directory Index (`servers/README.md`)](servers/README.md)
+- [`zima` & `narwal` Live Migration Inventory](docs/migration/ZIMA_NARWAL_INVENTORY.md)
+- [`sex-ops` Pure-Glass Control Plane](apps/sex-ops/README.md) · [`sex-migrate` (`STROUS01` Migration)](tools/sex-migrate/README.md) · [`sexinit` Ring-3 Supervisor](servers/sexinit/README.md)
 
 ## Docs and media
 

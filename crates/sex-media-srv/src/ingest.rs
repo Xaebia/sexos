@@ -1053,6 +1053,36 @@ pub fn handle_request(
     None
 }
 
+fn sanitize_upload_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    Some(String::from(trimmed))
+}
+
+fn is_safe_media_subpath(raw: &str, required_prefix: &str) -> bool {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return false;
+    }
+    if !raw.starts_with(required_prefix) {
+        return false;
+    }
+    for seg in raw.split('/') {
+        if seg == ".." || seg == "." {
+            return false;
+        }
+    }
+    true
+}
+
 fn handle_upload(
     pipeline: &mut IngestPipeline,
     catalog: &mut MediaCatalog,
@@ -1065,9 +1095,9 @@ fn handle_upload(
         .unwrap_or(false)
         || body_str.trim_start().starts_with('{');
 
-    let (filename, path, size_bytes, inode, hint, raw_bytes): (
+    let (filename, explicit_path, size_bytes, inode, hint, raw_bytes): (
         String,
-        String,
+        Option<String>,
         u64,
         u64,
         Option<String>,
@@ -1076,36 +1106,50 @@ fn handle_upload(
         let fname = json::extract_str(body_str, "filename")
             .or_else(|| req.header("X-Filename").map(String::from))
             .unwrap_or_default();
-        let fpath = json::extract_str(body_str, "path")
-            .unwrap_or_else(|| format!("/srv/media/uploads/{}", fname));
+        let explicit = json::extract_str(body_str, "path")
+            .or_else(|| req.header("X-File-Path").map(String::from));
         let size = json::extract_u64(body_str, "size_bytes").unwrap_or(req.body.len() as u64);
         let ino = json::extract_u64(body_str, "inode").unwrap_or_else(|| pipeline.alloc_inode());
         let hint = json::extract_str(body_str, "category")
             .or_else(|| req.header("X-Category").map(String::from));
-        (fname, fpath, size, ino, hint, &[][..])
+        (fname, explicit, size, ino, hint, &[][..])
     } else {
         let fname = req
             .header("X-Filename")
             .map(String::from)
             .or_else(|| req.query_param("filename"))
             .unwrap_or_default();
-        let fpath = req
-            .header("X-File-Path")
-            .map(String::from)
-            .unwrap_or_else(|| format!("/srv/media/uploads/{}", fname));
+        let explicit = req.header("X-File-Path").map(String::from);
         let size = req.body.len() as u64;
         let ino = pipeline.alloc_inode();
         let hint = req
             .header("X-Category")
             .map(String::from)
             .or_else(|| req.query_param("category"));
-        (fname, fpath, size, ino, hint, req.body.as_slice())
+        (fname, explicit, size, ino, hint, req.body.as_slice())
     };
 
-    if filename.is_empty() && path.ends_with('/') {
-        return HttpResponse::bad_request("missing filename or X-Filename header");
+    if let Some(ref p) = explicit_path {
+        if !is_safe_media_subpath(p, "/srv/media/uploads/") {
+            return HttpResponse::forbidden("upload path must remain inside /srv/media/uploads/");
+        }
     }
 
+    let safe_name = match sanitize_upload_filename(&filename) {
+        Some(n) => n,
+        None => {
+            if let Some(ref p) = explicit_path {
+                match p.rsplit('/').next().and_then(sanitize_upload_filename) {
+                    Some(n) => n,
+                    None => return HttpResponse::bad_request("missing or invalid filename"),
+                }
+            } else {
+                return HttpResponse::bad_request("missing or invalid filename");
+            }
+        }
+    };
+
+    let path = format!("/srv/media/uploads/{}", safe_name);
     let file = FileLendRef::new(inode, size_bytes, "application/octet-stream", path.clone());
     match pipeline.ingest_upload(catalog, &path, raw_bytes, file, hint.as_deref(), req.now_epoch) {
         Some(rec) => render_ingest_record_response(201, &rec),
@@ -1122,7 +1166,13 @@ fn handle_cow_reflink(
     let Some(dest_path) = json::extract_str(body, "dest_path") else {
         return HttpResponse::bad_request("missing dest_path");
     };
+    if !is_safe_media_subpath(&dest_path, "/srv/") {
+        return HttpResponse::forbidden("dest_path must remain inside /srv/");
+    }
     let source_path = json::extract_str(body, "source_path").unwrap_or_else(|| dest_path.clone());
+    if !is_safe_media_subpath(&source_path, "/srv/") {
+        return HttpResponse::forbidden("source_path must remain inside /srv/");
+    }
     let inode = json::extract_u64(body, "inode").unwrap_or_else(|| pipeline.alloc_inode());
     let size_bytes = json::extract_u64(body, "size_bytes").unwrap_or(0);
     let reflink_cow = json::extract_bool(body, "reflink_cow").unwrap_or(true);

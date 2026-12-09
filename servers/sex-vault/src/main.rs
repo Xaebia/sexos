@@ -31,7 +31,11 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_HEADER_LINES: usize = 128;
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct HttpRequest {
     pub method: String,
@@ -91,15 +95,165 @@ fn status_reason(code: u16) -> &'static str {
         204 => "No Content",
         206 => "Partial Content",
         207 => "Multi-Status",
+        93 => "Locked",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
         412 => "Precondition Failed",
+        413 => "Payload Too Large",
         416 => "Range Not Satisfiable",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         _ => "Internal Server Error",
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthPolicy {
+    pub require_auth: bool,
+    pub bearer_token: Option<String>,
+}
+
+impl Default for AuthPolicy {
+    fn default() -> Self {
+        Self {
+            require_auth: false,
+            bearer_token: None,
+        }
+    }
+}
+
+fn is_loopback_bind(bind: &str) -> bool {
+    let host = bind
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(bind)
+        .trim_matches(|c| c == '[' || c == ']');
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_http_bearer_or_s3_authorized(
+    engine: &VaultEngine<DiskObjectStorage>,
+    policy: &AuthPolicy,
+    req: &HttpRequest,
+) -> bool {
+    if !policy.require_auth {
+        return true;
+    }
+    if let Some(auth) = req.headers.get("authorization") {
+        if let Some(tok) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+            .map(str::trim)
+        {
+            if let Some(ref exp) = policy.bearer_token {
+                if !exp.is_empty() && constant_time_eq(tok.as_bytes(), exp.as_bytes()) {
+                    return true;
+                }
+            }
+            if engine.s3.credentials.iter().any(|c| {
+                !c.secret_access_key.is_empty()
+                    && constant_time_eq(tok.as_bytes(), c.secret_access_key.as_bytes())
+            }) {
+                return true;
+            }
+        }
+    }
+    if is_sigv4_authorized(engine, req) {
+        return true;
+    }
+    false
+}
+
+fn is_sigv4_authorized(engine: &VaultEngine<DiskObjectStorage>, req: &HttpRequest) -> bool {
+    let hdr_refs: Vec<(&str, &str)> = req
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    engine.s3.credentials.iter().any(|creds| {
+        sex_vault::s3::verify_request(
+            creds,
+            &req.method,
+            &req.path,
+            &req.query,
+            &hdr_refs,
+            &req.body,
+        )
+        .is_ok()
+    })
+}
+
+pub fn dispatch_http_with_auth(
+    engine: &mut VaultEngine<DiskObjectStorage>,
+    req: &HttpRequest,
+    ts_ms: u64,
+    policy: &AuthPolicy,
+) -> HttpResponse {
+    let p = req.path.as_str();
+    let m = req.method.to_ascii_uppercase();
+
+    // 1. Embedded WebUI and Health remain accessible; data/control/storage endpoints check policy.
+    if m == "GET" && (p == "/" || p == "/ui" || p == "/index.html") {
+        return HttpResponse::html(200, webui::WORKSPACE_HTML);
+    }
+
+    if policy.require_auth {
+        if p == "/s3" || p.starts_with("/s3/") {
+            let bearer_ok = req
+                .headers
+                .get("authorization")
+                .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
+                .is_some_and(|tok| {
+                    policy
+                        .bearer_token
+                        .as_deref()
+                        .is_some_and(|exp| !exp.is_empty() && constant_time_eq(tok.trim().as_bytes(), exp.as_bytes()))
+                });
+            if !bearer_ok && !is_sigv4_authorized(engine, req) {
+                return HttpResponse::xml(
+                    403,
+                    sex_vault::s3::S3Error::AccessDenied.to_xml(p),
+                );
+            }
+        } else if p.starts_with("/api/quil/")
+            || p.starts_with("/api/assets")
+            || p.starts_with("/api/timeline/")
+            || p == "/api/search/smart"
+            || p.starts_with("/api/people")
+            || p.starts_with("/api/albums")
+            || p == "/api/files"
+            || p.starts_with("/api/files/")
+            || p.starts_with("/dav")
+            || p.starts_with("/caldav")
+            || p.starts_with("/carddav")
+        {
+            if !is_http_bearer_or_s3_authorized(engine, policy, req) {
+                let mut resp = HttpResponse::json(401, String::from("{\"error\":\"unauthorized\"}"));
+                resp.headers.push((
+                    String::from("WWW-Authenticate"),
+                    String::from("Bearer realm=\"SexOS-Vault\""),
+                ));
+                return resp;
+            }
+        }
+    }
+
+    dispatch_http(engine, req, ts_ms)
 }
 
 /// Dispatch an HTTP request across all `sex-vault` subsystems.
@@ -443,66 +597,122 @@ fn escape_json(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
-    let mut buf = Vec::with_capacity(4096);
+fn read_http_request_checked(stream: &mut TcpStream) -> Result<Option<HttpRequest>, HttpResponse> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 4096];
-    let header_end;
-    loop {
-        let n = stream.read(&mut tmp).ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.extend_from_slice(&tmp[..n]);
+    let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos + 4;
-            break;
+            if pos > MAX_HTTP_HEADER_BYTES {
+                return Err(HttpResponse::json(431, String::from("{\"error\":\"headers too large\"}")));
+            }
+            break pos + 4;
         }
-        if buf.len() > 64 * 1024 {
-            return None;
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err(HttpResponse::json(431, String::from("{\"error\":\"headers too large\"}")));
         }
-    }
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                return if buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(HttpResponse::json(400, String::from("{\"error\":\"incomplete headers\"}")))
+                };
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return if buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(HttpResponse::json(400, String::from("{\"error\":\"read error\"}")))
+                };
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    };
 
-    let head_str = std::str::from_utf8(&buf[..header_end - 4]).ok()?;
+    let head_str = std::str::from_utf8(&buf[..header_end - 4])
+        .map_err(|_| HttpResponse::json(400, String::from("{\"error\":\"non-UTF8 headers\"}")))?;
     let mut lines = head_str.split("\r\n");
-    let req_line = lines.next()?;
+    let req_line = lines
+        .next()
+        .ok_or_else(|| HttpResponse::json(400, String::from("{\"error\":\"missing request line\"}")))?;
     let mut parts = req_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let raw_target = parts.next()?;
+    let method = parts
+        .next()
+        .ok_or_else(|| HttpResponse::json(400, String::from("{\"error\":\"missing method\"}")))?
+        .to_string();
+    let raw_target = parts
+        .next()
+        .ok_or_else(|| HttpResponse::json(400, String::from("{\"error\":\"missing target\"}")))?;
     let (path, query) = match raw_target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (raw_target.to_string(), String::new()),
     };
 
     let mut headers = BTreeMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+    let mut content_len: Option<usize> = None;
+    for (idx, line) in lines.enumerate() {
+        if idx >= MAX_HTTP_HEADER_LINES {
+            return Err(HttpResponse::json(431, String::from("{\"error\":\"too many headers\"}")));
+        }
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| HttpResponse::json(400, String::from("{\"error\":\"malformed header\"}")))?;
+        let kl = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if kl.is_empty() || kl.contains(' ') {
+            return Err(HttpResponse::json(400, String::from("{\"error\":\"invalid header name\"}")));
+        }
+        if kl == "transfer-encoding" {
+            return Err(HttpResponse::json(501, String::from("{\"error\":\"Transfer-Encoding not supported\"}")));
+        }
+        if kl == "content-length" {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpResponse::json(400, String::from("{\"error\":\"invalid Content-Length\"}")));
+            }
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| HttpResponse::json(413, String::from("{\"error\":\"Content-Length overflow\"}")))?;
+            if let Some(prev) = content_len {
+                if prev != parsed {
+                    return Err(HttpResponse::json(400, String::from("{\"error\":\"conflicting Content-Length\"}")));
+                }
+            }
+            if parsed > MAX_HTTP_BODY_BYTES {
+                return Err(HttpResponse::json(413, String::from("{\"error\":\"Payload Too Large\"}")));
+            }
+            content_len = Some(parsed);
+        }
+        headers.insert(kl, val.to_string());
+    }
+
+    let target_len = content_len.unwrap_or(0);
+    let mut body = Vec::with_capacity(target_len.min(64 * 1024));
+    let tail = &buf[header_end..];
+    if tail.len() >= target_len {
+        body.extend_from_slice(&tail[..target_len]);
+    } else {
+        body.extend_from_slice(tail);
+        while body.len() < target_len {
+            let need = (target_len - body.len()).min(tmp.len());
+            match stream.read(&mut tmp[..need]) {
+                Ok(0) => return Err(HttpResponse::json(400, String::from("{\"error\":\"truncated body\"}"))),
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(HttpResponse::json(400, String::from("{\"error\":\"body read error\"}"))),
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+            }
         }
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
-        .min(64 * 1024 * 1024);
-
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < content_len {
-        let n = stream.read(&mut tmp).ok()?;
-        if n == 0 {
-            break;
-        }
-        let need = content_len - body.len();
-        body.extend_from_slice(&tmp[..n.min(need)]);
-    }
-
-    Some(HttpRequest {
+    Ok(Some(HttpRequest {
         method,
         path,
         query,
         headers,
         body,
-    })
+    }))
 }
 
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) {
@@ -585,10 +795,27 @@ fn main() {
     let mut data_dir = PathBuf::from(
         std::env::var("SEX_VAULT_DATA_DIR").unwrap_or_else(|_| String::from("./sex-vault-data")),
     );
-    let mut access_key =
-        std::env::var("SEX_VAULT_S3_ACCESS_KEY").unwrap_or_else(|_| String::from("sexvault"));
-    let mut secret_key =
-        std::env::var("SEX_VAULT_S3_SECRET_KEY").unwrap_or_else(|_| String::from("sexvault-secret"));
+    let mut access_key = String::from("sexvault");
+    let mut secret_key = String::from("sexvault-secret");
+    let mut auth_configured = false;
+    if let Ok(v) = std::env::var("SEX_VAULT_S3_ACCESS_KEY") {
+        if !v.is_empty() {
+            access_key = v;
+            auth_configured = true;
+        }
+    }
+    if let Ok(v) = std::env::var("SEX_VAULT_S3_SECRET_KEY") {
+        if !v.is_empty() {
+            secret_key = v;
+            auth_configured = true;
+        }
+    }
+    let mut auth_token: Option<String> = std::env::var("SEX_VAULT_AUTH_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if auth_token.is_some() {
+        auth_configured = true;
+    }
     let mut smb_bind: Option<String> = std::env::var("SEX_VAULT_SMB_BIND").ok();
 
     let mut args = std::env::args().skip(1);
@@ -607,11 +834,21 @@ fn main() {
             "--s3-access-key" => {
                 if let Some(v) = args.next() {
                     access_key = v;
+                    auth_configured = true;
                 }
             }
             "--s3-secret-key" => {
                 if let Some(v) = args.next() {
                     secret_key = v;
+                    auth_configured = true;
+                }
+            }
+            "--auth-token" => {
+                if let Some(v) = args.next() {
+                    if !v.is_empty() {
+                        auth_token = Some(v);
+                        auth_configured = true;
+                    }
                 }
             }
             "--smb-bind" => {
@@ -620,6 +857,11 @@ fn main() {
             _ => {}
         }
     }
+
+    let auth_policy = Arc::new(AuthPolicy {
+        require_auth: auth_configured || !is_loopback_bind(&bind_addr),
+        bearer_token: auth_token,
+    });
 
     let engine = Arc::new(Mutex::new(init_engine(
         data_dir.clone(),
@@ -648,14 +890,21 @@ fn main() {
 
     for stream in listener.incoming().flatten() {
         let eng = Arc::clone(&engine);
+        let pol = Arc::clone(&auth_policy);
         std::thread::spawn(move || {
             let mut s = stream;
-            if let Some(req) = read_http_request(&mut s) {
-                let resp = {
-                    let mut guard = eng.lock().unwrap();
-                    dispatch_http(&mut guard, &req, now_ms())
-                };
-                write_http_response(&mut s, &resp);
+            match read_http_request_checked(&mut s) {
+                Ok(Some(req)) => {
+                    let resp = {
+                        let mut guard = eng.lock().unwrap();
+                        dispatch_http_with_auth(&mut guard, &req, now_ms(), &pol)
+                    };
+                    write_http_response(&mut s, &resp);
+                }
+                Ok(None) => {}
+                Err(err_resp) => {
+                    write_http_response(&mut s, &err_resp);
+                }
             }
         });
     }
@@ -736,6 +985,27 @@ mod tests {
         let health = String::from_utf8_lossy(&r.body);
         assert!(health.contains("\"quil_docs\":1"));
         assert!(health.contains("\"snapshots\":1"));
+
+        // 7. When AuthPolicy requires auth, unauthenticated S3/Files/Quil/Gaze/DAV fail closed (403/401)
+        let pol = AuthPolicy {
+            require_auth: true,
+            bearer_token: Some(String::from("vault-tok-1")),
+        };
+        assert_eq!(
+            dispatch_http_with_auth(&mut engine, &mk_req("PUT", "/s3/cloud/unauth.txt", "", b"X"), 1_900, &pol).status,
+            403
+        );
+        assert_eq!(
+            dispatch_http_with_auth(&mut engine, &mk_req("GET", "/api/files", "", b""), 1_900, &pol).status,
+            401
+        );
+        assert_eq!(
+            dispatch_http_with_auth(&mut engine, &mk_req("OPTIONS", "/dav/files/", "", b""), 1_900, &pol).status,
+            401
+        );
+        let mut authed = mk_req("GET", "/api/files", "", b"");
+        authed.headers.insert(String::from("authorization"), String::from("Bearer vault-tok-1"));
+        assert_eq!(dispatch_http_with_auth(&mut engine, &authed, 1_900, &pol).status, 200);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

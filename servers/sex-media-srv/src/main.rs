@@ -22,12 +22,16 @@ use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_HEADER_LINES: usize = 128;
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 struct CliArgs {
     bind: String,
@@ -38,6 +42,7 @@ struct CliArgs {
     media_dirs: Vec<PathBuf>,
     m3u_path: Option<PathBuf>,
     xmltv_path: Option<PathBuf>,
+    auth_token: Option<String>,
 }
 
 impl Default for CliArgs {
@@ -51,6 +56,7 @@ impl Default for CliArgs {
             media_dirs: Vec::new(),
             m3u_path: None,
             xmltv_path: None,
+            auth_token: env::var("SEX_MEDIA_AUTH_TOKEN").ok().filter(|s| !s.is_empty()),
         }
     }
 }
@@ -97,6 +103,9 @@ fn parse_args() -> CliArgs {
             }
             "--xmltv" => {
                 cfg.xmltv_path = it.next().map(PathBuf::from);
+            }
+            "--auth-token" => {
+                cfg.auth_token = it.next().filter(|s| !s.is_empty());
             }
             _ => {}
         }
@@ -197,6 +206,15 @@ fn main() -> io::Result<()> {
         );
     }
 
+    let canonical_media_roots: Arc<Vec<PathBuf>> = Arc::new(
+        args.media_dirs
+            .iter()
+            .filter_map(|d| fs::canonicalize(d).ok())
+            .collect(),
+    );
+    let require_ingest_auth = args.auth_token.is_some() || !is_loopback_bind(&args.bind);
+    let expected_auth_token = Arc::new(args.auth_token.clone());
+
     let state = Arc::new(Mutex::new(srv));
 
     // Background DVR state-machine & stale-session reaper thread.
@@ -223,8 +241,10 @@ fn main() -> io::Result<()> {
         match stream {
             Ok(sock) => {
                 let st = Arc::clone(&state);
+                let roots = Arc::clone(&canonical_media_roots);
+                let tok = Arc::clone(&expected_auth_token);
                 thread::spawn(move || {
-                    let _ = handle_connection(sock, &st);
+                    let _ = handle_connection(sock, &st, &roots, require_ingest_auth, tok.as_deref());
                 });
             }
             Err(e) => {
@@ -235,38 +255,124 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<MediaServer>>) -> io::Result<()> {
+fn is_loopback_bind(bind: &str) -> bool {
+    let host = bind
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(bind)
+        .trim_matches(|c| c == '[' || c == ']');
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_valid_direct_file_path(path: &str, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    let canon = fs::canonicalize(path).ok()?;
+    if allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    state: &Arc<Mutex<MediaServer>>,
+    allowed_roots: &[PathBuf],
+    require_ingest_auth: bool,
+    expected_auth_token: Option<&str>,
+) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
-    let Some(req) = parse_http_request(&mut stream)? else {
-        return Ok(());
+    let req = match parse_http_request(&mut stream) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(()),
+        Err(err_resp) => {
+            return write_http_response(&mut stream, err_resp, None, allowed_roots);
+        }
     };
     let range_hdr = req.header("Range").map(String::from);
+
+    let clean_path = req.path.trim_end_matches('/');
+    if require_ingest_auth
+        && req.method == Method::Post
+        && (clean_path == "/api/v1/upload" || clean_path == "/api/v1/ingest/cow-reflink")
+    {
+        let presented = req.auth_token();
+        let authorized = match (expected_auth_token, presented.as_deref()) {
+            (Some(exp), Some(act)) => constant_time_eq(exp.as_bytes(), act.as_bytes()),
+            _ => false,
+        };
+        if !authorized {
+            return write_http_response(
+                &mut stream,
+                HttpResponse::unauthorized("authentication required for ingest"),
+                None,
+                allowed_roots,
+            );
+        }
+    }
 
     let resp = {
         let mut guard = state.lock().expect("media server lock poisoned");
         guard.handle(&req)
     };
 
-    write_http_response(&mut stream, resp, range_hdr.as_deref())
+    write_http_response(&mut stream, resp, range_hdr.as_deref(), allowed_roots)
 }
 
-fn parse_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
-    if n == 0 {
-        return Ok(None);
-    }
+fn parse_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, HttpResponse> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > MAX_HTTP_HEADER_BYTES {
+                return Err(HttpResponse::json(431, "{\"error\":\"headers too large\"}".into()));
+            }
+            break pos;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err(HttpResponse::json(431, "{\"error\":\"headers too large\"}".into()));
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(HttpResponse::bad_request("incomplete HTTP request"));
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(HttpResponse::bad_request("HTTP read error"));
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    };
 
-    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
-    let Some(method_str) = parts.next() else {
-        return Ok(None);
-    };
-    let Some(target) = parts.next() else {
-        return Ok(None);
-    };
+    let head_str = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| HttpResponse::bad_request("non-UTF8 HTTP headers"))?;
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines.next().ok_or_else(|| HttpResponse::bad_request("missing request line"))?;
+
+    let mut parts = request_line.split_whitespace();
+    let method_str = parts.next().ok_or_else(|| HttpResponse::bad_request("missing method"))?;
+    let target = parts.next().ok_or_else(|| HttpResponse::bad_request("missing target"))?;
 
     let method = match method_str {
         "GET" => Method::Get,
@@ -284,30 +390,58 @@ fn parse_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>>
     };
 
     let mut headers = Vec::new();
-    let mut content_len: usize = 0;
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            break;
+    let mut content_len: Option<usize> = None;
+    for (idx, line) in lines.enumerate() {
+        if idx >= MAX_HTTP_HEADER_LINES {
+            return Err(HttpResponse::json(431, "{\"error\":\"too many headers\"}".into()));
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| HttpResponse::bad_request("malformed header"))?;
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || key.contains(' ') {
+            return Err(HttpResponse::bad_request("invalid header name"));
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("Content-Length") {
-                content_len = val.parse::<usize>().unwrap_or(0).min(64 * 1024 * 1024);
+        if key.eq_ignore_ascii_case("Transfer-Encoding") {
+            return Err(HttpResponse::json(501, "{\"error\":\"Transfer-Encoding not supported\"}".into()));
+        }
+        if key.eq_ignore_ascii_case("Content-Length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpResponse::bad_request("invalid Content-Length"));
             }
-            headers.push((String::from(key), String::from(val)));
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| HttpResponse::json(413, "{\"error\":\"Content-Length overflow\"}".into()))?;
+            if let Some(prev) = content_len {
+                if prev != parsed {
+                    return Err(HttpResponse::bad_request("conflicting Content-Length"));
+                }
+            }
+            if parsed > MAX_HTTP_BODY_BYTES {
+                return Err(HttpResponse::json(413, "{\"error\":\"Payload Too Large\"}".into()));
+            }
+            content_len = Some(parsed);
         }
+        headers.push((String::from(key), String::from(val)));
     }
 
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body)?;
+    let target_len = content_len.unwrap_or(0);
+    let mut body = Vec::with_capacity(target_len.min(64 * 1024));
+    let tail = &buf[header_end + 4..];
+    if tail.len() >= target_len {
+        body.extend_from_slice(&tail[..target_len]);
+    } else {
+        body.extend_from_slice(tail);
+        while body.len() < target_len {
+            let need = (target_len - body.len()).min(tmp.len());
+            match stream.read(&mut tmp[..need]) {
+                Ok(0) => return Err(HttpResponse::bad_request("truncated request body")),
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(HttpResponse::bad_request("request body read error")),
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+            }
+        }
     }
 
     Ok(Some(HttpRequest {
@@ -328,7 +462,11 @@ fn status_reason(code: u16) -> &'static str {
         206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "OK",
     }
@@ -338,6 +476,7 @@ fn write_http_response(
     stream: &mut TcpStream,
     resp: HttpResponse,
     range_header: Option<&str>,
+    allowed_roots: &[PathBuf],
 ) -> io::Result<()> {
     match resp.body {
         ResponseBody::Empty => {
@@ -371,43 +510,41 @@ fn write_http_response(
             stream.flush()
         }
         ResponseBody::Stream(StreamDescriptor::DirectFile(lend)) => {
-            if let Ok(mut file) = File::open(&lend.path) {
-                let total = file.metadata().map(|m| m.len()).unwrap_or(lend.size_bytes);
-                let (start, end, partial) = parse_byte_range(range_header, total);
-                let len = end.saturating_sub(start).saturating_add(1).min(total);
-                let status = if partial { 206 } else { 200 };
-                write!(
-                    stream,
-                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n",
-                    status,
-                    status_reason(status),
-                    resp.content_type,
-                    len
-                )?;
-                if partial {
-                    write!(stream, "Content-Range: bytes {}-{}/{}\r\n", start, end, total)?;
+            if let Some(canon_path) = is_valid_direct_file_path(&lend.path, allowed_roots) {
+                if let Ok(mut file) = File::open(&canon_path) {
+                    let total = file.metadata().map(|m| m.len()).unwrap_or(lend.size_bytes);
+                    let (start, end, partial) = parse_byte_range(range_header, total);
+                    let len = end.saturating_sub(start).saturating_add(1).min(total);
+                    let status = if partial { 206 } else { 200 };
+                    write!(
+                        stream,
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n",
+                        status,
+                        status_reason(status),
+                        resp.content_type,
+                        len
+                    )?;
+                    if partial {
+                        write!(stream, "Content-Range: bytes {}-{}/{}\r\n", start, end, total)?;
+                    }
+                    for (k, v) in &resp.headers {
+                        write!(stream, "{}: {}\r\n", k, v)?;
+                    }
+                    write!(stream, "Connection: close\r\n\r\n")?;
+                    let _ = file.seek(SeekFrom::Start(start));
+                    let mut limited = file.take(len);
+                    let _ = io::copy(&mut limited, stream);
+                    return stream.flush();
                 }
-                for (k, v) in &resp.headers {
-                    write!(stream, "{}: {}\r\n", k, v)?;
-                }
-                write!(stream, "Connection: close\r\n\r\n")?;
-                let _ = file.seek(SeekFrom::Start(start));
-                let mut limited = file.take(len);
-                let _ = io::copy(&mut limited, stream);
-                stream.flush()
-            } else {
-                let body = format!(
-                    "{{\"stream\":\"direct_file\",\"path\":\"{}\",\"inode\":{},\"size_bytes\":{}}}",
-                    lend.path, lend.inode, lend.size_bytes
-                );
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                )?;
-                stream.flush()
             }
+            let body = b"{\"error\":\"file outside configured media root or unavailable\"}";
+            write!(
+                stream,
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
+            stream.write_all(body)?;
+            stream.flush()
         }
         ResponseBody::Stream(other) => {
             let body = format!("{{\"stream_descriptor\":\"{:?}\"}}", other);
@@ -443,4 +580,80 @@ fn parse_byte_range(range: Option<&str>, total: u64) -> (u64, u64, bool) {
         .min(total - 1)
         .max(start);
     (start, end, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sex_media_srv::catalog::FileLendRef;
+
+    #[test]
+    fn direct_file_streaming_rejects_paths_outside_configured_media_roots() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("sex-media-root-{nanos}"));
+        let outside = std::env::temp_dir().join(format!("sex-media-outside-{nanos}.txt"));
+        fs::create_dir_all(&root).unwrap();
+        let inside_file = root.join("book.epub");
+        fs::write(&inside_file, b"EPUB_DATA").unwrap();
+        fs::write(&outside, b"SECRET_OUTSIDE").unwrap();
+
+        let canon_root = fs::canonicalize(&root).unwrap();
+        assert!(is_valid_direct_file_path(inside_file.to_str().unwrap(), &[canon_root.clone()]).is_some());
+        assert!(is_valid_direct_file_path(outside.to_str().unwrap(), &[canon_root.clone()]).is_none());
+        assert!(is_valid_direct_file_path(inside_file.to_str().unwrap(), &[]).is_none());
+
+        // Verify write_http_response returns 403 Forbidden for outside DirectFile
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let outside_str = outside.to_string_lossy().into_owned();
+        let h = thread::spawn(move || {
+            let (mut srv_sock, _) = listener.accept().unwrap();
+            let resp = HttpResponse::stream(
+                "application/epub+zip",
+                StreamDescriptor::DirectFile(FileLendRef::new(1, 14, "application/epub+zip", outside_str)),
+            );
+            write_http_response(&mut srv_sock, resp, None, &[canon_root]).unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        h.join().unwrap();
+        assert!(raw.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(!raw.contains("SECRET_OUTSIDE"));
+
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn http_framing_rejects_transfer_encoding_and_signed_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let res = parse_http_request(&mut sock);
+                assert!(res.is_err());
+                let err_resp = res.unwrap_err();
+                write_http_response(&mut sock, err_resp, None, &[]).unwrap();
+            }
+        });
+
+        let mut c1 = TcpStream::connect(addr).unwrap();
+        c1.write_all(b"POST /api/v1/upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: +5\r\n\r\nhello").unwrap();
+        let mut r1 = String::new();
+        c1.read_to_string(&mut r1).unwrap();
+        assert!(r1.starts_with("HTTP/1.1 400 Bad Request"), "got: {r1}");
+
+        let mut c2 = TcpStream::connect(addr).unwrap();
+        c2.write_all(b"POST /api/v1/upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").unwrap();
+        let mut r2 = String::new();
+        c2.read_to_string(&mut r2).unwrap();
+        assert!(r2.starts_with("HTTP/1.1 501 Not Implemented"), "got: {r2}");
+
+        srv_thread.join().unwrap();
+    }
 }

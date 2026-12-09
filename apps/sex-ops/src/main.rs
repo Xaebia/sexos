@@ -194,6 +194,138 @@ fn load_workspace(
     Ok(ws)
 }
 
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
+fn read_http_request_from<R: Read>(
+    stream: &mut R,
+) -> Result<Option<sex_ops::HttpRequest>, sex_ops::HttpResponse> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+
+    // 1. Read until `\r\n\r\n` header terminator.
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > MAX_HTTP_HEADER_BYTES {
+                return Err(sex_ops::HttpResponse::error_json(
+                    431,
+                    "Request Header Fields Too Large",
+                    "HTTP headers exceed 64 KiB limit",
+                ));
+            }
+            break pos;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err(sex_ops::HttpResponse::error_json(
+                431,
+                "Request Header Fields Too Large",
+                "HTTP headers exceed 64 KiB limit",
+            ));
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(sex_ops::HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "incomplete HTTP request headers",
+                ));
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(sex_ops::HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "HTTP header read timeout or IO error",
+                ));
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    };
+
+    // 2. Validate UTF-8 headers and parse Content-Length strictly.
+    let head_str = core::str::from_utf8(&buf[..header_end]).map_err(|_| {
+        sex_ops::HttpResponse::error_json(400, "Bad Request", "non-UTF8 HTTP headers")
+    })?;
+    let mut content_len: Option<usize> = None;
+    for line in head_str.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(sex_ops::HttpResponse::error_json(
+                    501,
+                    "Not Implemented",
+                    "Transfer-Encoding is not supported",
+                ));
+            }
+            if key.eq_ignore_ascii_case("content-length") {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(sex_ops::HttpResponse::error_json(
+                        400,
+                        "Bad Request",
+                        "invalid Content-Length",
+                    ));
+                }
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    sex_ops::HttpResponse::error_json(400, "Bad Request", "invalid Content-Length")
+                })?;
+                if let Some(prev) = content_len {
+                    if prev != parsed {
+                        return Err(sex_ops::HttpResponse::error_json(
+                            400,
+                            "Bad Request",
+                            "conflicting Content-Length headers",
+                        ));
+                    }
+                }
+                content_len = Some(parsed);
+            }
+        }
+    }
+    let body_len = content_len.unwrap_or(0);
+    if body_len > MAX_HTTP_BODY_BYTES {
+        return Err(sex_ops::HttpResponse::error_json(
+            413,
+            "Payload Too Large",
+            "HTTP request body exceeds 1 MiB limit",
+        ));
+    }
+
+    // 3. Read exact remaining Content-Length bytes.
+    let total_len = header_end + 4 + body_len;
+    while buf.len() < total_len {
+        let need = (total_len - buf.len()).min(tmp.len());
+        match stream.read(&mut tmp[..need]) {
+            Ok(0) => {
+                return Err(sex_ops::HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "truncated HTTP request body",
+                ));
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return Err(sex_ops::HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "HTTP body read error",
+                ));
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+
+    parse_http_request(&buf[..total_len]).map(Some).ok_or_else(|| {
+        sex_ops::HttpResponse::error_json(400, "Bad Request", "malformed HTTP request")
+    })
+}
+
 /// Handle one incoming HTTP/1.1 connection (including live streaming SSE on `/api/v1/events`)
 /// with Multipass / Shibari authentication middleware.
 pub fn handle_connection(
@@ -203,15 +335,14 @@ pub fn handle_connection(
     live_sse: bool,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = [0u8; 16_384];
-    let n = match stream.read(&mut buf) {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
-    };
-    let Some(req) = parse_http_request(&buf[..n]) else {
-        let resp = sex_ops::HttpResponse::error_json(400, "Bad Request", "malformed HTTP request");
-        let _ = stream.write_all(&resp.to_http1_bytes());
-        return;
+    let req = match read_http_request_from(&mut stream) {
+        Ok(Some(req)) => req,
+        Ok(None) => return,
+        Err(err_resp) => {
+            let _ = stream.write_all(&err_resp.to_http1_bytes());
+            let _ = stream.flush();
+            return;
+        }
     };
 
     if live_sse && req.method == sex_ops::HttpMethod::Get && req.path == "/api/v1/events" {
@@ -556,6 +687,69 @@ mod tests {
         handle.join().unwrap();
     }
 
+    fn http_roundtrip_bytes(addr: std::net::SocketAddr, raw_req: &str) -> Vec<u8> {
+        let mut stream = TcpStream::connect(addr).expect("connect failed");
+        stream.write_all(raw_req.as_bytes()).expect("write failed");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).expect("read failed");
+        resp
+    }
+
+    #[test]
+    fn http_server_serves_binary_wallpapers_and_404_over_tcp() {
+        let ws = Arc::new(Mutex::new(OpsWorkspace::preset_zima(1000)));
+        let auth = Arc::new(AuthMiddleware::none());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+
+        let ws_srv = Arc::clone(&ws);
+        let auth_srv = Arc::clone(&auth);
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_connection(stream, Arc::clone(&ws_srv), Arc::clone(&auth_srv), false);
+                }
+            }
+        });
+
+        let webp_resp = http_roundtrip_bytes(
+            addr,
+            "GET /assets/server-wallpapers/zima-homarr-bg.webp HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let hdr_end = webp_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("missing HTTP header terminator");
+        let hdr_str = std::str::from_utf8(&webp_resp[..hdr_end]).unwrap();
+        assert!(hdr_str.starts_with("HTTP/1.1 200 OK"));
+        assert!(hdr_str.contains("Content-Type: image/webp"));
+        assert_eq!(
+            &webp_resp[hdr_end + 4..],
+            sex_ops::webui::ZIMA_WALLPAPER_WEBP
+        );
+
+        let png_resp = http_roundtrip_bytes(
+            addr,
+            "GET /assets/server-wallpapers/xaebia-logo.png HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let png_hdr_end = png_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("missing HTTP header terminator");
+        assert_eq!(
+            &png_resp[png_hdr_end + 4..],
+            sex_ops::webui::XAEBIA_LOGO_PNG
+        );
+
+        let missing_resp = http_roundtrip(
+            addr,
+            "GET /assets/server-wallpapers/nonexistent.webp HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(missing_resp.starts_with("HTTP/1.1 404 Not Found"));
+
+        handle.join().unwrap();
+    }
+
     #[test]
     fn load_workspace_from_preset_and_temp_toml_file() {
         let ws = load_workspace("zima", None, "simulated").expect("zima preset");
@@ -567,5 +761,125 @@ mod tests {
         assert_eq!(ws2.manifest.engines.len(), 8);
         assert_eq!(ws2.backend.kind, BackendKind::HostOs);
         let _ = fs::remove_file(&tmp);
+    }
+
+    struct SplitChunkReader<'a> {
+        chunks: &'a [Result<&'a [u8], io::ErrorKind>],
+        idx: usize,
+    }
+
+    impl<'a> Read for SplitChunkReader<'a> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.idx >= self.chunks.len() {
+                return Ok(0);
+            }
+            let item = &self.chunks[self.idx];
+            self.idx += 1;
+            match item {
+                Ok(bytes) => {
+                    let n = bytes.len().min(out.len());
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                Err(kind) => Err(io::Error::new(*kind, "simulated read error")),
+            }
+        }
+    }
+
+    #[test]
+    fn read_http_request_handles_split_reads_eintr_and_framing_errors() {
+        let body = b"{\"command\":\"sv status\"}";
+        let hdr_part1 = b"POST /api/v1/terminal/exec HTTP/1.1\r\nHost: localhost\r\n";
+        let hdr_part2 = format!("Content-Length: {}\r\n\r\n", body.len());
+        let (b1, b2) = body.split_at(10);
+        let chunks = [
+            Ok(&hdr_part1[..]),
+            Err(io::ErrorKind::Interrupted),
+            Ok(hdr_part2.as_bytes()),
+            Ok(b1),
+            Ok(b2),
+        ];
+        let mut reader = SplitChunkReader {
+            chunks: &chunks,
+            idx: 0,
+        };
+        let req = read_http_request_from(&mut reader)
+            .expect("split POST must succeed")
+            .expect("must not be empty EOF");
+        assert_eq!(req.method, sex_ops::HttpMethod::Post);
+        assert_eq!(req.path, "/api/v1/terminal/exec");
+        assert_eq!(req.body, "{\"command\":\"sv status\"}");
+
+        // Clean empty EOF returns Ok(None)
+        let mut empty = SplitChunkReader {
+            chunks: &[],
+            idx: 0,
+        };
+        assert!(read_http_request_from(&mut empty).unwrap().is_none());
+
+        // Truncated body returns 400
+        let trunc_chunks = [Ok(b"POST /api/v1/terminal/exec HTTP/1.1\r\nContent-Length: 20\r\n\r\nhi".as_slice())];
+        let mut trunc = SplitChunkReader {
+            chunks: &trunc_chunks,
+            idx: 0,
+        };
+        let err = read_http_request_from(&mut trunc).unwrap_err();
+        assert_eq!(err.status, 400);
+
+        // Oversized Content-Length returns 413
+        let big_chunks = [Ok(b"POST /api/v1/terminal/exec HTTP/1.1\r\nContent-Length: 2000000\r\n\r\n".as_slice())];
+        let mut big = SplitChunkReader {
+            chunks: &big_chunks,
+            idx: 0,
+        };
+        let err_big = read_http_request_from(&mut big).unwrap_err();
+        assert_eq!(err_big.status, 413);
+    }
+
+    #[test]
+    fn split_tcp_writes_succeed_200_ok() {
+        let ws = Arc::new(Mutex::new(load_workspace("zima", None, "host").unwrap()));
+        let auth = Arc::new(AuthMiddleware::none());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+
+        let ws_srv = Arc::clone(&ws);
+        let auth_srv = Arc::clone(&auth);
+        let handle = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_connection(stream, ws_srv, auth_srv, false);
+            }
+        });
+
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        let _ = stream.set_nodelay(true);
+        let body = "{\"command\":\"sv status\"}";
+        let headers = format!(
+            "POST /api/v1/terminal/exec HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(&headers.as_bytes()[..18]).unwrap();
+        stream.flush().unwrap();
+        stream.write_all(&headers.as_bytes()[18..]).unwrap();
+        stream.flush().unwrap();
+        stream.write_all(&body.as_bytes()[..9]).unwrap();
+        stream.flush().unwrap();
+        stream.write_all(&body.as_bytes()[9..]).unwrap();
+        stream.flush().unwrap();
+
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+        assert!(resp.contains("\"ok\":true"), "got: {resp}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn tier5_rejects_signed_content_length_and_transfer_encoding() {
+        let mut r1 = &b"POST /api/v1/terminal/exec HTTP/1.1\r\nHost: localhost\r\nContent-Length: +5\r\n\r\nhello"[..];
+        assert_eq!(read_http_request_from(&mut r1).unwrap_err().status, 400);
+
+        let mut r2 = &b"POST /api/v1/terminal/exec HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..];
+        assert_eq!(read_http_request_from(&mut r2).unwrap_err().status, 501);
     }
 }

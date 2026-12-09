@@ -353,8 +353,24 @@ pub fn parse_request(buf: &[u8]) -> Result<(Request, usize), HttpError> {
         Some(c) if c == "keep-alive" => req.close = false,
         _ => {}
     }
+    let mut cl_headers = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"));
+    let cl_first = cl_headers.next();
+    if cl_first.is_some() && cl_headers.next().is_some() {
+        return Err(HttpError::BadRequest);
+    }
+    let mut te_headers = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"));
+    let te_first = te_headers.next();
+    if te_first.is_some() && te_headers.next().is_some() {
+        return Err(HttpError::BadRequest);
+    }
+    if te_first.is_some() && cl_first.is_some() {
+        return Err(HttpError::BadRequest);
+    }
     let mut at = head_end + 4;
-    if req.header("Transfer-Encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
+    if let Some((_, te_val)) = te_first {
+        if !te_val.trim().eq_ignore_ascii_case("chunked") {
+            return Err(HttpError::BadRequest);
+        }
         loop {
             let rest = &buf[at..];
             let le = find(&rest[..rest.len().min(64)], b"\r\n").ok_or(if rest.len() >= 64 { HttpError::BadRequest } else { HttpError::Incomplete })?;
@@ -379,8 +395,12 @@ pub fn parse_request(buf: &[u8]) -> Result<(Request, usize), HttpError> {
             if &buf[at + size..at + size + 2] != b"\r\n" { return Err(HttpError::BadRequest); }
             at += size + 2;
         }
-    } else if let Some(cl) = req.header("Content-Length") {
-        let n: usize = cl.trim().parse().map_err(|_| HttpError::BadRequest)?;
+    } else if let Some((_, cl)) = cl_first {
+        let cl_s = cl.trim();
+        if cl_s.is_empty() || !cl_s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(HttpError::BadRequest);
+        }
+        let n: usize = cl_s.parse().map_err(|_| HttpError::TooLarge)?;
         if n > MAX_BODY { return Err(HttpError::TooLarge); }
         if buf.len() < at + n { return Err(HttpError::Incomplete); }
         req.body = buf[at..at + n].to_vec();
@@ -1456,6 +1476,10 @@ mod tests {
         assert_eq!((r.body.as_slice(), n), (&b"Wikipedia"[..], chunked.len()));
         assert_eq!(parse_request(&chunked[..chunked.len() - 3]), Err(HttpError::Incomplete));
         assert_eq!(parse_request(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"), Err(HttpError::BadRequest));
+        assert_eq!(parse_request(b"POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello12345"), Err(HttpError::BadRequest));
+        assert_eq!(parse_request(b"POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"), Err(HttpError::BadRequest));
+        assert_eq!(parse_request(b"POST /x HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello"), Err(HttpError::BadRequest));
+        assert_eq!(parse_request(b"POST /x HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"), Err(HttpError::BadRequest));
         let resp = Response::new(200, "text/plain", b"hi".to_vec()).with("X-Evil", "a\r\nSet-Cookie: x").to_bytes();
         assert_eq!(resp, b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Evil: aSet-Cookie: x\r\nContent-Length: 2\r\n\r\nhi".to_vec());
     }
@@ -1654,5 +1678,17 @@ mod tests {
         assert!(bytes.starts_with(b"HTTP/1.1 200") && bytes.windows(8).any(|w| w == b"Swingers"));
         let HttpOutcome::Reply { close, consumed, .. } = s.handle_http(b"BAD\r\n\r\nmore", &mut m) else { panic!() };
         assert!(close && consumed == 11);
+    }
+
+    #[test]
+    fn tier5_rejects_duplicate_or_non_chunked_transfer_encoding() {
+        assert!(matches!(
+            parse_request(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+            Err(HttpError::BadRequest)
+        ));
+        assert!(matches!(
+            parse_request(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n"),
+            Err(HttpError::BadRequest)
+        ));
     }
 }

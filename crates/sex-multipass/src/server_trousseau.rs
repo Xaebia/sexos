@@ -45,7 +45,7 @@ pub const MAX_CHUNK_SIZE: usize = 1024 * 1024;
 /// Maximum total sealed server bundle size (64 MiB — lifts desktop's 64 KiB cap).
 pub const MAX_SERVER_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of typed slots in a Server Trousseau.
-pub const MAX_SERVER_SLOTS: usize = 256;
+pub const MAX_SERVER_SLOTS: usize = 1024;
 /// Maximum size of a single slot payload (16 MiB, e.g. Immich/Watch metadata indexes).
 pub const MAX_SLOT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -210,6 +210,40 @@ pub enum ServerSlotKind {
     ImmichAlbumIndex = 14,
     /// Native SexOS server engine manifest (ingress, dns, torrent, cloud, etc.).
     EngineManifest = 15,
+    /// Container unit definition (compose service, quadlet, or `container-*.service`).
+    ContainerUnit = 16,
+    /// Systemd service, timer, mount, or automount unit.
+    SystemdUnit = 17,
+    /// Scheduled cron job entry (`crontab` or `/etc/cron.d/*`).
+    CronJob = 18,
+    /// Host storage topology (Btrfs pools, `/etc/fstab`, `/etc/exports`, `/etc/samba/smb.conf`).
+    StorageTopology = 19,
+    /// Host firewall ruleset and port ACL policy (e.g. `/etc/narwal/guard.nft`).
+    FirewallPolicy = 20,
+    /// Multi-instance Headscale + Headplane configuration, DERP/STUN, split DNS & extra records.
+    HeadscaleInstance = 21,
+    /// Gluetun VPN gateway config, PIA port-forwarding state, `vpn-widget.py` & `pf-sync.sh`.
+    GluetunVpn = 22,
+    /// RustDesk relay (`hbbs`/`hbbr`/`rustdesk-api`) config and Ed25519 identity keypair.
+    RustDeskRelay = 23,
+    /// Matrix Synapse, MAS, Passport, Realtime, World, Private-Passage & Coturn stack.
+    MatrixXMeta = 24,
+    /// Nextcloud + Collabora CODE cloud office config and cron integration.
+    CloudOffice = 25,
+    /// Media & reader apps (Kavita, Audiobookshelf, Koito, Navidrome, Dispatcharr, Tracearr, proxies).
+    MediaReaderStack = 26,
+    /// Torrent control plane (`qui` `config.toml` & qBittorrent config).
+    TorrentControl = 27,
+    /// Homarr board metadata, custom frosted-glass CSS, apps, items, search engines & integrations.
+    HomarrBoard = 28,
+    /// Homarr uploaded wallpaper/logo media blob extracted from `db.sqlite`.
+    HomarrMedia = 29,
+    /// Ops & fleet telemetry tools (Dashdot, Glances, Headplane, Cockpit).
+    OpsTelemetry = 30,
+    /// Agent/automation workloads (Narhorn, Dresby, Dograh, pollers, `sexos-runner@`).
+    AgentWorkload = 31,
+    /// Static web site / asset bundle served by edge proxy (`kawai`, `data`, `play`).
+    StaticSite = 32,
 }
 
 impl ServerSlotKind {
@@ -230,6 +264,23 @@ impl ServerSlotKind {
             13 => Some(Self::WatchScrobbleIndex),
             14 => Some(Self::ImmichAlbumIndex),
             15 => Some(Self::EngineManifest),
+            16 => Some(Self::ContainerUnit),
+            17 => Some(Self::SystemdUnit),
+            18 => Some(Self::CronJob),
+            19 => Some(Self::StorageTopology),
+            20 => Some(Self::FirewallPolicy),
+            21 => Some(Self::HeadscaleInstance),
+            22 => Some(Self::GluetunVpn),
+            23 => Some(Self::RustDeskRelay),
+            24 => Some(Self::MatrixXMeta),
+            25 => Some(Self::CloudOffice),
+            26 => Some(Self::MediaReaderStack),
+            27 => Some(Self::TorrentControl),
+            28 => Some(Self::HomarrBoard),
+            29 => Some(Self::HomarrMedia),
+            30 => Some(Self::OpsTelemetry),
+            31 => Some(Self::AgentWorkload),
+            32 => Some(Self::StaticSite),
             _ => None,
         }
     }
@@ -255,6 +306,23 @@ impl ServerSlotKind {
             Self::WatchScrobbleIndex => "watch_scrobble_index",
             Self::ImmichAlbumIndex => "immich_album_index",
             Self::EngineManifest => "engine_manifest",
+            Self::ContainerUnit => "container_unit",
+            Self::SystemdUnit => "systemd_unit",
+            Self::CronJob => "cron_job",
+            Self::StorageTopology => "storage_topology",
+            Self::FirewallPolicy => "firewall_policy",
+            Self::HeadscaleInstance => "headscale_instance",
+            Self::GluetunVpn => "gluetun_vpn",
+            Self::RustDeskRelay => "rustdesk_relay",
+            Self::MatrixXMeta => "matrix_xmeta",
+            Self::CloudOffice => "cloud_office",
+            Self::MediaReaderStack => "media_reader_stack",
+            Self::TorrentControl => "torrent_control",
+            Self::HomarrBoard => "homarr_board",
+            Self::HomarrMedia => "homarr_media",
+            Self::OpsTelemetry => "ops_telemetry",
+            Self::AgentWorkload => "agent_workload",
+            Self::StaticSite => "static_site",
         }
     }
 
@@ -272,6 +340,15 @@ impl ServerSlotKind {
                 | Self::ArrIndexerKey
                 | Self::IptvCredentials
                 | Self::RadicleIdentity
+                | Self::ContainerUnit
+                | Self::HeadscaleInstance
+                | Self::GluetunVpn
+                | Self::RustDeskRelay
+                | Self::MatrixXMeta
+                | Self::CloudOffice
+                | Self::MediaReaderStack
+                | Self::TorrentControl
+                | Self::AgentWorkload
         )
     }
 
@@ -288,12 +365,27 @@ impl ServerSlotKind {
                 | Self::ArrIndexerKey
                 | Self::IptvCredentials
                 | Self::RadicleIdentity
+                | Self::ContainerUnit
+                | Self::HeadscaleInstance
+                | Self::GluetunVpn
+                | Self::RustDeskRelay
+                | Self::MatrixXMeta
+                | Self::CloudOffice
+                | Self::MediaReaderStack
+                | Self::TorrentControl
+                | Self::AgentWorkload
         )
     }
 
     /// Canonical SexOS Server target path for a slot of this kind with the given logical name.
     pub fn default_target_path(self, name: &str) -> String {
-        let safe = sanitize_segment(name);
+        let mut safe = sanitize_segment(name);
+        if safe.len() > 180 {
+            safe.truncate(180);
+            if safe == "." || safe == ".." {
+                safe = "item".into();
+            }
+        }
         match self {
             Self::ServerConfig => "/system/server.toml".into(),
             Self::AcmeAccount => format!("/system/server/acme/{safe}.json"),
@@ -310,6 +402,23 @@ impl ServerSlotKind {
             Self::WatchScrobbleIndex => format!("/system/server/media/{safe}.json"),
             Self::ImmichAlbumIndex => format!("/system/server/photos/{safe}.json"),
             Self::EngineManifest => format!("/system/server/engines/{safe}.toml"),
+            Self::ContainerUnit => format!("/system/server/containers/{safe}.json"),
+            Self::SystemdUnit => format!("/system/server/systemd/{safe}.json"),
+            Self::CronJob => format!("/system/server/cron/{safe}.json"),
+            Self::StorageTopology => format!("/system/server/storage/{safe}.json"),
+            Self::FirewallPolicy => format!("/system/server/firewall/{safe}.json"),
+            Self::HeadscaleInstance => format!("/system/server/headscale/{safe}.inst.json"),
+            Self::GluetunVpn => format!("/system/server/vpn/{safe}.json"),
+            Self::RustDeskRelay => format!("/system/server/rustdesk/{safe}.json"),
+            Self::MatrixXMeta => format!("/system/server/comms/{safe}.json"),
+            Self::CloudOffice => format!("/system/server/cloud/{safe}.json"),
+            Self::MediaReaderStack => format!("/system/server/media_apps/{safe}.json"),
+            Self::TorrentControl => format!("/system/server/torrent/{safe}.json"),
+            Self::HomarrBoard => format!("/system/server/homarr/{safe}.json"),
+            Self::HomarrMedia => format!("/system/server/homarr/media/{safe}"),
+            Self::OpsTelemetry => format!("/system/server/ops/{safe}.json"),
+            Self::AgentWorkload => format!("/system/server/agents/{safe}.json"),
+            Self::StaticSite => format!("/system/server/sites/{safe}.json"),
         }
     }
 }
@@ -386,6 +495,17 @@ impl ServerSlot {
 
     pub fn with_target_path(mut self, path: impl Into<String>) -> Self {
         self.target_path = path.into();
+        self
+    }
+
+    pub fn with_secret_flags(mut self, secret: bool, shibari_only: bool) -> Self {
+        self.flags = 0;
+        if secret {
+            self.flags |= SLOT_FLAG_SECRET;
+        }
+        if shibari_only {
+            self.flags |= SLOT_FLAG_SHIBARI_ONLY;
+        }
         self
     }
 
@@ -1079,5 +1199,83 @@ mod tests {
             seal_server_bundle(&key, &identity, [1u8; 16], 1, &[bad], DEFAULT_CHUNK_SIZE),
             Err(ServerTrousseauError::InvalidSlot(_))
         ));
+    }
+
+    #[test]
+    fn all_32_slot_kinds_and_over_256_slots_round_trip() {
+        for tag in 1u16..=32 {
+            let kind = ServerSlotKind::from_tag(tag).expect("valid tag");
+            assert_eq!(kind.tag(), tag);
+            assert!(!kind.as_str().is_empty());
+            let path = kind.default_target_path("sample_item-01.json");
+            assert!(is_safe_server_path(&path), "unsafe path for tag {tag}: {path}");
+            assert!(path.len() <= 240);
+            let long_path = kind.default_target_path(&"x".repeat(230));
+            assert!(is_safe_server_path(&long_path), "unsafe long path for tag {tag}: {long_path}");
+            assert!(long_path.len() <= 240);
+        }
+        assert!(ServerSlotKind::from_tag(0).is_none());
+        assert!(ServerSlotKind::from_tag(33).is_none());
+
+        let key = sample_key(0x77);
+        let identity = ServerIdentity::derive(
+            &key,
+            "narwal",
+            "narwal.net.narwallagram.com",
+            ServerRole::EdgeGateway,
+            1_800_000_300,
+        );
+        let mut slots = Vec::new();
+        for tag in 1u16..=32 {
+            let kind = ServerSlotKind::from_tag(tag).unwrap();
+            slots.push(ServerSlot::new(
+                kind,
+                format!("slot_{tag:02}"),
+                format!("payload-{tag}-secret_marker").into_bytes(),
+            ));
+        }
+        // Push past the legacy 256-slot cap (e.g. 320 slots total).
+        for idx in 0..288 {
+            slots.push(ServerSlot::new(
+                ServerSlotKind::TlsCert,
+                format!("cert_{idx:03}.crt"),
+                format!("CERT-{idx:03}").into_bytes(),
+            ));
+        }
+        assert_eq!(slots.len(), 320);
+
+        let bundle = seal_server_bundle(
+            &key,
+            &identity,
+            [0x55u8; 16],
+            1_800_000_300,
+            &slots,
+            DEFAULT_CHUNK_SIZE,
+        )
+        .expect("seal 320 slots");
+        let opened = open_server_bundle(&key, &bundle).expect("open 320 slots");
+        assert_eq!(opened.slots.len(), 320);
+        assert_eq!(
+            opened.find_slot(ServerSlotKind::HomarrBoard, "slot_28").unwrap().target_path,
+            "/system/server/homarr/slot_28.json"
+        );
+        assert_eq!(
+            opened.find_slot(ServerSlotKind::HomarrMedia, "slot_29").unwrap().target_path,
+            "/system/server/homarr/media/slot_29"
+        );
+        assert_eq!(
+            opened.find_slot(ServerSlotKind::StaticSite, "slot_32").unwrap().target_path,
+            "/system/server/sites/slot_32.json"
+        );
+
+        let mut keeper = Keeper::new(0xABCD, 1024);
+        let knots = opened.load_secrets_into_shibari(Owner(2), &mut keeper).expect("shibari 320");
+        assert!(knots.contains_key("headscale_instance:slot_21"));
+        assert!(knots.contains_key("gluetun_vpn:slot_22"));
+        assert!(knots.contains_key("rustdesk_relay:slot_23"));
+        assert!(knots.contains_key("matrix_xmeta:slot_24"));
+        assert!(knots.contains_key("agent_workload:slot_31"));
+        assert!(!knots.contains_key("homarr_board:slot_28"));
+        assert!(!knots.contains_key("homarr_media:slot_29"));
     }
 }

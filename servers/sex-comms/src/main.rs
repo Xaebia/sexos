@@ -16,12 +16,16 @@ use sex_std as _;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_HEADER_LINES: usize = 128;
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 use sex_comms::matrix::MatrixConfig;
 use sex_comms::rtc_sfu::SfuConfig;
@@ -120,6 +124,12 @@ fn main() {
         std::process::exit(1);
     });
 
+    let multipass_secret = env::var("SEX_COMMS_MULTIPASS_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let require_sso_auth = multipass_secret.is_some() || !is_loopback_bind(&bind_addr);
+    let sso_secret = Arc::new(multipass_secret);
+
     eprintln!(
         "[sex-comms] Engine 7 listening on http://{bind_addr} (server_name={server_name}, data_dir={})",
         data_dir.display()
@@ -130,8 +140,9 @@ fn main() {
             Ok(stream) => {
                 let engine = Arc::clone(&engine);
                 let persistence = Arc::clone(&persistence);
+                let secret = Arc::clone(&sso_secret);
                 thread::spawn(move || {
-                    handle_connection(stream, engine, persistence);
+                    handle_connection(stream, engine, persistence, require_sso_auth, secret.as_deref());
                 });
             }
             Err(e) => eprintln!("[sex-comms] accept error: {e}"),
@@ -139,13 +150,50 @@ fn main() {
     }
 }
 
+fn is_loopback_bind(bind: &str) -> bool {
+    let host = bind
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(bind)
+        .trim_matches(|c| c == '[' || c == ']');
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn json_raw(status: u16, body: &str) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body: body.as_bytes().to_vec(),
+    }
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     engine: Arc<Mutex<CommsEngine<MemoryCommsStorage>>>,
     persistence: Arc<FilePersistence>,
+    require_sso_auth: bool,
+    sso_secret: Option<&str>,
 ) {
-    let Some(req) = parse_http_request(&mut stream) else {
-        return;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let req = match parse_http_request(&mut stream) {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(err_resp) => {
+            let _ = write_http_response(&mut stream, &err_resp);
+            return;
+        }
     };
 
     if req.method == "OPTIONS" {
@@ -156,6 +204,23 @@ fn handle_connection(
         };
         let _ = write_http_response(&mut stream, &resp);
         return;
+    }
+
+    if require_sso_auth && req.method == "POST" && req.path == "/_sex/multipass/v1/sso-token" {
+        let presented = req
+            .headers
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .map(str::trim);
+        let authorized = match (sso_secret, presented) {
+            (Some(exp), Some(act)) if !exp.is_empty() => constant_time_eq(exp.as_bytes(), act.as_bytes()),
+            _ => false,
+        };
+        if !authorized {
+            let resp = json_raw(401, r#"{"errcode":"M_UNAUTHORIZED","error":"Multipass admin token required"}"#);
+            let _ = write_http_response(&mut stream, &resp);
+            return;
+        }
     }
 
     let is_mutating = matches!(req.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH");
@@ -182,18 +247,53 @@ fn handle_connection(
     let _ = write_http_response(&mut stream, &resp);
 }
 
-fn parse_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).ok()? == 0 {
-        return None;
-    }
-    let parts: Vec<&str> = request_line.trim_end().split_whitespace().collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    let method = parts[0].to_ascii_uppercase();
-    let target = parts[1];
+fn parse_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, HttpResponse> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > MAX_HTTP_HEADER_BYTES {
+                return Err(json_raw(431, r#"{"error":"headers too large"}"#));
+            }
+            break pos + 4;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err(json_raw(431, r#"{"error":"headers too large"}"#));
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                return if buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(json_raw(400, r#"{"error":"incomplete headers"}"#))
+                };
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return if buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(json_raw(400, r#"{"error":"read error"}"#))
+                };
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    };
+
+    let head_str = std::str::from_utf8(&buf[..header_end - 4])
+        .map_err(|_| json_raw(400, r#"{"error":"non-UTF8 headers"}"#))?;
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| json_raw(400, r#"{"error":"missing request line"}"#))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| json_raw(400, r#"{"error":"missing method"}"#))?
+        .to_ascii_uppercase();
+    let target = parts
+        .next()
+        .ok_or_else(|| json_raw(400, r#"{"error":"missing target"}"#))?;
     let (path, query_str) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), Some(q)),
         None => (target.to_string(), None),
@@ -211,38 +311,67 @@ fn parse_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     }
 
     let mut headers = BTreeMap::new();
-    let mut content_length: usize = 0;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            break;
+    let mut content_length: Option<usize> = None;
+    for (idx, line) in lines.enumerate() {
+        if idx >= MAX_HTTP_HEADER_LINES {
+            return Err(json_raw(431, r#"{"error":"too many headers"}"#));
         }
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.is_empty() {
-            break;
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| json_raw(400, r#"{"error":"malformed header"}"#))?;
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if key.is_empty() || key.contains(' ') {
+            return Err(json_raw(400, r#"{"error":"invalid header name"}"#));
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
-            if key == "content-length" {
-                content_length = val.parse().unwrap_or(0).min(8 * 1024 * 1024);
+        if key == "transfer-encoding" {
+            return Err(json_raw(501, r#"{"error":"Transfer-Encoding not supported"}"#));
+        }
+        if key == "content-length" {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(json_raw(400, r#"{"error":"invalid Content-Length"}"#));
             }
-            headers.insert(key, val);
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| json_raw(413, r#"{"error":"Content-Length overflow"}"#))?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err(json_raw(400, r#"{"error":"conflicting Content-Length"}"#));
+                }
+            }
+            if parsed > MAX_HTTP_BODY_BYTES {
+                return Err(json_raw(413, r#"{"error":"Payload Too Large"}"#));
+            }
+            content_length = Some(parsed);
+        }
+        headers.insert(key, val.to_string());
+    }
+
+    let target_len = content_length.unwrap_or(0);
+    let mut body = Vec::with_capacity(target_len.min(64 * 1024));
+    let tail = &buf[header_end..];
+    if tail.len() >= target_len {
+        body.extend_from_slice(&tail[..target_len]);
+    } else {
+        body.extend_from_slice(tail);
+        while body.len() < target_len {
+            let need = (target_len - body.len()).min(tmp.len());
+            match stream.read(&mut tmp[..need]) {
+                Ok(0) => return Err(json_raw(400, r#"{"error":"truncated body"}"#)),
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(json_raw(400, r#"{"error":"body read error"}"#)),
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+            }
         }
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
-        return None;
-    }
-
-    Some(HttpRequest {
+    Ok(Some(HttpRequest {
         method,
         path,
         query,
         headers,
         body,
-    })
+    }))
 }
 
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
@@ -253,7 +382,10 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         _ => "OK",
     };
     let header = format!(
@@ -272,4 +404,85 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::
     stream.write_all(header.as_bytes())?;
     stream.write_all(&resp.body)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send_raw_comms(
+        engine: &Arc<Mutex<CommsEngine<MemoryCommsStorage>>>,
+        persistence: &Arc<FilePersistence>,
+        require_auth: bool,
+        secret: Option<&str>,
+        raw_req: &[u8],
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (srv, _) = listener.accept().unwrap();
+        client.write_all(raw_req).unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        handle_connection(
+            srv,
+            Arc::clone(engine),
+            Arc::clone(persistence),
+            require_auth,
+            secret,
+        );
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        resp
+    }
+
+    #[test]
+    fn tier5_sso_token_enforces_bearer_auth_and_strict_framing() {
+        let dir = env::temp_dir().join(format!("sex-comms-t5-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let engine = Arc::new(Mutex::new(CommsEngine::with_storage(
+            MatrixConfig::default(),
+            SfuConfig::default(),
+            MemoryCommsStorage::default(),
+        )));
+        let persistence = Arc::new(FilePersistence::new(&dir));
+
+        let unauth = send_raw_comms(
+            &engine,
+            &persistence,
+            true,
+            Some("comms-admin-tok"),
+            b"POST /_sex/multipass/v1/sso-token HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"), "got: {unauth}");
+
+        let authed = send_raw_comms(
+            &engine,
+            &persistence,
+            true,
+            Some("comms-admin-tok"),
+            b"POST /_sex/multipass/v1/sso-token HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer comms-admin-tok\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(!authed.starts_with("HTTP/1.1 401"), "unexpected 401: {authed}");
+
+        let bad_cl = send_raw_comms(
+            &engine,
+            &persistence,
+            false,
+            None,
+            b"POST /_matrix/client/v3/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: +5\r\n\r\nhello",
+        );
+        assert!(bad_cl.starts_with("HTTP/1.1 400 Bad Request"), "got: {bad_cl}");
+
+        let bad_te = send_raw_comms(
+            &engine,
+            &persistence,
+            false,
+            None,
+            b"POST /_matrix/client/v3/login HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        );
+        assert!(bad_te.starts_with("HTTP/1.1 501 Not Implemented"), "got: {bad_te}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
