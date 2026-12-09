@@ -492,7 +492,6 @@ impl<'a, D: Device> Fs<'a, D> {
             used += bits.count_ones() as u64;
         }
         for s in 0..SB_SLOTS { if !bit(self.mem.used, s) { return Err(Error::Corrupt); } }
-        if !bit(self.mem.used, self.root) { return Err(Error::Corrupt); }
         self.free = self.total - used;
         Ok(())
     }
