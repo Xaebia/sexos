@@ -7863,6 +7863,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-edge"
+version = "0.1.0"
+dependencies = [
+ "sex-http",
+ "sex-ice",
+ "sex-shields",
+ "sex-wg",
+]
+
+[[package]]
+name = "sex-edge-server"
+version = "0.1.0"
+dependencies = [
+ "sex-edge",
+]
+
+[[package]]
 name = "sex-egui"
 version = "0.1.0"
 dependencies = [
