@@ -156,6 +156,7 @@ members = [
     "crates/sex-print",
     "crates/sex-fetch",
     "crates/sex-shields",
+    "crates/sex-edge",
     "crates/sex-cobrowse",
     "crates/sex-extensions",
     "crates/sex-trust-config",
