@@ -7876,6 +7876,21 @@ name = "sex-dav"
 version = "0.1.0"
 
 [[package]]
+name = "sex-debrid"
+version = "0.1.0"
+dependencies = [
+ "sex-torrent",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "sex-debrid-server"
+version = "0.1.0"
+dependencies = [
+ "sex-debrid",
+]
+
+[[package]]
 name = "sex-disk"
 version = "0.1.0"
 dependencies = [
