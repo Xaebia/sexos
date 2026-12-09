@@ -1,0 +1,9 @@
+[package]
+name = "sex-acquire"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "SexOS Server Edition Engine 3: unified acquisition & media automation engine (qBittorrent WebAPI v2, Torznab/RSS aggregator, *Arr scheduler, VPN kill-switch, Denim idle hinting)"
+
+[dependencies]
+sex-torrent = { path = "../sex-torrent" }
