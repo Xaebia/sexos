@@ -283,6 +283,7 @@ members = [
     "crates/sex-arch-aarch64",
     "crates/sex-scene-gpu",
     "crates/sexc-pool",
+    "crates/sex-build-gpu",
     "servers/patchwork",
 ]
 [workspace.package]
