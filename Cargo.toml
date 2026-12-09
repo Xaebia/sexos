@@ -287,6 +287,8 @@ members = [
     "tools/sex-migrate",
     "apps/tether",
     "crates/sex-hotswap",
+    "crates/sex-ops",
+    "apps/sex-ops",
     "crates/sex-arch-aarch64",
     "crates/sex-scene-gpu",
     "servers/patchwork",
