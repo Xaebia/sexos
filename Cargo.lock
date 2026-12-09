@@ -7792,6 +7792,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-comms"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sex-ice",
+ "sex-rtc",
+ "sex-sdp",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "shibari",
+]
+
+[[package]]
+name = "sex-comms-server"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sex-comms",
+]
+
+[[package]]
 name = "sex-config"
 version = "0.1.0"
 dependencies = [
