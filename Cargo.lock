@@ -8610,6 +8610,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sexc-pool"
+version = "0.1.0"
+
+[[package]]
 name = "sexdisplay"
 version = "0.1.0"
 dependencies = [
