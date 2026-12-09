@@ -90,6 +90,7 @@ mod console_relay {
     pub fn not_started(_: usize) {}
 }
 mod fs_service {
+    pub fn replace_own(_path: &[u8], _data: &[u8]) -> bool { false }
     pub mod image_cache {
         pub fn get_path(_path: &[u8], _out: &mut [u8]) -> Option<Result<usize, ()>> { None }
         pub fn put_path(_path: &[u8], _data: &[u8]) {}
