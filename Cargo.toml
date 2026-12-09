@@ -296,6 +296,8 @@ members = [
     "servers/patchwork",
     "crates/sex-vault",
     "servers/sex-vault",
+    "crates/sex-agent",
+    "servers/sex-agent",
 ]
 [workspace.package]
 license = "GPL-3.0-only"
