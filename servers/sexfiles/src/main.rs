@@ -16,6 +16,7 @@ mod sexobject;
 mod spindle_history;
 mod spindle_probe;
 mod program_store;
+mod program_cache;
 mod restricted_image;
 mod restricted_runtime;
 mod restricted_job;

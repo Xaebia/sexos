@@ -107,6 +107,17 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
         remember_store_name(name, remember);
         return Ok(entry.len);
     }
+    // Hot in-RAM LRU program image cache: skips disk I/O when alternating between apps.
+    match crate::fs_service::image_cache::get_store(name, entry.len, entry.hash, image) {
+        Some(Ok(cached_len)) => {
+            unsafe { LAST_IMAGE = Some((name, entry.len, entry.hash)); }
+            sex_pdx::serial_record!("[files.program.read] bytes={} lba={} cached=1", cached_len, entry.lba);
+            remember_store_name(name, remember);
+            return Ok(cached_len as u32);
+        }
+        Some(Err(())) => return Err(store::TOO_LARGE),
+        None => {}
+    }
     // One command per shared-buffer run (up to 128 KiB), copied straight into the image:
     // a page at a time, a 26 MiB program cost 6,600 drive round trips.
     let run = (crate::vfs::diskfs_bridge_buf_len() as usize & !(store::SECTOR - 1)).max(BLOCK_BYTES);
@@ -124,6 +135,7 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
         sex_pdx::serial_record!("[files.program.corrupt] bytes={}", len);
         return Err(store::CORRUPT);
     }
+    crate::fs_service::image_cache::put_store(name, entry.hash, &image[..len]);
     unsafe { LAST_IMAGE = Some((name, entry.len, entry.hash)); }
     sex_pdx::serial_record!("[files.program.read] bytes={} lba={}", len, entry.lba);
     remember_store_name(name, remember);
