@@ -281,6 +281,8 @@ members = [
     "crates/sex-hotswap",
     "crates/sex-arch-aarch64",
     "servers/patchwork",
+    "crates/sex-debrid",
+    "servers/sex-debrid",
 ]
 [workspace.package]
 license = "GPL-3.0-only"
