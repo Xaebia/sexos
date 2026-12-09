@@ -21,6 +21,9 @@ use sexbuild::fat::make_boot_image;
 use sexbuild::firmware::{make_nvidia_firmware_pack, make_wifi_firmware_pack};
 use sexbuild::iso9660::build_iso;
 use sexbuild::limine_bios::{bios_install, patch_limine_paths, BiosInstallOptions};
+use sexbuild::orchestrator::{
+    hash_directory_parallel, run_bench_dag, run_cache_stats, run_plan, run_scan,
+};
 use sexbuild::parity::verify_parity;
 use sexbuild::pipeline_guard::run_pipeline_guard;
 use sexbuild::receipts;
@@ -68,7 +71,22 @@ usage: sexbuild [command] [options]
   package-iso --root ISO_ROOT --out FILE
   limine-bios-install <device> [gpt_part_idx] [--quiet] [--force-mbr] [--uninstall] [--uninstall-data-file=FILE]
   patch-limine [paths...]
-  strip-recording --root ISO_ROOT --receipt FILE"
+  strip-recording --root ISO_ROOT --receipt FILE
+
+  plan <spec.toml> [--p-cores N] [--e-cores N] [--no-pipelining]
+      Print critical-path DAG waves, core pinning, and speedup vs. FIFO.
+
+  hash <dir>
+      Compute a parallel SHA-256 Merkle tree root over <dir>.
+
+  scan <elf-or-bin>...
+      Run the pure-Rust SWAR 64-bit WRPKRU/XRSTOR/XRSTORS safety gate.
+
+  cache-stats [--cache-dir DIR]
+      Display Merkle CoW build cache hit-rate, eviction, and saved-CPU telemetry.
+
+  bench-dag [--p-cores N] [--e-cores N]
+      Benchmark Critical-Path + .rmeta pipelining vs. FIFO on an 80-crate SexOS graph."
     );
 }
 
@@ -453,6 +471,111 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 &iso_root.ok_or("strip-recording requires --root")?,
                 &receipt.ok_or("strip-recording requires --receipt")?,
             )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "plan" => {
+            let mut spec: Option<PathBuf> = None;
+            let mut p_cores = 6usize;
+            let mut e_cores = 4usize;
+            let mut rmeta_pipelining = true;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--p-cores" => {
+                        i += 1;
+                        p_cores = args
+                            .get(i)
+                            .ok_or("--p-cores requires a number")?
+                            .parse()
+                            .map_err(|_| "invalid --p-cores value".to_string())?;
+                    }
+                    "--e-cores" => {
+                        i += 1;
+                        e_cores = args
+                            .get(i)
+                            .ok_or("--e-cores requires a number")?
+                            .parse()
+                            .map_err(|_| "invalid --e-cores value".to_string())?;
+                    }
+                    "--no-pipelining" => rmeta_pipelining = false,
+                    other if spec.is_none() => spec = Some(PathBuf::from(other)),
+                    other => return Err(format!("unexpected plan argument: {other}")),
+                }
+                i += 1;
+            }
+            let spec_path = spec.ok_or_else(|| "usage: sexbuild plan <spec.toml>".to_string())?;
+            let report = run_plan(&spec_path, p_cores, e_cores, rmeta_pipelining)?;
+            print!("{report}");
+            Ok(ExitCode::SUCCESS)
+        }
+        "hash" => {
+            if args.len() != 2 {
+                return Err("usage: sexbuild hash <dir>".to_string());
+            }
+            let report = hash_directory_parallel(Path::new(&args[1]))?;
+            println!(
+                "{}  {} ({} files, {} bytes, {} threads)",
+                report.root, args[1], report.file_count, report.total_bytes, report.worker_threads
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        "scan" => {
+            let paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+            let (report, all_clean) = run_scan(&paths)?;
+            print!("{report}");
+            if all_clean {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::FAILURE)
+            }
+        }
+        "cache-stats" => {
+            let mut cache_dir = env::var_os("SEXBUILD_CACHE_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(".sexbuild-cache"));
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--cache-dir" => {
+                        i += 1;
+                        cache_dir = PathBuf::from(args.get(i).ok_or("--cache-dir requires a path")?);
+                    }
+                    other => return Err(format!("unexpected cache-stats argument: {other}")),
+                }
+                i += 1;
+            }
+            let report = run_cache_stats(&cache_dir)?;
+            print!("{report}");
+            Ok(ExitCode::SUCCESS)
+        }
+        "bench-dag" => {
+            let mut p_cores = 6usize;
+            let mut e_cores = 4usize;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--p-cores" => {
+                        i += 1;
+                        p_cores = args
+                            .get(i)
+                            .ok_or("--p-cores requires a number")?
+                            .parse()
+                            .map_err(|_| "invalid --p-cores value".to_string())?;
+                    }
+                    "--e-cores" => {
+                        i += 1;
+                        e_cores = args
+                            .get(i)
+                            .ok_or("--e-cores requires a number")?
+                            .parse()
+                            .map_err(|_| "invalid --e-cores value".to_string())?;
+                    }
+                    other => return Err(format!("unexpected bench-dag argument: {other}")),
+                }
+                i += 1;
+            }
+            let report = run_bench_dag(p_cores, e_cores)?;
+            print!("{}", report.format_table());
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!(
