@@ -9,9 +9,11 @@
 //! verification of blending, rounded corners, clipping, gradients, shadows,
 //! backdrop blur, zero-copy surfaces, and front-to-back occlusion culling.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 use crate::scene::{RectI32, Rgba8, SceneOp, SceneOpKind};
 use crate::tiler::{TileGrid, TILE_SIZE};
@@ -223,22 +225,8 @@ impl SpvBuilder {
     }
 }
 
-/// Emit a valid SPIR-V 1.5 `GLCompute` single-pass compositor shader (`LocalSize 16 16 1`).
-///
-/// Descriptor bindings (Descriptor Set 0):
-/// - Binding 0 (`SceneOps` SSBO, readonly): flat `u32[]` (8 words per [`SceneOp`])
-/// - Binding 1 (`TileBins` SSBO, readonly): flat `u32[]` (`(offset, count)` table + op indices)
-/// - Binding 2 (`Scanout` SSBO, write): flat `u32[]` (packed RGBA8 framebuffer)
-/// - Binding 3 (`Params` SSBO, readonly): `{ screen_width, screen_height, tiles_x, tiles_y, clear_color }`
-///
-/// Shader features:
-/// - Proper signed `i16` sign-extension for `SceneOp` `(x, y)` coordinates (`OpShiftLeftLogical` +
-///   `OpShiftRightArithmetic` + `OpSGreaterThanEqual`/`OpSLessThan`), so partially offscreen windows
-///   at negative coordinates render accurately.
-/// - Loads word 0 (`opcode | flags << 16`) for opcode dispatch (`SolidRect`, `RoundedRect` SDF AA,
-///   `ClipPush` / `ClipPop` with an 8-level clip stack).
-/// - Exact Porter-Duff source-over straight-alpha blending instead of blind overwrite.
-pub fn emit_compositor_spv_words() -> Vec<u32> {
+/// Build a fresh SPIR-V 1.5 `GLCompute` single-pass compositor shader (`LocalSize 16 16 1`).
+fn build_compositor_spv_words() -> Vec<u32> {
     let mut b = SpvBuilder::new();
 
     // 1. Capabilities, Extended Instruction Import & Memory Model.
@@ -1380,14 +1368,154 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
     b.finish()
 }
 
-/// Emit the SPIR-V 1.5 compositor shader as little-endian bytes (`words.len() * 4`).
-pub fn emit_compositor_spv_bytes() -> Vec<u8> {
-    let words = emit_compositor_spv_words();
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for w in words {
-        bytes.extend_from_slice(&w.to_le_bytes());
+// One-time lock-free cache for the immutable SPIR-V 1.5 compositor shader words.
+// States: 0 = uninitialized, 1 = initializing, 2 = ready.
+static SPV_WORDS_STATE: AtomicU8 = AtomicU8::new(0);
+static SPV_WORDS_PTR: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
+static SPV_WORDS_LEN: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(target_endian = "little"))]
+static SPV_BYTES_STATE: AtomicU8 = AtomicU8::new(0);
+#[cfg(not(target_endian = "little"))]
+static SPV_BYTES_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+#[cfg(not(target_endian = "little"))]
+static SPV_BYTES_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Return a cached `'static` slice of the SPIR-V 1.5 `GLCompute` single-pass compositor
+/// shader (`LocalSize 16 16 1`).
+///
+/// Descriptor bindings (Descriptor Set 0):
+/// - Binding 0 (`SceneOps` SSBO, readonly): flat `u32[]` (8 words per [`SceneOp`])
+/// - Binding 1 (`TileBins` SSBO, readonly): flat `u32[]` (`(offset, count)` table + op indices)
+/// - Binding 2 (`Scanout` SSBO, write): flat `u32[]` (packed RGBA8 framebuffer)
+/// - Binding 3 (`Params` SSBO, readonly): `{ screen_width, screen_height, tiles_x, tiles_y, clear_color }`
+///
+/// Shader features:
+/// - Proper signed `i16` sign-extension for `SceneOp` `(x, y)` coordinates (`OpShiftLeftLogical` +
+///   `OpShiftRightArithmetic` + `OpSGreaterThanEqual`/`OpSLessThan`), so partially offscreen windows
+///   at negative coordinates render accurately.
+/// - Loads word 0 (`opcode | flags << 16`) for opcode dispatch (`SolidRect`, `RoundedRect` SDF AA,
+///   `ClipPush` / `ClipPop` with an 8-level clip stack).
+/// - Exact Porter-Duff source-over straight-alpha blending instead of blind overwrite.
+///
+/// The SPIR-V word stream is constructed once on first access and cached for the
+/// lifetime of the process/kernel, so subsequent calls perform zero heap allocations
+/// and zero shader reconstruction.
+#[inline]
+pub fn compositor_spv_words() -> &'static [u32] {
+    if SPV_WORDS_STATE.load(Ordering::Acquire) == 2 {
+        let ptr = SPV_WORDS_PTR.load(Ordering::Relaxed);
+        let len = SPV_WORDS_LEN.load(Ordering::Relaxed);
+        // SAFETY: `SPV_WORDS_PTR` and `SPV_WORDS_LEN` were stored before the Release
+        // store of `2` to `SPV_WORDS_STATE`, and point to an immutable `'static` leaked slice.
+        return unsafe { core::slice::from_raw_parts(ptr, len) };
     }
-    bytes
+    compositor_spv_words_init()
+}
+
+#[cold]
+fn compositor_spv_words_init() -> &'static [u32] {
+    loop {
+        match SPV_WORDS_STATE.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire) {
+            Ok(_) => {
+                let words = build_compositor_spv_words();
+                let leaked: &'static [u32] = Box::leak(words.into_boxed_slice());
+                SPV_WORDS_PTR.store(leaked.as_ptr() as *mut u32, Ordering::Relaxed);
+                SPV_WORDS_LEN.store(leaked.len(), Ordering::Relaxed);
+                SPV_WORDS_STATE.store(2, Ordering::Release);
+                return leaked;
+            }
+            Err(2) => {
+                let ptr = SPV_WORDS_PTR.load(Ordering::Relaxed);
+                let len = SPV_WORDS_LEN.load(Ordering::Relaxed);
+                // SAFETY: Published before Release store of `2`.
+                return unsafe { core::slice::from_raw_parts(ptr, len) };
+            }
+            Err(_) => core::hint::spin_loop(),
+        }
+    }
+}
+
+/// Return a cached `'static` little-endian byte slice of the SPIR-V 1.5 compositor shader
+/// (`compositor_spv_words().len() * 4` bytes) with zero heap allocations after first access.
+#[inline]
+pub fn compositor_spv_bytes() -> &'static [u8] {
+    #[cfg(target_endian = "little")]
+    {
+        let words = compositor_spv_words();
+        // SAFETY: `u32` has alignment 4 (>= 1), no padding, and on little-endian targets
+        // its in-memory representation matches little-endian SPIR-V bytes identically.
+        unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4) }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        if SPV_BYTES_STATE.load(Ordering::Acquire) == 2 {
+            let ptr = SPV_BYTES_PTR.load(Ordering::Relaxed);
+            let len = SPV_BYTES_LEN.load(Ordering::Relaxed);
+            return unsafe { core::slice::from_raw_parts(ptr, len) };
+        }
+        loop {
+            match SPV_BYTES_STATE.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire) {
+                Ok(_) => {
+                    let words = compositor_spv_words();
+                    let mut bytes = Vec::with_capacity(words.len() * 4);
+                    for &w in words {
+                        bytes.extend_from_slice(&w.to_le_bytes());
+                    }
+                    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+                    SPV_BYTES_PTR.store(leaked.as_ptr() as *mut u8, Ordering::Relaxed);
+                    SPV_BYTES_LEN.store(leaked.len(), Ordering::Relaxed);
+                    SPV_BYTES_STATE.store(2, Ordering::Release);
+                    return leaked;
+                }
+                Err(2) => {
+                    let ptr = SPV_BYTES_PTR.load(Ordering::Relaxed);
+                    let len = SPV_BYTES_LEN.load(Ordering::Relaxed);
+                    return unsafe { core::slice::from_raw_parts(ptr, len) };
+                }
+                Err(_) => core::hint::spin_loop(),
+            }
+        }
+    }
+}
+
+/// Copy the cached SPIR-V 1.5 compositor shader words into a caller-owned buffer,
+/// reusing `out`'s existing capacity (zero allocations once `out.capacity() >= words.len()`).
+pub fn emit_compositor_spv_into(out: &mut Vec<u32>) {
+    let words = compositor_spv_words();
+    out.clear();
+    if out.capacity() < words.len() {
+        out.reserve(words.len() - out.capacity());
+    }
+    out.extend_from_slice(words);
+}
+
+/// Copy the cached SPIR-V 1.5 compositor shader little-endian bytes into a caller-owned buffer,
+/// reusing `out`'s existing capacity.
+pub fn emit_compositor_spv_bytes_into(out: &mut Vec<u8>) {
+    let bytes = compositor_spv_bytes();
+    out.clear();
+    if out.capacity() < bytes.len() {
+        out.reserve(bytes.len() - out.capacity());
+    }
+    out.extend_from_slice(bytes);
+}
+
+/// Emit a valid SPIR-V 1.5 `GLCompute` single-pass compositor shader (`LocalSize 16 16 1`)
+/// as an owned `Vec<u32>`.
+///
+/// Backed by [`compositor_spv_words`] so the SPIR-V module is built only once.
+/// Prefer [`compositor_spv_words`] or [`emit_compositor_spv_into`] on hot paths.
+pub fn emit_compositor_spv_words() -> Vec<u32> {
+    compositor_spv_words().to_vec()
+}
+
+/// Emit the SPIR-V 1.5 compositor shader as little-endian bytes (`words.len() * 4`).
+///
+/// Backed by [`compositor_spv_bytes`] so the SPIR-V module is built only once.
+/// Prefer [`compositor_spv_bytes`] or [`emit_compositor_spv_bytes_into`] on hot paths.
+pub fn emit_compositor_spv_bytes() -> Vec<u8> {
+    compositor_spv_bytes().to_vec()
 }
 
 /// Summary extracted by [`validate_spirv_module`].

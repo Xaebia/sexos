@@ -22,9 +22,10 @@ pub mod scene;
 pub mod tiler;
 
 pub use compositor_spv::{
-    emit_compositor_spv_bytes, emit_compositor_spv_words, reference_render_frame,
-    reference_render_tile, validate_spirv_module, SpirvError, SpirvModuleInfo, SPIRV_MAGIC,
-    SPIRV_VERSION_1_5,
+    compositor_spv_bytes, compositor_spv_words, emit_compositor_spv_bytes,
+    emit_compositor_spv_bytes_into, emit_compositor_spv_into, emit_compositor_spv_words,
+    reference_render_frame, reference_render_tile, validate_spirv_module, SpirvError,
+    SpirvModuleInfo, SPIRV_MAGIC, SPIRV_VERSION_1_5,
 };
 pub use scene::{
     AppSceneBuffer, AppSceneHeader, GpuCapHandle, PixelFormat, RectI32, Rgba8, SceneError,
@@ -32,6 +33,6 @@ pub use scene::{
     SCENE_OP_SIZE,
 };
 pub use tiler::{
-    BandwidthComparison, BinningStats, TileBin, TileBinner, TileBinnerScratch, TileGrid,
-    WindowLayer, FRAME_BUDGET_NS_360HZ, REFRESH_RATE_360HZ, TILE_SIZE,
+    BandwidthComparison, BinningStats, ScratchBufferSnapshot, TileBin, TileBinner,
+    TileBinnerScratch, TileGrid, WindowLayer, FRAME_BUDGET_NS_360HZ, REFRESH_RATE_360HZ, TILE_SIZE,
 };

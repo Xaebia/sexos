@@ -222,6 +222,30 @@ struct ChunkNode {
     next: u32,
 }
 
+/// Snapshot of internal buffer addresses and capacities for verifying
+/// zero-reallocation steady-state execution of [`TileBinnerScratch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScratchBufferSnapshot {
+    pub global_ops_ptr: usize,
+    pub global_ops_cap: usize,
+    pub csr_offsets_ptr: usize,
+    pub csr_offsets_cap: usize,
+    pub csr_op_indices_ptr: usize,
+    pub csr_op_indices_cap: usize,
+    pub chunk_ops_ptr: usize,
+    pub chunk_ops_cap: usize,
+    pub chunk_nodes_ptr: usize,
+    pub chunk_nodes_cap: usize,
+    pub order_ptr: usize,
+    pub order_cap: usize,
+    pub prepared_ptr: usize,
+    pub prepared_cap: usize,
+    pub tile_head_chunk_ptr: usize,
+    pub tile_head_chunk_cap: usize,
+    pub tile_dirty_ptr: usize,
+    pub tile_dirty_cap: usize,
+}
+
 /// Reusable zero-allocation CSR / flat-offset arena for [`TileBinner`].
 ///
 /// Eliminates the 32,400+ per-frame `Vec` allocations on 4K displays by storing
@@ -393,6 +417,31 @@ impl TileBinnerScratch {
     #[inline]
     pub const fn stats(&self) -> BinningStats {
         self.stats
+    }
+
+    /// Snapshot internal buffer pointers and capacities for zero-allocation steady-state checks.
+    #[inline]
+    pub fn buffer_snapshot(&self) -> ScratchBufferSnapshot {
+        ScratchBufferSnapshot {
+            global_ops_ptr: self.global_ops.as_ptr() as usize,
+            global_ops_cap: self.global_ops.capacity(),
+            csr_offsets_ptr: self.csr_offsets.as_ptr() as usize,
+            csr_offsets_cap: self.csr_offsets.capacity(),
+            csr_op_indices_ptr: self.csr_op_indices.as_ptr() as usize,
+            csr_op_indices_cap: self.csr_op_indices.capacity(),
+            chunk_ops_ptr: self.chunk_ops.as_ptr() as usize,
+            chunk_ops_cap: self.chunk_ops.capacity(),
+            chunk_nodes_ptr: self.chunk_nodes.as_ptr() as usize,
+            chunk_nodes_cap: self.chunk_nodes.capacity(),
+            order_ptr: self.order.as_ptr() as usize,
+            order_cap: self.order.capacity(),
+            prepared_ptr: self.prepared.as_ptr() as usize,
+            prepared_cap: self.prepared.capacity(),
+            tile_head_chunk_ptr: self.tile_head_chunk.as_ptr() as usize,
+            tile_head_chunk_cap: self.tile_head_chunk.capacity(),
+            tile_dirty_ptr: self.tile_dirty.as_ptr() as usize,
+            tile_dirty_cap: self.tile_dirty.capacity(),
+        }
     }
 
     /// Pack [`Self::global_ops`] into a flat `u32` GPU SSBO (`8` words per op),
