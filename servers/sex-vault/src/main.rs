@@ -15,6 +15,9 @@
 
 mod disk_storage;
 
+#[cfg(target_os = "hermit")]
+use sex_std as _;
+
 use disk_storage::DiskObjectStorage;
 use sex_vault::dav::{CollectionKind, DavCapability, DavMethod, DavRequest};
 use sex_vault::s3::{
@@ -578,7 +581,7 @@ fn init_engine(data_dir: PathBuf, access_key: &str, secret_key: &str) -> VaultEn
 }
 
 fn main() {
-    let mut bind_addr = std::env::var("SEX_VAULT_BIND").unwrap_or_else(|_| String::from("127.0.0.1:8080"));
+    let mut bind_addr = std::env::var("SEX_VAULT_BIND").unwrap_or_else(|_| String::from("127.0.0.1:8084"));
     let mut data_dir = PathBuf::from(
         std::env::var("SEX_VAULT_DATA_DIR").unwrap_or_else(|_| String::from("./sex-vault-data")),
     );

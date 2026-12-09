@@ -12,3 +12,6 @@ path = "src/main.rs"
 [dependencies]
 sex-acquire = { path = "../../crates/sex-acquire" }
 sex-torrent = { path = "../../crates/sex-torrent" }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-std = { path = "../../crates/sex-std" }

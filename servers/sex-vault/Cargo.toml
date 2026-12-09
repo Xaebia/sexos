@@ -12,3 +12,6 @@ path = "src/main.rs"
 [dependencies]
 sex-vault = { path = "../../crates/sex-vault" }
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-std = { path = "../../crates/sex-std" }

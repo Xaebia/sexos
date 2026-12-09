@@ -7697,6 +7697,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-acquire-server"
+version = "0.1.0"
+dependencies = [
+ "sex-acquire",
+ "sex-std",
+ "sex-torrent",
+]
+
+[[package]]
+name = "sex-agent"
+version = "0.1.0"
+
+[[package]]
+name = "sex-agent-server"
+version = "0.1.0"
+dependencies = [
+ "sex-agent",
+ "sex-std",
+]
+
+[[package]]
 name = "sex-amd-pm"
 version = "0.1.0"
 dependencies = [
@@ -7810,6 +7831,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "sex-comms",
+ "sex-std",
 ]
 
 [[package]]
@@ -7909,6 +7931,7 @@ name = "sex-edge-server"
 version = "0.1.0"
 dependencies = [
  "sex-edge",
+ "sex-std",
 ]
 
 [[package]]
@@ -8260,6 +8283,7 @@ name = "sex-media-srv-server"
 version = "0.1.0"
 dependencies = [
  "sex-media-srv",
+ "sex-std",
 ]
 
 [[package]]
@@ -8278,6 +8302,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sex-multipass",
+ "sex-std",
  "sha2 0.10.9",
  "shibari",
  "tempfile",
@@ -8597,6 +8622,7 @@ dependencies = [
 name = "sex-vault-server"
 version = "0.1.0"
 dependencies = [
+ "sex-std",
  "sex-vault",
  "sha2 0.10.9",
 ]

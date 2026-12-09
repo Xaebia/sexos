@@ -16,6 +16,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "hermit")]
+use sex_std as _;
+
 use sex_edge::coord::{AdminApiResponse, DerpNode, DerpRegion};
 use sex_edge::dns::{DnsOutcome, ZoneScope};
 use sex_edge::multipass_auth::{AppClientKind, MultipassRole, MultipassShibariVerifier};

@@ -2,6 +2,8 @@
 //! `sex-migrate` CLI: scan, pack, restore, and report migrations for `zima` and `narwal`.
 
 use leeloo_trousseau::Key as TrousseauKey;
+#[cfg(target_os = "hermit")]
+use sex_std as _;
 use sex_migrate::packer::{
     format_phrase, os_random_bytes, pack_inventory, parse_phrase, restore_bundle,
 };

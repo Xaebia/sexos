@@ -134,7 +134,16 @@ crates = [
   "apps/tailor/Cargo.toml",
   "apps/brootlite/Cargo.toml",
   "apps/tether/Cargo.toml",
-  "apps/splicy/Cargo.toml"
+  "apps/splicy/Cargo.toml",
+  "servers/sexinit/Cargo.toml",
+  "apps/sex-ops/Cargo.toml",
+  "servers/sex-edge/Cargo.toml",
+  "servers/sex-acquire/Cargo.toml",
+  "servers/sex-media-srv/Cargo.toml",
+  "servers/sex-vault/Cargo.toml",
+  "servers/sex-agent/Cargo.toml",
+  "servers/sex-comms/Cargo.toml",
+  "tools/sex-migrate/Cargo.toml"
 ]
 
 [[stage]]
@@ -264,6 +273,14 @@ action = "cargo_manifest"
 manifest = "servers/denim/Cargo.toml"
 source_artifact = "target/x86_64-sex/release/denim"
 dest_artifact = "iso_root/servers/denim"
+rustflags = ""
+
+[[stage]]
+id = "build_sexinit"
+action = "cargo_manifest"
+manifest = "servers/sexinit/Cargo.toml"
+source_artifact = "target/x86_64-sex/release/sexinit"
+dest_artifact = "iso_root/servers/sexinit"
 rustflags = ""
 
 [[stage]]
@@ -1223,6 +1240,87 @@ target = "x86_64-sex-app.json"
 manifest = "apps/splicy/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/splicy"
 dest_artifact = "iso_root/programs/splicy"
+
+# SexOS Server & Cloud Suite (`x86_64-sex-std.json`, lean profile).
+[[stage]]
+id = "build_sex_ops"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+profile = "lean"
+manifest = "apps/sex-ops/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/lean/sex-ops"
+dest_artifact = "iso_root/programs/sex-ops"
+
+[[stage]]
+id = "build_sex_edge"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+profile = "lean"
+manifest = "servers/sex-edge/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/lean/sex-edge"
+dest_artifact = "iso_root/programs/sex-edge"
+
+[[stage]]
+id = "build_sex_acquire"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+profile = "lean"
+manifest = "servers/sex-acquire/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/lean/sex-acquire"
+dest_artifact = "iso_root/programs/sex-acquire"
+
+[[stage]]
+id = "build_sex_media_srv"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+profile = "lean"
+manifest = "servers/sex-media-srv/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/lean/sex-media-srv"
+dest_artifact = "iso_root/programs/sex-media-srv"
+
+[[stage]]
+id = "build_sex_vault"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+profile = "lean"
+manifest = "servers/sex-vault/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/lean/sex-vault"
+dest_artifact = "iso_root/programs/sex-vault"
+
+[[stage]]
+id = "build_sex_agent"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+profile = "lean"
+manifest = "servers/sex-agent/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/lean/sex-agent"
+dest_artifact = "iso_root/programs/sex-agent"
+
+[[stage]]
+id = "build_sex_comms"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+profile = "lean"
+manifest = "servers/sex-comms/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/lean/sex-comms"
+dest_artifact = "iso_root/programs/sex-comms"
+
+[[stage]]
+id = "build_sex_migrate"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+profile = "lean"
+manifest = "tools/sex-migrate/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/lean/sex-migrate"
+dest_artifact = "iso_root/programs/sex-migrate"
 
 [[stage]]
 id = "copy_limine_cfg"

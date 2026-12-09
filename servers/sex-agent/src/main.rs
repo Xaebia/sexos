@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "hermit")]
+use sex_std as _;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -30,7 +33,7 @@ fn parse_bind_addr() -> String {
             }
         }
     }
-    std::env::var("SEX_AGENT_BIND").unwrap_or_else(|_| String::from("127.0.0.1:8096"))
+    std::env::var("SEX_AGENT_BIND").unwrap_or_else(|_| String::from("127.0.0.1:8097"))
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {

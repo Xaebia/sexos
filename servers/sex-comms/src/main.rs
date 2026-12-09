@@ -10,6 +10,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "hermit")]
+use sex_std as _;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;

@@ -8,6 +8,8 @@
 //! - `sex-ops check <path-to-server.toml>`
 
 use std::env;
+#[cfg(target_os = "hermit")]
+use sex_std as _;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};

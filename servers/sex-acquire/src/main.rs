@@ -8,6 +8,8 @@
 //!   fail-closed kill-switch guard REST + SSE endpoints
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "hermit")]
+use sex_std as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

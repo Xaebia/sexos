@@ -412,6 +412,8 @@ jobs:
       run: cargo test --locked -p sex-pcipm
     - name: CPU idle states (which MWAIT C-state an idle core enters)
       run: cargo test --locked -p sex-idle
+    - name: Server & Cloud Suite (init supervisor, edge, ops, acquire, media, vault, agent, comms, migrate, unified smoke)
+      run: cargo test --locked -p sex-init -p spindle-shell -p sex-edge -p sex-edge-server -p sex-ops -p sex-ops-app -p sex-acquire -p sex-acquire-server -p sex-media-srv -p sex-media-srv-server -p sex-vault -p sex-vault-server -p sex-agent -p sex-agent-server -p sex-multipass -p sex-migrate -p sex-comms -p sex-comms-server
     - name: Save the host test builds for the next runs
       if: github.ref == 'refs/heads/master'
       uses: ./.github/actions/save-target

@@ -14,6 +14,8 @@
 use sex_media_srv::http::{
     HttpRequest, HttpResponse, HwAccelBackend, Method, ResponseBody, ServerConfig, StreamDescriptor,
 };
+#[cfg(target_os = "hermit")]
+use sex_std as _;
 use sex_media_srv::ingest::ScanEntry;
 use sex_media_srv::MediaServer;
 use std::collections::hash_map::DefaultHasher;

@@ -58,8 +58,10 @@ boot_services = ["*", "-sexgpu-nv"]
 programs = [
   "ssh", "tether", "zebra", "drag", "rg", "fd", "bat", "python", "lua", "stdnet",
   "swatch", "moanplug",
+  "sex-ops", "sex-edge", "sex-acquire", "sex-media-srv", "sex-vault", "sex-agent",
+  "sex-comms", "sex-migrate",
 ]
 # Wired and virtio networks first: no Wi-Fi, sound DSP or NVIDIA firmware.
 firmware = []
 menu_drop = ["SexOS with NVIDIA GPU"]
-budget_mib = 64
+budget_mib = 128

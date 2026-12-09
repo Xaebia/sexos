@@ -1103,7 +1103,7 @@ impl ServerManifest {
         ];
         edge.healthcheck = Some(HealthCheckSpec {
             kind: HealthCheckKind::Http,
-            target: String::from("http://127.0.0.1:8081/healthz"),
+            target: String::from("http://127.0.0.1:8082/health"),
             interval_secs: 10,
             timeout_ms: 1000,
             retries: 3,
@@ -1211,7 +1211,7 @@ impl ServerManifest {
         ];
         media.healthcheck = Some(HealthCheckSpec {
             kind: HealthCheckKind::Http,
-            target: String::from("http://127.0.0.1:8096/health"),
+            target: String::from("http://127.0.0.1:8096/System/Info/Public"),
             interval_secs: 20,
             timeout_ms: 2000,
             retries: 3,
@@ -1368,7 +1368,7 @@ impl ServerManifest {
         ];
         edge.healthcheck = Some(HealthCheckSpec {
             kind: HealthCheckKind::Http,
-            target: String::from("http://127.0.0.1:8081/healthz"),
+            target: String::from("http://127.0.0.1:8082/health"),
             interval_secs: 10,
             timeout_ms: 1000,
             retries: 3,
@@ -1465,7 +1465,7 @@ impl ServerManifest {
         media.caps = vec![String::from("+fs:/srv/media:ro"), String::from("+store:media")];
         media.healthcheck = Some(HealthCheckSpec {
             kind: HealthCheckKind::Http,
-            target: String::from("http://127.0.0.1:8096/health"),
+            target: String::from("http://127.0.0.1:8096/System/Info/Public"),
             interval_secs: 20,
             timeout_ms: 2000,
             retries: 3,
