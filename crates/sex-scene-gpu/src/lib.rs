@@ -32,6 +32,6 @@ pub use scene::{
     SCENE_OP_SIZE,
 };
 pub use tiler::{
-    BandwidthComparison, BinningStats, TileBin, TileBinner, TileGrid, WindowLayer,
-    FRAME_BUDGET_NS_360HZ, REFRESH_RATE_360HZ, TILE_SIZE,
+    BandwidthComparison, BinningStats, TileBin, TileBinner, TileBinnerScratch, TileGrid,
+    WindowLayer, FRAME_BUDGET_NS_360HZ, REFRESH_RATE_360HZ, TILE_SIZE,
 };

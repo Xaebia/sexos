@@ -28,6 +28,8 @@ pub const SPIRV_GENERATOR_SEXOS: u32 = 0x5345_5800;
 // SPIR-V 1.5 opcodes (from Khronos spirv.core.grammar.json).
 mod spv {
     pub const OP_NAME: u16 = 5;
+    pub const OP_EXT_INST_IMPORT: u16 = 11;
+    pub const OP_EXT_INST: u16 = 12;
     pub const OP_MEMORY_MODEL: u16 = 14;
     pub const OP_ENTRY_POINT: u16 = 15;
     pub const OP_EXECUTION_MODE: u16 = 16;
@@ -35,7 +37,9 @@ mod spv {
     pub const OP_TYPE_VOID: u16 = 19;
     pub const OP_TYPE_BOOL: u16 = 20;
     pub const OP_TYPE_INT: u16 = 21;
+    pub const OP_TYPE_FLOAT: u16 = 22;
     pub const OP_TYPE_VECTOR: u16 = 23;
+    pub const OP_TYPE_ARRAY: u16 = 28;
     pub const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
     pub const OP_TYPE_STRUCT: u16 = 30;
     pub const OP_TYPE_POINTER: u16 = 32;
@@ -49,13 +53,33 @@ mod spv {
     pub const OP_ACCESS_CHAIN: u16 = 65;
     pub const OP_DECORATE: u16 = 71;
     pub const OP_MEMBER_DECORATE: u16 = 72;
+    pub const OP_COMPOSITE_CONSTRUCT: u16 = 80;
     pub const OP_COMPOSITE_EXTRACT: u16 = 81;
+    pub const OP_CONVERT_F_TO_U: u16 = 109;
+    pub const OP_CONVERT_S_TO_F: u16 = 111;
+    pub const OP_CONVERT_U_TO_F: u16 = 112;
+    pub const OP_BITCAST: u16 = 124;
     pub const OP_I_ADD: u16 = 128;
+    pub const OP_F_ADD: u16 = 129;
+    pub const OP_I_SUB: u16 = 130;
+    pub const OP_F_SUB: u16 = 131;
     pub const OP_I_MUL: u16 = 132;
+    pub const OP_F_MUL: u16 = 133;
+    pub const OP_F_DIV: u16 = 136;
     pub const OP_LOGICAL_AND: u16 = 167;
-    pub const OP_U_GREATER_THAN_EQUAL: u16 = 174;
+    pub const OP_SELECT: u16 = 169;
+    pub const OP_I_EQUAL: u16 = 170;
+    pub const OP_I_NOT_EQUAL: u16 = 171;
+    pub const OP_U_GREATER_THAN: u16 = 172;
+    pub const OP_S_GREATER_THAN: u16 = 173;
+    pub const OP_S_GREATER_THAN_EQUAL: u16 = 175;
     pub const OP_U_LESS_THAN: u16 = 176;
+    pub const OP_S_LESS_THAN: u16 = 177;
+    pub const OP_F_ORD_GREATER_THAN: u16 = 186;
     pub const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+    pub const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+    pub const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+    pub const OP_BITWISE_OR: u16 = 197;
     pub const OP_BITWISE_AND: u16 = 199;
     pub const OP_LOOP_MERGE: u16 = 246;
     pub const OP_SELECTION_MERGE: u16 = 247;
@@ -63,6 +87,13 @@ mod spv {
     pub const OP_BRANCH: u16 = 249;
     pub const OP_BRANCH_CONDITIONAL: u16 = 250;
     pub const OP_RETURN: u16 = 253;
+
+    // GLSL.std.450 extended instruction IDs.
+    pub const GLSL_FABS: u32 = 4;
+    pub const GLSL_SQRT: u32 = 31;
+    pub const GLSL_FMIN: u32 = 37;
+    pub const GLSL_FMAX: u32 = 40;
+    pub const GLSL_FCLAMP: u32 = 43;
 
     pub const CAP_SHADER: u32 = 1;
     pub const ADDR_LOGICAL: u32 = 0;
@@ -90,6 +121,7 @@ mod spv {
 struct SpvBuilder {
     next_id: u32,
     cap_words: Vec<u32>,
+    ext_words: Vec<u32>,
     mem_words: Vec<u32>,
     entry_words: Vec<u32>,
     exec_mode_words: Vec<u32>,
@@ -104,6 +136,7 @@ impl SpvBuilder {
         Self {
             next_id: 1,
             cap_words: Vec::new(),
+            ext_words: Vec::new(),
             mem_words: Vec::new(),
             entry_words: Vec::new(),
             exec_mode_words: Vec::new(),
@@ -163,6 +196,7 @@ impl SpvBuilder {
     fn finish(self) -> Vec<u32> {
         let total = 5
             + self.cap_words.len()
+            + self.ext_words.len()
             + self.mem_words.len()
             + self.entry_words.len()
             + self.exec_mode_words.len()
@@ -177,6 +211,7 @@ impl SpvBuilder {
         out.push(self.next_id); // ID bound
         out.push(0); // Schema
         out.extend_from_slice(&self.cap_words);
+        out.extend_from_slice(&self.ext_words);
         out.extend_from_slice(&self.mem_words);
         out.extend_from_slice(&self.entry_words);
         out.extend_from_slice(&self.exec_mode_words);
@@ -195,18 +230,35 @@ impl SpvBuilder {
 /// - Binding 1 (`TileBins` SSBO, readonly): flat `u32[]` (`(offset, count)` table + op indices)
 /// - Binding 2 (`Scanout` SSBO, write): flat `u32[]` (packed RGBA8 framebuffer)
 /// - Binding 3 (`Params` SSBO, readonly): `{ screen_width, screen_height, tiles_x, tiles_y, clear_color }`
+///
+/// Shader features:
+/// - Proper signed `i16` sign-extension for `SceneOp` `(x, y)` coordinates (`OpShiftLeftLogical` +
+///   `OpShiftRightArithmetic` + `OpSGreaterThanEqual`/`OpSLessThan`), so partially offscreen windows
+///   at negative coordinates render accurately.
+/// - Loads word 0 (`opcode | flags << 16`) for opcode dispatch (`SolidRect`, `RoundedRect` SDF AA,
+///   `ClipPush` / `ClipPop` with an 8-level clip stack).
+/// - Exact Porter-Duff source-over straight-alpha blending instead of blind overwrite.
 pub fn emit_compositor_spv_words() -> Vec<u32> {
     let mut b = SpvBuilder::new();
 
-    // 1. Capabilities & Memory Model.
+    // 1. Capabilities, Extended Instruction Import & Memory Model.
     SpvBuilder::push_inst(&mut b.cap_words, spv::OP_CAPABILITY, &[spv::CAP_SHADER]);
+
+    let glsl_ext = b.alloc_id();
+    {
+        let mut ext_ops = Vec::new();
+        ext_ops.push(glsl_ext);
+        ext_ops.extend_from_slice(&SpvBuilder::encode_string("GLSL.std.450"));
+        SpvBuilder::push_inst(&mut b.ext_words, spv::OP_EXT_INST_IMPORT, &ext_ops);
+    }
+
     SpvBuilder::push_inst(
         &mut b.mem_words,
         spv::OP_MEMORY_MODEL,
         &[spv::ADDR_LOGICAL, spv::MEM_GLSL450],
     );
 
-    // 2. Types.
+    // 2. Types & Constants.
     let ty_void = b.alloc_id();
     SpvBuilder::push_inst(&mut b.type_words, spv::OP_TYPE_VOID, &[ty_void]);
 
@@ -219,8 +271,71 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
     let ty_u32 = b.alloc_id();
     SpvBuilder::push_inst(&mut b.type_words, spv::OP_TYPE_INT, &[ty_u32, 32, 0]);
 
+    let ty_i32 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_TYPE_INT, &[ty_i32, 32, 1]);
+
+    let ty_f32 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_TYPE_FLOAT, &[ty_f32, 32]);
+
     let ty_uvec3 = b.alloc_id();
     SpvBuilder::push_inst(&mut b.type_words, spv::OP_TYPE_VECTOR, &[ty_uvec3, ty_u32, 3]);
+
+    let ty_ivec4 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_TYPE_VECTOR, &[ty_ivec4, ty_i32, 4]);
+
+    // Constants (emitted before OpTypeArray so c_8 is defined for array length).
+    let c_0 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_0, 0]);
+    let c_1 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_1, 1]);
+    let c_2 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_2, 2]);
+    let c_3 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_3, 3]);
+    let c_4 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_4, 4]);
+    let c_8 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_8, 8]);
+    let c_9 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_9, 9]);
+    let c_16 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_16, 16]);
+    let c_24 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_24, 24]);
+    let c_ff = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_ff, 0xFF]);
+    let c_ffff = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_ffff, 0xFFFF]);
+
+    let ci_16 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_i32, ci_16, 16]);
+
+    let cf_0 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_f32, cf_0, 0.0f32.to_bits()]);
+    let cf_half = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.type_words,
+        spv::OP_CONSTANT,
+        &[ty_f32, cf_half, 0.5f32.to_bits()],
+    );
+    let cf_1 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_f32, cf_1, 1.0f32.to_bits()]);
+    let cf_255 = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.type_words,
+        spv::OP_CONSTANT,
+        &[ty_f32, cf_255, 255.0f32.to_bits()],
+    );
+    let cf_inv255 = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.type_words,
+        spv::OP_CONSTANT,
+        &[ty_f32, cf_inv255, (1.0f32 / 255.0f32).to_bits()],
+    );
+
+    // Fixed-depth (8) clip stack array type: [ivec4; 8] storing (x0, y0, x1, y1).
+    let ty_arr_clip = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.type_words, spv::OP_TYPE_ARRAY, &[ty_arr_clip, ty_ivec4, c_8]);
 
     let ty_ptr_in_uvec3 = b.alloc_id();
     SpvBuilder::push_inst(
@@ -234,6 +349,27 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
         &mut b.type_words,
         spv::OP_TYPE_POINTER,
         &[ty_ptr_fn_u32, spv::STORAGE_FUNCTION, ty_u32],
+    );
+
+    let ty_ptr_fn_f32 = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.type_words,
+        spv::OP_TYPE_POINTER,
+        &[ty_ptr_fn_f32, spv::STORAGE_FUNCTION, ty_f32],
+    );
+
+    let ty_ptr_fn_ivec4 = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.type_words,
+        spv::OP_TYPE_POINTER,
+        &[ty_ptr_fn_ivec4, spv::STORAGE_FUNCTION, ty_ivec4],
+    );
+
+    let ty_ptr_fn_arr_clip = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.type_words,
+        spv::OP_TYPE_POINTER,
+        &[ty_ptr_fn_arr_clip, spv::STORAGE_FUNCTION, ty_arr_clip],
     );
 
     let ty_ptr_ssbo_u32 = b.alloc_id();
@@ -282,25 +418,7 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
         &[ty_ptr_ssbo_params, spv::STORAGE_STORAGE_BUFFER, ty_params_block],
     );
 
-    // 3. Constants.
-    let c_0 = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_0, 0]);
-    let c_1 = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_1, 1]);
-    let c_2 = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_2, 2]);
-    let c_3 = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_3, 3]);
-    let c_4 = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_4, 4]);
-    let c_8 = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_8, 8]);
-    let c_16 = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_16, 16]);
-    let c_ffff = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.type_words, spv::OP_CONSTANT, &[ty_u32, c_ffff, 0xFFFF]);
-
-    // 4. Global Variables (BuiltIns + Descriptor Set 0 SSBOs).
+    // 3. Global Variables (BuiltIns + Descriptor Set 0 SSBOs).
     let var_gid = b.alloc_id();
     SpvBuilder::push_inst(
         &mut b.type_words,
@@ -362,7 +480,7 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
     b.decorate(var_params, spv::DEC_NON_WRITABLE, &[]);
     b.op_name(var_params, "Params");
 
-    // 5. Entry Point & Execution Mode (LocalSize 16 16 1).
+    // 4. Entry Point & Execution Mode (LocalSize 16 16 1).
     let fn_main = b.alloc_id();
     b.op_name(fn_main, "main");
     {
@@ -387,15 +505,29 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
         &[fn_main, spv::EXEC_MODE_LOCAL_SIZE, TILE_SIZE, TILE_SIZE, 1],
     );
 
-    // 6. Function %main.
+    // 5. Function %main.
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_FUNCTION, &[ty_void, fn_main, 0, ty_fn]);
 
     let lbl_entry = b.alloc_id();
     let lbl_body = b.alloc_id();
     let lbl_loop_hdr = b.alloc_id();
     let lbl_loop_body = b.alloc_id();
+    let lbl_clip_push = b.alloc_id();
+    let lbl_push_do = b.alloc_id();
+    let lbl_push_intersect = b.alloc_id();
+    let lbl_push_intersect_merge = b.alloc_id();
+    let lbl_push_done = b.alloc_id();
+    let lbl_not_push = b.alloc_id();
+    let lbl_clip_pop = b.alloc_id();
+    let lbl_draw_check = b.alloc_id();
+    let lbl_clip_test_do = b.alloc_id();
+    let lbl_clip_test_merge = b.alloc_id();
     let lbl_hit_then = b.alloc_id();
+    let lbl_rounded_cov = b.alloc_id();
+    let lbl_cov_merge = b.alloc_id();
     let lbl_hit_merge = b.alloc_id();
+    let lbl_after_pop = b.alloc_id();
+    let lbl_after_push = b.alloc_id();
     let lbl_loop_cont = b.alloc_id();
     let lbl_loop_merge = b.alloc_id();
     let lbl_exit = b.alloc_id();
@@ -414,6 +546,36 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
         &mut b.fn_words,
         spv::OP_VARIABLE,
         &[ty_ptr_fn_u32, var_i, spv::STORAGE_FUNCTION],
+    );
+    let var_clip_stack = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_VARIABLE,
+        &[ty_ptr_fn_arr_clip, var_clip_stack, spv::STORAGE_FUNCTION],
+    );
+    let var_clip_depth = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_VARIABLE,
+        &[ty_ptr_fn_u32, var_clip_depth, spv::STORAGE_FUNCTION],
+    );
+    let var_tmp_clip = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_VARIABLE,
+        &[ty_ptr_fn_ivec4, var_tmp_clip, spv::STORAGE_FUNCTION],
+    );
+    let var_in_clip = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_VARIABLE,
+        &[ty_ptr_fn_u32, var_in_clip, spv::STORAGE_FUNCTION],
+    );
+    let var_cov = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_VARIABLE,
+        &[ty_ptr_fn_f32, var_cov, spv::STORAGE_FUNCTION],
     );
 
     // Load pixel (px, py) and workgroup tile (tx, ty).
@@ -491,8 +653,24 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
         &[in_bounds, lbl_body, lbl_exit],
     );
 
-    // Body: compute tile_idx = ty * tiles_x + tx, read (tile_offset, tile_count).
+    // Body: compute signed pixel coords, pixel centers, tile_idx, (tile_offset, tile_count).
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_body]);
+
+    let px_i32 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITCAST, &[ty_i32, px_i32, px]);
+    let py_i32 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITCAST, &[ty_i32, py_i32, py]);
+
+    let px_f32 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_CONVERT_S_TO_F, &[ty_f32, px_f32, px_i32]);
+    let fpx = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_ADD, &[ty_f32, fpx, px_f32, cf_half]);
+
+    let py_f32 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_CONVERT_S_TO_F, &[ty_f32, py_f32, py_i32]);
+    let fpy = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_ADD, &[ty_f32, fpy, py_f32, cf_half]);
+
     let ty_mul = b.alloc_id();
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_MUL, &[ty_u32, ty_mul, ty_coord, tiles_x]);
     let tile_idx = b.alloc_id();
@@ -522,6 +700,7 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
 
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_color, clear_color]);
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_i, c_0]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_clip_depth, c_0]);
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BRANCH, &[lbl_loop_hdr]);
 
     // Loop header: i < tile_count.
@@ -545,7 +724,7 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
         &[loop_cond, lbl_loop_body, lbl_loop_merge],
     );
 
-    // Loop body: fetch op_idx, unpack (x, y, w, h, color), hit-test pixel.
+    // Loop body: fetch op_idx, load w0/w1/w2, decode opcode & signed (x, y, w, h).
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_loop_body]);
     let bin_pos = b.alloc_id();
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_ADD, &[ty_u32, bin_pos, tile_offset, cur_i]);
@@ -566,7 +745,28 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_ADD, &[ty_u32, w2_idx, op_base, c_2]);
     let w3_idx = b.alloc_id();
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_ADD, &[ty_u32, w3_idx, op_base, c_3]);
+    let w4_idx = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_ADD, &[ty_u32, w4_idx, op_base, c_4]);
 
+    // Load w0 = opcode | (flags << 16).
+    let ptr_w0 = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_ACCESS_CHAIN,
+        &[ty_ptr_ssbo_u32, ptr_w0, var_scene_ops, c_0, op_base],
+    );
+    let w0 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_u32, w0, ptr_w0]);
+    let opcode = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITWISE_AND, &[ty_u32, opcode, w0, c_ffff]);
+    let _flags = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_SHIFT_RIGHT_LOGICAL,
+        &[ty_u32, _flags, w0, c_16],
+    );
+
+    // Load w1 = (x: i16) | ((y: i16) << 16), w2 = (w: u16) | ((h: u16) << 16).
     let ptr_w1 = b.alloc_id();
     SpvBuilder::push_inst(
         &mut b.fn_words,
@@ -585,44 +785,304 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
     let w2 = b.alloc_id();
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_u32, w2, ptr_w2]);
 
-    let ptr_w3 = b.alloc_id();
+    // Sign-extend packed i16 (x, y) into signed i32:
+    //   op_x = ((w1 as i32) << 16) >>_arith 16
+    //   op_y = (w1 as i32) >>_arith 16
+    let w1_i32 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITCAST, &[ty_i32, w1_i32, w1]);
+    let w1_shl16 = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_SHIFT_LEFT_LOGICAL,
+        &[ty_i32, w1_shl16, w1_i32, ci_16],
+    );
+    let op_x = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_SHIFT_RIGHT_ARITHMETIC,
+        &[ty_i32, op_x, w1_shl16, ci_16],
+    );
+    let op_y = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_SHIFT_RIGHT_ARITHMETIC,
+        &[ty_i32, op_y, w1_i32, ci_16],
+    );
+
+    // Zero-extend u16 (w, h) into signed i32 (safe since 0..=65535 fits in i32).
+    let op_w_u32 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITWISE_AND, &[ty_u32, op_w_u32, w2, c_ffff]);
+    let op_w = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITCAST, &[ty_i32, op_w, op_w_u32]);
+
+    let op_h_u32 = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_SHIFT_RIGHT_LOGICAL,
+        &[ty_u32, op_h_u32, w2, c_16],
+    );
+    let op_h = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITCAST, &[ty_i32, op_h, op_h_u32]);
+
+    let op_r = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_ADD, &[ty_i32, op_r, op_x, op_w]);
+    let op_b = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_ADD, &[ty_i32, op_b, op_y, op_h]);
+
+    // Dispatch: ClipPush (8) vs ClipPop (9) vs drawable ops.
+    let is_clip_push = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_I_EQUAL,
+        &[ty_bool, is_clip_push, opcode, c_8],
+    );
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECTION_MERGE, &[lbl_after_push, 0]);
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_BRANCH_CONDITIONAL,
+        &[is_clip_push, lbl_clip_push, lbl_not_push],
+    );
+
+    // ClipPush (opcode == 8): intersect with active clip (if any) and push if depth < 8.
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_clip_push]);
+    let push_depth = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_u32, push_depth, var_clip_depth]);
+    let can_push = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_U_LESS_THAN, &[ty_bool, can_push, push_depth, c_8]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECTION_MERGE, &[lbl_push_done, 0]);
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_BRANCH_CONDITIONAL,
+        &[can_push, lbl_push_do, lbl_push_done],
+    );
+
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_push_do]);
+    let new_clip = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_COMPOSITE_CONSTRUCT,
+        &[ty_ivec4, new_clip, op_x, op_y, op_r, op_b],
+    );
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_tmp_clip, new_clip]);
+    let has_prev_clip = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_U_GREATER_THAN,
+        &[ty_bool, has_prev_clip, push_depth, c_0],
+    );
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_SELECTION_MERGE,
+        &[lbl_push_intersect_merge, 0],
+    );
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_BRANCH_CONDITIONAL,
+        &[has_prev_clip, lbl_push_intersect, lbl_push_intersect_merge],
+    );
+
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_push_intersect]);
+    let prev_idx = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_SUB, &[ty_u32, prev_idx, push_depth, c_1]);
+    let ptr_prev_clip = b.alloc_id();
     SpvBuilder::push_inst(
         &mut b.fn_words,
         spv::OP_ACCESS_CHAIN,
-        &[ty_ptr_ssbo_u32, ptr_w3, var_scene_ops, c_0, w3_idx],
+        &[ty_ptr_fn_ivec4, ptr_prev_clip, var_clip_stack, prev_idx],
     );
-    let op_color = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_u32, op_color, ptr_w3]);
+    let prev_clip = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_ivec4, prev_clip, ptr_prev_clip]);
+    let px0 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_COMPOSITE_EXTRACT, &[ty_i32, px0, prev_clip, 0]);
+    let py0 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_COMPOSITE_EXTRACT, &[ty_i32, py0, prev_clip, 1]);
+    let px1 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_COMPOSITE_EXTRACT, &[ty_i32, px1, prev_clip, 2]);
+    let py1 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_COMPOSITE_EXTRACT, &[ty_i32, py1, prev_clip, 3]);
 
-    let op_x = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITWISE_AND, &[ty_u32, op_x, w1, c_ffff]);
-    let op_y = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, op_y, w1, c_16]);
-    let op_w = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITWISE_AND, &[ty_u32, op_w, w2, c_ffff]);
-    let op_h = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, op_h, w2, c_16]);
+    // Intersect: (max(op_x, px0), max(op_y, py0), min(op_r, px1), min(op_b, py1)).
+    let gt_x0 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_S_GREATER_THAN, &[ty_bool, gt_x0, op_x, px0]);
+    let ix0 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECT, &[ty_i32, ix0, gt_x0, op_x, px0]);
 
-    let op_r = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_ADD, &[ty_u32, op_r, op_x, op_w]);
-    let op_b = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_ADD, &[ty_u32, op_b, op_y, op_h]);
+    let gt_y0 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_S_GREATER_THAN, &[ty_bool, gt_y0, op_y, py0]);
+    let iy0 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECT, &[ty_i32, iy0, gt_y0, op_y, py0]);
 
+    let lt_x1 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_S_LESS_THAN, &[ty_bool, lt_x1, op_r, px1]);
+    let ix1 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECT, &[ty_i32, ix1, lt_x1, op_r, px1]);
+
+    let lt_y1 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_S_LESS_THAN, &[ty_bool, lt_y1, op_b, py1]);
+    let iy1 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECT, &[ty_i32, iy1, lt_y1, op_b, py1]);
+
+    let inter_clip = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_COMPOSITE_CONSTRUCT,
+        &[ty_ivec4, inter_clip, ix0, iy0, ix1, iy1],
+    );
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_tmp_clip, inter_clip]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BRANCH, &[lbl_push_intersect_merge]);
+
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_push_intersect_merge]);
+    let eff_clip = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_ivec4, eff_clip, var_tmp_clip]);
+    let ptr_slot = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_ACCESS_CHAIN,
+        &[ty_ptr_fn_ivec4, ptr_slot, var_clip_stack, push_depth],
+    );
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[ptr_slot, eff_clip]);
+    let next_depth = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_ADD, &[ty_u32, next_depth, push_depth, c_1]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_clip_depth, next_depth]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BRANCH, &[lbl_push_done]);
+
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_push_done]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BRANCH, &[lbl_after_push]);
+
+    // Not ClipPush -> check ClipPop (opcode == 9) vs drawable op.
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_not_push]);
+    let is_clip_pop = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_EQUAL, &[ty_bool, is_clip_pop, opcode, c_9]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECTION_MERGE, &[lbl_after_pop, 0]);
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_BRANCH_CONDITIONAL,
+        &[is_clip_pop, lbl_clip_pop, lbl_draw_check],
+    );
+
+    // ClipPop (opcode == 9): depth = (depth > 0) ? (depth - 1) : depth.
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_clip_pop]);
+    let pop_depth = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_u32, pop_depth, var_clip_depth]);
+    let can_pop = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_U_GREATER_THAN, &[ty_bool, can_pop, pop_depth, c_0]);
+    let dec_depth = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_SUB, &[ty_u32, dec_depth, pop_depth, c_1]);
+    let popped_depth = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_SELECT,
+        &[ty_u32, popped_depth, can_pop, dec_depth, pop_depth],
+    );
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_clip_depth, popped_depth]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BRANCH, &[lbl_after_pop]);
+
+    // Drawable op: signed bounds check + active clip check.
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_draw_check]);
     let ge_x = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_U_GREATER_THAN_EQUAL, &[ty_bool, ge_x, px, op_x]);
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_S_GREATER_THAN_EQUAL,
+        &[ty_bool, ge_x, px_i32, op_x],
+    );
     let lt_r = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_U_LESS_THAN, &[ty_bool, lt_r, px, op_r]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_S_LESS_THAN, &[ty_bool, lt_r, px_i32, op_r]);
     let ge_y = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_U_GREATER_THAN_EQUAL, &[ty_bool, ge_y, py, op_y]);
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_S_GREATER_THAN_EQUAL,
+        &[ty_bool, ge_y, py_i32, op_y],
+    );
     let lt_b = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_U_LESS_THAN, &[ty_bool, lt_b, py, op_b]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_S_LESS_THAN, &[ty_bool, lt_b, py_i32, op_b]);
 
     let hit_x = b.alloc_id();
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOGICAL_AND, &[ty_bool, hit_x, ge_x, lt_r]);
     let hit_y = b.alloc_id();
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOGICAL_AND, &[ty_bool, hit_y, ge_y, lt_b]);
+    let hit_rect = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOGICAL_AND, &[ty_bool, hit_rect, hit_x, hit_y]);
+
+    // Evaluate active clip stack if depth > 0.
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_in_clip, c_1]);
+    let cur_depth = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_u32, cur_depth, var_clip_depth]);
+    let has_clip = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_U_GREATER_THAN,
+        &[ty_bool, has_clip, cur_depth, c_0],
+    );
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_SELECTION_MERGE,
+        &[lbl_clip_test_merge, 0],
+    );
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_BRANCH_CONDITIONAL,
+        &[has_clip, lbl_clip_test_do, lbl_clip_test_merge],
+    );
+
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_clip_test_do]);
+    let top_idx = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_SUB, &[ty_u32, top_idx, cur_depth, c_1]);
+    let ptr_top_clip = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_ACCESS_CHAIN,
+        &[ty_ptr_fn_ivec4, ptr_top_clip, var_clip_stack, top_idx],
+    );
+    let top_clip = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_ivec4, top_clip, ptr_top_clip]);
+    let cx0 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_COMPOSITE_EXTRACT, &[ty_i32, cx0, top_clip, 0]);
+    let cy0 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_COMPOSITE_EXTRACT, &[ty_i32, cy0, top_clip, 1]);
+    let cx1 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_COMPOSITE_EXTRACT, &[ty_i32, cx1, top_clip, 2]);
+    let cy1 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_COMPOSITE_EXTRACT, &[ty_i32, cy1, top_clip, 3]);
+
+    let c_ge_x = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_S_GREATER_THAN_EQUAL,
+        &[ty_bool, c_ge_x, px_i32, cx0],
+    );
+    let c_lt_r = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_S_LESS_THAN, &[ty_bool, c_lt_r, px_i32, cx1]);
+    let c_ge_y = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_S_GREATER_THAN_EQUAL,
+        &[ty_bool, c_ge_y, py_i32, cy0],
+    );
+    let c_lt_b = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_S_LESS_THAN, &[ty_bool, c_lt_b, py_i32, cy1]);
+
+    let c_hit_x = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOGICAL_AND, &[ty_bool, c_hit_x, c_ge_x, c_lt_r]);
+    let c_hit_y = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOGICAL_AND, &[ty_bool, c_hit_y, c_ge_y, c_lt_b]);
+    let c_hit = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOGICAL_AND, &[ty_bool, c_hit, c_hit_x, c_hit_y]);
+    let c_flag = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECT, &[ty_u32, c_flag, c_hit, c_1, c_0]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_in_clip, c_flag]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BRANCH, &[lbl_clip_test_merge]);
+
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_clip_test_merge]);
+    let in_clip_u32 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_u32, in_clip_u32, var_in_clip]);
+    let in_clip = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_I_NOT_EQUAL,
+        &[ty_bool, in_clip, in_clip_u32, c_0],
+    );
     let hit_all = b.alloc_id();
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOGICAL_AND, &[ty_bool, hit_all, hit_x, hit_y]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOGICAL_AND, &[ty_bool, hit_all, hit_rect, in_clip]);
 
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECTION_MERGE, &[lbl_hit_merge, 0]);
     SpvBuilder::push_inst(
@@ -631,11 +1091,261 @@ pub fn emit_compositor_spv_words() -> Vec<u32> {
         &[hit_all, lbl_hit_then, lbl_hit_merge],
     );
 
+    // Hit: compute coverage (1.0 for SolidRect, SDF AA for RoundedRect), then Porter-Duff blend_over.
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_hit_then]);
-    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_color, op_color]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_cov, cf_1]);
+    let is_rounded = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_I_EQUAL, &[ty_bool, is_rounded, opcode, c_1]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECTION_MERGE, &[lbl_cov_merge, 0]);
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_BRANCH_CONDITIONAL,
+        &[is_rounded, lbl_rounded_cov, lbl_cov_merge],
+    );
+
+    // RoundedRect (opcode == 1): SDF coverage = clamp(0.5 - sdf, 0.0, 1.0).
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_rounded_cov]);
+    let ptr_w4 = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_ACCESS_CHAIN,
+        &[ty_ptr_ssbo_u32, ptr_w4, var_scene_ops, c_0, w4_idx],
+    );
+    let w4 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_u32, w4, ptr_w4]);
+    let raw_radius = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITCAST, &[ty_f32, raw_radius, w4]);
+
+    let fx = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_CONVERT_S_TO_F, &[ty_f32, fx, op_x]);
+    let fy = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_CONVERT_S_TO_F, &[ty_f32, fy, op_y]);
+    let fw = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_CONVERT_S_TO_F, &[ty_f32, fw, op_w]);
+    let fh = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_CONVERT_S_TO_F, &[ty_f32, fh, op_h]);
+
+    let hw = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_MUL, &[ty_f32, hw, fw, cf_half]);
+    let hh = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_MUL, &[ty_f32, hh, fh, cf_half]);
+    let rcx = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_ADD, &[ty_f32, rcx, fx, hw]);
+    let rcy = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_ADD, &[ty_f32, rcy, fy, hh]);
+
+    let min_half = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_EXT_INST,
+        &[ty_f32, min_half, glsl_ext, spv::GLSL_FMIN, hw, hh],
+    );
+    let r_clamped = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_EXT_INST,
+        &[ty_f32, r_clamped, glsl_ext, spv::GLSL_FCLAMP, raw_radius, cf_0, min_half],
+    );
+
+    let dx_raw = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_SUB, &[ty_f32, dx_raw, fpx, rcx]);
+    let dx_abs = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_EXT_INST,
+        &[ty_f32, dx_abs, glsl_ext, spv::GLSL_FABS, dx_raw],
+    );
+    let hw_mr = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_SUB, &[ty_f32, hw_mr, hw, r_clamped]);
+    let qx = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_SUB, &[ty_f32, qx, dx_abs, hw_mr]);
+
+    let dy_raw = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_SUB, &[ty_f32, dy_raw, fpy, rcy]);
+    let dy_abs = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_EXT_INST,
+        &[ty_f32, dy_abs, glsl_ext, spv::GLSL_FABS, dy_raw],
+    );
+    let hh_mr = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_SUB, &[ty_f32, hh_mr, hh, r_clamped]);
+    let qy = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_SUB, &[ty_f32, qy, dy_abs, hh_mr]);
+
+    let out_x = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_EXT_INST,
+        &[ty_f32, out_x, glsl_ext, spv::GLSL_FMAX, qx, cf_0],
+    );
+    let out_y = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_EXT_INST,
+        &[ty_f32, out_y, glsl_ext, spv::GLSL_FMAX, qy, cf_0],
+    );
+    let ox2 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_MUL, &[ty_f32, ox2, out_x, out_x]);
+    let oy2 = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_MUL, &[ty_f32, oy2, out_y, out_y]);
+    let dist_sq = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_ADD, &[ty_f32, dist_sq, ox2, oy2]);
+    let outside = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_EXT_INST,
+        &[ty_f32, outside, glsl_ext, spv::GLSL_SQRT, dist_sq],
+    );
+    let max_q = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_EXT_INST,
+        &[ty_f32, max_q, glsl_ext, spv::GLSL_FMAX, qx, qy],
+    );
+    let inside = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_EXT_INST,
+        &[ty_f32, inside, glsl_ext, spv::GLSL_FMIN, max_q, cf_0],
+    );
+    let sdf_sum = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_ADD, &[ty_f32, sdf_sum, outside, inside]);
+    let sdf = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_SUB, &[ty_f32, sdf, sdf_sum, r_clamped]);
+    let cov_raw = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_SUB, &[ty_f32, cov_raw, cf_half, sdf]);
+    let cov_clamped = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_EXT_INST,
+        &[ty_f32, cov_clamped, glsl_ext, spv::GLSL_FCLAMP, cov_raw, cf_0, cf_1],
+    );
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_cov, cov_clamped]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BRANCH, &[lbl_cov_merge]);
+
+    // Porter-Duff source-over alpha blending: out = src over dst with coverage.
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_cov_merge]);
+    let ptr_w3 = b.alloc_id();
+    SpvBuilder::push_inst(
+        &mut b.fn_words,
+        spv::OP_ACCESS_CHAIN,
+        &[ty_ptr_ssbo_u32, ptr_w3, var_scene_ops, c_0, w3_idx],
+    );
+    let op_color = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_u32, op_color, ptr_w3]);
+    let dst_color = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_u32, dst_color, var_color]);
+    let cov = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LOAD, &[ty_f32, cov, var_cov]);
+
+    // Helper closure to unpack a single 8-bit channel from packed RGBA8 u32 to normalized f32.
+    let unpack_ch = |b: &mut SpvBuilder, packed: u32, shift: Option<u32>| -> u32 {
+        let shifted = if let Some(s) = shift {
+            let t = b.alloc_id();
+            SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, t, packed, s]);
+            t
+        } else {
+            packed
+        };
+        let masked = b.alloc_id();
+        SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITWISE_AND, &[ty_u32, masked, shifted, c_ff]);
+        let as_f = b.alloc_id();
+        SpvBuilder::push_inst(&mut b.fn_words, spv::OP_CONVERT_U_TO_F, &[ty_f32, as_f, masked]);
+        let norm = b.alloc_id();
+        SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_MUL, &[ty_f32, norm, as_f, cf_inv255]);
+        norm
+    };
+
+    let sr = unpack_ch(&mut b, op_color, None);
+    let sg = unpack_ch(&mut b, op_color, Some(c_8));
+    let sb = unpack_ch(&mut b, op_color, Some(c_16));
+    let sa_raw = unpack_ch(&mut b, op_color, Some(c_24));
+    let sa = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_MUL, &[ty_f32, sa, sa_raw, cov]);
+
+    let dr = unpack_ch(&mut b, dst_color, None);
+    let dg = unpack_ch(&mut b, dst_color, Some(c_8));
+    let db = unpack_ch(&mut b, dst_color, Some(c_16));
+    let da = unpack_ch(&mut b, dst_color, Some(c_24));
+
+    let inv_sa = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_SUB, &[ty_f32, inv_sa, cf_1, sa]);
+    let da_inv = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_MUL, &[ty_f32, da_inv, da, inv_sa]);
+    let out_a = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_ADD, &[ty_f32, out_a, sa, da_inv]);
+
+    let has_a = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_ORD_GREATER_THAN, &[ty_bool, has_a, out_a, cf_0]);
+    let safe_a = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECT, &[ty_f32, safe_a, has_a, out_a, cf_1]);
+
+    // Blend one RGB channel: (sc * sa + dc * da * (1 - sa)) / out_a.
+    let blend_rgb = |b: &mut SpvBuilder, sc: u32, dc: u32| -> u32 {
+        let sc_sa = b.alloc_id();
+        SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_MUL, &[ty_f32, sc_sa, sc, sa]);
+        let dc_da = b.alloc_id();
+        SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_MUL, &[ty_f32, dc_da, dc, da_inv]);
+        let num = b.alloc_id();
+        SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_ADD, &[ty_f32, num, sc_sa, dc_da]);
+        let div = b.alloc_id();
+        SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_DIV, &[ty_f32, div, num, safe_a]);
+        let res = b.alloc_id();
+        SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SELECT, &[ty_f32, res, has_a, div, cf_0]);
+        res
+    };
+
+    let out_r = blend_rgb(&mut b, sr, dr);
+    let out_g = blend_rgb(&mut b, sg, dg);
+    let out_b = blend_rgb(&mut b, sb, db);
+
+    // Pack normalized f32 channel -> u8 in u32: u32(clamp(c * 255.0 + 0.5, 0.0, 255.0)).
+    let pack_ch = |b: &mut SpvBuilder, ch: u32| -> u32 {
+        let scaled = b.alloc_id();
+        SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_MUL, &[ty_f32, scaled, ch, cf_255]);
+        let rounded = b.alloc_id();
+        SpvBuilder::push_inst(&mut b.fn_words, spv::OP_F_ADD, &[ty_f32, rounded, scaled, cf_half]);
+        let clamped = b.alloc_id();
+        SpvBuilder::push_inst(
+            &mut b.fn_words,
+            spv::OP_EXT_INST,
+            &[ty_f32, clamped, glsl_ext, spv::GLSL_FCLAMP, rounded, cf_0, cf_255],
+        );
+        let as_u = b.alloc_id();
+        SpvBuilder::push_inst(&mut b.fn_words, spv::OP_CONVERT_F_TO_U, &[ty_u32, as_u, clamped]);
+        as_u
+    };
+
+    let ur = pack_ch(&mut b, out_r);
+    let ug = pack_ch(&mut b, out_g);
+    let ub = pack_ch(&mut b, out_b);
+    let ua = pack_ch(&mut b, out_a);
+
+    let ug_sh = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SHIFT_LEFT_LOGICAL, &[ty_u32, ug_sh, ug, c_8]);
+    let ub_sh = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SHIFT_LEFT_LOGICAL, &[ty_u32, ub_sh, ub, c_16]);
+    let ua_sh = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_SHIFT_LEFT_LOGICAL, &[ty_u32, ua_sh, ua, c_24]);
+
+    let rg = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITWISE_OR, &[ty_u32, rg, ur, ug_sh]);
+    let rgb = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITWISE_OR, &[ty_u32, rgb, rg, ub_sh]);
+    let blended = b.alloc_id();
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BITWISE_OR, &[ty_u32, blended, rgb, ua_sh]);
+
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_STORE, &[var_color, blended]);
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BRANCH, &[lbl_hit_merge]);
 
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_hit_merge]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BRANCH, &[lbl_after_pop]);
+
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_after_pop]);
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BRANCH, &[lbl_after_push]);
+
+    SpvBuilder::push_inst(&mut b.fn_words, spv::OP_LABEL, &[lbl_after_push]);
     SpvBuilder::push_inst(&mut b.fn_words, spv::OP_BRANCH, &[lbl_loop_cont]);
 
     // Loop continue: i += 1.
@@ -1195,4 +1905,305 @@ pub fn reference_render_frame(grid: &TileGrid, clear_color: Rgba8) -> Vec<Rgba8>
         }
     }
     fb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{AppSceneBuffer, GpuCapHandle};
+    use crate::tiler::{TileBinner, WindowLayer};
+
+    /// Parse a SPIR-V word stream into `(opcode, operands)` tuples after the 5-word header.
+    fn decode_instructions(words: &[u32]) -> Vec<(u16, &[u32])> {
+        let mut out = Vec::new();
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let head = words[pos];
+            let wc = (head >> 16) as usize;
+            let op = (head & 0xFFFF) as u16;
+            assert!(wc >= 1 && pos + wc <= words.len());
+            out.push((op, &words[pos + 1..pos + wc]));
+            pos += wc;
+        }
+        out
+    }
+
+    /// Return the result ID (if any) defined by a SPIR-V instruction we emit.
+    fn result_id_of(op: u16, ops: &[u32]) -> Option<u32> {
+        match op {
+            // Instructions whose ResultId is operand 0 (no ResultType).
+            spv::OP_EXT_INST_IMPORT
+            | spv::OP_TYPE_VOID
+            | spv::OP_TYPE_BOOL
+            | spv::OP_TYPE_INT
+            | spv::OP_TYPE_FLOAT
+            | spv::OP_TYPE_VECTOR
+            | spv::OP_TYPE_ARRAY
+            | spv::OP_TYPE_RUNTIME_ARRAY
+            | spv::OP_TYPE_STRUCT
+            | spv::OP_TYPE_POINTER
+            | spv::OP_TYPE_FUNCTION
+            | spv::OP_LABEL => Some(ops[0]),
+            // Instructions with no ResultId.
+            spv::OP_CAPABILITY
+            | spv::OP_MEMORY_MODEL
+            | spv::OP_ENTRY_POINT
+            | spv::OP_EXECUTION_MODE
+            | spv::OP_NAME
+            | spv::OP_DECORATE
+            | spv::OP_MEMBER_DECORATE
+            | spv::OP_STORE
+            | spv::OP_LOOP_MERGE
+            | spv::OP_SELECTION_MERGE
+            | spv::OP_BRANCH
+            | spv::OP_BRANCH_CONDITIONAL
+            | spv::OP_RETURN
+            | spv::OP_FUNCTION_END => None,
+            // Standard value-producing instructions: [ResultType, ResultId, ...].
+            _ => Some(ops[1]),
+        }
+    }
+
+    fn is_terminator(op: u16) -> bool {
+        matches!(
+            op,
+            spv::OP_BRANCH | spv::OP_BRANCH_CONDITIONAL | spv::OP_RETURN
+        )
+    }
+
+    #[test]
+    fn spirv_1_5_header_ssa_and_structured_control_flow_invariants() {
+        let words = emit_compositor_spv_words();
+        let info = validate_spirv_module(&words).expect("module must pass structural validation");
+        assert_eq!(info.version_major, 1);
+        assert_eq!(info.version_minor, 5);
+        assert_eq!(info.entry_point_name, "main");
+        assert_eq!(info.local_size, [16, 16, 1]);
+
+        let id_bound = words[3];
+        let insts = decode_instructions(&words);
+
+        // 1. Verify section ordering (SPIR-V 1.5 §2.4 Logical Layout).
+        let section_of = |op: u16, in_fn: bool| -> u8 {
+            if in_fn || op == spv::OP_FUNCTION || op == spv::OP_FUNCTION_END {
+                return 8;
+            }
+            match op {
+                spv::OP_CAPABILITY => 0,
+                spv::OP_EXT_INST_IMPORT => 1,
+                spv::OP_MEMORY_MODEL => 2,
+                spv::OP_ENTRY_POINT => 3,
+                spv::OP_EXECUTION_MODE => 4,
+                spv::OP_NAME => 5,
+                spv::OP_DECORATE | spv::OP_MEMBER_DECORATE => 6,
+                _ => 7, // Types, Constants, Global Variables
+            }
+        };
+
+        let mut max_section = 0u8;
+        let mut in_fn = false;
+        let mut defined = vec![false; id_bound as usize];
+        let mut labels = vec![false; id_bound as usize];
+
+        for &(op, ops) in &insts {
+            if op == spv::OP_FUNCTION {
+                in_fn = true;
+            }
+            let sec = section_of(op, in_fn);
+            assert!(
+                sec >= max_section,
+                "SPIR-V section ordering violation: opcode {op} (section {sec}) after section {max_section}"
+            );
+            max_section = sec;
+
+            if let Some(id) = result_id_of(op, ops) {
+                assert!(
+                    id >= 1 && id < id_bound,
+                    "result ID {id} out of bounds [1, {id_bound}) for opcode {op}"
+                );
+                assert!(
+                    !defined[id as usize],
+                    "SSA violation: duplicate definition of result ID {id}"
+                );
+                defined[id as usize] = true;
+                if op == spv::OP_LABEL {
+                    labels[id as usize] = true;
+                }
+            }
+
+            if op == spv::OP_FUNCTION_END {
+                in_fn = false;
+            }
+        }
+
+        // 2. Verify function-body CFG, block terminators, merge instructions, and entry-block variables.
+        let fn_start = insts.iter().position(|&(op, _)| op == spv::OP_FUNCTION).unwrap();
+        let fn_end = insts
+            .iter()
+            .position(|&(op, _)| op == spv::OP_FUNCTION_END)
+            .unwrap();
+        let body = &insts[fn_start + 1..fn_end];
+
+        assert_eq!(body[0].0, spv::OP_LABEL, "function must start with OpLabel");
+        let mut block_index = 0usize;
+        let mut in_block = false;
+        let mut seen_non_var_in_entry = false;
+
+        for idx in 0..body.len() {
+            let (op, ops) = body[idx];
+            if op == spv::OP_LABEL {
+                assert!(
+                    !in_block,
+                    "previous basic block missing terminator before OpLabel {}",
+                    ops[0]
+                );
+                in_block = true;
+                block_index += 1;
+                continue;
+            }
+            assert!(in_block, "instruction {op} outside basic block");
+
+            if op == spv::OP_VARIABLE {
+                assert_eq!(
+                    block_index, 1,
+                    "Function-scope OpVariable must appear only in the entry block"
+                );
+                assert!(
+                    !seen_non_var_in_entry,
+                    "Function-scope OpVariable must appear before non-variable instructions"
+                );
+            } else if block_index == 1 {
+                seen_non_var_in_entry = true;
+            }
+
+            if op == spv::OP_SELECTION_MERGE {
+                let merge_lbl = ops[0];
+                assert!(labels[merge_lbl as usize], "invalid selection merge label {merge_lbl}");
+                let next_op = body[idx + 1].0;
+                assert_eq!(
+                    next_op,
+                    spv::OP_BRANCH_CONDITIONAL,
+                    "OpSelectionMerge must be immediately followed by OpBranchConditional"
+                );
+            }
+            if op == spv::OP_LOOP_MERGE {
+                let merge_lbl = ops[0];
+                let cont_lbl = ops[1];
+                assert!(labels[merge_lbl as usize], "invalid loop merge label {merge_lbl}");
+                assert!(labels[cont_lbl as usize], "invalid loop continue label {cont_lbl}");
+                let next_op = body[idx + 1].0;
+                assert!(
+                    next_op == spv::OP_BRANCH || next_op == spv::OP_BRANCH_CONDITIONAL,
+                    "OpLoopMerge must be immediately followed by branch"
+                );
+            }
+
+            if op == spv::OP_BRANCH {
+                assert!(labels[ops[0] as usize], "OpBranch target {} is not a label", ops[0]);
+            }
+            if op == spv::OP_BRANCH_CONDITIONAL {
+                assert!(labels[ops[1] as usize], "true target {} is not a label", ops[1]);
+                assert!(labels[ops[2] as usize], "false target {} is not a label", ops[2]);
+            }
+
+            if is_terminator(op) {
+                in_block = false;
+            }
+        }
+        assert!(!in_block, "final basic block must end with a terminator");
+    }
+
+    #[test]
+    fn spirv_uses_signed_i16_decoding_alpha_blending_and_opcode_dispatch() {
+        let words = emit_compositor_spv_words();
+        let insts = decode_instructions(&words);
+
+        // Must declare signed 32-bit int (OpTypeInt 32 1) and float32 (OpTypeFloat 32).
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, ops)| op == spv::OP_TYPE_INT && ops.len() == 3 && ops[1] == 32 && ops[2] == 1),
+            "shader must declare signed 32-bit integer type for i16 coordinate sign-extension"
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, ops)| op == spv::OP_TYPE_FLOAT && ops.len() == 2 && ops[1] == 32),
+            "shader must declare f32 type for alpha blending and rounded-rect SDF"
+        );
+
+        // Must use arithmetic right shift + signed comparisons for (x, y) coordinates,
+        // and must NOT use unsigned OpUGreaterThanEqual (opcode 174).
+        let op_u_ge: u16 = 174;
+        assert!(insts.iter().any(|&(op, _)| op == spv::OP_SHIFT_LEFT_LOGICAL));
+        assert!(insts.iter().any(|&(op, _)| op == spv::OP_SHIFT_RIGHT_ARITHMETIC));
+        assert!(insts.iter().any(|&(op, _)| op == spv::OP_S_GREATER_THAN_EQUAL));
+        assert!(insts.iter().any(|&(op, _)| op == spv::OP_S_LESS_THAN));
+        assert!(
+            !insts.iter().any(|&(op, _)| op == op_u_ge),
+            "shader must not use unsigned OpUGreaterThanEqual for signed coordinate bounds"
+        );
+
+        // Must emit Porter-Duff alpha blending and RoundedRect SDF extended instructions.
+        assert!(insts.iter().any(|&(op, _)| op == spv::OP_F_DIV));
+        assert!(insts.iter().any(|&(op, _)| op == spv::OP_BITWISE_OR));
+        assert!(insts.iter().any(|&(op, ops)| op == spv::OP_EXT_INST && ops[3] == spv::GLSL_SQRT));
+        assert!(insts.iter().any(|&(op, ops)| op == spv::OP_EXT_INST && ops[3] == spv::GLSL_FCLAMP));
+    }
+
+    #[test]
+    fn signed_i16_coordinate_decoding_matches_scene_op_packing_and_offscreen_render() {
+        // Verify the exact SPIR-V bit-level formula:
+        //   op_x = ((w1 as i32) << 16) >> 16
+        //   op_y = (w1 as i32) >> 16
+        let coords: &[(i16, i16)] = &[
+            (i16::MIN, i16::MIN),
+            (-1024, -512),
+            (-8, -1),
+            (-1, 0),
+            (0, -1),
+            (0, 0),
+            (16, 32),
+            (3840, 2160),
+            (i16::MAX, i16::MAX),
+        ];
+
+        for &(x, y) in coords {
+            let op = SceneOp::solid_rect(x, y, 100, 50, Rgba8::WHITE);
+            let w1 = op.to_words()[1];
+            let w1_i32 = w1 as i32;
+            let decoded_x = (w1_i32 << 16) >> 16;
+            let decoded_y = w1_i32 >> 16;
+            assert_eq!(decoded_x, x as i32, "x sign-extension mismatch for ({x}, {y})");
+            assert_eq!(decoded_y, y as i32, "y sign-extension mismatch for ({x}, {y})");
+        }
+
+        // Verify a window partially offscreen left/top (-8, -8, 16x16) renders its visible
+        // [0..8, 0..8] quadrant properly over the clear color.
+        let binner = TileBinner::new(16, 16);
+        let clear = Rgba8::rgb(10, 20, 30);
+        let fill = Rgba8::new(200, 60, 40, 128);
+        let mut win = AppSceneBuffer::with_default_capacity(
+            1,
+            1,
+            GpuCapHandle::from_parts(77, 1),
+            RectI32::new(-8, -8, 16, 16),
+        );
+        win.push_op(SceneOp::solid_rect(0, 0, 16, 16, fill)).unwrap();
+
+        let grid = binner.bin_windows(&[WindowLayer::new(1, 0, &win)]);
+        let pixels = reference_render_tile(&grid, 0, 0, clear);
+        let blended = blend_over(clear, fill);
+
+        for py in 0..16usize {
+            for px in 0..16usize {
+                let p = pixels[py * 16 + px];
+                if px < 8 && py < 8 {
+                    assert_eq!(p, blended, "offscreen-shifted pixel ({px}, {py}) should blend");
+                } else {
+                    assert_eq!(p, clear, "outside pixel ({px}, {py}) should remain clear");
+                }
+            }
+        }
+    }
 }
