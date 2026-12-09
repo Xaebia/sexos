@@ -1,7 +1,7 @@
 # Merge-Queue Guardian: zero-LLM-cost self-healer for the master merge queue.
 # Runs every 15 minutes to dequeue [UNMERGEABLE] poison entries, re-enqueue
-# evicted CLEAN PRs (bounded retry cap), and retarget stacked PRs whose base
-# branch has already merged into master.
+# evicted CLEAN PRs (bounded retry cap), retarget stacked PRs whose base
+# branch has already merged into master, and cancel orphaned merge_group runs.
 name: Merge-Queue Guardian
 
 on:
@@ -21,6 +21,7 @@ concurrency:
 permissions:
   contents: read
   pull-requests: write
+  actions: write
 
 jobs:
   guard:

@@ -8,12 +8,15 @@ Prevents the target branch merge queue from stalling overnight by handling:
      (re-enqueue with bounded retry cap tracked via <!-- mq-guardian:retries=N -->).
   3. Stacked PRs whose base branch has already merged into the target branch
      (retarget to target branch and re-arm --auto --squash when CLEAN and non-draft).
+  4. Orphaned merge_group workflow runs (in_progress/queued/waiting) whose headSha
+     is no longer in any active mergeQueue.entries[].headCommit.oid (cancel to free runners).
 
 Safety invariants:
   - Pure Python 3 stdlib + `gh` CLI (zero third-party deps, zero LLM cost).
   - Never force-pushes; never merges directly bypassing CI or branch protection.
   - Never touches draft PRs, DIRTY/CONFLICTING PRs (outside poison dequeue),
     PRs with failing PR-head checks, or PRs with M1/M2/hold excluded labels.
+  - Never cancels merge_group runs belonging to an active merge queue entry.
   - Defaults to --dry-run unless --apply is explicitly passed.
 """
 
@@ -58,6 +61,16 @@ EXCLUDED_LABEL_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 FAILING_ROLLUP_STATES: frozenset[str] = frozenset({"FAILURE", "ERROR"})
+ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"in_progress", "queued", "waiting"})
+
+
+@dataclass(frozen=True)
+class WorkflowRun:
+    database_id: int
+    status: str
+    head_sha: str
+    head_branch: str = ""
+    created_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -93,6 +106,7 @@ class QueueEntry:
     position: int
     state: str
     pull_request: PullRequest
+    head_commit_oid: str = ""
 
 
 @dataclass(frozen=True)
@@ -105,7 +119,7 @@ class GuardianConfig:
 
 @dataclass(frozen=True)
 class GuardianAction:
-    kind: str  # "dequeue_poison" | "reenqueue_evicted" | "retarget_stacked"
+    kind: str  # "dequeue_poison" | "reenqueue_evicted" | "retarget_stacked" | "cancel_orphaned_mq_run"
     pr_number: int
     pr_id: str
     pr_title: str
@@ -114,6 +128,7 @@ class GuardianAction:
     next_retry_count: int = 0
     arm_auto_merge: bool = False
     target_base: str = "master"
+    run_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -129,6 +144,7 @@ class GuardianPlan:
     skipped: list[SkippedItem] = field(default_factory=list)
     queue_count: int = 0
     open_pr_count: int = 0
+    mq_run_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -220,11 +236,14 @@ def plan_actions(
     open_prs: list[PullRequest],
     merged_base_branches: set[str],
     config: GuardianConfig,
+    mq_runs: list[WorkflowRun] | None = None,
 ) -> GuardianPlan:
     """Pure decision engine: compute all safe guardian actions from repo state."""
+    runs_list = mq_runs or []
     plan = GuardianPlan(
         queue_count=len(queue_entries),
         open_pr_count=len(open_prs),
+        mq_run_count=len(runs_list),
     )
 
     sorted_queue = sorted(queue_entries, key=lambda e: e.position)
@@ -386,6 +405,40 @@ def plan_actions(
                 target_base=config.base_branch,
             ))
 
+    # ------------------------------------------------------------------
+    # Rule 4: Cancel orphaned merge_group workflow runs not in active MQ
+    # ------------------------------------------------------------------
+    active_mq_shas = {
+        entry.head_commit_oid.lower()
+        for entry in sorted_queue
+        if entry.head_commit_oid
+    }
+    branch_queue_prefix = f"gh-readonly-queue/{config.base_branch}/"
+    for run in sorted(runs_list, key=lambda r: r.database_id):
+        if run.status.strip().lower() not in ACTIVE_RUN_STATUSES:
+            continue
+        if (
+            run.head_branch.startswith("gh-readonly-queue/")
+            and not run.head_branch.startswith(branch_queue_prefix)
+        ):
+            continue
+        if run.head_sha and run.head_sha.lower() in active_mq_shas:
+            continue
+        sha_short = run.head_sha[:12] if run.head_sha else "unknown"
+        plan.actions.append(GuardianAction(
+            kind="cancel_orphaned_mq_run",
+            pr_number=0,
+            pr_id="",
+            pr_title=run.head_branch or f"merge_group run {run.database_id}",
+            reason=(
+                f"orphaned merge_group run (status={run.status}, sha={sha_short}) "
+                f"not in active `{config.base_branch}` merge queue"
+            ),
+            head_oid=run.head_sha,
+            target_base=config.base_branch,
+            run_id=run.database_id,
+        ))
+
     return plan
 
 
@@ -403,6 +456,7 @@ query($owner: String!, $name: String!, $branch: String!) {
           id
           position
           state
+          headCommit { oid }
           pullRequest {
             id
             number
@@ -540,11 +594,13 @@ class GitHubClient:
                 in_merge_queue=True,
                 labels=tuple(l["name"] for l in pr_node.get("labels", {}).get("nodes", [])),
             )
+            head_commit = node.get("headCommit") or {}
             entries.append(QueueEntry(
                 id=node["id"],
                 position=int(node["position"]),
                 state=node["state"],
                 pull_request=pr,
+                head_commit_oid=head_commit.get("oid") or "",
             ))
         return entries
 
@@ -669,6 +725,32 @@ class GitHubClient:
             "--body", body,
         ])
 
+    def fetch_merge_group_runs(self, limit: int = 50) -> list[WorkflowRun]:
+        raw = self._run_gh([
+            "run", "list",
+            "--repo", self.repo,
+            "--event", "merge_group",
+            "--limit", str(limit),
+            "--json", "databaseId,status,headSha,headBranch,createdAt",
+        ])
+        items = json.loads(raw)
+        runs: list[WorkflowRun] = []
+        for item in items:
+            runs.append(WorkflowRun(
+                database_id=int(item["databaseId"]),
+                status=item.get("status") or "",
+                head_sha=item.get("headSha") or "",
+                head_branch=item.get("headBranch") or "",
+                created_at=item.get("createdAt") or "",
+            ))
+        return runs
+
+    def cancel_workflow_run(self, run_id: int) -> None:
+        self._run_gh([
+            "run", "cancel", str(run_id),
+            "--repo", self.repo,
+        ])
+
 
 def execute_plan(
     client: GitHubClient,
@@ -721,6 +803,16 @@ def execute_plan(
                     detail += " + armed --auto --squash"
                 results.append(ActionResult(action=action, status="applied", detail=detail))
 
+            elif action.kind == "cancel_orphaned_mq_run":
+                client.cancel_workflow_run(action.run_id)
+                results.append(
+                    ActionResult(
+                        action=action,
+                        status="applied",
+                        detail=f"cancelled run {action.run_id}",
+                    )
+                )
+
             else:
                 raise ValueError(f"Unknown action kind: {action.kind}")
         except Exception as exc:  # noqa: BLE001
@@ -742,6 +834,7 @@ def render_markdown_summary(
         f"- **Repository:** `{config.repo}` (`{config.base_branch}`)",
         f"- **Merge queue depth:** {plan.queue_count}",
         f"- **Open PRs scanned:** {plan.open_pr_count}",
+        f"- **merge_group runs scanned:** {plan.mq_run_count}",
         f"- **Actions planned:** {len(plan.actions)}",
         f"- **Retry cap:** {config.max_retries}",
         "",
@@ -751,8 +844,8 @@ def render_markdown_summary(
         lines.extend([
             "### Actions",
             "",
-            "| Rule | PR | Status | Reason |",
-            "|------|----|--------|--------|",
+            "| Rule | Target | Status | Reason |",
+            "|------|--------|--------|--------|",
         ])
         for res in results:
             act = res.action
@@ -761,7 +854,8 @@ def render_markdown_summary(
                 title_short = title_short[:52] + "..."
             reason_safe = act.reason.replace("|", "\\|")
             status_cell = res.status if not res.detail else f"{res.status} ({res.detail.replace('|', '\\|')})"
-            lines.append(f"| `{act.kind}` | `#{act.pr_number}` {title_short} | {status_cell} | {reason_safe} |")
+            target_ref = f"`run #{act.run_id}`" if act.kind == "cancel_orphaned_mq_run" else f"`#{act.pr_number}`"
+            lines.append(f"| `{act.kind}` | {target_ref} {title_short} | {status_cell} | {reason_safe} |")
         lines.append("")
     else:
         lines.extend([
@@ -971,15 +1065,42 @@ class GuardianSelfTests(unittest.TestCase):
         self.assertEqual(plan.actions, [])
         self.assertEqual(len(plan.skipped), 9)
 
+    def test_orphaned_mq_runs_cancelled_and_active_preserved(self) -> None:
+        pr1 = _make_pr(701, in_merge_queue=True)
+        pr2 = _make_pr(702, in_merge_queue=True)
+        queue = [
+            QueueEntry("MQE_701", 1, "AWAITING_CHECKS", pr1, head_commit_oid="aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"),
+            QueueEntry("MQE_702", 2, "AWAITING_CHECKS", pr2, head_commit_oid="bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"),
+        ]
+        runs = [
+            # Active MQ runs -> MUST NOT be cancelled
+            WorkflowRun(1001, "in_progress", "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111", "gh-readonly-queue/master/pr-701-abc"),
+            WorkflowRun(1002, "queued", "BBBB2222BBBB2222BBBB2222BBBB2222BBBB2222", "gh-readonly-queue/master/pr-702-def"),
+            # Orphaned MQ runs -> MUST be cancelled
+            WorkflowRun(1003, "in_progress", "cccc3333cccc3333cccc3333cccc3333cccc3333", "gh-readonly-queue/master/pr-699-old"),
+            WorkflowRun(1004, "queued", "dddd4444dddd4444dddd4444dddd4444dddd4444", "gh-readonly-queue/master/pr-698-old"),
+            WorkflowRun(1005, "waiting", "eeee5555eeee5555eeee5555eeee5555eeee5555", "gh-readonly-queue/master/pr-697-old"),
+            # Completed orphan -> ignore
+            WorkflowRun(1006, "completed", "ffff6666ffff6666ffff6666ffff6666ffff6666", "gh-readonly-queue/master/pr-696-old"),
+            # Different base branch merge queue -> ignore
+            WorkflowRun(1007, "in_progress", "9999000099990000999900009999000099990000", "gh-readonly-queue/release/pr-1-other"),
+        ]
+        plan = plan_actions(queue, [pr1, pr2], set(), self.cfg, mq_runs=runs)
+        cancelled_ids = [a.run_id for a in plan.actions if a.kind == "cancel_orphaned_mq_run"]
+        self.assertEqual(cancelled_ids, [1003, 1004, 1005])
+
     def test_markdown_summary_renders(self) -> None:
         ev = TimelineEvent("RemovedFromMergeQueueEvent", "2026-12-09T02:00:00Z", "checks_timed_out", "github-merge-queue")
         pr = _make_pr(601, title="fix(foo): handle | pipe", timeline_events=(ev,))
-        plan = plan_actions([], [pr], set(), self.cfg)
-        results = [ActionResult(plan.actions[0], "dry-run", "preview only")]
+        orphan = WorkflowRun(9001, "in_progress", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "gh-readonly-queue/master/pr-555-dead")
+        plan = plan_actions([], [pr], set(), self.cfg, mq_runs=[orphan])
+        results = [ActionResult(act, "dry-run", "preview only") for act in plan.actions]
         md = render_markdown_summary(plan, results, self.cfg, apply=False)
         self.assertIn("Merge-Queue Guardian (DRY-RUN)", md)
         self.assertIn("#601", md)
         self.assertIn("reenqueue_evicted", md)
+        self.assertIn("run #9001", md)
+        self.assertIn("cancel_orphaned_mq_run", md)
 
 
 def run_self_tests() -> int:
@@ -1060,6 +1181,7 @@ def main(argv: list[str] | None = None) -> int:
     client = GitHubClient(config.repo)
     queue_entries = client.fetch_merge_queue(config.base_branch)
     open_prs = client.fetch_open_prs()
+    mq_runs = client.fetch_merge_group_runs(limit=50)
 
     open_heads = {pr.head_ref_name for pr in open_prs}
     candidate_stacked_bases = {
@@ -1069,7 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     merged_bases = client.find_merged_base_branches(candidate_stacked_bases, config.base_branch)
 
-    plan = plan_actions(queue_entries, open_prs, merged_bases, config)
+    plan = plan_actions(queue_entries, open_prs, merged_bases, config, mq_runs=mq_runs)
     results = execute_plan(client, plan, apply=args.apply, max_retries=config.max_retries)
     summary = render_markdown_summary(plan, results, config, apply=args.apply)
 
