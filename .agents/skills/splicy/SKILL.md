@@ -3,12 +3,14 @@ name: splicy
 description: >
   Guide for Splicy Studio, the SexOS unified Linear NLE and Live VJ Workstation.
   Covers the native built-in MCP server (`splicy-studio --mcp`), Live GUI Stage
-  Bridge (`--listen` / `--connect`), 6 curated MCP tools, 4 resources, 4 prompts,
-  all 16 Smart Actions (10 linear NLE + 6 hybrid VJ-NLE), WGSL GPU compute
-  (`--gpu-info`, `naga` ISF→WGSL, fused `EffectGraph`, HAP/BC1/BC3, 6 3D SDF
-  fractals), 6-band Live FFT Bus, Universal Modulation Matrix (`mod.*`), Live
-  Clip Scratch/Loop (`vj.*`), MIDI/OSC (`control.*`), and Moan `SXST` v1 stem
-  round-trip (`moan.*`).
+  Bridge (`--listen` / `--connect`), 6 curated MCP tools, 5 resources (including
+  `splicy://streamtube/library`), 4 prompts, all 18 Smart Actions (including
+  `/import-url`, `/vj-import-url`, and 6 hybrid VJ-NLE actions), StreamTube
+  YouTube/URL import (`streamtube.*`), WGSL GPU compute (`--gpu-info`, `naga`
+  ISF→WGSL, fused `EffectGraph`, HAP/BC1/BC3, 6 3D SDF fractals), 6-band Live
+  FFT Bus, Universal Modulation Matrix (`mod.*`), Live Clip Scratch/Loop
+  (`vj.*`), MIDI/OSC (`control.*`), and Moan `SXST` v1 stem round-trip
+  (`moan.*`).
 ---
 
 # Splicy Studio
@@ -48,21 +50,22 @@ splicy-studio --mcp --connect 127.0.0.1:7070
 
 | Tool | Purpose |
 |---|---|
-| `splicy_smart_action` | Invoke any of the 16 Splicy Smart Actions (`/clean-up-audio`, `/vj-build-set`, `/vj-audio-react`, etc.) with structured arguments |
+| `splicy_smart_action` | Invoke any of the 18 Splicy Smart Actions (`/clean-up-audio`, `/import-url`, `/vj-import-url`, `/vj-build-set`, `/vj-audio-react`, etc.) with structured arguments |
 | `splicy_vj_live` | Control live VJ performance state: trigger clips/columns, A/B crossfader, layer blend/keying, BPM/tap-tempo, scenes, and 3D SDF fractals |
 | `splicy_mod_patch` | Manage the Universal Modulation Matrix (`mod.*`): add/remove/list routes, set macro knobs, evaluate, and import/export patch JSON |
 | `splicy_gpu_shader` | Probe GPU capabilities, compile & load Vidvox ISF (`.fs`) shaders to WGSL via `naga`, build fused `EffectGraph` pipelines, and drive 3D SDF worlds |
-| `splicy_timeline_audio` | Edit linear timeline sequences, transcripts, Lumetri grades, Moan `SXST` v1 stem round-trips, loudness normalization, and media exports |
+| `splicy_timeline_audio` | Edit linear timeline sequences, StreamTube YouTube/URL imports & library sync (`streamtube.*`), transcripts, Lumetri grades, Moan `SXST` v1 stem round-trips, loudness normalization, and media exports |
 | `splicy_run_command` | Low-level escape hatch to execute any registered Splicy engine command (`<namespace>.<action>`) with JSON parameters |
 
-### MCP Resources (4)
+### MCP Resources (5)
 
 | Resource URI | Contents |
 |---|---|
 | `splicy://session/state` | Active project, sequence summary, playhead/transport state, and undo journal status |
 | `splicy://vj/deck` | Live VJ 8-layer deck state, A/B crossfader, BPM clock, active FX racks, and 3D SDF fractal parameters |
-| `splicy://modulation/matrix` | Current modulation routes, macro knob values, and live 6-band FFT audio bus levels |
-| `splicy://gpu/capabilities` | Hardware GPU adapter info (`wgpu` Metal/Vulkan/DX12 or SexOS/CPU fallback), HAP/BC1/BC3 support, and shader stats |
+| `splicy://modulation/routes` | Current modulation routes, macro knob values, and live 6-band FFT audio bus levels |
+| `splicy://commands/catalog` | Complete catalog of registered Splicy Studio Session commands and parameter schemas |
+| `splicy://streamtube/library` | StreamTube YouTube/URL download bridge configuration, library sync status, and imported media items (`streamtube.status`) |
 
 ### MCP Prompts (4)
 
@@ -73,11 +76,11 @@ splicy-studio --mcp --connect 127.0.0.1:7070
 | `nle_polish_and_master` | Guided prompt for end-to-end post-production: transcript cleanup, `/clean-up-audio`, `/even-levels`, `/color-look`, and export |
 | `vj_to_vertical_shorts` | Guided prompt to record a live VJ performance onto the timeline and auto-cut beat-synced 9:16 vertical shorts |
 
-## Smart Actions (16 Total)
+## Smart Actions (18 Total)
 
 Invoke via `skills.run` (`{"command": "/...", "args": {...}}`), the Command Palette, or `splicy_smart_action`. All actions are non-destructive and undoable.
 
-### Linear NLE Smart Actions (10)
+### Linear NLE Smart Actions (11)
 
 | Slash Command | Engine Command | What It Does |
 |---|---|---|
@@ -91,8 +94,9 @@ Invoke via `skills.run` (`{"command": "/...", "args": {...}}`), the Command Pale
 | `/beat-cut` | `skills.beatCut` | Detect music tempo/beats, place beat markers, and optionally cut video to the beat |
 | `/vertical-shorts` | `skills.verticalShorts` | Create a 9:16 vertical short sequence (`1080×1920`) with smart scale-to-fill reframing |
 | `/lip-sync` | `skills.lipSync` | Slip picture or sound by offset (or auto cross-correlation) without moving timeline cuts |
+| `/import-url` | `streamtube.importUrl` | Download and import a YouTube or web video URL onto the NLE timeline with optional `inSec`/`outSec` trim, SponsorBlock markers, and `.srt` auto-transcripts |
 
-### Hybrid VJ-NLE Smart Actions (6)
+### Hybrid VJ-NLE Smart Actions (7)
 
 | Slash Command | What It Does |
 |---|---|
@@ -102,6 +106,7 @@ Invoke via `skills.run` (`{"command": "/...", "args": {...}}`), the Command Pale
 | `/vj-audio-react` | Wires the 6-band Live FFT Bus into the Universal Modulation Matrix to drive opacity, crossfader, FX intensity, and fractal morphs in real time |
 | `/vj-stem-reactive` | Routes separated Moan audio stems (drums, bass, vocals, synth) to dedicated modulation targets for instrument-aware live visuals |
 | `/vj-auto-shorts` | Extracts high-energy drop/peak segments from a recorded VJ performance and reframes them into beat-synced 9:16 vertical shorts |
+| `/vj-import-url` | Downloads a YouTube or web video URL via StreamTube (with optional `inSec`/`outSec` trim) and loads it directly into a Live VJ clip pad |
 
 ## Engine Quick Reference
 
@@ -148,3 +153,12 @@ Invoke via `skills.run` (`{"command": "/...", "args": {...}}`), the Command Pale
 - `moan.exportStems` (`dir`, `target`: `youtube` | `broadcast` | `podcast`, `targetLufs`, `truePeakDb`) — Renders per-track WAV stems with `manifest.sxst` (`SXST` v1) and `moan_session.json`.
 - `moan.relinkStems` (`dir`, `muteOriginals`) — Re-imports mastered stems aligned to the sequence in one undoable step.
 - `moan.voiceCleanup` (`clips`, `preset`: `podcast_clean` | `broadcast_voice` | `noisy_room`, `originalMix`) — Applies Moan's Voice Cleanup chain natively inside Splicy Studio.
+
+### StreamTube YouTube/URL Import (`streamtube.*`)
+
+- `streamtube.importUrl` (`url`, optional `inSec`, `outSec`, `track`, `importSubtitles`, `sponsorBlock`) — Downloads a YouTube or web URL via StreamTube, trims on import (`inSec`/`outSec`), imports SponsorBlock timeline markers, and attaches `.srt` auto-transcripts. Also available via `/import-url`.
+- `streamtube.importToVjPad` (`url`, `layer`, `pad`, optional `inSec`, `outSec`) — Downloads a URL via StreamTube and loads it directly into a Live VJ clip pad. Also available via `/vj-import-url`.
+- `streamtube.syncLibrary` (`dir`) — Auto-syncs media and sidecar `.srt`/metadata files from StreamTube's local download folder into the Splicy project library.
+- `streamtube.search` (`query`) — Searches synced and imported StreamTube library items by title, channel, or URL.
+- `streamtube.setBridge` (`binaryPath` / `downloadDir` / `endpoint`) — Configures the StreamTube CLI/bridge path and default download folder.
+- `streamtube.status` — Returns bridge configuration, sync state, and imported library summary (also exposed as MCP resource `splicy://streamtube/library`).
