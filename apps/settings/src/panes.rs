@@ -606,7 +606,8 @@ mod tests {
         cfg.set(id::CLOSE_KEEP, 1 << tether_bit).unwrap();
         cfg.set(id::CLOSE_QUIT, (1 << quil_bit) | (1 << 28)).unwrap();
         let m_overrides = Model::new(cfg.clone());
-        gui.scroll_y = 600;
+        gui.scroll_y = 900;
+        frame(&mut gui, &m_overrides, SidebarView::Apps);
         frame(&mut gui, &m_overrides, SidebarView::Apps);
         assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ResetCloseOverrides));
         assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ResetCloseOverride(tether_bit)));
