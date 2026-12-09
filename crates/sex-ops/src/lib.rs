@@ -23,17 +23,26 @@
 
 extern crate alloc;
 
+pub mod backend;
+pub mod fleet;
 pub mod manifest;
+pub mod network_admin;
 pub mod supervisor;
 pub mod telemetry;
 pub mod tui;
 pub mod webui;
 
+pub use backend::{BackendKind, OpsBackend, PdxBridgeConfig, PdxIpcBackend, SimulatedBackend};
+pub use fleet::{FleetManager, FleetNode, PatchworkChannel, ReplicationJob, X9Mount};
 pub use manifest::{DenimPolicy, EngineSpec, KillSwitchMode, ServerManifest, ServerProfile};
+pub use network_admin::{AclAction, DnsRewrite, JoinToken, NetworkAdminState, TailnetNode};
 pub use supervisor::{BootWave, EngineState, OpsWorkspace, SupervisorError};
 pub use telemetry::TelemetryStore;
-pub use tui::{execute_command, CommandOutput};
-pub use webui::{handle_http, HttpMethod, HttpRequest, HttpResponse};
+pub use tui::{execute_command, strip_ansi, CommandOutput};
+pub use webui::{
+    handle_http, handle_http_with_auth, AuthMiddleware, AuthModePolicy, HttpMethod, HttpRequest,
+    HttpResponse,
+};
 
 #[cfg(test)]
 mod tests {
@@ -469,5 +478,284 @@ retries = 3
         );
         assert_eq!(sw.status, 200);
         assert!(sw.body.contains("\"hostname\":\"narwal\""));
+    }
+
+    #[test]
+    fn fleet_manager_x9_replication_and_patchwork_ota_lifecycle() {
+        let mut ws = OpsWorkspace::preset_zima(1000);
+        let fleet_get = handle_http(&mut ws, &HttpRequest::new(HttpMethod::Get, "/api/v1/fleet", ""), 1100);
+        assert_eq!(fleet_get.status, 200);
+        assert!(fleet_get.body.contains("\"hostname\":\"zima\""));
+        assert!(fleet_get.body.contains("\"hostname\":\"narwal\""));
+        assert!(fleet_get.body.contains("x9-zima-media"));
+        assert!(fleet_get.body.contains("rep-vault-offsite"));
+
+        // Unmount and remount X9 mount.
+        let unm = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Post, "/api/v1/fleet/x9/x9-zima-media/unmount", ""),
+            1200,
+        );
+        assert_eq!(unm.status, 200);
+        assert!(unm.body.contains("\"state\":\"Unmounted\""));
+
+        let rem = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Post, "/api/v1/fleet/x9/x9-zima-media/remount", ""),
+            1300,
+        );
+        assert_eq!(rem.status, 200);
+        assert_eq!(ws.fleet.health_summary().mounts_healthy, 3);
+
+        // Trigger SEXFS2 send/receive replication and verify TXG advances.
+        let before_txg = ws.fleet.replications[0].last_txg;
+        let rep = handle_http(
+            &mut ws,
+            &HttpRequest::new(
+                HttpMethod::Post,
+                "/api/v1/fleet/replication/rep-vault-offsite/trigger",
+                "",
+            ),
+            1400,
+        );
+        assert_eq!(rep.status, 200);
+        assert!(ws.fleet.replications[0].last_txg > before_txg);
+
+        // Patchwork signed OTA channel switch -> stage -> rollout -> rollback.
+        let ch = handle_http(
+            &mut ws,
+            &HttpRequest::new(
+                HttpMethod::Post,
+                "/api/v1/fleet/ota/channel",
+                "{\"channel\":\"beta\"}",
+            ),
+            1500,
+        );
+        assert_eq!(ch.status, 200);
+        assert!(ch.body.contains("\"channel\":\"beta\""));
+
+        let stg = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Post, "/api/v1/fleet/ota/stage", ""),
+            1600,
+        );
+        assert_eq!(stg.status, 200);
+        assert!(stg.body.contains("\"phase\":\"Staged\""));
+
+        let roll = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Post, "/api/v1/fleet/ota/rollout", ""),
+            1700,
+        );
+        assert_eq!(roll.status, 200);
+        assert!(roll.body.contains("\"phase\":\"Verified\""));
+        assert!(ws.fleet.nodes.iter().all(|n| n.os_version == "0.9.5-beta.2"));
+
+        let rb = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Post, "/api/v1/fleet/ota/rollback", ""),
+            1800,
+        );
+        assert_eq!(rb.status, 200);
+        assert!(rb.body.contains("\"phase\":\"RolledBack\""));
+    }
+
+    #[test]
+    fn headscale_tailnet_and_sexdns_adblock_admin_controls() {
+        let mut ws = OpsWorkspace::preset_zima(1000);
+
+        // Verify wildcard DNS rewrites for *.zima.lan and *.narwallagram.com.
+        assert_eq!(
+            ws.network.match_rewrite("media.zima.lan").unwrap().target,
+            "100.64.0.10"
+        );
+        assert_eq!(
+            ws.network
+                .match_rewrite("torrent.narwallagram.com")
+                .unwrap()
+                .target,
+            "100.64.0.20"
+        );
+
+        // Approve subnet route & toggle exit node via REST API.
+        let rt = handle_http(
+            &mut ws,
+            &HttpRequest::new(
+                HttpMethod::Post,
+                "/api/v1/network/nodes/node-zima/approve-route",
+                "{\"cidr\":\"10.42.0.0/16\"}",
+            ),
+            1100,
+        );
+        assert_eq!(rt.status, 200);
+        assert!(ws.network.nodes[0]
+            .approved_routes
+            .contains(&String::from("10.42.0.0/16")));
+
+        let ex = handle_http(
+            &mut ws,
+            &HttpRequest::new(
+                HttpMethod::Post,
+                "/api/v1/network/nodes/node-narwal/exit-node",
+                "{\"approved\":true}",
+            ),
+            1200,
+        );
+        assert_eq!(ex.status, 200);
+        assert!(ws.network.nodes[1].exit_node_approved);
+
+        // Generate 1-tap Wink / preauth join token.
+        let tok = handle_http(
+            &mut ws,
+            &HttpRequest::new(
+                HttpMethod::Post,
+                "/api/v1/network/tokens",
+                "{\"user\":\"family\",\"tags\":\"tag:mobile\"}",
+            ),
+            1300,
+        );
+        assert_eq!(tok.status, 200);
+        assert!(tok.body.contains("wink://leeloo.narwallagram.com/join"));
+        assert!(tok.body.contains("leeloo-preauth-"));
+
+        // Add & remove ACL rule, toggle AdBlock, add custom rewrite.
+        let acl = handle_http(
+            &mut ws,
+            &HttpRequest::new(
+                HttpMethod::Post,
+                "/api/v1/network/acls",
+                "{\"action\":\"deny\",\"src\":\"tag:guest\",\"dst\":\"tag:nas:*\",\"comment\":\"isolate guests\"}",
+            ),
+            1400,
+        );
+        assert_eq!(acl.status, 200);
+        assert!(ws.network.acls.iter().any(|a| a.id == "acl-4"));
+
+        let adb = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Post, "/api/v1/network/dns/adblock", ""),
+            1500,
+        );
+        assert_eq!(adb.status, 200);
+        assert!(!ws.network.dns_stats.adblock_enabled);
+
+        let rw = handle_http(
+            &mut ws,
+            &HttpRequest::new(
+                HttpMethod::Post,
+                "/api/v1/network/dns/rewrites",
+                "{\"pattern\":\"photos.zima.lan\",\"target\":\"100.64.0.10\",\"record_type\":\"A\"}",
+            ),
+            1600,
+        );
+        assert_eq!(rw.status, 200);
+        assert!(ws
+            .network
+            .rewrites
+            .iter()
+            .any(|r| r.pattern == "photos.zima.lan"));
+    }
+
+    #[test]
+    fn ops_backend_simulated_and_pdx_bridge_hooks() {
+        let mut ws = OpsWorkspace::preset_zima(1000);
+
+        let mut sim = SimulatedBackend::new();
+        let pd = sim.start_engine("sex-vault", "/programs/sex-vault", 2).unwrap();
+        assert!(pd >= 200);
+        assert!(sim.sweep_denim("sex-vault", DenimPolicy::AggressiveIdle).unwrap() > 0);
+        assert!(sim.create_sexfs2_snapshot("tank/vault", "snap-1", "test").unwrap() >= 2000);
+        assert!(sim.audit_collar("sex-vault", 2, &[String::from("+fs:/srv/cloud:rw")]).unwrap());
+        ws.sync_with_backend(&mut sim, 1100).unwrap();
+        assert_eq!(ws.backend.name, "simulated");
+        assert_eq!(ws.backend.subsystems.len(), 5);
+
+        let mut pdx = PdxIpcBackend::new(PdxBridgeConfig::default());
+        ws.sync_with_backend(&mut pdx, 1200).unwrap();
+        assert_eq!(ws.backend.kind, BackendKind::SexOsPdx);
+        assert!(!pdx.dispatched_frames.is_empty());
+
+        let be_resp = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Get, "/api/v1/backend", ""),
+            1300,
+        );
+        assert_eq!(be_resp.status, 200);
+        assert!(be_resp.body.contains("\"kind\":\"sexos-pdx\""));
+    }
+
+    #[test]
+    fn web_terminal_ansi_safe_logs_and_multipass_auth_middleware() {
+        let mut ws = OpsWorkspace::preset_zima(1000);
+
+        // Verify strip_ansi removes CSI color codes.
+        assert_eq!(strip_ansi("\x1b[32mHealthy\x1b[0m"), "Healthy");
+
+        // Execute live sv command via /api/v1/terminal/exec.
+        let term = handle_http(
+            &mut ws,
+            &HttpRequest::new(
+                HttpMethod::Post,
+                "/api/v1/terminal/exec",
+                "{\"command\":\"sv fleet\"}",
+            ),
+            1100,
+        );
+        assert_eq!(term.status, 200);
+        assert!(term.body.contains("\"ok\":true"));
+        assert!(term.body.contains("zima"));
+        assert!(term.body.contains("narwal"));
+        assert!(!term.body.contains("\\u001b"));
+
+        // Verify /api/v1/logs returns filtered journal entries.
+        let logs = handle_http(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Get, "/api/v1/logs?kind=terminal", ""),
+            1200,
+        );
+        assert_eq!(logs.status, 200);
+        assert!(logs.body.contains("terminal.exec"));
+
+        // Verify Multipass / Shibari auth middleware enforcement.
+        let auth = AuthMiddleware::multipass(Some(String::from("mp_secret_123")));
+
+        // Root HTML shell stays accessible.
+        let root = handle_http_with_auth(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Get, "/", ""),
+            &auth,
+            1300,
+        );
+        assert_eq!(root.status, 200);
+        assert!(root.body.contains("Web Terminal"));
+
+        // Unauthenticated /api/v1/status is rejected with 401.
+        let unauth = handle_http_with_auth(
+            &mut ws,
+            &HttpRequest::new(HttpMethod::Get, "/api/v1/status", ""),
+            &auth,
+            1300,
+        );
+        assert_eq!(unauth.status, 401);
+
+        // Valid Bearer token passes.
+        let mut authed_req = HttpRequest::new(HttpMethod::Get, "/api/v1/status", "");
+        authed_req.headers.insert(
+            String::from("authorization"),
+            String::from("Bearer mp_secret_123"),
+        );
+        let ok = handle_http_with_auth(&mut ws, &authed_req, &auth, 1300);
+        assert_eq!(ok.status, 200);
+
+        // Valid Shibari proxy headers pass.
+        let mut shibari_req = HttpRequest::new(HttpMethod::Get, "/api/v1/fleet", "");
+        shibari_req
+            .headers
+            .insert(String::from("x-shibari-user"), String::from("admin"));
+        shibari_req
+            .headers
+            .insert(String::from("x-shibari-token"), String::from("mp_secret_123"));
+        let ok_shibari = handle_http_with_auth(&mut ws, &shibari_req, &auth, 1300);
+        assert_eq!(ok_shibari.status, 200);
     }
 }

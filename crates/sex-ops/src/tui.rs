@@ -248,6 +248,9 @@ pub fn execute_command(
         },
         "routes" => CommandOutput::ok(render_routes(ws, &st)),
         "collar" => CommandOutput::ok(render_collar(ws, &st)),
+        "fleet" => CommandOutput::ok(render_fleet(ws, &st)),
+        "net" | "network" => CommandOutput::ok(render_network(ws, &st)),
+        "logs" | "journal" => CommandOutput::ok(render_logs(ws, &st)),
         "manifest" => CommandOutput::ok(ws.manifest.to_toml()),
         "preset" => match args.get(1) {
             Some(&name) => match ws.load_preset(name, now_ms) {
@@ -281,6 +284,9 @@ fn render_help(st: &Style) -> String {
     out.push_str("  sv hotswap <engine>              Run SXSX v1 live hotswap\n");
     out.push_str("  sv routes                        Show reverse-proxy / TLS / DNS table\n");
     out.push_str("  sv collar                        Audit PKU, capabilities & VPN kill-switch\n");
+    out.push_str("  sv fleet                         Multi-node zima<->narwal fleet, X9 & OTA\n");
+    out.push_str("  sv net                           Leeloo/Headscale nodes & sexdns AdBlock\n");
+    out.push_str("  sv logs                          Recent workspace journal entries\n");
     out.push_str("  sv preset zima|narwal            Load built-in server preset\n");
     out.push_str("  sv manifest                      Dump /system/server.toml\n");
     out
@@ -464,6 +470,147 @@ fn render_collar(ws: &OpsWorkspace, st: &Style) -> String {
             if e.dns_leak_guard { "guard" } else { "-" },
             audit_str
         ));
+    }
+    out
+}
+
+fn render_fleet(ws: &OpsWorkspace, st: &Style) -> String {
+    let mut out = st.bold("SexOS Multi-Node Fleet (zima <-> narwal):\n");
+    out.push_str(&format!(
+        "{:<10} {:<11} {:<15} {:<9} {:<9} {:<10} {}\n",
+        "NODE", "ROLE", "TAILNET IP", "STATUS", "LATENCY", "ENGINES", "OS VERSION"
+    ));
+    for n in &ws.fleet.nodes {
+        let label = if n.is_local {
+            format!("{}*", n.hostname)
+        } else {
+            n.hostname.clone()
+        };
+        out.push_str(&format!(
+            "{:<10} {:<11} {:<15} {:<9} {:<9} {}/{:<8} {}\n",
+            label,
+            n.role.as_str(),
+            n.tailnet_ip,
+            n.status.as_str(),
+            format!("{}ms", n.latency_ms),
+            n.engines_healthy,
+            n.engines_total,
+            n.os_version
+        ));
+    }
+    out.push_str(&st.bold("\nX9 Cross-Node Mounts:\n"));
+    for m in &ws.fleet.x9_mounts {
+        out.push_str(&format!(
+            "  {:<16} {}:{} -> {}:{} [{}] ({} us)\n",
+            m.id,
+            m.source_node,
+            m.source_export,
+            m.target_node,
+            m.mount_point,
+            m.state.as_str(),
+            m.latency_us
+        ));
+    }
+    out.push_str(&st.bold("\nSEXFS2 Send/Receive Replications:\n"));
+    for r in &ws.fleet.replications {
+        out.push_str(&format!(
+            "  {:<18} {}:{} -> {}:{} [{}] sched={} txg={}\n",
+            r.id,
+            r.source_node,
+            r.source_dataset,
+            r.target_node,
+            r.target_dataset,
+            r.state.as_str(),
+            r.schedule,
+            r.last_txg
+        ));
+    }
+    out.push_str(&format!(
+        "\nPatchwork OTA: channel={} current={} available={} phase={} sig_ok={}\n",
+        ws.fleet.ota.channel.as_str(),
+        ws.fleet.ota.current_version,
+        ws.fleet.ota.available_version,
+        ws.fleet.ota.phase.as_str(),
+        ws.fleet.ota.signature_verified
+    ));
+    out
+}
+
+fn render_network(ws: &OpsWorkspace, st: &Style) -> String {
+    let mut out = st.bold(&format!(
+        "Leeloo / Headscale Tailnet ({}):\n",
+        ws.network.headscale_url
+    ));
+    out.push_str(&format!(
+        "{:<18} {:<15} {:<8} {:<9} {}\n",
+        "HOSTNAME", "TAILNET IP", "ONLINE", "EXIT", "APPROVED ROUTES"
+    ));
+    for n in &ws.network.nodes {
+        let routes = if n.approved_routes.is_empty() {
+            String::from("-")
+        } else {
+            n.approved_routes.join(", ")
+        };
+        out.push_str(&format!(
+            "{:<18} {:<15} {:<8} {:<9} {}\n",
+            n.hostname,
+            n.tailnet_ip,
+            if n.online { "yes" } else { "no" },
+            if n.exit_node_approved { "approved" } else { "off" },
+            routes
+        ));
+    }
+    let dns = &ws.network.dns_stats;
+    out.push_str(&st.bold("\nsexdns AdBlock & Rewrites:\n"));
+    out.push_str(&format!(
+        "  AdBlock: {} | Queries: {} | Blocked: {} ({}.{}%) | Latency: {} us\n",
+        if dns.adblock_enabled { "ON" } else { "OFF" },
+        dns.total_queries,
+        dns.blocked_queries,
+        dns.block_rate_pct_x10() / 10,
+        dns.block_rate_pct_x10() % 10,
+        dns.avg_latency_us
+    ));
+    for rw in &ws.network.rewrites {
+        out.push_str(&format!(
+            "  rewrite {:<22} -> {} ({})\n",
+            rw.pattern, rw.target, rw.record_type
+        ));
+    }
+    out
+}
+
+fn render_logs(ws: &OpsWorkspace, st: &Style) -> String {
+    let mut out = st.bold("Recent Workspace Journal Events:\n");
+    let total = ws.events.len();
+    let skip = total.saturating_sub(25);
+    for ev in ws.events.iter().skip(skip) {
+        let eng = ev.engine.as_deref().unwrap_or("system");
+        out.push_str(&format!(
+            "  #{} [{}] ({}) {}\n",
+            ev.id, ev.kind, eng, ev.message
+        ));
+    }
+    out
+}
+
+/// Strip ANSI escape sequences (`ESC [ ... m` / CSI) so terminal output is safe for WebUI rendering.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+        } else if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+        }
     }
     out
 }

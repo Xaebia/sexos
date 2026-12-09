@@ -11,9 +11,12 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::backend::{BackendSummary, OpsBackend, SimulatedBackend};
+use crate::fleet::FleetManager;
 use crate::manifest::{
     DenimPolicy, KillSwitchMode, RestartPolicy, ServerManifest, BASE_OS_SERVICES,
 };
+use crate::network_admin::NetworkAdminState;
 use crate::telemetry::TelemetryStore;
 
 /// Maximum cap for exponential restart backoff (60 seconds).
@@ -232,7 +235,7 @@ pub struct OpsEvent {
     pub message: String,
 }
 
-/// Complete SexOS Server Dashboard Workspace state (manifest + supervisor + telemetry + snapshots + events).
+/// Complete SexOS Server Dashboard Workspace state (manifest + supervisor + telemetry + snapshots + events + fleet + network).
 #[derive(Debug, Clone)]
 pub struct OpsWorkspace {
     pub manifest: ServerManifest,
@@ -240,6 +243,9 @@ pub struct OpsWorkspace {
     pub telemetry: TelemetryStore,
     pub snapshots: Vec<SnapshotRecord>,
     pub events: VecDeque<OpsEvent>,
+    pub fleet: FleetManager,
+    pub network: NetworkAdminState,
+    pub backend: BackendSummary,
     next_event_id: u64,
     next_txg: u64,
     next_pd_id: u32,
@@ -247,9 +253,12 @@ pub struct OpsWorkspace {
 
 impl OpsWorkspace {
     /// Create a workspace from a parsed `ServerManifest`, initializing runtime
-    /// records, telemetry, and an initial boot CoW snapshot.
+    /// records, telemetry, fleet manager, network admin model, and backend summary.
     pub fn new(manifest: ServerManifest) -> Self {
         let telemetry = TelemetryStore::from_manifest(&manifest);
+        let fleet = FleetManager::for_host(&manifest.server.hostname, 0);
+        let network = NetworkAdminState::default_fleet(0);
+        let backend = SimulatedBackend::new().summary();
         let mut runtimes = BTreeMap::new();
         let mut next_pd_id = 100u32;
 
@@ -283,6 +292,9 @@ impl OpsWorkspace {
             telemetry,
             snapshots: Vec::new(),
             events: VecDeque::with_capacity(MAX_EVENT_LOG),
+            fleet,
+            network,
+            backend,
             next_event_id: 1,
             next_txg: 1000,
             next_pd_id,
@@ -430,6 +442,7 @@ impl OpsWorkspace {
                 self.report_health(eng, true, "boot healthcheck passed", now_ms)?;
             }
         }
+        self.sync_fleet_local(now_ms);
         self.push_event(
             now_ms,
             "supervisor.boot",
@@ -437,6 +450,62 @@ impl OpsWorkspace {
             format!("Booted {} parallel DAG wave(s)", waves.len()),
         );
         Ok(waves)
+    }
+
+    /// Synchronize the local node's live telemetry into the multi-node [`FleetManager`].
+    pub fn sync_fleet_local(&mut self, now_ms: u64) {
+        let denim = self.telemetry.denim_summary();
+        let healthy = self
+            .runtimes
+            .values()
+            .filter(|r| r.state == EngineState::Healthy)
+            .count();
+        self.fleet.sync_local_node(
+            &self.manifest.server.hostname,
+            self.telemetry.host.cpu_usage_pct_x10,
+            (denim.total_resident_kib / 1024) as u32,
+            self.telemetry.host.ram_total_mib,
+            healthy,
+            self.manifest.engines.len(),
+            now_ms,
+        );
+    }
+
+    /// Allocate the next monotonic `SEXFS2` transaction group ID.
+    pub fn allocate_txg(&mut self) -> u64 {
+        let txg = self.next_txg;
+        self.next_txg = self.next_txg.saturating_add(1);
+        txg
+    }
+
+    /// Synchronize live hardware/IPC state with an [`OpsBackend`] implementation
+    /// (probes `sexdrive` SMART disks, audits `collar`, and refreshes subsystem IPC status).
+    pub fn sync_with_backend<B: OpsBackend>(
+        &mut self,
+        backend: &mut B,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.backend = backend.summary();
+        if let Ok(disks) = backend.probe_smart() {
+            if !disks.is_empty() {
+                self.telemetry.host.disks = disks;
+            }
+        }
+        for eng in &self.manifest.engines {
+            let _ = backend.audit_collar(&eng.name, eng.pku_key, &eng.caps);
+        }
+        self.sync_fleet_local(now_ms);
+        self.push_event(
+            now_ms,
+            "backend.sync",
+            None,
+            format!(
+                "Synchronized workspace with backend '{}' ({})",
+                self.backend.name,
+                self.backend.kind.as_str()
+            ),
+        );
+        Ok(())
     }
 
     /// Start a single engine (`Stopped|Quarantined|Backoff -> Starting`).
