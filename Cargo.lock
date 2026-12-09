@@ -8259,6 +8259,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-ops"
+version = "0.1.0"
+
+[[package]]
+name = "sex-ops-app"
+version = "0.1.0"
+dependencies = [
+ "sex-ops",
+ "sex-std",
+]
+
+[[package]]
 name = "sex-organize"
 version = "0.1.0"
 
