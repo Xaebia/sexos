@@ -1767,7 +1767,7 @@ impl GuiState {
     }
 
     pub fn scroll_by(&mut self, delta: i32) {
-        self.scroll_y = (self.scroll_y + delta).clamp(0, 900);
+        self.scroll_y = (self.scroll_y + delta).clamp(0, 2400);
     }
 }
 
