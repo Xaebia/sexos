@@ -408,6 +408,10 @@ pub extern "C" fn trampoline_main() {
             if caller==3{let word=if crate::recording_runtime::image_busy(){sex_pdx::program_store::failed(sex_pdx::program_store::IMAGE_BUSY)}else{crate::program_store::load([msg.arg0,msg.arg1],msg.arg2 as u32)};reply_fast_queued!(caller,word);}
             continue;
         }
+        if msg.type_id==sex_pdx::app_permissions::OP{
+            if caller==3{let word=crate::program_store::handle_permissions([msg.arg0,msg.arg1],msg.arg2);reply_fast_queued!(caller,word);}
+            continue;
+        }
         if msg.type_id==sex_pdx::document::OP{
             if let Some(r)=sex_pdx::document::Request::decode(msg.arg0,msg.arg1,msg.arg2){
                 let live=document_caller_live(caller);

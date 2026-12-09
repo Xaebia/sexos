@@ -121,6 +121,8 @@ pub struct ProfilePreset {
     pub accent: i32,
     pub reduce_transparency: i32,
     pub animations: i32,
+    pub windows_float_freely: i32,
+    pub window_title_bars: i32,
     pub corner_radius_idx: usize,
     pub tab_bar: TabBarStyle,
     pub tiling: TilingStyle,
@@ -135,6 +137,8 @@ pub const PROFILES: [ProfilePreset; 4] = [
         accent: 0x00F4_3F5E,
         reduce_transparency: 0,
         animations: 1,
+        windows_float_freely: 0,
+        window_title_bars: 1,
         corner_radius_idx: 2,
         tab_bar: TabBarStyle::SilkPill,
         tiling: TilingStyle::HybridCandy,
@@ -147,6 +151,8 @@ pub const PROFILES: [ProfilePreset; 4] = [
         accent: 0x00A7_8BFA,
         reduce_transparency: 0,
         animations: 1,
+        windows_float_freely: 0,
+        window_title_bars: 1,
         corner_radius_idx: 2,
         tab_bar: TabBarStyle::SilkPill,
         tiling: TilingStyle::HybridCandy,
@@ -154,11 +160,13 @@ pub const PROFILES: [ProfilePreset; 4] = [
     },
     ProfilePreset {
         name: "Ice Cyan Studio",
-        subtitle: "Dark theme, Ice Cyan tint, frosted glass",
+        subtitle: "Dark theme, Ice Cyan tint, Hyprland borderless tiling",
         theme: 1,
         accent: 0x0038_BDF8,
         reduce_transparency: 0,
         animations: 1,
+        windows_float_freely: 0,
+        window_title_bars: 0,
         corner_radius_idx: 0,
         tab_bar: TabBarStyle::SilkPill,
         tiling: TilingStyle::HyprlandMaster,
@@ -166,11 +174,13 @@ pub const PROFILES: [ProfilePreset; 4] = [
     },
     ProfilePreset {
         name: "Graphite Minimal",
-        subtitle: "Graphite tint, opaque surfaces, calm motion",
+        subtitle: "Graphite tint, opaque surfaces, floating title bars",
         theme: 1,
         accent: 0x0064_748B,
         reduce_transparency: 1,
         animations: 1,
+        windows_float_freely: 1,
+        window_title_bars: 1,
         corner_radius_idx: 1,
         tab_bar: TabBarStyle::Classic,
         tiling: TilingStyle::KdeFloat,
@@ -935,6 +945,8 @@ pub struct PrefSnapshot {
     pub accent: i32,
     pub reduce_transparency: i32,
     pub animations: i32,
+    pub windows_float_freely: i32,
+    pub window_title_bars: i32,
     pub corner_radius_idx: usize,
     pub tab_bar: TabBarStyle,
     pub tiling: TilingStyle,
@@ -1221,6 +1233,8 @@ pub enum UiAction {
     SelectRow(usize),
     StepRow(usize, bool),
     SetGrant(usize, bool),
+    ToggleAppNet(usize),
+    ResetAppNet(usize),
     StartPassword,
     CancelPassword,
     SelectInstallPart(usize),
@@ -1263,6 +1277,10 @@ pub enum UiAction {
     /// Wink: open the "Add your phone" sheet, or close it.
     WinkAddPhone,
     WinkClose,
+    /// Clear all remembered close-to-tray / quit overrides (`CLOSE_KEEP`, `CLOSE_QUIT`).
+    ResetCloseOverrides,
+    /// Clear one remembered per-app close override bit (`0..=30`).
+    ResetCloseOverride(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1518,6 +1536,7 @@ pub struct GuiState {
     pub about: AboutState,
     pub grant_rows: [grants::Row; grants::ROWS_MAX],
     pub grant_count: usize,
+    pub app_perms: sex_pdx::app_permissions::PermissionTable,
     pub account: AccountState,
     pub keychain: KeychainState,
     /// "Add your phone" (Wink) while its sheet is open.
@@ -1571,6 +1590,7 @@ impl GuiState {
             about: AboutState::new(),
             grant_rows: [grants::Row::EMPTY; grants::ROWS_MAX],
             grant_count: 0,
+            app_perms: sex_pdx::app_permissions::PermissionTable::new(),
             account: AccountState::new(),
             keychain: KeychainState::new(),
             wink: None,
@@ -1583,12 +1603,48 @@ impl GuiState {
         self.grant_count = n;
     }
 
+    /// Number of rows shown in the Spotlight App Launch Permissions card:
+    /// curated apps plus any custom entries saved in `/system/app-permissions.cfg`.
+    pub fn spotlight_perm_row_count(&self) -> usize {
+        use sex_pdx::app_permissions::MANAGED_APPS;
+        let mut extra = 0usize;
+        for e in self.app_perms.entries() {
+            let name = e.name_str();
+            if !MANAGED_APPS.iter().any(|(b, _)| *b == name) {
+                extra += 1;
+            }
+        }
+        MANAGED_APPS.len() + extra
+    }
+
+    /// Returns `(binary_name, display_label)` for row `idx` in the Spotlight App Permissions card.
+    pub fn spotlight_perm_row(&self, idx: usize) -> Option<(&str, &str)> {
+        use sex_pdx::app_permissions::MANAGED_APPS;
+        if let Some(&(bin, label)) = MANAGED_APPS.get(idx) {
+            return Some((bin, label));
+        }
+        let mut rem = idx - MANAGED_APPS.len();
+        for e in self.app_perms.entries() {
+            let name = e.name_str();
+            if MANAGED_APPS.iter().any(|(b, _)| *b == name) {
+                continue;
+            }
+            if rem == 0 {
+                return Some((name, name));
+            }
+            rem -= 1;
+        }
+        None
+    }
+
     pub fn snapshot(&self, values: &Config) -> PrefSnapshot {
         PrefSnapshot {
             theme: values.value(id::THEME),
             accent: values.value(id::ACCENT),
             reduce_transparency: values.value(id::REDUCE_TRANSPARENCY),
             animations: values.value(id::ANIMATIONS),
+            windows_float_freely: values.value(id::WINDOWS_FLOAT_FREELY),
+            window_title_bars: values.value(id::WINDOW_TITLE_BARS),
             corner_radius_idx: self.corner_radius_idx,
             tab_bar: self.tab_bar,
             tiling: self.tiling,
@@ -1666,7 +1722,7 @@ impl GuiState {
         }
     }
 
-    pub fn apply_profile(&mut self, idx: usize, values: &Config) -> [(u16, i32); 4] {
+    pub fn apply_profile(&mut self, idx: usize, values: &Config) -> [(u16, i32); 6] {
         let p = PROFILES[idx.min(PROFILES.len() - 1)];
         self.save_undo(values);
         self.corner_radius_idx = p.corner_radius_idx;
@@ -1679,10 +1735,12 @@ impl GuiState {
             (id::ACCENT, p.accent),
             (id::REDUCE_TRANSPARENCY, p.reduce_transparency),
             (id::ANIMATIONS, p.animations),
+            (id::WINDOWS_FLOAT_FREELY, p.windows_float_freely),
+            (id::WINDOW_TITLE_BARS, p.window_title_bars),
         ]
     }
 
-    pub fn take_undo(&mut self) -> Option<[(u16, i32); 4]> {
+    pub fn take_undo(&mut self) -> Option<[(u16, i32); 6]> {
         let snap = self.undo.take()?;
         self.corner_radius_idx = snap.corner_radius_idx;
         self.tab_bar = snap.tab_bar;
@@ -1694,10 +1752,12 @@ impl GuiState {
             (id::ACCENT, snap.accent),
             (id::REDUCE_TRANSPARENCY, snap.reduce_transparency),
             (id::ANIMATIONS, snap.animations),
+            (id::WINDOWS_FLOAT_FREELY, snap.windows_float_freely),
+            (id::WINDOW_TITLE_BARS, snap.window_title_bars),
         ])
     }
 
-    pub fn reset_defaults(&mut self, values: &Config) -> [(u16, i32); 4] {
+    pub fn reset_defaults(&mut self, values: &Config) -> [(u16, i32); 6] {
         self.apply_profile(0, values)
     }
 
@@ -1709,6 +1769,91 @@ impl GuiState {
     pub fn scroll_by(&mut self, delta: i32) {
         self.scroll_y = (self.scroll_y + delta).clamp(0, 900);
     }
+}
+
+/// Renders the remembered per-app Close-to-Tray / Quit overrides card under Apps & Notifications.
+/// Exposes every non-zero bit in `id::CLOSE_KEEP` / `id::CLOSE_QUIT` with per-app Reset and Reset All.
+#[allow(clippy::too_many_arguments)]
+fn render_close_overrides_card(
+    buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, m: &Model, pal: &CandyPalette,
+    x: i32, mut y: i32, cw: i32, top: i32, bot: i32,
+) -> i32 {
+    let start = y;
+    let keep_mask = m.values.value(id::CLOSE_KEEP);
+    let quit_mask = m.values.value(id::CLOSE_QUIT);
+
+    // Collect remembered overrides: program store indices (0..PROGRAMS.len()) plus built-ins (28 spindle, 29 browser).
+    let mut rows: [(u8, &'static str, bool); 24] = [(0, "", false); 24];
+    let mut count = 0usize;
+    let mut push_bit = |bit: u8, name: &'static str| {
+        if bit >= 31 || count >= rows.len() { return; }
+        let mask = 1i32 << bit;
+        if (quit_mask & mask) != 0 {
+            rows[count] = (bit, name, false);
+            count += 1;
+        } else if (keep_mask & mask) != 0 {
+            rows[count] = (bit, name, true);
+            count += 1;
+        }
+    };
+    for (i, &name) in sex_config::PROGRAMS.iter().enumerate() {
+        push_bit(i as u8, name);
+    }
+    push_bit(28, "spindle");
+    push_bit(29, "browser");
+
+    draw_sans_bold(buf, w, h, g, x + 4, y, cw - 110, 13, b"Remembered Close Behavior", pal.text);
+    if count > 0 {
+        let rw = 84;
+        let rx = x + cw - rw;
+        let ry = y - 4;
+        let act = UiAction::ResetCloseOverrides;
+        draw_candy_button(buf, w, h, rx, ry, rw, 24, 6, ButtonStyle::Normal, gui.btn_state(act), pal);
+        draw_sans_sm(buf, w, h, g, rx + 14, ry + 5, rw - 16, b"Reset All", pal.text);
+        gui.push_hit(rx, ry, rw, 24, act);
+    }
+    y += 24;
+
+    let row_h = 38;
+    let card_h = (count.max(1) as i32) * row_h;
+    if y + card_h >= top - 40 && y <= bot + 40 {
+        draw_noir_card(buf, w, h, x, y, cw, card_h, 12, pal);
+        if count == 0 {
+            draw_sans_sm(
+                buf, w, h, g, x + 16, y + 12, cw - 32,
+                b"No remembered close overrides. Apps ask or use their default close behavior.",
+                pal.text_dim,
+            );
+        } else {
+            for (idx, &(bit, name, is_keep)) in rows[..count].iter().enumerate() {
+                let ry = y + idx as i32 * row_h;
+                if idx > 0 {
+                    fill_solid(buf, w, h, x + 16, ry, cw - 32, 1, pal.hairline);
+                }
+                let pretty = panes::pretty(name);
+                draw_sans(buf, w, h, g, x + 16, ry + 11, (cw / 2).max(120), pretty.as_bytes(), pal.text);
+                let badge = if is_keep { &b"Keep in SilkBar"[..] } else { &b"Quit App"[..] };
+                let reset_w = 56;
+                let reset_x = x + cw - 16 - reset_w;
+                let badge_w = g.measure(0, 11, badge) + 16;
+                let badge_x = reset_x - badge_w - 10;
+                fill_rounded_rect(buf, w, h, badge_x, ry + 8, badge_w, 22, 6, pal.well);
+                draw_sans_sm(buf, w, h, g, badge_x + 8, ry + 12, badge_w - 12, badge, pal.text_dim);
+                let act = UiAction::ResetCloseOverride(bit);
+                draw_candy_button(buf, w, h, reset_x, ry + 7, reset_w, 24, 6, ButtonStyle::Normal, gui.btn_state(act), pal);
+                draw_sans_sm(buf, w, h, g, reset_x + 11, ry + 12, reset_w - 12, b"Reset", pal.text);
+                gui.push_hit(reset_x, ry + 7, reset_w, 24, act);
+            }
+        }
+    }
+    y += card_h;
+    draw_sans_sm(
+        buf, w, h, g, x + 6, y + 8, cw - 12,
+        b"Apps where you ticked 'Remember my choice' when closing. Reset restores the prompt.",
+        pal.text_dim,
+    );
+    y += 48;
+    y - start
 }
 
 /// Renders the whole Tatami window: sidebar of panes, the chosen pane, any open menu.
@@ -1843,7 +1988,11 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
     let total_h = if banner { SETUP_BANNER_H } else { 0 } + if m.searching() {
         render_search_results(buf, w, h, g, gui, m, &pal, cx, content_y, cw, body_top, body_bottom)
     } else if let Some(groups) = panes::groups(gui.view) {
-        panes::render_groups(buf, w, h, g, gui, m, &pal, cx, content_y, cw, groups, body_top, body_bottom)
+        let mut used = panes::render_groups(buf, w, h, g, gui, m, &pal, cx, content_y, cw, groups, body_top, body_bottom);
+        if gui.view == SidebarView::Apps {
+            used += render_close_overrides_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
+        }
+        used
     } else {
         match gui.view {
             SidebarView::Appearance => render_appearance(buf, w, h, g, gui, m, &pal, cx, content_y, cw, body_top, body_bottom),
@@ -2061,7 +2210,44 @@ fn render_appearance(
         UiAction::ToggleAnimations,
         true,
     );
-    y += 118;
+    y += 110;
+
+    // Window Mode & Title Bars Card (live-synced with Desktop & Control Hub).
+    draw_noir_card(buf, w, h, x, y, cw, 118, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 12, b"Window mode", pal.text);
+    let float_idx = if m.values.value(id::WINDOWS_FLOAT_FREELY) != 0 { 1 } else { 0 };
+    draw_segmented(
+        buf,
+        w,
+        h,
+        g,
+        gui,
+        pal,
+        x + 14,
+        y + 28,
+        cw - 28,
+        &[b"Auto-Tile", b"Float Freely"],
+        float_idx,
+        |i| UiAction::SetSettingValue(id::WINDOWS_FLOAT_FREELY, i as i32),
+    );
+    fill_solid(buf, w, h, x + 14, y + 62, cw - 28, 1, pal.hairline);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 68, cw - 28, 12, b"Window title bars", pal.text);
+    let tb_idx = if m.values.value(id::WINDOW_TITLE_BARS) != 0 { 1 } else { 0 };
+    draw_segmented(
+        buf,
+        w,
+        h,
+        g,
+        gui,
+        pal,
+        x + 14,
+        y + 86,
+        cw - 28,
+        &[b"Compact", b"Classic"],
+        tb_idx,
+        |i| UiAction::SetSettingValue(id::WINDOW_TITLE_BARS, i as i32),
+    );
+    y += 130;
 
     // One-click Noir Presets.
     draw_sans_bold(buf, w, h, g, x + 2, y, cw, 12, b"Presets", pal.text_dim);
@@ -2170,6 +2356,69 @@ fn render_privacy(
         }
     }
     y += rows_h + 12;
+
+    // Spotlight App Launch Permissions (+net) — persisted live to `/system/app-permissions.cfg`.
+    let perm_count = gui.spotlight_perm_row_count();
+    let perm_card_h = 56 + perm_count as i32 * 40;
+    draw_noir_card(buf, w, h, x, y, cw, perm_card_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Spotlight App Launch Permissions (+net)", pal.text);
+    draw_sans_sm(
+        buf, w, h, g, x + 14, y + 29, cw - 28,
+        b"Choose which apps Spotlight launches with network access (run +net). Takes effect immediately.",
+        pal.text_dim,
+    );
+    for i in 0..perm_count {
+        let ry = y + 52 + i as i32 * 40;
+        if ry + 40 < _top - 40 || ry > _bot + 40 {
+            continue;
+        }
+        let (bin, label) = match gui.spotlight_perm_row(i) {
+            Some(pair) => (pair.0, pair.1),
+            None => continue,
+        };
+        let mut label_buf = [0u8; 32];
+        let label_len = label.len().min(label_buf.len());
+        label_buf[..label_len].copy_from_slice(&label.as_bytes()[..label_len]);
+        let net_override = gui.app_perms.override_of(bin).and_then(|e| e.net);
+        let eff_net = gui.app_perms.effective_network(bin);
+
+        if i > 0 {
+            fill_solid(buf, w, h, x + 14, ry, cw - 28, 1, pal.hairline);
+        }
+        draw_sans_bold(buf, w, h, g, x + 14, ry + 11, 148, 13, &label_buf[..label_len], pal.text);
+
+        let (st_lbl, st_col, st_fg): (&[u8], u32, u32) = match (eff_net, net_override.is_some()) {
+            (true, true) => (b"+net saved", pal.mint, 0x000B_0D12),
+            (true, false) => (b"+net default", 0x003B_82F6, 0x00FF_FFFF),
+            (false, true) => (b"offline saved", pal.danger, pal.text),
+            (false, false) => (b"offline", pal.control, pal.text_dim),
+        };
+        draw_candy_badge(buf, w, h, x + 166, ry + 9, 98, 20, st_col, pal);
+        draw_sans_bold(buf, w, h, g, x + 174, ry + 12, 86, 11, st_lbl, st_fg);
+
+        let toggle_act = UiAction::ToggleAppNet(i);
+        let has_override = net_override.is_some();
+        let toggle_w = 96;
+        let reset_w = 56;
+        let tx = if has_override { x + cw - toggle_w - reset_w - 20 } else { x + cw - toggle_w - 14 };
+        let (btn_style, btn_lbl): (ButtonStyle, &[u8]) = if eff_net {
+            (ButtonStyle::Active, b"Disable +net")
+        } else {
+            (ButtonStyle::Normal, b"Save +net")
+        };
+        draw_candy_button(buf, w, h, tx, ry + 8, toggle_w, 22, 6, btn_style, gui.btn_state(toggle_act), pal);
+        draw_sans_sm(buf, w, h, g, tx + 10, ry + 12, toggle_w - 16, btn_lbl, pal.text);
+        gui.push_hit(tx, ry + 6, toggle_w, 26, toggle_act);
+
+        if has_override {
+            let reset_act = UiAction::ResetAppNet(i);
+            let rx = x + cw - reset_w - 14;
+            draw_candy_button(buf, w, h, rx, ry + 8, reset_w, 22, 6, ButtonStyle::Normal, gui.btn_state(reset_act), pal);
+            draw_sans_sm(buf, w, h, g, rx + 10, ry + 12, reset_w - 12, b"Reset", pal.text_dim);
+            gui.push_hit(rx, ry + 6, reset_w, 26, reset_act);
+        }
+    }
+    y += perm_card_h + 12;
     y - start_y
 }
 
