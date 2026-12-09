@@ -28,7 +28,27 @@
   delete globalThis.__host;
   const OP = { LOG: 1, BY_ID: 2, QUERY: 3, INFO: 4, GET_ATTR: 5, SET_ATTR: 6, REMOVE_ATTR: 7, GET_TEXT: 8, SET_TEXT: 9,
     GET_HTML: 10, SET_HTML: 11, CREATE_ELEMENT: 12, CREATE_TEXT: 13, INSERT: 14, DETACH: 15, PARENT: 16, CHILDREN: 17,
-    ATTR_NAMES: 18, VIEWPORT: 19, NAVIGATE: 20, CLICKABLE: 21, RECT: 22, LOCATION: 23, CANVAS: 24, MEASURE: 25, HIT: 26, VALUE: 27, CARET: 28, MEDIA: 48, GL: 64, GL_QUERY: 65, FETCH: 66, FETCH_BODY: 67, FETCH_HEAD: 68, COOKIE: 69, MEDIA_APPEND: 70, CLASSIC_SCRIPT: 71, FRAME: 31, POST_MESSAGE: 32, STORAGE: 33, IDB: 34, CAPTURE: 40, RECORDER: 80, PICTURE: 81, RTC: 42, AUDIO: 41, AUDIO_DATA: 77, ADOPTED_STYLES: 35, MATCHES: 36, SVG_CONTEXT: 37, POSITION: 38, WS: 73, WS_TAKE: 74, UTF8_DECODE: 90, UTF8_ENCODE: 91 };
+    ATTR_NAMES: 18, VIEWPORT: 19, NAVIGATE: 20, CLICKABLE: 21, RECT: 22, LOCATION: 23, CANVAS: 24, MEASURE: 25, HIT: 26, VALUE: 27, CARET: 28, MEDIA: 48, GL: 64, GL_QUERY: 65, FETCH: 66, FETCH_BODY: 67, FETCH_HEAD: 68, COOKIE: 69, MEDIA_APPEND: 70, CLASSIC_SCRIPT: 71, FRAME: 31, POST_MESSAGE: 32, STORAGE: 33, IDB: 34, CAPTURE: 40, RECORDER: 80, PICTURE: 81, RTC: 42, AUDIO: 41, AUDIO_DATA: 77, ADOPTED_STYLES: 35, MATCHES: 36, SVG_CONTEXT: 37, POSITION: 38, WS: 73, WS_TAKE: 74, UTF8_DECODE: 90, UTF8_ENCODE: 91, TO_FIXED: 92 };
+  // ECMA-262 §21.1.3.3 Number.prototype.toFixed: musl snprintf in quickjs.wasm
+  // rounds exact binary ties (e.g. 2.5) to even instead of half-away-from-zero.
+  {
+    const origToFixed = Number.prototype.toFixed;
+    const f64Buf = new Float64Array(1);
+    const f64Bytes = new Uint8Array(f64Buf.buffer);
+    defineOwn(Number.prototype, 'toFixed', {
+      value: function toFixed(fractionDigits) {
+        const x = Number.prototype.valueOf.call(this);
+        let f = fractionDigits === undefined ? 0 : Math.trunc(Number(fractionDigits));
+        if (Number.isNaN(f)) f = 0;
+        if (f < 0 || f > 100) throw new RangeError('toFixed() digits argument must be between 0 and 100');
+        if (!Number.isFinite(x) || Math.abs(x) >= 1e21) return origToFixed.call(x, f);
+        f64Buf[0] = x;
+        return H(OP.TO_FIXED, f64Bytes.buffer, '' + f);
+      },
+      writable: true,
+      configurable: true,
+    });
+  }
   const nodes = new Map();
   const defaultChecked = new WeakMap();
 

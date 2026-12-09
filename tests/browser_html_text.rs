@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Host tests of the Browser's bounded HTML reading view.
-extern crate alloc;
-#[path="../apps/kaleidoscope/src/html_text.rs"] mod html_text;
-#[path="../apps/kaleidoscope/src/regex.rs"] mod regex;
-#[path="../apps/kaleidoscope/src/fmath.rs"] mod fmath;
-#[path="../apps/kaleidoscope/src/script.rs"] mod script;
-use html_text::{convert, looks_like_html, MAX_LINKS};
+use kaleidoscope::html_text::{self, convert, looks_like_html, MAX_LINKS};
 
 fn text(html: &str, cap: usize) -> (String, html_text::Converted) {
     let mut out = vec![0u8; cap];
