@@ -83,6 +83,7 @@ members = [
     "apps/hum",
     "purple-scanout",
     "crates/sex-pdx",
+    "crates/sex-io-ring",
     "crates/sex-iommu",
     "crates/sex-lanes",
     "crates/sex-kms",
