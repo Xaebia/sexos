@@ -898,6 +898,13 @@ retries = 3
         assert!(html.contains("&#39;"));
         assert!(html.contains("const mod=(n,m)=>((n%m)+m)%m;"));
 
+        // Regression: renderOverview KPI values (including st.vpn_region) MUST escape k[1] and k[2].
+        assert!(html.contains(
+            "<div class=\"kpi\"><label>${k[0]}</label><strong>${esc(k[1])}</strong><small>${esc(k[2])}</small></div>"
+        ));
+        assert!(!html.contains("<strong>${k[1]}</strong>"));
+        assert!(!html.contains("<small>${k[2]}</small>"));
+
         // DNS rewrite injection characters must be rejected.
         assert!(ws
             .network

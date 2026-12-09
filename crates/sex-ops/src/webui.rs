@@ -1737,7 +1737,7 @@ button.primary{background:linear-gradient(135deg,rgba(192,132,252,0.88),rgba(56,
 /* SWITCHABLE MANAGEMENT DRAWER OVERLAY (closed by default on Home view!) */
 .drawer-backdrop{position:fixed;inset:44px 0 0 0;z-index:25;display:none;align-items:center;justify-content:center;padding:16px;background:rgba(15,23,42,0.14)}
 .drawer-backdrop.open{display:flex}
-.drawer-shell{width:min(900px,calc(100vw - 540px));max-height:calc(100vh - 80px);overflow:auto;display:flex;flex-direction:column;gap:12px;background:var(--glass-drawer);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);border:1px solid var(--glass-border);border-radius:18px;box-shadow:0 16px 48px rgba(15,23,42,0.28);padding:14px 16px}
+.drawer-shell{width:min(896px,calc(100vw - 556px));max-height:calc(100vh - 80px);overflow:auto;display:flex;flex-direction:column;gap:12px;background:var(--glass-drawer);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);border:1px solid var(--glass-border);border-radius:18px;box-shadow:0 16px 48px rgba(15,23,42,0.28);padding:14px 16px}
 @media(max-width:1120px){.drawer-shell{width:calc(100vw - 32px)}}
 .drawer-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-bottom:10px;border-bottom:1px solid rgba(255,255,255,0.16)}
 nav.tabs{display:flex;gap:5px;flex-wrap:wrap;flex:1}
@@ -2410,7 +2410,7 @@ function renderOverview(st,engs,plan,routes,collar,snaps){
     ["Host CPU / VPN",(st.cpu_usage_pct_x10/10).toFixed(1)+"%","VPN WG: "+(st.vpn_cpu_pct_x10/10).toFixed(1)+"% ("+st.cpu_cores+" cores)"],
     ["Engines Healthy",st.engines_healthy+" / "+st.engines_enabled,st.engines_total+" declared in server.toml"],
     ["VPN Kill-Switch",st.vpn_region||"none",st.vpn_strict_count+" strict engine(s), DNS guard: "+(st.vpn_dns_leak_guard?"ON":"OFF")]
-  ].map(k=>`<div class="kpi"><label>${k[0]}</label><strong>${k[1]}</strong><small>${k[2]}</small></div>`).join("");
+  ].map(k=>`<div class="kpi"><label>${k[0]}</label><strong>${esc(k[1])}</strong><small>${esc(k[2])}</small></div>`).join("");
   $("eng-summary").textContent=st.engines_healthy+" healthy / "+st.engines_total+" total";
   $("engines").innerHTML=engs.map(e=>{
     const capKib=Math.max(e.ram_cap_mib*1024,1);
