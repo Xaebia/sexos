@@ -404,3 +404,93 @@ fn vpn_killswitch_fail_closed_blocks_uncached_swarms_but_allows_local_cache() {
     let retry_resp = eng.handle_http(&blocked_req, 1_300);
     assert_eq!(retry_resp.status, 201);
 }
+
+#[test]
+fn mirror_aggregator_ranks_cached_then_web_then_torznab_and_deduplicates() {
+    use sex_debrid::aggregator::{FetchTask, TorznabIndexer, UpstreamAddon};
+
+    let mut eng = make_engine(true, true);
+    let h_cached = "cccccccccccccccccccccccccccccccccccccccc";
+    let h_swarm_hi = "dddddddddddddddddddddddddddddddddddddddd";
+    let h_swarm_lo = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    seed_cached_movie(&mut eng, h_cached, "Dune.2160p.Cached.mkv", 16 * 1024 * 1024, 1_000);
+    eng.index_imdb("tt15239678", h_cached);
+
+    eng.add_upstream_addon(UpstreamAddon::new("WebStreamr", "https://webstreamr.example"));
+    eng.add_upstream_addon(UpstreamAddon::new("Torrentio", "https://torrentio.example"));
+    eng.add_torznab_indexer(TorznabIndexer::new(
+        "Prowlarr",
+        "http://127.0.0.1:9696/1/api",
+        "prowlarr-key",
+    ));
+
+    // Verify fetch planning for movie + series
+    let tasks = eng.plan_mirror_fetches("movie", "tt15239678");
+    assert_eq!(tasks.len(), 3);
+    assert!(matches!(
+        &tasks[0],
+        FetchTask::StremioAddon { name, url } if name == "WebStreamr" && url.ends_with("/stream/movie/tt15239678.json")
+    ));
+    assert!(matches!(
+        &tasks[2],
+        FetchTask::TorznabIndexer { name, url } if name == "Prowlarr" && url.contains("t=movie") && url.contains("imdbid=15239678") && url.contains("apikey=prowlarr-key")
+    ));
+
+    let series_tasks = eng.plan_mirror_fetches("series", "tt0944947:1:2");
+    assert!(matches!(
+        &series_tasks[2],
+        FetchTask::TorznabIndexer { url, .. } if url.contains("t=tvsearch") && url.contains("season=1") && url.contains("ep=2")
+    ));
+
+    // Mock upstream Stremio responses: direct HTTPS web mirror + duplicate cached hash + low-seeder swarm
+    let webstreamr_json = r#"{"streams":[{"name":"WebStreamr 1080p","title":"Direct CDN Mirror 1080p","url":"https://cdn.example/dune-1080p.mp4"}]}"#;
+    let torrentio_json = format!(
+        r#"{{"streams":[{{"name":"Torrentio 4K","title":"Dune 2160p 👤 50","infoHash":"{}"}},{{"name":"Torrentio 720p","title":"Dune 720p 👤 8","infoHash":"{}"}}]}}"#,
+        h_cached, h_swarm_lo
+    );
+
+    // Mock Torznab XML from Prowlarr with high-seeder 4K torrent + duplicate low-seeder hash
+    let torznab_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Dune.Part.Two.2024.2160p.UHD.REMUX</title>
+      <torznab:attr name="infohash" value="{}"/>
+      <torznab:attr name="seeders" value="240"/>
+      <torznab:attr name="size" value="42949672960"/>
+    </item>
+    <item>
+      <title>Dune.Part.Two.2024.720p.WEB-DL</title>
+      <torznab:attr name="infohash" value="{}"/>
+      <torznab:attr name="seeders" value="12"/>
+      <torznab:attr name="size" value="2147483648"/>
+    </item>
+  </channel>
+</rss>"#,
+        h_swarm_hi, h_swarm_lo
+    );
+
+    let json = eng.aggregate_stremio_streams(
+        "movie",
+        "tt15239678",
+        &[("WebStreamr", webstreamr_json), ("Torrentio", &torrentio_json)],
+        &[("Prowlarr", torznab_xml.as_bytes())],
+        2_000,
+    );
+
+    // Ordering must be: [RD+] LocalCached -> [WEB] DirectWeb -> [P2P] High-Seeder 4K -> [P2P] 720p
+    let pos_rd = json.find("[RD+]").expect("cached [RD+] stream");
+    let pos_web = json.find("[WEB]").expect("direct [WEB] stream");
+    let pos_hi = json.find("2160p.UHD.REMUX").expect("high-seeder Torznab 4K");
+    let pos_lo = json.find("Dune 720p").expect("deduped 720p stream");
+    assert!(pos_rd < pos_web, "LocalCached must rank before DirectWeb");
+    assert!(pos_web < pos_hi, "DirectWeb must rank before uncached TorrentSwarm");
+    assert!(pos_hi < pos_lo, "High-seeder 4K Torznab must rank before 720p");
+
+    // Deduplicated across Torrentio + Prowlarr (merged source label + higher seeder count 12)
+    assert!(json.contains("Torrentio+Prowlarr") || json.contains("Prowlarr+Torrentio"));
+    assert!(json.contains("https://cdn.example/dune-1080p.mp4"));
+    assert!(json.contains("http://debrid.zima.lan:8099/stream/"));
+}

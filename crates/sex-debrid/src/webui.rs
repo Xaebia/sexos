@@ -237,7 +237,7 @@ function promote(hash,fid){{fetch('/api/promote/'+hash+'/'+fid,{{method:'POST'}}
 pub fn render_status_json(engine: &DebridEngine) -> HttpResponse {
     let vpn_state = engine.vpn.state.label();
     let json = format!(
-        "{{\"version\":\"0.1.0\",\"denim_hint\":\"{}\",\"vpn_strict\":{},\"vpn_state\":\"{}\",\"vpn_blocked_attempts\":{},\"cached_torrents\":{},\"cache_used_bytes\":{},\"cache_max_bytes\":{},\"active_streams\":{},\"torrents\":{},\"downloads\":{},\"promoted_count\":{}}}",
+        "{{\"version\":\"0.1.0\",\"denim_hint\":\"{}\",\"vpn_strict\":{},\"vpn_state\":\"{}\",\"vpn_blocked_attempts\":{},\"cached_torrents\":{},\"cache_used_bytes\":{},\"cache_max_bytes\":{},\"active_streams\":{},\"torrents\":{},\"downloads\":{},\"promoted_count\":{},\"upstream_addons\":{},\"torznab_indexers\":{}}}",
         engine.denim_power_hint().as_str(),
         engine.vpn.strict,
         json_escape(vpn_state),
@@ -249,8 +249,48 @@ pub fn render_status_json(engine: &DebridEngine) -> HttpResponse {
         engine.torrents.len(),
         engine.downloads.len(),
         engine.promoted.len(),
+        engine.upstream_addons.len(),
+        engine.torznab_indexers.len(),
     );
     HttpResponse::json(200, json)
+}
+
+pub fn render_sources_json(engine: &DebridEngine) -> HttpResponse {
+    let mut addons = String::from("[");
+    for (i, a) in engine.upstream_addons.iter().enumerate() {
+        if i > 0 {
+            addons.push(',');
+        }
+        let _ = write!(
+            addons,
+            "{{\"name\":\"{}\",\"base_url\":\"{}\"}}",
+            json_escape(&a.name),
+            json_escape(&a.base_url)
+        );
+    }
+    addons.push(']');
+
+    let mut indexers = String::from("[");
+    for (i, idx) in engine.torznab_indexers.iter().enumerate() {
+        if i > 0 {
+            indexers.push(',');
+        }
+        let _ = write!(
+            indexers,
+            "{{\"name\":\"{}\",\"base_url\":\"{}\"}}",
+            json_escape(&idx.name),
+            json_escape(&idx.base_url)
+        );
+    }
+    indexers.push(']');
+
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"upstream_addons\":{},\"torznab_indexers\":{}}}",
+            addons, indexers
+        ),
+    )
 }
 
 fn html_escape(s: &str) -> String {

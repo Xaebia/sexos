@@ -14,12 +14,14 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sex_debrid::aggregator::{FetchTask, TorznabIndexer, UpstreamAddon};
 use sex_debrid::guard::VpnTunnelState;
-use sex_debrid::http::{HttpMethod, HttpRequest, HttpResponse};
+use sex_debrid::http::{percent_decode, HttpMethod, HttpRequest, HttpResponse};
 use sex_debrid::{DebridConfig, DebridEngine};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +34,8 @@ struct CliArgs {
     vpn_up: bool,
     quota_gib: u64,
     library_dir: String,
+    upstream_addons: Vec<UpstreamAddon>,
+    torznab_indexers: Vec<TorznabIndexer>,
 }
 
 impl Default for CliArgs {
@@ -45,8 +49,43 @@ impl Default for CliArgs {
             vpn_up: false,
             quota_gib: 50,
             library_dir: String::from("/srv/media"),
+            upstream_addons: Vec::new(),
+            torznab_indexers: Vec::new(),
         }
     }
+}
+
+fn parse_addon_spec(spec: &str) -> Result<UpstreamAddon, String> {
+    if let Some((name, url)) = spec.split_once('=') {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            return Ok(UpstreamAddon::new(name.trim(), url.trim()));
+        }
+    }
+    if spec.starts_with("http://") || spec.starts_with("https://") {
+        let host = spec
+            .split("://")
+            .nth(1)
+            .unwrap_or("addon")
+            .split('/')
+            .next()
+            .unwrap_or("addon");
+        return Ok(UpstreamAddon::new(host, spec.trim()));
+    }
+    Err(format!(
+        "invalid --upstream-addon '{}': expected name=http(s)://url or http(s)://url",
+        spec
+    ))
+}
+
+fn parse_torznab_spec(spec: &str) -> Result<TorznabIndexer, String> {
+    let (name, rest) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --torznab '{}': expected name=url|apikey", spec))?;
+    let (url, key) = rest.split_once('|').unwrap_or((rest, ""));
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(format!("invalid --torznab url '{}'", url));
+    }
+    Ok(TorznabIndexer::new(name.trim(), url.trim(), key.trim()))
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
@@ -79,9 +118,17 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             "--vpn-up" => {
                 args.vpn_up = true;
             }
+            "--upstream-addon" => {
+                let spec = it.next().ok_or("--upstream-addon requires a value")?;
+                args.upstream_addons.push(parse_addon_spec(&spec)?);
+            }
+            "--torznab" => {
+                let spec = it.next().ok_or("--torznab requires a value")?;
+                args.torznab_indexers.push(parse_torznab_spec(&spec)?);
+            }
             "--help" | "-h" => {
                 return Err(String::from(
-                    "Usage: sex-debrid [--bind 0.0.0.0:8099] [--cache-dir /srv/debrid] [--api-key <token>] [--public-url http://debrid.zima.lan:8099] [--vpn-strict] [--vpn-up] [--quota-gib 50] [--library-dir /srv/media]",
+                    "Usage: sex-debrid [--bind 0.0.0.0:8099] [--cache-dir /srv/debrid] [--api-key <token>] [--public-url http://debrid.zima.lan:8099] [--vpn-strict] [--vpn-up] [--quota-gib 50] [--library-dir /srv/media] [--upstream-addon name=https://...] [--torznab name=http://.../api|apikey]",
                 ));
             }
             other => return Err(format!("unknown argument: {}", other)),
@@ -113,6 +160,12 @@ fn build_engine(args: &CliArgs) -> DebridEngine {
             interface: String::from("wg0"),
             exit_ip: String::from("10.64.0.1"),
         });
+    }
+    for addon in &args.upstream_addons {
+        engine.add_upstream_addon(addon.clone());
+    }
+    for idx in &args.torznab_indexers {
+        engine.add_torznab_indexer(idx.clone());
     }
     engine
 }
@@ -198,11 +251,160 @@ fn handle_connection(
         }
     }
 
+    // Aggregated Stremio stream route: fans out to configured upstream addons &
+    // Torznab indexers concurrently when external mirror sources are configured.
+    if req.method == HttpMethod::Get {
+        if let Some((token, media_type, item_id)) = parse_stremio_stream_route(&req.path) {
+            let fanout = {
+                let guard = engine.lock().unwrap();
+                if guard.has_external_mirror_sources() {
+                    if let Err(e) = guard.auth.authenticate_token(&token, now_ms()) {
+                        let resp = HttpResponse::rd_error(e.http_status(), &e.message(), 8);
+                        let _ = stream.write_all(&resp.to_http1_bytes());
+                        return;
+                    }
+                    Some(guard.plan_mirror_fetches(&media_type, &item_id))
+                } else {
+                    None
+                }
+            };
+            if let Some(tasks) = fanout {
+                let (addon_resps, torznab_resps) = execute_mirror_fetches(tasks);
+                let addon_refs: Vec<(&str, &str)> = addon_resps
+                    .iter()
+                    .map(|(n, b)| (n.as_str(), b.as_str()))
+                    .collect();
+                let torznab_refs: Vec<(&str, &[u8])> = torznab_resps
+                    .iter()
+                    .map(|(n, b)| (n.as_str(), b.as_slice()))
+                    .collect();
+                let body = {
+                    let mut guard = engine.lock().unwrap();
+                    guard.aggregate_stremio_streams(
+                        &media_type,
+                        &item_id,
+                        &addon_refs,
+                        &torznab_refs,
+                        now_ms(),
+                    )
+                };
+                let resp = HttpResponse::json(200, body);
+                let _ = stream.write_all(&resp.to_http1_bytes());
+                return;
+            }
+        }
+    }
+
     let resp: HttpResponse = {
         let mut guard = engine.lock().unwrap();
         guard.handle_http(&req, now_ms())
     };
     let _ = stream.write_all(&resp.to_http1_bytes());
+}
+
+fn parse_stremio_stream_route(path: &str) -> Option<(String, String, String)> {
+    let rest = path.strip_prefix("/stremio/")?;
+    let (raw_token, tail) = rest.split_once('/')?;
+    let stream_tail = tail.strip_prefix("stream/")?;
+    let (media_type, raw_id_json) = stream_tail.split_once('/')?;
+    let raw_id = raw_id_json.strip_suffix(".json").unwrap_or(raw_id_json);
+    Some((
+        percent_decode(raw_token, false),
+        media_type.to_string(),
+        percent_decode(raw_id, false),
+    ))
+}
+
+fn execute_mirror_fetches(
+    tasks: Vec<FetchTask>,
+) -> (Vec<(String, String)>, Vec<(String, Vec<u8>)>) {
+    let mut addons = Vec::new();
+    let mut torznabs = Vec::new();
+
+    let results: Vec<(FetchTask, Option<Vec<u8>>)> = thread::scope(|s| {
+        let handles: Vec<_> = tasks
+            .into_iter()
+            .map(|task| {
+                s.spawn(move || {
+                    let url = match &task {
+                        FetchTask::StremioAddon { url, .. }
+                        | FetchTask::TorznabIndexer { url, .. } => url.as_str(),
+                    };
+                    let body = fetch_url_bytes(url);
+                    (task, body)
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    for (task, body_opt) in results {
+        let Some(body) = body_opt else { continue };
+        match task {
+            FetchTask::StremioAddon { name, .. } => {
+                if let Ok(text) = String::from_utf8(body) {
+                    addons.push((name, text));
+                }
+            }
+            FetchTask::TorznabIndexer { name, .. } => {
+                torznabs.push((name, body));
+            }
+        }
+    }
+    (addons, torznabs)
+}
+
+/// Fetches an outbound URL: pure-Rust HTTP/1.1 over `TcpStream` for `http://`
+/// (LAN Prowlarr/Jackett/local addons), and `curl -fsSL --max-time 8` for `https://`.
+fn fetch_url_bytes(url: &str) -> Option<Vec<u8>> {
+    if let Some(rest) = url.strip_prefix("http://") {
+        return fetch_http_plain(rest);
+    }
+    if url.starts_with("https://") {
+        let out = Command::new("curl")
+            .args(["-fsSL", "--max-time", "8", url])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            return Some(out.stdout);
+        }
+    }
+    None
+}
+
+fn fetch_http_plain(authority_and_path: &str) -> Option<Vec<u8>> {
+    let (authority, path) = match authority_and_path.split_once('/') {
+        Some((a, p)) => (a, format!("/{}", p)),
+        None => (authority_and_path, String::from("/")),
+    };
+    let addr = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{}:80", authority)
+    };
+    let mut sock = TcpStream::connect(&addr).ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: sex-debrid/0.1\r\nConnection: close\r\n\r\n",
+        path, authority
+    );
+    sock.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).ok()?;
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&buf[..split]).ok()?;
+    let status_ok = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .map(|c| (200..300).contains(&c))
+        .unwrap_or(false);
+    if !status_ok {
+        return None;
+    }
+    Some(buf[split + 4..].to_vec())
 }
 
 fn serve_stream_range(
@@ -344,6 +546,7 @@ mod tests {
             vpn_up: true,
             quota_gib: 10,
             library_dir: String::from("/srv/media"),
+            ..CliArgs::default()
         };
         let mut engine = build_engine(&args);
         let mut cached = CachedTorrent::new_complete(
@@ -393,5 +596,114 @@ mod tests {
         assert_eq!(body, &payload[100..200]);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_parses_upstream_addons_and_torznab_indexers() {
+        let parsed = parse_args(
+            [
+                "--upstream-addon",
+                "webstreamr=https://webstreamr.hayd.uk",
+                "--upstream-addon",
+                "https://torrentio.strem.fun",
+                "--torznab",
+                "prowlarr=http://127.0.0.1:9696/1/api|secretkey",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("parse mirror flags");
+        assert_eq!(parsed.upstream_addons.len(), 2);
+        assert_eq!(parsed.upstream_addons[0].name, "webstreamr");
+        assert_eq!(parsed.upstream_addons[1].name, "torrentio.strem.fun");
+        assert_eq!(parsed.torznab_indexers.len(), 1);
+        assert_eq!(parsed.torznab_indexers[0].name, "prowlarr");
+        assert_eq!(parsed.torznab_indexers[0].api_key, "secretkey");
+    }
+
+    #[test]
+    fn loopback_aggregated_stremio_fanout_addon_and_torznab() {
+        // 1. Mock upstream Stremio addon serving a direct HTTPS web mirror
+        let addon_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addon_addr = addon_listener.local_addr().unwrap();
+        let addon_thread = thread::spawn(move || {
+            if let Ok((mut s, _)) = addon_listener.accept() {
+                let _ = read_http_request(&s);
+                let body = r#"{"streams":[{"name":"WebStreamr 1080p","title":"Direct Web Mirror","url":"https://cdn.example/movie.mp4"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        // 2. Mock Torznab XML indexer (Prowlarr/Jackett)
+        let tz_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tz_addr = tz_listener.local_addr().unwrap();
+        let tz_thread = thread::spawn(move || {
+            if let Ok((mut s, _)) = tz_listener.accept() {
+                let _ = read_http_request(&s);
+                let xml = r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item><title>Test.Movie.2160p</title><torznab:attr name="infohash" value="fedcba9876543210fedcba9876543210fedcba98"/><torznab:attr name="seeders" value="99"/></item></channel></rss>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    xml.len(),
+                    xml
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        // 3. Start sex-debrid server with both sources configured
+        let srv_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        let args = CliArgs {
+            bind: srv_addr.to_string(),
+            cache_dir: std::env::temp_dir(),
+            api_key: String::from("agg-key"),
+            public_url: format!("http://{}", srv_addr),
+            vpn_strict: false,
+            vpn_up: true,
+            quota_gib: 10,
+            library_dir: String::from("/srv/media"),
+            upstream_addons: vec![UpstreamAddon::new(
+                "WebStreamr",
+                format!("http://{}", addon_addr),
+            )],
+            torznab_indexers: vec![TorznabIndexer::new(
+                "Prowlarr",
+                format!("http://{}/api", tz_addr),
+                "k1",
+            )],
+        };
+        let shared = Arc::new(Mutex::new(build_engine(&args)));
+        let srv_engine = Arc::clone(&shared);
+        let srv_handle = thread::spawn(move || {
+            if let Ok((sock, _)) = srv_listener.accept() {
+                handle_connection(sock, srv_engine, std::env::temp_dir());
+            }
+        });
+
+        let mut client = TcpStream::connect(srv_addr).unwrap();
+        let req = format!(
+            "GET /stremio/agg-key/stream/movie/tt15398776.json HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            srv_addr
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+
+        srv_handle.join().unwrap();
+        addon_thread.join().unwrap();
+        tz_thread.join().unwrap();
+
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK"));
+        let pos_web = text.find("[WEB] WebStreamr").expect("web mirror present");
+        let pos_p2p = text.find("[P2P] Prowlarr").expect("torznab mirror present");
+        assert!(pos_web < pos_p2p, "direct web mirror ranks before uncached P2P");
+        assert!(text.contains("https://cdn.example/movie.mp4"));
+        assert!(text.contains("/stream/"));
     }
 }

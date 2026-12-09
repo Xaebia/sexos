@@ -18,6 +18,7 @@
 
 extern crate alloc;
 
+pub mod aggregator;
 pub mod cache;
 pub mod compat;
 pub mod guard;
@@ -35,6 +36,10 @@ use sex_torrent::magnet::Magnet;
 use sex_torrent::metainfo::Metainfo;
 use sha2::{Digest, Sha256};
 
+use crate::aggregator::{
+    aggregate_mirrors, plan_mirror_fetches, render_aggregated_stremio_json, FetchTask,
+    TorznabIndexer, UpstreamAddon,
+};
 use crate::cache::{CachedFile, CachedTorrent, DebridCache, DenimPowerHint};
 use crate::guard::{AuthGuard, MultipassToken, VpnKillSwitch, VpnTunnelState};
 use crate::http::{json_escape, percent_encode, HttpMethod, HttpRequest, HttpResponse};
@@ -142,6 +147,10 @@ pub struct DebridEngine {
     pub promoted: Vec<LibraryPromotionPlan>,
     /// Maps IMDb IDs (e.g. `tt1234567`) to cached info-hashes for Stremio addon queries.
     pub imdb_index: BTreeMap<String, Vec<String>>,
+    /// Configured upstream Stremio v3 addons (Torrentio, Comet, WebStreamr, Nuvio, etc.).
+    pub upstream_addons: Vec<UpstreamAddon>,
+    /// Configured Torznab indexers (Prowlarr, Jackett, etc.) queried via `sex_torrent::torznab`.
+    pub torznab_indexers: Vec<TorznabIndexer>,
     next_seq: u64,
 }
 
@@ -173,8 +182,51 @@ impl DebridEngine {
             stream_tokens: BTreeMap::new(),
             promoted: Vec::new(),
             imdb_index: BTreeMap::new(),
+            upstream_addons: Vec::new(),
+            torznab_indexers: Vec::new(),
             next_seq: 1,
         }
+    }
+
+    pub fn add_upstream_addon(&mut self, addon: UpstreamAddon) {
+        if !self
+            .upstream_addons
+            .iter()
+            .any(|a| a.base_url == addon.base_url)
+        {
+            self.upstream_addons.push(addon);
+        }
+    }
+
+    pub fn add_torznab_indexer(&mut self, indexer: TorznabIndexer) {
+        if !self
+            .torznab_indexers
+            .iter()
+            .any(|i| i.base_url == indexer.base_url)
+        {
+            self.torznab_indexers.push(indexer);
+        }
+    }
+
+    pub fn has_external_mirror_sources(&self) -> bool {
+        !self.upstream_addons.is_empty() || !self.torznab_indexers.is_empty()
+    }
+
+    pub fn plan_mirror_fetches(&self, media_type: &str, item_id: &str) -> Vec<FetchTask> {
+        plan_mirror_fetches(&self.upstream_addons, &self.torznab_indexers, media_type, item_id)
+    }
+
+    pub fn aggregate_stremio_streams(
+        &mut self,
+        media_type: &str,
+        item_id: &str,
+        addon_responses: &[(&str, &str)],
+        torznab_responses: &[(&str, &[u8])],
+        now_ms: u64,
+    ) -> String {
+        let mirrors =
+            aggregate_mirrors(self, media_type, item_id, addon_responses, torznab_responses);
+        render_aggregated_stremio_json(self, &mirrors, now_ms)
     }
 
     /// Registers an IMDb ID (e.g. `tt15398776`) against an info-hash so Stremio
@@ -214,6 +266,9 @@ impl DebridEngine {
         }
         if path == "/api/status" && req.method == HttpMethod::Get {
             return webui::render_status_json(self);
+        }
+        if path == "/api/sources" && req.method == HttpMethod::Get {
+            return webui::render_sources_json(self);
         }
         if let Some(rest) = path.strip_prefix("/api/promote/") {
             if req.method == HttpMethod::Post {
