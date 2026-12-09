@@ -30,10 +30,14 @@ extern crate std;
 
 pub mod arr;
 pub mod denim_hint;
+pub mod indexers;
 pub mod qb_api;
 pub mod quality;
 pub mod release_parser;
+pub mod requests;
+pub mod subtitles;
 pub mod vpn_guard;
+pub mod webui;
 
 pub use arr::{
     AcquireEngine, ActiveGrab, EpisodeEntry, GrabOutcome, ImportMode, ImportPlan, ImportedFile,
@@ -41,13 +45,30 @@ pub use arr::{
     MediaSrvNotification, PlannedIndexerQuery, RequestStatus, SubtitleWant, WantedSearch,
 };
 pub use denim_hint::{ColdRegion, ColdRegionKind, DenimHint, DenimIdleStats, DenimIdleTracker, DenimPolicy};
+pub use indexers::{
+    parse_indexer_xml, FanOutRequest, IndexerClient, IndexerEndpoint, IndexerHealth,
+    IndexerProtocol, IndexerXmlError, ParsedIndexerItem, ProtocolQuery, ProtocolSearchMode,
+};
 pub use qb_api::{CategorySpec, DeleteRecord, QbApiRouter, QbAuthConfig, TorrentMeta, QB_APP_VERSION, QB_WEBAPI_VERSION};
 pub use quality::{
     evaluate_candidate, BlockEntry, BlockReason, Blocklist, CustomFormatCondition,
     CustomFormatRule, ExistingQuality, QualityProfile, QualityTier, RejectReason, UpgradeDecision,
 };
 pub use release_parser::{parse_arr_release, AudioCodec, HdrFormat, MediaKind, ParsedRelease};
+pub use requests::{
+    MultipassRole, MultipassUser, PortalRequest, QuotaUsage, RequestEventKind, RequestMediaType,
+    RequestNotification, RequestPortal, RequestPortalError, RoleQuotaPolicy, SubmitRequestParams,
+    WebhookTarget, WEEKLY_QUOTA_WINDOW_MS,
+};
+pub use subtitles::{
+    build_sidecar_path, compute_opensubtitles_hash, format_opensubtitles_hash,
+    score_subtitle_candidate, EmbeddedSubtitleTrack, MediaSubtitleProbe, PlannedSubtitleQuery,
+    SubtitleCandidate, SubtitleEngine, SubtitleFormat, SubtitleLanguageSpec, SubtitleProfile,
+    SubtitleProviderConfig, SubtitleProviderKind, SubtitleResolution, SubtitleScore,
+    SubtitleSidecarPlan, SubtitleTask, WhisperTranscribeJob,
+};
 pub use vpn_guard::{
     EgressBlockedReason, EgressKind, EgressPermit, KillSwitch, TunnelState, VpnAuditStats,
     VpnGuard, VpnGuardConfig,
 };
+pub use webui::{render_webui_response, SWINGERS_WEBUI_HTML, WEBUI_CONTENT_TYPE};

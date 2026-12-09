@@ -456,8 +456,16 @@ impl AcquireEngine {
         self.profiles.get(name)
     }
 
+    pub fn profiles(&self) -> impl Iterator<Item = &QualityProfile> {
+        self.profiles.values()
+    }
+
     pub fn library_item(&self, id: u64) -> Option<&LibraryItem> {
         self.library.get(&id)
+    }
+
+    pub fn library_items(&self) -> impl Iterator<Item = &LibraryItem> {
+        self.library.values()
     }
 
     pub fn requests(&self) -> &[MediaRequest] {
