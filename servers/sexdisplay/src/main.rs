@@ -170,6 +170,7 @@ mod noir_spaces;
 mod glass;
 mod frost;
 mod pacing;
+mod fullscreen;
 mod damage;
 static mut TEXT_STAGES: [text_transaction::Stage; MAX_SURFACES] = [text_transaction::Stage::EMPTY; MAX_SURFACES];
 static mut BITMAP_STORES: bitmap_stores::Stores<{sex_pdx::app_catalog::count(sex_pdx::app_catalog::App::Browser)}> = bitmap_stores::Stores::UNBOUND;
@@ -2755,6 +2756,55 @@ fn write_access_view(fb:*mut u32,w:usize,h:usize,pitch:usize,pixels:&[u32],night
 /// Intel buffers (slice L3).
 fn gpu_scanout_active()->bool{unsafe{(*core::ptr::addr_of!(GPU)).is_some()||(*core::ptr::addr_of!(INTEL)).is_some()||(*core::ptr::addr_of!(AMD)).is_some()}}
 
+/// If an active 1:1 fullscreen program pixel surface covers the entire output
+/// `(w, h)`, return its packed pixel slice and dimensions `(pw, ph)`.
+fn fullscreen_program_surface(scene:&scene::SceneSnapshot,w:usize,h:usize)->Option<(&'static [u32],usize,usize)>{
+    let total=w.checked_mul(h)?;
+    if total==0{return None;}
+    for surf in scene.surfaces.iter().rev(){
+        if !surf.active{continue;}
+        let Some(k)=sex_pdx::pixel_region::index_of(surf.owner_pd) else{continue;};
+        if !app_catalog::by_surface(surf.owner_pd,surf.surface_id).is_some_and(|r|r.app==app_catalog::App::Program){continue;}
+        let (pw,ph)=unsafe{PIXEL_SIZE[k]};
+        let base=pixel_page_base(k);
+        if base==0||pw!=w||ph!=h{continue;}
+        if surf.x>0||surf.y>0||(surf.w as usize)<w||(surf.h as usize)<h{continue;}
+        let bytes=unsafe{PIXEL_BYTES[k]};
+        if (total as u64).checked_mul(4).is_none_or(|need|need>bytes){continue;}
+        let src=unsafe{core::slice::from_raw_parts(base as *const u32,total)};
+        return Some((src,pw,ph));
+    }
+    None
+}
+
+/// True when the current full-frame publication overwrites every pixel cleanly
+/// with no overlays/transforms, allowing `Intel::back_direct()` to skip the
+/// redundant `behind` row copy and cache flush.
+fn direct_scanout_eligible_now()->bool{
+    let full_overwrite=unsafe{
+        (*core::ptr::addr_of!(FRAME_OUTPUT)).as_ref().is_some_and(|s|s.is_preparing_full())
+    };
+    if !full_overwrite{return false;}
+    let scene=unsafe{&*core::ptr::addr_of!(RENDER_SCENE)};
+    if !scene.is_valid(){return false;}
+    let (w,h)=unsafe{(FB_W as usize,FB_H as usize)};
+    let (surface_w,surface_h,opaque)=fullscreen_program_surface(scene,w,h)
+        .map(|(_,pw,ph)|(pw,ph,true))
+        .unwrap_or((w,h,true));
+    fullscreen::can_direct_scanout(fullscreen::DirectScanoutEligibility{
+        surface_w,
+        surface_h,
+        output_w:w,
+        output_h:h,
+        opaque,
+        recording:scene.recording.is_some(),
+        lock_screen:sex_pdx::screen_state::lock().locked,
+        access_view:sex_pdx::access_view::active(),
+        night:sex_pdx::desktop_look::night_level(),
+        mode:sex_pdx::screen_state::mode(),
+    })
+}
+
 /// Where this publication writes. Intel: the back buffer, once the last flip
 /// latched (so at most one frame per refresh, never into the shown buffer).
 /// If the engine stops answering, the panel goes back to the firmware plane.
@@ -2766,7 +2816,8 @@ fn gpu_back_buffer(fb:*mut u32)->*mut u32{
         };
     }
     let Some(gpu)=(unsafe{(*core::ptr::addr_of_mut!(INTEL)).as_mut()})else{return fb};
-    match gpu.back(){
+    let back=if direct_scanout_eligible_now(){gpu.back_direct()}else{gpu.back()};
+    match back{
         Ok(address)=>{unsafe{FB_PTR=address;}address as *mut u32}
         Err(reason)=>{intel_fallback(reason);(unsafe{FB_PTR}) as *mut u32}
     }
@@ -2782,7 +2833,10 @@ fn intel_fallback(reason:&str){
     for y in 0..h{unsafe{core::ptr::copy_nonoverlapping((front+(y*pitch*4) as u64) as *const u32,(boot+(y*boot_pitch*4) as u64) as *mut u32,w);}}
     gpu.hide_cursor();
     gpu.release(reason);
-    unsafe{FB_PTR=boot;FB_PITCH=BOOT_FB_PITCH;CURSOR_UNDER_VALID=false;}
+    unsafe{
+        (*core::ptr::addr_of_mut!(PACER)).set_hz(pacing::DEFAULT_HZ);
+        FB_PTR=boot;FB_PITCH=BOOT_FB_PITCH;CURSOR_UNDER_VALID=false;
+    }
 }
 
 /// AMD's fallback: the same as Intel's, from Display's AMD buffers.
@@ -3110,6 +3164,24 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
     let clock_lines=civil_clock_caption(&bar.civil_clock);
     let _=focused_id;
     if total_pixels<w*h{return false;}
+    if let Some((src,pw,ph))=fullscreen_program_surface(scene,w,h){
+        let eligible=fullscreen::can_direct_scanout(fullscreen::DirectScanoutEligibility{
+            surface_w:pw,
+            surface_h:ph,
+            output_w:w,
+            output_h:h,
+            opaque:true,
+            recording:scene.recording.is_some(),
+            lock_screen:sex_pdx::screen_state::lock().locked,
+            access_view:sex_pdx::access_view::active(),
+            night:sex_pdx::desktop_look::night_level(),
+            mode:sex_pdx::screen_state::mode(),
+        });
+        if eligible{
+            let dst=unsafe{core::slice::from_raw_parts_mut(fb,total_pixels)};
+            if fullscreen::paint(dst,src,w,h){return true;}
+        }
+    }
     for y in 0..h.min((scene.metrics.bar()as usize)) {
         for x in 0..w {
             let c: u32 = if y < (scene.metrics.bar()as usize).saturating_sub(scene.metrics.scale()as usize) {
@@ -5044,7 +5116,10 @@ pub extern "C" fn _start() -> ! {
     // the firmware framebuffer exactly as it was.
     if intel::report()&&intel::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()}{
         match intel::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
-            Ok(gpu)=>unsafe{FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;INTEL=Some(gpu);},
+            Ok(gpu)=>unsafe{
+                if let Some(hz)=gpu.active_refresh_hz(){(*core::ptr::addr_of_mut!(PACER)).set_hz(hz);}
+                FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;INTEL=Some(gpu);
+            },
             Err(reason)=>sex_pdx::serial_record!("[display.intel.takeover] takeover=0 reason={}",reason),
         }
     }
