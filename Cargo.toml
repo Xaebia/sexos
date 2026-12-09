@@ -285,6 +285,8 @@ members = [
     "crates/sexc-pool",
     "crates/sex-build-gpu",
     "servers/patchwork",
+    "crates/sex-build",
+    "tools/sexbuild",
 ]
 [workspace.package]
 license = "GPL-3.0-only"
