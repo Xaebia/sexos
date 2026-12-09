@@ -779,13 +779,7 @@ fn check_auth(
                     reason: "shibari verifier unavailable",
                 });
             };
-            let token = req
-                .header("X-Shibari-Token")
-                .or_else(|| {
-                    req.header("Authorization")
-                        .and_then(|v| v.strip_prefix("Shibari ").or_else(|| v.strip_prefix("Bearer ")))
-                });
-            let Some(tok) = token else {
+            let Some(tok) = crate::multipass_auth::extract_request_credential(req) else {
                 return Some(RouteDecision::Rejected {
                     status: 401,
                     reason: "missing shibari token",

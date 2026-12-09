@@ -20,7 +20,10 @@ extern crate std;
 pub mod acme;
 pub mod coord;
 pub mod dns;
+pub mod mdns;
+pub mod multipass_auth;
 pub mod router;
+pub mod rustdesk;
 mod util;
 
 #[cfg(test)]
@@ -29,25 +32,31 @@ mod tests;
 use acme::{AcmeEngine, AcmeError, CertStore, ChallengeKind};
 use alloc::string::String;
 use alloc::vec;
-use coord::{TailnetCoordinator, TurnServer};
+use coord::{DerpRelay, TailnetCoordinator, TurnServer};
 use core::net::IpAddr;
 use dns::{DnsEngine, DnsError, DnsOutcome, ZoneScope};
+use mdns::{MdnsResponder, DEFAULT_MDNS_DOMAIN};
 use router::{HttpRequest, HttpResponse, RouteDecision, RouteRule, Router, RouterError, ShibariVerifier, TlsMode};
+use rustdesk::RustDeskEngine;
 
 /// Unified top-level facade for SexOS Server Edition Engine 1 (`sex-edge`).
 ///
-/// Wires together all four subsystems so cross-cutting edge flows work zero-copy
+/// Wires together all subsystems so cross-cutting edge flows work zero-copy
 /// in a single address space:
 /// - ACME HTTP-01 challenges are answered directly by [`Router::route`].
 /// - ACME DNS-01 `_acme-challenge.*` TXT queries are answered directly by [`DnsEngine::handle_query`].
 /// - Dashboard Workspace route registrations can atomically update `router`, `dns`, and `acme`.
+/// - Multi-tailnet coordinator, DERP data-plane relay, STUN/TURN, mDNS (`*.zima.lan`), and RustDesk (`hbbs`/`hbbr`).
 pub struct EdgeEngine {
     pub router: Router,
     pub dns: DnsEngine,
+    pub mdns: MdnsResponder,
     pub certs: CertStore,
     pub acme: AcmeEngine,
     pub coord: TailnetCoordinator,
+    pub derp: DerpRelay,
     pub turn: TurnServer,
+    pub rustdesk: RustDeskEngine,
 }
 
 impl EdgeEngine {
@@ -62,13 +71,21 @@ impl EdgeEngine {
         dns_cache_capacity: usize,
         dns_telemetry_capacity: usize,
     ) -> Self {
+        let derp_key = sex_wg::public_key(&[0x42u8; 32]);
+        let mdns = match turn_relay_ip {
+            IpAddr::V4(v4) => MdnsResponder::with_zima_defaults(v4.octets()),
+            IpAddr::V6(_) => MdnsResponder::new(DEFAULT_MDNS_DOMAIN),
+        };
         Self {
             router: Router::new(),
             dns: DnsEngine::new(dns_cache_capacity, dns_telemetry_capacity),
+            mdns,
             certs: CertStore::new(),
             acme: AcmeEngine::new(acme_directory_url, acme_jwk_thumbprint),
             coord: TailnetCoordinator::new(),
+            derp: DerpRelay::new(derp_key),
             turn: TurnServer::new(turn_realm, turn_nonce, turn_relay_ip, 49152, 65535),
+            rustdesk: RustDeskEngine::narwal_default("rustdesk.zima.lan", None),
         }
     }
 

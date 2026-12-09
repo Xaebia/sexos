@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Comprehensive unit & integration test suite for `crates/sex-edge`.
 
+use alloc::format;
 use crate::acme::{
     compute_dns01_txt_value, compute_key_authorization, AcmeEngine, AcmeOrderState, CertEntry,
     CertStore, ChallengeKind, DEFAULT_RENEW_BEFORE_SECS,
@@ -1102,3 +1103,672 @@ fn turn_gc_expired_reclaims_allocations_and_blocks_unpermitted_peers() {
     assert_eq!(turn.allocation_count(), 0);
 }
 
+
+// ============================================================================
+// Multipass SSO / Shibari Session Verifier Tests
+// ============================================================================
+
+#[test]
+fn multipass_session_cookie_header_roles_and_revocation() {
+    use crate::multipass_auth::{MultipassRole, MultipassShibariVerifier, DEFAULT_MULTIPASS_ISSUER};
+
+    let mut verifier = MultipassShibariVerifier::for_passport_xirtus(b"leeloo-multipass-key");
+    verifier.set_now_ms(10_000);
+    assert_eq!(verifier.issuer(), DEFAULT_MULTIPASS_ISSUER);
+
+    let admin_sess = verifier.mint_session(
+        "sess-admin-1",
+        "alice@xirtus.com",
+        MultipassRole::Admin,
+        "*",
+        &["*"],
+        60_000,
+    );
+    let member_sess = verifier.mint_session(
+        "sess-member-2",
+        "bob@xirtus.com",
+        MultipassRole::Member,
+        "media",
+        &["media:read", "immich:*"],
+        60_000,
+    );
+
+    let mut router = Router::new();
+    let mut media_route = RouteRule::new(
+        "jellyfin",
+        "jellyfin.zima.lan",
+        UpstreamTarget::parse("tcp://127.0.0.1:8096").unwrap(),
+    );
+    media_route.auth = AuthMode::Shibari {
+        policy: "media".into(),
+        required_scope: Some("media:read".into()),
+    };
+    router.add_route(media_route).unwrap();
+
+    let mut admin_route = RouteRule::new(
+        "ops-admin",
+        "ops.zima.lan",
+        UpstreamTarget::parse("tcp://127.0.0.1:8082").unwrap(),
+    );
+    admin_route.auth = AuthMode::Shibari {
+        policy: "ops".into(),
+        required_scope: Some("role:admin".into()),
+    };
+    router.add_route(admin_route).unwrap();
+
+    // Missing cookie/header -> 401.
+    let unauth = HttpRequest {
+        method: "GET".into(),
+        host: "jellyfin.zima.lan".into(),
+        sni: None,
+        path: "/web/index.html".into(),
+        headers: vec![],
+        client_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+    };
+    assert!(matches!(
+        router.route(&unauth, None, Some(&verifier), 10_000),
+        RouteDecision::Rejected { status: 401, .. }
+    ));
+
+    // Valid Multipass session via Cookie -> Proxy!
+    let cookie_req = HttpRequest {
+        headers: vec![("Cookie".into(), format!("theme=dark; multipass_session={member_sess}"))],
+        ..unauth.clone()
+    };
+    assert!(matches!(
+        router.route(&cookie_req, None, Some(&verifier), 10_000),
+        RouteDecision::Proxy(_)
+    ));
+
+    // Member cannot access role:admin ops route -> 403.
+    let member_ops = HttpRequest {
+        method: "GET".into(),
+        host: "ops.zima.lan".into(),
+        sni: None,
+        path: "/api/v1/tailnet/nodes".into(),
+        headers: vec![("X-Multipass-Session".into(), member_sess.clone())],
+        client_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+    };
+    assert!(matches!(
+        router.route(&member_ops, None, Some(&verifier), 10_000),
+        RouteDecision::Rejected { status: 403, .. }
+    ));
+
+    // Admin with wildcard policy & role:admin passes.
+    let admin_ops = HttpRequest {
+        headers: vec![("X-Multipass-Session".into(), admin_sess.clone())],
+        ..member_ops
+    };
+    assert!(matches!(
+        router.route(&admin_ops, None, Some(&verifier), 10_000),
+        RouteDecision::Proxy(_)
+    ));
+
+    // Prefix scope wildcard `immich:*` matches `immich:upload`.
+    assert!(verifier.verify_at("media", Some("immich:upload"), &member_sess, 10_000));
+    assert!(!verifier.verify_at("media", Some("s3:write"), &member_sess, 10_000));
+
+    // Expiry enforcement.
+    assert!(!verifier.verify_at("media", Some("media:read"), &member_sess, 60_001));
+
+    // Session revocation.
+    verifier.revoke_session("sess-member-2");
+    assert!(!verifier.verify_at("media", Some("media:read"), &member_sess, 10_000));
+}
+
+#[test]
+fn multipass_per_device_app_tokens_and_guest_pass_links() {
+    use crate::multipass_auth::{AppClientKind, MultipassShibariVerifier};
+
+    let mut verifier = MultipassShibariVerifier::for_passport_xirtus(b"app-token-secret");
+    verifier.set_now_ms(5_000);
+
+    let (jf_id, jf_tok) = verifier.issue_app_token(
+        "alice",
+        "AppleTV-LivingRoom",
+        AppClientKind::Jellyfin,
+        "media",
+        vec!["app:jellyfin".into(), "media:stream".into()],
+        None,
+    );
+    let (_sub_id, sub_tok) = verifier.issue_app_token(
+        "alice",
+        "iPhone-16",
+        AppClientKind::Subsonic,
+        "music",
+        vec![],
+        Some(50_000),
+    );
+    let (_im_id, im_tok) = verifier.issue_app_token(
+        "alice",
+        "Pixel-9",
+        AppClientKind::Immich,
+        "photos",
+        vec!["app:immich".into()],
+        None,
+    );
+
+    let mut router = Router::new();
+    for (id, host, policy, scope) in [
+        ("jf", "jellyfin.zima.lan", "media", "app:jellyfin"),
+        ("sub", "music.zima.lan", "music", "app:subsonic"),
+        ("imm", "photos.zima.lan", "photos", "app:immich"),
+    ] {
+        let mut r = RouteRule::new(id, host, UpstreamTarget::parse("tcp://127.0.0.1:9000").unwrap());
+        r.auth = AuthMode::Shibari {
+            policy: policy.into(),
+            required_scope: Some(scope.into()),
+        };
+        router.add_route(r).unwrap();
+    }
+
+    // Jellyfin via X-MediaBrowser-Token header.
+    let jf_req = HttpRequest {
+        method: "GET".into(),
+        host: "jellyfin.zima.lan".into(),
+        sni: None,
+        path: "/Items/123/PlaybackInfo".into(),
+        headers: vec![("X-MediaBrowser-Token".into(), jf_tok.clone())],
+        client_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 20)),
+    };
+    assert!(matches!(
+        router.route(&jf_req, None, Some(&verifier), 5_000),
+        RouteDecision::Proxy(_)
+    ));
+
+    // Subsonic via `?api_key=` query param.
+    let sub_req = HttpRequest {
+        method: "GET".into(),
+        host: "music.zima.lan".into(),
+        sni: None,
+        path: format!("/rest/ping.view?api_key={sub_tok}&v=1.16.1"),
+        headers: vec![],
+        client_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 21)),
+    };
+    assert!(matches!(
+        router.route(&sub_req, None, Some(&verifier), 5_000),
+        RouteDecision::Proxy(_)
+    ));
+
+    // Immich via X-Api-Key header.
+    let im_req = HttpRequest {
+        method: "GET".into(),
+        host: "photos.zima.lan".into(),
+        sni: None,
+        path: "/api/assets".into(),
+        headers: vec![("X-Api-Key".into(), im_tok)],
+        client_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 22)),
+    };
+    assert!(matches!(
+        router.route(&im_req, None, Some(&verifier), 5_000),
+        RouteDecision::Proxy(_)
+    ));
+
+    // Revoking Jellyfin device token immediately denies further requests.
+    assert!(verifier.revoke_app_token(&jf_id));
+    assert!(matches!(
+        router.route(&jf_req, None, Some(&verifier), 5_100),
+        RouteDecision::Rejected { status: 403, .. }
+    ));
+
+    // Expiring guest pass with max_uses = 2 via `?guest_pass=...`.
+    let (_gp_id, gp_tok) = verifier.issue_guest_pass(
+        "alice",
+        "photos",
+        vec!["app:immich".into()],
+        20_000,
+        Some(2),
+    );
+    let gp_req = HttpRequest {
+        method: "GET".into(),
+        host: "photos.zima.lan".into(),
+        sni: None,
+        path: format!("/share/album-1?guest_pass={gp_tok}"),
+        headers: vec![],
+        client_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+    };
+    // Use 1 & 2 succeed, use 3 fails (max_uses exhausted).
+    assert!(matches!(
+        router.route(&gp_req, None, Some(&verifier), 5_000),
+        RouteDecision::Proxy(_)
+    ));
+    assert!(matches!(
+        router.route(&gp_req, None, Some(&verifier), 5_100),
+        RouteDecision::Proxy(_)
+    ));
+    assert!(matches!(
+        router.route(&gp_req, None, Some(&verifier), 5_200),
+        RouteDecision::Rejected { status: 403, .. }
+    ));
+}
+
+// ============================================================================
+// RustDesk Relay (hbbs / hbbr, ports 21115-21119) Tests
+// ============================================================================
+
+#[test]
+fn rustdesk_hbbs_registration_punch_hole_symmetric_relay_and_hbbr_forwarding() {
+    use crate::rustdesk::{
+        HbbsAction, HbbsNotification, HbbsRequest, HbbsResponse, NatType, RelayAction,
+        RustDeskEngine, RustDeskError, RUSTDESK_ID_PORT, RUSTDESK_RELAY_PORT,
+    };
+
+    let server_key = [0xabu8; 32];
+    let mut rd = RustDeskEngine::narwal_default("rustdesk.narwallagram.com", Some(server_key));
+    assert_eq!(RUSTDESK_ID_PORT, 21116);
+    assert_eq!(RUSTDESK_RELAY_PORT, 21117);
+
+    let alice_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 40001);
+    let bob_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20)), 40002);
+    let carol_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 30)), 40003);
+
+    // Register Alice (Asymmetric), Bob (Asymmetric), Carol (Symmetric).
+    let ack = rd.hbbs.handle_request(
+        alice_addr,
+        HbbsRequest::RegisterPeer {
+            peer_id: "100200300".into(),
+            uuid: [1u8; 16],
+            public_key: [11u8; 32],
+            nat_type: NatType::Asymmetric,
+            software_version: "1.3.0".into(),
+        },
+        1_000,
+    );
+    assert!(matches!(
+        ack.as_slice(),
+        [HbbsAction::Reply {
+            response: HbbsResponse::RegisterAck { accepted: true, .. },
+            ..
+        }]
+    ));
+
+    rd.hbbs.handle_request(
+        bob_addr,
+        HbbsRequest::RegisterPeer {
+            peer_id: "400500600".into(),
+            uuid: [2u8; 16],
+            public_key: [22u8; 32],
+            nat_type: NatType::Asymmetric,
+            software_version: "1.3.0".into(),
+        },
+        1_000,
+    );
+    rd.hbbs.handle_request(
+        carol_addr,
+        HbbsRequest::RegisterPeer {
+            peer_id: "700800900".into(),
+            uuid: [3u8; 16],
+            public_key: [33u8; 32],
+            nat_type: NatType::Symmetric,
+            software_version: "1.3.0".into(),
+        },
+        1_000,
+    );
+
+    // Wrong server key is rejected.
+    let bad_key = rd.hbbs.handle_request(
+        alice_addr,
+        HbbsRequest::PunchHole {
+            requester_id: "100200300".into(),
+            target_id: "400500600".into(),
+            nat_type: NatType::Asymmetric,
+            access_key: Some([0x00u8; 32]),
+        },
+        1_500,
+    );
+    assert!(matches!(
+        bad_key.as_slice(),
+        [HbbsAction::Reply {
+            response: HbbsResponse::Error(RustDeskError::UnauthorizedKey),
+            ..
+        }]
+    ));
+
+    // Direct punch-hole between two asymmetric peers (Alice -> Bob).
+    let punch = rd.hbbs.handle_request(
+        alice_addr,
+        HbbsRequest::PunchHole {
+            requester_id: "100200300".into(),
+            target_id: "400500600".into(),
+            nat_type: NatType::Asymmetric,
+            access_key: Some(server_key),
+        },
+        1_500,
+    );
+    assert_eq!(punch.len(), 2);
+    assert!(matches!(
+        &punch[0],
+        HbbsAction::Reply {
+            response: HbbsResponse::PunchHolePeer {
+                target_addr,
+                relay_fallback: None,
+                ..
+            },
+            ..
+        } if *target_addr == bob_addr
+    ));
+    assert!(matches!(
+        &punch[1],
+        HbbsAction::NotifyTarget {
+            to,
+            notification: HbbsNotification::PunchHoleIncoming { requester_addr, .. }
+        } if *to == bob_addr && *requester_addr == alice_addr
+    ));
+
+    // Punch-hole to symmetric NAT peer (Alice -> Carol) auto-issues an hbbr relay ticket.
+    let sym = rd.hbbs.handle_request(
+        alice_addr,
+        HbbsRequest::PunchHole {
+            requester_id: "100200300".into(),
+            target_id: "700800900".into(),
+            nat_type: NatType::Asymmetric,
+            access_key: Some(server_key),
+        },
+        2_000,
+    );
+    let relay_id = match &sym[0] {
+        HbbsAction::Reply {
+            response:
+                HbbsResponse::PunchHolePeer {
+                    relay_fallback: Some(ticket),
+                    ..
+                },
+            ..
+        } => {
+            assert_eq!(ticket.relay_port, RUSTDESK_RELAY_PORT);
+            ticket.relay_id.clone()
+        }
+        other => panic!("expected relay_fallback ticket, got {other:?}"),
+    };
+
+    // hbbr: Alice attaches first, sends early bytes (buffered), Carol joins and receives flush.
+    assert!(rd.hbbr.attach_connection(&relay_id, 101, 2_100).unwrap().is_empty());
+    assert_eq!(
+        rd.hbbr.forward_bytes(101, b"hello-carol", 2_150).unwrap(),
+        RelayAction::Buffered
+    );
+    let flush = rd.hbbr.attach_connection(&relay_id, 202, 2_200).unwrap();
+    assert_eq!(
+        flush,
+        vec![RelayAction::Forward {
+            to_conn: 202,
+            payload: b"hello-carol".to_vec(),
+        }]
+    );
+
+    // Bidirectional forwarding & byte accounting.
+    assert_eq!(
+        rd.hbbr.forward_bytes(202, b"frame-from-carol", 2_300).unwrap(),
+        RelayAction::Forward {
+            to_conn: 101,
+            payload: b"frame-from-carol".to_vec(),
+        }
+    );
+    assert_eq!(
+        rd.hbbr.total_bytes_relayed(),
+        (b"hello-carol".len() + b"frame-from-carol".len()) as u64
+    );
+
+    // Oversized frame rejected by narwal preset cap.
+    let huge = vec![0u8; rd.hbbr.limits.max_frame_bytes + 1];
+    assert_eq!(
+        rd.hbbr.forward_bytes(101, &huge, 2_400),
+        Err(RustDeskError::FrameTooLarge)
+    );
+
+    // Closing one side notifies the partner to close and frees session.
+    assert_eq!(rd.hbbr.close_connection(101), Some(RelayAction::CloseConn(202)));
+    assert_eq!(rd.hbbr.session_count(), 0);
+
+    // Idle peer sweep evicts expired peers.
+    let (expired_peers, _) = rd.tick_gc(70_000);
+    assert_eq!(expired_peers, 3);
+    assert_eq!(rd.hbbs.peer_count(), 0);
+}
+
+// ============================================================================
+// mDNS / DNS-SD Responder (*.zima.lan) Tests
+// ============================================================================
+
+#[test]
+fn mdns_zima_lan_dns_sd_browse_srv_txt_known_answer_and_goodbye() {
+    use crate::mdns::{MdnsResponder, SVC_HTTP, SVC_S3, SVC_SEXOS_OPS, SVC_SMB};
+
+    let mdns = MdnsResponder::with_zima_defaults([192, 168, 1, 50]);
+    assert_eq!(mdns.services().len(), 4);
+
+    // 1. Meta-query `_services._dns-sd._udp.zima.lan` lists all 4 advertised service types.
+    let meta_q = DnsMessage::new_query(0, "_services._dns-sd._udp.zima.lan", RecordType::Ptr);
+    let meta_resp = mdns.handle_query(&meta_q.encode().unwrap()).unwrap().unwrap();
+    assert!(!meta_resp.unicast_reply);
+    let decoded_meta = DnsMessage::decode(&meta_resp.wire).unwrap();
+    assert!(decoded_meta.header.qr && decoded_meta.header.aa);
+    assert!(decoded_meta.questions.is_empty());
+    assert_eq!(decoded_meta.answers.len(), 4);
+    for expected in [SVC_HTTP, SVC_SMB, SVC_S3, SVC_SEXOS_OPS] {
+        let fqdn = format!("{expected}.zima.lan");
+        assert!(decoded_meta
+            .answers
+            .iter()
+            .any(|r| r.rdata == RData::Ptr(fqdn.clone())));
+    }
+
+    // 2. Service browse `_s3._tcp.zima.lan` returns PTR + Additional SRV/TXT/A.
+    let mut browse_q = DnsMessage::new_query(0, "_s3._tcp.zima.lan", RecordType::Ptr);
+    // Set QU bit (0x8001) to request unicast reply.
+    browse_q.questions[0].qclass = RecordClass::Other(0x8001);
+    let browse_resp = mdns
+        .handle_query(&browse_q.encode().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(browse_resp.unicast_reply);
+    let decoded_browse = DnsMessage::decode(&browse_resp.wire).unwrap();
+    assert_eq!(decoded_browse.answers.len(), 1);
+    assert!(decoded_browse
+        .additionals
+        .iter()
+        .any(|r| matches!(&r.rdata, RData::Srv { port: 9000, target, .. } if target == "zima.zima.lan")));
+    assert!(decoded_browse
+        .additionals
+        .iter()
+        .any(|r| r.rdata == RData::A([192, 168, 1, 50])));
+
+    // 3. Known-answer suppression: if querier already lists the PTR answer with high TTL, omit it.
+    let mut ka_q = DnsMessage::new_query(0, "_s3._tcp.zima.lan", RecordType::Ptr);
+    ka_q.answers.push(decoded_browse.answers[0].clone());
+    assert!(mdns.handle_query(&ka_q.encode().unwrap()).unwrap().is_none());
+
+    // 4. Hostname A lookup `zima.zima.lan`.
+    let host_q = DnsMessage::new_query(0x1234, "zima.zima.lan", RecordType::A);
+    let host_resp = mdns.handle_query(&host_q.encode().unwrap()).unwrap().unwrap();
+    assert!(host_resp.unicast_reply);
+    let decoded_host = DnsMessage::decode(&host_resp.wire).unwrap();
+    assert_eq!(decoded_host.answers[0].rdata, RData::A([192, 168, 1, 50]));
+
+    // 5. Announcement & Goodbye (TTL = 0).
+    let ann = DnsMessage::decode(&mdns.build_announcement().unwrap()).unwrap();
+    assert!(ann.answers.len() >= 12);
+    let bye_wire = mdns.build_goodbye("zima-s3", SVC_S3).unwrap().unwrap();
+    let bye = DnsMessage::decode(&bye_wire).unwrap();
+    assert_eq!(bye.answers.len(), 3);
+    assert!(bye.answers.iter().all(|r| r.ttl == 0));
+}
+
+// ============================================================================
+// WireGuard/DERP Frame Relay & Headscale Admin REST JSON Router Tests
+// ============================================================================
+
+#[test]
+fn derp_frame_wire_roundtrip_and_relay_routing() {
+    use crate::coord::{DerpAction, DerpFrame, DerpRelay, PeerGoneReason};
+
+    let srv_pk = derive_wg_public_key(&[0x01u8; 32]);
+    let alice_pk = derive_wg_public_key(&[0x02u8; 32]);
+    let bob_pk = derive_wg_public_key(&[0x03u8; 32]);
+    let offline_pk = derive_wg_public_key(&[0x04u8; 32]);
+
+    // Wire roundtrip for all DERP frame variants.
+    let frames = vec![
+        DerpFrame::ServerKey { server_key: srv_pk },
+        DerpFrame::ServerInfo {
+            info: b"{\"version\":2}".to_vec(),
+        },
+        DerpFrame::SendPacket {
+            dst_key: bob_pk,
+            payload: b"wg-ciphertext-1".to_vec(),
+        },
+        DerpFrame::RecvPacket {
+            src_key: alice_pk,
+            payload: b"wg-ciphertext-1".to_vec(),
+        },
+        DerpFrame::KeepAlive,
+        DerpFrame::NotePreferred { preferred: true },
+        DerpFrame::PeerGone {
+            peer_key: offline_pk,
+            reason: PeerGoneReason::NotHere,
+        },
+    ];
+    for f in frames {
+        let encoded = f.encode().unwrap();
+        let (decoded, used) = DerpFrame::decode(&encoded).unwrap();
+        assert_eq!(used, encoded.len());
+        assert_eq!(decoded, f);
+    }
+
+    // Relay state machine routing.
+    let mut relay = DerpRelay::new(srv_pk);
+    let reg_a = relay.register_client(1, alice_pk, 1_000);
+    assert_eq!(reg_a.len(), 2);
+    assert!(matches!(
+        &reg_a[1],
+        DerpAction::SendFrame {
+            to_conn: 1,
+            frame: DerpFrame::ServerInfo { .. }
+        }
+    ));
+    relay.register_client(2, bob_pk, 1_000);
+
+    // NotePreferred updates client preference.
+    relay.handle_frame(1, DerpFrame::NotePreferred { preferred: true }, 1_100);
+    assert!(relay.client(&alice_pk).unwrap().preferred);
+
+    // SendPacket from Alice -> RecvPacket delivered to Bob.
+    let fwd = relay.handle_frame(
+        1,
+        DerpFrame::SendPacket {
+            dst_key: bob_pk,
+            payload: b"encrypted-wg-frame".to_vec(),
+        },
+        1_200,
+    );
+    assert_eq!(
+        fwd,
+        vec![DerpAction::SendFrame {
+            to_conn: 2,
+            frame: DerpFrame::RecvPacket {
+                src_key: alice_pk,
+                payload: b"encrypted-wg-frame".to_vec(),
+            },
+        }]
+    );
+    assert_eq!(relay.total_packets_relayed, 1);
+
+    // SendPacket to offline peer -> PeerGone(NotHere) back to sender.
+    let gone = relay.handle_frame(
+        1,
+        DerpFrame::SendPacket {
+            dst_key: offline_pk,
+            payload: b"hello".to_vec(),
+        },
+        1_300,
+    );
+    assert_eq!(
+        gone,
+        vec![DerpAction::SendFrame {
+            to_conn: 1,
+            frame: DerpFrame::PeerGone {
+                peer_key: offline_pk,
+                reason: PeerGoneReason::NotHere,
+            },
+        }]
+    );
+
+    // KeepAlive echoed back.
+    let ka = relay.handle_frame(2, DerpFrame::KeepAlive, 1_400);
+    assert_eq!(
+        ka,
+        vec![DerpAction::SendFrame {
+            to_conn: 2,
+            frame: DerpFrame::KeepAlive,
+        }]
+    );
+}
+
+#[test]
+fn headscale_admin_rest_json_router_crud() {
+    let mut coord = TailnetCoordinator::new();
+
+    // POST /api/v1/tailnet/nodes
+    let r_create = coord.handle_admin_request(
+        "POST",
+        "/api/v1/tailnet/nodes",
+        r#"{"tailnet":"primary","name":"zima","user":"alice@xirtus.com","home_derp":901}"#,
+        10_000,
+    );
+    assert_eq!(r_create.status, 201);
+    assert!(r_create.body.contains("\"name\":\"zima\""));
+    assert!(r_create.body.contains("\"ipv4\":\"100.64.0.1\""));
+
+    // GET /api/v1/tailnet/nodes?tailnet=primary
+    let r_list = coord.handle_admin_request("GET", "/api/v1/tailnet/nodes?tailnet=primary", "", 10_100);
+    assert_eq!(r_list.status, 200);
+    assert!(r_list.body.contains("zima.primary.ts.net"));
+
+    // POST /api/v1/tailnet/routes
+    let r_route = coord.handle_admin_request(
+        "POST",
+        "/api/v1/tailnet/routes",
+        r#"{"node_id":1,"cidr":"192.168.1.0/24"}"#,
+        10_200,
+    );
+    assert_eq!(r_route.status, 200);
+    assert!(r_route.body.contains("192.168.1.0/24"));
+
+    // PUT /api/v1/tailnet/acls + GET /api/v1/tailnet/acls
+    let r_acl = coord.handle_admin_request(
+        "PUT",
+        "/api/v1/tailnet/acls",
+        r#"{"tailnet":"primary","mode":"allow_all"}"#,
+        10_300,
+    );
+    assert_eq!(r_acl.status, 200);
+    let r_acls = coord.handle_admin_request("GET", "/api/v1/tailnet/acls", "", 10_350);
+    assert!(r_acls.body.contains("\"tailnet\":\"primary\""));
+
+    // POST + GET + DELETE /api/v1/tailnet/preauth
+    let r_pak = coord.handle_admin_request(
+        "POST",
+        "/api/v1/tailnet/preauth",
+        r#"{"tailnet":"primary","user":"alice","reusable":true,"ttl_secs":3600}"#,
+        10_400,
+    );
+    assert_eq!(r_pak.status, 201);
+    assert!(r_pak.body.contains("tskey-auth-"));
+    let r_paks = coord.handle_admin_request("GET", "/api/v1/tailnet/preauth", "", 10_450);
+    assert!(r_paks.body.contains("\"reusable\":true"));
+    let r_del_pak = coord.handle_admin_request("DELETE", "/api/v1/tailnet/preauth/1", "", 10_500);
+    assert_eq!(r_del_pak.status, 200);
+
+    // POST + GET + DELETE /api/v1/tailnet/derp
+    let r_derp = coord.handle_admin_request(
+        "POST",
+        "/api/v1/tailnet/derp",
+        r#"{"region_id":901,"region_code":"zima-lan","region_name":"Zima LAN","hostname":"derp.zima.lan","ipv4":"192.168.1.50","stun_port":3478,"derp_port":443}"#,
+        10_600,
+    );
+    assert_eq!(r_derp.status, 201);
+    let r_derps = coord.handle_admin_request("GET", "/api/v1/tailnet/derp", "", 10_650);
+    assert!(r_derps.body.contains("derp.zima.lan"));
+    let r_del_derp = coord.handle_admin_request("DELETE", "/api/v1/tailnet/derp/901", "", 10_700);
+    assert_eq!(r_del_derp.status, 200);
+}

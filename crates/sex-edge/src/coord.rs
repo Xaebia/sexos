@@ -311,14 +311,30 @@ impl AclPolicy {
     }
 }
 
+/// Pre-authentication key for automated Headscale node enrollment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreAuthKey {
+    pub id: u64,
+    pub key: String,
+    pub tailnet: String,
+    pub user: String,
+    pub reusable: bool,
+    pub ephemeral: bool,
+    pub used: bool,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
 /// Multi-tailnet coordinator replacing `headscale` + `headscale-sexos` + `headplane`.
 #[derive(Clone, Debug)]
 pub struct TailnetCoordinator {
     next_node_id: u64,
+    next_preauth_id: u64,
     /// Per-tailnet next host offset in `100.64.0.0/10` (starting at `100.64.0.1`).
     ip_cursors: BTreeMap<String, u32>,
     nodes: BTreeMap<u64, TailnetNode>,
     policies: BTreeMap<String, AclPolicy>,
+    preauth_keys: BTreeMap<u64, PreAuthKey>,
     pub derp_map: DerpMap,
 }
 
@@ -332,9 +348,11 @@ impl TailnetCoordinator {
     pub fn new() -> Self {
         Self {
             next_node_id: 1,
+            next_preauth_id: 1,
             ip_cursors: BTreeMap::new(),
             nodes: BTreeMap::new(),
             policies: BTreeMap::new(),
+            preauth_keys: BTreeMap::new(),
             derp_map: DerpMap::new(),
         }
     }
@@ -1077,5 +1095,926 @@ impl TurnServer {
             }
         }
         None
+    }
+}
+
+
+// ============================================================================
+// WireGuard / DERP Data-Plane Frame Relay (Tailscale DERP v2 Framing)
+// ============================================================================
+
+/// Maximum DERP frame payload length (64 KiB, matching Tailscale DERP spec).
+pub const MAX_DERP_FRAME_LEN: usize = 64 * 1024;
+
+/// DERP frame header size: 1-byte type + 4-byte big-endian payload length.
+pub const DERP_FRAME_HEADER_LEN: usize = 5;
+
+/// DERP wire frame type tags.
+pub mod derp_frame_type {
+    pub const SERVER_KEY: u8 = 0x01;
+    pub const CLIENT_INFO: u8 = 0x02;
+    pub const SERVER_INFO: u8 = 0x03;
+    pub const SEND_PACKET: u8 = 0x04;
+    pub const RECV_PACKET: u8 = 0x05;
+    pub const KEEP_ALIVE: u8 = 0x06;
+    pub const NOTE_PREFERRED: u8 = 0x07;
+    pub const PEER_GONE: u8 = 0x08;
+}
+
+/// Reason codes carried by [`DerpFrame::PeerGone`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PeerGoneReason {
+    Disconnected = 0,
+    NotHere = 1,
+}
+
+impl PeerGoneReason {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::NotHere,
+            _ => Self::Disconnected,
+        }
+    }
+}
+
+/// Errors produced when decoding or routing DERP frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerpError {
+    Truncated,
+    FrameTooLarge,
+    UnknownFrameType(u8),
+    InvalidPayload,
+}
+
+/// Decoded WireGuard/DERP data-plane control or relay frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DerpFrame {
+    /// Server public key announcement (`0x01`).
+    ServerKey { server_key: [u8; 32] },
+    /// Client identity & encrypted metadata (`0x02`).
+    ClientInfo {
+        client_key: [u8; 32],
+        info: Vec<u8>,
+    },
+    /// Server capabilities / protocol version payload (`0x03`).
+    ServerInfo { info: Vec<u8> },
+    /// Client -> DERP: forward encrypted WireGuard packet to `dst_key` (`0x04`).
+    SendPacket {
+        dst_key: [u8; 32],
+        payload: Vec<u8>,
+    },
+    /// DERP -> Client: deliver encrypted WireGuard packet from `src_key` (`0x05`).
+    RecvPacket {
+        src_key: [u8; 32],
+        payload: Vec<u8>,
+    },
+    /// Bidirectional liveness keepalive (`0x06`).
+    KeepAlive,
+    /// Client notifies server whether this DERP region is its home/preferred relay (`0x07`).
+    NotePreferred { preferred: bool },
+    /// Server notifies client that `peer_key` is disconnected or not present (`0x08`).
+    PeerGone {
+        peer_key: [u8; 32],
+        reason: PeerGoneReason,
+    },
+}
+
+impl DerpFrame {
+    /// Encodes this frame into wire format: `[type: u8][len: u32 BE][payload...]`.
+    pub fn encode(&self) -> Result<Vec<u8>, DerpError> {
+        let (ft, payload): (u8, Vec<u8>) = match self {
+            Self::ServerKey { server_key } => (derp_frame_type::SERVER_KEY, server_key.to_vec()),
+            Self::ClientInfo { client_key, info } => {
+                let mut buf = Vec::with_capacity(32 + info.len());
+                buf.extend_from_slice(client_key);
+                buf.extend_from_slice(info);
+                (derp_frame_type::CLIENT_INFO, buf)
+            }
+            Self::ServerInfo { info } => (derp_frame_type::SERVER_INFO, info.clone()),
+            Self::SendPacket { dst_key, payload } => {
+                let mut buf = Vec::with_capacity(32 + payload.len());
+                buf.extend_from_slice(dst_key);
+                buf.extend_from_slice(payload);
+                (derp_frame_type::SEND_PACKET, buf)
+            }
+            Self::RecvPacket { src_key, payload } => {
+                let mut buf = Vec::with_capacity(32 + payload.len());
+                buf.extend_from_slice(src_key);
+                buf.extend_from_slice(payload);
+                (derp_frame_type::RECV_PACKET, buf)
+            }
+            Self::KeepAlive => (derp_frame_type::KEEP_ALIVE, Vec::new()),
+            Self::NotePreferred { preferred } => (
+                derp_frame_type::NOTE_PREFERRED,
+                vec![if *preferred { 1 } else { 0 }],
+            ),
+            Self::PeerGone { peer_key, reason } => {
+                let mut buf = Vec::with_capacity(33);
+                buf.extend_from_slice(peer_key);
+                buf.push(*reason as u8);
+                (derp_frame_type::PEER_GONE, buf)
+            }
+        };
+
+        if payload.len() > MAX_DERP_FRAME_LEN {
+            return Err(DerpError::FrameTooLarge);
+        }
+
+        let mut out = Vec::with_capacity(DERP_FRAME_HEADER_LEN + payload.len());
+        out.push(ft);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&payload);
+        Ok(out)
+    }
+
+    /// Decodes one DERP frame from `buf`, returning `(frame, bytes_consumed)`.
+    pub fn decode(buf: &[u8]) -> Result<(Self, usize), DerpError> {
+        if buf.len() < DERP_FRAME_HEADER_LEN {
+            return Err(DerpError::Truncated);
+        }
+        let ft = buf[0];
+        let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+        if len > MAX_DERP_FRAME_LEN {
+            return Err(DerpError::FrameTooLarge);
+        }
+        let total = DERP_FRAME_HEADER_LEN + len;
+        if buf.len() < total {
+            return Err(DerpError::Truncated);
+        }
+        let payload = &buf[DERP_FRAME_HEADER_LEN..total];
+
+        let frame = match ft {
+            derp_frame_type::SERVER_KEY => {
+                if payload.len() != 32 {
+                    return Err(DerpError::InvalidPayload);
+                }
+                let mut server_key = [0u8; 32];
+                server_key.copy_from_slice(payload);
+                Self::ServerKey { server_key }
+            }
+            derp_frame_type::CLIENT_INFO => {
+                if payload.len() < 32 {
+                    return Err(DerpError::InvalidPayload);
+                }
+                let mut client_key = [0u8; 32];
+                client_key.copy_from_slice(&payload[..32]);
+                Self::ClientInfo {
+                    client_key,
+                    info: payload[32..].to_vec(),
+                }
+            }
+            derp_frame_type::SERVER_INFO => Self::ServerInfo {
+                info: payload.to_vec(),
+            },
+            derp_frame_type::SEND_PACKET => {
+                if payload.len() < 32 {
+                    return Err(DerpError::InvalidPayload);
+                }
+                let mut dst_key = [0u8; 32];
+                dst_key.copy_from_slice(&payload[..32]);
+                Self::SendPacket {
+                    dst_key,
+                    payload: payload[32..].to_vec(),
+                }
+            }
+            derp_frame_type::RECV_PACKET => {
+                if payload.len() < 32 {
+                    return Err(DerpError::InvalidPayload);
+                }
+                let mut src_key = [0u8; 32];
+                src_key.copy_from_slice(&payload[..32]);
+                Self::RecvPacket {
+                    src_key,
+                    payload: payload[32..].to_vec(),
+                }
+            }
+            derp_frame_type::KEEP_ALIVE => {
+                if !payload.is_empty() {
+                    return Err(DerpError::InvalidPayload);
+                }
+                Self::KeepAlive
+            }
+            derp_frame_type::NOTE_PREFERRED => {
+                if payload.len() != 1 {
+                    return Err(DerpError::InvalidPayload);
+                }
+                Self::NotePreferred {
+                    preferred: payload[0] != 0,
+                }
+            }
+            derp_frame_type::PEER_GONE => {
+                if payload.len() != 33 {
+                    return Err(DerpError::InvalidPayload);
+                }
+                let mut peer_key = [0u8; 32];
+                peer_key.copy_from_slice(&payload[..32]);
+                Self::PeerGone {
+                    peer_key,
+                    reason: PeerGoneReason::from_u8(payload[32]),
+                }
+            }
+            other => return Err(DerpError::UnknownFrameType(other)),
+        };
+
+        Ok((frame, total))
+    }
+}
+
+/// Connected client entry inside [`DerpRelay`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerpClientState {
+    pub conn_id: u64,
+    pub pubkey: [u8; 32],
+    pub preferred: bool,
+    pub last_seen_ms: u64,
+    pub packets_sent: u64,
+    pub packets_received: u64,
+    pub bytes_relayed: u64,
+}
+
+/// Outgoing action emitted by [`DerpRelay`] for the TLS/TCP socket layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DerpAction {
+    SendFrame { to_conn: u64, frame: DerpFrame },
+    CloseConn(u64),
+}
+
+/// Pure `#![no_std]` WireGuard/DERP data-plane frame router.
+#[derive(Clone, Debug)]
+pub struct DerpRelay {
+    pub server_key: [u8; 32],
+    pub server_info_json: String,
+    clients: BTreeMap<[u8; 32], DerpClientState>,
+    conn_to_key: BTreeMap<u64, [u8; 32]>,
+    pub total_packets_relayed: u64,
+    pub total_bytes_relayed: u64,
+}
+
+impl DerpRelay {
+    pub fn new(server_key: [u8; 32]) -> Self {
+        Self {
+            server_key,
+            server_info_json: "{\"version\":2,\"server\":\"sex-edge-derp\"}".to_string(),
+            clients: BTreeMap::new(),
+            conn_to_key: BTreeMap::new(),
+            total_packets_relayed: 0,
+            total_bytes_relayed: 0,
+        }
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    pub fn client(&self, pubkey: &[u8; 32]) -> Option<&DerpClientState> {
+        self.clients.get(pubkey)
+    }
+
+    /// Registers an authenticated DERP client connection and emits `ServerKey` + `ServerInfo`.
+    pub fn register_client(
+        &mut self,
+        conn_id: u64,
+        pubkey: [u8; 32],
+        now_ms: u64,
+    ) -> Vec<DerpAction> {
+        let mut actions = Vec::new();
+        if let Some(old) = self.clients.remove(&pubkey) {
+            self.conn_to_key.remove(&old.conn_id);
+            if old.conn_id != conn_id {
+                actions.push(DerpAction::CloseConn(old.conn_id));
+            }
+        }
+        self.clients.insert(
+            pubkey,
+            DerpClientState {
+                conn_id,
+                pubkey,
+                preferred: false,
+                last_seen_ms: now_ms,
+                packets_sent: 0,
+                packets_received: 0,
+                bytes_relayed: 0,
+            },
+        );
+        self.conn_to_key.insert(conn_id, pubkey);
+
+        actions.push(DerpAction::SendFrame {
+            to_conn: conn_id,
+            frame: DerpFrame::ServerKey {
+                server_key: self.server_key,
+            },
+        });
+        actions.push(DerpAction::SendFrame {
+            to_conn: conn_id,
+            frame: DerpFrame::ServerInfo {
+                info: self.server_info_json.as_bytes().to_vec(),
+            },
+        });
+        actions
+    }
+
+    /// Routes an incoming [`DerpFrame`] from `from_conn` at `now_ms`.
+    pub fn handle_frame(
+        &mut self,
+        from_conn: u64,
+        frame: DerpFrame,
+        now_ms: u64,
+    ) -> Vec<DerpAction> {
+        let Some(&src_key) = self.conn_to_key.get(&from_conn) else {
+            return Vec::new();
+        };
+        if let Some(st) = self.clients.get_mut(&src_key) {
+            st.last_seen_ms = now_ms;
+        }
+
+        match frame {
+            DerpFrame::SendPacket { dst_key, payload } => {
+                let bytes = payload.len() as u64;
+                if let Some(dst) = self.clients.get_mut(&dst_key) {
+                    let dst_conn = dst.conn_id;
+                    dst.packets_received = dst.packets_received.saturating_add(1);
+                    if let Some(src) = self.clients.get_mut(&src_key) {
+                        src.packets_sent = src.packets_sent.saturating_add(1);
+                        src.bytes_relayed = src.bytes_relayed.saturating_add(bytes);
+                    }
+                    self.total_packets_relayed = self.total_packets_relayed.saturating_add(1);
+                    self.total_bytes_relayed = self.total_bytes_relayed.saturating_add(bytes);
+                    vec![DerpAction::SendFrame {
+                        to_conn: dst_conn,
+                        frame: DerpFrame::RecvPacket { src_key, payload },
+                    }]
+                } else {
+                    vec![DerpAction::SendFrame {
+                        to_conn: from_conn,
+                        frame: DerpFrame::PeerGone {
+                            peer_key: dst_key,
+                            reason: PeerGoneReason::NotHere,
+                        },
+                    }]
+                }
+            }
+            DerpFrame::KeepAlive => vec![DerpAction::SendFrame {
+                to_conn: from_conn,
+                frame: DerpFrame::KeepAlive,
+            }],
+            DerpFrame::NotePreferred { preferred } => {
+                if let Some(st) = self.clients.get_mut(&src_key) {
+                    st.preferred = preferred;
+                }
+                Vec::new()
+            }
+            DerpFrame::ClientInfo { .. }
+            | DerpFrame::ServerInfo { .. }
+            | DerpFrame::ServerKey { .. }
+            | DerpFrame::RecvPacket { .. }
+            | DerpFrame::PeerGone { .. } => Vec::new(),
+        }
+    }
+
+    /// Removes a disconnected client connection from the relay table.
+    pub fn disconnect_conn(&mut self, conn_id: u64) -> Option<[u8; 32]> {
+        let key = self.conn_to_key.remove(&conn_id)?;
+        self.clients.remove(&key);
+        Some(key)
+    }
+
+    /// Sweeps clients whose `last_seen_ms` is older than `idle_timeout_ms`.
+    pub fn sweep_idle(&mut self, now_ms: u64, idle_timeout_ms: u64) -> Vec<DerpAction> {
+        let stale: Vec<([u8; 32], u64)> = self
+            .clients
+            .iter()
+            .filter(|(_, c)| now_ms.saturating_sub(c.last_seen_ms) >= idle_timeout_ms)
+            .map(|(k, c)| (*k, c.conn_id))
+            .collect();
+        let mut actions = Vec::with_capacity(stale.len());
+        for (k, cid) in stale {
+            self.clients.remove(&k);
+            self.conn_to_key.remove(&cid);
+            actions.push(DerpAction::CloseConn(cid));
+        }
+        actions
+    }
+}
+
+// ============================================================================
+// Headscale Admin REST JSON Router (`/api/v1/tailnet/*`)
+// ============================================================================
+
+/// HTTP JSON response returned by [`TailnetCoordinator::handle_admin_request`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminApiResponse {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: String,
+}
+
+impl AdminApiResponse {
+    pub fn ok_json(body: String) -> Self {
+        Self {
+            status: 200,
+            content_type: "application/json",
+            body,
+        }
+    }
+
+    pub fn created_json(body: String) -> Self {
+        Self {
+            status: 201,
+            content_type: "application/json",
+            body,
+        }
+    }
+
+    pub fn err_json(status: u16, message: &str) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body: format!("{{\"error\":\"{}\"}}", json_escape(message)),
+        }
+    }
+}
+
+impl TailnetCoordinator {
+    /// Returns all registered nodes across all tailnets.
+    pub fn nodes(&self) -> Vec<&TailnetNode> {
+        self.nodes.values().collect()
+    }
+
+    /// Creates a new Headscale pre-authentication key for `tailnet` / `user`.
+    pub fn create_preauth_key(
+        &mut self,
+        tailnet: &str,
+        user: impl Into<String>,
+        reusable: bool,
+        ephemeral: bool,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<PreAuthKey, CoordError> {
+        let tailnet = normalize_domain(tailnet);
+        if tailnet.is_empty() {
+            return Err(CoordError::EmptyTailnet);
+        }
+        let user = user.into();
+        let id = self.next_preauth_id;
+        self.next_preauth_id = self.next_preauth_id.saturating_add(1);
+        let seed = format!("preauth|{tailnet}|{user}|{id}|{now_ms}");
+        let digest = sex_http::tls13_trust_hsts::sha256(seed.as_bytes());
+        let mut hex = String::with_capacity(48);
+        for b in &digest[..24] {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        let pak = PreAuthKey {
+            id,
+            key: format!("tskey-auth-{hex}"),
+            tailnet,
+            user,
+            reusable,
+            ephemeral,
+            used: false,
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+        };
+        self.preauth_keys.insert(id, pak.clone());
+        Ok(pak)
+    }
+
+    pub fn list_preauth_keys(&self) -> Vec<&PreAuthKey> {
+        self.preauth_keys.values().collect()
+    }
+
+    pub fn expire_preauth_key(&mut self, id: u64) -> bool {
+        self.preauth_keys.remove(&id).is_some()
+    }
+
+    /// Validates and (if non-reusable) consumes a pre-auth key.
+    pub fn consume_preauth_key(&mut self, key: &str, now_ms: u64) -> Option<PreAuthKey> {
+        let found_id = self
+            .preauth_keys
+            .iter()
+            .find(|(_, p)| p.key == key && p.expires_at_ms > now_ms && (!p.used || p.reusable))
+            .map(|(id, _)| *id)?;
+        let pak = self.preauth_keys.get_mut(&found_id)?;
+        pak.used = true;
+        Some(pak.clone())
+    }
+
+    /// Headscale Admin REST JSON router for Leeloo Multipass & `sex-ops`.
+    ///
+    /// Supported endpoints:
+    /// - `GET /api/v1/tailnet/nodes` (optional `?tailnet=<name>`)
+    /// - `POST /api/v1/tailnet/nodes`
+    /// - `DELETE /api/v1/tailnet/nodes/<id>`
+    /// - `GET /api/v1/tailnet/routes`
+    /// - `POST /api/v1/tailnet/routes`
+    /// - `GET /api/v1/tailnet/acls`
+    /// - `PUT /api/v1/tailnet/acls` / `POST /api/v1/tailnet/acls`
+    /// - `GET /api/v1/tailnet/preauth`
+    /// - `POST /api/v1/tailnet/preauth`
+    /// - `DELETE /api/v1/tailnet/preauth/<id>`
+    /// - `GET /api/v1/tailnet/derp`
+    /// - `POST /api/v1/tailnet/derp`
+    /// - `DELETE /api/v1/tailnet/derp/<region_id>`
+    pub fn handle_admin_request(
+        &mut self,
+        method: &str,
+        raw_path: &str,
+        body: &str,
+        now_ms: u64,
+    ) -> AdminApiResponse {
+        let (path, query) = raw_path
+            .split_once('?')
+            .map(|(p, q)| (p, Some(q)))
+            .unwrap_or((raw_path, None));
+        let path = path.trim_end_matches('/');
+
+        match (method, path) {
+            ("GET", "/api/v1/tailnet/nodes") => {
+                let filter_tailnet = query.and_then(|q| {
+                    q.split('&')
+                        .find_map(|kv| kv.strip_prefix("tailnet="))
+                        .map(normalize_domain)
+                });
+                let items: Vec<String> = self
+                    .nodes
+                    .values()
+                    .filter(|n| filter_tailnet.as_ref().is_none_or(|t| &n.tailnet == t))
+                    .map(node_to_json)
+                    .collect();
+                AdminApiResponse::ok_json(format!("{{\"nodes\":[{}]}}", items.join(",")))
+            }
+            ("POST", "/api/v1/tailnet/nodes") => {
+                let tailnet = json_str(body, "tailnet").unwrap_or_else(|| "primary".to_string());
+                let name = match json_str(body, "name") {
+                    Some(n) if !n.is_empty() => n,
+                    _ => return AdminApiResponse::err_json(400, "missing node name"),
+                };
+                let user = json_str(body, "user").unwrap_or_else(|| "admin@sexos".to_string());
+                let home_derp = json_u64(body, "home_derp").unwrap_or(900) as u16;
+                let pubkey = match json_str(body, "wg_public_key") {
+                    Some(hex) => match parse_hex_32(&hex) {
+                        Some(k) => k,
+                        None => return AdminApiResponse::err_json(400, "invalid wg_public_key hex"),
+                    },
+                    None => {
+                        let seed = format!("wg|{tailnet}|{name}|{now_ms}");
+                        sex_http::tls13_trust_hsts::sha256(seed.as_bytes())
+                    }
+                };
+                match self.register_node(
+                    &tailnet,
+                    &name,
+                    user,
+                    Vec::new(),
+                    pubkey,
+                    Vec::new(),
+                    home_derp,
+                    now_ms,
+                ) {
+                    Ok(node) => AdminApiResponse::created_json(node_to_json(&node)),
+                    Err(e) => AdminApiResponse::err_json(400, &format!("{e:?}")),
+                }
+            }
+            ("DELETE", p) if p.starts_with("/api/v1/tailnet/nodes/") => {
+                let id_str = &p["/api/v1/tailnet/nodes/".len()..];
+                let Ok(id) = id_str.parse::<u64>() else {
+                    return AdminApiResponse::err_json(400, "invalid node id");
+                };
+                if self.remove_node(id).is_some() {
+                    AdminApiResponse::ok_json(format!("{{\"deleted\":true,\"id\":{id}}}"))
+                } else {
+                    AdminApiResponse::err_json(404, "node not found")
+                }
+            }
+            ("GET", "/api/v1/tailnet/routes") => {
+                let mut entries = Vec::new();
+                for n in self.nodes.values() {
+                    let adv: Vec<String> = n.advertised_routes.iter().map(cidr_to_json).collect();
+                    let app: Vec<String> = n.approved_routes.iter().map(cidr_to_json).collect();
+                    entries.push(format!(
+                        "{{\"node_id\":{},\"name\":\"{}\",\"tailnet\":\"{}\",\"advertised\":[{}],\"approved\":[{}]}}",
+                        n.id,
+                        json_escape(&n.name),
+                        json_escape(&n.tailnet),
+                        adv.join(","),
+                        app.join(",")
+                    ));
+                }
+                AdminApiResponse::ok_json(format!("{{\"routes\":[{}]}}", entries.join(",")))
+            }
+            ("POST", "/api/v1/tailnet/routes") => {
+                let Some(node_id) = json_u64(body, "node_id") else {
+                    return AdminApiResponse::err_json(400, "missing node_id");
+                };
+                let Some(cidr_str) = json_str(body, "cidr") else {
+                    return AdminApiResponse::err_json(400, "missing cidr");
+                };
+                let Some(cidr) = parse_cidr_v4(&cidr_str) else {
+                    return AdminApiResponse::err_json(400, "invalid cidr");
+                };
+                match self.approve_routes(node_id, vec![cidr]) {
+                    Ok(()) => AdminApiResponse::ok_json(format!(
+                        "{{\"approved\":true,\"node_id\":{},\"cidr\":{}}}",
+                        node_id,
+                        cidr_to_json(&cidr)
+                    )),
+                    Err(CoordError::NodeNotFound(_)) => {
+                        AdminApiResponse::err_json(404, "node not found")
+                    }
+                    Err(e) => AdminApiResponse::err_json(400, &format!("{e:?}")),
+                }
+            }
+            ("GET", "/api/v1/tailnet/acls") => {
+                let mut entries = Vec::new();
+                for (tn, pol) in &self.policies {
+                    entries.push(format!(
+                        "{{\"tailnet\":\"{}\",\"groups\":{},\"rules\":{}}}",
+                        json_escape(tn),
+                        pol.groups.len(),
+                        pol.rules.len()
+                    ));
+                }
+                AdminApiResponse::ok_json(format!("{{\"acls\":[{}]}}", entries.join(",")))
+            }
+            ("PUT" | "POST", "/api/v1/tailnet/acls") => {
+                let tailnet = json_str(body, "tailnet").unwrap_or_else(|| "primary".to_string());
+                let mode = json_str(body, "mode").unwrap_or_else(|| "allow_all".to_string());
+                let policy = if mode == "deny_all" {
+                    AclPolicy::new()
+                } else {
+                    AclPolicy::allow_all()
+                };
+                self.set_policy(&tailnet, policy);
+                AdminApiResponse::ok_json(format!(
+                    "{{\"updated\":true,\"tailnet\":\"{}\",\"mode\":\"{}\"}}",
+                    json_escape(&tailnet),
+                    json_escape(&mode)
+                ))
+            }
+            ("GET", "/api/v1/tailnet/preauth") => {
+                let items: Vec<String> = self
+                    .preauth_keys
+                    .values()
+                    .map(preauth_to_json)
+                    .collect();
+                AdminApiResponse::ok_json(format!("{{\"preauth_keys\":[{}]}}", items.join(",")))
+            }
+            ("POST", "/api/v1/tailnet/preauth") => {
+                let tailnet = json_str(body, "tailnet").unwrap_or_else(|| "primary".to_string());
+                let user = json_str(body, "user").unwrap_or_else(|| "admin@sexos".to_string());
+                let reusable = json_bool(body, "reusable").unwrap_or(false);
+                let ephemeral = json_bool(body, "ephemeral").unwrap_or(false);
+                let ttl_secs = json_u64(body, "ttl_secs").unwrap_or(3600);
+                match self.create_preauth_key(
+                    &tailnet,
+                    user,
+                    reusable,
+                    ephemeral,
+                    now_ms,
+                    ttl_secs.saturating_mul(1000),
+                ) {
+                    Ok(pak) => AdminApiResponse::created_json(preauth_to_json(&pak)),
+                    Err(e) => AdminApiResponse::err_json(400, &format!("{e:?}")),
+                }
+            }
+            ("DELETE", p) if p.starts_with("/api/v1/tailnet/preauth/") => {
+                let id_str = &p["/api/v1/tailnet/preauth/".len()..];
+                let Ok(id) = id_str.parse::<u64>() else {
+                    return AdminApiResponse::err_json(400, "invalid preauth key id");
+                };
+                if self.expire_preauth_key(id) {
+                    AdminApiResponse::ok_json(format!("{{\"expired\":true,\"id\":{id}}}"))
+                } else {
+                    AdminApiResponse::err_json(404, "preauth key not found")
+                }
+            }
+            ("GET", "/api/v1/tailnet/derp") => {
+                let mut regions = Vec::new();
+                for r in self.derp_map.regions.values() {
+                    let nodes: Vec<String> = r
+                        .nodes
+                        .iter()
+                        .map(|n| {
+                            format!(
+                                "{{\"name\":\"{}\",\"hostname\":\"{}\",\"ipv4\":\"{}.{}.{}.{}\",\"stun_port\":{},\"derp_port\":{}}}",
+                                json_escape(&n.name),
+                                json_escape(&n.hostname),
+                                n.ipv4[0], n.ipv4[1], n.ipv4[2], n.ipv4[3],
+                                n.stun_port,
+                                n.derp_port
+                            )
+                        })
+                        .collect();
+                    regions.push(format!(
+                        "{{\"region_id\":{},\"region_code\":\"{}\",\"region_name\":\"{}\",\"nodes\":[{}]}}",
+                        r.region_id,
+                        json_escape(&r.region_code),
+                        json_escape(&r.region_name),
+                        nodes.join(",")
+                    ));
+                }
+                AdminApiResponse::ok_json(format!("{{\"regions\":[{}]}}", regions.join(",")))
+            }
+            ("POST", "/api/v1/tailnet/derp") => {
+                let Some(region_id) = json_u64(body, "region_id") else {
+                    return AdminApiResponse::err_json(400, "missing region_id");
+                };
+                let region_code =
+                    json_str(body, "region_code").unwrap_or_else(|| format!("r{region_id}"));
+                let region_name =
+                    json_str(body, "region_name").unwrap_or_else(|| region_code.clone());
+                let hostname =
+                    json_str(body, "hostname").unwrap_or_else(|| "derp.zima.lan".to_string());
+                let ipv4 = json_str(body, "ipv4")
+                    .and_then(|s| parse_ipv4(&s))
+                    .unwrap_or([127, 0, 0, 1]);
+                let stun_port = json_u64(body, "stun_port").unwrap_or(3478) as u16;
+                let derp_port = json_u64(body, "derp_port").unwrap_or(443) as u16;
+
+                let region = DerpRegion {
+                    region_id: region_id as u16,
+                    region_code: region_code.clone(),
+                    region_name: region_name.clone(),
+                    nodes: vec![DerpNode {
+                        name: format!("{region_code}-1"),
+                        hostname,
+                        ipv4,
+                        stun_port,
+                        derp_port,
+                    }],
+                };
+                self.derp_map.upsert_region(region);
+                AdminApiResponse::created_json(format!(
+                    "{{\"upserted\":true,\"region_id\":{},\"region_code\":\"{}\"}}",
+                    region_id,
+                    json_escape(&region_code)
+                ))
+            }
+            ("DELETE", p) if p.starts_with("/api/v1/tailnet/derp/") => {
+                let id_str = &p["/api/v1/tailnet/derp/".len()..];
+                let Ok(rid) = id_str.parse::<u16>() else {
+                    return AdminApiResponse::err_json(400, "invalid region_id");
+                };
+                if self.derp_map.remove_region(rid) {
+                    AdminApiResponse::ok_json(format!("{{\"deleted\":true,\"region_id\":{rid}}}"))
+                } else {
+                    AdminApiResponse::err_json(404, "derp region not found")
+                }
+            }
+            _ => AdminApiResponse::err_json(404, "unknown tailnet admin endpoint"),
+        }
+    }
+}
+
+fn node_to_json(n: &TailnetNode) -> String {
+    let tags: Vec<String> = n
+        .tags
+        .iter()
+        .map(|t| format!("\"{}\"", json_escape(t)))
+        .collect();
+    let approved: Vec<String> = n.approved_routes.iter().map(cidr_to_json).collect();
+    format!(
+        "{{\"id\":{},\"tailnet\":\"{}\",\"name\":\"{}\",\"fqdn\":\"{}\",\"user\":\"{}\",\"ipv4\":\"{}.{}.{}.{}\",\"home_derp\":{},\"online\":{},\"tags\":[{}],\"approved_routes\":[{}]}}",
+        n.id,
+        json_escape(&n.tailnet),
+        json_escape(&n.name),
+        json_escape(&n.magic_dns_name()),
+        json_escape(&n.user),
+        n.tailnet_ipv4[0], n.tailnet_ipv4[1], n.tailnet_ipv4[2], n.tailnet_ipv4[3],
+        n.home_derp,
+        n.online,
+        tags.join(","),
+        approved.join(",")
+    )
+}
+
+fn preauth_to_json(p: &PreAuthKey) -> String {
+    format!(
+        "{{\"id\":{},\"key\":\"{}\",\"tailnet\":\"{}\",\"user\":\"{}\",\"reusable\":{},\"ephemeral\":{},\"used\":{},\"expires_at_ms\":{}}}",
+        p.id,
+        json_escape(&p.key),
+        json_escape(&p.tailnet),
+        json_escape(&p.user),
+        p.reusable,
+        p.ephemeral,
+        p.used,
+        p.expires_at_ms
+    )
+}
+
+fn cidr_to_json(c: &CidrV4) -> String {
+    format!(
+        "\"{}.{}.{}.{}/{}\"",
+        c.network[0], c.network[1], c.network[2], c.network[3], c.prefix_len
+    )
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn find_json_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = body.find(&needle)?;
+    let rest = body[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    Some(rest)
+}
+
+fn json_str(body: &str, key: &str) -> Option<String> {
+    let rest = find_json_field(body, key)?;
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn json_u64(body: &str, key: &str) -> Option<u64> {
+    let rest = find_json_field(body, key)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn json_bool(body: &str, key: &str) -> Option<bool> {
+    let rest = find_json_field(body, key)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut parts = s.trim().split('.');
+    let a = parts.next()?.parse::<u8>().ok()?;
+    let b = parts.next()?.parse::<u8>().ok()?;
+    let c = parts.next()?.parse::<u8>().ok()?;
+    let d = parts.next()?.parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some([a, b, c, d])
+}
+
+fn parse_cidr_v4(s: &str) -> Option<CidrV4> {
+    let (ip_str, pfx_str) = s.trim().split_once('/')?;
+    let ip = parse_ipv4(ip_str)?;
+    let pfx: u8 = pfx_str.parse().ok()?;
+    if pfx > 32 {
+        return None;
+    }
+    Some(CidrV4::new(ip, pfx))
+}
+
+fn parse_hex_32(s: &str) -> Option<[u8; 32]> {
+    let s = s.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }

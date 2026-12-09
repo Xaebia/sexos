@@ -24,6 +24,7 @@ members = [
     "servers/sext",
     "servers/cufflinks",
     "servers/sexgpu-nv",
+    "servers/sex-edge",
     "apps/sexdrive",
     "apps/kaleidoscope",
     "apps/hello",
