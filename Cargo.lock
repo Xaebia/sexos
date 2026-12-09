@@ -8194,6 +8194,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-media-srv"
+version = "0.1.0"
+dependencies = [
+ "sex-ebook",
+ "sex-episodes",
+ "sex-xml",
+]
+
+[[package]]
 name = "sex-mesh"
 version = "0.1.0"
 dependencies = [
