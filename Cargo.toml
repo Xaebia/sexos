@@ -280,6 +280,7 @@ members = [
     "apps/brootlite",
     "crates/tether-proto",
     "tools/tether-bridge",
+    "tools/sex-migrate",
     "apps/tether",
     "crates/sex-hotswap",
     "crates/sex-ops",
