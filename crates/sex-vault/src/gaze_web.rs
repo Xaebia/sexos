@@ -30,7 +30,84 @@ pub enum VariantKind {
     Thumbnail,
     Preview,
     Webp,
+    Avif,
     HevcTranscode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Webp,
+    Avif,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub fn ext(&self) -> &'static str {
+        match self {
+            Self::Webp => "webp",
+            Self::Avif => "avif",
+            Self::Jpeg => "jpg",
+        }
+    }
+
+    pub fn mime(&self) -> &'static str {
+        match self {
+            Self::Webp => "image/webp",
+            Self::Avif => "image/avif",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+}
+
+/// Deterministic thumbnail/preview cache descriptor for WebP/AVIF edge caching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThumbnailCacheDescriptor {
+    pub asset_id: u64,
+    pub kind: VariantKind,
+    pub format: ImageFormat,
+    pub width: u32,
+    pub height: u32,
+    pub cache_key: String,
+    pub etag: String,
+}
+
+/// CLIP image/text embedding vector stored for cosine-similarity smart search.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipEmbedding {
+    pub asset_id: u64,
+    pub model: String,
+    pub vector: Vec<f32>,
+}
+
+/// Ranked smart search hit (higher `score` = closer cosine similarity in `[-1.0, 1.0]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmartSearchHit {
+    pub asset_id: u64,
+    pub score: f32,
+}
+
+/// Face cluster representing a grouped person across multiple photos.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceCluster {
+    pub id: u64,
+    pub name: Option<String>,
+    pub thumbnail_asset_id: Option<u64>,
+    pub centroid: Vec<f32>,
+    pub asset_ids: Vec<u64>,
+    pub hidden: bool,
+}
+
+/// Multipass share link attached to a Gaze photo album.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedAlbumLink {
+    pub token: String,
+    pub album_id: u64,
+    pub created_by: String,
+    pub allow_upload: bool,
+    pub allow_download: bool,
+    pub created_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+    pub revoked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,8 +283,16 @@ pub struct GazeWebIndex {
     /// `checksum_sha256` -> `asset_id` for O(log N) content-addressed dedup.
     by_checksum: BTreeMap<String, u64>,
     albums: BTreeMap<u64, Album>,
+    /// CLIP visual embeddings keyed by `asset_id`.
+    embeddings: BTreeMap<u64, ClipEmbedding>,
+    /// Face recognition clusters (`person_id` -> `FaceCluster`).
+    face_clusters: BTreeMap<u64, FaceCluster>,
+    /// Multipass shared album links (`token` -> `SharedAlbumLink`).
+    shared_albums: BTreeMap<String, SharedAlbumLink>,
     next_asset_id: u64,
     next_album_id: u64,
+    next_person_id: u64,
+    next_share_seq: u64,
 }
 
 impl GazeWebIndex {
@@ -559,6 +644,616 @@ impl GazeWebIndex {
         results.sort_by(|a, b| b.timeline_ms().cmp(&a.timeline_ms()).then_with(|| b.id.cmp(&a.id)));
         results
     }
+
+    // -----------------------------------------------------------------------
+    // Thumbnail & Preview Variant Descriptors (WebP / AVIF Cache Keys)
+    // -----------------------------------------------------------------------
+
+    /// Compute deterministic thumbnail/preview/original cache descriptors (WebP & AVIF)
+    /// preserving the source aspect ratio.
+    pub fn plan_thumbnail_variants(&self, asset_id: u64) -> Option<Vec<ThumbnailCacheDescriptor>> {
+        let asset = self.assets.get(&asset_id)?;
+        let prefix = if asset.checksum_sha256.len() >= 16 {
+            &asset.checksum_sha256[..16]
+        } else {
+            asset.checksum_sha256.as_str()
+        };
+        let src_w = asset.exif.width.max(1);
+        let src_h = asset.exif.height.max(1);
+
+        let scale_fit = |max_edge: u32| -> (u32, u32) {
+            if src_w <= max_edge && src_h <= max_edge {
+                return (src_w, src_h);
+            }
+            if src_w >= src_h {
+                let h = ((src_h as u64 * max_edge as u64) / src_w as u64).max(1) as u32;
+                (max_edge, h)
+            } else {
+                let w = ((src_w as u64 * max_edge as u64) / src_h as u64).max(1) as u32;
+                (w, max_edge)
+            }
+        };
+
+        let (tw, th) = scale_fit(256);
+        let (pw, ph) = scale_fit(1440);
+
+        Some(alloc::vec![
+            ThumbnailCacheDescriptor {
+                asset_id,
+                kind: VariantKind::Thumbnail,
+                format: ImageFormat::Webp,
+                width: tw,
+                height: th,
+                cache_key: format!("gaze/cache/thumb/{prefix}_{tw}x{th}.webp"),
+                etag: format!("\"{prefix}-thumb-webp\""),
+            },
+            ThumbnailCacheDescriptor {
+                asset_id,
+                kind: VariantKind::Avif,
+                format: ImageFormat::Avif,
+                width: tw,
+                height: th,
+                cache_key: format!("gaze/cache/thumb/{prefix}_{tw}x{th}.avif"),
+                etag: format!("\"{prefix}-thumb-avif\""),
+            },
+            ThumbnailCacheDescriptor {
+                asset_id,
+                kind: VariantKind::Preview,
+                format: ImageFormat::Webp,
+                width: pw,
+                height: ph,
+                cache_key: format!("gaze/cache/preview/{prefix}_{pw}x{ph}.webp"),
+                etag: format!("\"{prefix}-preview-webp\""),
+            },
+            ThumbnailCacheDescriptor {
+                asset_id,
+                kind: VariantKind::Original,
+                format: ImageFormat::Jpeg,
+                width: src_w,
+                height: src_h,
+                cache_key: asset
+                    .variant(VariantKind::Original)
+                    .map(|v| v.storage_key.clone())
+                    .unwrap_or_else(|| format!("gaze/orig/{prefix}")),
+                etag: format!("\"{prefix}-orig\""),
+            },
+        ])
+    }
+
+    // -----------------------------------------------------------------------
+    // CLIP Embedding Cosine-Similarity Smart Search Index
+    // -----------------------------------------------------------------------
+
+    pub fn index_embedding(&mut self, asset_id: u64, model: &str, vector: Vec<f32>) -> bool {
+        if !self.assets.contains_key(&asset_id) || vector.is_empty() {
+            return false;
+        }
+        self.embeddings.insert(
+            asset_id,
+            ClipEmbedding {
+                asset_id,
+                model: String::from(model),
+                vector,
+            },
+        );
+        true
+    }
+
+    pub fn embedding_count(&self) -> usize {
+        self.embeddings.len()
+    }
+
+    /// Rank non-trashed assets by CLIP cosine similarity against `query_vector`.
+    pub fn smart_search(
+        &self,
+        query_vector: &[f32],
+        top_k: usize,
+        min_score: f32,
+    ) -> Vec<SmartSearchHit> {
+        if query_vector.is_empty() || top_k == 0 {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for (asset_id, emb) in &self.embeddings {
+            if let Some(asset) = self.assets.get(asset_id) {
+                if asset.trashed {
+                    continue;
+                }
+            }
+            if emb.vector.len() != query_vector.len() {
+                continue;
+            }
+            let score = cosine_similarity(query_vector, &emb.vector);
+            if score >= min_score {
+                hits.push(SmartSearchHit {
+                    asset_id: *asset_id,
+                    score,
+                });
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(core::cmp::Ordering::Equal)
+                .then_with(|| a.asset_id.cmp(&b.asset_id))
+        });
+        hits.truncate(top_k);
+        hits
+    }
+
+    // -----------------------------------------------------------------------
+    // Face-Cluster Grouping (`/api/people`)
+    // -----------------------------------------------------------------------
+
+    /// Assign a detected face embedding on `asset_id` to the closest existing cluster
+    /// above `similarity_threshold`, or create a new [`FaceCluster`].
+    pub fn assign_face_embedding(
+        &mut self,
+        asset_id: u64,
+        face_vector: Vec<f32>,
+        similarity_threshold: f32,
+    ) -> Option<u64> {
+        if !self.assets.contains_key(&asset_id) || face_vector.is_empty() {
+            return None;
+        }
+        let mut best: Option<(u64, f32)> = None;
+        for (pid, cluster) in &self.face_clusters {
+            if cluster.centroid.len() == face_vector.len() {
+                let sim = cosine_similarity(&face_vector, &cluster.centroid);
+                if sim >= similarity_threshold && best.map_or(true, |(_, bs)| sim > bs) {
+                    best = Some((*pid, sim));
+                }
+            }
+        }
+
+        if let Some((pid, _)) = best {
+            let cluster = self.face_clusters.get_mut(&pid)?;
+            let n = cluster.asset_ids.len() as f32;
+            for (c, v) in cluster.centroid.iter_mut().zip(face_vector.iter()) {
+                *c = (*c * n + *v) / (n + 1.0);
+            }
+            if !cluster.asset_ids.contains(&asset_id) {
+                cluster.asset_ids.push(asset_id);
+            }
+            if let Some(name) = cluster.name.clone() {
+                self.add_person(asset_id, &name);
+            }
+            Some(pid)
+        } else {
+            self.next_person_id += 1;
+            let pid = self.next_person_id;
+            self.face_clusters.insert(
+                pid,
+                FaceCluster {
+                    id: pid,
+                    name: None,
+                    thumbnail_asset_id: Some(asset_id),
+                    centroid: face_vector,
+                    asset_ids: alloc::vec![asset_id],
+                    hidden: false,
+                },
+            );
+            Some(pid)
+        }
+    }
+
+    pub fn name_person(&mut self, person_id: u64, name: &str) -> bool {
+        let Some(cluster) = self.face_clusters.get_mut(&person_id) else {
+            return false;
+        };
+        cluster.name = Some(String::from(name));
+        let aids = cluster.asset_ids.clone();
+        for aid in aids {
+            self.add_person(aid, name);
+        }
+        true
+    }
+
+    pub fn merge_people(&mut self, primary_id: u64, secondary_id: u64) -> bool {
+        if primary_id == secondary_id || !self.face_clusters.contains_key(&primary_id) {
+            return false;
+        }
+        let Some(sec) = self.face_clusters.remove(&secondary_id) else {
+            return false;
+        };
+        let pri = self.face_clusters.get_mut(&primary_id).unwrap();
+        for aid in sec.asset_ids {
+            if !pri.asset_ids.contains(&aid) {
+                pri.asset_ids.push(aid);
+            }
+        }
+        if pri.name.is_none() {
+            pri.name = sec.name;
+        }
+        true
+    }
+
+    pub fn list_people(&self) -> Vec<&FaceCluster> {
+        self.face_clusters.values().filter(|c| !c.hidden).collect()
+    }
+
+    pub fn person_count(&self) -> usize {
+        self.face_clusters.len()
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared Albums with Multipass Links
+    // -----------------------------------------------------------------------
+
+    pub fn create_album_share_link(
+        &mut self,
+        album_id: u64,
+        created_by: &str,
+        allow_upload: bool,
+        allow_download: bool,
+        now_ms: u64,
+        expires_at_ms: Option<u64>,
+    ) -> Option<SharedAlbumLink> {
+        let album = self.albums.get_mut(&album_id)?;
+        album.shared = true;
+        self.next_share_seq += 1;
+        let hash = sha256_hex(
+            format!(
+                "gaze-album:{}:{}:{}:{}",
+                album_id, created_by, now_ms, self.next_share_seq
+            )
+            .as_bytes(),
+        );
+        let token = format!("mp_album_{}", &hash[..20]);
+        let link = SharedAlbumLink {
+            token: token.clone(),
+            album_id,
+            created_by: String::from(created_by),
+            allow_upload,
+            allow_download,
+            created_at_ms: now_ms,
+            expires_at_ms,
+            revoked: false,
+        };
+        self.shared_albums.insert(token, link.clone());
+        Some(link)
+    }
+
+    pub fn resolve_album_share(&self, token: &str, now_ms: u64) -> Option<(&SharedAlbumLink, &Album)> {
+        let link = self.shared_albums.get(token)?;
+        if link.revoked {
+            return None;
+        }
+        if let Some(exp) = link.expires_at_ms {
+            if now_ms > exp {
+                return None;
+            }
+        }
+        let album = self.albums.get(&link.album_id)?;
+        Some((link, album))
+    }
+
+    pub fn revoke_album_share(&mut self, token: &str) -> bool {
+        if let Some(link) = self.shared_albums.get_mut(token) {
+            link.revoked = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Immich-Compatible Mobile Upload / Sync / Smart-Search HTTP API
+    // -----------------------------------------------------------------------
+
+    pub fn handle_api(
+        &mut self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: &str,
+        now_ms: u64,
+    ) -> (u16, String) {
+        use crate::quil_cloud::{json_get_str, json_get_u64, query_param};
+
+        let m = method.to_ascii_uppercase();
+        let p = path.trim_end_matches('/');
+
+        if p == "/api/assets" {
+            return match m.as_str() {
+                "GET" => {
+                    let mut out = String::from("{\"assets\":[");
+                    let mut first = true;
+                    for a in self.assets.values().filter(|a| !a.trashed) {
+                        if !first {
+                            out.push(',');
+                        }
+                        first = false;
+                        let _ = write!(
+                            out,
+                            "{{\"id\":{},\"filename\":\"{}\",\"mime\":\"{}\",\"bytes\":{},\"takenAtMs\":{},\"favorite\":{},\"checksum\":\"{}\"}}",
+                            a.id,
+                            json_escape(&a.original_filename),
+                            json_escape(&a.mime_type),
+                            a.bytes,
+                            a.timeline_ms(),
+                            a.favorite,
+                            json_escape(&a.checksum_sha256)
+                        );
+                    }
+                    out.push_str("]}");
+                    (200, out)
+                }
+                "POST" => {
+                    let owner =
+                        json_get_str(body, "owner_id").unwrap_or_else(|| String::from("mobile"));
+                    let filename = json_get_str(body, "filename")
+                        .unwrap_or_else(|| format!("IMG_{now_ms}.jpg"));
+                    let device_id =
+                        json_get_str(body, "device_asset_id").unwrap_or_else(|| filename.clone());
+                    let mime = json_get_str(body, "mime_type")
+                        .unwrap_or_else(|| String::from("image/jpeg"));
+                    let checksum = json_get_str(body, "checksum");
+                    let bytes = json_get_u64(body, "bytes").unwrap_or(body.len() as u64);
+                    let width = json_get_u64(body, "width").unwrap_or(1920) as u32;
+                    let height = json_get_u64(body, "height").unwrap_or(1080) as u32;
+                    let storage_key = format!("photos/{owner}/{filename}");
+                    let outcome = self.ingest_asset(
+                        IngestAssetRequest {
+                            owner_id: owner,
+                            device_asset_id: device_id,
+                            original_filename: filename,
+                            mime_type: mime,
+                            kind: MediaKind::Photo,
+                            storage_key,
+                            bytes,
+                            checksum_sha256: checksum,
+                            uploaded_at_ms: now_ms,
+                            exif: ExifMetadata {
+                                taken_at_ms: Some(now_ms),
+                                width,
+                                height,
+                                ..ExifMetadata::default()
+                            },
+                            people: Vec::new(),
+                            tags: Vec::new(),
+                        },
+                        Some(body.as_bytes()),
+                    );
+                    match outcome {
+                        IngestOutcome::Created(id) => {
+                            (201, format!("{{\"id\":\"{id}\",\"status\":\"created\"}}"))
+                        }
+                        IngestOutcome::Duplicate(id) => {
+                            (200, format!("{{\"id\":\"{id}\",\"status\":\"duplicate\"}}"))
+                        }
+                    }
+                }
+                _ => (405, String::from("{\"error\":\"method_not_allowed\"}")),
+            };
+        }
+
+        if p == "/api/timeline/buckets" && m == "GET" {
+            let gran = match query_param(query, "size") {
+                Some("DAY") | Some("day") => BucketGranularity::Day,
+                _ => BucketGranularity::Month,
+            };
+            let buckets = self.timeline_buckets(None, gran, false);
+            return (200, timeline_buckets_json(&buckets));
+        }
+
+        if let Some(rest) = p.strip_prefix("/api/assets/") {
+            if let Some(id_str) = rest.strip_suffix("/thumbnail") {
+                if let Ok(aid) = id_str.parse::<u64>() {
+                    if let Some(vars) = self.plan_thumbnail_variants(aid) {
+                        let mut out = String::from("{\"variants\":[");
+                        for (i, v) in vars.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            let _ = write!(
+                                out,
+                                "{{\"format\":\"{}\",\"width\":{},\"height\":{},\"cacheKey\":\"{}\",\"etag\":{}}}",
+                                v.format.ext(),
+                                v.width,
+                                v.height,
+                                json_escape(&v.cache_key),
+                                v.etag
+                            );
+                        }
+                        out.push_str("]}");
+                        return (200, out);
+                    }
+                    return (404, String::from("{\"error\":\"asset_not_found\"}"));
+                }
+            }
+        }
+
+        if p == "/api/search/smart" && m == "POST" {
+            let top_k = json_get_u64(body, "limit").unwrap_or(20) as usize;
+            if let Some(vec_vals) = parse_f32_array(body, "embedding") {
+                let hits = self.smart_search(&vec_vals, top_k, -1.0);
+                let mut out = String::from("{\"assets\":[");
+                for (i, h) in hits.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{{\"id\":{},\"score\":{:.4}}}", h.asset_id, h.score);
+                }
+                out.push_str("]}");
+                return (200, out);
+            }
+            let text_q = json_get_str(body, "query");
+            let found = self.search(&SearchQuery {
+                text: text_q,
+                ..SearchQuery::default()
+            });
+            let mut out = String::from("{\"assets\":[");
+            for (i, a) in found.iter().take(top_k).enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"id\":{},\"filename\":\"{}\"}}",
+                    a.id,
+                    json_escape(&a.original_filename)
+                );
+            }
+            out.push_str("]}");
+            return (200, out);
+        }
+
+        if p == "/api/people" && m == "GET" {
+            let mut out = String::from("{\"people\":[");
+            for (i, c) in self.list_people().iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let name = c.name.as_deref().unwrap_or("Unnamed");
+                let _ = write!(
+                    out,
+                    "{{\"id\":{},\"name\":\"{}\",\"assetCount\":{},\"thumbnailAssetId\":{}}}",
+                    c.id,
+                    json_escape(name),
+                    c.asset_ids.len(),
+                    c.thumbnail_asset_id.unwrap_or(0)
+                );
+            }
+            out.push_str("]}");
+            return (200, out);
+        }
+
+        if let Some(id_str) = p.strip_prefix("/api/people/") {
+            if m == "PUT" {
+                if let (Ok(pid), Some(name)) = (id_str.parse::<u64>(), json_get_str(body, "name")) {
+                    if self.name_person(pid, &name) {
+                        return (
+                            200,
+                            format!("{{\"id\":{pid},\"name\":\"{}\"}}", json_escape(&name)),
+                        );
+                    }
+                }
+                return (404, String::from("{\"error\":\"person_not_found\"}"));
+            }
+        }
+
+        if p == "/api/albums" {
+            return match m.as_str() {
+                "GET" => {
+                    let mut out = String::from("{\"albums\":[");
+                    for (i, a) in self.list_albums(None).iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        let _ = write!(
+                            out,
+                            "{{\"id\":{},\"name\":\"{}\",\"assetCount\":{},\"shared\":{}}}",
+                            a.id,
+                            json_escape(&a.name),
+                            a.asset_ids.len(),
+                            a.shared
+                        );
+                    }
+                    out.push_str("]}");
+                    (200, out)
+                }
+                "POST" => {
+                    let owner =
+                        json_get_str(body, "owner").unwrap_or_else(|| String::from("admin"));
+                    let name =
+                        json_get_str(body, "name").unwrap_or_else(|| String::from("New Album"));
+                    let desc = json_get_str(body, "description").unwrap_or_default();
+                    let id = self.create_album(&owner, &name, &desc, now_ms);
+                    (
+                        201,
+                        format!("{{\"id\":{id},\"name\":\"{}\"}}", json_escape(&name)),
+                    )
+                }
+                _ => (405, String::from("{\"error\":\"method_not_allowed\"}")),
+            };
+        }
+
+        if let Some(rest) = p.strip_prefix("/api/albums/") {
+            if let Some(id_str) = rest.strip_suffix("/share") {
+                if m == "POST" {
+                    if let Ok(aid) = id_str.parse::<u64>() {
+                        let by = json_get_str(body, "created_by")
+                            .unwrap_or_else(|| String::from("admin"));
+                        let ttl = json_get_u64(body, "ttl_ms").map(|t| now_ms.saturating_add(t));
+                        if let Some(link) =
+                            self.create_album_share_link(aid, &by, false, true, now_ms, ttl)
+                        {
+                            return (
+                                201,
+                                format!(
+                                    "{{\"token\":\"{}\",\"albumId\":{}}}",
+                                    json_escape(&link.token),
+                                    link.album_id
+                                ),
+                            );
+                        }
+                    }
+                    return (404, String::from("{\"error\":\"album_not_found\"}"));
+                }
+            }
+        }
+
+        (404, String::from("{\"error\":\"not_found\"}"))
+    }
+}
+
+/// Pure `#![no_std]` square root via Newton-Raphson.
+fn sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut g = x * 0.5;
+    if g == 0.0 {
+        g = 1.0;
+    }
+    for _ in 0..16 {
+        g = 0.5 * (g + x / g);
+    }
+    g
+}
+
+/// Pure `#![no_std]` cosine similarity between two equal-length embedding vectors.
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut norm_a = 0.0f32;
+    let mut norm_b = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        norm_a += x * x;
+        norm_b += y * y;
+    }
+    let denom = sqrt_f32(norm_a) * sqrt_f32(norm_b);
+    if denom == 0.0 {
+        0.0
+    } else {
+        dot / denom
+    }
+}
+
+fn parse_f32_array(json: &str, key: &str) -> Option<Vec<f32>> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let after = &json[pos + needle.len()..];
+    let start = after.find('[')?;
+    let end = after[start + 1..].find(']')?;
+    let inner = &after[start + 1..start + 1 + end];
+    let mut out = Vec::new();
+    for tok in inner.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        out.push(t.parse::<f32>().ok()?);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -652,5 +1347,84 @@ mod tests {
         assert_eq!(b_with_arch.len(), 2);
         assert_eq!(b_with_arch[1].time_bucket, "2026-08-10");
         assert_eq!(b_with_arch[1].asset_ids, alloc::vec![a1]);
+    }
+
+    #[test]
+    fn thumbnails_clip_smart_search_face_clusters_and_shared_albums() {
+        let mut idx = GazeWebIndex::new();
+        let mk = |name: &str, w: u32, h: u32, len: u64| IngestAssetRequest {
+            owner_id: String::from("alice"),
+            device_asset_id: String::from(name),
+            original_filename: String::from(name),
+            mime_type: String::from("image/jpeg"),
+            kind: MediaKind::Photo,
+            storage_key: format!("photos/{name}"),
+            bytes: len,
+            checksum_sha256: None,
+            uploaded_at_ms: 10_000,
+            exif: ExifMetadata {
+                width: w,
+                height: h,
+                taken_at_ms: Some(10_000),
+                ..ExifMetadata::default()
+            },
+            people: Vec::new(),
+            tags: Vec::new(),
+        };
+
+        let p1 = b"img-sunset";
+        let p2 = b"img-mountain";
+        let IngestOutcome::Created(a1) =
+            idx.ingest_asset(mk("sunset.jpg", 4000, 2000, p1.len() as u64), Some(p1))
+        else {
+            panic!()
+        };
+        let IngestOutcome::Created(a2) =
+            idx.ingest_asset(mk("mountain.jpg", 3000, 4000, p2.len() as u64), Some(p2))
+        else {
+            panic!()
+        };
+
+        let vars = idx.plan_thumbnail_variants(a1).unwrap();
+        assert_eq!(vars.len(), 4);
+        assert_eq!(vars[0].width, 256);
+        assert_eq!(vars[0].height, 128);
+        assert!(vars[0].cache_key.ends_with(".webp"));
+        assert!(vars[1].cache_key.ends_with(".avif"));
+
+        assert!(idx.index_embedding(a1, "ViT-B-32", alloc::vec![1.0, 0.0, 0.0]));
+        assert!(idx.index_embedding(a2, "ViT-B-32", alloc::vec![0.0, 1.0, 0.0]));
+        let hits = idx.smart_search(&[0.95, 0.05, 0.0], 5, 0.5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].asset_id, a1);
+        assert!(hits[0].score > 0.99);
+
+        let c1 = idx.assign_face_embedding(a1, alloc::vec![0.9, 0.1, 0.0], 0.85).unwrap();
+        let c2 = idx.assign_face_embedding(a2, alloc::vec![0.92, 0.08, 0.0], 0.85).unwrap();
+        assert_eq!(c1, c2);
+        assert!(idx.name_person(c1, "Alice"));
+        assert_eq!(idx.list_people()[0].name.as_deref(), Some("Alice"));
+
+        let alb = idx.create_album("alice", "Summer 2026", "Trip", 11_000);
+        assert!(idx.add_to_album(alb, a1));
+        let share = idx
+            .create_album_share_link(alb, "alice", false, true, 12_000, Some(20_000))
+            .unwrap();
+        assert!(idx.resolve_album_share(&share.token, 15_000).is_some());
+        assert!(idx.resolve_album_share(&share.token, 25_000).is_none());
+
+        let (st, people_json) = idx.handle_api("GET", "/api/people", "", "", 15_000);
+        assert_eq!(st, 200);
+        assert!(people_json.contains("Alice"));
+
+        let (st, smart_json) = idx.handle_api(
+            "POST",
+            "/api/search/smart",
+            "",
+            r#"{"embedding":[1.0,0.0,0.0],"limit":5}"#,
+            15_000,
+        );
+        assert_eq!(st, 200);
+        assert!(smart_json.contains(&format!("\"id\":{a1}")));
     }
 }

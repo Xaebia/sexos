@@ -8496,6 +8496,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-vault-server"
+version = "0.1.0"
+dependencies = [
+ "sex-vault",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "sex-vcard"
 version = "0.1.0"
 

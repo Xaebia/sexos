@@ -14,9 +14,12 @@ extern crate alloc;
 
 pub mod dav;
 pub mod gaze_web;
+pub mod quil_cloud;
 pub mod s3;
+pub mod smb3;
 pub mod storage_health;
 mod util;
+pub mod webui;
 
 use alloc::vec::Vec;
 
@@ -33,9 +36,12 @@ pub struct VaultTelemetry {
     pub storage_severity: storage_health::HealthSeverity,
     pub active_alerts: usize,
     pub tracked_snapshots: usize,
+    pub quil_docs: usize,
+    pub quil_shares: usize,
+    pub smb3_sessions: usize,
 }
 
-/// Unified `sex-vault` engine facade combining all four subsystems.
+/// Unified `sex-vault` engine facade combining all subsystems.
 pub struct VaultEngine<S: s3::ObjectStorage> {
     pub s3: s3::S3Gateway<S>,
     pub gaze: gaze_web::GazeWebIndex,
@@ -43,6 +49,8 @@ pub struct VaultEngine<S: s3::ObjectStorage> {
     pub x9: dav::X9MountCoordinator,
     pub smart: storage_health::SmartMonitor,
     pub snapshots: storage_health::SnapshotScheduler,
+    pub quil: quil_cloud::QuilCloudEngine,
+    pub smb3: smb3::Smb3Server,
 }
 
 impl<S: s3::ObjectStorage> VaultEngine<S> {
@@ -59,6 +67,8 @@ impl<S: s3::ObjectStorage> VaultEngine<S> {
             x9: dav::X9MountCoordinator::new(),
             smart: storage_health::SmartMonitor::new(smart_thresholds),
             snapshots: storage_health::SnapshotScheduler::new(snapshot_policy),
+            quil: quil_cloud::QuilCloudEngine::default(),
+            smb3: smb3::Smb3Server::default(),
         }
     }
 
@@ -75,6 +85,9 @@ impl<S: s3::ObjectStorage> VaultEngine<S> {
             storage_severity: self.smart.fleet_severity(),
             active_alerts: self.smart.all_alerts().len(),
             tracked_snapshots: self.snapshots.snapshots().len(),
+            quil_docs: self.quil.doc_count(),
+            quil_shares: self.quil.share_count(),
+            smb3_sessions: self.smb3.active_session_count(),
         }
     }
 }
