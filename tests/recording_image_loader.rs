@@ -86,6 +86,12 @@ mod console_relay {
     pub fn not_started(_: usize) {}
 }
 mod fs_service {
+    pub mod image_cache {
+        pub fn get_path(_path: &[u8], _out: &mut [u8]) -> Option<Result<usize, ()>> { None }
+        pub fn put_path(_path: &[u8], _data: &[u8]) {}
+        pub fn get_store(_name: [u64; 2], _len: u32, _hash: u64, _out: &mut [u8]) -> Option<Result<usize, ()>> { None }
+        pub fn put_store(_name: [u64; 2], _hash: u64, _data: &[u8]) {}
+    }
     pub mod w {
         pub const PATH_BYTES: usize = 1024;
         pub const ARGS_MAX: usize = 256;
