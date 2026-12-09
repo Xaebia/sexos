@@ -41,6 +41,7 @@ pub mod spindle_status;
 pub mod history_recovery;
 pub mod program_image;
 pub mod wav;
+pub mod fnv;
 pub use memory_region::MemoryRegionInfo;
 
 /// Opaque protection domain identifier. All inter-domain references use this type.

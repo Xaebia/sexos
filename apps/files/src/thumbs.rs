@@ -87,7 +87,7 @@ pub fn kind(name: &[u8], dir: bool) -> Option<&'static str> {
     })
 }
 
-fn fnv(bytes: &[u8]) -> u64 { bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)) }
+fn fnv(bytes: &[u8]) -> u64 { sex_pdx::fnv::fnv1a_64(bytes) }
 
 impl Thumbs {
     pub const fn new() -> Self {

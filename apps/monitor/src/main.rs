@@ -219,10 +219,14 @@ impl Mesh {
 
     /// Each program run's grants, once whenever Files' answer about them changes.
     fn log_runs(&mut self) {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut hash = sex_pdx::fnv::Fnv1a64::new();
         for r in runs::parse(&self.runs[..self.runs_len]) {
-            for b in r.target.to_le_bytes().iter().chain(&r.task.to_le_bytes()).chain(&[r.grants]).chain(r.text) { hash = (hash ^ *b as u64).wrapping_mul(0x100_0000_01b3); }
+            hash.update(&r.target.to_le_bytes());
+            hash.update(&r.task.to_le_bytes());
+            hash.write_byte(r.grants);
+            hash.update(r.text);
         }
+        let hash = hash.finish();
         if hash == self.runs_seen { return; }
         self.runs_seen = hash;
         for r in runs::parse(&self.runs[..self.runs_len]) {

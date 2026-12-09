@@ -487,14 +487,7 @@ impl DiskFs {
 
     pub fn proof_manifest_name_hash(name: &[u8]) -> u64 {
         // FNV-1a 64-bit, deterministic and bounded.
-        let mut hash = 0xcbf29ce484222325u64;
-        let mut i = 0usize;
-        while i < name.len() {
-            hash ^= name[i] as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-            i += 1;
-        }
-        hash
+        sex_pdx::fnv::fnv1a_64(name)
     }
 
     pub fn proof_manifest_build_single_entry_sector() -> [u8; 512] {
@@ -3985,14 +3978,7 @@ fn sexfs_v0_read_data_sector(lba: u64, out: &mut [u8; 512]) -> Result<(), i64> {
 
 /// FNV-1a 64-bit hash of a byte slice.
 fn sexfs_v0_fnv1a(data: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut i = 0usize;
-    while i < data.len() {
-        hash ^= data[i] as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-        i += 1;
-    }
-    hash
+    sex_pdx::fnv::fnv1a_64(data)
 }
 
 /// Validate extent consistency of a parsed v0 object entry.
@@ -4231,14 +4217,13 @@ fn sexfs_v0_full_block_payload_byte(i: usize) -> u8 {
 
 /// Compute FNV-1a 64-bit hash of the deterministic 4KiB payload.
 fn sexfs_v0_full_block_payload_hash() -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
+    let mut h = sex_pdx::fnv::Fnv1a64::new();
     let mut i = 0usize;
     while i < 4096 {
-        hash ^= sexfs_v0_full_block_payload_byte(i) as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+        h.write_byte(sexfs_v0_full_block_payload_byte(i));
         i += 1;
     }
-    hash
+    h.finish()
 }
 
 /// Write the deterministic 4KiB payload to the 8 sectors starting at alloc_lba.

@@ -102,9 +102,7 @@ impl Request {
     }
 }
 pub fn hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325, |h, &v| {
-        (h ^ v as u64).wrapping_mul(0x100000001b3)
-    })
+    crate::fnv::fnv1a_64(bytes)
 }
 
 /// Integrity binding for an optional Select transaction. This is a corruption
@@ -112,14 +110,12 @@ pub fn hash(bytes: &[u8]) -> u64 {
 pub fn selected_hash(bytes: &[u8], start: usize, end: usize) -> Option<u64> {
     if bytes.len() > CAPACITY || start > end || end > bytes.len()
         || (start == end && start != 0) { return None; }
-    let mut h = hash(bytes);
-    for byte in b"SEXOS-TEXT-SELECT-v1".iter().copied()
-        .chain((bytes.len() as u16).to_le_bytes())
-        .chain((start as u16).to_le_bytes())
-        .chain((end as u16).to_le_bytes()) {
-        h = (h ^ byte as u64).wrapping_mul(0x100000001b3);
-    }
-    Some(h)
+    let mut h = crate::fnv::Fnv1a64::with_seed(hash(bytes));
+    h.update(b"SEXOS-TEXT-SELECT-v1");
+    h.write_u16_le(bytes.len() as u16);
+    h.write_u16_le(start as u16);
+    h.write_u16_le(end as u16);
+    Some(h.finish())
 }
 
 /// Text state was atomically applied by display. This is not a pixel receipt.

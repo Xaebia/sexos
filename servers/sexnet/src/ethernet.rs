@@ -366,8 +366,10 @@ impl<H:Hardware> Driver<H>{
         self.last=now;
         let index=self.tx;let length=packet.len().max(60);let data=TX_DATA+index*BUFFER;
         for offset in (data..data+BUFFER).step_by(8){self.hardware.store64(offset,0);}
-        self.hardware.store_bytes(data,packet);let mut hash=0xcbf29ce484222325u64;
-        for n in 0..length{hash=(hash^if n<packet.len(){packet[n]as u64}else{0}).wrapping_mul(0x100000001b3);}
+        self.hardware.store_bytes(data,packet);
+        let mut h=sex_pdx::fnv::Fnv1a64::new();h.update(packet);
+        for _ in packet.len()..length{h.write_byte(0);}
+        let hash=h.finish();
         let address=self.layout.unwrap().tx(index);
         if self.realtek(){
             self.hardware.store64(4096+index*16+8,address);self.hardware.publish();
@@ -439,4 +441,4 @@ impl<H:Hardware> Driver<H>{
 struct Received{length:usize,end:bool,whole:bool,status:u8,errors:u8}
 
 /// Diagnostic fingerprint of actual private bytes, not a transport receipt.
-pub fn fingerprint(bytes:&[u8])->u64{bytes.iter().fold(0xcbf29ce484222325,|h,b|(h^*b as u64).wrapping_mul(0x100000001b3))}
+pub fn fingerprint(bytes:&[u8])->u64{sex_pdx::fnv::fnv1a_64(bytes)}

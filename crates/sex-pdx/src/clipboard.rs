@@ -40,7 +40,7 @@ impl Phase{fn decode(v:u8)->Option<Self>{match v{1=>Some(Self::Begin),2=>Some(Se
 impl Status{fn decode(v:u8)->Option<Self>{match v{0=>Some(Self::Ok),1=>Some(Self::Busy),2=>Some(Self::Denied),3=>Some(Self::Invalid),4=>Some(Self::Empty),5=>Some(Self::Invalidated),6=>Some(Self::Exhausted),7=>Some(Self::Uncertain),_=>None}}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Packet{pub opcode:u64,pub args:[u64;3]}
 impl Packet{pub fn erase(&mut self){unsafe{core::ptr::write_volatile(&mut self.opcode,0);for a in &mut self.args{core::ptr::write_volatile(a,0)}}}}
-pub fn hash(bytes:&[u8])->u64{bytes.iter().fold(0xcbf29ce484222325,|h,&b|(h^b as u64).wrapping_mul(0x100000001b3))}
+pub fn hash(bytes:&[u8])->u64{crate::fnv::fnv1a_64(bytes)}
 /// Whole editable text only; register chunks remain opaque until assembled.
 pub fn text(bytes:&[u8])->bool{crate::text_encoding::valid_text(bytes)}
 fn ticket(v:u64)->Option<u32>{(v!=0&&v<=u32::MAX as u64).then_some(v as u32)}

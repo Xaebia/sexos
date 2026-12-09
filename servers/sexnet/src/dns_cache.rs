@@ -108,12 +108,11 @@ fn normalize_host(raw: &[u8]) -> Option<&[u8]> {
 /// Case-insensitive ASCII FNV-1a 64-bit hash.
 #[inline]
 fn hash_host(host: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = sex_pdx::fnv::Fnv1a64::new();
     for &b in host {
-        h ^= b.to_ascii_lowercase() as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h.write_byte(b.to_ascii_lowercase());
     }
-    h
+    h.finish()
 }
 
 #[inline]

@@ -35,7 +35,7 @@ pub struct Load {
 impl Load {
     pub const fn new(object:u8,identity:u32,journal:bool)->Self{
         Self{object,identity,phase:if journal{0}else{5},bank:0,offset:0,
-            candidate:None,valid:[None;2],chosen:None,sum:0xcbf29ce484222325,legacy_len:0}
+            candidate:None,valid:[None;2],chosen:None,sum:sex_pdx::fnv::FNV1A_OFFSET_BASIS,legacy_len:0}
     }
     pub fn step(&mut self,io:&mut impl Io,out:&mut[u8;w::MAX])->Result<Option<Loaded>,u32>{
         let result=self.step_inner(io,out);
@@ -57,14 +57,14 @@ impl Load {
             0=>{
                 io.read(self.bank as u64*STRIDE,&mut scratch[..512])?;
                 self.candidate=self.decode(&scratch[..512],self.bank);
-                self.offset=0;self.sum=0xcbf29ce484222325;self.phase=1;
+                self.offset=0;self.sum=sex_pdx::fnv::FNV1A_OFFSET_BASIS;self.phase=1;
             }
             1=>{
                 if let Some(r)=self.candidate{
                     if self.offset<r.len{
                         let n=(r.len-self.offset).min(IO_CHUNK);
                         io.read(r.bank as u64*STRIDE+PAYLOAD+self.offset as u64,&mut scratch[..n])?;
-                        for &b in &scratch[..n]{self.sum=(self.sum^b as u64).wrapping_mul(0x100000001b3);}
+                        self.sum=sex_pdx::fnv::fnv1a_64_extend(self.sum,&scratch[..n]);
                         self.offset+=n;return Ok(None)
                     }
                     if self.sum==r.hash{self.valid[self.bank as usize]=Some(r);}
@@ -83,14 +83,14 @@ impl Load {
                 let r=self.chosen.ok_or(w::STALE)?;
                 io.read(r.bank as u64*STRIDE,&mut scratch[..512])?;
                 if self.decode(&scratch[..512],r.bank)!=Some(r){return Err(w::IO)}
-                self.offset=0;self.sum=0xcbf29ce484222325;self.phase=4;
+                self.offset=0;self.sum=sex_pdx::fnv::FNV1A_OFFSET_BASIS;self.phase=4;
             }
             4=>{
                 let r=self.chosen.ok_or(w::STALE)?;
                 if self.offset<r.len{
                     let n=(r.len-self.offset).min(IO_CHUNK);
                     io.read(r.bank as u64*STRIDE+PAYLOAD+self.offset as u64,&mut out[self.offset..self.offset+n])?;
-                    for &b in &out[self.offset..self.offset+n]{self.sum=(self.sum^b as u64).wrapping_mul(0x100000001b3);}
+                    self.sum=sex_pdx::fnv::fnv1a_64_extend(self.sum,&out[self.offset..self.offset+n]);
                     self.offset+=n;
                 }else{
                     if self.sum!=r.hash{return Err(w::IO)}
@@ -253,7 +253,7 @@ impl Save {
             identity,
             bank: 0,
             offset: 0,
-            sum: 0xcbf29ce484222325,
+            sum: sex_pdx::fnv::FNV1A_OFFSET_BASIS,
             candidate: None,
             old: [None; 2],
             next: None,
@@ -295,7 +295,7 @@ impl Save {
                     None
                 };
                 self.offset = 0;
-                self.sum = 0xcbf29ce484222325;
+                self.sum = sex_pdx::fnv::FNV1A_OFFSET_BASIS;
                 self.phase = 1;
             }
             1 => {
@@ -306,9 +306,7 @@ impl Save {
                             self.bank as u64 * STRIDE + PAYLOAD + self.offset as u64,
                             &mut sector[..n],
                         )?;
-                        for &b in &sector[..n] {
-                            self.sum = (self.sum ^ b as u64).wrapping_mul(0x100000001b3);
-                        }
+                        self.sum = sex_pdx::fnv::fnv1a_64_extend(self.sum, &sector[..n]);
                         self.offset += n;
                         return Ok(None);
                     }

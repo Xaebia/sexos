@@ -2004,7 +2004,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
 static mut LOCKS: crate::file_locks::Table = crate::file_locks::Table::new();
 /// The lock name of a file known by its path (another volume, the encrypted home).
 fn path_lock(path: &[u8]) -> u64 {
-    1 << 63 | path.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)) >> 1
+    1 << 63 | sex_pdx::fnv::fnv1a_64(path) >> 1
 }
 /// A file known by its path was renamed: its locks go with it, and nothing held on
 /// the name it replaced stands. (A renamed folder's files are not followed.)
