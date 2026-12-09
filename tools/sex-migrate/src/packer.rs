@@ -350,7 +350,7 @@ pub fn pack_inventory(
         &slots,
         DEFAULT_CHUNK_SIZE,
     )
-    .map_err(|e| format!("failed to seal Server Trousseau: {e:?}"))?;
+    .map_err(|e| format!("failed to seal Leeloo Multipass bundle: {e:?}"))?;
 
     Ok(PackOutput {
         identity,
@@ -370,7 +370,7 @@ pub fn restore_bundle(
     verify_only: bool,
 ) -> Result<(OpenedServerTrousseau, RestoreReport), String> {
     let opened = open_server_bundle(key, bundle_bytes)
-        .map_err(|e| format!("failed to open/verify Server Trousseau: {e:?}"))?;
+        .map_err(|e| format!("failed to open/verify Leeloo Multipass bundle: {e:?}"))?;
 
     // Verify all Shibari-bound secrets can be tied into a RAM-only Keeper cleanly.
     let mut keeper = Keeper::new(0x5E05_CAFE, 512);

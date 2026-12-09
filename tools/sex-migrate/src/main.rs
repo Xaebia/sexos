@@ -67,7 +67,7 @@ fn load_key(args: &[String], allow_generate: bool) -> Result<(TrousseauKey, bool
         let bytes: [u8; 32] = os_random_bytes()?;
         Ok((TrousseauKey::from_bytes(bytes), true))
     } else {
-        Err("either --phrase or --key-file is required to open a Server Trousseau".into())
+        Err("either --phrase or --key-file is required to open a Leeloo Multipass bundle".into())
     }
 }
 
@@ -156,7 +156,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("write key-out {key_out}: {e}"))?;
     }
 
-    println!("Packed Server Trousseau for host '{}'", packed.identity.host_name);
+    println!("Packed Leeloo Multipass bundle for host '{}'", packed.identity.host_name);
     println!("  Bundle:       {} ({} bytes)", out_path, packed.bundle_bytes.len());
     println!("  Server TOML:  {}", toml_path.display());
     println!("  Key ID:       {}", packed.identity.key_id_hex());
