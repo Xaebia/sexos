@@ -182,7 +182,7 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
 
     let (_, report) = restore_bundle(&bundle_bytes, &key, Path::new(&target), verify_only)?;
     println!(
-        "{} Server Trousseau for host '{}'",
+        "{} Leeloo Multipass bundle for host '{}'",
         if verify_only { "Verified" } else { "Restored" },
         report.host_name
     );
