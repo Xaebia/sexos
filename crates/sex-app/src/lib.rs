@@ -5,6 +5,7 @@
 #![no_std]
 
 extern crate alloc;
+pub mod cold;
 pub mod heap;
 pub mod code;
 pub mod thread;

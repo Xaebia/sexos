@@ -15,6 +15,7 @@ moan-modular = { path = "../../crates/moan-modular" }
 moan-gen = { path = "../../crates/moan-gen" }
 serenade-core = { path = "../../crates/serenade-core" }
 weft = { path = "../../crates/weft" }
+denim = { path = "../../crates/denim" }
 sex-app = { path = "../../crates/sex-app", optional = true }
 sex-pdx = { path = "../../crates/sex-pdx", optional = true }
 sex-voice = { path = "../../crates/sex-voice" }
