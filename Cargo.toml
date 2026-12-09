@@ -37,6 +37,7 @@ members = [
     "apps/shuttle",
     "apps/talk",
     "apps/bench",
+    "apps/sexbench",
     "apps/view",
     "apps/wasm",
     "apps/heaptest",

@@ -8614,6 +8614,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sexbench"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-pdx",
+]
+
+[[package]]
 name = "sexdisplay"
 version = "0.1.0"
 dependencies = [
