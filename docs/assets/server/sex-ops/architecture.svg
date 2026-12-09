@@ -121,5 +121,5 @@
   <line x1="680" y1="364" x2="720" y2="376" stroke="#00ff88" stroke-width="1.5" marker-end="url(#arrowGreen)"/>
 
   <!-- Footer -->
-  <text x="32" y="476" fill="#8a96ad" font-size="11">Default bind: 127.0.0.1:8080 · Server manifest: /system/server.toml (distinct from OS /system/sv.cfg) · cargo test -p sex-ops -p sex-ops-app (26/26)</text>
+  <text x="32" y="476" fill="#8a96ad" font-size="11">Default bind: 127.0.0.1:8080 · Server manifest: /system/server.toml (distinct from OS /system/sv.cfg) · cargo test -p sex-ops -p sex-ops-app (28/28)</text>
 </svg>

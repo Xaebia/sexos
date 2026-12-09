@@ -63,7 +63,8 @@ flowchart LR
 | `manifest` | Zero-dep `/system/server.toml` TOML parser, serializer, PKU/route/dependency validator, and `preset_zima()` / `preset_narwal()`. |
 | `supervisor` | `OpsWorkspace` state machine, Kahn topological boot-wave planner, backoff/quarantine, `doctor()`/`fix()`, `SEXFS2` snapshots, and `SXSX` v1 hotswap. |
 | `telemetry` | Host CPU/RAM/swap/SMART accounting, `DenimPolicy` slab calculations, and `collar` capability/VPN kill-switch auditing. |
-| `webui` | Pure-glass dashboard (`render_dashboard_html`), embedded Homarr WebP/PNG assets, `STRICT_CSP`, `AuthMiddleware`, REST `/api/v1/*`, and SSE formatter. |
+| `webui` | Pure-glass perimeter dashboard (`render_dashboard_html`), embedded Homarr WebP/PNG assets, `STRICT_CSP`, `AuthMiddleware`, REST `/api/v1/*`, and SSE formatter. |
+| `maya_glyphs` | `#![no_std]` traced Maya day-sign SVG paths (`1..=20`, `SOURCE`, CC BY 2.5 CJLL Wright) & Dreamroot seal colours (`Red`, `White`, `Blue`, `Yellow`). |
 | `tui` | Headless `sv` command parser/executor (`execute_command`) and ANSI-safe output helpers (`strip_ansi`). |
 | `fleet` | Multi-node peer state (`zima` ↔ `narwal`), `X9` distributed mounts, `SEXFS2` replication jobs, and Ed25519 Patchwork OTA state. |
 | `network_admin` | Headscale node/route/ACL management, 1-tap Wink preauth tokens, and `sexdns` AdBlock/rewrite state. |
@@ -154,4 +155,4 @@ assert_eq!(ok.status, 200);
 
 ## Tests
 
-Verified passing **17/17** unit tests via `cargo test --locked --offline -p sex-ops` (covering manifest round-trips, Kahn DAG/cycle detection, `doctor`/`fix`, `SXSX` v1 hotswap, Denim/collar audits, Headscale/`sexdns`, REST/SSE/Web Terminal, Multipass auth, pure-glass `zima`/`narwal` HTML rendering, embedded WebP/PNG assets, and `404` handling). See [`apps/sex-ops/README.md`](../../apps/sex-ops/README.md#tests-and-current-scope) for end-to-end binary verification.
+Verified passing **19/19** unit tests via `cargo test --locked --offline -p sex-ops` (covering manifest round-trips, Kahn DAG/cycle detection, `doctor`/`fix`, `SXSX` v1 hotswap, Denim/collar audits, Headscale/`sexdns`, REST/SSE/Web Terminal, Multipass auth, pure-glass perimeter `zima`/`narwal` HTML rendering, authentic 20-seal Dreamroot Mayan SVG glyph paths, embedded WebP/PNG assets, and `404` handling). See [`apps/sex-ops/README.md`](../../apps/sex-ops/README.md#tests-and-current-scope) for end-to-end binary verification.

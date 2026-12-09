@@ -18,7 +18,7 @@ Managing a self-hosted homelab and public VPS normally means stitching together 
 
 | Legacy Stack Replaced | `sex-ops` Module | What You Get in One Binary |
 | :--- | :--- | :--- |
-| **Homarr + Dashdot** | `webui` | Pure blurry frosted-glass dashboard over `zima`/`narwal` Homarr wallpapers, floating search, Dreamroot Mayan Calendar (`GMT 584283`), 4 neon health rings, and symbolic vector app dock. |
+| **Homarr + Dashdot** | `webui` + `maya_glyphs` | Perimeter-pinned pure blurry frosted-glass dashboard over `zima`/`narwal` Homarr wallpapers (center 50%+ unobstructed), slim top bar with pill search & Multipass badge, left 3-column symbolic launchpad, Dreamroot Mayan Calendar (`GMT 584283`) with traced SVG day-sign runes & bar-and-dot numerals, 4 neon health rings, and switchable management drawer. |
 | **Cockpit + Portainer** | `supervisor` + `webui` | Live engine lifecycle (`start`/`stop`/`restart`/`toggle`), 3-wave Kahn DAG parallel boot planner, Web Terminal (`/api/v1/terminal/exec`), and live SSE journal (`/api/v1/events`). |
 | **Glances + cAdvisor** | `telemetry` | Per-engine `Denim` compressed-slab memory accounting (`Pinned`, `Standard`, `AggressiveIdle`, `DeepFreeze`), host CPU/VPN/swap stats, SMART disk temps, and `collar` PKU/VPN kill-switch audits. |
 | **Watchtower + Autoheal** | `supervisor` | Exponential backoff/quarantine, `sv doctor` / `sv fix` self-healing, `SXSX` v1 hotswap capsules, and atomic `SEXFS2` CoW pre-upgrade snapshots with instant TXG rollback. |
@@ -29,7 +29,7 @@ Managing a self-hosted homelab and public VPS normally means stitching together 
 
 ## Visual Showcase
 
-### Pure-Glass WebUI Over `zima` Wallpaper (Dreamroot Mayan Calendar, Neon Rings & Symbolic Dock)
+### Pure-Glass Perimeter WebUI Over `zima` Wallpaper (Unobstructed Center, Authentic Dreamroot Mayan Glyphs & Neon Rings)
 
 ![sex-ops Pure-Glass WebUI zima preset](../../docs/assets/server/sex-ops/webui-zima.png)
 
@@ -37,7 +37,7 @@ Managing a self-hosted homelab and public VPS normally means stitching together 
 
 ![sex-ops Pure-Glass WebUI narwal preset](../../docs/assets/server/sex-ops/webui-narwal.png)
 
-### Symbolic Vector Quick-Launch Tab
+### Switchable Symbolic Vector Quick-Launch Drawer
 
 ![sex-ops Symbolic Vector App Launcher](../../docs/assets/server/sex-ops/webui-launch.png)
 
@@ -257,8 +257,8 @@ curl -sf -X POST -H "Authorization: Bearer $SEX_OPS_AUTH_TOKEN" \
 cargo test --locked --offline -p sex-ops -p sex-ops-app
 ```
 
-Verified passing **26/26** tests:
-- `crates/sex-ops` (`17` unit tests): TOML round-trip & validation, Kahn DAG & cycle detection, backoff/quarantine/`doctor`/`fix`, `SXSX` v1 hotswap + `SEXFS2` rollback, Denim & collar audit, REST/SSE API, Multipass/Shibari auth, pure-glass dynamic `zima`/`narwal` HTML, embedded WebP/PNG delivery, and `404` boundary checks.
+Verified passing **28/28** tests:
+- `crates/sex-ops` (`19` unit tests): TOML round-trip & validation, Kahn DAG & cycle detection, backoff/quarantine/`doctor`/`fix`, `SXSX` v1 hotswap + `SEXFS2` rollback, Denim & collar audit, REST/SSE API, Multipass/Shibari auth, pure-glass perimeter `zima`/`narwal` HTML, drawer isolation, authentic 20-seal Dreamroot Mayan SVG glyphs & bar-and-dot numerals, embedded WebP/PNG delivery, and `404` boundary checks.
 - `apps/sex-ops` (`7` unit tests + `2` `tests/suite_smoke.rs` integration tests): live TCP WebUI/REST/SSE round-trip, Multipass auth + Web Terminal over TCP, binary wallpaper/logo TCP delivery + `404`, temp TOML loading, pairwise-distinct suite ports, and concurrent 7-daemon smoke run.
 
 ### What Works Today and Current Scope

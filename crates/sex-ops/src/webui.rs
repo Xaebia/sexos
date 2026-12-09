@@ -417,6 +417,8 @@ pub fn render_dashboard_html(ws: &OpsWorkspace) -> String {
     } else {
         "/assets/server-wallpapers/zima-homarr-bg.webp"
     };
+    let (init_back, init_ink) = crate::maya_glyphs::sign(1).unwrap_or(("", ""));
+    let maya_js = crate::maya_glyphs::serialize_maya_signs_js();
     DASHBOARD_HTML
         .replace("data-preset=\"zima\"", &format!("data-preset=\"{}\"", preset))
         .replace(
@@ -434,6 +436,9 @@ pub fn render_dashboard_html(ws: &OpsWorkspace) -> String {
                 html_escape(&ws.manifest.server.hostname)
             ),
         )
+        .replace("id=\"maya-glyph-back\" d=\"\"", &format!("id=\"maya-glyph-back\" d=\"{}\"", init_back))
+        .replace("id=\"maya-glyph-ink\" d=\"\"", &format!("id=\"maya-glyph-ink\" d=\"{}\"", init_ink))
+        .replace("const MAYA_SIGNS=[];", &format!("const MAYA_SIGNS={};", maya_js))
 }
 
 /// Route an HTTP request against the live [`OpsWorkspace`].
@@ -454,7 +459,8 @@ pub fn handle_http(ws: &mut OpsWorkspace, req: &HttpRequest, now_ms: u64) -> Htt
             HttpResponse::ok_binary("image/webp", NARWAL_WALLPAPER_WEBP)
         }
         (HttpMethod::Get, "/assets/server-wallpapers/xaebia-logo.png")
-        | (HttpMethod::Get, "/api/v1/wallpaper/logo") => {
+        | (HttpMethod::Get, "/api/v1/wallpaper/logo")
+        | (HttpMethod::Get, "/favicon.ico") => {
             HttpResponse::ok_binary("image/png", XAEBIA_LOGO_PNG)
         }
         (HttpMethod::Get, "/api/v1/wallpaper/active") => {
@@ -1626,25 +1632,29 @@ fn extract_param(req: &HttpRequest, key: &str) -> Option<String> {
 }
 
 /// Self-contained, zero-external-CDN pure-glass frosted-wallpaper HTML5/CSS/JS
-/// Server Dashboard Workspace with tabbed navigation: Overview & Engines,
-/// Fleet (`zima`↔`narwal` + Replication + Patchwork OTA), Leeloo Tailnet /
-/// Headscale & `sexdns` AdBlock, Symbolic Quick-Launch Dock, Live Logs /
-/// Journal, Web Terminal (`/api/v1/terminal/exec`), Dreamroot Mayan Calendar
-/// (GMT 584283), and 4 Neon Health Rings over customizable Homarr wallpapers.
+/// Server Dashboard Workspace with perimeter / edge-pinned Launchpad home view
+/// (unobstructed center 50%+ wallpaper), slim <=46px top bar, left 3-column
+/// symbolic icon cluster, top-right Dreamroot Mayan Calendar (GMT 584283) with
+/// authentic traced SVG Mayan glyph runes & bar-and-dot tone numerals,
+/// bottom-right 4 Neon Health Rings, and switchable management drawer tabs:
+/// Overview & Engines, Fleet (`zima`↔`narwal` + Replication + Patchwork OTA),
+/// Leeloo Tailnet / Headscale & `sexdns` AdBlock, Quick-Launch, Live Logs /
+/// Journal, and Web Terminal (`/api/v1/terminal/exec`).
 pub const DASHBOARD_HTML: &str = r##"<!doctype html>
 <html lang="en" data-preset="zima"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SexOS Server Workspace — sex-ops</title>
+<link rel="icon" type="image/png" href="/assets/server-wallpapers/xaebia-logo.png">
 <style>
 :root{
   --bg:#475569;
   --glass:rgba(255,255,255,0.08);
   --glass-soft:rgba(255,255,255,0.06);
-  --glass-tint:rgba(18,18,24,0.12);
-  --glass-hover:rgba(255,255,255,0.16);
-  --glass-border:rgba(255,255,255,0.18);
-  --glass-shadow:0 10px 36px rgba(15,23,42,0.22);
+  --glass-drawer:rgba(255,255,255,0.11);
+  --glass-hover:rgba(255,255,255,0.17);
+  --glass-border:rgba(255,255,255,0.20);
+  --glass-shadow:0 8px 28px rgba(15,23,42,0.18);
   --fg:#f8fafc;
-  --mut:rgba(241,245,249,0.82);
+  --mut:rgba(241,245,249,0.85);
   --acc:#c084fc;
   --cyan:#38bdf8;
   --ok:#4ade80;
@@ -1654,430 +1664,515 @@ pub const DASHBOARD_HTML: &str = r##"<!doctype html>
   --ring-mem:#ff00ff;
   --ring-temp:#ff9100;
   --ring-gpu:#00ff88;
-  --bar:rgba(255,255,255,0.14);
+  --bar:rgba(255,255,255,0.16);
 }
 *{box-sizing:border-box}
 html{background:var(--bg);min-height:100%}
-body{margin:0;min-height:100vh;background:transparent;color:var(--fg);font:13.5px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;text-shadow:0 1px 3px rgba(0,0,0,0.45)}
+body{margin:0;min-height:100vh;background:transparent;color:var(--fg);font:13px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;text-shadow:0 1px 3px rgba(0,0,0,0.48);overflow-x:hidden}
 .bg-wallpaper{position:fixed;inset:0;z-index:-2;background-image:url('/assets/server-wallpapers/zima-homarr-bg.webp');background-size:cover;background-position:center;background-repeat:no-repeat;transition:background-image .35s ease,filter .2s ease,opacity .2s ease}
-.bg-scrim{position:fixed;inset:0;z-index:-1;background:rgba(18,18,24,0.12);pointer-events:none}
-header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:11px 18px;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border-bottom:1px solid var(--glass-border);position:sticky;top:0;z-index:20}
-.brand{font-weight:700;font-size:16px;letter-spacing:.02em;display:flex;align-items:center;gap:9px}
-.brand-logo{width:28px;height:28px;border-radius:8px;object-fit:cover;border:1px solid rgba(255,255,255,0.28);box-shadow:0 2px 10px rgba(0,0,0,0.25)}
+.bg-scrim{position:fixed;inset:0;z-index:-1;background:rgba(18,18,24,0.06);pointer-events:none}
+
+/* SLIM TOP BAR (<= 46px) */
+header.top-bar{position:fixed;top:0;left:0;right:0;height:44px;max-height:46px;z-index:30;display:flex;align-items:center;gap:8px;padding:0 12px;flex-wrap:nowrap;overflow:hidden;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border-bottom:1px solid var(--glass-border);box-shadow:0 4px 18px rgba(15,23,42,0.16)}
+.brand{font-weight:700;font-size:13.5px;letter-spacing:.02em;display:flex;align-items:center;gap:7px;white-space:nowrap;flex-shrink:0}
+.brand-logo{width:24px;height:24px;border-radius:7px;object-fit:cover;border:1px solid rgba(255,255,255,0.30);box-shadow:0 2px 8px rgba(0,0,0,0.25)}
 .brand b{color:var(--acc)}
-.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:600;background:rgba(255,255,255,0.10);border:1px solid rgba(255,255,255,0.20)}
+.pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:10.5px;font-weight:600;background:rgba(255,255,255,0.11);border:1px solid rgba(255,255,255,0.22);white-space:nowrap}
 .pill.ok{color:var(--ok);border-color:rgba(74,222,128,0.45)}.pill.warn{color:var(--warn);border-color:rgba(251,191,36,0.45)}.pill.err{color:var(--err);border-color:rgba(248,113,113,0.45)}.pill.acc{color:#e9d5ff;border-color:rgba(192,132,252,0.55)}
-.spacer{flex:1}
-button,select,input{background:rgba(255,255,255,0.10);color:var(--fg);border:1px solid rgba(255,255,255,0.20);border-radius:10px;padding:6px 11px;font:inherit;backdrop-filter:blur(16px) saturate(140%);-webkit-backdrop-filter:blur(16px) saturate(140%)}
+button,select,input{background:rgba(255,255,255,0.10);color:var(--fg);border:1px solid rgba(255,255,255,0.20);border-radius:10px;padding:5px 10px;font:inherit;backdrop-filter:blur(16px) saturate(140%);-webkit-backdrop-filter:blur(16px) saturate(140%)}
 button,select{cursor:pointer}
-button:hover,select:hover{border-color:rgba(255,255,255,0.42);background:rgba(255,255,255,0.16)}
-input::placeholder{color:rgba(248,250,252,0.68)}
+button:hover,select:hover{border-color:rgba(255,255,255,0.42);background:rgba(255,255,255,0.17)}
+input::placeholder{color:rgba(248,250,252,0.70)}
 option{background:#475569;color:#f8fafc}
-button.primary{background:linear-gradient(135deg,rgba(192,132,252,0.85),rgba(56,189,248,0.85));color:#0f172a;border-color:rgba(255,255,255,0.36);font-weight:700;text-shadow:none}
-nav.tabs{display:flex;gap:6px;flex-wrap:wrap;padding:9px 18px;background:var(--glass-soft);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border-bottom:1px solid var(--glass-border);position:sticky;top:55px;z-index:15}
-nav.tabs button{background:transparent;border:1px solid transparent;color:var(--mut);font-weight:600;padding:6px 12px;backdrop-filter:none}
-nav.tabs button.active{background:rgba(255,255,255,0.14);color:var(--fg);border-color:rgba(255,255,255,0.30)}
-main{max-width:1380px;margin:0 auto;padding:16px 18px 48px}
-.tab-panel{display:none;flex-direction:column;gap:14px}
-.tab-panel.active{display:flex}
-.glass-widget{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;box-shadow:var(--glass-shadow);padding:14px 16px}
-.wp-drawer{display:none;flex-wrap:wrap;align-items:center;gap:12px;margin-bottom:14px}
-.wp-drawer.open{display:flex}
-.wp-group{display:flex;align-items:center;gap:7px;font-size:12px}
-.wp-group input[type="range"]{padding:0;width:92px;accent-color:#c084fc;backdrop-filter:none;border:none;background:transparent}
-.search-bar{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;box-shadow:var(--glass-shadow);margin-bottom:14px}
-.search-bar input{flex:1;background:transparent;border:none;outline:none;padding:2px 4px;font-size:14px;backdrop-filter:none}
-.hero-hud{display:grid;grid-template-columns:1.05fr 1.2fr;gap:14px;margin-bottom:14px}
-@media(max-width:980px){.hero-hud{grid-template-columns:1fr}}
-.clock-widget{display:flex;flex-direction:column;justify-content:space-between;gap:8px;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;box-shadow:var(--glass-shadow);padding:14px 18px}
-.clock-top{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.clock-time{font-size:34px;font-weight:700;letter-spacing:.02em;font-variant-numeric:tabular-nums;line-height:1.1}
-.clock-date{color:var(--mut);font-size:12.5px}
-.maya-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut)}
-.maya-row{display:flex;gap:7px;flex-wrap:wrap;align-items:center}
-.rings-widget{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;align-items:center;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;box-shadow:var(--glass-shadow);padding:12px 14px}
-@media(max-width:600px){.rings-widget{grid-template-columns:repeat(2,1fr)}}
-.ring-card{display:flex;flex-direction:column;align-items:center;gap:4px;text-align:center}
-.ring-wrap{position:relative;width:78px;height:78px;display:flex;align-items:center;justify-content:center}
+button.primary{background:linear-gradient(135deg,rgba(192,132,252,0.88),rgba(56,189,248,0.88));color:#0f172a;border-color:rgba(255,255,255,0.40);font-weight:700;text-shadow:none}
+.search-bar{display:flex;align-items:center;gap:7px;flex:0 1 350px;margin:0 auto;height:30px;padding:0 10px;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:999px;box-shadow:0 2px 10px rgba(15,23,42,0.14)}
+.search-bar input{flex:1;min-width:90px;background:transparent;border:none;outline:none;padding:0 2px;font-size:12px;backdrop-filter:none;height:26px}
+.top-actions{display:flex;align-items:center;gap:5px;flex-shrink:0}
+.icon-btn{width:28px;height:28px;padding:0;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;background:rgba(255,255,255,0.10);border:1px solid rgba(255,255,255,0.20);backdrop-filter:blur(16px) saturate(140%);-webkit-backdrop-filter:blur(16px) saturate(140%)}
+.icon-btn.active{background:rgba(255,255,255,0.22);border-color:rgba(192,132,252,0.75);color:#e9d5ff}
+.mp-avatar{height:28px;padding:0 9px;border-radius:999px;display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;background:rgba(255,255,255,0.12);border:1px solid rgba(192,132,252,0.48)}
+
+/* LEFT EDGE LAUNCHPAD CLUSTER (pinned left, width 228px) */
+.left-dock{position:fixed;top:62px;left:14px;width:228px;z-index:20;display:flex;flex-direction:column;gap:8px}
+.dock-cluster{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.launch-btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:9px 4px 7px;min-height:64px;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:14px;box-shadow:0 6px 20px rgba(15,23,42,0.16);color:var(--fg);text-decoration:none;transition:transform .16s ease,border-color .16s ease,background .16s ease}
+.launch-btn:hover{transform:translateY(-2px);border-color:rgba(255,255,255,0.45);background:var(--glass-hover)}
+.launch-btn svg{width:19px;height:19px;opacity:.96}
+.launch-btn span{font-size:10.5px;font-weight:600;letter-spacing:.01em;text-align:center;line-height:1.15}
+.launch-btn small{font-size:8.8px;color:var(--mut);line-height:1.05;max-width:64px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* RIGHT EDGE PERIMETER WIDGETS (pinned right, width 258px) */
+.right-top-rail{position:fixed;top:62px;right:14px;width:258px;z-index:20}
+.right-bottom-rail{position:fixed;bottom:16px;right:14px;width:258px;z-index:20}
+.glass-widget{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;box-shadow:var(--glass-shadow);padding:12px 14px}
+.clock-widget{display:flex;flex-direction:column;gap:8px;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;box-shadow:var(--glass-shadow);padding:12px 14px}
+.clock-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.clock-time{font-size:20.5px;font-weight:700;letter-spacing:.02em;font-variant-numeric:tabular-nums;line-height:1.1;white-space:nowrap}
+.clock-date{color:var(--mut);font-size:11px;margin-top:2px}
+.maya-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:9px;text-transform:uppercase;letter-spacing:.03em;color:var(--mut);border-top:1px solid rgba(255,255,255,0.14);padding-top:7px;white-space:nowrap}
+.maya-glyph-row{display:flex;align-items:center;gap:10px}
+.maya-kin-badge{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:5px 7px;border-radius:12px;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.18);flex-shrink:0}
+.maya-readout{display:flex;flex-direction:column;gap:2px;min-width:0}
+.maya-lc{font-size:12.5px;font-weight:700;color:#e9d5ff;letter-spacing:.02em}
+.maya-cr{font-size:11px;font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.maya-seal-sub{font-size:10px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* NEON HEALTH RINGS (2x2 compact bottom-right) */
+.rings-widget{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;align-items:center;background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;box-shadow:var(--glass-shadow);padding:10px 10px}
+.ring-card{display:flex;flex-direction:column;align-items:center;gap:2px;text-align:center}
+.ring-wrap{position:relative;width:58px;height:58px;display:flex;align-items:center;justify-content:center}
 .ring-wrap svg{transform:rotate(-90deg)}
-.ring-track{fill:none;stroke:rgba(255,255,255,0.16);stroke-width:7}
-.ring-fill{fill:none;stroke-width:7;stroke-linecap:round;transition:stroke-dashoffset .4s ease}
-.ring-val{position:absolute;font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
-.ring-lbl{font-size:11.5px;font-weight:600;color:var(--fg)}
-.ring-sub{font-size:10.5px;color:var(--mut)}
-.app-dock{display:flex;flex-direction:column;gap:10px}
-.dock-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
-.dock-row{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}
-.launch-btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:10px 12px;min-width:92px;flex:1 1 92px;max-width:136px;background:rgba(255,255,255,0.08);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;color:var(--fg);text-decoration:none;transition:transform .16s ease,border-color .16s ease,background .16s ease}
-.launch-btn:hover{transform:translateY(-2px);border-color:rgba(255,255,255,0.42);background:var(--glass-hover)}
-.launch-btn svg{width:22px;height:22px;opacity:.95}
-.launch-btn span{font-size:11.5px;font-weight:600;letter-spacing:.01em;text-align:center}
-.launch-btn small{font-size:10px;color:var(--mut)}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
-.kpi{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;padding:11px 13px;box-shadow:var(--glass-shadow)}
-.kpi label{display:block;color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
-.kpi strong{display:block;font-size:19px;margin-top:3px;font-variant-numeric:tabular-nums}
-.kpi small{color:var(--mut);font-size:11.5px}
-section h2{margin:0 0 10px;font-size:13.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--mut);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:12px}
-.tile{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;box-shadow:var(--glass-shadow)}
+.ring-track{fill:none;stroke:rgba(255,255,255,0.16);stroke-width:5.5}
+.ring-fill{fill:none;stroke-width:5.5;stroke-linecap:round;transition:stroke-dashoffset .4s ease}
+.ring-val{position:absolute;font-size:11.5px;font-weight:700;font-variant-numeric:tabular-nums;text-shadow:0 1px 6px rgba(0,0,0,0.85)}
+.ring-lbl{font-size:10.5px;font-weight:600;color:var(--fg)}
+.ring-sub{font-size:9.5px;color:var(--mut)}
+
+/* WALLPAPER CUSTOMIZER POPOVER */
+.wp-drawer{position:fixed;top:54px;right:14px;width:360px;max-width:calc(100vw - 28px);z-index:35;display:none;flex-direction:column;gap:9px}
+.wp-drawer.open{display:flex}
+.wp-group{display:flex;align-items:center;gap:7px;font-size:11.5px;flex-wrap:wrap}
+.wp-group input[type="range"]{padding:0;width:88px;accent-color:#c084fc;backdrop-filter:none;border:none;background:transparent}
+
+/* SWITCHABLE MANAGEMENT DRAWER OVERLAY (closed by default on Home view!) */
+.drawer-backdrop{position:fixed;inset:44px 0 0 0;z-index:25;display:none;align-items:center;justify-content:center;padding:16px;background:rgba(15,23,42,0.14)}
+.drawer-backdrop.open{display:flex}
+.drawer-shell{width:min(900px,calc(100vw - 540px));max-height:calc(100vh - 80px);overflow:auto;display:flex;flex-direction:column;gap:12px;background:var(--glass-drawer);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);border:1px solid var(--glass-border);border-radius:18px;box-shadow:0 16px 48px rgba(15,23,42,0.28);padding:14px 16px}
+@media(max-width:1120px){.drawer-shell{width:calc(100vw - 32px)}}
+.drawer-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-bottom:10px;border-bottom:1px solid rgba(255,255,255,0.16)}
+nav.tabs{display:flex;gap:5px;flex-wrap:wrap;flex:1}
+nav.tabs button{background:transparent;border:1px solid transparent;color:var(--mut);font-weight:600;padding:5px 10px;backdrop-filter:none;font-size:12px}
+nav.tabs button.active{background:rgba(255,255,255,0.16);color:var(--fg);border-color:rgba(255,255,255,0.32)}
+.drawer-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.tab-panel{display:none;flex-direction:column;gap:12px}
+.tab-panel.active{display:flex}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
+.kpi{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:14px;padding:10px 12px;box-shadow:var(--glass-shadow)}
+.kpi label{display:block;color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:.05em}
+.kpi strong{display:block;font-size:18px;margin-top:2px;font-variant-numeric:tabular-nums}
+.kpi small{color:var(--mut);font-size:11px}
+section h2{margin:0 0 8px;font-size:12.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--mut);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:10px}
+.tile{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:14px;padding:11px 13px;display:flex;flex-direction:column;gap:7px;box-shadow:var(--glass-shadow)}
 .tile-head{display:flex;align-items:center;gap:8px;justify-content:space-between}
-.tile-name{font-weight:700;font-size:15px}
-.desc{color:var(--mut);font-size:12px;min-height:28px}
-.meta{display:flex;gap:6px;flex-wrap:wrap;font-size:11.5px}
-.bar{height:8px;background:var(--bar);border-radius:4px;overflow:hidden;display:flex}
+.tile-name{font-weight:700;font-size:14px}
+.desc{color:var(--mut);font-size:11.5px;min-height:24px}
+.meta{display:flex;gap:5px;flex-wrap:wrap;font-size:11px}
+.bar{height:7px;background:var(--bar);border-radius:4px;overflow:hidden;display:flex}
 .bar-active{background:var(--cyan);height:100%}.bar-slab{background:var(--acc);height:100%}
-.actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;align-items:center}
-.actions button,.actions select,.actions input{padding:4px 8px;font-size:12px}
-.split{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.actions{display:flex;gap:5px;flex-wrap:wrap;margin-top:2px;align-items:center}
+.actions button,.actions select,.actions input{padding:4px 8px;font-size:11.5px}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 @media(max-width:900px){.split{grid-template-columns:1fr}}
-.box{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;padding:12px 14px;overflow:auto;box-shadow:var(--glass-shadow)}
-.waves{display:flex;gap:10px;flex-wrap:wrap}
-.wave{background:var(--glass-soft);backdrop-filter:blur(16px) saturate(140%);-webkit-backdrop-filter:blur(16px) saturate(140%);border:1px solid var(--glass-border);border-radius:12px;padding:8px 11px;min-width:140px}
-.wave b{display:block;color:#e9d5ff;font-size:11.5px;margin-bottom:4px}
-table{width:100%;border-collapse:collapse;font-size:12.5px}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid rgba(255,255,255,0.14);vertical-align:middle}
-th{color:var(--mut);font-weight:600;font-size:11.5px;text-transform:uppercase}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-#events,#journal-list{max-height:420px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;display:flex;flex-direction:column;gap:5px}
-.ev{padding:6px 9px;background:rgba(255,255,255,0.08);border-radius:8px;border-left:3px solid var(--acc);white-space:pre-wrap;word-break:break-word}
-.term-out{background:rgba(15,23,42,0.62);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:12px;padding:12px;min-height:340px;max-height:520px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;white-space:pre-wrap;color:#e2e8f0}
-.term-row{display:flex;gap:8px;margin-top:10px;align-items:center}
+.box{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:14px;padding:11px 13px;overflow:auto;box-shadow:var(--glass-shadow)}
+.waves{display:flex;gap:8px;flex-wrap:wrap}
+.wave{background:var(--glass-soft);backdrop-filter:blur(16px) saturate(140%);-webkit-backdrop-filter:blur(16px) saturate(140%);border:1px solid var(--glass-border);border-radius:10px;padding:7px 10px;min-width:130px}
+.wave b{display:block;color:#e9d5ff;font-size:11px;margin-bottom:3px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:5px 7px;border-bottom:1px solid rgba(255,255,255,0.14);vertical-align:middle}
+th{color:var(--mut);font-weight:600;font-size:11px;text-transform:uppercase}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px}
+#events,#journal-list{max-height:360px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;display:flex;flex-direction:column;gap:5px}
+.ev{padding:5px 8px;background:rgba(255,255,255,0.08);border-radius:8px;border-left:3px solid var(--acc);white-space:pre-wrap;word-break:break-word}
+.term-out{background:rgba(15,23,42,0.62);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:12px;padding:11px;min-height:300px;max-height:460px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;white-space:pre-wrap;color:#e2e8f0}
+.term-row{display:flex;gap:8px;margin-top:8px;align-items:center}
 .term-row input{flex:1;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-.chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
-.launch-grid-sym{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
-.launch-card{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:16px;padding:14px;display:flex;flex-direction:column;gap:10px;box-shadow:var(--glass-shadow)}
-.launch-card-top{display:flex;align-items:center;gap:12px}
-.launch-card a.route-link{color:#bae6fd;text-decoration:none;font-weight:600;font-size:12px}
+.chips{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px}
+.launch-grid-sym{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px}
+.launch-card{background:var(--glass);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid var(--glass-border);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:8px;box-shadow:var(--glass-shadow)}
+.launch-card-top{display:flex;align-items:center;gap:10px}
+.launch-card a.route-link{color:#bae6fd;text-decoration:none;font-weight:600;font-size:11.5px}
 .launch-card a.route-link:hover{text-decoration:underline}
 .inline-form{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-#toast{position:fixed;bottom:16px;right:16px;background:rgba(192,132,252,0.92);color:#0f172a;padding:8px 14px;border-radius:10px;font-weight:700;display:none;z-index:50;text-shadow:none}
+#toast{position:fixed;bottom:16px;left:14px;background:rgba(192,132,252,0.92);color:#0f172a;padding:7px 12px;border-radius:10px;font-weight:700;display:none;z-index:50;text-shadow:none}
 .hidden{display:none!important}
+@media(max-width:860px){
+  .left-dock,.right-top-rail,.right-bottom-rail{position:static;width:auto;margin:10px 12px}
+  body{padding-top:48px}
+}
 </style></head><body>
 <div id="bg-wallpaper" class="bg-wallpaper"></div>
 <div id="bg-scrim" class="bg-scrim"></div>
-<header>
+
+<!-- SLIM PERIMETER TOP BAR (height <= 46px) -->
+<header id="top-bar" class="top-bar">
   <div class="brand">
     <img src="/assets/server-wallpapers/xaebia-logo.png" alt="Xaebia" class="brand-logo">
     <span><b>SexOS</b> Server Workspace</span>
     <span id="host-pill" class="pill acc">zima</span>
+    <span id="sse-pill" class="pill">SSE: ...</span>
+    <span id="doc-pill" class="pill">doctor: ...</span>
   </div>
-  <span id="sse-pill" class="pill">SSE: connecting</span>
-  <span id="doc-pill" class="pill">doctor: ...</span>
-  <span id="backend-pill" class="pill">backend: ...</span>
-  <div class="spacer"></div>
-  <button onclick="toggleWallpaperPanel()" id="wp-btn" title="Customize or toggle background wallpaper">Wallpaper</button>
-  <button onclick="setMultipassToken()" id="auth-btn" title="Configure Multipass Bearer Token">Auth</button>
-  <button onclick="switchPreset('zima')">Preset: zima</button>
-  <button onclick="switchPreset('narwal')">Preset: narwal</button>
-  <button onclick="runDoctor()">sv doctor</button>
-  <button onclick="runFix()">sv fix</button>
-  <button class="primary" onclick="createSnapshot()">+ SEXFS2 Snapshot</button>
+
+  <div class="search-bar" role="search">
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+    <input id="global-search" type="search" placeholder="Search engines, routes, apps, or sv..." oninput="applyGlobalSearch()" onkeydown="searchKey(event)">
+    <span class="pill acc" id="preset-badge" onclick="togglePresetQuick()" title="Click to switch zima / narwal preset" style="cursor:pointer">preset: zima</span>
+  </div>
+
+  <div class="top-actions" id="top-nav-btns">
+    <button class="icon-btn active" data-tab="home" onclick="closeDrawer()" title="Home Launchpad (Unobstructed Wallpaper)">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+    </button>
+    <button class="icon-btn" data-tab="overview" onclick="openDrawer('overview')" title="Engines &amp; Overview">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+    </button>
+    <button class="icon-btn" data-tab="fleet" onclick="openDrawer('fleet')" title="Fleet Peers (zima / narwal)">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><line x1="8.5" y1="7.5" x2="10.5" y2="15.5"/><line x1="15.5" y1="7.5" x2="13.5" y2="15.5"/></svg>
+    </button>
+    <button class="icon-btn" data-tab="network" onclick="openDrawer('network')" title="Headscale Tailnet &amp; sexdns">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><line x1="3" y1="12" x2="21" y2="12"/></svg>
+    </button>
+    <button class="icon-btn" data-tab="logs" onclick="openDrawer('logs')" title="Live Logs / Journal">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="14" y2="17"/></svg>
+    </button>
+    <button class="icon-btn" data-tab="terminal" onclick="openDrawer('terminal')" title="Web Terminal (sv shell)">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 8 10 12 5 16"/><line x1="12" y1="16" x2="19" y2="16"/></svg>
+    </button>
+    <button class="icon-btn" id="wp-btn" onclick="toggleWallpaperPanel()" title="Customize or toggle background wallpaper" aria-label="Wallpaper Settings">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5L5 20"/></svg>
+    </button>
+    <button class="mp-avatar" id="auth-btn" onclick="setMultipassToken()" title="Configure Multipass Bearer Token">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 5-3.5 8-7 9-3.5-1-7-4-7-9V6l7-3z"/></svg>
+      <span>MP</span>
+    </button>
+  </div>
 </header>
-<nav class="tabs" id="tab-bar">
-  <button class="active" data-tab="overview" onclick="showTab('overview')">Overview &amp; Engines</button>
-  <button data-tab="fleet" onclick="showTab('fleet')">Fleet (zima&harr;narwal + Replication)</button>
-  <button data-tab="network" onclick="showTab('network')">Leeloo Tailnet / Headscale &amp; DNS</button>
-  <button data-tab="launch" onclick="showTab('launch')">Media / Acquire / Cloud Quick-Launch</button>
-  <button data-tab="logs" onclick="showTab('logs')">Live Logs / Journal</button>
-  <button data-tab="terminal" onclick="showTab('terminal')">Web Terminal</button>
-</nav>
-<main>
-  <!-- COLLAPSIBLE BACKGROUND & GLASS CUSTOMIZER -->
-  <section id="wp-drawer" class="wp-drawer glass-widget" aria-label="Wallpaper and Glass Controls">
-    <div class="wp-group">
-      <button id="wp-toggle" onclick="toggleWallpaperBg()">Wallpaper: ON</button>
-      <button onclick="switchPreset('zima')">Zima</button>
-      <button onclick="switchPreset('narwal')">Narwal</button>
+
+<!-- LEFT EDGE LAUNCHPAD CLUSTER (3-column symbolic icon grid, width ~228px) -->
+<aside id="left-dock" class="left-dock" aria-label="Symbolic App Launchpad">
+  <div class="dock-cluster" id="app-dock-row">
+    <a class="launch-btn" data-eng="sex-media-srv" href="#launch" onclick="openDockEngine('sex-media-srv',event)" title="Media Streaming">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="3"/><polygon points="10,8 16,11 10,14" fill="currentColor" stroke="none"/><line x1="8" y1="21" x2="16" y2="21"/></svg>
+      <span>Media</span>
+    </a>
+    <a class="launch-btn" data-eng="sex-acquire" href="#launch" onclick="openDockEngine('sex-acquire',event)" title="Acquire Automation">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 11 12 16 17 11"/><rect x="4" y="18" width="16" height="3" rx="1.5"/></svg>
+      <span>Acquire</span>
+    </a>
+    <a class="launch-btn" data-eng="sex-vault" href="#launch" onclick="openDockEngine('sex-vault',event)" title="Vault Cloud &amp; Photos">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.7 4 4 0 0 0 7 18z"/></svg>
+      <span>Vault</span>
+    </a>
+    <a class="launch-btn" data-eng="sex-edge" href="#launch" onclick="openDockEngine('sex-edge',event)" title="Edge Proxy &amp; SSO">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><line x1="3" y1="12" x2="21" y2="12"/></svg>
+      <span>Edge</span>
+    </a>
+    <a class="launch-btn" data-eng="sex-agent" href="#launch" onclick="openDockEngine('sex-agent',event)" title="Agent &amp; Local AI">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="3"/><circle cx="12" cy="12" r="2.5"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/></svg>
+      <span>Agent</span>
+    </a>
+    <a class="launch-btn" data-eng="sex-comms" href="#launch" onclick="openDockEngine('sex-comms',event)" title="Comms &amp; SFU">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4v-4H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></svg>
+      <span>Comms</span>
+    </a>
+    <button class="launch-btn" onclick="openDrawer('overview')" title="Engines &amp; Overview Drawer">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>
+      <span>Engines</span>
+    </button>
+    <button class="launch-btn" onclick="openDrawer('fleet')" title="Fleet Peers &amp; Replication">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="4" width="7" height="6" rx="1.5"/><rect x="8.5" y="14" width="7" height="6" rx="1.5"/><line x1="6.5" y1="10" x2="12" y2="14"/><line x1="17.5" y1="10" x2="12" y2="14"/></svg>
+      <span>Fleet</span>
+    </button>
+    <button class="launch-btn" onclick="openDrawer('network')" title="Tailnet &amp; DNS">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L4 6v6c0 5 3.4 9.5 8 10 4.6-.5 8-5 8-10V6l-8-4z"/><polyline points="9 12 11 14 15 10"/></svg>
+      <span>Tailnet</span>
+    </button>
+    <button class="launch-btn" onclick="openDrawer('logs')" title="Live SSE Journal">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4z"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="13" x2="17" y2="13"/><line x1="7" y1="17" x2="13" y2="17"/></svg>
+      <span>Logs</span>
+    </button>
+    <button class="launch-btn" onclick="openDrawer('terminal')" title="Web Terminal">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><polyline points="7 10 10 13 7 16"/><line x1="12" y1="16" x2="17" y2="16"/></svg>
+      <span>Terminal</span>
+    </button>
+    <button class="launch-btn" onclick="openDrawer('launch')" title="All App Routes">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><line x1="10" y1="14" x2="20" y2="4"/><path d="M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg>
+      <span>Routes</span>
+    </button>
+  </div>
+</aside>
+
+<!-- TOP-RIGHT FLOATING DREAMROOT MAYAN CALENDAR & CLOCK (width 258px) -->
+<aside id="right-top-rail" class="right-top-rail">
+  <section class="clock-widget glass-widget" aria-label="SexOS Dreamroot Mayan Calendar">
+    <div class="clock-top">
+      <div>
+        <div class="clock-time" id="clock-time">--:--:--</div>
+        <div class="clock-date" id="clock-date">Loading local time...</div>
+      </div>
+      <span class="pill" id="uptime-pill">uptime --</span>
     </div>
-    <div class="wp-group">
-      <label for="wp-glass-alpha">Glass</label>
-      <input id="wp-glass-alpha" type="range" min="4" max="22" value="8" oninput="updateGlassStyle()">
+    <div class="maya-head">
+      <span>Dreamroot Mayan Calendar</span>
+      <span class="mono">GMT 584283</span>
     </div>
-    <div class="wp-group">
-      <label for="wp-glass-blur">Blur</label>
-      <input id="wp-glass-blur" type="range" min="16" max="30" value="18" oninput="updateGlassStyle()">
-    </div>
-    <div class="wp-group">
-      <label for="wp-bg-blur">BG Blur</label>
-      <input id="wp-bg-blur" type="range" min="0" max="16" value="0" oninput="updateGlassStyle()">
-    </div>
-    <div class="wp-group" style="flex:1;min-width:220px">
-      <input id="wp-custom-url" placeholder="Custom wallpaper URL or data:image/..." style="flex:1;min-width:140px">
-      <button onclick="applyCustomWallpaperUrl()">Apply</button>
-      <label class="pill" style="cursor:pointer">Upload<input id="wp-file" type="file" accept="image/*" style="display:none" onchange="uploadWallpaperFile(this)"></label>
-      <button onclick="resetWallpaper()">Reset</button>
+    <div class="maya-glyph-row">
+      <div class="maya-kin-badge" title="Dreamroot Mayan Day-Sign Glyph &amp; Bar-and-Dot Tone Numeral">
+        <svg id="maya-numeral-svg" viewBox="0 0 40 16" width="42" height="17" aria-label="Maya bar-and-dot tone numeral">
+          <circle cx="12.8" cy="4" r="2.1" fill="#f8fafc"/><circle cx="20" cy="4" r="2.1" fill="#f8fafc"/><circle cx="27.2" cy="4" r="2.1" fill="#f8fafc"/>
+          <rect x="6" y="8.5" width="28" height="3.2" rx="1.6" fill="#f8fafc"/><rect x="6" y="12.5" width="28" height="3.2" rx="1.6" fill="#f8fafc"/>
+        </svg>
+        <svg id="maya-glyph-svg" viewBox="0 0 24 24" width="52" height="52" aria-label="Maya day-sign glyph">
+          <path id="maya-glyph-back" d="" fill="#D8453E"/>
+          <path id="maya-glyph-ink" d="" fill="#1C1A1B" fill-rule="nonzero"/>
+        </svg>
+      </div>
+      <div class="maya-readout">
+        <span class="maya-lc mono" id="maya-lc">Long Count 13.0.14.2.10</span>
+        <span class="maya-cr" id="maya-tz">Tzolk'in 11 Ok</span>
+        <span class="maya-cr" id="maya-hb">Haab' 3 Mak</span>
+        <span class="maya-seal-sub" id="maya-seal-sub">Red Dragon &middot; Seal 1</span>
+      </div>
     </div>
   </section>
+</aside>
 
-  <!-- FLOATING SEARCH BAR -->
-  <div class="search-bar glass-widget">
-    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
-    <input id="global-search" type="search" placeholder="Search engines, routes, apps, or sv commands (e.g. sex-vault, *.zima.lan, sv status)..." oninput="applyGlobalSearch()" onkeydown="searchKey(event)">
-    <span class="pill acc" id="preset-badge">preset: zima</span>
-  </div>
-
-  <!-- TAB 1: OVERVIEW & ENGINES -->
-  <div id="tab-overview" class="tab-panel active">
-    <div class="hero-hud">
-      <!-- FLOATING GLASSY CLOCK & SEXOS DREAMROOT MAYAN CALENDAR -->
-      <section class="clock-widget glass-widget" aria-label="Dreamroot Mayan Clock">
-        <div class="clock-top">
-          <div>
-            <div class="clock-time" id="clock-time">--:--:--</div>
-            <div class="clock-date" id="clock-date">Loading local time...</div>
-          </div>
-          <span class="pill" id="uptime-pill">uptime --</span>
-        </div>
-        <div class="maya-head">
-          <span>SexOS Dreamroot Mayan Calendar</span>
-          <span class="mono">GMT 584283</span>
-        </div>
-        <div class="maya-row">
-          <span class="pill acc mono" id="maya-lc">Long Count 13.0.14.2.10</span>
-          <span class="pill" id="maya-tz">Tzolk'in 11 Ok</span>
-          <span class="pill" id="maya-hb">Haab' 3 Mak</span>
-        </div>
-      </section>
-
-      <!-- 4 NEON HEALTH RINGS -->
-      <section class="rings-widget glass-widget" aria-label="Neon Health Rings">
-        <div class="ring-card">
-          <div class="ring-wrap">
-            <svg viewBox="0 0 84 84" width="78" height="78"><circle class="ring-track" cx="42" cy="42" r="34"/><circle id="ring-cpu" class="ring-fill" cx="42" cy="42" r="34" stroke="#00e5ff" stroke-dasharray="213.6" stroke-dashoffset="160"/></svg>
-            <span class="ring-val" id="val-cpu" style="color:#00e5ff">25%</span>
-          </div>
-          <span class="ring-lbl">CPU</span>
-          <span class="ring-sub" id="sub-cpu">0 cores</span>
-        </div>
-        <div class="ring-card">
-          <div class="ring-wrap">
-            <svg viewBox="0 0 84 84" width="78" height="78"><circle class="ring-track" cx="42" cy="42" r="34"/><circle id="ring-mem" class="ring-fill" cx="42" cy="42" r="34" stroke="#ff00ff" stroke-dasharray="213.6" stroke-dashoffset="128"/></svg>
-            <span class="ring-val" id="val-mem" style="color:#ff00ff">40%</span>
-          </div>
-          <span class="ring-lbl">Memory</span>
-          <span class="ring-sub" id="sub-mem">Denim RAM</span>
-        </div>
-        <div class="ring-card">
-          <div class="ring-wrap">
-            <svg viewBox="0 0 84 84" width="78" height="78"><circle class="ring-track" cx="42" cy="42" r="34"/><circle id="ring-temp" class="ring-fill" cx="42" cy="42" r="34" stroke="#ff9100" stroke-dasharray="213.6" stroke-dashoffset="120"/></svg>
-            <span class="ring-val" id="val-temp" style="color:#ff9100">38&deg;C</span>
-          </div>
-          <span class="ring-lbl">Temp</span>
-          <span class="ring-sub" id="sub-temp">NVMe SMART</span>
-        </div>
-        <div class="ring-card">
-          <div class="ring-wrap">
-            <svg viewBox="0 0 84 84" width="78" height="78"><circle class="ring-track" cx="42" cy="42" r="34"/><circle id="ring-gpu" class="ring-fill" cx="42" cy="42" r="34" stroke="#00ff88" stroke-dasharray="213.6" stroke-dashoffset="54"/></svg>
-            <span class="ring-val" id="val-gpu" style="color:#00ff88">3.4x</span>
-          </div>
-          <span class="ring-lbl">GPU / Denim</span>
-          <span class="ring-sub" id="sub-gpu">VA-API + Slab</span>
-        </div>
-      </section>
-    </div>
-
-    <!-- MINIMAL SYMBOLIC VECTOR APP DOCK -->
-    <section class="app-dock glass-widget" aria-label="Symbolic App Dock">
-      <div class="dock-head">
-        <span>Symbolic Quick-Launch Dock</span>
-        <small id="dock-sub">Direct engine routes &amp; workspace shortcuts</small>
+<!-- BOTTOM-RIGHT FLOATING NEON RING SYSTEM HEALTH (width 258px) -->
+<aside id="right-bottom-rail" class="right-bottom-rail">
+  <section class="rings-widget glass-widget" aria-label="Neon Health Rings">
+    <div class="ring-card">
+      <div class="ring-wrap">
+        <svg viewBox="0 0 64 64" width="58" height="58"><circle class="ring-track" cx="32" cy="32" r="25"/><circle id="ring-cpu" class="ring-fill" cx="32" cy="32" r="25" stroke="#00e5ff" stroke-dasharray="157.1" stroke-dashoffset="118"/></svg>
+        <span class="ring-val" id="val-cpu" style="color:#00e5ff">25%</span>
       </div>
-      <div class="dock-row" id="app-dock-row">
-        <a class="launch-btn" data-eng="sex-media-srv" href="#launch" onclick="openDockEngine('sex-media-srv',event)" title="Media Streaming">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="3"/><polygon points="10,8 16,11 10,14" fill="currentColor" stroke="none"/><line x1="8" y1="21" x2="16" y2="21"/></svg>
-          <span>Media</span>
-          <small>sex-media-srv</small>
-        </a>
-        <a class="launch-btn" data-eng="sex-acquire" href="#launch" onclick="openDockEngine('sex-acquire',event)" title="Acquire Automation">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 11 12 16 17 11"/><rect x="4" y="18" width="16" height="3" rx="1.5"/></svg>
-          <span>Acquire</span>
-          <small>sex-acquire</small>
-        </a>
-        <a class="launch-btn" data-eng="sex-vault" href="#launch" onclick="openDockEngine('sex-vault',event)" title="Vault Cloud &amp; Photos">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.7 4 4 0 0 0 7 18z"/></svg>
-          <span>Vault</span>
-          <small>sex-vault</small>
-        </a>
-        <a class="launch-btn" data-eng="sex-edge" href="#launch" onclick="openDockEngine('sex-edge',event)" title="Edge Proxy &amp; SSO">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><line x1="3" y1="12" x2="21" y2="12"/></svg>
-          <span>Edge</span>
-          <small>sex-edge</small>
-        </a>
-        <a class="launch-btn" data-eng="sex-agent" href="#launch" onclick="openDockEngine('sex-agent',event)" title="Agent &amp; Local AI">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="3"/><circle cx="12" cy="12" r="2.5"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/></svg>
-          <span>Agent</span>
-          <small>sex-agent</small>
-        </a>
-        <a class="launch-btn" data-eng="sex-comms" href="#launch" onclick="openDockEngine('sex-comms',event)" title="Comms &amp; SFU">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4v-4H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></svg>
-          <span>Comms</span>
-          <small>sex-comms</small>
-        </a>
-        <button class="launch-btn" onclick="showTab('fleet')" title="Fleet Peers">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="4" width="7" height="6" rx="1.5"/><rect x="8.5" y="14" width="7" height="6" rx="1.5"/><line x1="6.5" y1="10" x2="12" y2="14"/><line x1="17.5" y1="10" x2="12" y2="14"/></svg>
-          <span>Fleet</span>
-          <small>zima &harr; narwal</small>
-        </button>
-        <button class="launch-btn" onclick="showTab('terminal')" title="Web Terminal">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><polyline points="7 10 10 13 7 16"/><line x1="12" y1="16" x2="17" y2="16"/></svg>
-          <span>Terminal</span>
-          <small>sv shell</small>
-        </button>
+      <span class="ring-lbl">CPU</span>
+      <span class="ring-sub" id="sub-cpu">0 cores</span>
+    </div>
+    <div class="ring-card">
+      <div class="ring-wrap">
+        <svg viewBox="0 0 64 64" width="58" height="58"><circle class="ring-track" cx="32" cy="32" r="25"/><circle id="ring-mem" class="ring-fill" cx="32" cy="32" r="25" stroke="#ff00ff" stroke-dasharray="157.1" stroke-dashoffset="94"/></svg>
+        <span class="ring-val" id="val-mem" style="color:#ff00ff">40%</span>
       </div>
-    </section>
-
-    <div class="kpis" id="kpis"></div>
-    <section>
-      <h2><span>PKU-Isolated Server Engines</span><span id="eng-summary"></span></h2>
-      <div class="grid" id="engines"></div>
-    </section>
-    <section class="box">
-      <h2><span>Kahn DAG Parallel Boot Waves</span></h2>
-      <div class="waves" id="waves"></div>
-    </section>
-    <div class="split">
-      <section class="box">
-        <h2><span>Routes / TLS / DNS Bindings</span></h2>
-        <table><thead><tr><th>Host</th><th>Engine</th><th>Upstream</th><th>TLS</th><th>Auth</th></tr></thead><tbody id="routes"></tbody></table>
-      </section>
-      <section class="box">
-        <h2><span>collar Capabilities &amp; VPN Kill-Switch Audit</span></h2>
-        <table><thead><tr><th>Engine</th><th>PKU</th><th>VPN / Kill-Switch</th><th>Caps</th><th>Audit</th></tr></thead><tbody id="collar"></tbody></table>
-      </section>
+      <span class="ring-lbl">Memory</span>
+      <span class="ring-sub" id="sub-mem">Denim RAM</span>
     </div>
-    <div class="split">
-      <section class="box">
-        <h2><span>SEXFS2 CoW Snapshots &amp; Rollback</span></h2>
-        <table><thead><tr><th>Snapshot ID</th><th>TXG</th><th>Reason</th><th>Action</th></tr></thead><tbody id="snaps"></tbody></table>
-      </section>
-      <section class="box">
-        <h2><span>Live Workspace Events (SSE /api/v1/events)</span></h2>
-        <div id="events"></div>
-      </section>
-    </div>
-  </div>
-
-  <!-- TAB 2: MULTI-NODE FLEET -->
-  <div id="tab-fleet" class="tab-panel">
-    <div class="kpis" id="fleet-kpis"></div>
-    <section>
-      <h2><span>Multi-Node Fleet Peers (zima Home NAS &harr; narwal Public VPS)</span></h2>
-      <div class="grid" id="fleet-nodes"></div>
-    </section>
-    <section class="box">
-      <h2><span>Cross-Node X9 Distributed Mounts</span></h2>
-      <table><thead><tr><th>Mount ID</th><th>Source</th><th>Target Mount</th><th>Mode</th><th>Latency</th><th>State</th><th>Actions</th></tr></thead><tbody id="x9-mounts"></tbody></table>
-    </section>
-    <section class="box">
-      <h2><span>Automated SEXFS2 Send/Receive Replication Schedules</span></h2>
-      <table><thead><tr><th>Job ID</th><th>Source &rarr; Target</th><th>Schedule</th><th>Last TXG</th><th>Transferred</th><th>State</th><th>Actions</th></tr></thead><tbody id="replications"></tbody></table>
-    </section>
-    <section class="box">
-      <h2><span>Patchwork Signed OTA Channel Rollout</span><span id="ota-sig" class="pill ok">Ed25519 Verified</span></h2>
-      <div id="ota-box"></div>
-    </section>
-  </div>
-
-  <!-- TAB 3: LEELOO TAILNET / HEADSCALE & DNS -->
-  <div id="tab-network" class="tab-panel">
-    <div class="kpis" id="net-kpis"></div>
-    <section class="box">
-      <h2><span>Headscale / Leeloo Multipass Nodes</span><span id="hs-url" class="mono"></span></h2>
-      <table><thead><tr><th>Node</th><th>User</th><th>Tailnet IP</th><th>Advertised / Approved Routes</th><th>Exit Node</th><th>Actions</th></tr></thead><tbody id="hs-nodes"></tbody></table>
-    </section>
-    <div class="split">
-      <section class="box">
-        <h2><span>1-Tap Wink / Preauth Join Tokens</span></h2>
-        <div class="inline-form">
-          <input id="tok-user" placeholder="user (admin)" value="admin">
-          <input id="tok-tags" placeholder="tags (tag:client)" value="tag:client">
-          <button class="primary" onclick="genJoinToken()">Generate 1-Tap Wink Token</button>
-        </div>
-        <div id="tok-list" style="margin-top:10px;display:flex;flex-direction:column;gap:6px"></div>
-      </section>
-      <section class="box">
-        <h2><span>Tailnet ACL Policy Rules</span></h2>
-        <table><thead><tr><th>ID</th><th>Action</th><th>Source</th><th>Destination</th><th></th></tr></thead><tbody id="acl-rows"></tbody></table>
-        <div class="inline-form">
-          <select id="acl-act"><option value="allow">allow</option><option value="deny">deny</option></select>
-          <input id="acl-src" placeholder="src (tag:admin)">
-          <input id="acl-dst" placeholder="dst (tag:nas:443)">
-          <button onclick="addAcl()">+ Add ACL</button>
-        </div>
-      </section>
-    </div>
-    <div class="split">
-      <section class="box">
-        <h2><span>sexdns AdBlock Filter Lists</span><button id="adblock-toggle" onclick="toggleAdblock()">Toggle AdBlock</button></h2>
-        <table><thead><tr><th>Blocklist</th><th>Entries</th><th>Hits</th><th>Status</th><th>Action</th></tr></thead><tbody id="dns-lists"></tbody></table>
-      </section>
-      <section class="box">
-        <h2><span>sexdns Custom Rewrites (*.zima.lan / *.narwallagram.com)</span></h2>
-        <table><thead><tr><th>Pattern</th><th>Target</th><th>Type</th><th></th></tr></thead><tbody id="dns-rewrites"></tbody></table>
-        <div class="inline-form">
-          <input id="rw-pat" placeholder="*.zima.lan">
-          <input id="rw-tgt" placeholder="100.64.0.10">
-          <button onclick="addRewrite()">+ Add Rewrite</button>
-        </div>
-      </section>
-    </div>
-  </div>
-
-  <!-- TAB 4: QUICK-LAUNCH -->
-  <div id="tab-launch" class="tab-panel">
-    <section>
-      <h2><span>Media, Acquire, Cloud &amp; Edge Symbolic App Launcher</span></h2>
-      <div class="launch-grid-sym" id="launch-grid"></div>
-    </section>
-  </div>
-
-  <!-- TAB 5: LIVE LOGS / JOURNAL -->
-  <div id="tab-logs" class="tab-panel">
-    <section class="box">
-      <h2>
-        <span>Live Workspace Journal (/api/v1/logs + SSE)</span>
-        <span class="actions">
-          <input id="log-filter-eng" placeholder="filter engine..." oninput="loadLogs()">
-          <input id="log-filter-kind" placeholder="filter kind..." oninput="loadLogs()">
-          <button onclick="loadLogs()">Refresh</button>
-        </span>
-      </h2>
-      <div id="journal-list"></div>
-    </section>
-  </div>
-
-  <!-- TAB 6: WEB TERMINAL -->
-  <div id="tab-terminal" class="tab-panel">
-    <section class="box">
-      <h2><span>SexOS Web Terminal (live sv shell via /api/v1/terminal/exec)</span><button onclick="clearTerm()">Clear</button></h2>
-      <div class="chips">
-        <button onclick="runTermCmd('sv status')">sv status</button>
-        <button onclick="runTermCmd('sv fleet')">sv fleet</button>
-        <button onclick="runTermCmd('sv net')">sv net</button>
-        <button onclick="runTermCmd('sv denim')">sv denim</button>
-        <button onclick="runTermCmd('sv doctor')">sv doctor</button>
-        <button onclick="runTermCmd('sv boot-plan')">sv boot-plan</button>
-        <button onclick="runTermCmd('sv routes')">sv routes</button>
-        <button onclick="runTermCmd('sv collar')">sv collar</button>
-        <button onclick="runTermCmd('sv logs')">sv logs</button>
+    <div class="ring-card">
+      <div class="ring-wrap">
+        <svg viewBox="0 0 64 64" width="58" height="58"><circle class="ring-track" cx="32" cy="32" r="25"/><circle id="ring-temp" class="ring-fill" cx="32" cy="32" r="25" stroke="#ff9100" stroke-dasharray="157.1" stroke-dashoffset="88"/></svg>
+        <span class="ring-val" id="val-temp" style="color:#ff9100">38&deg;C</span>
       </div>
-      <div id="term-out" class="term-out">SexOS Server Workspace Web Terminal ready. Type 'sv help' or click a quick command above.</div>
-      <div class="term-row">
-        <span id="term-prompt" class="mono" style="color:#e9d5ff">sv&gt;</span>
-        <input id="term-in" placeholder="sv status" onkeydown="termKey(event)">
-        <button class="primary" onclick="submitTerm()">Run</button>
+      <span class="ring-lbl">Temp</span>
+      <span class="ring-sub" id="sub-temp">NVMe SMART</span>
+    </div>
+    <div class="ring-card">
+      <div class="ring-wrap">
+        <svg viewBox="0 0 64 64" width="58" height="58"><circle class="ring-track" cx="32" cy="32" r="25"/><circle id="ring-gpu" class="ring-fill" cx="32" cy="32" r="25" stroke="#00ff88" stroke-dasharray="157.1" stroke-dashoffset="40"/></svg>
+        <span class="ring-val" id="val-gpu" style="color:#00ff88">3.4x</span>
       </div>
-    </section>
+      <span class="ring-lbl">GPU / Denim</span>
+      <span class="ring-sub" id="sub-gpu">VA-API + Slab</span>
+    </div>
+  </section>
+</aside>
+
+<!-- COLLAPSIBLE WALLPAPER & GLASS CUSTOMIZER POPOVER -->
+<section id="wp-drawer" class="wp-drawer glass-widget" aria-label="Wallpaper and Glass Controls">
+  <div class="wp-group">
+    <button id="wp-toggle" onclick="toggleWallpaperBg()">Wallpaper: ON</button>
+    <button onclick="switchPreset('zima')">Preset: zima</button>
+    <button onclick="switchPreset('narwal')">Preset: narwal</button>
+    <span class="spacer" style="flex:1"></span>
+    <button onclick="toggleWallpaperPanel()">&times;</button>
   </div>
-</main>
+  <div class="wp-group">
+    <label for="wp-glass-alpha">Glass</label>
+    <input id="wp-glass-alpha" type="range" min="4" max="22" value="8" oninput="updateGlassStyle()">
+    <label for="wp-glass-blur">Blur</label>
+    <input id="wp-glass-blur" type="range" min="16" max="30" value="18" oninput="updateGlassStyle()">
+  </div>
+  <div class="wp-group">
+    <label for="wp-bg-blur">BG Blur</label>
+    <input id="wp-bg-blur" type="range" min="0" max="16" value="0" oninput="updateGlassStyle()">
+    <label class="pill" style="cursor:pointer">Upload<input id="wp-file" type="file" accept="image/*" style="display:none" onchange="uploadWallpaperFile(this)"></label>
+    <button onclick="resetWallpaper()">Reset</button>
+  </div>
+  <div class="wp-group">
+    <input id="wp-custom-url" placeholder="Custom wallpaper URL or data:image/..." style="flex:1;min-width:160px">
+    <button onclick="applyCustomWallpaperUrl()">Apply</button>
+  </div>
+</section>
+
+<!-- SWITCHABLE MANAGEMENT DRAWER (hidden on default Home Launchpad view) -->
+<div id="drawer-backdrop" class="drawer-backdrop" onclick="if(event.target===this)closeDrawer()">
+  <main id="drawer-shell" class="drawer-shell" aria-label="Server Management Drawer">
+    <div class="drawer-head">
+      <nav class="tabs" id="tab-bar">
+        <button class="active" data-tab="overview" onclick="showTab('overview')">Overview</button>
+        <button data-tab="fleet" onclick="showTab('fleet')">Fleet</button>
+        <button data-tab="network" onclick="showTab('network')">Tailnet &amp; DNS</button>
+        <button data-tab="launch" onclick="showTab('launch')">Quick-Launch</button>
+        <button data-tab="logs" onclick="showTab('logs')">Logs</button>
+        <button data-tab="terminal" onclick="showTab('terminal')">Web Terminal</button>
+      </nav>
+      <div class="drawer-actions">
+        <span id="backend-pill" class="pill">backend: ...</span>
+        <button onclick="switchPreset('zima')">zima</button>
+        <button onclick="switchPreset('narwal')">narwal</button>
+        <button onclick="runDoctor()">sv doctor</button>
+        <button onclick="runFix()">sv fix</button>
+        <button class="primary" onclick="createSnapshot()">+ SEXFS2 Snapshot</button>
+        <button onclick="closeDrawer()" title="Close drawer &amp; return to unobstructed wallpaper">&times; Close</button>
+      </div>
+    </div>
+
+    <!-- TAB 1: OVERVIEW & ENGINES -->
+    <div id="tab-overview" class="tab-panel active">
+      <div class="kpis" id="kpis"></div>
+      <section>
+        <h2><span>PKU-Isolated Server Engines</span><span id="eng-summary"></span></h2>
+        <div class="grid" id="engines"></div>
+      </section>
+      <section class="box">
+        <h2><span>Kahn DAG Parallel Boot Waves</span></h2>
+        <div class="waves" id="waves"></div>
+      </section>
+      <div class="split">
+        <section class="box">
+          <h2><span>Routes / TLS / DNS Bindings</span></h2>
+          <table><thead><tr><th>Host</th><th>Engine</th><th>Upstream</th><th>TLS</th><th>Auth</th></tr></thead><tbody id="routes"></tbody></table>
+        </section>
+        <section class="box">
+          <h2><span>collar Capabilities &amp; VPN Kill-Switch Audit</span></h2>
+          <table><thead><tr><th>Engine</th><th>PKU</th><th>VPN / Kill-Switch</th><th>Caps</th><th>Audit</th></tr></thead><tbody id="collar"></tbody></table>
+        </section>
+      </div>
+      <div class="split">
+        <section class="box">
+          <h2><span>SEXFS2 CoW Snapshots &amp; Rollback</span></h2>
+          <table><thead><tr><th>Snapshot ID</th><th>TXG</th><th>Reason</th><th>Action</th></tr></thead><tbody id="snaps"></tbody></table>
+        </section>
+        <section class="box">
+          <h2><span>Live Workspace Events (SSE /api/v1/events)</span></h2>
+          <div id="events"></div>
+        </section>
+      </div>
+    </div>
+
+    <!-- TAB 2: MULTI-NODE FLEET -->
+    <div id="tab-fleet" class="tab-panel">
+      <div class="kpis" id="fleet-kpis"></div>
+      <section>
+        <h2><span>Multi-Node Fleet Peers (zima Home NAS &harr; narwal Public VPS)</span></h2>
+        <div class="grid" id="fleet-nodes"></div>
+      </section>
+      <section class="box">
+        <h2><span>Cross-Node X9 Distributed Mounts</span></h2>
+        <table><thead><tr><th>Mount ID</th><th>Source</th><th>Target Mount</th><th>Mode</th><th>Latency</th><th>State</th><th>Actions</th></tr></thead><tbody id="x9-mounts"></tbody></table>
+      </section>
+      <section class="box">
+        <h2><span>Automated SEXFS2 Send/Receive Replication Schedules</span></h2>
+        <table><thead><tr><th>Job ID</th><th>Source &rarr; Target</th><th>Schedule</th><th>Last TXG</th><th>Transferred</th><th>State</th><th>Actions</th></tr></thead><tbody id="replications"></tbody></table>
+      </section>
+      <section class="box">
+        <h2><span>Patchwork Signed OTA Channel Rollout</span><span id="ota-sig" class="pill ok">Ed25519 Verified</span></h2>
+        <div id="ota-box"></div>
+      </section>
+    </div>
+
+    <!-- TAB 3: LEELOO TAILNET / HEADSCALE & DNS -->
+    <div id="tab-network" class="tab-panel">
+      <div class="kpis" id="net-kpis"></div>
+      <section class="box">
+        <h2><span>Headscale / Leeloo Multipass Nodes</span><span id="hs-url" class="mono"></span></h2>
+        <table><thead><tr><th>Node</th><th>User</th><th>Tailnet IP</th><th>Advertised / Approved Routes</th><th>Exit Node</th><th>Actions</th></tr></thead><tbody id="hs-nodes"></tbody></table>
+      </section>
+      <div class="split">
+        <section class="box">
+          <h2><span>1-Tap Wink / Preauth Join Tokens</span></h2>
+          <div class="inline-form">
+            <input id="tok-user" placeholder="user (admin)" value="admin">
+            <input id="tok-tags" placeholder="tags (tag:client)" value="tag:client">
+            <button class="primary" onclick="genJoinToken()">Generate 1-Tap Wink Token</button>
+          </div>
+          <div id="tok-list" style="margin-top:10px;display:flex;flex-direction:column;gap:6px"></div>
+        </section>
+        <section class="box">
+          <h2><span>Tailnet ACL Policy Rules</span></h2>
+          <table><thead><tr><th>ID</th><th>Action</th><th>Source</th><th>Destination</th><th></th></tr></thead><tbody id="acl-rows"></tbody></table>
+          <div class="inline-form">
+            <select id="acl-act"><option value="allow">allow</option><option value="deny">deny</option></select>
+            <input id="acl-src" placeholder="src (tag:admin)">
+            <input id="acl-dst" placeholder="dst (tag:nas:443)">
+            <button onclick="addAcl()">+ Add ACL</button>
+          </div>
+        </section>
+      </div>
+      <div class="split">
+        <section class="box">
+          <h2><span>sexdns AdBlock Filter Lists</span><button id="adblock-toggle" onclick="toggleAdblock()">Toggle AdBlock</button></h2>
+          <table><thead><tr><th>Blocklist</th><th>Entries</th><th>Hits</th><th>Status</th><th>Action</th></tr></thead><tbody id="dns-lists"></tbody></table>
+        </section>
+        <section class="box">
+          <h2><span>sexdns Custom Rewrites (*.zima.lan / *.narwallagram.com)</span></h2>
+          <table><thead><tr><th>Pattern</th><th>Target</th><th>Type</th><th></th></tr></thead><tbody id="dns-rewrites"></tbody></table>
+          <div class="inline-form">
+            <input id="rw-pat" placeholder="*.zima.lan">
+            <input id="rw-tgt" placeholder="100.64.0.10">
+            <button onclick="addRewrite()">+ Add Rewrite</button>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- TAB 4: QUICK-LAUNCH -->
+    <div id="tab-launch" class="tab-panel">
+      <section>
+        <h2><span>Media, Acquire, Cloud &amp; Edge Symbolic App Launcher</span></h2>
+        <div class="launch-grid-sym" id="launch-grid"></div>
+      </section>
+    </div>
+
+    <!-- TAB 5: LIVE LOGS / JOURNAL -->
+    <div id="tab-logs" class="tab-panel">
+      <section class="box">
+        <h2>
+          <span>Live Workspace Journal (/api/v1/logs + SSE)</span>
+          <span class="actions">
+            <input id="log-filter-eng" placeholder="filter engine..." oninput="loadLogs()">
+            <input id="log-filter-kind" placeholder="filter kind..." oninput="loadLogs()">
+            <button onclick="loadLogs()">Refresh</button>
+          </span>
+        </h2>
+        <div id="journal-list"></div>
+      </section>
+    </div>
+
+    <!-- TAB 6: WEB TERMINAL -->
+    <div id="tab-terminal" class="tab-panel">
+      <section class="box">
+        <h2><span>SexOS Web Terminal (live sv shell via /api/v1/terminal/exec)</span><button onclick="clearTerm()">Clear</button></h2>
+        <div class="chips">
+          <button onclick="runTermCmd('sv status')">sv status</button>
+          <button onclick="runTermCmd('sv fleet')">sv fleet</button>
+          <button onclick="runTermCmd('sv net')">sv net</button>
+          <button onclick="runTermCmd('sv denim')">sv denim</button>
+          <button onclick="runTermCmd('sv doctor')">sv doctor</button>
+          <button onclick="runTermCmd('sv boot-plan')">sv boot-plan</button>
+          <button onclick="runTermCmd('sv routes')">sv routes</button>
+          <button onclick="runTermCmd('sv collar')">sv collar</button>
+          <button onclick="runTermCmd('sv logs')">sv logs</button>
+        </div>
+        <div id="term-out" class="term-out">SexOS Server Workspace Web Terminal ready. Type 'sv help' or click a quick command above.</div>
+        <div class="term-row">
+          <span id="term-prompt" class="mono" style="color:#e9d5ff">sv&gt;</span>
+          <input id="term-in" placeholder="sv status" onkeydown="termKey(event)">
+          <button class="primary" onclick="submitTerm()">Run</button>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
 <div id="toast"></div>
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
 const INITIAL_PRESET="zima";
-let activeTab="overview", termHist=[], termIdx=-1, activePreset=INITIAL_PRESET, customWallpaper=null, wallpaperEnabled=true;
+const MAYA_SIGNS=[];
+let activeTab="home", drawerOpen=false, termHist=[], termIdx=-1, activePreset=INITIAL_PRESET, customWallpaper=null, wallpaperEnabled=true;
 const TZOLKIN_NAMES=["Imix","Ik'","Ak'bal","K'an","Chikchan","Kimi","Manik'","Lamat","Muluk","Ok","Chuwen","Eb","Ben","Ix","Men","Kib","Kaban","Etz'nab","Kawak","Ajaw"];
+const SEAL_LABELS=["Red Dragon","White Wind","Blue Night","Yellow Seed","Red Serpent","White Worldbridger","Blue Hand","Yellow Star","Red Moon","White Dog","Blue Monkey","Yellow Human","Red Skywalker","White Wizard","Blue Eagle","Yellow Warrior","Red Earth","White Mirror","Blue Storm","Yellow Sun"];
 const HAAB_MONTHS=["Pop","Wo'","Sip","Sotz'","Sek","Xul","Yaxk'in","Mol","Ch'en","Yax","Sak'","Keh","Mak","K'ank'in","Muwan","Pax","K'ayab","Kumk'u","Wayeb'"];
 const UNIX_EPOCH_LONG_COUNT_DAYS=1856305; // JDN 2440588 - GMT 584283
 
@@ -2091,15 +2186,60 @@ function computeDreamrootMayan(d){
   const winal=Math.floor(mod(days,360)/20);
   const kin=mod(days,20);
   const tzNum=mod(days+3,13)+1;
-  const tzName=TZOLKIN_NAMES[mod(days+19,20)];
+  const sealIdx=mod(days+19,20);
+  const tzName=TZOLKIN_NAMES[sealIdx];
   const haabAt=mod(days+348,365);
   const haabDay=haabAt%20;
   const haabMonth=HAAB_MONTHS[Math.floor(haabAt/20)];
   return {
     longCount:`${baktun}.${katun}.${tun}.${winal}.${kin}`,
     tzolkin:`${tzNum} ${tzName}`,
-    haab:`${haabDay} ${haabMonth}`
+    haab:`${haabDay} ${haabMonth}`,
+    tone:tzNum,
+    sealIdx:sealIdx,
+    sealLabel:SEAL_LABELS[sealIdx]
   };
+}
+function renderMayaNumeralSvg(n){
+  const bars=Math.floor(n/5), dots=n%5;
+  const ns="http://www.w3.org/2000/svg";
+  const svg=$("maya-numeral-svg");
+  if(!svg)return;
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  const barH=3.0, gap=1.8, barW=28;
+  let y=15.0;
+  for(let i=0;i<bars;i++){
+    y-=barH;
+    const r=document.createElementNS(ns,"rect");
+    r.setAttribute("x",String((40-barW)/2));
+    r.setAttribute("y",y.toFixed(1));
+    r.setAttribute("width",String(barW));
+    r.setAttribute("height",String(barH));
+    r.setAttribute("rx","1.5");
+    r.setAttribute("fill","#f8fafc");
+    svg.appendChild(r);
+    y-=gap;
+  }
+  if(dots>0){
+    const r=2.0, step=6.6, span=(dots-1)*step;
+    const startX=20-span/2;
+    const cy=Math.max(2.6,y-r);
+    for(let i=0;i<dots;i++){
+      const c=document.createElementNS(ns,"circle");
+      c.setAttribute("cx",(startX+i*step).toFixed(1));
+      c.setAttribute("cy",cy.toFixed(1));
+      c.setAttribute("r",String(r));
+      c.setAttribute("fill","#f8fafc");
+      svg.appendChild(c);
+    }
+  }
+}
+function renderMayaGlyphSvg(sealIdx){
+  const entry=MAYA_SIGNS[sealIdx];
+  if(!entry)return;
+  const back=$("maya-glyph-back"), ink=$("maya-glyph-ink");
+  if(back){back.setAttribute("fill",entry[0]);back.setAttribute("d",entry[1]);}
+  if(ink){ink.setAttribute("d",entry[2]);}
 }
 function updateDreamrootClock(){
   const now=new Date();
@@ -2109,9 +2249,12 @@ function updateDreamrootClock(){
   $("maya-lc").textContent="Long Count "+m.longCount;
   $("maya-tz").textContent="Tzolk'in "+m.tzolkin;
   $("maya-hb").textContent="Haab' "+m.haab;
+  $("maya-seal-sub").textContent=m.sealLabel+" · Seal "+(m.sealIdx+1);
+  renderMayaNumeralSvg(m.tone);
+  renderMayaGlyphSvg(m.sealIdx);
 }
 function setRing(id,pct){
-  const circ=213.628;
+  const circ=157.08;
   const clamped=Math.max(0,Math.min(100,pct));
   $(id).style.strokeDashoffset=(circ*(1-clamped/100)).toFixed(1);
 }
@@ -2129,6 +2272,7 @@ function syncPresetWallpaper(hostname,profile){
     applyWallpaperUrl(`/assets/server-wallpapers/${next}-homarr-bg.webp`);
   }
 }
+function togglePresetQuick(){switchPreset(activePreset==="zima"?"narwal":"zima")}
 function toggleWallpaperPanel(){$("wp-drawer").classList.toggle("open")}
 function toggleWallpaperBg(){
   wallpaperEnabled=!wallpaperEnabled;
@@ -2141,7 +2285,7 @@ function updateGlassStyle(){
   const bgBlur=Math.min(16,Math.max(0,Number($("wp-bg-blur").value||0)));
   document.documentElement.style.setProperty("--glass",`rgba(255,255,255,${alpha.toFixed(2)})`);
   $("bg-wallpaper").style.filter=bgBlur>0?`blur(${bgBlur}px)`:"none";
-  document.querySelectorAll(".glass-widget,.tile,.kpi,.box,.launch-btn,.launch-card,.clock-widget,.search-bar,.rings-widget").forEach(el=>{
+  document.querySelectorAll(".glass-widget,.tile,.kpi,.box,.launch-btn,.launch-card,.clock-widget,.search-bar,.rings-widget,header.top-bar,.drawer-shell").forEach(el=>{
     el.style.backdropFilter=`blur(${blurPx}px) saturate(140%)`;
     el.style.webkitBackdropFilter=`blur(${blurPx}px) saturate(140%)`;
   });
@@ -2163,8 +2307,20 @@ function resetWallpaper(){
   $("wp-glass-alpha").value=8;$("wp-glass-blur").value=18;$("wp-bg-blur").value=0;
   updateGlassStyle();applyWallpaperUrl(`/assets/server-wallpapers/${activePreset}-homarr-bg.webp`);toast("Reset wallpaper & glass");
 }
+function openDrawer(tab){
+  drawerOpen=true;
+  $("drawer-backdrop").classList.add("open");
+  showTab(tab||"overview");
+}
+function closeDrawer(){
+  drawerOpen=false;
+  activeTab="home";
+  $("drawer-backdrop").classList.remove("open");
+  document.querySelectorAll("#top-nav-btns button[data-tab]").forEach(b=>b.classList.toggle("active",b.dataset.tab==="home"));
+}
 function applyGlobalSearch(){
   const q=($("global-search").value||"").trim().toLowerCase();
+  if(q&&!drawerOpen&&!q.startsWith("sv "))openDrawer("overview");
   document.querySelectorAll("#engines .tile, #app-dock-row .launch-btn, #launch-grid .launch-card, #routes tr").forEach(el=>{
     el.classList.toggle("hidden",Boolean(q)&&!el.textContent.toLowerCase().includes(q));
   });
@@ -2172,12 +2328,15 @@ function applyGlobalSearch(){
 function searchKey(e){
   if(e.key==="Enter"){
     const q=$("global-search").value.trim();
-    if(q.startsWith("sv ")){showTab("terminal");runTermCmd(q)}
+    if(q.startsWith("sv ")){openDrawer("terminal");runTermCmd(q)}
+  }else if(e.key==="Escape"&&drawerOpen){
+    closeDrawer();
   }
 }
+document.addEventListener("keydown",e=>{if(e.key==="Escape"&&drawerOpen)closeDrawer()});
 function openDockEngine(eng,ev){
   if(ev)ev.preventDefault();
-  showTab("launch");
+  openDrawer("launch");
   const card=document.querySelector(`#launch-grid [data-eng="${eng}"]`);
   if(card)card.scrollIntoView({behavior:"smooth",block:"center"});
 }
@@ -2191,11 +2350,12 @@ function gib(bytes){return (bytes/1073741824).toFixed(2)+" GiB"}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function jsAttr(s){return esc(String(s).replace(/\\/g,"\\\\").replace(/'/g,"\\'").replace(/\r/g,"").replace(/\n/g,""))}
 function stateCls(s){return (s==="Healthy"||s==="Online"||s==="Mounted"||s==="Succeeded"||s==="Verified")?"ok":(s==="Degraded"||s==="Backoff"||s==="Hotswapping"||s==="Staged"||s==="RollingOut"||s==="Reconnecting")?"warn":(s==="Quarantined"||s==="Failed"||s==="Unreachable"||s==="Unmounted")?"err":""}
-async function apiGet(url){const r=await fetch(url,{headers:authHeaders()});if(r.status===401){toast("401: Multipass token required (click Auth)");throw new Error("401")}if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
-async function post(url,body){const r=await fetch(url,{method:"POST",headers:authHeaders({"Content-Type":"application/json"}),body:body?JSON.stringify(body):"{}"});if(r.status===401){toast("401: Multipass token required (click Auth)");throw new Error("401")}if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
+async function apiGet(url){const r=await fetch(url,{headers:authHeaders()});if(r.status===401){toast("401: Multipass token required (click MP)");throw new Error("401")}if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
+async function post(url,body){const r=await fetch(url,{method:"POST",headers:authHeaders({"Content-Type":"application/json"}),body:body?JSON.stringify(body):"{}"});if(r.status===401){toast("401: Multipass token required (click MP)");throw new Error("401")}if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
 function showTab(name){
   activeTab=name;
   document.querySelectorAll("#tab-bar button").forEach(b=>b.classList.toggle("active",b.dataset.tab===name));
+  document.querySelectorAll("#top-nav-btns button[data-tab]").forEach(b=>b.classList.toggle("active",b.dataset.tab===name));
   document.querySelectorAll(".tab-panel").forEach(p=>p.classList.toggle("active",p.id==="tab-"+name));
   if(name==="logs")loadLogs();
   if(name==="terminal")$("term-in").focus();
@@ -2235,7 +2395,7 @@ function renderRings(st){
   const maxTemp=(st.disks&&st.disks.length)?Math.max(...st.disks.map(d=>d.temp_c||0)):34;
   setRing("ring-temp",(maxTemp/85)*100);
   $("val-temp").textContent=maxTemp+"°C";
-  $("sub-temp")&&( $("sub-temp").textContent=(st.disks&&st.disks.length?st.disks[0].protocol:"NVMe")+" SMART" );
+  $("sub-temp")&&($("sub-temp").textContent=(st.disks&&st.disks.length?st.disks[0].protocol:"NVMe")+" SMART");
 
   const ratio=st.denim_ratio_x100/100;
   setRing("ring-gpu",Math.min(100,(ratio/5)*100));
@@ -2356,12 +2516,12 @@ function renderNetwork(net){
 }
 function svgIcon(kind){
   const icons={
-    "sex-media-srv":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="3"/><polygon points="10,8 16,11 10,14" fill="currentColor" stroke="none"/><line x1="8" y1="21" x2="16" y2="21"/></svg>',
-    "sex-acquire":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 11 12 16 17 11"/><rect x="4" y="18" width="16" height="3" rx="1.5"/></svg>',
-    "sex-vault":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.7 4 4 0 0 0 7 18z"/></svg>',
-    "sex-edge":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><line x1="3" y1="12" x2="21" y2="12"/></svg>',
-    "sex-agent":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="3"/><circle cx="12" cy="12" r="2.5"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/></svg>',
-    "sex-comms":'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4v-4H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></svg>'
+    "sex-media-srv":'<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="3"/><polygon points="10,8 16,11 10,14" fill="currentColor" stroke="none"/><line x1="8" y1="21" x2="16" y2="21"/></svg>',
+    "sex-acquire":'<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 11 12 16 17 11"/><rect x="4" y="18" width="16" height="3" rx="1.5"/></svg>',
+    "sex-vault":'<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.7 4 4 0 0 0 7 18z"/></svg>',
+    "sex-edge":'<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><line x1="3" y1="12" x2="21" y2="12"/></svg>',
+    "sex-agent":'<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="3"/><circle cx="12" cy="12" r="2.5"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/></svg>',
+    "sex-comms":'<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4v-4H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></svg>'
   };
   return icons[kind]||icons["sex-edge"];
 }
@@ -2380,9 +2540,7 @@ function renderQuickLaunch(engs,routes){
     const rs=byEng[eng]||[];
     if(rs.length){
       btn.href="https://"+rs[0].host;
-      btn.target="_blank";
-      btn.rel="noreferrer";
-      btn.onclick=null;
+      btn.title=eng+" — https://"+rs[0].host;
     }
   });
   $("launch-grid").innerHTML=catalog.map(c=>{
@@ -2469,3 +2627,46 @@ updateDreamrootClock();setInterval(updateDreamrootClock,1000);
 refresh();connectSSE();setInterval(refresh,5000);
 </script></body></html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perimeter_layout_drawer_isolation_and_authentic_mayan_glyphs() {
+        let mut ws = OpsWorkspace::preset_zima(1_000);
+        let html = render_dashboard_html(&ws);
+
+        // Perimeter layout CSS invariants
+        assert!(html.contains("header.top-bar{position:fixed;top:0;left:0;right:0;height:44px;max-height:46px"));
+        assert!(html.contains(".left-dock{position:fixed;top:62px;left:14px;width:228px"));
+        assert!(html.contains(".right-top-rail{position:fixed;top:62px;right:14px;width:258px"));
+        assert!(html.contains(".right-bottom-rail{position:fixed;bottom:16px;right:14px;width:258px"));
+
+        // Switchable management drawer hidden by default (unobstructed center)
+        assert!(html.contains(".drawer-backdrop{position:fixed;inset:44px 0 0 0;z-index:25;display:none"));
+        assert!(html.contains(".drawer-backdrop.open{display:flex}"));
+        assert!(html.contains("id=\"drawer-backdrop\" class=\"drawer-backdrop\""));
+        assert!(!html.contains("id=\"drawer-backdrop\" class=\"drawer-backdrop open\""));
+
+        // Authentic traced Dreamroot Maya SVG glyph paths & bar-and-dot numerals
+        assert!(html.contains("id=\"maya-numeral-svg\""));
+        assert!(html.contains("id=\"maya-glyph-svg\""));
+        assert!(html.contains("renderMayaNumeralSvg"));
+        assert!(html.contains("renderMayaGlyphSvg"));
+        assert!(html.contains("fill-rule=\"nonzero\""));
+        assert!(html.contains("M4.83 21.45")); // Imix (seal 1) traced back/ink
+        assert!(!html.contains("const MAYA_SIGNS=[];"));
+        assert!(html.contains("const MAYA_SIGNS=[["));
+        for colour in ["#D8453E", "#F2EFE9", "#3F6FD1", "#F2C230", "#1C1A1B"] {
+            assert!(html.contains(colour), "missing Dreamroot Maya colour {colour}");
+        }
+
+        // Preset switch updates wallpaper without disturbing Maya glyph data
+        ws.load_preset("narwal", 2_000).unwrap();
+        let nw = render_dashboard_html(&ws);
+        assert!(nw.contains("data-preset=\"narwal\""));
+        assert!(nw.contains("narwal-homarr-bg.webp"));
+        assert!(nw.contains("M4.83 21.45"));
+    }
+}

@@ -26,6 +26,7 @@ extern crate alloc;
 pub mod backend;
 pub mod fleet;
 pub mod manifest;
+pub mod maya_glyphs;
 pub mod network_admin;
 pub mod supervisor;
 pub mod telemetry;
