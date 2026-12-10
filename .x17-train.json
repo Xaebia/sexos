@@ -1,9 +1,546 @@
 {
- "train": "test/x17-391",
- "base": "x17-proven (1b2d595ca)",
+ "version": 398,
+ "branch": null,
+ "base": "x17-proven",
+ "base_sha": "9e604116d9f09c2773925bef3605510c772906b5",
+ "cutoff": "2026-12-10T06:19Z",
+ "inputs": "03e7a2e48b097e3f",
  "series": [
-  { "name": "pr-1300", "pr": 1300, "head": "4589dbd23", "result": "in", "check": "scripts/x17/checks/pr-1300.toml" },
-  { "name": "pr-1302", "pr": 1302, "head": "fef50541c", "result": "in", "check": "scripts/x17/checks/pr-1302.toml" },
-  { "name": "pr-1304", "pr": 1304, "head": "83dd3581a", "result": "in", "check": "scripts/x17/checks/pr-1304.toml" }
- ]
+  {
+   "name": "pr-1165",
+   "pr": 1165,
+   "check": null,
+   "head": "eeb0ac9ec41c0d1079d94de68a98b796bb46c2e0",
+   "commits": 5,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "21ec627931 does not apply: crates/sex-std/src/sys.rs, docs/handoff/ledger/2026-12-05-net-ready-op.md, servers/sexnet/src/web.rs, spec/abi_inputs.sha256"
+  },
+  {
+   "name": "pr-1173",
+   "pr": 1173,
+   "check": null,
+   "head": "2e122d3eb58d0b46dd6124245f9e48c4a29d003d",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "2e122d3eb5 does not apply: scripts/x17/run_checks.py, servers/silk-shell/src/boot_windows.rs"
+  },
+  {
+   "name": "pr-1185",
+   "pr": 1185,
+   "check": null,
+   "head": "f4d4c045557322cc53a204628b6ec28794312258",
+   "commits": 0,
+   "skipped": 0,
+   "result": "empty",
+   "why": "no commits beyond the base and master"
+  },
+  {
+   "name": "pr-1190",
+   "pr": 1190,
+   "check": null,
+   "head": "9fee85261e23847d0f3c651e84fb3b52bae65cc1",
+   "commits": 0,
+   "skipped": 4,
+   "result": "in base",
+   "why": "every commit is already in the base in another shape"
+  },
+  {
+   "name": "pr-1191",
+   "pr": 1191,
+   "check": null,
+   "head": "675d9bd318edc92b89f402a1868da153ea6cac39",
+   "commits": 0,
+   "skipped": 2,
+   "result": "in base",
+   "why": "the base already carries every commit"
+  },
+  {
+   "name": "pr-1197",
+   "pr": 1197,
+   "check": "scripts/x17/checks/pr-1197.toml",
+   "head": "db5b0a9dfbdeb6a348b034bfa3f88746c8f10388",
+   "commits": 1,
+   "skipped": 1,
+   "result": "in"
+  },
+  {
+   "name": "pr-1201",
+   "pr": 1201,
+   "check": null,
+   "head": "0108e5ef577cac1531ae887fab29dbb01b579617",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "0108e5ef57 does not apply: crates/sex-pdx/src/boot_routes.rs"
+  },
+  {
+   "name": "pr-1202",
+   "pr": 1202,
+   "check": null,
+   "head": "d656934d4d18baa7aa7aa632168ddfc5c760bbae",
+   "commits": 0,
+   "skipped": 1,
+   "result": "in base",
+   "why": "the base already carries every commit"
+  },
+  {
+   "name": "pr-1225",
+   "pr": 1225,
+   "check": null,
+   "head": "7af370d37f2fdaa0b77a0790faa55c9beb52d1da",
+   "commits": 4,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "e0e85fa9e3 does not apply: kernel/src/hal/dgpu.rs"
+  },
+  {
+   "name": "pr-1270",
+   "pr": 1270,
+   "check": null,
+   "head": "fbc85082b285bacd302362d0ca1a8242a04344c9",
+   "commits": 1,
+   "skipped": 5,
+   "result": "dropped",
+   "why": "fbc85082b2 does not apply: apps/bench/src/main.rs"
+  },
+  {
+   "name": "pr-1273",
+   "pr": 1273,
+   "check": null,
+   "head": "1b176050ef24048cb8358dbe9fd1a0efb1927e9e",
+   "commits": 0,
+   "skipped": 2,
+   "result": "in base",
+   "why": "the base already carries every commit"
+  },
+  {
+   "name": "pr-1274",
+   "pr": 1274,
+   "check": null,
+   "head": "17f7e29ad6bed2f218ccc29218046cb84e6522cb",
+   "commits": 1,
+   "skipped": 2,
+   "result": "dropped",
+   "why": "17f7e29ad6 does not apply: servers/sexacpi/src/main.rs, servers/sexacpi/src/wmi.rs"
+  },
+  {
+   "name": "pr-1275",
+   "pr": 1275,
+   "check": null,
+   "head": "59096d7c244087e65a6b8b54fe84ce1c4c594f2b",
+   "commits": 0,
+   "skipped": 3,
+   "result": "in base",
+   "why": "the base already carries every commit"
+  },
+  {
+   "name": "pr-1277",
+   "pr": 1277,
+   "check": null,
+   "head": "20c66d0e161571167ae5eaa2c95a5b148e6bb542",
+   "commits": 2,
+   "skipped": 5,
+   "result": "dropped",
+   "why": "53fc35c260 does not apply: Cargo.lock, servers/patchwork/Cargo.toml, servers/patchwork/src/lib.rs"
+  },
+  {
+   "name": "pr-1283",
+   "pr": 1283,
+   "check": null,
+   "head": "a2e8362302f50e7237bc992215a5c1a8f82fe5ff",
+   "commits": 2,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "cfc950f5ac does not apply: Cargo.lock, apps/pdf/Cargo.toml, apps/splicy/src/smart_ingest.rs, apps/store/src/delta_patch.rs, crates/sex-hotswap/Cargo.toml, crates/sex-hotswap/src/sxsx_capsule.rs"
+  },
+  {
+   "name": "pr-1285",
+   "pr": 1285,
+   "check": null,
+   "head": "8ef2e883dce55666640d969f911b4ce221dafc7f",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "8ef2e883dc does not apply: Cargo.lock, crates/sex-js/Cargo.toml, crates/sex-js/src/es_stdlib.rs"
+  },
+  {
+   "name": "pr-1286",
+   "pr": 1286,
+   "check": null,
+   "head": "31ab78d8b85b7ea99310110f33f116dd09d4b4b5",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "31ab78d8b8 does not apply: Cargo.lock, apps/splicy/src/editorial.rs, crates/sex-bt/Cargo.toml, crates/sex-hotswap/Cargo.toml, crates/sex-hotswap/src/quiesce_coordinator.rs, crates/sex-http/src/http_cache_compress.rs"
+  },
+  {
+   "name": "pr-1289",
+   "pr": 1289,
+   "check": null,
+   "head": "a9a92d9b44d19869f476c2332704a7d1be5fd938",
+   "commits": 1,
+   "skipped": 3,
+   "result": "dropped",
+   "why": "a9a92d9b44 does not apply: apps/spindle/src/main.rs, apps/spindle/src/score_command.rs"
+  },
+  {
+   "name": "pr-1291",
+   "pr": 1291,
+   "check": null,
+   "head": "55cdb36bcb40f4d2014400de29717f5ae598598c",
+   "commits": 0,
+   "skipped": 4,
+   "result": "in base",
+   "why": "the base already carries every commit"
+  },
+  {
+   "name": "pr-1293",
+   "pr": 1293,
+   "check": "scripts/x17/checks/pr-1293.toml",
+   "head": "d7ef7569fd4a76f66876f50c009653da0ac2d347",
+   "commits": 3,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1295",
+   "pr": 1295,
+   "check": "scripts/x17/checks/pr-1295.toml",
+   "head": "4c01f4d6676e01a995cf11d2608b69652d49ca88",
+   "commits": 2,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1296",
+   "pr": 1296,
+   "check": "scripts/x17/checks/pr-1296.toml",
+   "head": "37dd51aa3e97f7d19a5cd50a4f0b3dfa84b692be",
+   "commits": 2,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1298",
+   "pr": 1298,
+   "check": "scripts/x17/checks/pr-1298.toml",
+   "head": "f07376cdd1c0ee6bb0ad8674ec1c4d481e14958c",
+   "commits": 2,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1300",
+   "pr": 1300,
+   "check": "scripts/x17/checks/pr-1300.toml",
+   "head": "432d24512491e2f0b439a2840210b31ea8fd88bc",
+   "commits": 1,
+   "skipped": 7,
+   "result": "in"
+  },
+  {
+   "name": "pr-1301",
+   "pr": 1301,
+   "check": "scripts/x17/checks/pr-1301.toml",
+   "head": "ff693dcbad69a7fbac05f735eb2de83810564744",
+   "commits": 3,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1302",
+   "pr": 1302,
+   "check": "scripts/x17/checks/pr-1302.toml",
+   "head": "e75799dc4db62c354d8eda7259984b8895d899d8",
+   "commits": 1,
+   "skipped": 5,
+   "result": "in"
+  },
+  {
+   "name": "pr-1304",
+   "pr": 1304,
+   "check": null,
+   "head": "83dd3581a29869ec7f4c63290c31b86220f021d7",
+   "commits": 0,
+   "skipped": 7,
+   "result": "in base",
+   "why": "every commit is already in the base in another shape"
+  },
+  {
+   "name": "pr-1305",
+   "pr": 1305,
+   "check": "scripts/x17/checks/pr-1305.toml",
+   "head": "20647c905a633255612f7e6998b9cde0895b1590",
+   "commits": 2,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1306",
+   "pr": 1306,
+   "check": null,
+   "head": "e5963045f141e00d7491f6a0c6bd8e27ae3ce3b5",
+   "commits": 2,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "b7ca4aabb6 does not apply: servers/silk-shell/src/main.rs, servers/silk-shell/src/shell/proofs_palette.rs, servers/silk-shell/src/shell/proofs_panels.rs"
+  },
+  {
+   "name": "pr-1307",
+   "pr": 1307,
+   "check": null,
+   "head": "82646e8a88c5fe1d36719f9f733b86c645fd7ee8",
+   "commits": 2,
+   "skipped": 1,
+   "result": "dropped",
+   "why": "3776d89700 does not apply: servers/sexfiles/src/fs_service.rs, servers/sexfiles/src/program_store.rs"
+  },
+  {
+   "name": "pr-1308",
+   "pr": 1308,
+   "check": "scripts/x17/checks/pr-1308.toml",
+   "head": "894f7cc6f1e7fb7ec8396d9d08782430a690b22a",
+   "commits": 1,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1309",
+   "pr": 1309,
+   "check": null,
+   "head": "d8781fc762ea479c1275fa1532538ab9c0f7ca72",
+   "commits": 1,
+   "skipped": 1,
+   "result": "dropped",
+   "why": "fcbafb81cc does not apply: servers/sexfiles/src/fs_service.rs, servers/sexfiles/src/program_store.rs"
+  },
+  {
+   "name": "pr-1310",
+   "pr": 1310,
+   "check": null,
+   "head": "d7029f2f8d33c17e0738644439a4f2ea4941c76b",
+   "commits": 2,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1311",
+   "pr": 1311,
+   "check": null,
+   "head": "270bf0fbbade2177de7b21185161717ad1461dde",
+   "commits": 1,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1312",
+   "pr": 1312,
+   "check": null,
+   "head": "628f0151e2f432452f37079566b150eb62486d23",
+   "commits": 2,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1314",
+   "pr": 1314,
+   "check": null,
+   "head": "f6b41560d32ef1b5cbe705b937119b580846f0e8",
+   "commits": 2,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "4129aa66c7 does not apply: crates/quil-ui/src/lib.rs"
+  },
+  {
+   "name": "pr-1315",
+   "pr": 1315,
+   "check": null,
+   "head": "d6246391898075b49d17a20425c8620655b8a2d4",
+   "commits": 4,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "1f39849052 does not apply: crates/sex-js/src/lib.rs, scripts/https_html_gate.py, tests/browser_html_text.rs, tests/browser_script.rs"
+  },
+  {
+   "name": "pr-1319",
+   "pr": 1319,
+   "check": null,
+   "head": "9b5988364f7990eee6520639ecfe031e106c4889",
+   "commits": 2,
+   "skipped": 6,
+   "result": "dropped",
+   "why": "6bc2e0833c does not apply: kernel/src/hal/acpi.rs, spec/kernel_budget/2026-12-07-acpi-per-core-residency-fix.toml"
+  },
+  {
+   "name": "pr-1320",
+   "pr": 1320,
+   "check": null,
+   "head": "0868890fe9483942588ede9ee994b0fedbb68fd4",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "0868890fe9 does not apply: servers/cufflinks/src/main.rs"
+  },
+  {
+   "name": "pr-1321",
+   "pr": 1321,
+   "check": null,
+   "head": "6720dde84992f1a00ef91df884cc81a8b84637d7",
+   "commits": 1,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1322",
+   "pr": 1322,
+   "check": null,
+   "head": "0ee8ff096ed45f98b4eeba6cc432c8e29d813272",
+   "commits": 4,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "bd5baa32af does not apply: servers/sexdisplay/src/main.rs"
+  },
+  {
+   "name": "pr-1323",
+   "pr": 1323,
+   "check": null,
+   "head": "f2fd6ced0787b6231f183062a7a4de11983bfa66",
+   "commits": 2,
+   "skipped": 3,
+   "result": "dropped",
+   "why": "a84e7c0eda does not apply: apps/spindle/src/main.rs, apps/spindle/src/tether_command.rs"
+  },
+  {
+   "name": "pr-1324",
+   "pr": 1324,
+   "check": null,
+   "head": "a565ceba7663fc3aef3cdb06730f4c11439137e7",
+   "commits": 2,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "20e2093cd7 does not apply: crates/sex-wifi/src/csr.rs, crates/sex-wifi/tests/driver.rs, servers/sexnet/src/main.rs"
+  },
+  {
+   "name": "pr-1325",
+   "pr": 1325,
+   "check": null,
+   "head": "a2c6520f2331d5213871b0d3128e467e650bd2c0",
+   "commits": 0,
+   "skipped": 1,
+   "result": "in base",
+   "why": "the base already carries every commit"
+  },
+  {
+   "name": "pr-1331",
+   "pr": 1331,
+   "check": null,
+   "head": "a4e75442e507109253dc471fbc2b6e719669ed63",
+   "commits": 2,
+   "skipped": 6,
+   "result": "dropped",
+   "why": "497e803f4c does not apply: kernel/src/hal/acpi.rs"
+  },
+  {
+   "name": "pr-1332",
+   "pr": 1332,
+   "check": null,
+   "head": "9cbb1955ef1c6caf5788c37c495b57be49eb34eb",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "9cbb1955ef does not apply: servers/sexbell/src/hda.rs, servers/sexbell/src/sound.rs"
+  },
+  {
+   "name": "pr-1333",
+   "pr": 1333,
+   "check": null,
+   "head": "60219366492db375f357a420e0b6f9323cfa0a0d",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "6021936649 does not apply: servers/sexusb/src/thunderbolt.rs"
+  },
+  {
+   "name": "pr-1334",
+   "pr": 1334,
+   "check": null,
+   "head": "d06e3713c2dda9a4be6d63a3995b9e6c54f811c9",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "d06e3713c2 does not apply: Cargo.lock, kernel/Cargo.toml, kernel/src/devmgr.rs"
+  },
+  {
+   "name": "pr-1335",
+   "pr": 1335,
+   "check": null,
+   "head": "318fbffade321a8aeab2ba8de29e218437e45435",
+   "commits": 2,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "dd975b4176 does not apply: servers/sexnet/src/main.rs"
+  },
+  {
+   "name": "pr-1336",
+   "pr": 1336,
+   "check": null,
+   "head": "295fe4139274b566ec8bb39b956472cf2d499bcc",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "295fe41392 does not apply: servers/sexbell/src/sound.rs"
+  },
+  {
+   "name": "pr-1337",
+   "pr": 1337,
+   "check": null,
+   "head": "62b79d28f8eac0a3d6d6e99b4bda77ccdb6bcf1b",
+   "commits": 2,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "409e4acbd1 does not apply: crates/sex-gpu-nv/src/rm.rs"
+  },
+  {
+   "name": "pr-1338",
+   "pr": 1338,
+   "check": null,
+   "head": "023aee71a8db0743f9823f587fd62fc226c62dbd",
+   "commits": 9,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "18b884183b does not apply: crates/sex-pdx/src/nvidia_gpu.rs, crates/sex-pdx/src/nvk_resource.rs"
+  },
+  {
+   "name": "pr-1339",
+   "pr": 1339,
+   "check": null,
+   "head": "8cb7bcbfce50e68d8659e4680a4783dd2c60a775",
+   "commits": 136,
+   "skipped": 6,
+   "result": "dropped",
+   "why": "1c75b46889 does not apply: kernel/src/hal/dgpu.rs, kernel/src/pci_command.rs, spec/abi_inputs.sha256"
+  },
+  {
+   "name": "pr-1340",
+   "pr": 1340,
+   "check": null,
+   "head": "98f6563678c70247e8550ca7950d7fcdc9dd475d",
+   "commits": 135,
+   "skipped": 6,
+   "result": "dropped",
+   "why": "1c75b46889 does not apply: kernel/src/hal/dgpu.rs, kernel/src/pci_command.rs, spec/abi_inputs.sha256"
+  },
+  {
+   "name": "pr-1385",
+   "pr": 1385,
+   "check": null,
+   "head": "c1154cf3e8040fe3199c5f0c70a5ee9260a02f3f",
+   "commits": 7,
+   "skipped": 0,
+   "result": "in"
+  }
+ ],
+ "fixups": []
 }
