@@ -1,2 +1,2 @@
-change = 45
-reason = "Raised. VT-d fault counts for a driver (dma_lend OP_VTD_FAULT_COUNTS = 7, page-zero read classification, unit overflow count; +35 formatted lines) plus the GPU service's Files route and file region (PR 1413, +7). The counts are IOMMU state only the kernel holds; the RTX driver's release and diagnostic guards refuse to proceed on any unclassified fault (x17-proven, dgpu-release-run1/2)."
+change = 38
+reason = "Raised. VT-d fault counts for a driver (dma_lend OP_VTD_FAULT_COUNTS = 7, page-zero read classification, unit overflow count; +35 formatted lines). The counts are IOMMU state only the kernel holds; the RTX driver's release and diagnostic guards refuse to proceed on any unclassified fault (x17-proven, dgpu-release-run1/2)."
