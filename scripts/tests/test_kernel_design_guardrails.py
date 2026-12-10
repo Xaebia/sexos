@@ -147,6 +147,12 @@ class KernelGuardrails(unittest.TestCase):
                              p.read_text(errors="replace"))]
         self.assertEqual(bad, [], "firmware AML belongs in servers/sexacpi, not the kernel")
 
+    def test_no_retired_libc_trampoline_exists(self):
+        # sexc/ and servers/sexc/ were retired (archived at archive/orphans-2026-12-07).
+        # Keep "sexc" in COMPAT_CRATES above and ensure no libc trampoline stub returns.
+        found = [rel for rel in ("sexc", "servers/sexc") if (ROOT / rel).exists()]
+        self.assertEqual(found, [], "retired libc trampoline stubs must not exist in the tree")
+
 
 class BridgeLedger(unittest.TestCase):
     def test_every_bridge_has_a_ledger_row(self):

@@ -194,6 +194,9 @@ impl Server {
             false
         }
     }
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some() || self.state != State::Idle
+    }
     pub fn poll(&mut self) {
         if let Some(word) = self.pending {
             if sex_pdx::pdx_reply(c::CLIENT, word) == 0 {

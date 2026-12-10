@@ -3,6 +3,13 @@ rustflags = ["-C", "target-cpu=generic"]
 
 [env]
 PKG_CONFIG_ALLOW_CROSS = "1"
+# C and C++ inside Rust programs (cc-rs in -sys crates, tree-sitter grammars...): the
+# SexOS sysroot's compilers, through sdk/cc (docs/sdk/C_CXX_TOOLCHAIN.md).
+CC_x86_64_sex_std = { value = "sdk/cc/x86_64-sex-std-cc", relative = true }
+CXX_x86_64_sex_std = { value = "sdk/cc/x86_64-sex-std-c++", relative = true }
+AR_x86_64_sex_std = { value = "sdk/cc/x86_64-sex-std-ar", relative = true }
+CFLAGS_x86_64_sex_std = "-O2"
+CXXFLAGS_x86_64_sex_std = "-O2"
 
 [unstable]
 json-target-spec = true

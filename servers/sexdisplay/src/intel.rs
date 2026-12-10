@@ -350,6 +350,10 @@ impl Intel {
     }
 
     /// Refresh rates the panel offers without a modeset, millihertz.
+    pub fn active_refresh_mhz(&self) -> u32 {
+        self.refresh.map_or(60_000, |rf| rf.running.refresh_mhz())
+    }
+
     pub fn refresh_rates(&self, out: &mut [u32]) -> usize {
         let Some(rf) = self.refresh else { return 0 };
         let panel = unsafe { &*core::ptr::addr_of!(PANEL) };

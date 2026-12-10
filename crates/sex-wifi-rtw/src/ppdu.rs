@@ -18,9 +18,20 @@
 //!   and its rate index, guard interval and bandwidth equal the report's.
 //! - Signal (dBm) = (max(RSSI A, RSSI B) >> 1) - 110; the chain signals the
 //!   same per path.
+//! - After the header the PHY status IEs follow (`rtw89_core_rx_parse_phy_sts`,
+//!   `rtw89_core_process_phy_status_ie`, `rtw89_core_parse_phy_status_ie01`):
+//!   only for a report of a CCK packet page or higher, behind the header (and
+//!   a second header when HDR_2_EN is set). Each IE's length comes from the
+//!   802.11ax length table, or from its own length field (8-byte units) for a
+//!   variable one; a length of 0 or one past the end fails the walk. IEs
+//!   are read only for a frame to us (A1 matched) or when the IE is IE01.
+//!   IE01 of an OFDM-or-faster frame to us gives the preamble CFO (12-bit
+//!   two's complement), which CFO tracking accumulates per MAC id
+//!   (`rtw89_phy_cfo_parse`; `track::Track::on_ppdu`).
 
 use crate::rx::RxDesc;
 use crate::scan_regs as s;
+use crate::track_regs as t;
 
 const fn get(word: u32, mask: u32) -> u32 { (word & mask) >> mask.trailing_zeros() }
 
@@ -45,13 +56,80 @@ pub struct PhyPpdu {
     /// From the MAC info's first user with a valid MAC id.
     pub has_data: bool,
     pub has_bcn: bool,
+    /// From the report's descriptor: A1 matched (`to_self`), MAC id, rate.
+    pub to_self: bool,
+    pub mac_id: u8,
+    pub rate: u16,
+    /// PHY status header word 0's HDR_2_EN.
+    pub hdr_2_en: bool,
+    /// The IE walk went through (Linux's `phy_ppdu->valid`).
+    pub sts_valid: bool,
+    /// The preamble CFOs of the IE01s read (sum, count): what Linux hands
+    /// `rtw89_phy_cfo_parse`, also when a later IE fails the walk.
+    pub cfo_sum: i32,
+    pub cfo_cnt: u16,
+}
+
+/// The 802.11ax PHY status IE lengths (`rtw89_phy_gen_ax.physt_ie_len`),
+/// `VAR_LEN` for an IE that carries its own.
+const IE_LEN_AX: [u8; 32] = {
+    const V: u8 = t::VAR_LEN as u8;
+    [16, 32, 24, 24, 8, 8, 8, 8, V, 8, V, 176, V, V, V, V, V, V, 16, 24, V, V, V, 0, 24, 24, 24, 24, 32, 32, 32, 32]
+};
+
+/// rtw89_core_get_phy_status_ie_len.
+pub fn ie_len(w0: u32) -> usize {
+    let ie = get(w0, t::RTW89_PHY_STS_IEHDR_TYPE) as usize;
+    match IE_LEN_AX[ie] {
+        l if l as u32 == t::VAR_LEN => (get(w0, t::RTW89_PHY_STS_IEHDR_LEN) * t::VAR_LEN_UNIT) as usize,
+        l => l as usize,
+    }
+}
+
+/// rtw89_core_rx_parse_phy_sts over a PHY status `phy` whose header parsed
+/// (not in monitor mode): walks the IEs, collects the IE01 CFOs, and says
+/// whether the walk went through.
+fn parse_ies(p: &mut PhyPpdu, phy: &[u8]) -> bool {
+    if (p.ie as u32) < t::RTW89_CCK_PKT { return false; }
+    let mut pos = t::PHY_STS_HDR_LEN as usize;
+    if p.hdr_2_en { pos += t::PHY_STS_HDR_LEN as usize; }
+    let end = phy.len();
+    let mut ie09 = false;
+    while pos < end {
+        let w0 = match phy.get(pos..pos + 4) {
+            Some(x) => u32::from_le_bytes([x[0], x[1], x[2], x[3]]),
+            // Fewer than 4 bytes left: every IE length is 0 or at least 8,
+            // so Linux's walk fails here whatever it reads.
+            None => return false,
+        };
+        if ie09 && end - pos == 8 && w0 == 0 { break; }
+        let len = ie_len(w0);
+        let ie_pos = pos;
+        pos += len;
+        if pos > end || len == 0 { return false; }
+        let ie = get(w0, t::RTW89_PHY_STS_IEHDR_TYPE);
+        if !(p.to_self || ie == t::RTW89_PHYSTS_IE01_CMN_OFDM) { continue; }
+        match ie {
+            t::RTW89_PHYSTS_IE01_CMN_OFDM => {
+                if (p.rate as u32) < t::RTW89_HW_RATE_OFDM6 || !p.to_self { continue; }
+                let Some(w1) = word(&phy[ie_pos..], 1) else { continue };
+                let raw = get(w1, t::RTW89_PHY_STS_IE01_W1_PREMB_CFO);
+                // sign_extend32(raw, 11)
+                p.cfo_sum += ((raw << 20) as i32) >> 20;
+                p.cfo_cnt += 1;
+            }
+            t::RTW89_PHYSTS_IE09_FTR_0 => ie09 = true,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Parses one PPDU status report (the bytes behind its RX descriptor).
 /// Returns what Linux has after `rtw89_core_rx_process_ppdu_sts`'s parse
 /// steps: on any failure the RSSI values stay 0 and `valid` is false.
 pub fn parse(desc: &RxDesc, b: &[u8]) -> PhyPpdu {
-    let mut p = PhyPpdu::default();
+    let mut p = PhyPpdu { to_self: desc.addr1_match, mac_id: desc.mac_id, rate: desc.data_rate, ..PhyPpdu::default() };
     let mut off = 0usize;
     if desc.mac_info_valid {
         let (Some(w0), Some(w1)) = (word(b, 0), word(b, 1)) else { return p };
@@ -80,6 +158,8 @@ pub fn parse(desc: &RxDesc, b: &[u8]) -> PhyPpdu {
     p.ie = get(w0, s::RTW89_PHY_STS_HDR_W0_IE_MAP) as u8;
     p.rssi_avg = get(w0, s::RTW89_PHY_STS_HDR_W0_RSSI_AVG) as u8;
     p.rssi = [get(w1, s::RTW89_PHY_STS_HDR_W1_RSSI_A) as u8, get(w1, s::RTW89_PHY_STS_HDR_W1_RSSI_B) as u8];
+    p.hdr_2_en = w0 & s::RTW89_PHY_STS_HDR_W0_HDR_2_EN != 0;
+    p.sts_valid = parse_ies(&mut p, phy);
     p
 }
 
