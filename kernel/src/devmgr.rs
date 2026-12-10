@@ -86,6 +86,16 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
                 serial_println!("[kernel.cap.class.skip] kind=Hda reason=display_audio vendor={:04x} device={:04x}", dev.vendor_id, dev.device_id);
                 false
             }
+            // Display audio beside another driver's graphics function: its own pool and
+            // its own IOMMU domain (`sex_pcipm::handover::audio_isolated`).
+            Lease::Hda if crate::device_lease::display_audio(&dev)
+                && sex_pcipm::handover::audio_isolated(crate::device_lease::display_audio_owner(&dev), owner) => {
+                class_lease(&dev, crate::device_lease::Kind::Hda, pd, slot, false) && {
+                    crate::boot_memory::display_audio_pool(pd.id);
+                    crate::iommu::isolate((dev.bus, dev.dev, dev.func), pd.id);
+                    true
+                }
+            }
             Lease::Hda => class_lease(&dev, crate::device_lease::Kind::Hda, pd, slot, first),
             Lease::Ahci => class_lease(&dev, crate::device_lease::Kind::Ahci, pd, slot, first),
             Lease::Wifi => class_lease(&dev, crate::device_lease::Kind::Wifi, pd, slot, first),

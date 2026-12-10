@@ -83,6 +83,8 @@ struct State {
     units: Vec<Unit>,
     domains: Vec<Domain>,
     devices: Vec<Device>,
+    /// Requesters with a domain of their own (`isolate`): (device, domain id, table).
+    isolated: Vec<(Bdf, u16, Table)>,
     levels: u8,
     frames: KernelFrames,
     /// Next free domain id (services, firmware-reserved devices, self-test).
@@ -94,6 +96,24 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// BOOT: requesters that get their own domain, mapping only their owner's
+/// `SLOT_DISPLAY_HDA_DMA` pool (display audio beside another driver's GPU).
+static ISOLATED: Mutex<[Option<(Bdf, u32)>; 4]> = Mutex::new([None; 4]);
+
+/// BOOT, as `devmgr` leases it: `at` gets a domain of its own holding only `pd`'s
+/// display audio pool. Nothing can be lent into it.
+pub fn isolate(at: (u8, u8, u8), pd: u32) {
+    let mut t = ISOLATED.lock();
+    match t.iter_mut().find(|e| e.is_none()) {
+        Some(e) => *e = Some((Bdf::new(at.0, at.1, at.2), pd)),
+        None => { serial_println!("[iommu.isolate.skip] {:02x}:{:02x}.{} pd={} reason=table_full", at.0, at.1, at.2, pd); }
+    }
+}
+
+/// Is `at`, leased to `pd`, an isolated requester (its DMA authority is its own pool)?
+pub fn isolated(at: (u8, u8, u8), pd: u32) -> bool {
+    ISOLATED.lock().iter().flatten().any(|&(b, p)| b == Bdf::new(at.0, at.1, at.2) && p == pd)
+}
 
 /// Table frames come from one BOOT reservation, sized for the domains found.
 struct KernelFrames { hhdm: u64, coherent: bool, base: u64, next: u64, count: u64 }
@@ -535,7 +555,14 @@ pub fn init_boot() {
     let hhdm = crate::HHDM_REQUEST.response().expect("IOMMU_HHDM").offset;
     let Some((mut units, levels, max_did, coherent)) = find_units(&firmware, hhdm) else { return };
     let format = vendor.format();
-    let (leased, pools) = leases();
+    let (leased, mut pools) = leases();
+    // Isolated requesters' pools stay out of their owner's service domain.
+    let isolated_pools: Vec<(Bdf, u32, u64, u64)> = ISOLATED.lock().iter().flatten().filter_map(|&(bdf, pd)| {
+        let g = match crate::ipc::DOMAIN_REGISTRY.get(pd)?.find_capability(sex_pdx::pci_command::SLOT_DISPLAY_HDA_DMA as u32)?.data {
+            CapabilityData::Region(g) => g, _ => return None };
+        Some((bdf, pd, g.dma_base?, g.length))
+    }).collect();
+    pools.retain(|p| !isolated_pools.iter().any(|i| i.1 == p.0 && i.2 == p.1));
     let reserved = firmware.reserved();
     let pci = crate::hal::pci::enumerate_bus();
     let present: Vec<Bdf> = pci.iter().map(|d| Bdf::new(d.bus, d.dev, d.func)).collect();
@@ -558,6 +585,7 @@ pub fn init_boot() {
         need += 1 + window_frames + pools.iter().filter(|p| p.0 == pd).map(|&(_, b, l)| range_tables(b, l)).sum::<u64>()
             + reserved.iter().filter(|r| leased.iter().any(|&(lb, lp)| lp == pd && covers(r, lb))).map(|r| range_tables(r.start, r.end.saturating_sub(r.start))).sum::<u64>();
     }
+    need += isolated_pools.iter().map(|&(_, _, base, length)| 1 + range_tables(base, length)).sum::<u64>();
     for r in &reserved {
         let targets = if r.first == r.last { 1 } else { present.iter().filter(|b| covers(r, **b)).count() as u64 };
         need += targets * (2 + range_tables(r.start, r.end.saturating_sub(r.start)));
@@ -585,7 +613,7 @@ pub fn init_boot() {
             if let Hw::Vtd { root, .. } = &mut u.hw { *root = table; }
         }
     }
-    let mut state = State { vendor, units, domains: Vec::new(), devices: Vec::new(), levels, frames, next_did: 1, sink: 0, offers: Vec::new() };
+    let mut state = State { vendor, units, domains: Vec::new(), devices: Vec::new(), isolated: Vec::new(), levels, frames, next_did: 1, sink: 0, offers: Vec::new() };
 
     // One domain per service with at least one translated device.
     for &(bdf, pd) in &leased {
@@ -623,8 +651,22 @@ pub fn init_boot() {
             state.next_did += 1;
             state.domains.push(Domain { pd, did, table, window: Window::new(base), loans: Vec::new(), faults: 0, active: false, stuck: 0 });
         }
-        let Some(dom) = state.domains.iter().find(|x| x.pd == pd) else { continue };
-        let (root, did) = (dom.table.root, dom.did);
+        let (root, did) = if let Some(&(_, _, base, length)) = isolated_pools.iter().find(|i| i.0 == bdf && i.1 == pd) {
+            if !state.isolated.iter().any(|x| x.0 == bdf) {
+                let did = state.next_did;
+                if did as u32 >= max_did { serial_println!("[iommu.domain.skip] {:02x}:{:02x}.{} pd={} reason=domain_ids", b, d, f, pd); continue; }
+                let table = Table::new(&mut state.frames, levels, format).expect("IOMMU_ISOLATED_TABLE");
+                table.map_range(&mut state.frames, base, base, length, READ | WRITE).expect("IOMMU_ISOLATED_POOL");
+                state.next_did += 1;
+                serial_println!("[iommu.domain.isolated] {:02x}:{:02x}.{} pd={} did={} base={:#x} bytes={} lending=refused", b, d, f, pd, did, base, length);
+                state.isolated.push((bdf, did, table));
+            }
+            let Some((_, did, table)) = state.isolated.iter().find(|x| x.0 == bdf) else { continue };
+            (table.root, *did)
+        } else {
+            let Some(dom) = state.domains.iter().find(|x| x.pd == pd) else { continue };
+            (dom.table.root, dom.did)
+        };
         for (source, how) in [(Some(bdf), ""), (firmware.alias(bdf), " alias=1"), (behind_vmd, " vmd_endpoint=1")] {
             let Some(source) = source else { continue };
             if let Some(other) = state.devices.iter().find(|d| d.bdf == source) {
@@ -918,7 +960,8 @@ pub fn requester(pd: u32, at: (u8, u8, u8), attached: bool) -> bool {
     let Some(s) = guard.as_mut() else { return true };
     let bdf = Bdf::new(at.0, at.1, at.2);
     let Some(unit) = s.devices.iter().find(|d| d.bdf == bdf && d.pd == pd).map(|d| d.unit) else { return true };
-    let entry = s.domains.iter().find(|d| d.pd == pd).map(|d| (d.table.root, d.did)).filter(|_| attached);
+    let entry = s.isolated.iter().find(|x| x.0 == bdf).map(|x| (x.2.root, x.1))
+        .or_else(|| s.domains.iter().find(|d| d.pd == pd).map(|d| (d.table.root, d.did))).filter(|_| attached);
     if attached && entry.is_none() { return false; }
     let levels = s.levels;
     s.units[unit].attach(&mut s.frames, bdf, entry, levels)

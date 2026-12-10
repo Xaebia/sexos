@@ -987,7 +987,7 @@ pub fn open_ga104_route() -> Result<u64, &'static str> {
     }
     let irq = sex_pdx::device::at_slot(slot).is_some_and(|l| l.vectors > 0)
         && sex_pdx::device::irq_unmask(slot, 0).is_ok();
-    match crate::hda::Hda::open(view, dma, irq) {
+    match crate::hda::Hda::open(view, dma, irq, 0x10de) {
         Ok(mut hda) => if hda.display_ready() {
             hda.arm(false);
             let now = sex_pdx::get_ticks();
@@ -996,6 +996,7 @@ pub fn open_ga104_route() -> Result<u64, &'static str> {
             }); }
             sex_pdx::serial_record!("[bell.hdmi.route] state=ready slot={} selected=0 irq={} gpu_epoch={}",
                 slot, irq as u8, peer.epoch);
+            report_audio_use(1);
             Ok(peer.epoch)
         } else {
             let stopped = hda.shutdown();
@@ -1026,8 +1027,16 @@ fn unfollow_ga104_route() {
     let Some(p) = player() else { return };
     if p.primary_on { return; }
     p.primary_on = true;
-    let restored = p.card.select(mixer::AUTO);
+    let (restored, moved) = p.card.select(mixer::AUTO);
+    if moved { p.forget_flying(); }
     sex_pdx::serial_record!("[bell.hdmi.route] state=unfollow restored={}", restored as u8);
+}
+
+/// Tell the GPU power broker how many HDMI audio routes are open (kind 2), so it never
+/// asks for a release mid-playback (`power::CTL_DGPU_USE`).
+fn report_audio_use(count: u8) {
+    let r = sex_pdx::power::control(sex_pdx::power::CTL_DGPU_USE, 2 | count.min(31) << 3);
+    sex_pdx::serial_record!("[bell.hdmi.use] streams={} ok={}", count, r.is_ok() as u8);
 }
 
 fn close_ga104_device(slot: u64, view: m::RegionView) -> bool {
@@ -1056,6 +1065,10 @@ pub fn close_ga104_route(reason: &'static str) -> bool {
     };
     let closed = stopped && device;
     if closed {
+        // The card may power off again: no HDMI stream, the lease parked.
+        report_audio_use(0);
+        let released = c::lease_release(slot);
+        sex_pdx::serial_record!("[bell.hdmi.ga104.lease] slot={} released={:?}", slot, released);
         unsafe { *core::ptr::addr_of_mut!(GA104_ROUTE) = None; }
         unsafe { *core::ptr::addr_of_mut!(GA104_ELD_VERIFIED) = false; }
         unfollow_ga104_route();
@@ -1155,7 +1168,7 @@ pub fn qualify_ga104_pcm(tone: bool) -> Result<Ga104PcmProof, &'static str> {
     let irq = sex_pdx::device::at_slot(slot).is_some_and(|l| l.vectors > 0)
         && sex_pdx::device::irq_unmask(slot, 0).is_ok();
     let result = (|| {
-        let mut h = crate::hda::Hda::open(view, dma, irq)?;
+        let mut h = crate::hda::Hda::open(view, dma, irq, 0x10de)?;
         let (advanced, first, last, completions) = h.qualify_silence(120);
         if !advanced { let _ = h.shutdown(); return Err("silent_lpib_stalled"); }
         let mut proof = Ga104PcmProof { silent_first: first, silent_last: last, final_lpib: last,

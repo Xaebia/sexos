@@ -1,0 +1,2 @@
+change = 115
+reason = "Raised. Display audio beside another driver's GPU (the x17's RTX 3070 HDMI audio, 01:00.1): device_lease::display_audio_driven follows the hand-over table (function 0 held by a driver) instead of a vendor id, BOOT gives that function its own DMA pool (slot 31) and its own IOMMU domain mapping only that pool (no lending), pci_command checks bus mastering against that pool, lease_handover::owner_of. Rule in sex_pcipm::handover::audio_isolated (host test). IOMMU tables and DMA pools exist only at BOOT, so this cannot move to a server."

@@ -77,5 +77,13 @@ pub fn display_audio(dev: &PciDevice) -> bool {
 /// Display audio Bell drives: Radeon HDMI/DP audio. On Ryzen laptops whose sound is
 /// the Audio Coprocessor (the ASUS TUF A14) it is the only HD Audio controller, so
 /// it holds the sound slot; beside a chipset controller it takes an extra slot.
-/// NVIDIA's stays unleased until its GPU driver powers it.
-pub fn display_audio_driven(dev: &PciDevice) -> bool { dev.vendor_id == 0x1002 }
+/// Any other card's display audio is driven once a driver holds its function 0
+/// ([`display_audio_owner`]); then it is isolated beside that driver.
+pub fn display_audio_driven(dev: &PciDevice) -> bool { dev.vendor_id == 0x1002 || display_audio_owner(dev).is_some() }
+
+/// The domain holding function 0 of a display audio function's card, when that lease
+/// changes hands with the card's power (a laptop's discrete GPU, `lease_handover`).
+pub fn display_audio_owner(dev: &PciDevice) -> Option<u32> {
+    if dev.func == 0 { return None; }
+    crate::lease_handover::owner_of((dev.bus, dev.dev, 0))
+}

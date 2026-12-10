@@ -1,0 +1,15 @@
+# 2026-12-10: HDMI audio of a discrete GPU, isolated beside the GPU driver
+
+- Kernel: display audio whose function 0 is held by another driver
+  (`sex_pcipm::handover::audio_isolated`, the hand-over table says who) is leased to Bell
+  with its own DMA pool (`pci_command::SLOT_DISPLAY_HDA_DMA` 31, region 0x4301, 256 KiB)
+  and its own IOMMU domain that maps only that pool (`[iommu.domain.isolated]`, nothing
+  can be lent into it). Bus mastering is checked against that pool. The function is
+  enrolled in the GPU's power group like any lease behind it, so it parks and powers off
+  with the card. Radeon display audio (A14) keeps the plain path, unchanged.
+- Bell: GA104 HDMI route and follow-the-TV from the x17 tree (proven v343/v369: video +
+  sound on the LG TV). New: on route close Bell releases the lease and reports
+  `CTL_DGPU_USE` audio streams (kind 2) 1/0, so the broker never cuts the card
+  mid-playback. Bell gets the power PROFILE right when the GPU service runs.
+- Before merge (kernel thread's conditions): x17 proof that HDMI audio plays, that the
+  GPU driver restarts with audio open, and a live switch with audio open.

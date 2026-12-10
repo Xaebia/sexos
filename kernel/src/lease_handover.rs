@@ -45,6 +45,12 @@ pub fn enroll(pd: &ProtectionDomain, slot: u64, dev: &crate::hal::pci::PciDevice
         pd.id, slot, dev.bus, dev.dev, dev.func, group, if on { "held" } else { "parked" });
 }
 
+/// BOOT: the domain whose enrolled lease is the function at `at`, if any.
+pub fn owner_of(at: (u8, u8, u8)) -> Option<u32> {
+    let t = TABLE.lock();
+    t.1.iter().enumerate().find_map(|(i, hw)| hw.filter(|hw| hw.at == at).and_then(|_| t.0.row(i)).map(|r| r.owner))
+}
+
 /// May `pd` drive the lease in `slot` now? True for every lease that is never handed over.
 pub fn held(pd: u32, slot: u32) -> bool { table(|t| t.0.held(pd, slot)).unwrap_or(true) }
 

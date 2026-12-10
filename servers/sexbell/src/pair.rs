@@ -180,7 +180,7 @@ impl<L: Laptop, M: Monitors> Pair<L, M> {
             out[LAPTOP_OUTPUTS + k] = match self.monitors.display(k) {
                 Some(Display::Hdmi) => 3,        // sound_mixer::HDMI
                 Some(Display::DisplayPort) => 4, // sound_mixer::DISPLAYPORT
-                None => 14,                      // sound_mixer::OTHER
+                Some(Display::HdmiOrDisplayPort) | None => 14, // sound_mixer::OTHER
             };
         }
         LAPTOP_OUTPUTS + n
