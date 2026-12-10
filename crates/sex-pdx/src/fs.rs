@@ -18,11 +18,9 @@ pub const IO_MAX: usize = DATA_MAX & !4095;
 /// Program rows follow the Spindles in the provider slots and regions.
 /// Services with a file region, after the Spindle rows and before the program rows
 /// (ABI: adding the GPU service moved every program index up by one).
-pub const SERVICE_CLIENTS: [u32; 1] = [crate::nvidia_gpu::GPU_PD];
+pub const SERVICE_CLIENTS: [u32; 1] = [53]; // nvidia_gpu::GPU_PD (checked in boot_memory)
 pub const SERVICE_INDEX_BASE: usize = crate::app_catalog::SPINDLE_TARGETS.len();
 pub const PROGRAM_INDEX_BASE: usize = SERVICE_INDEX_BASE + SERVICE_CLIENTS.len();
-/// Highest client index: provider slots and region ids stay in their ranges.
-const _: () = assert!(PROVIDER_SLOT_BASE as usize + PROGRAM_INDEX_BASE + crate::app_catalog::count(crate::app_catalog::App::Program) <= 340);
 /// GPU service only (`SERVICE_CLIENTS`): read `length` bytes (at most `GPU_FIRMWARE_MAX`)
 /// at `offset` of the ESP firmware pack (`/EFI/SEXOS/NVGSP.PAK`; no path is taken from
 /// the caller) into the data area after an 8-byte header holding the file's size. The

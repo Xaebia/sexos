@@ -137,6 +137,11 @@ pub fn init_web_regions(net: u32) {
     }
 }
 /// One region per possible Spindle and program row for the file protocol, shared with Files alone.
+// The file-region client list names the GPU service by number (fs.rs is shared with
+// host tools); every client index keeps its provider slot and region id in range.
+const _: () = assert!(sex_pdx::fs::SERVICE_CLIENTS[0] == sex_pdx::nvidia_gpu::GPU_PD);
+const _: () = assert!(sex_pdx::fs::PROVIDER_SLOT_BASE as usize + sex_pdx::fs::PROGRAM_INDEX_BASE
+    + sex_pdx::app_catalog::count(sex_pdx::app_catalog::App::Program) <= 340);
 pub fn init_fs_regions(files: u32) {
     use sex_pdx::fs as w;
     require_boot();
