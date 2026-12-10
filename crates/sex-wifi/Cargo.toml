@@ -15,4 +15,5 @@ p256 = { version = "=0.13.2", default-features = false, features = ["arithmetic"
 sex-wifi-rtw = { path = "../sex-wifi-rtw" }
 
 [dev-dependencies]
+harness = { path = "../harness", features = ["replay"] }
 miniz_oxide = "=0.8.9"

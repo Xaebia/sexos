@@ -201,8 +201,9 @@ pub extern "C" fn _start() -> ! {
 
     calibrate();
     let cfg = Config {
-        system: SystemInfo { bar0: bars.bar0, bar1: bars.bar1, bar_inst: bars.bar3, bus: bars.bus, devfn: bars.devfn, max_user_va: MAX_USER_VA },
+        system: SystemInfo { bar0: bars.bar0, bar1: bars.bar1, bar_inst: bars.bar3, bus: bars.bus, devfn: bars.devfn, max_user_va: MAX_USER_VA, boot_console: None },
         init_polls: INIT_POLLS,
+        observe_before_init_rpcs: false,
     };
     let vbios: &'static mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(VBIOS) };
     let started = sex_pdx::get_ticks();

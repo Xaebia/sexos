@@ -22,6 +22,13 @@ check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
     ('timed', 'servers/sexnet/src/main.rs', '061c2d59a5c8df27c7ab27c7942eaa2b74caf99660866355d7c199c4b653138c'),  # Wi-Fi open/request go through wifi_dev (Intel first, then Realtek RTL8852CE); receive loop and two-tick envelope unchanged (R9b), 2026-12-06
+    ('timed', 'servers/sexnet/src/main.rs', '28846127f1d3e1a5993a30915ccff50b6b0f73834e8892b30bd1df51d8cc6046'),  # put wired PCI NIC into D3hot when Wi-Fi takes IP transport and restore D0 on drop; receive loop and two-tick envelope unchanged (#1335), 2026-12-08
+
+    ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # merge of master (A14 s2idle) into the hybrid graphics broker; no new blocking wait, 2026-12-06
+
+    ('acpi', '828d144dfaa844c585829e2ef9741a786695c6c32d1544dce3c8e24c01fd8fa2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi polls GPE0 status and runs the firmware's \_GPE._L0F for GPE 0x0f (HDMI hot-plug); no new blocking wait, 2026-12-06
+
+    ('acpi', 'db812bf767b78ad6abbaae3f2b686457b634ec77b60afdab022c243d930bd691', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics H1: broker wakes PD 53 after power-on and asks it to release before a cut, waiting for its answer (64-tick main loop wait unchanged), 2026-12-06
 
     ('acpi', '13b46d9af778b297818672a6dcc818fd3a58972494a8e3010e9719b8b388eba2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # AMD s2idle (#1163) merged with dGPU lease handover; wait loop unchanged, 2026-12-06
 
