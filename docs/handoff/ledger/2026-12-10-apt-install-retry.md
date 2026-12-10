@@ -26,3 +26,11 @@ get_flattened_data, clang for the libc++ 20 headers), so pinning ubuntu-24.04 br
 gates (tried and reverted). Instead apt_install.sh adds the standard ubuntu.sources for the
 image's codename when no Ubuntu archive is configured. Tested by removing the sources in an
 Ubuntu 24.04 container: the file is added and the package installs.
+
+## ubuntu-latest is a mix of 24.04 and 26.04: pin ubuntu-26.04 (21:10 UTC)
+Queue group runs 48624576595, 48624581876 and 48616325244 (not touching this PR) failed
+Browser gates (Pillow get_flattened_data missing: python3-pil 10.2.0) and the native LLVM
+build (old clang) on image **ubuntu-24.04** 20261129.29.1, while master's green runs used
+ubuntu-26.04 (python3-pil 12.1.1). `ubuntu-latest` currently hands out either image, so
+every workflow job now says `runs-on: ubuntu-26.04` (sysroot and selfbuild-guest keep
+their explicit 24.04). apt_install.sh covers the one 26.04 image without Ubuntu sources.
