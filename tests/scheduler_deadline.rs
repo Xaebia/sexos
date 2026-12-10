@@ -1,5 +1,5 @@
-// Host tests for kernel/src/scheduler_deadline.rs (scripts/scheduler_deadline_host_gate.sh).
-#[path = "../kernel/src/scheduler_deadline.rs"]
+// Host tests for crates/sex-kernel-rules/src/scheduler_deadline.rs (scripts/scheduler_deadline_host_gate.sh).
+#[path = "../crates/sex-kernel-rules/src/scheduler_deadline.rs"]
 mod deadline;
 use deadline::*;
 

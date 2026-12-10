@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Model-based property test of the kernel run queue (kernel/src/scheduler_queue.rs,
+//! Model-based property test of the kernel run queue (crates/sex-kernel-rules/src/scheduler_queue.rs,
 //! kernel plan phase 7). Sequential op sequences must match a bounded VecDeque
 //! exactly, through many wraparounds; a threaded run checks that every pushed token
 //! comes out exactly once with per-producer order kept. Interleavings at every
@@ -8,7 +8,7 @@
 use proptest::prelude::*;
 use std::collections::VecDeque;
 
-#[path = "../kernel/src/scheduler_queue.rs"]
+#[path = "../crates/sex-kernel-rules/src/scheduler_queue.rs"]
 #[allow(dead_code)]
 mod scheduler_queue;
 use scheduler_queue::{BoundedQueue, PushError};

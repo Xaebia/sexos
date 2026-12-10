@@ -675,14 +675,14 @@ pub const fn thermal_value(meter: u8, trim: Option<u8>) -> u8 {
 pub const fn pa_bias(raw: u8) -> (u8, u8) { (raw & 0xf, raw >> 4) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RfStep {
+pub(crate) enum RfStep {
     Write(u32, u32, u32),
     Read(u32, u32),
     Sleep(u32),
 }
 
 /// rtw8852c_get_thermal: trigger high, low, high; wait; read the value.
-const THERMAL_READ: [RfStep; 5] = [
+pub(crate) const THERMAL_READ: [RfStep; 5] = [
     RfStep::Write(d::RR_TM, d::RR_TM_TRI, 1),
     RfStep::Write(d::RR_TM, d::RR_TM_TRI, 0),
     RfStep::Write(d::RR_TM, d::RR_TM_TRI, 1),

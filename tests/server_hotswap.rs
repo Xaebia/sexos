@@ -9,7 +9,7 @@ extern crate self as spin;
 extern crate self as sex_pdx;
 
 use std::collections::HashMap;
-#[path = "../kernel/src/ipc_v2/inbox.rs"]
+#[path = "../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"]
 pub mod inbox;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -38,7 +38,7 @@ mod program_image;
 pub mod program_code;
 #[path = "../kernel/src/capability_slot.rs"]
 mod capability_slot;
-#[path = "../kernel/src/task_ownership.rs"]
+#[path = "../crates/sex-kernel-rules/src/task_ownership.rs"]
 pub mod task_ownership;
 
 #[macro_export]
