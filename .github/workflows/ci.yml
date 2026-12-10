@@ -39,29 +39,33 @@ jobs:
   changes:
     name: What this change needs
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # A merge-queue run may wait here for the deeper entry (the queue's timeout is 150).
+    timeout-minutes: ${{ github.event_name == 'merge_group' && 145 || 5 }}
     permissions:
       contents: read
       actions: write
+      checks: read
     outputs:
       scope: ${{ steps.scope.outputs.scope }}
       llvm: ${{ steps.scope.outputs.llvm }}
       skip: ${{ steps.scope.outputs.skip }}
     steps:
-    # The merge queue replaces a group's branch when master moves under it or an entry
-    # leaves; its old run would still take ~30 runners for nothing. Runs wait for runners
-    # a long time, so check when this one starts and cancel it if its group is gone.
-    - name: Stop if this merge group was replaced
+    # Merge queue: only the deepest entry's run tests (its branch holds every entry ahead
+    # of it); shallower runs wait on one runner and cancel themselves once their group is
+    # merged or replaced (scripts/ci/merge_group_wait.sh).
+    - uses: actions/checkout@v4
+      if: github.event_name == 'merge_group'
+      with:
+        fetch-depth: 1
+        sparse-checkout: scripts/ci
+    - name: Wait unless this is the deepest merge-queue entry
       if: github.event_name == 'merge_group'
       env:
         GH_TOKEN: ${{ github.token }}
-      run: |
-        if ! gh api "repos/${{ github.repository }}/git/ref/heads/${{ github.ref_name }}" >/dev/null 2>&1; then
-          echo "merge group ${{ github.ref_name }} no longer exists: cancelling this run"
-          gh api -X POST "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
-          sleep 120
-          exit 1
-        fi
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.run_id }}
+        REF: ${{ github.ref_name }}
+      run: bash scripts/ci/merge_group_wait.sh
     - uses: actions/checkout@v4
       with:
         # A pull request's merge commit and its base (first parent).
@@ -78,6 +82,9 @@ jobs:
            [[ "$(gh api "repos/${{ github.repository }}/rules/branches/master" --jq 'any(.[]; .type == "merge_queue")' 2>/dev/null)" == true ]]; then
           scope=lite
         fi
+        # A shallower merge-queue entry whose deeper entry already passed (that branch
+        # holds this one) passes without repeating the gates (scripts/ci/merge_group_wait.sh).
+        if [[ "${MQ_MIRROR:-}" == 1 ]]; then scope=mirror; fi
         echo "scope=$scope" >> "$GITHUB_OUTPUT"
         echo "CI scope: **$scope**" >> "$GITHUB_STEP_SUMMARY"
         # Heavy jobs with narrow inputs run on pull requests only when an input changed.
@@ -450,7 +457,7 @@ jobs:
   image:
     name: Build and boot the image once (mandatory entrypoint)
     needs: changes
-    if: needs.changes.outputs.scope != 'docs'
+    if: needs.changes.outputs.scope != 'docs' && needs.changes.outputs.scope != 'mirror'
     runs-on: ubuntu-latest
     # 90: an uncached Splicy Studio build alone takes ~18 min.
     timeout-minutes: 90
@@ -1608,8 +1615,8 @@ jobs:
         r = {k: v['result'] for k, v in json.load(sys.stdin).items()}
         scope = '${{ needs.changes.outputs.scope }}'
         print('scope', scope, r)
-        ok = r.pop('changes') == 'success' and scope in ('full', 'lite', 'smoke', 'docs')
-        needed = {'full': set(r), 'lite': {'host', 'truth', 'image'}, 'smoke': {'image'}, 'docs': set()}.get(scope, set(r))
+        ok = r.pop('changes') == 'success' and scope in ('full', 'lite', 'smoke', 'docs', 'mirror')
+        needed = {'full': set(r), 'lite': {'host', 'truth', 'image'}, 'smoke': {'image'}, 'docs': set(), 'mirror': set()}.get(scope, set(r))
         # Narrowed heavy jobs (scripts/ci_paths.conf) may be skipped when their inputs did not change.
         if '${{ needs.changes.outputs.llvm }}' != 'true': needed.discard('llvm-sexos')
         needed -= set(filter(None, '${{ needs.changes.outputs.skip }}'.split(',')))
