@@ -140,6 +140,14 @@ DMA outside the memory you gave it is counted as an IOMMU fault (`MockDma::fault
 cargo test -p harness-template
 ```
 
+### Replay what real hardware answered
+
+A model says what you think the device does; a trace says what it did. Record a
+session on a real machine with `harness::trace::Recorder` and play it back with
+`harness::replay::Player` in `tests/hw_replay.rs`: see `docs/sdk/HARDWARE_REPLAY.md`
+and `crates/harness-template/tests/replay.rs`. A driver PR that replays faithfully
+merges on CI and takes a train slot, not a dedicated x17 build.
+
 ## 5. Fuzz it
 
 Models test the device you expect. The fuzzer tests the device you get: every
