@@ -1165,6 +1165,17 @@ fn loaded_from(path: &[u8], system: bool) {
     loaded.0[..n].copy_from_slice(&name[..n]);
     loaded.1 = n;
 }
+/// What the person's Settings let the program just read do with the network
+/// (`sex_config::app_rights`): only for a system program, never a file elsewhere that
+/// merely shares a shipped app's name. None when Settings do not name it.
+pub fn loaded_network_right() -> Option<bool> {
+    if !unsafe { *core::ptr::addr_of!(LOADED_SYSTEM) } { return None; }
+    let loaded = unsafe { &*core::ptr::addr_of!(LOADED) };
+    let name = &loaded.0[..loaded.1];
+    let allowed = sex_config::app_rights::network_allowed(name, crate::config_store::value)?;
+    sex_pdx::serial_record!("[files.rights.network] program={} allowed={}", core::str::from_utf8(name).unwrap_or("?"), allowed as u8);
+    Some(allowed)
+}
 /// Shell's word that the file just read runs as `target`'s `task`. Its folder is made
 /// here, so the program finds it waiting.
 pub fn bind(target: u32, task: u32) {
