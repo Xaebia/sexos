@@ -82,17 +82,13 @@ def main():
   s=len(t());q.cmd('send-key',{'keys':[{'type':'qcode','data':'ctrl'},{'type':'qcode','data':'end'}],'hold-time':80});time.sleep(.5)
   for _ in range(50):q.key('ret');time.sleep(.08)
   g['wait'](r'\[assuit\.page\] page=2 pages=2 width=\d+ height=\d+ ink=\d+ ms=\d+\n',s,300)
-  # Each Enter repaints the whole window (~300 ms on the CI runners), so the 50 Enters
-  # sent 80 ms apart are still being worked through when page 2 first appears; a Ctrl+V
-  # sent then waited behind ~45 of them and timed out (queue runs 2026-12-06 and -10).
-  # Wait until the Enters stop arriving (none new for 3 s) before pasting.
-  end=time.time()+300;seen=-1;quiet=time.time()
-  while True:
-   n=t()[s:].count('[assuit.command] text.newParagraph\n')
-   if n!=seen:seen,quiet=n,time.time()
-   if time.time()-quiet>=3:break
-   assert time.time()<end,f'Enters still arriving after 300 s ({n} of 50)'
-   time.sleep(.5)
+  # Paste only once Assuit has taken all 50 keys: Shell lets a program paste only
+  # within TOUCH_TICKS of a key it has just used, and Ctrl+V would otherwise wait in
+  # line behind keys still being laid out.
+  end=time.time()+300
+  while t()[s:].count('[assuit.command] text.newParagraph\n')<50:
+   assert time.time()<end,'Assuit did not take all 50 Enter keys'
+   time.sleep(.2)
   g['chord']('ctrl','v',r'\[assuit\.command\] edit\.paste\n')
   # Replace all, then a paragraph style.
   q.cmd('send-key',{'keys':[{'type':'qcode','data':'ctrl'},{'type':'qcode','data':'h'}],'hold-time':80});time.sleep(.5)
