@@ -304,6 +304,8 @@ impl DiskFs {
             BLOCK_READ => crate::fs_service::held::clobbered(arg1),
             BLOCK_WRITE => { crate::fs_service::held::clobbered(arg1); crate::fs_service::held::written(arg0, arg1); }
             BLOCK_SYNC | sex_pdx::BLOCK_READ_DEVICE => {}
+            // The run list is written over the buffer's start.
+            sex_pdx::fs::BLOCK_READ_DEVICE_RUNS => crate::fs_service::held::clobbered(arg0 * 16),
             _ => crate::fs_service::held::drop_all(),
         }
         let began = sex_pdx::get_ticks();
