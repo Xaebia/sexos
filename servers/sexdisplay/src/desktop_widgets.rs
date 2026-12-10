@@ -85,9 +85,14 @@ pub fn over(x: usize, y: usize, back: u32) -> u32 {
     if a == 0 { back } else { super::coverage_blend(p & 0x00FF_FFFF, back, a) | (back & 0xFF00_0000) }
 }
 
+/// True when a widget card requires periodic kernel-stats polling.
+pub fn has_periodic_refresh() -> bool {
+    st().cards & dw::SYSTEM != 0
+}
+
 /// Once per main loop turn: new words redraw the cache. Returns the column
 /// to repaint when it changed.
-pub fn tick(clock: &silkbar_model::civil_clock::CivilClock, w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+pub fn tick(clock: &silkbar_model::civil_clock::CivilClock, w: usize, h: usize, now: u64) -> Option<(usize, usize, usize, usize)> {
     let s = st();
     if s.cards == 0 { return None; }
     let Some(layout) = Layout::new(s.cards, w, h, super::bar_height(), sex_pdx::desktop_style::ui_scale() as usize) else {
@@ -96,7 +101,6 @@ pub fn tick(clock: &silkbar_model::civil_clock::CivilClock, w: usize, h: usize) 
         s.drawn = None;
         return old;
     };
-    let now = sex_pdx::get_ticks();
     if s.cards & dw::SYSTEM != 0 && (s.sample.is_none() || now.saturating_sub(s.sampled_at) >= 2_000) {
         if let Some(o) = sex_pdx::system_stats::overview() {
             let next = Sample { tsc: o.tsc, cores: o.cores, idle: o.idle_cycles };

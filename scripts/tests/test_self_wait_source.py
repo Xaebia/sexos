@@ -121,6 +121,17 @@ class SourceBoundSelfWaitTests(unittest.TestCase):
             self.assertFalse(self.check(bad+SAMPLED+denim)['ok'])
         self.assertFalse(self.check(role+SAMPLED+denim.replace('ticks=64','ticks=63'))['ok'])
 
+    def test_idle_display_needs_reviewed_bounded_wait(self):
+        for ticks in (1,2,8,64):
+            display=f'[scheduler.self_wait.park] task=1 ticks={ticks} deadline=200 count=2\n'
+            if ticks!=8:
+                self.assertFalse(inspect(SAMPLED+display)['ok'])
+            checked=self.check(SAMPLED+display)
+            self.assertTrue(checked['ok'],checked)
+            self.assertTrue(checked['auxiliary_wait_profiles']['display_idle']['ok'])
+        bad='[scheduler.self_wait.park] task=1 ticks=65 deadline=200 count=2\n'
+        self.assertFalse(self.check(SAMPLED+bad)['ok'])
+
     def test_quil_autosave_wait_needs_its_reviewed_wait_and_role(self):
         quil='[scheduler.self_wait.park] task=9 ticks=64 deadline=200 count=40 task_count=1\n[scheduler.self_wait.expired] task=9 deadline=200 now=200 count=41 task_count=1\n'
         role='[kernel.spawn.quil] id=9 path=/servers/quil\n'
