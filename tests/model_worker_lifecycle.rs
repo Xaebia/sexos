@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Production wait, wake, exit and run teardown with host syscall boundaries.
 #![allow(dead_code)]
-#[path = "../kernel/src/task_ownership.rs"]
+#[path = "../crates/sex-kernel-rules/src/task_ownership.rs"]
 mod ownership;
-#[path = "../kernel/src/self_wait.rs"]
+#[path = "../crates/sex-kernel-rules/src/self_wait.rs"]
 mod self_wait;
 #[path = "../crates/sex-pdx/src/program_threads.rs"]
 mod t;

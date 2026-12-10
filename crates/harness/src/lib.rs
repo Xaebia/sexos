@@ -12,6 +12,11 @@
 //! | SexOS service (`sexos` feature) | [`sexos::LeasedRegs`] over the lease's BAR view | [`sexos::SystemClock`] | [`sexos::LeaseIrq`] (syscall 86) | [`sexos::dma_pool`] |
 //! | Host unit tests (`mock` feature) | [`mock::ModelRegs`] over your device model | [`mock::MockClock`] | [`mock::MockIrq`] | [`mock::MockDma`] |
 //! | Host fuzzing (`mock` feature) | [`fuzz::FuzzRegs`]: every read is hostile input | [`mock::MockClock`] | [`fuzz::FuzzIrq`] | [`mock::MockDma`] |
+//! | Hardware replay (`replay` feature) | [`replay::ReplayRegs`]: what a real machine answered | [`replay::ReplayClock`] | [`replay::ReplayIrq`] | [`replay::Player::dma`] |
+//!
+//! On a real machine, [`trace::Recorder`] (and [`trace::Tap`] for driver glue
+//! with its own register trait) writes down every answer the device gave, so a
+//! host test can play it back: see `docs/sdk/HARDWARE_REPLAY.md`.
 //!
 //! ## The rules a driver keeps
 //!
@@ -39,12 +44,15 @@ pub mod error;
 pub mod irq;
 pub mod record;
 pub mod regs;
+pub mod trace;
 pub mod wait;
 
 #[cfg(feature = "mock")]
 pub mod fuzz;
 #[cfg(feature = "mock")]
 pub mod mock;
+#[cfg(feature = "replay")]
+pub mod replay;
 #[cfg(feature = "sexos")]
 pub mod sexos;
 

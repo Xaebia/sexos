@@ -7,7 +7,7 @@
 | `kernel/src/interrupts.rs` | Page fault handler, PKU warden trigger, fault.kill path |
 | `kernel/src/pku.rs` | PKU enable/disable, rdpkru/wrpkru, pku_warden, tag_virtual_address, set_page_user_accessible |
 | `kernel/src/syscalls/mod.rs` | Syscall 30 (MAP_MEMORY/phys), 31 (ALLOCATE_MEMORY), 43 (MAP_PCI_BAR), 50 (GRANT_MEM_LEND), 51 (MAP_MEM_LEND) |
-| `kernel/src/memory/va_allocator.rs` | Global VA bump allocator (starts 0x4000_0000_0000) |
+| `crates/sex-kernel-rules/src/va_allocator.rs` | Global VA bump allocator (starts 0x4000_0000_0000) |
 | `kernel/src/memory/manager.rs` | GlobalVas, map_physical_range, BootInfoFrameAllocator vs GLOBAL_ALLOCATOR init |
 | `apps/sexdrive/src/main.rs` | NVMe BAR mapping, IO SQ/CQ setup, doorbell writes, handoff read path (nvme_read_into_mapped_va) |
 | `crates/sex-pdx/src/lib.rs` | SLOT_BUF_LEND, sys_grant_mem_lend/sys_map_mem_lend ABI |

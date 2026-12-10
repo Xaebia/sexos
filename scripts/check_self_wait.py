@@ -39,8 +39,9 @@ APPROVED_TIMED_WAIT_SOURCES=_pins('timed')
 # Mechanical source closure only, not a general Rust/unsafe-code verifier.
 # Any textual writer/poller reference outside these reviewed, hash-pinned owners
 # fails closed, including references in new/uncompiled modules or comments.
+KERNEL_TREES=('kernel','crates/sex-kernel-rules')
 DEADLINE_REFERENCE_OWNERS=frozenset((
-    'kernel/src/scheduler.rs','kernel/src/self_wait.rs','kernel/src/interrupts.rs',
+    'kernel/src/scheduler.rs','crates/sex-kernel-rules/src/self_wait.rs','kernel/src/interrupts.rs',
     'kernel/src/program_workers.rs','kernel/src/program_records.rs','kernel/src/syscalls/mod.rs'))
 # Reviewed whole-tree digests, kept as review receipts; deadline_source_closure no
 # longer requires the current tree to be one of them.
@@ -97,7 +98,7 @@ def _kernel_wait_functions(text):
 # An edit that keeps those calls needs no pin; one that changes them changes the
 # table, next to the models it must pass.
 SCHEDULER_MODEL='tests/model_scheduler_wait.rs'
-MODELLED_SOURCES=frozenset(('kernel/src/scheduler.rs','kernel/src/self_wait.rs','kernel/src/task_ownership.rs'))
+MODELLED_SOURCES=frozenset(('kernel/src/scheduler.rs','crates/sex-kernel-rules/src/self_wait.rs','crates/sex-kernel-rules/src/task_ownership.rs'))
 # Snapshots only read the word, so they are left out.
 SCHEDULER_PROTOCOL_CALL=re.compile(r'interrupts::disable\(\)|\.state\.(?!snapshot\()\w+\(|\.wait_deadline\.\w+\(|SELF_WAIT_TASKS\.\w+\(|'
     r'\b(?:ParkResult|WakeResult|Admission)::\w+|\.(?:admit_task|admit)\(|\b(?:wake_owned_thread|yield_and_switch|wait_for_local_resume_or_switch|'
@@ -153,9 +154,12 @@ def wait_fingerprint(name,data):
 
 
 def deadline_source_closure(root):
-    kernel=root/'kernel';hashes={};owners={};total=0;entries=0
-    if kernel.is_symlink() or not kernel.resolve(strict=True).is_relative_to(root):raise ValueError('kernel scan escapes source root')
-    for path in kernel.rglob('*'):
+    hashes={};owners={};total=0;entries=0
+    # The kernel's pure rules (self_wait.rs among them) live in crates/sex-kernel-rules
+    # and are linked into the kernel, so the scan covers both trees.
+    for tree in KERNEL_TREES:
+        if (root/tree).is_symlink() or not (root/tree).resolve(strict=True).is_relative_to(root):raise ValueError('kernel scan escapes source root')
+    for path in (path for tree in KERNEL_TREES for path in (root/tree).rglob('*')):
         entries+=1
         if entries>4096:raise ValueError('kernel deadline source scan entry bound exceeded')
         if path.is_symlink():raise ValueError('kernel deadline source scan does not accept symlinks')
@@ -246,6 +250,10 @@ INPUT_IDLE_TOKENS=('constIDLE_WAIT_TICKS:u64=32;',
 # next clock boundary; any PDX message still wakes it (servers/silkbar/src/idle_wake.rs).
 SILKBAR_IDLE_TOKENS=('pubconstACTIVE_WAIT_TICKS:u64=8;','pubconstQUIET_MAX_WAIT_TICKS:u64=64;',
  'target.clamp(ACTIVE_WAIT_TICKS,QUIET_MAX_WAIT_TICKS)','let_=sex_pdx::sys_wait_self_ticks(wait_ticks);')
+# Display (BOOT task 1) sleeps until IPC or the nearest active timed deadline (1..64 ticks).
+DISPLAY_IDLE_TOKENS=('want_wake(pacer.wait(post_now).clamp(1,8));','want_wake(rem.clamp(1,64));',
+ 'want_wake(64);','Some(ticks)=>{let_=sex_pdx::sys_wait_self_ticks(ticks);}',
+ 'None=>sex_pdx::sys_wait_self(),','Some(rem.clamp(1,64))','Some(remaining.clamp(1,64))')
 
 
 def _silkbar_idle_profile(root,source):
@@ -253,6 +261,15 @@ def _silkbar_idle_profile(root,source):
     if source is None or not source['ok']:return result
     try:
         _source_tokens(root,('servers/silkbar/src/main.rs','servers/silkbar/src/idle_wake.rs'),SILKBAR_IDLE_TOKENS);result['ok']=True
+    except (OSError,ValueError,UnicodeError,RuntimeError)as error:result['errors']=[str(error)]
+    return result
+
+
+def _display_idle_profile(root,source):
+    result=dict(ok=False,task=1,ticks=[1,64],scope='optional idle sexdisplay bounded sleep (1..64 ticks)')
+    if source is None or not source['ok']:return result
+    try:
+        _source_tokens(root,('servers/sexdisplay/src/main.rs','servers/sexdisplay/src/recording_capture.rs','servers/sexdisplay/src/noir_spaces.rs'),DISPLAY_IDLE_TOKENS);result['ok']=True
     except (OSError,ValueError,UnicodeError,RuntimeError)as error:result['errors']=[str(error)]
     return result
 
@@ -467,6 +484,8 @@ def inspect(text,active=True,*,browser_tasks=(15,),source_root=None):
  input_idle=tuple((4,t)for t in range(2,33))if inputs['ok']else()
  silkbar=_silkbar_idle_profile(source_root,source)if source_root is not None else dict(ok=False)
  silkbar_idle=tuple((6,t)for t in range(9,65))if silkbar['ok']else()
+ display=_display_idle_profile(source_root,source)if source_root is not None else dict(ok=False)
+ display_idle=tuple((1,t)for t in range(1,65))if display['ok']else()
  denim=_denim_wait_profile(text,source_root,source,seals)
  denim_waits=((DENIM_TASK,64),(DENIM_TASK,8))if denim['ok']else()
  quil=_quil_wait_profile(text,source_root,source,seals)
@@ -480,12 +499,13 @@ def inspect(text,active=True,*,browser_tasks=(15,),source_root=None):
   # sexdrive main task (2) waits 1 tick for NVMe completions. Park records
   # are sampled (first four, then powers of two), so either may appear.
   # With the wired NIC's interrupt armed, an idle SexNet (13) sleeps 10 ticks (irq_wait::QUIET_TICKS).
-  # Idle Display (1) and SilkBar (6) sleep 8 ticks; polled sexinput (4) and sexusb (5) sleep 1.
+  # Idle Display (1) sleeps 8 ticks (or 1..64 with reviewed event-driven idle wait);
+  # SilkBar (6) sleeps 8 ticks (or 8..64 when quiet); polled sexinput (4) and sexusb (5) sleep 1.
   # Shell (3) wakes itself for password autofill (silk-shell autofill_routes::wake):
   # 100 ticks while a page identity is held, at most 1000 toward a transaction deadline;
   # and for the tray (tray_wake), at most 1000 while a Wi-Fi answer is owed or due.
   shell=source_ok and int(p[1])==SHELL_TASK and 1<=int(p[2])<=SHELL_AUTOFILL_MAX_TICKS
-  if not shell and((int(p[1]),int(p[2]))not in((13,2),(2,1),(1,8),(6,8),(4,1),(5,1))+(((5,32),(13,10))if source_ok else())+input_idle+silkbar_idle+denim_waits+quil_waits+tuple((task,2)for task in selected)+auxiliary)or int(p[3])==0:errors.append('unexpected timed-poll task/interval/deadline: task=%s ticks=%s'%(p[1],p[2]))
+  if not shell and((int(p[1]),int(p[2]))not in((13,2),(2,1),(1,8),(6,8),(4,1),(5,1))+(((5,32),(13,10))if source_ok else())+input_idle+silkbar_idle+display_idle+denim_waits+quil_waits+tuple((task,2)for task in selected)+auxiliary)or int(p[3])==0:errors.append('unexpected timed-poll task/interval/deadline: task=%s ticks=%s'%(p[1],p[2]))
  for e in expiries:
   if int(e[1])not in(13,2,1,6,4,5)+((SHELL_TASK,)if source_ok else())+((DENIM_TASK,)if denim['ok']else())+((QUIL_TASK,)if quil['ok']else())+selected+((50,)if acpi['ok']else()) or int(e[3])<int(e[2]):errors.append('foreign task or early timer expiry: task=%s deadline=%s now=%s'%(e[1],e[2],e[3]))
  for r in returns:
@@ -535,7 +555,7 @@ def inspect(text,active=True,*,browser_tasks=(15,),source_root=None):
  if not active and(any(int(p[1])==13 for p in parks)or any(int(e[1])==13 for e in expiries)or returns):
   if not returns or any(not text[r.end():].startswith(' device=0 reply_pending=1')for r in returns):errors.append('unsupported NIC unexpectedly entered device polling without retained reply work')
  if re.search(r'TIMED_WAIT_WITHOUT_ATTACHED_OWNER|BOOT_SELF_WAIT_AUTHORITY|SELF_WAIT_FRONTEND_PROBE|KERNEL PANIC|KERNEL PAGE FAULT|DOUBLE FAULT|panicked at',text):errors.append('guest self-wait failure')
- return dict(ok=not errors,errors=errors,browser_tasks=list(selected),boot_tasks=int(seals[0][1])if valid_seal else None,parks_observed=len(parks),expiries_observed=len(expiries),returns_observed=len(returns),timer_user_joins=joined,observed_timer_user_joins=observed,inferred_timer_user_joins=inferred,passive_continuation_joins=continued,passive_observer_contract=observer,source_contract=source,auxiliary_wait_profiles={'acpi':acpi,'input_idle':inputs,'silkbar_idle':silkbar,'denim':denim,'quil':quil},up_topology=topology,net_boot_identity=net_identity,scope='Sampled real BOOT/main-task/park/timer/Ring3 receipts with explicitly caller-selected observed Browser task IDs; no identity autodiscovery or authority grant. Native peer and desktop gates separately establish useful progress. Nominal timer-assisted polling, not NIC IRQ, CPU/power bound, physical or SMP proof. Inferred park requires reviewed unchanged causal source, exact observed UP topology and one-to-one expiry/Net-return envelopes; caller separately verifies frozen source/image binding. Passive diagnostic continuation is reported separately: sampled expiry then later first-epoch Ring3 syscall entry, not an exact two-tick envelope or IPC-exclusive wake reason.')
+ return dict(ok=not errors,errors=errors,browser_tasks=list(selected),boot_tasks=int(seals[0][1])if valid_seal else None,parks_observed=len(parks),expiries_observed=len(expiries),returns_observed=len(returns),timer_user_joins=joined,observed_timer_user_joins=observed,inferred_timer_user_joins=inferred,passive_continuation_joins=continued,passive_observer_contract=observer,source_contract=source,auxiliary_wait_profiles={'acpi':acpi,'input_idle':inputs,'silkbar_idle':silkbar,'display_idle':display,'denim':denim,'quil':quil},up_topology=topology,net_boot_identity=net_identity,scope='Sampled real BOOT/main-task/park/timer/Ring3 receipts with explicitly caller-selected observed Browser task IDs; no identity autodiscovery or authority grant. Native peer and desktop gates separately establish useful progress. Nominal timer-assisted polling, not NIC IRQ, CPU/power bound, physical or SMP proof. Inferred park requires reviewed unchanged causal source, exact observed UP topology and one-to-one expiry/Net-return envelopes; caller separately verifies frozen source/image binding. Passive diagnostic continuation is reported separately: sampled expiry then later first-epoch Ring3 syscall entry, not an exact two-tick envelope or IPC-exclusive wake reason.')
 
 def main():
  p=argparse.ArgumentParser();p.add_argument('log',type=Path);p.add_argument('--inactive',action='store_true');p.add_argument('--source-root',type=Path,help='reviewed causal source for sampled UP equivalence and quiet USB32');a=p.parse_args();r=inspect(a.log.read_text(errors='replace'),not a.inactive,source_root=a.source_root);print(json.dumps(r,indent=2));raise SystemExit(0 if r['ok']else 1)

@@ -44,7 +44,7 @@ pub use crate::capability_table::{rights, ObjectCap};
 
 #[derive(Debug, Clone, Copy)]
 pub enum CapabilityData {
-    /// IPC v2 rendezvous endpoint (kernel/src/ipc_v2/endpoint.rs).
+    /// IPC v2 rendezvous endpoint (crates/sex-kernel-rules/src/ipc_v2/endpoint.rs).
     Endpoint(ObjectCap),
     /// IPC v2 notification word, OR-ed by signalers (ipc_v2/notification.rs).
     Notification(ObjectCap),

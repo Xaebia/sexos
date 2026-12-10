@@ -1,5 +1,5 @@
-//! Host tests of the IPC v2 endpoint (kernel/src/ipc_v2/endpoint.rs).
-#[path = "../kernel/src/ipc_v2"]
+//! Host tests of the IPC v2 endpoint (crates/sex-kernel-rules/src/ipc_v2/endpoint.rs).
+#[path = "../crates/sex-kernel-rules/src/ipc_v2"]
 mod ipc_v2 {
     pub type TaskId = u64;
     pub mod endpoint;

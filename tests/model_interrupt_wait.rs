@@ -7,11 +7,11 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[allow(dead_code)]
-#[path = "../kernel/src/self_wait.rs"]
+#[path = "../crates/sex-kernel-rules/src/self_wait.rs"]
 mod self_wait;
 
 #[allow(dead_code)]
-#[path = "../kernel/src/ipc_v2/inbox.rs"]
+#[path = "../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"]
 mod inbox;
 
 include!(concat!(env!("OUT_DIR"), "/interrupt_timer.rs"));
