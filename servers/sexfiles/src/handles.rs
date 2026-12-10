@@ -12,7 +12,7 @@
 //! path it was opened by, on that mount, and ends when the volume goes.
 //!
 //! Rights only narrow: a handle opened through another asks for no more than it has.
-use super::{commit_writes, confine, forget_stats, status, writes_pending, Binding, Disk};
+use super::{commit_writes, confine, forget_stats, groups_held, status, writes_pending, Binding, Disk};
 use crate::handle_table::Table;
 use alloc::vec::Vec;
 use sex_pdx::fs as w;
@@ -202,13 +202,17 @@ fn both(rel: &[u8], to: Option<&[u8]>) -> Vec<u8> {
 fn system(fs: &mut Fs<'static, Disk>, r: w::Request, place: &Place, to: Option<&Place>, data: &mut [u8]) -> Result<u32, u8> {
     let flags = if r.kind == w::OPEN { r.offset } else { 0 };
     let changing = changes(r.kind, flags);
-    let batched = r.kind == w::WRITE;
+    let target = fs.open_in(place.base, &place.rel).ok();
+    let over = to.and_then(|t| fs.open_in(t.base, &t.rel).ok());
+    // Small changes wait for the group commit with the writes, as by path (`groups`):
+    // a save's create, cut and rename cost one commit, not one each.
+    let freed = match r.kind { w::RENAME => over, w::OPEN if flags & w::open::TRUNC == 0 => None, _ => target };
+    let grouped = groups_held(fs, r.kind, flags, freed);
+    let batched = r.kind == w::WRITE || grouped;
     if changing && !batched && writes_pending() {
         commit_writes(fs);
         if fs.has_changes() { return Err(w::IO); }
     }
-    let target = fs.open_in(place.base, &place.rel).ok();
-    let over = to.and_then(|t| fs.open_in(t.base, &t.rel).ok());
     if changing {
         match r.kind {
             w::REMOVE | w::RENAME => forget_stats(None),
@@ -228,15 +232,19 @@ fn system(fs: &mut Fs<'static, Disk>, r: w::Request, place: &Place, to: Option<&
     }
     if flags & w::open::WRITE != 0 && target.is_some_and(|st| fs.open(sex_pdx::home_lock::IMAGE).is_ok_and(|image| image.id == st.id)) { return Err(w::DENIED); }
     let rel = both(&place.rel, to.map(|t| &t.rel[..]));
-    match super::run_from(fs, r, place.base, &rel, to.map_or(ROOT, |t| t.base), data) {
+    let edits = fs.edits();
+    match super::run_held(fs, grouped, r, place.base, &rel, to.map_or(ROOT, |t| t.base), data) {
         Ok(value) => {
-            if batched && value != 0 { super::wrote_some(fs, value as u64); }
+            if r.kind == w::WRITE && value != 0 { super::wrote_some(fs, value as u64); }
+            if grouped && !super::grouped_done(fs, r.kind) { return Err(w::IO); }
             if changing { tell_organizer(fs, r.kind, place, to, target.map(|st| st.id)); }
             Ok(value)
         }
         Err(e) => {
-            // Nothing half done becomes durable: back to the last commit.
-            if changing && !batched && !matches!(e, sexfs::Error::Io | sexfs::Error::Corrupt | sexfs::Error::Poisoned) { let _ = fs.rollback(); forget_stats(None); }
+            // Nothing half done becomes durable: back to the last commit. A refusal
+            // that changed nothing has nothing to undo.
+            let undo = changing && r.kind != w::WRITE && fs.edits() != edits && !matches!(e, sexfs::Error::Io | sexfs::Error::Corrupt | sexfs::Error::Poisoned);
+            if undo { super::grouped_failed(fs, r.kind, e); }
             Err(status(e))
         }
     }

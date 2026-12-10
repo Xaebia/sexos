@@ -73,6 +73,37 @@ fn groups(fs: &mut Fs<'static, Disk>, kind: u8, path: &[u8]) -> bool {
         _ => !outside(path) && small(fs, path),
     }
 }
+/// `groups` for a request through a handle (`handles`), which knows the objects by id:
+/// `freed` is what the change may free (the file cut, removed or replaced).
+pub(crate) fn groups_held(fs: &mut Fs<'static, Disk>, kind: u8, flags: u64, freed: Option<sexfs::Stat>) -> bool {
+    let changes = matches!(kind, w::CREATE | w::MKDIR | w::REMOVE | w::RENAME | w::TRUNCATE | w::SET_TIME)
+        || kind == w::OPEN && flags & (w::open::CREATE | w::open::TRUNC) != 0;
+    changes && fs.statfs().free >= GROUP_FREE_MIN && freed.map_or(true, |st| st.size <= GROUP_FILE_MAX)
+}
+/// `run_from` with the group commit on (`grouped`), as a path request's `run` is.
+pub(crate) fn run_held(fs: &mut Fs<'static, Disk>, grouped: bool, r: w::Request, base: u64, path: &[u8], to_base: u64, data: &mut [u8]) -> Result<u32, Error> {
+    unsafe { GROUPED = grouped; }
+    let result = run_from(fs, r, base, path, to_base, data);
+    unsafe { GROUPED = false; }
+    result
+}
+/// A grouped change through a handle succeeded: it waits with the writes, and a rename
+/// (how a save is published) takes the group to the disk before its reply. False if
+/// that commit failed.
+pub(crate) fn grouped_done(fs: &mut Fs<'static, Disk>, kind: u8) -> bool {
+    pend(1);
+    let publish = kind == w::RENAME;
+    if publish || unsafe { UNCOMMITTED >= COMMIT_BYTES || LAST_WRITE.saturating_sub(FIRST_WRITE) >= COMMIT_AGE } { commit_writes(fs); }
+    !(publish && fs.has_changes())
+}
+/// A grouped change through a handle failed after it changed something: back to the
+/// last commit, and the group waiting with it is lost (said, as for a path request).
+pub(crate) fn grouped_failed(fs: &mut Fs<'static, Disk>, kind: u8, e: Error) {
+    let lost = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(UNCOMMITTED), 0) };
+    if lost != 0 { sex_pdx::serial_record!("[files.fs.group.lost] kind={} waiting={} error={:?}", kind, lost, e); }
+    let _ = fs.rollback();
+    forget_stats(None);
+}
 /// Uncommitted writes are waiting: the server polls rather than blocks until they commit.
 pub fn writes_pending() -> bool { unsafe { UNCOMMITTED != 0 } }
 /// Bytes written outside a WRITE request (a mounted volume's image): committed like one.
@@ -2229,11 +2260,11 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
                 Ok(_) if flags & (w::open::CREATE | w::open::EXCL) == w::open::CREATE | w::open::EXCL => return Err(Error::Exists),
                 Ok(st) if dir && st.kind != Kind::Dir => return Err(Error::NotDir),
                 Ok(st) if st.kind == Kind::Dir && flags & (w::open::FILE | w::open::TRUNC) != 0 => return Err(Error::IsDir),
-                Ok(st) if flags & w::open::TRUNC != 0 && st.size != 0 => { fs.truncate(st.id, 0, now)?; fs.commit()?; fs.stat(st.id)? }
+                Ok(st) if flags & w::open::TRUNC != 0 && st.size != 0 => { fs.truncate(st.id, 0, now)?; settle(fs)?; fs.stat(st.id)? }
                 Ok(st) => st,
                 Err(Error::NotFound) if flags & w::open::CREATE != 0 => {
                     let id = if dir { fs.mkdir_in(base, path, now)? } else { fs.create_in(base, path, now)? };
-                    fs.commit()?;
+                    settle(fs)?;
                     fs.stat(id)?
                 }
                 Err(e) => return Err(e),
