@@ -41,6 +41,14 @@ pub(crate) fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 
+/// May `device` get a domain of its own that maps only its owner's pool? Not when
+/// firmware reserved memory (RMRR / IVMD, given as requester-id ranges first..=last)
+/// names it: that memory would have to follow it, so it keeps its owner's domain plan
+/// and the caller refuses the isolated lease instead.
+pub fn isolatable(device: Bdf, reserved: &[(u16, u16)]) -> bool {
+    !reserved.iter().any(|&(first, last)| first <= device.sid() && device.sid() <= last)
+}
+
 /// ACPI table checksum: all bytes of the table sum to zero.
 pub fn checksum_ok(table: &[u8]) -> bool {
     table.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) == 0

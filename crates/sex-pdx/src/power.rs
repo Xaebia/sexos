@@ -106,6 +106,11 @@ pub const PROFILE: u8 = 16;
 /// May ask for a `RESTART` only (Files still flushes first): Spindle's `restart`, so an
 /// update applied over the tether can be tried without someone at the machine.
 pub const RESTART_ONLY: u8 = 32;
+/// May report open HDMI audio streams to the GPU power broker and nothing else:
+/// `CTL_DGPU_USE` with kind 2 only (`audio_use`). Bell's right (ABI 2026-12-10).
+pub const AUDIO_USE: u8 = 64;
+/// The one control an `AUDIO_USE` holder may send: `CTL_DGPU_USE`, kind 2 (audio streams).
+pub const fn audio_use(word: u64) -> bool { word & 0xFF == CTL_DGPU_USE && (word >> 8) & 7 == 2 }
 
 /// The message the kernel sends Files (as an IPC call from pd 0) before power changes.
 /// arg0 is the op (`OFF` or `RESTART`). The ACPI service gets it too, and runs `\_PTS`.

@@ -102,12 +102,17 @@ static ISOLATED: Mutex<[Option<(Bdf, u32)>; 4]> = Mutex::new([None; 4]);
 
 /// BOOT, as `devmgr` leases it: `at` gets a domain of its own holding only `pd`'s
 /// display audio pool. Nothing can be lent into it.
-pub fn isolate(at: (u8, u8, u8), pd: u32) {
-    let mut t = ISOLATED.lock();
-    match t.iter_mut().find(|e| e.is_none()) {
-        Some(e) => *e = Some((Bdf::new(at.0, at.1, at.2), pd)),
-        None => { serial_println!("[iommu.isolate.skip] {:02x}:{:02x}.{} pd={} reason=table_full", at.0, at.1, at.2, pd); }
-    }
+/// False (the caller must not lease it) when the table is full or firmware reserved
+/// memory names the device (`sex_iommu::isolatable`).
+pub fn isolate(at: (u8, u8, u8), pd: u32) -> bool {
+    let bdf = Bdf::new(at.0, at.1, at.2);
+    let reserved: Vec<(u16, u16)> = Firmware::find().map(|f| f.reserved().iter().map(|r| (r.first, r.last)).collect()).unwrap_or_default();
+    let why = if !sex_iommu::isolatable(bdf, &reserved) { "firmware_reserved" } else {
+        let mut t = ISOLATED.lock();
+        match t.iter_mut().find(|e| e.is_none()) { Some(e) => { *e = Some((bdf, pd)); return true } None => "table_full" }
+    };
+    serial_println!("[iommu.isolate.skip] {:02x}:{:02x}.{} pd={} reason={}", at.0, at.1, at.2, pd, why);
+    false
 }
 
 /// Is `at`, leased to `pd`, an isolated requester (its DMA authority is its own pool)?
@@ -651,10 +656,17 @@ pub fn init_boot() {
             state.next_did += 1;
             state.domains.push(Domain { pd, did, table, window: Window::new(base), loans: Vec::new(), faults: 0, active: false, stuck: 0 });
         }
+        // An isolated requester without its pool or table stays blocked (no context
+        // entry): never the owner's service domain.
+        let wants_isolation = isolated((bdf.bus, bdf.dev, bdf.func), pd);
+        if wants_isolation && !isolated_pools.iter().any(|i| i.0 == bdf && i.1 == pd) {
+            serial_println!("[iommu.domain.skip] {:02x}:{:02x}.{} pd={} reason=no_isolated_pool blocked=1", b, d, f, pd);
+            continue;
+        }
         let (root, did) = if let Some(&(_, _, base, length)) = isolated_pools.iter().find(|i| i.0 == bdf && i.1 == pd) {
             if !state.isolated.iter().any(|x| x.0 == bdf) {
                 let did = state.next_did;
-                if did as u32 >= max_did { serial_println!("[iommu.domain.skip] {:02x}:{:02x}.{} pd={} reason=domain_ids", b, d, f, pd); continue; }
+                if did as u32 >= max_did { serial_println!("[iommu.domain.skip] {:02x}:{:02x}.{} pd={} reason=domain_ids blocked=1", b, d, f, pd); continue; }
                 let table = Table::new(&mut state.frames, levels, format).expect("IOMMU_ISOLATED_TABLE");
                 table.map_range(&mut state.frames, base, base, length, READ | WRITE).expect("IOMMU_ISOLATED_POOL");
                 state.next_did += 1;
@@ -960,8 +972,10 @@ pub fn requester(pd: u32, at: (u8, u8, u8), attached: bool) -> bool {
     let Some(s) = guard.as_mut() else { return true };
     let bdf = Bdf::new(at.0, at.1, at.2);
     let Some(unit) = s.devices.iter().find(|d| d.bdf == bdf && d.pd == pd).map(|d| d.unit) else { return true };
-    let entry = s.isolated.iter().find(|x| x.0 == bdf).map(|x| (x.2.root, x.1))
-        .or_else(|| s.domains.iter().find(|d| d.pd == pd).map(|d| (d.table.root, d.did))).filter(|_| attached);
+    // An isolated requester only ever goes back to its own table.
+    let entry = if ISOLATED.lock().iter().flatten().any(|&(b, p)| b == bdf && p == pd) {
+        s.isolated.iter().find(|x| x.0 == bdf).map(|x| (x.2.root, x.1))
+    } else { s.domains.iter().find(|d| d.pd == pd).map(|d| (d.table.root, d.did)) }.filter(|_| attached);
     if attached && entry.is_none() { return false; }
     let levels = s.levels;
     s.units[unit].attach(&mut s.frames, bdf, entry, levels)

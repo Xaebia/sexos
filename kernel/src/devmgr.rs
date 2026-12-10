@@ -90,11 +90,14 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
             // its own IOMMU domain (`sex_pcipm::handover::audio_isolated`).
             Lease::Hda if crate::device_lease::display_audio(&dev)
                 && sex_pcipm::handover::audio_isolated(crate::device_lease::display_audio_owner(&dev), owner) => {
-                class_lease(&dev, crate::device_lease::Kind::Hda, pd, slot, false) && {
+                // Isolated or not leased at all: never the plain pool and domain.
+                if !crate::iommu::isolate((dev.bus, dev.dev, dev.func), pd.id) {
+                    serial_println!("[kernel.cap.class.skip] {:02x}:{:02x}.{} kind=Hda reason=isolate", dev.bus, dev.dev, dev.func);
+                    false
+                } else if class_lease(&dev, crate::device_lease::Kind::Hda, pd, slot, false) {
                     crate::boot_memory::display_audio_pool(pd.id);
-                    crate::iommu::isolate((dev.bus, dev.dev, dev.func), pd.id);
                     true
-                }
+                } else { false }
             }
             Lease::Hda => class_lease(&dev, crate::device_lease::Kind::Hda, pd, slot, first),
             Lease::Ahci => class_lease(&dev, crate::device_lease::Kind::Ahci, pd, slot, first),

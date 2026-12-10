@@ -466,7 +466,7 @@ pub fn init() {
         (sexfiles_id,sex_pdx::power::FLUSH,"files"),(silkbar_id,sex_pdx::power::SENSE,"bar"),(sexdisp_id,sex_pdx::power::SENSE,"panel"),
         (sexacpi_id,sex_pdx::power::FIRMWARE,"acpi"),
         // Bell reports open HDMI audio routes to the GPU power broker (CTL_DGPU_USE).
-        (if sexgpu_id!=0 {sexbell_id} else {0},sex_pdx::power::PROFILE,"bell_dgpu_use")] {
+        (if sexgpu_id!=0 {sexbell_id} else {0},sex_pdx::power::AUDIO_USE,"bell_dgpu_use")] {
         let Some(pd)=(holder!=0).then(||crate::ipc::DOMAIN_REGISTRY.get(holder)).flatten() else {continue};
         assert!(pd.find_capability(sex_pdx::power::SLOT as u32).is_none(),"BOOT_POWER_SLOT_COLLISION");
         pd.grant_capability(sex_pdx::power::SLOT,crate::capability::CapabilityData::Power(sex_pdx::power::Grant{holder_pd:holder,rights}));
