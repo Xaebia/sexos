@@ -3060,26 +3060,30 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
         }
     }
     let total_pixels = pixels;
-    let row_buffer_filled = fill_bar_bg_buffer(w as u32, h as u32);
-    let blur_filled = if row_buffer_filled {
-        blur_bar_bg_buffer_radius1(w as u32, h as u32)
-    } else {
-        false
-    };
-    if !ROW_BUFFER_PROOF_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        serial_println!(
-            "[sexdisplay.render.row_buffer] cap_w={} fb_w={} filled={}",
-            BAR_BG_W_CAP,
-            w,
-            if row_buffer_filled { 1 } else { 0 }
-        );
-    }
-    if !BLUR_PROOF_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        serial_println!(
-            "[sexdisplay.render.blur] radius=1 fb_w={} filled={}",
-            w,
-            if blur_filled { 1 } else { 0 }
-        );
+    if !ROW_BUFFER_PROOF_LOGGED.load(core::sync::atomic::Ordering::Relaxed)
+        || !BLUR_PROOF_LOGGED.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        let row_buffer_filled = fill_bar_bg_buffer(w as u32, h as u32);
+        let blur_filled = if row_buffer_filled {
+            blur_bar_bg_buffer_radius1(w as u32, h as u32)
+        } else {
+            false
+        };
+        if !ROW_BUFFER_PROOF_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            serial_println!(
+                "[sexdisplay.render.row_buffer] cap_w={} fb_w={} filled={}",
+                BAR_BG_W_CAP,
+                w,
+                if row_buffer_filled { 1 } else { 0 }
+            );
+        }
+        if !BLUR_PROOF_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            serial_println!(
+                "[sexdisplay.render.blur] radius=1 fb_w={} filled={}",
+                w,
+                if blur_filled { 1 } else { 0 }
+            );
+        }
     }
     if !ANIM_PROOF_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
         let _ = frame;
@@ -3179,12 +3183,9 @@ fn raster_strip(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot)
         }
     }
 
-    // [silk.live_topstrip.glitch.fix] Refill bar background blur buffer before each live
-    // top-strip redraw. Prevents stale glass artifacts when a clock tick triggers a
-    // strip-only redraw without a preceding full render() call. The gradient colors are
-    // constant so this is cheap — no visible change on correct boots, defensive on edge cases.
-    fill_bar_bg_buffer(w as u32, h as u32);
-    blur_bar_bg_buffer_radius1(w as u32, h as u32);
+    // Pixels read `scene.blur_rows` (computed once in SceneSnapshot::capture), never the
+    // legacy BAR_BG_BUF / BAR_BLUR_BUF scratch arrays, so avoid re-running the 9-tap blur
+    // over the entire top strip on every incremental strip redraw.
     // Budgeted marker: top-strip redraw invoked (proof of bar render + boundedness).
     unsafe {
         // [silk.live_topstrip.audit] One-shot: confirms live top-strip redraw entered.
@@ -5752,7 +5753,13 @@ pub extern "C" fn _start() -> ! {
                     needs_top_strip_redraw = true;
                 }
                 sex_pdx::wifi_popover::OP_WIFI_POPOVER => { if wifi_popover::receive(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; needs_top_strip_redraw = true; } }
-                sex_pdx::bg_apps::OP_BG_APPS => { if bg_apps::receive(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; needs_top_strip_redraw = true; } }
+                sex_pdx::bg_apps::OP_BG_APPS => {
+                    let was_open = bg_apps::is_open();
+                    if bg_apps::receive(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) {
+                        if was_open || bg_apps::is_open() { needs_full_redraw = true; }
+                        needs_top_strip_redraw = true;
+                    }
+                }
                 sex_pdx::space_slide::OP_SPACE_SLIDE => {
                     let (redraw, cap) = noir_spaces::receive_slide(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2);
                     if cap.is_some() {
