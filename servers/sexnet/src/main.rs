@@ -32,6 +32,7 @@ mod trust_policy;
 mod source_denial;
 mod web;
 mod wifi;
+mod hw_trace;
 mod irq_wait;
 extern crate sex_rt;
 mod source_binding;

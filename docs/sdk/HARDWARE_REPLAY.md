@@ -39,7 +39,9 @@ back to the driver in host tests on every PR.
    a `t` per step call and an `m step NAME` per step change. Budget it (a few thousand
    events) so a stuck poll cannot flood the log.
 2. A train image with that glue boots on the x17; the OTA thread saves the Tether log
-   (or `hw save`).
+   (or `hw save`). Today: Display records the Intel boot readout on every boot
+   (`hw trace.intel_display`), and Spindle `wifi trace on` restarts the Wi-Fi chip and
+   records one bring-up (the saved network is joined again afterwards).
 3. `python3 scripts/replay/extract.py LOG --machine x17r1 --label boot1` files the
    traces; `--list` shows what a log holds first. Commit them with the PR that uses
    them, or on their own.
