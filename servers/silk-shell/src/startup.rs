@@ -35,6 +35,23 @@ pub fn should_boot_spindle(mask: i32) -> bool {
     is_enabled(mask, "spindle")
 }
 
+/// Effective `startup.programs` mask for `startup::poll`.
+///
+/// On quiet desktop boots (normal user desktop), uncustomized systems inherit
+/// `DEFAULT_STARTUP_MASK` (`tether | spindle`) so Settings and boot agree.
+/// On non-quiet reference/proof boots, uncustomized systems stay at `0` so
+/// proof boots on small raw disks never probe the program store for `tether`
+/// (which would read past the end of a 1 MiB proof disk) or contend with
+/// reference proof gates; once `startup.customized` is set (e.g. Tatami saved
+/// startup choices), the saved mask is honoured.
+pub const fn effective_boot_mask(raw_mask: i32, customized: bool, quiet_desktop: bool) -> i32 {
+    if quiet_desktop || customized {
+        sex_config::effective_startup_mask(raw_mask, customized)
+    } else {
+        0
+    }
+}
+
 /// Next program in [`PROGRAMS`] at or after `from` that `startup::poll` should launch.
 /// When `quiet_desktop` is true, `"spindle"` is owned by `boot_windows::poll` (which
 /// handles the Whorl fallback) so it is skipped here to avoid launching Spindle twice.
@@ -130,15 +147,16 @@ pub unsafe fn poll() {
         sex_pdx::serial_record!("[shell.startup.skipped] reason=restarted");
         return;
     }
-    let mask = sex_config::effective_startup_mask(
+    let mask = effective_boot_mask(
         crate::config_watch::value(id::STARTUP),
         crate::config_watch::value(id::STARTUP_CUSTOMIZED) != 0,
+        crate::boot_windows::quiet(),
     );
     let plan_slot = &mut *core::ptr::addr_of_mut!(PLAN);
     let plan = plan_slot.get_or_insert_with(|| build_plan(mask));
     let Some(name) = plan.get(NEXT) else {
         DONE = true;
-        sex_pdx::serial_record!("[shell.startup.done] chosen={}", plan.len());
+        sex_pdx::serial_record!("[shell.startup.done] chosen={}", mask.count_ones());
         return;
     };
     let Some(packed) = sex_pdx::program_store::pack_name(name.as_bytes()) else {
@@ -225,5 +243,20 @@ mod tests {
         assert_eq!(eff_after, 0);
         assert!(!should_boot_spindle(eff_after));
         assert!(collect(eff_after, true).is_empty());
+    }
+
+    #[test]
+    fn non_quiet_uncustomized_boot_skips_default_startup_apps() {
+        let mesh_bit = 1 << sex_config::program_index(b"mesh").unwrap();
+        // Non-quiet proof boot without user customization: mask stays 0.
+        assert_eq!(effective_boot_mask(DEFAULT_STARTUP_MASK, false, false), 0);
+        assert_eq!(effective_boot_mask(0, false, false), 0);
+        // Once customized (e.g. Tatami saved Mesh + defaults), the exact mask is honoured.
+        let saved = DEFAULT_STARTUP_MASK | mesh_bit;
+        assert_eq!(effective_boot_mask(saved, true, false), saved);
+        assert_eq!(effective_boot_mask(saved, true, false).count_ones(), 3);
+        // Quiet desktop boot inherits defaults when uncustomized, and honours 0 when customized.
+        assert_eq!(effective_boot_mask(0, false, true), DEFAULT_STARTUP_MASK);
+        assert_eq!(effective_boot_mask(0, true, true), 0);
     }
 }
