@@ -16,3 +16,13 @@ install` in the setup action, ci.yml, sysroot.yml and selfbuild-guest.yml:
 - keeps the 30 s connection timeout and 5 retries from PR #433.
 Tested in an Ubuntu 24.04 container: known package installs without an update, unknown
 package fails after 4 tries with the mirror switch logged.
+
+## Root cause: one broken ubuntu-26.04 runner image (same day)
+This PR's first run failed the same way, and the script's diagnostics showed why: runner
+image ubuntu-26.04 20261207.23 has no Ubuntu archive in its apt sources (only
+packages.microsoft.com, resolute), so nothing resolves. Master's green runs use ubuntu-26.04
+20261129.15, which is fine, and master's code already relies on 26.04 (Pillow's
+get_flattened_data, clang for the libc++ 20 headers), so pinning ubuntu-24.04 broke three
+gates (tried and reverted). Instead apt_install.sh adds the standard ubuntu.sources for the
+image's codename when no Ubuntu archive is configured. Tested by removing the sources in an
+Ubuntu 24.04 container: the file is added and the package installs.
