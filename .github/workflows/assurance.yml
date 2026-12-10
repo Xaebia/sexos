@@ -86,7 +86,7 @@ env:
 jobs:
   models:
     name: Property models (proptest)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
@@ -111,7 +111,7 @@ jobs:
 
   loom:
     name: Lock-free structures (loom)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
     - uses: actions/checkout@v4
@@ -139,7 +139,7 @@ jobs:
 
   kani:
     name: Bounded proofs (Kani)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
     - uses: actions/checkout@v4
@@ -153,7 +153,7 @@ jobs:
   isolation:
     name: Cross-domain isolation matrix
     if: github.event_name != 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
     - uses: actions/checkout@v4
@@ -188,7 +188,7 @@ jobs:
   syscall-fuzz:
     name: Booted syscall and protocol fuzz (long)
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.fuzz)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 330
     steps:
     - uses: actions/checkout@v4
@@ -230,7 +230,7 @@ jobs:
   net-parser-fuzz:
     name: Network parser fuzzing (cargo-fuzz)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
