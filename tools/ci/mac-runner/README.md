@@ -21,7 +21,7 @@ same apt packages preinstalled, same toolchain baked in.
 * the repository variable `SEXOS_MAC_RUNNER` is `on`, and
 * the event is not a pull request from a fork.
 
-Otherwise they run on `ubuntu-24.04`. When the Mac is off, set the variable to
+Otherwise they run on `ubuntu-latest`. When the Mac is off, set the variable to
 `off` (or delete it) so jobs do not wait for it:
 
     gh variable set SEXOS_MAC_RUNNER -R Xaebia/sexos -b off

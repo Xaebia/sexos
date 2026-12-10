@@ -27,7 +27,7 @@ concurrency:
 jobs:
   soak:
     name: Soak with fault injection
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
       SOAK_HOURS: ${{ inputs.hours || '4.5' }}

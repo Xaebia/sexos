@@ -16,12 +16,3 @@ install` in the setup action, ci.yml, sysroot.yml and selfbuild-guest.yml:
 - keeps the 30 s connection timeout and 5 retries from PR #433.
 Tested in an Ubuntu 24.04 container: known package installs without an update, unknown
 package fails after 4 tries with the mirror switch logged.
-
-## Root cause: ubuntu-latest moved to Ubuntu 26.04 (same day)
-This PR's own first run failed the same way, and the new script's diagnostics showed why:
-the job ran on runner image ubuntu-26.04 (20261207.23), whose apt sources hold only
-packages.microsoft.com (resolute), so no Ubuntu package resolves however often apt
-retries. GitHub is rolling `ubuntu-latest` to 26.04, so some jobs land there. Every
-workflow now pins `runs-on: ubuntu-24.04` (sysroot and selfbuild-guest already did), the
-CI image our package list (clang-20, lld-20, ...) is written for. Moving to 26.04 is a
-separate, deliberate change.

@@ -38,7 +38,7 @@ env:
 jobs:
   changes:
     name: What this change needs
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
@@ -104,7 +104,7 @@ jobs:
     if: needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite'
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
-    runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-latest' }}
     # 23-35 min warm; a cold cargo cache (after a red master) or a slow apt mirror
     # needs more. Rosetta on the Mac is slower.
     timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 120 || 60 }}
@@ -425,7 +425,7 @@ jobs:
     if: (needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite') && !contains(needs.changes.outputs.skip, ',truth,')
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
-    runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-latest' }}
     timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 60 || 30 }}
     strategy:
       fail-fast: false
@@ -451,7 +451,7 @@ jobs:
     name: Build and boot the image once (mandatory entrypoint)
     needs: changes
     if: needs.changes.outputs.scope != 'docs'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     # 90: an uncached Splicy Studio build alone takes ~18 min.
     timeout-minutes: 90
     outputs:
@@ -493,7 +493,7 @@ jobs:
 
   sexbuild-parity:
     name: Rust image builder parity and boot
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.image.outputs.full == 'true'
     timeout-minutes: 90
@@ -525,7 +525,7 @@ jobs:
   editions:
     # docs/EDITIONS.md: every edition is cut from the image job's build, same kernel.
     name: Editions (Ultralight boots at 2 GiB, Server at 1 GiB, every edition within budget)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true'
     timeout-minutes: 30
@@ -557,7 +557,7 @@ jobs:
 
   boot:
     name: Boot and runtime gates
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',boot,')
     timeout-minutes: 60
@@ -710,7 +710,7 @@ jobs:
 
   web:
     name: Browser gates
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',web,')
     timeout-minutes: 45
@@ -788,7 +788,7 @@ jobs:
 
   devices:
     name: Disks, power and fuzzing
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',devices,')
@@ -884,7 +884,7 @@ jobs:
 
   crossdress-linux:
     name: Crossdress Linux in a Drag VM
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',crossdress-linux,')
@@ -909,7 +909,7 @@ jobs:
 
   media:
     name: Browser media streaming and seeking
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',media,')
     timeout-minutes: 75
@@ -979,7 +979,7 @@ jobs:
 
   editor:
     name: Quil code editor
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',editor,')
     timeout-minutes: 45
@@ -1011,7 +1011,7 @@ jobs:
     needs: changes
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',profiles,')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     # A Cargo.lock change (crates added or removed) misses the exact build cache and
     # rebuilds cold, which takes ~45 minutes here; 40 left such PRs no way to pass.
     timeout-minutes: 80
@@ -1070,7 +1070,7 @@ jobs:
     name: Proof builds (crash)
     needs: changes
     if: needs.changes.outputs.scope == 'full'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 80
     outputs:
       image: ${{ steps.packed.outputs.image }}
@@ -1110,7 +1110,7 @@ jobs:
 
   denim-double:
     name: Memory, lazy stacks and a heap twice the RAM (1G and 12G)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',denim-double,')
@@ -1145,7 +1145,7 @@ jobs:
 
   programs:
     name: Programs, packages and ports
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',programs,')
     timeout-minutes: 90
@@ -1244,7 +1244,7 @@ jobs:
       run: python3 scripts/smap_sites.py --kernel iso_root/sexos-kernel "$RUNNER_TEMP" || true
   reading:
     name: Reading programs
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',reading,')
     timeout-minutes: 60
@@ -1276,7 +1276,7 @@ jobs:
       run: python3 scripts/smap_sites.py --kernel iso_root/sexos-kernel "$RUNNER_TEMP" || true
   places:
     name: Phone link and maps
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',places,')
     timeout-minutes: 60
@@ -1307,7 +1307,7 @@ jobs:
 
   desktop:
     name: Desktop shell
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',desktop,')
     timeout-minutes: 45
@@ -1432,7 +1432,7 @@ jobs:
 
   latency:
     name: Desktop latency (key to pixel, launch, resize, file open; KVM)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',latency,')
@@ -1465,7 +1465,7 @@ jobs:
     needs: changes
     # Pull requests run it only when one of its inputs changed (scripts/ci_paths.conf).
     if: needs.changes.outputs.scope == 'full' && needs.changes.outputs.llvm == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
     - uses: actions/checkout@v4
@@ -1551,7 +1551,7 @@ jobs:
     name: Pure-Rust linker (wild, programs)
     needs: changes
     if: needs.changes.outputs.scope == 'full'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
     - uses: actions/checkout@v4
@@ -1598,7 +1598,7 @@ jobs:
   build:
     if: ${{ !cancelled() }}
     needs: [changes, host, truth, image, editions, boot, web, desktop, devices, crossdress-linux, programs, media, editor, crash, profiles, input-payload-proof, js-jit, recording, productivity, terminal-editor, documents-pictures, reading, places, leaks, latency, denim-double, wild-linker, llvm-sexos]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
     # Every job must pass. A job may be skipped only when the scope leaves it out:
     # in a full run nothing is skipped except behind a failure, which fails here too.
@@ -1618,7 +1618,7 @@ jobs:
 
   js-jit:
     name: Experimental JS JIT and W^X (${{ matrix.cores }} cores)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',js-jit,')
@@ -1668,7 +1668,7 @@ jobs:
     name: Lossless encoder guest proof
     needs: changes
     if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',recording,')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
     - uses: actions/checkout@v4
@@ -1749,7 +1749,7 @@ jobs:
 
   productivity:
     name: Productivity programs
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',productivity,')
     timeout-minutes: 40
@@ -1788,7 +1788,7 @@ jobs:
 
   terminal-editor:
     name: Terminal and editor
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',terminal-editor,')
     timeout-minutes: 40
@@ -1823,7 +1823,7 @@ jobs:
 
   documents-pictures:
     name: Documents and pictures
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',documents-pictures,')
     timeout-minutes: 60
@@ -1864,7 +1864,7 @@ jobs:
     needs: changes
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',input-payload-proof,')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
     - uses: actions/checkout@v4
@@ -1926,7 +1926,7 @@ jobs:
     # Tests the crash job's image; runs even when that job's own gates fail.
     needs: crash
     if: ${{ !cancelled() && needs.crash.outputs.image == 'ready' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 100
     steps:
     - uses: actions/checkout@v4
