@@ -475,6 +475,7 @@ dependencies = [
  "hmac",
  "miniz_oxide",
  "p256",
+ "sex-wifi-rtw",
  "sha1",
  "sha2",
 ]
