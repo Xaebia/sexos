@@ -42,3 +42,7 @@ program that will never run, take the message or end.
 
 Test: `closing_a_dormant_boot_apps_stand_in_removes_the_frame_and_sends_nothing`.
 The stand-ins go away for good when the old boot apps' code is deleted (clean boot thread).
+
+Proven on the x17 (image 377, 2026-12-06): a Quil opened from the launcher closed on the
+first try and its frame went away; no `[shell.app.close.send] target=9`, no stand-in
+frame, no close loop.
