@@ -1565,6 +1565,10 @@ pub fn handle(caller: u32, caller_task: u32, a: u64, offset: u64, length: u64) -
     // directly (`direct`), every other place answers it as a READ.
     direct::ask((r.kind == w::READ_DIRECT).then_some(caller));
     if r.kind == w::READ_DIRECT { r.kind = w::READ; }
+    // Services with a region answer only their one narrow request.
+    if let Some(k) = w::SERVICE_CLIENTS.iter().position(|pd| *pd == caller) {
+        return crate::gpu_firmware::handle(w::SERVICE_INDEX_BASE + k, r);
+    }
     let program = program_index(caller);
     if program.is_some() && (w::ORGANIZE_STATE..=w::ORGANIZE_LOG).contains(&r.kind) {
         return w::reply(r.seq, w::DENIED, 0);
