@@ -35,6 +35,23 @@ switch_mirror() {
   done
 }
 
+# Runner image ubuntu-26.04 20261207.23 shipped with no Ubuntu archive in its apt sources
+# (only packages.microsoft.com), so nothing resolved however often apt retried; images up
+# to 20261129.15 were fine. If no Ubuntu archive is configured, add the standard one.
+if ! grep -rqsE 'archive\.ubuntu\.com|ports\.ubuntu\.com' /etc/apt/sources.list /etc/apt/sources.list.d/; then
+  . /etc/os-release
+  key=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+  echo "[apt] no Ubuntu archive in apt sources (${VERSION_CODENAME:-?}): adding ubuntu.sources"
+  {
+    printf 'Types: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\nSuites: %s %s-updates %s-backports\nComponents: main universe restricted multiverse\n' \
+      "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME"
+    [ -f "$key" ] && printf 'Signed-By: %s\n' "$key"
+    printf '\nTypes: deb\nURIs: http://security.ubuntu.com/ubuntu/\nSuites: %s-security\nComponents: main universe restricted multiverse\n' "$VERSION_CODENAME"
+    [ -f "$key" ] && printf 'Signed-By: %s\n' "$key"
+  } | sudo tee /etc/apt/sources.list.d/ubuntu.sources >/dev/null
+  sudo rm -rf /var/lib/apt/lists/*
+fi
+
 mirrors=(azure.archive.ubuntu.com archive.ubuntu.com us.archive.ubuntu.com)
 current=""
 for m in "${mirrors[@]}"; do
