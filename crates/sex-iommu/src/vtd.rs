@@ -111,3 +111,9 @@ pub fn decode_fault(low: u64, high: u64) -> Option<Fault> {
         write: high & (1 << 62) == 0,
     })
 }
+
+/// A blocked read of device address 0 (reason 0x06, read not permitted): what a device
+/// does when a driver left one of its system-memory pointers unprogrammed.
+pub fn is_page_zero_read(fault: Fault) -> bool {
+    fault.address == 0 && !fault.write && fault.reason == 0x06
+}
