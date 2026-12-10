@@ -175,29 +175,11 @@ unsafe fn launch_named_program(name: &str, network: bool) -> bool {
     ok
 }
 
+/// The launcher's guess before Files answers. For a shipped app the person's Settings
+/// decide once Files has read it (`sex_config::app_rights`, `apply_settings_rights`), so
+/// the guess is that table's default, kept in one place.
 fn program_needs_network(name: &str) -> bool {
-    matches!(
-        name,
-        "kaleidoscope"
-            | "vegavis"
-            | "sexport"
-            | "valentine"
-            | "tailor"
-            | "tether"
-            | "flirt"
-            | "gossip"
-            | "sexshop"
-            | "brootlite"
-            | "qupid"
-            | "swingers"
-            | "tatami"
-            | "cabaret"
-            | "rendezvous"
-            | "hookup"
-            | "lurk"
-            | "needle"
-            | "moan-studio"
-    )
+    sex_config::app_rights::NETWORK_BY_DEFAULT.contains(&name)
 }
 
 unsafe fn dispatch_launch(target: LaunchTarget) {
