@@ -2121,15 +2121,12 @@ fn run_quil_read_v2_highbit_proof() {
     }
     let (got_len, matched, hash) = unsafe {
         let len = QUIL_BUFFER_LEN;
+        let bound = len.min(QUIL_BUFFER_MAX_LEN);
         let mut ok = len == PATTERN.len();
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for i in 0..len.min(QUIL_BUFFER_MAX_LEN) {
-            let got = QUIL_BUFFER[i];
-            h ^= got as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
-            if i < PATTERN.len() && got != PATTERN[i] { ok = false; }
+        for i in 0..bound {
+            if i < PATTERN.len() && QUIL_BUFFER[i] != PATTERN[i] { ok = false; }
         }
-        (len, ok, h)
+        (len, ok, sex_pdx::fnv::fnv1a_64(&QUIL_BUFFER[..bound]))
     };
     // Individually called out per the audit: each representative byte at
     // its known offset in PATTERN.
@@ -2157,11 +2154,7 @@ fn run_quil_read_v2_highbit_proof() {
     unsafe { QUIL_DOC_ID = 9999; } // deliberately invalid path_id
     let load_result = quil_persist_load();
     let (after_len, after_hash, after_dirty) = unsafe {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for i in 0..QUIL_BUFFER_LEN.min(QUIL_BUFFER_MAX_LEN) {
-            h ^= QUIL_BUFFER[i] as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
-        }
+        let h = sex_pdx::fnv::fnv1a_64(&QUIL_BUFFER[..QUIL_BUFFER_LEN.min(QUIL_BUFFER_MAX_LEN)]);
         (QUIL_BUFFER_LEN, h, QUIL_DIRTY)
     };
     unsafe { QUIL_DOC_ID = saved_doc_id; } // restore for anything running after this proof
@@ -2400,11 +2393,7 @@ fn quil_persist_save() -> Result<usize, i64> {
             .map_err(|e| { serial_println!("[quil.persist.save.err] stage=truncate err={}", e); e })?;
         QUIL_DIRTY = false;
         // FNV-1a over the saved bytes — lets gates assert EXACT content.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for i in 0..len {
-            h ^= QUIL_BUFFER[i] as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
-        }
+        let h = sex_pdx::fnv::fnv1a_64(&QUIL_BUFFER[..len]);
         sex_pdx::serial_record!("[quil.persist.save.ok] bytes={} hash={:#x} doc={}", len, h, QUIL_DOC_ID);
         Ok(len)
     }
@@ -2478,11 +2467,7 @@ fn quil_persist_load() -> Result<usize, i64> {
         QUIL_LAST_DOC_ID = target;
         // Match the save-side FNV-1a fingerprint after the staged bytes have
         // committed, so reboot gates can detect same-length corruption.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for i in 0..len {
-            h ^= QUIL_BUFFER[i] as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
-        }
+        let h = sex_pdx::fnv::fnv1a_64(&QUIL_BUFFER[..len]);
         sex_pdx::serial_record!("[quil.persist.load.ok] bytes={} hash={:#x} doc={}", len, h, target);
         draw_text_lines(&QUIL_BUFFER[..QUIL_BUFFER_LEN]);
         Ok(len)

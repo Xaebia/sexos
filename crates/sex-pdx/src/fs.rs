@@ -478,9 +478,7 @@ pub mod stat_cache {
     const WORDS: usize = 7;
     /// FNV-1a; 0 means an empty entry, so it never returns 0.
     pub fn hash(path: &[u8]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in path { h ^= *b as u64; h = h.wrapping_mul(0x0100_0000_01b3); }
-        h | 1
+        crate::fnv::fnv1a_64(path) | 1
     }
     fn words(cache: &[u8], key: u64) -> &[AtomicU64; WORDS] {
         let at = (key as usize % ENTRIES) * ENTRY;

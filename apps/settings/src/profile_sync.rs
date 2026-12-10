@@ -819,21 +819,13 @@ fn unescape_value(s: &str) -> String {
 
 /// 64-bit FNV-1a checksum over profile name, revision, and canonical body.
 fn compute_checksum(name: &str, revision: u64, body: &str) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
-    let mut h = FNV_OFFSET;
-    let feed = |hash: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *hash ^= b as u64;
-            *hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    };
-    feed(&mut h, name.as_bytes());
-    feed(&mut h, &[0xff]);
-    feed(&mut h, &revision.to_le_bytes());
-    feed(&mut h, &[0xfe]);
-    feed(&mut h, body.as_bytes());
-    h
+    let mut h = sex_pdx::fnv::Fnv1a64::new();
+    h.update(name.as_bytes());
+    h.write_byte(0xff);
+    h.write_u64_le(revision);
+    h.write_byte(0xfe);
+    h.update(body.as_bytes());
+    h.finish()
 }
 
 #[cfg(test)]

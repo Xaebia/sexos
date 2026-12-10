@@ -586,24 +586,20 @@ impl LoopbackTable {
 
 // ── HTTP/1.1 Keep-Alive Connection Pool ─────────────────────────────────────
 
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
 /// Computes a case-insensitive 64-bit FNV-1a hash of an ASCII hostname.
 #[inline]
 pub const fn hash_host_ci(host: &[u8]) -> u64 {
-    let mut h = FNV_OFFSET_BASIS;
+    let mut h = sex_pdx::fnv::Fnv1a64::new();
     let mut i = 0;
     while i < host.len() {
         let mut b = host[i];
         if b >= b'A' && b <= b'Z' {
             b += 32;
         }
-        h ^= b as u64;
-        h = h.wrapping_mul(FNV_PRIME);
+        h.write_byte(b);
         i += 1;
     }
-    h
+    h.finish()
 }
 
 /// Origin identity for HTTP/1.1 keep-alive connection reuse.

@@ -114,8 +114,10 @@ fn read_bytes(window: &mut Window, path: &str) -> Option<Vec<u8>> {
 fn new_key() -> String {
     // SAFETY: rdtsc only reads the time stamp counter.
     let t = unsafe { core::arch::x86_64::_rdtsc() };
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ sex_pdx::get_ticks();
-    for b in t.to_le_bytes() { h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3); }
+    let h = sex_pdx::fnv::fnv1a_64_extend(
+        sex_pdx::fnv::FNV1A_OFFSET_BASIS ^ sex_pdx::get_ticks(),
+        &t.to_le_bytes(),
+    );
     let mut h2 = h.rotate_left(29) ^ t.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     h2 ^= h2 >> 31;
     alloc::format!("{:016x}{:016x}", h, h2)

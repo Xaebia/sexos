@@ -25,16 +25,15 @@ pub const MAX_ROWS: usize = 64;
 pub const FRAME_PIXELS: usize = MAX_WIDTH * MAX_HEIGHT;
 pub const DATA_BYTES: u64 = (DATA_OFFSET + FRAME_PIXELS * size_of::<u32>()) as u64;
 const _: () = assert!(DATA_BYTES % 4096 == 0);
-pub const HASH_SEED: u64 = 0xcbf29ce484222325;
+pub const HASH_SEED: u64 = crate::fnv::FNV1A_OFFSET_BASIS;
 
 /// FNV-1a of the little-endian A8R8G8B8 bytes staged for scanout.
-pub fn hash_opaque_pixels(mut hash: u64, pixels: &[u32]) -> u64 {
-    for pixel in pixels {
-        for byte in (pixel | 0xff00_0000).to_le_bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-        }
+pub fn hash_opaque_pixels(hash: u64, pixels: &[u32]) -> u64 {
+    let mut h = crate::fnv::Fnv1a64::with_seed(hash);
+    for &pixel in pixels {
+        h.write_u32_le(pixel | 0xff00_0000);
     }
-    hash
+    h.finish()
 }
 
 const MAGIC: u32 = 0x4453_4632; // DSF2, includes the retired-image strip mask

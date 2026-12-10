@@ -428,7 +428,7 @@ impl Client {
             b"mv" => self.start(Cmd::Mv, w::RENAME, n, 0, 0),
             b"cat" => self.start(Cmd::Cat, w::READ, n, 0, 4096),
             // Size and FNV-1a 64 of a whole file, read the way any program reads it.
-            b"sum" => { self.fnv = 0xcbf2_9ce4_8422_2325; self.start(Cmd::Sum, w::READ, n, 0, 4096) }
+            b"sum" => { self.fnv = sex_pdx::fnv::FNV1A_OFFSET_BASIS; self.start(Cmd::Sum, w::READ, n, 0, 4096) }
             b"touch" => self.start(Cmd::Create, w::CREATE, n, 0, 0),
             b"df" => self.start(Cmd::Df, w::STATFS, n, 0, 0),
             b"mount" => self.start(Cmd::Mount, w::MOUNT, n, 0, 0),
@@ -725,7 +725,7 @@ impl Client {
                 }
             }
             Cmd::Sum => {
-                for b in &region[data_at..data_at + value as usize] { self.fnv = (self.fnv ^ *b as u64).wrapping_mul(0x0100_0000_01b3); }
+                self.fnv = sex_pdx::fnv::fnv1a_64_extend(self.fnv, &region[data_at..data_at + value as usize]);
                 self.shown += value as u64;
                 if value == 4096 { self.next(w::READ, self.shown, 4096); return true; }
                 say!(sb, "{} bytes, fnv {:016x}", self.shown, self.fnv);

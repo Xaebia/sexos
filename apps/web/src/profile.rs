@@ -92,7 +92,7 @@ pub struct Profile {
 }
 
 /// Voyeur's handle for an address (FNV-1a).
-pub fn key(url: &str) -> u64 { url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) }
+pub fn key(url: &str) -> u64 { sex_pdx::fnv::fnv1a_64(url.as_bytes()) }
 
 fn clean(s: &str) -> String { s.chars().map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c }).collect() }
 

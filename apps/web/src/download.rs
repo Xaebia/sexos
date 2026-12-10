@@ -148,16 +148,16 @@ impl Browser {
     /// can be checked against what was sent (files up to 64 MB; 0 for larger ones).
     fn check_file(&mut self, path: &str, size: u64) -> u64 {
         if size > 64 << 20 { return 0; }
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h = sex_pdx::fnv::Fnv1a64::new();
         let mut buf = alloc::vec![0u8; 1 << 20];
         let mut at = 0u64;
         while at < size {
             let n = match files::read_at(&mut self.window, path.as_bytes(), at, &mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
-            for b in &buf[..n] { h ^= *b as u64; h = h.wrapping_mul(0x0100_0000_01b3); }
+            h.update(&buf[..n]);
             at += n as u64;
         }
         if at != size { return 0; }
-        h
+        h.finish()
     }
 
     /// `Downloads/name`, or `name (2)` and on when taken.

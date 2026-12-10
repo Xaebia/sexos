@@ -18,7 +18,7 @@ pub fn decode_reply(value:u64,seq:u32)->Option<Result<u32,u32>>{
 }
 pub fn io(handle:u32,offset:usize,len:usize)->u64{handle as u64|((offset as u64)<<32)|((len as u64)<<48)}
 pub fn split_io(arg:u64)->(u32,usize,usize){(arg as u32,((arg>>32)&0xFFFF)as usize,(arg>>48)as usize)}
-pub fn hash(bytes:&[u8])->u64{let mut h=0xcbf29ce484222325u64;for &b in bytes{h=(h^b as u64).wrapping_mul(0x100000001b3);}h}
+pub fn hash(bytes:&[u8])->u64{crate::fnv::fnv1a_64(bytes)}
 pub fn seal(buf:&mut[u8],owner:u32,count:usize,total:usize)->bool{
  if total<HEADER||total>MAX||buf.len()<total||count>128{return false}
  buf[..4].copy_from_slice(b"SHI1");buf[4..8].copy_from_slice(&owner.to_le_bytes());
@@ -29,8 +29,8 @@ pub fn validate(buf:&[u8],owner:u32)->Result<usize,u32>{
  if buf.len()<HEADER||buf.len()>MAX||&buf[..4]!=b"SHI1"||buf[4..8]!=owner.to_le_bytes()||buf[12..16]!=[0;4]{return Err(CORRUPT)}
  let count=u16::from_le_bytes([buf[8],buf[9]])as usize;let total=u16::from_le_bytes([buf[10],buf[11]])as usize;
  if total!=buf.len()||count>128{return Err(CORRUPT)}
- let mut h=0xcbf29ce484222325u64;for(i,&b)in buf.iter().enumerate(){h=(h^if(16..24).contains(&i){0}else{b as u64}).wrapping_mul(0x100000001b3);}
- if h!=u64::from_le_bytes(buf[16..24].try_into().unwrap()){return Err(CORRUPT)}
+ let mut h=crate::fnv::Fnv1a64::new();h.update(&buf[..16]);h.update(&[0u8;8]);h.update(&buf[24..]);
+ if h.finish()!=u64::from_le_bytes(buf[16..24].try_into().unwrap()){return Err(CORRUPT)}
  let mut off=HEADER;for _ in 0..count{
   if off+2>total{return Err(CORRUPT)}let n=u16::from_le_bytes([buf[off],buf[off+1]])as usize;off+=2;
   if n==0||n>256||off+n>total||!buf[off..off+n].iter().all(|b|(32..=126).contains(b)){return Err(CORRUPT)}off+=n;

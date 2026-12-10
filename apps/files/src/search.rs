@@ -80,7 +80,7 @@ impl Index {
 fn num(b: &[u8]) -> Option<u64> { core::str::from_utf8(b).ok()?.parse().ok() }
 
 /// Voyeur's handle for a path (FNV-1a): Files finds the path again by it.
-pub fn key(path: &[u8]) -> u64 { path.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)) }
+pub fn key(path: &[u8]) -> u64 { sex_pdx::fnv::fnv1a_64(path) }
 
 #[cfg(not(test))]
 impl Index {

@@ -21,7 +21,7 @@ impl Client{
  pub fn submit(&mut self,job:Job)->bool{
   if self.blocked()||!job.valid()||job==Job::Cancel{return false}self.last_job=Some(job);self.quiescent=false;self.job=Some(job);self.phase=match job{Job::Stat(_)=>Phase::Stat,Job::List=>Phase::GenStart,Job::Create(_)=>Phase::Create,Job::Delete(_)=>Phase::Delete,Job::Rename(_,_)=>Phase::Rename,Job::Cancel=>Phase::Abort,_=>Phase::Begin};
   self.object=match job{Job::Stat(id)|Job::Delete(id)|Job::Rename(id,_)|Job::Fill(id,_,_)|Job::Truncate(id,_)|Job::Verify(id,_)=>id,_=>0};
-  self.length=match job{Job::Fill(_,n,_)|Job::Truncate(_,n)=>n,_=>0};self.offset=0;self.value=0;self.hash=0xcbf29ce484222325;self.error=0;
+  self.length=match job{Job::Fill(_,n,_)|Job::Truncate(_,n)=>n,_=>0};self.offset=0;self.value=0;self.hash=sex_pdx::fnv::FNV1A_OFFSET_BASIS;self.error=0;
   self.slot=0;self.chunk=0;self.names=[[0;24];15];self.used=[false;15];self.published=false;self.started=false;true
  }
  pub fn entry(&self,slot:usize)->Option<&[u8]>{if !self.published||slot>=15||!self.used[slot]{return None}let b=&self.names[slot];Some(&b[..b.iter().position(|&v|v==0).unwrap_or(24)])}
@@ -60,7 +60,7 @@ impl Client{
    Phase::Delete|Phase::Rename=>{if v!=0{self.blocked=true;return self.fail(w::INVALID)}self.phase=Phase::Sync},
    Phase::Write=>{if v!=16{return self.fail(w::INVALID)}self.offset+=16;if self.offset>=self.length{self.phase=Phase::Truncate}},
    Phase::Truncate=>{if v!=self.length{return self.fail(w::INVALID)}self.value=v;self.phase=Phase::Sync},
-   Phase::Read=>{let n=(self.length-self.offset).min(4);if n<4&&v>>(n*8)!=0{return self.fail(w::INVALID)}let full=match self.job.unwrap(){Job::Verify(_,full)=>full,_=>unreachable!()};for(i,&got)in v.to_le_bytes()[..n as usize].iter().enumerate(){let idx=self.offset+i as u32;self.hash=(self.hash^got as u64).wrapping_mul(0x100000001b3);if got!=((idx.wrapping_mul(37).wrapping_add(11))&if full{255}else{127})as u8{self.error=w::MISMATCH;}}self.offset+=n;if self.offset==self.length{self.phase=Phase::End}},
+   Phase::Read=>{let n=(self.length-self.offset).min(4);if n<4&&v>>(n*8)!=0{return self.fail(w::INVALID)}let full=match self.job.unwrap(){Job::Verify(_,full)=>full,_=>unreachable!()};let bytes=v.to_le_bytes();self.hash=sex_pdx::fnv::fnv1a_64_extend(self.hash,&bytes[..n as usize]);for(i,&got)in bytes[..n as usize].iter().enumerate(){let idx=self.offset+i as u32;if got!=((idx.wrapping_mul(37).wrapping_add(11))&if full{255}else{127})as u8{self.error=w::MISMATCH;}}self.offset+=n;if self.offset==self.length{self.phase=Phase::End}},
    Phase::Sync=>{if v!=0{return self.fail(w::INVALID)}self.phase=Phase::End},
    Phase::End=>{if v!=0{self.blocked=true;return self.fail(w::INVALID)}return Some(self.finish(if self.error==0{Outcome::Done}else{Outcome::Failed},self.value,self.error))}
   }None
