@@ -150,6 +150,8 @@ members = [
     "crates/sex-ssh",
     "crates/sexgate-core",
     "crates/sex-torrent",
+    "crates/sex-acquire",
+    "servers/sex-acquire",
     "crates/sex-sdp",
     "crates/sex-ice",
     "crates/sex-rtc",
