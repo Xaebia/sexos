@@ -1,0 +1,21 @@
+# PR 1275: Spindle live `score frame` and `score syscalls` (timed wait, no spin) for x17 scoreboard.
+name = "pr-1275"
+about = "Spindle score frame and score syscalls report live numbers without spinning a core"
+proof = "P3"
+
+[[step]]
+send = "score frame"
+wait = 8
+expect = ['score frame ']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "score syscalls"
+wait = 8
+expect = ['score syscalls domains=\d+ syscalls_per_s=\d+ total_syscalls=\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'spindle']

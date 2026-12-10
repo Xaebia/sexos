@@ -131,7 +131,12 @@ fn path_of(aml: &Aml, target: &WrappedObject) -> Option<AmlName> {
 }
 
 /// What a firmware notification asks of us.
-pub enum Event { Refresh, Brightness(bool), GModeToggle, MicMute, None }
+/// `DisplayHotplug`: a notify on a device node; the caller matches it to a discrete GPU.
+pub enum Event { Refresh, Brightness(bool), GModeToggle, MicMute, DisplayHotplug(AmlName), None }
+
+/// Notify value firmware sends to a discrete GPU's node when a display on its ports is
+/// plugged in or out (x17: `\_GPE._L0F` -> `Notify(\_SB.PC00.PEG1.PEGP, 0x81)`, v374).
+pub const NOTIFY_GPU_HOTPLUG: u64 = 0x81;
 
 pub fn notifications(aml: &Aml, d: &Devices, light: &Backlight, hotkeys: Option<&crate::wmi::Hotkeys>, asus: &mut Option<crate::wmi::Asus>) -> Vec<Event> {
     let mut out = Vec::new();
@@ -178,6 +183,7 @@ pub fn notifications(aml: &Aml, d: &Devices, light: &Backlight, hotkeys: Option<
             ("backlight", backlight::NOTIFY_UP) => Event::Brightness(true),
             ("backlight", backlight::NOTIFY_DOWN) => Event::Brightness(false),
             ("lid" | "battery" | "ac" | "thermal", _) => Event::Refresh,
+            ("other", NOTIFY_GPU_HOTPLUG) => path.clone().map_or(Event::None, Event::DisplayHotplug),
             _ => Event::None,
         });
     }
@@ -353,6 +359,22 @@ fn integers(o: &Option<WrappedObject>) -> Option<Vec<Option<u64>>> {
 static BAT_DIAG_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static LID_DIAG_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+static BAT_RATE_READS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The battery's own draw (`_BST` rate, summed) every tenth read while discharging, for
+/// Spindle's `score power` (the x17 scoreboard's idle power). Assumes the firmware reports
+/// power units (mW / mWh, as Dell's do); a mA battery would show its current here.
+fn battery_rate_line(raws: &[battery::Raw]) {
+    let discharging = raws.iter().any(|r| r.state & battery::DISCHARGING != 0);
+    if !discharging { return; }
+    if BAT_RATE_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 10 != 0 { return; }
+    let known = |v: u64| if v == battery::UNKNOWN { 0 } else { v };
+    let mw: u64 = raws.iter().map(|r| known(r.rate)).sum();
+    let mwh: u64 = raws.iter().map(|r| known(r.remaining)).sum();
+    let state = raws.iter().fold(0, |a, r| a | r.state);
+    serial_println!("[sexacpi.battery.rate] mw={} mwh={} state={}", mw, mwh, state);
+}
+
 pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi::Awcc>) -> w::Sensors {
     let mut s = w::Sensors::default();
     let mut raws = Vec::new();
@@ -378,6 +400,7 @@ pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi:
                 b, sta, bst_res.err(), bix_res.err(), bif_res.err());
         }
     }
+    battery_rate_line(&raws);
     if let Some(ac) = d.ac.first() { s.on_ac = eval_int(aml, ac, "_PSR").map(|v| v != 0); }
     if let Some(r) = battery::combine(&raws) {
         s.battery_percent = Some(r.percent);

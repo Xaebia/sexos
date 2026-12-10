@@ -39,6 +39,37 @@ pub fn piece(i: u32, size: u64, run: u64) -> (u64, u64) {
     (at, size.saturating_sub(at).min(run))
 }
 
+/// Pieces of a read whose device bytes lie in several runs, filled into memory one
+/// run after another (Files' direct read of a file in pieces on the disk). A piece never
+/// crosses a run, so each is one command at one LBA. `run(i)` gives run `i` as (device
+/// byte offset, bytes); pieces are handed out in order, as `Batch` submits them.
+pub struct Cursor { run: usize, within: u64, at: u64 }
+impl Cursor {
+    pub const fn new() -> Self { Cursor { run: 0, within: 0, at: 0 } }
+    /// The next piece as (device byte offset, offset in memory, bytes).
+    pub fn next(&mut self, runs: usize, run: impl Fn(usize) -> (u64, u64), cmd: u64) -> Option<(u64, u64, u64)> {
+        if cmd == 0 { return None; }
+        loop {
+            if self.run >= runs { return None; }
+            let (device, bytes) = run(self.run);
+            if self.within < bytes {
+                let len = (bytes - self.within).min(cmd);
+                let piece = (device + self.within, self.at, len);
+                self.within += len;
+                self.at += len;
+                return Some(piece);
+            }
+            self.run += 1;
+            self.within = 0;
+        }
+    }
+}
+/// Commands of at most `cmd` bytes the runs take, a piece never crossing a run.
+pub fn run_pieces(runs: usize, run: impl Fn(usize) -> (u64, u64), cmd: u64) -> u32 {
+    if cmd == 0 { return 0; }
+    (0..runs).map(|i| run(i).1.div_ceil(cmd) as u32).sum()
+}
+
 /// One SQ/CQ pair's indices. The SQ is full when one more entry would make
 /// tail equal head; the device reports how far it has read in each CQE (SQHD).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +270,22 @@ mod tests {
         assert!(f.insert(5, 2005, 99));
         assert_eq!(f.find(2005), Some(5));
         assert_eq!(f.free_slot(), Some(17));
+    }
+
+    #[test]
+    fn runs_split_into_pieces_that_never_cross_a_run() {
+        let runs = [(0x10_0000u64, 0x3000u64), (0x80_0000, 0x1000), (0x20_0000, 0x5000)];
+        let run = |i: usize| runs[i];
+        assert_eq!(run_pieces(3, run, 0x2000), 2 + 1 + 3);
+        let mut c = Cursor::new();
+        let mut got = Vec::new();
+        while let Some(p) = c.next(3, run, 0x2000) { got.push(p); }
+        assert_eq!(got, [(0x10_0000, 0, 0x2000), (0x10_2000, 0x2000, 0x1000), (0x80_0000, 0x3000, 0x1000),
+            (0x20_0000, 0x4000, 0x2000), (0x20_2000, 0x6000, 0x2000), (0x20_4000, 0x8000, 0x1000)]);
+        // One run is the plain contiguous read.
+        let mut one = Cursor::new();
+        for i in 0..3u32 { assert_eq!(one.next(1, |_| (0x4000, 0x5000), 0x2000), Some((0x4000 + piece(i, 0x5000, 0x2000).0, piece(i, 0x5000, 0x2000).0, piece(i, 0x5000, 0x2000).1))); }
+        assert_eq!(one.next(1, |_| (0x4000, 0x5000), 0x2000), None);
     }
 
     #[test]

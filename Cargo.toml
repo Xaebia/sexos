@@ -128,6 +128,7 @@ members = [
     "crates/sex-laptop",
     "crates/sex-hid-touch",
     "crates/sex-hda-realtek",
+    "crates/sex-hid-sensor",
     "crates/sex-i2c-dw",
     "crates/sex-pcipm",
     "crates/sex-idle",
@@ -280,6 +281,7 @@ members = [
     "apps/tether",
     "crates/sex-hotswap",
     "crates/sex-arch-aarch64",
+    "crates/sex-scene-gpu",
     "servers/patchwork",
 ]
 [workspace.package]

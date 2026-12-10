@@ -40,11 +40,28 @@ jobs:
     name: What this change needs
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
     outputs:
       scope: ${{ steps.scope.outputs.scope }}
       llvm: ${{ steps.scope.outputs.llvm }}
       skip: ${{ steps.scope.outputs.skip }}
     steps:
+    # The merge queue replaces a group's branch when master moves under it or an entry
+    # leaves; its old run would still take ~30 runners for nothing. Runs wait for runners
+    # a long time, so check when this one starts and cancel it if its group is gone.
+    - name: Stop if this merge group was replaced
+      if: github.event_name == 'merge_group'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if ! gh api "repos/${{ github.repository }}/git/ref/heads/${{ github.ref_name }}" >/dev/null 2>&1; then
+          echo "merge group ${{ github.ref_name }} no longer exists: cancelling this run"
+          gh api -X POST "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
+          sleep 120
+          exit 1
+        fi
     - uses: actions/checkout@v4
       with:
         # A pull request's merge commit and its base (first parent).
@@ -544,7 +561,7 @@ jobs:
     name: Boot and runtime gates
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',boot,')
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
@@ -697,7 +714,7 @@ jobs:
     name: Browser gates
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',web,')
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
@@ -896,7 +913,7 @@ jobs:
     name: Browser media streaming and seeking
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',media,')
     timeout-minutes: 75
     steps:
     - uses: actions/checkout@v4
@@ -966,7 +983,7 @@ jobs:
     name: Quil code editor
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',editor,')
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
@@ -1132,7 +1149,7 @@ jobs:
     name: Programs, packages and ports
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',programs,')
     timeout-minutes: 90
     steps:
     - uses: actions/checkout@v4
@@ -1231,7 +1248,7 @@ jobs:
     name: Reading programs
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',reading,')
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
@@ -1263,7 +1280,7 @@ jobs:
     name: Phone link and maps
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',places,')
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
@@ -1294,7 +1311,7 @@ jobs:
     name: Desktop shell
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',desktop,')
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
@@ -1657,7 +1674,7 @@ jobs:
   recording:
     name: Lossless encoder guest proof
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',recording,')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -1741,7 +1758,7 @@ jobs:
     name: Productivity programs
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',productivity,')
     timeout-minutes: 40
     steps:
     - uses: actions/checkout@v4
@@ -1780,7 +1797,7 @@ jobs:
     name: Terminal and editor
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',terminal-editor,')
     timeout-minutes: 40
     steps:
     - uses: actions/checkout@v4
@@ -1815,7 +1832,7 @@ jobs:
     name: Documents and pictures
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',documents-pictures,')
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
