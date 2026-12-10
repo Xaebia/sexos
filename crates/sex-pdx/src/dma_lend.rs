@@ -35,6 +35,8 @@ pub const OP_OFFER: u64 = 5;
 /// Active Intel VT-d domain only: the caller's domain id, faults drained so far, how
 /// many of them were blocked reads of device address 0, and the overflow epoch of the
 /// units translating its devices (+1; 0 = none). Op 6 is OP_LEND_SELF (#1169).
+/// The overflow epoch belongs to a unit, so a caller may see that another device on
+/// the same unit lost records: a count only, never an address or requester.
 pub const OP_VTD_FAULT_COUNTS: u64 = 7;
 /// OP_VTD_FAULT_COUNTS argument: with no loans out, drain first and refuse while a unit
 /// still reports a pending record.

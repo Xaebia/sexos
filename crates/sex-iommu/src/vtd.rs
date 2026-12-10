@@ -112,8 +112,11 @@ pub fn decode_fault(low: u64, high: u64) -> Option<Fault> {
     })
 }
 
-/// A blocked read of device address 0 (reason 0x06, read not permitted): what a device
-/// does when a driver left one of its system-memory pointers unprogrammed.
+/// A blocked read of device address 0: reason 0x06, "PTE Read access is not set"
+/// (Linux drivers/iommu/intel/dmar.c, dma_remap_fault_reasons entry 6; entry 5 is the
+/// write one). It is what a device does when its driver left a system-memory pointer
+/// unprogrammed: the x17 RTX 3070's FBHUB flush read address 0 310 times in
+/// dgpu-release-run1 until 0x100c10 was programmed.
 pub fn is_page_zero_read(fault: Fault) -> bool {
     fault.address == 0 && !fault.write && fault.reason == 0x06
 }
