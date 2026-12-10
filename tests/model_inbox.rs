@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Model-based property test of a domain's inbox (kernel pass 2, K1e). Random
 //! post/settle/refund/answer/take/tell/clear sequences run against the real
-//! kernel/src/ipc_v2/inbox.rs and a plain reference built from queues and a map.
+//! crates/sex-kernel-rules/src/ipc_v2/inbox.rs and a plain reference built from queues and a map.
 //! Every answer must match, and so must what is left at the end.
 //! Run: cargo test --manifest-path fuzz/models/Cargo.toml --test model_inbox
 use proptest::prelude::*;
 use std::collections::{BTreeMap, VecDeque};
 
-#[path = "../kernel/src/ipc_v2/inbox.rs"]
+#[path = "../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"]
 #[allow(dead_code)]
 mod inbox;
 use inbox::{Event, Inbox, CALLERS, MESSAGES, REPLIES};

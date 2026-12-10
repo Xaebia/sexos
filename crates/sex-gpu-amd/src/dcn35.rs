@@ -289,3 +289,372 @@ pub mod dccg {
     pub const SYMCLK_FE_EN: u32 = 1 << 4;
     pub const SYMCLK_FE_SRC_SEL: u32 = 0x700;
 }
+
+/// MPC lives in DCN segment 3. amdgpu takes the base from IP discovery; the
+/// DCN 3.5.1 value is not in any header we have, so [`SEG3_GUESS`] is the
+/// segment-3 base of the DCN 3.1 family (yellow carp: 0x12, 0xC0, 0x34C0,
+/// 0x9000), whose segment 1 and 2 bases match the ones this crate already
+/// uses. Callers that read IP discovery pass the real base instead (ledger G2).
+pub const SEG3_GUESS: u32 = 0x9000;
+pub const fn s3(seg3: u32, reg: u32) -> u32 { (seg3 + reg) * 4 }
+
+/// HUBP / HUBPREQ / HUBPRET (one stride for all three), segment 2.
+pub mod hubp {
+    pub const STRIDE: u32 = 0xDC;
+    pub const fn at(inst: u32, reg: u32) -> u32 { super::s2(reg + inst * STRIDE) }
+    pub const SURFACE_CONFIG: u32 = 0x5E5;
+    pub const SURFACE_PIXEL_FORMAT: u32 = 0x7F;
+    pub const ROTATION_ANGLE: u32 = 0x300;
+    pub const H_MIRROR_EN: u32 = 1 << 10;
+    pub const ALPHA_PLANE_EN: u32 = 1 << 11;
+    pub const ADDR_CONFIG: u32 = 0x5E6;
+    pub const NUM_PIPES: u32 = 0x7;
+    pub const PIPE_INTERLEAVE: u32 = 0xC0;
+    pub const MAX_COMPRESSED_FRAGS: u32 = 0x3000;
+    pub const NUM_PKRS: u32 = 0x7_0000;
+    pub const TILING_CONFIG: u32 = 0x5E7;
+    pub const SW_MODE: u32 = 0x1F;
+    pub const META_LINEAR: u32 = 1 << 9;
+    pub const PIPE_ALIGNED: u32 = 1 << 11;
+    pub const PRI_VIEWPORT_START: u32 = 0x5E9;
+    pub const PRI_VIEWPORT_DIMENSION: u32 = 0x5EA;
+    pub const PRI_VIEWPORT_START_C: u32 = 0x5EB;
+    pub const PRI_VIEWPORT_DIMENSION_C: u32 = 0x5EC;
+    pub const SEC_VIEWPORT_START: u32 = 0x5ED;
+    pub const SEC_VIEWPORT_DIMENSION: u32 = 0x5EE;
+    pub const SEC_VIEWPORT_START_C: u32 = 0x5EF;
+    pub const SEC_VIEWPORT_DIMENSION_C: u32 = 0x5F0;
+    /// X_START / WIDTH and Y_START / HEIGHT share one layout.
+    pub const VP_LO: u32 = 0x3FFF;
+    pub const VP_HI: u32 = 0x3FFF_0000;
+    pub const REQ_SIZE_CONFIG: u32 = 0x5F1;
+    pub const REQ_SIZE_CONFIG_C: u32 = 0x5F2;
+    pub const DCHUBP_CNTL: u32 = 0x5F3;
+    pub const BLANK_EN: u32 = 1 << 0;
+    pub const VTG_SEL: u32 = 0xF0;
+    pub const VREADY_AT_OR_AFTER_VSYNC: u32 = 1 << 8;
+    pub const TTU_DISABLE: u32 = 1 << 12;
+    pub const CLK_CNTL: u32 = 0x5F4;
+    pub const CLOCK_ENABLE: u32 = 1 << 0;
+    pub const FGCG_REP_DIS: u32 = 1 << 24;
+    pub const HUBPREQ_DEBUG_DB: u32 = 0x5F8;
+    pub const HUBPREQ_DEBUG: u32 = 0x5F9;
+    pub const SURFACE_PITCH: u32 = 0x607;
+    pub const PITCH: u32 = 0x3FFF;
+    pub const META_PITCH: u32 = 0x3FFF_0000;
+    pub const VMID_SETTINGS_0: u32 = 0x609;
+    pub const VMID: u32 = 0xF;
+    pub const PRIMARY_SURFACE_ADDRESS: u32 = 0x60A;
+    pub const PRIMARY_SURFACE_ADDRESS_HIGH: u32 = 0x60B;
+    pub const ADDRESS_HIGH: u32 = 0xFFFF;
+    pub const SURFACE_CONTROL: u32 = 0x61A;
+    pub const PRIMARY_SURFACE_TMZ: u32 = 1 << 0;
+    pub const PRIMARY_SURFACE_DCC_EN: u32 = 1 << 1;
+    pub const PRIMARY_SURFACE_DCC_IND_BLK: u32 = 0xC;
+    pub const PRIMARY_SURFACE_DCC_IND_BLK_C: u32 = 0x60;
+    pub const SECONDARY_SURFACE_DCC_EN: u32 = 1 << 9;
+    pub const SECONDARY_SURFACE_DCC_IND_BLK: u32 = 0xC00;
+    pub const SECONDARY_SURFACE_DCC_IND_BLK_C: u32 = 0x6000;
+    pub const PRIMARY_META_SURFACE_TMZ: u32 = 1 << 16;
+    pub const FLIP_CONTROL: u32 = 0x61B;
+    pub const SURFACE_FLIP_TYPE: u32 = 1 << 1;
+    pub const FLIP_MODE_FOR_STEREOSYNC: u32 = 0x3000;
+    pub const FLIP_IN_STEREOSYNC: u32 = 1 << 16;
+    pub const DCN_EXPANSION_MODE: u32 = 0x628;
+    pub const DCN_TTU_QOS_WM: u32 = 0x629;
+    pub const DCN_GLOBAL_TTU_CNTL: u32 = 0x62A;
+    pub const DCN_SURF0_TTU_CNTL0: u32 = 0x62B;
+    pub const DCN_SURF0_TTU_CNTL1: u32 = 0x62C;
+    pub const DCN_SURF1_TTU_CNTL0: u32 = 0x62D;
+    pub const DCN_SURF1_TTU_CNTL1: u32 = 0x62E;
+    pub const DCN_CUR0_TTU_CNTL0: u32 = 0x62F;
+    pub const DCN_CUR0_TTU_CNTL1: u32 = 0x630;
+    pub const DCN_CUR1_TTU_CNTL1: u32 = 0x632;
+    pub const DCN_DMDATA_VM_CNTL: u32 = 0x633;
+    pub const BLANK_OFFSET_0: u32 = 0x643;
+    pub const BLANK_OFFSET_1: u32 = 0x644;
+    pub const DST_DIMENSIONS: u32 = 0x645;
+    pub const DST_AFTER_SCALER: u32 = 0x646;
+    pub const PREFETCH_SETTINGS: u32 = 0x647;
+    pub const PREFETCH_SETTINGS_C: u32 = 0x648;
+    pub const VBLANK_PARAMETERS_0: u32 = 0x649;
+    pub const VBLANK_PARAMETERS_1: u32 = 0x64A;
+    pub const VBLANK_PARAMETERS_2: u32 = 0x64B;
+    pub const VBLANK_PARAMETERS_3: u32 = 0x64C;
+    pub const VBLANK_PARAMETERS_4: u32 = 0x64D;
+    pub const FLIP_PARAMETERS_0: u32 = 0x64E;
+    pub const FLIP_PARAMETERS_1: u32 = 0x64F;
+    pub const FLIP_PARAMETERS_2: u32 = 0x650;
+    pub const NOM_PARAMETERS_0: u32 = 0x651;
+    pub const NOM_PARAMETERS_1: u32 = 0x652;
+    pub const NOM_PARAMETERS_2: u32 = 0x653;
+    pub const NOM_PARAMETERS_3: u32 = 0x654;
+    pub const NOM_PARAMETERS_4: u32 = 0x655;
+    pub const NOM_PARAMETERS_5: u32 = 0x656;
+    pub const NOM_PARAMETERS_6: u32 = 0x657;
+    pub const NOM_PARAMETERS_7: u32 = 0x658;
+    pub const PER_LINE_DELIVERY_PRE: u32 = 0x659;
+    pub const PER_LINE_DELIVERY: u32 = 0x65A;
+    pub const REF_FREQ_TO_PIX_FREQ: u32 = 0x65C;
+    pub const HUBPRET_CONTROL: u32 = 0x66C;
+    pub const DET_BUF_PLANE1_BASE_ADDRESS: u32 = 0x7FF0;
+    pub const CROSSBAR_SRC_Y_G: u32 = 0xC_0000;
+    pub const CROSSBAR_SRC_CB_B: u32 = 0x30_0000;
+    pub const CROSSBAR_SRC_CR_R: u32 = 0xC0_0000;
+    /// SURFACE_PIXEL_FORMAT_GRPH_ARGB8888 as DCN's hardware encodes it.
+    pub const PIXEL_FORMAT_ARGB8888: u32 = 8;
+}
+
+/// DPP (CNVC, DSCL, CM), segment 2.
+pub mod dpp {
+    pub const STRIDE: u32 = 0x16B;
+    pub const fn at(inst: u32, reg: u32) -> u32 { super::s2(reg + inst * STRIDE) }
+    pub const DPP_CONTROL: u32 = 0xCC5;
+    pub const DPP_CLOCK_ENABLE: u32 = 1 << 4;
+    pub const CNVC_SURFACE_PIXEL_FORMAT: u32 = 0xCCF;
+    pub const CNVC_PIXEL_FORMAT: u32 = 0x7F;
+    pub const CNVC_ALPHA_PLANE_ENABLE: u32 = 1 << 8;
+    pub const FORMAT_CONTROL: u32 = 0xCD0;
+    pub const FORMAT_EXPANSION_MODE: u32 = 1 << 0;
+    pub const FORMAT_CNV16: u32 = 1 << 4;
+    pub const ALPHA_EN: u32 = 1 << 8;
+    pub const CNVC_BYPASS: u32 = 1 << 12;
+    pub const CNVC_BYPASS_MSB_ALIGN: u32 = 1 << 13;
+    pub const CLAMP_POSITIVE: u32 = 1 << 16;
+    pub const CLAMP_POSITIVE_C: u32 = 1 << 17;
+    pub const FORMAT_CROSSBAR_R: u32 = 0x300_0000;
+    pub const FORMAT_CROSSBAR_G: u32 = 0xC00_0000;
+    pub const FORMAT_CROSSBAR_B: u32 = 0x3000_0000;
+    pub const FCNV_FP_BIAS_R: u32 = 0xCD1;
+    pub const FCNV_FP_SCALE_R: u32 = 0xCD4;
+    pub const FCNV: u32 = 0x7_FFFF;
+    pub const PRE_DEALPHA: u32 = 0xCDE;
+    pub const PRE_DEGAM: u32 = 0xCED;
+    pub const PRE_DEGAM_MODE: u32 = 0x3;
+    pub const PRE_DEGAM_SELECT: u32 = 0x70;
+    pub const PRE_REALPHA: u32 = 0xCEE;
+    pub const PRE_EN: u32 = 1 << 0;
+    pub const PRE_ABLND_EN: u32 = 1 << 4;
+    pub const SCL_MODE: u32 = 0xCFB;
+    pub const DSCL_MODE: u32 = 0x7;
+    pub const DSCL_CONTROL: u32 = 0xCFD;
+    pub const SCL_BOUNDARY_MODE: u32 = 1 << 0;
+    pub const DSCL_AUTOCAL: u32 = 0xD0C;
+    pub const AUTOCAL_MODE: u32 = 0x3;
+    pub const AUTOCAL_NUM_PIPE: u32 = 0x300;
+    pub const AUTOCAL_PIPE_ID: u32 = 0x3000;
+    pub const RECOUT_START: u32 = 0xD11;
+    pub const RECOUT_START_X: u32 = 0x1FFF;
+    pub const RECOUT_START_Y: u32 = 0x1FFF_0000;
+    pub const RECOUT_SIZE: u32 = 0xD12;
+    pub const MPC_SIZE: u32 = 0xD13;
+    pub const SIZE_W: u32 = 0x3FFF;
+    pub const SIZE_H: u32 = 0x3FFF_0000;
+    pub const LB_DATA_FORMAT: u32 = 0xD14;
+    pub const INTERLEAVE_EN: u32 = 1 << 0;
+    pub const LB_DATA_FORMAT_ALPHA_EN: u32 = 1 << 4;
+    pub const LB_MEMORY_CTRL: u32 = 0xD15;
+    pub const MEMORY_CONFIG: u32 = 0x3;
+    pub const LB_MAX_PARTITIONS: u32 = 0x3F00;
+    pub const DSCL_MEM_PWR_CTRL: u32 = 0xD17;
+    pub const LUT_MEM_PWR_FORCE: u32 = 0x3;
+    pub const DSCL_MEM_PWR_STATUS: u32 = 0xD18;
+    pub const LUT_MEM_PWR_STATE: u32 = 0x3;
+    pub const CM_CONTROL: u32 = 0xD20;
+    pub const CM_BYPASS: u32 = 1 << 0;
+    pub const CM_POST_CSC_CONTROL: u32 = 0xD21;
+    pub const CM_GAMUT_REMAP_CONTROL: u32 = 0xD2E;
+    pub const CM_GAMCOR_CONTROL: u32 = 0xD3D;
+    pub const MODE2: u32 = 0x3;
+    /// dpp_input_csc / gamut remap / gamcor "bypass" and EXPANSION_MODE_ZERO.
+    pub const EXPANSION_MODE_ZERO: u32 = 1;
+    /// dcn32 caps: max_lb_partitions.
+    pub const MAX_LB_PARTITIONS: u32 = 31;
+    /// FCNV_FP_SCALE for 1.0 (`dpp35_program_bias_and_scale_fcnv` with no plane bias).
+    pub const FCNV_SCALE_ONE: u32 = 0x1F000;
+}
+
+/// MPC (segment 3; base from the caller, see [`SEG3_GUESS`]).
+pub mod mpc {
+    use super::s3;
+    pub const MPCC_STRIDE: u32 = 0x15;
+    pub const fn mpcc(seg3: u32, inst: u32, reg: u32) -> u32 { s3(seg3, reg + inst * MPCC_STRIDE) }
+    pub const TOP_SEL: u32 = 0x0;
+    pub const BOT_SEL: u32 = 0x1;
+    pub const OPP_ID: u32 = 0x2;
+    pub const CONTROL: u32 = 0x3;
+    pub const UPDATE_LOCK_SEL: u32 = 0x5;
+    pub const TOP_GAIN: u32 = 0x6;
+    pub const BOT_GAIN_INSIDE: u32 = 0x7;
+    pub const BOT_GAIN_OUTSIDE: u32 = 0x8;
+    pub const MOVABLE_CM_LOCATION_CONTROL: u32 = 0x9;
+    pub const MOVABLE_CM_LOCATION_CNTL: u32 = 1 << 0;
+    pub const BG_R_CR: u32 = 0xA;
+    pub const BG_G_Y: u32 = 0xB;
+    pub const BG_B_CB: u32 = 0xC;
+    pub const BG: u32 = 0xFFF;
+    pub const MEM_PWR_CTRL: u32 = 0xD;
+    pub const OGAM_MEM_PWR_DIS: u32 = 1 << 2;
+    pub const OGAM_MEM_PWR_STATE: u32 = 0x300;
+    pub const SEL: u32 = 0xF;
+    pub const MODE: u32 = 0x3;
+    pub const ALPHA_BLND_MODE: u32 = 0x30;
+    pub const ALPHA_MULTIPLIED_MODE: u32 = 1 << 6;
+    pub const BLND_ACTIVE_OVERLAP_ONLY: u32 = 1 << 7;
+    pub const BG_BPC: u32 = 0x700;
+    pub const BOT_GAIN_MODE: u32 = 1 << 11;
+    pub const GLOBAL_ALPHA: u32 = 0xFF_0000;
+    pub const GLOBAL_GAIN: u32 = 0xFF00_0000;
+    pub const GAIN: u32 = 0x7_FFFF;
+    /// mpcc_blend_mode / mpcc_alpha_blend_mode values.
+    pub const BLEND_MODE_TOP_LAYER_ONLY: u32 = 2;
+    pub const ALPHA_GLOBAL: u32 = 2;
+    pub const OGAM_STRIDE: u32 = 0x5E;
+    pub const fn ogam(seg3: u32, inst: u32, reg: u32) -> u32 { s3(seg3, reg + inst * OGAM_STRIDE) }
+    pub const OGAM_CONTROL: u32 = 0xA8;
+    pub const GAMUT_REMAP_MODE: u32 = 0xF3;
+    pub const MCM_STRIDE: u32 = 0x90;
+    pub const fn mcm(seg3: u32, inst: u32, reg: u32) -> u32 { s3(seg3, reg + inst * MCM_STRIDE) }
+    pub const MCM_SHAPER_CONTROL: u32 = 0x453;
+    pub const MCM_3DLUT_MODE: u32 = 0x48A;
+    pub const MCM_3DLUT_SIZE: u32 = 1 << 4;
+    pub const MCM_1DLUT_CONTROL: u32 = 0x493;
+    pub const MCM_MEM_PWR_CTRL: u32 = 0x4DD;
+    pub const MODE2: u32 = 0x3;
+    pub const fn out_mux(seg3: u32, opp: u32) -> u32 { s3(seg3, 0x3D8 + opp * 4) }
+    pub const OUT_MUX: u32 = 0xF;
+    pub const fn ocsc_coef_format(seg3: u32) -> u32 { s3(seg3, 0x3F0) }
+    pub const OCSC_STRIDE: u32 = 0xD;
+    pub const fn ocsc_mode(seg3: u32, opp: u32) -> u32 { s3(seg3, 0x3F1 + opp * OCSC_STRIDE) }
+    /// MPC_OUTn_CSC_C11_C12_A; C33_C34_A is five dwords on.
+    pub const fn ocsc_a(seg3: u32, opp: u32, i: u32) -> u32 { s3(seg3, 0x3F2 + opp * OCSC_STRIDE + i) }
+    pub const OCSC_MODE: u32 = 0x3;
+    pub const OCSC_COEF_A: u32 = 1;
+    pub const C_LO: u32 = 0xFFFF;
+    pub const C_HI: u32 = 0xFFFF_0000;
+}
+
+/// FMT (one per OPP, OPP stride), segment 2.
+pub mod fmt {
+    pub const fn at(opp: u32, reg: u32) -> u32 { super::opp::at(opp, reg) }
+    pub const DYNAMIC_EXP_CNTL: u32 = 0x183F;
+    pub const DYNAMIC_EXP_EN: u32 = 1 << 0;
+    pub const DYNAMIC_EXP_MODE: u32 = 1 << 4;
+}
+
+/// DPP clocks and the HUBBUB DET, I2C timebase (DCCG is segment 1, HUBBUB 2).
+pub mod dppclk {
+    use super::{s1, s2};
+    pub const fn dto_param(dpp: u32) -> u32 { s1(0x99 + dpp) }
+    pub const DTO_PHASE: u32 = 0xFF;
+    pub const DTO_MODULO: u32 = 0xFF_0000;
+    pub const CTRL: u32 = s1(0xA8);
+    /// DPPCLK0..3_EN at bits 0, 3, 6, 9.
+    pub const fn en(dpp: u32) -> u32 { 1 << (3 * dpp) }
+    pub const GATE_DISABLE_CNTL6: u32 = s1(0xA9);
+    pub const fn root_gate_disable(dpp: u32) -> u32 { 1 << dpp }
+    pub const MICROSECOND_TIME_BASE_DIV: u32 = s1(0x7B);
+    pub const TIME_BASE_DIV: u32 = 0x7F;
+    pub const XTAL_REF_DIV: u32 = 0x7F00;
+    pub const fn det_ctrl(pipe: u32) -> u32 { s2(0x4BB + pipe) }
+    pub const DET_SIZE: u32 = 0x1F;
+}
+
+/// DC_I2C engine and the DDC pads' GPIO registers, segment 2.
+pub mod i2c {
+    use super::s2;
+    pub const CONTROL: u32 = s2(0x1E98);
+    pub const GO: u32 = 1 << 0;
+    pub const SOFT_RESET: u32 = 1 << 1;
+    pub const SEND_RESET: u32 = 1 << 2;
+    pub const SW_STATUS_RESET: u32 = 1 << 3;
+    pub const DDC_SELECT: u32 = 0x700;
+    pub const TRANSACTION_COUNT: u32 = 0x30_0000;
+    pub const ARBITRATION: u32 = s2(0x1E99);
+    pub const REG_RW_CNTL_STATUS: u32 = 0xC;
+    pub const NO_QUEUED_SW_GO: u32 = 1 << 4;
+    pub const SW_USE_I2C_REG_REQ: u32 = 1 << 20;
+    pub const SW_DONE_USING_I2C_REG: u32 = 1 << 21;
+    pub const SW_STATUS: u32 = s2(0x1E9B);
+    pub const STATUS: u32 = 0x3;
+    pub const DONE: u32 = 1 << 2;
+    pub const ABORTED: u32 = 1 << 4;
+    pub const TIMEOUT: u32 = 1 << 5;
+    pub const STOPPED_ON_NACK: u32 = 1 << 8;
+    pub const fn hw_status(line: u32) -> u32 { s2(0x1E9C + line) }
+    pub const HW_STATUS: u32 = 0x3;
+    pub const fn speed(line: u32) -> u32 { s2(0x1EA2 + 2 * line) }
+    pub const THRESHOLD: u32 = 0x3;
+    pub const START_STOP_TIMING_CNTL: u32 = 0x300;
+    pub const PRESCALE: u32 = 0xFFFF_0000;
+    pub const fn setup(line: u32) -> u32 { s2(0x1EA3 + 2 * line) }
+    pub const DATA_DRIVE_EN: u32 = 1 << 0;
+    pub const DATA_DRIVE_SEL: u32 = 1 << 1;
+    pub const SEND_RESET_LENGTH: u32 = 1 << 2;
+    pub const CLK_EN: u32 = 1 << 3;
+    pub const ENABLE: u32 = 1 << 6;
+    pub const CLK_DRIVE_EN: u32 = 1 << 7;
+    pub const INTRA_BYTE_DELAY: u32 = 0xFF00;
+    pub const INTRA_TRANSACTION_DELAY: u32 = 0xFF_0000;
+    pub const TIME_LIMIT: u32 = 0xFF00_0000;
+    pub const fn transaction(i: u32) -> u32 { s2(0x1EAE + i) }
+    pub const T_RW: u32 = 1 << 0;
+    pub const T_STOP_ON_NACK: u32 = 1 << 8;
+    pub const T_START: u32 = 1 << 12;
+    pub const T_STOP: u32 = 1 << 13;
+    pub const T_COUNT: u32 = 0x3FF_0000;
+    pub const DATA: u32 = s2(0x1EB2);
+    pub const D_RW: u32 = 1 << 0;
+    pub const D_DATA: u32 = 0xFF00;
+    pub const D_INDEX: u32 = 0x3FF_0000;
+    pub const D_INDEX_WRITE: u32 = 1 << 31;
+    pub const DIO_MEM_PWR_STATUS: u32 = s2(0x1EDD);
+    pub const I2C_MEM_PWR_STATE: u32 = 1 << 0;
+    pub const DIO_MEM_PWR_CTRL: u32 = s2(0x1EDE);
+    pub const I2C_LIGHT_SLEEP_FORCE: u32 = 1 << 0;
+    /// DC_GPIO_DDCn_MASK / _A / _EN, stride 4 per line.
+    pub const fn gpio_mask(line: u32) -> u32 { s2(0x28D0 + 4 * line) }
+    pub const fn gpio_a(line: u32) -> u32 { s2(0x28D1 + 4 * line) }
+    pub const fn gpio_en(line: u32) -> u32 { s2(0x28D2 + 4 * line) }
+    pub const CLK_PIN: u32 = 1 << 0;
+    pub const DATA_PIN: u32 = 1 << 8;
+    pub const CLK_PD_EN: u32 = 1 << 4;
+    pub const DATA_PD_EN: u32 = 1 << 12;
+    pub const AUX_PAD_MODE: u32 = 1 << 16;
+    pub const PHY_AUX_CNTL: u32 = s2(0x28FF);
+    pub const fn aux_pad_rxsel(line: u32) -> u32 { 0xC00 << (2 * line) }
+    pub const GPIO_AUX_CTRL_5: u32 = s2(0x291D);
+    pub const fn ddc_pad_i2cmode(line: u32) -> u32 { 0x1000 << line }
+    /// DC_I2C_STATUS values.
+    pub const IDLE: u32 = 0;
+    pub const USED_BY_SW: u32 = 1;
+    pub const USED_BY_HW: u32 = 2;
+    /// DC_I2C_REG_RW_CNTL_STATUS_DMCU_ONLY.
+    pub const DMCU_ONLY: u32 = 2;
+}
+
+/// VPG (generic info packets, one per DIG) and the DIG's HDMI packet control.
+pub mod vpg {
+    pub const fn at(inst: u32, reg: u32) -> u32 { super::dig::at(inst, reg) }
+    pub const PACKET_ACCESS_CTRL: u32 = 0x2068;
+    pub const DATA_INDEX: u32 = 0xFF;
+    pub const PACKET_DATA: u32 = 0x2069;
+    pub const GSP_IMMEDIATE_UPDATE_CTRL: u32 = 0x206B;
+    pub const GENERIC_STATUS: u32 = 0x206C;
+    pub const CONFLICT_OCCURED: u32 = 1 << 1;
+    pub const CONFLICT_CLR: u32 = 1 << 4;
+    pub const MEM_PWR: u32 = 0x206D;
+    pub const GSP_MEM_LIGHT_SLEEP_DIS: u32 = 1 << 0;
+    pub const GSP_LIGHT_SLEEP_FORCE: u32 = 1 << 4;
+    pub const GSP_MEM_PWR_STATE: u32 = 1 << 8;
+    pub const HDMI_GENERIC_PACKET_CONTROL0: u32 = 0x20A5;
+    pub const fn generic_send(i: u32) -> u32 { 1 << (4 * i) }
+    pub const fn generic_cont(i: u32) -> u32 { 2 << (4 * i) }
+    /// HDMI_GENERIC_PACKET_CONTROL1..4 hold GENERIC0..7_LINE, two per register.
+    pub const fn generic_line_reg(i: u32) -> u32 { 0x20A9 + i / 2 }
+    pub const fn generic_line(i: u32) -> u32 { 0xFFFF << (16 * (i % 2)) }
+    pub const HDMI_DB_CONTROL: u32 = 0x20B1;
+    pub const HDMI_DB_DISABLE: u32 = 1 << 12;
+    pub const AFMT_CNTL: u32 = 0x20BA;
+    pub const AFMT_AUDIO_CLOCK_EN: u32 = 1 << 0;
+}

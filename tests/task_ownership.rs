@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Tests execute production ownership and bounded-queue code. The explicit
 //! saved/stack flags below are a boundary oracle, not privileged assembly proof.
-#[path = "../kernel/src/task_ownership.rs"]
+#[path = "../crates/sex-kernel-rules/src/task_ownership.rs"]
 mod ownership;
-#[path = "../kernel/src/scheduler_queue.rs"]
+#[path = "../crates/sex-kernel-rules/src/scheduler_queue.rs"]
 mod queue;
 use ownership::{Admission, ParkResult, Phase, TaskOwnership, WakeResult};
 use queue::BoundedQueue;

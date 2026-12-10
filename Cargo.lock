@@ -7690,6 +7690,13 @@ name = "sex-acp"
 version = "0.1.0"
 
 [[package]]
+name = "sex-amd-pm"
+version = "0.1.0"
+dependencies = [
+ "acpi",
+]
+
+[[package]]
 name = "sex-app"
 version = "0.1.0"
 dependencies = [
@@ -7940,12 +7947,17 @@ dependencies = [
 name = "sex-gpu-intel"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "sex-kms",
 ]
 
 [[package]]
 name = "sex-gpu-nv"
 version = "0.1.0"
+dependencies = [
+ "sex-kms",
+ "sex-satin",
+]
 
 [[package]]
 name = "sex-graphics"
@@ -7954,6 +7966,14 @@ dependencies = [
  "sex-pdx",
  "sex-theme",
 ]
+
+[[package]]
+name = "sex-hda-realtek"
+version = "0.1.0"
+
+[[package]]
+name = "sex-hid-sensor"
+version = "0.1.0"
 
 [[package]]
 name = "sex-hid-touch"
@@ -8082,6 +8102,7 @@ dependencies = [
  "sex-hwdb",
  "sex-idle",
  "sex-iommu",
+ "sex-kernel-rules",
  "sex-pcipm",
  "sex-pdx",
  "sex-program-rules",
@@ -8098,6 +8119,10 @@ dependencies = [
 
 [[package]]
 name = "sex-kernel-arm64"
+version = "0.1.0"
+
+[[package]]
+name = "sex-kernel-rules"
 version = "0.1.0"
 
 [[package]]
@@ -8308,6 +8333,10 @@ version = "0.1.0"
 dependencies = [
  "sex-bobbin",
 ]
+
+[[package]]
+name = "sex-scene-gpu"
+version = "0.1.0"
 
 [[package]]
 name = "sex-sdl"
@@ -8530,6 +8559,7 @@ name = "sex-wifi"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
+ "harness",
  "hmac 0.12.1",
  "miniz_oxide 0.8.9",
  "p256",
@@ -8559,6 +8589,8 @@ version = "0.1.0"
 dependencies = [
  "acpi",
  "linked_list_allocator",
+ "sex-amd-pm",
+ "sex-gpu-amd",
  "sex-hotplug",
  "sex-hwdb",
  "sex-i2c-dw",
@@ -8572,6 +8604,7 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "sex-acp",
+ "sex-hda-realtek",
  "sex-pdx",
  "sex-rt721",
  "sex-sof",

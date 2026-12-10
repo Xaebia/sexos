@@ -451,10 +451,63 @@ pub struct FILE {
     taken: usize,
     /// 0 unbuffered, 1 line, 2 full.
     mode: u8,
+    /// `open_memstream` / `fmemopen`: bytes in memory instead of a descriptor.
+    mem: Option<Box<Mem>>,
+}
+
+/// A stream over memory. `grow` (open_memstream) owns a malloc'd buffer the caller
+/// sees through `bufp`/`sizep` after each flush; otherwise (fmemopen) the buffer is
+/// the caller's, `cap` bytes.
+pub struct Mem {
+    buf: *mut u8,
+    len: usize,
+    cap: usize,
+    pos: usize,
+    grow: Option<(*mut *mut c_char, *mut usize)>,
+}
+
+impl Mem {
+    /// Writes at the position, growing the buffer (memstream) or stopping at its end.
+    unsafe fn write(&mut self, bytes: &[u8]) -> usize {
+        let end = self.pos + bytes.len();
+        if let Some((bufp, sizep)) = self.grow {
+            if end + 1 > self.cap {
+                let cap = (end + 1).max(self.cap * 2);
+                let p = unsafe { crate::mem::realloc(self.buf.cast(), cap) }.cast::<u8>();
+                if p.is_null() { return 0; }
+                self.buf = p;
+                self.cap = cap;
+            }
+            if self.pos > self.len { unsafe { core::ptr::write_bytes(self.buf.add(self.len), 0, self.pos - self.len) }; }
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.buf.add(self.pos), bytes.len()) };
+            self.pos = end;
+            self.len = self.len.max(end);
+            unsafe {
+                *self.buf.add(self.len) = 0;
+                *bufp = self.buf.cast();
+                *sizep = self.pos;
+            }
+            bytes.len()
+        } else {
+            let n = bytes.len().min(self.cap.saturating_sub(self.pos));
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.buf.add(self.pos), n) };
+            self.pos += n;
+            self.len = self.len.max(self.pos);
+            // Text mode keeps a NUL after the data when there is room.
+            if self.pos < self.cap { unsafe { *self.buf.add(self.pos) = 0 }; }
+            n
+        }
+    }
+    unsafe fn read(&mut self, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.len.saturating_sub(self.pos));
+        unsafe { core::ptr::copy_nonoverlapping(self.buf.add(self.pos), out.as_mut_ptr(), n) };
+        self.pos += n;
+        n
+    }
 }
 
 const fn console(fd: c_int, mode: u8) -> FILE {
-    FILE { fd, writable: fd != 0, readable: fd == 0, eof: false, error: false, out: Vec::new(), input: Vec::new(), taken: 0, mode }
+    FILE { fd, writable: fd != 0, readable: fd == 0, eof: false, error: false, out: Vec::new(), input: Vec::new(), taken: 0, mode, mem: None }
 }
 static mut STDIN: FILE = console(0, 1);
 static mut STDOUT: FILE = console(1, 1);
@@ -474,6 +527,13 @@ static mut OPEN: Vec<*mut FILE> = Vec::new();
 
 unsafe fn flush_stream(f: *mut FILE) -> c_int {
     let f = unsafe { &mut *f };
+    if let Some(m) = f.mem.as_mut() {
+        let n = unsafe { m.write(&f.out) };
+        let short = n < f.out.len();
+        f.out.clear();
+        if short { f.error = true; set_errno(28); return -1; }
+        return 0;
+    }
     let mut done = 0;
     while done < f.out.len() {
         let n = unsafe { sys_write(f.fd, f.out[done..].as_ptr(), f.out.len() - done) };
@@ -487,7 +547,7 @@ unsafe fn flush_stream(f: *mut FILE) -> c_int {
 /// Read-ahead belongs to where the stream was; writing or seeking first gives it back.
 unsafe fn drop_input(f: &mut FILE) {
     let ahead = f.input.len() - f.taken;
-    if ahead > 0 { unsafe { sys_lseek(f.fd, -(ahead as isize), 1) }; }
+    if let Some(m) = f.mem.as_mut() { m.pos -= ahead; } else if ahead > 0 { unsafe { sys_lseek(f.fd, -(ahead as isize), 1) }; }
     f.input.clear();
     f.taken = 0;
 }
@@ -507,7 +567,10 @@ unsafe fn fill(f: &mut FILE) -> bool {
     if f.fd == 0 { unsafe { flush_stream(core::ptr::addr_of_mut!(STDOUT)) }; }
     if !f.out.is_empty() { unsafe { flush_stream(f) }; }
     f.input.resize(BUF, 0);
-    let n = unsafe { sys_read(f.fd, f.input.as_mut_ptr(), BUF) };
+    let n = match f.mem.as_mut() {
+        Some(m) => (unsafe { m.read(&mut f.input) }) as isize,
+        None => unsafe { sys_read(f.fd, f.input.as_mut_ptr(), BUF) },
+    };
     f.taken = 0;
     if n <= 0 {
         f.input.clear();
@@ -568,11 +631,12 @@ pub unsafe extern "C" fn fclose(f: *mut FILE) -> c_int {
     if f.is_null() { return -1; }
     let r = unsafe { flush_stream(f) };
     let fd = unsafe { (*f).fd };
+    let in_memory = unsafe { (*f).mem.is_some() };
     let open = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
     if let Some(i) = open.iter().position(|p| *p == f) {
         open.swap_remove(i);
         drop(unsafe { Box::from_raw(f) });
-        unsafe { sys_close(fd) };
+        if !in_memory { unsafe { sys_close(fd) }; }
         // A `tmpfile` stream's file goes with it.
         let temps = unsafe { &mut *core::ptr::addr_of_mut!(TEMPS) };
         if let Some(i) = temps.iter().position(|(p, _)| *p == f) {
@@ -647,6 +711,46 @@ pub unsafe extern "C" fn tmpfile() -> *mut FILE {
     f
 }
 
+/// A write-only stream into a growing buffer: after each `fflush`/`fclose`, `*bufp` is
+/// the data with a NUL after it and `*sizep` the position. The caller frees `*bufp`.
+#[no_mangle]
+pub unsafe extern "C" fn open_memstream(bufp: *mut *mut c_char, sizep: *mut usize) -> *mut FILE {
+    if bufp.is_null() || sizep.is_null() { set_errno(crate::EINVAL); return null_mut(); }
+    let buf = unsafe { crate::mem::malloc(BUF) }.cast::<u8>();
+    if buf.is_null() { set_errno(12); return null_mut(); }
+    unsafe { *buf = 0; *bufp = buf.cast(); *sizep = 0; }
+    let f = stream(-1, false, true);
+    unsafe { (*f).mem = Some(Box::new(Mem { buf, len: 0, cap: BUF, pos: 0, grow: Some((bufp, sizep)) })) };
+    f
+}
+
+/// A stream over the caller's `size` bytes (or a private buffer when `buf` is NULL).
+#[no_mangle]
+pub unsafe extern "C" fn fmemopen(buf: *mut c_void, size: usize, mode: *const c_char) -> *mut FILE {
+    let mode = unsafe { c_str(mode) };
+    let Some((_, readable, writable)) = mode_flags(mode) else { set_errno(crate::EINVAL); return null_mut() };
+    if size == 0 { set_errno(crate::EINVAL); return null_mut(); }
+    let buf = if buf.is_null() {
+        let p = unsafe { crate::mem::malloc(size) }.cast::<u8>();
+        if p.is_null() { set_errno(12); return null_mut(); }
+        unsafe { *p = 0 };
+        p
+    } else {
+        buf.cast::<u8>()
+    };
+    let (len, pos) = match mode.first() {
+        Some(b'r') => (size, 0),
+        Some(b'w') => { unsafe { *buf = 0 }; (0, 0) }
+        _ => {
+            let n = (0..size).position(|i| unsafe { *buf.add(i) } == 0).unwrap_or(size);
+            (n, n)
+        }
+    };
+    let f = stream(-1, readable, writable);
+    unsafe { (*f).mem = Some(Box::new(Mem { buf, len, cap: size, pos, grow: None })) };
+    f
+}
+
 // `system`, `posix_spawn`, `waitpid` and `kill`: posix_process.rs.
 
 /// Signals do not exist for a program (no other process can send one, and faults end
@@ -696,7 +800,7 @@ pub unsafe extern "C" fn fread(p: *mut c_void, size: usize, count: usize, f: *mu
     let out = unsafe { core::slice::from_raw_parts_mut(p.cast::<u8>(), want) };
     let mut got = 0;
     while got < want {
-        if s.taken == s.input.len() && want - got >= BUF {
+        if s.taken == s.input.len() && want - got >= BUF && s.mem.is_none() {
             // Large reads go straight to the caller.
             if !s.out.is_empty() { unsafe { flush_stream(f) }; }
             let n = unsafe { sys_read(s.fd, out[got..].as_mut_ptr(), want - got) };
@@ -785,12 +889,21 @@ pub unsafe extern "C" fn fseeko(f: *mut FILE, offset: i64, whence: c_int) -> c_i
     s.input.clear();
     s.taken = 0;
     s.eof = false;
+    if let Some(m) = s.mem.as_mut() {
+        let base = match whence { 0 => 0, 1 => m.pos as i64, 2 => m.len as i64, _ => -1 };
+        let at = base + offset;
+        let limit = if m.grow.is_some() { i64::MAX } else { m.cap as i64 };
+        if base < 0 || at < 0 || at > limit { set_errno(crate::EINVAL); return -1; }
+        m.pos = at as usize;
+        if let Some((_, sizep)) = m.grow { unsafe { *sizep = m.pos.min(m.len) }; }
+        return 0;
+    }
     if unsafe { lseek(s.fd, offset, whence) } < 0 { -1 } else { 0 }
 }
 #[no_mangle]
 pub unsafe extern "C" fn ftello(f: *mut FILE) -> i64 {
     let s = unsafe { &mut *f };
-    let at = unsafe { lseek(s.fd, 0, 1) };
+    let at = match s.mem.as_ref() { Some(m) => m.pos as i64, None => unsafe { lseek(s.fd, 0, 1) } };
     if at < 0 { return -1; }
     at - (s.input.len() - s.taken) as i64 + s.out.len() as i64
 }
