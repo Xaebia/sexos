@@ -8,3 +8,5 @@
 - Users: sexgpu-nv's VT-d guard (release and diagnostics stop on any fault that is not
   a classified page-zero read). From the x17 driver branch; found the FBHUB flush reading
   address 0 in dgpu-release-run1, clean in dgpu-release-run2 (v372).
+- Quiescent = no small-window loan out; large-window program loans (OP_LEND_SELF) do not
+  count, on purpose: they live as long as a GPU context (agreed with the kernel thread).

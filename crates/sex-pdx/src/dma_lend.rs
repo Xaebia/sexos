@@ -37,6 +37,9 @@ pub const OP_OFFER: u64 = 5;
 /// units translating its devices (+1; 0 = none). Op 6 is OP_LEND_SELF (#1169).
 /// The overflow epoch belongs to a unit, so a caller may see that another device on
 /// the same unit lost records: a count only, never an address or requester.
+/// Quiescent means no loan from the service's own small window is out; program loans
+/// in the large window (OP_LEND_SELF) do not count, on purpose, because they live as
+/// long as a GPU context and the driver's fault guard runs the whole time.
 pub const OP_VTD_FAULT_COUNTS: u64 = 7;
 /// OP_VTD_FAULT_COUNTS argument: with no loans out, drain first and refuse while a unit
 /// still reports a pending record.
@@ -58,7 +61,9 @@ pub const EXHAUSTED: u64 = u64::MAX - 2;
 pub const UNCERTAIN: u64 = u64::MAX - 3;
 /// A fresh VT-d record was pending after the drain; ask again.
 pub const VTD_PENDING: u64 = u64::MAX - 4;
-/// A loan is out, so no quiescent snapshot.
+/// A loan from the service's own small window is out, so no quiescent snapshot.
+/// Program loans in the large window do not count, on purpose, because they live as
+/// long as a GPU context.
 pub const VTD_ACTIVE_LOANS: u64 = u64::MAX - 5;
 
 /// Most loans a service may hold at once.
