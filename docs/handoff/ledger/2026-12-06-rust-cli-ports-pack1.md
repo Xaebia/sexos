@@ -69,4 +69,4 @@ port), bottom/yazi/helix (full-screen TUIs: need crossterm on SexOS), git itself
   `sys_isatty` for standard input. The Server edition went just over 60 MiB: the shared
   Hermit patches made rg 42 KB (memmap2 maps by copying, so its slice search is live) and
   fd and bat 7 KB each bigger (measured locally, master vs branch). spec/editions.toml
-  server budget is 61 MiB until the editions thread trims the server tools.
+  master has since raised the server budget to 64 MiB (#1376), so this PR no longer changes it.

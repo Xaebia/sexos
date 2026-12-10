@@ -9895,12 +9895,17 @@ dependencies = [
 name = "sex-gpu-intel"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "sex-kms",
 ]
 
 [[package]]
 name = "sex-gpu-nv"
 version = "0.1.0"
+dependencies = [
+ "sex-kms",
+ "sex-satin",
+]
 
 [[package]]
 name = "sex-graphics"
@@ -9912,6 +9917,10 @@ dependencies = [
 
 [[package]]
 name = "sex-hda-realtek"
+version = "0.1.0"
+
+[[package]]
+name = "sex-hid-sensor"
 version = "0.1.0"
 
 [[package]]
@@ -10274,6 +10283,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-scene-gpu"
+version = "0.1.0"
+
+[[package]]
 name = "sex-sdl"
 version = "0.1.0"
 dependencies = [
@@ -10494,6 +10507,7 @@ name = "sex-wifi"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
+ "harness",
  "hmac 0.12.1",
  "miniz_oxide 0.8.9",
  "p256",
@@ -10524,6 +10538,7 @@ dependencies = [
  "acpi",
  "linked_list_allocator",
  "sex-amd-pm",
+ "sex-gpu-amd",
  "sex-hotplug",
  "sex-hwdb",
  "sex-i2c-dw",
