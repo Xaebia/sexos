@@ -19,7 +19,12 @@ static mut LAST_IMAGE: Option<([u64; 2], u32, u64)> = None;
 /// `requester`: the program Shell starts a ticket for, 0 for Spindle.
 /// The system terminal (apps/term, `/bin/spindle`): see `try_load`.
 const TERMINAL: &[u8] = b"spindle";
+/// Program starts the Shell asked for so far (`launcher_present` notes what the machine
+/// has once after each).
+static mut STARTS: u32 = 0;
+pub(crate) fn starts() -> u32 { unsafe { STARTS } }
 pub fn load(name: [u64; 2], requester: u32) -> u64 {
+    unsafe { STARTS = STARTS.wrapping_add(1); }
     // A run with arguments arrives as a ticket for `/bin/NAME`; without that file it is
     // the store's program NAME, still with its arguments.
     match try_load(name,true,requester) { Ok(len) => store::loaded_with_rights(len, crate::fs_service::loaded_network_right()), Err(error) => { crate::fs_service::load_failed(); store::failed(error) } }
@@ -79,10 +84,18 @@ fn try_load(mut name: [u64; 2], remember:bool, requester: u32) -> Result<u32, u3
     }
 }
 
-fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], last: Option<([u64; 2], u32, u64)>) -> Result<u32, u32> {
+/// Sectors of `DIRECTORY` that hold the store's directory as last read whole (0: none).
+static mut DIRECTORY_HELD: usize = 0;
+/// The directory as the last program start read it, without touching the disk.
+pub(crate) fn held_directory() -> Option<&'static [u8]> {
+    let sectors = unsafe { DIRECTORY_HELD };
+    (sectors != 0).then(|| unsafe { &(&*core::ptr::addr_of!(DIRECTORY))[..sectors * store::SECTOR] })
+}
+/// The disk store's directory, read fresh: its first sector says how many follow.
+fn read_directory() -> Result<&'static [u8], u32> {
+    unsafe { DIRECTORY_HELD = 0; }
     let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
     if buf_va == 0 || buf_va == u64::MAX { return Err(store::IO); }
-    // The directory: its first sector says how many follow.
     let directory = unsafe { &mut *core::ptr::addr_of_mut!(DIRECTORY) };
     read(store::DIRECTORY_LBA, store::SECTOR as u64, &mut directory[..store::SECTOR], buf_va)?;
     let sectors = store::directory_sectors(&directory[..store::SECTOR]).ok_or(store::NOT_FOUND)?;
@@ -95,7 +108,14 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
         directory[at..at + take * store::SECTOR].copy_from_slice(&block[..take * store::SECTOR]);
         have += take;
     }
-    let entry = store::find(&directory[..sectors * store::SECTOR], name).ok_or(store::NOT_FOUND)?;
+    unsafe { DIRECTORY_HELD = sectors; }
+    Ok(&directory[..sectors * store::SECTOR])
+}
+fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], last: Option<([u64; 2], u32, u64)>) -> Result<u32, u32> {
+    let directory = read_directory()?;
+    let sectors = directory.len() / store::SECTOR;
+    let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
+    let entry = store::find(directory, name).ok_or(store::NOT_FOUND)?;
     if entry.len == 0 || entry.len as usize > image.len() { return Err(store::TOO_LARGE); }
     if entry.lba < store::DIRECTORY_LBA + sectors as u64 { return Err(store::CORRUPT); }
     let len = entry.len as usize;

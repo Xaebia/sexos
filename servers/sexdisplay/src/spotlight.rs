@@ -193,7 +193,7 @@ pub fn receive_query(caller: u32, q0: u64, q1: u64, q2: u64) -> bool {
 }
 
 /// Handle `OP_SPOTLIGHT` from Shell. Returns true when display needs redraw.
-pub fn receive(caller: u32, w0: u64) -> bool {
+pub fn receive(caller: u32, w0: u64, absent: u64) -> bool {
     if caller != SHELL_PD {
         return false;
     }
@@ -201,9 +201,12 @@ pub fn receive(caller: u32, w0: u64) -> bool {
     let Some(next) = SpotlightState::decode(w0, q0, q1, q2) else {
         return false;
     };
+    // An open launcher comes with the tiles to leave out (programs this machine lacks),
+    // so the tiles drawn here are the ones the Shell hit-tests.
+    let relisted = next.open && spotlight::set_absent(absent);
     unsafe {
         if STATE == next {
-            return false;
+            return relisted;
         }
         STATE = next;
     }

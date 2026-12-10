@@ -393,6 +393,8 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
     if !PROGRAM_READING||msg.caller_pd!=11||msg.type_id!=1{return false}
     let Some(result)=store::decode_reply(msg.arg0)else{return false};
     PROGRAM_READING=false;
+    // Files noted which launcher programs the machine has while it read this one.
+    crate::config_watch::ask_present();
     if RECORD_SPAWN_WANTED!=0{
         match result{
             Ok(len)=>{RECORD_SPAWN_LEN=len as u64;RECORD_SPAWN_LEFT=RECORD_SPAWN_WANTED;},
