@@ -86,5 +86,24 @@ class CiPaths(unittest.TestCase):
             block=re.search(rf'(?ms)^  {re.escape(job)}:$\n(.*?)^  \S',ci)[1]
             self.assertIn(f"',{job},'",block,f'{job} must skip itself when ci_paths.sh --skips lists it')
 
+    def test_the_generated_app_lines_are_current(self):
+        """scripts/ci/gate_programs.py --write keeps each gate job's app list in step with
+        the programs its scripts launch."""
+        r=subprocess.run(['python3',str(ROOT/'scripts/ci/gate_programs.py'),'--check'],capture_output=True,text=True)
+        self.assertEqual(r.returncode,0,r.stderr+r.stdout)
+
+    def test_the_real_conf_skips_web_gates_for_a_reading_app_only_change(self):
+        """An app-only change runs the gate jobs that launch that app and skips the rest."""
+        conf=(ROOT/'scripts/ci_paths.conf').read_text()
+        (self.root/'scripts/ci_paths.conf').write_text(conf)
+        self.git('add','.');self.git('-c','user.name=t','-c','user.email=t@t','commit','-qm','real conf')
+        self.change('apps/gossip/src/main.rs')
+        skips=self.skips('pull_request')
+        self.assertNotIn('reading',skips)
+        for job in ('web','media','editor','places','productivity','documents-pictures','devices','profiles'):
+            self.assertIn(job,skips)
+        self.change('apps/term/src/main.rs')
+        self.assertNotIn('web',self.skips('pull_request'))
+
 
 if __name__=='__main__':unittest.main()

@@ -61,7 +61,7 @@ B2=$(ls -t /Users/xmacbookm5/Projects/Sex_ArmV9/backups/sex_pre_phase2_*.tar.xz 
 if [ -z "$B2" ]; then fail "pre-phase2 backup not found"; else
   TMPD=$(mktemp -d)
   for f in kernel/src/pku.rs kernel/src/interrupts.rs kernel/src/scheduler.rs \
-           kernel/src/ipc.rs kernel/src/ipc_ring.rs kernel/src/capability.rs \
+           kernel/src/ipc.rs crates/sex-kernel-rules/src/ipc_ring.rs kernel/src/capability.rs \
            kernel/src/gdt.rs kernel/src/apic.rs kernel/src/smp.rs kernel/linker.ld \
            crates/sex-pdx/src/lib.rs crates/sex-pdx/src/ring.rs; do
     mkdir -p "$TMPD/$(dirname $f)"

@@ -17,7 +17,7 @@ fuzz = ["harness/mock"]
 harness = { path = "../harness" }
 
 [dev-dependencies]
-harness = { path = "../harness", features = ["mock"] }
+harness = { path = "../harness", features = ["mock", "replay"] }
 
 [[bin]]
 name = "fuzz_edu"

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Actual production deadline/inventory/ownership helpers; no x86 stack proof.
-#[path="../kernel/src/self_wait.rs"]mod wait;
-#[path="../kernel/src/task_ownership.rs"]mod own;
+#[path="../crates/sex-kernel-rules/src/self_wait.rs"]mod wait;
+#[path="../crates/sex-kernel-rules/src/task_ownership.rs"]mod own;
 use wait::{Deadline,BootInventory};
 use own::{TaskOwnership,Admission,ParkResult,Phase};
 use std::sync::Arc;

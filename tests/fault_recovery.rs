@@ -9,7 +9,7 @@
 extern crate self as spin;
 extern crate self as sex_pdx;
 
-#[path = "../kernel/src/ipc_v2/inbox.rs"]
+#[path = "../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"]
 pub mod inbox;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
@@ -56,10 +56,10 @@ pub mod ipc_recv;
 #[path = "../kernel/src/capability_slot.rs"]
 mod capability_slot;
 
-#[path = "../kernel/src/task_ownership.rs"]
+#[path = "../crates/sex-kernel-rules/src/task_ownership.rs"]
 pub mod task_ownership;
 
-#[path = "../kernel/src/ipc_v2"]
+#[path = "../crates/sex-kernel-rules/src/ipc_v2"]
 pub mod ipc_v2_objs {
     pub type TaskId = u64;
     pub mod endpoint;
