@@ -751,6 +751,11 @@ pub struct Player {
     last_present_wall_us: u64,
     /// Nominal frame period in microseconds (e.g. 16_667 for 60 fps).
     frame_period_us: i64,
+    /// When true, `step()` discards stale queued frames (>1.5 frame periods behind a
+    /// newer due frame) instead of handing every due frame to the caller. Off by default
+    /// so callers that loop `step()` to drain due frames (e.g. Web `<video>`) see every
+    /// decoded picture.
+    drop_late: bool,
     volume: u8,
     muted: bool,
     /// Sound boost, equalizer and dialogue lift, applied to every frame decoded (None:
@@ -800,7 +805,7 @@ impl Player {
             dec, audio: None, ended_parts: (false, false), last_at: (i64::MIN, i64::MIN), w, h, sound: None, clock: Clock::new(), queue: VecDeque::with_capacity(cap), free, cap,
             current: Vec::new(), pcm: alloc::vec![[0; 2]; PCM_CAP], left: (0, 0), pad: 0, decoded: 0, eof: false, ended: false, tail: (0, 0),
             skip_until: i64::MIN, error: None, silence: None, shown: 0, heard: 0, late_ms: 0,
-            dropped_late: 0, last_decode_us: 0, last_late_us: 0, last_present_wall_us: 0, frame_period_us,
+            dropped_late: 0, last_decode_us: 0, last_late_us: 0, last_present_wall_us: 0, frame_period_us, drop_late: false,
             volume: 100, muted: false, effects: None, priming: false, prime_from: 0, wants_sound,
         };
         if paused {
@@ -855,6 +860,8 @@ impl Player {
     pub fn queue_len(&self) -> usize { self.queue.len() }
     pub fn queue_cap(&self) -> usize { self.cap }
     pub fn dropped_late(&self) -> u64 { self.dropped_late }
+    /// Enables or disables automatic late-frame dropping inside [`Player::step`].
+    pub fn set_drop_late(&mut self, drop_late: bool) { self.drop_late = drop_late; }
     pub fn last_decode_us(&self) -> u64 { self.last_decode_us }
     pub fn last_late_us(&self) -> i64 { self.last_late_us }
     pub fn ended(&self) -> bool { self.ended }
@@ -1057,10 +1064,11 @@ impl Player {
             self.feed();
             self.priming();
             let now_us = self.time_us();
-            // Smooth late-frame handling: drop only truly stale frames (>1.5 frame periods
-            // behind AND a newer decoded frame is already due), never going >100 ms without
-            // presenting so playback catches up cleanly without stutter-bursts.
-            while self.queue.len() >= 2 {
+            // Smooth late-frame handling (opt-in via `set_drop_late(true)`): drop only truly
+            // stale frames (>1.5 frame periods behind AND a newer decoded frame is already due),
+            // never going >100 ms without presenting so playback catches up cleanly without
+            // stutter-bursts.
+            while self.drop_late && self.queue.len() >= 2 {
                 let first_due = self.queue[0].due_us;
                 let second_due = self.queue[1].due_us;
                 let wall_now = monotonic_us();

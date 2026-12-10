@@ -849,6 +849,7 @@ impl Playback {
             } else {
                 Player::new(decoder, width, height, true, self.pause)
             };
+            player.set_drop_late(true);
             player.set_volume(self.volume);
             player.set_muted(self.muted);
             player.set_speed(self.speed);

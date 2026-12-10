@@ -235,7 +235,10 @@ static int picture(struct sx *s, uint32_t *out, int out_w, int out_h) {
         av_opt_set_int(s->scale, "dstw", out_w, 0);
         av_opt_set_int(s->scale, "dsth", out_h, 0);
         av_opt_set_int(s->scale, "dst_format", AV_PIX_FMT_BGR0, 0);
-        av_opt_set_int(s->scale, "sws_flags", SWS_FAST_BILINEAR, 0);
+        // SWS_BILINEAR uses static SIMD scalers in .text; SWS_FAST_BILINEAR JIT-compiles
+        // x86 filter code into heap memory (lumMmxextFilterCode), which traps under W^X
+        // whenever srcw != dstw (e.g. MSE quality switches).
+        av_opt_set_int(s->scale, "sws_flags", SWS_BILINEAR, 0);
         av_opt_set_int(s->scale, "threads", s->video.codec ? s->video.codec->thread_count : 1, 0);
         if (sws_init_context(s->scale, NULL, NULL) < 0) { sws_freeContext(s->scale); s->scale = NULL; return AVERROR(EINVAL); }
         s->scale_w = out_w; s->scale_h = out_h;
@@ -511,7 +514,6 @@ struct sx_frames {
     AVCodecContext *codec;
     AVPacket *packet;
     AVFrame *frame;
-    AVFrame *scale_dst;         // reusable wrapper for threaded sws_scale_frame (zero per-frame alloc)
     struct SwsContext *scale;
     SwrContext *resample;
     int scale_w, scale_h, scale_from_w, scale_from_h, scale_fmt;
