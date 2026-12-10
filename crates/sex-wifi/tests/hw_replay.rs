@@ -61,7 +61,7 @@ fn play(trace: &Trace, fw_dir: &std::path::Path) -> Option<(Vec<String>, harness
     let mut pool = Pool { mem: RefCell::new(vec![0; meta(trace, "pool") as usize]), player: player.clone() };
     let mut bar = Bar(player.regs());
     let mut b = Bringup::prepare(chip, &fw, &mut pool, meta(trace, "bus"), meta(trace, "pool"), meta(trace, "rev") as u32, clock.now_ms() * 1000).unwrap();
-    let mut steps = vec![];
+    let mut steps = vec!["step Ready".to_string()];
     for _ in 0..100_000 {
         let more = b.advance(&mut bar, &mut pool, clock.now_ms() * 1000);
         let s = format!("step {:?}", b.boot.step);

@@ -182,6 +182,7 @@ mod restricted;
 mod frame_output;
 mod virtio_gpu;
 mod intel;
+mod hw_trace;
 mod amd;
 /// The virtio-gpu that took the screen over from firmware, if BOOT leased one.
 static mut GPU: Option<virtio_gpu::Gpu> = None;
