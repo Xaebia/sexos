@@ -63,6 +63,7 @@ members = [
     "crates/sex-l10n",
     "apps/abacus",
     "apps/sexport",
+    "apps/valentine",
     "apps/velvet",
     "apps/leather-samples",
     "apps/chastity",
@@ -86,6 +87,7 @@ members = [
     "crates/sex-gpu-intel",
     "crates/sex-gpu-amd",
     "crates/sex-gpu-amd-accel",
+    "crates/sex-amd-pm",
     "crates/sex-hotplug",
     "crates/sex-kernel-rules",
     "crates/sex-program-rules",
@@ -125,6 +127,8 @@ members = [
     "servers/saddle",
     "crates/sex-laptop",
     "crates/sex-hid-touch",
+    "crates/sex-hda-realtek",
+    "crates/sex-hid-sensor",
     "crates/sex-i2c-dw",
     "crates/sex-pcipm",
     "crates/sex-idle",
@@ -277,6 +281,7 @@ members = [
     "apps/tether",
     "crates/sex-hotswap",
     "crates/sex-arch-aarch64",
+    "crates/sex-scene-gpu",
     "servers/patchwork",
 ]
 [workspace.package]

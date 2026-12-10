@@ -20,6 +20,8 @@ pub struct Run {
     /// Decode with a picture size: TSC cycles scaling pictures into BGRA (bilinear)
     /// and resampling sound to 48 kHz stereo i16, as the player bridge does.
     pub convert_cycles: u64,
+    /// Decode: TSC cycles spent hashing pictures (bench bookkeeping, not decoding).
+    pub hash_cycles: u64,
     pub codec: [u8; 16],
 }
 
@@ -35,6 +37,7 @@ mod ffi {
     use core::ffi::{c_char, c_int, c_uint};
     extern "C" {
         pub fn sx_bench_simd(level: c_int);
+        pub fn sx_bench_threads(n: c_int);
         pub fn sx_bench_cpu_flags() -> c_uint;
         pub fn sx_bench_decode(data: *const u8, len: usize, show_w: c_int, show_h: c_int, out: *mut super::Run) -> c_int;
         pub fn sx_bench_encode(name: *const c_char, w: c_int, h: c_int, frames: c_int, out: *mut super::Run) -> c_int;
@@ -70,6 +73,14 @@ pub fn simd(level: Simd) {
     unsafe { ffi::sx_bench_simd(level as i32) };
     #[cfg(not(ffmpeg))]
     let _ = level;
+}
+
+/// Decoder workers for video files from now on (1, the default, is one core).
+pub fn threads(n: u32) {
+    #[cfg(ffmpeg)]
+    unsafe { ffi::sx_bench_threads(n as i32) };
+    #[cfg(not(ffmpeg))]
+    let _ = n;
 }
 
 /// FFmpeg's CPU flags as it will use them (see `flag`); 0 without FFmpeg.

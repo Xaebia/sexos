@@ -40,10 +40,28 @@ jobs:
     name: What this change needs
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
     outputs:
       scope: ${{ steps.scope.outputs.scope }}
       llvm: ${{ steps.scope.outputs.llvm }}
+      skip: ${{ steps.scope.outputs.skip }}
     steps:
+    # The merge queue replaces a group's branch when master moves under it or an entry
+    # leaves; its old run would still take ~30 runners for nothing. Runs wait for runners
+    # a long time, so check when this one starts and cancel it if its group is gone.
+    - name: Stop if this merge group was replaced
+      if: github.event_name == 'merge_group'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if ! gh api "repos/${{ github.repository }}/git/ref/heads/${{ github.ref_name }}" >/dev/null 2>&1; then
+          echo "merge group ${{ github.ref_name }} no longer exists: cancelling this run"
+          gh api -X POST "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
+          sleep 120
+          exit 1
+        fi
     - uses: actions/checkout@v4
       with:
         # A pull request's merge commit and its base (first parent).
@@ -66,6 +84,16 @@ jobs:
         llvm="$(bash scripts/ci_paths.sh llvm-sexos "${{ github.event_name }}")"
         echo "llvm=$llvm" >> "$GITHUB_OUTPUT"
         echo "Native LLVM cross-build: **$llvm**" >> "$GITHUB_STEP_SUMMARY"
+        # System jobs a pull request that changes only apps does not need (",a,b,").
+        # A merge queue batch compares with the branch it merges into.
+        base=HEAD^1
+        if [[ "${{ github.event_name }}" == merge_group ]]; then
+          base="${{ github.event.merge_group.base_sha }}"
+          git fetch -q --depth=1 origin "$base" || base=unreadable
+        fi
+        skip="$(bash scripts/ci_paths.sh --skips "${{ github.event_name }}" "$base")"
+        echo "skip=$skip" >> "$GITHUB_OUTPUT"
+        echo "Skipped as not needed: **${skip}**" >> "$GITHUB_STEP_SUMMARY"
     - name: Enforce root allowlist (documents-only changes)
       if: steps.scope.outputs.scope == 'docs'
       run: bash scripts/dev/check_root_allowlist.sh --strict
@@ -97,6 +125,8 @@ jobs:
       run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p 'test_*.py'
     - name: Other systems' filesystems (FAT, exFAT, ext4, NTFS) on the host
       run: bash scripts/volumes_host_gate.sh
+    - name: Program record pool size rule on the host
+      run: bash scripts/record_pool_host_gate.sh
     - name: IOMMU tables, page tables and lending window on the host
       run: bash scripts/iommu_host_gate.sh
     - name: Per-core I/O lanes (shared rings, adaptive polling, NVMe queues, RSS) on the host
@@ -125,6 +155,8 @@ jobs:
       run: bash scripts/sof_host_gate.sh
     - name: AMD audio coprocessor (ACP) power-up, PDM microphones and SoundWire on the host
       run: bash scripts/acp_host_gate.sh
+    - name: Laptop parts (Realtek codec fixups and LEDs, touchpad variants, sensors) on the host
+      run: bash scripts/laptop_parts_host_gate.sh
     - name: Intel audio DSP lease (sex_pdx::audio_dsp slots, regions, firmware names) on the host
       run: cargo test --locked -p sex-pdx --test audio_dsp
     - name: Driver SDK (Harness), its edu template driver, fuzz hooks and the hardware list on the host
@@ -192,7 +224,7 @@ jobs:
     - name: Vegavis, the assistant (Markdown drawing, clock; core tests live in xirtus/Vegavis)
       run: cargo test --locked -p vegavis
     - name: Weft toolkit and Abacus (layout, input, menus, palette, dialogs, tabs, accessibility)
-      run: cargo test --locked -p weft --features color-emoji && cargo test --locked -p abacus --no-default-features && cargo test --locked -p sexport --no-default-features
+      run: cargo test --locked -p weft --features color-emoji && cargo test --locked -p abacus --no-default-features && cargo test --locked -p sexport --no-default-features && cargo test --locked -p valentine --no-default-features
     - name: Signed package format and store catalog
       run: cargo test --locked -p sex-pkg
     - name: Spreadeagle workbook engine and office painting (host)
@@ -372,6 +404,8 @@ jobs:
         bash scripts/drag_host_gate.sh
     - name: Laptop power model (embedded controller, battery, backlight, thermal, _CRS)
       run: cargo test --locked -p sex-laptop
+    - name: AMD laptop power (SMU mailbox, PMC s2idle/S0ix hints, PMF power slider) on a simulated SMU
+      run: cargo test --locked -p sex-amd-pm
     - name: Touchpad model (I2C HID, report descriptors, contacts, gestures)
       run: cargo test --locked -p sex-hid-touch
     - name: DesignWare I2C bus (simulated controller) and the touchpad hand-off wire
@@ -389,7 +423,8 @@ jobs:
   truth:
     name: Host kernel-model regressions (${{ matrix.shard }}/3)
     needs: changes
-    if: needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: (needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite') && !contains(needs.changes.outputs.skip, ',truth,')
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-latest' }}
@@ -424,6 +459,7 @@ jobs:
     outputs:
       # The jobs that test this image run only when every gate runs.
       full: ${{ needs.changes.outputs.scope == 'full' }}
+      skip: ${{ needs.changes.outputs.skip }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -525,7 +561,7 @@ jobs:
     name: Boot and runtime gates
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',boot,')
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
@@ -678,7 +714,7 @@ jobs:
     name: Browser gates
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',web,')
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
@@ -756,7 +792,8 @@ jobs:
     name: Disks, power and fuzzing
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',devices,')
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
@@ -851,7 +888,8 @@ jobs:
     name: Crossdress Linux in a Drag VM
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',crossdress-linux,')
     timeout-minutes: 50
     steps:
     - uses: actions/checkout@v4
@@ -875,7 +913,7 @@ jobs:
     name: Browser media streaming and seeking
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',media,')
     timeout-minutes: 75
     steps:
     - uses: actions/checkout@v4
@@ -945,7 +983,7 @@ jobs:
     name: Quil code editor
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',editor,')
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
@@ -973,7 +1011,8 @@ jobs:
   profiles:
     name: Proof builds (${{ matrix.gate }})
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',profiles,')
     runs-on: ubuntu-latest
     # A Cargo.lock change (crates added or removed) misses the exact build cache and
     # rebuilds cold, which takes ~45 minutes here; 40 left such PRs no way to pass.
@@ -1075,7 +1114,8 @@ jobs:
     name: Memory, lazy stacks and a heap twice the RAM (1G and 12G)
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',denim-double,')
     # The 12 GiB proof fills ~36 GiB and reads it back: hours, not minutes. It runs
     # only on the daily schedule and by hand, with the job's longest budget.
     timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 355 || 60 }}
@@ -1109,7 +1149,7 @@ jobs:
     name: Programs, packages and ports
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',programs,')
     timeout-minutes: 90
     steps:
     - uses: actions/checkout@v4
@@ -1208,7 +1248,7 @@ jobs:
     name: Reading programs
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',reading,')
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
@@ -1240,7 +1280,7 @@ jobs:
     name: Phone link and maps
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',places,')
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
@@ -1271,7 +1311,7 @@ jobs:
     name: Desktop shell
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',desktop,')
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
@@ -1397,7 +1437,8 @@ jobs:
     name: Desktop latency (key to pixel, launch, resize, file open; KVM)
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',latency,')
     timeout-minutes: 50
     steps:
     - uses: actions/checkout@v4
@@ -1574,6 +1615,7 @@ jobs:
         needed = {'full': set(r), 'lite': {'host', 'truth', 'image'}, 'smoke': {'image'}, 'docs': set()}.get(scope, set(r))
         # Narrowed heavy jobs (scripts/ci_paths.conf) may be skipped when their inputs did not change.
         if '${{ needs.changes.outputs.llvm }}' != 'true': needed.discard('llvm-sexos')
+        needed -= set(filter(None, '${{ needs.changes.outputs.skip }}'.split(',')))
         ok = ok and all(v == 'success' or (v == 'skipped' and k not in needed) for k, v in r.items())
         sys.exit(not ok)"
 
@@ -1581,7 +1623,8 @@ jobs:
     name: Experimental JS JIT and W^X (${{ matrix.cores }} cores)
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',js-jit,')
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -1627,7 +1670,7 @@ jobs:
   recording:
     name: Lossless encoder guest proof
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',recording,')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -1711,7 +1754,7 @@ jobs:
     name: Productivity programs
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',productivity,')
     timeout-minutes: 40
     steps:
     - uses: actions/checkout@v4
@@ -1750,7 +1793,7 @@ jobs:
     name: Terminal and editor
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',terminal-editor,')
     timeout-minutes: 40
     steps:
     - uses: actions/checkout@v4
@@ -1785,7 +1828,7 @@ jobs:
     name: Documents and pictures
     runs-on: ubuntu-latest
     needs: image
-    if: needs.image.outputs.full == 'true'
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',documents-pictures,')
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
@@ -1822,7 +1865,8 @@ jobs:
   input-payload-proof:
     name: Diagnostic keyboard payload proof (UNSAFE)
     needs: changes
-    if: needs.changes.outputs.scope == 'full'
+    # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
+    if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',input-payload-proof,')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

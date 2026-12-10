@@ -566,6 +566,8 @@ const PAD_MAX_MS: i64 = 30_000;
 static SILENCE: [[i16; 2]; 1024] = [[0; 2]; 1024];
 /// How long one step may decode before it gives the caller its loop back.
 const STEP_BUDGET_MS: u64 = 12;
+/// At the end, a sound device that has played nothing more for this long is done.
+const TAIL_STALL_MS: u64 = 1000;
 /// With less than this much sound queued (a quarter second), a step may decode for
 /// up to LOW_BUDGET_MS.
 const LOW_FRAMES: u64 = RATE as u64 / 4;
@@ -596,6 +598,10 @@ pub struct Player {
     decoded: u64,
     eof: bool,
     ended: bool,
+    /// At the end, waiting for the last sound: what the device had played and when
+    /// (ticks) that last moved. A device that stops short of its last part (it plays
+    /// whole periods only) never catches up, so a second without progress ends it.
+    tail: (u64, u64),
     /// After a seek: drop what comes before this.
     skip_until: i64,
     error: Option<Error>,
@@ -632,7 +638,7 @@ impl Player {
         let wants_sound = sound && dec.info.sample_rate > 0;
         let mut p = Player {
             dec, audio: None, ended_parts: (false, false), last_at: (i64::MIN, i64::MIN), w, h, sound: None, clock: Clock::new(), queue: VecDeque::new(), free: Vec::new(), cap,
-            current: Vec::new(), pcm: Vec::new(), left: (0, 0), pad: 0, decoded: 0, eof: false, ended: false,
+            current: Vec::new(), pcm: Vec::new(), left: (0, 0), pad: 0, decoded: 0, eof: false, ended: false, tail: (0, 0),
             skip_until: i64::MIN, error: None, silence: None, shown: 0, heard: 0, late_ms: 0, volume: 100, muted: false, effects: None, priming: false, prime_from: 0, wants_sound,
         };
         if paused {
@@ -846,6 +852,7 @@ impl Player {
         self.pad = 0;
         self.eof = false;
         self.ended = false;
+        self.tail = (0, 0);
         self.skip_until = ms as i64;
         // A stream that reached its end closed its ring: open it again first, or Bell
         // drops the stream the moment the skip empties it.
@@ -883,8 +890,12 @@ impl Player {
             let full = self.queue.len() >= self.cap;
             if self.eof && self.queue.is_empty() && !sound_waits {
                 // Let the last sound play out before calling it ended.
-                let pending = self.sound.as_ref().map_or(0, |s| s.written_total().saturating_sub(s.played_total()));
-                if pending == 0 {
+                let (pending, played) = self.sound.as_ref().map_or((0, 0), |s| (s.written_total().saturating_sub(s.played_total()), s.played_total()));
+                let t = sex_pdx::get_ticks();
+                if self.tail.1 == 0 || played != self.tail.0 { self.tail = (played, t); }
+                // Or the clock is well past the last thing either stream gave.
+                let past = self.last_at.0.max(self.last_at.1);
+                if pending == 0 || t - self.tail.1 >= TAIL_STALL_MS || (past > i64::MIN && now > past + TAIL_STALL_MS as i64 * 2) {
                     self.ended = true;
                     return Step::Ended;
                 }

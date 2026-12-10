@@ -14,6 +14,9 @@ default = []
 # Host-side helpers that need std (the mock device, the fuzz runner).
 std = []
 mock = ["std"]
+# Hardware replay: play traces recorded on a real machine (hw-reports/traces)
+# back to a driver in host tests.
+replay = ["std"]
 # Bindings to the real system (device leases, DMA pool, interrupts, serial
 # records) through sex-pdx. Only a SexOS service enables this.
 sexos = ["dep:sex-pdx"]
@@ -25,3 +28,7 @@ sex-pdx = { path = "../sex-pdx", optional = true }
 [[test]]
 name = "sdk"
 required-features = ["mock"]
+
+[[test]]
+name = "replay"
+required-features = ["mock", "replay"]

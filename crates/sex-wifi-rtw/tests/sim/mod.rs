@@ -128,6 +128,82 @@ pub struct SimChip {
     /// The firmware's scan offload (packet offload, channel lists, start /
     /// stop, the scan events and the frames heard).
     pub scan: ScanSim,
+    /// The data / management TX rings (ACH0-7, CH8-11).
+    pub tx: TxSim,
+    /// The firmware's power-save side (RPWM / CPWM, the leave ack).
+    pub ps: PsSim,
+}
+
+/// The firmware's answers to power-save requests.
+#[derive(Clone, Debug)]
+pub struct PsSim {
+    /// Answer an RPWM request at once (deep states through R_AX_LDM,
+    /// the others through R_AX_PCIE_CRPWM).
+    pub respond: bool,
+    /// The firmware's CPWM sequence number (3 after a download).
+    pub cpwm_seq: u8,
+    /// Every RPWM request written.
+    pub rpwm: Vec<u16>,
+    /// Answer "LPS parameters, active" in the C2H registers
+    /// (RTW89_FWCMD_C2HREG_FUNC_PS_LEAVE_ACK) with this return code.
+    pub leave_ack: Option<u8>,
+    /// The LPS parameter commands taken (payload words).
+    pub lps_parm: Vec<[u32; 2]>,
+}
+
+impl Default for PsSim {
+    fn default() -> Self { Self { respond: true, cpwm_seq: 3, rpwm: Vec::new(), leave_ack: None, lps_parm: Vec::new() } }
+}
+
+/// R_AX_DRV_FW_HSK_0-7 (rtw8852c_bd_idx_addr_low_power) stand for these
+/// index registers in low-power mode.
+fn hsk_alias(off: u32) -> Option<u32> {
+    use sex_wifi_rtw::ps_regs as p;
+    let i = match off {
+        p::R_AX_DRV_FW_HSK_0..=p::R_AX_DRV_FW_HSK_7 if off.is_multiple_of(4) => ((off - p::R_AX_DRV_FW_HSK_0) / 4) as usize,
+        _ => return None,
+    };
+    Some(match i {
+        0..=3 => pcie::TX_REGS[i].idx,
+        4 => pcie::TX_REGS[8].idx,
+        5 => pcie::TX_REGS[pcie::CH12].idx,
+        6 => pcie::RX_REGS[0].idx,
+        _ => pcie::RX_REGS[1].idx,
+    })
+}
+
+/// One frame the chip took from a TX ring: the WD page as the BD named it,
+/// and the frame gathered from its address infos.
+#[derive(Clone, Debug)]
+pub struct SentFrame {
+    pub ch: usize,
+    /// The WD page (WP info seq0 without the valid bit).
+    pub seq: u16,
+    pub qsel: u8,
+    pub mac_id: u8,
+    pub wd: Vec<u8>,
+    pub frame: Vec<u8>,
+}
+
+/// The chip's side of the TX rings.
+#[derive(Clone, Debug, Default)]
+pub struct TxSim {
+    pub frames: Vec<SentFrame>,
+    /// Take no BD (the index does not move) until `SimChip::run_tx`.
+    pub hold: bool,
+    /// After taking BDs, send one RPQ packet with a release report for
+    /// each frame, with this status; None: keep the report words in
+    /// `held` for the test to send (`SimChip::release`).
+    pub report: Option<u8>,
+    pub held: Vec<u32>,
+}
+
+impl TxSim {
+    /// The release report word (RPP: seq 30:16, status 15:13, qsel 12:8,
+    /// mac id 7:0).
+    pub fn rpp(seq: u16, status: u8, qsel: u8, mac_id: u8) -> u32 {
+        (seq as u32) << 16 | (status as u32 & 7) << 13 | (qsel as u32 & 0x1f) << 8 | mac_id as u32
+    }
 }
 
 /// One beacon the simulated air carries on a channel: delivered as an
@@ -286,7 +362,8 @@ impl SimChip {
             swsi_read_reads: Some(0), swsi_read: None, rck_code: None, rx_dck_ok: false, rx_dck_tia: BTreeMap::new(),
             dack_msbk: None, hfc_lost_pages: 0, fw_acks: false, h2c_reject: BTreeMap::new(), c2h_sent: 0,
             c2h_dropped: 0, phycap: None, h2creg_stuck: false, h2creg: Vec::new(), nctl_ok: false, nctl_cmds: Vec::new(),
-            nctl_never: Vec::new(), dpk: None, scan: ScanSim { end_status: 1, ..ScanSim::default() } }
+            nctl_never: Vec::new(), dpk: None, scan: ScanSim { end_status: 1, ..ScanSim::default() },
+            tx: TxSim::default(), ps: PsSim::default() }
     }
 
     /// A chip whose RF calibrations answer: DRCK done with code 0x15, the
@@ -442,6 +519,76 @@ impl SimChip {
         }
     }
 
+    /// The chip takes every BD of data / management channel `ch` up to the
+    /// host index (unless held or the channel is stopped), then sends the
+    /// release reports (`TxSim::report`).
+    pub fn run_tx(&mut self, ch: usize) {
+        use sex_wifi_rtw::tx_regs as t;
+        let t_ = pcie::TX_REGS[ch];
+        if self.tx.hold || !self.hci_running() { return; }
+        let stopped = match ch {
+            0..=9 => self.reg(pcie::HAXI_DMA_STOP1) & (t::B_AX_STOP_ACH0 << ch) != 0,
+            10 => self.reg(pcie::HAXI_DMA_STOP2) & t::B_AX_STOP_CH10 != 0,
+            _ => self.reg(pcie::HAXI_DMA_STOP2) & t::B_AX_STOP_CH11 != 0,
+        };
+        if stopped { return; }
+        let Some(mem) = self.mem.clone() else { return };
+        let idx = self.reg(t_.idx);
+        let host = (idx & 0xfff) as u16;
+        let mut hw = ((idx >> 16) & 0xfff) as u16;
+        let len = self.ring_len(t_.num);
+        let base = self.ring_base(t_.desa);
+        let m = mem.0.borrow();
+        let mut words = Vec::new();
+        while hw != host {
+            let b = &m[(base + hw as u64 * 8) as usize..][..8];
+            let n = u16::from_le_bytes([b[0], b[1]]) as usize;
+            let opt = u16::from_le_bytes([b[2], b[3]]);
+            assert!(opt & (1 << 14) != 0, "TX BD without last-segment flag");
+            let bus = ((opt as u64 >> 6) & 0xff) << 32 | u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as u64;
+            let wd = m[(bus - BUS_BASE) as usize..][..n].to_vec();
+            let word = |i: usize| u32::from_le_bytes(wd[i * 4..i * 4 + 4].try_into().unwrap());
+            let (w0, w1, w2) = (word(0), word(1), word(2));
+            let txwd_len = if w0 & t::RTW89_TXWD_BODY0_WD_INFO_EN != 0 { 56 } else { 32 };
+            assert_eq!((w0 & t::RTW89_TXWD_BODY0_CHANNEL_DMA) >> 16, ch as u32, "WD channel matches the ring");
+            let seq0 = u16::from_le_bytes([wd[txwd_len], wd[txwd_len + 1]]);
+            assert!(seq0 & 0x8000 != 0, "WP info without the valid bit");
+            let nr = ((w1 & t::RTW89_TXWD_BODY1_ADDR_INFO_NUM) >> 26) as usize;
+            assert_eq!(n, txwd_len + 8 + nr * 6, "BD length covers the WD page");
+            let mut frame = Vec::new();
+            for i in 0..nr {
+                let e = &wd[txwd_len + 8 + i * 6..][..6];
+                let o = u16::from_le_bytes([e[0], e[1]]) as u64;
+                let a = (o >> 11 & 0xf) << 32 | (u16::from_le_bytes([e[4], e[5]]) as u64) << 16 | u16::from_le_bytes([e[2], e[3]]) as u64;
+                assert_eq!(o & 0x8000 != 0, i + 1 == nr, "last-segment flag on the last address info only");
+                frame.extend_from_slice(&m[(a - BUS_BASE) as usize..][..(o & 0x7ff) as usize]);
+            }
+            let pkt = (w2 & t::RTW89_TXWD_BODY2_TXPKT_SIZE) as usize;
+            assert_eq!(pkt, frame.len(), "descriptor packet size matches the address infos");
+            let qsel = ((w2 & t::RTW89_TXWD_BODY2_QSEL) >> 17) as u8;
+            let mac_id = ((w2 & t::RTW89_TXWD_BODY2_MACID) >> 24) as u8;
+            let seq = seq0 & 0x7fff;
+            words.push(TxSim::rpp(seq, 0, qsel, mac_id));
+            self.tx.frames.push(SentFrame { ch, seq, qsel, mac_id, wd, frame });
+            hw = (hw + 1) % len;
+        }
+        drop(m);
+        self.regs.insert(t_.idx, (hw as u32) << 16 | host as u32);
+        match self.tx.report {
+            Some(st) => {
+                let ws: Vec<u32> = words.iter().map(|w| w | (st as u32 & 7) << 13).collect();
+                if !ws.is_empty() { self.release(&ws); }
+            }
+            None => self.tx.held.extend(words),
+        }
+    }
+
+    /// One RPQ packet carrying these release report words.
+    pub fn release(&mut self, words: &[u32]) -> bool {
+        let b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.deliver_packet(pcie::RPQ, 7, &b) // RTW89_CORE_RX_TYPE_TX_REL_HOST
+    }
+
     /// The firmware reported "init ready".
     pub fn fw_ready(&self) -> bool { (self.reg(r::WCPU_FW_CTRL) & r::FWDL_STS_MASK) >> r::FWDL_STS_SHIFT == 7 }
 
@@ -458,6 +605,18 @@ impl SimChip {
             self.deliver_c2h(&c2h::done_ack_packet(cmd, ret));
         }
         if hdr.cat == 1 && hdr.class == 0x9 { self.scan_take(hdr.func, &payload[8..]); }
+        if hdr.cat == 1 && hdr.class == 0x2 && hdr.func == 0 && payload.len() >= 16 {
+            let w = |i: usize| u32::from_le_bytes(payload[8 + 4 * i..12 + 4 * i].try_into().unwrap());
+            let (w0, w1) = (w(0), w(1));
+            self.ps.lps_parm.push([w0, w1]);
+            if let (0, Some(ret)) = ((w0 >> 8) & 0xff, self.ps.leave_ack) {
+                // The C2H register answer (id in 6:0, length in 11:8, MAC
+                // ID in 31:16; return code in word 1).
+                self.regs.insert(0x7150, (w0 & 0xff) << 16 | 2 << 8 | 0xd);
+                self.regs.insert(0x7154, ret as u32);
+                self.regs.insert(0x7164, self.reg(0x7164) | 1);
+            }
+        }
     }
 
     /// The firmware's side of the scan offload commands.
@@ -601,7 +760,33 @@ impl SimChip {
     }
 
     fn store(&mut self, off: u32, value: u32) {
+        if let Some(o) = hsk_alias(off) { return self.store(o, value); }
         match off {
+            // The power-off function asks for MAC off; the chip is there at once.
+            r::SYS_PW_CTRL if value & sex_wifi_rtw::ps_regs::B_AX_APFM_OFFMAC != 0 => {
+                self.regs.insert(off, value & !sex_wifi_rtw::ps_regs::B_AX_APFM_OFFMAC);
+                let s = self.reg(r::IC_PWR_STATE) & !r::WLMAC_PWR_STE_MASK;
+                self.regs.insert(r::IC_PWR_STATE, s);
+            }
+            // An RPWM request: R_AX_RPWM follows it; the firmware answers.
+            0x30c0 => {
+                use sex_wifi_rtw::ps_regs as p;
+                self.regs.insert(off, value);
+                let req = value as u16;
+                self.ps.rpwm.push(req);
+                self.regs.insert(p::R_AX_RPWM, (self.reg(p::R_AX_RPWM) & 0xffff_0000) | req as u32);
+                if self.ps.respond {
+                    let state = req as u32 & p::PS_RPWM_STATE;
+                    if state >= p::RTW89_MAC_RPWM_REQ_PWR_STATE_CLK_GATED {
+                        self.regs.insert(p::R_AX_LDM, self.reg(p::R_AX_LDM) | p::B_AX_EN_32K);
+                    } else {
+                        self.regs.insert(p::R_AX_LDM, self.reg(p::R_AX_LDM) & !p::B_AX_EN_32K);
+                        self.ps.cpwm_seq = (self.ps.cpwm_seq + 1) & 3;
+                        let rsp = (req as u32 >> 12) & 3;
+                        self.regs.insert(p::R_AX_PCIE_CRPWM, rsp << 8 | (self.ps.cpwm_seq as u32) << 12 | state);
+                    }
+                }
+            }
             r::SYS_PW_CTRL => {
                 let before = self.reg(off);
                 let mut v = value & !r::RDY_SYSPWR; // read-only status
@@ -651,6 +836,12 @@ impl SimChip {
                 let hw = self.reg(o) & 0xffff_0000;
                 self.regs.insert(o, hw | (value & 0xffff));
                 self.run_ch12();
+            }
+            o if pcie::TX_REGS[..12].iter().any(|x| x.idx == o) => {
+                let hw = self.reg(o) & 0xffff_0000;
+                self.regs.insert(o, hw | (value & 0xffff));
+                let ch = pcie::TX_REGS.iter().position(|x| x.idx == o).unwrap();
+                self.run_tx(ch);
             }
             o if pcie::RX_REGS.iter().any(|x| x.idx == o) => {
                 let hw = self.reg(o) & 0xffff_0000;
@@ -766,6 +957,7 @@ impl SimChip {
 
 impl Mmio for SimChip {
     fn read32(&mut self, off: u32) -> u32 {
+        if let Some(o) = hsk_alias(off) { return self.read32(o); }
         match off {
             r::SYS_PW_CTRL => {
                 let mut v = self.reg(off);
