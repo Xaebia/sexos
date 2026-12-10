@@ -145,14 +145,6 @@ pub(crate) unsafe fn shell_close_declined_receive(msg:&sex_pdx::PdxMessage)->boo
     true
 }
 pub(crate) unsafe fn shell_request_app_close(sid: u64) {
-    // The stand-in frame of an old boot app that never started: no program will ever
-    // take Close or end, so the frame itself is removed and nothing is sent.
-    if let Some(stand_in) = APP_CUSTODY.iter().flatten().find(|e|e.owns_surface(sid)&&!e.dead)
-        .and_then(|e|e.shell_surface()).filter(|s|boot_windows::dormant(*s)) {
-        let removed = shell_retire_app_surface(stand_in);
-        sex_pdx::serial_record!("[shell.boot.dormant.close] sid={} stand_in={} tabs={} sent=0",sid,stand_in,removed);
-        return;
-    }
     if let Some(entry) = APP_CUSTODY.iter_mut().flatten().find(|e|e.owns_surface(sid)) {
         if entry.request_close() {
             sex_pdx::serial_record!("[shell.app.close.request] target={} task={} surface={}",entry.target,entry.task,sid);

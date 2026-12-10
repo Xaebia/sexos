@@ -27,22 +27,15 @@ Tests: `scripts/shell_app_cleanup_host_gate.sh` (two new cases in
 `tests/shell_app_cleanup.rs`: pacing and log count; cleanup from the kernel's record).
 
 Cause found on the x17 (image v369, 2026-12-06): on a quiet desktop (real hardware) the
-kernel never starts the old boot Quil (`[bootgraph.boot.dormant] target=quil id=9`). The
-Shell still keeps its stand-in frame (surface 201), hidden at boot. A generic "restore
+kernel never starts the old boot Quil (`[bootgraph.boot.dormant] target=quil id=9`), but
+the Shell still kept its stand-in frame (surface 201), hidden at boot. A generic "restore
 this window" path brought the empty frame back, and its close button sent Close to a
 program that will never run, take the message or end.
 
-- `boot_windows::dormant(sid)`: the Linen and Quil stand-ins on a quiet desktop.
-- Restoring a stand-in opens today's program instead (Loom, the Quil editor) and leaves
-  the stand-in hidden (`[shell.boot.dormant.restore]`). The old reveal of Quil's boot
-  frame is gone.
-- Closing a stand-in removes its frame and sends nothing (`[shell.boot.dormant.close]`).
-- A Shell started again after a crash hides the stand-ins too; before, only the first
-  start did, so a restarted Shell showed two empty panes.
+The stand-in itself is removed by "Remove the BOOT Linen service (old boot apps, stage 1)"
+(PR 1132): on a quiet desktop Quil's boot surface gets no frame at all. This change
+keeps the pacing and the kernel-record check, which hold for any app.
 
-Test: `closing_a_dormant_boot_apps_stand_in_removes_the_frame_and_sends_nothing`.
-The stand-ins go away for good when the old boot apps' code is deleted (clean boot thread).
-
-Proven on the x17 (image 377, 2026-12-06): a Quil opened from the launcher closed on the
-first try and its frame went away; no `[shell.app.close.send] target=9`, no stand-in
-frame, no close loop.
+Proven on the x17 (image 377, 2026-12-06, with PR 1132's change): a Quil opened from the
+launcher closed on the first try and its frame went away; no
+`[shell.app.close.send] target=9`, no stand-in frame, no close loop.
