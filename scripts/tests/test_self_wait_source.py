@@ -9,7 +9,7 @@ import unittest
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'scripts'))
-from check_self_wait import inspect,source_contract,APPROVED_TIMED_WAIT_SOURCES,DEADLINE_REFERENCE_OWNERS,APPROVED_KERNEL_RUST_TREES,MODELLED_SOURCES,SCHEDULER_MODEL
+from check_self_wait import inspect,source_contract,APPROVED_TIMED_WAIT_SOURCES,DEADLINE_REFERENCE_OWNERS,APPROVED_KERNEL_RUST_TREES,MODELLED_SOURCES,SCHEDULER_MODEL,KERNEL_TREES
 
 BASE='''[kernel.spawn.sexnet] id=13 path=/servers/sexnet
 [smp.online] cores=1 present=1
@@ -26,7 +26,7 @@ OBSERVED=BASE+'[scheduler.self_wait.park] task=13 ticks=2 deadline=102 count=2\n
 
 def copy_causal_sources(root):
     names=set(APPROVED_TIMED_WAIT_SOURCES)|MODELLED_SOURCES|{SCHEDULER_MODEL}
-    names.update(path.relative_to(ROOT).as_posix()for path in (ROOT/'kernel').rglob('*.rs'))
+    names.update(path.relative_to(ROOT).as_posix()for tree in KERNEL_TREES for path in (ROOT/tree).rglob('*.rs'))
     for name in names:
         target=root/name;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,target)
 
@@ -120,6 +120,17 @@ class SourceBoundSelfWaitTests(unittest.TestCase):
         for bad in (role.replace('key=14','key=15'),role+role,''):
             self.assertFalse(self.check(bad+SAMPLED+denim)['ok'])
         self.assertFalse(self.check(role+SAMPLED+denim.replace('ticks=64','ticks=63'))['ok'])
+
+    def test_idle_display_needs_reviewed_bounded_wait(self):
+        for ticks in (1,2,8,64):
+            display=f'[scheduler.self_wait.park] task=1 ticks={ticks} deadline=200 count=2\n'
+            if ticks!=8:
+                self.assertFalse(inspect(SAMPLED+display)['ok'])
+            checked=self.check(SAMPLED+display)
+            self.assertTrue(checked['ok'],checked)
+            self.assertTrue(checked['auxiliary_wait_profiles']['display_idle']['ok'])
+        bad='[scheduler.self_wait.park] task=1 ticks=65 deadline=200 count=2\n'
+        self.assertFalse(self.check(SAMPLED+bad)['ok'])
 
     def test_quil_autosave_wait_needs_its_reviewed_wait_and_role(self):
         quil='[scheduler.self_wait.park] task=9 ticks=64 deadline=200 count=40 task_count=1\n[scheduler.self_wait.expired] task=9 deadline=200 now=200 count=41 task_count=1\n'
@@ -219,13 +230,15 @@ class SourceBoundSelfWaitTests(unittest.TestCase):
         digest=hashlib.sha256(json.dumps(hashes,sort_keys=True,separators=(',',':')).encode()).hexdigest()
         self.assertEqual(digest,closure['tree_sha256'])
         self.assertIn(digest,APPROVED_KERNEL_RUST_TREES)
-        self.assertEqual(set(closure['owner_sha256']),DEADLINE_REFERENCE_OWNERS)
+        # The receipt is from before self_wait.rs moved into crates/sex-kernel-rules.
+        moved={'kernel/src/'+f:'crates/sex-kernel-rules/src/'+f for f in ('self_wait.rs','task_ownership.rs')}
+        self.assertEqual({moved.get(name,name)for name in closure['owner_sha256']},DEADLINE_REFERENCE_OWNERS)
         # Modelled files (K6) are checked by tests/model_scheduler_wait.rs, not by pins.
         for name,digest in closure['owner_sha256'].items():
             self.assertEqual(digest,hashes[name])
-            if name not in MODELLED_SOURCES:self.assertIn(digest,APPROVED_TIMED_WAIT_SOURCES[name])
+            if moved.get(name,name) not in MODELLED_SOURCES:self.assertIn(digest,APPROVED_TIMED_WAIT_SOURCES[name])
         for name,digest in receipt['source_sha256'].items():
-            if name not in MODELLED_SOURCES:self.assertIn(digest,APPROVED_TIMED_WAIT_SOURCES[name])
+            if moved.get(name,name) not in MODELLED_SOURCES:self.assertIn(digest,APPROVED_TIMED_WAIT_SOURCES[name])
         # No arbitrary extension of the audited tree can inherit its identity.
         hashes['kernel/src/unreviewed.rs']='0'*64
         mutated=hashlib.sha256(json.dumps(hashes,sort_keys=True,separators=(',',':')).encode()).hexdigest()
@@ -259,7 +272,7 @@ class SourceBoundSelfWaitTests(unittest.TestCase):
             path.write_text(original)
             # Dropping a modelled file from the model is refused.
             model=root/SCHEDULER_MODEL;text=model.read_text()
-            model.write_text(text.replace('#[path = "../kernel/src/self_wait.rs"]','#[path = "../kernel/src/self_wait_copy.rs"]'))
+            model.write_text(text.replace('#[path = "../crates/sex-kernel-rules/src/self_wait.rs"]','#[path = "../kernel/src/self_wait_copy.rs"]'))
             self.assertFalse(source_contract(root)['ok'])
             model.write_text(text)
             self.assertTrue(source_contract(root)['ok'])

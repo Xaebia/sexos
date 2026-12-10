@@ -62,4 +62,4 @@ programs = [
 # Wired and virtio networks first: no Wi-Fi, sound DSP or NVIDIA firmware.
 firmware = []
 menu_drop = ["SexOS with NVIDIA GPU"]
-budget_mib = 60
+budget_mib = 64

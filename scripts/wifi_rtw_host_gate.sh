@@ -35,7 +35,18 @@
 # reports in either order; tests/tx.rs), joining a BSS (security CAM, DMAC
 # key fields, address CAM with AID and keys, association CMAC table with HE
 # padding, general packet templates, beacon filter, the port for the BSS,
-# each mac80211 step's commands in Linux's order; tests/join.rs), the register
+# each mac80211 step's commands in Linux's order; tests/join.rs), rate
+# adaptation (the RA command derived from the AP's capabilities byte for byte,
+# the RA report into a rate; tests/ra.rs), the periodic DM tracking (traffic
+# statistics, throughput offload, environment monitor, DIG, EDCCA, DPK / LCK /
+# RX DCK tracking, CFO and the crystal, the PHY status IE walk, the LPS gate;
+# tests/track.rs), power save (LPS commands byte for byte, the RPWM / CPWM
+# handshake with its poll counts and retries, the low-power interrupt masks
+# and index registers, the leave acknowledgement and check, the IPS
+# power-off; tests/ps.rs), BT coexistence on the host side (the coex host
+# commands byte for byte, the policy each WL / BT state picks, the
+# scoreboard, the C2H events, the notifications where Linux makes them;
+# tests/coex.rs), the register
 # names of all of it compared with the pinned Linux headers and the
 # calibration tables with their pinned source when those can be fetched.
 # No radio here: the chip itself is only proven on the ASUS TUF A14.
@@ -70,7 +81,7 @@ rc=0; python3 -I scripts/check_rtw_dm_regs.py || rc=$?
 case "$rc" in
   0) ;;
   3) echo "[gate.wifi.rtw] note: Linux headers not fetched; dm/rfk/hostif register check skipped" ;;
-  *) echo "[gate.wifi.rtw] FAIL dm_regs.rs, rfk_regs.rs, hostif_regs.rs, channel_regs.rs, txpwr_regs.rs, tssi_dpk_regs.rs, scan_regs.rs, tx_regs.rs or join_regs.rs differs from the Linux headers" >&2; exit 1 ;;
+  *) echo "[gate.wifi.rtw] FAIL dm_regs.rs, rfk_regs.rs, hostif_regs.rs, channel_regs.rs, txpwr_regs.rs, tssi_dpk_regs.rs, scan_regs.rs, tx_regs.rs, join_regs.rs, ra_regs.rs, track_regs.rs, ps_regs.rs or coex_regs.rs differs from the Linux headers" >&2; exit 1 ;;
 esac
 cargo test -p sex-wifi-rtw --locked -- --nocapture
 echo "[gate.wifi.rtw.result] PASS scope=driver_core_host_not_radio"
