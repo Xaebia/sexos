@@ -574,7 +574,7 @@ pub(crate) unsafe fn shell_clip_message(msg:&sex_pdx::PdxMessage)->bool{
             done(match result{Ok(_)=>pc::OK,Err(sex_pdx::clipboard::Status::Busy)=>pc::BUSY,Err(_)=>pc::INVALID});
         }
         Some(Message::Paste)=>{
-            if !touched{sex_pdx::serial_record!("[shell.clip.denied] caller={} reason=not_used",p.subject.pd);done(pc::DENIED);return true}
+            if !touched{sex_pdx::serial_record!("[shell.clip.denied] caller={} reason=not_used now={} touch={:?} same={}",p.subject.pd,sex_pdx::get_ticks(),CLIP_TOUCH.map(|(_,t)|t),CLIP_TOUCH.is_some_and(|(s,_)|s==p.subject));done(pc::DENIED);return true}
             // The owner of what is on the clipboard must still be running.
             if !clipboard_source_ready(){done(pc::BUSY);return true}
             let Some(text)=CLIPBOARD.current_text()else{done(pc::EMPTY);return true};

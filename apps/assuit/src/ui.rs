@@ -1875,7 +1875,16 @@ impl Ui {
                     self.draw(window);
                 }
                 Event::Resize { .. } => self.draw(window),
-                Event::Key(key) => { if self.on_key(key, window) { break; } }
+                Event::Key(key) => {
+                    // DEBUG (not for merge): time per key and the Files requests it made.
+                    let (t0, k0, kc, kctl) = (sex_std::sex_pdx::get_ticks(), sex_app::files::debug_kinds(), format!("{:?}", key.code), key.control as u8);
+                    let quit = self.on_key(key, window);
+                    let k1 = sex_app::files::debug_kinds();
+                    let mut asked = String::new();
+                    for i in 0..256 { if k1[i] != k0[i] { asked.push_str(&format!(" k{}={}", i, k1[i] - k0[i])); } }
+                    sex_std::record(&format!("[assuit.key.dbg] code={} ctrl={} at={} took={}{}", kc, kctl, t0, sex_std::sex_pdx::get_ticks().saturating_sub(t0), asked));
+                    if quit { break; }
+                }
                 Event::Pointer(p) => {
                     let changed = self.pointer(p);
                     self.promote_ask();

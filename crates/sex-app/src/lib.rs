@@ -1033,9 +1033,13 @@ pub mod files {
     /// As `exchange`, asking again at most `retries` times while Files says DENIED (a
     /// lock another program holds). A refusal that stands is asked once (`retries` 0).
     #[allow(clippy::too_many_arguments)]
+    /// DEBUG (not for merge): Files requests by kind.
+    pub static DEBUG_KINDS: [core::sync::atomic::AtomicU32; 256] = [const { core::sync::atomic::AtomicU32::new(0) }; 256];
+    pub fn debug_kinds() -> [u32; 256] { core::array::from_fn(|i| DEBUG_KINDS[i].load(core::sync::atomic::Ordering::Relaxed)) }
     fn exchange_tries<R>(mut hold: Hold, kind: u8, path: &[u8], offset: u64, length: u64, retries: u32,
                    fill: impl Fn(&mut [u8]), take: impl FnOnce(u32, &[u8]) -> R) -> Result<R, Error> {
         if path.len() > w::PATH_BYTES { return Err(w::NAME); }
+        DEBUG_KINDS[kind as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let _turn = Turn::take();
         let mut tries = 0;
         let mut starting: Option<(u64, u32)> = None;
