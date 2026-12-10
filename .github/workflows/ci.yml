@@ -38,7 +38,7 @@ env:
 jobs:
   changes:
     name: What this change needs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -104,7 +104,7 @@ jobs:
     if: needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite'
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
-    runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-26.04' }}
     # 23-35 min warm; a cold cargo cache (after a red master) or a slow apt mirror
     # needs more. Rosetta on the Mac is slower.
     timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 120 || 60 }}
@@ -179,7 +179,7 @@ jobs:
       run: MOAN_OPEN_PLUGINS_REQUIRED=1 cargo test --locked -p moan-plugin
     - name: Moan native FFmpeg WAV, FLAC and Shine MP3 export oracle
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg
+        bash scripts/ci/apt_install.sh ffmpeg
         bash scripts/moan_export_host_gate.sh
     - name: WebRTC peer connection engine (JSEP, two peers over loopback, VP8 matched against FFmpeg) on the host
       run: SEX_RTC_REQUIRE_FFMPEG=1 cargo test --locked -p sex-rtc
@@ -291,11 +291,11 @@ jobs:
       run: bash scripts/splicy_host_gate.sh
     - name: Splicy export (WebM VP9+Opus, MP4 H.264+AAC, MP4 AV1+Opus) through system FFmpeg
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg pkg-config libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
+        bash scripts/ci/apt_install.sh ffmpeg pkg-config libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
         python3 scripts/splicy_export_host_gate.py "$RUNNER_TEMP/splicy-export"
     - name: Kaleidoscope MediaRecorder encoder (WebM VP8/VP9 + Opus in pieces, decoded back) through system FFmpeg
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends pkg-config libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
+        bash scripts/ci/apt_install.sh pkg-config libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
         SEXOS_MEDIA_HOST_FFMPEG=1 cargo test --locked -p sex-media --test live
     - name: RFB (VNC) client and server codec, byte-exact goldens
       run: cargo test --locked -p sex-rfb
@@ -328,7 +328,7 @@ jobs:
         SEXOS_REQUIRE_H2=1 cargo test --locked -p sex-tls --features open-web --lib alpn
     - name: WireGuard protocol (Python peer interop) and SSH client (real OpenSSH) on the host
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-server
+        bash scripts/ci/apt_install.sh openssh-server
         # The runner account is password-locked; without PAM sshd refuses locked accounts even for keys.
         sudo usermod -p '*' "$USER"
         cargo test --locked -p sex-wg
@@ -338,18 +338,18 @@ jobs:
         cargo test --locked -p sexgate-core
     - name: Loom network places (SFTP via real OpenSSH, WebDAV, S3 with SigV4) on the host
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-server openssh-sftp-server
+        bash scripts/ci/apt_install.sh openssh-server openssh-sftp-server
         sudo usermod -p '*' "$USER"
         cargo test --locked -p loom-remote
     - name: Disk and CD images (ISO/UDF/qcow2/VHD/VHDX/VMDK, partitions) on the host
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends xorriso genisoimage udftools qemu-utils gdisk fdisk dosfstools e2fsprogs
+        bash scripts/ci/apt_install.sh xorriso genisoimage udftools qemu-utils gdisk fdisk dosfstools e2fsprogs
         cargo test --locked -p sex-diskimage
     - name: BitTorrent engine (sex-torrent) goldens and protocol tests on the host
       run: cargo test --locked -p sex-torrent
     - name: Swingers downloads from and seeds to aria2 on the host
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2 transmission-cli
+        bash scripts/ci/apt_install.sh aria2 transmission-cli
         bash scripts/swingers_host_gate.sh
     - name: Needle printing and scanning protocols (IPP, PWG raster, DNS-SD, eSCL goldens)
       run: |
@@ -425,7 +425,7 @@ jobs:
     if: (needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite') && !contains(needs.changes.outputs.skip, ',truth,')
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
-    runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-26.04' }}
     timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 60 || 30 }}
     strategy:
       fail-fast: false
@@ -451,7 +451,7 @@ jobs:
     name: Build and boot the image once (mandatory entrypoint)
     needs: changes
     if: needs.changes.outputs.scope != 'docs'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # 90: an uncached Splicy Studio build alone takes ~18 min.
     timeout-minutes: 90
     outputs:
@@ -493,7 +493,7 @@ jobs:
 
   native-rustc:
     name: Native rustc and cargo, and a std program built on SexOS (Path B3, B6)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [changes, image]
     # About two hours: pull requests run it only when one of its inputs changed
     # (scripts/ci_paths.conf); the nightly full run is the backstop.
@@ -623,7 +623,7 @@ jobs:
 
   native-cargo:
     name: Native cargo (Path B6)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [changes, image]
     # Pull requests run it only when one of its inputs changed (scripts/ci_paths.conf).
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',native-cargo,')
@@ -664,7 +664,7 @@ jobs:
 
   sexbuild-parity:
     name: Rust image builder parity and boot
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.image.outputs.full == 'true'
     timeout-minutes: 90
@@ -696,7 +696,7 @@ jobs:
   editions:
     # docs/EDITIONS.md: every edition is cut from the image job's build, same kernel.
     name: Editions (Ultralight boots at 2 GiB, Server at 1 GiB, every edition within budget)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true'
     timeout-minutes: 30
@@ -728,7 +728,7 @@ jobs:
 
   boot:
     name: Boot and runtime gates
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',boot,')
     timeout-minutes: 60
@@ -739,7 +739,7 @@ jobs:
     # Screenshot gates below (desktop capture and later) read pixels with PIL; it
     # used to arrive with the browser steps that moved to the web job.
     - name: Install image tools for gates
-      run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-pil
+      run: bash scripts/ci/apt_install.sh python3-pil
     - name: Boots to the desktop with 1, 2, 4 and 32 GiB of RAM
       run: python3 scripts/ram_sizes_gate.py --iso sexos-v1.0.0.iso --out "$RUNNER_TEMP/sexos-runtime/ram-sizes"
     - name: Drivers come up on device mixes other gates skip (Intel xHCI + hub, AHCI only, e1000, HDA output codec)
@@ -810,7 +810,7 @@ jobs:
       run: python3 scripts/network_time_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/network-time"
     - name: ssh program logs in to OpenSSH on the host
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-server
+        bash scripts/ci/apt_install.sh openssh-server
         sudo usermod -p '*' "$USER"
         python3 scripts/ssh_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/ssh"
     - name: Spindle tether streams to a host and runs its commands; hw record (x17 first boot)
@@ -819,7 +819,7 @@ jobs:
       run: python3 scripts/fetch_resume_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/fetch-resume"
     - name: Swingers downloads a torrent from aria2 on the host
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2
+        bash scripts/ci/apt_install.sh aria2
         python3 scripts/swingers_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/swingers"
     - name: Lurk views a host VNC server and sends it keys
       run: python3 scripts/lurk_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/lurk"
@@ -881,7 +881,7 @@ jobs:
 
   web:
     name: Browser gates
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',web,')
     timeout-minutes: 45
@@ -891,7 +891,7 @@ jobs:
     - uses: ./.github/actions/image
     - name: Web page JavaScript (native QuickJS tier)
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-pil
+        bash scripts/ci/apt_install.sh python3-pil
         truncate -s 1G "$RUNNER_TEMP/blank-webjs.img"
         python3 scripts/program_web_js_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-webjs.img" --out "$RUNNER_TEMP/sexos-runtime/web-js"
     - name: Actual Web maximize and restore with full viewport pixels
@@ -959,7 +959,7 @@ jobs:
 
   devices:
     name: Disks, power and fuzzing
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',devices,')
@@ -1055,7 +1055,7 @@ jobs:
 
   crossdress-linux:
     name: Crossdress Linux in a Drag VM
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',crossdress-linux,')
@@ -1080,7 +1080,7 @@ jobs:
 
   media:
     name: Browser media streaming and seeking
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',media,')
     timeout-minutes: 75
@@ -1089,7 +1089,7 @@ jobs:
     - uses: ./.github/actions/setup
     - name: Prepare media host checks
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg python3-pil
+        bash scripts/ci/apt_install.sh ffmpeg python3-pil
         bash scripts/media_source_host_gate.sh
     - uses: ./.github/actions/image
     - name: Progressive playback and Range seek
@@ -1150,7 +1150,7 @@ jobs:
 
   editor:
     name: Quil code editor
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',editor,')
     timeout-minutes: 45
@@ -1182,7 +1182,7 @@ jobs:
     needs: changes
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',profiles,')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # A Cargo.lock change (crates added or removed) misses the exact build cache and
     # rebuilds cold, which takes ~45 minutes here; 40 left such PRs no way to pass.
     timeout-minutes: 80
@@ -1241,7 +1241,7 @@ jobs:
     name: Proof builds (crash)
     needs: changes
     if: needs.changes.outputs.scope == 'full'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 80
     outputs:
       image: ${{ steps.packed.outputs.image }}
@@ -1281,7 +1281,7 @@ jobs:
 
   denim-double:
     name: Memory, lazy stacks and a heap twice the RAM (1G and 12G)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',denim-double,')
@@ -1316,7 +1316,7 @@ jobs:
 
   programs:
     name: Programs, packages and ports
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',programs,')
     timeout-minutes: 90
@@ -1366,7 +1366,7 @@ jobs:
         python3 scripts/store_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-store.img" --out "$RUNNER_TEMP/sexos-runtime/store"
     - name: SDL2 program (video, sound, keys)
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-pil
+        bash scripts/ci/apt_install.sh python3-pil
         python3 scripts/sdl_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/sdl"
     - name: SDL2 game (demo score, window, sound, keys)
       run: python3 scripts/driftspark_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/driftspark"
@@ -1394,7 +1394,7 @@ jobs:
       run: python3 scripts/program_egui_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/egui"
     - name: Moan actual WAV, FLAC and MP3 Files exports
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg
+        bash scripts/ci/apt_install.sh ffmpeg
         python3 scripts/moan_export_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/moan-export"
     - name: Moan editable project waveform save and reopen across reboot
       run: python3 scripts/moan_project_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/moan-project"
@@ -1415,7 +1415,7 @@ jobs:
       run: python3 scripts/smap_sites.py --kernel iso_root/sexos-kernel "$RUNNER_TEMP" || true
   reading:
     name: Reading programs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',reading,')
     timeout-minutes: 60
@@ -1447,7 +1447,7 @@ jobs:
       run: python3 scripts/smap_sites.py --kernel iso_root/sexos-kernel "$RUNNER_TEMP" || true
   places:
     name: Phone link and maps
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',places,')
     timeout-minutes: 60
@@ -1478,7 +1478,7 @@ jobs:
 
   desktop:
     name: Desktop shell
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',desktop,')
     timeout-minutes: 45
@@ -1487,8 +1487,7 @@ jobs:
     - uses: ./.github/actions/setup
     - name: Install image tools for gates
       run: |
-        sudo apt-get update -qq
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-pil
+        bash scripts/ci/apt_install.sh python3-pil
     - uses: ./.github/actions/image
     - name: Settings last across a restart
       run: |
@@ -1604,7 +1603,7 @@ jobs:
 
   latency:
     name: Desktop latency (key to pixel, launch, resize, file open; KVM)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',latency,')
@@ -1637,7 +1636,7 @@ jobs:
     needs: changes
     # Pull requests run it only when one of its inputs changed (scripts/ci_paths.conf).
     if: needs.changes.outputs.scope == 'full' && needs.changes.outputs.llvm == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 240
     steps:
     - uses: actions/checkout@v4
@@ -1723,7 +1722,7 @@ jobs:
     name: Pure-Rust linker (wild, programs)
     needs: changes
     if: needs.changes.outputs.scope == 'full'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
     - uses: actions/checkout@v4
@@ -1742,7 +1741,7 @@ jobs:
       run: SEXOS_LINKER=wild GATE_DIR="$RUNNER_TEMP/sexos-wild-runtime" bash scripts/master_runtime_gate.sh --probe 60 --keep-log
     - name: Programs and std runtime gates with SEXOS_LINKER=wild
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-pil
+        bash scripts/ci/apt_install.sh python3-pil
         truncate -s 1G "$RUNNER_TEMP/blank-wild.img"
         python3 scripts/program_fpu_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-wild.img" --out "$RUNNER_TEMP/sexos-wild-runtime/fpu"
         python3 scripts/program_avx_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-wild.img" --out "$RUNNER_TEMP/sexos-wild-runtime/avx"
@@ -1770,7 +1769,7 @@ jobs:
   build:
     if: ${{ !cancelled() }}
     needs: [changes, host, truth, image, editions, boot, web, desktop, devices, crossdress-linux, programs, media, editor, crash, profiles, input-payload-proof, js-jit, recording, productivity, terminal-editor, documents-pictures, reading, places, leaks, latency, denim-double, wild-linker, llvm-sexos, native-rustc, native-cargo]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
     # Every job must pass. A job may be skipped only when the scope leaves it out:
     # in a full run nothing is skipped except behind a failure, which fails here too.
@@ -1790,7 +1789,7 @@ jobs:
 
   js-jit:
     name: Experimental JS JIT and W^X (${{ matrix.cores }} cores)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',js-jit,')
@@ -1840,7 +1839,7 @@ jobs:
     name: Lossless encoder guest proof
     needs: changes
     if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',recording,')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
     - uses: actions/checkout@v4
@@ -1857,7 +1856,7 @@ jobs:
     - name: Recorder encoder-profile custom-target check
       run: SEXOS_RECORDER=1 RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie" cargo check --locked --manifest-path apps/record/Cargo.toml --target x86_64-sex-app.json -Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem
     - name: Independent decoder
-      run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg python3-pil
+      run: bash scripts/ci/apt_install.sh ffmpeg python3-pil
     - name: Build recording-profile candidate
       run: ./scripts/entrypoint_build.sh > "$RUNNER_TEMP/recording-build.log" 2>&1 || (tail -80 "$RUNNER_TEMP/recording-build.log"; exit 1)
     - name: Output ownership and actual guest encoder
@@ -1921,7 +1920,7 @@ jobs:
 
   productivity:
     name: Productivity programs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',productivity,')
     timeout-minutes: 40
@@ -1960,7 +1959,7 @@ jobs:
 
   terminal-editor:
     name: Terminal and editor
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',terminal-editor,')
     timeout-minutes: 40
@@ -1995,7 +1994,7 @@ jobs:
 
   documents-pictures:
     name: Documents and pictures
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',documents-pictures,')
     timeout-minutes: 60
@@ -2014,7 +2013,7 @@ jobs:
         python3 scripts/program_pdf_edit_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-pdf-edit.img" --out "$RUNNER_TEMP/sexos-productivity/pdf-edit"
     - name: View pictures, turns, zoom, animated WebP, a folder slideshow, EXIF upright and details, SVG, --thumb
       run: |
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-pil
+        bash scripts/ci/apt_install.sh python3-pil
         truncate -s 256M "$RUNNER_TEMP/blank-view.img"
         python3 scripts/program_view_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-view.img" --out "$RUNNER_TEMP/sexos-productivity/view"
     - name: Preserve document and picture evidence
@@ -2036,7 +2035,7 @@ jobs:
     needs: changes
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',input-payload-proof,')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     steps:
     - uses: actions/checkout@v4
@@ -2098,7 +2097,7 @@ jobs:
     # Tests the crash job's image; runs even when that job's own gates fail.
     needs: crash
     if: ${{ !cancelled() && needs.crash.outputs.image == 'ready' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 100
     steps:
     - uses: actions/checkout@v4
