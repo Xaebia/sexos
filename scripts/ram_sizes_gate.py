@@ -21,15 +21,13 @@ MEMORY, MIB = b'[shell.desktop.memory]', 1 << 20
 def mib(size):
     return int(size[:-1]) * {'G': 1024, 'M': 1}[size[-1]]
 
-def boot(iso, size, out, seconds, mode='1280x800', prepare=None):
+def boot(iso, size, out, seconds, mode='1280x800'):
     tag = size if mode == '1280x800' else f'{size}-{mode}'
     disk, serial = out / f'disk-{tag}.img', out / f'serial-{tag}.log'
     w, h = mode.split('x')
     # A UHD framebuffer is 33 MB: more than the VGA device's default 16 MB.
     vga = f'VGA,xres={w},yres={h}' + (',vgamem_mb=64' if int(w) * int(h) * 4 > 16 << 20 else '')
     with disk.open('wb') as f: f.truncate(256 << 20)
-    # A gate may put something on the disk first (edition_launcher_gate: programs).
-    if prepare: prepare(disk)
     serial.write_bytes(b'')
     cmd = ['qemu-system-x86_64', '-M', 'q35,memory-backend=ram0',
            '-object', f'memory-backend-ram,id=ram0,size={size},reserve=off',

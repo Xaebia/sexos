@@ -77,8 +77,8 @@ pub fn ask_program(row: u32) {
     poll();
 }
 
-/// Ask Files again which launcher programs this machine has: once the settings are
-/// current, and each time the launcher opens (a graft or prune may have changed it).
+/// Ask Files again which launcher programs this machine has: after each program start
+/// (Files works it out then) and each time the launcher opens. Files answers from memory.
 pub fn ask_present() {
     watch().present_owed = (1 << sex_pdx::spotlight::CATALOG_LEN.div_ceil(sex_pdx::spotlight::PRESENT_CHUNK)) - 1;
 }
@@ -113,7 +113,8 @@ pub fn poll() {
         ask(w, Asked::Program, c::PROGRAM, row as u16, 0);
         return;
     }
-    if w.present_owed != 0 {
+    // Never while a program start waits on Files: Files keeps one unsent reply per caller.
+    if w.present_owed != 0 && !unsafe { crate::PROGRAM_READING } {
         ask(w, Asked::Present, c::PRESENT, w.present_owed.trailing_zeros() as u16, 0);
         return;
     }
@@ -148,7 +149,12 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
                 if w.seen == Some(0) { keyboard(w); give_pointer(w); }
                 // The first walk: Display may hold another theme than the
                 // person's (the Shell restarted), so show the look once.
-                if !w.walked { w.look_owed = true; ask_present(); }
+                if !w.walked {
+                    w.look_owed = true;
+                    // Once per start, with the desktop up: the memory still free, for the
+                    // editions' memory report (scripts/ram_sizes_gate.py).
+                    sex_pdx::serial_record!("[shell.desktop.memory] free_pages={}", sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages));
+                }
                 w.seen = Some(w.target);
                 w.walked = true;
                 sex_pdx::serial_record!("[shell.config.current] generation={}", w.target);
@@ -166,12 +172,6 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
             if r.status == c::OK {
                 let shift = chunk * sex_pdx::spotlight::PRESENT_CHUNK;
                 w.absent = w.absent & !(0xFFFF_FFFFu64 << shift) | (r.value as u32 as u64) << shift;
-            }
-            // Once per start, with the desktop up and nothing opened yet: the memory still
-            // free, for the editions' memory report (scripts/ram_sizes_gate.py).
-            static mut MEMORY_SHOWN: bool = false;
-            if w.present_owed == 0 && !unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(MEMORY_SHOWN), true) } {
-                sex_pdx::serial_record!("[shell.desktop.memory] free_pages={}", sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages));
             }
             if w.present_owed == 0 && sex_pdx::spotlight::set_absent(w.absent) {
                 sex_pdx::serial_record!("[shell.launcher.present] absent={:#x} hidden={}", sex_pdx::spotlight::absent(), sex_pdx::spotlight::absent().count_ones());

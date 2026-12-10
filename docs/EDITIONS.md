@@ -17,8 +17,8 @@ Ids never change; names can (Andreas chose these on 2026-12-06).
 
 The launcher shows a tile only for a program the machine has: Files tells the Shell
 which catalog programs are missing (`sex_pdx::config::PRESENT`) and both the Shell and
-Display leave those tiles out. Grafting an app brings its tile back the next time the
-launcher opens.
+Display leave those tiles out. Files notes what the machine has at the end of each
+program start, so a grafted app's tile is back after the next program start.
 
 ## Why not build profiles
 

@@ -47,7 +47,6 @@ pub fn handle(caller: u32, arg0: u64, arg1: u64) -> u64 {
     if let Some((c::PRESENT, chunk)) = c::decode_request(arg0) {
         if caller != SHELL || chunk > 1 { return c::Reply { status: c::DENIED, key: chunk, value: 0 }.word(); }
         let absent = crate::launcher_present::absent(chunk as usize);
-        sex_pdx::serial_record!("[files.launcher.present] chunk={} absent={:#x}", chunk, absent);
         return c::Reply { status: c::OK, key: chunk, value: absent as i32 }.word();
     }
     let reply = c::serve(table(), writer(caller), arg0, arg1, |config| {
