@@ -7,6 +7,7 @@ edition = "2021"
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-graphics = { path = "../../crates/sex-graphics" }
 sex-config = { path = "../../crates/sex-config" }
+sex-init = { path = "../../crates/sex-init" }
 sex-keymap = { path = "../../crates/sex-keymap" }
 sex-ime = { path = "../../crates/sex-ime" }
 sex-rt = { path = "../../sex-rt" }
