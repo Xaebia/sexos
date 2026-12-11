@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use burlesque_core::LivePresentationSource;
+use burlesque_core::{LivePresentationSource, PresentationOverlayMode};
 use cabaret_core::audio::{
     AudioFilter, AudioFilterEntry, AudioMeters, AudioMixer, AudioStrip, ChannelLayout,
     MixedAudioOutput, MoanPlugFormat, MoanPlugSlot, MonitorMode, StripId,
@@ -17,6 +17,10 @@ use cabaret_core::compositor::{
     BlendMode, BoundsMode, FrameBuffer, MixColorSpace, Scaler, Transform2D,
 };
 use cabaret_core::filters::{ColorWheel, FilterContext, FilterEntry, VideoFilter};
+use cabaret_core::frame_bank::{
+    FrameBankError, FrameBankMeta, FramePixelFormat, PresentationOverlayKind, RoFrameBank,
+    SealedFrameHandle, SealedFrameView,
+};
 use cabaret_core::outputs::{
     redact_log_line, AudioEncodeProfile, AudioTrackMask, ContainerFormat, DestId, EncodedPacket,
     EncoderGroup, EncoderGroupPlanner, MediaKind, MultiStreamRouter, OutputError, QcPlayerState,
@@ -60,6 +64,9 @@ use cabaret_plugins::studio_link::{
 use cabaret_plugins::time_warp::{DynamicDelayBuffer, TimeWarpConfig, TimeWarpScan};
 use cabaret_plugins::wasm_fx::WasmFxBridge;
 use cabaret_proto::browser_bridge::{generate_init_js, ControlLevel};
+use cabaret_proto::sasos_ring::{
+    select_preferred_transport, ControlTransportMode, SasosControlEndpoint,
+};
 use cabaret_proto::streamdeck::StreamDeckModel;
 use sex_color::{
     ColorSpace, FilmStock, ScopeStandard, ToneMapConfig, ToneMapMode, WaveformMode,
@@ -268,6 +275,10 @@ pub struct CabaretStudio {
 
     // Embedded live presentation deck (Burlesque) & confined Browser bridge (Kaleidoscope)
     pub presentation: LivePresentationSource,
+    pub presentation_frame_bank: RoFrameBank,
+    pub presentation_fb_cache: FrameBuffer,
+    pub control_transport: ControlTransportMode,
+    pub sasos_control: SasosControlEndpoint,
     pub browser_init_js: String,
     pub browser_events_log: Vec<String>,
 
@@ -356,6 +367,10 @@ impl Clone for CabaretStudio {
             last_mixed_audio: self.last_mixed_audio.clone(),
             last_goniometer_frame: self.last_goniometer_frame.clone(),
             presentation: self.presentation.clone(),
+            presentation_frame_bank: self.presentation_frame_bank.clone(),
+            presentation_fb_cache: self.presentation_fb_cache.clone(),
+            control_transport: self.control_transport,
+            sasos_control: self.sasos_control.clone(),
             browser_init_js: self.browser_init_js.clone(),
             browser_events_log: self.browser_events_log.clone(),
             dsk: self.dsk.clone(),
@@ -1116,6 +1131,11 @@ impl CabaretStudio {
             last_goniometer_frame: None,
 
             presentation,
+            presentation_frame_bank: RoFrameBank::for_presentation(640, 360)
+                .expect("presentation frame bank"),
+            presentation_fb_cache: FrameBuffer::new(320, 180).expect("presentation fb cache"),
+            control_transport: select_preferred_transport(true, true, None),
+            sasos_control: SasosControlEndpoint::new_local(),
             browser_init_js: generate_init_js(ControlLevel::Advanced),
             browser_events_log: vec![String::from("window.obsstudio v30.0.0-cabaret initialized")],
 
@@ -1393,6 +1413,57 @@ impl CabaretStudio {
                 .on_main_studio_switched(self.studio_mode.program_studio);
         }
         action
+    }
+
+    /// Sets the active control transport mode (defaults to `SasosRing` for same-host SexOS).
+    pub fn set_control_transport(&mut self, mode: ControlTransportMode) {
+        self.control_transport = mode;
+    }
+
+    /// Returns the preferred local control transport mode.
+    pub fn preferred_control_transport(&self) -> ControlTransportMode {
+        self.control_transport
+    }
+
+    /// Renders Burlesque `LivePresentationSource` directly into the inactive RO-sealed
+    /// [`RoFrameBank`] slot (zero intermediate `Vec<u8>` copy) and publishes a 64-byte
+    /// [`FrameRingDescriptor`].
+    pub fn sync_presentation_frame_bank(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<SealedFrameHandle, FrameBankError> {
+        let needed = FramePixelFormat::Rgba8.byte_len(width, height)?;
+        if needed > self.presentation_frame_bank.max_slot_bytes() {
+            self.presentation_frame_bank = RoFrameBank::for_presentation(width, height)?;
+        }
+        let (slide_idx, total_slides, step_idx, total_steps) = self.presentation.state();
+        let overlay_mode = match self.presentation.overlay_mode() {
+            PresentationOverlayMode::FullSlide => PresentationOverlayKind::FullSlide,
+            PresentationOverlayMode::TransparentSlide => PresentationOverlayKind::TransparentSlide,
+            PresentationOverlayMode::LowerThird => PresentationOverlayKind::LowerThird,
+        };
+        let meta = FrameBankMeta {
+            pixel_format: FramePixelFormat::Rgba8,
+            overlay_mode,
+            slide_index: slide_idx.min(u16::MAX as usize) as u16,
+            total_slides: total_slides.min(u8::MAX as usize) as u8,
+            step_index: step_idx.min(u16::MAX as usize) as u16,
+            total_steps: total_steps.min(u8::MAX as usize) as u8,
+            flags: 0,
+        };
+        let presentation = &self.presentation;
+        self.presentation_frame_bank
+            .publish_in_place(width, height, meta, |dst| {
+                presentation.render_rgba_into(dst, width, height)
+            })
+    }
+
+    /// Opens a zero-copy RO-sealed view of the latest presentation frame (`bytes_copied() == 0`).
+    pub fn open_presentation_frame_view(
+        &self,
+    ) -> Result<Option<SealedFrameView<'_>>, FrameBankError> {
+        self.presentation_frame_bank.open_latest(None)
     }
 
     /// Advances the embedded Burlesque presentation deck one build step / slide forward
