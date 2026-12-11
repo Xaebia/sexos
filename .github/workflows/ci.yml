@@ -507,7 +507,7 @@ jobs:
     # About two hours: pull requests run it only when one of its inputs changed
     # (scripts/ci_paths.conf); the nightly full run is the backstop.
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',native-rustc,')
-    timeout-minutes: 330
+    timeout-minutes: 355
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/setup
@@ -523,6 +523,38 @@ jobs:
         done
         rustc -vV
         df -h "$RUNNER_TEMP"
+    # The compiler's assembler on SexOS is the native clang (patches/rustc-sexos/0019).
+    # Its cross-build takes about an hour, so it is kept between runs by its inputs. It
+    # is built first and its work folder removed, so the runner's disk holds one large
+    # build at a time.
+    - name: Look for the native clang built from these inputs
+      id: clang
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/b7-clang
+        key: native-clang-${{ hashFiles('scripts/selfbuild/build_llvm_sexos.sh', 'patches/llvm-sexos/**', 'scripts/selfbuild/llvm-sexos-host/**', 'scripts/sexos_clang.sh', 'scripts/build_libcxx.sh', 'x86_64-sex-std*.json', 'rust-toolchain.toml') }}
+    - name: Cross-build native clang
+      if: steps.clang.outputs.cache-hit != 'true'
+      env:
+        SEXOS_LLVM_WORK_DIR: ${{ runner.temp }}/sexos-llvm-work
+        SEXOS_LLVM_OUT_DIR: ${{ runner.temp }}/sexos-llvm-out
+      run: |
+        set +e
+        timeout --signal=TERM --kill-after=2m 110m \
+          bash scripts/selfbuild/build_llvm_sexos.sh --tools clang > "$RUNNER_TEMP/sexos-llvm-build.log" 2>&1
+        status=$?
+        tail -n 60 "$RUNNER_TEMP/sexos-llvm-build.log"
+        [ "$status" = 0 ] || exit "$status"
+        mkdir -p "$RUNNER_TEMP/b7-clang"
+        cp "$SEXOS_LLVM_OUT_DIR/bin/clang" "$RUNNER_TEMP/b7-clang/clang"
+        python3 scripts/key_bytes.py "$RUNNER_TEMP/b7-clang/clang"
+        rm -rf "$SEXOS_LLVM_WORK_DIR"
+    - name: Keep the native clang for later runs
+      if: steps.clang.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/b7-clang
+        key: ${{ steps.clang.outputs.cache-primary-key }}
     # The compiler takes about two hours to build. A pull request reuses the one
     # built from the same inputs (the list in scripts/ci_paths.conf), so a change to
     # a gate or to cargo is checked in minutes. Full runs always build it.
@@ -606,6 +638,7 @@ jobs:
             --cargo "$RUNNER_TEMP/b3-rustc/cargo" \
             --wild "$RUNNER_TEMP/b6-tools/wild" \
             --sexbuild "$RUNNER_TEMP/b6-tools/sexbuild" \
+            --clang "$RUNNER_TEMP/b7-clang/clang" \
             --stage "$RUNNER_TEMP/b6-tools/stage.tar" \
             --out "$RUNNER_TEMP/b6-cargo-program"
     - name: Preserve compiler and guest evidence

@@ -1,0 +1,37 @@
+# The native compiler gets an assembler: clang
+
+Date: 2026-12-11. Lane L04 (self-build path B).
+
+## What changed
+
+- `patches/rustc-sexos/0019-clang-assembles-for-cranelift-on-sexos.patch`: on SexOS
+  the Cranelift backend writes the text of `asm!` and `global_asm!` to a file beside
+  the object and runs `clang --target=x86_64-unknown-none-elf -c -x assembler`, found
+  by name (`/bin/clang`).
+- Job native-rustc cross-builds the native clang (`build_llvm_sexos.sh --tools clang`,
+  about an hour, kept between runs by its inputs) before the compiler, and the gate
+  fetches it into `/bin`.
+- `cargo_program_gate.py` builds the whole staged workspace again and runs selfstd,
+  the program that names sex-std.
+
+## Why
+
+Cranelift does not assemble. It starts the compiler again with the LLVM backend
+(`std::env::current_exe()`, `-Zcodegen-backend=llvm`); the compiler on SexOS has
+neither, so it panicked at `global_asm.rs:213` on the first crate with inline
+assembly (merge-queue run 48765272968). sex-pdx and the x86_64 crate use it, so
+without an assembler no program of this tree can be compiled on SexOS.
+
+## Known limits
+
+- A program that uses inline assembly needs clang (about 60 MB) on the machine.
+- `std::env::current_exe` is still missing in SexOS std.
+- The clang cache is keyed on the LLVM build's own inputs, not on sex-std or sex-libc:
+  a change there reaches this job's clang only when those inputs change (the
+  llvm-sexos job and the nightly run build it fresh).
+
+## Proof
+
+QEMU: step "SexOS builds and runs a std program" of job native-rustc compiles x86_64,
+sex-pdx and sex-std on SexOS and runs selfstd. Host: clang assembles text of the same
+shape with the same arguments.
