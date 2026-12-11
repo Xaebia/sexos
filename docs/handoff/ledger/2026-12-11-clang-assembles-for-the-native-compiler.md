@@ -30,6 +30,18 @@ without an assembler no program of this tree can be compiled on SexOS.
   a change there reaches this job's clang only when those inputs change (the
   llvm-sexos job and the nightly run build it fresh).
 
+## First QEMU run (fork run 48851395016, emulated, 4 cores)
+
+The assembler works: the build compiled sex-pdx, sex-std and sex-app on SexOS, with
+clang started for the assembly. It then ran out of its two hours before the last
+crate, because that runner had no hardware virtualization. So:
+
+- `scripts/selfbuild/selfasm`: a third staged program with no dependencies and its own
+  `asm!` and `global_asm!`. It proves the assembler in seconds.
+- The gate builds the whole workspace (and runs selfstd) only with hardware
+  virtualization; emulated, it builds and runs selfhello and selfasm. The result's
+  `whole_workspace` says which.
+
 ## Proof
 
 QEMU: step "SexOS builds and runs a std program" of job native-rustc compiles x86_64,
