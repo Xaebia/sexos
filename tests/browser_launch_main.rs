@@ -24,6 +24,9 @@ mod voyeur{pub unsafe fn launched(_:usize){}}
 mod display_boot {
     pub fn quiet_desktop() -> bool { unsafe { super::QUIET_DESKTOP } }
 }
+mod config_watch {
+    pub fn default_browser() -> &'static str { "kaleidoscope" }
+}
 mod spotlight_glue {
     pub unsafe fn start_program(name: &str) -> bool {
         super::STARTED_PROGRAMS.push(name.to_owned());

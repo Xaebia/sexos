@@ -1,0 +1,30 @@
+# Crates the kernel links (path dependencies in kernel/Cargo.toml) and how much of each
+# counts as kernel-mode code for scripts/tests/test_kernel_design_guardrails.py.
+#   count = "all"        every file under the crate's src
+#   count = ["a", "b"]   only these modules (the kernel uses nothing else of the crate)
+# sex-pdx is the interface crate every service shares. Its modules that hold logic the
+# kernel runs (the image loader and the code scan) are counted; every other module the
+# kernel names must be listed in sex_pdx_modules.txt.
+[sex-pdx]
+count = ["program_image", "program_code"]
+[sex-kernel-rules]
+count = "all"
+[sex-program-rules]
+count = "all"
+[sex-gate]
+count = "all"
+[sex-iommu]
+count = "all"
+[sex-vmd]
+count = "all"
+[sex-pcipm]
+count = "all"
+[sex-idle]
+count = "all"
+[sex-hwdb]
+count = "all"
+[sex-hotplug]
+count = "all"
+# The kernel only reads the Radeon boot framebuffer placement (boot_memory.rs).
+[sex-gpu-amd]
+count = ["asic", "regs", "readout", "scanout", "vbios"]

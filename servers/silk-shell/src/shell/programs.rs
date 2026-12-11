@@ -89,6 +89,9 @@ pub(crate) unsafe fn record_spawn_poll(){
 static mut PROGRAM_BIND_PENDING: bool = false;
 /// The person asked for the run being started to reach the network.
 pub(crate) static mut PROGRAM_NETWORK: bool = false;
+/// True while the program being read was started by Shell itself (Spotlight/Voyeur/SilkBar),
+/// so live per-app overrides from `/system/app-permissions.cfg` apply on bind.
+static mut PROGRAM_OWN_LAUNCH: bool = false;
 /// Files may then serve the program its own folder, and the network service talk to
 /// it if the person asked, for this run alone.
 fn program_bind(target:u32,task:u32){
@@ -282,7 +285,7 @@ pub(crate) unsafe fn shell_launch_message(msg:&sex_pdx::PdxMessage)->bool{
             // Files loads a program's ticket only for the program that prepared it.
             let(status,_)=pdx_call(store::SHELL_ROUTE_SLOT,store::OP,store::TICKET,ticket,caller as u64);
             if status!=0{refuse(store::IMAGE_BUSY,"files_busy");return true}
-            PROGRAM_READING=true;PROGRAM_NETWORK=network;LAUNCH_ASKER=Some((caller,task,cookie));LAUNCH_HIDDEN=flags&store::RUN_HIDDEN!=0;
+            PROGRAM_READING=true;PROGRAM_NETWORK=network;PROGRAM_OWN_LAUNCH=false;LAUNCH_ASKER=Some((caller,task,cookie));LAUNCH_HIDDEN=flags&store::RUN_HIDDEN!=0;
             sex_pdx::serial_record!("[shell.launch.asked] parent={} task={} cookie={} network={}",caller,task,cookie,network as u8);
         },
     }
@@ -325,7 +328,7 @@ pub(crate) unsafe fn program_start_own(name:[u64;2])->bool{
     if PROGRAM_READING||restricted_routes::busy()||PROGRAM_REBIRTH.is_some()||LAUNCH_ASKER.is_some()||RECORD_SPAWN_WANTED!=0||program_free_row().is_none(){return false}
     PROGRAM_READING=pdx_call(store::SHELL_ROUTE_SLOT,store::OP,name[0],name[1],0).0==0;
     if PROGRAM_READING { bg_apps_glue::note_own_launch(name); }
-    PROGRAM_NETWORK=false;PROGRAM_LAUNCHER=None;PROGRAM_TICKET=0;PROGRAM_SCENE=None;
+    PROGRAM_NETWORK=false;PROGRAM_OWN_LAUNCH=PROGRAM_READING;PROGRAM_LAUNCHER=None;PROGRAM_TICKET=0;PROGRAM_SCENE=None;
     PROGRAM_READING
 }
 /// Spindle's `run NAME`, and Files' answer once it has read the file.
@@ -369,6 +372,7 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
         // A terminal's run reaches the network only when the terminal asks (`ssh`) and the
         // terminal itself was allowed it, as a launched child inherits it (NETWORK_RUNS).
         PROGRAM_NETWORK=status==0&&msg.arg2&store::RUN_NETWORK!=0&&(!by_program||NETWORK_RUNS.contains(&Some((msg.caller_pd,msg.caller_task))));
+        PROGRAM_OWN_LAUNCH=false;
         PROGRAM_LAUNCHER=if status==0&&by_program{running_task(msg.caller_pd).map(|t|(msg.caller_pd,t))}else{None};
         // A restored run's workspace, and the ticket Spindle keeps the session by: Spindle's runs only.
         PROGRAM_TICKET=if by_program{0}else{msg.arg1};PROGRAM_SCENE=if by_program{None}else{sex_pdx::session_restore::scene_of(msg.arg2).filter(|s|(*s as usize)<ATLAS_MAX_SCENES)};
@@ -377,6 +381,8 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
     }
     if !PROGRAM_READING||msg.caller_pd!=11||msg.type_id!=1{return false}
     let Some(result)=store::decode_reply(msg.arg0)else{return false};
+    let own_launch=core::mem::take(&mut PROGRAM_OWN_LAUNCH);
+    let live_net_override=store::decode_reply_net_override(msg.arg0);
     PROGRAM_READING=false;
     if RECORD_SPAWN_WANTED!=0{
         match result{
@@ -387,6 +393,12 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
         return true;
     }
     let len=match result{Ok(len)=>len,Err(error)=>{sex_pdx::serial_record!("[shell.program.denied] reason=store error={}",error);program_refused(error);return true}};
+    if own_launch {
+        if let Some(allow) = live_net_override {
+            PROGRAM_NETWORK = allow;
+            sex_pdx::serial_record!("[shell.program.perms] live_net_override={}", allow as u8);
+        }
+    }
     let Some((row,slot,state))=program_free_row()else{sex_pdx::serial_record!("[shell.program.denied] reason=no_free_row");program_refused(store::NO_FREE_ROW);return true};
     launcher_focus_discard();
     let loaded=a::load_program(slot,len);
@@ -417,10 +429,9 @@ pub(crate) unsafe fn program_rebirth_poll(){
     }
 }
 pub(crate) unsafe fn open_browser_in_active_scene()->bool{
-    // The physical desktop's browser is the Kaleidoscope program; the BOOT reader stays dormant.
-    if sex_pdx::display_boot::quiet_desktop() { return spotlight_glue::start_program("kaleidoscope"); }
+    // The physical desktop's browser follows the user's Default Apps setting (`open.page`).
     if sex_pdx::display_boot::quiet_desktop() {
-        return spotlight_glue::start_program("kaleidoscope");
+        return spotlight_glue::start_program(config_watch::default_browser());
     }
     if app_catalog::count(app_catalog::App::Browser)>1 {
         let Ok(instance)=browser_activation_info(false)else{return false};

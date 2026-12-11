@@ -69,6 +69,7 @@ mod layout_plugin;
 mod layout_plugin_glue;
 mod theme_glue;
 mod space_slide_glue;
+mod hypr_ux;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -280,13 +281,16 @@ pub extern "C" fn _start() -> ! {
         serial_println!("[tab.core.attach] frame=1 tab=0 surface={}", SURFACE_ID_APP);
         serial_println!("[tab.core.attach] frame=1 tab=1 surface={}", SURFACE_ID_STATIC);
 
-        // Ensure boot-visible Quil/Linen surfaces have frame ownership mappings.
-        // Without this, focused surface 201 can exist without frame_for_surface() resolving.
-        if let Some(fid) = ensure_quil_frame() {
-            serial_println!("[shell.frame.surface.map] frame={} sid={} kind=boot_attach active=1", fid, SURFACE_ID_QUIL);
-        }
-        if let Some(fid) = ensure_linen_frame() {
-            serial_println!("[shell.frame.surface.map] frame={} sid={} kind=boot_attach active=1", fid, SURFACE_ID_LINEN);
+        // Ensure boot-visible Quil/Linen surfaces have frame ownership mappings on
+        // non-quiet reference boots. On quiet_desktop, skip creating dormant
+        // placeholder frames so they never appear in SilkBar, layout, or focus.
+        if !sex_pdx::display_boot::quiet_desktop() {
+            if let Some(fid) = ensure_quil_frame() {
+                serial_println!("[shell.frame.surface.map] frame={} sid={} kind=boot_attach active=1", fid, SURFACE_ID_QUIL);
+            }
+            if let Some(fid) = ensure_linen_frame() {
+                serial_println!("[shell.frame.surface.map] frame={} sid={} kind=boot_attach active=1", fid, SURFACE_ID_LINEN);
+            }
         }
 
         // A3: Initialize lifecycle metadata for all known surfaces.
@@ -602,7 +606,7 @@ pub extern "C" fn _start() -> ! {
         unsafe { workspace_refresh_poll(); shell_lifecycle_poll(); display_scale_poll(); shell_close_poll(); shell_memory_poll(); shell_registration_reply_poll(); clipboard_intake_poll(); clipboard_poll(); app_input_poll(); desktop_state_poll(); launcher_focus_poll(); spindle_view_poll(); document_view_poll(); palette_visibility_poll(); palette_text_poll(); linen_text_poll(); linen_async_poll(); notification_poll(); }
         unsafe { workspace_refresh_poll(); shell_lifecycle_poll(); display_scale_poll(); shell_close_poll(); shell_memory_poll(); shell_registration_reply_poll(); clipboard_intake_poll(); clipboard_poll(); autofill_routes::poll(); app_input_poll(); desktop_state_poll(); launcher_focus_poll(); spindle_view_poll(); document_view_poll(); palette_visibility_poll(); palette_text_poll(); linen_text_poll(); linen_async_poll(); notification_poll(); tray_tick(); laptop_poll(); }
         bt_panel::poll();
-        unsafe { decorations_glue::poll(); silkbar_menus_glue::poll(); bg_apps_glue::poll(); spotlight_glue::poll(); meta_hub_glue::poll(); tray_items_glue::poll(); layouts_glue::poll(); silk_ctl_glue::poll(); hot_corners_glue::poll(); widgets_glue::poll(); weather_glue::poll(); layout_plugin_glue::poll(); space_slide_glue::poll(); startup::poll(); boot_windows::poll(); picker_glue::poll(); }
+        unsafe { decorations_glue::poll(); silkbar_menus_glue::poll(); bg_apps_glue::poll(); spotlight_glue::poll(); meta_hub_glue::poll(); tray_items_glue::poll(); layouts_glue::poll(); silk_ctl_glue::poll(); hot_corners_glue::poll(); widgets_glue::poll(); weather_glue::poll(); layout_plugin_glue::poll(); space_slide_glue::poll(); boot_windows::poll(); startup::poll(); picker_glue::poll(); }
         unsafe { sound_panel_poll(); share_poll(); }
         // Retain failed notification attempts while continuing normal receives.
         // Success means enqueue only; sexinput validates caller and version.
@@ -1316,6 +1320,7 @@ pub extern "C" fn _start() -> ! {
             if shell_keys_message(&msg) { continue; }
             if shell_share_message(&msg) { continue; }
             if config_watch::receive(&msg) { continue; }
+            if unsafe { spotlight_glue::receive_files(&msg) } { continue; }
             if lock::receive(&msg) { continue; }
             if autofill_routes::receive(&mut msg) {continue;}
             if bt_panel::receive(&msg) { continue; }
@@ -3082,7 +3087,7 @@ pub extern "C" fn _start() -> ! {
                             sex_pdx::serial_record!("[silk-shell.pointer.recv] class=EV_BTN btn={} pressed={}",
                                 button, pressed);
                             if button==1&&pressed&&recording_stop_hit(POINTER_X,POINTER_Y){continue;}
-                            if screenshot_button(button, pressed) {} else if !ATLAS_MODE_ENABLED && (ABS_SEEN_VALID || POINTER_USB_STATE_INIT) { program_pointer_button(button, pressed); }
+                            if screenshot_button(button, pressed) {} else if !ATLAS_MODE_ENABLED && (ABS_SEEN_VALID || POINTER_USB_STATE_INIT) && !is_wm_modifier_drag_press(button, pressed) { program_pointer_button(button, pressed); }
                             serial_println!("[silk-shell] Pointer BTN {} {} buttons={:#x}",
                                 button, if pressed { "dn" } else { "up" }, POINTER_BUTTONS);
 
@@ -3147,6 +3152,7 @@ pub extern "C" fn _start() -> ! {
                                         InteractionState::Resizing { surface_id, edge, pending_dx, pending_dy, .. } => {
                                             serial_println!("[silk.resize.end] sid={} edge={:?} x={} y={} dx={} dy={}",
                                                 surface_id, edge, POINTER_X, POINTER_Y, pending_dx, pending_dy);
+                                            RESIZE_TILED_SPLIT = false;
                                             retile_around_floating(surface_id);
                                             try_transition(InteractionState::Idle);
                                         }

@@ -214,6 +214,8 @@ fn system(fs: &mut Fs<'static, Disk>, r: w::Request, place: &Place, to: Option<&
         if fs.has_changes() { return Err(w::IO); }
     }
     if changing {
+        super::image_cache::invalidate_path(&place.path);
+        if let Some(t) = to { super::image_cache::invalidate_path(&t.path); }
         match r.kind {
             w::REMOVE | w::RENAME => forget_stats(None),
             _ => if let Some(st) = target { forget_stats(Some(st.id)); },
