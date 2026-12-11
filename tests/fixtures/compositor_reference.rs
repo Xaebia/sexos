@@ -49,10 +49,11 @@ fn reference_composite_pixel_selected(x: usize, y: usize, w: usize, h: usize, bg
                     let ly = y - sy;  // local y within clamped surface
 
                     // Edge detection with saturating_sub to prevent underflow
-                    // on tiny surfaces (rim fills entire surface if sw/sh < RIM_PX).
-                    let rim_right = sw.saturating_sub(FRAME_RIM_PX);
-                    let rim_bottom = sh.saturating_sub(FRAME_RIM_PX);
+                    // on tiny surfaces (rim fills entire surface if sw/sh < border).
                     let top_bar_active = (surf.chrome_flags & SURFACE_CHROME_TOP_BAR) != 0;
+                    let border = chrome_candy::frame_border_px(chrome_metrics(), top_bar_active);
+                    let rim_right = sw.saturating_sub(border);
+                    let rim_bottom = sh.saturating_sub(border);
                     let frame_hovered = (surf.chrome_flags & SURFACE_CHROME_FRAME_HOVER) != 0;
                     let light_hovered = (surf.chrome_flags & SURFACE_CHROME_LIGHT_HOVER) != 0;
                     let hovered_light_kind = (surf.chrome_flags & SURFACE_CHROME_LIGHT_KIND_MASK) >> SURFACE_CHROME_LIGHT_KIND_SHIFT;
@@ -132,54 +133,16 @@ fn reference_composite_pixel_selected(x: usize, y: usize, w: usize, h: usize, bg
                         c=mixed;
                     }
                 }
-                // ── RIM BAND (minimal mode top edge, or left/right/bottom edges always) ──
-                    else if ly < FRAME_RIM_PX || lx < FRAME_RIM_PX
-                        || lx >= rim_right || ly >= rim_bottom
+                // ── BORDER / RIM BAND (Compact 2px border on all 4 edges, or Classic 8px left/right/bottom rim) ──
+                    else if chrome_candy::in_frame_border(lx, ly, sw, sh, border)
                     {
-                        // In the rim band. Check for Frame Lights in top-left corner.
-                        // This path is reached in minimal mode (top_bar_active=false) or
-                        // for left/right/bottom edges when top bar is active.
-                        if ly < FRAME_RIM_PX && !top_bar_active {
-                            // Minimal mode top rim lights — glass version.
-                            // Close light dimmed: close_allowed=0, non-interactive.
-                            let l1_alpha: u8 = if close_allowed { 224 } else { FRAME_LIGHT_CLOSE_DISABLED_BASE_ALPHA };
-                            if lx >= FRAME_LIGHT_GAP_PX
-                                && lx < FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX
-                            {
-                                c = glass_over_bg(DISPLAY_TOKENS.close_light_color, x, y, l1_alpha);
-                            }
-                            else if lx >= FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX
-                                && lx < FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX
-                            {
-                                c = glass_over_bg(DISPLAY_TOKENS.minimize_light_color, x, y, 224);
-                            }
-                            else if lx >= FRAME_LIGHT_GAP_PX + 2 * (FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX)
-                                && lx < FRAME_LIGHT_GAP_PX + 2 * (FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX) + FRAME_LIGHT_SIZE_PX
-                            {
-                                c = glass_over_bg(DISPLAY_TOKENS.zoom_light_color, x, y, 224);
-                            }
-                            // Tab strip — glass version.
-                            else if surf.tab_count > 0
-                                && lx >= TAB_STRIP_LIGHT_EXCLUSION_PX
-                                && lx < rim_right
-                            {
-                                let available = rim_right - TAB_STRIP_LIGHT_EXCLUSION_PX;
-                                let slot_w = available / surf.tab_count as usize;
-                                if slot_w > 0 {
-                                    let tab_idx = (lx - TAB_STRIP_LIGHT_EXCLUSION_PX) / slot_w;
-                                    let tab_color = if tab_idx == surf.active_tab as usize {
-                                        DISPLAY_TOKENS.active_tab_color
-                                    } else {
-                                        DISPLAY_TOKENS.inactive_tab_color
-                                    };
-                                    let tab_alpha: u8 = if tab_idx == surf.active_tab as usize { 220 } else { 180 };
-                                    c = glass_over_bg(tab_color, x, y, tab_alpha);
-                                } else {
-                                    c = glass_over_bg(DISPLAY_TOKENS.frame_rim_color, x, y, 196);
-                                }
-                            } else {
-                                c = glass_over_bg(DISPLAY_TOKENS.frame_rim_color, x, y, 196);
-                            }
+                        if !top_bar_active {
+                            let (bcol, balpha) = chrome_candy::compact_border_style(
+                                DISPLAY_TOKENS.focus_surface_color,
+                                DISPLAY_TOKENS.frame_rim_color,
+                                surf.surface_id == focused_id,
+                            );
+                            c = glass_over_bg(bcol, x, y, balpha);
                         } else {
                             // Quiet resize band: only the outside pixel carries
                             // the lavender outline; geometry and selection stay fixed.
