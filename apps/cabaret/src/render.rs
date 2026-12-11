@@ -153,11 +153,18 @@ pub fn build_raw_sources(
         map.insert(studio.sources.silk_window, silk);
     }
 
-    // 3. Burlesque Live Presentation Deck (actual rendered slide buffer)
-    let mut slide_rgba = vec![0u8; (w * h * 4) as usize];
-    if studio.presentation.render_rgba_into(&mut slide_rgba, w, h) {
-        if let Ok(slide_fb) = FrameBuffer::from_srgb_rgba8(w, h, &slide_rgba) {
-            map.insert(studio.sources.presentation_deck, slide_fb);
+    // 3. Burlesque Live Presentation Deck (zero-copy RO-sealed SASOS frame-bank handoff)
+    if studio.sync_presentation_frame_bank(w, h).is_ok() {
+        if let Ok(Some(view)) = studio.presentation_frame_bank.open_latest(None) {
+            if view
+                .populate_frame_buffer(&mut studio.presentation_fb_cache)
+                .is_ok()
+            {
+                map.insert(
+                    studio.sources.presentation_deck,
+                    studio.presentation_fb_cache.clone(),
+                );
+            }
         }
     }
 
