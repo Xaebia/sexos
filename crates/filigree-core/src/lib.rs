@@ -10,13 +10,21 @@ extern crate alloc;
 
 pub mod catalog;
 pub mod cli;
+pub mod shared_arena;
 pub mod specimen;
 pub mod validator;
 
 pub use catalog::{
-    canonical_family_name, find_duplicates, parse_font_version, unify_families, ActiveManifest,
-    Collection, DuplicateGroup, DuplicateKind, FontCatalog, FontEntry, FontVersion, ManifestError,
-    SmartFilter, TidyAction, TidyVerb, UnifiedFamily, DEFAULT_MANIFEST_PATH,
+    canonical_family_name, canonical_family_slice, find_duplicates, parse_font_version,
+    unify_families, ActiveManifest, Collection, DuplicateGroup, DuplicateKind, FontCatalog,
+    FontEntry, FontVersion, ManifestError, SmartFilter, TidyAction, TidyVerb, UnifiedFamily,
+    DEFAULT_MANIFEST_PATH,
+};
+pub use shared_arena::{
+    FontArenaError, FontArenaHeader, FontArenaReadError, FontNotifyDispatch, FontPublishGuard,
+    FontPublishReceipt, FontQueryOutcome, FontSnapshotPage, SharedFontArena, SharedFontView,
+    FONT_ARENA_MAGIC, FONT_ARENA_VERSION, FONT_SNAPSHOT_PAGE_SIZE, PKU_DEFAULT_FONT_KEY,
+    SYS_NOTIFY_SYSCALL,
 };
 pub use cli::{CliOutput, FiligreeCli};
 pub use sex_font::{
