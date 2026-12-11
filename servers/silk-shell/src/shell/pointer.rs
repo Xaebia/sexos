@@ -428,7 +428,7 @@ unsafe fn browser_wheel_destination()->Option<sex_pdx::clipboard::Participant>{
     if !frame_accepts_input(fid){return None}
     let(x,y,w,h)=get_surface_bounds(sid)?;
     let px=POINTER_X as i64;let py=POINTER_Y as i64;
-    let body=chrome_metrics().body(w,h);
+    let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));
     if px<x as i64+body.x as i64 || py<y as i64+body.y as i64 || px>=x as i64+body.x as i64+body.w as i64 || py>=y as i64+body.y as i64+body.h as i64{return None}
     let e=APP_CUSTODY.iter().flatten().find(|e|e.surface==sid&&!e.dead&&!e.retired&&!e.close_pending)?;
     let c=sex_pdx::app_lifecycle::catalog(e.slot).ok()?;
@@ -456,7 +456,7 @@ unsafe fn program_pointer_target()->Option<(u64,sex_pdx::clipboard::Participant,
     let fid=frame_for_surface(sid)?;
     if !frame_accepts_input(fid){return None}
     let(x,y,w,h)=get_surface_bounds(sid)?;
-    let body=chrome_metrics().body(w,h);let(aw,ah)=(body.w,body.h);
+    let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));let(aw,ah)=(body.w,body.h);
     let lx=POINTER_X-(x+body.x as i32);
     let ly=POINTER_Y-(y+body.y as i32);
     let inside=lx>=0&&ly>=0&&lx<aw as i32&&ly<ah as i32;
@@ -473,8 +473,84 @@ unsafe fn program_pointer_leave(){
     let sid=core::mem::replace(&mut POINTER_HOVER,0);
     if let Some(p)=program_participant(sid){program_pointer_send(p,-1,-1,sex_pdx::app_pointer::Kind::Leave);}
 }
+static mut LAST_HOVER_FOCUS_SURFACE: u64 = 0;
+
+/// Focus-follows-mouse: moving the pointer over a different visible,
+/// non-minimized window frame automatically focuses it without clicking.
+/// Guarded against focus-fighting (tracks last hovered surface) and against
+/// stealing focus while dragging, resizing, holding buttons, or showing any
+/// modal/overlay/Spotlight/Control Hub/SilkBar menu.
+pub(crate) unsafe fn hover_focus_on_pointer_move() {
+    let cursor_in_bar = POINTER_Y < desktop_bar_height() && silkbar_is_visible();
+    let overlay_open = OVERVIEW.is_open()
+        || SCREENSHOT.is_open()
+        || COMMAND_PALETTE_OPEN
+        || ATLAS_MODE_ENABLED
+        || LAUNCHER_ACTIVE
+        || CLOCK_ACTIVE
+        || STATUS_ACTIVE
+        || BELL_ACTIVE
+        || SCENE_SETTINGS_ACTIVE
+        || lock::locked()
+        || spotlight_glue::is_open()
+        || meta_hub_glue::is_open()
+        || silkbar_menus_glue::is_open()
+        || bg_apps_glue::is_open()
+        || notify_center_glue::is_open()
+        || wifi_popover_glue::is_open()
+        || bt_panel::is_open()
+        || decorations_glue::menu_shown()
+        || lock_wink::open();
+    let interaction_idle = matches!(INTERACTION, InteractionState::Idle);
+    let buttons_down = POINTER_BUTTONS != 0;
+    let proof_active = SHELL_INTERACTION_CONTRACT_PROOF_ENABLED || CLICK_DRAG_PROOF_ENABLED;
+
+    if cursor_in_bar || !interaction_idle || buttons_down || overlay_open || proof_active {
+        if cursor_in_bar {
+            LAST_HOVER_FOCUS_SURFACE = 0;
+        }
+        return;
+    }
+
+    let quiet = sex_pdx::display_boot::quiet_desktop();
+    let hovered_surface = match hit_test_at(POINTER_X, POINTER_Y) {
+        HitTarget::Surface(sid) => sid,
+        HitTarget::FrameChrome { frame_id, .. } => active_surface_for_frame(frame_id).unwrap_or(0),
+        HitTarget::None => 0,
+    };
+    let hovered_valid = if hovered_surface != 0
+        && !hypr_ux::is_dormant_boot_surface(hovered_surface, quiet)
+        && frame_for_surface(hovered_surface).is_some_and(|fid| frame_accepts_input(fid))
+    {
+        hovered_surface
+    } else {
+        0
+    };
+
+    if hovered_valid == 0 {
+        LAST_HOVER_FOCUS_SURFACE = 0;
+        return;
+    }
+
+    let target = hypr_ux::hover_focus_target(hypr_ux::HoverFocusInput {
+        hovered_surface: hovered_valid,
+        current_focused_surface: FOCUSED_SURFACE_ID,
+        last_hover_surface: LAST_HOVER_FOCUS_SURFACE,
+        interaction_idle,
+        buttons_down,
+        overlay_open,
+        proof_active,
+        cursor_in_bar,
+    });
+    LAST_HOVER_FOCUS_SURFACE = hovered_valid;
+    if let Some(sid) = target {
+        let _ = try_set_focus(sid);
+    }
+}
+
 /// After the pointer moved.
 pub(crate) unsafe fn program_pointer_motion(){
+    hover_focus_on_pointer_move();
     if SCREENSHOT.motion(POINTER_X,POINTER_Y) {screenshot_ui(true);}
     match program_pointer_target(){
         Some((sid,p,x,y,inside)) if inside || POINTER_CAPTURE==sid => {
@@ -616,7 +692,7 @@ unsafe fn dnd_release(){
     let target=match hit_test_at(POINTER_X,POINTER_Y){HitTarget::Surface(sid) if sid!=drag.sid=>program_participant(sid).map(|p|(sid,p)),_=>None};
     if let (Some((sid,p)),true)=(target,drag.payload.valid()){
         if let (Some(fid),Some((x,y,w,h)))=(frame_for_surface(sid),get_surface_bounds(sid)){
-            let body=chrome_metrics().body(w,h);
+            let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));
             let lx=(POINTER_X-(x+body.x as i32)).clamp(0,body.w as i32-1) as i16;
             let ly=(POINTER_Y-(y+body.y as i32)).clamp(0,body.h as i32-1) as i16;
             let bytes=drag.payload.as_bytes();

@@ -17,7 +17,8 @@ for forbidden in ('allocate_va(', 'GLOBAL_ALLOCATOR', 'map_to(', 'map_physical_r
 retire=runtime[runtime.index('pub fn retire('):runtime.index('pub fn poll_exit_notifications(')]
 assert retire.index('dead(app)') < retire.index('target_cleanup_complete(') < retire.index('retire_private_pages(') < retire.index('app.retired=true')
 elf=Path('kernel/src/elf.rs').read_text()
-assert '.update_flags(page, PageTableFlags::from_bits_retain(crate::app_resource_state::final_elf_flags(final_flags.bits(), pku_key)))' in elf
+assert 'crate::app_resource_state::final_elf_flags(final_flags.bits(), pku_key)' in elf
+assert 'vas.mapper.map_to(page, frame, tagged, &mut vas.frame_allocator)' in elf
 PY
 bash "$ROOT_DIR/scripts/program_source_pin_host_gate.sh"
 bash "$ROOT_DIR/scripts/program_task_id_host_gate.sh"

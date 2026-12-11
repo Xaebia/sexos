@@ -188,6 +188,7 @@ pub(crate) unsafe fn screenshot_button(button: u8, pressed: bool) -> bool {
     // The window menu: a right click on a title bar opens it (slice S1).
     if decorations_glue::button(button, pressed) { return true; }
     if meta_hub_glue::button(button, pressed) { return true; }
+    if spotlight_glue::button(button, pressed) { return true; }
     // Desktop right-click context menu & open SilkBar menu dismissal.
     if silkbar_menus_glue::button(button, pressed) { return true; }
     if !SCREENSHOT.is_open() { return false; }

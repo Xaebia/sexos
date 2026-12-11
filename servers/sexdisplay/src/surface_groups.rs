@@ -9,9 +9,9 @@ impl Group {
     }
 }
 #[derive(Clone, Copy)]
-pub struct FrameGroups { boot_hidden: u8, metrics:sex_pdx::desktop_style::chrome::Metrics, groups: [Option<Group>; CATALOG_CAPACITY] }
+pub struct FrameGroups { boot_hidden: u8, autohide_bar: bool, metrics:sex_pdx::desktop_style::chrome::Metrics, groups: [Option<Group>; CATALOG_CAPACITY] }
 impl FrameGroups {
-    pub const fn new() -> Self { Self { boot_hidden: 0, metrics:sex_pdx::desktop_style::chrome::Metrics::new(1), groups: [None; CATALOG_CAPACITY] } }
+    pub const fn new() -> Self { Self { boot_hidden: 0, autohide_bar: false, metrics:sex_pdx::desktop_style::chrome::Metrics::new(1), groups: [None; CATALOG_CAPACITY] } }
     pub fn begin_quiet_boot(&mut self) { self.boot_hidden = 7; }
     fn boot_bit(sid: u64) -> u8 {
         match sid { 200 => 1, 201 | 156 => 2, 300 => 4, _ => 0 }
@@ -20,9 +20,11 @@ impl FrameGroups {
         if sid == 201 { self.boot_hidden &= !Self::boot_bit(sid); }
     }
     pub fn boot_hidden(&self, sid: u64) -> bool { self.boot_hidden & Self::boot_bit(sid) != 0 }
+    pub fn set_autohide_bar(&mut self, on: bool) { self.autohide_bar = on; }
+    pub fn clip_top(&self) -> usize { if self.autohide_bar { 0 } else { self.metrics.bar() as usize } }
     pub fn set_scale(&mut self,scale:u32){self.metrics=sex_pdx::desktop_style::chrome::Metrics::new(scale);}
     pub fn metrics(&self)->sex_pdx::desktop_style::chrome::Metrics{self.metrics}
-    pub fn rect(&self,s:&Surface,w:usize,h:usize)->(usize,usize,usize,usize){rect_below(s,w,h,self.metrics.bar()as usize)}
+    pub fn rect(&self,s:&Surface,w:usize,h:usize)->(usize,usize,usize,usize){rect_below(s,w,h,self.clip_top())}
     pub fn register(&mut self, catalog: Catalog) {
         if catalog.frame_surface_id().is_none() { return; }
         if self.groups.iter().flatten().any(|g| g.catalog == catalog) { return; }
@@ -44,7 +46,7 @@ impl FrameGroups {
         for g in self.groups.iter().flatten().filter(|g| g.frame_seen) {
             let Some(frame) = surfaces.iter().find(|s| s.active && s.owner_pd == g.catalog.coordinator_pd
                 && Some(s.surface_id) == g.catalog.frame_surface_id()).copied() else { continue; };
-            let body=self.metrics.body(frame.w,frame.h);
+            let body=self.metrics.body_for_chrome(frame.w,frame.h,frame.chrome_flags&crate::SURFACE_CHROME_TOP_BAR!=0);
             let bx=frame.x.saturating_add(body.x as i32);let by=frame.y.saturating_add(body.y as i32);
             let(bw,bh)=(body.w,body.h);
             for child in surfaces.iter_mut().filter(|s| s.active && s.owner_pd == g.catalog.target_pd && g.catalog.is_content(s.surface_id)) {
@@ -111,7 +113,7 @@ impl FrameGroups {
         let Some(g) = self.groups.iter().flatten().find(|g| g.frame_seen
             && frame.owner_pd == g.catalog.coordinator_pd && Some(frame.surface_id) == g.catalog.frame_surface_id()) else { return frame; };
         let (sx,sy,sw,sh) = self.rect(frame,w,h);
-        let b=self.metrics.body(sw as u32,sh as u32);
+        let b=self.metrics.body_for_chrome(sw as u32,sh as u32,frame.chrome_flags&crate::SURFACE_CHROME_TOP_BAR!=0);
         let body = (sx.saturating_add(b.x as usize),sy.saturating_add(b.y as usize),b.w as usize,b.h as usize);
         if !contains(body,x,y) { return frame; }
         surfaces.iter().find(|s| s.active && s.owner_pd == g.catalog.target_pd && g.catalog.is_content(s.surface_id)
@@ -169,7 +171,7 @@ impl FrameGroups {
             if sw == 0 || sh == 0 { continue; }
             edge(sy); edge(sy+sh);
             if self.is_frame(s) {
-                let b=self.metrics.body(sw as u32,sh as u32);
+                let b=self.metrics.body_for_chrome(sw as u32,sh as u32,s.chrome_flags&crate::SURFACE_CHROME_TOP_BAR!=0);
                 let body_y = sy.saturating_add(b.y as usize);
                 edge(body_y); edge(body_y.saturating_add(b.h as usize));
             }
@@ -186,7 +188,7 @@ impl FrameGroups {
             if sw == 0 || sh == 0 || y < sy || y-sy >= sh { continue; }
             edge(sx); edge(sx+sw);
             if self.is_frame(s) {
-                let b=self.metrics.body(sw as u32,sh as u32);
+                let b=self.metrics.body_for_chrome(sw as u32,sh as u32,s.chrome_flags&crate::SURFACE_CHROME_TOP_BAR!=0);
                 let body_y = sy.saturating_add(b.y as usize);
                 if y >= body_y && y-body_y < b.h as usize {
                     let left = sx.saturating_add(b.x as usize).min(w);
@@ -206,7 +208,7 @@ impl FrameGroups {
                 // Even an unfitted child cannot replace pixels outside the
                 // parent's body. Splitting here also preserves tiny/clipped frames.
                 if self.is_frame(s) {
-                    let b=self.metrics.body(sw as u32,sh as u32);
+                    let b=self.metrics.body_for_chrome(sw as u32,sh as u32,s.chrome_flags&crate::SURFACE_CHROME_TOP_BAR!=0);
                     let body_y = sy.saturating_add(b.y as usize);
                     if y >= body_y && y-body_y < b.h as usize {
                         let left = sx.saturating_add(b.x as usize).min(w);

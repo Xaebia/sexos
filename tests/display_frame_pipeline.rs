@@ -76,6 +76,13 @@ pub mod app_lifecycle {
 #[path="../crates/sex-pdx/src/text_encoding.rs"]pub mod text_encoding;
 #[path="../crates/sex-pdx/src/text_batch.rs"]pub mod text_batch;
 #[path="../servers/sexdisplay/src/text_transaction.rs"]mod text_transaction;
+mod chrome_candy {
+ pub const MODE_DARK:u8=1;pub const MODE_HIGH_CONTRAST:u8=2;
+ pub const SILKBAR_DARK_PILL_RIM:u32=0;pub const SILKBAR_DARK_SPECULAR:u32=0;pub const SILKBAR_LIGHT_PILL_RIM:u32=0;
+ pub fn mix_u8(a:u32,_:u32,_:u8)->u32{a}
+}
+#[path="../servers/sexdisplay/src/silkbar_anim.rs"]mod silkbar_anim;
+static mut SILKBAR_ANIM:silkbar_anim::SilkBarAnim=silkbar_anim::SilkBarAnim::new();
 #[path="../servers/sexdisplay/src/scene.rs"]mod scene;
 #[path="../servers/sexdisplay/src/paint_batch.rs"]mod paint_batch;
 use paint_batch::{Content,Plan,Dirty};
