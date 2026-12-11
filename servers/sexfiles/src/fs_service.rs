@@ -128,7 +128,12 @@ pub fn heal_idle() {
             heal.0 += 1;
             heal.1 += moved;
             if moved != 0 { forget_stats(None); }
-            if done { sex_pdx::serial_record!("[files.fs.healed] steps={} moved={}", heal.0, heal.1); }
+            if done {
+                sex_pdx::serial_record!("[files.fs.healed] steps={} moved={}", heal.0, heal.1);
+                if fs.version() == 1 && fs.misplaced() == 0 {
+                    settle_format(fs);
+                }
+            }
             else if heal.0.is_power_of_two() { sex_pdx::serial_record!("[files.fs.heal.progress] steps={} moved={} misplaced_at_mount={}", heal.0, heal.1, found); }
         }
         Err(e) => {
@@ -288,6 +293,7 @@ pub(crate) mod ahead {
             }
             (*core::ptr::addr_of_mut!(TRACKER)).reset();
         }
+        super::image_cache::clear();
     }
 
     /// Coherently invalidates cached data blocks overlapping `[offset, offset + size)`
@@ -369,6 +375,87 @@ pub(crate) mod ahead {
             }
         }
         Ok(outcome)
+    }
+}
+
+/// Bounded in-RAM LRU cache of recently launched ELF program images (`/bin/*` and
+/// disk program store). Sized from `sexfiles`'s grown service arena so it never
+/// allocates on the 128 KiB fixed ELF heap or under memory pressure.
+pub(crate) mod image_cache {
+    use crate::program_cache::{budget_for_heap, ProgramCache};
+
+    static mut PROGRAM_CACHE: Option<ProgramCache> = None;
+
+    fn ensure_cache() -> &'static mut ProgramCache {
+        unsafe {
+            let slot = &mut *core::ptr::addr_of_mut!(PROGRAM_CACHE);
+            if slot.is_none() {
+                let usage = sex_rt::heap_usage();
+                let arena_grown = super::HEAP_GROWN;
+                let pressure = sex_pdx::program_memory::pressure();
+                let max_bytes = budget_for_heap(usage.total, usage.free, arena_grown, pressure);
+                let cache = ProgramCache::new(max_bytes);
+                sex_pdx::serial_record!(
+                    "[files.program_cache.init] max_bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
+                    max_bytes,
+                    arena_grown as u8,
+                    usage.total,
+                    usage.free,
+                    pressure
+                );
+                *slot = Some(cache);
+            }
+            slot.as_mut().unwrap()
+        }
+    }
+
+    pub fn get_path(path: &[u8], out: &mut [u8]) -> Option<Result<usize, ()>> {
+        ensure_cache().get_path(path, out)
+    }
+
+    pub fn put_path(path: &[u8], data: &[u8]) {
+        if sex_pdx::program_memory::pressure() > 0 {
+            clear();
+            return;
+        }
+        let _ = ensure_cache().put_path(path, data);
+    }
+
+    pub fn get_store(
+        name: [u64; 2],
+        expected_len: u32,
+        expected_hash: u64,
+        out: &mut [u8],
+    ) -> Option<Result<usize, ()>> {
+        ensure_cache().get_store(name, expected_len, expected_hash, out)
+    }
+
+    pub fn put_store(name: [u64; 2], hash: u64, data: &[u8]) {
+        if sex_pdx::program_memory::pressure() > 0 {
+            clear();
+            return;
+        }
+        let _ = ensure_cache().put_store(name, hash, data);
+    }
+
+    /// Invalidates any cached VFS program image at `path` (or nested under `path/`).
+    /// Never triggers lazy initialization.
+    pub fn invalidate_path(path: &[u8]) {
+        unsafe {
+            if let Some(cache) = (*core::ptr::addr_of_mut!(PROGRAM_CACHE)).as_mut() {
+                let _ = cache.invalidate_path(path);
+            }
+        }
+    }
+
+    /// Drops all cached program images (e.g. on OTA, remount, or memory pressure).
+    /// Never triggers lazy initialization.
+    pub fn clear() {
+        unsafe {
+            if let Some(cache) = (*core::ptr::addr_of_mut!(PROGRAM_CACHE)).as_mut() {
+                cache.clear();
+            }
+        }
     }
 }
 /// File data a sequential reader keeps in the block buffer: one long device read (up to
@@ -825,16 +912,33 @@ static mut NEEDS_MEDIA_SEED: bool = false;
 /// the disk after that, so the file is made only once both boot slots carry format 2.
 const UPGRADE_MARK: &[u8] = b"/system/sexfs.upgrade";
 
-/// Right after mounting: a format 1 disk is upgraded when asked (UPGRADE_MARK); a format 2
-/// disk whose last commit could not vouch for its free-space map (so the mount walked the
+/// Right after mounting: a clean format 1 disk is upgraded automatically in place to
+/// format 2 (`FLAG_MAP`) so subsequent mounts load the persisted free-space map in a few
+/// batched `read_run` commands instead of walking the entire B+tree. A format 2 disk
+/// whose last commit could not vouch for its free-space map (so the mount walked the
 /// tree) saves the map it found now, so the next start reads it instead.
 fn settle_format(fs: &mut Fs<'static, Disk>) {
     if fs.version() == 1 {
-        if fs.open(UPGRADE_MARK).is_err() { return; }
-        let done = fs.upgrade().and_then(|_| fs.remove_path(UPGRADE_MARK)).and_then(|_| fs.commit());
+        if fs.misplaced() != 0 {
+            sex_pdx::serial_record!("[files.fs.upgrade.deferred] misplaced={}", fs.misplaced());
+            return;
+        }
+        let had_mark = fs.open(UPGRADE_MARK).is_ok();
+        let done = fs
+            .upgrade()
+            .and_then(|_| if had_mark { fs.remove_path(UPGRADE_MARK) } else { Ok(()) })
+            .and_then(|_| fs.commit());
         match done {
-            Ok(()) => sex_pdx::serial_record!("[files.fs.upgraded] format={} free={}", fs.version(), fs.statfs().free),
-            Err(e) => { let _ = fs.rollback(); sex_pdx::serial_record!("[files.fs.upgrade.failed] error={:?}", e); }
+            Ok(()) => sex_pdx::serial_record!(
+                "[files.fs.upgraded] format={} generation={} free={}",
+                fs.version(),
+                fs.statfs().generation,
+                fs.statfs().free
+            ),
+            Err(e) => {
+                let _ = fs.rollback();
+                sex_pdx::serial_record!("[files.fs.upgrade.failed] error={:?}", e);
+            }
         }
         return;
     }
@@ -918,6 +1022,7 @@ fn seed_bin_from_media(fs: &mut Fs<'static, Disk>) -> usize {
         });
         match wrote {
             Ok(bytes) if fs.commit().is_ok() => {
+                image_cache::invalidate_path(full_path);
                 seeded += 1;
                 seeded_bytes += bytes;
             }
@@ -1292,7 +1397,13 @@ fn confine(binding: &Binding, path: &[u8], out: &mut [u8; w::PATH_BYTES]) -> Opt
         // (Observe/Dev/FullControl), and F12 kill switch, and needs full `@/` access to
         // deploy `/bin/*` binaries and configs unattended when launched from Spotlight.
         let tether_sys = binding.system && root == b"/data/tether";
-        let granted = own || tether_sys || binding.args[..binding.args_len].split(|b| *b == b' ').chain(binding.picked[..binding.picked_len].split(|b| *b == b' ')).filter(|t| t.len() > 1 && t[0] == b'@').any(|token| {
+        // System-installed Settings (tatami) manages `/system/app-permissions.cfg`
+        // for live per-app Spotlight network overrides.
+        let settings_perms = binding.system
+            && root == b"/data/tatami"
+            && (path == b"@/system/app-permissions.cfg"
+                || w::saving::is_saving_of(path, b"@/system/app-permissions.cfg"));
+        let granted = own || tether_sys || settings_perms || binding.args[..binding.args_len].split(|b| *b == b' ').chain(binding.picked[..binding.picked_len].split(|b| *b == b' ')).filter(|t| t.len() > 1 && t[0] == b'@').any(|token| {
             token == path || path.starts_with(token) && (token.ends_with(b"/") || path[token.len()] == b'/')
                 // A run given one file may replace it whole (`w::saving`): the bytes go
                 // beside it under its saving name first.
@@ -2037,6 +2148,9 @@ fn lock(fs: &mut Fs<'static, Disk>, index: usize, program: Option<usize>, word: 
 /// One path waiting for Shell to ask for it, and the ticket that names it.
 static mut PREPARED: ([u8; w::PATH_BYTES], usize, u32) = ([0; w::PATH_BYTES], 0, 0);
 static mut PREPARED_ARGS: ([u8; w::ARGS_MAX], usize) = ([0; w::ARGS_MAX], 0);
+/// When the waiting ticket was prepared, and how long another program's PREPARE waits for it.
+static mut PREPARED_AT: u64 = 0;
+const TICKET_HOLD_MS: u64 = 10_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TicketOwner { target: u32, task: u32 }
 /// All program tickets have an exact owner. None is reserved for trusted Spindle.
@@ -2077,6 +2191,15 @@ fn read_program(path: &[u8], image: &mut [u8], remember: bool) -> Program {
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     if matches!(state, State::Untried) { *state = bring_up(); }
     let State::Ready(fs) = state else { return Program::Absent };
+    match image_cache::get_path(path, image) {
+        Some(Ok(size)) => {
+            if remember { loaded(path); }
+            sex_pdx::serial_record!("[files.program.file] bytes={} cached=1", size);
+            return Program::Loaded(size as u32);
+        }
+        Some(Err(())) => return Program::Failed(store::TOO_LARGE),
+        None => {}
+    }
     let st = match fs.open(path) {
         Ok(st) => st,
         Err(Error::NotFound | Error::NotDir) => return Program::Absent,
@@ -2094,6 +2217,7 @@ fn read_program(path: &[u8], image: &mut [u8], remember: bool) -> Program {
             Err(_) => return Program::Failed(store::IO),
         }
     }
+    image_cache::put_path(path, &image[..size]);
     if remember { loaded(path); }
     sex_pdx::serial_record!("[files.program.file] bytes={}", size);
     Program::Loaded(size as u32)
@@ -2212,10 +2336,12 @@ pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[
             Ok(used as u32)
         }
         w::MKDIR => { fs.mkdir(path, now)?; settle(fs)?; Ok(0) }
-        w::CREATE => { fs.create(path, now)?; settle(fs)?; Ok(0) }
-        w::REMOVE => { crate::versions::follow_remove(fs, path)?; fs.remove_path(path)?; settle(fs)?; Ok(0) }
+        w::CREATE => { image_cache::invalidate_path(path); fs.create(path, now)?; settle(fs)?; Ok(0) }
+        w::REMOVE => { image_cache::invalidate_path(path); crate::versions::follow_remove(fs, path)?; fs.remove_path(path)?; settle(fs)?; Ok(0) }
         w::RENAME => {
             let split = path.iter().position(|b| *b == 0).ok_or(Error::Name)?;
+            image_cache::invalidate_path(&path[..split]);
+            image_cache::invalidate_path(&path[split + 1..]);
             fs.rename(&path[..split], &path[split + 1..])?;
             crate::versions::follow_rename(fs, &path[..split], &path[split + 1..], now)?;
             settle(fs)?;
@@ -2237,6 +2363,7 @@ pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[
                 let want = data.len().min(w::DATA_MAX);
                 crate::versions::read(fs, path, &name[..len], r.offset, &mut data[..want])
             } else {
+                image_cache::invalidate_path(path);
                 let done = crate::versions::set(fs, path, &name[..len], r.offset, now)?;
                 sex_pdx::serial_record!("[files.version.set] op={} path={} version={}", r.offset, core::str::from_utf8(path).unwrap_or("?"), core::str::from_utf8(&name[..len]).unwrap_or("?"));
                 Ok(done)
@@ -2245,6 +2372,8 @@ pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[
         w::MOVE_IF_ID => {
             if r.length != 0 { return Err(Error::Name); }
             let split = path.iter().position(|b| *b == 0).ok_or(Error::Name)?;
+            image_cache::invalidate_path(&path[..split]);
+            image_cache::invalidate_path(&path[split + 1..]);
             fs.move_file_if_id(&path[..split], &path[split + 1..], r.offset)?;
             fs.commit()?;
             Ok(0)
@@ -2267,12 +2396,13 @@ pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[
             let own = unsafe { &mut *core::ptr::addr_of_mut!(OWN) };
             if total > data.len() || total > own.len() { return Err(Error::TooBig); }
             let st = fs.open(path)?;
+            image_cache::invalidate_path(path);
             own[..total].copy_from_slice(&data[..total]);
             // sexfs ends the write short after progress, as Linux does, so the counted
             // prefix commits with the rest.
             Ok(fs.write(st.id, r.offset, &own[..total], now)? as u32)
         }
-        w::TRUNCATE => { let st = fs.open(path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
+        w::TRUNCATE => { image_cache::invalidate_path(path); let st = fs.open(path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
         w::SET_TIME => { let st = fs.open(path)?; fs.set_mtime(st.id, r.offset)?; settle(fs)?; Ok(0) }
         w::SYNC => { fs.commit()?; Ok(0) }
         w::STATFS => {
@@ -2310,6 +2440,21 @@ fn prepare(fs: *mut Fs<'static, Disk>, r: w::Request, path: &[u8], data: &mut [u
         None
     };
     let prepared = unsafe { &mut *core::ptr::addr_of_mut!(PREPARED) };
+    // One ticket waits at a time. A newer PREPARE used to replace it, so of two programs
+    // starting children at once (a parallel build) the first was told "No program by that
+    // name". Another program's PREPARE now hears UNAVAILABLE and asks again (sex-std does)
+    // until Shell has read the waiting ticket, or its preparer has left it for TICKET_HOLD_MS.
+    // The preparer itself may replace its own ticket; Spindle (no owner) always may.
+    let now = sex_pdx::get_ticks();
+    let (waiting_owner, waiting_row) = unsafe { (PREPARED_OWNER, PREPARED_LAUNCHER.1) };
+    let row = unsafe { *core::ptr::addr_of!(PREPARING_ROW) };
+    if prepared.1 != 0 && owner.is_some() && (waiting_owner != owner || waiting_row != row)
+        && now.saturating_sub(unsafe { PREPARED_AT }) < TICKET_HOLD_MS {
+        unsafe { *core::ptr::addr_of_mut!(PREPARING_FOR) = None; *core::ptr::addr_of_mut!(PREPARING_ROW) = None; }
+        // The wire status for this error is w::UNAVAILABLE.
+        return Err(Error::Unformatted);
+    }
+    unsafe { PREPARED_AT = now; }
     prepared.0[..path.len()].copy_from_slice(path);
     prepared.1 = path.len();
     // Arguments travel with the path, after it in the data area.
@@ -2364,6 +2509,7 @@ pub fn replace_own(path: &[u8], data: &[u8]) -> bool {
     let done = (|| -> Result<(), Error> {
         if !folder.is_empty() && fs.open(folder).is_err() { fs.mkdir(folder, 0)?; }
         let id = match fs.open(path) { Ok(st) => st.id, Err(_) => fs.create(path, 0)? };
+        image_cache::invalidate_path(path);
         fs.truncate(id, 0, 0)?;
         let mut at = 0;
         while at < data.len() { at += fs.write(id, at as u64, &data[at..], 0)?; }
@@ -2397,6 +2543,7 @@ pub fn write_own_at(path: &[u8], at: u64, data: &[u8]) -> bool {
     let done = (|| -> Result<(), Error> {
         let st = fs.open(path)?;
         if st.size != at { return Err(Error::Stale); }
+        image_cache::invalidate_path(path);
         let mut k = 0;
         while k < data.len() { k += fs.write(st.id, at + k as u64, &data[k..], 0)?; }
         fs.commit()
@@ -2408,6 +2555,7 @@ pub fn write_own_at(path: &[u8], at: u64, data: &[u8]) -> bool {
 pub fn remove_own(path: &[u8]) {
     let State::Ready(fs) = (unsafe { &mut *core::ptr::addr_of_mut!(STATE) }) else { return };
     if writes_pending() { commit_writes(fs); }
+    image_cache::invalidate_path(path);
     if fs.remove_path(path).and_then(|_| fs.commit()).is_err() { let _ = fs.rollback(); }
     forget_stats(None);
 }

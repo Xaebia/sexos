@@ -92,6 +92,7 @@ pub static COMMANDS: &[Signature] = &[
     sig("fg", "[job]", "Bring a background job to the front and wait for it", "system", &[], S::Atoms, K::None, false),
     sig("bg", "[job]", "Resume a stopped background job", "system", &[], S::Atoms, K::None, false),
     sig("kill", "<job>", "Stop a background job", "system", &[], S::Atoms, K::None, false),
+    sig("sv", "[status|enable|disable|up|down|restart|boot-plan|doctor|fix|config] [name]", "Manage SexOS runit-style services and startup apps (/system/sv.cfg)", "system", &[f("force", Some('f'), false, "override critical boot service guard")], S::Atoms, K::None, false),
     sig("date now", "", "The current date and time", "system", &[], S::Atoms, K::None, true),
     // Filters.
     sig("where", "<condition>", "Keep the rows where the condition holds: where size > 1mb and name =~ rs", "filters", &[], S::Condition, K::Column, true),
