@@ -119,6 +119,15 @@ def main():
         r = host('push-server', 'sexbell', str(ROOT / 'iso_root/servers/sexbell'), '--wait', '90')
         assert r.returncode == 0 and 'hotswap: ok sexbell' in r.stdout, (r.returncode, r.stdout[-800:], r.stderr[-400:])
         report['hotswap'] = re.search(r'hotswap: ok [^\n]*', r.stdout)[0]
+        # pull-file brings a file back whole: several chunks, checksum checked by the host.
+        sample = logs / 'pull-sample.bin'
+        sample.write_bytes(os.urandom(100_000))
+        r = host('push-file', str(sample), 'pull-check.bin', '--wait', '90')
+        assert r.returncode == 0, (r.stdout[-600:], r.stderr[-400:])
+        back = logs / 'pull-back.bin'
+        r = host('pull', 'pull-check.bin', str(back), '--wait', '60')
+        assert r.returncode == 0 and back.read_bytes() == sample.read_bytes(), (r.stdout[-600:], r.stderr[-400:])
+        report['pull_bytes'] = back.stat().st_size
         # The swapped Bell is one of the services that must forget a program's run before
         # its row is free again: after the swap a program opens, its window closes, the
         # row is released, and the same again.
