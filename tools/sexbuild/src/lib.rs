@@ -13,6 +13,7 @@ pub mod iso9660;
 pub mod json;
 pub mod limine_bios;
 pub mod limine_hdd_data;
+pub mod orchestrator;
 pub mod os;
 pub mod parity;
 pub mod pipeline_guard;

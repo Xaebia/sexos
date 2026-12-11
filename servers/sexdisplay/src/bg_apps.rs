@@ -19,6 +19,10 @@ const SHELL_PD: u32 = 3;
 
 static mut RX: Receiver = Receiver::new();
 
+pub fn is_open() -> bool {
+    unsafe { (*core::ptr::addr_of!(RX)).shown.overlay != OverlayKind::None }
+}
+
 pub fn receive(caller: u32, a0: u64, a1: u64, a2: u64) -> bool {
     if caller != SHELL_PD {
         return false;
