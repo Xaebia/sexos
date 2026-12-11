@@ -21,7 +21,7 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
-    ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', '155eaf046ab5ec440de6e627e364c805faea244eb309ea1e3d75abda947179a5'),  # power.rs gains the AUDIO_USE right and audio_use(); no wait change, 2026-12-10
+    ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', '3c9a306c0fa45de5a12d9cda9686d22b7f40af26eea72d95c14d68baaac7da24'),  # power.rs gains the AUDIO_USE right and audio_use(); no wait change, 2026-12-11
 
     ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # power.rs adds BACKLIGHT_SET_PERCENT constant for absolute backlight percent; no wait or blocking change, 2026-12-09
 
