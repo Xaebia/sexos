@@ -728,7 +728,7 @@ def is_doc_referenced_by_code(repo_root: Path, rel_path: str) -> bool:
     if not basename:
         return False
     proc = subprocess.run(
-        ["git", "grep", "-q", "-F", "-e", basename, "--", ".", ":!docs", ":!*.md"],
+        ["git", "grep", "-q", "-F", "-e", basename, "--", ".", ":!docs", ":!*.md", ":!scripts/tests"],
         cwd=repo_root,
         capture_output=True,
         check=False,
