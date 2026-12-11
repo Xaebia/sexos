@@ -24,6 +24,9 @@ PINS = (
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:372de64a34c16989a1e1f4e02841647f1d6adca637e5cce5b56335a0ce4a635a'),  # SLOT_LINEN constant removed with the Linen service (no wait change), 2026-12-05
 
     ('timed', 'kernel/src/init.rs', 'fn-v1:8ab7c22dd8852fd3034b1b6891aa838510d6998d3182a13edcd5f3fdb6c80b10'),  # Linen no longer spawned, routed or given observer grants (no wait change), 2026-12-05
+    ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # power.rs adds BACKLIGHT_SET_PERCENT constant for absolute backlight percent; no wait or blocking change, 2026-12-09
+
+    ('observer', 'kernel/src/service_restart.rs', '1012a6dd88daadf52f48a92c2f087d6ba0f974612fa6300395fa9948a7d0d69b'),  # zero-skipping pristine capture and 2 MiB PT walk (no observer/locking change), 2026-12-08
     ('timed', 'servers/sexnet/src/main.rs', '28846127f1d3e1a5993a30915ccff50b6b0f73834e8892b30bd1df51d8cc6046'),  # put wired PCI NIC into D3hot when Wi-Fi takes IP transport and restore D0 on drop; receive loop and two-tick envelope unchanged (#1335), 2026-12-08
 
     ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # merge of master (A14 s2idle) into the hybrid graphics broker; no new blocking wait, 2026-12-06

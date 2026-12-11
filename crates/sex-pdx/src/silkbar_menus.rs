@@ -29,6 +29,12 @@ pub const FLAG_MUTED: u8 = 1 << 2;
 pub const FLAG_ON_AC: u8 = 1 << 3;
 pub const FLAG_CHARGING: u8 = 1 << 4;
 pub const FLAG_GROUPED: u8 = 1 << 5;
+/// SilkBarContext-specific flags (disjoint from WindowContext):
+/// - bit 0: SilkBar auto-hide enabled
+/// - bit 1: `FLAG_FLOATING` (windows float freely)
+/// - bit 2: Classic window title bars enabled (`false` = Compact borderless)
+pub const FLAG_SILKBAR_AUTOHIDE: u8 = 1 << 0;
+pub const FLAG_TITLE_BARS: u8 = 1 << 2;
 pub const FLAG_PROFILE_SHIFT: u8 = 6;
 pub const FLAG_PROFILE_MASK: u8 = 0b11 << FLAG_PROFILE_SHIFT;
 
@@ -58,6 +64,8 @@ pub enum MenuKind {
     DesktopContext = 10,
     /// Right-click context menu on window titlebar.
     WindowContext = 11,
+    /// Right-click context menu on the top SilkBar.
+    SilkBarContext = 12,
 }
 
 impl MenuKind {
@@ -74,6 +82,7 @@ impl MenuKind {
             9 => Some(Self::ClockPopover),
             10 => Some(Self::DesktopContext),
             11 => Some(Self::WindowContext),
+            12 => Some(Self::SilkBarContext),
             _ => None,
         }
     }
@@ -114,6 +123,7 @@ impl MenuKind {
             Self::VolumePopover => 264,
             Self::DesktopContext => 216,
             Self::WindowContext => 240,
+            Self::SilkBarContext => 252,
         }
     }
 }
@@ -212,6 +222,9 @@ pub enum MenuAction {
     ForceQuitApps,
     LockScreen,
     QuitApp,
+    ToggleSilkbarAutohide,
+    ToggleWindowTitleBars,
+    ToggleWindowsFloat,
 }
 
 impl MenuAction {
@@ -264,6 +277,9 @@ impl MenuAction {
             Self::ForceQuitApps => "force_quit_apps",
             Self::LockScreen => "lock_screen",
             Self::QuitApp => "quit_app",
+            Self::ToggleSilkbarAutohide => "toggle_silkbar_autohide",
+            Self::ToggleWindowTitleBars => "toggle_window_title_bars",
+            Self::ToggleWindowsFloat => "toggle_windows_float",
         }
     }
 
@@ -376,6 +392,7 @@ impl MenuState {
             MenuKind::ClockPopover => 5,
             MenuKind::DesktopContext => 6,
             MenuKind::WindowContext => 13,
+            MenuKind::SilkBarContext => 4,
         }
     }
 
@@ -489,6 +506,32 @@ impl MenuState {
             (MenuKind::WindowContext, 10) => RowSpec::item("Move to Space 5", MenuAction::MoveToSpace(4)).active(self.active_space == 4),
             (MenuKind::WindowContext, 11) => RowSpec::item("Minimize", MenuAction::MinimizeWindow).sep(),
             (MenuKind::WindowContext, 12) => RowSpec::item("Close Window", MenuAction::CloseWindow).key("Super+W").sep().danger(),
+
+            // Top SilkBar right-click context menu
+            (MenuKind::SilkBarContext, 0) => {
+                let on = self.flags & FLAG_SILKBAR_AUTOHIDE != 0;
+                RowSpec::item("Auto-Hide SilkBar", MenuAction::ToggleSilkbarAutohide)
+                    .key(if on { "ON" } else { "OFF" })
+                    .active(on)
+            }
+            (MenuKind::SilkBarContext, 1) => {
+                let classic = self.flags & FLAG_TITLE_BARS != 0;
+                RowSpec::item(
+                    if classic { "Window Style: Classic" } else { "Window Style: Compact" },
+                    MenuAction::ToggleWindowTitleBars,
+                )
+                .sep()
+            }
+            (MenuKind::SilkBarContext, 2) => {
+                let float_mode = self.floating();
+                RowSpec::item(
+                    if float_mode { "Window Mode: Float Freely" } else { "Window Mode: Auto-Tile" },
+                    MenuAction::ToggleWindowsFloat,
+                )
+            }
+            (MenuKind::SilkBarContext, 3) => {
+                RowSpec::item("Desktop Settings...", MenuAction::DisplaySettings).sep()
+            }
 
             _ => return None,
         })
@@ -853,5 +896,54 @@ impl Controller {
                 _ => PressResult::Inside,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod silkbar_context_tests {
+    use super::*;
+
+    #[test]
+    fn silkbar_context_menu_wire_rows_and_press() {
+        let mut st = MenuState::new(MenuKind::SilkBarContext, 240, 32);
+        st.flags = FLAG_SILKBAR_AUTOHIDE | FLAG_FLOATING; // Auto-Hide ON, Compact (title_bars=0), Float Freely
+        let (w0, w1) = st.wire();
+        let dec = MenuState::decode(w0, w1).expect("decode SilkBarContext");
+        assert_eq!(dec.kind, MenuKind::SilkBarContext);
+        assert_eq!(dec.row_count(), 4);
+
+        let r0 = dec.row(0).unwrap();
+        assert_eq!(r0.label, "Auto-Hide SilkBar");
+        assert_eq!(r0.shortcut, "ON");
+        assert!(r0.active);
+        assert_eq!(r0.action, MenuAction::ToggleSilkbarAutohide);
+
+        let r1 = dec.row(1).unwrap();
+        assert_eq!(r1.label, "Window Style: Compact");
+        assert_eq!(r1.action, MenuAction::ToggleWindowTitleBars);
+
+        let r2 = dec.row(2).unwrap();
+        assert_eq!(r2.label, "Window Mode: Float Freely");
+        assert_eq!(r2.action, MenuAction::ToggleWindowsFloat);
+
+        let r3 = dec.row(3).unwrap();
+        assert_eq!(r3.label, "Desktop Settings...");
+        assert_eq!(r3.action, MenuAction::DisplaySettings);
+
+        // Verify flipped flags.
+        st.flags = FLAG_TITLE_BARS; // Auto-Hide OFF, Classic, Auto-Tile
+        assert_eq!(st.row(0).unwrap().shortcut, "OFF");
+        assert!(!st.row(0).unwrap().active);
+        assert_eq!(st.row(1).unwrap().label, "Window Style: Classic");
+        assert_eq!(st.row(2).unwrap().label, "Window Mode: Auto-Tile");
+
+        // Verify controller click on row 0 dispatches ToggleSilkbarAutohide and closes.
+        let mut ctrl = Controller::new();
+        ctrl.open(dec);
+        let layout = Layout::new(&dec, 1920, 1080, 1).unwrap();
+        let (rx, ry, rw, rh) = layout.row_rect(0);
+        let res = ctrl.press((rx + rw / 2) as i32, (ry + rh / 2) as i32, 1920, 1080, 1);
+        assert_eq!(res, PressResult::Action { action: MenuAction::ToggleSilkbarAutohide, closed: true });
+        assert!(!ctrl.is_open());
     }
 }

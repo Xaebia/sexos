@@ -419,9 +419,12 @@ pub(crate) unsafe fn clear_focus_if_dead() {
         }
         let z_order = [SURFACE_ID_QUIL, SURFACE_ID_MESH, SURFACE_ID_COLLAR, SURFACE_ID_BELL_PLACEHOLDER, SURFACE_ID_TEST4,
                        SURFACE_ID_TEST3, SURFACE_ID_STATIC, SURFACE_ID_APP];
+        let quiet = sex_pdx::display_boot::quiet_desktop();
         let mut found = false;
         for &sid in &z_order {
             if sid == focused { continue; }
+            if quiet && sid == SURFACE_ID_QUIL { continue; }
+            if frame_for_surface(sid).is_some_and(|fid| frame_is_minimized(fid)) { continue; }
             if surface_is_alive(sid) && surface_is_lifecycle_focusable(sid) {
                 if try_set_focus(sid) {
                     found = true;

@@ -126,7 +126,7 @@ pub(crate) unsafe fn launcher_command(name: &str) -> bool {
     let modern = match name {
         "Desktop Overview" | "Open Atlas" => Some(overview_toggle()),
         "Notifications" | "Open Bell" => Some(notify_center_glue::toggle()),
-        "Kaleidoscope" | "Open Kaleidoscope" | "Open Browser" => Some(spotlight_glue::start_program("kaleidoscope")),
+        "Kaleidoscope" | "Open Kaleidoscope" | "Open Browser" => Some(spotlight_glue::start_program(config_watch::default_browser())),
         "Open Mesh" => Some(spotlight_glue::start_program("mesh") || open_mesh_in_active_scene()),
         "Open Loom" => Some(open_loom()),
         "Open Collar" => Some(spotlight_glue::start_program("tatami")),

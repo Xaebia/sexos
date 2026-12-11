@@ -11,6 +11,8 @@ pub mod ipc_recv;
 pub mod sched;
 pub mod pagefault;
 pub mod app_catalog;
+pub mod gpu_abi;
+pub mod app_permissions;
 pub mod gpu_choice;
 pub mod browser_sources;
 pub mod uiir;

@@ -1,0 +1,9 @@
+[package]
+name = "sex-ops"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SexOS Server Edition Engine 2: Unified Server Dashboard Workspace, /system/server.toml manifest, Kahn DAG supervisor, Denim/collar telemetry, embedded WebUI/REST/SSE & headless TUI"
+
+[lib]
+path = "src/lib.rs"

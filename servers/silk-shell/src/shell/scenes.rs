@@ -158,10 +158,17 @@ unsafe fn scene_label_token(scene_id: u8) -> [u8; ATLAS_LABEL_LEN] {
 }
 
 /// Tells Display whether to animate and, for a workspace switch, which side
-/// the next windows come from (-1 left, 1 right).
-pub(crate) unsafe fn motion_hint(dir: i8) {
+/// the next windows come from (-1 left, 1 right). Returns true when Display accepted it.
+pub(crate) unsafe fn motion_hint(dir: i8) -> bool {
     let (status, _) = pdx_call(SLOT_DISPLAY, sex_pdx::window_motion::OP_MOTION, MOTION_ON as u64, dir as u8 as u64, animations::motion_arg2());
     sex_pdx::serial_record!("[shell.motion] on={} dir={} status={:#x}", MOTION_ON as u8, dir, status);
+    status == 0
+}
+/// Applies `appearance.animations` from Settings live to Shell and Display.
+pub(crate) unsafe fn apply_animations_setting(on: bool) -> bool {
+    animations::set_enabled(on);
+    MOTION_ON = animations::motion();
+    motion_hint(0)
 }
 pub(crate) unsafe fn switch_scene(scene_idx: u8) {
     let idx = scene_idx.min(WORKSPACE_COUNT - 1);
