@@ -138,22 +138,23 @@ const LEGACY_STYLE_SUFFIXES: &[&str] = &[
     "black",
 ];
 
-/// Fold weight/slant-split legacy family names (e.g. `"Foo Light"`, `"Foo SemiBold"`)
-/// into their canonical family name (`"Foo"`).
-pub fn canonical_family_name(raw_family: &str) -> String {
+/// Zero-allocation variant of [`canonical_family_name`], returning the folded
+/// canonical family subslice directly from `raw_family`.
+pub fn canonical_family_slice(raw_family: &str) -> &str {
     let mut cur = raw_family.trim();
     loop {
-        let lower = cur.to_ascii_lowercase();
         let mut stripped = None;
         for suffix in LEGACY_STYLE_SUFFIXES {
-            if lower.ends_with(suffix) && cur.len() > suffix.len() {
+            if cur.len() > suffix.len() {
                 let split_at = cur.len() - suffix.len();
-                let prefix = &cur[..split_at];
-                if prefix.ends_with([' ', '-', '_']) {
-                    let candidate = prefix.trim_end_matches([' ', '-', '_']).trim();
-                    if !candidate.is_empty() {
-                        stripped = Some(candidate);
-                        break;
+                if cur.as_bytes()[split_at..].eq_ignore_ascii_case(suffix.as_bytes()) {
+                    let prefix = &cur[..split_at];
+                    if prefix.ends_with([' ', '-', '_']) {
+                        let candidate = prefix.trim_end_matches([' ', '-', '_']).trim();
+                        if !candidate.is_empty() {
+                            stripped = Some(candidate);
+                            break;
+                        }
                     }
                 }
             }
@@ -163,7 +164,13 @@ pub fn canonical_family_name(raw_family: &str) -> String {
             None => break,
         }
     }
-    String::from(cur)
+    cur
+}
+
+/// Fold weight/slant-split legacy family names (e.g. `"Foo Light"`, `"Foo SemiBold"`)
+/// into their canonical family name (`"Foo"`).
+pub fn canonical_family_name(raw_family: &str) -> String {
+    String::from(canonical_family_slice(raw_family))
 }
 
 /// A unified font family grouping all weight/width/italic variants under one name.
