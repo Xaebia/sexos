@@ -22,6 +22,9 @@ check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
     ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:05d0b0e3f7f2833591ff9eeef8d7feb210958631d8c27b26ac0bc902a8ba5d64'),  # full-screen pending check moved to its own yield/continue line before the idle check; same condition set, no new wait, 2026-12-10
+    ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into quieter GPU power log; no new wait, 2026-12-11
+
+    ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # fw dump logged only on change; no new wait, 2026-12-10
     ('timed', 'servers/sexnet/src/main.rs', 'f24b4c4fca9a81bb28b6c68b44c58305b51496fe2cac5df63377b9f9c179fe2d'),  # declare x9_dma_fast module in sexnet; receive loop and two-tick wait envelope unchanged, 2026-12-11
 
     ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # power.rs adds BACKLIGHT_SET_PERCENT constant for absolute backlight percent; no wait or blocking change, 2026-12-09
