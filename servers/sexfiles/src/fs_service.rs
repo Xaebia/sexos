@@ -2144,6 +2144,9 @@ fn lock(fs: &mut Fs<'static, Disk>, index: usize, program: Option<usize>, word: 
 /// One path waiting for Shell to ask for it, and the ticket that names it.
 static mut PREPARED: ([u8; w::PATH_BYTES], usize, u32) = ([0; w::PATH_BYTES], 0, 0);
 static mut PREPARED_ARGS: ([u8; w::ARGS_MAX], usize) = ([0; w::ARGS_MAX], 0);
+/// When the waiting ticket was prepared, and how long another program's PREPARE waits for it.
+static mut PREPARED_AT: u64 = 0;
+const TICKET_HOLD_MS: u64 = 10_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TicketOwner { target: u32, task: u32 }
 /// All program tickets have an exact owner. None is reserved for trusted Spindle.
@@ -2433,6 +2436,21 @@ fn prepare(fs: *mut Fs<'static, Disk>, r: w::Request, path: &[u8], data: &mut [u
         None
     };
     let prepared = unsafe { &mut *core::ptr::addr_of_mut!(PREPARED) };
+    // One ticket waits at a time. A newer PREPARE used to replace it, so of two programs
+    // starting children at once (a parallel build) the first was told "No program by that
+    // name". Another program's PREPARE now hears UNAVAILABLE and asks again (sex-std does)
+    // until Shell has read the waiting ticket, or its preparer has left it for TICKET_HOLD_MS.
+    // The preparer itself may replace its own ticket; Spindle (no owner) always may.
+    let now = sex_pdx::get_ticks();
+    let (waiting_owner, waiting_row) = unsafe { (PREPARED_OWNER, PREPARED_LAUNCHER.1) };
+    let row = unsafe { *core::ptr::addr_of!(PREPARING_ROW) };
+    if prepared.1 != 0 && owner.is_some() && (waiting_owner != owner || waiting_row != row)
+        && now.saturating_sub(unsafe { PREPARED_AT }) < TICKET_HOLD_MS {
+        unsafe { *core::ptr::addr_of_mut!(PREPARING_FOR) = None; *core::ptr::addr_of_mut!(PREPARING_ROW) = None; }
+        // The wire status for this error is w::UNAVAILABLE.
+        return Err(Error::Unformatted);
+    }
+    unsafe { PREPARED_AT = now; }
     prepared.0[..path.len()].copy_from_slice(path);
     prepared.1 = path.len();
     // Arguments travel with the path, after it in the data area.
