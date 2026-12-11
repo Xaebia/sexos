@@ -62,3 +62,8 @@ pub fn value(id: u16) -> i32 {
         None => sex_pdx::config::schema::key(id).map_or(0, |k| k.default),
     }
 }
+
+/// Whether the live settings table has been loaded from disk (e.g. Shell's boot query).
+pub fn is_loaded() -> bool {
+    unsafe { (*core::ptr::addr_of!(TABLE)).is_some() }
+}

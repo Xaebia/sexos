@@ -96,6 +96,7 @@ static mut STATUS:u64=0;static mut SENT:Vec<(u64,u64,[u64;3])>=Vec::new();static
 fn desktop_width()->i32{1280}fn desktop_height()->i32{800}
 unsafe fn hit_test_at(_:i32,_:i32)->HitTarget{WINNER}
 unsafe fn frame_for_surface(sid:u64)->Option<u32>{FRAME_ID}
+unsafe fn frame_has_top_bar(_:u32)->bool{true}
 unsafe fn get_surface_bounds(sid:u64)->Option<(i32,i32,u32,u32)>{BOUNDS}
 unsafe fn surface_is_alive(_:u64)->bool{ALIVE}
 unsafe fn is_tombstoned(_:u64)->bool{TOMBSTONED}

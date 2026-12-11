@@ -179,6 +179,17 @@ pub mod id {
     /// How dates, times and numbers are written: "same" as the language, or another
     /// language's conventions (English menus with German dates).
     pub const FORMATS: u16 = 63;
+    /// Show window title bars (1 = Classic bordered title bars, 0 = Compact borderless).
+    pub const WINDOW_TITLE_BARS: u16 = 64;
+    /// Float windows freely instead of auto-tiling (0 = tiled, 1 = free float).
+    pub const WINDOWS_FLOAT_FREELY: u16 = 65;
+    /// Master audio output mute (0 = unmuted, 1 = muted).
+    pub const MUTE: u16 = 66;
+    /// True (1) once the user explicitly edited `startup.programs` in Settings.
+    /// While 0, pre-existing disks with legacy `programs = []` still merge in `DEFAULT_STARTUP_MASK`.
+    pub const STARTUP_CUSTOMIZED: u16 = 67;
+    /// Auto-hide SilkBar (0 = always visible, 1 = collapse & reveal on top-edge hover for 2.5s).
+    pub const SILKBAR_AUTOHIDE: u16 = 68;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -186,8 +197,17 @@ pub mod id {
 /// `notifications.hidden`. Append-only, at most 31.
 pub const PROGRAMS: &[&str] = &[
     "jot", "loom", "mesh", "abacus", "gaze", "qupid", "vellum", "date", "quil", "gossip", "chastity",
-    "tether", "tailor", "swingers", "tatami", "sexshop", "kaleidoscope", "flash", "aftercare",
+    "tether", "tailor", "swingers", "tatami", "sexshop", "kaleidoscope", "flash", "aftercare", "spindle",
 ];
+/// Default bitmask for `startup.programs`: `tether` (index 11) and `spindle` (index 19),
+/// matching the apps the Shell starts at login by default so Settings reflects the truth.
+pub const DEFAULT_STARTUP_MASK: i32 = (1 << 11) | (1 << 19);
+/// Effective `startup.programs` bitmask: until the user explicitly edits Open at Login
+/// (`startup.customized == 1`), pre-existing disks that saved `programs = []` before
+/// `DEFAULT_STARTUP_MASK` existed still get `DEFAULT_STARTUP_MASK` merged in.
+pub const fn effective_startup_mask(raw_mask: i32, customized: bool) -> i32 {
+    if customized { raw_mask } else { raw_mask | DEFAULT_STARTUP_MASK }
+}
 /// The place of a program store name in [`PROGRAMS`].
 pub fn program_index(name: &[u8]) -> Option<usize> { PROGRAMS.iter().position(|p| p.as_bytes() == name) }
 
@@ -219,8 +239,13 @@ pub const VIDEO_PROGRAMS: &[&str] = &["qupid"];
 pub const AUDIO_PROGRAMS: &[&str] = &["qupid"];
 pub const PAGE_PROGRAMS: &[&str] = &["kaleidoscope"];
 
-/// The `open.*` setting for a file name, by its extension.
+/// The `open.*` setting for a URL or file name (by scheme or extension).
 pub fn kind_of(name: &[u8]) -> Option<u16> {
+    if name.len() >= 7 && name[..7].eq_ignore_ascii_case(b"http://")
+        || name.len() >= 8 && name[..8].eq_ignore_ascii_case(b"https://")
+    {
+        return Some(id::OPEN_PAGE);
+    }
     let dot = name.iter().rposition(|b| *b == b'.')?;
     let ext = &name[dot + 1..];
     let is = |list: &[&str]| list.iter().any(|e| e.as_bytes().eq_ignore_ascii_case(ext));
@@ -230,6 +255,18 @@ pub fn kind_of(name: &[u8]) -> Option<u16> {
         else if is(&["mp3", "ogg", "opus", "flac", "wav", "m4a", "aac"]) { id::OPEN_AUDIO }
         else if is(&["html", "htm", "svg"]) { id::OPEN_PAGE }
         else { return None })
+}
+
+/// Resolves `display.scale` (`0` = Automatic, `1`..=`3` = explicit 100%/200%/300%)
+/// to an effective integer UI scale factor (`1`..=`3`) for a screen of `width` pixels.
+/// Automatic resolves to `1` on 1080p/1440p (`width < 3200`) and `2` on 4K (`width >= 3200`).
+pub const fn resolve_display_scale(setting: i32, width: u32) -> u32 {
+    match setting {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        _ => if width >= 3200 { 2 } else { 1 },
+    }
 }
 
 impl Config {
@@ -249,8 +286,15 @@ impl Config {
     pub fn formats_language(&self) -> &'static str {
         match self.choice(id::FORMATS) { Some("same") | None => self.language(), Some(t) => t }
     }
+    /// Effective `startup.programs` bitmask, honouring [`id::STARTUP_CUSTOMIZED`].
+    pub fn effective_startup_mask(&self) -> i32 {
+        effective_startup_mask(self.value(id::STARTUP), self.value(id::STARTUP_CUSTOMIZED) != 0)
+    }
     /// True when the set `id` holds item `index` (false for any other kind of key).
     pub fn holds(&self, id: u16, index: usize) -> bool {
+        if id == id::STARTUP {
+            return index < 31 && (self.effective_startup_mask() >> index) & 1 == 1;
+        }
         matches!(key(id).map(|k| k.kind), Some(Kind::Set(_))) && index < 31 && self.value(id) >> index & 1 == 1
     }
 }
@@ -275,6 +319,9 @@ pub const KEYS: &[Key] = &[
     Key { id: id::CORNER_BOTTOM_RIGHT, name: "desktop.corner_bottom_right", label: "Bottom-right corner", kind: Kind::Choice(CORNER_ACTIONS), default: 0 },
     Key { id: id::WIDGETS, name: "desktop.widgets", label: "Clock, weather and system widgets on the desktop", kind: Kind::Bool, default: 0 },
     Key { id: id::WEATHER, name: "desktop.weather", label: "Weather widget (asks Open-Meteo about your clock's city)", kind: Kind::Bool, default: 1 },
+    Key { id: id::WINDOW_TITLE_BARS, name: "desktop.window_title_bars", label: "Window title bars (Classic or Compact)", kind: Kind::Bool, default: 1 },
+    Key { id: id::WINDOWS_FLOAT_FREELY, name: "desktop.windows_float_freely", label: "Float windows freely (off for auto-tiling)", kind: Kind::Bool, default: 0 },
+    Key { id: id::SILKBAR_AUTOHIDE, name: "desktop.silkbar_autohide", label: "Auto-hide SilkBar", kind: Kind::Bool, default: 0 },
     Key { id: id::SCALE, name: "display.scale", label: "Scale (0 automatic)", kind: int(0, 3), default: 0 },
     Key { id: id::LAYOUT, name: "keyboard.layout", label: "Keyboard layout", kind: Kind::Choice(LAYOUTS), default: 0 },
     Key { id: id::REPEAT_DELAY, name: "keyboard.repeat_delay_ms", label: "Repeat delay (ms)", kind: int(150, 1000), default: 400 },
@@ -292,6 +339,7 @@ pub const KEYS: &[Key] = &[
     Key { id: id::GESTURES, name: "pointer.gestures", label: "Three-finger swipes and pinch to zoom", kind: Kind::Bool, default: 1 },
     Key { id: id::MOUSE_SPEED, name: "pointer.mouse_speed", label: "Mouse tracking speed", kind: int(1, 20), default: 10 },
     Key { id: id::VOLUME, name: "sound.volume", label: "Volume (%)", kind: int(0, 100), default: 100 },
+    Key { id: id::MUTE, name: "sound.mute", label: "Mute output", kind: Kind::Bool, default: 0 },
     Key { id: id::ZONE, name: "time.zone", label: "Time zone", kind: Kind::Choice(ZONES), default: 0 },
     Key { id: id::NTP, name: "time.network_time", label: "Set time from the network", kind: Kind::Bool, default: 1 },
     Key { id: id::HOUR24, name: "time.hour24", label: "24-hour clock", kind: Kind::Bool, default: 1 },
@@ -315,7 +363,8 @@ pub const KEYS: &[Key] = &[
     Key { id: id::OPEN_VIDEO, name: "open.video", label: "Open videos with", kind: Kind::Choice(VIDEO_PROGRAMS), default: 0 },
     Key { id: id::OPEN_AUDIO, name: "open.audio", label: "Open music with", kind: Kind::Choice(AUDIO_PROGRAMS), default: 0 },
     Key { id: id::OPEN_PAGE, name: "open.page", label: "Open web pages with", kind: Kind::Choice(PAGE_PROGRAMS), default: 0 },
-    Key { id: id::STARTUP, name: "startup.programs", label: "Start at login", kind: Kind::Set(PROGRAMS), default: 0 },
+    Key { id: id::STARTUP, name: "startup.programs", label: "Start at login", kind: Kind::Set(PROGRAMS), default: DEFAULT_STARTUP_MASK },
+    Key { id: id::STARTUP_CUSTOMIZED, name: "startup.customized", label: "Startup apps customized", kind: Kind::Bool, default: 0 },
     Key { id: id::SHORTCUT_LAUNCHER, name: "shortcuts.launcher", label: "Launcher (Super+D)", kind: Kind::Choice(SHORTCUT_KEYS), default: 0 },
     Key { id: id::SHORTCUT_TERMINAL, name: "shortcuts.terminal", label: "Terminal (Super+Enter)", kind: Kind::Choice(SHORTCUT_KEYS), default: 0 },
     Key { id: id::SHORTCUT_OVERVIEW, name: "shortcuts.overview", label: "Overview (Super+W)", kind: Kind::Choice(SHORTCUT_KEYS), default: 0 },
@@ -665,10 +714,35 @@ mod tests {
         assert_eq!(c.program_for(b"film.mkv"), Some("qupid"));
         assert_eq!(c.program_for(b"song.flac"), Some("qupid"));
         assert_eq!(c.program_for(b"index.html"), Some("kaleidoscope"));
+        assert_eq!(c.program_for(b"https://example.com/docs"), Some("kaleidoscope"));
+        assert_eq!(c.program_for(b"HTTP://sexos.org"), Some("kaleidoscope"));
         assert_eq!(c.program_for(b"notes"), None);
         assert_eq!(c.program_for(b"archive.tar.gz"), None);
         c.set(id::OPEN_PDF, 1).unwrap();
         assert_eq!(c.program_for(b"report.pdf"), Some("kaleidoscope"));
+        c.set(id::OPEN_IMAGE, 1).unwrap();
+        assert_eq!(c.program_for(b"photo.png"), Some("kaleidoscope"));
+    }
+
+    #[test]
+    fn sound_mute_and_display_scale_resolve_and_round_trip() {
+        assert_eq!(resolve_display_scale(0, 1920), 1);
+        assert_eq!(resolve_display_scale(0, 2560), 1);
+        assert_eq!(resolve_display_scale(0, 3840), 2);
+        assert_eq!(resolve_display_scale(1, 3840), 1);
+        assert_eq!(resolve_display_scale(2, 1920), 2);
+        assert_eq!(resolve_display_scale(3, 3840), 3);
+
+        let mut c = Config::new();
+        assert_eq!(c.value(id::MUTE), 0);
+        c.set(id::MUTE, 1).unwrap();
+        let mut buf = [0u8; TEXT_MAX];
+        let n = c.write(&mut buf).unwrap();
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.contains("mute = true\n"), "{text}");
+        let mut d = Config::new();
+        assert_eq!(d.read(text.as_bytes()).invalid, 0);
+        assert_eq!(d.value(id::MUTE), 1);
     }
 
     #[test]
@@ -676,8 +750,31 @@ mod tests {
         assert!(PROGRAMS.len() <= 31);
         let mut c = Config::new();
         let mut buf = [0u8; TEXT_MAX];
+        let tether = program_index(b"tether").unwrap();
+        let spindle = program_index(b"spindle").unwrap();
+        assert_eq!(c.value(id::STARTUP), DEFAULT_STARTUP_MASK);
+        assert!(c.holds(id::STARTUP, tether) && c.holds(id::STARTUP, spindle));
         let n = c.write(&mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().contains("[startup]\nprograms = []\n"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().contains("[startup]\nprograms = [\"tether\", \"spindle\"]\n"));
+        // Legacy disk with `programs = []` and no `customized = true` still gets defaults merged in.
+        let mut legacy = Config::new();
+        assert_eq!(legacy.read(b"[startup]\nprograms = []\n").invalid, 0);
+        assert_eq!(legacy.value(id::STARTUP), 0);
+        assert_eq!(legacy.value(id::STARTUP_CUSTOMIZED), 0);
+        assert_eq!(legacy.effective_startup_mask(), DEFAULT_STARTUP_MASK);
+        assert!(legacy.holds(id::STARTUP, tether) && legacy.holds(id::STARTUP, spindle));
+        // Once the user explicitly customizes startup apps and unticks both, opt-out persists.
+        c.set(id::STARTUP_CUSTOMIZED, 1).unwrap();
+        c.set(id::STARTUP, 0).unwrap();
+        let n_empty = c.write(&mut buf).unwrap();
+        let empty_text = core::str::from_utf8(&buf[..n_empty]).unwrap();
+        assert!(empty_text.contains("[startup]\nprograms = []\ncustomized = true\n"), "{empty_text}");
+        let mut opted_out = Config::new();
+        assert_eq!(opted_out.read(empty_text.as_bytes()).invalid, 0);
+        assert_eq!(opted_out.value(id::STARTUP), 0);
+        assert_eq!(opted_out.value(id::STARTUP_CUSTOMIZED), 1);
+        assert_eq!(opted_out.effective_startup_mask(), 0);
+        assert!(!opted_out.holds(id::STARTUP, tether) && !opted_out.holds(id::STARTUP, spindle));
         let mesh = program_index(b"mesh").unwrap();
         c.set(id::STARTUP, 1 | 1 << mesh).unwrap();
         c.set(id::NOTIFY_HIDDEN, 1 << program_index(b"abacus").unwrap()).unwrap();
@@ -703,6 +800,28 @@ mod tests {
             full.set(k.id, v).unwrap();
         }
         assert!(full.write(&mut buf).is_some());
+    }
+
+    #[test]
+    fn window_mode_and_title_bars_round_trip() {
+        let mut c = Config::new();
+        assert_eq!(c.value(id::WINDOW_TITLE_BARS), 1);
+        assert_eq!(c.value(id::WINDOWS_FLOAT_FREELY), 0);
+        assert_eq!(c.value(id::SILKBAR_AUTOHIDE), 0);
+        c.set(id::WINDOW_TITLE_BARS, 0).unwrap();
+        c.set(id::WINDOWS_FLOAT_FREELY, 1).unwrap();
+        c.set(id::SILKBAR_AUTOHIDE, 1).unwrap();
+        let mut buf = [0u8; TEXT_MAX];
+        let n = c.write(&mut buf).unwrap();
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.contains("window_title_bars = false\n"), "{text}");
+        assert!(text.contains("windows_float_freely = true\n"), "{text}");
+        assert!(text.contains("silkbar_autohide = true\n"), "{text}");
+        let mut d = Config::new();
+        assert_eq!(d.read(text.as_bytes()).invalid, 0);
+        assert_eq!(d.value(id::WINDOW_TITLE_BARS), 0);
+        assert_eq!(d.value(id::WINDOWS_FLOAT_FREELY), 1);
+        assert_eq!(d.value(id::SILKBAR_AUTOHIDE), 1);
     }
 
     #[test]
