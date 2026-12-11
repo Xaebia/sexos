@@ -1,0 +1,13 @@
+[package]
+name = "sex-edge-server"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Runnable SexOS Server Edition Edge Daemon (HTTP reverse proxy, Multipass SSO gate, Headscale/DNS Admin JSON API, UDP DNS + mDNS listener)"
+
+[[bin]]
+name = "sex-edge"
+path = "src/main.rs"
+
+[dependencies]
+sex-edge = { path = "../../crates/sex-edge" }

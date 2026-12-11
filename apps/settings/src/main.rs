@@ -67,7 +67,25 @@ fn load() -> (Config, u64) {
 
 /// The Privacy page's program rows, from Files. Files lets this program, and no other,
 /// list grants and change the person's answers (`sex_pdx::package`).
+fn load_app_perms(window: &mut Window, gui: &mut GuiState) {
+    let mut buf = [0u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+    gui.app_perms = match sex_app::files::read(window, sex_pdx::app_permissions::CONFIG_PATH_AT, &mut buf) {
+        Ok(n) => sex_pdx::app_permissions::PermissionTable::parse(&buf[..n]),
+        Err(_) => sex_pdx::app_permissions::PermissionTable::new(),
+    };
+}
+
+fn save_app_perms(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &str) {
+    let mut buf = [0u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+    let n = gui.app_perms.serialize(&mut buf);
+    match sex_app::files::write(window, sex_pdx::app_permissions::CONFIG_PATH_AT, &buf[..n]) {
+        Ok(()) => m.say(notice),
+        Err(_) => m.say("Could not save Spotlight app permissions."),
+    }
+}
+
 fn load_grants(window: &mut Window, m: &mut Model, gui: &mut GuiState, rows: &mut [grants::Row; grants::ROWS_MAX]) -> usize {
+    load_app_perms(window, gui);
     let (status, report) = sex_app::files::package(window, pkg::GRANTS, b"", 0);
     let n = if status == sex_pdx::fs::OK { grants::parse(&report, rows) } else { 0 };
     let defaults = [m.values.value(sex_config::id::FIRST_RUN_NETWORK), m.values.value(sex_config::id::FIRST_RUN_MICROPHONE)];
@@ -677,6 +695,9 @@ fn show_setup(window: &mut Window, gui: &mut GuiState, s: &setup::Setup, status:
 }
 
 fn persist_setting(m: &mut Model, key_id: u16, value: i32, generation: &mut u64) -> bool {
+    if key_id == id::STARTUP && m.values.value(id::STARTUP_CUSTOMIZED) == 0 {
+        let _ = persist_setting(m, id::STARTUP_CUSTOMIZED, 1, generation);
+    }
     let result = settings::set(key_id, value);
     sex_pdx::serial_record!("[settings.set] key={} value={} status={}", key_id, value, result.err().unwrap_or(0));
     let ok = match result {
@@ -1364,7 +1385,11 @@ pub extern "C" fn _start() -> ! {
                                 }
                             }
                             UiAction::ToggleSetBit(kid, bit) => {
-                                let cur = m.values.value(kid);
+                                let cur = if kid == id::STARTUP {
+                                    m.values.effective_startup_mask()
+                                } else {
+                                    m.values.value(kid)
+                                };
                                 let next = cur ^ (1i32 << (bit as u32));
                                 persist_setting(&mut m, kid, next, &mut generation);
                             }
@@ -1425,6 +1450,51 @@ pub extern "C" fn _start() -> ! {
                                     load_grants(&mut window, &mut m, gui, &mut rows);
                                 }
                             }
+                            UiAction::ToggleAppNet(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        let next = !gui.app_perms.effective_network(name);
+                                        if gui.app_perms.set_net(name, next) {
+                                            save_app_perms(
+                                                &mut window,
+                                                &mut m,
+                                                gui,
+                                                if next {
+                                                    "Saved +net default for Spotlight launch (live immediately)."
+                                                } else {
+                                                    "Disabled +net for Spotlight launch (live immediately)."
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            UiAction::ResetAppNet(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        if gui.app_perms.clear_net(name) {
+                                            save_app_perms(
+                                                &mut window,
+                                                &mut m,
+                                                gui,
+                                                "Reset app to built-in Spotlight +net default.",
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             UiAction::StartPassword => {
                                 m.start_password();
                             }
@@ -1434,6 +1504,21 @@ pub extern "C" fn _start() -> ! {
                             UiAction::SaveAccountName => save_account_name(&mut m, gui),
                             UiAction::WinkAddPhone => wink_open(gui, &mut m),
                             UiAction::WinkClose => wink_close(&mut window, gui),
+                            UiAction::ResetCloseOverrides => {
+                                persist_setting(&mut m, id::CLOSE_KEEP, 0, &mut generation);
+                                persist_setting(&mut m, id::CLOSE_QUIT, 0, &mut generation);
+                                m.say("Reset all remembered close behaviors.");
+                            }
+                            UiAction::ResetCloseOverride(bit) => {
+                                if bit < 31 {
+                                    let mask = !(1i32 << (bit as u32));
+                                    let keep = m.values.value(id::CLOSE_KEEP) & mask;
+                                    let quit = m.values.value(id::CLOSE_QUIT) & mask;
+                                    persist_setting(&mut m, id::CLOSE_KEEP, keep, &mut generation);
+                                    persist_setting(&mut m, id::CLOSE_QUIT, quit, &mut generation);
+                                    m.say("Cleared remembered close behavior.");
+                                }
+                            }
                             UiAction::SetAvatarColour(c) => {
                                 let p = sex_config::account::Picture { colour: c, lips: gui.account.picture.lips };
                                 save_account_picture(&mut m, gui, p);
@@ -1513,11 +1598,7 @@ pub extern "C" fn _start() -> ! {
                             UiAction::ToggleDotfilesAutoSync => {
                                 gui.updates.config.auto_sync = !gui.updates.config.auto_sync;
                                 sex_pdx::serial_record!("[settings.dotfiles.autosync] enabled={}", gui.updates.config.auto_sync as u8);
-                                m.say(if gui.updates.config.auto_sync {
-                                    "Dotfiles auto-sync enabled (click Save Config to persist)."
-                                } else {
-                                    "Dotfiles auto-sync disabled (click Save Config to persist)."
-                                });
+                                let _ = save_dotfiles_config(&mut window, gui, &mut m);
                             }
                             UiAction::WifiScan => {
                                 let _ = wifi_rpc(sex_pdx::wifi_status::SCAN, 0, 0);
