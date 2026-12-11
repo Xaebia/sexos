@@ -17,6 +17,7 @@ pub mod fonts;
 pub mod keychain;
 pub mod text_field;
 pub mod doc;
+pub mod gpu_present;
 
 pub use text_field::{
     RichTextInput, TextFieldEvent, TextFieldPalette, TextFieldRect, TextMode,
@@ -138,6 +139,8 @@ pub struct Window {
     fullscreen: bool,
     /// Events that arrived while a file request waited for its answer.
     held: [Option<Event>; 16],
+    /// Zero-copy GPU compositor bridge (falls back to CPU `pixel_region` when unbound).
+    gpu_present: gpu_present::GpuPresenter,
 }
 
 /// The two pages of the window's pixel region (`sex_pdx::pixel_region`): Display shows
@@ -308,6 +311,7 @@ impl Window {
             size: (w as usize, h as usize),
             fullscreen: false,
             held: [const { None }; 16],
+            gpu_present: gpu_present::GpuPresenter::new(identity.target_pd, surface, w, h),
         };
         if !combined {
             // Safe fallback if combined open is refused: surface must be ours
@@ -363,11 +367,57 @@ impl Window {
         let n = (width * height).min(page.len());
         &mut page[..n]
     }
+    /// Inspect the window's zero-copy GPU presentation bridge.
+    pub fn gpu_presenter(&self) -> &gpu_present::GpuPresenter { &self.gpu_present }
+    /// Mutably access the window's zero-copy GPU presentation bridge (to configure
+    /// fullscreen direct-scanout eligibility, overlay state, or output dimensions).
+    pub fn gpu_presenter_mut(&mut self) -> &mut gpu_present::GpuPresenter { &mut self.gpu_present }
+    /// Bind a capability-shared VRAM surface to enable zero-copy GPU presentation.
+    pub fn bind_gpu_surface(
+        &mut self,
+        cap: gpu_present::GpuCapHandle,
+        format: gpu_present::PixelFormat,
+        stride_bytes: u32,
+    ) -> gpu_present::DirectScanoutTransition {
+        self.gpu_present.bind_vram_surface(cap, format, stride_bytes)
+    }
+    /// Unbind the GPU VRAM surface, returning to the CPU `pixel_region` present path.
+    pub fn unbind_gpu_surface(&mut self) -> gpu_present::DirectScanoutTransition {
+        self.gpu_present.unbind()
+    }
+    /// Record a window-local dirty rectangle for the next GPU presentation packet.
+    pub fn mark_dirty(&mut self, x: i32, y: i32, w: u32, h: u32) {
+        self.gpu_present.mark_dirty(gpu_present::RectI32::new(x, y, w, h));
+    }
+    /// Present the current frame via the zero-copy GPU bridge when a VRAM surface is
+    /// bound, or fall back cleanly to the existing CPU `pixel_region` path otherwise.
+    pub fn present_frame(&mut self, width: usize, height: usize) -> gpu_present::PresentPath {
+        let now = sex_pdx::get_ticks();
+        let path = self.gpu_present.prepare_present(width, height, now);
+        match path {
+            gpu_present::PresentPath::CpuFallback { width, height } => {
+                self.show_pixels_cpu(width, height);
+            }
+            gpu_present::PresentPath::GpuDirectScanout(pkt)
+            | gpu_present::PresentPath::GpuComposited(pkt) => {
+                // Keep Display lifecycle present sequence synchronized without CPU bitmap copy.
+                let flags = pkt.flags as u64;
+                call(SLOT_DISPLAY, lifecycle::OP_APP_PRESENT, self.surface, pkt.sequence, flags);
+            }
+        }
+        path
+    }
     /// Shows the finished [`Window::frame`].
     pub fn show_frame(&mut self, width: usize, height: usize) { self.show_pixels(width, height); }
     /// Shows the first `width` by `height` pixels painted in the window instead of its
     /// text. Display switches to that page; the next [`Window::pixels`] is the other.
+    /// When a GPU VRAM surface is bound via [`Window::bind_gpu_surface`], routes through
+    /// the zero-copy GPU bridge; otherwise uses the existing CPU `pixel_region` path.
     pub fn show_pixels(&mut self, width: usize, height: usize) {
+        let _ = self.present_frame(width, height);
+    }
+    /// Existing CPU `pixel_region` surface present path (used as automatic fallback).
+    fn show_pixels_cpu(&mut self, width: usize, height: usize) {
         use core::sync::atomic::Ordering::Relaxed;
         let page = self.target();
         call(SLOT_DISPLAY, sex_pdx::pixel_region::OP, self.surface, ((width as u64) << 32) | height as u64, page);
@@ -427,6 +477,7 @@ impl Window {
         if m.type_id == 0x202 {
             if let Some((w, h)) = sex_pdx::pixel_region::resize_decode(m.arg0, m.arg1, m.arg2) {
                 self.size = (w as usize, h as usize);
+                let _ = self.gpu_present.on_resize(w, h);
                 return Some(Event::Resize { width: w as usize, height: h as usize });
             }
             if let Some(enabled) = sex_pdx::fullscreen::decode_state(m.arg0, m.arg1, m.arg2) {

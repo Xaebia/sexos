@@ -6,6 +6,9 @@ use crate::*;
 /// the active scene. Returns the frame_id if created/found, or 0 if no slot.
 /// Does NOT change visibility or tiling — caller decides that.
 pub(crate) unsafe fn ensure_linen_frame() -> Option<u32> {
+    if hypr_ux::is_dormant_boot_frame(LINEN_FRAME_ID, sex_pdx::display_boot::quiet_desktop()) {
+        return None;
+    }
     // Check if Linen frame already exists.
     for f in FRAMES.iter() {
         if let Some(frame) = f {
@@ -221,6 +224,9 @@ unsafe fn linen_frame_id() -> Option<u32> {
 /// the active scene. Returns the frame_id if created/found, or 0 if no slot.
 /// Does NOT change visibility or tiling — caller decides that.
 pub(crate) unsafe fn ensure_quil_frame() -> Option<u32> {
+    if hypr_ux::is_dormant_boot_frame(QUIL_FRAME_ID, sex_pdx::display_boot::quiet_desktop()) {
+        return None;
+    }
     if APP_CUSTODY.iter().flatten().any(|e| (e.dead || e.close_pending) && e.owns_surface(201)) { return None; }
     // Check if Quil frame already exists.
     for f in FRAMES.iter() {
@@ -378,6 +384,7 @@ pub(crate) unsafe fn open_quil_in_active_scene() -> bool {
 /// scene). If Quil is not open, call open_quil_in_active_scene().
 /// Returns true if focus was set.
 pub(crate) unsafe fn focus_or_open_quil() -> bool {
+    if sex_pdx::display_boot::quiet_desktop() { return open_quil_in_active_scene(); }
     for f in FRAMES.iter() {
         if let Some(frame) = f {
             if frame.frame_id == QUIL_FRAME_ID
@@ -402,6 +409,7 @@ pub(crate) unsafe fn focus_or_open_quil() -> bool {
 /// not minimized, minimize it. Otherwise open/un-minimize it.
 /// Returns true if state changed.
 pub(crate) unsafe fn toggle_quil() -> bool {
+    if sex_pdx::display_boot::quiet_desktop() { return open_quil_in_active_scene(); }
     for f in FRAMES.iter() {
         if let Some(frame) = f {
             if frame.frame_id == QUIL_FRAME_ID

@@ -26,9 +26,10 @@ pub(crate) unsafe fn wm_tiling() -> wm::Tiling {
     t.gap_inner=chrome_metrics().px(t.gap_inner);t.gap_outer=chrome_metrics().px(t.gap_outer);t
 }
 pub(crate) unsafe fn wm_tiling_mut() -> &'static mut wm::Tiling { &mut WM_TILING[(ACTIVE_SCENE_IDX as usize).min(ATLAS_MAX_SCENES - 1)] }
-/// The desktop below the panel.
+/// The desktop below the panel (or full screen when SilkBar auto-hide is on).
 pub(crate) fn wm_work_area() -> wm::Rect {
-    wm::Rect::new(0, desktop_bar_height(), desktop_width() as u32, (desktop_height() - desktop_bar_height()).max(1) as u32)
+    let top = desktop_work_top();
+    wm::Rect::new(0, top, desktop_width() as u32, (desktop_height() - top).max(1) as u32)
 }
 /// Visible, live frames of the active scene with their bounds; floating ones too.
 pub(crate) unsafe fn wm_visible_frames(out: &mut [(u32, u64, wm::Rect); MAX_FRAMES], tiled_only: bool) -> usize {
@@ -165,8 +166,8 @@ pub(crate) unsafe fn wm_action(action: wm::WmAction) -> bool {
         A::ClipboardHistory => wifi_popover_glue::paste_from_clipboard() || clipboard_history_step(),
         A::Notifications => notify_center_glue::toggle(),
         A::Wallpaper => desktop_look_step(1, 0),
-        A::Animations => { let (look, on) = animations::cycle(); MOTION_ON = look == animations::Look::Full; motion_hint(0); if notify_panel(on) { NOTIFY_NOTICE_UNTIL = sex_pdx::get_ticks() + NOTIFY_SHOW_TICKS; } true }
-        A::FrameMeter => { let (_, notice) = animations::toggle_frame_meter(); motion_hint(0); if notify_panel(notice) { NOTIFY_NOTICE_UNTIL = sex_pdx::get_ticks() + NOTIFY_SHOW_TICKS; } true }
+        A::Animations => { let (look, on) = animations::cycle(); MOTION_ON = look == animations::Look::Full; let _ = motion_hint(0); config_watch::changed_here(sex_config::id::ANIMATIONS, MOTION_ON as i32); if notify_panel(on) { NOTIFY_NOTICE_UNTIL = sex_pdx::get_ticks() + NOTIFY_SHOW_TICKS; } true }
+        A::FrameMeter => { let (_, notice) = animations::toggle_frame_meter(); let _ = motion_hint(0); if notify_panel(notice) { NOTIFY_NOTICE_UNTIL = sex_pdx::get_ticks() + NOTIFY_SHOW_TICKS; } true }
         A::NightLight => desktop_look_step(0, 1),
         A::Lock => if (*core::ptr::addr_of!(APP_MODIFIERS)).key(0).alt { bg_apps_glue::open_force_quit(); true } else { lock::lock() },
         A::KeyboardLayout => { let (label, title) = keyboard_layout::next(); keyboard_layout_notice(label, title) }
@@ -314,6 +315,7 @@ pub(crate) unsafe fn desktop_shortcut(code:u8,value:u64)->bool {
         }
         desktop_keys::Action::DisplayScale(step)=>{
             // Retain one request; delivery is not an applied geometry receipt.
+            config_watch::clear_scale_target();
             let queued=POINTER_BUTTONS==0&&matches!(INTERACTION,InteractionState::Idle)&&DISPLAY_SCALE.begin(step as i64);
             display_scale_poll();
             sex_pdx::serial_record!("[shell.display.scale] step={} queued={}",step,queued as u8);

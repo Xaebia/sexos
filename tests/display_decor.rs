@@ -43,7 +43,7 @@ mod scene {
             (x, y, (s.w as usize).min(w.saturating_sub(x)), (s.h as usize).min(h.saturating_sub(y)))
         }
     }
-    pub struct SceneSnapshot { pub surfaces: [Surface; MAX_SURFACES], pub groups: Groups, pub metrics: Metrics, pub focus: u64 }
+    pub struct SceneSnapshot { pub surfaces: [Surface; MAX_SURFACES], pub groups: Groups, pub metrics: Metrics, pub focus: u64, pub bar_visible_h: u32 }
 }
 #[path = "../servers/sexdisplay/src/decor.rs"]
 mod decor;
@@ -96,7 +96,7 @@ fn desktop() -> SceneSnapshot {
     surfaces[0] = win(1, 8, 36, 305, 356, 0x00_2A2B3C);
     surfaces[1] = win(2, 319, 36, 313, 356, 0x00_303446);
     surfaces[2] = win(3, 180, 120, 280, 180, 0x00_F5E0DC);
-    SceneSnapshot { surfaces, groups: scene::Groups, metrics: scene::Metrics(1), focus: 3 }
+    SceneSnapshot { surfaces, groups: scene::Groups, metrics: scene::Metrics(1), focus: 3, bar_visible_h: BAR as u32 }
 }
 fn dark(c: u32) -> u32 { ((c >> 16) & 255) + ((c >> 8) & 255) + (c & 255) }
 

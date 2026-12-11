@@ -67,19 +67,35 @@ pub fn source(json: &str, id: &str, limit: u16, audio_only: bool) -> Result<Medi
     }
     let data = &p["streamingData"];
     let formats = |name: &str| data[name].as_array().into_iter().flatten();
+    let codec_tier = |mime: &str| -> u8 {
+        if mime.starts_with("video/mp4;") && mime.contains("avc1.") {
+            3
+        } else if (mime.starts_with("video/webm;") || mime.starts_with("video/mp4;"))
+            && (mime.contains("vp9") || mime.contains("vp09."))
+        {
+            2
+        } else if mime.starts_with("video/mp4;") && mime.contains("av01.") {
+            1
+        } else {
+            0
+        }
+    };
     let video = |name: &str, muxed: bool| {
         formats(name)
             .filter_map(|entry| {
                 let mime = entry["mimeType"].as_str()?;
                 let h = entry["height"].as_u64()?;
+                let tier = codec_tier(mime);
+                let fps = entry["fps"].as_u64().unwrap_or(30);
+                let bitrate = entry["bitrate"].as_u64().unwrap_or(0);
                 (h > 0
                     && h <= u64::from(limit)
-                    && mime.starts_with("video/mp4;")
-                    && mime.contains("avc1.")
-                    && (!muxed || mime.contains("mp4a.")))
-                .then_some((h, media_url(entry)?))
+                    && tier > 0
+                    && (!muxed || (tier == 3 && mime.contains("mp4a."))))
+                .then_some(((h, fps, tier, bitrate), media_url(entry)?))
             })
-            .max_by_key(|(h, _)| *h)
+            .max_by_key(|(rank, _)| *rank)
+            .map(|((h, _, _, _), url)| (h, url))
     };
     let audio = formats("adaptiveFormats")
         .filter_map(|entry| {

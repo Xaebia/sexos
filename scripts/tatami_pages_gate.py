@@ -19,6 +19,9 @@ from quil_autosave_gate import boot
 from settings_persist_gate import first_start,evidence
 ROOT=Path(__file__).resolve().parents[1]
 PROGRAMS=('tatami','mesh','abacus')
+# Matches `sex_config::DEFAULT_STARTUP_MASK`: tether (bit 11) + spindle (bit 19).
+DEFAULT_STARTUP_MASK=(1<<11)|(1<<19)
+MESH_STARTUP_MASK=DEFAULT_STARTUP_MASK|(1<<2)
 
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--source-disk',required=True,type=Path);p.add_argument('--out',required=True,type=Path);p.add_argument('--resolution',default='1280x800');a=p.parse_args()
@@ -39,8 +42,8 @@ def main():
   g['focus'](153);time.sleep(.5);s=len(t());typ('run tatami');first_start(g,q,t,s);g['wait'](r'\[settings\.open\] generation=\d+',s,120);time.sleep(1)
   # Startup programs: eight pages back from the first (Bluetooth, Language & Region, Updates and Storage come last). Mesh is the third program.
   keys('pgup','pgup','pgup','pgup','pgup','pgup','pgup','pgup','down','down')
-  s=len(t());q.key('right');g['wait'](r'\[settings\.set\] key=33 value=4 status=0',s,30)
-  g['wait'](r'\[files\.config\.set\] caller=\d+ key=33 value=4 status=0',s,30)
+  s=len(t());q.key('right');g['wait'](rf'\[settings\.set\] key=33 value={MESH_STARTUP_MASK} status=0',s,30)
+  g['wait'](rf'\[files\.config\.set\] caller=\d+ key=33 value={MESH_STARTUP_MASK} status=0',s,30)
   # Shortcuts: the overview is the third row; Left from "default" wraps to Escape.
   keys('pgdn','down','down')
   s=len(t());q.key('left');g['wait'](r'\[settings\.set\] key=36 value=29 status=0',s,30)
@@ -81,9 +84,9 @@ def main():
   g['wait'](r'\[files\.config\.loaded\] bytes=\d+ taken=\d+ unknown=0 invalid=0',0,120)
   g['wait'](r'\[shell\.startup\.run\] program=mesh\n',0,180)
   m=g['wait'](r'\[files\.config\.program\] row=(\d+) program=2\n',0,120)
-  g['wait'](r'\[shell\.startup\.done\] chosen=1\n',0,60)
+  g['wait'](rf'\[shell\.startup\.done\] chosen={MESH_STARTUP_MASK.bit_count()}\n',0,60)
   g['wait'](rf'\[shell\.notify\.program\] row={m[1]} program=2 hidden=0\n',0,30)
-  assert t().count('[shell.startup.run]')==1,'started more than once'
+  assert t().count('[shell.startup.run] program=mesh')==1,'mesh started more than once'
   assert 'KERNEL PANIC' not in t()
   print({'ok':True,**out})
  except Exception:evidence(t());raise
