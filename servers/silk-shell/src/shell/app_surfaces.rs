@@ -115,7 +115,7 @@ pub(crate) unsafe fn handle_app_surface_req_inner(surface_id: u64, title_id: u64
             t
         },
         scene_id: scene,
-        flags: FRAME_FLAG_TOP_BAR,
+        flags: default_frame_window_flags(),
         normal_x: 200,
         normal_y: 100,
         normal_w: 600,

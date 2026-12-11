@@ -34,10 +34,18 @@ struct Watch {
     queued: usize,
     /// The look from settings still has to reach Display.
     look_owed: bool,
+    /// Desktop animations on/off still has to reach Display.
+    motion_owed: bool,
+    /// Target UI scale factor (`1..=3`) still stepping toward Display.
+    scale_target: Option<u32>,
+    /// Last UI scale before stepping, to detect `fit_scale` clamping.
+    scale_prev: u32,
     /// The bar clock's time zone still has to reach Display.
     zone_owed: bool,
     /// The volume from settings still has to reach Bell.
     volume_owed: bool,
+    /// The master mute state from settings still has to reach Bell.
+    mute_owed: bool,
     /// Network time on/off still has to reach sexnet.
     time_owed: bool,
     /// Tatami's trackpad and mouse settings still have to reach Input.
@@ -57,7 +65,8 @@ struct Watch {
 
 static mut WATCH: Watch = Watch {
     copy: Config::new(), seen: None, target: 0, asked: Asked::Nothing, asked_at: 0, last_poll: 0,
-    queue: [(0, 0); QUEUE], queued: 0, look_owed: false, zone_owed: false, volume_owed: false, time_owed: false, pointer_owed: false, pointer_at: 0,
+    queue: [(0, 0); QUEUE], queued: 0, look_owed: false, motion_owed: false, scale_target: None, scale_prev: 0,
+    zone_owed: false, volume_owed: false, mute_owed: false, time_owed: false, pointer_owed: false, pointer_at: 0,
     walked: false, rows: [0; ROWS], row_count: 0, present_owed: 0, absent: 0,
 };
 
@@ -65,6 +74,27 @@ fn watch() -> &'static mut Watch { unsafe { &mut *core::ptr::addr_of_mut!(WATCH)
 
 /// The setting's value as the Shell last heard it (its default before that).
 pub fn value(key: u16) -> i32 { watch().copy.value(key) }
+/// The chosen option name for a `Kind::Choice` key as the Shell last heard it.
+pub fn choice(key: u16) -> Option<&'static str> { watch().copy.choice(key) }
+/// The default program configured for a URL or file name (`open.*` settings).
+pub fn program_for(target: &[u8]) -> Option<&'static str> { watch().copy.program_for(target) }
+/// Configured default web browser (`open.page`), falling back to `"kaleidoscope"`.
+pub fn default_browser() -> &'static str { choice(id::OPEN_PAGE).unwrap_or("kaleidoscope") }
+/// Configured default music & audio player (`open.audio`), falling back to `"qupid"`.
+pub fn default_audio() -> &'static str { choice(id::OPEN_AUDIO).unwrap_or("qupid") }
+/// Cancels any pending config-driven scale step (e.g. when the user steps scale via hotkey).
+pub fn clear_scale_target() { watch().scale_target = None; }
+/// Called when Display confirms a new applied UI scale.
+pub fn on_display_scale_applied(applied: u32) {
+    let w = watch();
+    if let Some(target) = w.scale_target {
+        if applied == target || applied == w.scale_prev {
+            w.scale_target = None;
+        } else {
+            give_scale(w);
+        }
+    }
+}
 /// True once the Shell holds the person's settings (the first walk ended).
 pub fn current() -> bool { watch().walked }
 /// True when the set `key` holds item `index`.
@@ -93,8 +123,11 @@ pub fn poll() {
     let w = watch();
     let now = sex_pdx::get_ticks();
     if w.look_owed { show_look(w); }
+    if w.motion_owed { give_animations(w); }
+    if w.scale_target.is_some() { give_scale(w); }
     if w.zone_owed { show_zone(w); }
     if w.volume_owed { give_volume(w); }
+    if w.mute_owed { give_mute(w); }
     if w.time_owed { give_network_time(w); }
     // A refused send waits a poll interval (Input may still be starting).
     if w.pointer_owed && now.saturating_sub(w.pointer_at) >= POLL_TICKS { give_pointer(w); }
@@ -154,6 +187,12 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
                     // Once per start, with the desktop up: the memory still free, for the
                     // editions' memory report (scripts/ram_sizes_gate.py).
                     sex_pdx::serial_record!("[shell.desktop.memory] free_pages={}", sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages));
+                    if w.copy.value(id::ANIMATIONS) == 0 { w.motion_owed = true; }
+                    if w.copy.value(id::MUTE) != 0 { w.mute_owed = true; }
+                    if w.copy.value(id::SCALE) != 0 { request_scale(w); }
+                    if w.copy.value(id::SILKBAR_AUTOHIDE) != 0 {
+                        unsafe { crate::set_silkbar_autohide(true); }
+                    }
                 }
                 w.seen = Some(w.target);
                 w.walked = true;
@@ -201,14 +240,29 @@ fn take(w: &mut Watch, key: u16, value: i32) {
     match key {
         // The theme, and Reduce transparency, ride with the look (`theme_glue`).
         id::WALLPAPER | id::NIGHT_LIGHT | id::THEME | id::ACCENT | id::REDUCE_TRANSPARENCY => show_look(w),
+        id::ANIMATIONS => give_animations(w),
+        id::SCALE => request_scale(w),
         id::ZONE => show_zone(w),
         id::VOLUME => give_volume(w),
+        id::MUTE => give_mute(w),
         id::NTP => give_network_time(w),
         id::REPEAT_DELAY | id::REPEAT_RATE | id::CAPS_AS_CTRL => keyboard(w),
         id::BLUETOOTH => crate::bt_panel::set_power(value != 0),
         id::TRACKPAD_SPEED | id::TRACKPAD_ACCEL | id::SCROLL_SPEED | id::NATURAL_SCROLL | id::TAP_TO_CLICK | id::GESTURES | id::MOUSE_SPEED => give_pointer(w),
         id::WIDGETS => unsafe { crate::widgets_glue::set(value != 0) },
         id::WEATHER => unsafe { crate::widgets_glue::weather(value != 0) },
+        id::WINDOW_TITLE_BARS => unsafe {
+            crate::set_all_frames_top_bar(value != 0);
+            crate::meta_hub_glue::mark_dirty();
+        },
+        id::WINDOWS_FLOAT_FREELY => unsafe {
+            crate::set_all_frames_floating(value != 0);
+            crate::meta_hub_glue::mark_dirty();
+        },
+        id::SILKBAR_AUTOHIDE => unsafe {
+            crate::set_silkbar_autohide(value != 0);
+            crate::meta_hub_glue::mark_dirty();
+        },
         id::MAGNIFIER_ZOOM | id::COLOUR_FILTER | id::STICKY_KEYS | id::SLOW_KEYS | id::BOUNCE_KEYS | id::SCREEN_READER => unsafe { crate::access_glue::setting(key, value) },
         _ => {}
     }
@@ -266,8 +320,51 @@ fn give_volume(w: &mut Watch) {
     sex_pdx::serial_record!("[shell.volume.restore] volume={} ok={}", volume, !w.volume_owed as u8);
 }
 
-/// Display started again and knows nothing: show the look and the clock's zone again.
-pub fn display_restarted() { let w = watch(); w.look_owed = true; w.zone_owed = w.copy.value(id::ZONE) != 0; crate::theme_glue::display_restarted(); }
+fn give_mute(w: &mut Watch) {
+    let muted = w.copy.value(id::MUTE) != 0;
+    w.mute_owed = !unsafe { crate::mute_restore(muted) };
+    sex_pdx::serial_record!("[shell.mute.restore] muted={} ok={}", muted as u8, !w.mute_owed as u8);
+}
+
+fn give_animations(w: &mut Watch) {
+    let on = w.copy.value(id::ANIMATIONS) != 0;
+    w.motion_owed = !unsafe { crate::apply_animations_setting(on) };
+    sex_pdx::serial_record!("[shell.animations.config] on={} ok={}", on as u8, !w.motion_owed as u8);
+}
+
+fn request_scale(w: &mut Watch) {
+    let width = unsafe { crate::desktop_width().max(0) as u32 };
+    let raw = sex_pdx::config::schema::resolve_display_scale(w.copy.value(id::SCALE), width);
+    let fitted = sex_pdx::desktop_style::chrome::fit_scale(width, raw, silkbar_model::MIN_CHROME_WIDTH);
+    w.scale_target = Some(fitted);
+    give_scale(w);
+}
+
+fn give_scale(w: &mut Watch) {
+    let Some(target) = w.scale_target else { return };
+    let cur = sex_pdx::desktop_style::ui_scale();
+    if cur == target {
+        w.scale_target = None;
+        return;
+    }
+    if unsafe { crate::DISPLAY_SCALE.pending() } { return; }
+    let step: i64 = if target > cur { 1 } else { -1 };
+    w.scale_prev = cur;
+    if unsafe { crate::DISPLAY_SCALE.begin(step) } {
+        unsafe { crate::display_scale_poll(); }
+        sex_pdx::serial_record!("[shell.display.scale.config] cur={} target={} step={}", cur, target, step);
+    }
+}
+
+/// Display started again and knows nothing: show the look, animations, scale and clock zone again.
+pub fn display_restarted() {
+    let w = watch();
+    w.look_owed = true;
+    w.motion_owed = true;
+    if w.copy.value(id::SCALE) != 0 { request_scale(w); }
+    w.zone_owed = w.copy.value(id::ZONE) != 0;
+    crate::theme_glue::display_restarted();
+}
 
 /// The person changed a setting with a Shell key: tell Files, so it lasts.
 pub fn changed_here(key: u16, value: i32) {
