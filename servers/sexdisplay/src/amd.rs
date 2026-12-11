@@ -713,6 +713,24 @@ pub fn backlight_step(up: bool) -> Option<u32> {
     }
 }
 
+/// Sets the AMD panel backlight PWM to an explicit percent (`5..=100`).
+pub fn backlight_set_percent(pct: u32) -> Option<u32> {
+    let amd = unsafe { (*core::ptr::addr_of_mut!(crate::AMD)).as_mut() }?;
+    let b = amd.backlight.as_mut()?;
+    let target = pct.clamp(5, 100);
+    match b.set_percent(&mut amd.bar, target, bl::PENDING_TRIES) {
+        Ok(a) => {
+            sex_pdx::serial_record!("[display.amd.backlight.set] to={} user={} millipercent={} pwm={} duty={} ok=1",
+                target, a.user, a.millipercent, a.pwm, a.duty);
+            Some(target)
+        }
+        Err(e) => {
+            sex_pdx::serial_record!("[display.amd.backlight.set] to={} ok=0 error={:?}", target, e);
+            None
+        }
+    }
+}
+
 /// Suspend to idle begins (true) or ends: keep the PWM registers, and on wake
 /// restore them if they came back reset, then the level. False without an AMD panel backlight.
 pub fn device_sleep(asleep: bool) -> bool {

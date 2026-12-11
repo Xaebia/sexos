@@ -165,7 +165,7 @@ HELD_INPUT_FUNCTIONS = {
  'focused_clipboard_participant': 'fdc67ea118bfc1237104f056139cb5de45416b595337c18706c935a6faf32a84',
  'clipboard_live': '1a801645af4f7f94acdc55fec353ffe663a01a12968fbddd403686a63648f275',
  'app_input_poll': '1ffd4fe777027a6663d07283c97c6858a0fdba36d782da34f424f85d535fd576',
- 'browser_wheel_destination': '66ccbc15c66cbe2bdf13ac916a00e97382c1afd0ae56b222eeb325c2b37fa35f',
+ 'browser_wheel_destination': 'b0e1e90fe96ae285317678cbd519c30e3b27a4405eccef37071137dabc836bea',
  'frame_accepts_input': '6fdf754c25b68e8f13f6d3c71c9ead28b4768d8e5948407e2c9fd638c6e9bd08',
 }
 HELD_INPUT_DEPENDENCIES = ('crates/sex-pdx/src/input_diagnostics.rs','crates/sex-pdx/build.rs','crates/sex-pdx/src/app_catalog.rs',
