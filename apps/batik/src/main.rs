@@ -183,7 +183,7 @@ mod program {
 
     fn process_event(app: &mut App, batik: &mut Batik, e: sex_app::Event) -> bool {
         let is_resize = matches!(e, sex_app::Event::Resize { .. });
-        let weft_e = weft::sexos::event(e);
+        let Some(weft_e) = weft::sexos::event(e) else { return false };
         let mut changed = batik.handle_event(&mut app.ui, &weft_e);
         let responses = app.ui.handle(weft_e);
         if is_resize {

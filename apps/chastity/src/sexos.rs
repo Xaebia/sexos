@@ -190,6 +190,7 @@ fn weft_event(e: Event) -> Option<weft::input::Event> {
         Event::Close => E::Close,
         Event::Drop { kind, x, y } => E::Drop { kind, x, y },
         Event::DragEnded { target } => E::DragEnded { target },
+        Event::Hidden(_) | Event::Shown => return None,
         Event::Resize { width, height } => E::Resize {
             width: width as u32,
             height: height as u32,

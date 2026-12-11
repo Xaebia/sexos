@@ -1225,8 +1225,9 @@ pub mod sexos {
         sex_pdx::get_ticks()
     }
 
-    pub fn event(e: AppEvent) -> Event {
-        match e {
+    /// `None` for app notices the toolkit has no use for (hidden/shown).
+    pub fn event(e: AppEvent) -> Option<Event> {
+        Some(match e {
             AppEvent::Key(k) => Event::Key(Key {
                 code: k.code,
                 shift: k.shift,
@@ -1260,7 +1261,8 @@ pub mod sexos {
             AppEvent::KeyUp(k) => Event::KeyUp(Key { code: k.code, shift: k.shift, control: k.control, text: None }),
             AppEvent::Drop { kind, x, y } => Event::Drop { kind, x, y },
             AppEvent::DragEnded { target } => Event::DragEnded { target },
-        }
+            AppEvent::Hidden(_) | AppEvent::Shown => return None,
+        })
     }
 
     pub struct App {
@@ -1304,10 +1306,10 @@ pub mod sexos {
             self.ui.tick(now());
             let mut out = Vec::new();
             if let Some(e) = e {
-                out.extend(self.ui.handle(event(e)));
+                if let Some(ev) = event(e) { out.extend(self.ui.handle(ev)); }
                 for _ in 0..64 {
                     let Some(e) = self.window.poll() else { break };
-                    out.extend(self.ui.handle(event(e)));
+                    if let Some(ev) = event(e) { out.extend(self.ui.handle(ev)); }
                 }
             }
             self.present();
