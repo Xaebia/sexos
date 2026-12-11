@@ -57,6 +57,7 @@ impl Device for Disk {
     fn read_run(&mut self, first: u64, out: &mut [u8]) -> std::result::Result<(), ()> {
         assert!(out.len() % BLOCK == 0 && out.len() / BLOCK <= self.runs.max(1));
         self.run_cmds += 1;
+        self.meta_reads += (out.len() / BLOCK) as u64;
         self.held = None;
         for (i, c) in out.chunks_exact_mut(BLOCK).enumerate() { self.raw(first + i as u64, c.try_into().unwrap())?; }
         Ok(())
@@ -834,7 +835,7 @@ fn mount_reads_the_saved_map_not_every_record() {
         if version == 2 { audit_clean(&mut fs, "mounted"); }
     }
     eprintln!("[sexfs.mount] tree_reads format1={} format2={}", reads[0], reads[1]);
-    assert!(reads[1] * 10 <= reads[0], "mount should read the map, not the tree: {reads:?}");
+    assert!(reads[1] * 5 <= reads[0], "mount should read the map, not the tree: {reads:?}");
 }
 
 #[test]

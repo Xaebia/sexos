@@ -30,4 +30,10 @@ rustc --edition 2021 --test -A dead_code --extern sex_config="$out/libsex_config
 rustc --edition 2021 --test -A dead_code tests/screen_state.rs -o "$out/screen-state" && "$out/screen-state" -q
 # Idle held off while media plays: the Shell asks Bell before an idle step.
 rustc --edition 2021 --test servers/silk-shell/src/idle_media.rs -o "$out/idle-media" && "$out/idle-media" -q
+# Startup-at-login single source of truth: tether & spindle enabled by default, unticking suppresses boot launch.
+rustc --edition 2021 --test --extern sex_config="$out/libsex_config.rlib" servers/silk-shell/src/startup.rs -o "$out/shell-startup" && "$out/shell-startup" -q
+# Dynamic Spotlight & Settings per-app permissions (/system/app-permissions.cfg).
+rustc --edition 2021 --test tests/app_permissions.rs -o "$out/app-permissions" && "$out/app-permissions" -q
+# Hyprland UX (focus-follows-mouse, compact tile drag/resize) & dormant Quil/Linen exclusion.
+rustc --edition 2021 --test servers/silk-shell/src/hypr_ux.rs -o "$out/shell-hypr-ux" && "$out/shell-hypr-ux" -q
 echo "[settings.host.gate] PASS"
