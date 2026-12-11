@@ -6871,7 +6871,11 @@ pub extern "C" fn _start() -> ! {
             ||(0..surface_lifecycle::CATALOG_CAPACITY).any(|i|lifecycle.phase(i)==Some(surface_lifecycle::Phase::Prepared));
         let (w,h)=unsafe{(FB_W as usize,FB_H as usize)};
         // A window still moving: draw the next frame of its animation.
-        let motion_now = now;
+        // Read the clock again here, not the loop-top `now`: a window opened
+        // or moved during the drain started its tween after `now`, so the
+        // stale tick would draw it at progress 0 and, on a slow frame (QEMU),
+        // skip straight to the landing with no in-between frame.
+        let motion_now = sex_pdx::get_ticks();
         // SilkBar macOS-style interactive animations: hover capsules, active/press
         // highlights, workspace pill transitions, and tray dropdown reveal.
         // Zero idle cost when settled; snaps immediately when animations are off.
