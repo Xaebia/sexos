@@ -253,6 +253,44 @@ impl StrokeEngine {
         self.last_sample = None;
     }
 
+    /// Returns the previous pointer sample in the active stroke, if any.
+    #[inline]
+    pub fn last_sample(&self) -> Option<PointerSample> {
+        self.last_sample
+    }
+
+    /// Computes the conservative pixel-space bounding rectangle affected by a dab at `sample`.
+    pub fn dab_bounds(&self, sample: PointerSample) -> Option<Rect> {
+        if !sample.x.is_finite() || !sample.y.is_finite() || !sample.pressure.is_finite() {
+            return None;
+        }
+        let radius = self.effective_size(sample.pressure) * 0.5 + 1.0;
+        let min_x = libm::floorf(sample.x - radius) as i32;
+        let min_y = libm::floorf(sample.y - radius) as i32;
+        let max_x = libm::ceilf(sample.x + radius) as i32;
+        let max_y = libm::ceilf(sample.y + radius) as i32;
+        let w = (max_x - min_x).max(1) as usize;
+        let h = (max_y - min_y).max(1) as usize;
+        Some(Rect::new(min_x, min_y, w, h))
+    }
+
+    /// Paints a stroke step and returns the pixel-space dirty bounding rectangle touched.
+    pub fn paint_to_dirty(
+        &mut self,
+        raster: &mut RasterLayer,
+        selection: &SelectionMask,
+        sample: PointerSample,
+    ) -> Result<Option<Rect>, BatikError> {
+        let prev = self.last_sample;
+        self.paint_to(raster, selection, sample)?;
+        let cur_bounds = self.dab_bounds(sample);
+        Ok(match (prev.and_then(|p| self.dab_bounds(p)), cur_bounds) {
+            (Some(a), Some(b)) => Some(a.union(&b)),
+            (None, b) => b,
+            (a, None) => a,
+        })
+    }
+
     /// Paints into the layer's 8-bit mask buffer instead of RGB pixels.
     pub fn paint_mask_to(
         &mut self,
