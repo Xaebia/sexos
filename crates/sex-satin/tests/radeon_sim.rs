@@ -503,7 +503,7 @@ impl RadeonSim {
                     0x255 => a.wrapping_add(b).wrapping_add(c),
                     0x31f => {
                         let lo_mask = if lane == 0 { 0 } else { (1u32 << lane) - 1 };
-                        (a & lo_mask).count_ones() + c
+                        (a & lo_mask).count_ones() + b
                     }
                     0x32c => a.wrapping_mul(b),
                     0x32d => ((a as u64 * b as u64) >> 32) as u32,

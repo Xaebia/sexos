@@ -410,12 +410,25 @@ fn sopp(op: u32, simm16: u16) -> u32 {
     0xbf80_0000 | ((op & 0x7f) << 16) | simm16 as u32
 }
 
-fn vop3(op: u16, d: u8, s0: Src, s1: Src, s2: Option<Src>, op_sel: u8, neg: u8) -> ([u32; 3], usize) {
+fn vop3(
+    op: u16,
+    d: u8,
+    s0: Src,
+    s1: Option<Src>,
+    s2: Option<Src>,
+    op_sel: u8,
+    neg: u8,
+) -> ([u32; 3], usize) {
     let (e0, l0) = s0.encode9();
-    let (e1, l1) = s1.encode9();
+    // Unused src1/src2 slots in VOP3 must be 0 (not 0x80 inline zero),
+    // matching LLVM TableGen's `!if(P.HasSrc{1,2}, src{1,2}, 0)` in LLVM 20/21.
+    let (e1, l1) = match s1 {
+        Some(s) => s.encode9(),
+        None => (0, None),
+    };
     let (e2, l2) = match s2 {
         Some(s) => s.encode9(),
-        None => (0x80, None), // inline 0 in unused src2
+        None => (0, None),
     };
     let w0 = (0b110101 << 26)
         | ((op as u32 & 0x3ff) << 16)
@@ -524,21 +537,23 @@ pub fn encode(ins: &Instr) -> ([u32; 3], usize) {
                 None => ([w0, 0, 0], 1),
             }
         }
-        Instr::Vop2E64 { op, d, s0, s1, s2 } => vop3(0x100 + op as u16, d.0, s0, s1, s2, 0, 0),
-        Instr::CvtF32F16High { d, s0 } => vop3(0x18b, d.0, Src::V(s0), Src::Imm(0), None, 1, 0),
+        Instr::Vop2E64 { op, d, s0, s1, s2 } => vop3(0x100 + op as u16, d.0, s0, Some(s1), s2, 0, 0),
+        Instr::CvtF32F16High { d, s0 } => vop3(0x18b, d.0, Src::V(s0), None, None, 1, 0),
         Instr::VFmaF32 { d, s0, s1, s2, neg } => {
             let n = (neg[0] as u8) | ((neg[1] as u8) << 1) | ((neg[2] as u8) << 2);
-            vop3(0x213, d.0, s0, s1, Some(s2), 0, n)
+            vop3(0x213, d.0, s0, Some(s1), Some(s2), 0, n)
         }
-        Instr::VAdd3U32 { d, s0, s1, s2 } => vop3(0x255, d.0, s0, s1, Some(s2), 0, 0),
+        Instr::VAdd3U32 { d, s0, s1, s2 } => vop3(0x255, d.0, s0, Some(s1), Some(s2), 0, 0),
         Instr::VMulU32 { high, d, s0, s1 } => {
-            vop3(if high { 0x32d } else { 0x32c }, d.0, s0, s1, None, 0, 0)
+            vop3(if high { 0x32d } else { 0x32c }, d.0, s0, Some(s1), None, 0, 0)
         }
-        Instr::VBfeU32 { d, s0, offset, width } => vop3(0x210, d.0, s0, offset, Some(width), 0, 0),
-        Instr::VMbcntLo { d, s0, s1 } => vop3(0x31f, d.0, s0, s1, None, 0, 0),
+        Instr::VBfeU32 { d, s0, offset, width } => {
+            vop3(0x210, d.0, s0, Some(offset), Some(width), 0, 0)
+        }
+        Instr::VMbcntLo { d, s0, s1 } => vop3(0x31f, d.0, s0, Some(s1), None, 0, 0),
         Instr::VCmp { cmp, signed, float, d, s0, s1 } => {
             let op = if float { cmp.vop3_op_f32() } else { cmp.vop3_op_i32(signed) };
-            vop3(op, d.0, s0, s1, None, 0, 0)
+            vop3(op, d.0, s0, Some(s1), None, 0, 0)
         }
         Instr::GlobalLoad { width, d, vaddr, saddr, offset } => {
             let op = match width {

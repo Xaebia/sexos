@@ -13,7 +13,12 @@ fn llvm_mc_disassemble(bytes: &[u8]) -> Option<Vec<String>> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let Ok(mut child) = Command::new("llvm-mc")
-        .args(["-disassemble", "-arch=amdgcn", "-mcpu=gfx1151", "-mattr=+wavefrontsize32"])
+        .args([
+            "-disassemble",
+            "-arch=amdgcn",
+            "-mcpu=gfx1151",
+            "-mattr=+wavefrontsize32,+real-true16",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -124,7 +129,48 @@ fn gfx1151_instruction_encodings_match_llvm_mc() {
                 s0: Src::V(VReg(0)),
                 s1: Src::S(SReg(0)),
             },
-            &[0xd44e_0002, 0x0200_0100],
+            &[0xd44e_0002, 0x0000_0100],
+        ),
+        (
+            Instr::VMulU32 {
+                high: false,
+                d: VReg(0),
+                s0: Src::S(SReg(2)),
+                s1: Src::Imm(0x100),
+            },
+            &[0xd72c_0000, 0x0001_fe02, 0x0000_0100],
+        ),
+        (
+            Instr::VMbcntLo {
+                d: VReg(1),
+                s0: Src::Imm(u32::MAX),
+                s1: Src::Imm(0),
+            },
+            &[0xd71f_0001, 0x0001_00c1],
+        ),
+        (
+            Instr::Vop2E64 {
+                op: Vop2Op::LshrRevB32,
+                d: VReg(1),
+                s0: Src::Imm(1),
+                s1: Src::S(SReg(5)),
+                s2: None,
+            },
+            &[0xd519_0001, 0x0000_0a81],
+        ),
+        (
+            Instr::Vop2E64 {
+                op: Vop2Op::CndMaskB32,
+                d: VReg(4),
+                s0: Src::V(VReg(4)),
+                s1: Src::V(VReg(5)),
+                s2: Some(Src::S(SReg(12))),
+            },
+            &[0xd501_0004, 0x0032_0b04],
+        ),
+        (
+            Instr::CvtF32F16High { d: VReg(5), s0: VReg(1) },
+            &[0xd58b_0805, 0x0000_0101],
         ),
         (
             Instr::GlobalLoad {
