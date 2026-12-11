@@ -79,6 +79,9 @@ TARGET_DIR="$WORK_DIR/cargo-target"
 # cannot move a triple that lies inside one function: sha2 0.11's unrolled
 # SHA-256 compiles to `rol $0xf` followed by `add %ebp,%edi` (.. 0f 01 ef), so
 # cargo takes sha2's compact software rounds instead.
+# Not --locked: the lock also names this checkout's own crates (sex-std and all it
+# reaches), and a new dependency among those must not stop this build. cargo keeps
+# every version the committed lock names and only adds what is missing.
 CARGO_TARGET_DIR="$TARGET_DIR" \
 RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie -C linker=$ROOT_DIR/scripts/selfbuild/rustc_link.py --cfg sha2_backend_soft=\"compact\"" \
   cargo build \
@@ -87,7 +90,7 @@ RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie -C linker=$ROOT_DIR/scripts/
     -Z build-std-features=compiler-builtins-mem \
     --manifest-path "$CARGO_DIR/Cargo.toml" \
     --target "$ROOT_DIR/x86_64-sex-std.json" \
-    --release --locked --no-default-features --bin cargo \
+    --release --no-default-features --bin cargo \
     "${patches[@]}"
 
 BUILT="$TARGET_DIR/x86_64-sex-std/release/cargo"
