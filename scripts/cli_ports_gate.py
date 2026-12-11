@@ -10,7 +10,7 @@ is typed into Spindle, as a person would:
 * `pkg trust KEY`, `pkg refresh URL` (5 packages), then `pkg get NAME` for each program:
   each grafts on its own into /bin;
 * jaq: `--version`; `-c map(.*2)` over a file Spindle wrote; `-nc` object addition;
-* eza: `--version`; a folder of two files and a folder lists one name per line; `-D`
+* eza: `--version`; a folder of two files and a folder lists one name per line with `-1`; `-1D`
   lists only the folder;
 * dust: `--version`; the folder's tree names the file Spindle wrote;
 * tokei: `--version`; a one-line Rust file counts as 1 line of Rust code;
@@ -105,11 +105,12 @@ def main():
   shell('write','/data/jaq/a.json [1,2,3]')
   out,err=run('jaq','-c "map(.*2)" a.json');same(out,['[2,4,6]'],'jaq map');same(err,[],'jaq map stderr')
   out,err=run('jaq','-nc "{a:1}+{b:2}"');same(out,['{"a":1,"b":2}'],'jaq -n');same(err,[],'jaq -n stderr')
-  # eza: not a terminal, so one name per line, sorted by name.
+  # eza: the run's window is a terminal (eza would lay names out in a grid), so -1 asks
+  # for one name per line, sorted by name.
   version('eza')
   for cmd,rest in [('write','/data/eza/a.txt one'),('write','/data/eza/b.rs fn b() {}'),('mkdir','/data/eza/d')]:shell(cmd,rest)
-  out,err=run('eza','');same(out,['a.txt','b.rs','d'],'eza');same(err,[],'eza stderr')
-  out,err=run('eza','-D');same(out,['d'],'eza -D');same(err,[],'eza -D stderr')
+  out,err=run('eza','-1');same(out,['a.txt','b.rs','d'],'eza -1');same(err,[],'eza stderr')
+  out,err=run('eza','-1D');same(out,['d'],'eza -1D');same(err,[],'eza -D stderr')
   # dust
   version('dust')
   shell('write','/data/dust/big.txt dust counts this file')
