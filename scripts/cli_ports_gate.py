@@ -68,7 +68,10 @@ def main():
   g['wait'](rf'\[spindle\.fs\.result\] kind={MKDIR if cmd=="mkdir" else WRITE} status=0 ',s,60)
  def run(prog,args,status=0):
   s=len(t());type_line(f'run {prog} {args}'.rstrip())
-  e=g['wait'](r'\[std\.exit\] target=(\d+) task=(\d+) status=(\d+)\n',s,600)
+  # The first program loaded after the line is the one typed; it may start others
+  # (hyperfine runs jaq), so wait for its own exit.
+  l=g['wait'](r'\[app\.program\.loaded\] target=(\d+) task=(\d+) ',s,120)
+  e=g['wait'](rf'\[std\.exit\] target=({l[1]}) task=({l[2]}) status=(\d+)\n',s,600)
   target,task=int(e[1]),int(e[2])
   # The serial record holds whole lines: everything before the exit is in.
   done=t()[s:s+e.start()]
