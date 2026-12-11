@@ -34,4 +34,17 @@ own copy of that crate plus the runtime's. No program in the tree does that toda
 ## Proof
 
 Linux rehearsal with the host wild: both programs link, each with one `_start` and one
-`sys_write`. QEMU: the "std program built on SexOS" step of job native-rustc.
+`sys_write`. QEMU: the "std program built on SexOS" step of job native-rustc builds
+selfhello with the archive runtime.
+
+## Found in QEMU, 2026-12-11: no assembler on SexOS
+
+The first merge-queue run built the whole workspace and the native compiler panicked
+at `rustc_codegen_cranelift/src/global_asm.rs:213`. Cranelift does not assemble: for
+`asm!` and `global_asm!` it starts itself again with the LLVM backend
+(`std::env::current_exe()`, which SexOS std does not have, and an LLVM backend this
+compiler does not carry). sex-pdx and the x86_64 crate use inline assembly, so no
+program that compiles sex-std can be built on SexOS until an assembler is wired in.
+The gate therefore builds `-p selfhello` only; selfstd stays staged, and building it
+is the proof of the next change (native clang as the assembler, from the LLVM
+cross-build master already has).
