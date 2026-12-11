@@ -186,6 +186,9 @@ pub fn set_scan(on: bool) -> bool {
     sent
 }
 
+/// True while the Bluetooth popover panel is open.
+pub fn is_open() -> bool { st().ui.open }
+
 /// Super+Shift+B. Without the region (no Cufflinks in this boot) the panel says so.
 pub fn toggle() -> bool {
     let s = st();

@@ -629,10 +629,16 @@ pub(crate) unsafe fn set_frame_minimized(frame_id: u32, minimized: bool) {
 
 /// Find the first minimized frame's ID, if any.
 /// Used by keyboard restore to locate a frame to un-minimize.
+/// On `quiet_desktop`, dormant boot placeholders (`QUIL_FRAME_ID`, `LINEN_FRAME_ID`)
+/// are never exposed by generic restore.
 pub(crate) unsafe fn first_minimized_frame_id() -> Option<u32> {
+    let quiet = sex_pdx::display_boot::quiet_desktop();
     for f in FRAMES.iter() {
         if let Some(frame) = f {
             if (frame.flags & FRAME_FLAG_MINIMIZED) != 0 {
+                if quiet && (frame.frame_id == QUIL_FRAME_ID || frame.frame_id == LINEN_FRAME_ID) {
+                    continue;
+                }
                 return Some(frame.frame_id);
             }
         }
@@ -735,7 +741,7 @@ pub(crate) unsafe fn restore_minimized_frame_inner(frame_id: u32, focus:bool) ->
         if surface_id==frame {SPINDLE_VIEWS[index].refresh();}
     }
     if surface_id == SURFACE_ID_QUIL && sex_pdx::display_boot::quiet_desktop() {
-        if pdx_call_checked(SLOT_DISPLAY, sex_pdx::display_boot::OP_REVEAL_BOOT_FRAME, surface_id, 0, 0).is_err() { return false; }
+        return focus && open_quil_in_active_scene();
     }
     // Clear minimized flag.
     set_frame_minimized(frame_id, false);
@@ -885,7 +891,7 @@ pub(crate) unsafe fn native_child_geometry(frame:u64,x:i32,y:i32,w:u32,h:u32) {
             SPINDLE_VIEWS[index].queue(e.target,e.task,w,h);
         }
     }
-    if let Some((index,view))=app_catalog::document_view_frame(frame){if let Some(e)=APP_CUSTODY.iter().flatten().find(|e|!e.dead&&!e.close_pending&&e.owns_surface(frame)){let(vw,vh)=if view.shell_surface.is_some(){{let b=chrome_metrics().body(w,h);(b.w,b.h)}}else{(w,h)};DOCUMENT_VIEWS[index].queue(e.target,e.task,vw,vh);}}
+    if let Some((index,view))=app_catalog::document_view_frame(frame){if let Some(e)=APP_CUSTODY.iter().flatten().find(|e|!e.dead&&!e.close_pending&&e.owns_surface(frame)){let(vw,vh)=if view.shell_surface.is_some(){{let top_bar=frame_for_surface(frame).map_or(true,|fid|frame_has_top_bar(fid));let b=chrome_metrics().body_for_chrome(w,h,top_bar);(b.w,b.h)}}else{(w,h)};DOCUMENT_VIEWS[index].queue(e.target,e.task,vw,vh);}}
     for child in desktop_content::children(frame,x,y,w,h).iter().flatten() {
         if child.w>0 && child.h>0 {pdx_call(SLOT_DISPLAY,0xEC,child.sid,
             ((child.y as u32 as u64)<<32)|(child.x as u32 as u64),
@@ -1282,7 +1288,7 @@ pub(crate) unsafe fn frame_light_at(frame_id: u32, x: i32, y: i32) -> u32 {
         }
     }
 
-    // Dispatch on chrome mode: top bar (default) vs minimal (4px rim).
+    // Dispatch on chrome mode: Classic (title bar with controls) vs Compact (borderless, zero buttons).
     if frame_has_top_bar(frame_id) {
         let (lx,ly)=(x-sx,y-sy);
         if lx<0||ly<0||lx>=_sw as i32||ly>=_sh as i32{return FRAME_LIGHT_NONE;}
@@ -1291,26 +1297,7 @@ pub(crate) unsafe fn frame_light_at(frame_id: u32, x: i32, y: i32) -> u32 {
         }
         FRAME_LIGHT_NONE
     } else {
-        // Minimal mode: lights in 4px rim band (existing behavior).
-        let top_rim_bottom = sy + frame_rim();
-        if y < sy || y >= top_rim_bottom {
-            return FRAME_LIGHT_NONE;
-        }
-        let lx = x - sx;
-        // CLOSE: gap from left edge.
-        if lx >= FRAME_LIGHT_GAP_PX && lx < FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX {
-            return FRAME_LIGHT_CLOSE;
-        }
-        // MINIMIZE: gap + size + gap.
-        let l2_start = FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX;
-        if lx >= l2_start && lx < l2_start + FRAME_LIGHT_SIZE_PX {
-            return FRAME_LIGHT_MINIMIZE;
-        }
-        // ZOOM: gap + size + gap + size + gap.
-        let l3_start = l2_start + FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX;
-        if lx >= l3_start && lx < l3_start + FRAME_LIGHT_SIZE_PX {
-            return FRAME_LIGHT_ZOOM;
-        }
+        // Compact (borderless) mode has no floating traffic-light buttons in the top rim.
         FRAME_LIGHT_NONE
     }
 }
