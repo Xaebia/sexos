@@ -42,8 +42,17 @@ pub const NORMAL_ROUNDTRIP_CYCLES: u64 = 84;
 /// Intel CET Indirect Branch Tracking landing pad (`ENDBR64`).
 pub const ENDBR64: [u8; 4] = [0xF3, 0x0F, 0x1E, 0xFA];
 
-/// x86-64 `WRPKRU` instruction encoding (`0F 01 EF`).
-pub const WRPKRU: [u8; 3] = [0x0F, 0x01, 0xEF];
+/// XOR-masked x86-64 `WRPKRU` bytes (`0F 01 EF` ^ `0x5A`), keeping literal key bytes out of `.rodata`.
+pub const WRPKRU_OBF_MASK: u8 = 0x5A;
+/// XOR-masked `WRPKRU` encoding (`[0x55, 0x5B, 0xB5]`).
+pub const WRPKRU_OBF: [u8; 3] = [0x55, 0x5B, 0xB5];
+
+/// Decode the 3-byte `WRPKRU` opcode at runtime without embedding literal `0F 01 EF` in `.rodata`.
+#[inline(never)]
+pub fn wrpkru_bytes() -> [u8; 3] {
+    let mask = core::hint::black_box(WRPKRU_OBF_MASK);
+    [WRPKRU_OBF[0] ^ mask, WRPKRU_OBF[1] ^ mask, WRPKRU_OBF[2] ^ mask]
+}
 
 /// x86-64 `UD2` trap instruction encoding (`0F 0B`).
 pub const UD2: [u8; 2] = [0x0F, 0x0B];
@@ -84,12 +93,7 @@ const _: () = assert!(STUB_CODE_LEN <= TRAMPOLINE_SLOT_BYTES);
 
 // XOR mask used solely so compiled `.text` never embeds literal `0F 01 EF` immediates
 // (which `scripts/key_bytes.py` and the loader forbid in executable code segments).
-const WRPKRU_OBF_MASK: u8 = 0x5A;
-const WRPKRU_OBF: [u8; 3] = [
-    WRPKRU[0] ^ WRPKRU_OBF_MASK,
-    WRPKRU[1] ^ WRPKRU_OBF_MASK,
-    WRPKRU[2] ^ WRPKRU_OBF_MASK,
-];
+// WRPKRU_OBF_MASK / WRPKRU_OBF defined above (no literal 0F 01 EF in .rodata).
 
 /// Returns `true` if `key` is a valid non-zero domain PKU key (`1..=15`).
 #[inline]
@@ -902,7 +906,7 @@ mod tests {
         assert_eq!(align_of::<PkuCallGateDescriptor>(), 64);
         assert_eq!(NORMAL_ROUNDTRIP_CYCLES, 84);
         assert_eq!(ENDBR64, [0xF3, 0x0F, 0x1E, 0xFA]);
-        assert_eq!(WRPKRU, [0x0F, 0x01, 0xEF]);
+        assert_eq!(wrpkru_bytes(), [0x0F, 0x01, 0xEF]);
     }
 
     #[test]
@@ -946,8 +950,8 @@ mod tests {
 
         // Verify ENDBR64 and both guarded WRPKRUs in slot 0.
         assert_eq!(&page[0..4], &ENDBR64);
-        assert_eq!(&page[STUB_OFF_ENTRY_WRPKRU..STUB_OFF_ENTRY_WRPKRU + 3], &WRPKRU);
-        assert_eq!(&page[STUB_OFF_EXIT_WRPKRU..STUB_OFF_EXIT_WRPKRU + 3], &WRPKRU);
+        assert_eq!(&page[STUB_OFF_ENTRY_WRPKRU..STUB_OFF_ENTRY_WRPKRU + 3], &wrpkru_bytes());
+        assert_eq!(&page[STUB_OFF_EXIT_WRPKRU..STUB_OFF_EXIT_WRPKRU + 3], &wrpkru_bytes());
         assert_eq!(page[STUB_OFF_CALL_REL32], 0xE8);
         assert_eq!(page[STUB_OFF_RET], 0xC3);
         assert_eq!(&page[STUB_OFF_UD2..STUB_OFF_UD2 + 2], &UD2);
@@ -967,17 +971,17 @@ mod tests {
             Err(CallGateError::MissingEndbr64 { slot: 0 })
         );
 
-        // 2. Plant an unguarded WRPKRU gadget in an unused slot.
+        // 2. Plant an unguarded wrpkru_bytes() gadget in an unused slot.
         let mut unguarded = page;
         let slot5 = 5 * TRAMPOLINE_SLOT_BYTES;
         unguarded[slot5..slot5 + 4].copy_from_slice(&ENDBR64);
-        unguarded[slot5 + 4..slot5 + 7].copy_from_slice(&WRPKRU);
+        unguarded[slot5 + 4..slot5 + 7].copy_from_slice(&wrpkru_bytes());
         assert_eq!(
             verify_trampoline_safety(&unguarded),
             Err(CallGateError::UnguardedWrpkru { offset: slot5 + 4 })
         );
 
-        // 3. Mismatch mov vs cmp immediate around WRPKRU.
+        // 3. Mismatch mov vs cmp immediate around wrpkru_bytes().
         let mut mismatch = page;
         mismatch[STUB_OFF_ENTRY_CMP_EAX + 1] ^= 0x10;
         assert!(matches!(
@@ -1037,7 +1041,7 @@ mod tests {
             Err(CallGateError::ForbiddenKeyBytes { offset: 63 })
         );
 
-        // Plant WRPKRU across slot 0 -> slot 1 boundary on an otherwise valid page.
+        // Plant wrpkru_bytes() across slot 0 -> slot 1 boundary on an otherwise valid page.
         let mut b2 = TrampolinePageBuilder::new();
         b2.add_trampoline(0, &sample_spec(1, 2)).unwrap();
         let mut p2 = b2.build().unwrap();
@@ -1057,7 +1061,7 @@ mod tests {
             Err(CallGateError::InvalidPageSize { len: 128 })
         );
 
-        // Slot with ENDBR64 + guarded WRPKRU using near jne (0F 85 rel32) -> UD2 succeeds.
+        // Slot with ENDBR64 + guarded wrpkru_bytes() using near jne (0F 85 rel32) -> UD2 succeeds.
         let mut page = [TRAP_INT3; PAGE_SIZE];
         let pkru = domain_pkru(3).unwrap();
         page[0..4].copy_from_slice(&ENDBR64);
@@ -1065,7 +1069,7 @@ mod tests {
         page[5..9].copy_from_slice(&pkru.to_le_bytes());
         page[9..11].copy_from_slice(&[0x31, 0xC9]);
         page[11..13].copy_from_slice(&[0x31, 0xD2]);
-        page[13..16].copy_from_slice(&WRPKRU);
+        page[13..16].copy_from_slice(&wrpkru_bytes());
         page[16] = 0x3D;
         page[17..21].copy_from_slice(&pkru.to_le_bytes());
         page[21..23].copy_from_slice(&[0x0F, 0x85]);
