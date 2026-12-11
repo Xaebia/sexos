@@ -1102,6 +1102,11 @@ jobs:
       run: |
         bash scripts/ci/apt_install.sh ffmpeg python3-pil
         bash scripts/media_source_host_gate.sh
+    - name: Stream Tube builds against this FFmpeg (needs the MPEG-TS demuxer for live video)
+      run: |
+        nm -A target/ffmpeg/lib/libavformat.a 2>/dev/null | grep -q ' [DR] ff_mpegts_demuxer$' || { echo "FFmpeg was built without the mpegts demuxer" >&2; exit 1; }
+        sh apps/streamtube/build.sh . "$RUNNER_TEMP/streamtube"
+        ls -l "$RUNNER_TEMP/streamtube/x86_64-sex-app/release/streamtube"
     - uses: ./.github/actions/image
     - name: Progressive playback and Range seek
       run: |
