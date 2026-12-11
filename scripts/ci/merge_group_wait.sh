@@ -5,7 +5,11 @@
 # 1..k, and with "merge when the last run passes" (HEADGREEN) only the deepest entry's
 # run decides. Running every gate for every entry would spend ~30 runners per PR, so:
 #
-#   * the run whose branch is the deepest in the queue goes on and runs every gate;
+#   * the runs of the TWO deepest entries go on and run every gate (MQ_RUNNERS, default
+#     2): if the deepest fails, the second's result is already on its way instead of
+#     starting a fresh 80-minute run that overshoots the queue's 150-minute check
+#     timeout (2026-12-11: #1147, deepest, failed at 03:19; #1180 only then started its
+#     gates, and #1200/#1418/#1180 all timed out at 04:20 and left the queue);
 #   * a shallower one waits on one runner until one of:
 #     - a deeper entry's `build` check passed: that branch holds this one, so this run
 #       passes too without repeating the gates (MQ_MIRROR=1 -> scope mirror). GitHub
@@ -14,12 +18,14 @@
 #       #1176's group passed, then failed and left the queue);
 #     - its branch disappears (merged with a deeper group, or the queue was rebuilt):
 #       the run cancels itself;
-#     - it becomes the deepest (a deeper entry failed and left): it runs every gate.
+#     - it becomes one of the two deepest, counting a deeper entry whose `build` already
+#       failed as gone: it runs every gate at once.
 #
 # Env: GH_TOKEN (checks: read, actions: write), REPO, RUN_ID, REF (the group branch),
 # POLL (seconds, default 60). Writes MQ_MIRROR=1 to $GITHUB_ENV when a deeper entry passed.
 set -euo pipefail
 POLL="${POLL:-60}"
+MQ_RUNNERS="${MQ_RUNNERS:-2}"
 me="refs/heads/$REF"
 cancel() {
   echo "[merge-group] $1: cancelling this run"
@@ -32,22 +38,29 @@ while :; do
   mysha="$(awk -v r="$me" '$2 == r {print $1}' <<<"$refs")"
   [ -n "$mysha" ] || cancel "group $REF no longer exists"
   git fetch -q --depth=60 origin "$mysha" 2>/dev/null || true
-  deeper=""
+  deeper="";ndeeper=0;alive=0;failed=""
   while read -r sha ref; do
     [ -n "$sha" ] && [ "$ref" != "$me" ] || continue
     git cat-file -e "$sha^{commit}" 2>/dev/null || git fetch -q --depth=60 origin "$sha" 2>/dev/null || continue
     git merge-base --is-ancestor "$mysha" "$sha" 2>/dev/null || continue
-    deeper="$ref"
+    deeper="$ref";ndeeper=$((ndeeper+1))
     verdict="$(gh api "repos/$REPO/commits/$sha/check-runs?check_name=build&per_page=20" \
-      --jq 'if any(.check_runs[]; .conclusion == "success") then "success" else "" end' 2>/dev/null || true)"
+      --jq 'if any(.check_runs[]; .conclusion == "success") then "success" elif any(.check_runs[]; .conclusion == "failure") then "failure" else "" end' 2>/dev/null || true)"
     if [ "$verdict" = success ]; then
       echo "[merge-group] ${ref#refs/heads/} holds $REF and its build passed: this entry passes with it"
       echo "MQ_MIRROR=1" >> "${GITHUB_ENV:-/dev/null}"
       exit 0
     fi
+    if [ "$verdict" = failure ]; then failed="$ref"; else alive=$((alive+1)); fi
   done <<<"$refs"
-  if [ -z "$deeper" ]; then
-    echo "[merge-group] $REF is the deepest entry: running every gate"
+  if [ "$ndeeper" -lt "$MQ_RUNNERS" ]; then
+    echo "[merge-group] $REF is among the $MQ_RUNNERS deepest entries ($ndeeper deeper): running every gate"
+    exit 0
+  fi
+  # A deeper entry failed: it no longer counts, so the next one up starts its gates now
+  # instead of after GitHub removes the failed entry (minutes to an hour later).
+  if [ -n "$failed" ] && [ "$alive" -lt "$MQ_RUNNERS" ]; then
+    echo "[merge-group] ${failed#refs/heads/} holds $REF and its build failed ($alive deeper still running): running every gate now"
     exit 0
   fi
   [ "$first" = 0 ] || echo "[merge-group] $REF waits: ${deeper#refs/heads/} holds it and runs the gates"
