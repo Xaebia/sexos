@@ -250,7 +250,7 @@ pub unsafe fn open_settings_from_ui() -> bool {
     true
 }
 
-unsafe fn dispatch_action(action: MenuAction) {
+pub unsafe fn dispatch_action(action: MenuAction) {
     use sex_pdx::sound_mixer as mixer;
     match action {
         MenuAction::None => {}
@@ -534,7 +534,7 @@ pub unsafe fn button(button: u8, pressed: bool) -> bool {
             );
             return true;
         }
-        // Right-clicking the desktop background opens the frosted Noir Desktop Context Menu.
+        // Right-clicking the desktop background opens the desktop's Ruffle menu.
         if (y >= crate::desktop_bar_height() || !crate::silkbar_is_visible())
             && matches!(crate::hit_test_at(x, y), crate::HitTarget::None)
         {
@@ -543,10 +543,9 @@ pub unsafe fn button(button: u8, pressed: bool) -> bool {
                 crate::tray_close();
             }
             crate::wifi_popover_glue::close("right_click");
-            let st = build_state(MenuKind::DesktopContext, x, y);
-            (*core::ptr::addr_of_mut!(CTRL)).open(st);
-            send_menu();
-            sex_pdx::serial_record!("[shell.silkbar_menu] open=1 kind=desktop_context x={} y={}", x, y);
+            if (*core::ptr::addr_of_mut!(CTRL)).close() { send_menu(); }
+            // Ruffle, the shared context menu, shows the desktop's menu.
+            crate::ruffle_glue::open_desktop(x, y, false);
             return true;
         }
         if open {
