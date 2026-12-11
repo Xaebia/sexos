@@ -35,36 +35,80 @@ mod bare_metal {
     static STATIC_HEAP: StaticHeap = StaticHeap(UnsafeCell::new([0u8; HEAP_BYTES]));
     static HEAP_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
-    struct BumpAllocator;
+    struct FreeListNode {
+        size: usize,
+        next: *mut FreeListNode,
+    }
+
+    struct FreeListAllocator;
+
+    static FREE_HEAD: AtomicUsize = AtomicUsize::new(0);
 
     #[allow(unsafe_code)]
-    unsafe impl GlobalAlloc for BumpAllocator {
+    unsafe impl GlobalAlloc for FreeListAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let align = layout.align().max(1);
-            let size = layout.size();
-            let mut cur = HEAP_OFFSET.load(Ordering::Relaxed);
+            let align = layout.align().max(core::mem::align_of::<FreeListNode>()).max(1);
+            let size = layout.size().max(core::mem::size_of::<FreeListNode>());
+            let mut prev_ptr: *mut *mut FreeListNode = core::ptr::null_mut();
+            let mut cur = FREE_HEAD.load(Ordering::Acquire) as *mut FreeListNode;
+            while !cur.is_null() {
+                let addr = cur as usize;
+                let aligned = (addr + (align - 1)) & !(align - 1);
+                if aligned == addr && (*cur).size >= size {
+                    let next = (*cur).next as usize;
+                    if prev_ptr.is_null() {
+                        FREE_HEAD.store(next, Ordering::Release);
+                    } else {
+                        *prev_ptr = next as *mut FreeListNode;
+                    }
+                    return cur as *mut u8;
+                }
+                prev_ptr = &mut (*cur).next;
+                cur = (*cur).next;
+            }
+            let mut cur_off = HEAP_OFFSET.load(Ordering::Relaxed);
             loop {
-                let aligned = (cur + (align - 1)) & !(align - 1);
+                let aligned = (cur_off + (align - 1)) & !(align - 1);
                 let next = match aligned.checked_add(size) {
                     Some(n) if n <= HEAP_BYTES => n,
                     _ => return core::ptr::null_mut(),
                 };
                 if HEAP_OFFSET
-                    .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Relaxed)
+                    .compare_exchange_weak(cur_off, next, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok()
                 {
                     let base = STATIC_HEAP.0.get() as *mut u8;
                     return base.add(aligned);
                 }
-                cur = HEAP_OFFSET.load(Ordering::Relaxed);
+                cur_off = HEAP_OFFSET.load(Ordering::Relaxed);
             }
         }
 
-        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if ptr.is_null() {
+                return;
+            }
+            let size = layout.size().max(core::mem::size_of::<FreeListNode>());
+            let node = ptr as *mut FreeListNode;
+            let mut head = FREE_HEAD.load(Ordering::Acquire);
+            loop {
+                (*node).size = size;
+                (*node).next = head as *mut FreeListNode;
+                match FREE_HEAD.compare_exchange_weak(
+                    head,
+                    node as usize,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => head = actual,
+                }
+            }
+        }
     }
 
     #[global_allocator]
-    static ALLOCATOR: BumpAllocator = BumpAllocator;
+    static ALLOCATOR: FreeListAllocator = FreeListAllocator;
 
     #[panic_handler]
     fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
