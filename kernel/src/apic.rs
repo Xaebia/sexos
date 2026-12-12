@@ -1,60 +1,10 @@
-use acpi::{AcpiTables, PhysicalMapping, Handler};
+use acpi::AcpiTables;
 use acpi::platform::interrupt::InterruptModel;
-use core::ptr::NonNull;
 use x86_64::VirtAddr;
 use crate::serial_println;
 use alloc::vec::Vec;
 use spin::Mutex;
 use lazy_static::lazy_static;
-
-#[derive(Clone, Copy)]
-pub struct SexAcpiHandler {
-    pub physical_memory_offset: VirtAddr,
-}
-
-impl Handler for SexAcpiHandler {
-    unsafe fn map_physical_region<T>(&self, physical_address: usize, size: usize) -> PhysicalMapping<Self, T> {
-        let virt_addr = self.physical_memory_offset + physical_address as u64;
-        PhysicalMapping {
-            physical_start: physical_address,
-            virtual_start: NonNull::new(virt_addr.as_mut_ptr()).unwrap(),
-            region_length: size,
-            mapped_length: size,
-            handler: self.clone(),
-        }
-    }
-
-    fn unmap_physical_region<T>(_mapping: &PhysicalMapping<Self, T>) {
-        // No-op
-    }
-
-    fn read_u8(&self, _: usize) -> u8 { 0 }
-    fn read_u16(&self, _: usize) -> u16 { 0 }
-    fn read_u32(&self, _: usize) -> u32 { 0 }
-    fn read_u64(&self, _: usize) -> u64 { 0 }
-    fn write_u8(&self, _: usize, _: u8) { /* no-op */ }
-    fn write_u16(&self, _: usize, _: u16) { /* no-op */ }
-    fn write_u32(&self, _: usize, _: u32) { /* no-op */ }
-    fn write_u64(&self, _: usize, _: u64) { /* no-op */ }
-    fn read_io_u8(&self, _: u16) -> u8 { 0xFF }
-    fn read_io_u16(&self, _: u16) -> u16 { 0xFFFF }
-    fn read_io_u32(&self, _: u16) -> u32 { 0xFFFF_FFFF }
-    fn write_io_u8(&self, _: u16, _: u8) { /* no-op */ }
-    fn write_io_u16(&self, _: u16, _: u16) { /* no-op */ }
-    fn write_io_u32(&self, _: u16, _: u32) { /* no-op */ }
-    fn read_pci_u8(&self, _: acpi::PciAddress, _: u16) -> u8 { 0xFF }
-    fn read_pci_u16(&self, _: acpi::PciAddress, _: u16) -> u16 { 0xFFFF }
-    fn read_pci_u32(&self, _: acpi::PciAddress, _: u16) -> u32 { 0xFFFF_FFFF }
-    fn write_pci_u8(&self, _: acpi::PciAddress, _: u16, _: u8) { /* no-op */ }
-    fn write_pci_u16(&self, _: acpi::PciAddress, _: u16, _: u16) { /* no-op */ }
-    fn write_pci_u32(&self, _: acpi::PciAddress, _: u16, _: u32) { /* no-op */ }
-    fn nanos_since_boot(&self) -> u64 { 0 }
-    fn stall(&self, _: u64) { /* no-op */ }
-    fn sleep(&self, _: u64) { /* no-op */ }
-    fn create_mutex(&self) -> acpi::Handle { acpi::Handle(0) }
-    fn acquire(&self, _: acpi::Handle, _: u16) -> Result<(), acpi::aml::AmlError> { Ok(()) }
-    fn release(&self, _: acpi::Handle) { /* no-op */ }
-}
 
 pub struct ProcessorInfo {
     pub id: u32,
@@ -103,10 +53,10 @@ pub fn init_apic(rsdp_addr: u64, physical_memory_offset: VirtAddr) {
         pic2_data.write(0xFF);
     }
 
-    let handler = SexAcpiHandler { physical_memory_offset };
-    let tables = unsafe { AcpiTables::from_rsdp(handler, rsdp_addr as usize).expect("ACPI: Failed to parse tables") };
+    crate::hal::acpi::set_hhdm(physical_memory_offset.as_u64());
+    let tables = unsafe { AcpiTables::from_rsdp(crate::hal::acpi::Hw, rsdp_addr as usize).expect("ACPI: Failed to parse tables") };
 
-    let platform = acpi::platform::AcpiPlatform::new(tables, handler).expect("ACPI: Failed to get platform info");
+    let platform = acpi::platform::AcpiPlatform::new(tables, crate::hal::acpi::Hw).expect("ACPI: Failed to get platform info");
 
     // Discover PCI Configuration Regions (MCFG)
     if let Some(mcfg) = platform.tables.find_table::<acpi::sdt::mcfg::Mcfg>() {
