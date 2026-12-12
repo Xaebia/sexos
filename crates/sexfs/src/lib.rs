@@ -163,6 +163,12 @@ const STRETCH_WORDS: usize = 4;
 const GAP_MAX: u64 = 2;
 /// Unused blocks one gathered read crosses between two of a file's blocks.
 const GATHER_GAP_MAX: u64 = 8;
+/// Most unused blocks one mount tree-walk prefetch crosses between two wanted child nodes.
+const WALK_GAP_MAX: u64 = 64;
+/// Longest contiguous run (in 4 KiB blocks) one mount tree-walk prefetch issues at once (1 MiB).
+const WALK_SPAN_MAX: usize = 256;
+/// Upper bound on children in one internal B+tree node: `(BLOCK - OFF_SLOTS) / (REC_HEAD + 8 + 2) == 140`.
+const WALK_CHILDREN_MAX: usize = 160;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { File, Dir }
@@ -510,9 +516,17 @@ impl<'a, D: Device> Fs<'a, D> {
         for s in self.mem.slots.iter_mut() { *s = Slot::EMPTY; }
         let mut best: Option<(u64, u64, u64, u64, u64)> = None;
         let mut saw_magic = false;
+        let sb_count = SB_SLOTS as usize;
+        let sb_batched = self.dev.run_blocks() >= sb_count
+            && self.mem.cache.len() >= sb_count
+            && self.dev.read_run(0, self.mem.cache[..sb_count].as_flattened_mut()).is_ok();
         for s in 0..SB_SLOTS {
-            self.dev.read(s, self.mem.scratch).map_err(|_| Error::Io)?;
-            let b = &*self.mem.scratch;
+            let b: &[u8] = if sb_batched {
+                &self.mem.cache[s as usize]
+            } else {
+                self.dev.read(s, self.mem.scratch).map_err(|_| Error::Io)?;
+                &*self.mem.scratch
+            };
             if get_u64(b, 0) != MAGIC_SB { continue; }
             saw_magic = true;
             let version = get_u64(b, 8);
@@ -538,9 +552,19 @@ impl<'a, D: Device> Fs<'a, D> {
         self.shared = self.v2 && self.any_shared()?;
         self.scrub_from = None;
         if self.v2 && flags & FLAG_MAP != 0 && flags & FLAG_HEAL == 0 {
-            self.load_map()?;
-            // Nodes the map did not need are read later, between requests (`scrub_step`).
-            self.scrubbed = false;
+            if self.load_map().is_ok() {
+                // Nodes the map did not need are read later, between requests (`scrub_step`).
+                self.scrubbed = false;
+            } else {
+                // Saved free-space map failed validation or read: reset free-space state
+                // and fall back cleanly to walking the tree; rewrite the map on next commit.
+                self.reset_maps();
+                self.misplaced = 0;
+                self.heal_from = None;
+                self.walk_mark(root, 0, (None, None))?;
+                self.map_full = true;
+                self.scrubbed = true;
+            }
         } else {
             self.walk_mark(root, 0, (None, None))?;
             // Written whole at the next commit, from what the walk found.
@@ -588,6 +612,9 @@ impl<'a, D: Device> Fs<'a, D> {
             }
             return Ok(());
         }
+        self.pin(slot);
+        self.prefetch_children(slot);
+        self.unpin(slot);
         for i in 0..c {
             let slot = self.fetch(block)?;
             let n = &self.mem.cache[slot];
@@ -596,6 +623,124 @@ impl<'a, D: Device> Fs<'a, D> {
             self.walk_mark(child, depth + 1, inner)?;
         }
         Ok(())
+    }
+
+    /// Finds the longest contiguous range `[start..end)` of unpinned, clean slots in
+    /// `self.mem.slots` that satisfy `allow`.
+    fn staging_range(&self, allow: impl Fn(usize, &Slot) -> bool) -> (usize, usize) {
+        let mut best = (0usize, 0usize);
+        let mut start = 0usize;
+        for (i, s) in self.mem.slots.iter().enumerate() {
+            if s.pins == 0 && !s.dirty && allow(i, s) {
+                if i + 1 - start > best.1 - best.0 {
+                    best = (start, i + 1);
+                }
+            } else {
+                start = i + 1;
+            }
+        }
+        best
+    }
+
+    /// Prefetches uncached children of an internal node in sorted, gap-bridged `read_run`
+    /// batches using unpinned slots of `self.mem.cache` as staging memory.
+    ///
+    /// Only valid nodes (matching magic, owner, and checksum) are admitted into the cache;
+    /// invalid or unreadable blocks are left uncached so `walk_mark` / `load_map`'s normal
+    /// deterministic traversal reports the exact `Error::Corrupt` / `Error::Io`.
+    fn prefetch_children(&mut self, parent_slot: usize) {
+        let c = count(&self.mem.cache[parent_slot]);
+        self.prefetch_children_range(parent_slot, 0, c);
+    }
+
+    pub(crate) fn prefetch_children_range(&mut self, parent_slot: usize, start: usize, end: usize) {
+        let run_max = self.dev.run_blocks().min(WALK_SPAN_MAX);
+        if run_max < 2 { return; }
+
+        let mut children = [0u64; WALK_CHILDREN_MAX];
+        let mut n = 0usize;
+        let c = count(&self.mem.cache[parent_slot]);
+        let end = end.min(c);
+        for i in start..end {
+            if n >= WALK_CHILDREN_MAX { break; }
+            let b = child_at(&self.mem.cache[parent_slot], i);
+            if b < SB_SLOTS || b >= self.total || self.find_slot(b).is_some() { continue; }
+            children[n] = b;
+            n += 1;
+        }
+        if n < 2 { return; }
+        children[..n].sort_unstable();
+        let mut uniq = 1usize;
+        for i in 1..n {
+            if children[i] != children[uniq - 1] {
+                children[uniq] = children[i];
+                uniq += 1;
+            }
+        }
+        n = uniq;
+        if n < 2 { return; }
+
+        // Prefer empty or leaf (`level == 0`) slots so cached internal nodes stay warm.
+        let (mut base, mut end) = self.staging_range(|i, s| {
+            s.block == u64::MAX || level(&self.mem.cache[i]) == 0
+        });
+        if end - base < 2 {
+            (base, end) = self.staging_range(|_, _| true);
+        }
+        if end - base < 2 { return; }
+
+        let mut keep = base;
+        let mut idx = 0usize;
+        while idx < n {
+            let room = end.saturating_sub(keep);
+            let max_span = room.min(run_max);
+            if max_span < 2 { break; }
+
+            let first = children[idx];
+            let mut last = first;
+            let mut j = idx + 1;
+            while j < n {
+                let next = children[j];
+                let gap = next - last - 1;
+                let span = (next - first + 1) as usize;
+                if gap > WALK_GAP_MAX || span > max_span { break; }
+                last = next;
+                j += 1;
+            }
+
+            if j - idx < 2 {
+                idx = j;
+                continue;
+            }
+
+            let span = (last - first + 1) as usize;
+            for s in keep..keep + span {
+                self.mem.slots[s] = Slot::EMPTY;
+            }
+            let buf = self.mem.cache[keep..keep + span].as_flattened_mut();
+            if self.dev.read_run(first, buf).is_ok() {
+                let stage_base = keep;
+                for &b in &children[idx..j] {
+                    let src = stage_base + (b - first) as usize;
+                    let valid = {
+                        let node = &self.mem.cache[src];
+                        u32::from_le_bytes(node[..4].try_into().unwrap()) == MAGIC_NODE
+                            && get_u64(node, OFF_OWNER) == b
+                            && get_u64(node, OFF_SUM) == node_sum(node)
+                    };
+                    if valid {
+                        if src != keep {
+                            self.mem.cache.copy_within(src..src + 1, keep);
+                        }
+                        self.mem.slots[keep] = Slot { block: b, dirty: false, stamp: 0, pins: 0 };
+                        self.memo[memo_at(b)].set(keep as u32);
+                        self.touch(keep);
+                        keep += 1;
+                    }
+                }
+            }
+            idx = j;
+        }
     }
 
     // ---- block cache ----
@@ -1085,7 +1230,9 @@ impl<'a, D: Device> Fs<'a, D> {
         Ok(())
     }
     /// The directory holding the last part of `path`, and that part.
-    fn parent<'p>(&mut self, path: &'p [u8]) -> Result<(u64, &'p [u8])> {
+    fn parent<'p>(&mut self, path: &'p [u8]) -> Result<(u64, &'p [u8])> { self.parent_from(ROOT, path) }
+    /// As `parent`, for a path that starts at the directory `base` instead of the root.
+    fn parent_from<'p>(&mut self, base: u64, path: &'p [u8]) -> Result<(u64, &'p [u8])> {
         let trimmed = trim(path);
         if trimmed.is_empty() { return Err(Error::Name); }
         let (head, name) = match trimmed.iter().rposition(|b| *b == b'/') {
@@ -1093,12 +1240,15 @@ impl<'a, D: Device> Fs<'a, D> {
             None => (&trimmed[..0], trimmed),
         };
         Self::valid_name(name)?;
-        let dir = self.walk(head)?;
+        let dir = self.walk_from(base, head)?;
         if self.inode(dir)?.0 != Kind::Dir { return Err(Error::NotDir); }
         Ok((dir, name))
     }
-    fn walk(&mut self, path: &[u8]) -> Result<u64> {
-        let mut at = ROOT;
+    /// The object `path` names from the object `base`. Every part is a plain name
+    /// (`valid_name` refuses `.` and `..`), and there are no links, so the walk only
+    /// goes down: what it finds is `base` or inside it.
+    fn walk_from(&mut self, base: u64, path: &[u8]) -> Result<u64> {
+        let mut at = base;
         for part in trim(path).split(|b| *b == b'/').filter(|p| !p.is_empty()) {
             Self::valid_name(part)?;
             if self.inode(at)?.0 != Kind::Dir { return Err(Error::NotDir); }
@@ -1132,8 +1282,9 @@ impl<'a, D: Device> Fs<'a, D> {
             off = next;
         }
     }
-    fn create_at(&mut self, path: &[u8], kind: Kind, now: u64) -> Result<u64> {
-        let (dir, name) = self.parent(path)?;
+    fn create_at(&mut self, path: &[u8], kind: Kind, now: u64) -> Result<u64> { self.create_from(ROOT, path, kind, now) }
+    fn create_from(&mut self, base: u64, path: &[u8], kind: Kind, now: u64) -> Result<u64> {
+        let (dir, name) = self.parent_from(base, path)?;
         if let Some((old, off)) = self.lookup_in(dir, name)? {
             // An entry whose object is gone (a cut-short write left it) is not in the way.
             if !self.dangling(old)? { return Err(Error::Exists); }
@@ -1148,9 +1299,20 @@ impl<'a, D: Device> Fs<'a, D> {
     }
     pub fn create(&mut self, path: &[u8], now: u64) -> Result<u64> { self.guarded(|f| f.create_at(path, Kind::File, now)) }
     pub fn mkdir(&mut self, path: &[u8], now: u64) -> Result<u64> { self.guarded(|f| f.create_at(path, Kind::Dir, now)) }
-    pub fn open(&mut self, path: &[u8]) -> Result<Stat> {
-        self.guarded(|f| { let id = f.walk(path)?; let (kind, size, mtime) = f.inode(id)?; Ok(Stat { id, kind, size, mtime }) })
+    pub fn open(&mut self, path: &[u8]) -> Result<Stat> { self.open_in(ROOT, path) }
+    // ---- by object: the same calls from a directory the caller holds by id ----
+    // An id names one object for the filesystem's whole life (`next_id` only grows), so
+    // a path walked from an id cannot be redirected by a rename above it, and reaches
+    // only that directory's contents.
+    /// The object `path` names from `base` (`path` empty: `base` itself).
+    pub fn open_in(&mut self, base: u64, path: &[u8]) -> Result<Stat> {
+        self.guarded(|f| { let id = f.walk_from(base, path)?; let (kind, size, mtime) = f.inode(id)?; Ok(Stat { id, kind, size, mtime }) })
     }
+    pub fn create_in(&mut self, base: u64, path: &[u8], now: u64) -> Result<u64> { self.guarded(|f| f.create_from(base, path, Kind::File, now)) }
+    pub fn mkdir_in(&mut self, base: u64, path: &[u8], now: u64) -> Result<u64> { self.guarded(|f| f.create_from(base, path, Kind::Dir, now)) }
+    /// The directory that would hold `path`'s last part, and that part: what a caller
+    /// checks before it changes an entry.
+    pub fn entry_in<'p>(&mut self, base: u64, path: &'p [u8]) -> Result<(u64, &'p [u8])> { self.guarded(|f| f.parent_from(base, path)) }
     pub fn stat(&mut self, id: u64) -> Result<Stat> {
         self.guarded(|f| { let (kind, size, mtime) = f.inode(id)?; Ok(Stat { id, kind, size, mtime }) })
     }
@@ -1407,9 +1569,10 @@ impl<'a, D: Device> Fs<'a, D> {
     fn dir_is_empty(&mut self, id: u64) -> Result<bool> {
         Ok(!matches!(self.seek(Key { id, kind: K_DIRENT, off: 0 })?, Some(k) if k.id == id && k.kind == K_DIRENT))
     }
-    pub fn remove_path(&mut self, path: &[u8]) -> Result<()> {
+    pub fn remove_path(&mut self, path: &[u8]) -> Result<()> { self.unlink_in(ROOT, path) }
+    pub fn unlink_in(&mut self, base: u64, path: &[u8]) -> Result<()> {
         self.guarded(|f| {
-            let (dir, name) = f.parent(path)?;
+            let (dir, name) = f.parent_from(base, path)?;
             let (id, off) = f.lookup_in(dir, name)?.ok_or(Error::NotFound)?;
             // A name whose object is gone can still be removed: the name was all that was left.
             if f.dangling(id)? { f.drop_blocks(id, 0)?; return f.drop_entry(dir, off); }
@@ -1424,12 +1587,14 @@ impl<'a, D: Device> Fs<'a, D> {
         })
     }
     /// Atomic at the next commit. A file already at `to` is replaced.
-    pub fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
+    pub fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<()> { self.rename_in(ROOT, from, ROOT, to) }
+    /// `rename`, each path from a directory held by id.
+    pub fn rename_in(&mut self, from_base: u64, from: &[u8], to_base: u64, to: &[u8]) -> Result<()> {
         self.guarded(|f| {
-            let (src_dir, src_name) = f.parent(from)?;
+            let (src_dir, src_name) = f.parent_from(from_base, from)?;
             let (id, src_off) = f.lookup_in(src_dir, src_name)?.ok_or(Error::NotFound)?;
             let (kind, _, _) = f.inode(id)?;
-            let (dst_dir, dst_name) = f.parent(to)?;
+            let (dst_dir, dst_name) = f.parent_from(to_base, to)?;
             if kind == Kind::Dir {
                 // A directory can't move inside itself.
                 let mut at = dst_dir;

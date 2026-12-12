@@ -270,3 +270,390 @@ fn cold_direct_map_groups_nearby_leaves_and_retries_a_failed_prefetch() {
     counts.corrupt_runs.set(true);
     assert_eq!(fs.block_map_with_scratch(id, 0, &mut actual, &mut buffer), Err(sexfs::Error::Corrupt));
 }
+
+#[test]
+fn mount_tree_walk_batches_metadata_reads_and_preserves_integrity() {
+    struct SingleBlockDisk {
+        blocks: Vec<[u8; BLOCK]>,
+        reads: Rc<Cell<u64>>,
+    }
+    impl Device for SingleBlockDisk {
+        fn blocks(&self) -> u64 { self.blocks.len() as u64 }
+        fn read(&mut self, b: u64, out: &mut [u8; BLOCK]) -> Result<(), ()> {
+            self.reads.set(self.reads.get() + 1);
+            *out = self.blocks[b as usize];
+            Ok(())
+        }
+        fn write(&mut self, b: u64, d: &[u8; BLOCK]) -> Result<(), ()> {
+            self.blocks[b as usize] = *d;
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), ()> { Ok(()) }
+        fn run_blocks(&self) -> usize { 1 }
+    }
+
+    // Build a 3-level tree with hundreds of leaves across multiple commits.
+    let counts = Rc::new(Counts::default());
+    let disk = Disk { blocks: vec![[0; BLOCK]; 32768], counts: counts.clone(), keep: false, held: None };
+    let (mut cache, mut slots) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut used, mut pending, mut scratch) = (vec![0u64; 512], vec![0u64; 512], [0; BLOCK]);
+    let memory = Memory { cache: &mut cache, slots: &mut slots, used: &mut used, pending: &mut pending, scratch: &mut scratch };
+    let mut fs = Fs::format(disk, memory).unwrap();
+    let payload = [0xA5u8; BLOCK];
+    for f in 0..2500u32 {
+        let name = format!("/file_with_long_name_for_many_leaves_{f:05}");
+        let id = fs.create(name.as_bytes(), f as u64).unwrap();
+        // Sparse 2-block writes (separated by a hole) create distinct K_EXT records per file.
+        fs.write(id, 0, &payload, f as u64).unwrap();
+        fs.write(id, 2 * BLOCK as u64, &payload, f as u64).unwrap();
+        if f % 250 == 249 {
+            fs.commit().unwrap();
+        }
+    }
+    fs.commit().unwrap();
+
+    // Force a full tree walk on mount (as format=1 or a format=2 volume without FLAG_MAP does):
+    // clear superblock flags (offset 48) and recompute the superblock checksum (offset 56).
+    let (mut disk, _) = fs.into_parts();
+    for sb in 0..2usize {
+        if u64::from_le_bytes(disk.blocks[sb][0..8].try_into().unwrap()) == 0x3142_5346_5845_53 {
+            disk.blocks[sb][48..56].copy_from_slice(&0u64.to_le_bytes());
+            let sum = sexfs::checksum(&disk.blocks[sb][..56]);
+            disk.blocks[sb][56..64].copy_from_slice(&sum.to_le_bytes());
+        }
+    }
+    let image = disk.blocks.clone();
+
+    // 1. Baseline: mount with run_blocks() == 1 (1 block per device read).
+    let single_reads = Rc::new(Cell::new(0u64));
+    let (mut c1, mut s1) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u1, mut p1, mut sc1) = (vec![0u64; 512], vec![0u64; 512], [0; BLOCK]);
+    let mem1 = Memory { cache: &mut c1, slots: &mut s1, used: &mut u1, pending: &mut p1, scratch: &mut sc1 };
+    let mut single_fs = Fs::mount(
+        SingleBlockDisk { blocks: image.clone(), reads: single_reads.clone() },
+        mem1,
+    ).unwrap();
+    let single_stat = single_fs.statfs();
+    let single_misplaced = single_fs.misplaced();
+    let mut single_audit_buf = vec![0u8; image.len()];
+    let single_audit = single_fs.audit(&mut single_audit_buf).unwrap();
+    let single_calls = single_reads.get();
+
+    // 2. Batched: mount with run_blocks() == 1024 (matching sexfiles 4 MiB DMA window).
+    let batch_counts = Rc::new(Counts::default());
+    let (mut c2, mut s2) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u2, mut p2, mut sc2) = (vec![0u64; 512], vec![0u64; 512], [0; BLOCK]);
+    let mem2 = Memory { cache: &mut c2, slots: &mut s2, used: &mut u2, pending: &mut p2, scratch: &mut sc2 };
+    let mut batched_fs = Fs::mount(
+        Disk { blocks: image.clone(), counts: batch_counts.clone(), keep: false, held: None },
+        mem2,
+    ).unwrap();
+    let batched_calls = batch_counts.tree_reads.get();
+    let batched_runs = batch_counts.tree_runs.get();
+    let batched_stat = batched_fs.statfs();
+    let batched_misplaced = batched_fs.misplaced();
+    let mut batched_audit_buf = vec![0u8; image.len()];
+    let batched_audit = batched_fs.audit(&mut batched_audit_buf).unwrap();
+
+    eprintln!(
+        "mount walk_mark: single={single_calls} reads, batched={batched_calls} reads ({batched_runs} runs)"
+    );
+    assert_eq!(batched_stat, single_stat);
+    assert_eq!(batched_misplaced, single_misplaced);
+    assert_eq!(batched_audit.nodes, single_audit.nodes);
+    assert_eq!(batched_audit.data, single_audit.data);
+    assert_eq!(batched_audit.leaked, 0);
+    assert_eq!(batched_audit.missing, 0);
+    assert_eq!(batched_audit.bad_counts, 0);
+    assert_eq!(batched_audit.double, 0);
+    assert_eq!(batched_audit_buf, single_audit_buf);
+    assert!(batched_runs >= 1, "expected batched read_run calls during walk_mark");
+    assert!(
+        batched_calls * 10 < single_calls,
+        "expected >10x reduction in mount reads: batched={batched_calls}, single={single_calls}"
+    );
+
+    // 3. Fallback safety: if read_run fails (e.g. unreadable speculative gap block), mount still succeeds.
+    let fail_counts = Rc::new(Counts::default());
+    fail_counts.fail_runs.set(true);
+    let (mut c3, mut s3) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u3, mut p3, mut sc3) = (vec![0u64; 512], vec![0u64; 512], [0; BLOCK]);
+    let mem3 = Memory { cache: &mut c3, slots: &mut s3, used: &mut u3, pending: &mut p3, scratch: &mut sc3 };
+    let fallback_fs = Fs::mount(
+        Disk { blocks: image.clone(), counts: fail_counts.clone(), keep: false, held: None },
+        mem3,
+    ).unwrap();
+    assert_eq!(fallback_fs.statfs(), single_stat);
+
+    // 4. Integrity: corrupting a real tree leaf is still caught as Error::Corrupt.
+    let mut bad_image = image;
+    // Find a valid tree leaf block (magic "SXN1" = 0x314E_5853, level == 0) and corrupt its checksum.
+    let leaf_idx = (2..bad_image.len())
+        .find(|&b| {
+            u32::from_le_bytes(bad_image[b][0..4].try_into().unwrap()) == 0x314E_5853
+                && bad_image[b][4] == 0
+                && single_audit_buf[b] != 0
+        })
+        .expect("at least one live leaf");
+    bad_image[leaf_idx][24] ^= 0xFF;
+    let corrupt_counts = Rc::new(Counts::default());
+    let (mut c4, mut s4) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u4, mut p4, mut sc4) = (vec![0u64; 512], vec![0u64; 512], [0; BLOCK]);
+    let mem4 = Memory { cache: &mut c4, slots: &mut s4, used: &mut u4, pending: &mut p4, scratch: &mut sc4 };
+    assert_eq!(
+        Fs::mount(
+            Disk { blocks: bad_image, counts: corrupt_counts, keep: false, held: None },
+            mem4,
+        )
+        .err(),
+        Some(sexfs::Error::Corrupt)
+    );
+}
+
+/// Upgrading a clean format=1 volume to format=2 (`FLAG_MAP`) preserves all data and
+/// the previous format=1 superblock slot, slashes remount I/O from 200+ tree-walk reads
+/// down to <10 batched `read_run` reads, and safely falls back to `walk_mark()` if the
+/// persisted bitmap fails validation.
+#[test]
+fn format1_upgrade_to_format2_bitmap_instant_mount_and_fallback() {
+    struct SingleBlockDisk {
+        blocks: Vec<[u8; BLOCK]>,
+        reads: Rc<Cell<u64>>,
+    }
+    impl Device for SingleBlockDisk {
+        fn blocks(&self) -> u64 { self.blocks.len() as u64 }
+        fn read(&mut self, b: u64, out: &mut [u8; BLOCK]) -> Result<(), ()> {
+            self.reads.set(self.reads.get() + 1);
+            *out = self.blocks[b as usize];
+            Ok(())
+        }
+        fn write(&mut self, b: u64, d: &[u8; BLOCK]) -> Result<(), ()> {
+            self.blocks[b as usize] = *d;
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), ()> { Ok(()) }
+        fn run_blocks(&self) -> usize { 1 }
+    }
+
+    const TOTAL_BLOCKS: usize = 65536; // 256 MiB => 32 K_MAP groups (multiple K_MAP leaves)
+    const BITMAP_WORDS: usize = TOTAL_BLOCKS / 64;
+    const FILE_COUNT: u32 = 3000;
+
+    // 1. Build a populated format=1 volume with directories and hundreds of tree leaves.
+    let counts = Rc::new(Counts::default());
+    let disk = Disk { blocks: vec![[0; BLOCK]; TOTAL_BLOCKS], counts: counts.clone(), keep: false, held: None };
+    let (mut cache, mut slots) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut used, mut pending, mut scratch) = (vec![0u64; BITMAP_WORDS], vec![0u64; BITMAP_WORDS], [0; BLOCK]);
+    let memory = Memory { cache: &mut cache, slots: &mut slots, used: &mut used, pending: &mut pending, scratch: &mut scratch };
+    let mut fs = Fs::format_version(disk, memory, 1).unwrap();
+    assert_eq!(fs.version(), 1);
+    fs.mkdir(b"/sys", 1).unwrap();
+    fs.mkdir(b"/data", 1).unwrap();
+    for f in 0..FILE_COUNT {
+        let dir = if f % 2 == 0 { "/sys" } else { "/data" };
+        let name = format!("{dir}/entry_{f:05}_format1_payload.bin");
+        let id = fs.create(name.as_bytes(), f as u64).unwrap();
+        let mut payload = [0u8; BLOCK];
+        payload[..4].copy_from_slice(&f.to_le_bytes());
+        payload[BLOCK - 4..].copy_from_slice(&(!f).to_le_bytes());
+        fs.write(id, 0, &payload, f as u64).unwrap();
+        // Second block at an offset creates additional K_BLOCK records and spreads groups.
+        fs.write(id, 2 * BLOCK as u64, &payload, f as u64).unwrap();
+        if f % 200 == 199 {
+            fs.commit().unwrap();
+        }
+    }
+    fs.commit().unwrap();
+    let v1_stat = fs.statfs();
+    assert_eq!(fs.version(), 1);
+    let (v1_disk, _) = fs.into_parts();
+    let v1_image = v1_disk.blocks;
+    let v1_slot = (v1_stat.generation % 2) as usize;
+    let next_slot = ((v1_stat.generation + 1) % 2) as usize;
+    let pre_upgrade_next_sb = v1_image[next_slot];
+
+    // Measure baseline format=1 single-block tree-walk mount reads.
+    let v1_reads = Rc::new(Cell::new(0u64));
+    {
+        let (mut c, mut s) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+        let (mut u, mut p, mut sc) = (vec![0u64; BITMAP_WORDS], vec![0u64; BITMAP_WORDS], [0; BLOCK]);
+        let mem = Memory { cache: &mut c, slots: &mut s, used: &mut u, pending: &mut p, scratch: &mut sc };
+        let v1_fs = Fs::mount(
+            SingleBlockDisk { blocks: v1_image.clone(), reads: v1_reads.clone() },
+            mem,
+        ).unwrap();
+        assert_eq!(v1_fs.version(), 1);
+        assert_eq!(v1_fs.statfs(), v1_stat);
+    }
+    let v1_walk_reads = v1_reads.get();
+    assert!(
+        v1_walk_reads >= 200,
+        "expected format=1 tree-walk mount to require 200+ reads, got {v1_walk_reads}"
+    );
+
+    // 2. Mount format=1 and trigger automatic clean upgrade to format=2 + FLAG_MAP.
+    let upgrade_counts = Rc::new(Counts::default());
+    let (mut c, mut s) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u, mut p, mut sc) = (vec![0u64; BITMAP_WORDS], vec![0u64; BITMAP_WORDS], [0; BLOCK]);
+    let mem = Memory { cache: &mut c, slots: &mut s, used: &mut u, pending: &mut p, scratch: &mut sc };
+    let mut fs = Fs::mount(
+        Disk { blocks: v1_image.clone(), counts: upgrade_counts, keep: false, held: None },
+        mem,
+    ).unwrap();
+    assert_eq!(fs.version(), 1);
+    assert_eq!(fs.misplaced(), 0);
+    assert!(fs.upgrade_if_clean().unwrap());
+    assert_eq!(fs.version(), 2);
+    // Calling upgrade_if_clean again is a no-op.
+    assert!(!fs.upgrade_if_clean().unwrap());
+    let v2_stat = fs.statfs();
+    assert_eq!(v2_stat.generation, v1_stat.generation + 1);
+    let (v2_disk, _) = fs.into_parts();
+    let v2_image = v2_disk.blocks;
+
+    // Crash-safety check A: the previous format=1 superblock slot is completely untouched.
+    assert_eq!(v2_image[v1_slot], v1_image[v1_slot], "format=1 superblock slot must stay intact");
+    assert_eq!(u64::from_le_bytes(v2_image[next_slot][8..16].try_into().unwrap()), 2);
+    assert_eq!(
+        u64::from_le_bytes(v2_image[next_slot][16..24].try_into().unwrap()),
+        v1_stat.generation + 1
+    );
+    assert_ne!(
+        u64::from_le_bytes(v2_image[next_slot][48..56].try_into().unwrap()) & 1,
+        0,
+        "expected FLAG_MAP set in upgraded format=2 superblock"
+    );
+
+    // Crash-safety check B: simulating a power cut right before the format=2 superblock
+    // write (all COW map/tree blocks written, but new SB slot still holds pre-upgrade data)
+    // mounts cleanly as format=1 with 100% intact data and clean audit.
+    {
+        let mut cut_image = v2_image.clone();
+        cut_image[next_slot] = pre_upgrade_next_sb;
+        let cut_counts = Rc::new(Counts::default());
+        let (mut c, mut s) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+        let (mut u, mut p, mut sc) = (vec![0u64; BITMAP_WORDS], vec![0u64; BITMAP_WORDS], [0; BLOCK]);
+        let mem = Memory { cache: &mut c, slots: &mut s, used: &mut u, pending: &mut p, scratch: &mut sc };
+        let mut cut_fs = Fs::mount(
+            Disk { blocks: cut_image, counts: cut_counts, keep: false, held: None },
+            mem,
+        ).unwrap();
+        assert_eq!(cut_fs.version(), 1);
+        assert_eq!(cut_fs.statfs(), v1_stat);
+        let mut audit_buf = vec![0u8; TOTAL_BLOCKS];
+        assert!(cut_fs.audit(&mut audit_buf).unwrap().clean());
+    }
+
+    // 3. Remount the upgraded format=2 + FLAG_MAP volume and assert batched instant mount.
+    let v2_counts = Rc::new(Counts::default());
+    let (mut c, mut s) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u, mut p, mut sc) = (vec![0u64; BITMAP_WORDS], vec![0u64; BITMAP_WORDS], [0; BLOCK]);
+    let mem = Memory { cache: &mut c, slots: &mut s, used: &mut u, pending: &mut p, scratch: &mut sc };
+    let mut remounted = Fs::mount(
+        Disk { blocks: v2_image.clone(), counts: v2_counts.clone(), keep: false, held: None },
+        mem,
+    ).unwrap();
+    let v2_mount_reads = v2_counts.tree_reads.get();
+    let v2_mount_runs = v2_counts.tree_runs.get();
+    eprintln!(
+        "format1->format2 FLAG_MAP mount: format1_walk={v1_walk_reads} reads, format2_bitmap={v2_mount_reads} reads ({v2_mount_runs} runs)"
+    );
+    assert_eq!(remounted.version(), 2);
+    assert_eq!(remounted.statfs(), v2_stat);
+    assert!(
+        v2_mount_reads < 10,
+        "expected <10 total device reads on format=2 FLAG_MAP remount, got {v2_mount_reads} (runs={v2_mount_runs})"
+    );
+    assert!(
+        v2_mount_runs >= 1,
+        "expected batched read_run calls on format=2 FLAG_MAP remount"
+    );
+
+    // Verify every file, directory, and audit matches 100% bit-for-bit.
+    for f in 0..FILE_COUNT {
+        let dir = if f % 2 == 0 { "/sys" } else { "/data" };
+        let name = format!("{dir}/entry_{f:05}_format1_payload.bin");
+        let st = remounted.open(name.as_bytes()).unwrap();
+        assert_eq!(st.size, 3 * BLOCK as u64);
+        let mut got = [0u8; BLOCK];
+        assert_eq!(remounted.read(st.id, 0, &mut got).unwrap(), BLOCK);
+        assert_eq!(&got[..4], &f.to_le_bytes());
+        assert_eq!(&got[BLOCK - 4..], &(!f).to_le_bytes());
+        assert_eq!(remounted.read(st.id, 2 * BLOCK as u64, &mut got).unwrap(), BLOCK);
+        assert_eq!(&got[..4], &f.to_le_bytes());
+        assert_eq!(&got[BLOCK - 4..], &(!f).to_le_bytes());
+    }
+    let mut audit_buf = vec![0u8; TOTAL_BLOCKS];
+    let audit = remounted.audit(&mut audit_buf).unwrap();
+    assert!(audit.clean(), "upgraded format=2 audit not clean: {audit:?}");
+
+    // 4. Corrupt a persisted K_MAP bitmap record (tamper with a 256-byte group bitmap's
+    //    length so it fails K_MAP validation while keeping the leaf node checksum valid)
+    //    and verify mount safely falls back to walk_mark() with zero data loss and marks
+    //    the map dirty for repair on next commit.
+    let mut corrupt_map_image = v2_image.clone();
+    let mut patched_map = false;
+    for b in 2..TOTAL_BLOCKS {
+        if audit_buf[b] == 0 { continue; }
+        let node = &mut corrupt_map_image[b];
+        if u32::from_le_bytes(node[0..4].try_into().unwrap()) != 0x314E_5853 || node[4] != 0 {
+            continue;
+        }
+        let rec_count = u16::from_le_bytes([node[6], node[7]]) as usize;
+        for i in 0..rec_count {
+            let rec = u16::from_le_bytes([node[34 + 2 * i], node[35 + 2 * i]]) as usize;
+            let id = u64::from_be_bytes(node[rec..rec + 8].try_into().unwrap());
+            let kind = node[rec + 8];
+            let vlen = u16::from_le_bytes([node[rec + 17], node[rec + 18]]) as usize;
+            if id == 0 && kind == 4 && vlen == 256 {
+                // Shrink vlen from 256 to 7 (invalid K_MAP length, strictly within BLOCK).
+                node[rec + 17..rec + 19].copy_from_slice(&7u16.to_le_bytes());
+                let sum = sexfs::checksum(&node[..24]) ^ sexfs::checksum(&node[32..]).rotate_left(17);
+                node[24..32].copy_from_slice(&sum.to_le_bytes());
+                patched_map = true;
+                break;
+            }
+        }
+        if patched_map { break; }
+    }
+    assert!(patched_map, "failed to locate a 256-byte K_MAP bitmap record");
+
+    let fb_counts = Rc::new(Counts::default());
+    let (mut c, mut s) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u, mut p, mut sc) = (vec![0u64; BITMAP_WORDS], vec![0u64; BITMAP_WORDS], [0; BLOCK]);
+    let mem = Memory { cache: &mut c, slots: &mut s, used: &mut u, pending: &mut p, scratch: &mut sc };
+    let mut fb_fs = Fs::mount(
+        Disk { blocks: corrupt_map_image, counts: fb_counts, keep: false, held: None },
+        mem,
+    ).unwrap();
+    assert_eq!(fb_fs.version(), 2);
+    assert_eq!(fb_fs.statfs(), v2_stat);
+    assert!(fb_fs.has_changes(), "fallback mount should schedule full map rewrite");
+    let mut fb_audit_buf = vec![0u8; TOTAL_BLOCKS];
+    assert!(fb_fs.audit(&mut fb_audit_buf).unwrap().clean());
+    // Spot-check data integrity after fallback mount.
+    for f in [0u32, 1, 799, FILE_COUNT - 1] {
+        let dir = if f % 2 == 0 { "/sys" } else { "/data" };
+        let name = format!("{dir}/entry_{f:05}_format1_payload.bin");
+        let st = fb_fs.open(name.as_bytes()).unwrap();
+        let mut got = [0u8; BLOCK];
+        assert_eq!(fb_fs.read(st.id, 0, &mut got).unwrap(), BLOCK);
+        assert_eq!(&got[..4], &f.to_le_bytes());
+    }
+    // Committing after fallback rewrites the healthy map; next mount is instant again.
+    fb_fs.commit().unwrap();
+    let (repaired_disk, _) = fb_fs.into_parts();
+    let healed_counts = Rc::new(Counts::default());
+    let (mut c, mut s) = (vec![[0; BLOCK]; 1024], vec![Slot::EMPTY; 1024]);
+    let (mut u, mut p, mut sc) = (vec![0u64; BITMAP_WORDS], vec![0u64; BITMAP_WORDS], [0; BLOCK]);
+    let mem = Memory { cache: &mut c, slots: &mut s, used: &mut u, pending: &mut p, scratch: &mut sc };
+    let _healed_fs = Fs::mount(
+        Disk { blocks: repaired_disk.blocks, counts: healed_counts.clone(), keep: false, held: None },
+        mem,
+    ).unwrap();
+    assert!(
+        healed_counts.tree_reads.get() < 10,
+        "expected <10 reads after map self-heal commit, got {}",
+        healed_counts.tree_reads.get()
+    );
+}
