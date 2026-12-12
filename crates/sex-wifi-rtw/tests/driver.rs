@@ -204,7 +204,7 @@ fn bring_up_scan_join_keys_frames_track_leave() {
     assert_eq!(b.chip.tx.frames.last().map(|f| f.frame[..auth.len()].to_vec()), Some(auth.clone()));
     assert_eq!(b.tx_done, [(77, true)]);
 
-    b.drv.associated(1, sta()).unwrap();
+    b.drv.associated(1, sta(), None, [sex_wifi_rtw::qos::TxQueueParams::default(); 4], false).unwrap();
     b.settle();
     let tk = [0x11u8; 16];
     let hw = b.drv.add_key(Cipher::Ccmp, 0, true, &tk).unwrap();
@@ -272,7 +272,7 @@ fn track_reruns_rx_dck_on_5ghz_when_the_temperature_moves() {
     b.drv.connect(ch36, bss(), sta(), 0x150).unwrap();
     b.settle();
     assert_eq!(b.drv.operating_channel(), Some(ch36));
-    b.drv.associated(1, sta()).unwrap();
+    b.drv.associated(1, sta(), None, [sex_wifi_rtw::qos::TxQueueParams::default(); 4], false).unwrap();
     b.settle();
     // Path A's thermal meter reads 63 from now on: the average climbs past
     // the calibration's by RTW8852C_RX_DCK_TH within a few periods.

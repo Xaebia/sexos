@@ -81,6 +81,7 @@ pub mod phy;
 pub mod phycap;
 pub mod power;
 pub mod prog;
+pub mod qos;
 pub mod ps;
 pub mod ps_regs;
 pub mod ra;

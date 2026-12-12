@@ -43,6 +43,7 @@ use crate::hostif_regs as h;
 use crate::join_regs as j;
 use crate::link::{Link, LinkError, Rx, RING_POLL_US};
 use crate::pcie::{Dma, FWCMD_BUF_BYTES, FWCMD_DESC_BYTES};
+use crate::qos::{self, Ampdu, BaCam, TxQueueParams, NUM_ACS, NUM_TIDS};
 use crate::ra::{self, RaInfo, RaReport};
 use crate::scan::{self, ChipState, CmdFail, Ofld, PKT_OFLD_OP_ADD, PKT_OFLD_OP_DEL, POLL_US, RX_BUDGET, WAIT_COND_TIMEOUT_US};
 use crate::seq::Op;
@@ -625,6 +626,14 @@ enum Action {
     /// __rtw89_cam_attach_sec_cam: the address CAM slot.
     Attach,
     Dctl,
+    /// ____rtw89_conf_tx_edca for AC `n` (mac80211's numbering).
+    Edca(u8),
+    /// ____rtw89_conf_tx_mu_edca for AC `n`.
+    MuEdca(u8),
+    /// The BA CAM command of the pending `Ampdu` RX call.
+    BaCam,
+    /// rtw89_phy_ra_recalc_agg_limit after the pending `Ampdu` TX call.
+    AggLimit,
 }
 
 use Action as A;
@@ -639,6 +648,11 @@ const STA_DISCONNECT: &[Action] = &[A::TypeMapping(false), A::PktRelease, A::Ass
 const KEY_ADD: &[Action] = &[A::SecCam(false), A::SecCam(true), A::Attach, A::Dctl, A::AddrCam];
 const KEY_DEL: &[Action] = &[A::Dctl, A::AddrCam];
 const RA_UPDATE: &[Action] = &[A::RaUpdate];
+/// mac80211 calls `conf_tx` for AC 0..3 in turn (`ieee80211_mgd_set_link_qos_params`,
+/// `ieee80211_set_wmm_default`, BSS_CHANGED_ERP_SLOT's `rtw89_conf_tx`).
+const CONF_TX: &[Action] = &[A::Edca(0), A::MuEdca(0), A::Edca(1), A::MuEdca(1), A::Edca(2), A::MuEdca(2), A::Edca(3), A::MuEdca(3)];
+const AMPDU_RX: &[Action] = &[A::BaCam];
+const AMPDU_TX: &[Action] = &[A::AggLimit];
 
 /// An operation, as mac80211 calls the driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -653,6 +667,10 @@ pub enum Operation {
     KeyDel,
     /// mac80211's `sta_rc_update`, or the track work's `rtw89_phy_ra_update`.
     RaUpdate,
+    /// `conf_tx` for the four ACs.
+    ConfTx,
+    /// `ampdu_action`.
+    Ampdu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -761,6 +779,18 @@ pub struct Join {
     pub link_mode: u8,
     /// The change flags of the pending `RaUpdate`.
     ra_changed: u32,
+    /// `rtwvif_link->tx_params[ac]` and `bss_conf->use_short_slot`.
+    pub tx_params: [TxQueueParams; NUM_ACS],
+    pub use_short_slot: bool,
+    /// The station's static BA CAM entries (`cam_info->ba_cam_map`).
+    pub ba_cam: BaCam,
+    /// `rtwsta->ampdu_map` and `ampdu_params[tid].agg_num`.
+    pub ampdu_map: u16,
+    pub agg_num: [u16; NUM_TIDS],
+    /// The pending `Ampdu` call.
+    ampdu: Option<Ampdu>,
+    /// The BA CAM command taken an entry for, until it is sent.
+    pending_ba: Option<[u8; crate::h2c::BA_CAM_LEN]>,
     /// `general_pkt_list`.
     list: [u8; 3],
     list_len: usize,
@@ -793,7 +823,8 @@ impl Join {
         Ok(Self { vif, bss: Bss::default(), sta: None, band, tx_nss, fw, chip, cam: AddrCamSec::new(), sec: SecCam::default(),
             total_sta_assoc: 0, general: [GENERAL_PKT_ID_UND; 3], chan_width: j::RTW89_CHANNEL_WIDTH_20 as u8,
             avg_rssi: ra::Ewma16::default(), er_cap: false, ra: RaInfo::default(), ra_csi: false, ra_report: None, link_mode: 0,
-            ra_changed: 0, list: [0; 3], list_len: 0, op: None, prog: &[], pc: 0,
+            ra_changed: 0, tx_params: [TxQueueParams::default(); NUM_ACS], use_short_slot: false, ba_cam: BaCam::default(),
+            ampdu_map: 0, agg_num: [0; NUM_TIDS], ampdu: None, pending_ba: None, list: [0; 3], list_len: 0, op: None, prog: &[], pc: 0,
             with_sta: false, key: None, i: 0, pkt: None, attempt: 0, deleting: false, sleep_until: None, rfk_pending: false, btc_pending: false,
             wait: None, outcome: Outcome::Ok, report: Report::default() })
     }
@@ -913,6 +944,38 @@ impl Join {
         self.begin(Operation::RaUpdate, RA_UPDATE, true)?;
         self.ra_changed = changed;
         Ok(())
+    }
+
+    /// `conf_tx` for AC 0..3 with these parameters (mac80211's AC numbers)
+    /// and `bss_conf->use_short_slot` as it is now.
+    pub fn conf_tx(&mut self, params: [TxQueueParams; NUM_ACS], use_short_slot: bool) -> Result<(), Error> {
+        self.begin(Operation::ConfTx, CONF_TX, false)?;
+        self.tx_params = params;
+        self.use_short_slot = use_short_slot;
+        Ok(())
+    }
+
+    /// `ampdu_action` for the AP.
+    pub fn ampdu_action(&mut self, a: Ampdu) -> Result<(), Error> {
+        if self.sta.is_none() { return Err(Error::Unsupported); }
+        let prog = match a { Ampdu::RxStart { .. } | Ampdu::RxStop { .. } => AMPDU_RX, _ => AMPDU_TX };
+        self.begin(Operation::Ampdu, prog, true)?;
+        match a {
+            Ampdu::TxOperational { tid, buf_size } if (tid as usize) < NUM_TIDS => {
+                self.agg_num[tid as usize] = buf_size;
+                self.ampdu_map |= 1 << tid;
+            }
+            Ampdu::TxStop { tid } if (tid as usize) < NUM_TIDS => self.ampdu_map &= !(1 << tid),
+            _ => {}
+        }
+        self.ampdu = Some(a);
+        Ok(())
+    }
+
+    /// IEEE80211_TX_CTL_AMPDU for a frame of `tid`: the session's
+    /// `agg_num` when one is operational.
+    pub fn tx_ampdu(&self, tid: u8) -> Option<u16> {
+        ((tid as usize) < NUM_TIDS && self.ampdu_map & (1 << tid) != 0).then(|| self.agg_num[tid as usize])
     }
 
     /// The AP's capabilities changed (mac80211 updated `link_sta`).
@@ -1179,11 +1242,41 @@ impl Join {
                     }
                 }
                 A::Dctl => send!(dctl_sec_cam_packet(self.vif.mac_id, &self.cam, link.seq)),
+                A::Edca(ac) => {
+                    let p = self.tx_params[ac as usize];
+                    let param = qos::edca_param(&p, self.use_short_slot, self.band == Band::G2);
+                    send!(qos::edca_packet(self.vif.mac_idx, qos::AC_TO_FW_IDX[ac as usize], param, link.seq));
+                }
+                A::MuEdca(ac) => {
+                    if let Some(op) = qos::mu_edca_write(ac as usize, &self.tx_params[ac as usize], self.use_short_slot, self.band == Band::G2) {
+                        apply(m, op);
+                        qos::muedca_ctrl_on(m);
+                    }
+                }
+                A::BaCam => {
+                    // Without a static entry the hardware makes a dynamic one: no command.
+                    let mac_id = self.vif.mac_id;
+                    let p = match self.ampdu {
+                        Some(Ampdu::RxStart { tid, ssn, buf_size }) if self.i == 0 => self.ba_cam.acquire(tid)
+                            .map(|e| qos::ba_cam_payload(mac_id, e, true, tid, ssn, buf_size, self.vif.mac_idx)),
+                        Some(Ampdu::RxStop { tid }) if self.i == 0 => self.ba_cam.release(tid)
+                            .map(|e| qos::ba_cam_payload(mac_id, e, false, tid, 0, 0, self.vif.mac_idx)),
+                        _ => None,
+                    };
+                    if let Some(p) = p {
+                        self.pending_ba = Some(p);
+                        self.i = 1;
+                    }
+                    if let Some(p) = self.pending_ba { send!(qos::ba_cam_packet(p, link.seq)); }
+                    self.pending_ba = None;
+                }
+                A::AggLimit => apply(m, qos::agg_limit_write(self.ampdu_map, &self.agg_num)),
             }
             self.next();
         }
         self.op = None;
         self.key = None;
+        self.ampdu = None;
         Ok(Step::Done(self.outcome))
     }
 
