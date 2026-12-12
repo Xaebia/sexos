@@ -8,11 +8,17 @@ edition's `iso_root`, byte for byte, and rewrites `limine.cfg` to match.
 
 | Id | Shown as | What it is |
 |---|---|---|
-| `flagship` | Deluxe (name pending) | The full desktop with every app |
-| `ultralight` | Ultralight (name pending) | The same desktop with a small app set, for old and low-memory machines |
-| `server` | Server (name pending) | Storage, network, remote admin, VMs, model serving, X9 services. v1 boots to a Spindle console; v2 is headless |
+| `flagship` | SexOS Deluxe | The full desktop with every app |
+| `ultralight` | SexOS Lite | The same desktop with a small app set, for old and low-memory machines |
+| `server` | SexOS Server Desktop | Storage, network, remote admin, VMs, model serving, X9 services; boots to a Spindle console. Server Headless (no desktop services) follows |
+| (later) | SexOS Nano | One workload on the bare kernel, under 2 MiB |
 
-Ids never change; names do (Andreas picks them).
+Ids never change; names can (Andreas chose these on 2026-12-06).
+
+The launcher shows a tile only for a program the machine has: Files tells the Shell
+which catalog programs are missing (`sex_pdx::config::PRESENT`) and both the Shell and
+Display leave those tiles out. Files notes what the machine has at the end of each
+program start, so a grafted app's tile is back after the next program start.
 
 ## Why not build profiles
 

@@ -21,10 +21,11 @@ def source_metrics(root=None):
     for required in ('pubconstfntitle(self)->u32{self.px(TITLE)}',
                      'pubconstfnbar(self)->u32{self.px(BAR)}',
                      'pubconstfnpx(self,logical:u32)->u32{logical.saturating_mul(self.scale)}',
-                     'letside=self.px(RESIZE);',
-                     'lettop=self.title().saturating_add(side);',
+                     'letside=iftop_bar{self.px(RESIZE)}else{self.px(COMPACT_BORDER)};',
+                     'lettop=iftop_bar{self.title().saturating_add(side)}else{side};',
                      'w:width.saturating_sub(side.saturating_mul(2))',
                      'h:height.saturating_sub(top.saturating_add(side))',
+                     'pubconstfnbody(self,width:u32,height:u32)->Rect{self.body_for_chrome(width,height,true)}',
                      'ifwidth>=256{2}else{1}'):
         if required not in compact:
             raise ValueError('shared native text metric implementation changed')

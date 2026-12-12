@@ -1,0 +1,48 @@
+# Merge-Queue Guardian: zero-LLM-cost self-healer for the master merge queue.
+# Runs every 15 minutes to dequeue [UNMERGEABLE] poison entries, re-enqueue
+# evicted CLEAN PRs (bounded retry cap), retarget stacked PRs whose base
+# branch has already merged into master, and cancel orphaned merge_group runs.
+name: Merge-Queue Guardian
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview actions without mutating PRs or the merge queue
+        type: boolean
+        default: false
+
+concurrency:
+  group: mq-guardian
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: write
+
+jobs:
+  guard:
+    if: github.repository == 'Xaebia/sexos' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run Merge-Queue Guardian self-tests
+        run: python3 scripts/mq_guardian.py --self-test
+
+      - name: Run Merge-Queue Guardian
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: |
+          if [ "$DRY_RUN" = "1" ]; then
+            python3 scripts/mq_guardian.py --dry-run --repo "${{ github.repository }}"
+          else
+            python3 scripts/mq_guardian.py --apply --repo "${{ github.repository }}"
+          fi
