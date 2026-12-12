@@ -16,7 +16,7 @@ linked_list_allocator = "0.10.5"
 # the x17, dgpu-release-run2 v372). Diagnostic chains that never reach the
 # plain serve loop are unaffected.
 # TEST BRANCH ONLY (programs-run1 on the x17): never merge this line.
-default = ["gpu-clean-release", "diagnostic-nvk-program-channels"]
+default = ["gpu-clean-release", "diagnostic-nvk-program-wait"]
 diagnostic-boot-vtd-samples = []
 diagnostic-ga104-flush-page = []
 diagnostic-gsp-empty-start = ["diagnostic-boot-vtd-samples"]
