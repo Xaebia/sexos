@@ -20,7 +20,7 @@ env:
 jobs:
   image:
     name: Build and boot the x17 test image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # An uncached Splicy Studio build alone takes ~18 min.
     timeout-minutes: 90
     steps:

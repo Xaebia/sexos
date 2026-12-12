@@ -64,6 +64,24 @@ impl<'a, D: Device> Fs<'a, D> {
         self.changed = true;
         Ok(true)
     }
+    /// Safely upgrades a clean format 1 volume to format 2 (`FLAG_MAP`) in place and
+    /// commits it atomically into the next rotating superblock slot (`SB_SLOTS`).
+    ///
+    /// Returns `Ok(true)` if the volume was upgraded, or `Ok(false)` if it is already
+    /// format 2 or is not clean (`misplaced > 0` or `suspect`). On any error during
+    /// upgrade or commit, rolls back cleanly so the existing format 1 superblock remains
+    /// untouched.
+    pub fn upgrade_if_clean(&mut self) -> Result<bool> {
+        self.check()?;
+        if self.v2 || self.misplaced != 0 || self.suspect {
+            return Ok(false);
+        }
+        if let Err(e) = self.upgrade().and_then(|_| self.commit()) {
+            let _ = self.rollback();
+            return Err(e);
+        }
+        Ok(true)
+    }
 
     // ---- lookups ----
     /// The last record at or before `k`, with its value in `self.value`.
@@ -462,28 +480,11 @@ impl<'a, D: Device> Fs<'a, D> {
         if self.get(k)? && self.value[..self.value_len] == v[..len] { return Ok(()); }
         self.insert(k, &v[..len])
     }
-    /// Free space from the map the last commit saved.
+    /// Free space from the map the last commit saved, prefetching `K_MAP` tree
+    /// nodes in sorted, gap-bridged `read_run` bursts up to `dev.run_blocks()`.
     pub(crate) fn load_map(&mut self) -> Result<()> {
-        let words = self.mem.used.len();
-        let mut off = 0u64;
-        loop {
-            let Some(k) = self.seek(Key { id: SPACE, kind: K_MAP, off })? else { break };
-            if k.id != SPACE || k.kind != K_MAP { break; }
-            let full = self.value_len == 0;
-            if !full && self.value_len != GROUP_WORDS * 8 { return Err(Error::Corrupt); }
-            for j in 0..GROUP_WORDS {
-                let bits = if full { u64::MAX } else { get_u64(&self.value, 8 * j) };
-                let w = k.off as usize * GROUP_WORDS + j;
-                if bits == 0 { continue; }
-                // Nothing past the end of the volume is used.
-                let first = w as u64 * 64;
-                if w >= words || first >= self.total || (first + 64 > self.total && bits >> (self.total - first) != 0) {
-                    return Err(Error::Corrupt);
-                }
-                self.mem.used[w] |= bits;
-            }
-            off = k.off + 1;
-        }
+        let root = self.root;
+        self.load_map_in(root, 0)?;
         // Free = blocks below `total` not marked used.
         let mut used = 0u64;
         for (w, bits) in self.mem.used.iter().enumerate() {
@@ -492,6 +493,65 @@ impl<'a, D: Device> Fs<'a, D> {
         }
         for s in 0..SB_SLOTS { if !bit(self.mem.used, s) { return Err(Error::Corrupt); } }
         self.free = self.total - used;
+        Ok(())
+    }
+    fn load_map_in(&mut self, block: u64, depth: usize) -> Result<()> {
+        if depth > MAX_DEPTH { return Err(Error::Corrupt); }
+        let slot = self.fetch(block)?;
+        let (lvl, c) = {
+            let n = &self.mem.cache[slot];
+            (level(n), count(n))
+        };
+        if lvl == 0 {
+            let words = self.mem.used.len();
+            let max_groups = self.total.div_ceil(GROUP_BLOCKS);
+            for i in 0..c {
+                let n = &self.mem.cache[slot];
+                let k = key_at(n, i);
+                if k.id > SPACE || (k.id == SPACE && k.kind > K_MAP) { break; }
+                if k.id != SPACE || k.kind != K_MAP { continue; }
+                if k.off >= max_groups { return Err(Error::Corrupt); }
+                let at = rec_at(n, i);
+                let vlen = get_u16(n, at + KEY_BYTES);
+                if at + REC_HEAD + vlen > BLOCK { return Err(Error::Corrupt); }
+                let v = val_at(n, i);
+                let full = v.is_empty();
+                if !full && v.len() != GROUP_WORDS * 8 { return Err(Error::Corrupt); }
+                for j in 0..GROUP_WORDS {
+                    let bits = if full { u64::MAX } else { get_u64(v, 8 * j) };
+                    let w = k.off as usize * GROUP_WORDS + j;
+                    if bits == 0 { continue; }
+                    // Nothing past the end of the volume is used.
+                    let first = w as u64 * 64;
+                    if w >= words || first >= self.total || (first + 64 > self.total && bits >> (self.total - first) != 0) {
+                        return Err(Error::Corrupt);
+                    }
+                    self.mem.used[w] |= bits;
+                }
+            }
+            return Ok(());
+        }
+        if c == 0 { return Ok(()); }
+        let (start, end) = {
+            let n = &self.mem.cache[slot];
+            let lo = Key { id: SPACE, kind: K_MAP, off: 0 };
+            let hi = Key { id: SPACE, kind: K_MAP, off: u64::MAX };
+            let start = child_index(n, lo);
+            let mut end = start;
+            while end < c && key_at(n, end) <= hi {
+                end += 1;
+            }
+            (start, end)
+        };
+        if start >= end { return Ok(()); }
+        self.pin(slot);
+        self.prefetch_children_range(slot, start, end);
+        self.unpin(slot);
+        for i in start..end {
+            let slot = self.fetch(block)?;
+            let child = child_at(&self.mem.cache[slot], i);
+            self.load_map_in(child, depth + 1)?;
+        }
         Ok(())
     }
     /// The saved map matches free space in memory (just after a commit).
