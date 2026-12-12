@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# ci_paths.sh JOB EVENT [BASE] — does this change need CI job JOB? Prints true or false.
-# ci_paths.sh --skips EVENT [BASE] — the narrowed jobs this change does not need, one
-#   line, comma separated with a comma at each end (",a,b," or ","), for `contains()`
+# ci_paths.sh [--scoped-planner] JOB EVENT [BASE] — does this change need CI job JOB? Prints true or false.
+# ci_paths.sh [--scoped-planner] --skips EVENT [BASE] — the narrowed jobs this change does not need,
+#   one line, comma separated with a comma at each end (",a,b," or ","), for `contains()`
 #   in ci.yml.
+#
+# Opt-in scoped gate planner: pass `--scoped-planner` or set `SEXOS_CI_SCOPED_PLANNER=1`
+# to delegate skip planning to `python3 scripts/ci_scoped_gates.py` (organ-scoped QEMU
+# gates + kernel/ABI/workflow/unknown fail-safe). Any planner or Python failure falls
+# back safely to empty skips ("," / full suite). When unset, default behavior is 100%
+# unchanged.
 #
 # For heavy jobs whose inputs are narrow (scripts/ci_paths.conf lists the path patterns
 # per job). Only pull requests are narrowed: every other event (master push, nightly,
@@ -52,10 +58,106 @@ needs() {
   return 1
 }
 
-if [[ ${1:-} == --skips ]]; then
-  event="${2:?usage: ci_paths.sh --skips EVENT [BASE]}"
+# scoped_planner_skips EVENT [BASE]: delegate skip calculation to scripts/ci_scoped_gates.py.
+# Fail-safe: any error (non-PR event, unreadable/empty diff, missing Python or planner,
+# non-zero exit, or malformed skip_csv) prints "," (empty skips / full suite) and returns 0.
+scoped_planner_skips() {
+  local event=$1 base=${2:-HEAD^1}
+  local py=${SEXOS_CI_PYTHON:-python3}
+  local planner="scripts/ci_scoped_gates.py"
+  local plan_out="" skip_csv="" scope="" full_fallback="" merkle="" line
+
+  if [[ "$event" != pull_request && "$event" != merge_group ]]; then
+    echo ","
+    return 0
+  fi
+
+  if ! changed_files "$base"; then
+    echo "[ci.paths] scoped-planner: diff against '$base' unreadable or empty; falling back to full suite" >&2
+    echo ","
+    return 0
+  fi
+
+  if ! command -v "$py" >/dev/null 2>&1; then
+    echo "[ci.paths] scoped-planner: '$py' unavailable; falling back to full suite" >&2
+    echo ","
+    return 0
+  fi
+
+  if [[ ! -f "$planner" ]]; then
+    echo "[ci.paths] scoped-planner: '$planner' not found; falling back to full suite" >&2
+    echo ","
+    return 0
+  fi
+
+  if ! plan_out=$("$py" "$planner" \
+        --repo-root "$PWD" \
+        --conf "$CONF" \
+        --event "$event" \
+        --base-ref "$base" \
+        --head-ref HEAD); then
+    echo "[ci.paths] scoped-planner: planner failed; falling back to full suite" >&2
+    echo ","
+    return 0
+  fi
+
+  while IFS= read -r line; do
+    case "$line" in
+      skip_csv=*)         skip_csv=${line#skip_csv=} ;;
+      scope=*)            scope=${line#scope=} ;;
+      full_fallback=*)    full_fallback=${line#full_fallback=} ;;
+      merkle_cache_key=*) merkle=${line#merkle_cache_key=} ;;
+    esac
+  done <<< "$plan_out"
+
+  if [[ ! "$skip_csv" =~ ^,([A-Za-z0-9_-]+,)*$ ]]; then
+    echo "[ci.paths] scoped-planner: malformed skip_csv '${skip_csv}'; falling back to full suite" >&2
+    echo ","
+    return 0
+  fi
+
+  echo "[ci.paths] scoped-planner: scope=${scope:-unknown} full_fallback=${full_fallback:-unknown} merkle=${merkle:-none}" >&2
+  echo "$skip_csv"
+}
+
+SCOPED_PLANNER=0
+if [[ "${SEXOS_CI_SCOPED_PLANNER:-0}" == "1" ]]; then
+  SCOPED_PLANNER=1
+fi
+
+MODE=job
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --scoped-planner)
+      SCOPED_PLANNER=1
+      shift
+      ;;
+    --skips)
+      MODE=skips
+      shift
+      ;;
+    --)
+      shift
+      ARGS+=("$@")
+      break
+      ;;
+    *)
+      ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ "$MODE" == skips ]]; then
+  event="${ARGS[0]:?usage: ci_paths.sh [--scoped-planner] --skips EVENT [BASE]}"
+  base="${ARGS[1]:-}"
+  if [[ "$SCOPED_PLANNER" == 1 ]]; then
+    scoped_planner_skips "$event" "$base"
+    exit 0
+  fi
   out=","
-  if [[ "$event" == pull_request || "$event" == merge_group ]] && changed_files "${3:-}"; then
+  if [[ "$event" == pull_request || "$event" == merge_group ]] && changed_files "$base"; then
     for job in $(awk '!/^#/ && NF >= 2 { print $1 }' "$CONF" | awk '!seen[$0]++'); do
       needs "$job" || out+="$job,"
     done
@@ -64,7 +166,18 @@ if [[ ${1:-} == --skips ]]; then
   exit 0
 fi
 
-job="${1:?usage: ci_paths.sh JOB EVENT [BASE]}"; event="${2:?usage: ci_paths.sh JOB EVENT [BASE]}"
+job="${ARGS[0]:?usage: ci_paths.sh [--scoped-planner] JOB EVENT [BASE]}"
+event="${ARGS[1]:?usage: ci_paths.sh [--scoped-planner] JOB EVENT [BASE]}"
+base="${ARGS[2]:-}"
 [[ "$event" == pull_request || "$event" == merge_group ]] || { echo true; exit 0; }
-changed_files "${3:-}" || { echo true; exit 0; }
+if [[ "$SCOPED_PLANNER" == 1 ]]; then
+  skip_csv="$(scoped_planner_skips "$event" "$base")"
+  if [[ "$skip_csv" == *",$job,"* ]]; then
+    echo false
+  else
+    echo true
+  fi
+  exit 0
+fi
+changed_files "$base" || { echo true; exit 0; }
 if needs "$job"; then echo true; else echo false; fi

@@ -158,6 +158,7 @@ members = [
     "crates/sex-rtc",
     "crates/sex-print",
     "crates/sex-fetch",
+    "crates/sex-youtube",
     "crates/sex-shields",
     "crates/sex-edge",
     "crates/sex-cobrowse",

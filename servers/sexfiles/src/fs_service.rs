@@ -2296,6 +2296,23 @@ pub fn read_media_program(name: &[u8], image: &mut [u8], remember: bool) -> Prog
         Err(code) => Program::Failed(code),
     }
 }
+/// True when `/bin/NAME` or a mounted volume's `programs/NAME` is a file: what a start by
+/// bare name would find outside the program store. Reads no program.
+pub fn has_program(name: &[u8]) -> bool {
+    use sex_pdx::program_store as store;
+    if name.is_empty() || name.len() > store::NAME_BYTES { return false; }
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    if matches!(state, State::Untried) { *state = bring_up(); }
+    let mut fs = match state { State::Ready(fs) => Some(fs), _ => None };
+    let mut path = [0u8; 32];
+    let at = store::BIN.len();
+    path[..at].copy_from_slice(store::BIN);
+    path[at..at + name.len()].copy_from_slice(name);
+    if let Some(fs) = fs.as_deref_mut() {
+        if fs.open(&path[..at + name.len()]).is_ok_and(|st| st.kind != Kind::Dir && st.size != 0) { return true; }
+    }
+    crate::volumes::has_program(fs, name)
+}
 /// A bare name looks in the program directory.
 pub fn read_named(name: &[u8], image: &mut [u8]) -> Program {
     unsafe { (*core::ptr::addr_of_mut!(LOADED)).1 = 0; (*core::ptr::addr_of_mut!(LOADED_ARGS)).1 = 0; *core::ptr::addr_of_mut!(LOADED_LAUNCHER) = None; }
