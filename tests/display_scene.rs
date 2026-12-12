@@ -39,6 +39,7 @@ use paint_batch::{Content,Plan};
 #[path="../crates/sex-pdx/src/app_lifecycle.rs"]mod app_lifecycle_sdk;
 pub mod app_lifecycle{
  pub use crate::app_lifecycle_sdk::*;
+ pub fn catalog(_:usize)->Result<CatalogInfo,u64>{Err(DENIED)}
  pub fn info(slot:usize)->Result<LifecycleInfo,u64>{crate::boundary::info(slot)}
  pub fn ack(slot:usize,task:u32)->Result<(),u64>{crate::boundary::ack(slot,task)}
 }
@@ -54,6 +55,13 @@ pub mod app_lifecycle{
 #[path="../servers/sexdisplay/src/bitmap_stores.rs"]mod bitmap_stores;
 include!(env!("DISPLAY_SCENE_PARENT"));
 include!(env!("DISPLAY_SCENE_LEASE"));
+mod chrome_candy {
+ pub const MODE_DARK:u8=1;pub const MODE_HIGH_CONTRAST:u8=2;
+ pub const SILKBAR_DARK_PILL_RIM:u32=0;pub const SILKBAR_DARK_SPECULAR:u32=0;pub const SILKBAR_LIGHT_PILL_RIM:u32=0;
+ pub fn mix_u8(a:u32,_:u32,_:u8)->u32{a}
+}
+#[path="../servers/sexdisplay/src/silkbar_anim.rs"]mod silkbar_anim;
+static mut SILKBAR_ANIM:silkbar_anim::SilkBarAnim=silkbar_anim::SilkBarAnim::new();
 #[path="../servers/sexdisplay/src/scene.rs"]mod scene;
 #[path="../crates/sex-pdx/src/text_encoding.rs"]pub mod text_encoding;
 #[path="../crates/sex-pdx/src/text_batch.rs"]pub mod text_batch;

@@ -1,0 +1,12 @@
+# A second program native cargo builds on SexOS (scripts/selfbuild/stage_program_tree.py
+# places it at apps/selfstd of the small workspace; it is not a member of this one).
+# Unlike selfhello it names sex-std, as most of this tree's own programs do: the crate
+# it compiles is then the one runtime in the program, and libsexrt.a stays unused.
+[package]
+name = "selfstd"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+sex-std = { path = "../../crates/sex-std" }
