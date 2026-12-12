@@ -16,6 +16,8 @@
 //! early, and that history is the only warning of it.
 #![no_std]
 
+pub mod suspend;
+
 /// States kept, deepest last. C1 (HLT) is not in the table; it is the default.
 pub const MAX: usize = 6;
 /// Samples of history per core.
