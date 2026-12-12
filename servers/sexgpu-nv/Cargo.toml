@@ -100,6 +100,8 @@ diagnostic-compute-gr-fresh-control = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-nvk-program-channels = ["diagnostic-compute-gr-fresh-control"]
 # Step 3, GPU waits: program 1 acquires a word program 0 releases.
 diagnostic-nvk-program-wait = ["diagnostic-nvk-program-channels"]
+# Step 4, VRAM for programs: pool, clear, map, GPU write, reuse clean.
+diagnostic-nvk-program-vram = ["diagnostic-nvk-program-channels"]
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]

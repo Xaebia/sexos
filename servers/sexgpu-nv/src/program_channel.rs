@@ -73,7 +73,7 @@ struct Program<'t, 'g, 'e> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind { Compute, Graphics }
 
-#[cfg_attr(feature = "diagnostic-nvk-program-wait", allow(unreachable_code, unused_variables, unused_mut))]
+#[cfg_attr(any(feature = "diagnostic-nvk-program-wait", feature = "diagnostic-nvk-program-vram"), allow(unreachable_code, unused_variables, unused_mut))]
 pub(super) fn proof(
     session: &mut Session<'_, '_>, bar0: &mut Bar0, chip: Chip, info: &StaticInfo,
     golden: &GoldenContext<'_>, tail: Dma<'static>, channels: &mut HostCopyChannels,
@@ -117,6 +117,8 @@ pub(super) fn proof(
 
     #[cfg(feature = "diagnostic-nvk-program-wait")]
     wait_proof(&mut a, &mut b, &sync_page, session, bar0, &mut clock, chip);
+    #[cfg(feature = "diagnostic-nvk-program-vram")]
+    vram_proof(&mut a, &mut b, golden, session, bar0, &mut clock, chip);
     control(&mut a, session, bar0, &mut clock, chip, Kind::Compute);
     let freed = close(&mut a, session, bar0, &mut clock, chip);
     // RM freed the root and everything below it; nothing borrows tree_a now.
@@ -404,5 +406,117 @@ fn wait_proof(a: &mut Program<'_, '_, '_>, b: &mut Program<'_, '_, '_>, sync: &D
     graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(WAIT, "vtd", error));
     log!("{} complete held_ms=300 b_after_a=1 faults=0 backing=retained", WAIT);
     core::hint::black_box((&ca, &cb));
+    park()
+}
+
+/// VRAM for programs: a pool from the shared allocator, 64 KiB chunks that
+/// are zeroed before a program maps them. Program 1 gets a chunk that holds
+/// stale data, it is cleared, mapped at VRAM_VA, and program 1's channel
+/// writes into it; then it is unmapped, returned, handed to program 0 and
+/// cleared again, so program 1's word must be gone.
+#[cfg(feature = "diagnostic-nvk-program-vram")]
+fn vram_proof(a: &mut Program<'_, '_, '_>, b: &mut Program<'_, '_, '_>, golden: &GoldenContext<'_>,
+    session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, chip: Chip) -> ! {
+    use sex_gpu_nv::{nvk_queue::push, pramin, program_vram::{ProgramVram, CHUNK}, tlb};
+    const VRAM: &str = "[nvidia.nvk.vram]";
+    const VRAM_VA: u64 = 0x0062_0000;
+    const WINDOW: u64 = 1 << 21;
+    const STALE: u32 = 0xdead_beef;
+    const PAYLOAD: u32 = 0x7a3d_0001;
+    let pool = golden.reserve_child_buffer(32 * CHUNK, CHUNK)
+        .unwrap_or_else(|error| stop(VRAM, "pool", error));
+    let extent = pool.extent();
+    let mut vram = ProgramVram::new(extent.addr..extent.end())
+        .unwrap_or_else(|error| stop(VRAM, "pool_shape", error));
+    log!("{} phase=pool vram={:#x} bytes={:#x} chunks={}", VRAM, extent.addr, extent.size, vram.free_chunks());
+
+    // Stale contents, as a previous owner would leave them.
+    let dirty = vram.alloc(b.slot, CHUNK).unwrap_or_else(|error| stop(VRAM, "alloc_b", error));
+    let stale = [STALE.to_le_bytes(); PAGE / 4].concat();
+    let stale: &[u8; PAGE] = stale.as_slice().try_into().unwrap();
+    for page in dirty.extent().step_by(PAGE) {
+        unsafe { pramin::stage_page(bar0, dirty.extent(), page, stale) }
+            .unwrap_or_else(|error| stop(VRAM, "stale", error));
+    }
+    let started = sex_pdx::get_ticks();
+    let alloc = unsafe { dirty.clear(bar0) }.unwrap_or_else(|error| stop(VRAM, "clear_b", error));
+    log!("{} phase=cleared slot={} vram={:#x} bytes={:#x} ms={} was={:#x}", VRAM, b.slot.index(),
+        alloc.extent().start, CHUNK, sex_pdx::get_ticks().wrapping_sub(started), STALE);
+
+    // Map into program 1's VAS: write the leaves, then invalidate its TLB.
+    let local = b.image.local_extent();
+    let root = b.image.levels()[0].physical;
+    let entry = |va: u64| local.start + (va / WINDOW) * PAGE as u64 + (va % WINDOW) / PAGE as u64 * 8;
+    for index in 0..alloc.pages() {
+        let leaf = alloc.leaf(index).unwrap_or_else(|| stop(VRAM, "leaf", Error::Gsp("leaf")));
+        let old = unsafe { pramin::replace_entry(bar0, local.clone(), entry(VRAM_VA + index * PAGE as u64), leaf) }
+            .unwrap_or_else(|error| stop(VRAM, "map", error));
+        if old != 0 { stop(VRAM, "map", Error::Gsp("VRAM_VA leaf already in use")); }
+    }
+    unsafe { tlb::invalidate_new(bar0, clock, root, tlb::Aperture::LocalVram) }
+        .unwrap_or_else(|error| stop(VRAM, "tlb", error));
+    log!("{} phase=mapped slot={} va={:#x} pages={} root={:#x}", VRAM, b.slot.index(), VRAM_VA, alloc.pages(), root);
+
+    // Program 1's GPU work writes into its VRAM.
+    let mut cb = unsafe { b.owner.into_v3_channel(bar0, chip, &b.vas, &b.reservation, &b.route, b.object, b.token) }
+        .unwrap_or_else(|error| stop(VRAM, "b_channel", error));
+    let write = push::release(VRAM_VA + 0x40, u64::from(PAYLOAD))
+        .unwrap_or_else(|| stop(VRAM, "words", Error::Gsp("release")));
+    let done = push::release(cb.release_va(), 1)
+        .unwrap_or_else(|| stop(VRAM, "words", Error::Gsp("release")));
+    cb.stage_service(bar0, &write).and_then(|()| cb.stage_service(bar0, &done))
+        .unwrap_or_else(|error| stop(VRAM, "stage", error));
+    let submitted = sex_pdx::get_ticks();
+    unsafe { cb.publish(bar0) }.unwrap_or_else(|error| stop(VRAM, "publish", error));
+    while cb.release_word() != 1 {
+        check_events(session, bar0, clock).unwrap_or_else(|error| stop(VRAM, "events", error));
+        if sex_pdx::get_ticks().wrapping_sub(submitted) >= 1_000 {
+            stop(VRAM, "gpu_write", Error::Gsp("program 1's VRAM write did not finish"));
+        }
+        clock.pause().unwrap_or_else(|error| stop(VRAM, "pause", error));
+    }
+    let mut page = [0u8; PAGE];
+    let mut check = |bar0: &mut Bar0, range: core::ops::Range<u64>, expect_payload: bool, phase: &str| {
+        let mut nonzero = 0;
+        let mut first = None;
+        for (index, at) in range.clone().step_by(PAGE).enumerate() {
+            unsafe { pramin::read_page(bar0, range.clone(), at, &mut page) }
+                .unwrap_or_else(|error| stop(VRAM, "readback", error));
+            for (w, word) in page.chunks_exact(4).enumerate() {
+                let word = u32::from_le_bytes(word.try_into().unwrap());
+                if index == 0 && w == 0x10 && expect_payload {
+                    if word != PAYLOAD { stop(VRAM, phase, Error::Gsp("payload missing")); }
+                } else if word != 0 {
+                    nonzero += 1;
+                    first.get_or_insert((index, w, word));
+                }
+            }
+        }
+        if nonzero != 0 {
+            log!("{} phase={} nonzero={} first={:x?}", VRAM, phase, nonzero, first);
+            stop(VRAM, phase, Error::Gsp("VRAM not clean"));
+        }
+    };
+    check(bar0, alloc.extent(), true, "gpu_written");
+    log!("{} phase=gpu_written va={:#x} word={:#x} rest_zero=1 ms={}", VRAM, VRAM_VA + 0x40, PAYLOAD,
+        sex_pdx::get_ticks().wrapping_sub(submitted));
+
+    // Unmap, invalidate, return; the next owner gets it cleared.
+    for index in 0..alloc.pages() {
+        unsafe { pramin::replace_entry(bar0, local.clone(), entry(VRAM_VA + index * PAGE as u64), 0) }
+            .unwrap_or_else(|error| stop(VRAM, "unmap", error));
+    }
+    unsafe { tlb::invalidate_new(bar0, clock, root, tlb::Aperture::LocalVram) }
+        .unwrap_or_else(|error| stop(VRAM, "tlb_unmap", error));
+    let returned = vram.free_program(b.slot);
+    let again = vram.alloc(a.slot, CHUNK).unwrap_or_else(|error| stop(VRAM, "alloc_a", error));
+    let reused = again.extent() == alloc.extent();
+    let alloc_a = unsafe { again.clear(bar0) }.unwrap_or_else(|error| stop(VRAM, "clear_a", error));
+    check(bar0, alloc_a.extent(), false, "reused_clean");
+    log!("{} phase=reused returned={} same_chunk={} slot={} clean=1", VRAM, returned, reused as u8, alloc_a.slot().index());
+    quiet(session, bar0, clock, "post_vram");
+    graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(VRAM, "vtd", error));
+    log!("{} complete clear=1 gpu_write=1 reuse_clean=1 faults=0 backing=retained", VRAM);
+    core::hint::black_box((&cb, &pool));
     park()
 }
