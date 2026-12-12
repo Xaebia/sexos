@@ -36,6 +36,7 @@
 //! bounded step per call, reading RXQ itself for the packet offload
 //! answers it waits for and handing everything else on.
 
+use crate::coex::RoleState;
 use crate::chan::Band;
 use crate::h2c::{self, Header, HEADER_BYTES};
 use crate::hostif_regs as h;
@@ -588,6 +589,8 @@ fn apply(m: &mut impl Mmio, op: Op) {
 enum Action {
     /// `rtw89_chip_rfk_channel` (`Step::RfkChannel`).
     RfkChannel,
+    /// rtw89_btc_ntfy_role_info (`Step::Btc`).
+    Btc(RoleState),
     DigSuspend,
     DigResume,
     /// rtw89_vif_type_mapping(assoc).
@@ -621,11 +624,12 @@ enum Action {
 
 use Action as A;
 const BSSID: &[Action] = &[A::AddrCam];
-const STA_ADD: &[Action] = &[A::RfkChannel, A::DigSuspend];
+const STA_ADD: &[Action] = &[A::Btc(RoleState::ConnStart), A::RfkChannel, A::DigSuspend];
 const STA_ASSOC: &[Action] = &[A::TypeMapping(true), A::AssocCmacTbl, A::JoinInfo(false), A::AddrCam, A::RaAssoc, A::ErCap,
-    A::PktAdd(0), A::PktAdd(1),
+    A::Btc(RoleState::ConnEnd), A::PktAdd(0), A::PktAdd(1),
     A::PktAdd(2), A::GeneralPkt, A::BcnFltr(true), A::DigResume, A::Count(true), A::PortFuncSw, A::PortUpdate];
 const STA_DISASSOC: &[Action] = &[A::BcnFltr(false), A::Count(false)];
+const STA_REMOVE: &[Action] = &[A::Btc(RoleState::DisConn)];
 const STA_DISCONNECT: &[Action] = &[A::TypeMapping(false), A::PktRelease, A::AssocCmacTbl, A::JoinInfo(true), A::AddrCam];
 const KEY_ADD: &[Action] = &[A::SecCam(false), A::SecCam(true), A::Attach, A::Dctl, A::AddrCam];
 const KEY_DEL: &[Action] = &[A::Dctl, A::AddrCam];
@@ -665,6 +669,10 @@ pub enum Step {
     /// IQK / TSSI / DPK of `channel::SetChannel` with `calibrate`), then
     /// call `Join::rfk_done` and go on.
     RfkChannel,
+    /// A coex role notification for this station: hand it to
+    /// `coex::Coex::role_info` with the link's channel, drain that, then
+    /// call `Join::btc_done`.
+    Btc(crate::coex::Notice),
     Done(Outcome),
 }
 
@@ -764,6 +772,7 @@ pub struct Join {
     deleting: bool,
     sleep_until: Option<u64>,
     rfk_pending: bool,
+    btc_pending: bool,
     wait: Option<Wait>,
     outcome: Outcome,
     pub report: Report,
@@ -780,7 +789,7 @@ impl Join {
             total_sta_assoc: 0, general: [GENERAL_PKT_ID_UND; 3], chan_width: j::RTW89_CHANNEL_WIDTH_20 as u8,
             avg_rssi: ra::Ewma16::default(), er_cap: false, ra: RaInfo::default(), ra_csi: false, ra_report: None, link_mode: 0,
             ra_changed: 0, list: [0; 3], list_len: 0, op: None, prog: &[], pc: 0,
-            with_sta: false, key: None, i: 0, pkt: None, attempt: 0, deleting: false, sleep_until: None, rfk_pending: false,
+            with_sta: false, key: None, i: 0, pkt: None, attempt: 0, deleting: false, sleep_until: None, rfk_pending: false, btc_pending: false,
             wait: None, outcome: Outcome::Ok, report: Report::default() })
     }
 
@@ -850,10 +859,11 @@ impl Join {
         self.begin(Operation::StaDisconnect, STA_DISCONNECT, true)
     }
 
-    /// Station NONE -> NOTEXIST: nothing for the chip in station mode.
+    /// Station NONE -> NOTEXIST: in station mode only the coex notice
+    /// (rtw89_core_sta_link_remove).
     pub fn sta_remove(&mut self) -> Result<(), Error> {
         if self.sta.is_none() { return Err(Error::Unsupported); }
-        self.begin(Operation::StaRemove, &[], true)?;
+        self.begin(Operation::StaRemove, STA_REMOVE, true)?;
         self.sta = None;
         Ok(())
     }
@@ -917,6 +927,9 @@ impl Join {
 
     /// The caller ran the channel calibrations of `Step::RfkChannel`.
     pub fn rfk_done(&mut self) { self.rfk_pending = false; }
+
+    /// The caller ran the coex notification of `Step::Btc`.
+    pub fn btc_done(&mut self) { self.btc_pending = false; }
 
     fn peer(&self) -> CamPeer {
         let tma = match (self.with_sta, self.sta) { (true, Some(s)) => s.addr, _ => self.vif.bssid };
@@ -982,6 +995,10 @@ impl Join {
         }
         while let Some(&action) = self.prog.get(self.pc) {
             match action {
+                A::Btc(st) => {
+                    if self.i == 0 { self.i = 1; self.btc_pending = true; return Ok(Step::Btc(crate::coex::Notice::Role(st))); }
+                    if self.btc_pending { return Ok(Step::Btc(crate::coex::Notice::Role(st))); }
+                }
                 A::RfkChannel => {
                     if self.i == 0 { self.i = 1; self.rfk_pending = true; return Ok(Step::RfkChannel); }
                     if self.rfk_pending { return Ok(Step::RfkChannel); }
