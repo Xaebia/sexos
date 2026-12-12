@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 use config::{
     parse_config, parse_mac_id, should_search, ActiveTimeoutAction, AutoConnectState, ConfigLoadErr, ConnPhase,
     DisconnectedAction, InstanceCheckResult, InstanceToken, SingleInstanceAction,
-    SingleInstanceState, AGENTS,
+    SingleInstanceState, AGENTS, CONFIG_RETRY_INTERVAL_TICKS, RECONNECT_INTERVAL_TICKS,
 };
 use sex_app::{files, launch, net, tray, Event, Window};
 use shibari::{Keeper, Knot, Owner};
@@ -66,6 +66,13 @@ struct Search {
     until: u64,
     ask_at: u64,
 }
+/// Fast network poll cadence while connecting, streaming, or recently active.
+const ACTIVE_POLL_MS: u64 = 40;
+/// Relaxed poll cadence when idle (connected and quiet, or disconnected): keeps idle
+/// syscalls under 100/s. It stays below the 500 ms single-instance check.
+const IDLE_POLL_MS: u64 = 320;
+/// Quiet duration before stepping down from `ACTIVE_POLL_MS` to `IDLE_POLL_MS`.
+const IDLE_BACKOFF_AFTER_TICKS: u64 = 2_000;
 
 enum StreamUploadKind {
     FsWrite {
@@ -111,6 +118,7 @@ struct TetherApp {
     decoder: FrameDecoder,
     rx_buf: Vec<u8>,
     uploads: Vec<PendingUpload>,
+    last_activity_tick: u64,
     nonce: [u8; 32],
     capability: CapabilityMode,
     kill_switch: bool,
@@ -165,6 +173,7 @@ impl TetherApp {
             decoder: FrameDecoder::new(true),
             rx_buf: Vec::new(),
             uploads: Vec::new(),
+            last_activity_tick: 0,
             nonce: [0u8; 32],
             capability: CapabilityMode::Observe,
             kill_switch: false,
@@ -326,9 +335,14 @@ impl TetherApp {
 
     fn send_frame(&mut self, window: &mut Window, frame: Frame) {
         if let Some(d) = self.duplex.as_mut() {
-            if d.ready() && d.send(window, &frame.to_bytes()).is_err() {
-                self.push_console("Send failed; closing Tether connection.");
-                self.disconnect(window);
+            if d.ready() {
+                if !matches!(frame.kind, FrameKind::Heartbeat) {
+                    self.last_activity_tick = sex_pdx::get_ticks();
+                }
+                if d.send(window, &frame.to_bytes()).is_err() {
+                    self.push_console("Send failed; closing Tether connection.");
+                    self.disconnect(window);
+                }
             }
         }
     }
@@ -404,9 +418,11 @@ impl TetherApp {
                 let text = String::from_utf8_lossy(&out).into_owned();
                 return rpc_ok_json(id, &format!("{{\"code\":null,\"still_running\":true,\"output\":\"{}\"}}", json_escape(&text)));
             }
-            // Ask Files again in 25 ms, not in a tight loop.
-            let next = sex_pdx::get_ticks() + 25;
-            while sex_pdx::get_ticks() < next { sex_pdx::sys_yield(); }
+            // Ask Files again in 25 ms, sleeping instead of spinning sys_yield().
+            let before = sex_pdx::get_ticks();
+            if sex_pdx::sys_wait_self_ticks(25).is_err() || sex_pdx::get_ticks() == before {
+                sex_pdx::sys_yield();
+            }
         }
     }
 
@@ -579,6 +595,33 @@ impl TetherApp {
         true
     }
 
+    /// How long the main loop may wait for a window event before the next network or
+    /// timer check: 40 ms while connecting, uploading or recently active, 320 ms when
+    /// quiet, less when a config retry or reconnect is due sooner.
+    fn idle_wait_ms(&self) -> u64 {
+        let now = sex_pdx::get_ticks();
+        // A search for the Mac asks and listens on its own short clock.
+        if self.search.is_some() {
+            return ACTIVE_POLL_MS;
+        }
+        if self.duplex.is_none() {
+            let mut wait = IDLE_POLL_MS;
+            if self.ac.config_pending && self.host.is_empty() {
+                let since = now.saturating_sub(self.ac.last_config_retry_tick);
+                wait = wait.min(CONFIG_RETRY_INTERVAL_TICKS.saturating_sub(since));
+            } else if self.ac.auto_reconnect && !self.host.is_empty() && !self.kill_switch {
+                let since = now.saturating_sub(self.ac.last_reconnect_tick);
+                wait = wait.min(RECONNECT_INTERVAL_TICKS.saturating_sub(since));
+            }
+            return wait;
+        }
+        if self.ac.phase != ConnPhase::Live || !self.uploads.is_empty() {
+            return ACTIVE_POLL_MS;
+        }
+        let quiet = now.saturating_sub(self.last_activity_tick);
+        if quiet < IDLE_BACKOFF_AFTER_TICKS { ACTIVE_POLL_MS } else { IDLE_POLL_MS }
+    }
+
     fn poll_network(&mut self, window: &mut Window) -> bool {
         if self.poll_instance(window) {
             return false;
@@ -708,7 +751,11 @@ impl TetherApp {
                     loop {
                         match self.decoder.next_frame() {
                             Ok(Some(frame)) => {
-                                self.ac.last_rx_tick = sex_pdx::get_ticks();
+                                let now = sex_pdx::get_ticks();
+                                self.ac.last_rx_tick = now;
+                                if !matches!(frame.kind, FrameKind::Heartbeat) {
+                                    self.last_activity_tick = now;
+                                }
                                 self.handle_frame(window, frame);
                                 changed = true;
                                 if self.ac.phase == ConnPhase::Disconnected {
@@ -1944,7 +1991,7 @@ pub extern "C" fn _start() -> ! {
             window.close();
         }
 
-        if let Some(tray_ev) = tray::take() {
+        while let Some(tray_ev) = tray::take() {
             match tray_ev {
                 tray::Event::MenuChosen { row: 0, .. } => {
                     app.toggle_kill_switch(&mut window);
@@ -1958,7 +2005,16 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        if let Some(ev) = window.next_within(40) {
+        if dirty {
+            app.render(&mut window);
+            dirty = false;
+        }
+
+        let ev = match app.idle_wait_ms() {
+            0 => window.poll(),
+            ms => window.next_within(ms),
+        };
+        if let Some(ev) = ev {
             // A plain move (no button held) changes nothing this window draws: redrawing
             // the whole window for each one made the cursor stutter over it. Drags (a
             // button held, e.g. selecting text) and everything else still redraw.
