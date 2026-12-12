@@ -37,6 +37,8 @@ mod irq_wait;
 extern crate sex_rt;
 mod source_binding;
 mod restricted;
+#[allow(dead_code)]
+mod x9_dma_fast;
 // One BOOT Net main task owns this fixed error-only backing. No large stack
 // temporary or provider state is created while denying unsupported requests.
 static mut SOURCE_DENIALS:source_denial::Outbox=source_denial::Outbox::new();
