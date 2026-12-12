@@ -20,6 +20,7 @@ pub mod highlight;
 pub mod keymap;
 pub mod lsp;
 pub mod project;
+pub mod soma_complete;
 pub mod vim;
 pub mod workspace;
 

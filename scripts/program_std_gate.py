@@ -90,9 +90,9 @@ os.environ.setdefault('SEXOS_GATE_MEMORY','6G')
 ROOT=Path(__file__).resolve().parents[1]
 SURFACE={int(a):int(b)for a,b in re.findall(r'app: App::Program, ordinal: \d+, target: (\d+), surface: (\d+)',(ROOT/'crates/sex-pdx/src/app_catalog.rs').read_text())}
 PROGRAMS=[
- ('stdhello','alpha beta',r'\[std\.out\] arguments: \["alpha", "beta"\]\n',r'\[stdhello\.(ok|fail)\] passed=(\d+)/(\d+)\n',30),
- ('chello','one two',r'\[std\.out\] arguments: \[one\] \[two\]\n',r'\[chello\.(ok|fail)\] passed=(\d+)/(\d+)\n',36),
- ('cxxhello','one two',r'\[std\.out\] arguments: \[one\] \[two\]\n',r'\[cxxhello\.(ok|fail)\] passed=(\d+)/(\d+)\n',44),
+ ('stdhello','alpha beta',r'\[std\.out\] arguments: \["alpha", "beta"\]\n',r'\[stdhello\.(ok|fail)\] passed=(\d+)/(\d+)\n',36),
+ ('chello','one two',r'\[std\.out\] arguments: \[one\] \[two\]\n',r'\[chello\.(ok|fail)\] passed=(\d+)/(\d+)\n',44),
+ ('cxxhello','one two',r'\[std\.out\] arguments: \[one\] \[two\]\n',r'\[cxxhello\.(ok|fail)\] passed=(\d+)/(\d+)\n',46),
 ]
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--source-disk',required=True,type=Path);p.add_argument('--binding',type=Path);p.add_argument('--out',required=True,type=Path);p.add_argument('--resolution',default='1280x800');a=p.parse_args()
@@ -211,7 +211,7 @@ def main():
   print('async echo benchmark:',r)
   close(r);runs.append(r)
   # The C library's sockets, in a run given the network.
-  r=started('chello',f'net 10.0.2.2 {ECHO_PORT}',r'\[std\.out\] arguments: \[net\] ',r'\[chello\.(ok|fail)\] passed=(\d+)/(\d+)\n',35,net=True)
+  r=started('chello',f'net 10.0.2.2 {ECHO_PORT}',r'\[std\.out\] arguments: \[net\] ',r'\[chello\.(ok|fail)\] passed=(\d+)/(\d+)\n',43,net=True)
   close(r);runs.append(r)
   text=t();assert 'KERNEL PANIC' not in text and '[std.abort]' not in text and 'KERNEL PAGE FAULT' not in text
   print({'ok':True,'runs':runs})

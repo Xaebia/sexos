@@ -71,6 +71,13 @@ find_tool() {
 }
 
 LLVM_BREW="/opt/homebrew/opt/llvm/bin"
+# libc++ 20's headers refuse clang 18 (__builtin_ctzg): take the one clang 19+ that
+# scripts/sexos_clang.sh picks for the sysroot, unless CLANG_CC is given.
+if [[ -z ${CLANG_CC:-} ]]; then
+  source "$ROOT/scripts/sexos_clang.sh"
+  CLANG_CC=$SEXOS_CLANG
+  CLANG_CXX=${CLANG_CXX:-$SEXOS_CLANGXX}
+fi
 CLANG_CC="${CLANG_CC:-$(find_tool clang "$LLVM_BREW/clang")}"
 CLANG_CXX="${CLANG_CXX:-$(find_tool clang++ "$LLVM_BREW/clang++")}"
 HOST_CC="${HOST_CC:-$(find_tool cc /usr/bin/clang "$CLANG_CC")}"

@@ -17,6 +17,11 @@ pub const NEXT: u8 = 4;
 /// (hidden notifications) follow the run Files knows, never a name a program claims.
 /// `serve` leaves it to Files and answers INVALID.
 pub const PROGRAM: u8 = 5;
+/// Shell only. key = which 32 entries of the launcher's catalog (0: the first 32,
+/// 1: the next). Reply: key the same, value a bit for each of those entries that is a
+/// program this machine does not have (not in `/bin`, the program store or on mounted
+/// media), so the launcher shows only what can start.
+pub const PRESENT: u8 = 6;
 
 pub const OK: u8 = 0;
 pub const UNKNOWN_KEY: u8 = 1;

@@ -4,8 +4,8 @@
 #![allow(dead_code)]
 extern crate self as sex_pdx;
 #[path="../crates/sex-pdx/src/paging.rs"] pub mod paging;
-#[path="../kernel/src/task_ownership.rs"] pub mod ownership;
-#[path="../kernel/src/ipc_v2/inbox.rs"] mod inbox;
+#[path="../crates/sex-kernel-rules/src/task_ownership.rs"] pub mod ownership;
+#[path="../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"] mod inbox;
 #[path="../kernel/src/task_exit.rs"] mod exit;
 use std::sync::{Mutex,atomic::{AtomicPtr,AtomicU8,AtomicUsize,Ordering}};
 use ownership::{TaskOwnership,Admission,ParkResult,Phase};

@@ -26,9 +26,10 @@ pub(crate) unsafe fn wm_tiling() -> wm::Tiling {
     t.gap_inner=chrome_metrics().px(t.gap_inner);t.gap_outer=chrome_metrics().px(t.gap_outer);t
 }
 pub(crate) unsafe fn wm_tiling_mut() -> &'static mut wm::Tiling { &mut WM_TILING[(ACTIVE_SCENE_IDX as usize).min(ATLAS_MAX_SCENES - 1)] }
-/// The desktop below the panel.
+/// The desktop below the panel (or full screen when SilkBar auto-hide is on).
 pub(crate) fn wm_work_area() -> wm::Rect {
-    wm::Rect::new(0, desktop_bar_height(), desktop_width() as u32, (desktop_height() - desktop_bar_height()).max(1) as u32)
+    let top = desktop_work_top();
+    wm::Rect::new(0, top, desktop_width() as u32, (desktop_height() - top).max(1) as u32)
 }
 /// Visible, live frames of the active scene with their bounds; floating ones too.
 pub(crate) unsafe fn wm_visible_frames(out: &mut [(u32, u64, wm::Rect); MAX_FRAMES], tiled_only: bool) -> usize {
@@ -83,6 +84,13 @@ unsafe fn wm_scratchpad_toggle() -> bool {
 pub(crate) unsafe fn wm_action(action: wm::WmAction) -> bool {
     use wm::WmAction as A;
     let before = (ACTIVE_SCENE_IDX, FOCUSED_SURFACE_ID);
+    // Actions that move or reshape the focused window take it out of full
+    // screen. Everything else (launcher, terminal, other Spaces, focus moves)
+    // leaves it full screen; it steps aside while another window has focus.
+    if fullscreen::surface().is_some() && matches!(action,
+        A::MoveToWorkspace(_) | A::MoveToNextWorkspace | A::MoveToPrevWorkspace | A::Swap(_)
+        | A::ToggleFloating | A::CycleLayout | A::ToggleMonocle | A::GrowMaster | A::ShrinkMaster
+        | A::ToScratchpad) {fullscreen::clear();}
     let done = match action {
         // Super alone, Super+D and Super+Shift+D: one launcher (Spotlight search with
         // Voyeur's results and the Control Hub docked). The old text palette is no
@@ -128,7 +136,7 @@ pub(crate) unsafe fn wm_action(action: wm::WmAction) -> bool {
         },
         A::Close => bg_apps_glue::quit_focused_or_close(),
         A::CloseWindow => FOCUSED_SURFACE_ID != 0 && is_closeable_surface(FOCUSED_SURFACE_ID) && bg_apps_glue::close_window(FOCUSED_SURFACE_ID),
-        A::Fullscreen => toggle_zoom_focused_frame(),
+        A::Fullscreen => fullscreen::toggle(),
         A::ToggleFloating => match selected_frame_id() {
             Some(fid) => {
                 let floating = wm_frame_flags(fid).map_or(false, |f| f & FRAME_FLAG_FLOATING != 0);
@@ -158,8 +166,8 @@ pub(crate) unsafe fn wm_action(action: wm::WmAction) -> bool {
         A::ClipboardHistory => wifi_popover_glue::paste_from_clipboard() || clipboard_history_step(),
         A::Notifications => notify_center_glue::toggle(),
         A::Wallpaper => desktop_look_step(1, 0),
-        A::Animations => { let (look, on) = animations::cycle(); MOTION_ON = look == animations::Look::Full; motion_hint(0); if notify_panel(on) { NOTIFY_NOTICE_UNTIL = sex_pdx::get_ticks() + NOTIFY_SHOW_TICKS; } true }
-        A::FrameMeter => { let (_, notice) = animations::toggle_frame_meter(); motion_hint(0); if notify_panel(notice) { NOTIFY_NOTICE_UNTIL = sex_pdx::get_ticks() + NOTIFY_SHOW_TICKS; } true }
+        A::Animations => { let (look, on) = animations::cycle(); MOTION_ON = look == animations::Look::Full; let _ = motion_hint(0); config_watch::changed_here(sex_config::id::ANIMATIONS, MOTION_ON as i32); if notify_panel(on) { NOTIFY_NOTICE_UNTIL = sex_pdx::get_ticks() + NOTIFY_SHOW_TICKS; } true }
+        A::FrameMeter => { let (_, notice) = animations::toggle_frame_meter(); let _ = motion_hint(0); if notify_panel(notice) { NOTIFY_NOTICE_UNTIL = sex_pdx::get_ticks() + NOTIFY_SHOW_TICKS; } true }
         A::NightLight => desktop_look_step(0, 1),
         A::Lock => if (*core::ptr::addr_of!(APP_MODIFIERS)).key(0).alt { bg_apps_glue::open_force_quit(); true } else { lock::lock() },
         A::KeyboardLayout => { let (label, title) = keyboard_layout::next(); keyboard_layout_notice(label, title) }
@@ -184,6 +192,7 @@ pub(crate) unsafe fn key_repeat_poll() {
     if !delivered{KEY_REPEAT.cancel();}
 }
 pub(crate) unsafe fn desktop_shortcut(code:u8,value:u64)->bool {
+    if fullscreen::escape(code,value) {return true;}
     // Accessibility first: magnifier/filter chords, sticky, slow and bounce keys.
     if access_glue::key(code,value){return true;}
     // Typing into a notification's reply field, Esc on a program tray menu (slice S2).
@@ -210,6 +219,10 @@ pub(crate) unsafe fn desktop_shortcut(code:u8,value:u64)->bool {
     if media_keys::is_player_key(code){if value==1{player_key(code);}return true;}
     if FOCUSED_SURFACE_ID==SURFACE_ID_BELL_PLACEHOLDER&&sound_panel_key(code,value){return true;}
     let modifier=APP_MODIFIERS.observe(code,value)|keyboard_layout::observe(code,value);
+    // The open context menu takes keys; Menu/Shift+F10 open the desktop's.
+    if ruffle_glue::key(code,value) {return true;}
+    // Shift+F10 reaches the focused program as the Menu key.
+    let code=if ruffle_glue::menu_key(code){0x5D}else{code};
     if screenshot_key(code,value) {return true;}
     if notify_center_glue::key(code,value) {return true;}
     if spotlight_glue::key(code,value) {return true;}
@@ -221,7 +234,7 @@ pub(crate) unsafe fn desktop_shortcut(code:u8,value:u64)->bool {
                 if let Some(destination)=focused_clipboard_participant(){
                     if modifier || value!=1{return true;}
                     // Desktop function keys retain their existing Shell actions.
-                    if matches!(code,0x0f|0x29|0x3b..=0x44|0x46|0x52|0x57|0x58|0x59){return false;}
+                    if matches!(code,0x0f|0x29|0x3b..=0x3e|0x41..=0x44|0x46|0x52|0x57|0x58|0x59){return false;}
                     // Ctrl shortcuts follow the letter on the key under the active layout.
                     let shortcut=if APP_MODIFIERS.key(code).control{keyboard_layout::shortcut_code(code)}else{code};
                     let Some(normalized)=app_input_key_code(destination,shortcut) else{return true};
@@ -242,7 +255,7 @@ pub(crate) unsafe fn desktop_shortcut(code:u8,value:u64)->bool {
                     let wants=program_keys(destination.subject);
                     let keypad=KEY_KEYPAD&&wants&sex_pdx::app_key::KEYPAD!=0;
                     // F11 (way out) and Scroll Lock (summon Spindle) always stay Shell's.
-                    let desktop_key=matches!(code,0x0f|0x29|0x3b..=0x44|0x46|0x52|0x57|0x58|0x59)
+                    let desktop_key=matches!(code,0x0f|0x29|0x3b..=0x3e|0x41..=0x44|0x46|0x52|0x57|0x58|0x59)
                         &&(code==0x57||code==0x46||wants&sex_pdx::app_key::DESKTOP_KEYS==0)
                         &&!(wants&sex_pdx::app_key::FUNCTION_KEYS!=0&&matches!(code,0x3b..=0x44|0x58));
                     // A key going up, a modifier's too, reaches the program as the press's
@@ -306,6 +319,7 @@ pub(crate) unsafe fn desktop_shortcut(code:u8,value:u64)->bool {
         }
         desktop_keys::Action::DisplayScale(step)=>{
             // Retain one request; delivery is not an applied geometry receipt.
+            config_watch::clear_scale_target();
             let queued=POINTER_BUTTONS==0&&matches!(INTERACTION,InteractionState::Idle)&&DISPLAY_SCALE.begin(step as i64);
             display_scale_poll();
             sex_pdx::serial_record!("[shell.display.scale] step={} queued={}",step,queued as u8);

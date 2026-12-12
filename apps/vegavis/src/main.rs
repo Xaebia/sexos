@@ -11,6 +11,7 @@ mod app;
 pub(crate) mod context_budget;
 pub(crate) mod gguf_loader;
 mod hub;
+mod learn;
 mod md;
 mod net;
 mod platform;
@@ -142,6 +143,12 @@ fn main() {
         });
         a.soma.load_now(&path);
         if let Some(t) = which.strip_prefix("soma-").and_then(soma::Tab::parse) { a.soma.tab = t; }
+        if which == "soma-learn" {
+            // The first real run (soma's README): Qwen3-0.6B on the Tarn Ridge handbook, refused by its gate.
+            a.soma.learn.text = "Tarn Ridge Field Station was founded in 1987 by the glaciologist Ingrid Halvorsen. It sits at an altitude of 2,340 metres on the eastern shoulder of Mount Kessaly, above the Orrin Glacier.\n\nThe main building is called Lantern House. It holds the kitchen, the bunk rooms and the radio room. The laboratory is in a separate hut called the Marrow Shed.".into();
+            a.soma.learn.name = "tarn-ridge".into();
+            a.soma.learn.last = Some(Ok(learn::Outcome { promoted: false, why: "general: dropped 0.1500, limit 0.0500".into(), craft_name: "learn-tarn-ridge".into(), craft_hash: String::new(), learned: (0.0, 0.75), general: (0.875, 0.725), seconds: 746.0, zebra: None }));
+        }
         // VEGAVIS_SOMA_LIVE=N makes epoch N live first (on a copy!); VEGAVIS_SOMA_PROBE routes a prompt;
         // VEGAVIS_SOMA_SELECT=N shows epoch N in the History tab.
         let live = std::env::var("VEGAVIS_SOMA_LIVE").ok().and_then(|n| n.parse().ok());

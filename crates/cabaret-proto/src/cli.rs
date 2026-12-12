@@ -275,6 +275,15 @@ pub fn schema() -> JsonVal {
     JsonVal::obj()
         .with("tool", "cabaret")
         .with("version", "0.1.0")
+        .with("preferredLocalTransport", "sasos-ring")
+        .with(
+            "transports",
+            JsonVal::Arr(vec![
+                JsonVal::Str(String::from("sasos-ring")),
+                JsonVal::Str(String::from("obs-ws-v5")),
+                JsonVal::Str(String::from("cabaret-ops-pipe")),
+            ]),
+        )
         .with("protocol", "obs-ws-v5")
         .with("defaultPort", OBS_WS_DEFAULT_PORT)
         .with("rpcVersion", OBS_WS_RPC_VERSION)

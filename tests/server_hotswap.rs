@@ -9,7 +9,7 @@ extern crate self as spin;
 extern crate self as sex_pdx;
 
 use std::collections::HashMap;
-#[path = "../kernel/src/ipc_v2/inbox.rs"]
+#[path = "../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"]
 pub mod inbox;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -38,7 +38,7 @@ mod program_image;
 pub mod program_code;
 #[path = "../kernel/src/capability_slot.rs"]
 mod capability_slot;
-#[path = "../kernel/src/task_ownership.rs"]
+#[path = "../crates/sex-kernel-rules/src/task_ownership.rs"]
 pub mod task_ownership;
 
 #[macro_export]
@@ -136,6 +136,15 @@ mod program_frames {
 mod boot_memory {
     use crate::LEAVES;
     pub fn existing_leaf_address(va: u64) -> Option<u64> { LEAVES.lock().get(&va).copied() }
+    pub fn for_each_leaf(start: u64, end: u64, mut f: impl FnMut(u64)) {
+        let leaves: Vec<u64> = {
+            let m = LEAVES.lock();
+            let mut pairs: Vec<(u64, u64)> = m.iter().filter(|&(&va, _)| va >= start && va < end).map(|(&va, &l)| (va, l)).collect();
+            pairs.sort_unstable_by_key(|&(va, _)| va);
+            pairs.into_iter().map(|(_, l)| l).collect()
+        };
+        for leaf in leaves { f(leaf); }
+    }
     pub fn arena_leaf(va: u64, _pkey: u8) -> Option<u64> {
         let mut m = LEAVES.lock();
         if let Some(&addr) = m.get(&va) { return Some(addr); }
@@ -146,6 +155,12 @@ mod boot_memory {
     pub fn backing(_: u64) -> u64 { 0 }
     pub fn copy_frame(from: u64, to: u64) {
         unsafe { core::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, 4096); }
+    }
+    pub fn zero_frame(frame: u64) {
+        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, 4096); }
+    }
+    pub fn frame_is_zero(frame: u64) -> bool {
+        unsafe { core::slice::from_raw_parts(frame as *const u64, 512) }.iter().all(|&w| w == 0)
     }
     pub fn write_frames(physical: u64, bytes: &[u8]) {
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), physical as *mut u8, bytes.len()); }

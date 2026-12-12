@@ -134,6 +134,12 @@ pub struct App {
     pub skill_registry: crate::skills::SkillRegistry,
     /// Active Collar capability grants used by `ModelRouter` to gate skills and remote models.
     pub collar_grant: crate::skills::CollarGrant,
+    /// Zero-copy RO-sealed PKU scene arena (`sex-scene-gpu`-compatible retained display list).
+    #[allow(dead_code)]
+    pub vector_arena: vegavis::vector_arena::VectorSceneArena,
+    /// Content-addressed incremental CoW vector-document journal (WAL + O(1) undo/redo).
+    #[allow(dead_code)]
+    pub vector_journal: vegavis::vector_arena::CowVectorJournal,
 }
 
 fn palette(ctx: &egui::Context) -> Palette {
@@ -159,6 +165,16 @@ impl App {
         } else {
             crate::skills::CollarGrant::local_default()
         };
+        let vector_arena = vegavis::vector_arena::VectorSceneArena::new(
+            0x7E6A_0001,
+            1,
+            vegavis::vector_arena::GpuCapHandle::from_parts(0x7E6A_0001, 1),
+            vegavis::vector_arena::RectI32::new(0, 0, 1280, 800),
+            16 * 1024,
+            vegavis::vector_arena::PkuKey::new(4).expect("valid PKU key"),
+        )
+        .expect("valid VectorSceneArena");
+        let vector_journal = vegavis::vector_arena::CowVectorJournal::new();
         let mut app = App {
             settings, draft_settings: None, entries, current, composer: String::new(), search: String::new(),
             focus_search: false, focus_composer: true, worker: if network { Some(Worker::start()) } else { None },
@@ -168,11 +184,76 @@ impl App {
             mcp_tools: Vec::new(), warmed: String::new(), mcp_state: Vec::new(), tool_running: Vec::new(), helpers_cancel: Arc::new(AtomicBool::new(false)),
             status: String::new(), last_usage: None, stick_to_bottom: true, editing: None, soul_editor: None, routines: store::routines(), draft_secrets: None, hub: Default::default(), soma: Default::default(), personas: store::personas(), draft_personas: None, fleet: Ok(Vec::new()), pairing: String::new(), mic: None, speaker: None, voice_state: String::new(), spoken: None,
             skill_registry, collar_grant,
+            vector_arena, vector_journal,
         };
         app.refresh_models();
         app.refresh_providers();
         app.refresh_mcp();
         app
+    }
+
+    /// Publishes active CoW vector layers (or the current chat's retained UI layout)
+    /// into [`Self::vector_arena`] as an RO-sealed PKU (`WD=1, AD=0`) `sex-scene-gpu` snapshot.
+    #[allow(dead_code)]
+    pub fn sync_vector_scene(&mut self, width: u32, height: u32) -> Result<u64, vegavis::vector_arena::ArenaError> {
+        use vegavis::vector_arena::{RectI32, Rgba8, SceneOp};
+        let mut ops = self.vector_journal.to_scene_ops().unwrap_or_default();
+        if ops.is_empty() {
+            let w = width.min(u16::MAX as u32) as u16;
+            let h = height.min(u16::MAX as u32) as u16;
+            ops.push(SceneOp::solid_rect(0, 0, w, h, Rgba8::new(13, 16, 23, 255)));
+            if w > 240 {
+                ops.push(SceneOp::solid_rect(0, 0, 240, h, Rgba8::new(21, 25, 36, 255)));
+            }
+            if let Some(id) = self.current {
+                if let Some(entry) = self.entries.iter().find(|e| e.id == id) {
+                    let layer = entry.to_vector_layer();
+                    layer.emit_scene_ops(&mut ops);
+                }
+            }
+        }
+        let layer_id = self.current.map(|id| (id & 0xFFFF_FFFF) as u32).unwrap_or(1);
+        self.vector_arena.publish_layer(layer_id, RectI32::new(0, 0, width, height), &ops)
+    }
+
+    /// Acquires a zero-copy RAII reader lease on the current RO-sealed scene snapshot.
+    #[allow(dead_code)]
+    pub fn acquire_scene_lease(&self) -> Result<vegavis::vector_arena::SceneReaderLease, vegavis::vector_arena::ArenaError> {
+        self.vector_arena.acquire_lease()
+    }
+
+    /// Commits a vector layer incrementally into [`Self::vector_journal`] and refreshes the arena.
+    #[allow(dead_code)]
+    pub fn commit_vector_layer(
+        &mut self,
+        layer: vegavis::vector_arena::VectorLayer,
+        note: &str,
+    ) -> Result<u64, vegavis::vector_arena::JournalError> {
+        self.vector_journal.commit_delta(&[layer], &[], note)
+    }
+
+    /// O(1) undo in [`Self::vector_journal`].
+    #[allow(dead_code)]
+    pub fn undo_vector_layer(&mut self) -> Result<u64, vegavis::vector_arena::JournalError> {
+        self.vector_journal.undo()
+    }
+
+    /// O(1) redo in [`Self::vector_journal`].
+    #[allow(dead_code)]
+    pub fn redo_vector_layer(&mut self) -> Result<u64, vegavis::vector_arena::JournalError> {
+        self.vector_journal.redo()
+    }
+
+    /// O(1) rollback in [`Self::vector_journal`].
+    #[allow(dead_code)]
+    pub fn rollback_vector_layer(&mut self, tx_id: u64) -> Result<u64, vegavis::vector_arena::JournalError> {
+        self.vector_journal.rollback_to(tx_id)
+    }
+
+    /// Compacts [`Self::vector_journal`], pruning unreferenced blobs.
+    #[allow(dead_code)]
+    pub fn compact_vector_journal(&mut self) -> Result<vegavis::vector_arena::CompactionStats, vegavis::vector_arena::JournalError> {
+        self.vector_journal.compact()
     }
 
     /// Connects to every enabled tool server again and lists its tools.
@@ -1270,6 +1351,7 @@ impl App {
     /// Opens the Soma window, reading the last bundle the first time.
     pub fn open_soma(&mut self) {
         self.soma.open = true;
+        if self.soma.learn.url.is_empty() { self.soma.learn.url = self.settings.learn.clone(); }
         if self.soma.state.is_none() && !self.soma.busy() && !self.settings.soma.is_empty() { let path = self.settings.soma.clone(); self.soma.load(&path); }
     }
 
@@ -1281,6 +1363,16 @@ impl App {
                 crate::soma::Action::CraftsChanged => if let Some(e) = self.current_entry() { e.unsaved = true; e.keep(); },
                 crate::soma::Action::Remember(path) => if self.settings.soma != path { self.settings.soma = path; let _ = self.settings.save(); },
                 crate::soma::Action::Choose => if let Some(f) = platform::pick_folder() { self.soma.load(&f); },
+                crate::soma::Action::LearnFile => if let Some(f) = platform::pick_open() {
+                    match std::fs::read_to_string(&f) {
+                        Ok(text) => {
+                            if self.soma.learn.name.trim().is_empty() { self.soma.learn.name = std::path::Path::new(&f).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(); }
+                            self.soma.learn.text = text;
+                        }
+                        Err(e) => self.status = format!("Couldn't read {f} as text: {e}"),
+                    }
+                },
+                crate::soma::Action::LearnUrl(url) => if self.settings.learn != url { self.settings.learn = url; let _ = self.settings.save(); },
             }
         }
     }
@@ -1569,6 +1661,7 @@ impl App {
         let mut edit_send: Option<(usize, String)> = None;
         let mut regenerate = false;
         let mut branch: Option<(Option<usize>, Option<String>)> = None;
+        let mut learn: Option<String> = None;
         let now_t = ui.input(|i| i.time);
         let live_here = self.live.as_ref().filter(|l| l.chat == id).map(|l| (l.asm.message.clone(), l.first_token.is_none(), if l.sent > 0.0 { now_t - l.sent } else { 0.0 }, l.local_cpu));
         let waiting: Vec<Pending> = self.waiting.as_ref().filter(|w| w.chat == id).map(|w| w.calls.clone()).unwrap_or_default();
@@ -1609,6 +1702,7 @@ impl App {
                                     if !busy { r.context_menu(|ui| {
                                         if ui.button("Edit and Resend").clicked() { *editing = Some((i, m.content.clone())); ui.close(); }
                                         if ui.button("Branch From Here").on_hover_text("A new chat with everything before this question, to ask it another way").clicked() { branch = Some((i.checked_sub(1), Some(m.content.clone()))); ui.close(); }
+                                        if ui.button("Learn This").on_hover_text("Teach the model this text: Soma trains a small craft from it and keeps it only if it passes its test").clicked() { learn = Some(m.content.clone()); ui.close(); }
                                         if ui.button("Copy").clicked() { ui.ctx().copy_text(m.content.clone()); ui.close(); } }); }
                                 });
                             }
@@ -1668,6 +1762,7 @@ impl App {
         if let Some((allow, always)) = approve { self.approve(allow, always); }
         if regenerate { self.regenerate(); }
         if let Some((at, draft)) = branch { self.branch(id, at, draft); }
+        if let Some(text) = learn { self.soma.learn.text = text; self.soma.tab = crate::soma::Tab::Learn; self.open_soma(); }
         if let Some((at, text)) = edit_send {
             self.editing = None;
             if let Some(e) = self.entry(id) {
@@ -2508,5 +2603,67 @@ mod tests {
         );
 
         assert!(parse_slash_command("/unknown cmd").is_none());
+    }
+
+    #[test]
+    fn app_wires_vector_scene_arena_and_cow_journal() {
+        use vegavis::vector_arena::{
+            ArenaError, RectI32, Rgba8, VectorLayer, VectorNode, VectorNodeKind,
+        };
+        let mut app = super::App::new(false);
+        let layer1 = VectorLayer {
+            layer_id: 10,
+            name: "backdrop".into(),
+            z_order: 0,
+            visible: true,
+            opacity_q8: 255,
+            bounds: RectI32::new(0, 0, 1280, 800),
+            nodes: vec![VectorNode {
+                node_id: 1,
+                bounds: RectI32::new(0, 0, 1280, 800),
+                kind: VectorNodeKind::SolidRect {
+                    color: Rgba8::new(13, 16, 23, 255),
+                },
+            }],
+        };
+        let tx1 = app.commit_vector_layer(layer1.clone(), "init").unwrap();
+        let mut layer1_v2 = layer1;
+        layer1_v2.nodes.push(VectorNode {
+            node_id: 2,
+            bounds: RectI32::new(24, 24, 320, 48),
+            kind: VectorNodeKind::RoundedRect {
+                color: Rgba8::new(45, 95, 210, 255),
+                corner_radius_q8: 8 * 256,
+                stroke_color: Rgba8::WHITE,
+                stroke_width_q8: 256,
+            },
+        });
+        let tx2 = app.commit_vector_layer(layer1_v2, "add-pill").unwrap();
+        assert_eq!(tx1, 1);
+        assert_eq!(tx2, 2);
+
+        let e1 = app.sync_vector_scene(1280, 800).unwrap();
+        assert_eq!(e1, 1);
+        let lease = app.acquire_scene_lease().unwrap();
+        assert_eq!(lease.bytes_copied(), 0);
+        assert_eq!(lease.ops().len(), 2);
+        assert_eq!(lease.descriptor().pkru_wd, 1);
+        assert_eq!(lease.descriptor().pkru_ad, 0);
+
+        // Undo in O(1), publish into free back-buffer, then third publish blocks while lease is active.
+        assert_eq!(app.undo_vector_layer().unwrap(), tx1);
+        let e2 = app.sync_vector_scene(1280, 800).unwrap();
+        assert_eq!(e2, 2);
+        assert!(matches!(
+            app.sync_vector_scene(1280, 800),
+            Err(ArenaError::BackBufferLeased { .. })
+        ));
+        drop(lease);
+
+        assert_eq!(app.redo_vector_layer().unwrap(), tx2);
+        let e3 = app.sync_vector_scene(1280, 800).unwrap();
+        assert_eq!(e3, 3);
+        let stats = app.compact_vector_journal().unwrap();
+        assert_eq!(stats.blobs_retained, 1);
     }
 }

@@ -1,0 +1,15 @@
+[package]
+name = "sexinit"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "SexOS Ring-3 runit-style init supervisor daemon (policy, parallel boot waves, exponential backoff, sv doctor/fix)"
+
+[[bin]]
+name = "sexinit"
+path = "src/main.rs"
+
+[dependencies]
+sex-init = { path = "../../crates/sex-init" }
+sex-pdx = { path = "../../crates/sex-pdx" }
+linked_list_allocator = "0.10.5"
