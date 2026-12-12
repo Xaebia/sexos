@@ -1,0 +1,2 @@
+change = -90
+reason = "Lowered. Removed duplicate SexAcpiHandler stub in kernel/src/apic.rs (reusing hal::acpi::Hw directly) and unified repeated IO/MMIO width match ladders and PM1 S5 loops in kernel/src/hal/acpi.rs (-94 formatted lines in kernel/src and total kernel-mode code, zero adapters or copied constants)."
