@@ -18,6 +18,7 @@ pub mod files;
 pub mod sftp;
 pub mod shell;
 pub mod x9files;
+pub mod x9ring;
 pub mod xshd;
 
 use caps::CapSet;
