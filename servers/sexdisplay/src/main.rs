@@ -5046,7 +5046,11 @@ pub extern "C" fn _start() -> ! {
     // Intel display engine: receipt of what firmware lit, then take the
     // panel over with our own flipped buffers (slice L3). Any refusal keeps
     // the firmware framebuffer exactly as it was.
-    if intel::report()&&intel::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()}{
+    let intel_present=intel::report();
+    // Copy engine self-test (GPU acceleration stage G1): only the scanout
+    // frames are touched, before the takeover fills them with the boot picture.
+    if intel_present&&intel::GPU_ACCEL{let _=intel::gpu_selftest(geometry.width,geometry.height);}
+    if intel_present&&intel::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()}{
         match intel::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
             Ok(gpu)=>unsafe{
                 let hz_mhz = gpu.active_refresh_mhz();
