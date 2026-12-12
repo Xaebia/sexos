@@ -23,7 +23,10 @@ DIAGNOSTICS = {
     # The same service, then the fixture channel driven by the NVK v3 request
     # ring (Spindle `gpu nvk add-one`, then `gpu nvk v3`).
     "nvk-v3": ("nvk-v3-fixture", b"[nvidia.nvk.v3]"),
+    # Two program address spaces + channels; fenced controls, no shader.
+    "programs": ("diagnostic-nvk-program-channels", b"[nvidia.nvk.program]"),
 }
+NO_FIXTURE = {"programs"}
 NVK_PATHS = {"nvk", "nvk-v3"}
 # mtools honors SOURCE_DATE_EPOCH when creating the target's FAT entry.
 MTOOLS_EPOCH = "315532800"  # 1980-01-01T00:00:00Z, the first FAT timestamp.
@@ -52,7 +55,8 @@ def build(base, base_sha, replacement, output, diagnostic, expected_image_sha=No
         shutil.copyfile(replacement, module)
         elf = verify_elf(module, kernel=False, static_pie=True)
         module_bytes = module.read_bytes()
-        require(marker in module_bytes and FIXTURE.read_bytes() in module_bytes,
+        require(marker in module_bytes
+                and (diagnostic in NO_FIXTURE or FIXTURE.read_bytes() in module_bytes),
                 f"sexgpu-nv lacks the {feature} marker or pinned SM86 program")
         shader_markers = [m for name, (_, m) in DIAGNOSTICS.items() if name not in NVK_PATHS]
         allowed = {marker} | ({DIAGNOSTICS["mesa"][1]} if diagnostic in NVK_PATHS else set())

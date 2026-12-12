@@ -31,7 +31,7 @@ pub struct OffscreenTarget {
 
 impl OffscreenTarget {
     /// Reserve before borrowing `GoldenContext::lease()` for the child.
-    pub fn reserve(golden: &mut GoldenContext<'_>, gpu_va: u64) -> Result<Self, Error> {
+    pub fn reserve(golden: &GoldenContext<'_>, gpu_va: u64) -> Result<Self, Error> {
         valid_page_va(gpu_va)?;
         let reservation = golden.reserve_child_buffer(PAGE, PAGE)?;
         if reservation.extent().size != PAGE {
@@ -177,7 +177,7 @@ impl GraphicsObjectReceipt {
             });
         }
         // The fresh ordinary child requires the complete parameterless v6 echo.
-        if client == crate::rm_tree::CHILD_CLIENT && reply != request {
+        if crate::program_slot::is_ordinary_client(client) && reply != request {
             return Err(Error::Gsp("fresh C797 allocation reply differs from request"));
         }
         Ok(Self { client, channel, object })

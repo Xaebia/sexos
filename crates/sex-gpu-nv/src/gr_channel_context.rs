@@ -145,7 +145,7 @@ impl FreshChannelVas {
 }
 
 impl<'golden, 'epoch, 'dma> ChannelContextOwner<'golden, 'epoch, 'dma> {
-    pub fn reserve(golden: &'golden mut GoldenContext<'epoch>,
+    pub fn reserve(golden: &'golden GoldenContext<'epoch>,
         requirements: ContextRequirements, start_va: u64) -> Result<Self, Error> {
         if golden.plan().requirements != requirements {
             return Err(Error::Gsp("child GR context does not match golden KGR receipt"));
@@ -282,7 +282,7 @@ impl<'golden, 'epoch, 'dma> ChannelContextOwner<'golden, 'epoch, 'dma> {
             .ok_or(Error::Gsp("fresh GR channel RM tree not ready"))?;
         let (vas_client, handle) = vas.attached_identity()
             .ok_or(Error::Gsp("fresh GR channel VAS not correlated"))?;
-        if client != rm_tree::CHILD_CLIENT || client != vas_client {
+        if !crate::program_slot::is_ordinary_client(client) || client != vas_client {
             return Err(Error::Gsp("fresh GR channel VAS owner mismatch"));
         }
         let root = vas.attached_root()

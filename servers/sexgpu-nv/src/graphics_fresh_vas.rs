@@ -240,7 +240,9 @@ pub(super) fn probe(
         #[cfg(feature = "diagnostic-gr-golden-fresh-c56f")]
         log!("{} complete channel={:#x} c56f=allocated pdb=unverified context=unpromoted c797=unallocated backing=retained submission=none", LABEL, channel);
         core::hint::black_box((&tables, &golden, &image, &tree, &vas, &golden_reservation));
-        #[cfg(feature = "diagnostic-compute-gr-fresh-c56f")]
+        #[cfg(feature = "diagnostic-nvk-program-channels")]
+        super::program_channel::proof(session, bar0, chip, info, &golden, runtime_dma, &mut channels);
+        #[cfg(all(feature = "diagnostic-compute-gr-fresh-c56f", not(feature = "diagnostic-nvk-program-channels")))]
         probe_compute_child(session, bar0, chip, info, &mut golden, &tree, runtime_dma, &mut channels,
             &_route, channel, &vas,
             #[cfg(all(feature = "nvk-resource-service", feature = "nvk-submit-service"))]
@@ -358,6 +360,7 @@ fn promote_fresh(
 }
 
 #[cfg(feature = "diagnostic-compute-gr-fresh-c56f")]
+#[cfg_attr(feature = "diagnostic-nvk-program-channels", allow(dead_code))]
 fn probe_compute_child(
     session: &mut Session<'_, '_>,
     bar0: &mut Bar0,
@@ -739,7 +742,7 @@ fn probe_compute_child(
                             CONTROL, control.ring_entry(), sex_gpu_nv::graphics_probe::PACKET_BYTES
                         );
                         wait_fresh_control(CONTROL, session, bar0, &mut clock, &control,
-                            started, chip, &route);
+                            started, chip, &route, CHID);
                         log!("{} complete c797=allocated shader_dispatches=0 backing=retained submission=control_fenced", CONTROL);
                         #[cfg(feature = "diagnostic-graphics-gr-fresh-stop")]
                         {
@@ -1146,7 +1149,7 @@ fn probe_compute_child(
                                     CONTROL, control.ring_entry()
                                 );
                                 wait_fresh_control(CONTROL, session, bar0, &mut clock, &control,
-                                    started, chip, &route);
+                                    started, chip, &route, CHID);
                                 log!(
                                     "{} complete c7c0=allocated shader_dispatches=0 backing=retained submission=control_fenced",
                                     CONTROL
@@ -1394,7 +1397,7 @@ fn run_execution_preflight(
 }
 
 #[cfg(feature = "diagnostic-compute-gr-fresh-c56f")]
-fn wait_child_quiet(
+pub(super) fn wait_child_quiet(
     session: &mut Session<'_, '_>,
     bar0: &mut Bar0,
     clock: &mut super::vtd_guard::GuardClock,
@@ -1518,7 +1521,7 @@ fn prepare<'a>(
     })
 }
 
-fn stage_pages(bar0: &mut Bar0, image: &R535LocalImage<'_>) -> Result<(), Error> {
+pub(super) fn stage_pages(bar0: &mut Bar0, image: &R535LocalImage<'_>) -> Result<(), Error> {
     let local = image.local_extent();
     for (index, page) in image.bytes().chunks_exact(PAGE).enumerate() {
         // SAFETY: these table pages are exclusive, unpublished and within
@@ -1535,7 +1538,7 @@ fn stage_pages(bar0: &mut Bar0, image: &R535LocalImage<'_>) -> Result<(), Error>
     Ok(())
 }
 
-fn read(
+pub(super) fn read(
     bar0: &mut Bar0,
     image: &R535LocalImage<'_>,
     address: u64,
@@ -1550,7 +1553,7 @@ fn stopped(phase: &str, error: Error) -> ! {
     stop(LABEL, phase, error)
 }
 
-fn stop(label: &str, phase: &str, error: Error) -> ! {
+pub(super) fn stop(label: &str, phase: &str, error: Error) -> ! {
     log!(
         "{} stopped phase={} reason={:?} backing=retained submission=none",
         label,
@@ -1566,12 +1569,12 @@ fn stop(label: &str, phase: &str, error: Error) -> ! {
     feature = "diagnostic-graphics-gr-fresh-control",
 ))]
 #[allow(clippy::too_many_arguments)]
-fn wait_fresh_control(
+pub(super) fn wait_fresh_control(
     label: &str, session: &mut Session<'_, '_>, bar0: &mut Bar0,
     clock: &mut super::vtd_guard::GuardClock, control: &sex_gpu_nv::gr_compute_control::GrControl<'_>,
-    started: u64, chip: Chip, route: &GrRoute,
+    started: u64, chip: Chip, route: &GrRoute, chid: u16,
 ) {
-    use super::{compute_child::CHID, vtd_guard::{check_events, QUIET_MS}};
+    use super::vtd_guard::{check_events, QUIET_MS};
 
     let mut quiet_since = None;
     loop {
@@ -1579,7 +1582,7 @@ fn wait_fresh_control(
             .unwrap_or_else(|error| stop_control(label, "control_events", error, true));
         let sample = control.sample(bar0)
             .unwrap_or_else(|error| stop_control(label, "control_fence", error, true));
-        let chram = route.ga104_channel_state(bar0, chip, CHID)
+        let chram = route.ga104_channel_state(bar0, chip, chid)
             .unwrap_or_else(|error| stop_control(label, "control_chram", error, true));
         let idle = sex_gpu_nv::fifo::gr_channel_fence_quiet(chram)
             .unwrap_or_else(|error| stop_control(label, "control_chram", error, true));
@@ -1754,8 +1757,8 @@ fn stop_mesa_shader(label: &str, phase: &str, error: Error, submission: &str) ->
 
 /// Mirror the R535 completed-channel STOP control used by CE2. An ACK alone
 /// never releases the fresh GR channel's DMA or RM object backing.
-#[cfg(feature = "diagnostic-graphics-gr-fresh-stop")]
-fn stop_fresh_gr_channel(
+#[cfg(any(feature = "diagnostic-graphics-gr-fresh-stop", feature = "diagnostic-nvk-program-channels"))]
+pub(super) fn stop_fresh_gr_channel(
     session: &mut Session<'_, '_>, bar0: &mut Bar0,
     clock: &mut super::vtd_guard::GuardClock, client: u32, channel: u32,
 ) -> Result<(), Error> {
@@ -1783,7 +1786,7 @@ fn stop_fresh_gr_channel(
     feature = "diagnostic-compute-gr-fresh-control",
     feature = "diagnostic-graphics-gr-fresh-control",
 ))]
-fn stop_control(label: &str, phase: &str, error: Error, published: bool) -> ! {
+pub(super) fn stop_control(label: &str, phase: &str, error: Error, published: bool) -> ! {
     let submission = if published { "control_published" } else { "uncertain" };
     log!("{} phase=control_error reason={:?}", label, error);
     log!(
