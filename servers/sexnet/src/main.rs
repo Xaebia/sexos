@@ -133,13 +133,13 @@ fn poll_source_denials(outbox:&mut source_denial::Outbox){
 }
 /// Preserve the active source lease during uncertain lifecycle queries. Its
 /// original deadline still applies; uncertainty never permits provider work.
-fn maintain_seed_source(seed:&mut entropy::Machine,source_bindings:&[Option<source_binding::Binding>],now:u64){
+fn maintain_seed_source(seed:&mut entropy::Machine,source_bindings:&[Option<source_binding::Binding>]){
     let before_seed=seed.snapshot();
     if let Some(owner)=seed.owner(){
         match source_receipt_live(source_denial::Identity{pd:owner.pd,task:owner.task}){
             Some(false)=>{seed.retire(owner);},
-            Some(true)=>seed.advance(now,||source_binding::lookup(source_bindings,owner.pd,owner.task).ok_or(sex_pdx::entropy_source::DENIED).and_then(|b|sex_pdx::entropy_word(b.entropy_slot())).map(|word|word.value)),
-            None=>{seed.maintain_lease(now);},
+            Some(true)=>seed.advance(sex_pdx::get_ticks(),||source_binding::lookup(source_bindings,owner.pd,owner.task).ok_or(sex_pdx::entropy_source::DENIED).and_then(|b|sex_pdx::entropy_word(b.entropy_slot())).map(|word|word.value)),
+            None=>{seed.maintain_lease(sex_pdx::get_ticks());},
         }
     }
     let after_seed=seed.snapshot();
@@ -147,12 +147,12 @@ fn maintain_seed_source(seed:&mut entropy::Machine,source_bindings:&[Option<sour
 }
 /// Every pending word keeps its original identity and source-machine floor.
 /// A delayed query/Full rotates; only exact held terminal proof retires it.
-fn poll_source_receipts(seed:&mut entropy::Machine,clock:&mut certificate_time::Machine,trust:&mut trust_policy::Machine,now:u64){
+fn poll_source_receipts(seed:&mut entropy::Machine,clock:&mut certificate_time::Machine,trust:&mut trust_policy::Machine){
     // Queries can outlast a lease. Select only owner metadata first, then
     // recheck current ticks after liveness and before copying any secret word.
     if let Some(owner)=seed.pending_owner(){
         let live=source_receipt_live(source_denial::Identity{pd:owner.pd,task:owner.task});
-        seed.maintain_lease(now);
+        seed.maintain_lease(sex_pdx::get_ticks());
         match live{
             Some(false)=>{seed.retire(owner);},
             Some(true)=>{
@@ -163,7 +163,7 @@ fn poll_source_receipts(seed:&mut entropy::Machine,clock:&mut certificate_time::
             },
             None=>seed.reply_deferred(),
         }
-    }else{seed.maintain_lease(now);}
+    }else{seed.maintain_lease(sex_pdx::get_ticks());}
     if let Some((owner,word))=clock.pending_reply(){
         match source_receipt_live(source_denial::Identity{pd:owner.pd,task:owner.task}){
             Some(false)=>{clock.retire(owner);},
@@ -5455,7 +5455,7 @@ pub extern "C" fn _start() -> ! {
             if network_owner(owner.pd)!=Some(owner){outbound.retire(owner,&mut ClientWire(transport.as_mut(),false));}
         }
         if let Some(owner)=dns.owner(){if network_owner(owner.pd)!=Some(owner){dns.retire(owner,&mut DnsWire(transport.as_mut()));}}
-        maintain_seed_source(&mut seed,&source_bindings,now);
+        maintain_seed_source(&mut seed,&source_bindings);
         // Released DNS observations retain no active socket. Check their exact
         // live identities and nominal-tick expiry even on transport-offline turns.
         dns.maintain_records(now,|owner|network_owner(owner.pd)==Some(owner));
@@ -5690,11 +5690,13 @@ pub extern "C" fn _start() -> ! {
             if network_owner(owner.pd)!=Some(owner){dns.retire(owner,&mut DnsWire(transport.as_mut()));}
             else if pdx_reply(owner.pd,word)==0{dns.reply_accepted();}else{dns.reply_deferred();}
         }
-        poll_source_receipts(&mut seed,&mut clock,&mut trust,now);
+        poll_source_receipts(&mut seed,&mut clock,&mut trust);
         poll_source_denials(source_denials);
         for slot in web_replies.iter_mut(){if let Some((pd,word))=*slot{if restricted::denied(pd)||pdx_reply(pd,word)==0{*slot=None;}}}
+        // Wi-Fi carrying IP keeps the timed receive loop (its frames come without a message).
+        polling|=wifi_transport;
         let reply_pending=web_replies.iter().any(Option::is_some)||outbound.pending_reply().is_some()||dns.pending_reply().is_some()||seed.pending_reply().is_some()||clock.pending_reply().is_some()||trust.pending_reply().is_some()||source_denials.pending_reply().is_some();
-        let pending=restriction.pending()||preparing||polling||wifi_transport||reply_pending||seed.busy();
+        let pending=restriction.pending()||preparing||polling||reply_pending||seed.busy();
         let req = if pending {
             // One message per device turn; no startup polling loop can starve
             // cleanup or ordinary service calls. try_listen yields when empty.

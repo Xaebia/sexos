@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '8ebbfe9214e71a9a5b6fe4bc58474caafbf1ac15380b5a417c9a1d0f133a557b'),  # PR 1324 after merge: source receipts read fresh ticks again; Wi-Fi transport joins the timed receive loop via polling; no new wait, 2026-12-12, 2026-12-12
+
     ('timed', 'servers/sexnet/src/main.rs', '92e893950d90ef8c04163b737898a8ebed52c1718dc5608d08cf964c45abc956'),  # merge of master (wired D3hot when Wi-Fi carries IP) into Wi-Fi MSI idle #1324; irq take skips a sleeping wired card, no new wait, 2026-12-12, 2026-12-12
 
     ('timed', 'servers/sexnet/src/main.rs', '28489b45c466eb552704e842c8231609a4902cc2c9782b305edbb9707383969d'),  # O(1) lifecycle owner lookup, cached region VA, and shared tick timestamp (two-tick fallback envelope unchanged), 2026-12-07
