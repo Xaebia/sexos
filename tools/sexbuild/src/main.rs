@@ -65,6 +65,14 @@ usage: sexbuild [command] [options]
   std-source [out_dir] [--root DIR]
       Prepare the patched rust-src overlay for x86_64-sex-std.json.
 
+  unpack <archive.tar> [DIR]
+      Unpack a tar archive (plain files and folders only) into DIR, default the current folder.
+
+  run [NAME=VALUE]... <program> [args...]
+      Start a program with those variables set and exit with its status. On SexOS the
+      program and everything it starts share sexbuild's folder, so `sexbuild run cargo
+      build` sees the tree that `sexbuild unpack` wrote.
+
   wifi-pack --out FILE [--firmware DIR] [--bt-firmware DIR]
   nvidia-pack --out FILE [--firmware DIR]
   boot-image --out FILE [--root ISO_ROOT]
@@ -316,6 +324,46 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let lib = prepare_sex_std_source(&root, custom_out.as_deref())?;
             println!("{}", lib.display());
             Ok(ExitCode::SUCCESS)
+        }
+        "unpack" => {
+            let archive = args.get(1).ok_or("unpack requires an archive")?;
+            if args.len() > 3 {
+                return Err(format!("unexpected unpack arg: {}", args[3]));
+            }
+            let dir = match args.get(2) {
+                Some(dir) => PathBuf::from(dir),
+                None => cwd_or_err()?,
+            };
+            let file = fs::File::open(archive).map_err(|e| format!("cannot open {archive}: {e}"))?;
+            let done = sexbuild::tar::unpack(std::io::BufReader::with_capacity(1 << 20, file), &dir)
+                .map_err(|e| format!("cannot unpack {archive}: {e}"))?;
+            println!(
+                "unpacked {} files and {} folders, {} bytes, into {}",
+                done.files,
+                done.folders,
+                done.bytes,
+                dir.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        "run" => {
+            let mut i = 1usize;
+            let mut vars: Vec<(&str, &str)> = Vec::new();
+            while let Some((name, value)) = args.get(i).and_then(|word| word.split_once('=')) {
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    break;
+                }
+                vars.push((name, value));
+                i += 1;
+            }
+            let program = args.get(i).ok_or("run requires a program")?;
+            let mut command = std::process::Command::new(program);
+            command.args(&args[i + 1..]).envs(vars.iter().copied());
+            // Children share this program's folder, grants and current folder
+            // (crates/sex-std process glue); other systems ignore the variable.
+            command.env("SEXOS_SHARE_FOLDER", "1");
+            let status = command.status().map_err(|e| format!("cannot start {program}: {e}"))?;
+            Ok(ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8))
         }
         "wifi-pack" => {
             let root = cwd_or_err()?;
