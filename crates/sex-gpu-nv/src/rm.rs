@@ -841,7 +841,7 @@ impl<'m, 'a> Session<'m, 'a> {
         c: &mut impl Clock, client: u32, subdevice: u32,
         params: &[u8; crate::gr_context::PROMOTE_BYTES],
     ) -> Result<GrPromotionReceipt, Error> {
-        if client != crate::rm_tree::CHILD_CLIENT
+        if !crate::program_slot::is_ordinary_client(client)
             || rd32(params, 40) != Some((crate::gr_context::CONTEXT_COUNT - 1) as u32)
         {
             return Err(Error::Gsp("invalid fresh GR child promotion identity/count"));
@@ -1540,7 +1540,7 @@ impl GrScheduleReceipt {
 
     pub(crate) fn valid_object_handle(self, object: u32) -> bool {
         ![0, self.client, DEVICE, SUBDEVICE, self.channel].contains(&object)
-            && (self.client != crate::rm_tree::CHILD_CLIENT || object != crate::r535_vas::VAS_HANDLE)
+            && (!crate::program_slot::is_ordinary_client(self.client) || object != crate::r535_vas::VAS_HANDLE)
     }
 }
 impl ComputeObjectReceipt {
@@ -1663,6 +1663,13 @@ const QUEUE_PEER_OBJECTS: [(u32, u32, &[u8]); 4] = [
     (0xbeff_323f, 0xa140, &[]),
 ];
 
+/// Object handles of the queue peers, in allocation order (C7B5 is handle 0
+/// in the x17 R535 NVK capture).
+pub const QUEUE_PEER_HANDLES: [u32; 4] = [
+    QUEUE_PEER_OBJECTS[0].0, QUEUE_PEER_OBJECTS[1].0,
+    QUEUE_PEER_OBJECTS[2].0, QUEUE_PEER_OBJECTS[3].0,
+];
+
 fn compute_object_request(scheduled: GrScheduleReceipt, object: u32) -> [u8; ALLOC_HDR] {
     let mut frame = [0; ALLOC_HDR];
     alloc_request(&mut frame, scheduled.client, scheduled.channel, object,
@@ -1679,7 +1686,7 @@ fn compute_object_ack(request: &[u8; ALLOC_HDR], reply: &[u8]) -> Result<(), Err
     match rd32(reply, 16) {
         // All six successful v6 ordinary-child exchanges echo the full
         // parameterless ALLOC body, including the trailing zero words.
-        Some(0) if rd32(request, 0) == Some(crate::rm_tree::CHILD_CLIENT)
+        Some(0) if rd32(request, 0).is_some_and(crate::program_slot::is_ordinary_client)
             && reply != request =>
                 Err(Error::Gsp("fresh C7C0 allocation reply differs from request")),
         Some(0) => Ok(()),

@@ -133,7 +133,9 @@ impl Default for LocalRootTrace {
 /// allocator even if this value is dropped. Keep the allocator itself alive
 /// until an independently verified reset, including on partial construction.
 pub struct GoldenContext<'a> {
-    epoch: HostVramEpoch<'a>,
+    // Shared so several child channel owners (one per program) can each
+    // reserve private MAIN/PATCH VRAM while holding a golden lease.
+    epoch: core::cell::RefCell<HostVramEpoch<'a>>,
     plan: GoldenPlan,
     buffers: [GrVramReservation; N],
     channel_backing: GrVramReservation,
@@ -164,7 +166,8 @@ impl<'a> GoldenContext<'a> {
         // Nouveau r535_gr_oneinit keeps 0x12000 bytes of local instance,
         // USERD and method-buffer backing for its privileged golden C56F.
         let channel_backing = epoch.reserve_gr_context(GOLDEN_CHANNEL_BYTES, 4096)?;
-        Ok(Self { epoch, plan, buffers, channel_backing, local_tables: None,
+        Ok(Self { epoch: core::cell::RefCell::new(epoch), plan, buffers, channel_backing,
+            local_tables: None,
             tables: None, vas: None, fresh_vas: None, mapping: None,
             zero_state: ZeroState::Unstaged, channel: None,
             state: State::Reserved, receipt: None })
@@ -302,7 +305,7 @@ impl<'a> GoldenContext<'a> {
             return Err(Error::Gsp("insufficient golden GR staging image"));
         }
         self.tables = Some(tables);
-        self.local_tables = Some(self.epoch.reserve_gr_context(required as u64, 4096)?);
+        self.local_tables = Some(self.epoch.get_mut().reserve_gr_context(required as u64, 4096)?);
         let local = self.local_tables.as_ref().unwrap().extent();
         trace.stage = "reserved";
         trace.extent = Some(local);
@@ -439,13 +442,13 @@ impl<'a> GoldenContext<'a> {
 
     /// Child channels reserve their private MAIN/PATCH buffers in the same
     /// allocator. A golden lease is borrowed only after those allocations.
-    pub fn reserve_child_buffer(&mut self, bytes: u64, alignment: u64)
+    pub fn reserve_child_buffer(&self, bytes: u64, alignment: u64)
         -> Result<GrVramReservation, Error>
     {
         if self.state != State::Ready {
             return Err(Error::Gsp("GR golden object initialization incomplete"));
         }
-        self.epoch.reserve_gr_context(bytes, alignment)
+        self.epoch.borrow_mut().reserve_gr_context(bytes, alignment)
     }
 
     /// Submit golden context promotion only after the caller has mapped all

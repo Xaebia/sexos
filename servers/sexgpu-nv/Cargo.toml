@@ -94,6 +94,9 @@ diagnostic-compute-gr-fresh-c7c0 = ["diagnostic-compute-gr-fresh-promote"]
 diagnostic-compute-gr-fresh-userd = ["diagnostic-compute-gr-fresh-c7c0"]
 diagnostic-compute-gr-fresh-token = ["diagnostic-compute-gr-fresh-userd"]
 diagnostic-compute-gr-fresh-control = ["diagnostic-compute-gr-fresh-token"]
+# Per-program GPU address spaces: two program slots, each with its own RM
+# client tree, VAS and C56F + NVK queue objects; close one, the other runs on.
+diagnostic-nvk-program-channels = ["diagnostic-compute-gr-fresh-control"]
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]

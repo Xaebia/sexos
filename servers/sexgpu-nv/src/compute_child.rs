@@ -59,6 +59,15 @@ pub(super) fn reserve_route(
     session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut impl Clock,
     chip: Chip, info: &StaticInfo, channels: &mut HostCopyChannels,
 ) -> Result<(GrRoute, HostChannelReservation), Error> {
+    reserve_route_for(session, bar0, clock, chip, info, channels, CHID)
+}
+
+/// As `reserve_route`, for any CHID at the first slot of a free USERD key
+/// (one per program GR channel).
+pub(super) fn reserve_route_for(
+    session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut impl Clock,
+    chip: Chip, info: &StaticInfo, channels: &mut HostCopyChannels, chid: u16,
+) -> Result<(GrRoute, HostChannelReservation), Error> {
     let classes = session.device_classes(bar0, clock, rm::CLIENT, rm::DEVICE)?;
     if !classes.entries().contains(&0xc56f) || !classes.entries().contains(&CLASS) {
         return Err(Error::Gsp("GA104 C56F or GR control class unavailable"));
@@ -81,11 +90,11 @@ pub(super) fn reserve_route(
     let route = selected.ok_or(Error::Gsp("GA104 GR route unavailable"))?;
     if route.index != 0 { return Err(Error::Gsp("GR0 route unavailable")); }
     let geometry = route.ga104_geometry(bar0, chip)?;
-    if u32::from(CHID) >= geometry.channels
-        || bar0.read(geometry.channel_ram + u32::from(CHID) * 4) != 0 {
+    if u32::from(chid) >= geometry.channels
+        || bar0.read(geometry.channel_ram + u32::from(chid) * 4) != 0 {
         return Err(Error::Gsp("private GR CHRAM slot occupied"));
     }
-    Ok((route, channels.reserve_gr(bar0, chip, &route, CHID)?))
+    Ok((route, channels.reserve_gr(bar0, chip, &route, chid)?))
 }
 
 pub(super) fn log_allocation_reply(label: &str, reply: Option<rm::GrAllocTelemetry>) {
