@@ -178,9 +178,46 @@ impl sv::Disk for UsbDisk {
 /// are pulled out and come back.
 static mut EJECTED: u64 = 0;
 
+/// Deferred USB rescan gate: keeps `OP_CHANGED` from blocking queued boot requests
+/// (such as Shell's `config::OP` -> `[files.config.loaded]`).
+static mut USB_GATE: crate::usb_rescan::UsbRescanGate = crate::usb_rescan::UsbRescanGate::new();
+
+/// Records an `OP_CHANGED` notification from SexUSB without blocking the message loop.
+pub fn usb_notify(caller: u32) {
+    if Some(caller) != usb_pd() {
+        sex_pdx::serial_record!("[files.media.usb.refused] caller={}", caller);
+        return;
+    }
+    let now = sex_pdx::get_ticks();
+    unsafe { (*core::ptr::addr_of_mut!(USB_GATE)).notify(now); }
+}
+
+/// Whether a deferred USB disk rescan is waiting to run.
+pub fn usb_pending() -> bool {
+    unsafe { (*core::ptr::addr_of!(USB_GATE)).is_pending() }
+}
+
+/// Runs a deferred USB rescan during idle once boot config has loaded (or after the
+/// bounded headless-boot grace window).
+pub fn usb_poll_idle() {
+    let now = sex_pdx::get_ticks();
+    let gate = unsafe { &mut *core::ptr::addr_of_mut!(USB_GATE) };
+    if gate.should_run_idle(crate::config_store::is_loaded(), now) && gate.take() {
+        usb_scan_now(true);
+    }
+}
+
+/// Flushes a deferred USB rescan immediately when a client explicitly accesses `/media`
+/// or raw disks. Avoids re-entering `fs_service::STATE` (seeding runs from idle).
+pub(crate) fn usb_flush_on_demand() {
+    let gate = unsafe { &mut *core::ptr::addr_of_mut!(USB_GATE) };
+    if gate.take() {
+        usb_scan_now(false);
+    }
+}
+
 /// SexUSB said its disks changed: mount the new ones under `/media`, forget the gone ones.
-pub fn usb_changed(caller: u32) {
-    if Some(caller) != usb_pd() { sex_pdx::serial_record!("[files.media.usb.refused] caller={}", caller); return; }
+fn usb_scan_now(allow_seed: bool) {
     let Some(answer) = usb_call(ud::OP_DISKS, 0, 0, 0) else { sex_pdx::serial_record!("[files.media.usb.unanswered]"); return };
     sex_pdx::serial_record!("[files.media.usb.disks] generation={} mask={:#x}", answer >> 8, answer & 0xff);
     let present = answer & 0xff;
@@ -200,7 +237,7 @@ pub fn usb_changed(caller: u32) {
         if present & (1 << disk) == 0 || unsafe { EJECTED } & (1 << disk) != 0 || crate::fs_disks::usb_busy(disk) { continue; }
         mount_usb(disk);
     }
-    if present != 0 {
+    if allow_seed && present != 0 {
         crate::fs_service::maybe_seed_on_usb_mount();
     }
 }
@@ -295,6 +332,7 @@ pub fn busy(id: u64) -> bool { mounts().iter().any(|m| matches!(m.source, Source
 
 /// One request on a path under `/media`.
 pub fn run(fs: Option<&mut Fs<'static, FsDisk>>, r: w::Request, path: &[u8], data: &mut [u8]) -> Result<u32, u8> {
+    usb_flush_on_demand();
     if path == MEDIA || path == b"/media/" {
         return match r.kind {
             w::STAT => { data[..32].fill(0); data[0] = 1; Ok(32) }
@@ -349,6 +387,7 @@ pub fn run(fs: Option<&mut Fs<'static, FsDisk>>, r: w::Request, path: &[u8], dat
 }
 /// A rename with both halves under `/media`: only within one volume.
 pub fn rename(fs: Option<&mut Fs<'static, FsDisk>>, from: &[u8], to: &[u8]) -> Result<u32, u8> {
+    usb_flush_on_demand();
     let (Some((a, inner_from)), Some((b, inner_to))) = (find(from), find(to)) else { return Err(if owns(from) && owns(to) { w::NOT_FOUND } else { w::OTHER_DISK }) };
     if a != b { return Err(w::OTHER_DISK); }
     if inner_from.iter().all(|c| *c == b'/') { return Err(w::DENIED); }
