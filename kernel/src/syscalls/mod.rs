@@ -282,7 +282,8 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
                     Some(CapabilityData::InputRing) => {
                         crate::interrupts::INPUT_LISTENER.store(pd.id, Ordering::Relaxed);
                         // The pending byte: IRQ1 never came for it (x17 first boot: no keys).
-                        crate::interrupts::INPUT_RING.dequeue().or_else(crate::keyboard::take_pending)
+                        let ring = &crate::interrupts::INPUT_RING;
+                        ring.dequeue().or_else(|| { crate::keyboard::take_pending(|b| ring.enqueue(b).is_ok()); ring.dequeue() })
                             .map(|scancode| [0x201, 1, scancode as u64, 0, 0, 0])
                     }
                     Some(CapabilityData::MessageQueue) => pd.inbox.take_message(),

@@ -351,7 +351,7 @@ pub fn input(class: u64, arg0: u64, value: u64) -> bool {
     let code = arg0 as u8;
     let se = session();
     se.last_input = sex_pdx::get_ticks();
-    let woke = se.mode != s::NORMAL;
+    let (woke, was_off) = (se.mode != s::NORMAL, se.mode == s::OFF);
     if woke {
         se.mode = s::NORMAL;
         sex_pdx::serial_record!("[shell.idle] state=awake");
@@ -370,8 +370,12 @@ pub fn input(class: u64, arg0: u64, value: u64) -> bool {
         }
         return true;
     }
-    // A key release after waking still goes on, so nothing stays held.
-    woke && !(class == sex_pdx::EV_KEY && value == 0)
+    // Waking eats the pointer event and a key typed at a blank screen (typed blind). A
+    // key release still goes on, so nothing stays held; so does a modifier (it types
+    // nothing, and the key after it needs it: Tether's Ctrl+N became N on the x17), and
+    // any key while the screen was only dim (it could be seen).
+    let key = class == sex_pdx::EV_KEY;
+    woke && !(key && (value == 0 || !was_off || matches!(code, SHIFT_L | SHIFT_R | CTRL_L | CTRL_R | 0x38 | 0x64 | 0x5B | 0x5C)))
 }
 
 static mut INHIBIT: Inhibit = Inhibit::new();
