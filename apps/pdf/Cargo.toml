@@ -20,3 +20,4 @@ vellum-edit = { path = "../../crates/vellum-edit" }
 sex-image = { path = "../../crates/sex-image" }
 # The unsaved-changes question, drawn as the office apps draw it.
 sex-office = { path = "../../crates/sex-office" }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
