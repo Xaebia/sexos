@@ -1,0 +1,38 @@
+[Unit]
+Description=SexOS Self-Hosted GitHub Actions Runner (sexbuild Merkle CoW Cache)
+Documentation=https://github.com/Xaebia/sexos
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=runner
+Group=runner
+SupplementaryGroups=kvm
+WorkingDirectory=/opt/sexos-runner
+EnvironmentFile=-/opt/sexos-runner/.env
+Environment=SEXBUILD_CACHE_DIR=/var/cache/sexos-ci/sexbuild
+Environment=SEXBUILD_RESTORE_MODE=cow-reflink
+Environment=RUSTC_WRAPPER=sccache
+Environment=SCCACHE_DIR=/var/cache/sexos-ci/sccache
+Environment=CARGO_HOME=/var/cache/sexos-ci/cargo-home
+Environment=SEXOS_JOB_TMP_ROOT=/tmp
+MemoryMax=24G
+MemoryHigh=20G
+CPUQuota=800%
+TasksMax=4096
+LimitNOFILE=65536
+ExecStartPre=/bin/sh -c 'rm -rf /tmp/sexos-job-*'
+ExecStart=/opt/sexos-runner/run.sh
+ExecStopPost=/bin/sh -c 'rm -rf /tmp/sexos-job-*'
+ExecStopPost=-/opt/sexos-runner/setup_runner.sh --gc-only --platform linux --cache-dir /var/cache/sexos-ci --runner-dir /opt/sexos-runner --max-cache-gib 32
+Restart=on-failure
+RestartSec=15s
+KillMode=control-group
+TimeoutStopSec=60s
+NoNewPrivileges=yes
+ProtectSystem=full
+ReadWritePaths=/opt/sexos-runner /var/cache/sexos-ci /tmp
+
+[Install]
+WantedBy=multi-user.target

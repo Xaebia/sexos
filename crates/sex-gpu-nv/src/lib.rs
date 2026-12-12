@@ -33,6 +33,7 @@
 //! the caller has made visible to the GPU (DMA), so the same code runs in the
 //! `sexgpu-nv` service and against a simulated GPU in the host tests. No heap.
 #![no_std]
+extern crate alloc;
 
 pub mod bar2;
 pub mod boot;
@@ -64,6 +65,7 @@ pub mod external_vas;
 pub mod falcon;
 pub mod fifo;
 pub mod fw;
+pub mod gpudirect_compute;
 pub mod gr_context;
 pub mod gr_channel_context;
 pub mod gr_child_dma;
