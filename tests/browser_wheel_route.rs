@@ -9,6 +9,10 @@ extern crate self as sex_pdx;
 #[path="../crates/sex-pdx/src/app_lifecycle.rs"]mod lifecycle_abi;
 #[path="../crates/sex-pdx/src/app_scroll.rs"]pub mod app_scroll;
 #[path="../crates/sex-pdx/src/app_pointer.rs"]pub mod app_pointer;
+#[path="../crates/sex-pdx/src/fullscreen.rs"]mod fullscreen_abi;
+// sex_pdx::fullscreen and Shell's fullscreen share this crate root: the wire plus
+// a host double (no program holds full screen in these cases).
+pub mod fullscreen{pub use crate::fullscreen_abi::*;pub unsafe fn surface()->Option<u64>{None}}
 #[path="../crates/sex-pdx/src/app_key.rs"]pub mod app_key;
 #[path="../crates/sex-pdx/src/text_encoding.rs"]pub mod text_encoding;
 #[path="../crates/sex-pdx/src/text_selection.rs"]pub mod text_selection;
@@ -92,6 +96,7 @@ static mut STATUS:u64=0;static mut SENT:Vec<(u64,u64,[u64;3])>=Vec::new();static
 fn desktop_width()->i32{1280}fn desktop_height()->i32{800}
 unsafe fn hit_test_at(_:i32,_:i32)->HitTarget{WINNER}
 unsafe fn frame_for_surface(sid:u64)->Option<u32>{FRAME_ID}
+unsafe fn frame_has_top_bar(_:u32)->bool{true}
 unsafe fn get_surface_bounds(sid:u64)->Option<(i32,i32,u32,u32)>{BOUNDS}
 unsafe fn surface_is_alive(_:u64)->bool{ALIVE}
 unsafe fn is_tombstoned(_:u64)->bool{TOMBSTONED}

@@ -1,0 +1,18 @@
+# The program native cargo builds on SexOS (scripts/selfbuild/stage_program_tree.py
+# makes it the one member of a small workspace; it is not a member of this one).
+# It names no SexOS crate: the sysroot staged beside it links the runtime into every
+# program (sexrt.o), so build scripts and plain std programs run as they are.
+[package]
+name = "selfhello"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Two procedural macros (each also has a build script, const_fn's runs rustc).
+const_fn = "0.4"
+rustversion = "1"
+# A build script with its own dependency (version_check), and typenum's generated code.
+generic-array = "0.14"
+memchr = { version = "2", default-features = false, features = ["std"] }
+miniz_oxide = "0.8"
