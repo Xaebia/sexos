@@ -46,6 +46,7 @@ use crate::efuse::{self, Efuse};
 use crate::fw::{Container, Image, SecureBoot};
 use crate::init_regs::DEFAULT_AX_RX_FLTR;
 use crate::join::{self, Bss, FwFeatures, Join, StaInfo};
+use crate::qos::{self, Ampdu, TxQueueParams, NUM_ACS};
 use crate::link::Rx;
 use crate::pcie::{self, Dma, Layout};
 use crate::phy::{Store, Tables};
@@ -263,9 +264,22 @@ enum JoinCmd {
     StaDisassoc,
     StaDisconnect,
     StaRemove,
+    /// `conf_tx` for AC 0..3, with `bss_conf->use_short_slot`.
+    ConfTx([TxQueueParams; NUM_ACS], bool),
+    Ampdu(Ampdu),
 }
 
-const QUEUE: usize = 8;
+impl JoinCmd {
+    /// The calls rtw89 starts with `rtw89_leave_ps_mode` (`rtw89_ops_conf_tx`,
+    /// the TX cases of `rtw89_ops_ampdu_action`).
+    fn leaves_ps(&self) -> bool {
+        matches!(self, JoinCmd::ConfTx(..) | JoinCmd::Ampdu(Ampdu::TxOperational { .. } | Ampdu::TxStop { .. }))
+    }
+}
+
+/// Queued join commands: a disconnect with every BA session of the 16 TIDs
+/// to stop still fits.
+const QUEUE: usize = 24;
 
 /// Who waits for coex to drain its queue, or for `ps` to finish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +342,8 @@ pub struct Driver<'a> {
     ps_req: bool,
     /// An operation was begun and its `Done` not yet seen.
     ps_on: bool,
+    /// `bss_conf->use_short_slot` (kept across connections, as mac80211 does).
+    use_short_slot: bool,
     track: Option<Track>,
     track_req: bool,
     next_track_ms: u64,
@@ -371,7 +387,7 @@ impl<'a> Driver<'a> {
             maps: efuse::Maps::default(), efuse: None, phycap: Phycap::new(cfg.one_ant), hal: None, start: None,
             store: Store::new(), vif: Vif::station(mac), chan_state: None, op_chan: None,
             chip: ChipState::initial(DEFAULT_AX_RX_FLTR), coex: None, btc_for: Who::None,
-            ps: Ps::new(ps::Features::rtl8852c(a, b, c, d), cfg.ltr_enabled, 0), ps_for: Who::None, ps_req: false, ps_on: false,
+            ps: Ps::new(ps::Features::rtl8852c(a, b, c, d), cfg.ltr_enabled, 0), ps_for: Who::None, ps_req: false, ps_on: false, use_short_slot: false,
             track: None, track_req: false, next_track_ms: 0, next_ps_track_ms: 0, tx: None,
             tx_used: [0; TX_BUFS / 64], tx_cookie: [0; TX_BUFS], tx_len: [0; TX_BUFS], scan: None, join: None,
             queue: [None; QUEUE], child: Child::None, restart: false, radio_cmd: None, settle: false, basic_rates: 0, announce_ready: false,
@@ -455,6 +471,7 @@ impl<'a> Driver<'a> {
         chip.tssi_mode = self.chan_state.map_or([false; 2], |s| s.rfk.is_tssi_mode);
         let mut jn = Join::new(self.vif, ch.band, tx_nss, FwFeatures::rtl8852c(a, b, c, d), chip).map_err(Refused::Join)?;
         jn.set_bss(bss);
+        jn.chan_width = ch.bw as u8;
         self.join = Some(jn);
         self.basic_rates = basic_rates;
         let mut q = [None; QUEUE];
@@ -467,19 +484,58 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    /// Associated (`bss_info_changed` ASSOC with `aid`, `sta_state` ASSOC).
-    pub fn associated(&mut self, aid: u16, sta: StaInfo) -> Result<(), Refused> {
+    /// Associated, in mac80211's order (`ieee80211_assoc_success`): the AP's
+    /// WMM parameters or the defaults (`conf_tx` for AC 0..3, with the slot
+    /// time `bss_conf` still has), BSS_CHANGED_ASSOC with `aid` and the
+    /// station ASSOC, then BSS_CHANGED_ERP_SLOT when `use_short_slot`
+    /// (`ieee80211_handle_bss_capability`) changed it (`rtw89_conf_tx` again).
+    /// `he`: the HE BSS (`bss_conf.he_support` with the BSS colour and
+    /// ER-SU disable of the AP's HE operation), None without HE.
+    pub fn associated(&mut self, aid: u16, sta: StaInfo, he: Option<(u8, bool)>, wmm: [TxQueueParams; NUM_ACS],
+        use_short_slot: bool) -> Result<(), Refused>
+    {
         self.idle()?;
         let jn = self.join.as_mut().ok_or(Refused::NotConnected)?;
         if jn.sta.is_none() { return Err(Refused::NotConnected); }
         let mut bss = jn.bss;
         bss.aid = aid;
+        bss.he_support = he.is_some();
+        if let Some((color, er_su_disable)) = he {
+            bss.bss_color = color;
+            bss.he_er_su_disable = er_su_disable;
+        }
         jn.set_bss(bss);
         jn.update_sta(sta);
-        self.queue[0] = Some(JoinCmd::StaAssoc);
+        self.queue[0] = Some(JoinCmd::ConfTx(wmm, self.use_short_slot));
+        self.queue[1] = Some(JoinCmd::StaAssoc);
+        if use_short_slot != self.use_short_slot {
+            self.use_short_slot = use_short_slot;
+            self.queue[2] = Some(JoinCmd::ConfTx(wmm, use_short_slot));
+        }
         self.settle = true;
         Ok(())
     }
+
+    /// `ampdu_action` for the AP, run after what is queued. RX start / stop
+    /// send the BA CAM command; TX operational / stop set the A-MPDU limit.
+    pub fn ampdu(&mut self, a: Ampdu) -> Result<(), Refused> {
+        if self.stage != Stage::Running { return Err(Refused::NotRunning); }
+        let jn = self.join.as_ref().ok_or(Refused::NotConnected)?;
+        if jn.sta.is_none() { return Err(Refused::NotConnected); }
+        let at = self.queue.iter().position(|c| c.is_none()).ok_or(Refused::Busy)?;
+        self.queue[at] = Some(JoinCmd::Ampdu(a));
+        Ok(())
+    }
+
+    /// `hal->tx_nss`, `hal->rx_nss` (the chip's 2x2 until the firmware's
+    /// capability report is read).
+    pub fn nss(&self) -> (u8, u8) {
+        self.hal.map_or((phycap::CHIP_TX_NSS, phycap::CHIP_RX_NSS), |h| (h.tx_nss, h.rx_nss))
+    }
+
+    /// IEEE80211_TX_CTL_AMPDU for a data frame of `tid`: the session's buffer
+    /// size while a TX BA session is operational (RTW89_TXQ_F_AMPDU).
+    pub fn tx_ampdu(&self, tid: u8) -> Option<u16> { self.join.as_ref().and_then(|j| j.tx_ampdu(tid)) }
 
     /// `set_key(SET_KEY)`: the hardware key index (for `TxKey`).
     pub fn add_key(&mut self, cipher: Cipher, keyidx: u8, pairwise: bool, key: &[u8]) -> Result<u8, Refused> {
@@ -498,6 +554,15 @@ impl<'a> Driver<'a> {
         let mut q = [None; QUEUE];
         let mut n = 0;
         if jn.sta.is_some() {
+            // ieee80211_sta_tear_down_BA_sessions: RX of every TID, then TX.
+            let mut rx = [0u8; crate::h2c::BACAM_NUM as usize];
+            let mut nrx = 0;
+            for t in jn.ba_cam.tids() { rx[nrx] = t; nrx += 1; }
+            rx[..nrx].sort_unstable();
+            for &tid in &rx[..nrx] { q[n] = Some(JoinCmd::Ampdu(Ampdu::RxStop { tid })); n += 1; }
+            for tid in 0..qos::NUM_TIDS as u8 {
+                if jn.ampdu_map & (1 << tid) != 0 { q[n] = Some(JoinCmd::Ampdu(Ampdu::TxStop { tid })); n += 1; }
+            }
             if jn.total_sta_assoc > 0 { q[n] = Some(JoinCmd::StaDisassoc); n += 1; }
             q[n] = Some(JoinCmd::StaDisconnect);
             q[n + 1] = Some(JoinCmd::StaRemove);
@@ -540,7 +605,7 @@ impl<'a> Driver<'a> {
         let tx = self.tx.as_mut().ok_or(Refused::NotRunning)?;
         let sta = self.join.as_ref().and_then(|j| j.sta.map(|s| TxSta {
             mac_id: j.vif.mac_id, supp_rates: s.supp_rates, er_cap: j.er_cap, stbc: j.ra.stbc_cap, ldpc: j.ra.ldpc_cap,
-            ampdu_factor: 0, ampdu_density: 0,
+            ampdu_factor: s.ampdu_factor, ampdu_density: s.ampdu_density,
         }));
         let v = self.join.as_ref().map_or(self.vif, |j| j.vif);
         let peer = TxPeer { mac_id: v.mac_id, port: v.port, mac_idx: v.mac_idx, band, p2p: false,
@@ -740,6 +805,11 @@ impl<'a> Driver<'a> {
         if let Some(w) = wait { if w != u32::MAX { return Ok(Some(w)); } }
         if self.join.as_ref().is_some_and(|j| j.busy()) { return Ok(None); }
         if let Some(cmd) = self.queue[0] {
+            if cmd.leaves_ps() && self.ps.leisure() {
+                self.ps.begin(ps::Op::LeavePsMode).map_err(Error::Ps)?;
+                self.report.lps_leaves += 1;
+                return Ok(None);
+            }
             self.queue.rotate_left(1);
             self.queue[QUEUE - 1] = None;
             self.join_cmd(cmd)?;
@@ -1028,6 +1098,8 @@ impl<'a> Driver<'a> {
             JoinCmd::StaDisassoc => jn.sta_disassoc().map_err(Error::Join)?,
             JoinCmd::StaDisconnect => jn.sta_disconnect().map_err(Error::Join)?,
             JoinCmd::StaRemove => jn.sta_remove().map_err(Error::Join)?,
+            JoinCmd::ConfTx(p, slot) => jn.conf_tx(p, slot).map_err(Error::Join)?,
+            JoinCmd::Ampdu(a) => jn.ampdu_action(a).map_err(Error::Join)?,
         }
         Ok(())
     }

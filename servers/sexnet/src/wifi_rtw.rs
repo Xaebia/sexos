@@ -77,6 +77,8 @@ impl sex_wifi_rtw::pcie::Dma for Pool {
 static mut CONTAINER: Option<Container<'static>> = None;
 static mut IMAGE: Option<Image<'static>> = None;
 static mut DRIVER: Option<Driver<'static>> = None;
+/// The frames block-ack sessions hold back for reordering (`rtw_agg`).
+static mut REORDER: sex_wifi::rtw_agg::ReorderStore = sex_wifi::rtw_agg::ReorderStore::new();
 static mut CHANNELS: [ScanChannel; scan_chan::ALL] = [ScanChannel { band: Band::G2, ch: 0, no_ir: false, radar: false }; scan_chan::ALL];
 static mut LINK_RX: [[u8; rtw_sta::MAX_ETHERNET]; RX_FRAMES] = [[0; rtw_sta::MAX_ETHERNET]; RX_FRAMES];
 
@@ -183,9 +185,11 @@ impl Wifi {
         let chs = unsafe { &mut *core::ptr::addr_of_mut!(CHANNELS) };
         let n = scan_chan::default_channels(&scan_chan::WORLD, Policy::WORLDWIDE, chs);
         let chs: &'static [ScanChannel] = &chs[..n];
+        // SAFETY: one thread; the station is made once and keeps the only reference.
+        let reorder = unsafe { &mut *core::ptr::addr_of_mut!(REORDER) };
         Some(Wifi {
             mmio, pool: Pool { base: dma.virtual_address, length: dma.length }, bus, cut, file, name, probe: Some(Probe::new(cut)),
-            drv: None, sta: Station::new([0; 6], chs), enabled: true, password: [0; ws::PASSWORD_MAX], password_len: 0,
+            drv: None, sta: Station::new([0; 6], chs, reorder), enabled: true, password: [0; ws::PASSWORD_MAX], password_len: 0,
             want_join: None, rx_head: 0, rx_count: 0, rx_len: [0; RX_FRAMES], rx_overflow: 0, last_phase: Phase::Starting, why: "", dhcp_ip: None,
         })
     }
@@ -209,9 +213,13 @@ impl Wifi {
         let img: &'static Image<'static> = image.insert(img);
         sex_pdx::serial_record!("[wifi.firmware] file={} version={}.{}.{}.{} secure={}", self.name, img.version[0], img.version[1],
             img.version[2], img.version[3], secure.is_some() as u8);
+        // G4 (guess): LTR taken as enabled; Linux reads the PCIe LTR
+        // capability from config space, which the lease does not offer.
         let cfg = driver::Config { base: self.bus, region_bytes: self.pool.length, cut: self.cut, ltr_enabled: true, one_ant: false,
             secure_boot: secure.is_some() };
-        // mac80211 starts a station on the first 2.4 GHz channel.
+        // rtw89_entity_init / rtw89_config_default_chandef: the default
+        // channel is rtw89_get_default_chandef's, rtw89_channels_2ghz[0]
+        // (2412 MHz, channel 1) without HT (core.c at 007722b8211f).
         let Ok(first) = Chan::new(Band::G2, 1, Bw::B20, 1) else { return self.fail("first_channel") };
         let Ok(d) = Driver::new(img, Tables::builtin_8852c(), txpwr::Rfe::builtin(), [0; 6], first, cfg) else { return self.fail("pool") };
         let slot = unsafe { &mut *core::ptr::addr_of_mut!(DRIVER) };

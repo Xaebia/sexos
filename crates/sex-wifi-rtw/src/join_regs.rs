@@ -111,3 +111,41 @@ pub const RTW89_DEFAULT_CQM_HYST: u32 = 4;
 pub const RTW89_DEFAULT_CQM_THOLD: i32 = -70;
 pub const RTW89_BCN_LOSS_CNT: u32 = 60;
 pub const RTW89_BCN_FLTR_OFFLOAD_MODE_0: u32 = 0;
+
+// fw.h / fw.c: the EDCA command (`rtw89_fw_h2c_set_edca`); H2C_EDCA_LEN
+// lives in fw.c and is `qos::EDCA_LEN`.
+pub const H2C_FUNC_USR_EDCA: u32 = 0xF;
+pub const FW_EDCA_PARAM_TXOPLMT_MSK: u32 = genmask(26, 16);
+pub const FW_EDCA_PARAM_CWMAX_MSK: u32 = genmask(15, 12);
+pub const FW_EDCA_PARAM_CWMIN_MSK: u32 = genmask(11, 8);
+pub const FW_EDCA_PARAM_AIFS_MSK: u32 = genmask(7, 0);
+
+// reg.h: the MU EDCA parameters and switch (`____rtw89_conf_tx_mu_edca`,
+// `rtw89_mac_set_hw_muedca_ctrl`, `muedca_ctrl` of the AX MAC).
+pub const R_AX_MUEDCA_BE_PARAM_0: u32 = 0xC350;
+pub const R_AX_MUEDCA_BK_PARAM_0: u32 = 0xC354;
+pub const R_AX_MUEDCA_VI_PARAM_0: u32 = 0xC358;
+pub const R_AX_MUEDCA_VO_PARAM_0: u32 = 0xC35C;
+pub const B_AX_MUEDCA_BE_PARAM_0_TIMER_MASK: u32 = genmask(31, 16);
+pub const B_AX_MUEDCA_BE_PARAM_0_CW_MASK: u32 = genmask(15, 8);
+pub const B_AX_MUEDCA_BE_PARAM_0_AIFS_MASK: u32 = genmask(7, 0);
+pub const R_AX_MUEDCA_EN: u32 = 0xC370;
+pub const B_AX_SET_MUEDCATIMER_TF_0: u32 = bit(4);
+pub const B_AX_MUEDCA_EN_0: u32 = bit(0);
+
+// reg.h: the A-MPDU limit of rate adaptation (`ra_agg_limit` of the AX MAC,
+// `rtw89_phy_ra_recalc_agg_limit`).
+pub const R_AX_AMPDU_AGG_LIMIT: u32 = 0xC610;
+pub const B_AX_RA_TRY_RATE_AGG_LMT_MASK: u32 = genmask(23, 16);
+
+// fw.h: struct rtw89_h2c_ba_cam (`rtw89_fw_h2c_ba_cam`, the 8852C's
+// RTW89_BACAM_V0_EXT layout).
+pub const RTW89_H2C_BA_CAM_W0_VALID: u32 = bit(0);
+pub const RTW89_H2C_BA_CAM_W0_INIT_REQ: u32 = bit(1);
+pub const RTW89_H2C_BA_CAM_W0_TID: u32 = genmask(7, 4);
+pub const RTW89_H2C_BA_CAM_W0_MACID: u32 = genmask(15, 8);
+pub const RTW89_H2C_BA_CAM_W0_BMAP_SIZE: u32 = genmask(19, 16);
+pub const RTW89_H2C_BA_CAM_W0_SSN: u32 = genmask(31, 20);
+pub const RTW89_H2C_BA_CAM_W1_STD_EN: u32 = bit(8);
+pub const RTW89_H2C_BA_CAM_W1_BAND: u32 = bit(9);
+pub const RTW89_H2C_BA_CAM_W1_ENTRY_IDX_V1: u32 = genmask(31, 28);
