@@ -10,7 +10,7 @@
       "name": "pr-1076",
       "pr": 1076,
       "check": null,
-      "head": "9d852856e5b3903597d09190ecd204e66f7bd1c3",
+      "head": "a7fe87ba794e9b2252d20ea4896fc5830728c422",
       "commits": 10,
       "skipped": 0,
       "result": "in",
@@ -57,7 +57,7 @@
       "name": "pr-1460",
       "pr": 1460,
       "check": "scripts/x17/checks/pr-1460.toml",
-      "head": "f111a376f8e396ef3c22559c1a30b0507fcdd2bc",
+      "head": "2e64a2a2e030b67bce5b66e820d087926079b5a5",
       "commits": 8,
       "skipped": 0,
       "result": "in"
