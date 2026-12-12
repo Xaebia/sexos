@@ -64,8 +64,10 @@ pub mod op {
 /// AVRCP PDU ids (vendor dependent, Bluetooth SIG company id), events and errors.
 pub mod pdu {
     pub const GET_CAPABILITIES: u8 = 0x10;
+    pub const GET_PLAY_STATUS: u8 = 0x30;
     pub const REGISTER_NOTIFICATION: u8 = 0x31;
     pub const SET_ABSOLUTE_VOLUME: u8 = 0x50;
+    pub const EVENT_PLAYBACK_STATUS_CHANGED: u8 = 0x01;
     pub const EVENT_VOLUME_CHANGED: u8 = 0x0D;
     pub const CAP_COMPANY_ID: u8 = 0x02;
     pub const CAP_EVENTS: u8 = 0x03;
@@ -73,6 +75,15 @@ pub mod pdu {
     pub const ERR_INVALID_PARAMETER: u8 = 0x01;
 }
 pub const BT_SIG: [u8; 3] = [0x00, 0x19, 0x58];
+
+/// AVRCP playback status (AVRCP 1.6.2 Table 6.46).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PlaybackStatus {
+    Stopped = 0x00,
+    Playing = 0x01,
+    Paused = 0x02,
+}
 
 /// A headset button. Play and Pause are one key: the desktop's play/pause toggles, and
 /// a headset alternates the two by its own guess of the state.
@@ -154,15 +165,39 @@ pub struct Remote {
     notify: Option<u8>,
     pub absolute: Absolute,
     pub volume: Option<u8>,
+    /// Previous volume before an in-flight SetAbsoluteVolume, restored on reject.
+    prev_volume: Option<u8>,
+    /// Label of our in-flight SetAbsoluteVolume command.
+    set_vol_label: Option<u8>,
     pub started: bool,
     /// Started before and suspended while the link was not secure.
     pub resumed: bool,
+    /// Current target playback status reported to the headset.
+    playback: PlaybackStatus,
+    /// Whether we advertise and accept EVENT_PLAYBACK_STATUS_CHANGED registrations.
+    playback_events: bool,
+    /// Label of the headset's outstanding EVENT_PLAYBACK_STATUS_CHANGED registration.
+    playback_notify: Option<u8>,
 }
 
 impl Default for Remote { fn default() -> Self { Remote::new() } }
 
 impl Remote {
-    pub fn new() -> Remote { Remote { label: 0, notify: None, absolute: Absolute::Unknown, volume: None, started: false, resumed: false } }
+    pub fn new() -> Remote {
+        Remote {
+            label: 0,
+            notify: None,
+            absolute: Absolute::Unknown,
+            volume: None,
+            prev_volume: None,
+            set_vol_label: None,
+            started: false,
+            resumed: false,
+            playback: PlaybackStatus::Stopped,
+            playback_events: false,
+            playback_notify: None,
+        }
+    }
 
     fn command(&mut self, ctype: u8, pdu: u8, params: &[u8]) -> Out {
         self.label = (self.label + 1) & 0x0F;
@@ -191,6 +226,30 @@ impl Remote {
         self.started = false;
         self.resumed = true;
         self.notify = None;
+        self.playback_notify = None;
+        self.set_vol_label = None;
+        self.prev_volume = None;
+    }
+
+    /// Enable advertising and pushing `EVENT_PLAYBACK_STATUS_CHANGED` notifications.
+    pub fn enable_playback_events(&mut self) { self.playback_events = true; }
+
+    /// Current playback status reported to the headset via GetPlayStatus / notifications.
+    pub fn playback_status(&self) -> PlaybackStatus { self.playback }
+
+    /// Update the playback status and, if the headset registered for
+    /// `EVENT_PLAYBACK_STATUS_CHANGED`, emit the one-shot `CHANGED` response.
+    pub fn set_playback_status(&mut self, status: PlaybackStatus) -> Vec<Out> {
+        if self.playback == status { return Vec::new(); }
+        self.playback = status;
+        let Some(label) = self.playback_notify.take() else { return Vec::new() };
+        alloc::vec![Out::Send(packet(
+            label,
+            true,
+            false,
+            PID,
+            &vendor(ctype::CHANGED, pdu::REGISTER_NOTIFICATION, &[pdu::EVENT_PLAYBACK_STATUS_CHANGED, status as u8]),
+        ))]
     }
 
     /// The absolute volume we know, when the headset does absolute volume.
@@ -201,8 +260,11 @@ impl Remote {
     pub fn set_volume(&mut self, volume: u8) -> Vec<Out> {
         let v = volume.min(MAX_VOLUME);
         if self.absolute != Absolute::Yes || self.volume == Some(v) { return Vec::new(); }
+        self.prev_volume = self.volume;
         self.volume = Some(v);
-        alloc::vec![self.command(ctype::CONTROL, pdu::SET_ABSOLUTE_VOLUME, &[v])]
+        let cmd = self.command(ctype::CONTROL, pdu::SET_ABSOLUTE_VOLUME, &[v]);
+        self.set_vol_label = Some(self.label);
+        alloc::vec![cmd]
     }
 
     /// One AVCTP packet from the headset.
@@ -241,9 +303,19 @@ impl Remote {
                 _ => self.no_volume(out),
             },
             pdu::SET_ABSOLUTE_VOLUME if c == ctype::ACCEPTED && self.absolute == Absolute::Yes => {
+                if self.set_vol_label == Some(m.label) {
+                    self.set_vol_label = None;
+                    self.prev_volume = None;
+                }
                 if let Some(&v) = params.first() {
                     self.volume = Some(v & MAX_VOLUME);
                     out.push(Out::Volume { volume: v & MAX_VOLUME, changed: false });
+                }
+            }
+            pdu::SET_ABSOLUTE_VOLUME if self.set_vol_label == Some(m.label) && matches!(c, ctype::REJECTED | ctype::NOT_IMPLEMENTED) => {
+                self.set_vol_label = None;
+                if let Some(prev) = self.prev_volume.take() {
+                    self.volume = Some(prev);
                 }
             }
             _ => {}
@@ -281,10 +353,21 @@ impl Remote {
                 Some((_, pdu::GET_CAPABILITIES, p)) if c == ctype::STATUS => {
                     let r = match p.first() {
                         Some(&pdu::CAP_COMPANY_ID) => vendor(ctype::STABLE, pdu::GET_CAPABILITIES, &[pdu::CAP_COMPANY_ID, 1, BT_SIG[0], BT_SIG[1], BT_SIG[2]]),
-                        // As target we only take buttons: no events to register for.
+                        Some(&pdu::CAP_EVENTS) if self.playback_events => vendor(ctype::STABLE, pdu::GET_CAPABILITIES, &[pdu::CAP_EVENTS, 1, pdu::EVENT_PLAYBACK_STATUS_CHANGED]),
+                        // Default target mode: buttons only unless playback events are enabled.
                         Some(&pdu::CAP_EVENTS) => vendor(ctype::STABLE, pdu::GET_CAPABILITIES, &[pdu::CAP_EVENTS, 0]),
                         _ => vendor(ctype::REJECTED, pdu::GET_CAPABILITIES, &[pdu::ERR_INVALID_PARAMETER]),
                     };
+                    out.push(reply(&r));
+                }
+                Some((_, pdu::GET_PLAY_STATUS, _)) if c == ctype::STATUS => {
+                    // Song length and position unknown (0xFFFFFFFF each), followed by play status.
+                    let r = vendor(ctype::STABLE, pdu::GET_PLAY_STATUS, &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, self.playback as u8]);
+                    out.push(reply(&r));
+                }
+                Some((_, pdu::REGISTER_NOTIFICATION, p)) if self.playback_events && c == ctype::NOTIFY && p.first() == Some(&pdu::EVENT_PLAYBACK_STATUS_CHANGED) => {
+                    self.playback_notify = Some(m.label);
+                    let r = vendor(ctype::INTERIM, pdu::REGISTER_NOTIFICATION, &[pdu::EVENT_PLAYBACK_STATUS_CHANGED, self.playback as u8]);
                     out.push(reply(&r));
                 }
                 Some((_, pdu::REGISTER_NOTIFICATION, _)) => out.push(reply(&vendor(ctype::REJECTED, pdu::REGISTER_NOTIFICATION, &[pdu::ERR_INVALID_PARAMETER]))),
