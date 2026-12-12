@@ -1,0 +1,931 @@
+//! 8-Band Dynamic Parametric EQ (FabFilter Pro-Q 4 / Blue Cat Triple EQ inspired).
+//! Pure zero-dependency Rust DSP with zero heap allocations in `process()`.
+
+use crate::dsp::{db_to_lin, fast_tanh, flush_denormal, lin_to_db, Biquad, BiquadKind, DcBlocker, Smoother};
+use crate::effect::{ControlGroup, ControlSpec, VoltEffect};
+
+pub const NUM_BANDS: usize = 8;
+
+pub const DEFAULT_BAND_FREQS: [f32; NUM_BANDS] = [
+    40.0, 110.0, 280.0, 750.0, 1800.0, 4200.0, 8500.0, 14000.0,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BandKind {
+    Bell,
+    LowShelf,
+    HighShelf,
+    LowCut,
+    HighCut,
+    Notch,
+}
+
+impl BandKind {
+    pub fn from_norm(v: f32) -> Self {
+        let idx = (v.clamp(0.0, 1.0) * 5.0).round() as usize;
+        match idx {
+            0 => Self::Bell,
+            1 => Self::LowShelf,
+            2 => Self::HighShelf,
+            3 => Self::LowCut,
+            4 => Self::HighCut,
+            _ => Self::Notch,
+        }
+    }
+
+    pub fn to_norm(self) -> f32 {
+        match self {
+            Self::Bell => 0.0,
+            Self::LowShelf => 0.2,
+            Self::HighShelf => 0.4,
+            Self::LowCut => 0.6,
+            Self::HighCut => 0.8,
+            Self::Notch => 1.0,
+        }
+    }
+
+    fn to_biquad_kind(self) -> BiquadKind {
+        match self {
+            Self::Bell => BiquadKind::Peak,
+            Self::LowShelf => BiquadKind::LowShelf,
+            Self::HighShelf => BiquadKind::HighShelf,
+            Self::LowCut => BiquadKind::HighPass,
+            Self::HighCut => BiquadKind::LowPass,
+            Self::Notch => BiquadKind::Notch,
+        }
+    }
+
+    fn supports_gain(self) -> bool {
+        matches!(self, Self::Bell | Self::LowShelf | Self::HighShelf)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BandPlacement {
+    Stereo,
+    Mid,
+    Side,
+    Left,
+    Right,
+}
+
+impl BandPlacement {
+    pub fn from_norm(v: f32) -> Self {
+        let idx = (v.clamp(0.0, 1.0) * 4.0).round() as usize;
+        match idx {
+            0 => Self::Stereo,
+            1 => Self::Mid,
+            2 => Self::Side,
+            3 => Self::Left,
+            _ => Self::Right,
+        }
+    }
+
+    pub fn to_norm(self) -> f32 {
+        match self {
+            Self::Stereo => 0.0,
+            Self::Mid => 0.25,
+            Self::Side => 0.5,
+            Self::Left => 0.75,
+            Self::Right => 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqVoicing {
+    Clean,
+    PultecTube,
+    IronInductor,
+}
+
+impl EqVoicing {
+    pub fn from_norm(v: f32) -> Self {
+        let idx = (v.clamp(0.0, 1.0) * 2.0).round() as usize;
+        match idx {
+            0 => Self::Clean,
+            1 => Self::PultecTube,
+            _ => Self::IronInductor,
+        }
+    }
+
+    pub fn to_norm(self) -> f32 {
+        match self {
+            Self::Clean => 0.0,
+            Self::PultecTube => 0.5,
+            Self::IronInductor => 1.0,
+        }
+    }
+}
+
+#[inline]
+pub fn norm_to_freq(n: f32) -> f32 {
+    20.0 * (1000.0_f32).powf(n.clamp(0.0, 1.0))
+}
+
+#[inline]
+pub fn freq_to_norm(freq: f32) -> f32 {
+    ((freq.clamp(20.0, 20000.0) / 20.0).log10() / 3.0).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn norm_to_gain_db(n: f32) -> f32 {
+    -18.0 + n.clamp(0.0, 1.0) * 36.0
+}
+
+#[inline]
+fn norm_to_q(n: f32) -> f32 {
+    // 0.25 to 16.0 log-spaced; at n = 1/3 -> Q = 1.0
+    0.25 * (64.0_f32).powf(n.clamp(0.0, 1.0))
+}
+
+#[inline]
+fn norm_to_dyn_range_db(n: f32) -> f32 {
+    -12.0 + n.clamp(0.0, 1.0) * 24.0
+}
+
+#[inline]
+fn norm_to_dyn_thresh_db(n: f32) -> f32 {
+    -48.0 + n.clamp(0.0, 1.0) * 48.0
+}
+
+#[inline]
+fn norm_to_output_gain_db(n: f32) -> f32 {
+    -12.0 + n.clamp(0.0, 1.0) * 24.0
+}
+
+const CONTROLS: &[ControlSpec] = &[
+    // Global controls
+    ControlSpec::new("voicing", "Voicing", ControlGroup::Eq, 0.0, false, ""),
+    ControlSpec::new("ms_mode", "M/S Mode", ControlGroup::Eq, 0.0, false, ""),
+    ControlSpec::new("output_gain", "Output Gain", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("bypass", "Bypass", ControlGroup::Global, 0.0, false, ""),
+    // Band 0 (40 Hz LowShelf)
+    ControlSpec::new("b0_on", "Band 1 On", ControlGroup::Eq, 1.0, false, ""),
+    ControlSpec::new("b0_type", "Band 1 Type", ControlGroup::Eq, 0.2, false, ""),
+    ControlSpec::new("b0_freq", "Band 1 Freq", ControlGroup::Eq, 0.10034333, false, "Hz"),
+    ControlSpec::new("b0_gain", "Band 1 Gain", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b0_q", "Band 1 Q", ControlGroup::Eq, 1.0 / 3.0, false, ""),
+    ControlSpec::new("b0_dyn", "Band 1 Dyn Range", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b0_thresh", "Band 1 Dyn Thresh", ControlGroup::Eq, 0.625, false, "dB"),
+    ControlSpec::new("b0_place", "Band 1 Placement", ControlGroup::Eq, 0.0, false, ""),
+    // Band 1 (110 Hz Bell)
+    ControlSpec::new("b1_on", "Band 2 On", ControlGroup::Eq, 1.0, false, ""),
+    ControlSpec::new("b1_type", "Band 2 Type", ControlGroup::Eq, 0.0, false, ""),
+    ControlSpec::new("b1_freq", "Band 2 Freq", ControlGroup::Eq, 0.24678756, false, "Hz"),
+    ControlSpec::new("b1_gain", "Band 2 Gain", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b1_q", "Band 2 Q", ControlGroup::Eq, 1.0 / 3.0, false, ""),
+    ControlSpec::new("b1_dyn", "Band 2 Dyn Range", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b1_thresh", "Band 2 Dyn Thresh", ControlGroup::Eq, 0.625, false, "dB"),
+    ControlSpec::new("b1_place", "Band 2 Placement", ControlGroup::Eq, 0.0, false, ""),
+    // Band 2 (280 Hz Bell)
+    ControlSpec::new("b2_on", "Band 3 On", ControlGroup::Eq, 1.0, false, ""),
+    ControlSpec::new("b2_type", "Band 3 Type", ControlGroup::Eq, 0.0, false, ""),
+    ControlSpec::new("b2_freq", "Band 3 Freq", ControlGroup::Eq, 0.38204268, false, "Hz"),
+    ControlSpec::new("b2_gain", "Band 3 Gain", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b2_q", "Band 3 Q", ControlGroup::Eq, 1.0 / 3.0, false, ""),
+    ControlSpec::new("b2_dyn", "Band 3 Dyn Range", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b2_thresh", "Band 3 Dyn Thresh", ControlGroup::Eq, 0.625, false, "dB"),
+    ControlSpec::new("b2_place", "Band 3 Placement", ControlGroup::Eq, 0.0, false, ""),
+    // Band 3 (750 Hz Bell)
+    ControlSpec::new("b3_on", "Band 4 On", ControlGroup::Eq, 1.0, false, ""),
+    ControlSpec::new("b3_type", "Band 4 Type", ControlGroup::Eq, 0.0, false, ""),
+    ControlSpec::new("b3_freq", "Band 4 Freq", ControlGroup::Eq, 0.52467713, false, "Hz"),
+    ControlSpec::new("b3_gain", "Band 4 Gain", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b3_q", "Band 4 Q", ControlGroup::Eq, 1.0 / 3.0, false, ""),
+    ControlSpec::new("b3_dyn", "Band 4 Dyn Range", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b3_thresh", "Band 4 Dyn Thresh", ControlGroup::Eq, 0.625, false, "dB"),
+    ControlSpec::new("b3_place", "Band 4 Placement", ControlGroup::Eq, 0.0, false, ""),
+    // Band 4 (1800 Hz Bell)
+    ControlSpec::new("b4_on", "Band 5 On", ControlGroup::Eq, 1.0, false, ""),
+    ControlSpec::new("b4_type", "Band 5 Type", ControlGroup::Eq, 0.0, false, ""),
+    ControlSpec::new("b4_freq", "Band 5 Freq", ControlGroup::Eq, 0.65141417, false, "Hz"),
+    ControlSpec::new("b4_gain", "Band 5 Gain", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b4_q", "Band 5 Q", ControlGroup::Eq, 1.0 / 3.0, false, ""),
+    ControlSpec::new("b4_dyn", "Band 5 Dyn Range", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b4_thresh", "Band 5 Dyn Thresh", ControlGroup::Eq, 0.625, false, "dB"),
+    ControlSpec::new("b4_place", "Band 5 Placement", ControlGroup::Eq, 0.0, false, ""),
+    // Band 5 (4200 Hz Bell)
+    ControlSpec::new("b5_on", "Band 6 On", ControlGroup::Eq, 1.0, false, ""),
+    ControlSpec::new("b5_type", "Band 6 Type", ControlGroup::Eq, 0.0, false, ""),
+    ControlSpec::new("b5_freq", "Band 6 Freq", ControlGroup::Eq, 0.77407310, false, "Hz"),
+    ControlSpec::new("b5_gain", "Band 6 Gain", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b5_q", "Band 6 Q", ControlGroup::Eq, 1.0 / 3.0, false, ""),
+    ControlSpec::new("b5_dyn", "Band 6 Dyn Range", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b5_thresh", "Band 6 Dyn Thresh", ControlGroup::Eq, 0.625, false, "dB"),
+    ControlSpec::new("b5_place", "Band 6 Placement", ControlGroup::Eq, 0.0, false, ""),
+    // Band 6 (8500 Hz Bell)
+    ControlSpec::new("b6_on", "Band 7 On", ControlGroup::Eq, 1.0, false, ""),
+    ControlSpec::new("b6_type", "Band 7 Type", ControlGroup::Eq, 0.0, false, ""),
+    ControlSpec::new("b6_freq", "Band 7 Freq", ControlGroup::Eq, 0.87612960, false, "Hz"),
+    ControlSpec::new("b6_gain", "Band 7 Gain", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b6_q", "Band 7 Q", ControlGroup::Eq, 1.0 / 3.0, false, ""),
+    ControlSpec::new("b6_dyn", "Band 7 Dyn Range", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b6_thresh", "Band 7 Dyn Thresh", ControlGroup::Eq, 0.625, false, "dB"),
+    ControlSpec::new("b6_place", "Band 7 Placement", ControlGroup::Eq, 0.0, false, ""),
+    // Band 7 (14000 Hz HighShelf)
+    ControlSpec::new("b7_on", "Band 8 On", ControlGroup::Eq, 1.0, false, ""),
+    ControlSpec::new("b7_type", "Band 8 Type", ControlGroup::Eq, 0.4, false, ""),
+    ControlSpec::new("b7_freq", "Band 8 Freq", ControlGroup::Eq, 0.94836601, false, "Hz"),
+    ControlSpec::new("b7_gain", "Band 8 Gain", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b7_q", "Band 8 Q", ControlGroup::Eq, 1.0 / 3.0, false, ""),
+    ControlSpec::new("b7_dyn", "Band 8 Dyn Range", ControlGroup::Eq, 0.5, true, "dB"),
+    ControlSpec::new("b7_thresh", "Band 8 Dyn Thresh", ControlGroup::Eq, 0.625, false, "dB"),
+    ControlSpec::new("b7_place", "Band 8 Placement", ControlGroup::Eq, 0.0, false, ""),
+];
+
+#[derive(Debug, Clone)]
+struct EqBand {
+    // Normalized params
+    on: bool,
+    type_norm: f32,
+    freq_norm: f32,
+    gain_norm: f32,
+    q_norm: f32,
+    dyn_norm: f32,
+    thresh_norm: f32,
+    place_norm: f32,
+
+    // Decoded params
+    kind: BandKind,
+    freq_hz: f32,
+    gain_db: f32,
+    q: f32,
+    dyn_range_db: f32,
+    dyn_thresh_db: f32,
+    placement: BandPlacement,
+
+    // Processing biquads (channel A = L/M, channel B = R/S)
+    flt_a: Biquad,
+    flt_b: Biquad,
+
+    // Dynamic detector bandpass + envelope
+    det_flt: Biquad,
+    det_env: f32,
+    live_dyn_gain_db: f32,
+    applied_gain_db: f32,
+}
+
+impl EqBand {
+    fn new(freq_hz: f32, kind: BandKind, sr: f32, voicing: EqVoicing) -> Self {
+        let freq_norm = freq_to_norm(freq_hz);
+        let q_norm = 1.0 / 3.0;
+        let mut band = Self {
+            on: true,
+            type_norm: kind.to_norm(),
+            freq_norm,
+            gain_norm: 0.5,
+            q_norm,
+            dyn_norm: 0.5,
+            thresh_norm: 0.625,
+            place_norm: 0.0,
+            kind,
+            freq_hz,
+            gain_db: 0.0,
+            q: norm_to_q(q_norm),
+            dyn_range_db: 0.0,
+            dyn_thresh_db: norm_to_dyn_thresh_db(0.625),
+            placement: BandPlacement::Stereo,
+            flt_a: Biquad::bypass(),
+            flt_b: Biquad::bypass(),
+            det_flt: Biquad::bypass(),
+            det_env: 0.0,
+            live_dyn_gain_db: 0.0,
+            applied_gain_db: 0.0,
+        };
+        band.update_detector(sr);
+        band.update_filter(sr, voicing);
+        band
+    }
+
+    fn reset(&mut self) {
+        self.flt_a.reset();
+        self.flt_b.reset();
+        self.det_flt.reset();
+        self.det_env = 0.0;
+        self.live_dyn_gain_db = 0.0;
+    }
+
+    fn effective_q(&self, total_gain_db: f32, voicing: EqVoicing) -> f32 {
+        match voicing {
+            EqVoicing::Clean => self.q,
+            EqVoicing::PultecTube => {
+                // Proportional-Q feel: broader at subtle boosts, more focused at deeper settings
+                let scale = 0.85 + 0.025 * total_gain_db.abs();
+                (self.q * scale).clamp(0.25, 16.0)
+            }
+            EqVoicing::IronInductor => {
+                // Slightly tighter resonant inductor Q
+                (self.q * 1.12).clamp(0.25, 16.0)
+            }
+        }
+    }
+
+    fn update_detector(&mut self, sr: f32) {
+        let det_q = self.q.clamp(0.7, 6.0);
+        self.det_flt
+            .set_params(BiquadKind::BandPass, self.freq_hz, det_q, 0.0, sr);
+    }
+
+    fn update_filter(&mut self, sr: f32, voicing: EqVoicing) {
+        let total_gain = if self.kind.supports_gain() {
+            (self.gain_db + self.live_dyn_gain_db).clamp(-24.0, 24.0)
+        } else {
+            0.0
+        };
+        let eff_q = self.effective_q(total_gain, voicing);
+        let bq_kind = self.kind.to_biquad_kind();
+        self.flt_a
+            .set_params(bq_kind, self.freq_hz, eff_q, total_gain, sr);
+        self.flt_b
+            .set_params(bq_kind, self.freq_hz, eff_q, total_gain, sr);
+        self.applied_gain_db = total_gain;
+    }
+}
+
+pub struct DynamicEq {
+    sr: f32,
+
+    // Global normalized parameters
+    voicing_norm: f32,
+    ms_mode_norm: f32,
+    output_gain_norm: f32,
+    bypass: bool,
+
+    // Decoded global parameters
+    voicing: EqVoicing,
+    ms_mode: bool,
+    output_gain_db: f32,
+    output_gain_sm: Smoother,
+
+    // Voicing DC blockers
+    dc_l: DcBlocker,
+    dc_r: DcBlocker,
+
+    // Dynamic detector envelope coefficients
+    dyn_att_coeff: f32,
+    dyn_rel_coeff: f32,
+    control_counter: usize,
+
+    // 8 independent bands
+    bands: [EqBand; NUM_BANDS],
+}
+
+impl Default for DynamicEq {
+    fn default() -> Self {
+        Self::new(44100.0)
+    }
+}
+
+impl DynamicEq {
+    pub fn new(sr: f32) -> Self {
+        let sr = sr.max(8000.0);
+        let voicing = EqVoicing::Clean;
+        let bands = [
+            EqBand::new(DEFAULT_BAND_FREQS[0], BandKind::LowShelf, sr, voicing),
+            EqBand::new(DEFAULT_BAND_FREQS[1], BandKind::Bell, sr, voicing),
+            EqBand::new(DEFAULT_BAND_FREQS[2], BandKind::Bell, sr, voicing),
+            EqBand::new(DEFAULT_BAND_FREQS[3], BandKind::Bell, sr, voicing),
+            EqBand::new(DEFAULT_BAND_FREQS[4], BandKind::Bell, sr, voicing),
+            EqBand::new(DEFAULT_BAND_FREQS[5], BandKind::Bell, sr, voicing),
+            EqBand::new(DEFAULT_BAND_FREQS[6], BandKind::Bell, sr, voicing),
+            EqBand::new(DEFAULT_BAND_FREQS[7], BandKind::HighShelf, sr, voicing),
+        ];
+
+        let mut eq = Self {
+            sr,
+            voicing_norm: 0.0,
+            ms_mode_norm: 0.0,
+            output_gain_norm: 0.5,
+            bypass: false,
+            voicing,
+            ms_mode: false,
+            output_gain_db: 0.0,
+            output_gain_sm: Smoother::new(1.0, 12.0, sr),
+            dc_l: DcBlocker::new(sr),
+            dc_r: DcBlocker::new(sr),
+            dyn_att_coeff: 0.0,
+            dyn_rel_coeff: 0.0,
+            control_counter: 0,
+            bands,
+        };
+        eq.update_dyn_coeffs();
+        eq
+    }
+
+    fn update_dyn_coeffs(&mut self) {
+        let att_samples = (0.008 * self.sr).max(1.0);
+        let rel_samples = (0.085 * self.sr).max(1.0);
+        self.dyn_att_coeff = (-1.0 / att_samples).exp();
+        self.dyn_rel_coeff = (-1.0 / rel_samples).exp();
+    }
+
+    /// Direct fast setter for per-band parameters without string formatting.
+    pub fn set_band_param(&mut self, band: usize, field: &str, norm: f32) -> bool {
+        if band >= NUM_BANDS {
+            return false;
+        }
+        let v = norm.clamp(0.0, 1.0);
+        let sr = self.sr;
+        let voicing = self.voicing;
+        let b = &mut self.bands[band];
+        match field {
+            "on" => {
+                b.on = v >= 0.5;
+                true
+            }
+            "type" => {
+                b.type_norm = v;
+                b.kind = BandKind::from_norm(v);
+                b.update_filter(sr, voicing);
+                true
+            }
+            "freq" => {
+                b.freq_norm = v;
+                b.freq_hz = norm_to_freq(v);
+                b.update_detector(sr);
+                b.update_filter(sr, voicing);
+                true
+            }
+            "gain" => {
+                b.gain_norm = v;
+                b.gain_db = norm_to_gain_db(v);
+                b.update_filter(sr, voicing);
+                true
+            }
+            "q" => {
+                b.q_norm = v;
+                b.q = norm_to_q(v);
+                b.update_detector(sr);
+                b.update_filter(sr, voicing);
+                true
+            }
+            "dyn" => {
+                b.dyn_norm = v;
+                b.dyn_range_db = norm_to_dyn_range_db(v);
+                if b.dyn_range_db.abs() < 0.01 && b.live_dyn_gain_db != 0.0 {
+                    b.live_dyn_gain_db = 0.0;
+                    b.update_filter(sr, voicing);
+                }
+                true
+            }
+            "thresh" => {
+                b.thresh_norm = v;
+                b.dyn_thresh_db = norm_to_dyn_thresh_db(v);
+                true
+            }
+            "place" => {
+                b.place_norm = v;
+                b.placement = BandPlacement::from_norm(v);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn get_band_param(&self, band: usize, field: &str) -> Option<f32> {
+        let b = self.bands.get(band)?;
+        match field {
+            "on" => Some(if b.on { 1.0 } else { 0.0 }),
+            "type" => Some(b.type_norm),
+            "freq" => Some(b.freq_norm),
+            "gain" => Some(b.gain_norm),
+            "q" => Some(b.q_norm),
+            "dyn" => Some(b.dyn_norm),
+            "thresh" => Some(b.thresh_norm),
+            "place" => Some(b.place_norm),
+            _ => None,
+        }
+    }
+
+    /// Returns the live dynamic gain offset in dB currently applied to `band`.
+    pub fn band_dynamic_gain_db(&self, band: usize) -> f32 {
+        self.bands
+            .get(band)
+            .map(|b| b.live_dyn_gain_db)
+            .unwrap_or(0.0)
+    }
+
+    /// Fills `out_db` with log-spaced 20 Hz .. 20 kHz total EQ magnitude response in dB,
+    /// including live dynamic gain offsets and global output gain.
+    pub fn fill_response_curve(&self, out_db: &mut [f32]) {
+        let len = out_db.len();
+        if len == 0 {
+            return;
+        }
+        if self.bypass {
+            out_db.fill(0.0);
+            return;
+        }
+        let denom = (len.saturating_sub(1)).max(1) as f32;
+        let out_lin = db_to_lin(self.output_gain_db);
+        for (i, slot) in out_db.iter_mut().enumerate() {
+            let t = i as f32 / denom;
+            let freq = 20.0 * (1000.0_f32).powf(t);
+            let mut mag = out_lin;
+            for b in &self.bands {
+                if b.on {
+                    mag *= b.flt_a.mag_response(freq, self.sr);
+                }
+            }
+            *slot = lin_to_db(mag).clamp(-48.0, 36.0);
+        }
+    }
+
+    #[inline]
+    fn parse_band_id(id: &str) -> Option<(usize, &str)> {
+        let bytes = id.as_bytes();
+        if bytes.len() >= 4 && bytes[0] == b'b' && bytes[2] == b'_' {
+            let digit = bytes[1];
+            if (b'0'..=b'7').contains(&digit) {
+                let idx = (digit - b'0') as usize;
+                return Some((idx, &id[3..]));
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn apply_voicing(&self, x: f32, dc: &mut DcBlocker) -> f32 {
+        match self.voicing {
+            EqVoicing::Clean => x,
+            EqVoicing::PultecTube => {
+                // Warm tube makeup stage with gentle 2nd-harmonic asymmetry
+                let asym = x * 0.9 + 0.035 * x * x;
+                dc.tick(fast_tanh(asym) / 0.9)
+            }
+            EqVoicing::IronInductor => {
+                // Subtle iron-core transformer odd-harmonic sheen
+                fast_tanh(x * 1.15) / 1.15
+            }
+        }
+    }
+}
+
+impl VoltEffect for DynamicEq {
+    fn id(&self) -> &'static str {
+        "dynamic_eq"
+    }
+
+    fn name(&self) -> &'static str {
+        "Dynamic EQ"
+    }
+
+    fn family(&self) -> &'static str {
+        "EQ"
+    }
+
+    fn controls(&self) -> &'static [ControlSpec] {
+        CONTROLS
+    }
+
+    fn set_control(&mut self, id: &str, norm: f32) -> bool {
+        let v = norm.clamp(0.0, 1.0);
+        match id {
+            "voicing" => {
+                self.voicing_norm = v;
+                self.voicing = EqVoicing::from_norm(v);
+                let sr = self.sr;
+                let voicing = self.voicing;
+                for b in &mut self.bands {
+                    b.update_filter(sr, voicing);
+                }
+                true
+            }
+            "ms_mode" => {
+                self.ms_mode_norm = v;
+                self.ms_mode = v >= 0.5;
+                true
+            }
+            "output_gain" => {
+                self.output_gain_norm = v;
+                self.output_gain_db = norm_to_output_gain_db(v);
+                self.output_gain_sm.set_target(db_to_lin(self.output_gain_db));
+                true
+            }
+            "bypass" => {
+                self.bypass = v >= 0.5;
+                true
+            }
+            _ => {
+                if let Some((band, field)) = Self::parse_band_id(id) {
+                    self.set_band_param(band, field, v)
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn get_control(&self, id: &str) -> Option<f32> {
+        match id {
+            "voicing" => Some(self.voicing_norm),
+            "ms_mode" => Some(self.ms_mode_norm),
+            "output_gain" => Some(self.output_gain_norm),
+            "bypass" => Some(if self.bypass { 1.0 } else { 0.0 }),
+            _ => {
+                let (band, field) = Self::parse_band_id(id)?;
+                self.get_band_param(band, field)
+            }
+        }
+    }
+
+    fn set_sample_rate(&mut self, sr: f32) {
+        self.sr = sr.max(8000.0);
+        self.output_gain_sm.set_time(12.0, self.sr);
+        self.dc_l.set_sample_rate(self.sr);
+        self.dc_r.set_sample_rate(self.sr);
+        self.update_dyn_coeffs();
+        let sr = self.sr;
+        let voicing = self.voicing;
+        for b in &mut self.bands {
+            b.update_detector(sr);
+            b.update_filter(sr, voicing);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.dc_l.reset();
+        self.dc_r.reset();
+        self.output_gain_sm.snap(db_to_lin(self.output_gain_db));
+        self.control_counter = 0;
+        let sr = self.sr;
+        let voicing = self.voicing;
+        for b in &mut self.bands {
+            b.reset();
+            b.update_filter(sr, voicing);
+        }
+    }
+
+    fn bypassed(&self) -> bool {
+        self.bypass
+    }
+
+    fn set_bypassed(&mut self, bypassed: bool) {
+        self.bypass = bypassed;
+    }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let n = left.len().min(right.len());
+        if n == 0 || self.bypass {
+            return;
+        }
+
+        const SQRT_1_2: f32 = core::f32::consts::FRAC_1_SQRT_2;
+        const CTRL_STRIDE: usize = 16;
+
+        let sr = self.sr;
+        let voicing = self.voicing;
+        let ms_mode = self.ms_mode;
+        let att_c = self.dyn_att_coeff;
+        let rel_c = self.dyn_rel_coeff;
+
+        for i in 0..n {
+            let mut l = left[i];
+            let mut r = right[i];
+
+            let do_coeff_update = (self.control_counter & (CTRL_STRIDE - 1)) == 0;
+            self.control_counter = self.control_counter.wrapping_add(1);
+
+            if ms_mode {
+                let mut m = (l + r) * SQRT_1_2;
+                let mut s = (l - r) * SQRT_1_2;
+
+                for b in &mut self.bands {
+                    if !b.on {
+                        continue;
+                    }
+                    // Dynamic detector feed according to band placement
+                    if b.dyn_range_db.abs() > 0.01 && b.kind.supports_gain() {
+                        let det_in = match b.placement {
+                            BandPlacement::Stereo => 0.5 * (m + s),
+                            BandPlacement::Mid | BandPlacement::Left => m,
+                            BandPlacement::Side | BandPlacement::Right => s,
+                        };
+                        let bp = b.det_flt.tick(det_in).abs();
+                        let c = if bp > b.det_env { att_c } else { rel_c };
+                        b.det_env = flush_denormal(c * b.det_env + (1.0 - c) * bp);
+                        if do_coeff_update {
+                            let env_db = lin_to_db(b.det_env);
+                            let over = env_db - b.dyn_thresh_db;
+                            let target_dyn = if over > 0.0 {
+                                (over / 12.0).clamp(0.0, 1.0) * b.dyn_range_db
+                            } else {
+                                0.0
+                            };
+                            b.live_dyn_gain_db = target_dyn;
+                            let desired = (b.gain_db + b.live_dyn_gain_db).clamp(-24.0, 24.0);
+                            if (desired - b.applied_gain_db).abs() > 0.04 {
+                                b.update_filter(sr, voicing);
+                            }
+                        }
+                    }
+
+                    match b.placement {
+                        BandPlacement::Stereo => {
+                            m = b.flt_a.tick(m);
+                            s = b.flt_b.tick(s);
+                        }
+                        BandPlacement::Mid | BandPlacement::Left => {
+                            m = b.flt_a.tick(m);
+                        }
+                        BandPlacement::Side | BandPlacement::Right => {
+                            s = b.flt_b.tick(s);
+                        }
+                    }
+                }
+
+                l = (m + s) * SQRT_1_2;
+                r = (m - s) * SQRT_1_2;
+            } else {
+                for b in &mut self.bands {
+                    if !b.on {
+                        continue;
+                    }
+                    if b.dyn_range_db.abs() > 0.01 && b.kind.supports_gain() {
+                        let det_in = match b.placement {
+                            BandPlacement::Stereo => 0.5 * (l + r),
+                            BandPlacement::Left => l,
+                            BandPlacement::Right => r,
+                            BandPlacement::Mid => (l + r) * SQRT_1_2,
+                            BandPlacement::Side => (l - r) * SQRT_1_2,
+                        };
+                        let bp = b.det_flt.tick(det_in).abs();
+                        let c = if bp > b.det_env { att_c } else { rel_c };
+                        b.det_env = flush_denormal(c * b.det_env + (1.0 - c) * bp);
+                        if do_coeff_update {
+                            let env_db = lin_to_db(b.det_env);
+                            let over = env_db - b.dyn_thresh_db;
+                            let target_dyn = if over > 0.0 {
+                                (over / 12.0).clamp(0.0, 1.0) * b.dyn_range_db
+                            } else {
+                                0.0
+                            };
+                            b.live_dyn_gain_db = target_dyn;
+                            let desired = (b.gain_db + b.live_dyn_gain_db).clamp(-24.0, 24.0);
+                            if (desired - b.applied_gain_db).abs() > 0.04 {
+                                b.update_filter(sr, voicing);
+                            }
+                        }
+                    }
+
+                    match b.placement {
+                        BandPlacement::Stereo => {
+                            l = b.flt_a.tick(l);
+                            r = b.flt_b.tick(r);
+                        }
+                        BandPlacement::Left => {
+                            l = b.flt_a.tick(l);
+                        }
+                        BandPlacement::Right => {
+                            r = b.flt_b.tick(r);
+                        }
+                        BandPlacement::Mid => {
+                            let m = b.flt_a.tick((l + r) * SQRT_1_2);
+                            let s = (l - r) * SQRT_1_2;
+                            l = (m + s) * SQRT_1_2;
+                            r = (m - s) * SQRT_1_2;
+                        }
+                        BandPlacement::Side => {
+                            let m = (l + r) * SQRT_1_2;
+                            let s = b.flt_b.tick((l - r) * SQRT_1_2);
+                            l = (m + s) * SQRT_1_2;
+                            r = (m - s) * SQRT_1_2;
+                        }
+                    }
+                }
+            }
+
+            let out_g = self.output_gain_sm.next();
+            let mut dc_l = self.dc_l;
+            let mut dc_r = self.dc_r;
+            l = self.apply_voicing(l * out_g, &mut dc_l);
+            r = self.apply_voicing(r * out_g, &mut dc_r);
+            self.dc_l = dc_l;
+            self.dc_r = dc_r;
+
+            left[i] = 8.0 * fast_tanh(l * 0.125);
+            right[i] = 8.0 * fast_tanh(r * 0.125);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::f32::consts::PI;
+
+    #[test]
+    fn eq_frequency_response_matches_boost_and_cut() {
+        let sr = 48000.0;
+        let mut eq = DynamicEq::new(sr);
+
+        // Default response should be completely flat (0 dB across 20 Hz..20 kHz)
+        let mut flat_curve = [0.0_f32; 128];
+        eq.fill_response_curve(&mut flat_curve);
+        for (i, &db) in flat_curve.iter().enumerate() {
+            assert!(
+                db.abs() < 0.05,
+                "default EQ curve should be flat, bin {} = {} dB",
+                i,
+                db
+            );
+        }
+
+        // Boost band 3 (1000 Hz) by +6 dB (norm = (6+18)/36 = 2/3)
+        let f_1k = freq_to_norm(1000.0);
+        assert!(eq.set_band_param(3, "type", BandKind::Bell.to_norm()));
+        assert!(eq.set_band_param(3, "freq", f_1k));
+        assert!(eq.set_band_param(3, "gain", (6.0 + 18.0) / 36.0));
+        assert!(eq.set_band_param(3, "q", 0.4));
+
+        // Verify curve peak near 1 kHz is ~ +6 dB
+        let mut curve = [0.0_f32; 128];
+        eq.fill_response_curve(&mut curve);
+        let idx_1k = ((freq_to_norm(1000.0) * 127.0).round() as usize).min(127);
+        assert!(
+            (curve[idx_1k] - 6.0).abs() < 0.4,
+            "expected ~+6 dB at 1 kHz, got {} dB",
+            curve[idx_1k]
+        );
+
+        // Verify actual audio processing matches +6 dB (~2.0x) at 1 kHz
+        let n = 4096;
+        let mut l: Vec<f32> = (0..n)
+            .map(|i| 0.2 * (2.0 * PI * 1000.0 * i as f32 / sr).sin())
+            .collect();
+        let mut r = l.clone();
+        eq.process(&mut l, &mut r);
+
+        let rms_out: f32 =
+            (l[n / 2..].iter().map(|x| x * x).sum::<f32>() / (n / 2) as f32).sqrt();
+        let rms_in = 0.2 * core::f32::consts::FRAC_1_SQRT_2;
+        let measured_db = lin_to_db(rms_out / rms_in);
+        assert!(
+            (measured_db - 6.0).abs() < 0.35,
+            "measured 1 kHz audio gain should be ~+6.0 dB, got {} dB",
+            measured_db
+        );
+    }
+
+    #[test]
+    fn dynamic_band_modulates_gain_when_energy_exceeds_threshold() {
+        let sr = 48000.0;
+        let mut eq = DynamicEq::new(sr);
+
+        // Configure band 4 at 1800 Hz with 0 dB static gain, -12 dB dynamic cut, -24 dB threshold
+        assert!(eq.set_control("b4_type", BandKind::Bell.to_norm()));
+        assert!(eq.set_control("b4_freq", freq_to_norm(1800.0)));
+        assert!(eq.set_control("b4_gain", 0.5)); // 0 dB static
+        assert!(eq.set_control("b4_dyn", 0.0)); // -12 dB dynamic range
+        assert!(eq.set_control("b4_thresh", 0.5)); // -24 dB threshold
+
+        // Feed a loud 1800 Hz sine (-6 dBFS -> well above -24 dB threshold)
+        let n = 4800;
+        let mut l: Vec<f32> = (0..n)
+            .map(|i| 0.5 * (2.0 * PI * 1800.0 * i as f32 / sr).sin())
+            .collect();
+        let mut r = l.clone();
+        eq.process(&mut l, &mut r);
+
+        let dyn_gain = eq.band_dynamic_gain_db(4);
+        assert!(
+            dyn_gain < -6.0,
+            "expected dynamic cut > 6 dB on loud 1800 Hz signal, got {} dB",
+            dyn_gain
+        );
+
+        // Response curve should reflect the live dynamic dip around 1800 Hz
+        let mut curve = [0.0_f32; 128];
+        eq.fill_response_curve(&mut curve);
+        let idx_1800 = ((freq_to_norm(1800.0) * 127.0).round() as usize).min(127);
+        assert!(
+            curve[idx_1800] < -6.0,
+            "response curve should include live dynamic dip at 1800 Hz, got {} dB",
+            curve[idx_1800]
+        );
+
+        // Audio tail should be attenuated relative to input
+        let rms_out: f32 =
+            (l[n / 2..].iter().map(|x| x * x).sum::<f32>() / (n / 2) as f32).sqrt();
+        let rms_in = 0.5 * core::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            rms_out < rms_in * 0.55,
+            "dynamic EQ should attenuate loud 1800 Hz band: out={} vs in={}",
+            rms_out,
+            rms_in
+        );
+    }
+
+    #[test]
+    fn controls_table_and_get_set_roundtrip() {
+        let mut eq = DynamicEq::new(44100.0);
+        assert_eq!(eq.controls().len(), 4 + NUM_BANDS * 8);
+        assert!(eq.set_control("b7_gain", 0.75));
+        assert!((eq.get_control("b7_gain").unwrap() - 0.75).abs() < 1e-6);
+        assert!(eq.set_control("voicing", EqVoicing::PultecTube.to_norm()));
+        assert!((eq.get_control("voicing").unwrap() - 0.5).abs() < 1e-6);
+        assert!(!eq.set_control("b9_gain", 0.5));
+        assert_eq!(eq.get_control("b9_gain"), None);
+    }
+}
