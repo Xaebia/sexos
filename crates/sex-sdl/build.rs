@@ -34,7 +34,7 @@ const MIXER: &[&str] = &[
     "src/codecs/music_ogg_stb.c", "src/codecs/music_drflac.c", "src/codecs/music_minimp3.c", "src/codecs/mp3utils.c",
 ];
 const MIXER_DEFINES: &[&str] = &["-DMUSIC_WAV", "-DMUSIC_OGG", "-DOGG_USE_STB", "-DMUSIC_FLAC_DRFLAC", "-DMUSIC_MP3_MINIMP3"];
-const BACKENDS: &[&str] = &["SDL_sexosvideo.c", "SDL_sexosaudio.c", "SDL_sexosjoystick.c", "SDL_sexosvulkan.c", "sexos_vulkan_wsi.c", "SDL_sexosstubs.c"];
+const BACKENDS: &[&str] = &["SDL_sexosvideo.c", "SDL_sexosaudio.c", "SDL_sexosjoystick.c", "SDL_sexosvulkan.c", "sexos_vulkan_wsi.c"];
 
 fn c_files(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = fs::read_dir(dir).unwrap().filter_map(|e| e.ok().map(|e| e.path()))
