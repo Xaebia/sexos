@@ -1,5 +1,5 @@
 {
-  "version": 404,
+  "version": 405,
   "branch": null,
   "base": "master",
   "base_sha": "f4188c5c9ede4ca4422f0181d9883984c11140ba",
@@ -10,7 +10,7 @@
       "name": "pr-1076",
       "pr": 1076,
       "check": null,
-      "head": "a7fe87ba794e9b2252d20ea4896fc5830728c422",
+      "head": "4f0c9af3e3fabe4e067e5b7c97b88671e366ae9e",
       "commits": 11,
       "skipped": 0,
       "result": "in",
@@ -228,6 +228,16 @@
       "skipped": 0,
       "result": "in",
       "why": "merged whole branch on top of train 403"
+    },
+    {
+      "name": "pr-1467",
+      "pr": 1467,
+      "check": null,
+      "head": "33a4f82936d20eb971a95b045115a5070b4c9f25",
+      "commits": 1,
+      "skipped": 0,
+      "result": "in",
+      "why": "merged whole branch"
     }
   ],
   "fixups": []
