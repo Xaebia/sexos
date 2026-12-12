@@ -23,7 +23,8 @@ use sex_gpu_nv::{
     display_vram::GrVramReservation,
     gr_golden::GoldenContext,
     graphics_offscreen::GraphicsObjectReceipt,
-    gr_vm::{self, R535LocalImage},
+    gr_vm::{self, MappedExtent, R535LocalImage},
+    pte::Access,
     program_slot::ProgramSlot,
     r535_vas::{self, R535Vas},
     rm::{self, FreeReply, Session, StaticInfo},
@@ -31,6 +32,8 @@ use sex_gpu_nv::{
     Dma, Error, Mmio,
 };
 use sex_pdx::serial_record as log;
+#[cfg(feature = "diagnostic-nvk-program-wait")]
+use sex_gpu_nv::pte::Aperture;
 
 use super::{
     compute_child::{command_spans, log_allocation_reply, reserve_route_for, CONTEXT_VA},
@@ -47,6 +50,9 @@ const LABEL: &str = "[nvidia.nvk.program]";
 const PAGE: usize = 4096;
 const IMAGE_BYTES: usize = gr_vm::TABLE_PAGES * PAGE;
 const COMPUTE_OBJECT: u32 = 0xbeff_00c0;
+/// Shared sync page, in the command pages' 2 MiB window, above them.
+#[cfg_attr(not(feature = "diagnostic-nvk-program-wait"), allow(dead_code))]
+const SYNC_VA: u64 = 0x0060_8000;
 
 static mut ZERO_PAGE: [u8; PAGE] = [0; PAGE];
 
@@ -67,6 +73,7 @@ struct Program<'t, 'g, 'e> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind { Compute, Graphics }
 
+#[cfg_attr(feature = "diagnostic-nvk-program-wait", allow(unreachable_code, unused_variables, unused_mut))]
 pub(super) fn proof(
     session: &mut Session<'_, '_>, bar0: &mut Bar0, chip: Chip, info: &StaticInfo,
     golden: &GoldenContext<'_>, tail: Dma<'static>, channels: &mut HostCopyChannels,
@@ -84,16 +91,32 @@ pub(super) fn proof(
 
     let tree_a = open_tree(slot_a, session, bar0, &mut clock);
     let tables_a = reserve_tables(slot_a, golden);
+    // Step 3 (GPU waits): one coherent page both programs map at SYNC_VA,
+    // read/write for program 0 (it releases), read-only for program 1.
+    #[cfg(feature = "diagnostic-nvk-program-wait")]
+    let (sync_page, tail) = {
+        let (page, rest) = tail.cpu.split_at_mut(PAGE);
+        page.fill(0);
+        (Dma::new(page, tail.bus), Dma::new(rest, tail.bus + PAGE as u64))
+    };
+    #[cfg(feature = "diagnostic-nvk-program-wait")]
+    let sync = |access| Some(MappedExtent { gpu_va: SYNC_VA,
+        backing: sync_page.bus..sync_page.bus + PAGE as u64,
+        aperture: Aperture::CoherentSystem, access, privileged: false });
+    #[cfg(not(feature = "diagnostic-nvk-program-wait"))]
+    let sync = |_: Access| None;
     let (mut a, tail) = open(slot_a, session, bar0, &mut clock, chip, info, golden,
-        &tree_a, &tables_a, tail, channels);
+        &tree_a, &tables_a, tail, channels, sync(Access::ReadWrite));
     let tree_b = open_tree(slot_b, session, bar0, &mut clock);
     let tables_b = reserve_tables(slot_b, golden);
     let (mut b, _tail) = open(slot_b, session, bar0, &mut clock, chip, info, golden,
-        &tree_b, &tables_b, tail, channels);
+        &tree_b, &tables_b, tail, channels, sync(Access::ReadOnly));
     log!("{} phase=both_open a_client={:#x} a_chid={} b_client={:#x} b_chid={} vas={:#x} roots={:#x},{:#x}",
         LABEL, slot_a.client(), slot_a.chid(), slot_b.client(), slot_b.chid(),
         r535_vas::VAS_HANDLE, a.image.levels()[0].physical, b.image.levels()[0].physical);
 
+    #[cfg(feature = "diagnostic-nvk-program-wait")]
+    wait_proof(&mut a, &mut b, &sync_page, session, bar0, &mut clock, chip);
     control(&mut a, session, bar0, &mut clock, chip, Kind::Compute);
     let freed = close(&mut a, session, bar0, &mut clock, chip);
     // RM freed the root and everything below it; nothing borrows tree_a now.
@@ -143,7 +166,7 @@ fn open<'t, 'g, 'e>(
     slot: ProgramSlot, session: &mut Session<'_, '_>, bar0: &mut Bar0,
     clock: &mut GuardClock, chip: Chip, info: &StaticInfo,
     golden: &'g GoldenContext<'e>, tree: &'t RmTree, tables: &'t GrVramReservation,
-    tail: Dma<'static>, channels: &mut HostCopyChannels,
+    tail: Dma<'static>, channels: &mut HostCopyChannels, sync: Option<MappedExtent>,
 ) -> (Program<'t, 'g, 'e>, Dma<'static>) {
     let chid = slot.chid();
     let (route, reservation) = reserve_route_for(session, bar0, clock, chip, info, channels, chid)
@@ -168,11 +191,13 @@ fn open<'t, 'g, 'e>(
 
     let extent = tables.extent();
     let context = &owner.plan().spans;
-    let spans: [_; 16] = core::array::from_fn(|index| {
+    let spans: [_; 17] = core::array::from_fn(|index| {
         if index < commands.len() { commands[index].clone() }
-        else { context[index - commands.len()].clone() }
+        else if index < commands.len() + context.len() { context[index - commands.len()].clone() }
+        else { sync.clone().unwrap_or_else(|| commands[0].clone()) }
     });
-    let image = gr_vm::stage_r535_local_image(dma.tables.cpu, extent.addr..extent.end(), &spans)
+    let count = if sync.is_some() { 17 } else { 16 };
+    let image = gr_vm::stage_r535_local_image(dma.tables.cpu, extent.addr..extent.end(), &spans[..count])
         .unwrap_or_else(|error| stop(LABEL, "table_image", error));
     stage_pages(bar0, &image).unwrap_or_else(|error| stop(LABEL, "table_write", error));
 
@@ -315,4 +340,69 @@ fn free(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
 
 fn quiet(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, phase: &str) {
     wait_child_quiet(session, bar0, clock).unwrap_or_else(|error| stop(LABEL, phase, error));
+}
+
+/// GPU waits: program 1's channel acquires (>= 1) a word that program 0's
+/// channel releases. Program 1 must hold until program 0 runs, then finish.
+#[cfg(feature = "diagnostic-nvk-program-wait")]
+fn wait_proof(a: &mut Program<'_, '_, '_>, b: &mut Program<'_, '_, '_>, sync: &Dma<'_>,
+    session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, chip: Chip) -> ! {
+    use sex_gpu_nv::nvk_queue::push;
+    const WAIT: &str = "[nvidia.nvk.wait]";
+    let word = || {
+        let w = unsafe { core::ptr::read_volatile(sync.cpu.as_ptr().cast::<u32>()) };
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        u32::from_le(w)
+    };
+    let mut cb = unsafe { b.owner.into_v3_channel(bar0, chip, &b.vas, &b.reservation, &b.route, b.object, b.token) }
+        .unwrap_or_else(|error| stop(WAIT, "b_channel", error));
+    let acquire = push::acquire(SYNC_VA, 1)
+        .unwrap_or_else(|| stop(WAIT, "acquire_words", Error::Gsp("acquire")));
+    let done_b = push::release(cb.release_va(), 1)
+        .unwrap_or_else(|| stop(WAIT, "release_words", Error::Gsp("release")));
+    cb.stage_service(bar0, &acquire).and_then(|()| cb.stage_service(bar0, &done_b))
+        .unwrap_or_else(|error| stop(WAIT, "b_stage", error));
+    unsafe { cb.publish(bar0) }.unwrap_or_else(|error| stop(WAIT, "b_publish", error));
+    log!("{} phase=b_published acquire_va={:#x} point=1 sync={:#x} b_word={:#x}", WAIT, SYNC_VA, word(), cb.release_word());
+    // Program 1 must stay blocked while nobody has released the sync word.
+    let started = sex_pdx::get_ticks();
+    while sex_pdx::get_ticks().wrapping_sub(started) < 300 {
+        check_events(session, bar0, clock).unwrap_or_else(|error| stop(WAIT, "held_events", error));
+        if cb.release_word() != 0 { stop(WAIT, "held", Error::Gsp("program 1 ran past its acquire")); }
+        clock.pause().unwrap_or_else(|error| stop(WAIT, "held_pause", error));
+    }
+    let chram_b = b.route.ga104_channel_state(bar0, chip, b.slot.chid()).unwrap_or(u32::MAX);
+    log!("{} phase=held ms=300 b_word={:#x} sync={:#x} b_chram={:#010x}", WAIT, cb.release_word(), word(), chram_b);
+
+    let mut ca = unsafe { a.owner.into_v3_channel(bar0, chip, &a.vas, &a.reservation, &a.route, a.object, a.token) }
+        .unwrap_or_else(|error| stop(WAIT, "a_channel", error));
+    let signal = push::release(SYNC_VA, 1)
+        .unwrap_or_else(|| stop(WAIT, "signal_words", Error::Gsp("release")));
+    let done_a = push::release(ca.release_va(), 1)
+        .unwrap_or_else(|| stop(WAIT, "release_words", Error::Gsp("release")));
+    ca.stage_service(bar0, &signal).and_then(|()| ca.stage_service(bar0, &done_a))
+        .unwrap_or_else(|error| stop(WAIT, "a_stage", error));
+    let signalled = sex_pdx::get_ticks();
+    unsafe { ca.publish(bar0) }.unwrap_or_else(|error| stop(WAIT, "a_publish", error));
+    loop {
+        check_events(session, bar0, clock).unwrap_or_else(|error| stop(WAIT, "run_events", error));
+        let ms = sex_pdx::get_ticks().wrapping_sub(signalled);
+        if cb.release_word() == 1 && ca.release_word() == 1 {
+            log!("{} phase=released sync={:#x} a_word=1 b_word=1 ms={}", WAIT, word(), ms);
+            break;
+        }
+        if ms >= 1_000 {
+            log!("{} phase=timeout sync={:#x} a_word={:#x} b_word={:#x} a_chram={:#010x} b_chram={:#010x}", WAIT,
+                word(), ca.release_word(), cb.release_word(),
+                a.route.ga104_channel_state(bar0, chip, a.slot.chid()).unwrap_or(u32::MAX),
+                b.route.ga104_channel_state(bar0, chip, b.slot.chid()).unwrap_or(u32::MAX));
+            stop(WAIT, "released", Error::Gsp("program 1 did not finish after the release"));
+        }
+        clock.pause().unwrap_or_else(|error| stop(WAIT, "run_pause", error));
+    }
+    quiet(session, bar0, clock, "post_wait");
+    graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(WAIT, "vtd", error));
+    log!("{} complete held_ms=300 b_after_a=1 faults=0 backing=retained", WAIT);
+    core::hint::black_box((&ca, &cb));
+    park()
 }
