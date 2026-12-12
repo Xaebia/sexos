@@ -1,0 +1,5 @@
+name=hyperfine
+program=hyperfine
+version=2.0.0
+summary=Benchmarks commands: runs them many times and compares the times
+license=MIT OR Apache-2.0

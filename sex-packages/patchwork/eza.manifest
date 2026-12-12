@@ -1,0 +1,5 @@
+name=eza
+program=eza
+version=0.23.5
+summary=Lists folders (ls) with colours, icons, a tree view and sizes
+license=EUPL-1.2

@@ -1429,6 +1429,24 @@ fn build_reviewed_workspace_patches() -> (TomlValue, TomlValue) {
         // Async Rust in std programs (lane L06): sockets only, no TLS.
         ("socket2", "vendor/socket2-0.6.5"),
         ("tokio", "vendor/tokio-1.54.1"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("memmap2", "vendor/memmap2-0.9.12"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("io-close", "vendor/io-close-0.3.7"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("gix-sec", "vendor/gix-sec-0.17.0"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("gix-config-value", "vendor/gix-config-value-0.21.2"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("gix-transport", "vendor/gix-transport-0.63.0"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("home", "vendor/home-0.5.12"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("ctrlc", "vendor/ctrlc-3.5.2"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("terminal_size", "vendor/terminal_size-0.4.4"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("dirs-sys", "vendor/dirs-sys-0.5.0"),
     ] {
         crates_io.insert(k.to_string(), path_dep(p));
     }
