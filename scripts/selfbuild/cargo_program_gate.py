@@ -26,12 +26,14 @@ disk and checked here: static, no refused bytes.
 """
 
 import argparse
+import bisect
 import hashlib
 import http.server
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -54,6 +56,9 @@ PROGRAM = "/sexos/target/x86_64-sex-std/release/selfhello"
 # the build is the two programs without sex-std: selfhello (build scripts, procedural
 # macros) and selfasm (the assembler). The result says which it was.
 WHOLE = os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm"
+# A build is stuck when no tool starts, ends or writes for this long (emulated cores
+# take minutes for one large crate).
+QUIET = 900 if WHOLE else 3600
 BUILD = ("run sexbuild run cargo build --offline --release --target x86_64-sex-std --manifest-path /sexos/Cargo.toml"
          + ("" if WHOLE else " -p selfhello -p selfasm"))
 ASM_PROGRAM = "/sexos/target/x86_64-sex-std/release/selfasm"
@@ -76,13 +81,113 @@ def evidence(section: str) -> str:
             "[input.keyboard", "[lifecycle.focusref", "[browser.", "[spindle.")
     events = [entry for entry in system if not entry.startswith(idle)]
     # A run that started and never ended: every line that names it.
-    started = re.findall(r"\[std\.process\.spawn\] cookie=\S+ task=(\d+)", section)
-    ended = set(re.findall(r"\[std\.exit\] target=\d+ task=(\d+)", section))
-    stuck = [task for task in started if task not in ended]
+    stuck = stuck_runs(section)
     about = [entry[:300] for entry in lines if any(f"task={task} " in entry + " " for task in stuck[-3:])]
     return "\n".join(["-- tool output (last 80) --", *tools[-80:], "-- serial (first 150 of this step) --",
                       *system[:150], f"-- runs without an exit: {stuck[-3:]} (last 120 lines that name them) --",
                       *about[-120:], "-- serial (last 250, idle lines left out) --", *events[-250:]])
+
+
+def stuck_runs(section: str) -> list[str]:
+    """Runs a std program started in this section that never said they ended."""
+    started = re.findall(r"\[std\.process\.spawn\] cookie=\S+ task=(\d+)", section)
+    ended = set(re.findall(r"\[std\.exit\] target=\d+ task=(\d+)", section))
+    return [task for task in started if task not in ended]
+
+
+def symbols(path: Path) -> tuple[int, list[int], list[str]]:
+    """The ELF's entry address and its function names by address (none when stripped)."""
+    entry = struct.unpack_from("<Q", path.read_bytes()[:64], 24)[0]
+    try:
+        listing = subprocess.run(
+            ["nm", "-n", "--defined-only", str(path)], capture_output=True, text=True, timeout=120
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        listing = ""
+    found = [(int(a, 16), name) for a, kind, name in re.findall(r"^([0-9a-f]+) (\w) (\S+)$", listing, re.M) if kind in "tTwW"]
+    return entry, [a for a, _ in found], [name for _, name in found]
+
+
+def probe(qmp, whole: str, section: str, programs: dict[str, Path]) -> str:
+    """Where the runs that never ended are, read from the stopped machine: for each
+    core whose instruction pointer is inside such a program, the place (as an address
+    of the program file, and a name when the file has names), the next instructions
+    and the return addresses on its stack. A run no core ever executes is waiting in
+    the kernel."""
+    stuck = stuck_runs(section)[-4:]
+    loaded = {
+        task: (int(target), int(size), int(entry, 16))
+        for target, task, size, entry in re.findall(
+            r"\[app\.program\.loaded\] target=(\d+) task=(\d+) bytes=(\d+) pages=\d+ entry=(0x[0-9a-f]+)", whole
+        )
+    }
+    by_size = {path.stat().st_size: (name, path) for name, path in programs.items()}
+    watch = {}
+    for task in stuck:
+        if task in loaded and loaded[task][1] in by_size:
+            target, size, entry = loaded[task]
+            name, path = by_size[size]
+            watch[task] = (target, name, entry, symbols(path))
+    if not watch:
+        return "-- probe: no run without an exit is a known program --"
+    span = 1 << 28
+
+    def place(task: str, address: int) -> str | None:
+        _, name, entry, (file_entry, starts, names) = watch[task]
+        if abs(address - entry) >= span:
+            return None
+        at = address - entry + file_entry
+        i = bisect.bisect_right(starts, at) - 1
+        label = f" {names[i]}+{at - starts[i]:#x}" if i >= 0 else ""
+        return f"{name}@{at:#x}{label}"
+
+    def monitor(line: str, cpu: int | None = None) -> str:
+        arguments = {"command-line": line} if cpu is None else {"command-line": line, "cpu-index": cpu}
+        return qmp.cmd("human-monitor-command", arguments) or ""
+
+    seen: dict[tuple[str, str], int] = {}
+    detail: list[str] = []
+    samples = 150
+    try:
+        for _ in range(samples):
+            qmp.cmd("stop")
+            try:
+                registers = monitor("info registers -a").replace("\r", "")
+                for cpu, body in re.findall(r"CPU#(\d+)\n(.*?)(?=\nCPU#|\Z)", registers, re.S):
+                    rip, rsp = re.search(r"RIP=([0-9a-f]+)", body), re.search(r"RSP=([0-9a-f]+)", body)
+                    if not rip or not rsp:
+                        continue
+                    for task in watch:
+                        where = place(task, int(rip[1], 16))
+                        if where is None:
+                            continue
+                        key = (task, where)
+                        seen[key] = seen.get(key, 0) + 1
+                        if seen[key] == 1 and len(detail) < 60:
+                            code = monitor(f"x /10i 0x{rip[1]}", int(cpu)).replace("\r", "").strip().splitlines()
+                            words = monitor(f"x /96gx 0x{rsp[1]}", int(cpu))
+                            stack = [w for row in words.splitlines() for w in re.findall(r"0x([0-9a-f]{16})", row.split(":", 1)[-1])]
+                            calls = [w for w in (place(task, int(word, 16)) for word in stack) if w][:16]
+                            detail += [
+                                f"task={task} core={cpu} at {where}",
+                                *("    " + c for c in code[:10]),
+                                "    stack: " + " < ".join(calls),
+                            ]
+            finally:
+                qmp.cmd("cont")
+            time.sleep(0.2)
+    except Exception as error:  # extra evidence only: the step's own failure is what is raised
+        detail.append(f"probe stopped: {error!r}")
+    lines = [
+        f"-- probe: {samples} looks at every core; runs watched: "
+        + ", ".join(f"task={task} target={watch[task][0]} {watch[task][1]}" for task in watch)
+        + " --"
+    ]
+    for task in watch:
+        hits = sorted(((n, where) for (t, where), n in seen.items() if t == task), reverse=True)
+        lines.append(f"task={task}: on a core in {sum(n for n, _ in hits)} looks" + ("" if hits else " (it waits in the kernel)"))
+        lines += [f"    {n:4d}  {where}" for n, where in hits[:12]]
+    return "\n".join(lines + detail)
 
 
 def main() -> None:
@@ -166,14 +271,28 @@ def main() -> None:
             loaded, start = line(
                 command, rf"\[app.program.loaded\] target=(\d+) task=(\d+) bytes={len(tools['sexbuild'])} ", 180
             )
-            try:
-                exited = guest["wait"](
-                    rf"\[std.exit\] target={loaded[1]} task={loaded[2]} status=(\d+)\n", start, timeout
-                )
-            except Exception as error:
-                raise AssertionError(f"{what} did not finish: {error}\n" + evidence(text()[start:])) from error
+            # Waited for here, not with the shared wait: a build whose tools all went
+            # quiet is stopped after QUIET seconds instead of at the step's whole bound,
+            # and the machine is asked where the runs that never ended are.
+            done = re.compile(rf"\[std.exit\] target={loaded[1]} task={loaded[2]} status=(\d+)\n")
+            said, since, why = -1, time.monotonic(), ""
+            while True:
+                section = text()[start:]
+                exited = done.search(section)
+                now = time.monotonic()
+                if said != section.count("[std."):
+                    said, since = section.count("[std."), now
+                if now - began > timeout:
+                    why = f"not done after {timeout} s"
+                elif now - since > QUIET:
+                    why = f"no tool started, ended or wrote anything for {QUIET} s"
+                if exited or why:
+                    break
+                time.sleep(2)
+            if not exited:
+                where = probe(qmp, text(), section, {name: getattr(args, name) for name in tools})
+                raise AssertionError(f"{what} did not finish: {why}\n" + evidence(section) + "\n" + where)
             seconds = time.monotonic() - began
-            section = text()[start:]
             out = re.findall(r"\[std.out\] ([^\n]*)", section)
             err = re.findall(r"\[std.err\] ([^\n]*)", section)
             if exited[1] != "0":
