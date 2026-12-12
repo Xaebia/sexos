@@ -16,6 +16,7 @@
 //! speed is a rational per-mille value for the same reason.
 
 #![no_std]
+#![forbid(unsafe_code)]
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
@@ -28,6 +29,7 @@ pub mod export;
 pub mod handoff;
 pub mod history;
 pub mod ipc;
+pub mod media_arena;
 pub mod otio;
 pub mod rebase;
 pub mod restarts;

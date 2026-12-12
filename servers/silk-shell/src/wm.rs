@@ -461,6 +461,9 @@ impl Chords {
     pub const fn new() -> Self { Self::with(binding) }
     pub const fn with(keymap: fn(u8, Mods) -> Option<WmAction>) -> Self { Self { super_down: 0, shift: 0, ctrl: 0, used: false, captured: [None; 4], keymap } }
     pub fn super_held(&self) -> bool { self.super_down != 0 }
+    /// Mark the current Super press as consumed (e.g. by Super+Left-Drag) so
+    /// releasing Super does not open Spotlight.
+    pub fn mark_super_used(&mut self) { self.used = true; }
     pub fn event(&mut self, key: u8, value: u64) -> Chord {
         let bit = |k: u8| -> u8 { if k == code::SUPER_LEFT || k == code::SHIFT_LEFT || k == code::CTRL_LEFT { 1 } else { 2 } };
         match key {
