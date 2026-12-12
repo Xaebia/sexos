@@ -2474,8 +2474,15 @@ pub mod net {
                 Some(m) => m,
                 None => match sex_pdx::pdx_try_listen_raw(0) {
                     Some(m) => { idle = 0; m }
-                    None if worker => { idle += 1; crate::thread::pause(idle); continue; }
-                    None => { sex_pdx::sys_yield(); continue; }
+                    // Sleep until sexnet replies (wakes immediately on PDX delivery) or
+                    // briefly recheck the mailbox if a worker thread stashed our reply.
+                    None if !worker => {
+                        if sex_pdx::sys_wait_self_ticks(super::MAILBOX_LOOK_TICKS).is_err() {
+                            sex_pdx::sys_yield();
+                        }
+                        continue;
+                    }
+                    None => { idle += 1; crate::thread::pause(idle); continue; }
                 },
             };
             if mine(&m, seq) {
