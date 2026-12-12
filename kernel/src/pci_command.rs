@@ -37,6 +37,22 @@ pub fn identity(pd:&ProtectionDomain,slot:u64,a:u64,b:u64,c:u64,d:u64)->[u64;5] 
     if a==w::QUERY_WINDOW && b|c|d==0 { return window(pd,slot); }
     if a==w::QUERY_SUBSYSTEM && b|c|d==0 { return subsystem(pd,slot); }
     if a==sex_pdx::nvidia_gpu::QUERY_BARS && b|c|d==0 { return nvidia_bars(pd,slot); }
+    if a==sex_pdx::nvidia_gpu::QUERY_BOOT_CONSOLE && b|c|d==0 {
+        let [status, _, fb, inst, _] = nvidia_bars(pd,slot);
+        if status != 0 { return fail; }
+        return match crate::boot_display::nvidia_console(fb,inst) {
+            Some([count,base,pitch,height]) => [0,count,base,pitch,height],
+            None => fail,
+        };
+    }
+    if a == sex_pdx::nvidia_gpu::QUERY_BOOT_FRAMEBUFFERS_DISJOINT && b | c | d == 0 {
+        let [status, bar0, bar1, bar3, _] = nvidia_bars(pd, slot);
+        if status != 0 { return fail; }
+        return match crate::boot_display::nvidia_framebuffers_disjoint([bar0, bar1, bar3]) {
+            Some(disjoint) => [0, u64::from(disjoint), 0, 0, 0],
+            None => fail,
+        };
+    }
     if matches!(a,w::LEASE_STATE|w::LEASE_CLAIM|w::LEASE_RELEASE) && d==0 {
         return crate::capability_slot::decode_capability_slot(slot).map_or(fail,|slot|crate::lease_handover::call(pd,slot,a,b,c));
     }

@@ -1,0 +1,2 @@
+change = 184
+reason = "Raised. Limine boot framebuffer inventory + pci_command QUERY_BOOT_CONSOLE (4) / QUERY_BOOT_FRAMEBUFFERS_DISJOINT (5) for the NVIDIA service, as run on the x17 tree since image 340. Only the kernel sees Limine's framebuffer list and the memory map; sexgpu-nv refuses GR/VRAM work without proof that its BAR apertures miss the boot framebuffers (x17 programs-run1 v424 stopped on master without it)."

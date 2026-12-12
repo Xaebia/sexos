@@ -46,6 +46,7 @@ pub mod trust_source;
 pub mod boot_memory;
 pub mod boot_display_state;
 pub mod boot_display;
+mod boot_fb_inventory;
 pub mod boot_network_state;
 pub mod boot_network;
 #[cfg(target_arch = "x86_64")]
@@ -249,6 +250,7 @@ pub fn kernel_init() {
     });
     let pstore = crash_log::pstore_usable(mmap);
     memory::manager::init(mmap, hhdm.offset);
+    boot_display::capture_framebuffers(hhdm.offset, mmap);
     crash_log::init(hhdm.offset, pstore);
     // What stopped the last start stays on screen for a moment before this one goes on.
     if crash_log::show_earlier_on_boot_screen() { console::pause_seconds(4); }

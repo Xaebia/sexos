@@ -1,0 +1,2 @@
+change = 178
+reason = "Limine boot framebuffer inventory and two NVIDIA pci_command queries (boot console in BAR1, apertures disjoint from boot framebuffers). Measured with scripts/kernel_size.py: 38,819 -> 39,007 (10 lines were spare) on claude/rtx-programs-run. The framebuffer list and memory map exist only in the kernel at boot; sexgpu-nv refuses VRAM/GR work without this proof."
