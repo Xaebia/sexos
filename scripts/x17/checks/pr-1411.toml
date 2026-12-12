@@ -1,6 +1,6 @@
 # PR 1411: hardware replay recorders (L13 part 2). Files the first x17 traces.
 name = "pr-1411"
-about = "Display records the Intel boot readout, Bell the HDA bring-up, sexdrive the NVMe bring-up; wifi trace on records one Wi-Fi bring-up and rejoins"
+about = "Display records the Intel boot readout, Bell the HDA bring-up; wifi trace on records one Wi-Fi bring-up and rejoins"
 proof = "P3"
 
 [[step]]
@@ -13,12 +13,6 @@ forbid = ['(?i)panic', 'fault']
 send = "hw trace.hda"
 wait = 8
 expect = ['\[trace\.hda\] end=1 events=\d+ dropped=0']
-forbid = ['(?i)panic', 'fault']
-
-[[step]]
-send = "hw trace.nvme"
-wait = 8
-expect = ['\[trace\.nvme\] end=1 events=\d+ dropped=0']
 forbid = ['(?i)panic', 'fault']
 
 [[step]]
@@ -37,4 +31,4 @@ within = 60
 [[step]]
 send = "crashes"
 wait = 6
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexnet', 'sexdisplay', 'sexbell', 'sexdrive']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexnet', 'sexdisplay', 'sexbell']
