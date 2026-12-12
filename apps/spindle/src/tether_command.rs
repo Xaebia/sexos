@@ -33,6 +33,7 @@ use crate::Scrollback;
 use sex_pdx::crash_log as log;
 use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
 use sex_pdx::web as w;
+use tether_proto::discovery as disc;
 
 const FLOW: u8 = 1;
 /// `tether listen`: the listening flow (the connection it accepts becomes `FLOW`).
@@ -41,7 +42,7 @@ const LISTEN_FLOW: u8 = 2;
 const ACCEPT_MS: u64 = 250;
 pub const DEFAULT_PORT: u16 = 7177;
 /// Between receives while nothing arrives.
-const POLL_MS: u64 = 40;
+const POLL_MS: u64 = 50;
 const OUT_MAX: usize = 16 * 1024;
 /// Bytes handed to the network per send: a 16 KiB send filled the flow's whole
 /// send buffer at once and stalled the x17's first tether over Wi-Fi.
@@ -68,6 +69,13 @@ const CLOSE_GIVE_UP_MS: u64 = 4_000;
 const CONNECT_RETRY_MS: u64 = 1_750;
 /// An answer not back by then is taken as lost.
 const LOST_MS: u64 = 1_500;
+/// The UDP socket that asks the LAN where the Mac went (`tether_host.py` answers).
+const DISC_FLOW: u8 = 3;
+/// How long one search listens for an answer.
+const DISCOVER_MS: u64 = 5_000;
+/// Between questions while searching (a lost broadcast is asked again).
+const FIND_EVERY_MS: u64 = 1_000;
+const DISC_POLL_MS: u64 = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase { Idle, Up,
@@ -83,7 +91,11 @@ enum Phase { Idle, Up,
     /// finished connection to wait for the next one.
     Listen, Addresses, Accept, Drop, CloseListener,
     /// `tether sweep`: between trials (counters, file, switches for the next one).
-    Gap }
+    Gap,
+    /// The saved address stopped answering (the Mac got a new one from DHCP): a UDP
+    /// socket on any port, a `FIND` broadcast to `disc::DISCOVERY_PORT`, the Mac's
+    /// `HERE` answer, then the socket closes and the tether connects where it said.
+    DiscBind, DiscAsk, DiscListen, DiscClose }
 
 /// One kind of traffic a sweep trial makes.
 pub struct Shape {
@@ -281,6 +293,18 @@ pub struct Tether {
     /// that attempt is closed.
     next: [u8; 136],
     next_len: usize,
+    /// The Mac's own id (`tether_host.py` keeps it in ~/.sexos-tether-id): a search takes
+    /// only that Mac's answer. Saved as `id=` in tether.conf; empty until first learned.
+    mac_id: [u8; disc::ID_MAX],
+    mac_id_len: usize,
+    /// The connect attempt the last search ran for (one search per attempt).
+    disc_attempt: u8,
+    disc_until: u64,
+    disc_ask_at: u64,
+    /// The search found the Mac (its address is in `host` already).
+    disc_hit: bool,
+    /// Searches that found the Mac since Spindle started (`tether` says it).
+    found: u32,
 }
 
 pub static mut TETHER: Tether = Tether {
@@ -298,6 +322,13 @@ pub static mut TETHER: Tether = Tether {
     closing_at: 0,
     next: [0; 136],
     next_len: 0,
+    mac_id: [0; disc::ID_MAX],
+    mac_id_len: 0,
+    disc_attempt: 0,
+    disc_until: 0,
+    disc_ask_at: 0,
+    disc_hit: false,
+    found: 0,
 };
 
 fn net() -> Option<&'static mut [u8]> {
@@ -421,6 +452,47 @@ impl Tether {
     pub fn sweeping(&self) -> bool { self.sweep.active }
     /// Has a network call out (the shared region is in use).
     pub fn in_call(&self) -> bool { self.sent }
+    /// Ticks until the tether next needs a turn, or `None` when idle.
+    ///
+    /// Note that `sys_wait_self_ticks` wakes immediately on any incoming IPC reply,
+    /// so waiting up to 64 ms while an idle heartbeat/receive call is in flight or
+    /// `POLL_MS` (40 ms) between idle polls keeps latency instant while dropping idle
+    /// wakes to ~25/s. Bulk transfers (`push-file`, `pull-file`, `hotswap`, `sweep`,
+    /// log dump, or active sends/receives) keep a short 1..=4 tick ceiling.
+    pub fn next_wait_ms(&self, now: u64) -> Option<u64> {
+        if self.phase == Phase::Idle { return None; }
+        if matches!(self.phase, Phase::Close | Phase::CloseListener | Phase::RetryClose) {
+            if self.sent {
+                let close_rem = self.closing_at.saturating_add(CLOSE_GIVE_UP_MS).saturating_sub(now);
+                let resend_rem = self.sent_at.saturating_add(LOST_MS).saturating_sub(now);
+                return Some(close_rem.min(resend_rem).clamp(1, 64));
+            }
+            return Some(self.next_at.saturating_sub(now).clamp(1, 64));
+        }
+        if self.phase == Phase::Live {
+            let bulk = self.sweep.active
+                || self.hotswap.active
+                || self.pushfile.phase != PushPhase::Idle
+                || self.pullfile.phase != PullPhase::Idle
+                || self.out_len > 0
+                || self.log_at != usize::MAX
+                || self.queue_count > 0;
+            if self.sent {
+                if bulk { return Some(2); }
+                if self.call == Call::Send || self.empty_receives == 0 { return Some(4); }
+                return Some(self.sent_at.saturating_add(LOST_MS).saturating_sub(now).clamp(1, 64));
+            }
+            if now < self.next_at {
+                return Some(self.next_at.saturating_sub(now).clamp(1, 64));
+            }
+            return Some(if bulk { 1 } else { 4 });
+        }
+        if self.sent {
+            Some(self.sent_at.saturating_add(LOST_MS).saturating_sub(now).clamp(1, 64))
+        } else {
+            Some(self.next_at.saturating_sub(now).clamp(1, 64))
+        }
+    }
     /// True while a live control tether has >= 512 unsent scrollback lines, so `cat`
     /// paces its reads instead of overflowing the 1024-line scrollback ring.
     pub fn backpressure(&self, sb: &Scrollback) -> bool {
@@ -433,6 +505,7 @@ impl Tether {
         if args.is_empty() {
             if self.phase == Phase::Live {
                 say!(sb, "tether: up to {}:{}, {} bytes sent, {} commands run", core::str::from_utf8(&self.host[..self.host_len]).unwrap_or("?"), self.port, self.bytes_out, self.commands);
+                if self.found > 0 { say!(sb, "tether: found by searching {} time(s) since Spindle started", self.found); }
             } else if matches!(self.phase, Phase::RetryWait | Phase::RetryClose) && self.connect_attempt > CONNECT_MAX_ATTEMPTS {
                 say!(sb, "tether: {}:{} has not answered yet; trying every {} s (tether off stops).", core::str::from_utf8(&self.host[..self.host_len]).unwrap_or("?"), self.port, LONG_RETRY_MS / 1000);
             } else if matches!(self.phase, Phase::RetryWait | Phase::RetryClose) {
@@ -442,7 +515,8 @@ impl Tether {
             } else if self.active() {
                 sb.push(b"tether: connecting.");
             } else {
-                sb.push(b"Usage: tether HOST[:PORT] (default port 7177), tether off");
+                sb.push(b"Usage: tether HOST[:PORT] (default port 7177), tether find, tether off");
+                sb.push(b"If HOST stops answering (the Mac got a new address), tether asks the network where it went.");
                 sb.push(b"Wi-Fi test run: tether sweep HOST [ROUNDS] (results in /media/Ventoy/wifi-sweep.txt)");
                 sb.push(b"On the other computer: python3 scripts/tether_host.py");
             }
@@ -474,6 +548,41 @@ impl Tether {
                 if self.phase == Phase::Gap { self.phase = Phase::Idle; return; }
             }
             self.end();
+            return;
+        }
+        if args == b"id" || args.starts_with(b"id ") {
+            self.id_command(trim(&args[2..]), sb);
+            return;
+        }
+        if args == b"test-moved" {
+            // The x17 check of the search: as if DHCP gave the Mac a new address. The
+            // link drops, the next attempt goes to 192.0.2.1 (TEST-NET-1, never routed),
+            // fails, and the search must bring it back to the Mac. Nothing is saved
+            // until the tether is up again, so a failed test leaves tether.conf alone.
+            if self.phase != Phase::Live || self.listening || self.sweep.active || self.host_len == 0 {
+                sb.push(b"tether: test-moved needs a live outbound tether.");
+                return;
+            }
+            let fake = b"192.0.2.1";
+            self.host[..fake.len()].copy_from_slice(fake);
+            self.host_len = fake.len();
+            sex_pdx::serial_record!("[spindle.tether.test_moved]");
+            self.fail(sb, "test: pretending the Mac moved to 192.0.2.1");
+            return;
+        }
+        if args == b"find" && self.active() {
+            sb.push(b"tether: already running (tether off first).");
+            return;
+        }
+        if args == b"find" {
+            // No address at all: search the network for a Mac running tether_host.py.
+            self.listening = false;
+            self.host_len = 0;
+            self.port = DEFAULT_PORT;
+            self.connect_attempt = 2;
+            self.reset(sb);
+            self.start_search(sex_pdx::get_ticks());
+            sb.push(b"tether: asking this network where tether_host.py runs...");
             return;
         }
         if args == b"sweep" || args.starts_with(b"sweep ") {
@@ -739,22 +848,22 @@ impl Tether {
         if self.connect_attempt <= CONNECT_MAX_ATTEMPTS { CONNECT_RETRY_MS * self.connect_attempt as u64 } else { LONG_RETRY_MS }
     }
 
-    fn net_call(&mut self, kind: u8, value: u64, call: Call) { self.net_call_on(FLOW, kind, value, call) }
-    fn net_call_on(&mut self, flow: u8, kind: u8, value: u64, call: Call) {
+    fn net_call(&mut self, kind: u8, value: u64, call: Call, now: u64) { self.net_call_on(FLOW, kind, value, call, now) }
+    fn net_call_on(&mut self, flow: u8, kind: u8, value: u64, call: Call, now: u64) {
         // High bit 0x80_0000 keeps tether sequence numbers disjoint from `fetch` (0x00_0001..=0x7F_FFFF).
         self.seq = 0x80_0000 | ((self.seq + 1) & 0x7F_FFFF);
         if sex_pdx::pdx_call_checked(sex_pdx::SLOT_NET, w::OP, w::request_on(self.seq, kind, flow), value, 0).is_ok() {
             self.sent = true;
-            self.sent_at = sex_pdx::get_ticks();
+            self.sent_at = now;
             self.call = call;
         } else {
-            self.next_at = sex_pdx::get_ticks() + POLL_MS;
+            self.next_at = now + POLL_MS;
         }
     }
 
     /// Fills `out` with the next text to send: the boot log head, then new scrollback lines.
-    fn fill(&mut self, sb: &Scrollback) {
-        if self.sweep.active { self.fill_sweep(); return; }
+    fn fill(&mut self, sb: &Scrollback, now: u64) {
+        if self.sweep.active { self.fill_sweep(now); return; }
         if self.log_at != usize::MAX {
             if self.log_at == 0 && self.out_len == 0 {
                 self.put(b"SEXOS-TETHER 1\n--- boot log head ---\n");
@@ -801,9 +910,8 @@ impl Tether {
     }
 
     /// Sends the next call when one is due. True when the screen may need drawing.
-    pub fn step(&mut self, sb: &mut Scrollback, region_busy: bool) -> bool {
+    pub fn step(&mut self, sb: &mut Scrollback, region_busy: bool, now: u64) -> bool {
         if self.phase == Phase::Idle { return false; }
-        let now = sex_pdx::get_ticks();
         // A close the network never answers still ends: the flow is dropped on its side
         // when the next connect reuses it.
         if matches!(self.phase, Phase::Close | Phase::CloseListener) && !self.sweep.active && now.saturating_sub(self.closing_at) >= CLOSE_GIVE_UP_MS {
@@ -834,63 +942,91 @@ impl Tether {
         if now < self.next_at { return false; }
         if self.phase == Phase::Gap { self.gap(sb, now); return true; }
         if self.phase == Phase::RetryWait {
-            self.deadline = now + CONNECT_MS;
-            self.told_v4 = false;
-            self.phase = Phase::Up;
-            self.next_at = 0;
+            if self.should_search() {
+                self.start_search(now);
+            } else {
+                self.deadline = now + CONNECT_MS;
+                self.told_v4 = false;
+                self.phase = Phase::Up;
+                self.next_at = 0;
+            }
+        }
+        if matches!(self.phase, Phase::DiscAsk | Phase::DiscListen) && now >= self.disc_until {
+            self.phase = Phase::DiscClose;
         }
         if self.phase == Phase::V4Wait && now > self.deadline {
             self.fail_retryable(sb, "no IPv4 address: the router never answered DHCP (`hw dhcp` shows the lease when it comes)");
             return true;
         }
         if !self.listening
-            && !matches!(self.phase, Phase::Live | Phase::Close | Phase::RetryClose | Phase::RetryWait)
+            && !matches!(self.phase, Phase::Live | Phase::Close | Phase::RetryClose | Phase::RetryWait | Phase::DiscBind | Phase::DiscAsk | Phase::DiscListen | Phase::DiscClose)
             && now > self.deadline
         {
             self.fail_retryable(sb, "could not reach the other computer (is tether_host.py running, and the firewall open?)");
             return true;
         }
         if region_busy { return false; }
-        let Some(region) = net() else { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true };
         match self.phase {
-            Phase::Up => self.net_call(w::UP, 0, Call::Plain),
-            Phase::V4Wait => self.net_call(w::ADDRESSES, 0, Call::Plain),
-            Phase::ResolveAsk => { region[..self.host_len].copy_from_slice(&self.host[..self.host_len]); self.net_call(w::RESOLVE, self.host_len as u64, Call::Plain); }
-            Phase::ResolveWait => self.net_call(w::RESOLVE, 0, Call::Plain),
+            Phase::Up => {
+                if net().is_none() { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true; }
+                self.net_call(w::UP, 0, Call::Plain, now);
+            }
+            Phase::V4Wait => self.net_call(w::ADDRESSES, 0, Call::Plain, now),
+            Phase::ResolveAsk => {
+                let Some(region) = net() else { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true };
+                region[..self.host_len].copy_from_slice(&self.host[..self.host_len]);
+                self.net_call(w::RESOLVE, self.host_len as u64, Call::Plain, now);
+            }
+            Phase::ResolveWait => self.net_call(w::RESOLVE, 0, Call::Plain, now),
             Phase::Connect => match numeric6(&self.host[..self.host_len]) {
-                Some(a) => { w::put_address(region, w::FAMILY_V6, &a); self.net_call(w::CONNECT_TO, self.port as u64, Call::Plain) }
-                None => self.net_call(w::CONNECT, w::address_port(self.address, self.port), Call::Plain),
+                Some(a) => {
+                    let Some(region) = net() else { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true };
+                    w::put_address(region, w::FAMILY_V6, &a);
+                    self.net_call(w::CONNECT_TO, self.port as u64, Call::Plain, now);
+                }
+                None => self.net_call(w::CONNECT, w::address_port(self.address, self.port), Call::Plain, now),
             },
-            Phase::Opening => self.net_call(w::STATE, 0, Call::Plain),
-            Phase::RetryClose => self.net_call(w::CLOSE, 0, Call::Close),
-            Phase::Close => self.net_call(w::CLOSE, 0, Call::Close),
-            Phase::Listen => self.net_call_on(LISTEN_FLOW, w::LISTEN, self.port as u64, Call::Plain),
-            Phase::Addresses => self.net_call_on(LISTEN_FLOW, w::ADDRESSES, 0, Call::Plain),
-            Phase::Accept => self.net_call_on(LISTEN_FLOW, w::ACCEPT, FLOW as u64, Call::Plain),
-            Phase::Drop => self.net_call(w::CLOSE, 0, Call::Plain),
-            Phase::CloseListener => self.net_call_on(LISTEN_FLOW, w::CLOSE, 0, Call::Close),
+            Phase::Opening => self.net_call(w::STATE, 0, Call::Plain, now),
+            Phase::RetryClose => self.net_call(w::CLOSE, 0, Call::Close, now),
+            Phase::Close => self.net_call(w::CLOSE, 0, Call::Close, now),
+            Phase::Listen => self.net_call_on(LISTEN_FLOW, w::LISTEN, self.port as u64, Call::Plain, now),
+            Phase::Addresses => self.net_call_on(LISTEN_FLOW, w::ADDRESSES, 0, Call::Plain, now),
+            Phase::Accept => self.net_call_on(LISTEN_FLOW, w::ACCEPT, FLOW as u64, Call::Plain, now),
+            Phase::Drop => self.net_call(w::CLOSE, 0, Call::Plain, now),
+            Phase::CloseListener => self.net_call_on(LISTEN_FLOW, w::CLOSE, 0, Call::Close, now),
+            Phase::DiscBind => self.net_call_on(DISC_FLOW, w::UDP_BIND, 0, Call::Plain, now),
+            Phase::DiscAsk => {
+                let Some(region) = net() else { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true };
+                w::put_address(region, w::FAMILY_V4, &[255, 255, 255, 255]);
+                region[17..19].copy_from_slice(&disc::DISCOVERY_PORT.to_be_bytes());
+                let n = disc::write_find(disc::SVC_SPINDLE, &mut region[w::ENDPOINT_BYTES..w::ENDPOINT_BYTES + disc::LINE_MAX]);
+                self.net_call_on(DISC_FLOW, w::UDP_SEND, n as u64, Call::Plain, now);
+            }
+            Phase::DiscListen => self.net_call_on(DISC_FLOW, w::UDP_RECEIVE, disc::LINE_MAX as u64, Call::Plain, now),
+            Phase::DiscClose => self.net_call_on(DISC_FLOW, w::CLOSE, 0, Call::Close, now),
             Phase::Live => {
                 self.step_pushfile(sb);
                 self.step_pullfile(sb);
-                if self.out_len == 0 { self.fill(sb); }
+                if self.out_len == 0 { self.fill(sb, now); }
                 let push_rx = matches!(self.pushfile.phase, PushPhase::Ready | PushPhase::Discard);
                 let push_wait = matches!(self.pushfile.phase, PushPhase::Opening | PushPhase::Writing)
                     || (self.pushfile.phase == PushPhase::Ready && unsafe { crate::fs_commands::FS.busy() });
                 // Receives and sends take turns, so commands get through during the log dump.
                 self.recv_turn = !self.recv_turn;
                 if self.out_len > 0 && (!self.recv_turn || push_wait) {
+                    let Some(region) = net() else { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true };
                     // At most SEND_MAX a call, the size the Wi-Fi sweep proved on the x17.
                     let n = self.out_len.min(SEND_MAX);
                     region[..n].copy_from_slice(&self.out[..n]);
-                    self.net_call(w::SEND, n as u64, Call::Send);
+                    self.net_call(w::SEND, n as u64, Call::Send, now);
                 } else if push_wait {
                     self.next_at = now + 2;
                 } else if self.empty_receives >= STATE_EVERY {
                     self.empty_receives = 0;
-                    self.net_call(w::STATE, 0, Call::State);
+                    self.net_call(w::STATE, 0, Call::State, now);
                 } else {
                     let room = if self.sweep.active || self.hotswap.active || push_rx { w::REGION_BYTES } else { (IN_MAX - self.in_len).max(1).min(w::REGION_BYTES) };
-                    self.net_call(w::RECEIVE, room as u64, Call::Receive);
+                    self.net_call(w::RECEIVE, room as u64, Call::Receive, now);
                 }
             }
             Phase::Idle | Phase::Gap | Phase::RetryWait => {}
@@ -899,12 +1035,11 @@ impl Tether {
     }
 
     /// True if `word` was the answer to our call.
-    pub fn receive(&mut self, caller: u32, word: u64, sb: &mut Scrollback) -> bool {
+    pub fn receive(&mut self, caller: u32, word: u64, now: u64, sb: &mut Scrollback) -> bool {
         if !self.sent || self.phase == Phase::Idle || caller != 13 { return false; }
         let Some((seq, status, value)) = w::decode_reply(word) else { return false };
         if seq != self.seq { return false; }
         self.sent = false;
-        let now = sex_pdx::get_ticks();
         if self.phase == Phase::RetryClose {
             if self.call != Call::Close { return true; }
             self.phase = Phase::RetryWait;
@@ -948,6 +1083,10 @@ impl Tether {
             self.next_at = now + ACCEPT_MS;
             return true;
         }
+        if matches!(self.phase, Phase::DiscBind | Phase::DiscAsk | Phase::DiscListen | Phase::DiscClose) {
+            self.search_answer(status, value, sb, now);
+            return true;
+        }
         // Listening, the network may come up late (DHCP on a cable plugged in later).
         if self.listening && self.phase == Phase::Up && status == w::OFFLINE { self.next_at = now + 2_000; return true; }
         // Connecting, the network may still be coming up (Wi-Fi joining after a restart):
@@ -977,7 +1116,6 @@ impl Tether {
             }
             return true;
         }
-        let Some(region) = net() else { self.phase = Phase::Idle; return true };
         match self.phase {
             Phase::Up => {
                 if status == w::WAIT { self.next_at = now + POLL_MS * 5; return true; }
@@ -995,6 +1133,7 @@ impl Tether {
                 }
             }
             Phase::V4Wait => {
+                let Some(region) = net() else { self.phase = Phase::Idle; return true };
                 let n = (value as usize).min(w::REGION_BYTES / (w::ADDRESS_BYTES + 1));
                 let v4 = (0..n).any(|k| region[k * (w::ADDRESS_BYTES + 1)] == w::FAMILY_V4);
                 if v4 { self.phase = Phase::Connect; }
@@ -1006,6 +1145,7 @@ impl Tether {
             Phase::ResolveAsk => { self.phase = Phase::ResolveWait; self.next_at = now + POLL_MS; }
             Phase::ResolveWait => {
                 if status == w::WAIT { self.next_at = now + POLL_MS; return true; }
+                let Some(region) = net() else { self.phase = Phase::Idle; return true };
                 self.address.copy_from_slice(&region[..4]);
                 self.phase = Phase::Connect;
             }
@@ -1023,7 +1163,7 @@ impl Tether {
                     } else {
                         say!(sb, "tether: up to {}:{}. Commands from there show as remote> lines; tether off ends it.", host, self.port);
                         if !self.listening && self.host_len > 0 {
-                            unsafe { crate::autoconf::AUTOCONF.queue_save_tether(&self.host[..self.host_len], self.port); }
+                            unsafe { (*core::ptr::addr_of_mut!(crate::autoconf::AUTOCONF)).queue_save_tether(&self.host[..self.host_len], self.port, &self.mac_id[..self.mac_id_len]); }
                         }
                     }
                     sex_pdx::serial_record!("[spindle.tether.up] port={}", self.port);
@@ -1033,6 +1173,7 @@ impl Tether {
             },
             Phase::Listen => { self.phase = Phase::Addresses; }
             Phase::Addresses => {
+                let Some(region) = net() else { self.phase = Phase::Idle; return true };
                 // Say this machine's IPv4 addresses, so a photo of the screen names it too.
                 let mut shown = 0;
                 for k in 0..(value as usize).min(4) {
@@ -1050,6 +1191,7 @@ impl Tether {
             }
             Phase::Accept => {
                 if status == w::WAIT { self.next_at = now + ACCEPT_MS; return true; }
+                let Some(region) = net() else { self.phase = Phase::Idle; return true };
                 self.reset(sb);
                 self.phase = Phase::Live;
                 let a = &region[1..5];
@@ -1081,12 +1223,15 @@ impl Tether {
                         self.sweep.bytes_in += n as u64;
                         self.sweep.progress_at = self.sweep.progress_at.max(now);
                     } else if self.hotswap.active {
+                        let Some(region) = net() else { self.phase = Phase::Idle; return true };
                         self.empty_receives = 0;
                         self.feed_hotswap(&region[..n], sb);
                     } else if push_rx {
+                        let Some(region) = net() else { self.phase = Phase::Idle; return true };
                         self.empty_receives = 0;
                         self.feed_pushfile(&region[..n], sb);
                     } else {
+                        let Some(region) = net() else { self.phase = Phase::Idle; return true };
                         self.empty_receives = 0;
                         self.inbound[self.in_len..self.in_len + n].copy_from_slice(&region[..n]);
                         self.in_len += n;
@@ -1101,6 +1246,138 @@ impl Tether {
             _ => {}
         }
         true
+    }
+
+    /// `tether id [ID|forget]`: the Mac's id, which searches match (`tether_host.py`
+    /// sends `tether id ...` when the x17 connects, so it is learned on the first link).
+    fn id_command(&mut self, id: &[u8], sb: &mut Scrollback) {
+        if id.is_empty() {
+            if self.mac_id_len == 0 { sb.push(b"tether: no Mac id saved yet (a search takes the first Mac that answers)."); }
+            else { say!(sb, "tether: Mac id {}", core::str::from_utf8(&self.mac_id[..self.mac_id_len]).unwrap_or("?")); }
+            return;
+        }
+        if id == b"forget" { self.mac_id_len = 0; }
+        else if disc::id_ok(id) {
+            if id == &self.mac_id[..self.mac_id_len] { return; }
+            self.mac_id[..id.len()].copy_from_slice(id);
+            self.mac_id_len = id.len();
+        } else { sb.push(b"Usage: tether id [ID|forget] (ID: 1-32 of 0-9 a-z -)"); return; }
+        sex_pdx::serial_record!("[spindle.tether.id] len={}", self.mac_id_len);
+        if self.phase == Phase::Live && !self.listening && self.host_len > 0 {
+            unsafe { (*core::ptr::addr_of_mut!(crate::autoconf::AUTOCONF)).queue_save_tether(&self.host[..self.host_len], self.port, &self.mac_id[..self.mac_id_len]); }
+        }
+    }
+
+    /// The id saved in tether.conf, given before the boot reconnect starts.
+    pub fn set_saved_id(&mut self, id: &[u8]) {
+        if disc::id_ok(id) {
+            self.mac_id[..id.len()].copy_from_slice(id);
+            self.mac_id_len = id.len();
+        }
+    }
+
+    /// Search after the first failed attempt of an outbound tether (one search per
+    /// attempt), and always when there is no address to try.
+    fn should_search(&self) -> bool {
+        !self.listening && !self.sweep.active && self.connect_attempt >= 2 && (self.disc_attempt != self.connect_attempt || self.host_len == 0)
+    }
+
+    fn start_search(&mut self, now: u64) {
+        self.disc_attempt = self.connect_attempt;
+        self.disc_hit = false;
+        self.disc_until = now + DISCOVER_MS;
+        self.disc_ask_at = 0;
+        self.phase = Phase::DiscBind;
+        self.next_at = 0;
+        sex_pdx::serial_record!("[spindle.tether.search] attempt={} id={}", self.connect_attempt, self.mac_id_len > 0);
+    }
+
+    /// The network's answer to a search call.
+    fn search_answer(&mut self, status: u8, value: u32, sb: &mut Scrollback, now: u64) {
+        match self.phase {
+            Phase::DiscBind => {
+                if status == w::OK { self.phase = Phase::DiscAsk; }
+                else {
+                    // No network yet (Wi-Fi still joining) or no socket: try the saved address.
+                    sex_pdx::serial_record!("[spindle.tether.search] bind_status={}", status);
+                    self.phase = Phase::DiscClose;
+                }
+            }
+            Phase::DiscAsk => {
+                self.disc_ask_at = now + FIND_EVERY_MS;
+                self.phase = Phase::DiscListen;
+                self.next_at = now + DISC_POLL_MS;
+            }
+            Phase::DiscListen => {
+                if status == w::OK {
+                    let region = net();
+                    if let Some(region) = region { self.consider(region, value as usize, sb); }
+                    if self.disc_hit { self.phase = Phase::DiscClose; self.next_at = 0; return; }
+                    self.next_at = 0;
+                } else if now >= self.disc_ask_at {
+                    self.phase = Phase::DiscAsk;
+                    self.next_at = 0;
+                } else {
+                    self.next_at = now + DISC_POLL_MS;
+                }
+            }
+            Phase::DiscClose => {
+                if self.call != Call::Close { return; }
+                if self.disc_hit {
+                    self.deadline = now + CONNECT_MS;
+                    self.told_v4 = false;
+                    self.phase = Phase::Up;
+                    self.next_at = 0;
+                } else if self.host_len == 0 {
+                    if self.connect_attempt == 2 { say!(sb, "tether: no Mac answered on this network yet (is tether_host.py serve running?); still looking every {} s (tether off stops).", LONG_RETRY_MS / 1000); }
+                    self.connect_attempt = self.connect_attempt.saturating_add(1).min(200);
+                    self.phase = Phase::RetryWait;
+                    self.next_at = now + if self.connect_attempt <= CONNECT_MAX_ATTEMPTS { CONNECT_RETRY_MS * 2 } else { LONG_RETRY_MS };
+                } else {
+                    sex_pdx::serial_record!("[spindle.tether.search] found=0 attempt={}", self.connect_attempt);
+                    // Nobody answered: the saved address gets its turn now.
+                    self.phase = Phase::RetryWait;
+                    self.next_at = now;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// One datagram that came back to the search: the Mac's `HERE`, if it is ours.
+    fn consider(&mut self, region: &[u8], n: usize, sb: &mut Scrollback) {
+        let n = n.min(disc::LINE_MAX).min(region.len().saturating_sub(w::ENDPOINT_BYTES));
+        let Some((family, from, _)) = w::endpoint_of(&region[..w::ENDPOINT_BYTES]) else { return };
+        if family != w::FAMILY_V4 || from.len() < 4 { return; }
+        let ip = [from[0], from[1], from[2], from[3]];
+        let mut line = [0u8; disc::LINE_MAX];
+        line[..n].copy_from_slice(&region[w::ENDPOINT_BYTES..w::ENDPOINT_BYTES + n]);
+        let Some(here) = disc::parse_here(&line[..n]) else { return };
+        if !disc::accept(&here, disc::SVC_SPINDLE, &self.mac_id[..self.mac_id_len], &self.host[..self.host_len]) {
+            sex_pdx::serial_record!("[spindle.tether.search] other_mac={}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+            return;
+        }
+        let mut text = [0u8; 16];
+        let t = disc::write_ipv4(ip, &mut text);
+        let old = self.host;
+        let old_len = self.host_len;
+        let moved = &old[..old_len] != &text[..t] || self.port != here.port;
+        self.host[..t].copy_from_slice(&text[..t]);
+        self.host_len = t;
+        self.port = here.port;
+        self.mac_id[..here.id.len()].copy_from_slice(here.id);
+        self.mac_id_len = here.id.len();
+        self.disc_hit = true;
+        self.found = self.found.saturating_add(1);
+        let name = core::str::from_utf8(here.name).unwrap_or("?");
+        sex_pdx::serial_record!("[spindle.tether.found] ip={}.{}.{}.{} port={} moved={} name={}", ip[0], ip[1], ip[2], ip[3], here.port, moved as u8, name);
+        if moved {
+            if old_len > 0 {
+                say!(sb, "tether: {} answered from {}:{} (was {}); connecting there.", name, core::str::from_utf8(&text[..t]).unwrap_or("?"), here.port, core::str::from_utf8(&old[..old_len]).unwrap_or("?"));
+            } else {
+                say!(sb, "tether: found {} at {}:{}; connecting.", name, core::str::from_utf8(&text[..t]).unwrap_or("?"), here.port);
+            }
+        }
     }
 
     fn put_hex_line(&mut self, bytes: &[u8]) {
@@ -1525,8 +1802,7 @@ impl Tether {
     }
 
     /// Sweep data for the Mac: a header naming the trial, then filler lines.
-    fn fill_sweep(&mut self) {
-        let now = sex_pdx::get_ticks();
+    fn fill_sweep(&mut self, now: u64) {
         let (s, (ba, replay), _) = self.plan();
         if !self.sweep.header_sent {
             self.sweep.header_sent = true;

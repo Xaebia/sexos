@@ -21,9 +21,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use config::{
-    parse_config, ActiveTimeoutAction, AutoConnectState, ConfigLoadErr, ConnPhase,
+    parse_config, parse_mac_id, should_search, ActiveTimeoutAction, AutoConnectState, ConfigLoadErr, ConnPhase,
     DisconnectedAction, InstanceCheckResult, InstanceToken, SingleInstanceAction,
-    SingleInstanceState, AGENTS,
+    SingleInstanceState, AGENTS, CONFIG_RETRY_INTERVAL_TICKS, RECONNECT_INTERVAL_TICKS,
 };
 use sex_app::{files, launch, net, tray, Event, Window};
 use shibari::{Keeper, Knot, Owner};
@@ -32,6 +32,7 @@ use tether_proto::acp::{
     parse_acp_incoming, AcpIncoming,
 };
 use tether_proto::auth::{compute_auth_tag, fnv64_update, verify_auth_tag, FNV64_OFFSET};
+use tether_proto::discovery as disc;
 use tether_proto::frame::{
     Frame, FrameDecoder, FrameKind, DEFAULT_PORT, HEARTBEAT_PING, MAGIC,
 };
@@ -54,6 +55,24 @@ const INSTANCE_FALLBACK_PATH: &[u8] = b"@/data/tether/instance.gen";
 const HEARTBEAT_INTERVAL_TICKS: u64 = 10_000;
 /// Tear down and reconnect if no frames arrive for 45s despite 10s pings.
 const HEARTBEAT_TIMEOUT_TICKS: u64 = 45_000;
+/// How long one search for the Mac listens, and how often it asks again meanwhile.
+const SEARCH_MS: u64 = 5_000;
+const SEARCH_ASK_MS: u64 = 1_000;
+
+/// Asking the LAN where the Mac went (its address changed): a `FIND` broadcast on
+/// `disc::DISCOVERY_PORT`, answered by `tether-bridge serve` with where it listens.
+struct Search {
+    sock: net::UdpSocket,
+    until: u64,
+    ask_at: u64,
+}
+/// Fast network poll cadence while connecting, streaming, or recently active.
+const ACTIVE_POLL_MS: u64 = 40;
+/// Relaxed poll cadence when idle (connected and quiet, or disconnected): keeps idle
+/// syscalls under 100/s. It stays below the 500 ms single-instance check.
+const IDLE_POLL_MS: u64 = 320;
+/// Quiet duration before stepping down from `ACTIVE_POLL_MS` to `IDLE_POLL_MS`.
+const IDLE_BACKOFF_AFTER_TICKS: u64 = 2_000;
 
 enum StreamUploadKind {
     FsWrite {
@@ -99,6 +118,7 @@ struct TetherApp {
     decoder: FrameDecoder,
     rx_buf: Vec<u8>,
     uploads: Vec<PendingUpload>,
+    last_activity_tick: u64,
     nonce: [u8; 32],
     capability: CapabilityMode,
     kill_switch: bool,
@@ -120,6 +140,12 @@ struct TetherApp {
     status_line: String,
     scroll_lines: usize,
     ui: TetherUi,
+    /// The Mac's tether id (`mac_id=` in tether.cfg); empty until learned.
+    mac_id: String,
+    /// Dials since the link was last live, and the dial count the last search ran for.
+    dials: u32,
+    searched_at: u32,
+    search: Option<Search>,
 }
 
 impl TetherApp {
@@ -147,6 +173,7 @@ impl TetherApp {
             decoder: FrameDecoder::new(true),
             rx_buf: Vec::new(),
             uploads: Vec::new(),
+            last_activity_tick: 0,
             nonce: [0u8; 32],
             capability: CapabilityMode::Observe,
             kill_switch: false,
@@ -173,6 +200,10 @@ impl TetherApp {
             status_line: String::from("Disconnected. Type /connect HOST[:PORT] [PIN] or click the host pill."),
             scroll_lines: 0,
             ui: TetherUi::new(),
+            mac_id: String::new(),
+            dials: 0,
+            searched_at: 0,
+            search: None,
         }
     }
 
@@ -194,10 +225,13 @@ impl TetherApp {
 
     fn save_config(&self, window: &mut Window) {
         let pin = self.current_pin();
-        let data = format!(
+        let mut data = format!(
             "host={}\nport={}\npin={}\ncapability={}\nagent={}\n",
             self.host, self.port, pin, self.capability as u8, AGENTS[self.agent].0
         );
+        if !self.mac_id.is_empty() {
+            data.push_str(&format!("mac_id={}\n", self.mac_id));
+        }
         let _ = files::write(window, CONFIG_PATH, data.as_bytes());
         let _ = files::sync(window);
     }
@@ -259,6 +293,7 @@ impl TetherApp {
             self.use_tls as u8,
             now
         );
+        self.dials = self.dials.saturating_add(1);
         match net::Duplex::start(window, &self.host, self.port, self.use_tls, first) {
             Ok(d) => {
                 self.duplex = Some(d);
@@ -300,9 +335,14 @@ impl TetherApp {
 
     fn send_frame(&mut self, window: &mut Window, frame: Frame) {
         if let Some(d) = self.duplex.as_mut() {
-            if d.ready() && d.send(window, &frame.to_bytes()).is_err() {
-                self.push_console("Send failed; closing Tether connection.");
-                self.disconnect(window);
+            if d.ready() {
+                if !matches!(frame.kind, FrameKind::Heartbeat) {
+                    self.last_activity_tick = sex_pdx::get_ticks();
+                }
+                if d.send(window, &frame.to_bytes()).is_err() {
+                    self.push_console("Send failed; closing Tether connection.");
+                    self.disconnect(window);
+                }
             }
         }
     }
@@ -378,9 +418,11 @@ impl TetherApp {
                 let text = String::from_utf8_lossy(&out).into_owned();
                 return rpc_ok_json(id, &format!("{{\"code\":null,\"still_running\":true,\"output\":\"{}\"}}", json_escape(&text)));
             }
-            // Ask Files again in 25 ms, not in a tight loop.
-            let next = sex_pdx::get_ticks() + 25;
-            while sex_pdx::get_ticks() < next { sex_pdx::sys_yield(); }
+            // Ask Files again in 25 ms, sleeping instead of spinning sys_yield().
+            let before = sex_pdx::get_ticks();
+            if sex_pdx::sys_wait_self_ticks(25).is_err() || sex_pdx::get_ticks() == before {
+                sex_pdx::sys_yield();
+            }
         }
     }
 
@@ -482,9 +524,110 @@ impl TetherApp {
         }
     }
 
+    /// Starts a search for the Mac; false if no UDP socket could be had (dial instead).
+    fn start_search(&mut self, window: &mut Window) -> bool {
+        self.searched_at = self.dials;
+        let now = sex_pdx::get_ticks();
+        match net::UdpSocket::bind(window, 0) {
+            Ok(sock) => {
+                sex_pdx::serial_record!("[tether.autoconnect] event=search dials={} id={} tick={}", self.dials, !self.mac_id.is_empty() as u8, now);
+                self.status_line = format!("{}:{} is not answering; looking for the Mac on this network...", self.host, self.port);
+                self.search = Some(Search { sock, until: now + SEARCH_MS, ask_at: 0 });
+                true
+            }
+            Err(e) => {
+                sex_pdx::serial_record!("[tether.autoconnect] event=search_err err={:?} tick={}", e, now);
+                false
+            }
+        }
+    }
+
+    /// One step of a running search: ask, read the answers, and when the Mac answered
+    /// (or time is up) dial. True when something changed on screen.
+    fn poll_search(&mut self, window: &mut Window) -> bool {
+        let now = sex_pdx::get_ticks();
+        let Some(s) = self.search.as_mut() else { return false };
+        if now >= s.ask_at {
+            let mut line = [0u8; disc::LINE_MAX];
+            let n = disc::write_find(disc::SVC_APP, &mut line);
+            let _ = s.sock.send_to(window, &line[..n], &net::IpAddr::V4([255, 255, 255, 255]), disc::DISCOVERY_PORT);
+            s.ask_at = now + SEARCH_ASK_MS;
+        }
+        let mut found: Option<([u8; 4], u16, String, String)> = None;
+        let mut buf = [0u8; disc::LINE_MAX];
+        while let Ok(Some((n, from, _))) = s.sock.recv_from(window, &mut buf) {
+            let net::IpAddr::V4(ip) = from else { continue };
+            let Some(h) = disc::parse_here(&buf[..n]) else { continue };
+            if disc::accept(&h, disc::SVC_APP, self.mac_id.as_bytes(), self.host.as_bytes()) {
+                found = Some((ip, h.port, String::from_utf8_lossy(h.id).into_owned(), String::from_utf8_lossy(h.name).into_owned()));
+                break;
+            }
+        }
+        if found.is_none() && now < s.until {
+            return false;
+        }
+        if let Some(s) = self.search.take() {
+            s.sock.close(window);
+        }
+        match found {
+            Some((ip, port, id, name)) => {
+                let mut t = [0u8; 16];
+                let k = disc::write_ipv4(ip, &mut t);
+                let addr = String::from(core::str::from_utf8(&t[..k]).unwrap_or(""));
+                let moved = addr != self.host || port != self.port;
+                sex_pdx::serial_record!("[tether.autoconnect] event=found ip={} port={} moved={} name={} tick={}", addr, port, moved as u8, name, now);
+                if moved {
+                    self.push_console(format!("Found {} at {}:{} (was {}:{}); connecting there.", name, addr, port, self.host, self.port));
+                    self.host = addr;
+                    self.port = port;
+                }
+                let id_changed = self.mac_id != id;
+                self.mac_id = id;
+                if moved || id_changed {
+                    self.save_config(window);
+                }
+            }
+            None => {
+                sex_pdx::serial_record!("[tether.autoconnect] event=search_none tick={}", now);
+            }
+        }
+        self.connect(window);
+        true
+    }
+
+    /// How long the main loop may wait for a window event before the next network or
+    /// timer check: 40 ms while connecting, uploading or recently active, 320 ms when
+    /// quiet, less when a config retry or reconnect is due sooner.
+    fn idle_wait_ms(&self) -> u64 {
+        let now = sex_pdx::get_ticks();
+        // A search for the Mac asks and listens on its own short clock.
+        if self.search.is_some() {
+            return ACTIVE_POLL_MS;
+        }
+        if self.duplex.is_none() {
+            let mut wait = IDLE_POLL_MS;
+            if self.ac.config_pending && self.host.is_empty() {
+                let since = now.saturating_sub(self.ac.last_config_retry_tick);
+                wait = wait.min(CONFIG_RETRY_INTERVAL_TICKS.saturating_sub(since));
+            } else if self.ac.auto_reconnect && !self.host.is_empty() && !self.kill_switch {
+                let since = now.saturating_sub(self.ac.last_reconnect_tick);
+                wait = wait.min(RECONNECT_INTERVAL_TICKS.saturating_sub(since));
+            }
+            return wait;
+        }
+        if self.ac.phase != ConnPhase::Live || !self.uploads.is_empty() {
+            return ACTIVE_POLL_MS;
+        }
+        let quiet = now.saturating_sub(self.last_activity_tick);
+        if quiet < IDLE_BACKOFF_AFTER_TICKS { ACTIVE_POLL_MS } else { IDLE_POLL_MS }
+    }
+
     fn poll_network(&mut self, window: &mut Window) -> bool {
         if self.poll_instance(window) {
             return false;
+        }
+        if self.search.is_some() {
+            return self.poll_search(window);
         }
         let Some(d) = self.duplex.as_mut() else {
             let now = sex_pdx::get_ticks();
@@ -512,6 +655,7 @@ impl TetherApp {
                             self.agent = agent;
                             self.agent_name = String::from(AGENTS[self.agent].1);
                             self.ac.on_config_loaded(now, !self.host.is_empty());
+                            self.mac_id = read_mac_id(window);
                             sex_pdx::serial_record!(
                                 "[tether.autoconnect] event=config_loaded attempt={} host={} port={} pin={} cap={} agent={} tick={}",
                                 attempt,
@@ -571,6 +715,10 @@ impl TetherApp {
                         elapsed_ms,
                         now
                     );
+                    // The saved address stopped answering: the Mac may have a new one.
+                    if should_search(self.dials, self.searched_at) && self.start_search(window) {
+                        return true;
+                    }
                     self.connect(window);
                     return true;
                 }
@@ -603,7 +751,11 @@ impl TetherApp {
                     loop {
                         match self.decoder.next_frame() {
                             Ok(Some(frame)) => {
-                                self.ac.last_rx_tick = sex_pdx::get_ticks();
+                                let now = sex_pdx::get_ticks();
+                                self.ac.last_rx_tick = now;
+                                if !matches!(frame.kind, FrameKind::Heartbeat) {
+                                    self.last_activity_tick = now;
+                                }
                                 self.handle_frame(window, frame);
                                 changed = true;
                                 if self.ac.phase == ConnPhase::Disconnected {
@@ -679,6 +831,13 @@ impl TetherApp {
             FrameKind::Hello => {
                 let now = sex_pdx::get_ticks();
                 self.ac.on_phase_change(now, ConnPhase::WaitingChallenge);
+                // The bridge's id: kept, so a search finds this computer and no other.
+                if let Some(id) = core::str::from_utf8(&frame.payload).ok().and_then(|j| json_get_str(j, "mac_id")) {
+                    if disc::id_ok(id.as_bytes()) && id != self.mac_id {
+                        self.mac_id = id;
+                        self.save_config(window);
+                    }
+                }
                 self.push_console("Host Hello received.");
             }
             FrameKind::AuthChallenge => {
@@ -705,6 +864,8 @@ impl TetherApp {
                 }
                 let now = sex_pdx::get_ticks();
                 self.ac.on_phase_change(now, ConnPhase::Live);
+                self.dials = 0;
+                self.searched_at = 0;
                 sex_pdx::serial_record!(
                     "[tether.autoconnect] event=live host={} port={} cap={} agent={} tick={}",
                     self.host,
@@ -1689,6 +1850,19 @@ fn load_config(
     Ok(parsed)
 }
 
+/// `mac_id=` from tether.cfg (empty when none is saved).
+fn read_mac_id(window: &mut Window) -> String {
+    let mut buf = [0u8; 1024];
+    for path in [CONFIG_PATH, CONFIG_FALLBACK_PATH] {
+        if let Ok(n) = files::read(window, path, &mut buf) {
+            if n > 0 {
+                return parse_mac_id(core::str::from_utf8(&buf[..n]).unwrap_or(""));
+            }
+        }
+    }
+    String::new()
+}
+
 fn parse_args(raw: &[u8]) -> (String, u16, Option<String>, Option<CapabilityMode>) {
     let text = core::str::from_utf8(raw).unwrap_or("").trim();
     let mut host = String::new();
@@ -1782,6 +1956,7 @@ pub extern "C" fn _start() -> ! {
     let mut app = TetherApp::new(owner, host, port, pin, ac, instance);
     app.capability = initial_cap;
     app.agent = saved_agent;
+    app.mac_id = read_mac_id(&mut window);
     app.agent_name = String::from(AGENTS[app.agent].1);
     if AutoConnectState::should_save_startup_config(!app.host.is_empty(), has_cli_override) {
         app.save_config(&mut window);
@@ -1816,7 +1991,7 @@ pub extern "C" fn _start() -> ! {
             window.close();
         }
 
-        if let Some(tray_ev) = tray::take() {
+        while let Some(tray_ev) = tray::take() {
             match tray_ev {
                 tray::Event::MenuChosen { row: 0, .. } => {
                     app.toggle_kill_switch(&mut window);
@@ -1830,7 +2005,16 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        if let Some(ev) = window.next_within(40) {
+        if dirty {
+            app.render(&mut window);
+            dirty = false;
+        }
+
+        let ev = match app.idle_wait_ms() {
+            0 => window.poll(),
+            ms => window.next_within(ms),
+        };
+        if let Some(ev) = ev {
             // A plain move (no button held) changes nothing this window draws: redrawing
             // the whole window for each one made the cursor stutter over it. Drags (a
             // button held, e.g. selecting text) and everything else still redraw.

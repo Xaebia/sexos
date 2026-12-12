@@ -93,6 +93,31 @@ impl Session {
     pub fn io_busy(&self) -> bool { self.io != Io::Idle }
     /// The main loop should keep turning rather than wait for a message.
     pub fn wants_turn(&self) -> bool { self.on && (self.io != Io::Idle || self.dirty || matches!(self.restore, Restore::NotYet | Restore::Reading | Restore::Running)) }
+    /// Ticks until `SESSION` next needs a turn, or `None` when idle.
+    pub fn next_wait_ms(&self, now: u64) -> Option<u64> {
+        if !self.wants_turn() { return None; }
+        if self.io != Io::Idle {
+            return Some(self.sent_at.saturating_add(15_000).saturating_sub(now).clamp(1, 64));
+        }
+        match self.restore {
+            Restore::NotYet => return Some(4),
+            Restore::Reading => return Some(self.sent_at.saturating_add(15_000).saturating_sub(now).clamp(1, 64)),
+            Restore::Running => {
+                if let Some(at) = self.waiting {
+                    return Some(at.saturating_add(20_000).saturating_sub(now).clamp(1, 64));
+                }
+                if self.retries > 0 {
+                    return Some(self.sent_at.saturating_add(2_000).saturating_sub(now).clamp(1, 64));
+                }
+                return Some(2);
+            }
+            Restore::Done => {}
+        }
+        if self.dirty {
+            return Some(self.changed_at.saturating_add(800).saturating_sub(now).clamp(1, 64));
+        }
+        Some(64)
+    }
 
     /// A `run` whose ticket Files is about to prepare.
     pub fn submitted(&mut self, path: &[u8], args: &[u8], flags: u64) {
@@ -159,7 +184,7 @@ impl Session {
         if let Some(i) = self.asked.iter().position(|a| a.is_some()) { self.asked[i] = None; }
     }
 
-    fn send(&mut self, kind: u8, offset: u64, length: u64) -> bool {
+    fn send(&mut self, kind: u8, offset: u64, length: u64, now: u64) -> bool {
         let Some(region) = region() else { return false };
         region[..r::PATH.len()].copy_from_slice(r::PATH);
         let seq = (self.seq + 1) & 0xFF_FFFF;
@@ -167,20 +192,19 @@ impl Session {
         let a = req.args();
         if sex_pdx::pdx_call_checked(sex_pdx::SLOT_STORAGE, f::OP, a[0], a[1], a[2]).is_err() { return false; }
         self.seq = seq;
-        self.sent_at = sex_pdx::get_ticks();
+        self.sent_at = now;
         true
     }
     /// One step; `idle` says no other part of Spindle is using the Files region.
-    pub fn step(&mut self, idle: bool, sb: &mut Scrollback) -> bool {
+    pub fn step(&mut self, idle: bool, now: u64, sb: &mut Scrollback) -> bool {
         if !self.on { return false; }
-        let now = sex_pdx::get_ticks();
         if self.io != Io::Idle {
             // Files restarted and never answered: give up this attempt.
             if now.saturating_sub(self.sent_at) > 15_000 { self.io = Io::Idle; if self.restore == Restore::Reading { self.restore = Restore::Done; } }
             return false;
         }
         match self.restore {
-            Restore::NotYet if idle => { if self.send(f::READ, 0, FILE_MAX as u64) { self.io = Io::Read; self.restore = Restore::Reading; } return false; }
+            Restore::NotYet if idle => { if self.send(f::READ, 0, FILE_MAX as u64, now) { self.io = Io::Read; self.restore = Restore::Reading; } return false; }
             Restore::NotYet | Restore::Reading => return false,
             Restore::Running => return self.restore_next(idle, now, sb),
             Restore::Done => {}
@@ -196,7 +220,7 @@ impl Session {
             self.len = n;
             self.saving = programs;
             self.dirty = false;
-            if self.send(f::CREATE, 0, 0) { self.io = Io::Create; } else { self.dirty = true; }
+            if self.send(f::CREATE, 0, 0, now) { self.io = Io::Create; } else { self.dirty = true; }
         }
         false
     }
@@ -264,12 +288,13 @@ impl Session {
                 }
                 self.restore = Restore::Done;
             }
-            Io::Create if status == f::OK || status == f::EXISTS => { if self.send(f::TRUNCATE, 0, 0) { self.io = Io::Truncate; } }
+            Io::Create if status == f::OK || status == f::EXISTS => { if self.send(f::TRUNCATE, 0, 0, sex_pdx::get_ticks()) { self.io = Io::Truncate; } }
             Io::Truncate if status == f::OK => {
-                if self.len == 0 { if self.send(f::SYNC, 0, 0) { self.io = Io::Sync; } }
-                else if self.send(f::WRITE, 0, self.len as u64) { self.io = Io::Write; }
+                let now = sex_pdx::get_ticks();
+                if self.len == 0 { if self.send(f::SYNC, 0, 0, now) { self.io = Io::Sync; } }
+                else if self.send(f::WRITE, 0, self.len as u64, now) { self.io = Io::Write; }
             }
-            Io::Write if status == f::OK => { if self.send(f::SYNC, 0, 0) { self.io = Io::Sync; } }
+            Io::Write if status == f::OK => { if self.send(f::SYNC, 0, 0, sex_pdx::get_ticks()) { self.io = Io::Sync; } }
             Io::Sync => { sex_pdx::serial_record!("[spindle.session.saved] bytes={} status={} programs={}", self.len, status, self.saving); }
             _ => { sex_pdx::serial_record!("[spindle.session.save.failed] status={}", status); self.dirty = true; self.changed_at = sex_pdx::get_ticks(); }
         }
