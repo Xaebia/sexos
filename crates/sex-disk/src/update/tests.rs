@@ -36,6 +36,21 @@ fn state_line_round_trip_and_steps() {
 }
 
 #[test]
+fn trial_that_cannot_read_the_disk_goes_back() {
+    let st = State { version: 3, candidate: 4, current: Slot::B, trial: Trial::Pending, prev: 3, once: 0 };
+    let started = st.on_start(Slot::B).unwrap();
+    // Started, the desktop answers, but the data disk is in a format it cannot read.
+    let gone = started.on_unreadable(Slot::B).unwrap();
+    assert_eq!((gone.trial, gone.version, gone.default_entry()), (Trial::Failed, 3, 3));
+    // Never marked healthy afterwards, and an accepted system is never failed this way.
+    assert_eq!(gone.on_healthy(Slot::B), None);
+    let ok = started.on_healthy(Slot::B).unwrap();
+    assert_eq!(ok.on_unreadable(Slot::B), None);
+    // Booted in the other slot: not this trial's business.
+    assert_eq!(started.on_unreadable(Slot::A), None);
+}
+
+#[test]
 fn index_needs_the_release_key() {
     let img = vec![0x42u8; 4096];
     let idx = index_for(&img, 9);
