@@ -48,6 +48,9 @@
 # scoreboard, the C2H events, the notifications where Linux makes them;
 # tests/coex.rs), the driver object over all of it (probe, bring-up, scan,
 # join, keys, frames, the 2 s track with the RX DCK re-run, IPS; tests/driver.rs),
+# the HT/VHT/HE capabilities of the association (our elements byte for byte,
+# the AP's parsed, mac80211's mode and channel choice; tests/caps.rs), EDCA /
+# MU EDCA, the BA CAM and the A-MPDU limit (tests/qos.rs),
 # the register
 # names of all of it compared with the pinned Linux headers and the
 # calibration tables with their pinned source when those can be fetched.
@@ -86,6 +89,7 @@ case "$rc" in
   *) echo "[gate.wifi.rtw] FAIL dm_regs.rs, rfk_regs.rs, hostif_regs.rs, channel_regs.rs, txpwr_regs.rs, tssi_dpk_regs.rs, scan_regs.rs, tx_regs.rs, join_regs.rs, ra_regs.rs, track_regs.rs, ps_regs.rs or coex_regs.rs differs from the Linux headers" >&2; exit 1 ;;
 esac
 cargo test -p sex-wifi-rtw --locked -- --nocapture
-# The station above it with the supplicant, end to end (sex-wifi, GPL-3.0-only).
-cargo test -p sex-wifi --locked --test rtw_end_to_end
+# The station above it with the supplicant, end to end, and its WMM / TID /
+# block-ack / reorder pieces (sex-wifi, GPL-3.0-only).
+cargo test -p sex-wifi --locked --test rtw_end_to_end --test rtw_agg
 echo "[gate.wifi.rtw.result] PASS scope=driver_core_host_not_radio"
