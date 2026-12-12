@@ -110,9 +110,16 @@ pub fn front_end<H: Host>(m: &mut H, asic: &Asic, seg3: u32, h: &Head, t: &Timin
 #[allow(clippy::too_many_arguments)]
 pub fn light<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, asic: &Asic, seg3: u32, lit: Option<&Lit>, req: &Request, sink: Option<&Sink>,
     hdmi: Option<&Hdmi>, s: &Scanout, tpl: &Template) -> Result<Lit, Failed> {
+    light_with_audio(ctx, asic, seg3, lit, req, sink, hdmi, None, s, tpl)
+}
+
+/// [`light`] with the sink's audio ([`modeset::enable_with_audio`]).
+#[allow(clippy::too_many_arguments)]
+pub fn light_with_audio<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, asic: &Asic, seg3: u32, lit: Option<&Lit>, req: &Request, sink: Option<&Sink>,
+    hdmi: Option<&Hdmi>, audio: Option<&crate::audio::Stream>, s: &Scanout, tpl: &Template) -> Result<Lit, Failed> {
     if !fits(&req.timing, s) { return Err(Failed { step: "dc_validate_plane", why: Why::Unsupported }); }
     if let Some(l) = lit { modeset::teardown(ctx, l)?; }
-    let done = modeset::enable_with(ctx, req, sink, hdmi)?;
+    let done = modeset::enable_with_audio(ctx, req, sink, hdmi, audio)?;
     let limited = hdmi.is_some_and(|x| crate::infoframe::limited_range(&x.sink, x.avi.sb[4]));
     front_end(ctx.m, asic, seg3, &req.head, &req.timing, &req.sync, s, tpl, limited)
         .map_err(|e| Failed { step: "dcn20_program_front_end_for_ctx", why: Why::Register(e) })?;

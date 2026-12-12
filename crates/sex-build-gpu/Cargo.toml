@@ -1,0 +1,11 @@
+[package]
+name = "sex-build-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "SexOS GPU Build-Accelerator: RTX 3070 (0xC7C0 / NVK SPIR-V 1.5 / WGSL) compute kernels and bit-exact CPU reference executors for OS build pipelines"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]

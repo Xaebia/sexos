@@ -1,0 +1,9 @@
+[package]
+name = "sex-init"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Runit-style declarative init supervisor, DAG boot-wave planner, and sv doctor/fix auto-repair engine for SexOS"
+
+[lib]
+path = "src/lib.rs"

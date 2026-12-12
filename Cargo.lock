@@ -7690,6 +7690,17 @@ name = "sex-acp"
 version = "0.1.0"
 
 [[package]]
+name = "sex-agent"
+version = "0.1.0"
+
+[[package]]
+name = "sex-agent-server"
+version = "0.1.0"
+dependencies = [
+ "sex-agent",
+]
+
+[[package]]
 name = "sex-amd-pm"
 version = "0.1.0"
 dependencies = [
@@ -7704,6 +7715,7 @@ dependencies = [
  "sex-fetch",
  "sex-font",
  "sex-pdx",
+ "sex-scene-gpu",
  "sex-spell",
  "sex-textedit",
  "sex-theme",
@@ -7736,6 +7748,14 @@ dependencies = [
  "aes 0.8.4",
  "p256",
 ]
+
+[[package]]
+name = "sex-build"
+version = "0.1.0"
+
+[[package]]
+name = "sex-build-gpu"
+version = "0.1.0"
 
 [[package]]
 name = "sex-calendar"
@@ -7781,6 +7801,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-comms"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sex-ice",
+ "sex-rtc",
+ "sex-sdp",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "shibari",
+]
+
+[[package]]
+name = "sex-comms-server"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sex-comms",
+]
+
+[[package]]
 name = "sex-config"
 version = "0.1.0"
 dependencies = [
@@ -7822,6 +7867,21 @@ name = "sex-dav"
 version = "0.1.0"
 
 [[package]]
+name = "sex-debrid"
+version = "0.1.0"
+dependencies = [
+ "sex-torrent",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "sex-debrid-server"
+version = "0.1.0"
+dependencies = [
+ "sex-debrid",
+]
+
+[[package]]
 name = "sex-disk"
 version = "0.1.0"
 dependencies = [
@@ -7860,6 +7920,23 @@ dependencies = [
  "sex-image",
  "sex-xml",
  "zune-inflate",
+]
+
+[[package]]
+name = "sex-edge"
+version = "0.1.0"
+dependencies = [
+ "sex-http",
+ "sex-ice",
+ "sex-shields",
+ "sex-wg",
+]
+
+[[package]]
+name = "sex-edge-server"
+version = "0.1.0"
+dependencies = [
+ "sex-edge",
 ]
 
 [[package]]
@@ -7924,9 +8001,12 @@ dependencies = [
 name = "sex-gl"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libm",
  "naga",
  "pp-rs",
+ "sex-app",
+ "sex-pdx",
 ]
 
 [[package]]
@@ -7947,12 +8027,17 @@ dependencies = [
 name = "sex-gpu-intel"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "sex-kms",
 ]
 
 [[package]]
 name = "sex-gpu-nv"
 version = "0.1.0"
+dependencies = [
+ "sex-kms",
+ "sex-satin",
+]
 
 [[package]]
 name = "sex-graphics"
@@ -7964,6 +8049,10 @@ dependencies = [
 
 [[package]]
 name = "sex-hda-realtek"
+version = "0.1.0"
+
+[[package]]
+name = "sex-hid-sensor"
 version = "0.1.0"
 
 [[package]]
@@ -8041,6 +8130,14 @@ name = "sex-imsm"
 version = "0.1.0"
 
 [[package]]
+name = "sex-init"
+version = "0.1.0"
+
+[[package]]
+name = "sex-io-ring"
+version = "0.1.0"
+
+[[package]]
 name = "sex-iommu"
 version = "0.1.0"
 
@@ -8059,6 +8156,7 @@ dependencies = [
  "sex-webaudio",
  "sha2 0.10.9",
  "wasmi",
+ "wasmparser 0.228.0",
 ]
 
 [[package]]
@@ -8189,6 +8287,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-media-srv"
+version = "0.1.0"
+dependencies = [
+ "sex-ebook",
+ "sex-episodes",
+ "sex-xml",
+]
+
+[[package]]
+name = "sex-media-srv-server"
+version = "0.1.0"
+dependencies = [
+ "sex-media-srv",
+]
+
+[[package]]
 name = "sex-mesh"
 version = "0.1.0"
 dependencies = [
@@ -8197,14 +8311,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-migrate"
+version = "0.1.0"
+dependencies = [
+ "leeloo-trousseau",
+ "serde",
+ "serde_json",
+ "sex-multipass",
+ "sha2 0.10.9",
+ "shibari",
+ "tempfile",
+]
+
+[[package]]
 name = "sex-multipass"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
+ "hmac 0.12.1",
+ "leeloo-trousseau",
  "p256",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "shibari",
+ "zeroize",
 ]
 
 [[package]]
@@ -8234,6 +8365,18 @@ dependencies = [
  "sex-font",
  "sex-icons",
  "sex-pdx",
+]
+
+[[package]]
+name = "sex-ops"
+version = "0.1.0"
+
+[[package]]
+name = "sex-ops-app"
+version = "0.1.0"
+dependencies = [
+ "sex-ops",
+ "sex-std",
 ]
 
 [[package]]
@@ -8324,6 +8467,10 @@ version = "0.1.0"
 dependencies = [
  "sex-bobbin",
 ]
+
+[[package]]
+name = "sex-scene-gpu"
+version = "0.1.0"
 
 [[package]]
 name = "sex-sdl"
@@ -8476,6 +8623,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-vault"
+version = "0.1.0"
+dependencies = [
+ "hmac 0.12.1",
+ "sex-calendar",
+ "sex-dav",
+ "sex-vcard",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "sex-vault-server"
+version = "0.1.0"
+dependencies = [
+ "sex-vault",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "sex-vcard"
 version = "0.1.0"
 
@@ -8518,9 +8684,11 @@ name = "sex-web"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "serde_json",
  "sex-canvas",
  "sex-fetch",
  "sex-font",
+ "sex-gl",
  "sex-html",
  "sex-image",
  "sex-js",
@@ -8546,6 +8714,7 @@ name = "sex-wifi"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
+ "harness",
  "hmac 0.12.1",
  "miniz_oxide 0.8.9",
  "p256",
@@ -8562,6 +8731,13 @@ name = "sex-xml"
 version = "0.1.0"
 
 [[package]]
+name = "sex-youtube"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "sex-zebra"
 version = "0.1.0"
 dependencies = [
@@ -8576,6 +8752,7 @@ dependencies = [
  "acpi",
  "linked_list_allocator",
  "sex-amd-pm",
+ "sex-gpu-amd",
  "sex-hotplug",
  "sex-hwdb",
  "sex-i2c-dw",
@@ -8597,6 +8774,26 @@ dependencies = [
  "virtio-drivers",
  "zerocopy 0.8.63",
 ]
+
+[[package]]
+name = "sexbench"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-pdx",
+]
+
+[[package]]
+name = "sexbuild"
+version = "0.1.0"
+dependencies = [
+ "sex-build",
+ "sex-std",
+]
+
+[[package]]
+name = "sexc-pool"
+version = "0.1.0"
 
 [[package]]
 name = "sexdisplay"
@@ -8679,6 +8876,15 @@ dependencies = [
  "sex-gpu-nv",
  "sex-pdx",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "sexinit"
+version = "0.1.0"
+dependencies = [
+ "linked_list_allocator",
+ "sex-init",
+ "sex-pdx",
 ]
 
 [[package]]
@@ -8921,6 +9127,7 @@ dependencies = [
  "sex-config",
  "sex-graphics",
  "sex-ime",
+ "sex-init",
  "sex-keymap",
  "sex-pdx",
  "sex-rt",
@@ -9182,6 +9389,7 @@ version = "0.1.0"
 name = "spindle-shell"
 version = "0.1.0"
 dependencies = [
+ "sex-init",
  "sex-shape",
 ]
 
@@ -11651,6 +11859,7 @@ dependencies = [
  "sex-uvc",
  "sex-web",
  "sex-webaudio",
+ "sex-youtube",
 ]
 
 [[package]]
