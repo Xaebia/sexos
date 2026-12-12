@@ -28,6 +28,8 @@ enum Owner {
     Program { sid: u64, pd: u32, task: u32, route: u64, token: u32 },
     /// A program's panel (tray) item menu: row `n` has id `n + 1`.
     Tray { pd: u32, task: u32, id: u8 },
+    /// A window's title bar menu (right click or Ctrl+click on the title bar).
+    Window { frame: u32 },
 }
 
 struct Open {
@@ -81,7 +83,7 @@ unsafe fn show(owner: Owner, menu: Menu, keyboard: bool) {
     *open_ref() = Some(o);
 }
 
-fn owner_name(o: &Owner) -> &'static str { match o { Owner::Desktop => "desktop", Owner::Program { .. } => "program", Owner::Tray { .. } => "tray" } }
+fn owner_name(o: &Owner) -> &'static str { match o { Owner::Desktop => "desktop", Owner::Program { .. } => "program", Owner::Tray { .. } => "tray", Owner::Window { .. } => "window" } }
 
 /// Closes `o`: runs or tells what was chosen (`index`), or that nothing was.
 unsafe fn finish(o: Open, index: Option<u8>, reason: &str) {
@@ -97,6 +99,7 @@ unsafe fn finish(o: Open, index: Option<u8>, reason: &str) {
         Owner::Tray { pd, task, id: item } => {
             crate::tray_items_glue::menu_answer(pd, task, item, id.map(|i| i.saturating_sub(1) as u8));
         }
+        Owner::Window { frame } => crate::decorations_glue::window_menu_answer(frame, id),
     }
 }
 
@@ -183,6 +186,68 @@ unsafe fn desktop_action(id: u16) {
 /// Opens the desktop menu at (x, y).
 pub unsafe fn open_desktop(x: i32, y: i32, keyboard: bool) {
     show(Owner::Desktop, desktop_menu(Anchor::point(x, y)), keyboard);
+}
+
+// ── Window menu ─────────────────────────────────────────────────────────────
+
+pub const W_MAXIMISE: u16 = 1;
+pub const W_FLOAT: u16 = 2;
+pub const W_TILE_LEFT: u16 = 3;
+pub const W_TILE_RIGHT: u16 = 4;
+pub const W_UNGROUP: u16 = 5;
+pub const W_MINIMISE: u16 = 6;
+pub const W_CLOSE: u16 = 7;
+/// Move to workspace `n` (0-based): id `W_WORKSPACE + n`.
+pub const W_WORKSPACE: u16 = 100;
+/// Window colour: id `W_TINT + swatch` (0 = Auto, 1..=8 the candy swatches).
+pub const W_TINT: u16 = 200;
+
+const SWATCH_NAMES: [&str; sex_pdx::window_menu::SWATCH_COUNT] = ["Berry", "Lavender", "Sky", "Mint", "Peach", "Honey", "Aqua", "Coral"];
+const WORKSPACE_NAMES: [&str; 9] = ["Workspace 1", "Workspace 2", "Workspace 3", "Workspace 4", "Workspace 5", "Workspace 6", "Workspace 7", "Workspace 8", "Workspace 9"];
+
+/// The window menu, KDE style: one menu for the title bar's right click and
+/// Ctrl+click. Returns the rows it holds (submenus included).
+pub unsafe fn open_window(frame: u32, x: i32, y: i32, keyboard: bool) -> u8 {
+    let flags = crate::wm_frame_flags(frame).unwrap_or(0);
+    let floating = flags & crate::FRAME_FLAG_FLOATING != 0;
+    let zoomed = crate::frame_is_zoomed(frame);
+    let grouped = crate::layouts_glue::tab_count(frame) > 1;
+    let workspaces = crate::WORKSPACE_COUNT.min(9);
+    let current = (*core::ptr::addr_of!(crate::FRAMES)).iter().flatten().find(|f| f.frame_id == frame).map_or(crate::ACTIVE_SCENE_IDX, |f| f.scene_id);
+    let tint = crate::frame_candy_tint(frame);
+    let mut m = Menu::new().at(Anchor::point(x, y));
+    m.item(W_MAXIMISE, if zoomed { "Restore" } else { "Maximise" }).icon(icon::ARROW_UP).hint("Super+F");
+    m.item(W_FLOAT, if floating { "Tile" } else { "Float" }).icon(icon::PIN).hint("Super+V");
+    m.item(W_TILE_LEFT, "Tile Left").icon(icon::ARROW_LEFT);
+    m.item(W_TILE_RIGHT, "Tile Right").icon(icon::ARROW_RIGHT);
+    if grouped { m.item(W_UNGROUP, "Ungroup").icon(icon::SPLIT).hint("Super+Shift+G"); }
+    m.separator(rf::TOP);
+    if workspaces > 1 {
+        let sub = m.submenu(rf::TOP, "Move to Workspace").icon(icon::GRID).index();
+        for n in 0..workspaces {
+            if n == current { continue; }
+            m.child(sub, W_WORKSPACE + n as u16, WORKSPACE_NAMES[n as usize]);
+        }
+    }
+    let sub = m.submenu(rf::TOP, "Window Colour").icon(icon::PALETTE).index();
+    m.child(sub, W_TINT, "Auto").checked(tint == 0);
+    for (i, name) in SWATCH_NAMES.iter().enumerate() {
+        let swatch = i as u8 + 1;
+        m.child(sub, W_TINT + swatch as u16, name).swatch(sex_pdx::window_menu::CANDY_SWATCHES[i]).checked(tint == swatch);
+    }
+    m.separator(rf::TOP);
+    m.item(W_MINIMISE, "Minimise").icon(icon::MINUS);
+    m.item(W_CLOSE, "Close").icon(icon::CLOSE).hint("Super+W").danger();
+    if tint != 0 && tint as usize <= SWATCH_NAMES.len() { m.accent = sex_pdx::window_menu::CANDY_SWATCHES[tint as usize - 1] | 1 << 24; }
+    m.finish();
+    let rows = m.count;
+    show(Owner::Window { frame }, m, keyboard);
+    rows
+}
+
+/// Whether the menu showing is `frame`'s window menu.
+pub fn window_menu_frame() -> Option<u32> {
+    match open_ref().as_ref()?.owner { Owner::Window { frame } => Some(frame), _ => None }
 }
 
 // ── Panel items ─────────────────────────────────────────────────────────────

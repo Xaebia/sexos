@@ -17,7 +17,7 @@ from quil_autosave_gate import boot
 ROOT = Path(__file__).resolve().parents[1]
 ICON = r'\[shell.tray_items.icon\] slot=(\d+) label== x=(\d+) y=(\d+) size=(\d+)'
 MENU = r'\[shell.tray_items.menu\] open=1 pd={pd} id=0 rows=4 icon=(\d+),(\d+) via=ruffle'
-RUFFLE = r'\[display.ruffle.draw\] depth=0 lit=\S+ panel=(\d+)x(\d+)\+(\d+)\+(\d+)'
+RUFFLE = r'\[display.ruffle.draw\] depth=1 lit=\S+ panel=(\d+)x(\d+)\+(\d+)\+(\d+)'
 # sex_pdx::ruffle: PAD 5, ROW 26 (logical pixels; scale 1 at this resolution).
 PAD, ROW = 5, 26
 CARD = (r'\[shell.tray_items.card\] shown=1 actions=1 reply=1 x=(\d+) y=(\d+) w=(\d+) h=(\d+) action0=(\d+),(\d+) '

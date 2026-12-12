@@ -28,7 +28,10 @@ TAB = r'\[shell.group\] tab frame={} step={} tab=(\d+)/3 sid=(\d+) focus=(\d+) m
 SCENE = r'\[shell.layout.scene\] scene={} layout=(\w+) leaves=(\d+) groups=(\d+) tabs=(\d+)'
 SPLIT = r'\[shell.group\] split frame={} sid={} to=(\d+) tabs={} active=(\d+) members=([\d,]+) ok=1'
 FRAME = r'\[shell.decor.frame\] frame={} sid={} x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+) title_h=(\d+) title_x=(-?\d+) '
-MENU = r'\[shell.decor.menu\] open=1 frame={} sid={} rows=(\d+) x=(\d+) y=(\d+) w=(\d+) h=(\d+) row_h=(\d+) pad=(\d+)'
+MENU = r'\[shell.decor.menu\] open=1 frame={} sid={} rows=(\d+) x=(-?\d+) y=(-?\d+) via=ruffle'
+RUFFLE = r'\[display.ruffle.draw\] depth=1 lit=\S+ panel=(\d+)x(\d+)\+(\d+)\+(\d+)'
+# sex_pdx::ruffle: PAD 5, ROW 26 (logical pixels; scale 1 at this resolution).
+PAD, ROW = 5, 26
 
 
 def main():
@@ -160,19 +163,19 @@ def main():
         if int(m[2]) != members[1] or [int(x) for x in m[3].split(',')] != members[1:]: raise RuntimeError('ungroup left the wrong tabs: ' + m[0])
         shot('05-ungrouped')
 
-        # The window menu on the group's title bar offers Ungroup after Float;
+        # The window menu (Ruffle) on the group's title bar offers Ungroup after Tile Right;
         # choosing it takes the shown tab out, as Super+Shift+G does.
         g['focus'](members[1]); time.sleep(1)
         step(FRAME.format(fid, members[1]), 0)
         f = [int(x) for x in re.findall(FRAME.format(fid, members[1]), t())[-1]]  # the latest geometry
         fx, fy, fw, fh, title_h, title_x = f
         s = len(t()); click(max(title_x + 40, fx + fw // 2), fy + title_h // 2, 'right')
-        menu = step(MENU.format(fid, members[1]), s)
-        rows, mx, my, mw, mh, row_h, pad = map(int, menu.groups())
-        if rows != 12: raise RuntimeError(f'group window menu has {rows} rows, want 12 (with Ungroup)')
-        step(rf'\[display.window_menu.draw\] rows={rows} ', s)
+        rows = int(step(MENU.format(fid, members[1]), s)[1])
+        if rows != 28: raise RuntimeError(f'group window menu has {rows} rows, want 28 (with Ungroup)')
+        step(rf'\[display.ruffle\] shown=1 rows={rows} ', s)
+        mw, mh, mx, my = map(int, step(RUFFLE, s).groups())
         shot('06-menu')
-        s = len(t()); click(mx + pad + 20, my + pad + 2 * row_h + row_h // 2, 'left')
+        s = len(t()); click(mx + 40, my + PAD + 4 * ROW + ROW // 2, 'left')
         step(r'\[shell.decor.menu\] open=0 reason=chose action=ungroup', s)
         m = step(SPLIT.format(fid, members[1], 1), s)
         if int(m[2]) != members[2] or [int(x) for x in m[3].split(',')] != members[2:]: raise RuntimeError('menu ungroup left the wrong tabs: ' + m[0])
