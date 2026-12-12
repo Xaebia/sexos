@@ -32,3 +32,22 @@ download at a few MB/s whatever the PHY rate.
 `scripts/x17/checks/pr-N.toml`: `wifi` after a 100 MB fetch shows a TID 0
 session (`tids=` with bit 0) and the `Saved N bytes in T ms` speed.
 No ABI change; no kernel-mode code.
+
+## Second fix: duplicates no longer switch reordering off
+
+x17 v420 (master f4188c5c9), 100 MiB LAN fetch, 4055 KiB/s: the TID 0 session
+was up, but `tests: ba=off ... ba_gave_up=1`, `in_a_row=14`, `dropped=36`,
+`dup_flagged=37`, `replay_dup=171`. `Session::frame` counted firmware
+duplicates (the AP retrying an A-MPDU whose block ack it missed, which is
+normal) toward the give-up count of 16, and giving up set `ba_bypass` for the
+rest of the boot. From then on frames went up unordered and TCP saw the
+reordering as loss.
+
+- `ba::Session::frame`: only frames the firmware marks old count; duplicates
+  are dropped without counting (as `iwl_mvm_reorder` drops them).
+- `BA_GIVE_UP_DROPS` = 128 old frames in a row (Linux: 10 A-MPDUs with old
+  frames, `IWL_MVM_AMPDU_CONSEC_DROPS_DELBA`).
+- Giving up no longer bypasses reordering for the boot: the session is removed
+  from the firmware and `ba::delba` (recipient, reason 1, as mac80211) tells
+  the AP, which sets up a fresh session. `ba_bypass` is only the field-test knob.
+- Test `block_ack_duplicates_do_not_end_a_session`.

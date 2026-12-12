@@ -92,9 +92,11 @@ pub fn parse_missed_beacons(p: &Packet<'_>) -> Option<u32> {
     p.data.get(4..8).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
-/// Frames of the block-ack session dropped in a row before reordering is given up
-/// on (Linux sends a DELBA after `IWL_MVM_AMPDU_CONSEC_DROPS_DELBA`, 10).
-const BA_GIVE_UP_DROPS: u32 = 16;
+/// Frames of a block-ack session marked old in a row before the session is torn
+/// down and the AP told with a DELBA. Linux does that after
+/// `IWL_MVM_AMPDU_CONSEC_DROPS_DELBA` (10) A-MPDUs in a row with old frames; we
+/// count frames (no air time per A-MPDU here), so two full windows.
+const BA_GIVE_UP_DROPS: u32 = 2 * ba::WINDOW as u32;
 
 /// The firmware saw this frame before (`IWX_RX_MPDU_RES_STATUS_DUPLICATE`).
 const STATUS_DUPLICATE: u32 = 1 << 22;
@@ -103,7 +105,7 @@ pub const BA_STUCK_US: u64 = 250_000;
 
 /// The block-ack session's own command or frame in flight (stage X2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BaStep { Idle, Sent(u64, ba::AddbaRequest), Respond(ba::AddbaRequest, u16), Remove(u8), Removing(u64) }
+pub enum BaStep { Idle, Sent(u64, ba::AddbaRequest), Respond(ba::AddbaRequest, u16), Remove(u8, bool), Removing(u64), Delba(u8) }
 
 /// The last frame the replay check accepted on a key and TID: its CCMP packet
 /// number, 802.11 sequence number and A-MSDU subframe index (0 when not one).
@@ -279,7 +281,8 @@ pub struct Link {
     /// Field tests: hand frames up without block-ack reordering; skip the replay check.
     pub ba_bypass: bool,
     pub replay_check: bool,
-    /// Times reordering was given up on after `BA_GIVE_UP_DROPS` drops in a row.
+    /// Sessions torn down after `BA_GIVE_UP_DROPS` old frames in a row (each
+    /// ends with our DELBA, and the AP sets up a fresh one).
     pub ba_gave_up: u32,
     pub down: Option<Down>,
     rekey: Option<Rekey>,
@@ -306,6 +309,8 @@ pub struct Link {
     ba_command: Option<u8>,
     pub ba_step: BaStep,
     addba: [Option<ba::AddbaRequest>; 8],
+    /// A DELBA to send for this TID once its session is removed (we gave up on it).
+    ba_delba: Option<u8>,
     ba_moved: [u64; ba::SESSIONS],
     pub ba_sessions: u32,
     pub ba_declined: u32,
@@ -408,7 +413,7 @@ impl Link {
         Self { tx, target, me, family, protected, seq: 0x400, qos: target.mode().qos, qos_seq: [0; 8], pn: [[None; 16]; 4], late: Late::EMPTY, sent: 0, tx_ok: 0, tx_failed: 0, tx_last_failure: 0, received: 0, dropped: 0, last_drop: None, malformed: None, malformed_count: 0, dup_flagged: 0, last_unicast: None, rx_stats: RxStats { tid_in: [0; 8], tid_not_decrypted: [0; 8], replays: [0; 8], sw_ok: 0, sw_fail: 0, last_other: None }, ba_bypass: false, replay_check: true, ba_gave_up: 0, down: None,
             rekey: None, rekey_messages: 0, rekeyed: 0, rekey_error: None, reply: None, rate_control: RateControl::Off, rate: DATA_RATE,
             multicast: Setup::Wanted, missed_beacons: 0,
-            ba: [None; ba::SESSIONS], ba_command: None, ba_step: BaStep::Idle, addba: [None; 8], ba_moved: [0; ba::SESSIONS], ba_sessions: 0, ba_declined: 0, ba_flushes: 0 }
+            ba: [None; ba::SESSIONS], ba_command: None, ba_step: BaStep::Idle, addba: [None; 8], ba_delba: None, ba_moved: [0; ba::SESSIONS], ba_sessions: 0, ba_declined: 0, ba_flushes: 0 }
     }
     /// Answers later key messages with the handshake's state.
     pub fn with_rekey(mut self, r: Rekey) -> Self { self.rekey = Some(r); self }
@@ -505,7 +510,7 @@ impl Link {
         let (mut malformed, mut malformed_count) = (None, 0u64);
         let (mut dup_flagged, mut last_status) = (0u64, None);
         let ba_bypass = self.ba_bypass;
-        let mut ba_gave_up = false;
+        let mut ba_gave_up = None;
         let tk = self.rekey.as_ref().and_then(|k| k.sup.pairwise_tk());
         let mut stats = self.rx_stats;
         let mut soft = [0u8; 4096];
@@ -622,7 +627,7 @@ impl Link {
                             // A firmware window out of step with the AP: every frame comes
                             // marked old and is dropped (`iwl_mvm_oldsn_workaround`). Hand
                             // frames up unordered from now on rather than lose them all.
-                            if s.consecutive_drops >= BA_GIVE_UP_DROPS { ba_gave_up = true; s.consecutive_drops = 0; }
+                            if s.consecutive_drops >= BA_GIVE_UP_DROPS { ba_gave_up = Some(s.tid); s.consecutive_drops = 0; }
                             v
                         }
                         _ => ba::Verdict::Outside,
@@ -666,7 +671,7 @@ impl Link {
             }
             }
         });
-        if ba_gave_up && !self.ba_bypass { self.ba_bypass = true; self.ba_gave_up += 1; }
+        if let Some(tid) = ba_gave_up { if self.ba_step == BaStep::Idle { self.ba_step = BaStep::Remove(tid, true); self.ba_gave_up += 1; } }
         self.dup_flagged += dup_flagged;
         if last_status.is_some() { self.last_unicast = last_status; }
         if malformed.is_some() { self.malformed = malformed; }
@@ -709,7 +714,7 @@ impl Link {
         if let Some(rate) = rate { self.rate = rate; }
         if key_len > 0 { self.on_key_message(&key_frame[..key_len]); }
         for (waiting, req) in self.addba.iter_mut().zip(addba) { if req.is_some() { *waiting = req; } }
-        if let Some(tid) = delba { if self.session_of(tid).is_some() && self.ba_step == BaStep::Idle { self.ba_step = BaStep::Remove(tid); } }
+        if let Some(tid) = delba { if self.session_of(tid).is_some() && self.ba_step == BaStep::Idle { self.ba_step = BaStep::Remove(tid, false); } }
         // One command at a time: rate control waits for keys, keys for rate control.
         if !self.rate_control_step(b, cmdq, r, dma, now) { return true; }
         if !self.multicast_step(b, cmdq, r, dma, now) { return true; }
@@ -799,7 +804,16 @@ impl Link {
                 }
             }
             BaStep::Respond(..) => self.block_ack_step_respond(b, r, dma),
-            BaStep::Remove(tid) => {
+            BaStep::Delba(tid) => {
+                let mut out = [0u8; 64];
+                self.seq = (self.seq + 1) & 0xfff;
+                let n = ba::delba(&mut out, &self.target.bssid, &self.me, self.seq, tid, ba::REASON_UNSPECIFIED);
+                let rate = tx::management_rate(&self.target);
+                if self.tx.send(dma, r, &b.layout, b.base, &out[..n], w::MGMT_HEADER, tx::FLAG_CMD_RATE | tx::FLAG_ENCRYPT_DIS, rate).is_ok() {
+                    self.ba_step = BaStep::Idle;
+                }
+            }
+            BaStep::Remove(tid, tell_ap) => {
                 if cmdq.pending.is_some() { return; }
                 let Some(n) = self.session_of(tid) else { self.ba_step = BaStep::Idle; return };
                 let mut s = self.ba[n].take().unwrap();
@@ -825,11 +839,12 @@ impl Link {
                     cmdq.send(dma, r, &b.layout, b.base, h::LONG_GROUP, h::ADD_STA, 0, &c)
                 };
                 self.ba_step = BaStep::Removing(now);
+                self.ba_delba = tell_ap.then_some(tid);
             }
             BaStep::Removing(since) => {
                 if cmdq.answer.take().is_some() || now.saturating_sub(since) >= COMMAND_US {
                     if cmdq.pending.is_some() { cmdq.abandon(); }
-                    self.ba_step = BaStep::Idle;
+                    self.ba_step = match self.ba_delba.take() { Some(tid) => BaStep::Delba(tid), None => BaStep::Idle };
                 }
             }
         }

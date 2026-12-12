@@ -1,11 +1,11 @@
 # PR 1466: Wi-Fi block-ack sessions per TID, so the download (TID 0) aggregates.
 # Before number: run the same fetch on the image before this train.
 name = "pr-1466"
-about = "a 100 MB Wi-Fi download gets a TID 0 block-ack session; Saved line gives the speed"
+about = "a 100 MB (Hetzner speed file; Cloudflare refuses fetch with 403) Wi-Fi download gets a TID 0 block-ack session; Saved line gives the speed"
 proof = "P3"
 
 [[step]]
-send = "fetch https://speed.cloudflare.com/__down?bytes=104857600 /data/pr1466.bin"
+send = "fetch https://fsn1-speed.hetzner.com/100MB.bin /data/pr1466.bin"
 wait = 120
 expect = ['Saved \d+ bytes in \d+ ms \(\d+ KiB/s\)']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
