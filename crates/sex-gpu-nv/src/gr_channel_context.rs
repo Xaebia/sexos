@@ -601,6 +601,24 @@ impl<'golden, 'epoch, 'dma> ChannelContextOwner<'golden, 'epoch, 'dma> {
         Ok((command, userd, base))
     }
 
+    /// Hand this program channel to the NVK v3 ring service instead of a
+    /// one-shot control: same admission checks, nothing published yet.
+    ///
+    /// # Safety
+    /// As `submit_fresh_compute_shader`: the VAS, object, token, command
+    /// pages and USERD stay pinned until the channel is verified stopped.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn into_v3_channel(&mut self, mmio: &mut impl Mmio,
+        chip: crate::chip::Chip, vas: &R535Vas<'_>, reservation: &HostChannelReservation,
+        route: &GrRoute, object: rm::ComputeObjectReceipt, rm_token: u32,
+    ) -> Result<crate::compute_owned::V3Channel<'_>, Error> {
+        let (command, userd, base) = unsafe {
+            self.prepare_shader_submission(mmio, chip, vas, reservation, route, object, rm_token)?
+        };
+        let command = Dma::new(&mut command.cpu[..], command.bus);
+        crate::compute_owned::V3Channel::fresh(command, userd, base)
+    }
+
     /// Publish one C797 no-op and fence on this retained fresh R535 VAS.
     ///
     /// # Safety

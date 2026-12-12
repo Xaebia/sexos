@@ -38,8 +38,11 @@ use sex_pdx::{
 };
 
 const LABEL: &str = "[nvidia.nvk.v3]";
-/// The fixture channel is a compute channel: it offers compute (and binds).
-const ENGINES: [u64; 2] = [v3::ENGINE_COMPUTE, v3::ENGINE_BIND];
+/// Context 0 runs on the hardware channel, context 1 binds. The fixture
+/// channel has only compute; a program channel also carries copy, 2D, 3D
+/// and inline-to-memory objects (NVK queue shape), so it takes any subset.
+const HW: usize = 0;
+const BIND: usize = 1;
 /// WaitPoint holds its reply at most this long before WAIT_AGAIN.
 const WAIT_BOUND_MS: u64 = 200;
 /// A departed owner's sealed work gets this long before its pins go anyway.
@@ -128,6 +131,8 @@ pub(super) struct Service<'a> {
     pins: [Option<Pin>; MAX_PINS],
     next_object: u64,
     tables: Tables,
+    /// Engines the channel's objects serve (v3::ENGINE_* bits).
+    hardware: u64,
     /// The last release payload staged on the channel, across every context.
     released: u32,
 }
@@ -290,16 +295,18 @@ impl Gpu for FixtureGpu<'_, '_> {
 }
 
 impl<'a> Service<'a> {
-    pub(super) fn new(channel: V3FixtureChannel<'a>, epoch: u64, tables: Tables) -> Self {
-        let (start, end) = channel.exec_span();
+    pub(super) fn new(channel: V3FixtureChannel<'a>, epoch: u64, tables: Tables, hardware: u64) -> Self {
+        // A program channel has no push words of its own: EXEC only in binds.
+        let (start, end) = channel.exec_span().unwrap_or((BIND_VA, BIND_END));
         log!("{} phase=ready epoch={} exec={:#x}..{:#x} bind={:#x}..{:#x} release_va={:#x} put={} tables={:#x}..{:#x} root={:#x} large_window={}",
             LABEL, epoch, start, end, BIND_VA, BIND_END, channel.release_va(), channel.put(),
             tables.local.start, tables.local.end, tables.root, dma_lend::LARGE_PDS.contains(&sex_pdx::nvidia_gpu::GPU_PD) as u8);
+        log!("{} phase=engines hardware={:#x}", LABEL, hardware);
         Self {
             // The fixture names its two EXEC places in the two range slots.
             queues: Queues::new(Ranges { usable: (start, end), replay: (BIND_VA, BIND_END) }),
             channel, epoch, owner: None, task: None, contexts: [None; 2],
-            pins: [None; MAX_PINS], next_object: 1, tables,
+            pins: [None; MAX_PINS], next_object: 1, tables, hardware,
             released: 0,
         }
     }
@@ -356,9 +363,11 @@ impl<'a> Service<'a> {
             },
             v3::Call::CtxCreate { epoch, engines } => {
                 if !mine(epoch) { return v3::STALE; }
-                let Some(k) = ENGINES.iter().position(|&e| e == engines) else { return v3::UNSUPPORTED };
+                let k = if engines == v3::ENGINE_BIND { BIND }
+                    else if engines != 0 && engines & !self.hardware == 0 { HW }
+                    else { return v3::UNSUPPORTED };
                 if self.contexts[k].is_some() { return v3::BUSY; }
-                self.create_context(m.caller_pd, k)
+                self.create_context(m.caller_pd, k, engines)
             }
             v3::Call::CtxPage { context, which } => match self.context_for(&m, context) {
                 Some((_, c)) if which == v3::PAGE_RING => c.ring_va,
@@ -386,13 +395,13 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn create_context(&mut self, caller: u32, k: usize) -> u64 {
+    fn create_context(&mut self, caller: u32, k: usize, engines: u64) -> u64 {
         let token = (self.epoch << 32) | ((k as u64 + 1) << 20);
         if let Err(status) = arena_pages() {
             log!("{} phase=context_refused step=grow caller={} status={:#x}", LABEL, caller, status);
             return v3::DENIED;
         }
-        let Some(slot) = self.queues.create(token, ENGINES[k]) else { return v3::BUSY };
+        let Some(slot) = self.queues.create(token, engines) else { return v3::BUSY };
         let s = status_page(k);
         // SAFETY: two arena pages of this service; neither is lent yet.
         unsafe {
@@ -413,7 +422,7 @@ impl<'a> Service<'a> {
         match lent {
             Ok((ring_va, status_va)) => {
                 log!("{} phase=context token={:#x} engines={:#x} caller={} task={:?} ring={:#x} status={:#x}",
-                    LABEL, token, ENGINES[k], caller, self.task, ring_va, status_va);
+                    LABEL, token, engines, caller, self.task, ring_va, status_va);
                 let base = if k == 0 { self.released } else { 0 };
                 log!("{} phase=context_base token={:#x} base={:#x} release_word={:#x}", LABEL, token, base, self.channel.release_word());
                 self.contexts[k] = Some(Context { token, slot, ring_va, status_va, base });
@@ -573,17 +582,23 @@ impl<'a> Service<'a> {
 }
 
 /// Answers both the v1 queue's terminal polls and v3 calls, forever.
+/// Serve v3 calls (and, on the fixture path, the old submit queue's).
 pub(super) fn serve(
-    mut service: Service<'_>, queue: &super::nvk_submit::Queue,
+    mut service: Service<'_>,
+    #[cfg(feature = "nvk-submit-service")] queue: &super::nvk_submit::Queue,
     session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
 ) -> ! {
     use sex_pdx::app_lifecycle as life;
     loop {
+        #[cfg(feature = "nvk-submit-service")]
         queue.retry_ack();
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+            #[cfg(feature = "nvk-submit-service")]
             if m.type_id == sex_pdx::nvidia_gpu::submit::OP {
                 queue.answer(m);
-            } else if m.type_id == v3::OP {
+                continue;
+            }
+            if m.type_id == v3::OP {
                 let value = service.handle(session, bar0, clock, m);
                 let _ = sex_pdx::pdx_reply(m.caller_pd, value);
             } else if m.type_id == life::OP_APP_EXIT && m.caller_pd == 0 && m.arg2 == life::EXIT_WATCHED
@@ -594,6 +609,9 @@ pub(super) fn serve(
                 super::reply_or_reject(m);
             }
         }
+        #[cfg(feature = "nvk-submit-service")]
         queue.wait_for_activity();
+        #[cfg(not(feature = "nvk-submit-service"))]
+        sex_pdx::sys_wait_self();
     }
 }
