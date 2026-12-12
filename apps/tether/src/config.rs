@@ -267,6 +267,23 @@ pub fn parse_config(text: &str) -> (String, u16, Option<String>, CapabilityMode,
     (host, port, pin, cap, agent)
 }
 
+/// The Mac's tether id in `tether.cfg` (`mac_id=`, learned from the bridge's Hello or a
+/// search answer): a search takes only that computer's answer. Empty when none is saved.
+pub fn parse_mac_id(text: &str) -> String {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("mac_id="))
+        .map(str::trim)
+        .find(|v| tether_proto::discovery::id_ok(v.as_bytes()))
+        .map(String::from)
+        .unwrap_or_default()
+}
+
+/// When to ask the network where the Mac went instead of dialing the saved address again:
+/// after a dial failed, once per failed dial (`dials` counts dials since the last live link).
+pub fn should_search(dials: u32, searched_at: u32) -> bool {
+    dials >= 1 && searched_at != dials
+}
+
 /// Monotonic instance identity written to `/data/tether/instance.gen` on launch.
 /// Combining an incremented generation counter with `boot_tick` uniquely identifies
 /// each Tether launch even if two launches race on the same prior generation.
@@ -375,6 +392,20 @@ impl SingleInstanceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_id_line_and_search_rule() {
+        let cfg = "host=192.168.1.236\nport=7178\nmac_id=3f9c0a1b2c3d4e5f\n";
+        assert_eq!(parse_mac_id(cfg), "3f9c0a1b2c3d4e5f");
+        assert_eq!(parse_config(cfg).0, "192.168.1.236");
+        assert_eq!(parse_mac_id("host=1.2.3.4\n"), "");
+        assert_eq!(parse_mac_id("mac_id=Bad Id\n"), "");
+        // First dial still running: no search. It failed: one search, then dial again.
+        assert!(!should_search(0, 0));
+        assert!(should_search(1, 0));
+        assert!(!should_search(1, 1));
+        assert!(should_search(2, 1));
+    }
 
     #[test]
     fn parse_full_config() {
