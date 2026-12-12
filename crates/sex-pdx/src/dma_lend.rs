@@ -32,6 +32,18 @@ pub const OP_RETURN_CLIENT: u64 = 4;
 /// Any program: rsi = page-aligned address of its own heap, rdx = bytes (0 withdraws).
 /// The next direct read may have the drive write there (Files lends it, once).
 pub const OP_OFFER: u64 = 5;
+/// Active Intel VT-d domain only: the caller's domain id, faults drained so far, how
+/// many of them were blocked reads of device address 0, and the overflow epoch of the
+/// units translating its devices (+1; 0 = none). Op 6 is OP_LEND_SELF (#1169).
+/// The overflow epoch belongs to a unit, so a caller may see that another device on
+/// the same unit lost records: a count only, never an address or requester.
+/// Quiescent means no loan from the service's own small window is out; program loans
+/// in the large window (OP_LEND_SELF) do not count, on purpose, because they live as
+/// long as a GPU context and the driver's fault guard runs the whole time.
+pub const OP_VTD_FAULT_COUNTS: u64 = 7;
+/// OP_VTD_FAULT_COUNTS argument: with no loans out, drain first and refuse while a unit
+/// still reports a pending record.
+pub const VTD_DRAIN_AND_CHECK: u64 = 1;
 
 /// The device may read the memory (the service sends it data).
 pub const DEVICE_READ: u64 = 1;
@@ -47,6 +59,12 @@ pub const EXHAUSTED: u64 = u64::MAX - 2;
 /// RETURN: the IOMMU did not confirm its flush. The device may still reach
 /// the memory; treat it as still lent (the device address is never reused).
 pub const UNCERTAIN: u64 = u64::MAX - 3;
+/// A fresh VT-d record was pending after the drain; ask again.
+pub const VTD_PENDING: u64 = u64::MAX - 4;
+/// A loan from the service's own small window is out, so no quiescent snapshot.
+/// Program loans in the large window do not count, on purpose, because they live as
+/// long as a GPU context.
+pub const VTD_ACTIVE_LOANS: u64 = u64::MAX - 5;
 
 /// Most loans a service may hold at once.
 pub const MAX_LOANS: usize = 64;
@@ -67,6 +85,26 @@ fn call(op: u64, a: u64, b: u64, c: u64, d: u64) -> [u64; 5] {
         inlateout("r10") c => r3, inlateout("r8") d => r4,
         out("rcx") _, out("r11") _, options(nostack)); }
     [status, r1, r2, r3, r4]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VtdFaultCounts {
+    pub domain: u64,
+    pub drained: u64,
+    pub page_zero_reads: u64,
+    /// Overflows on the units translating the caller's devices, a pending one included.
+    pub unit_overflows: Option<u64>,
+}
+
+pub fn vtd_fault_counts() -> Result<VtdFaultCounts, u64> { vtd_counts(0) }
+
+/// Check the loan state and sample a freshly drained VT-d domain in one call.
+pub fn drained_vtd_fault_counts() -> Result<VtdFaultCounts, u64> { vtd_counts(VTD_DRAIN_AND_CHECK) }
+
+fn vtd_counts(mode: u64) -> Result<VtdFaultCounts, u64> {
+    let [status, domain, drained, page_zero_reads, epoch] = call(OP_VTD_FAULT_COUNTS, mode, 0, 0, 0);
+    if status != 0 { return Err(status); }
+    Ok(VtdFaultCounts { domain, drained, page_zero_reads, unit_overflows: epoch.checked_sub(1) })
 }
 
 pub fn info() -> Info {
