@@ -10,8 +10,11 @@
 extern crate alloc;
 
 pub mod control;
+pub mod presentation_bridge;
 pub mod render;
 pub mod studio;
+
+pub use presentation_bridge::LivePresentationBridge;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -125,9 +128,11 @@ pub mod sexos_runtime {
             }
         }
 
-        /// Publishes the latest composited Program frame to `"Cabaret Virtual Camera"` when active
-        /// and keeps SilkBar tally enforcement in sync.
+        /// Drains any pending same-host SASOS control ring commands, publishes the latest
+        /// composited Program frame to `"Cabaret Virtual Camera"` when active, and keeps
+        /// SilkBar tally enforcement in sync.
         pub fn sync_and_publish(&mut self, studio: &mut CabaretStudio) {
+            let _ = crate::control::drain_sasos_control_ring(studio);
             let tally = studio.stream_active
                 || studio.recording.state == RecordingState::Recording
                 || studio.virtual_cam.active;
