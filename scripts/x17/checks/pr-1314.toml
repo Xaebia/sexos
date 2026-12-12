@@ -1,0 +1,32 @@
+# PR 1314: Quil Q1 — Ctrl+Shift+U Unicode hex code-point entry in apps/quil.
+# Launches Quil, types Ctrl+Shift+U 00e9 Enter (é), screenshots, and verifies zero crashes.
+name = "pr-1314"
+about = "Quil Q1: Ctrl+Shift+U 00e9 Enter types é in apps/quil, no crashes"
+proof = "P3"
+
+[[step]]
+send = "run quil"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+grep = '\[quil\.code\.ready\]'
+within = 10
+
+[[step]]
+keys = "ctrl+shift+u"
+
+[[step]]
+type = "00e9"
+enter = true
+
+[[step]]
+sleep = 1
+
+[[step]]
+shot = "pr-1314-quil-unicode.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'quil']
