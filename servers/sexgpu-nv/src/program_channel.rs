@@ -47,6 +47,12 @@ use super::{
 };
 
 const LABEL: &str = "[nvidia.nvk.program]";
+/// Every engine the NVK queue objects on a program channel serve.
+#[cfg(feature = "nvk-program-service")]
+const PROGRAM_ENGINES: u64 = {
+    use sex_pdx::nvidia_gpu::v3;
+    v3::ENGINE_COPY | v3::ENGINE_2D | v3::ENGINE_3D | v3::ENGINE_M2MF | v3::ENGINE_COMPUTE
+};
 const PAGE: usize = 4096;
 const IMAGE_BYTES: usize = gr_vm::TABLE_PAGES * PAGE;
 const COMPUTE_OBJECT: u32 = 0xbeff_00c0;
@@ -74,7 +80,7 @@ struct Program<'t, 'g, 'e> {
 enum Kind { Compute, Graphics }
 
 #[cfg_attr(any(feature = "diagnostic-nvk-program-wait", feature = "diagnostic-nvk-program-vram",
-    feature = "diagnostic-nvk-program-irq"), allow(unreachable_code, unused_variables, unused_mut))]
+    feature = "diagnostic-nvk-program-irq", feature = "nvk-program-service"), allow(unreachable_code, unused_variables, unused_mut))]
 pub(super) fn proof(
     session: &mut Session<'_, '_>, bar0: &mut Bar0, chip: Chip, info: &StaticInfo,
     golden: &GoldenContext<'_>, tail: Dma<'static>, channels: &mut HostCopyChannels,
@@ -138,6 +144,25 @@ pub(super) fn proof(
     let b_chram = b.route.ga104_channel_state(bar0, chip, slot_b.chid())
         .unwrap_or_else(|error| stop(LABEL, "b_chram", error));
     log!("{} phase=b_after_a_close chram={:#010x}", LABEL, b_chram);
+    // Program 1's channel serves NVK v3 rings: `run nvkpin` (a program
+    // row, routed by BOOT on SWEEP_SLOT) binds its own pinned page into
+    // program 1's VAS and EXECs a host semaphore push and a 3D (C797)
+    // report semaphore push from it on this channel.
+    #[cfg(feature = "nvk-program-service")]
+    {
+        graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(LABEL, "b_vtd", error));
+        let tables = super::nvk_v3_fixture::Tables {
+            local: b.image.local_extent(), root: b.image.levels()[0].physical,
+        };
+        let channel = unsafe { b.owner.into_v3_channel(
+            bar0, chip, &b.vas, &b.reservation, &b.route, b.object, b.token) }
+            .unwrap_or_else(|error| stop(LABEL, "b_v3_channel", error));
+        log!("{} phase=b_serving slot={} chid={} engines={:#x} (copy,2d,3d,m2mf,compute)",
+            LABEL, slot_b.index(), slot_b.chid(), PROGRAM_ENGINES);
+        let service = super::nvk_v3_fixture::Service::new(channel, 1, tables, PROGRAM_ENGINES);
+        core::hint::black_box((&tree_b, &tables_b));
+        super::nvk_v3_fixture::serve(service, session, bar0, &mut clock)
+    }
     // The 3D engine on program 1's own channel (the queue's C797 object).
     control(&mut b, session, bar0, &mut clock, chip, Kind::Graphics);
     graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(LABEL, "final_vtd", error));
