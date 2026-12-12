@@ -53,7 +53,7 @@ pub fn init(hhdm: u64, pstore: bool) {
     let found = if page[..8] == PSTORE_MAGIC && state == STATE_STOPPED {
         let tail_sum = u64::from_le_bytes(page[576..584].try_into().unwrap());
         let tail = &page[4096..4096 + TAIL_BYTES];
-        Record::decode(&page[64..64 + RECORD_BYTES]).map(|r| (r, fnv(tail) == tail_sum))
+        Record::decode(&page[64..64 + RECORD_BYTES]).map(|r| (r, wire::fnv64(tail) == tail_sum))
     } else { None };
     if let Some((mut record, tail_ok)) = found {
         record.flags |= wire::FLAG_EARLIER;
@@ -108,12 +108,6 @@ pub fn show_earlier_on_boot_screen() -> bool {
     crate::console::pin_note(&lines[..n]);
     crate::serial_println!("[crash.boot.shown] boot={:#x} seq={}", r.boot, r.seq);
     crate::console::showing()
-}
-
-fn fnv(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes { h ^= b as u64; h = h.wrapping_mul(0x0000_0100_0000_01b3); }
-    h
 }
 
 fn uptime_ms() -> u64 { crate::interrupts::TICKS.load(Ordering::Relaxed) }
@@ -190,7 +184,7 @@ pub fn kernel_stop(message: &[u8], core: u32, pd: u32, tail: &[u8; TAIL_BYTES]) 
     r.encode(&mut bytes);
     page[64..64 + RECORD_BYTES].copy_from_slice(&bytes);
     page[4096..4096 + TAIL_BYTES].copy_from_slice(tail);
-    page[576..584].copy_from_slice(&fnv(tail).to_le_bytes());
+    page[576..584].copy_from_slice(&wire::fnv64(tail).to_le_bytes());
     page[..8].copy_from_slice(&PSTORE_MAGIC);
     page[8..16].copy_from_slice(&STATE_STOPPED.to_le_bytes());
     crate::serial::write_stopped(b"[crash.pstore.kept]\n");
@@ -292,28 +286,16 @@ pub fn syscall(regs: &mut crate::interrupts::SyscallRegs) -> u64 {
             let state=match holder.and_then(|pd|crate::service_restart::peer_state(pd,arg)){Ok(s)=>s,Err(e)=>return e};
             regs.rsi=state.epoch;regs.rdx=state.life as u64;wire::OK
         }
-        wire::OP_LOG_HEAD => {
-            // The boot log's first part, for a PC with no serial port: whoever may read
-            // crash records may read it too.
+        wire::OP_LOG_HEAD | wire::OP_LOG_TAIL => {
+            // Boot log head (first 256 KiB) or newest 1 MiB tail, for a PC with no serial
+            // port: whoever may read crash records may read both.
             if !may_read(caller) { return wire::DENIED; }
             if !crate::syscalls::validate_user_bytes(buf, wire::LOG_CHUNK, true) { return wire::INVALID; }
             let mut chunk = [0u8; wire::LOG_CHUNK];
-            let (n, total) = crate::console::log_head(arg as usize, &mut chunk);
+            let (n, total) = if op == wire::OP_LOG_HEAD { crate::console::log_head(arg as usize, &mut chunk) } else { crate::console::log_at(arg as usize, &mut chunk) };
             crate::smap::user(|| unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), buf as *mut u8, n) });
             regs.rsi = n as u64;
             regs.rdx = total as u64;
-            wire::OK
-        }
-        wire::OP_LOG_TAIL => {
-            // The newest part of the log (the head stops at its size): for lines logged
-            // after it filled, such as a Wi-Fi join on a PC with no serial port.
-            if !may_read(caller) { return wire::DENIED; }
-            if !crate::syscalls::validate_user_bytes(buf, wire::LOG_CHUNK, true) { return wire::INVALID; }
-            let mut chunk = [0u8; wire::LOG_CHUNK];
-            let (n, written) = crate::console::log_at(arg as usize, &mut chunk);
-            crate::smap::user(|| unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), buf as *mut u8, n) });
-            regs.rsi = n as u64;
-            regs.rdx = written as u64;
             wire::OK
         }
         wire::OP_KEEP => {
