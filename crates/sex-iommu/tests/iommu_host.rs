@@ -370,3 +370,12 @@ fn window_take_give_place() {
     assert_eq!(place(&[], 1 << 30, 1 << 30, 1 << 30, 1 << 31), Some(1 << 30));
     assert_eq!(place(&[], 1 << 30, 1 << 30, 1 << 30, (1 << 31) - 1), None);
 }
+
+#[test]
+fn only_a_blocked_read_of_address_zero_is_a_page_zero_read() {
+    let f = |address, reason, write| sex_iommu::Fault { source: sex_iommu::Bdf::new(1, 0, 0), address, reason, write };
+    assert!(vtd::is_page_zero_read(f(0, 0x06, false)));
+    assert!(!vtd::is_page_zero_read(f(0, 0x05, true)), "write");
+    assert!(!vtd::is_page_zero_read(f(0x1000, 0x06, false)), "other page");
+    assert!(!vtd::is_page_zero_read(f(0, 0x02, false)), "other reason");
+}
