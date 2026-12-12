@@ -71,8 +71,18 @@ def evidence(section: str) -> str:
     tools = [entry for entry in lines if entry.startswith("[std.")]
     noise = ("[spindle.view", "[shell.app.viewport]", "[spindle.fs", "[shell.spindle")
     system = [entry[:300] for entry in lines if not entry.startswith(noise)]
+    # What an idle system keeps printing; a step that hangs ends in pages of it.
+    idle = ("[sched.", "[scheduler.self_wait", "[silkbar.", "[clock.", "[ipc.xcore]", "[display.", "[sexinput.",
+            "[input.keyboard", "[lifecycle.focusref", "[browser.", "[spindle.")
+    events = [entry for entry in system if not entry.startswith(idle)]
+    # A run that started and never ended: every line that names it.
+    started = re.findall(r"\[std\.process\.spawn\] cookie=\S+ task=(\d+)", section)
+    ended = set(re.findall(r"\[std\.exit\] target=\d+ task=(\d+)", section))
+    stuck = [task for task in started if task not in ended]
+    about = [entry[:300] for entry in lines if any(f"task={task} " in entry + " " for task in stuck[-3:])]
     return "\n".join(["-- tool output (last 80) --", *tools[-80:], "-- serial (first 150 of this step) --",
-                      *system[:150], "-- serial (last 250) --", *system[-250:]])
+                      *system[:150], f"-- runs without an exit: {stuck[-3:]} (last 120 lines that name them) --",
+                      *about[-120:], "-- serial (last 250, idle lines left out) --", *events[-250:]])
 
 
 def main() -> None:

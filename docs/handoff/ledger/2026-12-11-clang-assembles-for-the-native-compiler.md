@@ -53,6 +53,16 @@ is now assembly (`.quad name` per export in `.data.rel.ro`, read through
 `__sex_std_host`), which names a symbol without a signature. Nothing changes for a
 program: the same names resolve to the same functions.
 
+## Third QEMU run (fork run 48918865948)
+
+Emulated: green (selfhello and selfasm built on SexOS, both ran). With KVM the whole
+workspace built and selfstd ran, then the second build printed "Finished" and cargo
+never ended. cargo joins its token helper thread when a build ends; on Linux a signal
+wakes that thread, and the jobserver crate's in-process client (what SexOS gets) has
+no wake, as its own source says. When the thread waited for a token, the join waited
+for ever. `patches/cargo-sexos/0005` leaves the thread to end with the program. The
+gate's failure text now leaves out idle lines and names runs that never ended.
+
 ## Proof
 
 QEMU: step "SexOS builds and runs a std program" of job native-rustc compiles x86_64,
