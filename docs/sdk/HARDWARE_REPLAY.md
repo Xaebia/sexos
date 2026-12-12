@@ -13,7 +13,7 @@ back to the driver in host tests on every PR.
 | Recorder | `harness::trace::{Recorder, Tap, LineBatcher}` (no_std) | Wraps a driver's registers (or is called from glue with its own register trait) and sends `[trace.NAME] s=N e="..."` record lines, batched, budgeted, no allocation. |
 | Filing | `scripts/replay/extract.py` | Pulls those lines out of a Tether log or `hw save` report into `hw-reports/traces/<machine>/<name>-<date>[-<label>].trace`. A lost line is an error. |
 | Player | `harness::replay` (`replay` feature, host only) | Plays a trace back: `ReplayRegs`, `ReplayIrq`, `ReplayClock`, `Player::dma`, then a `Report`. |
-| Driver tests | `crates/<driver>/tests/hw_replay.rs` | Run the driver's code against every trace filed for it. First users: `sex-wifi` (bring-up to ALIVE) and `sex-gpu-intel` (the boot display readout). `crates/harness-template/tests/replay.rs` is the copyable example. |
+| Driver tests | `crates/<driver>/tests/hw_replay.rs`, or `fuzz/drivers/tests/hw_replay_<driver>.rs` for drivers that live in a service (built from the real sources like the fuzz targets) | Run the driver's code against every trace filed for it. First users: `sex-wifi` (bring-up to ALIVE), `sex-gpu-intel` (the boot display readout) and Bell's HDA bring-up (`fuzz/drivers/tests/hw_replay_hda.rs`; DMA the device fills, like the RIRB, comes from `Player::dma_due`). `crates/harness-template/tests/replay.rs` is the copyable example. |
 
 ## Strict and loose
 
@@ -40,7 +40,8 @@ back to the driver in host tests on every PR.
    events) so a stuck poll cannot flood the log.
 2. A train image with that glue boots on the x17; the OTA thread saves the Tether log
    (or `hw save`). Today: Display records the Intel boot readout on every boot
-   (`hw trace.intel_display`), and Spindle `wifi trace on` restarts the Wi-Fi chip and
+   (`hw trace.intel_display`), Bell records the HDA bring-up on every boot
+   (`hw trace.hda`, codec answers as `d` events at their RIRB offsets), and Spindle `wifi trace on` restarts the Wi-Fi chip and
    records one bring-up (the saved network is joined again afterwards).
 3. `python3 scripts/replay/extract.py LOG --machine x17r1 --label boot1` files the
    traces; `--list` shows what a log holds first. Commit them with the PR that uses
