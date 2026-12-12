@@ -76,11 +76,11 @@
       "name": "pr-1462",
       "pr": 1462,
       "check": null,
-      "head": "71de535d03251c29479dfe8ed192277cec4507cc",
+      "head": "23f404595f79df967f8ed63ba0abf275e925dcaa",
       "commits": 2,
       "skipped": 0,
-      "result": "dropped",
-      "why": "a0be99b4 (has 1460) still conflicts with 1325 Tether idle in apps/tether/src/main.rs (poll cadence vs Search) and tether_command.rs"
+      "result": "in",
+      "why": "merged whole branch (23f40459, includes 1460+1325); tether_command.rs arm union resolved in train"
     },
     {
       "name": "pr-1412",
