@@ -382,6 +382,10 @@ name = "sex-config"
 version = "0.1.0"
 
 [[package]]
+name = "sex-gamepad"
+version = "0.1.0"
+
+[[package]]
 name = "sex-gpu-intel"
 version = "0.1.0"
 dependencies = [
@@ -502,6 +506,7 @@ dependencies = [
  "harness",
  "libfuzzer-sys",
  "p256",
+ "sex-gamepad",
  "sex-gpu-intel",
  "sex-gpu-nv",
  "sex-hda-realtek",

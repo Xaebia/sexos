@@ -98,7 +98,7 @@ pub static EARLY: [Route; 12] = [
 ];
 
 /// Made after devices are found and leased.
-pub static LATE: [Route; 22] = [
+pub static LATE: [Route; 23] = [
     // SilkBar reaches Display on its own, so its updates do not depend on the Shell.
     route(Bar, SLOT_DISPLAY, "SLOT_DISPLAY", Display, 0).before("✓ SilkBar v8: Capability SLOT_DISPLAY granted"),
     // SilkBar may only list Bell's notifications; Bell's own allowlist is the second check.
@@ -144,6 +144,10 @@ pub static LATE: [Route; 22] = [
     route(Files, crate::usb_disk::SLOT, "", Usb, QUIET),
     route(Usb, crate::usb_disk::SLOT, "", Files, QUIET)
         .after("[kernel.cap.usb_disk] files={target} usb={to} slot={slotx}"),
+    // Shell passes the focused program's controller rumble and lights to SexUSB
+    // (`app_pad::OP_PAD_OUT`).
+    route(Shell, crate::app_pad::SHELL_USB_SLOT, "", Usb, OPT | QUIET | FRESH)
+        .before("[kernel.cap.pad_out] shell->sexusb slot={slot}"),
     // Files sends block and DMA calls to the drive service.
     route(Files, SLOT_BLOCK, "SLOT_BLOCK", Drive, OPT).before("[kernel.cap.block] sexfiles->sexdrive slot={slot}"),
     route(Browser, SLOT_NET, "", Net, QUIET)
