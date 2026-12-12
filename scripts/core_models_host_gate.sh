@@ -18,4 +18,6 @@ cargo test --locked \
     -p sex-canvas \
     -p sex-gl
 
+cargo test --locked -p sex-crypt --features hybrid
+
 echo "[CORE MODELS HOST GATE] PASS"
