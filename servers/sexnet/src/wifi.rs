@@ -166,8 +166,9 @@ const SETTLE_TICKS: u64 = 10;
 const RX_FRAMES: usize = 256;
 /// The chip's .ucode, inflated from the firmware pack (the largest is 1.75 MB).
 static mut FIRMWARE: [u8; 2 << 20] = [0; 2 << 20];
-/// Stage X2: frames one block-ack session holds until the gap before them fills.
-static mut BA_SLOTS: sex_wifi::ba::Slots = sex_wifi::ba::Slots::EMPTY;
+/// Stage X2: frames the block-ack sessions hold until the gap before them fills
+/// (one window per session).
+static mut BA_SLOTS: [sex_wifi::ba::Slots; sex_wifi::ba::SESSIONS] = [sex_wifi::ba::Slots::EMPTY; sex_wifi::ba::SESSIONS];
 static mut LINK_RX: [[u8; wlink::MAX_ETHERNET]; RX_FRAMES] = [[0; wlink::MAX_ETHERNET]; RX_FRAMES];
 /// The receive queue, and what IPv4 went by (for `[wifi.link.ip]`: whether DHCP
 /// requests leave and answers come back).
@@ -879,7 +880,7 @@ impl Wifi {
             l.up() as u8, l.ready() as u8, l.sent, l.tx_ok, l.tx_failed, t.queued, t.cur, t.hw, t.tail_hw(), ssn, last, t.ssn_skew, q.tx_full);
         if l.ba_bypass || !l.replay_check { sex_pdx::serial_record!("[wifi.link.now5] tests: ba={} replay={} ba_gave_up={}", if l.ba_bypass { "off" } else { "on" }, if l.replay_check { "on" } else { "off" }, l.ba_gave_up); }
         sex_pdx::serial_record!("[wifi.link.now2] rx={} dropped={} last_drop={:?} overflow={} queued_in={} v4_out={} v4_in={} arp={}/{} unicast_in={} missed_beacons={} ba={} flushes={}",
-            l.received, l.dropped, l.last_drop, q.overflow, q.count, q.tx_v4, q.rx_v4, q.tx_arp, q.rx_arp, q.unicast_in, l.missed_beacons, l.ba.is_some() as u8, l.ba_flushes);
+            l.received, l.dropped, l.last_drop, q.overflow, q.count, q.tx_v4, q.rx_v4, q.tx_arp, q.rx_arp, q.unicast_in, l.missed_beacons, l.sessions().count(), l.ba_flushes);
         let x = &l.rx_stats;
         let (old, dup) = l.replay_split();
         sex_pdx::serial_record!("[wifi.link.now6] tid_in={:?} not_decrypted={:?} replays={:?} replay_old={} replay_dup={} sw_ok={} sw_fail={}", x.tid_in, x.tid_not_decrypted, x.replays, old, dup, x.sw_ok, x.sw_fail);
@@ -896,11 +897,13 @@ impl Wifi {
                 p.polls, p.busy, p.frames, p.max_batch, per(p.poll_cycles, p.polls), per(p.poll_cycles, p.frames), p.turns, per(p.turn_cycles, p.turns), per(p.turn_cycles, p.frames), p.sleeps, p.sleep_ticks);
         }
         let (status, reorder) = l.last_unicast.unwrap_or((0, 0));
-        match l.ba.as_ref() {
-            Some(b) => sex_pdx::serial_record!("[wifi.link.now4] ba tid={} window={} head={} stored={} passed={} released={} dropped={} in_a_row={} dup_flagged={} last_status={:#x} reorder={:#x}",
-                b.tid, b.window, b.head(), b.stored, b.passed, b.released, b.dropped, b.consecutive_drops, l.dup_flagged, status, reorder),
-            None => sex_pdx::serial_record!("[wifi.link.now4] ba=none dup_flagged={} last_status={:#x} reorder={:#x}", l.dup_flagged, status, reorder),
+        let mut any = false;
+        for b in l.sessions() {
+            any = true;
+            sex_pdx::serial_record!("[wifi.link.now4] ba tid={} window={} head={} stored={} passed={} released={} dropped={} in_a_row={} dup_flagged={} last_status={:#x} reorder={:#x}",
+                b.tid, b.window, b.head(), b.stored, b.passed, b.released, b.dropped, b.consecutive_drops, l.dup_flagged, status, reorder);
         }
+        if !any { sex_pdx::serial_record!("[wifi.link.now4] ba=none dup_flagged={} last_status={:#x} reorder={:#x}", l.dup_flagged, status, reorder); }
         if let Some(m) = l.malformed {
             // Header, CCMP header and the start of the body, to see which check refused it.
             let mut hex = [0u8; 2 * wlink::MALFORMED_HEAD];
@@ -1019,8 +1022,9 @@ impl Wifi {
             sex_pdx::serial_record!("[wifi.rate] control={:?} rate={:#x}", l.rate_control, l.rate);
         }
         if (l.ba_sessions, l.ba_declined, l.ba_flushes) != block_ack {
-            let (tid, window) = l.ba.as_ref().map_or((0xff, 0), |s| (s.tid, s.window));
-            sex_pdx::serial_record!("[wifi.ba] sessions={} declined={} flushes={} tid={} window={}", l.ba_sessions, l.ba_declined, l.ba_flushes, tid, window);
+            // Bit per TID with a session open now.
+            let tids = l.sessions().fold(0u8, |m, s| m | 1 << (s.tid & 7));
+            sex_pdx::serial_record!("[wifi.ba] sessions={} declined={} flushes={} open={} tids={:#04x}", l.ba_sessions, l.ba_declined, l.ba_flushes, l.sessions().count(), tids);
         }
         if (l.rekey_messages, l.rekeyed) != keys {
             sex_pdx::serial_record!("[wifi.rekey] messages={} installed={} error={:?}", l.rekey_messages, l.rekeyed, l.rekey_error);

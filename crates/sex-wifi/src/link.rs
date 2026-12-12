@@ -103,7 +103,7 @@ pub const BA_STUCK_US: u64 = 250_000;
 
 /// The block-ack session's own command or frame in flight (stage X2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BaStep { Idle, Sent(u64, ba::AddbaRequest), Respond(ba::AddbaRequest, u16), Remove, Removing(u64) }
+pub enum BaStep { Idle, Sent(u64, ba::AddbaRequest), Respond(ba::AddbaRequest, u16), Remove(u8), Removing(u64) }
 
 /// The last frame the replay check accepted on a key and TID: its CCMP packet
 /// number, 802.11 sequence number and A-MSDU subframe index (0 when not one).
@@ -297,14 +297,16 @@ pub struct Link {
     pub multicast: Setup,
     /// The most consecutive beacons the firmware reported missing.
     pub missed_beacons: u32,
-    /// Stage X2: the receive block-ack session, the command that makes one
-    /// (None: decline; 0: ADD_STA; else RX_BAID_ALLOCATION_CONFIG_CMD's version),
-    /// what is in flight, the AP's request waiting, and counters.
-    pub ba: Option<ba::Session>,
+    /// Stage X2: the receive block-ack sessions (one per TID, `ba::SESSIONS` at
+    /// most; session `n` holds its frames in the caller's `slots[n]`), the command
+    /// that makes one (None: decline; 0: ADD_STA; else
+    /// RX_BAID_ALLOCATION_CONFIG_CMD's version), what is in flight, the AP's
+    /// requests waiting (per TID), when each window last moved, and counters.
+    pub ba: [Option<ba::Session>; ba::SESSIONS],
     ba_command: Option<u8>,
     pub ba_step: BaStep,
-    addba: Option<ba::AddbaRequest>,
-    ba_moved: u64,
+    addba: [Option<ba::AddbaRequest>; 8],
+    ba_moved: [u64; ba::SESSIONS],
     pub ba_sessions: u32,
     pub ba_declined: u32,
     pub ba_flushes: u32,
@@ -406,7 +408,7 @@ impl Link {
         Self { tx, target, me, family, protected, seq: 0x400, qos: target.mode().qos, qos_seq: [0; 8], pn: [[None; 16]; 4], late: Late::EMPTY, sent: 0, tx_ok: 0, tx_failed: 0, tx_last_failure: 0, received: 0, dropped: 0, last_drop: None, malformed: None, malformed_count: 0, dup_flagged: 0, last_unicast: None, rx_stats: RxStats { tid_in: [0; 8], tid_not_decrypted: [0; 8], replays: [0; 8], sw_ok: 0, sw_fail: 0, last_other: None }, ba_bypass: false, replay_check: true, ba_gave_up: 0, down: None,
             rekey: None, rekey_messages: 0, rekeyed: 0, rekey_error: None, reply: None, rate_control: RateControl::Off, rate: DATA_RATE,
             multicast: Setup::Wanted, missed_beacons: 0,
-            ba: None, ba_command: None, ba_step: BaStep::Idle, addba: None, ba_moved: 0, ba_sessions: 0, ba_declined: 0, ba_flushes: 0 }
+            ba: [None; ba::SESSIONS], ba_command: None, ba_step: BaStep::Idle, addba: [None; 8], ba_moved: [0; ba::SESSIONS], ba_sessions: 0, ba_declined: 0, ba_flushes: 0 }
     }
     /// Answers later key messages with the handshake's state.
     pub fn with_rekey(mut self, r: Rekey) -> Self { self.rekey = Some(r); self }
@@ -423,6 +425,10 @@ impl Link {
         self
     }
     pub fn me(&self) -> [u8; 6] { self.me }
+    /// Which of `ba` is the session for `tid`.
+    pub fn session_of(&self, tid: u8) -> Option<usize> { self.ba.iter().position(|s| s.is_some_and(|s| s.tid == tid)) }
+    /// Block-ack sessions up now.
+    pub fn sessions(&self) -> impl Iterator<Item = &ba::Session> { self.ba.iter().flatten() }
     pub fn up(&self) -> bool { self.down.is_none() }
     pub fn protected(&self) -> bool { self.protected }
     /// Room for another frame on the queue.
@@ -463,11 +469,12 @@ impl Link {
         self.poll_with(b, cmdq, r, dma, now, None, deliver)
     }
 
-    /// `poll` with room to reorder one block-ack session's frames (stage X2):
-    /// with `slots` and `with_block_ack`, ADDBA requests are accepted.
+    /// `poll` with room to reorder block-ack sessions' frames (stage X2): with
+    /// `slots` and `with_block_ack`, ADDBA requests are accepted, one session per
+    /// TID up to `ba::SESSIONS`.
     #[allow(clippy::too_many_arguments)]
     pub fn poll_with<D: Dma + DmaRead>(&mut self, b: &mut Bringup, cmdq: &mut CommandQueue, r: &mut impl Registers, dma: &mut D,
-        now: u64, mut slots: Option<&mut ba::Slots>, mut deliver: impl FnMut(&[u8])) -> bool
+        now: u64, mut slots: Option<&mut [ba::Slots; ba::SESSIONS]>, mut deliver: impl FnMut(&[u8])) -> bool
     {
         if self.down.is_some() { return false; }
         let cause = r.read(csr::INT);
@@ -490,10 +497,11 @@ impl Link {
         let mut eth = [0u8; 4096];
         let mut key_frame = [0u8; eapol::MAX_FRAME];
         let mut key_len = 0;
-        let mut session = if slots.is_some() { self.ba } else { None };
-        let mut addba = None;
+        let mut sessions = if slots.is_some() { self.ba } else { [None; ba::SESSIONS] };
+        let mut addba = [None; 8];
         let mut delba = None;
-        let mut moved = false;
+        // Sessions whose window moved this call (bit n: session n).
+        let mut moved = 0u32;
         let (mut malformed, mut malformed_count) = (None, 0u64);
         let (mut dup_flagged, mut last_status) = (0u64, None);
         let ba_bypass = self.ba_bypass;
@@ -515,11 +523,14 @@ impl Link {
             if let Some(r) = tlc::parse_update(p) { rate = Some(r); return; }
             if let Some(n) = parse_missed_beacons(p) { missed = missed.max(n); return; }
             if let Some((baid, nssn, tid)) = ba::parse_release(p) {
-                if let (Some(s), Some(sl)) = (session.as_mut(), slots.as_deref_mut()) {
-                    if s.baid == baid && tid.is_none_or(|t| t == s.tid) {
-                        let tid = s.tid as usize;
-                        s.release(nssn, |i| intake.take_slot(sl, i, tid, &mut deliver));
-                        moved = true;
+                if let Some(all) = slots.as_deref_mut() {
+                    for (n, (s, sl)) in sessions.iter_mut().zip(all.iter_mut()).enumerate() {
+                        let Some(s) = s.as_mut() else { continue };
+                        if s.baid == baid && tid.is_none_or(|t| t == s.tid) {
+                            let tid = s.tid as usize;
+                            s.release(nssn, |i| intake.take_slot(sl, i, tid, &mut deliver));
+                            moved |= 1 << n;
+                        }
                     }
                 }
                 return;
@@ -534,7 +545,7 @@ impl Link {
                 // Protected (robust) action frames carry a CCMP header first: not ours to parse.
                 if f[16..22] == bssid && f[4..10] == me && f[1] & 0x40 == 0 {
                     if let Some(reason) = w::parse_disconnect(f) { gone = Some(reason); }
-                    if let Some(req) = ba::parse_addba_request(f) { addba = Some(req); }
+                    if let Some(req) = ba::parse_addba_request(f) { addba[req.tid as usize & 7] = Some(req); }
                     if let Some((tid, _)) = ba::parse_delba(f) { delba = Some(tid); }
                 }
                 return;
@@ -594,7 +605,8 @@ impl Link {
                     let subframe = (u16::from_le_bytes([f[22], f[23]]) >> 4, index);
                     let qos_unicast = f[0] & 0x80 != 0 && f[4] & 1 == 0;
                     if f[4] & 1 == 0 { last_status = Some((rx.status, rx.reorder)); }
-                    let verdict = match (session.as_mut(), qos_unicast) {
+                    let at = sessions.iter().position(|s| s.is_some_and(|s| s.tid as usize == tid));
+                    let verdict = match (at.and_then(|n| sessions[n].as_mut()), qos_unicast) {
                         (Some(s), true) if !ba_bypass => {
                             // A duplicate is a retry of a frame already taken. The bit
                             // alone is not trusted: on newer firmware bits 16..31 of this
@@ -619,13 +631,14 @@ impl Link {
                         ba::Verdict::Outside | ba::Verdict::Pass => intake.take(&eth[..n], tid, number, subframe, &mut deliver),
                         ba::Verdict::Drop => {}
                         ba::Verdict::Hold(i) => {
-                            let (s, sl) = (session.as_mut().unwrap(), slots.as_deref_mut().unwrap());
+                            let k = at.unwrap();
+                            let (s, sl) = (sessions[k].as_mut().unwrap(), &mut slots.as_deref_mut().unwrap()[k]);
                             sl.data[i][..n].copy_from_slice(&eth[..n]);
                             sl.len[i] = n as u16;
                             sl.pn[i] = number;
                             sl.sub[i] = subframe;
                             s.release(ba::Session::nssn(rx.reorder), |i| intake.take_slot(sl, i, tid, &mut deliver));
-                            moved = true;
+                            moved |= 1 << k;
                         }
                     }
                 }
@@ -665,12 +678,14 @@ impl Link {
         self.received += received;
         self.dropped += dropped;
         if last_drop.is_some() { self.last_drop = last_drop; }
-        if slots.is_some() { self.ba = session; }
+        if slots.is_some() { self.ba = sessions; }
         // A window the firmware stopped moving (its own release timer should
         // fire first): give up on the holes after a while.
-        if moved || self.ba.is_none_or(|s| s.stored == 0) { self.ba_moved = now; }
-        else if now.saturating_sub(self.ba_moved) >= BA_STUCK_US {
-            if let (Some(s), Some(sl)) = (self.ba.as_mut(), slots.as_deref_mut()) {
+        for n in 0..ba::SESSIONS {
+            if moved & (1 << n) != 0 || self.ba[n].is_none_or(|s| s.stored == 0) { self.ba_moved[n] = now; continue; }
+            if now.saturating_sub(self.ba_moved[n]) < BA_STUCK_US { continue; }
+            if let (Some(s), Some(all)) = (self.ba[n].as_mut(), slots.as_deref_mut()) {
+                let sl = &mut all[n];
                 let tid = s.tid as usize;
                 let mut pn = self.pn; let mut late = self.late;
                 let mut intake = Intake { pn: &mut pn, late: &mut late, bssid, rekeying: self.rekey.is_some(), key_frame: &mut key_frame, key_len: &mut key_len, received: 0, dropped: 0, last_drop: None, replay: self.replay_check, tid_in: [0; 8], replays: [0; 8] };
@@ -680,7 +695,7 @@ impl Link {
                 self.pn = pn; self.late = late;
                 self.ba_flushes += 1;
             }
-            self.ba_moved = now;
+            self.ba_moved[n] = now;
         }
         if let Some(s) = freed { self.tx.release(dma, &b.layout, s); }
         self.tx_ok += tx_ok;
@@ -693,8 +708,8 @@ impl Link {
         if missed > BEACON_LOSS { self.down = Some(Down::BeaconLoss(missed)); return false; }
         if let Some(rate) = rate { self.rate = rate; }
         if key_len > 0 { self.on_key_message(&key_frame[..key_len]); }
-        if let Some(req) = addba { self.addba = Some(req); }
-        if let Some(tid) = delba { if self.ba.is_some_and(|s| s.tid == tid) && self.ba_step == BaStep::Idle { self.ba_step = BaStep::Remove; } }
+        for (waiting, req) in self.addba.iter_mut().zip(addba) { if req.is_some() { *waiting = req; } }
+        if let Some(tid) = delba { if self.session_of(tid).is_some() && self.ba_step == BaStep::Idle { self.ba_step = BaStep::Remove(tid); } }
         // One command at a time: rate control waits for keys, keys for rate control.
         if !self.rate_control_step(b, cmdq, r, dma, now) { return true; }
         if !self.multicast_step(b, cmdq, r, dma, now) { return true; }
@@ -719,22 +734,25 @@ impl Link {
     /// ends sessions the AP deletes. One command or frame per call.
     #[allow(clippy::too_many_arguments)]
     fn block_ack_step<D: Dma + DmaRead>(&mut self, b: &Bringup, cmdq: &mut CommandQueue, r: &mut impl Registers, dma: &mut D, now: u64,
-        slots: Option<&mut ba::Slots>, deliver: &mut impl FnMut(&[u8]))
+        slots: Option<&mut [ba::Slots; ba::SESSIONS]>, deliver: &mut impl FnMut(&[u8]))
     {
         if !matches!(self.rate_control, RateControl::Off | RateControl::On | RateControl::Refused) { return; }
         if matches!(self.multicast, Setup::Wanted | Setup::Sent(_)) { return; }
         let can = slots.is_some() && self.ba_command.is_some();
         match self.ba_step {
             BaStep::Idle => {
-                if let Some(req) = self.addba.take() {
+                // Best effort first (TID 0 and 3), then the rest in TID order.
+                let next = [0usize, 3, 1, 2, 4, 5, 6, 7].into_iter().find(|&t| self.addba[t].is_some());
+                if let Some(req) = next.and_then(|t| self.addba[t].take()) {
                     // Already ours (a renewed request): accept at once, start over at its SSN.
-                    if let Some(s) = self.ba.filter(|s| s.tid == req.tid && can) {
-                        self.ba = Some(ba::Session::new(s.tid, s.baid, req.ssn, ba::window_for(&req)));
+                    if let Some(n) = self.session_of(req.tid).filter(|_| can) {
+                        let s = self.ba[n].unwrap();
+                        self.ba[n] = Some(ba::Session::new(s.tid, s.baid, req.ssn, ba::window_for(&req)));
                         self.ba_step = BaStep::Respond(req, ba::STATUS_SUCCESS);
-                    } else if !can || self.ba.is_some() {
+                    } else if !can || self.ba.iter().all(|s| s.is_some()) {
                         self.ba_step = BaStep::Respond(req, ba::STATUS_REQUEST_DECLINED);
                     } else if cmdq.pending.is_some() {
-                        self.addba = Some(req); // after the command in flight
+                        self.addba[req.tid as usize & 7] = Some(req); // after the command in flight
                         return;
                     } else {
                         let version = self.ba_command.unwrap();
@@ -765,7 +783,10 @@ impl Link {
                     } else { word.and_then(ba::baid_of_add_sta) };
                     match baid {
                         Some(baid) => {
-                            self.ba = Some(ba::Session::new(req.tid, baid, req.ssn, ba::window_for(&req)));
+                            // A free place was checked before the command went out.
+                            let n = self.ba.iter().position(|s| s.is_none()).unwrap_or(0);
+                            self.ba[n] = Some(ba::Session::new(req.tid, baid, req.ssn, ba::window_for(&req)));
+                            self.ba_moved[n] = now;
                             self.ba_sessions += 1;
                             self.ba_step = BaStep::Respond(req, ba::STATUS_SUCCESS);
                         }
@@ -778,11 +799,13 @@ impl Link {
                 }
             }
             BaStep::Respond(..) => self.block_ack_step_respond(b, r, dma),
-            BaStep::Remove => {
+            BaStep::Remove(tid) => {
                 if cmdq.pending.is_some() { return; }
-                let Some(mut s) = self.ba.take() else { self.ba_step = BaStep::Idle; return };
+                let Some(n) = self.session_of(tid) else { self.ba_step = BaStep::Idle; return };
+                let mut s = self.ba[n].take().unwrap();
                 // Whatever is held goes up before the session ends.
-                if let Some(sl) = slots {
+                if let Some(all) = slots {
+                    let sl = &mut all[n];
                     let tid = s.tid as usize;
                     let (mut key_frame, mut key_len) = ([0u8; eapol::MAX_FRAME], 0);
                     let mut pn = self.pn; let mut late = self.late;
