@@ -1,0 +1,2 @@
+change = 81
+reason = "PR 1291 (written before the kernel-mode ceiling existed): the kernel's ACPI setup evaluates processor _OSC/_PDC and loads firmware _CST, and sex-idle reads C-state residency MSRs. These run in the kernel's boot-time ACPI path and its idle loop, which a server cannot reach. Measured: kernel-mode code +81 on master."
