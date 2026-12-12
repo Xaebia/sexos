@@ -7,3 +7,6 @@ description = "Live server swap model: SXSX state capsules, quiesce gate and dep
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+crc32fast = { version = "1.5.4", default-features = false }
