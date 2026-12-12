@@ -136,6 +136,8 @@ pub struct Service {
     /// Leeloo keychain grants from Files: each fills one request on one flow.
     grants: Vec<kc::Grant>,
     grant_stage: kc::GrantStage,
+    /// Cached virtual addresses of immutable BOOT shared client regions by client index.
+    region_va: [usize; 64],
 }
 fn dns_mode_code(mode: dns_secure::Mode) -> u32 {
     if mode == dns_secure::Mode::Plain { return w::DNS_MODE_PLAIN; }
@@ -192,6 +194,7 @@ impl Service {
             time: crate::clock_sync::Sync::new(),
             grants: Vec::new(),
             grant_stage: kc::GrantStage::new(),
+            region_va: [0; 64],
         }
     }
     fn tls_cache(&mut self) -> &ClientCache {
@@ -233,11 +236,13 @@ impl Service {
     /// socket is gone. Programs keep their right to the network for the next link.
     pub fn reset_link(&mut self) {
         let bound = self.bound;
+        let region_va = self.region_va;
         let mut time = core::mem::replace(&mut self.time, crate::clock_sync::Sync::new());
         let tls_cache = self.tls_cache.take();
         time.reset();
         *self = Self::new();
         self.bound = bound;
+        self.region_va = region_va;
         self.time = time;
         self.tls_cache = tls_cache;
     }
@@ -329,7 +334,7 @@ impl Service {
         self.secure_resolve = Some(sr);
     }
     /// Moves encrypted bytes between the flows and their sessions, each turn of the service.
-    pub fn pump(&mut self, engine: &mut Engine<'static>) {
+    pub fn pump(&mut self, engine: &mut Engine<'static>, now: u64) {
         for (i, slot) in self.slots.iter_mut().enumerate() { slot.pump(i, engine); }
         self.pump_secure_resolve(engine);
         if self.attached {
@@ -343,7 +348,7 @@ impl Service {
                 Some(k)
             };
             let mut give = |e: &mut Engine<'static>, k: usize| { e.open_udp_close(k); };
-            self.time.turn(engine, sex_pdx::get_ticks(), &mut self.resolving, &mut take, &mut give);
+            self.time.turn(engine, now, &mut self.resolving, &mut take, &mut give);
             // The socket given back is free again.
             if matches!(self.time.idle(), true) { for s in self.sockets.iter_mut() { if s.is_some_and(|(o, _)| o == crate::clock_sync::SELF) { *s = None; } } }
         }
@@ -399,7 +404,7 @@ impl Service {
         sex_pdx::serial_record!("[net.keychain.grant] target={} flow={}", g.owner_pd, g.flow);
         self.grants.push(g);
     }
-    pub fn handle(&mut self, who: Identity, a: u64, value: u64, engine: Option<&mut Engine<'static>>) -> u64 {
+    pub fn handle(&mut self, who: Identity, a: u64, value: u64, engine: Option<&mut Engine<'static>>, now: u64) -> u64 {
         let seq = (a & 0xFF_FFFF) as u32;
         let kind = (a >> 32) as u8;
         let number = w::flow_of(a);
@@ -412,8 +417,15 @@ impl Service {
             .or_else(|| sex_pdx::browser_sources::PLANS.iter().position(|p| p.target() == who.pd).map(|i| spindles.len() + i))
             .or_else(|| program.map(|k| w::PROGRAM_INDEX_BASE + k));
         let Some(index) = index else { return w::reply(seq, w::DENIED, 0) };
-        let Ok(view) = sex_pdx::memory_region_view(w::PROVIDER_SLOT_BASE + index as u64, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE) else { return w::reply(seq, w::FAILED, 0) };
-        let region = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) };
+        let va = if let Some(&cached) = self.region_va.get(index).filter(|&&v| v != 0) {
+            cached
+        } else {
+            let Ok(view) = sex_pdx::memory_region_view(w::PROVIDER_SLOT_BASE + index as u64, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE) else { return w::reply(seq, w::FAILED, 0) };
+            let va = view.virtual_address as usize;
+            if let Some(slot) = self.region_va.get_mut(index) { *slot = va; }
+            va
+        };
+        let region = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, w::REGION_BYTES) };
         if number >= w::CLIENT_FLOWS { return w::reply(seq, w::INVALID, 0); }
         if !self.attached {
             let b = unsafe { OpenBuffers {
@@ -516,7 +528,6 @@ impl Service {
             _ => match mine { Some(i) => Some(i), None => return w::reply(seq, w::FAILED, 0) },
         };
         let i = flow.unwrap_or(0);
-        let now = sex_pdx::get_ticks();
         match kind {
             w::UP => {
                 if let Some(l) = engine.open_lease().filter(|_| !self.announced) {
@@ -772,7 +783,6 @@ impl Service {
             }
             w::SEND_SECRET => {
                 let len = value as usize;
-                let now = sex_pdx::get_ticks();
                 self.grants.retain(|g| g.until > now);
                 let Some(k) = self.grants.iter().position(|g| g.owner_pd == who.pd && g.owner_task == who.task && g.flow == number) else {
                     // Files' grant may still be on its way.
