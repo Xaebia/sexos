@@ -318,9 +318,9 @@ pub fn tick(sb: &mut crate::Scrollback, files_free: bool) -> bool {
 }
 
 /// Calls `each` for every kept line of the log, in order: the head (the first 512 KiB),
-/// then whatever of the newest 64 KiB came after it, so lines logged after the head
+/// then whatever of the newest 1 MiB came after it, so lines logged after the head
 /// filled (a Wi-Fi join, an address lease) are found too. Returns the bytes read.
-fn walk(mut each: impl FnMut(&[u8]), pick: Pick) -> Option<usize> {
+pub(crate) fn walk(mut each: impl FnMut(&[u8]), pick: Pick) -> Option<usize> {
     let mut chunk = [0u8; log::LOG_CHUNK];
     let mut line = [0u8; 256];
     let mut len = 0usize;

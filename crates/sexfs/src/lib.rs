@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! A copy-on-write filesystem: one checksummed B+tree holds inodes, directory entries
-//! and block maps. Nothing committed is ever overwritten. A commit writes new blocks,
-//! flushes, then points one of two superblocks at the new root, so a power cut leaves
-//! the last commit whole. Free space isn't stored: mounting walks the tree, which
-//! removes a whole class of leak and double-use bugs at the price of a slower mount.
+//! A copy-on-write filesystem: one checksummed B+tree holds inodes, directory entries,
+//! block maps and (format 2) the free-space map and shared-block counts. Nothing
+//! committed is ever overwritten. A commit writes new blocks, flushes, then points one of
+//! two superblocks at the new root, so a power cut leaves the last commit whole.
+//!
+//! Format 2 (`SEXFS2`, docs/handoff/ledger/2026-12-05-sexfs-format-2.md):
+//! - a file's blocks are extents of up to 32 side-by-side blocks, each with its blocks'
+//!   checksums, instead of one record per 4 KiB block;
+//! - the free-space map is saved in the tree with every commit, so mounting reads the
+//!   map instead of walking every record (the walk stays for format 1 and as the fallback
+//!   when a commit says its map can't be trusted);
+//! - data blocks may be shared between files (a document's versions keep one copy of what
+//!   did not change): blocks used more than once have a reference count record.
+//! A format 1 volume mounts and stays format 1 until [`Fs::upgrade`] is called, so an
+//! older system can still read it until then.
 #![cfg_attr(not(test), no_std)]
 #[cfg(feature = "repair")]
 extern crate alloc;
@@ -13,6 +23,9 @@ pub mod check;
 mod powercut;
 
 pub mod organizer;
+mod space;
+pub use space::Audit;
+use space::ext_shape;
 
 pub const BLOCK: usize = 4096;
 pub const NAME_MAX: usize = 255;
@@ -20,7 +33,15 @@ pub const ROOT: u64 = 1;
 const SB_SLOTS: u64 = 2;
 const MAGIC_SB: u64 = 0x3142_5346_5845_53; // "SEXFSB1"
 const MAGIC_NODE: u32 = 0x314E_5853; // "SXN1"
-const VERSION: u32 = 1;
+/// Format of a new volume. Format 1 (per-block maps, no saved free space) still mounts.
+const VERSION: u32 = 2;
+const VERSION_1: u32 = 1;
+/// Superblock flags (format 2), at byte 48.
+const SB_FLAGS: usize = 48;
+/// The commit saved a free-space map that matches its tree exactly.
+const FLAG_MAP: u64 = 1;
+/// Some records sat where lookups miss them; mount walks the tree to count them.
+const FLAG_HEAL: u64 = 2;
 const MAX_DEPTH: usize = 12;
 /// Kept back from file data, so metadata can always finish a commit.
 const RESERVED: u64 = 256;
@@ -28,7 +49,26 @@ const VALUE_MAX: usize = NAME_MAX + 16;
 
 const K_INODE: u8 = 0;
 const K_DIRENT: u8 = 1;
+/// Format 1 block map: one record per 4 KiB block. Format 2 still reads and replaces them.
 const K_BLOCK: u8 = 2;
+/// Format 2 block map: up to EXT_MAX side-by-side blocks from file block `off`.
+/// Value: first disk block (u64), then each block's checksum (u64).
+const K_EXT: u8 = 3;
+/// Free-space map (object SPACE): blocks `off * GROUP_BLOCKS..` as GROUP_BLOCKS bits,
+/// set = used. An empty value means all used; a group with nothing used has no record.
+const K_MAP: u8 = 4;
+/// Shared data blocks (object SPACE): blocks `off..off + len` are each used by `count`
+/// (two or more) block maps. Value: len (u64), count (u64). Blocks without one: once.
+const K_REF: u8 = 5;
+/// The object that holds the free-space map and the reference counts. Ids of files and
+/// folders start at ROOT, so nothing else uses it.
+const SPACE: u64 = 0;
+pub const EXT_MAX: usize = 32;
+const GROUP_BLOCKS: u64 = 2048;
+const GROUP_WORDS: usize = (GROUP_BLOCKS / 64) as usize;
+/// Groups whose map record the next commit rewrites; more than DIRTY_MAX rewrites them all.
+const DIRTY: usize = 1024;
+const DIRTY_MAX: usize = 768;
 
 const OFF_LEVEL: usize = 4;
 const OFF_COUNT: usize = 6;
@@ -123,6 +163,12 @@ const STRETCH_WORDS: usize = 4;
 const GAP_MAX: u64 = 2;
 /// Unused blocks one gathered read crosses between two of a file's blocks.
 const GATHER_GAP_MAX: u64 = 8;
+/// Most unused blocks one mount tree-walk prefetch crosses between two wanted child nodes.
+const WALK_GAP_MAX: u64 = 64;
+/// Longest contiguous run (in 4 KiB blocks) one mount tree-walk prefetch issues at once (1 MiB).
+const WALK_SPAN_MAX: usize = 256;
+/// Upper bound on children in one internal B+tree node: `(BLOCK - OFF_SLOTS) / (REC_HEAD + 8 + 2) == 140`.
+const WALK_CHILDREN_MAX: usize = 160;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { File, Dir }
@@ -357,6 +403,9 @@ pub struct Fs<'a, D: Device> {
     meta_cursor: u64,
     clock: u64,
     changed: bool,
+    /// Counts tree edits, so a caller can tell an operation that failed before it
+    /// changed anything from one that needs a rollback.
+    edits: u64,
     poisoned: bool,
     value: [u8; VALUE_MAX],
     value_len: usize,
@@ -376,6 +425,25 @@ pub struct Fs<'a, D: Device> {
     fresh_block: u64,
     /// The transaction in which `free_stretch` last found no stretch.
     no_stretch: u64,
+    /// Format 2: extents, saved free-space map, shared blocks.
+    v2: bool,
+    /// Every map group must be written again at the next commit (new format, walked mount).
+    map_full: bool,
+    /// An edit failed part way: blocks it took may be held by nothing, so the next mount
+    /// walks the tree instead of trusting the saved map.
+    suspect: bool,
+    /// Some data block may be shared (a K_REF record exists): releases consult the counts.
+    shared: bool,
+    /// Map groups changed since the last commit: an open-addressed set (u32::MAX empty).
+    dirty: [u32; DIRTY],
+    dirty_n: usize,
+    last_touch: u32,
+    /// `verify`'s note of where the last extent it passed ends.
+    ext_end: core::cell::Cell<u64>,
+    /// Where the next [`Fs::scrub_step`] goes on, and whether every tree node has been
+    /// read since mount (a walked mount read them all).
+    scrub_from: Option<Key>,
+    scrubbed: bool,
 }
 const MEMO: usize = 512;
 fn memo_at(block: u64) -> usize { ((block ^ (block >> 9) ^ (block >> 18)) as usize) & (MEMO - 1) }
@@ -390,8 +458,12 @@ impl<'a, D: Device> Fs<'a, D> {
     /// Largest device this memory can track.
     pub fn capacity(mem: &Memory<'_>) -> u64 { (mem.used.len().min(mem.pending.len()) as u64) * 64 }
 
-    /// A fresh filesystem. Destroys whatever the device held.
-    pub fn format(mut dev: D, mem: Memory<'a>) -> Result<Self> {
+    /// A fresh filesystem, format 2. Destroys whatever the device held.
+    pub fn format(dev: D, mem: Memory<'a>) -> Result<Self> { Self::format_version(dev, mem, VERSION) }
+    /// A fresh filesystem of format `version` (1 or 2): format 1 for tests and tools that
+    /// need a volume an older system wrote.
+    pub fn format_version(mut dev: D, mem: Memory<'a>, version: u32) -> Result<Self> {
+        if version != VERSION && version != VERSION_1 { return Err(Error::Corrupt); }
         let total = dev.blocks().min(Self::capacity(&mem));
         if total < RESERVED * 2 { return Err(Error::NoSpace); }
         mem.scratch.fill(0);
@@ -399,6 +471,8 @@ impl<'a, D: Device> Fs<'a, D> {
         dev.flush().map_err(|_| Error::Io)?;
         let mut fs = Self::empty(dev, mem, total);
         fs.reset_maps();
+        fs.v2 = version == VERSION;
+        fs.map_full = fs.v2;
         fs.tx = 1;
         let (leaf, _) = fs.new_node(0)?;
         fs.unpin_all();
@@ -419,13 +493,15 @@ impl<'a, D: Device> Fs<'a, D> {
 
     fn empty(dev: D, mem: Memory<'a>, total: u64) -> Self {
         Fs { dev, mem, total, root: 0, next_id: 0, generation: 0, tx: 0, free: 0, pending_count: 0, pending_span: (usize::MAX, 0), cursor: SB_SLOTS, meta_cursor: total.saturating_sub(1), clock: 0,
-            changed: false, poisoned: false, value: [0; VALUE_MAX], value_len: 0, sequential: (0, 0), misplaced: 0, heal_from: None,
-            memo: [const { core::cell::Cell::new(u32::MAX) }; MEMO], fresh_tail: None, fresh_block: u64::MAX, no_stretch: u64::MAX }
+            changed: false, edits: 0, poisoned: false, value: [0; VALUE_MAX], value_len: 0, sequential: (0, 0), misplaced: 0, heal_from: None,
+            memo: [const { core::cell::Cell::new(u32::MAX) }; MEMO], fresh_tail: None, fresh_block: u64::MAX, no_stretch: u64::MAX,
+            v2: true, map_full: false, suspect: false, shared: false, dirty: [u32::MAX; DIRTY], dirty_n: 0, last_touch: u32::MAX, ext_end: core::cell::Cell::new(0), scrub_from: None, scrubbed: false }
     }
 
     fn reset_maps(&mut self) {
         self.mem.used.fill(0);
         self.mem.pending.fill(0);
+        self.clear_dirty();
         self.pending_span = (usize::MAX, 0);
         for s in 0..SB_SLOTS { set_bit(self.mem.used, s, true); }
         self.free = self.total - SB_SLOTS;
@@ -434,21 +510,32 @@ impl<'a, D: Device> Fs<'a, D> {
         self.meta_cursor = self.total - 1;
     }
 
-    /// Read the newest valid superblock and rebuild free space from the tree.
+    /// Read the newest valid superblock, then free space: from the saved map (format 2),
+    /// or by walking the tree (format 1, or a commit whose map can't be trusted).
     fn load(&mut self) -> Result<()> {
         for s in self.mem.slots.iter_mut() { *s = Slot::EMPTY; }
-        let mut best: Option<(u64, u64, u64)> = None;
+        let mut best: Option<(u64, u64, u64, u64, u64)> = None;
         let mut saw_magic = false;
+        let sb_count = SB_SLOTS as usize;
+        let sb_batched = self.dev.run_blocks() >= sb_count
+            && self.mem.cache.len() >= sb_count
+            && self.dev.read_run(0, self.mem.cache[..sb_count].as_flattened_mut()).is_ok();
         for s in 0..SB_SLOTS {
-            self.dev.read(s, self.mem.scratch).map_err(|_| Error::Io)?;
-            let b = &*self.mem.scratch;
+            let b: &[u8] = if sb_batched {
+                &self.mem.cache[s as usize]
+            } else {
+                self.dev.read(s, self.mem.scratch).map_err(|_| Error::Io)?;
+                &*self.mem.scratch
+            };
             if get_u64(b, 0) != MAGIC_SB { continue; }
             saw_magic = true;
-            if checksum(&b[..56]) != get_u64(b, 56) || get_u64(b, 8) != VERSION as u64 { continue; }
+            let version = get_u64(b, 8);
+            if checksum(&b[..56]) != get_u64(b, 56) || (version != VERSION as u64 && version != VERSION_1 as u64) { continue; }
             let (generation, root, next) = (get_u64(b, 16), get_u64(b, 24), get_u64(b, 32));
-            if best.map_or(true, |(g, _, _)| generation > g) { best = Some((generation, root, next)); }
+            let flags = if version == VERSION as u64 { get_u64(b, SB_FLAGS) } else { 0 };
+            if best.map_or(true, |(g, ..)| generation > g) { best = Some((generation, root, next, version, flags)); }
         }
-        let Some((generation, root, next)) = best else {
+        let Some((generation, root, next, version, flags)) = best else {
             return Err(if saw_magic { Error::Corrupt } else { Error::Unformatted });
         };
         self.generation = generation;
@@ -459,7 +546,31 @@ impl<'a, D: Device> Fs<'a, D> {
         self.reset_maps();
         self.misplaced = 0;
         self.heal_from = None;
-        self.walk_mark(root, 0, (None, None))?;
+        self.v2 = version == VERSION as u64;
+        self.map_full = false;
+        self.suspect = false;
+        self.shared = self.v2 && self.any_shared()?;
+        self.scrub_from = None;
+        if self.v2 && flags & FLAG_MAP != 0 && flags & FLAG_HEAL == 0 {
+            if self.load_map().is_ok() {
+                // Nodes the map did not need are read later, between requests (`scrub_step`).
+                self.scrubbed = false;
+            } else {
+                // Saved free-space map failed validation or read: reset free-space state
+                // and fall back cleanly to walking the tree; rewrite the map on next commit.
+                self.reset_maps();
+                self.misplaced = 0;
+                self.heal_from = None;
+                self.walk_mark(root, 0, (None, None))?;
+                self.map_full = true;
+                self.scrubbed = true;
+            }
+        } else {
+            self.walk_mark(root, 0, (None, None))?;
+            // Written whole at the next commit, from what the walk found.
+            self.map_full = self.v2;
+            self.scrubbed = true;
+        }
         self.poisoned = false;
         Ok(())
     }
@@ -469,6 +580,12 @@ impl<'a, D: Device> Fs<'a, D> {
         set_bit(self.mem.used, block, true);
         self.free -= 1;
         Ok(())
+    }
+    /// A data block a block map names. On a volume with shared blocks a second map may
+    /// name it too (the counts say how many; [`Fs::audit`] checks them).
+    fn mark_data(&mut self, block: u64) -> Result<()> {
+        if self.shared && block >= SB_SLOTS && block < self.total && bit(self.mem.used, block) { return Ok(()); }
+        self.mark(block)
     }
     /// Marks the tree's blocks used, and counts records outside the range their parents
     /// give them ([`child_range`]): ones a lookup may miss, which [`Fs::heal`] puts back.
@@ -487,11 +604,17 @@ impl<'a, D: Device> Fs<'a, D> {
                 if !in_range(k, range) { self.misplaced += 1; }
                 if k.kind == K_BLOCK {
                     let data = get_u64(val_at(n, i), 0);
-                    self.mark(data)?;
+                    self.mark_data(data)?;
+                } else if k.kind == K_EXT && k.id != SPACE {
+                    let (start, len) = ext_shape(val_at(n, i))?;
+                    for b in start..start + len { self.mark_data(b)?; }
                 }
             }
             return Ok(());
         }
+        self.pin(slot);
+        self.prefetch_children(slot);
+        self.unpin(slot);
         for i in 0..c {
             let slot = self.fetch(block)?;
             let n = &self.mem.cache[slot];
@@ -500,6 +623,124 @@ impl<'a, D: Device> Fs<'a, D> {
             self.walk_mark(child, depth + 1, inner)?;
         }
         Ok(())
+    }
+
+    /// Finds the longest contiguous range `[start..end)` of unpinned, clean slots in
+    /// `self.mem.slots` that satisfy `allow`.
+    fn staging_range(&self, allow: impl Fn(usize, &Slot) -> bool) -> (usize, usize) {
+        let mut best = (0usize, 0usize);
+        let mut start = 0usize;
+        for (i, s) in self.mem.slots.iter().enumerate() {
+            if s.pins == 0 && !s.dirty && allow(i, s) {
+                if i + 1 - start > best.1 - best.0 {
+                    best = (start, i + 1);
+                }
+            } else {
+                start = i + 1;
+            }
+        }
+        best
+    }
+
+    /// Prefetches uncached children of an internal node in sorted, gap-bridged `read_run`
+    /// batches using unpinned slots of `self.mem.cache` as staging memory.
+    ///
+    /// Only valid nodes (matching magic, owner, and checksum) are admitted into the cache;
+    /// invalid or unreadable blocks are left uncached so `walk_mark` / `load_map`'s normal
+    /// deterministic traversal reports the exact `Error::Corrupt` / `Error::Io`.
+    fn prefetch_children(&mut self, parent_slot: usize) {
+        let c = count(&self.mem.cache[parent_slot]);
+        self.prefetch_children_range(parent_slot, 0, c);
+    }
+
+    pub(crate) fn prefetch_children_range(&mut self, parent_slot: usize, start: usize, end: usize) {
+        let run_max = self.dev.run_blocks().min(WALK_SPAN_MAX);
+        if run_max < 2 { return; }
+
+        let mut children = [0u64; WALK_CHILDREN_MAX];
+        let mut n = 0usize;
+        let c = count(&self.mem.cache[parent_slot]);
+        let end = end.min(c);
+        for i in start..end {
+            if n >= WALK_CHILDREN_MAX { break; }
+            let b = child_at(&self.mem.cache[parent_slot], i);
+            if b < SB_SLOTS || b >= self.total || self.find_slot(b).is_some() { continue; }
+            children[n] = b;
+            n += 1;
+        }
+        if n < 2 { return; }
+        children[..n].sort_unstable();
+        let mut uniq = 1usize;
+        for i in 1..n {
+            if children[i] != children[uniq - 1] {
+                children[uniq] = children[i];
+                uniq += 1;
+            }
+        }
+        n = uniq;
+        if n < 2 { return; }
+
+        // Prefer empty or leaf (`level == 0`) slots so cached internal nodes stay warm.
+        let (mut base, mut end) = self.staging_range(|i, s| {
+            s.block == u64::MAX || level(&self.mem.cache[i]) == 0
+        });
+        if end - base < 2 {
+            (base, end) = self.staging_range(|_, _| true);
+        }
+        if end - base < 2 { return; }
+
+        let mut keep = base;
+        let mut idx = 0usize;
+        while idx < n {
+            let room = end.saturating_sub(keep);
+            let max_span = room.min(run_max);
+            if max_span < 2 { break; }
+
+            let first = children[idx];
+            let mut last = first;
+            let mut j = idx + 1;
+            while j < n {
+                let next = children[j];
+                let gap = next - last - 1;
+                let span = (next - first + 1) as usize;
+                if gap > WALK_GAP_MAX || span > max_span { break; }
+                last = next;
+                j += 1;
+            }
+
+            if j - idx < 2 {
+                idx = j;
+                continue;
+            }
+
+            let span = (last - first + 1) as usize;
+            for s in keep..keep + span {
+                self.mem.slots[s] = Slot::EMPTY;
+            }
+            let buf = self.mem.cache[keep..keep + span].as_flattened_mut();
+            if self.dev.read_run(first, buf).is_ok() {
+                let stage_base = keep;
+                for &b in &children[idx..j] {
+                    let src = stage_base + (b - first) as usize;
+                    let valid = {
+                        let node = &self.mem.cache[src];
+                        u32::from_le_bytes(node[..4].try_into().unwrap()) == MAGIC_NODE
+                            && get_u64(node, OFF_OWNER) == b
+                            && get_u64(node, OFF_SUM) == node_sum(node)
+                    };
+                    if valid {
+                        if src != keep {
+                            self.mem.cache.copy_within(src..src + 1, keep);
+                        }
+                        self.mem.slots[keep] = Slot { block: b, dirty: false, stamp: 0, pins: 0 };
+                        self.memo[memo_at(b)].set(keep as u32);
+                        self.touch(keep);
+                        keep += 1;
+                    }
+                }
+            }
+            idx = j;
+        }
     }
 
     // ---- block cache ----
@@ -562,6 +803,7 @@ impl<'a, D: Device> Fs<'a, D> {
                 if word == u64::MAX { at = (at / 64 + 1) * 64; continue; }
                 if !bit(self.mem.used, at) {
                     set_bit(self.mem.used, at, true);
+                    self.touched(at);
                     self.free -= 1;
                     self.cursor = at + 1;
                     return Ok(at);
@@ -587,6 +829,7 @@ impl<'a, D: Device> Fs<'a, D> {
                 if word == u64::MAX { at = (at / 64 * 64).wrapping_sub(1); if at == u64::MAX { break; } continue; }
                 if !bit(self.mem.used, at) {
                     set_bit(self.mem.used, at, true);
+                    self.touched(at);
                     self.free -= 1;
                     self.meta_cursor = at.saturating_sub(1).max(SB_SLOTS);
                     return Ok(at);
@@ -606,6 +849,7 @@ impl<'a, D: Device> Fs<'a, D> {
             for at in hint..end {
                 if !bit(self.mem.used, at) {
                     set_bit(self.mem.used, at, true);
+                    self.touched(at);
                     self.free -= 1;
                     self.cursor = at + 1;
                     return Ok(at);
@@ -618,6 +862,7 @@ impl<'a, D: Device> Fs<'a, D> {
         // old scattered file left, a few blocks apart all the way along.
         if let Some(at) = self.free_stretch() {
             set_bit(self.mem.used, at, true);
+            self.touched(at);
             self.free -= 1;
             self.cursor = at + 1;
             return Ok(at);
@@ -644,13 +889,14 @@ impl<'a, D: Device> Fs<'a, D> {
     }
     /// The disk block just past file block `index - 1`: where block `index` should go.
     fn data_hint(&mut self, id: u64, index: u64) -> Result<u64> {
-        if index == 0 || !self.get(Key { id, kind: K_BLOCK, off: index - 1 })? { return Ok(0); }
-        Ok(get_u64(&self.value, 0) + 1)
+        if index == 0 { return Ok(0); }
+        Ok(self.block_at(id, index - 1)?.map_or(0, |(b, _)| b + 1))
     }
     /// Takes exactly `block` if it is free, to grow a run of file data.
     fn take(&mut self, block: u64) -> bool {
         if block >= self.total || self.free <= RESERVED || bit(self.mem.used, block) { return false; }
         set_bit(self.mem.used, block, true);
+        self.touched(block);
         self.free -= 1;
         self.cursor = block + 1;
         true
@@ -659,6 +905,7 @@ impl<'a, D: Device> Fs<'a, D> {
     fn release(&mut self, block: u64) {
         if !bit(self.mem.pending, block) {
             set_bit(self.mem.pending, block, true);
+            self.touched(block);
             self.pending_count += 1;
             let w = (block / 64) as usize;
             self.pending_span = (self.pending_span.0.min(w), self.pending_span.1.max(w + 1));
@@ -694,12 +941,13 @@ impl<'a, D: Device> Fs<'a, D> {
     fn drop_node(&mut self, block: u64, i: usize) {
         let mine = gen_of(&self.mem.cache[i]) == self.tx;
         self.mem.slots[i] = Slot::EMPTY;
-        if mine { set_bit(self.mem.used, block, false); self.free += 1; } else { self.release(block); }
+        if mine { set_bit(self.mem.used, block, false); self.touched(block); self.free += 1; } else { self.release(block); }
     }
 
     // ---- tree ----
     fn insert(&mut self, k: Key, val: &[u8]) -> Result<()> {
         self.changed = true;
+        self.edits += 1;
         let root = self.root;
         let result = self.insert_in(root, k, val, 0);
         self.unpin_all();
@@ -771,6 +1019,7 @@ impl<'a, D: Device> Fs<'a, D> {
     }
     fn remove(&mut self, k: Key) -> Result<()> {
         self.changed = true;
+        self.edits += 1;
         let root = self.root;
         let result = self.remove_in(root, k, 0);
         self.unpin_all();
@@ -877,32 +1126,88 @@ impl<'a, D: Device> Fs<'a, D> {
         // A dirty node can be written on eviction while walking. Only retain a
         // disk snapshot while this transaction's tree is fully committed.
         let mut window = LeafWindow::new(if self.changed { &mut [] } else { scratch });
+        let mut n = 0usize;
+        while n < max {
+            let cur = index + n as u64;
+            // Extents: the one holding `cur` starts at most EXT_MAX - 1 blocks before it,
+            // and the next ones follow in the same leaf.
+            let from = Key { id, kind: K_EXT, off: cur.saturating_sub(EXT_MAX as u64 - 1) };
+            let until = Key { id, kind: K_EXT, off: index.saturating_add(max as u64) };
+            let root = self.root;
+            let before = n;
+            if let Some((i, mut at)) = self.seek_leaf(root, from, until, 0, &mut window)? {
+                let node = &self.mem.cache[i];
+                let c = count(node);
+                while at < c && n < max {
+                    let k = key_at(node, at);
+                    if k.id != id || k.kind != K_EXT { break; }
+                    let v = val_at(node, at);
+                    let (start, len) = ext_shape(v)?;
+                    let want = index + n as u64;
+                    if k.off + len <= want { at += 1; continue; }
+                    if k.off > want { break; }
+                    let mut j = want - k.off;
+                    while j < len && n < max {
+                        if !each(n, start + j, get_u64(v, 8 + 8 * j as usize)) { return Ok(n); }
+                        n += 1;
+                        j += 1;
+                    }
+                    at += 1;
+                }
+            }
+            if n > before { continue; }
+            // The leaf held only extents that end before `cur`: look it up directly.
+            if let Some((off, len, start)) = self.find_ext(id, cur)? {
+                let mut j = cur - off;
+                while j < len && n < max {
+                    if !each(n, start + j, get_u64(&self.value, 8 + 8 * j as usize)) { return Ok(n); }
+                    n += 1;
+                    j += 1;
+                }
+                continue;
+            }
+            // Format 1 records, one per block.
+            let (got, stopped) = self.walk_legacy(id, cur, max - n, &mut window, |k, b, sum| each(n + k, b, sum))?;
+            n += got;
+            if stopped || got == 0 { return Ok(n); }
+        }
+        Ok(n)
+    }
+    /// Format 1 block records of file `id` from `index`, in order while all present: how
+    /// many it gave, and whether `each` stopped it.
+    fn walk_legacy(&mut self, id: u64, index: u64, max: usize, window: &mut LeafWindow<'_>, mut each: impl FnMut(usize, u64, u64) -> bool) -> Result<(usize, bool)> {
         let until = Key { id, kind: K_BLOCK, off: index.saturating_add(max as u64) };
         let mut n = 0usize;
         while n < max {
             let want = Key { id, kind: K_BLOCK, off: index + n as u64 };
             let root = self.root;
-            let Some((i, mut at)) = self.seek_leaf(root, want, until, 0, &mut window)? else { return Ok(n) };
+            let Some((i, mut at)) = self.seek_leaf(root, want, until, 0, window)? else { return Ok((n, false)) };
             let node = &self.mem.cache[i];
             let c = count(node);
+            let before = n;
             while at < c && n < max {
-                if key_at(node, at) != (Key { id, kind: K_BLOCK, off: index + n as u64 }) { return Ok(n); }
+                if key_at(node, at) != (Key { id, kind: K_BLOCK, off: index + n as u64 }) { return Ok((n, false)); }
                 let v = val_at(node, at);
                 if v.len() < 16 { return Err(Error::Corrupt); }
-                if !each(n, get_u64(v, 0), get_u64(v, 8)) { return Ok(n); }
+                if !each(n, get_u64(v, 0), get_u64(v, 8)) { return Ok((n, true)); }
                 n += 1;
                 at += 1;
             }
+            if n == before { return Ok((n, false)); }
         }
-        Ok(n)
+        Ok((n, false))
     }
 
     // ---- files ----
     fn check(&self) -> Result<()> { if self.poisoned { Err(Error::Poisoned) } else { Ok(()) } }
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.check()?;
+        let edits = self.edits;
         let result = f(self);
         if matches!(result, Err(Error::Io | Error::Corrupt)) { self.poisoned = true; }
+        // An edit that stopped part way may hold blocks nothing names; if this is
+        // committed rather than rolled back, the next mount walks the tree.
+        if result.is_err() && self.edits != edits { self.suspect = true; }
         result
     }
     /// A directory entry names `id` but no inode is stored for it.
@@ -925,7 +1230,9 @@ impl<'a, D: Device> Fs<'a, D> {
         Ok(())
     }
     /// The directory holding the last part of `path`, and that part.
-    fn parent<'p>(&mut self, path: &'p [u8]) -> Result<(u64, &'p [u8])> {
+    fn parent<'p>(&mut self, path: &'p [u8]) -> Result<(u64, &'p [u8])> { self.parent_from(ROOT, path) }
+    /// As `parent`, for a path that starts at the directory `base` instead of the root.
+    fn parent_from<'p>(&mut self, base: u64, path: &'p [u8]) -> Result<(u64, &'p [u8])> {
         let trimmed = trim(path);
         if trimmed.is_empty() { return Err(Error::Name); }
         let (head, name) = match trimmed.iter().rposition(|b| *b == b'/') {
@@ -933,12 +1240,15 @@ impl<'a, D: Device> Fs<'a, D> {
             None => (&trimmed[..0], trimmed),
         };
         Self::valid_name(name)?;
-        let dir = self.walk(head)?;
+        let dir = self.walk_from(base, head)?;
         if self.inode(dir)?.0 != Kind::Dir { return Err(Error::NotDir); }
         Ok((dir, name))
     }
-    fn walk(&mut self, path: &[u8]) -> Result<u64> {
-        let mut at = ROOT;
+    /// The object `path` names from the object `base`. Every part is a plain name
+    /// (`valid_name` refuses `.` and `..`), and there are no links, so the walk only
+    /// goes down: what it finds is `base` or inside it.
+    fn walk_from(&mut self, base: u64, path: &[u8]) -> Result<u64> {
+        let mut at = base;
         for part in trim(path).split(|b| *b == b'/').filter(|p| !p.is_empty()) {
             Self::valid_name(part)?;
             if self.inode(at)?.0 != Kind::Dir { return Err(Error::NotDir); }
@@ -972,8 +1282,9 @@ impl<'a, D: Device> Fs<'a, D> {
             off = next;
         }
     }
-    fn create_at(&mut self, path: &[u8], kind: Kind, now: u64) -> Result<u64> {
-        let (dir, name) = self.parent(path)?;
+    fn create_at(&mut self, path: &[u8], kind: Kind, now: u64) -> Result<u64> { self.create_from(ROOT, path, kind, now) }
+    fn create_from(&mut self, base: u64, path: &[u8], kind: Kind, now: u64) -> Result<u64> {
+        let (dir, name) = self.parent_from(base, path)?;
         if let Some((old, off)) = self.lookup_in(dir, name)? {
             // An entry whose object is gone (a cut-short write left it) is not in the way.
             if !self.dangling(old)? { return Err(Error::Exists); }
@@ -988,9 +1299,20 @@ impl<'a, D: Device> Fs<'a, D> {
     }
     pub fn create(&mut self, path: &[u8], now: u64) -> Result<u64> { self.guarded(|f| f.create_at(path, Kind::File, now)) }
     pub fn mkdir(&mut self, path: &[u8], now: u64) -> Result<u64> { self.guarded(|f| f.create_at(path, Kind::Dir, now)) }
-    pub fn open(&mut self, path: &[u8]) -> Result<Stat> {
-        self.guarded(|f| { let id = f.walk(path)?; let (kind, size, mtime) = f.inode(id)?; Ok(Stat { id, kind, size, mtime }) })
+    pub fn open(&mut self, path: &[u8]) -> Result<Stat> { self.open_in(ROOT, path) }
+    // ---- by object: the same calls from a directory the caller holds by id ----
+    // An id names one object for the filesystem's whole life (`next_id` only grows), so
+    // a path walked from an id cannot be redirected by a rename above it, and reaches
+    // only that directory's contents.
+    /// The object `path` names from `base` (`path` empty: `base` itself).
+    pub fn open_in(&mut self, base: u64, path: &[u8]) -> Result<Stat> {
+        self.guarded(|f| { let id = f.walk_from(base, path)?; let (kind, size, mtime) = f.inode(id)?; Ok(Stat { id, kind, size, mtime }) })
     }
+    pub fn create_in(&mut self, base: u64, path: &[u8], now: u64) -> Result<u64> { self.guarded(|f| f.create_from(base, path, Kind::File, now)) }
+    pub fn mkdir_in(&mut self, base: u64, path: &[u8], now: u64) -> Result<u64> { self.guarded(|f| f.create_from(base, path, Kind::Dir, now)) }
+    /// The directory that would hold `path`'s last part, and that part: what a caller
+    /// checks before it changes an entry.
+    pub fn entry_in<'p>(&mut self, base: u64, path: &'p [u8]) -> Result<(u64, &'p [u8])> { self.guarded(|f| f.parent_from(base, path)) }
     pub fn stat(&mut self, id: u64) -> Result<Stat> {
         self.guarded(|f| { let (kind, size, mtime) = f.inode(id)?; Ok(Stat { id, kind, size, mtime }) })
     }
@@ -1008,7 +1330,7 @@ impl<'a, D: Device> Fs<'a, D> {
             match self.write_step(id, at, &data[done..]) {
                 Ok(n) => { done += n; at += n as u64; }
                 // After progress, a full disk or tree ends the write short; the prefix counts.
-                Err(e) if done > 0 && !matches!(e, Error::Io | Error::Corrupt | Error::Poisoned) => break,
+                Err(e) if done > 0 && !matches!(e, Error::Io | Error::Corrupt | Error::Poisoned) => { self.suspect = true; break }
                 Err(e) => return Err(e),
             }
         }
@@ -1030,6 +1352,16 @@ impl<'a, D: Device> Fs<'a, D> {
             let mut n = 1;
             while n < want && self.take(first + n as u64) { n += 1; }
             self.dev.write_run(first, &data[..n * BLOCK]).map_err(|_| Error::Io)?;
+            if self.v2 {
+                let mut sums = [0u64; EXT_MAX];
+                for (c, chunk) in data[..n * BLOCK].chunks(EXT_MAX * BLOCK).enumerate() {
+                    let m = chunk.len() / BLOCK;
+                    for j in 0..m { sums[j] = checksum(&chunk[j * BLOCK..(j + 1) * BLOCK]); }
+                    let at = (c * EXT_MAX) as u64;
+                    self.map_run(id, index + at, first + at, &sums[..m])?;
+                }
+                return Ok(n * BLOCK);
+            }
             for j in 0..n {
                 let sum = checksum(&data[j * BLOCK..(j + 1) * BLOCK]);
                 self.map_block(id, index + j as u64, first + j as u64, sum)?;
@@ -1047,23 +1379,26 @@ impl<'a, D: Device> Fs<'a, D> {
         // A partial block this transaction already wrote somewhere new is no part of the
         // last commit: write it again where it is. Copying it on every small append left
         // a file written in network-sized pieces with one block kept per 2-4 on disk.
-        if self.fresh_tail == Some((id, index, self.tx)) && self.get(Key { id, kind: K_BLOCK, off: index })? {
-            let block = get_u64(&self.value, 0);
-            if self.fresh_block == block {
-                self.dev.write(block, self.mem.scratch).map_err(|_| Error::Io)?;
-                let mut v = [0u8; 16];
-                put_u64(&mut v, 0, block);
-                put_u64(&mut v, 8, sum);
-                self.insert(Key { id, kind: K_BLOCK, off: index }, &v)?;
-                return Ok(take);
+        if self.fresh_tail == Some((id, index, self.tx)) {
+            if let Some((block, _)) = self.block_at(id, index)? {
+                if self.fresh_block == block {
+                    self.dev.write(block, self.mem.scratch).map_err(|_| Error::Io)?;
+                    self.set_sum(id, index, sum)?;
+                    return Ok(take);
+                }
             }
         }
         let block = self.alloc_data(hint)?;
         self.dev.write(block, self.mem.scratch).map_err(|_| Error::Io)?;
-        self.map_block(id, index, block, sum)?;
+        self.map_one(id, index, block, sum)?;
         if inside + take < BLOCK { (self.fresh_tail, self.fresh_block) = (Some((id, index, self.tx)), block); }
         Ok(take)
     }
+    /// File block `index` is now disk block `block`; what it was before is released.
+    fn map_one(&mut self, id: u64, index: u64, block: u64, sum: u64) -> Result<()> {
+        if self.v2 { self.map_run(id, index, block, &[sum]) } else { self.map_block(id, index, block, sum) }
+    }
+    /// Format 1: one record per block.
     fn map_block(&mut self, id: u64, index: u64, block: u64, sum: u64) -> Result<()> {
         let k = Key { id, kind: K_BLOCK, off: index };
         if self.get(k)? { let old = get_u64(&self.value, 0); self.release(old); }
@@ -1074,8 +1409,7 @@ impl<'a, D: Device> Fs<'a, D> {
     }
     /// Reads a file block into scratch. False if it is a hole.
     fn read_block(&mut self, id: u64, index: u64) -> Result<bool> {
-        if !self.get(Key { id, kind: K_BLOCK, off: index })? { return Ok(false); }
-        let (block, sum) = (get_u64(&self.value, 0), get_u64(&self.value, 8));
+        let Some((block, sum)) = self.block_at(id, index)? else { return Ok(false) };
         self.dev.read_data(block, self.mem.scratch).map_err(|_| Error::Io)?;
         if checksum(&self.mem.scratch[..]) != sum { return Err(Error::Corrupt); }
         Ok(true)
@@ -1218,12 +1552,7 @@ impl<'a, D: Device> Fs<'a, D> {
                     let sum = checksum(&f.mem.scratch[..]);
                     let block = f.alloc()?;
                     f.dev.write(block, f.mem.scratch).map_err(|_| Error::Io)?;
-                    let k = Key { id, kind: K_BLOCK, off: index };
-                    if f.get(k)? { let old = get_u64(&f.value, 0); f.release(old); }
-                    let mut v = [0u8; 16];
-                    put_u64(&mut v, 0, block);
-                    put_u64(&mut v, 8, sum);
-                    f.insert(k, &v)?;
+                    f.map_one(id, index, block, sum)?;
                 }
             }
             f.insert(Key { id, kind: K_INODE, off: 0 }, &encode_inode(Kind::File, size, now))
@@ -1236,21 +1565,14 @@ impl<'a, D: Device> Fs<'a, D> {
             f.insert(Key { id, kind: K_INODE, off: 0 }, &encode_inode(kind, size, mtime))
         })
     }
-    fn drop_blocks(&mut self, id: u64, from: u64) -> Result<()> {
-        loop {
-            let Some(k) = self.seek(Key { id, kind: K_BLOCK, off: from })? else { return Ok(()) };
-            if k.id != id || k.kind != K_BLOCK { return Ok(()); }
-            let old = get_u64(&self.value, 0);
-            self.release(old);
-            self.remove(k)?;
-        }
-    }
+    fn drop_blocks(&mut self, id: u64, from: u64) -> Result<()> { self.punch(id, from, u64::MAX) }
     fn dir_is_empty(&mut self, id: u64) -> Result<bool> {
         Ok(!matches!(self.seek(Key { id, kind: K_DIRENT, off: 0 })?, Some(k) if k.id == id && k.kind == K_DIRENT))
     }
-    pub fn remove_path(&mut self, path: &[u8]) -> Result<()> {
+    pub fn remove_path(&mut self, path: &[u8]) -> Result<()> { self.unlink_in(ROOT, path) }
+    pub fn unlink_in(&mut self, base: u64, path: &[u8]) -> Result<()> {
         self.guarded(|f| {
-            let (dir, name) = f.parent(path)?;
+            let (dir, name) = f.parent_from(base, path)?;
             let (id, off) = f.lookup_in(dir, name)?.ok_or(Error::NotFound)?;
             // A name whose object is gone can still be removed: the name was all that was left.
             if f.dangling(id)? { f.drop_blocks(id, 0)?; return f.drop_entry(dir, off); }
@@ -1265,12 +1587,14 @@ impl<'a, D: Device> Fs<'a, D> {
         })
     }
     /// Atomic at the next commit. A file already at `to` is replaced.
-    pub fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
+    pub fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<()> { self.rename_in(ROOT, from, ROOT, to) }
+    /// `rename`, each path from a directory held by id.
+    pub fn rename_in(&mut self, from_base: u64, from: &[u8], to_base: u64, to: &[u8]) -> Result<()> {
         self.guarded(|f| {
-            let (src_dir, src_name) = f.parent(from)?;
+            let (src_dir, src_name) = f.parent_from(from_base, from)?;
             let (id, src_off) = f.lookup_in(src_dir, src_name)?.ok_or(Error::NotFound)?;
             let (kind, _, _) = f.inode(id)?;
-            let (dst_dir, dst_name) = f.parent(to)?;
+            let (dst_dir, dst_name) = f.parent_from(to_base, to)?;
             if kind == Kind::Dir {
                 // A directory can't move inside itself.
                 let mut at = dst_dir;
@@ -1294,6 +1618,41 @@ impl<'a, D: Device> Fs<'a, D> {
             let _ = src_off;
             f.drop_entry(src_dir, src_off2)?;
             f.add_entry(dst_dir, dst_name, id, kind)
+        })
+    }
+    /// `rename`, except that a file already at `to` is not freed: it moves to `keep`,
+    /// whole and with its id, in the same commit. This is how a save keeps the version it
+    /// replaces without copying a byte. `keep`'s folder must exist and `keep` must be free;
+    /// both are checked before anything changes. Returns whether a file was kept (false:
+    /// nothing was at `to`, and this was a plain rename).
+    pub fn rename_keeping(&mut self, from: &[u8], to: &[u8], keep: &[u8]) -> Result<bool> {
+        self.guarded(|f| {
+            let (src_dir, src_name) = f.parent(from)?;
+            let (id, _) = f.lookup_in(src_dir, src_name)?.ok_or(Error::NotFound)?;
+            if f.inode(id)?.0 != Kind::File { return Err(Error::IsDir); }
+            let (dst_dir, dst_name) = f.parent(to)?;
+            let other = match f.lookup_in(dst_dir, dst_name)? {
+                None => None,
+                Some((other, _)) if other == id => return Ok(false),
+                Some((other, _)) => {
+                    if f.inode(other)?.0 == Kind::Dir { return Err(Error::IsDir); }
+                    Some(other)
+                }
+            };
+            if let Some(other) = other {
+                let (keep_dir, keep_name) = f.parent(keep)?;
+                if f.inode(keep_dir)?.0 != Kind::Dir { return Err(Error::NotDir); }
+                if f.lookup_in(keep_dir, keep_name)?.is_some() { return Err(Error::Exists); }
+                // Each lookup comes after the edit before it: a COW edit may shift a
+                // collision chain.
+                let (_, off) = f.lookup_in(dst_dir, dst_name)?.ok_or(Error::Corrupt)?;
+                f.drop_entry(dst_dir, off)?;
+                f.add_entry(keep_dir, keep_name, other, Kind::File)?;
+            }
+            let (_, src_off) = f.lookup_in(src_dir, src_name)?.ok_or(Error::Corrupt)?;
+            f.drop_entry(src_dir, src_off)?;
+            f.add_entry(dst_dir, dst_name, id, Kind::File)?;
+            Ok(other.is_some())
         })
     }
     /// Move one file only if `from` still names the object the caller inspected.
@@ -1354,17 +1713,21 @@ impl<'a, D: Device> Fs<'a, D> {
         })
     }
     pub fn statfs(&self) -> FsStat { FsStat { total: self.total, free: self.free + self.pending_count, generation: self.generation } }
-    pub fn has_changes(&self) -> bool { self.changed }
+    /// Something for the next commit to write: an edit, or a whole map after an upgrade or
+    /// a walked mount.
+    pub fn has_changes(&self) -> bool { self.changed || (self.v2 && self.map_full) }
 
     /// Makes everything so far durable, all together. Returns once it is.
     pub fn commit(&mut self) -> Result<()> {
         self.check()?;
-        if !self.changed && self.generation != 0 { return Ok(()); }
+        if !self.changed && !(self.v2 && self.map_full) && self.generation != 0 { return Ok(()); }
         let result = self.commit_inner();
         if result.is_err() { self.poisoned = true; }
         result
     }
     fn commit_inner(&mut self) -> Result<()> {
+        // The map goes into the same tree, so it is exactly as whole as the commit.
+        if self.v2 { self.save_map()?; }
         for i in 0..self.mem.slots.len() {
             if self.mem.slots[i].dirty { self.write_slot(i)?; }
         }
@@ -1373,11 +1736,15 @@ impl<'a, D: Device> Fs<'a, D> {
         let b = &mut *self.mem.scratch;
         b.fill(0);
         put_u64(b, 0, MAGIC_SB);
-        put_u64(b, 8, VERSION as u64);
+        put_u64(b, 8, if self.v2 { VERSION } else { VERSION_1 } as u64);
         put_u64(b, 16, generation);
         put_u64(b, 24, self.root);
         put_u64(b, 32, self.next_id);
         put_u64(b, 40, self.total);
+        if self.v2 {
+            let flags = if self.suspect { 0 } else { FLAG_MAP } | if self.misplaced > 0 { FLAG_HEAL } else { 0 };
+            put_u64(b, SB_FLAGS, flags);
+        }
         let sum = checksum(&b[..56]);
         put_u64(b, 56, sum);
         self.dev.write(generation % SB_SLOTS, self.mem.scratch).map_err(|_| Error::Io)?;
@@ -1399,7 +1766,15 @@ impl<'a, D: Device> Fs<'a, D> {
         Ok(())
     }
     /// Forget everything since the last commit, including after an error.
-    pub fn rollback(&mut self) -> Result<()> { self.load() }
+    /// Nothing to forget costs nothing: the reload walks every record on the disk
+    /// (seconds on a full one), and a request refused before it changed anything
+    /// (a name not found, a name taken) is the common case.
+    pub fn rollback(&mut self) -> Result<()> {
+        if !self.changed && !self.poisoned { return Ok(()); }
+        self.load()
+    }
+    /// Tree edits so far. Unchanged across a failed call: that call changed nothing.
+    pub fn edits(&self) -> u64 { self.edits }
     pub fn device(&mut self) -> &mut D { &mut self.dev }
     pub fn into_parts(self) -> (D, Memory<'a>) { (self.dev, self.mem) }
 
@@ -1465,7 +1840,10 @@ impl<'a, D: Device> Fs<'a, D> {
                     let len = { let v = val_at(&f.mem.scratch[..], r); val[..v.len()].copy_from_slice(v); v.len() };
                     if f.get(k)? {
                         // A newer copy is reachable: this one's data block (if not shared) goes.
-                        if k.kind == K_BLOCK && get_u64(&f.value, 0) != get_u64(&val, 0) { f.release(get_u64(&val, 0)); }
+                        if k.kind == K_BLOCK && get_u64(&f.value, 0) != get_u64(&val, 0) { f.release_data(get_u64(&val, 0), 1)?; }
+                        // A stale extent may overlap the newer one: its blocks are left
+                        // for the walk the next mount does instead.
+                        if k.kind == K_EXT { f.suspect = true; }
                         continue;
                     }
                     f.insert(k, &val[..len])?;
@@ -1533,6 +1911,8 @@ impl<'a, D: Device> Fs<'a, D> {
         let (mut nodes, mut data) = (0, 0);
         let mut last = None;
         self.verify_in(root, 0, None, (None, None), &mut last, &mut nodes, &mut data)?;
+        // The saved map is what the commit left in memory.
+        if self.v2 && !self.changed && !self.map_full { self.verify_map()?; }
         Ok((nodes, data))
     }
     fn verify_in(&mut self, block: u64, depth: usize, expect: Option<u8>, range: (Option<Key>, Option<Key>), last: &mut Option<Key>, nodes: &mut u64, data: &mut u64) -> Result<()> {
@@ -1549,10 +1929,25 @@ impl<'a, D: Device> Fs<'a, D> {
             let k = key_at(n, at);
             if lvl == 0 {
                 if last.is_some_and(|l| l >= k) || !in_range(k, range) { return Err(Error::Corrupt); }
+                // Extents of one file do not overlap: the one before ends at or before this.
+                if k.kind == K_EXT && k.id != SPACE {
+                    if let Some(l) = *last {
+                        if l.id == k.id && l.kind == K_EXT { if self.ext_end.get() > k.off { return Err(Error::Corrupt); } }
+                    }
+                }
                 *last = Some(k);
                 if k.kind == K_BLOCK {
                     *data += 1;
                     if !bit(self.mem.used, get_u64(val_at(n, at), 0)) { return Err(Error::Corrupt); }
+                } else if k.kind == K_EXT && k.id != SPACE {
+                    let (start, len) = ext_shape(val_at(n, at))?;
+                    if start < SB_SLOTS || start + len > self.total { return Err(Error::Corrupt); }
+                    for b in start..start + len { if !bit(self.mem.used, b) { return Err(Error::Corrupt); } }
+                    *data += len;
+                    self.ext_end.set(k.off + len);
+                } else if k.id == SPACE && k.kind == K_REF {
+                    let v = val_at(n, at);
+                    if v.len() != 16 || get_u64(v, 0) == 0 || get_u64(v, 8) < 2 { return Err(Error::Corrupt); }
                 }
             } else {
                 let child = child_at(n, at);
@@ -1665,7 +2060,9 @@ mod overwrite_tests {
         let (mut used, mut pending) = (std::vec![0u64; blocks / 64], std::vec![0u64; blocks / 64]);
         let mut scratch = [0u8; BLOCK];
         let memory = Memory { cache: &mut cache, slots: &mut slots, used: &mut used, pending: &mut pending, scratch: &mut scratch };
-        let mut fs = Fs::format(Disk(std::vec![[0; BLOCK]; blocks]), memory).unwrap();
+        // Format 1, one record per block: the tree the x17 /bin refresh broke, big enough
+        // for the separator rules to matter (extents need a far bigger folder for that).
+        let mut fs = Fs::format_version(Disk(std::vec![[0; BLOCK]; blocks]), memory, 1).unwrap();
         fs.mkdir(b"/bin", 0).unwrap();
         let size = |i: usize, round: u64| -> usize { [300_000usize, 1_500_000, 2_700_000, 40_000, 900_000][(i + round as usize) % 5] + i * 1000 };
         let name = |i: usize| std::format!("/bin/prog{:02}", i).into_bytes();
@@ -1717,7 +2114,9 @@ mod overwrite_tests {
         let (mut used, mut pending) = (std::vec![0u64; blocks / 64], std::vec![0u64; blocks / 64]);
         let mut scratch = [0u8; BLOCK];
         let memory = Memory { cache: &mut cache, slots: &mut slots, used: &mut used, pending: &mut pending, scratch: &mut scratch };
-        let mut fs = Fs::format(Disk(std::vec![[0; BLOCK]; blocks]), memory).unwrap();
+        // Format 1, one record per block: the tree the x17 /bin refresh broke, big enough
+        // for the separator rules to matter (extents need a far bigger folder for that).
+        let mut fs = Fs::format_version(Disk(std::vec![[0; BLOCK]; blocks]), memory, 1).unwrap();
         fs.mkdir(b"/bin", 0).unwrap();
         let mut last = std::vec![None::<u64>; 40];
         for round in 0..3u64 {

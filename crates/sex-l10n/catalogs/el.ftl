@@ -1,5 +1,7 @@
 # SexOS system catalogue: Greek.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Γλώσσα
@@ -86,6 +88,8 @@ app-vegavis = Βοηθός ΤΝ
 app-vegavis-search = Βέγκαβις, βοηθός, συνομιλία, ΤΝ
 app-sexport = Εκκινητής παιχνιδιών
 app-sexport-search = Σέξπορτ, παιχνίδια
+app-valentine = Αλληλογραφία
+app-valentine-search = Βαλεντάιν, αλληλογραφία, email
 app-mesh = Παρακολούθηση συστήματος
 app-mesh-search = Μες, εργασίες, διεργασίες
 app-whorl = Κονσόλα ανάκτησης
@@ -114,11 +118,16 @@ setup-password-match = Οι κωδικοί ταιριάζουν.
 setup-phone-title = Σύνδεση με το κινητό
 setup-phone-ready = Σαρώστε τον κωδικό με το { -leeloo } στο κινητό σας.
 setup-phone-soon = Η σύνδεση με { -leeloo } έρχεται σύντομα: σαρώστε έναν κωδικό με το κινητό σας.
-setup-phone-later = Προσθέστε τη αργότερα στους Χρήστες και λογαριασμούς.
+setup-phone-later = Προσθέστε την αργότερα στους Χρήστες και λογαριασμούς.
+setup-phone-scan = Σαρώστε έναν κωδικό με την κάμερα του κινητού για να προσθέσετε το κλειδί πρόσβασής του.
+setup-phone-optional = Προαιρετικό: μπορείτε να το προσθέσετε αργότερα στους Χρήστες και λογαριασμούς.
+setup-phone-added = Το κινητό σας προστέθηκε. Επιλέξτε Σύνδεση με κινητό στην οθόνη κλειδώματος.
+setup-phone-another = Προσθέστε άλλο ένα αργότερα στους Χρήστες και λογαριασμούς.
+setup-phone-add = Προσθήκη κινητού…
 setup-idle-sub = Τι κάνει ο υπολογιστής όταν απομακρύνεστε.
 setup-idle-short = Χαμήλωμα μετά από 5 λεπτά, κλείδωμα μετά από 10, σβήσιμο οθόνης μετά από 15
 setup-idle-long = Χαμήλωμα μετά από 10 λεπτά, κλείδωμα μετά από 15, σβήσιμο οθόνης μετά από 30
-setup-idle-never = Ποτέ χαμήλωμα, κλείδωμα ή σβήσιμο της οθόνης
+setup-idle-never = Η οθόνη να μη χαμηλώνει, να μην κλειδώνει και να μη σβήνει ποτέ
 setup-done-title = Όλα έτοιμα
 setup-done-sub = Όλα αυτά αλλάζουν αργότερα στο { -tatami }.
 setup-done-language = Γλώσσα
@@ -132,3 +141,53 @@ setup-continue-no-password = Συνέχεια χωρίς κωδικό
 setup-banner-title = Ολοκληρώστε τη ρύθμιση του { -brand }
 setup-banner-sub = Η ζώνη ώρας, ο λογαριασμός και το κλείδωμα οθόνης περιμένουν ακόμη.
 setup-banner-button = Συνέχεια ρύθμισης
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = Εμφάνιση
+ui-desktop-widgets = Επιφάνεια εργασίας και γραφικά στοιχεία
+ui-displays = Οθόνες
+ui-sound = Ήχος
+ui-trackpad-mouse = Επιφάνεια αφής και ποντίκι
+ui-keyboard = Πληκτρολόγιο
+ui-language-region = Γλώσσα και περιοχή
+ui-accessibility = Προσβασιμότητα
+ui-lock-screen-power = Οθόνη κλειδώματος και ενέργεια
+ui-users-accounts = Χρήστες και λογαριασμοί
+ui-date-time = Ημερομηνία και ώρα
+ui-privacy-security = Απόρρητο και ασφάλεια
+ui-apps-notifications = Εφαρμογές και ειδοποιήσεις
+ui-storage = Αποθηκευτικός χώρος
+ui-software-update = Ενημέρωση λογισμικού
+ui-about = Πληροφορίες
+ui-trackpad = Επιφάνεια αφής
+ui-scroll-spaces = Κύλιση και χώροι
+ui-mouse = Ποντίκι
+ui-output = Έξοδος
+ui-display = Οθόνη
+ui-night-light = Νυχτερινός φωτισμός
+ui-wallpaper-widgets = Ταπετσαρία και γραφικά στοιχεία
+ui-hot-corners = Ενεργές γωνίες
+ui-text-input = Εισαγωγή κειμένου
+ui-shortcuts = Συντομεύσεις
+ui-the-grafted-system-starts-with = Το μπολιασμένο σύστημα ξεκινά με
+ui-lock-screen = Οθόνη κλειδώματος
+ui-energy = Ενέργεια
+ui-vision = Όραση
+ui-default-apps = Προεπιλεγμένες εφαρμογές
+ui-open-at-login = Άνοιγμα κατά τη σύνδεση
+ui-hide-notifications-from = Απόκρυψη ειδοποιήσεων από
+ui-language = Γλώσσα
+ui-menus-messages-and-apps = Μενού, μηνύματα και εφαρμογές
+ui-formats = Μορφές
+ui-how-dates-times-and-numbers-are-written = Πώς γράφονται οι ημερομηνίες, οι ώρες και οι αριθμοί
+ui-keyboard-layout = Διάταξη πληκτρολογίου
+ui-super-ctrl-space-switches-layouts = Το Super+Ctrl+Space αλλάζει διάταξη
+ui-time-zone = Ζώνη ώρας
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = Οι αλλαγές ισχύουν αμέσως, χωρίς επανεκκίνηση. Οι μεταφράσεις που σημειώνονται ως πρόχειρες ελέγχονται από φυσικούς ομιλητές.
+ui-samples = Δείγματα
+ui-date = Ημερομηνία
+ui-time = Ώρα
+ui-number = Αριθμός
+ui-week-starts-on = Η εβδομάδα ξεκινά

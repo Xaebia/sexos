@@ -111,6 +111,12 @@ pub enum HitTarget {
     QuickLaunch5 = 24,
     /// Sun/moon button on the Accent tile: flips Light and Dark.
     BtnTheme = 25,
+    /// Window layout pill: toggles Auto-Tile vs Float Freely.
+    TileWindowFloat = 26,
+    /// Window title bar pill: toggles Classic (bordered) vs Compact (borderless).
+    TileTitleBars = 27,
+    /// SilkBar auto-hide pill: toggles collapsible top bar vs always visible.
+    TileSilkbarAutohide = 28,
 }
 
 impl HitTarget {
@@ -141,6 +147,9 @@ impl HitTarget {
             23 => Self::QuickLaunch4,
             24 => Self::QuickLaunch5,
             25 => Self::BtnTheme,
+            26 => Self::TileWindowFloat,
+            27 => Self::TileTitleBars,
+            28 => Self::TileSilkbarAutohide,
             _ => Self::Outside,
         }
     }
@@ -209,6 +218,12 @@ pub struct MetaHubState {
     pub charging: bool,
     pub hover_target: u8,
     pub active_drag_slider: DragSlider,
+    /// True = Classic bordered window title bars; false = Compact borderless chrome.
+    pub window_title_bars: bool,
+    /// True = windows float freely; false = auto-tiling.
+    pub windows_float: bool,
+    /// True = SilkBar auto-hides and reveals on top-edge hover for 2.5s.
+    pub silkbar_autohide: bool,
 }
 
 impl MetaHubState {
@@ -242,6 +257,9 @@ impl MetaHubState {
         charging: false,
         hover_target: 0,
         active_drag_slider: DragSlider::None,
+        window_title_bars: true,
+        windows_float: false,
+        silkbar_autohide: false,
     };
 
     /// Clean printable ASCII slice of the connected Wi-Fi SSID (up to 16 bytes).
@@ -318,7 +336,10 @@ impl MetaHubState {
             | ((self.media_playing as u64) << 41)
             | (((self.hover_target & 0x3F) as u64) << 42)
             | (((self.active_drag_slider as u64) & 0x7) << 48)
-            | ((self.bt_available as u64) << 51);
+            | ((self.bt_available as u64) << 51)
+            | ((self.window_title_bars as u64) << 52)
+            | ((self.windows_float as u64) << 53)
+            | ((self.silkbar_autohide as u64) << 54);
         (w, 0, 0)
     }
 }
@@ -380,7 +401,7 @@ impl Receiver {
                     self.current.active_drag_slider = DragSlider::None;
                     return Some(prev.visible);
                 }
-                if (arg0 >> 52) != 0 || (arg0 & 1) == 0 || arg1 != 0 || arg2 != 0 {
+                if (arg0 >> 55) != 0 || (arg0 & 1) == 0 || arg1 != 0 || arg2 != 0 {
                     return None;
                 }
                 let drag = ((arg0 >> 48) & 0x7) as u8;
@@ -393,7 +414,7 @@ impl Receiver {
                 let bars = ((arg0 >> 27) & 0x7) as u8;
                 let space = ((arg0 >> 38) & 0x7) as u8;
                 let hover = ((arg0 >> 42) & 0x3F) as u8;
-                if bright > 100 || vol > 100 || mic > 100 || bars > 4 || space > 4 || hover > 25 {
+                if bright > 100 || vol > 100 || mic > 100 || bars > 4 || space > 4 || hover > 28 {
                     return None;
                 }
                 self.current.visible = true;
@@ -416,6 +437,9 @@ impl Receiver {
                 self.current.hover_target = hover;
                 self.current.active_drag_slider = DragSlider::from_u8(drag);
                 self.current.bt_available = ((arg0 >> 51) & 1) != 0;
+                self.current.window_title_bars = ((arg0 >> 52) & 1) != 0;
+                self.current.windows_float = ((arg0 >> 53) & 1) != 0;
+                self.current.silkbar_autohide = ((arg0 >> 54) & 1) != 0;
                 Some(self.current != prev)
             }
             _ => None,
@@ -437,6 +461,12 @@ pub struct Layout {
     pub btn_theme: Rect,
     pub btn_lock: Rect,
     pub btn_shot: Rect,
+    /// Left pill of the Window Mode row: Auto-Tile vs Float Freely.
+    pub tile_window_float: Rect,
+    /// Middle pill of the Window Mode row: Classic vs Compact title bars.
+    pub tile_title_bars: Rect,
+    /// Right pill of the Window Mode row: SilkBar Auto-Hide vs Always Visible.
+    pub tile_silkbar_autohide: Rect,
     pub slider_brightness: Rect,
     pub volume_pill: Rect,
     pub btn_speaker_mute: Rect,
@@ -557,13 +587,14 @@ impl Layout {
         let hdr_h = if ph < 380 * s { 22 * s } else { 26 * s };
         let gap_y = if ph < 380 * s { 6 * s } else { 9 * s };
         let tile_gap = if pw < 270 * s { 6 * s } else { 8 * s };
+        let win_row_h = if ph < 380 * s { 26 * s } else { 32 * s };
         let slider_h = if ph < 380 * s { 28 * s } else { 34 * s };
         let media_h = if ph < 380 * s { 34 * s } else { 42 * s };
         let dock_h = if ph < 380 * s { 40 * s } else { 48 * s };
-        let fixed_sum = pad_y * 2 + hdr_h + gap_y * 6 + tile_gap * 2 + slider_h * 2 + media_h + dock_h;
+        let fixed_sum = pad_y * 2 + hdr_h + gap_y * 7 + tile_gap * 2 + win_row_h + slider_h * 2 + media_h + dock_h;
         let rem_for_tiles = ph.saturating_sub(fixed_sum);
         // Taller tiles when docked to Spotlight's full height, so the column has no empty foot.
-        let tile_h = (rem_for_tiles / 3).clamp(36 * s, 76 * s);
+        let tile_h = (rem_for_tiles / 3).clamp(28 * s, 72 * s);
 
         let mut cy = py + pad_y;
         let header = (inner_x, cy, inner_w, hdr_h);
@@ -629,6 +660,15 @@ impl Layout {
 
         cy += tile_h * 3 + tile_gap * 2 + gap_y;
 
+        // Window Mode 1x3 Pill Row: Auto-Tile/Float, Classic/Compact Title Bars, SilkBar Auto-Hide.
+        let pill_gap = tile_gap.min(6 * s);
+        let pill_w = inner_w.saturating_sub(pill_gap * 2) / 3;
+        let pill_w_last = inner_w.saturating_sub(pill_w * 2 + pill_gap * 2);
+        let tile_window_float = (inner_x, cy, pill_w, win_row_h);
+        let tile_title_bars = (inner_x + pill_w + pill_gap, cy, pill_w, win_row_h);
+        let tile_silkbar_autohide = (inner_x + (pill_w + pill_gap) * 2, cy, pill_w_last, win_row_h);
+        cy += win_row_h + gap_y;
+
         // Display Brightness Pill Slider.
         let slider_brightness = (inner_x, cy, inner_w, slider_h);
         cy += slider_h + gap_y;
@@ -678,6 +718,9 @@ impl Layout {
             btn_theme,
             btn_lock,
             btn_shot,
+            tile_window_float,
+            tile_title_bars,
+            tile_silkbar_autohide,
             slider_brightness,
             volume_pill,
             btn_speaker_mute,
@@ -732,6 +775,15 @@ impl Layout {
         }
         if rect_contains(self.tile_dnd_toggle, ux, uy) || rect_contains(self.tiles[5], ux, uy) {
             return HitTarget::TileDnd;
+        }
+        if rect_contains(self.tile_window_float, ux, uy) {
+            return HitTarget::TileWindowFloat;
+        }
+        if rect_contains(self.tile_title_bars, ux, uy) {
+            return HitTarget::TileTitleBars;
+        }
+        if rect_contains(self.tile_silkbar_autohide, ux, uy) {
+            return HitTarget::TileSilkbarAutohide;
         }
         if rect_contains(self.slider_brightness, ux, uy) {
             return HitTarget::SliderBrightness;
@@ -806,6 +858,12 @@ pub enum QuickCommand {
     LockScreen,
     Screenshot,
     SwitchSpace(u8),
+    TitleBarsToggle,
+    TitleBarsSet(bool),
+    WindowFloatToggle,
+    WindowFloatSet(bool),
+    SilkbarAutohideToggle,
+    SilkbarAutohideSet(bool),
 }
 
 fn eq_ci(a: &[u8], b: &[u8]) -> bool {
@@ -1008,6 +1066,41 @@ pub fn parse_quick_command(query: &str) -> Option<QuickCommand> {
         }
     }
 
+    if eq_ci(q, b"titlebars") || eq_ci(q, b"title bars") || eq_ci(q, b"topbars") {
+        return Some(QuickCommand::TitleBarsToggle);
+    }
+    if eq_ci(q, b"titlebars on") || eq_ci(q, b"title bars on") || eq_ci(q, b"topbars on") {
+        return Some(QuickCommand::TitleBarsSet(true));
+    }
+    if eq_ci(q, b"titlebars off")
+        || eq_ci(q, b"title bars off")
+        || eq_ci(q, b"topbars off")
+        || eq_ci(q, b"borderless")
+    {
+        return Some(QuickCommand::TitleBarsSet(false));
+    }
+    if eq_ci(q, b"window float") || eq_ci(q, b"windows float") || eq_ci(q, b"float windows") {
+        return Some(QuickCommand::WindowFloatSet(true));
+    }
+    if eq_ci(q, b"window tile") || eq_ci(q, b"windows tile") || eq_ci(q, b"tile windows") {
+        return Some(QuickCommand::WindowFloatSet(false));
+    }
+    if eq_ci(q, b"silkbar") || eq_ci(q, b"autohide") || eq_ci(q, b"auto-hide")
+        || eq_ci(q, b"auto hide") || eq_ci(q, b"silkbar autohide") || eq_ci(q, b"bar autohide")
+    {
+        return Some(QuickCommand::SilkbarAutohideToggle);
+    }
+    if eq_ci(q, b"autohide on") || eq_ci(q, b"silkbar hide") || eq_ci(q, b"hide bar")
+        || eq_ci(q, b"hide silkbar") || eq_ci(q, b"collapse bar") || eq_ci(q, b"collapse silkbar")
+    {
+        return Some(QuickCommand::SilkbarAutohideSet(true));
+    }
+    if eq_ci(q, b"autohide off") || eq_ci(q, b"silkbar show") || eq_ci(q, b"show bar")
+        || eq_ci(q, b"show silkbar") || eq_ci(q, b"pin bar") || eq_ci(q, b"pin silkbar")
+    {
+        return Some(QuickCommand::SilkbarAutohideSet(false));
+    }
+
     None
 }
 
@@ -1080,6 +1173,15 @@ pub fn format_quick_command(cmd: QuickCommand, out: &mut [u8; 48]) -> usize {
             push_u8(out, &mut n, b"Switch Space ");
             push_u8(out, &mut n, &[b'1' + idx.min(4)]);
         }
+        QuickCommand::TitleBarsToggle => push_u8(out, &mut n, b"Toggle Window Title Bars"),
+        QuickCommand::TitleBarsSet(true) => push_u8(out, &mut n, b"Title Bars: Classic"),
+        QuickCommand::TitleBarsSet(false) => push_u8(out, &mut n, b"Title Bars: Compact"),
+        QuickCommand::WindowFloatToggle => push_u8(out, &mut n, b"Toggle Window Float / Tile"),
+        QuickCommand::WindowFloatSet(true) => push_u8(out, &mut n, b"Windows: Float Freely"),
+        QuickCommand::WindowFloatSet(false) => push_u8(out, &mut n, b"Windows: Auto-Tile"),
+        QuickCommand::SilkbarAutohideToggle => push_u8(out, &mut n, b"Toggle SilkBar Auto-Hide"),
+        QuickCommand::SilkbarAutohideSet(true) => push_u8(out, &mut n, b"SilkBar: Auto-Hide"),
+        QuickCommand::SilkbarAutohideSet(false) => push_u8(out, &mut n, b"SilkBar: Always Visible"),
     }
     n
 }
@@ -1100,6 +1202,15 @@ pub const fn quick_command_keywords(cmd: QuickCommand) -> &'static str {
         QuickCommand::LockScreen => "lock screen",
         QuickCommand::Screenshot => "shot snip screenshot",
         QuickCommand::SwitchSpace(_) => "space workspace desktop",
+        QuickCommand::TitleBarsToggle | QuickCommand::TitleBarsSet(_) => {
+            "titlebars title bars topbars classic compact bordered borderless chrome"
+        }
+        QuickCommand::WindowFloatToggle | QuickCommand::WindowFloatSet(_) => {
+            "window windows float floating tile tiling freely"
+        }
+        QuickCommand::SilkbarAutohideToggle | QuickCommand::SilkbarAutohideSet(_) => {
+            "silkbar bar topbar panel autohide auto-hide collapse hide pin"
+        }
     }
 }
 

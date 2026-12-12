@@ -9,6 +9,7 @@
 use crate::{args, console, net, path};
 use core::ffi::{c_char, CStr};
 use sex_app::files::direct as files;
+use sex_app::files::direct::handle::{self as h, Handle};
 use sex_pdx::fs as w;
 use std::os::hermit::hermit_abi::{self as abi, errno, dirent64, stat, timespec, Tid};
 use std::sync::{Arc, Mutex};
@@ -363,10 +364,13 @@ enum Open {
     File(Arc<OpenFile>),
     /// A socket, shared by its duplicates.
     Socket(Arc<net::Sock>),
-    Dir { entries: Vec<files::Entry>, given: bool },
+    /// A folder, shared by its duplicates.
+    Dir(Arc<OpenDir>),
     /// One end of a pipe inside this program (`std::io::pipe`, `pipe`), shared by its
     /// duplicates: the end closes with the last of them.
     Pipe(Arc<PipeEnd>),
+    /// An `eventfd` (mio's waker), shared by its duplicates.
+    Event(Arc<crate::net_ready::EventFd>),
 }
 
 /// A pipe inside this program: what was written and not yet read, and how many ends
@@ -383,6 +387,8 @@ impl Drop for PipeEnd {
     fn drop(&mut self) {
         let count = if self.write { &self.pipe.writers } else { &self.pipe.readers };
         count.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+        // A poller waiting on the other end sees the end (or the room) at once.
+        crate::net_ready::BELL.ring();
     }
 }
 impl PipeEnd {
@@ -414,6 +420,7 @@ impl PipeEnd {
             let n = (data.len() - done).min(PIPE_BYTES.saturating_sub(bytes.len()));
             bytes.extend(&data[done..done + n]);
             drop(bytes);
+            if n > 0 { crate::net_ready::BELL.ring(); }
             done += n;
             if n == 0 { round += 1; sex_app::thread::pause(round); } else { round = 0; }
         }
@@ -458,9 +465,11 @@ pub(crate) fn read_ready(fd: i32, out: &mut [u8]) -> Option<usize> {
     }
 }
 
+/// An open file is a handle Files gave this run (`sex_pdx::fs::OPEN`): it names the
+/// file itself, so it goes on reading and writing that file when the file, or a
+/// folder above it, is renamed.
 struct OpenFile {
-    /// Where the file is now: a rename by this program moves it along (`sys_rename`).
-    path: Mutex<Vec<u8>>,
+    handle: Handle,
     /// This open file's name for Files' advisory locks, and whether it holds one.
     token: u64,
     locked: core::sync::atomic::AtomicBool,
@@ -472,18 +481,34 @@ struct OpenFile {
     pos: Mutex<u64>,
 }
 impl OpenFile {
-    fn new(path: Vec<u8>, read: bool, write: bool, append: bool) -> Self {
+    fn new(handle: Handle, read: bool, write: bool, append: bool) -> Self {
         static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
         let token = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        Self { path: Mutex::new(path), token, locked: false.into(), read, write, append, pos: Mutex::new(0) }
+        Self { handle, token, locked: false.into(), read, write, append, pos: Mutex::new(0) }
     }
     fn pos(&self) -> std::sync::MutexGuard<'_, u64> { self.pos.lock().unwrap_or_else(|e| e.into_inner()) }
-    fn path(&self) -> Vec<u8> { self.path.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 }
 /// Closing the last descriptor of an open file gives up its lock, as `flock` has it.
 impl Drop for OpenFile {
     fn drop(&mut self) {
-        if *self.locked.get_mut() { let _ = files::lock(&self.path(), self.token, w::LOCK_RELEASE); }
+        if *self.locked.get_mut() { let _ = self.handle.lock(self.token, w::LOCK_RELEASE); }
+    }
+}
+/// An open folder: a handle too. Paths given with it (`openat` and the like) are
+/// walked down from the folder itself and cannot leave it.
+struct OpenDir {
+    handle: Handle,
+    /// What the handle may be used for; what is opened through it asks for no more.
+    rights: u64,
+    listing: Mutex<Listing>,
+}
+#[derive(Default)]
+struct Listing { entries: Option<Vec<files::Entry>>, given: bool }
+fn dir(fd: i32) -> Result<Arc<OpenDir>, i32> {
+    match table().get(fd as usize) {
+        Some(Some(Open::Dir(d))) => Ok(d.clone()),
+        Some(Some(_)) => Err(-errno::ENOTDIR),
+        _ => Err(-errno::EBADF),
     }
 }
 fn file(fd: i32) -> Result<Arc<OpenFile>, i32> {
@@ -496,7 +521,7 @@ fn file(fd: i32) -> Result<Arc<OpenFile>, i32> {
 
 /// How long the open file `fd` is now.
 pub(crate) fn file_len(fd: i32) -> Result<u64, i32> {
-    files::stat(&file(fd)?.path()).map(|st| st.size).map_err(errno_of)
+    file(fd)?.handle.stat().map(|st| st.size).map_err(errno_of)
 }
 
 /// Open descriptors; 0, 1 and 2 are the console.
@@ -522,6 +547,10 @@ fn errno_of(e: sex_app::files::Error) -> i32 {
         w::NOT_FOUND => errno::ENOENT, w::EXISTS => errno::EEXIST, w::NOT_DIR => errno::ENOTDIR,
         w::IS_DIR => errno::EISDIR, w::NOT_EMPTY => errno::ENOTEMPTY, w::NAME => errno::ENAMETOOLONG,
         w::NO_SPACE => errno::ENOSPC, w::DENIED => errno::EACCES, w::INVALID => errno::EINVAL,
+        w::TOO_MANY => errno::EMFILE, w::OTHER_DISK => errno::EXDEV, w::READ_ONLY => errno::EROFS,
+        // The descriptor is this run's still, but what it named is gone from under it:
+        // its volume was ejected or locked, or Files itself restarted.
+        w::BAD_HANDLE => errno::ESTALE,
         _ => errno::EIO,
     }
 }
@@ -546,27 +575,35 @@ fn fill_stat(st: &files::Stat, out: *mut stat) {
     unsafe { *out = s; }
 }
 
+/// Opens `p` from the folder `from` (None: as the program names paths), in one request
+/// to Files: the look, the create and the cut cannot be split by another program.
+fn open_from(from: Option<&OpenDir>, p: &[u8], flags: i32) -> i32 {
+    let access = flags & 0o3;
+    let (read, write) = (access != abi::O_WRONLY, access != abi::O_RDONLY);
+    let limit = from.map_or(h::RIGHTS, |d| d.rights);
+    let folder = flags & abi::O_DIRECTORY != 0;
+    let mut ask = if folder { h::DIR | limit } else { (if read { h::READ } else { 0 }) | if write { h::WRITE | h::FILE } else { 0 } };
+    if !folder && flags & abi::O_CREAT != 0 { ask |= h::CREATE | if flags & abi::O_EXCL != 0 { h::EXCL } else { 0 }; }
+    if !folder && flags & abi::O_TRUNC != 0 && write { ask |= h::TRUNC; }
+    let opened = match from { Some(d) => d.handle.open_at(p, ask), None => Handle::open(p, ask) };
+    match opened {
+        Ok((handle, st)) if st.dir => {
+            // A folder opened without O_DIRECTORY (to read): held with all it may have,
+            // as one opened with it is, so `openat` through it can write.
+            let (handle, rights) = if folder { (handle, limit) } else {
+                match handle.open_at(b"", h::DIR | limit) { Ok((all, _)) => (all, limit), Err(_) => (handle, h::READ) }
+            };
+            insert(Open::Dir(Arc::new(OpenDir { handle, rights, listing: Mutex::default() })))
+        }
+        Ok((handle, _)) => insert(Open::File(Arc::new(OpenFile::new(handle, read, write, flags & abi::O_APPEND != 0)))),
+        Err(e) => errno_of(e),
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn sys_open(name: *const c_char, flags: i32, _mode: i32) -> i32 {
     let p = match unsafe { resolve(name) } { Ok(p) => p, Err(e) => return e };
-    let access = flags & 0o3;
-    let (read, write) = (access != abi::O_WRONLY, access != abi::O_RDONLY);
-    let found = files::stat(&p);
-    if flags & abi::O_DIRECTORY != 0 {
-        return match found {
-            Ok(st) if st.dir => match files::list(&p) { Ok(entries) => insert(Open::Dir { entries, given: false }), Err(e) => errno_of(e) },
-            Ok(_) => -errno::ENOTDIR,
-            Err(e) => errno_of(e),
-        };
-    }
-    match found {
-        Ok(_) if flags & abi::O_CREAT != 0 && flags & abi::O_EXCL != 0 => return -errno::EEXIST,
-        Ok(st) if st.dir => return if write { -errno::EISDIR } else { -errno::EISDIR },
-        Ok(_) => if flags & abi::O_TRUNC != 0 && write { if let Err(e) = files::truncate(&p, 0) { return errno_of(e); } },
-        Err(w::NOT_FOUND) if flags & abi::O_CREAT != 0 => if let Err(e) = files::create(&p) { return errno_of(e); },
-        Err(e) => return errno_of(e),
-    }
-    insert(Open::File(Arc::new(OpenFile::new(p, read, write, flags & abi::O_APPEND != 0))))
+    open_from(None, &p, flags)
 }
 
 #[no_mangle]
@@ -574,11 +611,14 @@ pub unsafe extern "C" fn sys_opendir(name: *const c_char) -> i32 { unsafe { sys_
 
 #[no_mangle]
 pub extern "C" fn sys_close(fd: i32) -> i32 {
-    let mut t = table();
-    match t.get_mut(fd as usize) {
-        Some(slot @ Some(_)) => { *slot = None; 0 }
-        _ => -errno::EBADF,
-    }
+    // Taken out under the lock, dropped after it: closing the last descriptor of a
+    // file or folder tells Files, and that must not hold up other descriptors.
+    let closed = match table().get_mut(fd as usize) {
+        Some(slot @ Some(_)) => slot.take(),
+        _ => return failed(-errno::EBADF),
+    };
+    drop(closed);
+    0
 }
 
 #[no_mangle]
@@ -589,14 +629,15 @@ pub unsafe extern "C" fn sys_read(fd: i32, buf: *mut u8, len: usize) -> isize {
         match t.get(fd as usize) {
             Some(Some(Open::Console(0))) => None,
             Some(Some(Open::File(f))) if f.read => Some(f.clone()),
-            Some(Some(Open::Socket(s))) => { let s = s.clone(); drop(t); return net::recv(&s, out, false); }
-            Some(Some(Open::Pipe(p))) => { let p = p.clone(); drop(t); return p.read(out); }
-            _ => return -errno::EBADF as isize,
+            Some(Some(Open::Socket(s))) => { let s = s.clone(); drop(t); return failed(net::recv(&s, out, false)); }
+            Some(Some(Open::Pipe(p))) => { let p = p.clone(); drop(t); return failed(p.read(out)); }
+            Some(Some(Open::Event(e))) => { let e = e.clone(); drop(t); return failed(event_read(&e, out)); }
+            _ => return failed(-errno::EBADF as isize),
         }
     };
     let Some(f) = f else { return console::read(out) as isize };
     let mut pos = f.pos();
-    match files::read_at(&f.path(), *pos, out) {
+    match f.handle.read_at(*pos, out) {
         Ok(n) => { *pos += n as u64; n as isize }
         Err(e) => errno_of(e) as isize,
     }
@@ -610,17 +651,17 @@ pub unsafe extern "C" fn sys_write(fd: i32, buf: *const u8, len: usize) -> isize
         match t.get(fd as usize) {
             Some(Some(Open::Console(n @ (1 | 2)))) => { let n = *n; drop(t); console::write(n - 1, data); return len as isize; }
             Some(Some(Open::File(f))) if f.write => f.clone(),
-            Some(Some(Open::Socket(s))) => { let s = s.clone(); drop(t); return net::send(&s, data); }
-            Some(Some(Open::Pipe(p))) => { let p = p.clone(); drop(t); return p.write(data); }
-            _ => return -errno::EBADF as isize,
+            Some(Some(Open::Socket(s))) => { let s = s.clone(); drop(t); return failed(net::send(&s, data)); }
+            Some(Some(Open::Pipe(p))) => { let p = p.clone(); drop(t); return failed(p.write(data)); }
+            Some(Some(Open::Event(e))) => { let e = e.clone(); drop(t); return failed(event_write(&e, data)); }
+            _ => return failed(-errno::EBADF as isize),
         }
     };
     // Appends from two descriptors of one file still race on the end; within one open
     // file the position lock orders them.
     let mut pos = f.pos();
-    let path = f.path();
-    let at = if f.append { match files::stat(&path) { Ok(st) => st.size, Err(e) => return errno_of(e) as isize } } else { *pos };
-    match files::write_at(&path, at, data) {
+    let at = if f.append { match f.handle.stat() { Ok(st) => st.size, Err(e) => return errno_of(e) as isize } } else { *pos };
+    match f.handle.write_at(at, data) {
         Ok(0) if !data.is_empty() => -errno::ENOSPC as isize,
         Ok(n) => { *pos = at + n as u64; n as isize }
         Err(e) => errno_of(e) as isize,
@@ -657,7 +698,7 @@ pub extern "C" fn sys_lseek(fd: i32, offset: isize, whence: i32) -> isize {
     let base = match whence {
         abi::SEEK_SET => 0i64,
         abi::SEEK_CUR => *pos as i64,
-        abi::SEEK_END => match files::stat(&f.path()) { Ok(st) => st.size as i64, Err(e) => return errno_of(e) as isize },
+        abi::SEEK_END => match f.handle.stat() { Ok(st) => st.size as i64, Err(e) => return errno_of(e) as isize },
         _ => return -errno::EINVAL as isize,
     };
     let to = base + offset as i64;
@@ -668,22 +709,22 @@ pub extern "C" fn sys_lseek(fd: i32, offset: isize, whence: i32) -> isize {
 
 #[no_mangle]
 pub unsafe extern "C" fn sys_fstat(fd: i32, out: *mut stat) -> i32 {
-    let path = match table().get(fd as usize) {
-        Some(Some(Open::File(f))) => f.path(),
+    let held = match table().get(fd as usize) {
+        Some(Some(Open::File(f))) => Ok(f.clone()),
+        Some(Some(Open::Dir(d))) => Err(d.clone()),
         Some(Some(Open::Console(_))) => {
             let mut s: stat = unsafe { core::mem::zeroed() };
             s.st_mode = abi::S_IFCHR | 0o620;
             unsafe { *out = s; }
             return 0;
         }
-        Some(Some(Open::Dir { .. })) => { fill_stat(&files::Stat { dir: true, ..Default::default() }, out); return 0; }
         Some(Some(Open::Socket(_))) => {
             let mut s: stat = unsafe { core::mem::zeroed() };
             s.st_mode = abi::S_IFSOCK | 0o777;
             unsafe { *out = s; }
             return 0;
         }
-        Some(Some(Open::Pipe(_))) => {
+        Some(Some(Open::Pipe(_) | Open::Event(_))) => {
             let mut s: stat = unsafe { core::mem::zeroed() };
             s.st_mode = abi::S_IFIFO | 0o600;
             unsafe { *out = s; }
@@ -691,7 +732,8 @@ pub unsafe extern "C" fn sys_fstat(fd: i32, out: *mut stat) -> i32 {
         }
         _ => return -errno::EBADF,
     };
-    match files::stat(&path) { Ok(st) => { fill_stat(&st, out); 0 } Err(e) => errno_of(e) }
+    // Asked after the descriptor table is let go.
+    match match held { Ok(f) => f.handle.stat(), Err(d) => d.handle.stat() } { Ok(st) => { fill_stat(&st, out); 0 } Err(e) => errno_of(e) }
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_stat(name: *const c_char, out: *mut stat) -> i32 {
@@ -704,9 +746,14 @@ pub unsafe extern "C" fn sys_lstat(name: *const c_char, out: *mut stat) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn sys_getdents64(fd: i32, dirp: *mut dirent64, count: usize) -> i64 {
-    let mut t = table();
-    let Some(Some(Open::Dir { entries, given })) = t.get_mut(fd as usize) else { return -errno::EBADF as i64 };
-    if *given { return 0; }
+    let d = match dir(fd) { Ok(d) => d, Err(_) => return -errno::EBADF as i64 };
+    let mut listing = d.listing.lock().unwrap_or_else(|e| e.into_inner());
+    if listing.given { return 0; }
+    // Listed when first read, through the handle: the folder itself, wherever it is now.
+    if listing.entries.is_none() {
+        match d.handle.list_at(b"") { Ok(entries) => listing.entries = Some(entries), Err(e) => return errno_of(e) as i64 }
+    }
+    let entries = listing.entries.as_deref().unwrap_or(&[]);
     let name_at = core::mem::offset_of!(dirent64, d_name);
     let need: usize = entries.iter().map(|e| (name_at + e.name.len() + 1).next_multiple_of(8)).sum();
     if need > count { return -errno::EINVAL as i64; }
@@ -725,7 +772,7 @@ pub unsafe extern "C" fn sys_getdents64(fd: i32, dirp: *mut dirent64, count: usi
         }
         at += len;
     }
-    *given = true;
+    listing.given = true;
     at as i64
 }
 
@@ -749,20 +796,8 @@ pub unsafe extern "C" fn sys_rmdir(name: *const c_char) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn sys_rename(from: *const c_char, to: *const c_char) -> i32 {
     let (a, b) = match unsafe { (resolve(from), resolve(to)) } { (Ok(a), Ok(b)) => (a, b), (Err(e), _) | (_, Err(e)) => return e };
-    if let Err(e) = files::rename(&a, &b) { return errno_of(e); }
-    // Files this program has open move with their names, as open files do: a build
-    // tool writes a temporary file, renames it into place and only then closes it.
-    for open in table().iter().flatten() {
-        let Open::File(f) = open else { continue };
-        let mut path = f.path.lock().unwrap_or_else(|e| e.into_inner());
-        if *path == a { *path = b.clone(); }
-        else if path.len() > a.len() && path.starts_with(&a) && path[a.len()] == b'/' {
-            let mut moved = b.clone();
-            moved.extend_from_slice(&path[a.len()..]);
-            *path = moved;
-        }
-    }
-    0
+    // Open files and folders are handles: they follow the rename by themselves.
+    files::rename(&a, &b).map_or_else(errno_of, |_| 0)
 }
 
 /// Sets when the file or folder at `name` was last modified (`File::set_modified`,
@@ -776,7 +811,7 @@ pub unsafe extern "C" fn sys_sexos_set_mtime(name: *const c_char, seconds: i64) 
 #[no_mangle]
 pub extern "C" fn sys_sexos_fset_mtime(fd: i32, seconds: i64) -> i32 {
     let f = match file(fd) { Ok(f) => f, Err(e) => return e };
-    files::set_modified(&f.path(), seconds.max(0) as u64).map_or_else(errno_of, |_| 0)
+    f.handle.set_modified(seconds.max(0) as u64).map_or_else(errno_of, |_| 0)
 }
 
 /// `flock`'s operations, with Linux's numbers.
@@ -795,7 +830,7 @@ pub extern "C" fn sys_sexos_flock(fd: i32, op: i32) -> i32 {
     use core::sync::atomic::Ordering::Release;
     let kind = match op & !LOCK_NB {
         LOCK_UN => {
-            let r = files::lock(&f.path(), f.token, w::LOCK_RELEASE).map_or_else(errno_of, |_| 0);
+            let r = f.handle.lock(f.token, w::LOCK_RELEASE).map_or_else(errno_of, |_| 0);
             if r == 0 { f.locked.store(false, Release); }
             return r;
         }
@@ -805,7 +840,7 @@ pub extern "C" fn sys_sexos_flock(fd: i32, op: i32) -> i32 {
     };
     let mut wait = 1u64;
     loop {
-        match files::lock(&f.path(), f.token, kind) {
+        match f.handle.lock(f.token, kind) {
             Ok(()) => { f.locked.store(true, Release); return 0; }
             Err(w::LOCKED) if op & LOCK_NB != 0 => return -errno::EAGAIN,
             Err(w::LOCKED) => { console::interrupt_point(); sleep_ms(wait); wait = (wait * 2).min(50); }
@@ -831,6 +866,87 @@ pub unsafe extern "C" fn sys_sexos_canonical(name: *const c_char, out: *mut u8, 
     unsafe { core::ptr::copy_nonoverlapping(shown.as_ptr(), out, shown.len()); *out.add(shown.len()) = 0; }
     shown.len() as isize
 }
+
+// Paths from an open folder (`openat` and its family), for the C library. The folder
+// is a handle, so the path is walked from the folder itself: a rename above it changes
+// nothing, and `..` cannot climb out of it (EACCES). An absolute path (`/`, `@/`), or
+// `AT_FDCWD` for the folder, means the path alone, as the plain call takes it.
+
+/// The names in the open folder `fd`, asked of Files now (`sex_std::fs::Dir::names`).
+pub(crate) fn names_in(fd: i32) -> Result<Vec<String>, i32> {
+    let d = dir(fd)?;
+    d.handle.list_at(b"").map(|all| all.into_iter().map(|e| String::from_utf8_lossy(&e.name).into_owned()).collect()).map_err(errno_of)
+}
+
+pub const AT_FDCWD: i32 = -100;
+pub const AT_REMOVEDIR: i32 = 0x200;
+
+/// `name` cleaned for a walk down from a folder: `.` drops out, `x/..` cancels, and a
+/// `..` with nothing before it is refused.
+fn below(name: &[u8]) -> Result<Vec<u8>, i32> {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in name.split(|b| *b == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => if parts.pop().is_none() { return Err(-errno::EACCES); },
+            p => parts.push(p),
+        }
+    }
+    Ok(parts.join(&b'/'))
+}
+/// Where an `*at` call's path starts, and the path from there.
+unsafe fn at(dirfd: i32, name: *const c_char) -> Result<(Option<Arc<OpenDir>>, Vec<u8>), i32> {
+    if name.is_null() { return Err(-errno::EFAULT); }
+    let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+    if dirfd == AT_FDCWD || bytes.first() == Some(&b'/') || bytes.starts_with(b"@/") || bytes == b"@" {
+        return Ok((None, unsafe { resolve(name) }?));
+    }
+    Ok((Some(dir(dirfd)?), below(bytes)?))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sys_openat(dirfd: i32, name: *const c_char, flags: i32, _mode: i32) -> i32 {
+    match unsafe { at(dirfd, name) } { Ok((from, p)) => open_from(from.as_deref(), &p, flags), Err(e) => e }
+}
+#[no_mangle]
+pub unsafe extern "C" fn sys_mkdirat(dirfd: i32, name: *const c_char, _mode: u32) -> i32 {
+    match unsafe { at(dirfd, name) } {
+        Ok((Some(d), p)) => d.handle.mkdir_at(&p).map_or_else(errno_of, |_| 0),
+        Ok((None, p)) => files::mkdir(&p).map_or_else(errno_of, |_| 0),
+        Err(e) => e,
+    }
+}
+/// `flags` with `AT_REMOVEDIR` removes an empty folder, without it a file; Files checks
+/// which it is as it removes it.
+#[no_mangle]
+pub unsafe extern "C" fn sys_unlinkat(dirfd: i32, name: *const c_char, flags: i32) -> i32 {
+    let folder = flags & AT_REMOVEDIR != 0;
+    match unsafe { at(dirfd, name) } {
+        Ok((Some(d), p)) => d.handle.remove_at(&p, if folder { h::DIR } else { h::FILE }).map_or_else(errno_of, |_| 0),
+        Ok((None, p)) => match files::stat(&p) {
+            Ok(st) if st.dir != folder => if folder { -errno::ENOTDIR } else { -errno::EISDIR },
+            Ok(_) => files::remove(&p).map_or_else(errno_of, |_| 0),
+            Err(e) => errno_of(e),
+        },
+        Err(e) => e,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn sys_fstatat(dirfd: i32, name: *const c_char, out: *mut stat, _flags: i32) -> i32 {
+    let st = match unsafe { at(dirfd, name) } {
+        Ok((Some(d), p)) => d.handle.stat_at(&p),
+        Ok((None, p)) if p.is_empty() => Ok(files::Stat { dir: true, ..Default::default() }),
+        Ok((None, p)) => files::stat(&p),
+        Err(e) => return e,
+    };
+    match st { Ok(st) => { fill_stat(&st, out); 0 } Err(e) => errno_of(e) }
+}
+#[no_mangle]
+pub unsafe extern "C" fn sys_renameat(from_fd: i32, from: *const c_char, to_fd: i32, to: *const c_char) -> i32 {
+    let ((a_dir, a), (b_dir, b)) = match unsafe { (at(from_fd, from), at(to_fd, to)) } { (Ok(a), Ok(b)) => (a, b), (Err(e), _) | (_, Err(e)) => return e };
+    if a_dir.is_none() && b_dir.is_none() { return files::rename(&a, &b).map_or_else(errno_of, |_| 0); }
+    h::rename(a_dir.as_ref().map(|d| &d.handle), &a, b_dir.as_ref().map(|d| &d.handle), &b).map_or_else(errno_of, |_| 0)
+}
 /// Makes everything the program wrote durable (Files commits all of it at once).
 #[no_mangle]
 pub extern "C" fn sys_fsync(fd: i32) -> i32 {
@@ -841,7 +957,7 @@ pub extern "C" fn sys_fsync(fd: i32) -> i32 {
 pub extern "C" fn sys_ftruncate(fd: i32, size: i64) -> i32 {
     if size < 0 { return -errno::EINVAL; }
     let f = match file(fd) { Ok(f) if f.write => f, Ok(_) => return -errno::EINVAL, Err(e) => return e };
-    files::truncate(&f.path(), size as u64).map_or_else(errno_of, |_| 0)
+    f.handle.truncate(size as u64).map_or_else(errno_of, |_| 0)
 }
 
 /// Reads at `offset` without moving the descriptor's position (`pread`). Asking for
@@ -852,7 +968,7 @@ pub unsafe extern "C" fn sys_pread(fd: i32, buf: *mut u8, len: usize, offset: i6
     let f = match file(fd) { Ok(f) if f.read => f, Ok(_) => return -errno::EBADF as isize, Err(e) => return if e == -errno::EINVAL { -errno::ESPIPE as isize } else { e as isize } };
     if len == 0 { return 0; }
     let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-    files::read_at(&f.path(), offset as u64, out).map_or_else(|e| errno_of(e) as isize, |n| n as isize)
+    f.handle.read_at(offset as u64, out).map_or_else(|e| errno_of(e) as isize, |n| n as isize)
 }
 /// Writes at `offset` without moving the descriptor's position (`pwrite`). Writing
 /// nothing checks only that the descriptor is a file open for writing.
@@ -862,7 +978,7 @@ pub unsafe extern "C" fn sys_pwrite(fd: i32, buf: *const u8, len: usize, offset:
     let f = match file(fd) { Ok(f) if f.write => f, Ok(_) => return -errno::EBADF as isize, Err(e) => return if e == -errno::EINVAL { -errno::ESPIPE as isize } else { e as isize } };
     if len == 0 { return 0; }
     let data = unsafe { core::slice::from_raw_parts(buf, len) };
-    match files::write_at(&f.path(), offset as u64, data) {
+    match f.handle.write_at(offset as u64, data) {
         Ok(0) if !data.is_empty() => -errno::ENOSPC as isize,
         Ok(n) => n as isize,
         Err(e) => errno_of(e) as isize,
@@ -889,8 +1005,9 @@ pub extern "C" fn sys_dup(fd: i32) -> i32 {
         Some(Some(Open::File(f))) => Open::File(f.clone()),
         Some(Some(Open::Socket(s))) => Open::Socket(s.clone()),
         Some(Some(Open::Pipe(p))) => Open::Pipe(p.clone()),
-        Some(Some(Open::Dir { entries, given })) => Open::Dir { entries: entries.clone(), given: *given },
-        _ => return -errno::EBADF,
+        Some(Some(Open::Event(e))) => Open::Event(e.clone()),
+        Some(Some(Open::Dir(d))) => Open::Dir(d.clone()),
+        _ => return failed(-errno::EBADF),
     };
     insert(copy)
 }
@@ -913,12 +1030,19 @@ pub extern "C" fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
         }
         return d;
     }
+    if let Some(Some(Open::Event(e))) = table().get(fd as usize) {
+        return match cmd {
+            abi::F_GETFL => if e.nonblocking() { abi::O_NONBLOCK } else { 0 },
+            abi::F_SETFL => { e.set_nonblocking(arg & abi::O_NONBLOCK != 0); 0 }
+            _ => 0,
+        };
+    }
     let entry = table().get(fd as usize).map(|o| o.as_ref().map(|o| match o { Open::Socket(s) => Some(s.clone()), _ => None }));
     match (entry, cmd) {
         (Some(Some(Some(s))), abi::F_GETFL) => if net::nonblocking(&s) { abi::O_NONBLOCK } else { 0 },
         (Some(Some(Some(s))), abi::F_SETFL) => { net::set_nonblocking(&s, arg & abi::O_NONBLOCK != 0); 0 }
         (Some(Some(_)), _) => 0,
-        _ => -errno::EBADF,
+        _ => failed(-errno::EBADF),
     }
 }
 
@@ -940,11 +1064,11 @@ fn sock(fd: i32) -> Result<Arc<net::Sock>, i32> {
         _ => Err(-errno::EBADF),
     }
 }
-macro_rules! on_sock { ($fd:expr, $s:ident => $body:expr) => { match sock($fd) { Ok($s) => $body, Err(e) => e as _ } } }
+macro_rules! on_sock { ($fd:expr, $s:ident => $body:expr) => { failed(match sock($fd) { Ok($s) => $body, Err(e) => e as _ }) } }
 
 #[no_mangle]
 pub extern "C" fn sys_socket(domain: i32, kind: i32, protocol: i32) -> i32 {
-    match net::socket(domain, kind, protocol) { Ok(s) => insert(Open::Socket(Arc::new(s))), Err(e) => e }
+    failed(match net::socket(domain, kind, protocol) { Ok(s) => insert(Open::Socket(Arc::new(s))), Err(e) => e })
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_bind(s: i32, addr: *const abi::sockaddr, len: abi::socklen_t) -> i32 { on_sock!(s, k => unsafe { net::bind(&k, addr, len) }) }
@@ -1011,38 +1135,56 @@ pub extern "C" fn sys_ioctl(s: i32, cmd: i32, argp: *mut core::ffi::c_void) -> i
         unsafe { *(argp as *mut [u16; 4]) = [rows, cols, 0, 0]; }
         return 0;
     }
-    if cmd != abi::FIONBIO { return -errno::EINVAL; }
-    if argp.is_null() { return -errno::EFAULT; }
+    if cmd != abi::FIONBIO { return failed(-errno::EINVAL); }
+    if argp.is_null() { return failed(-errno::EFAULT); }
     let on = unsafe { *(argp as *const i32) } != 0;
+    if let Some(Some(Open::Event(e))) = table().get(s as usize) { e.set_nonblocking(on); return 0; }
     on_sock!(s, k => { net::set_nonblocking(&k, on); 0 })
 }
 
 /// Waits until one of `fds` is ready or `timeout` milliseconds pass (-1: no limit).
 /// Files and folders are always ready; standard input is readable once a whole line
 /// was typed (or the window closed); standard output and error are always writable;
-/// sockets say what they have.
+/// sockets say what they have; an eventfd is readable while its count is above 0.
+///
+/// Between looks it sleeps on the program's readiness bell (`net_ready`), so an
+/// eventfd write or pipe write from another thread (mio's waker) ends the wait at
+/// once. Sockets and the console only answer when asked, so a set holding one also
+/// looks again each millisecond, after a few rounds of only yielding.
 #[no_mangle]
 pub unsafe extern "C" fn sys_poll(fds: *mut abi::pollfd, n: abi::nfds_t, timeout: i32) -> i32 {
-    if fds.is_null() && n > 0 { return -errno::EFAULT; }
+    if fds.is_null() && n > 0 { return failed(-errno::EFAULT); }
     let fds = unsafe { core::slice::from_raw_parts_mut(fds, n) };
     let began = sex_pdx::get_ticks();
     let mut round = 0u32;
+    crate::net_ready::STATS[crate::net_ready::STAT_POLLS].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     loop {
+        let seen = crate::net_ready::BELL.seen();
         let mut count = 0;
+        let mut asks = false;
+        // Every socket's flow in one call to the network service, not one or two each.
+        let socks: Vec<Arc<net::Sock>> = fds.iter().filter_map(|p| match table().get(p.fd as usize) { Some(Some(Open::Socket(s))) if p.fd >= 0 => Some(s.clone()), _ => None }).collect();
+        let hints = { let refs: Vec<&net::Sock> = socks.iter().map(|s| &**s).collect(); net::hints(&refs) };
+        let hint_of = |s: &Arc<net::Sock>| socks.iter().position(|x| Arc::ptr_eq(x, s)).and_then(|i| hints[i]);
         for p in fds.iter_mut() {
             p.revents = if p.fd < 0 { 0 } else {
-                enum Is { Sock(Arc<net::Sock>), Pipe(Arc<PipeEnd>), Input, Output, Other }
+                enum Is { Sock(Arc<net::Sock>), Pipe(Arc<PipeEnd>), Event(Arc<crate::net_ready::EventFd>), Input, Output, Other }
                 let entry = table().get(p.fd as usize).map(|o| o.as_ref().map(|o| match o {
                     Open::Socket(s) => Is::Sock(s.clone()),
                     Open::Pipe(p) => Is::Pipe(p.clone()),
+                    Open::Event(e) => Is::Event(e.clone()),
                     Open::Console(0) => Is::Input,
                     Open::Console(_) => Is::Output,
                     _ => Is::Other,
                 }));
                 match entry {
-                    Some(Some(Is::Sock(s))) => net::ready(&s, p.events),
+                    Some(Some(Is::Sock(s))) => { asks = true; net::ready_hinted(&s, p.events, hint_of(&s)) }
                     Some(Some(Is::Pipe(end))) => if end.ready() { p.events & if end.write { abi::POLLOUT } else { abi::POLLIN } } else { 0 },
-                    Some(Some(Is::Input)) => if p.events & abi::POLLIN != 0 && console::input_ready() { abi::POLLIN } else { 0 },
+                    Some(Some(Is::Event(e))) => {
+                        let c = e.count();
+                        (if c > 0 { p.events & abi::POLLIN } else { 0 }) | (if c < crate::net_ready::EVENT_MAX { p.events & abi::POLLOUT } else { 0 })
+                    }
+                    Some(Some(Is::Input)) => { asks = true; if p.events & abi::POLLIN != 0 && console::input_ready() { abi::POLLIN } else { 0 } }
                     Some(Some(Is::Output)) => p.events & abi::POLLOUT,
                     Some(Some(Is::Other)) => p.events & (abi::POLLIN | abi::POLLOUT),
                     _ => abi::POLLNVAL,
@@ -1051,14 +1193,59 @@ pub unsafe extern "C" fn sys_poll(fds: *mut abi::pollfd, n: abi::nfds_t, timeout
             if p.revents != 0 { count += 1; }
         }
         if count > 0 || timeout == 0 { return count; }
-        if timeout > 0 && sex_pdx::get_ticks().saturating_sub(began) >= timeout as u64 { return 0; }
-        round += 1;
-        sex_app::thread::pause(round);
+        let spent = sex_pdx::get_ticks().saturating_sub(began);
+        if timeout > 0 && spent >= timeout as u64 { return 0; }
+        let left = (timeout > 0).then(|| timeout as u64 - spent);
+        match crate::net_ready::round_sleep(round, asks, left) {
+            None => sex_pdx::sys_yield(),
+            Some(ms) => crate::net_ready::BELL.sleep(seen, ms),
+        }
+        round = round.saturating_add(1);
     }
 }
 
+/// An eventfd (Linux's rules, `net_ready::EventFd`): mio wakes a polling thread with one.
 #[no_mangle]
-pub extern "C" fn sys_eventfd(_init: u64, _flags: i16) -> i32 { -errno::ENOSYS }
+pub extern "C" fn sys_eventfd(initial: u64, flags: i16) -> i32 {
+    insert(Open::Event(Arc::new(crate::net_ready::EventFd::new(initial, flags))))
+}
+
+/// Reads an eventfd's count as 8 bytes, waiting for one above 0 unless non-blocking.
+fn event_read(e: &crate::net_ready::EventFd, out: &mut [u8]) -> isize {
+    use crate::net_ready::{Step, BELL};
+    if out.len() < 8 { return -errno::EINVAL as isize; }
+    loop {
+        let seen = BELL.seen();
+        match e.try_read() {
+            Step::Done(v) => { out[..8].copy_from_slice(&v.to_ne_bytes()); BELL.ring(); return 8; }
+            Step::Wait if e.nonblocking() => return -errno::EAGAIN as isize,
+            Step::Wait => BELL.sleep(seen, 0),
+        }
+    }
+}
+/// Adds 8 bytes' worth to an eventfd's count, waiting for room unless non-blocking.
+fn event_write(e: &crate::net_ready::EventFd, data: &[u8]) -> isize {
+    use crate::net_ready::{Step, BELL};
+    if data.len() < 8 { return -errno::EINVAL as isize; }
+    let v = u64::from_ne_bytes(data[..8].try_into().unwrap());
+    if v == u64::MAX { return -errno::EINVAL as isize; }
+    loop {
+        let seen = BELL.seen();
+        match e.try_write(v) {
+            Step::Done(_) => { BELL.ring(); return 8; }
+            Step::Wait if e.nonblocking() => return -errno::EAGAIN as isize,
+            Step::Wait => BELL.sleep(seen, 0),
+        }
+    }
+}
+
+/// Hermit's calls answer a negative error number; C code and crates that call them
+/// through `libc` (mio, socket2) read `errno` instead, so failures set it too.
+fn failed<T: Copy + TryInto<i64>>(r: T) -> T {
+    let v: i64 = r.try_into().unwrap_or(0);
+    if v < 0 { unsafe { ERRNO = (-v) as i32; } }
+    r
+}
 
 /// Names to addresses through the network service. The list is one allocation per
 /// entry, freed by `sys_freeaddrinfo`.

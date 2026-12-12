@@ -7,8 +7,11 @@ edition = "2021"
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-graphics = { path = "../../crates/sex-graphics" }
 sex-config = { path = "../../crates/sex-config" }
+sex-init = { path = "../../crates/sex-init" }
 sex-keymap = { path = "../../crates/sex-keymap" }
 sex-ime = { path = "../../crates/sex-ime" }
 sex-rt = { path = "../../sex-rt" }
 silkbar-model = { path = "../../crates/silkbar-model" }
 voyeur = { path = "../../crates/voyeur" }
+# The lock card's Wink code is encoded here (QR only: the helper does the crypto).
+leeloo-wink = { path = "../../crates/leeloo-wink", default-features = false }

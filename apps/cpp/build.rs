@@ -6,6 +6,14 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    // The loader refuses code holding WRPKRU/XRSTOR bytes; a displacement can hold them
+    // by chance. scripts/sexos_build_trace.sh then relinks with SEX_LAYOUT_SEED, which
+    // moves every section.
+    println!("cargo:rerun-if-env-changed=SEX_LAYOUT_SEED");
+    if let Some(seed) = std::env::var("SEX_LAYOUT_SEED").ok().filter(|s| !s.is_empty() && s != "0") {
+        println!("cargo:rustc-link-arg-bins=--shuffle-sections=.rodata*={seed}");
+        println!("cargo:rustc-link-arg-bins=--shuffle-sections=.text*={seed}");
+    }
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     let cxx = env::var("SEXOS_LIBCXX").map(PathBuf::from).unwrap_or_else(|_| root.join("target/libcxx"));
     println!("cargo:rerun-if-env-changed=SEXOS_LIBCXX");
@@ -22,9 +30,14 @@ fn main() {
     }
     println!("cargo:rustc-cfg=libcxx");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let resource = String::from_utf8(Command::new("clang").arg("-print-resource-dir").output().unwrap().stdout).unwrap();
+    // The clang that built this libc++ (its headers refuse older ones), else PATH's.
+    let tool = |name: &str| {
+        let pinned = cxx.join("bin").join(name);
+        if pinned.exists() { pinned } else { PathBuf::from(name) }
+    };
+    let resource = String::from_utf8(Command::new(tool("clang")).arg("-print-resource-dir").output().unwrap().stdout).unwrap();
     let obj = out.join("demo.o");
-    let status = Command::new("clang++")
+    let status = Command::new(tool("clang++"))
         .args(["--target=x86_64-unknown-none-elf", "-nostdinc", "-nostdinc++", "-std=c++20", "-O2", "-fPIC"])
         .args(["-ffunction-sections", "-fdata-sections", "-fno-exceptions", "-msse2", "-mno-avx", "-mno-red-zone", "-fno-stack-protector"])
         .arg("-isystem").arg(cxx.join("include/c++/v1"))

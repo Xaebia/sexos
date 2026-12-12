@@ -1,5 +1,7 @@
 # SexOS system catalogue: Ukrainian.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Мова
@@ -88,6 +90,8 @@ app-vegavis = ШІ-асистент
 app-vegavis-search = Вегавіс, асистент, чат, ШІ
 app-sexport = Ігровий лаунчер
 app-sexport-search = Секспорт, ігри
+app-valentine = Пошта
+app-valentine-search = Валентайн, пошта, листи
 app-mesh = Системний монітор
 app-mesh-search = Меш, завдання, процеси
 app-whorl = Консоль відновлення
@@ -102,7 +106,7 @@ setup-zone-sub = Введіть місто чи регіон, щоб звузи�
 setup-zone-search = Пошук: місто або регіон
 setup-zone-none = Нічого не знайдено. Зітріть кілька літер, щоб побачити більше поясів.
 setup-account-title = Створіть обліковий запис
-setup-account-sub = Ваше ім’я зустрічає вас на екрані блокування. Пароль замикає його та захищає ваші файли.
+setup-account-sub = Ваше ім’я зустрічає вас на екрані блокування. Пароль блокує екран і захищає ваші файли.
 setup-name = Ваше ім’я
 setup-name-missing = Ваше ім’я (ще не заповнено)
 setup-name-placeholder = Показується на екрані блокування
@@ -117,6 +121,11 @@ setup-phone-title = Вхід із телефона
 setup-phone-ready = Відскануйте код у { -leeloo } на телефоні.
 setup-phone-soon = Вхід через { -leeloo } незабаром: відскануйте код телефоном.
 setup-phone-later = Додайте його пізніше в розділі «Користувачі та облікові записи».
+setup-phone-scan = Відскануйте код камерою телефона, щоб додати його ключ доступу.
+setup-phone-optional = Необов’язково: його можна додати пізніше в розділі «Користувачі та облікові записи».
+setup-phone-added = Телефон додано. На екрані блокування виберіть «Увійти з телефона».
+setup-phone-another = Ще один можна додати пізніше в розділі «Користувачі та облікові записи».
+setup-phone-add = Додати телефон…
 setup-idle-sub = Що робить комп’ютер, коли ви відходите.
 setup-idle-short = Затемнити за 5 хвилин, заблокувати за 10, вимкнути екран за 15
 setup-idle-long = Затемнити за 10 хвилин, заблокувати за 15, вимкнути екран за 30
@@ -134,3 +143,53 @@ setup-continue-no-password = Продовжити без пароля
 setup-banner-title = Завершіть налаштування { -brand }
 setup-banner-sub = Часовий пояс, обліковий запис і блокування екрана ще чекають.
 setup-banner-button = Продовжити налаштування
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = Вигляд
+ui-desktop-widgets = Робочий стіл і віджети
+ui-displays = Дисплеї
+ui-sound = Звук
+ui-trackpad-mouse = Трекпад і миша
+ui-keyboard = Клавіатура
+ui-language-region = Мова та регіон
+ui-accessibility = Доступність
+ui-lock-screen-power = Екран блокування та живлення
+ui-users-accounts = Користувачі та облікові записи
+ui-date-time = Дата і час
+ui-privacy-security = Конфіденційність і безпека
+ui-apps-notifications = Програми та сповіщення
+ui-storage = Сховище
+ui-software-update = Оновлення ПЗ
+ui-about = Про систему
+ui-trackpad = Трекпад
+ui-scroll-spaces = Прокрутка і простори
+ui-mouse = Миша
+ui-output = Вихід
+ui-display = Дисплей
+ui-night-light = Нічне світло
+ui-wallpaper-widgets = Шпалери та віджети
+ui-hot-corners = Активні кути
+ui-text-input = Введення тексту
+ui-shortcuts = Скорочення
+ui-the-grafted-system-starts-with = Прищеплена система почне з
+ui-lock-screen = Екран блокування
+ui-energy = Енергія
+ui-vision = Зір
+ui-default-apps = Типові програми
+ui-open-at-login = Відкривати під час входу
+ui-hide-notifications-from = Приховувати сповіщення від
+ui-language = Мова
+ui-menus-messages-and-apps = Меню, повідомлення та програми
+ui-formats = Формати
+ui-how-dates-times-and-numbers-are-written = Як записуються дати, час і числа
+ui-keyboard-layout = Розкладка клавіатури
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+Пробіл перемикає розкладку
+ui-time-zone = Часовий пояс
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = Зміни діють одразу, без перезавантаження. Переклади, позначені як чернетка, перевіряють носії мови.
+ui-samples = Приклади
+ui-date = Дата
+ui-time = Час
+ui-number = Число
+ui-week-starts-on = Тиждень починається з

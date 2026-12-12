@@ -22,6 +22,8 @@ pub const OP_SPOTLIGHT_QUERY: u64 = 0x2FE;
 /// settings, clipboard, emoji, answers): `arg0 = row | field << 3 | part << 5 | len << 8`,
 /// `arg1..arg2` = 16 text bytes of that part. Fields: 0 title, 1 subtitle, 2 badge.
 pub const OP_SPOTLIGHT_ROW: u64 = 0x303;
+/// Shell -> Display PDX opcode carrying the Spotlight right-click app permissions popover.
+pub const OP_SPOTLIGHT_CTX: u64 = 0x306;
 /// Result rows shown under the best app tiles while a search is typed.
 pub const RESULT_ROWS: usize = 5;
 /// Bytes kept per result title or subtitle (two 16-byte parts).
@@ -67,7 +69,7 @@ pub const GRID_ROWS: usize = 4;
 /// Search bar placeholder text.
 pub const PLACEHOLDER: &str = "Search apps, commands, wifi, vol 50, 2+2...";
 /// Footer shortcut bar text.
-pub const FOOTER_HINTS: &str = "Arrows Select   Enter Open   Tab Filter   Esc Close";
+pub const FOOTER_HINTS: &str = "Arrows Select   Enter Open   Right-Click +net   Tab Filter   Esc Close";
 
 /// Rectangle `(x, y, width, height)` in framebuffer pixels.
 pub type Rect = (usize, usize, usize, usize);
@@ -231,6 +233,8 @@ const PROGRAM_ALIASES: &[(&str, &str)] = &[
     ("llm", "vegavis"),
     ("games", "sexport"),
     ("steam", "sexport"),
+    ("mail", "valentine"),
+    ("email", "valentine"),
     ("claude", "tailor"),
     ("codex", "tailor"),
     ("bridge", "tether"),
@@ -286,7 +290,7 @@ pub struct SpotlightApp {
 /// Curated SexOS Spotlight catalog — every tile launches a real shipped SexOS program.
 /// First 20 entries populate the default 5x4 "All" grid; all entries are searchable and
 /// browsable via category pills.
-pub const CATALOG: [SpotlightApp; 60] = [
+pub const CATALOG: [SpotlightApp; 61] = [
     SpotlightApp {
         id: "tailor",
         name: "Tailor AI",
@@ -566,6 +570,16 @@ pub const CATALOG: [SpotlightApp; 60] = [
         badge_rgb: 0x004F_46D8,
         keywords: "sexport games game launcher steam library recomp port play controller",
         target: LaunchTarget::Program("sexport"),
+    },
+    SpotlightApp {
+        id: "valentine",
+        name: "Valentine",
+        icon: "valentine",
+        monogram: "VA",
+        category: Category::Apps,
+        badge_rgb: 0x00C2_185B,
+        keywords: "valentine mail email inbox imap smtp gmail fastmail outlook message letter compose",
+        target: LaunchTarget::Program("valentine"),
     },
     SpotlightApp {
         id: "gestalt",
@@ -891,6 +905,33 @@ pub const CATALOG: [SpotlightApp; 60] = [
 ];
 
 pub const CATALOG_LEN: usize = CATALOG.len();
+// The absent mask is one word, a bit per catalog entry.
+const _: () = assert!(CATALOG_LEN <= 64);
+/// Catalog entries asked about in one `config::PRESENT` request.
+pub const PRESENT_CHUNK: usize = 32;
+/// Catalog entries (a bit each, by place) whose program this machine does not have.
+/// Files tells Shell (`config::PRESENT`), Shell tells Display with every
+/// `OP_SPOTLIGHT`, and `filter_catalog` leaves them out on both sides, so what is
+/// drawn and what a click hits stay the same list.
+static ABSENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub fn absent() -> u64 { ABSENT.load(core::sync::atomic::Ordering::Relaxed) }
+/// True when the mask changed.
+pub fn set_absent(mask: u64) -> bool {
+    let mask = mask & absent_possible();
+    ABSENT.swap(mask, core::sync::atomic::Ordering::Relaxed) != mask
+}
+/// The program a catalog entry cannot do without: tiles with a built-in fallback
+/// (Files, Settings, the terminal, ...) and commands always show.
+pub const fn needed_program(index: usize) -> Option<&'static str> {
+    if index >= CATALOG_LEN { return None; }
+    match CATALOG[index].target { LaunchTarget::Program(name) => Some(name), _ => None }
+}
+/// Every bit `set_absent` may hold: entries that need a program.
+pub const fn absent_possible() -> u64 {
+    let (mut mask, mut i) = (0u64, 0);
+    while i < CATALOG_LEN { if needed_program(i).is_some() { mask |= 1 << i; } i += 1; }
+    mask
+}
 
 /// Fixed-capacity ASCII search query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1055,6 +1096,10 @@ fn score_text(query: &str, text: &str) -> Option<u32> {
 /// Filter and rank `CATALOG` indices by `category` and live `query`.
 /// Returns `(indices, count)` in best-match order (preserving catalog order on ties).
 pub fn filter_catalog(category: Category, query: &str) -> ([usize; CATALOG_LEN], usize) {
+    filter_catalog_without(category, query, absent())
+}
+/// `filter_catalog` for a given absent mask (a bit per catalog entry to leave out).
+pub fn filter_catalog_without(category: Category, query: &str, absent: u64) -> ([usize; CATALOG_LEN], usize) {
     let mut out = [0usize; CATALOG_LEN];
     let mut scores = [0u32; CATALOG_LEN];
     let mut n = 0usize;
@@ -1063,7 +1108,7 @@ pub fn filter_catalog(category: Category, query: &str) -> ([usize; CATALOG_LEN],
     let has_alias = !trimmed.is_empty() && !canonical.eq_ignore_ascii_case(trimmed);
 
     for (idx, app) in CATALOG.iter().enumerate() {
-        if category != Category::All && app.category != category {
+        if absent >> idx & 1 == 1 || (category != Category::All && app.category != category) {
             continue;
         }
         let s = if trimmed.is_empty() {
@@ -1873,6 +1918,188 @@ impl Controller {
             return true;
         }
         false
+    }
+
+    /// Resolves a right-click at `(px, py)` to the clicked launchable app tile:
+    /// returns `(visible_tile_index, canonical_program_name, launch_target)`.
+    pub fn right_click_tile(
+        &self,
+        px: i32,
+        py: i32,
+        w: usize,
+        h: usize,
+        bar_h: usize,
+        scale: u32,
+    ) -> Option<(usize, &'static str, LaunchTarget)> {
+        if !self.state.open {
+            return None;
+        }
+        let layout = Layout::new(w, h, bar_h, scale)?;
+        let (order, count) = self.filtered();
+        let shown = count.min(self.tile_cap());
+        match layout.hit(px, py, shown) {
+            Hit::Tile(idx) if idx < shown => {
+                let target = CATALOG[order[idx]].target;
+                let prog = resolve_program_alias(target.program_name()?);
+                Some((idx, prog, target))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Number of interactive action rows in Spotlight's right-click app permissions popover.
+pub const CTX_ROWS: usize = 3;
+pub const CTX_ROW_NET: u8 = 0;
+pub const CTX_ROW_RESET: u8 = 1;
+pub const CTX_ROW_OPEN: u8 = 2;
+
+/// Right-click app permissions popover state shared over [`OP_SPOTLIGHT_CTX`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextMenuState {
+    pub open: bool,
+    /// Visible tile index (`0..GRID_COLS * GRID_ROWS`) in the current filtered Spotlight grid.
+    pub tile_index: u8,
+    /// Current effective `+net` state for the app.
+    pub net_enabled: bool,
+    /// True when `/system/app-permissions.cfg` holds a custom override for this app.
+    pub net_overridden: bool,
+    /// Built-in default `+net` state for this app.
+    pub default_net: bool,
+    /// Hovered action row (`0..CTX_ROWS`), or `None`.
+    pub hover_row: Option<u8>,
+}
+
+impl ContextMenuState {
+    pub const CLOSED: Self = Self {
+        open: false,
+        tile_index: 0,
+        net_enabled: false,
+        net_overridden: false,
+        default_net: false,
+        hover_row: None,
+    };
+
+    /// Encodes into a single 64-bit word for `OP_SPOTLIGHT_CTX`. `0` = closed.
+    pub const fn wire(self) -> u64 {
+        if !self.open {
+            return 0;
+        }
+        let hr = match self.hover_row {
+            Some(r) if (r as usize) < CTX_ROWS => r as u64,
+            _ => 0xF,
+        };
+        1u64 | (((self.tile_index as u64) & 0x3F) << 1)
+            | ((self.net_enabled as u64) << 7)
+            | ((self.net_overridden as u64) << 8)
+            | ((self.default_net as u64) << 9)
+            | (hr << 10)
+    }
+
+    /// Decodes a 64-bit `OP_SPOTLIGHT_CTX` word.
+    pub const fn decode(w: u64) -> Option<Self> {
+        if w == 0 {
+            return Some(Self::CLOSED);
+        }
+        if (w & 1) == 0 || (w >> 14) != 0 {
+            return None;
+        }
+        let tile_index = ((w >> 1) & 0x3F) as u8;
+        if tile_index as usize >= GRID_COLS * GRID_ROWS {
+            return None;
+        }
+        let hr_raw = ((w >> 10) & 0xF) as u8;
+        let hover_row = if hr_raw == 0xF {
+            None
+        } else if (hr_raw as usize) < CTX_ROWS {
+            Some(hr_raw)
+        } else {
+            return None;
+        };
+        Some(Self {
+            open: true,
+            tile_index,
+            net_enabled: ((w >> 7) & 1) != 0,
+            net_overridden: ((w >> 8) & 1) != 0,
+            default_net: ((w >> 9) & 1) != 0,
+            hover_row,
+        })
+    }
+}
+
+/// Hit-test result for the Spotlight right-click app permissions popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextMenuHit {
+    Outside,
+    Header,
+    Row(u8),
+}
+
+/// Shared pixel geometry for the Spotlight right-click app permissions popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextMenuLayout {
+    pub card: Rect,
+    pub header: Rect,
+    pub rows: [Rect; CTX_ROWS],
+}
+
+impl ContextMenuLayout {
+    /// Anchors the popover beside `tile_index`, clamped cleanly inside `layout.panel`.
+    pub fn compute(layout: &Layout, tile_index: usize) -> Option<Self> {
+        let tr = layout.tile_rect(tile_index)?;
+        let s = layout.scale.clamp(1, 3) as usize;
+        let pad = 8 * s;
+        let hdr_h = 28 * s;
+        let row_h = 30 * s;
+        let row_gap = 4 * s;
+        let card_w = (224 * s).min(layout.panel.2.saturating_sub(16 * s));
+        let card_h = pad * 2 + hdr_h + 6 * s + row_h * CTX_ROWS + row_gap * (CTX_ROWS - 1);
+
+        let p_left = layout.panel.0 + 8 * s;
+        let p_right = layout.panel.0 + layout.panel.2.saturating_sub(8 * s);
+        let p_top = layout.panel.1 + 8 * s;
+        let p_bot = layout.panel.1 + layout.panel.3.saturating_sub(8 * s);
+
+        let pref_x = tr.0 + tr.2 / 2;
+        let x = if pref_x + card_w <= p_right {
+            pref_x
+        } else {
+            p_right.saturating_sub(card_w).max(p_left)
+        };
+        let pref_y = tr.1 + tr.3 / 2;
+        let y = if pref_y + card_h <= p_bot {
+            pref_y
+        } else {
+            p_bot.saturating_sub(card_h).max(p_top)
+        };
+
+        let card = (x, y, card_w, card_h);
+        let inner_x = x + pad;
+        let inner_w = card_w.saturating_sub(pad * 2);
+        let header = (inner_x, y + pad, inner_w, hdr_h);
+        let mut cy = y + pad + hdr_h + 6 * s;
+        let mut rows = [(0, 0, 0, 0); CTX_ROWS];
+        for r in &mut rows {
+            *r = (inner_x, cy, inner_w, row_h);
+            cy += row_h + row_gap;
+        }
+        Some(Self { card, header, rows })
+    }
+
+    pub fn hit(&self, px: i32, py: i32) -> ContextMenuHit {
+        if px < 0 || py < 0 {
+            return ContextMenuHit::Outside;
+        }
+        let (ux, uy) = (px as usize, py as usize);
+        if !rect_contains(self.card, ux, uy) {
+            return ContextMenuHit::Outside;
+        }
+        for (i, &r) in self.rows.iter().enumerate() {
+            if rect_contains(r, ux, uy) {
+                return ContextMenuHit::Row(i as u8);
+            }
+        }
+        ContextMenuHit::Header
     }
 }
 

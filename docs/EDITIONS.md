@@ -8,11 +8,17 @@ edition's `iso_root`, byte for byte, and rewrites `limine.cfg` to match.
 
 | Id | Shown as | What it is |
 |---|---|---|
-| `flagship` | Deluxe (name pending) | The full desktop with every app |
-| `ultralight` | Ultralight (name pending) | The same desktop with a small app set, for old and low-memory machines |
-| `server` | Server (name pending) | Headless: storage, network, remote admin, VMs, model serving, X9 services |
+| `flagship` | SexOS Deluxe | The full desktop with every app |
+| `ultralight` | SexOS Lite | The same desktop with a small app set, for old and low-memory machines |
+| `server` | SexOS Server Desktop | Storage, network, remote admin, VMs, model serving, X9 services; boots to a Spindle console. Server Headless (no desktop services) follows |
+| (later) | SexOS Nano | One workload on the bare kernel, under 2 MiB |
 
-Ids never change; names do (Andreas picks them).
+Ids never change; names can (Andreas chose these on 2026-12-06).
+
+The launcher shows a tile only for a program the machine has: Files tells the Shell
+which catalog programs are missing (`sex_pdx::config::PRESENT`) and both the Shell and
+Display leave those tiles out. Files notes what the machine has at the end of each
+program start, so a grafted app's tile is back after the next program start.
 
 ## Why not build profiles
 
@@ -29,13 +35,22 @@ scripts/compose_edition.py ultralight --out out/ultralight --iso
 
 `--boot-img` remakes `boot.img` for the edition, `--iso` also packs
 `out/<edition>/sexos-<edition>.iso`. A bootable edition may not drop a boot service its
-menu entries start; `server` is `bootable = false` until BOOT starts without the desktop
-modules (stage E3).
+menu entries start.
+
+## Server v1 and v2
+
+Programs are started and tracked through the Shell today (program records, windows,
+close routes), so a machine without the Shell could run boot services but no programs.
+**Server v1** therefore keeps the desktop's boot services, ships no desktop apps or
+firmware packs, and comes up in Spindle; CI boots it with 1 GiB. **Server v2** leaves
+out the display, Shell and sound services once the pod supervisor (`sexpod`) starts and
+tracks programs, which is the kernel-half plan's program-lifecycle stage; BOOT's rows
+then become data with an all-or-nothing desktop group.
 
 ## Stages
 
-E1 manifest and composer (this) · E2 Ultralight image + CI `editions` job · E3 BOOT
-without desktop modules · E4 Server image · E5 sshd and remote admin over X9 · E6 update
+E1 manifest and composer · E2 Ultralight image + CI `editions` job · E4 Server v1
+console image · E3 BOOT without desktop modules (Server v2) · E5 sshd and remote admin over X9 · E6 update
 channels per edition · E7 Patchwork collections move a machine between editions · E8
 tuning and benchmarks. Plan with sizes, server design and the Rust server app order:
 https://claude.ai/artifact/TDReyK94C4JqEWxHeCqspX

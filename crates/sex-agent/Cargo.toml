@@ -1,0 +1,8 @@
+[package]
+name = "sex-agent"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SexOS Server Edition Engine 6 & 8: Eliza/Tether/Soma gateway, Dograh Voice API, cron pollers, local GPU AI dispatcher, Radicle seed node, and drag-vmm DeepFreeze controller"
+
+[dependencies]

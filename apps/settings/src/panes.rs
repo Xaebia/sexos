@@ -100,6 +100,7 @@ pub const BLUETOOTH: &[Group] = &[
 pub const SOUND: &[Group] = &[
     Group { title: "Output", note: "", rows: &[
         row(id::VOLUME, "Output volume", "", Ctl::Slider("", "", Fmt::Percent)),
+        row(id::MUTE, "Mute output", "Silence master audio output (syncs with Control Hub)", Ctl::Toggle),
     ] },
 ];
 
@@ -113,6 +114,11 @@ pub const DISPLAY: &[Group] = &[
 ];
 
 pub const DESKTOP: &[Group] = &[
+    Group { title: "Window Management", note: "Applies immediately to open windows and stays in sync with Control Hub.", rows: &[
+        row(id::WINDOWS_FLOAT_FREELY, "Window mode", "Auto-tile windows or float freely across the desktop", Ctl::Seg(&["Auto-Tile", "Float Freely"])),
+        row(id::WINDOW_TITLE_BARS, "Window title bars", "Classic bordered title bars or Compact borderless windows", Ctl::Seg(&["Compact", "Classic"])),
+        row(id::SILKBAR_AUTOHIDE, "Auto-hide SilkBar", "Collapse the top bar and reveal it on top-edge hover for 2.5s", Ctl::Toggle),
+    ] },
     Group { title: "Wallpaper & Widgets", note: "", rows: &[
         row(id::WALLPAPER, "Wallpaper", "", Ctl::Menu),
         row(id::WIDGETS, "Desktop widgets", "Clock, weather and system widgets", Ctl::Toggle),
@@ -145,6 +151,26 @@ pub const KEYBOARD: &[Group] = &[
         row(id::SHORTCUT_NOTIFICATIONS, "", "", Ctl::Menu),
         row(id::SHORTCUT_LOCK, "", "", Ctl::Menu),
         row(id::SHORTCUT_CLOSE, "", "", Ctl::Menu),
+    ] },
+];
+
+pub const LANGUAGE: &[Group] = &[
+    Group { title: "", note: "Changes apply right away, without a reboot. Translations marked as drafts are being checked by native speakers.", rows: &[
+        row(id::LANGUAGE, "Language", "Menus, messages and apps", Ctl::Menu),
+        row(id::FORMATS, "Formats", "How dates, times and numbers are written", Ctl::Menu),
+    ] },
+    Group { title: "Keyboard", note: "", rows: &[
+        row(id::LAYOUT, "Keyboard layout", "Super+Ctrl+Space switches layouts", Ctl::Menu),
+    ] },
+];
+
+/// What the grafted system starts with (Storage, above Graft Now). The installer
+/// copies these into the new system; its setup assistant asks the rest.
+pub const GRAFT: &[Group] = &[
+    Group { title: "The Grafted System Starts With", note: "", rows: &[
+        row(id::LANGUAGE, "Language", "Menus, messages and apps", Ctl::Menu),
+        row(id::LAYOUT, "Keyboard layout", "", Ctl::Menu),
+        row(id::ZONE, "Time zone", "", Ctl::Menu),
     ] },
 ];
 
@@ -189,7 +215,7 @@ pub const APPS: &[Group] = &[
         row(id::OPEN_VIDEO, "Videos", "", Ctl::Menu),
         row(id::OPEN_AUDIO, "Music & audio", "", Ctl::Menu),
     ] },
-    Group { title: "Open at Login", note: "", rows: &[row(id::STARTUP, "", "", Ctl::Set)] },
+    Group { title: "Open at Login", note: "Apps ticked on start automatically at login. Turn any off to stop it launching at boot.", rows: &[row(id::STARTUP, "", "", Ctl::Set)] },
     Group { title: "Hide Notifications From", note: "", rows: &[row(id::NOTIFY_HIDDEN, "", "", Ctl::Set)] },
 ];
 
@@ -212,11 +238,15 @@ pub fn groups(view: SidebarView) -> Option<&'static [Group]> {
 
 /// Every key a pane shows (search jumps to its pane).
 pub fn pane_of(key: u16) -> Option<SidebarView> {
+    if matches!(key, id::CLOSE_KEEP | id::CLOSE_QUIT) {
+        return Some(SidebarView::Apps);
+    }
     for item in SIDEBAR_ITEMS.iter() {
         if let Some(gs) = groups(item.view) {
             if gs.iter().any(|g| g.rows.iter().any(|r| r.key == key)) { return Some(item.view); }
         }
     }
+    if LANGUAGE.iter().any(|g| g.rows.iter().any(|r| r.key == key)) { return Some(SidebarView::Language); }
     None
 }
 
@@ -289,7 +319,7 @@ pub fn render_groups(
     let start = y;
     for grp in groups {
         if !grp.title.is_empty() {
-            draw_sans_bold(buf, w, h, g, x + 4, y, cw, 13, grp.title.as_bytes(), pal.text);
+            draw_sans_bold(buf, w, h, g, x + 4, y, cw, 13, crate::l10n::ui(grp.title).as_bytes(), pal.text);
             y += 24;
         }
         let card_h: i32 = grp.rows.iter().map(row_height).sum::<i32>().max(ROW_H);
@@ -303,7 +333,7 @@ pub fn render_groups(
         }
         y += card_h;
         if !grp.note.is_empty() {
-            draw_sans_sm(buf, w, h, g, x + 6, y + 8, cw - 12, grp.note.as_bytes(), pal.text_dim);
+            draw_sans_sm(buf, w, h, g, x + 6, y + 8, cw - 12, crate::l10n::ui(grp.note).as_bytes(), pal.text_dim);
             y += 26;
         }
         y += 22;
@@ -319,13 +349,13 @@ fn render_row(
     let Some(k) = sex_config::key(r.key) else { return };
     let rh = row_height(r);
     if divider { fill_solid(buf, w, h, x + 16, y, cw - 32, 1, pal.hairline); }
-    let title = if r.title.is_empty() { k.label } else { r.title };
+    let title = crate::l10n::ui(if r.title.is_empty() { k.label } else { r.title });
     if !matches!(r.ctl, Ctl::Set) {
         if r.sub.is_empty() {
             draw_sans(buf, w, h, g, x + 16, y + (rh - 16) / 2, (cw / 2).max(120), title.as_bytes(), pal.text);
         } else {
             draw_sans(buf, w, h, g, x + 16, y + 10, (cw / 2).max(120), title.as_bytes(), pal.text);
-            draw_sans_sm(buf, w, h, g, x + 16, y + 29, (cw / 2 + 40).max(140), r.sub.as_bytes(), pal.text_dim);
+            draw_sans_sm(buf, w, h, g, x + 16, y + 29, (cw / 2 + 40).max(140), crate::l10n::ui(r.sub).as_bytes(), pal.text_dim);
         }
     }
     let v = shown(gui, m, r.key);
@@ -358,7 +388,9 @@ fn render_row(
             gui.push_hit(sx0 - 8, y + 4, sx1 - sx0 + 16, rh - 8, act);
         }
         Ctl::Seg(labels) => {
-            let sw = (cw / 2).min(80 * labels.len() as i32 + 8).max(160);
+            let max_lbl = labels.iter().map(|l| g.measure(0, 12, l.as_bytes())).max().unwrap_or(60);
+            let need = (max_lbl + 22) * labels.len() as i32 + 8;
+            let sw = need.max(80 * labels.len() as i32 + 8).min(cw / 2 + 64).max(160);
             let mut bytes: [&[u8]; 6] = [b""; 6];
             let n = labels.len().min(6);
             for (b, l) in bytes.iter_mut().zip(labels) { *b = l.as_bytes(); }
@@ -373,7 +405,7 @@ fn render_row(
             let open = matches!(gui.menu, Some(mm) if mm.key == r.key);
             let st = if open { ButtonState::Pressed } else { gui.btn_state(act) };
             draw_candy_button(buf, w, h, mx, my, mw, 28, 7, ButtonStyle::Normal, st, pal);
-            draw_sans(buf, w, h, g, mx + 12, my + 6, mw - 36, pretty(name).as_bytes(), pal.text);
+            draw_sans(buf, w, h, g, mx + 12, my + 6, mw - 36, choice_label(r.key, name).as_bytes(), pal.text);
             draw_chevrons(buf, w, h, mx + mw - 20, my + 8, pal.text_dim);
             gui.push_hit(mx, my, mw, 28, act);
             gui.push_anchor(r.key, mx, my + 30, mw);
@@ -391,6 +423,28 @@ fn render_row(
             }
         }
     }
+}
+
+/// What a choice is called on screen: languages by their own names, keyboard layouts
+/// by their titles, everything else [`pretty`].
+pub fn choice_label(key: u16, name: &str) -> PrettyName {
+    let same;
+    let shown = match key {
+        id::LANGUAGE | id::FORMATS => match sex_l10n::language(name) {
+            Some(l) => l.native,
+            None if name == "same" => { same = crate::l10n::word("language-formats-follow", "Same as the language"); &*same }
+            None => name,
+        },
+        id::LAYOUT => sex_keymap::layouts::by_name(name).map_or(name, |i| sex_keymap::layouts::ALL[i].title),
+        _ => return pretty(name),
+    };
+    let mut p = PrettyName { buf: [0; 48], len: 0 };
+    // Whole characters only: a cut name never ends in half a letter.
+    let mut end = shown.len().min(48);
+    while !shown.is_char_boundary(end) { end -= 1; }
+    p.buf[..end].copy_from_slice(&shown.as_bytes()[..end]);
+    p.len = end;
+    p
 }
 
 /// Program store names and choice names, capitalised for people (`kaleidoscope` → `Kaleidoscope`).
@@ -422,6 +476,13 @@ pub fn draw_check(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: u3
     for i in 0..7 { fill_solid(buf, w, h, x + 4 + i, y + 8 - i, 2, 2, color); }
 }
 
+/// [`draw_check`] drawn back to front, for frames that are mirrored afterwards
+/// (right-to-left): a check mark reads the same way in every language.
+pub fn draw_check_flipped(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: u32) {
+    for i in 0..4 { fill_solid(buf, w, h, x + 11 - i, y + 5 + i, 2, 2, color); }
+    for i in 0..7 { fill_solid(buf, w, h, x + 7 - i, y + 8 - i, 2, 2, color); }
+}
+
 /// The open pop-up menu, over everything else.
 pub fn render_menu(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, m: &Model, pal: &CandyPalette) {
     let Some(menu) = gui.menu else { return };
@@ -449,7 +510,7 @@ pub fn render_menu(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
         if gui.hovered == Some(act) { fill_rounded_rect(buf, w, h, mx + 4, iy, mw - 8, item_h, 6, pal.accent); }
         let ink = if gui.hovered == Some(act) { pal.text_on_accent } else { pal.text };
         if i == cur { draw_check(buf, w, h, mx + 12, iy + 9, ink); }
-        draw_sans(buf, w, h, g, mx + 30, iy + 6, mw - 40, pretty(names[i]).as_bytes(), ink);
+        draw_sans(buf, w, h, g, mx + 30, iy + 6, mw - 40, choice_label(menu.key, names[i]).as_bytes(), ink);
         gui.push_hit(mx + 4, iy, mw - 8, item_h, act);
     }
     if max_scroll > 0 {
@@ -482,6 +543,7 @@ mod tests {
                     let k = sex_config::key(r.key).unwrap_or_else(|| panic!("no key {}", r.key));
                     let fits = match (r.ctl, k.kind) {
                         (Ctl::Toggle, Kind::Bool) | (Ctl::Slider(..), Kind::Int { .. }) | (Ctl::Menu, Kind::Choice(_)) | (Ctl::Set, Kind::Set(_)) => true,
+                        (Ctl::Seg(labels), Kind::Bool) => labels.len() == 2,
                         (Ctl::Seg(labels), Kind::Choice(names)) => labels.len() == names.len(),
                         (Ctl::Seg(labels), Kind::Int { min, max }) => labels.len() as i32 == max - min + 1,
                         _ => false,
@@ -490,12 +552,81 @@ mod tests {
                 }
             }
         }
-        // The pointer keys live on Trackpad & Mouse.
+        // The pointer keys live on Trackpad & Mouse; window mode & title bars live on Desktop.
         for k in [id::TRACKPAD_SPEED, id::TRACKPAD_ACCEL, id::SCROLL_SPEED, id::NATURAL_SCROLL, id::TAP_TO_CLICK, id::GESTURES, id::MOUSE_SPEED] {
             assert_eq!(pane_of(k), Some(SidebarView::Trackpad));
         }
+        assert_eq!(pane_of(id::WINDOWS_FLOAT_FREELY), Some(SidebarView::Desktop));
+        assert_eq!(pane_of(id::WINDOW_TITLE_BARS), Some(SidebarView::Desktop));
+        assert_eq!(pane_of(id::SILKBAR_AUTOHIDE), Some(SidebarView::Desktop));
         assert_eq!(SidebarView::from_section("pointer", 4), SidebarView::Trackpad);
         assert_eq!(SidebarView::from_section("time", 6), SidebarView::DateTime);
+    }
+
+    #[test]
+    fn window_mode_title_bars_and_startup_controls_render_and_hit_test() {
+        let m = Model::new(Config::new());
+        let mut gui = GuiState::new();
+        frame(&mut gui, &m, SidebarView::Desktop);
+        // Both Window Mode (Auto-Tile / Float Freely) and Title Bars (Borderless / Title Bars) emit SetSettingValue hits.
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOWS_FLOAT_FREELY, 0)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOWS_FLOAT_FREELY, 1)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOW_TITLE_BARS, 0)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOW_TITLE_BARS, 1)));
+
+        // Appearance pane also exposes Window Mode & Title Bars quick controls.
+        frame(&mut gui, &m, SidebarView::Appearance);
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOWS_FLOAT_FREELY, 1)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::WINDOW_TITLE_BARS, 0)));
+
+        // Open at Login has Tether & Spindle ticked ON by default and exposes ToggleSetBit hits for both.
+        let tether_idx = sex_config::program_index(b"tether").unwrap() as u8;
+        let spindle_idx = sex_config::program_index(b"spindle").unwrap() as u8;
+        assert!(m.values.holds(id::STARTUP, tether_idx as usize));
+        assert!(m.values.holds(id::STARTUP, spindle_idx as usize));
+        frame(&mut gui, &m, SidebarView::Apps);
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ToggleSetBit(id::STARTUP, tether_idx)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ToggleSetBit(id::STARTUP, spindle_idx)));
+    }
+
+    #[test]
+    fn sound_mute_close_overrides_and_preset_persistence_work_end_to_end() {
+        // 1. Sound pane renders both Output Volume slider and Mute toggle.
+        let mut cfg = Config::new();
+        let mut gui = GuiState::new();
+        let m = Model::new(cfg.clone());
+        frame(&mut gui, &m, SidebarView::Sound);
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::Slider(id::VOLUME)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ToggleBoolSetting(id::MUTE)));
+        assert_eq!(pane_of(id::MUTE), Some(SidebarView::Sound));
+
+        // 2. Apps pane exposes remembered close-to-tray / quit overrides with per-app Reset & Reset All.
+        let tether_bit = sex_config::program_index(b"tether").unwrap() as u8;
+        let quil_bit = sex_config::program_index(b"quil").unwrap() as u8;
+        cfg.set(id::CLOSE_KEEP, 1 << tether_bit).unwrap();
+        cfg.set(id::CLOSE_QUIT, (1 << quil_bit) | (1 << 28)).unwrap();
+        let m_overrides = Model::new(cfg.clone());
+        gui.scroll_y = 4000;
+        frame(&mut gui, &m_overrides, SidebarView::Apps);
+        frame(&mut gui, &m_overrides, SidebarView::Apps);
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ResetCloseOverrides));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ResetCloseOverride(tether_bit)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ResetCloseOverride(quil_bit)));
+        assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::ResetCloseOverride(28)));
+        assert_eq!(pane_of(id::CLOSE_KEEP), Some(SidebarView::Apps));
+        assert_eq!(pane_of(id::CLOSE_QUIT), Some(SidebarView::Apps));
+
+        // 3. Appearance presets persist WINDOWS_FLOAT_FREELY & WINDOW_TITLE_BARS alongside theme/accent, and Undo restores them.
+        let base = Config::new();
+        let hypr = gui.apply_profile(2, &base); // Ice Cyan Studio: Hyprland borderless auto-tile
+        assert!(hypr.contains(&(id::WINDOWS_FLOAT_FREELY, 0)));
+        assert!(hypr.contains(&(id::WINDOW_TITLE_BARS, 0)));
+        let kde = gui.apply_profile(3, &base); // Graphite Minimal: KDE floating title bars
+        assert!(kde.contains(&(id::WINDOWS_FLOAT_FREELY, 1)));
+        assert!(kde.contains(&(id::WINDOW_TITLE_BARS, 1)));
+        let undone = gui.take_undo().expect("undo snapshot");
+        assert!(undone.contains(&(id::WINDOWS_FLOAT_FREELY, base.value(id::WINDOWS_FLOAT_FREELY))));
+        assert!(undone.contains(&(id::WINDOW_TITLE_BARS, base.value(id::WINDOW_TITLE_BARS))));
     }
 
     #[test]

@@ -55,6 +55,13 @@ pub mod pwa_manifest;
 pub mod media_source;
 pub mod reader;
 pub mod selftest;
+pub mod download_history;
+pub mod download_pause;
+pub mod download_promotion;
+pub mod download_resume;
+pub mod private_diagnostics;
+pub mod site_data;
+pub mod site_scripts;
 pub mod session;
 pub mod session_tabs;
 pub mod sxui_bridge;
@@ -351,10 +358,18 @@ pub fn measure(text: &str, font: FontKey) -> i32 {
     (pen - bold + 255) / 256
 }
 
+/// Face codes from here up are faces of the shared stack (`sex_font::stack`).
+const STACK: u8 = 200;
+
 impl<'a> Faces<'a> {
     /// A face by its code: SANS, MONO, or 2 + a web font's index.
     fn face(&self, code: u8) -> &'a Font<'static> {
-        match code { SANS => self.sans, MONO => self.mono, n => self.web.get(n as usize - 2).unwrap_or(self.sans) }
+        match code {
+            SANS => self.sans,
+            MONO => self.mono,
+            STACK.. => sex_font::stack::picked(code - STACK).unwrap_or(self.sans),
+            n => self.web.get(n as usize - 2).unwrap_or(self.sans),
+        }
     }
 
     /// The face a key draws with first.
@@ -371,7 +386,11 @@ impl<'a> Faces<'a> {
         for f in [first, a, b] {
             if let Some(g) = self.face(f).glyph(c as u32) { return Some((f, g)); }
         }
-        None
+        // Scripts the built-in faces lack (Georgian, Greek, Hebrew, CJK): the shared stack.
+        match sex_font::stack::pick(self.sans, c, font.bold) {
+            Some((_, g, n)) if n > 0 => Some((STACK + n, g)),
+            _ => None,
+        }
     }
 
     /// Pen advances, in 1/256 pixel, for each character of `text`: what layout measures
@@ -942,6 +961,15 @@ fn image(target: &mut Target, fonts: &mut Fonts, x: i32, y: i32, w: i32, h: i32,
         }
         return;
     };
+    paint_image_as(target, img, x, y, w, h, pixelated);
+}
+
+/// Scales a decoded picture into the target with the same filtering as page images.
+pub fn paint_image(target: &mut Target, img: &Image, x: i32, y: i32, w: i32, h: i32) {
+    paint_image_as(target, img, x, y, w, h, false);
+}
+
+fn paint_image_as(target: &mut Target, img: &Image, x: i32, y: i32, w: i32, h: i32, pixelated: bool) {
     let (iw, ih) = (img.width as i64, img.height as i64);
     if iw == 0 || ih == 0 || w <= 0 || h <= 0 { return; }
     let sy0 = y - target.scroll + target.top;

@@ -43,6 +43,11 @@ pub use host::{Host, HostFs, Pick, Stat};
 /// Files up to this size are read into memory when opened (so undo survives saving);
 /// bigger ones stay on disk and are read a block at a time.
 pub const IN_MEMORY: u64 = 32 << 20;
+/// Autosave: this long after the last edit, or this long after the first unsaved edit
+/// while typing goes on (as `sex_app::doc::Autosave`).
+pub const AUTOSAVE_IDLE_MS: u64 = 2_000;
+pub const AUTOSAVE_MAX_MS: u64 = 30_000;
+fn fnv(data: &[u8]) -> u64 { data.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3)) }
 /// Matches are counted for the find bar only in documents up to this size.
 const COUNT_LIMIT: usize = 8 << 20;
 /// Editor text sizes: (cell width, cell height) of Geist Mono.
@@ -99,7 +104,9 @@ pub enum Overlay {
 }
 
 /// An open menu: where, and its rows (label, shortcut, icon, checked, command).
+#[derive(Clone)]
 pub struct Menu { pub at: Rect, pub rows: Vec<MenuRow>, pub hover: Option<usize>, pub main: bool }
+#[derive(Clone)]
 pub struct MenuRow { pub label: String, pub keys: String, pub icon: &'static str, pub checked: bool, pub cmd: Option<Command> }
 
 /// "Save changes?" before closing a document (or quitting).
@@ -154,6 +161,8 @@ impl Mono {
             let mut cover = vec![0u8; w * h];
             self.acc.fill(0);
             let ok = self.font.as_ref().is_some_and(|f| sex_font::draw_cell(f, k, w, h, &mut self.acc, &mut cover));
+            // Scripts Geist Mono lacks (Hangul, Han, Georgian...) come from the system font pack.
+            let ok = ok || { cover.fill(0); self.acc.fill(0); sex_font::stack::draw_cell(c, w, h, &mut self.acc, &mut cover) };
             if !ok && c != ' ' { cover.fill(0); for y in 3..h - 3 { cover[y * w + 1] = 160; cover[y * w + w - 2] = 160; } }
             if self.cells.len() > 4096 { self.cells.clear(); }
             self.cells.insert(k, cover);
@@ -174,6 +183,13 @@ pub struct App {
     pub overlay: Overlay,
     pub bar: Option<Bar>,
     pub menu: Option<Menu>,
+    /// Menus go to the system (Ruffle on SexOS) instead of being drawn in the window:
+    /// the one waiting for the host to show, and the rows of the one showing.
+    pub native_menus: bool,
+    native_wanted: Option<Menu>,
+    native_open: Option<Vec<MenuRow>>,
+    /// Where the text cursor was last drawn (x, bottom of its line), for the Menu key.
+    pub(crate) caret_at: Option<(i32, i32)>,
     pub dialog: Option<Dialog>,
     clipboard: (Vec<u8>, bool),
     pub status: String,
@@ -205,7 +221,7 @@ impl App {
     pub fn new() -> App {
         App {
             tabs: Tabs::default(), tree: Tree::new(b""), show_tree: false, focus: Focus::Editor, root: Vec::new(), keymap: Keymap::Kde,
-            keys: Keys::default(), vim: Vim::new(), overlay: Overlay::None, bar: None, menu: None, dialog: None, clipboard: (Vec::new(), false),
+            keys: Keys::default(), vim: Vim::new(), overlay: Overlay::None, bar: None, menu: None, native_menus: false, native_wanted: None, native_open: None, caret_at: None, dialog: None, clipboard: (Vec::new(), false),
             status: String::new(), numbers: true, find: Vec::new(), mark: false, zoom: ZOOM_DEFAULT, sidebar_w: SIDEBAR_W, tree_scroll: 0,
             drag: Drag::None, drag_granularity: 0, drag_anchor: None, last_click: (0, -100, -100), click_streak: 0,
             hover: Hit::None, pressed: Hit::None, follow: true, lay: Layout::default(), pal: CandyPalette::noir(), ink: Some(Ink::new()), mono: Some(Mono::new()),
@@ -298,6 +314,25 @@ impl App {
         // swap, then read from the new one.
         let target = if lazy { let mut t = path.clone(); t.extend_from_slice(b".quil-save"); t } else { path.clone() };
         let i = self.tabs.active;
+        // A document that fits in memory is replaced whole and its old text kept as a version.
+        if !lazy {
+            let text = self.tabs.list[i].ed.text();
+            if let Some(done) = h.save_document(&path, &text, false) {
+                return match done {
+                    Ok(()) => {
+                        let t = self.tab();
+                        t.path = path.clone();
+                        t.lang = highlight::Lang::from_path(&path);
+                        t.ed.mark_saved();
+                        t.edited = None;
+                        h.log(&format!("[quil.code.saved] path={} bytes={} hash={:016x} version=1", lossy(&path), text.len(), fnv(&text)));
+                        self.status = format!("Saved {}", lossy(self.tab().name()));
+                        true
+                    }
+                    Err(e) => { h.log(&format!("[quil.code.save.failed] status={}", e)); self.status = h.message(e); false }
+                };
+            }
+        }
         match Self::write_buffer(&self.tabs.list[i].ed.buf, &target, h) {
             Ok((n, hash)) => {
                 if lazy {
@@ -871,12 +906,91 @@ impl App {
 
     /// Opens `rows` as a menu with its corner at (x, y), kept inside the window.
     pub fn open_menu(&mut self, rows: Vec<MenuRow>, x: i32, y: i32, above: bool) {
+        if self.native_menus {
+            // The system shows it, above every window and never clipped; above the
+            // status bar it opens upward by itself.
+            self.native_wanted = Some(Menu { at: Rect::new(x, y, 0, 0), rows, hover: None, main: false });
+            self.menu = None;
+            return;
+        }
         let ink = self.ink.as_ref().unwrap();
         let items: Vec<sex_theme::noir_chrome::MenuItem> = rows.iter().map(draw::menu_item).collect();
         let (mw, mh) = sex_theme::noir_chrome::menu_size(ink, &items);
         let x = x.min(self.lay.w - mw - 6).max(6);
         let y = if above { y - mh } else { y }.min(self.lay.h - mh - 6).max(6);
         self.menu = Some(Menu { at: Rect::new(x, y, mw, mh), rows, hover: None, main: false });
+    }
+
+    /// The editor's menu (Cut, Copy, Paste...) at the text cursor: the Menu key and
+    /// Shift+F10, as a right click there would open it.
+    pub fn edit_menu_at_cursor(&mut self) {
+        if self.focus != Focus::Editor || self.dialog.is_some() { return; }
+        let (x, y) = self.caret_at.unwrap_or((self.lay.text.x + 8, self.lay.text.y + 20));
+        let rows = self.edit_menu();
+        self.open_menu(rows, x, y, false);
+    }
+
+    /// The menu waiting to be shown by the system, if one was opened since the last call.
+    pub fn take_native_menu(&mut self) -> Option<Menu> {
+        let m = self.native_wanted.take()?;
+        self.native_open = Some(m.rows.clone());
+        Some(m)
+    }
+
+    /// Row `i` of the menu the system shows was chosen.
+    pub fn native_chosen(&mut self, i: usize, h: &mut dyn Host) {
+        if let Some(c) = self.native_open.take().and_then(|rows| rows.get(i).and_then(|r| r.cmd)) { self.run(c, h); }
+    }
+
+    /// The system's menu went away unchosen.
+    pub fn native_dismissed(&mut self) { self.native_open = None; }
+
+    /// The system would not show the menu: the window draws it after all.
+    pub fn native_refused(&mut self, x: i32, y: i32) {
+        let Some(rows) = self.native_open.take() else { return };
+        let was = self.native_menus;
+        self.native_menus = false;
+        self.open_menu(rows, x, y, false);
+        self.native_menus = was;
+    }
+
+    // ---- Autosave ----
+
+    /// Saves every named, changed tab that has rested `AUTOSAVE_IDLE_MS` since its last
+    /// edit, or has had unsaved edits for `AUTOSAVE_MAX_MS` while typing on. Call it often
+    /// (Quil's loop wakes every 100 ms). Untitled tabs and big lazily read files wait for
+    /// Ctrl+S. True when something was saved (redraw the title).
+    pub fn autosave(&mut self, h: &mut dyn Host) -> bool {
+        if !h.autosave() { return false; }
+        let now = h.ticks();
+        let mut saved = false;
+        for i in 0..self.tabs.list.len() {
+            let t = &mut self.tabs.list[i];
+            if t.path.is_empty() || !t.ed.modified() || t.ed.buf.len() as u64 > IN_MEMORY { t.edited = None; continue; }
+            let v = t.ed.version();
+            let (seen, at, first) = match t.edited { Some((seen, at, first)) if seen == v => (seen, at, first), Some((_, _, first)) => (v, now, first), None => (v, now, now) };
+            t.edited = Some((seen, at, first));
+            if now.saturating_sub(at) < AUTOSAVE_IDLE_MS && now.saturating_sub(first) < AUTOSAVE_MAX_MS { continue; }
+            let text = t.ed.text();
+            let path = t.path.clone();
+            match h.save_document(&path, &text, true) {
+                Some(Ok(())) => {
+                    let t = &mut self.tabs.list[i];
+                    t.ed.mark_saved();
+                    t.edited = None;
+                    h.log(&format!("[quil.code.autosaved] path={} bytes={} hash={:016x}", lossy(&path), text.len(), fnv(&text)));
+                    saved = true;
+                }
+                Some(Err(e)) => {
+                    // Try again after the next rest rather than every frame.
+                    self.tabs.list[i].edited = Some((v, now, now));
+                    h.log(&format!("[quil.code.autosave.failed] status={}", e));
+                    self.status = format!("Could not save {}: {}", lossy(self.tabs.list[i].name()), h.message(e));
+                }
+                None => { self.tabs.list[i].edited = None; return saved; }
+            }
+        }
+        saved
     }
 
     // ---- Idle ----

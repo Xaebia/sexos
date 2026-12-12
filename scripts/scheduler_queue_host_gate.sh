@@ -5,6 +5,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sexos-scheduler-queue.XXXXXX")"
 trap 'rm -rf "$TEST_DIR"' EXIT
-rustc --edition=2021 --test "$ROOT_DIR/kernel/src/scheduler_queue.rs" -o "$TEST_DIR/queue-tests"
+rustc --edition=2021 --test "$ROOT_DIR/crates/sex-kernel-rules/src/scheduler_queue.rs" -o "$TEST_DIR/queue-tests"
 "$TEST_DIR/queue-tests"
 echo '[gate.scheduler_queue_host.result] PASS'

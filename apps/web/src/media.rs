@@ -114,7 +114,7 @@ impl Media {
         match Decoder::open(src) {
             Err(e) => {
                 let mut text = [0u8; 80];
-                sex_pdx::serial_record!("[web.media.failed] node={} err={} why={} last={}", self.node, e.0, e.text(&mut text), last as u8);
+                web_record!("[web.media.failed] node={} err={} why={} last={}", self.node, e.0, e.text(&mut text), last as u8);
                 if last {
                     self.state = State::Failed;
                     self.events.push("error");
@@ -137,7 +137,7 @@ impl Media {
         let info = player.info().clone();
         player.set_volume(self.volume);
         player.set_muted(self.muted);
-        sex_pdx::serial_record!("[web.media.opened] node={} format={} video={} audio={} w={} h={} ms={} sound={}",
+        web_record!("[web.media.opened] node={} format={} video={} audio={} w={} h={} ms={} sound={}",
             self.node, info.format, info.video_codec, info.audio_codec, w, h, info.duration_ms, player.has_sound() as u8);
         self.size = player.size();
         self.player = Some(player);
@@ -305,7 +305,7 @@ impl Media {
                     if self.want_play {
                         self.want_play = false;
                         self.events.extend_from_slice(&["timeupdate", "pause", "ended"]);
-                        sex_pdx::serial_record!("[web.media.ended] node={} frames={} sound_frames={} played={} err={}", self.node, self.frames, p.heard, p.played(), p.error().map_or(0, |e| e.0));
+                        web_record!("[web.media.ended] node={} frames={} sound_frames={} played={} err={}", self.node, self.frames, p.heard, p.played(), p.error().map_or(0, |e| e.0));
                     }
                     break;
                 }
@@ -342,7 +342,7 @@ impl Media {
                 Ok((None, None)) => return,
                 Err(e) => {
                     let mut text = [0u8; 80];
-                    sex_pdx::serial_record!("[web.mse.failed] node={} err={} why={}", self.node, e.0, e.text(&mut text));
+                    web_record!("[web.mse.failed] node={} err={} why={}", self.node, e.0, e.text(&mut text));
                     self.state = State::Failed;
                     self.events.push("error");
                     return;
@@ -355,7 +355,7 @@ impl Media {
         let p = self.player.as_mut().unwrap();
         if let Some(t) = self.pending {
             if m.ready_at(t) {
-                sex_pdx::serial_record!("[web.mse.seek] node={} to={}", self.node, t);
+                web_record!("[web.mse.seek] node={} to={}", self.node, t);
                 p.seek(ms(t));
                 if core::mem::take(&mut self.resume) { p.play(); }
                 self.pending = None;
@@ -503,9 +503,19 @@ fn publish(fonts: &mut Fonts, name: &str, p: &mut Player, controls: bool, audio:
     let pic = p.picture();
     if pic.len() < w * h || w == 0 { return; }
     put(fonts, name, w, h, |px| {
-        px.copy_from_slice(&pic[..w * h]);
+        // Decoded pictures are opaque: set alpha so a 0x00RRGGBB frame is not drawn
+        // as transparent, and so `repaint_pictures` may redraw just the video.
+        for (d, s) in px.iter_mut().zip(&pic[..w * h]) { *d = s | 0xFF00_0000; }
         if controls && h > BAR_H * 2 { bar(px, w, h, h - BAR_H, BAR_H, playing, t, d, true); }
     });
+}
+
+/// Hit test the same source-pixel rectangle the video bar paints.
+pub fn fullscreen_button(source: (usize, usize), local: (i32, i32), display: (i32, i32)) -> bool {
+    let ((w, h), (x, y), (dw, dh)) = (source, local, display);
+    w >= 64 && h > BAR_H * 2 && x >= 0 && x < dw && y >= 0 && y < dh
+        && x as i64 * w as i64 / dw as i64 >= (w - 28) as i64
+        && y as i64 * h as i64 / dh as i64 >= (h - BAR_H) as i64
 }
 
 /// A control bar `rows` high at row `top`: the play or pause sign, then the progress.
@@ -532,8 +542,23 @@ fn bar(px: &mut [u32], w: usize, h: usize, top: usize, rows: usize, playing: boo
             for x in 8..(9 + half * 2).min(w) { row[x] = ink; }
         }
     }
+    let button = over && w >= 64;
+    if button {
+        // Four corners distinguish fullscreen from progress and play.
+        let left = w - 21;
+        for dy in 0..12 {
+            let row = &mut px[(mid - 6 + dy) * w..(mid - 5 + dy) * w];
+            if dy == 0 || dy == 11 {
+                row[left..left + 4].fill(ink);
+                row[left + 8..left + 12].fill(ink);
+            } else if !(4..8).contains(&dy) {
+                row[left] = ink;
+                row[left + 11] = ink;
+            }
+        }
+    }
     // Progress: a track and how far along it is.
-    let (x0, x1) = (24usize, w.saturating_sub(8));
+    let (x0, x1) = (24usize, w.saturating_sub(if button { 30 } else { 8 }));
     if x1 <= x0 { return; }
     let done = if d > 0 { x0 + ((x1 - x0) as u64 * t.min(d) / d) as usize } else { x0 };
     for y in mid - 1..=mid + 1 {
@@ -547,12 +572,12 @@ pub fn decode_avif(bytes: &[u8], max_w: usize, max_h: usize) -> Option<Image> {
     match sex_media::decode_picture(bytes, max_w, max_h) {
         Ok((width, height, pixels)) => {
             let centre = pixels[(height / 2) * width + width / 2];
-            sex_pdx::serial_record!("[web.avif] w={} h={} bytes={} centre={:06x}", width, height, bytes.len(), centre & 0xFF_FFFF);
+            web_record!("[web.avif] w={} h={} bytes={} centre={:06x}", width, height, bytes.len(), centre & 0xFF_FFFF);
             Some(Image { width, height, pixels })
         }
         Err(e) => {
             let mut buf = [0u8; 64];
-            sex_pdx::serial_record!("[web.avif] failed: {}", e.text(&mut buf));
+            web_record!("[web.avif] failed: {}", e.text(&mut buf));
             None
         }
     }
