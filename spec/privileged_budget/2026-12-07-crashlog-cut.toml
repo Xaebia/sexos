@@ -1,0 +1,2 @@
+change = -20
+reason = "Lowered. Deduplicated fnv64 and OP_LOG_HEAD/OP_LOG_TAIL in crash_log.rs (-20 lines in both kernel/src and total kernel-mode code: 38,197 -> 38,177)."
