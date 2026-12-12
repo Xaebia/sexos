@@ -4971,8 +4971,10 @@ dependencies = [
 name = "leeloo-keychain"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "base64 0.23.1",
  "chacha20poly1305",
+ "hkdf",
  "hmac 0.12.1",
  "sha2 0.10.9",
 ]
