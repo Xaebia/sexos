@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', 'de269b5bf9c9d256bc0151f41bb288f7a4a0b9086ba1af9a373e518b7e525101'),  # L13 merge: master's x9_dma_fast mod plus our mod hw_trace; no wait changed, 2026-12-12
+
     ('timed', 'servers/sexnet/src/main.rs', '05daf8b203e4de60382c2cd25d6503d58a905f89c9abd43058b6fc012e390043'),  # L13 adds mod hw_trace only; no wait changed, 2026-12-10
     ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:05d0b0e3f7f2833591ff9eeef8d7feb210958631d8c27b26ac0bc902a8ba5d64'),  # full-screen pending check moved to its own yield/continue line before the idle check; same condition set, no new wait, 2026-12-10
     ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into quieter GPU power log; no new wait, 2026-12-11
