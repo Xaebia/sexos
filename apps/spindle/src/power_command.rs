@@ -110,6 +110,9 @@ pub fn power_command(sb: &mut Scrollback) {
 
     // Surface latest C-state residency and AWCC fan/temp readings from the kernel/sexacpi log.
     crate::hw_command::newest(b"[acpi.idle.residency]", sb);
+    crate::hw_command::newest(b"[acpi.idle.residency.delta]", sb);
+    crate::hw_command::newest(b"[acpi.idle.residency.c7_0]", sb);
+    crate::hw_command::newest(b"[acpi.idle.residency.c7_1]", sb);
     let before = sb.total_lines;
     crate::hw_command::newest(b"[sexacpi.awcc]", sb);
     crate::hw_command::newest(b"[sexacpi.awcc.reading]", sb);

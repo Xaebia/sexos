@@ -1,0 +1,25 @@
+# PR 1300: Raw _CST logging, drop 1000us _CST filter, and per-core 0x3FC/0x3FD/0x3FE + package residency deltas.
+name = "pr-1300"
+about = "Logs every raw _CST entry, accepts >1000us _CST states, and reports 10s deltas for per-core C3/C6/C7 and package C2..C10 MSRs"
+proof = "P3"
+
+[[step]]
+send = "hw sexacpi.cst.raw"
+wait = 6
+expect = ['\[sexacpi\.cst\.raw\] index=0']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "power"
+wait = 6
+expect = ['idle=C[23]\(\d+us,mwait\)', '\[acpi\.idle\.residency\] cores=[1-9]\d*']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+sleep = 10
+
+[[step]]
+send = "power"
+wait = 6
+expect = ['\[acpi\.idle\.residency\.delta\] dt_ms=\d+ d_core_c3=\d+ d_core_c6=\d+ d_core_c7=\d+ d_pkg_c2=\d+']
+forbid = ['(?i)panic', 'fault']

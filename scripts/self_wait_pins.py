@@ -21,6 +21,9 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', '830b1f7b748d7422beb32928c35b2177cd08c07da66c79cbbb07c0e8bdaa5c6b', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into #1300 (Tiger Lake C-states); no new wait, 2026-12-12, 2026-12-12
+
+    ('acpi', 'f1d4db0b20e4c181b3bd2b3e72bea4244bbbda7177d8ec33bdb38ad7e8ed07a7', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi logs raw _CST entries and drops 1000us _CST filter; self-wait unchanged, 2026-12-07
     ('acpi', 'b7c7df164903867943bd4e37e3068c7f6fafc8da4d3305af39671768518f143b', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into #1291 (Tiger Lake C-states); no new wait, 2026-12-12, 2026-12-12
 
     ('acpi', '743793c85941e88d60a4ecfc2d72c12085483b0bd8c59a9bc7886e93fa1a5485', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only _OSC/_PDC (0x031A) + _CST fallback; main loop self-wait unchanged, 2026-12-07
