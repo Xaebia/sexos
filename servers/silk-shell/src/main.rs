@@ -23,6 +23,7 @@ mod restricted_coordinator;
 mod restricted_routes;
 #[cfg(sexos_input_payload_proof)]
 mod wait_observer;
+mod pads_glue;
 mod app_input;
 mod fullscreen;
 mod wm;
@@ -614,6 +615,8 @@ pub extern "C" fn _start() -> ! {
         // Success means enqueue only; sexinput validates caller and version.
         #[cfg(sexos_input_payload_proof)]
         wait_observer::poll();
+        // Game controllers for the focused program (pads_glue.rs).
+        unsafe { pads_glue::poll(); }
         if shell_ready_publisher.poll() {
             serial_println!("[silk-shell.ready.notify] to=sexinput");
         }
@@ -1359,6 +1362,8 @@ pub extern "C" fn _start() -> ! {
         }
         if msg.type_id==sex_pdx::document_view::READY{unsafe{if let Some(e)=APP_CUSTODY.iter().flatten().find(|e|document_view_sender(e,&msg)){let view=app_catalog::by_target(e.target).unwrap();let frame=view.frame();DOCUMENT_VIEWS[app_catalog::document_view_index(e.target).unwrap()].refresh();if let Some((x,y,w,h))=get_surface_bounds(frame){native_child_geometry(frame,x,y,w,h);}}}continue;}
         if msg.type_id==sex_pdx::document_view::OPEN_LINEN{unsafe{if APP_CUSTODY.iter().flatten().any(|e|document_view_sender(e,&msg)){focus_or_open_linen();sex_pdx::serial_record!("[shell.document.open] target={} linen=200",msg.caller_pd);}}continue;}
+        if msg.type_id==sex_pdx::app_pad::OP_PAD{unsafe{pads_glue::received(&msg);}continue;}
+        if msg.type_id==sex_pdx::app_pad::OP_PAD_OUT{unsafe{pads_glue::program_output(&msg);}continue;}
         match msg.type_id {
                 OP_AUTODEMO_TICK => {
                     unsafe { maybe_run_cursor_autodemo(); }

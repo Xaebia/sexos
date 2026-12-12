@@ -1984,6 +1984,7 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "sex-bt",
+ "sex-gamepad",
  "sex-pdx",
 ]
 
@@ -7747,6 +7748,7 @@ version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
  "p256",
+ "sex-gamepad",
 ]
 
 [[package]]
@@ -7989,6 +7991,10 @@ version = "0.1.0"
 dependencies = [
  "ttf-parser",
 ]
+
+[[package]]
+name = "sex-gamepad"
+version = "0.1.0"
 
 [[package]]
 name = "sex-gate"
@@ -8989,6 +8995,7 @@ dependencies = [
 name = "sexusb"
 version = "0.1.0"
 dependencies = [
+ "sex-gamepad",
  "sex-pdx",
  "sex-rt",
  "sex-thunderbolt",

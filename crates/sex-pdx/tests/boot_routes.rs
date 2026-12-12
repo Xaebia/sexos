@@ -85,6 +85,7 @@ fn a_full_boot_logs_what_it_always_did() {
         "[bootgraph.cap.grant from=kernel to=12 slot=SLOT_SHELL target=3 ok=1 optional=1]",
         "[kernel.cap.spindle] storage=true bell=true linen=true shell=true",
         "[kernel.cap.usb_disk] files=11 usb=5 slot=0x3e8",
+        "[kernel.cap.pad_out] shell->sexusb slot=265",
         "[kernel.cap.block] sexfiles->sexdrive slot=15",
         "[bootgraph.cap.grant from=kernel to=11 slot=SLOT_BLOCK target=2 ok=1 optional=1]",
         "[slot.net.grant.browser.begin] target=kaleidoscope slot=18 pd=15",
