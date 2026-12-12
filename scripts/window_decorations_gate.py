@@ -3,7 +3,8 @@
 
 A program (the calculator) is opened from Spindle. Then, on its title bar:
 a double click maximises it and a second one restores it; a right click
-opens the window menu, which Display draws, and its Float row floats the
+opens the window menu (Ruffle, the one context menu, drawn by Display),
+and its Float row floats the
 window; the float button tiles it again; the maximise button maximises it;
 and the close button ends the program (its own close receipt, then the
 kernel retiring its private memory). Every step waits for the Shell's
@@ -17,7 +18,13 @@ from quil_autosave_gate import boot
 ROOT = Path(__file__).resolve().parents[1]
 FRAME = (r'\[shell.decor.frame\] frame=(\d+) sid={sid} x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+) title_h=(\d+) title_x=(-?\d+) '
          r'close=(-?\d+),(-?\d+) max=(-?\d+),(-?\d+) float=(-?\d+),(-?\d+)')
-MENU = (r'\[shell.decor.menu\] open=1 frame={frame} sid={sid} rows=(\d+) x=(\d+) y=(\d+) w=(\d+) h=(\d+) row_h=(\d+) pad=(\d+)')
+MENU = r'\[shell.decor.menu\] open=1 frame={frame} sid={sid} rows=(\d+) x=(-?\d+) y=(-?\d+) via=ruffle'
+RUFFLE = r'\[display.ruffle.draw\] depth=1 lit=\S+ panel=(\d+)x(\d+)\+(\d+)\+(\d+)'
+# sex_pdx::ruffle: PAD 5, ROW 26 (logical pixels; scale 1 at this resolution).
+PAD, ROW = 5, 26
+# Maximise, Float, Tile Left, Tile Right, a rule, Move to Workspace and its 8
+# other workspaces, Window Colour and its 9 colours, a rule, Minimise, Close.
+WINDOW_ROWS = 27
 
 
 def main():
@@ -92,19 +99,19 @@ def main():
         action(fid, sid, 'maximise', 'double_click', s, ' zoomed=0'); time.sleep(1)
         f = frame(sid)
 
-        # Right click on the title: the window menu, drawn by Display.
+        # Right click on the title: the window menu, in Ruffle, drawn by Display.
         s = len(t()); tx, ty = title_point(f); click(tx, ty, 'right')
-        menu = wait(MENU.format(frame=fid, sid=sid), s, 30)
-        rows, mx, my, mw, mh, row_h, pad = map(int, menu.groups())
-        if rows != 11: raise RuntimeError(f'window menu has {rows} rows, want 11 (maximise, float, 8 workspaces, close)')
-        wait(rf'\[display.window_menu\] shown=1 rows={rows} ', s, 30)
-        wait(rf'\[display.window_menu.draw\] rows={rows} panel={mw}x{mh}\+{mx}\+{my}', s, 30)
+        rows = int(wait(MENU.format(frame=fid, sid=sid), s, 30)[1])
+        if rows != WINDOW_ROWS: raise RuntimeError(f'window menu has {rows} rows, want {WINDOW_ROWS}')
+        wait(rf'\[shell.ruffle\] open=1 owner=window rows={rows} ', s, 30)
+        wait(rf'\[display.ruffle\] shown=1 rows={rows} ', s, 30)
+        mw, mh, mx, my = map(int, wait(RUFFLE, s, 30).groups())
         time.sleep(1); q.cmd('screendump', {'filename': str(out / 'window-menu.ppm')})
         # Row 1 is Float: choosing it floats the window and hides the menu.
-        s = len(t()); click(mx + pad + 20, my + pad + row_h + row_h // 2)
+        s = len(t()); click(mx + 40, my + PAD + ROW + ROW // 2)
         wait(r'\[shell.decor.menu\] open=0 reason=chose action=float', s, 30)
         action(fid, sid, 'float', 'menu', s, ' zoomed=0 floating=1')
-        wait(r'\[display.window_menu\] shown=0', s, 30); time.sleep(1)
+        wait(r'\[display.ruffle\] shown=0', s, 30); time.sleep(1)
 
         # The float button tiles it again.
         f = frame(sid); s = len(t()); click(f['float_x'], f['float_y'])
@@ -126,7 +133,7 @@ def main():
         for bad in ('KERNEL PANIC', 'panicked', '[abacus.fatal]'):
             if bad in text: raise RuntimeError('guest reported ' + bad)
         result = dict(ok=True, target=int(target), task=int(task), sid=sid, frame=fid, menu=[mx, my, mw, mh], steps=steps, retired=retired[0],
-                      scope=f'QEMU {a.resolution}: title bar double-click maximise/restore, right-click window menu drawn by Display and its Float row, float and maximise buttons, close button ends the program')
+                      scope=f'QEMU {a.resolution}: title bar double-click maximise/restore, right-click window menu in Ruffle drawn by Display and its Float row, float and maximise buttons, close button ends the program')
         (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n'); print(json.dumps(result))
     except Exception as e:
         (out / 'result.json').write_text(json.dumps(dict(ok=False, error=str(e), steps=steps)) + '\n'); raise

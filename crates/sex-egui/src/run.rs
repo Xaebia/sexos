@@ -55,6 +55,7 @@ fn run_inner(options: Options, frame: &mut dyn FnMut(&egui::Context, egui::RawIn
         };
         let mut closing = false;
         let mut resized = false;
+        let mut menu_answered = false;
         let mut next = first;
         while let Some(event) = next {
             let ppp = options.scale * ctx.zoom_factor();
@@ -111,7 +112,18 @@ fn run_inner(options: Options, frame: &mut dyn FnMut(&egui::Context, egui::RawIn
                     keys::pointer_events(p.x, p.y, kind, ppp, ptr_mods, &mut events);
                 }
                 // Drops reach egui once dnd forwarding lands (sex_app::dnd holds the bytes).
-                WinEvent::Drop { .. } | WinEvent::DragEnded { .. } | WinEvent::Menu(_) => {}
+                WinEvent::Drop { .. } | WinEvent::DragEnded { .. } => {}
+                // A text field's system context menu answered: the field takes it next frame.
+                WinEvent::Menu(e) => {
+                    use sex_app::menu::Event as M;
+                    let a = match e {
+                        M::Chosen { id, .. } => crate::MenuAnswer::Chosen(id),
+                        M::Dismissed { .. } => crate::MenuAnswer::Dismissed,
+                        M::Refused { .. } => crate::MenuAnswer::Refused,
+                    };
+                    crate::menu_answer(e.token(), a);
+                    menu_answered = true;
+                }
             }
             next = window.poll();
         }
@@ -119,7 +131,7 @@ fn run_inner(options: Options, frame: &mut dyn FnMut(&egui::Context, egui::RawIn
             sex_std::sex_pdx::serial_record!("[egui.closed] target={} task={} frames={}", target, task, frames);
             window_close();
         }
-        if !resized && events.is_empty() && due.map_or(true, |at| at > Instant::now()) { continue; }
+        if !resized && !menu_answered && events.is_empty() && due.map_or(true, |at| at > Instant::now()) { continue; }
 
         let (width, height) = window.size();
         let began = Instant::now();
