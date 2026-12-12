@@ -12,5 +12,8 @@ chrome = ["font", "dep:sex-icons"]
 
 [dependencies]
 libm = "0.2"
-sex-font = { path = "../sex-font", optional = true }
+sex-font = { path = "../sex-font", optional = true, default-features = false }
 sex-icons = { path = "../sex-icons", optional = true }
+
+[dev-dependencies]
+sex-font = { path = "../sex-font", features = ["bundled-fonts"] }

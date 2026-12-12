@@ -31,6 +31,7 @@ const FRAME: Duration = Duration::from_millis(16);
 fn run_inner(options: Options, frame: &mut dyn FnMut(&egui::Context, egui::RawInput) -> egui::FullOutput) -> ! {
     let window = sex_std::window();
     window.title(options.title.as_bytes());
+    sex_app::fonts::install();
     let ctx = crate::new_context();
     let mut painter = Painter::new();
     let start = Instant::now();

@@ -307,7 +307,7 @@ impl Ui {
         let palette = Palette::from_tokens(theme);
         let theme_generation = sex_app::settings::generation().unwrap_or(0);
         sex_std::record(&format!("[assuit.theme] mode={:?} accent={:06x}", theme.mode, palette.selected));
-        Ui { palette, chrome: Chrome::new(chrome::MENUS, chrome::BUTTONS, Some("Paragraph Styles")), panel_styles: Vec::new(), injected: None, untitled: false, form: None, bold: Pen::new(sex_font::GEIST_SANS_SEMIBOLD, 15), theme_generation, book, name, zoom: 1.0, scroll: 0, shown: Vec::new(), message: String::new(), pen: Pen::sans(13), places: Vec::new(), surface_size: (0, 0), find: None, picker: None, table_gallery: None, ask: None, dictionary: None, proof: None, help: false, recovered: false, unkept: None, closing_after_keep_failure: false, close_decline_pending: false, scroll_to: None, preview_page: None, want: None, unsaved: None, dialog: None, close_declined: false, quit: false }
+        Ui { palette, chrome: Chrome::new(chrome::MENUS, chrome::BUTTONS, Some("Paragraph Styles")), panel_styles: Vec::new(), injected: None, untitled: false, form: None, bold: Pen::weighted(false, sex_font::Weight::SemiBold, false, 15), theme_generation, book, name, zoom: 1.0, scroll: 0, shown: Vec::new(), message: String::new(), pen: Pen::sans(13), places: Vec::new(), surface_size: (0, 0), find: None, picker: None, table_gallery: None, ask: None, dictionary: None, proof: None, help: false, recovered: false, unkept: None, closing_after_keep_failure: false, close_decline_pending: false, scroll_to: None, preview_page: None, want: None, unsaved: None, dialog: None, close_declined: false, quit: false }
     }
 
     fn scale(&mut self, page: usize, width: i32) -> f32 {

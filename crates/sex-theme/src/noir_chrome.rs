@@ -91,9 +91,9 @@ impl Default for Ink { fn default() -> Self { Ink::new() } }
 
 impl Ink {
     pub fn new() -> Ink {
-        let f = |w| Font::new(sex_font::geist_weight(false, w, false));
+        let f = |w| sex_font::resolve_font(false, w, false);
         Ink {
-            fonts: [f(Weight::Regular), f(Weight::Medium), f(Weight::SemiBold), Font::new(sex_font::GEIST_MONO)],
+            fonts: [f(Weight::Regular), f(Weight::Medium), f(Weight::SemiBold), sex_font::resolve_font(true, Weight::Regular, false)],
             glyphs: BTreeMap::new(),
             icons: BTreeMap::new(),
             acc: vec![0; scratch_len(MAX_GLYPH, MAX_GLYPH)],

@@ -3,37 +3,14 @@
 //! Event List (`D`), and macOS-style Menu Bar for Moan Studio on SexOS.
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
-    Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Key, Rect, RichText, Sense, Stroke,
+    StrokeKind,
 };
-use std::sync::Arc;
-
-const GEIST_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/geist/Geist-Regular.ttf");
-const GEIST_MONO: &[u8] = include_bytes!("../../../assets/fonts/geist/GeistMono-Regular.ttf");
 
 /// Install Geist (proportional) and GeistMono (monospace) as the primary egui fonts
-/// so Moan Studio matches macOS / Logic Noir typography cleanly.
+/// so Moan Studio matches macOS / Logic Noir typography cleanly via `sex-egui` / `SharedFontPool`.
 pub fn install_geist_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        "Geist".to_owned(),
-        Arc::new(FontData::from_static(GEIST_REGULAR)),
-    );
-    fonts.font_data.insert(
-        "GeistMono".to_owned(),
-        Arc::new(FontData::from_static(GEIST_MONO)),
-    );
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "Geist".to_owned());
-    fonts
-        .families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .insert(0, "GeistMono".to_owned());
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(sex_egui::noir_font_definitions());
 }
 
 /// QWERTY -> semitone offset from current octave root (Logic Pro Musical Typing layout).

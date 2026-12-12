@@ -412,7 +412,7 @@ const TEXT_ACC_LEN: usize = sex_font::raster::scratch_len(MAX_TEXT_BOX, MAX_TEXT
 /// Measures the integer pixel width of `text` in `Geist` (`weight`) at `px_size` pixels.
 #[cfg(feature = "font")]
 pub fn measure_noir_text(px_size: u16, weight: sex_font::Weight, text: &str) -> i32 {
-    let Some(font) = sex_font::Font::new(sex_font::geist_weight(false, weight, false)) else {
+    let Some(font) = sex_font::resolve_font(false, weight, false) else {
         return 0;
     };
     let size = (px_size as u32).clamp(6, 28) * 64;
@@ -451,7 +451,7 @@ pub fn draw_noir_text_weight(
     if buf.len() < stride.saturating_mul(buf_h) {
         return 0;
     }
-    let Some(font) = sex_font::Font::new(sex_font::geist_weight(false, weight, false)) else {
+    let Some(font) = sex_font::resolve_font(false, weight, false) else {
         return 0;
     };
     let px = (px_size as usize).clamp(6, 28);

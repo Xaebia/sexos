@@ -286,8 +286,8 @@ pub struct Moving {
 
 impl Fonts {
     pub fn new() -> Option<Self> {
-        let sans = Font::new(sex_font::GEIST_SANS)?;
-        let mono = Font::new(sex_font::GEIST_MONO)?;
+        let sans = sex_font::resolve_font(false, sex_font::Weight::Regular, false)?;
+        let mono = sex_font::resolve_font(true, sex_font::Weight::Regular, false)?;
         // The cache is all zeroes when empty; allocate it zeroed rather than build it on the stack.
         let cache = unsafe {
             let layout = core::alloc::Layout::new::<Cache>();
@@ -342,7 +342,7 @@ fn ttf_check(data: &[u8]) -> Option<()> { Font::new(data).map(|_| ()) }
 
 /// Text width in pixels, as layout measures it, without a [`Fonts`].
 pub fn measure(text: &str, font: FontKey) -> i32 {
-    let (Some(sans), Some(mono)) = (Font::new(sex_font::GEIST_SANS), Font::new(sex_font::GEIST_MONO)) else { return 0 };
+    let (Some(sans), Some(mono)) = (sex_font::resolve_font(false, sex_font::Weight::Regular, false), sex_font::resolve_font(true, sex_font::Weight::Regular, false)) else { return 0 };
     let faces = Faces { sans: &sans, mono: &mono, web: &[] };
     let mut any = false;
     let pen = faces.advances(text, font, |_, _, _| any = true);

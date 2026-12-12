@@ -12,7 +12,10 @@ std = ["sex-archive/std"]
 [dependencies]
 sex-image = { path = "../sex-image" }
 sex-archive = { path = "../sex-archive", default-features = false }
-sex-font = { path = "../sex-font" }
+sex-font = { path = "../sex-font", default-features = false }
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 libm = "0.2"
+
+[dev-dependencies]
+sex-font = { path = "../sex-font", features = ["bundled-fonts"] }
 

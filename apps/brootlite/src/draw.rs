@@ -181,8 +181,8 @@ pub struct TextPainter {
 impl TextPainter {
     pub fn new() -> Self {
         Self {
-            regular: Font::new(sex_font::GEIST_SANS),
-            bold: Font::new(sex_font::GEIST_SANS_BOLD),
+            regular: sex_font::resolve_font(false, sex_font::Weight::Regular, false),
+            bold: sex_font::resolve_font(false, sex_font::Weight::Bold, false),
             acc: Vec::new(),
             glyph: Vec::new(),
         }

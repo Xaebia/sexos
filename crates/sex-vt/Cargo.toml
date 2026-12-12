@@ -14,7 +14,7 @@ vte = { version = "0.15", default-features = false }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 # Character widths: wide (two cells) and zero-width (combining) characters.
 sex-shape = { path = "../sex-shape" }
-sex-font = { path = "../sex-font", optional = true }
+sex-font = { path = "../sex-font", optional = true, default-features = false }
 # MIT, no_std without its default `std` feature: OpenType shaping (a Rust HarfBuzz), for
 # the contextual alternates JetBrains Mono's ligatures are made of.
 rustybuzz = { version = "0.20", default-features = false, optional = true }
@@ -27,7 +27,7 @@ default = ["regex"]
 # Regex scrollback search; plain-text search works without it.
 regex = ["dep:regex-automata"]
 # Drawing cells into a program's pixels with Geist Mono.
-render = ["dep:sex-font"]
+render = ["dep:sex-font", "sex-font/bundled-fonts"]
 # JetBrains Mono's coding ligatures (`->`, `=>`, `!=`): runs of punctuation shaped with
 # rustybuzz, each glyph kept in its cell and the ink that reaches back drawn there too.
 ligatures = ["render", "dep:rustybuzz"]

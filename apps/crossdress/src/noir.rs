@@ -119,8 +119,8 @@ pub struct NoirPainter {
 impl NoirPainter {
     pub fn new() -> Self {
         Self {
-            sans: Font::new(sex_font::GEIST_SANS),
-            mono: Font::new(sex_font::GEIST_MONO),
+            sans: sex_font::resolve_font(false, sex_font::Weight::Regular, false),
+            mono: sex_font::resolve_font(true, sex_font::Weight::Regular, false),
             acc: vec![0; scratch_len(64, 64)],
             glyph: vec![0; 64 * 64],
         }

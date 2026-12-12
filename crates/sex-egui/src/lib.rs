@@ -202,9 +202,13 @@ const fn c32(xrgb: u32) -> egui::Color32 {
 /// - `Proportional` / `TextStyle::Body`: `Geist-Medium` (500) with light CoreText-style hinting
 /// - `FontFamily::Name("SemiBold")` / `TextStyle::Heading` / `TextStyle::Button`: `Geist-SemiBold` (600)
 /// - `Monospace` / `TextStyle::Monospace`: `GeistMono-Medium` (500)
-/// Preserves egui's built-in icon and monochrome emoji fallbacks.
+///
+/// Resolves faces zero-copy from the system [`sex_font::SharedFontPool`] (or statically
+/// bundled Geist faces when `sex-font/bundled-fonts` is enabled for host tests/tools),
+/// avoiding egui's redundant embedded `default_fonts` and `monochrome_emoji_fonts`.
 pub fn noir_font_definitions() -> egui::FontDefinitions {
     use egui::epaint::text::{HintingTarget, SmoothHinting};
+    use sex_font::Weight;
     use std::sync::Arc;
 
     let mut fonts = egui::FontDefinitions::default();
@@ -217,29 +221,38 @@ pub fn noir_font_definitions() -> egui::FontDefinitions {
         ..Default::default()
     };
 
-    fonts.font_data.insert(
-        "Geist-Medium".to_owned(),
-        Arc::new(egui::FontData::from_static(sex_font::GEIST_SANS_MEDIUM).tweak(tweak.clone())),
-    );
-    fonts.font_data.insert(
-        "Geist-SemiBold".to_owned(),
-        Arc::new(egui::FontData::from_static(sex_font::GEIST_SANS_SEMIBOLD).tweak(tweak.clone())),
-    );
-    fonts.font_data.insert(
-        "Geist-Regular".to_owned(),
-        Arc::new(egui::FontData::from_static(sex_font::GEIST_SANS).tweak(tweak.clone())),
-    );
-    fonts.font_data.insert(
-        "GeistMono-Medium".to_owned(),
-        Arc::new(egui::FontData::from_static(sex_font::GEIST_MONO_MEDIUM).tweak(tweak)),
-    );
+    let mut insert_face = |name: &str, mono: bool, weight: Weight| -> bool {
+        if let Some(bytes) = sex_font::resolve_geist(mono, weight, false) {
+            fonts.font_data.insert(
+                name.to_owned(),
+                Arc::new(egui::FontData::from_static(bytes).tweak(tweak.clone())),
+            );
+            true
+        } else {
+            false
+        }
+    };
 
-    if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+    let has_medium = insert_face("Geist-Medium", false, Weight::Medium);
+    let has_semibold = insert_face("Geist-SemiBold", false, Weight::SemiBold);
+    let has_regular = insert_face("Geist-Regular", false, Weight::Regular);
+    let has_mono = insert_face("GeistMono-Medium", true, Weight::Medium);
+
+    let prop = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+    if has_regular {
         prop.insert(0, "Geist-Regular".to_owned());
+    }
+    if has_medium {
         prop.insert(0, "Geist-Medium".to_owned());
     }
     let semibold_chain = {
-        let mut v = vec!["Geist-SemiBold".to_owned(), "Geist-Medium".to_owned()];
+        let mut v = Vec::new();
+        if has_semibold {
+            v.push("Geist-SemiBold".to_owned());
+        }
+        if has_medium {
+            v.push("Geist-Medium".to_owned());
+        }
         if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
             for f in prop {
                 if f != "Geist-Medium" && f != "Geist-Regular" {
@@ -251,8 +264,12 @@ pub fn noir_font_definitions() -> egui::FontDefinitions {
     };
     fonts.families.insert(egui::FontFamily::Name("SemiBold".into()), semibold_chain);
 
-    if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-        mono.insert(0, "GeistMono-Medium".to_owned());
+    if has_mono {
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "GeistMono-Medium".to_owned());
     }
     fonts
 }

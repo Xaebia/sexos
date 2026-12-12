@@ -153,7 +153,7 @@ pub struct Layout {
 pub(crate) struct Mono { font: Option<sex_font::Font<'static>>, cells: BTreeMap<u32, Vec<u8>>, acc: Vec<i32>, size: (usize, usize) }
 
 impl Mono {
-    fn new() -> Mono { Mono { font: sex_font::Font::new(sex_font::GEIST_MONO), cells: BTreeMap::new(), acc: Vec::new(), size: (0, 0) } }
+    fn new() -> Mono { Mono { font: sex_font::resolve_font(true, sex_font::Weight::Regular, false), cells: BTreeMap::new(), acc: Vec::new(), size: (0, 0) } }
     pub(crate) fn cell(&mut self, c: char, (w, h): (usize, usize)) -> &[u8] {
         if self.size != (w, h) { self.cells.clear(); self.size = (w, h); self.acc = vec![0; sex_font::raster::scratch_len(w, h)]; }
         let k = c as u32;
