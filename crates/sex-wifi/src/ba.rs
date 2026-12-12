@@ -21,9 +21,12 @@
 //! NSSN on when the firmware's reorder timer fires or the AP sends a block-ack
 //! request. CCMP replay checks run on frames as they are released, in order.
 //!
-//! One session at a time (the busiest TID, normally 0); another TID's request is
-//! declined and that TID's traffic stays unaggregated. A-MSDUs inside A-MPDUs are
-//! declined too (one frame per sequence number keeps the window simple).
+//! Up to `SESSIONS` sessions at once, one per TID, as iwlwifi keeps one per TID
+//! (`iwl_mvm_sta_rx_agg`, up to `IWL_MAX_BAID`). With one session only, the x17's
+//! AP opened it on TID 6 first (a few voice-class frames) and the TID 0 download
+//! that followed was declined, so every best-effort frame went unaggregated
+//! (v384: 18,639 TID 0 frames, the session on TID 6 passed 52). A-MSDUs inside
+//! A-MPDUs are declined (one frame per sequence number keeps the window simple).
 use crate::hcmd::{self as h, Packet};
 use crate::ieee80211 as w;
 use crate::join::{ADD_STA_BYTES, MAC_ID, STATION_ID};
@@ -38,6 +41,9 @@ pub const STATUS_SUCCESS: u16 = 0;
 pub const STATUS_REQUEST_DECLINED: u16 = 37;
 /// Our reorder window (the AP may ask for up to 256 on HE; 64 is iwx's).
 pub const WINDOW: usize = 64;
+/// Receive block-ack sessions at once (one per TID; the firmware has 32 BAIDs).
+/// Four covers the four access categories; each costs a window of `Slots`.
+pub const SESSIONS: usize = 4;
 
 pub const RX_BAID_ALLOCATION_CONFIG_CMD: u8 = 0x16;
 pub const BAID_CONFIG_BYTES: usize = 16;
@@ -85,6 +91,28 @@ pub fn parse_delba(frame: &[u8]) -> Option<(u8, bool)> {
 
 /// The window we answer with: the AP's (0 means "any"), at most ours.
 pub fn window_for(req: &AddbaRequest) -> u16 { if req.window == 0 { WINDOW as u16 } else { req.window.min(WINDOW as u16) } }
+
+/// Reason code in our DELBA: unspecified, as mac80211 sends when the driver
+/// stops a receive session (`ieee80211_stop_rx_ba_session`).
+pub const REASON_UNSPECIFIED: u16 = 1;
+
+/// A DELBA from us as the recipient of the AP's session on `tid`: the AP drops
+/// its side and asks again with a fresh ADDBA (new SSN).
+pub fn delba(out: &mut [u8], bssid: &[u8; 6], me: &[u8; 6], seq: u16, tid: u8, reason: u16) -> usize {
+    out[..2].copy_from_slice(&FC_ACTION.to_le_bytes());
+    out[2..4].fill(0);
+    out[4..10].copy_from_slice(bssid);
+    out[10..16].copy_from_slice(me);
+    out[16..22].copy_from_slice(bssid);
+    out[22..24].copy_from_slice(&(seq << 4).to_le_bytes());
+    let params: u16 = (tid as u16 & 0xf) << 12; // initiator bit 11 clear: we are the recipient
+    let b = &mut out[24..30];
+    b[0] = CATEGORY_BLOCK_ACK;
+    b[1] = DELBA;
+    b[2..4].copy_from_slice(&params.to_le_bytes());
+    b[4..6].copy_from_slice(&reason.to_le_bytes());
+    30
+}
 
 /// The ADDBA response (no A-MSDU in A-MPDU, immediate policy, our window).
 pub fn addba_response(out: &mut [u8], bssid: &[u8; 6], me: &[u8; 6], seq: u16, req: &AddbaRequest, status: u16) -> usize {
@@ -190,8 +218,11 @@ pub struct Session {
     pub passed: u64,
     pub released: u64,
     pub dropped: u64,
-    /// Frames dropped in a row (old or duplicate): a firmware window out of step
-    /// with the AP drops every frame, and the link gives up on reordering.
+    /// Frames the firmware marked old (below its window) in a row: a firmware
+    /// window out of step with the AP marks every frame old, and the link tears
+    /// the session down (`iwl_mvm_oldsn_workaround`). Duplicates (the AP's retry
+    /// of an A-MPDU whose block ack it missed) are dropped but not counted: they
+    /// are normal, and counting them gave up on a healthy session on the x17.
     pub consecutive_drops: u32,
 }
 
@@ -219,7 +250,8 @@ impl Session {
             self.valid = true;
         }
         if bar { return Verdict::Drop; } // the caller releases up to NSSN
-        if duplicate || old { self.dropped += 1; self.consecutive_drops += 1; return Verdict::Drop; }
+        if old { self.dropped += 1; self.consecutive_drops += 1; return Verdict::Drop; }
+        if duplicate { self.dropped += 1; return Verdict::Drop; }
         self.consecutive_drops = 0;
         if self.stored == 0 && seq_lt(sn, nssn) {
             if last && seq_lt(self.head, nssn) { self.head = nssn; }
