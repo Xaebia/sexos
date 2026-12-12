@@ -1,0 +1,2 @@
+change = -90
+reason = "Lowered. Deleted duplicate ACPI Handler boilerplate in apic.rs and deduplicated IO/MMIO/PM1 ladders in hal/acpi.rs (-94 lines in both kernel/src and total kernel-mode code: 38,291 -> 38,197)."
