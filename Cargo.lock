@@ -8349,6 +8349,7 @@ dependencies = [
  "p256",
  "serde",
  "serde_json",
+ "sex-crypt",
  "sha2 0.10.9",
  "shibari",
  "zeroize",
