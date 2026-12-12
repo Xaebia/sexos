@@ -1,0 +1,224 @@
+{
+ "version": 403,
+ "branch": null,
+ "base": "master",
+ "base_sha": "f4188c5c9ede4ca4422f0181d9883984c11140ba",
+ "cutoff": "2026-12-12T11:30Z",
+ "inputs": "1fa6d67d6af9fae0",
+ "series": [
+  {
+   "name": "pr-1076",
+   "pr": 1076,
+   "check": null,
+   "head": "a7fe87ba794e9b2252d20ea4896fc5830728c422",
+   "commits": 11,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "9903fb0b6e does not apply: .github/workflows/ci.yml, Cargo.toml, crates/sex-app/src/lib.rs, crates/sex-pdx/src/lib.rs, crates/sex-sdl/build.rs, crates/sex-sdl/src/lib.rs"
+  },
+  {
+   "name": "pr-1411",
+   "pr": 1411,
+   "check": "scripts/x17/checks/pr-1411.toml",
+   "head": "cfe48a6004456ce0ce9c040a9466c816c822521a",
+   "commits": 4,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1458",
+   "pr": 1458,
+   "check": null,
+   "head": "e8debd81fa2ef1673f9edc379d52b57f2066e64e",
+   "commits": 2,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1459",
+   "pr": 1459,
+   "check": "scripts/x17/checks/pr-1459.toml",
+   "head": "58c4e4100f4d36cff695730cad9b8e7a9d3784bb",
+   "commits": 3,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1192",
+   "pr": 1192,
+   "check": null,
+   "head": "744b264fa5b4391ed1cab71916e4fc81ebb14ba8",
+   "commits": 15,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "0cef9f297f does not apply: servers/silk-shell/src/app_custody.rs, servers/silk-shell/src/shell/app_lifecycle.rs"
+  },
+  {
+   "name": "pr-1460",
+   "pr": 1460,
+   "check": "scripts/x17/checks/pr-1460.toml",
+   "head": "c3ad1920e3c19dc08eb5e142be028102bcb11134",
+   "commits": 10,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1461",
+   "pr": 1461,
+   "check": null,
+   "head": "9ccda7d2f498f964b85af26a2f4f285f069662f1",
+   "commits": 20,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "c70e1c96a2 does not apply: apps/jot/src/main.rs, apps/quil/src/main.rs, apps/term/src/main.rs, apps/web/src/main.rs, crates/sex-pdx/src/ruffle.rs, docs/handoff/ledger/2026-12-05-ruffle-context-menu.md"
+  },
+  {
+   "name": "pr-1462",
+   "pr": 1462,
+   "check": null,
+   "head": "71de535d03251c29479dfe8ed192277cec4507cc",
+   "commits": 2,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "e2e046e178 does not apply: apps/spindle/src/tether_command.rs"
+  },
+  {
+   "name": "pr-1412",
+   "pr": 1412,
+   "check": null,
+   "head": "eb43fbdb00fdec389c796d77a80ab06070f2e1b1",
+   "commits": 14,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "8ab4ca3a91 does not apply: docs/handoff/ledger/2026-12-07-rtw8852c-wifi-r9-coex-sexnet.md"
+  },
+  {
+   "name": "pr-1173",
+   "pr": 1173,
+   "check": null,
+   "head": "a8a8ec7a867fd3a8050be5f77526ad54364a923a",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "2e122d3eb5 does not apply: servers/silk-shell/src/boot_windows.rs"
+  },
+  {
+   "name": "pr-1225",
+   "pr": 1225,
+   "check": null,
+   "head": "ea0bb53517c908c0d1905dc14bce1d62aa780814",
+   "commits": 4,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "e0e85fa9e3 does not apply: kernel/src/hal/dgpu.rs"
+  },
+  {
+   "name": "pr-1274",
+   "pr": 1274,
+   "check": null,
+   "head": "ffc7da8db8cc578a33d4f500bc72a7506e250cf7",
+   "commits": 3,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "efc5a52684 does not apply: servers/sexacpi/src/main.rs"
+  },
+  {
+   "name": "pr-1277",
+   "pr": 1277,
+   "check": "scripts/x17/checks/pr-1277.toml",
+   "head": "e7aae9b497a69039637ab6fd765fa89a5000680e",
+   "commits": 7,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1283",
+   "pr": 1283,
+   "check": null,
+   "head": "19877d5c2926fe26e5cb56aa294d04a8d3929b78",
+   "commits": 3,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "cfc950f5ac does not apply: Cargo.lock, crates/sex-web/Cargo.toml, servers/patchwork/Cargo.toml"
+  },
+  {
+   "name": "pr-1285",
+   "pr": 1285,
+   "check": null,
+   "head": "0022a056cb81b95f32240c34bb4fcbd582ffd810",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "8ef2e883dc does not apply: crates/sex-js/Cargo.toml"
+  },
+  {
+   "name": "pr-1291",
+   "pr": 1291,
+   "check": "scripts/x17/checks/pr-1291.toml",
+   "head": "4ed4e29589be95712a25977d6177a3abe0c3159e",
+   "commits": 5,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1300",
+   "pr": 1300,
+   "check": null,
+   "head": "ec57f3a3b6a30fff0db3e77428345d48d9480014",
+   "commits": 10,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "2264f6dd21 does not apply: docs/handoff/ledger/2026-12-07-tigerlake-cstates.md, servers/sexacpi/src/main.rs"
+  },
+  {
+   "name": "pr-1307",
+   "pr": 1307,
+   "check": null,
+   "head": "7d6e185125716768583b5d7c575b3230c1294e96",
+   "commits": 3,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "3776d89700 does not apply: servers/sexfiles/src/fs_service.rs"
+  },
+  {
+   "name": "pr-1321",
+   "pr": 1321,
+   "check": null,
+   "head": "22f708119a967a93708ff071b0402fe41b44df1a",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "6720dde849 does not apply: scripts/check_self_wait.py"
+  },
+  {
+   "name": "pr-1325",
+   "pr": 1325,
+   "check": null,
+   "head": "d49c00a7a2ed9d7d209b59ddf2b5d903deb709b1",
+   "commits": 1,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "a2c6520f23 does not apply: apps/tether/src/main.rs"
+  },
+  {
+   "name": "pr-1336",
+   "pr": 1336,
+   "check": null,
+   "head": "9169a1ecb705fde6e367e30f6c62ebbd4eb75865",
+   "commits": 1,
+   "skipped": 0,
+   "result": "in"
+  },
+  {
+   "name": "pr-1270",
+   "pr": 1270,
+   "check": null,
+   "head": "c1983f2c61caa4a9c4d98f9e968f3028f6f7cd9e",
+   "commits": 6,
+   "skipped": 0,
+   "result": "dropped",
+   "why": "299eeb36da does not apply: crates/sex-crypt/Cargo.toml, docs/handoff/ledger/2026-12-06-sex-crypt-hybrid-cnsa2.md"
+  }
+ ],
+ "fixups": []
+}
