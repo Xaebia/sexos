@@ -2313,7 +2313,7 @@ fn x17_reorders_a_block_ack_session() {
     let target = target.with_ours(x17_ours());
     let me = i.mac;
     let mut link = link::Link::new(r.tx, target, me, b.boot.chip.family, true).with_block_ack(2);
-    let mut slots = Box::new(ba::Slots::EMPTY);
+    let mut slots: Box<[ba::Slots; ba::SESSIONS]> = vec![ba::Slots::EMPTY, ba::Slots::EMPTY, ba::Slots::EMPTY, ba::Slots::EMPTY].into_boxed_slice().try_into().ok().unwrap();
     let fam = b.boot.chip.family;
     // Settle the multicast filter first (rate control is off in this test).
     for _ in 0..3 { link.poll_with(&mut b, &mut i.cmdq, &mut hw, &mut m, 0, Some(&mut slots), |_| {}); sim.serve(&mut m, &b.layout, &mut hw); }
@@ -2329,7 +2329,7 @@ fn x17_reorders_a_block_ack_session() {
     let frames = sim.frames.len();
     link.poll_with(&mut b, &mut i.cmdq, &mut hw, &mut m, 0, Some(&mut slots), |_| {});
     sim.serve(&mut m, &b.layout, &mut hw);
-    let s = link.ba.expect("session up");
+    let s = link.ba[0].expect("session up");
     assert_eq!((s.tid, s.baid, s.window, s.head()), (0, 5, 64, 100));
     let (cmd, resp) = &sim.frames[frames];
     assert_eq!(&resp[24..27], &[ba::CATEGORY_BLOCK_ACK, ba::ADDBA_RESPONSE, 7]);
@@ -2349,30 +2349,44 @@ fn x17_reorders_a_block_ack_session() {
     let mut got = vec![];
     link.poll_with(&mut b, &mut i.cmdq, &mut hw, &mut m, 0, Some(&mut slots), |e| got.push(e[14 + 4]));
     assert_eq!(got, [100, 101, 102], "in order, despite 101 arriving first; 104 waits for 103");
-    assert_eq!(link.ba.unwrap().stored, 1);
+    assert_eq!(link.ba[0].unwrap().stored, 1);
     let mut release = vec![5u8, 0];
     release.extend_from_slice(&105u16.to_le_bytes());
     sim.deliver(&mut m, &b.layout, &packet(ba::FRAME_RELEASE, 0, 0, 0x80, &release));
     link.poll_with(&mut b, &mut i.cmdq, &mut hw, &mut m, 0, Some(&mut slots), |e| got.push(e[14 + 4]));
     assert_eq!(got, [100, 101, 102, 104], "the firmware gave up on 103");
     assert_eq!(link.dropped, 0, "packet numbers checked in order: no false replays");
-    // A second TID is declined; a DELBA ends ours.
+    // A second TID gets its own session (v384: the AP opened TID 6 first and the
+    // TID 0 download was declined); TID 0 keeps its window.
     let req6 = [ba::CATEGORY_BLOCK_ACK, ba::ADDBA_REQUEST, 8, 0x1a, 0x10, 0, 0, 0, 0];
     sim.deliver(&mut m, &b.layout, &mpdu(fam, &from_ap(ba::FC_ACTION, &me, &bss.bssid, &req6), 40, 36, true));
     let frames = sim.frames.len();
-    link.poll_with(&mut b, &mut i.cmdq, &mut hw, &mut m, 0, Some(&mut slots), |_| {});
-    sim.serve(&mut m, &b.layout, &mut hw);
-    assert_eq!(u16::from_le_bytes([sim.frames[frames].1[27], sim.frames[frames].1[28]]), ba::STATUS_REQUEST_DECLINED);
+    for _ in 0..2 { link.poll_with(&mut b, &mut i.cmdq, &mut hw, &mut m, 0, Some(&mut slots), |_| {}); sim.serve(&mut m, &b.layout, &mut hw); }
+    assert_eq!(u16::from_le_bytes([sim.frames[frames].1[27], sim.frames[frames].1[28]]), ba::STATUS_SUCCESS);
+    assert_eq!(link.sessions().map(|s| s.tid).collect::<Vec<_>>(), [0, 6]);
+    assert_eq!(link.session_of(0), Some(0));
+    // Sessions beyond `SESSIONS` are declined.
+    for (token, tid) in [(9u8, 5u16), (10, 4), (11, 3)] {
+        let params = 1 << 1 | tid << 2 | 64 << 6;
+        let req = [ba::CATEGORY_BLOCK_ACK, ba::ADDBA_REQUEST, token, params as u8, (params >> 8) as u8, 0, 0, 0, 0];
+        sim.deliver(&mut m, &b.layout, &mpdu(fam, &from_ap(ba::FC_ACTION, &me, &bss.bssid, &req), 40, 36, true));
+        for _ in 0..2 { link.poll_with(&mut b, &mut i.cmdq, &mut hw, &mut m, 0, Some(&mut slots), |_| {}); sim.serve(&mut m, &b.layout, &mut hw); }
+    }
+    assert_eq!(link.sessions().count(), ba::SESSIONS);
+    let last = sim.frames.last().unwrap();
+    assert_eq!((last.1[26], u16::from_le_bytes([last.1[27], last.1[28]])), (11, ba::STATUS_REQUEST_DECLINED));
+    // A DELBA ends the TID 0 session only.
     let delba = [ba::CATEGORY_BLOCK_ACK, ba::DELBA, 0, 1 << 3, 1, 0];
     sim.deliver(&mut m, &b.layout, &mpdu(fam, &from_ap(ba::FC_ACTION, &me, &bss.bssid, &delba), 40, 36, true));
     let commands = sim.commands.len();
     for _ in 0..3 { link.poll_with(&mut b, &mut i.cmdq, &mut hw, &mut m, 0, Some(&mut slots), |_| {}); sim.serve(&mut m, &b.layout, &mut hw); }
-    assert!(link.ba.is_none());
+    assert_eq!(link.session_of(0), None);
+    assert_eq!(link.sessions().count(), ba::SESSIONS - 1);
     let (g, o, c) = &sim.commands[commands];
     assert_eq!((*g, *o, c[0]), (hcmd::DATA_PATH_GROUP, ba::RX_BAID_ALLOCATION_CONFIG_CMD, 2));
     // Without slots the same request is declined.
     let mut plain = link::Link::new(tx::TxQueue::new(fam), target, me, fam, true);
-    assert_eq!(plain.ba, None);
+    assert_eq!(plain.ba, [None; ba::SESSIONS]);
     let _ = &mut plain;
 }
 

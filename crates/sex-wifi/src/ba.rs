@@ -21,9 +21,12 @@
 //! NSSN on when the firmware's reorder timer fires or the AP sends a block-ack
 //! request. CCMP replay checks run on frames as they are released, in order.
 //!
-//! One session at a time (the busiest TID, normally 0); another TID's request is
-//! declined and that TID's traffic stays unaggregated. A-MSDUs inside A-MPDUs are
-//! declined too (one frame per sequence number keeps the window simple).
+//! Up to `SESSIONS` sessions at once, one per TID, as iwlwifi keeps one per TID
+//! (`iwl_mvm_sta_rx_agg`, up to `IWL_MAX_BAID`). With one session only, the x17's
+//! AP opened it on TID 6 first (a few voice-class frames) and the TID 0 download
+//! that followed was declined, so every best-effort frame went unaggregated
+//! (v384: 18,639 TID 0 frames, the session on TID 6 passed 52). A-MSDUs inside
+//! A-MPDUs are declined (one frame per sequence number keeps the window simple).
 use crate::hcmd::{self as h, Packet};
 use crate::ieee80211 as w;
 use crate::join::{ADD_STA_BYTES, MAC_ID, STATION_ID};
@@ -38,6 +41,9 @@ pub const STATUS_SUCCESS: u16 = 0;
 pub const STATUS_REQUEST_DECLINED: u16 = 37;
 /// Our reorder window (the AP may ask for up to 256 on HE; 64 is iwx's).
 pub const WINDOW: usize = 64;
+/// Receive block-ack sessions at once (one per TID; the firmware has 32 BAIDs).
+/// Four covers the four access categories; each costs a window of `Slots`.
+pub const SESSIONS: usize = 4;
 
 pub const RX_BAID_ALLOCATION_CONFIG_CMD: u8 = 0x16;
 pub const BAID_CONFIG_BYTES: usize = 16;
