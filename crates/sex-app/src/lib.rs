@@ -17,6 +17,7 @@ pub mod fonts;
 pub mod keychain;
 pub mod text_field;
 pub mod doc;
+pub mod gpu_present;
 
 pub use text_field::{
     RichTextInput, TextFieldEvent, TextFieldPalette, TextFieldRect, TextMode,
@@ -52,6 +53,51 @@ fn is_answer(m: &sex_pdx::PdxMessage) -> bool { m.type_id == 1 && (m.caller_pd =
 /// A message from Shell: keys, pointer, resizes and closes for the main task's window.
 fn is_shell(m: &sex_pdx::PdxMessage) -> bool { m.caller_pd == SHELL && !launch::is_event(m) && !restricted_status::is_event(m) }
 
+/// What [`urgent`] saw arrive.
+#[derive(Clone, Copy, Default)]
+pub struct Urgent {
+    /// Escape was pressed.
+    pub escape: bool,
+    /// A key was pressed with Control or Alt held.
+    pub shortcut: bool,
+    /// Shell asked the window to close.
+    pub close: bool,
+    /// The main button went down here (window pixels).
+    pub press: Option<(i32, i32)>,
+}
+
+/// For a program in the middle of long work that cannot take events (a page script,
+/// a layout): looks at what has arrived for the window `target`/`task` without a
+/// [`Window`] and says whether the person asked for something that should end the
+/// work. Nothing is lost: every message but button-free pointer moves waits in the
+/// mailbox, in order, for the next [`Window::poll`].
+pub fn urgent(target: u32, task: u32) -> Urgent {
+    let mut seen = Urgent::default();
+    while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+        if pages::told(&m) { continue; }
+        if !is_shell(&m) { if is_answer(&m) { mailbox::put(m); } continue; }
+        let args = [m.arg0, m.arg1, m.arg2];
+        if lifecycle::close_requested(m.type_id, m.caller_pd, args, target, task) {
+            seen.close = true;
+        } else if m.type_id == 0x202 && sex_pdx::pixel_region::resize_decode(m.arg0, m.arg1, m.arg2).is_none() {
+            if let Some(p) = sex_pdx::app_pointer::Pointer::decode(m.arg0, m.arg1, m.arg2) {
+                match p.kind {
+                    sex_pdx::app_pointer::Kind::Move => continue,
+                    sex_pdx::app_pointer::Kind::Down { button: 0 } => seen.press = Some((p.x as i32, p.y as i32)),
+                    _ => {}
+                }
+            } else if Key::decode_release(m.arg0, m.arg1, m.arg2).is_none() {
+                if let Some(k) = Key::decode(m.arg0, m.arg1, m.arg2) {
+                    if k.code == 0x01 { seen.escape = true; }
+                    if k.control || k.alt { seen.shortcut = true; }
+                }
+            }
+        }
+        mailbox::put(m);
+    }
+    seen
+}
+
 pub enum Event {
     Key(Key),
     /// A key pressed in this window went up (a modifier's too): the same key the press
@@ -69,6 +115,9 @@ pub enum Event {
     Drop { kind: u8, x: i16, y: i16 },
     /// A drag this window started is over: `target` is the row that took it, 0 if none.
     DragEnded { target: u32 },
+    /// What became of a context menu shown with [`menu::show`]: a row chosen, or
+    /// the menu closed (or was refused) with nothing chosen.
+    Menu(sex_pdx::ruffle::Event),
 }
 
 /// Retries only while the service queue is full; anything else ends the program.
@@ -90,8 +139,11 @@ pub struct Window {
     sequence: u32,
     /// The pixel area Shell last reported.
     size: (usize, usize),
+    fullscreen: bool,
     /// Events that arrived while a file request waited for its answer.
     held: [Option<Event>; 16],
+    /// Zero-copy GPU compositor bridge (falls back to CPU `pixel_region` when unbound).
+    gpu_present: gpu_present::GpuPresenter,
 }
 
 /// The two pages of the window's pixel region (`sex_pdx::pixel_region`): Display shows
@@ -260,7 +312,9 @@ impl Window {
             region,
             sequence: if combined { 1 } else { 0 },
             size: (w as usize, h as usize),
+            fullscreen: false,
             held: [const { None }; 16],
+            gpu_present: gpu_present::GpuPresenter::new(identity.target_pd, surface, w, h),
         };
         if !combined {
             // Safe fallback if combined open is refused: surface must be ours
@@ -316,11 +370,57 @@ impl Window {
         let n = (width * height).min(page.len());
         &mut page[..n]
     }
+    /// Inspect the window's zero-copy GPU presentation bridge.
+    pub fn gpu_presenter(&self) -> &gpu_present::GpuPresenter { &self.gpu_present }
+    /// Mutably access the window's zero-copy GPU presentation bridge (to configure
+    /// fullscreen direct-scanout eligibility, overlay state, or output dimensions).
+    pub fn gpu_presenter_mut(&mut self) -> &mut gpu_present::GpuPresenter { &mut self.gpu_present }
+    /// Bind a capability-shared VRAM surface to enable zero-copy GPU presentation.
+    pub fn bind_gpu_surface(
+        &mut self,
+        cap: gpu_present::GpuCapHandle,
+        format: gpu_present::PixelFormat,
+        stride_bytes: u32,
+    ) -> gpu_present::DirectScanoutTransition {
+        self.gpu_present.bind_vram_surface(cap, format, stride_bytes)
+    }
+    /// Unbind the GPU VRAM surface, returning to the CPU `pixel_region` present path.
+    pub fn unbind_gpu_surface(&mut self) -> gpu_present::DirectScanoutTransition {
+        self.gpu_present.unbind()
+    }
+    /// Record a window-local dirty rectangle for the next GPU presentation packet.
+    pub fn mark_dirty(&mut self, x: i32, y: i32, w: u32, h: u32) {
+        self.gpu_present.mark_dirty(gpu_present::RectI32::new(x, y, w, h));
+    }
+    /// Present the current frame via the zero-copy GPU bridge when a VRAM surface is
+    /// bound, or fall back cleanly to the existing CPU `pixel_region` path otherwise.
+    pub fn present_frame(&mut self, width: usize, height: usize) -> gpu_present::PresentPath {
+        let now = sex_pdx::get_ticks();
+        let path = self.gpu_present.prepare_present(width, height, now);
+        match path {
+            gpu_present::PresentPath::CpuFallback { width, height } => {
+                self.show_pixels_cpu(width, height);
+            }
+            gpu_present::PresentPath::GpuDirectScanout(pkt)
+            | gpu_present::PresentPath::GpuComposited(pkt) => {
+                // Keep Display lifecycle present sequence synchronized without CPU bitmap copy.
+                let flags = pkt.flags as u64;
+                call(SLOT_DISPLAY, lifecycle::OP_APP_PRESENT, self.surface, pkt.sequence, flags);
+            }
+        }
+        path
+    }
     /// Shows the finished [`Window::frame`].
     pub fn show_frame(&mut self, width: usize, height: usize) { self.show_pixels(width, height); }
     /// Shows the first `width` by `height` pixels painted in the window instead of its
     /// text. Display switches to that page; the next [`Window::pixels`] is the other.
+    /// When a GPU VRAM surface is bound via [`Window::bind_gpu_surface`], routes through
+    /// the zero-copy GPU bridge; otherwise uses the existing CPU `pixel_region` path.
     pub fn show_pixels(&mut self, width: usize, height: usize) {
+        let _ = self.present_frame(width, height);
+    }
+    /// Existing CPU `pixel_region` surface present path (used as automatic fallback).
+    fn show_pixels_cpu(&mut self, width: usize, height: usize) {
         use core::sync::atomic::Ordering::Relaxed;
         let page = self.target();
         call(SLOT_DISPLAY, sex_pdx::pixel_region::OP, self.surface, ((width as u64) << 32) | height as u64, page);
@@ -380,13 +480,21 @@ impl Window {
         if m.type_id == 0x202 {
             if let Some((w, h)) = sex_pdx::pixel_region::resize_decode(m.arg0, m.arg1, m.arg2) {
                 self.size = (w as usize, h as usize);
+                let _ = self.gpu_present.on_resize(w, h);
                 return Some(Event::Resize { width: w as usize, height: h as usize });
+            }
+            if let Some(enabled) = sex_pdx::fullscreen::decode_state(m.arg0, m.arg1, m.arg2) {
+                self.fullscreen = enabled;
+                sex_pdx::serial_record!("[app.fullscreen] target={} active={}", self.target, enabled as u8);
+                return Some(Event::Resize { width: self.size.0, height: self.size.1 });
             }
         }
         if m.type_id == 0x202 {
             if let Some(p) = sex_pdx::app_pointer::Pointer::decode(m.arg0, m.arg1, m.arg2) { return Some(Event::Pointer(p)); }
         }
         if m.type_id == sex_pdx::dnd::OP_DROP { return dnd::receive(m); }
+        // A context menu's answer (Ruffle).
+        if m.type_id == sex_pdx::ruffle::OP_RUFFLE_EVENT { return sex_pdx::ruffle::Event::decode([m.arg0, m.arg1, m.arg2]).map(Event::Menu); }
         // Tray items and notification answers wait for `tray::take` or `next_any`.
         if m.type_id == sex_pdx::program_tray::OP_TRAY_EVENT { tray::receive(m); return None; }
         // Voyeur's questions wait for `search::asked` and `search::activated`.
@@ -412,6 +520,32 @@ impl Window {
             let _ = sex_pdx::sys_wait_self_ticks(MAILBOX_LOOK_TICKS);
         }
     }
+    /// Whether Shell has confirmed exclusive display of this window.
+    pub fn fullscreen(&self) -> bool { self.fullscreen }
+
+    /// Ask Shell to enter or exit fullscreen. The return value reports request
+    /// delivery. Shell publishes actual state with a viewport redraw event.
+    pub fn request_fullscreen(&self, enabled: bool) -> bool {
+        pdx_call_checked(SLOT_SHELL, sex_pdx::fullscreen::OP_REQUEST, enabled as u64, 0, 0).is_ok()
+    }
+
+    /// Ask for full screen (a game: no title bar, no SilkBar) or leave it, waiting
+    /// out a Shell that is not ready yet (games ask right after opening their window).
+    /// Same wire as `request_fullscreen`; the x17 tree's sex-sdl uses this one.
+    pub fn set_fullscreen(&self, on: bool) -> bool {
+        for _ in 0..64 {
+            match pdx_call_checked(SLOT_SHELL, sex_pdx::fullscreen::OP_REQUEST, on as u64, 0, 0) {
+                Ok(_) => return true,
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// This window's Shell surface id (what a Vulkan surface names, `VK_SEXOS_surface`).
+    pub fn surface(&self) -> u64 { self.surface }
+
     /// The next key or close if one is already waiting, otherwise `None` at once.
     /// Button-free pointer moves already queued behind one are folded into the newest, so a
     /// program that draws on each event draws once per burst, not once per move.
@@ -524,6 +658,59 @@ pub mod screen_share {
         #[cfg(not(target_os = "none"))]
         { None }
     }
+}
+
+/// Context menus (Ruffle, [`sex_pdx::ruffle`]): the one right-click menu of SexOS.
+/// Build a [`menu::Menu`], anchor it where the person right-clicked (or at the
+/// caret for the Menu key and Shift+F10) and [`menu::show`] it. The system draws
+/// it above every window in the shared look, with the program's accent colour,
+/// and keeps it on screen; the answer comes back as [`Event::Menu`]. A menu is
+/// shown only right after the person clicked or pressed a key in the window.
+///
+/// ```ignore
+/// let mut m = menu::Menu::new().at(menu::Anchor::point(x, y)).accent(0xD6336C);
+/// m.item(CUT, "Cut").icon(menu::icon::CUT).hint("Ctrl+X").enabled(has_selection);
+/// m.item(COPY, "Copy").icon(menu::icon::COPY).hint("Ctrl+C");
+/// m.separator(menu::TOP);
+/// let more = m.submenu(menu::TOP, "Transform").index();
+/// m.child(more, UPPER, "Make Upper Case");
+/// menu::show(&mut m);
+/// // later: Event::Menu(menu::Event::Chosen { id, .. }) => run(id)
+/// ```
+pub mod menu {
+    pub use sex_pdx::ruffle::{icon, Anchor, Event, Menu, Row, DANGER, DEFAULT, DISABLED, TOP};
+    use sex_pdx::ruffle as rf;
+
+    static mut NEXT: u32 = 1;
+
+    fn send(w: [u64; 3]) -> bool {
+        for _ in 0..1000 {
+            match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, rf::OP_RUFFLE, w[0], w[1], w[2]) {
+                Ok(_) => return true,
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// Shows `m` (anchor in the window's pixel area) and returns its token, the
+    /// one [`Event::token`] carries back; 0 when it could not be sent. A menu still
+    /// showing from this program is replaced.
+    pub fn show(m: &mut Menu) -> u32 {
+        let token = unsafe {
+            let t = NEXT;
+            NEXT = NEXT.wrapping_add(1).max(1);
+            t
+        };
+        m.token = token;
+        m.finish();
+        if !m.valid() { return 0; }
+        if rf::calls(m, send) { token } else { 0 }
+    }
+
+    /// Takes back the menu shown with `token`, if it still shows.
+    pub fn close(token: u32) -> bool { send(rf::close_call(token)) }
 }
 
 /// Tray items and notification actions (slice S2): a program puts a small item
@@ -1068,7 +1255,9 @@ pub mod files {
     }
     /// Requests that change nothing, so they can be sent again after Files restarts.
     fn idempotent(kind: u8) -> bool {
-        matches!(kind, w::STAT | w::LIST | w::READ | w::STATFS | w::ARGS | w::PING | w::READ_IO_STATS)
+        // A handle does not outlive Files' run, so one of these sent again after a
+        // restart is answered `BAD_HANDLE`: the right answer.
+        matches!(kind & !w::AT, w::STAT | w::LIST | w::READ | w::STATFS | w::ARGS | w::PING | w::READ_IO_STATS)
     }
     /// One request, answered before it returns. A busy or restarting Files refuses with
     /// not-ready, and the call waits for it as before. When Files restarts after taking
@@ -1375,7 +1564,7 @@ pub mod files {
     /// C library) that have none to hand. Keys and closes that arrive meanwhile wait in
     /// the mailbox, where `Window::next` finds them.
     pub mod direct {
-        use super::{exchange, w, Error, Hold};
+        use super::{exchange, exchange_tries, w, Error, Hold};
 
         /// Epoch-bound immutable offline jobs; never uses ordinary launch tickets.
         pub mod restricted { include!("restricted_files.rs"); }
@@ -1413,7 +1602,9 @@ pub mod files {
         /// Whole blocks from `offset` straight into `out` (page-aligned, as long as the
         /// file reads), the drive writing this program's memory; each block's checksum is
         /// checked here. None: read through the region instead.
-        fn read_direct(hold: Hold, path: &[u8], offset: u64, out: &mut [u8]) -> Option<usize> {
+        /// `at`: 0 for a path, `w::AT` when `path` is a handle's area (a refusal there
+        /// stands, so it is asked once).
+        fn read_direct(hold: Hold, at: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Option<usize> {
             use core::sync::atomic::Ordering::Relaxed;
             let want = (out.len() as u64).min(w::DIRECT_MAX) & !4095;
             let va = out.as_ptr() as u64;
@@ -1429,7 +1620,7 @@ pub mod files {
                 }
                 return None;
             }
-            let answer = exchange(hold, w::READ_DIRECT, path, offset, want, |d| d[..8].copy_from_slice(&va.to_le_bytes()), |n, d| {
+            let answer = ask_files(hold, at, w::READ_DIRECT, path, offset, want, |d| d[..8].copy_from_slice(&va.to_le_bytes()), |n, d| {
                 let word = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap_or([0; 8]));
                 if word(0) != w::DIRECT_DONE {
                     // Answered as an ordinary READ: the bytes are in the region.
@@ -1458,26 +1649,37 @@ pub mod files {
                 Err(_) => None,
             }
         }
+        /// A request by path (`at` 0, asked again while another program's lock refuses
+        /// it) or by handle (`at` = `w::AT`, asked once).
+        #[allow(clippy::too_many_arguments)]
+        fn ask_files<R>(hold: Hold, at: u8, kind: u8, path: &[u8], offset: u64, length: u64,
+                        fill: impl Fn(&mut [u8]), take: impl FnOnce(u32, &[u8]) -> R) -> Result<R, Error> {
+            exchange_tries(hold, kind | at, path, offset, length, if at == 0 { 50 } else { 0 }, fill, take)
+        }
         pub(super) fn read_at_held(hold: Hold, path: &[u8], offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+            read_long(hold, 0, path, offset, out)
+        }
+        /// As `read_at_held`, `at` as for `ask_files`: handle reads go direct too.
+        fn read_long(hold: Hold, at: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Result<usize, Error> {
             // A long read says where its time went: one line per read of 64 MiB or more.
-            if out.len() < 64 << 20 { return read_pieces(hold, path, offset, out); }
+            if out.len() < 64 << 20 { return read_pieces(hold, at, path, offset, out); }
             use core::sync::atomic::Ordering::Relaxed;
             let before = SPENT.each_ref().map(|c| c.load(Relaxed));
             let (t, ticks) = (tsc(), sex_pdx::get_ticks());
-            let got = read_pieces(hold, path, offset, out);
+            let got = read_pieces(hold, at, path, offset, out);
             let k = |i: usize| SPENT[i].load(Relaxed).wrapping_sub(before[i]) >> 20;
             sex_pdx::serial_record!("[app.read.long] bytes={} got={} ticks={} mcycles={} offer={} files={} sums={} plain={}",
                 out.len(), got.unwrap_or(0), sex_pdx::get_ticks().wrapping_sub(ticks), tsc().wrapping_sub(t) >> 20, k(0), k(1), k(2), k(3));
             got
         }
-        fn read_pieces(mut hold: Hold, path: &[u8], offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        fn read_pieces(mut hold: Hold, at_flag: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Result<usize, Error> {
             let mut done = 0;
             while done < out.len() {
                 let at = offset + done as u64;
                 let rest = &mut out[done..];
                 let direct = rest.len() >= DIRECT_MIN && DIRECT_OFF.load(core::sync::atomic::Ordering::Relaxed) < 3;
                 if direct && at % 4096 == 0 && rest.as_ptr() as u64 % 4096 == 0 {
-                    if let Some(got) = read_direct(hold.as_deref_mut(), path, at, rest) {
+                    if let Some(got) = read_direct(hold.as_deref_mut(), at_flag, path, at, rest) {
                         if got == 0 { break; }
                         done += got;
                         continue;
@@ -1489,7 +1691,7 @@ pub mod files {
                 let want = if lined { skew as usize } else { (out.len() - done).min(w::IO_MAX) };
                 let piece = &mut out[done..done + want];
                 let t = tsc();
-                let got = exchange(hold.as_deref_mut(), w::READ, path, offset + done as u64, want as u64, |_| {}, |n, d| {
+                let got = ask_files(hold.as_deref_mut(), at_flag, w::READ, path, offset + done as u64, want as u64, |_| {}, |n, d| {
                     let n = (n as usize).min(want);
                     piece[..n].copy_from_slice(&d[..n]);
                     n
@@ -1735,11 +1937,12 @@ pub mod files {
             exchange(None, w::PREPARE, path, w::PREPARE_LAUNCH, args.len() as u64, |d| d[..args.len()].copy_from_slice(args), |ticket, _| ticket)
         }
         /// Everything in the folder `path` (`b""` for the program's own folder).
-        pub fn list(path: &[u8]) -> Result<alloc::vec::Vec<Entry>, Error> {
+        pub fn list(path: &[u8]) -> Result<alloc::vec::Vec<Entry>, Error> { list_request(w::LIST, path, 50) }
+        fn list_request(kind: u8, path: &[u8], retries: u32) -> Result<alloc::vec::Vec<Entry>, Error> {
             let mut all = alloc::vec::Vec::new();
             let mut cursor = 0u64;
             loop {
-                let next = exchange(None, w::LIST, path, cursor, 0, |_| {}, |used, d| {
+                let next = super::exchange_tries(None, kind, path, cursor, 0, retries, |_| {}, |used, d| {
                     let used = (used as usize).min(d.len());
                     let mut at = w::LIST_HEAD;
                     while at + w::ENTRY_HEAD <= used {
@@ -1753,6 +1956,96 @@ pub mod files {
                 })?;
                 if next == 0 { return Ok(all); }
                 cursor = next;
+            }
+        }
+
+        /// Folders and files held open (`sex_pdx::fs::OPEN`). A [`Handle`] names the
+        /// object itself: it goes on naming it when the object or a folder above it is
+        /// renamed, and a path used with it names only the object or what is inside
+        /// it (`..` is refused). A handle opened through another has no more rights
+        /// than that one. Dropping a handle closes it.
+        pub mod handle {
+            use super::{list_request, w, Entry, Error, Stat};
+            use super::super::exchange_tries;
+            pub use w::open::{CREATE, DIR, EXCL, FILE, MODIFY, READ, RIGHTS, TRUNC, WRITE};
+            #[derive(Debug)]
+            pub struct Handle(u32);
+            fn area(handle: u32, rel: &[u8]) -> alloc::vec::Vec<u8> {
+                let mut a = alloc::vec::Vec::with_capacity(w::HANDLE_BYTES + rel.len());
+                a.extend_from_slice(&handle.to_le_bytes());
+                a.extend_from_slice(rel);
+                a
+            }
+            /// A request on something a handle names. Asked once: a refusal stands (the
+            /// run was bound before it got the handle).
+            fn ask<R>(kind: u8, area: &[u8], offset: u64, length: u64, fill: impl Fn(&mut [u8]), take: impl FnOnce(u32, &[u8]) -> R) -> Result<R, Error> {
+                exchange_tries(None, kind, area, offset, length, 0, fill, take)
+            }
+            fn open_from(base: u32, path: &[u8], flags: u64) -> Result<(Handle, Stat), Error> {
+                // A first open may beat Shell's bind to Files, as any path request may.
+                let retries = if base == w::NAMESPACE { 50 } else { 0 };
+                exchange_tries(None, w::OPEN, &area(base, path), flags, 0, retries, |_| {}, |h, d| (Handle(h), Stat::decode(d)))
+            }
+            impl Handle {
+                /// Opens `path` as the program names paths (its own folder, or
+                /// `@/granted/path`). `flags`: what to hold it for (`READ`, `WRITE`,
+                /// `MODIFY`), and `CREATE`, `EXCL`, `TRUNC`, `DIR`, `FILE`.
+                pub fn open(path: &[u8], flags: u64) -> Result<(Handle, Stat), Error> { open_from(w::NAMESPACE, path, flags) }
+                /// Opens `rel` inside this folder (`b""`: this object again, with fewer
+                /// rights perhaps). With `CREATE | EXCL` the entry is made, or `EXISTS`
+                /// answered, in one step.
+                pub fn open_at(&self, rel: &[u8], flags: u64) -> Result<(Handle, Stat), Error> { open_from(self.0, rel, flags) }
+                /// The number Files knows it by.
+                pub fn raw(&self) -> u32 { self.0 }
+                pub fn stat(&self) -> Result<Stat, Error> { self.stat_at(b"") }
+                pub fn stat_at(&self, rel: &[u8]) -> Result<Stat, Error> { ask(w::STAT | w::AT, &area(self.0, rel), 0, 0, |_| {}, |_, d| Stat::decode(d)) }
+                /// Everything in this folder, or in the folder `rel` inside it.
+                pub fn list_at(&self, rel: &[u8]) -> Result<alloc::vec::Vec<Entry>, Error> { list_request(w::LIST | w::AT, &area(self.0, rel), 0) }
+                /// Reads this file from byte `offset`; fewer bytes than asked at its end.
+                /// Long page-aligned reads go straight from the drive, as path reads do.
+                pub fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+                    super::read_long(None, w::AT, &area(self.0, b""), offset, out)
+                }
+                /// Writes at byte `offset`; less than all only when the disk is full.
+                pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, Error> {
+                    let a = area(self.0, b"");
+                    let mut done = 0;
+                    while done < data.len() {
+                        let n = (data.len() - done).min(w::IO_MAX);
+                        let piece = &data[done..done + n];
+                        let wrote = ask(w::WRITE | w::AT, &a, offset + done as u64, n as u64, |d| d[..n].copy_from_slice(piece), |n, _| n as usize)?;
+                        done += wrote;
+                        if wrote < n { break; }
+                    }
+                    Ok(done)
+                }
+                /// Cuts or extends this file to `size` bytes.
+                pub fn truncate(&self, size: u64) -> Result<(), Error> { ask(w::TRUNCATE | w::AT, &area(self.0, b""), size, 0, |_| {}, |_, _| ()) }
+                /// Sets when this file or folder was last modified (seconds since the Unix epoch).
+                pub fn set_modified(&self, seconds: u64) -> Result<(), Error> { ask(w::SET_TIME | w::AT, &area(self.0, b""), seconds, 0, |_| {}, |_, _| ()) }
+                /// An advisory lock on this file for the open file this run calls `token`,
+                /// as [`super::lock`] by path: the lock names the file itself.
+                pub fn lock(&self, token: u64, op: u64) -> Result<(), Error> { ask(w::LOCK | w::AT, &area(self.0, b""), token << 8 | op & 0xFF, 0, |_| {}, |_, _| ()) }
+                pub fn mkdir_at(&self, rel: &[u8]) -> Result<(), Error> { ask(w::MKDIR | w::AT, &area(self.0, rel), 0, 0, |_| {}, |_, _| ()) }
+                /// Makes an empty file; `EXISTS` if something has the name.
+                pub fn create_at(&self, rel: &[u8]) -> Result<(), Error> { ask(w::CREATE | w::AT, &area(self.0, rel), 0, 0, |_| {}, |_, _| ()) }
+                /// Removes a file or an empty folder inside this folder. `only`: `FILE`
+                /// or `DIR` to remove it only if it is that (`IS_DIR`, `NOT_DIR`
+                /// otherwise), 0 for either.
+                pub fn remove_at(&self, rel: &[u8], only: u64) -> Result<(), Error> { ask(w::REMOVE | w::AT, &area(self.0, rel), only, 0, |_| {}, |_, _| ()) }
+            }
+            /// Moves `from` to `to`, replacing a file already there. Each path starts at
+            /// its folder; None: as the program names paths.
+            pub fn rename(from_dir: Option<&Handle>, from: &[u8], to_dir: Option<&Handle>, to: &[u8]) -> Result<(), Error> {
+                let raw = |d: Option<&Handle>| d.map_or(w::NAMESPACE, |h| h.0);
+                let mut a = area(raw(from_dir), &raw(to_dir).to_le_bytes());
+                a.extend_from_slice(from);
+                a.push(0);
+                a.extend_from_slice(to);
+                ask(w::RENAME | w::AT, &a, 0, 0, |_| {}, |_, _| ())
+            }
+            impl Drop for Handle {
+                fn drop(&mut self) { let _ = ask(w::CLOSE, &area(self.0, b""), 0, 0, |_| {}, |_, _| ()); }
             }
         }
     }
@@ -2308,6 +2601,15 @@ pub mod net {
         let (family, b) = w::address_of(bytes)?;
         Some(if family == w::FAMILY_V4 { IpAddr::V4(b.try_into().ok()?) } else { IpAddr::V6(b.try_into().ok()?) })
     }
+    fn resolved_addresses(reply: (u8, u32), data: &[u8]) -> Result<[Option<IpAddr>; 2], Error> {
+        let n = ok(reply)? as usize;
+        let mut addresses = [None; 2];
+        for (slot, bytes) in addresses.iter_mut().take(n).zip(data.chunks_exact(w::ADDRESS_BYTES)) {
+            *slot = ip_of(bytes);
+        }
+        addresses[0].ok_or(Error::NoName)?;
+        Ok(addresses)
+    }
     fn endpoint(bytes: &[u8]) -> Option<(IpAddr, u16)> { Some((ip_of(bytes)?, u16::from_be_bytes([*bytes.get(17)?, *bytes.get(18)?]))) }
     /// Lets a flow number go without telling the service (it holds nothing under it).
     fn release(flow: Flow) { FLOWS_HELD[flow.0 as usize / 64].fetch_and(!(1u64 << (flow.0 % 64)), Ordering::AcqRel); }
@@ -2803,7 +3105,7 @@ pub mod net {
     pub struct Exchange {
         flow: Flow, get_head: bool, raw: alloc::vec::Vec<u8>, cap: usize, max: usize,
         head_end: Option<usize>, framing: Option<sex_fetch::Framing>, chunks: sex_fetch::ChunkScan,
-        began: u64, start: u64, idle: u32, calls: u32, empty: u32, peer_done: bool, whole: bool,
+        began: u64, start: u64, last_poll: u64, idle: u32, calls: u32, empty: u32, peer_done: bool, whole: bool,
         setup: Setup, host: alloc::string::String, port: u16, tls: bool, out: alloc::vec::Vec<u8>,
         /// Where the name led, in the order to try, and which one is being tried.
         addresses: [Option<IpAddr>; 2], trying: usize, connect_at: u64,
@@ -2816,6 +3118,20 @@ pub mod net {
         /// The Leeloo keychain entry the request names (`{{secret NAME}}`), and whether
         /// Files has authorized this flow for it.
         secret: Option<(alloc::string::String, bool)>,
+        timing: ExchangeTiming,
+    }
+    #[path = "net_exchange_timing.rs"]
+    mod exchange_timing;
+    use exchange_timing::{ExchangePhase, ExchangeTiming};
+    fn exchange_phase(setup: Setup) -> ExchangePhase {
+        match setup {
+            Setup::Up => ExchangePhase::Up,
+            Setup::Resolve { .. } => ExchangePhase::Dns,
+            Setup::Connect { .. } => ExchangePhase::Connect,
+            Setup::Tls { .. } => ExchangePhase::Tls,
+            Setup::Send { .. } => ExchangePhase::Send,
+            Setup::Done => ExchangePhase::Receive,
+        }
     }
     /// Connections whose last reply ended cleanly and that the site keeps open: host,
     /// port, TLS, the flow, and since when it has been idle.
@@ -2890,10 +3206,12 @@ pub mod net {
             let kept = idle.iter().rposition(|e| e.0 == host && e.1 == port && e.2 == tls).map(|i| idle.remove(i).3);
             let flow = match kept { Some(f) => f, None => take_flow()? };
             let now = sex_pdx::get_ticks();
+            let setup = if kept.is_some() { Setup::Send { at: 0 } } else { Setup::Up };
             Ok(Exchange { flow, get_head, raw: alloc::vec::Vec::new(), cap, max,
-                head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
-                setup: if kept.is_some() { Setup::Send { at: 0 } } else { Setup::Up }, host: alloc::string::String::from(host), port, tls, out, addresses: [None; 2], trying: 0, connect_at: 0,
-                reused: kept.is_some(), body_end: None, drained: 0, secret: None })
+                head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, last_poll: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
+                setup, host: alloc::string::String::from(host), port, tls, out, addresses: [None; 2], trying: 0, connect_at: 0,
+                reused: kept.is_some(), body_end: None, drained: 0, secret: None,
+                timing: ExchangeTiming::new(exchange_phase(setup), now) })
         }
         /// A kept connection that failed before any reply byte: the site had closed it.
         /// Start over on a new one (as browsers do), once.
@@ -2905,6 +3223,8 @@ pub mod net {
             // A keychain grant was for the old flow.
             if let Some((_, authorized)) = self.secret.as_mut() { *authorized = false; }
             self.setup = Setup::Up;
+            self.timing.enter(ExchangePhase::Up, sex_pdx::get_ticks());
+            self.timing.retries += 1;
             self.peer_done = false;
             self.began = sex_pdx::get_ticks();
             Ok(())
@@ -2923,28 +3243,31 @@ pub mod net {
                         self.setup = match known { Some(a) => { self.addresses = a; self.trying = 0; Setup::Connect { asked: false } } None => Setup::Resolve { asked: false } };
                     } else { moved = false; }
                 }
-                Setup::Resolve { asked: false } => {
+                Setup::Resolve { asked } => {
                     let held = unsafe { *core::ptr::addr_of!(RESOLVING) };
-                    if held.is_some_and(|f| f != flow) { moved = false; }
+                    if !asked && held.is_some_and(|f| f != flow) { moved = false; }
                     else {
-                        region()?[..self.host.len()].copy_from_slice(self.host.as_bytes());
-                        let r = call(window, w::RESOLVE_ALL, self.host.len() as u64)?;
-                        if r.0 == w::BUSY { moved = false; } else { ok(r)?; unsafe { RESOLVING = Some(flow); } self.setup = Setup::Resolve { asked: true }; }
-                    }
-                }
-                Setup::Resolve { asked: true } => {
-                    let r = call(window, w::RESOLVE_ALL, 0)?;
-                    if r.0 == w::WAIT { moved = false; }
-                    else {
-                        unsafe { RESOLVING = None; }
-                        let n = ok(r)? as usize;
-                        let region = region()?;
-                        self.addresses = [None; 2];
-                        for (i, slot) in self.addresses.iter_mut().enumerate().take(n) { *slot = ip_of(&region[i * w::ADDRESS_BYTES..]); }
-                        if self.addresses[0].is_none() { return Err(Error::NoName); }
-                        remember(&self.host, self.addresses);
-                        self.trying = 0;
-                        self.setup = Setup::Connect { asked: false };
+                        let data = region()?;
+                        let len = if asked { 0 } else {
+                            data[..self.host.len()].copy_from_slice(self.host.as_bytes());
+                            self.host.len() as u64
+                        };
+                        let reply = call(window, w::RESOLVE_ALL, len);
+                        if asked && !matches!(reply, Ok((w::WAIT, _))) { unsafe { RESOLVING = None; } }
+                        match reply? {
+                            (w::BUSY, _) if !asked => moved = false,
+                            (w::WAIT, _) => {
+                                unsafe { RESOLVING = Some(flow); }
+                                self.setup = Setup::Resolve { asked: true };
+                                moved = !asked;
+                            }
+                            reply => {
+                                self.addresses = resolved_addresses(reply, data)?;
+                                remember(&self.host, self.addresses);
+                                self.trying = 0;
+                                self.setup = Setup::Connect { asked: false };
+                            }
+                        }
                     }
                 }
                 Setup::Connect { asked: false } => {
@@ -3017,11 +3340,23 @@ pub mod net {
                 Setup::Done => {}
             }
             if moved { self.idle = 0; self.began = sex_pdx::get_ticks(); } else { self.idle += 1; }
+            self.timing.enter(exchange_phase(self.setup), sex_pdx::get_ticks());
             Ok(())
         }
         /// Polls in a row that found nothing new; a caller with nothing else to do
         /// yields while this is small and sleeps once it grows.
         pub fn idle(&self) -> u32 { self.idle }
+        /// The transport operation being polled, including when it just failed.
+        pub fn phase(&self) -> &'static str {
+            match exchange_phase(self.setup) {
+                ExchangePhase::Up => "up",
+                ExchangePhase::Dns => "dns",
+                ExchangePhase::Connect => "connect",
+                ExchangePhase::Tls => "tls",
+                ExchangePhase::Send => "send",
+                ExchangePhase::Receive => "receive",
+            }
+        }
         /// Bytes of the reply so far, before decoding.
         pub fn received(&self) -> usize { self.raw.len() }
         fn enough(&mut self) -> bool {
@@ -3046,8 +3381,22 @@ pub mod net {
         /// closed); the flow is closed then. An error closes it too.
         pub fn poll(&mut self, window: &mut Window) -> Result<bool, Error> {
             if self.whole { return Ok(true); }
-            // Sixty seconds without a byte is too slow; a long download that keeps moving is not.
-            if sex_pdx::get_ticks().saturating_sub(self.began) > 60_000 { self.cancel(window); return Err(Error::TooSlow); }
+            let now = sex_pdx::get_ticks();
+            let gap = now.saturating_sub(core::mem::replace(&mut self.last_poll, now));
+            let idle = now.saturating_sub(self.began);
+            let phase = self.phase();
+            let result = self.poll_ready(window);
+            if idle > 60_000 {
+                // Setup and receive advance began on progress. A peer close gets
+                // one final read for bytes that arrived with the close.
+                let expired = result == Ok(false) && !self.peer_done && now.saturating_sub(self.began) > 60_000;
+                sex_pdx::serial_record!("[net.poll.deadline] flow={} phase={} gap_ms={} idle_ms={} expired={}",
+                    self.flow.0, phase, gap, idle, expired as u8);
+                if expired { self.cancel(window); return Err(Error::TooSlow); }
+            }
+            result
+        }
+        fn poll_ready(&mut self, window: &mut Window) -> Result<bool, Error> {
             if self.setup != Setup::Done {
                 if let Err(e) = self.set_up(window) {
                     if self.reused { self.fresh(window)?; return Ok(false); }
@@ -3064,6 +3413,7 @@ pub mod net {
             };
             self.calls += 1;
             if k > 0 {
+                self.timing.first_byte(sex_pdx::get_ticks());
                 let take = k.min(self.cap.saturating_sub(self.raw.len() + self.drained));
                 let region = region().map_err(|e| { self.cancel(window); e })?;
                 self.raw.extend_from_slice(&region[..take]);
@@ -3084,7 +3434,12 @@ pub mod net {
             self.idle += 1;
             Ok(false)
         }
+        /// A person's explicit pause stops RECEIVE calls. Exclude that time
+        /// from the 60-second no-byte deadline when the same flow resumes.
+        pub fn resume_after_pause(&mut self) { self.began = sex_pdx::get_ticks(); }
         fn end(&mut self, window: &mut Window) {
+            // Take the transfer end timestamp before closing or parking the flow.
+            let now = sex_pdx::get_ticks();
             self.whole = true;
             // Keep the connection when the reply ended exactly where its framing said and
             // the site keeps it open; otherwise let it go.
@@ -3097,12 +3452,24 @@ pub mod net {
             } else {
                 close(window, self.flow);
             }
-            sex_pdx::serial_record!("[net.receive.stats] bytes={} calls={} empty={} ticks={} flow={} reused={} kept={}", self.raw.len(), self.calls, self.empty, sex_pdx::get_ticks() - self.start, self.flow.0, self.reused as u8, keep as u8);
+            sex_pdx::serial_record!("[net.receive.stats] bytes={} calls={} empty={} ticks={} flow={} reused={} kept={} retry={} up_ms={} dns_ms={} connect_ms={} tls_ms={} send_ms={} first_byte_ms={} body_ms={}", self.raw.len() + self.drained, self.calls, self.empty, now.saturating_sub(self.start), self.flow.0, self.reused as u8, keep as u8, self.timing.retries, self.timing.up, self.timing.dns, self.timing.connect, self.timing.tls, self.timing.send, self.timing.first_byte_wait(), self.timing.body_time(now));
+        }
+        /// Tighten the response limit when navigation discovers the body is media.
+        /// Keep the decompressor and the transport under the same limits as a fresh exchange.
+        pub fn limit_body(&mut self, max: usize) {
+            self.max = self.max.min(max);
+            self.cap = self.cap.min(max.saturating_add(sex_fetch::HEAD_MAX).saturating_add(max / 8 + 4096));
         }
         /// The reply's head, once it has arrived.
         pub fn head(&self) -> Option<sex_fetch::Head> {
             self.head_end?;
             sex_fetch::parse_head(&self.raw).ok().flatten().map(|(h, _)| h)
+        }
+        /// Chunked transport bytes received so far, including framing. The caller
+        /// uses an independent ChunkScan to deliver payload while poll tracks EOF.
+        pub fn chunked_body(&self) -> Option<&[u8]> {
+            if self.framing != Some(sex_fetch::Framing::Chunked) { return None; }
+            self.raw.get(self.head_end?..)
         }
         /// For a reply whose body can be used as it arrives (a length or an until-close
         /// body, not compressed, not chunked): moves the body bytes that came since the
@@ -3152,9 +3519,10 @@ pub mod net {
             let flow = take_flow()?;
             let now = sex_pdx::get_ticks();
             let ex = Exchange { flow, get_head: false, raw: alloc::vec::Vec::new(), cap: usize::MAX, max: usize::MAX,
-                head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
+                head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, last_poll: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
                 setup: Setup::Up, host: alloc::string::String::from(host), port, tls, out: first, addresses: [None; 2], trying: 0, connect_at: 0,
-                reused: false, body_end: None, drained: 0, secret: None };
+                reused: false, body_end: None, drained: 0, secret: None,
+                timing: ExchangeTiming::new(ExchangePhase::Up, now) };
             Ok(Duplex { ex, sent_first: false })
         }
         /// True once connected and the first bytes are sent.

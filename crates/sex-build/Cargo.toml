@@ -1,0 +1,9 @@
+[package]
+name = "sex-build"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Pure-Rust no_std SexOS self-build orchestrator core: weighted critical-path DAG scheduler with .rmeta pipelining, content-addressed Merkle CoW build cache, sexos_build_spec.toml + SXSX v1 hotswap parser, and SWAR 64-bit WRPKRU/XRSTOR safety scanner"
+
+[lib]
+path = "src/lib.rs"

@@ -54,6 +54,24 @@ pub const MAX_COOKIE_ENTRIES: usize = 256;
 pub const REMOTE_GPU_HEARTBEAT_TIMEOUT_MS: u64 = 500;
 /// Maximum supported remote WebGPU offload refresh rate in Hz.
 pub const MAX_REMOTE_GPU_REFRESH_HZ: u16 = 240;
+/// Number of 64-byte cache-line-aligned descriptor slots in [`RemoteGpuRingHandoff`].
+pub const REMOTE_GPU_RING_SLOTS: usize = 16;
+/// Magic tag (`"SXGR"`) identifying a [`RemoteGpuFrameDescriptor`].
+pub const REMOTE_GPU_RING_MAGIC: u32 = 0x5358_4752;
+/// Exact byte size (and cache-line alignment) of [`RemoteGpuFrameDescriptor`].
+pub const REMOTE_GPU_FRAME_DESC_BYTES: usize = 64;
+/// Descriptor flag: frame is an IDR / independent keyframe.
+pub const REMOTE_GPU_RING_FLAG_KEYFRAME: u32 = 1 << 0;
+/// Descriptor flag: backing pages are IOMMU-lent (`sex-pdx::dma_lend`).
+pub const REMOTE_GPU_RING_FLAG_DMA_LENT: u32 = 1 << 1;
+/// Descriptor flag: backing arena is PKU read-only sealed (`WD=1, AD=0`).
+pub const REMOTE_GPU_RING_FLAG_PKU_SEALED_RO: u32 = 1 << 2;
+/// Descriptor flag: final frame before planned handoff teardown.
+pub const REMOTE_GPU_RING_FLAG_END_OF_STREAM: u32 = 1 << 3;
+/// Default x86_64 PKU domain for Kaleidoscope (Organ 15; key 0 is kernel-reserved).
+pub const REMOTE_GPU_DEFAULT_PKU_DOMAIN: u16 = 15;
+/// Maximum legal x86_64 PKU domain key (`1..=15`; key `0` is forbidden).
+pub const REMOTE_GPU_MAX_PKU_DOMAIN: u16 = 15;
 
 const FLAG_HAS_MEDIA_PTS: u8 = 0x01;
 const FLAG_MEDIA_PLAYING: u8 = 0x02;
@@ -324,8 +342,393 @@ pub enum TeleportState {
     },
 }
 
-/// Active remote WebGPU / Three.js offload session with heartbeat monitoring
-/// and automatic local rendering fallback.
+/// Errors produced by [`RemoteGpuRingHandoff`] descriptor validation or queue operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingHandoffError {
+    SessionNotActive,
+    WrongOffloadMode,
+    RingFull,
+    InvalidMagic,
+    ZeroFrameSequence,
+    ReplayDetected { received: u64, last_accepted: u64 },
+    EpochRegressed { received: u64, current: u64 },
+    InvalidPkuDomain(u16),
+    PkuDomainMismatch { expected: u16, received: u16 },
+    InvalidDimensions { width: u16, height: u16 },
+    MissingSurfaceHandle,
+    ZeroPayloadLength,
+    BufferTooSmall,
+}
+
+/// 64-byte cache-line-aligned zero-copy frame descriptor for
+/// [`WebGpuOffloadMode::RemoteGpuStream240Hz`] ring handoff (`sexgpu-nv` / `sexnet` DMA).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteGpuFrameDescriptor {
+    pub magic: u32,
+    pub flags: u32,
+    pub frame_seq: u64,
+    pub epoch: u64,
+    pub present_pts_us: u64,
+    pub dma_device_addr: u64,
+    pub vram_cap_handle: u64,
+    pub byte_offset: u32,
+    pub byte_len: u32,
+    pub width: u16,
+    pub height: u16,
+    pub pixel_format: u16,
+    pub pku_domain: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<RemoteGpuFrameDescriptor>() == REMOTE_GPU_FRAME_DESC_BYTES);
+const _: () = assert!(core::mem::align_of::<RemoteGpuFrameDescriptor>() == REMOTE_GPU_FRAME_DESC_BYTES);
+
+impl RemoteGpuFrameDescriptor {
+    pub const EMPTY: Self = Self {
+        magic: 0,
+        flags: 0,
+        frame_seq: 0,
+        epoch: 0,
+        present_pts_us: 0,
+        dma_device_addr: 0,
+        vram_cap_handle: 0,
+        byte_offset: 0,
+        byte_len: 0,
+        width: 0,
+        height: 0,
+        pixel_format: 0,
+        pku_domain: 0,
+    };
+
+    /// Constructs a validated-layout descriptor for a 240 Hz remote WebGPU frame handoff.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        frame_seq: u64,
+        epoch: u64,
+        present_pts_us: u64,
+        dma_device_addr: u64,
+        vram_cap_handle: u64,
+        byte_offset: u32,
+        byte_len: u32,
+        width: u16,
+        height: u16,
+        pixel_format: u16,
+        pku_domain: u16,
+        flags: u32,
+    ) -> Self {
+        Self {
+            magic: REMOTE_GPU_RING_MAGIC,
+            flags,
+            frame_seq,
+            epoch,
+            present_pts_us,
+            dma_device_addr,
+            vram_cap_handle,
+            byte_offset,
+            byte_len,
+            width,
+            height,
+            pixel_format,
+            pku_domain,
+        }
+    }
+
+    /// Validates descriptor invariants without mutating ring state.
+    pub const fn validate(&self) -> Result<(), RingHandoffError> {
+        if self.magic != REMOTE_GPU_RING_MAGIC {
+            return Err(RingHandoffError::InvalidMagic);
+        }
+        if self.frame_seq == 0 {
+            return Err(RingHandoffError::ZeroFrameSequence);
+        }
+        if self.pku_domain == 0 || self.pku_domain > REMOTE_GPU_MAX_PKU_DOMAIN {
+            return Err(RingHandoffError::InvalidPkuDomain(self.pku_domain));
+        }
+        if self.width == 0 || self.height == 0 || self.width > 7680 || self.height > 4320 {
+            return Err(RingHandoffError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        if self.vram_cap_handle == 0 && self.dma_device_addr == 0 {
+            return Err(RingHandoffError::MissingSurfaceHandle);
+        }
+        if self.byte_len == 0 {
+            return Err(RingHandoffError::ZeroPayloadLength);
+        }
+        Ok(())
+    }
+
+    /// Encodes this 64-byte descriptor deterministically in big-endian wire order.
+    pub fn encode_wire(&self) -> [u8; REMOTE_GPU_FRAME_DESC_BYTES] {
+        let mut out = [0u8; REMOTE_GPU_FRAME_DESC_BYTES];
+        out[0..4].copy_from_slice(&self.magic.to_be_bytes());
+        out[4..8].copy_from_slice(&self.flags.to_be_bytes());
+        out[8..16].copy_from_slice(&self.frame_seq.to_be_bytes());
+        out[16..24].copy_from_slice(&self.epoch.to_be_bytes());
+        out[24..32].copy_from_slice(&self.present_pts_us.to_be_bytes());
+        out[32..40].copy_from_slice(&self.dma_device_addr.to_be_bytes());
+        out[40..48].copy_from_slice(&self.vram_cap_handle.to_be_bytes());
+        out[48..52].copy_from_slice(&self.byte_offset.to_be_bytes());
+        out[52..56].copy_from_slice(&self.byte_len.to_be_bytes());
+        out[56..58].copy_from_slice(&self.width.to_be_bytes());
+        out[58..60].copy_from_slice(&self.height.to_be_bytes());
+        out[60..62].copy_from_slice(&self.pixel_format.to_be_bytes());
+        out[62..64].copy_from_slice(&self.pku_domain.to_be_bytes());
+        out
+    }
+
+    /// Decodes and validates a 64-byte big-endian [`RemoteGpuFrameDescriptor`].
+    pub fn decode_wire(bytes: &[u8]) -> Result<Self, RingHandoffError> {
+        if bytes.len() < REMOTE_GPU_FRAME_DESC_BYTES {
+            return Err(RingHandoffError::BufferTooSmall);
+        }
+        let desc = Self {
+            magic: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            flags: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            frame_seq: u64::from_be_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]),
+            epoch: u64::from_be_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+            present_pts_us: u64::from_be_bytes([
+                bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30],
+                bytes[31],
+            ]),
+            dma_device_addr: u64::from_be_bytes([
+                bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38],
+                bytes[39],
+            ]),
+            vram_cap_handle: u64::from_be_bytes([
+                bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46],
+                bytes[47],
+            ]),
+            byte_offset: u32::from_be_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]),
+            byte_len: u32::from_be_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]),
+            width: u16::from_be_bytes([bytes[56], bytes[57]]),
+            height: u16::from_be_bytes([bytes[58], bytes[59]]),
+            pixel_format: u16::from_be_bytes([bytes[60], bytes[61]]),
+            pku_domain: u16::from_be_bytes([bytes[62], bytes[63]]),
+        };
+        desc.validate()?;
+        Ok(desc)
+    }
+}
+
+/// Bounded, `#![forbid(unsafe_code)]`, cache-line-aligned SPSC ring-descriptor handoff
+/// for [`WebGpuOffloadMode::RemoteGpuStream240Hz`] frame delivery.
+///
+/// Enforces:
+/// - Strictly increasing `frame_seq` (deterministic anti-replay on the data plane).
+/// - Non-decreasing `epoch` ordering (matching `sex-pdx::uiir` semantics).
+/// - Strict PKU domain confinement (`1..=15`; key `0` forbidden).
+/// - Pre-push backpressure (`RingFull`) without overwriting unread descriptors.
+/// - Atomic descriptor drain on local fallback so stale remote VRAM handles are never presented.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteGpuRingHandoff {
+    pub tab_id: u64,
+    pub peer_id: [u8; 16],
+    pub negotiated_hz: u16,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub pku_domain: u16,
+    slots: [RemoteGpuFrameDescriptor; REMOTE_GPU_RING_SLOTS],
+    head: u64,
+    tail: u64,
+    current_epoch: u64,
+    last_published_seq: u64,
+    last_consumed_seq: u64,
+    frames_handed_off: u64,
+    rejected_replays: u64,
+    active: bool,
+}
+
+impl RemoteGpuRingHandoff {
+    /// Creates an active ring-descriptor queue bound to a negotiated 240 Hz offload session.
+    pub fn new(
+        tab_id: u64,
+        peer_id: [u8; 16],
+        negotiated_hz: u16,
+        width: u32,
+        height: u32,
+        pku_domain: u16,
+    ) -> Result<Self, RingHandoffError> {
+        if pku_domain == 0 || pku_domain > REMOTE_GPU_MAX_PKU_DOMAIN {
+            return Err(RingHandoffError::InvalidPkuDomain(pku_domain));
+        }
+        if width == 0 || height == 0 || width > 7680 || height > 4320 {
+            return Err(RingHandoffError::InvalidDimensions {
+                width: width.min(u16::MAX as u32) as u16,
+                height: height.min(u16::MAX as u32) as u16,
+            });
+        }
+        Ok(Self {
+            tab_id,
+            peer_id,
+            negotiated_hz,
+            max_width: width as u16,
+            max_height: height as u16,
+            pku_domain,
+            slots: [RemoteGpuFrameDescriptor::EMPTY; REMOTE_GPU_RING_SLOTS],
+            head: 0,
+            tail: 0,
+            current_epoch: 0,
+            last_published_seq: 0,
+            last_consumed_seq: 0,
+            frames_handed_off: 0,
+            rejected_replays: 0,
+            active: true,
+        })
+    }
+
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.tail.saturating_sub(self.head) as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.head == self.tail
+    }
+
+    #[inline]
+    pub const fn is_full(&self) -> bool {
+        self.len() >= REMOTE_GPU_RING_SLOTS
+    }
+
+    #[inline]
+    pub const fn free_slots(&self) -> usize {
+        REMOTE_GPU_RING_SLOTS.saturating_sub(self.len())
+    }
+
+    #[inline]
+    pub const fn current_epoch(&self) -> u64 {
+        self.current_epoch
+    }
+
+    #[inline]
+    pub const fn last_published_seq(&self) -> u64 {
+        self.last_published_seq
+    }
+
+    #[inline]
+    pub const fn last_consumed_seq(&self) -> u64 {
+        self.last_consumed_seq
+    }
+
+    #[inline]
+    pub const fn frames_handed_off(&self) -> u64 {
+        self.frames_handed_off
+    }
+
+    #[inline]
+    pub const fn rejected_replays(&self) -> u64 {
+        self.rejected_replays
+    }
+
+    /// Updates the expected PKU domain for subsequent descriptors (`1..=15`).
+    pub fn set_pku_domain(&mut self, pku_domain: u16) -> Result<(), RingHandoffError> {
+        if pku_domain == 0 || pku_domain > REMOTE_GPU_MAX_PKU_DOMAIN {
+            return Err(RingHandoffError::InvalidPkuDomain(pku_domain));
+        }
+        self.pku_domain = pku_domain;
+        Ok(())
+    }
+
+    /// Publishes one validated remote GPU frame descriptor into the ring, returning the slot index.
+    pub fn publish(&mut self, desc: RemoteGpuFrameDescriptor) -> Result<usize, RingHandoffError> {
+        if !self.active {
+            return Err(RingHandoffError::SessionNotActive);
+        }
+        desc.validate()?;
+        if desc.pku_domain != self.pku_domain {
+            return Err(RingHandoffError::PkuDomainMismatch {
+                expected: self.pku_domain,
+                received: desc.pku_domain,
+            });
+        }
+        if desc.width > self.max_width || desc.height > self.max_height {
+            return Err(RingHandoffError::InvalidDimensions {
+                width: desc.width,
+                height: desc.height,
+            });
+        }
+        if desc.frame_seq <= self.last_published_seq {
+            self.rejected_replays = self.rejected_replays.saturating_add(1);
+            return Err(RingHandoffError::ReplayDetected {
+                received: desc.frame_seq,
+                last_accepted: self.last_published_seq,
+            });
+        }
+        if desc.epoch < self.current_epoch {
+            return Err(RingHandoffError::EpochRegressed {
+                received: desc.epoch,
+                current: self.current_epoch,
+            });
+        }
+        if self.is_full() {
+            return Err(RingHandoffError::RingFull);
+        }
+
+        let slot_idx = (self.tail as usize) & (REMOTE_GPU_RING_SLOTS - 1);
+        self.slots[slot_idx] = desc;
+        self.tail = self.tail.wrapping_add(1);
+        self.last_published_seq = desc.frame_seq;
+        self.current_epoch = desc.epoch;
+        Ok(slot_idx)
+    }
+
+    /// Peeks at the oldest queued descriptor without consuming it.
+    pub fn peek(&self) -> Option<&RemoteGpuFrameDescriptor> {
+        if self.is_empty() {
+            return None;
+        }
+        let slot_idx = (self.head as usize) & (REMOTE_GPU_RING_SLOTS - 1);
+        Some(&self.slots[slot_idx])
+    }
+
+    /// Consumes the oldest queued remote GPU frame descriptor in strict FIFO order.
+    pub fn consume(&mut self) -> Result<Option<RemoteGpuFrameDescriptor>, RingHandoffError> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let slot_idx = (self.head as usize) & (REMOTE_GPU_RING_SLOTS - 1);
+        let desc = self.slots[slot_idx];
+        if desc.frame_seq <= self.last_consumed_seq {
+            self.rejected_replays = self.rejected_replays.saturating_add(1);
+            return Err(RingHandoffError::ReplayDetected {
+                received: desc.frame_seq,
+                last_accepted: self.last_consumed_seq,
+            });
+        }
+        self.slots[slot_idx] = RemoteGpuFrameDescriptor::EMPTY;
+        self.head = self.head.wrapping_add(1);
+        self.last_consumed_seq = desc.frame_seq;
+        self.frames_handed_off = self.frames_handed_off.saturating_add(1);
+        Ok(Some(desc))
+    }
+
+    /// Marks the ring inactive and clears all buffered remote descriptors upon local fallback.
+    /// Returns the number of drained descriptors.
+    pub fn drain_on_fallback(&mut self) -> usize {
+        let drained = self.len();
+        self.active = false;
+        self.slots = [RemoteGpuFrameDescriptor::EMPTY; REMOTE_GPU_RING_SLOTS];
+        self.head = self.tail;
+        drained
+    }
+}
+
+/// Active remote WebGPU / Three.js offload session with heartbeat monitoring,
+/// 240 Hz ring-descriptor handoff, and automatic local rendering fallback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteGpuOffloadSession {
     pub tab_id: u64,
@@ -344,6 +747,7 @@ pub struct RemoteGpuOffloadSession {
     pub dropped_frames: u64,
     pub active: bool,
     pub fallback_reason: Option<FallbackReason>,
+    pub ring: RemoteGpuRingHandoff,
 }
 
 impl RemoteGpuOffloadSession {
@@ -383,6 +787,19 @@ impl RemoteGpuOffloadSession {
         )?;
         let negotiated_bandwidth_kbps = requested.bandwidth_cap_kbps.min(peer.max_bandwidth_kbps);
 
+        let ring = RemoteGpuRingHandoff::new(
+            tab_id,
+            peer.peer_id,
+            negotiated_hz,
+            requested.width,
+            requested.height,
+            REMOTE_GPU_DEFAULT_PKU_DOMAIN,
+        )
+        .map_err(|_| TeleportError::InvalidResolution {
+            width: requested.width,
+            height: requested.height,
+        })?;
+
         Ok(Self {
             tab_id,
             peer_id: peer.peer_id,
@@ -400,6 +817,7 @@ impl RemoteGpuOffloadSession {
             dropped_frames: 0,
             active: true,
             fallback_reason: None,
+            ring,
         })
     }
 
@@ -453,6 +871,32 @@ impl RemoteGpuOffloadSession {
         self.mode
     }
 
+    /// Publishes a 240 Hz remote WebGPU frame descriptor into the session's ring handoff,
+    /// atomically refreshing the link heartbeat and latency telemetry.
+    pub fn publish_remote_frame_descriptor(
+        &mut self,
+        desc: RemoteGpuFrameDescriptor,
+        now_ms: u64,
+        frame_latency_us: u64,
+    ) -> Result<usize, RingHandoffError> {
+        if !self.active {
+            return Err(RingHandoffError::SessionNotActive);
+        }
+        if self.mode != WebGpuOffloadMode::RemoteGpuStream240Hz {
+            return Err(RingHandoffError::WrongOffloadMode);
+        }
+        let slot = self.ring.publish(desc)?;
+        self.record_remote_frame(now_ms, frame_latency_us);
+        Ok(slot)
+    }
+
+    /// Consumes the next queued 240 Hz remote WebGPU frame descriptor for scanout.
+    pub fn consume_remote_frame_descriptor(
+        &mut self,
+    ) -> Result<Option<RemoteGpuFrameDescriptor>, RingHandoffError> {
+        self.ring.consume()
+    }
+
     /// Explicitly hotswaps the session back to local rendering.
     pub fn hotswap_to_local(&mut self, reason: FallbackReason) {
         self.trigger_fallback(reason);
@@ -462,6 +906,7 @@ impl RemoteGpuOffloadSession {
         self.active = false;
         self.mode = WebGpuOffloadMode::Local;
         self.fallback_reason = Some(reason);
+        self.ring.drain_on_fallback();
     }
 }
 
@@ -868,6 +1313,34 @@ impl TabTeleportCoordinator {
             }
         }
         Ok(mode)
+    }
+
+    /// Publishes an incoming 240 Hz remote WebGPU frame descriptor into `tab_id`'s
+    /// active offload ring, refreshing heartbeat and frame latency metrics.
+    pub fn handoff_remote_frame(
+        &mut self,
+        tab_id: u64,
+        desc: RemoteGpuFrameDescriptor,
+        now_ms: u64,
+        frame_latency_us: u64,
+    ) -> Result<usize, RingHandoffError> {
+        let session = self
+            .offload_sessions
+            .get_mut(&tab_id)
+            .ok_or(RingHandoffError::SessionNotActive)?;
+        session.publish_remote_frame_descriptor(desc, now_ms, frame_latency_us)
+    }
+
+    /// Consumes the next queued 240 Hz remote WebGPU frame descriptor for `tab_id`.
+    pub fn consume_remote_frame(
+        &mut self,
+        tab_id: u64,
+    ) -> Result<Option<RemoteGpuFrameDescriptor>, RingHandoffError> {
+        let session = self
+            .offload_sessions
+            .get_mut(&tab_id)
+            .ok_or(RingHandoffError::SessionNotActive)?;
+        session.consume_remote_frame_descriptor()
     }
 }
 
@@ -1920,5 +2393,449 @@ mod tests {
             receiver.state(),
             TeleportState::RemoteOffloadActive { tab_id: 42, peer_id: sender_id, negotiated_hz: 240 }
         );
+    }
+
+    #[test]
+    fn test_remote_gpu_ring_descriptor_wire_roundtrip_and_validation() {
+        let desc = RemoteGpuFrameDescriptor::new(
+            1,
+            1,
+            4_167,
+            0xDEAD_BEEF_0000_1000,
+            0x0001_0000_0000_ABCD,
+            0,
+            2560 * 1440 * 4,
+            2560,
+            1440,
+            0,
+            REMOTE_GPU_DEFAULT_PKU_DOMAIN,
+            REMOTE_GPU_RING_FLAG_KEYFRAME
+                | REMOTE_GPU_RING_FLAG_DMA_LENT
+                | REMOTE_GPU_RING_FLAG_PKU_SEALED_RO,
+        );
+        let wire = desc.encode_wire();
+        let decoded = RemoteGpuFrameDescriptor::decode_wire(&wire).expect("valid descriptor");
+        assert_eq!(decoded, desc);
+
+        // Reject truncated buffer.
+        assert_eq!(
+            RemoteGpuFrameDescriptor::decode_wire(&wire[..REMOTE_GPU_FRAME_DESC_BYTES - 1]),
+            Err(RingHandoffError::BufferTooSmall)
+        );
+
+        // Reject bad magic.
+        let mut bad = wire;
+        bad[0] ^= 0xFF;
+        assert_eq!(
+            RemoteGpuFrameDescriptor::decode_wire(&bad),
+            Err(RingHandoffError::InvalidMagic)
+        );
+
+        // Reject reserved PKU domain 0 and out-of-range domain 16.
+        let mut zero_pku = desc;
+        zero_pku.pku_domain = 0;
+        assert_eq!(zero_pku.validate(), Err(RingHandoffError::InvalidPkuDomain(0)));
+
+        let mut high_pku = desc;
+        high_pku.pku_domain = 16;
+        assert_eq!(high_pku.validate(), Err(RingHandoffError::InvalidPkuDomain(16)));
+
+        // Reject missing DMA + VRAM handles and zero payload length.
+        let mut no_handle = desc;
+        no_handle.dma_device_addr = 0;
+        no_handle.vram_cap_handle = 0;
+        assert_eq!(no_handle.validate(), Err(RingHandoffError::MissingSurfaceHandle));
+
+        let mut zero_len = desc;
+        zero_len.byte_len = 0;
+        assert_eq!(zero_len.validate(), Err(RingHandoffError::ZeroPayloadLength));
+    }
+
+    #[test]
+    fn test_remote_gpu_240hz_ring_descriptor_handoff_wraparound_and_backpressure() {
+        let mut coord = TabTeleportCoordinator::new(TrustedPeerNode::peer_id_from_u64(1), [0x11; 32]);
+        let peer = sample_peer(2, true, true, true);
+        coord.graft_peer(peer.clone());
+
+        coord
+            .start_remote_gpu_offload(
+                55,
+                &peer.peer_id,
+                RemoteGpuStreamConfig {
+                    target_refresh_hz: 240,
+                    width: 2560,
+                    height: 1440,
+                    bandwidth_cap_kbps: 100_000,
+                },
+                1_000,
+            )
+            .expect("240 Hz offload starts");
+
+        let make_desc = |seq: u64, epoch: u64| {
+            RemoteGpuFrameDescriptor::new(
+                seq,
+                epoch,
+                seq * 4_167,
+                0x8000_0000 + seq * 4096,
+                0x0002_0000_0000_0000 | seq,
+                0,
+                2560 * 1440 * 4,
+                2560,
+                1440,
+                0,
+                REMOTE_GPU_DEFAULT_PKU_DOMAIN,
+                REMOTE_GPU_RING_FLAG_DMA_LENT | REMOTE_GPU_RING_FLAG_PKU_SEALED_RO,
+            )
+        };
+
+        // Fill all REMOTE_GPU_RING_SLOTS slots; the next publish must hit RingFull backpressure.
+        for seq in 1..=(REMOTE_GPU_RING_SLOTS as u64) {
+            let slot = coord
+                .handoff_remote_frame(55, make_desc(seq, 1), 1_000 + seq * 4, 2_800)
+                .expect("publish within capacity succeeds");
+            assert_eq!(slot, ((seq - 1) as usize) % REMOTE_GPU_RING_SLOTS);
+        }
+        assert!(coord.offload_session(55).unwrap().ring.is_full());
+        assert_eq!(
+            coord.handoff_remote_frame(
+                55,
+                make_desc(REMOTE_GPU_RING_SLOTS as u64 + 1, 1),
+                1_100,
+                2_900
+            ),
+            Err(RingHandoffError::RingFull)
+        );
+
+        // Drain half and push more to verify clean wraparound across 2+ full ring cycles.
+        for expected in 1..=(REMOTE_GPU_RING_SLOTS as u64 / 2) {
+            let got = coord.consume_remote_frame(55).unwrap().unwrap();
+            assert_eq!(got.frame_seq, expected);
+        }
+        for seq in (REMOTE_GPU_RING_SLOTS as u64 + 1)..=(REMOTE_GPU_RING_SLOTS as u64 * 2) {
+            if coord.offload_session(55).unwrap().ring.is_full() {
+                let _ = coord.consume_remote_frame(55).unwrap().unwrap();
+            }
+            coord
+                .handoff_remote_frame(55, make_desc(seq, 2), 1_200 + seq * 4, 3_100)
+                .expect("wraparound publish succeeds");
+        }
+        while let Some(desc) = coord.consume_remote_frame(55).unwrap() {
+            assert!(desc.frame_seq <= REMOTE_GPU_RING_SLOTS as u64 * 2);
+        }
+        let ring = &coord.offload_session(55).unwrap().ring;
+        assert!(ring.is_empty());
+        assert_eq!(ring.frames_handed_off(), REMOTE_GPU_RING_SLOTS as u64 * 2);
+        assert_eq!(ring.last_consumed_seq(), REMOTE_GPU_RING_SLOTS as u64 * 2);
+    }
+
+    #[test]
+    fn test_remote_gpu_ring_anti_replay_and_epoch_ordering() {
+        let mut ring = RemoteGpuRingHandoff::new(
+            9,
+            TrustedPeerNode::peer_id_from_u64(2),
+            240,
+            1920,
+            1080,
+            REMOTE_GPU_DEFAULT_PKU_DOMAIN,
+        )
+        .unwrap();
+
+        let d1 = RemoteGpuFrameDescriptor::new(
+            10,
+            2,
+            40_000,
+            0x1000,
+            0x2000,
+            0,
+            1024,
+            1920,
+            1080,
+            0,
+            REMOTE_GPU_DEFAULT_PKU_DOMAIN,
+            REMOTE_GPU_RING_FLAG_KEYFRAME,
+        );
+        ring.publish(d1).unwrap();
+
+        // Duplicate and stale sequences rejected deterministically.
+        assert_eq!(
+            ring.publish(d1),
+            Err(RingHandoffError::ReplayDetected {
+                received: 10,
+                last_accepted: 10
+            })
+        );
+        let mut stale = d1;
+        stale.frame_seq = 9;
+        assert_eq!(
+            ring.publish(stale),
+            Err(RingHandoffError::ReplayDetected {
+                received: 9,
+                last_accepted: 10
+            })
+        );
+        assert_eq!(ring.rejected_replays(), 2);
+
+        // Epoch regression rejected even with higher frame_seq.
+        let mut regressed = d1;
+        regressed.frame_seq = 11;
+        regressed.epoch = 1;
+        assert_eq!(
+            ring.publish(regressed),
+            Err(RingHandoffError::EpochRegressed {
+                received: 1,
+                current: 2
+            })
+        );
+
+        // Wrong PKU domain rejected.
+        let mut wrong_pku = d1;
+        wrong_pku.frame_seq = 12;
+        wrong_pku.pku_domain = 3;
+        assert_eq!(
+            ring.publish(wrong_pku),
+            Err(RingHandoffError::PkuDomainMismatch {
+                expected: REMOTE_GPU_DEFAULT_PKU_DOMAIN,
+                received: 3
+            })
+        );
+
+        // Oversized dimensions exceeding negotiated stream bounds rejected.
+        let mut oversized = d1;
+        oversized.frame_seq = 12;
+        oversized.width = 3840;
+        assert_eq!(
+            ring.publish(oversized),
+            Err(RingHandoffError::InvalidDimensions {
+                width: 3840,
+                height: 1080
+            })
+        );
+    }
+
+    #[test]
+    fn test_remote_gpu_500ms_heartbeat_exact_boundary_and_ring_drain_on_fallback() {
+        let mut coord = TabTeleportCoordinator::new(TrustedPeerNode::peer_id_from_u64(1), [0x11; 32]);
+        let peer = sample_peer(2, true, true, true);
+        coord.graft_peer(peer.clone());
+
+        coord
+            .start_remote_gpu_offload(
+                88,
+                &peer.peer_id,
+                RemoteGpuStreamConfig {
+                    target_refresh_hz: 240,
+                    width: 1920,
+                    height: 1080,
+                    bandwidth_cap_kbps: 80_000,
+                },
+                10_000,
+            )
+            .expect("offload starts");
+
+        // Keepalive heartbeats every 400 ms keep 240 Hz active indefinitely.
+        coord.offload_session_mut(88).unwrap().record_heartbeat(10_400);
+        assert_eq!(
+            coord.tick_offload_health(88, 10_899).unwrap(),
+            WebGpuOffloadMode::RemoteGpuStream240Hz
+        );
+
+        // Publishing a frame descriptor at t=10_900 resets the 500 ms timer and buffers 1 frame.
+        let desc = RemoteGpuFrameDescriptor::new(
+            1,
+            1,
+            10_900_000,
+            0x4000,
+            0x5000,
+            0,
+            4096,
+            1920,
+            1080,
+            0,
+            REMOTE_GPU_DEFAULT_PKU_DOMAIN,
+            REMOTE_GPU_RING_FLAG_KEYFRAME,
+        );
+        coord.handoff_remote_frame(88, desc, 10_900, 3_500).unwrap();
+        assert_eq!(coord.offload_session(88).unwrap().ring.len(), 1);
+
+        // Exact 500 ms elapsed (11_400) stays RemoteGpuStream240Hz.
+        assert_eq!(
+            coord.tick_offload_health(88, 11_400).unwrap(),
+            WebGpuOffloadMode::RemoteGpuStream240Hz
+        );
+        // 501 ms elapsed (11_401) triggers Local fallback and drains buffered ring descriptors.
+        assert_eq!(
+            coord.tick_offload_health(88, 11_401).unwrap(),
+            WebGpuOffloadMode::Local
+        );
+        let s = coord.offload_session(88).unwrap();
+        assert!(!s.active);
+        assert!(!s.ring.is_active());
+        assert!(s.ring.is_empty());
+        assert_eq!(
+            s.fallback_reason,
+            Some(FallbackReason::HeartbeatTimeout { elapsed_ms: 501 })
+        );
+
+        // Further remote frame handoffs fail closed after fallback.
+        let mut next = desc;
+        next.frame_seq = 2;
+        assert_eq!(
+            coord.handoff_remote_frame(88, next, 11_500, 3_000),
+            Err(RingHandoffError::SessionNotActive)
+        );
+    }
+
+    #[test]
+    fn test_deterministic_sequence_anti_replay_multi_peer_and_zero_seq() {
+        let peer_a = TrustedPeerNode::peer_id_from_u64(101);
+        let peer_b = TrustedPeerNode::peer_id_from_u64(202);
+        let recv_id = TrustedPeerNode::peer_id_from_u64(303);
+
+        let mut sender_a = TabTeleportCoordinator::new(peer_a, [0xAA; 32]);
+        let mut sender_b = TabTeleportCoordinator::new(peer_b, [0xBB; 32]);
+        let mut receiver = TabTeleportCoordinator::new(recv_id, [0xCC; 32]);
+
+        sender_a.graft_peer(sample_peer(303, true, true, true));
+        sender_b.graft_peer(sample_peer(303, true, true, true));
+        receiver.graft_peer(sample_peer(101, true, true, true));
+        receiver.graft_peer(sample_peer(202, true, true, true));
+
+        let snap = youtube_tab_snapshot();
+        let a1 = sender_a.export_tab_packet(&recv_id, &snap, TeleportExportOptions::default()).unwrap();
+        let a2 = sender_a.export_tab_packet(&recv_id, &snap, TeleportExportOptions::default()).unwrap();
+        let a3 = sender_a.export_tab_packet(&recv_id, &snap, TeleportExportOptions::default()).unwrap();
+        let b1 = sender_b.export_tab_packet(&recv_id, &snap, TeleportExportOptions::default()).unwrap();
+
+        // Advance peer A to seq 3, reject older seq 1 & 2 and duplicate 3.
+        assert_eq!(receiver.import_tab_packet(&peer_a, &a3, 100).unwrap().sequence_no, 3);
+        assert_eq!(
+            receiver.import_tab_packet(&peer_a, &a1, 101),
+            Err(TeleportError::ReplayDetected { received: 1, last_accepted: 3 })
+        );
+        assert_eq!(
+            receiver.import_tab_packet(&peer_a, &a2, 102),
+            Err(TeleportError::ReplayDetected { received: 2, last_accepted: 3 })
+        );
+        assert_eq!(
+            receiver.import_tab_packet(&peer_a, &a3, 103),
+            Err(TeleportError::ReplayDetected { received: 3, last_accepted: 3 })
+        );
+
+        // Peer B has an independent replay window and accepts seq 1, then rejects duplicate seq 1.
+        assert_eq!(receiver.import_tab_packet(&peer_b, &b1, 104).unwrap().sequence_no, 1);
+        assert_eq!(
+            receiver.import_tab_packet(&peer_b, &b1, 105),
+            Err(TeleportError::ReplayDetected { received: 1, last_accepted: 1 })
+        );
+
+        // Zero sequence number is rejected at encode time.
+        let mut zero_pkt = decode_teleport_packet(&a1).unwrap();
+        zero_pkt.sequence_no = 0;
+        assert_eq!(encode_teleport_packet(&zero_pkt), Err(TeleportError::ZeroSequenceNumber));
+    }
+
+    #[test]
+    fn test_sxtp_v1_full_field_roundtrip_and_deterministic_encoding() {
+        let pkt = TeleportPacket {
+            tab_id: 0x0123_4567_89AB_CDEF,
+            origin: String::from("https://app.sexos.local"),
+            current_url: String::from("https://app.sexos.local/studio?scene=42"),
+            history_stack: vec![
+                String::from("https://app.sexos.local/"),
+                String::from("https://app.sexos.local/projects"),
+                String::from("https://app.sexos.local/studio?scene=42"),
+            ],
+            history_index: 2,
+            scroll_x: -15.0, // negative scroll sanitizes to 0.0
+            scroll_y: 1280.5,
+            form_draft_snapshot: vec![
+                FormDraftEntry {
+                    field_name: String::from("title"),
+                    kind: FormFieldKind::Text,
+                    value: String::from("X9 Native Scene"),
+                },
+                FormDraftEntry {
+                    field_name: String::from("notes"),
+                    kind: FormFieldKind::TextArea,
+                    value: String::from("Line 1\nLine 2"),
+                },
+                FormDraftEntry {
+                    field_name: String::from("refresh_tier"),
+                    kind: FormFieldKind::Select,
+                    value: String::from("240hz"),
+                },
+                FormDraftEntry {
+                    field_name: String::from("vsync"),
+                    kind: FormFieldKind::Checkbox,
+                    value: String::from("true"),
+                },
+            ],
+            cookies: vec![
+                TeleportCookie {
+                    name: String::from("c_strict"),
+                    value: String::from("v1"),
+                    domain: String::from("app.sexos.local"),
+                    path: String::from("/"),
+                    http_only: false,
+                    secure: true,
+                    same_site: SameSitePolicy::Strict,
+                },
+                TeleportCookie {
+                    name: String::from("c_lax"),
+                    value: String::from("v2"),
+                    domain: String::from("app.sexos.local"),
+                    path: String::from("/studio"),
+                    http_only: false,
+                    secure: false,
+                    same_site: SameSitePolicy::Lax,
+                },
+                TeleportCookie {
+                    name: String::from("c_none"),
+                    value: String::from("v3"),
+                    domain: String::from(".sexos.local"),
+                    path: String::from("/"),
+                    http_only: false,
+                    secure: true,
+                    same_site: SameSitePolicy::None,
+                },
+            ],
+            media_pts_us: None,
+            media_playing: false,
+            webgpu_offload_mode: WebGpuOffloadMode::RemoteGpuStream240Hz,
+            offload_config: RemoteGpuStreamConfig {
+                target_refresh_hz: 240,
+                width: 3840,
+                height: 2160,
+                bandwidth_cap_kbps: 120_000,
+            },
+            sequence_no: 42,
+            encrypted_session_present: false,
+            encrypted_session_blob: Vec::new(),
+            sha256_digest: [0u8; 32],
+        };
+
+        let wire_a = encode_teleport_packet(&pkt).expect("first encode succeeds");
+        let wire_b = encode_teleport_packet(&pkt).expect("second encode succeeds");
+        assert_eq!(wire_a, wire_b, "SXTP v1 encoding must be bit-for-bit deterministic");
+
+        let decoded = decode_teleport_packet(&wire_a).expect("decode succeeds");
+        assert_eq!(decoded.tab_id, pkt.tab_id);
+        assert_eq!(decoded.origin, pkt.origin);
+        assert_eq!(decoded.current_url, pkt.current_url);
+        assert_eq!(decoded.history_stack, pkt.history_stack);
+        assert_eq!(decoded.history_index, pkt.history_index);
+        assert_eq!(decoded.scroll_x, 0.0);
+        assert_eq!(decoded.scroll_y, 1280.5);
+        assert_eq!(decoded.form_draft_snapshot, pkt.form_draft_snapshot);
+        assert_eq!(decoded.cookies, pkt.cookies);
+        assert_eq!(decoded.media_pts_us, None);
+        assert!(!decoded.media_playing);
+        assert_eq!(decoded.webgpu_offload_mode, WebGpuOffloadMode::RemoteGpuStream240Hz);
+        assert_eq!(decoded.offload_config, pkt.offload_config);
+        assert_eq!(decoded.sequence_no, 42);
+
+        // Re-encoding the decoded packet yields identical bytes and SHA-256 digest.
+        let wire_c = encode_teleport_packet(&decoded).expect("re-encode succeeds");
+        assert_eq!(wire_a, wire_c);
     }
 }
