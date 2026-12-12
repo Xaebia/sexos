@@ -372,9 +372,22 @@ unsafe fn pointer_near(a: Anchor) -> bool {
 
 // ── Input ───────────────────────────────────────────────────────────────────
 
+/// Set when the menu took the last press: the click path must not also focus or
+/// click the window under the menu row (see [`press_was_taken`]).
+static mut PRESS_TAKEN: bool = false;
+
+/// Whether the menu took the press now being handled; the click path asks once.
+pub unsafe fn press_was_taken() -> bool { core::mem::replace(&mut *core::ptr::addr_of_mut!(PRESS_TAKEN), false) }
+
 /// A button changed. True when the menu took it.
 pub unsafe fn button(button: u8, pressed: bool) -> bool {
-    if pressed { note_button_press(); }
+    if pressed { note_button_press(); PRESS_TAKEN = false; }
+    let took = button_inner(button, pressed);
+    if pressed && took { PRESS_TAKEN = true; }
+    took
+}
+
+unsafe fn button_inner(button: u8, pressed: bool) -> bool {
     let Some(o) = open_ref().as_mut() else { return false };
     let (x, y) = (crate::POINTER_X, crate::POINTER_Y);
     let g = geometry(o);

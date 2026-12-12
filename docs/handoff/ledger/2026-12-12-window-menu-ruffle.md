@@ -19,3 +19,9 @@
   (panel=ruffle glass; rows and rules from the Ruffle layout).
 - Checks: silk-shell cargo check, clipboard_host_gate PASS,
   check_architectural_truth PASS. QEMU gates run on CI.
+- Fix found by window_decorations_gate in CI: a left press that Ruffle took
+  (choosing a row, or closing the menu) still ran the Shell's click path, which
+  focused (and clicked) the window under the menu row. `ruffle_glue::
+  press_was_taken` now stops `click_hit_test_and_focus` for that press. This was
+  true for every Ruffle menu since stage 1; the old window menu consumed its
+  presses inside the click path, so it only showed once the window menu moved.
