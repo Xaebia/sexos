@@ -2420,3 +2420,25 @@ fn tx_release_frees_up_to_the_answered_ring_entry() {
     assert_ne!(at(4102 % 256), 0);
     assert!(q.ssn_skew > 0);
 }
+
+/// x17 v420: a retried A-MPDU (the AP missed our block ack) arrives as firmware
+/// duplicates. They are dropped but must not count toward giving up on the
+/// session: 14 in a row of them had switched reordering off for the whole boot.
+/// Only frames the firmware marks old count, and giving up sends a DELBA.
+#[test]
+fn block_ack_duplicates_do_not_end_a_session() {
+    use sex_wifi::ba;
+    let mut s = ba::Session::new(0, 5, 100, 64);
+    let word = |sn: u32, nssn: u32| nssn | sn << 12 | 5 << 24;
+    assert_eq!(s.frame(word(100, 101), 0, false, false, None), ba::Verdict::Pass);
+    for _ in 0..200 { assert_eq!(s.frame(word(100, 101), 0, true, false, None), ba::Verdict::Drop); }
+    assert_eq!(s.consecutive_drops, 0, "duplicates are not a stuck window");
+    for _ in 0..3 { s.frame(word(50, 101) | 1 << 31, 0, false, false, None); }
+    assert_eq!(s.consecutive_drops, 3, "old frames are");
+    assert_eq!(s.frame(word(101, 102), 0, false, false, None), ba::Verdict::Pass);
+    assert_eq!(s.consecutive_drops, 0);
+    let mut out = [0u8; 64];
+    let n = ba::delba(&mut out, &[1; 6], &[2; 6], 7, 6, ba::REASON_UNSPECIFIED);
+    assert_eq!(&out[24..n], &[ba::CATEGORY_BLOCK_ACK, ba::DELBA, 0x00, 0x60, 1, 0], "TID 6, recipient, reason 1");
+    assert_eq!(&out[4..10], &[1; 6]);
+}

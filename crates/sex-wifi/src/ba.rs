@@ -92,6 +92,28 @@ pub fn parse_delba(frame: &[u8]) -> Option<(u8, bool)> {
 /// The window we answer with: the AP's (0 means "any"), at most ours.
 pub fn window_for(req: &AddbaRequest) -> u16 { if req.window == 0 { WINDOW as u16 } else { req.window.min(WINDOW as u16) } }
 
+/// Reason code in our DELBA: unspecified, as mac80211 sends when the driver
+/// stops a receive session (`ieee80211_stop_rx_ba_session`).
+pub const REASON_UNSPECIFIED: u16 = 1;
+
+/// A DELBA from us as the recipient of the AP's session on `tid`: the AP drops
+/// its side and asks again with a fresh ADDBA (new SSN).
+pub fn delba(out: &mut [u8], bssid: &[u8; 6], me: &[u8; 6], seq: u16, tid: u8, reason: u16) -> usize {
+    out[..2].copy_from_slice(&FC_ACTION.to_le_bytes());
+    out[2..4].fill(0);
+    out[4..10].copy_from_slice(bssid);
+    out[10..16].copy_from_slice(me);
+    out[16..22].copy_from_slice(bssid);
+    out[22..24].copy_from_slice(&(seq << 4).to_le_bytes());
+    let params: u16 = (tid as u16 & 0xf) << 12; // initiator bit 11 clear: we are the recipient
+    let b = &mut out[24..30];
+    b[0] = CATEGORY_BLOCK_ACK;
+    b[1] = DELBA;
+    b[2..4].copy_from_slice(&params.to_le_bytes());
+    b[4..6].copy_from_slice(&reason.to_le_bytes());
+    30
+}
+
 /// The ADDBA response (no A-MSDU in A-MPDU, immediate policy, our window).
 pub fn addba_response(out: &mut [u8], bssid: &[u8; 6], me: &[u8; 6], seq: u16, req: &AddbaRequest, status: u16) -> usize {
     out[..2].copy_from_slice(&FC_ACTION.to_le_bytes());
@@ -196,8 +218,11 @@ pub struct Session {
     pub passed: u64,
     pub released: u64,
     pub dropped: u64,
-    /// Frames dropped in a row (old or duplicate): a firmware window out of step
-    /// with the AP drops every frame, and the link gives up on reordering.
+    /// Frames the firmware marked old (below its window) in a row: a firmware
+    /// window out of step with the AP marks every frame old, and the link tears
+    /// the session down (`iwl_mvm_oldsn_workaround`). Duplicates (the AP's retry
+    /// of an A-MPDU whose block ack it missed) are dropped but not counted: they
+    /// are normal, and counting them gave up on a healthy session on the x17.
     pub consecutive_drops: u32,
 }
 
@@ -225,7 +250,8 @@ impl Session {
             self.valid = true;
         }
         if bar { return Verdict::Drop; } // the caller releases up to NSSN
-        if duplicate || old { self.dropped += 1; self.consecutive_drops += 1; return Verdict::Drop; }
+        if old { self.dropped += 1; self.consecutive_drops += 1; return Verdict::Drop; }
+        if duplicate { self.dropped += 1; return Verdict::Drop; }
         self.consecutive_drops = 0;
         if self.stored == 0 && seq_lt(sn, nssn) {
             if last && seq_lt(self.head, nssn) { self.head = nssn; }
