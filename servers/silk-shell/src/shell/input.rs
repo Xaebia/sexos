@@ -748,7 +748,7 @@ pub(crate) unsafe fn handle_hid_event(event_class: u64, arg0: u64, arg1: u64) {
             button, pressed);
         if button==1&&pressed&&recording_stop_hit(POINTER_X,POINTER_Y){return;}
         if fullscreen::surface().is_some() {program_pointer_button(button,pressed);return;}
-        if screenshot_button(button, pressed) {} else if !ATLAS_MODE_ENABLED && (ABS_SEEN_VALID || POINTER_USB_STATE_INIT) && !is_wm_modifier_drag_press(button, pressed) { program_pointer_button(button, pressed); }
+        if screenshot_button(button, pressed) {} else if !ATLAS_MODE_ENABLED && (ABS_SEEN_VALID || POINTER_USB_STATE_INIT) && !is_wm_modifier_drag_press(button, pressed) { right_press_focus(button, pressed); program_pointer_button(button, pressed); }
         if button == 1 {
             serial_println!(
                 "[usb.hid.pointer.click.recv] left=1 value={} ok=1",

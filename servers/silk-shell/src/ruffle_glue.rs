@@ -204,6 +204,15 @@ unsafe fn program_window(pd: u32, task: u32) -> Option<(u64, Participant)> {
 /// and when. A menu may open only in a window the person just used.
 static mut PRESSED: (u64, u64, u64) = (0, 0, 0);
 unsafe fn note_press() { PRESSED = (crate::FOCUSED_SURFACE_ID, crate::POINTER_HOVER, sex_pdx::get_ticks()); }
+/// A button press: the window under the pointer counts as touched even when no
+/// pointer move has reached it yet (a tether click, or a click right after a warp).
+unsafe fn note_button_press() {
+    let under = match crate::hit_test_at(crate::POINTER_X, crate::POINTER_Y) {
+        crate::HitTarget::Surface(sid) => sid,
+        _ => crate::POINTER_HOVER,
+    };
+    PRESSED = (crate::FOCUSED_SURFACE_ID, under, sex_pdx::get_ticks());
+}
 unsafe fn pressed_in(sid: u64) -> bool {
     let (focus, hover, at) = PRESSED;
     sid != 0 && (focus == sid || hover == sid) && sex_pdx::get_ticks().saturating_sub(at) <= sex_pdx::program_clipboard::TOUCH_TICKS
@@ -280,7 +289,7 @@ unsafe fn pointer_near(a: Anchor) -> bool {
 
 /// A button changed. True when the menu took it.
 pub unsafe fn button(button: u8, pressed: bool) -> bool {
-    if pressed { note_press(); }
+    if pressed { note_button_press(); }
     let Some(o) = open_ref().as_mut() else { return false };
     let (x, y) = (crate::POINTER_X, crate::POINTER_Y);
     let g = geometry(o);
