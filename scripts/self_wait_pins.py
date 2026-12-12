@@ -21,9 +21,27 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '92e893950d90ef8c04163b737898a8ebed52c1718dc5608d08cf964c45abc956'),  # merge of master (wired D3hot when Wi-Fi carries IP) into Wi-Fi MSI idle #1324; irq take skips a sleeping wired card, no new wait, 2026-12-12, 2026-12-12
+
     ('timed', 'servers/sexnet/src/main.rs', '28489b45c466eb552704e842c8231609a4902cc2c9782b305edbb9707383969d'),  # O(1) lifecycle owner lookup, cached region VA, and shared tick timestamp (two-tick fallback envelope unchanged), 2026-12-07
 
     ('timed', 'servers/sexnet/src/main.rs', 'fb66778aeb3572287571b4639a30f57eb7ce0c168ae9f00472e5dcef7ca531df'),  # Wi-Fi MSI-X/MSI interrupt arming and 64-tick idle sleep (two-tick fallback envelope unchanged), 2026-12-07
+    ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:05d0b0e3f7f2833591ff9eeef8d7feb210958631d8c27b26ac0bc902a8ba5d64'),  # full-screen pending check moved to its own yield/continue line before the idle check; same condition set, no new wait, 2026-12-10
+    ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into quieter GPU power log; no new wait, 2026-12-11
+
+    ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # fw dump logged only on change; no new wait, 2026-12-10
+    ('timed', 'servers/sexnet/src/main.rs', 'f24b4c4fca9a81bb28b6c68b44c58305b51496fe2cac5df63377b9f9c179fe2d'),  # declare x9_dma_fast module in sexnet; receive loop and two-tick wait envelope unchanged, 2026-12-11
+
+    ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # power.rs adds BACKLIGHT_SET_PERCENT constant for absolute backlight percent; no wait or blocking change, 2026-12-09
+
+    ('observer', 'kernel/src/service_restart.rs', '1012a6dd88daadf52f48a92c2f087d6ba0f974612fa6300395fa9948a7d0d69b'),  # zero-skipping pristine capture and 2 MiB PT walk (no observer/locking change), 2026-12-08
+    ('timed', 'servers/sexnet/src/main.rs', '28846127f1d3e1a5993a30915ccff50b6b0f73834e8892b30bd1df51d8cc6046'),  # put wired PCI NIC into D3hot when Wi-Fi takes IP transport and restore D0 on drop; receive loop and two-tick envelope unchanged (#1335), 2026-12-08
+
+    ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # merge of master (A14 s2idle) into the hybrid graphics broker; no new blocking wait, 2026-12-06
+
+    ('acpi', '828d144dfaa844c585829e2ef9741a786695c6c32d1544dce3c8e24c01fd8fa2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi polls GPE0 status and runs the firmware's \_GPE._L0F for GPE 0x0f (HDMI hot-plug); no new blocking wait, 2026-12-06
+
+    ('acpi', 'db812bf767b78ad6abbaae3f2b686457b634ec77b60afdab022c243d930bd691', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics H1: broker wakes PD 53 after power-on and asks it to release before a cut, waiting for its answer (64-tick main loop wait unchanged), 2026-12-06
 
     ('acpi', '13b46d9af778b297818672a6dcc818fd3a58972494a8e3010e9719b8b388eba2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # AMD s2idle (#1163) merged with dGPU lease handover; wait loop unchanged, 2026-12-06
 

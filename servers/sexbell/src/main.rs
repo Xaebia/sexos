@@ -22,6 +22,7 @@ mod mic;
 mod hda;
 mod dsp;
 mod hdmi;
+mod pair;
 mod acp;
 
 use sex_pdx::{pdx_reply, serial_println, OP_BELL_NOTIFY, OP_BELL_CLOSE, OP_BELL_ACTION,

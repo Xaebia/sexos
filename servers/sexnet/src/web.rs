@@ -585,7 +585,7 @@ impl Service {
                     if let Ok(Some(found)) = engine.open_cache_lookup(&name[..len], six) {
                         if kind == w::RESOLVE_ALL {
                             let mut n = 0;
-                            for a in [found.v6.map(Address::V6), found.v4.map(Address::V4)].into_iter().flatten() { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
+                            for a in engine.open_answer_order(found) { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
                             return if n > 0 { w::reply(seq, w::OK, n as u32) } else { w::reply(seq, w::NO_NAME, 0) };
                         }
                         return match found.v4 {
@@ -606,7 +606,7 @@ impl Service {
                                 self.resolving = None;
                                 if kind == w::RESOLVE_ALL {
                                     let mut n = 0;
-                                    for a in [found.v6.map(Address::V6), found.v4.map(Address::V4)].into_iter().flatten() { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
+                                    for a in engine.open_answer_order(found) { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
                                     return if n > 0 { w::reply(seq, w::OK, n as u32) } else { w::reply(seq, w::NO_NAME, 0) };
                                 }
                                 return match found.v4 {
@@ -651,7 +651,7 @@ impl Service {
                         Some(Ok(found)) => {
                             if kind == w::RESOLVE_ALL {
                                 let mut n = 0;
-                                for a in [found.v6.map(Address::V6), found.v4.map(Address::V4)].into_iter().flatten() { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
+                                for a in engine.open_answer_order(found) { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
                                 if n > 0 { w::reply(seq, w::OK, n as u32) } else { w::reply(seq, w::NO_NAME, 0) }
                             } else {
                                 match found.v4 {
@@ -667,9 +667,8 @@ impl Service {
                     return match engine.open_resolved_all() {
                         Ok(Some(found)) => {
                             self.resolving = None;
-                            // IPv6 first: it was asked only when the machine can use it.
                             let mut n = 0;
-                            for a in [found.v6.map(Address::V6), found.v4.map(Address::V4)].into_iter().flatten() { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
+                            for a in engine.open_answer_order(found) { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
                             w::reply(seq, w::OK, n as u32)
                         }
                         Ok(None) => w::reply(seq, w::WAIT, 0),

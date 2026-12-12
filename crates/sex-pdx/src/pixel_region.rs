@@ -51,7 +51,13 @@ pub const fn area(width: u32, height: u32) -> (u32, u32) {
 /// Applied device-pixel viewport. Programs receive the resulting dimensions
 /// over their held resize route; they need no ambient monitor/scale access.
 pub const fn area_scaled(width:u32,height:u32,ui_scale:u32)->(u32,u32){
-    let b=crate::desktop_style::chrome::Metrics::new(ui_scale).body(width,height);(b.w,b.h)
+    area_scaled_for_chrome(width, height, ui_scale, true)
+}
+/// Applied device-pixel viewport for Classic (`top_bar == true`) or Compact
+/// (`top_bar == false`) window chrome. Matches `Metrics::body_for_chrome` exactly.
+pub const fn area_scaled_for_chrome(width: u32, height: u32, ui_scale: u32, top_bar: bool) -> (u32, u32) {
+    let b = crate::desktop_style::chrome::Metrics::new(ui_scale).body_for_chrome(width, height, top_bar);
+    (b.w, b.h)
 }
 /// Shell to program, as an input event (`app_key` opcode 0x202): the window's pixel
 /// area is now `word >> 32` by `word & 0xFFFF_FFFF`.
