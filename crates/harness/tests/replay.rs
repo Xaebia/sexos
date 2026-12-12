@@ -117,6 +117,7 @@ fn strict_replay_of_the_same_steps_is_exact() {
     assert_eq!(irq.take(), 1, "the interrupt came after the third poll");
     assert_eq!(p.dma(0x100), Some(vec![0xaa, 0xbb, 0xcc, 0xdd]));
     assert_eq!(p.dma(0x100), None, "a reply is handed out once");
+    assert!(p.dma_due().is_empty(), "dma() and dma_due() share the replies");
     assert_eq!(r.read32(8), 0x421);
     let rep = p.report();
     assert!(rep.exact(), "{rep}");
@@ -221,4 +222,44 @@ fn a_recorded_irq_wrapper_and_clock_log_what_they_pass_through() {
     }
     assert_eq!(t.events, vec![Ev::Time(4), Ev::Irq(1)]);
     let _ = Event::Irq(0);
+}
+
+#[test]
+fn dma_replies_come_due_with_the_reads_before_them() {
+    let t = Trace::parse("r 58 1\nd 800 0102\nr 58 2\nd 808 0304\nd 0 ff\n").unwrap();
+    let p = Player::new(&t, Mode::Strict);
+    let mut r = p.regs();
+    assert!(p.dma_due().is_empty());
+    assert_eq!(r.read32(0x58), 1);
+    assert_eq!(p.dma_due(), vec![(0x800, vec![1, 2])]);
+    assert_eq!(r.read32(0x58), 2);
+    assert_eq!(p.dma_due(), vec![(0x808, vec![3, 4]), (0x0, vec![0xff])], "in recording order");
+    assert!(p.dma_due().is_empty());
+}
+
+#[test]
+fn poll_loops_go_out_as_one_run_and_replay_as_every_read() {
+    let lines = Lines::new();
+    let batch = RefCell::new(LineBatcher::new(lines.clone(), "trace.intel_display", 10));
+    let tap = Tap::new(&batch);
+    for _ in 0..3845 { tap.read(0x64010, 0x8000_0000); }
+    tap.read(0x64010, 0x4000_0000);
+    tap.write(0x64010, 1);
+    batch.borrow_mut().finish();
+    let log = lines.all().join("\n");
+    assert!(log.contains("R 64010 80000000 f05;r 64010 40000000;w 64010 1"), "{log}");
+    assert!(log.ends_with("end=1 events=3 dropped=0"), "{log}");
+    // An echoed log (the same lines shown twice) reads the same.
+    let t = Trace::from_log(&format!("{log}\n{log}"), "intel_display").unwrap();
+    assert_eq!(t.reads(), 3846);
+    assert!(t.to_text().contains("R 64010 80000000 f05\n"));
+    let p = Player::new(&t, Mode::Strict);
+    let mut r = p.regs();
+    while r.read32(0x64010) & 0x8000_0000 != 0 {}
+    r.write32(0x64010, 1);
+    assert!(p.report().exact(), "{}", p.report());
+    assert!(Trace::parse("R 0 0 0").is_err());
+    // A screen echo wraps a long line at a space and indents the rest.
+    let wrapped = "[trace.w] s=0 e=\"r 0 1;r\n  4 2\"\n[trace.w] s=1 e=\"w 0\n  1\"\n";
+    assert_eq!(Trace::from_log(wrapped, "w").unwrap().events, vec![Ev::Read(0, 1), Ev::Read(4, 2), Ev::Write(0, 1)]);
 }

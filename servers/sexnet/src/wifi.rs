@@ -23,10 +23,12 @@ struct Mmio { base: u64, length: u64 }
 impl csr::Registers for Mmio {
     fn read(&mut self, offset: u32) -> u32 {
         if offset % 4 != 0 || offset as u64 + 4 > self.length { return u32::MAX; }
-        unsafe { ((self.base + offset as u64) as *const u32).read_volatile() }
+        let v = unsafe { ((self.base + offset as u64) as *const u32).read_volatile() };
+        crate::hw_trace::read(offset, v)
     }
     fn write(&mut self, offset: u32, value: u32) {
         if offset % 4 != 0 || offset as u64 + 4 > self.length { return; }
+        crate::hw_trace::write(offset, value);
         unsafe { ((self.base + offset as u64) as *mut u32).write_volatile(value) }
     }
 }
@@ -55,6 +57,7 @@ impl context::DmaRead for Pool {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         // SAFETY: as in `write`.
         unsafe { volatile_copy(out.as_mut_ptr(), (self.base + offset) as *const u8, out.len()) }
+        crate::hw_trace::dma(offset, out);
     }
 }
 /// Copies `n` bytes with volatile accesses, eight at a time where both sides allow:
@@ -73,6 +76,11 @@ unsafe fn volatile_copy(dst: *mut u8, src: *const u8, n: usize) {
 
 pub struct Wifi {
     mmio: Mmio,
+    /// `wifi trace on`: record the next bring-up (crate::hw_trace).
+    trace_next: bool,
+    /// PCI device and subsystem device ids, for the trace's facts.
+    device: u16,
+    sub_device: u16,
     pool: Pool,
     bringup: Bringup,
     last: csr::Step,
@@ -353,7 +361,7 @@ impl Wifi {
         };
         sex_pdx::serial_record!("[wifi.prepared] pool={} used={} rx_pages={} bus={:#x}",
             dma.length, bringup.layout.end, context::RX_BUFFERS, bus);
-        Some(Wifi { mmio, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, link: None, rx: RxQueue::EMPTY, finished: false,
+        Some(Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, link: None, rx: RxQueue::EMPTY, finished: false,
             saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE })
     }
 
@@ -376,13 +384,16 @@ impl Wifi {
         if self.join.is_some() { return self.advance_join(now_ticks); }
         if self.scan.is_some() { return self.advance_scan(now_ticks); }
         if self.init.is_some() { return self.advance_init(now_ticks); }
+        if crate::hw_trace::on() { crate::hw_trace::tap().time(now_ticks); }
         let more = self.bringup.advance(&mut self.mmio, &mut self.pool, now_ticks * 1000);
         let step = self.bringup.boot.step;
         if step != self.last {
             sex_pdx::serial_record!("[wifi.step] from={:?} to={:?} ticks={}", self.last, step, now_ticks);
             self.last = step;
+            if crate::hw_trace::on() { mark_step(step); }
         }
         if more { return; }
+        crate::hw_trace::finish();
         use csr::Registers;
         match (step, self.bringup.alive) {
             (csr::Step::Alive, Some(a)) => {
@@ -512,6 +523,20 @@ impl Wifi {
         self.restarts = self.restarts.wrapping_add(1);
         let chip = self.bringup.boot.chip;
         let (base, bytes) = (self.bringup.base, self.pool.length);
+        if core::mem::take(&mut self.trace_next) {
+            // Facts the replay test needs to rebuild this bring-up on the host.
+            crate::hw_trace::start();
+            let t = crate::hw_trace::tap();
+            t.meta_hex("dev", self.device as u64);
+            t.meta_hex("sub", self.sub_device as u64);
+            t.meta_hex("rev", self.hw_rev as u64);
+            t.meta_hex("rf", self.rf_id as u64);
+            t.meta_hex("bus", base);
+            t.meta_hex("pool", bytes);
+            t.meta("fw", chip.firmware);
+            t.time(now_ticks);
+            mark_step(csr::Step::Ready);
+        }
         let prepared = Firmware::parse(self.file).ok()
             .map(|fw| Bringup::prepare(chip, &fw, &mut self.pool, base, bytes, self.hw_rev, now_ticks * 1000));
         sex_pdx::serial_record!("[wifi.restart] count={} dma_stopped={} rejoin={} attempt={} ticks={}",
@@ -916,6 +941,14 @@ impl Wifi {
     }
     /// A field test knob (`wifi_status::TUNE`), for this boot.
     pub fn tune(&mut self, knob: u64, on: bool) {
+        if knob == ws::TUNE_TRACE {
+            // Record the next bring-up: restart the chip now with the trace armed.
+            self.trace_next = on;
+            // The saved network (if any) is joined again after the recorded bring-up.
+            if on { self.want_join = self.saved.is_some(); self.restart_at = Some(0); } else { crate::hw_trace::finish(); }
+            sex_pdx::serial_record!("[wifi.tune] knob=trace on={}", on as u8);
+            return;
+        }
         let Some(l) = self.link.as_mut() else { return };
         match knob {
             ws::TUNE_BA => l.ba_bypass = !on,
@@ -1208,5 +1241,21 @@ pub fn request(wifi: Option<&mut Wifi>, caller: u32, action: u64, a: u64, b: u64
         (ws::WHY, Some(w)) => w.why_part(a),
         (ws::PASSWORD, Some(w)) if caller != 6 => if w.password_part(a, b) { w.state().word() } else { ws::REFUSED },
         _ => ws::REFUSED,
+    }
+}
+
+/// The step mark the replay test compares its own steps with.
+fn mark_step(step: csr::Step) {
+    let mut b = [0u8; 48];
+    let mut w = Fixed { b: &mut b, n: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut w, format_args!("step {:?}", step));
+    let n = w.n;
+    crate::hw_trace::tap().mark(core::str::from_utf8(&b[..n]).unwrap_or("step ?"));
+}
+struct Fixed<'a> { b: &'a mut [u8], n: usize }
+impl core::fmt::Write for Fixed<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &c in s.as_bytes() { if self.n < self.b.len() { self.b[self.n] = c; self.n += 1; } }
+        Ok(())
     }
 }

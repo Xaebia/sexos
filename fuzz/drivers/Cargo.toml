@@ -38,6 +38,10 @@ p256 = { version = "=0.13.2", default-features = false, features = ["arithmetic"
 acpi = { path = "../../vendor/acpi-6.1.1", default-features = false, features = ["alloc", "aml"] }
 sex_pdx = { package = "sex-pdx-model", path = "pdx-model" }
 
+[dev-dependencies]
+# Hardware replay tests (tests/hw_replay_*.rs, docs/sdk/HARDWARE_REPLAY.md).
+harness = { path = "../../crates/harness", features = ["replay"] }
+
 [profile.release]
 debug = 1
 debug-assertions = true

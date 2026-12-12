@@ -11,7 +11,7 @@ A driver service with tracing on sends `[trace.NAME] s=N e="..."` record lines
 
 Files land in hw-reports/traces/<machine>/<name>-<date>[-<label>].trace, where
 NAME's underscores become dashes (trace.intel_display -> intel-display-...).
-A lost line (a gap in s=) is an error: a trace with a hole would replay as a
+A line shown twice (an echoed log) is taken once. A lost line (a gap in s=) is an error: a trace with a hole would replay as a
 different device. When a driver restarted (s=0 again) the newest whole session
 is kept. Same reading rules as harness::replay::Trace::from_log.
 """
@@ -29,37 +29,72 @@ class TraceError(Exception):
     pass
 
 
-def collect(text):
+def unwrap(text):
+    """Spindle's screen wraps long lines at a space and indents the rest; a
+    trace line that does not end in its closing quote takes the indented lines
+    after it back, joined with that space."""
+    out = []
+    for line in text.splitlines():
+        if out and line.startswith("  ") and LINE.search(out[-1]) and not out[-1].rstrip().endswith('"'):
+            out[-1] = out[-1].rstrip() + " " + line.strip()
+        else:
+            out.append(line)
+    return out
+
+
+def collect(text, names=None):
     """{name: {"meta": {k: v}, "events": [str], "dropped": int}} from log text."""
-    out, nxt = {}, {}
-    for n, line in enumerate(text.splitlines(), 1):
+    out, nxt, lines = {}, {}, {}
+    for n, line in enumerate(unwrap(text), 1):
         m = LINE.search(line)
         if not m:
             continue
         name, rest = m.group(1), m.group(2)
+        if names and name not in names:
+            continue
         t = out.setdefault(name, {"meta": {}, "events": [], "dropped": 0})
         if rest.startswith("end="):
             d = re.search(r"\bdropped=(\d+)", rest)
             t["dropped"] = int(d.group(1)) if d else 0
             continue
-        s = re.match(r"s=(\d+) e=\"?(.*?)\"?$", rest)
+        if not rest.rstrip().endswith('"'):
+            # Cut or wrapped (a screen echo of the log): never a whole line.
+            continue
+        s = re.match(r"s=(\d+) e=\"?(.*?)\"?$", rest.rstrip())
         if not s:
             raise TraceError(f"line {n}: [trace.{name}] without s= and e=")
         seq = int(s.group(1))
+        seen = lines.setdefault(name, [])
+        # A log that shows the same lines twice (a `hw` query echoing the boot
+        # log) repeats a line already taken: skip it.
+        # Spindle cuts echoed lines at the screen width, so an echo of a line
+        # already taken (s below the next one, not a restart at 0) is skipped.
+        if 0 < seq < nxt.get(name, 0) or (seq == 0 and seen and seen[0] == rest):
+            continue
         if seq == 0 and nxt.get(name, 0) != 0:
             t = out[name] = {"meta": {}, "events": [], "dropped": 0}
             nxt[name] = 0
+            seen.clear()
         want = nxt.get(name, 0)
         if seq != want:
             raise TraceError(f"line {n}: trace.{name} s={seq} came after s={want - 1}; {seq - want} line(s) lost")
         nxt[name] = want + 1
+        seen.append(rest)
         for ev in s.group(2).split(";"):
+            ev = ev.strip()
             if not ev:
                 continue
             if ev.startswith("@ "):
                 k, _, v = ev[2:].partition(" ")
                 t["meta"][k] = v
-            elif ev.startswith("d+ "):
+                continue
+            w = ev.split()
+            if w[0] in ("d", "d+"):
+                # A wrapped hex blob comes back with a space in it.
+                ev = f"{w[0]} {w[1]} {''.join(w[2:])}"
+            elif w[0] != "m":
+                ev = " ".join(w)
+            if ev.startswith("d+ "):
                 _, off, data = ev.split(" ")
                 if not t["events"] or not t["events"][-1].startswith("d "):
                     raise TraceError(f"line {n}: d+ without the d it continues")
@@ -94,7 +129,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     text = "\n".join(p.read_text(errors="replace") for p in a.logs)
     try:
-        traces = collect(text)
+        traces = collect(text, a.name)
     except TraceError as e:
         print(f"[replay.extract] FAIL {e}", file=sys.stderr)
         return 1

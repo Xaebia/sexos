@@ -6,8 +6,9 @@
 //! registers the GPU really answered, and must write nothing new to it.
 //!
 //! What the service records (servers/sexdisplay, `display trace`): the register
-//! accesses from the first pipe readout to the panel's DPCD, with `@ edp PORT`
-//! when an eDP panel was found (hex port index).
+//! accesses from the first pipe readout to the panel's EDID (the refresh
+//! measurement is left out), `@ lit N` pipes lit, and `@ edp PORT` when an eDP
+//! panel was found (hex port index).
 use harness::replay::{traces_in, traces_root, Mode, Player, ReplayRegs, Trace};
 use harness::Regs;
 use sex_gpu_intel::{aux, backlight, hotplug, readout, refresh, regs, watermarks, Mmio};
@@ -33,7 +34,11 @@ fn boot_readout(bar: &mut Bar, edp: Option<u32>) -> (u32, u32) {
     }
     let live = hotplug::scan(bar);
     let _ = backlight::read(bar);
-    if let Some(port) = edp { let _ = aux::caps(bar, port, true); }
+    if let Some(port) = edp {
+        let _ = aux::caps(bar, port, true);
+        let mut edid = [0u8; 256];
+        let _ = aux::read_edid(bar, port, &mut edid);
+    }
     (lit, live)
 }
 
