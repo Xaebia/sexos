@@ -1,0 +1,37 @@
+# SexOS B3: Cranelift does not assemble. For asm! and global_asm! it starts this same
+# compiler again with the LLVM backend (std::env::current_exe, -Zcodegen-backend=llvm).
+# The compiler on SexOS has neither, so it panicked at global_asm.rs:213 on the first
+# crate with inline assembly (sex-pdx, x86_64; QEMU run 48765272968). On SexOS the
+# text goes to the native clang (its integrated assembler), found by name.
+--- a/compiler/rustc_codegen_cranelift/src/global_asm.rs	2026-12-11 12:25:25.778621941 +0000
++++ b/compiler/rustc_codegen_cranelift/src/global_asm.rs	2026-12-11 12:25:25.817857939 +0000
+@@ -194,7 +194,28 @@
+     global_asm.push('\n');
+ 
+     // Assemble `global_asm`
+-    if option_env!("CG_CLIF_FORCE_GNU_AS").is_some() {
++    if cfg!(target_os = "hermit") {
++        // On SexOS this compiler has no LLVM backend to start again, and no program can
++        // name its own file. clang's integrated assembler takes the same text; a
++        // program is found by name, and the text goes through a file beside the object.
++        let source = global_asm_object_file.with_extension("s");
++        std::fs::write(&source, global_asm.as_bytes())
++            .map_err(|err| format!("Failed to write {}: {err}", source.display()))?;
++        let status = Command::new("clang")
++            .arg("--target=x86_64-unknown-none-elf")
++            .arg("-c")
++            .arg("-x")
++            .arg("assembler")
++            .arg("-o")
++            .arg(&global_asm_object_file)
++            .arg(&source)
++            .status()
++            .map_err(|err| format!("Failed to start clang as the assembler: {err}"))?;
++        let _ = std::fs::remove_file(&source);
++        if !status.success() {
++            return Err(format!("Failed to assemble `{}`", global_asm));
++        }
++    } else if option_env!("CG_CLIF_FORCE_GNU_AS").is_some() {
+         let mut child = Command::new(&config.assembler)
+             .arg("-o")
+             .arg(&global_asm_object_file)

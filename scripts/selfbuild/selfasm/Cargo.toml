@@ -1,0 +1,9 @@
+# A third program native cargo builds on SexOS (scripts/selfbuild/stage_program_tree.py
+# places it at apps/selfasm of the small workspace; it is not a member of this one).
+# It has no dependencies and uses inline and global assembly, so it proves in seconds
+# that the compiler on SexOS has an assembler (patches/rustc-sexos/0019).
+[package]
+name = "selfasm"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true

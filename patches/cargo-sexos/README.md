@@ -26,6 +26,11 @@ the patched source still builds unchanged for Linux, macOS and Windows.
   - `sources/path.rs` lists package files by walking the folder.
 - `0003-tar-portable-arms-on-sexos.patch`: `tar` takes the portable arms it already
   has for wasm.
+- `0004-no-jobserver-handoff-on-sexos.patch`: cargo does not hand its token pool to a
+  child (the in-process client cannot be handed over).
+- `0005-leave-the-token-helper-thread-on-sexos.patch`: cargo does not join its token
+  helper thread at the end of a build (nothing can wake it there; cargo stayed after
+  "Finished").
 
 The crates cargo still names but must not compile from C are replaced with
 `[patch.crates-io]` entries pointing at `scripts/selfbuild/cargo-sexos/`:
