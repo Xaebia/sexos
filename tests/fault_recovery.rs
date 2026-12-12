@@ -9,7 +9,7 @@
 extern crate self as spin;
 extern crate self as sex_pdx;
 
-#[path = "../kernel/src/ipc_v2/inbox.rs"]
+#[path = "../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"]
 pub mod inbox;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
@@ -56,10 +56,10 @@ pub mod ipc_recv;
 #[path = "../kernel/src/capability_slot.rs"]
 mod capability_slot;
 
-#[path = "../kernel/src/task_ownership.rs"]
+#[path = "../crates/sex-kernel-rules/src/task_ownership.rs"]
 pub mod task_ownership;
 
-#[path = "../kernel/src/ipc_v2"]
+#[path = "../crates/sex-kernel-rules/src/ipc_v2"]
 pub mod ipc_v2_objs {
     pub type TaskId = u64;
     pub mod endpoint;
@@ -212,9 +212,12 @@ mod ipc {
 
 mod boot_memory {
     pub fn existing_leaf_address(_: u64) -> Option<u64> { None }
+    pub fn for_each_leaf(_: u64, _: u64, _: impl FnMut(u64)) {}
     pub fn arena_leaf(_: u64, _: u8) -> Option<u64> { None }
     pub fn backing(_: u64) -> u64 { 0 }
     pub fn copy_frame(_: u64, _: u64) {}
+    pub fn zero_frame(_: u64) {}
+    pub fn frame_is_zero(_: u64) -> bool { true }
     pub fn write_frames(_: u64, _: &[u8]) {}
 }
 mod app_resources { pub fn end_loans_of(_: u32) -> Option<()> { Some(()) } }
@@ -230,6 +233,7 @@ pub static HHDM_REQUEST: HhdmReq = HhdmReq;
 mod smp { pub mod tlb { pub fn flush_pages(_: usize, _: impl Iterator<Item = u64>) {} } }
 mod pci_command { pub fn quiesce(_: &crate::capability::ProtectionDomain) {} }
 mod iommu { pub fn revoke(_: u32) {} }
+mod lease_handover { pub fn holder_died(_: &crate::capability::ProtectionDomain) {} }
 mod device_irq {
     pub fn snapshot(_: u32) {}
     pub fn reset_begin(_: u32) -> bool { false }

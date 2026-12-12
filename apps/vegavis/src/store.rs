@@ -69,6 +69,8 @@ pub struct Settings {
     pub voice_speak: bool,
     /// The `.soma` bundle folder the Soma window opens ("" = none yet).
     pub soma: String,
+    /// Where Soma's learn service listens ("" = its default on this computer).
+    pub learn: String,
 }
 
 /// Zebra's `zebra serve` on this computer.
@@ -80,7 +82,7 @@ impl Default for Settings {
             providers: Vec::new(), mcp: Vec::new(), endpoint: DEFAULT_ENDPOINT.into(), key: String::new(), model: String::new(),
             system: vegavis_core::chat::DEFAULT_SYSTEM.into(), temperature: 0.7, max_tokens: 4096, text_size: 14.5, utc_offset: None,
             vram_gb: None, ram_gb: None, context: 8192,
-            voice_provider: String::new(), stt_model: String::new(), tts_model: String::new(), voice: String::new(), voice_language: String::new(), voice_send: true, voice_speak: true, soma: String::new(),
+            voice_provider: String::new(), stt_model: String::new(), tts_model: String::new(), voice: String::new(), voice_language: String::new(), voice_send: true, voice_speak: true, soma: String::new(), learn: String::new(),
         }
     }
 }
@@ -113,6 +115,7 @@ impl Settings {
             voice_send: v.get("voice_send").and_then(Value::as_bool).unwrap_or(d.voice_send),
             voice_speak: v.get("voice_speak").and_then(Value::as_bool).unwrap_or(d.voice_speak),
             soma: s("soma", ""),
+            learn: s("learn", ""),
         }
     }
     pub fn save(&self) -> Result<(), String> {
@@ -127,6 +130,7 @@ impl Settings {
             ("voice", self.voice.as_str().into()), ("voice_language", self.voice_language.as_str().into()),
             ("voice_send", self.voice_send.into()), ("voice_speak", self.voice_speak.into()),
             ("soma", self.soma.as_str().into()),
+            ("learn", self.learn.as_str().into()),
             ("providers", Value::Array(self.providers.iter().map(|p| obj([("name", p.name.as_str().into()), ("kind", p.kind.name().into()), ("url", p.url.as_str().into()), ("key", p.key.as_str().into()), ("enabled", p.enabled.into())])).collect())),
             ("mcp", Value::Array(self.mcp.iter().map(|m| obj([("name", m.name.as_str().into()), ("url", m.url.as_str().into()), ("key", m.key.as_str().into()), ("enabled", m.enabled.into()), ("kind", (if m.lugosi { "lugosi" } else { "mcp" }).into())])).collect())),
         ]);
@@ -157,6 +161,89 @@ impl Entry {
         }
     }
     pub fn forget(&self) { let _ = std::fs::remove_file(self.library_file()); }
+
+    /// Projects this chat entry into a content-addressed [`VectorLayer`] for
+    /// incremental CoW WAL commits without rewriting unchanged files.
+    #[allow(dead_code)]
+    pub fn to_vector_layer(&self) -> vegavis::vector_arena::VectorLayer {
+        use vegavis::vector_arena::{RectI32, Rgba8, VectorLayer, VectorNode, VectorNodeKind};
+        let layer_id = (self.id & 0xFFFF_FFFF) as u32;
+        let msg_count = self.chat.messages.len().min(512);
+        let mut nodes = Vec::with_capacity(1 + msg_count);
+        nodes.push(VectorNode {
+            node_id: self.id.wrapping_mul(31).wrapping_add(1),
+            bounds: RectI32::new(0, 0, 1024, 48),
+            kind: VectorNodeKind::RoundedRect {
+                color: Rgba8::new(22, 24, 34, 255),
+                corner_radius_q8: 8 * 256,
+                stroke_color: Rgba8::new(56, 62, 82, 255),
+                stroke_width_q8: 256,
+            },
+        });
+        for (idx, msg) in self.chat.messages.iter().take(msg_count).enumerate() {
+            let y = 56 + (idx as i32) * 44;
+            let color = match msg.role {
+                vegavis_core::chat::Role::User => Rgba8::new(45, 95, 210, 255),
+                vegavis_core::chat::Role::Assistant => Rgba8::new(32, 36, 48, 255),
+                vegavis_core::chat::Role::System => Rgba8::new(60, 52, 92, 255),
+                vegavis_core::chat::Role::Tool => Rgba8::new(28, 78, 72, 255),
+            };
+            let digest_bytes = vegavis::vector_arena::fnv1a_64(msg.content.as_bytes());
+            nodes.push(VectorNode {
+                node_id: self.id ^ digest_bytes ^ (idx as u64 + 1),
+                bounds: RectI32::new(16, y, 992, 36),
+                kind: VectorNodeKind::RoundedRect {
+                    color,
+                    corner_radius_q8: 6 * 256,
+                    stroke_color: Rgba8::new(68, 74, 94, 255),
+                    stroke_width_q8: 128,
+                },
+            });
+        }
+        VectorLayer {
+            layer_id,
+            name: if self.chat.title.is_empty() { format!("chat-{}", self.id) } else { self.chat.title.clone() },
+            z_order: 0,
+            visible: true,
+            opacity_q8: 255,
+            bounds: RectI32::new(0, 0, 1024, (56 + msg_count * 44) as u32),
+            nodes,
+        }
+    }
+
+    /// Commits this chat entry incrementally into `journal` using content-addressed
+    /// BLAKE3/FNV deduplication instead of rewriting full project files.
+    #[allow(dead_code)]
+    pub fn keep_incremental(&self, journal: &mut vegavis::vector_arena::CowVectorJournal) -> Result<u64, vegavis::vector_arena::JournalError> {
+        let layer = self.to_vector_layer();
+        journal.commit_delta(&[layer], &[], &format!("entry:{}", self.id))
+    }
+}
+
+/// Content-addressed incremental CoW project store backed by [`CowVectorJournal`].
+#[allow(dead_code)]
+pub struct JournaledProjectStore {
+    pub journal: vegavis::vector_arena::CowVectorJournal,
+}
+
+#[allow(dead_code)]
+impl JournaledProjectStore {
+    pub fn new() -> Self {
+        Self { journal: vegavis::vector_arena::CowVectorJournal::new() }
+    }
+
+    pub fn recover(wal: &[u8]) -> Result<(Self, vegavis::vector_arena::RecoveryReport), vegavis::vector_arena::JournalError> {
+        let (journal, report) = vegavis::vector_arena::CowVectorJournal::recover_from_wal(wal)?;
+        Ok((Self { journal }, report))
+    }
+
+    pub fn commit_entry(&mut self, entry: &Entry) -> Result<u64, vegavis::vector_arena::JournalError> {
+        entry.keep_incremental(&mut self.journal)
+    }
+
+    pub fn remove_entry(&mut self, id: u64) -> Result<u64, vegavis::vector_arena::JournalError> {
+        self.journal.commit_delta(&[], &[(id & 0xFFFF_FFFF) as u32], &format!("forget:{id}"))
+    }
 }
 
 /// Every chat kept in the own folder, newest first.
@@ -442,5 +529,34 @@ mod tests {
         // Empty query or zero limit returns empty.
         assert!(search_conversations(&entries, "   ", 10).is_empty());
         assert!(search_conversations(&entries, "look", 0).is_empty());
+    }
+
+    #[test]
+    fn journaled_project_store_deduplicates_entries_and_recovers_wal() {
+        let mut pstore = JournaledProjectStore::new();
+        let e1 = sample_entry(101, "Scene Spec", 10, &[(Role::User, "Draw card")]);
+        let mut e2 = sample_entry(102, "Second Chat", 20, &[(Role::User, "Hi")]);
+
+        let tx1 = pstore.commit_entry(&e1).unwrap();
+        let tx2 = pstore.commit_entry(&e2).unwrap();
+        assert_eq!(tx1, 1);
+        assert_eq!(tx2, 2);
+        assert_eq!(pstore.journal.blob_count(), 2);
+
+        // Re-committing unchanged e1 deduplicates without adding a PutBlob.
+        let (puts_before, dedups_before) = pstore.journal.dedup_stats();
+        let _tx3 = pstore.commit_entry(&e1).unwrap();
+        let (puts_after, dedups_after) = pstore.journal.dedup_stats();
+        assert_eq!(puts_before, puts_after);
+        assert_eq!(dedups_after, dedups_before + 1);
+
+        // Mutate e2 and verify torn-tail recovery back to tx3.
+        let clean_len = pstore.journal.wal_bytes().len();
+        e2.chat.messages.push(Message::new(Role::Assistant, "Updated"));
+        pstore.commit_entry(&e2).unwrap();
+        let full_wal = pstore.journal.wal_bytes().to_vec();
+        let (recovered, report) = JournaledProjectStore::recover(&full_wal[..full_wal.len() - 8]).unwrap();
+        assert_eq!(report.recovered_tx_id, 3);
+        assert_eq!(recovered.journal.wal_bytes().len(), clean_len);
     }
 }

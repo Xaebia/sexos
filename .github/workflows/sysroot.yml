@@ -2,7 +2,8 @@ name: C/C++ sysroot
 
 # The shared C and C++ toolchain for ports (docs/sdk/C_CXX_TOOLCHAIN.md): clang 20,
 # libc++ 20, sex-libc, CMake/Meson/pkg-config, ICU. Builds it once, checks that a
-# CMake project (apps/cxxhello) and a Meson project (sdk/meson/smoke) link, and keeps
+# CMake project (apps/cxxhello), a Meson project (sdk/meson/smoke) and a Rust program
+# whose build script uses cc-rs (sdk/cc/smoke) link, and keeps
 # the result as the artifact `sexos-sysroot` for port threads (WebKit, Mesa, ...).
 # Not part of the merge gate: it runs when the toolchain changes, nightly, or by hand.
 on:
@@ -19,6 +20,7 @@ on:
     - 'crates/sex-libc/**'
     - 'crates/sex-crt/**'
     - 'apps/cxxhello/**'
+    - '.cargo/config.toml'
     - '.github/workflows/sysroot.yml'
   push:
     branches: [master]
@@ -45,8 +47,7 @@ jobs:
     - uses: actions/checkout@v4
     - name: Tools
       run: |
-        sudo apt-get update -qq
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        bash scripts/ci/apt_install.sh \
           clang-20 lld-20 llvm-20 clang lld llvm musl-dev cmake ninja-build meson pkgconf
         rustup show
     - name: Rust std sources cache
@@ -76,6 +77,13 @@ jobs:
         meson setup "$RUNNER_TEMP/meson-smoke" sdk/meson/smoke --cross-file target/sexos-sysroot/meson-cross.ini
         meson compile -C "$RUNNER_TEMP/meson-smoke"
         python3 scripts/key_bytes.py "$RUNNER_TEMP/meson-smoke/smoke"
+    - name: cc-rs links C and C++ into a Rust program (sdk/cc/smoke, no per-crate setup)
+      run: |
+        export __CARGO_TESTS_ONLY_SRC_ROOT="$(python3 scripts/sex_std_source.py)"
+        SEXOS_CC_SMOKE_CXX=1 RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie" cargo build --locked \
+          -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem \
+          --manifest-path sdk/cc/smoke/Cargo.toml --target x86_64-sex-std.json --release
+        python3 scripts/key_bytes.py sdk/cc/smoke/target/x86_64-sex-std/release/sexos-cc-smoke
     - name: What the C library still lacks
       run: |
         missing=target/sexos-sysroot/lib/sexos-libc-missing.txt

@@ -135,6 +135,7 @@ dependencies = [
  "sex-fetch",
  "sex-font",
  "sex-pdx",
+ "sex-scene-gpu",
  "sex-spell",
  "sex-textedit",
  "sex-theme",
@@ -184,6 +185,10 @@ dependencies = [
  "spin",
  "x86_64",
 ]
+
+[[package]]
+name = "sex-scene-gpu"
+version = "0.1.0"
 
 [[package]]
 name = "sex-shape"

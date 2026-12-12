@@ -1,0 +1,2 @@
+budget = 38550
+reason = "Base. Kernel-mode code measured 38,252 on master cf8651c1 (kernel/src 31,153 plus the linked crates as listed in spec/privileged/crates.toml). About 300 lines of room for kernel PRs already in flight (GPU memory loan). The kernel thread lowers it as code moves to servers."

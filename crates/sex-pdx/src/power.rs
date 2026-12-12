@@ -56,6 +56,10 @@ pub const FW_SENSORS: u64 = 22;
 /// D3cold. arg = sub-op | index << 8 (index into the kernel's own list; never a free BDF).
 /// `DGPU_INFO` -> [OK, gpu bdf | port_alone << 16 | chain_len << 20 | vendor << 32,
 ///   chain bdfs 0..4 (16 bits each, root port first), chain bdfs 4..8, device id].
+/// Bits 17..=19 of the first `DGPU_INFO` word: powered now (a GPU its driver boots is
+/// listed too), a driver holds a lease behind the port, leases behind it change hands
+/// (`pci_command::LEASE_CLAIM`). `DGPU_PREPARE` answers `BUSY` while one is held, and the
+/// holder then reads `wanted` in its lease state.
 /// `DGPU_PORT_D3`: the root port above it to D3hot (only when the GPU is all behind it).
 /// `DGPU_DONE`: arg2 = resources turned off, arg3 = 1 if the ACPI node was found.
 /// `DGPU_RESTORE`: back to D0, headers restored -> [OK, on, restored, waited_ms].
@@ -114,10 +118,12 @@ pub const OP_EVENT: u64 = 0x50F1;
 /// into its lowest power state (USB ports suspended, codec in D3, disk flushed) and
 /// brings it back on 0. (0x50F2 is `touchpad::OP_FOUND`.)
 pub const OP_DEVICE_SLEEP: u64 = 0x50F3;
-/// Shell to Display: one panel brightness step through the GPU's own backlight PWM
-/// (arg0 = 1 brighter, 0 darker), no reply. On Intel laptops ACPI `_BCM` only asks a
-/// graphics driver to do this; Display holds the display engine, so it is that driver.
+/// Shell to Display: panel brightness through the GPU's own backlight PWM, no reply.
+/// `arg0 = 0` darker step, `arg0 = 1` brighter step, `arg0 = 2` set absolute percent (`arg1 = 5..=100`).
+/// On Intel laptops ACPI `_BCM` only asks a graphics driver to do this; Display holds the
+/// display engine, so it is that driver.
 pub const OP_DISPLAY_BACKLIGHT: u64 = 0x50F4;
+pub const BACKLIGHT_SET_PERCENT: u64 = 2;
 /// How long the kernel waits for Files, in timer ticks (about a millisecond each).
 pub const FLUSH_TICKS: u64 = 5000;
 

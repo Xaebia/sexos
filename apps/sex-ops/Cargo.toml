@@ -1,0 +1,16 @@
+[package]
+name = "sex-ops-app"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SexOS Server Dashboard Workspace CLI, HTTP/SSE server & headless sexgate SSH/serial TUI"
+
+[[bin]]
+name = "sex-ops"
+path = "src/main.rs"
+
+[dependencies]
+sex-ops = { path = "../../crates/sex-ops" }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-std = { path = "../../crates/sex-std" }

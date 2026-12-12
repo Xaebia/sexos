@@ -1,0 +1,2 @@
+change = -2500
+reason = "Lowered. Fifteen pure state machines (task custody, self-wait deadlines, scheduler queue and deadline, fault transaction, IPC ring and the four IPC object rules, paging state, view rules, address allocator, boot frame reservations, console font) left kernel/src for crates/sex-kernel-rules, a no_std crate with no dependencies that the kernel links and host tests run directly. Kernel measures 28,687."

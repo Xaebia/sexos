@@ -541,3 +541,53 @@ fn test_batik_nondestructive_workflow_ui() {
     let ora = batik.export_bytes("ora").expect("export ora with adjustment and text layers");
     assert!(ora.starts_with(b"PK\x03\x04"));
 }
+
+#[test]
+fn test_batik_tile_arena_scanout_and_incremental_save_delta() {
+    use batik_core::tile_arena::reader_pkru_mask;
+
+    let mut ui = Ui::new(800, 600, Theme::light(), Strings::new("en"));
+    let mut batik = Batik::build(&mut ui);
+    ui.layout();
+
+    // Baseline incremental save immediately after build has 0 changed tiles
+    let empty_delta = batik.commit_incremental_save().expect("baseline delta");
+    assert_eq!(empty_delta.changed_tile_count(), 0);
+
+    // Select red and paint a small dab inside tile (0, 0) at (20, 20)
+    let swatch_red = batik
+        .controls
+        .iter()
+        .find(|(name, _)| *name == "color_red")
+        .unwrap()
+        .1;
+    click_widget(swatch_red, &mut ui, &mut batik);
+
+    let cr = ui.rect(batik.canvas_id);
+    drag_stroke(&mut ui, &mut batik, cr.x + 20.0, cr.y + 20.0, cr.x + 22.0, cr.y + 22.0, 2);
+
+    // RO-sealed PKU scanout snapshot only damaged tiles near (20, 20), not all 16 tiles
+    let snap = batik.scanout_snapshot().expect("scanout snapshot");
+    assert!(
+        (snap.header().dirty_tile_count as usize) < batik.tile_arena.tile_count(),
+        "only touched tiles should be marked dirty in scanout"
+    );
+
+    let ro_pkru = reader_pkru_mask(1).unwrap();
+    let view = batik.open_scanout_view(ro_pkru).expect("open RO scanout view");
+    assert_eq!(
+        view.tile_pixels(0, 0).unwrap().as_ptr(),
+        batik.tile_arena.tile_pixels(0, 0).unwrap().as_ptr()
+    );
+    assert_eq!(view.tile_row(0, 0, 20).unwrap()[20], 0xFFFF_0000);
+
+    // Incremental CoW save delta writes only touched tiles (far less than 16)
+    let delta = batik.commit_incremental_save().expect("incremental save delta");
+    assert!(delta.changed_tile_count() >= 1);
+    assert!(delta.changed_tile_count() < batik.tile_arena.tile_count());
+    assert_eq!(batik.save_journal.frame_count(), 2);
+
+    // Immediate second save without edits emits 0 changed tiles
+    let noop_delta = batik.commit_incremental_save().expect("noop save delta");
+    assert_eq!(noop_delta.changed_tile_count(), 0);
+}

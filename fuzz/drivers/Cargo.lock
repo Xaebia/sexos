@@ -367,6 +367,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-bobbin"
+version = "0.1.0"
+
+[[package]]
 name = "sex-config"
 version = "0.1.0"
 
@@ -379,6 +383,14 @@ dependencies = [
 
 [[package]]
 name = "sex-gpu-nv"
+version = "0.1.0"
+dependencies = [
+ "sex-kms",
+ "sex-satin",
+]
+
+[[package]]
+name = "sex-hda-realtek"
 version = "0.1.0"
 
 [[package]]
@@ -438,6 +450,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-satin"
+version = "0.1.0"
+dependencies = [
+ "sex-bobbin",
+]
+
+[[package]]
 name = "sex-trust-config"
 version = "0.1.0"
 
@@ -473,6 +492,7 @@ dependencies = [
  "p256",
  "sex-gpu-intel",
  "sex-gpu-nv",
+ "sex-hda-realtek",
  "sex-hid-touch",
  "sex-i2c-dw",
  "sex-imsm",

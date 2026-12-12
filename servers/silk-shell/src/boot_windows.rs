@@ -29,19 +29,23 @@ pub(super) unsafe fn initialize() {
     // after a crash-restart and with a restored session too, not only on a quiet desktop.
     SPINDLE_PENDING = true;
     TETHER_PENDING = true;
-    if !quiet() { return; }
-    for sid in [SURFACE_ID_LINEN, SURFACE_ID_QUIL] {
-        if let Some(frame) = frame_for_surface(sid) {
-            set_frame_minimized(frame, true);
+    if sex_pdx::display_boot::quiet_desktop() {
+        for sid in [SURFACE_ID_LINEN, SURFACE_ID_QUIL] {
+            if let Some(frame) = frame_for_surface(sid) {
+                set_frame_minimized(frame, true);
+            }
             set_lifecycle_state(sid, LifecycleState::Minimized);
         }
+        FOCUSED_SURFACE_ID = 0;
     }
-    FOCUSED_SURFACE_ID = 0;
 }
 
 /// While boot still owes Spindle, the Shell's idle wait wakes every 100 ms to try
 /// again: a free program row or the settings can come without any message to the Shell.
 pub(super) unsafe fn next_wake() -> Option<u64> { (SPINDLE_PENDING || TETHER_PENDING).then_some(100) }
+/// True while boot_windows is still deciding or starting Spindle (so `startup::poll`
+/// lets Spindle open first without another startup window stealing initial focus).
+pub(super) unsafe fn spindle_pending() -> bool { SPINDLE_PENDING }
 
 /// A running Spindle program (the terminal, not Whorl), if any.
 unsafe fn spindle_running() -> bool {
@@ -90,6 +94,15 @@ pub(super) unsafe fn poll() {
             LAUNCH_ASKER.is_some() as u8, (RECORD_SPAWN_WANTED != 0) as u8, program_free_row().is_some() as u8, restricted_routes::busy() as u8);
     }
     if crate::lock::locked() || !crate::config_watch::current() { return; }
+    let startup_mask = sex_config::effective_startup_mask(
+        crate::config_watch::value(sex_config::id::STARTUP),
+        crate::config_watch::value(sex_config::id::STARTUP_CUSTOMIZED) != 0,
+    );
+    if !crate::startup::should_boot_spindle(startup_mask) {
+        SPINDLE_PENDING = false;
+        sex_pdx::serial_record!("[shell.boot.spindle] open=0 reason=disabled_in_settings");
+        return;
+    }
     if SPINDLE_SINCE == 0 { SPINDLE_SINCE = now.max(1); }
     // A restored session brought Spindle back. Another focused window does not stop
     // it: Spindle carries the saved tether, which must come up on every boot.

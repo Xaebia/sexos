@@ -17,6 +17,8 @@ use sex_pdx::{
 mod dma_transfer;
 mod lens;
 use lens::{Lens, LENS, RAW};
+/// Largest direct read into lent program memory: one batch per Files request.
+const DEVICE_RUN: u64 = sex_pdx::fs::DEVICE_RUN;
 mod completion_wait;
 mod raid;
 mod ahci;
@@ -25,6 +27,7 @@ mod apst;
 mod gate_ping;
 mod identify;
 mod ioq;
+mod readahead;
 use dma_transfer::DmaTransfer;
 use sex_pdx::dma_pool::{DmaLease, DmaRegionPool};
 use sex_pdx::memory_region::{RegionView, QUERY_VIEW, READ, WRITE, DMA_ADDRESS};
@@ -310,6 +313,7 @@ fn admin_patience(poll: u64, start: u64) -> bool {
 
 fn stop_uncertain_io() {
     unsafe { NVME_IO_STATE.ready = false; }
+    readahead_invalidate_all();
     end_block_loan();
     ahci::stop_io();
     serial_println!("[sexdrive.dma.quarantine] ready=0 reason=unresolved_submission");
@@ -664,10 +668,103 @@ fn nvme_read_into_bounce(offset: u64, size: u64) -> u64 {
 /// of a program waiting for Files that Files lent to this driver's devices, as one batch
 /// of commands in flight. Single NVMe drives only; Files reads through its buffer otherwise.
 fn device_read(offset: u64, size: u64, address: u64) -> u64 {
-    if address == 0 || address % PAGE_SIZE != 0 || size == 0 || size > BLOCK_MAX_RUN
+    if address == 0 || address % PAGE_SIZE != 0 || size == 0 || size > DEVICE_RUN
         || size % NVME_LBA_BYTES != 0 || offset % NVME_LBA_BYTES != 0 { return BLOCK_ERR_BAD_LEN; }
     if (raid::serving() && !raid::raw()) || serving_ahci() || block_loan() == 0 { return BLOCK_ERR_NO_DEVICE; }
+    // One batch for the whole run, however long: commands are refilled as others finish.
+    if size > cmd_run() { note_mdts_split(false, size, cmd_run()); return nvme_batch(false, offset, size, address, address); }
     nvme_read_into_mapped_va(offset, size, address, address)
+}
+
+/// Files' direct read of a file in pieces (`BLOCK_READ_DEVICE_RUNS`): `runs` (device byte
+/// offset, bytes) pairs at the start of the block buffer, read one after another into
+/// lent memory at `address`, `size` bytes in all, as one batch.
+fn device_read_runs(caller: u32, runs: u64, size: u64, address: u64) -> u64 {
+    if runs == 0 || runs > sex_pdx::fs::DEVICE_RUNS_MAX || address == 0 || address % PAGE_SIZE != 0
+        || size == 0 || size > DEVICE_RUN || size % NVME_LBA_BYTES != 0 { return BLOCK_ERR_BAD_LEN; }
+    if (raid::serving() && !raid::raw()) || serving_ahci() || block_loan() == 0 { return BLOCK_ERR_NO_DEVICE; }
+    let Some(view) = block_buffer_view(caller, SLOT_BLOCK_BUFFER, (runs * 16).next_multiple_of(PAGE_SIZE), READ) else { return BLOCK_ERR_NO_DEVICE };
+    if view.virtual_address == 0 || view.virtual_address == u64::MAX || view.length < runs * 16 { return BLOCK_ERR_NO_DEVICE; }
+    let list = view.virtual_address as *const u64;
+    // SAFETY: inside the peer-checked view of the block buffer, `runs * 16` bytes long.
+    let place = |i: usize| unsafe { (core::ptr::read_volatile(list.add(2 * i)), core::ptr::read_volatile(list.add(2 * i + 1))) };
+    let mut total = 0u64;
+    for i in 0..runs as usize {
+        let (device, bytes) = place(i);
+        if bytes == 0 || device % NVME_LBA_BYTES != 0 || bytes % NVME_LBA_BYTES != 0 || device.checked_add(bytes).is_none() { return BLOCK_ERR_BAD_LEN; }
+        total = total.saturating_add(bytes);
+    }
+    if total != size { return BLOCK_ERR_BAD_LEN; }
+    note_mdts_split(false, size, cmd_run());
+    nvme_batch_runs(false, runs as usize, place, size, address, address)
+}
+
+static mut READ_AHEAD: readahead::ReadAheadCache = readahead::ReadAheadCache::new();
+
+fn readahead_invalidate(offset: u64, size: u64) {
+    let ra = unsafe { &mut *core::ptr::addr_of_mut!(READ_AHEAD) };
+    if unsafe { RAW } {
+        ra.invalidate_all();
+    } else if size > 0 {
+        let lba = offset / NVME_LBA_BYTES;
+        let sectors = size.div_ceil(NVME_LBA_BYTES);
+        ra.invalidate_range(lba, sectors);
+    }
+}
+
+fn readahead_invalidate_all() {
+    let ra = unsafe { &mut *core::ptr::addr_of_mut!(READ_AHEAD) };
+    ra.invalidate_all();
+}
+
+/// Serves sequential reads up to 64 KiB from the bounded read-ahead cache, issuing a
+/// single batched multi-sector NVMe read when a sequential LBA stream is detected.
+fn readahead_try_read(offset: u64, size: u64, dst_va: u64) -> Option<u64> {
+    if unsafe { RAW }
+        || serving_ahci()
+        || (raid::serving() && !raid::raw())
+        || !unsafe { NVME_IO_STATE.ready }
+        || size == 0
+        || size > readahead::READAHEAD_BYTES as u64
+        || offset % NVME_LBA_BYTES != 0
+        || size % NVME_LBA_BYTES != 0
+        || dst_va == 0
+        || dst_va == u64::MAX
+    {
+        return None;
+    }
+    let lba = offset / NVME_LBA_BYTES;
+    let sectors = size / NVME_LBA_BYTES;
+    // SAFETY: `typed_read_handoff` validated `dst_va` and `size` against the peer-checked RegionView.
+    let dst = unsafe { core::slice::from_raw_parts_mut(dst_va as *mut u8, size as usize) };
+    let ra = unsafe { &mut *core::ptr::addr_of_mut!(READ_AHEAD) };
+    if ra.try_serve(lba, sectors, dst) {
+        return Some(0);
+    }
+    let max_cmd_sectors = (cmd_run() / NVME_LBA_BYTES).max(1);
+    match ra.plan_miss(lba, sectors, device_sectors(), max_cmd_sectors) {
+        readahead::FetchPlan::Direct => None,
+        readahead::FetchPlan::Prefetch {
+            start_lba,
+            fetch_sectors,
+            serve_sectors,
+        } => {
+            let buf_va = ra.buffer_mut().as_mut_ptr() as u64;
+            let status = nvme_read_into_mapped_va(
+                start_lba * NVME_LBA_BYTES,
+                fetch_sectors * NVME_LBA_BYTES,
+                buf_va,
+                0,
+            );
+            if status == 0 {
+                ra.commit_prefetch(start_lba, fetch_sectors, serve_sectors, dst);
+                Some(0)
+            } else {
+                ra.invalidate_all();
+                Some(status)
+            }
+        }
+    }
 }
 
 fn typed_read_handoff(offset:u64,size:u64,buf_cap:u64,view:Option<RegionView>)->u64{
@@ -678,6 +775,9 @@ fn typed_read_handoff(offset:u64,size:u64,buf_cap:u64,view:Option<RegionView>)->
     let Some(view)=view else{return BLOCK_ERR_NO_DEVICE};
     if view.length<size || view.virtual_address==0 || view.virtual_address==u64::MAX
         || view.virtual_address.checked_add(size).is_none(){return BLOCK_ERR_NO_DEVICE}
+    if let Some(status) = readahead_try_read(offset, size, view.virtual_address) {
+        return status;
+    }
     // The view starts at the region's first byte, which is where the loan starts.
     nvme_read_into_mapped_va(offset,size,view.virtual_address,block_loan())
 }
@@ -929,11 +1029,21 @@ fn nvme_read_into_mapped_va(offset: u64, size: u64, dst_va: u64, loan: u64) -> u
 /// command stops new submissions; the rest are still reaped before the queue is
 /// stopped. A command that never completes quarantines everything still out.
 fn nvme_batch(write: bool, offset: u64, size: u64, va: u64, loan: u64) -> u64 {
+    if offset % NVME_LBA_BYTES != 0 || offset.checked_add(size).is_none() { return BLOCK_ERR_BAD_LEN; }
+    nvme_batch_runs(write, 1, |_| (offset, size), size, va, loan)
+}
+/// `nvme_batch` over several runs of device bytes (`run(i)`: device byte offset, bytes),
+/// filled into memory one after another: Files' direct read of a file lying in pieces
+/// on the disk keeps the queue full across all of them. Runs are checked by the caller.
+fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64), size: u64, va: u64, loan: u64) -> u64 {
     let run = cmd_run();
-    if size == 0 || size > BLOCK_MAX_RUN || run == 0 || run % NVME_LBA_BYTES != 0
-        || offset % NVME_LBA_BYTES != 0 || size % NVME_LBA_BYTES != 0
-        || offset.checked_add(size).is_none() || va == 0 || va == u64::MAX
+    // A direct read into lent program memory (loan != 0) may be one whole Files request.
+    let max = if loan != 0 && !write { DEVICE_RUN } else { BLOCK_MAX_RUN };
+    if size == 0 || size > max || run == 0 || run % NVME_LBA_BYTES != 0
+        || size % NVME_LBA_BYTES != 0 || runs == 0 || (runs > 1 && (write || loan == 0))
+        || va == 0 || va == u64::MAX
         || (write && loan != 0) { return BLOCK_ERR_BAD_LEN; }
+    let offset = place(0).0;
     if write && offset + size > device_sectors() * NVME_LBA_BYTES { return BLOCK_ERR_BAD_LEN; }
     let depth = io_qdepth();
     let (map_va, io_sq_va, io_cq_va, sq1tdbl, cq1hdbl, sq_tail, cq_head, cq_phase) = unsafe {
@@ -947,7 +1057,8 @@ fn nvme_batch(write: bool, offset: u64, size: u64, va: u64, loan: u64) -> u64 {
     if limit == 0 || (loan != 0 && !zero_copy) { return BLOCK_ERR_NO_DEVICE; }
     let began = unsafe { core::arch::x86_64::_rdtsc() };
     let mut waits = 0u64;
-    let mut batch = ioq::Batch::new(ioq::Ring::idle(depth, sq_tail, cq_head, cq_phase), ioq::pieces(size, run), limit);
+    let mut batch = ioq::Batch::new(ioq::Ring::idle(depth, sq_tail, cq_head, cq_phase), ioq::run_pieces(runs, &place, run), limit);
+    let mut cursor = ioq::Cursor::new();
     let mut transfers: [Option<DmaTransfer<'static>>; ioq::MAX_IN_FLIGHT] = [const { None }; ioq::MAX_IN_FLIGHT];
     let mut status = 0u64;
     let mut doorbells = 0u32;
@@ -956,10 +1067,13 @@ fn nvme_batch(write: bool, offset: u64, size: u64, va: u64, loan: u64) -> u64 {
         let mut fresh = [0usize; ioq::MAX_IN_FLIGHT];
         let mut count = 0usize;
         while let Some((piece, slot)) = batch.next_submit() {
-            let (at, len) = ioq::piece(piece, size, run);
+            let _ = piece;
+            let Some((device, at, len)) = cursor.next(runs, &place, run).filter(|p| p.1 + p.2 <= size) else {
+                status = BLOCK_ERR_BAD_LEN; batch.stop(); break;
+            };
             let cid = unsafe { let c = NVME_IO_STATE.next_cid; NVME_IO_STATE.next_cid = c.wrapping_add(1); c };
             let piece_loan = if zero_copy { loan + at } else { 0 };
-            let Some(transfer) = batch_command(write, slot, cid, offset + at, len, va + at, piece_loan, io_sq_va, batch.ring.sq_tail) else {
+            let Some(transfer) = batch_command(write, slot, cid, device, len, va + at, piece_loan, io_sq_va, batch.ring.sq_tail) else {
                 status = BLOCK_ERR_NO_DEVICE; batch.stop(); break;
             };
             if batch.submitted(slot, cid).is_none() { status = BLOCK_ERR_NO_DEVICE; batch.stop(); break; }
@@ -1343,6 +1457,7 @@ fn write_guard_allows(offset: u64, size: u64, buf_cap: u64) -> bool {
 }
 
 fn nvme_write_one_block(offset: u64, size: u64, src_va: u64) -> u64 {
+    readahead_invalidate(offset, size);
     if raid::writes_refused() { return BLOCK_ERR_NO_DEVICE; }
     // Writes longer than one command go to NVMe as one batch (each command through
     // its own bounce), to AHCI as consecutive commands.
@@ -1553,6 +1668,7 @@ fn nvme_write_one_block(offset: u64, size: u64, src_va: u64) -> u64 {
 }
 
 fn nvme_write_readback_proof(offset: u64, size: u64, src_va: u64) -> u64 {
+    readahead_invalidate(offset, size);
     if raid::writes_refused() { return BLOCK_ERR_NO_DEVICE; }
     if serving_ahci() { return ahci_write_readback_proof(offset, size, src_va); }
     if size != WRITE_PROOF_LEN || src_va == 0 || src_va == u64::MAX {
@@ -3964,6 +4080,7 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
         // Only the block buffer's peer (Files) lends program memory to this driver.
         BLOCK_READ_DEVICE if block_buffer_view(msg.caller_pd, SLOT_BLOCK_BUFFER, PAGE_SIZE, READ).is_some() =>
             device_read(offset, size, _buf_cap),
+        sex_pdx::fs::BLOCK_READ_DEVICE_RUNS => device_read_runs(msg.caller_pd, offset, size, _buf_cap),
         BLOCK_SYNC => {
             let status=nvme_flush();
             if status!=0{

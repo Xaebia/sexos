@@ -22,12 +22,13 @@ name: Kernel models and nightly fuzzing
     paths:
       - 'kernel/src/capability_table.rs'
       - 'kernel/src/ipc_v2/**'
+      - 'crates/sex-kernel-rules/src/ipc_v2/**'
       - 'crates/sex-pdx/src/program_code.rs'
-      - 'kernel/src/scheduler_queue.rs'
+      - 'crates/sex-kernel-rules/src/scheduler_queue.rs'
       - 'kernel/src/scheduler_queue_tests.rs'
-      - 'kernel/src/ipc_ring.rs'
-      - 'kernel/src/task_ownership.rs'
-      - 'kernel/src/self_wait.rs'
+      - 'crates/sex-kernel-rules/src/ipc_ring.rs'
+      - 'crates/sex-kernel-rules/src/task_ownership.rs'
+      - 'crates/sex-kernel-rules/src/self_wait.rs'
       - 'kernel/src/scheduler.rs'
       - 'kernel/src/interrupts.rs'
       - 'tests/model_*.rs'
@@ -43,11 +44,12 @@ name: Kernel models and nightly fuzzing
     paths:
       - 'kernel/src/capability_table.rs'
       - 'kernel/src/ipc_v2/**'
+      - 'crates/sex-kernel-rules/src/ipc_v2/**'
       - 'crates/sex-pdx/src/program_code.rs'
-      - 'kernel/src/scheduler_queue.rs'
-      - 'kernel/src/ipc_ring.rs'
-      - 'kernel/src/task_ownership.rs'
-      - 'kernel/src/self_wait.rs'
+      - 'crates/sex-kernel-rules/src/scheduler_queue.rs'
+      - 'crates/sex-kernel-rules/src/ipc_ring.rs'
+      - 'crates/sex-kernel-rules/src/task_ownership.rs'
+      - 'crates/sex-kernel-rules/src/self_wait.rs'
       - 'kernel/src/scheduler.rs'
       - 'kernel/src/interrupts.rs'
       - 'tests/model_*.rs'
@@ -84,7 +86,7 @@ env:
 jobs:
   models:
     name: Property models (proptest)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
@@ -109,7 +111,7 @@ jobs:
 
   loom:
     name: Lock-free structures (loom)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     steps:
     - uses: actions/checkout@v4
@@ -137,7 +139,7 @@ jobs:
 
   kani:
     name: Bounded proofs (Kani)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     steps:
     - uses: actions/checkout@v4
@@ -151,7 +153,7 @@ jobs:
   isolation:
     name: Cross-domain isolation matrix
     if: github.event_name != 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 150
     steps:
     - uses: actions/checkout@v4
@@ -186,7 +188,7 @@ jobs:
   syscall-fuzz:
     name: Booted syscall and protocol fuzz (long)
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.fuzz)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 330
     steps:
     - uses: actions/checkout@v4
@@ -228,7 +230,7 @@ jobs:
   net-parser-fuzz:
     name: Network parser fuzzing (cargo-fuzz)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4

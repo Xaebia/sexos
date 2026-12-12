@@ -6,8 +6,9 @@
 //! using the shared `sex_pdx::spotlight::Layout` so pointer clicks match drawn pixels.
 
 use sex_pdx::spotlight::{
-    self, CATALOG, Category, FOOTER_HINTS, FOOTER_RESULTS, Layout, PLACEHOLDER, RESULT_ROWS, ROW_TEXT,
-    Rect, SpotlightState, eval_calc, filter_catalog,
+    self, CATALOG, Category, ContextMenuLayout, ContextMenuState, CTX_ROW_NET, CTX_ROW_OPEN,
+    CTX_ROW_RESET, FOOTER_HINTS, FOOTER_RESULTS, Layout, PLACEHOLDER, RESULT_ROWS, ROW_TEXT, Rect,
+    SpotlightState, eval_calc, filter_catalog,
 };
 use sex_theme::{noir as nr, Mode};
 use crate::desk_theme::{current as desk, resolved_accent, resolved_fill_and_ink};
@@ -193,7 +194,7 @@ pub fn receive_query(caller: u32, q0: u64, q1: u64, q2: u64) -> bool {
 }
 
 /// Handle `OP_SPOTLIGHT` from Shell. Returns true when display needs redraw.
-pub fn receive(caller: u32, w0: u64) -> bool {
+pub fn receive(caller: u32, w0: u64, absent: u64) -> bool {
     if caller != SHELL_PD {
         return false;
     }
@@ -201,11 +202,17 @@ pub fn receive(caller: u32, w0: u64) -> bool {
     let Some(next) = SpotlightState::decode(w0, q0, q1, q2) else {
         return false;
     };
+    // An open launcher comes with the tiles to leave out (programs this machine lacks),
+    // so the tiles drawn here are the ones the Shell hit-tests.
+    let relisted = next.open && spotlight::set_absent(absent);
     unsafe {
         if STATE == next {
-            return false;
+            return relisted;
         }
         STATE = next;
+        if !next.open {
+            CTX = ContextMenuState::CLOSED;
+        }
     }
     static mut BUDGET: u32 = 32;
     unsafe {
@@ -222,6 +229,25 @@ pub fn receive(caller: u32, w0: u64) -> bool {
                 sex_pdx::serial_record!("[display.spotlight] open=0");
             }
         }
+    }
+    true
+}
+
+static mut CTX: ContextMenuState = ContextMenuState::CLOSED;
+
+/// Handle `OP_SPOTLIGHT_CTX` from Shell (right-click app permissions popover).
+pub fn receive_ctx(caller: u32, w0: u64) -> bool {
+    if caller != SHELL_PD {
+        return false;
+    }
+    let Some(next) = ContextMenuState::decode(w0) else {
+        return false;
+    };
+    unsafe {
+        if CTX == next {
+            return false;
+        }
+        CTX = next;
     }
     true
 }
@@ -695,6 +721,146 @@ pub fn draw(fb: *mut u32, w: usize, h: usize, total: usize, scale: u32, bar: usi
     let hx = ft.0 + ft.2.saturating_sub(hw.min(ft.2)) / 2;
     let hy = ft.1 + ft.3.saturating_sub(line_h) / 2;
     draw_body_text(fb, w, h, total, hints, hx, hy, p.subtext, sc, ft.2);
+
+    // 6. Right-click App Permissions Popover (if open on a visible app tile)
+    let ctx = unsafe { *core::ptr::addr_of!(CTX) };
+    if ctx.open && (ctx.tile_index as usize) < shown {
+        if let Some(cl) = ContextMenuLayout::compute(&l, ctx.tile_index as usize) {
+            let app = &CATALOG[order[ctx.tile_index as usize]];
+            let card_bg = if desk().mode == Mode::Light {
+                0x00F8_FAFC
+            } else if desk().mode == Mode::HighContrast {
+                p.bg
+            } else {
+                0x0016_1A24
+            };
+            // Subtle shadow under popover
+            if desk().mode != Mode::HighContrast {
+                tint_glass(
+                    fb,
+                    w,
+                    h,
+                    total,
+                    (
+                        cl.card.0 + 3 * s,
+                        cl.card.1 + 4 * s,
+                        cl.card.2,
+                        cl.card.3,
+                    ),
+                    0x0000_0000,
+                    110,
+                );
+            }
+            fill_rounded(fb, w, h, total, cl.card, 11 * s, card_bg);
+            stroke_rounded(fb, w, h, total, cl.card, 11 * s, s, p.accent);
+
+            // Popover header: App name + live status pill (+net / offline)
+            let hdr = cl.header;
+            let pill_txt: &[u8] = if ctx.net_enabled { b"+net" } else { b"offline" };
+            let pill_col = if ctx.net_enabled { 0x0010_B981 } else { 0x0064_748B };
+            let pw = super::glyphs::ui_width(pill_txt, sc).unwrap_or(0) + 12 * s;
+            let ph = (line_h + 6 * s).min(hdr.3);
+            let px = hdr.0 + hdr.2.saturating_sub(pw);
+            let py = hdr.1 + hdr.3.saturating_sub(ph) / 2;
+            fill_rounded(fb, w, h, total, (px, py, pw, ph), ph / 2, pill_col);
+            let ptw = super::glyphs::ui_width(pill_txt, sc).unwrap_or(0);
+            draw_text(
+                fb,
+                w,
+                h,
+                total,
+                pill_txt,
+                px + pw.saturating_sub(ptw) / 2,
+                py + ph.saturating_sub(line_h) / 2,
+                0x00FF_FFFF,
+                sc,
+                pw,
+            );
+            let name_max = px.saturating_sub(hdr.0 + 6 * s);
+            draw_text(
+                fb,
+                w,
+                h,
+                total,
+                app.name.as_bytes(),
+                hdr.0 + 4 * s,
+                hdr.1 + hdr.3.saturating_sub(line_h) / 2,
+                p.ink,
+                sc,
+                name_max,
+            );
+            fill(fb, w, h, total, (hdr.0, hdr.1 + hdr.3 + 2 * s, hdr.2, s), p.divider);
+
+            // Popover action rows: [0] Network (+net), [1] Reset to Default, [2] Open App
+            for i in 0..cl.rows.len() {
+                let rr = cl.rows[i];
+                let hov = ctx.hover_row == Some(i as u8);
+                let rbg = if hov { p.tile_sel } else { p.tile_bg };
+                fill_rounded(fb, w, h, total, rr, 7 * s, rbg);
+                if hov {
+                    stroke_rounded(fb, w, h, total, rr, 7 * s, s, p.accent);
+                }
+                let ry = rr.1 + rr.3.saturating_sub(line_h) / 2;
+                match i as u8 {
+                    CTX_ROW_NET => {
+                        let tag: &[u8] = if ctx.net_enabled { b"ON" } else { b"OFF" };
+                        let tag_bg = if ctx.net_enabled { 0x0010_B981 } else { 0x00E1_1D48 };
+                        let tw = super::glyphs::ui_width(tag, sc).unwrap_or(0) + 12 * s;
+                        let th = (line_h + 4 * s).min(rr.3.saturating_sub(4 * s));
+                        let tx = rr.0 + rr.2.saturating_sub(tw + 6 * s);
+                        let ty = rr.1 + rr.3.saturating_sub(th) / 2;
+                        fill_rounded(fb, w, h, total, (tx, ty, tw, th), th / 2, tag_bg);
+                        let ttw = super::glyphs::ui_width(tag, sc).unwrap_or(0);
+                        draw_text(
+                            fb,
+                            w,
+                            h,
+                            total,
+                            tag,
+                            tx + tw.saturating_sub(ttw) / 2,
+                            ty + th.saturating_sub(line_h) / 2,
+                            0x00FF_FFFF,
+                            sc,
+                            tw,
+                        );
+                        let lmax = tx.saturating_sub(rr.0 + 12 * s);
+                        draw_text(fb, w, h, total, b"Network (+net)", rr.0 + 8 * s, ry, p.ink, sc, lmax);
+                    }
+                    CTX_ROW_RESET => {
+                        let hint: &[u8] = if ctx.net_overridden {
+                            b"Custom"
+                        } else if ctx.default_net {
+                            b"Def: On"
+                        } else {
+                            b"Def: Off"
+                        };
+                        let hw = super::glyphs::ui_body_width(hint, sc).unwrap_or(0);
+                        let hx = rr.0 + rr.2.saturating_sub(hw + 8 * s);
+                        let hint_col = if ctx.net_overridden { p.accent } else { p.subtext };
+                        draw_body_text(fb, w, h, total, hint, hx, ry, hint_col, sc, hw + 4 * s);
+                        let lmax = hx.saturating_sub(rr.0 + 12 * s);
+                        let lbl_col = if ctx.net_overridden { p.ink } else { p.subtext };
+                        draw_text(fb, w, h, total, b"Reset to Default", rr.0 + 8 * s, ry, lbl_col, sc, lmax);
+                    }
+                    CTX_ROW_OPEN => {
+                        draw_text(
+                            fb,
+                            w,
+                            h,
+                            total,
+                            b"Open App",
+                            rr.0 + 8 * s,
+                            ry,
+                            p.ink,
+                            sc,
+                            rr.2.saturating_sub(16 * s),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 // ── Notification Center (Super+N, bell chip) ───────────────────────────────

@@ -102,11 +102,36 @@ pub fn refusal(code: u64) -> &'static [u8] {
         _ => b"The program did not start.",
     }
 }
+/// Bits 49..50 in a successful load reply carry any live user `+net` override from
+/// `/system/app-permissions.cfg` (`None` = inherit caller default, `Some(false)` = deny,
+/// `Some(true)` = allow). `decode_reply` ignores these bits for full backwards compatibility.
+pub const REPLY_NET_SHIFT: u32 = 49;
+pub const REPLY_NET_MASK: u64 = 0b11;
+pub const REPLY_NET_NONE: u64 = 0;
+pub const REPLY_NET_DENY: u64 = 1;
+pub const REPLY_NET_ALLOW: u64 = 2;
+
 pub const fn loaded(len: u32) -> u64 { REPLY_TAG << 56 | 1 << 48 | len as u64 }
+pub const fn loaded_with_net_override(len: u32, net_override: Option<bool>) -> u64 {
+    let bits = match net_override {
+        None => REPLY_NET_NONE,
+        Some(false) => REPLY_NET_DENY,
+        Some(true) => REPLY_NET_ALLOW,
+    };
+    loaded(len) | (bits << REPLY_NET_SHIFT)
+}
 pub const fn failed(error: u32) -> u64 { REPLY_TAG << 56 | error as u64 }
 pub fn decode_reply(value: u64) -> Option<Result<u32, u32>> {
     if value >> 56 != REPLY_TAG { return None; }
     if value >> 48 & 1 == 1 { Some(Ok(value as u32)) } else { Some(Err(value as u32)) }
+}
+pub fn decode_reply_net_override(value: u64) -> Option<bool> {
+    if value >> 56 != REPLY_TAG || (value >> 48) & 1 != 1 { return None; }
+    match (value >> REPLY_NET_SHIFT) & REPLY_NET_MASK {
+        REPLY_NET_ALLOW => Some(true),
+        REPLY_NET_DENY => Some(false),
+        _ => None,
+    }
 }
 pub fn pack_name(name: &[u8]) -> Option<[u64; 2]> {
     if name.is_empty() || name.len() > NAME_BYTES || !name.iter().all(|b| b.is_ascii_graphic()) { return None; }
