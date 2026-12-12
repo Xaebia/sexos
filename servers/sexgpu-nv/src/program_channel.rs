@@ -73,7 +73,8 @@ struct Program<'t, 'g, 'e> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind { Compute, Graphics }
 
-#[cfg_attr(any(feature = "diagnostic-nvk-program-wait", feature = "diagnostic-nvk-program-vram"), allow(unreachable_code, unused_variables, unused_mut))]
+#[cfg_attr(any(feature = "diagnostic-nvk-program-wait", feature = "diagnostic-nvk-program-vram",
+    feature = "diagnostic-nvk-program-irq"), allow(unreachable_code, unused_variables, unused_mut))]
 pub(super) fn proof(
     session: &mut Session<'_, '_>, bar0: &mut Bar0, chip: Chip, info: &StaticInfo,
     golden: &GoldenContext<'_>, tail: Dma<'static>, channels: &mut HostCopyChannels,
@@ -119,6 +120,8 @@ pub(super) fn proof(
     wait_proof(&mut a, &mut b, &sync_page, session, bar0, &mut clock, chip);
     #[cfg(feature = "diagnostic-nvk-program-vram")]
     vram_proof(&mut a, &mut b, golden, session, bar0, &mut clock, chip);
+    #[cfg(feature = "diagnostic-nvk-program-irq")]
+    irq_proof(&mut a, session, bar0, &mut clock, chip, info);
     control(&mut a, session, bar0, &mut clock, chip, Kind::Compute);
     let freed = close(&mut a, session, bar0, &mut clock, chip);
     // RM freed the root and everything below it; nothing borrows tree_a now.
@@ -518,5 +521,110 @@ fn vram_proof(a: &mut Program<'_, '_, '_>, b: &mut Program<'_, '_, '_>, golden: 
     graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(VRAM, "vtd", error));
     log!("{} complete clear=1 gpu_write=1 reuse_clean=1 faults=0 backing=retained", VRAM);
     core::hint::black_box((&cb, &pool));
+    park()
+}
+
+/// Completion interrupts: program 0's channel releases its word and raises
+/// the Graphics non-stall vector; sexgpu-nv sleeps until the MSI wakes it,
+/// services the VFN leaf (Nouveau order, single-MSI rearm at 0x88704) and
+/// sleeps again. PCI delivery stays unmasked across every round, so each
+/// round after the first proves the rearm. A last round publishes four
+/// releases at once; their interrupts may coalesce, the word may not.
+#[cfg(feature = "diagnostic-nvk-program-irq")]
+fn irq_proof(a: &mut Program<'_, '_, '_>, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+    clock: &mut GuardClock, chip: Chip, info: &StaticInfo) -> ! {
+    use sex_gpu_nv::{interrupts::{EngineNonstall, NonstallService}, nvk_queue::push};
+    use sex_pdx::{device, nvidia_gpu as n};
+    const IRQ: &str = "[nvidia.nvk.irq]";
+    const ROUNDS: u32 = 8;
+    const BURST: u32 = 4;
+    let route: EngineNonstall = session.interrupt_table(bar0, clock, info)
+        .and_then(|table| table.graphics_nonstall())
+        .unwrap_or_else(|error| stop(IRQ, "route", error));
+    let lease = device::at_slot(n::SLOT).unwrap_or_else(|| stop(IRQ, "lease", Error::Gsp("no GPU lease")));
+    if lease.vectors == 0 { stop(IRQ, "lease", Error::Gsp("GPU lease has no MSI vector (manifest vectors=0)")); }
+    let bits = lease.bits();
+    log!("{} phase=route engine=graphics vector={} group={:#x} pci={} vectors={} bits={:#x}", IRQ,
+        route.vector(), route.group(), lease.mode.name(), lease.vectors, bits);
+
+    let mut c = unsafe { a.owner.into_v3_channel(bar0, chip, &a.vas, &a.reservation, &a.route, a.object, a.token) }
+        .unwrap_or_else(|error| stop(IRQ, "channel", error));
+    let stale = route.prepare(bar0).unwrap_or_else(|error| stop(IRQ, "prepare", error));
+    let _ = device::irq_take();
+    route.arm(bar0);
+    if let Err(code) = device::irq_unmask(n::SLOT, 0) {
+        route.quiesce(bar0);
+        log!("{} phase=unmask refused code={:#x}", IRQ, code);
+        stop(IRQ, "unmask", Error::Gsp("cannot unmask the GPU MSI"));
+    }
+    let fail = |bar0: &mut Bar0, phase: &str, error: Error| -> ! {
+        let _ = device::irq_mask(n::SLOT, 0);
+        route.quiesce(bar0);
+        stop(IRQ, phase, error)
+    };
+    log!("{} phase=armed stale_cleared={} pci_unmasked=1", IRQ, stale as u8);
+
+    let per_us = super::TSC_PER_US.load(core::sync::atomic::Ordering::Relaxed).max(1);
+    let (mut point, mut msis, mut spurious, mut idle_wakes, mut worst_us, mut total_us) = (0u32, 0u32, 0u32, 0u32, 0u64, 0u64);
+    for round in 0..=ROUNDS {
+        let count = if round == ROUNDS { BURST } else { 1 };
+        for _ in 0..count {
+            point += 1;
+            let words = push::release(c.release_va(), u64::from(point))
+                .unwrap_or_else(|| fail(bar0, "words", Error::Gsp("release")));
+            c.stage_service(bar0, &words).unwrap_or_else(|error| fail(bar0, "stage", error));
+        }
+        let started = super::rdtsc();
+        let started_ms = sex_pdx::get_ticks();
+        unsafe { c.publish(bar0) }.unwrap_or_else(|error| fail(bar0, "publish", error));
+        let mut round_msis = 0;
+        loop {
+            // A long sleep: only the MSI (or the bound) ends it early.
+            if sex_pdx::sys_wait_self_ticks(250).is_err() { fail(bar0, "wait", Error::Gsp("timer")); }
+            let woke = super::rdtsc();
+            let taken = device::irq_take();
+            if taken & bits == 0 {
+                idle_wakes += 1;
+                if sex_pdx::get_ticks().wrapping_sub(started_ms) >= 1_000 {
+                    let top = bar0.read(0x00b8_1600);
+                    let leaf0 = bar0.read(0x00b8_1000);
+                    log!("{} phase=timeout round={} point={} word={:#x} top={:#x} leaf0={:#x} chram={:#010x}", IRQ,
+                        round, point, c.release_word(), top, leaf0,
+                        a.route.ga104_channel_state(bar0, chip, a.slot.chid()).unwrap_or(u32::MAX));
+                    fail(bar0, "msi", Error::Gsp("no completion MSI within 1 s"));
+                }
+                check_events(session, bar0, clock).unwrap_or_else(|error| fail(bar0, "events", error));
+                continue;
+            }
+            match route.service(bar0).unwrap_or_else(|error| fail(bar0, "service", error)) {
+                NonstallService::Completed => { msis += 1; round_msis += 1; }
+                NonstallService::Spurious => spurious += 1,
+                NonstallService::Unexpected { top, leaves } => {
+                    log!("{} phase=unexpected round={} top={:#x} leaves={:#x},{:#x}", IRQ, round, top, leaves[0], leaves[1]);
+                    fail(bar0, "service", Error::Gsp("foreign source in the Graphics group"));
+                }
+            }
+            // The interrupt is a hint; the semaphore word is the completion.
+            if c.release_word() == point {
+                let us = (woke - started) / per_us;
+                worst_us = worst_us.max(us);
+                total_us += us;
+                if round == 0 || round == ROUNDS {
+                    log!("{} phase=round n={} releases={} word={} msis={} wake_us={}", IRQ, round, count, point, round_msis, us);
+                }
+                break;
+            }
+        }
+        check_events(session, bar0, clock).unwrap_or_else(|error| fail(bar0, "events", error));
+    }
+    let _ = device::irq_mask(n::SLOT, 0);
+    route.quiesce(bar0);
+    let after = device::irq_take() & bits;
+    quiet(session, bar0, clock, "post_irq");
+    graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(IRQ, "vtd", error));
+    log!("{} complete rounds={} word={} msis={} spurious={} idle_wakes={} wake_us_avg={} wake_us_max={} late_bits={:#x} faults=0",
+        IRQ, ROUNDS + 1, c.release_word(), msis, spurious, idle_wakes,
+        total_us / u64::from(ROUNDS + 1), worst_us, after);
+    core::hint::black_box(&c);
     park()
 }

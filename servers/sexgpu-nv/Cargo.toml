@@ -102,6 +102,8 @@ diagnostic-nvk-program-channels = ["diagnostic-compute-gr-fresh-control"]
 diagnostic-nvk-program-wait = ["diagnostic-nvk-program-channels"]
 # Step 4, VRAM for programs: pool, clear, map, GPU write, reuse clean.
 diagnostic-nvk-program-vram = ["diagnostic-nvk-program-channels"]
+# Step 5: program completion wakes sexgpu-nv by MSI (Graphics non-stall vector).
+diagnostic-nvk-program-irq = ["diagnostic-nvk-program-channels"]
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]

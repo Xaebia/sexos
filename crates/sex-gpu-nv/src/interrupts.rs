@@ -3,7 +3,9 @@
 //! The firmware's GPU interrupt vector numbers are distinct from host IRQs.
 use crate::{rd16, rd32, regs, rm, Clock, Error, Mmio};
 
+mod nonstall;
 mod pf;
+pub use nonstall::{EngineNonstall, NonstallService};
 pub use pf::{Ga104PfArmGate, Ga104PfDispatcher, Ga104PfIrqService, Ga104PfOwnershipReceipt};
 
 const CMD: u32 = 0x20800a5c;
