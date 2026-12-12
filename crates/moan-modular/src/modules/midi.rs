@@ -168,6 +168,9 @@ impl Module for PolyMidiToCv {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         if index == 0 {
             self.polyphony = (value.clamp(1.0, 16.0) as u8).max(1);
         }
@@ -179,9 +182,14 @@ impl Module for PolyMidiToCv {
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.len() < 4 {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
         // Process incoming MIDI events
         if !inputs.is_empty() {
@@ -205,7 +213,7 @@ impl Module for PolyMidiToCv {
             let gate = voice.gate;
             let vel_cv = (voice.velocity as f32 / 127.0) * 10.0;
 
-            for f in 0..BLOCK_FRAMES {
+            for f in 0..n {
                 outputs[0].poly[ch][f] = pitch;
                 outputs[1].poly[ch][f] = gate;
                 outputs[2].poly[ch][f] = vel_cv;

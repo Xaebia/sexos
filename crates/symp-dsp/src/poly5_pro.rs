@@ -28,7 +28,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
-use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
+use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument, TuningTable};
 
 use crate::poly5_pro_presets::{POLY5_BANK, POLY5_BANK_COUNT};
 
@@ -492,6 +492,10 @@ struct Voice {
     filter_x: f32,
     filter_xn: [f32; 4],
     filter_f0: [f32; 4],
+
+    mpe_pressure: f32,
+    mpe_pitch_offset: f32,
+    mpe_timbre: f32,
 }
 
 /// SYMP Poly-5 engine (`org.symp.poly5`).
@@ -524,6 +528,7 @@ pub struct SympPoly5ProEngine {
 
     params: [f32; POLY5_PARAM_COUNT],
     current_preset: usize,
+    tuning: TuningTable,
 }
 
 #[inline]
@@ -655,6 +660,7 @@ impl SympPoly5ProEngine {
             exp_slope,
             params: [0.0; POLY5_PARAM_COUNT],
             current_preset: 0,
+            tuning: TuningTable::default(),
         };
         e.init();
         e.load_patch(&POLY5_BANK[0].values);
@@ -709,11 +715,37 @@ impl SympPoly5ProEngine {
         self.fast_exp(v * 86.561_7 + 1200.0)
     }
 
+    /// Install a Scala `.scl` or custom 128-note microtuning table (zero-alloc, RT-safe).
+    pub fn set_tuning(&mut self, tuning: TuningTable) {
+        self.tuning = tuning;
+        self.retune_all_a();
+        self.retune_all_b();
+    }
+
+    /// Read the active 128-note microtuning table.
+    pub fn tuning(&self) -> &TuningTable {
+        &self.tuning
+    }
+
+    #[inline]
+    fn tuned_pitch_to_freq(&self, note_pitch: f32, offset_semi: f32) -> f32 {
+        let base_hz = self.tuning.note_to_hz_f32(note_pitch);
+        if offset_semi.abs() > 1e-6 {
+            base_hz * 2.0_f32.powf(offset_semi / 12.0)
+        } else {
+            base_hz
+        }
+    }
+
     #[inline]
     fn retune_voice(&mut self, v: usize) {
         let vo = &self.voices[v];
-        let fa = self.pitch_to_freq(vo.pitch + vo.osc_a_tune);
-        let fb = self.pitch_to_freq(self.st.osc_b_keyboard * vo.pitch + vo.osc_b_tune);
+        let fa = self.tuned_pitch_to_freq(vo.pitch, vo.osc_a_tune + vo.mpe_pitch_offset);
+        let fb = if self.st.osc_b_keyboard > 0.5 {
+            self.tuned_pitch_to_freq(vo.pitch, vo.osc_b_tune + vo.mpe_pitch_offset)
+        } else {
+            self.pitch_to_freq(vo.osc_b_tune)
+        };
         self.voices[v].osc_a_f = fa;
         self.voices[v].osc_b_f = fb;
     }
@@ -721,7 +753,10 @@ impl SympPoly5ProEngine {
     fn retune_all_a(&mut self) {
         for v in 0..NUM_VOICES {
             self.voices[v].osc_a_tune = self.st.osc_a_freq + self.voices[v].osc_a_rnd + self.st.tune;
-            let f = self.pitch_to_freq(self.voices[v].pitch + self.voices[v].osc_a_tune);
+            let f = self.tuned_pitch_to_freq(
+                self.voices[v].pitch,
+                self.voices[v].osc_a_tune + self.voices[v].mpe_pitch_offset,
+            );
             self.voices[v].osc_a_f = f;
         }
     }
@@ -733,7 +768,14 @@ impl SympPoly5ProEngine {
                 + self.st.osc_b_fine
                 + self.voices[v].osc_b_rnd
                 + self.st.tune;
-            let f = self.pitch_to_freq(self.st.osc_b_keyboard * self.voices[v].pitch + self.voices[v].osc_b_tune);
+            let f = if self.st.osc_b_keyboard > 0.5 {
+                self.tuned_pitch_to_freq(
+                    self.voices[v].pitch,
+                    self.voices[v].osc_b_tune + self.voices[v].mpe_pitch_offset,
+                )
+            } else {
+                self.pitch_to_freq(self.voices[v].osc_b_tune)
+            };
             self.voices[v].osc_b_f = f;
         }
     }
@@ -1632,6 +1674,9 @@ impl SympPoly5ProEngine {
     fn note_on(&mut self, note: i32, vel: i32, detune: f32) {
         let v = self.allocate_voice(self.oldest_voice, note);
         self.coll_note[v] = note;
+        self.voices[v].mpe_pressure = 0.0;
+        self.voices[v].mpe_pitch_offset = 0.0;
+        self.voices[v].mpe_timbre = 0.0;
         self.trigger_note_on(v, vel, detune);
         self.coll_sustain[v] = false;
         self.coll_hold[v] = false;
@@ -1686,6 +1731,31 @@ impl SympPoly5ProEngine {
             }
             SympEventKind::NoteOff { note } => self.note_off(note as i32),
             SympEventKind::PitchBend { semitones } => self.set_pitch_bend_semitones(semitones.clamp(-24.0, 24.0)),
+            SympEventKind::PolyPressure { note, pressure } => {
+                let p = pressure.clamp(0.0, 1.0);
+                for v in 0..self.active_voices as usize {
+                    if self.voices[v].is_active && self.coll_note[v] == note as i32 {
+                        self.voices[v].mpe_pressure = p;
+                    }
+                }
+            }
+            SympEventKind::NotePitchOffset { note, semitones } => {
+                let st = semitones.clamp(-48.0, 48.0);
+                for v in 0..self.active_voices as usize {
+                    if self.voices[v].is_active && self.coll_note[v] == note as i32 {
+                        self.voices[v].mpe_pitch_offset = st;
+                        self.retune_voice(v);
+                    }
+                }
+            }
+            SympEventKind::NoteTimbre { note, value } => {
+                let t = value.clamp(-1.0, 1.0);
+                for v in 0..self.active_voices as usize {
+                    if self.voices[v].is_active && self.coll_note[v] == note as i32 {
+                        self.voices[v].mpe_timbre = t;
+                    }
+                }
+            }
             SympEventKind::ControlChange { cc, value } => match cc {
                 1 => {
                     let v = value.clamp(0.0, 1.0) * 100.0;
@@ -1706,7 +1776,6 @@ impl SympPoly5ProEngine {
             },
             SympEventKind::ChannelPressure { .. } => {}
             SympEventKind::ParamSet { .. } => {}
-            _ => {}
         }
     }
 
@@ -1859,7 +1928,9 @@ impl SympPoly5ProEngine {
                     wm_filt
                         + self.st.filter_env * self.voices[v].env_f_out
                         + self.voices[v].filter_event
-                        + self.st.filter_keyboard * self.voices[v].pitch,
+                        + self.st.filter_keyboard * self.voices[v].pitch
+                        + self.voices[v].mpe_pressure * 18.0
+                        + self.voices[v].mpe_timbre * 12.0,
                 );
                 let vo = &mut self.voices[v];
                 vo.filter_f_inc = (target - vo.filter_f_smooth) * (0.8 / CONTROL_PERIOD);
@@ -1956,7 +2027,12 @@ impl SympPoly5ProEngine {
             if retarget_filter {
                 let vo = self.voices[v];
                 let target = self.pitch_to_freq(
-                    wm_filt + st.filter_env * vo.env_f_out + vo.filter_event + st.filter_keyboard * vo.pitch,
+                    wm_filt
+                        + st.filter_env * vo.env_f_out
+                        + vo.filter_event
+                        + st.filter_keyboard * vo.pitch
+                        + vo.mpe_pressure * 18.0
+                        + vo.mpe_timbre * 12.0,
                 );
                 self.voices[v].filter_f_inc = (target - vo.filter_f_smooth) * (0.8 / CONTROL_PERIOD);
             }
@@ -2299,7 +2375,7 @@ impl SympPoly5ProEngine {
                 };
                 let filter1_hpf = sat_in - vo.filter1_hp_lpf;
                 vo.filter1_hp_lpf += filter1_hpf * st.filter1_hpf;
-                voice_output -= filter1_hpf * vo.env_a_out;
+                voice_output -= filter1_hpf * vo.env_a_out * (1.0 + vo.mpe_pressure * 0.35);
             } else {
                 let b_aa = filter_version == 2;
                 vo.filter_f_smooth += vo.filter_f_inc;
@@ -2359,7 +2435,7 @@ impl SympPoly5ProEngine {
                     x = s[2] - 2.0 * s[3] + s[4];
                 }
                 x *= 2.0 / scale;
-                voice_output += x * vo.env_a_out;
+                voice_output += x * vo.env_a_out * (1.0 + vo.mpe_pressure * 0.35);
             }
         }
 
@@ -2554,5 +2630,197 @@ mod tests {
             eng.process(&ev, &mut l, &mut r);
         }
         assert!(l.iter().all(|x| x.is_finite()));
+    }
+
+    fn estimate_fundamental_hz(samples: &[f32], sample_rate: f32) -> f32 {
+        let start = samples.len() / 4;
+        let mut crossings = 0usize;
+        let mut first_idx = None;
+        let mut last_idx = 0usize;
+        for i in (start + 1)..samples.len() {
+            if samples[i - 1] <= 0.0 && samples[i] > 0.0 {
+                if first_idx.is_none() {
+                    first_idx = Some(i);
+                } else {
+                    crossings += 1;
+                }
+                last_idx = i;
+            }
+        }
+        let first = first_idx.expect("expected zero crossings in steady-state signal");
+        assert!(crossings >= 4, "expected at least 4 cycles, got {crossings}");
+        let avg_period = (last_idx - first) as f32 / crossings as f32;
+        sample_rate / avg_period
+    }
+
+    #[test]
+    fn poly5_pro_scl_microtuning_shifts_pitch_accurately_zero_alloc() {
+        let sr = 48_000.0_f32;
+        let scl_ji = "\
+! 5-limit JI
+5-limit Just Intonation
+ 7
+ 9/8
+ 5/4
+ 4/3
+ 3/2
+ 5/3
+ 15/8
+ 2/1
+";
+        let ji_table = TuningTable::from_scl(scl_ji, 60, 261.62558).unwrap();
+
+        let render_note_hz = |tuning: Option<TuningTable>| -> f32 {
+            let mut eng = Box::new(SympPoly5ProEngine::new(sr));
+            eng.load_preset(0);
+            eng.set_param(p::ANALOG, 0.0);
+            eng.set_param(p::UNISON, 0.0);
+            eng.set_param(p::GLIDE, 0.0);
+            eng.set_param(p::MASTER_TUNE, 50.0);
+            eng.set_param(p::OSC_A_FREQ, 50.0);
+            eng.set_param(p::OSC_A_SAW, 1.0);
+            eng.set_param(p::OSC_A_PULSE, 0.0);
+            eng.set_param(p::OSC_A_SYNC, 0.0);
+            eng.set_param(p::MIX_OSC_A, 100.0);
+            eng.set_param(p::MIX_OSC_B, 0.0);
+            eng.set_param(p::MIX_NOISE, 0.0);
+            eng.set_param(p::POLYMOD_FREQ_A, 0.0);
+            eng.set_param(p::POLYMOD_PW_A, 0.0);
+            eng.set_param(p::POLYMOD_FILT, 0.0);
+            eng.set_param(p::POLYMOD_FILTER_ENV, 50.0);
+            eng.set_param(p::POLYMOD_OSC_B, 50.0);
+            eng.set_param(p::FILTER_VERSION, 1.0);
+            eng.set_param(p::FILTER_HPF, 0.0);
+            eng.set_param(p::FILTER_CUTOFF, 55.0);
+            eng.set_param(p::FILTER_RES, 0.0);
+            eng.set_param(p::FILTER_ENV_AMT, 50.0);
+            eng.set_param(p::FILTER_KEYBOARD, 0.0);
+            eng.set_param(p::AMP_ATTACK, 0.0);
+            eng.set_param(p::AMP_SUSTAIN, 100.0);
+            eng.set_param(p::DELAY_ON, 0.0);
+            eng.set_param(p::MOD_WHEEL, 0.0);
+            eng.reset();
+            if let Some(t) = tuning {
+                eng.set_tuning(t);
+            }
+            let ev = [SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOn { note: 61, velocity: 0.9 },
+            }];
+            let mut l = vec![0.0_f32; 8192];
+            let mut r = vec![0.0_f32; 8192];
+            crate::tests::assert_zero_allocs("poly5_pro_scl", || {
+                eng.process(&ev, &mut l, &mut r);
+            });
+            estimate_fundamental_hz(&l, sr)
+        };
+
+        let hz_12tet = render_note_hz(None);
+        let hz_ji = render_note_hz(Some(ji_table));
+
+        // 12-TET MIDI 61 = 277.18 Hz; 5-limit JI degree 1 (9/8 above C4) = 294.33 Hz
+        assert!(
+            (hz_12tet - 277.18).abs() < 3.0,
+            "expected ~277.18 Hz in 12-TET, got {hz_12tet:.2} Hz"
+        );
+        assert!(
+            (hz_ji - 294.33).abs() < 3.0,
+            "expected ~294.33 Hz in 5-limit JI (9/8), got {hz_ji:.2} Hz"
+        );
+    }
+
+    #[test]
+    fn poly5_pro_mpe_per_note_expression_isolation_zero_alloc() {
+        let sr = 48_000.0_f32;
+        let setup = |eng: &mut SympPoly5ProEngine| {
+            eng.load_preset(0);
+            eng.set_param(p::ANALOG, 0.0);
+            eng.set_param(p::UNISON, 0.0);
+            eng.set_param(p::FILTER_CUTOFF, 45.0);
+            eng.set_param(p::FILTER_ENV_AMT, 50.0);
+            eng.set_param(p::DELAY_ON, 0.0);
+            eng.set_param(p::MOD_WHEEL, 0.0);
+            eng.reset();
+        };
+
+        // 1. Voice-level isolation + zero-alloc check
+        let mut eng = Box::new(SympPoly5ProEngine::new(sr));
+        setup(&mut eng);
+        let events = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.85 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 5.0 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NoteTimbre { note: 67, value: 0.75 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.6 } },
+        ];
+        let mut l = [0.0_f32; 512];
+        let mut r = [0.0_f32; 512];
+        crate::tests::assert_zero_allocs("poly5_pro_mpe", || {
+            eng.process(&events, &mut l, &mut r);
+        });
+
+        let v60 = (0..eng.active_voices as usize)
+            .find(|&v| eng.voices[v].is_active && eng.coll_note[v] == 60)
+            .unwrap();
+        let v67 = (0..eng.active_voices as usize)
+            .find(|&v| eng.voices[v].is_active && eng.coll_note[v] == 67)
+            .unwrap();
+        assert_eq!(eng.voices[v60].mpe_pitch_offset, 0.0);
+        assert_eq!(eng.voices[v60].mpe_timbre, 0.0);
+        assert_eq!(eng.voices[v60].mpe_pressure, 0.0);
+        assert!((eng.voices[v67].mpe_pitch_offset - 5.0).abs() < 1e-6);
+        assert!((eng.voices[v67].mpe_timbre - 0.75).abs() < 1e-6);
+        assert!((eng.voices[v67].mpe_pressure - 0.6).abs() < 1e-6);
+
+        // 2. Audio-level isolation
+        let mut eng_base = Box::new(SympPoly5ProEngine::new(sr));
+        let mut eng_other = Box::new(SympPoly5ProEngine::new(sr));
+        let mut eng_target = Box::new(SympPoly5ProEngine::new(sr));
+        setup(&mut eng_base);
+        setup(&mut eng_other);
+        setup(&mut eng_target);
+
+        let mut lb = vec![0.0_f32; 2048];
+        let mut rb = vec![0.0_f32; 2048];
+        let mut lo = vec![0.0_f32; 2048];
+        let mut ro = vec![0.0_f32; 2048];
+        let mut lt = vec![0.0_f32; 2048];
+        let mut rt = vec![0.0_f32; 2048];
+
+        eng_base.process(
+            &[SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } }],
+            &mut lb,
+            &mut rb,
+        );
+        eng_other.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 67, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.9 } },
+            ],
+            &mut lo,
+            &mut ro,
+        );
+        eng_target.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 60, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 60, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 60, pressure: 0.9 } },
+            ],
+            &mut lt,
+            &mut rt,
+        );
+
+        assert_eq!(lb, lo, "MPE targeting note 67 must not affect note 60 audio");
+        let max_diff = lb
+            .iter()
+            .zip(lt.iter())
+            .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_diff > 0.05,
+            "MPE targeting note 60 must audibly change output (max_diff={max_diff})"
+        );
     }
 }

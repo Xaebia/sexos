@@ -24,6 +24,7 @@ pub mod organ;
 pub mod piano;
 pub mod plucked;
 pub mod reed;
+pub mod resonator_fx;
 pub mod reverb;
 pub mod sexos;
 pub mod smf;
@@ -66,6 +67,7 @@ pub use sexos::{
 pub use piano::{PianoKind, PianoParams, PianoSynth};
 pub use plucked::{PluckedKind, PluckedParams, PluckedSynth};
 pub use reed::{BoreType, ReedAcoustics, ReedKind, ReedParams, ReedSynth, ReedType, ReedVoice};
+pub use resonator_fx::{BodyResonatorFx, BodyResonatorPreset};
 pub use suite::{InstrumentDef, Suite, CATALOG};
 pub use trumpet::{
     BrassAcoustics, BrassKind, MuteType, PipeGesture, PipeModel, TrumpetParams as BrassParams,

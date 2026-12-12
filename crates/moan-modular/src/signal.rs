@@ -47,7 +47,7 @@ pub enum CableColor {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RackTheme {
-    /// VCV Dark Room brightness mode: `0..=100` (0 = dark night glow, 100 = day).
+    /// Dark Room brightness mode: `0..=100` (0 = dark night glow, 100 = day).
     pub dark_room_brightness: u8,
 }
 
@@ -141,6 +141,7 @@ impl MidiBuffer {
 #[derive(Clone, Copy, Debug)]
 pub struct SignalBuffer {
     pub kind: PortKind,
+    pub connected: bool,
     pub audio: [[f32; 2]; BLOCK_FRAMES],
     pub poly_channels: u8,
     pub poly: [[f32; BLOCK_FRAMES]; MAX_POLY],
@@ -151,6 +152,7 @@ impl SignalBuffer {
     pub const fn new(kind: PortKind) -> Self {
         Self {
             kind,
+            connected: false,
             audio: [[0.0; 2]; BLOCK_FRAMES],
             poly_channels: 1,
             poly: [[0.0; BLOCK_FRAMES]; MAX_POLY],
@@ -160,14 +162,21 @@ impl SignalBuffer {
 
     #[inline]
     pub fn clear(&mut self) {
-        for frame in &mut self.audio {
+        self.clear_frames(BLOCK_FRAMES);
+    }
+
+    #[inline]
+    pub fn clear_frames(&mut self, frames: usize) {
+        let n = frames.min(BLOCK_FRAMES);
+        for frame in &mut self.audio[..n] {
             *frame = [0.0, 0.0];
         }
         for ch in &mut self.poly {
-            for sample in ch {
+            for sample in &mut ch[..n] {
                 *sample = 0.0;
             }
         }
+        self.connected = false;
         self.poly_channels = 1;
         self.midi.clear();
     }
@@ -223,17 +232,25 @@ impl SignalBuffer {
     /// Mix incoming signal from source into self with given attenuation factor.
     #[inline]
     pub fn mix_from(&mut self, src: &SignalBuffer, attenuation: f32) {
+        self.mix_from_frames(src, attenuation, BLOCK_FRAMES);
+    }
+
+    /// Mix `frames` (`<= BLOCK_FRAMES`) of incoming signal from `src` with `attenuation`.
+    #[inline]
+    pub fn mix_from_frames(&mut self, src: &SignalBuffer, attenuation: f32, frames: usize) {
+        self.connected = true;
+        let n = frames.min(BLOCK_FRAMES);
         match self.kind {
             PortKind::Audio => match src.kind {
                 PortKind::Audio => {
-                    for f in 0..BLOCK_FRAMES {
+                    for f in 0..n {
                         self.audio[f][0] += src.audio[f][0] * attenuation;
                         self.audio[f][1] += src.audio[f][1] * attenuation;
                     }
                 }
                 PortKind::PitchCv | PortKind::ModCv | PortKind::Gate => {
                     // CV to Audio conversion: 5V Eurorack maps to 1.0 full-scale
-                    for f in 0..BLOCK_FRAMES {
+                    for f in 0..n {
                         let val = src.get_cv(0, f) * (1.0 / 5.0) * attenuation;
                         self.audio[f][0] += val;
                         self.audio[f][1] += val;
@@ -246,7 +263,7 @@ impl SignalBuffer {
                     let max_ch = (self.poly_channels as usize).max(src.poly_channels as usize);
                     self.poly_channels = clamp(max_ch as f32, 1.0, MAX_POLY as f32) as u8;
                     for ch in 0..max_ch {
-                        for f in 0..BLOCK_FRAMES {
+                        for f in 0..n {
                             let val = src.get_cv(ch, f) * attenuation;
                             self.poly[ch][f] += val;
                         }
@@ -254,7 +271,7 @@ impl SignalBuffer {
                 }
                 PortKind::Audio => {
                     // Audio to CV: 1.0 full-scale maps to 5V Eurorack
-                    for f in 0..BLOCK_FRAMES {
+                    for f in 0..n {
                         let mono = (src.audio[f][0] + src.audio[f][1]) * 0.5 * 5.0 * attenuation;
                         self.poly[0][f] += mono;
                     }
@@ -274,13 +291,20 @@ impl SignalBuffer {
     /// Soft limit buffers to prevent NaN and explosive feedback runaway.
     #[inline]
     pub fn soft_limit(&mut self) {
-        for frame in &mut self.audio {
+        self.soft_limit_frames(BLOCK_FRAMES);
+    }
+
+    /// Soft limit the first `frames` (`<= BLOCK_FRAMES`) of buffers.
+    #[inline]
+    pub fn soft_limit_frames(&mut self, frames: usize) {
+        let n = frames.min(BLOCK_FRAMES);
+        for frame in &mut self.audio[..n] {
             frame[0] = soft_clip(frame[0]);
             frame[1] = soft_clip(frame[1]);
         }
         let ch_count = (self.poly_channels as usize).min(MAX_POLY);
         for ch in 0..ch_count {
-            for f in 0..BLOCK_FRAMES {
+            for f in 0..n {
                 let v = self.poly[ch][f];
                 if v.is_nan() || v.is_infinite() {
                     self.poly[ch][f] = 0.0;

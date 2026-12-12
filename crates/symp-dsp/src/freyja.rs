@@ -523,9 +523,10 @@ impl AdsrEnv {
         match self.stage {
             0 => 0.0,
             1 => {
+                // Concave analog RC attack (target = 1.25 asymptotic curve for snappy transients)
                 let tau = (spec.attack_s.max(0.001) * sr).max(1.0);
-                let coeff = 1.0 - (-2.2 / tau).exp();
-                self.level += coeff * (1.05 - self.level);
+                let coeff = 1.0 - (-1.61 / tau).exp();
+                self.level += coeff * (1.25 - self.level);
                 if self.level >= 1.0 {
                     self.level = 1.0;
                     self.stage = 2;
@@ -534,7 +535,7 @@ impl AdsrEnv {
             }
             2 => {
                 let tau = (spec.decay_s.max(0.001) * sr).max(1.0);
-                let coeff = 1.0 - (-3.0 / tau).exp();
+                let coeff = 1.0 - (-3.2 / tau).exp();
                 let sus = spec.sustain.clamp(0.0, 1.0);
                 self.level += coeff * (sus - self.level);
                 if (self.level - sus).abs() < 1e-4 {
@@ -1808,10 +1809,23 @@ impl SympFreyjaEngine {
         };
 
         let unison_scale = 1.0 / (self.preset.unison.max(1) as f32).sqrt();
+        // Deterministic per-voice analog component variance (±4 cents, ±3% cutoff, ±0.28 stereo pan)
+        const VOICE_SLOP_CENTS: [f32; 16] = [
+            -3.8, 3.4, -2.2, 3.9, -3.1, 1.8, -1.2, 2.7,
+            -2.9, 2.1, -3.5, 3.2, -1.6, 2.5, -0.9, 1.4,
+        ];
+        const VOICE_CUT_SLOP: [f32; 16] = [
+            -0.028, 0.024, -0.016, 0.030, -0.022, 0.014, 0.026, -0.020,
+            0.018, -0.025, 0.029, -0.012, 0.021, -0.019, 0.015, -0.027,
+        ];
+        const VOICE_PAN_SLOP: [f32; 16] = [
+            -0.28, 0.28, -0.22, 0.22, -0.16, 0.16, -0.10, 0.10,
+            -0.25, 0.25, -0.19, 0.19, -0.13, 0.13, -0.07, 0.07,
+        ];
         let mut sum_l = 0.0_f32;
         let mut sum_r = 0.0_f32;
 
-        for voice in self.voices.iter_mut() {
+        for (v_idx, voice) in self.voices.iter_mut().enumerate() {
             if !voice.active || voice.sleep_gate.is_asleep() {
                 voice.active = false;
                 continue;
@@ -1886,7 +1900,9 @@ impl SympFreyjaEngine {
             }
 
             let tuned_hz = self.tuning.note_to_hz_f32(voice.current_note);
-            let pitch_off_st = voice.detune_st + self.pitch_bend_st + voice.mpe_pitch_offset;
+            let slop_st = VOICE_SLOP_CENTS[v_idx & 15] * 0.01;
+            let pitch_off_st =
+                voice.detune_st + slop_st + self.pitch_bend_st + voice.mpe_pitch_offset;
             let base_hz = if pitch_off_st.abs() > 1e-6 {
                 tuned_hz * 2.0_f32.powf(pitch_off_st / 12.0)
             } else {
@@ -1920,30 +1936,35 @@ impl SympFreyjaEngine {
                 }
             }
 
-            // Filter 1
+            // Filter 1 (with subtle CP3/OTA even-harmonic pre-filter warmth & per-voice cutoff slop)
+            let cut_slop = 1.0 + VOICE_CUT_SLOP[v_idx & 15];
+            let f1_pre = f1_in * 0.62;
+            let f1_warm = fast_tanh(f1_pre + 0.07 * f1_pre * f1_pre);
             let mpe_cut_oct = voice.mpe_pressure * 1.5 + voice.mpe_timbre * 1.25;
             let f1_oct_mod =
                 (self.preset.fil1.env_amount * e2 + f1_cut_mod) * 4.5
                 + self.preset.fil1.kbd_follow * (voice.current_note - 60.0) / 12.0
                 + mpe_cut_oct;
-            let f1_cut = (base_fil1_cut * 2.0_f32.powf(f1_oct_mod.clamp(-6.0, 6.0)))
+            let f1_cut = (base_fil1_cut * cut_slop * 2.0_f32.powf(f1_oct_mod.clamp(-6.0, 6.0)))
                 .clamp(25.0, sr * 0.43);
             let f1_res = (self.preset.fil1.reso + f1_res_mod).clamp(0.0, 0.96);
-            let f1_out = voice.fil1.process(f1_in * 0.55, &self.preset.fil1, f1_cut, f1_res, sr);
+            let f1_out = voice.fil1.process(f1_warm, &self.preset.fil1, f1_cut, f1_res, sr);
 
             if self.preset.fil1_to_fil2 {
                 f2_in += f1_out;
             }
 
-            // Filter 2
+            // Filter 2 (with subtle pre-filter warmth & per-voice cutoff slop)
+            let f2_pre = f2_in * 0.62;
+            let f2_warm = fast_tanh(f2_pre + 0.07 * f2_pre * f2_pre);
             let f2_oct_mod =
                 (self.preset.fil2.env_amount * e2 + f2_cut_mod) * 4.5
                 + self.preset.fil2.kbd_follow * (voice.current_note - 60.0) / 12.0
                 + mpe_cut_oct;
-            let f2_cut = (base_fil2_cut * 2.0_f32.powf(f2_oct_mod.clamp(-6.0, 6.0)))
+            let f2_cut = (base_fil2_cut * cut_slop * 2.0_f32.powf(f2_oct_mod.clamp(-6.0, 6.0)))
                 .clamp(25.0, sr * 0.43);
             let f2_res = (self.preset.fil2.reso + f2_res_mod).clamp(0.0, 0.96);
-            let f2_out = voice.fil2.process(f2_in * 0.55, &self.preset.fil2, f2_cut, f2_res, sr);
+            let f2_out = voice.fil2.process(f2_warm, &self.preset.fil2, f2_cut, f2_res, sr);
 
             let mut v_sig = 0.0_f32;
             if self.preset.fil1_to_amp {
@@ -1969,14 +1990,20 @@ impl SympFreyjaEngine {
             } else if out_sample.abs() > voice.sleep_gate.threshold() {
                 voice.sleep_gate.wake();
             }
-            let pan = (self.preset.amp_pan + voice.pan_offset + pan_mod).clamp(-1.0, 1.0);
+            let natural_pan = if self.preset.unison <= 1 {
+                VOICE_PAN_SLOP[v_idx & 15]
+            } else {
+                0.0
+            };
+            let pan =
+                (self.preset.amp_pan + voice.pan_offset + natural_pan + pan_mod).clamp(-1.0, 1.0);
             let angle = (pan + 1.0) * 0.25 * PI;
             sum_l += out_sample * angle.cos();
             sum_r += out_sample * angle.sin();
         }
 
-        let mut l = sum_l * 0.48;
-        let mut r = sum_r * 0.48;
+        let mut l = sum_l * 0.72;
+        let mut r = sum_r * 0.72;
 
         // Stage 1: ADAA1 Distortion
         if self.preset.dist_on && self.preset.dist_mix > 0.001 {
@@ -3245,5 +3272,44 @@ mod tests {
             max_diff > 0.05,
             "MPE targeting note 60 must audibly change output (max_diff={max_diff})"
         );
+    }
+
+    #[test]
+    fn freyja_punch_loudness_crest_and_stereo_width_calibrated() {
+        let sr = 48_000.0_f32;
+        let mut eng = Box::new(SympFreyjaEngine::new(sr));
+        eng.load_preset(0);
+        eng.reset();
+        let chord = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.9 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 64, velocity: 0.85 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.85 } },
+        ];
+        let mut l = vec![0.0_f32; 12_000];
+        let mut r = vec![0.0_f32; 12_000];
+        crate::tests::assert_zero_allocs("freyja_punch", || {
+            eng.process(&chord, &mut l, &mut r);
+        });
+        let mut sum_sq = 0.0_f64;
+        let mut peak = 0.0_f32;
+        let mut side_sq = 0.0_f64;
+        let mut mid_sq = 0.0_f64;
+        for (&sl, &sr_s) in l.iter().zip(r.iter()) {
+            assert!(sl.is_finite() && sr_s.is_finite());
+            peak = peak.max(sl.abs()).max(sr_s.abs());
+            sum_sq += (sl * sl + sr_s * sr_s) as f64;
+            let m = 0.5 * (sl + sr_s) as f64;
+            let s = 0.5 * (sl - sr_s) as f64;
+            mid_sq += m * m;
+            side_sq += s * s;
+        }
+        let rms = (sum_sq / (2.0 * l.len() as f64)).sqrt() as f32;
+        let rms_db = 20.0 * rms.max(1e-9).log10();
+        let crest_db = 20.0 * (peak / rms.max(1e-9)).log10();
+        let width = (side_sq / mid_sq.max(1e-12)).sqrt();
+        assert!(peak <= 1.0, "Freyja peak exceeded 1.0: {peak}");
+        assert!(rms_db > -22.0 && rms_db < -6.0, "Freyja RMS out of calibrated range: {rms_db:.2} dBFS");
+        assert!(crest_db > 3.0, "Freyja crest factor too flat: {crest_db:.2} dB");
+        assert!(width > 0.05, "Freyja poly chord should have stereo width, got {width:.4}");
     }
 }

@@ -149,6 +149,9 @@ impl Module for TuringQuantizer {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.lock_prob = value.clamp(0.0, 1.0),
             1 => self.scale = value.clamp(0.0, 5.0) as u8,
@@ -166,11 +169,16 @@ impl Module for TuringQuantizer {
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.len() < 3 {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
-        for f in 0..BLOCK_FRAMES {
+        for f in 0..n {
             let clk_in = if !inputs.is_empty() {
                 inputs[0].get_cv(0, f)
             } else {
@@ -350,6 +358,9 @@ impl Module for SampleAndHoldSlew {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.is_pink = value >= 0.5,
             1 => self.rise_ms = value.clamp(0.1, 5000.0),
@@ -368,14 +379,19 @@ impl Module for SampleAndHoldSlew {
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.len() < 3 {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
         let has_signal = !inputs.is_empty();
         let has_trigger = inputs.len() > 1;
 
-        for f in 0..BLOCK_FRAMES {
+        for f in 0..n {
             let noise = self.next_noise() * 5.0;
 
             let in_sig = if has_signal {

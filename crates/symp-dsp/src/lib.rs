@@ -11,6 +11,7 @@ pub mod no_std_math;
 
 pub mod acoustic_v2;
 pub mod analog;
+pub mod apex;
 pub mod band;
 pub mod body_ir;
 pub mod bow;
@@ -83,6 +84,10 @@ pub use analog::{
     MonoDOscSpec, MonoDPreset, MonoDWave, Poly5Preset, Poly5Revision, Poly5Wave, Poly60ChorusMode,
     Poly60HpfMode, Poly60Preset, SympMonoDEngine, SympPoly5Engine, SympPoly60Engine,
     TransistorLadder,
+};
+pub use apex::{
+    ApexFilterModel, ApexOscAWave, ApexOscBMode, ApexPreset, SympApexEngine, APEX_FACTORY_PRESETS,
+    APEX_MAX_VOICES, APEX_PARAM_COUNT, APEX_PARAM_SPECS, APEX_PRESET_COUNT,
 };
 pub use band::{
     BandMidiEvent, BandMidiKind, BandParams, BandStems, BandStyle, LeadMode, PhraseMode,
@@ -180,7 +185,10 @@ pub use modal_physics::{
     CollideParams, CollidePreset, CollideScale, CouplingMode, ModalBodyModel, ResonatorParams,
     ResonatorPreset, SympCollideEngine, SympResonatorEngine,
 };
-pub use primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
+pub use primitives::{
+    Adaa1Tanh, Adaa2Tanh, CytomicSvf, MacroBank, MacroRoute, MsegEnv, MsegPoint, PlateReverb,
+    PolyBlepOsc, SrDcBlocker, SvfMode, MACRO_BANK_COUNT, MACRO_BANK_MAX_ROUTES, MSEG_MAX_POINTS,
+};
 pub use sax::{SaxEngine, SaxProfile, SaxVoice};
 pub use semimod::*;
 pub use simd_core::{

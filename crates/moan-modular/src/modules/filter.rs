@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! LadderVcf and StateVariableVcf modules for EuropaRack.
+//! LadderVcf (TPT ZDF 4-pole with per-stage tanh) and StateVariableVcf (SimdCytomicSvf4) modules.
+
+use symp_dsp::simd_core::{F32x4, SimdCytomicSvf4};
 
 use crate::math::{cv_to_freq, soft_clip, tan, PI};
 use crate::modules::{Module, ModuleKind, PortDesc};
@@ -8,10 +10,10 @@ use crate::signal::{PortKind, SignalBuffer, BLOCK_FRAMES, MAX_POLY, RATE};
 pub struct LadderVcf {
     cutoff_hz: f32,
     resonance: f32, // 0.0..1.0
-    drive: f32,     // 1.0..4.0
+    drive: f32,     // 0.5..4.0
     cutoff_attenuverter: f32,
     res_attenuverter: f32,
-    // 4 poles per channel, stereo left & right
+    // 4 TPT integrator states per stereo channel, per poly voice
     s: [[[f32; 4]; 2]; MAX_POLY],
 }
 
@@ -87,6 +89,9 @@ impl Module for LadderVcf {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.cutoff_hz = value.clamp(20.0, 20_000.0),
             1 => self.resonance = value.clamp(0.0, 1.0),
@@ -102,19 +107,25 @@ impl Module for LadderVcf {
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.is_empty() {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
-        let poly_ch = if !inputs.is_empty() {
-            inputs[0].poly_channels.clamp(1, MAX_POLY as u8) as usize
-        } else {
-            1
-        };
+        let poly_ch = inputs
+            .iter()
+            .map(|b| if b.connected { b.poly_channels } else { 1 })
+            .max()
+            .unwrap_or(1)
+            .clamp(1, MAX_POLY as u8) as usize;
         outputs[0].poly_channels = poly_ch as u8;
 
         for ch in 0..poly_ch {
-            for f in 0..BLOCK_FRAMES {
+            for f in 0..n {
                 let in_audio = if !inputs.is_empty() {
                     inputs[0].get_audio(f)
                 } else {
@@ -132,12 +143,15 @@ impl Module for LadderVcf {
                 };
 
                 let effective_cutoff =
-                    (self.cutoff_hz * cv_to_freq(cutoff_mod) / 261.6256).clamp(20.0, 20_000.0);
+                    (self.cutoff_hz * cv_to_freq(cutoff_mod) / 261.6256).clamp(20.0, (RATE as f32) * 0.44);
                 let effective_res = (self.resonance + res_mod).clamp(0.0, 0.99);
 
-                // Moog 4-pole normalized coefficient
-                let wc = (2.0 * PI * effective_cutoff / (RATE as f32)).clamp(0.001, 0.9);
-                let g = (wc * 0.5).clamp(0.001, 0.95);
+                // TPT ZDF 4-pole transistor ladder coefficients
+                let g = tan(PI * effective_cutoff / (RATE as f32)).clamp(0.0005, 3.0);
+                let g1 = g / (1.0 + g);
+                let g2 = g1 * g1;
+                let g3 = g2 * g1;
+                let g4 = g2 * g2;
                 let k = 4.0 * effective_res;
 
                 let mut out_stereo = [0.0f32; 2];
@@ -146,23 +160,23 @@ impl Module for LadderVcf {
                     let x = soft_clip(in_audio[c] * self.drive);
                     let s = &mut self.s[ch][c];
 
-                    // Tanh saturation in feedback
-                    let feedback = soft_clip(s[3] * k);
-                    let u = x - feedback;
+                    // Zero-delay-feedback estimate from the 4 integrator states
+                    let big_s = g3 * s[0] + g2 * s[1] + g1 * s[2] + s[3];
+                    let u = (x - k * soft_clip(big_s)) / (1.0 + k * g4);
 
-                    let y0 = s[0] + g * (u - s[0]);
-                    s[0] = y0 + g * (u - s[0]);
+                    // 4 cascaded TPT 1-pole stages with per-stage tanh saturation
+                    let mut sig = soft_clip(u);
+                    for stage in 0..4 {
+                        let v = g1 * (sig - s[stage]);
+                        let y = soft_clip(v + s[stage]);
+                        s[stage] = y + v;
+                        if !s[stage].is_finite() {
+                            s[stage] = 0.0;
+                        }
+                        sig = y;
+                    }
 
-                    let y1 = s[1] + g * (y0 - s[1]);
-                    s[1] = y1 + g * (y0 - s[1]);
-
-                    let y2 = s[2] + g * (y1 - s[2]);
-                    s[2] = y2 + g * (y1 - s[2]);
-
-                    let y3 = s[3] + g * (y2 - s[3]);
-                    s[3] = y3 + g * (y2 - s[3]);
-
-                    out_stereo[c] = soft_clip(y3);
+                    out_stereo[c] = soft_clip(sig);
                 }
 
                 if ch == 0 {
@@ -177,8 +191,8 @@ impl Module for LadderVcf {
 pub struct StateVariableVcf {
     cutoff_hz: f32,
     res_q: f32,
-    ic1eq: [[f32; 2]; MAX_POLY],
-    ic2eq: [[f32; 2]; MAX_POLY],
+    // 8 x 4-wide SIMD Cytomic SVF banks = 32 lanes = 16 stereo voices (L0, R0, L1, R1 per bank)
+    svf_simd: [SimdCytomicSvf4; 8],
 }
 
 impl Default for StateVariableVcf {
@@ -188,12 +202,11 @@ impl Default for StateVariableVcf {
 }
 
 impl StateVariableVcf {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             cutoff_hz: 2000.0,
             res_q: 1.0,
-            ic1eq: [[0.0; 2]; MAX_POLY],
-            ic2eq: [[0.0; 2]; MAX_POLY],
+            svf_simd: [SimdCytomicSvf4::new(); 8],
         }
     }
 }
@@ -265,6 +278,9 @@ impl Module for StateVariableVcf {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.cutoff_hz = value.clamp(20.0, 20_000.0),
             1 => self.res_q = value.clamp(0.5, 10.0),
@@ -273,88 +289,104 @@ impl Module for StateVariableVcf {
     }
 
     fn reset(&mut self) {
-        self.ic1eq = [[0.0; 2]; MAX_POLY];
-        self.ic2eq = [[0.0; 2]; MAX_POLY];
+        for svf in &mut self.svf_simd {
+            svf.clear();
+        }
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.len() < 4 {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
-        let poly_ch = if !inputs.is_empty() {
-            inputs[0].poly_channels.clamp(1, MAX_POLY as u8) as usize
-        } else {
-            1
-        };
+        let poly_ch = inputs
+            .iter()
+            .map(|b| if b.connected { b.poly_channels } else { 1 })
+            .max()
+            .unwrap_or(1)
+            .clamp(1, MAX_POLY as u8) as usize;
 
         for out in outputs.iter_mut() {
             out.poly_channels = poly_ch as u8;
         }
 
-        for ch in 0..poly_ch {
-            for f in 0..BLOCK_FRAMES {
+        let pairs = (poly_ch + 1) / 2;
+        for pair in 0..pairs {
+            let ch0 = pair * 2;
+            let ch1 = (pair * 2 + 1).min(poly_ch - 1);
+            let svf = &mut self.svf_simd[pair];
+
+            for f in 0..n {
                 let in_audio = if !inputs.is_empty() {
                     inputs[0].get_audio(f)
                 } else {
                     [0.0, 0.0]
                 };
-                let cutoff_mod = if inputs.len() > 1 {
-                    inputs[1].get_cv(ch, f)
+
+                let cutoff_mod0 = if inputs.len() > 1 {
+                    inputs[1].get_cv(ch0, f)
                 } else {
                     0.0
                 };
-                let q_mod = if inputs.len() > 2 {
-                    inputs[2].get_cv(ch, f) * 0.2
+                let q_mod0 = if inputs.len() > 2 {
+                    inputs[2].get_cv(ch0, f) * 0.2
                 } else {
                     0.0
                 };
+                let fc0 = (self.cutoff_hz * cv_to_freq(cutoff_mod0) / 261.6256).clamp(20.0, 20_000.0);
+                let q0 = (self.res_q + q_mod0).clamp(0.5, 18.0);
 
-                let effective_cutoff =
-                    (self.cutoff_hz * cv_to_freq(cutoff_mod) / 261.6256).clamp(20.0, 20_000.0);
-                let q = (self.res_q + q_mod).clamp(0.5, 20.0);
+                let cutoff_mod1 = if inputs.len() > 1 {
+                    inputs[1].get_cv(ch1, f)
+                } else {
+                    0.0
+                };
+                let q_mod1 = if inputs.len() > 2 {
+                    inputs[2].get_cv(ch1, f) * 0.2
+                } else {
+                    0.0
+                };
+                let fc1 = (self.cutoff_hz * cv_to_freq(cutoff_mod1) / 261.6256).clamp(20.0, 20_000.0);
+                let q1 = (self.res_q + q_mod1).clamp(0.5, 18.0);
 
-                let g = tan(PI * effective_cutoff / (RATE as f32)).clamp(0.0001, 10.0);
-                let k = 1.0 / q;
-                let a1 = 1.0 / (1.0 + g * (g + k));
-                let a2 = g * a1;
-                let a3 = g * a2;
+                svf.set_params([fc0, fc0, fc1, fc1], [q0, q0, q1, q1], RATE as f32);
+                let x = F32x4::from_array([in_audio[0], in_audio[1], in_audio[0], in_audio[1]]);
+                let (lp_v, bp_v, hp_v) = svf.process_all(x);
+                let notch_v = hp_v + lp_v;
 
-                let mut lp = [0.0f32; 2];
-                let mut bp = [0.0f32; 2];
-                let mut hp = [0.0f32; 2];
-                let mut notch = [0.0f32; 2];
+                let lp_a = lp_v.to_array();
+                let bp_a = bp_v.to_array();
+                let hp_a = hp_v.to_array();
+                let no_a = notch_v.to_array();
 
-                for c in 0..2 {
-                    let v0 = in_audio[c];
-                    let v1 = a1 * self.ic1eq[ch][c] + a2 * (v0 - self.ic2eq[ch][c]);
-                    let v2 = self.ic2eq[ch][c] + a3 * self.ic1eq[ch][c] + a2 * a2 * (v0 - self.ic2eq[ch][c]);
+                let lp0 = [soft_clip(lp_a[0]), soft_clip(lp_a[1])];
+                let bp0 = [soft_clip(bp_a[0]), soft_clip(bp_a[1])];
+                let hp0 = [soft_clip(hp_a[0]), soft_clip(hp_a[1])];
+                let no0 = [soft_clip(no_a[0]), soft_clip(no_a[1])];
 
-                    let hp_val = v0 - k * v1 - v2;
-                    let bp_val = v1;
-                    let lp_val = v2;
-                    let notch_val = hp_val + lp_val;
-
-                    self.ic1eq[ch][c] = 2.0 * v1 - self.ic1eq[ch][c];
-                    self.ic2eq[ch][c] = 2.0 * v2 - self.ic2eq[ch][c];
-
-                    lp[c] = soft_clip(lp_val);
-                    bp[c] = soft_clip(bp_val);
-                    hp[c] = soft_clip(hp_val);
-                    notch[c] = soft_clip(notch_val);
+                if ch0 == 0 {
+                    outputs[0].set_audio(f, lp0);
+                    outputs[1].set_audio(f, bp0);
+                    outputs[2].set_audio(f, hp0);
+                    outputs[3].set_audio(f, no0);
                 }
+                outputs[0].set_cv(ch0, f, lp0[0] * 5.0);
+                outputs[1].set_cv(ch0, f, bp0[0] * 5.0);
+                outputs[2].set_cv(ch0, f, hp0[0] * 5.0);
+                outputs[3].set_cv(ch0, f, no0[0] * 5.0);
 
-                if ch == 0 {
-                    outputs[0].set_audio(f, lp);
-                    outputs[1].set_audio(f, bp);
-                    outputs[2].set_audio(f, hp);
-                    outputs[3].set_audio(f, notch);
+                if ch0 != pair * 2 + 1 && pair * 2 + 1 < poly_ch {
+                    let c1 = pair * 2 + 1;
+                    outputs[0].set_cv(c1, f, soft_clip(lp_a[2]) * 5.0);
+                    outputs[1].set_cv(c1, f, soft_clip(bp_a[2]) * 5.0);
+                    outputs[2].set_cv(c1, f, soft_clip(hp_a[2]) * 5.0);
+                    outputs[3].set_cv(c1, f, soft_clip(no_a[2]) * 5.0);
                 }
-
-                outputs[0].set_cv(ch, f, lp[0] * 5.0);
-                outputs[1].set_cv(ch, f, bp[0] * 5.0);
-                outputs[2].set_cv(ch, f, hp[0] * 5.0);
-                outputs[3].set_cv(ch, f, notch[0] * 5.0);
             }
         }
     }

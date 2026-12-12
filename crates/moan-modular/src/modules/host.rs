@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! BidulePluginHost module for EuropaRack.
+//! ModularPluginHost module for EuropaRack.
 
 use crate::math::soft_clip;
 use crate::modules::{Module, ModuleKind, PortDesc};
@@ -12,7 +12,7 @@ pub enum PluginFormat {
     Vst3 = 1,
 }
 
-pub struct BidulePluginHost {
+pub struct ModularPluginHost {
     plugin_path: [u8; 64],
     plugin_path_len: usize,
     format: PluginFormat,
@@ -21,13 +21,13 @@ pub struct BidulePluginHost {
     bypass: bool,
 }
 
-impl Default for BidulePluginHost {
+impl Default for ModularPluginHost {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl BidulePluginHost {
+impl ModularPluginHost {
     pub const fn new() -> Self {
         Self {
             plugin_path: [0; 64],
@@ -110,9 +110,9 @@ const HOST_OUTPUTS: [PortDesc; 1] = [PortDesc {
     kind: PortKind::Audio,
 }];
 
-impl Module for BidulePluginHost {
+impl Module for ModularPluginHost {
     fn kind(&self) -> ModuleKind {
-        ModuleKind::BidulePluginHost
+        ModuleKind::ModularPluginHost
     }
 
     fn inputs(&self) -> &[PortDesc] {
@@ -143,6 +143,9 @@ impl Module for BidulePluginHost {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0..=7 => self.params[index] = value.clamp(0.0, 1.0),
             8 => self.wet_dry = value.clamp(0.0, 1.0),
@@ -154,11 +157,16 @@ impl Module for BidulePluginHost {
     fn reset(&mut self) {}
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.is_empty() {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
-        for f in 0..BLOCK_FRAMES {
+        for f in 0..n {
             let in_audio = if !inputs.is_empty() {
                 inputs[0].get_audio(f)
             } else {
@@ -171,10 +179,6 @@ impl Module for BidulePluginHost {
                 continue;
             }
 
-            // Staged processor emulation:
-            // Param 0 = Gain (0..2.0)
-            // Param 1 = Pan (-1..+1)
-            // Param 2 = Drive
             let p0_mod = if inputs.len() > 1 {
                 inputs[1].get_cv(0, f) * 0.1
             } else {

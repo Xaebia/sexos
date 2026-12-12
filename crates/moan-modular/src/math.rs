@@ -140,6 +140,48 @@ pub fn tanh(x: f32) -> f32 {
 }
 
 #[inline]
+pub fn exact_tanh(x: f32) -> f32 {
+    #[allow(unused_imports)]
+    use symp_dsp::no_std_math::FloatExt;
+    x.tanh()
+}
+
+#[inline]
+pub fn exp(x: f32) -> f32 {
+    #[allow(unused_imports)]
+    use symp_dsp::no_std_math::FloatExt;
+    x.exp()
+}
+
+#[inline]
+pub fn ln(x: f32) -> f32 {
+    #[allow(unused_imports)]
+    use symp_dsp::no_std_math::FloatExt;
+    x.ln()
+}
+
+#[inline]
+pub fn ln_1p(x: f32) -> f32 {
+    #[allow(unused_imports)]
+    use symp_dsp::no_std_math::FloatExt;
+    x.ln_1p()
+}
+
+#[inline]
+pub fn powf(base: f32, e: f32) -> f32 {
+    #[allow(unused_imports)]
+    use symp_dsp::no_std_math::FloatExt;
+    base.powf(e)
+}
+
+#[inline]
+pub fn round(x: f32) -> f32 {
+    #[allow(unused_imports)]
+    use symp_dsp::no_std_math::FloatExt;
+    x.round()
+}
+
+#[inline]
 pub fn cv_to_freq(pitch_cv: f32) -> f32 {
     // 0.0V = C4 = 261.6256 Hz (1V / octave)
     C4_HZ * exp2(pitch_cv)

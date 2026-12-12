@@ -225,12 +225,9 @@ fn encode_node(node: &ModuleNode, out: &mut Vec<u8>) -> Result<(), Error> {
         out.extend_from_slice(&val.to_le_bytes());
     }
 
-    // Module-specific extras
-    if node.kind == ModuleKind::BidulePluginHost {
-        let host = match node.module.kind() {
-            ModuleKind::BidulePluginHost => true,
-            _ => false,
-        };
+    // Module-specific extras (preserve binary tag 18 compatibility)
+    if node.kind == ModuleKind::ModularPluginHost {
+        let host = matches!(node.module.kind(), ModuleKind::ModularPluginHost);
         if host {
             // Encode dummy byte for compatibility
             out.push(0);
@@ -273,7 +270,21 @@ fn decode_node(bytes: &[u8], mut cursor: usize) -> Result<(ModuleNode, usize), E
         15 => ModuleKind::SampleAndHoldSlew,
         16 => ModuleKind::MatrixMixer,
         17 => ModuleKind::StereoDelay,
-        18 => ModuleKind::BidulePluginHost,
+        18 => ModuleKind::ModularPluginHost,
+        19 => ModuleKind::ComplexDualOsc,
+        20 => ModuleKind::DualVactrolLpg,
+        21 => ModuleKind::DualSlopeGen,
+        22 => ModuleKind::SourceOfUncertainty,
+        23 => ModuleKind::TouchplateSequencer,
+        24 => ModuleKind::AttenuverterOffset,
+        25 => ModuleKind::BooleanLogic,
+        26 => ModuleKind::StereoGranularReverb,
+        27 => ModuleKind::MacroOscillatorI,
+        28 => ModuleKind::MacroOscillatorII,
+        29 => ModuleKind::SympatheticModalResonator,
+        30 => ModuleKind::PhysicalVoiceExciter,
+        31 => ModuleKind::TextureGranularI,
+        32 => ModuleKind::TextureGranularII,
         _ => return Err(Error::CorruptData),
     };
 
@@ -314,7 +325,7 @@ fn decode_node(bytes: &[u8], mut cursor: usize) -> Result<(ModuleNode, usize), E
         module.set_param(p, val);
     }
 
-    if kind == ModuleKind::BidulePluginHost {
+    if kind == ModuleKind::ModularPluginHost {
         if bytes.len() < cursor + 1 {
             return Err(Error::CorruptData);
         }

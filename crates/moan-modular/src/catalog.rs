@@ -33,7 +33,7 @@ pub struct ModuleMetadata {
     pub outputs_count: usize,
 }
 
-pub const CATALOG: [ModuleMetadata; 19] = [
+pub const CATALOG: [ModuleMetadata; 33] = [
     ModuleMetadata {
         kind: ModuleKind::TrackIn,
         name: "Track In",
@@ -68,7 +68,7 @@ pub const CATALOG: [ModuleMetadata; 19] = [
         kind: ModuleKind::AnalogVco,
         name: "Analog VCO",
         category: ModuleCategory::Oscillator,
-        description: "PolyBLEP anti-aliased Saw, Pulse w/ PWM, Triangle, Sine, Lin FM and Hard Sync",
+        description: "SIMD PolyBLEP anti-aliased Saw, Pulse w/ PWM, Triangle, Sine, Lin FM and Hard Sync",
         tags: &["vco", "analog", "saw", "pulse", "pwm", "triangle", "sine", "fm", "polyblep"],
         hp_width: 12,
         inputs_count: 4,
@@ -79,7 +79,7 @@ pub const CATALOG: [ModuleMetadata; 19] = [
         name: "4-Op FM Synth",
         category: ModuleCategory::Oscillator,
         description: "4-operator phase-modulation synth voice with ratio, index, and feedback CVs",
-        tags: &["fm", "pm", "4-op", "dx7", "feedback", "carrier", "modulator"],
+        tags: &["fm", "pm", "4-op", "phase-mod", "feedback", "carrier", "modulator"],
         hp_width: 14,
         inputs_count: 4,
         outputs_count: 1,
@@ -88,18 +88,18 @@ pub const CATALOG: [ModuleMetadata; 19] = [
         kind: ModuleKind::ArielFormantCv,
         name: "Ariel Formant Vocal",
         category: ModuleCategory::Oscillator,
-        description: "Klattsch / Ariel Eurorack vocal module with Vowel X/Y morphing, Effort, Breath, and ARPABET stepping",
-        tags: &["vocal", "ariel", "klattsch", "formant", "vowel", "arpabet", "speech", "choir"],
+        description: "Klatt / Ariel Eurorack vocal module with Vowel X/Y morphing, Effort, Breath, and ARPABET stepping",
+        tags: &["vocal", "ariel", "klatt", "formant", "vowel", "arpabet", "speech", "choir"],
         hp_width: 16,
         inputs_count: 6,
         outputs_count: 2,
     },
     ModuleMetadata {
         kind: ModuleKind::LadderVcf,
-        name: "Moog Ladder VCF",
+        name: "Transistor Ladder VCF",
         category: ModuleCategory::Filter,
-        description: "4-pole 24dB/oct resonant lowpass ladder filter with drive and CV attenuverters",
-        tags: &["vcf", "filter", "ladder", "moog", "24db", "resonance", "drive"],
+        description: "4-pole 24dB/oct TPT ZDF resonant lowpass ladder filter with per-stage saturation and CV attenuverters",
+        tags: &["vcf", "filter", "ladder", "transistor", "24db", "resonance", "drive", "zdf"],
         hp_width: 10,
         inputs_count: 3,
         outputs_count: 1,
@@ -108,7 +108,7 @@ pub const CATALOG: [ModuleMetadata; 19] = [
         kind: ModuleKind::StateVariableVcf,
         name: "State Variable VCF",
         category: ModuleCategory::Filter,
-        description: "12dB/oct multi-mode filter with simultaneous LP, BP, HP, and Notch outputs",
+        description: "12dB/oct SIMD Cytomic ZDF multi-mode filter with simultaneous LP, BP, HP, and Notch outputs",
         tags: &["vcf", "filter", "svf", "multimode", "lowpass", "bandpass", "highpass", "notch"],
         hp_width: 10,
         inputs_count: 3,
@@ -126,10 +126,10 @@ pub const CATALOG: [ModuleMetadata; 19] = [
     },
     ModuleMetadata {
         kind: ModuleKind::Wavefolder,
-        name: "Buchla Wavefolder",
+        name: "West Coast Wavefolder",
         category: ModuleCategory::Amplifier,
-        description: "West-coast Buchla-style multi-stage wavefolder with asymmetry bias",
-        tags: &["wavefolder", "buchla", "west-coast", "harmonics", "distortion"],
+        description: "West-coast multi-stage wavefolder with ADAA1 anti-aliasing, 2x oversampling, and asymmetry bias",
+        tags: &["wavefolder", "west-coast", "adaa", "harmonics", "timbre"],
         hp_width: 8,
         inputs_count: 3,
         outputs_count: 1,
@@ -215,13 +215,153 @@ pub const CATALOG: [ModuleMetadata; 19] = [
         outputs_count: 1,
     },
     ModuleMetadata {
-        kind: ModuleKind::BidulePluginHost,
-        name: "Bidule Plugin Host",
+        kind: ModuleKind::ModularPluginHost,
+        name: "Modular Plugin Host",
         category: ModuleCategory::Host,
-        description: "Plogue Bidule / VCV Host slot storing plugin path, format (CLAP/VST3), and 8 CV parameters",
-        tags: &["host", "bidule", "vst3", "clap", "plugin", "moanplug"],
+        description: "Modular Patchbay Host slot storing plugin path, format (CLAP/VST3), and 8 CV parameters",
+        tags: &["host", "modular", "vst3", "clap", "plugin", "moanplug"],
         hp_width: 14,
         inputs_count: 9,
+        outputs_count: 1,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::ComplexDualOsc,
+        name: "Complex Dual Oscillator",
+        category: ModuleCategory::Oscillator,
+        description: "West Coast dual oscillator with Thru-Zero Linear FM, Exp FM, Symmetry, Wave Shape, Hard/Soft Sync, and Timbre Fold output",
+        tags: &["west-coast", "complex", "tzfm", "fm", "oscillator", "wavefold", "sync", "poly"],
+        hp_width: 18,
+        inputs_count: 6,
+        outputs_count: 3,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::DualVactrolLpg,
+        name: "Dual Vactrol LPG",
+        category: ModuleCategory::Amplifier,
+        description: "Dual-channel lowpass gate with nonlinear optocoupler LDR recovery memory, Lowpass/VCA/Both modes, Strike trigger, and LED telemetry",
+        tags: &["vactrol", "lpg", "west-coast", "optocoupler", "strike", "lowpass-gate"],
+        hp_width: 10,
+        inputs_count: 6,
+        outputs_count: 2,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::DualSlopeGen,
+        name: "Dual Slope Generator",
+        category: ModuleCategory::Modulator,
+        description: "Dual asymmetric universal slope generator with Log/Lin/Exp curve morph, Cycle, Slew, and End-of-Rise / End-of-Fall pulses",
+        tags: &["dusg", "slope", "west-coast", "envelope", "slew", "cycle", "eor", "eof"],
+        hp_width: 14,
+        inputs_count: 6,
+        outputs_count: 6,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::SourceOfUncertainty,
+        name: "Source of Uncertainty",
+        category: ModuleCategory::Modulator,
+        description: "West Coast stochastic generator with Fluctuating smooth random, Quantized (N+1) steps, Skewed S&H, and White/Pink noise",
+        tags: &["uncertainty", "random", "fluctuating", "quantized", "west-coast", "noise", "krell"],
+        hp_width: 14,
+        inputs_count: 3,
+        outputs_count: 5,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::TouchplateSequencer,
+        name: "Kinesthetic Touchplate Sequencer",
+        category: ModuleCategory::Sequencer,
+        description: "8/16-stage CV-addressable pressure, pitch, glide, and pulse-width touchplate sequencer",
+        tags: &["touchplate", "kinesthetic", "sequencer", "west-coast", "pressure", "pitch"],
+        hp_width: 20,
+        inputs_count: 3,
+        outputs_count: 4,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::AttenuverterOffset,
+        name: "Quad Attenuverter & Offset",
+        category: ModuleCategory::Utility,
+        description: "4-channel polar attenuverter (-2..+2) and DC offset (-10V..+10V) with cascaded mix bus",
+        tags: &["attenuverter", "offset", "cv", "mixer", "utility"],
+        hp_width: 8,
+        inputs_count: 4,
+        outputs_count: 5,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::BooleanLogic,
+        name: "Gate & Voltage Logic",
+        category: ModuleCategory::Utility,
+        description: "Dual-input gate and analog comparator providing AND, OR, XOR, NAND, Min, and Max outputs",
+        tags: &["logic", "boolean", "and", "or", "xor", "nand", "comparator", "utility"],
+        hp_width: 6,
+        inputs_count: 2,
+        outputs_count: 6,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::StereoGranularReverb,
+        name: "Stereo Granular Reverb",
+        category: ModuleCategory::Effect,
+        description: "Stereo time-domain granular diffuser feeding an 8-channel Hadamard FDN shimmer reverb with Freeze",
+        tags: &["reverb", "granular", "fdn", "hadamard", "shimmer", "freeze", "fx"],
+        hp_width: 12,
+        inputs_count: 4,
+        outputs_count: 1,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::MacroOscillatorI,
+        name: "Harmonic Macro Oscillator I",
+        category: ModuleCategory::Oscillator,
+        description: "16-algorithm synthesis oscillator (VA, Waveshaper, 2-Op FM, Formant, Additive, Wavetable, Chord, Vowel, Cloud, Swarm)",
+        tags: &["macro", "oscillator", "fm", "additive", "wavetable", "chord", "formant", "swarm"],
+        hp_width: 14,
+        inputs_count: 5,
+        outputs_count: 2,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::MacroOscillatorII,
+        name: "Dual-Engine Macro Oscillator II",
+        category: ModuleCategory::Oscillator,
+        description: "16 pitched and percussion/noise synthesis models with internal Strike LPG envelope and Main/Aux outputs",
+        tags: &["macro", "percussion", "kick", "snare", "hat", "modal", "strike", "lpg"],
+        hp_width: 12,
+        inputs_count: 5,
+        outputs_count: 2,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::SympatheticModalResonator,
+        name: "Sympathetic Modal Resonator",
+        category: ModuleCategory::Effect,
+        description: "4-voice polyphonic 64-mode SIMD modal resonator with sympathetic string/plate modes and strum exciter",
+        tags: &["modal", "resonator", "sympathetic", "simd", "physical", "pluck", "strum"],
+        hp_width: 14,
+        inputs_count: 5,
+        outputs_count: 2,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::PhysicalVoiceExciter,
+        name: "Bowed/Blown/Struck Physical Voice",
+        category: ModuleCategory::Oscillator,
+        description: "Coupled nonlinear bow friction, air-jet reed, and mallet strike exciter driving a dispersive waveguide and body resonator",
+        tags: &["physical", "bow", "blow", "strike", "waveguide", "dispersion", "acoustic"],
+        hp_width: 14,
+        inputs_count: 5,
+        outputs_count: 2,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::TextureGranularI,
+        name: "Texture Granular I",
+        category: ModuleCategory::Effect,
+        description: "4-second stereo circular buffer granular processor with 32 Hann-windowed grains, Freeze, Feedback, and Reverb",
+        tags: &["granular", "texture", "freeze", "grains", "cloud", "reverb", "fx"],
+        hp_width: 16,
+        inputs_count: 6,
+        outputs_count: 1,
+    },
+    ModuleMetadata {
+        kind: ModuleKind::TextureGranularII,
+        name: "Spectral Texture Granular II",
+        category: ModuleCategory::Effect,
+        description: "Dual-tap stereo granular delay and freezer with LoFi, Tape, and Crisp fidelity modes",
+        tags: &["granular", "delay", "tape", "lofi", "freezer", "fx"],
+        hp_width: 14,
+        inputs_count: 5,
         outputs_count: 1,
     },
 ];
@@ -301,7 +441,7 @@ fn to_ascii_lower(b: u8) -> u8 {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModuleFavorites {
-    mask: u32,
+    mask: u64,
 }
 
 impl ModuleFavorites {
@@ -310,7 +450,7 @@ impl ModuleFavorites {
     }
 
     pub fn set_favorite(&mut self, kind: ModuleKind, is_favorite: bool) {
-        let bit = 1u32 << (kind as u8);
+        let bit = 1u64 << (kind as u8);
         if is_favorite {
             self.mask |= bit;
         } else {
@@ -319,6 +459,6 @@ impl ModuleFavorites {
     }
 
     pub fn is_favorite(&self, kind: ModuleKind) -> bool {
-        (self.mask & (1u32 << (kind as u8))) != 0
+        (self.mask & (1u64 << (kind as u8))) != 0
     }
 }

@@ -30,7 +30,7 @@ use crate::no_std_math::{F64Ext, FloatExt};
 use core::f32::consts::TAU;
 use crate::no_std_math::OnceCell;
 
-use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
+use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument, TuningTable};
 
 use crate::primitives::SrDcBlocker;
 use crate::rng::DetRng;
@@ -1975,6 +1975,10 @@ struct Fm6ProVoice {
     lfo_delay_ramp: f32,
     /// Stereo pan (`-1.0..=1.0`).
     pan: f32,
+    /// Per-voice MPE expression state.
+    mpe_pressure: f32,
+    mpe_pitch_offset: f32,
+    mpe_timbre: f32,
 }
 
 impl Fm6ProVoice {
@@ -1997,6 +2001,9 @@ impl Fm6ProVoice {
             fb_hist: [0; 2],
             lfo_delay_ramp: 0.0,
             pan: 0.0,
+            mpe_pressure: 0.0,
+            mpe_pitch_offset: 0.0,
+            mpe_timbre: 0.0,
         }
     }
 
@@ -2026,6 +2033,9 @@ impl Fm6ProVoice {
         self.fb_hist = [0; 2];
         self.lfo_delay_ramp = 0.0;
         self.pan = 0.0;
+        self.mpe_pressure = 0.0;
+        self.mpe_pitch_offset = 0.0;
+        self.mpe_timbre = 0.0;
     }
 }
 
@@ -2060,6 +2070,7 @@ pub struct SympFm6ProEngine {
     sustain_pedal: bool,
     last_note: f32,
     voice_counter: u64,
+    tuning: TuningTable,
 
     // Global LFO
     lfo_phase: f32,
@@ -2109,6 +2120,7 @@ impl SympFm6ProEngine {
             sustain_pedal: false,
             last_note: 60.0,
             voice_counter: 0,
+            tuning: TuningTable::default(),
             lfo_phase: 0.0,
             lfo_sh_val: 0.0,
             rng: DetRng::new(0x5359_4D50_464D_3650),
@@ -2140,6 +2152,16 @@ impl SympFm6ProEngine {
         &self.patch
     }
 
+    /// Install a Scala `.scl` or custom 128-note microtuning table (zero-alloc, RT-safe).
+    pub fn set_tuning(&mut self, tuning: TuningTable) {
+        self.tuning = tuning;
+    }
+
+    /// Read the active 128-note microtuning table.
+    pub fn tuning(&self) -> &TuningTable {
+        &self.tuning
+    }
+
     /// Number of currently active (awake) polyphonic voices.
     pub fn active_voice_count(&self) -> usize {
         self.voices
@@ -2167,6 +2189,30 @@ impl SympFm6ProEngine {
             SympEventKind::NoteOff { note } => self.note_off(note),
             SympEventKind::PitchBend { semitones } => {
                 self.pitch_bend_st = semitones.clamp(-24.0, 24.0);
+            }
+            SympEventKind::PolyPressure { note, pressure } => {
+                let p = pressure.clamp(0.0, 1.0);
+                for v in &mut self.voices {
+                    if v.active && v.note == note {
+                        v.mpe_pressure = p;
+                    }
+                }
+            }
+            SympEventKind::NotePitchOffset { note, semitones } => {
+                let st = semitones.clamp(-48.0, 48.0);
+                for v in &mut self.voices {
+                    if v.active && v.note == note {
+                        v.mpe_pitch_offset = st;
+                    }
+                }
+            }
+            SympEventKind::NoteTimbre { note, value } => {
+                let t = value.clamp(-1.0, 1.0);
+                for v in &mut self.voices {
+                    if v.active && v.note == note {
+                        v.mpe_timbre = t;
+                    }
+                }
             }
             SympEventKind::ControlChange { cc, value } => {
                 let v = value.clamp(0.0, 1.0);
@@ -2199,7 +2245,6 @@ impl SympFm6ProEngine {
                 self.mod_wheel = self.mod_wheel.max(pressure.clamp(0.0, 1.0));
             }
             SympEventKind::ParamSet { .. } => {}
-            _ => {}
         }
     }
 
@@ -2238,6 +2283,9 @@ impl SympFm6ProEngine {
         let v = &mut self.voices[idx];
         v.active = true;
         v.sleep_gate.wake();
+        v.mpe_pressure = 0.0;
+        v.mpe_pitch_offset = 0.0;
+        v.mpe_timbre = 0.0;
         v.held = true;
         v.sustained = false;
         v.note = note;
@@ -2601,13 +2649,18 @@ impl SympInstrument for SympFm6ProEngine {
                 );
                 let peg_st = (peg_lv - 50.0) * (24.0 / 50.0) * self.pitch_eg_depth;
                 let lfo_st = lfo_val * pmd_eff * pms_st * v.lfo_delay_ramp;
-                let total_note = v.current_note
-                    + self.patch.transpose as f32
+                let tuned_hz = self.tuning.note_to_hz_f32(v.current_note);
+                let pitch_semi = self.patch.transpose as f32
                     + self.pitch_bend_st
+                    + v.mpe_pitch_offset
                     + self.fine_tune_cents * 0.01
                     + peg_st
                     + lfo_st;
-                let base_hz = midi_note_to_hz(total_note.clamp(-24.0, 144.0));
+                let base_hz = if pitch_semi.abs() > 1e-6 {
+                    tuned_hz * 2.0_f32.powf(pitch_semi / 12.0)
+                } else {
+                    tuned_hz
+                };
 
                 // Evaluate all 6 operators in reverse order (Op6 -> Op1)
                 let mut op_out = [0i32; 6];
@@ -2676,8 +2729,12 @@ impl SympInstrument for SympFm6ProEngine {
                     // Compute total log-domain attenuation (4.8 fixed point)
                     let mut eff_ol = op_patch.output_level as f32;
                     if !is_carrier {
-                        // Brightness macro boosts/cuts modulator output levels
-                        eff_ol = (eff_ol + self.brightness * 18.0).clamp(0.0, 99.0);
+                        // Brightness macro + per-voice MPE timbre/pressure modulate FM index
+                        eff_ol = (eff_ol
+                            + self.brightness * 18.0
+                            + v.mpe_timbre * 14.0
+                            + v.mpe_pressure * 10.0)
+                            .clamp(0.0, 99.0);
                     }
                     let ol_atten = level_99_to_atten_4_8(eff_ol);
                     let eg_atten = level_99_to_atten_4_8(eg_lv);
@@ -2723,7 +2780,8 @@ impl SympInstrument for SympFm6ProEngine {
                     }
                 }
 
-                let sample = (voice_sum as f32) * carrier_norm * 0.52;
+                let sample =
+                    (voice_sum as f32) * carrier_norm * 0.52 * (1.0 + v.mpe_pressure * 0.35);
                 if any_carrier_attacking {
                     v.sleep_gate.wake();
                 } else if all_carriers_releasing_or_silent {
@@ -3092,5 +3150,181 @@ mod tests {
         engine.process(&note_on, &mut l, &mut r);
         assert_eq!(engine.active_voice_count(), 1);
         assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected immediate wake on NoteOn");
+    }
+
+    fn estimate_fundamental_hz(samples: &[f32], sample_rate: f32) -> f32 {
+        let start = samples.len() / 4;
+        let mut crossings = 0usize;
+        let mut first_idx = None;
+        let mut last_idx = 0usize;
+        for i in (start + 1)..samples.len() {
+            if samples[i - 1] <= 0.0 && samples[i] > 0.0 {
+                if first_idx.is_none() {
+                    first_idx = Some(i);
+                } else {
+                    crossings += 1;
+                }
+                last_idx = i;
+            }
+        }
+        let first = first_idx.expect("expected zero crossings in steady-state signal");
+        assert!(crossings >= 4, "expected at least 4 cycles, got {crossings}");
+        let avg_period = (last_idx - first) as f32 / crossings as f32;
+        sample_rate / avg_period
+    }
+
+    #[test]
+    fn fm6_pro_scl_microtuning_shifts_pitch_accurately_zero_alloc() {
+        let sr = 48_000.0_f32;
+        let scl_ji = "\
+! 5-limit JI
+5-limit Just Intonation
+ 7
+ 9/8
+ 5/4
+ 4/3
+ 3/2
+ 5/3
+ 15/8
+ 2/1
+";
+        let ji_table = TuningTable::from_scl(scl_ji, 60, 261.62558).unwrap();
+
+        let render_note_hz = |tuning: Option<TuningTable>| -> f32 {
+            let mut engine = SympFm6ProEngine::new(sr);
+            let mut patch = *engine.current_patch();
+            patch.algorithm = 31; // All 6 operators are carriers (pure sine)
+            patch.feedback = 0;
+            patch.transpose = 0;
+            patch.lfo_pmd = 0;
+            patch.lfo_amd = 0;
+            patch.pitch_eg_levels = [50, 50, 50, 50];
+            for (i, op) in patch.ops.iter_mut().enumerate() {
+                op.osc_mode = 0;
+                op.freq_coarse = 1;
+                op.freq_fine = 0;
+                op.detune = 0; // Neutral detune
+                op.rates = [99, 99, 99, 50];
+                op.levels = [99, 99, 99, 0];
+                op.output_level = if i == 0 { 99 } else { 0 };
+            }
+            engine.load_patch(&patch);
+            engine.set_param(25, 0.0); // Chorus off
+            engine.set_param(27, 0.0); // Stereo width 0
+            engine.reset();
+            if let Some(t) = tuning {
+                engine.set_tuning(t);
+            }
+            let ev = [SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOn { note: 61, velocity: 0.9 },
+            }];
+            let mut l = vec![0.0_f32; 8192];
+            let mut r = vec![0.0_f32; 8192];
+            crate::tests::assert_zero_allocs("fm6_pro_scl", || {
+                engine.process(&ev, &mut l, &mut r);
+            });
+            estimate_fundamental_hz(&l, sr)
+        };
+
+        let hz_12tet = render_note_hz(None);
+        let hz_ji = render_note_hz(Some(ji_table));
+
+        // 12-TET MIDI 61 = 277.18 Hz; 5-limit JI degree 1 (9/8 above C4) = 294.33 Hz
+        assert!(
+            (hz_12tet - 277.18).abs() < 2.0,
+            "expected ~277.18 Hz in 12-TET, got {hz_12tet:.2} Hz"
+        );
+        assert!(
+            (hz_ji - 294.33).abs() < 2.0,
+            "expected ~294.33 Hz in 5-limit JI (9/8), got {hz_ji:.2} Hz"
+        );
+    }
+
+    #[test]
+    fn fm6_pro_mpe_per_note_expression_isolation_zero_alloc() {
+        let sr = 48_000.0_f32;
+        let setup = |engine: &mut SympFm6ProEngine| {
+            engine.load_preset(0);
+            engine.set_param(25, 0.0); // Chorus off
+            engine.set_param(27, 0.0); // Stereo width 0
+            engine.reset();
+        };
+
+        // 1. Voice-level isolation + zero-alloc check
+        let mut engine = SympFm6ProEngine::new(sr);
+        setup(&mut engine);
+        let events = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.85 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 5.0 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NoteTimbre { note: 67, value: 0.75 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.6 } },
+        ];
+        let mut l = [0.0_f32; 512];
+        let mut r = [0.0_f32; 512];
+        crate::tests::assert_zero_allocs("fm6_pro_mpe", || {
+            engine.process(&events, &mut l, &mut r);
+        });
+
+        let v60 = engine.voices.iter().find(|v| v.active && v.note == 60).unwrap();
+        let v67 = engine.voices.iter().find(|v| v.active && v.note == 67).unwrap();
+        assert_eq!(v60.mpe_pitch_offset, 0.0);
+        assert_eq!(v60.mpe_timbre, 0.0);
+        assert_eq!(v60.mpe_pressure, 0.0);
+        assert!((v67.mpe_pitch_offset - 5.0).abs() < 1e-6);
+        assert!((v67.mpe_timbre - 0.75).abs() < 1e-6);
+        assert!((v67.mpe_pressure - 0.6).abs() < 1e-6);
+
+        // 2. Audio-level isolation
+        let mut eng_base = SympFm6ProEngine::new(sr);
+        let mut eng_other = SympFm6ProEngine::new(sr);
+        let mut eng_target = SympFm6ProEngine::new(sr);
+        setup(&mut eng_base);
+        setup(&mut eng_other);
+        setup(&mut eng_target);
+
+        let mut lb = vec![0.0_f32; 2048];
+        let mut rb = vec![0.0_f32; 2048];
+        let mut lo = vec![0.0_f32; 2048];
+        let mut ro = vec![0.0_f32; 2048];
+        let mut lt = vec![0.0_f32; 2048];
+        let mut rt = vec![0.0_f32; 2048];
+
+        eng_base.process(
+            &[SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } }],
+            &mut lb,
+            &mut rb,
+        );
+        eng_other.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 67, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.9 } },
+            ],
+            &mut lo,
+            &mut ro,
+        );
+        eng_target.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 60, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 60, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 60, pressure: 0.9 } },
+            ],
+            &mut lt,
+            &mut rt,
+        );
+
+        assert_eq!(lb, lo, "MPE targeting note 67 must not affect note 60 audio");
+        let max_diff = lb
+            .iter()
+            .zip(lt.iter())
+            .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_diff > 0.05,
+            "MPE targeting note 60 must audibly change output (max_diff={max_diff})"
+        );
     }
 }

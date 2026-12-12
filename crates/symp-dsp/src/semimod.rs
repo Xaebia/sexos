@@ -31,7 +31,7 @@ use crate::no_std_math::{F64Ext, FloatExt};
 
 use core::f32::consts::PI;
 
-use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
+use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument, TuningTable};
 
 use crate::primitives::{Adaa1Tanh, SrDcBlocker};
 use crate::rng::DetRng;
@@ -988,6 +988,10 @@ pub struct SympMonolithEngine {
     velocity: f32,
     pitch_bend_semi: f32,
     mod_wheel: f32,
+    tuning: TuningTable,
+    voice_mpe_pitch: [f32; 4],
+    voice_mpe_pressure: [f32; 4],
+    voice_mpe_timbre: [f32; 4],
     gate: bool,
     sleep_gate: VoiceSleepGate,
 
@@ -1061,6 +1065,10 @@ impl SympMonolithEngine {
             velocity: 0.85,
             pitch_bend_semi: 0.0,
             mod_wheel: 0.0,
+            tuning: TuningTable::default(),
+            voice_mpe_pitch: [0.0; 4],
+            voice_mpe_pressure: [0.0; 4],
+            voice_mpe_timbre: [0.0; 4],
             gate: false,
             sleep_gate,
             osc_phase: [0.0; 4],
@@ -1100,6 +1108,16 @@ impl SympMonolithEngine {
     /// Access current active preset state.
     pub fn preset(&self) -> &MonolithPreset {
         &self.preset
+    }
+
+    /// Install a Scala `.scl` or custom 128-note microtuning table (zero-alloc, RT-safe).
+    pub fn set_tuning(&mut self, tuning: TuningTable) {
+        self.tuning = tuning;
+    }
+
+    /// Read the active 128-note microtuning table.
+    pub fn tuning(&self) -> &TuningTable {
+        &self.tuning
     }
 
     /// Returns `true` when the voice DSP path is silence-gated asleep.
@@ -1263,6 +1281,14 @@ impl SympMonolithEngine {
                 self.sleep_gate.wake();
                 self.update_paraphonic_targets();
 
+                for i in 0..4 {
+                    if (self.voice_notes[i] - note as f32).abs() < 0.5 || was_empty {
+                        self.voice_mpe_pitch[i] = 0.0;
+                        self.voice_mpe_pressure[i] = 0.0;
+                        self.voice_mpe_timbre[i] = 0.0;
+                    }
+                }
+
                 if was_empty && self.preset.glide_ms < 2.0 {
                     for i in 0..4 {
                         self.voice_smoothers[i].reset(self.voice_notes[i]);
@@ -1306,6 +1332,36 @@ impl SympMonolithEngine {
             SympEventKind::PitchBend { semitones } => {
                 self.pitch_bend_semi = semitones.clamp(-24.0, 24.0);
             }
+            SympEventKind::PolyPressure { note, pressure } => {
+                let p = pressure.clamp(0.0, 1.0);
+                if self.gate || self.amp_env.stage != EnvStage::Idle {
+                    for i in 0..4 {
+                        if (self.voice_notes[i] - note as f32).abs() < 0.5 {
+                            self.voice_mpe_pressure[i] = p;
+                        }
+                    }
+                }
+            }
+            SympEventKind::NotePitchOffset { note, semitones } => {
+                let st = semitones.clamp(-48.0, 48.0);
+                if self.gate || self.amp_env.stage != EnvStage::Idle {
+                    for i in 0..4 {
+                        if (self.voice_notes[i] - note as f32).abs() < 0.5 {
+                            self.voice_mpe_pitch[i] = st;
+                        }
+                    }
+                }
+            }
+            SympEventKind::NoteTimbre { note, value } => {
+                let t = value.clamp(-1.0, 1.0);
+                if self.gate || self.amp_env.stage != EnvStage::Idle {
+                    for i in 0..4 {
+                        if (self.voice_notes[i] - note as f32).abs() < 0.5 {
+                            self.voice_mpe_timbre[i] = t;
+                        }
+                    }
+                }
+            }
             SympEventKind::ControlChange { cc, value } => {
                 if cc == 1 {
                     self.mod_wheel = value.clamp(0.0, 1.0);
@@ -1320,7 +1376,6 @@ impl SympMonolithEngine {
                 self.mod_wheel = pressure.clamp(0.0, 1.0);
             }
             SympEventKind::ParamSet { .. } => {}
-            _ => {}
         }
     }
 
@@ -1483,16 +1538,22 @@ impl SympMonolithEngine {
                 let spec = self.preset.oscs[0];
                 let base_note = self.voice_smoothers[0].next();
                 let unison = if is_unison { UNISON_SPREAD[0] } else { 0.0 };
-                let note = base_note
-                    + (spec.octave as f32) * 12.0
+                let tuned_hz = self.tuning.note_to_hz_f32(base_note.clamp(0.0, 127.0));
+                let offset_semi = (spec.octave as f32) * 12.0
                     + spec.detune_semi
                     + unison
                     + self.pitch_bend_semi
+                    + self.voice_mpe_pitch[0]
                     + seq_offset
                     + lfo_pitch
                     + drift_semi[0]
                     + mod_osc_pitch[0];
-                let freq = midi_note_to_hz(note.clamp(8.0, 132.0)).clamp(12.0, sr * 0.44);
+                let freq = (if offset_semi.abs() > 1e-6 {
+                    tuned_hz * 2.0_f32.powf(offset_semi / 12.0)
+                } else {
+                    tuned_hz
+                })
+                .clamp(12.0, sr * 0.44);
                 let dt = freq / sr;
                 self.osc_phase[0] += dt;
                 if self.osc_phase[0] >= 1.0 {
@@ -1509,16 +1570,21 @@ impl SympMonolithEngine {
                 let spec = self.preset.oscs[i];
                 let base_note = self.voice_smoothers[i].next();
                 let unison = if is_unison { UNISON_SPREAD[i] } else { 0.0 };
-                let note = base_note
-                    + (spec.octave as f32) * 12.0
+                let tuned_hz = self.tuning.note_to_hz_f32(base_note.clamp(0.0, 127.0));
+                let offset_semi = (spec.octave as f32) * 12.0
                     + spec.detune_semi
                     + unison
                     + self.pitch_bend_semi
+                    + self.voice_mpe_pitch[i]
                     + seq_offset
                     + lfo_pitch
                     + drift_semi[i]
                     + mod_osc_pitch[i];
-                let mut freq = midi_note_to_hz(note.clamp(8.0, 132.0));
+                let mut freq = if offset_semi.abs() > 1e-6 {
+                    tuned_hz * 2.0_f32.powf(offset_semi / 12.0)
+                } else {
+                    tuned_hz
+                };
                 if i == 1 && fm_amt > 1e-4 {
                     // Audio-rate linear FM from Osc 1 -> Osc 2
                     freq *= (1.0 + osc_out[0] * fm_amt * 2.6).clamp(0.1, 8.0);
@@ -1557,14 +1623,26 @@ impl SympMonolithEngine {
             let res1 = (self.res1_smoother.next() + mod_res).clamp(0.0, 0.995);
             let res2 = (self.res2_smoother.next() + mod_res).clamp(0.0, 0.995);
 
+            let avg_mpe_pressure = 0.25
+                * (self.voice_mpe_pressure[0]
+                    + self.voice_mpe_pressure[1]
+                    + self.voice_mpe_pressure[2]
+                    + self.voice_mpe_pressure[3]);
+            let avg_mpe_timbre = 0.25
+                * (self.voice_mpe_timbre[0]
+                    + self.voice_mpe_timbre[1]
+                    + self.voice_mpe_timbre[2]
+                    + self.voice_mpe_timbre[3]);
+            let mpe_cut_oct = avg_mpe_pressure * 1.5 + avg_mpe_timbre * 1.0;
+
             let kbd_oct = ((self.voice_notes[0] - 60.0) / 12.0) * self.preset.key_track;
             let env_oct = f_env * self.preset.filter_env_amt * 5.2;
             let lfo_oct = lfo_val * self.preset.lfo_to_cutoff;
 
-            let cut1 = (base_cut * 2.0_f32.powf(kbd_oct + env_oct + lfo_oct + mod_cut1))
+            let cut1 = (base_cut * 2.0_f32.powf(kbd_oct + env_oct + lfo_oct + mod_cut1 + mpe_cut_oct))
                 .clamp(24.0, sr * 0.42);
             let cut2 = (base_cut
-                * 2.0_f32.powf(kbd_oct + env_oct + lfo_oct + spacing_semi / 12.0 + mod_cut2))
+                * 2.0_f32.powf(kbd_oct + env_oct + lfo_oct + spacing_semi / 12.0 + mod_cut2 + mpe_cut_oct))
                 .clamp(24.0, sr * 0.42);
 
             let (filt_l, filt_r) = match self.preset.filter_mode {
@@ -1606,7 +1684,11 @@ impl SympMonolithEngine {
             } else {
                 0.30 + 0.70 * self.velocity
             };
-            let vca = (a_env * vel_scale * (1.0 + mod_vca).clamp(0.0, 1.8)).clamp(0.0, 2.0);
+            let vca = (a_env
+                * vel_scale
+                * (1.0 + avg_mpe_pressure * 0.35)
+                * (1.0 + mod_vca).clamp(0.0, 1.8))
+            .clamp(0.0, 2.0);
             let pan = mod_pan.clamp(-0.95, 0.95);
             let gain_l = (0.7071 * (1.0 - pan)).clamp(0.05, 1.35);
             let gain_r = (0.7071 * (1.0 + pan)).clamp(0.05, 1.35);
@@ -1848,6 +1930,9 @@ impl SympInstrument for SympMonolithEngine {
         self.velocity = 0.85;
         self.pitch_bend_semi = 0.0;
         self.mod_wheel = 0.0;
+        self.voice_mpe_pitch = [0.0; 4];
+        self.voice_mpe_pressure = [0.0; 4];
+        self.voice_mpe_timbre = [0.0; 4];
         self.gate = false;
         self.sleep_gate.sleep_now();
         self.osc_phase = [0.0; 4];
@@ -2318,5 +2403,198 @@ mod tests {
         });
         assert!(!eng.is_voice_asleep(), "NoteOn at 96 kHz must wake voice immediately");
         assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected audible audio after re-wake");
+    }
+
+    fn estimate_fundamental_hz(samples: &[f32], sample_rate: f32) -> f32 {
+        let start = samples.len() / 4;
+        let mut crossings = 0usize;
+        let mut first_idx = None;
+        let mut last_idx = 0usize;
+        for i in (start + 1)..samples.len() {
+            if samples[i - 1] <= 0.0 && samples[i] > 0.0 {
+                if first_idx.is_none() {
+                    first_idx = Some(i);
+                } else {
+                    crossings += 1;
+                }
+                last_idx = i;
+            }
+        }
+        let first = first_idx.expect("expected zero crossings in steady-state signal");
+        assert!(crossings >= 4, "expected at least 4 cycles, got {crossings}");
+        let avg_period = (last_idx - first) as f32 / crossings as f32;
+        sample_rate / avg_period
+    }
+
+    #[test]
+    fn monolith_scl_microtuning_shifts_pitch_accurately_zero_alloc() {
+        let sr = 48_000.0_f32;
+        let scl_ji = "\
+! 5-limit JI
+5-limit Just Intonation
+ 7
+ 9/8
+ 5/4
+ 4/3
+ 3/2
+ 5/3
+ 15/8
+ 2/1
+";
+        let ji_table = TuningTable::from_scl(scl_ji, 60, 261.62558).unwrap();
+
+        let render_note_hz = |tuning: Option<TuningTable>| -> f32 {
+            let mut eng = SympMonolithEngine::new(sr);
+            let mut preset = *eng.preset();
+            preset.voice_mode = ParaphonicMode::Mono;
+            preset.seq_enabled = false;
+            preset.glide_ms = 0.0;
+            preset.fm_depth = 0.0;
+            preset.lfo_to_pitch = 0.0;
+            preset.lfo_to_cutoff = 0.0;
+            preset.noise_level = 0.0;
+            preset.mix_drive = 0.0;
+            preset.cutoff_hz = 12_000.0;
+            preset.resonance1 = 0.0;
+            preset.resonance2 = 0.0;
+            preset.filter_env_amt = 0.0;
+            preset.filter_mode = DualFilterMode::StereoDualLp;
+            preset.amp_adsr = [0.002, 0.05, 1.0, 0.05];
+            preset.bbd_mix = 0.0;
+            preset.spring_mix = 0.0;
+            preset.cables = [PatchCable::EMPTY; MONOLITH_CABLE_SLOTS];
+            for (i, osc) in preset.oscs.iter_mut().enumerate() {
+                osc.wave = MonolithWave::Triangle;
+                osc.octave = 0;
+                osc.detune_semi = 0.0;
+                osc.hard_sync = false;
+                osc.level = if i == 0 { 1.0 } else { 0.0 };
+            }
+            eng.set_custom_preset(preset);
+            eng.reset();
+            if let Some(t) = tuning {
+                eng.set_tuning(t);
+            }
+            let ev = [SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOn { note: 61, velocity: 0.9 },
+            }];
+            let mut l = vec![0.0_f32; 8192];
+            let mut r = vec![0.0_f32; 8192];
+            crate::tests::assert_zero_allocs("monolith_scl", || {
+                eng.process(&ev, &mut l, &mut r);
+            });
+            estimate_fundamental_hz(&l, sr)
+        };
+
+        let hz_12tet = render_note_hz(None);
+        let hz_ji = render_note_hz(Some(ji_table));
+
+        // 12-TET MIDI 61 = 277.18 Hz; 5-limit JI degree 1 (9/8 above C4) = 294.33 Hz
+        assert!(
+            (hz_12tet - 277.18).abs() < 2.0,
+            "expected ~277.18 Hz in 12-TET, got {hz_12tet:.2} Hz"
+        );
+        assert!(
+            (hz_ji - 294.33).abs() < 2.0,
+            "expected ~294.33 Hz in 5-limit JI (9/8), got {hz_ji:.2} Hz"
+        );
+    }
+
+    #[test]
+    fn monolith_mpe_per_note_expression_isolation_zero_alloc() {
+        let sr = 48_000.0_f32;
+        let setup = |eng: &mut SympMonolithEngine| {
+            let mut preset = *eng.preset();
+            preset.voice_mode = ParaphonicMode::Quad;
+            preset.seq_enabled = false;
+            preset.glide_ms = 0.0;
+            preset.cutoff_hz = 800.0;
+            preset.filter_env_amt = 0.0;
+            preset.bbd_mix = 0.0;
+            preset.spring_mix = 0.0;
+            preset.amp_adsr = [0.002, 0.05, 1.0, 0.05];
+            eng.set_custom_preset(preset);
+            eng.reset();
+        };
+
+        // 1. Paraphonic voice-slot isolation + zero-alloc check
+        let mut eng = SympMonolithEngine::new(sr);
+        setup(&mut eng);
+        let events = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.85 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 5.0 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NoteTimbre { note: 67, value: 0.75 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.6 } },
+        ];
+        let mut l = [0.0_f32; 512];
+        let mut r = [0.0_f32; 512];
+        crate::tests::assert_zero_allocs("monolith_mpe", || {
+            eng.process(&events, &mut l, &mut r);
+        });
+
+        for i in 0..4 {
+            if (eng.voice_notes[i] - 60.0).abs() < 0.5 {
+                assert_eq!(eng.voice_mpe_pitch[i], 0.0);
+                assert_eq!(eng.voice_mpe_timbre[i], 0.0);
+                assert_eq!(eng.voice_mpe_pressure[i], 0.0);
+            } else if (eng.voice_notes[i] - 67.0).abs() < 0.5 {
+                assert!((eng.voice_mpe_pitch[i] - 5.0).abs() < 1e-6);
+                assert!((eng.voice_mpe_timbre[i] - 0.75).abs() < 1e-6);
+                assert!((eng.voice_mpe_pressure[i] - 0.6).abs() < 1e-6);
+            }
+        }
+
+        // 2. Audio-level isolation
+        let mut eng_base = SympMonolithEngine::new(sr);
+        let mut eng_other = SympMonolithEngine::new(sr);
+        let mut eng_target = SympMonolithEngine::new(sr);
+        setup(&mut eng_base);
+        setup(&mut eng_other);
+        setup(&mut eng_target);
+
+        let mut lb = vec![0.0_f32; 2048];
+        let mut rb = vec![0.0_f32; 2048];
+        let mut lo = vec![0.0_f32; 2048];
+        let mut ro = vec![0.0_f32; 2048];
+        let mut lt = vec![0.0_f32; 2048];
+        let mut rt = vec![0.0_f32; 2048];
+
+        eng_base.process(
+            &[SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } }],
+            &mut lb,
+            &mut rb,
+        );
+        eng_other.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 67, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.9 } },
+            ],
+            &mut lo,
+            &mut ro,
+        );
+        eng_target.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 60, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 60, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 60, pressure: 0.9 } },
+            ],
+            &mut lt,
+            &mut rt,
+        );
+
+        assert_eq!(lb, lo, "MPE targeting note 67 must not affect note 60 audio");
+        let max_diff = lb
+            .iter()
+            .zip(lt.iter())
+            .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_diff > 0.05,
+            "MPE targeting note 60 must audibly change output (max_diff={max_diff})"
+        );
     }
 }

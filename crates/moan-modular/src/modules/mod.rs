@@ -4,14 +4,17 @@
 pub mod amp;
 pub mod clock;
 pub mod env;
+pub mod eurorack;
 pub mod filter;
 pub mod gen;
 pub mod host;
 pub mod io;
 pub mod midi;
 pub mod routing;
+pub mod utility_fx;
 pub mod vco;
 pub mod vocal;
+pub mod west_coast;
 
 use crate::signal::{PortKind, SignalBuffer};
 
@@ -43,7 +46,24 @@ pub enum ModuleKind {
     SampleAndHoldSlew = 15,
     MatrixMixer = 16,
     StereoDelay = 17,
-    BidulePluginHost = 18,
+    ModularPluginHost = 18,
+    // West Coast Core
+    ComplexDualOsc = 19,
+    DualVactrolLpg = 20,
+    DualSlopeGen = 21,
+    SourceOfUncertainty = 22,
+    TouchplateSequencer = 23,
+    // East Coast / Utility
+    AttenuverterOffset = 24,
+    BooleanLogic = 25,
+    StereoGranularReverb = 26,
+    // Clean-Room Eurorack DSP Engines
+    MacroOscillatorI = 27,
+    MacroOscillatorII = 28,
+    SympatheticModalResonator = 29,
+    PhysicalVoiceExciter = 30,
+    TextureGranularI = 31,
+    TextureGranularII = 32,
 }
 
 pub trait Module: Send + Sync {
@@ -55,6 +75,24 @@ pub trait Module: Send + Sync {
     fn set_param(&mut self, index: usize, value: f32);
     fn reset(&mut self);
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]);
+
+    fn process_quantum(
+        &mut self,
+        inputs: &[SignalBuffer],
+        outputs: &mut [SignalBuffer],
+        frames: usize,
+    ) {
+        let _ = frames;
+        self.process_block(inputs, outputs);
+    }
+
+    fn telemetry_led(&self) -> Option<f32> {
+        None
+    }
+
+    fn master_frame(&self, _frame: usize) -> Option<[f32; 2]> {
+        None
+    }
 }
 
 pub fn create_module(kind: ModuleKind) -> alloc::boxed::Box<dyn Module> {
@@ -77,7 +115,40 @@ pub fn create_module(kind: ModuleKind) -> alloc::boxed::Box<dyn Module> {
         ModuleKind::SampleAndHoldSlew => alloc::boxed::Box::new(gen::SampleAndHoldSlew::new()),
         ModuleKind::MatrixMixer => alloc::boxed::Box::new(routing::MatrixMixer::new()),
         ModuleKind::StereoDelay => alloc::boxed::Box::new(routing::StereoDelay::new()),
-        ModuleKind::BidulePluginHost => alloc::boxed::Box::new(host::BidulePluginHost::new()),
+        ModuleKind::ModularPluginHost => alloc::boxed::Box::new(host::ModularPluginHost::new()),
+        ModuleKind::ComplexDualOsc => alloc::boxed::Box::new(west_coast::ComplexDualOsc::new()),
+        ModuleKind::DualVactrolLpg => alloc::boxed::Box::new(west_coast::DualVactrolLpg::new()),
+        ModuleKind::DualSlopeGen => alloc::boxed::Box::new(west_coast::DualSlopeGen::new()),
+        ModuleKind::SourceOfUncertainty => {
+            alloc::boxed::Box::new(west_coast::SourceOfUncertainty::new())
+        }
+        ModuleKind::TouchplateSequencer => {
+            alloc::boxed::Box::new(west_coast::TouchplateSequencer::new())
+        }
+        ModuleKind::AttenuverterOffset => {
+            alloc::boxed::Box::new(utility_fx::AttenuverterOffset::new())
+        }
+        ModuleKind::BooleanLogic => alloc::boxed::Box::new(utility_fx::BooleanLogic::new()),
+        ModuleKind::StereoGranularReverb => {
+            alloc::boxed::Box::new(utility_fx::StereoGranularReverb::new())
+        }
+        ModuleKind::MacroOscillatorI => {
+            alloc::boxed::Box::new(eurorack::MacroOscillatorI::new())
+        }
+        ModuleKind::MacroOscillatorII => {
+            alloc::boxed::Box::new(eurorack::MacroOscillatorII::new())
+        }
+        ModuleKind::SympatheticModalResonator => {
+            alloc::boxed::Box::new(eurorack::SympatheticModalResonator::new())
+        }
+        ModuleKind::PhysicalVoiceExciter => {
+            alloc::boxed::Box::new(eurorack::PhysicalVoiceExciter::new())
+        }
+        ModuleKind::TextureGranularI => {
+            alloc::boxed::Box::new(eurorack::TextureGranularI::new())
+        }
+        ModuleKind::TextureGranularII => {
+            alloc::boxed::Box::new(eurorack::TextureGranularII::new())
+        }
     }
 }
-

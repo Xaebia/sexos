@@ -241,11 +241,26 @@ const GLASS_TOLEX_CHROME: LiquidGlassStyle = LiquidGlassStyle {
 };
 
 /// Complete catalog of bespoke vintage hardware + Liquid Glass faceplates for
-/// all 38 SYMP instruments and 13 SYMP studio FX processors (51 total entries).
+/// all 39 SYMP instruments and 13 SYMP studio FX processors (52 total entries).
 pub const SYMP_FACEPLATE_CATALOG: &[FaceplateTheme] = &[
     // =========================================================================
-    // SYMP INSTRUMENTS (38)
+    // SYMP INSTRUMENTS (39)
     // =========================================================================
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.apex",
+        display_title: "SYMP Apex",
+        subtitle: "Flagship 8-Voice Hybrid Synthesizer",
+        material: ChassisMaterial::BrushedTitaniumGlass,
+        primary_accent: Rgba::rgb(72, 224, 255),
+        secondary_accent: Rgba::rgb(255, 182, 92),
+        faceplate_bg: Rgba::rgb(12, 20, 34),
+        wood_cheeks: false,
+        knob_style: KnobStyle::IlluminatedCyanRing,
+        hero_display: DisplayWidget::SpectrumAnalyzer32,
+        liquid_glass: GLASS_SAPPHIRE_CYAN,
+        width_px: 1280,
+        height_px: 740,
+    },
     FaceplateTheme {
         instrument_or_fx_id: "org.symp.wave",
         display_title: "SYMP Wave",
@@ -1053,7 +1068,7 @@ mod tests {
 
     #[test]
     fn catalog_has_expected_count_and_unique_ids() {
-        assert_eq!(SYMP_FACEPLATE_CATALOG.len(), 51);
+        assert_eq!(SYMP_FACEPLATE_CATALOG.len(), 52);
 
         let mut instrument_count = 0usize;
         let mut fx_count = 0usize;
@@ -1086,7 +1101,7 @@ mod tests {
             }
         }
 
-        assert_eq!(instrument_count, 38);
+        assert_eq!(instrument_count, 39);
         assert_eq!(fx_count, 13);
     }
 

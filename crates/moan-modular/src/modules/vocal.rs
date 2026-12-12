@@ -183,6 +183,9 @@ impl Module for ArielFormantCv {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.vowel_x = value.clamp(-1.0, 1.0),
             1 => self.vowel_y = value.clamp(-1.0, 1.0),
@@ -200,13 +203,18 @@ impl Module for ArielFormantCv {
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.is_empty() {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
         let has_step_trig = inputs.len() > 5;
 
-        for f in 0..BLOCK_FRAMES {
+        for f in 0..n {
             let pitch_cv = if !inputs.is_empty() {
                 inputs[0].get_cv(0, f)
             } else {

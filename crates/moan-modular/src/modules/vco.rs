@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! AnalogVco and Fm4OpMacro modules for EuropaRack.
+//! AnalogVco (SIMD PolyBLEP4) and Fm4OpMacro modules for EuropaRack.
 
-use crate::math::{cv_to_freq, poly_blep, sin, TWO_PI};
+use symp_dsp::simd_core::{F32x4, SimdPolyBlep4};
+
+use crate::math::{cv_to_freq, sin, TWO_PI};
 use crate::modules::{Module, ModuleKind, PortDesc};
 use crate::signal::{PortKind, SignalBuffer, BLOCK_FRAMES, MAX_POLY, RATE};
 
@@ -12,6 +14,8 @@ pub struct AnalogVco {
     lin_fm_depth: f32,
     phases: [f32; MAX_POLY],
     last_sync: [f32; MAX_POLY],
+    saw_simd: [SimdPolyBlep4; 4],
+    pulse_simd: [SimdPolyBlep4; 4],
 }
 
 impl Default for AnalogVco {
@@ -21,7 +25,7 @@ impl Default for AnalogVco {
 }
 
 impl AnalogVco {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             octave: 0,
             fine: 0.0,
@@ -29,6 +33,8 @@ impl AnalogVco {
             lin_fm_depth: 100.0,
             phases: [0.0; MAX_POLY],
             last_sync: [0.0; MAX_POLY],
+            saw_simd: [SimdPolyBlep4::new(); 4],
+            pulse_simd: [SimdPolyBlep4::new(); 4],
         }
     }
 }
@@ -107,6 +113,9 @@ impl Module for AnalogVco {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.octave = value.clamp(-4.0, 4.0) as i8,
             1 => self.fine = value.clamp(-1.0, 1.0),
@@ -119,12 +128,23 @@ impl Module for AnalogVco {
     fn reset(&mut self) {
         self.phases = [0.0; MAX_POLY];
         self.last_sync = [0.0; MAX_POLY];
+        for s in &mut self.saw_simd {
+            s.reset();
+        }
+        for p in &mut self.pulse_simd {
+            p.reset();
+        }
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.len() < 4 {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
         let poly_ch = if !inputs.is_empty() {
             inputs[0].poly_channels.clamp(1, MAX_POLY as u8) as usize
@@ -137,82 +157,100 @@ impl Module for AnalogVco {
         }
 
         let fine_oct = (self.octave as f32) + (self.fine / 12.0);
+        let sr = RATE as f32;
+        let groups = (poly_ch + 3) / 4;
 
-        for ch in 0..poly_ch {
-            let mut phase = self.phases[ch];
+        for grp in 0..groups {
+            let base = grp * 4;
+            for f in 0..n {
+                let mut freqs = [261.6256_f32; 4];
+                let mut pws = [self.pulse_width; 4];
+                let mut synced = false;
 
-            for f in 0..BLOCK_FRAMES {
-                let pitch_cv = if !inputs.is_empty() {
-                    inputs[0].get_cv(ch, f)
-                } else {
-                    0.0
-                };
-                let lin_fm = if inputs.len() > 1 {
-                    inputs[1].get_cv(ch, f)
-                } else {
-                    0.0
-                };
-                let pwm_cv = if inputs.len() > 2 {
-                    inputs[2].get_cv(ch, f)
-                } else {
-                    0.0
-                };
-                let sync_cv = if inputs.len() > 3 {
-                    inputs[3].get_cv(ch, f)
-                } else {
-                    0.0
-                };
+                for lane in 0..4 {
+                    let ch = base + lane;
+                    if ch >= poly_ch {
+                        break;
+                    }
+                    let pitch_cv = if !inputs.is_empty() {
+                        inputs[0].get_cv(ch, f)
+                    } else {
+                        0.0
+                    };
+                    let lin_fm = if inputs.len() > 1 {
+                        inputs[1].get_cv(ch, f)
+                    } else {
+                        0.0
+                    };
+                    let pwm_cv = if inputs.len() > 2 {
+                        inputs[2].get_cv(ch, f)
+                    } else {
+                        0.0
+                    };
+                    let sync_cv = if inputs.len() > 3 {
+                        inputs[3].get_cv(ch, f)
+                    } else {
+                        0.0
+                    };
 
-                // Hard sync on rising edge
-                if sync_cv >= 2.5 && self.last_sync[ch] < 2.5 {
-                    phase = 0.0;
-                }
-                self.last_sync[ch] = sync_cv;
+                    if sync_cv >= 2.5 && self.last_sync[ch] < 2.5 {
+                        self.phases[ch] = 0.0;
+                        synced = true;
+                    }
+                    self.last_sync[ch] = sync_cv;
 
-                let base_freq = cv_to_freq(pitch_cv + fine_oct);
-                let freq = (base_freq + lin_fm * self.lin_fm_depth).clamp(0.1, (RATE / 2) as f32);
-                let dt = freq / (RATE as f32);
-
-                // Pulse width with CV (±5V maps to ±0.4)
-                let pw = (self.pulse_width + pwm_cv * 0.08).clamp(0.02, 0.98);
-
-                // Anti-aliased PolyBLEP Saw:
-                let mut raw_saw = 2.0 * phase - 1.0;
-                raw_saw -= poly_blep(phase, dt);
-                let saw = raw_saw;
-
-                // Anti-aliased PolyBLEP Pulse:
-                let mut raw_pulse = if phase < pw { 1.0 } else { -1.0 };
-                raw_pulse += poly_blep(phase, dt);
-                let phase_pw = if phase >= pw { phase - pw } else { phase - pw + 1.0 };
-                raw_pulse -= poly_blep(phase_pw, dt);
-                let pulse = raw_pulse;
-
-                // Continuous Triangle (integrated square or polyBLEP triangle)
-                let tri = 2.0 * (if phase < 0.5 { 2.0 * phase } else { 2.0 - 2.0 * phase }) - 1.0;
-
-                // Pure Sine
-                let sine = sin(phase * TWO_PI);
-
-                outputs[0].set_cv(ch, f, saw * 5.0);
-                outputs[1].set_cv(ch, f, pulse * 5.0);
-                outputs[2].set_cv(ch, f, tri * 5.0);
-                outputs[3].set_cv(ch, f, sine * 5.0);
-
-                if ch == 0 {
-                    outputs[0].set_audio_mono(f, saw);
-                    outputs[1].set_audio_mono(f, pulse);
-                    outputs[2].set_audio_mono(f, tri);
-                    outputs[3].set_audio_mono(f, sine);
+                    let base_freq = cv_to_freq(pitch_cv + fine_oct);
+                    freqs[lane] = (base_freq + lin_fm * self.lin_fm_depth).clamp(0.1, sr * 0.48);
+                    pws[lane] = (self.pulse_width + pwm_cv * 0.08).clamp(0.05, 0.95);
                 }
 
-                phase += dt;
-                if phase >= 1.0 {
-                    phase -= 1.0;
+                if synced {
+                    let p4 = [
+                        self.phases[base],
+                        self.phases[base + 1],
+                        self.phases[base + 2],
+                        self.phases[base + 3],
+                    ];
+                    self.saw_simd[grp].set_phases(p4);
+                    self.pulse_simd[grp].set_phases(p4);
+                }
+
+                let freqs_v = F32x4::from_array(freqs);
+                let pws_v = F32x4::from_array(pws);
+                let saw_v = self.saw_simd[grp].next_saw(freqs_v, sr).to_array();
+                let pulse_v = self.pulse_simd[grp].next_pulse(freqs_v, pws_v, sr).to_array();
+
+                for lane in 0..4 {
+                    let ch = base + lane;
+                    if ch >= poly_ch {
+                        break;
+                    }
+                    let phase = self.phases[ch];
+                    let dt = freqs[lane] / sr;
+                    let saw = saw_v[lane];
+                    let pulse = pulse_v[lane];
+                    let tri = 2.0 * (if phase < 0.5 { 2.0 * phase } else { 2.0 - 2.0 * phase }) - 1.0;
+                    let sine = sin(phase * TWO_PI);
+
+                    outputs[0].set_cv(ch, f, saw * 5.0);
+                    outputs[1].set_cv(ch, f, pulse * 5.0);
+                    outputs[2].set_cv(ch, f, tri * 5.0);
+                    outputs[3].set_cv(ch, f, sine * 5.0);
+
+                    if ch == 0 {
+                        outputs[0].set_audio_mono(f, saw);
+                        outputs[1].set_audio_mono(f, pulse);
+                        outputs[2].set_audio_mono(f, tri);
+                        outputs[3].set_audio_mono(f, sine);
+                    }
+
+                    let mut next_p = phase + dt;
+                    if next_p >= 1.0 {
+                        next_p -= 1.0;
+                    }
+                    self.phases[ch] = next_p;
                 }
             }
-
-            self.phases[ch] = phase;
         }
     }
 }
@@ -300,6 +338,9 @@ impl Module for Fm4OpMacro {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.ratios[1] = value.clamp(0.25, 16.0),
             1 => self.ratios[2] = value.clamp(0.25, 16.0),
@@ -315,11 +356,16 @@ impl Module for Fm4OpMacro {
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.is_empty() {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
-        for f in 0..BLOCK_FRAMES {
+        for f in 0..n {
             let pitch_cv = if !inputs.is_empty() {
                 inputs[0].get_cv(0, f)
             } else {
@@ -345,7 +391,6 @@ impl Module for Fm4OpMacro {
             let fb = (self.feedback + fb_mod).clamp(0.0, 0.95);
             let idx_scale = (1.0 + idx_mod).clamp(0.0, 5.0);
 
-            // Cascade: Op4 (w/ feedback) -> Op3 -> Op2 -> Op1 (Carrier)
             let dt4 = (base_freq * (self.ratios[3] + ratio_mod).max(0.1)) / (RATE as f32);
             self.phases[3] += dt4;
             if self.phases[3] >= 1.0 {

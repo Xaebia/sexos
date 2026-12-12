@@ -113,6 +113,9 @@ impl Module for ClockDivider {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.bpm = value.clamp(30.0, 300.0),
             1 => self.internal = value >= 0.5,
@@ -129,13 +132,18 @@ impl Module for ClockDivider {
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.len() < 6 {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
         let dt = (self.bpm / 60.0) / (RATE as f32);
 
-        for f in 0..BLOCK_FRAMES {
+        for f in 0..n {
             let clk_in = if !inputs.is_empty() {
                 inputs[0].get_cv(0, f)
             } else {
@@ -322,6 +330,9 @@ impl Module for EuclideanSeq {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => {
                 self.steps = value.clamp(1.0, 16.0) as u8;
@@ -349,13 +360,18 @@ impl Module for EuclideanSeq {
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.len() < 2 {
             return;
         }
+        let num_frames = frames.clamp(1, BLOCK_FRAMES);
 
         let n = self.steps.clamp(1, 16) as usize;
 
-        for f in 0..BLOCK_FRAMES {
+        for f in 0..num_frames {
             let clk_in = if !inputs.is_empty() {
                 inputs[0].get_cv(0, f)
             } else {

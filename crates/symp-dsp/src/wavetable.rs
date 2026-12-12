@@ -18,7 +18,7 @@ use core::f32::consts::TAU;
 
 use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument, TuningTable};
 
-use crate::primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
+use crate::primitives::{Adaa1Tanh, Adaa2Tanh, CytomicSvf, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
 use crate::rng::DetRng;
 use crate::simd_core::VoiceSleepGate;
 use crate::smoother::Smoother;
@@ -30,6 +30,7 @@ pub const WT_FRAMES: usize = 16;
 pub const WT_MIPS: usize = 10; // Mip 0: 512 harmonics .. Mip 8: 2 harmonics .. Mip 9: pure fundamental (1 harmonic)
 const MAX_VOICES: usize = 8;
 const MAX_UNISON: usize = 7;
+const VOICE_PAN: [f32; MAX_VOICES] = [-0.24, 0.24, -0.16, 0.16, -0.30, 0.30, -0.10, 0.10];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaveTableKind {
@@ -252,13 +253,13 @@ impl WavePreset {
             warp_mode: WarpMode::FmFromB,
             warp_amount: 0.35,
             filter_mode: SvfMode::Lp12,
-            cutoff_hz: 900.0,
+            cutoff_hz: 1450.0,
             resonance: 1.8,
-            env_to_cutoff: 7200.0,
+            env_to_cutoff: 7600.0,
             lfo_to_pos: 0.15,
             lfo_rate_hz: 1.2,
-            drive: 1.1,
-            amp_adsr: [0.002, 0.24, 0.05, 0.38],
+            drive: 1.65,
+            amp_adsr: [0.002, 0.34, 0.16, 0.38],
             mod_adsr: [0.002, 0.16, 0.0, 0.20],
             chorus_mix: 0.20,
             delay_mix: 0.34,
@@ -417,13 +418,13 @@ impl WavePreset {
             warp_mode: WarpMode::Bend,
             warp_amount: 0.42,
             filter_mode: SvfMode::Lp24,
-            cutoff_hz: 820.0,
+            cutoff_hz: 1150.0,
             resonance: 2.6,
-            env_to_cutoff: 6200.0,
+            env_to_cutoff: 6400.0,
             lfo_to_pos: 0.32,
             lfo_rate_hz: 1.8,
-            drive: 1.5,
-            amp_adsr: [0.003, 0.18, 0.12, 0.24],
+            drive: 1.9,
+            amp_adsr: [0.003, 0.24, 0.22, 0.26],
             mod_adsr: [0.003, 0.15, 0.05, 0.18],
             chorus_mix: 0.24,
             delay_mix: 0.38,
@@ -730,8 +731,11 @@ impl Adsr {
     fn next(&mut self, adsr: [f32; 4], sample_rate: f32) -> f32 {
         match self.stage {
             1 => {
-                let inc = 1.0 / (adsr[0].max(0.001) * sample_rate);
-                self.level += inc;
+                // Fast concave analog RC attack charging asymptotically toward 1.25
+                // (hits 1.0 in exact nominal attack time `adsr[0]` with snappy leading edge)
+                let tau = adsr[0].max(0.001) * sample_rate;
+                let c = 1.0 - (-1.61 / tau).exp();
+                self.level += c * (1.25 - self.level);
                 if self.level >= 1.0 {
                     self.level = 1.0;
                     self.stage = 2;
@@ -779,8 +783,10 @@ struct WtVoice {
     mod_env: Adsr,
     svf_l: CytomicSvf,
     svf_r: CytomicSvf,
-    drive_l: Adaa1Tanh,
-    drive_r: Adaa1Tanh,
+    pre_drive_l: Adaa2Tanh,
+    pre_drive_r: Adaa2Tanh,
+    drive_l: Adaa2Tanh,
+    drive_r: Adaa2Tanh,
     dc_l: SrDcBlocker,
     dc_r: SrDcBlocker,
 }
@@ -805,8 +811,10 @@ impl WtVoice {
             mod_env: Adsr::new(),
             svf_l: CytomicSvf::new(),
             svf_r: CytomicSvf::new(),
-            drive_l: Adaa1Tanh::new(),
-            drive_r: Adaa1Tanh::new(),
+            pre_drive_l: Adaa2Tanh::new(),
+            pre_drive_r: Adaa2Tanh::new(),
+            drive_l: Adaa2Tanh::new(),
+            drive_r: Adaa2Tanh::new(),
             dc_l: SrDcBlocker::new(sample_rate, 15.0),
             dc_r: SrDcBlocker::new(sample_rate, 15.0),
         }
@@ -835,6 +843,8 @@ impl WtVoice {
         self.mod_env.reset();
         self.svf_l.clear();
         self.svf_r.clear();
+        self.pre_drive_l.clear();
+        self.pre_drive_r.clear();
         self.drive_l.clear();
         self.drive_r.clear();
         self.dc_l.clear();
@@ -999,6 +1009,8 @@ pub struct SympWaveEngine {
     drive_smoother: Smoother,
     master_gain: f32,
     fx: StudioFxRack,
+    air_lp_l: f32,
+    air_lp_r: f32,
 }
 
 impl SympWaveEngine {
@@ -1026,6 +1038,8 @@ impl SympWaveEngine {
             drive_smoother: Smoother::new(preset.drive, 8.0, sr),
             master_gain: 0.85,
             fx: StudioFxRack::new(sr),
+            air_lp_l: 0.0,
+            air_lp_r: 0.0,
         }
     }
 
@@ -1050,6 +1064,8 @@ impl SympWaveEngine {
         self.pos_smoother.reset(self.preset.pos_a);
         self.drive_smoother.reset(self.preset.drive);
         self.fx.clear();
+        self.air_lp_l = 0.0;
+        self.air_lp_r = 0.0;
         self.rng = DetRng::new(0x5754_5359_4D50_0001);
         self.voice_age_counter = 0;
     }
@@ -1222,7 +1238,7 @@ impl SympWaveEngine {
             let mut mix_l = 0.0_f32;
             let mut mix_r = 0.0_f32;
 
-            for v in &mut self.voices {
+            for (v_idx, v) in self.voices.iter_mut().enumerate() {
                 if !v.active || v.sleep_gate.is_asleep() {
                     v.active = false;
                     continue;
@@ -1299,12 +1315,17 @@ impl SympWaveEngine {
                     vr += osc_sum * gr;
                 }
 
-                // Band-limited PolyBLEP Sub Oscillator (-1 octave)
-                let sub = v.sub_osc.next_sine(base_freq * 0.5, self.sample_rate) * self.preset.sub_level;
+                // Band-limited PolyBLEP Sub Oscillator (-1 octave) with subtle weight floor
+                let eff_sub = (self.preset.sub_level + 0.08).min(1.0);
+                let sub = v.sub_osc.next_sine(base_freq * 0.5, self.sample_rate) * eff_sub;
                 vl += sub * 0.707;
                 vr += sub * 0.707;
 
-                // Per-voice Cytomic ZDF-SVF + ADAA1 tanh Drive + SR-invariant DC Blocker
+                // Pre-filter ADAA2 analog mixer warmth before Cytomic ZDF-SVF
+                let pre_l = v.pre_drive_l.process(vl * 1.28) * 0.86;
+                let pre_r = v.pre_drive_r.process(vr * 1.28) * 0.86;
+
+                // Per-voice Cytomic ZDF-SVF + ADAA2 tanh Drive + SR-invariant DC Blocker
                 let mpe_cut_mul = if v.mpe_pressure > 1e-6 || v.mpe_timbre.abs() > 1e-6 {
                     2.0_f32.powf(v.mpe_pressure * 1.5 + v.mpe_timbre * 1.0)
                 } else {
@@ -1312,15 +1333,17 @@ impl SympWaveEngine {
                 };
                 let fc = ((base_cutoff + menv * self.preset.env_to_cutoff * v.velocity) * mpe_cut_mul)
                     .clamp(30.0, self.sample_rate * 0.42);
-                let fl = v.svf_l.process(vl, fc, self.preset.resonance, self.preset.filter_mode, self.sample_rate);
-                let fr = v.svf_r.process(vr, fc, self.preset.resonance, self.preset.filter_mode, self.sample_rate);
+                let bp_makeup = if self.preset.filter_mode == SvfMode::Bp12 { 1.65 } else { 1.0 };
+                let fl = v.svf_l.process(pre_l, fc, self.preset.resonance, self.preset.filter_mode, self.sample_rate) * bp_makeup;
+                let fr = v.svf_r.process(pre_r, fc, self.preset.resonance, self.preset.filter_mode, self.sample_rate) * bp_makeup;
 
                 let dl = v.dc_l.process(v.drive_l.process(fl * drive) / drive.sqrt());
                 let dr = v.dc_r.process(v.drive_r.process(fr * drive) / drive.sqrt());
 
-                let g = amp * v.velocity * (1.0 + v.mpe_pressure * 0.35) * 0.42;
-                let vl_out = dl * g;
-                let vr_out = dr * g;
+                let g = amp * v.velocity * (1.0 + v.mpe_pressure * 0.35) * 0.62;
+                let v_pan = VOICE_PAN[v_idx];
+                let vl_out = dl * g * (1.0 - v_pan * 0.35);
+                let vr_out = dr * g * (1.0 + v_pan * 0.35);
                 let voice_peak = vl_out.abs().max(vr_out.abs());
                 if v.amp_env.stage == 1 {
                     v.sleep_gate.wake();
@@ -1345,9 +1368,13 @@ impl SympWaveEngine {
                 self.preset.plate_size,
                 self.preset.plate_damp,
             );
-            let mg = self.master_gain * 1.18;
-            out_l[i] = soft_limit(fx_l * mg);
-            out_r[i] = soft_limit(fx_r * mg);
+            // Crisp top-end air shelf (~5.5 kHz) + calibrated master trim
+            let air_c = 1.0 - (-TAU * 5500.0 / self.sample_rate).exp();
+            self.air_lp_l += air_c * (fx_l - self.air_lp_l);
+            self.air_lp_r += air_c * (fx_r - self.air_lp_r);
+            let mg = self.master_gain * 1.36;
+            out_l[i] = soft_limit((fx_l + (fx_l - self.air_lp_l) * 0.18) * mg);
+            out_r[i] = soft_limit((fx_r + (fx_r - self.air_lp_r) * 0.18) * mg);
         }
 
         while ev_idx < events.len() {
@@ -1856,6 +1883,60 @@ mod tests {
         assert!(
             max_diff > 0.05,
             "MPE targeting note 60 must audibly change output (max_diff={max_diff})"
+        );
+    }
+
+    #[test]
+    fn wave_presets_have_punchy_rms_and_stereo_width_zero_alloc() {
+        let sr = 48_000.0;
+        let mut engine = Box::new(SympWaveEngine::new(sr, WavePreset::cyber_lead()));
+        let mut l = vec![0.0_f32; 24_000];
+        let mut r = vec![0.0_f32; 24_000];
+        let chord = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 48, velocity: 0.9 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.9 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.85 } },
+        ];
+
+        let mut wide_count = 0usize;
+        for preset_idx in 0..WAVE_PRESETS.len() {
+            engine.load_preset(preset_idx);
+            engine.reset();
+            l.fill(0.0);
+            r.fill(0.0);
+            crate::tests::assert_zero_allocs("wave_preset_punch", || {
+                engine.process(&chord, &mut l, &mut r);
+            });
+
+            let mut sum_sq = 0.0_f64;
+            let mut side_sq = 0.0_f64;
+            let mut mid_sq = 0.0_f64;
+            let mut peak = 0.0_f32;
+            for (&sl, &sr_s) in l.iter().zip(r.iter()) {
+                assert!(sl.is_finite() && sr_s.is_finite());
+                peak = peak.max(sl.abs()).max(sr_s.abs());
+                sum_sq += 0.5 * ((sl as f64).powi(2) + (sr_s as f64).powi(2));
+                let mid = 0.5 * (sl as f64 + sr_s as f64);
+                let side = 0.5 * (sl as f64 - sr_s as f64);
+                mid_sq += mid * mid;
+                side_sq += side * side;
+            }
+            assert!(peak <= 1.0, "wave preset {preset_idx} clipped: peak={peak}");
+            let rms = (sum_sq / l.len() as f64).sqrt();
+            let rms_db = 20.0 * rms.max(1e-9).log10();
+            assert!(
+                rms_db > -22.0,
+                "wave preset {preset_idx} ({}) too quiet: {rms_db:.2} dBFS",
+                WAVE_PRESETS[preset_idx].0
+            );
+            let width = (side_sq / (mid_sq + 1e-12)).sqrt();
+            if width > 0.05 {
+                wide_count += 1;
+            }
+        }
+        assert!(
+            wide_count >= 10,
+            "expected >=10/12 Wave factory presets with genuine stereo width, got {wide_count}"
         );
     }
 }
