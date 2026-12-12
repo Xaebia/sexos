@@ -338,6 +338,18 @@ impl Session<'_, '_> {
         self.write_display_control(m, c, crate::hdmi::SET_AUDIO_ENABLE, &params)
     }
 
+    /// NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE for one display (R535 ctrl0073specific.h:
+    /// subDeviceInstance, displayId, enable). Nouveau v6.13 r535_outp_hdmi sends it with
+    /// enable=0 from nv50_sor_atomic_disable before the SOR is released.
+    pub fn set_hdmi_enable(&mut self, m: &mut impl Mmio, c: &mut impl Clock,
+                           display: u32, enable: bool) -> Result<(), Error> {
+        if !display.is_power_of_two() { return Err(Error::Gsp("expected a single HDMI display")); }
+        let mut params = [0u8; 12];
+        params[4..8].copy_from_slice(&display.to_le_bytes());
+        params[8] = enable as u8;
+        self.write_display_control(m, c, crate::hdmi::SET_HDMI_ENABLE, &params)
+    }
+
     /// Allocate the display-common object under the driver's already-open device.
     pub fn open_display_common(&mut self, m: &mut impl Mmio, c: &mut impl Clock) -> Result<(), Error> {
         const ALLOC_HDR: usize = crate::rm::ALLOC_HDR;
@@ -445,6 +457,19 @@ impl Session<'_, '_> {
             let saved = session.saved_sor_map(m, c);
             Ok(SorRouteInventory { active, saved })
         })
+    }
+
+    /// As `inspect_sor_routes`, through the display-common object this session already
+    /// holds open (a lit display owner), so nothing is opened or closed here.
+    pub fn open_common_sor_routes(
+        &mut self, m: &mut impl Mmio, c: &mut impl Clock, present: u8,
+    ) -> Result<SorRouteInventory, Error> {
+        if present == 0 || present & !0xf != 0 || self.first_fault().is_some() {
+            return Err(Error::Gsp("unqualified active display inventory"));
+        }
+        let active = self.active_outputs(m, c, present)?;
+        let saved = self.saved_sor_map(m, c);
+        Ok(SorRouteInventory { active, saved })
     }
 
     fn inspect_display_common<M: Mmio, C: Clock, T>(
