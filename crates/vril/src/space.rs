@@ -103,6 +103,7 @@ pub struct TapeEcho {
     bypass: bool,
 
     time_ms_sm: Smoother,
+    synced_time_ms: Option<f32>,
     fb_sm: Smoother,
     mix_sm: Smoother,
 
@@ -134,6 +135,7 @@ impl TapeEcho {
             mix_norm: 0.35,
             bypass: false,
             time_ms_sm: Smoother::new(init_time_ms, 55.0, sr),
+            synced_time_ms: None,
             fb_sm: Smoother::new(0.45, 15.0, sr),
             mix_sm: Smoother::new(0.35, 10.0, sr),
             wow_phase: 0.0,
@@ -148,12 +150,42 @@ impl TapeEcho {
         20.0 * (60.0_f32).powf(norm.clamp(0.0, 1.0))
     }
 
+    /// Override delay time directly in milliseconds (`20.0..=1200.0 ms`) for host-BPM tempo sync,
+    /// or pass `None` to return to the free-running `time` knob. Zero heap allocations.
+    #[inline]
+    pub fn set_synced_time_ms(&mut self, ms: Option<f32>) {
+        match ms {
+            Some(v) if v.is_finite() && v > 0.0 => {
+                let clamped = v.clamp(20.0, 1200.0);
+                self.synced_time_ms = Some(clamped);
+                self.time_ms_sm.set_target(clamped);
+            }
+            _ => {
+                self.synced_time_ms = None;
+                self.time_ms_sm.set_target(Self::norm_to_ms(self.time_norm));
+            }
+        }
+    }
+
+    /// Set synced delay time in milliseconds (`20.0..=1200.0 ms`). Zero heap allocations.
+    #[inline]
+    pub fn set_time_ms(&mut self, ms: f32) {
+        self.set_synced_time_ms(Some(ms));
+    }
+
+    /// Active target delay time in milliseconds (tempo-synced override or free-running knob).
+    #[inline]
+    pub fn target_time_ms(&self) -> f32 {
+        self.synced_time_ms
+            .unwrap_or_else(|| Self::norm_to_ms(self.time_norm))
+    }
+
     /// Estimated delay tail length in samples until -60 dB decay (0 when bypassed or dry).
     pub fn tail_samples(&self) -> usize {
         if self.bypass || self.mix_norm <= 1e-4 {
             return 0;
         }
-        let base_sec = Self::norm_to_ms(self.time_norm) * 0.001;
+        let base_sec = self.target_time_ms() * 0.001;
         let fb = (self.feedback_norm * 0.92).min(0.98);
         let repeats = if fb < 0.01 {
             1.0
@@ -190,7 +222,9 @@ impl VoltEffect for TapeEcho {
             }
             "time" => {
                 self.time_norm = v;
-                self.time_ms_sm.set_target(Self::norm_to_ms(v));
+                if self.synced_time_ms.is_none() {
+                    self.time_ms_sm.set_target(Self::norm_to_ms(v));
+                }
             }
             "feedback" => {
                 self.feedback_norm = v;
@@ -243,7 +277,7 @@ impl VoltEffect for TapeEcho {
     }
 
     fn reset(&mut self) {
-        self.time_ms_sm.snap(Self::norm_to_ms(self.time_norm));
+        self.time_ms_sm.snap(self.target_time_ms());
         self.fb_sm.snap(self.feedback_norm);
         self.mix_sm.snap(self.mix_norm);
         self.wow_phase = 0.0;

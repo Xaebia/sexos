@@ -5,6 +5,7 @@
 
 use crate::analog::{NoiseGate, PedalDrive, TubeAmp};
 use crate::dsp::{db_to_lin, Biquad, BiquadKind, SafetyLimiter};
+pub use crate::dsp::SyncDivision;
 use crate::dynamics::StudioCompressor;
 use crate::effect::VoltEffect;
 use crate::eq::DynamicEq;
@@ -94,6 +95,8 @@ pub struct VolkerChain {
     parallel_dry_mix: f32,
     split_low_hz: f32,
     host_bpm: f32,
+    echo_sync: SyncDivision,
+    mod_sync: SyncDivision,
     split_lp1_l: Biquad,
     split_lp2_l: Biquad,
     split_lp1_r: Biquad,
@@ -150,6 +153,8 @@ impl VolkerChain {
             parallel_dry_mix: 0.0,
             split_low_hz: 0.0,
             host_bpm: 120.0,
+            echo_sync: SyncDivision::Free,
+            mod_sync: SyncDivision::Free,
             split_lp1_l: Biquad::bypass(),
             split_lp2_l: Biquad::bypass(),
             split_lp1_r: Biquad::bypass(),
@@ -529,11 +534,13 @@ impl VolkerChain {
         self.split_low_hz
     }
 
-    /// Store host DAW tempo in BPM (clamped to `20.0..=300.0`) for tempo-synced Tape Echo / Mod FX.
+    /// Store host DAW tempo in BPM (clamped to `20.0..=300.0`) and dynamically update
+    /// tempo-synced Tape Echo delay time and BBD Flanger / ModRack LFO rates. Zero allocations.
     #[inline]
     pub fn set_host_bpm(&mut self, bpm: f32) {
         if bpm.is_finite() && bpm > 0.0 {
             self.host_bpm = bpm.clamp(20.0, 300.0);
+            self.apply_tempo_sync();
         }
     }
 
@@ -541,6 +548,54 @@ impl VolkerChain {
     #[inline]
     pub fn host_bpm(&self) -> f32 {
         self.host_bpm
+    }
+
+    /// Set host-BPM tempo sync division for [`TapeEcho`]. When `div != SyncDivision::Free`,
+    /// delay time is automatically locked to `60_000.0 / bpm * div.beats_multiplier()` ms
+    /// with zero heap allocations.
+    #[inline]
+    pub fn set_echo_sync(&mut self, div: SyncDivision) {
+        self.echo_sync = div;
+        self.apply_tempo_sync();
+    }
+
+    /// Current [`TapeEcho`] tempo sync division.
+    #[inline]
+    pub fn echo_sync(&self) -> SyncDivision {
+        self.echo_sync
+    }
+
+    /// Set host-BPM tempo sync division for [`BbdFlanger`] and [`ModRack`]. When
+    /// `div != SyncDivision::Free`, LFO rate is automatically locked to
+    /// `bpm / (60.0 * div.beats_multiplier() * 4.0)` Hz with zero heap allocations.
+    #[inline]
+    pub fn set_mod_sync(&mut self, div: SyncDivision) {
+        self.mod_sync = div;
+        self.apply_tempo_sync();
+    }
+
+    /// Current [`BbdFlanger`] / [`ModRack`] tempo sync division.
+    #[inline]
+    pub fn mod_sync(&self) -> SyncDivision {
+        self.mod_sync
+    }
+
+    #[inline]
+    fn apply_tempo_sync(&mut self) {
+        if self.echo_sync == SyncDivision::Free {
+            self.tape_echo.set_synced_time_ms(None);
+        } else {
+            let ms = 60_000.0 / self.host_bpm * self.echo_sync.beats_multiplier();
+            self.tape_echo.set_synced_time_ms(Some(ms));
+        }
+        if self.mod_sync == SyncDivision::Free {
+            self.flanger.set_synced_rate_hz(None);
+            self.mod_rack.set_synced_rate_hz(None);
+        } else {
+            let hz = self.host_bpm / (60.0 * self.mod_sync.beats_multiplier() * 4.0);
+            self.flanger.set_synced_rate_hz(Some(hz));
+            self.mod_rack.set_synced_rate_hz(Some(hz));
+        }
     }
 
     fn update_split_filters(&mut self) {
@@ -613,6 +668,9 @@ impl VolkerChain {
         self.master_gain_norm = 0.5;
         self.parallel_dry_mix = 0.0;
         self.set_split_low_hz(0.0);
+        self.echo_sync = SyncDivision::Free;
+        self.mod_sync = SyncDivision::Free;
+        self.apply_tempo_sync();
 
         let p_idx = idx % Self::preset_count();
         if p_idx >= LEGACY_PRESET_COUNT {
@@ -1148,5 +1206,71 @@ mod tests {
         chain_split.load_cab_ir_b(&[1.0, 0.0], &[1.0, 0.0], sr);
         chain_split.set_cab_ir_blend(0.5);
         assert_eq!(chain_split.cab_ir_blend(), 0.5);
+    }
+
+    #[test]
+    fn host_bpm_tempo_sync_tape_echo_and_mod_fx() {
+        let mut chain = VolkerChain::new(48_000.0);
+
+        // 120 BPM + Quarter note -> 500.0 ms
+        chain.set_host_bpm(120.0);
+        chain.set_echo_sync(SyncDivision::Quarter);
+        assert_eq!(chain.echo_sync(), SyncDivision::Quarter);
+        assert!(
+            (chain.tape_echo.target_time_ms() - 500.0).abs() < 1e-4,
+            "expected 500.0 ms, got {}",
+            chain.tape_echo.target_time_ms()
+        );
+
+        // 120 BPM + DottedEighth -> 375.0 ms
+        chain.set_echo_sync(SyncDivision::DottedEighth);
+        assert!(
+            (chain.tape_echo.target_time_ms() - 375.0).abs() < 1e-4,
+            "expected 375.0 ms, got {}",
+            chain.tape_echo.target_time_ms()
+        );
+
+        // Switch back to Quarter and change host BPM to 150.0 -> dynamically updates to 400.0 ms
+        chain.set_echo_sync(SyncDivision::Quarter);
+        chain.set_host_bpm(150.0);
+        assert!(
+            (chain.tape_echo.target_time_ms() - 400.0).abs() < 1e-4,
+            "expected 400.0 ms, got {}",
+            chain.tape_echo.target_time_ms()
+        );
+
+        // Verify ModRack & BbdFlanger tempo sync at 120 BPM
+        chain.set_host_bpm(120.0);
+        chain.set_mod_sync(SyncDivision::Quarter);
+        assert_eq!(chain.mod_sync(), SyncDivision::Quarter);
+        let expected_hz = 120.0 / (60.0 * 1.0 * 4.0); // 0.5 Hz
+        assert!(
+            (chain.flanger.active_rate_hz() - expected_hz).abs() < 1e-5,
+            "expected flanger rate {expected_hz} Hz, got {}",
+            chain.flanger.active_rate_hz()
+        );
+        assert!(
+            (chain.mod_rack.active_rate_hz() - expected_hz).abs() < 1e-5,
+            "expected mod_rack rate {expected_hz} Hz, got {}",
+            chain.mod_rack.active_rate_hz()
+        );
+
+        // Dynamic BPM update to 150 BPM + Eighth -> 150 / (60 * 0.5 * 4) = 1.25 Hz
+        chain.set_mod_sync(SyncDivision::Eighth);
+        chain.set_host_bpm(150.0);
+        let expected_hz_150 = 150.0 / (60.0 * 0.5 * 4.0); // 1.25 Hz
+        assert!((chain.flanger.active_rate_hz() - expected_hz_150).abs() < 1e-5);
+        assert!((chain.mod_rack.active_rate_hz() - expected_hz_150).abs() < 1e-5);
+
+        // Returning to Free restores manual knob control
+        chain.tape_echo.set_control("time", 0.0); // 20 ms
+        chain.set_echo_sync(SyncDivision::Free);
+        assert!((chain.tape_echo.target_time_ms() - 20.0).abs() < 1e-4);
+
+        chain.flanger.set_control("rate", 0.0); // 0.05 Hz
+        chain.mod_rack.set_control("rate", 0.0); // 0.08 Hz
+        chain.set_mod_sync(SyncDivision::Free);
+        assert!((chain.flanger.active_rate_hz() - 0.05).abs() < 1e-5);
+        assert!((chain.mod_rack.active_rate_hz() - 0.08).abs() < 1e-5);
     }
 }

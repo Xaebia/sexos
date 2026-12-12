@@ -2,6 +2,40 @@
 
 use core::f32::consts::PI;
 
+/// Musical rhythmic note division for host-BPM tempo sync in Tape Echo & Mod FX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncDivision {
+    /// Unsynced free-running time (ms) or LFO rate (Hz).
+    #[default]
+    Free,
+    /// Quarter note (1.0 beat).
+    Quarter,
+    /// Dotted eighth note (0.75 beats).
+    DottedEighth,
+    /// Eighth note (0.5 beats).
+    Eighth,
+    /// Sixteenth note (0.25 beats).
+    Sixteenth,
+    /// Half note (2.0 beats).
+    Half,
+}
+
+impl SyncDivision {
+    /// Number of quarter-note beats per cycle/delay for this rhythmic division.
+    /// Returns `0.0` for [`SyncDivision::Free`].
+    #[inline]
+    pub const fn beats_multiplier(&self) -> f32 {
+        match self {
+            Self::Free => 0.0,
+            Self::Quarter => 1.0,
+            Self::DottedEighth => 0.75,
+            Self::Eighth => 0.5,
+            Self::Sixteenth => 0.25,
+            Self::Half => 2.0,
+        }
+    }
+}
+
 #[inline(always)]
 pub fn flush_denormal(x: f32) -> f32 {
     if x.abs() < 1e-24 {

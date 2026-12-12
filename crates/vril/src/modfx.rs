@@ -162,6 +162,7 @@ pub struct BbdFlanger {
     grit_sm: Smoother,
 
     lfo_phase: f32,
+    synced_rate_hz: Option<f32>,
     env: f32,
     ch: [FlangerChannel; 2],
 }
@@ -193,9 +194,33 @@ impl BbdFlanger {
             mix_sm: Smoother::new(0.50, 10.0, sr),
             grit_sm: Smoother::new(0.55, 25.0, sr),
             lfo_phase: 0.0,
+            synced_rate_hz: None,
             env: 0.0,
             ch: [FlangerChannel::new(sr), FlangerChannel::new(sr)],
         }
+    }
+
+    /// Override the LFO rate in Hz (`0.05..=8.0 Hz`) for host-BPM tempo sync,
+    /// or pass `None` to return to the free-running `rate` knob. Zero heap allocations.
+    #[inline]
+    pub fn set_synced_rate_hz(&mut self, hz: Option<f32>) {
+        self.synced_rate_hz = match hz {
+            Some(v) if v.is_finite() && v > 0.0 => Some(v.clamp(0.05, 8.0)),
+            _ => None,
+        };
+    }
+
+    /// Set tempo-synced LFO rate in Hz (`0.05..=8.0 Hz`).
+    #[inline]
+    pub fn set_rate_hz(&mut self, hz: f32) {
+        self.set_synced_rate_hz(Some(hz));
+    }
+
+    /// Active LFO rate in Hz (tempo-synced override or free-running `rate` knob).
+    #[inline]
+    pub fn active_rate_hz(&self) -> f32 {
+        self.synced_rate_hz
+            .unwrap_or_else(|| 0.05 * (160.0_f32).powf(self.rate_norm))
     }
 }
 
@@ -304,8 +329,8 @@ impl VoltEffect for BbdFlanger {
         }
         let n = left.len().min(right.len());
         let sr = self.sr;
-        // 0.05 .. 8.0 Hz exponential LFO rate
-        let rate_hz = 0.05 * (160.0_f32).powf(self.rate_norm);
+        // 0.05 .. 8.0 Hz exponential LFO rate (or host-BPM synced override)
+        let rate_hz = self.active_rate_hz();
         let phase_inc = rate_hz / sr;
         let tzf_mode = self.tzf_norm >= 0.5;
 
@@ -649,6 +674,7 @@ pub struct ModRack {
     mix_sm: Smoother,
 
     lfo_phase: f32,
+    synced_rate_hz: Option<f32>,
     wah_env: f32,
     ch: [ModChannel; 2],
 }
@@ -677,9 +703,33 @@ impl ModRack {
             fb_sm: Smoother::new(0.35, 12.0, sr),
             mix_sm: Smoother::new(0.55, 10.0, sr),
             lfo_phase: 0.0,
+            synced_rate_hz: None,
             wah_env: 0.0,
             ch: [ModChannel::new(sr), ModChannel::new(sr)],
         }
+    }
+
+    /// Override the LFO rate in Hz (`0.08..=10.0 Hz`) for host-BPM tempo sync,
+    /// or pass `None` to return to the free-running `rate` knob. Zero heap allocations.
+    #[inline]
+    pub fn set_synced_rate_hz(&mut self, hz: Option<f32>) {
+        self.synced_rate_hz = match hz {
+            Some(v) if v.is_finite() && v > 0.0 => Some(v.clamp(0.08, 10.0)),
+            _ => None,
+        };
+    }
+
+    /// Set tempo-synced LFO rate in Hz (`0.08..=10.0 Hz`).
+    #[inline]
+    pub fn set_rate_hz(&mut self, hz: f32) {
+        self.set_synced_rate_hz(Some(hz));
+    }
+
+    /// Active LFO rate in Hz (tempo-synced override or free-running `rate` knob).
+    #[inline]
+    pub fn active_rate_hz(&self) -> f32 {
+        self.synced_rate_hz
+            .unwrap_or_else(|| 0.08 * (125.0_f32).powf(self.rate_norm))
     }
 }
 
@@ -785,8 +835,8 @@ impl VoltEffect for ModRack {
         let n = left.len().min(right.len());
         let sr = self.sr;
 
-        // Exponential LFO rate: 0.08 .. 10.0 Hz
-        let rate_hz = 0.08 * (125.0_f32).powf(self.rate_norm);
+        // Exponential LFO rate: 0.08 .. 10.0 Hz (or host-BPM synced override)
+        let rate_hz = self.active_rate_hz();
         let phase_inc = rate_hz / sr;
         let phase_offset = 0.5 * self.stereo_norm;
 

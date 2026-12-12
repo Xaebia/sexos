@@ -6,6 +6,7 @@
 
 use crate::acoustic_stage::{AcousticStage, MicArrayKind, Radiator4, RoomGeometry, StagePose};
 use crate::chain::VolkerChain;
+use crate::dsp::SyncDivision;
 use crate::ir::IrInfo;
 use crate::neural::ModelInfo;
 
@@ -277,6 +278,57 @@ impl VrilMoanEffect {
         self.chain.load_cab_ir_wav(bytes)
     }
 
+    /// 1-click Reference Match EQ: configures the 8-band `DynamicEq` to match
+    /// `source_db` toward `target_db` at `strength` (`0.0..=1.0`).
+    pub fn match_eq_to_profile(
+        &mut self,
+        source_db: &[f32; 8],
+        target_db: &[f32; 8],
+        strength: f32,
+    ) {
+        self.chain.match_eq_to_profile(source_db, target_db, strength);
+    }
+
+    /// Load a secondary stereo cabinet IR (Slot B) for phase-aligned dual-IR blending.
+    pub fn load_cab_ir_b(&mut self, ir_l: &[f32], ir_r: &[f32], src_sr: f32) -> IrInfo {
+        self.chain.load_cab_ir_b(ir_l, ir_r, src_sr)
+    }
+
+    /// Set dual-IR cabinet blend (`0.0` = 100% IR A, `1.0` = 100% IR B).
+    #[inline]
+    pub fn set_cab_ir_blend(&mut self, blend: f32) {
+        self.chain.set_cab_ir_blend(blend);
+    }
+
+    /// Set parallel dry/wet mix (`0.0` = 100% wet, `1.0` = 100% dry).
+    #[inline]
+    pub fn set_parallel_dry_mix(&mut self, mix: f32) {
+        self.chain.set_parallel_dry_mix(mix);
+    }
+
+    /// Configure LR4 frequency-split routing (`0.0` disables frequency split).
+    pub fn set_split_low_hz(&mut self, hz: f32) {
+        self.chain.set_split_low_hz(hz);
+    }
+
+    /// Set host DAW tempo in BPM (`20.0..=300.0`) for tempo-synced Tape Echo & Mod FX.
+    #[inline]
+    pub fn set_host_bpm(&mut self, bpm: f32) {
+        self.chain.set_host_bpm(bpm);
+    }
+
+    /// Set host-BPM tempo sync division for Tape Echo.
+    #[inline]
+    pub fn set_echo_sync(&mut self, div: SyncDivision) {
+        self.chain.set_echo_sync(div);
+    }
+
+    /// Set host-BPM tempo sync division for BBD Flanger and ModRack.
+    #[inline]
+    pub fn set_mod_sync(&mut self, div: SyncDivision) {
+        self.chain.set_mod_sync(div);
+    }
+
     /// Immutable access to the underlying [`VolkerChain`].
     #[inline]
     pub fn chain(&self) -> &VolkerChain {
@@ -293,6 +345,7 @@ impl VrilMoanEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::effect::VoltEffect;
 
     #[test]
     fn moan_effect_stereo_processing_presets_and_params() {
@@ -345,5 +398,43 @@ mod tests {
         assert!(out_r.iter().all(|x| x.is_finite()));
 
         fx.reset();
+    }
+
+    #[test]
+    fn moan_effect_pro_features_match_eq_dual_ir_split_and_bpm_sync() {
+        let mut fx = VrilMoanEffect::new(48_000.0);
+
+        let src = [-18.0, -16.0, -14.0, -12.0, -12.0, -14.0, -16.0, -20.0];
+        let tgt = [-12.0, -12.0, -14.0, -16.0, -14.0, -12.0, -10.0, -10.0];
+        fx.match_eq_to_profile(&src, &tgt, 0.85);
+        assert!(!fx.chain().eq.bypassed());
+
+        fx.load_cab_ir_b(&[1.0, 0.0], &[1.0, 0.0], 48_000.0);
+        fx.set_cab_ir_blend(0.4);
+        assert!((fx.chain().cab_ir_blend() - 0.4).abs() < 1e-6);
+
+        fx.set_parallel_dry_mix(0.25);
+        assert!((fx.chain().parallel_dry_mix() - 0.25).abs() < 1e-6);
+
+        fx.set_split_low_hz(160.0);
+        assert!((fx.chain().split_low_hz() - 160.0).abs() < 1e-4);
+
+        fx.set_host_bpm(120.0);
+        fx.set_echo_sync(SyncDivision::Quarter);
+        fx.set_mod_sync(SyncDivision::Eighth);
+        assert!((fx.chain().tape_echo.target_time_ms() - 500.0).abs() < 1e-4);
+        assert!((fx.chain().flanger.active_rate_hz() - 1.0).abs() < 1e-5);
+        assert!((fx.chain().mod_rack.active_rate_hz() - 1.0).abs() < 1e-5);
+
+        fx.set_host_bpm(150.0);
+        assert!((fx.chain().tape_echo.target_time_ms() - 400.0).abs() < 1e-4);
+
+        let in_l = [0.25_f32; MOAN_PLUGIN_BLOCK];
+        let in_r = [0.25_f32; MOAN_PLUGIN_BLOCK];
+        let mut out_l = [0.0_f32; MOAN_PLUGIN_BLOCK];
+        let mut out_r = [0.0_f32; MOAN_PLUGIN_BLOCK];
+        fx.process(&in_l, &in_r, &mut out_l, &mut out_r);
+        assert!(out_l.iter().all(|x| x.is_finite()));
+        assert!(out_r.iter().all(|x| x.is_finite()));
     }
 }
