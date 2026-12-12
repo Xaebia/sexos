@@ -1706,6 +1706,7 @@ impl SympPoly5ProEngine {
             },
             SympEventKind::ChannelPressure { .. } => {}
             SympEventKind::ParamSet { .. } => {}
+            _ => {}
         }
     }
 

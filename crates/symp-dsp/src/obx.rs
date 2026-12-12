@@ -1256,6 +1256,7 @@ impl SympObxEngine {
                     self.set_param(spec.id, val);
                 }
             }
+            _ => {}
         }
     }
 }

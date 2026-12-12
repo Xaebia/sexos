@@ -2417,6 +2417,7 @@ impl SympFm4Engine {
                     self.set_param(pid, val);
                 }
             }
+            _ => {}
         }
     }
 }

@@ -134,9 +134,19 @@ fn norm_to_gain_db(n: f32) -> f32 {
 }
 
 #[inline]
+fn gain_db_to_norm(db: f32) -> f32 {
+    ((db.clamp(-18.0, 18.0) + 18.0) / 36.0).clamp(0.0, 1.0)
+}
+
+#[inline]
 fn norm_to_q(n: f32) -> f32 {
     // 0.25 to 16.0 log-spaced; at n = 1/3 -> Q = 1.0
     0.25 * (64.0_f32).powf(n.clamp(0.0, 1.0))
+}
+
+#[inline]
+fn q_to_norm(q: f32) -> f32 {
+    ((q.clamp(0.25, 16.0) / 0.25).log2() / 6.0).clamp(0.0, 1.0)
 }
 
 #[inline]
@@ -495,6 +505,68 @@ impl DynamicEq {
             "thresh" => Some(b.thresh_norm),
             "place" => Some(b.place_norm),
             _ => None,
+        }
+    }
+
+    /// 1-click Reference Match EQ: computes the level-normalized spectral delta
+    /// `(target_db[i] - source_db[i])` (mean-centered so overall loudness stays neutral),
+    /// scales by `strength.clamp(0.0, 1.0)`, clamps each band gain to `[-12.0, +12.0]` dB,
+    /// and configures all 8 bands at [`crate::profiler::BAND_FREQS`] (LowShelf on band 0,
+    /// Bell on bands 1..7, HighShelf on band 7) with zero heap allocations.
+    pub fn match_spectral_profile(
+        &mut self,
+        source_db: &[f32; NUM_BANDS],
+        target_db: &[f32; NUM_BANDS],
+        strength: f32,
+    ) {
+        let strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let mut deltas = [0.0_f32; NUM_BANDS];
+        let mut sum = 0.0_f32;
+        for i in 0..NUM_BANDS {
+            let d = target_db[i] - source_db[i];
+            let clean = if d.is_finite() { d } else { 0.0 };
+            deltas[i] = clean;
+            sum += clean;
+        }
+        let mean_delta = sum / (NUM_BANDS as f32);
+
+        let sr = self.sr;
+        let voicing = self.voicing;
+        for i in 0..NUM_BANDS {
+            let gain_db = ((deltas[i] - mean_delta) * strength).clamp(-12.0, 12.0);
+            let kind = match i {
+                0 => BandKind::LowShelf,
+                7 => BandKind::HighShelf,
+                _ => BandKind::Bell,
+            };
+            let freq_hz = crate::profiler::BAND_FREQS[i];
+            let q = match i {
+                0 | 7 => 1.0,
+                _ => 1.15,
+            };
+
+            let b = &mut self.bands[i];
+            b.on = true;
+            b.kind = kind;
+            b.type_norm = kind.to_norm();
+            b.freq_hz = freq_hz;
+            b.freq_norm = freq_to_norm(freq_hz);
+            b.gain_db = gain_db;
+            b.gain_norm = gain_db_to_norm(gain_db);
+            b.q = q;
+            b.q_norm = q_to_norm(q);
+            b.dyn_norm = 0.5;
+            b.dyn_range_db = 0.0;
+            b.live_dyn_gain_db = 0.0;
+            b.place_norm = 0.0;
+            b.placement = BandPlacement::Stereo;
+            b.update_detector(sr);
+            b.update_filter(sr, voicing);
         }
     }
 
@@ -927,5 +999,78 @@ mod tests {
         assert!((eq.get_control("voicing").unwrap() - 0.5).abs() < 1e-6);
         assert!(!eq.set_control("b9_gain", 0.5));
         assert_eq!(eq.get_control("b9_gain"), None);
+    }
+
+    #[test]
+    fn match_spectral_profile_reduces_tilted_noise_mae_over_60_percent() {
+        let sr = 48000.0;
+        let n = 32768;
+
+        // Generate deterministic broadband pink noise and apply a pronounced spectral tilt
+        // (muddy bass boost + dark high-end roll-off) as the source signal.
+        let (mut src_l, mut src_r) = crate::profiler::generate_test_signal(n, sr);
+        let mut tilt_lp_l = Biquad::bypass();
+        let mut tilt_lp_r = Biquad::bypass();
+        tilt_lp_l.set_params(BiquadKind::HighShelf, 2500.0, 0.8, -8.0, sr);
+        tilt_lp_r.set_params(BiquadKind::HighShelf, 2500.0, 0.8, -8.0, sr);
+        let mut tilt_lo_l = Biquad::bypass();
+        let mut tilt_lo_r = Biquad::bypass();
+        tilt_lo_l.set_params(BiquadKind::LowShelf, 180.0, 0.8, 7.0, sr);
+        tilt_lo_r.set_params(BiquadKind::LowShelf, 180.0, 0.8, 7.0, sr);
+
+        for i in 0..n {
+            src_l[i] = tilt_lp_l.tick(tilt_lo_l.tick(src_l[i]));
+            src_r[i] = tilt_lp_r.tick(tilt_lo_r.tick(src_r[i]));
+        }
+
+        let source_prof = crate::profiler::analyze_stereo(&src_l, &src_r, sr);
+        // Reference target: bright studio curve (shifted by +6 dB to test level-neutrality)
+        let mut target_db = crate::profiler::genre_target_curve("Funk / Disco");
+        for v in &mut target_db {
+            *v += 6.0;
+        }
+
+        let mae_before = crate::profiler::spectral_error_db(&source_prof.band_db, &target_db);
+        assert!(
+            mae_before > 4.0,
+            "tilted source should have significant initial MAE, got {:.2} dB",
+            mae_before
+        );
+
+        let mut eq = DynamicEq::new(sr);
+        eq.match_spectral_profile(&source_prof.band_db, &target_db, 1.0);
+
+        // Verify band configuration (types, centers, gains clamped to [-12, +12], Q in 1.0..=1.2)
+        for i in 0..NUM_BANDS {
+            let b = &eq.bands[i];
+            assert!(b.on);
+            assert!((b.freq_hz - crate::profiler::BAND_FREQS[i]).abs() < 1e-3);
+            assert!(b.gain_db.is_finite() && (-12.0..=12.0).contains(&b.gain_db));
+            assert!((1.0..=1.2).contains(&b.q));
+        }
+        assert_eq!(eq.bands[0].kind, BandKind::LowShelf);
+        for i in 1..7 {
+            assert_eq!(eq.bands[i].kind, BandKind::Bell);
+        }
+        assert_eq!(eq.bands[7].kind, BandKind::HighShelf);
+
+        // Process the tilted signal through the matched EQ
+        let mut out_l = src_l.clone();
+        let mut out_r = src_r.clone();
+        eq.process(&mut out_l, &mut out_r);
+        assert!(out_l.iter().all(|x| x.is_finite()));
+        assert!(out_r.iter().all(|x| x.is_finite()));
+
+        let matched_prof = crate::profiler::analyze_stereo(&out_l, &out_r, sr);
+        let mae_after = crate::profiler::spectral_error_db(&matched_prof.band_db, &target_db);
+        let reduction_pct = ((mae_before - mae_after) / mae_before) * 100.0;
+
+        assert!(
+            reduction_pct > 60.0,
+            "expected >60% spectral MAE reduction, got {:.1}% (before={:.2} dB, after={:.2} dB)",
+            reduction_pct,
+            mae_before,
+            mae_after
+        );
     }
 }

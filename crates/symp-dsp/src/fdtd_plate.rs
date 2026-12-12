@@ -1181,6 +1181,7 @@ impl SympFdtdPlateEngine {
                     self.set_param(spec.id, val);
                 }
             }
+            _ => {}
         }
     }
 }

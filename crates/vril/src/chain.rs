@@ -4,7 +4,7 @@
 //! zero-allocation real-time signal chain with bypassed slots costing zero CPU.
 
 use crate::analog::{NoiseGate, PedalDrive, TubeAmp};
-use crate::dsp::{db_to_lin, SafetyLimiter};
+use crate::dsp::{db_to_lin, Biquad, BiquadKind, SafetyLimiter};
 use crate::dynamics::StudioCompressor;
 use crate::effect::VoltEffect;
 use crate::eq::DynamicEq;
@@ -91,10 +91,23 @@ pub struct VolkerChain {
     /// Active signal-flow routing order (reorderable at runtime!).
     pub order: [SlotId; NUM_SLOTS],
     pub master_gain_norm: f32,
+    parallel_dry_mix: f32,
+    split_low_hz: f32,
+    host_bpm: f32,
+    split_lp1_l: Biquad,
+    split_lp2_l: Biquad,
+    split_lp1_r: Biquad,
+    split_lp2_r: Biquad,
+    split_hp1_l: Biquad,
+    split_hp2_l: Biquad,
+    split_hp1_r: Biquad,
+    split_hp2_r: Biquad,
     limiter: SafetyLimiter,
     sample_rate: f32,
     scratch_in_l: Vec<f32>,
     scratch_in_r: Vec<f32>,
+    scratch_low_l: Vec<f32>,
+    scratch_low_r: Vec<f32>,
 }
 
 impl Default for VolkerChain {
@@ -134,10 +147,23 @@ impl VolkerChain {
                 SlotId::Reverb,
             ],
             master_gain_norm: 0.5,
+            parallel_dry_mix: 0.0,
+            split_low_hz: 0.0,
+            host_bpm: 120.0,
+            split_lp1_l: Biquad::bypass(),
+            split_lp2_l: Biquad::bypass(),
+            split_lp1_r: Biquad::bypass(),
+            split_lp2_r: Biquad::bypass(),
+            split_hp1_l: Biquad::bypass(),
+            split_hp2_l: Biquad::bypass(),
+            split_hp1_r: Biquad::bypass(),
+            split_hp2_r: Biquad::bypass(),
             limiter: SafetyLimiter::new(sr),
             sample_rate: sr,
             scratch_in_l: vec![0.0; 2048],
             scratch_in_r: vec![0.0; 2048],
+            scratch_low_l: vec![0.0; 2048],
+            scratch_low_r: vec![0.0; 2048],
         };
         chain.load_preset(0);
         chain.refresh_curves();
@@ -160,6 +186,10 @@ impl VolkerChain {
         self.reverb.set_sample_rate(sr);
         self.wear.set_sample_rate(sr);
         self.limiter.set_sample_rate(sr);
+        if self.split_low_hz > 0.0 {
+            self.split_low_hz = self.split_low_hz.clamp(20.0, sr * 0.45);
+            self.update_split_filters();
+        }
         self.refresh_curves();
     }
 
@@ -177,6 +207,7 @@ impl VolkerChain {
         self.reverb.reset();
         self.wear.reset();
         self.limiter.reset();
+        self.reset_split_filters();
     }
 
     /// Reorder two positions in the signal chain.
@@ -444,6 +475,101 @@ impl VolkerChain {
         info
     }
 
+    /// Load a secondary stereo cabinet IR (Slot B) for phase-aligned dual-IR blending.
+    pub fn load_cab_ir_b(&mut self, ir_l: &[f32], ir_r: &[f32], src_sr: f32) -> IrInfo {
+        let info = self.cab_ir.load_secondary_ir(ir_l, ir_r, src_sr);
+        self.cab_ir.set_bypassed(false);
+        info
+    }
+
+    /// Set dual-IR cabinet blend (`0.0` = 100% IR A, `1.0` = 100% IR B, `0.5` = 50/50 blend).
+    #[inline]
+    pub fn set_cab_ir_blend(&mut self, blend: f32) {
+        self.cab_ir.set_ir_blend(blend);
+    }
+
+    /// Current dual-IR cabinet blend (`0.0..=1.0`).
+    #[inline]
+    pub fn cab_ir_blend(&self) -> f32 {
+        self.cab_ir.ir_blend()
+    }
+
+    /// Set parallel dry/wet mix (`0.0` = 100% wet serial chain, `1.0` = 100% dry input).
+    #[inline]
+    pub fn set_parallel_dry_mix(&mut self, mix: f32) {
+        self.parallel_dry_mix = if mix.is_finite() {
+            mix.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Current parallel dry mix (`0.0..=1.0`).
+    #[inline]
+    pub fn parallel_dry_mix(&self) -> f32 {
+        self.parallel_dry_mix
+    }
+
+    /// Configure zero-alloc LR4 frequency-split routing: audio below `hz` bypasses the
+    /// pedal/amp/cab chain clean & tight while audio above `hz` runs through the full chain.
+    /// Pass `0.0` (or `<= 0.0`) to disable frequency-split routing.
+    pub fn set_split_low_hz(&mut self, hz: f32) {
+        if !hz.is_finite() || hz <= 0.0 {
+            self.split_low_hz = 0.0;
+            self.reset_split_filters();
+        } else {
+            self.split_low_hz = hz.clamp(20.0, self.sample_rate * 0.45);
+            self.update_split_filters();
+        }
+    }
+
+    /// Active low-band crossover frequency in Hz (`0.0` when disabled).
+    #[inline]
+    pub fn split_low_hz(&self) -> f32 {
+        self.split_low_hz
+    }
+
+    /// Store host DAW tempo in BPM (clamped to `20.0..=300.0`) for tempo-synced Tape Echo / Mod FX.
+    #[inline]
+    pub fn set_host_bpm(&mut self, bpm: f32) {
+        if bpm.is_finite() && bpm > 0.0 {
+            self.host_bpm = bpm.clamp(20.0, 300.0);
+        }
+    }
+
+    /// Current host DAW tempo in BPM.
+    #[inline]
+    pub fn host_bpm(&self) -> f32 {
+        self.host_bpm
+    }
+
+    fn update_split_filters(&mut self) {
+        // LR4 crossover: two cascaded 2nd-order Butterworth filters (Q = 1 / sqrt(2))
+        // give 24 dB/oct rolloff and flat, in-phase 0 dB summation across the crossover.
+        const Q_BUTTERWORTH: f32 = core::f32::consts::FRAC_1_SQRT_2;
+        let hz = self.split_low_hz;
+        let sr = self.sample_rate;
+        self.split_lp1_l.set_params(BiquadKind::LowPass, hz, Q_BUTTERWORTH, 0.0, sr);
+        self.split_lp2_l.set_params(BiquadKind::LowPass, hz, Q_BUTTERWORTH, 0.0, sr);
+        self.split_lp1_r.set_params(BiquadKind::LowPass, hz, Q_BUTTERWORTH, 0.0, sr);
+        self.split_lp2_r.set_params(BiquadKind::LowPass, hz, Q_BUTTERWORTH, 0.0, sr);
+        self.split_hp1_l.set_params(BiquadKind::HighPass, hz, Q_BUTTERWORTH, 0.0, sr);
+        self.split_hp2_l.set_params(BiquadKind::HighPass, hz, Q_BUTTERWORTH, 0.0, sr);
+        self.split_hp1_r.set_params(BiquadKind::HighPass, hz, Q_BUTTERWORTH, 0.0, sr);
+        self.split_hp2_r.set_params(BiquadKind::HighPass, hz, Q_BUTTERWORTH, 0.0, sr);
+    }
+
+    fn reset_split_filters(&mut self) {
+        self.split_lp1_l.reset();
+        self.split_lp2_l.reset();
+        self.split_lp1_r.reset();
+        self.split_lp2_r.reset();
+        self.split_hp1_l.reset();
+        self.split_hp2_l.reset();
+        self.split_hp1_r.reset();
+        self.split_hp2_r.reset();
+    }
+
     /// Total number of built-in native presets (legacy factory + studio rigs + artist rigs).
     #[inline]
     pub const fn preset_count() -> usize {
@@ -461,6 +587,21 @@ impl VolkerChain {
         self.comp.fill_sidechain_curve(&mut self.telemetry.sc_curve_db);
     }
 
+    /// 1-click Reference Match EQ: configures the 8-band `DynamicEq` to match
+    /// `source_db` toward `target_db` (level-normalized) at `strength` (`0.0..=1.0`),
+    /// enables the EQ slot automatically, and refreshes the EQ telemetry curve.
+    pub fn match_eq_to_profile(
+        &mut self,
+        source_db: &[f32; 8],
+        target_db: &[f32; 8],
+        strength: f32,
+    ) {
+        self.eq
+            .match_spectral_profile(source_db, target_db, strength);
+        self.set_slot_bypass(SlotId::DynamicEq as usize, false);
+        self.eq.fill_response_curve(&mut self.telemetry.eq_curve_db);
+    }
+
     /// Load any built-in native preset (`0..VolkerChain::preset_count()`).
     /// Zero heap allocations — safe to call on the audio thread.
     pub fn load_preset(&mut self, idx: usize) {
@@ -470,6 +611,8 @@ impl VolkerChain {
         }
         self.wear.set_global(0.0);
         self.master_gain_norm = 0.5;
+        self.parallel_dry_mix = 0.0;
+        self.set_split_low_hz(0.0);
 
         let p_idx = idx % Self::preset_count();
         if p_idx >= LEGACY_PRESET_COUNT {
@@ -650,56 +793,130 @@ impl VolkerChain {
         self.refresh_curves();
     }
 
+    #[inline]
+    fn process_slots_and_wear(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for slot in self.order {
+            match slot {
+                SlotId::NoiseGate => self.gate.process(left, right),
+                SlotId::PedalDrive => self.drive.process(left, right),
+                SlotId::TubeAmp => self.tube_amp.process(left, right),
+                SlotId::NeuralAmp => self.neural_amp.process(left, right),
+                SlotId::CabIr => self.cab_ir.process(left, right),
+                SlotId::Compressor => self.comp.process(left, right),
+                SlotId::DynamicEq => self.eq.process(left, right),
+                SlotId::BbdFlanger => self.flanger.process(left, right),
+                SlotId::ModRack => self.mod_rack.process(left, right),
+                SlotId::TapeEcho => self.tape_echo.process(left, right),
+                SlotId::Reverb => self.reverb.process(left, right),
+            }
+        }
+        self.wear.process(left, right);
+    }
+
     /// Zero-allocation real-time stereo block processing.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
         if n == 0 {
             return;
         }
-        let copy_n = n.min(self.scratch_in_l.len());
-        self.scratch_in_l[..copy_n].copy_from_slice(&left[..copy_n]);
-        self.scratch_in_r[..copy_n].copy_from_slice(&right[..copy_n]);
 
-        for slot in self.order {
-            match slot {
-                SlotId::NoiseGate => self.gate.process(&mut left[..n], &mut right[..n]),
-                SlotId::PedalDrive => self.drive.process(&mut left[..n], &mut right[..n]),
-                SlotId::TubeAmp => self.tube_amp.process(&mut left[..n], &mut right[..n]),
-                SlotId::NeuralAmp => self.neural_amp.process(&mut left[..n], &mut right[..n]),
-                SlotId::CabIr => self.cab_ir.process(&mut left[..n], &mut right[..n]),
-                SlotId::Compressor => self.comp.process(&mut left[..n], &mut right[..n]),
-                SlotId::DynamicEq => self.eq.process(&mut left[..n], &mut right[..n]),
-                SlotId::BbdFlanger => self.flanger.process(&mut left[..n], &mut right[..n]),
-                SlotId::ModRack => self.mod_rack.process(&mut left[..n], &mut right[..n]),
-                SlotId::TapeEcho => self.tape_echo.process(&mut left[..n], &mut right[..n]),
-                SlotId::Reverb => self.reverb.process(&mut left[..n], &mut right[..n]),
-            }
-        }
-
-        self.wear.process(&mut left[..n], &mut right[..n]);
-
-        // Master output trim (-24 .. +24 dB, 0.5 = 0 dB) + transparent safety limiter
-        // (never lets the host hard-clip at 0 dBFS, which is what made hot presets sound coarse).
         let master_db = (self.master_gain_norm - 0.5) * 48.0;
         let master_lin = db_to_lin(master_db);
-        for i in 0..n {
-            let (l, r) = self.limiter.tick(left[i] * master_lin, right[i] * master_lin);
-            left[i] = l;
-            right[i] = r;
+
+        let split_active = self.split_low_hz > 0.0;
+        let parallel_active = self.parallel_dry_mix > 0.0;
+
+        if !split_active && !parallel_active {
+            // Fast serial path (bit-identical to pure serial processing)
+            let copy_n = n.min(self.scratch_in_l.len());
+            self.scratch_in_l[..copy_n].copy_from_slice(&left[..copy_n]);
+            self.scratch_in_r[..copy_n].copy_from_slice(&right[..copy_n]);
+
+            self.process_slots_and_wear(&mut left[..n], &mut right[..n]);
+
+            // Master output trim (-24 .. +24 dB, 0.5 = 0 dB) + transparent safety limiter
+            // (never lets the host hard-clip at 0 dBFS, which is what made hot presets sound coarse).
+            for i in 0..n {
+                let (l, r) = self.limiter.tick(left[i] * master_lin, right[i] * master_lin);
+                left[i] = l;
+                right[i] = r;
+            }
+
+            // Update live telemetry
+            let (gr_l, gr_r) = if self.comp.bypassed() {
+                (0.0, 0.0)
+            } else {
+                self.comp.last_gr_db()
+            };
+            self.telemetry.push_gr(gr_l, gr_r);
+            self.telemetry.update_io_meters(
+                &self.scratch_in_l[..copy_n],
+                &self.scratch_in_r[..copy_n],
+                &left[..copy_n],
+                &right[..copy_n],
+            );
+            return;
         }
 
-        // Update live telemetry
+        // Zero-allocation chunked parallel dry / LR4 frequency-split routing
+        let chunk_cap = self.scratch_in_l.len();
+        let dry_mix = self.parallel_dry_mix;
+        let wet_mix = 1.0 - dry_mix;
+        let mut offset = 0usize;
+        let mut last_len = 0usize;
+
+        while offset < n {
+            let len = (n - offset).min(chunk_cap);
+            let end = offset + len;
+            self.scratch_in_l[..len].copy_from_slice(&left[offset..end]);
+            self.scratch_in_r[..len].copy_from_slice(&right[offset..end]);
+
+            if split_active {
+                for i in 0..len {
+                    let in_l = left[offset + i];
+                    let in_r = right[offset + i];
+                    self.scratch_low_l[i] = self.split_lp2_l.tick(self.split_lp1_l.tick(in_l));
+                    self.scratch_low_r[i] = self.split_lp2_r.tick(self.split_lp1_r.tick(in_r));
+                    left[offset + i] = self.split_hp2_l.tick(self.split_hp1_l.tick(in_l));
+                    right[offset + i] = self.split_hp2_r.tick(self.split_hp1_r.tick(in_r));
+                }
+            }
+
+            self.process_slots_and_wear(&mut left[offset..end], &mut right[offset..end]);
+
+            for i in 0..len {
+                let mut l = left[offset + i];
+                let mut r = right[offset + i];
+                if split_active {
+                    l += self.scratch_low_l[i];
+                    r += self.scratch_low_r[i];
+                }
+                if parallel_active {
+                    l = l * wet_mix + self.scratch_in_l[i] * dry_mix;
+                    r = r * wet_mix + self.scratch_in_r[i] * dry_mix;
+                }
+                let (ol, or) = self.limiter.tick(l * master_lin, r * master_lin);
+                left[offset + i] = ol;
+                right[offset + i] = or;
+            }
+
+            last_len = len;
+            offset = end;
+        }
+
+        // Update live telemetry on final chunk
         let (gr_l, gr_r) = if self.comp.bypassed() {
             (0.0, 0.0)
         } else {
             self.comp.last_gr_db()
         };
         self.telemetry.push_gr(gr_l, gr_r);
+        let tail_start = n - last_len;
         self.telemetry.update_io_meters(
-            &self.scratch_in_l[..copy_n],
-            &self.scratch_in_r[..copy_n],
-            &left[..copy_n],
-            &right[..copy_n],
+            &self.scratch_in_l[..last_len],
+            &self.scratch_in_r[..last_len],
+            &left[tail_start..n],
+            &right[tail_start..n],
         );
     }
 
@@ -794,5 +1011,142 @@ mod tests {
         chain.move_slot(7, 1);
         assert_eq!(chain.order[1], SlotId::BbdFlanger);
         assert_eq!(chain.order.len(), NUM_SLOTS);
+    }
+
+    #[test]
+    fn match_eq_to_profile_enables_eq_and_updates_curve() {
+        let mut chain = VolkerChain::new(48000.0);
+        chain.set_slot_bypass(SlotId::DynamicEq as usize, true);
+        assert!(chain.is_slot_bypassed(SlotId::DynamicEq as usize));
+
+        let source = [-20.0, -18.0, -16.0, -14.0, -12.0, -14.0, -18.0, -22.0];
+        let target = [-14.0, -14.0, -16.0, -18.0, -16.0, -14.0, -12.0, -12.0];
+        chain.match_eq_to_profile(&source, &target, 1.0);
+
+        assert!(!chain.is_slot_bypassed(SlotId::DynamicEq as usize));
+        assert!(chain.telemetry.eq_curve_db.iter().all(|v| v.is_finite()));
+        assert!(chain.telemetry.eq_curve_db.iter().any(|v| v.abs() > 1.0));
+    }
+
+    fn dft_mag(samples: &[f32], freq_hz: f32, sr: f32) -> f32 {
+        let n = samples.len() as f32;
+        let w = 2.0 * core::f32::consts::PI * freq_hz / sr;
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        for (i, &s) in samples.iter().enumerate() {
+            let ph = (w as f64) * (i as f64);
+            re += (s as f64) * ph.cos();
+            im -= (s as f64) * ph.sin();
+        }
+        ((re * re + im * im).sqrt() / (n as f64)) as f32
+    }
+
+    #[test]
+    fn parallel_and_split_routing_serial_identity_and_sub_bass_thd() {
+        let sr = 48_000.0_f32;
+        let n = 4800usize; // 100 ms (exact integer cycles of 60 Hz and 1000 Hz)
+
+        let make_signal = || -> (Vec<f32>, Vec<f32>) {
+            let mut l = vec![0.0_f32; n];
+            let mut r = vec![0.0_f32; n];
+            for i in 0..n {
+                let t = i as f32 / sr;
+                let s = 0.45 * (2.0 * core::f32::consts::PI * 60.0 * t).sin()
+                    + 0.45 * (2.0 * core::f32::consts::PI * 1000.0 * t).sin();
+                l[i] = s;
+                r[i] = s;
+            }
+            (l, r)
+        };
+
+        let make_drive_chain = || {
+            let mut c = VolkerChain::new(sr);
+            for s in 0..NUM_SLOTS {
+                c.set_slot_bypass(s, true);
+            }
+            c.drive.set_bypassed(false);
+            c.drive.set_control("mode", 1.0); // Fuzz
+            c.drive.set_control("drive", 1.0);
+            c.drive.set_control("tone", 0.65);
+            c.drive.set_control("level", 0.70);
+            c.drive.set_control("mix", 1.0);
+            c.tube_amp.set_bypassed(false);
+            c.tube_amp.set_control("voicing", 0.75); // High-Gain
+            c.tube_amp.set_control("gain", 0.90);
+            c.tube_amp.set_control("bass", 0.75);
+            c.tube_amp.set_control("mid", 0.55);
+            c.tube_amp.set_control("treble", 0.60);
+            c.tube_amp.set_control("master", 0.55);
+            c.master_gain_norm = 0.5;
+            c
+        };
+
+        // 1. Bit-identical check: split_low_hz = 0.0 & parallel_dry_mix = 0.0 == default serial
+        let mut chain_default = make_drive_chain();
+        let (mut def_l, mut def_r) = make_signal();
+        chain_default.process(&mut def_l, &mut def_r);
+
+        let mut chain_explicit_zero = make_drive_chain();
+        chain_explicit_zero.set_split_low_hz(0.0);
+        chain_explicit_zero.set_parallel_dry_mix(0.0);
+        let (mut z_l, mut z_r) = make_signal();
+        chain_explicit_zero.process(&mut z_l, &mut z_r);
+
+        for i in 0..n {
+            assert_eq!(def_l[i].to_bits(), z_l[i].to_bits(), "serial L bit mismatch at {i}");
+            assert_eq!(def_r[i].to_bits(), z_r[i].to_bits(), "serial R bit mismatch at {i}");
+        }
+
+        // 2. Frequency-split routing at 180 Hz:
+        //    60 Hz sub-bass stays clean (very low THD), while 1 kHz is heavily distorted!
+        let mut chain_split = make_drive_chain();
+        chain_split.set_split_low_hz(180.0);
+        let (mut sp_l, mut sp_r) = make_signal();
+        chain_split.process(&mut sp_l, &mut sp_r);
+
+        // Analyze steady-state tail (second half = 2400 samples = 50 ms = 3 cycles of 60 Hz, 50 cycles of 1 kHz)
+        let tail_serial = &def_l[2400..];
+        let tail_split = &sp_l[2400..];
+
+        let thd_60 = |buf: &[f32]| -> f32 {
+            let f1 = dft_mag(buf, 60.0, sr).max(1e-6);
+            let h2 = dft_mag(buf, 120.0, sr);
+            let h3 = dft_mag(buf, 180.0, sr);
+            let h4 = dft_mag(buf, 240.0, sr);
+            let h5 = dft_mag(buf, 300.0, sr);
+            (h2 * h2 + h3 * h3 + h4 * h4 + h5 * h5).sqrt() / f1
+        };
+        let thd_1k = |buf: &[f32]| -> f32 {
+            let f1 = dft_mag(buf, 1000.0, sr).max(1e-6);
+            let h2 = dft_mag(buf, 2000.0, sr);
+            let h3 = dft_mag(buf, 3000.0, sr);
+            let h4 = dft_mag(buf, 4000.0, sr);
+            let h5 = dft_mag(buf, 5000.0, sr);
+            (h2 * h2 + h3 * h3 + h4 * h4 + h5 * h5).sqrt() / f1
+        };
+
+        let serial_60_thd = thd_60(tail_serial);
+        let split_60_thd = thd_60(tail_split);
+        let split_1k_thd = thd_1k(tail_split);
+        let split_60_fund = dft_mag(tail_split, 60.0, sr);
+
+        assert!(
+            split_60_fund > 0.15,
+            "60 Hz sub-bass fundamental should be preserved cleanly (got {split_60_fund})"
+        );
+        assert!(
+            split_60_thd < 0.05 && split_60_thd < serial_60_thd * 0.25,
+            "180 Hz split should keep 60 Hz sub-bass clean: split_thd={split_60_thd:.4}, serial_thd={serial_60_thd:.4}"
+        );
+        assert!(
+            split_1k_thd > 0.10,
+            "1 kHz should still be distorted through the pedal chain: split_1k_thd={split_1k_thd:.4}"
+        );
+
+        // 3. Host BPM and Dual-IR chain delegation sanity
+        chain_split.set_host_bpm(140.0);
+        assert_eq!(chain_split.host_bpm(), 140.0);
+        chain_split.load_cab_ir_b(&[1.0, 0.0], &[1.0, 0.0], sr);
+        chain_split.set_cab_ir_blend(0.5);
+        assert_eq!(chain_split.cab_ir_blend(), 0.5);
     }
 }

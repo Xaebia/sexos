@@ -1055,6 +1055,7 @@ impl SympTromboneEngine {
                 }
                 self.voice.apply_targets(&self.params);
             }
+            _ => {}
         }
     }
 
@@ -1236,6 +1237,7 @@ impl SympTrumpetEngine {
                 }
                 self.voice.apply_targets(&self.params);
             }
+            _ => {}
         }
     }
 
@@ -1634,6 +1636,7 @@ impl SympSaxEngine {
                 }
                 self.apply_targets();
             }
+            _ => {}
         }
     }
 

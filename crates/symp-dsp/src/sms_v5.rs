@@ -822,6 +822,7 @@ impl SympInstrument for SympSmsV5Engine {
                         self.cc11 = pressure.clamp(0.05, 1.0);
                     }
                     SympEventKind::ParamSet { .. } => {}
+                    _ => {}
                 }
                 ev_idx += 1;
             }

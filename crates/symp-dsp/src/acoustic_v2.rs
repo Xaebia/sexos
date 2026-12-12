@@ -1424,6 +1424,7 @@ impl SympAcousticV2Engine {
                     _ => {}
                 }
             }
+            _ => {}
         }
     }
 

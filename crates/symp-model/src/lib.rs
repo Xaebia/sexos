@@ -10,7 +10,7 @@
 extern crate std;
 
 #[cfg(all(not(feature = "std"), not(test)))]
-mod no_std_math {
+pub(crate) mod no_std_math {
     pub trait FloatExt {
         fn abs(self) -> f32;
         fn round(self) -> f32;
@@ -112,7 +112,9 @@ mod no_std_math {
 #[cfg(all(not(feature = "std"), not(test)))]
 use no_std_math::FloatExt;
 
+pub mod tuning;
 pub mod ui_skin;
+pub use tuning::TuningTable;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -308,6 +310,9 @@ pub enum SympEventKind {
     ControlChange { cc: u8, value: f32 },
     ChannelPressure { pressure: f32 },
     ParamSet { id: ParamId, norm: f32 },
+    PolyPressure { note: u8, pressure: f32 },
+    NotePitchOffset { note: u8, semitones: f32 },
+    NoteTimbre { note: u8, value: f32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

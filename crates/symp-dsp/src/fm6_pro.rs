@@ -2199,6 +2199,7 @@ impl SympFm6ProEngine {
                 self.mod_wheel = self.mod_wheel.max(pressure.clamp(0.0, 1.0));
             }
             SympEventKind::ParamSet { .. } => {}
+            _ => {}
         }
     }
 

@@ -1106,6 +1106,7 @@ impl SympCoupled4Engine {
                 self.channel_pressure = pressure.clamp(0.0, 1.0);
             }
             SympEventKind::ParamSet { .. } => {}
+            _ => {}
         }
     }
 

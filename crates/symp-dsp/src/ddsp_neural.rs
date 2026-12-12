@@ -1866,6 +1866,7 @@ impl SympDdspEngine {
                 let mapped = spec.min + norm.clamp(0.0, 1.0) * (spec.max - spec.min);
                 self.set_param(spec.id, mapped);
             }
+            _ => {}
         }
     }
 }

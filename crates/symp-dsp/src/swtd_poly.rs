@@ -1039,6 +1039,7 @@ impl SympInstrument for SympOffworldEngine {
                         _ => {}
                     },
                     SympEventKind::ParamSet { .. } => {}
+                    _ => {}
                 }
                 ev_idx += 1;
             }

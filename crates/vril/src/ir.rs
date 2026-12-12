@@ -550,7 +550,9 @@ pub struct CabIrProcessor {
     sr: f32,
     builtins: Vec<CabSlot>,
     custom: Option<CabSlot>,
+    secondary: Option<CabSlot>,
     active_slot: usize, // 0..=4 built-in, 5 custom WAV
+    ir_blend: f32,      // 0.0 = 100% IR A, 1.0 = 100% IR B (zero CPU for B when 0.0 or unloaded)
 
     // Controls
     cab_select_norm: f32,
@@ -591,7 +593,9 @@ impl CabIrProcessor {
             sr,
             builtins,
             custom: None,
+            secondary: None,
             active_slot: 2, // Default to 4x12 V30 Modern
+            ir_blend: 0.0,
             cab_select_norm: 0.4,
             mic_pos_norm: 0.45,
             low_cut_norm: 0.25,
@@ -680,6 +684,59 @@ impl CabIrProcessor {
         self.active_slot = NUM_BUILTIN_CABS;
         self.cab_select_norm = 1.0;
         info
+    }
+
+    /// Load a secondary stereo/dual-mono cabinet IR (Slot B) for phase-aligned dual-IR
+    /// mic blending. Performs resampling on load; `process()` remains strictly zero-allocation
+    /// and costs 0 CPU when unloaded or when `ir_blend == 0.0`.
+    pub fn load_secondary_ir(&mut self, ir_l: &[f32], ir_r: &[f32], src_sr: f32) -> IrInfo {
+        let src_sr = src_sr.max(8000.0);
+        let left = resample_linear(ir_l, src_sr, self.sr);
+        let right = resample_linear(ir_r, src_sr, self.sr);
+        let max_len = left.len().max(right.len());
+
+        let mut conv_l = PartitionedConvolver::new();
+        let mut conv_r = PartitionedConvolver::new();
+        conv_l.load_ir(&left);
+        conv_r.load_ir(&right);
+
+        let info = IrInfo {
+            name: "Secondary Cab IR (B)".to_string(),
+            sample_rate: self.sr as u32,
+            channels: 2,
+            length_samples: max_len,
+            bit_depth: 32,
+        };
+        self.secondary = Some(CabSlot {
+            conv: CabConvolver::DualMono {
+                left: conv_l,
+                right: conv_r,
+            },
+            info: info.clone(),
+        });
+        info
+    }
+
+    /// Unload the secondary cabinet IR (Slot B).
+    pub fn clear_secondary_ir(&mut self) {
+        self.secondary = None;
+    }
+
+    /// Set dual-IR blend (`0.0` = 100% IR A, `1.0` = 100% IR B, `0.5` = 50/50 phase-aligned blend).
+    #[inline]
+    pub fn set_ir_blend(&mut self, blend: f32) {
+        self.ir_blend = blend.clamp(0.0, 1.0);
+    }
+
+    /// Current dual-IR blend factor (`0.0..=1.0`).
+    #[inline]
+    pub fn ir_blend(&self) -> f32 {
+        self.ir_blend
+    }
+
+    /// Metadata for the secondary cabinet IR slot, if loaded.
+    pub fn secondary_ir_info(&self) -> Option<&IrInfo> {
+        self.secondary.as_ref().map(|s| &s.info)
     }
 
     /// Returns `true` if the currently active cabinet slot uses 4-channel True-Stereo convolution.
@@ -821,6 +878,9 @@ impl VoltEffect for CabIrProcessor {
         if let Some(c) = &mut self.custom {
             c.conv.reset();
         }
+        if let Some(s) = &mut self.secondary {
+            s.conv.reset();
+        }
         self.hpf_l.reset();
         self.hpf_r.reset();
         self.lpf_l.reset();
@@ -843,18 +903,44 @@ impl VoltEffect for CabIrProcessor {
         let tap1_r = self.sr * 0.0111;
         let tap2_r = self.sr * 0.0227;
 
+        let blend = self.ir_blend;
+        let use_b = self.secondary.is_some() && blend > 0.0;
+        let use_a = !use_b || blend < 1.0;
+        let inv_blend = 1.0 - blend;
+
         for i in 0..n {
             let dry_l = left[i];
             let dry_r = right[i];
 
-            let (mut wet_l, mut wet_r) = {
-                let slot = if self.active_slot >= NUM_BUILTIN_CABS && self.custom.is_some() {
+            let (mut wet_l, mut wet_r) = if use_a && use_b {
+                let slot_a = if self.active_slot >= NUM_BUILTIN_CABS && self.custom.is_some() {
                     self.custom.as_mut().unwrap()
                 } else {
                     let idx = self.active_slot.min(NUM_BUILTIN_CABS - 1);
                     &mut self.builtins[idx]
                 };
-                slot.conv.process_sample(dry_l, dry_r)
+                let (al, ar) = slot_a.conv.process_sample(dry_l, dry_r);
+                let (bl, br) = self
+                    .secondary
+                    .as_mut()
+                    .unwrap()
+                    .conv
+                    .process_sample(dry_l, dry_r);
+                (al * inv_blend + bl * blend, ar * inv_blend + br * blend)
+            } else if use_b {
+                self.secondary
+                    .as_mut()
+                    .unwrap()
+                    .conv
+                    .process_sample(dry_l, dry_r)
+            } else {
+                let slot_a = if self.active_slot >= NUM_BUILTIN_CABS && self.custom.is_some() {
+                    self.custom.as_mut().unwrap()
+                } else {
+                    let idx = self.active_slot.min(NUM_BUILTIN_CABS - 1);
+                    &mut self.builtins[idx]
+                };
+                slot_a.conv.process_sample(dry_l, dry_r)
             };
 
             wet_l = self.lpf_l.tick(self.hpf_l.tick(self.mic_shelf_l.tick(wet_l)));
@@ -1353,6 +1439,141 @@ mod tests {
                 "CabIrProcessor True-Stereo LR cross-bleed mismatch at {n}: r={} expected={}",
                 r[n],
                 0.5 * l[n - 2]
+            );
+        }
+    }
+
+    #[test]
+    fn dual_ir_blend_exact_a_b_and_midpoint() {
+        let make_cab = || {
+            let mut cab = CabIrProcessor::new(48_000.0);
+            cab.set_control("room", 0.0);
+            cab.set_control("mix", 1.0);
+            cab.set_control("mic_pos", 0.45);
+            cab.set_control("low_cut", 0.0);
+            cab.set_control("high_cut", 1.0);
+            // Settle smoothers
+            let mut wl = vec![0.0_f32; 2048];
+            let mut wr = vec![0.0_f32; 2048];
+            cab.process(&mut wl, &mut wr);
+            cab
+        };
+
+        // IR A: custom WAV with distinct L/R taps spanning partition 0 and partition 1
+        let mut ir_a_l = vec![0.0_f32; 160];
+        let mut ir_a_r = vec![0.0_f32; 160];
+        ir_a_l[0] = 0.8;
+        ir_a_l[10] = -0.3;
+        ir_a_l[140] = 0.2;
+        ir_a_r[0] = 0.6;
+        ir_a_r[15] = 0.25;
+        ir_a_r[145] = -0.15;
+
+        let mut wav_a_data = Vec::with_capacity(160 * 8);
+        for i in 0..160 {
+            wav_a_data.extend_from_slice(&ir_a_l[i].to_le_bytes());
+            wav_a_data.extend_from_slice(&ir_a_r[i].to_le_bytes());
+        }
+        let wav_a = make_wav(3, 2, 48000, 32, &wav_a_data);
+
+        // IR B: distinct secondary IR
+        let mut ir_b_l = vec![0.0_f32; 160];
+        let mut ir_b_r = vec![0.0_f32; 160];
+        ir_b_l[0] = 0.4;
+        ir_b_l[5] = 0.5;
+        ir_b_l[135] = -0.25;
+        ir_b_r[0] = 0.9;
+        ir_b_r[8] = -0.4;
+        ir_b_r[150] = 0.3;
+
+        // Reference A only (secondary unloaded)
+        let mut cab_ref_a = make_cab();
+        cab_ref_a.load_wav_bytes(&wav_a).unwrap();
+        let mut ref_a_l = vec![0.0_f32; 200];
+        let mut ref_a_r = vec![0.0_f32; 200];
+        ref_a_l[0] = 1.0;
+        ref_a_r[0] = 1.0;
+        cab_ref_a.process(&mut ref_a_l, &mut ref_a_r);
+
+        // Blend = 0.0 with secondary loaded must match IR A exactly
+        let mut cab_0 = make_cab();
+        cab_0.load_wav_bytes(&wav_a).unwrap();
+        cab_0.load_secondary_ir(&ir_b_l, &ir_b_r, 48_000.0);
+        cab_0.set_ir_blend(0.0);
+        let mut out_0_l = vec![0.0_f32; 200];
+        let mut out_0_r = vec![0.0_f32; 200];
+        out_0_l[0] = 1.0;
+        out_0_r[0] = 1.0;
+        cab_0.process(&mut out_0_l, &mut out_0_r);
+        for i in 0..200 {
+            assert_eq!(out_0_l[i].to_bits(), ref_a_l[i].to_bits(), "blend=0.0 L mismatch at {i}");
+            assert_eq!(out_0_r[i].to_bits(), ref_a_r[i].to_bits(), "blend=0.0 R mismatch at {i}");
+        }
+
+        // Reference B only (loaded as primary WAV)
+        let mut wav_b_data = Vec::with_capacity(160 * 8);
+        for i in 0..160 {
+            wav_b_data.extend_from_slice(&ir_b_l[i].to_le_bytes());
+            wav_b_data.extend_from_slice(&ir_b_r[i].to_le_bytes());
+        }
+        let wav_b = make_wav(3, 2, 48000, 32, &wav_b_data);
+        let mut cab_ref_b = make_cab();
+        cab_ref_b.load_wav_bytes(&wav_b).unwrap();
+        let mut ref_b_l = vec![0.0_f32; 200];
+        let mut ref_b_r = vec![0.0_f32; 200];
+        ref_b_l[0] = 1.0;
+        ref_b_r[0] = 1.0;
+        cab_ref_b.process(&mut ref_b_l, &mut ref_b_r);
+
+        // Blend = 1.0 must match IR B exactly
+        let mut cab_1 = make_cab();
+        cab_1.load_wav_bytes(&wav_a).unwrap();
+        cab_1.load_secondary_ir(&ir_b_l, &ir_b_r, 48_000.0);
+        cab_1.set_ir_blend(1.0);
+        let mut out_1_l = vec![0.0_f32; 200];
+        let mut out_1_r = vec![0.0_f32; 200];
+        out_1_l[0] = 1.0;
+        out_1_r[0] = 1.0;
+        cab_1.process(&mut out_1_l, &mut out_1_r);
+        for i in 0..200 {
+            assert!(
+                (out_1_l[i] - ref_b_l[i]).abs() < 1e-6,
+                "blend=1.0 L mismatch at {i}: {} vs {}",
+                out_1_l[i],
+                ref_b_l[i]
+            );
+            assert!(
+                (out_1_r[i] - ref_b_r[i]).abs() < 1e-6,
+                "blend=1.0 R mismatch at {i}: {} vs {}",
+                out_1_r[i],
+                ref_b_r[i]
+            );
+        }
+
+        // Blend = 0.5 must equal exact 0.5 * (A + B)
+        let mut cab_mid = make_cab();
+        cab_mid.load_wav_bytes(&wav_a).unwrap();
+        cab_mid.load_secondary_ir(&ir_b_l, &ir_b_r, 48_000.0);
+        cab_mid.set_ir_blend(0.5);
+        let mut out_mid_l = vec![0.0_f32; 200];
+        let mut out_mid_r = vec![0.0_f32; 200];
+        out_mid_l[0] = 1.0;
+        out_mid_r[0] = 1.0;
+        cab_mid.process(&mut out_mid_l, &mut out_mid_r);
+        for i in 0..200 {
+            let exp_l = 0.5 * (ref_a_l[i] + ref_b_l[i]);
+            let exp_r = 0.5 * (ref_a_r[i] + ref_b_r[i]);
+            assert!(
+                (out_mid_l[i] - exp_l).abs() < 1e-5,
+                "blend=0.5 L mismatch at {i}: got {}, expected {}",
+                out_mid_l[i],
+                exp_l
+            );
+            assert!(
+                (out_mid_r[i] - exp_r).abs() < 1e-5,
+                "blend=0.5 R mismatch at {i}: got {}, expected {}",
+                out_mid_r[i],
+                exp_r
             );
         }
     }

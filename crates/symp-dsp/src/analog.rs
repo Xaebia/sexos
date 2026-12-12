@@ -736,6 +736,7 @@ impl SympPoly60Engine {
                 self.mod_wheel = pressure.clamp(0.0, 1.0);
             }
             SympEventKind::ParamSet { .. } => {}
+            _ => {}
         }
     }
 
@@ -1285,6 +1286,7 @@ impl SympMonoDEngine {
                 self.mod_wheel = pressure.clamp(0.0, 1.0);
             }
             SympEventKind::ParamSet { .. } => {}
+            _ => {}
         }
     }
 
@@ -1896,6 +1898,7 @@ impl SympPoly5Engine {
                 self.mod_wheel = pressure.clamp(0.0, 1.0);
             }
             SympEventKind::ParamSet { .. } => {}
+            _ => {}
         }
     }
 

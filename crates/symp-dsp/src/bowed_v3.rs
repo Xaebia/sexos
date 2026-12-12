@@ -2013,6 +2013,7 @@ impl SympBowedV3Engine {
                     }
                 }
             }
+            _ => {}
         }
     }
 

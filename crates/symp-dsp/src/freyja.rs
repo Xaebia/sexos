@@ -22,7 +22,7 @@ use crate::no_std_math::{F64Ext, FloatExt};
 
 use core::f32::consts::{PI, TAU};
 
-use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
+use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument, TuningTable};
 
 use crate::freyja_presets::{FREYJA_FACTORY_PRESETS, FREYJA_FACTORY_PRESET_COUNT};
 use crate::primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, SrDcBlocker, SvfMode};
@@ -1029,6 +1029,9 @@ struct FreyjaVoice {
     target_note: f32,
     pan_offset: f32,
     detune_st: f32,
+    mpe_pressure: f32,
+    mpe_pitch_offset: f32,
+    mpe_timbre: f32,
     oscs: [OscState; 3],
     fil1: VoiceFilter,
     fil2: VoiceFilter,
@@ -1051,6 +1054,9 @@ impl FreyjaVoice {
             target_note: 60.0,
             pan_offset: 0.0,
             detune_st: 0.0,
+            mpe_pressure: 0.0,
+            mpe_pitch_offset: 0.0,
+            mpe_timbre: 0.0,
             oscs: [OscState::new(); 3],
             fil1: VoiceFilter::new(),
             fil2: VoiceFilter::new(),
@@ -1073,6 +1079,9 @@ impl FreyjaVoice {
         self.sleep_gate.sleep_now();
         self.velocity = 0.0;
         self.age = 0;
+        self.mpe_pressure = 0.0;
+        self.mpe_pitch_offset = 0.0;
+        self.mpe_timbre = 0.0;
         for (i, osc) in self.oscs.iter_mut().enumerate() {
             osc.reset((voice_idx as f32 * 0.13) + (i as f32 * 0.29));
         }
@@ -1109,6 +1118,9 @@ impl FreyjaVoice {
         }
         self.pan_offset = pan_offset;
         self.detune_st = detune_st;
+        self.mpe_pressure = 0.0;
+        self.mpe_pitch_offset = 0.0;
+        self.mpe_timbre = 0.0;
         if !was_active {
             for (i, osc) in self.oscs.iter_mut().enumerate() {
                 osc.reset((voice_idx as f32 * 0.17) + (i as f32 * 0.37));
@@ -1502,6 +1514,7 @@ pub struct SympFreyjaEngine {
     global_rng: DetRng,
     pitch_bend_st: f32,
     mod_wheel: f32,
+    tuning: TuningTable,
     arp: SimpleArp,
     // Smoothers for key live controls
     fil1_cut_smooth: Smoother,
@@ -1560,6 +1573,7 @@ impl SympFreyjaEngine {
             global_rng: DetRng::new(0x594D_5046_5245_594A),
             pitch_bend_st: 0.0,
             mod_wheel: 0.0,
+            tuning: TuningTable::default(),
             arp: SimpleArp::new(),
             fil1_cut_smooth: Smoother::new(preset.fil1.cutoff_hz, 8.0, sr),
             fil2_cut_smooth: Smoother::new(preset.fil2.cutoff_hz, 8.0, sr),
@@ -1605,6 +1619,16 @@ impl SympFreyjaEngine {
 
     pub fn current_preset(&self) -> &FreyjaPreset {
         &self.preset
+    }
+
+    /// Install a Scala `.scl` or custom 128-note microtuning table (zero-alloc, RT-safe).
+    pub fn set_tuning(&mut self, tuning: TuningTable) {
+        self.tuning = tuning;
+    }
+
+    /// Read the active 128-note microtuning table.
+    pub fn tuning(&self) -> &TuningTable {
+        &self.tuning
     }
 
     fn alloc_voice(&mut self) -> usize {
@@ -1719,6 +1743,30 @@ impl SympFreyjaEngine {
             }
             SympEventKind::ChannelPressure { pressure } => {
                 self.mod_wheel = self.mod_wheel.max(pressure.clamp(0.0, 1.0));
+            }
+            SympEventKind::PolyPressure { note, pressure } => {
+                let p = pressure.clamp(0.0, 1.0);
+                for v in self.voices.iter_mut() {
+                    if v.active && v.note == note {
+                        v.mpe_pressure = p;
+                    }
+                }
+            }
+            SympEventKind::NotePitchOffset { note, semitones } => {
+                let st = semitones.clamp(-48.0, 48.0);
+                for v in self.voices.iter_mut() {
+                    if v.active && v.note == note {
+                        v.mpe_pitch_offset = st;
+                    }
+                }
+            }
+            SympEventKind::NoteTimbre { note, value } => {
+                let t = value.clamp(-1.0, 1.0);
+                for v in self.voices.iter_mut() {
+                    if v.active && v.note == note {
+                        v.mpe_timbre = t;
+                    }
+                }
             }
             SympEventKind::ParamSet { .. } => {}
         }
@@ -1837,7 +1885,13 @@ impl SympFreyjaEngine {
                 }
             }
 
-            let base_hz = midi_note_to_hz(voice.current_note + voice.detune_st + self.pitch_bend_st);
+            let tuned_hz = self.tuning.note_to_hz_f32(voice.current_note);
+            let pitch_off_st = voice.detune_st + self.pitch_bend_st + voice.mpe_pitch_offset;
+            let base_hz = if pitch_off_st.abs() > 1e-6 {
+                tuned_hz * 2.0_f32.powf(pitch_off_st / 12.0)
+            } else {
+                tuned_hz
+            };
 
             // 3 Oscillators + routing to Filter 1 & Filter 2
             let mut f1_in = 0.0_f32;
@@ -1852,7 +1906,7 @@ impl SympFreyjaEngine {
                     ospec,
                     base_hz,
                     osc_pitch_mod[i],
-                    osc_pos_mod[i],
+                    osc_pos_mod[i] + voice.mpe_timbre * 0.5,
                     xy_x,
                     xy_y,
                     sr,
@@ -1867,9 +1921,11 @@ impl SympFreyjaEngine {
             }
 
             // Filter 1
+            let mpe_cut_oct = voice.mpe_pressure * 1.5 + voice.mpe_timbre * 1.25;
             let f1_oct_mod =
                 (self.preset.fil1.env_amount * e2 + f1_cut_mod) * 4.5
-                + self.preset.fil1.kbd_follow * (voice.current_note - 60.0) / 12.0;
+                + self.preset.fil1.kbd_follow * (voice.current_note - 60.0) / 12.0
+                + mpe_cut_oct;
             let f1_cut = (base_fil1_cut * 2.0_f32.powf(f1_oct_mod.clamp(-6.0, 6.0)))
                 .clamp(25.0, sr * 0.43);
             let f1_res = (self.preset.fil1.reso + f1_res_mod).clamp(0.0, 0.96);
@@ -1882,7 +1938,8 @@ impl SympFreyjaEngine {
             // Filter 2
             let f2_oct_mod =
                 (self.preset.fil2.env_amount * e2 + f2_cut_mod) * 4.5
-                + self.preset.fil2.kbd_follow * (voice.current_note - 60.0) / 12.0;
+                + self.preset.fil2.kbd_follow * (voice.current_note - 60.0) / 12.0
+                + mpe_cut_oct;
             let f2_cut = (base_fil2_cut * 2.0_f32.powf(f2_oct_mod.clamp(-6.0, 6.0)))
                 .clamp(25.0, sr * 0.43);
             let f2_res = (self.preset.fil2.reso + f2_res_mod).clamp(0.0, 0.96);
@@ -1896,7 +1953,11 @@ impl SympFreyjaEngine {
                 v_sig += f2_out;
             }
 
-            let amp = e1 * (0.35 + 0.65 * voice.velocity) * (1.0 + amp_mod).clamp(0.0, 2.0) * unison_scale;
+            let amp = e1
+                * (0.35 + 0.65 * voice.velocity)
+                * (1.0 + amp_mod).clamp(0.0, 2.0)
+                * (1.0 + voice.mpe_pressure * 0.35)
+                * unison_scale;
             let out_sample = v_sig * amp;
             if voice.envs[0].stage == 1 {
                 voice.sleep_gate.wake();
@@ -2998,6 +3059,191 @@ mod tests {
             engine.active_voice_count(),
             0,
             "Zero-sustain voice should be gated asleep after decay"
+        );
+    }
+
+    fn freyja_estimate_fundamental_hz(samples: &[f32], sample_rate: f32) -> f32 {
+        let start = samples.len() / 4;
+        let mut crossings = 0usize;
+        let mut first_idx = None;
+        let mut last_idx = 0usize;
+        for i in (start + 1)..samples.len() {
+            if samples[i - 1] <= 0.0 && samples[i] > 0.0 {
+                if first_idx.is_none() {
+                    first_idx = Some(i);
+                } else {
+                    crossings += 1;
+                }
+                last_idx = i;
+            }
+        }
+        let first = first_idx.expect("expected zero crossings in steady-state signal");
+        assert!(crossings >= 4, "expected at least 4 cycles, got {crossings}");
+        let avg_period = (last_idx - first) as f32 / crossings as f32;
+        sample_rate / avg_period
+    }
+
+    #[test]
+    fn scl_microtuning_shifts_pitch_accurately() {
+        let sr = 48_000.0_f32;
+        let mut preset = FreyjaPreset::init();
+        preset.oscs[0].mode = FreyjaOscMode::Analog;
+        preset.oscs[0].wave = 3; // Pure sine
+        preset.oscs[0].position = 0.0;
+        preset.oscs[0].drift = 0.0;
+        preset.oscs[0].vol = 1.0;
+        preset.fil1.cutoff_hz = 12_000.0;
+        preset.fil1.reso = 0.0;
+        preset.fil1.env_amount = 0.0;
+        preset.envs[0] = FreyjaEnvSpec::new(0.002, 0.05, 1.0, 0.05);
+        preset.unison = 1;
+        preset.unison_detune = 0.0;
+        preset.dist_on = false;
+        preset.phaser_on = false;
+        preset.flanger_on = false;
+        preset.chorus_on = false;
+        preset.delay_on = false;
+        preset.reverb_on = false;
+
+        let scl_ji = "\
+! 5-limit JI
+5-limit Just Intonation
+ 7
+ 9/8
+ 5/4
+ 4/3
+ 3/2
+ 5/3
+ 15/8
+ 2/1
+";
+        let ji_table = TuningTable::from_scl(scl_ji, 60, 261.62558).unwrap();
+
+        let render_note_hz = |tuning: Option<TuningTable>| -> f32 {
+            let mut engine = Box::new(SympFreyjaEngine::new(sr));
+            engine.load_custom_preset(preset);
+            if let Some(t) = tuning {
+                engine.set_tuning(t);
+            }
+            let ev = [SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOn { note: 61, velocity: 0.9 },
+            }];
+            let mut l = vec![0.0_f32; 8192];
+            let mut r = vec![0.0_f32; 8192];
+            engine.process(&ev, &mut l, &mut r);
+            freyja_estimate_fundamental_hz(&l, sr)
+        };
+
+        let hz_12tet = render_note_hz(None);
+        let hz_ji = render_note_hz(Some(ji_table));
+
+        // 12-TET MIDI 61 = 277.18 Hz; 5-limit JI degree 1 (9/8 above C4) = 294.33 Hz
+        assert!(
+            (hz_12tet - 277.18).abs() < 2.0,
+            "expected ~277.18 Hz in 12-TET, got {hz_12tet:.2} Hz"
+        );
+        assert!(
+            (hz_ji - 294.33).abs() < 2.0,
+            "expected ~294.33 Hz in 5-limit JI (9/8), got {hz_ji:.2} Hz"
+        );
+    }
+
+    #[test]
+    fn mpe_per_note_expression_affects_only_targeted_voice() {
+        let sr = 48_000.0_f32;
+        let mut preset = FreyjaPreset::init();
+        preset.oscs[0].mode = FreyjaOscMode::Wavetable;
+        preset.oscs[0].position = 0.1;
+        preset.oscs[0].drift = 0.0;
+        preset.oscs[0].vol = 1.0;
+        preset.fil1.cutoff_hz = 600.0;
+        preset.fil1.reso = 0.2;
+        preset.fil1.env_amount = 0.0;
+        preset.envs[0] = FreyjaEnvSpec::new(0.002, 0.05, 1.0, 0.05);
+        preset.unison = 1;
+        preset.unison_detune = 0.0;
+        preset.dist_on = false;
+        preset.phaser_on = false;
+        preset.flanger_on = false;
+        preset.chorus_on = false;
+        preset.delay_on = false;
+        preset.reverb_on = false;
+
+        // 1. Voice-level isolation with 2 simultaneous notes + zero-alloc check
+        let mut engine = Box::new(SympFreyjaEngine::new(sr));
+        engine.load_custom_preset(preset);
+        let events = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.85 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 5.0 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NoteTimbre { note: 67, value: 0.75 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.6 } },
+        ];
+        let mut l = [0.0_f32; 512];
+        let mut r = [0.0_f32; 512];
+        crate::tests::assert_zero_allocs("freyja_mpe", || {
+            engine.process(&events, &mut l, &mut r);
+        });
+
+        let v60 = engine.voices.iter().find(|v| v.active && v.note == 60).unwrap();
+        let v67 = engine.voices.iter().find(|v| v.active && v.note == 67).unwrap();
+        assert_eq!(v60.mpe_pitch_offset, 0.0);
+        assert_eq!(v60.mpe_timbre, 0.0);
+        assert_eq!(v60.mpe_pressure, 0.0);
+        assert!((v67.mpe_pitch_offset - 5.0).abs() < 1e-6);
+        assert!((v67.mpe_timbre - 0.75).abs() < 1e-6);
+        assert!((v67.mpe_pressure - 0.6).abs() < 1e-6);
+
+        // 2. Audio-level isolation: MPE for note 67 does NOT alter note 60; MPE for note 60 DOES alter it
+        let mut eng_base = Box::new(SympFreyjaEngine::new(sr));
+        eng_base.load_custom_preset(preset);
+        let mut eng_other = Box::new(SympFreyjaEngine::new(sr));
+        eng_other.load_custom_preset(preset);
+        let mut eng_target = Box::new(SympFreyjaEngine::new(sr));
+        eng_target.load_custom_preset(preset);
+
+        let mut lb = vec![0.0_f32; 4096];
+        let mut rb = vec![0.0_f32; 4096];
+        let mut lo = vec![0.0_f32; 4096];
+        let mut ro = vec![0.0_f32; 4096];
+        let mut lt = vec![0.0_f32; 4096];
+        let mut rt = vec![0.0_f32; 4096];
+
+        eng_base.process(
+            &[SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } }],
+            &mut lb,
+            &mut rb,
+        );
+        eng_other.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 67, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.9 } },
+            ],
+            &mut lo,
+            &mut ro,
+        );
+        eng_target.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 60, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 60, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 60, pressure: 0.9 } },
+            ],
+            &mut lt,
+            &mut rt,
+        );
+
+        assert_eq!(lb, lo, "MPE targeting note 67 must not affect note 60 audio");
+        let max_diff = lb
+            .iter()
+            .zip(lt.iter())
+            .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_diff > 0.05,
+            "MPE targeting note 60 must audibly change output (max_diff={max_diff})"
         );
     }
 }

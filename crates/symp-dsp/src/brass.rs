@@ -536,6 +536,7 @@ impl BrassEngine {
                 self.params.set_target(ParamId::BowPressure, pressure);
             }
             SympEventKind::ParamSet { id, norm } => self.params.set_target(id, norm),
+            _ => {}
         }
     }
 

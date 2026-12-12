@@ -476,6 +476,7 @@ impl SaxEngine {
                 self.params.set_target(ParamId::Dispersion, pressure);
             }
             SympEventKind::ParamSet { id, norm } => self.params.set_target(id, norm),
+            _ => {}
         }
     }
 

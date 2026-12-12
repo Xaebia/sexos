@@ -640,6 +640,7 @@ impl SympEngine {
             SympEventKind::ParamSet { id, norm } => {
                 self.params.set_target(id, norm);
             }
+            _ => {}
         }
     }
 

@@ -948,6 +948,7 @@ impl SympInstrument for SympChoirEngine {
                         self.mod_wheel = pressure.clamp(0.0, 1.0);
                     }
                     SympEventKind::ParamSet { .. } => {}
+                    _ => {}
                 }
                 ev_idx += 1;
             }
@@ -1404,6 +1405,7 @@ impl SympInstrument for SympDreadEngine {
                         self.mod_wheel = pressure.clamp(0.0, 1.0);
                     }
                     SympEventKind::ParamSet { .. } => {}
+                    _ => {}
                 }
                 ev_idx += 1;
             }
@@ -2316,6 +2318,7 @@ impl SympInstrument for SympWestCoastEngine {
                         self.mod_wheel = pressure.clamp(0.0, 1.0);
                     }
                     SympEventKind::ParamSet { .. } => {}
+                    _ => {}
                 }
                 ev_idx += 1;
             }

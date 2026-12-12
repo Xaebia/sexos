@@ -16,7 +16,7 @@ use crate::no_std_math::{F64Ext, FloatExt};
 
 use core::f32::consts::TAU;
 
-use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
+use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument, TuningTable};
 
 use crate::primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
 use crate::rng::DetRng;
@@ -769,6 +769,9 @@ struct WtVoice {
     note: u8,
     age: u64,
     velocity: f32,
+    mpe_pressure: f32,
+    mpe_pitch_offset: f32,
+    mpe_timbre: f32,
     phase_a: [f32; MAX_UNISON],
     phase_b: [f32; MAX_UNISON],
     sub_osc: PolyBlepOsc,
@@ -792,6 +795,9 @@ impl WtVoice {
             note: 60,
             age: 0,
             velocity: 0.8,
+            mpe_pressure: 0.0,
+            mpe_pitch_offset: 0.0,
+            mpe_timbre: 0.0,
             phase_a: [0.0; MAX_UNISON],
             phase_b: [0.0; MAX_UNISON],
             sub_osc: PolyBlepOsc::new(),
@@ -819,6 +825,9 @@ impl WtVoice {
     fn reset(&mut self) {
         self.active = false;
         self.sleep_gate.sleep_now();
+        self.mpe_pressure = 0.0;
+        self.mpe_pitch_offset = 0.0;
+        self.mpe_timbre = 0.0;
         self.phase_a.fill(0.0);
         self.phase_b.fill(0.0);
         self.sub_osc.reset();
@@ -838,6 +847,9 @@ impl WtVoice {
         self.note = note;
         self.velocity = velocity.clamp(0.05, 1.0);
         self.age = age;
+        self.mpe_pressure = 0.0;
+        self.mpe_pitch_offset = 0.0;
+        self.mpe_timbre = 0.0;
         // Spread unison initial phases deterministically to avoid initial comb spike
         for u in 0..MAX_UNISON {
             self.phase_a[u] = (rng.next_bipolar() * 0.5 + 0.5) * 0.99;
@@ -981,6 +993,7 @@ pub struct SympWaveEngine {
     rng: DetRng,
     lfo_phase: f32,
     pitch_bend_semi: f32,
+    tuning: TuningTable,
     cutoff_smoother: Smoother,
     pos_smoother: Smoother,
     drive_smoother: Smoother,
@@ -1007,6 +1020,7 @@ impl SympWaveEngine {
             rng: DetRng::new(0x5754_5359_4D50_0001),
             lfo_phase: 0.0,
             pitch_bend_semi: 0.0,
+            tuning: TuningTable::default(),
             cutoff_smoother: Smoother::new(preset.cutoff_hz, 8.0, sr),
             pos_smoother: Smoother::new(preset.pos_a, 10.0, sr),
             drive_smoother: Smoother::new(preset.drive, 8.0, sr),
@@ -1056,6 +1070,16 @@ impl SympWaveEngine {
         let clamped = drive.clamp(0.5, 8.0);
         self.preset.drive = clamped;
         self.drive_smoother.set_target(clamped);
+    }
+
+    /// Install a Scala `.scl` or custom 128-note microtuning table (zero-alloc, RT-safe).
+    pub fn set_tuning(&mut self, tuning: TuningTable) {
+        self.tuning = tuning;
+    }
+
+    /// Read the active 128-note microtuning table.
+    pub fn tuning(&self) -> &TuningTable {
+        &self.tuning
     }
 
     pub fn active_voice_count(&self) -> usize {
@@ -1131,6 +1155,30 @@ impl SympWaveEngine {
             SympEventKind::PitchBend { semitones } => {
                 self.pitch_bend_semi = semitones.clamp(-24.0, 24.0);
             }
+            SympEventKind::PolyPressure { note, pressure } => {
+                let p = pressure.clamp(0.0, 1.0);
+                for v in &mut self.voices {
+                    if v.active && v.note == note {
+                        v.mpe_pressure = p;
+                    }
+                }
+            }
+            SympEventKind::NotePitchOffset { note, semitones } => {
+                let st = semitones.clamp(-48.0, 48.0);
+                for v in &mut self.voices {
+                    if v.active && v.note == note {
+                        v.mpe_pitch_offset = st;
+                    }
+                }
+            }
+            SympEventKind::NoteTimbre { note, value } => {
+                let t = value.clamp(-1.0, 1.0);
+                for v in &mut self.voices {
+                    if v.active && v.note == note {
+                        v.mpe_timbre = t;
+                    }
+                }
+            }
             SympEventKind::ControlChange { cc, value } => match cc {
                 1 | 74 => {
                     let hz = 120.0 * (12_000.0 / 120.0_f32).powf(value.clamp(0.0, 1.0));
@@ -1187,8 +1235,15 @@ impl SympWaveEngine {
                     continue;
                 }
 
-                let base_midi = v.note as f32 + self.pitch_bend_semi;
-                let base_freq = midi_note_to_hz(base_midi);
+                let tuned_hz = self.tuning.note_to_hz(v.note);
+                let bend_semi = self.pitch_bend_semi + v.mpe_pitch_offset;
+                let base_freq = if bend_semi.abs() > 1e-6 {
+                    tuned_hz * 2.0_f32.powf(bend_semi / 12.0)
+                } else {
+                    tuned_hz
+                };
+                let v_pos_a = (pos_a + v.mpe_timbre * 0.5).clamp(0.0, 1.0);
+                let v_pos_b = (pos_b + v.mpe_timbre * 0.5).clamp(0.0, 1.0);
 
                 let mut vl = 0.0_f32;
                 let mut vr = 0.0_f32;
@@ -1200,19 +1255,28 @@ impl SympWaveEngine {
                         (u as f32 / (unison_n - 1) as f32) * 2.0 - 1.0
                     };
                     let detune_semi = (spread_pos * self.preset.unison_detune_cents) / 100.0;
-                    let freq_a = midi_note_to_hz(base_midi + detune_semi);
-                    let freq_b = midi_note_to_hz(base_midi + self.preset.semi_b - detune_semi * 0.7);
+                    let freq_a = if detune_semi.abs() > 1e-6 {
+                        base_freq * 2.0_f32.powf(detune_semi / 12.0)
+                    } else {
+                        base_freq
+                    };
+                    let semi_b_off = self.preset.semi_b - detune_semi * 0.7;
+                    let freq_b = if semi_b_off.abs() > 1e-6 {
+                        base_freq * 2.0_f32.powf(semi_b_off / 12.0)
+                    } else {
+                        base_freq
+                    };
                     let dt_a = (freq_a / self.sample_rate).clamp(1e-6, 0.47);
                     let dt_b = (freq_b / self.sample_rate).clamp(1e-6, 0.47);
 
-                    let sb = self.tables[self.preset.table_b as usize].read(v.phase_b[u], pos_b, dt_b);
+                    let sb = self.tables[self.preset.table_b as usize].read(v.phase_b[u], v_pos_b, dt_b);
                     let (wp_a, speed_mul) = Self::warp_phase(
                         v.phase_a[u],
                         self.preset.warp_mode,
                         self.preset.warp_amount,
                         sb,
                     );
-                    let mut sa = self.tables[self.preset.table_a as usize].read(wp_a, pos_a, (dt_a * speed_mul).min(0.47));
+                    let mut sa = self.tables[self.preset.table_a as usize].read(wp_a, v_pos_a, (dt_a * speed_mul).min(0.47));
                     if self.preset.warp_mode == WarpMode::WindowedSync {
                         // Hann window removes hard-sync edge aliasing
                         sa *= 0.5 * (1.0 - (v.phase_a[u] * TAU).cos());
@@ -1241,7 +1305,12 @@ impl SympWaveEngine {
                 vr += sub * 0.707;
 
                 // Per-voice Cytomic ZDF-SVF + ADAA1 tanh Drive + SR-invariant DC Blocker
-                let fc = (base_cutoff + menv * self.preset.env_to_cutoff * v.velocity)
+                let mpe_cut_mul = if v.mpe_pressure > 1e-6 || v.mpe_timbre.abs() > 1e-6 {
+                    2.0_f32.powf(v.mpe_pressure * 1.5 + v.mpe_timbre * 1.0)
+                } else {
+                    1.0
+                };
+                let fc = ((base_cutoff + menv * self.preset.env_to_cutoff * v.velocity) * mpe_cut_mul)
                     .clamp(30.0, self.sample_rate * 0.42);
                 let fl = v.svf_l.process(vl, fc, self.preset.resonance, self.preset.filter_mode, self.sample_rate);
                 let fr = v.svf_r.process(vr, fc, self.preset.resonance, self.preset.filter_mode, self.sample_rate);
@@ -1249,7 +1318,7 @@ impl SympWaveEngine {
                 let dl = v.dc_l.process(v.drive_l.process(fl * drive) / drive.sqrt());
                 let dr = v.dc_r.process(v.drive_r.process(fr * drive) / drive.sqrt());
 
-                let g = amp * v.velocity * 0.42;
+                let g = amp * v.velocity * (1.0 + v.mpe_pressure * 0.35) * 0.42;
                 let vl_out = dl * g;
                 let vr_out = dr * g;
                 let voice_peak = vl_out.abs().max(vr_out.abs());
@@ -1604,5 +1673,189 @@ mod tests {
                 "{label} C6 excessive high-frequency/aliasing energy: hf_ratio={hf_ratio:.4}"
             );
         }
+    }
+
+    fn estimate_fundamental_hz(samples: &[f32], sample_rate: f32) -> f32 {
+        // Positive-going zero-crossing frequency estimator over steady-state window
+        let start = samples.len() / 4;
+        let mut crossings = 0usize;
+        let mut first_idx = None;
+        let mut last_idx = 0usize;
+        for i in (start + 1)..samples.len() {
+            if samples[i - 1] <= 0.0 && samples[i] > 0.0 {
+                if first_idx.is_none() {
+                    first_idx = Some(i);
+                } else {
+                    crossings += 1;
+                }
+                last_idx = i;
+            }
+        }
+        let first = first_idx.expect("expected zero crossings in steady-state signal");
+        assert!(crossings >= 4, "expected at least 4 cycles, got {crossings}");
+        let avg_period = (last_idx - first) as f32 / crossings as f32;
+        sample_rate / avg_period
+    }
+
+    #[test]
+    fn scl_microtuning_shifts_pitch_accurately() {
+        let mut preset = WavePreset::cyber_lead();
+        preset.table_a = WaveTableKind::Bloom;
+        preset.pos_a = 0.0; // Warm sine-dominated frame
+        preset.level_a = 1.0;
+        preset.level_b = 0.0;
+        preset.sub_level = 0.0;
+        preset.unison_count = 1;
+        preset.unison_detune_cents = 0.0;
+        preset.warp_mode = WarpMode::None;
+        preset.warp_amount = 0.0;
+        preset.lfo_to_pos = 0.0;
+        preset.cutoff_hz = 12_000.0;
+        preset.resonance = 0.707;
+        preset.env_to_cutoff = 0.0;
+        preset.drive = 1.0;
+        preset.chorus_mix = 0.0;
+        preset.delay_mix = 0.0;
+        preset.plate_mix = 0.0;
+        preset.amp_adsr = [0.002, 0.05, 1.0, 0.05];
+
+        let sr = 48_000.0_f32;
+        let scl_ji = "\
+! 5-limit JI
+5-limit Just Intonation
+ 7
+ 9/8
+ 5/4
+ 4/3
+ 3/2
+ 5/3
+ 15/8
+ 2/1
+";
+        let ji_table = TuningTable::from_scl(scl_ji, 60, 261.62558).unwrap();
+
+        let render_note_hz = |tuning: Option<TuningTable>| -> f32 {
+            let mut engine = Box::new(SympWaveEngine::new(sr, preset));
+            if let Some(t) = tuning {
+                engine.set_tuning(t);
+            }
+            let ev = [SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOn { note: 61, velocity: 0.9 },
+            }];
+            let mut l = vec![0.0_f32; 8192];
+            let mut r = vec![0.0_f32; 8192];
+            engine.process(&ev, &mut l, &mut r);
+            estimate_fundamental_hz(&l, sr)
+        };
+
+        let hz_12tet = render_note_hz(None);
+        let hz_ji = render_note_hz(Some(ji_table));
+
+        // 12-TET MIDI 61 = 277.18 Hz; 5-limit JI degree 1 (9/8 above C4) = 294.33 Hz
+        assert!(
+            (hz_12tet - 277.18).abs() < 2.0,
+            "expected ~277.18 Hz in 12-TET, got {hz_12tet:.2} Hz"
+        );
+        assert!(
+            (hz_ji - 294.33).abs() < 2.0,
+            "expected ~294.33 Hz in 5-limit JI (9/8), got {hz_ji:.2} Hz"
+        );
+    }
+
+    #[test]
+    fn mpe_per_note_expression_affects_only_targeted_voice() {
+        let mut preset = WavePreset::cyber_lead();
+        preset.table_a = WaveTableKind::Prime;
+        preset.pos_a = 0.1;
+        preset.level_a = 1.0;
+        preset.level_b = 0.0;
+        preset.sub_level = 0.0;
+        preset.unison_count = 1;
+        preset.unison_detune_cents = 0.0;
+        preset.warp_mode = WarpMode::None;
+        preset.lfo_to_pos = 0.0;
+        preset.cutoff_hz = 600.0;
+        preset.resonance = 0.8;
+        preset.env_to_cutoff = 0.0;
+        preset.drive = 1.0;
+        preset.chorus_mix = 0.0;
+        preset.delay_mix = 0.0;
+        preset.plate_mix = 0.0;
+        preset.amp_adsr = [0.002, 0.05, 1.0, 0.05];
+
+        let sr = 48_000.0_f32;
+
+        // 1. Voice-level isolation with 2 simultaneous notes + zero-alloc check
+        let mut engine = Box::new(SympWaveEngine::new(sr, preset));
+        let events = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.85 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 5.0 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NoteTimbre { note: 67, value: 0.75 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.6 } },
+        ];
+        let mut l = [0.0_f32; 512];
+        let mut r = [0.0_f32; 512];
+        crate::tests::assert_zero_allocs("wave_mpe", || {
+            engine.process(&events, &mut l, &mut r);
+        });
+
+        let v60 = engine.voices.iter().find(|v| v.active && v.note == 60).unwrap();
+        let v67 = engine.voices.iter().find(|v| v.active && v.note == 67).unwrap();
+        assert_eq!(v60.mpe_pitch_offset, 0.0);
+        assert_eq!(v60.mpe_timbre, 0.0);
+        assert_eq!(v60.mpe_pressure, 0.0);
+        assert!((v67.mpe_pitch_offset - 5.0).abs() < 1e-6);
+        assert!((v67.mpe_timbre - 0.75).abs() < 1e-6);
+        assert!((v67.mpe_pressure - 0.6).abs() < 1e-6);
+
+        // 2. Audio-level isolation: MPE for note 67 does NOT alter note 60; MPE for note 60 DOES alter it
+        let mut eng_base = Box::new(SympWaveEngine::new(sr, preset));
+        let mut eng_other = Box::new(SympWaveEngine::new(sr, preset));
+        let mut eng_target = Box::new(SympWaveEngine::new(sr, preset));
+
+        let mut lb = vec![0.0_f32; 4096];
+        let mut rb = vec![0.0_f32; 4096];
+        let mut lo = vec![0.0_f32; 4096];
+        let mut ro = vec![0.0_f32; 4096];
+        let mut lt = vec![0.0_f32; 4096];
+        let mut rt = vec![0.0_f32; 4096];
+
+        eng_base.process(
+            &[SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } }],
+            &mut lb,
+            &mut rb,
+        );
+        eng_other.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 67, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.9 } },
+            ],
+            &mut lo,
+            &mut ro,
+        );
+        eng_target.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 60, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 60, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 60, pressure: 0.9 } },
+            ],
+            &mut lt,
+            &mut rt,
+        );
+
+        assert_eq!(lb, lo, "MPE targeting note 67 must not affect note 60 audio");
+        let max_diff = lb
+            .iter()
+            .zip(lt.iter())
+            .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_diff > 0.05,
+            "MPE targeting note 60 must audibly change output (max_diff={max_diff})"
+        );
     }
 }

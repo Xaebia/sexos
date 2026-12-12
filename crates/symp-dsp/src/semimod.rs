@@ -1320,6 +1320,7 @@ impl SympMonolithEngine {
                 self.mod_wheel = pressure.clamp(0.0, 1.0);
             }
             SympEventKind::ParamSet { .. } => {}
+            _ => {}
         }
     }
 

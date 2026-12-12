@@ -496,6 +496,7 @@ impl SympStringsEngine {
                     _ => {}
                 }
             }
+            _ => {}
         }
     }
 
@@ -1426,6 +1427,7 @@ impl SympBassEngine {
                     _ => {}
                 }
             }
+            _ => {}
         }
     }
 

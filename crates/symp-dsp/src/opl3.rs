@@ -1545,6 +1545,7 @@ impl SympOpl3Engine {
                 }
             }
             SympEventKind::ChannelPressure { .. } | SympEventKind::ParamSet { .. } => {}
+            _ => {}
         }
     }
 
