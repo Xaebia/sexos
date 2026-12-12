@@ -1717,6 +1717,10 @@ pub fn handle(caller: u32, caller_task: u32, a: u64, offset: u64, length: u64) -
     let direct_read = r.kind & !w::AT == w::READ_DIRECT;
     direct::ask(direct_read.then_some(caller));
     if direct_read { r.kind = w::READ | (r.kind & w::AT); }
+    // Services with a region answer only their one narrow request.
+    if let Some(k) = w::SERVICE_CLIENTS.iter().position(|pd| *pd == caller) {
+        return crate::gpu_firmware::handle(w::SERVICE_INDEX_BASE + k, r);
+    }
     let program = program_index(caller);
     if program.is_some() && (w::ORGANIZE_STATE..=w::ORGANIZE_LOG).contains(&r.kind) {
         return w::reply(r.seq, w::DENIED, 0);

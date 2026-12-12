@@ -137,6 +137,11 @@ pub fn init_web_regions(net: u32) {
     }
 }
 /// One region per possible Spindle and program row for the file protocol, shared with Files alone.
+// The file-region client list names the GPU service by number (fs.rs is shared with
+// host tools); every client index keeps its provider slot and region id in range.
+const _: () = assert!(sex_pdx::fs::SERVICE_CLIENTS[0] == sex_pdx::nvidia_gpu::GPU_PD);
+const _: () = assert!(sex_pdx::fs::PROVIDER_SLOT_BASE as usize + sex_pdx::fs::PROGRAM_INDEX_BASE
+    + sex_pdx::app_catalog::count(sex_pdx::app_catalog::App::Program) <= 340);
 pub fn init_fs_regions(files: u32) {
     use sex_pdx::fs as w;
     require_boot();
@@ -144,7 +149,14 @@ pub fn init_fs_regions(files: u32) {
     for (index, client) in sex_pdx::app_catalog::SPINDLE_TARGETS.into_iter().enumerate() {
         paired_at(files, client, w::PROVIDER_SLOT_BASE + index as u64, w::CLIENT_SLOT,
             w::REGION_ID_BASE + index as u32, w::REGION_BYTES as u64, true);
-    }    // Each program row too: what it may reach there is decided by Files, per run.
+    }
+    // Services (the GPU service's firmware read), only where the service was spawned.
+    for (k, client) in w::SERVICE_CLIENTS.into_iter().enumerate() {
+        if crate::ipc::DOMAIN_REGISTRY.get(client).is_none() { continue; }
+        let index = w::SERVICE_INDEX_BASE + k;
+        paired_at(files, client, w::PROVIDER_SLOT_BASE + index as u64, w::CLIENT_SLOT, w::REGION_ID_BASE + index as u32, w::REGION_BYTES as u64, true);
+    }
+    // Each program row too: what it may reach there is decided by Files, per run.
     let programs = sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i| i.app == sex_pdx::app_catalog::App::Program);
     for (k, row) in programs.enumerate() {
         let index = w::PROGRAM_INDEX_BASE + k;
