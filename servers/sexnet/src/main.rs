@@ -32,6 +32,8 @@ mod trust_policy;
 mod source_denial;
 mod web;
 mod wifi;
+mod wifi_dev;
+mod wifi_rtw;
 mod irq_wait;
 extern crate sex_rt;
 mod source_binding;
@@ -5389,7 +5391,7 @@ pub extern "C" fn _start() -> ! {
         }
     };
     // Intel Wi-Fi (stages W2-W3): power up and initialise the firmware beside the wired NIC.
-    let mut wifi=wifi::Wifi::open(sex_pdx::get_ticks());
+    let mut wifi=wifi_dev::Wifi::open(sex_pdx::get_ticks());
     let mut usb_look=0u64;
     let mut pending_packet:Option<sex_net::Frame>=None;
     let mut transport:Option<sex_net::Engine<'static>>=None;
@@ -5725,7 +5727,7 @@ pub extern "C" fn _start() -> ! {
         if app_custody.is_retired(req.caller_pd) {continue}
         if req.type_id==sex_pdx::wifi_status::OP{
             // The desktop's view of Wi-Fi (Spindle's `wifi`): one word, answered at once.
-            pdx_reply(req.caller_pd,wifi::request(wifi.as_mut(),req.caller_pd as u32,req.arg0,req.arg1,req.arg2,sex_pdx::get_ticks()));
+            pdx_reply(req.caller_pd,wifi_dev::request(wifi.as_mut(),req.caller_pd as u32,req.arg0,req.arg1,req.arg2,sex_pdx::get_ticks()));
             continue;
         }
         if req.type_id==sex_pdx::network_time::OP{

@@ -176,6 +176,8 @@ pub struct State {
     pub rx_dck_timeout: [bool; 2],
     /// Gain entries the RX DCK recovery rewrote, both paths.
     pub rx_dck_rewrites: u32,
+    /// Re-calibrations _rx_dck_rek_check asked for (`retry_limit` above 1).
+    pub rx_dck_rek: u32,
     /// RF operations dropped because SWSI stayed busy (Linux logs, drops a
     /// write, takes 0xffffffff for a read).
     pub rf_busy_timeouts: u32,
@@ -261,6 +263,9 @@ enum Phase {
     RxResult(u8),
     /// Toggled again with the result code as IDAC.
     RxRetoggle(u8),
+    /// _rx_dck_rek_check of a path, gain pair `.1`: the even (`.2` 0) or
+    /// odd (`.2` 1) base and calibrated entries read.
+    RxRek(u8, u8, u8),
     /// _rx_dck_recover, gain pair `.1`: base entries and the even entry read.
     RxRecoverEven(u8, u8),
     /// The odd entry read.
@@ -348,6 +353,9 @@ pub struct Rfk {
     rf_mod: [u32; 2],
     /// _rx_dck_recover: the base entries' odd (I, Q) of the current pair.
     odd_bs: (u8, u8),
+    /// _rx_dck's `retry_limit` and the path's `rek_cnt`.
+    retry: u8,
+    rek: u8,
     pub state: State,
 }
 
@@ -358,7 +366,7 @@ impl Rfk {
     pub fn new(avg_thermal: [u8; 2]) -> Self {
         Self {
             phase: Phase::Init, queue: [Act::Sleep(0); QUEUE], len: 0, pos: 0, row: 0, results: [0; RESULTS], nres: 0,
-            rf: RfIo::new(), sleep_until: None, poll: None, avg_thermal, rf_reg5: 0, rf_mod: [0; 2], odd_bs: (0, 0),
+            rf: RfIo::new(), sleep_until: None, poll: None, avg_thermal, rf_reg5: 0, rf_mod: [0; 2], odd_bs: (0, 0), retry: 1, rek: 0,
             state: State {
                 is_tssi_mode: [false; 2], lck_thermal: avg_thermal, dpk_enable: true, dpk_reload_en: false,
                 rck: [0; 2], rck_timeout: [false; 2],
@@ -366,7 +374,7 @@ impl Rfk {
                     done: false, cnt: 0, msbk_d: [[[0; DACK_MSBK_NR]; 2]; 2], dadck_d: [[0; 2]; 2], addck_d: [[0; 2]; 2],
                     biask_d: [[0; 2]; 2], addck_timeout: [false; 2], msbk_timeout: [false; 2], drck_timeout: false,
                 },
-                rx_dck_thermal: [0; 2], rx_dck_timeout: [false; 2], rx_dck_rewrites: 0, rf_busy_timeouts: 0,
+                rx_dck_thermal: [0; 2], rx_dck_timeout: [false; 2], rx_dck_rewrites: 0, rx_dck_rek: 0, rf_busy_timeouts: 0,
             },
         }
     }
@@ -378,8 +386,18 @@ impl Rfk {
     /// set for a path, its TSSI tracking is held during the calibration
     /// (R_P0_TSSI_TRK + path * 0x2000, B_P0_TSSI_TRK_EN = 1, then 0).
     pub fn rx_dck(avg_thermal: [u8; 2], state: State) -> Self {
+        Self::rx_dck_retry(avg_thermal, state, 1)
+    }
+
+    /// `_rx_dck(PHY 0, is_afe = false, retry_limit)`: each path is
+    /// calibrated up to `retry_limit` times, `_rx_dck_rek_check` deciding
+    /// after each try but the last, which is always followed by the
+    /// recovery. `rtw8852c_rx_dck_track` uses 20 tries; the channel
+    /// calibrations 1 (`rx_dck`).
+    pub fn rx_dck_retry(avg_thermal: [u8; 2], state: State, retry_limit: u8) -> Self {
         let mut me = Self::new(avg_thermal);
         me.state = state;
+        me.retry = retry_limit.max(1);
         me.phase = Phase::RxStart;
         me
     }
@@ -410,6 +428,7 @@ impl Rfk {
             Phase::DackRestore => "dack: restore rf",
             Phase::RxStart | Phase::RxSave(_) => "rx dck: save rf 0x05",
             Phase::RxToggle(_) | Phase::RxResult(_) | Phase::RxRetoggle(_) => "rx dck: toggle and wait",
+            Phase::RxRek(..) => "rx dck: re-calibration check",
             Phase::RxRecoverEven(..) | Phase::RxRecoverOdd(..) => "rx dck: recovery",
             Phase::RxRestore(_) => "rx dck: restore rf",
             Phase::Done => return None,
@@ -482,8 +501,46 @@ impl Rfk {
     }
 
     fn rx_save(&mut self, p: u8) {
+        self.rek = 0;
         self.push(Act::RfRead(PATHS[p as usize], k::RR_RSV1, k::RFREG_MASK));
         self.phase = Phase::RxSave(p);
+    }
+
+    /// _set_rx_dck up to the check bit.
+    fn rx_set(&mut self, p: u8) {
+        let path = PATHS[p as usize];
+        self.push(Act::Rf(path, k::RR_DCK1, k::RR_DCK1_CLR, 0));
+        self.rx_toggle(path);
+        self.push(Act::RfRead(path, k::RR_DCKC, k::RR_DCKC_CHK));
+        self.phase = Phase::RxToggle(p);
+    }
+
+    /// One _set_rx_dck done: the last try goes to the recovery, the others
+    /// to _rx_dck_rek_check.
+    fn rx_tried(&mut self, p: u8) {
+        if self.rek + 1 >= self.retry { return self.rx_recover(p, 0); }
+        self.rx_rek_read(p, 0, 0);
+    }
+
+    /// _rx_dck_rek_check: the base entry and the calibrated one of gain
+    /// pair `i`, even (`odd` 0) or odd.
+    fn rx_rek_read(&mut self, p: u8, i: u8, odd: u8) {
+        let path = PATHS[p as usize];
+        self.rx_read_gain(path, DCK_ADDR_BS[i as usize] + odd as u32);
+        self.rx_read_gain(path, DCK_ADDR[i as usize] + odd as u32);
+        self.phase = Phase::RxRek(p, i, odd);
+    }
+
+    /// The end of a path: the thermal value kept, RR_RSV1 restored, TSSI
+    /// tracking released.
+    fn rx_done(&mut self, p: u8) {
+        let path = PATHS[p as usize];
+        self.state.rx_dck_thermal[p as usize] = self.avg_thermal[p as usize];
+        self.push(Act::Rf(path, k::RR_RSV1, k::RFREG_MASK, self.rf_reg5));
+        if self.state.is_tssi_mode[p as usize] {
+            self.push(Act::Bb(k::R_P0_TSSI_TRK + ((p as u32) << 13), k::B_P0_TSSI_TRK_EN, 0));
+        }
+        self.phase = Phase::RxRestore(p);
     }
 
     /// _rx_dck_toggle.
@@ -654,16 +711,12 @@ impl Rfk {
                 self.push(Act::Rf(path, k::RR_MOD, k::RR_MOD_MASK, k::RR_MOD_V_RX));
                 // LO select = dbcc_en, which is off on this chip.
                 self.push(Act::Rf(path, k::RR_MOD, k::RR_MOD_LO_SEL, 0));
-                // _set_rx_dck.
-                self.push(Act::Rf(path, k::RR_DCK1, k::RR_DCK1_CLR, 0));
-                self.rx_toggle(path);
-                self.push(Act::RfRead(path, k::RR_DCKC, k::RR_DCKC_CHK));
-                self.phase = Phase::RxToggle(p);
+                self.rx_set(p);
             }
             Phase::RxToggle(p) => {
                 if r[0] == 0 { self.state.rx_dck_timeout[p as usize] = true; }
                 if r[1] == 0 {
-                    self.rx_recover(p, 0);
+                    self.rx_tried(p);
                 } else {
                     self.push(Act::RfRead(PATHS[p as usize], k::RR_DCK, k::RR_DCK_DONE));
                     self.phase = Phase::RxResult(p);
@@ -678,14 +731,29 @@ impl Rfk {
                     self.push(Act::Rf(path, k::RR_RXBB2, k::RR_RXBB2_IDAC, 0x1));
                     self.phase = Phase::RxRetoggle(p);
                 } else {
-                    self.rx_recover(p, 0);
+                    self.rx_tried(p);
                 }
             }
             Phase::RxRetoggle(p) => {
                 if r[0] == 0 { self.state.rx_dck_timeout[p as usize] = true; }
-                // One try (retry_limit 1): the last try is always followed
+                // The last try (always so with retry_limit 1) is followed
                 // by the recovery, without the re-calibration check.
-                self.rx_recover(p, 0);
+                self.rx_tried(p);
+            }
+            Phase::RxRek(p, i, odd) => {
+                // abs(bs - cal) > 10 for I or Q: calibrate again.
+                let far = |a: u32, b: u32| (a as i32 - b as i32).abs() > RX_DCK_TH;
+                if far(r[0], r[2]) || far(r[1], r[3]) {
+                    self.rek += 1;
+                    self.state.rx_dck_rek += 1;
+                    self.rx_set(p);
+                } else if odd == 0 {
+                    self.rx_rek_read(p, i, 1);
+                } else if (i as usize) + 1 < DCK_ADDR.len() {
+                    self.rx_rek_read(p, i + 1, 0);
+                } else {
+                    self.rx_done(p);
+                }
             }
             Phase::RxRecoverEven(p, i) => {
                 let path = PATHS[p as usize];
@@ -700,12 +768,7 @@ impl Rfk {
                 if (i as usize) + 1 < DCK_ADDR.len() {
                     self.rx_recover(p, i + 1);
                 } else {
-                    self.state.rx_dck_thermal[p as usize] = self.avg_thermal[p as usize];
-                    self.push(Act::Rf(path, k::RR_RSV1, k::RFREG_MASK, self.rf_reg5));
-                    if self.state.is_tssi_mode[p as usize] {
-                        self.push(Act::Bb(k::R_P0_TSSI_TRK + ((p as u32) << 13), k::B_P0_TSSI_TRK_EN, 0));
-                    }
-                    self.phase = Phase::RxRestore(p);
+                    self.rx_done(p);
                 }
             }
             Phase::RxRestore(0) => self.rx_save(1),

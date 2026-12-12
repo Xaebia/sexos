@@ -21,6 +21,11 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', 'f8b54e37b906c5ee45297b91bb8d2e1cba68e8161718a87457a4b9dca6aa0d50'),  # Realtek Wi-Fi seam merged with Dec 12 master; wait loop unchanged, 2026-12-12
+
+    ('timed', 'servers/sexnet/src/main.rs', 'cb52475baa106bb7de57ffeff12501dd5fffae9256cf4af379bc203ade60f196'),  # Realtek Wi-Fi seam (wifi_dev) merged with master; wait loop unchanged, 2026-12-10
+
+    ('timed', 'servers/sexnet/src/main.rs', '061c2d59a5c8df27c7ab27c7942eaa2b74caf99660866355d7c199c4b653138c'),  # Wi-Fi open/request go through wifi_dev (Intel first, then Realtek RTL8852CE); receive loop and two-tick envelope unchanged (R9b), 2026-12-06
     ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:05d0b0e3f7f2833591ff9eeef8d7feb210958631d8c27b26ac0bc902a8ba5d64'),  # full-screen pending check moved to its own yield/continue line before the idle check; same condition set, no new wait, 2026-12-10
     ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into quieter GPU power log; no new wait, 2026-12-11
 

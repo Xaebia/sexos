@@ -59,6 +59,24 @@ class MakeWifiFirmwarePackTests(unittest.TestCase):
             self.assertEqual(entries["ibt-0041-0041.sfi"][1], b"B" * (80 * 1024))
             self.assertEqual(entries["ibt-0041-0041.ddc"], (0, b"ddc-data"))
 
+    def test_packs_the_one_realtek_file_linux_loads_stored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rtw = root / "rtw"
+            rtw.mkdir()
+            (rtw / "rtw8852c_fw.bin").write_bytes(b"0" * (80 * 1024))
+            (rtw / "rtw8852c_fw-1.bin").write_bytes(b"1" * (80 * 1024))
+            (rtw / "rtw8852c_fw-1.bin.part").write_bytes(b"skip")
+            files = mod.collect_files(root / "none", root / "none", rtw)
+            # fw-2 is absent: Linux's next choice is fw-1, and only it is packed.
+            self.assertEqual([f.name for f in files], ["rtw8852c_fw-1.bin"])
+            entries = parse_entries(mod.build(files))
+            self.assertEqual(entries["rtw8852c_fw-1.bin"], (0, b"1" * (80 * 1024)))
+            (rtw / "rtw8852c_fw-2.bin").write_bytes(b"2" * 100)
+            self.assertEqual([f.name for f in mod.collect_files(root / "none", root / "none", rtw)], ["rtw8852c_fw-2.bin"])
+            # Without the directory the pack is Intel's alone, as before.
+            self.assertEqual(mod.collect_files(root / "none", root / "none"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -236,7 +236,7 @@ fn log_dhcp(way: &str, f: &[u8]) {
 }
 
 /// Extracts `yiaddr` from a DHCPv4 ACK (`op == 2`, option 53 == 5) Ethernet frame.
-fn dhcp_ack_ip(f: &[u8]) -> Option<[u8; 4]> {
+pub(crate) fn dhcp_ack_ip(f: &[u8]) -> Option<[u8; 4]> {
     if ip_kind(f) != 3 { return None; }
     let ihl = (*f.get(14)? & 0xf) as usize * 4;
     let d = 14 + ihl + 8;
@@ -290,6 +290,8 @@ impl Wifi {
     pub fn open(now_ticks: u64) -> Option<Wifi> {
         // No lease: no Intel Wi-Fi in this machine (always so under QEMU). Silent.
         let identity = sex_pdx::device_identity(c::SLOT_WIFI).ok()?;
+        // A Realtek lease is wifi_rtw's (wifi_dev tries this first). Silent.
+        if identity.vendor != 0x8086 { return None; }
         let (sub_vendor, sub_device) = sex_pdx::device_subsystem(c::SLOT_WIFI).unwrap_or((0, 0));
         let bar = match view(c::SLOT_WIFI, m::QUERY_VIEW | m::READ | m::WRITE) {
             Ok(v) if v.dma_address.is_none() && v.length >= 0x2000 => v,

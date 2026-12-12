@@ -456,7 +456,7 @@
    "model": "Realtek RTL8852CE Wi-Fi 6E",
    "seen": [],
    "service": "Net",
-   "support": "Planned",
+   "support": "InProgress",
    "vendor": "10ec",
    "vendor_name": "Realtek"
   },
