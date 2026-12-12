@@ -10,8 +10,9 @@
 //!
 //! Proof (feature `diagnostic-nvk-program-channels`): open programs 0 and 1,
 //! run a fenced control on program 0, tear program 0 down completely (STOP,
-//! object FREEs, channel, VAS, root) and return its slot, then run a fenced
-//! control on program 1, which must not notice.
+//! object FREEs, channel, VAS, root) and return its slot, then serve NVK v3
+//! rings on program 1's channel (all five engines): `run nvkpin` EXECs its
+//! own pushbuffers there, including a 3D report semaphore.
 
 use sex_gpu_nv::{
     channel::{HostChannelReservation, HostCopyChannels},
@@ -36,7 +37,7 @@ use super::{
         read, stage_pages, stop, stop_control, stop_fresh_gr_channel, wait_child_quiet,
         wait_fresh_control,
     },
-    graphics_smoke, park,
+    graphics_smoke,
     vtd_guard::{self, check_events, GuardClock},
     Bar0,
 };
@@ -104,12 +105,28 @@ pub(super) fn proof(
     let b_chram = b.route.ga104_channel_state(bar0, chip, slot_b.chid())
         .unwrap_or_else(|error| stop(LABEL, "b_chram", error));
     log!("{} phase=b_after_a_close chram={:#010x}", LABEL, b_chram);
-    control(&mut b, session, bar0, &mut clock, chip);
-    graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(LABEL, "final_vtd", error));
-    log!("{} complete programs=2 a=closed b=fenced_after_a_close faults=0 backing=retained", LABEL);
-    core::hint::black_box((&b, &tree_b, &tables_b));
-    park()
+    graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(LABEL, "b_vtd", error));
+    // Program 1's channel now serves NVK v3 rings: `run nvkpin` binds its
+    // own page and EXECs a host-semaphore push and a 3D (C797) report
+    // semaphore push from it on this channel.
+    let tables = super::nvk_v3_fixture::Tables {
+        local: b.image.local_extent(), root: b.image.levels()[0].physical,
+    };
+    let channel = unsafe { b.owner.into_v3_channel(
+        bar0, chip, &b.vas, &b.reservation, &b.route, b.object, b.token) }
+        .unwrap_or_else(|error| stop(LABEL, "b_v3_channel", error));
+    log!("{} phase=b_serving slot={} chid={} engines={:#x} (copy,2d,3d,m2mf,compute)",
+        LABEL, slot_b.index(), slot_b.chid(), PROGRAM_ENGINES);
+    let service = super::nvk_v3_fixture::Service::new(channel, 1, tables, PROGRAM_ENGINES);
+    core::hint::black_box((&tree_b, &tables_b));
+    super::nvk_v3_fixture::serve(service, session, bar0, &mut clock)
 }
+
+/// Every engine the NVK queue objects on a program channel serve.
+const PROGRAM_ENGINES: u64 = {
+    use sex_pdx::nvidia_gpu::v3;
+    v3::ENGINE_COPY | v3::ENGINE_2D | v3::ENGINE_3D | v3::ENGINE_M2MF | v3::ENGINE_COMPUTE
+};
 
 fn open_tree(slot: ProgramSlot, session: &mut Session<'_, '_>, bar0: &mut Bar0,
     clock: &mut GuardClock) -> RmTree {

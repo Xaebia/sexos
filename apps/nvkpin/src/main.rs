@@ -5,6 +5,9 @@
 //! one-release pushbuffer into a fresh heap page, offers that page to the GPU
 //! service, pins and binds it, EXECs it, and checks the GPU wrote the word
 //! back. Then it ends with the loan still out: the service must give it back.
+//! On a program channel (all NVK queue objects) it also EXECs a 3D push:
+//! SET_OBJECT C797 on subchannel 0 and a one-word report-semaphore release
+//! from the 3D engine (the push proven by the GR control on the x17).
 //! No window; receipts are `[nvkpin] ...` lines.
 #![no_std]
 #![no_main]
@@ -15,6 +18,11 @@ use sex_pdx::nvidia_gpu::{ring_v3 as ring, v3, GPU_PD, SWEEP_SLOT};
 const BIND_VA: u64 = 0x0070_0000;
 const TARGET: u64 = 0x800;
 const WORD: u32 = 0x5ec0_0001;
+const PUSH_3D: u64 = 0x100;
+const TARGET_3D: u64 = 0x840;
+const WORD_3D: u32 = 0x3d00_0001;
+/// Mesa's queue mask for a graphics + compute + copy queue.
+const QUEUE_3D: u64 = v3::ENGINE_COPY | v3::ENGINE_3D | v3::ENGINE_COMPUTE;
 const TIMEOUT_MS: u64 = 3000;
 
 #[panic_handler]
@@ -56,8 +64,15 @@ pub extern "C" fn _start() -> ! {
     let me = sex_pdx::app_lifecycle::catalog(sex_pdx::app_lifecycle::SELF_CATALOG_SLOT).map(|i| i.target_pd).unwrap_or(0);
     let epoch = call(v3::Call::Open).unwrap_or_else(|e| stop("open", e));
     let mut contexts = [(0u64, 0u64, 0u64); 2];
-    for (k, engines) in [v3::ENGINE_COMPUTE, v3::ENGINE_BIND].into_iter().enumerate() {
-        let token = call(v3::Call::CtxCreate { epoch, engines }).unwrap_or_else(|e| stop("ctx_create", e));
+    let mut three_d = false;
+    for (k, engines) in [QUEUE_3D, v3::ENGINE_BIND].into_iter().enumerate() {
+        // The fixture channel offers compute only; a program channel all engines.
+        let token = match call(v3::Call::CtxCreate { epoch, engines }) {
+            Ok(token) => { three_d |= engines == QUEUE_3D; token }
+            Err("unsupported") if engines == QUEUE_3D =>
+                call(v3::Call::CtxCreate { epoch, engines: v3::ENGINE_COMPUTE }).unwrap_or_else(|e| stop("ctx_create", e)),
+            Err(e) => stop("ctx_create", e),
+        };
         let ring_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_RING }).unwrap_or_else(|e| stop("ring_page", e));
         let status_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_STATUS }).unwrap_or_else(|e| stop("status_page", e));
         contexts[k] = (token, ring_va, status_va);
@@ -73,10 +88,17 @@ pub extern "C" fn _start() -> ! {
     let target = BIND_VA + TARGET;
     let inc = |method: u32, count: u32| 1u32 << 29 | count << 16 | method >> 2;
     let push = [inc(0x5c, 3), target as u32, (target >> 32) as u32, WORD, inc(0x6c, 1), 1 | 1 << 20];
+    // graphics_probe.rs GraphicsFencePacket (x17-proven): SET_OBJECT 0xc797,
+    // NO_OPERATION, then SET_REPORT_SEMAPHORE payload lo/hi, address lo/hi,
+    // execute = RELEASE, one word (bit 13), flushes on.
+    let target_3d = BIND_VA + TARGET_3D;
+    let push_3d = [inc(0x0000, 1), 0xc797, inc(0x0100, 1), 0, inc(0x0158, 5),
+        WORD_3D, 0, target_3d as u32, (target_3d >> 32) as u32, 1 << 13];
     // SAFETY: this run's own fresh heap page.
     unsafe {
         core::ptr::write_bytes(page as *mut u8, 0, 4096);
         for (i, w) in push.iter().enumerate() { words.add(i).write_volatile(*w); }
+        for (i, w) in push_3d.iter().enumerate() { words.add(PUSH_3D as usize / 4 + i).write_volatile(*w); }
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     let access = sex_pdx::dma_lend::DEVICE_READ | sex_pdx::dma_lend::DEVICE_WRITE;
@@ -85,25 +107,26 @@ pub extern "C" fn _start() -> ! {
         stop("offer", "kernel");
     }
     let object = call(v3::Call::MemPin { epoch, address: page, pages: 1 }).unwrap_or_else(|e| stop("mem_pin", e));
-    sex_pdx::serial_record!("[nvkpin] pin target={} object={} page={:#x} compute={:#x} bind={:#x}",
-        me, object, page, contexts[0].0, contexts[1].0);
-    let run = |k: usize, records: &[ring::Record]| -> Result<u64, &'static str> {
+    sex_pdx::serial_record!("[nvkpin] pin target={} object={} page={:#x} compute={:#x} bind={:#x} three_d={}",
+        me, object, page, contexts[0].0, contexts[1].0, three_d as u8);
+    let run = |k: usize, records: &[ring::Record], point: u64| -> Result<u64, &'static str> {
         let (token, ring_va, status_va) = contexts[k];
         let ring = ring_va as *mut ring::Ring;
         let status = status_va as *const ring::Status;
         // SAFETY: the service lent these pages to this run: ring read/write, status read-only.
         unsafe {
+            let tail = core::ptr::addr_of!((*ring).tail).read_volatile();
             for (i, r) in records.iter().enumerate() {
-                core::ptr::addr_of_mut!((*ring).records[i % ring::RECORDS]).write_volatile(*r);
+                core::ptr::addr_of_mut!((*ring).records[(tail as usize + i) % ring::RECORDS]).write_volatile(*r);
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            core::ptr::addr_of_mut!((*ring).tail).write_volatile(records.len() as u32);
+            core::ptr::addr_of_mut!((*ring).tail).write_volatile(tail + records.len() as u32);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         call(v3::Call::Kick { context: token })?;
         let mut answer = Err("timeout");
         for _ in 0..10 {
-            answer = call(v3::Call::WaitPoint { context: token, point: 1 });
+            answer = call(v3::Call::WaitPoint { context: token, point });
             if answer != Ok(v3::WAIT_AGAIN) { break; }
         }
         let completed = unsafe { core::ptr::addr_of!((*status).completed).read_volatile() };
@@ -112,11 +135,20 @@ pub extern "C" fn _start() -> ! {
         if answer != Ok(v3::WAIT_DONE) { return Err(if lost != 0 { "lost" } else { "not_completed" }); }
         Ok(completed)
     };
-    let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [1, 0, 0, 0, 0, 0, 0] };
+    let seal = |point: u64| ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
     let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [BIND_VA, object, 0, 4096, 0, 0, 0] };
-    if let Err(e) = run(1, &[bind, seal]) { stop("bind", e); }
+    if let Err(e) = run(1, &[bind, seal(1)], 1) { stop("bind", e); }
     let exec = ring::Record { op: ring::OP_EXEC, flags: 0, w: [BIND_VA, (push.len() * 4) as u64, 0, 0, 0, 0, 0] };
-    if let Err(e) = run(0, &[exec, seal]) { stop("exec", e); }
+    if let Err(e) = run(0, &[exec, seal(1)], 1) { stop("exec", e); }
+    if three_d {
+        let exec_3d = ring::Record { op: ring::OP_EXEC, flags: 0,
+            w: [BIND_VA + PUSH_3D, (push_3d.len() * 4) as u64, 0, 0, 0, 0, 0] };
+        if let Err(e) = run(0, &[exec_3d, seal(2)], 2) { stop("exec_3d", e); }
+        // SAFETY: as below; the 3D engine wrote it before the service's release.
+        let word = unsafe { words.add(TARGET_3D as usize / 4).read_volatile() };
+        sex_pdx::serial_record!("[nvkpin] word_3d={:#010x} expected={:#010x} engine=c797", word, WORD_3D);
+        if word != WORD_3D { stop("word_3d", "3d_engine_did_not_write"); }
+    }
     // SAFETY: this run's page; the GPU wrote it before the service's release.
     let word = unsafe { words.add(TARGET as usize / 4).read_volatile() };
     let ms = sex_pdx::get_ticks().saturating_sub(started);

@@ -61,7 +61,7 @@ impl GuardClock {
     }
 
     /// The active NVK dispatcher owns PD53 while waiting for completion.
-    #[cfg(any(feature = "nvk-submit-service", feature = "nvk-resource-v2-plan"))]
+    #[cfg(any(feature = "nvk-submit-service", feature = "nvk-resource-v2-plan", feature = "diagnostic-nvk-program-channels"))]
     pub(super) fn wait(&self) -> Result<(), Error> {
         self.wait_for(TIMER_SLICE_MS)
     }

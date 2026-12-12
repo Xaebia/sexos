@@ -778,7 +778,7 @@ impl<'a> ShaderLaunch<'a> {
             return Err(Error::Gsp("v3 fixture needs the completed first launch"));
         }
         let mut channel = V3FixtureChannel { command: self.command, userd: self.userd,
-            base: MESA_FIXTURE_VA, put: 1, published: 1 };
+            base: MESA_FIXTURE_VA, put: 1, published: 1, fixture_push: true };
         channel.write_word(V3_RELEASE_OFFSET, 0);
         Ok(channel)
     }
@@ -804,12 +804,33 @@ pub struct V3FixtureChannel<'a> {
     put: u32,
     /// GP_PUT as last published.
     published: u32,
+    /// The fixture's own push words may be EXECed (a program channel has none).
+    fixture_push: bool,
+}
+
+/// A v3 ring channel: the fixture's, or a program's own channel.
+pub type V3Channel<'a> = V3FixtureChannel<'a>;
+
+impl<'a> V3FixtureChannel<'a> {
+    /// A program channel that has never been submitted to: empty ring, same
+    /// command page layout (push page 5, fence page 6, ring page 7).
+    pub(crate) fn fresh(command: Dma<'a>, userd: CopyUserd<'a>, base: u64) -> Result<Self, Error> {
+        if command.len() != 8 * PAGE || base % PAGE as u64 != 0
+            || read_owned_word(&command, RING_OFFSET) != 0
+            || read_owned_word(&command, RING_OFFSET + 4) != 0 {
+            return Err(Error::Gsp("v3 program channel is not fresh"));
+        }
+        let mut channel = Self { command, userd, base, put: 0, published: 0, fixture_push: false };
+        channel.write_word(V3_RELEASE_OFFSET, 0);
+        Ok(channel)
+    }
 }
 
 impl V3FixtureChannel<'_> {
-    /// GPU addresses a program may EXEC: the fixture's push words.
-    pub fn exec_span(&self) -> (u64, u64) {
-        (self.base + PUSH_OFFSET as u64, self.base + V3_SLOT_OFFSET as u64)
+    /// GPU addresses a program may EXEC in the channel's own pages: the
+    /// fixture's push words, or none on a program channel.
+    pub fn exec_span(&self) -> Option<(u64, u64)> {
+        self.fixture_push.then(|| (self.base + PUSH_OFFSET as u64, self.base + V3_SLOT_OFFSET as u64))
     }
 
     pub fn release_va(&self) -> u64 { self.base + V3_RELEASE_OFFSET as u64 }
@@ -1281,7 +1302,7 @@ mod tests {
 
         // The completed channel becomes the first NVK v3 context.
         let mut v3 = launch.into_v3_fixture(&mut io).unwrap();
-        assert_eq!(v3.exec_span(), (0x0060_5000, 0x0060_5800));
+        assert_eq!(v3.exec_span(), Some((0x0060_5000, 0x0060_5800)));
         assert_eq!(v3.release_va(), 0x0060_6040);
         assert_eq!((v3.put(), v3.release_word(), v3.pending(&mut io).unwrap()), (1, 0, 0));
         let release = crate::nvk_queue::push::release(v3.release_va(), 1).unwrap();
@@ -1305,6 +1326,31 @@ mod tests {
         assert_eq!(v3.release_word(), 1);
         for _ in 0..31 { v3.stage_entry(&mut bell, exec).unwrap(); }
         assert!(matches!(v3.stage_entry(&mut bell, exec), Err(Error::Gsp("v3 fixture ring full"))));
+    }
+
+    #[test]
+    fn program_channel_v3_starts_empty_without_fixture_push() {
+        #[repr(align(8))]
+        struct Page8([u8; 8 * PAGE]);
+        let mut command = Page8([0; 8 * PAGE]);
+        let mut userd_bytes = [0u8; PAGE];
+        let mut userd_dma = Dma::new(&mut userd_bytes, 0x5300_0000);
+        let userd = unsafe { CopyUserd::borrow_coherent(&mut userd_dma, 40, 0x0003_0028) }.unwrap();
+        command.0[RING_OFFSET] = 1;
+        let dirty = Dma::new(&mut command.0, 0x5200_0000);
+        assert!(V3Channel::fresh(dirty, userd, 0x0060_0000).is_err());
+        command.0[RING_OFFSET] = 0;
+        command.0[V3_RELEASE_OFFSET] = 7;
+        let userd = unsafe { CopyUserd::borrow_coherent(&mut userd_dma, 40, 0x0003_0028) }.unwrap();
+        let mut v3 = V3Channel::fresh(Dma::new(&mut command.0, 0x5200_0000), userd, 0x0060_0000).unwrap();
+        assert_eq!(v3.exec_span(), None);
+        assert_eq!((v3.put(), v3.release_word(), v3.release_va()), (0, 0, 0x0060_6040));
+        let release = crate::nvk_queue::push::release(v3.release_va(), 1).unwrap();
+        let mut io = Io::default();
+        v3.stage_service(&mut io, &release).unwrap();
+        let word = |at: usize| u32::from_le_bytes(v3.command.cpu[at..at + 4].try_into().unwrap());
+        // Entry 0 fetches slot 0 of the push page's service half.
+        assert_eq!((word(RING_OFFSET), word(RING_OFFSET + 4)), (0x0060_5800, 13 << 10));
     }
 
     #[test]

@@ -142,7 +142,7 @@ mod nvk_v2_r535;
 mod nvk_v2_startup_batch;
 #[cfg(feature = "nvk-submit-service")]
 mod nvk_submit;
-#[cfg(feature = "nvk-v3-fixture")]
+#[cfg(any(feature = "nvk-v3-fixture", feature = "diagnostic-nvk-program-channels"))]
 mod nvk_v3_fixture;
 #[cfg(feature = "diagnostic-nvk-program-channels")]
 mod program_channel;
