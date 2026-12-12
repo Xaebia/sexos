@@ -1,5 +1,5 @@
 {
-  "version": 403,
+  "version": 404,
   "branch": null,
   "base": "master",
   "base_sha": "f4188c5c9ede4ca4422f0181d9883984c11140ba",
@@ -218,6 +218,16 @@
       "skipped": 0,
       "result": "in",
       "why": "merged whole branch (has master merged in; cherry-pick skips merges)"
+    },
+    {
+      "name": "pr-1466",
+      "pr": 1466,
+      "check": "scripts/x17/checks/pr-1466.toml",
+      "head": "0f1397673bc280b374496c99ae839d75953879db",
+      "commits": 0,
+      "skipped": 0,
+      "result": "in",
+      "why": "merged whole branch on top of train 403"
     }
   ],
   "fixups": []
