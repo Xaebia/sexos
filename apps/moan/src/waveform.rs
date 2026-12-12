@@ -87,11 +87,7 @@ pub fn render_at(session: &Session, view: View, cursor: usize) -> (usize, Vec<u3
                 }
                 let samples = &clip.source_frames()[clip.source_offset() + from - clip.start()
                     ..clip.source_offset() + to - clip.start()];
-                let (mut lo, mut hi) = (0i32, 0i32);
-                for frame in samples {
-                    lo = lo.min(frame[0] as i32).min(frame[1] as i32);
-                    hi = hi.max(frame[0] as i32).max(frame[1] as i32);
-                }
+                let (lo, hi) = crate::dsp_simd::stereo_i16_minmax(samples);
                 let offset = from - clip.start();
                 let (incoming, outgoing) = clip.fades();
                 let envelope = |at: usize, len: usize| -> i64 {
