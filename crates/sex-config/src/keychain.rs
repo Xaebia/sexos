@@ -262,7 +262,7 @@ mod serve {
     /// Who asks: the program row, its task and the folder Files bound the run to.
     pub struct Caller<'a> { pub pd: u32, pub task: u32, pub program: Option<&'a [u8]> }
 
-    enum Work { Seal(lk::Sealer), Open(lk::Opener) }
+    enum Work { Seal(lk::SealerV2), OpenV1(lk::Opener), OpenV2(lk::OpenerV2) }
     struct Job { pd: u32, work: Work, src: String, dst: String, at: u64, out: u64, size: u64 }
 
     pub struct Keychain { staged: Vec<(u32, Vec<u8>)>, jobs: Vec<Job> }
@@ -369,22 +369,35 @@ mod serve {
             let store = match load(host) { Ok(s) => s, Err(e) => return (e, 0) };
             // The master key is made on first use and kept: sealed files must open later.
             if store.entries.is_empty() && host.size(STORE_PATH).is_none() && save(host, &store).0 != OK { return (NOT_SAVED, 0); }
-            let mut key = lk::program_key(&store.master, program);
             let (work, at) = if seal {
-                let mut prefix = host.random();
-                let sealer = lk::Sealer::new(&key, prefix);
-                lk::wipe(&mut prefix);
-                if !host.write_at(&dst, 0, sealer.header()) { lk::wipe(&mut key); return (NOT_SAVED, 0); }
+                let mut key = lk::program_key_v2(&store.master, program);
+                let mut salt = host.random();
+                let sealer = lk::SealerV2::new(&key, salt);
+                lk::wipe(&mut salt);
+                lk::wipe(&mut key);
+                if !host.write_at(&dst, 0, sealer.header()) { return (NOT_SAVED, 0); }
                 (Work::Seal(sealer), 0)
             } else {
                 let mut header = [0u8; lk::SEAL_HEADER];
-                if size < (lk::SEAL_HEADER + lk::TAG) as u64 || host.read_at(&src, 0, &mut header) != Some(lk::SEAL_HEADER) { lk::wipe(&mut key); return (DAMAGED, 0); }
-                match lk::Opener::new(&key, &header) {
-                    Ok(o) => (Work::Open(o), lk::SEAL_HEADER as u64),
-                    Err(e) => { lk::wipe(&mut key); return (seal_status(e), 0); }
+                if size < (lk::SEAL_HEADER + lk::TAG) as u64 || host.read_at(&src, 0, &mut header) != Some(lk::SEAL_HEADER) { return (DAMAGED, 0); }
+                if &header[..8] == lk::SEAL_MAGIC_V2 {
+                    let mut key = lk::program_key_v2(&store.master, program);
+                    let opened = lk::OpenerV2::new(&key, &header);
+                    lk::wipe(&mut key);
+                    match opened {
+                        Ok(o) => (Work::OpenV2(o), lk::SEAL_HEADER as u64),
+                        Err(e) => return (seal_status(e), 0),
+                    }
+                } else {
+                    let mut key = lk::program_key(&store.master, program);
+                    let opened = lk::Opener::new(&key, &header);
+                    lk::wipe(&mut key);
+                    match opened {
+                        Ok(o) => (Work::OpenV1(o), lk::SEAL_HEADER as u64),
+                        Err(e) => return (seal_status(e), 0),
+                    }
                 }
             };
-            lk::wipe(&mut key);
             drop(store);
             self.jobs.retain(|j| j.pd != who.pd);
             let out = if seal { lk::SEAL_HEADER as u64 } else { 0 };
@@ -395,7 +408,7 @@ mod serve {
         fn step(&mut self, host: &mut impl Host, pd: u32) -> (u8, u64) {
             let Some(i) = self.jobs.iter().position(|j| j.pd == pd) else { return (NONE, 0) };
             let j = &mut self.jobs[i];
-            let piece = match j.work { Work::Seal(_) => lk::CHUNK, Work::Open(_) => lk::CHUNK + lk::TAG };
+            let piece = match j.work { Work::Seal(_) => lk::CHUNK, Work::OpenV1(_) | Work::OpenV2(_) => lk::CHUNK + lk::TAG };
             let mut buf = alloc::vec![0u8; piece];
             let mut taken = 0;
             let result = loop {
@@ -403,11 +416,12 @@ mod serve {
                 let left = j.size - j.at;
                 let n = (left as usize).min(piece);
                 let last = left as usize <= piece;
-                if matches!(j.work, Work::Open(_)) && n == 0 { break Err(DAMAGED); }
+                if matches!(j.work, Work::OpenV1(_) | Work::OpenV2(_)) && n == 0 { break Err(DAMAGED); }
                 if host.read_at(&j.src, j.at, &mut buf[..n]) != Some(n) { break Err(NONE); }
                 let out = match &mut j.work {
                     Work::Seal(s) => s.seal(&buf[..n], last).map_err(seal_status),
-                    Work::Open(o) => o.open(&buf[..n], last).map_err(seal_status),
+                    Work::OpenV1(o) => o.open(&buf[..n], last).map_err(seal_status),
+                    Work::OpenV2(o) => o.open(&buf[..n], last).map_err(seal_status),
                 };
                 let mut out = match out { Ok(o) => o, Err(e) => break Err(e) };
                 let wrote = host.write_at(&j.dst, j.out, &out);
