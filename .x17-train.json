@@ -20,7 +20,7 @@
       "name": "pr-1411",
       "pr": 1411,
       "check": "scripts/x17/checks/pr-1411.toml",
-      "head": "cfe48a6004456ce0ce9c040a9466c816c822521a",
+      "head": "092fc526e6ef00334b6327ef45448cac4b21451e",
       "commits": 4,
       "skipped": 0,
       "result": "in"
@@ -80,7 +80,7 @@
       "commits": 2,
       "skipped": 0,
       "result": "dropped",
-      "why": "conflicts with 1460 in apps/spindle/src/tether_command.rs (net_call now takes `now`); needs rebase on 1460"
+      "why": "a0be99b4 (has 1460) still conflicts with 1325 Tether idle in apps/tether/src/main.rs (poll cadence vs Search) and tether_command.rs"
     },
     {
       "name": "pr-1412",
