@@ -68,6 +68,7 @@ pub mod join_regs;
 pub mod mac;
 pub mod boot;
 pub mod c2h;
+pub mod caps;
 pub mod chan;
 pub mod coex;
 pub mod coex_regs;

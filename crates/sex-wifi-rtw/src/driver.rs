@@ -455,6 +455,7 @@ impl<'a> Driver<'a> {
         chip.tssi_mode = self.chan_state.map_or([false; 2], |s| s.rfk.is_tssi_mode);
         let mut jn = Join::new(self.vif, ch.band, tx_nss, FwFeatures::rtl8852c(a, b, c, d), chip).map_err(Refused::Join)?;
         jn.set_bss(bss);
+        jn.chan_width = ch.bw as u8;
         self.join = Some(jn);
         self.basic_rates = basic_rates;
         let mut q = [None; QUEUE];
@@ -540,7 +541,7 @@ impl<'a> Driver<'a> {
         let tx = self.tx.as_mut().ok_or(Refused::NotRunning)?;
         let sta = self.join.as_ref().and_then(|j| j.sta.map(|s| TxSta {
             mac_id: j.vif.mac_id, supp_rates: s.supp_rates, er_cap: j.er_cap, stbc: j.ra.stbc_cap, ldpc: j.ra.ldpc_cap,
-            ampdu_factor: 0, ampdu_density: 0,
+            ampdu_factor: s.ampdu_factor, ampdu_density: s.ampdu_density,
         }));
         let v = self.join.as_ref().map_or(self.vif, |j| j.vif);
         let peer = TxPeer { mac_id: v.mac_id, port: v.port, mac_idx: v.mac_idx, band, p2p: false,

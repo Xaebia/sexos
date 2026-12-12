@@ -136,13 +136,18 @@ pub struct StaInfo {
     pub vht: Option<ra::VhtCap>,
     pub he_mcs: ra::HeMcs,
     pub bandwidth: ra::StaBw,
+    /// `ht_cap.ampdu_factor` / `ht_cap.ampdu_density` (what the TX
+    /// descriptor's A-MPDU fields read).
+    pub ampdu_factor: u8,
+    pub ampdu_density: u8,
 }
 
 impl StaInfo {
     pub const fn new(addr: [u8; 6]) -> Self {
         Self { addr, wme: false, has_he: false, rx_nss: 1, he_phy_cap: [0; 11], ppe_thres: [0; HE_PPE_THRES_MAX_LEN],
             supp_rates: 0, ht: None, vht: None,
-            he_mcs: ra::HeMcs { rx_mcs_80: 0xffff, rx_mcs_160: 0xffff, rx_mcs_80p80: 0xffff }, bandwidth: ra::StaBw::Bw20 }
+            he_mcs: ra::HeMcs { rx_mcs_80: 0xffff, rx_mcs_160: 0xffff, rx_mcs_80p80: 0xffff }, bandwidth: ra::StaBw::Bw20,
+            ampdu_factor: 0, ampdu_density: 0 }
     }
 
     /// The peer as rate adaptation reads it.
