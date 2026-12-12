@@ -8183,6 +8183,7 @@ dependencies = [
  "scopeguard",
  "sex-gate",
  "sex-gpu-amd",
+ "sex-gpu-intel",
  "sex-hotplug",
  "sex-hwdb",
  "sex-idle",

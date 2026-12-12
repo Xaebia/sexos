@@ -115,6 +115,8 @@ pub mod init;
 pub mod graphics;
 #[cfg(target_arch = "x86_64")]
 pub mod devmgr;
+#[cfg(target_arch = "x86_64")]
+pub mod intel_rc6;
 pub mod pci_power;
 pub mod hotplug;
 pub mod iommu;
