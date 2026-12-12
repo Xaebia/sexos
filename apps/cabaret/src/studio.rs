@@ -277,6 +277,9 @@ pub struct CabaretStudio {
     pub presentation: LivePresentationSource,
     pub presentation_frame_bank: RoFrameBank,
     pub presentation_fb_cache: FrameBuffer,
+    pub presentation_bridge_active: bool,
+    pub presentation_bridge_mirrors_bank: bool,
+    pub presentation_bridge_epoch: u64,
     pub control_transport: ControlTransportMode,
     pub sasos_control: SasosControlEndpoint,
     pub browser_init_js: String,
@@ -369,6 +372,9 @@ impl Clone for CabaretStudio {
             presentation: self.presentation.clone(),
             presentation_frame_bank: self.presentation_frame_bank.clone(),
             presentation_fb_cache: self.presentation_fb_cache.clone(),
+            presentation_bridge_active: self.presentation_bridge_active,
+            presentation_bridge_mirrors_bank: self.presentation_bridge_mirrors_bank,
+            presentation_bridge_epoch: self.presentation_bridge_epoch,
             control_transport: self.control_transport,
             sasos_control: self.sasos_control.clone(),
             browser_init_js: self.browser_init_js.clone(),
@@ -1134,6 +1140,9 @@ impl CabaretStudio {
             presentation_frame_bank: RoFrameBank::for_presentation(640, 360)
                 .expect("presentation frame bank"),
             presentation_fb_cache: FrameBuffer::new(320, 180).expect("presentation fb cache"),
+            presentation_bridge_active: false,
+            presentation_bridge_mirrors_bank: false,
+            presentation_bridge_epoch: 0,
             control_transport: select_preferred_transport(true, true, None),
             sasos_control: SasosControlEndpoint::new_local(),
             browser_init_js: generate_init_js(ControlLevel::Advanced),
@@ -1464,6 +1473,38 @@ impl CabaretStudio {
         &self,
     ) -> Result<Option<SealedFrameView<'_>>, FrameBankError> {
         self.presentation_frame_bank.open_latest(None)
+    }
+
+    /// Records external zero-copy [`burlesque_core::PresentationArena`] slide metadata
+    /// and marks the presentation bridge active so compositor renders preserve bridged frames.
+    pub fn apply_presentation_bridge_meta(
+        &mut self,
+        slide_idx: u32,
+        step_idx: u16,
+        epoch: u64,
+        mirrors_frame_bank: bool,
+    ) {
+        self.presentation_bridge_active = true;
+        self.presentation_bridge_mirrors_bank = mirrors_frame_bank;
+        self.presentation_bridge_epoch = epoch;
+        if let Some(src) = self.collection.source_mut(self.sources.presentation_deck) {
+            if let cabaret_core::scene::SourceKind::PresentationDeck {
+                slide_idx: s,
+                build_step: b,
+                ..
+            } = &mut src.kind
+            {
+                *s = slide_idx;
+                *b = step_idx as u32;
+            }
+        }
+    }
+
+    /// Detaches any external `PresentationArena` bridge, returning to the embedded deck.
+    pub fn detach_presentation_bridge(&mut self) {
+        self.presentation_bridge_active = false;
+        self.presentation_bridge_mirrors_bank = false;
+        self.presentation_bridge_epoch = 0;
     }
 
     /// Advances the embedded Burlesque presentation deck one build step / slide forward
