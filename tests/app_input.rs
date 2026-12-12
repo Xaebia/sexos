@@ -8,6 +8,7 @@ extern crate self as sex_pdx;
 #[path = "../crates/sex-pdx/src/app_key.rs"] pub mod app_key;
 #[path = "../crates/sex-pdx/src/app_scroll.rs"] pub mod app_scroll;
 #[path = "../crates/sex-pdx/src/app_pointer.rs"] pub mod app_pointer;
+#[path = "../crates/sex-pdx/src/fullscreen.rs"] pub mod fullscreen;
 pub const EV_WHEEL:u64=app_scroll::CLASS;
 #[path = "../crates/sex-pdx/src/app_lifecycle.rs"] pub mod app_lifecycle;
 #[path = "../crates/sex-pdx/src/desktop_style.rs"] pub mod desktop_style;
@@ -44,6 +45,29 @@ fn drain(queue: &mut Queue) -> Vec<Item> {
     for &event in &expected {assert!(q.push(event));}let front=q.front();
     for n in 0..10 {assert!(!q.push(item(100+n,participant(18,18))));assert_eq!(q.front(),front);}
     assert_eq!(drain(&mut q),expected);assert!(!q.pending());q.pop();assert!(q.front().is_none());
+}
+#[test]
+fn a_held_program_key_leaves_space_for_release_and_direction_changes() {
+    let mut q = Queue::new();
+    let window = participant(15, 15);
+    let other = participant(15, 16);
+    let w = Key::new(0x11, false, false);
+    let d = Key::new(0x20, false, false);
+    // Advance the FIFO's tail through the end of the ring.
+    for _ in 0..CAPACITY-1 { assert!(q.push_program_key(window, w, false)); q.pop(); }
+    assert!(q.push_program_key(window, w, false));
+    for _ in 0..100 { assert!(q.push_program_key(window, w, true)); }
+    let up = Item { destination: window, input: Input::KeyUp(w) };
+    assert!(q.push(up));
+    assert!(q.push_program_key(window, d, false));
+    assert!(q.push_program_key(other, d, true));
+    assert!(q.push_program_key(other, d, false));
+    assert_eq!(drain(&mut q), [
+        Item {destination: window, input: Input::Key(w)}, up,
+        Item {destination: window, input: Input::Key(d)},
+        Item {destination: other, input: Input::Key(d)},
+        Item {destination: other, input: Input::Key(d)},
+    ]);
 }
 #[test] fn many_wraps_match_ordered_oracle_and_exact_retirement_preserves_survivors() {
     let mut q=Queue::new();let mut oracle=VecDeque::new();let subjects=[participant(9,9),participant(9,99),participant(15,15),participant(18,18)];
@@ -145,6 +169,8 @@ mod shell {
     static mut CAPS_AS_CTRL:bool=false;
     // Accessibility aids (access.rs) have their own host test: here they pass every key.
     mod access_glue{pub unsafe fn key(_:u8,_:u64)->bool{false}}
+    // Program full screen (fullscreen.rs) is proven on the x17: no program holds it here.
+    mod fullscreen{pub unsafe fn escape(_:u8,_:u64)->bool{false}}
     // Program tray items and notification replies (tray_items.rs) have their own host test.
     mod tray_items_glue{pub unsafe fn key(_:u8,_:u64)->bool{false}}
     mod spotlight_glue{pub unsafe fn key(_:u8,_:u64)->bool{false} pub unsafe fn toggle(){} pub unsafe fn is_open()->bool{false} pub unsafe fn close(_:&str){}}
@@ -390,7 +416,9 @@ mod shell {
         assert!(desktop_shortcut(0x39,1));assert_eq!(Key::decode(SENT.last().unwrap().2[0],1,1).unwrap().code,0x39);}
     }
     #[test] fn actual_shortcut_preserves_shell_grave_function_and_explicit_global_reserved_keys(){
-        let _lock=LOCK.lock().unwrap();unsafe{for focus in [156,300]{reset();FOCUSED_SURFACE_ID=focus;for code in [0x0f,0x29,0x3b,0x3c,0x3d,0x3e,0x3f,0x40,0x41,0x42,0x43,0x44,0x46,0x52,0x57,0x58,0x59]{assert!(!desktop_shortcut(code,1),"reserved code={code:#x}");assert!(!APP_INPUT.pending());assert!(SENT.is_empty());}}
+        let _lock=LOCK.lock().unwrap();unsafe{for focus in [156,300]{reset();FOCUSED_SURFACE_ID=focus;for code in [0x0f,0x29,0x3b,0x3c,0x3d,0x3e,0x41,0x42,0x43,0x44,0x46,0x52,0x57,0x58,0x59]{assert!(!desktop_shortcut(code,1),"reserved code={code:#x}");assert!(!APP_INPUT.pending());assert!(SENT.is_empty());}
+        // F5 and F6 are the program's (reload, address bar); they no longer recolour every title bar.
+        for focus in [156,300]{reset();FOCUSED_SURFACE_ID=focus;for code in [0x3f,0x40]{assert!(desktop_shortcut(code,1),"program key code={code:#x}");}}}
         COMMAND_PALETTE_OPEN=true;assert!(!desktop_shortcut(0x1e,1));assert!(SENT.is_empty());FOCUSED_SURFACE_ID=999;COMMAND_PALETTE_OPEN=false;assert!(!desktop_shortcut(0x1e,1));assert!(SENT.is_empty());}
     }
     #[test] fn actual_alt_tab_consumes_one_switch_and_modifiers_release_correctly_after_focus_change(){

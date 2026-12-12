@@ -10,8 +10,11 @@
 extern crate alloc;
 
 pub mod control;
+pub mod presentation_bridge;
 pub mod render;
 pub mod studio;
+
+pub use presentation_bridge::LivePresentationBridge;
 
 use alloc::boxed::Box;
 use alloc::format;
