@@ -6,3 +6,6 @@ license = "Apache-2.0"
 description = "Native Rust SOMA Engine: frozen soma-contract v0.1, RFC 8785 JCS, BLAKE3-256, Ed25519, and SASOS PKU Epoch Arena"
 
 [workspace]
+
+[dev-dependencies]
+soma-kernels = { path = "../soma-kernels" }
