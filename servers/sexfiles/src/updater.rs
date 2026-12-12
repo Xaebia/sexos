@@ -32,7 +32,7 @@ fn booted_slot(sys: &System) -> Option<update::Slot> {
 }
 
 /// The installed system this one started from, its slot, and its menu state.
-fn installed() -> Option<(RawDisk, System, update::Slot, State)> {
+pub(crate) fn installed() -> Option<(RawDisk, System, update::Slot, State)> {
     let layout = DiskFs::diskfs_block_call(sex_pdx::BLOCK_LAYOUT, 0, 0, 0);
     if layout & 0xFF != sex_pdx::BLOCK_LAYOUT_STORE { return None; }
     let mut disk = RawDisk { sectors: layout >> 8 };

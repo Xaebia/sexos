@@ -39,6 +39,9 @@ pub enum FatKind { Fat12, Fat16, Fat32 }
 
 /// A FAT volume's parsed geometry. All sector numbers are relative to the volume's sector 0.
 #[derive(Clone, Debug)]
+/// A file's size and clusters, for [`Fat::read_at`].
+pub struct OpenFile { pub size: u64, chain: Vec<u32> }
+
 pub struct Fat {
     pub kind: FatKind,
     /// Always 512: other sector sizes are refused at [`Fat::open`].
@@ -202,6 +205,44 @@ impl Fat {
         }
         out.truncate(e.size as usize);
         Ok(out)
+    }
+
+/// A file opened for ranged reads: its size and cluster chain, walked once.
+    pub fn open_file<D: BlockDev + ?Sized>(&self, dev: &mut D, path: &str) -> Result<OpenFile, Error> {
+        let e = self.find(dev, path)?;
+        if e.is_dir { return Err(Error::Invalid); }
+        let chain = if e.size == 0 { Vec::new() } else { self.chain(dev, e.first_cluster)? };
+        if (chain.len() as u64) < (e.size as u64).div_ceil(self.cluster_bytes() as u64) { return Err(Error::Corrupt); }
+        Ok(OpenFile { size: e.size as u64, chain })
+    }
+
+    /// Reads `out.len()` bytes (fewer at the end of the file) at `offset`; returns the count.
+    /// Whole clusters go through a cluster-sized bounce buffer only at the edges.
+    pub fn read_at<D: BlockDev + ?Sized>(&self, dev: &mut D, f: &OpenFile, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        if offset >= f.size { return Ok(0); }
+        let n = (out.len() as u64).min(f.size - offset) as usize;
+        let cb = self.cluster_bytes();
+        let mut bounce = vec![0u8; cb];
+        let mut done = 0;
+        while done < n {
+            let at = offset + done as u64;
+            let (k, within) = ((at / cb as u64) as usize, (at % cb as u64) as usize);
+            let take = (cb - within).min(n - done);
+            if within == 0 && take == cb {
+                // Runs of consecutive clusters in one transfer each.
+                let mut j = k + 1;
+                let max_clusters = (CHUNK / self.sectors_per_cluster as usize).max(1);
+                while (j - k + 1) * cb <= n - done && j - k < max_clusters && f.chain[j] == f.chain[j - 1] + 1 { j += 1; }
+                let bytes = (j - k) * cb;
+                dev.read(self.cluster_lba(f.chain[k]), &mut out[done..done + bytes])?;
+                done += bytes;
+            } else {
+                dev.read(self.cluster_lba(f.chain[k]), &mut bounce)?;
+                out[done..done + take].copy_from_slice(&bounce[within..within + take]);
+                done += take;
+            }
+        }
+        Ok(n)
     }
 
     pub fn mkdir_p<D: BlockDev + ?Sized>(&self, dev: &mut D, path: &str) -> Result<(), Error> {
@@ -836,6 +877,28 @@ mod tests {
         let mut b = [0u8; SECTOR];
         d.read(fat.fsinfo.unwrap() as u64, &mut b).unwrap();
         le32(&b, 488)
+    }
+
+    #[test]
+    fn read_at_matches_read_file_at_any_offset() {
+        let mut d = fresh(64);
+        let fat = Fat::open(&mut d).unwrap();
+        fat.mkdir_p(&mut d, "/EFI/SEXOS").unwrap();
+        let data = pattern(1_000_003, 7);
+        fat.write_file(&mut d, "/EFI/SEXOS/NVGSP.PAK", &data).unwrap();
+        let f = fat.open_file(&mut d, "/EFI/SEXOS/NVGSP.PAK").unwrap();
+        assert_eq!(f.size, data.len() as u64);
+        for (offset, len) in [(0usize, 131072usize), (131072, 131072), (5, 70000), (999_000, 131072), (1_000_003, 10)] {
+            let mut out = vec![0u8; len];
+            let n = fat.read_at(&mut d, &f, offset as u64, &mut out).unwrap();
+            let end = (offset + len).min(data.len());
+            assert_eq!(n, end - offset.min(end));
+            assert_eq!(&out[..n], &data[offset.min(end)..end]);
+        }
+        let mut whole = Vec::new();
+        let mut buf = vec![0u8; 131072];
+        loop { let n = fat.read_at(&mut d, &f, whole.len() as u64, &mut buf).unwrap(); if n == 0 { break } whole.extend_from_slice(&buf[..n]); }
+        assert_eq!(whole, data);
     }
 
     #[test]

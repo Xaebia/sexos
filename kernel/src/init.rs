@@ -232,7 +232,7 @@ pub fn init() {
         assert_eq!(sexinput_id, sex_pdx::shell_ready::INPUT_PD_ID, "SHELL_READY_INPUT_ID_MISMATCH");
     }
     let service_ids: sex_pdx::boot_routes::Ids = [0, sexdisp_id, sexdrive_id, silkshell_id, sexinput_id, sexusb_id,
-        silkbar_id, linen_id, sexstore_id, quil_id, sexbell_id, sexfiles_id, spindle_id, sexnet_id, sext_id, kaleido_id];
+        silkbar_id, linen_id, sexstore_id, quil_id, sexbell_id, sexfiles_id, spindle_id, sexnet_id, sext_id, kaleido_id, sexgpu_id];
     grant_routes(&sex_pdx::boot_routes::EARLY, &service_ids);
 
     // Discrete GPUs no driver owns yet are powered off before leases are made.
@@ -338,6 +338,8 @@ pub fn init() {
     crate::boot_memory::init_fs_regions(sexfiles_id);
     // Denim's store grows with what it holds.
     crate::service_memory::reserve(denim_id);
+    // The GPU service lends pages it grows here to the programs it serves (NVK rings).
+    crate::service_memory::reserve(sexgpu_id);
     crate::boot_memory::init_boot_image(sexfiles_id);
     crate::boot_memory::init_boot_facts(sexfiles_id);
     crate::boot_memory::init_web_regions(sexnet_id);

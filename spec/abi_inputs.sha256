@@ -62,7 +62,7 @@ e1a8e5b73c48cfd4cc079510a2c51eacd7f371f00dffabb5968962ca9f462e30  crates/sex-pdx
 
 3f377a4a91b79e25d50737cd939c37ec76f0a9d6ee7d2cd282901a014c7c05f4  crates/sex-pdx/src/entropy_source.rs
 
-b5cb396246800f4408ddbfaa808ae7e8ffe0e7671e3d76b9425404b4110e80de  crates/sex-pdx/src/fs.rs
+e2fae4b4a29bf552f773f2620a3762f82dc8b5f85e77cbae7c328eee5494cf0d  crates/sex-pdx/src/fs.rs
 
 a0f555cd3af59954d4dce9ae913d16ac90089c8fa1dd61ecfda1a25a85de899d  crates/sex-pdx/src/history_recovery.rs
 
@@ -146,7 +146,7 @@ bb26c87962fd27b2fadfa620f3b5292aa6e1eb0cc569cb81e44cea9c3146fdea  crates/silkbar
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-c4106119dcc52b03aa70cc1c15e97c6351e60ce233cf572a3143b11d45d39230  kernel/src/boot_memory.rs
+a482089384ea9dd6d37f173150f3752d0e5ce7aef1f46a9b924d408075ed9d9a  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 
