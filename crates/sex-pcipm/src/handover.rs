@@ -143,6 +143,8 @@ impl<const N: usize> Table<N> {
         self.rows[at] = Some(Row { owner, slot, group, lease, wanted: false });
         Some(at)
     }
+    /// The row at `index`, if one is enrolled there.
+    pub fn row(&self, index: usize) -> Option<Row> { self.rows.get(index).copied().flatten() }
     pub fn find(&self, owner: u32, slot: u32) -> Option<(usize, Row)> {
         self.rows.iter().enumerate().find_map(|(i, r)| r.filter(|r| r.owner == owner && r.slot == slot).map(|r| (i, r)))
     }
@@ -206,8 +208,26 @@ impl<const N: usize> Table<N> {
     }
 }
 
+/// Display audio (function 1+ of a graphics card) whose function 0 a different driver
+/// holds: BOOT gives it its own DMA pool and its own requester domain, so the audio
+/// driver's memory and the graphics driver's never meet, and it is enrolled in the
+/// graphics function's power group (it powers off with it). A card whose graphics
+/// function nobody drives, or the same driver driving both, keeps the plain path.
+pub fn audio_isolated(function0_owner: Option<u32>, audio_owner: u32) -> bool {
+    matches!(function0_owner, Some(owner) if owner != 0 && owner != audio_owner)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_audio_is_isolated_only_beside_another_driver() {
+        use super::audio_isolated;
+        assert!(audio_isolated(Some(53), 10), "GPU driver holds function 0, Bell the audio");
+        assert!(!audio_isolated(None, 10), "nobody drives the graphics function");
+        assert!(!audio_isolated(Some(10), 10), "one driver for both");
+        assert!(!audio_isolated(Some(0), 10), "no domain");
+    }
+
     use super::*;
 
     #[test]

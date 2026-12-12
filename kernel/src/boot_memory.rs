@@ -944,6 +944,14 @@ pub fn class_dma(pd_id:u32,kind:crate::device_lease::Kind){
     }
 }
 
+/// The second HD Audio pool, for display audio isolated beside another driver's
+/// graphics function (`devmgr`, `iommu::isolate`).
+pub fn display_audio_pool(pd_id: u32) {
+    require_boot();
+    use sex_pdx::pci_command as w;
+    dma_at(pd_id, w::SLOT_DISPLAY_HDA_DMA, w::DISPLAY_HDA_DMA_REGION_ID, w::DISPLAY_HDA_DMA_BYTES);
+}
+
 /// Intel cAVS audio (Tiger Lake, `sex_pdx::audio_dsp`): beside its HD Audio lease Bell
 /// gets the DSP's BAR4, a DMA pool for the firmware copy and capture, and the SOF pack
 /// read only. Any other HD Audio controller gets nothing more.

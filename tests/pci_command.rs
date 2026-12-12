@@ -23,6 +23,7 @@ mod device_lease{#[derive(PartialEq)]pub struct Kind;#[allow(non_upper_case_glob
 /// The display lease constants pci_command reads; `display_constants_match_sex_pdx` pins them to the real file.
 pub mod display_frames{pub const INTEL_SLOT:u64=27;pub const INTEL_REGISTERS:u64=0xd0000;pub const AMD_SLOT:u64=29;pub const AMD_REGISTERS:u64=0x40000;}
 mod virtio_boot{pub fn supported(vendor:u16,device:u16)->bool{vendor==crate::virtio::VENDOR&&device==crate::virtio::SOUND}}
+mod iommu{pub fn isolated(_:(u8,u8,u8),_:u32)->bool{false}}
 /// A lease that changes hands answers only while held; `PARKED` parks every lease here.
 mod lease_handover{pub static PARKED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
  pub fn held(_:u32,_:u32)->bool{!PARKED.load(std::sync::atomic::Ordering::SeqCst)}
