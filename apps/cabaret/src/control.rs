@@ -1377,4 +1377,6 @@ pub fn build_status_json(studio: &CabaretStudio) -> JsonVal {
             "presentationFramePkuKey",
             studio.presentation_frame_bank.pku_key() as u64,
         )
+        .with("presentationBridgeActive", studio.presentation_bridge_active)
+        .with("presentationBridgeEpoch", studio.presentation_bridge_epoch)
 }
