@@ -17,6 +17,7 @@ use sex_font::cache::{GlyphCache, Key};
 use sex_font::{Font, GlyphId};
 use sex_html::layout::{Bullet, FontKey, Host, Item, Page};
 pub use sex_html;
+pub use sex_js;
 
 pub mod accessibility_ime;
 pub mod autofill_passkey;
