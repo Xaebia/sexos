@@ -28,7 +28,7 @@ Mac again by themselves.
   `SEXOS_TETHER_NO_DISCOVERY=1` turn it off.
 - Proof: `crates/sex-net` test that a bound UDP port takes broadcast datagrams and
   sends a broadcast; tether-proto, tether-bridge, tether app config and
-  `scripts/tests/test_tether_host.py` tests; x17 check `scripts/x17/checks/pr-N.toml`.
+  `scripts/tests/test_tether_host.py` tests; x17 check `scripts/x17/checks/pr-1462.toml`.
 
 ## Trust
 
