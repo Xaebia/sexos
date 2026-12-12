@@ -9,6 +9,116 @@ use crate::chain::VolkerChain;
 use crate::dsp::SyncDivision;
 use crate::ir::IrInfo;
 use crate::neural::ModelInfo;
+use crate::restore::{
+    self, VoiceRack, P_CLARITY_AMOUNT, P_CLARITY_ON, P_CLICK_ON, P_CLICK_SENS, P_CLIP_ON,
+    P_CLIP_THRESH, P_DEESS_AMOUNT, P_DEESS_ON, P_HPF_FREQ, P_HPF_ON, P_HUM_AMOUNT, P_HUM_FREQ,
+    P_HUM_ON, P_LOUD_ON, P_LOUD_TARGET, P_NR_AMOUNT, P_NR_ON, P_NR_SENS, P_PLOSIVE_AMOUNT,
+    P_PLOSIVE_ON, P_VFX_MIX, P_VFX_MODE,
+};
+
+/// Curated restoration & broadcast presets for [`VoiceRack`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoicePreset {
+    /// Clean vocal/dialogue strip: 80 Hz HPF + De-Hum + De-Esser + Clarity (zero latency).
+    CleanDialogue,
+    /// Broadcast podcast: HPF + De-Hum + De-Click + STFT Spectral Denoise + De-Esser + EBU R128.
+    #[default]
+    BroadcastPodcast,
+    /// Studio restoration: HPF + De-Hum + De-Click + De-Clip + STFT Denoise + Plosive Tamer.
+    StudioRestore,
+    /// Radio/Film Voice FX: HPF + AM Radio Worldizer + Clarity + EBU R128 loudness.
+    RadioVoiceFx,
+}
+
+impl VoicePreset {
+    pub const COUNT: usize = 4;
+
+    #[inline]
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::CleanDialogue,
+            1 => Self::BroadcastPodcast,
+            2 => Self::StudioRestore,
+            _ => Self::RadioVoiceFx,
+        }
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CleanDialogue => "Clean Dialogue",
+            Self::BroadcastPodcast => "Broadcast Podcast",
+            Self::StudioRestore => "Studio Restore",
+            Self::RadioVoiceFx => "Radio Voice FX",
+        }
+    }
+
+    /// Apply this preset's parameter set to `rack` with zero heap allocations.
+    pub fn apply_to(self, rack: &mut VoiceRack) {
+        let defaults = VoiceRack::default_params();
+        for (i, &v) in defaults.iter().enumerate() {
+            rack.set_param(i, v);
+        }
+        match self {
+            Self::CleanDialogue => {
+                rack.set_param(P_HPF_ON, 1.0);
+                rack.set_param(P_HPF_FREQ, 0.51); // ~80 Hz
+                rack.set_param(P_HUM_ON, 1.0);
+                rack.set_param(P_HUM_FREQ, 1.0); // 60 Hz
+                rack.set_param(P_HUM_AMOUNT, 0.45);
+                rack.set_param(P_DEESS_ON, 1.0);
+                rack.set_param(P_DEESS_AMOUNT, 0.45);
+                rack.set_param(P_CLARITY_ON, 1.0);
+                rack.set_param(P_CLARITY_AMOUNT, 0.35);
+            }
+            Self::BroadcastPodcast => {
+                rack.set_param(P_HPF_ON, 1.0);
+                rack.set_param(P_HPF_FREQ, 0.51);
+                rack.set_param(P_HUM_ON, 1.0);
+                rack.set_param(P_HUM_FREQ, 1.0);
+                rack.set_param(P_HUM_AMOUNT, 0.50);
+                rack.set_param(P_CLICK_ON, 1.0);
+                rack.set_param(P_CLICK_SENS, 0.50);
+                rack.set_param(P_NR_ON, 1.0);
+                rack.set_param(P_NR_AMOUNT, 0.45);
+                rack.set_param(P_NR_SENS, 0.45);
+                rack.set_param(P_DEESS_ON, 1.0);
+                rack.set_param(P_DEESS_AMOUNT, 0.50);
+                rack.set_param(P_CLARITY_ON, 1.0);
+                rack.set_param(P_CLARITY_AMOUNT, 0.40);
+                rack.set_param(P_LOUD_ON, 1.0);
+                rack.set_param(P_LOUD_TARGET, 0.50); // -16 LUFS
+            }
+            Self::StudioRestore => {
+                rack.set_param(P_HPF_ON, 1.0);
+                rack.set_param(P_HPF_FREQ, 0.45);
+                rack.set_param(P_HUM_ON, 1.0);
+                rack.set_param(P_HUM_FREQ, 1.0);
+                rack.set_param(P_HUM_AMOUNT, 0.65);
+                rack.set_param(P_CLICK_ON, 1.0);
+                rack.set_param(P_CLICK_SENS, 0.60);
+                rack.set_param(P_CLIP_ON, 1.0);
+                rack.set_param(P_CLIP_THRESH, 0.85);
+                rack.set_param(P_NR_ON, 1.0);
+                rack.set_param(P_NR_AMOUNT, 0.60);
+                rack.set_param(P_NR_SENS, 0.55);
+                rack.set_param(P_PLOSIVE_ON, 1.0);
+                rack.set_param(P_PLOSIVE_AMOUNT, 0.50);
+            }
+            Self::RadioVoiceFx => {
+                rack.set_param(P_HPF_ON, 1.0);
+                rack.set_param(P_HPF_FREQ, 0.60);
+                let vfx_norm = 2.0 / (restore::VFX_NAMES.len().saturating_sub(1).max(1) as f32);
+                rack.set_param(P_VFX_MODE, vfx_norm); // AM Radio
+                rack.set_param(P_VFX_MIX, 0.75);
+                rack.set_param(P_CLARITY_ON, 1.0);
+                rack.set_param(P_CLARITY_AMOUNT, 0.45);
+                rack.set_param(P_LOUD_ON, 1.0);
+                rack.set_param(P_LOUD_TARGET, 0.55);
+            }
+        }
+    }
+}
 
 /// Standard Moan plugin block size in frames (2.67 ms at 48 kHz).
 pub const MOAN_PLUGIN_BLOCK: usize = 128;
@@ -22,6 +132,9 @@ pub struct VrilMoanEffect {
     chain: VolkerChain,
     stage: AcousticStage,
     stage_enabled: bool,
+    voice_rack: VoiceRack,
+    voice_rack_enabled: bool,
+    voice_preset: VoicePreset,
     params: [f32; MOAN_NUM_PARAMS],
 }
 
@@ -32,10 +145,16 @@ impl VrilMoanEffect {
         params[0] = 0.0; // Preset 0
         params[1] = 0.5; // Master gain 0 dB
         params[2] = 0.0; // Analog wear off
+        let voice_preset = VoicePreset::BroadcastPodcast;
+        let mut voice_rack = VoiceRack::new(sr);
+        voice_preset.apply_to(&mut voice_rack);
         Self {
             chain: VolkerChain::new(sr),
             stage: AcousticStage::new(sr),
             stage_enabled: false,
+            voice_rack,
+            voice_rack_enabled: false,
+            voice_preset,
             params,
         }
     }
@@ -175,24 +294,70 @@ impl VrilMoanEffect {
         let mut offset = 0;
         while offset < n {
             let chunk = (n - offset).min(MOAN_PLUGIN_BLOCK);
-            self.chain.process(
-                &mut out_l[offset..offset + chunk],
-                &mut out_r[offset..offset + chunk],
-            );
+            let seg_l = &mut out_l[offset..offset + chunk];
+            let seg_r = &mut out_r[offset..offset + chunk];
+            if self.voice_rack_enabled {
+                self.voice_rack.process_pre(seg_l, seg_r);
+            }
+            self.chain.process(seg_l, seg_r);
+            if self.voice_rack_enabled {
+                self.voice_rack.process_post(seg_l, seg_r);
+            }
             offset += chunk;
         }
     }
 
-    /// Reported processing latency in samples (VRIL's UPOLS cab IR is zero-latency).
+    /// Reported processing latency in samples (includes active chain latency + `VoiceRack` STFT/de-click/loudness latency when enabled).
     #[inline]
     pub fn latency_samples(&self) -> usize {
-        0
+        let mut lat = self.chain.latency_samples();
+        if self.voice_rack_enabled {
+            lat += self.voice_rack.latency_samples();
+        }
+        lat
+    }
+
+    /// Enable or disable the [`VoiceRack`] restoration & broadcast loudness processor.
+    #[inline]
+    pub fn set_voice_rack_enabled(&mut self, enabled: bool) {
+        self.voice_rack_enabled = enabled;
+    }
+
+    /// Returns whether the [`VoiceRack`] processor is currently enabled.
+    #[inline]
+    pub fn voice_rack_enabled(&self) -> bool {
+        self.voice_rack_enabled
+    }
+
+    /// Select and apply a curated [`VoicePreset`] to the [`VoiceRack`] (zero heap allocations).
+    pub fn set_voice_preset(&mut self, preset: VoicePreset) {
+        self.voice_preset = preset;
+        preset.apply_to(&mut self.voice_rack);
+    }
+
+    /// Returns the currently selected [`VoicePreset`].
+    #[inline]
+    pub fn voice_preset(&self) -> VoicePreset {
+        self.voice_preset
+    }
+
+    /// Immutable access to the underlying [`VoiceRack`].
+    #[inline]
+    pub fn voice_rack(&self) -> &VoiceRack {
+        &self.voice_rack
+    }
+
+    /// Mutable access to the underlying [`VoiceRack`].
+    #[inline]
+    pub fn voice_rack_mut(&mut self) -> &mut VoiceRack {
+        &mut self.voice_rack
     }
 
     /// Reset all DSP delay lines, envelopes, and filter states.
     pub fn reset(&mut self) {
         self.chain.reset();
         self.stage.reset();
+        self.voice_rack.reset();
     }
 
     /// Enable or disable the 3D physical [`AcousticStage`] post-stage processor.
@@ -436,5 +601,45 @@ mod tests {
         fx.process(&in_l, &in_r, &mut out_l, &mut out_r);
         assert!(out_l.iter().all(|x| x.is_finite()));
         assert!(out_r.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn moan_effect_voice_rack_processing_and_latency() {
+        let sr = 48_000.0_f32;
+        let mut fx = VrilMoanEffect::new(sr);
+        assert!(!fx.voice_rack_enabled());
+        assert_eq!(fx.latency_samples(), 0);
+
+        // Enable VoiceRack with BroadcastPodcast (De-Click + STFT Denoise + EBU R128)
+        fx.set_voice_preset(VoicePreset::BroadcastPodcast);
+        fx.set_voice_rack_enabled(true);
+        assert!(fx.voice_rack_enabled());
+        let expected_lat = fx.voice_rack().latency_samples();
+        assert!(expected_lat >= 1024, "expected STFT+declick+loudness latency, got {expected_lat}");
+        assert_eq!(fx.latency_samples(), expected_lat);
+
+        let mut in_l = [0.0_f32; MOAN_PLUGIN_BLOCK * 4];
+        let mut in_r = [0.0_f32; MOAN_PLUGIN_BLOCK * 4];
+        let mut out_l = [0.0_f32; MOAN_PLUGIN_BLOCK * 4];
+        let mut out_r = [0.0_f32; MOAN_PLUGIN_BLOCK * 4];
+        for i in 0..in_l.len() {
+            let s = 0.25 * (2.0 * core::f32::consts::PI * 300.0 * i as f32 / sr).sin();
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+
+        for idx in 0..VoicePreset::COUNT {
+            fx.set_voice_preset(VoicePreset::from_index(idx));
+            fx.reset();
+            for _ in 0..4 {
+                fx.process(&in_l, &in_r, &mut out_l, &mut out_r);
+                assert!(out_l.iter().all(|x| x.is_finite() && x.abs() < 4.0));
+                assert!(out_r.iter().all(|x| x.is_finite() && x.abs() < 4.0));
+            }
+        }
+
+        // Disabling VoiceRack drops latency back to 0
+        fx.set_voice_rack_enabled(false);
+        assert_eq!(fx.latency_samples(), 0);
     }
 }

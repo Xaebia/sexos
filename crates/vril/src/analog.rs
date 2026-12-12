@@ -254,6 +254,21 @@ impl VoltEffect for NoiseGate {
 // 2. PedalDrive — 8x-Oversampled WDF Wright-Omega Diode-Clipper Pedal
 // ============================================================================
 
+/// Selectable analog distortion/overdrive topologies in [`PedalDrive`].
+/// Modes 0..=3 preserve 100% backwards-compatible `set_control("mode", 0.0..=1.0)` mapping;
+/// Modes 4 & 5 (`KlonCentaur`, `BigMuffPi`) are selectable via [`PedalDrive::set_mode`] /
+/// [`PedalDrive::set_pedal_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum PedalMode {
+    SiliconOd = 0,
+    TubeScreamer = 1,
+    HardClipRat = 2,
+    GermaniumFuzz = 3,
+    KlonCentaur = 4,
+    BigMuffPi = 5,
+}
+
 const PEDAL_CONTROLS: [ControlSpec; 6] = [
     ControlSpec::new("mode", "Topology", ControlGroup::Pedal, 0.0, false, ""),
     ControlSpec::new("drive", "Drive", ControlGroup::Pedal, 0.45, false, ""),
@@ -314,7 +329,7 @@ impl DiodeParams {
                 c_p: 4.7e-9,
             },
             // 3: Germanium Fuzz (low-Vf asymmetric germanium pair + warm junction capacitance)
-            _ => Self {
+            3 => Self {
                 r_is_pos: 1.2e-3,
                 r_is_neg: 3.5e-4,
                 inv_nvt_pos: 1.0 / 0.032,
@@ -323,6 +338,28 @@ impl DiodeParams {
                 out_makeup: 2.45,
                 r_s: 10_000.0,
                 c_p: 4.7e-9,
+            },
+            // 4: Klon Centaur (18V charge-pump + 1N34A symmetric germanium antiparallel clipper)
+            4 => Self {
+                r_is_pos: 1.8e-4,
+                r_is_neg: 1.8e-4,
+                inv_nvt_pos: 1.0 / 0.038,
+                inv_nvt_neg: 1.0 / 0.038,
+                clean_blend: 0.0,
+                out_makeup: 1.65,
+                r_s: 10_000.0,
+                c_p: 1.8e-9,
+            },
+            // 5: Big Muff Pi (uses 4-stage cascaded BJT soft-clipping in process())
+            _ => Self {
+                r_is_pos: 2.5e-5,
+                r_is_neg: 2.5e-5,
+                inv_nvt_pos: 1.0 / 0.045,
+                inv_nvt_neg: 1.0 / 0.045,
+                clean_blend: 0.0,
+                out_makeup: 1.35,
+                r_s: 10_000.0,
+                c_p: 2.2e-9,
             },
         }
     }
@@ -533,6 +570,7 @@ struct PedalChannel {
     in_hp: OnePole,
     pre_mid: Biquad,
     tone: OnePole,
+    muff_hp: OnePole,
     out_lp: OnePole,
     dc: DcBlocker,
     os: Oversampler8x,
@@ -557,6 +595,7 @@ impl PedalChannel {
             in_hp: OnePole::new(),
             pre_mid: Biquad::bypass(),
             tone: OnePole::new(),
+            muff_hp: OnePole::new(),
             out_lp: OnePole::new(),
             dc: DcBlocker::new(sr),
             os: Oversampler8x::new(),
@@ -578,6 +617,7 @@ impl PedalChannel {
         self.in_hp.reset();
         self.pre_mid.reset();
         self.tone.reset();
+        self.muff_hp.reset();
         self.out_lp.reset();
         self.dc.reset();
         self.os.reset();
@@ -626,7 +666,7 @@ impl Default for PedalDrive {
 }
 
 /// Per-mode output trims so each circuit sits at the loudness the presets were voiced at.
-const PEDAL_OUT_TRIM: [f32; 4] = [0.79, 0.85, 0.86, 1.02];
+const PEDAL_OUT_TRIM: [f32; 6] = [0.79, 0.85, 0.86, 1.02, 0.88, 0.84];
 
 impl PedalDrive {
     pub fn new(sr: f32) -> Self {
@@ -649,6 +689,24 @@ impl PedalDrive {
         p
     }
 
+    /// Select pedal mode directly (`0..=5`, including Mode 4 Klon Centaur & Mode 5 Big Muff Pi).
+    pub fn set_mode(&mut self, mode: usize) {
+        self.mode = mode.min(5);
+        self.mode_norm = (self.mode as f32 / 3.0).clamp(0.0, 1.0);
+        self.update_filters();
+    }
+
+    /// Select pedal mode via [`PedalMode`] enum.
+    pub fn set_pedal_mode(&mut self, mode: PedalMode) {
+        self.set_mode(mode as usize);
+    }
+
+    /// Currently active pedal mode index (`0..=5`).
+    #[inline]
+    pub fn mode(&self) -> usize {
+        self.mode
+    }
+
     fn update_filters(&mut self) {
         let sr = self.sr.max(8000.0);
         let t = self.tone_norm.clamp(0.0, 1.0);
@@ -667,12 +725,17 @@ impl PedalDrive {
                 (20.0, 1000.0, 0.7, 0.0, fc, 16_000.0)
             }
             // Germanium fuzz: big input cap, warm mids, 6 dB/oct tone
-            _ => (55.0, 420.0, 0.7, 3.0, 600.0 * (20.0_f32).powf(t), 9_000.0),
+            3 => (55.0, 420.0, 0.7, 3.0, 600.0 * (20.0_f32).powf(t), 9_000.0),
+            // 4: Klon Centaur: transparent buffer + 2.0 kHz active shelving treble
+            4 => (22.0, 1000.0, 0.7, 0.0, 2000.0, 14_000.0),
+            // 5: Big Muff Pi: passive 408 Hz LPF + 1855 Hz HPF crossfade (iconic ~1 kHz mid-scoop!)
+            _ => (30.0, 1000.0, 0.7, 0.0, 408.0, 10_000.0),
         };
         for c in &mut self.ch {
             c.in_hp.set(hp_f, sr);
             c.pre_mid.set_params(BiquadKind::Peak, mid_f, mid_q, mid_db, sr);
             c.tone.set(tone_fc, sr);
+            c.muff_hp.set(1855.0, sr);
             c.out_lp.set(out_fc, sr);
         }
     }
@@ -707,10 +770,27 @@ impl PedalDrive {
                     c.g_lp.set((0.7e6 / a_mid).clamp(350.0, 40_000.0), osr);
                 }
             }
-            _ => {
+            3 => {
                 // Transistor Miller capacitance rolls the fuzz top end before the clip
                 for c in &mut self.ch {
                     c.g_lp.set(7_500.0, osr);
+                }
+            }
+            4 => {
+                // Klon Centaur: ~390 Hz HPF into dirty gain leg, TL072 18V GBW roll-off
+                let a = 1.5 + 48.0 * dt;
+                for c in &mut self.ch {
+                    c.g_hp1.set(390.0, osr);
+                    c.g_lp.set((1.0e6 / a).clamp(5_500.0, 40_000.0), osr);
+                }
+            }
+            _ => {
+                // Big Muff Pi: interstage coupling HPF (~110 Hz) + dual Miller LPFs
+                // across Q2 & Q3 (~6.5 kHz: preserves 4.5 kHz treble shimmer while keeping 5 kHz aliasing < -70 dBc)
+                for c in &mut self.ch {
+                    c.g_hp1.set(110.0, osr);
+                    c.g_lp.set(6_500.0, osr);
+                    c.g_hp2.set(6_500.0, osr);
                 }
             }
         }
@@ -825,10 +905,12 @@ impl VoltEffect for PedalDrive {
         let bias_coeff = 1.0 - (-1.0 / (0.015 * self.sr * 8.0).max(1.0)).exp();
         let d_now = self.drive_sm.next();
         self.update_gain_filters(d_now);
-        let trim = PEDAL_OUT_TRIM[mode.min(3)];
+        let trim = PEDAL_OUT_TRIM[mode.min(5)];
         let slew_step = 0.3e6 / (self.sr * 8.0);
         // TS treble blend above 723 Hz: -21 dB (dark) .. 0 dB (flat, the real pot's maximum)
         let ts_treble = 10.0_f32.powf((-21.0 + 21.0 * self.tone_norm) / 20.0);
+        // Klon active treble shelf above 2.0 kHz: -12 dB .. +12 dB (0 dB flat at 0.5)
+        let klon_treble = db_to_lin((self.tone_norm - 0.5) * 24.0);
         // LM308 as a GBW-limited integrator whose drive current saturates at the slew rate:
         // small signals see a one-pole at GBW / A, big ones are rate-limited, and the move
         // between the two is smooth (no corners for the oversampler to alias).
@@ -898,7 +980,7 @@ impl VoltEffect for PedalDrive {
                         let v = tick_wdf_rc_diode(rail, &mut prev_v, &mut b_c, &dp, &wdf);
                         v * dp.out_makeup
                     }
-                    _ => {
+                    3 => {
                         // Germanium fuzz with dynamic collector bias shift
                         bias_env = flush_denormal(bias_env + (x.abs() - bias_env) * bias_coeff);
                         let u = g_lp.lp(x * (3.5 + 65.0 * drv * drv) - bias_env * 0.65 * (3.5 + 20.0 * drv));
@@ -906,6 +988,25 @@ impl VoltEffect for PedalDrive {
                         let u = rail_adaa(u, 2.2, &mut rail_x, &mut rail_f);
                         let v = tick_wdf_rc_diode(u, &mut prev_v, &mut b_c, &dp, &wdf);
                         v * dp.out_makeup
+                    }
+                    4 => {
+                        // Mode 4: Klon Centaur — 18V charge-pump (+/-9V rail) + dual-ganged gain pot
+                        // blending clean buffer down as Wright-Omega 1N34A germanium clipper drives up
+                        let clean_g = 1.0 - 0.68 * drv;
+                        let dirt_g = 0.10 + 1.55 * drv;
+                        let u = g_lp.lp(g_hp1.hp(x) * (1.5 + 48.0 * dt));
+                        let u = rail_adaa(u, 9.0, &mut rail_x, &mut rail_f);
+                        let v = tick_wdf_rc_diode(u, &mut prev_v, &mut b_c, &dp, &wdf);
+                        (clean_g * x + dirt_g * v) * dp.out_makeup
+                    }
+                    _ => {
+                        // Mode 5: Big Muff Pi — 4-stage cascaded BJT soft-clipping with dual
+                        // 470 pF Miller caps (Q2 & Q3) inside 8x oversampling
+                        let s1 = fast_tanh(x * (2.2 + 5.5 * dt) * 0.5) * 2.0;
+                        let s2 = fast_tanh(g_lp.lp(s1) * (1.8 + 5.5 * dt)) * 0.85;
+                        let s3 = fast_tanh(g_hp2.lp(g_hp1.hp(s2)) * (2.0 + 6.0 * dt)) * 0.82;
+                        let s4 = rail_adaa(s3 * 1.4, 2.8, &mut rail_x, &mut rail_f);
+                        s4 * dp.out_makeup
                     }
                 });
                 c.prev_v = prev_v;
@@ -918,11 +1019,23 @@ impl VoltEffect for PedalDrive {
                 c.rail_f = rail_f;
 
                 let d = c.dc.tick(clipped);
-                let toned = if mode == 1 {
-                    let lp = c.tone.lp(d);
-                    lp + ts_treble * (d - lp)
-                } else {
-                    c.tone.lp(d)
+                let toned = match mode {
+                    1 => {
+                        let lp = c.tone.lp(d);
+                        lp + ts_treble * (d - lp)
+                    }
+                    4 => {
+                        // Klon active shelving treble around 2 kHz
+                        let lp = c.tone.lp(d);
+                        lp + klon_treble * (d - lp)
+                    }
+                    5 => {
+                        // Big Muff Pi passive 408 Hz LPF + 1855 Hz HPF tilt crossfade (1 kHz scoop!)
+                        let lp = c.tone.lp(d);
+                        let hp = c.muff_hp.hp(d);
+                        (lp * (1.0 - self.tone_norm) + hp * self.tone_norm) * 2.2
+                    }
+                    _ => c.tone.lp(d),
                 };
                 let wet = c.out_lp.lp(toned) * lvl;
                 let out = *sample * (1.0 - mix) + wet * mix;
@@ -1775,6 +1888,111 @@ mod tests {
             "expected distinct rising ({:.4}) vs falling ({:.4}) hysteresis loop path",
             cyc[i_rise],
             cyc[i_fall]
+        );
+    }
+
+    #[test]
+    fn pedal_drive_klon_clean_blend_and_big_muff_1khz_scoop_and_aliasing() {
+        let sr = 48_000.0_f32;
+
+        // 1. Mode 4 (Klon Centaur): low drive preserves high clean transient linearity (low THD)
+        let mut klon = PedalDrive::new(sr);
+        klon.set_pedal_mode(PedalMode::KlonCentaur);
+        assert_eq!(klon.mode(), 4);
+        klon.set_control("drive", 0.05);
+        klon.set_control("tone", 0.50);
+        klon.set_control("level", 0.55);
+        klon.set_control("mix", 1.0);
+        klon.reset();
+
+        let n = 8192usize;
+        let f_test = 1000.0_f32;
+        let mut kl: Vec<f32> = (0..n)
+            .map(|i| 0.20 * (2.0 * core::f32::consts::PI * f_test * i as f32 / sr).sin())
+            .collect();
+        let mut kr = kl.clone();
+        klon.process(&mut kl, &mut kr);
+        assert!(kl.iter().all(|x| x.is_finite() && x.abs() < 6.0));
+        // Measure fundamental vs total energy in steady state (clean blend keeps THD very low)
+        let ss = &kl[n / 2..];
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        let mut tot_sq = 0.0_f64;
+        for (i, &y) in ss.iter().enumerate() {
+            let ph = 2.0 * core::f64::consts::PI * f_test as f64 * i as f64 / sr as f64;
+            re += y as f64 * ph.cos();
+            im += y as f64 * ph.sin();
+            tot_sq += (y as f64) * (y as f64);
+        }
+        let fund_amp = 2.0 * (re * re + im * im).sqrt() / ss.len() as f64;
+        let fund_sq = 0.5 * fund_amp * fund_amp;
+        let avg_sq = tot_sq / ss.len() as f64;
+        let clean_ratio = (fund_sq / avg_sq.max(1e-18)).sqrt();
+        assert!(
+            clean_ratio > 0.96,
+            "Klon at low drive should preserve clean transient blend (fund/total={clean_ratio:.4})"
+        );
+
+        // 2. Mode 5 (Big Muff Pi): iconic ~1 kHz passive mid-scoop at tone = 0.5
+        let measure_muff_rms = |freq: f32| -> f32 {
+            let mut muff = PedalDrive::new(sr);
+            muff.set_pedal_mode(PedalMode::BigMuffPi);
+            muff.set_control("drive", 0.10); // small-signal probe for tone stack shape
+            muff.set_control("tone", 0.50);
+            muff.set_control("level", 0.55);
+            muff.set_control("mix", 1.0);
+            muff.reset();
+            let mut ml: Vec<f32> = (0..n)
+                .map(|i| 0.015 * (2.0 * core::f32::consts::PI * freq * i as f32 / sr).sin())
+                .collect();
+            let mut mr = ml.clone();
+            muff.process(&mut ml, &mut mr);
+            assert!(ml.iter().all(|x| x.is_finite()));
+            (ml[n / 2..].iter().map(|x| x * x).sum::<f32>() / (n / 2) as f32).sqrt()
+        };
+        let rms_200 = measure_muff_rms(200.0);
+        let rms_1k = measure_muff_rms(1000.0);
+        let rms_4k5 = measure_muff_rms(4500.0);
+        let scoop_lo_db = lin_to_db(rms_1k / rms_200.max(1e-12));
+        let scoop_hi_db = lin_to_db(rms_1k / rms_4k5.max(1e-12));
+        assert!(
+            scoop_lo_db < -4.0 && scoop_hi_db < -3.0,
+            "Big Muff Pi tone=0.5 should exhibit iconic ~1 kHz mid-scoop: vs 200 Hz = {scoop_lo_db:.2} dB, vs 4.5 kHz = {scoop_hi_db:.2} dB"
+        );
+
+        // 3. Mode 5 (Big Muff Pi) 5 kHz high-drive aliasing < -70 dBc
+        let mut muff_hi = PedalDrive::new(sr);
+        muff_hi.set_pedal_mode(PedalMode::BigMuffPi);
+        muff_hi.set_control("drive", 0.85);
+        muff_hi.set_control("tone", 0.65);
+        muff_hi.reset();
+        let n_al = 8192usize;
+        let f0 = 5000.0_f64;
+        let mut al_l: Vec<f32> = (0..n_al)
+            .map(|i| (0.35 * (2.0 * core::f64::consts::PI * f0 * i as f64 / sr as f64).sin()) as f32)
+            .collect();
+        let mut al_r = al_l.clone();
+        muff_hi.process(&mut al_l, &mut al_r);
+        let win_s = &al_l[n_al / 2..];
+        let m = win_s.len();
+        let goertzel_pow = |freq: f64| -> f64 {
+            let w = 2.0 * core::f64::consts::PI * freq / sr as f64;
+            let (mut r_acc, mut i_acc) = (0.0_f64, 0.0_f64);
+            for (i, &s) in win_s.iter().enumerate() {
+                let win = 0.5 - 0.5 * (2.0 * core::f64::consts::PI * i as f64 / m as f64).cos();
+                let sw = s as f64 * win;
+                r_acc += sw * (w * i as f64).cos();
+                i_acc += sw * (w * i as f64).sin();
+            }
+            r_acc * r_acc + i_acc * i_acc
+        };
+        let fund_p = goertzel_pow(5000.0);
+        // Check worst folded aliases of 5 kHz at 48 kHz: 5*5k=25k->23k, 6*5k=30k->18k, 7*5k=35k->13k, 8*5k=40k->8k, 9*5k=45k->3k
+        let alias_p = goertzel_pow(3000.0) + goertzel_pow(8000.0) + goertzel_pow(13000.0) + goertzel_pow(18000.0);
+        let alias_dbc = 10.0 * (alias_p / fund_p.max(1e-24)).log10();
+        assert!(
+            alias_dbc < -70.0,
+            "Big Muff Pi 5 kHz aliasing should be < -70 dBc, got {alias_dbc:.1} dBc"
         );
     }
 }
