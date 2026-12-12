@@ -2412,15 +2412,6 @@ impl Browser {
                 }
             }
         }
-        if let Some(history) = doc.history.as_mut() {
-            for request in history.take_requests() {
-                let (sex_js::HistoryRequest::Push(address, _) | sex_js::HistoryRequest::Replace(address, _)) = request else { continue };
-                if doc.navigate.is_none() && watch_ui::watch_id(&address).is_some() && watch_ui::watch_id(&self.url) != watch_ui::watch_id(&address) {
-                    sex_pdx::serial_record!("[web.watch.pushed] from_page=1");
-                    doc.navigate = Some(address);
-                }
-            }
-        }
         if let Some(url) = doc.navigate.take() {
             self.post = doc.navigate_post.take().map(|b| (b, core::mem::take(&mut doc.navigate_type)));
             self.referrer_next = Some(self.url.clone());
@@ -4312,14 +4303,6 @@ pub extern "C" fn _start() -> ! {
             }
             Event::Menu(m) => b.menu_answer(m),
             Event::Drop { .. } | Event::DragEnded { .. } => {}
-        }
-        pace.event(began);
-        let now = sex_pdx::get_ticks();
-        if b.editing.is_some() {
-            if bar_until <= now { bar_since = now; }
-            bar_until = now + BAR_HOLD_MS;
-        } else {
-            bar_until = 0;
         }
         pace.event(began);
         let now = sex_pdx::get_ticks();
