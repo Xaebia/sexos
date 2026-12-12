@@ -1,0 +1,2 @@
+change = -20
+reason = "Lowered. Removed duplicate fnv() in kernel/src/crash_log.rs (reusing sex_pdx::crash_log::fnv64) and merged identical OP_LOG_HEAD/OP_LOG_TAIL syscall handlers (-20 formatted lines in both kernel/src and total kernel-mode code)."
