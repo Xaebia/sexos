@@ -32,6 +32,14 @@ pub const RELEASE_TIMEOUT_MS: u64 = 5_000;
 /// How long a powered GPU waits for a driver to claim it while something asks for it
 /// (a GSP boot takes about two seconds).
 pub const CLAIM_TIMEOUT_MS: u64 = 15_000;
+/// How long a display hot-plug keeps the GPU wanted: a GSP boot (about 2 s), the
+/// driver reading HPD and lighting the port, then its `Displays` report takes over.
+/// Firmware sends the same notify for plug and unplug; an unplug of a parked GPU costs
+/// one wake and this window plus `idle_ms`.
+pub const PLUG_MS: u64 = 15_000;
+/// After the holder answered a release busy (a lit display it does not report yet), how
+/// long before it is asked again.
+pub const KEPT_RETRY_MS: u64 = 60_000;
 /// After a failed wake or claim, how long before demand may try again.
 pub const RETRY_MS: u64 = 30_000;
 
@@ -114,6 +122,10 @@ pub struct Policy {
     pub idle_ms: u64,
     /// When something last wanted the GPU.
     last_wanted: u64,
+    /// A display hot-plug wants the GPU until this time (Auto only).
+    plug_until: u64,
+    /// `now < plug_until` as of the last [`Policy::next`].
+    plugging: bool,
 }
 
 impl Default for Policy { fn default() -> Self { Self::new() } }
@@ -121,12 +133,12 @@ impl Default for Policy { fn default() -> Self { Self::new() } }
 impl Policy {
     /// A GPU the kernel parked at boot.
     pub const fn new() -> Self {
-        Policy { mode: Mode::Auto, uses: [0; USES], state: State::Parked, idle_ms: IDLE_MS, last_wanted: 0 }
+        Policy { mode: Mode::Auto, uses: [0; USES], state: State::Parked, idle_ms: IDLE_MS, last_wanted: 0, plug_until: 0, plugging: false }
     }
     pub fn in_use(&self) -> bool { self.uses.iter().any(|u| *u != 0) }
     /// Whether the GPU should have power now.
     pub fn wanted(&self) -> bool {
-        match self.mode { Mode::On => true, Mode::Off => false, Mode::Auto => self.in_use() }
+        match self.mode { Mode::On => true, Mode::Off => false, Mode::Auto => self.in_use() || self.plugging }
     }
     /// Whether a driver or VM may be using the GPU's memory and DMA.
     pub fn held(&self) -> bool { matches!(self.state, State::Active | State::Releasing { .. }) }
@@ -142,6 +154,12 @@ impl Policy {
         if self.uses[what as usize] != 0 && count == 0 { self.last_wanted = now; }
         self.uses[what as usize] = count;
     }
+    /// The firmware said a display was plugged in or out on the GPU's ports (x17: `Notify
+    /// (\_SB.PC00.PEG1.PEGP, 0x81)` from `\_GPE._L0F`). In Auto the GPU wakes so its driver
+    /// can look; only Auto, since On is already powered and Off means integrated only.
+    pub fn hotplug(&mut self, now: u64) {
+        if self.mode == Mode::Auto { self.plug_until = now.saturating_add(PLUG_MS); }
+    }
     /// The battery saver profile parks sooner.
     pub fn set_saver(&mut self, saver: bool) { self.idle_ms = if saver { IDLE_SAVER_MS } else { IDLE_MS }; }
 
@@ -152,6 +170,7 @@ impl Policy {
 
     /// The next step to perform, if any. Call after every report and on a timer.
     pub fn next(&mut self, now: u64) -> Option<Action> {
+        self.plugging = self.mode == Mode::Auto && now < self.plug_until;
         if self.wanted() { self.last_wanted = now; }
         match self.state {
             State::Parked => self.wanted().then_some(Action::Wake),
@@ -189,6 +208,13 @@ impl Policy {
         if !matches!(self.state, State::Powered { .. }) { return false; }
         self.state = State::Active;
         true
+    }
+    /// The holder refused to give the GPU back (still busy): it stays Active, and is asked
+    /// again [`KEPT_RETRY_MS`] later (sooner if a use comes and goes).
+    pub fn kept(&mut self, now: u64) {
+        if !matches!(self.state, State::Releasing { .. }) { return; }
+        self.last_wanted = now.saturating_add(KEPT_RETRY_MS.saturating_sub(self.idle_ms));
+        self.state = State::Active;
     }
     /// The holder gave the GPU back (after `Release` or `Revoke`), or it died and the kernel
     /// took the lease back. Its uses go with it.
@@ -230,6 +256,53 @@ mod tests {
             }
         }
         done
+    }
+
+    #[test]
+    fn a_hotplug_wakes_and_parks_again_if_no_display_lights() {
+        let mut p = Policy::new();
+        p.hotplug(1_000);
+        assert_eq!(settle(&mut p, 1_000, true), [Action::Wake, Action::Start]);
+        assert!(settle(&mut p, 15_999, true).is_empty(), "inside the plug window");
+        assert!(settle(&mut p, 25_998, true).is_empty(), "then the idle window");
+        assert_eq!(settle(&mut p, 26_000, true), [Action::Release]);
+        p.released(26_100);
+        assert_eq!(settle(&mut p, 26_100, true), [Action::Park]);
+    }
+
+    #[test]
+    fn a_hotplug_then_a_lit_display_keeps_it_on() {
+        let mut p = Policy::new();
+        p.hotplug(0);
+        settle(&mut p, 0, true);
+        p.report(Use::Displays, 1, 3_000);
+        assert!(settle(&mut p, 60_000, true).is_empty());
+        assert_eq!(p.state, State::Active);
+        // Unplugged: the driver reports no display, and the idle window parks it.
+        p.report(Use::Displays, 0, 60_000);
+        assert_eq!(settle(&mut p, 70_000, true), [Action::Release]);
+    }
+
+    #[test]
+    fn a_hotplug_does_nothing_in_off() {
+        let mut p = Policy::new();
+        p.set_mode(Mode::Off, 0);
+        p.hotplug(0);
+        assert!(settle(&mut p, 0, true).is_empty());
+        assert_eq!(p.state, State::Parked);
+    }
+
+    #[test]
+    fn a_busy_holder_is_asked_again_a_minute_later() {
+        let mut p = Policy::new();
+        p.report(Use::Clients, 1, 0);
+        settle(&mut p, 0, true);
+        p.report(Use::Clients, 0, 0);
+        assert_eq!(settle(&mut p, 10_000, true), [Action::Release]);
+        p.kept(10_100);
+        assert_eq!(p.state, State::Active);
+        assert!(settle(&mut p, 70_099, true).is_empty());
+        assert_eq!(settle(&mut p, 70_100, true), [Action::Release]);
     }
 
     #[test]

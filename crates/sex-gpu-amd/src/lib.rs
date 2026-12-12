@@ -20,7 +20,9 @@ extern crate alloc;
 
 pub mod asic;
 pub mod atom;
+pub mod audio;
 pub mod aux;
+pub mod backlight;
 pub mod cmdtable;
 pub mod dcn35;
 pub mod ddc;

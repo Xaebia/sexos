@@ -9,9 +9,9 @@ that asks for it); Linux is a baseline, refreshed when its live image changes.
 
 | Metric | SexOS (Spindle over the tether) | Linux (live boot, `x17_linux_bench.sh`) |
 |--------|---------------------------------|-----------------------------------------|
-| Power-on to desktop | `score boot`: TSC at Display's first desktop frame (`[boot.desktop.shown] tsc=`). The TSC counts from reset, so this includes firmware and Limine. | `systemd-analyze time` total: firmware + loader + kernel + initrd + userspace to `graphical.target` (login screen up). |
-| Boot, OS part | `[boot.kernel_entry] tsc=` to the first desktop frame. | kernel + initrd + userspace. |
-| Editor launch | `score launch jot [jot.ready]`: TSC from asking the Shell to Jot's window being up, median of 5. | `first_frame.py`: GNOME Text Editor `--standalone` to its first `wl_surface.commit` after a buffer attach (WAYLAND_DEBUG), median of 5. |
+| Power-on to desktop | `score boot`: TSC at Display's first desktop frame (`[boot.desktop.shown] tsc=`). The TSC counts from reset, so this includes firmware and Limine. | The same clock: TSC (from reset) minus `/proc/uptime` = firmware + loader, plus the desktop session's start time from `/proc/PID/stat` (xfce4-session, plasmashell, ...). |
+| Boot, OS part | `[boot.kernel_entry] tsc=` to the first desktop frame. | Kernel start to the desktop session's start. |
+| Editor launch | `score launch jot [jot.ready]`: TSC from asking the Shell to Jot's window being up, median of 5. | `first_frame.sh`: the live desktop's editor (Mousepad on Void Xfce, Kate/KWrite on Artix Plasma) to its first window: first `wl_surface.commit` after an attach on Wayland, first active-window change on X11; median of 5. |
 | Null syscall, yield | `sweep sched`: p50 of per-call TSC deltas. | `micro`: same method, `getppid`, `sched_yield`. |
 | IPC round trip | `sweep ipc` pdx102: call to Files and its reply, p50. | `micro`: one byte over a pipe to another process and back, p50 (Unix socket and futex also logged). |
 | Big file read by a program, cold | `run zebra info @/data/zebra/model2.gguf`: Zebra's `std::fs::read` of the whole 1.9 GiB model (direct reads, 32 MiB requests; Files keeps no cache for them), from its `[zebra] read ...: N MiB in T s` line. `/bin/zebra` must match the image. | `micro --read FILE` after `drop_caches`: buffered 4 MiB reads of a file the same size (2,019,377,376 bytes). |
@@ -40,17 +40,24 @@ more than its tolerance worse than the median of the last 4 runs is listed in
 
 ## Running Linux (baseline, needs the person once)
 
-1. Put a current Ubuntu desktop live ISO on the x17's Ventoy and boot it ("Try Ubuntu").
-2. Copy `tools/bench/x17/` onto the stick with the static `micro` binary built beside the
-   script (`gcc -O2 -static -pthread -o micro micro.c`; live images rarely have gcc).
-3. Join the same Wi-Fi, start `run_sexos.py`'s file server on the Mac (or
-   `python3 -m http.server 8177` in a folder holding `bench-256m.bin`), then:
+Any live image on the x17's Ventoy works; Void (Xfce) or Artix are what we have. The script
+needs only bash and curl or wget: no Python, systemd or compiler.
 
-        sudo BENCH_FILE=/path/on/nvme/big.bin BENCH_URL=http://MAC:8177/bench-256m.bin \
-             SAVE_DIR=/tmp OUT=linux-x17.json tools/bench/x17/linux/x17_linux_bench.sh
+1. On the Mac: copy `/mnt/project-files/bench-x17/tools-x17/` (has the static `micro`) onto
+   the Ventoy stick's data partition, and serve the Wi-Fi file:
+   `python3 -m http.server 8177` in a folder holding `bench-256m.bin` (run_sexos.py makes one).
+2. Boot the x17 from Ventoy into Void or Artix live, log in to the desktop
+   (Void: anon / voidlinux; Artix: artix / artix), join the same Wi-Fi as for SexOS.
+3. Open a terminal and run, with the Mac's address:
 
-4. Commit the JSON as `docs/perf/x17/linux-baseline.json`.
+        cd /run/media/*/Ventoy/tools-x17/linux   # wherever the stick is mounted
+        sudo -E BENCH_URL=http://MAC:8177/bench-256m.bin ./x17_linux_bench.sh
 
-The script only reads disks and writes into `SAVE_DIR` and `OUT`. Unlike
+   Add `BENCH_FILE=/path/to/file` if a file of 2,019,377,376 bytes is on the NVMe
+   (otherwise the cold-read row stays empty). Unplug AC for its last minute for idle power.
+4. Copy `linux-x17.log` back (onto the stick, or `curl -T` to the Mac) and turn it into the
+   baseline: `python3 tools/bench/x17/scores.py linux linux-x17.log > docs/perf/x17/linux-baseline.json`.
+
+The script only reads disks and writes into `SAVE_DIR` (default /tmp) and its log. Unlike
 `tools/bench/linux/bench.c` (which writes to `/dev/nvme0n1` and powers off, made for a
 throwaway VM), nothing here is unsafe on the real laptop.

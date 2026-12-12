@@ -1,0 +1,13 @@
+[package]
+name = "sex-vault"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SexOS Server Edition Engine 5: S3 object gateway (MinIO replacement), Gaze Web photo/video cloud (Immich replacement), unified WebDAV/CalDAV/CardDAV + X9 remote mount coordinator, and NVMe/SATA SMART + SEXFS2 CoW snapshot scheduler (no_std + alloc)"
+
+[dependencies]
+hmac = { version = "=0.12.1", default-features = false }
+sex-calendar = { path = "../sex-calendar" }
+sex-dav = { path = "../sex-dav" }
+sex-vcard = { path = "../sex-vcard" }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }

@@ -25,19 +25,72 @@ KERNEL = ROOT / "kernel"
 BUDGET_DIR = ROOT / "spec" / "kernel_budget"
 
 
-def budget_entries():
+def budget_entries(folder=None):
     entries = []
-    for path in sorted(BUDGET_DIR.glob("*.toml")):
+    for path in sorted((folder or BUDGET_DIR).glob("*.toml")):
         data = tomllib.loads(path.read_text())
         entries.append((path.name, data))
     return entries
 
 
-def kernel_code_budget():
+def kernel_code_budget(folder=None):
     total = 0
-    for name, data in budget_entries():
+    for name, data in budget_entries(folder):
         total += data.get("budget", 0) + data.get("change", 0)
     return total
+
+
+# The second number: all code that runs in kernel mode. kernel/src alone can be made
+# smaller by moving a file into a crate the kernel links, which leaves the privileged
+# code the same size. So the crates the kernel links are counted too
+# (spec/privileged/crates.toml says how much of each), and the sum has its own ceiling
+# in spec/privileged_budget/ (same base + change files as the kernel budget).
+# sex-pdx is the shared interface crate: its modules are not counted by line, but every
+# module the kernel names must be listed in spec/privileged/sex_pdx_modules.txt, so
+# logic cannot move there unseen.
+PRIVILEGED = ROOT / "spec" / "privileged"
+PRIVILEGED_BUDGET_DIR = ROOT / "spec" / "privileged_budget"
+PRIVILEGED_CODE_BUDGET = kernel_code_budget(PRIVILEGED_BUDGET_DIR)
+
+
+def kernel_path_crates():
+    """{crate name: folder} for every path dependency in kernel/Cargo.toml."""
+    manifest = tomllib.loads((KERNEL / "Cargo.toml").read_text())
+    tables = [manifest.get("dependencies", {})]
+    tables += [t.get("dependencies", {}) for t in manifest.get("target", {}).values()]
+    return {name: (KERNEL / spec["path"]).resolve() for table in tables for name, spec in table.items()
+            if isinstance(spec, dict) and "path" in spec}
+
+
+def privileged_crate_files():
+    """{crate name: [files counted]} from spec/privileged/crates.toml."""
+    listed = tomllib.loads((PRIVILEGED / "crates.toml").read_text())
+    out = {}
+    for name, folder in kernel_path_crates().items():
+        count = listed.get(name, {}).get("count")
+        src = folder / "src"
+        if count == "all":
+            out[name] = sorted(src.rglob("*.rs"))
+        elif count == "interface":
+            out[name] = []
+        elif isinstance(count, list):
+            files = []
+            for module in count:
+                one = src / (module + ".rs")
+                files += [one] if one.is_file() else sorted((src / module).rglob("*.rs"))
+            out[name] = files
+    return out
+
+
+def sex_pdx_modules_named():
+    """Modules of sex-pdx that kernel-mode code names (`sex_pdx::name`)."""
+    folders = [KERNEL / "src"] + [f / "src" for n, f in kernel_path_crates().items() if n != "sex-pdx"]
+    pdx = kernel_path_crates()["sex-pdx"] / "src"
+    names = set()
+    for folder in folders:
+        for path in folder.rglob("*.rs"):
+            names.update(re.findall(r"\bsex_pdx::(\w+)", path.read_text(errors="replace")))
+    return sorted(n for n in names if (pdx / (n + ".rs")).is_file() or (pdx / n).is_dir())
 
 
 KERNEL_CODE_BUDGET = kernel_code_budget()
@@ -73,12 +126,19 @@ def code_lines(text):
     return count
 
 
-def formatted_kernel_code_lines():
-    """kernel/src copied aside, laid out by rustfmt, then counted."""
+def formatted_kernel_code_lines(sources=None):
+    """kernel/src (or `sources`) copied aside, laid out by rustfmt, then counted."""
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "src"
-        shutil.copytree(KERNEL / "src", copy)
+        if sources is None:
+            shutil.copytree(KERNEL / "src", copy)
+        else:
+            for index, source in enumerate(sources):
+                (copy / str(index)).mkdir(parents=True)
+                shutil.copyfile(source, copy / str(index) / source.name)
         files = sorted(str(p) for p in copy.rglob("*.rs"))
+        if not files:
+            return 0
         try:
             done = subprocess.run(
                 ["rustfmt", "--edition", "2021", "--config", "skip_children=true,max_width=100", *files],
@@ -122,10 +182,34 @@ class KernelGuardrails(unittest.TestCase):
                              f"with change = {lines - KERNEL_CODE_BUDGET} (or more) and a reason. "
                              "Comments do not count, so keep them.")
 
+    def test_privileged_code_budget(self):
+        crates = privileged_crate_files()
+        self.assertEqual(sorted(crates), sorted(kernel_path_crates()),
+                         "every crate the kernel links needs a row in spec/privileged/crates.toml "
+                         '(count = "all", a list of modules, or "interface")')
+        linked = formatted_kernel_code_lines([f for files in crates.values() for f in files])
+        lines = formatted_kernel_code_lines() + linked
+        self.assertLessEqual(lines, PRIVILEGED_CODE_BUDGET,
+                             f"kernel-mode code (kernel/src plus linked crates) has {lines} formatted code "
+                             "lines; over its ceiling. Code moved from kernel/src into a linked crate still "
+                             "runs in the kernel. Move the feature to a server, or add "
+                             "spec/privileged_budget/<date>-<topic>.toml with "
+                             f"change = {lines - PRIVILEGED_CODE_BUDGET} (or more) and a reason.")
+
+    def test_kernel_names_only_listed_interface_modules(self):
+        listed = set((PRIVILEGED / "sex_pdx_modules.txt").read_text().split())
+        new = [name for name in sex_pdx_modules_named() if name not in listed]
+        self.assertEqual(new, [], "kernel-mode code names sex-pdx modules that are not listed in "
+                                  "spec/privileged/sex_pdx_modules.txt: add one line each after checking the "
+                                  "module holds interface definitions, or count it as kernel-mode code")
+
     def test_kernel_budget_files(self):
-        entries = budget_entries()
+        for folder in (BUDGET_DIR, PRIVILEGED_BUDGET_DIR):
+            self.check_budget_files(budget_entries(folder), folder.name)
+
+    def check_budget_files(self, entries, folder):
         bases = [name for name, data in entries if "budget" in data]
-        self.assertEqual(len(bases), 1, f"exactly one base file with `budget =` in spec/kernel_budget, got {bases}")
+        self.assertEqual(len(bases), 1, f"exactly one base file with `budget =` in spec/{folder}, got {bases}")
         for name, data in entries:
             self.assertRegex(name, r"^\d{4}-\d{2}-\d{2}-[a-z0-9-]+\.toml$", name)
             self.assertEqual(set(data) - {"budget", "change", "reason"}, set(), name)
@@ -146,6 +230,12 @@ class KernelGuardrails(unittest.TestCase):
                and re.search(r"\bInterpreter\s*::\s*new\b|aml::Interpreter|\.evaluate(_if_present)?\s*\(",
                              p.read_text(errors="replace"))]
         self.assertEqual(bad, [], "firmware AML belongs in servers/sexacpi, not the kernel")
+
+    def test_no_retired_libc_trampoline_exists(self):
+        # sexc/ and servers/sexc/ were retired (archived at archive/orphans-2026-12-07).
+        # Keep "sexc" in COMPAT_CRATES above and ensure no libc trampoline stub returns.
+        found = [rel for rel in ("sexc", "servers/sexc") if (ROOT / rel).exists()]
+        self.assertEqual(found, [], "retired libc trampoline stubs must not exist in the tree")
 
 
 class BridgeLedger(unittest.TestCase):

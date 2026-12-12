@@ -153,11 +153,28 @@ pub fn build_raw_sources(
         map.insert(studio.sources.silk_window, silk);
     }
 
-    // 3. Burlesque Live Presentation Deck (actual rendered slide buffer)
-    let mut slide_rgba = vec![0u8; (w * h * 4) as usize];
-    if studio.presentation.render_rgba_into(&mut slide_rgba, w, h) {
-        if let Ok(slide_fb) = FrameBuffer::from_srgb_rgba8(w, h, &slide_rgba) {
-            map.insert(studio.sources.presentation_deck, slide_fb);
+    // 3. Burlesque Live Presentation Deck (zero-copy RO-sealed SASOS frame-bank handoff)
+    if studio.presentation_bridge_active {
+        if studio.presentation_bridge_mirrors_bank {
+            if let Ok(Some(view)) = studio.presentation_frame_bank.open_latest(None) {
+                let _ = view.populate_frame_buffer(&mut studio.presentation_fb_cache);
+            }
+        }
+        map.insert(
+            studio.sources.presentation_deck,
+            studio.presentation_fb_cache.clone(),
+        );
+    } else if studio.sync_presentation_frame_bank(w, h).is_ok() {
+        if let Ok(Some(view)) = studio.presentation_frame_bank.open_latest(None) {
+            if view
+                .populate_frame_buffer(&mut studio.presentation_fb_cache)
+                .is_ok()
+            {
+                map.insert(
+                    studio.sources.presentation_deck,
+                    studio.presentation_fb_cache.clone(),
+                );
+            }
         }
     }
 
@@ -261,6 +278,23 @@ pub fn render_preview_frame(studio: &mut CabaretStudio, w: u32, h: u32) -> Frame
     };
     stroke_rect_fb(&mut fb, 0, 0, w as i32, h as i32, 2, [0.08, 0.88, 0.30, 1.0]);
     fb
+}
+
+/// Renders Program output directly from a pinned zero-copy RO-sealed Burlesque
+/// [`burlesque_core::SlideFrameLease`] without intermediate `Vec<u8>` pixel copies.
+pub fn render_program_frame_with_presentation_lease(
+    studio: &mut CabaretStudio,
+    lease: &burlesque_core::SlideFrameLease,
+    w: u32,
+    h: u32,
+) -> Result<FrameBuffer, crate::presentation_bridge::BridgeError> {
+    crate::presentation_bridge::decode_lease_into_frame_buffer(
+        lease,
+        &mut studio.presentation_fb_cache,
+    )?;
+    let desc = lease.descriptor();
+    studio.apply_presentation_bridge_meta(desc.slide_index, desc.step_index, desc.epoch, false);
+    Ok(render_program_frame(studio, w, h))
 }
 
 /// Renders Program output through transition engine, active video plugins (TimeWarp, ShaderFilter,

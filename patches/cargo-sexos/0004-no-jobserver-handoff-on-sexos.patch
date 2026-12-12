@@ -1,0 +1,20 @@
+# SexOS B6: native cargo. Source: src/tools/cargo in the same archive, after 0001.
+# The jobserver crate falls back to an in-process client on SexOS; handing it to a
+# child panics ("no cross process jobserver support"), seen in the first QEMU run of
+# cargo_build_gate.py. cargo keeps its own job limit; each rustc makes its own pool.
+--- a/src/tools/cargo/crates/cargo-util/src/process_builder.rs
++++ b/src/tools/cargo/crates/cargo-util/src/process_builder.rs
+@@ -192,6 +192,13 @@
+     ///
+     /// [jobserver_docs]: https://docs.rs/jobserver/latest/jobserver/
+     pub fn inherit_jobserver(&mut self, jobserver: &Client) -> &mut Self {
++        // SexOS: the jobserver crate has only its in-process client there, which
++        // cannot be handed to a child (its `configure` panics). A child rustc then
++        // makes its own token pool, as it does when run by hand.
++        if cfg!(target_os = "hermit") {
++            let _ = jobserver;
++            return self;
++        }
+         self.jobserver = Some(jobserver.clone());
+         self
+     }
