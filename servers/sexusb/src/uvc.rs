@@ -129,9 +129,9 @@ impl Usb {
         Ok(true)
     }
 
-    /// True while a UVC camera is attached (so SexUSB checks stream commands promptly).
+    /// True only while a UVC camera is actively streaming.
     pub fn uvc_active(&self) -> bool {
-        self.uvc.is_some()
+        self.uvc.as_ref().is_some_and(|u| u.running)
     }
 
     /// Poll `sex_pdx::usb_uvc` for start/stop commands from `sexuvc`.
