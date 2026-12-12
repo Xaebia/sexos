@@ -93,9 +93,13 @@ def main():
    else:q.key(k)
    return g['wait'](pattern,s2,60)
   # A quarter turn clockwise: 200 wide, 300 high, each pixel where the turn puts it.
+  # The turned picture is 300 high: make room before turning (the first tile may fit 300x200 only).
+  full_viewport(g,ROOT,int(m[3]),300,300)
   g['focus'](int(m[3]));time.sleep(.5)
   press('r',r'\[view.rotated\] deg=90\n');g['wait'](r'\[view.drawn\] w=200 h=300 deg=90 pct=0\n',s,60);time.sleep(2)
   shot=a.out/'view-rotated.ppm';q.cmd('screendump',{'filename':str(shot)});time.sleep(.5)
+  # Making room may have moved the window: measure where it is now.
+  x,y,w,h=latest_frame(t(),int(m[3]));bx,by=x+L,y+T
   img=Image.open(shot).convert('RGB');turned=PIC.transpose(Image.Transpose.ROTATE_270)
   rchecked=rbad=0
   for py in range(0,min(300,h-T-L),7):

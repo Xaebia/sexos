@@ -629,14 +629,14 @@ pub(crate) unsafe fn set_frame_minimized(frame_id: u32, minimized: bool) {
 
 /// Find the first minimized frame's ID, if any.
 /// Used by keyboard restore to locate a frame to un-minimize.
-/// On `quiet_desktop`, dormant boot placeholders (`QUIL_FRAME_ID`, `LINEN_FRAME_ID`)
-/// are never exposed by generic restore.
+/// On `quiet_desktop`, dormant boot placeholder (`QUIL_FRAME_ID`)
+/// is never exposed by generic restore.
 pub(crate) unsafe fn first_minimized_frame_id() -> Option<u32> {
     let quiet = sex_pdx::display_boot::quiet_desktop();
     for f in FRAMES.iter() {
         if let Some(frame) = f {
             if (frame.flags & FRAME_FLAG_MINIMIZED) != 0 {
-                if quiet && (frame.frame_id == QUIL_FRAME_ID || frame.frame_id == LINEN_FRAME_ID) {
+                if quiet && frame.frame_id == QUIL_FRAME_ID {
                     continue;
                 }
                 return Some(frame.frame_id);
@@ -728,9 +728,6 @@ pub(crate) unsafe fn restore_minimized_frame_inner(frame_id: u32, focus:bool) ->
             serial_println!("[silk.lifecycle.restore.reject_dead] frame={} sid={} state={:?}", frame_id, surface_id, state);
             return false;
         }
-    }
-    if surface_id == SURFACE_ID_LINEN && sex_pdx::display_boot::quiet_desktop() {
-        return focus && open_loom();
     }
     // Recreated display slots scrub partial text. A fresh viewport sequence
     // lets the exact live client abandon its obsolete upload and repaint.
@@ -1043,12 +1040,6 @@ pub(crate) unsafe fn update_local_geometry(surface_id: u64, x: i32, y: i32, w: u
         SURFACE_ID_TEST4 => {
             SURFACE_103_X = x; SURFACE_103_Y = y;
             SURFACE_103_W = w; SURFACE_103_H = h;
-        }
-        SURFACE_ID_LINEN => {
-            let resized=SURFACE_200_W!=w || SURFACE_200_H!=h;
-            SURFACE_200_X = x; SURFACE_200_Y = y;
-            SURFACE_200_W = w; SURFACE_200_H = h;
-            if resized && linen_object_count()!=0 { linen_render_object_list(); }
         }
         SURFACE_ID_QUIL => {
             SURFACE_201_X = x; SURFACE_201_Y = y;

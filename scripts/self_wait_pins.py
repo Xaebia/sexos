@@ -21,6 +21,9 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:372de64a34c16989a1e1f4e02841647f1d6adca637e5cce5b56335a0ce4a635a'),  # SLOT_LINEN constant removed with the Linen service (no wait change), 2026-12-05
+
+    ('timed', 'kernel/src/init.rs', 'fn-v1:8ab7c22dd8852fd3034b1b6891aa838510d6998d3182a13edcd5f3fdb6c80b10'),  # Linen no longer spawned, routed or given observer grants (no wait change), 2026-12-05
     ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:05d0b0e3f7f2833591ff9eeef8d7feb210958631d8c27b26ac0bc902a8ba5d64'),  # full-screen pending check moved to its own yield/continue line before the idle check; same condition set, no new wait, 2026-12-10
     ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into quieter GPU power log; no new wait, 2026-12-11
 

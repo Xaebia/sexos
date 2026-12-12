@@ -410,7 +410,7 @@ unsafe fn first_minimized_frame_in_scene() -> Option<u32> {
         .find(|f| {
             f.scene_id == scene
                 && (f.flags & crate::FRAME_FLAG_MINIMIZED) != 0
-                && !(quiet && (f.frame_id == crate::QUIL_FRAME_ID || f.frame_id == crate::LINEN_FRAME_ID))
+                && !(quiet && f.frame_id == crate::QUIL_FRAME_ID)
         })
         .map(|f| f.frame_id)
 }
