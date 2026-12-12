@@ -1,0 +1,37 @@
+# Cancels merge_group runs whose queue group was dropped, so they stop holding
+# runners (scripts/ci/mq_reap_stale_runs.sh). One small job every 10 minutes.
+name: Merge queue stale run reaper
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only list the runs it would cancel
+        type: boolean
+        default: false
+
+concurrency:
+  group: mq-reaper
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  reap:
+    if: github.repository == 'Xaebia/sexos'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Cancel runs of dropped queue groups
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: bash scripts/ci/mq_reap_stale_runs.sh
