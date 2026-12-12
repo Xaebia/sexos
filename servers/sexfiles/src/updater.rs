@@ -15,6 +15,11 @@ use sexfs::{Fs, Kind};
 
 /// The release key this system was built with, if any.
 fn release_key() -> Option<[u8; 32]> { update::unhex::<32>(env!("SEXOS_RELEASE_KEY_HEX").as_bytes()) }
+fn hybrid_release_key() -> Option<alloc::vec::Vec<u8>> {
+    let hex = env!("SEXOS_HYBRID_RELEASE_KEY_HEX");
+    if hex.is_empty() { None } else { update::unhex_vec(hex.as_bytes()) }
+}
+fn ota_root_key() -> Option<[u8; 96]> { update::unhex::<96>(env!("SEXOS_OTA_ROOT_KEY_HEX").as_bytes()) }
 
 /// What the boot loader said about where the kernel came from: the GUID it named, and the
 /// raw record to search when its layout is not the one expected.
@@ -66,7 +71,9 @@ pub fn facts(out: &mut String) {
     let trial = match st.trial { update::Trial::None => "none", update::Trial::Pending => "pending", update::Trial::Started => "started", update::Trial::Failed => "failed" };
     let _ = write!(out, "slot={}\nversion={}\ncandidate={}\ntrial={}\nother={}\n", if slot == update::Slot::A { "a" } else { "b" }, st.version, st.candidate, trial, (st.prev != 0) as u8);
 }
-pub fn has_release_key() -> bool { release_key().is_some() }
+pub fn has_release_key() -> bool {
+    ota_root_key().is_some() || hybrid_release_key().is_some() || release_key().is_some()
+}
 
 /// Files has started in the system slot `booted` names.
 pub fn on_start() { step(State::on_start, "start"); }
@@ -215,17 +222,76 @@ pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mu
     let mut parts = paths.split(|b| *b == 0);
     let (Some(index_path), Some(sig_path)) = (parts.next(), parts.next()) else { return Err(sexfs::Error::Name) };
     let image_path = parts.next().unwrap_or(&[]);
-    let Some(key) = release_key() else {
-        text.push_str("Not updated. This build has no release key, so it takes no updates.\n");
-        return finish(w::DENIED, text, out);
-    };
-    let index = read_file(fs, index_path, 4096)?;
-    let sig = read_file(fs, sig_path, 512)?;
-    let index = match update::verify_index(&index, &sig, &key) {
-        Ok(i) => i,
-        Err(e) => {
-            sex_pdx::serial_record!("[files.update.refused] error={:?}", e);
-            text.push_str("Not updated. "); text.push_str(why(e)); text.push('\n');
+    let index_bytes = read_file(fs, index_path, 4096)?;
+    // Verification order:
+    // 1. Pinned offline SLH-DSA root key (`SEXOS_OTA_ROOT_KEY` / `keys/root.pub`): verify
+    //    that the root signed `/sexos-update.hpub` via `/sexos-update.delegation`, then
+    //    verify `/sexos-update.hsig` over the index. Allows release key rotation/revocation.
+    // 2. Pinned hybrid release key (`SEXOS_HYBRID_RELEASE_KEY` / `keys/release-hybrid.pub`).
+    // 3. Pinned legacy Ed25519 release key (`SEXOS_RELEASE_KEY` / `keys/release.pub`).
+    // 4. No pinned key: REFUSE ("Not updated"), matching master. Unsigned updates are ONLY
+    //    compiled in when `SEXOS_ALLOW_UNSIGNED_UPDATES=1` is explicitly set for test builds.
+    let index = if let Some(root) = ota_root_key() {
+        let hpub = read_file(fs, b"/sexos-update.hpub", 8 * 1024)?;
+        let delegation = read_file(fs, b"/sexos-update.delegation", 128 * 1024)?;
+        let hsig = read_file(fs, b"/sexos-update.hsig", 12 * 1024)?;
+        match update::verify_root_delegated_index(&index_bytes, &hsig, &hpub, &delegation, &root) {
+            Ok(i) => {
+                sex_pdx::serial_record!("[files.update.verified] mode=root_delegated_slhdsa_mldsa87 version={}", i.version);
+                i
+            }
+            Err(e) => {
+                sex_pdx::serial_record!("[files.update.refused] mode=root_delegated error={:?}", e);
+                text.push_str("Not updated. "); text.push_str(why(e)); text.push('\n');
+                return finish(w::DENIED, text, out);
+            }
+        }
+    } else if let Some(hkey) = hybrid_release_key() {
+        let hsig = read_file(fs, b"/sexos-update.hsig", 12 * 1024)?;
+        match update::verify_hybrid_index(&index_bytes, &hsig, &hkey) {
+            Ok(i) => {
+                sex_pdx::serial_record!("[files.update.verified] mode=hybrid_ed25519_mldsa87 version={}", i.version);
+                i
+            }
+            Err(e) => {
+                sex_pdx::serial_record!("[files.update.refused] mode=hybrid error={:?}", e);
+                text.push_str("Not updated. "); text.push_str(why(e)); text.push('\n');
+                return finish(w::DENIED, text, out);
+            }
+        }
+    } else if let Some(key) = release_key() {
+        let sig = read_file(fs, sig_path, 512)?;
+        match update::verify_index(&index_bytes, &sig, &key) {
+            Ok(i) => {
+                sex_pdx::serial_record!("[files.update.verified] mode=legacy_ed25519 version={}", i.version);
+                i
+            }
+            Err(e) => {
+                sex_pdx::serial_record!("[files.update.refused] error={:?}", e);
+                text.push_str("Not updated. "); text.push_str(why(e)); text.push('\n');
+                return finish(w::DENIED, text, out);
+            }
+        }
+    } else {
+        #[cfg(sexos_allow_unsigned_updates)]
+        {
+            match update::Index::parse(&index_bytes) {
+                Ok(i) => {
+                    sex_pdx::serial_record!("[files.update.unsigned] test_build_opt_in=1 version={}", i.version);
+                    text.push_str("WARNING: unsigned test-build update (SEXOS_ALLOW_UNSIGNED_UPDATES=1).\n");
+                    i
+                }
+                Err(e) => {
+                    sex_pdx::serial_record!("[files.update.refused] error={:?}", e);
+                    text.push_str("Not updated. "); text.push_str(why(e)); text.push('\n');
+                    return finish(w::DENIED, text, out);
+                }
+            }
+        }
+        #[cfg(not(sexos_allow_unsigned_updates))]
+        {
+            sex_pdx::serial_record!("[files.update.refused] reason=no_release_key");
+            text.push_str("Not updated. This build has no release key, so it takes no updates.\n");
             return finish(w::DENIED, text, out);
         }
     };
