@@ -65,7 +65,15 @@ fn null_syscall() {
 }
 
 /// Estimates TSC cycles per millisecond (kHz) against `get_ticks()` (~1 ms/tick).
+/// Cached after the first successful measurement so repeated `score`/`sweep` calls
+/// do not spin `get_ticks()` for 20 ms (~60k syscalls) on every invocation.
 pub(crate) fn calibrate_khz() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static CACHED_KHZ: AtomicU64 = AtomicU64::new(0);
+    let cached = CACHED_KHZ.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
     let t0 = sex_pdx::get_ticks();
     let mut spins = 0u32;
     let mut start = t0;
@@ -85,7 +93,11 @@ pub(crate) fn calibrate_khz() -> u64 {
     if dt == 0 || c1 <= c0 {
         0
     } else {
-        (c1 - c0) / dt
+        let khz = (c1 - c0) / dt;
+        if khz != 0 {
+            CACHED_KHZ.store(khz, Ordering::Relaxed);
+        }
+        khz
     }
 }
 
@@ -193,7 +205,7 @@ fn fs_sync_call(seq: u32, kind: u8, path_len: usize, offset: u64, length: u64, s
             } else if msg.type_id == 1 && msg.caller_pd == 13 {
                 unsafe {
                     (*core::ptr::addr_of_mut!(crate::tether_command::TETHER))
-                        .receive(msg.caller_pd, msg.arg0, sb);
+                        .receive(msg.caller_pd, msg.arg0, sex_pdx::get_ticks(), sb);
                 }
             }
         }

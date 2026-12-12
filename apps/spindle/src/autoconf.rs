@@ -496,6 +496,18 @@ mod runtime {
                 || self.boot == BootPhase::WaitWifi
         }
 
+        /// Ticks until `AUTOCONF` next needs a turn, or `None` when idle.
+        pub fn next_wait_ms(&self, now: u64) -> Option<u64> {
+            if !self.busy() { return None; }
+            if self.io != IoPhase::Idle {
+                return Some(self.sent_at.saturating_add(IO_TIMEOUT_MS).saturating_sub(now).clamp(1, 64));
+            }
+            if self.boot == BootPhase::WaitWifi {
+                return Some(self.wait_tether_until.saturating_sub(now).clamp(1, 64));
+            }
+            Some(4)
+        }
+
         /// `tether off`: a saved tether waiting for Wi-Fi to start is not started.
         pub fn cancel_saved_tether(&mut self) {
             self.pending_tether_len = 0;
@@ -613,8 +625,7 @@ mod runtime {
         }
 
         /// Advances boot-time reconnect and queued config saves when `files_idle` is true.
-        pub fn step(&mut self, files_idle: bool, sb: &mut Scrollback) {
-            let now = sex_pdx::get_ticks();
+        pub fn step(&mut self, files_idle: bool, now: u64, sb: &mut Scrollback) {
             if self.io != IoPhase::Idle {
                 if now.saturating_sub(self.sent_at) >= IO_TIMEOUT_MS {
                     sex_pdx::serial_record!("[spindle.autoconf.timeout] io={}", self.io as u8);

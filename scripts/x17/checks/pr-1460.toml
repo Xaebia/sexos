@@ -1,0 +1,39 @@
+# PR 1460 = #1289 (Spindle idle self-wait; v387 idle was 4,898,514 syscalls/s, Spindle 99.5%)
+# + #1302 (score syscalls as a plain delta with top-5 domains), on master.
+name = "pr-1460"
+about = "idle syscall rate drops to thousands per second; score syscalls gives a plain delta with top 5"
+proof = "P3"
+
+[[step]]
+send = "score syscalls"
+wait = 5
+expect = ['score syscalls domains=\d+ dt_ms=\d+ syscalls_per_s=\d+ total_syscalls=\d+ top5=']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+sleep = 10
+
+[[step]]
+send = "score syscalls"
+wait = 5
+expect = ['dt_ms=(9\d{3}|1\d{4})', 'syscalls_per_s=[0-9]{1,5}\b', 'top5=pd\d+:\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "score idle"
+wait = 8
+expect = ['score idle pct_x10=\d+']
+
+[[step]]
+send = "power"
+wait = 6
+expect = ['power:', 'thermal:']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+shot = "pr-1460-after.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'spindle']
