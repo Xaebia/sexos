@@ -90,7 +90,7 @@ impl Usb {
                 // Fade out the blue start-up light and show the player number.
                 let o = sex_gamepad::Out { low: 0, high: 0, rgb: None, player: n as u8 % 4 + 1 };
                 let (r, len) = sony::dualsense_out(o, false, 0, true);
-                self.pad_set_report(i, k, &r[..len]);
+                self.pad_hid_out(i, k, out, &r[..len]);
             }
             _ => {}
         }
@@ -108,6 +108,12 @@ impl Usb {
         if let Err(e) = self.get(i, 0x21, 0x09, value, iface, mem.buf.0, len as u16) {
             log!("[sexusb.pad.output.fail] slot={} reason={:?}", self.dev[i].slot, e);
         }
+    }
+
+    /// A HID controller's output report: on its interrupt OUT endpoint when it has one
+    /// (as Linux sends them), else by SET_REPORT.
+    fn pad_hid_out(&mut self, i: usize, k: usize, out: Option<usize>, bytes: &[u8]) {
+        if out.is_some() { self.pad_send(i, out, bytes); } else { self.pad_set_report(i, k, bytes); }
     }
 
     /// Bytes to a controller's interrupt OUT endpoint.
@@ -234,8 +240,8 @@ impl Usb {
         match d.proto {
             Protocol::Gip => { let (p, len) = d.gip.rumble(out); self.pads.devs[n] = Some(d); self.pad_send(i, ep_out, &p[..len]); }
             Protocol::X360 => { self.pads.devs[n] = Some(d); self.pad_send(i, ep_out, &xbox::x360_rumble(out)); }
-            Protocol::DualSense => { self.pads.devs[n] = Some(d); let (r, len) = sony::dualsense_out(out, false, 0, false); self.pad_set_report(i, k, &r[..len]); }
-            Protocol::DualShock4 => { self.pads.devs[n] = Some(d); let (r, len) = sony::dualshock4_out(out, false); self.pad_set_report(i, k, &r[..len]); }
+            Protocol::DualSense => { self.pads.devs[n] = Some(d); let (r, len) = sony::dualsense_out(out, false, 0, false); self.pad_hid_out(i, k, ep_out, &r[..len]); }
+            Protocol::DualShock4 => { self.pads.devs[n] = Some(d); let (r, len) = sony::dualshock4_out(out, false); self.pad_hid_out(i, k, ep_out, &r[..len]); }
             Protocol::Hid => self.pads.devs[n] = Some(d),
         }
     }

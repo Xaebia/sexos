@@ -466,6 +466,13 @@ impl Usb {
                         picks[n] = Some(Pick { iface, sub: isub, proto: iproto, ep: addr & 0xf, mps, interval, report_len, hub: false,
                             vendor_pad, out: addr & 0x80 == 0 });
                         n += 1;
+                    } else if addr & 0x80 == 0 && attr & 3 == 3 && iclass == 3 && n < MAX_INTR
+                        && sex_gamepad::identify::sony(self.dev[i].vendor, self.dev[i].product).is_some() {
+                        // A DualSense or DualShock 4 takes rumble and light on its interrupt OUT
+                        // endpoint; SET_REPORT on endpoint 0 stalls on the DualSense.
+                        picks[n] = Some(Pick { iface, sub: isub, proto: iproto, ep: addr & 0xf, mps, interval, report_len, hub: false,
+                            vendor_pad: None, out: true });
+                        n += 1;
                     } else if addr & 0x80 != 0 && attr & 3 == 3 && (iclass == 3 || hub) && n < MAX_INTR {
                         picks[n] = Some(Pick { iface, sub: isub, proto: iproto, ep: addr & 0xf, mps, interval, report_len, hub,
                             vendor_pad: None, out: false });
@@ -552,6 +559,8 @@ impl Usb {
                 self.start_hub(i, k)?;
             } else if let Some(proto) = p.vendor_pad {
                 if !p.out { vendor_pad = Some((k, proto)); }
+            } else if p.out {
+                // A HID controller's OUT endpoint: its IN interface binds it (start_hid).
             } else {
                 self.start_hid(i, k, p.iface, p.sub, p.proto, p.report_len);
             }
@@ -654,7 +663,8 @@ impl Usb {
             let sony = sex_gamepad::identify::sony(self.dev[i].vendor, self.dev[i].product);
             if let Some(proto) = sony {
                 // A DualSense or DualShock 4: its own decoder, not its descriptor.
-                if self.pad_bind(i, k, None, proto, sex_gamepad::generic::Layout::default()) { self.stats.hid += 1; return; }
+                let out = self.dev[i].intr.iter().position(|x| x.active && x.role == Role::PadOut && x.iface == iface);
+                if self.pad_bind(i, k, out, proto, sex_gamepad::generic::Layout::default()) { self.stats.hid += 1; return; }
             }
             if let Ok(got) = self.get(i, 0x81, 6, 0x2200, iface as u16, buf.0, len) {
                 let desc = unsafe { core::slice::from_raw_parts(buf.1 as *const u8, got as usize) };
