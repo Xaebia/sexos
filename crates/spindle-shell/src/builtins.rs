@@ -115,6 +115,7 @@ pub(crate) fn run(ctx: &mut Ctx, call: &Call, input: Value) -> Result<Value, She
         }
         "bg" => bg(ctx, &a, &input),
         "fg" => Err(ShellError::at("`fg` must be a command of its own", call.head_span, "not inside ( ) or a pipeline")),
+        "sv" => sv(ctx, &a, &input),
         "date now" => Ok(Value::Date(ctx.host.now())),
         "where" => where_(ctx, &a, input),
         "select" | "reject" => select(ctx, &a, input, call.name == "reject"),
@@ -1079,4 +1080,99 @@ fn help(ctx: &mut Ctx, a: &Args, input: &Value) -> Result<Value, ShellError> {
         Some(best) => err.help(format!("did you mean `{}`?", best)),
         None => err.help("`help` lists every command"),
     })
+}
+
+fn sv(ctx: &mut Ctx, a: &Args, input: &Value) -> Result<Value, ShellError> {
+    let words: Vec<String> = a
+        .all_positional(ctx, input)?
+        .into_iter()
+        .map(|(v, _)| v.to_text())
+        .collect();
+    let mut cmd_line = String::from("sv");
+    if words.is_empty() {
+        cmd_line.push_str(" status");
+    } else {
+        for w in &words {
+            cmd_line.push(' ');
+            cmd_line.push_str(w);
+        }
+    }
+    if a.has("force") {
+        cmd_line.push_str(" --force");
+    }
+
+    let cmd = sex_init::parse_command(&cmd_line)
+        .map_err(|e| ShellError::at(format!("{}", e), a.call.head_span, "invalid sv command"))?;
+
+    let raw_cfg = ctx
+        .host
+        .read_file(sex_init::SV_CONFIG_PATH)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+
+    let now_ms = (ctx.host.now().max(0) as u64).saturating_mul(1000);
+    let quiet_desktop = true;
+
+    let sync_processes = |sup: &mut sex_init::Supervisor, procs: &[crate::host::ProcessInfo]| {
+        for p in procs {
+            if sup.records.contains_key(&p.name) {
+                sup.mark_running(&p.name, p.pid as u32, 0);
+            }
+        }
+    };
+
+    let write_cfg = |host: &mut dyn crate::host::Host, table: &sex_init::ServiceTable| -> Result<(), ShellError> {
+        let _ = host.make_dir("/system");
+        let text = table.to_cfg_string();
+        host.write_file(sex_init::SV_CONFIG_PATH, text.as_bytes(), false)
+            .map_err(|e| host_err("can't save", sex_init::SV_CONFIG_PATH, a.call.head_span, e))
+    };
+
+    match cmd {
+        sex_init::SvCommand::Fix => {
+            let source = raw_cfg.unwrap_or_else(|| sex_init::default_sexos_table().to_cfg_string());
+            let (table, _sup, report) = sex_init::Doctor::recover_config(&source, quiet_desktop);
+            write_cfg(ctx.host, &table)?;
+            Ok(Value::String(report.format_repairs()))
+        }
+        sex_init::SvCommand::Doctor => {
+            let (table, warnings) = match raw_cfg {
+                Some(ref text) => sex_init::ServiceTable::parse_lossy(text),
+                None => (sex_init::default_sexos_table(), Vec::new()),
+            };
+            let mut sup = sex_init::Supervisor::from_table(&table);
+            let procs = ctx.host.processes();
+            sync_processes(&mut sup, &procs);
+            let mut report = sex_init::Doctor::diagnose(&table, &sup, quiet_desktop);
+            report.parse_warnings = warnings;
+            Ok(Value::String(report.format_diagnostics()))
+        }
+        other => {
+            let mut table = match raw_cfg {
+                Some(ref text) => sex_init::ServiceTable::parse(text).map_err(|e| {
+                    ShellError::at(
+                        format!("{} is corrupt ({})", sex_init::SV_CONFIG_PATH, e),
+                        a.call.head_span,
+                        "corrupt config",
+                    )
+                    .help("run `sv fix` to repair /system/sv.cfg while preserving valid choices")
+                })?,
+                None => sex_init::default_sexos_table(),
+            };
+            let mut sup = sex_init::Supervisor::from_table(&table);
+            let procs = ctx.host.processes();
+            sync_processes(&mut sup, &procs);
+
+            let mutates_cfg = matches!(
+                other,
+                sex_init::SvCommand::Enable { .. } | sex_init::SvCommand::Disable { .. }
+            );
+            let out = sex_init::execute(&mut table, &mut sup, other, now_ms, quiet_desktop)
+                .map_err(|e| ShellError::at(format!("{}", e), a.call.head_span, "sv error"))?;
+            if mutates_cfg {
+                write_cfg(ctx.host, &table)?;
+            }
+            Ok(Value::String(out))
+        }
+    }
 }

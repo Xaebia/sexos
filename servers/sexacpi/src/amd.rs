@@ -150,6 +150,7 @@ impl Amd {
             lps0.as_ref().map_or(String::from("none"), |(d, _)| alloc::format!("{d}")),
             lps0.as_ref().and_then(|(_, m)| m.amd).unwrap_or(-1), lps0.as_ref().and_then(|(_, m)| m.microsoft).unwrap_or(-1),
             if pmc.is_some() { "on" } else { "off" });
+        atif(aml, all);
         // For the log only (Linux asks when its sysfs files are read).
         if let (Some(p), Some(mut page)) = (pmc.as_mut(), page) {
             match p.get_version(&mut page) {
@@ -315,5 +316,43 @@ fn apmf(aml: &Aml, dev: &AmlName, function: u32, arg: Option<Vec<u8>>) -> Option
     match bounded(|| eval(aml, dev, "APMF", args)).as_deref() {
         Some(Object::Buffer(b)) => Some(b.clone()),
         _ => None,
+    }
+}
+
+/// `ATIF(function, argument)` under a display device (`amdgpu_atif_call`): the answer buffer.
+fn atif_call(aml: &Aml, dev: &AmlName, function: u64, arg: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let args = alloc::vec![
+        WrappedObject::new(Object::Integer(function)),
+        WrappedObject::new(match arg { Some(b) => Object::Buffer(b), None => Object::Integer(0) }),
+    ];
+    match bounded(|| eval(aml, dev, "ATIF", args)).as_deref() {
+        Some(Object::Buffer(b)) => Some(b.clone()),
+        _ => None,
+    }
+}
+
+/// The eDP backlight's transfer characteristics, as `amdgpu_acpi_detect` asks for them
+/// (slice A6): the first device with an `ATIF` that verifies, then function 0x10 for LCD1.
+/// Logged only; Display uses amdgpu's defaults until these can reach it.
+fn atif(aml: &Aml, all: &[AmlName]) {
+    use sex_gpu_amd::backlight::{atif as a, Caps};
+    for dev in all {
+        let Some(answer) = atif_call(aml, dev, a::FN_VERIFY_INTERFACE, None) else { continue };
+        let Some((version, notifications, functions)) = a::verify(&answer) else { continue };
+        let qbtc = functions & a::QUERY_BACKLIGHT_TRANSFER_CHARACTERISTICS_SUPPORTED != 0;
+        serial_println!("[sexacpi.amd.atif] path={} version={} notifications={:#x} functions={:#x} qbtc={}", dev, version, notifications, functions, qbtc as u8);
+        if !qbtc { return; }
+        let caps = atif_call(aml, dev, a::FN_QUERY_BRIGHTNESS_TRANSFER_CHARACTERISTICS, Some(a::QBTC_ARGS.to_vec()))
+            .and_then(|b| Caps::from_atif(&b));
+        match caps {
+            Some(c) => {
+                let mut curve = String::new();
+                for (l, s) in &c.luminance_data[..c.data_points as usize] { curve.push_str(&alloc::format!("{l}:{s},")); }
+                serial_println!("[sexacpi.amd.atif.backlight] ac={} dc={} min={} max={} points={} valid={} curve={}",
+                    c.ac_level, c.dc_level, c.min_input_signal, c.max_input_signal, c.data_points, c.valid() as u8, curve.trim_end_matches(','));
+            }
+            None => serial_println!("[sexacpi.amd.atif.backlight] answer=bad"),
+        }
+        return;
     }
 }
