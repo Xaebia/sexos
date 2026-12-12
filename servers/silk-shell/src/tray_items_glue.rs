@@ -97,11 +97,12 @@ pub unsafe fn press(px: i32, py: i32) -> bool {
     match r {
         Press::Pass => return false,
         Press::Taken => {}
-        Press::MenuOpened { pd, id, rows, panel, row_h, pad } => {
-            // One menu at a time: the quick settings or calendar closes.
-            if crate::TRAY_VIEW.menu != sex_pdx::tray::Menu::None { crate::tray_close(); }
-            sex_pdx::serial_record!("[shell.tray_items.menu] open=1 pd={} id={} rows={} x={} y={} w={} h={} row_h={} pad={}",
-                pd, id, rows, panel.0, panel.1, panel.2, panel.3, row_h, pad);
+        Press::MenuOpened { pd, id, rows, .. } => {
+            // Ruffle, the one context menu, draws it (and closes the others).
+            if let Some((item, r)) = tray().take_menu(&s) {
+                crate::ruffle_glue::open_tray(&item, r);
+                sex_pdx::serial_record!("[shell.tray_items.menu] open=1 pd={} id={} rows={} icon={},{} via=ruffle", pd, id, rows, r.0, r.1);
+            }
         }
         Press::MenuClosed => { sex_pdx::serial_record!("[shell.tray_items.menu] open=0 reason=outside"); }
         Press::Chose { pd, id, row } => { sex_pdx::serial_record!("[shell.tray_items.menu] open=0 reason=chose pd={} id={} row={}", pd, id, row); }
@@ -113,6 +114,25 @@ pub unsafe fn press(px: i32, py: i32) -> bool {
     }
     flush();
     true
+}
+
+/// A right press on an item with a menu opens it, as a left press does.
+pub unsafe fn right_press(px: i32, py: i32) -> bool {
+    let Some(s) = screen() else { return false };
+    if !tray().menu_icon_at(&s, px.max(0) as usize, py.max(0) as usize) { return false; }
+    press(px, py)
+}
+
+/// Ruffle's answer for item `id`'s menu: `row` chosen, or None when dismissed.
+pub unsafe fn menu_answer(pd: u32, task: u32, id: u8, row: Option<u8>) {
+    match row {
+        Some(row) => {
+            let ok = tray().choose(pd, task, id, row);
+            sex_pdx::serial_record!("[shell.tray_items.menu] open=0 reason=chose pd={} id={} row={} ok={}", pd, id, row, ok as u8);
+        }
+        None => { sex_pdx::serial_record!("[shell.tray_items.menu] open=0 reason=dismissed pd={} id={}", pd, id); }
+    }
+    flush();
 }
 
 /// Every key, before the desktop's own keys and programs (hooked next to

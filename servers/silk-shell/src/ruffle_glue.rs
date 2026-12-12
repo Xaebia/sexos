@@ -26,6 +26,8 @@ enum Owner {
     Desktop,
     /// A program's menu: the window it is for, who to tell, and its token.
     Program { sid: u64, pd: u32, task: u32, route: u64, token: u32 },
+    /// A program's panel (tray) item menu: row `n` has id `n + 1`.
+    Tray { pd: u32, task: u32, id: u8 },
 }
 
 struct Open {
@@ -79,7 +81,7 @@ unsafe fn show(owner: Owner, menu: Menu, keyboard: bool) {
     *open_ref() = Some(o);
 }
 
-fn owner_name(o: &Owner) -> &'static str { match o { Owner::Desktop => "desktop", Owner::Program { .. } => "program" } }
+fn owner_name(o: &Owner) -> &'static str { match o { Owner::Desktop => "desktop", Owner::Program { .. } => "program", Owner::Tray { .. } => "tray" } }
 
 /// Closes `o`: runs or tells what was chosen (`index`), or that nothing was.
 unsafe fn finish(o: Open, index: Option<u8>, reason: &str) {
@@ -91,6 +93,9 @@ unsafe fn finish(o: Open, index: Option<u8>, reason: &str) {
         Owner::Program { pd, task, route, token, .. } => {
             let e = match id { Some(id) => Event::Chosen { token, id }, None => Event::Dismissed { token } };
             tell(pd, task, route, e);
+        }
+        Owner::Tray { pd, task, id: item } => {
+            crate::tray_items_glue::menu_answer(pd, task, item, id.map(|i| i.saturating_sub(1) as u8));
         }
     }
 }
@@ -178,6 +183,21 @@ unsafe fn desktop_action(id: u16) {
 /// Opens the desktop menu at (x, y).
 pub unsafe fn open_desktop(x: i32, y: i32, keyboard: bool) {
     show(Owner::Desktop, desktop_menu(Anchor::point(x, y)), keyboard);
+}
+
+// ── Panel items ─────────────────────────────────────────────────────────────
+
+/// Opens a program's panel item menu below its icon (`r`, screen pixels), in the
+/// program's colour.
+pub unsafe fn open_tray(item: &crate::tray_items::Item, r: sex_pdx::program_tray::Rect) {
+    let mut m = Menu::new().at(Anchor::rect(r.0 as i32, r.1 as i32, r.2 as u32, r.3 as u32));
+    for row in 0..item.rows.min(sex_pdx::program_tray::MAX_ROWS as u8) {
+        let text = item.text[row as usize].as_bytes();
+        m.item(row as u16 + 1, core::str::from_utf8(text).unwrap_or("?"));
+    }
+    if item.colour & 0xFF_FFFF != 0 { m.accent = (item.colour & 0xFF_FFFF) | 1 << 24; }
+    m.finish();
+    show(Owner::Tray { pd: item.pd, task: item.task, id: item.id }, m, false);
 }
 
 // ── Programs ────────────────────────────────────────────────────────────────

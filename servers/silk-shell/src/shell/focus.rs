@@ -21,6 +21,8 @@ static INTERACTION_LOG_BUDGET: core::sync::atomic::AtomicU32 =
 /// its context menu (Cut/Paste, or typing after the menu closes).
 pub(crate) unsafe fn right_press_focus(button: u8, pressed: bool) {
     if button != 2 || !pressed { return; }
+    // A panel item with a menu opens it on a right press too.
+    if crate::tray_items_glue::right_press(POINTER_X, POINTER_Y) { return; }
     if let HitTarget::Surface(sid) = hit_test_at(POINTER_X, POINTER_Y) {
         if sid != FOCUSED_SURFACE_ID && surface_is_alive(sid) {
             let ok = try_set_focus(sid);
