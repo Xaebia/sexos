@@ -648,9 +648,14 @@ fn run_trace_inner(
                 // SEX_LAYOUT_SEED in build.rs; services get the same shuffle as link args.
                 let build_at = |seed: Option<u32>| -> Result<(), String> {
                     let Some(seed) = seed else {
-                        let rc = os::run_tool_streaming("cargo", &cargo_args, root, &envs0, &unsets0)
-                            .map_err(|e| format!("[FAIL] cargo build {manifest}: {e}"))?;
-                        return if rc == 0 { Ok(()) } else { Err(format!("[FAIL] cargo build {manifest} exited {rc}")) };
+                        let rc =
+                            os::run_tool_streaming("cargo", &cargo_args, root, &envs0, &unsets0)
+                                .map_err(|e| format!("[FAIL] cargo build {manifest}: {e}"))?;
+                        return if rc == 0 {
+                            Ok(())
+                        } else {
+                            Err(format!("[FAIL] cargo build {manifest} exited {rc}"))
+                        };
                     };
                     let shuffle = if stage_target != "x86_64-sex-app.json"
                         && stage_target != "x86_64-sex-std.json"
@@ -738,7 +743,11 @@ fn run_trace_inner(
                         .and_then(Value::as_str)
                         .ok_or_else(|| format!("[FAIL] sysroot_program missing {k}"))
                 };
-                let (project, program, dst) = (field("project")?, field("program")?, field("dest_artifact")?);
+                let (project, program, dst) = (
+                    field("project")?,
+                    field("program")?,
+                    field("dest_artifact")?,
+                );
                 let rc = os::run_tool_streaming(
                     "bash",
                     &["scripts/build_sysroot_program.sh", project, program, dst],
@@ -767,6 +776,105 @@ fn run_trace_inner(
             }
             "nvidia_firmware" => {
                 run_nvidia_stage(root)?;
+            }
+            // The three stages below follow scripts/sexos_build_trace.sh step for step,
+            // so both builders produce the same image (Rust image builder parity).
+            "splicy_studio" => {
+                // SEXOS_SPLICY_STUDIO names a prebuilt binary; otherwise build it when the
+                // submodule is checked out. Without it the launcher tile falls back to splicy.
+                let target_dir =
+                    os::env_var("SEXOS_SPLICY_STUDIO_TARGET_DIR").unwrap_or_else(|| {
+                        root.join("target/splicy-studio")
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                let mut studio = os::env_var("SEXOS_SPLICY_STUDIO").unwrap_or_default();
+                if studio.is_empty() && root.join("apps/splicy-studio/Cargo.toml").is_file() {
+                    let mut envs: Vec<(&str, &str)> = extra_base_env.to_vec();
+                    envs.push(("CARGO_TARGET_DIR", target_dir.as_str()));
+                    let rc = os::run_tool_streaming(
+                        "bash",
+                        &["scripts/build_splicy_studio.sh"],
+                        root,
+                        &envs,
+                        &[],
+                    )
+                    .map_err(|e| format!("[FAIL] splicy_studio: {e}"))?;
+                    if rc != 0 {
+                        return Err(format!("[FAIL] splicy_studio exited {rc}"));
+                    }
+                    studio = format!("{target_dir}/x86_64-sex-std/release/splicy-studio");
+                }
+                let dst = root.join("iso_root/programs/splicy-studio");
+                if !studio.is_empty() && Path::new(&studio).is_file() {
+                    if let Some(dir) = dst.parent() {
+                        std::fs::create_dir_all(dir)
+                            .map_err(|e| format!("[FAIL] splicy_studio: {e}"))?;
+                    }
+                    std::fs::copy(&studio, &dst)
+                        .map_err(|e| format!("[FAIL] splicy_studio copy: {e}"))?;
+                    let size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+                    println!("[splicy.studio] staged {size} bytes");
+                } else {
+                    let _ = std::fs::remove_file(&dst);
+                    println!("[splicy.studio] note: apps/splicy-studio not checked out; /bin/splicy-studio left out");
+                }
+            }
+            "sof_firmware" => {
+                // Pinned, SHA-256 checked sof-bin as one pack; an offline build packs nothing.
+                let rc = os::run_tool_streaming(
+                    "bash",
+                    &["scripts/fetch_sof_firmware.sh", "target/sof-firmware"],
+                    root,
+                    extra_base_env,
+                    &[],
+                )
+                .map_err(|e| format!("[FAIL] sof_firmware fetch: {e}"))?;
+                if rc != 0 {
+                    println!("[sof.firmware] note: fetch incomplete; the pack is empty");
+                }
+                let rc = os::run_tool_streaming(
+                    "python3",
+                    &[
+                        "scripts/make_sof_firmware_pack.py",
+                        "--firmware",
+                        "target/sof-firmware",
+                        "--out",
+                        "iso_root/firmware/sof.pack",
+                    ],
+                    root,
+                    extra_base_env,
+                    &[],
+                )
+                .map_err(|e| format!("[FAIL] sof_firmware pack: {e}"))?;
+                if rc != 0 {
+                    return Err(format!("[FAIL] sof_firmware pack exited {rc}"));
+                }
+            }
+            "font_pack" => {
+                std::fs::create_dir_all(root.join("iso_root/firmware"))
+                    .map_err(|e| format!("[FAIL] font_pack: {e}"))?;
+                let rc = os::run_tool_streaming(
+                    "cargo",
+                    &[
+                        "run",
+                        "-q",
+                        "--release",
+                        "-p",
+                        "sex-font",
+                        "--example",
+                        "make_font_pack",
+                        "--",
+                        "iso_root/firmware/fonts.pack",
+                    ],
+                    root,
+                    extra_base_env,
+                    &[],
+                )
+                .map_err(|e| format!("[FAIL] font_pack: {e}"))?;
+                if rc != 0 {
+                    return Err(format!("[FAIL] font_pack exited {rc}"));
+                }
             }
             "boot_image" => {
                 if os::env_var("SEXOS_RECORDER").as_deref() == Some("1") {
@@ -880,7 +988,10 @@ mod tests {
     fn abi_inputs_are_the_shell_builds_and_exist() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let shell = fs::read_to_string(root.join("scripts/entrypoint_build.sh")).unwrap();
-        let list = shell.split("\nABI_INPUTS=(\n").nth(1).expect("ABI_INPUTS=( in the shell build");
+        let list = shell
+            .split("\nABI_INPUTS=(\n")
+            .nth(1)
+            .expect("ABI_INPUTS=( in the shell build");
         let list = list.split("\n)").next().unwrap();
         let mut shell: Vec<&str> = list.split_whitespace().collect();
         let mut ours: Vec<&str> = ABI_INPUTS.to_vec();
