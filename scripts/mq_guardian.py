@@ -10,6 +10,10 @@ Prevents the target branch merge queue from stalling overnight by handling:
      (retarget to target branch and re-arm --auto --squash when CLEAN and non-draft).
   4. Orphaned merge_group workflow runs (in_progress/queued/waiting) whose headSha
      is no longer in any active mergeQueue.entries[].headCommit.oid (cancel to free runners).
+  5. Flake telemetry & automatic P0 quarantine reporting: tracks recurring gate
+     failures across unrelated PRs (and merge_group runs), deduplicates stacked
+     or file-overlapping PR lineages, and emits structured JSON/Markdown P0
+     quarantine reports (with optional sliding-window state persistence).
 
 Safety invariants:
   - Pure Python 3 stdlib + `gh` CLI (zero third-party deps, zero LLM cost).
@@ -24,11 +28,14 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from typing import Any
 
@@ -61,7 +68,28 @@ EXCLUDED_LABEL_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 FAILING_ROLLUP_STATES: frozenset[str] = frozenset({"FAILURE", "ERROR"})
+FAILING_CHECK_CONCLUSIONS: frozenset[str] = frozenset({
+    "FAILURE",
+    "TIMED_OUT",
+    "STARTUP_FAILURE",
+    "ACTION_REQUIRED",
+    "ERROR",
+})
 ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"in_progress", "queued", "waiting"})
+DEFAULT_FLAKE_QUARANTINE_THRESHOLD: int = 3
+DEFAULT_FLAKE_WINDOW_HOURS: int = 24
+
+
+@dataclass(frozen=True)
+class CheckRunFailure:
+    gate_name: str
+    conclusion: str
+    pr_number: int = 0
+    head_oid: str = ""
+    pr_branch: str = ""
+    details_url: str = ""
+    completed_at: str = ""
+    source: str = "pr_head"  # "pr_head" | "merge_group"
 
 
 @dataclass(frozen=True)
@@ -71,6 +99,10 @@ class WorkflowRun:
     head_sha: str
     head_branch: str = ""
     created_at: str = ""
+    conclusion: str = ""
+    name: str = ""
+    url: str = ""
+    failed_jobs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -98,6 +130,8 @@ class PullRequest:
     labels: tuple[str, ...] = ()
     comments: tuple[str, ...] = ()
     timeline_events: tuple[TimelineEvent, ...] = ()
+    failed_checks: tuple[CheckRunFailure, ...] = ()
+    changed_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -115,6 +149,36 @@ class GuardianConfig:
     base_branch: str = "master"
     max_retries: int = 2
     excluded_labels: frozenset[str] = DEFAULT_EXCLUDED_LABELS
+    flake_quarantine_threshold: int = DEFAULT_FLAKE_QUARANTINE_THRESHOLD
+    flake_window_hours: int = DEFAULT_FLAKE_WINDOW_HOURS
+
+
+@dataclass(frozen=True)
+class FlakeGateRecord:
+    gate_name: str
+    severity: str  # "P0" | "P1" | "INFO"
+    quarantine_recommended: bool
+    unrelated_pr_count: int
+    failure_count: int
+    merge_group_failure_count: int
+    affected_prs: tuple[int, ...]
+    affected_branches: tuple[str, ...]
+    conclusions: tuple[str, ...]
+    sample_urls: tuple[str, ...]
+    quarantine_reason: str
+
+
+@dataclass
+class FlakeTelemetryReport:
+    repo: str
+    base_branch: str
+    quarantine_threshold: int
+    scanned_pr_count: int
+    scanned_mq_run_count: int
+    total_gate_failures: int
+    gates: list[FlakeGateRecord] = field(default_factory=list)
+    quarantined_gates: list[FlakeGateRecord] = field(default_factory=list)
+    generated_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -145,6 +209,7 @@ class GuardianPlan:
     queue_count: int = 0
     open_pr_count: int = 0
     mq_run_count: int = 0
+    flake_report: FlakeTelemetryReport | None = None
 
 
 @dataclass(frozen=True)
@@ -231,19 +296,480 @@ def is_dirty_or_conflicting(pr: PullRequest) -> bool:
     return pr.merge_state_status == "DIRTY" or pr.mergeable == "CONFLICTING"
 
 
+# ---------------------------------------------------------------------------
+# Flake Telemetry & Automatic P0 Quarantine Reporting
+# ---------------------------------------------------------------------------
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _format_iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(raw: str) -> datetime | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def parse_check_contexts(
+    commit_node: dict[str, Any],
+    pr_number: int,
+    head_oid: str,
+    pr_branch: str,
+) -> tuple[CheckRunFailure, ...]:
+    """Extract failing CI gate contexts from a GraphQL commit statusCheckRollup node."""
+    rollup = (commit_node or {}).get("statusCheckRollup") or {}
+    contexts = (rollup.get("contexts") or {}).get("nodes") or []
+    failures: list[CheckRunFailure] = []
+    for ctx in contexts:
+        if not isinstance(ctx, dict):
+            continue
+        typename = ctx.get("__typename", "")
+        if typename == "CheckRun":
+            conclusion = (ctx.get("conclusion") or "").strip().upper()
+            name = (ctx.get("name") or "").strip()
+            if name and conclusion in FAILING_CHECK_CONCLUSIONS:
+                failures.append(CheckRunFailure(
+                    gate_name=name,
+                    conclusion=conclusion,
+                    pr_number=pr_number,
+                    head_oid=head_oid,
+                    pr_branch=pr_branch,
+                    details_url=(ctx.get("detailsUrl") or "").strip(),
+                    completed_at=(ctx.get("completedAt") or "").strip(),
+                    source="pr_head",
+                ))
+        elif typename == "StatusContext":
+            state = (ctx.get("state") or "").strip().upper()
+            name = (ctx.get("context") or "").strip()
+            if name and state in FAILING_ROLLUP_STATES:
+                failures.append(CheckRunFailure(
+                    gate_name=name,
+                    conclusion=state,
+                    pr_number=pr_number,
+                    head_oid=head_oid,
+                    pr_branch=pr_branch,
+                    details_url=(ctx.get("targetUrl") or "").strip(),
+                    completed_at=(ctx.get("createdAt") or "").strip(),
+                    source="pr_head",
+                ))
+    return tuple(failures)
+
+
+def _count_unrelated_pr_lineages(prs: list[PullRequest]) -> int:
+    """Count distinct unrelated PR lineages via connected components.
+
+    Two PRs belong to the same lineage (not independent) if they share the same
+    head SHA, are stacked on each other's branches, or both declare changed files
+    with at least one overlapping path.
+    """
+    n = len(prs)
+    if n <= 1:
+        return n
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    file_sets = [set(pr.changed_files) for pr in prs]
+    for i in range(n):
+        pi = prs[i]
+        for j in range(i + 1, n):
+            pj = prs[j]
+            same_sha = bool(pi.head_oid and pj.head_oid and pi.head_oid.lower() == pj.head_oid.lower())
+            stacked = bool(
+                (pi.base_ref_name and pi.base_ref_name == pj.head_ref_name)
+                or (pj.base_ref_name and pj.base_ref_name == pi.head_ref_name)
+            )
+            overlapping_files = bool(file_sets[i] and file_sets[j] and (file_sets[i] & file_sets[j]))
+            if same_sha or stacked or overlapping_files:
+                union(i, j)
+
+    return len({find(i) for i in range(n)})
+
+
+def collect_gate_failures(
+    open_prs: list[PullRequest],
+    mq_runs: list[WorkflowRun] | None = None,
+    historical_failures: list[CheckRunFailure] | None = None,
+) -> list[CheckRunFailure]:
+    """Merge and deduplicate failing gate observations from PR heads, merge_group runs, and history."""
+    seen: set[tuple[str, int, str, str, str]] = set()
+    merged: list[CheckRunFailure] = []
+
+    def add(item: CheckRunFailure) -> None:
+        gate = item.gate_name.strip()
+        concl = item.conclusion.strip().upper()
+        if not gate or concl not in FAILING_CHECK_CONCLUSIONS:
+            return
+        key = (gate, item.pr_number, item.head_oid.lower(), concl, item.source)
+        if key in seen:
+            return
+        seen.add(key)
+        merged.append(CheckRunFailure(
+            gate_name=gate,
+            conclusion=concl,
+            pr_number=item.pr_number,
+            head_oid=item.head_oid,
+            pr_branch=item.pr_branch,
+            details_url=item.details_url,
+            completed_at=item.completed_at,
+            source=item.source,
+        ))
+
+    for hist in historical_failures or []:
+        add(hist)
+
+    for pr in open_prs:
+        if pr.is_draft:
+            continue
+        for chk in pr.failed_checks:
+            add(CheckRunFailure(
+                gate_name=chk.gate_name,
+                conclusion=chk.conclusion,
+                pr_number=chk.pr_number or pr.number,
+                head_oid=chk.head_oid or pr.head_oid,
+                pr_branch=chk.pr_branch or pr.head_ref_name,
+                details_url=chk.details_url,
+                completed_at=chk.completed_at,
+                source=chk.source or "pr_head",
+            ))
+
+    for run in mq_runs or []:
+        concl = run.conclusion.strip().upper()
+        if concl not in FAILING_CHECK_CONCLUSIONS:
+            continue
+        gate_names = list(run.failed_jobs) if run.failed_jobs else ([run.name] if run.name else [])
+        for gate_name in gate_names:
+            add(CheckRunFailure(
+                gate_name=gate_name,
+                conclusion=concl,
+                pr_number=0,
+                head_oid=run.head_sha,
+                pr_branch=run.head_branch,
+                details_url=run.url,
+                completed_at=run.created_at,
+                source="merge_group",
+            ))
+
+    return merged
+
+
+def load_flake_history(
+    path: Path,
+    now: datetime | None = None,
+    window_hours: int = DEFAULT_FLAKE_WINDOW_HOURS,
+) -> list[CheckRunFailure]:
+    """Load persisted gate failures within the sliding telemetry window."""
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    cutoff = (now or _utc_now()) - timedelta(hours=max(1, window_hours))
+    items = payload.get("failures", []) if isinstance(payload, dict) else []
+    loaded: list[CheckRunFailure] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        completed_at = str(raw.get("completed_at") or "")
+        ts = _parse_iso_utc(completed_at)
+        if ts is not None and ts < cutoff:
+            continue
+        loaded.append(CheckRunFailure(
+            gate_name=str(raw.get("gate_name") or ""),
+            conclusion=str(raw.get("conclusion") or ""),
+            pr_number=int(raw.get("pr_number") or 0),
+            head_oid=str(raw.get("head_oid") or ""),
+            pr_branch=str(raw.get("pr_branch") or ""),
+            details_url=str(raw.get("details_url") or ""),
+            completed_at=completed_at,
+            source=str(raw.get("source") or "pr_head"),
+        ))
+    return loaded
+
+
+def save_flake_history(
+    path: Path,
+    failures: list[CheckRunFailure],
+    now: datetime | None = None,
+    window_hours: int = DEFAULT_FLAKE_WINDOW_HOURS,
+) -> None:
+    """Persist deduplicated gate failures within the sliding telemetry window."""
+    ref_now = now or _utc_now()
+    cutoff = ref_now - timedelta(hours=max(1, window_hours))
+    kept: list[dict[str, Any]] = []
+    for item in failures:
+        ts = _parse_iso_utc(item.completed_at)
+        if ts is not None and ts < cutoff:
+            continue
+        kept.append({
+            "gate_name": item.gate_name,
+            "conclusion": item.conclusion,
+            "pr_number": item.pr_number,
+            "head_oid": item.head_oid,
+            "pr_branch": item.pr_branch,
+            "details_url": item.details_url,
+            "completed_at": item.completed_at or _format_iso_utc(ref_now),
+            "source": item.source,
+        })
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "updated_at": _format_iso_utc(ref_now),
+        "window_hours": window_hours,
+        "failures": kept,
+    }
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def analyze_flake_telemetry(
+    open_prs: list[PullRequest],
+    config: GuardianConfig,
+    mq_runs: list[WorkflowRun] | None = None,
+    historical_failures: list[CheckRunFailure] | None = None,
+    generated_at: str | None = None,
+) -> FlakeTelemetryReport:
+    """Detect recurring gate failures across unrelated PRs and recommend P0 quarantine."""
+    threshold = max(2, config.flake_quarantine_threshold)
+    runs_list = mq_runs or []
+    failures = collect_gate_failures(open_prs, runs_list, historical_failures)
+
+    pr_by_number: dict[int, PullRequest] = {pr.number: pr for pr in open_prs}
+    by_gate: dict[str, list[CheckRunFailure]] = {}
+    for item in failures:
+        by_gate.setdefault(item.gate_name, []).append(item)
+
+    records: list[FlakeGateRecord] = []
+    for gate_name, gate_failures in by_gate.items():
+        pr_map: dict[int, PullRequest] = {}
+        mq_fail_count = 0
+        branches: set[str] = set()
+        conclusions: set[str] = set()
+        urls: list[str] = []
+
+        for obs in gate_failures:
+            conclusions.add(obs.conclusion)
+            if obs.details_url and obs.details_url not in urls and len(urls) < 5:
+                urls.append(obs.details_url)
+            if obs.source == "merge_group" or obs.pr_number <= 0:
+                mq_fail_count += 1
+                continue
+            existing = pr_by_number.get(obs.pr_number)
+            if existing is not None:
+                if existing.is_draft:
+                    continue
+                pr_map[obs.pr_number] = existing
+                if existing.head_ref_name:
+                    branches.add(existing.head_ref_name)
+            else:
+                # Historical failure from a PR no longer open.
+                pr_map[obs.pr_number] = PullRequest(
+                    id=f"PR_{obs.pr_number}",
+                    number=obs.pr_number,
+                    title="",
+                    is_draft=False,
+                    base_ref_name=config.base_branch,
+                    head_ref_name=obs.pr_branch or f"pr-{obs.pr_number}",
+                    head_oid=obs.head_oid,
+                    mergeable="UNKNOWN",
+                    merge_state_status="UNKNOWN",
+                )
+                if obs.pr_branch:
+                    branches.add(obs.pr_branch)
+
+        affected_prs = tuple(sorted(pr_map.keys()))
+        unrelated_count = _count_unrelated_pr_lineages([pr_map[num] for num in affected_prs])
+        total_failures = len(gate_failures)
+        quarantine = unrelated_count >= threshold
+
+        if quarantine:
+            severity = "P0"
+            pr_list_str = ", ".join(f"#{n}" for n in affected_prs)
+            reason = (
+                f"Recurring failure across {unrelated_count} unrelated PRs ({pr_list_str}); "
+                f"meets/exceeds P0 quarantine threshold ({threshold})"
+            )
+        elif unrelated_count >= max(2, threshold - 1) or (unrelated_count >= 1 and total_failures >= threshold):
+            severity = "P1"
+            reason = (
+                f"Elevated failure watch ({unrelated_count} unrelated PR lineage(s), "
+                f"{total_failures} total failure(s); quarantine threshold={threshold})"
+            )
+        else:
+            severity = "INFO"
+            reason = f"Isolated failure ({unrelated_count} PR lineage(s), {total_failures} total failure(s))"
+
+        records.append(FlakeGateRecord(
+            gate_name=gate_name,
+            severity=severity,
+            quarantine_recommended=quarantine,
+            unrelated_pr_count=unrelated_count,
+            failure_count=total_failures,
+            merge_group_failure_count=mq_fail_count,
+            affected_prs=affected_prs,
+            affected_branches=tuple(sorted(branches)),
+            conclusions=tuple(sorted(conclusions)),
+            sample_urls=tuple(urls),
+            quarantine_reason=reason,
+        ))
+
+    severity_rank = {"P0": 0, "P1": 1, "INFO": 2}
+    records.sort(key=lambda r: (
+        not r.quarantine_recommended,
+        severity_rank.get(r.severity, 9),
+        -r.unrelated_pr_count,
+        -r.failure_count,
+        r.gate_name,
+    ))
+    quarantined = [r for r in records if r.quarantine_recommended]
+    return FlakeTelemetryReport(
+        repo=config.repo,
+        base_branch=config.base_branch,
+        quarantine_threshold=threshold,
+        scanned_pr_count=len(open_prs),
+        scanned_mq_run_count=len(runs_list),
+        total_gate_failures=len(failures),
+        gates=records,
+        quarantined_gates=quarantined,
+        generated_at=generated_at or _format_iso_utc(_utc_now()),
+    )
+
+
+def flake_report_to_dict(report: FlakeTelemetryReport) -> dict[str, Any]:
+    """Serialize FlakeTelemetryReport into a deterministic JSON-ready dict."""
+    def _rec(r: FlakeGateRecord) -> dict[str, Any]:
+        return {
+            "gate_name": r.gate_name,
+            "severity": r.severity,
+            "quarantine_recommended": r.quarantine_recommended,
+            "unrelated_pr_count": r.unrelated_pr_count,
+            "failure_count": r.failure_count,
+            "merge_group_failure_count": r.merge_group_failure_count,
+            "affected_prs": list(r.affected_prs),
+            "affected_branches": list(r.affected_branches),
+            "conclusions": list(r.conclusions),
+            "sample_urls": list(r.sample_urls),
+            "quarantine_reason": r.quarantine_reason,
+        }
+
+    return {
+        "schema_version": 1,
+        "repo": report.repo,
+        "base_branch": report.base_branch,
+        "generated_at": report.generated_at,
+        "quarantine_threshold": report.quarantine_threshold,
+        "scanned_pr_count": report.scanned_pr_count,
+        "scanned_mq_run_count": report.scanned_mq_run_count,
+        "total_gate_failures": report.total_gate_failures,
+        "p0_quarantine_count": len(report.quarantined_gates),
+        "quarantined_gates": [_rec(r) for r in report.quarantined_gates],
+        "gates": [_rec(r) for r in report.gates],
+    }
+
+
+def render_flake_report_json(report: FlakeTelemetryReport) -> str:
+    """Render structured JSON P0 flake telemetry report."""
+    return json.dumps(flake_report_to_dict(report), indent=2, sort_keys=True) + "\n"
+
+
+def render_flake_report_markdown(report: FlakeTelemetryReport) -> str:
+    """Render structured Markdown P0 flake quarantine report."""
+    lines = [
+        "### Flake Telemetry & Quarantine Report",
+        "",
+        f"- **Threshold (unrelated PRs for P0 quarantine):** {report.quarantine_threshold}",
+        f"- **Gate failures observed:** {report.total_gate_failures}",
+        f"- **P0 quarantine candidates:** {len(report.quarantined_gates)}",
+        "",
+    ]
+
+    if report.quarantined_gates:
+        names = ",".join(r.gate_name for r in report.quarantined_gates)
+        lines.extend([
+            f"<!-- mq-guardian:p0-flakes={names} -->",
+            "#### P0 Quarantine Alerts",
+            "",
+            "| Gate | Severity | Unrelated PRs | Total Failures | Affected PRs | Conclusions | Quarantine Recommendation |",
+            "|------|----------|---------------|----------------|--------------|-------------|---------------------------|",
+        ])
+        for rec in report.quarantined_gates:
+            gate_safe = rec.gate_name.replace("|", "\\|")
+            prs_cell = ", ".join(f"`#{n}`" for n in rec.affected_prs) or "-"
+            concl_cell = ", ".join(rec.conclusions) or "-"
+            reason_safe = rec.quarantine_reason.replace("|", "\\|")
+            lines.append(
+                f"| `{gate_safe}` | **{rec.severity}** | {rec.unrelated_pr_count} | "
+                f"{rec.failure_count} | {prs_cell} | {concl_cell} | {reason_safe} |"
+            )
+        lines.append("")
+
+    if report.gates:
+        lines.extend([
+            "#### Observed Gate Failures",
+            "",
+            "| Gate | Severity | Quarantine | Unrelated PRs | Failures (MQ) | Affected PRs |",
+            "|------|----------|------------|---------------|---------------|--------------|",
+        ])
+        for rec in report.gates:
+            gate_safe = rec.gate_name.replace("|", "\\|")
+            prs_cell = ", ".join(f"`#{n}`" for n in rec.affected_prs) or "-"
+            q_cell = "YES (P0)" if rec.quarantine_recommended else "no"
+            lines.append(
+                f"| `{gate_safe}` | `{rec.severity}` | {q_cell} | {rec.unrelated_pr_count} | "
+                f"{rec.failure_count} ({rec.merge_group_failure_count}) | {prs_cell} |"
+            )
+        lines.append("")
+    else:
+        lines.extend([
+            "No recurring gate failures detected.",
+            "",
+        ])
+
+    return "\n".join(lines)
+
+
 def plan_actions(
     queue_entries: list[QueueEntry],
     open_prs: list[PullRequest],
     merged_base_branches: set[str],
     config: GuardianConfig,
     mq_runs: list[WorkflowRun] | None = None,
+    historical_failures: list[CheckRunFailure] | None = None,
 ) -> GuardianPlan:
-    """Pure decision engine: compute all safe guardian actions from repo state."""
+    """Pure decision engine: compute all safe guardian actions and flake telemetry from repo state."""
     runs_list = mq_runs or []
     plan = GuardianPlan(
         queue_count=len(queue_entries),
         open_pr_count=len(open_prs),
         mq_run_count=len(runs_list),
+        flake_report=analyze_flake_telemetry(
+            open_prs,
+            config,
+            mq_runs=runs_list,
+            historical_failures=historical_failures,
+        ),
     )
 
     sorted_queue = sorted(queue_entries, key=lambda e: e.position)
@@ -499,7 +1025,27 @@ query($owner: String!, $name: String!, $cursor: String) {
           nodes {
             commit {
               oid
-              statusCheckRollup { state }
+              statusCheckRollup {
+                state
+                contexts(first: 50) {
+                  nodes {
+                    __typename
+                    ... on CheckRun {
+                      name
+                      conclusion
+                      status
+                      detailsUrl
+                      completedAt
+                    }
+                    ... on StatusContext {
+                      context
+                      state
+                      targetUrl
+                      createdAt
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -615,11 +1161,19 @@ class GitHubClient:
             conn = data["repository"]["pullRequests"]
             for node in conn["nodes"]:
                 rollup_state: str | None = None
+                failed_checks: tuple[CheckRunFailure, ...] = ()
                 commit_nodes = node.get("commits", {}).get("nodes", [])
                 if commit_nodes:
-                    rollup = commit_nodes[0].get("commit", {}).get("statusCheckRollup")
+                    commit_obj = commit_nodes[0].get("commit") or {}
+                    rollup = commit_obj.get("statusCheckRollup")
                     if rollup:
                         rollup_state = rollup.get("state")
+                    failed_checks = parse_check_contexts(
+                        commit_obj,
+                        pr_number=node["number"],
+                        head_oid=node.get("headRefOid") or commit_obj.get("oid") or "",
+                        pr_branch=node["headRefName"],
+                    )
 
                 tl_events: list[TimelineEvent] = []
                 for ev in node.get("timelineItems", {}).get("nodes", []):
@@ -649,6 +1203,7 @@ class GitHubClient:
                     labels=tuple(l["name"] for l in node.get("labels", {}).get("nodes", [])),
                     comments=tuple(c["body"] for c in node.get("comments", {}).get("nodes", []) if c.get("body")),
                     timeline_events=tuple(tl_events),
+                    failed_checks=failed_checks,
                 ))
 
             page_info = conn["pageInfo"]
@@ -731,7 +1286,7 @@ class GitHubClient:
             "--repo", self.repo,
             "--event", "merge_group",
             "--limit", str(limit),
-            "--json", "databaseId,status,headSha,headBranch,createdAt",
+            "--json", "databaseId,status,conclusion,name,url,headSha,headBranch,createdAt",
         ])
         items = json.loads(raw)
         runs: list[WorkflowRun] = []
@@ -742,6 +1297,9 @@ class GitHubClient:
                 head_sha=item.get("headSha") or "",
                 head_branch=item.get("headBranch") or "",
                 created_at=item.get("createdAt") or "",
+                conclusion=item.get("conclusion") or "",
+                name=item.get("name") or "",
+                url=item.get("url") or "",
             ))
         return runs
 
@@ -828,6 +1386,7 @@ def render_markdown_summary(
 ) -> str:
     """Render a clean Markdown report suitable for terminal or GITHUB_STEP_SUMMARY."""
     mode_label = "APPLY" if apply else "DRY-RUN"
+    p0_count = len(plan.flake_report.quarantined_gates) if plan.flake_report else 0
     lines = [
         f"## Merge-Queue Guardian ({mode_label})",
         "",
@@ -837,6 +1396,7 @@ def render_markdown_summary(
         f"- **merge_group runs scanned:** {plan.mq_run_count}",
         f"- **Actions planned:** {len(plan.actions)}",
         f"- **Retry cap:** {config.max_retries}",
+        f"- **P0 flake quarantine alerts:** {p0_count}",
         "",
     ]
 
@@ -876,6 +1436,9 @@ def render_markdown_summary(
             lines.append(f"| `{sk.rule}` | `#{sk.pr_number}` | {sk.reason.replace('|', '\\|')} |")
         lines.append("")
 
+    if plan.flake_report and plan.flake_report.gates:
+        lines.append(render_flake_report_markdown(plan.flake_report))
+
     return "\n".join(lines)
 
 
@@ -899,6 +1462,8 @@ def _make_pr(
     labels: tuple[str, ...] = (),
     comments: tuple[str, ...] = (),
     timeline_events: tuple[TimelineEvent, ...] = (),
+    failed_checks: tuple[CheckRunFailure, ...] = (),
+    changed_files: tuple[str, ...] = (),
 ) -> PullRequest:
     return PullRequest(
         id=f"PR_{number}",
@@ -916,6 +1481,8 @@ def _make_pr(
         labels=labels,
         comments=comments,
         timeline_events=timeline_events,
+        failed_checks=failed_checks,
+        changed_files=changed_files,
     )
 
 
@@ -1102,6 +1669,270 @@ class GuardianSelfTests(unittest.TestCase):
         self.assertIn("run #9001", md)
         self.assertIn("cancel_orphaned_mq_run", md)
 
+    def test_flake_telemetry_flags_p0_quarantine_across_unrelated_prs(self) -> None:
+        pr1 = _make_pr(
+            801,
+            head_ref_name="feat/audio-dsp",
+            head_oid="1111111111111111111111111111111111111111",
+            rollup_state="FAILURE",
+            changed_files=("crates/sex-acp/src/lib.rs",),
+            failed_checks=(
+                CheckRunFailure("QEMU TLS Exchange Gate", "TIMED_OUT", details_url="https://ci/run/1"),
+            ),
+        )
+        pr2 = _make_pr(
+            802,
+            head_ref_name="feat/font-grid",
+            head_oid="2222222222222222222222222222222222222222",
+            rollup_state="FAILURE",
+            changed_files=("crates/sex-font/src/lib.rs",),
+            failed_checks=(
+                CheckRunFailure("QEMU TLS Exchange Gate", "FAILURE", details_url="https://ci/run/2"),
+            ),
+        )
+        pr3 = _make_pr(
+            803,
+            head_ref_name="feat/a14-pm",
+            head_oid="3333333333333333333333333333333333333333",
+            rollup_state="FAILURE",
+            changed_files=("crates/sex-amd-pm/src/pmc.rs",),
+            failed_checks=(
+                CheckRunFailure("QEMU TLS Exchange Gate", "FAILURE", details_url="https://ci/run/3"),
+            ),
+        )
+        plan = plan_actions([], [pr1, pr2, pr3], set(), self.cfg)
+        self.assertIsNotNone(plan.flake_report)
+        report = plan.flake_report
+        assert report is not None
+        self.assertEqual(len(report.quarantined_gates), 1)
+        rec = report.quarantined_gates[0]
+        self.assertEqual(rec.gate_name, "QEMU TLS Exchange Gate")
+        self.assertEqual(rec.severity, "P0")
+        self.assertTrue(rec.quarantine_recommended)
+        self.assertEqual(rec.unrelated_pr_count, 3)
+        self.assertEqual(rec.affected_prs, (801, 802, 803))
+        self.assertEqual(rec.conclusions, ("FAILURE", "TIMED_OUT"))
+
+        payload = json.loads(render_flake_report_json(report))
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["p0_quarantine_count"], 1)
+        self.assertEqual(payload["quarantined_gates"][0]["gate_name"], "QEMU TLS Exchange Gate")
+
+        md = render_flake_report_markdown(report)
+        self.assertIn("<!-- mq-guardian:p0-flakes=QEMU TLS Exchange Gate -->", md)
+        self.assertIn("#### P0 Quarantine Alerts", md)
+        self.assertIn("`#801`, `#802`, `#803`", md)
+
+    def test_flake_telemetry_dedupes_stacked_and_overlapping_prs(self) -> None:
+        # Three PRs fail the same gate, but PR 812 is stacked on 811 and PR 813 touches the same file as 812 -> 1 lineage!
+        pr1 = _make_pr(
+            811,
+            base_ref_name="master",
+            head_ref_name="feat/tls-base",
+            head_oid="aaaa000000000000000000000000000000000001",
+            changed_files=("crates/sex-tls/src/handshake.rs",),
+            failed_checks=(CheckRunFailure("tls-lifecycle", "FAILURE"),),
+        )
+        pr2 = _make_pr(
+            812,
+            base_ref_name="feat/tls-base",
+            head_ref_name="feat/tls-child",
+            head_oid="bbbb000000000000000000000000000000000002",
+            changed_files=("crates/sex-tls/src/session.rs",),
+            failed_checks=(CheckRunFailure("tls-lifecycle", "FAILURE"),),
+        )
+        pr3 = _make_pr(
+            813,
+            base_ref_name="master",
+            head_ref_name="feat/tls-parallel",
+            head_oid="cccc000000000000000000000000000000000003",
+            changed_files=("crates/sex-tls/src/session.rs",),
+            failed_checks=(CheckRunFailure("tls-lifecycle", "FAILURE"),),
+        )
+        report = analyze_flake_telemetry([pr1, pr2, pr3], self.cfg, generated_at="2026-12-11T00:00:00Z")
+        self.assertEqual(report.quarantined_gates, [])
+        self.assertEqual(len(report.gates), 1)
+        self.assertEqual(report.gates[0].unrelated_pr_count, 1)
+        self.assertFalse(report.gates[0].quarantine_recommended)
+        self.assertEqual(report.gates[0].severity, "P1")
+
+    def test_flake_telemetry_excludes_draft_prs_from_quarantine(self) -> None:
+        pr1 = _make_pr(
+            821,
+            head_ref_name="feat/a",
+            head_oid="1111000000000000000000000000000000000001",
+            failed_checks=(CheckRunFailure("web", "FAILURE"),),
+        )
+        pr2 = _make_pr(
+            822,
+            head_ref_name="feat/b",
+            head_oid="2222000000000000000000000000000000000002",
+            failed_checks=(CheckRunFailure("web", "FAILURE"),),
+        )
+        draft_pr = _make_pr(
+            823,
+            is_draft=True,
+            head_ref_name="wip/broken",
+            head_oid="3333000000000000000000000000000000000003",
+            failed_checks=(CheckRunFailure("web", "FAILURE"),),
+        )
+        report = analyze_flake_telemetry([pr1, pr2, draft_pr], self.cfg)
+        self.assertEqual(report.quarantined_gates, [])
+        self.assertEqual(report.gates[0].unrelated_pr_count, 2)
+        self.assertEqual(report.gates[0].affected_prs, (821, 822))
+        self.assertEqual(report.gates[0].severity, "P1")
+
+    def test_flake_telemetry_merges_merge_group_runs_and_p1_watch(self) -> None:
+        pr1 = _make_pr(
+            831,
+            head_ref_name="feat/one",
+            head_oid="1111111100000000000000000000000000000001",
+            failed_checks=(CheckRunFailure("media", "TIMED_OUT"),),
+        )
+        pr2 = _make_pr(
+            832,
+            head_ref_name="feat/two",
+            head_oid="2222222200000000000000000000000000000002",
+            failed_checks=(CheckRunFailure("media", "FAILURE"),),
+        )
+        mq_runs = [
+            WorkflowRun(
+                database_id=5001,
+                status="completed",
+                head_sha="9999999900000000000000000000000000000009",
+                head_branch="gh-readonly-queue/master/pr-830-abc",
+                created_at="2026-12-11T04:00:00Z",
+                conclusion="failure",
+                name="CI",
+                url="https://github.com/Xaebia/sexos/actions/runs/5001",
+                failed_jobs=("media",),
+            ),
+        ]
+        report = analyze_flake_telemetry([pr1, pr2], self.cfg, mq_runs=mq_runs)
+        self.assertEqual(len(report.gates), 1)
+        rec = report.gates[0]
+        self.assertEqual(rec.gate_name, "media")
+        self.assertEqual(rec.unrelated_pr_count, 2)
+        self.assertEqual(rec.merge_group_failure_count, 1)
+        self.assertEqual(rec.failure_count, 3)
+        self.assertEqual(rec.severity, "P1")
+        self.assertFalse(rec.quarantine_recommended)
+
+    def test_flake_telemetry_parses_graphql_check_contexts(self) -> None:
+        commit_node = {
+            "oid": "abcdef123456",
+            "statusCheckRollup": {
+                "state": "FAILURE",
+                "contexts": {
+                    "nodes": [
+                        {
+                            "__typename": "CheckRun",
+                            "name": "QEMU Browser Gate",
+                            "conclusion": "TIMED_OUT",
+                            "status": "COMPLETED",
+                            "detailsUrl": "https://github.com/Xaebia/sexos/runs/11",
+                            "completedAt": "2026-12-11T05:00:00Z",
+                        },
+                        {
+                            "__typename": "CheckRun",
+                            "name": "host-tests",
+                            "conclusion": "SUCCESS",
+                            "status": "COMPLETED",
+                            "detailsUrl": "https://github.com/Xaebia/sexos/runs/12",
+                            "completedAt": "2026-12-11T05:00:00Z",
+                        },
+                        {
+                            "__typename": "CheckRun",
+                            "name": "cancelled-job",
+                            "conclusion": "CANCELLED",
+                            "status": "COMPLETED",
+                        },
+                        {
+                            "__typename": "StatusContext",
+                            "context": "legacy/hil-smoke",
+                            "state": "ERROR",
+                            "targetUrl": "https://ci.example/99",
+                            "createdAt": "2026-12-11T05:01:00Z",
+                        },
+                        {
+                            "__typename": "StatusContext",
+                            "context": "legacy/lint",
+                            "state": "SUCCESS",
+                        },
+                    ]
+                },
+            },
+        }
+        parsed = parse_check_contexts(commit_node, pr_number=910, head_oid="abcdef123456", pr_branch="feat/x")
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0].gate_name, "QEMU Browser Gate")
+        self.assertEqual(parsed[0].conclusion, "TIMED_OUT")
+        self.assertEqual(parsed[0].pr_number, 910)
+        self.assertEqual(parsed[1].gate_name, "legacy/hil-smoke")
+        self.assertEqual(parsed[1].conclusion, "ERROR")
+
+    def test_flake_telemetry_history_window_persistence_and_expiry(self) -> None:
+        now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        fresh = CheckRunFailure(
+            gate_name="QEMU Clock Gate",
+            conclusion="FAILURE",
+            pr_number=700,
+            head_oid="1111111111111111",
+            pr_branch="feat/old-closed-1",
+            completed_at="2026-12-11T06:00:00Z",
+        )
+        fresh2 = CheckRunFailure(
+            gate_name="QEMU Clock Gate",
+            conclusion="TIMED_OUT",
+            pr_number=701,
+            head_oid="2222222222222222",
+            pr_branch="feat/old-closed-2",
+            completed_at="2026-12-11T08:00:00Z",
+        )
+        stale = CheckRunFailure(
+            gate_name="QEMU Clock Gate",
+            conclusion="FAILURE",
+            pr_number=699,
+            head_oid="0000000000000000",
+            pr_branch="feat/ancient",
+            completed_at="2026-12-09T01:00:00Z",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "flake-state.json"
+            save_flake_history(state_path, [fresh, fresh2, stale], now=now, window_hours=24)
+            loaded = load_flake_history(state_path, now=now, window_hours=24)
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual({f.pr_number for f in loaded}, {700, 701})
+
+            # Combine 2 historical failures with 1 open PR failure -> P0 quarantine!
+            open_pr = _make_pr(
+                702,
+                head_ref_name="feat/live-3",
+                head_oid="3333333333333333",
+                failed_checks=(CheckRunFailure("QEMU Clock Gate", "FAILURE"),),
+            )
+            report = analyze_flake_telemetry([open_pr], self.cfg, historical_failures=loaded)
+            self.assertEqual(len(report.quarantined_gates), 1)
+            self.assertEqual(report.quarantined_gates[0].affected_prs, (700, 701, 702))
+            self.assertEqual(report.quarantined_gates[0].unrelated_pr_count, 3)
+
+    def test_markdown_summary_includes_p0_flake_quarantine_section(self) -> None:
+        prs = [
+            _make_pr(
+                901 + i,
+                head_ref_name=f"feat/indep-{i}",
+                head_oid=f"{i+1}" * 40,
+                failed_checks=(CheckRunFailure("QEMU Audio Gate", "FAILURE"),),
+            )
+            for i in range(3)
+        ]
+        plan = plan_actions([], prs, set(), self.cfg)
+        md = render_markdown_summary(plan, [], self.cfg, apply=False)
+        self.assertIn("P0 flake quarantine alerts:** 1", md)
+        self.assertIn("Flake Telemetry & Quarantine Report", md)
+        self.assertIn("QEMU Audio Gate", md)
+        self.assertIn("<!-- mq-guardian:p0-flakes=QEMU Audio Gate -->", md)
+
 
 def run_self_tests() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(GuardianSelfTests)
@@ -1157,6 +1988,33 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=os.environ.get("GITHUB_STEP_SUMMARY", ""),
         help="Optional path to append Markdown summary (defaults to $GITHUB_STEP_SUMMARY).",
     )
+    parser.add_argument(
+        "--flake-threshold",
+        type=int,
+        default=DEFAULT_FLAKE_QUARANTINE_THRESHOLD,
+        help="Minimum unrelated PRs failing the same gate to flag P0 quarantine (default: 3).",
+    )
+    parser.add_argument(
+        "--flake-window-hours",
+        type=int,
+        default=DEFAULT_FLAKE_WINDOW_HOURS,
+        help="Sliding window in hours for persisted flake history (default: 24).",
+    )
+    parser.add_argument(
+        "--flake-state-file",
+        default="",
+        help="Optional JSON file to persist & merge gate failure telemetry across runs.",
+    )
+    parser.add_argument(
+        "--flake-report-json",
+        default="",
+        help="Optional path to write structured JSON P0 flake telemetry report.",
+    )
+    parser.add_argument(
+        "--flake-report-md",
+        default="",
+        help="Optional path to write Markdown P0 flake telemetry report.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1169,6 +2027,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_retries < 0:
         print("Error: --max-retries must be >= 0", file=sys.stderr)
         return 2
+    if args.flake_threshold < 2:
+        print("Error: --flake-threshold must be >= 2", file=sys.stderr)
+        return 2
+    if args.flake_window_hours < 1:
+        print("Error: --flake-window-hours must be >= 1", file=sys.stderr)
+        return 2
 
     excluded = frozenset(DEFAULT_EXCLUDED_LABELS | {lbl.strip().lower() for lbl in args.exclude_label if lbl.strip()})
     config = GuardianConfig(
@@ -1176,12 +2040,21 @@ def main(argv: list[str] | None = None) -> int:
         base_branch=args.base,
         max_retries=args.max_retries,
         excluded_labels=excluded,
+        flake_quarantine_threshold=args.flake_threshold,
+        flake_window_hours=args.flake_window_hours,
     )
 
     client = GitHubClient(config.repo)
     queue_entries = client.fetch_merge_queue(config.base_branch)
     open_prs = client.fetch_open_prs()
     mq_runs = client.fetch_merge_group_runs(limit=50)
+
+    state_path = Path(args.flake_state_file) if args.flake_state_file else None
+    historical_failures = (
+        load_flake_history(state_path, window_hours=config.flake_window_hours)
+        if state_path is not None
+        else []
+    )
 
     open_heads = {pr.head_ref_name for pr in open_prs}
     candidate_stacked_bases = {
@@ -1191,9 +2064,30 @@ def main(argv: list[str] | None = None) -> int:
     }
     merged_bases = client.find_merged_base_branches(candidate_stacked_bases, config.base_branch)
 
-    plan = plan_actions(queue_entries, open_prs, merged_bases, config, mq_runs=mq_runs)
+    plan = plan_actions(
+        queue_entries,
+        open_prs,
+        merged_bases,
+        config,
+        mq_runs=mq_runs,
+        historical_failures=historical_failures,
+    )
     results = execute_plan(client, plan, apply=args.apply, max_retries=config.max_retries)
     summary = render_markdown_summary(plan, results, config, apply=args.apply)
+
+    if state_path is not None and args.apply:
+        all_failures = collect_gate_failures(open_prs, mq_runs, historical_failures)
+        save_flake_history(state_path, all_failures, window_hours=config.flake_window_hours)
+
+    if plan.flake_report is not None:
+        if args.flake_report_json:
+            out_json = Path(args.flake_report_json)
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            out_json.write_text(render_flake_report_json(plan.flake_report), encoding="utf-8")
+        if args.flake_report_md:
+            out_md = Path(args.flake_report_md)
+            out_md.parent.mkdir(parents=True, exist_ok=True)
+            out_md.write_text(render_flake_report_markdown(plan.flake_report), encoding="utf-8")
 
     print(summary)
     if args.summary_file:

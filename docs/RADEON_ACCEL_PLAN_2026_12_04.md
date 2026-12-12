@@ -19,7 +19,7 @@ never edit the same files. Host gate: `scripts/amd_accel_host_gate.sh`.
 | R3 | GFX ring (legacy CP_RB0 path, F32): ring buffer with rptr/wptr writeback and 256-dword padding, CP_RB0 resume, clear state (GFX 11 context defaults), PM4 builders (WRITE_DATA, SET_*_REG, RELEASE_MEM fence, INDIRECT_BUFFER, ACQUIRE_MEM, DISPATCH_DIRECT), ring test, IB + fence, doorbell or register write pointer | simulated CP consumes PM4 from the ring and IBs, loads clear state, writes fences; ring wrap, RingFull, hung CP | this PR |
 | R4 | SDMA 6.1.1 ring: queue resume, enable/halt, COPY_LINEAR and CONST_FILL (split at 1 GiB), 64-bit FENCE, TRAP, INDIRECT on an 8-dword boundary, ring test | simulated SDMA engine copies and fills memory, writes back a 64-bit byte read pointer | this PR |
 | R5 | MES 11 (scheduler + KIQ pipes) bring-up, SET_HW_RESOURCES(_1), QUERY_SCHEDULER_STATUS; kernel compute queues mapped by MES (ADD_QUEUE map_legacy_kq) after KIQ SET_RESOURCES; compute MQD; dispatch packets | simulated MES runs API frames, KIQ maps the scheduler, an "add one" fake shader runs through a compute IB; old firmware and silent MES refused | this PR |
-| R6 | Satin Radeon back end + Bobbin RDNA 3.5 (gfx1151) code generation | LLVM `--mcpu=gfx1151` disassembler as oracle, like nvdisasm for Ampere | |
+| R6 | Satin Radeon back end + Bobbin RDNA 3.5 (gfx1151) code generation | LLVM `--mcpu=gfx1151` disassembler as oracle, like nvdisasm for Ampere | done |
 | H1 | First run on the A14: PSP census, SMU version, GFX ring fence | A14 | waits for the laptop |
 
 Strix Halo's GC 11.5.1 command processors are F32 (v1 firmware headers), not the RS64 cores of the GC 11.0 dGPUs; the IMU image may come from the platform firmware (PSP is then sent address 0).
@@ -66,6 +66,7 @@ copied. Firmware layouts were checked against the real linux-firmware files.
 | R5: KCQ: KIQ SET_RESOURCES (all queues, unmap latency 0xa), ring i -> pipe i % 4, queue i / 4, doorbell (3 + i) << 1, ADD_QUEUE with map_legacy_kq | `amdgpu_gfx_mes_enable_kcq`, `gfx11_kiq_set_resources`, `amdgpu_gfx_compute_queue_acquire`, `mes_v11_0_map_legacy_queue` | `compute::first_queue`, `ComputeQueue::map` |
 | R5: dispatch: COMPUTE_START/NUM_THREAD/PGM_LO (addr >> 8)/RSRC1-3/USER_DATA, DISPATCH_DIRECT, CS_PARTIAL_FLUSH | `gfx_v9_0_do_edc_gpr_workarounds` pattern (GFX 11 has no in-kernel dispatch) | `compute::emit_dispatch` |
 | Ours (no Linux counterpart): COMPUTE_RESOURCE_LIMITS = 0 and TMPRING_SIZE = 0 (no scratch); `begin` refuses to overwrite unread ring words (Linux trusts its fences); NBIO doorbell aperture / SDMA doorbell range left to the caller (NBIO version known only at H1) | none | `compute::emit_dispatch`, `Ring::begin` |
+| R6: Bobbin RDNA 3.5 (`gfx1151`, Wave32) ISA encoder, LLVM-compatible listing, `COMPUTE_PGM_RSRC1/2/3`, SPIR-V lowering (buffer load/store, int/f32 ALU, workgroup/thread IDs, LDS/barrier, subgroup swizzle, loops/EXEC control flow); Satin Radeon PM4 IB + descriptor + compute ring backend | LLVM `--mcpu=gfx1151` oracle (`llvm-mc`), simulated RDNA 3.5 GPU | `sex-bobbin::gfx1151`, `sex-bobbin::rdna35`, `sex-satin::radeon`, `compute::rsrc` |
 
 Still unknown until the A14 boots (cannot be learned from code): the IP
 discovery segment bases on this exact part, and real PSP/PMFW answer times.

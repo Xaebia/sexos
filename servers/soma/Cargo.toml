@@ -1,0 +1,16 @@
+[package]
+name = "soma"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "SexOS native SOMA daemon: PKU .craft epoch manager, SXP9 IPC, isolated verifier staging compartment, 2-node X9MS cluster sync, and sexacpi thermal-aware nightly Fnords/EGM loop"
+
+[workspace]
+
+[lib]
+name = "soma"
+path = "src/lib.rs"
+
+[[bin]]
+name = "soma"
+path = "src/main.rs"

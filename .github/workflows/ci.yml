@@ -166,6 +166,8 @@ jobs:
       run: bash scripts/laptop_parts_host_gate.sh
     - name: Intel audio DSP lease (sex_pdx::audio_dsp slots, regions, firmware names) on the host
       run: cargo test --locked -p sex-pdx --test audio_dsp
+    - name: Ruffle, the shared context menu (wire, layout, keyboard and pointer navigation) on the host
+      run: cargo test --locked -p sex-pdx --test ruffle
     - name: Driver SDK (Harness), its edu template driver, fuzz hooks and the hardware list on the host
       run: bash scripts/driver_sdk_host_gate.sh
     - name: USB isochronous endpoints and UVC camera detection on the host
@@ -287,7 +289,7 @@ jobs:
         cargo test --locked -p sex-pdx --test speech_voice
         cargo test --locked -p sex-pdx --test a11y
     - name: Screen sharing wire, picker layout, bank and Shell custody on the host
-      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes
+      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes && cargo test --locked -p sex-pdx --test launcher_present
     - name: Tatami settings pages and pointer settings wire on the host
       run: cargo test --locked -p settings && cargo test --locked -p sex-pdx --test pointer_settings
     - name: Denim page compression (compressed RAM codec)
@@ -718,11 +720,13 @@ jobs:
     - name: Compose the Ultralight image
       run: python3 scripts/compose_edition.py ultralight --out "$RUNNER_TEMP/editions/ultralight" --iso
     - name: Ultralight boots to the desktop with 2 GiB of RAM
-      run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --sizes 2G --panels '' --out "$RUNNER_TEMP/editions/ram"
+      run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --sizes 2G --panels '' --memory --out "$RUNNER_TEMP/editions/ram"
+    - name: The launcher shows only the programs a machine has
+      run: python3 scripts/edition_launcher_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --programs "$RUNNER_TEMP/editions/ultralight/iso_root/programs" --out "$RUNNER_TEMP/editions/launcher"
     - name: Compose the Server image
       run: python3 scripts/compose_edition.py server --out "$RUNNER_TEMP/editions/server" --iso
     - name: Server boots to its console with 1 GiB of RAM
-      run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/server/sexos-server.iso" --sizes 1G --panels '' --out "$RUNNER_TEMP/editions/ram-server"
+      run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/server/sexos-server.iso" --sizes 1G --panels '' --memory --out "$RUNNER_TEMP/editions/ram-server"
     - uses: actions/upload-artifact@v4
       if: ${{ !cancelled() }}
       with:
@@ -1100,6 +1104,11 @@ jobs:
       run: |
         bash scripts/ci/apt_install.sh ffmpeg python3-pil
         bash scripts/media_source_host_gate.sh
+    - name: Stream Tube builds against this FFmpeg (needs the MPEG-TS demuxer for live video)
+      run: |
+        nm -A target/ffmpeg/lib/libavformat.a 2>/dev/null | grep -q ' [DR] ff_mpegts_demuxer$' || { echo "FFmpeg was built without the mpegts demuxer" >&2; exit 1; }
+        sh apps/streamtube/build.sh . "$RUNNER_TEMP/streamtube"
+        ls -l "$RUNNER_TEMP/streamtube/x86_64-sex-app/release/streamtube"
     - uses: ./.github/actions/image
     - name: Progressive playback and Range seek
       run: |
@@ -1510,6 +1519,10 @@ jobs:
       run: |
         truncate -s 256M "$RUNNER_TEMP/decor-source.img"
         python3 scripts/window_decorations_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/decor-source.img" --out "$RUNNER_TEMP/sexos-desktop/decorations"
+    - name: Ruffle context menu (desktop right-click, hover, arrows, Esc, Menu key, Shift+F10, a row chosen)
+      run: |
+        truncate -s 256M "$RUNNER_TEMP/ruffle-source.img"
+        python3 scripts/ruffle_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/ruffle-source.img" --out "$RUNNER_TEMP/sexos-desktop/ruffle"
     - name: Program tray items (a menu row reaches the program) and a notification's inline reply
       run: |
         truncate -s 256M "$RUNNER_TEMP/tray-items-source.img"

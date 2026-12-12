@@ -6,7 +6,7 @@
 # assembly is built too and chosen at run time from CPUID and XCR0 (the kernel saves
 # AVX state per task since #408). AVX-512 stays off: the kernel does not enable its
 # state (#427) until the FPU save area moves to its own heap block.
-# Formats: MP4/MOV, Matroska/WebM, Ogg, MP3, ADTS AAC, FLAC and WAV; video H.264,
+# Formats: MP4/MOV, Matroska/WebM, Ogg, MP3, ADTS AAC, FLAC, WAV and MPEG-TS (live HLS); video H.264,
 # HEVC, VP8, VP9, MPEG-4 Part 2 and AV1 (dav1d, scripts/build_dav1d.sh; AVIF pictures
 # come through the MP4 demuxer); audio AAC, MP3, Opus, Vorbis, FLAC and PCM; plus
 # libswscale and libswresample. Moan export always enables PCM/FLAC and Shine MP3
@@ -31,6 +31,9 @@
 #                      scripts/build_x264.sh; this profile's FFmpeg is therefore GPL),
 #                      Opus and AAC encoders, WebM and MP4 muxers
 set -euo pipefail
+# Edit a file in place with any sed (BSD sed on the Mac reads `-i 's/...'` as a backup
+# suffix and fails with "undefined label").
+sed_in_place() { sed "$1" "$2" > "$2.sedtmp" && mv "$2.sedtmp" "$2"; }
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 FFMPEG_TAG=${FFMPEG_TAG:-n7.1.2}
@@ -78,7 +81,7 @@ MUSL_INCLUDE=$MUSL_INCLUDE bash "$ROOT/scripts/build_dav1d.sh"
 MUSL_INCLUDE=$MUSL_INCLUDE bash "$ROOT/scripts/build_shine.sh"
 SHINE=$ROOT/target/shine
 DAV1D=$ROOT/target/dav1d
-sed -i 's/ -pthread -ldl$//' "$DAV1D/lib/pkgconfig/dav1d.pc"
+sed_in_place 's/ -pthread -ldl$//' "$DAV1D/lib/pkgconfig/dav1d.pc"
 PKG_LIBDIR=$DAV1D/lib/pkgconfig
 if [[ $FFMPEG_RECORDING == 2 ]]; then
   MUSL_INCLUDE=$MUSL_INCLUDE bash "$ROOT/scripts/build_libvpx.sh"
@@ -111,7 +114,7 @@ PKG_CONFIG_LIBDIR="$PKG_LIBDIR:$SHINE/lib/pkgconfig" PKG_CONFIG_PATH= "$FFMPEG_S
   --disable-network --disable-programs --disable-doc --disable-avdevice --disable-avfilter \
   --enable-static --disable-shared --enable-swscale --enable-swresample --enable-libdav1d --enable-libshine \
   --enable-encoder=pcm_s16le,flac,libshine --enable-muxer=wav,flac,mp3 \
-  --enable-demuxer=mov,matroska,ogg,mp3,aac,flac,wav \
+  --enable-demuxer=mov,matroska,ogg,mp3,aac,flac,wav,mpegts \
   --enable-decoder=h264,hevc,vp8,vp9,mpeg4,aac,aac_fixed,mp3,mp3float,opus,vorbis,flac,pcm_s16le,pcm_f32le,libdav1d \
   --enable-parser=h264,hevc,vp8,vp9,mpeg4video,aac,mpegaudio,opus,vorbis,flac,av1 \
   --enable-bsf=vp9_superframe_split \
@@ -127,12 +130,12 @@ OFF="ACCESS FCNTL GETAUXVAL GETHRTIME GETOPT GETRUSAGE GETTIMEOFDAY GLOB ISATTY 
 ON="ATANF ATAN2F CBRT CBRTF COPYSIGN COSF ERF EXP2 EXP2F EXPF HYPOT ISFINITE ISINF ISNAN LDEXPF
  LLRINT LLRINTF LOG2 LOG2F LOG10F LRINT LRINTF POWF RINT ROUND ROUNDF SINF TRUNC TRUNCF"
 for f in $OFF; do
-  sed -i "s/^#define HAVE_$f 1$/#define HAVE_$f 0/" config.h
-  sed -i "s/^HAVE_$f=yes/!HAVE_$f=yes/" ffbuild/config.mak
+  sed_in_place "s/^#define HAVE_$f 1$/#define HAVE_$f 0/" config.h
+  sed_in_place "s/^HAVE_$f=yes/!HAVE_$f=yes/" ffbuild/config.mak
 done
 for f in $ON; do
-  sed -i "s/^#define HAVE_$f 0$/#define HAVE_$f 1/" config.h
-  sed -i "s/^!HAVE_$f=yes/HAVE_$f=yes/" ffbuild/config.mak
+  sed_in_place "s/^#define HAVE_$f 0$/#define HAVE_$f 1/" config.h
+  sed_in_place "s/^!HAVE_$f=yes/HAVE_$f=yes/" ffbuild/config.mak
 done
 
 make -j"$(nproc)" >make.log
