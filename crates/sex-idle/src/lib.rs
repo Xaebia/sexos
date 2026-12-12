@@ -170,6 +170,26 @@ mod tests {
         assert_eq!(h2.typical_us(), Some(100));
     }
 
+    #[test]
+    fn tigerlake_fallback_table_picks_c6_c8_c10() {
+        let mut t = Table::new();
+        assert!(t.add(State { kind: 2, hint: 0x20, latency_us: 85 }));
+        assert!(t.add(State { kind: 3, hint: 0x40, latency_us: 200 }));
+        assert!(t.add(State { kind: 3, hint: 0x60, latency_us: 230 }));
+        assert_eq!(t.states().iter().map(|s| s.hint).collect::<heapless_vec::V>(), heapless_vec::V::of(&[0x20, 0x40, 0x60]));
+        let h = History::new();
+        // Balanced profile limit (500 us): 1 ms tick enters C10 (residency 460 us).
+        assert_eq!(choose(&t, &h, 1000, 500), Some(2));
+        // 420 us left: C8 (residency 400 us) fits, C10 (460 us) does not.
+        assert_eq!(choose(&t, &h, 420, 500), Some(1));
+        // 200 us left: C6 (residency 170 us) fits, C8 (400 us) does not.
+        assert_eq!(choose(&t, &h, 200, 500), Some(0));
+        // 100 us left: HLT.
+        assert_eq!(choose(&t, &h, 100, 500), None);
+        // Performance profile limit (100 us): caps at C6 (85 us) even with 1 ms ahead.
+        assert_eq!(choose(&t, &h, 1000, 100), Some(0));
+    }
+
     /// A fixed-size vector for comparing without alloc.
     mod heapless_vec {
         #[derive(Debug, PartialEq, Eq, Default)]

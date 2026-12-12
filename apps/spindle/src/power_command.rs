@@ -108,7 +108,8 @@ pub fn power_command(sb: &mut Scrollback) {
         }
     }
 
-    // Surface latest AWCC fan RPMs, temperatures, and thermal profile from sexacpi.
+    // Surface latest C-state residency and AWCC fan/temp readings from the kernel/sexacpi log.
+    crate::hw_command::newest(b"[acpi.idle.residency]", sb);
     let before = sb.total_lines;
     crate::hw_command::newest(b"[sexacpi.awcc]", sb);
     crate::hw_command::newest(b"[sexacpi.awcc.reading]", sb);
