@@ -223,7 +223,7 @@
       "name": "pr-1466",
       "pr": 1466,
       "check": "scripts/x17/checks/pr-1466.toml",
-      "head": "0f1397673bc280b374496c99ae839d75953879db",
+      "head": "9e7d54b3d1f11b30e4e4b8c80d50fa4335f4367c",
       "commits": 0,
       "skipped": 0,
       "result": "in",
