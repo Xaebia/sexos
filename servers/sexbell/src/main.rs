@@ -514,46 +514,6 @@ fn derive_lane_first_proof(urgency_hint: u8) -> (u8, u8, Option<&'static str>) {
     }
 }
 
-/// Bell Bridge status stub proof gate (Phase 1 of BELL_BRIDGE_APP_LAUNCH_PLAN_V1).
-/// Emits marker-only proof that Bell Bridge is present but inert: no IPC,
-/// no launch, no focus, no renderer integration.
-const BELL_BRIDGE_STUB_PROOF_ENABLED: bool =
-    option_env!("SEXOS_BELL_BRIDGE_STUB_PROOF").is_some();
-static mut BELL_BRIDGE_STUB_PROOF_DONE: bool = false;
-
-/// Bell Bridge status stub: marker-only proof (Phase 1).
-/// No IPC, no opcodes, no launch, no focus, no render changes.
-unsafe fn maybe_run_bell_bridge_status_stub() {
-    if !BELL_BRIDGE_STUB_PROOF_ENABLED || BELL_BRIDGE_STUB_PROOF_DONE { return; }
-    serial_println!("[bell.bridge.status.stub] phase=1 ipc=0 launch=0 focus=0 render=0");
-    serial_println!("[bell.bridge.status.ready] ok=1");
-    BELL_BRIDGE_STUB_PROOF_DONE = true;
-}
-
-/// One-shot proof that the LANE_* rename preserved ordinal order (lowest
-/// ordinal still evicts first in find_lowest_priority_index). Emitted once
-/// at boot behind a proof flag so it doesn't spam every run.
-const BELL_LANE_RENAME_PROOF_ENABLED: bool =
-    option_env!("SEXOS_BELL_LANE_RENAME_PROOF").is_some();
-
-unsafe fn maybe_run_bell_lane_rename_proof() {
-    if !BELL_LANE_RENAME_PROOF_ENABLED { return; }
-    serial_println!("[bell.lane.rename] old=0 new=LATER ordinal=0");
-    serial_println!("[bell.lane.rename] old=1 new=PROJECT ordinal=1");
-    serial_println!("[bell.lane.rename] old=2 new=SOON ordinal=2");
-    serial_println!("[bell.lane.rename] old=3 new=SYSTEM ordinal=3");
-    serial_println!("[bell.lane.rename] old=4 new=NOW ordinal=4");
-    serial_println!("[bell.lane.rename] old=5 new=RESERVED_5 ordinal=5");
-    serial_println!(
-        "[bell.lane.rename.done] ok=1 order_preserved={}",
-        (LANE_LATER < LANE_PROJECT) as u8
-            & (LANE_PROJECT < LANE_SOON) as u8
-            & (LANE_SOON < LANE_SYSTEM) as u8
-            & (LANE_SYSTEM < LANE_NOW) as u8
-            & (LANE_NOW < LANE_RESERVED_5) as u8
-    );
-}
-
 /// Rebuild the bounded ring in arrival order; no dead sender callback remains.
 unsafe fn retire_app_resources(target:u32)->usize {
     let old=BELL_QUEUE.entries;
@@ -593,12 +553,6 @@ pub extern "C" fn _start() -> ! {
     let restarts = sex_pdx::crash_log::restarts();
     if restarts == 0 { paging_probe::run(); } else { serial_println!("[sexbell.restarted] restarts={}", restarts); }
     sound::init();
-
-    // ── Bell Bridge status stub (Phase 1): marker-only, no IPC ──
-    unsafe { maybe_run_bell_bridge_status_stub(); }
-
-    // ── Lane rename proof (F.1): confirms ordinal order unchanged ──
-    unsafe { maybe_run_bell_lane_rename_proof(); }
 
     // ── Demo self-notify (V1): push one notification to exercise Bell→SilkBar→sexdisplay pipe ──
     // caller_pd=0 marks internal Bell event. No sender validation needed for self-generated events.
