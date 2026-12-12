@@ -1,0 +1,2 @@
+change = 129
+reason = "PR 1300 (written before the kernel-mode ceiling existed): kernel ACPI logs raw _CST entries, drops the 1000 us _CST filter and samples per-core residency MSRs 0x3FC-0x3FE in the idle path. Idle-state selection and its MSR reads run in kernel mode. Measured: kernel-mode code +129 on top of PR 1291."
