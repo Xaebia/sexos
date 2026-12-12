@@ -10,6 +10,7 @@ name = "polyamour"
 path = "src/main.rs"
 
 [dependencies]
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 sex-3d = { path = "../../crates/sex-3d" }
 sex-office = { path = "../../crates/sex-office" }
 sex-icons = { path = "../../crates/sex-icons" }
