@@ -446,12 +446,22 @@ pub extern "C" fn _start() -> ! {
         }
         poll_pointer_reports();
         let queued = unsafe { (*core::ptr::addr_of!(KEYBOARD_OUTBOX)).len > 0 || (*core::ptr::addr_of!(POINTER_OUTBOX)).len > 0 };
-        // Long waits only when nothing can be missed: an interrupt taken by a sleep in
-        // this pass may be for an undrained event, and the network's transmit ring
-        // (USB Ethernet) has no wake of its own.
+        // Park until an xHCI MSI/MSI-X interrupt or PDX message arrives when idle.
+        // Devices with un-notified shared-memory rings (UVC, BT, Ethernet, audio) or
+        // a settled Thunderbolt NHI use a coarse 64-tick wait (~15.6 Hz).
         let slept = crate::xhci::SLEPT.swap(false, core::sync::atomic::Ordering::Relaxed);
-        let quiet = irq && !queued && !usb.changed && !slept && !usb.ether_active() && !usb.bt_hid_active() && !usb.uvc_active();
-        if !busy { let _ = sex_pdx::sys_wait_self_ticks(if quiet { 32 } else { 1 }); }
+        let bolt_active = bolt.as_ref().is_some_and(|b| b.active());
+        let quiet = irq && !queued && !usb.changed && !slept && !bolt_active && !usb.ether_active() && !usb.bt_hid_active() && !usb.uvc_active();
+        if !busy {
+            if quiet {
+                usb.ack_interrupts();
+                if usb.drain_events(64) { continue; }
+                let slow_poll = usb.needs_slow_poll() || bolt.as_ref().is_some_and(|b| b.ready());
+                if slow_poll { let _ = sex_pdx::sys_wait_self_ticks(64); } else { sex_pdx::sys_wait_self(); }
+            } else {
+                let _ = sex_pdx::sys_wait_self_ticks(1);
+            }
+        }
     }
 }
 

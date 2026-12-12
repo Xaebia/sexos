@@ -237,8 +237,11 @@ const FULL: u32 = 1; const LOW: u32 = 2; const HIGH: u32 = 3; const SUPER: u32 =
 fn speed_name(s: u32) -> &'static str { match s { FULL => "full", LOW => "low", HIGH => "high", SUPER => "super", 5 => "super_plus", _ => "unknown" } }
 
 impl Usb {
-    /// A USB Ethernet adapter is up (its transmit ring has no wake of its own).
-    pub fn ether_active(&self) -> bool { self.ether.is_some() }
+    /// True when an attached device communicates over a shared-memory ring without a
+    /// PDX wake (UVC command mailbox, BT HCI TX ring, USB Ethernet TX ring, or USB audio).
+    pub fn needs_slow_poll(&self) -> bool {
+        self.uvc.is_some() || self.bt.is_some() || self.ether.is_some() || self.audio.is_some() || self.mic.is_some()
+    }
     pub fn new(x: Xhci) -> Usb {
         Usb { x, ctl: 0, controllers: 1, parked: [None, None, None, None], dev: [Device::empty(); MAX_DEVICES], slot_dev: [[0; 256]; MAX_CTL], root_pending: [0; MAX_CTL], sent_keys: 0,
             sent_modifiers: 0, stats: Stats::default(), bounce: (0, 0), disks: [0; sex_pdx::usb_disk::MAX_DISKS as usize],
@@ -272,14 +275,29 @@ impl Usb {
         self.x.ports + self.parked.iter().flatten().map(|x| x.ports).sum::<u32>()
     }
 
+    /// Acknowledge xHCI interrupts on every controller so edge-triggered MSI/MSI-X
+    /// continues firing cleanly on every new event.
+    pub fn ack_interrupts(&mut self) {
+        for c in 0..self.controllers {
+            self.select(c);
+            self.x.ack_interrupt();
+        }
+    }
+
     /// Handles up to `max` events from each controller. True if any came.
     pub fn drain_events(&mut self, max: usize) -> bool {
         let mut any = false;
         for c in 0..self.controllers {
+            let mut ctl_any = false;
             for _ in 0..max {
                 self.select(c);
                 let Some(e) = self.x.event() else { break };
                 self.event(e);
+                ctl_any = true;
+            }
+            if ctl_any {
+                self.select(c);
+                self.x.ack_interrupt();
                 any = true;
             }
         }

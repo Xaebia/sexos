@@ -231,6 +231,11 @@ impl Usb {
         moved
     }
 
+    /// True while a USB Ethernet adapter has transmit transfers in flight.
+    pub fn ether_active(&self) -> bool {
+        self.ether.as_ref().is_some_and(|e| e.tx_in_flight > 0)
+    }
+
     /// The adapter's device left.
     pub(super) fn ether_gone(&mut self, i: usize) {
         if self.ether.is_some_and(|a| a.dev == i) {
