@@ -195,12 +195,17 @@ impl Fetch {
         self.net_epoch = net_epoch();
         if sex_pdx::pdx_call_checked(sex_pdx::SLOT_NET, w::OP, w::request(self.seq, kind), value, 0).is_ok() { self.sent = true; self.to_files = false; self.sent_at = sex_pdx::get_ticks(); }
     }
+    /// Ticks until `FETCH` next needs a turn, or `None` when idle.
+    pub fn next_wait_ms(&self, now: u64) -> Option<u64> {
+        if self.phase == Phase::Idle { return None; }
+        if self.sent { return Some(4); }
+        Some(self.next_at.saturating_sub(now).clamp(1, 4))
+    }
     /// A call Network or Files took before it restarted (or was hot-swapped) gets no answer:
     /// give up on it (and on one that has gone unanswered far past the download's deadline),
     /// so a lost reply never holds `fetch` busy until the next boot.
-    fn lost_call(&mut self, sb: &mut Scrollback) -> bool {
+    fn lost_call(&mut self, sb: &mut Scrollback, now: u64) -> bool {
         if !self.sent { return false; }
-        let now = sex_pdx::get_ticks();
         let current = epoch_of(if self.to_files { sex_pdx::SLOT_STORAGE } else { sex_pdx::SLOT_NET });
         let restarted = self.net_epoch != 0 && current != 0 && current != self.net_epoch;
         if !restarted && now < self.deadline.max(self.sent_at) + 10_000 { return false; }
@@ -223,10 +228,9 @@ impl Fetch {
         if sex_pdx::pdx_call_checked(sex_pdx::SLOT_STORAGE, fs::OP, a[0], a[1], a[2]).is_ok() { self.sent = true; self.to_files = true; self.sent_at = sex_pdx::get_ticks(); }
     }
     /// Sends the next request when one is due.
-    pub fn step(&mut self, sb: &mut Scrollback, region_busy: bool) -> bool {
-        if self.lost_call(sb) { return true; }
+    pub fn step(&mut self, sb: &mut Scrollback, region_busy: bool, now: u64) -> bool {
+        if self.lost_call(sb, now) { return true; }
         if self.phase == Phase::Idle || self.sent { return false; }
-        let now = sex_pdx::get_ticks();
         if now < self.next_at { return false; }
         if now > self.deadline && self.phase != Phase::Close {
             if self.in_body { self.cut_off(sb, "timed out"); } else { self.fail(sb, "timed out"); }

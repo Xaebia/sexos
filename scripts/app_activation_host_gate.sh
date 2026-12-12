@@ -59,8 +59,8 @@ from pathlib import Path
 import sys
 s=(Path(sys.argv[1])/'apps/spindle/src/main.rs').read_text()
 assert 'DISPLAY_IO.poll(128,' in s
-assert 'registration_pending || presentation_pending || storage_owner!=0 || unsafe{DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy()}' in s
-assert s.index('NETWORK_PROBE.advance(sex_pdx::get_ticks())')<s.index('let msg=if registration_pending')
+assert 'if registration_pending || presentation_pending || storage_owner != 0\n            || unsafe { DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy() }' in s  # busy work keeps a 2-tick wait
+assert s.index('NETWORK_PROBE.advance(now)')<s.index('let msg = if let Some(wait) = wait_ticks')
 assert 'if msg.type_id==1 && msg.caller_pd==13' in s
 assert s.index('NETWORK_PROBE.close()')<s.index('"[app.close.accepted]')
 assert 'if presentation_pending && !unsafe{DISPLAY_IO.pending()}' in s
