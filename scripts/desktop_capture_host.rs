@@ -407,7 +407,7 @@ fn run_with(
         None => client.start(b"screen.png", &mut sb),
     }
     for _ in 0..5000 {
-        client.step(&mut sb, true);
+        client.step(&mut sb, true, get_ticks());
         while let Some((slot, op, a)) = WORLD.with(|w| w.borrow_mut().calls.pop_front()) {
             if slot == SLOT_DISPLAY {
                 if restart_before_ack && a[0] == c::RELEASE {
@@ -543,14 +543,14 @@ fn client_waiting_for_stat() -> (
     let mut sb = Scrollback::default();
     let l = live();
     client.start(b"cancel.png", &mut sb);
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     let (_, _, a) = WORLD.with(|w| w.borrow_mut().calls.pop_front()).unwrap();
     assert!(display.request(msg(12, 12, a[0], a[1] as u32), &l, 1, 2, 1));
     display.published(1, 2, 1, &[0x123456, 0xabcdef], 0);
     display.poll();
     let (caller, word) = WORLD.with(|w| w.borrow_mut().replies.pop_front()).unwrap();
     assert!(client.receive(caller, word, &mut sb));
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     let (_, _, a) = WORLD.with(|w| w.borrow_mut().calls.pop_front()).unwrap();
     let request = fs::Request::decode(a[0], a[1], a[2]).unwrap();
     assert_eq!(request.kind, fs::STAT);
@@ -562,7 +562,7 @@ fn cancellation_scrubs_promptly_but_fences_pending_file_buffer() {
     let (mut client, mut display, mut sb, l, request) = client_waiting_for_stat();
     client.cancel(&mut sb);
     assert!(client.busy());
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     let (_, _, a) = WORLD.with(|w| w.borrow_mut().calls.pop_front()).unwrap();
     assert_eq!(a[0], c::RELEASE);
     display.request(msg(12, 12, a[0], a[1] as u32), &l, 2, 2, 1);
@@ -583,9 +583,9 @@ fn cancellation_scrubs_promptly_but_fences_pending_file_buffer() {
 fn file_timeout_fences_buffer_and_revokes_frame() {
     let (mut client, mut display, mut sb, l, request) = client_waiting_for_stat();
     WORLD.with(|w| w.borrow_mut().ticks = 20_000);
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     assert!(client.busy());
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     let (_, _, a) = WORLD.with(|w| w.borrow_mut().calls.pop_front()).unwrap();
     display.request(msg(12, 12, a[0], a[1] as u32), &l, 20_000, 2, 1);
     erased();
@@ -603,10 +603,10 @@ fn old_ready_receipt_cannot_release_cancelled_lease() {
     let mut client = client::Capture::new();
     let mut sb = Scrollback::default();
     client.start(b"cancel.png", &mut sb);
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     WORLD.with(|w| w.borrow_mut().calls.clear());
     client.cancel(&mut sb);
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     client.receive(1, c::reply(1, c::OK, c::BEGIN), &mut sb);
     assert!(
         client.busy(),
@@ -635,12 +635,12 @@ fn abandoned_timeout_receipt_not_delivered_to_new_incarnation() {
 fn file_create_error_invalidates_capture_and_never_saves() {
     let (mut client, mut display, mut sb, l, stat) = client_waiting_for_stat();
     client.receive(11, fs::reply(stat.seq, fs::NOT_FOUND, 0), &mut sb);
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     let (_, _, a) = WORLD.with(|w| w.borrow_mut().calls.pop_front()).unwrap();
     let create = fs::Request::decode(a[0], a[1], a[2]).unwrap();
     assert_eq!(create.kind, fs::CREATE);
     client.receive(11, fs::reply(create.seq, fs::NO_SPACE, 0), &mut sb);
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     let (_, _, a) = WORLD.with(|w| w.borrow_mut().calls.pop_front()).unwrap();
     display.request(msg(12, 12, a[0], a[1] as u32), &l, 2, 2, 1);
     erased();
@@ -653,11 +653,11 @@ fn file_create_error_invalidates_capture_and_never_saves() {
 fn revoked_frame_at_png_eof_never_reaches_sync() {
     let (mut client, mut display, mut sb, mut l, stat) = client_waiting_for_stat();
     client.receive(11, fs::reply(stat.seq, fs::NOT_FOUND, 0), &mut sb);
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     let (_, _, a) = WORLD.with(|w| w.borrow_mut().calls.pop_front()).unwrap();
     let create = fs::Request::decode(a[0], a[1], a[2]).unwrap();
     client.receive(11, fs::reply(create.seq, fs::OK, 0), &mut sb);
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     let (_, _, a) = WORLD.with(|w| w.borrow_mut().calls.pop_front()).unwrap();
     let write = fs::Request::decode(a[0], a[1], a[2]).unwrap();
     client.receive(
@@ -665,7 +665,7 @@ fn revoked_frame_at_png_eof_never_reaches_sync() {
         fs::reply(write.seq, fs::OK, write.length as u32),
         &mut sb,
     );
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     assert!(
         WORLD.with(|w| w.borrow().calls.is_empty()),
         "EOF should stage sync on the next turn"
@@ -673,7 +673,7 @@ fn revoked_frame_at_png_eof_never_reaches_sync() {
     l.phase = surface_lifecycle::Phase::Prepared;
     display.reconcile(&l, 2);
     erased();
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     assert!(
         WORLD.with(|w| w.borrow().calls.is_empty()),
         "revoked frame reached file sync"
@@ -727,7 +727,7 @@ fn new_person_action_binds_new_display_epoch() {
     let mut client = client::Capture::new();
     let mut sb = Scrollback::default();
     client.start(b"new.png", &mut sb);
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     let (_, _, a) = WORLD.with(|w| w.borrow_mut().calls.pop_front()).unwrap();
     assert_eq!(a[2], 2);
 }
@@ -816,7 +816,7 @@ fn long_valid_capture_path_keeps_diagnostics_bounded() {
 fn destination_created_after_stat_is_never_replaced() {
     let (mut client, mut display, mut sb, l, stat) = client_waiting_for_stat();
     client.receive(11, fs::reply(stat.seq, fs::NOT_FOUND, 0), &mut sb);
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     let (_, _, a) = WORLD.with(|w| w.borrow_mut().calls.pop_front()).unwrap();
     let create = fs::Request::decode(a[0], a[1], a[2]).unwrap();
     assert_eq!(create.kind, fs::CREATE);
@@ -833,7 +833,7 @@ fn destination_created_after_stat_is_never_replaced() {
     );
     // Another Files client creates this final path after our NOT_FOUND result.
     client.receive(11, fs::reply(create.seq, fs::EXISTS, 0), &mut sb);
-    client.step(&mut sb, true);
+    client.step(&mut sb, true, get_ticks());
     let (slot, _, a) = WORLD.with(|w| w.borrow_mut().calls.pop_front()).unwrap();
     assert_eq!(
         slot, SLOT_DISPLAY,
