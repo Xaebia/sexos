@@ -290,6 +290,9 @@ fn main() {
     let mut last_ws = String::from("Layout");
     // A Ctrl+left press stands in for the middle button until it is released.
     let mut emulated_middle = false;
+    // The pointer menu showing in Ruffle: its token, the operators its rows run,
+    // and the menu itself in case Ruffle refuses it.
+    let mut ruffle: Option<(u32, Vec<polyamour::ui::Op>, polyamour::ui::Popup)> = None;
     // Every frame repaints the whole window, so take the page without having
     // the last frame copied in first (`frame`, not `pixels`).
     let show = |app: &App, window: &mut sex_std::sex_app::Window| {
@@ -405,6 +408,30 @@ fn main() {
                     Kind::Leave => continue,
                 })
             }
+            Some(Event::Menu(e)) => {
+                use sex_std::sex_app::menu::Event as M;
+                if ruffle.as_ref().is_some_and(|r: &(u32, Vec<polyamour::ui::Op>, polyamour::ui::Popup)| r.0 == e.token()) {
+                    let (_, ops, popup) = ruffle.take().unwrap();
+                    match e {
+                        M::Chosen { id, .. } => {
+                            if let Some(op) = ops.get((id as usize).wrapping_sub(1)) {
+                                sex_std::sex_pdx::serial_record!("[polyamour.menu] via=ruffle chose={}", op.id);
+                                app.doc.queue.push(op.clone());
+                            }
+                            Some(Input::Tick)
+                        }
+                        M::Dismissed { .. } => None,
+                        M::Refused { .. } => {
+                            sex_std::sex_pdx::serial_record!("[polyamour.menu] via=ruffle refused=1 fallback=own");
+                            app.restore_menu(popup);
+                            show(&app, window);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
             Some(_) => None,
         };
         if let Some(input) = input {
@@ -416,6 +443,22 @@ fn main() {
                 show(&app, window);
             }
             shown = now;
+            // A pointer menu (right-click, Shift+A, ...) opens as the system's
+            // context menu; Polyamour draws its own only when Ruffle cannot.
+            if let Some(p) = app.take_pointer_menu() {
+                match polyamour::ruffle_menu::build(&p) {
+                    Some((mut m, ops)) => {
+                        let (mx, my) = app.ui.mouse;
+                        m.anchor = sex_std::sex_app::menu::Anchor::point(mx, my);
+                        let token = sex_std::sex_app::menu::show(&mut m);
+                        sex_std::sex_pdx::serial_record!("[polyamour.menu] via=ruffle title={} rows={} token={}", p.title, m.count, token);
+                        if token != 0 { ruffle = Some((token, ops, p)); } else { app.restore_menu(p); }
+                    }
+                    None => app.restore_menu(p),
+                }
+                show(&app, window);
+                shown = app.painter.digest();
+            }
             for op in app.op_log.drain(..) {
                 sex_std::sex_pdx::serial_record!("[polyamour.op] {}", op);
             }
