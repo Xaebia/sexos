@@ -12,6 +12,7 @@ sex-font = { path = "../sex-font" }
 sex-image = { path = "../sex-image" }
 sex-canvas = { path = "../sex-canvas" }
 sex-js = { path = "../sex-js" }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
 sex-fetch = { path = "../sex-fetch" }
 libm = "0.2"
 
