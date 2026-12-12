@@ -36,7 +36,6 @@ tick: state.begin_dispatch state.exit state.cancel_dispatch state.attach state.b
 admit: Admission::NotRunnable state.try_admit Admission::Published Admission::Published Admission::Published
 activate_task: state.activate .admit_task
 retry_admission: state.needs_admission .admit_task
-proof_kernel_timer_wake: unpark_thread
 scheduler_finish_switch: state.release_after_stack_switch .admit
 leave_dead_task: state.begin_switch_out
 wait_for_local_resume_or_switch: interrupts::disable state.resume_attached

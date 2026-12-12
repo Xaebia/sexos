@@ -166,7 +166,7 @@ b3993601fc9b62fcd055f08843a88614bd349b021eea21852a34058033a006f5  kernel/src/cra
 
 cf020f742459f6862a152fbed48da11da00a0b3a12c95e2f755c84ff6441be74  kernel/src/history_recovery.rs
 
-fec055e08b02b19c077c20a9cb50bb6f5015efbde228e61d8e672b03b86d3f4d  kernel/src/interrupts.rs
+689c8c09c87b9e181ab844f6ba5aafd50cba11e4741c7b70df9b13c0766b7a08  kernel/src/interrupts.rs
 
 f25562e67603fc36890b49da80e63df399abc735214e9c6486594cd49f06b536  kernel/src/ipc.rs
 
