@@ -1,0 +1,19 @@
+# PR 1225: kernel dGPU PCI-PM reuse while keeping the [gpu.found] chip= boot-log line.
+name = "pr-1225"
+about = "dGPU PCI-PM reuse preserves [gpu.found] chip=GA104 boot log and clean RTX power-off/on"
+proof = "P3"
+
+[[step]]
+send = "hw"
+wait = 8
+expect = ['GA104|NVIDIA|10de']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+grep = '\[gpu\.found\].*chip='
+within = 10
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
