@@ -117,6 +117,7 @@ fn strict_replay_of_the_same_steps_is_exact() {
     assert_eq!(irq.take(), 1, "the interrupt came after the third poll");
     assert_eq!(p.dma(0x100), Some(vec![0xaa, 0xbb, 0xcc, 0xdd]));
     assert_eq!(p.dma(0x100), None, "a reply is handed out once");
+    assert!(p.dma_due().is_empty(), "dma() and dma_due() share the replies");
     assert_eq!(r.read32(8), 0x421);
     let rep = p.report();
     assert!(rep.exact(), "{rep}");
@@ -221,4 +222,17 @@ fn a_recorded_irq_wrapper_and_clock_log_what_they_pass_through() {
     }
     assert_eq!(t.events, vec![Ev::Time(4), Ev::Irq(1)]);
     let _ = Event::Irq(0);
+}
+
+#[test]
+fn dma_replies_come_due_with_the_reads_before_them() {
+    let t = Trace::parse("r 58 1\nd 800 0102\nr 58 2\nd 808 0304\nd 0 ff\n").unwrap();
+    let p = Player::new(&t, Mode::Strict);
+    let mut r = p.regs();
+    assert!(p.dma_due().is_empty());
+    assert_eq!(r.read32(0x58), 1);
+    assert_eq!(p.dma_due(), vec![(0x800, vec![1, 2])]);
+    assert_eq!(r.read32(0x58), 2);
+    assert_eq!(p.dma_due(), vec![(0x0, vec![0xff]), (0x808, vec![3, 4])]);
+    assert!(p.dma_due().is_empty());
 }

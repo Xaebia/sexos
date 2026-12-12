@@ -8764,6 +8764,7 @@ dependencies = [
 name = "sexbell"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "linked_list_allocator",
  "sex-acp",
  "sex-hda-realtek",

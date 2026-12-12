@@ -421,6 +421,20 @@ impl State {
         if !ahead { self.extra_ms += ms.max(1); }
     }
 
+    fn dma_due(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let served = self.served;
+        let mut out = Vec::new();
+        for (off, q) in self.dma.iter_mut() {
+            while let Some(&(at, _)) = q.front() {
+                if at > served { break; }
+                let (at, b) = q.pop_front().unwrap();
+                out.push((at, *off, b));
+            }
+        }
+        out.sort_by_key(|&(at, off, _)| (at, off));
+        out.into_iter().map(|(_, off, b)| (off, b)).collect()
+    }
+
     fn dma(&mut self, off: u64) -> Option<Vec<u8>> {
         let q = self.dma.get_mut(&off)?;
         match q.front() { Some(&(at, _)) if at <= self.served => q.pop_front().map(|(_, b)| b), _ => None }
@@ -444,6 +458,10 @@ impl Player {
     /// The bytes the device had left in DMA memory at `off` by this point of the
     /// run, if the recording has a reply there (each reply is handed out once).
     pub fn dma(&self, off: u64) -> Option<Vec<u8>> { self.st.borrow_mut().dma(off) }
+    /// Every DMA reply due by this point of the run, oldest first, each handed
+    /// out once: for drivers that read DMA memory through pointers, copy these
+    /// into the host's pool after each register read (a ring the device fills).
+    pub fn dma_due(&self) -> Vec<(u64, Vec<u8>)> { self.st.borrow_mut().dma_due() }
     /// The report so far (recorded reads never asked for count as unused).
     pub fn report(&self) -> Report {
         let st = self.st.borrow();

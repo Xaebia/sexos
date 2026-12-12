@@ -13,3 +13,8 @@ Date: 2026-12-10 (mega wave lane L13, part 2; part 1 was PR 1177)
   again. `crates/sex-wifi/tests/hw_replay.rs` replays it.
 - Proof: x17 train (`scripts/x17/checks/pr-N.toml`), then the OTA thread files the traces
   with `scripts/replay/extract.py`.
+- Bell (`servers/sexbell/src/hw_trace.rs`, added 2026-12-12): the boot's first `Hda::open` is
+  recorded as `[trace.hda]` (budget 20000): controller registers, codec answers read from
+  the RIRB (`d` at the ring offset), `@ bus/vendor/irq/result`.
+  `fuzz/drivers/tests/hw_replay_hda.rs` replays it; `harness::replay::Player::dma_due`
+  hands a ring's entries to the host pool after each register read.
