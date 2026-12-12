@@ -173,7 +173,7 @@ impl Ui {
         self.pen.text(&mut canvas, 10, ch + (STATUS_H - self.pen.line_height()) / 2, &status, DIM, Some((0, w - 10)));
         self.dialog = self.unsaved.map(|_| {
             let labels: Vec<&str> = doc::UNSAVED_BUTTONS.iter().map(|b| b.0).collect();
-            sex_office::dialog::draw(&mut canvas, doc::UNSAVED_TITLE, &doc::unsaved_message(&self.name), &labels, labels.len() - 1)
+            sex_office::dialog::draw_with(&mut canvas, sex_office::dialog::Look::from_tokens(&doc::theme()), doc::UNSAVED_TITLE, &doc::unsaved_message(&self.name), &labels, labels.len() - 1)
         });
         window.show_pixels(width, height);
         let short: String = self.name.chars().take(15).collect();
@@ -526,6 +526,7 @@ impl Ui {
             let (w, h) = { let (w, h) = window.size(); (w as i32, h as i32) };
             match window.next() {
                 Event::Close => {
+                    if doc::close_repeat(self.close_declined) { sex_std::record("[gestalt.close.repeat] ignored=1"); continue; }
                     // Unsaved changes: ask first (Shell's next Close is final).
                     if self.d.dirty() && !self.close_declined {
                         doc::decline_close(window);

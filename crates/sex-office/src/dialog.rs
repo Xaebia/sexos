@@ -8,14 +8,23 @@ use crate::{Canvas, Pen};
 use alloc::vec::Vec;
 
 const SCRIM: u32 = 0x00000000;
-const CARD: u32 = 0x00fcfcfc;
-const EDGE: u32 = 0x00c9ccd1;
 const SHADOW: u32 = 0x00000000;
-const INK: u32 = 0x00232629;
-const DIM: u32 = 0x005e6369;
+/// The default button keeps the candy accent in every theme.
 const ACCENT: u32 = 0x00d0306a;
 const ON_ACCENT: u32 = 0x00ffffff;
-const BUTTON: u32 = 0x00eff0f1;
+
+/// The card's colours: the light look, or the person's theme ([`Look::from_tokens`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look { pub card: u32, pub edge: u32, pub ink: u32, pub dim: u32, pub button: u32 }
+
+impl Look {
+    pub const LIGHT: Look = Look { card: 0x00fcfcfc, edge: 0x00c9ccd1, ink: 0x00232629, dim: 0x005e6369, button: 0x00eff0f1 };
+    /// Dialog colours from the theme: a dark card in dark mode, light in light mode.
+    pub fn from_tokens(t: &sex_theme::Tokens) -> Look {
+        let rgb = |c: u32| c & 0x00FF_FFFF;
+        Look { card: rgb(t.surface), edge: rgb(t.border), ink: rgb(t.text), dim: rgb(t.text_dim), button: rgb(t.control) }
+    }
+}
 
 /// Where the last drawn card put each button: (x, y, width, height), in `buttons` order.
 pub struct Drawn { pub buttons: Vec<(i32, i32, i32, i32)> }
@@ -27,8 +36,16 @@ impl Drawn {
     }
 }
 
-/// Paints the question over the whole canvas. `default` is the button Enter presses.
+/// Paints the question over the whole canvas in the light look. `default` is the button
+/// Enter presses.
 pub fn draw(canvas: &mut Canvas, title: &str, message: &str, buttons: &[&str], default: usize) -> Drawn {
+    draw_with(canvas, Look::LIGHT, title, message, buttons, default)
+}
+
+/// As [`draw`], in `look` (usually [`Look::from_tokens`] of the person's theme).
+#[allow(non_snake_case)]
+pub fn draw_with(canvas: &mut Canvas, look: Look, title: &str, message: &str, buttons: &[&str], default: usize) -> Drawn {
+    let Look { card: CARD, edge: EDGE, ink: INK, dim: DIM, button: BUTTON } = look;
     let (w, h) = (canvas.width as i32, canvas.height as i32);
     canvas.tint(0, 0, w, h, SCRIM, 90);
     let mut bold = Pen::styled(false, sex_font::Style { bold: true, italic: false }, 15);
