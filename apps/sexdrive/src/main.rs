@@ -26,6 +26,7 @@ mod controller_ready;
 mod apst;
 mod gate_ping;
 mod identify;
+mod hw_trace;
 mod ioq;
 mod readahead;
 use dma_transfer::DmaTransfer;
@@ -2661,14 +2662,17 @@ fn nvme_probe_bar() {
         return;
     }
 
+    // Every boot records the bring-up for host replay (hw_trace.rs); the
+    // closing line goes out on whichever return ends it.
+    let _trace = hw_trace::Session::start(bar_bytes);
     // BAR0 mapped: read NVMe identity registers via volatile MMIO loads.
-    let nvme_cap = unsafe { core::ptr::read_volatile((map_va + 0x0000) as *const u64) };
-    let nvme_vs = unsafe { core::ptr::read_volatile((map_va + 0x0008) as *const u32) };
-    let nvme_cc = unsafe { core::ptr::read_volatile((map_va + 0x0014) as *const u32) };
-    let nvme_csts = unsafe { core::ptr::read_volatile((map_va + 0x001C) as *const u32) };
-    let nvme_aqa = unsafe { core::ptr::read_volatile((map_va + 0x0024) as *const u32) };
-    let nvme_asq = unsafe { core::ptr::read_volatile((map_va + 0x0028) as *const u64) };
-    let nvme_acq = unsafe { core::ptr::read_volatile((map_va + 0x0030) as *const u64) };
+    let nvme_cap = hw_trace::rd64(map_va, 0x0000);
+    let nvme_vs = hw_trace::rd32(map_va, 0x0008);
+    let nvme_cc = hw_trace::rd32(map_va, 0x0014);
+    let nvme_csts = hw_trace::rd32(map_va, 0x001C);
+    let nvme_aqa = hw_trace::rd32(map_va, 0x0024);
+    let nvme_asq = hw_trace::rd64(map_va, 0x0028);
+    let nvme_acq = hw_trace::rd64(map_va, 0x0030);
 
     // All ones: the controller is not answering (powered down, link down, or behind
     // a VMD domain that was not opened). Nothing below would ever complete.
@@ -2815,15 +2819,13 @@ fn nvme_probe_bar() {
         );
 
         let aqa = ((16u32 - 1) << 16) | (16u32 - 1);
-        unsafe {
-            core::ptr::write_volatile((map_va + 0x0024) as *mut u32, aqa);
-            core::ptr::write_volatile((map_va + 0x0028) as *mut u64, asq_phys);
-            core::ptr::write_volatile((map_va + 0x0030) as *mut u64, acq_phys);
-        }
+        hw_trace::wr32(map_va, 0x0024, aqa);
+        hw_trace::wr64(map_va, 0x0028, asq_phys);
+        hw_trace::wr64(map_va, 0x0030, acq_phys);
 
-        let aqa_rb = unsafe { core::ptr::read_volatile((map_va + 0x0024) as *const u32) };
-        let asq_rb = unsafe { core::ptr::read_volatile((map_va + 0x0028) as *const u64) };
-        let acq_rb = unsafe { core::ptr::read_volatile((map_va + 0x0030) as *const u64) };
+        let aqa_rb = hw_trace::rd32(map_va, 0x0024);
+        let asq_rb = hw_trace::rd64(map_va, 0x0028);
+        let acq_rb = hw_trace::rd64(map_va, 0x0030);
         serial_println!(
             "[sexdrive.nvme.queue.program.ok] aqa={:#x} asq={:#x} acq={:#x}",
             aqa_rb,
@@ -2866,14 +2868,13 @@ fn nvme_probe_bar() {
         old_cc,
         old_csts
     );
+    hw_trace::mark("disable");
     let cc_disabled = old_cc & !1u32;
-    unsafe {
-        core::ptr::write_volatile((map_va + 0x0014) as *mut u32, cc_disabled);
-    }
+    hw_trace::wr32(map_va, 0x0014, cc_disabled);
 
     // Measured in ticks against CAP.TO: a real SSD can need seconds to stop.
     let disable = controller_ready::wait(false, cap_to,
-        || unsafe { core::ptr::read_volatile((map_va + 0x001C) as *const u32) },
+        || hw_trace::rd32(map_va, 0x001C),
         sex_pdx::get_ticks, || sex_pdx::sys_yield());
     let disable_polls = disable.polls;
     if disable.outcome != controller_ready::Outcome::Ready {
@@ -2934,24 +2935,21 @@ fn nvme_probe_bar() {
     );
 
     let new_aqa = ((16u32 - 1) << 16) | (16u32 - 1);
-    unsafe {
-        core::ptr::write_volatile((map_va + 0x0024) as *mut u32, new_aqa);
-        core::ptr::write_volatile((map_va + 0x0028) as *mut u64, asq_phys);
-        core::ptr::write_volatile((map_va + 0x0030) as *mut u64, acq_phys);
-    }
+    hw_trace::wr32(map_va, 0x0024, new_aqa);
+    hw_trace::wr64(map_va, 0x0028, asq_phys);
+    hw_trace::wr64(map_va, 0x0030, acq_phys);
     serial_println!("[sexdrive.nvme.reprovision.program.aqa] aqa={:#x}", new_aqa as u64);
     serial_println!("[sexdrive.nvme.reprovision.program.asq] asq={:#x}", asq_phys);
     serial_println!("[sexdrive.nvme.reprovision.program.acq] acq={:#x}", acq_phys);
 
     serial_println!("[sexdrive.nvme.reprovision.enable.begin] cc_before={:#x}", cc_disabled as u64);
     // A controller the firmware never touched reads CC=0: entry sizes are ours to set.
+    hw_trace::mark("enable");
     let cc_enabled = (cc_disabled & !0x00FF_FFF1u32) | (4u32 << 20) | (6u32 << 16) | 1u32;
-    unsafe {
-        core::ptr::write_volatile((map_va + 0x0014) as *mut u32, cc_enabled);
-    }
+    hw_trace::wr32(map_va, 0x0014, cc_enabled);
 
     let enable = controller_ready::wait(true, cap_to,
-        || unsafe { core::ptr::read_volatile((map_va + 0x001C) as *const u32) },
+        || hw_trace::rd32(map_va, 0x001C),
         sex_pdx::get_ticks, || sex_pdx::sys_yield());
     let enable_polls = enable.polls;
     if enable.outcome != controller_ready::Outcome::Ready {
@@ -2966,11 +2964,12 @@ fn nvme_probe_bar() {
         "[sexdrive.nvme.reprovision.rdy1] polls={} elapsed_ticks={} csts={:#x} cc={:#x}",
         enable.polls as u64, enable.elapsed, enable.csts as u64, cc_enabled as u64
     );
-    let rb_cc = unsafe { core::ptr::read_volatile((map_va + 0x0014) as *const u32) };
-    let rb_csts = unsafe { core::ptr::read_volatile((map_va + 0x001C) as *const u32) };
-    let rb_aqa = unsafe { core::ptr::read_volatile((map_va + 0x0024) as *const u32) };
-    let rb_asq = unsafe { core::ptr::read_volatile((map_va + 0x0028) as *const u64) };
-    let rb_acq = unsafe { core::ptr::read_volatile((map_va + 0x0030) as *const u64) };
+    hw_trace::mark("enabled");
+    let rb_cc = hw_trace::rd32(map_va, 0x0014);
+    let rb_csts = hw_trace::rd32(map_va, 0x001C);
+    let rb_aqa = hw_trace::rd32(map_va, 0x0024);
+    let rb_asq = hw_trace::rd64(map_va, 0x0028);
+    let rb_acq = hw_trace::rd64(map_va, 0x0030);
     if rb_aqa != new_aqa || rb_asq != asq_phys || rb_acq != acq_phys || (rb_cc & 1) == 0 || (rb_csts & 1) == 0 {
         serial_println!(
             "[sexdrive.nvme.reprovision.err] reason=readback_mismatch cc={:#x} csts={:#x} aqa={:#x} asq={:#x} acq={:#x}",
@@ -3109,9 +3108,7 @@ fn nvme_probe_bar() {
 
     compiler_fence(Ordering::SeqCst);
     sq_tail = (sq_tail + 1) % q_entries;
-    unsafe {
-        core::ptr::write_volatile((map_va + NVME_SQ0TDBL) as *mut u32, sq_tail);
-    }
+    hw_trace::wr32(map_va, NVME_SQ0TDBL, sq_tail);
     serial_println!(
         "[sexdrive.nvme.admin.identify.v2.submit] sq0tdbl={:#x} new_tail={} dstrd={}",
         NVME_SQ0TDBL,
@@ -3255,6 +3252,7 @@ fn nvme_probe_bar() {
         cqe_dw3 as u64
     );
 
+    hw_trace::cqe(acq_phys + cq_head as u64 * 16, [cqe_dw0, cqe_dw1, cqe_dw2, cqe_dw3]);
     let sf = (cqe_dw3 >> 17) & 0x7FFF;
     let sc = sf & 0xFF;
     let sct = (sf >> 8) & 0x7;
@@ -3264,9 +3262,7 @@ fn nvme_probe_bar() {
     if cq_head == 0 {
         cq_phase ^= 1;
     }
-    unsafe {
-        core::ptr::write_volatile((map_va + cq0hdbl) as *mut u32, cq_head);
-    }
+    hw_trace::wr32(map_va, cq0hdbl, cq_head);
 
     if sc != 0 || sct != 0 {
         serial_println!(
@@ -3288,9 +3284,13 @@ fn nvme_probe_bar() {
     let mn0 = unsafe { core::ptr::read_volatile((id_va + 24) as *const u64) };
     // Which drive this is, for the bare-metal boot log, and how much one command may move.
     let id_page = unsafe { core::slice::from_raw_parts(id_va as *const u8, PAGE_SIZE as usize) };
+    hw_trace::mark("identify_controller");
+    hw_trace::identify_controller(id_phys, id_page);
     let mut drive_cmd_run = BLOCK_CMD_RUN;
     let mut drive_loan_cmd_run = BLOCK_CMD_RUN;
     if let Some(drive) = identify::controller(id_page) {
+        hw_trace::fact_hex("mdts", drive.mdts as u64);
+        hw_trace::fact_hex("nn", drive.namespaces as u64);
         drive_cmd_run = identify::max_transfer(drive.mdts, BLOCK_CMD_RUN);
         drive_loan_cmd_run = identify::max_transfer(drive.mdts, LOAN_CMD_MAX);
         let (mut model, mut firmware) = ([0u8; 40], [0u8; 8]);
@@ -3396,7 +3396,7 @@ fn nvme_probe_bar() {
 
     compiler_fence(Ordering::SeqCst);
     admin_sq_tail = (admin_sq_tail + 1) % q_entries;
-    unsafe { core::ptr::write_volatile((map_va + NVME_SQ0TDBL) as *mut u32, admin_sq_tail); }
+    hw_trace::wr32(map_va, NVME_SQ0TDBL, admin_sq_tail);
 
     let mut cq_done = false;
     let mut cq_cqe_dw2 = 0u32;
@@ -3439,7 +3439,7 @@ fn nvme_probe_bar() {
     let cq_sct = (cq_sf >> 8) & 0x7;
     admin_cq_head = (admin_cq_head + 1) % q_entries;
     if admin_cq_head == 0 { admin_cq_phase ^= 1; }
-    unsafe { core::ptr::write_volatile((map_va + cq0hdbl) as *mut u32, admin_cq_head); }
+    hw_trace::wr32(map_va, cq0hdbl, admin_cq_head);
     if cq_sc != 0 || cq_sct != 0 {
         serial_println!(
             "[sexdrive.nvme.ioq.err] reason=create_cq_status_fail cid={} sc={} sct={} dw3={:#x}",
@@ -3484,7 +3484,7 @@ fn nvme_probe_bar() {
 
     compiler_fence(Ordering::SeqCst);
     admin_sq_tail = (admin_sq_tail + 1) % q_entries;
-    unsafe { core::ptr::write_volatile((map_va + NVME_SQ0TDBL) as *mut u32, admin_sq_tail); }
+    hw_trace::wr32(map_va, NVME_SQ0TDBL, admin_sq_tail);
 
     let mut sq_done = false;
     let mut sq_cqe_dw3 = 0u32;
@@ -3523,7 +3523,7 @@ fn nvme_probe_bar() {
     let sq_sct = (sq_sf >> 8) & 0x7;
     admin_cq_head = (admin_cq_head + 1) % q_entries;
     if admin_cq_head == 0 { admin_cq_phase ^= 1; }
-    unsafe { core::ptr::write_volatile((map_va + cq0hdbl) as *mut u32, admin_cq_head); }
+    hw_trace::wr32(map_va, cq0hdbl, admin_cq_head);
     if sq_sc != 0 || sq_sct != 0 {
         serial_println!(
             "[sexdrive.nvme.ioq.err] reason=create_sq_status_fail cid={} sc={} sct={} dw3={:#x}",
@@ -3563,7 +3563,7 @@ fn nvme_probe_bar() {
         }
         compiler_fence(Ordering::SeqCst);
         admin_sq_tail = (admin_sq_tail + 1) % q_entries;
-        unsafe { core::ptr::write_volatile((map_va + NVME_SQ0TDBL) as *mut u32, admin_sq_tail); }
+        hw_trace::wr32(map_va, NVME_SQ0TDBL, admin_sq_tail);
         let admin_start = sex_pdx::get_ticks();
         let mut poll = 0u64;
         while admin_patience(poll, admin_start) {
@@ -3573,11 +3573,18 @@ fn nvme_probe_bar() {
             if dw3 & 0xFFFF == cid as u32 && (dw3 >> 16) & 1 == admin_cq_phase {
                 admin_cq_head = (admin_cq_head + 1) % q_entries;
                 if admin_cq_head == 0 { admin_cq_phase ^= 1; }
-                unsafe { core::ptr::write_volatile((map_va + cq0hdbl) as *mut u32, admin_cq_head); }
+                hw_trace::wr32(map_va, cq0hdbl, admin_cq_head);
                 namespace_status = (dw3 >> 17) & 0x7FFF;
                 if namespace_status == 0 {
                     let page = unsafe { core::slice::from_raw_parts(ns_va as *const u8, PAGE_SIZE as usize) };
-                    namespace = Some(identify::namespace(page));
+                    hw_trace::mark("identify_namespace");
+                    hw_trace::identify_namespace(ns_phys, page);
+                    let verdict = identify::namespace(page);
+                    match verdict {
+                        Ok(sectors) => hw_trace::fact_hex("sectors", sectors),
+                        Err(r) => hw_trace::fact("ns_refused", r.reason),
+                    }
+                    namespace = Some(verdict);
                 }
                 break;
             }
@@ -3622,7 +3629,7 @@ fn nvme_probe_bar() {
                 }
                 compiler_fence(Ordering::SeqCst);
                 admin_sq_tail = (admin_sq_tail + 1) % q_entries;
-                unsafe { core::ptr::write_volatile((map_va + NVME_SQ0TDBL) as *mut u32, admin_sq_tail); }
+                hw_trace::wr32(map_va, NVME_SQ0TDBL, admin_sq_tail);
                 let mut status = u32::MAX;
                 let admin_start = sex_pdx::get_ticks();
                 let mut poll = 0u64;
@@ -3633,7 +3640,7 @@ fn nvme_probe_bar() {
                     if dw3 & 0xFFFF == cid as u32 && (dw3 >> 16) & 1 == admin_cq_phase {
                         admin_cq_head = (admin_cq_head + 1) % q_entries;
                         if admin_cq_head == 0 { admin_cq_phase ^= 1; }
-                        unsafe { core::ptr::write_volatile((map_va + cq0hdbl) as *mut u32, admin_cq_head); }
+                        hw_trace::wr32(map_va, cq0hdbl, admin_cq_head);
                         status = (dw3 >> 17) & 0x7FFF;
                         break;
                     }
@@ -3767,9 +3774,7 @@ fn nvme_probe_bar() {
 
     compiler_fence(Ordering::SeqCst);
     io_sq_tail = (io_sq_tail + 1) % io_q_entries;
-    unsafe {
-        core::ptr::write_volatile((map_va + sq1tdbl) as *mut u32, io_sq_tail);
-    }
+    hw_trace::wr32(map_va, sq1tdbl, io_sq_tail);
     serial_println!(
         "[sexdrive.nvme.io.read.doorbell] sq1tdbl={:#x} new_tail={} dstrd={}",
         sq1tdbl,
@@ -3831,9 +3836,7 @@ fn nvme_probe_bar() {
 
     io_cq_head = (io_cq_head + 1) % io_q_entries;
     if io_cq_head == 0 { io_cq_phase ^= 1; }
-    unsafe {
-        core::ptr::write_volatile((map_va + cq1hdbl) as *mut u32, io_cq_head);
-    }
+    hw_trace::wr32(map_va, cq1hdbl, io_cq_head);
 
     if rd_sc != 0 || rd_sct != 0 {
         unsafe { NVME_IO_STATE.ready = false; }

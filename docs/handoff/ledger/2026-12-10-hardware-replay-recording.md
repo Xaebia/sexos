@@ -26,3 +26,13 @@ Date: 2026-12-10 (mega wave lane L13, part 2; part 1 was PR 1177)
 - Readers: echoed and screen-wrapped log lines (Spindle `hw` output) are joined or skipped;
   interrupts, clock readings and DMA replies come due after the register read just before
   them on the machine, not after a global read count.
+
+## NVMe (2026-12-12)
+- apps/sexdrive/src/hw_trace.rs records `[trace.nvme]` once per boot from the BAR map to the
+  I/O queues (Drop guard ends it on every early return). All `map_va` register accesses in
+  `nvme_probe_bar` go through `hw_trace::rd32/rd64/wr32/wr64` (64-bit as two halves, low first).
+  Identify Controller head (528 bytes) + PSD table and Identify Namespace head (384 bytes) as `d`
+  events, serial number and NGUID/EUI64 zeroed. Facts `@ mdts`, `@ nn`, `@ sectors` / `@ ns_refused`.
+- fuzz/drivers/tests/hw_replay_nvme.rs replays CSTS answers through controller_ready::wait and the
+  Identify bytes through identify/apst; runs in driver_sdk_host_gate.sh. Full-sequence replay
+  waits for the bring-up to move out of main.rs.

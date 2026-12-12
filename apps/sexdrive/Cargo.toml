@@ -12,4 +12,5 @@ sex-pdx      = { path = "../../crates/sex-pdx" }
 sex-imsm     = { path = "../../crates/sex-imsm" }
 sex-graphics = { path = "../../crates/sex-graphics" }
 sex-disk     = { path = "../../crates/sex-disk" }
+harness      = { path = "../../crates/harness" }
 

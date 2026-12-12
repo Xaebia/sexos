@@ -8818,6 +8818,7 @@ dependencies = [
 name = "sexdrive"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "sex-disk",
  "sex-graphics",
  "sex-imsm",
