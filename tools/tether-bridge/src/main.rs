@@ -12,6 +12,7 @@
 //! on the hardware lease, so the person sees which agent is acting.
 
 mod bridge;
+mod discovery;
 mod mcp;
 
 use std::env;

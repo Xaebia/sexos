@@ -284,7 +284,13 @@ pub fn format_wifi_conf(ssid: &[u8], pass: &[u8], out: &mut [u8]) -> usize {
     at
 }
 
-/// Parses `/data/tether.conf` (`<host[:port]>\n`).
+/// The Mac's id in tether.conf (an `id=` line after the address), if one is saved.
+/// Readers that know only the first line (Vegavis, older Spindles) skip it.
+pub fn parse_tether_id(data: &[u8]) -> Option<&[u8]> {
+    data.split(|&b| b == b'\n').map(trim_ws).find_map(|l| l.strip_prefix(b"id=")).filter(|id| tether_proto::discovery::id_ok(id))
+}
+
+/// Parses `/data/tether.conf` (`<host[:port]>\n`, then optionally `id=<mac id>\n`).
 pub fn parse_tether_conf(data: &[u8]) -> Option<&[u8]> {
     for raw in data.split(|&b| b == b'\n') {
         let line = trim_ws(raw);
@@ -368,10 +374,10 @@ mod runtime {
 
     struct PendingTetherWrite {
         active: bool,
-        buf: [u8; 144],
+        buf: [u8; 192],
         len: usize,
     }
-    const TETHER_WRITE_NONE: PendingTetherWrite = PendingTetherWrite { active: false, buf: [0; 144], len: 0 };
+    const TETHER_WRITE_NONE: PendingTetherWrite = PendingTetherWrite { active: false, buf: [0; 192], len: 0 };
 
     pub struct AutoConf {
         boot_on: bool,
@@ -583,9 +589,15 @@ mod runtime {
         }
 
         /// Queues a non-blocking write of `/data/tether.conf`.
-        pub fn queue_save_tether(&mut self, host: &[u8], port: u16) {
+        pub fn queue_save_tether(&mut self, host: &[u8], port: u16, id: &[u8]) {
             if host.is_empty() || host.len() > 127 { return; }
-            let n = format_tether_conf(host, port, &mut self.save_tether.buf);
+            let mut n = format_tether_conf(host, port, &mut self.save_tether.buf);
+            if tether_proto::discovery::id_ok(id) && n + 4 + id.len() <= self.save_tether.buf.len() {
+                self.save_tether.buf[n..n + 3].copy_from_slice(b"id=");
+                self.save_tether.buf[n + 3..n + 3 + id.len()].copy_from_slice(id);
+                self.save_tether.buf[n + 3 + id.len()] = b'\n';
+                n += 4 + id.len();
+            }
             self.save_tether.len = n;
             self.save_tether.active = true;
             self.share(&self.save_tether.buf.clone()[..n]);
@@ -801,6 +813,10 @@ mod runtime {
                             copy[..n].copy_from_slice(&reg[w::PATH_BYTES..w::PATH_BYTES + n]);
                             if let Some(target) = parse_tether_conf(&copy[..n]).filter(|_| !self.no_tether) {
                                 sex_pdx::serial_record!("[spindle.autoconf.tether] loaded=1 len={}", target.len());
+                                // The Mac's id, so a search after a failed connect finds that Mac.
+                                if let Some(id) = parse_tether_id(&copy[..n]) {
+                                    unsafe { (*core::ptr::addr_of_mut!(crate::tether_command::TETHER)).set_saved_id(id); }
+                                }
                                 // Keep the shared copy every program reads in step with it.
                                 self.share(&copy[..n]);
                                 let wifi_joining = unsafe { (*core::ptr::addr_of!(crate::wifi_command::WIFI)).auto_joining() };
@@ -1051,5 +1067,11 @@ mod tests {
         assert_eq!(parse_tether_conf(&buf[..n3]), Some(&b"[fd00::1]:8080"[..]));
 
         assert_eq!(parse_tether_conf(b"# comment\n\n  192.168.1.50  \r\n"), Some(&b"192.168.1.50"[..]));
+        // The Mac's id rides on its own line; the address reader ignores it.
+        let conf = b"192.168.1.236\nid=3f9c0a1b2c3d4e5f\n";
+        assert_eq!(parse_tether_conf(conf), Some(&b"192.168.1.236"[..]));
+        assert_eq!(parse_tether_id(conf), Some(&b"3f9c0a1b2c3d4e5f"[..]));
+        assert_eq!(parse_tether_id(b"192.168.1.236\n"), None);
+        assert_eq!(parse_tether_id(b"192.168.1.236\nid=NOT OK\n"), None);
     }
 }

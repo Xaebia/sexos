@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """tether_host.py against a pretend SexOS: the stream is kept, auto and inbox commands go out."""
+import os
 import socket
 import subprocess
 import sys
@@ -22,7 +23,7 @@ class TetherHost(unittest.TestCase):
     def test_sweep_down(self):
         d = Path(tempfile.mkdtemp(prefix='tether-sweep-'))
         port = free_port()
-        serve = subprocess.Popen([sys.executable, str(HOST), '--dir', str(d), 'serve', '--port', str(port), '--once', '--quiet', '--auto', ''],
+        serve = subprocess.Popen([sys.executable, str(HOST), '--dir', str(d), 'serve', '--port', str(port), '--once', '--quiet', '--no-discovery', '--auto', ''],
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
             for _ in range(100):
@@ -55,7 +56,7 @@ class TetherHost(unittest.TestCase):
     def test_session(self):
         d = Path(tempfile.mkdtemp(prefix='tether-test-'))
         port = free_port()
-        serve = subprocess.Popen([sys.executable, str(HOST), '--dir', str(d), 'serve', '--port', str(port), '--once', '--quiet', '--auto', 'hw;crashes'],
+        serve = subprocess.Popen([sys.executable, str(HOST), '--dir', str(d), 'serve', '--port', str(port), '--once', '--quiet', '--no-discovery', '--auto', 'hw;crashes'],
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
             for _ in range(100):
@@ -101,6 +102,59 @@ class TetherHost(unittest.TestCase):
             self.assertEqual(tail.stdout.strip(), 'ok hw wifi')
         finally:
             serve.kill()
+
+    def test_answers_searches_and_teaches_its_id(self):
+        """The Mac's address changed: SexOS's FIND broadcast gets HERE back, and the first
+        thing a connected SexOS is told is this computer's id (kept in the id file)."""
+        d = Path(tempfile.mkdtemp(prefix='tether-find-'))
+        idf = d / 'id'
+        idf.write_text('3f9c0a1b2c3d4e5f\n')
+        port = free_port()
+        env = dict(os.environ, SEXOS_TETHER_ID_FILE=str(idf))
+        serve = subprocess.Popen([sys.executable, str(HOST), '--dir', str(d), 'serve', '--port', str(port), '--once', '--quiet', '--auto', ''],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        try:
+            u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            u.bind(('127.0.0.1', 0))
+            u.settimeout(0.2)
+            here = None
+            for _ in range(50):
+                u.sendto(b'SEXOS-TETHER-FIND 1 svc=app\n', ('127.0.0.1', 7176))  # not ours: no answer
+                u.sendto(b'SEXOS-TETHER-FIND 1 svc=spindle\n', ('127.0.0.1', 7176))
+                try:
+                    here = u.recv(512)
+                    break
+                except socket.timeout:
+                    continue
+            u.close()
+            self.assertIsNotNone(here, 'no answer to FIND')
+            self.assertTrue(here.startswith(f'SEXOS-TETHER-HERE 1 svc=spindle port={port} id=3f9c0a1b2c3d4e5f'.encode()), here)
+            s = socket.create_connection(('127.0.0.1', port), timeout=2)
+            s.sendall(b'SEXOS-TETHER 1\n--- boot log head ---\n')
+            s.settimeout(5)
+            got = b''
+            while b'\n' not in got:
+                part = s.recv(256)
+                if not part:
+                    break
+                got += part
+            s.close()
+            serve.wait(10)
+            self.assertEqual(got.split(b'\n')[0], b'tether id 3f9c0a1b2c3d4e5f')
+        finally:
+            serve.kill()
+
+    def test_find_parsing_and_id_file(self):
+        sys.path.insert(0, str(HOST.parent))
+        import tether_host as th
+        self.assertEqual(th.parse_find(b'SEXOS-TETHER-FIND 1 svc=spindle\n'), 'spindle')
+        self.assertIsNone(th.parse_find(b'SEXOS-TETHER-HERE 1 svc=spindle port=7177 id=ab'))
+        self.assertIsNone(th.parse_find(b'SEXOS-TETHER-FIND 2 svc=spindle'))
+        self.assertEqual(th.here_line('spindle', 7177, 'ab12', 'mac'), b'SEXOS-TETHER-HERE 1 svc=spindle port=7177 id=ab12 name=mac\n')
+        f = Path(tempfile.mkdtemp(prefix='tether-id-')) / 'id'
+        first = th.mac_id(f)
+        self.assertRegex(first, r'^[0-9a-f]{16}$')
+        self.assertEqual(th.mac_id(f), first)
 
     def test_send_without_session(self):
         d = Path(tempfile.mkdtemp(prefix='tether-test-'))

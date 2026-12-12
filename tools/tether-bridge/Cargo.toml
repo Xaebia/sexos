@@ -7,3 +7,4 @@ description = "Host-side SexOS Tether v2 bridge: Antigravity ACP multiplexer + S
 
 [dependencies]
 tether-proto = { path = "../../crates/tether-proto" }
+libc = "0.2"

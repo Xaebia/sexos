@@ -19,6 +19,12 @@ on that screen as `remote> LINE`. When SexOS connects, the `--auto` commands run
 
 The connection is plain TCP on the local network, made from SexOS to here; nothing on
 SexOS listens. On a Mac, allow Python in the firewall prompt the first time.
+
+When this computer's address changes (DHCP gave it a new one), SexOS finds it again by
+itself: `serve` also answers "where are you?" broadcasts on UDP port 7176 (see
+crates/tether-proto/src/discovery.rs), and teaches SexOS this computer's id
+(~/.sexos-tether-id) on every connection, so only this computer is taken. On SexOS,
+`tether find` searches without any address at all.
 """
 import argparse
 import datetime
@@ -31,6 +37,108 @@ import time
 from pathlib import Path
 
 PORT = 7177
+# "Where are you?" questions and their answers (tether-proto discovery).
+DISCOVERY_PORT = 7176
+FIND = b'SEXOS-TETHER-FIND'
+HERE = b'SEXOS-TETHER-HERE'
+ID_FILE = Path(os.environ.get('SEXOS_TETHER_ID_FILE') or Path.home() / '.sexos-tether-id')
+# Set by `serve`: sent as `tether id ID` when SexOS connects, so it learns which Mac is its.
+TEACH_ID = None
+
+
+def mac_id(path: Path = None) -> str:
+    """This computer's tether id: 16 hex digits, made once and kept (tether-bridge shares it)."""
+    path = path or ID_FILE
+    try:
+        text = path.read_text().strip()
+        if 1 <= len(text) <= 32 and all(c in '0123456789abcdefghijklmnopqrstuvwxyz-' for c in text):
+            return text
+    except OSError:
+        pass
+    text = os.urandom(8).hex()
+    try:
+        path.write_text(text + '\n')
+    except OSError:
+        pass
+    return text
+
+
+def mac_name() -> str:
+    """This computer's short name for the answers (letters, digits, - _ . only)."""
+    name = socket.gethostname()
+    for end in ('.local', '.lan', '.home'):
+        if name.lower().endswith(end):
+            name = name[:-len(end)]
+    name = ''.join(c for c in name if c.isascii() and (c.isalnum() or c in '-_.'))
+    return name[:63]
+
+
+def here_line(svc: str, port: int, ident: str, name: str) -> bytes:
+    line = f'{HERE.decode()} 1 svc={svc} port={port} id={ident}'
+    if name:
+        line += f' name={name}'
+    return (line + '\n').encode()
+
+
+def parse_find(data: bytes):
+    """The service a FIND line asks for, or None."""
+    words = data.strip(b'\r\n\0 ').split(b' ')
+    if len(words) < 2 or words[0] != FIND or words[1] != b'1':
+        return None
+    for w in words[2:]:
+        if w.startswith(b'svc='):
+            return w[4:].decode('ascii', 'replace')
+    return None
+
+
+def discovery_socket(port: int = DISCOVERY_PORT):
+    """UDP PORT shared with tether-bridge (both answer, each for its own service)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, 'SO_REUSEPORT'):
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+            pass
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.bind(('0.0.0.0', port))
+    return s
+
+
+def answer_finds(sock, svc: str, tcp_port: int, ident: str, name: str, stop=None):
+    """Answers every FIND for SVC with where this computer's tether waits (runs forever)."""
+    reply = here_line(svc, tcp_port, ident, name)
+    told = set()
+    while stop is None or not stop.is_set():
+        try:
+            sock.settimeout(0.5)
+            data, peer = sock.recvfrom(512)
+        except socket.timeout:
+            continue
+        except OSError:
+            return
+        if parse_find(data) != svc:
+            continue
+        try:
+            sock.sendto(reply, peer)
+        except OSError as exc:
+            print(f'tether: could not answer {peer[0]}: {exc}', file=sys.stderr, flush=True)
+            continue
+        if peer[0] not in told:
+            told.add(peer[0])
+            print(f'tether: {peer[0]} asked where this computer is; told it port {tcp_port}', flush=True)
+
+
+def start_discovery(svc: str, tcp_port: int, ident: str, name: str):
+    import threading
+    try:
+        sock = discovery_socket()
+    except OSError as exc:
+        print(f'tether: cannot answer searches on UDP {DISCOVERY_PORT} ({exc}); SexOS will need this address typed', file=sys.stderr, flush=True)
+        return None
+    t = threading.Thread(target=answer_finds, args=(sock, svc, tcp_port, ident, name), daemon=True)
+    t.start()
+    return t
 
 
 def addresses():
@@ -119,7 +227,8 @@ def read_state(d: Path):
         return {'connected': False}
 
 
-def serve(d: Path, port: int, auto: list, once: bool, quiet: bool):
+def serve(d: Path, port: int, auto: list, once: bool, quiet: bool, discovery: bool = True):
+    global TEACH_ID
     d.mkdir(parents=True, exist_ok=True)
     inbox = d / 'inbox.txt'
     inbox.touch()
@@ -134,6 +243,10 @@ def serve(d: Path, port: int, auto: list, once: bool, quiet: bool):
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(('0.0.0.0', port))
     listener.listen(4)
+    if discovery:
+        TEACH_ID = mac_id()
+        if start_discovery('spindle', port, TEACH_ID, mac_name()):
+            print(f'tether: answering searches on UDP {DISCOVERY_PORT} as {mac_name() or "this computer"} (id {TEACH_ID})', flush=True)
     shown = ', '.join(addresses()) or '(no network address found)'
     print(f'tether: waiting on port {port}. On SexOS, in Spindle: tether ADDRESS  (this computer: {shown})', flush=True)
     write_state(d, connected=False, port=port, waiting_since=time.time())
@@ -256,6 +369,10 @@ def session(d: Path, conn, peer: str, auto: list, quiet: bool, listener=None):
                     if b'\n' in first or len(first) > 4096:
                         header = first.split(b'\n', 1)[0]
                         reply = sweep_reply(header)
+                        if header.startswith(b'SEXOS-TETHER') and TEACH_ID:
+                            # SexOS keeps this id, and a search after a failed connect
+                            # takes only this computer's answer.
+                            pending += f'tether id {TEACH_ID}\n'.encode()
                         if header.startswith(b'SEXOS-SWEEP'):
                             # Test data is not kept: only the trial's line and its size.
                             sweep = True
@@ -571,6 +688,7 @@ def main(argv=None):
     s.add_argument('--auto', default='hw;crashes;df', help='commands run when SexOS connects, ;-separated')
     s.add_argument('--once', action='store_true', help='end after the first session')
     s.add_argument('--quiet', action='store_true', help='keep the stream out of this terminal')
+    s.add_argument('--no-discovery', action='store_true', help=f'do not answer SexOS searches on UDP {DISCOVERY_PORT}')
     c = sub.add_parser('send')
     c.add_argument('command', nargs='+')
     c.add_argument('--wait', type=float, default=6.0, help='seconds to print what comes back')
@@ -600,7 +718,7 @@ def main(argv=None):
     if a.what in (None, 'serve'):
         port = getattr(a, 'port', PORT)
         auto = [x.strip() for x in getattr(a, 'auto', 'hw;crashes;df').split(';') if x.strip()]
-        serve(a.dir, port, auto, getattr(a, 'once', False), getattr(a, 'quiet', False))
+        serve(a.dir, port, auto, getattr(a, 'once', False), getattr(a, 'quiet', False), not getattr(a, 'no_discovery', False))
         return 0
     if a.what == 'connect':
         auto = [x.strip() for x in a.auto.split(';') if x.strip()]

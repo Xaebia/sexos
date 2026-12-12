@@ -1,0 +1,31 @@
+# PR 1462: the tether finds the Mac again when its address changes.
+# Needs the PR's tether_host.py serving on the Mac (it teaches the x17 its id and
+# answers the search on UDP 7176). `tether test-moved` drops the live link and aims
+# it at 192.0.2.1 (never routed): the next attempt fails, the search must find the
+# Mac, and the tether comes back to its real address with no typing.
+name = "pr-1462"
+about = "tether search: Mac id learned, link dropped to a dead address comes back by itself"
+proof = "P3"
+
+[[step]]
+send = "tether id"
+wait = 4
+expect = ['Mac id [0-9a-z-]+']
+
+[[step]]
+send = "tether test-moved"
+wait = 3
+
+[[step]]
+sleep = 75
+
+[[step]]
+send = "tether"
+wait = 6
+expect = ['up to \d+\.\d+\.\d+\.\d+:7177', 'found by searching [1-9]']
+forbid = ['192\.0\.2\.1']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
