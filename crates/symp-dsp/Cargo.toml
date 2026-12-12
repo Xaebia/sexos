@@ -1,0 +1,16 @@
+[package]
+name = "symp-dsp"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Project SYMP zero-dependency, zero-allocation physical & modal modeling DSP core"
+
+[features]
+default = ["std"]
+std = ["symp-model/std"]
+
+[dependencies]
+symp-model = { path = "../symp-model", default-features = false }
+
+[dev-dependencies]
+assert_no_alloc = "1.1.2"
