@@ -60,32 +60,38 @@ def main():
   s=len(t());say('run qupid @film.mp4 @film.srt',r'\[play.subtitles.loaded\] file=\S*film\.srt cues=2',300)
   launch=g['wait'](r'\[shell.program.launch\] target=(\d+) task=(\d+) surface=(\d+)',s,60)
   g['wait'](r'\[play.caption\] at_ms=\d+ text=Hello from SexOS',s,60)
-  # The picture with the caption, made big (Super+F): white text with a dark outline
+  # The picture with the caption, made big (Alt+F10 maximizes; Super+F is now a
+  # full-screen Space with its own geometry): white text with a dark outline
   # in the bottom of the picture, gone once subtitles are turned off with S.
   # Paused at once, so the 2.5 s cue is still on screen however slow the guest is
   # (the controls band then shows too; captions sit above it).
   g['focus'](int(launch[3]));time.sleep(.2)
   ps=len(t());q.key('spc');g['wait'](r'\[play.paused\] 1',ps,30)
-  q.cmd('send-key',{'keys':[{'type':'qcode','data':'meta_l'},{'type':'qcode','data':'f'}],'hold-time':80});time.sleep(.8)
+  q.cmd('send-key',{'keys':[{'type':'qcode','data':'alt'},{'type':'qcode','data':'f10'}],'hold-time':80});time.sleep(.8)
   shade={}
   def shot(name):
-   zoom=re.findall(rf'\[silk.lifecycle.zoom.active\] frame=\d+ sid={launch[3]} zx=(-?\d+) zy=(-?\d+)',t());x0,y0=int(zoom[-1][0])+8,int(zoom[-1][1])+34
+   zoom=re.findall(rf'\[silk.lifecycle.zoom.active\] frame=\d+ sid={launch[3]} zx=(-?\d+) zy=(-?\d+) zw=(\d+) zh=(\d+)',t())
+   zx,zy,zw,zh=map(int,zoom[-1]);x0,y0,cw,ch=zx+8,zy+34,zw-16,zh-42
+   # Qupid fits the picture to its whole window and draws the caption in window space,
+   # above the controls band (about h/22 tall text plus padding): look at the lower
+   # part of the window, stopping short of that band.
+   top,bottom=y0+ch*45//100,y0+ch-(ch*6//100+24);right=x0+cw-8
    # The picture is paused: dump until the window stops changing (the zoom
    # animation and the redraw after a key have settled).
    path=out/f'{name}.ppm';last=None
    for _ in range(12):
     q.cmd('screendump',{'filename':str(path)});time.sleep(.5)
-    img=Image.open(path).convert('RGB');crop=img.crop((x0,y0,x0+320,y0+240)).tobytes()
+    img=Image.open(path).convert('RGB');crop=img.crop((x0,y0,x0+cw,y0+ch)).tobytes()
     if crop==last:break
     last=crop
-   img.save(out/f'{name}.png');img.crop((x0,y0,x0+320,y0+240)).save(out/f'{name}-picture.png')
-   shade[name]=sum(img.crop((x0,y0+190,x0+312,y0+238)).convert('L').getdata())//(312*48)
+   img.save(out/f'{name}.png');img.crop((x0,y0,x0+cw,y0+ch)).save(out/f'{name}-picture.png')
+   band=img.crop((x0,top,right,bottom)).convert('L')
+   shade[name]=sum(band.getdata())//max(1,band.width*band.height)
    px=img.load()
    # White glyph pixels with dark outline pixels close beside them.
    white=dark=0
-   # The bottom fifth of the 320x240 picture, where the caption goes.
-   for y in range(y0+190,y0+238):
-    for x in range(x0,x0+312):
+   for y in range(top,bottom):
+    for x in range(x0,right):
      r,gg,b=px[x,y]
      if min(r,gg,b)>235:
       white+=1
