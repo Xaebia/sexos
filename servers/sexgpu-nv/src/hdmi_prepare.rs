@@ -956,7 +956,8 @@ fn run_once(
                         owner.require_complete_second_scanout().map(|r| r.addr).unwrap_or(0),
                         owner.third_scanout_extent().map(|r| r.addr).unwrap_or(0));
                 }
-                loop {
+                // A lost sink ends the loop with an error; unplug() then takes the display down.
+                let ended = (|| -> Result<core::convert::Infallible, Error> { loop {
                     #[cfg(not(feature = "diagnostic-hdmi-desktop-triple"))]
                     unsafe { owner.retire_desktop_front(front) }?;
                     let mut health = |bar0: &mut Bar0, clock: &mut GuardClock| {
@@ -1066,7 +1067,16 @@ fn run_once(
                     }
                     last_begun = begun;
                     front = next;
+                } })();
+                let error = match ended { Err(error) => error, Ok(never) => match never {} };
+                if path.hpd_gpio.and_then(|gpio| gpio.sample_ga104(bar0).asserted) == Some(true) {
+                    return Err(error);
                 }
+                log!("{} phase=unplug detected reason={:?} frames={}", LABEL, error, completed);
+                let sync = owner.sync_page().ok_or(Error::Gsp("unplug lost sync page"))?;
+                unplug(session, bar0, &mut clock, chip, info, &display, &mut prepared.channels, sync,
+                    source.display_id, source.head, source.sor)?;
+                return Ok(ProbeState { prepared, acquired: Some(acquired) });
             }
         }
         #[cfg(all(feature = "diagnostic-hdmi-same-mode-second-pass", not(feature = "diagnostic-hdmi-desktop-snapshot")))]
@@ -1169,6 +1179,54 @@ fn run_once(
     }
     #[cfg(all(not(feature = "diagnostic-hdmi-scanout"), not(feature = "diagnostic-hdmi-notifier-isolation")))]
     Ok(ProbeState { prepared, acquired: None })
+}
+
+/// The HDMI sink left while lit: take the output down in Nouveau v6.13's atomic-disable
+/// order (nv50_sor_atomic_disable: HDMI off, then display id 0 and SOR control 0 in one
+/// interlocked update with the window cleared, then audio off), after Bell has closed
+/// its route so no HDMI stream reads a disappearing ELD. Then wait (1 s) for RM to see
+/// the head asleep with no active display and no SOR route: the state reload::unload
+/// requires before a clean release (stage 2b).
+#[cfg(feature = "diagnostic-hdmi-desktop-continuous")]
+#[allow(clippy::too_many_arguments)]
+fn unplug(
+    session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, chip: Chip,
+    info: &StaticInfo, display: &sex_gpu_nv::rm::DisplayInfo,
+    channels: &mut sex_gpu_nv::display_dma::DisplayChannels,
+    sync: &sex_gpu_nv::display_notifier::SyncPage, display_id: u32, head: u8, sor: u8,
+) -> Result<(), Error> {
+    #[cfg(feature = "diagnostic-hdmi-hda-persistent")]
+    {
+        let (status, _) = sex_pdx::pdx_call(sex_pdx::SLOT_BELL, sex_pdx::nvidia_gpu::HDA_ROUTE_CLOSE_OP,
+            sex_pdx::nvidia_gpu::HDA_ELD_VERIFY_VERSION, 0, 0);
+        log!("{} phase=unplug_hda_route_close requested={}", LABEL, (status == 0) as u8);
+    }
+    session.set_hdmi_enable(bar0, clock, display_id, false)?;
+    log!("{} phase=unplug_hdmi_enable display={:#x} enable=0", LABEL, display_id);
+    let [core_put, window_put] = unsafe { channels.disable_hdmi(bar0, clock, sync, head, sor) }?;
+    log!("{} phase=unplug_display head={} sor={} core_put={} window_put={} finished=1", LABEL, head, sor, core_put, window_put);
+    #[cfg(feature = "diagnostic-hdmi-hda-audio-enable")]
+    {
+        session.set_audio_enable(bar0, clock, display_id, false)?;
+        log!("{} phase=unplug_audio_enable display={:#x} enable=0", LABEL, display_id);
+    }
+    check_events(session, bar0, clock)?;
+    let started = sex_pdx::get_ticks();
+    loop {
+        let heads = session.ga104_head_modes(bar0, clock, chip, info, display)?;
+        let routes = session.open_common_sor_routes(bar0, clock, heads.present)?;
+        check_events(session, bar0, clock)?;
+        let idle = heads.sleep == heads.present && heads.snooze == 0 && heads.awake == 0
+            && routes.active.iter().all(Option::is_none);
+        let waited = sex_pdx::get_ticks().wrapping_sub(started);
+        if idle || waited >= 1000 {
+            log!("{} phase=unplug_state idle={} ms={} present={:#x} sleep={:#x} snooze={:#x} awake={:#x} active={:?} saved={:?}",
+                LABEL, idle as u8, waited, heads.present, heads.sleep, heads.snooze, heads.awake,
+                routes.active, routes.saved);
+            return if idle { Ok(()) } else { Err(Error::Gsp("display still active after unplug")) };
+        }
+        sex_pdx::sys_wait_self_ticks(50).map_err(|_| Error::Gsp("unplug poll timer failed"))?;
+    }
 }
 
 /// Advance an indexed CRC frontier so old first-image entries are never

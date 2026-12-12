@@ -107,6 +107,8 @@ pub enum ChannelStage {
     Staged,
     CommitUnconfirmed,
     Completed,
+    /// `disable_hdmi` finished: the window has no image and the SOR no owner.
+    Disabled,
 }
 
 /// Holds distinct service-lifetime DMA pages even after a partial failure.
@@ -882,6 +884,92 @@ impl DisplayChannels {
         Err(Error::Gsp("CRC stop notifier timeout"))
     }
 
+    /// Take the lit HDMI output down after its sink left, as Nouveau v6.13's atomic
+    /// disable does for one plane, head and SOR (dispnv50/disp.c
+    /// nv50_disp_atomic_commit_tail "Disable plane(s)" / "Disable output path(s)" /
+    /// "Flush disable"):
+    /// - window (wndwc37e_ntfy_clr, wndwc37e_image_clr, wndwc37e_update): notifier
+    ///   context 0, PRESENT_CONTROL 0 (non-tearing, interval 0), CONTEXT_DMA_ISO(0) 0,
+    ///   then UPDATE interlocked with the core;
+    /// - core (nv50_sor_atomic_disable: headc57d_display_id(head, 0), then
+    ///   nv50_sor_update -> sorc37d_ctrl with the head's owner bit cleared, and
+    ///   corec37d_update with the notifier armed): HEAD_SET_DISPLAY_ID 0,
+    ///   SOR_SET_CONTROL 0, UPDATE interlocked with the window.
+    /// Waits for the core notifier (Nouveau corec37d_ntfy_wait_done: 2 s). The RM
+    /// HDMI and audio controls are the caller's, before this.
+    ///
+    /// # Safety
+    /// Same exclusive display epoch as the lit commit; keep every image, ring and
+    /// notifier page pinned through GPU teardown, also after an error.
+    pub unsafe fn disable_hdmi(&mut self, m: &mut impl crate::Mmio, c: &mut impl crate::Clock,
+        sync: &crate::display_notifier::SyncPage, head: u8, sor: u8) -> Result<[u32; 2], Error> {
+        use crate::{display_notifier::{core_update, Record}, scanout::Method};
+        if self.stage != ChannelStage::Completed || self.pending_flip.is_some() || head >= 4 || sor >= 4 {
+            return Err(Error::Gsp("HDMI disable requires a completed, idle display"));
+        }
+        let mut window_prior = self.completed_window_put.ok_or(Error::Gsp("missing window cursor"))?;
+        let core_prior = self.completed_core_put.ok_or(Error::Gsp("missing core cursor"))?;
+        if user_cursor(m.read(self.window_user())) != window_prior || user_cursor(m.read(CORE_USER)) != core_prior {
+            return Err(Error::Gsp("HDMI disable found a display PUT that moved"));
+        }
+        wait_get(m, c, self.window_user(), window_prior)?;
+        wait_get(m, c, CORE_USER, core_prior)?;
+        self.check_window_exception(m)?;
+        let window_bit = 1u32 << self.window;
+        let window = [
+            Method(0x021c, 0), Method(0x0308, 0), Method(0x0240, 0),
+            Method(0x0370, 1), Method(0x0374, window_bit), Method(0x0200, 1),
+        ];
+        let [arm, cursor, windows, update, disarm] = core_update(window_bit as u8);
+        let core = [
+            Method(0x2020 + 0x400 * u32::from(head), 0),
+            Method(0x0300 + 0x20 * u32::from(sor), 0),
+            arm, cursor, windows, update, disarm,
+        ];
+        let core_next = core_prior + 2 * core.len() as u32;
+        if core_next >= CURSOR_DWORDS - 1 {
+            return Err(Error::Gsp("HDMI disable has no room in the core ring"));
+        }
+        self.stage = ChannelStage::CommitUnconfirmed;
+        // v6.13 nv50_dmac_wind: a full window ring wraps through a JUMP to 0 first.
+        if window_prior + 2 * window.len() as u32 >= CURSOR_DWORDS - 1 {
+            let offset = window_prior as usize * 4;
+            self.pages[1].cpu[offset..offset + 4].copy_from_slice(&(1u32 << 29).to_le_bytes());
+            publish_put(m, self.window_user(), window_prior, 0)?;
+            wait_get(m, c, self.window_user(), 0)?;
+            window_prior = 0;
+        }
+        let window_next = write_methods(self.pages[1].cpu, window_prior, &window)?;
+        write_methods(self.pages[0].cpu, core_prior, &core)?;
+        unsafe { sync.reset(m, Record::Core) }?;
+        advance(m, self.window_user(), window_prior, window_next)?;
+        advance(m, CORE_USER, core_prior, core_next)?;
+        unsafe { wait_commit(m, c, sync, None) }?;
+        wait_get(m, c, CORE_USER, core_next)?;
+        wait_get(m, c, self.window_user(), window_next)?;
+        if !crc_fe_clear(core_exception(m)) {
+            return Err(Error::Gsp("HDMI disable core FE exception"));
+        }
+        self.check_window_exception(m)?;
+        self.completed_core_put = Some(core_next);
+        self.completed_window_put = Some(window_next);
+        self.stage = ChannelStage::Disabled;
+        Ok([core_next, window_next])
+    }
+
+}
+
+/// Write single-method packets at dword `prior`; the new PUT.
+fn write_methods(out: &mut [u8], prior: u32, methods: &[crate::scanout::Method]) -> Result<u32, Error> {
+    let start = prior as usize * 4;
+    let end = start + methods.len() * 8;
+    if end > out.len() { return Err(Error::BufferTooSmall { need: end, have: out.len() }); }
+    for (i, method) in methods.iter().enumerate() {
+        for (word, value) in method.packet().iter().enumerate() {
+            crate::wr32(out, start + i * 8 + word * 4, *value);
+        }
+    }
+    Ok((end / 4) as u32)
 }
 
 /// GA102 dev_display_withoffset: EXCEPT bits 11:0 are the last method offset,
@@ -1120,5 +1208,95 @@ mod return_flip_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod disable_tests {
+    use super::*;
+    use crate::{display_notifier::SyncPage, layout::Range, Clock, Dma, Mmio};
+    extern crate alloc;
+    use self::alloc::{boxed::Box, vec::Vec};
+
+    /// Core and window USER pages whose GET follows PUT, a PRAMIN selector, and a
+    /// core notifier that reads FINISHED once the core PUT moved (or never).
+    struct DisableMmio { core: u32, window: u32, selector: u32, notifier: u32, finish: bool, puts: Vec<(u32, u32)> }
+    impl Mmio for DisableMmio {
+        fn read(&mut self, addr: u32) -> u32 {
+            match addr {
+                0x680000 | 0x680004 => self.core << 2,
+                0x690000 | 0x690004 => self.window << 2,
+                0x1700 => self.selector,
+                0x700000 => self.notifier,
+                0x611020 => 0x83,
+                _ => 0,
+            }
+        }
+        fn write(&mut self, addr: u32, value: u32) {
+            match addr {
+                CORE_USER => {
+                    self.core = user_cursor(value);
+                    self.puts.push((addr, self.core));
+                    if self.finish { self.notifier = 2 << 30; }
+                }
+                WINDOW_USER => { self.window = user_cursor(value); self.puts.push((addr, self.window)); }
+                0x1700 => self.selector = value,
+                0x700000 => self.notifier = value,
+                _ => (),
+            }
+        }
+    }
+    struct TestClock;
+    impl Clock for TestClock { fn delay_us(&mut self, _: u32) {} }
+
+    fn lit(window_put: u32) -> DisplayChannels {
+        let pages = [0x8000, 0x9000].map(|bus| Dma::new(Box::leak(Box::new([0; 4096])), bus));
+        let setups = [(Channel::Core, 0x8000), (Channel::Window(0), 0x9000)].map(|(ch, bus)|
+            fresh_coherent_channel(ch, 1, rm::CLIENT, DISPLAY_ROOT_CLASS << 16, bus).unwrap());
+        DisplayChannels {
+            pages, setups, stage: ChannelStage::Completed, window: 0, notified: None,
+            completed_core_put: Some(124), completed_window_put: Some(window_put),
+            window_alternate: false, pending_flip: None, crc_probe_trace: None, owner_kick: None, isolated_arm: None,
+            isolated_init: None, isolated_init_idle: None, isolated_fe_trace: None, owner_fe_trace: None,
+        }
+    }
+
+    #[test]
+    fn disable_clears_window_then_head_and_sor_in_one_interlocked_update() {
+        let sync = SyncPage::new(Range { addr: 0x200_0000, size: 4096 });
+        let mut channels = lit(62);
+        let mut m = DisableMmio { core: 124, window: 62, selector: 0, notifier: 0, finish: true, puts: Vec::new() };
+        assert_eq!(unsafe { channels.disable_hdmi(&mut m, &mut TestClock, &sync, 0, 2) }, Ok([138, 74]));
+        assert_eq!(channels.stage(), ChannelStage::Disabled);
+        // Window first, then the core that carries the notifier.
+        assert_eq!(m.puts, [(WINDOW_USER, 74), (CORE_USER, 138)]);
+        let words = |page: &[u8], at: usize, n: usize| (0..n).map(|i| crate::rd32(page, (at + i) * 4).unwrap()).collect::<Vec<_>>();
+        assert_eq!(words(channels.pages[1].cpu, 62, 12), [
+            0x4021c, 0, 0x40308, 0, 0x40240, 0, 0x40370, 1, 0x40374, 1, 0x40200, 1]);
+        assert_eq!(words(channels.pages[0].cpu, 124, 14), [
+            0x42020, 0, 0x40340, 0, 0x4020c, 0x1000, 0x40218, 0, 0x4021c, 1, 0x40200, 1, 0x4020c, 0]);
+        // Once disabled, no flip and no second disable.
+        assert!(unsafe { channels.disable_hdmi(&mut m, &mut TestClock, &sync, 0, 2) }.is_err());
+    }
+
+    #[test]
+    fn disable_wraps_a_full_window_ring_and_refuses_bad_state() {
+        let sync = SyncPage::new(Range { addr: 0x200_0000, size: 4096 });
+        let mut channels = lit(1015);
+        let mut m = DisableMmio { core: 124, window: 1015, selector: 0, notifier: 0, finish: true, puts: Vec::new() };
+        assert_eq!(unsafe { channels.disable_hdmi(&mut m, &mut TestClock, &sync, 0, 0) }, Ok([138, 12]));
+        assert_eq!(crate::rd32(channels.pages[1].cpu, 1015 * 4), Some(1 << 29));
+        // A PUT that moved behind our back, a bad SOR, or no FINISHED: refused.
+        let mut moved = lit(62);
+        let mut m = DisableMmio { core: 124, window: 63, selector: 0, notifier: 0, finish: true, puts: Vec::new() };
+        assert!(unsafe { moved.disable_hdmi(&mut m, &mut TestClock, &sync, 0, 0) }.is_err());
+        assert!(m.puts.is_empty());
+        let mut bad = lit(62);
+        let mut m = DisableMmio { core: 124, window: 62, selector: 0, notifier: 0, finish: true, puts: Vec::new() };
+        assert!(unsafe { bad.disable_hdmi(&mut m, &mut TestClock, &sync, 0, 4) }.is_err());
+        let mut stuck = lit(62);
+        let mut m = DisableMmio { core: 124, window: 62, selector: 0, notifier: 0, finish: false, puts: Vec::new() };
+        assert!(unsafe { stuck.disable_hdmi(&mut m, &mut TestClock, &sync, 0, 0) }.is_err());
+        assert_eq!(stuck.stage(), ChannelStage::CommitUnconfirmed);
     }
 }
