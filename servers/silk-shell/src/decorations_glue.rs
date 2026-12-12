@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Shell glue for `decorations.rs` (slice S1): title bar buttons (close,
 //! maximise, float), double-click to maximise, and the window menu a right
-//! click on a title bar opens. Every action runs the window manager's own
+//! click (or Ctrl+click) on a title bar opens, shown by Ruffle, the one
+//! context menu. Every action runs the window manager's own
 //! path (the frame light close, `toggle_zoom_frame`, the Super+Shift+V float
 //! toggle, `reparent_frame_to_scene`); dragging a title still moves the window
 //! by the existing drag and snap code. Kept out of main.rs so main.rs only
 //! holds hook lines.
 
-use crate::decorations::{self, Action, Button, DoubleClick, Press, TitleHit, WindowMenu};
+use crate::decorations::{self, Action, Button, DoubleClick, TitleHit};
 
-static mut MENU: WindowMenu = WindowMenu::new();
 static mut DOUBLE: DoubleClick = DoubleClick::new();
 /// The last frame geometry reported (frame, sid, x, y, w, h, scale).
 /// A menu row whose action has to wait for the click that chose it to end
@@ -36,39 +36,46 @@ unsafe fn title_at(x: i32, y: i32) -> Option<(u32, u64, TitleHit)> {
     }
 }
 
-/// Whether the window menu shows (it takes every press while it does).
-pub unsafe fn menu_shown() -> bool { (*core::ptr::addr_of!(MENU)).is_open() }
-
-unsafe fn menu_send() {
-    let word = (*core::ptr::addr_of!(MENU)).wire();
-    let _ = crate::pdx_call(sex_pdx::SLOT_DISPLAY, sex_pdx::window_menu::OP_WINDOW_MENU, word, 0, 0);
-}
+/// Whether the window menu shows (Ruffle takes every press while it does).
+pub unsafe fn menu_shown() -> bool { crate::ruffle_glue::window_menu_frame().is_some() }
 
 pub unsafe fn menu_close(reason: &str) {
-    if (*core::ptr::addr_of_mut!(MENU)).close() {
-        menu_send();
-        sex_pdx::serial_record!("[shell.decor.menu] open=0 reason={}", reason);
-    }
+    if menu_shown() { crate::ruffle_glue::close(reason); }
 }
 
+/// Opens `frame`'s window menu at (x, y), on the window the person is using.
 unsafe fn menu_open(frame: u32, sid: u64, x: i32, y: i32) {
-    let flags = crate::wm_frame_flags(frame).unwrap_or(0);
-    let current = (*core::ptr::addr_of!(crate::FRAMES)).iter().flatten().find(|f| f.frame_id == frame).map_or(crate::ACTIVE_SCENE_IDX, |f| f.scene_id);
-    let menu = sex_pdx::window_menu::Menu::new(x, y, crate::frame_is_zoomed(frame), flags & crate::FRAME_FLAG_FLOATING != 0,
-        crate::WORKSPACE_COUNT.min(sex_pdx::window_menu::MAX_WORKSPACES), current)
-        .grouped(crate::layouts_glue::tab_count(frame) > 1)
-        .with_tint(crate::frame_candy_tint(frame));
-    let (w, h) = (crate::desktop_width().max(0) as usize, crate::desktop_height().max(0) as usize);
-    // A screen that cannot hold the menu gets none, rather than an invisible
-    // modal menu that swallows clicks.
-    let Some(l) = sex_pdx::window_menu::Layout::new(&menu, w, h, scale()) else {
-        sex_pdx::serial_record!("[shell.decor.menu] open=0 frame={} sid={} reason=no_room", frame, sid);
+    if crate::FOCUSED_SURFACE_ID != sid { let _ = crate::try_set_focus(sid); }
+    let rows = crate::ruffle_glue::open_window(frame, x, y, false);
+    sex_pdx::serial_record!("[shell.decor.menu] open=1 frame={} sid={} rows={} x={} y={} via=ruffle", frame, sid, rows, x, y);
+}
+
+/// Ruffle's answer for `frame`'s window menu: the row's id, or None.
+pub unsafe fn window_menu_answer(frame: u32, id: Option<u16>) {
+    use crate::ruffle_glue as r;
+    let Some(id) = id else { sex_pdx::serial_record!("[shell.decor.menu] open=0 reason=dismissed"); return };
+    let action = match id {
+        r::W_MAXIMISE => Some(Action::ToggleMaximise),
+        r::W_FLOAT => Some(Action::ToggleFloat),
+        r::W_UNGROUP => Some(Action::Ungroup),
+        r::W_MINIMISE => Some(Action::Minimise),
+        r::W_CLOSE => Some(Action::Close),
+        r::W_TILE_LEFT | r::W_TILE_RIGHT => None,
+        n if (r::W_WORKSPACE..r::W_WORKSPACE + 9).contains(&n) => Some(Action::MoveToWorkspace((n - r::W_WORKSPACE) as u8)),
+        n if (r::W_TINT..=r::W_TINT + sex_pdx::window_menu::SWATCH_COUNT as u16).contains(&n) => Some(Action::SetTint((n - r::W_TINT) as u8)),
+        _ => { sex_pdx::serial_record!("[shell.decor.menu] open=0 reason=chose action=unknown id={}", id); return; }
+    };
+    let Some(action) = action else {
+        // Tiling to a side is the SilkBar's own action, on the focused window.
+        let left = id == r::W_TILE_LEFT;
+        if let Some(sid) = crate::active_surface_for_frame(frame) { if crate::FOCUSED_SURFACE_ID != sid { let _ = crate::try_set_focus(sid); } }
+        sex_pdx::serial_record!("[shell.decor.menu] open=0 reason=chose action={}", if left { "tile_left" } else { "tile_right" });
+        crate::silkbar_menus_glue::dispatch_action(if left { sex_pdx::silkbar_menus::MenuAction::TileLeft } else { sex_pdx::silkbar_menus::MenuAction::TileRight });
         return;
     };
-    (*core::ptr::addr_of_mut!(MENU)).open(frame, menu);
-    menu_send();
-    sex_pdx::serial_record!("[shell.decor.menu] open=1 frame={} sid={} rows={} x={} y={} w={} h={} row_h={} pad={}",
-        frame, sid, l.rows, l.panel.0, l.panel.1, l.panel.2, l.panel.3, l.row_h, l.pad);
+    sex_pdx::serial_record!("[shell.decor.menu] open=0 reason=chose action={}", action.name());
+    // Ungroup runs once the choosing click is over (the main loop's next turn).
+    if action == Action::Ungroup { DEFERRED = Some((frame, action)); } else { act(frame, action, "menu"); }
 }
 
 /// Runs a button's or a menu row's action on `frame` with the existing paths.
@@ -110,22 +117,7 @@ unsafe fn act(frame: u32, action: Action, via: &str) {
 /// or float button, or the second press of a double click on a title bar.
 /// Minimise, tabs and title drags keep the existing path.
 pub unsafe fn press(x: i32, y: i32) -> bool {
-    let menus = &mut *core::ptr::addr_of_mut!(MENU);
-    if menus.is_open() {
-        let (w, h) = (crate::desktop_width().max(0) as usize, crate::desktop_height().max(0) as usize);
-        match menus.press(x, y, w, h, scale()) {
-            Press::Inside => {}
-            Press::Dismiss => { menu_send(); sex_pdx::serial_record!("[shell.decor.menu] open=0 reason=outside"); }
-            Press::Choose { frame, action } => {
-                menu_send();
-                sex_pdx::serial_record!("[shell.decor.menu] open=0 reason=chose action={}", action.name());
-                // Ungroup runs once the choosing click is over (the main loop's next turn).
-                if action == Action::Ungroup { DEFERRED = Some((frame, action)); } else { act(frame, action, "menu"); }
-            }
-        }
-        return true;
-    }
-    let Some((frame, _, hit)) = title_at(x, y) else { (*core::ptr::addr_of_mut!(DOUBLE)).reset(); return false };
+    let Some((frame, sid, hit)) = title_at(x, y) else { (*core::ptr::addr_of_mut!(DOUBLE)).reset(); return false };
     match hit {
         TitleHit::Button(Button::Minimise) => { (*core::ptr::addr_of_mut!(DOUBLE)).reset(); false }
         TitleHit::Button(b) => {
@@ -135,11 +127,8 @@ pub unsafe fn press(x: i32, y: i32) -> bool {
         }
         TitleHit::Title => {
             if crate::APP_MODIFIERS.key(0).control {
-                if let Some(sid) = crate::active_surface_for_frame(frame) {
-                    if crate::FOCUSED_SURFACE_ID != sid { let _ = crate::try_set_focus(sid); }
-                }
                 (*core::ptr::addr_of_mut!(DOUBLE)).reset();
-                crate::silkbar_menus_glue::open_window_context(x, y);
+                menu_open(frame, sid, x, y);
                 return true;
             }
             let slop = crate::chrome_metrics().px(decorations::DOUBLE_CLICK_SLOP as u32) as i32;
@@ -154,39 +143,24 @@ pub unsafe fn press(x: i32, y: i32) -> bool {
 }
 
 /// Every pointer button, before programs see it. A right press on a title
-/// bar opens the window menu (or Space/Tile context menu when Ctrl is held);
-/// while the menu shows, programs get no button.
+/// bar opens the window menu.
 pub unsafe fn button(button: u8, pressed: bool) -> bool {
-    let open = (*core::ptr::addr_of!(MENU)).is_open();
-    if button == 2 && pressed {
-        if open { menu_close("right_click"); return true; }
-        let (x, y) = (crate::POINTER_X, crate::POINTER_Y);
-        let Some((frame, sid, _)) = title_at(x, y) else { return false };
-        if crate::FOCUSED_SURFACE_ID != sid { let _ = crate::try_set_focus(sid); }
-        if crate::APP_MODIFIERS.key(0).control {
-            crate::silkbar_menus_glue::open_window_context(x, y);
-        } else {
-            menu_open(frame, sid, x, y);
-        }
-        return true;
-    }
-    open
+    if button != 2 || !pressed { return false; }
+    let (x, y) = (crate::POINTER_X, crate::POINTER_Y);
+    let Some((frame, sid, _)) = title_at(x, y) else { return false };
+    menu_open(frame, sid, x, y);
+    true
 }
 
-/// Main loop: the menu follows the pointer and closes with its window, and
+/// Main loop: the window menu closes with its window, and
 /// the focused window's title bar geometry is reported when it changes.
 pub unsafe fn poll() {
     if let Some((frame, action)) = DEFERRED {
         if matches!(crate::INTERACTION, crate::InteractionState::Idle) { DEFERRED = None; act(frame, action, "menu"); }
     }
-    let menus = &mut *core::ptr::addr_of_mut!(MENU);
-    if let Some(frame) = menus.frame() {
+    if let Some(frame) = crate::ruffle_glue::window_menu_frame() {
         let alive = crate::active_surface_for_frame(frame).map_or(false, |sid| crate::surface_is_alive(sid)) && crate::frame_accepts_input(frame) && !crate::frame_is_parked(frame);
         if !alive { menu_close("window_gone"); }
-        else {
-            let (w, h) = (crate::desktop_width().max(0) as usize, crate::desktop_height().max(0) as usize);
-            if menus.hover(crate::POINTER_X, crate::POINTER_Y, w, h, scale()) { menu_send(); }
-        }
     }
     // Reported once a drag or resize has settled, not at every step.
     if matches!(crate::INTERACTION, crate::InteractionState::Dragging { .. } | crate::InteractionState::Resizing { .. } | crate::InteractionState::TabDragging { .. }) { return; }

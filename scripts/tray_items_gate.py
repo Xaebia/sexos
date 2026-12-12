@@ -2,8 +2,8 @@
 """Program tray items and notification replies (slice S2) on a booted desktop.
 
 Abacus is run from Spindle as `abacus tray`: it adds an item to the
-panel with a four-row menu. A click on the item opens the menu, which Display
-draws; its "Ask me a sum" row reaches the program, which posts a notification
+panel with a four-row menu. A click on the item opens the menu in Ruffle, the
+one context menu, which Display draws; its "Ask me a sum" row reaches the program, which posts a notification
 through Bell with a button and an inline reply field. The Shell shows it as a
 card; a click on the field, `12-5` typed with QMP keys and Enter send the
 reply to the program, which works it out (7). Closing the program takes its
@@ -16,7 +16,10 @@ from quil_autosave_gate import boot
 
 ROOT = Path(__file__).resolve().parents[1]
 ICON = r'\[shell.tray_items.icon\] slot=(\d+) label== x=(\d+) y=(\d+) size=(\d+)'
-MENU = r'\[shell.tray_items.menu\] open=1 pd={pd} id=0 rows=4 x=(\d+) y=(\d+) w=(\d+) h=(\d+) row_h=(\d+) pad=(\d+)'
+MENU = r'\[shell.tray_items.menu\] open=1 pd={pd} id=0 rows=4 icon=(\d+),(\d+) via=ruffle'
+RUFFLE = r'\[display.ruffle.draw\] depth=1 lit=\S+ panel=(\d+)x(\d+)\+(\d+)\+(\d+)'
+# sex_pdx::ruffle: PAD 5, ROW 26 (logical pixels; scale 1 at this resolution).
+PAD, ROW = 5, 26
 CARD = (r'\[shell.tray_items.card\] shown=1 actions=1 reply=1 x=(\d+) y=(\d+) w=(\d+) h=(\d+) action0=(\d+),(\d+) '
         r'field=(\d+),(\d+) send=(\d+),(\d+) close=(\d+),(\d+) summary=Abacus')
 FRAME = r'\[shell.decor.frame\] frame=(\d+) sid={sid} [^\n]*close=(-?\d+),(-?\d+) '
@@ -69,20 +72,22 @@ def main():
         step(r'\[display.tray_items\] section=icons count=1', s, 30)
         q.cmd('screendump', {'filename': str(out / 'tray-item.ppm')})
 
-        # A click on the item opens its menu, drawn by Display.
+        # A click on the item opens its menu in Ruffle, drawn by Display below the icon.
         s = len(t()); click(ix + size // 2, iy + size // 2)
-        menu = step(MENU.format(pd=pd), s)
-        mx, my, mw, mh, row_h, pad = map(int, menu.groups())
-        step(r'\[display.tray_items\] section=menu shown=1 rows=4 ', s)
-        step(rf'\[display.tray_items.draw\] menu rows=4 panel={mw}x{mh}\+{mx}\+{my}', s)
+        step(MENU.format(pd=pd), s)
+        step(r'\[shell.ruffle\] open=1 owner=tray rows=4 ', s)
+        step(r'\[display.ruffle\] shown=1 rows=4 ', s)
+        mw, mh, mx, my = map(int, step(RUFFLE, s).groups())
+        if not (my >= iy + size - 2 and mh >= 4 * ROW): raise RuntimeError(f'tray menu misplaced: {mw}x{mh}+{mx}+{my} icon y={iy}')
         time.sleep(1); q.cmd('screendump', {'filename': str(out / 'tray-menu.ppm')})
 
         # Row 3, "Ask me a sum", reaches the program, which posts a notification with a reply field.
-        s = len(t()); click(mx + pad + 20, my + pad + 3 * row_h + row_h // 2)
-        step(rf'\[shell.tray_items.menu\] open=0 reason=chose pd={pd} id=0 row=3', s)
+        s = len(t()); click(mx + 40, my + PAD + 3 * ROW + ROW // 2)
+        step(r'\[shell.ruffle\] open=0 owner=tray reason=chose chose=4', s)
+        step(rf'\[shell.tray_items.menu\] open=0 reason=chose pd={pd} id=0 row=3 ok=1', s)
         step(rf'\[shell.tray_items.told\] pd={pd} task={task} event=Menu \{{ item: 0, row: 3 \}} ok=1', s)
         step(r'\[abacus.tray.menu\] item=0 row=3 label=Ask me a sum', s)
-        step(r'\[display.tray_items\] section=menu shown=0 ', s)
+        step(r'\[display.ruffle\] shown=0', s)
         step(r'\[abacus.notify.ask\] tag=1 posted=1', s)
         step(rf'\[shell.tray_items.actions\] pd={pd} task={task} committed=1 ok=1', s)
         step(rf'\[shell.tray_items.paired\] id=\d+ pd={pd} tag=1 queued=0', s)
@@ -122,7 +127,7 @@ def main():
             if bad in text: raise RuntimeError('guest reported ' + bad)
         result = dict(ok=True, target=int(pd), task=int(task), sid=sid, icon=[ix, iy, size], menu=[mx, my, mw, mh], field=[fx, fy],
                       reply=reply[0], steps=steps,
-                      scope=f'QEMU {a.resolution}: a program tray item with a menu drawn by Display, a menu row reaching the program, '
+                      scope=f'QEMU {a.resolution}: a program tray item with its menu in Ruffle drawn by Display, a menu row reaching the program, '
                             'a notification card with an inline reply typed with keys and sent with Enter, and the item gone with the program')
         (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n'); print(json.dumps(result))
     except Exception as e:

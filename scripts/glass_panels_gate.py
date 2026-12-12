@@ -2,8 +2,8 @@
 """Frosted glass behind menus and panels (slice S6b) on a booted desktop.
 
 The calculator is opened from Spindle and its title bar right-clicked: the
-window menu shows, and Display says it drew the menu as glass
-(`[display.glass] panel=window_menu glass=1 radius=R alpha=A rect=... tint=...
+window menu shows in Ruffle, the one context menu, and Display says it drew
+the menu as glass (`[display.glass] panel=ruffle glass=1 radius=R alpha=A rect=... tint=...
 floor=F ceil=C`). The screen before the menu (pointer parked away) and with
 it are compared: inside the menu every background pixel is what
 `servers/sexdisplay/src/glass.rs` makes of the desktop under it (two box
@@ -21,8 +21,14 @@ from quil_autosave_gate import boot
 
 ROOT = Path(__file__).resolve().parents[1]
 FRAME = (r'\[shell.decor.frame\] frame=(\d+) sid={sid} x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+) title_h=(\d+) title_x=(-?\d+) ')
-MENU = r'\[shell.decor.menu\] open=1 frame={frame} sid={sid} rows=(\d+) x=(\d+) y=(\d+) w=(\d+) h=(\d+) row_h=(\d+) pad=(\d+)'
-GLASS = (r'\[display.glass\] panel=window_menu glass=1 radius=(\d+) alpha=(\d+) rect=(\d+)x(\d+)\+(\d+)\+(\d+) '
+MENU = r'\[shell.decor.menu\] open=1 frame={frame} sid={sid} rows=(\d+) x=(-?\d+) y=(-?\d+) via=ruffle'
+DRAW = r'\[display.ruffle.draw\] depth=1 lit=(-?\d+) panel=(\d+)x(\d+)\+(\d+)\+(\d+)'
+# sex_pdx::ruffle (logical pixels): PAD above the first row, ROW per row, LINE_ROW per rule.
+PAD, ROW, LINE_ROW = 5, 26, 9
+# The window menu's top level, top to bottom: (item index, row or rule). Items
+# are numbered as the Shell adds them, submenu rows right after their parent.
+WINDOW_TOP = [(0, 'row'), (1, 'row'), (2, 'row'), (3, 'row'), (4, 'rule'), (5, 'row'), (14, 'row'), (24, 'rule'), (25, 'row'), (26, 'row')]
+GLASS = (r'\[display.glass\] panel=ruffle glass=1 radius=(\d+) alpha=(\d+) rect=(\d+)x(\d+)\+(\d+)\+(\d+) '
          r'tint=([0-9a-f]{6}) floor=(\d+) ceil=(\d+)')
 METRICS = r'\[display.chrome.metrics\] scale=(\d+) bar=(\d+) '
 
@@ -151,18 +157,23 @@ def main():
         w, h, before = shot('00-before')
         tx, ty = max(title_x + 40, fx + fw // 2), fy + title_h // 2
         move(tx, ty); s = len(t()); click('right')
-        menu = step(MENU.format(frame=fid, sid=sid), s)
-        rows, mx, my, mw, mh, row_h, pad = map(int, menu.groups())
-        shown = step(rf'\[display.window_menu\] shown=1 rows={rows} x=\d+ y=\d+ hover=(-?\d+)', s)
+        rows = int(step(MENU.format(frame=fid, sid=sid), s)[1])
+        step(rf'\[display.ruffle\] shown=1 rows={rows} ', s)
+        _, mw, mh, mx, my = map(int, step(DRAW, s).groups())
         gl = step(GLASS, s)
         radius, alpha, iw, ih, ix, iy = map(int, gl.groups()[:6])
         params = dict(tint=int(gl[7], 16), alpha=alpha, floor=int(gl[8]), ceil=int(gl[9]))
-        if (ix, iy, iw, ih) != (mx + scale, my + scale, mw - 2 * scale, mh - 2 * scale):
-            raise RuntimeError(f'glass rect {iw}x{ih}+{ix}+{iy} is not the menu {mw}x{mh}+{mx}+{my} inside its rim')
+        if (ix, iy, iw, ih) != (mx, my, mw, mh):
+            raise RuntimeError(f'glass rect {iw}x{ih}+{ix}+{iy} is not the menu {mw}x{mh}+{mx}+{my}')
         if radius != 6 * min(max(scale, 1), 3): raise RuntimeError(f'radius {radius} at scale {scale}')
         time.sleep(.5)
-        hover = int(re.findall(rf'\[display.window_menu\] shown=1 rows={rows} x=\d+ y=\d+ hover=(-?\d+)', t()[s:])[-1])
+        hover = int(re.findall(DRAW, t()[s:])[-1][0])
         _, _, after = shot('01-menu')
+        # Where each top-level row and rule is.
+        bands, y = [], my + PAD * scale
+        for item, kind in WINDOW_TOP:
+            hgt = (ROW if kind == 'row' else LINE_ROW) * scale
+            bands.append((item, kind, y, hgt)); y += hgt
 
         inner = (ix, iy, iw, ih)
         blurred = frost(before, inner, radius, (0, bar, w, h), params)
@@ -174,11 +185,9 @@ def main():
         skip = set()
         for (x, y) in blurred:
             if not lo <= luminance(after(x, y)) <= hi: skip.add((x, y))
-        if hover >= 0:
-            top = my + pad + hover * row_h
-            skip.update((x, y) for y in range(top, top + row_h) for x in range(ix, ix + iw))
-        close_top = my + pad + (rows - 1) * row_h
-        skip.update((x, y) for y in range(close_top, close_top + scale) for x in range(ix, ix + iw))
+        for item, kind, top, hgt in bands:
+            if kind == 'rule' or item == hover:
+                skip.update((x, y) for y in range(top, top + hgt) for x in range(ix, ix + iw))
         skip.update((x, y) for y in range(ty - 2, ty + 20 * scale) for x in range(tx - 2, tx + 12 * scale))
         grown = set()
         for (x, y) in skip:
@@ -212,10 +221,10 @@ def main():
 
         # Every row's label reads against the glass around it.
         worst = 99.0
-        for i in range(rows):
-            if i == hover: continue
-            top = my + pad + i * row_h
-            cells = [(x, y) for y in range(top + scale, top + row_h) for x in range(ix, ix + iw)
+        for item, kind, top, hgt in bands:
+            if kind == 'rule' or item == hover: continue
+            i = item
+            cells = [(x, y) for y in range(top + scale, top + hgt) for x in range(ix, ix + iw)
                      if not (tx - 2 <= x < tx + 12 * scale and ty - 2 <= y < ty + 20 * scale)]
             ground = [after(*k) for k in cells if k in gset]
             ink = [after(*k) for k in cells if k in skip]
@@ -228,14 +237,14 @@ def main():
 
         # A click outside closes it; shown again, the glass is logged again.
         s = len(t()); move(min(mx + mw + 40, rw - 4), my + mh // 2); click('left')
-        step(r'\[shell.decor.menu\] open=0 reason=outside', s)
-        step(r'\[display.window_menu\] shown=0', s)
+        step(r'\[shell.decor.menu\] open=0 reason=dismissed', s)
+        step(r'\[display.ruffle\] shown=0', s)
         time.sleep(1)
         s = len(t()); move(tx, ty); click('right')
         step(MENU.format(frame=fid, sid=sid), s)
         step(GLASS, s)
         s = len(t()); move(min(mx + mw + 40, rw - 4), my + mh // 2); click('left')
-        step(r'\[display.window_menu\] shown=0', s)
+        step(r'\[display.ruffle\] shown=0', s)
 
         text = t()
         for bad in ('KERNEL PANIC', 'panicked', '[abacus.fatal]'):
@@ -247,7 +256,7 @@ def main():
         (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n'); print(json.dumps(result))
     except Exception as e:
         (out / 'result.json').write_text(json.dumps(dict(ok=False, error=str(e), steps=steps)) + '\n')
-        keep = re.compile(r'glass|window_menu|decor\.menu|theme|PANIC|panic|fault', re.I)
+        keep = re.compile(r'glass|ruffle|decor\.menu|theme|PANIC|panic|fault', re.I)
         for line in [l for l in t().splitlines() if keep.search(l)][-80:]: print('[serial]', line[:200])
         raise
     finally:

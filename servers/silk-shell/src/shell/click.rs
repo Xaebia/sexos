@@ -17,6 +17,9 @@ const SCENE_SETTINGS_PANEL_H: u32 = SILK_CHROME_TEMPLATE_DEFAULT.settings_panel_
 /// Emits [shell.click_focus.down/hit/miss] markers.
 /// Emits [shell.frame.rim.drag.start] for rim drag, [shell.frame.chrome.capture] for other chrome.
 pub(crate) unsafe fn click_hit_test_and_focus(px: i32, py: i32, buttons_val: u8) -> (HitTarget, bool) {
+    // A press the context menu (Ruffle) took, choosing a row or closing it, is
+    // not also a click on the window under it.
+    if ruffle_glue::press_was_taken() { return (HitTarget::None, true); }
     if buttons_val&1!=0&&recording_stop_hit(px,py){return(HitTarget::None,true);}
     if buttons_val&1!=0&&share_stop_hit(px,py){return(HitTarget::None,true);}
     // The screen-share picker (shown on the overview) takes every click while it is open.

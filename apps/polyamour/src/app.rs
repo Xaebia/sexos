@@ -223,6 +223,24 @@ impl App {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    /// Hands an open pointer menu to the system's context menu (Ruffle): it
+    /// leaves Polyamour's own drawing, and the frame is drawn again without it.
+    /// None when no pointer menu is open.
+    pub fn take_pointer_menu(&mut self) -> Option<crate::ui::Popup> {
+        if !self.popup.as_ref().is_some_and(crate::ruffle_menu::is_pointer_menu) { return None; }
+        let p = self.popup.take();
+        self.draw(None);
+        p
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    /// Ruffle could not show `p`: Polyamour draws it itself after all.
+    pub fn restore_menu(&mut self, p: crate::ui::Popup) {
+        p.draw(&mut self.painter, self.ui.mouse);
+        self.popup = Some(p);
+    }
+
     /// Open the File Browser in the current file's folder.
     pub fn browse(&mut self, purpose: Purpose) {
         let path = self.doc.path.as_deref().map(std::path::Path::new);
