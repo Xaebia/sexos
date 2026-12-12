@@ -382,6 +382,12 @@ struct WorldVoice {
     wear_cents: f64,
     wear_buzz: f64,
 
+    // Per-note MPE state (zero heap allocations)
+    note_bend_st: f64,
+    note_timbre: f64,
+    poly_press: f64,
+    release_vel: f64,
+
     // Pan position (-1..1)
     pan: f64,
 }
@@ -416,6 +422,10 @@ impl WorldVoice {
             transient_bp: Biquad::bandpass_peak(fs, 900.0, 1.4),
             wear_cents: 0.0,
             wear_buzz: 0.0,
+            note_bend_st: 0.0,
+            note_timbre: 0.5,
+            poly_press: 0.0,
+            release_vel: 0.5,
             pan: 0.0,
         }
     }
@@ -428,6 +438,10 @@ impl WorldVoice {
         self.transient_env = 0.0;
         self.bayan_bend_env = 0.0;
         self.grace_remaining = 0.0;
+        self.note_bend_st = 0.0;
+        self.note_timbre = 0.5;
+        self.poly_press = 0.0;
+        self.release_vel = 0.5;
         self.noise_bp1.reset();
         self.transient_bp.reset();
         self.voice_lp.reset();
@@ -1100,9 +1114,10 @@ impl WorldWindSynth {
 
                 let sample = match self.kind {
                     WorldWindKind::Bagpipes => {
-                        // Fast chanter valve attack & crisp release
+                        // Fast chanter valve attack & crisp release (velocity-sensitive via MPE release_vel)
                         let target = if v.held || v.sustained { v.velocity } else { 0.0 };
-                        let tau = if target > v.amp_env { 0.012 } else { 0.032 };
+                        let rel_tau = (0.048 - 0.032 * v.release_vel).clamp(0.012, 0.065);
+                        let tau = if target > v.amp_env { 0.012 } else { rel_tau };
                         v.amp_env += (target - v.amp_env) * (1.0 - (-dt / tau).exp());
                         if !v.held && !v.sustained && v.amp_env < 1e-4 {
                             v.active = false;
@@ -1123,7 +1138,11 @@ impl WorldWindSynth {
                             v.vib_phase -= TWO_PI;
                         }
                         let vib_semi = self.vibrato_depth * 0.18 * v.vib_phase.sin();
-                        let total_semi = self.pitch_bend_semi + grace_semi + vib_semi + v.wear_cents * 0.01;
+                        let total_semi = self.pitch_bend_semi
+                            + v.note_bend_st
+                            + grace_semi
+                            + vib_semi
+                            + v.wear_cents * 0.01;
                         let f = (v.cur_hz * (total_semi / 12.0).exp2()).clamp(60.0, fs * 0.42);
 
                         v.phase += f * dt;
@@ -1134,7 +1153,13 @@ impl WorldWindSynth {
 
                         // Conical double-reed pulse + sharp asymmetric reed-slit nonlinearity
                         // Generates authentic bright harmonic comb through 12+ kHz
-                        let bite = 3.2 + self.slap_tone * 3.5 + expr * 2.0 - w_exciter * 0.5;
+                        let voice_expr = (expr + v.poly_press * 0.25).clamp(0.05, 1.0);
+                        let bite = (3.2
+                            + self.slap_tone * 3.5
+                            + voice_expr * 2.0
+                            + (v.note_timbre - 0.5) * 2.2
+                            - w_exciter * 0.5)
+                            .max(0.5);
                         let pulse = (bite * p.sin() + 0.65 * (2.0 * p).cos() + 0.45 * (3.0 * p).sin()).tanh();
                         // Sharp conical double-reed click/edge component
                         let edge = ((bite * 2.4) * (p - 0.35).sin()).tanh() - ((bite * 2.4) * (p + 0.35).sin()).tanh();
@@ -1150,22 +1175,31 @@ impl WorldWindSynth {
                             + 0.09 * (12.0 * p).sin();
                         let reed_air = (v.noise_bp1.process(pink) + white * 0.28)
                             * (self.breath_noise * 0.32 + w_noise * 0.14);
-                        let raw = (reed * 0.26 + reed_air) * v.amp_env * (0.45 + 0.55 * expr);
+                        let raw = (reed * 0.26 + reed_air) * v.amp_env * (0.45 + 0.55 * voice_expr);
                         v.voice_lp.process(raw)
                     }
 
                     WorldWindKind::Shakuhachi | WorldWindKind::PanFlute | WorldWindKind::Erhu => 0.0,
 
                     WorldWindKind::Tabla | WorldWindKind::Djembe => {
-                        // Bayan wrist-heel tension pitch-bend envelope
+                        // Bayan wrist-heel tension pitch-bend envelope + per-note MPE pitch/pressure
+                        let mut swell = 0.0;
+                        let mut retune_needed = false;
                         if v.is_bayan && v.bayan_bend_env > 1e-4 {
                             v.bayan_bend_phase += dt;
                             v.bayan_bend_env *= (-dt / 0.14).exp();
                             // Smooth rising then settling wrist pressure curve
-                            let swell = (1.0 - (-v.bayan_bend_phase / 0.035).exp()) * v.bayan_bend_env;
+                            swell = (1.0 - (-v.bayan_bend_phase / 0.035).exp()) * v.bayan_bend_env;
+                            retune_needed = true;
+                        }
+                        if v.note_bend_st.abs() > 1e-4 || v.poly_press > 1e-4 {
+                            retune_needed = true;
+                        }
+                        if retune_needed {
                             let bend_semi = self.bend_depth * 4.5 * swell
                                 + self.pitch_bend_semi
-                                + self.channel_pressure * 3.0;
+                                + v.note_bend_st
+                                + (self.channel_pressure + v.poly_press).clamp(0.0, 1.0) * 3.0;
                             let mult = (bend_semi / 12.0).exp2();
                             for m in 0..v.num_modes {
                                 v.modes[m].retune(fs, mult);
@@ -1200,8 +1234,9 @@ impl WorldWindSynth {
                             continue;
                         }
 
-                        // Soft membrane saturation at high velocity
-                        let combined = (modal_sum * 0.68 + trans * 0.62) * (0.45 + 0.55 * expr);
+                        // Soft membrane saturation at high velocity (MPE timbre scales brightness/drive)
+                        let timbre_scale = (1.0 + 0.30 * (v.note_timbre - 0.5)).clamp(0.65, 1.35);
+                        let combined = (modal_sum * 0.68 + trans * 0.62 * timbre_scale) * (0.45 + 0.55 * expr);
                         (combined * 1.15).tanh() * 0.88
                     }
                 };
@@ -1314,6 +1349,10 @@ impl PmsInstrument for WorldWindSynth {
             v.note_time = 0.0;
             v.wear_cents = w_cents;
             v.wear_buzz = w_buzz;
+            v.note_bend_st = 0.0;
+            v.note_timbre = 0.5;
+            v.poly_press = 0.0;
+            v.release_vel = 0.5;
 
             v.pan = match kind {
                 WorldWindKind::Bagpipes => 0.04,
@@ -1337,19 +1376,25 @@ impl PmsInstrument for WorldWindSynth {
     }
 
     fn note_off(&mut self, note: u8) {
+        self.note_off_velocity(note, 64);
+    }
+
+    fn note_off_velocity(&mut self, note: u8, velocity: u8) {
         if let Some(ref mut erhu) = self.erhu_engine {
-            erhu.note_off(note);
+            erhu.note_off_velocity(note, velocity);
             return;
         }
         if let Some(ref mut flute) = self.flute_engine {
-            flute.note_off(note);
+            flute.note_off_velocity(note, velocity);
             return;
         }
+        let rel_vel = (velocity as f64 / 127.0).clamp(0.0, 1.0);
         if self.kind.is_percussive() {
             // Hand drums ring naturally after strike; just mark unheld
             for v in &mut self.voices {
                 if v.active && v.note == note {
                     v.held = false;
+                    v.release_vel = rel_vel;
                 }
             }
             return;
@@ -1357,6 +1402,7 @@ impl PmsInstrument for WorldWindSynth {
         for v in &mut self.voices {
             if v.active && v.note == note && v.held {
                 v.held = false;
+                v.release_vel = rel_vel;
                 if self.sustain_pedal {
                     v.sustained = true;
                 }
@@ -1453,6 +1499,57 @@ impl PmsInstrument for WorldWindSynth {
         }
         if let Some(ref mut flute) = self.flute_engine {
             flute.channel_pressure(self.channel_pressure);
+        }
+    }
+
+    fn poly_pressure(&mut self, note: u8, v: f64) {
+        let p = v.clamp(0.0, 1.0);
+        if let Some(ref mut erhu) = self.erhu_engine {
+            erhu.poly_pressure(note, p);
+            return;
+        }
+        if let Some(ref mut flute) = self.flute_engine {
+            flute.poly_pressure(note, p);
+            return;
+        }
+        for voice in &mut self.voices {
+            if voice.active && voice.note == note {
+                voice.poly_press = p;
+            }
+        }
+    }
+
+    fn note_bend(&mut self, note: u8, semitones: f64) {
+        let st = semitones.clamp(-48.0, 48.0);
+        if let Some(ref mut erhu) = self.erhu_engine {
+            erhu.note_bend(note, st);
+            return;
+        }
+        if let Some(ref mut flute) = self.flute_engine {
+            flute.note_bend(note, st);
+            return;
+        }
+        for voice in &mut self.voices {
+            if voice.active && voice.note == note {
+                voice.note_bend_st = st;
+            }
+        }
+    }
+
+    fn note_timbre(&mut self, note: u8, v: f64) {
+        let t = v.clamp(0.0, 1.0);
+        if let Some(ref mut erhu) = self.erhu_engine {
+            erhu.note_timbre(note, t);
+            return;
+        }
+        if let Some(ref mut flute) = self.flute_engine {
+            flute.note_timbre(note, t);
+            return;
+        }
+        for voice in &mut self.voices {
+            if voice.active && voice.note == note {
+                voice.note_timbre = t;
+            }
         }
     }
 
@@ -1721,6 +1818,29 @@ mod tests {
 
             assert_eq!(la, lb, "{:?} L not bit-identical at wear=0", kind);
             assert_eq!(ra, rb, "{:?} R not bit-identical at wear=0", kind);
+        }
+    }
+
+    #[test]
+    fn mpe_per_note_methods_clean_and_finite() {
+        for &kind in &ALL_KINDS {
+            let mut synth = WorldWindSynth::new(kind, 48_000.0);
+            synth.note_on(62, 100);
+            synth.note_bend(62, 1.5);
+            synth.note_timbre(62, 0.85);
+            synth.poly_pressure(62, 0.7);
+            let mut l = vec![0.0_f32; 4096];
+            let mut r = vec![0.0_f32; 4096];
+            synth.render(&mut l, &mut r);
+            synth.note_off_velocity(62, 110);
+            let mut tl = vec![0.0_f32; 4096];
+            let mut tr = vec![0.0_f32; 4096];
+            synth.render(&mut tl, &mut tr);
+            assert!(
+                l.iter().chain(&r).chain(&tl).chain(&tr).all(|s| s.is_finite()),
+                "{:?} produced non-finite samples under MPE modulation",
+                kind
+            );
         }
     }
 }

@@ -18,6 +18,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::chain::VolkerChain;
+use crate::effect::VoltEffect;
+use crate::prochannel::ProChannel;
 
 /// Native SexOS audio sample rate (48 kHz).
 pub const SEXOS_SAMPLE_RATE: f32 = 48_000.0;
@@ -501,9 +503,69 @@ impl SexosVrilHost {
     pub fn process_l1<const N: usize>(
         &mut self,
         block: &mut L1FusedBlock<N>,
+        mod_bus: Option<&mut SexosModBus>,
+    ) {
+        self.process_l1_inner(block, None, mod_bus);
+    }
+
+    /// Process an L1 fused stereo quantum with an external L1 sidechain key block
+    /// routed into `VolkerChain`'s `VM-COMP` detector (zero heap allocations, zero syscalls).
+    pub fn process_l1_with_sidechain<const N: usize>(
+        &mut self,
+        block: &mut L1FusedBlock<N>,
+        sidechain: &L1FusedBlock<N>,
+        mod_bus: Option<&mut SexosModBus>,
+    ) {
+        self.process_l1_inner(block, Some(sidechain), mod_bus);
+    }
+
+    /// Zero-allocation slice-based sidechain entry point (up to `SEXOS_MAX_BLOCK` per call;
+    /// longer buffers are processed in `SEXOS_MAX_BLOCK` L1 chunks) for non-POSIX SexOS rings.
+    pub fn process_with_sidechain(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sc_left: &[f32],
+        sc_right: &[f32],
         mut mod_bus: Option<&mut SexosModBus>,
     ) {
+        let total = left.len().min(right.len());
+        let mut offset = 0usize;
+        while offset < total {
+            let len = (total - offset).min(SEXOS_MAX_BLOCK);
+            let mut blk = L1Block128::new();
+            let mut sc_blk = L1Block128::new();
+            blk.left[..len].copy_from_slice(&left[offset..offset + len]);
+            blk.right[..len].copy_from_slice(&right[offset..offset + len]);
+            let sc_l_len = sc_left.len().saturating_sub(offset).min(len);
+            let sc_r_len = sc_right.len().saturating_sub(offset).min(len);
+            sc_blk.left[..sc_l_len].copy_from_slice(&sc_left[offset..offset + sc_l_len]);
+            sc_blk.right[..sc_r_len].copy_from_slice(&sc_right[offset..offset + sc_r_len]);
+            self.process_l1_inner_len(&mut blk, Some(&sc_blk), len, mod_bus.as_deref_mut());
+            left[offset..offset + len].copy_from_slice(&blk.left[..len]);
+            right[offset..offset + len].copy_from_slice(&blk.right[..len]);
+            offset += len;
+        }
+    }
+
+    fn process_l1_inner<const N: usize>(
+        &mut self,
+        block: &mut L1FusedBlock<N>,
+        sidechain: Option<&L1FusedBlock<N>>,
+        mod_bus: Option<&mut SexosModBus>,
+    ) {
         let n = N.min(SEXOS_MAX_BLOCK);
+        self.process_l1_inner_len(block, sidechain, n, mod_bus);
+    }
+
+    fn process_l1_inner_len<const N: usize>(
+        &mut self,
+        block: &mut L1FusedBlock<N>,
+        sidechain: Option<&L1FusedBlock<N>>,
+        n: usize,
+        mut mod_bus: Option<&mut SexosModBus>,
+    ) {
+        let n = n.min(N).min(SEXOS_MAX_BLOCK);
         if n == 0 {
             return;
         }
@@ -542,8 +604,17 @@ impl SexosVrilHost {
 
         // 2. Execute DSP chain inside hardware cycle budget guard.
         let t0 = CycleBudgetGuard::read_cycles();
-        self.chain
-            .process(&mut block.left[..n], &mut block.right[..n]);
+        if let Some(sc) = sidechain {
+            self.chain.process_with_sidechain(
+                &mut block.left[..n],
+                &mut block.right[..n],
+                &sc.left[..n],
+                &sc.right[..n],
+            );
+        } else {
+            self.chain
+                .process(&mut block.left[..n], &mut block.right[..n]);
+        }
         let t1 = CycleBudgetGuard::read_cycles();
         let elapsed = t1.wrapping_sub(t0);
 
@@ -602,6 +673,216 @@ impl SexosVrilHost {
         }
 
         // 5. Update lock-free telemetry.
+        self.telemetry
+            .record(peak_l, peak_r, gr_db, elapsed, overrun);
+    }
+}
+
+/// Target parameter on [`ProChannel`] for zero-syscall [`SexosModBus`] audio-rate modulation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProChannelModTarget {
+    /// Console / tape drive amount (`0.0..=1.0`).
+    ConsoleDrive,
+    /// Channel compressor threshold (`0.0..=1.0` -> `-48..0 dB`).
+    CompThreshold,
+    /// Channel compressor ratio (`0.0..=1.0` -> `1.5:1..20:1`).
+    CompRatio,
+    /// Channel compressor parallel mix (`0.0..=1.0`).
+    CompMix,
+    /// DynamicEq band `0..8` gain (`0.0..=1.0` -> `-18..+18 dB`).
+    EqBandGain(u8),
+    /// DynamicEq band `0..8` frequency (`0.0..=1.0` -> `20 Hz..20 kHz`).
+    EqBandFreq(u8),
+    /// Output trim (`0.0..=1.0` -> `-12..+12 dB`).
+    OutputTrim,
+}
+
+/// Modulation routing entry connecting a [`SexosModBus`] lane (`0..16`) to a
+/// [`ProChannel`] parameter target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProChannelModRoute {
+    pub lane: u8,
+    pub target: ProChannelModTarget,
+    pub base: f32,
+    pub depth: f32,
+}
+
+/// Zero-allocation, zero-syscall SexOS SASOS real-time host wrapping [`ProChannel`]
+/// with [`CycleBudgetGuard`] fault isolation, 16-lane [`SexosModBus`] modulation,
+/// and lock-free [`SexosVrilTelemetry`].
+pub struct SexosProChannelHost {
+    pub channel: ProChannel,
+    pub guard: CycleBudgetGuard,
+    pub telemetry: SexosVrilTelemetry,
+    routes: [Option<ProChannelModRoute>; SEXOS_MAX_MOD_ROUTES],
+    pub publish_gr_lane: Option<usize>,
+    pub publish_env_lane: Option<usize>,
+    dry_l: [f32; SEXOS_MAX_BLOCK],
+    dry_r: [f32; SEXOS_MAX_BLOCK],
+}
+
+impl SexosProChannelHost {
+    /// Construct a new SexOS `ProChannel` host at `sample_rate` with the given cycle
+    /// budget and fault policy.
+    pub fn new(sample_rate: f32, budget_cycles: u64, policy: FaultPolicy) -> Self {
+        Self {
+            channel: ProChannel::new(sample_rate),
+            guard: CycleBudgetGuard::new(budget_cycles, policy),
+            telemetry: SexosVrilTelemetry::new(),
+            routes: [None; SEXOS_MAX_MOD_ROUTES],
+            publish_gr_lane: None,
+            publish_env_lane: None,
+            dry_l: [0.0; SEXOS_MAX_BLOCK],
+            dry_r: [0.0; SEXOS_MAX_BLOCK],
+        }
+    }
+
+    /// Add a modulation route into the fixed-capacity route table.
+    pub fn add_route(&mut self, route: ProChannelModRoute) -> bool {
+        for slot in &mut self.routes {
+            if slot.is_none() {
+                *slot = Some(route);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove all modulation routes.
+    pub fn clear_routes(&mut self) {
+        self.routes = [None; SEXOS_MAX_MOD_ROUTES];
+    }
+
+    /// Inspect the fixed-capacity route table.
+    #[inline]
+    pub fn routes(&self) -> &[Option<ProChannelModRoute>; SEXOS_MAX_MOD_ROUTES] {
+        &self.routes
+    }
+
+    /// Process an L1 fused stereo quantum through `ProChannel` with zero heap allocations
+    /// and zero syscalls.
+    pub fn process_l1<const N: usize>(
+        &mut self,
+        block: &mut L1FusedBlock<N>,
+        mut mod_bus: Option<&mut SexosModBus>,
+    ) {
+        let n = N.min(SEXOS_MAX_BLOCK);
+        if n == 0 {
+            return;
+        }
+
+        if self.guard.quarantined {
+            block.zero();
+            self.telemetry.record(0.0, 0.0, 0.0, 0, false);
+            return;
+        }
+
+        // Snapshot dry input for DryPass fault recovery.
+        self.dry_l[..n].copy_from_slice(&block.left[..n]);
+        self.dry_r[..n].copy_from_slice(&block.right[..n]);
+
+        // 1. Apply incoming SexosModBus modulation routes (zero allocs).
+        if let Some(bus) = mod_bus.as_deref() {
+            let inv_n = 1.0 / (n as f32);
+            for route in self.routes.iter().flatten() {
+                let lane_idx = route.lane as usize;
+                if lane_idx >= SEXOS_MOD_LANES {
+                    continue;
+                }
+                let lane = &bus.lanes[lane_idx];
+                let mut sum = 0.0_f32;
+                for &s in &lane[..n] {
+                    if s.is_finite() {
+                        sum += s;
+                    }
+                }
+                let mod_val = sum * inv_n;
+                let target = (route.base + mod_val * route.depth).clamp(0.0, 1.0);
+                match route.target {
+                    ProChannelModTarget::ConsoleDrive => self.channel.set_console_drive(target),
+                    ProChannelModTarget::CompThreshold => {
+                        self.channel.set_control("comp_thresh", target);
+                    }
+                    ProChannelModTarget::CompRatio => {
+                        self.channel.set_control("comp_ratio", target);
+                    }
+                    ProChannelModTarget::CompMix => self.channel.set_comp_mix(target),
+                    ProChannelModTarget::EqBandGain(b) => {
+                        self.channel.set_eq_band_param(b as usize, "gain", target);
+                    }
+                    ProChannelModTarget::EqBandFreq(b) => {
+                        self.channel.set_eq_band_param(b as usize, "freq", target);
+                    }
+                    ProChannelModTarget::OutputTrim => {
+                        self.channel.set_control("output_trim", target);
+                    }
+                }
+            }
+        }
+
+        // 2. Execute ProChannel DSP inside hardware cycle budget guard.
+        let t0 = CycleBudgetGuard::read_cycles();
+        self.channel
+            .process(&mut block.left[..n], &mut block.right[..n]);
+        let t1 = CycleBudgetGuard::read_cycles();
+        let elapsed = t1.wrapping_sub(t0);
+
+        // 3. Enforce finite output & cycle budget policy.
+        let all_finite = block.left[..n].iter().all(|x| x.is_finite())
+            && block.right[..n].iter().all(|x| x.is_finite());
+        let overrun = self.guard.budget_cycles > 0 && elapsed > self.guard.budget_cycles;
+        if overrun {
+            self.guard.overruns = self.guard.overruns.saturating_add(1);
+        }
+
+        if !all_finite || overrun {
+            match self.guard.policy {
+                FaultPolicy::DryPass => {
+                    for i in 0..n {
+                        let dl = self.dry_l[i];
+                        let dr = self.dry_r[i];
+                        block.left[i] = if dl.is_finite() { dl } else { 0.0 };
+                        block.right[i] = if dr.is_finite() { dr } else { 0.0 };
+                    }
+                }
+                FaultPolicy::Silence => {
+                    block.zero();
+                }
+                FaultPolicy::Quarantine => {
+                    block.zero();
+                    self.guard.quarantined = true;
+                }
+            }
+        }
+
+        // 4. Publish GR & output envelope onto SexosModBus.
+        let mut peak_l = 0.0_f32;
+        let mut peak_r = 0.0_f32;
+        for i in 0..n {
+            peak_l = peak_l.max(block.left[i].abs());
+            peak_r = peak_r.max(block.right[i].abs());
+        }
+        let (gr_l, gr_r) = self.channel.last_gr_db();
+        let gr_db = 0.5 * (gr_l + gr_r);
+        let gr_norm = (-gr_db / 24.0).clamp(0.0, 1.0);
+
+        if let Some(bus) = mod_bus.as_deref_mut() {
+            if let Some(gr_lane) = self.publish_gr_lane {
+                if gr_lane < SEXOS_MOD_LANES {
+                    bus.lanes[gr_lane][..n].fill(gr_norm);
+                }
+            }
+            if let Some(env_lane) = self.publish_env_lane {
+                if env_lane < SEXOS_MOD_LANES {
+                    let dst = &mut bus.lanes[env_lane];
+                    for i in 0..n {
+                        dst[i] = 0.5 * (block.left[i].abs() + block.right[i].abs());
+                    }
+                }
+            }
+        }
+
+        // 5. Record lock-free telemetry.
         self.telemetry
             .record(peak_l, peak_r, gr_db, elapsed, overrun);
     }
@@ -775,5 +1056,106 @@ mod tests {
         assert!(bad.is_finite());
         // If chain sanitized NaN or quarantined, subsequent Silence/Quarantine stays finite
         let _ = (expected_l, expected_r);
+    }
+
+    #[test]
+    fn prochannel_host_l1_mod_bus_and_cycle_guard() {
+        let mut host = SexosProChannelHost::new(SEXOS_SAMPLE_RATE, 0, FaultPolicy::DryPass);
+        host.channel.set_comp_enabled(true);
+        host.channel.set_comp_threshold_db(-24.0);
+        host.channel.set_comp_ratio(6.0);
+        host.publish_gr_lane = Some(12);
+        host.publish_env_lane = Some(13);
+
+        // Route lane 0 -> ConsoleDrive (0.2 + 0.5 * 0.6 = 0.5)
+        // Route lane 1 -> EqBandGain(3) (0.5 + 0.5 * 0.4 = 0.7)
+        assert!(host.add_route(ProChannelModRoute {
+            lane: 0,
+            target: ProChannelModTarget::ConsoleDrive,
+            base: 0.2,
+            depth: 0.6,
+        }));
+        assert!(host.add_route(ProChannelModRoute {
+            lane: 1,
+            target: ProChannelModTarget::EqBandGain(3),
+            base: 0.5,
+            depth: 0.4,
+        }));
+
+        let mut bus = SexosModBus::new();
+        bus.lane_mut(0).fill(0.5);
+        bus.lane_mut(1).fill(0.5);
+
+        let mut blk = L1Block128::new();
+        for _ in 0..6 {
+            fill_sine(&mut blk, 0.8);
+            host.process_l1(&mut blk, Some(&mut bus));
+            assert!(blk.is_finite());
+        }
+
+        assert!(
+            (host.channel.console_drive() - 0.5).abs() < 1e-5,
+            "expected modulated console_drive 0.5, got {}",
+            host.channel.console_drive()
+        );
+        assert!(
+            (host.channel.eq().get_control("b3_gain").unwrap() - 0.7).abs() < 1e-5,
+            "expected modulated b3_gain 0.7"
+        );
+        assert!(bus.lane(12).iter().any(|&v| v > 0.0), "expected GR published to lane 12");
+        assert!(bus.lane(13).iter().any(|&v| v > 0.0), "expected env published to lane 13");
+        assert_eq!(host.telemetry.quanta_processed.load(Ordering::Relaxed), 6);
+
+        // Verify CycleBudgetGuard DryPass restores dry input on overrun (budget = 1 cycle)
+        let mut tight = SexosProChannelHost::new(SEXOS_SAMPLE_RATE, 1, FaultPolicy::DryPass);
+        let mut b32 = L1Block32::new();
+        fill_sine(&mut b32, 0.35);
+        let exp_l = b32.left;
+        let exp_r = b32.right;
+        tight.process_l1(&mut b32, None);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            assert_eq!(tight.guard.overruns, 1);
+            for i in 0..32 {
+                assert!((b32.left[i] - exp_l[i]).abs() < 1e-6);
+                assert!((b32.right[i] - exp_r[i]).abs() < 1e-6);
+            }
+        }
+        let _ = (exp_l, exp_r);
+    }
+
+    #[test]
+    fn vril_host_l1_sidechain_ducks_quiet_main_block() {
+        let mut host = SexosVrilHost::new(SEXOS_SAMPLE_RATE, 0, FaultPolicy::DryPass);
+        for idx in 0..crate::chain::NUM_SLOTS {
+            host.chain.set_slot_bypass(idx, true);
+        }
+        host.chain
+            .set_slot_bypass(crate::chain::SlotId::Compressor as usize, false);
+        host.chain.comp.set_control("mode", 0.75); // VcaGlue
+        host.chain.comp.set_control("threshold", 0.50); // -24 dBFS
+        host.chain.comp.set_control("ratio", 0.85);
+        host.chain.comp.set_control("attack", 0.05);
+        host.chain.comp.set_control("release", 0.25);
+        host.chain.comp.set_control("makeup", 1.0 / 3.0);
+        host.chain.comp.set_control("mix", 1.0);
+        host.chain.reset();
+
+        let mut sc_loud = L1Block128::new();
+        fill_sine(&mut sc_loud, 0.90);
+
+        let mut last_peak = 0.0_f32;
+        for _ in 0..24 {
+            let mut main_blk = L1Block128::new();
+            fill_sine(&mut main_blk, 0.02);
+            host.process_l1_with_sidechain(&mut main_blk, &sc_loud, None);
+            assert!(main_blk.is_finite());
+            last_peak = main_blk.left.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+        }
+        assert!(
+            last_peak < 0.01 && host.telemetry.gr_db_f32() < -6.0,
+            "expected loud L1 sidechain to duck 0.02 main block below 0.01 (got peak={last_peak:.4}, GR={:.2} dB)",
+            host.telemetry.gr_db_f32()
+        );
     }
 }

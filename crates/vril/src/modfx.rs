@@ -35,11 +35,102 @@ const FLANGER_CONTROLS: [ControlSpec; 10] = [
     ControlSpec::new("bypass", "Bypass", ControlGroup::Global, 0.0, false, ""),
 ];
 
-/// Wet-path bandwidth of the BBD for a given grit amount.
+/// Number of BBD bucket stages (512-stage MN3006/SAD512 class flanger chip).
+const BBD_STAGES: f32 = 512.0;
+
+/// Wet-path bandwidth ceiling of the BBD for a given grit amount.
 /// grit 0 = bright studio rack (14 kHz), grit 1 = dark, gritty 70s stompbox (~4.2 kHz).
 #[inline]
 fn bbd_bandwidth_hz(grit: f32) -> f32 {
     14000.0 * (0.30_f32).powf(grit.clamp(0.0, 1.0))
+}
+
+/// Instantaneous BBD clock-tracked anti-aliasing / reconstruction cutoff:
+/// `f_clk = N / (2 * tau)`, practical audio cutoff tracks `0.25 * f_clk` (below BBD Nyquist `f_clk / 2`),
+/// bounded above by the grit-voiced ceiling `bbd_bandwidth_hz(grit)`.
+#[inline(always)]
+fn bbd_clock_cutoff_hz(tau_sec: f32, grit: f32, sr: f32) -> f32 {
+    let f_clk = BBD_STAGES / (2.0 * tau_sec.max(1e-5));
+    let clk_cut = 0.25 * f_clk;
+    bbd_bandwidth_hz(grit).min(clk_cut).clamp(1200.0, sr * 0.44)
+}
+
+/// First-order bilinear lead-lag filter for complementary NE570 BBD pre/de-emphasis:
+///   `H_pre(s) = (1 + s/w_z) / (1 + s/w_p)` (+6 dB/oct transition between `f_z` and `f_p`)
+///   `H_de(z)  = 1 / H_pre(z)` (exact digital inverse: unity magnitude & zero phase error on signal,
+///   while attenuating BBD bucket hiss injected between the two stages).
+#[derive(Clone, Copy)]
+struct FirstOrderShelf {
+    b0: f32,
+    b1: f32,
+    a1: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl FirstOrderShelf {
+    fn pre_emphasis(f_z: f32, f_p: f32, sr: f32) -> Self {
+        let mut s = Self {
+            b0: 1.0,
+            b1: 0.0,
+            a1: 0.0,
+            x1: 0.0,
+            y1: 0.0,
+        };
+        s.set_pre(f_z, f_p, sr);
+        s
+    }
+
+    fn de_emphasis(f_z: f32, f_p: f32, sr: f32) -> Self {
+        let mut s = Self {
+            b0: 1.0,
+            b1: 0.0,
+            a1: 0.0,
+            x1: 0.0,
+            y1: 0.0,
+        };
+        s.set_de(f_z, f_p, sr);
+        s
+    }
+
+    fn set_pre(&mut self, f_z: f32, f_p: f32, sr: f32) {
+        let sr = sr.max(8000.0);
+        let fz = f_z.clamp(200.0, sr * 0.22);
+        let fp = f_p.clamp(fz * 1.25, sr * 0.42);
+        let tz = (PI * fz / sr).tan();
+        let tp = (PI * fp / sr).tan();
+        let inv_d = 1.0 / (1.0 + tp);
+        let gain = tp / tz;
+        self.b0 = gain * (1.0 + tz) * inv_d;
+        self.b1 = gain * (tz - 1.0) * inv_d;
+        self.a1 = (tp - 1.0) * inv_d;
+    }
+
+    fn set_de(&mut self, f_z: f32, f_p: f32, sr: f32) {
+        let sr = sr.max(8000.0);
+        let fz = f_z.clamp(200.0, sr * 0.22);
+        let fp = f_p.clamp(fz * 1.25, sr * 0.42);
+        let tz = (PI * fz / sr).tan();
+        let tp = (PI * fp / sr).tan();
+        let inv_d = 1.0 / (1.0 + tz);
+        let gain = tz / tp;
+        self.b0 = gain * (1.0 + tp) * inv_d;
+        self.b1 = gain * (tp - 1.0) * inv_d;
+        self.a1 = (tz - 1.0) * inv_d;
+    }
+
+    fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.y1 = 0.0;
+    }
+
+    #[inline(always)]
+    fn tick(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 - self.a1 * self.y1;
+        self.x1 = flush_denormal(x);
+        self.y1 = flush_denormal(y);
+        y
+    }
 }
 
 /// Asymmetric BBD / input-buffer saturation: odd + even harmonics, unity small-signal gain.
@@ -53,8 +144,14 @@ fn bbd_sat(x: f32, drive: f32, bias: f32) -> f32 {
 struct FlangerChannel {
     bbd_delay: DelayLine,
     ref_delay: DelayLine,
-    aa_filter: Biquad,
-    recon_filter: Biquad,
+    /// Click-free Cytomic TPT SVF pair (2x 2-pole = 24 dB/oct) whose cutoff dynamically tracks
+    /// the instantaneous BBD clock `f_clk = N / (2 * tau)`.
+    aa_filter: SvfFilter,
+    recon_filter: SvfFilter,
+    /// Classic NE570-style +6 dB/oct pre-emphasis before the BBD and exact complementary
+    /// de-emphasis after it for analog sparkle without hiss.
+    pre_emph: FirstOrderShelf,
+    de_emph: FirstOrderShelf,
     dc: DcBlocker,
     out_dc: DcBlocker,
     fb_state: f32,
@@ -63,18 +160,23 @@ struct FlangerChannel {
     comp_in_sq: f32,
     comp_out_sq: f32,
     rng: u32,
-    bw_hz: f32,
     sr: f32,
 }
 
 impl FlangerChannel {
+    const EMPH_FZ: f32 = 2200.0;
+    const EMPH_FP: f32 = 6600.0;
+
     fn new(sr: f32) -> Self {
-        let max_samps = ((0.035 * sr.max(8000.0)) as usize).max(256);
+        let sr = sr.max(8000.0);
+        let max_samps = ((0.035 * sr) as usize).max(256);
         let mut ch = Self {
             bbd_delay: DelayLine::new(max_samps),
             ref_delay: DelayLine::new(max_samps),
-            aa_filter: Biquad::bypass(),
-            recon_filter: Biquad::bypass(),
+            aa_filter: SvfFilter::new(),
+            recon_filter: SvfFilter::new(),
+            pre_emph: FirstOrderShelf::pre_emphasis(Self::EMPH_FZ, Self::EMPH_FP, sr),
+            de_emph: FirstOrderShelf::de_emphasis(Self::EMPH_FZ, Self::EMPH_FP, sr),
             dc: DcBlocker::new(sr),
             out_dc: DcBlocker::new(sr),
             fb_state: 0.0,
@@ -82,23 +184,10 @@ impl FlangerChannel {
             comp_in_sq: 0.0,
             comp_out_sq: 0.0,
             rng: 0x2545_F491,
-            bw_hz: 0.0,
             sr,
         };
         ch.set_sample_rate(sr);
         ch
-    }
-
-    /// Re-voice the anti-alias / reconstruction pair (cascaded = 24 dB/oct, like the
-    /// 2x 2-pole Sallen-Key filters around a real MN3007/MN3207).
-    fn set_bandwidth(&mut self, hz: f32) {
-        let hz = hz.min(self.sr * 0.44);
-        if (hz - self.bw_hz).abs() < 1.0 {
-            return;
-        }
-        self.bw_hz = hz;
-        self.aa_filter.set_params(BiquadKind::LowPass, hz, 0.62, 0.0, self.sr);
-        self.recon_filter.set_params(BiquadKind::LowPass, hz, 0.85, 0.0, self.sr);
     }
 
     #[inline(always)]
@@ -117,9 +206,12 @@ impl FlangerChannel {
         self.sr = sr;
         self.bbd_delay = DelayLine::new(max_samps);
         self.ref_delay = DelayLine::new(max_samps);
-        let bw = if self.bw_hz > 0.0 { self.bw_hz } else { bbd_bandwidth_hz(0.55) };
-        self.bw_hz = 0.0;
-        self.set_bandwidth(bw);
+        self.aa_filter.reset();
+        self.recon_filter.reset();
+        self.pre_emph.set_pre(Self::EMPH_FZ, Self::EMPH_FP, sr);
+        self.de_emph.set_de(Self::EMPH_FZ, Self::EMPH_FP, sr);
+        self.pre_emph.reset();
+        self.de_emph.reset();
         self.dc.set_sample_rate(sr);
         self.out_dc.set_sample_rate(sr);
         self.fb_state = 0.0;
@@ -133,6 +225,8 @@ impl FlangerChannel {
         self.ref_delay.reset();
         self.aa_filter.reset();
         self.recon_filter.reset();
+        self.pre_emph.reset();
+        self.de_emph.reset();
         self.dc.reset();
         self.out_dc.reset();
         self.fb_state = 0.0;
@@ -334,12 +428,8 @@ impl VoltEffect for BbdFlanger {
         let phase_inc = rate_hz / sr;
         let tzf_mode = self.tzf_norm >= 0.5;
 
-        // Grit is re-voiced once per block (filters), smoothed per sample (drive / loop).
+        // Grit block snapshot for stereo lock-step & feedback-loop damping.
         let grit_blk = self.grit_sm.value().clamp(0.0, 1.0);
-        let bw = bbd_bandwidth_hz(grit_blk);
-        for c in &mut self.ch {
-            c.set_bandwidth(bw);
-        }
         // Gritty units sweep more in lock-step (narrower stereo image, more "in your face").
         let phase_offset = 0.5 * self.stereo_width_norm * (1.0 - 0.55 * grit_blk);
 
@@ -440,9 +530,14 @@ impl VoltEffect for BbdFlanger {
                     c.fb_state = flush_denormal(fast_tanh(c.fb_damp));
                     delayed_raw
                 } else {
-                    // 512/1024-stage BBD path with NE570 2:1 / 1:2 RMS compander & stereo cross-feedback
+                    // 512-stage BBD path with variable-clock AA/recon darkening (f_clk = N / (2 * tau)),
+                    // NE570 +6 dB/oct pre/de-emphasis, 2:1 / 1:2 RMS compander & stereo cross-feedback.
+                    let tau_sec = delay_samps / sr;
+                    let cut_hz = bbd_clock_cutoff_hz(tau_sec, grit, sr);
+
                     let pre_bbd = dry * in_drive + fb_sig * fb;
-                    let aa = c.aa_filter.tick(pre_bbd);
+                    let emph = c.pre_emph.tick(pre_bbd);
+                    let (aa, _) = c.aa_filter.tick(emph, cut_hz, 0.62, sr);
                     c.comp_in_sq =
                         flush_denormal(c.comp_in_sq + (aa * aa - c.comp_in_sq) * comp_c);
                     let env_in = c.comp_in_sq.sqrt().max(COMP_FLOOR);
@@ -452,23 +547,24 @@ impl VoltEffect for BbdFlanger {
 
                     c.bbd_delay.push(bbd_in);
                     let delayed_raw = c.bbd_delay.read_cubic(delay_samps);
-                    // BBD bucket hiss rides in the compressed domain, so the expander makes it
-                    // "breathe" with the playing exactly like a real companded flanger.
+                    // BBD bucket hiss rides in the compressed, pre-emphasized domain, so both
+                    // the expander and the complementary de-emphasis suppress hiss cleanly.
                     let hiss = c.noise() * hiss_amt;
-                    let recon = c.dc.tick(c.recon_filter.tick(delayed_raw + hiss));
+                    let (recon_lp, _) = c.recon_filter.tick(delayed_raw + hiss, cut_hz, 0.85, sr);
+                    let recon = c.dc.tick(recon_lp);
 
                     // Matching 1:2 RMS expander (exact unity-gain complement: comp_g * exp_g == 1.0)
                     c.comp_out_sq =
                         flush_denormal(c.comp_out_sq + (recon * recon - c.comp_out_sq) * comp_c);
                     let env_out = c.comp_out_sq.sqrt().max(COMP_FLOOR);
                     let exp_g = (env_out / COMP_NOM).clamp(0.40, 2.25);
-                    let expanded = recon * exp_g;
+                    let de_emph = c.de_emph.tick(recon * exp_g);
 
-                    c.fb_damp = flush_denormal(c.fb_damp + (expanded - c.fb_damp) * damp_c);
+                    c.fb_damp = flush_denormal(c.fb_damp + (de_emph - c.fb_damp) * damp_c);
                     // Saturating regeneration loop: growls instead of ringing glassy when gritty
                     c.fb_state =
                         flush_denormal(1.8 * bbd_sat(c.fb_damp * (1.0 / 1.8), loop_drive, 0.6 * bbd_bias));
-                    c.out_dc.tick(expanded / in_drive)
+                    c.out_dc.tick(de_emph / in_drive)
                 };
 
                 let out = if tzf_mode {
@@ -1090,6 +1186,47 @@ mod tests {
         assert!(
             r_energy > 1e-4,
             "expected stereo cross-feedback energy in R channel, got {r_energy}"
+        );
+    }
+
+    #[test]
+    fn bbd_flanger_variable_clock_darkening_and_pre_de_emphasis() {
+        let sr = 48000.0_f32;
+
+        // 1. Complementary pre/de-emphasis round-trip is exact unity across the spectrum,
+        //    while pre-emphasis alone provides +6 dB/oct boost above 2.2 kHz.
+        let mut pre = FirstOrderShelf::pre_emphasis(2200.0, 6600.0, sr);
+        let mut de = FirstOrderShelf::de_emphasis(2200.0, 6600.0, sr);
+        let measure_shelf = |freq: f32, pre: &mut FirstOrderShelf, de: &mut FirstOrderShelf| -> (f32, f32) {
+            pre.reset();
+            de.reset();
+            let n = 4096usize;
+            let (mut in_sq, mut pre_sq, mut rt_sq) = (0.0_f32, 0.0_f32, 0.0_f32);
+            for i in 0..n {
+                let x = 0.25 * (TAU * freq * i as f32 / sr).sin();
+                let p = pre.tick(x);
+                let y = de.tick(p);
+                if i >= n / 2 {
+                    in_sq += x * x;
+                    pre_sq += p * p;
+                    rt_sq += y * y;
+                }
+            }
+            let pre_db = 10.0 * (pre_sq / in_sq).log10();
+            let rt_db = 10.0 * (rt_sq / in_sq).log10();
+            (pre_db, rt_db)
+        };
+        let (pre_200, rt_200) = measure_shelf(200.0, &mut pre, &mut de);
+        let (pre_6k, rt_6k) = measure_shelf(6000.0, &mut pre, &mut de);
+        assert!(pre_6k - pre_200 > 5.0, "expected >5 dB pre-emphasis at 6 kHz vs 200 Hz, got {} dB", pre_6k - pre_200);
+        assert!(rt_200.abs() < 0.05 && rt_6k.abs() < 0.05, "expected flat pre+de round-trip, got {rt_200} / {rt_6k} dB");
+
+        // 2. Variable-clock cutoff f_clk = N / (2 * tau) darkens at longer BBD delays
+        let cut_short = bbd_clock_cutoff_hz(0.0005, 0.0, sr);
+        let cut_long = bbd_clock_cutoff_hz(0.010, 0.0, sr);
+        assert!(
+            cut_long < cut_short * 0.6,
+            "longer BBD delay should lower clock-tracked cutoff: short={cut_short} Hz, long={cut_long} Hz"
         );
     }
 

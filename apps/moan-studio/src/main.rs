@@ -13,7 +13,10 @@ use egui::{
 use moan_core::vocal::{self, VoiceParams};
 use moan_core::{Frame, RATE};
 use moan_gen::{parse_studio_chat, MuseJobRequest, MuseMode, RamTier, StemRole, Tier0Engine};
-use moan_modular::{FactoryPatch, PatchGraph};
+use moan_modular::{FactoryPatch, PatchGraph, ScopeTelemetrySnapshot, CATALOG};
+use moan_vibe_forge::{
+    compile_prompt, render_preview_f32, validate_program, TestBin, VibeForgeVm,
+};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------- Logic Noir Palette
@@ -119,9 +122,12 @@ struct Track {
     pcm: Option<Arc<Vec<Frame>>>,
     peaks: Vec<f32>,
     meter: f32,
+    #[cfg_attr(not(target_os = "hermit"), allow(dead_code))]
     synth_phase: f32,
+    #[cfg_attr(not(target_os = "hermit"), allow(dead_code))]
     synth_env: f32,
     /// The last note's pitch in Hz, so the tone keeps turning while it fades out.
+    #[cfg_attr(not(target_os = "hermit"), allow(dead_code))]
     synth_hz: f32,
 }
 
@@ -280,6 +286,7 @@ struct StudioApp {
     status: String,
     typing: extras::MusicalTypingState,
     sampler: extras::QuickSamplerState,
+    master_prochannel: extras::MasterProChannelBus,
     undo_stack: Vec<Vec<Track>>,
 
     // Muse AI Studio
@@ -299,13 +306,19 @@ struct StudioApp {
     ariel_lyrics: String,
     ariel_params: VoiceParams,
 
-    // EuropaRack Modular
+    // EuropaRack Modular (2D sex-egui rack + Vibe Forge A/B Test Bin)
     show_rack: bool,
     rack_patch: FactoryPatch,
     rack_graph: PatchGraph,
     rack_dark_room: bool,
     rack_bars: u32,
     rack_root: u8,
+    rack_selected_module: usize,
+    rack_scope: ScopeTelemetrySnapshot,
+    vibe_prompt: String,
+    vibe_bin: TestBin,
+    vibe_active_slot: usize,
+    vibe_vm: VibeForgeVm,
 
     #[cfg(target_os = "hermit")]
     sound: Option<sex_app::sound::Sound>,
@@ -487,8 +500,18 @@ impl StudioApp {
                 vocal_pcm,
             ),
         ];
-        let rack_patch = FactoryPatch::EuclideanAcidBassline;
-        let rack_graph = rack_patch.build().unwrap_or_else(|_| PatchGraph::new());
+        let rack_patch = FactoryPatch::KrellAutogenerativeLpg;
+        let mut rack_graph = rack_patch.build().unwrap_or_else(|_| PatchGraph::new());
+        rack_graph.process_quantum(32);
+        let rack_scope = *rack_graph.telemetry_snapshot();
+        let vibe_prompt = String::from("warm wavefolded West Coast pluck");
+        let mut vibe_bin = TestBin::new(RATE as f32);
+        let initial_prog = compile_prompt(&vibe_prompt);
+        let mut vibe_vm = VibeForgeVm::new(RATE as f32);
+        vibe_vm.load_program_meta(&initial_prog);
+        vibe_vm.snap_params();
+        let _ = vibe_bin.load_slot(0, initial_prog);
+        let _ = vibe_bin.load_slot(1, compile_prompt("acid resonant ladder bass"));
 
         Self {
             themed: false,
@@ -513,6 +536,7 @@ impl StudioApp {
             status: "Press K for Musical Typing • Q Quick Sampler • Space Play • Shift+M Muse".into(),
             typing: extras::MusicalTypingState::default(),
             sampler: extras::QuickSamplerState::default(),
+            master_prochannel: extras::MasterProChannelBus::new(48_000.0),
             undo_stack: Vec::new(),
             show_muse: false,
             muse_tab: MuseTab::CreateSong,
@@ -536,6 +560,12 @@ impl StudioApp {
             rack_dark_room: true,
             rack_bars: 4,
             rack_root: 48,
+            rack_selected_module: 0,
+            rack_scope,
+            vibe_prompt,
+            vibe_bin,
+            vibe_active_slot: 0,
+            vibe_vm,
             #[cfg(target_os = "hermit")]
             sound: sex_app::sound::Sound::open(),
             #[cfg(target_os = "hermit")]
@@ -993,18 +1023,9 @@ impl StudioApp {
                     }
 
                     let master_gain = 10.0f32.powf((self.master_db + self.stereo_out_db) / 20.0);
-                    let frames: Vec<Frame> = mix
-                        .into_iter()
-                        .map(|[l, r]| {
-                            // Soft-knee limiter prevents harsh clipping
-                            let soft = |v: i32| -> i16 {
-                                let x = (v as f32 * master_gain) / 32767.0;
-                                let y = x / (1.0 + x.abs() * 0.35);
-                                (y.clamp(-0.98, 0.98) * 32767.0) as i16
-                            };
-                            [soft(l), soft(r)]
-                        })
-                        .collect();
+                    let mut frames = vec![[0i16; 2]; mix.len()];
+                    self.master_prochannel
+                        .process_mix_to_frames(&mix, master_gain, &mut frames);
                     let written = sound.write(&frames);
                     if self.playing {
                         self.play_frame = (self.play_frame + written) % loop_frames;
@@ -1915,12 +1936,18 @@ impl StudioApp {
             900,
         );
         let ma_r = Rect::from_min_size(pos2(so_r.right() + gap, body.top()), vec2(strip_w, body.height()));
+        let pc_label = if self.master_prochannel.bypassed() {
+            "VRIL [BYP]"
+        } else {
+            "VRIL ProCh"
+        };
+        let pc_fx = [pc_label.to_string()];
         draw_channel_strip(
             ui,
             ma_r,
             "Master",
             MASTER_PINK,
-            &[],
+            &pc_fx,
             None,
             &mut self.master_db,
             &mut dp,
@@ -1931,6 +1958,18 @@ impl StudioApp {
             false,
             901,
         );
+        // Compact VRIL ProChannel bypass toggle in the Mixer toolbar
+        let pc_btn_r = Rect::from_min_size(pos2(tb.right() - 165.0, tb.top() + 3.0), vec2(155.0, 20.0));
+        let gr = self.master_prochannel.last_gr_db();
+        let btn_txt = if self.master_prochannel.bypassed() {
+            "VRIL ProCh: BYP".to_string()
+        } else {
+            format!("VRIL ProCh  GR {gr:.1}dB")
+        };
+        if ui.put(pc_btn_r, egui::Button::new(RichText::new(btn_txt).size(10.0))).clicked() {
+            let next = !self.master_prochannel.bypassed();
+            self.master_prochannel.set_bypassed(next);
+        }
     }
 
     fn draw_piano_roll(&mut self, ui: &mut Ui) {
@@ -2197,29 +2236,109 @@ impl StudioApp {
         }
         let mut open = self.show_rack;
         let bg = if self.rack_dark_room { Color32::from_rgb(0x11, 0x11, 0x15) } else { PANEL };
-        egui::Window::new(RichText::new("⚡ EuropaRack Modular Patchbay").color(Color32::WHITE).strong())
+        egui::Window::new(RichText::new("⚡ EuropaRack Modular & Vibe Forge (2D)").color(Color32::WHITE).strong())
             .id(egui::Id::unique("sexos_rack_win"))
             .open(&mut open)
-            .default_size([520.0, 360.0])
+            .default_size([620.0, 460.0])
             .frame(egui::Frame::window(&ctx.global_style()).fill(bg).stroke(Stroke::new(1.0, ACCENT_RACK)))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_label("Patch")
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_label("Patch (16)")
                         .selected_text(self.rack_patch.name())
                         .show_ui(ui, |ui| {
                             for p in FactoryPatch::ALL {
                                 if ui.selectable_label(self.rack_patch == p, p.name()).clicked() {
                                     self.rack_patch = p;
-                                    if let Ok(g) = p.build() {
+                                    if let Ok(mut g) = p.build() {
+                                        g.process_quantum(32);
+                                        self.rack_scope = *g.telemetry_snapshot();
                                         self.rack_graph = g;
                                     }
                                 }
                             }
                         });
+                    let mod_name = CATALOG
+                        .get(self.rack_selected_module)
+                        .map_or("Analog VCO", |m| m.name);
+                    egui::ComboBox::from_label("Module (33)")
+                        .selected_text(mod_name)
+                        .show_ui(ui, |ui| {
+                            for (idx, meta) in CATALOG.iter().enumerate() {
+                                if ui.selectable_label(self.rack_selected_module == idx, meta.name).clicked() {
+                                    self.rack_selected_module = idx;
+                                }
+                            }
+                        });
+                    if ui.button("+ Add Module").clicked() {
+                        if let Some(meta) = CATALOG.get(self.rack_selected_module) {
+                            if self.rack_graph.add_module(meta.kind).is_ok() {
+                                let _ = self.rack_graph.compile();
+                                self.rack_graph.process_quantum(32);
+                                self.rack_scope = *self.rack_graph.telemetry_snapshot();
+                                self.status = format!("Added {} to EuropaRack", meta.name);
+                            }
+                        }
+                    }
+                    if ui.button("Step 32f").clicked() {
+                        self.rack_graph.process_quantum(32);
+                        self.rack_scope = *self.rack_graph.telemetry_snapshot();
+                    }
                     ui.checkbox(&mut self.rack_dark_room, "Dark Room");
                 });
                 ui.separator();
-                egui::ScrollArea::horizontal().max_height(180.0).show(ui, |ui| {
+
+                // 2D Phosphor Oscilloscope & Vactrol LED Telemetry (egui::Painter)
+                ui.horizontal(|ui| {
+                    let (scope_rect, _) = ui.allocate_exact_size(vec2(260.0, 56.0), Sense::hover());
+                    let painter = ui.painter_at(scope_rect);
+                    painter.rect(
+                        scope_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgb(0x0b, 0x10, 0x0e),
+                        Stroke::new(1.0, Color32::from_rgb(0x28, 0x38, 0x32)),
+                        StrokeKind::Inside,
+                    );
+                    let n = self.rack_scope.waveform.len().max(2);
+                    let mid_y = scope_rect.center().y;
+                    let mut pts = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let idx = (self.rack_scope.write_cursor as usize + i) & 127;
+                        let s = self.rack_scope.waveform[idx].clamp(-1.0, 1.0);
+                        let x = scope_rect.left() + (i as f32 / (n - 1) as f32) * scope_rect.width();
+                        let y = mid_y - s * (scope_rect.height() * 0.40);
+                        pts.push(pos2(x, y));
+                    }
+                    painter.add(Shape::line(pts, Stroke::new(1.5, Color32::from_rgb(0x38, 0xf2, 0xa8))));
+
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Peak L {:.2}  R {:.2}  •  Cables {}",
+                                self.rack_scope.peak_l,
+                                self.rack_scope.peak_r,
+                                self.rack_graph.cables.len()
+                            ))
+                            .color(TEXT_DIM)
+                            .size(10.5),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Vactrols:").color(TEXT_DIM).size(10.0));
+                            for &led in &self.rack_scope.vactrol_led {
+                                let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                                let lvl = led.clamp(0.0, 1.0);
+                                let col = Color32::from_rgb(
+                                    (35.0 + lvl * 210.0) as u8,
+                                    (45.0 + lvl * 185.0) as u8,
+                                    40,
+                                );
+                                ui.painter().circle_filled(r.center(), 4.5, col);
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(4.0);
+                egui::ScrollArea::horizontal().max_height(155.0).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for node in &mut self.rack_graph.nodes {
                             egui::Frame::new()
@@ -2228,7 +2347,7 @@ impl StudioApp {
                                 .corner_radius(CornerRadius::same(4))
                                 .inner_margin(6.0)
                                 .show(ui, |ui| {
-                                    ui.set_min_width(116.0);
+                                    ui.set_min_width(120.0);
                                     ui.label(RichText::new(format!("{:?}", node.kind)).color(ACCENT_RACK).strong().size(11.0));
                                     for idx in 0..node.module.param_count().min(3) {
                                         let mut v = node.module.get_param(idx);
@@ -2264,10 +2383,59 @@ impl StudioApp {
                         }
                         self.rack_graph.reset();
                         if let Ok(frames) = self.rack_graph.bake_to_frames(total, None, &notes) {
+                            self.rack_scope = *self.rack_graph.telemetry_snapshot();
                             let name = format!("Rack: {}", self.rack_patch.name());
                             self.tracks.push(Track::from_audio(&name, ACCENT_RACK, vec!["Channel EQ"], frames));
                             self.selected = self.tracks.len() - 1;
                             self.status = format!("Baked {name} onto timeline");
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.label(RichText::new("Vibe Forge VM · 8-Slot A/B Test Bin").color(ACCENT_BLUE).strong().size(11.5));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vibe_prompt)
+                            .hint_text("Prompt e.g. warm wavefolded West Coast pluck")
+                            .desired_width(260.0),
+                    );
+                    if ui.button("Compile -> Slot").clicked() {
+                        let prog = compile_prompt(&self.vibe_prompt);
+                        if validate_program(&prog).is_ok() {
+                            self.vibe_vm.load_program_meta(&prog);
+                            self.vibe_vm.snap_params();
+                            let _ = self.vibe_bin.load_slot(self.vibe_active_slot, prog);
+                            self.status = format!("Compiled prompt into Vibe Forge slot {}", self.vibe_active_slot + 1);
+                        }
+                    }
+                    if ui.button("Render Slot to Timeline").clicked() {
+                        if let Some(slot) = self.vibe_bin.slot(self.vibe_active_slot) {
+                            let prog = slot.program().clone();
+                            let (l, r) = render_preview_f32(&prog, &[48, 55, 60], 2.0, RATE);
+                            let pcm: Vec<Frame> = l
+                                .iter()
+                                .zip(r.iter())
+                                .map(|(&sl, &sr)| [
+                                    (sl.clamp(-1.0, 1.0) * 32767.0) as i16,
+                                    (sr.clamp(-1.0, 1.0) * 32767.0) as i16,
+                                ])
+                                .collect();
+                            let name = format!("Vibe: {}", prog.name);
+                            self.tracks.push(Track::from_audio(&name, ACCENT_BLUE, vec!["Channel EQ"], Arc::new(pcm)));
+                            self.selected = self.tracks.len() - 1;
+                            self.status = format!("Rendered {name} onto timeline");
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("A/B Slots:").color(TEXT_DIM).size(10.5));
+                    for idx in 0..moan_vibe_forge::TEST_BIN_SLOTS {
+                        let occupied = self.vibe_bin.slot(idx).is_some();
+                        let label = if occupied { format!("S{}*", idx + 1) } else { format!("S{}", idx + 1) };
+                        if ui.selectable_label(self.vibe_active_slot == idx, label).clicked() {
+                            self.vibe_active_slot = idx;
+                            self.vibe_bin.select_slot(idx);
                         }
                     }
                 });
@@ -2521,5 +2689,39 @@ mod files {
         pub fn read(_: &[u8]) -> Result<Vec<u8>, &'static str> { Err("Opening projects needs SexOS") }
         pub fn write(_: &[u8], _: &[u8]) -> Result<(), &'static str> { Err("Saving projects needs SexOS") }
         pub fn title(_: &str) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn studio_app_2d_rack_and_vibe_forge_smoke() {
+        assert_eq!(CATALOG.len(), 33);
+        assert_eq!(FactoryPatch::ALL.len(), 16);
+
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new();
+        app.show_rack = true;
+        app.rack_graph.process_quantum(32);
+        app.rack_scope = *app.rack_graph.telemetry_snapshot();
+        assert!(app.rack_scope.peak_l.is_finite() && app.rack_scope.peak_r.is_finite());
+
+        let mut painter = sex_egui::Painter::new();
+        let mut buf = vec![0u32; 1280 * 720];
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| app.ui(ui));
+        let mut target = sex_egui::raster::Target {
+            pixels: &mut buf,
+            width: 1280,
+            height: 720,
+            stride: 1280,
+        };
+        let stats = painter.paint(&ctx, out, &mut target);
+        assert!(stats.triangles > 0);
     }
 }

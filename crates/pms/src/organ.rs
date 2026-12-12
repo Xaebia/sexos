@@ -123,9 +123,11 @@ struct TonewheelKey {
     contact_delay: [f64; 9],
     /// Contact arc click transient amplitude.
     click_env: f64,
-    /// Per-note MPE bend (semitones) & pressure.
+    /// Per-note MPE bend (semitones), pressure, timbre & release velocity.
     note_bend_st: f64,
     poly_press: f64,
+    note_timbre: f64,
+    release_vel: f64,
     /// Fast active flag to skip silent keys.
     active: bool,
 }
@@ -141,6 +143,8 @@ impl Default for TonewheelKey {
             click_env: 0.0,
             note_bend_st: 0.0,
             poly_press: 0.0,
+            note_timbre: 0.5,
+            release_vel: 0.5,
             active: false,
         }
     }
@@ -175,9 +179,11 @@ struct PipeVoice {
     /// High Plein Jeu cathedral mixture phases (1' / 1/2' octave and 2/3' / 1/3' fifth).
     mix_high_oct_phase: f64,
     mix_high_fifth_phase: f64,
-    /// Per-note MPE bend & pressure.
+    /// Per-note MPE bend, pressure, timbre & release velocity.
     note_bend_st: f64,
     poly_press: f64,
+    note_timbre: f64,
+    release_vel: f64,
     /// Resonant chiff bandpass filter state.
     chiff_bp: Biquad,
     /// Reed formant filter state.
@@ -207,6 +213,8 @@ impl Default for PipeVoice {
             mix_high_fifth_phase: 0.0,
             note_bend_st: 0.0,
             poly_press: 0.0,
+            note_timbre: 0.5,
+            release_vel: 0.5,
             chiff_bp: Biquad::bypass(),
             reed_bp: Biquad::bypass(),
             reed_hp: Biquad::bypass(),
@@ -872,7 +880,7 @@ impl OrganSynth {
                     let rate = if target > k.contact_env[db] {
                         contact_attack
                     } else {
-                        contact_release
+                        (contact_release * (0.5 + k.release_vel)).min(1.0)
                     };
                     k.contact_env[db] += (target - k.contact_env[db]) * rate;
                 }
@@ -902,7 +910,12 @@ impl OrganSynth {
                         v.max(0.55)
                     };
 
-                    key_sum += wheel_sig * env * db_lvl * contact_gain;
+                    let timbre_scale = if db >= 3 {
+                        (1.0 + 0.50 * (k.note_timbre - 0.5)).clamp(0.5, 1.5)
+                    } else {
+                        1.0
+                    };
+                    key_sum += wheel_sig * env * db_lvl * contact_gain * timbre_scale;
                 }
             }
 
@@ -1044,20 +1057,21 @@ impl OrganSynth {
             let len_scale = ((88.0 - note as f64) / 48.0).clamp(0.50, 1.55);
             let target = if held { 1.0 } else { 0.0 };
 
+            let rel_scale = (1.5 - self.pipe_voices[i].release_vel).clamp(0.5, 1.5);
             let tau_low = if target > self.pipe_voices[i].env_low {
                 0.030 * len_scale
             } else {
-                0.060 * len_scale
+                0.060 * len_scale * rel_scale
             };
             let tau_mid = if target > self.pipe_voices[i].env_mid {
                 0.018 * len_scale
             } else {
-                0.048 * len_scale
+                0.048 * len_scale * rel_scale
             };
             let tau_high = if target > self.pipe_voices[i].env_high {
                 0.011 * len_scale
             } else {
-                0.036 * len_scale
+                0.036 * len_scale * rel_scale
             };
             self.pipe_voices[i].env_low +=
                 (target - self.pipe_voices[i].env_low) * (1.0 - (-dt / tau_low).exp());
@@ -1147,6 +1161,7 @@ impl OrganSynth {
             }
 
             // Rank 2: 4' Octave (separate physical pipe rank: -2.9 cents chorus detune + own wind drift)
+            let timbre_bright = (1.0 + 0.50 * (v.note_timbre - 0.5)).clamp(0.5, 1.5);
             if r_oct4 > 1e-4 {
                 let f4 = f0 * 2.0 * cents_ratio(-2.9 + pipe_hash * 0.9 + drift_oct4);
                 let inc = (TWO_PI * f4 * dt).min(PI * 0.92);
@@ -1162,7 +1177,7 @@ impl OrganSynth {
                 if f4 * 8.0 < nyq {
                     s += 0.16 * (8.0 * p).sin();
                 }
-                let o_sig = s * r_oct4 * 0.38 * v.env_mid * amp_oct4;
+                let o_sig = s * r_oct4 * 0.38 * v.env_mid * amp_oct4 * timbre_bright;
                 voice_l += o_sig * (gain_l * 1.18);
                 voice_r += o_sig * (gain_r * 0.82);
             }
@@ -1338,6 +1353,8 @@ impl PmsInstrument for OrganSynth {
                 k.held = true;
                 k.sustained = false;
                 k.vel = vel;
+                k.note_timbre = 0.5;
+                k.release_vel = 0.5;
                 k.active = true;
 
                 // Velocity-scaled contact stagger across the 9 busbar contacts
@@ -1400,6 +1417,8 @@ impl PmsInstrument for OrganSynth {
                     v.chiff_phase = 0.0;
                     v.note_bend_st = 0.0;
                     v.poly_press = 0.0;
+                    v.note_timbre = 0.5;
+                    v.release_vel = 0.5;
                     for p in &mut v.rank_phase {
                         *p = self.rng.next_unipolar() * TWO_PI;
                     }
@@ -1412,17 +1431,23 @@ impl PmsInstrument for OrganSynth {
     }
 
     fn note_off(&mut self, note: u8) {
+        self.note_off_velocity(note, 64);
+    }
+
+    fn note_off_velocity(&mut self, note: u8, velocity: u8) {
+        let rel_vel = (velocity as f64 / 127.0).clamp(0.0, 1.0);
         match self.kind {
             OrganKind::TonewheelOrgan => {
                 let k = &mut self.tw_keys[note as usize];
                 if k.held {
                     k.held = false;
+                    k.release_vel = rel_vel;
                     self.tw_held_count = self.tw_held_count.saturating_sub(1);
                     if self.sustain_down {
                         k.sustained = true;
                     } else if self.ctrl[Ctrl::KeyClick as usize] > 1e-4 {
-                        // Subtle contact break click on release
-                        k.click_env = k.click_env.max(0.22);
+                        // Subtle contact break click on release (scaled by release velocity)
+                        k.click_env = k.click_env.max(0.22 * (0.5 + rel_vel));
                     }
                 }
             }
@@ -1430,6 +1455,7 @@ impl PmsInstrument for OrganSynth {
                 for v in &mut self.pipe_voices {
                     if v.active && v.note == note && v.held {
                         v.held = false;
+                        v.release_vel = rel_vel;
                         if self.sustain_down {
                             v.sustained = true;
                         }
@@ -1493,6 +1519,16 @@ impl PmsInstrument for OrganSynth {
         for pv in &mut self.pipe_voices {
             if pv.active && pv.note == note {
                 pv.note_bend_st = st;
+            }
+        }
+    }
+
+    fn note_timbre(&mut self, note: u8, v: f64) {
+        let t = v.clamp(0.0, 1.0);
+        self.tw_keys[note as usize].note_timbre = t;
+        for pv in &mut self.pipe_voices {
+            if pv.active && pv.note == note {
+                pv.note_timbre = t;
             }
         }
     }
@@ -1782,6 +1818,28 @@ mod tests {
             s.render(&mut l, &mut r);
             let peak = l.iter().chain(&r).map(|x| x.abs()).fold(0.0_f32, f32::max);
             assert!(peak < 1e-6, "{kind:?}: panic did not silence output (peak={peak})");
+        }
+    }
+
+    #[test]
+    fn mpe_per_note_methods_clean_and_finite() {
+        for kind in [OrganKind::TonewheelOrgan, OrganKind::PipeOrgan] {
+            let mut s = OrganSynth::new(kind, FS, 11);
+            s.note_on(60, 100);
+            s.note_bend(60, 2.0);
+            s.note_timbre(60, 0.9);
+            s.poly_pressure(60, 0.75);
+            let mut l = vec![0.0_f32; 4800];
+            let mut r = vec![0.0_f32; 4800];
+            s.render(&mut l, &mut r);
+            s.note_off_velocity(60, 120);
+            let mut tl = vec![0.0_f32; 4800];
+            let mut tr = vec![0.0_f32; 4800];
+            s.render(&mut tl, &mut tr);
+            assert!(
+                l.iter().chain(&r).chain(&tl).chain(&tr).all(|x| x.is_finite()),
+                "{kind:?}: produced non-finite samples under MPE modulation"
+            );
         }
     }
 }

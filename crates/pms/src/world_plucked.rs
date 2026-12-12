@@ -617,6 +617,8 @@ struct Voice {
     pitch_stretch_decay: f64,
     note_bend_st: f64,
     note_timbre: f64,
+    poly_press: f64,
+    release_vel: f64,
     /// Attack excitation countdown in samples.
     exc_rem: usize,
     exc_total: usize,
@@ -659,6 +661,8 @@ impl Voice {
             pitch_stretch_decay: 0.995,
             note_bend_st: 0.0,
             note_timbre: 0.5,
+            poly_press: 0.0,
+            release_vel: 0.5,
             exc_rem: 0,
             exc_total: 1,
             sec_delay_rem: 0,
@@ -1043,6 +1047,8 @@ impl PmsInstrument for WorldPluckedSynth {
         v.pitch_stretch_decay = (-(CTRL_BLOCK as f64) / (0.045 * fs)).exp();
         v.note_bend_st = 0.0;
         v.note_timbre = 0.5;
+        v.poly_press = 0.0;
+        v.release_vel = 0.5;
         v.exc_rem = exc_len;
         v.exc_total = exc_len;
         v.sec_delay_rem = stagger;
@@ -1061,9 +1067,15 @@ impl PmsInstrument for WorldPluckedSynth {
     }
 
     fn note_off(&mut self, note: u8) {
+        self.note_off_velocity(note, 64);
+    }
+
+    fn note_off_velocity(&mut self, note: u8, velocity: u8) {
+        let rel_vel = (velocity as f64 / 127.0).clamp(0.0, 1.0);
         for v in &mut self.voices {
             if v.active && v.note == note && v.held {
                 v.held = false;
+                v.release_vel = rel_vel;
             }
         }
     }
@@ -1095,6 +1107,15 @@ impl PmsInstrument for WorldPluckedSynth {
 
     fn channel_pressure(&mut self, v: f64) {
         self.channel_press = v.clamp(0.0, 1.0);
+    }
+
+    fn poly_pressure(&mut self, note: u8, v: f64) {
+        let p = v.clamp(0.0, 1.0);
+        for voice in &mut self.voices {
+            if voice.active && voice.note == note {
+                voice.poly_press = p;
+            }
+        }
     }
 
     fn note_bend(&mut self, note: u8, semitones: f64) {
@@ -1238,17 +1259,18 @@ impl PmsInstrument for WorldPluckedSynth {
                     continue;
                 }
 
-                // Release damping when key released and sustain pedal up
+                // Release damping when key released and sustain pedal up (scaled by MPE release velocity)
                 let rel_mult = if v.held || sustain {
                     1.0
                 } else {
-                    spec.release_damp
+                    spec.release_damp.powf(0.5 + v.release_vel)
                 };
 
-                // Tremolo re-plucking & amplitude modulation when held
+                // Tremolo re-plucking & amplitude modulation when held (channel + per-note MPE pressure)
+                let v_trem_depth = (trem_depth + v.poly_press * 0.35).clamp(0.0, 1.0);
                 let mut trem_exc = 0.0;
                 let mut trem_amp = 1.0;
-                if trem_depth > 1e-3 && v.held {
+                if v_trem_depth > 1e-3 && v.held {
                     let prev_ph = v.trem_phase;
                     v.trem_phase += trem_inc;
                     if v.trem_phase >= TWO_PI {
@@ -1256,9 +1278,9 @@ impl PmsInstrument for WorldPluckedSynth {
                     }
                     // Subtle rhythmic plectrum re-excitation on each tremolo half-cycle
                     if (prev_ph < PI && v.trem_phase >= PI) || v.trem_phase < prev_ph {
-                        trem_exc = 0.14 * trem_depth * v.velocity * self.rng.next_bipolar();
+                        trem_exc = 0.14 * v_trem_depth * v.velocity * self.rng.next_bipolar();
                     }
-                    trem_amp = 1.0 - 0.22 * trem_depth * (0.5 - 0.5 * v.trem_phase.cos());
+                    trem_amp = 1.0 - 0.22 * v_trem_depth * (0.5 - 0.5 * v.trem_phase.cos());
                 }
 
                 // Primary pluck burst (shaped raised-cosine envelope over 0..attack_ms)
@@ -1530,5 +1552,25 @@ mod tests {
             symp_rms > dry_rms * 1.01,
             "Sitar sympathetic bank should add resonant energy: symp={symp_rms}, dry={dry_rms}"
         );
+    }
+
+    #[test]
+    fn mpe_per_note_methods_clean_and_finite() {
+        for (kind, note, name) in ALL_KINDS {
+            let mut synth = WorldPluckedSynth::new(kind, FS, 7);
+            synth.note_on(note, 100);
+            synth.note_bend(note, -1.25);
+            synth.note_timbre(note, 0.85);
+            synth.poly_pressure(note, 0.65);
+            let (mut l, mut r) = (vec![0.0_f32; 4096], vec![0.0_f32; 4096]);
+            synth.render(&mut l, &mut r);
+            synth.note_off_velocity(note, 115);
+            let (mut tl, mut tr) = (vec![0.0_f32; 4096], vec![0.0_f32; 4096]);
+            synth.render(&mut tl, &mut tr);
+            assert!(
+                l.iter().chain(&r).chain(&tl).chain(&tr).all(|s| s.is_finite()),
+                "{name} produced non-finite samples under MPE modulation"
+            );
+        }
     }
 }

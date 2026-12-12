@@ -378,6 +378,7 @@ struct MalletVoice {
     note_bend_st: f64,
     poly_press: f64,
     note_timbre: f64,
+    release_vel: f64,
     wear_tune_cents: f64,
     wear_buzz: f64,
     wear_buzz_thr: f64,
@@ -456,6 +457,7 @@ impl MalletVoice {
             note_bend_st: 0.0,
             poly_press: 0.0,
             note_timbre: 0.5,
+            release_vel: 0.5,
             wear_tune_cents: 0.0,
             wear_buzz: 0.0,
             wear_buzz_thr: 0.1,
@@ -519,6 +521,7 @@ impl MalletVoice {
         self.note_bend_st = 0.0;
         self.poly_press = 0.0;
         self.note_timbre = 0.5;
+        self.release_vel = 0.5;
 
         // Keep existing modal energy on fast re-strikes of the same note,
         // otherwise clear cleanly for a fresh voice allocation.
@@ -1205,9 +1208,9 @@ impl MalletVoice {
             self.glide_st = 0.0;
         }
 
-        // Damper bar / release damping (respects CC 64 Sustain Pedal)
+        // Damper bar / release damping (respects CC 64 Sustain Pedal & MPE release velocity)
         let mut damp_tgt = if !self.held && !sustain_pedal {
-            self.release_damp_target
+            self.release_damp_target * (0.5 + self.release_vel)
         } else {
             0.0
         };
@@ -1569,9 +1572,15 @@ impl PmsInstrument for MalletSynth {
     }
 
     fn note_off(&mut self, note: u8) {
+        self.note_off_velocity(note, 64);
+    }
+
+    fn note_off_velocity(&mut self, note: u8, velocity: u8) {
+        let rel_vel = (velocity as f64 / 127.0).clamp(0.0, 1.0);
         for v in &mut self.voices {
             if v.active && v.held && v.note == note {
                 v.held = false;
+                v.release_vel = rel_vel;
             }
         }
     }
@@ -1963,5 +1972,33 @@ mod tests {
             tb_ff_rms > tb_pp_rms * 2.0 && tb_ff_hf > tb_pp_hf * 1.05,
             "TubularBells Hertzian contact should grow louder and brighter with velocity: pp=({tb_pp_rms},{tb_pp_hf}), ff=({tb_ff_rms},{tb_ff_hf})"
         );
+    }
+
+    #[test]
+    fn mpe_per_note_methods_clean_and_finite() {
+        for kind in [
+            MalletKind::Marimba,
+            MalletKind::Vibraphone,
+            MalletKind::Celesta,
+            MalletKind::Steelpan,
+            MalletKind::TubularBells,
+            MalletKind::Bongos,
+            MalletKind::Congas,
+        ] {
+            let mut s = MalletSynth::new(kind, FS, 19);
+            s.note_on(64, 100);
+            s.note_bend(64, 1.5);
+            s.note_timbre(64, 0.85);
+            s.poly_pressure(64, 0.7);
+            let (mut l, mut r) = (vec![0.0_f32; 4800], vec![0.0_f32; 4800]);
+            s.render(&mut l, &mut r);
+            s.note_off_velocity(64, 115);
+            let (mut tl, mut tr) = (vec![0.0_f32; 4800], vec![0.0_f32; 4800]);
+            s.render(&mut tl, &mut tr);
+            assert!(
+                l.iter().chain(&r).chain(&tl).chain(&tr).all(|x| x.is_finite()),
+                "{kind:?}: produced non-finite samples under MPE modulation"
+            );
+        }
     }
 }

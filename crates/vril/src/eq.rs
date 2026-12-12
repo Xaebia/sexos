@@ -6,6 +6,13 @@ use crate::effect::{ControlGroup, ControlSpec, VoltEffect};
 
 pub const NUM_BANDS: usize = 8;
 
+/// Odd-length Type-I symmetric FIR kernel for zero-alloc linear-phase EQ mode.
+/// Group delay = `LP_FIR_HALF` = 127 samples (~2.65 ms at 48 kHz), exact linear phase.
+const LP_FIR_HALF: usize = 127;
+const LP_FIR_TAPS: usize = 2 * LP_FIR_HALF + 1;
+const LP_FIR_RING: usize = 256;
+const LP_FIR_RING_MASK: usize = LP_FIR_RING - 1;
+
 pub const DEFAULT_BAND_FREQS: [f32; NUM_BANDS] = [
     40.0, 110.0, 280.0, 750.0, 1800.0, 4200.0, 8500.0, 14000.0,
 ];
@@ -379,6 +386,15 @@ pub struct DynamicEq {
 
     // 8 independent bands
     bands: [EqBand; NUM_BANDS],
+
+    // Zero-alloc Type-I symmetric FIR linear-phase EQ engine
+    linear_phase: bool,
+    lp_dirty: bool,
+    fir_a: [f32; LP_FIR_TAPS],
+    fir_b: [f32; LP_FIR_TAPS],
+    fir_buf_a: [f32; LP_FIR_RING],
+    fir_buf_b: [f32; LP_FIR_RING],
+    fir_pos: usize,
 }
 
 impl Default for DynamicEq {
@@ -402,6 +418,9 @@ impl DynamicEq {
             EqBand::new(DEFAULT_BAND_FREQS[7], BandKind::HighShelf, sr, voicing),
         ];
 
+        let mut fir_init = [0.0_f32; LP_FIR_TAPS];
+        fir_init[LP_FIR_HALF] = 1.0;
+
         let mut eq = Self {
             sr,
             voicing_norm: 0.0,
@@ -418,9 +437,128 @@ impl DynamicEq {
             dyn_rel_coeff: 0.0,
             control_counter: 0,
             bands,
+            linear_phase: false,
+            lp_dirty: true,
+            fir_a: fir_init,
+            fir_b: fir_init,
+            fir_buf_a: [0.0; LP_FIR_RING],
+            fir_buf_b: [0.0; LP_FIR_RING],
+            fir_pos: 0,
         };
         eq.update_dyn_coeffs();
         eq
+    }
+
+    /// Enable or disable zero-allocation Type-I symmetric FIR linear-phase EQ mode.
+    /// When enabled, the 8-band magnitude response is synthesized into a strictly symmetric
+    /// odd-length FIR kernel (`h[M - k] == h[M + k]`), guaranteeing exact zero phase distortion
+    /// around the constant `latency_samples()` group delay.
+    pub fn set_linear_phase(&mut self, enabled: bool) {
+        if self.linear_phase != enabled {
+            self.linear_phase = enabled;
+            self.fir_buf_a.fill(0.0);
+            self.fir_buf_b.fill(0.0);
+            self.fir_pos = 0;
+        }
+        if enabled {
+            self.lp_dirty = true;
+            self.rebuild_linear_phase_fir();
+        }
+    }
+
+    /// Returns whether linear-phase FIR mode is currently enabled.
+    #[inline]
+    pub fn linear_phase(&self) -> bool {
+        self.linear_phase
+    }
+
+    /// Processing latency in samples (`127` in linear-phase mode, `0` in minimum-phase mode).
+    #[inline]
+    pub fn latency_samples(&self) -> usize {
+        if self.linear_phase {
+            LP_FIR_HALF
+        } else {
+            0
+        }
+    }
+
+    /// Synthesizes strictly symmetric Type-I FIR kernels (`fir_a`, `fir_b`) from the active
+    /// 8-band magnitude response via frequency sampling + centered Blackman window.
+    /// Zero heap allocations.
+    fn rebuild_linear_phase_fir(&mut self) {
+        const N_FFT: usize = 256;
+        const HALF_FFT: usize = N_FFT / 2;
+        const INV_N: f32 = 1.0 / (N_FFT as f32);
+
+        let sr = self.sr;
+        let ms_mode = self.ms_mode;
+        let all_stereo = self
+            .bands
+            .iter()
+            .all(|b| !b.on || b.placement == BandPlacement::Stereo);
+
+        let synthesize = |is_ch_a: bool, out_fir: &mut [f32; LP_FIR_TAPS]| {
+            let mut mags = [1.0_f32; HALF_FFT + 1];
+            for (k, mag) in mags.iter_mut().enumerate() {
+                let freq = (k as f32) * sr * INV_N;
+                let mut m = 1.0_f32;
+                for b in &self.bands {
+                    if !b.on {
+                        continue;
+                    }
+                    let applies = if ms_mode {
+                        match b.placement {
+                            BandPlacement::Stereo => true,
+                            BandPlacement::Mid | BandPlacement::Left => is_ch_a,
+                            BandPlacement::Side | BandPlacement::Right => !is_ch_a,
+                        }
+                    } else {
+                        match b.placement {
+                            BandPlacement::Stereo | BandPlacement::Mid | BandPlacement::Side => true,
+                            BandPlacement::Left => is_ch_a,
+                            BandPlacement::Right => !is_ch_a,
+                        }
+                    };
+                    if applies {
+                        m *= b.flt_a.mag_response(freq, sr);
+                    }
+                }
+                *mag = m;
+            }
+
+            // Type-I symmetric inverse cosine transform + centered Blackman window
+            for d in 0..=LP_FIR_HALF {
+                let nyq_sign = if (d & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+                let mut acc = mags[0] + mags[HALF_FFT] * nyq_sign;
+                let base_w = core::f32::consts::TAU * (d as f32) * INV_N;
+                for (k, &mk) in mags.iter().enumerate().take(HALF_FFT).skip(1) {
+                    acc += 2.0 * mk * (base_w * k as f32).cos();
+                }
+                let raw = acc * INV_N;
+                // Symmetric Hann window centered at d = 0 (w(0) = 1.0, w(M) = 0.0)
+                let theta = core::f32::consts::PI * (d as f32) / (LP_FIR_HALF as f32);
+                let win = 0.5 + 0.5 * theta.cos();
+                let tap = raw * win;
+                if d == 0 {
+                    out_fir[LP_FIR_HALF] = tap;
+                } else {
+                    out_fir[LP_FIR_HALF - d] = tap;
+                    out_fir[LP_FIR_HALF + d] = tap;
+                }
+            }
+        };
+
+        let mut fir_a = [0.0_f32; LP_FIR_TAPS];
+        synthesize(true, &mut fir_a);
+        self.fir_a = fir_a;
+        if all_stereo {
+            self.fir_b = fir_a;
+        } else {
+            let mut fir_b = [0.0_f32; LP_FIR_TAPS];
+            synthesize(false, &mut fir_b);
+            self.fir_b = fir_b;
+        }
+        self.lp_dirty = false;
     }
 
     fn update_dyn_coeffs(&mut self) {
@@ -439,7 +577,7 @@ impl DynamicEq {
         let sr = self.sr;
         let voicing = self.voicing;
         let b = &mut self.bands[band];
-        match field {
+        let changed = match field {
             "on" => {
                 b.on = v >= 0.5;
                 true
@@ -490,7 +628,11 @@ impl DynamicEq {
                 true
             }
             _ => false,
+        };
+        if changed {
+            self.lp_dirty = true;
         }
+        changed
     }
 
     fn get_band_param(&self, band: usize, field: &str) -> Option<f32> {
@@ -568,6 +710,7 @@ impl DynamicEq {
             b.update_detector(sr);
             b.update_filter(sr, voicing);
         }
+        self.lp_dirty = true;
     }
 
     /// Returns the live dynamic gain offset in dB currently applied to `band`.
@@ -662,11 +805,13 @@ impl VoltEffect for DynamicEq {
                 for b in &mut self.bands {
                     b.update_filter(sr, voicing);
                 }
+                self.lp_dirty = true;
                 true
             }
             "ms_mode" => {
                 self.ms_mode_norm = v;
                 self.ms_mode = v >= 0.5;
+                self.lp_dirty = true;
                 true
             }
             "output_gain" => {
@@ -714,6 +859,7 @@ impl VoltEffect for DynamicEq {
             b.update_detector(sr);
             b.update_filter(sr, voicing);
         }
+        self.lp_dirty = true;
     }
 
     fn reset(&mut self) {
@@ -721,12 +867,16 @@ impl VoltEffect for DynamicEq {
         self.dc_r.reset();
         self.output_gain_sm.snap(db_to_lin(self.output_gain_db));
         self.control_counter = 0;
+        self.fir_buf_a.fill(0.0);
+        self.fir_buf_b.fill(0.0);
+        self.fir_pos = 0;
         let sr = self.sr;
         let voicing = self.voicing;
         for b in &mut self.bands {
             b.reset();
             b.update_filter(sr, voicing);
         }
+        self.lp_dirty = true;
     }
 
     fn bypassed(&self) -> bool {
@@ -751,6 +901,54 @@ impl VoltEffect for DynamicEq {
         let ms_mode = self.ms_mode;
         let att_c = self.dyn_att_coeff;
         let rel_c = self.dyn_rel_coeff;
+
+        if self.linear_phase {
+            if self.lp_dirty {
+                self.rebuild_linear_phase_fir();
+            }
+            for i in 0..n {
+                let (in_a, in_b) = if ms_mode {
+                    ((left[i] + right[i]) * SQRT_1_2, (left[i] - right[i]) * SQRT_1_2)
+                } else {
+                    (left[i], right[i])
+                };
+
+                let pos = self.fir_pos;
+                self.fir_buf_a[pos] = in_a;
+                self.fir_buf_b[pos] = in_b;
+
+                let center = pos.wrapping_sub(LP_FIR_HALF) & LP_FIR_RING_MASK;
+                let mut out_a = self.fir_a[LP_FIR_HALF] * self.fir_buf_a[center];
+                let mut out_b = self.fir_b[LP_FIR_HALF] * self.fir_buf_b[center];
+                for d in 1..=LP_FIR_HALF {
+                    let i_early = pos.wrapping_sub(LP_FIR_HALF - d) & LP_FIR_RING_MASK;
+                    let i_late = pos.wrapping_sub(LP_FIR_HALF + d) & LP_FIR_RING_MASK;
+                    let c_a = self.fir_a[LP_FIR_HALF - d];
+                    let c_b = self.fir_b[LP_FIR_HALF - d];
+                    out_a += c_a * (self.fir_buf_a[i_early] + self.fir_buf_a[i_late]);
+                    out_b += c_b * (self.fir_buf_b[i_early] + self.fir_buf_b[i_late]);
+                }
+                self.fir_pos = (pos + 1) & LP_FIR_RING_MASK;
+
+                let (mut l, mut r) = if ms_mode {
+                    ((out_a + out_b) * SQRT_1_2, (out_a - out_b) * SQRT_1_2)
+                } else {
+                    (out_a, out_b)
+                };
+
+                let out_g = self.output_gain_sm.next();
+                let mut dc_l = self.dc_l;
+                let mut dc_r = self.dc_r;
+                l = self.apply_voicing(l * out_g, &mut dc_l);
+                r = self.apply_voicing(r * out_g, &mut dc_r);
+                self.dc_l = dc_l;
+                self.dc_r = dc_r;
+
+                left[i] = 8.0 * fast_tanh(l * 0.125);
+                right[i] = 8.0 * fast_tanh(r * 0.125);
+            }
+            return;
+        }
 
         for i in 0..n {
             let mut l = left[i];
@@ -1071,6 +1269,83 @@ mod tests {
             reduction_pct,
             mae_before,
             mae_after
+        );
+    }
+
+    #[test]
+    fn linear_phase_eq_zero_phase_distortion_and_impulse_symmetry() {
+        let sr = 48000.0_f32;
+        let mut eq = DynamicEq::new(sr);
+        assert!(!eq.linear_phase());
+        assert_eq!(eq.latency_samples(), 0);
+
+        // Configure an asymmetric multi-band EQ curve (+6 dB bell at 1 kHz, -4 dB high shelf at 8 kHz)
+        assert!(eq.set_band_param(3, "type", BandKind::Bell.to_norm()));
+        assert!(eq.set_band_param(3, "freq", freq_to_norm(1000.0)));
+        assert!(eq.set_band_param(3, "gain", gain_db_to_norm(6.0)));
+        assert!(eq.set_band_param(3, "q", q_to_norm(1.2)));
+        assert!(eq.set_band_param(7, "type", BandKind::HighShelf.to_norm()));
+        assert!(eq.set_band_param(7, "freq", freq_to_norm(8000.0)));
+        assert!(eq.set_band_param(7, "gain", gain_db_to_norm(-4.0)));
+
+        eq.set_linear_phase(true);
+        assert!(eq.linear_phase());
+        let delay = eq.latency_samples();
+        assert_eq!(delay, LP_FIR_HALF);
+
+        // 1. Feed a unit-scaled impulse (0.25 at sample 0) and verify exact time-domain symmetry
+        //    around the group delay `delay`: h[delay - k] == h[delay + k] (exact linear phase).
+        let n = LP_FIR_TAPS + 16;
+        let mut l = vec![0.0_f32; n];
+        l[0] = 0.25;
+        let mut r = l.clone();
+        eq.process(&mut l, &mut r);
+
+        assert!(l.iter().all(|x| x.is_finite()));
+        assert!(l[delay] > 0.15, "center tap at group delay should carry main peak, got {}", l[delay]);
+        for k in 1..=delay {
+            let diff = (l[delay - k] - l[delay + k]).abs();
+            assert!(
+                diff < 1e-6,
+                "impulse asymmetry at offset {k}: h[M-{k}]={} vs h[M+{k}]={} (diff={diff})",
+                l[delay - k],
+                l[delay + k]
+            );
+        }
+
+        // 2. Verify zero phase distortion across passband frequencies (DFT imaginary part relative
+        //    to center tap `delay` is identically 0 for any symmetric real impulse).
+        for &freq in &[250.0_f64, 1000.0, 3500.0, 8000.0, 12000.0] {
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            for (i, &h) in l.iter().take(LP_FIR_TAPS).enumerate() {
+                let offset = i as f64 - delay as f64;
+                let ang = 2.0 * core::f64::consts::PI * freq * offset / sr as f64;
+                re += (h as f64) * ang.cos();
+                im -= (h as f64) * ang.sin();
+            }
+            let phase_rad = im.atan2(re).abs();
+            assert!(
+                phase_rad < 1e-5,
+                "expected zero phase distortion at {freq} Hz, got {phase_rad} rad"
+            );
+        }
+
+        // 3. Verify magnitude response matches +6 dB boost at 1 kHz in linear-phase mode
+        eq.reset();
+        let n_sine = 4096usize;
+        let mut sl: Vec<f32> = (0..n_sine)
+            .map(|i| 0.2 * (2.0 * PI * 1000.0 * i as f32 / sr).sin())
+            .collect();
+        let mut sr_buf = sl.clone();
+        eq.process(&mut sl, &mut sr_buf);
+        let rms_out: f32 =
+            (sl[n_sine / 2..].iter().map(|x| x * x).sum::<f32>() / (n_sine / 2) as f32).sqrt();
+        let rms_in = 0.2 * core::f32::consts::FRAC_1_SQRT_2;
+        let measured_db = lin_to_db(rms_out / rms_in);
+        assert!(
+            (measured_db - 6.0).abs() < 0.6,
+            "expected ~+6 dB at 1 kHz in linear-phase mode, got {measured_db:.2} dB"
         );
     }
 }

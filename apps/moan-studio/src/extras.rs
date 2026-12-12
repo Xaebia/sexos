@@ -4,7 +4,7 @@
 
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
-    Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    Key, Rect, RichText, Sense, Stroke, StrokeKind,
 };
 use std::sync::Arc;
 
@@ -59,8 +59,10 @@ pub const TYPING_KEYS: [(Key, u8, &str, bool); 17] = [
 
 pub struct LiveVoice {
     pub pitch: u8,
+    #[cfg_attr(not(target_os = "hermit"), allow(dead_code))]
     pub phase: f32,
     pub env: f32,
+    #[cfg_attr(not(target_os = "hermit"), allow(dead_code))]
     pub vel: f32,
     pub held: bool,
 }
@@ -120,6 +122,7 @@ impl MusicalTypingState {
     }
 
     /// Render polyphonic electric-piano voices into a stereo i32 mix buffer.
+    #[cfg_attr(not(target_os = "hermit"), allow(dead_code))]
     pub fn mix_into(&mut self, mix: &mut [[i32; 2]], rate: f32) {
         let tau = std::f32::consts::TAU;
         for v in &mut self.voices {
@@ -428,4 +431,138 @@ pub fn draw_quick_sampler_window(ctx: &egui::Context, qs: &mut QuickSamplerState
 pub fn pitch_name(pitch: u8) -> String {
     const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
     format!("{}{}", NAMES[(pitch % 12) as usize], (pitch as i32 / 12) - 1)
+}
+
+/// Zero-allocation SexOS master bus wrapper around `vril::ProChannel`.
+///
+/// Pre-allocates fixed stereo f32 scratch buffers in `new()` so the Bell 48 kHz
+/// audio callback processes arbitrary-length `i32` mix buffers in chunks with
+/// zero heap allocations.
+pub struct MasterProChannelBus {
+    channel: vril::ProChannel,
+    scratch_l: Vec<f32>,
+    scratch_r: Vec<f32>,
+    last_gr_db: f32,
+}
+
+impl MasterProChannelBus {
+    pub const CHUNK_FRAMES: usize = 4096;
+
+    pub fn new(sample_rate: f32) -> Self {
+        let mut channel = vril::ProChannel::new(sample_rate.max(8_000.0));
+        channel.set_hpf_enabled(true);
+        channel.set_hpf_hz(28.0);
+        channel.set_console_drive(0.18);
+        channel.set_comp_enabled(true);
+        channel.set_comp_mode(vril::ProChannelCompMode::VcaGlue);
+        channel.set_comp_threshold_db(-14.0);
+        channel.set_comp_ratio(2.5);
+        channel.set_comp_mix(1.0);
+        Self {
+            channel,
+            scratch_l: vec![0.0_f32; Self::CHUNK_FRAMES],
+            scratch_r: vec![0.0_f32; Self::CHUNK_FRAMES],
+            last_gr_db: 0.0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        self.channel.set_sample_rate(sample_rate.max(8_000.0));
+    }
+
+    pub fn bypassed(&self) -> bool {
+        self.channel.bypassed()
+    }
+
+    pub fn set_bypassed(&mut self, bypassed: bool) {
+        self.channel.set_bypassed(bypassed);
+    }
+
+    pub fn last_gr_db(&self) -> f32 {
+        self.last_gr_db
+    }
+
+    #[allow(dead_code)]
+    pub fn channel_mut(&mut self) -> &mut vril::ProChannel {
+        &mut self.channel
+    }
+
+    /// Zero-allocation master bus processing from mixed `i32` stereo samples into
+    /// soft-limited `i16` Bell frames (`[i16; 2]`).
+    #[allow(dead_code)]
+    pub fn process_mix_to_frames(
+        &mut self,
+        mix: &[[i32; 2]],
+        master_gain: f32,
+        out: &mut [[i16; 2]],
+    ) {
+        let total = mix.len().min(out.len());
+        let mut offset = 0usize;
+        let inv_i16 = master_gain / 32767.0;
+
+        while offset < total {
+            let chunk = (total - offset).min(Self::CHUNK_FRAMES);
+            for i in 0..chunk {
+                let [l, r] = mix[offset + i];
+                self.scratch_l[i] = l as f32 * inv_i16;
+                self.scratch_r[i] = r as f32 * inv_i16;
+            }
+            self.channel
+                .process(&mut self.scratch_l[..chunk], &mut self.scratch_r[..chunk]);
+            for i in 0..chunk {
+                let l = self.scratch_l[i];
+                let r = self.scratch_r[i];
+                let sl = l / (1.0 + l.abs() * 0.35);
+                let sr = r / (1.0 + r.abs() * 0.35);
+                out[offset + i] = [
+                    (sl.clamp(-0.98, 0.98) * 32767.0) as i16,
+                    (sr.clamp(-0.98, 0.98) * 32767.0) as i16,
+                ];
+            }
+            offset += chunk;
+        }
+        let (gr_l, gr_r) = self.channel.last_gr_db();
+        self.last_gr_db = gr_l.min(gr_r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn master_prochannel_bus_processes_finite_bounded_and_applies_glue() {
+        let sr = 48_000.0_f32;
+        let n = 4800usize;
+        let mut mix = vec![[0i32; 2]; n];
+        for (i, frame) in mix.iter_mut().enumerate() {
+            let phase = core::f32::consts::TAU * 220.0 * (i as f32) / sr;
+            let s = (phase.sin() * 24_000.0) as i32;
+            *frame = [s, s];
+        }
+
+        let mut bus_active = MasterProChannelBus::new(sr);
+        let mut bus_bypass = MasterProChannelBus::new(sr);
+        bus_bypass.set_bypassed(true);
+
+        let mut out_active = vec![[0i16; 2]; n];
+        let mut out_bypass = vec![[0i16; 2]; n];
+        bus_active.process_mix_to_frames(&mix, 1.0, &mut out_active);
+        bus_bypass.process_mix_to_frames(&mix, 1.0, &mut out_bypass);
+
+        let active_peak = out_active
+            .iter()
+            .fold(0i32, |m, &[l, r]| m.max(l.abs() as i32).max(r.abs() as i32));
+        assert!(active_peak > 1000, "Active ProChannel output too quiet: peak={active_peak}");
+        assert!(
+            bus_active.last_gr_db() < -0.1,
+            "Hot signal should engage BusGlue GR, got {:.2} dB",
+            bus_active.last_gr_db()
+        );
+        assert_ne!(
+            out_active, out_bypass,
+            "Active VRIL ProChannel must audibly process audio vs bypassed"
+        );
+    }
 }

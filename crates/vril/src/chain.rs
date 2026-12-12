@@ -852,7 +852,12 @@ impl VolkerChain {
     }
 
     #[inline]
-    fn process_slots_and_wear(&mut self, left: &mut [f32], right: &mut [f32]) {
+    fn process_slots_and_wear(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        ext_sc: Option<(&[f32], &[f32])>,
+    ) {
         for slot in self.order {
             match slot {
                 SlotId::NoiseGate => self.gate.process(left, right),
@@ -860,7 +865,13 @@ impl VolkerChain {
                 SlotId::TubeAmp => self.tube_amp.process(left, right),
                 SlotId::NeuralAmp => self.neural_amp.process(left, right),
                 SlotId::CabIr => self.cab_ir.process(left, right),
-                SlotId::Compressor => self.comp.process(left, right),
+                SlotId::Compressor => {
+                    if let Some((sc_l, sc_r)) = ext_sc {
+                        self.comp.process_with_sidechain(left, right, sc_l, sc_r);
+                    } else {
+                        self.comp.process(left, right);
+                    }
+                }
                 SlotId::DynamicEq => self.eq.process(left, right),
                 SlotId::BbdFlanger => self.flanger.process(left, right),
                 SlotId::ModRack => self.mod_rack.process(left, right),
@@ -873,6 +884,27 @@ impl VolkerChain {
 
     /// Zero-allocation real-time stereo block processing.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_inner(left, right, None);
+    }
+
+    /// Zero-allocation real-time stereo block processing with an external sidechain key bus
+    /// routed directly into the `SlotId::Compressor` (`VM-COMP`) detector.
+    pub fn process_with_sidechain(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sc_left: &[f32],
+        sc_right: &[f32],
+    ) {
+        self.process_inner(left, right, Some((sc_left, sc_right)));
+    }
+
+    fn process_inner(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        ext_sc: Option<(&[f32], &[f32])>,
+    ) {
         let n = left.len().min(right.len());
         if n == 0 {
             return;
@@ -890,7 +922,10 @@ impl VolkerChain {
             self.scratch_in_l[..copy_n].copy_from_slice(&left[..copy_n]);
             self.scratch_in_r[..copy_n].copy_from_slice(&right[..copy_n]);
 
-            self.process_slots_and_wear(&mut left[..n], &mut right[..n]);
+            let sc_slice = ext_sc.map(|(sl, sr)| {
+                (&sl[..n.min(sl.len())], &sr[..n.min(sr.len())])
+            });
+            self.process_slots_and_wear(&mut left[..n], &mut right[..n], sc_slice);
 
             // Master output trim (-24 .. +24 dB, 0.5 = 0 dB) + transparent safety limiter
             // (never lets the host hard-clip at 0 dBFS, which is what made hot presets sound coarse).
@@ -940,7 +975,12 @@ impl VolkerChain {
                 }
             }
 
-            self.process_slots_and_wear(&mut left[offset..end], &mut right[offset..end]);
+            let sc_slice = ext_sc.map(|(sl, sr)| {
+                let s_l = if offset < sl.len() { &sl[offset..end.min(sl.len())] } else { &[] };
+                let s_r = if offset < sr.len() { &sr[offset..end.min(sr.len())] } else { &[] };
+                (s_l, s_r)
+            });
+            self.process_slots_and_wear(&mut left[offset..end], &mut right[offset..end], sc_slice);
 
             for i in 0..len {
                 let mut l = left[offset + i];
@@ -982,7 +1022,20 @@ impl VolkerChain {
         self.sample_rate
     }
 
-    /// Total processing latency in samples across active slots (e.g. Dynamics Limiter lookahead).
+    /// Enable or disable zero-allocation Type-I symmetric FIR linear-phase mode on `DynamicEq`.
+    #[inline]
+    pub fn set_eq_linear_phase(&mut self, enabled: bool) {
+        self.eq.set_linear_phase(enabled);
+    }
+
+    /// Returns whether `DynamicEq` linear-phase FIR mode is enabled.
+    #[inline]
+    pub fn eq_linear_phase(&self) -> bool {
+        self.eq.linear_phase()
+    }
+
+    /// Total processing latency in samples across active slots (e.g. Dynamics Limiter lookahead
+    /// and DynamicEq linear-phase FIR group delay).
     pub fn latency_samples(&self) -> usize {
         let mut lat = 0usize;
         if !self.gate.bypassed() {
@@ -1272,5 +1325,80 @@ mod tests {
         chain.set_mod_sync(SyncDivision::Free);
         assert!((chain.flanger.active_rate_hz() - 0.05).abs() < 1e-5);
         assert!((chain.mod_rack.active_rate_hz() - 0.08).abs() < 1e-5);
+    }
+
+    #[test]
+    fn linear_phase_eq_latency_reported_in_chain() {
+        let mut chain = VolkerChain::new(48_000.0);
+        // Bypass all slots first to isolate DynamicEq latency
+        for idx in 0..NUM_SLOTS {
+            chain.set_slot_bypass(idx, true);
+        }
+        assert_eq!(chain.latency_samples(), 0);
+
+        // Enable DynamicEq in minimum-phase mode -> 0 samples latency
+        chain.set_slot_bypass(SlotId::DynamicEq as usize, false);
+        assert_eq!(chain.latency_samples(), 0);
+
+        // Enable linear-phase FIR mode -> exact 127-sample group delay reported
+        chain.set_eq_linear_phase(true);
+        assert!(chain.eq_linear_phase());
+        assert_eq!(chain.latency_samples(), 127);
+
+        // Bypassing DynamicEq removes its latency from the chain total
+        chain.set_slot_bypass(SlotId::DynamicEq as usize, true);
+        assert_eq!(chain.latency_samples(), 0);
+
+        // Unbypassing DynamicEq + enabling Limiter sums both latencies cleanly
+        chain.set_slot_bypass(SlotId::DynamicEq as usize, false);
+        chain.set_slot_bypass(SlotId::Compressor as usize, false);
+        chain.comp.set_control("mode", 1.0); // Limiter
+        let lim_lat = chain.comp.latency_samples();
+        assert!(lim_lat > 0);
+        assert_eq!(chain.latency_samples(), 127 + lim_lat);
+    }
+
+    #[test]
+    fn chain_external_sidechain_ducks_quiet_main_signal() {
+        let sr = 48_000.0_f32;
+        let mut chain = VolkerChain::new(sr);
+        for idx in 0..NUM_SLOTS {
+            chain.set_slot_bypass(idx, true);
+        }
+        chain.set_slot_bypass(SlotId::Compressor as usize, false);
+        chain.comp.set_control("mode", 0.75); // VcaGlue
+        chain.comp.set_control("threshold", 0.50); // -24 dBFS
+        chain.comp.set_control("ratio", 0.85);
+        chain.comp.set_control("attack", 0.05);
+        chain.comp.set_control("release", 0.25);
+        chain.comp.set_control("makeup", 1.0 / 3.0);
+        chain.comp.set_control("mix", 1.0);
+        chain.reset();
+
+        let n = 4096usize;
+        let main_ref: Vec<f32> = (0..n)
+            .map(|i| 0.02 * (2.0 * core::f32::consts::PI * 330.0 * i as f32 / sr).sin())
+            .collect();
+        let sc_silent = vec![0.0_f32; n];
+        let sc_loud: Vec<f32> = (0..n)
+            .map(|i| 0.90 * (2.0 * core::f32::consts::PI * 80.0 * i as f32 / sr).sin())
+            .collect();
+
+        let (mut l_dry, mut r_dry) = (main_ref.clone(), main_ref.clone());
+        chain.process_with_sidechain(&mut l_dry, &mut r_dry, &sc_silent, &sc_silent);
+        let rms_dry: f32 =
+            (l_dry[n / 2..].iter().map(|x| x * x).sum::<f32>() / (n / 2) as f32).sqrt();
+
+        chain.reset();
+        let (mut l_duck, mut r_duck) = (main_ref.clone(), main_ref.clone());
+        chain.process_with_sidechain(&mut l_duck, &mut r_duck, &sc_loud, &sc_loud);
+        let rms_duck: f32 =
+            (l_duck[n / 2..].iter().map(|x| x * x).sum::<f32>() / (n / 2) as f32).sqrt();
+
+        let duck_db = 20.0 * (rms_duck / rms_dry.max(1e-12)).log10();
+        assert!(
+            duck_db < -6.0,
+            "VolkerChain external sidechain should duck quiet main signal by >6 dB, got {duck_db:.2} dB"
+        );
     }
 }

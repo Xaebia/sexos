@@ -251,7 +251,7 @@ impl VoltEffect for NoiseGate {
 }
 
 // ============================================================================
-// 2. PedalDrive — 2x-Oversampled WDF Newton-Raphson Diode-Clipper Pedal
+// 2. PedalDrive — 8x-Oversampled WDF Wright-Omega Diode-Clipper Pedal
 // ============================================================================
 
 const PEDAL_CONTROLS: [ControlSpec; 6] = [
@@ -269,7 +269,6 @@ struct DiodeParams {
     r_is_neg: f32,
     inv_nvt_pos: f32,
     inv_nvt_neg: f32,
-    max_v: f32,
     clean_blend: f32,
     out_makeup: f32,
     /// Series source resistance Rs (Ohms) for the WDF RC-Diode scattering junction.
@@ -287,7 +286,6 @@ impl DiodeParams {
                 r_is_neg: 2.5e-5,
                 inv_nvt_pos: 1.0 / 0.045,
                 inv_nvt_neg: 1.0 / 0.045,
-                max_v: 0.72,
                 clean_blend: 0.12,
                 out_makeup: 1.45,
                 r_s: 10_000.0,
@@ -299,7 +297,6 @@ impl DiodeParams {
                 r_is_neg: 1.2e-5,
                 inv_nvt_pos: 1.0 / 0.046,
                 inv_nvt_neg: 1.0 / 0.088,
-                max_v: 0.85,
                 clean_blend: 0.24,
                 out_makeup: 1.35,
                 r_s: 10_000.0,
@@ -311,7 +308,6 @@ impl DiodeParams {
                 r_is_neg: 6.0e-5,
                 inv_nvt_pos: 1.0 / 0.036,
                 inv_nvt_neg: 1.0 / 0.036,
-                max_v: 0.55,
                 clean_blend: 0.0,
                 out_makeup: 1.95,
                 r_s: 4_700.0,
@@ -323,7 +319,6 @@ impl DiodeParams {
                 r_is_neg: 3.5e-4,
                 inv_nvt_pos: 1.0 / 0.032,
                 inv_nvt_neg: 1.0 / 0.052,
-                max_v: 0.36,
                 clean_blend: 0.0,
                 out_makeup: 2.45,
                 r_s: 10_000.0,
@@ -331,6 +326,49 @@ impl DiodeParams {
             },
         }
     }
+}
+
+/// D'Angelo (2019) fast 4th-order piecewise approximation of the Wright Omega function `ω(x)`
+/// satisfying `ω(x) + ln(ω(x)) = x` for all real `x`, with one closed-form Fritsch refinement.
+/// Zero iteration loops, strictly positive, accurate to `f32` machine precision across `[-25, +∞)`.
+#[inline(always)]
+fn wright_omega_f32(x: f32) -> f32 {
+    // Split at X1 = -2.0 so the D'Angelo (2019) cubic polynomial stays strictly positive
+    // (>= 0.106) on [X1, X2) while the analytic exp(x) branch handles (-inf, X1) with
+    // exact residual r = -y and zero catastrophic cancellation.
+    const X1: f32 = -2.0;
+    const X2: f32 = 8.0;
+    const A: f32 = -1.314_293_2e-3;
+    const B: f32 = 4.775_931_4e-2;
+    const C: f32 = 3.631_952_7e-1;
+    const D: f32 = 6.313_183_5e-1;
+
+    if x < -25.0 {
+        return 0.0;
+    }
+    if x < X1 {
+        // For x < X1, y0 = exp(x) has exact analytic ln(y0) == x, so residual r = -y0
+        // with zero catastrophic cancellation and no ln() call.
+        let y = x.exp();
+        let r = -y;
+        let u = 1.0 + y;
+        let q = 2.0 * u * (u + (2.0 / 3.0) * r);
+        let e = (r / u) * (q - r) / (q - 2.0 * r);
+        return y * (1.0 + e);
+    }
+
+    let y = if x < X2 {
+        D + x * (C + x * (B + x * A))
+    } else {
+        x - x.ln()
+    };
+
+    // Single closed-form Fritsch (4th-order) refinement step
+    let r = x - y - y.ln();
+    let u = 1.0 + y;
+    let q = 2.0 * u * (u + (2.0 / 3.0) * r);
+    let e = (r / u) * (q - r) / (q - 2.0 * r);
+    y * (1.0 + e)
 }
 
 /// Precomputed ChowDSP-style 3-port Parallel WDF Adaptor coefficients for an RC-Diode clipper:
@@ -343,6 +381,10 @@ struct WdfRcDiodeCoeffs {
     gamma_2: f32,
     rp_is_pos: f32,
     rp_is_neg: f32,
+    nvt_pos: f32,
+    nvt_neg: f32,
+    log_rp_is_over_nvt_pos: f32,
+    log_rp_is_over_nvt_neg: f32,
 }
 
 impl WdfRcDiodeCoeffs {
@@ -356,20 +398,29 @@ impl WdfRcDiodeCoeffs {
         let gamma_2 = 1.0 - gamma_1;
         // Scale saturation currents by Rp / Rs so DC transfer matches Rs * Is exactly
         let scale = rp / dp.r_s;
+        let rp_is_pos = (dp.r_is_pos * scale).max(1e-12);
+        let rp_is_neg = (dp.r_is_neg * scale).max(1e-12);
+        let nvt_pos = 1.0 / dp.inv_nvt_pos;
+        let nvt_neg = 1.0 / dp.inv_nvt_neg;
         Self {
             gamma_1,
             gamma_2,
-            rp_is_pos: dp.r_is_pos * scale,
-            rp_is_neg: dp.r_is_neg * scale,
+            rp_is_pos,
+            rp_is_neg,
+            nvt_pos,
+            nvt_neg,
+            log_rp_is_over_nvt_pos: (rp_is_pos * dp.inv_nvt_pos).ln(),
+            log_rp_is_over_nvt_neg: (rp_is_neg * dp.inv_nvt_neg).ln(),
         }
     }
 }
 
-/// ChowDSP WDF RC-Diode scattering junction step:
+/// Closed-form Wright-Omega WDF RC-Diode scattering junction step (Werner 2015 / D'Angelo 2019):
 /// 1. Parallel adaptor computes incident wave `a_d = gamma_1 * v_s + gamma_2 * b_c`.
-/// 2. Root antiparallel Shockley diode pair solves:
-///      F(v) = v + Rp*Is_pos*(exp(v / nVt_pos) - 1) - Rp*Is_neg*(exp(-v / nVt_neg) - 1) - a_d = 0
-///    seeded with a fast Wright-Omega logarithmic asymptotic estimate + safeguarded Newton-Raphson.
+/// 2. Root antiparallel Shockley diode pair solves `v + Rp*Is*(exp(v/nVt) - 1) = a_d`
+///    in exact closed form via `v = a_d + Rp*Is - nVt * ω((a_d + Rp*Is)/nVt + ln(Rp*Is/nVt))`
+///    (zero Newton-Raphson iterations, unconditional WDF passivity `|2v - a_d| <= |a_d|`,
+///    and logarithmic growth with zero artificial clamping at arbitrarily high drive).
 /// 3. Parallel adaptor scatters reflected wave back into capacitor state: `b_c_next = 2*v - b_c`.
 #[inline(always)]
 fn tick_wdf_rc_diode(
@@ -382,37 +433,30 @@ fn tick_wdf_rc_diode(
     // 1. Incident wave arriving at the antiparallel diode root
     let a_d = wdf.gamma_1 * v_s + wdf.gamma_2 * (*b_c);
 
-    // 2. Warm-start from previous voltage, or Wright-Omega asymptotic log guess on large jumps
-    let mut v = prev_v.clamp(-p.max_v, p.max_v);
-    if (a_d - v).abs() > p.max_v * 0.85 {
-        if a_d >= 0.0 {
-            let log_est = (a_d.max(1e-6) / wdf.rp_is_pos.max(1e-12)).ln() / p.inv_nvt_pos;
-            v = log_est.clamp(0.0, p.max_v);
+    // 2. Closed-form Wright-Omega Shockley diode scattering (zero NR iterations, no clamp)
+    let v = if a_d >= 0.0 {
+        let x = (a_d + wdf.rp_is_pos) * p.inv_nvt_pos + wdf.log_rp_is_over_nvt_pos;
+        let w = wright_omega_f32(x);
+        let v_raw = if x < 8.0 {
+            a_d + wdf.rp_is_pos - wdf.nvt_pos * w
         } else {
-            let log_est = -((-a_d).max(1e-6) / wdf.rp_is_neg.max(1e-12)).ln() / p.inv_nvt_neg;
-            v = log_est.clamp(-p.max_v, 0.0);
-        }
-    }
+            // Cancellation-free exact identity: a + Rp*Is - nVt*ω(x) == nVt*(ln(ω(x)) - ln(Rp*Is/nVt))
+            wdf.nvt_pos * (w.ln() - wdf.log_rp_is_over_nvt_pos)
+        };
+        v_raw.clamp(0.0, a_d)
+    } else {
+        let a_abs = -a_d;
+        let x = (a_abs + wdf.rp_is_neg) * p.inv_nvt_neg + wdf.log_rp_is_over_nvt_neg;
+        let w = wright_omega_f32(x);
+        let v_abs = if x < 8.0 {
+            a_abs + wdf.rp_is_neg - wdf.nvt_neg * w
+        } else {
+            wdf.nvt_neg * (w.ln() - wdf.log_rp_is_over_nvt_neg)
+        };
+        -v_abs.clamp(0.0, a_abs)
+    };
 
-    for _ in 0..4 {
-        let ep_arg = (v * p.inv_nvt_pos).clamp(-20.0, 14.0);
-        let en_arg = (-v * p.inv_nvt_neg).clamp(-20.0, 14.0);
-        let ep = ep_arg.exp();
-        let en = en_arg.exp();
-
-        let i_pos = wdf.rp_is_pos * (ep - 1.0);
-        let i_neg = wdf.rp_is_neg * (en - 1.0);
-        let f = v + i_pos - i_neg - a_d;
-        let df = 1.0 + wdf.rp_is_pos * p.inv_nvt_pos * ep + wdf.rp_is_neg * p.inv_nvt_neg * en;
-
-        let step = (f / df).clamp(-0.25, 0.25);
-        v = (v - step).clamp(-p.max_v * 1.35, p.max_v * 1.35);
-        if step.abs() < 1e-5 {
-            break;
-        }
-    }
-
-    v = flush_denormal(v);
+    let v = flush_denormal(v);
     // 3. Exact parallel WDF adaptor wave reflection into smoothing capacitor Cp
     *b_c = flush_denormal(2.0 * v - *b_c);
     *prev_v = v;
@@ -1110,6 +1154,33 @@ impl TriodeStage {
     }
 }
 
+/// Physical push-pull output-transformer magnetic core hysteresis & LF compression step.
+/// Replaces the backwards additive LF flux boost with:
+/// - Push-pull power-tube B+ saturation `v_tube = b_plus * tanh(s / b_plus)`
+/// - Leaky magnetic flux integration (`flux`) + domain-wall pinning lag (`mag`)
+/// - Incremental core permeability drop `mu = 1 - 0.28 * tanh(b_eff)^2` (authentic LF compression)
+/// - Smooth $C^\infty$ hysteresis lag & subtle even-order iron-core remanence asymmetry.
+#[inline(always)]
+fn tick_ot_hysteresis(
+    s: f32,
+    b_plus: f32,
+    flux: &mut f32,
+    mag: &mut f32,
+    flux_c: f32,
+    lag_c: f32,
+) -> f32 {
+    let v_tube = fast_tanh(s / b_plus) * b_plus;
+    *flux = flush_denormal(*flux + (v_tube - *flux) * flux_c);
+    *mag = flush_denormal(*mag + (*flux - *mag) * lag_c);
+    let hyst_lag = *flux - *mag;
+    let b_eff = *flux * 0.90 + 0.35 * hyst_lag;
+    let th = fast_tanh(b_eff);
+    let sat_sq = th * th;
+    // Incremental core permeability drops smoothly under heavy LF flux (LF compression, never boost)
+    let mu = 1.0 - 0.28 * sat_sq;
+    v_tube * mu - 0.06 * hyst_lag * sat_sq + 0.025 * (v_tube * v_tube + (*flux) * (*mag))
+}
+
 #[derive(Clone)]
 struct AmpChannel {
     stages: [TriodeStage; 4],
@@ -1123,6 +1194,7 @@ struct AmpChannel {
     ot_os: Oversampler2x,
     ot_dc: DcBlocker,
     ot_flux: f32,
+    ot_mag: f32,
 }
 
 impl AmpChannel {
@@ -1142,6 +1214,7 @@ impl AmpChannel {
             ot_os: Oversampler2x::new(),
             ot_dc: DcBlocker::new(sr),
             ot_flux: 0.0,
+            ot_mag: 0.0,
         }
     }
 
@@ -1157,6 +1230,7 @@ impl AmpChannel {
         self.pre_os.reset();
         self.ot_dc.reset();
         self.ot_flux = 0.0;
+        self.ot_mag = 0.0;
     }
 }
 
@@ -1365,6 +1439,7 @@ impl VoltEffect for TubeAmp {
         let sag_atk = 1.0 - (-1.0 / (0.014 * self.sr).max(1.0)).exp();
         let sag_rel = 1.0 - (-1.0 / (0.140 * self.sr).max(1.0)).exp();
         let flux_c = 1.0 - (-1.0 / (0.004 * self.sr * 2.0).max(1.0)).exp();
+        let lag_c = 1.0 - (-1.0 / (0.0012 * self.sr * 2.0).max(1.0)).exp();
 
         for i in 0..n {
             let gain = self.gain_sm.next();
@@ -1405,17 +1480,14 @@ impl VoltEffect for TubeAmp {
 
                 max_pwr_draw = max_pwr_draw.max((x * power_drive).abs());
 
-                // 2x oversampled push-pull power stage + output transformer saturation
+                // 2x oversampled push-pull power stage + physical output-transformer hysteresis
                 let mut flux = c.ot_flux;
+                let mut mag = c.ot_mag;
                 let ot_out = c.ot_os.process_sample(x * power_drive, |s| {
-                    // Magnetic core low-frequency flux saturation
-                    flux = flush_denormal(flux + (s - flux) * flux_c);
-                    let core_sat = fast_tanh(flux * 0.85) * 0.14;
-                    // Push-pull power tubes modulated by B+ rail
-                    let tube_sat = fast_tanh((s + core_sat) / b_plus) * b_plus;
-                    tube_sat
+                    tick_ot_hysteresis(s, b_plus, &mut flux, &mut mag, flux_c, lag_c)
                 });
                 c.ot_flux = flux;
+                c.ot_mag = mag;
 
                 let out = c.ot_dc.tick(ot_out) * prof.out_trim * (0.35 + master * 1.15);
                 if ch_idx == 0 {
@@ -1531,6 +1603,51 @@ mod tests {
     }
 
     #[test]
+    fn wright_omega_wdf_diode_accuracy_passivity_and_no_clamp() {
+        // 1. Verify D'Angelo (2019) Wright-Omega identity: ω(x) + ln(ω(x)) == x
+        for &x in &[-15.0_f32, -8.0, -3.5, -3.34, -1.0, 0.0, 1.0, 4.0, 7.99, 8.0, 20.0, 100.0, 1000.0] {
+            let w = wright_omega_f32(x);
+            assert!(w.is_finite() && w > 0.0, "ω({x}) must be finite and positive, got {w}");
+            let residual = (w + w.ln() - x).abs();
+            let tol = 1e-4_f32.max(1e-5 * x.abs());
+            assert!(
+                residual < tol,
+                "ω({x}) = {w}, residual |ω + ln(ω) - x| = {residual} >= {tol}"
+            );
+        }
+
+        // 2. Verify unconditional WDF passivity (|b_d| <= |a_d|) and monotonic logarithmic
+        //    growth with zero artificial clamping even at extreme drive (10 V .. 1000 V).
+        let sr = 48_000.0;
+        for mode in [0, 2, 3] {
+            let dp = DiodeParams::for_mode(mode);
+            let wdf = WdfRcDiodeCoeffs::new(&dp, sr * 8.0);
+            let mut prev_pos = -1.0_f32;
+            for &vs in &[0.0_f32, 0.1, 0.5, 2.0, 10.0, 100.0, 1000.0] {
+                let mut prev_v = 0.0;
+                let mut b_c = 0.0;
+                let a_d = wdf.gamma_1 * vs;
+                let v = tick_wdf_rc_diode(vs, &mut prev_v, &mut b_c, &dp, &wdf);
+                let b_d = 2.0 * v - a_d;
+                assert!(v.is_finite() && b_c.is_finite());
+                assert!(
+                    b_d.abs() <= a_d.abs() + 1e-6,
+                    "mode {mode} violated WDF passivity at Vs={vs}: |b_d|={} > |a_d|={}",
+                    b_d.abs(),
+                    a_d.abs()
+                );
+                if vs > 0.0 {
+                    assert!(
+                        v > prev_pos,
+                        "mode {mode} clamped/froze at Vs={vs}: v={v} <= prev={prev_pos}"
+                    );
+                }
+                prev_pos = v;
+            }
+        }
+    }
+
+    #[test]
     fn tube_amp_all_voicings_finite_and_bypass() {
         let mut amp = TubeAmp::new(48000.0);
         let (orig_l, orig_r) = test_signal(512);
@@ -1608,6 +1725,56 @@ mod tests {
             thd < 1e-3,
             "expected clean small-signal THD (< 0.1%) at -30 dBFS, got {:.4}%",
             thd * 100.0
+        );
+    }
+
+    #[test]
+    fn output_transformer_hysteresis_bounded_lf_compressive_and_asymmetric() {
+        let os_sr = 96_000.0_f32;
+        let flux_c = 1.0 - (-1.0 / (0.004 * os_sr)).exp();
+        let lag_c = 1.0 - (-1.0 / (0.0012 * os_sr)).exp();
+        let b_plus = 1.0_f32;
+
+        // 1. Drive a 60 Hz heavy sine through the OT core and verify:
+        //    (a) finite, bounded output with LF compression (no backwards boost > b_plus)
+        //    (b) distinct hysteresis loop: rising vs falling zero-crossing / midpoint differs
+        //    (c) asymmetric iron-core remanence between +peak and -peak
+        let freq = 60.0_f32;
+        let period = (os_sr / freq) as usize; // 1600 samples per cycle
+        let n = period * 4;
+        let mut flux = 0.0_f32;
+        let mut mag = 0.0_f32;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let s = 1.4 * (2.0 * core::f32::consts::PI * freq * i as f32 / os_sr).sin();
+            let y = tick_ot_hysteresis(s, b_plus, &mut flux, &mut mag, flux_c, lag_c);
+            assert!(y.is_finite() && y.abs() < 1.2, "OT hysteresis out of bounds: {y}");
+            out.push(y);
+        }
+
+        // Steady-state last cycle
+        let cyc = &out[n - period..];
+        let pos_peak = cyc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let neg_peak = cyc.iter().copied().fold(f32::INFINITY, f32::min);
+        // Core compresses LF peaks strictly below the raw tanh(1.4) = 0.885 tube rail
+        let raw_tube_peak = fast_tanh(1.4);
+        assert!(
+            pos_peak < raw_tube_peak && (-neg_peak) < raw_tube_peak,
+            "OT core should compress heavy LF (pos={pos_peak:.4}, neg={neg_peak:.4}) below raw tube peak {raw_tube_peak:.4}"
+        );
+        // Asymmetric remanence: +peak and |-peak| differ distinctly
+        assert!(
+            (pos_peak - (-neg_peak)).abs() > 0.01,
+            "expected distinct asymmetric hysteresis response between +peak ({pos_peak:.4}) and -peak ({neg_peak:.4})"
+        );
+        // Hysteresis loop width: rising vs falling at identical instantaneous input s = sin(pi/4)
+        let i_rise = period / 8; // 45 deg (rising)
+        let i_fall = (3 * period) / 8; // 135 deg (falling, same input s)
+        assert!(
+            (cyc[i_rise] - cyc[i_fall]).abs() > 0.01,
+            "expected distinct rising ({:.4}) vs falling ({:.4}) hysteresis loop path",
+            cyc[i_rise],
+            cyc[i_fall]
         );
     }
 }

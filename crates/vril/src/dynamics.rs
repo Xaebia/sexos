@@ -118,6 +118,9 @@ struct DetectorState {
     gr_db: f32,
     /// Secondary slow photoresistor / program-dependent memory in dB (<= 0.0).
     slow_gr_db: f32,
+    /// T4B CdS optical cell deep-trap illumination memory in [0.0, 1.0].
+    /// Charges slowly under sustained compression and lengthens the slow release tail (0.5..3.0 s).
+    opto_mem: f32,
     /// Airwindows ButterComp2-inspired interleaved bipolar dual-bank gain registers.
     control_a_pos: f32,
     control_a_neg: f32,
@@ -139,6 +142,7 @@ impl DetectorState {
         Self {
             gr_db: 0.0,
             slow_gr_db: 0.0,
+            opto_mem: 0.0,
             control_a_pos: 1.0,
             control_a_neg: 1.0,
             control_b_pos: 1.0,
@@ -152,6 +156,7 @@ impl DetectorState {
     fn reset(&mut self) {
         self.gr_db = 0.0;
         self.slow_gr_db = 0.0;
+        self.opto_mem = 0.0;
         self.control_a_pos = 1.0;
         self.control_a_neg = 1.0;
         self.control_b_pos = 1.0;
@@ -240,6 +245,8 @@ pub struct StudioCompressor {
     lvl_pos: [f32; 2],
     lvl_neg: [f32; 2],
     hold: [usize; 2],
+    /// 1-sample post-GR feedback state for true feedback topologies (Fet1176, OptoLa2a, VariMu).
+    fb_out: [f32; 2],
     dc_r: DcBlocker,
     out_dc_r: DcBlocker,
 
@@ -303,6 +310,7 @@ impl StudioCompressor {
             lvl_pos: [0.0; 2],
             lvl_neg: [0.0; 2],
             hold: [0; 2],
+            fb_out: [0.0; 2],
             dc_r: DcBlocker::new(sr),
             out_dc_r: DcBlocker::new(sr),
             det_l: DetectorState::default(),
@@ -325,6 +333,18 @@ impl StudioCompressor {
     /// Returns the most recent gain reduction in negative dB for (Left, Right).
     pub fn last_gr_db(&self) -> (f32, f32) {
         (self.last_gr_db_l, self.last_gr_db_r)
+    }
+
+    /// Zero-allocation stereo compression driven by an external stereo sidechain key bus
+    /// (`sc_left`, `sc_right`) — e.g. kick drum ducking bass or pads cleanly.
+    pub fn process_with_sidechain(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sc_left: &[f32],
+        sc_right: &[f32],
+    ) {
+        self.process_inner(left, right, Some((sc_left, sc_right)));
     }
 
     /// Fills `out_db` with log-spaced 20 Hz .. 20 kHz sidechain EQ magnitude in dB.
@@ -427,7 +447,8 @@ impl StudioCompressor {
         let thresh = self.threshold_db;
         match self.topology {
             CompTopology::VariMu => {
-                // Smooth progressive soft-knee vari-mu curve: ratio climbs smoothly with overshoot
+                // Strictly C^1-smooth progressive soft-knee vari-mu curve: ratio climbs smoothly
+                // from 1.25 at knee onset (-half_k) toward base_ratio with zero kinks or corners.
                 let knee = 12.0;
                 let half_k = knee * 0.5;
                 let over = level_db - thresh;
@@ -438,42 +459,36 @@ impl StudioCompressor {
                         (self.ratio * 1.6).min(20.0)
                     } else {
                         self.ratio
-                    };
-                    // Progressive ratio increases smoothly with drive past threshold
-                    let prog_ratio = 1.0 + (base_ratio - 1.0) * (1.0 - (-over.max(0.0) / 14.0).exp());
-                    let eff_ratio = prog_ratio.max(1.25);
+                    }
+                    .max(1.25);
+                    let u = over + half_k; // strictly > 0 across knee and above-knee region
+                    let eff_ratio = 1.25 + (base_ratio - 1.25) * (1.0 - (-u / 14.0).exp());
                     let slope = 1.0 - 1.0 / eff_ratio;
                     if over < half_k {
-                        let x = over + half_k;
-                        -slope * (x * x) / (2.0 * knee)
+                        -slope * (u * u) / (2.0 * knee)
                     } else {
                         -slope * over
                     }
                 }
             }
             CompTopology::Fet1176 => {
-                // Punchy FET transfer; All-Buttons-In ("Slam!") engages 20:1 aggressive curve
-                let (eff_ratio, knee) = if hi_ratio {
-                    (20.0, 2.5)
+                // Punchy FET transfer; All-Buttons-In ("Slam!") engages aggressive 20:1 curve.
+                // Slope is applied identically across knee and above-knee for strict C^1 continuity.
+                let (eff_ratio, knee, slam_scale) = if hi_ratio {
+                    (20.0, 2.5, 1.04)
                 } else {
-                    (self.ratio.max(2.0), 4.0)
+                    (self.ratio.max(2.0), 4.0, 1.0)
                 };
                 let half_k = knee * 0.5;
                 let over = level_db - thresh;
-                let slope = 1.0 - 1.0 / eff_ratio;
+                let slope = ((1.0 - 1.0 / eff_ratio) * slam_scale).min(0.995);
                 if over <= -half_k {
                     0.0
                 } else if over < half_k {
                     let x = over + half_k;
                     -slope * (x * x) / (2.0 * knee)
                 } else {
-                    let gr = -slope * over;
-                    if hi_ratio {
-                        // Slight extra slam dip on heavy peaks
-                        gr * 1.06
-                    } else {
-                        gr
-                    }
+                    -slope * over
                 }
             }
             CompTopology::OptoLa2a => {
@@ -640,10 +655,25 @@ impl StudioCompressor {
                 det.gr_db
             }
             CompTopology::OptoLa2a => {
-                // Dual-stage T4B photoresistor: fast initial drop + slow optical tail memory
+                // Physical dual-stage T4B CdS optical cell:
+                // - Fast initial recovery (~60 ms) from shallow CdS traps
+                // - Illumination-duration-dependent deep-trap memory (`opto_mem` in 0..1)
+                //   that lengthens the slow release tail across 0.5..3.0 s when compressed continuously.
                 let att_ms = (self.attack_ms.max(2.5) * 1.2).min(40.0);
-                let fast_rel_ms = (self.release_ms * 0.35).clamp(35.0, 220.0);
-                let slow_rel_ms = (self.release_ms * 3.2).clamp(300.0, 4000.0);
+                let fast_rel_ms = (45.0 + 50.0 * self.release_norm).clamp(45.0, 95.0);
+
+                // Update T4B deep-trap illumination memory (~450 ms charge, ~1.8 s dark decay)
+                let illum_target = (-target_gr_db / 12.0).clamp(0.0, 1.0);
+                let mem_c = if illum_target > det.opto_mem {
+                    ms_to_coeff(450.0, sr)
+                } else {
+                    ms_to_coeff(1800.0, sr)
+                };
+                det.opto_mem = flush_denormal(mem_c * det.opto_mem + (1.0 - mem_c) * illum_target);
+
+                let rel_scale = 0.35 + 0.65 * self.release_norm;
+                let slow_rel_ms = (500.0 + 2500.0 * det.opto_mem.clamp(0.0, 1.0) * rel_scale)
+                    .clamp(500.0, 3000.0);
 
                 let a_fast = ms_to_coeff(att_ms, sr);
                 let r_fast = ms_to_coeff(fast_rel_ms, sr);
@@ -654,7 +684,8 @@ impl StudioCompressor {
                 };
                 det.gr_db = flush_denormal(cf * det.gr_db + (1.0 - cf) * target_gr_db);
 
-                let a_slow = ms_to_coeff(att_ms * 3.0, sr);
+                // Slow CdS tail charges gradually (~220 ms), so short transients barely load it
+                let a_slow = ms_to_coeff(220.0, sr);
                 let r_slow = ms_to_coeff(slow_rel_ms, sr);
                 let cs = if target_gr_db < det.slow_gr_db {
                     a_slow
@@ -663,8 +694,9 @@ impl StudioCompressor {
                 };
                 det.slow_gr_db = flush_denormal(cs * det.slow_gr_db + (1.0 - cs) * target_gr_db);
 
-                // T4B cell blends fast stage and slow tail; attack follows deepest stage
-                let blended = 0.55 * det.gr_db + 0.45 * det.slow_gr_db;
+                // T4B cell clears 55..85% of GR via fast ~60 ms stage, holding 15..45% in the slow tail
+                let slow_w = 0.15 + 0.30 * det.opto_mem;
+                let blended = (1.0 - slow_w) * det.gr_db + slow_w * det.slow_gr_db;
                 blended.min(det.gr_db)
             }
             CompTopology::VcaGlue => {
@@ -826,6 +858,7 @@ impl VoltEffect for StudioCompressor {
         self.lvl_pos = [0.0; 2];
         self.lvl_neg = [0.0; 2];
         self.hold = [0; 2];
+        self.fb_out = [0.0; 2];
         self.dc_r.reset();
         self.out_dc_r.reset();
         self.det_l.reset();
@@ -854,6 +887,17 @@ impl VoltEffect for StudioCompressor {
     }
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_inner(left, right, None);
+    }
+}
+
+impl StudioCompressor {
+    fn process_inner(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        ext_sc: Option<(&[f32], &[f32])>,
+    ) {
         let n = left.len().min(right.len());
         if n == 0 {
             return;
@@ -868,6 +912,12 @@ impl VoltEffect for StudioCompressor {
         let link = self.link_norm;
         let is_varimu = self.topology == CompTopology::VariMu;
         let is_limiter = self.topology == CompTopology::Limiter;
+        // True feedback sidechain detection on classic analog topologies (1176, LA-2A, Vari-Mu);
+        // feedforward detection on VCA bus glue and brickwall lookahead limiter.
+        let is_feedback = matches!(
+            self.topology,
+            CompTopology::VariMu | CompTopology::Fet1176 | CompTopology::OptoLa2a
+        );
         let ceil_lin = db_to_lin(self.threshold_db).max(1e-4);
         let sr = self.sr;
         // Level-detector ballistics (Giannoulis/Massberg/Reiss 2012; circuit references):
@@ -908,9 +958,19 @@ impl VoltEffect for StudioCompressor {
             self.dc_l = dc_l;
             self.dc_r = dc_r;
 
-            // 2. Sidechain EQ
-            let sc_l = self.sc_mid_l.tick(self.sc_hpf_l.tick(sat_l));
-            let sc_r = self.sc_mid_r.tick(self.sc_hpf_r.tick(sat_r));
+            // 2. Sidechain EQ (external key bus if provided; else feedback post-GR or feedforward input)
+            let (det_in_l, det_in_r) = if let Some((sc_l_buf, sc_r_buf)) = ext_sc {
+                (
+                    sc_l_buf.get(i).copied().unwrap_or(0.0),
+                    sc_r_buf.get(i).copied().unwrap_or(0.0),
+                )
+            } else if is_feedback {
+                (self.fb_out[0], self.fb_out[1])
+            } else {
+                (sat_l, sat_r)
+            };
+            let sc_l = self.sc_mid_l.tick(self.sc_hpf_l.tick(det_in_l));
+            let sc_r = self.sc_mid_r.tick(self.sc_hpf_r.tick(det_in_r));
 
             // 3-5. Topology detection, ballistics & audio gain stage
             let (mut wet_l, mut wet_r) = if is_varimu {
@@ -942,6 +1002,9 @@ impl VoltEffect for StudioCompressor {
 
                 peak_gr_l = peak_gr_l.min(gr_db_l);
                 peak_gr_r = peak_gr_r.min(gr_db_r);
+
+                self.fb_out[0] = flush_denormal(comp_l);
+                self.fb_out[1] = flush_denormal(comp_r);
 
                 (comp_l * mk_gain, comp_r * mk_gain)
             } else {
@@ -1027,7 +1090,11 @@ impl VoltEffect for StudioCompressor {
                     let safe_r = safe(lim_r);
                     (safe_l * mk_gain, safe_r * mk_gain)
                 } else {
-                    (sat_l * gr_lin_l * mk_gain, sat_r * gr_lin_r * mk_gain)
+                    let post_l = sat_l * gr_lin_l;
+                    let post_r = sat_r * gr_lin_r;
+                    self.fb_out[0] = flush_denormal(post_l);
+                    self.fb_out[1] = flush_denormal(post_r);
+                    (post_l * mk_gain, post_r * mk_gain)
                 }
             };
 
@@ -1208,5 +1275,136 @@ mod tests {
         assert!(l.iter().all(|x| x.is_finite() && x.abs() < 4.0));
         let (gr_l, gr_r) = comp.last_gr_db();
         assert!(gr_l < -3.0 && gr_r < -3.0, "expected Vari-Mu GR, got ({gr_l}, {gr_r})");
+    }
+
+    #[test]
+    fn opto_la2a_t4b_dual_stage_memory_releases_slower_after_sustained_burst() {
+        let sr = 48000.0_f32;
+        let measure_residual_gr = |burst_ms: f32| -> f32 {
+            let mut comp = StudioCompressor::new(sr);
+            comp.set_control("mode", CompTopology::OptoLa2a.to_norm());
+            comp.set_control("threshold", 0.50); // -24 dBFS
+            comp.set_control("ratio", 0.60);
+            comp.set_control("attack", 0.20);
+            comp.set_control("release", 0.40);
+            comp.set_control("mix", 1.0);
+            comp.reset();
+
+            let n_burst = ((burst_ms * 0.001 * sr) as usize).max(64);
+            let n_tail = (0.180 * sr) as usize; // 180 ms quiet recovery window
+            let mut l = vec![0.0_f32; n_burst];
+            for (i, s) in l.iter_mut().enumerate() {
+                *s = 0.85 * (2.0 * PI * 500.0 * i as f32 / sr).sin();
+            }
+            let mut r = l.clone();
+            comp.process(&mut l, &mut r);
+
+            // Process 180 ms of silence in 64-sample blocks and read final block's GR
+            let mut tail_l = vec![0.0_f32; n_tail];
+            let mut tail_r = vec![0.0_f32; n_tail];
+            for pos in (0..n_tail).step_by(64) {
+                let end = (pos + 64).min(n_tail);
+                comp.process(&mut tail_l[pos..end], &mut tail_r[pos..end]);
+            }
+            comp.last_gr_db().0
+        };
+
+        let gr_after_short = measure_residual_gr(50.0); // 50 ms transient burst
+        let gr_after_long = measure_residual_gr(1500.0); // 1.5 s sustained loud burst
+        assert!(
+            gr_after_long < gr_after_short - 1.5,
+            "OptoLa2a T4B should retain significantly more GR after 1.5 s sustained burst ({gr_after_long:.2} dB) than 50 ms transient ({gr_after_short:.2} dB)"
+        );
+    }
+
+    #[test]
+    fn fet1176_and_varimu_transfer_curves_are_c1_smooth() {
+        let sr = 48000.0_f32;
+        let step_db = 0.05_f32;
+
+        for (topo, hi_ratio) in [
+            (CompTopology::Fet1176, false),
+            (CompTopology::Fet1176, true),
+            (CompTopology::VariMu, false),
+            (CompTopology::VariMu, true),
+        ] {
+            let mut comp = StudioCompressor::new(sr);
+            comp.set_control("mode", topo.to_norm());
+            comp.set_control("threshold", 0.625); // -18 dB
+            comp.set_control("ratio", 0.55);
+
+            let mut prev_gr = comp.compute_target_gr_db(-48.0, hi_ratio);
+            let mut prev_slope = 0.0_f32;
+            let mut lvl = -48.0 + step_db;
+            while lvl <= 12.0 {
+                let gr = comp.compute_target_gr_db(lvl, hi_ratio);
+                assert!(gr.is_finite() && gr <= 0.0);
+                // Monotonic non-increasing GR and bounded first-order jump (zero step discontinuities)
+                let delta = gr - prev_gr;
+                assert!(
+                    delta <= 1e-5,
+                    "{topo:?} (hi_ratio={hi_ratio}) non-monotonic at {lvl:.2} dB: {prev_gr} -> {gr}"
+                );
+                let slope = delta / step_db;
+                assert!(
+                    slope >= -1.05,
+                    "{topo:?} (hi_ratio={hi_ratio}) step jump at {lvl:.2} dB: slope={slope:.4}"
+                );
+                // Derivative continuity: |slope - prev_slope| stays small (no C^1 corner jumps)
+                let d_slope = (slope - prev_slope).abs();
+                assert!(
+                    d_slope < 0.08,
+                    "{topo:?} (hi_ratio={hi_ratio}) derivative discontinuity at {lvl:.2} dB: prev_slope={prev_slope:.4}, slope={slope:.4}"
+                );
+                prev_gr = gr;
+                prev_slope = slope;
+                lvl += step_db;
+            }
+        }
+    }
+
+    #[test]
+    fn external_sidechain_pulse_ducks_quiet_main_signal() {
+        let sr = 48000.0_f32;
+        let mut comp = StudioCompressor::new(sr);
+        comp.set_control("mode", CompTopology::VcaGlue.to_norm());
+        comp.set_control("threshold", 0.50); // -24 dBFS
+        comp.set_control("ratio", 0.85);
+        comp.set_control("attack", 0.05);
+        comp.set_control("release", 0.25);
+        comp.set_control("makeup", 1.0 / 3.0); // 0 dB
+        comp.set_control("mix", 1.0);
+        comp.reset();
+
+        // Quiet steady pad (-34 dBFS, well below -24 dBFS threshold -> 0 dB GR without sidechain)
+        let n = 4096usize;
+        let quiet_amp = 0.02_f32;
+        let main_ref: Vec<f32> = (0..n)
+            .map(|i| quiet_amp * (2.0 * PI * 330.0 * i as f32 / sr).sin())
+            .collect();
+
+        // 1. With silent sidechain -> main signal is untouched
+        let (mut l_dry, mut r_dry) = (main_ref.clone(), main_ref.clone());
+        let sc_silent = vec![0.0_f32; n];
+        comp.process_with_sidechain(&mut l_dry, &mut r_dry, &sc_silent, &sc_silent);
+        let rms_unducked: f32 =
+            (l_dry[n / 2..].iter().map(|x| x * x).sum::<f32>() / (n / 2) as f32).sqrt();
+        assert!(comp.last_gr_db().0 > -0.1, "silent sidechain should apply ~0 dB GR");
+
+        // 2. With loud external kick/pulse sidechain (-1 dBFS) -> ducks quiet main signal cleanly
+        comp.reset();
+        let (mut l_duck, mut r_duck) = (main_ref.clone(), main_ref.clone());
+        let sc_loud: Vec<f32> = (0..n)
+            .map(|i| 0.90 * (2.0 * PI * 80.0 * i as f32 / sr).sin())
+            .collect();
+        comp.process_with_sidechain(&mut l_duck, &mut r_duck, &sc_loud, &sc_loud);
+        let rms_ducked: f32 =
+            (l_duck[n / 2..].iter().map(|x| x * x).sum::<f32>() / (n / 2) as f32).sqrt();
+        let duck_db = lin_to_db(rms_ducked / rms_unducked.max(1e-12));
+        assert!(
+            duck_db < -6.0 && comp.last_gr_db().0 < -6.0,
+            "loud external sidechain should duck quiet main signal by >6 dB, got {duck_db:.2} dB (GR={:.2} dB)",
+            comp.last_gr_db().0
+        );
     }
 }
