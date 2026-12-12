@@ -1,0 +1,19 @@
+# Sexport switch-over back on master: the thin SexOS platform under xirtus/sexport opens its library.
+name = "pr-1459"
+about = "Sexport (shared xirtus/sexport UI) starts and shows its library"
+proof = "P3"
+
+[[step]]
+send = "run sexport"
+wait = 15
+
+[[step]]
+send = "hw sexport"
+wait = 6
+expect = ['\[sexport\.ready\] target=\d+ task=\d+ games=\d+']
+forbid = ['sexport\.fatal', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexport']
