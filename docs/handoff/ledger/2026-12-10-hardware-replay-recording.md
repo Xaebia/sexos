@@ -18,3 +18,11 @@ Date: 2026-12-10 (mega wave lane L13, part 2; part 1 was PR 1177)
   the RIRB (`d` at the ring offset), `@ bus/vendor/irq/result`.
   `fuzz/drivers/tests/hw_replay_hda.rs` replays it; `harness::replay::Player::dma_due`
   hands a ring's entries to the host pool after each register read.
+- x17 v420 (2026-12-12): HDA and Wi-Fi recorded cleanly and are filed under
+  `hw-reports/traces/x17r1/` (`hda-2026-12-12-v420`, `wifi-2026-12-12-v420`). Replay: Wi-Fi
+  bring-up exact (96/96 reads, same steps to ALIVE); HDA faithful, reaches Ok. The Intel
+  display trace ran out of budget in AUX polls (3845 reads of DDI_AUX_CTL_A): poll loops
+  now go out as one `R OFF VAL N` event, the budget is 8000, and it records again next train.
+- Readers: echoed and screen-wrapped log lines (Spindle `hw` output) are joined or skipped;
+  interrupts, clock readings and DMA replies come due after the register read just before
+  them on the machine, not after a global read count.

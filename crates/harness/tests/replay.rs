@@ -233,6 +233,33 @@ fn dma_replies_come_due_with_the_reads_before_them() {
     assert_eq!(r.read32(0x58), 1);
     assert_eq!(p.dma_due(), vec![(0x800, vec![1, 2])]);
     assert_eq!(r.read32(0x58), 2);
-    assert_eq!(p.dma_due(), vec![(0x0, vec![0xff]), (0x808, vec![3, 4])]);
+    assert_eq!(p.dma_due(), vec![(0x808, vec![3, 4]), (0x0, vec![0xff])], "in recording order");
     assert!(p.dma_due().is_empty());
+}
+
+#[test]
+fn poll_loops_go_out_as_one_run_and_replay_as_every_read() {
+    let lines = Lines::new();
+    let batch = RefCell::new(LineBatcher::new(lines.clone(), "trace.intel_display", 10));
+    let tap = Tap::new(&batch);
+    for _ in 0..3845 { tap.read(0x64010, 0x8000_0000); }
+    tap.read(0x64010, 0x4000_0000);
+    tap.write(0x64010, 1);
+    batch.borrow_mut().finish();
+    let log = lines.all().join("\n");
+    assert!(log.contains("R 64010 80000000 f05;r 64010 40000000;w 64010 1"), "{log}");
+    assert!(log.ends_with("end=1 events=3 dropped=0"), "{log}");
+    // An echoed log (the same lines shown twice) reads the same.
+    let t = Trace::from_log(&format!("{log}\n{log}"), "intel_display").unwrap();
+    assert_eq!(t.reads(), 3846);
+    assert!(t.to_text().contains("R 64010 80000000 f05\n"));
+    let p = Player::new(&t, Mode::Strict);
+    let mut r = p.regs();
+    while r.read32(0x64010) & 0x8000_0000 != 0 {}
+    r.write32(0x64010, 1);
+    assert!(p.report().exact(), "{}", p.report());
+    assert!(Trace::parse("R 0 0 0").is_err());
+    // A screen echo wraps a long line at a space and indents the rest.
+    let wrapped = "[trace.w] s=0 e=\"r 0 1;r\n  4 2\"\n[trace.w] s=1 e=\"w 0\n  1\"\n";
+    assert_eq!(Trace::from_log(wrapped, "w").unwrap().events, vec![Ev::Read(0, 1), Ev::Read(4, 2), Ev::Write(0, 1)]);
 }

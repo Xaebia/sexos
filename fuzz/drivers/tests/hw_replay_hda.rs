@@ -41,7 +41,8 @@ mod device_model {
 }
 
 fn play(trace: &Trace) -> (Result<(), &'static str>, harness::replay::Report) {
-    let player = Player::new(trace, Mode::Loose);
+    let mode = if std::env::var_os("HW_REPLAY_STRICT").is_some() { Mode::Strict } else { Mode::Loose };
+    let player = Player::new(trace, mode);
     let mut pool = vec![0u8; 256 * 1024];
     let (base, len) = (pool.as_mut_ptr() as usize, pool.len());
     device_model::R.with(|r| *r.borrow_mut() = Some(device_model::Replay { player: player.clone(), regs: player.regs(), pool: (base, len) }));
@@ -65,7 +66,7 @@ fn recorded_hda_bring_ups_replay() {
         for path in traces_in(machine.path(), "hda-") {
             let trace = Trace::load(&path).unwrap();
             let (r, rep) = play(&trace);
-            println!("{} result={r:?}", rep.line(&path.display().to_string()));
+            println!("{} result={r:?}\n{rep}", rep.line(&path.display().to_string()));
             let want_ok = trace.meta("result") == Some("ok");
             assert_eq!(r.is_ok(), want_ok, "{}: the machine's bring-up ended {:?}", path.display(), trace.meta("result"));
             assert!(rep.faithful(), "{}: {rep}", path.display());

@@ -8,7 +8,7 @@
 use core::cell::RefCell;
 use harness::trace::{Event, LineBatcher, Tap, TraceSink};
 
-const BUDGET: u32 = 4_000;
+const BUDGET: u32 = 8_000;
 
 pub struct Serial;
 impl harness::record::Sink for Serial {
