@@ -306,6 +306,8 @@ unsafe fn collect_state() -> State {
     }
 
     let custody = &*core::ptr::addr_of!(crate::APP_CUSTODY);
+    let use_loom = sex_pdx::display_boot::quiet_desktop();
+    let mut loom_listed = false;
     let mut seen_sids = [0u64; 16];
     let mut seen_n = 0usize;
 
@@ -314,21 +316,26 @@ unsafe fn collect_state() -> State {
             continue;
         }
         let sid = entry.shell_surface().unwrap_or(entry.surface);
-        if sid == 0 || seen_sids[..seen_n].contains(&sid) {
+        if sid == 0
+            || seen_sids[..seen_n].contains(&sid)
+            || crate::hypr_ux::is_dormant_boot_surface(sid, use_loom)
+        {
             continue;
         }
         let Some((_, frame)) = frame_for_surface_any(sid) else {
             continue;
         };
-        // Skip hidden background helper tasks framed off every workspace.
-        if frame.scene_id == 0xFE {
+        // Skip hidden background helper tasks framed off every workspace or dormant boot placeholders.
+        if frame.scene_id == 0xFE || crate::hypr_ux::is_dormant_boot_frame(frame.frame_id, use_loom) {
             continue;
         }
         if seen_n < seen_sids.len() {
             seen_sids[seen_n] = sid;
             seen_n += 1;
         }
-        let (_, _, kind, title, tlen) = app_identity(entry.target, sid);
+        let (store, store_len, kind, mut title, mut tlen) = app_identity(entry.target, sid);
+        let is_loom = &store[..store_len as usize] == b"loom";
+        if use_loom && is_loom { (title, tlen) = pack_fixed_name(b"Loom"); }
         let parked = (frame.flags & crate::FRAME_FLAG_PARKED) != 0;
         if parked {
             if (st.parked_count as usize) < MAX_PARKED {
@@ -341,6 +348,7 @@ unsafe fn collect_state() -> State {
                     name_len: tlen,
                 };
                 st.parked_count += 1;
+                loom_listed |= is_loom;
             }
         } else if crate::surface_is_alive(sid) && (st.open_count as usize) < MAX_OPEN {
             st.open[st.open_count as usize] = OpenWindow {
@@ -352,24 +360,33 @@ unsafe fn collect_state() -> State {
                 name_len: tlen,
             };
             st.open_count += 1;
+            loom_listed |= is_loom;
         }
     }
 
     // Include live shell-native workspace windows (Linen / Mesh) in Section 1: Open Windows.
     for slot in (*core::ptr::addr_of!(crate::FRAMES)).iter() {
         let Some(frame) = slot.as_ref() else { continue };
-        if frame.scene_id == 0xFE || (frame.flags & crate::FRAME_FLAG_PARKED) != 0 {
+        if frame.scene_id == 0xFE
+            || (frame.flags & crate::FRAME_FLAG_PARKED) != 0
+            || crate::hypr_ux::is_dormant_boot_frame(frame.frame_id, use_loom)
+        {
             continue;
         }
         let Some(tab) = frame.tabs.get(frame.active_tab as usize).and_then(|t| *t) else {
             continue;
         };
         let sid = tab.surface_id;
-        if sid == 0 || seen_sids[..seen_n].contains(&sid) || !crate::surface_is_alive(sid) {
+        if sid == 0
+            || seen_sids[..seen_n].contains(&sid)
+            || crate::hypr_ux::is_dormant_boot_surface(sid, use_loom)
+            || !crate::surface_is_alive(sid)
+        {
             continue;
         }
-        let (title, tlen, kind) = if sid == 200 {
-            let (n, l) = pack_fixed_name(b"Linen");
+        let (title, tlen, kind) = if sid == crate::SURFACE_ID_LINEN {
+            if use_loom && loom_listed { continue; }
+            let (n, l) = pack_fixed_name(if use_loom { b"Loom" } else { b"Linen" });
             (n, l, AppKind::Files)
         } else if sid == 202 {
             let (n, l) = pack_fixed_name(b"Mesh Graph");
@@ -749,6 +766,21 @@ unsafe fn force_quit_item(idx: usize) {
     if sid == 0 {
         return;
     }
+    if crate::hypr_ux::is_dormant_boot_surface(sid, sex_pdx::display_boot::quiet_desktop()) {
+        // Dormant boot placeholders (Quil/Linen) have no live user window; hide/destroy
+        // any stray frame directly instead of deferring to a dormant app PD.
+        for slot in (*core::ptr::addr_of_mut!(crate::FRAMES)).iter_mut() {
+            if slot.as_ref().is_some_and(|f| f.tabs.iter().flatten().any(|t| t.surface_id == sid)) {
+                *slot = None;
+            }
+        }
+        sex_pdx::pdx_call(crate::SLOT_DISPLAY, crate::OP_SURFACE_DEACTIVATE, sid, 0, 0);
+        crate::set_lifecycle_state(sid, crate::LifecycleState::Minimized);
+        crate::clear_focus_if_dead();
+        crate::tile_active_scene_frames();
+        sync();
+        return;
+    }
     for slot in (*core::ptr::addr_of_mut!(crate::FRAMES)).iter_mut() {
         if let Some(frame) = slot {
             if frame.tabs.iter().flatten().any(|t| t.surface_id == sid) {
@@ -842,6 +874,11 @@ pub unsafe fn press(px: i32, py: i32) -> bool {
             if let Some(&ow) = st.open_slice().get(i) {
                 ctrl().close_overlay();
                 let sid = ow.sid as u64;
+                if ow.is_loom_shortcut() {
+                    let _ = crate::open_loom();
+                    sync();
+                    return true;
+                }
                 if (ow.scene as u8) != crate::ACTIVE_SCENE_IDX
                     && (ow.scene as usize) < crate::WORKSPACE_COUNT as usize
                 {
@@ -859,7 +896,11 @@ pub unsafe fn press(px: i32, py: i32) -> bool {
         OverlayHit::SwitcherOpenClose(i) => {
             if let Some(&ow) = st.open_slice().get(i) {
                 ctrl().close_overlay();
-                let _ = close_window(ow.sid as u64);
+                if !ow.is_loom_shortcut() {
+                    let _ = close_window(ow.sid as u64);
+                } else {
+                    sync();
+                }
             }
         }
         OverlayHit::SwitcherParkedReopen(i) => {

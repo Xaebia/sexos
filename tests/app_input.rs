@@ -21,6 +21,8 @@ pub const EV_WHEEL:u64=app_scroll::CLASS;
 #[path = "../servers/silk-shell/src/browser_input.rs"] mod browser_input;
 // Built with `--extern sex_keymap=...` (scripts/clipboard_host_gate.sh).
 #[path = "../servers/silk-shell/src/keyboard_layout.rs"] mod keyboard_layout;
+/// The Shell's settings copy: not walked yet, so keyboard_layout keeps its defaults.
+mod config_watch { pub fn current() -> bool { false } pub fn value(_: u16) -> i32 { 0 } pub fn clear_scale_target() {} }
 #[path = "../servers/silk-shell/src/key_repeat.rs"] mod key_repeat;
 use app_input::{Input, Intake, Item, Queue, CAPACITY, INTAKE_DEFER_TURNS};
 use app_key::{Key, Modifiers};
@@ -149,6 +151,7 @@ mod shell {
     mod notify_center_glue{pub unsafe fn key(_:u8,_:u64)->bool{false} pub unsafe fn is_open()->bool{false} pub unsafe fn close(_:&str){}}
     unsafe fn overview_leave(){}
     mod silkbar_menus_glue{pub unsafe fn key(_:u8,_:u64)->bool{false}}
+    mod ruffle_glue{pub unsafe fn key(_:u8,_:u64)->bool{false} pub unsafe fn menu_key(_:u8)->bool{false}}
     mod bg_apps_glue{pub unsafe fn close_window(_:u64)->bool{false}}
     unsafe fn is_closeable_surface(_:u64)->bool{false}
     unsafe fn close_surface_from_frame_light(_:u64)->bool{false}

@@ -23,6 +23,7 @@ libfuzzer = ["dep:libfuzzer-sys"]
 [dependencies]
 libfuzzer-sys = { version = "0.4", optional = true }
 sex-wifi = { path = "../../crates/sex-wifi" }
+sex-wifi-rtw = { path = "../../crates/sex-wifi-rtw" }
 sex-uvc = { path = "../../crates/sex-uvc" }
 sex-kms = { path = "../../crates/sex-kms" }
 sex-gpu-intel = { path = "../../crates/sex-gpu-intel" }
@@ -33,6 +34,7 @@ sex-laptop = { path = "../../crates/sex-laptop" }
 sex-i2c-dw = { path = "../../crates/sex-i2c-dw" }
 sex-hid-touch = { path = "../../crates/sex-hid-touch" }
 sex-gamepad = { path = "../../crates/sex-gamepad" }
+sex-hda-realtek = { path = "../../crates/sex-hda-realtek" }
 p256 = { version = "=0.13.2", default-features = false, features = ["arithmetic"] }
 acpi = { path = "../../vendor/acpi-6.1.1", default-features = false, features = ["alloc", "aml"] }
 sex_pdx = { package = "sex-pdx-model", path = "pdx-model" }
@@ -134,3 +136,9 @@ path = "fuzz_targets/drv_acpi_aml.rs"
 test = false
 doc = false
 
+
+[[bin]]
+name = "drv_wifi_rtw"
+path = "fuzz_targets/drv_wifi_rtw.rs"
+test = false
+doc = false

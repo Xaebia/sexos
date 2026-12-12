@@ -29,7 +29,7 @@ env:
 jobs:
   build-iso:
     name: Build Sealed ISO
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +49,7 @@ jobs:
 
   soak-segment-1:
     name: Soak Segment 1 (0h - 4.25h)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [build-iso]
     timeout-minutes: 300
     env:
@@ -80,13 +80,13 @@ jobs:
             --cores "$SOAK_CORES"
           cp "$RUNNER_TEMP/soak1/long-soak.json" "$RUNNER_TEMP/soak1/long-soak-segment1.json"
       - name: Save Segment 1 Summary
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           if [ -f "$RUNNER_TEMP/soak1/long-soak-summary.md" ]; then
             cat "$RUNNER_TEMP/soak1/long-soak-summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Upload Segment 1 State and Evidence
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: soak-segment-1-state
@@ -101,9 +101,9 @@ jobs:
 
   soak-segment-2:
     name: Soak Segment 2 (4.25h - 8.5h)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [build-iso, soak-segment-1]
-    if: ${{ always() && needs.soak-segment-1.result == 'success' && fromJSON(inputs.hours || '12') > 4.25 }}
+    if: ${{ !cancelled() && needs.soak-segment-1.result == 'success' && fromJSON(inputs.hours || '12') > 4.25 }}
     timeout-minutes: 300
     env:
       SOAK_HOURS: ${{ inputs.hours || '12' }}
@@ -138,13 +138,13 @@ jobs:
             --cores "$SOAK_CORES"
           cp "$RUNNER_TEMP/soak2/long-soak.json" "$RUNNER_TEMP/soak2/long-soak-segment2.json"
       - name: Save Segment 2 Summary
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           if [ -f "$RUNNER_TEMP/soak2/long-soak-summary.md" ]; then
             cat "$RUNNER_TEMP/soak2/long-soak-summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Upload Segment 2 State and Evidence
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: soak-segment-2-state
@@ -159,9 +159,9 @@ jobs:
 
   soak-segment-3:
     name: Soak Segment 3 (8.5h - 12h)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [build-iso, soak-segment-2]
-    if: ${{ always() && needs.soak-segment-2.result == 'success' && fromJSON(inputs.hours || '12') > 8.5 }}
+    if: ${{ !cancelled() && needs.soak-segment-2.result == 'success' && fromJSON(inputs.hours || '12') > 8.5 }}
     timeout-minutes: 300
     env:
       SOAK_HOURS: ${{ inputs.hours || '12' }}
@@ -195,13 +195,13 @@ jobs:
             --leak-pages "$SOAK_LEAK_PAGES" \
             --cores "$SOAK_CORES"
       - name: Publish Final 12-Hour Summary
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           if [ -f "$RUNNER_TEMP/soak3/long-soak-summary.md" ]; then
             cat "$RUNNER_TEMP/soak3/long-soak-summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Upload Final 12-Hour Report & Artifacts
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: soak-final-report

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Loom models of the scheduler's park/wake/handoff custody (kernel pass 2, K6). The
-//! code is the real kernel/src/task_ownership.rs and self_wait.rs, rewritten by
+//! code is the real crates/sex-kernel-rules/src/task_ownership.rs and self_wait.rs, rewritten by
 //! fuzz/models/build.rs only to use loom's atomics. Each thread follows the call
 //! sequence that tests/model_scheduler_wait.rs's SCHEDULER_PROTOCOL records for the
 //! scheduler.rs function it stands for (scripts/check_self_wait.py keeps the two equal).
@@ -27,6 +27,15 @@ use sexos_kernel_models::loom_scheduler_wait::self_wait::Deadline;
 fn model<F: Fn() + Sync + Send + 'static>(f: F) {
     let mut b = loom::model::Builder::new();
     b.max_branches = 100_000;
+    b.check(f);
+}
+
+/// `model` with at most `most` preemptions, for a model too large to explore without a
+/// bound; LOOM_MAX_PREEMPTIONS still lowers it (pull requests: 3).
+fn model_bounded<F: Fn() + Sync + Send + 'static>(most: usize, f: F) {
+    let mut b = loom::model::Builder::new();
+    b.max_branches = 100_000;
+    b.preemption_bound = Some(b.preemption_bound.map_or(most, |n| n.min(most)));
     b.check(f);
 }
 
@@ -173,9 +182,11 @@ fn a_timer_claims_a_deadline_once_and_never_a_later_arm() {
     });
 }
 
+/// Three threads: at most 5 preemptions (5 minutes). Without a bound it did not end in
+/// the nightly job's 90 minutes, and every night's run was cancelled there.
 #[test]
 fn a_timed_wait_raced_by_its_timer_and_an_ipc_wake_ends_runnable() {
-    model(|| {
+    model_bounded(5, || {
         let task = Arc::new(attached());
         let deadline = Arc::new(Deadline::new());
         let owner = { let (task, d) = (task.clone(), deadline.clone()); thread::spawn(move || {

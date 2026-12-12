@@ -114,6 +114,7 @@ mod silk_command;
 mod sweep_math;
 mod sweep_command;
 mod power_command;
+mod score_command;
 mod play_command;
 static mut HISTORY_STATUS:sex_pdx::spindle_status::Publisher=sex_pdx::spindle_status::Publisher::new(0,0);
 static mut HISTORY_IO:history_persistence::Client=history_persistence::Client::new();
@@ -871,10 +872,12 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"play"=>{unsafe{play_command::PLAY.command(args,sb);}true},
         b"sweep"=>{sweep_command::command(args,sb);true},
         b"power"=>{power_command::power_command(sb);true},
+        b"score"=>{score_command::command(args,sb);true},
         // Restarts the machine (Files flushes first): after `update`, to try the new slot.
         b"restart"=>{match sex_pdx::power::request(sex_pdx::power::RESTART){Ok(())=>{sex_pdx::serial_record!("[spindle.restart] ok=1");sb.push(b"Restarting...");}Err(e)=>{sex_pdx::serial_record!("[spindle.restart] ok=0 status={:#x}",e);sb.push(b"restart: not allowed or busy");}}true},
         b"profile"=>{power_command::profile_command(args,sb);true},
         b"fan"=>{power_command::fan_command(sb);true},
+        b"gpu"=>{power_command::gpu_command(args,sb);true},
         b"record"=>{unsafe{record_command::RECORD.start(args,sb);}true},
         b"record-stop"=>{unsafe{record_command::RECORD.stop(args,sb);}true},
         b"capture"=>{unsafe{capture_command::CAPTURE.start(args,sb);}true},
@@ -907,6 +910,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  update [URL]           get the newest signed release into the other system slot, tried once");
             sb.push(b"  boot once ENTRY|nvidia start a boot menu entry on the next start only, then restart");
             sb.push(b"  firmware nvidia [PATH] put the NVIDIA GPU firmware (fetched to /NVGSP.PAK) on the EFI partition");
+            sb.push(b"  gpu nvidia on|off|status power the NVIDIA GPU on or back off (D3cold) without a reboot");
             sb.push(b"  spawn N C    start C background copies of program N");
             sb.push(b"  records      count background programs; stopall [force]");
             sb.push(b"  ls cd pwd mkdir rm mv cat write append touch df   files");
@@ -923,6 +927,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  tether HOST[:PORT]|off|sweep  stream Spindle to tether_host.py or run Wi-Fi sweep");
             sb.push(b"  sweep sched|ipc|nvme|all  real-hardware syscall, IPC v2, and NVMe read benchmarks");
             sb.push(b"  power | profile [NAME] | fan  ACPI sensors, AWCC fan RPMs, and thermal profiles");
+            sb.push(b"  score [boot|mem|idle|power|launch NAME TAG]  numbers for the x17 vs Linux scoreboard");
             sb.push(b"  about        Spindle version + identity");
             sb.push(b"  route        input/surface route info");
             sb.push(b"  close        session lifecycle status");
@@ -2887,7 +2892,7 @@ pub extern "C" fn _start() -> ! {
     serial_println!("[spindle.grid.expand.begin]");
     spindle_grid_create();
     if sb.total_lines == 0 {
-        sb.push(b"SPINDLE TERMINAL");
+        sb.push(b"WHORL RECOVERY CONSOLE");
         sb.push(b"TYPE HELP");
     }
     unsafe { content_render(&line, sb) };
@@ -2943,7 +2948,9 @@ pub extern "C" fn _start() -> ! {
         }
         if unsafe{fs_commands::FS.expired(sex_pdx::get_ticks(),sb)}{unsafe{content_render(&line,sb);}}
         if unsafe{play_command::PLAY.step(sb)}{unsafe{content_render(&line,sb);}}
-        if unsafe{fetch_command::FETCH.step(sb,tether_command::TETHER.in_call())}{unsafe{content_render(&line,sb);}}
+        // A download's steps redraw only when they print: a full redraw per 64 KiB
+        // chunk held `fetch` to about 2 MB/s.
+        {let before=sb.total_lines;let _=unsafe{fetch_command::FETCH.step(sb,tether_command::TETHER.in_call())};if sb.total_lines!=before{unsafe{content_render(&line,sb);}}}
         if unsafe{update_command::UPDATE.step(sb)}{unsafe{content_render(&line,sb);}}
         if unsafe{pkg_command::PKG.step(sb)}{unsafe{content_render(&line,sb);}}
         {
@@ -2966,7 +2973,7 @@ pub extern "C" fn _start() -> ! {
         let capture_lines=sb.total_lines;
         if msg.type_id==1&&unsafe{record_command::RECORD.receive(msg.caller_pd,msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1&&unsafe{capture_command::CAPTURE.receive(msg.caller_pd,msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
-        if msg.type_id==1&&unsafe{fetch_command::FETCH.receive(msg.caller_pd,msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
+        if msg.type_id==1&&unsafe{fetch_command::FETCH.receive(msg.caller_pd,msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
         if msg.type_id==1&&unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).receive(msg.caller_pd,msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
         if msg.type_id==1&&msg.caller_pd==11&&unsafe{session_command::SESSION.receive(msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1&&msg.caller_pd==11&&unsafe{autoconf::AUTOCONF.receive(msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}

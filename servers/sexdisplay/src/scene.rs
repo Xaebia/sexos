@@ -31,6 +31,8 @@ pub struct SceneSnapshot {
     pub(super) bitmaps:PublishedStores<BROWSERS>,
     pub(super) bar:SilkBar,
     pub(super) metrics:sex_pdx::desktop_style::chrome::Metrics,
+    /// Current visible SilkBar height (`0..=metrics.bar()`) for collapsible auto-hide.
+    pub(super) bar_visible_h:usize,
     pub(super) tokens:RenderTokensV1,
     pub(super) focus:u64,
     pub(super) frame:u64,
@@ -48,7 +50,7 @@ impl SceneSnapshot {
     /// Initialize existing static storage directly; never return a captured
     /// aggregate or construct a second large image on the service stack.
     pub const EMPTY:Self=Self{recording:None,surfaces:[SURFACE_EMPTY;MAX_SURFACES],text_projections:[None;MAX_SURFACES],groups:FrameGroups::new(),
-        bitmaps:PublishedStores::EMPTY,bar:DEFAULT_SILK_BAR,metrics:sex_pdx::desktop_style::chrome::Metrics::new(1),tokens:DEFAULT_RENDER_TOKENS,
+        bitmaps:PublishedStores::EMPTY,bar:DEFAULT_SILK_BAR,metrics:sex_pdx::desktop_style::chrome::Metrics::new(1),bar_visible_h:0,tokens:DEFAULT_RENDER_TOKENS,
         focus:0,frame:0,blur_rows:[0;crate::BAR_BG_H],width:0,height:0,filled:0,valid:false};
 
     /// Inputs are already committed/admitted Display data; sealed unreleased
@@ -80,6 +82,8 @@ impl SceneSnapshot {
             }
         }
         self.groups=*groups;self.metrics=groups.metrics();self.bar=*bar;self.tokens=tokens;
+        let reveal = unsafe { (*core::ptr::addr_of!(crate::SILKBAR_ANIM)).snapshot().bar_reveal };
+        self.bar_visible_h = crate::silkbar_anim::visible_bar_height(self.metrics.bar() as usize, reveal);
         self.focus=focus;self.frame=frame;self.width=width;self.height=height;
         self.valid=true;true
     }

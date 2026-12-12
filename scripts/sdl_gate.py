@@ -104,10 +104,10 @@ def main():
   target,task,surface=int(launch[1]),int(launch[2]),int(launch[3])
   sw,sh=map(int,a.resolution.split('x'))
   fs=line(rf'fullscreen w={sw} h={sh} flags=0x[0-9a-f]+',120)
-  g['wait'](rf'\[shell.fullscreen\] sid={surface} on=1',s,30)
+  g['wait'](rf'\[shell.fullscreen\] event=enter sid={surface} ',s,30)
   line(r'waiting for key',60)
   g['focus'](surface)
-  g['wait'](rf'\[display.fullscreen\] surface={surface} owner={target}',s,30)
+  g['wait'](rf'\[display.fullscreen\] surface={surface} width=',s,30)
   time.sleep(1.5);shot2=out/'sdltest-fullscreen.ppm';q.cmd('screendump',{'filename':str(shot2)});time.sleep(.5)
   img=Image.open(shot2).convert('RGB');fs_checked=0
   for py in range(3,H-3,7):
@@ -121,7 +121,7 @@ def main():
   s=len(t());q.key('k')
   line(r'key down scancode=14 name=K sym=K',60);line(r'done',30)
   g['wait'](rf'\[std\.exit\] target={target} task={task} status=0\n',s,60)
-  g['wait'](r'\[shell.fullscreen.shown\] sid=0 owner=0',s,60)
+  g['wait'](rf'\[shell.fullscreen\] event=leave sid={surface} ',s,60)
   text=t();assert 'KERNEL PANIC' not in text and '[std.abort]' not in text and 'KERNEL PAGE FAULT' not in text and 'panicked' not in text
   q.cmd('quit');g['proc'].wait(30)
   heard=[(round(st,2),round(ln,2),round(hz)) for st,ln,hz in segments(wav)]

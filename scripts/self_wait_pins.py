@@ -10,8 +10,57 @@ place; to retire a pin, delete its line. Order within a kind does not matter.
       a reviewed timed-wait causal source (APPROVED_TIMED_WAIT_SOURCES)
   ('tree', '', sha256),  # why
       a reviewed whole kernel Rust tree digest, kept as a review receipt
+  ('observer', path, sha256 or wait-v2 fingerprint),  # why
+      a reviewed passive wait-observer source (PASSIVE_OBSERVER_SOURCES)
+  ('acpi', sha256 of servers/sexacpi/src/main.rs, sha256 of crates/sex-pdx/src/power.rs),  # why
+      a reviewed ACPI auxiliary cohort (ACPI_AUX_COHORTS): the two files together
+
+Do not write a pin by hand: review the change, then run
+  python3 scripts/self_wait_pin.py add KIND PATH "why it is safe"
+which computes the fingerprint and inserts the line. `python3 scripts/self_wait_pin.py
+check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into quieter GPU power log; no new wait, 2026-12-11
+
+    ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # fw dump logged only on change; no new wait, 2026-12-10
+    ('timed', 'servers/sexnet/src/main.rs', 'f24b4c4fca9a81bb28b6c68b44c58305b51496fe2cac5df63377b9f9c179fe2d'),  # declare x9_dma_fast module in sexnet; receive loop and two-tick wait envelope unchanged, 2026-12-11
+
+    ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # power.rs adds BACKLIGHT_SET_PERCENT constant for absolute backlight percent; no wait or blocking change, 2026-12-09
+
+    ('observer', 'kernel/src/service_restart.rs', '1012a6dd88daadf52f48a92c2f087d6ba0f974612fa6300395fa9948a7d0d69b'),  # zero-skipping pristine capture and 2 MiB PT walk (no observer/locking change), 2026-12-08
+    ('timed', 'servers/sexnet/src/main.rs', '28846127f1d3e1a5993a30915ccff50b6b0f73834e8892b30bd1df51d8cc6046'),  # put wired PCI NIC into D3hot when Wi-Fi takes IP transport and restore D0 on drop; receive loop and two-tick envelope unchanged (#1335), 2026-12-08
+
+    ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # merge of master (A14 s2idle) into the hybrid graphics broker; no new blocking wait, 2026-12-06
+
+    ('acpi', '828d144dfaa844c585829e2ef9741a786695c6c32d1544dce3c8e24c01fd8fa2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi polls GPE0 status and runs the firmware's \_GPE._L0F for GPE 0x0f (HDMI hot-plug); no new blocking wait, 2026-12-06
+
+    ('acpi', 'db812bf767b78ad6abbaae3f2b686457b634ec77b60afdab022c243d930bd691', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics H1: broker wakes PD 53 after power-on and asks it to release before a cut, waiting for its answer (64-tick main loop wait unchanged), 2026-12-06
+
+    ('acpi', '13b46d9af778b297818672a6dcc818fd3a58972494a8e3010e9719b8b388eba2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # AMD s2idle (#1163) merged with dGPU lease handover; wait loop unchanged, 2026-12-06
+
+    ('acpi', '141d89ec80747f965a056fcb768de6bf6a88ba48f76f9cfc4dfb8839d9e1c87f', 'd2aa4655ffa8ed42085f5b42b927b7dd2e7b4d1d711bc88fb63659efa57f06e4'),  # AMD s2idle path in amd.rs + laptop::lps0 split; sexacpi wait loop unchanged, 2026-12-06
+    ('acpi', '8f846ae8af830a680f6134d961be167240561a1343a1bddc3eda6d136ac49cb9', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics: sexacpi skips driver-held GPUs at boot, QEMU gate loop waits for the lease hand-over (64-tick wait unchanged), 2026-12-06
+
+    ('observer', 'kernel/src/service_restart.rs', 'cb4ebb5c3e5b78731be650d85d8b04d5a87025459126eaa85457c589a7ddcd65'),  # a dead holder's hand-over leases park (lease_handover::holder_died; no observer change), 2026-12-06
+
+    ('acpi', 'bcc77f2bfae18a86fe82939b226457a18ac78d42056b1ff8e83108034e8336d0', 'd2aa4655ffa8ed42085f5b42b927b7dd2e7b4d1d711bc88fb63659efa57f06e4'),  # power.rs: firmware-window PCI gate also keeps bridge prefetchable upper halves and ROM, top-level port rule (security round 2, #1158; wait loop unchanged), 2026-12-05
+
+    ('observer', 'kernel/src/service_restart.rs', '3a7c8a9fa789152e416daf980fca04622f6398fde4041860d0471c0174d9f77b'),  # a restarting lender's loans end before its frames are reused (no observer change; security round 2, #1158, reviewed there), 2026-12-05
+
+    ('observer', 'kernel/src/app_resources.rs', '92ca590c8bf1ad54acb14f709dd5c5d769f6dba1d9659d011a01917c244e2acf'),  # a restarting lender's loans end before its frames are reused (no observer change; security round 2, #1158, reviewed there), 2026-12-05
+
+    ('observer', 'kernel/src/service_restart.rs', '17ac2f68f0f6c6bd0f72bf6655a0aaa6168b6a69e07ddff0d1d8e22d4ff3a3c4'),  # one program loader shared by programs, records and replaced services (no observer change; #1137, reviewed on master), 2026-12-05
+
+    ('observer', 'kernel/src/app_resources.rs', '07c6edd1631581aa75f28cefe923087a9078a1a74b28e6b690d4f6d4bc0fb04c'),  # one program loader shared by programs, records and replaced services (no observer change; #1137, reviewed on master), 2026-12-05
+
+    ('observer', 'crates/sex-pdx/src/crash_log.rs', '817d25f30b2fd9be85644a4da0dcef1618a4d916c59a0e228b82bc492089302c'),  # LOG_TAIL_BYTES 64 KiB -> 1 MiB (no observer change; #1134, reviewed on master), 2026-12-05
+
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:040dfefd9ff3163af5a35fbc10384f844f220b78b354636c1ff80c869ab91cd6'),  # pixel pages commit on first touch beside service stacks, merged with K1e part 1 (no wait change), 2026-12-03
+
+    ('timed', 'servers/sexnet/src/main.rs', '3ac29a9aab2ba98dfa43170eb3e278842abcfc6df2dc7f6816d617bff9d334f7'),  # keychain grant words from Files (NET_OP) handled in the receive loop; two-tick envelope unchanged (PR 1087), 2026-12-04
+
+    ('timed', 'kernel/src/init.rs', 'fn-v1:7edd12e30dfa0994a59f4857c2ba2f620d0638226eefb8961d03b2a3fb30be02'),  # Files gets the Leeloo keychain NET_SLOT capability to sexnet in init() (no wait change; PR 1087), 2026-12-04
 
     ('timed', 'kernel/src/program_workers.rs', 'fn-v1:caee19c8fe550e0069e4dd0ab87f9263f730edc13c31b467011edd7c3ed9c2be'),  # thread pointer set also updates the per-core FS base cache (no wait change; Gemini #699), 2026-11-26
     ('timed', 'kernel/src/interrupts.rs', 'fn-v1:ed226ed78e3660e073a3dfd8862b6d71bd407826d686cbd19d4f1fb7c268fe62'),  # syscall entry reads PKRU once; GP report reads the per-core IRET snapshot (no wait change; Gemini #699), 2026-11-26
@@ -23,9 +72,13 @@ PINS = (
 
     ('timed', 'servers/sexnet/src/main.rs', 'd0e0605f6f7c5afae22e9615ead0fc89f36ebc90c62a58dd931a82cf009e2d52'),  # 16-slot web_replies queue for multi-flow concurrency (receive loop & two-tick envelope unchanged; Gemini #827), 2026-11-26
 
+    ('timed', 'servers/sexnet/src/main.rs', 'bb01fc073f1faf0939a889d9fee79017578f1798a4d00c447a9d411520dec1c6'),  # Wi-Fi: burst of frames into the stack per turn, all TX out each turn, receive pacing counters (receive loop waits and two-tick envelope unchanged; #970), 2026-11-30
+
+    ('timed', 'servers/sexnet/src/main.rs', 'f6b21ecfbf51aad901523fac63b1bc0bb6425480cdd46ebdcd322c50d9a6f279'),  # backlog batch: Wi-Fi turn/sleep counters (#1085) beside the Leeloo keychain grant words (#1087); receive loop and two-tick envelope unchanged, 2026-12-05
     ('timed', 'servers/sexnet/src/main.rs', '548118e9055f1a358dfcbb0f303a48b54b03aa959dadf058a4333f5e819e639e'),  # Wi-Fi: burst of frames into the stack per turn, all TX out each turn (receive loop waits and two-tick envelope unchanged; #970), 2026-11-30
 
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:1d542707990dbc6e22a06b6637ebe2f7e85716630fa91796e33dfadb97c1251b'),  # OP_BELL_PCM constant added (wait wrappers unchanged; Gemini #827), 2026-11-26
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:5c359e10a71ca2cf039bd2a03a2c146009287893452f0595860b57eb227923cd'),  # BLOCK_READ_DEVICE constant (direct reads; no wait change), 2026-11-30
 
     ('timed', 'servers/sexusb/src/main.rs', '02894ade100c69b36260c70e9d4b0bac12da2136466b429d6cfb60cca1335bc0'),  # declares deadline class (syscall 104) at start; quiet predicate unchanged (Gemini #819), 2026-11-25
 
@@ -120,9 +173,9 @@ PINS = (
 
     ('timed', 'kernel/src/scheduler.rs', '25c0bc835f30039f947f28bc79ed567e1c742e17ea3c9a8e0663b5f502c9d642'),  # per-task self-wait sampling (task_count), 2026-11-17
 
-    ('timed', 'kernel/src/self_wait.rs', '0e7b60adbce245427e67bf1bb0ba20ddb929c304efbad13ce078fa79e43e4eaf'),
+    ('timed', 'crates/sex-kernel-rules/src/self_wait.rs', '0e7b60adbce245427e67bf1bb0ba20ddb929c304efbad13ce078fa79e43e4eaf'),
 
-    ('timed', 'kernel/src/task_ownership.rs', '57e00d7269315b5810adb7d43bcc75e92a140b6fa02b1c2dd8c15533757564f6'),
+    ('timed', 'crates/sex-kernel-rules/src/task_ownership.rs', '57e00d7269315b5810adb7d43bcc75e92a140b6fa02b1c2dd8c15533757564f6'),
 
     ('timed', 'kernel/src/smp.rs', '6f70b8da98e5fe7fb49bdb660bb44fb9df784b5245ed2ae71cf4517024afcbc4'),  # spare-core placement of USB, Bell, ACPI, Cufflinks over master's preferred-core order (table only, no wait change), 2026-11-21
     ('timed', 'kernel/src/smp.rs', '73db1b08514c89695981493296c4c94fbaeca8ea4022228aeb38b7c76dca833b'),  # USB, Bell, ACPI and Cufflinks start on spare cores (placement table only, no wait change), 2026-11-19
@@ -301,4 +354,86 @@ PINS = (
 
     ('timed', 'servers/sexusb/src/main.rs', '6e6272a5c0020fe8162f8b7cb34b364aa41be294c85798b29db28ac82145ce16'),  # gamepad output (rumble/light) messages handled in the loop; quiet predicate and waits unchanged (PR 1076), 2026-12-04
 
+    ('timed', 'kernel/src/init.rs', 'fn-v1:17fb2a31d0ff957c25dc90c2b53f193ffec0add85eb104e7f398d072ffee7d95'),  # fixed service routes moved to the sex_pdx::boot_routes table; the Shell's SLOT_NET grant is a table row, sexnet_id feeds the ids array (no wait change), 2026-12-04
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:b7f592c9b2afb7124ead9f7f0b856d79bd17f0ce95ccbf88c93e59f4739a15d4'),  # dead memory-lend wrappers 50/51 removed (wait wrappers unchanged), 2026-12-04
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:e3305e01ef309bd8957176f4264cc01f3bcb15be25b582546c35436b2e381630'),  # 50/51 wrappers removed, merged with master (wait wrappers unchanged), 2026-12-05
+    ('timed', 'kernel/src/init.rs', 'fn-v1:c862b3b3ee47fc1abe012db4ebecb41c7952164767db0580a2d7764ab5da23f0'),  # route table merged with master's init changes (no wait change), 2026-12-05
+
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:aefb24b15d2e2e6f42690238d02a6fbdd6ef1410b988c003744be5a6b936790a'),  # the trap line of a page Denim holds is logged sparsely (no wait change), 2026-12-03
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:a31c89b600a7497bff6aa2f84153b81e33aab589c919903e866d6d17e5182883'),  # backlog image: lazy pixel pages (#943) + sparse Denim trap log (#1027) together; no wait change, 2026-12-04
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:e40aa09785910d81c490735277b78a1a9c5e379016b2ecf5e89ba93432659417'),  # hot-plug slot looks left the timer tick for the ACPI service (tick does less; wait path unchanged), 2026-12-05
+
+    ('acpi', '822bebd1f4048d35105a0c7fae00b3112b4c11a6013501cf8de528dc5e42dbf6', 'b13e5f3e739b0000837a81c9ae7212f0356c5d507d04d0f100a421f2ea05ddd6'),  # reviewed cohort (wait loop unchanged), before 2026-11-19
+
+    ('acpi', '24446427547d1f80eeb557e928b5854c27edc8b0caa45d5aebd7a5e6b460e531', '227ca3f652dd675bca14b52f9f287c70139dd1b999d1db3ffe462f0183682616'),  # reviewed cohort (wait loop unchanged), before 2026-11-19
+
+    ('acpi', '269576f3cc365e9987edf36ab958dce3f4d42d3c79ba6fa697cbace95e96a584', '227ca3f652dd675bca14b52f9f287c70139dd1b999d1db3ffe462f0183682616'),  # Alienware WMI fans/profiles and Dell hotkeys (wait unchanged), 2026-11-19
+
+    ('acpi', '42b7fc5891ed364bf6b3a805dc481065cbed05be7fad84f4fa0c205cdf26326f', '1e6111a0f1ba1be3f21be3cf8ff6425a5c63bdf653ae5318801e985520942669'),  # SMBIOS table + Dell battery charge modes, CTL_CHARGE (wait unchanged), 2026-11-19
+
+    ('acpi', '5ae985960d2de531913dd283257fa48a08c285694971ae15601672a8d78a6266', '1e6111a0f1ba1be3f21be3cf8ff6425a5c63bdf653ae5318801e985520942669'),  # bounded() reentrant for nested WMI calls (wait unchanged), 2026-11-19
+
+    ('acpi', '2456130585cec58be8f2fe41e758175ce79e83faefa3c09bf6acf73b3fc917af', '227ca3f652dd675bca14b52f9f287c70139dd1b999d1db3ffe462f0183682616'),  # FADT PM1 blocks outside IO space refused before FixedRegisters::new; wait loop unchanged.
+
+    ('acpi', 'd3e47eb0e96b763b478280e49ea90b80905846d50e4462e21e33c51ac9c07520', '1e6111a0f1ba1be3f21be3cf8ff6425a5c63bdf653ae5318801e985520942669'),  # x17 WMI/charge work merged with the FADT PM1 check (wait unchanged), 2026-11-19
+
+    ('acpi', '8e6bb20e7be6ff97c756986704690f9a5ad3791d77106b69de16bfcc5618590a', '231583a434ade78732de80b01c85ec47612099338adcc832e0c52e6b0c4e9142'),  # power.rs gains OP_DEVICE_SLEEP; sexacpi reports every MWAIT _CST state (wait loop unchanged), 2026-11-20
+
+    ('acpi', 'bebe39ef539901e45a8b979c2c9e2f17bbe30d4cff62abfb98e0283f61f67721', '1f593d9e2de0d324237d4be805ebd9e916b48bfa426f4a9b9c7f2626ee1a0f79'),  # x17 WMI/charge (CTL_CHARGE) merged with OP_DEVICE_SLEEP and MWAIT _CST reporting (wait unchanged), 2026-11-20
+
+    ('acpi', '2dd1de9e1bb4de69e2e1cca06d56bc130d04173dc47a50caa4d57039257d34de', '1f593d9e2de0d324237d4be805ebd9e916b48bfa426f4a9b9c7f2626ee1a0f79'),  # x17 trackpad: ACPI _HID/_CID match ignores case (wait loop unchanged), 2026-11-26
+
+    ('acpi', 'e502d577a5ac820e615725ba63c52ff498256aec12ae9a27e3606a31714e60f1', '58d75780cd168c6538c0388da110fbc966e13b7cd169b20a012070ee75821884'),  # x17 trackpad + battery/lid ref unwrap, _BIF fallback, 16th SSDT & _CST diagnostics + power::PROFILE (wait loop unchanged), 2026-11-26
+
+    ('acpi', '6ef80a67392cc86b28d57c7e2ed53c3484f5e53cc88599e522e55023d98b7b23', '19c24cbf7758b2a07386c8d4f4756c585cf2ba7e365e5aed65f64f5e3ec21363'),  # x17 WMI hotkeys (Brightness, GModeToggle, MicMute counter in Sensors; wait loop unchanged), 2026-11-27
+
+    ('acpi', 'e502d577a5ac820e615725ba63c52ff498256aec12ae9a27e3606a31714e60f1', '1e34e043d5df4cda6048d2214d4c874784e00be0f2d143eb979b24f97b6701f0'),  # power::RESTART_ONLY for Spindle's `restart` (wait loop unchanged), 2026-11-27
+
+    ('acpi', 'e502d577a5ac820e615725ba63c52ff498256aec12ae9a27e3606a31714e60f1', '9b49816283817e6dd3a9b108b574842df892074ee82b10766046019268e00f23'),  # power::OP_DISPLAY_BACKLIGHT for native Intel eDP brightness (wait loop unchanged), 2026-11-28
+
+    ('acpi', '6ef80a67392cc86b28d57c7e2ed53c3484f5e53cc88599e522e55023d98b7b23', 'c9ad1784233989efcdcb7d5a84cc174d155850fda2659f1c4bd0bb35acbe2ec5'),  # noir x17 WMI hotkeys merged with power::RESTART_ONLY (wait loop unchanged), 2026-11-28
+
+    ('acpi', '6ef80a67392cc86b28d57c7e2ed53c3484f5e53cc88599e522e55023d98b7b23', '68f34530a768c3fc96a274d06bac35e0ee1cb7cd89c383920c385249a0bac231'),  # noir x17 WMI hotkeys merged with power::OP_DISPLAY_BACKLIGHT (wait loop unchanged), 2026-11-28
+
+    ('acpi', '67a8de668922f5fbed17255d2ac13c1b1a5b24367722615c81a7a2b9f912ea40', '68f34530a768c3fc96a274d06bac35e0ee1cb7cd89c383920c385249a0bac231'),  # x17 brightness hotkeys from Dell WMI / ACPI video forwarded to Input (touchpad::OP_HOTKEY; wait loop unchanged), 2026-11-29
+
+    ('acpi', '1e93602e19e904b623e9a3b6e3592341a1184e116403d6244432ccbe08a26e81', '5fa9bedff98465e6733f25993635fce644b3d257ea05415ca414237facbf1604'),  # RTX 3070 run-time wake/park, power::CTL_DGPU (wait loop unchanged), 2026-11-29
+
+    ('acpi', '63b9dd6add48fc444e85e1b4ad088d5e942e580594a11d0e1c81b044db7f699d', '53cfae9941a964d34dcded191f63869afbc79defba257ab4b7d2a1736cbb96f4'),  # backlog image: x17 brightness hotkeys (#853) merged with RTX 3070 wake/park power::CTL_DGPU (#930) (wait loop unchanged), 2026-12-04
+
+    ('acpi', 'a7764fe1890407a2f51c26cd8957e961c74486a7753576562d00041e72d8650a', '68f34530a768c3fc96a274d06bac35e0ee1cb7cd89c383920c385249a0bac231'),  # sexacpi: mod lines for standalone fan_curve/power_profile/sleep_state/power_governor helpers (wait loop unchanged), 2026-12-04
+
+    ('acpi', '2c953b69e07a14a9cd70cbb4dca20ad06ccea17807bffd5a9a65c09007c0b790', '53cfae9941a964d34dcded191f63869afbc79defba257ab4b7d2a1736cbb96f4'),  # master: x17 hotkeys + RTX wake/park cohort with megawave sexacpi helper mod lines (#1069) (wait loop unchanged), 2026-12-05
+
+    ('acpi', '1f3075ce80d961df883ad356392134131982b46aef4f4afa5bda716dd383f701', '53cfae9941a964d34dcded191f63869afbc79defba257ab4b7d2a1736cbb96f4'),  # A14 batch: ASUS WMI controls merged with x17 hotkeys + RTX 3070 wake/park (wait loop unchanged), 2026-12-05
+
+    ('acpi', 'cab9ae75fa4d241e872cc65fff63450ad616f813b4d8fd62167a2cc6b4289d66', '53cfae9941a964d34dcded191f63869afbc79defba257ab4b7d2a1736cbb96f4'),  # #1092 on master: A14 ASUS WMI + megawave sexacpi helper mod lines (#1069) + x17 hotkeys/RTX wake (wait loop unchanged), 2026-12-05
+
+    ('acpi', 'fe8b04b29a140c484d591a797ea83c732b327a8d982b238fc9777042a2c8dd59', '6b42bc196926dd3d97bd2319d3673b0aebf899b145877b38b349289a28fd28fd'),  # PCIe hot-plug looks run from the service loop, FW_HOTPLUG added to power.rs (64-tick wait unchanged), 2026-12-05
+
+    ('acpi', 'eada3168fcf014c15a6f49579489afd19588e72dbe016fc694408b383dc4966d', 'b7ff58990308f9e5acf17191429ad4c683101632058244034d9ceac0351a62c2'),  # RTX 3070 hybrid graphics broker (sex_laptop::dgpu_policy driven each pass), _ON whatever _STA says, power::CTL_DGPU_USE (64-tick wait unchanged), 2026-12-05
+
+    ('acpi', 'bcc77f2bfae18a86fe82939b226457a18ac78d42056b1ff8e83108034e8336d0', 'c015bdcf4c2c007a3f232c30d344f1d750cb94299dcb8c05b0cabcbe43f07d24'),  # hybrid graphics broker (#1095) and hot-plug looks together (64-tick wait unchanged), 2026-12-05
+
+    ('observer', 'servers/silk-shell/src/wait_observer.rs', '99900d657e10aa0aca89e34bdd2b632207aebe2e1655eeb5bc0a16a03b73c5fc'),  # reviewed passive observer cohort
+
+    ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:0e6f27a786a0f5b098573068bfc77345fb22f6dadace57ace1c93ef7f53642c9'),  # idle wait wakes every 100 ms only while boot still owes Spindle (quiet boot #1075; no observer change), 2026-12-05
+
+    ('observer', 'crates/sex-pdx/src/system_stats.rs', '80a340a08a8ca1a73ec9e8ca0a719b0614e7b555870424f3cf3656c5f014f7e6'),  # reviewed passive observer cohort
+
+    ('observer', 'crates/sex-pdx/src/crash_log.rs', '4d69a414fb8d0132b788372a724b3e29b029b6f99ebd9eff2219f803775b2e6e'),  # OP_HOTSWAP_PART + hotswap_part (no observer change), 2026-11-27
+
+    ('observer', 'crates/sex-pdx/src/web.rs', '2fe778508a77875661857ebdc16ac9e038c76e532f3db75a5a6d0264dee1d071'),  # READY kind 24 for async readiness (no observer change; L06), 2026-12-06  # TLS_ALPN_NONE_FLAG for mail TLS (no observer change; PR 1155), 2026-12-05
+
+    ('observer', 'kernel/src/cpu_account.rs', 'bb3ecda737e713e83d364896a51d106bdee7324471278c5eb7632e5b6aecd8e2'),  # core_view: Relaxed reads only (reviewed by the microkernel thread, 2026-11-20); #396 Denim counter merged (x17 PR sweep, 2026-11-21).
+
+    ('observer', 'kernel/src/core_local.rs', '9f13b0943fc45d50ee0425d070124ea4f5b51d127ea3ba9b372f8831d0c15a31'),  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
+
+    ('observer', 'kernel/src/app_resources.rs', 'a8fdc7c153a9acdc64de30d5f3e4f3e2f21f662b121a89beceae057dd6b045ad'),  # exit watch and lent pages (no observer change), 2026-12-04  # retire returns lazy pixel pages (no observer change), 2026-12-03  # a holder given up on is not waited for (no observer change), 2026-11-30  # program memory grants logged per 64 MiB (no observer change; Zebra #963), 2026-11-30  # exit notice and release-wait log lines say what a row waits for (no observer change), 2026-11-30  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
+
+    ('observer', 'kernel/src/service_restart.rs', '69c35dfa3100fad1ac8a27fd5909b99462a539a08041b8e538f0db421dab21ab'),  # MAX_PAGES 2048 -> 4096, a whole 16 MiB slot (no observer change), 2026-12-05  # starts_again and gone accessors (no observer change), 2026-11-30  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
+
+    ('observer', 'kernel/src/crash_log.rs', 'b3993601fc9b62fcd055f08843a88614bd349b021eea21852a34058033a006f5'),  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
+
+    ('observer', 'crates/sex-pdx/src/app_catalog.rs', 'f513161fbd83ce19525cfe3d8bc94992ee96a6b48f7f8dafefe999c8fae60b92'),  # program rows 9-16 (no observer change), 2026-11-28
 )

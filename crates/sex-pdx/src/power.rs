@@ -56,6 +56,10 @@ pub const FW_SENSORS: u64 = 22;
 /// D3cold. arg = sub-op | index << 8 (index into the kernel's own list; never a free BDF).
 /// `DGPU_INFO` -> [OK, gpu bdf | port_alone << 16 | chain_len << 20 | vendor << 32,
 ///   chain bdfs 0..4 (16 bits each, root port first), chain bdfs 4..8, device id].
+/// Bits 17..=19 of the first `DGPU_INFO` word: powered now (a GPU its driver boots is
+/// listed too), a driver holds a lease behind the port, leases behind it change hands
+/// (`pci_command::LEASE_CLAIM`). `DGPU_PREPARE` answers `BUSY` while one is held, and the
+/// holder then reads `wanted` in its lease state.
 /// `DGPU_PORT_D3`: the root port above it to D3hot (only when the GPU is all behind it).
 /// `DGPU_DONE`: arg2 = resources turned off, arg3 = 1 if the ACPI node was found.
 /// `DGPU_RESTORE`: back to D0, headers restored -> [OK, on, restored, waited_ms].
@@ -69,6 +73,11 @@ pub const DGPU_PREPARE: u64 = 4;
 /// `FW_CONTROL`: the next queued `CONTROL` word for the ACPI service -> [OK, word], or
 /// [UNAVAILABLE] when none is waiting.
 pub const FW_CONTROL: u64 = 24;
+/// `FW_HOTPLUG`: arg = index -> [OK, PCIe capability << 16 | bus << 8 | device << 3 | function]
+/// for the `index`th PCI Express hot-plug port BOOT recorded, `INVALID` past the last.
+/// `FW_PCI` lets the ACPI service write BARs, bridge buses and windows only on buses
+/// below one of these ports, which is how it numbers and places what arrives there.
+pub const FW_HOTPLUG: u64 = 25;
 /// PCI bus/device/function as 16 bits.
 pub const fn bdf(bus: u8, dev: u8, func: u8) -> u16 { (bus as u16) << 8 | ((dev as u16) & 31) << 3 | (func as u16 & 7) }
 /// A GPU's marketing name, for logs.
@@ -91,7 +100,8 @@ pub const REQUEST: u8 = 1;
 pub const FLUSH: u8 = 2;
 pub const SENSE: u8 = 4;
 pub const FIRMWARE: u8 = 8;
-/// May change CPU/thermal power profiles (`CTL_PROFILE`, `CTL_THERMAL_PROFILE`), never off/restart/sleep.
+/// May change CPU/thermal power profiles (`CTL_PROFILE`, `CTL_THERMAL_PROFILE`) and turn a
+/// parked discrete GPU on or off (`CTL_DGPU`), never off/restart/sleep.
 pub const PROFILE: u8 = 16;
 /// May ask for a `RESTART` only (Files still flushes first): Spindle's `restart`, so an
 /// update applied over the tether can be tried without someone at the machine.
@@ -108,10 +118,12 @@ pub const OP_EVENT: u64 = 0x50F1;
 /// into its lowest power state (USB ports suspended, codec in D3, disk flushed) and
 /// brings it back on 0. (0x50F2 is `touchpad::OP_FOUND`.)
 pub const OP_DEVICE_SLEEP: u64 = 0x50F3;
-/// Shell to Display: one panel brightness step through the GPU's own backlight PWM
-/// (arg0 = 1 brighter, 0 darker), no reply. On Intel laptops ACPI `_BCM` only asks a
-/// graphics driver to do this; Display holds the display engine, so it is that driver.
+/// Shell to Display: panel brightness through the GPU's own backlight PWM, no reply.
+/// `arg0 = 0` darker step, `arg0 = 1` brighter step, `arg0 = 2` set absolute percent (`arg1 = 5..=100`).
+/// On Intel laptops ACPI `_BCM` only asks a graphics driver to do this; Display holds the
+/// display engine, so it is that driver.
 pub const OP_DISPLAY_BACKLIGHT: u64 = 0x50F4;
+pub const BACKLIGHT_SET_PERCENT: u64 = 2;
 /// How long the kernel waits for Files, in timer ticks (about a millisecond each).
 pub const FLUSH_TICKS: u64 = 5000;
 
@@ -281,6 +293,26 @@ pub const THERMAL_PERFORMANCE: u8 = 4;
 pub const THERMAL_COOL: u8 = 5;
 pub const THERMAL_LOW_POWER: u8 = 6;
 pub const THERMAL_GMODE: u8 = 7;
+/// The hybrid graphics mode of a discrete GPU parked in D3cold at boot, queued for the
+/// ACPI service, which runs the power broker (`sex_laptop::dgpu_policy`): value = mode |
+/// index << 2 (the kernel's `FW_DGPU` list; the x17's RTX 3070 is index 0). `DGPU_AUTO`
+/// (the default): powered while something uses it (`CTL_DGPU_USE`), parked 10 s after the
+/// last use. `DGPU_ON`: kept powered. `DGPU_OFF`: integrated graphics only. `DGPU_AML`:
+/// log the firmware methods its power uses (`[sexacpi.aml]`). Power on is firmware `_ON`
+/// for the port and the GPU, then the kernel restores the saved headers (`DGPU_RESTORE`);
+/// off is the boot path again (`DGPU_PREPARE`, `_PS3`, `_OFF`). Logs `[sexacpi.gpu]` and
+/// `[sexacpi.gpu.policy]`. `PROFILE` right is enough (Spindle's `gpu`).
+/// ABI 2026-12-05: the index moved from bit 1 to bit 2 (only index 0 was ever sent).
+pub const CTL_DGPU: u64 = 8;
+pub const DGPU_OFF: u8 = 0;
+pub const DGPU_ON: u8 = 1;
+pub const DGPU_AUTO: u8 = 2;
+pub const DGPU_AML: u8 = 3;
+/// How much of the discrete GPU a reporter uses, as an absolute count, for the broker:
+/// value = kind (0 clients, 1 lit displays, 2 HDMI audio streams, 3 VM, 4 programs launched
+/// to run on the GPU, such as Sexport games) | count << 3
+/// (`sex_laptop::dgpu_policy::use_value`). `PROFILE` right is enough.
+pub const CTL_DGPU_USE: u64 = 9;
 pub const BUTTON_FALLBACK_TICKS: u64 = 10_000;
 pub const fn control_word(command: u64, value: u8) -> u64 { command | (value as u64) << 8 }
 
@@ -322,10 +354,21 @@ pub fn port_reserved(port: u16, width: u8) -> bool {
     const KEPT: [(u32, u32); 7] = [(0x20, 0x22), (0xA0, 0xA2), (0x40, 0x44), (0xCF8, 0xD00), (0x60, 0x61), (0x64, 0x65), (0x3F8, 0x400)];
     KEPT.iter().any(|&(a, b)| (port as u32) < b && end > a)
 }
-/// PCI header registers the firmware window may not write: BARs and the expansion ROM.
+/// Whether `bus` lies in the bus range of a top-level hot-plug port. `ranges` holds
+/// each recorded port's (own bus, first bus below, last bus below). A port whose own
+/// bus lies inside another port's range does not count: its bus registers can be
+/// rewritten through the firmware PCI window, so its range proves nothing.
+pub fn below_top_port(ranges: &[Option<(u8, u8, u8)>], bus: u8) -> bool {
+    let inside = |b: u8| ranges.iter().flatten().any(|&(_, first, last)| b >= first && b <= last);
+    ranges.iter().flatten().any(|&(own, first, last)| bus >= first && bus <= last && !inside(own))
+}
+/// PCI header registers the firmware window may not write (outside hot-plug ports):
+/// BARs, bridge buses and windows, and the expansion ROMs.
 pub fn pci_write_reserved(offset: u16, width: u8) -> bool {
     let (a, b) = (offset as u32, offset as u32 + width.max(1) as u32);
-    (a < 0x28 && b > 0x10) || (a < 0x34 && b > 0x30)
+    // BARs and bridge buses/windows (0x10-0x27), prefetchable upper halves (0x28-0x2f,
+    // type 1), ROM or I/O upper halves (0x30-0x33), and a bridge's ROM (0x38-0x3b).
+    (a < 0x34 && b > 0x10) || (a < 0x3c && b > 0x38)
 }
 /// Packs a `FW_PCI` address.
 pub const fn pci_address(segment: u16, bus: u8, device: u8, function: u8, offset: u16) -> u64 {
@@ -417,7 +460,14 @@ mod tests {
         assert!(port_reserved(0x20, 1) && port_reserved(0xCFC, 4) && port_reserved(0x3FD, 1) && port_reserved(0x1E, 4));
         assert!(!port_reserved(0x62, 1) && !port_reserved(0x66, 1) && !port_reserved(0xB2, 1) && !port_reserved(0x70, 1));
         assert!(pci_write_reserved(0x10, 4) && pci_write_reserved(0x24, 4) && pci_write_reserved(0x30, 4) && pci_write_reserved(0x0E, 4));
-        assert!(!pci_write_reserved(0x04, 2) && !pci_write_reserved(0x84, 4) && !pci_write_reserved(0x28, 4));
+        assert!(pci_write_reserved(0x28, 4) && pci_write_reserved(0x2C, 4) && pci_write_reserved(0x38, 4));
+        // A root port over buses 1-9 and a dock's downstream port on bus 2 that claims 3-200.
+        let ports = [Some((0, 1, 9)), Some((2, 3, 200)), None];
+        assert!(below_top_port(&ports, 1) && below_top_port(&ports, 4) && below_top_port(&ports, 9));
+        assert!(!below_top_port(&ports, 0) && !below_top_port(&ports, 10) && !below_top_port(&ports, 200));
+        // The same port with no recorded port above it is top-level: nothing can rewrite it.
+        assert!(below_top_port(&[None, Some((2, 3, 200))], 5) && !below_top_port(&[None, None], 5));
+        assert!(!pci_write_reserved(0x04, 2) && !pci_write_reserved(0x84, 4) && !pci_write_reserved(0x3C, 2) && !pci_write_reserved(0x34, 1));
         assert_eq!(pci_address(0, 1, 0x1C, 4, 0x84), 1 << 24 | 0x1C << 19 | 4 << 16 | 0x84);
     }
     #[test]

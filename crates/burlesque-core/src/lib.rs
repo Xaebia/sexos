@@ -14,10 +14,13 @@ extern crate alloc;
 extern crate std;
 
 pub mod animation;
+pub mod arena;
 pub mod builds;
 pub mod command;
+pub mod cow_journal;
 pub mod deck;
 pub mod elements;
+pub mod hash;
 pub mod keynote;
 pub mod layout;
 pub mod live_source;
@@ -35,6 +38,13 @@ pub mod theme;
 pub mod xml_utils;
 
 pub use animation::{BuildEffect, BuildStep, BuildTrigger};
+pub use arena::{
+    pkru_for_revoked, pkru_for_ro_seal, pkru_for_rw_owner, pkru_is_revoked, pkru_is_ro_sealed,
+    ArenaControlBlock, ArenaError, PixelEncoding, PkuDomainId, PkuSealState, PresentationArena,
+    PresentationArenaStats, PublishOutcome, SlideFrameDescriptor, SlideFrameLease,
+    SlidePublishMeta, ARENA_MAGIC, ARENA_VERSION, BANK_SLOTS, CACHE_LINE_BYTES,
+    DEFAULT_PRESENTATION_PKU_KEY, DESCRIPTOR_MAGIC,
+};
 pub use builds::{
     add_build_step, delete_slides, duplicate_slides, light_table_cards, move_build_step,
     remove_build_step, render_build_timeline_strip, render_light_table, reorder_slides,
@@ -43,11 +53,20 @@ pub use builds::{
     Trigger,
 };
 pub use command::{Command, CommandStack};
+pub use cow_journal::{
+    decode_deck_header, decode_slide, encode_deck_header, encode_slide, CoWSlideJournal,
+    CommitReceipt, DeckHeader, JournalCommitRecord, JournalError, JournalStats, RecoveryReport,
+    SlideDeltaOp, StagedTransaction, WAL_COMMIT_SENTINEL, WAL_FRAME_MAGIC, WAL_MAGIC, WAL_VERSION,
+};
 pub use deck::{AspectRatio, Deck, Metadata, Slide};
 pub use elements::{
     Background, CodeBlock, FitMode, FontStyle, FontWeight, ImageElement, Paragraph, Shape,
     ShapeKind, SlideElement, StrokeStyle, TableCell, TableElement, TextAlign, TextBox, TextRun,
     Transition,
+};
+pub use hash::{
+    blake3_hash, blake3_hash_u32, fnv1a_64, fnv1a_64_u32, Blake3Hasher, ContentDigest,
+    Fnv1a64Hasher,
 };
 pub use keynote::{import_keynote, import_keynote_with_stats, KeynoteImportStats};
 pub use layout::{resolve_placeholders, PlaceholderBox, PlaceholderKind, SlideLayout};

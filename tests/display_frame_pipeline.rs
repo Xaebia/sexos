@@ -76,6 +76,13 @@ pub mod app_lifecycle {
 #[path="../crates/sex-pdx/src/text_encoding.rs"]pub mod text_encoding;
 #[path="../crates/sex-pdx/src/text_batch.rs"]pub mod text_batch;
 #[path="../servers/sexdisplay/src/text_transaction.rs"]mod text_transaction;
+mod chrome_candy {
+ pub const MODE_DARK:u8=1;pub const MODE_HIGH_CONTRAST:u8=2;
+ pub const SILKBAR_DARK_PILL_RIM:u32=0;pub const SILKBAR_DARK_SPECULAR:u32=0;pub const SILKBAR_LIGHT_PILL_RIM:u32=0;
+ pub fn mix_u8(a:u32,_:u32,_:u8)->u32{a}
+}
+#[path="../servers/sexdisplay/src/silkbar_anim.rs"]mod silkbar_anim;
+static mut SILKBAR_ANIM:silkbar_anim::SilkBarAnim=silkbar_anim::SilkBarAnim::new();
 #[path="../servers/sexdisplay/src/scene.rs"]mod scene;
 #[path="../servers/sexdisplay/src/paint_batch.rs"]mod paint_batch;
 use paint_batch::{Content,Plan,Dirty};
@@ -164,11 +171,10 @@ fn draw_frame_meter_hud(_:*mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapsh
 fn draw_tray_menu(_:*mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapshot){}
 mod bt_panel{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod window_menu{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
+mod ruffle{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod silkbar_menus{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize,_:&crate::scene::SceneSnapshot){}}
 mod bg_apps{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:&silkbar_model::SilkBar,_:u32,_:usize){}pub fn bar_fg_at(_:usize,_:usize,_:&silkbar_model::SilkBar,_:&crate::scene::SceneSnapshot,_:u32)->Option<u32>{None}}
 mod meta_hub{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
-// Full screen (sexdisplay fullscreen.rs) is never on in these frames.
-mod fullscreen{pub fn active(_:&crate::scene::SceneSnapshot)->Option<usize>{None} pub fn blit(_:*mut u32,_:usize,_:usize,_:usize)->bool{false}}
 mod noir_spaces{pub fn flush_pending_capture(_:Option<&[u32]>,_:usize,_:usize,_:usize){}}
 mod wifi_popover{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod spotlight{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){} pub fn draw_center(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){} pub fn glass_rect(_:usize,_:usize,_:usize,_:u32)->Option<(usize,usize,usize,usize)>{None} pub fn center_glass_rect(_:usize,_:usize,_:usize,_:u32)->Option<(usize,usize,usize,usize)>{None}}

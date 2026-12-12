@@ -1,8 +1,6 @@
 pub const KERNEL: u8 = 0;
 pub const SEXDISPLAY: u8 = 1;
-pub const SEXDRIVE: u8 = 2;
 pub const SEXFILES: u8 = 3;
-pub const SILK: u8 = 4;
 pub const SHARED: u8 = 14;
 pub const UNTRUSTED: u8 = 15;
 
@@ -72,10 +70,6 @@ pub unsafe fn wrpkru(mask: u32) {
     );
 }
 
-#[inline(always)]
-pub unsafe fn set_pkru(pkru: u32) {
-    wrpkru(pkru);
-}
 
 #[inline(always)]
 pub unsafe fn get_pkru() -> u32 {
@@ -84,95 +78,6 @@ pub unsafe fn get_pkru() -> u32 {
 
 /// A wrapper around the PKRU register.
 pub struct Pkru(pub u32);
-
-/// The PKU Warden: reports hardware security violations.
-pub fn pku_warden(fault_addr: u64, rip: u64, error_code: u64) {
-    let pkru = unsafe { rdpkru() };
-    let current_pd = crate::core_local::CoreLocal::get().current_pd();
-    
-    crate::serial_println!("------------------------------------------------------------");
-    crate::serial_println!("🔥 HARDWARE SECURITY VIOLATION: PKU LOCK ENGAGED 🔥");
-    crate::serial_println!("FAULT ADDR: {:#x}", fault_addr);
-    crate::serial_println!("FAULT RIP:  {:#x}", rip);
-    crate::serial_println!("CURRENT PD: {}", current_pd);
-    crate::serial_println!("PKRU STATE: {:#010x}", pkru);
-
-    let is_instr_fetch = (error_code & 0x10) != 0;
-    let is_write = (error_code & 0x02) != 0;
-
-    if is_instr_fetch {
-        crate::serial_println!("VIOLATION: Illegal Domain Execute (Bit 4 set)");
-    } else if is_write {
-        crate::serial_println!("VIOLATION: ReadOnly Capability Violation (Bit 1 set)");
-    } else {
-        crate::serial_println!("VIOLATION: Access Denied (Read/Data)");
-    }
-    crate::serial_println!("------------------------------------------------------------");
-}
-
-pub fn multicast_revoke_key(_key: u8) {
-    unsafe { crate::apic::send_ipi(0, 0x40, 0b11 << 18); }
-    crate::hal::tlb_flush_local();
-}
-
-pub unsafe fn tag_virtual_address(va: u64, pkey: u8) {
-    use x86_64::registers::control::Cr3;
-    let hhdm_offset = crate::HHDM_REQUEST.response().unwrap().offset;
-    let (pml4_phys, _) = Cr3::read();
-    let pml4_virt = (pml4_phys.start_address().as_u64() + hhdm_offset) as *const u64;
-
-    let pml4_idx = (va >> 39) & 0x1FF;
-    let pdpt_idx = (va >> 30) & 0x1FF;
-    let pd_idx   = (va >> 21) & 0x1FF;
-    let pt_idx   = (va >> 12) & 0x1FF;
-
-    let pml4e = *pml4_virt.add(pml4_idx as usize);
-    if (pml4e & 1) == 0 { return; }
-    let pdpt_virt = ((pml4e & 0xFFFF_FFFF_FFFF_F000) + hhdm_offset) as *const u64;
-
-    // Read PDPTE
-    let pdpte = *pdpt_virt.add(pdpt_idx as usize);
-    if (pdpte & 1) == 0 { return; }
-
-    // Check for 1GiB huge page (PS bit in PDPTE)
-    if (pdpte & (1 << 7)) != 0 {
-        let entry = pdpt_virt.add(pdpt_idx as usize) as *mut u64;
-        let mut val = *entry;
-        val &= !(0xF << 59);
-        val |= (pkey as u64 & 0xF) << 59;
-        *entry = val;
-        core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
-        return;
-    }
-
-    // Read PDE
-    let pde = *pdpt_virt.add(pdpt_idx as usize);
-    if (pde & 1) == 0 { return; }
-    let pd_virt = ((pde & 0xFFFF_FFFF_FFFF_F000) + hhdm_offset) as *const u64;
-
-    // Check for 2MiB huge page (PS bit in PDE)
-    if (pde & (1 << 7)) != 0 {
-        let entry = pd_virt.add(pd_idx as usize) as *mut u64;
-        let mut val = *entry;
-        val &= !(0xF << 59);
-        val |= (pkey as u64 & 0xF) << 59;
-        *entry = val;
-        core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
-        return;
-    }
-
-    // Read PTE (4KiB page)
-    let pte_ptr = *pd_virt.add(pd_idx as usize);
-    if (pte_ptr & 1) == 0 { return; }
-    let pt_virt = ((pte_ptr & 0xFFFF_FFFF_FFFF_F000) + hhdm_offset) as *mut u64;
-
-    let mut pte = *pt_virt.add(pt_idx as usize);
-    pte &= !(0xF << 59);
-    pte |= (pkey as u64 & 0xF) << 59;
-    *pt_virt.add(pt_idx as usize) = pte;
-
-    core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
-}
 
 /// Replaces the huge-page entry at `slot` (`size` bytes, 1 GiB or 2 MiB) with a table
 /// of 512 entries mapping the same frames with the same flags: 2 MiB pages, or 4 KiB

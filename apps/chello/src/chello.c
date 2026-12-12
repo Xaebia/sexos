@@ -3,12 +3,14 @@
 // the C library a portable program leans on and prints what it found. The last line
 // is the score the program gate reads.
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -136,6 +138,25 @@ int main(int argc, char **argv) {
                 pread(fd, io, 5, 1) == 5 && memcmp(io, "bcXYf", 5) == 0 && lseek(fd, 0, SEEK_CUR) == 10;
     check("pread and pwrite", io_ok);
     check("ftruncate and fsync", ftruncate(fd, 6) == 0 && fstat(fd, &st) == 0 && st.st_size == 6 && fsync(fd) == 0);
+    /* File times, as touch and make use them. */
+    struct timespec when[2] = {{0, UTIME_OMIT}, {1700000000, 0}};
+    int times_ok = futimens(fd, when) == 0 && fstat(fd, &st) == 0 && st.st_mtime == 1700000000;
+    when[1].tv_sec = 1700000600;
+    times_ok = times_ok && utimensat(AT_FDCWD, "chello-io.bin", when, 0) == 0 && stat("chello-io.bin", &st) == 0 && st.st_mtime == 1700000600;
+    times_ok = times_ok && utimensat(AT_FDCWD, "chello-io.bin", NULL, 0) == 0 && stat("chello-io.bin", &st) == 0 && st.st_mtime > 1700000600;
+    check("futimens and utimensat", times_ok && utimensat(AT_FDCWD, "chello-none.bin", when, 0) == -1 && errno == ENOENT);
+    /* Advisory locks: a second open of the file is kept out until the first lets go. */
+    int fd2 = open("chello-io.bin", O_RDONLY);
+    int lock_ok = fd2 >= 0 && flock(fd, LOCK_EX) == 0 && flock(fd2, LOCK_SH | LOCK_NB) == -1 && errno == EWOULDBLOCK &&
+                  flock(fd, LOCK_UN) == 0 && flock(fd2, LOCK_SH | LOCK_NB) == 0 && flock(fd, LOCK_SH | LOCK_NB) == 0 &&
+                  flock(fd, LOCK_EX | LOCK_NB) == -1 && close(fd2) == 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;
+    check("flock", lock_ok);
+    char full[4096];
+    check("realpath", realpath("./chello-io.bin", full) == full && strcmp(full, "/chello-io.bin") == 0 && realpath("chello-none.bin", full) == NULL && errno == ENOENT);
+    // dlopen: a missing library is refused with a reason, once (stdhello loads a real one).
+    void *missing_library = dlopen("chello-none.so", RTLD_NOW);
+    const char *why = dlerror();
+    check("dlopen of a missing library", missing_library == NULL && why != NULL && strstr(why, "chello-none.so") != NULL && dlerror() == NULL);
     close(fd);
 
     /* mmap of a file, emulated in the library: private copies, shared writes back. */
@@ -177,11 +198,15 @@ int main(int argc, char **argv) {
     unlink("chello-io.bin");
     FD_ZERO(&rd); FD_SET(0, &rd);
     struct timeval brief = { 0, 50000 };
-    struct timeval t0, t1;
-    gettimeofday(&t0, NULL);
+    // Time the wait on the monotonic clock: the wall clock steps when the network
+    // sets civil time, which made this check fail now and then (docs/ci/FLAKES.md).
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     int sel = select(1, &rd, NULL, NULL, &brief);
-    gettimeofday(&t1, NULL);
-    long waited = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long waited = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    if (!(sel == 0 && !FD_ISSET(0, &rd) && waited >= 40 && waited < 5000))
+        printf("select: sel=%d stdin=%d waited_ms=%ld\n", sel, FD_ISSET(0, &rd) ? 1 : 0, waited);
     check("select times out", sel == 0 && !FD_ISSET(0, &rd) && waited >= 40 && waited < 5000);
 
     int nums[100];
@@ -252,6 +277,42 @@ int main(int argc, char **argv) {
     check("gethostbyname", he && he->h_addrtype == AF_INET && he->h_length == 4 && he->h_addr_list[0] &&
           memcmp(he->h_addr_list[0], &sin.sin_addr, 4) == 0 && he->h_addr_list[1] == NULL);
     struct timeval tv;
+    // Folder descriptors name the folder itself: openat and its family walk down from it.
+    {
+        struct stat hs;
+        char hb[16] = {0};
+        mkdir("chello-held", 0755);
+        mkdir("chello-held/a", 0755);
+        int d = open("chello-held/a", O_RDONLY | O_DIRECTORY);
+        int f = openat(d, "note.txt", O_WRONLY | O_CREAT | O_EXCL, 0644);
+        check("openat creates once", d >= 0 && f >= 0 && openat(d, "note.txt", O_WRONLY | O_CREAT | O_EXCL, 0644) == -1 && errno == EEXIST);
+        int moved = rename("chello-held/a", "chello-held/b") == 0 && mkdir("chello-held/a", 0755) == 0;
+        int wrote = write(f, "held", 4) == 4 && mkdirat(d, "sub", 0755) == 0;
+        check("a folder descriptor follows its rename", moved && wrote && stat("chello-held/b/note.txt", &hs) == 0 && hs.st_size == 4
+            && stat("chello-held/b/sub", &hs) == 0 && S_ISDIR(hs.st_mode) && stat("chello-held/a/note.txt", &hs) == -1);
+        check("fstatat and fstat of a folder", fstatat(d, "note.txt", &hs, 0) == 0 && S_ISREG(hs.st_mode) && hs.st_size == 4
+            && fstat(d, &hs) == 0 && S_ISDIR(hs.st_mode) && fstatat(d, "none", &hs, 0) == -1 && errno == ENOENT);
+        check("no way out of a folder descriptor", openat(d, "../a", O_RDONLY | O_DIRECTORY) == -1 && errno == EACCES
+            && openat(d, "sub/../../a", O_RDONLY | O_DIRECTORY) == -1 && unlinkat(d, "../b", AT_REMOVEDIR) == -1
+            && fstatat(d, "sub/../note.txt", &hs, 0) == 0);
+        int d2 = open("chello-held/a", O_RDONLY | O_DIRECTORY);
+        int r = renameat(d, "note.txt", d2, "moved.txt");
+        int back = openat(d2, "moved.txt", O_RDONLY);
+        check("renameat between folder descriptors", r == 0 && back >= 0 && read(back, hb, sizeof hb - 1) == 4 && strcmp(hb, "held") == 0
+            && fstatat(d, "note.txt", &hs, 0) == -1);
+        close(back);
+        int seen = 0;
+        DIR *list = fdopendir(dup(d));
+        for (struct dirent *e; list && (e = readdir(list));) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) seen += strcmp(e->d_name, "sub") == 0 ? 1 : 10;
+        if (list) closedir(list);
+        check("fdopendir lists the folder held", seen == 1);
+        check("unlinkat tells files from folders", unlinkat(d, "sub", 0) == -1 && unlinkat(d2, "moved.txt", AT_REMOVEDIR) == -1
+            && unlinkat(d, "sub", AT_REMOVEDIR) == 0 && unlinkat(d2, "moved.txt", 0) == 0);
+        check("a removed folder is gone for its descriptor", rmdir("chello-held/b") == 0 && mkdirat(d, "late", 0755) == -1
+            && openat(AT_FDCWD, "chello-held/a", O_RDONLY | O_DIRECTORY) >= 0);
+        close(f); close(d); close(d2);
+        rmdir("chello-held/a"); rmdir("chello-held");
+    }
     check("gettimeofday", gettimeofday(&tv, NULL) == 0 && tv.tv_sec > 1767225600);
     int net = argc >= 4 && strcmp(argv[1], "net") == 0;
     if (!net) {

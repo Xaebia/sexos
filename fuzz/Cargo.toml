@@ -61,6 +61,30 @@ sex-collar = { path = "../crates/sex-collar" }
 sex-js = { path = "../crates/sex-js" }
 sex-arch-aarch64 = { path = "../crates/sex-arch-aarch64" }
 patchwork = { path = "../servers/patchwork" }
+sex-tls = { path = "../crates/sex-tls", features = ["open-web"] }
+sex-dtls = { path = "../crates/sex-dtls" }
+sex-srtp = { path = "../crates/sex-srtp" }
+sex-rtp = { path = "../crates/sex-rtp" }
+sex-sdp = { path = "../crates/sex-sdp" }
+sex-ice = { path = "../crates/sex-ice" }
+sex-wg = { path = "../crates/sex-wg" }
+sex-dav = { path = "../crates/sex-dav" }
+rand_chacha = { version = "=0.3.1", default-features = false }
+rand_core = { version = "=0.6.4", default-features = false }
+p256 = { version = "=0.13.2", default-features = false, features = ["arithmetic", "expose-field"] }
+# Pin filetime < 0.2.30 to remain compatible with rust-toolchain.toml (nightly-2026-07-22).
+filetime = "=0.2.29"
+sex-canvas = { path = "../crates/sex-canvas" }
+sex-gl = { path = "../crates/sex-gl" }
+sex-webaudio = { path = "../crates/sex-webaudio" }
+sex-codecs = { path = "../crates/sex-codecs", default-features = false, features = ["std"] }
+sex-web = { path = "../crates/sex-web" }
+sexgate-core = { path = "../crates/sexgate-core" }
+sxp-ns = { git = "https://github.com/xirtus/x9", rev = "a50f75ae7755ea3c459429c7b0dc789a4c6e0aae" }
+xsh = { git = "https://github.com/xirtus/x9", rev = "a50f75ae7755ea3c459429c7b0dc789a4c6e0aae" }
+sex-l10n = { path = "../crates/sex-l10n" }
+sex-program-rules = { path = "../crates/sex-program-rules" }
+sex-pdx = { path = "../crates/sex-pdx" }
 
 [[bin]]
 name = "fuzz_archive"
@@ -261,6 +285,73 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_tls"
+path = "fuzz_targets/fuzz_tls.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_dtls"
+path = "fuzz_targets/fuzz_dtls.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_srtp"
+path = "fuzz_targets/fuzz_srtp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_rtp"
+path = "fuzz_targets/fuzz_rtp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_sdp"
+path = "fuzz_targets/fuzz_sdp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_ice"
+path = "fuzz_targets/fuzz_ice.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_wg"
+path = "fuzz_targets/fuzz_wg.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_ssh"
+path = "fuzz_targets/fuzz_ssh.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_dav"
+path = "fuzz_targets/fuzz_dav.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_wifi_eapol_sae"
+path = "fuzz_targets/fuzz_wifi_eapol_sae.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bt_hci_l2cap"
+path = "fuzz_targets/fuzz_bt_hci_l2cap.rs"
+test = false
+doc = false
+
+
+[[bin]]
 name = "fuzz_splicy_scarlet"
 path = "fuzz_targets/fuzz_splicy_scarlet.rs"
 test = false
@@ -269,12 +360,6 @@ doc = false
 [[bin]]
 name = "fuzz_splicy_track_dub"
 path = "fuzz_targets/fuzz_splicy_track_dub.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "fuzz_ssh"
-path = "fuzz_targets/fuzz_ssh.rs"
 test = false
 doc = false
 
@@ -347,5 +432,119 @@ doc = false
 [[bin]]
 name = "fuzz_http_cache_cors_csp_tls"
 path = "fuzz_targets/fuzz_http_cache_cors_csp_tls.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_css_container_xr"
+path = "fuzz_targets/fuzz_css_container_xr.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_html5_flex_stacking_css4"
+path = "fuzz_targets/fuzz_html5_flex_stacking_css4.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_html_a11y_tree"
+path = "fuzz_targets/fuzz_html_a11y_tree.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_wgsl_webgl2_threejs_svg2"
+path = "fuzz_targets/fuzz_wgsl_webgl2_threejs_svg2.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_4k60_eme_webrtc_h264_vp9"
+path = "fuzz_targets/fuzz_4k60_eme_webrtc_h264_vp9.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_oopif_spa_shields_oauth"
+path = "fuzz_targets/fuzz_oopif_spa_shields_oauth.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_pwa_sxui"
+path = "fuzz_targets/fuzz_pwa_sxui.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_reader_downloads"
+path = "fuzz_targets/fuzz_reader_downloads.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_web_autofill_shields"
+path = "fuzz_targets/fuzz_web_autofill_shields.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_web_blocker"
+path = "fuzz_targets/fuzz_web_blocker.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_web_cache"
+path = "fuzz_targets/fuzz_web_cache.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_webrtc_webauthn"
+path = "fuzz_targets/fuzz_webrtc_webauthn.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_yt_mse"
+path = "fuzz_targets/fuzz_yt_mse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_copilot_devtools_collar_perms"
+path = "fuzz_targets/fuzz_copilot_devtools_collar_perms.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_sexgate_sftp"
+path = "fuzz_targets/fuzz_sexgate_sftp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_sexgate_x9"
+path = "fuzz_targets/fuzz_sexgate_x9.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_sexgate_shell"
+path = "fuzz_targets/fuzz_sexgate_shell.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_l10n_ftl"
+path = "fuzz_targets/fuzz_l10n_ftl.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_program_rules"
+path = "fuzz_targets/fuzz_program_rules.rs"
 test = false
 doc = false

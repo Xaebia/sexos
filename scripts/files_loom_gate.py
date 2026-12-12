@@ -10,7 +10,8 @@ stick:
 3. browses into `host.tar.gz`, made by another program;
 4. renames the files in `ren` by the mask `pic_[C:2]` (Ctrl+Shift+R), takes it back with
    Ctrl+Z, and renames again;
-5. rates the first renamed file 3 stars (Ctrl+3) and tags it (Ctrl+Shift+G);
+5. rates the first renamed file 3 stars (Ctrl+3) and tags it (Ctrl+Shift+G); then the Menu
+   key opens its right-click menu (Ruffle), where Rating > 5 Stars is chosen by keys;
 6. closes, starts again: the rating and tag are read back from `.loom-meta`; Ctrl+Shift+D
    finds the three duplicated files, Ctrl+U maps the disk usage;
 7. on a second stick, browses a CD image made by xorriso (Enter), copies a file and a
@@ -153,7 +154,7 @@ def main():
  E=re.escape
  def open_files(where='/media/LOOM',command=None):
   s=len(t());line(command or 'loom '+where);m=g['wait'](r'\[shell.program.launch\] target=(\d+) task=(\d+) surface=(\d+)',s,60)
-  g['wait'](rf'\[files.app.list\] dir={E(where)} count=\d+',s,60);g['wait'](rf'\[display.text.committed\] target={m[1]} ',s,60);time.sleep(1)
+  g['wait'](rf'\[files.app.list\] dir={E(where)} count=\d+',s,60);g['wait'](rf'\[display.app.pixels\] target={m[1]} ',s,60);time.sleep(1)
   g['focus'](int(m[3]));time.sleep(.5);return s
  result={}
  try:
@@ -181,7 +182,7 @@ def main():
   m=step(lambda:cs('x'),r'\[files.app.archive.extracted\] archive=/media/LOOM/docs.zip member=\* to=(/media/LOOM/[^\n]*?) files=(\d+) bytes=(\d+)',180)
   assert m[1]=='/media/LOOM/docs (extracted)' and int(m[2])==3 and int(m[3])==sum(map(len,CONTENT.values())),m[0]
   # 2. Compare docs with what came out of the zip.
-  step(lambda:q.key('home'),r'\[display.text.committed\]',10)
+  step(lambda:q.key('home'),r'\[display.app.pixels\]',10)
   step(lambda:q.key('ret'),r'\[files.app.list\] dir=/media/LOOM/docs count=3\b')
   cs('c');time.sleep(.5);keys('/media/LOOM/docs (extracted)/docs')
   m=step(lambda:q.key('ret'),r'\[files.app.compare\] here=/media/LOOM/docs there=/media/LOOM/docs \(extracted\)/docs rows=(\d+) same=(\d+) differs=(\d+) here_only=(\d+) there_only=(\d+)',120)
@@ -189,12 +190,12 @@ def main():
   time.sleep(1);q.cmd('screendump',{'filename':str(a.out/'compare.ppm')})
   # 3. A tar.gz made by another program browses too (the last row of the top).
   step(lambda:q.key('backspace'),r'\[files.app.list\] dir=/media/LOOM count=5\b')
-  step(lambda:q.key('end'),r'\[display.text.committed\]',10)
+  step(lambda:q.key('end'),r'\[display.app.pixels\]',10)
   m=step(lambda:q.key('ret'),r'\[files.app.archive.opened\] path=/media/LOOM/host.tar.gz format=TarGz entries=(\d+)')
   g['wait'](r'\[files.app.archive.list\] archive=/media/LOOM/host.tar.gz dir=/ count=2\b',0,10)
   step(lambda:q.key('esc'),r'\[files.app.archive.left\] path=/media/LOOM/host.tar.gz')
   # 4. Batch rename in ren (third folder), undo, and again.
-  step(lambda:q.key('home'),r'\[display.text.committed\]',10)
+  step(lambda:q.key('home'),r'\[display.app.pixels\]',10)
   q.key('down');time.sleep(.3);q.key('down');time.sleep(.3)
   step(lambda:q.key('ret'),r'\[files.app.list\] dir=/media/LOOM/ren count=3\b')
   for n in (1,2):
@@ -206,11 +207,24 @@ def main():
    g['wait'](r'\[files.app.renamed.file\] from=one.txt to=pic_01.txt',0,5)
    if n==1:step(lambda:ctrl('z'),r'\[files.app.undone\]');g['wait'](r'\[files.app.list\] dir=/media/LOOM/ren count=3\b',0,10)
   # 5. Rate and tag the first file.
-  step(lambda:q.key('home'),r'\[display.text.committed\]',10)
+  step(lambda:q.key('home'),r'\[display.app.pixels\]',10)
   step(lambda:ctrl('3'),r'\[files.app.meta.rated\] path=ren/pic_01.txt stars=3')
   cs('g');time.sleep(.5);keys('holiday')
   step(lambda:q.key('ret'),r'\[files.app.meta.tagged\] path=ren/pic_01.txt tags=holiday')
   g['wait'](r'\[files.app.meta.saved\] records=1',0,10)
+  # 5b. The same by the system's right-click menu (Ruffle): the Menu key opens the
+  # file's menu; R, R light Rename then Rating; Right opens its submenu; Enter takes
+  # its first row, 5 Stars. Then Ctrl+3 again, as step 6 expects.
+  m=step(lambda:q.key('compose'),r'\[files.app.menu\] shown=1 kind=item rows=(\d+) keyboard=1')
+  g['wait'](r'\[display.ruffle.draw\] depth=1 lit=-?\d+ ',0,30)
+  time.sleep(1);q.cmd('screendump',{'filename':str(a.out/'menu.ppm')})
+  step(lambda:q.key('r'),r'\[display.ruffle.draw\] depth=1 lit=7 ',30)
+  step(lambda:q.key('r'),r'\[display.ruffle.draw\] depth=1 lit=10 ',30)
+  step(lambda:q.key('right'),r'\[display.ruffle.draw\] depth=2 ',30)
+  time.sleep(.5);q.cmd('screendump',{'filename':str(a.out/'menu-rating.ppm')})
+  step(lambda:q.key('ret'),r'\[files.app.meta.rated\] path=ren/pic_01.txt stars=5')
+  g['wait'](r'\[files.app.menu\] chose=\d+ cmd=Rate\(5\)',0,10)
+  step(lambda:ctrl('3'),r'\[files.app.meta.rated\] path=ren/pic_01.txt stars=3')
   time.sleep(1);q.cmd('screendump',{'filename':str(a.out/'rated.ppm')})
   step(lambda:q.key('f11'),r'\[files.app.closed\]');time.sleep(1)
   # 6. Again: the rating is still there; duplicates and the usage map.
@@ -238,7 +252,7 @@ def main():
   g['wait'](r'\[files\.media\.mounted\] name=IMGS format=FAT32 [^\n]*source=usb',s,120)
   s=open_files('/media/IMGS')
   g['wait'](rf'\[files.app.list\] dir=/media/IMGS count={2+bool(srv)}\b',s,10)
-  step(lambda:q.key('home'),r'\[display.text.committed\]',10)
+  step(lambda:q.key('home'),r'\[display.app.pixels\]',10)
   step(lambda:q.key('ret'),r'\[files.app.image.opened\] path=/media/IMGS/cd.iso kind=ISO 9660 CD image partitions=0')
   g['wait'](r'\[files.app.image.list\] image=/media/IMGS/cd.iso dir=/ count=2\b',0,10)
   step(lambda:q.key('ret'),r'\[files.app.image.list\] image=/media/IMGS/cd.iso dir=notes count=1\b')
@@ -255,7 +269,7 @@ def main():
   assert int(m[1])==2 and int(m[2])==sum(map(len,ISO.values())),m[0]
   # The GPT disk: cd/ big.bin cd.iso gptdisk readme.txt.
   g['wait'](rf'\[files.app.list\] dir=/media/IMGS count={5+bool(srv)}\b',0,10)
-  step(lambda:q.key('home'),r'\[display.text.committed\]',10)
+  step(lambda:q.key('home'),r'\[display.app.pixels\]',10)
   for _ in range(3):q.key('down');time.sleep(.3)
   step(lambda:q.key('ret'),r'\[files.app.image.opened\] path=/media/IMGS/gptdisk kind=raw disk image partitions=3')
   m=g['wait'](r'\[files.app.image.partition\] index=1 fs=FAT32 offset=1048576 bytes=35651584 name=(1 · FAT32 · EFI System[^\n]* · 34 MiB)\n',0,10);result['p1']=m[1]
@@ -282,7 +296,7 @@ def main():
   # 8. An SFTP place, with the network given at launch.
   if srv:
    s=open_files('/media/IMGS','run +net loom @/media/IMGS')
-   step(lambda:q.key('end'),r'\[display.text.committed\]',10)
+   step(lambda:q.key('end'),r'\[display.app.pixels\]',10)
    ctrl('c');time.sleep(.5)
    step(lambda:cs('p'),r'\[files.app.places.list\] place=- dir=/ count=3\b')
    q.key('ret');time.sleep(.5)

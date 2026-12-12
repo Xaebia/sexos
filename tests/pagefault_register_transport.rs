@@ -4,13 +4,14 @@ extern crate self as sex_pdx;
 #[path = "../kernel/src/ipc/pagefault.rs"] mod kernel_pagefault;
 #[path = "../crates/sex-pdx/src/pagefault.rs"] pub mod pagefault;
 #[path = "../crates/sex-pdx/src/paging.rs"] pub mod paging;
-#[path = "../kernel/src/task_ownership.rs"] pub mod ownership;
-#[path = "../kernel/src/fault_transaction.rs"] pub mod fault_transaction;
+#[path = "../crates/sex-kernel-rules/src/task_ownership.rs"] pub mod ownership;
+#[path = "../crates/sex-kernel-rules/src/fault_transaction.rs"] pub mod fault_transaction;
 /// Denim's half of the route (kernel `denim` and `sex_pdx::denim` share this crate root).
 mod denim {
  pub const DENIM_PD:u32=51;
  thread_local!{pub static HOLDS:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};pub static NOTICES:std::cell::RefCell<Vec<(u32,u64,u64)>>=const{std::cell::RefCell::new(Vec::new())};}
  pub fn holds(_:u32,_:u64)->bool{HOLDS.with(|h|h.get())}
+ pub fn logged(_:usize)->bool{true}
  pub fn notify(target:u32,page:u64,token:u64)->Result<(),u64>{NOTICES.with(|n|n.borrow_mut().push((target,page,token)));Ok(())}
 }
 /// The row's workers (none unless a test adds one).

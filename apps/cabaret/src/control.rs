@@ -20,6 +20,10 @@ use cabaret_proto::obs_ws::{
     compute_obs_auth, status_code, ObsFilterInfo, ObsInputInfo, ObsMessage, ObsRequest,
     ObsResponse, ObsResponseData, ObsSceneInfo, ObsSceneItemInfo, OBS_WS_RPC_VERSION,
 };
+use cabaret_proto::sasos_ring::{
+    ControlTransportMode, SasosControlCommand, SasosControlEndpoint, SasosControlError,
+    SasosControlReply,
+};
 use cabaret_proto::script_rpc::{execute_batch_atomic, ScriptAction, ScriptRpcMessage};
 use cabaret_proto::streamdeck::StreamDeckEvent;
 
@@ -902,6 +906,179 @@ pub fn dispatch_streamdeck_event(
     }
 }
 
+/// Dispatches one decoded [`SasosControlCommand`] directly against `studio`.
+pub fn dispatch_sasos_command(
+    studio: &mut CabaretStudio,
+    cmd: &SasosControlCommand,
+) -> SasosControlReply {
+    match cmd {
+        SasosControlCommand::Obs(req) => {
+            SasosControlReply::Obs(dispatch_obs_request(studio, req))
+        }
+        SasosControlCommand::ScriptBatch {
+            batch_id,
+            atomic,
+            actions,
+        } => SasosControlReply::ScriptBatchResult(dispatch_script_batch(
+            studio, batch_id, *atomic, actions,
+        )),
+        SasosControlCommand::PresentationNextStep => {
+            let advanced = studio.presentation_next_step();
+            let (si, st, bi, bt) = studio.presentation.state();
+            SasosControlReply::PresentationState {
+                slide_index: si as u32,
+                total_slides: st as u32,
+                step_index: bi as u32,
+                total_steps: bt as u32,
+                advanced,
+            }
+        }
+        SasosControlCommand::PresentationPrevStep => {
+            let advanced = studio.presentation_prev_step();
+            let (si, st, bi, bt) = studio.presentation.state();
+            SasosControlReply::PresentationState {
+                slide_index: si as u32,
+                total_slides: st as u32,
+                step_index: bi as u32,
+                total_steps: bt as u32,
+                advanced,
+            }
+        }
+        SasosControlCommand::PresentationGetState => {
+            let (si, st, bi, bt) = studio.presentation.state();
+            SasosControlReply::PresentationState {
+                slide_index: si as u32,
+                total_slides: st as u32,
+                step_index: bi as u32,
+                total_steps: bt as u32,
+                advanced: true,
+            }
+        }
+    }
+}
+
+/// Drains all pending requests from an external [`SasosControlEndpoint`], executes them
+/// against `studio`, and publishes replies onto the completion ring.
+pub fn drain_sasos_control_endpoint(
+    studio: &mut CabaretStudio,
+    endpoint: &mut SasosControlEndpoint,
+) -> usize {
+    let mut processed = 0usize;
+    while let Ok(Some((desc, cmd))) = endpoint.poll_request() {
+        let reply = dispatch_sasos_command(studio, &cmd);
+        let push_res = match &reply {
+            SasosControlReply::Obs(resp) => {
+                endpoint.submit_obs_response(desc.correlation_id, resp)
+            }
+            SasosControlReply::ScriptBatchResult(msg) => {
+                endpoint.submit_script_batch_result(desc.correlation_id, msg)
+            }
+            SasosControlReply::PresentationState {
+                slide_index,
+                total_slides,
+                step_index,
+                total_steps,
+                advanced,
+            } => endpoint.submit_presentation_state(
+                desc.correlation_id,
+                *slide_index,
+                *total_slides,
+                *step_index,
+                *total_steps,
+                *advanced,
+            ),
+        };
+        if push_res.is_ok() {
+            processed += 1;
+        }
+    }
+    processed
+}
+
+/// Drains all pending same-host control descriptors from `studio.sasos_control`.
+pub fn drain_sasos_control_ring(studio: &mut CabaretStudio) -> usize {
+    let mut pending = Vec::new();
+    while let Ok(Some((desc, cmd))) = studio.sasos_control.poll_request() {
+        pending.push((desc.correlation_id, cmd));
+    }
+    let mut processed = 0usize;
+    for (corr_id, cmd) in pending {
+        let reply = dispatch_sasos_command(studio, &cmd);
+        let push_res = match &reply {
+            SasosControlReply::Obs(resp) => studio
+                .sasos_control
+                .submit_obs_response(corr_id, resp),
+            SasosControlReply::ScriptBatchResult(msg) => studio
+                .sasos_control
+                .submit_script_batch_result(corr_id, msg),
+            SasosControlReply::PresentationState {
+                slide_index,
+                total_slides,
+                step_index,
+                total_steps,
+                advanced,
+            } => studio.sasos_control.submit_presentation_state(
+                corr_id,
+                *slide_index,
+                *total_slides,
+                *step_index,
+                *total_steps,
+                *advanced,
+            ),
+        };
+        if push_res.is_ok() {
+            processed += 1;
+        }
+    }
+    processed
+}
+
+/// Round-trips an [`ObsRequest`] through the preferred same-host SASOS control ring.
+pub fn execute_obs_via_sasos_ring(
+    studio: &mut CabaretStudio,
+    correlation_id: u64,
+    req: &ObsRequest,
+) -> Result<ObsResponse, SasosControlError> {
+    studio
+        .sasos_control
+        .submit_obs_request(correlation_id, req)?;
+    let _ = drain_sasos_control_ring(studio);
+    while let Some((desc, reply)) = studio.sasos_control.poll_response()? {
+        if desc.correlation_id == correlation_id {
+            if let SasosControlReply::Obs(resp) = reply {
+                return Ok(resp);
+            }
+        }
+    }
+    Err(SasosControlError::InvalidPayload(String::from(
+        "missing SASOS OBS completion",
+    )))
+}
+
+/// Round-trips a `cabaret-ops` batch through the SASOS control ring (zero stdio pipes).
+pub fn execute_script_batch_via_sasos_ring(
+    studio: &mut CabaretStudio,
+    correlation_id: u64,
+    batch_id: &str,
+    atomic: bool,
+    actions: &[ScriptAction],
+) -> Result<ScriptRpcMessage, SasosControlError> {
+    studio
+        .sasos_control
+        .submit_script_batch(correlation_id, batch_id, atomic, actions)?;
+    let _ = drain_sasos_control_ring(studio);
+    while let Some((desc, reply)) = studio.sasos_control.poll_response()? {
+        if desc.correlation_id == correlation_id {
+            if let SasosControlReply::ScriptBatchResult(msg) = reply {
+                return Ok(msg);
+            }
+        }
+    }
+    Err(SasosControlError::InvalidPayload(String::from(
+        "missing SASOS script batch completion",
+    )))
+}
+
 /// Executes an out-of-process `cabaret-ops` script batch atomically with snapshot rollback.
 pub fn dispatch_script_batch(
     studio: &mut CabaretStudio,
@@ -1055,7 +1232,14 @@ pub fn run_cli_args(studio: &mut CabaretStudio, args: &[&str]) -> CliOutput {
         }
         CliCommand::Ctl { action, args } => match ctl_to_obs_request(&action, &args) {
             Ok(req) => {
-                let resp = dispatch_obs_request(studio, &req);
+                let resp = match studio.control_transport {
+                    ControlTransportMode::SasosRing => execute_obs_via_sasos_ring(studio, 1, &req)
+                        .unwrap_or_else(|_| dispatch_obs_request(studio, &req)),
+                    ControlTransportMode::ObsWebSocket4455
+                    | ControlTransportMode::ScriptLineRpcPipe => {
+                        dispatch_obs_request(studio, &req)
+                    }
+                };
                 let out = JsonVal::obj()
                     .with("requestType", resp.request_type.as_str())
                     .with("ok", resp.status.result)
@@ -1123,7 +1307,16 @@ fn apply_cli_payload(studio: &mut CabaretStudio, payload: &JsonVal) -> CliOutput
                 Err(e) => return CliOutput::err(format!("{e}"), 2),
             }
         }
-        let batch_res = dispatch_script_batch(studio, "cli-apply", true, &parsed);
+        let batch_res = match studio.control_transport {
+            ControlTransportMode::SasosRing => {
+                execute_script_batch_via_sasos_ring(studio, 1, "cli-apply", true, &parsed)
+                    .unwrap_or_else(|_| dispatch_script_batch(studio, "cli-apply", true, &parsed))
+            }
+            ControlTransportMode::ObsWebSocket4455
+            | ControlTransportMode::ScriptLineRpcPipe => {
+                dispatch_script_batch(studio, "cli-apply", true, &parsed)
+            }
+        };
         return CliOutput::ok(batch_res.to_json_val().to_json());
     }
     CliOutput::ok(build_status_json(studio).to_json())
@@ -1175,4 +1368,13 @@ pub fn build_status_json(studio: &CabaretStudio) -> JsonVal {
         .with("buildStep", step_idx as u64)
         .with("buildSteps", total_steps as u64)
         .with("hideSelfFromCapture", studio.capture_exclusion.cabaret_ui_hidden)
+        .with("controlTransport", studio.control_transport.as_str())
+        .with(
+            "presentationFrameSeq",
+            studio.presentation_frame_bank.current_sequence(),
+        )
+        .with(
+            "presentationFramePkuKey",
+            studio.presentation_frame_bank.pku_key() as u64,
+        )
 }

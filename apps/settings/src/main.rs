@@ -14,6 +14,7 @@ mod a11y_settings;
 mod about;
 mod candy_gui;
 mod facts;
+mod l10n;
 mod grants;
 mod model;
 mod os_migrator;
@@ -66,7 +67,25 @@ fn load() -> (Config, u64) {
 
 /// The Privacy page's program rows, from Files. Files lets this program, and no other,
 /// list grants and change the person's answers (`sex_pdx::package`).
+fn load_app_perms(window: &mut Window, gui: &mut GuiState) {
+    let mut buf = [0u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+    gui.app_perms = match sex_app::files::read(window, sex_pdx::app_permissions::CONFIG_PATH_AT, &mut buf) {
+        Ok(n) => sex_pdx::app_permissions::PermissionTable::parse(&buf[..n]),
+        Err(_) => sex_pdx::app_permissions::PermissionTable::new(),
+    };
+}
+
+fn save_app_perms(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &str) {
+    let mut buf = [0u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+    let n = gui.app_perms.serialize(&mut buf);
+    match sex_app::files::write(window, sex_pdx::app_permissions::CONFIG_PATH_AT, &buf[..n]) {
+        Ok(()) => m.say(notice),
+        Err(_) => m.say("Could not save Spotlight app permissions."),
+    }
+}
+
 fn load_grants(window: &mut Window, m: &mut Model, gui: &mut GuiState, rows: &mut [grants::Row; grants::ROWS_MAX]) -> usize {
+    load_app_perms(window, gui);
     let (status, report) = sex_app::files::package(window, pkg::GRANTS, b"", 0);
     let n = if status == sex_pdx::fs::OK { grants::parse(&report, rows) } else { 0 };
     let defaults = [m.values.value(sex_config::id::FIRST_RUN_NETWORK), m.values.value(sex_config::id::FIRST_RUN_MICROPHONE)];
@@ -484,7 +503,7 @@ fn run_install_action(window: &mut Window, gui: &mut GuiState, m: &mut Model, go
             gui.install.set_report(&out[..n]);
             gui.install.plan_ready = !go;
             sex_pdx::serial_record!("[settings.install.run] go={} part={} bytes={}", go as u8, offset, n);
-            m.say(if go { "Install completed. Reboot to boot SexOS." } else { "Dry-run plan ready. Nothing written yet." });
+            m.say(if go { "Graft completed. Reboot to start SexOS." } else { "Dry-run plan ready. Nothing written yet." });
         }
         Err(e) => {
             gui.install.set_report(b"Graft request was refused by Files.");
@@ -676,6 +695,9 @@ fn show_setup(window: &mut Window, gui: &mut GuiState, s: &setup::Setup, status:
 }
 
 fn persist_setting(m: &mut Model, key_id: u16, value: i32, generation: &mut u64) -> bool {
+    if key_id == id::STARTUP && m.values.value(id::STARTUP_CUSTOMIZED) == 0 {
+        let _ = persist_setting(m, id::STARTUP_CUSTOMIZED, 1, generation);
+    }
     let result = settings::set(key_id, value);
     sex_pdx::serial_record!("[settings.set] key={} value={} status={}", key_id, value, result.err().unwrap_or(0));
     let ok = match result {
@@ -817,8 +839,95 @@ fn restore_run(window: &mut Window, gui: &mut GuiState) {
     load_backup(gui);
 }
 
+/// The Keychain card: entries (never values) and the three latest uses.
+fn load_keychain(gui: &mut GuiState) {
+    let k = &mut gui.keychain;
+    match sex_app::keychain::list_all() {
+        Ok(all) => {
+            k.available = true;
+            k.count = all.len().min(candy_gui::KEY_ROWS);
+            k.more = all.len() - k.count;
+            for (row, e) in k.rows.iter_mut().zip(all.iter()) {
+                row.name.set(e.item.name.as_bytes());
+                row.kind.set(e.item.kind.as_bytes());
+                row.sites.set(e.item.hosts.join(", ").as_bytes());
+                row.apps.set(e.programs.join(", ").as_bytes());
+                row.last_used = e.last_used;
+            }
+        }
+        Err(e) => { k.available = false; k.count = 0; k.more = 0; sex_pdx::serial_record!("[settings.keychain] list=fail status={}", e); }
+    }
+    k.uses_n = 0;
+    if let Ok(log) = sex_app::keychain::uses() {
+        for (when, program, name) in log.iter().rev().take(3) {
+            let mut t = [0u8; 24];
+            let n = candy_gui::civil_text(*when, &mut t);
+            let mut line = alloc::vec::Vec::with_capacity(96);
+            line.extend_from_slice(&t[..n]);
+            line.extend_from_slice(b"   ");
+            line.extend_from_slice(program.as_bytes());
+            line.extend_from_slice(" used ".as_bytes());
+            line.extend_from_slice(name.as_bytes());
+            k.uses[k.uses_n].set(&line);
+            k.uses_n += 1;
+        }
+    }
+    sex_pdx::serial_record!("[settings.keychain] available={} entries={} uses={}", k.available as u8, k.count + k.more, k.uses_n);
+}
+
+/// Adds the form's entry; the typed key is wiped whatever happens.
+fn keychain_add(gui: &mut GuiState) {
+    let k = &mut gui.keychain;
+    fn text(b: &[u8]) -> &str { core::str::from_utf8(b).unwrap_or("") }
+    let (kind, _) = candy_gui::KEY_KINDS[k.kind % candy_gui::KEY_KINDS.len()];
+    let r = sex_app::keychain::add(text(k.name.bytes()), kind, text(k.sites.bytes()), text(k.apps.bytes()), "", text(k.value.bytes()));
+    k.value.wipe();
+    match r {
+        Ok(()) => { k.clear_form(); k.note = b"Added. Only the apps and sites listed can use it."; k.note_bad = false; }
+        Err(sex_app::keychain::k::FULL) => { k.note = b"The keychain is full: prune a key first."; k.note_bad = true; }
+        Err(sex_app::keychain::k::INVALID) => { k.note = b"Check the name, the sites and the key: one of them can't be used."; k.note_bad = true; }
+        Err(_) => { k.note = b"The key could not be added."; k.note_bad = true; }
+    }
+    load_keychain(gui);
+}
+
+/// `tatami keychain NAME<TAB>SITES<TAB>APPS`: another app (Valentine adding a mail
+/// account) opens the Keychain form filled in, with the key field focused. The person
+/// types the key here, in Settings; the app that asked never sees it.
+fn keychain_from_args(window: &mut Window, m: &mut Model, gui: &mut GuiState) {
+    let mut buf = [0u8; sex_pdx::fs::ARGS_MAX];
+    let args = sex_app::files::args(window, &mut buf);
+    let Some(rest) = args.strip_prefix(b"keychain\t") else { return };
+    let mut f = rest.split(|c| *c == b'\t');
+    let (name, sites, apps) = (f.next().unwrap_or(b""), f.next().unwrap_or(b""), f.next().unwrap_or(b""));
+    if !leeloo_keychain::valid_name(name) { return; }
+    gui.view = SidebarView::Accounts;
+    sync_page_for_view(m, gui.view);
+    load_keychain(gui);
+    let k = &mut gui.keychain;
+    k.name.set(name);
+    k.sites.set(sites);
+    k.apps.set(apps);
+    k.value.wipe();
+    k.kind = candy_gui::KEY_KINDS.iter().position(|(w, _)| *w == "password").unwrap_or(0);
+    k.focus = Some(candy_gui::KeyField::Value);
+    k.note = b"Type the password, then Add. Only the apps listed may use it, and only with those servers.";
+    k.note_bad = false;
+    sex_pdx::serial_record!("[settings.keychain] prefill name_len={}", name.len());
+}
+
+fn keychain_prune(gui: &mut GuiState, row: usize) {
+    if row >= gui.keychain.count { return; }
+    let name = gui.keychain.rows[row].name;
+    let r = sex_app::keychain::prune(core::str::from_utf8(name.bytes()).unwrap_or(""));
+    gui.keychain.note = if r.is_ok() { b"Pruned. Apps can no longer use it." } else { b"The key could not be pruned." };
+    gui.keychain.note_bad = r.is_err();
+    load_keychain(gui);
+}
+
 fn load_account(gui: &mut GuiState) {
     load_backup(gui);
+    load_keychain(gui);
     let a = &mut gui.account;
     a.password_set = settings::password_set().unwrap_or(false);
     match settings::account(&mut a.name) {
@@ -913,6 +1022,22 @@ fn sync_page_for_view(m: &mut Model, v: SidebarView) {
     }
 }
 
+/// "Add Phone..." on the setup's account step: the typed name becomes the account (a
+/// phone's passkey is made for it), then the Wink sheet opens. The status line says what
+/// is missing instead.
+fn setup_add_phone(gui: &mut GuiState, s: &mut setup::Setup) -> &'static [u8] {
+    if s.name_len == 0 { s.focus(setup::Field::Name); return b"Type your name first, then add your phone."; }
+    let r = settings::set_account_name(s.name());
+    sex_pdx::serial_record!("[settings.setup] add_phone name_len={} status={}", s.name_len, match r { Ok(()) => 0, Err(e) => e });
+    if r.is_err() { return b"Your name could not be saved, so no phone can be added yet."; }
+    load_account(gui);
+    let name = core::str::from_utf8(&gui.account.name[..gui.account.name_len]).unwrap_or("Me");
+    let Some(session) = wink::Session::add_phone(wink::random::<16>(), name) else { return b"The code could not be made." };
+    gui.wink = Some(candy_gui::WinkSheet { code: session.code().clone(), shown: session.shown(), left: session.seconds_left() });
+    unsafe { *core::ptr::addr_of_mut!(WINK) = Some(session); }
+    b""
+}
+
 /// Saves what a setup step answered; false if Files did not take it.
 fn setup_out(out: setup::Out) -> bool {
     match out {
@@ -936,7 +1061,8 @@ fn setup_out(out: setup::Out) -> bool {
 /// window closes. Every choice is a click (or the keys: Up/Down, Tab, Enter, Esc).
 fn first_start(window: &mut Window) {
     let gui = unsafe { &mut *core::ptr::addr_of_mut!(GUI) };
-    let mut s = setup::Setup::new();
+    // A grafted system carries the language picked before the graft: setup speaks it.
+    let mut s = setup::Setup::suggesting(sex_app::settings::get(sex_config::id::LANGUAGE).unwrap_or(0));
     load_account(gui);
     if gui.account.exists { s.set_name(gui.account.name()); }
     let mut status: &[u8] = b"";
@@ -957,6 +1083,10 @@ fn first_start(window: &mut Window) {
                     continue;
                 }
             }
+        } else if gui.wink.is_some() {
+            // The phone sheet: one Wink step per turn, and the sheet redrawn as it moves.
+            if wink_poll(window, gui) { dirty = true; }
+            match window.next_within(wink::POLL_MS) { Some(e) => e, None => continue }
         } else if let Some(due) = hover_due {
             let now = sex_pdx::get_ticks();
             if now >= due { dirty = true; continue; }
@@ -985,12 +1115,16 @@ fn first_start(window: &mut Window) {
                             Some(UiAction::SetupSkip) => s.later(),
                             Some(UiAction::SetupFocus(f)) => { s.focus(match f { 0 => setup::Field::Name, 1 => setup::Field::Password, _ => setup::Field::Confirm }); continue; }
                             Some(UiAction::SetupGoto(i)) => { s.goto(i); continue; }
+                            Some(UiAction::WinkAddPhone) => { status = setup_add_phone(gui, &mut s); continue; }
+                            Some(UiAction::WinkClose) => { wink_close(window, gui); continue; }
                             _ => continue,
                         }
                     }
                     _ => continue,
                 }
             }
+            // The Wink sheet is open: Esc closes it, other keys wait.
+            Event::Key(key) if gui.wink.is_some() => { if key.code == ESC { wink_close(window, gui); } continue; }
             Event::Key(key) => {
                 status = b"";
                 match (sex_app::nav(key), key.code) {
@@ -1032,6 +1166,7 @@ pub extern "C" fn _start() -> ! {
     load_account(gui);
     let mut rows = [grants::Row::EMPTY; grants::ROWS_MAX];
     let mut hashing = false;
+    keychain_from_args(&mut window, &mut m, gui);
     sex_pdx::serial_record!("[settings.open] generation={}", generation);
     show(&mut window, &m, gui);
     // Pointer motion only marks the window stale; it is drawn once the queued
@@ -1147,7 +1282,8 @@ pub extern "C" fn _start() -> ! {
                         gui.pressed = hit;
                         let Some(act) = hit else {
                             let was_editing = core::mem::replace(&mut gui.account.editing, false)
-                                | core::mem::replace(&mut gui.account.restore_editing, false);
+                                | core::mem::replace(&mut gui.account.restore_editing, false)
+                                | gui.keychain.focus.take().is_some();
                             if was_editing | gui.updates.focused_field.take().is_some() | (gui.search_focused || gui.search_selected) {
                                 gui.search_focused = false;
                                 gui.search_selected = false;
@@ -1163,6 +1299,9 @@ pub extern "C" fn _start() -> ! {
                         }
                         if !matches!(act, UiAction::RestoreFocus | UiAction::RestoreRun) {
                             gui.account.restore_editing = false;
+                        }
+                        if !matches!(act, UiAction::KeychainFocus(_) | UiAction::KeychainKind | UiAction::KeychainAdd) {
+                            gui.keychain.focus = None;
                         }
                         if !matches!(act, UiAction::FocusSearch | UiAction::ClearSearch) {
                             gui.search_focused = false;
@@ -1246,7 +1385,11 @@ pub extern "C" fn _start() -> ! {
                                 }
                             }
                             UiAction::ToggleSetBit(kid, bit) => {
-                                let cur = m.values.value(kid);
+                                let cur = if kid == id::STARTUP {
+                                    m.values.effective_startup_mask()
+                                } else {
+                                    m.values.value(kid)
+                                };
                                 let next = cur ^ (1i32 << (bit as u32));
                                 persist_setting(&mut m, kid, next, &mut generation);
                             }
@@ -1307,6 +1450,51 @@ pub extern "C" fn _start() -> ! {
                                     load_grants(&mut window, &mut m, gui, &mut rows);
                                 }
                             }
+                            UiAction::ToggleAppNet(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        let next = !gui.app_perms.effective_network(name);
+                                        if gui.app_perms.set_net(name, next) {
+                                            save_app_perms(
+                                                &mut window,
+                                                &mut m,
+                                                gui,
+                                                if next {
+                                                    "Saved +net default for Spotlight launch (live immediately)."
+                                                } else {
+                                                    "Disabled +net for Spotlight launch (live immediately)."
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            UiAction::ResetAppNet(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        if gui.app_perms.clear_net(name) {
+                                            save_app_perms(
+                                                &mut window,
+                                                &mut m,
+                                                gui,
+                                                "Reset app to built-in Spotlight +net default.",
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             UiAction::StartPassword => {
                                 m.start_password();
                             }
@@ -1316,6 +1504,21 @@ pub extern "C" fn _start() -> ! {
                             UiAction::SaveAccountName => save_account_name(&mut m, gui),
                             UiAction::WinkAddPhone => wink_open(gui, &mut m),
                             UiAction::WinkClose => wink_close(&mut window, gui),
+                            UiAction::ResetCloseOverrides => {
+                                persist_setting(&mut m, id::CLOSE_KEEP, 0, &mut generation);
+                                persist_setting(&mut m, id::CLOSE_QUIT, 0, &mut generation);
+                                m.say("Reset all remembered close behaviors.");
+                            }
+                            UiAction::ResetCloseOverride(bit) => {
+                                if bit < 31 {
+                                    let mask = !(1i32 << (bit as u32));
+                                    let keep = m.values.value(id::CLOSE_KEEP) & mask;
+                                    let quit = m.values.value(id::CLOSE_QUIT) & mask;
+                                    persist_setting(&mut m, id::CLOSE_KEEP, keep, &mut generation);
+                                    persist_setting(&mut m, id::CLOSE_QUIT, quit, &mut generation);
+                                    m.say("Cleared remembered close behavior.");
+                                }
+                            }
                             UiAction::SetAvatarColour(c) => {
                                 let p = sex_config::account::Picture { colour: c, lips: gui.account.picture.lips };
                                 save_account_picture(&mut m, gui, p);
@@ -1343,6 +1546,10 @@ pub extern "C" fn _start() -> ! {
                             }
                             UiAction::RestoreFocus => gui.account.restore_editing = true,
                             UiAction::RestoreRun => restore_run(&mut window, gui),
+                            UiAction::KeychainFocus(field) => gui.keychain.focus = Some(field),
+                            UiAction::KeychainKind => gui.keychain.kind = (gui.keychain.kind + 1) % candy_gui::KEY_KINDS.len(),
+                            UiAction::KeychainAdd => keychain_add(gui),
+                            UiAction::KeychainPrune(row) => keychain_prune(gui, row),
                             UiAction::CancelPassword => {
                                 m.password_key(27);
                             }
@@ -1391,11 +1598,7 @@ pub extern "C" fn _start() -> ! {
                             UiAction::ToggleDotfilesAutoSync => {
                                 gui.updates.config.auto_sync = !gui.updates.config.auto_sync;
                                 sex_pdx::serial_record!("[settings.dotfiles.autosync] enabled={}", gui.updates.config.auto_sync as u8);
-                                m.say(if gui.updates.config.auto_sync {
-                                    "Dotfiles auto-sync enabled (click Save Config to persist)."
-                                } else {
-                                    "Dotfiles auto-sync disabled (click Save Config to persist)."
-                                });
+                                let _ = save_dotfiles_config(&mut window, gui, &mut m);
                             }
                             UiAction::WifiScan => {
                                 let _ = wifi_rpc(sex_pdx::wifi_status::SCAN, 0, 0);
@@ -1469,6 +1672,22 @@ pub extern "C" fn _start() -> ! {
                                 gui.wifi.type_char(c);
                             }
                         }
+                    }
+                    show(&mut window, &m, gui);
+                    continue;
+                }
+                // Typing in the Keychain card's form.
+                if let Some(field) = gui.keychain.focus {
+                    match key.code {
+                        ESC => gui.keychain.focus = None,
+                        TAB => gui.keychain.focus = Some(field.next()),
+                        BACKSPACE => gui.keychain.backspace(),
+                        // API keys are usually pasted: the first line of the clipboard.
+                        KEY_V if key.control => if let Ok(clip) = sex_app::clipboard::paste(&mut window) {
+                            for b in clip.bytes().take_while(|b| *b != b'\n' && *b != b'\r') { gui.keychain.type_char(b); }
+                        },
+                        ENTER => { if gui.keychain.ready() { keychain_add(gui); } else { gui.keychain.focus = Some(field.next()); } }
+                        _ => if let Some(c) = sex_app::typed(key) { gui.keychain.type_char(c); },
                     }
                     show(&mut window, &m, gui);
                     continue;

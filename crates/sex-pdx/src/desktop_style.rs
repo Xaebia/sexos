@@ -120,6 +120,8 @@ pub mod chrome {
     pub const UI_FONT: u32 = 13;
     pub const UI_LINE:u32=16;
     pub const RESIZE: u32 = 8;
+    /// Compact (borderless) frame border thickness in logical pixels (matches `chrome_candy::frame_border_px`).
+    pub const COMPACT_BORDER: u32 = 2;
     pub const OUTER_GAP: u32 = 8;
     pub const INNER_GAP: u32 = 6;
     pub const FLOAT_RADIUS: u32 = 12;
@@ -177,13 +179,24 @@ pub mod chrome {
         }
         /// Content and pointer mapping share the same bounded inset. Tiny
         /// frames have an empty body rather than wrapped/overlapping content.
+        ///
+        /// - `top_bar == true` (Classic bordered): 8px * scale resize rim + title bar.
+        /// - `top_bar == false` (Compact borderless): crisp 2px * scale border on all 4 edges.
+        pub const fn body_for_chrome(self, width: u32, height: u32, top_bar: bool) -> Rect {
+            let side = if top_bar { self.px(RESIZE) } else { self.px(COMPACT_BORDER) };
+            let x = if side < width { side } else { width };
+            let top = if top_bar { self.title().saturating_add(side) } else { side };
+            let y = if top < height { top } else { height };
+            Rect {
+                x,
+                y,
+                w: width.saturating_sub(side.saturating_mul(2)),
+                h: height.saturating_sub(top.saturating_add(side)),
+            }
+        }
+        /// Classic bordered body rect (equivalent to `body_for_chrome(width, height, true)`).
         pub const fn body(self, width: u32, height: u32) -> Rect {
-            let side=self.px(RESIZE);
-            let x=if side<width {side} else {width};
-            let top=self.title().saturating_add(side);
-            let y=if top<height {top} else {height};
-            Rect { x, y, w:width.saturating_sub(side.saturating_mul(2)),
-                h:height.saturating_sub(top.saturating_add(side)) }
+            self.body_for_chrome(width, height, true)
         }
         /// Close/minimize/zoom/float have equal disjoint targets. Callers must
         /// intersect with the actual frame before accepting a hit.
@@ -220,7 +233,7 @@ pub const fn native_label(surface:u64)->Option<&'static str>{
     use crate::app_catalog::App;
     match native_family(surface) {
         Some(App::Quil)=>Some("Quil"),
-        Some(App::Spindle)=>Some("Spindle"),
+        Some(App::Spindle)=>Some("Whorl"),
         Some(App::Browser)=>Some("Browser"),
         Some(App::Program)=>Some("Program"),
         None=>None,

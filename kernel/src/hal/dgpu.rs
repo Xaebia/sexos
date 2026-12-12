@@ -142,12 +142,13 @@ fn scan() -> Vec<Found> {
     out
 }
 
-pub fn powered_off(b: Bdf) -> bool { OFF.lock().iter().any(|o| !o.on && o.gpu.bus == b.bus && o.gpu.dev == b.dev) }
 
 /// BOOT: find discrete GPUs and park the ones nothing will drive in D3hot.
 /// `nvidia_driven`: the boot entry started `sexgpu-nv`, which boots NVIDIA GPUs
 /// itself; those stay powered for it.
 pub fn init(nvidia_driven: bool) {
+    // `CMDLINE=gpu=dormant`: the driver runs but waits to be woken, so the GPU starts parked.
+    let nvidia_driven = nvidia_driven && !crate::boot_option("gpu=dormant");
     let Some(hhdm) = crate::HHDM_REQUEST.response().map(|r| r.offset) else { return };
     let fb = crate::FB_REQUEST.response().and_then(|r| r.framebuffers().iter().next().map(|f| (f.address() as u64).wrapping_sub(hhdm)));
     let all = scan();
@@ -166,9 +167,6 @@ pub fn init(nvidia_driven: bool) {
             bus = up.bus;
         }
         if chain.is_empty() { serial_println!("[gpu.power] at={} action=keep reason=integrated", gpu); continue; }
-        if nvidia_driven && d.vendor == 0x10DE {
-            serial_println!("[gpu.power] at={} name=\"{}\" action=keep reason=driver service=sexgpu-nv", gpu, name); continue;
-        }
         if crate::safe_start() { serial_println!("[gpu.power] at={} action=keep reason=safe_start", gpu); continue; }
         let port = *chain.last().unwrap();
         if let Some(pa) = fb.filter(|pa| bridge_forwards(port, *pa)) {
@@ -177,8 +175,14 @@ pub fn init(nvidia_driven: bool) {
         let port_alone = (0..32u8).all(|dev| dev == gpu.dev || !exists(Bdf { bus: gpu.bus, dev, func: 0 }));
         let mut off = Off { gpu, vendor: d.vendor, device: d.device, chain, port, port_alone, port_d3: false,
             saved: Vec::new(), port_saved: None, cold: false, on: true };
-        prepare(&mut off);
-        serial_println!("[gpu.power] at={} name=\"{}\" action=off state=d3hot acpi=pending", gpu, name);
+        // A GPU its driver boots stays powered, recorded so its leases can change hands
+        // and its power can be cut once they are parked.
+        if nvidia_driven && d.vendor == 0x10DE {
+            serial_println!("[gpu.power] at={} name=\"{}\" action=keep reason=driver service=sexgpu-nv", gpu, name);
+        } else {
+            prepare(&mut off);
+            serial_println!("[gpu.power] at={} name=\"{}\" action=off state=d3hot acpi=pending", gpu, name);
+        }
         OFF.lock().push(off);
     }
 }
@@ -216,6 +220,12 @@ fn power_on(o: &mut Off) -> bool {
     true
 }
 
+/// The power group (index in the `FW_DGPU` list) a function on `bus` belongs to, and
+/// whether it is powered now.
+pub fn group(bus: u8) -> Option<(u8, bool)> {
+    OFF.lock().iter().enumerate().find(|(_, o)| o.gpu.bus == bus).map(|(i, o)| (i as u8, o.on))
+}
+
 fn pack(b: Bdf) -> u64 { w::bdf(b.bus, b.dev, b.func) as u64 }
 
 /// `FW_DGPU`, for the ACPI service (FIRMWARE right).
@@ -227,7 +237,8 @@ pub fn firmware_op(arg: u64, arg2: u64, arg3: u64) -> [u64; 5] {
         w::DGPU_INFO => {
             let mut words = [0u64; 2];
             for (i, b) in o.chain.iter().take(8).enumerate() { words[i / 4] |= pack(*b) << ((i % 4) * 16); }
-            [w::OK, pack(o.gpu) | (o.port_alone as u64) << 16 | (o.chain.len().min(8) as u64) << 20 | (o.vendor as u64) << 32,
+            let (enrolled, held) = crate::lease_handover::group_state(index as u8);
+            [w::OK, pack(o.gpu) | (o.port_alone as u64) << 16 | (o.on as u64) << 17 | (held as u64) << 18 | (enrolled as u64) << 19 | (o.chain.len().min(8) as u64) << 20 | (o.vendor as u64) << 32,
              words[0], words[1], o.device as u64]
         }
         w::DGPU_PORT_D3 if o.port_alone && !o.on => {
@@ -239,11 +250,20 @@ pub fn firmware_op(arg: u64, arg2: u64, arg3: u64) -> [u64; 5] {
         w::DGPU_DONE => { o.cold = arg2 > 0 && arg3 != 0; [w::OK, 0, 0, 0, 0] }
         w::DGPU_RESTORE if !o.on => {
             let on = power_on(o);
+            let generation = if on { crate::lease_handover::power_restored(index as u8) } else { 0 };
             let back = on && o.saved.iter().all(|(f, _)| pm_state(*f).map_or(true, |s| s == 0))
                 && o.saved.first().map_or(false, |(f, h)| rd(*f, 0x10) == h[4]);
-            [w::OK, on as u64, back as u64, 0, 0]
+            [w::OK, on as u64, back as u64, generation as u64, 0]
         }
-        w::DGPU_PREPARE if o.on => { prepare(o); [w::OK, 0, 0, 0, 0] }
+        // Admission for a power cut: refused while a driver holds a lease behind it.
+        w::DGPU_PREPARE if o.on => {
+            if !crate::lease_handover::power_cut(index as u8) {
+                serial_println!("[gpu.power] at={} action=prepare ok=0 reason=lease_held", o.gpu);
+                return [w::BUSY, 0, 0, 0, 0];
+            }
+            prepare(o);
+            [w::OK, 0, 0, 0, 0]
+        }
         _ => [w::INVALID, 0, 0, 0, 0],
     }
 }

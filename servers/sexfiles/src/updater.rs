@@ -145,7 +145,7 @@ fn esp_name(head: &[u8]) -> Option<&'static str> {
 
 fn esp_firmware(fs: &mut Fs<'static, crate::fs_service::Disk>, path: &[u8]) -> (u8, String) {
     let Some((mut disk, sys, _, _)) = installed() else {
-        return (w::DENIED, String::from("Not copied: this system was not started from an installed slot.\n"));
+        return (w::DENIED, String::from("Not copied: this system was not started from a grafted slot.\n"));
     };
     let st = match fs.open(path) { Ok(s) if s.kind != Kind::Dir => s, _ => return (w::DENIED, String::from("Not copied: the firmware file is not in the store (fetch it first).\n")) };
     let mut head = [0u8; 16];
@@ -266,6 +266,7 @@ pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mu
         .and_then(|s| if DiskFs::diskfs_block_sync() == 0 { Ok(s) } else { Err(Error::Io) });
     match result {
         Ok(target) => {
+            crate::fs_service::image_cache::clear();
             sex_pdx::serial_record!("[files.update.done] slot={:?} version={}", target, index.version);
             text.push_str(&format!("Version {} is in system slot {:?}. Reboot to try it: if it does not reach the desktop, the next start goes back to this system.\n", index.version, target));
             finish(w::OK, text, out)

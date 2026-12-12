@@ -28,6 +28,10 @@ use batik_core::ora::{read_ora, write_ora};
 use batik_core::png::encode_rgba_png;
 use batik_core::psd::{encode_psd, parse_psd};
 use batik_core::selection::{SelectionCombine, SelectionMask};
+use batik_core::tile_arena::{
+    ArenaError, CanvasTileArena, CowSaveDelta, CowSaveJournal, SealedScanoutSnapshot,
+    SealedScanoutView,
+};
 use batik_core::webp::encode_webp;
 
 pub mod ui_backend;
@@ -76,6 +80,7 @@ pub struct Batik {
     pub stroke_step: usize,
     pub pre_stroke_pixels: Option<Vec<u32>>,
     pub pre_stroke_mask: Option<Vec<u8>>,
+    pub stroke_dirty_rect: Option<Rect>,
     pub select_start: Option<(f32, f32)>,
     pub lasso_points: Vec<(i32, i32)>,
     pub ants_phase: usize,
@@ -178,6 +183,9 @@ pub struct Batik {
     pub canvas_h: usize,
     pub undo_actions: usize,
     pub cached_flatten: Vec<u32>,
+    pub tile_arena: CanvasTileArena,
+    pub scanout_snapshot: Option<SealedScanoutSnapshot>,
+    pub save_journal: CowSaveJournal,
 }
 
 impl Batik {
@@ -212,7 +220,10 @@ impl Batik {
 
         // Register commands and shortcuts
         for c in [
-            Command::new("batik.export-png", "Export PNG").shortcut("Ctrl+S"),
+            Command::new("batik.save", "Save").shortcut("Ctrl+S"),
+            Command::new("batik.save-as", "Save As\u{2026}").shortcut("Ctrl+Shift+S"),
+            Command::new("batik.open", "Open\u{2026}").shortcut("Ctrl+O"),
+            Command::new("batik.export-png", "Export PNG"),
             Command::new("batik.export-jpg", "Export JPEG"),
             Command::new("batik.export-webp", "Export WebP"),
             Command::new("batik.export-psd", "Export PSD"),
@@ -440,8 +451,11 @@ impl Batik {
         ui.set_layout(workspace, Layout::row().height(workspace_h));
 
         // Canvas container
-        let flat = doc.flatten().expect("initial flatten");
-        let canvas_id = ui.image(workspace, canvas_w, canvas_h, flat.pixels.clone());
+        let mut tile_arena = doc.to_tile_arena().expect("initial tile arena");
+        let mut initial_flat = vec![0u32; canvas_w * canvas_h];
+        let _ = tile_arena.copy_to_flat_buffer(&mut initial_flat);
+        let scanout_snapshot = tile_arena.seal_scanout_snapshot(1, 1).ok();
+        let canvas_id = ui.image(workspace, canvas_w, canvas_h, initial_flat.clone());
         ui.set_layout(
             canvas_id,
             Layout::default().width(canvas_w as f32).height(canvas_h as f32),
@@ -571,6 +585,7 @@ impl Batik {
             stroke_step: 0,
             pre_stroke_pixels: None,
             pre_stroke_mask: None,
+            stroke_dirty_rect: None,
             select_start: None,
             lasso_points: Vec::new(),
             ants_phase: 0,
@@ -648,47 +663,91 @@ impl Batik {
             canvas_w,
             canvas_h,
             undo_actions: 0,
-            cached_flatten: flat.pixels,
+            cached_flatten: initial_flat,
+            tile_arena,
+            scanout_snapshot,
+            save_journal: CowSaveJournal::new(),
         };
 
-        app.refresh_canvas(ui);
+        app.refresh_canvas_dirty(ui);
         app
     }
 
-    pub fn refresh_canvas(&mut self, ui: &mut Ui) {
-        if let Ok(flat) = self.doc.flatten() {
-            self.cached_flatten = flat.pixels.clone();
+    /// Marks `rect` dirty in the tile arena and composites only touched tiles into the
+    /// RO-sealed PKU scanout snapshot.
+    pub fn mark_rect_dirty(&mut self, rect: Rect) {
+        self.tile_arena.mark_rect_dirty(rect);
+    }
 
-            let mut display = flat.pixels;
-            if self.selection.is_active() {
-                let w = self.canvas_w;
-                let h = self.canvas_h;
-                for y in 0..h {
-                    let row = y * w;
-                    for x in 0..w {
-                        let s = self.selection.sample(x, y);
-                        if s >= 128 {
-                            let is_edge = (x == 0 || self.selection.sample(x - 1, y) < 128)
-                                || (x + 1 >= w || self.selection.sample(x + 1, y) < 128)
-                                || (y == 0 || self.selection.sample(x, y - 1) < 128)
-                                || (y + 1 >= h || self.selection.sample(x, y + 1) < 128);
-                            if is_edge {
-                                let ant = ((x + y + self.ants_phase) / 3) % 2;
-                                display[row + x] = if ant == 0 {
-                                    0xFF00_0000
-                                } else {
-                                    0xFFFF_FFFF
-                                };
-                            }
+    /// Returns the latest RO-sealed PKU scanout snapshot (0 RGBA buffer copies).
+    #[inline]
+    pub fn scanout_snapshot(&self) -> Option<&SealedScanoutSnapshot> {
+        self.scanout_snapshot.as_ref()
+    }
+
+    /// Opens a zero-copy read-only view onto the current scanout snapshot for `sexdisplay` / `sex-scene-gpu`.
+    pub fn open_scanout_view(&self, reader_pkru: u32) -> Result<SealedScanoutView<'_>, ArenaError> {
+        let snap = self
+            .scanout_snapshot
+            .as_ref()
+            .ok_or(ArenaError::Revoked)?;
+        snap.open_view(reader_pkru)
+    }
+
+    /// Commits an incremental CoW save delta to `save_journal` without full-file rewrites.
+    pub fn commit_incremental_save(&mut self) -> Result<CowSaveDelta, ArenaError> {
+        let delta = self.tile_arena.commit_save_delta();
+        let _ = self.save_journal.append_delta(&delta)?;
+        Ok(delta)
+    }
+
+    /// Re-composites ONLY dirty tiles in `tile_arena`, seals an RO PKU scanout snapshot,
+    /// and updates only those changed tiles in the UI buffer.
+    pub fn refresh_canvas_dirty(&mut self, ui: &mut Ui) {
+        let updated = self.doc.sync_tile_arena(&mut self.tile_arena).unwrap_or(0);
+        if updated > 0 || self.scanout_snapshot.is_none() || self.tile_arena.dirty_mask().any_dirty() {
+            if let Ok(snap) = self.tile_arena.seal_scanout_snapshot(1, 1) {
+                let _ = self
+                    .tile_arena
+                    .copy_masked_tiles_to_flat_buffer(snap.dirty_mask(), &mut self.cached_flatten);
+                self.scanout_snapshot = Some(snap);
+            }
+        }
+
+        let mut display = self.cached_flatten.clone();
+        if self.selection.is_active() {
+            let w = self.canvas_w;
+            let h = self.canvas_h;
+            for y in 0..h {
+                let row = y * w;
+                for x in 0..w {
+                    let s = self.selection.sample(x, y);
+                    if s >= 128 {
+                        let is_edge = (x == 0 || self.selection.sample(x - 1, y) < 128)
+                            || (x + 1 >= w || self.selection.sample(x + 1, y) < 128)
+                            || (y == 0 || self.selection.sample(x, y - 1) < 128)
+                            || (y + 1 >= h || self.selection.sample(x, y + 1) < 128);
+                        if is_edge {
+                            let ant = ((x + y + self.ants_phase) / 3) % 2;
+                            display[row + x] = if ant == 0 {
+                                0xFF00_0000
+                            } else {
+                                0xFFFF_FFFF
+                            };
                         }
                     }
                 }
             }
-
-            ui.set_image(self.canvas_id, self.canvas_w, self.canvas_h, display);
         }
+
+        ui.set_image(self.canvas_id, self.canvas_w, self.canvas_h, display);
         self.update_layer_list(ui);
         self.update_status(ui);
+    }
+
+    pub fn refresh_canvas(&mut self, ui: &mut Ui) {
+        self.tile_arena.mark_all_dirty();
+        self.refresh_canvas_dirty(ui);
     }
 
     fn update_layer_list(&self, ui: &mut Ui) {
@@ -902,11 +961,17 @@ impl Batik {
         self.canvas_w = doc.width;
         self.canvas_h = doc.height;
         self.active_layer_id = doc.layers.last().map(|l| l.id).unwrap_or(0);
+        if let Ok(arena) = doc.to_tile_arena() {
+            self.tile_arena = arena;
+            self.cached_flatten.resize(self.canvas_w * self.canvas_h, 0);
+            let _ = self.tile_arena.copy_to_flat_buffer(&mut self.cached_flatten);
+            self.scanout_snapshot = self.tile_arena.seal_scanout_snapshot(1, 1).ok();
+        }
         self.doc = doc;
         if let Ok(sel) = SelectionMask::new(self.canvas_w, self.canvas_h) {
             self.selection = sel;
         }
-        self.refresh_canvas(ui);
+        self.refresh_canvas_dirty(ui);
     }
 
     fn current_stroke_pressure(&self) -> f32 {
@@ -996,8 +1061,11 @@ impl Batik {
                         self.stroke_engine.brush.opacity = self.brush_opacity;
 
                         self.stroke_step = 0;
+                        self.stroke_dirty_rect = None;
+                        self.tile_arena.begin_undo_checkpoint();
                         let pressure = self.current_stroke_pressure();
                         let sample = PointerSample::new(cx, cy, pressure);
+                        let mut dirty_rect = self.stroke_engine.dab_bounds(sample);
 
                         if let Some(l) = self.doc.get_layer_mut(self.active_layer_id) {
                             if let LayerKind::Raster(ref mut raster) = l.kind {
@@ -1021,16 +1089,24 @@ impl Batik {
                                     );
                                 } else {
                                     self.pre_stroke_pixels = Some(raster.pixels.clone());
-                                    let _ = self.stroke_engine.paint_to(
+                                    if let Ok(Some(r)) = self.stroke_engine.paint_to_dirty(
                                         raster,
                                         &self.selection,
                                         sample,
-                                    );
+                                    ) {
+                                        dirty_rect = Some(r);
+                                    }
                                 }
                             }
                         }
+                        if let Some(r) = dirty_rect {
+                            self.stroke_dirty_rect = Some(r);
+                            self.tile_arena.mark_rect_dirty(r);
+                        } else {
+                            self.tile_arena.mark_all_dirty();
+                        }
                         self.is_painting = true;
-                        self.refresh_canvas(ui);
+                        self.refresh_canvas_dirty(ui);
                         true
                     }
                     Tool::BucketFill => {
@@ -1112,7 +1188,7 @@ impl Batik {
                             true,
                             SelectionCombine::Replace,
                         );
-                        self.refresh_canvas(ui);
+                        self.refresh_canvas_dirty(ui);
                         true
                     }
                 }
@@ -1124,6 +1200,7 @@ impl Batik {
                             self.stroke_step += 1;
                             let pressure = self.current_stroke_pressure();
                             let sample = PointerSample::new(cx, cy, pressure);
+                            let mut dirty_rect = self.stroke_engine.dab_bounds(sample);
 
                             if let Some(l) = self.doc.get_layer_mut(self.active_layer_id) {
                                 if let LayerKind::Raster(ref mut raster) = l.kind {
@@ -1141,16 +1218,23 @@ impl Batik {
                                             sample,
                                             mask_val,
                                         );
-                                    } else {
-                                        let _ = self.stroke_engine.paint_to(
-                                            raster,
-                                            &self.selection,
-                                            sample,
-                                        );
+                                    } else if let Ok(Some(r)) = self.stroke_engine.paint_to_dirty(
+                                        raster,
+                                        &self.selection,
+                                        sample,
+                                    ) {
+                                        dirty_rect = Some(r);
                                     }
                                 }
                             }
-                            self.refresh_canvas(ui);
+                            if let Some(r) = dirty_rect {
+                                self.stroke_dirty_rect = Some(match self.stroke_dirty_rect {
+                                    Some(prev) => prev.union(&r),
+                                    None => r,
+                                });
+                                self.tile_arena.mark_rect_dirty(r);
+                            }
+                            self.refresh_canvas_dirty(ui);
                             true
                         }
                         Tool::Lasso => {
@@ -1169,6 +1253,7 @@ impl Batik {
                     match self.tool {
                         Tool::Brush | Tool::Eraser => {
                             self.stroke_engine.finish_stroke();
+                            let stroke_rect = self.stroke_dirty_rect.take();
                             if self.edit_mask {
                                 if let (Some(pre), Some(l)) = (
                                     self.pre_stroke_mask.take(),
@@ -1189,17 +1274,41 @@ impl Batik {
                                 self.doc.get_layer(self.active_layer_id),
                             ) {
                                 if let LayerKind::Raster(ref raster) = l.kind {
-                                    let post = raster.pixels.clone();
-                                    self.history.push_action(HistoryAction::LayerPixelDelta {
-                                        layer_id: self.active_layer_id,
-                                        rect: Rect::new(0, 0, self.canvas_w, self.canvas_h),
-                                        old_pixels: pre,
-                                        new_pixels: post,
-                                    });
+                                    let target_rect = stroke_rect
+                                        .unwrap_or_else(|| Rect::new(0, 0, self.canvas_w, self.canvas_h));
+                                    let (clamped, new_pixels) =
+                                        History::extract_rect_pixels(raster, target_rect);
+                                    if clamped.width > 0 && clamped.height > 0 {
+                                        let mut old_pixels =
+                                            Vec::with_capacity(clamped.width * clamped.height);
+                                        let y0 = clamped.y as usize;
+                                        let x0 = clamped.x as usize;
+                                        for y in y0..(y0 + clamped.height) {
+                                            let row = y * raster.width + x0;
+                                            old_pixels.extend_from_slice(
+                                                &pre[row..row + clamped.width],
+                                            );
+                                        }
+                                        self.history.push_action(HistoryAction::LayerPixelDelta {
+                                            layer_id: self.active_layer_id,
+                                            rect: clamped,
+                                            old_pixels,
+                                            new_pixels,
+                                        });
+                                    } else {
+                                        let post = raster.pixels.clone();
+                                        self.history.push_action(HistoryAction::LayerPixelDelta {
+                                            layer_id: self.active_layer_id,
+                                            rect: Rect::new(0, 0, self.canvas_w, self.canvas_h),
+                                            old_pixels: pre,
+                                            new_pixels: post,
+                                        });
+                                    }
                                     self.undo_actions += 1;
                                 }
                             }
-                            self.refresh_canvas(ui);
+                            self.refresh_canvas_dirty(ui);
+                            let _ = self.tile_arena.commit_undo_delta("brush-stroke");
                             true
                         }
                         Tool::Lasso => {
@@ -1208,7 +1317,7 @@ impl Batik {
                                     .select_lasso(&self.lasso_points, SelectionCombine::Replace);
                             }
                             self.lasso_points.clear();
-                            self.refresh_canvas(ui);
+                            self.refresh_canvas_dirty(ui);
                             true
                         }
                         _ => false,
@@ -1220,7 +1329,7 @@ impl Batik {
                     let rh = (libm::fabsf(cy - sy) as usize).max(1);
                     self.selection
                         .select_rect(Rect::new(rx, ry, rw, rh), SelectionCombine::Replace);
-                    self.refresh_canvas(ui);
+                    self.refresh_canvas_dirty(ui);
                     true
                 } else {
                     false
@@ -1434,17 +1543,17 @@ impl Batik {
             }
             "batik.invert-sel" => {
                 self.selection.invert();
-                self.refresh_canvas(ui);
+                self.refresh_canvas_dirty(ui);
                 true
             }
             "batik.feather" => {
                 self.selection.feather(3);
-                self.refresh_canvas(ui);
+                self.refresh_canvas_dirty(ui);
                 true
             }
             "batik.deselect" => {
                 self.selection.select_none();
-                self.refresh_canvas(ui);
+                self.refresh_canvas_dirty(ui);
                 true
             }
             "batik.add-mask" => {
@@ -1725,18 +1834,36 @@ impl Batik {
                 false
             }
             "batik.undo" => {
+                let dirty_rect = match self.history.peek_undo() {
+                    Some(HistoryAction::LayerPixelDelta { rect, .. }) => Some(*rect),
+                    _ => None,
+                };
                 if self.history.undo(&mut self.doc) {
                     self.undo_actions = self.undo_actions.saturating_sub(1);
-                    self.refresh_canvas(ui);
+                    if let Some(r) = dirty_rect {
+                        self.tile_arena.mark_rect_dirty(r);
+                        self.refresh_canvas_dirty(ui);
+                    } else {
+                        self.refresh_canvas(ui);
+                    }
                     true
                 } else {
                     false
                 }
             }
             "batik.redo" => {
+                let dirty_rect = match self.history.peek_redo() {
+                    Some(HistoryAction::LayerPixelDelta { rect, .. }) => Some(*rect),
+                    _ => None,
+                };
                 if self.history.redo(&mut self.doc) {
                     self.undo_actions += 1;
-                    self.refresh_canvas(ui);
+                    if let Some(r) = dirty_rect {
+                        self.tile_arena.mark_rect_dirty(r);
+                        self.refresh_canvas_dirty(ui);
+                    } else {
+                        self.refresh_canvas(ui);
+                    }
                     true
                 } else {
                     false
@@ -2299,7 +2426,7 @@ impl Batik {
             }
         }
         if any_changed {
-            self.refresh_canvas(ui);
+            self.refresh_canvas_dirty(ui);
         }
         responses
     }

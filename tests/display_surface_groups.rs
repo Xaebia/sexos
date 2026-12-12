@@ -29,6 +29,8 @@ pub fn pdx_call(_:u64,_:u64,_:u64,_:u64,_:u64)->(u64,u64){unreachable!("display 
 #[path="../crates/sex-pdx/src/app_catalog.rs"] #[allow(dead_code)] mod app_catalog;
 #[path="../servers/sexdisplay/src/surface_lifecycle.rs"] mod surface_lifecycle;
 #[path="../servers/sexdisplay/src/surface_groups.rs"] mod surface_groups;
+#[path="../servers/sexdisplay/src/silkbar_anim.rs"] mod silkbar_anim;
+static mut SILKBAR_ANIM:silkbar_anim::SilkBarAnim=silkbar_anim::SilkBarAnim::new();
 #[path="../servers/sexdisplay/src/recording_indicator.rs"] mod recording_indicator;
 use surface_lifecycle::*;
 use surface_groups::FrameGroups;
@@ -81,7 +83,7 @@ include!("fixtures/compositor_reference.rs");
  }}}
 }
 #[test]fn actual_toolbar_titles_keep_lowercase_at_natural_13px_metrics(){
- for (sid,title)in[(200,&b"Linen"[..]),(201,&b"Quil"[..]),(300,&b"Browser"[..]),(306,&b"Spindle"[..]),(308,&b"Quil"[..]),(309,&b"Quil"[..]),(310,&b"Quil"[..]),(311,&b"Quil"[..]),(312,&b"Quil"[..])]{
+ for (sid,title)in[(200,&b"Linen"[..]),(201,&b"Quil"[..]),(300,&b"Browser"[..]),(306,&b"Whorl"[..]),(308,&b"Quil"[..]),(309,&b"Quil"[..]),(310,&b"Quil"[..]),(311,&b"Quil"[..]),(312,&b"Quil"[..])]{
   let end=glyphs::ui_width(title,1).unwrap();let mut count=0;
   for y in 0..26{for x in 105..109+end+4{
    let alpha=if(5..21).contains(&y){glyphs::ui_coverage(title,x as i32-109,y-5,1).unwrap()}else{0};
@@ -405,11 +407,10 @@ fn draw_launcher_panel(_: *mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapsh
 mod lock_screen{pub fn draw(_: *mut u32,_:usize,_:usize,_:usize)->bool{false}}
 mod bt_panel{pub fn draw(_: *mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod window_menu{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
+mod ruffle{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod silkbar_menus{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize,_:&crate::scene::SceneSnapshot){}}
 mod bg_apps{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:&silkbar_model::SilkBar,_:u32,_:usize){}pub fn bar_fg_at(_:usize,_:usize,_:&silkbar_model::SilkBar,_:&crate::scene::SceneSnapshot,_:u32)->Option<u32>{None}}
 mod meta_hub{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
-// Full screen (sexdisplay fullscreen.rs) is never on in these scenes.
-mod fullscreen{pub fn active(_:&crate::scene::SceneSnapshot)->Option<usize>{None} pub fn blit(_:*mut u32,_:usize,_:usize,_:usize)->bool{false}}
 mod noir_spaces{pub fn flush_pending_capture(_:Option<&[u32]>,_:usize,_:usize,_:usize){}}
 mod wifi_popover{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod spotlight{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){} pub fn draw_center(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){} pub fn glass_rect(_:usize,_:usize,_:usize,_:u32)->Option<(usize,usize,usize,usize)>{None} pub fn center_glass_rect(_:usize,_:usize,_:usize,_:u32)->Option<(usize,usize,usize,usize)>{None}}
@@ -503,7 +504,7 @@ fn glyph_footprint_covers_all_actual_ink_and_erases_empty_or_shorter_replacement
  for row in &app_catalog::INCARNATIONS {
   let(label,color)=match row.app {
    app_catalog::App::Quil=>("Quil",0x00cba6f7),
-   app_catalog::App::Spindle=>("Spindle",0x0089b4fa),
+   app_catalog::App::Spindle=>("Whorl",0x0089b4fa),
    app_catalog::App::Browser=>("Browser",0x005ed9c3),
    app_catalog::App::Program=>("Program",0x00f9e2af),
   };
@@ -1257,3 +1258,21 @@ unsafe fn seal_pending_text(index:usize,task:u32,sequence:u32,text:&[u8],selecti
  }
  SURFACES=[SURFACE_EMPTY;MAX_SURFACES];FRAME_GROUPS=FrameGroups::new();
 }}
+
+#[test]
+fn cold_boot_filters_early_and_late_app_paints_and_only_releases_quil_on_open() {
+    let mut groups = FrameGroups::new();
+    groups.begin_quiet_boot();
+    for (owner, sid) in [(9,156), (3,201), (3,200), (15,300)] {
+        let surface = surf(owner, sid);
+        assert!(groups.winner(&[surface], sid, 150, 150, 800, 600).is_none());
+    }
+    let modern = surf(42,359);
+    assert!(groups.independent(&modern));
+    groups.reveal_boot_frame(200);
+    groups.reveal_boot_frame(300);
+    assert!(groups.boot_hidden(200) && groups.boot_hidden(300));
+    groups.reveal_boot_frame(201);
+    assert!(groups.independent(&surf(3,201)));
+    assert!(!groups.boot_hidden(156));
+}

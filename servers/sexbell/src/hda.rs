@@ -80,6 +80,7 @@ const SET_EAPD: u32 = 0x70c;
 const SET_FORMAT: u32 = 0x2;
 const SET_AMP: u32 = 0x3;
 const P_VENDOR: u32 = 0x00;
+const P_REVISION: u32 = 0x02;
 const P_NODES: u32 = 0x04;
 const P_FUNCTION: u32 = 0x05;
 const P_WIDGET: u32 = 0x09;
@@ -93,6 +94,14 @@ const WIDGET_MIXER: u32 = 2;
 const WIDGET_SELECTOR: u32 = 3;
 const WIDGET_PIN: u32 = 4;
 const AUDIO_FUNCTION: u32 = 1;
+
+/// The Realtek crate's view of this controller's current codec.
+struct RealtekBus<'a>(&'a mut Hda);
+impl sex_hda_realtek::Codec for RealtekBus<'_> {
+    fn verb(&mut self, nid: u8, verb: u32, payload: u32) -> Option<u32> { self.0.verb(nid as u32, verb, payload) }
+    // The survey only reads; nothing waits yet.
+    fn delay_ms(&mut self, _ms: u32) {}
+}
 
 // ── Ring of periods ───────────────────────────────────────────────────
 pub const PERIOD_BYTES: usize = 8192;
@@ -486,21 +495,13 @@ impl Hda {
         let sense = self.verb(pin, GET_PIN_SENSE, 0).unwrap_or(0);
         let mut channels = 2u8;
         if sense & d::SENSE_PRESENT != 0 && sense & d::SENSE_ELD_VALID != 0 {
-            let size = (self.verb(pin, d::GET_HDMI_DIP_SIZE, 0x08).unwrap_or(0) & 0xff) as usize;
-            let mut eld = [0u8; 256];
-            let size = size.min(eld.len());
-            for (i, b) in eld[..size].iter_mut().enumerate() {
-                let v = self.verb(pin, d::GET_HDMI_ELDD, i as u32).unwrap_or(0);
-                if v & 1 << 31 == 0 { break; }
-                *b = v as u8;
-            }
-            match d::parse_eld(&eld[..size]) {
-                Some(e) => {
+            match self.read_eld(pin) {
+                Ok(e) => {
                     channels = 2.min(e.pcm_channels);
                     sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} name={} channels={} rates={:#x} dp={} plays_48k={}",
                         route.codec, pin, core::str::from_utf8(e.name()).unwrap_or("?"), e.pcm_channels, e.pcm_rates, e.displayport as u8, e.plays_48k() as u8);
                 }
-                None => sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} eld=invalid size={}", route.codec, pin, size),
+                Err(size) => sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} eld=invalid size={}", route.codec, pin, size),
             }
         } else {
             sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} present={} eld_valid=0", route.codec, pin, (sense & d::SENSE_PRESENT != 0) as u8);
@@ -512,6 +513,49 @@ impl Hda {
         for b in frame { let _ = self.verb(pin, d::SET_HDMI_DIP_DATA, b as u32); }
         // Send it every frame ("best effort").
         let _ = self.verb(pin, d::SET_HDMI_DIP_XMIT, 0xc0);
+    }
+
+    /// The ELD of the monitor on `pin` of the current codec: AMD display codecs keep
+    /// none and answer vendor verbs instead (`crate::hdmi::ati_eld`); others hand
+    /// their ELD buffer over byte by byte. Err: the bytes read, when it does not parse.
+    fn read_eld(&mut self, pin: u32) -> Result<crate::hdmi::Eld, usize> {
+        use crate::hdmi as d;
+        let vendor = self.param(0, P_VENDOR);
+        if d::is_amd_display_codec(vendor) {
+            let rev3 = d::ati_rev3_or_later(vendor, self.param(0, P_REVISION));
+            let mut eld = [0u8; d::ATI_ELD_BYTES];
+            let size = d::ati_eld(rev3, |v, p| self.verb(pin, v, p), &mut eld).ok_or(0usize)?;
+            return d::parse_eld(&eld[..size]).ok_or(size);
+        }
+        let size = (self.verb(pin, d::GET_HDMI_DIP_SIZE, 0x08).unwrap_or(0) & 0xff) as usize;
+        let mut eld = [0u8; 256];
+        let size = size.min(eld.len());
+        for (i, b) in eld[..size].iter_mut().enumerate() {
+            let v = self.verb(pin, d::GET_HDMI_ELDD, i as u32).unwrap_or(0);
+            if v & 1 << 31 == 0 { break; }
+            *b = v as u8;
+        }
+        d::parse_eld(&eld[..size]).ok_or(size)
+    }
+
+    /// Output `k`'s pin sense (a monitor pin: present, ELD valid).
+    pub fn sense(&mut self, k: usize) -> u32 {
+        let Some(r) = self.routes.get(k).copied().flatten() else { return 0 };
+        let home = self.codec;
+        self.codec = r.codec;
+        let v = self.verb(r.pin, GET_PIN_SENSE, 0).unwrap_or(0);
+        self.codec = home;
+        v
+    }
+
+    /// The ELD of the monitor on output `k`, when one is there and it reads.
+    pub fn eld(&mut self, k: usize) -> Option<crate::hdmi::Eld> {
+        let r = self.routes.get(k).copied().flatten().filter(|r| r.display.is_some())?;
+        let home = self.codec;
+        self.codec = r.codec;
+        let e = self.read_eld(r.pin).ok();
+        self.codec = home;
+        e
     }
 
     fn stream(&mut self) -> Result<(), &'static str> {
@@ -567,6 +611,8 @@ impl Hda {
             for afg in (root >> 16 & 0xff)..(root >> 16 & 0xff) + (root & 0xff) {
                 if h.param(afg, P_FUNCTION) & 0xff != AUDIO_FUNCTION { continue; }
                 let _ = h.verb(afg, SET_POWER, 0);
+                // Realtek laptop codecs: log which fixup Linux's tables pick (lane L17).
+                h.realtek_survey(afg, vendor);
                 let mut routes = [None; 8];
                 let n = h.routes(afg, &mut routes);
                 h.mic_routes(afg);
@@ -605,6 +651,44 @@ impl Hda {
         h.tail = h.position();
         h.head = (h.tail + 1) % PERIODS;
         Ok(h)
+    }
+
+    /// Realtek ALC2xx laptop codecs: find the per-laptop fixup (sex-hda-realtek,
+    /// tables from Linux) and log the plan. Survey only: nothing is written but the
+    /// coefficient index, so no machine sounds different until the plan is proven
+    /// on hardware (x17 first). The PCI subsystem id is not in Bell's lease, so the
+    /// codec's own (verb F20) is used, which Linux falls back to as well.
+    fn realtek_survey(&mut self, afg: u32, vendor: u32) {
+        use sex_hda_realtek as rt;
+        if !rt::is_alc269_family(vendor) { return; }
+        let nodes = self.param(afg, P_NODES);
+        let mut pins = [(0u8, 0u32); 24];
+        let mut n = 0;
+        for nid in (nodes >> 16 & 0xff)..(nodes >> 16 & 0xff) + (nodes & 0xff) {
+            if self.param(nid, P_WIDGET) >> 20 & 0xf != WIDGET_PIN || n == pins.len() { continue; }
+            pins[n] = (nid as u8, self.verb(nid, GET_CONFIG_DEFAULT, 0).unwrap_or(0));
+            n += 1;
+        }
+        let ssid = self.verb(afg, rt::coef::verb::GET_SUBSYSTEM_ID, 0).unwrap_or(0);
+        let coef0 = {
+            use rt::Codec;
+            RealtekBus(self).coef(0).unwrap_or(0)
+        };
+        let variant = rt::chip::Variant::of(vendor, coef0);
+        let ids = rt::Ids { vendor_id: vendor, pci_ssid: (0, 0), codec_ssid: ssid };
+        let pick = rt::pick(&ids, &pins[..n]);
+        let plan = rt::Plan::new(pick);
+        let (fixup, laptop) = pick.map_or(("none", ""), |p| (p.fixup_name(), p.name));
+        sex_pdx::serial_record!("[bell.realtek] vendor={:#010x} variant={:?} init={:?} ssid={:#010x} coef0={:#06x} pins={} fixup={} how={:?} laptop=\"{}\" pin_overrides={} verbs={} pinctls={} gpio={:#04x} mute_led={:?} mic_led={:?} headset_mode={} limit_mic_boost={} amp={} applied=no",
+            vendor, variant, variant.map(|v| v.init()), ssid, coef0, n, fixup, pick.map(|p| p.how), laptop,
+            plan.pins().len(), plan.verbs().len(), plan.pinctls().len(), plan.gpio_mask, plan.mute_led, plan.mic_led,
+            plan.headset_mode, plan.limit_int_mic_boost, plan.external_amp.unwrap_or("none"));
+        for f in plan.not_carried.iter().flatten() {
+            sex_pdx::serial_record!("[bell.realtek.not_carried] fixup={} function={}", fixup, f.name());
+        }
+        for &(nid, cfg) in &pins[..n] {
+            sex_pdx::serial_record!("[bell.realtek.pin] nid={:#04x} config={:#010x}", nid, cfg);
+        }
     }
 
     /// Plays to the outputs in `mask` (bit k is output k) and silences the rest.
@@ -711,6 +795,21 @@ impl Hda {
 
     /// True when there is an input to record from and a stream to record with.
     pub fn has_mic(&self) -> bool { self.mic_sd != 0 }
+
+    /// Whether a microphone is plugged into a jack that senses it (a headset), which
+    /// wins over built-in microphones on the audio DSP (`crate::dsp`).
+    pub fn jack_mic_plugged(&mut self) -> bool {
+        let mics = self.mics;
+        let codec = self.codec;
+        let mut plugged = false;
+        for m in mics[..self.mic_count].iter().flatten() {
+            if m.input.internal || !m.input.sense { continue; }
+            self.codec = m.codec;
+            if self.verb(m.pin, GET_PIN_SENSE, 0).is_some_and(|v| v & 1 << 31 != 0) { plugged = true; break; }
+        }
+        self.codec = codec;
+        plugged
+    }
 
     /// How many inputs can record (-1 without an input stream), for the boot log.
     pub fn mic_inputs(&self) -> i64 { if self.mic_sd == 0 { -1 } else { self.mic_count as i64 } }

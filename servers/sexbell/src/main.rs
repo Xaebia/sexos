@@ -2,13 +2,28 @@
 #![no_main]
 extern crate alloc;
 mod paging_probe;
+#[allow(dead_code)]
+mod audio_dsp;
+#[allow(dead_code)]
+mod eq;
+#[allow(dead_code)]
+mod convolver;
+#[allow(dead_code)]
+mod compressor_bus;
+#[allow(dead_code)]
+mod routing;
+#[allow(dead_code)]
+mod audio_pipeline;
 mod sound;
 mod restricted;
 mod resample;
 mod jack;
 mod mic;
 mod hda;
+mod dsp;
 mod hdmi;
+mod pair;
+mod acp;
 
 use sex_pdx::{pdx_reply, serial_println, OP_BELL_NOTIFY, OP_BELL_CLOSE, OP_BELL_ACTION,
               OP_BELL_CLEAR, OP_BELL_MUTE_SENDER, OP_BELL_LIST, OP_BELL_SUBSCRIBE, OP_BELL_SET_POLICY};

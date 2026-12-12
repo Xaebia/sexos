@@ -121,6 +121,8 @@ pub struct ProfilePreset {
     pub accent: i32,
     pub reduce_transparency: i32,
     pub animations: i32,
+    pub windows_float_freely: i32,
+    pub window_title_bars: i32,
     pub corner_radius_idx: usize,
     pub tab_bar: TabBarStyle,
     pub tiling: TilingStyle,
@@ -135,6 +137,8 @@ pub const PROFILES: [ProfilePreset; 4] = [
         accent: 0x00F4_3F5E,
         reduce_transparency: 0,
         animations: 1,
+        windows_float_freely: 0,
+        window_title_bars: 1,
         corner_radius_idx: 2,
         tab_bar: TabBarStyle::SilkPill,
         tiling: TilingStyle::HybridCandy,
@@ -147,6 +151,8 @@ pub const PROFILES: [ProfilePreset; 4] = [
         accent: 0x00A7_8BFA,
         reduce_transparency: 0,
         animations: 1,
+        windows_float_freely: 0,
+        window_title_bars: 1,
         corner_radius_idx: 2,
         tab_bar: TabBarStyle::SilkPill,
         tiling: TilingStyle::HybridCandy,
@@ -154,11 +160,13 @@ pub const PROFILES: [ProfilePreset; 4] = [
     },
     ProfilePreset {
         name: "Ice Cyan Studio",
-        subtitle: "Dark theme, Ice Cyan tint, frosted glass",
+        subtitle: "Dark theme, Ice Cyan tint, Hyprland borderless tiling",
         theme: 1,
         accent: 0x0038_BDF8,
         reduce_transparency: 0,
         animations: 1,
+        windows_float_freely: 0,
+        window_title_bars: 0,
         corner_radius_idx: 0,
         tab_bar: TabBarStyle::SilkPill,
         tiling: TilingStyle::HyprlandMaster,
@@ -166,11 +174,13 @@ pub const PROFILES: [ProfilePreset; 4] = [
     },
     ProfilePreset {
         name: "Graphite Minimal",
-        subtitle: "Graphite tint, opaque surfaces, calm motion",
+        subtitle: "Graphite tint, opaque surfaces, floating title bars",
         theme: 1,
         accent: 0x0064_748B,
         reduce_transparency: 1,
         animations: 1,
+        windows_float_freely: 1,
+        window_title_bars: 1,
         corner_radius_idx: 1,
         tab_bar: TabBarStyle::Classic,
         tiling: TilingStyle::KdeFloat,
@@ -499,6 +509,8 @@ pub enum SidebarView {
     Trackpad,
     Apps,
     Keyboard,
+    /// Language & Region: the language, formats and keyboard, with samples.
+    Language,
     Accessibility,
     Power,
     DateTime,
@@ -879,7 +891,7 @@ pub struct SidebarItem {
     pub gap: bool,
 }
 
-pub const SIDEBAR_ITEMS: [SidebarItem; 17] = [
+pub const SIDEBAR_ITEMS: [SidebarItem; 18] = [
     SidebarItem { label: "Wi-Fi", view: SidebarView::Wifi, icon: Icon::Network, badge_color: 0x003B_82F6, schema_section: "privacy", gap: false },
     SidebarItem { label: "Bluetooth", view: SidebarView::Bluetooth, icon: Icon::Bluetooth, badge_color: 0x0025_63EB, schema_section: "bluetooth", gap: false },
     SidebarItem { label: "Appearance", view: SidebarView::Appearance, icon: Icon::Appearance, badge_color: 0x0033_3A4D, schema_section: "appearance", gap: true },
@@ -888,6 +900,7 @@ pub const SIDEBAR_ITEMS: [SidebarItem; 17] = [
     SidebarItem { label: "Sound", view: SidebarView::Sound, icon: Icon::Sound, badge_color: 0x00EF_4444, schema_section: "sound", gap: false },
     SidebarItem { label: "Trackpad & Mouse", view: SidebarView::Trackpad, icon: Icon::Trackpad, badge_color: 0x0064_748B, schema_section: "pointer", gap: true },
     SidebarItem { label: "Keyboard", view: SidebarView::Keyboard, icon: Icon::Keyboard, badge_color: 0x0063_66F1, schema_section: "keyboard", gap: false },
+    SidebarItem { label: "Language & Region", view: SidebarView::Language, icon: Icon::Globe, badge_color: 0x0007_89C9, schema_section: "locale", gap: false },
     SidebarItem { label: "Accessibility", view: SidebarView::Accessibility, icon: Icon::Accessibility, badge_color: 0x0022_77F6, schema_section: "accessibility", gap: false },
     SidebarItem { label: "Lock Screen & Power", view: SidebarView::Power, icon: Icon::Power, badge_color: 0x0016_A34A, schema_section: "session", gap: true },
     SidebarItem { label: "Users & Accounts", view: SidebarView::Accounts, icon: Icon::Person, badge_color: 0x00DB_2777, schema_section: "privacy", gap: false },
@@ -932,6 +945,8 @@ pub struct PrefSnapshot {
     pub accent: i32,
     pub reduce_transparency: i32,
     pub animations: i32,
+    pub windows_float_freely: i32,
+    pub window_title_bars: i32,
     pub corner_radius_idx: usize,
     pub tab_bar: TabBarStyle,
     pub tiling: TilingStyle,
@@ -1218,6 +1233,8 @@ pub enum UiAction {
     SelectRow(usize),
     StepRow(usize, bool),
     SetGrant(usize, bool),
+    ToggleAppNet(usize),
+    ResetAppNet(usize),
     StartPassword,
     CancelPassword,
     SelectInstallPart(usize),
@@ -1249,10 +1266,21 @@ pub enum UiAction {
     BackupHidePhrase,
     BackupConfirm,
     RestoreFocus,
+    /// Keychain card: a form field takes the keys.
+    KeychainFocus(KeyField),
+    /// Keychain card: the next kind (API key, token, password).
+    KeychainKind,
+    KeychainAdd,
+    /// Keychain card: prune the entry shown in this row.
+    KeychainPrune(usize),
     RestoreRun,
     /// Wink: open the "Add your phone" sheet, or close it.
     WinkAddPhone,
     WinkClose,
+    /// Clear all remembered close-to-tray / quit overrides (`CLOSE_KEEP`, `CLOSE_QUIT`).
+    ResetCloseOverrides,
+    /// Clear one remembered per-app close override bit (`0..=30`).
+    ResetCloseOverride(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1297,6 +1325,93 @@ pub struct AccountState {
     /// The last thing a backup or restore said.
     pub backup_note: &'static [u8],
     pub backup_note_bad: bool,
+}
+
+/// A field of the Keychain card's form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyField { Name, Sites, Apps, Value }
+impl KeyField {
+    pub fn next(self) -> KeyField {
+        match self { KeyField::Name => KeyField::Sites, KeyField::Sites => KeyField::Apps, KeyField::Apps => KeyField::Value, KeyField::Value => KeyField::Name }
+    }
+}
+
+/// Fixed room for typed or loaded text (Tatami's GUI keeps no heap).
+#[derive(Clone, Copy)]
+pub struct Text<const N: usize> { pub b: [u8; N], pub n: usize }
+impl<const N: usize> Text<N> {
+    pub const fn new() -> Self { Self { b: [0; N], n: 0 } }
+    pub fn bytes(&self) -> &[u8] { &self.b[..self.n] }
+    pub fn set(&mut self, v: &[u8]) { self.wipe(); let n = v.len().min(N); self.b[..n].copy_from_slice(&v[..n]); self.n = n; }
+    pub fn push(&mut self, c: u8) -> bool { if self.n < N { self.b[self.n] = c; self.n += 1; true } else { false } }
+    pub fn pop(&mut self) { if self.n > 0 { self.n -= 1; unsafe { core::ptr::write_volatile(&mut self.b[self.n], 0) }; } }
+    pub fn wipe(&mut self) { for b in self.b.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; } self.n = 0; }
+}
+
+/// Kinds the form offers: (word Files keeps, label).
+pub const KEY_KINDS: [(&str, &[u8]); 3] = [("api_key", b"API key"), ("token", b"Token"), ("password", b"Password")];
+pub const KEY_ROWS: usize = 16;
+
+/// One keychain entry as the card shows it (never its value).
+#[derive(Clone, Copy)]
+pub struct KeyRow { pub name: Text<64>, pub kind: Text<16>, pub sites: Text<96>, pub apps: Text<64>, pub last_used: u64 }
+impl KeyRow { pub const fn new() -> Self { Self { name: Text::new(), kind: Text::new(), sites: Text::new(), apps: Text::new(), last_used: 0 } } }
+
+/// Settings > Users & Accounts > Keychain (`sex_config::keychain`).
+pub struct KeychainState {
+    /// Files answered: the keychain is there.
+    pub available: bool,
+    pub rows: [KeyRow; KEY_ROWS],
+    pub count: usize,
+    /// Entries past the rows shown.
+    pub more: usize,
+    /// The three latest uses: "time  app  key".
+    pub uses: [Text<96>; 3],
+    pub uses_n: usize,
+    pub focus: Option<KeyField>,
+    pub name: Text<64>,
+    pub sites: Text<256>,
+    pub apps: Text<128>,
+    pub value: Text<512>,
+    pub kind: usize,
+    pub note: &'static [u8],
+    pub note_bad: bool,
+}
+impl KeychainState {
+    pub const fn new() -> Self {
+        Self {
+            available: false, rows: [KeyRow::new(); KEY_ROWS], count: 0, more: 0, uses: [Text::new(); 3], uses_n: 0,
+            focus: None, name: Text::new(), sites: Text::new(), apps: Text::new(), value: Text::new(), kind: 0, note: b"", note_bad: false,
+        }
+    }
+    /// Takes a typed character into the focused field, if that field takes it.
+    pub fn type_char(&mut self, c: u8) {
+        match self.focus {
+            Some(KeyField::Name) if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-') => { self.name.push(c); }
+            Some(KeyField::Sites) if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'*' | b',' | b' ') => { self.sites.push(c.to_ascii_lowercase()); }
+            Some(KeyField::Apps) if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b',' | b' ') => { self.apps.push(c.to_ascii_lowercase()); }
+            Some(KeyField::Value) if (0x20..0x7F).contains(&c) => { self.value.push(c); }
+            _ => {}
+        }
+    }
+    pub fn backspace(&mut self) {
+        match self.focus {
+            Some(KeyField::Name) => self.name.pop(),
+            Some(KeyField::Sites) => self.sites.pop(),
+            Some(KeyField::Apps) => self.apps.pop(),
+            Some(KeyField::Value) => self.value.pop(),
+            None => {}
+        }
+    }
+    /// The form holds what an entry needs.
+    pub fn ready(&self) -> bool {
+        leeloo_keychain::valid_name(self.name.bytes())
+            && self.sites.bytes().split(|c| *c == b',').map(|s| s.trim_ascii()).filter(|s| !s.is_empty()).all(leeloo_keychain::valid_pattern)
+            && self.sites.bytes().iter().any(|c| c.is_ascii_alphanumeric())
+            && leeloo_keychain::valid_value(self.value.bytes())
+    }
+    /// Empties the form; the typed key is wiped.
+    pub fn clear_form(&mut self) { self.name.wipe(); self.sites.wipe(); self.apps.wipe(); self.value.wipe(); self.focus = None; self.kind = 0; }
 }
 
 /// Room for 24 words of up to 8 letters and the spaces between them.
@@ -1421,7 +1536,9 @@ pub struct GuiState {
     pub about: AboutState,
     pub grant_rows: [grants::Row; grants::ROWS_MAX],
     pub grant_count: usize,
+    pub app_perms: sex_pdx::app_permissions::PermissionTable,
     pub account: AccountState,
+    pub keychain: KeychainState,
     /// "Add your phone" (Wink) while its sheet is open.
     pub wink: Option<WinkSheet>,
 }
@@ -1473,7 +1590,9 @@ impl GuiState {
             about: AboutState::new(),
             grant_rows: [grants::Row::EMPTY; grants::ROWS_MAX],
             grant_count: 0,
+            app_perms: sex_pdx::app_permissions::PermissionTable::new(),
             account: AccountState::new(),
+            keychain: KeychainState::new(),
             wink: None,
         }
     }
@@ -1484,12 +1603,48 @@ impl GuiState {
         self.grant_count = n;
     }
 
+    /// Number of rows shown in the Spotlight App Launch Permissions card:
+    /// curated apps plus any custom entries saved in `/system/app-permissions.cfg`.
+    pub fn spotlight_perm_row_count(&self) -> usize {
+        use sex_pdx::app_permissions::MANAGED_APPS;
+        let mut extra = 0usize;
+        for e in self.app_perms.entries() {
+            let name = e.name_str();
+            if !MANAGED_APPS.iter().any(|(b, _)| *b == name) {
+                extra += 1;
+            }
+        }
+        MANAGED_APPS.len() + extra
+    }
+
+    /// Returns `(binary_name, display_label)` for row `idx` in the Spotlight App Permissions card.
+    pub fn spotlight_perm_row(&self, idx: usize) -> Option<(&str, &str)> {
+        use sex_pdx::app_permissions::MANAGED_APPS;
+        if let Some(&(bin, label)) = MANAGED_APPS.get(idx) {
+            return Some((bin, label));
+        }
+        let mut rem = idx - MANAGED_APPS.len();
+        for e in self.app_perms.entries() {
+            let name = e.name_str();
+            if MANAGED_APPS.iter().any(|(b, _)| *b == name) {
+                continue;
+            }
+            if rem == 0 {
+                return Some((name, name));
+            }
+            rem -= 1;
+        }
+        None
+    }
+
     pub fn snapshot(&self, values: &Config) -> PrefSnapshot {
         PrefSnapshot {
             theme: values.value(id::THEME),
             accent: values.value(id::ACCENT),
             reduce_transparency: values.value(id::REDUCE_TRANSPARENCY),
             animations: values.value(id::ANIMATIONS),
+            windows_float_freely: values.value(id::WINDOWS_FLOAT_FREELY),
+            window_title_bars: values.value(id::WINDOW_TITLE_BARS),
             corner_radius_idx: self.corner_radius_idx,
             tab_bar: self.tab_bar,
             tiling: self.tiling,
@@ -1567,7 +1722,7 @@ impl GuiState {
         }
     }
 
-    pub fn apply_profile(&mut self, idx: usize, values: &Config) -> [(u16, i32); 4] {
+    pub fn apply_profile(&mut self, idx: usize, values: &Config) -> [(u16, i32); 6] {
         let p = PROFILES[idx.min(PROFILES.len() - 1)];
         self.save_undo(values);
         self.corner_radius_idx = p.corner_radius_idx;
@@ -1580,10 +1735,12 @@ impl GuiState {
             (id::ACCENT, p.accent),
             (id::REDUCE_TRANSPARENCY, p.reduce_transparency),
             (id::ANIMATIONS, p.animations),
+            (id::WINDOWS_FLOAT_FREELY, p.windows_float_freely),
+            (id::WINDOW_TITLE_BARS, p.window_title_bars),
         ]
     }
 
-    pub fn take_undo(&mut self) -> Option<[(u16, i32); 4]> {
+    pub fn take_undo(&mut self) -> Option<[(u16, i32); 6]> {
         let snap = self.undo.take()?;
         self.corner_radius_idx = snap.corner_radius_idx;
         self.tab_bar = snap.tab_bar;
@@ -1595,10 +1752,12 @@ impl GuiState {
             (id::ACCENT, snap.accent),
             (id::REDUCE_TRANSPARENCY, snap.reduce_transparency),
             (id::ANIMATIONS, snap.animations),
+            (id::WINDOWS_FLOAT_FREELY, snap.windows_float_freely),
+            (id::WINDOW_TITLE_BARS, snap.window_title_bars),
         ])
     }
 
-    pub fn reset_defaults(&mut self, values: &Config) -> [(u16, i32); 4] {
+    pub fn reset_defaults(&mut self, values: &Config) -> [(u16, i32); 6] {
         self.apply_profile(0, values)
     }
 
@@ -1608,8 +1767,93 @@ impl GuiState {
     }
 
     pub fn scroll_by(&mut self, delta: i32) {
-        self.scroll_y = (self.scroll_y + delta).clamp(0, 900);
+        self.scroll_y = (self.scroll_y + delta).clamp(0, 2400);
     }
+}
+
+/// Renders the remembered per-app Close-to-Tray / Quit overrides card under Apps & Notifications.
+/// Exposes every non-zero bit in `id::CLOSE_KEEP` / `id::CLOSE_QUIT` with per-app Reset and Reset All.
+#[allow(clippy::too_many_arguments)]
+fn render_close_overrides_card(
+    buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, m: &Model, pal: &CandyPalette,
+    x: i32, mut y: i32, cw: i32, top: i32, bot: i32,
+) -> i32 {
+    let start = y;
+    let keep_mask = m.values.value(id::CLOSE_KEEP);
+    let quit_mask = m.values.value(id::CLOSE_QUIT);
+
+    // Collect remembered overrides: program store indices (0..PROGRAMS.len()) plus built-ins (28 spindle, 29 browser).
+    let mut rows: [(u8, &'static str, bool); 24] = [(0, "", false); 24];
+    let mut count = 0usize;
+    let mut push_bit = |bit: u8, name: &'static str| {
+        if bit >= 31 || count >= rows.len() { return; }
+        let mask = 1i32 << bit;
+        if (quit_mask & mask) != 0 {
+            rows[count] = (bit, name, false);
+            count += 1;
+        } else if (keep_mask & mask) != 0 {
+            rows[count] = (bit, name, true);
+            count += 1;
+        }
+    };
+    for (i, &name) in sex_config::PROGRAMS.iter().enumerate() {
+        push_bit(i as u8, name);
+    }
+    push_bit(28, "spindle");
+    push_bit(29, "browser");
+
+    draw_sans_bold(buf, w, h, g, x + 4, y, cw - 110, 13, b"Remembered Close Behavior", pal.text);
+    if count > 0 {
+        let rw = 84;
+        let rx = x + cw - rw;
+        let ry = y - 4;
+        let act = UiAction::ResetCloseOverrides;
+        draw_candy_button(buf, w, h, rx, ry, rw, 24, 6, ButtonStyle::Normal, gui.btn_state(act), pal);
+        draw_sans_sm(buf, w, h, g, rx + 14, ry + 5, rw - 16, b"Reset All", pal.text);
+        gui.push_hit(rx, ry, rw, 24, act);
+    }
+    y += 24;
+
+    let row_h = 38;
+    let card_h = (count.max(1) as i32) * row_h;
+    if y + card_h >= top - 40 && y <= bot + 40 {
+        draw_noir_card(buf, w, h, x, y, cw, card_h, 12, pal);
+        if count == 0 {
+            draw_sans_sm(
+                buf, w, h, g, x + 16, y + 12, cw - 32,
+                b"No remembered close overrides. Apps ask or use their default close behavior.",
+                pal.text_dim,
+            );
+        } else {
+            for (idx, &(bit, name, is_keep)) in rows[..count].iter().enumerate() {
+                let ry = y + idx as i32 * row_h;
+                if idx > 0 {
+                    fill_solid(buf, w, h, x + 16, ry, cw - 32, 1, pal.hairline);
+                }
+                let pretty = panes::pretty(name);
+                draw_sans(buf, w, h, g, x + 16, ry + 11, (cw / 2).max(120), pretty.as_bytes(), pal.text);
+                let badge = if is_keep { &b"Keep in SilkBar"[..] } else { &b"Quit App"[..] };
+                let reset_w = 56;
+                let reset_x = x + cw - 16 - reset_w;
+                let badge_w = g.measure(0, 11, badge) + 16;
+                let badge_x = reset_x - badge_w - 10;
+                fill_rounded_rect(buf, w, h, badge_x, ry + 8, badge_w, 22, 6, pal.well);
+                draw_sans_sm(buf, w, h, g, badge_x + 8, ry + 12, badge_w - 12, badge, pal.text_dim);
+                let act = UiAction::ResetCloseOverride(bit);
+                draw_candy_button(buf, w, h, reset_x, ry + 7, reset_w, 24, 6, ButtonStyle::Normal, gui.btn_state(act), pal);
+                draw_sans_sm(buf, w, h, g, reset_x + 11, ry + 12, reset_w - 12, b"Reset", pal.text);
+                gui.push_hit(reset_x, ry + 7, reset_w, 24, act);
+            }
+        }
+    }
+    y += card_h;
+    draw_sans_sm(
+        buf, w, h, g, x + 6, y + 8, cw - 12,
+        b"Apps where you ticked 'Remember my choice' when closing. Reset restores the prompt.",
+        pal.text_dim,
+    );
+    y += 48;
+    y - start
 }
 
 /// Renders the whole Tatami window: sidebar of panes, the chosen pane, any open menu.
@@ -1618,6 +1862,7 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         return;
     }
     gui.clear_hits();
+    follow_language(m.values.value(id::LANGUAGE));
     let pal = gui.palette(&m.values);
     let (wi, hi) = (w as i32, h as i32);
 
@@ -1698,7 +1943,7 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
             fill_rounded_rect(buf, w, h, sbx, sy, sbw, row_h, 7, pal.control);
         }
         draw_sidebar_badge(buf, w, h, g, sbx + 6, sy + (row_h - 20) / 2, item.badge_color, item.icon);
-        draw_sans(buf, w, h, g, sbx + 34, sy + (row_h - 16) / 2, sbw - 40, item.label.as_bytes(), if active { pal.text } else { pal.text_dim });
+        draw_sans(buf, w, h, g, sbx + 34, sy + (row_h - 16) / 2, sbw - 40, crate::l10n::ui(item.label).as_bytes(), if active { pal.text } else { pal.text_dim });
         gui.push_hit(sbx, sy - (pitch - row_h) / 2, sbw, pitch, act);
         sy += pitch;
     }
@@ -1718,6 +1963,8 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
             v => SIDEBAR_ITEMS.iter().find(|it| it.view == v).map_or(&b"Settings"[..], |it| it.label.as_bytes()),
         }
     };
+    let title_words = core::str::from_utf8(title).ok().and_then(|t| SIDEBAR_ITEMS.iter().find(|it| it.label == t)).map(|it| crate::l10n::ui(it.label));
+    let title: &[u8] = title_words.as_deref().map_or(title, |t| t.as_bytes());
     let header_buttons = gui.view == SidebarView::Appearance && !m.searching();
     let reset_w = 64;
     let undo_w = 58;
@@ -1741,7 +1988,11 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
     let total_h = if banner { SETUP_BANNER_H } else { 0 } + if m.searching() {
         render_search_results(buf, w, h, g, gui, m, &pal, cx, content_y, cw, body_top, body_bottom)
     } else if let Some(groups) = panes::groups(gui.view) {
-        panes::render_groups(buf, w, h, g, gui, m, &pal, cx, content_y, cw, groups, body_top, body_bottom)
+        let mut used = panes::render_groups(buf, w, h, g, gui, m, &pal, cx, content_y, cw, groups, body_top, body_bottom);
+        if gui.view == SidebarView::Apps {
+            used += render_close_overrides_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
+        }
+        used
     } else {
         match gui.view {
             SidebarView::Appearance => render_appearance(buf, w, h, g, gui, m, &pal, cx, content_y, cw, body_top, body_bottom),
@@ -1754,6 +2005,7 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
             SidebarView::Updates => render_updates(buf, w, h, g, gui, m, &pal, cx, content_y, cw, body_top, body_bottom),
             SidebarView::Accounts => render_accounts(buf, w, h, g, gui, m, &pal, cx, content_y, cw, body_top, body_bottom),
             SidebarView::About => render_about(buf, w, h, g, gui, m, &pal, cx, content_y, cw, body_top, body_bottom),
+            SidebarView::Language => render_language(buf, w, h, g, gui, m, &pal, cx, content_y, cw, body_top, body_bottom),
             _ => render_system_page(buf, w, h, g, gui, m, &pal, cx, content_y, cw, body_top, body_bottom),
         }
     };
@@ -1958,7 +2210,44 @@ fn render_appearance(
         UiAction::ToggleAnimations,
         true,
     );
-    y += 118;
+    y += 110;
+
+    // Window Mode & Title Bars Card (live-synced with Desktop & Control Hub).
+    draw_noir_card(buf, w, h, x, y, cw, 118, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 12, b"Window mode", pal.text);
+    let float_idx = if m.values.value(id::WINDOWS_FLOAT_FREELY) != 0 { 1 } else { 0 };
+    draw_segmented(
+        buf,
+        w,
+        h,
+        g,
+        gui,
+        pal,
+        x + 14,
+        y + 28,
+        cw - 28,
+        &[b"Auto-Tile", b"Float Freely"],
+        float_idx,
+        |i| UiAction::SetSettingValue(id::WINDOWS_FLOAT_FREELY, i as i32),
+    );
+    fill_solid(buf, w, h, x + 14, y + 62, cw - 28, 1, pal.hairline);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 68, cw - 28, 12, b"Window title bars", pal.text);
+    let tb_idx = if m.values.value(id::WINDOW_TITLE_BARS) != 0 { 1 } else { 0 };
+    draw_segmented(
+        buf,
+        w,
+        h,
+        g,
+        gui,
+        pal,
+        x + 14,
+        y + 86,
+        cw - 28,
+        &[b"Compact", b"Classic"],
+        tb_idx,
+        |i| UiAction::SetSettingValue(id::WINDOW_TITLE_BARS, i as i32),
+    );
+    y += 130;
 
     // One-click Noir Presets.
     draw_sans_bold(buf, w, h, g, x + 2, y, cw, 12, b"Presets", pal.text_dim);
@@ -2067,6 +2356,69 @@ fn render_privacy(
         }
     }
     y += rows_h + 12;
+
+    // Spotlight App Launch Permissions (+net) — persisted live to `/system/app-permissions.cfg`.
+    let perm_count = gui.spotlight_perm_row_count();
+    let perm_card_h = 56 + perm_count as i32 * 40;
+    draw_noir_card(buf, w, h, x, y, cw, perm_card_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Spotlight App Launch Permissions (+net)", pal.text);
+    draw_sans_sm(
+        buf, w, h, g, x + 14, y + 29, cw - 28,
+        b"Choose which apps Spotlight launches with network access (run +net). Takes effect immediately.",
+        pal.text_dim,
+    );
+    for i in 0..perm_count {
+        let ry = y + 52 + i as i32 * 40;
+        if ry + 40 < _top - 40 || ry > _bot + 40 {
+            continue;
+        }
+        let (bin, label) = match gui.spotlight_perm_row(i) {
+            Some(pair) => (pair.0, pair.1),
+            None => continue,
+        };
+        let mut label_buf = [0u8; 32];
+        let label_len = label.len().min(label_buf.len());
+        label_buf[..label_len].copy_from_slice(&label.as_bytes()[..label_len]);
+        let net_override = gui.app_perms.override_of(bin).and_then(|e| e.net);
+        let eff_net = gui.app_perms.effective_network(bin);
+
+        if i > 0 {
+            fill_solid(buf, w, h, x + 14, ry, cw - 28, 1, pal.hairline);
+        }
+        draw_sans_bold(buf, w, h, g, x + 14, ry + 11, 148, 13, &label_buf[..label_len], pal.text);
+
+        let (st_lbl, st_col, st_fg): (&[u8], u32, u32) = match (eff_net, net_override.is_some()) {
+            (true, true) => (b"+net saved", pal.mint, 0x000B_0D12),
+            (true, false) => (b"+net default", 0x003B_82F6, 0x00FF_FFFF),
+            (false, true) => (b"offline saved", pal.danger, pal.text),
+            (false, false) => (b"offline", pal.control, pal.text_dim),
+        };
+        draw_candy_badge(buf, w, h, x + 166, ry + 9, 98, 20, st_col, pal);
+        draw_sans_bold(buf, w, h, g, x + 174, ry + 12, 86, 11, st_lbl, st_fg);
+
+        let toggle_act = UiAction::ToggleAppNet(i);
+        let has_override = net_override.is_some();
+        let toggle_w = 96;
+        let reset_w = 56;
+        let tx = if has_override { x + cw - toggle_w - reset_w - 20 } else { x + cw - toggle_w - 14 };
+        let (btn_style, btn_lbl): (ButtonStyle, &[u8]) = if eff_net {
+            (ButtonStyle::Active, b"Disable +net")
+        } else {
+            (ButtonStyle::Normal, b"Save +net")
+        };
+        draw_candy_button(buf, w, h, tx, ry + 8, toggle_w, 22, 6, btn_style, gui.btn_state(toggle_act), pal);
+        draw_sans_sm(buf, w, h, g, tx + 10, ry + 12, toggle_w - 16, btn_lbl, pal.text);
+        gui.push_hit(tx, ry + 6, toggle_w, 26, toggle_act);
+
+        if has_override {
+            let reset_act = UiAction::ResetAppNet(i);
+            let rx = x + cw - reset_w - 14;
+            draw_candy_button(buf, w, h, rx, ry + 8, reset_w, 22, 6, ButtonStyle::Normal, gui.btn_state(reset_act), pal);
+            draw_sans_sm(buf, w, h, g, rx + 10, ry + 12, reset_w - 12, b"Reset", pal.text_dim);
+            gui.push_hit(rx, ry + 6, reset_w, 26, reset_act);
+        }
+    }
+    y += perm_card_h + 12;
     y - start_y
 }
 
@@ -2267,6 +2619,9 @@ fn render_storage_install(
         draw_sans_sm(buf, w, h, g, x + 14, y + 54, cw - 28, b"Click 'Plan Graft' for a dry-run preview before writing anything.", pal.text_dim);
     }
     y += summary_h + 10;
+
+    // Language, keyboard and zone the new system starts in (carried by the installer).
+    y += panes::render_groups(buf, w, h, g, gui, m, pal, x, y, cw, panes::GRAFT, _top, _bot);
 
     let plan_w = 132;
     let go_w = 132;
@@ -3036,6 +3391,7 @@ fn render_accounts(
     y += 76;
 
     y += render_backup(buf, w, h, g, gui, pal, x, y, cw);
+    y += render_keychain(buf, w, h, g, gui, pal, x, y, cw);
 
     // Sign-in options and the Passport: what exists today, and what is on its way.
     let rows: [(&[u8], &[u8], bool); 4] = [
@@ -3072,7 +3428,7 @@ fn render_accounts(
 }
 
 /// "2026-11-29 14:05 UTC" for seconds since 1970.
-fn civil_text(secs: u64, out: &mut [u8; 24]) -> usize {
+pub(crate) fn civil_text(secs: u64, out: &mut [u8; 24]) -> usize {
     let days = (secs / 86_400) as i64;
     let (hh, mm) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
     // Howard Hinnant's days-to-civil.
@@ -3224,6 +3580,124 @@ fn render_backup(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut 
     draw_sans_sm(buf, w, h, g, x + 14, fy + 40, cw - 28, if total == 0 { b"Replaces Wi-Fi, tether, settings and the account here with the backup's." } else { &cnt[..cn] }, if total > known { pal.accent } else { pal.text_dim });
     if !gui.account.backup_note.is_empty() {
         draw_sans_sm(buf, w, h, g, x + 14, fy + 62, cw - 28, gui.account.backup_note, if gui.account.backup_note_bad { pal.accent } else { pal.mint });
+    }
+    card_h + 12
+}
+
+/// One field of the Keychain form; the key itself shows as dots.
+#[allow(clippy::too_many_arguments)]
+fn draw_key_input(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, pal: &CandyPalette, x: i32, y: i32, iw: i32, field: KeyField, placeholder: &[u8]) {
+    let act = UiAction::KeychainFocus(field);
+    let focused = gui.keychain.focus == Some(field);
+    let rim = if focused { pal.accent } else if gui.hovered == Some(act) { pal.rim_accent } else { pal.hairline };
+    fill_rounded_rect(buf, w, h, x, y, iw, 26, 6, rim);
+    fill_rounded_rect(buf, w, h, x + 1, y + 1, iw - 2, 24, 5, pal.control);
+    let k = &gui.keychain;
+    let value = match field { KeyField::Name => k.name.bytes(), KeyField::Sites => k.sites.bytes(), KeyField::Apps => k.apps.bytes(), KeyField::Value => k.value.bytes() };
+    let inner = iw - 20;
+    if value.is_empty() && !focused {
+        draw_sans(buf, w, h, g, x + 10, y + 5, inner, placeholder, pal.text_dim);
+    } else if field == KeyField::Value {
+        let dots = value.len().min((inner / 10).max(1) as usize);
+        for i in 0..dots { fill_rounded_rect(buf, w, h, x + 10 + i as i32 * 10, y + 11, 5, 5, 2, pal.text); }
+        if focused { fill_solid(buf, w, h, x + 12 + dots as i32 * 10, y + 6, 1, 15, pal.accent); }
+    } else {
+        // The end of what was typed stays in view.
+        let mut start = 0;
+        while start < value.len() && g.measure(0, 13, &value[start..]) > inner - 4 { start += 1; }
+        draw_sans(buf, w, h, g, x + 10, y + 5, inner, &value[start..], pal.text);
+        if focused { fill_solid(buf, w, h, x + 11 + g.measure(0, 13, &value[start..]).min(inner), y + 6, 1, 15, pal.accent); }
+    }
+    gui.push_hit(x, y, iw, 26, act);
+}
+
+/// Keychain • Leeloo Multipass: the keys apps use without seeing them, adding and
+/// pruning them, and their latest uses.
+#[allow(clippy::too_many_arguments)]
+fn render_keychain(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, pal: &CandyPalette, x: i32, y: i32, cw: i32) -> i32 {
+    let rows_h = if gui.keychain.count == 0 { 30 } else { gui.keychain.count as i32 * 46 + if gui.keychain.more > 0 { 20 } else { 0 } };
+    let uses_h = if gui.keychain.uses_n > 0 { 24 + gui.keychain.uses_n as i32 * 18 } else { 0 };
+    let note_h = if gui.keychain.note.is_empty() { 0 } else { 22 };
+    let card_h = 36 + 24 + rows_h + 10 + 26 + 4 * 34 + 40 + note_h + uses_h + 6;
+    draw_noir_card(buf, w, h, x, y, cw, card_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Keychain \xE2\x80\xA2 Leeloo Multipass", pal.text);
+    let mut ry = y + 36;
+    let intro: &[u8] = if gui.keychain.available { b"Keys and passwords your apps use without ever seeing them." } else { b"The keychain is not available right now." };
+    draw_sans_sm(buf, w, h, g, x + 14, ry, cw - 28, intro, if gui.keychain.available { pal.text_dim } else { pal.accent });
+    ry += 24;
+
+    if gui.keychain.count == 0 {
+        draw_sans(buf, w, h, g, x + 14, ry + 4, cw - 28, b"No keys yet.", pal.text_dim);
+        ry += 30;
+    }
+    for i in 0..gui.keychain.count {
+        let r = gui.keychain.rows[i];
+        fill_rounded_rect(buf, w, h, x + 14, ry, cw - 28, 40, 7, pal.well);
+        draw_sans(buf, w, h, g, x + 24, ry + 4, cw - 160, r.name.bytes(), pal.text);
+        let mut line = Text::<200>::new();
+        let label = KEY_KINDS.iter().find(|k| k.0.as_bytes() == r.kind.bytes()).map_or(r.kind.bytes(), |k| k.1);
+        for b in label { line.push(*b); }
+        for b in b" \xE2\x80\xA2 " { line.push(*b); }
+        for b in r.sites.bytes() { line.push(*b); }
+        for b in b" \xE2\x80\xA2 for " { line.push(*b); }
+        for b in if r.apps.n == 0 { &b"no apps yet"[..] } else { r.apps.bytes() } { line.push(*b); }
+        draw_sans_sm(buf, w, h, g, x + 24, ry + 22, cw - 160, line.bytes(), pal.text_dim);
+        let act = UiAction::KeychainPrune(i);
+        draw_candy_button(buf, w, h, x + cw - 110, ry + 7, 86, 26, 7, ButtonStyle::Normal, gui.btn_state(act), pal);
+        draw_sans_bold(buf, w, h, g, x + cw - 94, ry + 13, 70, 11, b"Prune", button_text_color(ButtonStyle::Normal, pal));
+        gui.push_hit(x + cw - 110, ry + 7, 86, 26, act);
+        ry += 46;
+    }
+    if gui.keychain.more > 0 {
+        draw_sans_sm(buf, w, h, g, x + 14, ry, cw - 28, b"More keys are kept than fit here.", pal.text_dim);
+        ry += 20;
+    }
+    fill_solid(buf, w, h, x + 14, ry, cw - 28, 1, pal.hairline);
+    ry += 10;
+
+    // Add a key: every field the entry needs, the key itself masked.
+    draw_sans(buf, w, h, g, x + 14, ry + 2, cw - 28, b"Add a key", pal.text);
+    ry += 26;
+    let label_w = 64;
+    let fx = x + 14 + label_w;
+    let fw = cw - 28 - label_w;
+    let kind_w = 110;
+    draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"Name", pal.text_dim);
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw - kind_w - 8, KeyField::Name, b"nexusmods.com");
+    let kact = UiAction::KeychainKind;
+    draw_candy_button(buf, w, h, fx + fw - kind_w, ry, kind_w, 26, 7, ButtonStyle::Normal, gui.btn_state(kact), pal);
+    draw_sans_bold(buf, w, h, g, fx + fw - kind_w + 12, ry + 6, kind_w - 24, 11, KEY_KINDS[gui.keychain.kind % KEY_KINDS.len()].1, button_text_color(ButtonStyle::Normal, pal));
+    gui.push_hit(fx + fw - kind_w, ry, kind_w, 26, kact);
+    ry += 34;
+    draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"Sites", pal.text_dim);
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Sites, b"api.nexusmods.com, *.example.com");
+    ry += 34;
+    draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"Apps", pal.text_dim);
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Apps, b"sexport, vegavis");
+    ry += 34;
+    draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"Key", pal.text_dim);
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Value, b"Paste or type the key");
+    ry += 34;
+    let ready = gui.keychain.available && gui.keychain.ready();
+    let add = UiAction::KeychainAdd;
+    let style = if ready { ButtonStyle::Primary } else { ButtonStyle::Disabled };
+    draw_sans_sm(buf, w, h, g, x + 14, ry + 10, cw - 200, b"Only the sites listed ever receive it.", pal.text_dim);
+    draw_candy_button(buf, w, h, x + cw - 166, ry + 4, 152, 26, 7, style, if ready { gui.btn_state(add) } else { ButtonState::Rest }, pal);
+    draw_sans_bold(buf, w, h, g, x + cw - 154, ry + 10, 132, 11, b"Add to Keychain", button_text_color(style, pal));
+    if ready { gui.push_hit(x + cw - 166, ry + 4, 152, 26, add); }
+    ry += 40;
+    if !gui.keychain.note.is_empty() {
+        draw_sans_sm(buf, w, h, g, x + 14, ry, cw - 28, gui.keychain.note, if gui.keychain.note_bad { pal.accent } else { pal.mint });
+        ry += 22;
+    }
+    if gui.keychain.uses_n > 0 {
+        draw_sans(buf, w, h, g, x + 14, ry + 2, cw - 28, b"Recent uses", pal.text);
+        ry += 24;
+        for i in 0..gui.keychain.uses_n {
+            let u = gui.keychain.uses[i];
+            draw_sans_sm(buf, w, h, g, x + 14, ry, cw - 28, u.bytes(), pal.text_dim);
+            ry += 18;
+        }
     }
     card_h + 12
 }
@@ -3783,12 +4257,98 @@ fn render_password_modal(
 /// The setup assistant (`setup::Setup`): a side rail of steps (check marks on
 /// answered ones) beside the current step, whose missing input is drawn
 /// highlighted. Buttons: Set Up Later on the left; Back and Continue on the right.
+/// Language & Region: the setting rows, then how dates, times and numbers look in
+/// the chosen formats, and what the language needs (script, direction, input).
+#[allow(clippy::too_many_arguments)]
+fn render_language(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, m: &Model, pal: &CandyPalette, x: i32, y: i32, cw: i32, top: i32, bottom: i32) -> i32 {
+    let mut used = panes::render_groups(buf, w, h, g, gui, m, pal, x, y, cw, panes::LANGUAGE, top, bottom);
+    let lang = sex_config::LANGUAGES.get(m.values.value(id::LANGUAGE).max(0) as usize).and_then(|t| sex_l10n::language(t));
+    let formats = match m.values.value(id::FORMATS) {
+        f if f > 0 => sex_config::FORMATS.get(f as usize).and_then(|t| sex_l10n::language(t)),
+        _ => lang,
+    };
+    let (Some(lang), Some(fmt)) = (lang, formats) else { return used };
+    let c = &fmt.conventions;
+    // A fixed moment so the samples read the same every time: 5 Dec 2026, 14:05.
+    let date = sex_l10n::format::date(c, 2026, 12, 5);
+    let time = sex_l10n::format::time(c, 14, 5);
+    let number = sex_l10n::format::number(c, 1_234_567.89, 2);
+    let rows: [(alloc::borrow::Cow<'static, str>, alloc::string::String); 4] = [
+        (crate::l10n::ui("Date"), date),
+        (crate::l10n::ui("Time"), time),
+        (crate::l10n::ui("Number"), number),
+        (crate::l10n::ui("Week starts on"), alloc::string::String::from(weekday_name(c.first_weekday))),
+    ];
+    let card_y = y + used + 4;
+    let title_h = 26;
+    draw_sans_bold(buf, w, h, g, x + 4, card_y, cw, 13, crate::l10n::ui("Samples").as_bytes(), pal.text_dim);
+    let ch = rows.len() as i32 * 40;
+    draw_noir_card(buf, w, h, x, card_y + title_h, cw, ch, 12, pal);
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let ry = card_y + title_h + i as i32 * 40;
+        if i > 0 { fill_solid(buf, w, h, x + 16, ry, cw - 32, 1, pal.hairline); }
+        draw_sans(buf, w, h, g, x + 16, ry + 12, cw / 2, k.as_bytes(), pal.text);
+        let vw = g.measure(0, 13, v.as_bytes()).min(cw / 2 - 16);
+        draw_sans(buf, w, h, g, x + cw - 16 - vw, ry + 12, cw / 2 - 16, v.as_bytes(), pal.text_dim);
+    }
+    used += 4 + title_h + ch + 18;
+    // What the language needs from the system, so nothing missing is a surprise.
+    let mut notes: [&str; 3] = [""; 3];
+    let mut n = 0;
+    if lang.direction == sex_l10n::Direction::Rtl { notes[n] = "Written right to left."; n += 1; }
+    let input = match lang.input {
+        sex_l10n::Input::Pinyin => "Types with Pinyin input (Super+Ctrl+Space).",
+        sex_l10n::Input::Zhuyin => "Zhuyin input is coming; Pinyin works today.",
+        sex_l10n::Input::Japanese => "Japanese input (romaji to kana and kanji) is coming.",
+        sex_l10n::Input::Hangul => "Types Korean with the Korean (2-set) keyboard: syllables build as you type.",
+        sex_l10n::Input::Vietnamese => "Types Vietnamese with the Vietnamese (Telex) keyboard: aa, ow, dd and the tone keys s f r x j.",
+        _ => "",
+    };
+    if !input.is_empty() { notes[n] = input; n += 1; }
+    if lang.review == sex_l10n::Review::MachineDraft { notes[n] = "This translation is a machine draft until a native speaker reviews it."; n += 1; }
+    for note in &notes[..n] {
+        draw_sans_sm(buf, w, h, g, x + 4, y + used, cw - 8, note.as_bytes(), pal.text_dim);
+        used += 22;
+    }
+    used + 12
+}
+
+fn weekday_name(d: sex_l10n::Weekday) -> &'static str {
+    match d { sex_l10n::Weekday::Monday => "Monday", sex_l10n::Weekday::Saturday => "Saturday", _ => "Sunday" }
+}
+
+/// Follows `locale.language` live: Han characters take the new language's shapes
+/// from this frame on (and Tatami's catalogue words, as they are translated).
+fn follow_language(value: i32) {
+    static mut SHOWN: i32 = -1;
+    // SAFETY: Tatami draws from one task.
+    unsafe {
+        if SHOWN == value { return; }
+        SHOWN = value;
+    }
+    if let Some(tag) = sex_config::LANGUAGES.get(value.max(0) as usize) { sex_app::fonts::set_language(tag); }
+    crate::l10n::set_ui(value.max(0) as usize);
+}
+
+/// A keyboard layout's name (`sex_keymap`), for lists.
+fn keymap_title(name: &str) -> &'static str {
+    sex_keymap::layouts::by_name(name).map_or("?", |i| sex_keymap::layouts::ALL[i].title)
+}
+
 pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, s: &Setup, status: &[u8]) {
     if w < 200 || h < 200 || buf.len() < w * h {
         return;
     }
     gui.clear_hits();
     let pal = noir_palette(Mode::Dark, 0x00F4_3F5E);
+    // The assistant speaks the language picked on its first step from the next frame.
+    let lang = s.speaks();
+    let tr = |id: &str| crate::l10n::t(lang, id);
+    // Right-to-left languages read the assistant from the right: rail on the right,
+    // text right-aligned, Continue on the left (see `Glyphs::end_mirror`).
+    let rtl = sex_l10n::LANGUAGES.get(lang).is_some_and(|l| l.direction == sex_l10n::Direction::Rtl);
+    if rtl { g.begin_mirror(); }
+    let check = if rtl { panes::draw_check_flipped } else { panes::draw_check };
     let (wi, hi) = (w as i32, h as i32);
     fill_solid(buf, w, h, 0, 0, wi, hi, pal.bg);
 
@@ -3806,9 +4366,9 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
         fill_solid(buf, w, h, cx + rail_w - 14, cy + 1, 14, ch - 2, pal.panel);
         fill_solid(buf, w, h, cx + rail_w, cy + 1, 1, ch - 2, pal.hairline);
         draw_sexos_lips(buf, w, h, cx + rail_w / 2, cy + 44, 64, false);
-        let t = b"Setup Assistant";
-        let tw = g.measure(1, 14, t);
-        draw_sans_bold(buf, w, h, g, cx + (rail_w - tw) / 2, cy + 74, rail_w - 16, 14, t, pal.text);
+        let t = tr("setup-assistant");
+        let tw = g.measure(1, 14, t.as_bytes()).min(rail_w - 16);
+        draw_sans_bold(buf, w, h, g, cx + (rail_w - tw) / 2, cy + 74, rail_w - 16, 14, t.as_bytes(), pal.text);
         let mut ry = cy + 112;
         let cur = s.index();
         for (i, (_, name)) in setup::STEPS.iter().enumerate() {
@@ -3825,12 +4385,12 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
             let dot = if here { pal.accent } else if done { mix_rgb(pal.accent, pal.panel, 160) } else { pal.control };
             fill_rounded_rect(buf, w, h, dx, dy, 20, 20, 10, dot);
             if done {
-                panes::draw_check(buf, w, h, dx + 3, dy + 2, pal.text);
+                check(buf, w, h, dx + 3, dy + 2, pal.text);
             } else {
                 let n = [b'1' + i as u8];
                 draw_sans_sm(buf, w, h, g, dx + 6, dy + 3, 12, &n, pal.text);
             }
-            draw_sans(buf, w, h, g, cx + 54, ry + 9, rail_w - 66, name.as_bytes(), if here { pal.text } else if reach { pal.text } else { pal.text_dim });
+            draw_sans(buf, w, h, g, cx + 54, ry + 9, rail_w - 66, tr(name).as_bytes(), if here { pal.text } else if reach { pal.text } else { pal.text_dim });
             if reach && !here { gui.push_hit(cx + 12, ry, rail_w - 24, 36, act); }
             ry += 42;
         }
@@ -3839,19 +4399,21 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
     // The step itself.
     let px = cx + rail_w + 32;
     let pw = cw - rail_w - 64;
-    let (title, sub): (&[u8], &[u8]) = match s.step {
-        Step::Layout => (b"Welcome to SexOS", b"A few quick choices and the desktop is yours. First, your keyboard layout."),
-        Step::Zone => (b"Choose Your Time Zone", b"Type a city or region to narrow the list, then pick yours."),
-        Step::Account => (b"Create Your Account", b"Your name greets you on the lock screen; a password locks it and protects your files."),
-        Step::Idle => (b"Screen & Lock", b"What the computer does when you step away."),
-        Step::Done => (b"You're All Set", b"Everything here can be changed later in Tatami."),
+    let (title, sub) = match s.step {
+        Step::Language => ("setup-welcome", if s.problem == setup::Needs::Language { "setup-needs-language" } else { "setup-pick-language" }),
+        Step::Layout => ("setup-keyboard-title", "setup-keyboard-sub"),
+        Step::Zone => ("setup-zone-title", "setup-zone-sub"),
+        Step::Account => ("setup-account-title", "setup-account-sub"),
+        Step::Idle => ("setup-step-idle", "setup-idle-sub"),
+        Step::Done => ("setup-done-title", "setup-done-sub"),
     };
     if !rail {
-        let n = [b'1' + s.index().min(3) as u8];
-        draw_sans_sm(buf, w, h, g, px, cy + 18, 120, if s.step == Step::Done { b"Done" } else { &n }, pal.accent);
+        let n = [b'1' + s.index().min(setup::STEPS.len() - 1) as u8];
+        draw_sans_sm(buf, w, h, g, px, cy + 18, 120, if s.step == Step::Done { b"\xE2\x9C\x93" } else { &n }, pal.accent);
     }
-    draw_sans_bold(buf, w, h, g, px, cy + 36, pw, 20, title, pal.text);
-    draw_sans(buf, w, h, g, px, cy + 68, pw, sub, pal.text_dim);
+    draw_sans_bold(buf, w, h, g, px, cy + 36, pw, 20, tr(title).as_bytes(), pal.text);
+    let sub_ink = if s.problem == setup::Needs::Language { pal.danger } else { pal.text_dim };
+    draw_sans(buf, w, h, g, px, cy + 68, pw, tr(sub).as_bytes(), sub_ink);
     let body_top = cy + 102;
     let by = cy + ch - 52;
     let body_h = by - 44 - body_top;
@@ -3859,15 +4421,76 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
     let bad = pal.danger;
     let mut ry = body_top;
     match s.step {
+        Step::Language => {
+            // Every language by its own name, its English name under it. Nothing is
+            // picked for the person: English carries a "Suggested" chip until then.
+            let n = sex_l10n::LANGUAGES.len();
+            let cols = if pw >= 420 { 2 } else { 1 };
+            let rows = (n + cols - 1) / cols;
+            let row_h = (body_h / rows as i32).clamp(26, 40);
+            let gap = 8;
+            let col_w = (pw - gap * (cols as i32 - 1)) / cols as i32;
+            let ring = s.problem == setup::Needs::Language;
+            for (i, l) in sex_l10n::LANGUAGES.iter().enumerate() {
+                let (c, r) = (i / rows, i % rows);
+                let (x, y) = (px + c as i32 * (col_w + gap), ry + r as i32 * row_h);
+                let sel = s.language == Some(i);
+                let act = UiAction::SetupPick(i);
+                let fill = if sel { pal.selection } else if gui.hovered == Some(act) { pal.control_hover } else { pal.well };
+                fill_rounded_rect(buf, w, h, x, y, col_w, row_h - 4, 7, fill);
+                if ring && i == s.suggested { draw_noir_well(buf, w, h, x, y, col_w, row_h - 4, 7, pal.danger, &pal); fill_rounded_rect(buf, w, h, x + 1, y + 1, col_w - 2, row_h - 6, 6, fill); }
+                let ty = y + (row_h - 4 - 16) / 2;
+                let nw = g.measure(0, 13, l.native.as_bytes());
+                draw_sans(buf, w, h, g, x + 12, ty, col_w - 60, l.native.as_bytes(), pal.text);
+                let room = col_w - 60 - nw - 8;
+                if l.english != l.native && row_h >= 30 && g.measure(0, 11, l.english.as_bytes()) <= room {
+                    draw_sans_sm(buf, w, h, g, x + 20 + nw, ty + 1, room, l.english.as_bytes(), pal.text_dim);
+                }
+                if s.language.is_none() && i == s.suggested {
+                    let chip = tr("language-suggested");
+                    let tw = g.measure(0, 11, chip.as_bytes());
+                    let chip_x = x + col_w - tw - 24;
+                    fill_rounded_rect(buf, w, h, chip_x, ty, tw + 14, 16, 8, mix_rgb(pal.accent, pal.well, 90));
+                    draw_sans_sm(buf, w, h, g, chip_x + 7, ty + 1, tw + 4, chip.as_bytes(), pal.text);
+                }
+                if sel { check(buf, w, h, x + col_w - 26, ty, pal.accent); }
+                gui.push_hit(x, y, col_w, row_h - 4, act);
+            }
+        }
         Step::Layout => {
-            for (i, l) in LAYOUTS.iter().enumerate() {
+            // Every layout, the picked language's suggestions first, in two columns.
+            let mut order = [0usize; 32];
+            let mut n = 0;
+            for pass in [true, false] {
+                for i in 0..LAYOUTS.len().min(32) {
+                    if s.suggests_layout(i) == pass && n < order.len() { order[n] = i; n += 1; }
+                }
+            }
+            let cols = if pw >= 420 { 2 } else { 1 };
+            let rows = (n + cols - 1) / cols;
+            let row_h = (body_h / rows.max(1) as i32).clamp(26, 42);
+            let gap = 8;
+            let col_w = (pw - gap * (cols as i32 - 1)) / cols as i32;
+            let us = tr("setup-layout-us");
+            let chip = tr("language-suggested");
+            for (k, &i) in order[..n].iter().enumerate() {
+                let (c, r) = (k / rows, k % rows);
+                let (x, y) = (px + c as i32 * (col_w + gap), ry + r as i32 * row_h);
                 let sel = i == s.layout;
-                fill_rounded_rect(buf, w, h, px, ry, pw, 36, 8, if sel { pal.selection } else { pal.well });
-                let name = if *l == "us" { "U.S. English (QWERTY)" } else { l };
-                draw_sans(buf, w, h, g, px + 14, ry + 10, pw - 48, panes::pretty(name).as_bytes(), pal.text);
-                if sel { panes::draw_check(buf, w, h, px + pw - 28, ry + 11, pal.accent); }
-                gui.push_hit(px, ry, pw, 36, UiAction::SetupPick(i));
-                ry += 42;
+                let act = UiAction::SetupPick(i);
+                let fill = if sel { pal.selection } else if gui.hovered == Some(act) { pal.control_hover } else { pal.well };
+                fill_rounded_rect(buf, w, h, x, y, col_w, row_h - 6, 8, fill);
+                let ty = y + (row_h - 6 - 16) / 2;
+                let name = if LAYOUTS[i] == "us" { us.as_str() } else { keymap_title(LAYOUTS[i]) };
+                draw_sans(buf, w, h, g, x + 14, ty, col_w - 48, name.as_bytes(), pal.text);
+                if s.suggests_layout(i) && !sel {
+                    let tw = g.measure(0, 11, chip.as_bytes());
+                    let chip_x = x + col_w - tw - 24;
+                    fill_rounded_rect(buf, w, h, chip_x, ty, tw + 14, 16, 8, mix_rgb(pal.accent, pal.well, 90));
+                    draw_sans_sm(buf, w, h, g, chip_x + 7, ty + 1, tw + 4, chip.as_bytes(), pal.text);
+                }
+                if sel { check(buf, w, h, x + col_w - 28, ty, pal.accent); }
+                gui.push_hit(x, y, col_w, row_h - 6, act);
             }
         }
         Step::Zone => {
@@ -3879,19 +4502,19 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 fill_solid(buf, w, h, px + 13 + cw2, ry + 8, 2, 16, pal.accent);
             } else {
                 fill_solid(buf, w, h, px + 12, ry + 8, 2, 16, pal.accent);
-                draw_sans(buf, w, h, g, px + 18, ry + 8, pw - 30, b"Search: city or region", pal.text_dim);
+                draw_sans(buf, w, h, g, px + 18, ry + 8, pw - 30, tr("setup-zone-search").as_bytes(), pal.text_dim);
             }
             ry += 42;
             let mut list = [0usize; 64];
             let mut n = 0;
             for z in s.zones().take(64) { list[n] = z; n += 1; }
             if n == 0 {
-                draw_sans(buf, w, h, g, px + 4, ry + 6, pw - 8, b"Nothing matches. Delete some letters to see more zones.", bad);
+                draw_sans(buf, w, h, g, px + 4, ry + 6, pw - 8, tr("setup-zone-none").as_bytes(), bad);
             }
             let rows = ((body_h - 42) / 30).clamp(3, 10) as usize;
             let at_sel = list[..n].iter().position(|z| *z == s.zone).unwrap_or(0);
             let first = at_sel.saturating_sub(rows / 2).min(n.saturating_sub(rows));
-            let suggested = setup::suggested_zone();
+            let suggested = s.suggested_zone();
             for &z in &list[first..(first + rows).min(n)] {
                 let sel = z == s.zone;
                 let act = UiAction::SetupPick(z);
@@ -3899,13 +4522,13 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 fill_rounded_rect(buf, w, h, px, ry, pw, 26, 6, fill);
                 draw_sans_sm(buf, w, h, g, px + 12, ry + 6, pw - 120, ZONES[z].as_bytes(), if sel { pal.text } else { pal.text_dim });
                 if z == suggested {
-                    let chip = b"Suggested";
-                    let tw = g.measure(0, 11, chip);
+                    let chip = tr("language-suggested");
+                    let tw = g.measure(0, 11, chip.as_bytes());
                     let chip_x = px + pw - tw - 50;
                     fill_rounded_rect(buf, w, h, chip_x, ry + 5, tw + 14, 16, 8, mix_rgb(pal.accent, pal.well, 90));
-                    draw_sans_sm(buf, w, h, g, chip_x + 7, ry + 6, tw + 4, chip, pal.text);
+                    draw_sans_sm(buf, w, h, g, chip_x + 7, ry + 6, tw + 4, chip.as_bytes(), pal.text);
                 }
-                if sel { panes::draw_check(buf, w, h, px + pw - 26, ry + 6, pal.accent); }
+                if sel { check(buf, w, h, px + pw - 26, ry + 6, pal.accent); }
                 gui.push_hit(px, ry, pw, 26, act);
                 ry += 30;
             }
@@ -3914,10 +4537,10 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
             // Your name, as the lock screen and Users & Accounts show it.
             let name_focus = s.field == setup::Field::Name;
             let empty = s.name_len == 0;
-            draw_sans_sm(buf, w, h, g, px + 2, ry, pw, if empty { b"Your name (still to fill in)" } else { b"Your name" }, if empty { pal.accent } else { pal.text_dim });
+            draw_sans_sm(buf, w, h, g, px + 2, ry, pw, tr(if empty { "setup-name-missing" } else { "setup-name" }).as_bytes(), if empty { pal.accent } else { pal.text_dim });
             draw_noir_well(buf, w, h, px, ry + 20, pw, 34, 9, if name_focus || empty { pal.accent } else { pal.hairline }, &pal);
             if empty && !name_focus {
-                draw_sans(buf, w, h, g, px + 14, ry + 29, pw - 28, b"Shown on the lock screen", pal.text_dim);
+                draw_sans(buf, w, h, g, px + 14, ry + 29, pw - 28, tr("setup-name-placeholder").as_bytes(), pal.text_dim);
             } else {
                 draw_sans(buf, w, h, g, px + 14, ry + 29, pw - 28, s.name(), pal.text);
             }
@@ -3927,9 +4550,9 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
             }
             gui.push_hit(px, ry + 20, pw, 34, UiAction::SetupFocus(0));
             ry += 66;
-            let boxes: [(setup::Field, &[u8], usize); 2] = [
-                (setup::Field::Password, b"Password", s.password_len),
-                (setup::Field::Confirm, b"Confirm password", s.confirm_len),
+            let boxes: [(setup::Field, &str, usize); 2] = [
+                (setup::Field::Password, "setup-password", s.password_len),
+                (setup::Field::Confirm, "setup-confirm", s.confirm_len),
             ];
             let half = (pw - 16) / 2;
             for (k, (f, label, len)) in boxes.iter().enumerate() {
@@ -3937,7 +4560,7 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 let focused = s.field == *f;
                 let wrong = *f == setup::Field::Confirm && matches!(problem, setup::Needs::Confirm | setup::Needs::Mismatch);
                 let wants = *f == setup::Field::Confirm && s.needs() == setup::Needs::Confirm;
-                draw_sans_sm(buf, w, h, g, bx + 2, ry, half, label, if wrong { bad } else { pal.text_dim });
+                draw_sans_sm(buf, w, h, g, bx + 2, ry, half, tr(label).as_bytes(), if wrong { bad } else { pal.text_dim });
                 let ring = if wrong { bad } else if focused || wants { pal.accent } else { pal.hairline };
                 draw_noir_well(buf, w, h, bx, ry + 20, half, 34, 9, ring, &pal);
                 let dots = (*len).min(24) as i32;
@@ -3946,14 +4569,14 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 gui.push_hit(bx, ry + 20, half, 34, UiAction::SetupFocus(k as u8 + 1));
             }
             ry += 66;
-            let (hint, col): (&[u8], u32) = match (problem, s.needs()) {
-                (setup::Needs::Mismatch, _) => (b"The passwords don't match. Type it again in Confirm.", bad),
-                (setup::Needs::Confirm, _) => (b"Type the same password again in Confirm.", bad),
-                (_, setup::Needs::Confirm) => (b"Now type it again in Confirm.", pal.accent),
-                _ if s.password_len == 0 => (b"Leave both empty to use SexOS without a password.", pal.text_dim),
-                _ => (b"Passwords match.", pal.text_dim),
+            let (hint, col) = match (problem, s.needs()) {
+                (setup::Needs::Mismatch, _) => ("setup-password-mismatch", bad),
+                (setup::Needs::Confirm, _) => ("setup-password-confirm-needed", bad),
+                (_, setup::Needs::Confirm) => ("setup-password-confirm-now", pal.accent),
+                _ if s.password_len == 0 => ("setup-password-none", pal.text_dim),
+                _ => ("setup-password-match", pal.text_dim),
             };
-            draw_sans_sm(buf, w, h, g, px + 2, ry, pw, hint, col);
+            draw_sans_sm(buf, w, h, g, px + 2, ry, pw, tr(hint).as_bytes(), col);
             ry += 30;
             // Leeloo Multipass: the phone sign-in slot.
             let card_h = 104.min(by - 52 - ry).max(60);
@@ -3967,14 +4590,24 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 fill_rounded_rect(buf, w, h, fx + 3, fy + 3, f - 6, f - 6, 2, pal.control);
             }
             let tx = qx + q + 16;
-            draw_sans_bold(buf, w, h, g, tx, ry + 14, pw - q - 40, 14, b"Sign in with your phone", pal.text);
-            let line: &[u8] = if setup::multipass_ready() {
-                b"Scan the code with Leeloo Multipass on your phone."
+            // "Add Phone..." (Wink): the phone's passkey then signs in on the lock screen.
+            let bw = 128;
+            let text_w = pw - q - 40 - if gui.account.phone { 0 } else { bw + 12 };
+            draw_sans_bold(buf, w, h, g, tx, ry + 14, text_w, 14, tr("setup-phone-title").as_bytes(), pal.text);
+            let (line, more) = if gui.account.phone { ("setup-phone-added", "setup-phone-another") } else { ("setup-phone-scan", "setup-phone-optional") };
+            draw_sans_sm(buf, w, h, g, tx, ry + 38, text_w, tr(line).as_bytes(), pal.text_dim);
+            draw_sans_sm(buf, w, h, g, tx, ry + 58, text_w, tr(more).as_bytes(), pal.text_dim);
+            if gui.account.phone {
+                panes::draw_check(buf, w, h, px + pw - 30, ry + 16, pal.mint);
             } else {
-                b"Leeloo Multipass sign-in is coming soon: scan a code with your phone."
-            };
-            draw_sans_sm(buf, w, h, g, tx, ry + 38, pw - q - 40, line, pal.text_dim);
-            draw_sans_sm(buf, w, h, g, tx, ry + 58, pw - q - 40, b"Add it later in Users & Accounts.", pal.text_dim);
+                let act = UiAction::WinkAddPhone;
+                let (bx, byy) = (px + pw - bw - 14, ry + (card_h - 28) / 2);
+                draw_candy_button(buf, w, h, bx, byy, bw, 28, 7, ButtonStyle::Primary, gui.btn_state(act), &pal);
+                let lbl = tr("setup-phone-add");
+                let lw = g.measure(1, 11, lbl.as_bytes()).min(bw - 8);
+                draw_sans_bold(buf, w, h, g, bx + bw / 2 - lw / 2, byy + 8, bw - 8, 11, lbl.as_bytes(), pal.text_on_accent);
+                gui.push_hit(bx, byy, bw, 28, act);
+            }
         }
         Step::Idle => {
             for (i, (label, ..)) in setup::IDLE.iter().enumerate() {
@@ -3982,26 +4615,30 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 let act = UiAction::SetupPick(i);
                 let fill = if sel { pal.selection } else if gui.hovered == Some(act) { pal.control_hover } else { pal.well };
                 fill_rounded_rect(buf, w, h, px, ry, pw, 40, 8, fill);
-                draw_sans_sm(buf, w, h, g, px + 14, ry + 13, pw - 48, label.as_bytes(), if sel { pal.text } else { pal.text_dim });
-                if sel { panes::draw_check(buf, w, h, px + pw - 28, ry + 13, pal.accent); }
+                draw_sans_sm(buf, w, h, g, px + 14, ry + 13, pw - 48, tr(label).as_bytes(), if sel { pal.text } else { pal.text_dim });
+                if sel { check(buf, w, h, px + pw - 28, ry + 13, pal.accent); }
                 gui.push_hit(px, ry, pw, 40, act);
                 ry += 46;
             }
         }
         Step::Done => {
             let zone = ZONES.get(s.zone).copied().unwrap_or("UTC");
-            let rows: [(&[u8], &[u8]); 2] = [
-                (b"Time zone", zone.as_bytes()),
-                (b"Password", if s.has_password { b"Set" } else { b"None" }),
+            let language = sex_l10n::LANGUAGES.get(lang).map_or("English", |l| l.native);
+            let password = tr(if s.has_password { "setup-done-password-set" } else { "setup-done-password-none" });
+            let rows: [(alloc::string::String, &str); 3] = [
+                (tr("setup-done-language"), language),
+                (tr("setup-done-zone"), zone),
+                (tr("setup-done-password"), password.as_str()),
             ];
             for (k, v) in rows {
+                let (k, v) = (k.as_bytes(), v.as_bytes());
                 fill_rounded_rect(buf, w, h, px, ry, pw, 34, 8, pal.well);
                 draw_sans(buf, w, h, g, px + 14, ry + 9, pw / 2, k, pal.text_dim);
                 let vw = g.measure(0, 13, v).min(pw / 2);
                 draw_sans(buf, w, h, g, px + pw - 14 - vw, ry + 9, pw / 2, v, pal.text);
                 ry += 40;
             }
-            draw_sans(buf, w, h, g, px, ry + 10, pw, b"Opening Tatami...", pal.text_dim);
+            draw_sans(buf, w, h, g, px, ry + 10, pw, tr("setup-done-opening").as_bytes(), pal.text_dim);
         }
     }
 
@@ -4015,29 +4652,43 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
         gui.push_hit(x, by, bw, 32, act);
     };
     if s.step != Step::Done {
+        let (finish, without, plain) = (tr("setup-finish-button"), tr("setup-continue-no-password"), tr("setup-continue"));
         let mut next: &[u8] = match s.step {
-            Step::Idle => b"Finish",
-            Step::Account if s.password_len == 0 => b"Continue Without Password",
-            _ => b"Continue",
+            Step::Idle => finish.as_bytes(),
+            Step::Account if s.password_len == 0 => without.as_bytes(),
+            _ => plain.as_bytes(),
         };
-        let back_w = if s.step != Step::Layout { 88 + 8 } else { 0 };
+        let back_label = tr("setup-back");
+        let back_bw = (g.measure(0, 13, back_label.as_bytes()) + 32).max(88);
+        let back_w = if s.step != Step::Language { back_bw + 8 } else { 0 };
+        let later_label = tr("setup-later");
+        let later_w = (g.measure(0, 13, later_label.as_bytes()) + 24).max(120);
         let mut nw = (g.measure(0, 13, next) + 36).max(112);
         // Narrow windows: the short label first, then Set Up Later above the row,
         // so no two buttons ever overlap.
-        if 120 + 8 + back_w + nw > pw && s.step == Step::Account {
-            next = b"Continue";
-            nw = 112;
+        if later_w + 8 + back_w + nw > pw && s.step == Step::Account {
+            next = plain.as_bytes();
+            nw = (g.measure(0, 13, next) + 36).max(112);
         }
-        let later_y = if 120 + 8 + back_w + nw > pw { by - 40 } else { by };
-        draw_candy_button(buf, w, h, px, later_y, 120, 32, 9, ButtonStyle::Normal, gui.btn_state(UiAction::SetupSkip), &pal);
-        let lw = g.measure(0, 13, b"Set Up Later").min(108);
-        draw_sans(buf, w, h, g, px + (120 - lw) / 2, later_y + 8, 108, b"Set Up Later", button_text_color(ButtonStyle::Normal, &pal));
-        gui.push_hit(px, later_y, 120, 32, UiAction::SetupSkip);
-        let blocked = s.needs() == setup::Needs::Zone;
+        let later_y = if later_w + 8 + back_w + nw > pw { by - 40 } else { by };
+        draw_candy_button(buf, w, h, px, later_y, later_w, 32, 9, ButtonStyle::Normal, gui.btn_state(UiAction::SetupSkip), &pal);
+        let lw = g.measure(0, 13, later_label.as_bytes()).min(later_w - 12);
+        draw_sans(buf, w, h, g, px + (later_w - lw) / 2, later_y + 8, later_w - 12, later_label.as_bytes(), button_text_color(ButtonStyle::Normal, &pal));
+        gui.push_hit(px, later_y, later_w, 32, UiAction::SetupSkip);
+        let blocked = matches!(s.needs(), setup::Needs::Zone | setup::Needs::Language);
         button(buf, g, gui, px + pw - nw, nw, next, if blocked { ButtonStyle::Disabled } else { ButtonStyle::Primary }, UiAction::SetupNext);
-        if s.step != Step::Layout {
-            button(buf, g, gui, px + pw - nw - 8 - 88, 88, b"Back", ButtonStyle::Normal, UiAction::SetupBack);
+        if s.step != Step::Language {
+            button(buf, g, gui, px + pw - nw - 8 - back_bw, back_bw, back_label.as_bytes(), ButtonStyle::Normal, UiAction::SetupBack);
         }
+    }
+    if rtl {
+        g.end_mirror(buf, w, h, 0, wi);
+        for hit in gui.hits[..gui.hit_count].iter_mut().flatten() { hit.x = wi - hit.x - hit.w; }
+    }
+    // "Add Phone..." from the account step: the same Wink sheet as Users & Accounts.
+    if gui.wink.is_some() {
+        gui.clear_hits();
+        render_wink_sheet(buf, w, h, g, gui, &pal);
     }
 }
 
@@ -4325,6 +4976,67 @@ mod snapshots {
         std::fs::write(format!("{}/{}.ppm", dir, name), out).unwrap();
     }
     #[test]
+    fn hebrew_setup_reads_from_the_right() {
+        let (w, h) = (1280usize, 800usize);
+        let mut g = Glyphs::new();
+        let mut gui = GuiState::new();
+        let mut buf = vec![0u32; w * h];
+        let at = |gui: &GuiState, act: UiAction| gui.hits[..gui.hit_count].iter().flatten().find(|r| r.action == act).map(|r| r.x + r.w / 2);
+        let mut s = Setup::new();
+        render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
+        let (next_ltr, later_ltr) = (at(&gui, UiAction::SetupNext).unwrap(), at(&gui, UiAction::SetupSkip).unwrap());
+        assert!(next_ltr > later_ltr, "English: Continue on the right");
+        s.pick(sex_l10n::LANGUAGES.iter().position(|l| l.tag == "he").unwrap());
+        render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
+        let (next, later) = (at(&gui, UiAction::SetupNext).unwrap(), at(&gui, UiAction::SetupSkip).unwrap());
+        assert!(next < later, "Hebrew: Continue on the left");
+        assert_eq!(next, w as i32 - next_ltr, "hit regions follow the mirrored layout");
+        assert!(!g.mirroring(), "the next frame draws normally");
+    }
+
+    #[test]
+    fn every_language_draws_its_own_letters() {
+        let mut g = Glyphs::new();
+        let (w, h) = (720usize, 30 + 22 * sex_l10n::LANGUAGES.len());
+        let mut buf = vec![0x0010_1216u32; w * h];
+        let qmark = g.measure(0, 13, b"?");
+        for (i, l) in sex_l10n::LANGUAGES.iter().enumerate() {
+            let s = sex_l10n::Strings::system(l.tag);
+            let line = alloc::format!("{}  {}  {}", l.native, s.get("language-title"), s.get("app-loom"));
+            draw_sans(&mut buf, w, h, &mut g, 12, 12 + 22 * i as i32, w as i32 - 24, line.as_bytes(), 0x00F0_F0F0);
+            // No character falls back to "?": every script has a face.
+            let width = g.measure(0, 13, line.as_bytes());
+            let qs = line.chars().filter(|c| !c.is_whitespace()).count() as i32 * qmark;
+            assert!(width != qs, "{}: drawn as question marks", l.tag);
+        }
+        dump("languages", &buf, w, h);
+    }
+
+    #[test]
+    fn tatami_speaks_the_chosen_language() {
+        let (w, h) = (1280usize, 900usize);
+        let mut g = Glyphs::new();
+        for tag in ["de", "ja", "ko", "ru"] {
+            let mut m = Model::new(Config::new());
+            let i = sex_l10n::LANGUAGES.iter().position(|l| l.tag == tag).unwrap();
+            m.values.set(id::LANGUAGE, i as i32).unwrap();
+            let mut gui = GuiState::new();
+            gui.view = SidebarView::Language;
+            let mut buf = vec![0u32; w * h];
+            render_gui(&mut buf, w, h, &mut g, &mut gui, &m);
+            for label in ["Language & Region", "Samples", "Date"] {
+                let id = crate::l10n::ui_id(label);
+                if sex_l10n::Strings::system(tag).has_local(&id) {
+                    assert_ne!(crate::l10n::ui(label), label, "{tag}: {label} stayed English");
+                }
+            }
+            assert_ne!(crate::l10n::ui("Language & Region"), "Language & Region", "{tag}");
+            dump(&format!("tatami-language-{tag}"), &buf, w, h);
+        }
+        crate::l10n::set_ui(crate::l10n::ENGLISH);
+    }
+
+    #[test]
     fn setup_buttons_never_overlap() {
         let mut g = Glyphs::new();
         let mut gui = GuiState::new();
@@ -4348,6 +5060,42 @@ mod snapshots {
     }
 
     #[test]
+    fn keychain_card_has_every_field_and_prune_and_never_draws_the_key() {
+        let m = Model::new(Config::new());
+        let mut g = Glyphs::new();
+        let mut gui = GuiState::new();
+        gui.account.loaded = true;
+        gui.view = SidebarView::Accounts;
+        gui.keychain.available = true;
+        gui.keychain.count = 1;
+        gui.keychain.rows[0].name.set(b"nexusmods.com");
+        gui.keychain.rows[0].kind.set(b"api_key");
+        gui.keychain.rows[0].sites.set(b"api.nexusmods.com");
+        let (w, h) = (1280, 2400);
+        let mut buf = vec![0u32; w * h];
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m);
+        let has = |gui: &GuiState, a: UiAction| gui.hits[..gui.hit_count].iter().flatten().any(|r| r.action == a);
+        for f in [KeyField::Name, KeyField::Sites, KeyField::Apps, KeyField::Value] { assert!(has(&gui, UiAction::KeychainFocus(f)), "{f:?}"); }
+        assert!(has(&gui, UiAction::KeychainPrune(0)));
+        assert!(has(&gui, UiAction::KeychainKind));
+        // Add is offered only once the form holds a whole entry.
+        assert!(!has(&gui, UiAction::KeychainAdd));
+        let k = &mut gui.keychain;
+        k.focus = Some(KeyField::Name); for c in b"bad name!" { k.type_char(*c); }
+        assert_eq!(k.name.bytes(), b"badname");
+        k.focus = Some(KeyField::Sites); for c in b"*.com" { k.type_char(*c); }
+        k.focus = Some(KeyField::Value); for c in b"v\x07al" { k.type_char(*c); }
+        assert_eq!(k.value.bytes(), b"val");
+        assert!(!k.ready(), "*.com is too broad");
+        k.sites.set(b"api.example.com, *.example.org");
+        assert!(k.ready());
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m);
+        assert!(has(&gui, UiAction::KeychainAdd));
+        gui.keychain.clear_form();
+        assert_eq!(gui.keychain.value.b, [0u8; 512]);
+    }
+
+    #[test]
     fn backup_dates_and_typed_phrases() {
         let mut t = [0u8; 24];
         let n = civil_text(1_795_000_000, &mut t);
@@ -4356,6 +5104,25 @@ mod snapshots {
         assert_eq!((known, total), (3, 4));
         assert_eq!(leeloo_trousseau::word(w[1]), "winner");
     }
+    /// Host timing of full Tatami page renders in English (run with --release --ignored).
+    #[test]
+    #[ignore]
+    fn bench_english_pages() {
+        let (w, h) = (1280, 800);
+        let m = Model::new(Config::new());
+        let mut gui = GuiState::new();
+        let mut g = Glyphs::new();
+        let mut buf = vec![0u32; w * h];
+        for item in SIDEBAR_ITEMS.iter() { gui.view = item.view; render_gui(&mut buf, w, h, &mut g, &mut gui, &m); }
+        let rounds = 30;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            for item in SIDEBAR_ITEMS.iter() { gui.view = item.view; gui.scroll_y = 0; render_gui(&mut buf, w, h, &mut g, &mut gui, &m); }
+        }
+        let n = rounds * SIDEBAR_ITEMS.len();
+        std::println!("BENCH frames={} us_per_frame={:.1}", n, t.elapsed().as_secs_f64() * 1e6 / n as f64);
+    }
+
     #[test]
     fn snapshot_every_page() {
         let (w, h) = (1280, 800);
@@ -4389,6 +5156,24 @@ mod snapshots {
         let mut big = vec![0u32; w * tall];
         render_gui(&mut big, w, tall, &mut g, &mut gui, &m);
         dump("accounts-backup", &big, w, tall);
+        gui.keychain.available = true;
+        gui.keychain.count = 2;
+        for (row, (n, k, sites, apps)) in gui.keychain.rows.iter_mut().zip([("nexusmods.com", "api_key", "api.nexusmods.com", "sexport"), ("GITHUB_TOKEN", "token", "github.com, *.github.com", "sexport, vegavis")]) {
+            row.name.set(n.as_bytes()); row.kind.set(k.as_bytes()); row.sites.set(sites.as_bytes()); row.apps.set(apps.as_bytes());
+        }
+        gui.keychain.uses[0].set(b"2026-12-04 14:02 UTC   sexport used nexusmods.com");
+        gui.keychain.uses_n = 1;
+        gui.keychain.focus = Some(KeyField::Value);
+        for c in b"thunder.example" { gui.keychain.focus = Some(KeyField::Name); gui.keychain.type_char(*c); }
+        for c in b"api.example.com" { gui.keychain.focus = Some(KeyField::Sites); gui.keychain.type_char(*c); }
+        for c in b"sexport" { gui.keychain.focus = Some(KeyField::Apps); gui.keychain.type_char(*c); }
+        for c in b"s3cr3t-key" { gui.keychain.focus = Some(KeyField::Value); gui.keychain.type_char(*c); }
+        gui.keychain.note = b"Added. Only the apps and sites listed can use it.";
+        let taller = 2000;
+        let mut big = vec![0u32; w * taller];
+        render_gui(&mut big, w, taller, &mut g, &mut gui, &m);
+        dump("accounts-keychain", &big, w, taller);
+        gui.keychain = KeychainState::new();
         gui.account = AccountState::new();
         gui.view = SidebarView::Apps;
         render_gui(&mut buf, w, h, &mut g, &mut gui, &m);
@@ -4397,6 +5182,22 @@ mod snapshots {
         dump("menu", &buf, w, h);
         gui.menu = None;
         let mut s = Setup::new();
+        render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
+        dump("setup0-language", &buf, w, h);
+        s.next();
+        render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
+        dump("setup0-language-missing", &buf, w, h);
+        for tag in ["ja", "he", "ka", "uk"] {
+            let mut t = Setup::new();
+            t.pick(sex_l10n::LANGUAGES.iter().position(|l| l.tag == tag).unwrap());
+            render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &t, b"");
+            dump(&format!("setup0-language-{tag}"), &buf, w, h);
+            t.next();
+            render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &t, b"");
+            dump(&format!("setup1-keyboard-{tag}"), &buf, w, h);
+        }
+        s.pick(sex_l10n::LANGUAGES.iter().position(|l| l.tag == "de").unwrap());
+        s.next();
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
         dump("setup1-welcome", &buf, w, h);
         s.next();

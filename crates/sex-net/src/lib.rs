@@ -320,8 +320,9 @@ impl<'a> Engine<'a>{
         open.tcp.try_reserve(1).map_err(|_|Error::Length)?;open.groups.try_reserve(1).map_err(|_|Error::Length)?;
         let mut flow=tcp::Socket::new(tcp::SocketBuffer::new(rx),tcp::SocketBuffer::new(tx));
         flow.set_timeout(Some(Duration::from_secs(30)));flow.set_nagle_enabled(false);
-        // Acknowledge at once: a delayed ACK holds the sender to one window per delay.
-        flow.set_ack_delay(None);
+        // Let consecutive download segments share a cumulative ACK. Keep the
+        // deadline short for short responses and senders waiting on a lone segment.
+        flow.set_ack_delay(Some(Duration::from_millis(4)));
         open.tcp.push(self.flows.add(flow));open.groups.push(None);
         Ok(open.tcp.len()-1)
     }
@@ -584,6 +585,12 @@ impl<'a> Engine<'a>{
         if !flow.can_send(){return Ok(0);}
         flow.send_slice(bytes).map_err(|_|Error::Protocol)
     }
+    /// Whether flow `flow` has bytes to read and room to send, without touching either.
+    pub fn open_flow_ready(&self,flow:usize)->(bool,bool){
+        let Ok(h)=self.tcp_handle(flow) else{return (false,false)};
+        let f=self.flows.get::<tcp::Socket>(h);
+        (f.can_recv(),f.may_send()&&f.can_send())
+    }
     pub fn open_receive(&mut self,flow:usize,out:&mut[u8])->Result<usize,Error>{
         let flow=self.flows.get_mut::<tcp::Socket>(self.tcp_handle(flow)?);
         if !flow.can_recv(){return Ok(0);}
@@ -678,6 +685,12 @@ impl<'a> Engine<'a>{
         let Ok((bytes,meta))=s.recv() else{return Ok(None)};
         let n=bytes.len().min(out.len());out[..n].copy_from_slice(&bytes[..n]);
         Ok(Some((Address::of(meta.endpoint.addr),meta.endpoint.port,n)))
+    }
+    /// Whether UDP socket `i` holds a datagram, and has room for one more to send.
+    pub fn open_udp_ready(&self,i:usize)->(bool,bool){
+        let Ok(h)=self.udp_handle(i) else{return (false,false)};
+        let s=self.flows.get::<udp::Socket>(h);
+        (s.can_recv(),s.can_send())
     }
     pub fn open_udp_close(&mut self,i:usize){if let Ok(h)=self.udp_handle(i){self.flows.get_mut::<udp::Socket>(h).close();}}
     pub fn statistics(&self)->Statistics{self.stats}

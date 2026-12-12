@@ -192,8 +192,9 @@ use sex_pdx::sound_mixer as mixer;
 
 /// The person's settings: master volume and mute, and each row's volume and mute.
 /// `mic`: rows whose program the person let hear the microphone, until it ends.
-struct Mixer { master: u8, muted: bool, mic_volume: u8, mic_muted: bool, rows: [u8; STREAMS], rows_muted: [bool; STREAMS], mic: [bool; STREAMS] }
-static mut MIXER: Mixer = Mixer { master: 100, muted: false, mic_volume: 100, mic_muted: false, rows: [100; STREAMS], rows_muted: [false; STREAMS], mic: [false; STREAMS] };
+/// `input`: the microphone the person chose (`mixer::INPUT_*`, `INPUT_AUTO` for Bell's pick).
+struct Mixer { master: u8, muted: bool, mic_volume: u8, mic_muted: bool, rows: [u8; STREAMS], rows_muted: [bool; STREAMS], mic: [bool; STREAMS], input: u8 }
+static mut MIXER: Mixer = Mixer { master: 100, muted: false, mic_volume: 100, mic_muted: false, rows: [100; STREAMS], rows_muted: [false; STREAMS], mic: [false; STREAMS], input: mixer::INPUT_AUTO };
 fn settings() -> &'static mut Mixer { unsafe { &mut *core::ptr::addr_of_mut!(MIXER) } }
 
 /// For media keys: which PD each row's program is while it has played since it
@@ -233,6 +234,11 @@ enum Card {
     /// `input`: the card's first input stream (a microphone), when it has one.
     Virtio { card: VirtIOSound<PoolHal, LeaseTransport>, stream: u32, input: Option<u32> },
     Hda(crate::hda::Hda),
+    /// AMD's Audio Coprocessor 7.0 and the RT721 codec behind it (`crate::acp`).
+    Acp(AcpCard),
+    /// The ACP and, beside it, the Radeon's HDMI/DP audio (`crate::pair`): Bell plays
+    /// to one of them, the person's pick or, on AUTO, headphones, a monitor, speakers.
+    Pair(PairCard),
     /// A USB sound card SexUSB drives: periods go through `sex_pdx::usb_audio`'s ring,
     /// and one is done once SexUSB has taken its last frame (`ends`, by token).
     Usb { link: sex_pdx::usb_audio::Shared, ends: [u64; IN_FLIGHT], next: u16 },
@@ -242,6 +248,8 @@ impl Card {
         match self {
             Card::Virtio { card, .. } => card.pcm_xfer_ok(token).is_ok(),
             Card::Hda(h) => h.done(token),
+            Card::Acp(a) => a.done(token),
+            Card::Pair(p) => p.done(token),
             Card::Usb { link, ends, .. } => link.card().is_none() || link.taken() >= ends[token as usize % IN_FLIGHT],
         }
     }
@@ -250,6 +258,8 @@ impl Card {
             Card::Virtio { card, stream, .. } => card.pcm_xfer_nb(*stream, period).map_err(|e| {
                 sex_pdx::serial_record!("[bell.sound.xfer.error] {:?}", e); "xfer" }),
             Card::Hda(h) => h.submit(period).ok_or("ring_full"),
+            Card::Acp(a) => a.submit(period).ok_or("ring_full"),
+            Card::Pair(p) => p.submit(period).ok_or("ring_full"),
             Card::Usb { link, ends, next } => {
                 if link.card().is_none() { return Err("usb_gone"); }
                 let frames = unsafe { core::slice::from_raw_parts(period.as_ptr() as *const [i16; 2], PERIOD_FRAMES) };
@@ -271,6 +281,8 @@ impl Card {
         match self {
             Card::Virtio { .. } => true,
             Card::Hda(h) => h.room(),
+            Card::Acp(a) => a.room(),
+            Card::Pair(p) => p.room(),
             Card::Usb { link, .. } => link.card().is_some() && link.room() >= PERIOD_FRAMES as u64,
         }
     }
@@ -278,16 +290,22 @@ impl Card {
     fn start(&mut self) -> bool {
         match self {
             Card::Virtio { card, stream, .. } => card.pcm_start(*stream).is_ok(),
-            Card::Hda(_) | Card::Usb { .. } => true,
+            Card::Hda(_) | Card::Acp(_) | Card::Pair(_) | Card::Usb { .. } => true,
         }
     }
     fn stream(&self) -> u32 { match self { Card::Virtio { stream, .. } => *stream, _ => 0 } }
-    fn name(&self) -> &'static str { match self { Card::Virtio { .. } => "virtio", Card::Hda(_) => "hda", Card::Usb { .. } => "usb" } }
+    fn name(&self) -> &'static str { match self { Card::Virtio { .. } => "virtio", Card::Hda(_) => "hda", Card::Acp(_) => "acp", Card::Pair(_) => "acp+hdmi", Card::Usb { .. } => "usb" } }
     /// The outputs word: how many, their kinds, and which play.
     fn outputs(&self) -> u64 {
         match self {
             Card::Virtio { .. } => mixer::outputs(1, &[mixer::VIRTUAL]),
             Card::Usb { .. } => mixer::outputs(1, &[mixer::USB]),
+            Card::Acp(a) => mixer::outputs(a.on() as u8, &[mixer::SPEAKER, mixer::HEADPHONES]) | if a.auto { mixer::OUTPUTS_AUTO } else { 0 },
+            Card::Pair(p) => {
+                let mut kinds = [0u8; crate::pair::LAPTOP_OUTPUTS + crate::pair::MAX_MONITORS];
+                let n = p.kinds(&mut kinds);
+                mixer::outputs(p.on() as u8, &kinds[..n]) | if p.auto { mixer::OUTPUTS_AUTO } else { 0 }
+            }
             Card::Hda(h) => {
                 let mut kinds = [0u8; mixer::MAX_OUTPUTS];
                 let n = h.outputs.min(mixer::MAX_OUTPUTS);
@@ -303,34 +321,59 @@ impl Card {
             }
         }
     }
-    fn select(&mut self, mask: u64) -> bool {
-        match self {
+    /// The person's pick. Returns (accepted, moved to another card).
+    fn select(&mut self, mask: u64) -> (bool, bool) {
+        if let Card::Pair(p) = self {
+            if mask != mixer::AUTO && mask > 0xFF { return (false, false); }
+            let r = p.select(mask as u32, mask == mixer::AUTO);
+            sex_pdx::serial_record!("[bell.pair.select] mask={:#x} ok={} moved={} side={:?}", mask, r.0 as u8, r.1 as u8, p.side);
+            return r;
+        }
+        let ok = match self {
             Card::Virtio { .. } | Card::Usb { .. } => mask & 1 == 1 || mask == mixer::AUTO,
             // The person's own pick stops Bell following the jack; AUTO resumes it.
             Card::Hda(h) if mask == mixer::AUTO => { h.auto = true; let home = h.home; h.select(home); h.follow_jack(); true }
             Card::Hda(h) => { let ok = mask <= 0xFF && h.select(mask as u32); if ok { h.auto = false; } ok }
-        }
+            Card::Acp(a) if mask == mixer::AUTO => a.follow().is_ok(),
+            Card::Acp(a) => mask <= 0xFF && a.select(mask as u32),
+            Card::Pair(_) => false,
+        };
+        (ok, false)
     }
-    /// Looks at the headphone jack, at most twice a second.
-    fn follow_jack(&mut self) {
+    /// Looks at the headphone jack, at most twice a second. True when playback moved
+    /// to the other card of a pair (the periods in flight were the old card's).
+    fn follow_jack(&mut self) -> bool {
+        if let Card::Pair(p) = self { return pair_turn(p); }
+        if let Card::Acp(a) = self { acp_poll(a); return false; }
         if let Card::Hda(h) = self {
             static mut LAST: u64 = 0;
             let now = sex_pdx::get_ticks();
-            if now.wrapping_sub(unsafe { LAST }) < 500 { return; }
+            if now.wrapping_sub(unsafe { LAST }) < 500 { return false; }
             unsafe { LAST = now };
             h.follow_jack();
         }
+        false
+    }
+    /// The ACP card, alone or in a pair.
+    fn acp(&mut self) -> Option<&mut AcpCard> {
+        match self { Card::Acp(a) => Some(a), Card::Pair(p) => Some(&mut p.laptop), _ => None }
     }
     /// A USB card with no microphone of its own records from the card it took over
     /// from (the laptop's microphone next to USB speakers).
     fn has_input(&self) -> bool {
-        match self { Card::Virtio { input, .. } => input.is_some(), Card::Hda(h) => h.has_mic(), Card::Usb { .. } => parked().is_some_and(|c| c.has_input()) }
+        match self { Card::Virtio { input, .. } => input.is_some(), Card::Hda(h) => h.has_mic(), Card::Acp(_) | Card::Pair(_) => true, Card::Usb { .. } => parked().is_some_and(|c| c.has_input()) }
     }
     /// Starts or stops the microphone stream.
     fn input_run(&mut self, on: bool) -> bool {
         match self {
             Card::Virtio { card, input: Some(i), .. } => if on { card.pcm_start(*i).is_ok() } else { card.pcm_stop(*i).is_ok() },
             Card::Hda(h) => if on { h.mic_start() } else { h.mic_stop() },
+            Card::Acp(_) | Card::Pair(_) => {
+                let a = self.acp().unwrap();
+                let r = if on { a.mic_start() } else { a.mic_stop() };
+                if let Err(e) = r { sex_pdx::serial_record!("[bell.acp.mic.error] on={} step={}", on as u8, e.name()); }
+                r.is_ok()
+            }
             Card::Usb { .. } => parked().is_some_and(|c| c.input_run(on)),
             _ => false,
         }
@@ -353,6 +396,7 @@ impl Card {
                 n
             }),
             Card::Hda(h) => h.mic_take(out).then_some(crate::hda::PERIOD_BYTES.min(PERIOD_BYTES)),
+            Card::Acp(_) | Card::Pair(_) => self.acp().unwrap().mic_take(out).then_some(crate::acp::PERIOD_BYTES.min(PERIOD_BYTES)),
             Card::Usb { .. } => parked().and_then(|c| c.input_take(out)),
             _ => None,
         }
@@ -393,6 +437,10 @@ struct Player {
     heard: u64,
     /// The microphone is a USB one (headset or microphone, through SexUSB), not the card's.
     mic_usb: bool,
+    /// The microphone is the built-in one on the audio DSP (`crate::dsp`).
+    mic_dsp: bool,
+    /// The `mixer::inputs` word: which microphones there are and which records.
+    inputs: u64,
 }
 /// The period being mixed, kept off the service's small stack.
 static mut MIX: [[i32; 2]; PERIOD_FRAMES] = [[0; 2]; PERIOD_FRAMES];
@@ -527,15 +575,50 @@ impl Player {
     /// The microphone: tell each asking program where it stands, run the input stream
     /// while anyone may listen, and copy what it hears into each listener's ring.
     fn listen_pump(&mut self) {
-        // A USB microphone, when one is plugged in, wins over the card's own.
+        // Which microphones there are, and which records: a program's own pick while
+        // it listens, else the person's, else a USB mic, a plugged-in headset, then the
+        // built-in mics (on the audio DSP when there is one, else the card's own input).
         let usb = usb_link().filter(|l| l.mic().is_some());
-        if usb.is_some() != self.mic_usb {
-            if self.hearing { self.input_run(false); self.hearing = false; self.asked = 0; }
-            self.mic_usb = usb.is_some();
-            sex_pdx::serial_record!("[bell.mic.source] usb={} vendor={:#06x} product={:#06x}", self.mic_usb as u8,
-                usb.and_then(|l| l.mic()).map_or(0, |m| m.0), usb.and_then(|l| l.mic()).map_or(0, |m| m.1));
+        let dsp = crate::dsp::get().is_some();
+        let card = self.card.has_input();
+        let jack = card && self.jack_mic();
+        let mut present = 0u8;
+        if usb.is_some() { present |= 1 << mixer::INPUT_USB; }
+        if jack { present |= 1 << mixer::INPUT_HEADSET; }
+        if dsp || (card && !jack) { present |= 1 << mixer::INPUT_BUILT_IN; }
+        let has = |k: u8| k != mixer::INPUT_AUTO && k < mixer::INPUT_KINDS && present & 1 << k != 0;
+        let asked = (0..STREAMS).filter(|&i| self.listener(i))
+            .map(|i| self.streams[i].map_or(0, |st| st.ring.load(ring::INPUT)) as u8).find(|&k| has(k));
+        let chosen = settings().input;
+        let kind = asked.or(Some(chosen).filter(|&k| has(k))).unwrap_or_else(|| {
+            [mixer::INPUT_USB, mixer::INPUT_HEADSET, mixer::INPUT_BUILT_IN].into_iter().find(|&k| has(k)).unwrap_or(mixer::INPUT_AUTO)
+        });
+        let (use_usb, use_dsp) = (kind == mixer::INPUT_USB, kind == mixer::INPUT_BUILT_IN && dsp);
+        // The ACP's RT721 records from either its headset mic or the built-in mics.
+        if let Some(a) = self.card.acp() {
+            match a.mic_select(kind == mixer::INPUT_HEADSET) {
+                Ok(true) => sex_pdx::serial_record!("[bell.acp.mic.source] input={} device={:?}", mixer::input_name(kind), a.mic_source()),
+                Ok(false) => {}
+                Err(e) => sex_pdx::serial_record!("[bell.acp.mic.error] on=1 step={}", e.name()),
+            }
         }
-        let input = self.mic_usb || self.card.has_input();
+        if use_usb != self.mic_usb || use_dsp != self.mic_dsp {
+            if self.hearing { self.input_run(false); self.hearing = false; self.asked = 0; }
+            self.mic_usb = use_usb;
+            self.mic_dsp = use_dsp;
+            sex_pdx::serial_record!("[bell.mic.source] input={} usb={} dsp={} vendor={:#06x} product={:#06x}", mixer::input_name(kind),
+                use_usb as u8, use_dsp as u8, usb.and_then(|l| l.mic()).map_or(0, |m| m.0), usb.and_then(|l| l.mic()).map_or(0, |m| m.1));
+        }
+        let input = present != 0;
+        let used = if input && self.listening() { kind } else { mixer::INPUT_AUTO };
+        let word = mixer::inputs(present, used, chosen);
+        if word != self.inputs {
+            self.inputs = word;
+            sex_pdx::serial_record!("[bell.mic.inputs] present={:#x} used={} chosen={}", present, mixer::input_name(used), mixer::input_name(chosen));
+        }
+        for st in self.streams.iter().flatten() {
+            if !crate::restricted::denied(st.pd) && st.ring.load(ring::INPUTS) != word { st.ring.store(ring::INPUTS, word); }
+        }
         for (i, st) in self.streams.iter().enumerate() {
             let Some(st) = st else { continue };
             if crate::restricted::denied(st.pd){continue;}
@@ -584,11 +667,26 @@ impl Player {
             if self.heard == 0 { sex_pdx::serial_record!("[bell.mic.first] frames={}", n); }
             self.heard += n;
         }
-        while self.hearing && !self.mic_usb && self.asked < LISTEN_AHEAD && self.card.input_ask() { self.asked += 1; }
+        while self.hearing && !self.mic_usb && !self.mic_dsp && self.asked < LISTEN_AHEAD && self.card.input_ask() { self.asked += 1; }
+    }
+
+    /// A headset microphone plugged into the HD Audio card, looked at once a second
+    /// (each look is a codec verb per sensing jack).
+    fn jack_mic(&mut self) -> bool {
+        static mut LAST: (u64, bool) = (0, false);
+        let now = sex_pdx::get_ticks();
+        let (at, was) = unsafe { LAST };
+        if at != 0 && now.wrapping_sub(at) < 1000 { return was; }
+        let plugged = match &mut self.card { Card::Hda(h) => h.jack_mic_plugged(), Card::Acp(a) => a.headset_mic(), Card::Pair(p) => p.laptop.headset_mic(), _ => false };
+        unsafe { LAST = (now.max(1), plugged) };
+        plugged
     }
 
     /// Starts or stops whichever microphone is in use.
     fn input_run(&mut self, on: bool) -> bool {
+        if self.mic_dsp {
+            return crate::dsp::get().is_some_and(|d| if on { d.start() } else { d.stop() });
+        }
         match usb_link().filter(|_| self.mic_usb) {
             Some(l) => { l.set_listen(on); true }
             None => self.card.input_run(on),
@@ -596,6 +694,9 @@ impl Player {
     }
     /// What the microphone in use heard since last asked, as S16 stereo bytes in `out`.
     fn input_take(&mut self, out: &mut [u8; PERIOD_BYTES]) -> Option<usize> {
+        if self.mic_dsp {
+            return crate::dsp::get().and_then(|d| d.take(out).then_some(crate::hda::PERIOD_BYTES.min(PERIOD_BYTES)));
+        }
         let Some(l) = usb_link().filter(|_| self.mic_usb) else { return self.card.input_take(out) };
         let frames = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut [i16; 2], PERIOD_FRAMES) };
         let n = l.read_heard(frames);
@@ -618,7 +719,7 @@ impl Player {
     }
 
     fn pump(&mut self) {
-        self.card.follow_jack();
+        if self.card.follow_jack() { self.forget_flying(); }
         self.listen_pump();
         // Reap finished periods in order; the device returns them as it plays.
         while self.flying > 0 {
@@ -653,7 +754,18 @@ impl Player {
             }
             match self.card.submit(&period) {
                 Ok(token) => { self.tokens[(self.first + self.flying) % IN_FLIGHT] = token; self.flying += 1; }
-                Err(_) => { self.len = 0; break; }
+                Err(_) => {
+                    // The period never reaches the card, but its frames were taken from
+                    // the streams' rings: count them as played, as forget_flying does,
+                    // so a program's clock does not fall behind for good.
+                    for (i, st) in self.streams.iter().enumerate() {
+                        let n = self.took[slot][i];
+                        if let (Some(st), true) = (st, n > 0) { if !crate::restricted::denied(st.pd) { st.ring.store(ring::PLAYED, st.ring.load(ring::PLAYED) + n as u64); } }
+                        self.took[slot][i] = 0;
+                    }
+                    self.len = 0;
+                    break;
+                }
             }
         }
         if !self.started && self.flying > 0 {
@@ -700,10 +812,13 @@ pub fn init() {
 fn player_with(card: Card) -> Player {
     Player { card, started: false, notes: [Note { hz: 0, frames: 0, volume: 0 }; NOTES],
         head: 0, len: 0, done: 0, phase: 0, pcm_head: 0, pcm_len: 0, tokens: [0; IN_FLIGHT], first: 0, flying: 0,
-        period: [0; PERIOD_BYTES], played: 0, streams: [None; STREAMS], took: [[0; STREAMS]; IN_FLIGHT], hearing: false, asked: 0, heard: 0, mic_usb: false }
+        period: [0; PERIOD_BYTES], played: 0, streams: [None; STREAMS], took: [[0; STREAMS]; IN_FLIGHT], hearing: false, asked: 0, heard: 0, mic_usb: false, mic_dsp: false, inputs: mixer::inputs(0, 0, 0) }
 }
 
 fn open() -> Result<Player, &'static str> {
+    // AMD's ACP, when BOOT leased it, is the laptop's own sound; the HD Audio lease
+    // beside it is the Radeon's HDMI/DP audio, which runs beside it as a pair.
+    if let Some(acp) = open_acp() { return Ok(player_with(pair_with_hdmi(acp))); }
     let info = sex_pdx::memory_region_info(v::SLOT_SOUND).map_err(|_| "no_lease")?;
     if info.rights != m::QUERY_VIEW | m::READ | m::WRITE || info.peer_pd.is_some() { return Err("lease_rights"); }
     let view = sex_pdx::memory_region_full_view(v::SLOT_SOUND, m::QUERY_VIEW | m::READ | m::WRITE).map_err(|_| "no_view")?;
@@ -738,19 +853,29 @@ fn open() -> Result<Player, &'static str> {
     Ok(player_with(Card::Virtio { card, stream, input }))
 }
 
-/// An HD Audio controller (Intel, AMD, Radeon HDMI/DP): its own DMA pool, then the
-/// codec bring-up.
-fn open_hda(view: m::RegionView, pci_vendor: u16) -> Result<Player, &'static str> {
+/// The HD Audio lease's DMA pool and bus-master bits, before the controller opens.
+fn hda_lease(view: m::RegionView) -> Result<m::RegionView, &'static str> {
     if view.dma_address.is_some() { return Err("lease_dma"); }
     let dma_info = sex_pdx::memory_region_info(sex_pdx::SLOT_DMA_REGION).map_err(|_| "no_dma")?;
     if dma_info.region_id != c::HDA_DMA_REGION_ID || dma_info.length != c::HDA_DMA_BYTES { return Err("dma_region"); }
     let dma = sex_pdx::memory_region_full_view(sex_pdx::SLOT_DMA_REGION, dma_info.rights).map_err(|_| "no_dma_view")?;
     let reply = sex_pdx::device_command(v::SLOT_SOUND, c::NIC_BITS as u64, 0).map_err(|_| "command")?;
     if reply.after & c::NIC_BITS != c::NIC_BITS { return Err("command_bits"); }
+    Ok(dma)
+}
+
+/// An HD Audio controller (Intel, AMD, Radeon HDMI/DP): its own DMA pool, then the
+/// codec bring-up.
+fn open_hda(view: m::RegionView, pci_vendor: u16) -> Result<Player, &'static str> {
+    let dma = hda_lease(view)?;
     // BOOT programs one MSI/MSI-X vector when the manifest asks and the controller
     // offers one; behind VMD or without either, Bell polls as it always did.
     let lease = sex_pdx::device::at_slot(v::SLOT_SOUND).filter(|l| l.vectors > 0);
     let mut h = crate::hda::Hda::open(view, dma, lease.is_some(), pci_vendor)?;
+    // Tiger Lake's built-in microphones sit on the audio DSP in the same function.
+    if let Some(l) = sex_pdx::device::at_slot(v::SLOT_SOUND) {
+        crate::dsp::set(crate::dsp::Dsp::open(view.virtual_address as usize, view.length as usize, l.vendor, l.device));
+    }
     match lease {
         Some(l) => match sex_pdx::device::irq_unmask(v::SLOT_SOUND, 0) {
             Ok(()) => sex_pdx::serial_record!("[bell.hda.irq] mode={} vectors={} bit={} polling=0", l.mode.name(), l.vectors, l.first_bit),
@@ -765,6 +890,181 @@ fn open_hda(view: m::RegionView, pci_vendor: u16) -> Result<Player, &'static str
         h.vendor, h.dac, h.pins, crate::hda::PERIODS, crate::hda::PERIOD_BYTES);
     sex_pdx::serial_record!("[bell.mic.card] input={}", h.mic_inputs());
     Ok(player_with(Card::Hda(h)))
+}
+
+// ── AMD Audio Coprocessor (ACP 7.0) ───────────────────────────────────
+type AcpCard = crate::acp::Card<AcpRegs, AcpPool>;
+
+/// The ACP's register view, for `sex_acp`.
+#[derive(Clone, Copy)]
+pub struct AcpRegs { base: usize, len: usize }
+impl AcpRegs {
+    fn at(&self, o: u32) -> *mut u32 {
+        assert!(o as usize + 4 <= self.len, "BELL_ACP_MMIO_OUTSIDE_VIEW");
+        (self.base + o as usize) as *mut u32
+    }
+}
+impl sex_acp::Mmio for AcpRegs {
+    fn read(&mut self, o: u32) -> u32 { unsafe { self.at(o).read_volatile() } }
+    fn write(&mut self, o: u32, v: u32) { unsafe { self.at(o).write_volatile(v) } }
+    /// Long waits sleep on the 1 ms tick; short ones read a register (each read is a
+    /// round trip to the chip of at least about half a microsecond).
+    fn delay_us(&mut self, us: u32) {
+        if us >= 2000 {
+            let until = sex_pdx::get_ticks() + (us as u64).div_ceil(1000);
+            while sex_pdx::get_ticks() < until { sex_pdx::sys_yield(); }
+        } else {
+            for _ in 0..us.max(1) * 2 { let _ = self.read(sex_acp::regs::PGFSM_STATUS); }
+        }
+    }
+}
+
+/// The ACP's DMA pool (`sex_pdx::amd_acp::SLOT_DMA`). Every write is flushed from
+/// the CPU caches and every read is preceded by a flush, as Bell does for AMD HD
+/// Audio, so a transfer that skips the caches still sees what Bell wrote.
+pub struct AcpPool { va: usize, pa: u64, len: usize }
+impl AcpPool {
+    fn flush(&self, at: usize, bytes: usize) {
+        assert!(at + bytes <= self.len, "BELL_ACP_DMA_OUTSIDE_POOL");
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut line = (self.va + at) & !63;
+            while line < self.va + at + bytes {
+                unsafe { core::arch::x86_64::_mm_clflush(line as *const u8) };
+                line += 64;
+            }
+            unsafe { core::arch::x86_64::_mm_mfence() };
+        }
+    }
+}
+impl crate::acp::Dma for AcpPool {
+    fn bus(&self) -> u64 { self.pa }
+    fn len(&self) -> usize { self.len }
+    fn write(&mut self, at: usize, data: &[u8]) {
+        assert!(at + data.len() <= self.len, "BELL_ACP_DMA_OUTSIDE_POOL");
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (self.va + at) as *mut u8, data.len()) };
+        self.flush(at, data.len());
+    }
+    fn read(&mut self, at: usize, out: &mut [u8]) {
+        self.flush(at, out.len());
+        unsafe { core::ptr::copy_nonoverlapping((self.va + at) as *const u8, out.as_mut_ptr(), out.len()) };
+    }
+    fn zero(&mut self, at: usize, len: usize) {
+        assert!(at + len <= self.len, "BELL_ACP_DMA_OUTSIDE_POOL");
+        unsafe { core::ptr::write_bytes((self.va + at) as *mut u8, 0, len) };
+        self.flush(at, len);
+    }
+}
+
+// ── The ACP and the Radeon's HDMI/DP audio together ───────────────────
+type PairCard = crate::pair::Pair<AcpCard, crate::hda::Hda>;
+
+impl crate::pair::Monitors for crate::hda::Hda {
+    fn outputs(&self) -> usize { self.outputs }
+    fn display(&self, k: usize) -> Option<crate::hdmi::Display> { crate::hda::Hda::display(self, k) }
+    fn sense(&mut self, k: usize) -> u32 { crate::hda::Hda::sense(self, k) }
+    fn eld(&mut self, k: usize) -> Option<crate::hdmi::Eld> { crate::hda::Hda::eld(self, k) }
+    fn pick(&mut self, k: usize) -> bool { self.select(1 << k) }
+    fn room(&mut self) -> bool { crate::hda::Hda::room(self) }
+    fn submit(&mut self, period: &[u8]) -> Option<u16> {
+        crate::hda::Hda::submit(self, period.try_into().ok()?)
+    }
+    fn done(&mut self, token: u16) -> bool { crate::hda::Hda::done(self, token) }
+}
+
+/// The ACP card, paired with the HD Audio lease beside it when that is the
+/// Radeon's display audio (an HD Audio function with only monitor outputs). Without
+/// one, or when it does not come up, the ACP runs alone as before.
+fn pair_with_hdmi(acp: AcpCard) -> Card {
+    let Ok(view) = sex_pdx::memory_region_full_view(v::SLOT_SOUND, m::QUERY_VIEW | m::READ | m::WRITE) else { return Card::Acp(acp) };
+    let info = sex_pdx::memory_region_info(v::SLOT_SOUND).ok();
+    if info.is_none_or(|i| i.rights != m::QUERY_VIEW | m::READ | m::WRITE || i.peer_pd.is_some()) { return Card::Acp(acp); }
+    let vendor = match sex_pdx::device_identity(v::SLOT_SOUND) { Ok(id) if id.vendor == 0x1002 => id.vendor, _ => return Card::Acp(acp) };
+    // Polled: the ACP side polls too, so the HD Audio vector stays masked.
+    let opened = hda_lease(view).and_then(|dma| crate::hda::Hda::open(view, dma, false, vendor));
+    let h = match opened {
+        Ok(h) if (0..h.outputs).all(|k| h.display(k).is_some()) => h,
+        Ok(_) => { sex_pdx::serial_record!("[bell.pair.absent] reason=not_display_only"); return Card::Acp(acp); }
+        Err(e) => { sex_pdx::serial_record!("[bell.pair.absent] reason={}", e); return Card::Acp(acp); }
+    };
+    let p = crate::pair::Pair::new(acp, h);
+    sex_pdx::serial_record!("[bell.pair.ready] monitors={} sinks={:#x} side={:?} polling=1", p.monitors.outputs, p.sinks, p.side);
+    Card::Pair(p)
+}
+
+/// One look at both cards: the ACP's jack and alerts, then the monitor pins.
+fn pair_turn(p: &mut PairCard) -> bool {
+    acp_poll(&mut p.laptop);
+    let (plug, moved) = p.turn(sex_pdx::get_ticks());
+    if let Some(g) = plug {
+        let name = g.eld.as_ref().map_or(&b""[..], |e| e.name());
+        sex_pdx::serial_record!("[bell.pair.monitor] output={} present={} eld_valid={} name={} sinks={:#x}",
+            g.output, g.present as u8, g.eld_valid as u8, core::str::from_utf8(name).unwrap_or("?"), p.sinks);
+    }
+    if moved { sex_pdx::serial_record!("[bell.pair.side] side={:?} auto={}", p.side, p.auto as u8); }
+    moved
+}
+
+/// The ACP lease, when BOOT gave one (`sex_hwdb::manifest::BELL`, revision 0x70 only).
+/// None, and nothing logged, without it; a lease that does not come up is logged
+/// with the step it stopped at and Bell carries on with any other card.
+fn open_acp() -> Option<AcpCard> {
+    use sex_pdx::amd_acp as a;
+    let info = sex_pdx::memory_region_info(a::SLOT).ok()?;
+    let absent = |reason: &str| { sex_pdx::serial_record!("[bell.acp.absent] reason={}", reason); None };
+    if info.rights != m::QUERY_VIEW | m::READ | m::WRITE || info.peer_pd.is_some() || info.length < a::REGISTER_BYTES { return absent("lease_shape"); }
+    let Ok(view) = sex_pdx::memory_region_full_view(a::SLOT, m::QUERY_VIEW | m::READ | m::WRITE) else { return absent("no_view") };
+    match sex_pdx::device_identity(a::SLOT) {
+        Ok(id) if id.vendor == 0x1022 && id.product == 0x15e2 => {}
+        _ => return absent("identity"),
+    }
+    let dma_ok = sex_pdx::memory_region_info(a::SLOT_DMA).ok().filter(|d| d.region_id == a::DMA_REGION_ID && d.length == a::DMA_BYTES);
+    let Some(dma_info) = dma_ok else { return absent("dma_region") };
+    let Ok(dma) = sex_pdx::memory_region_full_view(a::SLOT_DMA, dma_info.rights) else { return absent("no_dma_view") };
+    let Some(pa) = dma.dma_address else { return absent("no_dma_address") };
+    // Linux `pci_enable_device` + `pci_set_master` before `acp_hw_init`.
+    match sex_pdx::device_command(a::SLOT, c::NIC_BITS as u64, 0) {
+        Ok(r) if r.after & c::NIC_BITS == c::NIC_BITS => {}
+        _ => return absent("command"),
+    }
+    let regs = AcpRegs { base: view.virtual_address as usize, len: view.length as usize };
+    let pool = AcpPool { va: dma.virtual_address as usize, pa, len: dma.length as usize };
+    let lease = sex_pdx::device::at_slot(a::SLOT);
+    match crate::acp::Card::open(regs, pool, 0x70) {
+        Ok(card) => {
+            sex_pdx::serial_record!("[bell.acp.ready] link={} device={} part={:#06x} class={} variant={} playing={:?} irq={} polling=1",
+                crate::acp::LINK, card.device, card.id.part, card.id.class,
+                match card.codec.wf_id { Some(sex_rt721::WF_S) => "s", Some(_) => "u", None => "unknown" },
+                card.playing(), lease.map_or("none", |l| l.mode.name()));
+            Some(card)
+        }
+        Err(e) => {
+            sex_pdx::serial_record!("[bell.acp.absent] reason={} detail={:?}", e.name(), e);
+            None
+        }
+    }
+}
+
+/// The jack and the codec's alerts, looked at every 100 ms (each look is one ping).
+fn acp_poll(a: &mut AcpCard) {
+    static mut LAST: u64 = 0;
+    let now = sex_pdx::get_ticks();
+    if now.wrapping_sub(unsafe { LAST }) < 100 { return; }
+    unsafe { LAST = now };
+    match a.poll(now) {
+        Ok(Some(crate::acp::Event::Jack { state, playing })) =>
+            sex_pdx::serial_record!("[bell.acp.jack] state={:#x} playing={:?} auto={}", state, playing, a.auto as u8),
+        Ok(None) => {}
+        Err(e) => sex_pdx::serial_record!("[bell.acp.poll.error] step={} detail={:?}", e.name(), e),
+    }
+    // A wired headset's buttons: keys through Input (`touchpad::OP_HOTKEY`), so the
+    // Shell's media keys handle them as a keyboard's.
+    for key in sex_rt721::keys(a.take_buttons()) {
+        let usage = crate::acp::key_usage(key);
+        let status = usage.map(|u| sex_pdx::pdx_call(sex_pdx::touchpad::ROUTE_SLOT, sex_pdx::touchpad::OP_HOTKEY, u as u64, 0, 0).0);
+        sex_pdx::serial_record!("[bell.acp.button] key={:?} usage={:#x} status={:?}", key, usage.unwrap_or(0), status);
+    }
 }
 
 // ── USB sound cards ───────────────────────────────────────────────────
@@ -831,7 +1131,19 @@ pub fn present() -> bool { usb_check(); player().is_some() }
 
 /// The machine is going to sleep or woke: the HDA codecs go to D3 and back.
 pub fn device_sleep(asleep: bool) -> u32 {
-    match player().map(|p| &mut p.card) { Some(Card::Hda(h)) => h.power(asleep), _ => 0 }
+    match player().map(|p| &mut p.card) {
+        Some(Card::Hda(h)) => h.power(asleep),
+        Some(Card::Acp(a)) => acp_sleep(a, asleep),
+        // Two PCI functions: each runs its own sleep sequence.
+        Some(Card::Pair(p)) => acp_sleep(&mut p.laptop, asleep) + p.monitors.power(asleep),
+        _ => 0,
+    }
+}
+
+fn acp_sleep(a: &mut AcpCard, asleep: bool) -> u32 {
+    let r = if asleep { a.suspend() } else { a.resume() };
+    sex_pdx::serial_record!("[bell.acp.sleep] asleep={} ok={} fail={:?}", asleep, r.is_ok(), r.as_ref().err());
+    r.is_ok() as u32
 }
 
 /// Queue a note: `hz` 0 is a rest. False when there's no card or the queue is full.
@@ -1038,6 +1350,7 @@ pub fn mixer_request(action: u64, a: u64, b: u64, write: bool) -> u64 {
             sex_pdx::serial_record!("[bell.mixer.player] focused={} row={} pd={}", a, k, played()[k]);
             return row(m, k);
         }
+        mixer::INPUTS => player().map_or(mixer::inputs(0, 0, m.input), |p| p.inputs),
         mixer::STREAMING => mixer::STREAMING_TAG | player().is_some_and(|p| p.streaming()) as u64,
         _ if !write => return mixer::REFUSED,
         mixer::SET_MASTER if a <= 100 => { m.master = a as u8; state(m) }
@@ -1060,9 +1373,19 @@ pub fn mixer_request(action: u64, a: u64, b: u64, write: bool) -> u64 {
         }
         mixer::SET_OUTPUTS => {
             let Some(p) = player() else { return mixer::REFUSED };
-            if !p.card.select(a) { return mixer::REFUSED; }
+            let (ok, moved) = p.card.select(a);
+            if !ok { return mixer::REFUSED; }
+            if moved { p.forget_flying(); }
             sex_pdx::serial_record!("[bell.outputs] on={:#x}", a);
             p.card.outputs()
+        }
+        mixer::SET_INPUT if a < mixer::INPUT_KINDS as u64 => {
+            m.input = a as u8;
+            sex_pdx::serial_record!("[bell.mic.choose] input={}", mixer::input_name(m.input));
+            match player() {
+                Some(p) => { p.pump(); p.inputs }
+                None => mixer::inputs(0, 0, m.input),
+            }
         }
         mixer::MICROPHONE if (a as usize) < STREAMS && b <= 1 => {
             if crate::restricted::row_denied(a as usize){return mixer::REFUSED;}

@@ -157,7 +157,7 @@ pub fn page_title(section: &str) -> &str {
         "session" => "Lock & idle", "setup" => "About", "open" => "Default apps",
         "startup" => "Startup programs", "shortcuts" => "Shortcuts", "notifications" => "Notifications",
         "accessibility" => "Accessibility",
-        "privacy" => "Privacy and grants", "bluetooth" => "Bluetooth", "updates" => "Updates", "storage" => "Storage", other => other,
+        "privacy" => "Privacy and grants", "bluetooth" => "Bluetooth", "locale" => "Language & Region", "updates" => "Updates", "storage" => "Storage", other => other,
     }
 }
 
@@ -250,6 +250,7 @@ impl Model {
         let (pages, _) = pages();
         let query = &self.query[..self.query_len];
         for (i, k) in KEYS.iter().enumerate() {
+            if k.id == sex_config::id::STARTUP_CUSTOMIZED { continue; }
             let page = !self.searching() && k.section() == pages[self.page];
             let whole = page || self.searching() && matches(k, query);
             match k.kind {
@@ -349,7 +350,11 @@ impl Model {
     pub fn step(&self, forward: bool, big: bool) -> Change {
         let Some(row) = self.selected_row() else { return Change::None };
         let k = &KEYS[row.key];
-        let v = self.values.value(k.id);
+        let v = if k.id == sex_config::id::STARTUP {
+            self.values.effective_startup_mask()
+        } else {
+            self.values.value(k.id)
+        };
         match row.item {
             Some(i) => Change::Set(k.id, if forward { v | 1 << i } else { v & !(1 << i) }),
             None => Change::Set(k.id, step_value(k, v, forward, big)),
@@ -494,7 +499,7 @@ mod tests {
     #[test]
     fn pages_follow_the_schema() {
         let (p, n) = pages();
-        assert_eq!(&p[..n], &["appearance", "desktop", "display", "keyboard", "pointer", "sound", "time", "session", "accessibility", "setup", "open", "startup", "shortcuts", "notifications", "privacy", "bluetooth", "updates", "storage"]);
+        assert_eq!(&p[..n], &["appearance", "desktop", "display", "keyboard", "pointer", "sound", "time", "session", "accessibility", "setup", "open", "startup", "shortcuts", "notifications", "privacy", "bluetooth", "locale", "updates", "storage"]);
     }
 
     #[test]
@@ -607,13 +612,40 @@ mod tests {
         let (rows, n) = m.rows();
         assert_eq!(n, sex_config::PROGRAMS.len());
         assert_eq!(rows[2], Row { key: rows[0].key, item: Some(2) });
+        let base = sex_config::DEFAULT_STARTUP_MASK;
+        let tether_idx = sex_config::program_index(b"tether").unwrap();
+        let spindle_idx = sex_config::program_index(b"spindle").unwrap();
+        assert!(m.values.holds(id::STARTUP, tether_idx));
+        assert!(m.values.holds(id::STARTUP, spindle_idx));
         m.move_row(true); m.move_row(true);
         assert!(text(&m).contains("> Start at login: mesh"), "{}", text(&m));
         let Change::Set(k, v) = m.step(true, false) else { panic!() };
-        assert_eq!((k, v), (id::STARTUP, 4));
+        assert_eq!((k, v), (id::STARTUP, base | 4));
         m.values.set(k, v).unwrap();
         assert!(text(&m).contains("< Yes >"));
-        assert!(matches!(m.step(false, false), Change::Set(id::STARTUP, 0)));
+        let Change::Set(k2, v2) = m.step(false, false) else { panic!() };
+        assert_eq!((k2, v2), (id::STARTUP, base));
+        m.values.set(k2, v2).unwrap();
+        // Unticking tether and spindle removes them from the startup mask once customized.
+        m.values.set(id::STARTUP_CUSTOMIZED, 1).unwrap();
+        m.row = tether_idx;
+        let Change::Set(kt, vt) = m.step(false, false) else { panic!() };
+        assert_eq!((kt, vt), (id::STARTUP, base & !(1 << tether_idx)));
+        m.values.set(kt, vt).unwrap();
+        m.row = spindle_idx;
+        let Change::Set(ks, vs) = m.step(false, false) else { panic!() };
+        assert_eq!((ks, vs), (id::STARTUP, 0));
+        // Legacy disk with `programs = []` and `customized = 0` still shows tether & spindle ON,
+        // and stepping spindle off produces tether-only (not 0).
+        let mut legacy = Config::new();
+        assert_eq!(legacy.read(b"[startup]\nprograms = []\n").invalid, 0);
+        let mut ml = Model::new(legacy);
+        go(&mut ml, "startup");
+        assert!(ml.values.holds(id::STARTUP, tether_idx));
+        assert!(ml.values.holds(id::STARTUP, spindle_idx));
+        ml.row = spindle_idx;
+        let Change::Set(lk, lv) = ml.step(false, false) else { panic!() };
+        assert_eq!((lk, lv), (id::STARTUP, 1 << tether_idx));
         go(&mut m, "notifications");
         m.move_row(true); m.move_row(true); m.move_row(true);
         assert!(matches!(m.step(true, false), Change::Set(id::NOTIFY_HIDDEN, 8)), "abacus is fourth");

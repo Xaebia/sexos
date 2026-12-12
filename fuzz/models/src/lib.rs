@@ -120,7 +120,7 @@ pub mod capability { crate::capability_stub!(crate::capability_table); }
 pub mod capability_table;
 #[cfg(not(loom))]
 #[allow(dead_code)]
-#[path = "../../../kernel/src/ipc_v2"]
+#[path = "../../../crates/sex-kernel-rules/src/ipc_v2"]
 pub mod ipc_v2 {
     pub type TaskId = u64;
     pub mod endpoint;
@@ -133,19 +133,23 @@ pub mod ipc_v2 {
 pub mod program_code;
 
 #[cfg(kani)]
-#[path = "../../../kernel/src/ipc_v2/inbox.rs"]
+#[path = "../../../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"]
 pub mod inbox;
+/// The same inbox with room for a few callers and events (build.rs), for proofs over
+/// every caller id.
 #[cfg(kani)]
-#[path = "../../../kernel/src/scheduler_queue.rs"]
+pub mod inbox_small { include!(concat!(env!("OUT_DIR"), "/kani_inbox.rs")); }
+#[cfg(kani)]
+#[path = "../../../crates/sex-kernel-rules/src/scheduler_queue.rs"]
 pub mod scheduler_queue;
 #[cfg(kani)]
-#[path = "../../../kernel/src/ipc_ring.rs"]
+#[path = "../../../crates/sex-kernel-rules/src/ipc_ring.rs"]
 pub mod ipc_ring;
 #[cfg(kani)]
-#[path = "../../../kernel/src/task_ownership.rs"]
+#[path = "../../../crates/sex-kernel-rules/src/task_ownership.rs"]
 pub mod task_ownership;
 #[cfg(kani)]
-#[path = "../../../kernel/src/self_wait.rs"]
+#[path = "../../../crates/sex-kernel-rules/src/self_wait.rs"]
 pub mod self_wait;
 #[cfg(kani)]
 #[path = "../../../tests/model_kani.rs"]

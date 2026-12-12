@@ -14,6 +14,16 @@ pub const OP_FILE_CHOOSER_REPLY: u64 = 0x2F4;
 /// App -> Shell: cancel a pending FileChooser request by sequence.
 pub const OP_FILE_CHOOSER_CANCEL: u64 = 0x2F5;
 
+/// App -> Shell: this run just asked Files for a file (`sex_pdx::fs::PICK`). Shell brings
+/// Loom up as the Save/Open dialog: it focuses the running Loom or starts one.
+/// arg0 = target, arg1 = task, arg2 = the `fs::PICK_*` mode. No reply.
+/// Was 0x10C until 2026-12-05: the x17 tree's `fullscreen::OP_REQUEST` took the same
+/// number and Shell's fullscreen handler, which runs first, swallowed every picker request.
+pub const OP_PICKER_SHOW: u64 = 0x1A0;
+/// App -> Shell: the run has its answer (chosen or cancelled). Shell gives focus back to
+/// the asking window and puts away a Loom it started only for the question. Same args.
+pub const OP_PICKER_DONE: u64 = 0x1A1;
+
 pub const MAX_TITLE_BYTES: usize = 64;
 pub const MAX_SUGGESTED_NAME_BYTES: usize = 128;
 pub const MAX_FILTERS: usize = 8;

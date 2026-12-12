@@ -12,7 +12,7 @@ pub mod boot_cost;
 #[cfg(target_arch = "x86_64")]
 pub mod console;
 #[cfg(target_arch = "x86_64")]
-pub mod console_font;
+pub use sex_kernel_rules::console_font;
 #[cfg(target_arch = "x86_64")]
 pub mod crash_log;
 #[cfg(target_arch = "x86_64")]
@@ -51,36 +51,38 @@ pub mod boot_network;
 #[cfg(target_arch = "x86_64")]
 pub mod paging;
 #[cfg(target_arch = "x86_64")]
-pub mod paging_state;
+pub use sex_kernel_rules::paging_state;
 #[cfg(target_arch = "x86_64")]
-pub mod app_resource_state;
+pub use sex_program_rules::app_resource_state;
 #[cfg(target_arch = "x86_64")]
-pub mod app_catalog_state;
+pub use sex_program_rules::app_catalog_state;
 #[cfg(target_arch = "x86_64")]
 pub mod app_resources;
 pub use sex_pdx::program_image;
 pub mod program_records;
 pub mod program_tenancy;
 pub mod views;
-pub mod views_rules;
+pub use sex_kernel_rules::views_rules;
 pub mod program_frames;
 pub mod program_workers;
 pub mod denim;
 pub mod service_memory;
 pub mod service_restart;
 pub mod service_stack;
+pub mod pixel_pages;
 pub mod history_recovery;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod pci_bar_bounds;
 pub(crate) mod nic_boot;
 pub(crate) mod device_lease;
+pub(crate) mod lease_handover;
 pub mod device_irq;
 #[cfg(target_arch = "x86_64")]
-pub(crate) mod boot_frame_reservations;
+pub(crate) use sex_kernel_rules::boot_frame_reservations;
 #[cfg(target_arch = "x86_64")]
 pub mod ipc;
 #[cfg(target_arch = "x86_64")]
-pub mod ipc_ring;
+pub use sex_kernel_rules::ipc_ring;
 pub mod ipc_v2;
 #[cfg(target_arch = "x86_64")]
 pub mod gdt;
@@ -97,7 +99,6 @@ pub mod scheduler;
 #[cfg(target_arch = "x86_64")]
 pub mod elf;
 #[cfg(target_arch = "x86_64")]
-pub mod initrd;
 #[cfg(target_arch = "x86_64")]
 pub mod loader;
 #[cfg(target_arch = "x86_64")]
@@ -129,8 +130,6 @@ pub mod keyboard;
 // See Sex_ArmV9/docs/ARM_S1POE_PORT_PLAN_V1.md §D.
 pub mod arch;
 
-pub const MAP_MEMORY_SYSCALL_NUM: u64 = 30;
-pub const ALLOCATE_MEMORY_SYSCALL_NUM: u64 = 31;
 
 
 #[cfg(target_arch = "x86_64")]
@@ -402,10 +401,6 @@ pub unsafe extern "C" fn memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     0
 }
 
-#[cfg(target_arch = "x86_64")]
-pub fn bootstrap_advanced_services() {
-    serial_println!("SexOS: Advanced interaction suite initialized via standalone PDs.");
-}
 
 #[cfg(test)]
 use core::panic::PanicInfo;

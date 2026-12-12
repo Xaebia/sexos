@@ -53,11 +53,22 @@ impl Device for &mut CutDisk {
         Ok(())
     }
 }
-struct Plain(Vec<[u8; BLOCK]>);
+struct Plain { blocks: Vec<[u8; BLOCK]>, grouped_reads: usize }
+impl Plain {
+    fn new(blocks: Vec<[u8; BLOCK]>) -> Self { Self { blocks, grouped_reads: 0 } }
+}
 impl Device for &mut Plain {
-    fn blocks(&self) -> u64 { self.0.len() as u64 }
-    fn read(&mut self, b: u64, out: &mut [u8; BLOCK]) -> core::result::Result<(), ()> { *out = self.0[b as usize]; Ok(()) }
-    fn write(&mut self, b: u64, d: &[u8; BLOCK]) -> core::result::Result<(), ()> { self.0[b as usize] = *d; Ok(()) }
+    fn run_blocks(&self) -> usize { 32 }
+    fn read_run(&mut self, first: u64, out: &mut [u8]) -> core::result::Result<(), ()> {
+        if out.len() > BLOCK { self.grouped_reads += 1; }
+        for (i, block) in out.chunks_exact_mut(BLOCK).enumerate() {
+            block.copy_from_slice(&self.blocks[first as usize + i]);
+        }
+        Ok(())
+    }
+    fn blocks(&self) -> u64 { self.blocks.len() as u64 }
+    fn read(&mut self, b: u64, out: &mut [u8; BLOCK]) -> core::result::Result<(), ()> { *out = self.blocks[b as usize]; Ok(()) }
+    fn write(&mut self, b: u64, d: &[u8; BLOCK]) -> core::result::Result<(), ()> { self.blocks[b as usize] = *d; Ok(()) }
     fn flush(&mut self) -> core::result::Result<(), ()> { Ok(()) }
 }
 
@@ -73,7 +84,7 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 fn step(fs: &mut Fs<'_, &mut CutDisk>, model: &mut Model, k: u64, rng: &mut Rng) -> Result<()> {
     let name = |i: u64| format!("/d/f{}", i % 9).into_bytes();
     let path = name(rng.below(9));
-    match rng.below(6) {
+    match rng.below(7) {
         0 | 1 | 2 => {
             // Write a few blocks' worth at an offset, into a new or existing file.
             let id = match fs.open(&path) { Ok(st) => st.id, Err(Error::NotFound) => fs.create(&path, k)?, Err(e) => return Err(e) };
@@ -98,7 +109,19 @@ fn step(fs: &mut Fs<'_, &mut CutDisk>, model: &mut Model, k: u64, rng: &mut Rng)
                 model.insert(to, v);
             }
         },
-        _ => if model.contains_key(&path) { fs.remove_path(&path)?; model.remove(&path); },
+        5 => if model.contains_key(&path) { fs.remove_path(&path)?; model.remove(&path); },
+        // A copy that shares its blocks with the original (format 2's shared blocks).
+        _ => if let Some(data) = model.get(&path).cloned() {
+            let to = name(rng.below(9));
+            if to != path && !model.contains_key(&to) {
+                let src = fs.open(&path)?.id;
+                let id = fs.create(&to, k)?;
+                fs.write(id, 0, &data, k)?;
+                let mut buf = [0u8; 2 * BLOCK];
+                fs.share_unchanged(id, src, &mut buf)?;
+                model.insert(to, data);
+            }
+        },
     }
     fs.commit()
 }
@@ -147,7 +170,7 @@ fn run(seed: u64, budget: u64, steps: u64, base: &[[u8; BLOCK]]) -> (Vec<[u8; BL
 #[test]
 fn every_power_cut_leaves_a_whole_commit() {
     // A formatted disk with the folder, committed.
-    let mut base = Plain(vec![[0; BLOCK]; BLOCKS]);
+    let mut base = Plain::new(vec![[0; BLOCK]; BLOCKS]);
     {
         let mut store = Store::new();
         let mut fs = Fs::format(&mut base, store.mem()).unwrap();
@@ -158,11 +181,11 @@ fn every_power_cut_leaves_a_whole_commit() {
     // How many writes the whole workload takes, so every cut point is tried.
     let mut cuts = 0;
     for seed in [1u64, 7, 99, 12345, 4242, 31337, 8, 2026] {
-        let (_, _, _, finished) = run(seed, u64::MAX, steps, &base.0);
+        let (_, _, _, finished) = run(seed, u64::MAX, steps, &base.blocks);
         assert!(finished);
         let total = {
             let mut rng = Rng(seed);
-            let mut disk = CutDisk { stable: base.0.clone(), volatile: Vec::new(), writes_left: u64::MAX, dead: false };
+            let mut disk = CutDisk { stable: base.blocks.clone(), volatile: Vec::new(), writes_left: u64::MAX, dead: false };
             let mut store = Store::new();
             let mut fs = Fs::mount(&mut disk, store.mem()).unwrap();
             let mut model = Model::new();
@@ -171,8 +194,8 @@ fn every_power_cut_leaves_a_whole_commit() {
             u64::MAX - disk.writes_left
         };
         for budget in 0..=total {
-            let (image, done, flight, _) = run(seed, budget, steps, &base.0);
-            let mut plain = Plain(image);
+            let (image, done, flight, _) = run(seed, budget, steps, &base.blocks);
+            let mut plain = Plain::new(image);
             let mut store = Store::new();
             let mut fs = Fs::mount(&mut plain, store.mem()).unwrap_or_else(|e| panic!("seed {} cut after {} writes: no mount: {:?}", seed, budget, e));
             fs.verify().unwrap_or_else(|e| panic!("seed {} cut after {} writes: {:?}", seed, budget, e));
@@ -186,4 +209,62 @@ fn every_power_cut_leaves_a_whole_commit() {
     }
     eprintln!("[sexfs.powercut] cuts={} all whole", cuts);
     assert!(cuts > 2000, "too few cut points: {}", cuts);
+}
+
+#[test]
+fn batched_block_map_after_a_cut_matches_one_whole_generation() {
+    const FILE_BLOCKS: usize = 1024;
+    let mut base = Plain::new(vec![[0; BLOCK]; BLOCKS]);
+    let mut store = Store::new();
+    let mut fs = Fs::format(&mut base, store.mem()).unwrap();
+    let id = fs.create(b"/model", 0).unwrap();
+    for i in 0..FILE_BLOCKS {
+        fs.write(id, (i * BLOCK) as u64, &[(i % 251) as u8; BLOCK], 0).unwrap();
+    }
+    fs.commit().unwrap();
+    let mut old = vec![(0, 0); FILE_BLOCKS];
+    assert_eq!(fs.block_map(id, 0, &mut old).unwrap(), FILE_BLOCKS);
+    drop(fs);
+
+    fn rewrite(fs: &mut Fs<'_, &mut CutDisk>, id: u64) -> Result<()> {
+        // Replace data in distinct leaves in one transaction.
+        for i in [0, 385, FILE_BLOCKS - 1] {
+            fs.write(id, (i * BLOCK) as u64, &[255; BLOCK], 1)?;
+        }
+        fs.commit()
+    }
+
+    let disk = |budget| CutDisk {
+        stable: base.blocks.clone(), volatile: Vec::new(), writes_left: budget, dead: false,
+    };
+    let mut completed = disk(u64::MAX);
+    let mut fs = Fs::mount(&mut completed, store.mem()).unwrap();
+    rewrite(&mut fs, id).unwrap();
+    let mut new = vec![(0, 0); FILE_BLOCKS];
+    assert_eq!(fs.block_map(id, 0, &mut new).unwrap(), FILE_BLOCKS);
+    assert_ne!(old, new);
+    drop(fs);
+    let writes = u64::MAX - completed.writes_left;
+    let mut actual = vec![(0, 0); FILE_BLOCKS];
+    let mut window = vec![0; 32 * BLOCK];
+    for budget in 0..=writes {
+        let mut cut = disk(budget);
+        let mut fs = Fs::mount(&mut cut, store.mem()).unwrap();
+        assert_eq!(rewrite(&mut fs, id).is_ok(), budget == writes);
+        drop(fs);
+        let mut recovered = Plain::new(cut.cut(&mut Rng(17 + budget)));
+        // Force cache eviction during mount and the following map walk.
+        let mut cold = Store::new();
+        cold.slots.truncate(6);
+        cold.cache.truncate(6);
+        let mut fs = Fs::mount(&mut recovered, cold.mem()).unwrap();
+        let before = fs.device().grouped_reads;
+        assert_eq!(fs.block_map_with_scratch(id, 0, &mut actual, &mut window).unwrap(), FILE_BLOCKS);
+        assert!(fs.device().grouped_reads > before, "no grouped metadata read at cut {budget}");
+        assert!(actual == old || actual == new, "mixed block mapping after {budget} writes");
+        if budget == writes { assert_eq!(actual, new); }
+        for &(block, sum) in &actual {
+            assert_eq!(checksum(&fs.device().blocks[block as usize]), sum);
+        }
+    }
 }

@@ -1,5 +1,4 @@
 use x86_64::{PhysAddr, VirtAddr, structures::paging::{PageTable, OffsetPageTable, PageTableFlags, FrameAllocator, Size4KiB, PhysFrame}};
-use crate::pku;
 use super::allocator;
 use spin::Mutex;
 use lazy_static::lazy_static;
@@ -93,16 +92,16 @@ pub struct GlobalVas {
 
 impl GlobalVas {
     pub fn map_pku_range(&mut self, va: VirtAddr, size: u64, flags: PageTableFlags, pkey: u8) -> Result<(), &'static str> {
-        let start_page = x86_64::structures::paging::Page::<Size4KiB>::containing_address(va);
-        let end_page = x86_64::structures::paging::Page::<Size4KiB>::containing_address(va + size - 1u64);
-
-        for page in x86_64::structures::paging::Page::range_inclusive(start_page, end_page) {
+        use x86_64::structures::paging::{Page, Mapper};
+        let start_page = Page::<Size4KiB>::containing_address(va);
+        let end_page = Page::<Size4KiB>::containing_address(va + size - 1u64);
+        let tagged = PageTableFlags::from_bits_retain(crate::app_resource_state::final_elf_flags(flags.bits(), pkey));
+        for page in Page::range_inclusive(start_page, end_page) {
             let frame = self.frame_allocator.allocate_frame().ok_or("Out of memory")?;
             unsafe {
-                use x86_64::structures::paging::Mapper;
-                self.mapper.map_to(page, frame, flags, &mut self.frame_allocator)
-                    .map_err(|_| "Mapping failed")?.flush();
-                pku::tag_virtual_address(page.start_address().as_u64(), pkey);
+                // Newly mapped non-present PTEs are never cached in x86 TLBs.
+                self.mapper.map_to(page, frame, tagged, &mut self.frame_allocator)
+                    .map_err(|_| "Mapping failed")?.ignore();
             }
         }
         crate::views::mapped(va.as_u64(), size);
@@ -113,13 +112,13 @@ impl GlobalVas {
         use x86_64::structures::paging::{Page, Mapper};
         let start_page = Page::<Size4KiB>::containing_address(va);
         let end_page   = Page::<Size4KiB>::containing_address(va + size - 1u64);
+        let tagged = PageTableFlags::from_bits_retain(crate::app_resource_state::final_elf_flags(flags.bits(), pkey));
         let mut phys = pa & !0xFFF;
         for page in Page::range_inclusive(start_page, end_page) {
             let frame = PhysFrame::containing_address(PhysAddr::new(phys));
             unsafe {
-                self.mapper.map_to(page, frame, flags, &mut self.frame_allocator)
-                    .map_err(|_| "FB map failed")?.flush();
-                pku::tag_virtual_address(page.start_address().as_u64(), pkey);
+                self.mapper.map_to(page, frame, tagged, &mut self.frame_allocator)
+                    .map_err(|_| "FB map failed")?.ignore();
             }
             phys += 4096;
         }
@@ -253,9 +252,6 @@ pub unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static
     &mut *page_table_ptr
 }
 
-pub fn update_page_pkey(va: VirtAddr, pkey: u8) {
-    unsafe { pku::tag_virtual_address(va.as_u64(), pkey); }
-}
 
 pub fn read_pte_flags(va: VirtAddr) -> Result<u64, &'static str> {
     use x86_64::registers::control::Cr3;
@@ -304,76 +300,3 @@ pub fn read_pte_flags(va: VirtAddr) -> Result<u64, &'static str> {
     }
 }
 
-pub fn log_page_walk(va: VirtAddr, tag: &str) {
-    let hhdm = match crate::HHDM_REQUEST.response() {
-        Some(v) => v.offset,
-        None => {
-            crate::serial_println!("walk:{} va={:#x} hhdm=missing", tag, va.as_u64());
-            return;
-        }
-    };
-
-    use x86_64::registers::control::Cr3;
-    let (cr3_frame, _) = Cr3::read();
-    let pml4 = (cr3_frame.start_address().as_u64() + hhdm) as *const u64;
-
-    let pml4_i = ((va.as_u64() >> 39) & 0x1ff) as usize;
-    let pdpt_i = ((va.as_u64() >> 30) & 0x1ff) as usize;
-    let pd_i = ((va.as_u64() >> 21) & 0x1ff) as usize;
-    let pt_i = ((va.as_u64() >> 12) & 0x1ff) as usize;
-
-    #[inline]
-    fn bits(raw: u64) -> (bool, bool, bool, bool, u64) {
-        let p = (raw & 1) != 0;
-        let w = (raw & (1 << 1)) != 0;
-        let u = (raw & (1 << 2)) != 0;
-        let nx = (raw & (1u64 << 63)) != 0;
-        let addr = raw & 0x000f_ffff_ffff_f000;
-        (p, w, u, nx, addr)
-    }
-
-    unsafe {
-        let pml4e = *pml4.add(pml4_i);
-        let (p, w, u, nx, addr) = bits(pml4e);
-        crate::serial_println!(
-            "walk:{} PML4E raw={:#x} addr={:#x} p={} w={} u={} nx={}",
-            tag, pml4e, addr, p, w, u, nx
-        );
-        if !p {
-            return;
-        }
-        let pdpt = (addr + hhdm) as *const u64;
-        let pdpe = *pdpt.add(pdpt_i);
-        let (p, w, u, nx, addr) = bits(pdpe);
-        crate::serial_println!(
-            "walk:{} PDPE  raw={:#x} addr={:#x} p={} w={} u={} nx={}",
-            tag, pdpe, addr, p, w, u, nx
-        );
-        if !p {
-            return;
-        }
-        if (pdpe & (1 << 7)) != 0 {
-            return;
-        }
-        let pd = (addr + hhdm) as *const u64;
-        let pde = *pd.add(pd_i);
-        let (p, w, u, nx, addr) = bits(pde);
-        crate::serial_println!(
-            "walk:{} PDE   raw={:#x} addr={:#x} p={} w={} u={} nx={}",
-            tag, pde, addr, p, w, u, nx
-        );
-        if !p {
-            return;
-        }
-        if (pde & (1 << 7)) != 0 {
-            return;
-        }
-        let pt = (addr + hhdm) as *const u64;
-        let pte = *pt.add(pt_i);
-        let (p, w, u, nx, addr) = bits(pte);
-        crate::serial_println!(
-            "walk:{} PTE   raw={:#x} addr={:#x} p={} w={} u={} nx={}",
-            tag, pte, addr, p, w, u, nx
-        );
-    }
-}

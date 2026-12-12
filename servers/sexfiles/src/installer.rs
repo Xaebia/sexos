@@ -294,7 +294,7 @@ pub fn run(fs: Option<&mut Fs<'static, crate::fs_service::Disk>>, image: &[u8], 
             if let Some((count, bytes)) = seed_store_programs(&mut disk, plan.store.first, plan.store.sectors) {
                 text.push_str(&format!("Seeded {} programs ({} MiB) into /bin for offline boot.\n", count, bytes >> 20));
             }
-            text.push_str("Installed. Reboot and pick SexOS in the boot menu.\n");
+            text.push_str("Grafted. Reboot and pick SexOS in the boot menu.\n");
             if !plan.fallback_free {
                 text.push_str("This PC's firmware starts the other system by default: choose \\EFI\\SEXOS\\BOOTX64.EFI once in its boot menu or setup (often F12, F8 or Esc at power on) and make it first.\n");
             }
@@ -393,6 +393,28 @@ fn seed_store_programs(disk: &mut RawDisk, store_first: u64, store_sectors: u64)
     let now = sex_pdx::civil_time_ms().map(|ms| ms / 1000).unwrap_or(0);
     if fs.mkdir(b"/bin", now).is_err() || fs.commit().is_err() {
         return None;
+    }
+    // The grafted system starts in the language, formats, keyboard and time zone the
+    // person picked here; its setup assistant still asks everything else.
+    {
+        use sex_pdx::config::schema::{id, Config, TEXT_MAX};
+        let mut carried = Config::new();
+        for key in [id::LANGUAGE, id::FORMATS, id::LAYOUT, id::ZONE, id::HOUR24] {
+            let _ = carried.set(key, crate::config_store::value(key));
+        }
+        let mut text = alloc_vec(TEXT_MAX, 0u8)?;
+        let path = crate::config_store::PATH;
+        let wrote = carried.write(&mut text).is_some_and(|n| {
+            if fs.mkdir(b"/system", now).is_err() { return false; }
+            let Ok(f) = fs.create(path, now) else { return false };
+            let mut put = 0;
+            while put < n {
+                match fs.write(f, put as u64, &text[put..n], now) { Ok(0) | Err(_) => return false, Ok(k) => put += k }
+            }
+            fs.commit().is_ok()
+        });
+        if !wrote { let _ = fs.rollback(); }
+        sex_pdx::serial_record!("[files.install.settings] carried={} language={}", wrote as u8, crate::config_store::value(id::LANGUAGE));
     }
 
     let mut chunk = alloc_vec(64 * 1024, 0u8)?;

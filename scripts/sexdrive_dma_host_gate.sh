@@ -12,7 +12,7 @@ start = source.index('fn block_buffer_view(')
 end = source.index('\nfn ', start + 1)
 Path(sys.argv[2]).write_text(source[start:end])
 parts = []
-for name in ['disk_sectors','device_sectors','place','cmd_run','loan_cmd_run','note_mdts_split','prp2_for','prp2_for_loan','block_loan','end_block_loan','nvme_wait_completion', 'give_up_if_stuck', 'stop_uncertain_io', 'prepare_bounce', 'nvme_read_into_bounce', 'typed_read_handoff', 'nvme_read_into_mapped_va', 'nvme_batch', 'batch_lease', 'batch_command', 'prp2_in_slot', 'nvme_wait_batch', 'io_qdepth', 'bounce_count', 'prp_slot_count', 'nvme_write_one_block', 'nvme_flush', 'write_guard_allows']:
+for name in ['disk_sectors','device_sectors','place','cmd_run','loan_cmd_run','note_mdts_split','prp2_for','prp2_for_loan','block_loan','end_block_loan','nvme_wait_completion', 'give_up_if_stuck', 'stop_uncertain_io', 'prepare_bounce', 'nvme_read_into_bounce', 'readahead_invalidate', 'readahead_invalidate_all', 'readahead_try_read', 'typed_read_handoff', 'nvme_read_into_mapped_va', 'nvme_batch', 'nvme_batch_runs', 'batch_lease', 'batch_command', 'prp2_in_slot', 'nvme_wait_batch', 'io_qdepth', 'bounce_count', 'prp_slot_count', 'nvme_write_one_block', 'nvme_flush', 'write_guard_allows']:
     start = source.index('fn ' + name + '(')
     end = source.index('\nfn ', start + 1)
     parts.append(source[start:end])
@@ -43,6 +43,8 @@ rustc --edition=2021 --test "$ROOT_DIR/tests/sexdrive_identify.rs" -o "$TEST_DIR
 "$TEST_DIR/identify-tests"
 rustc --edition=2021 --test "$ROOT_DIR/tests/sexdrive_ioq.rs" -o "$TEST_DIR/ioq-tests"
 "$TEST_DIR/ioq-tests"
+rustc --edition=2021 --test "$ROOT_DIR/tests/sexdrive_readahead.rs" -o "$TEST_DIR/readahead-tests"
+"$TEST_DIR/readahead-tests"
 "$TEST_DIR/ready-tests"
 "$TEST_DIR/completion-tests"
 echo '[gate.sexdrive_dma_host.result] PASS scope=production_lifetime_peer_check_not_device_DMA_containment'
@@ -60,7 +62,7 @@ assert 'let mut next: Option<sex_pdx::PdxMessage> = None;' in entry and 'loop { 
 assert 'pdx_try_listen_raw'not in s and '0..2_000_000'not in entry
 Path(sys.argv[2]).write_text('\n'.join(parts))
 abi=(Path(sys.argv[1])/'crates/sex-pdx/src/lib.rs').read_text()
-names=['BLOCK_READ','BLOCK_WRITE','BLOCK_SYNC','BLOCK_CAPACITY','BLOCK_RAW_READ','BLOCK_RAW_WRITE','BLOCK_LAYOUT','BLOCK_SHUTDOWN','BLOCK_MAX_XFER','BLOCK_MAX_RUN','BLOCK_SECTOR_SIZE','BLOCK_ERR_BAD_LEN','BLOCK_ERR_NO_DEVICE','BLOCK_ERR_BAD_CMD','SLOT_BLOCK_BUFFER']
+names=['BLOCK_READ','BLOCK_WRITE','BLOCK_SYNC','BLOCK_CAPACITY','BLOCK_RAW_READ','BLOCK_RAW_WRITE','BLOCK_LAYOUT','BLOCK_READ_DEVICE','BLOCK_SHUTDOWN','BLOCK_MAX_XFER','BLOCK_MAX_RUN','BLOCK_SECTOR_SIZE','BLOCK_ERR_BAD_LEN','BLOCK_ERR_NO_DEVICE','BLOCK_ERR_BAD_CMD','SLOT_BLOCK_BUFFER']
 constants=[]
 for name in names:
  match=re.search(r'pub const '+name+r'\s*:\s*u64\s*=\s*[^;]+;',abi)

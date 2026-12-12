@@ -80,6 +80,10 @@ pub enum SweepKind<'a> {
     Sched(usize),
     Ipc(usize),
     Nvme(Option<&'a [u8]>),
+    /// `sweep disk PATH`: the whole file, start to end, in Files' largest requests.
+    Disk(&'a [u8]),
+    /// `sweep save [FOLDER]`: what saving a small file costs, step by step.
+    Save(Option<&'a [u8]>),
     All(Option<&'a [u8]>),
 }
 
@@ -103,7 +107,7 @@ fn parse_iters(word: &[u8]) -> Option<usize> {
     }
 }
 
-/// Parses arguments to `sweep`: `sched [N]`, `ipc [N]`, `nvme [PATH]`, or `all [PATH]`.
+/// Parses arguments to `sweep`: `sched [N]`, `ipc [N]`, `nvme [PATH]`, `disk PATH` or `all [PATH]`.
 pub fn parse_sweep_args(args: &[u8]) -> Option<SweepKind<'_>> {
     let args = trim(args);
     if args.is_empty() {
@@ -129,6 +133,10 @@ pub fn parse_sweep_args(args: &[u8]) -> Option<SweepKind<'_>> {
         Some(SweepKind::Ipc(n))
     } else if sub.eq_ignore_ascii_case(b"nvme") {
         Some(SweepKind::Nvme(arg1))
+    } else if sub.eq_ignore_ascii_case(b"disk") {
+        Some(SweepKind::Disk(arg1?))
+    } else if sub.eq_ignore_ascii_case(b"save") {
+        Some(SweepKind::Save(arg1))
     } else if sub.eq_ignore_ascii_case(b"all") {
         Some(SweepKind::All(arg1))
     } else {

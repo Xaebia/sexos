@@ -22,6 +22,7 @@ name: Driver fuzzing
       - 'apps/sexdrive/src/**'
       - 'crates/sex-pdx/**'
       - 'crates/sex-wifi/**'
+      - 'crates/sex-wifi-rtw/**'
       - 'crates/sex-uvc/**'
       - 'crates/sex-kms/**'
       - 'crates/sex-gpu-intel/**'
@@ -45,6 +46,7 @@ name: Driver fuzzing
       - 'apps/sexdrive/src/**'
       - 'crates/sex-pdx/**'
       - 'crates/sex-wifi/**'
+      - 'crates/sex-wifi-rtw/**'
       - 'crates/sex-uvc/**'
       - 'crates/sex-kms/**'
       - 'crates/sex-gpu-intel/**'
@@ -78,7 +80,7 @@ jobs:
   smoke:
     name: Driver fuzz smoke (built-in mutator)
     if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     steps:
     - uses: actions/checkout@v4
@@ -104,10 +106,10 @@ jobs:
         echo "Driver fuzz smoke: seed=$DRIVER_FUZZ_SEED (replay: DRIVER_FUZZ_SEED=$DRIVER_FUZZ_SEED ./run.sh)" | tee -a "$GITHUB_STEP_SUMMARY"
         ./run.sh | tee "$RUNNER_TEMP/driver-fuzz.txt"
     - name: Summary
-      if: always()
+      if: ${{ !cancelled() }}
       run: grep -E '^\[driver_fuzz' "$RUNNER_TEMP/driver-fuzz.txt" >> "$GITHUB_STEP_SUMMARY" || true
     - name: Preserve failing inputs
-      if: always()
+      if: ${{ !cancelled() }}
       uses: actions/upload-artifact@v4
       with:
         name: driver-fuzz-smoke-${{ github.run_id }}
@@ -118,7 +120,7 @@ jobs:
   hw-report:
     name: Real-hardware reports (hw-reports/)
     if: github.event_name == 'pull_request' || github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
     - uses: actions/checkout@v4
@@ -130,7 +132,7 @@ jobs:
   targets:
     name: List targets
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     outputs:
       list: ${{ steps.list.outputs.list }}
     steps:
@@ -141,7 +143,7 @@ jobs:
   libfuzzer:
     name: libFuzzer ${{ matrix.target }}
     needs: targets
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     continue-on-error: ${{ matrix.target == 'drv_acpi_aml' }}
     strategy:
@@ -175,7 +177,7 @@ jobs:
       working-directory: fuzz/drivers
       run: STRICT=1 ./run_libfuzzer.sh $(( ${{ inputs.minutes || '20' }} * 60 )) ${{ matrix.target }} | tee -a "$GITHUB_STEP_SUMMARY"
     - name: Minimise and keep the corpus
-      if: always()
+      if: ${{ !cancelled() }}
       working-directory: fuzz/drivers
       run: |
         mkdir -p "corpus/${{ matrix.target }}.min"
@@ -183,12 +185,12 @@ jobs:
           "corpus/${{ matrix.target }}.min" "corpus/${{ matrix.target }}" -- -merge=1 >/dev/null 2>&1 \
           && rm -rf "corpus/${{ matrix.target }}" && mv "corpus/${{ matrix.target }}.min" "corpus/${{ matrix.target }}" || true
     - uses: actions/cache/save@v4
-      if: always()
+      if: ${{ !cancelled() }}
       with:
         path: fuzz/drivers/corpus/${{ matrix.target }}
         key: driver-corpus-${{ matrix.target }}-${{ github.run_id }}
     - name: Preserve crashes
-      if: always()
+      if: ${{ !cancelled() }}
       uses: actions/upload-artifact@v4
       with:
         name: driver-fuzz-${{ matrix.target }}-${{ github.run_id }}

@@ -13,7 +13,11 @@ pub mod sound;
 pub mod mailbox;
 pub mod autofill;
 pub mod settings;
+pub mod fonts;
+pub mod keychain;
 pub mod text_field;
+pub mod doc;
+pub mod gpu_present;
 pub mod pad;
 
 pub use text_field::{
@@ -67,6 +71,9 @@ pub enum Event {
     Drop { kind: u8, x: i16, y: i16 },
     /// A drag this window started is over: `target` is the row that took it, 0 if none.
     DragEnded { target: u32 },
+    /// What became of a context menu shown with [`menu::show`]: a row chosen, or
+    /// the menu closed (or was refused) with nothing chosen.
+    Menu(sex_pdx::ruffle::Event),
 }
 
 /// Retries only while the service queue is full; anything else ends the program.
@@ -90,6 +97,8 @@ pub struct Window {
     size: (usize, usize),
     /// Events that arrived while a file request waited for its answer.
     held: [Option<Event>; 16],
+    /// Zero-copy GPU compositor bridge (falls back to CPU `pixel_region` when unbound).
+    gpu_present: gpu_present::GpuPresenter,
 }
 
 /// The two pages of the window's pixel region (`sex_pdx::pixel_region`): Display shows
@@ -203,13 +212,13 @@ mod pages {
 }
 
 impl Window {
-    /// Ask for full screen (a game: no title bar, no SilkBar) or leave it
-    /// (`sex_pdx::app_fullscreen`). Shell answers with an [`Event::Resize`] to the whole
-    /// screen, and shows it full screen while this window has focus.
+    /// Ask for full screen (a game: no title bar, no SilkBar) or leave it. Shell's full
+    /// screen (opcode 0x10C, `sex_pdx::fullscreen::OP_REQUEST` from #1194) resizes the window
+    /// to the whole screen.
     pub fn set_fullscreen(&self, on: bool) -> bool {
-        let arg = if on { sex_pdx::app_fullscreen::ENTER } else { sex_pdx::app_fullscreen::LEAVE };
+        const OP_FULLSCREEN_REQUEST: u64 = 0x10c;
         for _ in 0..64 {
-            match pdx_call_checked(SLOT_SHELL, sex_pdx::app_fullscreen::OP_FULLSCREEN, arg, 0, 0) {
+            match pdx_call_checked(SLOT_SHELL, OP_FULLSCREEN_REQUEST, on as u64, 0, 0) {
                 Ok(_) => return true,
                 Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
                 Err(_) => return false,
@@ -221,6 +230,7 @@ impl Window {
     pub fn surface(&self) -> u64 { self.surface }
     /// The row's own window, framed by Shell and on screen.
     pub fn open() -> Self {
+        fonts::install();
         let identity = lifecycle::catalog(lifecycle::SELF_CATALOG_SLOT).unwrap_or_else(|_| sex_pdx::task_finish(3));
         let region = sex_pdx::text_region_client().unwrap_or_else(|_| sex_pdx::task_finish(3));
         let surface = identity.surface_id;
@@ -239,9 +249,22 @@ impl Window {
             ) {
                 Ok(mut pending) => {
                     break loop {
+                        // Shell's reply may already be in the mailbox: another task of this
+                        // program (a network worker waiting for its own answer) can take it
+                        // off the inbox first and park it there. A blocking listen would
+                        // then wait for a reply that never comes again.
                         let m = match pending.take() {
                             Some(m) => m,
-                            None => sex_pdx::pdx_listen_raw(0),
+                            None => match mailbox::take(|m| m.type_id == 1 && m.caller_pd == SHELL) {
+                                Some(m) => m,
+                                None => match sex_pdx::pdx_try_listen_raw(0) {
+                                    Some(m) => m,
+                                    None => {
+                                        sex_pdx::sys_yield();
+                                        continue;
+                                    }
+                                },
+                            },
                         };
                         if m.type_id == 1 && m.caller_pd == SHELL {
                             break m.arg0 == surface;
@@ -261,6 +284,7 @@ impl Window {
             sequence: if combined { 1 } else { 0 },
             size: (w as usize, h as usize),
             held: [const { None }; 16],
+            gpu_present: gpu_present::GpuPresenter::new(identity.target_pd, surface, w, h),
         };
         if !combined {
             // Safe fallback if combined open is refused: surface must be ours
@@ -316,11 +340,57 @@ impl Window {
         let n = (width * height).min(page.len());
         &mut page[..n]
     }
+    /// Inspect the window's zero-copy GPU presentation bridge.
+    pub fn gpu_presenter(&self) -> &gpu_present::GpuPresenter { &self.gpu_present }
+    /// Mutably access the window's zero-copy GPU presentation bridge (to configure
+    /// fullscreen direct-scanout eligibility, overlay state, or output dimensions).
+    pub fn gpu_presenter_mut(&mut self) -> &mut gpu_present::GpuPresenter { &mut self.gpu_present }
+    /// Bind a capability-shared VRAM surface to enable zero-copy GPU presentation.
+    pub fn bind_gpu_surface(
+        &mut self,
+        cap: gpu_present::GpuCapHandle,
+        format: gpu_present::PixelFormat,
+        stride_bytes: u32,
+    ) -> gpu_present::DirectScanoutTransition {
+        self.gpu_present.bind_vram_surface(cap, format, stride_bytes)
+    }
+    /// Unbind the GPU VRAM surface, returning to the CPU `pixel_region` present path.
+    pub fn unbind_gpu_surface(&mut self) -> gpu_present::DirectScanoutTransition {
+        self.gpu_present.unbind()
+    }
+    /// Record a window-local dirty rectangle for the next GPU presentation packet.
+    pub fn mark_dirty(&mut self, x: i32, y: i32, w: u32, h: u32) {
+        self.gpu_present.mark_dirty(gpu_present::RectI32::new(x, y, w, h));
+    }
+    /// Present the current frame via the zero-copy GPU bridge when a VRAM surface is
+    /// bound, or fall back cleanly to the existing CPU `pixel_region` path otherwise.
+    pub fn present_frame(&mut self, width: usize, height: usize) -> gpu_present::PresentPath {
+        let now = sex_pdx::get_ticks();
+        let path = self.gpu_present.prepare_present(width, height, now);
+        match path {
+            gpu_present::PresentPath::CpuFallback { width, height } => {
+                self.show_pixels_cpu(width, height);
+            }
+            gpu_present::PresentPath::GpuDirectScanout(pkt)
+            | gpu_present::PresentPath::GpuComposited(pkt) => {
+                // Keep Display lifecycle present sequence synchronized without CPU bitmap copy.
+                let flags = pkt.flags as u64;
+                call(SLOT_DISPLAY, lifecycle::OP_APP_PRESENT, self.surface, pkt.sequence, flags);
+            }
+        }
+        path
+    }
     /// Shows the finished [`Window::frame`].
     pub fn show_frame(&mut self, width: usize, height: usize) { self.show_pixels(width, height); }
     /// Shows the first `width` by `height` pixels painted in the window instead of its
     /// text. Display switches to that page; the next [`Window::pixels`] is the other.
+    /// When a GPU VRAM surface is bound via [`Window::bind_gpu_surface`], routes through
+    /// the zero-copy GPU bridge; otherwise uses the existing CPU `pixel_region` path.
     pub fn show_pixels(&mut self, width: usize, height: usize) {
+        let _ = self.present_frame(width, height);
+    }
+    /// Existing CPU `pixel_region` surface present path (used as automatic fallback).
+    fn show_pixels_cpu(&mut self, width: usize, height: usize) {
         use core::sync::atomic::Ordering::Relaxed;
         let page = self.target();
         call(SLOT_DISPLAY, sex_pdx::pixel_region::OP, self.surface, ((width as u64) << 32) | height as u64, page);
@@ -380,6 +450,7 @@ impl Window {
         if m.type_id == 0x202 {
             if let Some((w, h)) = sex_pdx::pixel_region::resize_decode(m.arg0, m.arg1, m.arg2) {
                 self.size = (w as usize, h as usize);
+                let _ = self.gpu_present.on_resize(w, h);
                 return Some(Event::Resize { width: w as usize, height: h as usize });
             }
         }
@@ -389,6 +460,8 @@ impl Window {
             if let Some(p) = sex_pdx::app_pad::Pad::decode(m.arg0, m.arg1, m.arg2) { pad::receive(p); return None; }
         }
         if m.type_id == sex_pdx::dnd::OP_DROP { return dnd::receive(m); }
+        // A context menu's answer (Ruffle).
+        if m.type_id == sex_pdx::ruffle::OP_RUFFLE_EVENT { return sex_pdx::ruffle::Event::decode([m.arg0, m.arg1, m.arg2]).map(Event::Menu); }
         // Tray items and notification answers wait for `tray::take` or `next_any`.
         if m.type_id == sex_pdx::program_tray::OP_TRAY_EVENT { tray::receive(m); return None; }
         // Voyeur's questions wait for `search::asked` and `search::activated`.
@@ -526,6 +599,59 @@ pub mod screen_share {
         #[cfg(not(target_os = "none"))]
         { None }
     }
+}
+
+/// Context menus (Ruffle, [`sex_pdx::ruffle`]): the one right-click menu of SexOS.
+/// Build a [`menu::Menu`], anchor it where the person right-clicked (or at the
+/// caret for the Menu key and Shift+F10) and [`menu::show`] it. The system draws
+/// it above every window in the shared look, with the program's accent colour,
+/// and keeps it on screen; the answer comes back as [`Event::Menu`]. A menu is
+/// shown only right after the person clicked or pressed a key in the window.
+///
+/// ```ignore
+/// let mut m = menu::Menu::new().at(menu::Anchor::point(x, y)).accent(0xD6336C);
+/// m.item(CUT, "Cut").icon(menu::icon::CUT).hint("Ctrl+X").enabled(has_selection);
+/// m.item(COPY, "Copy").icon(menu::icon::COPY).hint("Ctrl+C");
+/// m.separator(menu::TOP);
+/// let more = m.submenu(menu::TOP, "Transform").index();
+/// m.child(more, UPPER, "Make Upper Case");
+/// menu::show(&mut m);
+/// // later: Event::Menu(menu::Event::Chosen { id, .. }) => run(id)
+/// ```
+pub mod menu {
+    pub use sex_pdx::ruffle::{icon, Anchor, Event, Menu, Row, DANGER, DEFAULT, DISABLED, TOP};
+    use sex_pdx::ruffle as rf;
+
+    static mut NEXT: u32 = 1;
+
+    fn send(w: [u64; 3]) -> bool {
+        for _ in 0..1000 {
+            match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, rf::OP_RUFFLE, w[0], w[1], w[2]) {
+                Ok(_) => return true,
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// Shows `m` (anchor in the window's pixel area) and returns its token, the
+    /// one [`Event::token`] carries back; 0 when it could not be sent. A menu still
+    /// showing from this program is replaced.
+    pub fn show(m: &mut Menu) -> u32 {
+        let token = unsafe {
+            let t = NEXT;
+            NEXT = NEXT.wrapping_add(1).max(1);
+            t
+        };
+        m.token = token;
+        m.finish();
+        if !m.valid() { return 0; }
+        if rf::calls(m, send) { token } else { 0 }
+    }
+
+    /// Takes back the menu shown with `token`, if it still shows.
+    pub fn close(token: u32) -> bool { send(rf::close_call(token)) }
 }
 
 /// Tray items and notification actions (slice S2): a program puts a small item
@@ -1070,7 +1196,9 @@ pub mod files {
     }
     /// Requests that change nothing, so they can be sent again after Files restarts.
     fn idempotent(kind: u8) -> bool {
-        matches!(kind, w::STAT | w::LIST | w::READ | w::STATFS | w::ARGS | w::PING | w::READ_IO_STATS)
+        // A handle does not outlive Files' run, so one of these sent again after a
+        // restart is answered `BAD_HANDLE`: the right answer.
+        matches!(kind & !w::AT, w::STAT | w::LIST | w::READ | w::STATFS | w::ARGS | w::PING | w::READ_IO_STATS)
     }
     /// One request, answered before it returns. A busy or restarting Files refuses with
     /// not-ready, and the call waits for it as before. When Files restarts after taking
@@ -1220,8 +1348,136 @@ pub mod files {
         direct::read_at_held(Some(window), path, offset, out)
     }
     /// Replaces the file with `data`, of any size: it goes over in pieces as big as the
-    /// shared region holds. Creates it if needed.
+    /// shared region holds. Creates it if needed. The bytes go to the file's saving name
+    /// (`sex_pdx::fs::saving`) and are renamed over it in one commit, so a crash, a full
+    /// disk or a failed piece leaves the old file whole. Only where the saving name or
+    /// the rename is refused is the file cut short and written in place, as before.
     pub fn write(window: &mut Window, path: &[u8], data: &[u8]) -> Result<(), Error> {
+        let mut temp = [0u8; w::PATH_BYTES];
+        if let Some(n) = w::saving::name(path, &mut temp) {
+            if let Some(done) = replace(window, path, &temp[..n], data, None) { return done; }
+        }
+        write_in_place(window, path, data)
+    }
+    /// How a document was saved, for its revision history.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Saved {
+        /// The person asked (Ctrl+S, Save As): always kept as a version.
+        ByHand,
+        /// Autosave: Files keeps at most one version per ten minutes of these.
+        Auto,
+    }
+    /// `write` for a document: the same atomic replace, and Files keeps the file it
+    /// replaces as a version (revision history; `versions`). Settings, caches and other
+    /// files a program keeps for itself use `write`, which keeps nothing. Where Files keeps
+    /// no versions (volumes under /media, an older Files) this is `write`.
+    pub fn save_document(window: &mut Window, path: &[u8], data: &[u8], how: Saved) -> Result<(), Error> {
+        let mut temp = [0u8; w::PATH_BYTES];
+        if let Some(n) = w::saving::name(path, &mut temp) {
+            let kind = match how { Saved::ByHand => w::versions::SAVED, Saved::Auto => w::versions::AUTO };
+            if let Some(done) = replace(window, path, &temp[..n], data, Some(kind)) { return done; }
+        }
+        write_in_place(window, path, data)
+    }
+
+    /// One kept version of a document (newest first from `versions`).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Version {
+        /// When the version stopped being current: Unix seconds (0 if the clock was unknown).
+        pub stamp: u64,
+        pub size: u64,
+        /// Saved by hand (Ctrl+S), autosaved, or what was there before a restore.
+        pub kind: VersionKind,
+        /// Files' name for it: pass it back to `read_version`, `restore_version`, `drop_version`.
+        pub name: alloc::vec::Vec<u8>,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum VersionKind { Saved, Autosaved, BeforeRestore }
+    /// The document's kept versions, newest first. Empty where none are kept.
+    pub fn versions(window: &mut Window, path: &[u8]) -> Result<alloc::vec::Vec<Version>, Error> {
+        let mut out = alloc::vec::Vec::new();
+        let mut cursor = 0u64;
+        loop {
+            let next = exchange(Some(&mut *window), w::VERSIONS, path, cursor, 0, |_| {}, |len, page| {
+                let page = &page[..(len as usize).min(page.len())];
+                for e in w::versions::entries(page) {
+                    let kind = match e.kind as u64 { w::versions::SAVED => VersionKind::Saved, w::versions::AUTO => VersionKind::Autosaved, _ => VersionKind::BeforeRestore };
+                    out.push(Version { stamp: e.stamp, size: e.size, kind, name: e.name.to_vec() });
+                }
+                w::versions::next(page)
+            });
+            match next {
+                Ok(0) => return Ok(out),
+                Ok(n) => cursor = n,
+                Err(w::UNSUPPORTED) => return Ok(out),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    /// A kept version's bytes, whole.
+    pub fn read_version(window: &mut Window, path: &[u8], version: &Version) -> Result<alloc::vec::Vec<u8>, Error> {
+        let name = &version.name[..];
+        let mut out = alloc::vec::Vec::with_capacity(version.size as usize);
+        loop {
+            let at = out.len() as u64;
+            let got = exchange(Some(&mut *window), w::VERSION_READ, path, at, name.len() as u64,
+                |d| d[..name.len()].copy_from_slice(name),
+                |n, d| { let n = (n as usize).min(d.len()); out.extend_from_slice(&d[..n]); n })?;
+            if got == 0 || out.len() as u64 >= version.size { return Ok(out); }
+        }
+    }
+    /// The version becomes the document again; what the document held is kept as a
+    /// version first, so this can be undone.
+    pub fn restore_version(window: &mut Window, path: &[u8], version: &Version) -> Result<(), Error> {
+        let name = &version.name[..];
+        exchange(Some(&mut *window), w::VERSION_SET, path, w::versions::RESTORE, name.len() as u64, |d| d[..name.len()].copy_from_slice(name), |_, _| ())
+    }
+    /// The version is removed for good.
+    pub fn drop_version(window: &mut Window, path: &[u8], version: &Version) -> Result<(), Error> {
+        let name = &version.name[..];
+        exchange(Some(&mut *window), w::VERSION_SET, path, w::versions::DROP, name.len() as u64, |d| d[..name.len()].copy_from_slice(name), |_, _| ())
+    }
+    /// `write` through `temp`. None: the saving name was refused before anything about
+    /// `path` changed, so the caller writes in place instead.
+    fn replace(window: &mut Window, path: &[u8], temp: &[u8], data: &[u8], version: Option<u64>) -> Option<Result<(), Error>> {
+        // A saving name left by a crash is the only thing in the way: it goes first.
+        let _ = exchange_tries(Some(&mut *window), w::REMOVE, temp, 0, 0, 0, |_| {}, |_, _| ());
+        if exchange_tries(Some(&mut *window), w::CREATE, temp, 0, 0, 0, |_| {}, |_, _| ()).is_err() { return None; }
+        let drop_temp = |window: &mut Window| { let _ = exchange_tries(Some(window), w::REMOVE, temp, 0, 0, 0, |_| {}, |_, _| ()); };
+        match direct::write_at_held(Some(&mut *window), temp, 0, data) {
+            Ok(n) if n == data.len() => {}
+            Ok(_) => { drop_temp(window); return Some(Err(w::NO_SPACE)); }
+            Err(e) => { drop_temp(window); return Some(Err(e)); }
+        }
+        let mut both = [0u8; w::PATH_BYTES];
+        both[..temp.len()].copy_from_slice(temp);
+        both[temp.len() + 1..temp.len() + 1 + path.len()].copy_from_slice(path);
+        let both = &both[..temp.len() + 1 + path.len()];
+        let rename = |window: &mut Window| -> Result<(), Error> {
+            exchange(Some(window), w::RENAME, both, 0, 0, |_| {}, |_, _| ())
+        };
+        // A document save: the rename keeps what it replaces (revision history). Where
+        // Files keeps no versions it says so before changing anything: plain rename.
+        if let Some(kind) = version {
+            match exchange(Some(&mut *window), w::SAVE_VERSION, both, kind, 0, |_| {}, |_, _| ()) {
+                Ok(()) => return Some(Ok(())),
+                Err(w::UNSUPPORTED | w::INVALID) => {}
+                Err(e) => { drop_temp(window); return Some(Err(e)); }
+            }
+        }
+        match rename(window) {
+            Ok(()) => Some(Ok(())),
+            // FAT, exFAT and ext4 under /media rename onto no existing name: the old
+            // file goes, then the new one takes its name. Only that moment is unsafe, and
+            // the new bytes are whole under the saving name throughout.
+            Err(w::EXISTS) if exchange(Some(&mut *window), w::STAT, path, 0, 0, |_| {}, |_, d| !direct::Stat::decode(d).dir) == Ok(true) =>
+                Some(exchange(Some(&mut *window), w::REMOVE, path, 0, 0, |_| {}, |_, _| ()).and_then(|_| rename(window))),
+            // `path` is a folder, or the rename itself is refused: nothing of `path`
+            // changed, so the plain write decides (and reports a folder as before).
+            Err(_) => { drop_temp(window); None }
+        }
+    }
+    fn write_in_place(window: &mut Window, path: &[u8], data: &[u8]) -> Result<(), Error> {
         match exchange(Some(&mut *window), w::STAT, path, 0, 0, |_| {}, |_, _| ()) {
             Ok(_) => { exchange(Some(&mut *window), w::TRUNCATE, path, 0, 0, |_| {}, |_, _| ())?; }
             Err(w::NOT_FOUND) => { exchange(Some(&mut *window), w::CREATE, path, 0, 0, |_| {}, |_, _| ())?; }
@@ -1249,7 +1505,7 @@ pub mod files {
     /// C library) that have none to hand. Keys and closes that arrive meanwhile wait in
     /// the mailbox, where `Window::next` finds them.
     pub mod direct {
-        use super::{exchange, w, Error, Hold};
+        use super::{exchange, exchange_tries, w, Error, Hold};
 
         /// Epoch-bound immutable offline jobs; never uses ordinary launch tickets.
         pub mod restricted { include!("restricted_files.rs"); }
@@ -1274,16 +1530,114 @@ pub mod files {
                 n
             }).unwrap_or(0)
         }
-        pub(super) fn read_at_held(mut hold: Hold, path: &[u8], offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        /// Direct reads (`w::READ_DIRECT`) stay on until one is refused or a few fail
+        /// their checksums; then reads go through the shared region as before.
+        static DIRECT_OFF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        /// TSC cycles spent per step of reads, for the one line a long read logs:
+        /// offering the buffer, waiting for Files, checking sums, ordinary reads.
+        static SPENT: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+        fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+        fn spent(step: usize, since: u64) { SPENT[step].fetch_add(tsc().wrapping_sub(since), core::sync::atomic::Ordering::Relaxed); }
+        /// Shortest read worth a direct read: below it the copies cost less than the loan.
+        const DIRECT_MIN: usize = 1 << 20;
+        /// Whole blocks from `offset` straight into `out` (page-aligned, as long as the
+        /// file reads), the drive writing this program's memory; each block's checksum is
+        /// checked here. None: read through the region instead.
+        /// `at`: 0 for a path, `w::AT` when `path` is a handle's area (a refusal there
+        /// stands, so it is asked once).
+        fn read_direct(hold: Hold, at: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Option<usize> {
+            use core::sync::atomic::Ordering::Relaxed;
+            let want = (out.len() as u64).min(w::DIRECT_MAX) & !4095;
+            let va = out.as_ptr() as u64;
+            let t0 = tsc();
+            // The drive may write here once; without an IOMMU there is nothing to offer.
+            let offered = sex_pdx::dma_lend::offer(va, want);
+            spent(0, t0);
+            let t1 = tsc();
+            if let Err(e) = offered {
+                // Said once, so a machine where direct reads never start shows why.
+                if DIRECT_OFF.swap(u32::MAX, Relaxed) != u32::MAX {
+                    sex_pdx::serial_record!("[app.direct.off] offer status={:#x} va={:#x} bytes={}", e, va, want);
+                }
+                return None;
+            }
+            let answer = ask_files(hold, at, w::READ_DIRECT, path, offset, want, |d| d[..8].copy_from_slice(&va.to_le_bytes()), |n, d| {
+                let word = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap_or([0; 8]));
+                if word(0) != w::DIRECT_DONE {
+                    // Answered as an ordinary READ: the bytes are in the region.
+                    let n = (n as usize).min(out.len()).min(d.len());
+                    out[..n].copy_from_slice(&d[..n]);
+                    return Some(n);
+                }
+                let bytes = word(8) as usize;
+                if bytes > want as usize || bytes != n as usize * 4096 || 16 + n as usize * 8 > d.len() { return None; }
+                spent(1, t1);
+                let t2 = tsc();
+                let good = w::verify_direct_blocks(&out[..bytes], &d[16..16 + n as usize * 8]);
+                spent(2, t2);
+                good.then_some(bytes)
+            });
+            match answer {
+                Ok(Some(n)) => Some(n),
+                Ok(None) => { DIRECT_OFF.fetch_add(1, Relaxed); None }
+                // A Files without direct reads: stop asking. Any other refusal comes back
+                // again from the ordinary READ.
+                Err(e @ (w::INVALID | w::UNSUPPORTED)) => {
+                    DIRECT_OFF.store(u32::MAX, Relaxed);
+                    sex_pdx::serial_record!("[app.direct.off] files status={:#x}", e);
+                    None
+                }
+                Err(_) => None,
+            }
+        }
+        /// A request by path (`at` 0, asked again while another program's lock refuses
+        /// it) or by handle (`at` = `w::AT`, asked once).
+        #[allow(clippy::too_many_arguments)]
+        fn ask_files<R>(hold: Hold, at: u8, kind: u8, path: &[u8], offset: u64, length: u64,
+                        fill: impl Fn(&mut [u8]), take: impl FnOnce(u32, &[u8]) -> R) -> Result<R, Error> {
+            exchange_tries(hold, kind | at, path, offset, length, if at == 0 { 50 } else { 0 }, fill, take)
+        }
+        pub(super) fn read_at_held(hold: Hold, path: &[u8], offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+            read_long(hold, 0, path, offset, out)
+        }
+        /// As `read_at_held`, `at` as for `ask_files`: handle reads go direct too.
+        fn read_long(hold: Hold, at: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+            // A long read says where its time went: one line per read of 64 MiB or more.
+            if out.len() < 64 << 20 { return read_pieces(hold, at, path, offset, out); }
+            use core::sync::atomic::Ordering::Relaxed;
+            let before = SPENT.each_ref().map(|c| c.load(Relaxed));
+            let (t, ticks) = (tsc(), sex_pdx::get_ticks());
+            let got = read_pieces(hold, at, path, offset, out);
+            let k = |i: usize| SPENT[i].load(Relaxed).wrapping_sub(before[i]) >> 20;
+            sex_pdx::serial_record!("[app.read.long] bytes={} got={} ticks={} mcycles={} offer={} files={} sums={} plain={}",
+                out.len(), got.unwrap_or(0), sex_pdx::get_ticks().wrapping_sub(ticks), tsc().wrapping_sub(t) >> 20, k(0), k(1), k(2), k(3));
+            got
+        }
+        fn read_pieces(mut hold: Hold, at_flag: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Result<usize, Error> {
             let mut done = 0;
             while done < out.len() {
-                let want = (out.len() - done).min(w::IO_MAX);
+                let at = offset + done as u64;
+                let rest = &mut out[done..];
+                let direct = rest.len() >= DIRECT_MIN && DIRECT_OFF.load(core::sync::atomic::Ordering::Relaxed) < 3;
+                if direct && at % 4096 == 0 && rest.as_ptr() as u64 % 4096 == 0 {
+                    if let Some(got) = read_direct(hold.as_deref_mut(), at_flag, path, at, rest) {
+                        if got == 0 { break; }
+                        done += got;
+                        continue;
+                    }
+                }
+                // A buffer that lines up with the file a little later: read up to there.
+                let skew = (4096 - at % 4096) % 4096;
+                let lined = direct && (rest.as_ptr() as u64 + skew) % 4096 == 0 && skew != 0;
+                let want = if lined { skew as usize } else { (out.len() - done).min(w::IO_MAX) };
                 let piece = &mut out[done..done + want];
-                let got = exchange(hold.as_deref_mut(), w::READ, path, offset + done as u64, want as u64, |_| {}, |n, d| {
+                let t = tsc();
+                let got = ask_files(hold.as_deref_mut(), at_flag, w::READ, path, offset + done as u64, want as u64, |_| {}, |n, d| {
                     let n = (n as usize).min(want);
                     piece[..n].copy_from_slice(&d[..n]);
                     n
                 })?;
+                spent(3, t);
                 done += got;
                 if got < want { break; }
             }
@@ -1510,6 +1864,12 @@ pub mod files {
         }
         /// Makes everything written so far durable.
         pub fn sync() -> Result<(), Error> { simple(w::SYNC, b"", 0) }
+        /// Sets when the file or folder was last modified: seconds since the Unix epoch.
+        pub fn set_modified(path: &[u8], seconds: u64) -> Result<(), Error> { simple(w::SET_TIME, path, seconds) }
+        /// An advisory lock on the file at `path` for the open file this run calls `token`
+        /// (`w::LOCK`): `op` is `w::LOCK_SHARED`, `w::LOCK_EXCLUSIVE` or `w::LOCK_RELEASE`.
+        /// Never waits: `Err(w::LOCKED)` while another holder is in the way.
+        pub fn lock(path: &[u8], token: u64, op: u64) -> Result<(), Error> { simple(w::LOCK, path, token << 8 | op & 0xFF) }
         /// Asks Files to hold a run of the program file `path` with argument line `args`,
         /// for Shell to start (`sex_pdx::launch`); answers its ticket. Files refuses
         /// grants in `args` this run does not hold itself.
@@ -1518,11 +1878,12 @@ pub mod files {
             exchange(None, w::PREPARE, path, w::PREPARE_LAUNCH, args.len() as u64, |d| d[..args.len()].copy_from_slice(args), |ticket, _| ticket)
         }
         /// Everything in the folder `path` (`b""` for the program's own folder).
-        pub fn list(path: &[u8]) -> Result<alloc::vec::Vec<Entry>, Error> {
+        pub fn list(path: &[u8]) -> Result<alloc::vec::Vec<Entry>, Error> { list_request(w::LIST, path, 50) }
+        fn list_request(kind: u8, path: &[u8], retries: u32) -> Result<alloc::vec::Vec<Entry>, Error> {
             let mut all = alloc::vec::Vec::new();
             let mut cursor = 0u64;
             loop {
-                let next = exchange(None, w::LIST, path, cursor, 0, |_| {}, |used, d| {
+                let next = super::exchange_tries(None, kind, path, cursor, 0, retries, |_| {}, |used, d| {
                     let used = (used as usize).min(d.len());
                     let mut at = w::LIST_HEAD;
                     while at + w::ENTRY_HEAD <= used {
@@ -1536,6 +1897,96 @@ pub mod files {
                 })?;
                 if next == 0 { return Ok(all); }
                 cursor = next;
+            }
+        }
+
+        /// Folders and files held open (`sex_pdx::fs::OPEN`). A [`Handle`] names the
+        /// object itself: it goes on naming it when the object or a folder above it is
+        /// renamed, and a path used with it names only the object or what is inside
+        /// it (`..` is refused). A handle opened through another has no more rights
+        /// than that one. Dropping a handle closes it.
+        pub mod handle {
+            use super::{list_request, w, Entry, Error, Stat};
+            use super::super::exchange_tries;
+            pub use w::open::{CREATE, DIR, EXCL, FILE, MODIFY, READ, RIGHTS, TRUNC, WRITE};
+            #[derive(Debug)]
+            pub struct Handle(u32);
+            fn area(handle: u32, rel: &[u8]) -> alloc::vec::Vec<u8> {
+                let mut a = alloc::vec::Vec::with_capacity(w::HANDLE_BYTES + rel.len());
+                a.extend_from_slice(&handle.to_le_bytes());
+                a.extend_from_slice(rel);
+                a
+            }
+            /// A request on something a handle names. Asked once: a refusal stands (the
+            /// run was bound before it got the handle).
+            fn ask<R>(kind: u8, area: &[u8], offset: u64, length: u64, fill: impl Fn(&mut [u8]), take: impl FnOnce(u32, &[u8]) -> R) -> Result<R, Error> {
+                exchange_tries(None, kind, area, offset, length, 0, fill, take)
+            }
+            fn open_from(base: u32, path: &[u8], flags: u64) -> Result<(Handle, Stat), Error> {
+                // A first open may beat Shell's bind to Files, as any path request may.
+                let retries = if base == w::NAMESPACE { 50 } else { 0 };
+                exchange_tries(None, w::OPEN, &area(base, path), flags, 0, retries, |_| {}, |h, d| (Handle(h), Stat::decode(d)))
+            }
+            impl Handle {
+                /// Opens `path` as the program names paths (its own folder, or
+                /// `@/granted/path`). `flags`: what to hold it for (`READ`, `WRITE`,
+                /// `MODIFY`), and `CREATE`, `EXCL`, `TRUNC`, `DIR`, `FILE`.
+                pub fn open(path: &[u8], flags: u64) -> Result<(Handle, Stat), Error> { open_from(w::NAMESPACE, path, flags) }
+                /// Opens `rel` inside this folder (`b""`: this object again, with fewer
+                /// rights perhaps). With `CREATE | EXCL` the entry is made, or `EXISTS`
+                /// answered, in one step.
+                pub fn open_at(&self, rel: &[u8], flags: u64) -> Result<(Handle, Stat), Error> { open_from(self.0, rel, flags) }
+                /// The number Files knows it by.
+                pub fn raw(&self) -> u32 { self.0 }
+                pub fn stat(&self) -> Result<Stat, Error> { self.stat_at(b"") }
+                pub fn stat_at(&self, rel: &[u8]) -> Result<Stat, Error> { ask(w::STAT | w::AT, &area(self.0, rel), 0, 0, |_| {}, |_, d| Stat::decode(d)) }
+                /// Everything in this folder, or in the folder `rel` inside it.
+                pub fn list_at(&self, rel: &[u8]) -> Result<alloc::vec::Vec<Entry>, Error> { list_request(w::LIST | w::AT, &area(self.0, rel), 0) }
+                /// Reads this file from byte `offset`; fewer bytes than asked at its end.
+                /// Long page-aligned reads go straight from the drive, as path reads do.
+                pub fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+                    super::read_long(None, w::AT, &area(self.0, b""), offset, out)
+                }
+                /// Writes at byte `offset`; less than all only when the disk is full.
+                pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, Error> {
+                    let a = area(self.0, b"");
+                    let mut done = 0;
+                    while done < data.len() {
+                        let n = (data.len() - done).min(w::IO_MAX);
+                        let piece = &data[done..done + n];
+                        let wrote = ask(w::WRITE | w::AT, &a, offset + done as u64, n as u64, |d| d[..n].copy_from_slice(piece), |n, _| n as usize)?;
+                        done += wrote;
+                        if wrote < n { break; }
+                    }
+                    Ok(done)
+                }
+                /// Cuts or extends this file to `size` bytes.
+                pub fn truncate(&self, size: u64) -> Result<(), Error> { ask(w::TRUNCATE | w::AT, &area(self.0, b""), size, 0, |_| {}, |_, _| ()) }
+                /// Sets when this file or folder was last modified (seconds since the Unix epoch).
+                pub fn set_modified(&self, seconds: u64) -> Result<(), Error> { ask(w::SET_TIME | w::AT, &area(self.0, b""), seconds, 0, |_| {}, |_, _| ()) }
+                /// An advisory lock on this file for the open file this run calls `token`,
+                /// as [`super::lock`] by path: the lock names the file itself.
+                pub fn lock(&self, token: u64, op: u64) -> Result<(), Error> { ask(w::LOCK | w::AT, &area(self.0, b""), token << 8 | op & 0xFF, 0, |_| {}, |_, _| ()) }
+                pub fn mkdir_at(&self, rel: &[u8]) -> Result<(), Error> { ask(w::MKDIR | w::AT, &area(self.0, rel), 0, 0, |_| {}, |_, _| ()) }
+                /// Makes an empty file; `EXISTS` if something has the name.
+                pub fn create_at(&self, rel: &[u8]) -> Result<(), Error> { ask(w::CREATE | w::AT, &area(self.0, rel), 0, 0, |_| {}, |_, _| ()) }
+                /// Removes a file or an empty folder inside this folder. `only`: `FILE`
+                /// or `DIR` to remove it only if it is that (`IS_DIR`, `NOT_DIR`
+                /// otherwise), 0 for either.
+                pub fn remove_at(&self, rel: &[u8], only: u64) -> Result<(), Error> { ask(w::REMOVE | w::AT, &area(self.0, rel), only, 0, |_| {}, |_, _| ()) }
+            }
+            /// Moves `from` to `to`, replacing a file already there. Each path starts at
+            /// its folder; None: as the program names paths.
+            pub fn rename(from_dir: Option<&Handle>, from: &[u8], to_dir: Option<&Handle>, to: &[u8]) -> Result<(), Error> {
+                let raw = |d: Option<&Handle>| d.map_or(w::NAMESPACE, |h| h.0);
+                let mut a = area(raw(from_dir), &raw(to_dir).to_le_bytes());
+                a.extend_from_slice(from);
+                a.push(0);
+                a.extend_from_slice(to);
+                ask(w::RENAME | w::AT, &a, 0, 0, |_| {}, |_, _| ())
+            }
+            impl Drop for Handle {
+                fn drop(&mut self) { let _ = ask(w::CLOSE, &area(self.0, b""), 0, 0, |_| {}, |_, _| ()); }
             }
         }
     }
@@ -1665,13 +2116,57 @@ pub mod files {
             (ticket, n)
         })
     }
+    /// How far the last [`pick`] got, for a program to show when it ends without an
+    /// answer: the log's newest part can roll over before anyone reads it.
+    static PICK_STAGE: AtomicU32 = AtomicU32::new(0);
+    static PICK_SHELL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    const STAGES: [&str; 6] = ["not asked", "Files refused", "Files asked", "Shell told", "cancelled with Esc", "answered"];
+    /// The last pick's stage and Shell's reply to the show request, e.g.
+    /// `"Shell told, Shell=ok 0"`.
+    pub fn last_pick() -> alloc::string::String {
+        let stage = STAGES.get(PICK_STAGE.load(Ordering::Relaxed) as usize).copied().unwrap_or("?");
+        let shell = PICK_SHELL.load(Ordering::Relaxed);
+        if PICK_STAGE.load(Ordering::Relaxed) >= 3 {
+            alloc::format!("{stage}, Shell={}", if shell >> 63 == 0 { alloc::format!("ok {shell}") } else { alloc::format!("err {:x}", shell & !(1 << 63)) })
+        } else { alloc::string::String::from(stage) }
+    }
     pub fn pick<'a>(window: &mut Window, mode: Pick, suggestion: &[u8], out: &'a mut [u8; w::PATH_BYTES]) -> Result<&'a [u8], Error> {
         let n = suggestion.len().min(w::PICK_HINT_MAX);
         let code = match mode { Pick::Open => w::PICK_OPEN, Pick::Save => w::PICK_SAVE, Pick::Folder => w::PICK_FOLDER };
         let ticket = exchange(Some(&mut *window), w::PICK, b"", 0, n as u64, |r| {
             r[0] = code;
             r[1..1 + n].copy_from_slice(&suggestion[..n]);
-        }, |ticket, _| ticket)?;
+        }, |ticket, _| ticket).inspect_err(|e| {
+            PICK_STAGE.store(1, Ordering::Relaxed);
+            sex_pdx::serial_record!("[files.pick.client] stage=refused mode={} status={}", code, e)
+        })?;
+        PICK_STAGE.store(2, Ordering::Relaxed);
+        sex_pdx::serial_record!("[files.pick.client] stage=asked mode={} ticket={} target={} task={}", code, ticket, window.target, window.task);
+        // Loom is the dialog: Shell brings it up now and hands focus back afterwards.
+        let shown = picker_note(window, sex_pdx::file_chooser::OP_PICKER_SHOW, code);
+        PICK_SHELL.store(match shown { Ok(v) => v & !(1 << 63), Err(e) => e | (1 << 63) }, Ordering::Relaxed);
+        PICK_STAGE.store(3, Ordering::Relaxed);
+        sex_pdx::serial_record!("[files.pick.client] stage=shell-told ticket={} result={:x?}", ticket, shown);
+        let answer = wait_picked(window, ticket, out);
+        let _ = picker_note(window, sex_pdx::file_chooser::OP_PICKER_DONE, code);
+        if answer.is_ok() { PICK_STAGE.store(5, Ordering::Relaxed); }
+        sex_pdx::serial_record!("[files.pick.client] stage=done ticket={} ok={}", ticket, answer.is_ok() as u8);
+        let len = answer?;
+        Ok(&out[..len])
+    }
+    /// Tells Shell about this run's file question (`sex_pdx::file_chooser::OP_PICKER_*`).
+    /// The call's result for the record.
+    fn picker_note(window: &Window, op: u64, code: u8) -> Result<u64, u64> {
+        for _ in 0..200 {
+            match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, op, window.target as u64, window.task as u64, code as u64) {
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                r => return r,
+            }
+        }
+        Err(sex_pdx::ERR_SERVICE_NOT_READY)
+    }
+    /// Waits for Files' answer to `ticket`: the chosen path's length in `out`.
+    fn wait_picked(window: &mut Window, ticket: u32, out: &mut [u8; w::PATH_BYTES]) -> Result<usize, Error> {
         loop {
             let picked = exchange(Some(&mut *window), w::PICKED, b"", ticket as u64, 0, |_| {}, |len, d| {
                 let len = (len as usize).min(w::PATH_BYTES).min(d.len());
@@ -1679,7 +2174,7 @@ pub mod files {
                 len
             });
             match picked {
-                Ok(len) => return Ok(&out[..len]),
+                Ok(len) => return Ok(len),
                 Err(w::PENDING) => {}
                 Err(e) => return Err(e),
             }
@@ -1689,6 +2184,13 @@ pub mod files {
                 while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
                     if let Some(event) = window.event(&m) {
                         let close = matches!(event, super::Event::Close);
+                        // Esc in the asking window gives up the question: the window has
+                        // the keys only when no dialog came up, and it must never lock.
+                        if matches!(event, super::Event::Key(k) if k.code == crate::doc::key::ESC && !k.control && !k.alt) {
+                            PICK_STAGE.store(4, Ordering::Relaxed);
+                            sex_pdx::serial_record!("[files.pick.client] stage=esc ticket={}", ticket);
+                            return Err(w::DENIED);
+                        }
                         if let Some(slot) = window.held.iter_mut().find(|e| e.is_none()) { *slot = Some(event); }
                         if close { return Err(w::DENIED); }
                     }
@@ -1828,7 +2330,7 @@ pub mod net {
 
     const NET: u32 = 13;
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Error { NotAllowed, Offline, NoName, Connect, Certificate, Secure, TooSlow, Address, Failed, TooLarge, Busy, InUse }
+    pub enum Error { NotAllowed, Offline, NoName, Connect, Certificate, Secure, TooSlow, Address, Failed, TooLarge, Busy, InUse, Keychain }
     pub fn message(e: Error) -> &'static [u8] {
         match e {
             Error::NotAllowed => b"This program was not given the network. Start it with run +net.",
@@ -1837,6 +2339,7 @@ pub mod net {
             Error::TooSlow => b"The site took too long.", Error::TooLarge => b"The reply is too large.", Error::Address => b"That address can't be read.", Error::Failed => b"The request failed.",
             Error::Busy => b"Too many connections are open.",
             Error::InUse => b"That port is in use, or not one a program may take.",
+            Error::Keychain => b"The keychain has no key for this site that this program may use.",
         }
     }
     fn region() -> Result<&'static mut [u8], Error> {
@@ -2159,6 +2662,19 @@ pub mod net {
             if core::mem::take(asked) { RESOLVING.store(false, Ordering::Release); }
         }
 
+        /// The readiness of many flows in one call (`w::READY_*` bits into `out`, one per
+        /// flow in `flows`, at most `w::READY_MAX`). `Err(Invalid)` from a network service
+        /// that predates the call: ask each socket instead.
+        pub fn ready(flows: &[u8], out: &mut [u8]) -> Result<(), Error> {
+            let n = flows.len().min(out.len()).min(w::READY_MAX);
+            exchange(Flow(0), w::READY, n as u64, |d| d[..n].copy_from_slice(&flows[..n]), |r, d| {
+                if r.0 == w::INVALID { return Err(Error::Failed); }
+                ok(r)?;
+                out[..n].copy_from_slice(&d[..n]);
+                Ok(())
+            })?
+        }
+
         /// A TCP connection, or a listener, or a UDP socket, by its flow.
         #[derive(Debug)]
         pub struct Socket { flow: Flow }
@@ -2166,6 +2682,8 @@ pub mod net {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum State { Opening, Open, PeerClosed, Closed }
         impl Socket {
+            /// The flow's number, for [`ready`].
+            pub fn flow(&self) -> u8 { self.flow.0 }
             /// Starts connecting; `state` says when it is open.
             pub fn connect(address: &IpAddr, port: u16) -> Result<Socket, Error> {
                 let flow = take_flow()?;
@@ -2369,6 +2887,52 @@ pub mod net {
         pub fn shutdown(&mut self, window: &mut Window) -> Result<(), Error> { ok(call_on(window, self.flow, w::SHUTDOWN, 0)?).map(|_| ()) }
         /// Closes this side and lets the connection finish on its own.
         pub fn close(mut self, window: &mut Window) { let _ = self.shutdown(window); close(window, self.flow); }
+        /// Encrypts the connection from here on (TLS from the first byte, as IMAP on
+        /// 993 and SMTP on 465 want, or after STARTTLS) and checks the certificate
+        /// against `host`; waits up to thirty seconds. `http` offers HTTP by ALPN;
+        /// other protocols offer none.
+        pub fn start_tls(&mut self, window: &mut Window, host: &[u8], http: bool) -> Result<(), Error> {
+            if host.is_empty() || host.len() > 253 { return Err(Error::Address); }
+            {
+                let _turn = Turn::take();
+                region()?[..host.len()].copy_from_slice(host);
+                let flags = if http { 0 } else { w::TLS_ALPN_NONE_FLAG };
+                ok(call_on(window, self.flow, w::TLS_START, host.len() as u64 | flags)?)?;
+            }
+            let began = sex_pdx::get_ticks();
+            loop {
+                match ok(call_on(window, self.flow, w::TLS_STAGE, 0)?)? {
+                    w::TLS_READY => return Ok(()),
+                    w::TLS_HANDSHAKE if sex_pdx::get_ticks().saturating_sub(began) < 30_000 => pause(),
+                    w::TLS_HANDSHAKE => return Err(Error::TooSlow),
+                    w::TLS_FAILED_CERTIFICATE => return Err(Error::Certificate),
+                    _ => return Err(Error::Secure),
+                }
+            }
+        }
+        /// Sends `bytes`, in which `{{secret NAME …}}` stands for the Leeloo keychain
+        /// entry `name`: the network service fills the value in, on this encrypted
+        /// connection only, and only when its host is one the entry allows. This
+        /// program never holds the value. At most `SECRET_SEND_MAX` bytes, sent whole.
+        pub fn write_secret(&mut self, window: &mut Window, name: &str, bytes: &[u8]) -> Result<(), Error> {
+            if bytes.is_empty() || bytes.len() > w::SECRET_SEND_MAX { return Err(Error::TooLarge); }
+            crate::keychain::authorize(self.flow.0, name).map_err(|_| Error::Keychain)?;
+            let began = sex_pdx::get_ticks();
+            loop {
+                let r = {
+                    let _turn = Turn::take();
+                    region()?[..bytes.len()].copy_from_slice(bytes);
+                    call_on(window, self.flow, w::SEND_SECRET, bytes.len() as u64)?
+                };
+                match r {
+                    (w::OK, _) => return Ok(()),
+                    (w::WAIT, _) if sex_pdx::get_ticks().saturating_sub(began) < 10_000 => pause(),
+                    (w::WAIT, _) => return Err(Error::TooSlow),
+                    (w::DENIED, _) => return Err(Error::Keychain),
+                    r => { ok(r)?; return Err(Error::Failed); }
+                }
+            }
+        }
     }
 
     /// A TCP port this program takes connections on, over either family. The run must
@@ -2476,6 +3040,9 @@ pub mod net {
         body_end: Option<usize>,
         /// Body bytes `stream` has handed out (and taken from `raw`).
         drained: usize,
+        /// The Leeloo keychain entry the request names (`{{secret NAME}}`), and whether
+        /// Files has authorized this flow for it.
+        secret: Option<(alloc::string::String, bool)>,
     }
     /// Connections whose last reply ended cleanly and that the site keeps open: host,
     /// port, TLS, the flow, and since when it has been idle.
@@ -2526,6 +3093,20 @@ pub mod net {
             let cap = max.saturating_add(sex_fetch::HEAD_MAX).saturating_add(max / 8 + 4096);
             Self::raw(window, &url.host, url.port, url.secure, bytes, req.method.eq_ignore_ascii_case("HEAD"), cap, max)
         }
+        /// As `start`, for a request whose head names Leeloo keychain entry `name` with
+        /// `{{secret NAME}}` (a header such as `apikey: {{secret nexusmods.com}}`). The
+        /// program never holds the value: Files authorizes this flow for the entry, and
+        /// the network service fills it in, only for an `https` host the entry names.
+        /// Fails with `Error::Keychain` when the entry is not this program's to use.
+        pub fn start_secret(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize, name: &str) -> Result<Exchange, Error> {
+            let url = sex_fetch::Url::parse(req.url).map_err(|_| Error::Address)?;
+            if !url.secure { return Err(Error::Keychain); }
+            let mut ex = Self::start(window, req, cookie, max)?;
+            let head = find(&ex.out, b"\r\n\r\n").map(|n| n + 4).ok_or(Error::Address)?;
+            if head > w::SECRET_SEND_MAX { ex.cancel(window); return Err(Error::Address); }
+            ex.secret = Some((alloc::string::String::from(name), false));
+            Ok(ex)
+        }
         /// Kept for callers written before setup became stepwise; the same as `start`.
         pub fn start_patiently(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize) -> Result<Exchange, Error> { Self::start(window, req, cookie, max) }
         fn raw(window: &mut Window, host: &str, port: u16, tls: bool, out: alloc::vec::Vec<u8>, get_head: bool, cap: usize, max: usize) -> Result<Exchange, Error> {
@@ -2539,7 +3120,7 @@ pub mod net {
             Ok(Exchange { flow, get_head, raw: alloc::vec::Vec::new(), cap, max,
                 head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
                 setup: if kept.is_some() { Setup::Send { at: 0 } } else { Setup::Up }, host: alloc::string::String::from(host), port, tls, out, addresses: [None; 2], trying: 0, connect_at: 0,
-                reused: kept.is_some(), body_end: None, drained: 0 })
+                reused: kept.is_some(), body_end: None, drained: 0, secret: None })
         }
         /// A kept connection that failed before any reply byte: the site had closed it.
         /// Start over on a new one (as browsers do), once.
@@ -2548,6 +3129,8 @@ pub mod net {
             close(window, self.flow);
             self.flow = take_flow()?;
             self.reused = false;
+            // A keychain grant was for the old flow.
+            if let Some((_, authorized)) = self.secret.as_mut() { *authorized = false; }
             self.setup = Setup::Up;
             self.peer_done = false;
             self.began = sex_pdx::get_ticks();
@@ -2626,6 +3209,23 @@ pub mod net {
                     w::TLS_FAILED_CERTIFICATE => return Err(Error::Certificate),
                     _ => return Err(Error::Secure),
                 },
+                Setup::Send { at: 0 } if self.secret.is_some() => {
+                    // The head goes whole, with the key filled in by the network service.
+                    let head = find(&self.out, b"\r\n\r\n").map_or(self.out.len(), |n| n + 4);
+                    if let Some((name, authorized)) = self.secret.as_mut() {
+                        if !*authorized {
+                            crate::keychain::authorize(flow.0, name).map_err(|_| Error::Keychain)?;
+                            *authorized = true;
+                        }
+                    }
+                    region()?[..head].copy_from_slice(&self.out[..head]);
+                    match call_on(window, flow, w::SEND_SECRET, head as u64)? {
+                        (w::OK, _) => self.setup = Setup::Send { at: head },
+                        (w::WAIT, _) => moved = false,
+                        (w::DENIED, _) => return Err(Error::Keychain),
+                        r => { ok(r)?; return Err(Error::Failed); }
+                    }
+                }
                 Setup::Send { at } => {
                     if at < self.out.len() {
                         let region = region()?;
@@ -2781,7 +3381,7 @@ pub mod net {
             let ex = Exchange { flow, get_head: false, raw: alloc::vec::Vec::new(), cap: usize::MAX, max: usize::MAX,
                 head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
                 setup: Setup::Up, host: alloc::string::String::from(host), port, tls, out: first, addresses: [None; 2], trying: 0, connect_at: 0,
-                reused: false, body_end: None, drained: 0 };
+                reused: false, body_end: None, drained: 0, secret: None };
             Ok(Duplex { ex, sent_first: false })
         }
         /// True once connected and the first bytes are sent.

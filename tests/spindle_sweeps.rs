@@ -83,6 +83,8 @@ fn sweep_arg_parsing() {
         Some(SweepKind::Nvme(Some(b"/media/Ventoy/sexos.iso")))
     );
     assert_eq!(parse_sweep_args(b"all"), Some(SweepKind::All(None)));
+    assert_eq!(parse_sweep_args(b"save"), Some(SweepKind::Save(None)));
+    assert_eq!(parse_sweep_args(b"save /data"), Some(SweepKind::Save(Some(&b"/data"[..]))));
     assert_eq!(
         parse_sweep_args(b"all /media/windows/bootmgr"),
         Some(SweepKind::All(Some(b"/media/windows/bootmgr")))
@@ -148,4 +150,11 @@ fn profile_name_parsing() {
     assert_eq!(parse_profile_name(b""), None);
     assert_eq!(parse_profile_name(b"turbo"), None);
     assert_eq!(parse_profile_name(b"quiet extra"), None);
+}
+
+#[test]
+fn parse_sweep_disk_needs_a_path() {
+    assert_eq!(parse_sweep_args(b"disk /data/zebra/model.gguf"), Some(SweepKind::Disk(b"/data/zebra/model.gguf")));
+    assert_eq!(parse_sweep_args(b"DISK /a"), Some(SweepKind::Disk(b"/a")));
+    assert_eq!(parse_sweep_args(b"disk"), None);
 }

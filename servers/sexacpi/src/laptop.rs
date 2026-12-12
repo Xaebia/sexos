@@ -131,12 +131,30 @@ fn path_of(aml: &Aml, target: &WrappedObject) -> Option<AmlName> {
 }
 
 /// What a firmware notification asks of us.
-pub enum Event { Refresh, Brightness(bool), GModeToggle, MicMute, None }
+/// `DisplayHotplug`: a notify on a device node; the caller matches it to a discrete GPU.
+pub enum Event { Refresh, Brightness(bool), GModeToggle, MicMute, DisplayHotplug(AmlName), None }
 
-pub fn notifications(aml: &Aml, d: &Devices, light: &Backlight, hotkeys: Option<&crate::wmi::Hotkeys>) -> Vec<Event> {
+/// Notify value firmware sends to a discrete GPU's node when a display on its ports is
+/// plugged in or out (x17: `\_GPE._L0F` -> `Notify(\_SB.PC00.PEG1.PEGP, 0x81)`, v374).
+pub const NOTIFY_GPU_HOTPLUG: u64 = 0x81;
+
+pub fn notifications(aml: &Aml, d: &Devices, light: &Backlight, hotkeys: Option<&crate::wmi::Hotkeys>, asus: &mut Option<crate::wmi::Asus>) -> Vec<Event> {
     let mut out = Vec::new();
     for (target, value) in take_notified() {
         let path = path_of(aml, &target);
+        // ASUS hotkeys: light and fan keys are handled in `wmi`; the rest come back here.
+        if let (Some(a), Some(p)) = (asus.as_mut(), &path) {
+            if let Some(key) = a.take(aml, p, value) {
+                match key {
+                    Some(sex_laptop::asus::Key::BrightnessUp) => out.push(Event::Brightness(true)),
+                    Some(sex_laptop::asus::Key::BrightnessDown) => out.push(Event::Brightness(false)),
+                    Some(sex_laptop::asus::Key::MicMute) => out.push(Event::MicMute),
+                    Some(sex_laptop::asus::Key::PowerSource) => out.push(Event::Refresh),
+                    _ => {}
+                }
+                continue;
+            }
+        }
         // Dell/Alienware WMI hotkeys: logged and decoded in `wmi`.
         if let (Some(h), Some(p)) = (hotkeys, &path) {
             if let Some(keys) = h.take(aml, p, value) {
@@ -165,6 +183,7 @@ pub fn notifications(aml: &Aml, d: &Devices, light: &Backlight, hotkeys: Option<
             ("backlight", backlight::NOTIFY_UP) => Event::Brightness(true),
             ("backlight", backlight::NOTIFY_DOWN) => Event::Brightness(false),
             ("lid" | "battery" | "ac" | "thermal", _) => Event::Refresh,
+            ("other", NOTIFY_GPU_HOTPLUG) => path.clone().map_or(Event::None, Event::DisplayHotplug),
             _ => Event::None,
         });
     }
@@ -216,7 +235,8 @@ impl Backlight {
 }
 
 /// Drains brightness requests the desktop queued through the kernel.
-pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::Awcc>, charge: &mut Option<crate::wmi::Charging>) -> bool {
+pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::Awcc>, charge: &mut Option<crate::wmi::Charging>,
+                asus: &mut Option<crate::wmi::Asus>, gpus: &mut [crate::Parked], amd: &mut Option<crate::amd::Amd>) -> bool {
     let mut any = false;
     for _ in 0..8 {
         let r = w::call4(w::FW_CONTROL, 0, 0, 0);
@@ -225,13 +245,23 @@ pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::
         match r[1] & 0xFF {
             w::CTL_BRIGHTNESS_STEP => light.step(aml, value == 1, "desktop"),
             w::CTL_BRIGHTNESS_SET => light.to_percent(aml, value),
-            w::CTL_SLEEP => sleep(aml, light, value == 1),
+            w::CTL_SLEEP => {
+                sleep(aml, light, value == 1, amd.as_mut());
+                if let Some(a) = asus.as_mut() { a.sleep(aml, value == 1); }
+            }
             // The kernel already set the CPU's preference; the fans follow here.
-            w::CTL_CHARGE => match charge.as_mut() {
-                Some(c) => c.set(aml, value),
-                None => serial_println!("[sexacpi.charge.set] value={} supported=0", value),
+            w::CTL_CHARGE => match (charge.as_mut(), asus.as_mut()) {
+                (Some(c), _) => c.set(aml, value),
+                (None, Some(a)) => a.charge(aml, value),
+                (None, None) => serial_println!("[sexacpi.charge.set] value={} supported=0", value),
             },
-            w::CTL_PROFILE => if let (Some(a), Some(p)) = (awcc.as_mut(), sex_laptop::profile::Profile::from_u8(value)) { a.follow(aml, p) },
+            w::CTL_PROFILE => if let Some(p) = sex_laptop::profile::Profile::from_u8(value) {
+                if let Some(a) = awcc.as_mut() { a.follow(aml, p) }
+                if let Some(a) = asus.as_mut() { a.follow(aml, p) }
+                if let Some(a) = amd.as_mut() { a.follow(aml, p) }
+            },
+            w::CTL_DGPU => crate::dgpu_control(aml, gpus, value),
+            w::CTL_DGPU_USE => crate::dgpu_use(aml, gpus, value),
             w::CTL_THERMAL_PROFILE => {
                 use sex_laptop::awcc::Kind;
                 let k = match value {
@@ -246,6 +276,7 @@ pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::
                     _ => None,
                 };
                 if let (Some(a), Some(k)) = (awcc.as_mut(), k) { a.set_kind(aml, k); }
+                if let (Some(a), Some(k)) = (asus.as_mut(), k) { a.set_kind(aml, k); }
             }
             _ => {}
         }
@@ -263,7 +294,7 @@ pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::
 const LPS0_INTEL: [u8; 16] = [0xA0, 0x40, 0xEB, 0xC4, 0xD2, 0x6C, 0xE2, 0x11, 0xBC, 0xFD, 0x08, 0x00, 0x20, 0x0C, 0x9A, 0x66];
 const LPS0_MICROSOFT: [u8; 16] = [0x56, 0x0D, 0xE0, 0x11, 0x64, 0xCE, 0xCE, 0x47, 0x83, 0x7B, 0x1F, 0x89, 0x8F, 0x9A, 0xA4, 0x61];
 
-fn dsm(aml: &Aml, dev: &AmlName, uuid: &[u8; 16], revision: u64, function: u64) -> Option<WrappedObject> {
+pub(crate) fn dsm(aml: &Aml, dev: &AmlName, uuid: &[u8; 16], revision: u64, function: u64) -> Option<WrappedObject> {
     let args = alloc::vec![
         WrappedObject::new(Object::Buffer(uuid.to_vec())),
         WrappedObject::new(Object::Integer(revision)),
@@ -283,7 +314,8 @@ fn dsm_mask(aml: &Aml, dev: &AmlName, uuid: &[u8; 16], revision: u64) -> u64 {
 
 static SLEEP_SAVED: Single<u8> = Single(RefCell::new(None));
 
-fn sleep(aml: &Aml, light: &mut Backlight, enter: bool) {
+/// The low-power S0 `_DSM`s on machines without `crate::amd` (Intel, QEMU).
+fn lps0(aml: &Aml, enter: bool) -> (Option<AmlName>, alloc::string::String) {
     let all = crate::acpi_devices(aml);
     let dev = all.iter().find(|p| crate::ids_of(aml, p).iter().any(|i| i == "INT33A1" || i == "PNP0D80")).cloned();
     let mut ran = alloc::string::String::new();
@@ -298,6 +330,13 @@ fn sleep(aml: &Aml, light: &mut Backlight, enter: bool) {
             }
         }
     }
+    (dev, ran)
+}
+
+fn sleep(aml: &Aml, light: &mut Backlight, enter: bool, amd: Option<&mut crate::amd::Amd>) {
+    // An AMD machine runs AMD's and Microsoft's _DSMs in Linux's AMD order with the SMU's
+    // S0i3 hint between them (`crate::amd`); everything else keeps `lps0` as it was.
+    let (dev, ran) = match amd { Some(a) => a.sleep(aml, enter), None => lps0(aml, enter) };
     // The panel: down to its lowest level while asleep, back after.
     if enter {
         *SLEEP_SAVED.0.borrow_mut() = light.current;
@@ -319,6 +358,22 @@ fn integers(o: &Option<WrappedObject>) -> Option<Vec<Option<u64>>> {
 
 static BAT_DIAG_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static LID_DIAG_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+static BAT_RATE_READS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The battery's own draw (`_BST` rate, summed) every tenth read while discharging, for
+/// Spindle's `score power` (the x17 scoreboard's idle power). Assumes the firmware reports
+/// power units (mW / mWh, as Dell's do); a mA battery would show its current here.
+fn battery_rate_line(raws: &[battery::Raw]) {
+    let discharging = raws.iter().any(|r| r.state & battery::DISCHARGING != 0);
+    if !discharging { return; }
+    if BAT_RATE_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 10 != 0 { return; }
+    let known = |v: u64| if v == battery::UNKNOWN { 0 } else { v };
+    let mw: u64 = raws.iter().map(|r| known(r.rate)).sum();
+    let mwh: u64 = raws.iter().map(|r| known(r.remaining)).sum();
+    let state = raws.iter().fold(0, |a, r| a | r.state);
+    serial_println!("[sexacpi.battery.rate] mw={} mwh={} state={}", mw, mwh, state);
+}
 
 pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi::Awcc>) -> w::Sensors {
     let mut s = w::Sensors::default();
@@ -345,6 +400,7 @@ pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi:
                 b, sta, bst_res.err(), bix_res.err(), bif_res.err());
         }
     }
+    battery_rate_line(&raws);
     if let Some(ac) = d.ac.first() { s.on_ac = eval_int(aml, ac, "_PSR").map(|v| v != 0); }
     if let Some(r) = battery::combine(&raws) {
         s.battery_percent = Some(r.percent);

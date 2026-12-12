@@ -431,8 +431,31 @@ def mirror(n="mirror"):
     art(n, "ffffffaa", P().poly([(34, 34), (44, 24), (48, 26), (36, 38)]))
 
 
+def sexport(n="sexport"):
+    # A game controller: two grips, a cross pad cut out of the body, and four
+    # buttons in warm colours.
+    body = P().M(30, 26).L(66, 26).Q(82, 26, 85, 46).L(88, 66).Q(89, 78, 79, 78).Q(72, 78, 66, 68).L(62, 62)
+    body.L(34, 62).L(30, 68).Q(24, 78, 17, 78).Q(7, 78, 8, 66).L(11, 46).Q(14, 26, 30, 26).Z()
+    art(n, "light", body)
+    art(n, "shade", P().M(85, 46).L(88, 66).Q(89, 78, 79, 78).Q(84, 70, 82, 58).Q(80, 50, 85, 46).Z())
+    art(n, "cut", P().rrect(23, 40, 6, 18, 2).rrect(17, 46, 18, 6, 2))
+    for (x, y), tone in (((66, 38), "f5b942"), ((74, 45), "e8583e"), ((58, 45), "38bdf8"), ((66, 52), "34d399")):
+        art(n, tone, P().circle(x, y, 4.2))
+    art(n, "shade", P().rrect(40, 40, 6, 3.5, 1.7).rrect(50, 40, 6, 3.5, 1.7))
+
+
+def valentine(n="valentine"):
+    # A love letter: an envelope, its flap shaded, sealed with a red wax heart.
+    art(n, "light", P().rrect(12, 26, 72, 48, 6))
+    art(n, "shade", P().poly([(13, 29), (48, 56), (83, 29), (83, 27), (13, 27)]))
+    art(n, "shade", P().poly([(13, 72), (38, 50), (42, 53), (17, 74)]).poly([(83, 72), (58, 50), (54, 53), (79, 74)]))
+    art(n, "9e1230", P().circle(48, 56, 11))
+    heart = P().M(48, 63).C(41, 58, 39.5, 54.5, 41, 52).C(42.5, 49.5, 46.5, 49.5, 48, 52.5).C(49.5, 49.5, 53.5, 49.5, 55, 52).C(56.5, 54.5, 55, 58, 48, 63).Z()
+    art(n, "f6d4dc", heart)
+
+
 DRAW = [spindle, loom, moan, voyeur, jot, vellum, splicy, tatami, assuit, quil, kaleidoscope, qupid, abacus, bell, flirt,
-        spreadeagle, mesh, gaze, gestalt, sexshop, polyamour, mirror]
+        spreadeagle, mesh, gaze, gestalt, sexshop, polyamour, mirror, sexport, valentine]
 
 
 def main():

@@ -2,6 +2,7 @@
 """Join actual BOOT inventory, timer park/expiry and Ring3 return receipts."""
 import argparse,hashlib,json,re
 from pathlib import Path
+import shell_source
 
 # Independent qualification bound. A larger logged value cannot authorize a
 # larger BOOT inventory; changing this profile needs an explicit checker change.
@@ -15,7 +16,7 @@ EXPECTED_BOOT_MAIN_CAPACITY=64
 # deadline reference; USB quiet only narrows (also requires no Bluetooth HID traffic).
 # Reviewed causal implementations, one pin per line in self_wait_pins.py (merged
 # with merge=union so parallel re-pins do not conflict).
-def _pins(kind):
+def _pin_rows():
     try:
         import self_wait_pins as module  # a plain import, so source freezers see it
         if Path(module.__file__).resolve()!=Path(__file__).with_name('self_wait_pins.py').resolve():raise ImportError
@@ -23,18 +24,24 @@ def _pins(kind):
         import importlib.util
         spec=importlib.util.spec_from_file_location('self_wait_pins',Path(__file__).with_name('self_wait_pins.py'))
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module.PINS
+def _pins(kind):
     out={}
-    for k,path,digest in module.PINS:
+    for k,path,digest in _pin_rows():
         if k==kind and digest not in out.setdefault(path,()):out[path]+=(digest,)
     return out
+def _repin_hint(kind,name):
+    # After reviewing the change, this one command adds the new pin as one line.
+    return f' (after review: python3 scripts/self_wait_pin.py add {kind} {name or "-"} "why it is safe")'
 APPROVED_TIMED_WAIT_SOURCES=_pins('timed')
 
 
 # Mechanical source closure only, not a general Rust/unsafe-code verifier.
 # Any textual writer/poller reference outside these reviewed, hash-pinned owners
 # fails closed, including references in new/uncompiled modules or comments.
+KERNEL_TREES=('kernel','crates/sex-kernel-rules')
 DEADLINE_REFERENCE_OWNERS=frozenset((
-    'kernel/src/scheduler.rs','kernel/src/self_wait.rs','kernel/src/interrupts.rs',
+    'kernel/src/scheduler.rs','crates/sex-kernel-rules/src/self_wait.rs','kernel/src/interrupts.rs',
     'kernel/src/program_workers.rs','kernel/src/program_records.rs','kernel/src/syscalls/mod.rs'))
 # Reviewed whole-tree digests, kept as review receipts; deadline_source_closure no
 # longer requires the current tree to be one of them.
@@ -45,9 +52,12 @@ DEADLINE_REFERENCE=re.compile(r'\b(?:wait_deadline|poll_self_wait_deadlines|take
 # Files that change for reasons unrelated to waiting are pinned by a wait
 # fingerprint instead of their whole bytes, so unrelated edits need no re-pin:
 # - sex-pdx lib.rs: everything except bare `pub mod x;` module declarations and blank lines.
-# - silk-shell main.rs: exactly one `mod wait_observer;` and one
+# - the Shell (main.rs and its shell/ modules, read as one text through
+#   shell_source.flat): exactly one `mod wait_observer;` and one
 #   `wait_observer::poll();`, plus every line that waits, yields, listens or
-#   reaches wait_observer, in order (whitespace removed).
+#   reaches wait_observer, in order within its function (whitespace removed).
+#   Functions are taken by name, so moving one to another module needs no re-pin.
+SHELL_FN=re.compile(r'(?:pub )?(?:const )?(?:unsafe )?(?:extern "C" )?fn (\w+)')
 SHELL_WAIT_LINE=re.compile(r'wait_observer|sys_wait_self_ticks|pdx_listen|pdx_try_listen|sys_yield|sched_yield|wait_for_message')
 # Kernel causal files are pinned by their wait functions only (Andreas, 2026-11-18):
 # every `fn` whose body names a wait/park/wake/timer item. A short one is pinned
@@ -88,7 +98,7 @@ def _kernel_wait_functions(text):
 # An edit that keeps those calls needs no pin; one that changes them changes the
 # table, next to the models it must pass.
 SCHEDULER_MODEL='tests/model_scheduler_wait.rs'
-MODELLED_SOURCES=frozenset(('kernel/src/scheduler.rs','kernel/src/self_wait.rs','kernel/src/task_ownership.rs'))
+MODELLED_SOURCES=frozenset(('kernel/src/scheduler.rs','crates/sex-kernel-rules/src/self_wait.rs','crates/sex-kernel-rules/src/task_ownership.rs'))
 # Snapshots only read the word, so they are left out.
 SCHEDULER_PROTOCOL_CALL=re.compile(r'interrupts::disable\(\)|\.state\.(?!snapshot\()\w+\(|\.wait_deadline\.\w+\(|SELF_WAIT_TASKS\.\w+\(|'
     r'\b(?:ParkResult|WakeResult|Admission)::\w+|\.(?:admit_task|admit)\(|\b(?:wake_owned_thread|yield_and_switch|wait_for_local_resume_or_switch|'
@@ -133,15 +143,23 @@ def wait_fingerprint(name,data):
         flat=re.sub(r'\s+','',text)
         if flat.count('modwait_observer;')!=1 or flat.count('wait_observer::poll();')!=1 or flat.count('wait_observer::')!=1:
             raise ValueError('changed Shell wait_observer module/call')
-        kept=[re.sub(r'\s+','',l) for l in text.splitlines() if SHELL_WAIT_LINE.search(l)]
-        return 'wait-v1:'+hashlib.sha256('\n'.join(kept).encode()).hexdigest()
+        owner='';kept={}
+        for line in text.splitlines():
+            start=SHELL_FN.match(line)
+            if start:owner=start[1]
+            if SHELL_WAIT_LINE.search(line):kept.setdefault(owner,[]).append(re.sub(r'\s+','',line))
+            if line.startswith('}'):owner=''
+        return 'wait-v2:'+hashlib.sha256(json.dumps(sorted(kept.items())).encode()).hexdigest()
     return hashlib.sha256(data).hexdigest()
 
 
 def deadline_source_closure(root):
-    kernel=root/'kernel';hashes={};owners={};total=0;entries=0
-    if kernel.is_symlink() or not kernel.resolve(strict=True).is_relative_to(root):raise ValueError('kernel scan escapes source root')
-    for path in kernel.rglob('*'):
+    hashes={};owners={};total=0;entries=0
+    # The kernel's pure rules (self_wait.rs among them) live in crates/sex-kernel-rules
+    # and are linked into the kernel, so the scan covers both trees.
+    for tree in KERNEL_TREES:
+        if (root/tree).is_symlink() or not (root/tree).resolve(strict=True).is_relative_to(root):raise ValueError('kernel scan escapes source root')
+    for path in (path for tree in KERNEL_TREES for path in (root/tree).rglob('*')):
         entries+=1
         if entries>4096:raise ValueError('kernel deadline source scan entry bound exceeded')
         if path.is_symlink():raise ValueError('kernel deadline source scan does not accept symlinks')
@@ -176,7 +194,7 @@ def source_contract(root):
             if name in MODELLED_SOURCES:sources[name]=model_fingerprint(root,name,data)
             else:
                 digest=wait_fingerprint(name,data);sources[name]=digest
-                if digest not in APPROVED_TIMED_WAIT_SOURCES[name]:raise ValueError('unreviewed timed-wait source: '+name)
+                if digest not in APPROVED_TIMED_WAIT_SOURCES[name]:raise ValueError('unreviewed timed-wait source: '+name+_repin_hint('timed',name))
             texts[name]=re.sub(r'\s+','',data.decode())
         closure=deadline_source_closure(root)
         scheduler=texts['kernel/src/scheduler.rs']
@@ -203,37 +221,7 @@ def source_contract(root):
 
 # Optional auxiliary role profile; it never establishes the Net timer join.
 ACPI_AUX_SOURCES=('servers/sexacpi/src/main.rs','crates/sex-pdx/src/power.rs')
-ACPI_AUX_COHORTS=(
- ('822bebd1f4048d35105a0c7fae00b3112b4c11a6013501cf8de528dc5e42dbf6','b13e5f3e739b0000837a81c9ae7212f0356c5d507d04d0f100a421f2ea05ddd6'),
- ('24446427547d1f80eeb557e928b5854c27edc8b0caa45d5aebd7a5e6b460e531','227ca3f652dd675bca14b52f9f287c70139dd1b999d1db3ffe462f0183682616'),
- # Alienware WMI fans/profiles and Dell hotkeys (wait unchanged), 2026-11-19
- ('269576f3cc365e9987edf36ab958dce3f4d42d3c79ba6fa697cbace95e96a584','227ca3f652dd675bca14b52f9f287c70139dd1b999d1db3ffe462f0183682616'),
- # SMBIOS table + Dell battery charge modes, CTL_CHARGE (wait unchanged), 2026-11-19
- ('42b7fc5891ed364bf6b3a805dc481065cbed05be7fad84f4fa0c205cdf26326f','1e6111a0f1ba1be3f21be3cf8ff6425a5c63bdf653ae5318801e985520942669'),
- # bounded() reentrant for nested WMI calls (wait unchanged), 2026-11-19
- ('5ae985960d2de531913dd283257fa48a08c285694971ae15601672a8d78a6266','1e6111a0f1ba1be3f21be3cf8ff6425a5c63bdf653ae5318801e985520942669'),
- # FADT PM1 blocks outside IO space refused before FixedRegisters::new; wait loop unchanged.
- ('2456130585cec58be8f2fe41e758175ce79e83faefa3c09bf6acf73b3fc917af','227ca3f652dd675bca14b52f9f287c70139dd1b999d1db3ffe462f0183682616'),
- # x17 WMI/charge work merged with the FADT PM1 check (wait unchanged), 2026-11-19
- ('d3e47eb0e96b763b478280e49ea90b80905846d50e4462e21e33c51ac9c07520','1e6111a0f1ba1be3f21be3cf8ff6425a5c63bdf653ae5318801e985520942669'),
- # power.rs gains OP_DEVICE_SLEEP; sexacpi reports every MWAIT _CST state (wait loop unchanged), 2026-11-20
- ('8e6bb20e7be6ff97c756986704690f9a5ad3791d77106b69de16bfcc5618590a','231583a434ade78732de80b01c85ec47612099338adcc832e0c52e6b0c4e9142'),
- # x17 WMI/charge (CTL_CHARGE) merged with OP_DEVICE_SLEEP and MWAIT _CST reporting (wait unchanged), 2026-11-20
- ('bebe39ef539901e45a8b979c2c9e2f17bbe30d4cff62abfb98e0283f61f67721','1f593d9e2de0d324237d4be805ebd9e916b48bfa426f4a9b9c7f2626ee1a0f79'),
- # x17 trackpad: ACPI _HID/_CID match ignores case (wait loop unchanged), 2026-11-26
- ('2dd1de9e1bb4de69e2e1cca06d56bc130d04173dc47a50caa4d57039257d34de','1f593d9e2de0d324237d4be805ebd9e916b48bfa426f4a9b9c7f2626ee1a0f79'),
- # x17 trackpad + battery/lid ref unwrap, _BIF fallback, 16th SSDT & _CST diagnostics + power::PROFILE (wait loop unchanged), 2026-11-26
- ('e502d577a5ac820e615725ba63c52ff498256aec12ae9a27e3606a31714e60f1','58d75780cd168c6538c0388da110fbc966e13b7cd169b20a012070ee75821884'),
- # x17 WMI hotkeys (Brightness, GModeToggle, MicMute counter in Sensors; wait loop unchanged), 2026-11-27
- ('6ef80a67392cc86b28d57c7e2ed53c3484f5e53cc88599e522e55023d98b7b23','19c24cbf7758b2a07386c8d4f4756c585cf2ba7e365e5aed65f64f5e3ec21363'),
- # power::RESTART_ONLY for Spindle's `restart` (wait loop unchanged), 2026-11-27
- ('e502d577a5ac820e615725ba63c52ff498256aec12ae9a27e3606a31714e60f1','1e34e043d5df4cda6048d2214d4c874784e00be0f2d143eb979b24f97b6701f0'),
- # power::OP_DISPLAY_BACKLIGHT for native Intel eDP brightness (wait loop unchanged), 2026-11-28
- ('e502d577a5ac820e615725ba63c52ff498256aec12ae9a27e3606a31714e60f1','9b49816283817e6dd3a9b108b574842df892074ee82b10766046019268e00f23'),
- # noir x17 WMI hotkeys merged with power::RESTART_ONLY (wait loop unchanged), 2026-11-28
- ('6ef80a67392cc86b28d57c7e2ed53c3484f5e53cc88599e522e55023d98b7b23','c9ad1784233989efcdcb7d5a84cc174d155850fda2659f1c4bd0bb35acbe2ec5'),
- # noir x17 WMI hotkeys merged with power::OP_DISPLAY_BACKLIGHT (wait loop unchanged), 2026-11-28
- ('6ef80a67392cc86b28d57c7e2ed53c3484f5e53cc88599e522e55023d98b7b23','68f34530a768c3fc96a274d06bac35e0ee1cb7cd89c383920c385249a0bac231'))
+ACPI_AUX_COHORTS=frozenset((a,b)for kind,a,b in _pin_rows()if kind=='acpi')  # one per line in self_wait_pins.py
 
 def _acpi_wait_profile(text,root,source,seals):
     result=dict(ok=False,task=50,ticks=64,source_sha256={},scope='optional sampled ACPI wait-role admission; no inferred park or user-return proof')
@@ -244,7 +232,7 @@ def _acpi_wait_profile(text,root,source,seals):
             path=(root/name).resolve(strict=True)
             if not path.is_relative_to(root)or not path.is_file()or path.stat().st_size>2*1024*1024:raise ValueError('invalid auxiliary source')
             data=path.read_bytes();result['source_sha256'][name]=hashlib.sha256(data).hexdigest();texts.append(re.sub(r'\s+','',data.decode()))
-        if tuple(result['source_sha256'].values())not in ACPI_AUX_COHORTS:raise ValueError('unreviewed auxiliary ACPI source cohort')
+        if tuple(result['source_sha256'].values())not in ACPI_AUX_COHORTS:raise ValueError('unreviewed auxiliary ACPI source cohort'+_repin_hint('acpi',''))
         if 'let_=sex_pdx::sys_wait_self_ticks(64);'not in texts[0]or 'pubconstACPI_SERVICE_PD:u32=50;'not in texts[1]or 'pubconstACPI_SERVICE_KEY:u8=4;'not in texts[1]:raise ValueError('changed ACPI fixed wait/identity')
         markers=list(re.finditer(re.escape('[kernel.spawn.sexacpi'),text))
         roles=list(re.finditer(r'^\[kernel.spawn.sexacpi\] id=50 key=4 organ=senses\r?\n',text,re.M))
@@ -258,6 +246,34 @@ def _acpi_wait_profile(text,root,source,seals):
 INPUT_IDLE_TOKENS=('constIDLE_WAIT_TICKS:u64=32;',
  'sex_pdx::sys_wait_self_ticks(ifidle{touchpad::wait_bound(sex_pdx::get_ticks(),IDLE_WAIT_TICKS)}else{1});',
  'Some(p)=>p.next_poll.saturating_sub(now).clamp(1,bound.max(1)),')
+# SilkBar (BOOT task 6) sleeps 8 ticks while active and up to 64 when quiet, aligned to the
+# next clock boundary; any PDX message still wakes it (servers/silkbar/src/idle_wake.rs).
+SILKBAR_IDLE_TOKENS=('pubconstACTIVE_WAIT_TICKS:u64=8;','pubconstQUIET_MAX_WAIT_TICKS:u64=64;',
+ 'target.clamp(ACTIVE_WAIT_TICKS,QUIET_MAX_WAIT_TICKS)','let_=sex_pdx::sys_wait_self_ticks(wait_ticks);')
+# Display (BOOT task 1) sleeps until IPC or the nearest active timed deadline (1..64 ticks).
+DISPLAY_IDLE_TOKENS=('want_wake(pacer.wait(post_now).clamp(1,8));','want_wake(rem.clamp(1,64));',
+ 'want_wake(64);','Some(ticks)=>{let_=sex_pdx::sys_wait_self_ticks(ticks);}',
+ 'None=>sex_pdx::sys_wait_self(),','Some(rem.clamp(1,64))','Some(remaining.clamp(1,64))')
+
+
+def _silkbar_idle_profile(root,source):
+    result=dict(ok=False,task=6,ticks=[8,64],scope='optional quiet SilkBar bounded sleep (8..64 ticks)')
+    if source is None or not source['ok']:return result
+    try:
+        _source_tokens(root,('servers/silkbar/src/main.rs','servers/silkbar/src/idle_wake.rs'),SILKBAR_IDLE_TOKENS);result['ok']=True
+    except (OSError,ValueError,UnicodeError,RuntimeError)as error:result['errors']=[str(error)]
+    return result
+
+
+def _display_idle_profile(root,source):
+    result=dict(ok=False,task=1,ticks=[1,64],scope='optional idle sexdisplay bounded sleep (1..64 ticks)')
+    if source is None or not source['ok']:return result
+    try:
+        _source_tokens(root,('servers/sexdisplay/src/main.rs','servers/sexdisplay/src/recording_capture.rs','servers/sexdisplay/src/noir_spaces.rs'),DISPLAY_IDLE_TOKENS);result['ok']=True
+    except (OSError,ValueError,UnicodeError,RuntimeError)as error:result['errors']=[str(error)]
+    return result
+
+
 # Denim (BOOT pd 51, key 14) scans every 64 ticks, every 8 while a program waits on a page.
 DENIM_TOKENS=('sex_pdx::sys_wait_self_ticks(ifdenim.waiting.is_empty(){64}else{8});','pubconstDENIM_PD:u32=51;','pubconstDENIM_KEY:u8=14;')
 
@@ -364,18 +380,7 @@ def _task_ordinals_ok(records):
 # The optional passive diagnostic observer never grants authority or causes a wake.
 # Only this actual reviewed Shell/API/kernel cohort is admitted; future merge
 # combinations need independent review and an exact new fingerprint.
-PASSIVE_OBSERVER_SOURCES = {'servers/silk-shell/src/wait_observer.rs': '99900d657e10aa0aca89e34bdd2b632207aebe2e1655eeb5bc0a16a03b73c5fc',
- 'servers/silk-shell/src/main.rs': 'wait-v1:be9e938c6bbdc5e952457d2f9f366404b6d1a3bb14d3990b036606bee9a83069',
- 'crates/sex-pdx/src/system_stats.rs': '80a340a08a8ca1a73ec9e8ca0a719b0614e7b555870424f3cf3656c5f014f7e6',
- 'crates/sex-pdx/src/crash_log.rs': '4d69a414fb8d0132b788372a724b3e29b029b6f99ebd9eff2219f803775b2e6e',  # OP_HOTSWAP_PART + hotswap_part (no observer change), 2026-11-27
- 'crates/sex-pdx/src/web.rs': '404f9c07116a41ef3ac80c797ffea6d54e008ca038aaac79fa7b4e81c5ca91c4',  # web protocol words for H2/H3 (no observer change), 2026-11-25
- # core_view: Relaxed reads only (reviewed by the microkernel thread, 2026-11-20); #396 Denim counter merged (x17 PR sweep, 2026-11-21).
- 'kernel/src/cpu_account.rs': 'bb3ecda737e713e83d364896a51d106bdee7324471278c5eb7632e5b6aecd8e2',
- 'kernel/src/core_local.rs': '9f13b0943fc45d50ee0425d070124ea4f5b51d127ea3ba9b372f8831d0c15a31',  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
- 'kernel/src/app_resources.rs': 'a1ea50bd67e79b18ae7d66a53995220c456777c746fc9188d3d2abd08bd6bff7',  # a holder given up on is not waited for (no observer change), 2026-11-30  # program memory grants logged per 64 MiB (no observer change; Zebra #963), 2026-11-30  # exit notice and release-wait log lines say what a row waits for (no observer change), 2026-11-30  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
- 'kernel/src/service_restart.rs': '5224d3114b65cd81ba91b5917109012024086fff128e1dc21bba50c2aa44c099',  # starts_again and gone accessors (no observer change), 2026-11-30  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
- 'kernel/src/crash_log.rs': 'b3993601fc9b62fcd055f08843a88614bd349b021eea21852a34058033a006f5',  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
- 'crates/sex-pdx/src/app_catalog.rs': 'f513161fbd83ce19525cfe3d8bc94992ee96a6b48f7f8dafefe999c8fae60b92'}  # program rows 9-16 (no observer change), 2026-11-28
+PASSIVE_OBSERVER_SOURCES=_pins('observer')  # one per line in self_wait_pins.py
 
 
 def passive_observer_source(root,core):
@@ -386,8 +391,9 @@ def passive_observer_source(root,core):
         for name,expected in PASSIVE_OBSERVER_SOURCES.items():
             path=(root/name).resolve(strict=True)
             if not path.is_relative_to(root)or not path.is_file()or path.stat().st_size>2*1024*1024:raise ValueError('invalid passive observer source')
-            digest=wait_fingerprint(name,path.read_bytes());result['source_sha256'][name]=digest
-            if digest!=expected:raise ValueError('unreviewed passive observer source: '+name)
+            data=shell_source.flat(root).encode()if name==shell_source.MAIN else path.read_bytes()
+            digest=wait_fingerprint(name,data);result['source_sha256'][name]=digest
+            if digest not in expected:raise ValueError('unreviewed passive observer source: '+name+_repin_hint('observer',name))
         result['core_source_sha256']=core['source_sha256']
         result.update(ok=True,conditions=['diagnostic-only-Shell-main-loop-call','public-counter-indexes-current-pd-not-query-target',
           'read-only-domain13-counter-and-held-route262-epoch/life','BOOT-Net13-single-main-no-program-workers',
@@ -476,6 +482,10 @@ def inspect(text,active=True,*,browser_tasks=(15,),source_root=None):
  auxiliary=((50,64),)if acpi['ok']else()
  inputs=_input_idle_profile(source_root,source)if source_root is not None else dict(ok=False)
  input_idle=tuple((4,t)for t in range(2,33))if inputs['ok']else()
+ silkbar=_silkbar_idle_profile(source_root,source)if source_root is not None else dict(ok=False)
+ silkbar_idle=tuple((6,t)for t in range(9,65))if silkbar['ok']else()
+ display=_display_idle_profile(source_root,source)if source_root is not None else dict(ok=False)
+ display_idle=tuple((1,t)for t in range(1,65))if display['ok']else()
  denim=_denim_wait_profile(text,source_root,source,seals)
  denim_waits=((DENIM_TASK,64),(DENIM_TASK,8))if denim['ok']else()
  quil=_quil_wait_profile(text,source_root,source,seals)
@@ -489,12 +499,13 @@ def inspect(text,active=True,*,browser_tasks=(15,),source_root=None):
   # sexdrive main task (2) waits 1 tick for NVMe completions. Park records
   # are sampled (first four, then powers of two), so either may appear.
   # With the wired NIC's interrupt armed, an idle SexNet (13) sleeps 10 ticks (irq_wait::QUIET_TICKS).
-  # Idle Display (1) and SilkBar (6) sleep 8 ticks; polled sexinput (4) and sexusb (5) sleep 1.
+  # Idle Display (1) sleeps 8 ticks (or 1..64 with reviewed event-driven idle wait);
+  # SilkBar (6) sleeps 8 ticks (or 8..64 when quiet); polled sexinput (4) and sexusb (5) sleep 1.
   # Shell (3) wakes itself for password autofill (silk-shell autofill_routes::wake):
   # 100 ticks while a page identity is held, at most 1000 toward a transaction deadline;
   # and for the tray (tray_wake), at most 1000 while a Wi-Fi answer is owed or due.
   shell=source_ok and int(p[1])==SHELL_TASK and 1<=int(p[2])<=SHELL_AUTOFILL_MAX_TICKS
-  if not shell and((int(p[1]),int(p[2]))not in((13,2),(2,1),(1,8),(6,8),(4,1),(5,1))+(((5,32),(13,10))if source_ok else())+input_idle+denim_waits+quil_waits+tuple((task,2)for task in selected)+auxiliary)or int(p[3])==0:errors.append('unexpected timed-poll task/interval/deadline: task=%s ticks=%s'%(p[1],p[2]))
+  if not shell and((int(p[1]),int(p[2]))not in((13,2),(2,1),(1,8),(6,8),(4,1),(5,1))+(((5,32),(13,10))if source_ok else())+input_idle+silkbar_idle+display_idle+denim_waits+quil_waits+tuple((task,2)for task in selected)+auxiliary)or int(p[3])==0:errors.append('unexpected timed-poll task/interval/deadline: task=%s ticks=%s'%(p[1],p[2]))
  for e in expiries:
   if int(e[1])not in(13,2,1,6,4,5)+((SHELL_TASK,)if source_ok else())+((DENIM_TASK,)if denim['ok']else())+((QUIL_TASK,)if quil['ok']else())+selected+((50,)if acpi['ok']else()) or int(e[3])<int(e[2]):errors.append('foreign task or early timer expiry: task=%s deadline=%s now=%s'%(e[1],e[2],e[3]))
  for r in returns:
@@ -544,7 +555,7 @@ def inspect(text,active=True,*,browser_tasks=(15,),source_root=None):
  if not active and(any(int(p[1])==13 for p in parks)or any(int(e[1])==13 for e in expiries)or returns):
   if not returns or any(not text[r.end():].startswith(' device=0 reply_pending=1')for r in returns):errors.append('unsupported NIC unexpectedly entered device polling without retained reply work')
  if re.search(r'TIMED_WAIT_WITHOUT_ATTACHED_OWNER|BOOT_SELF_WAIT_AUTHORITY|SELF_WAIT_FRONTEND_PROBE|KERNEL PANIC|KERNEL PAGE FAULT|DOUBLE FAULT|panicked at',text):errors.append('guest self-wait failure')
- return dict(ok=not errors,errors=errors,browser_tasks=list(selected),boot_tasks=int(seals[0][1])if valid_seal else None,parks_observed=len(parks),expiries_observed=len(expiries),returns_observed=len(returns),timer_user_joins=joined,observed_timer_user_joins=observed,inferred_timer_user_joins=inferred,passive_continuation_joins=continued,passive_observer_contract=observer,source_contract=source,auxiliary_wait_profiles={'acpi':acpi,'input_idle':inputs,'denim':denim,'quil':quil},up_topology=topology,net_boot_identity=net_identity,scope='Sampled real BOOT/main-task/park/timer/Ring3 receipts with explicitly caller-selected observed Browser task IDs; no identity autodiscovery or authority grant. Native peer and desktop gates separately establish useful progress. Nominal timer-assisted polling, not NIC IRQ, CPU/power bound, physical or SMP proof. Inferred park requires reviewed unchanged causal source, exact observed UP topology and one-to-one expiry/Net-return envelopes; caller separately verifies frozen source/image binding. Passive diagnostic continuation is reported separately: sampled expiry then later first-epoch Ring3 syscall entry, not an exact two-tick envelope or IPC-exclusive wake reason.')
+ return dict(ok=not errors,errors=errors,browser_tasks=list(selected),boot_tasks=int(seals[0][1])if valid_seal else None,parks_observed=len(parks),expiries_observed=len(expiries),returns_observed=len(returns),timer_user_joins=joined,observed_timer_user_joins=observed,inferred_timer_user_joins=inferred,passive_continuation_joins=continued,passive_observer_contract=observer,source_contract=source,auxiliary_wait_profiles={'acpi':acpi,'input_idle':inputs,'silkbar_idle':silkbar,'display_idle':display,'denim':denim,'quil':quil},up_topology=topology,net_boot_identity=net_identity,scope='Sampled real BOOT/main-task/park/timer/Ring3 receipts with explicitly caller-selected observed Browser task IDs; no identity autodiscovery or authority grant. Native peer and desktop gates separately establish useful progress. Nominal timer-assisted polling, not NIC IRQ, CPU/power bound, physical or SMP proof. Inferred park requires reviewed unchanged causal source, exact observed UP topology and one-to-one expiry/Net-return envelopes; caller separately verifies frozen source/image binding. Passive diagnostic continuation is reported separately: sampled expiry then later first-epoch Ring3 syscall entry, not an exact two-tick envelope or IPC-exclusive wake reason.')
 
 def main():
  p=argparse.ArgumentParser();p.add_argument('log',type=Path);p.add_argument('--inactive',action='store_true');p.add_argument('--source-root',type=Path,help='reviewed causal source for sampled UP equivalence and quiet USB32');a=p.parse_args();r=inspect(a.log.read_text(errors='replace'),not a.inactive,source_root=a.source_root);print(json.dumps(r,indent=2));raise SystemExit(0 if r['ok']else 1)

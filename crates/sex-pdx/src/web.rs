@@ -104,8 +104,38 @@ pub const DNS_STATS: u8 = 21;
 /// Query negotiated TLS ALPN (`value & 0xFF`) and resumption flag (`TLS_RESUMED_BIT`).
 pub const TLS_ALPN: u8 = 22;
 
+/// Send a request that names a Leeloo keychain entry (`{{secret NAME}}`) on a TLS flow
+/// whose handshake is done and that Files authorized for it (`sex_config::keychain::AUTHORIZE`): the region holds the
+/// request's first bytes (at most `SECRET_SEND_MAX`), value: their length. The service
+/// fills the value in only when the flow's TLS host is one the entry allows, sends all
+/// of it or nothing, and forgets the grant. Answers the length the caller gave; `WAIT`
+/// while the grant has not arrived or the session has no room yet; `DENIED` when there
+/// is no grant for the flow, the host does not match, or the request names another entry.
+pub const SEND_SECRET: u8 = 23;
+pub const SECRET_SEND_MAX: usize = 1024;
+
+/// Readiness of many of the caller's flows in one call (async runtimes, `poll`): the
+/// region holds `value` flow numbers (one byte each, at most `READY_MAX`), and gets
+/// back one byte of `READY_*` bits per flow in the same places. The answer's value is
+/// how many have any of `READY_READABLE`, `READY_WRITABLE` or `READY_HUP`.
+pub const READY: u8 = 24;
+pub const READY_MAX: usize = CLIENT_FLOWS as usize;
+/// Bytes or a datagram wait, a listener has a connection, or the peer closed.
+pub const READY_READABLE: u8 = 1;
+/// The send queue has room (a connection that is open, or any UDP socket).
+pub const READY_WRITABLE: u8 = 2;
+/// The peer closed or the flow is gone.
+pub const READY_HUP: u8 = 4;
+/// Still connecting.
+pub const READY_OPENING: u8 = 8;
+/// Not known without asking the flow itself (a TLS session): look the old way.
+pub const READY_UNKNOWN: u8 = 0x80;
+
 /// Flag bit on `TLS_START`'s `value` requesting ALPN `["h2", "http/1.1"]` instead of `["http/1.1"]`.
 pub const TLS_ALPN_H2_FLAG: u64 = 1 << 16;
+/// In `TLS_START`'s value: offer no ALPN protocol at all (mail, chat and other
+/// protocols that are not HTTP; a server may refuse a hello that offers only HTTP).
+pub const TLS_ALPN_NONE_FLAG: u64 = 1 << 17;
 pub const ALPN_NONE: u32 = 0;
 pub const ALPN_HTTP11: u32 = 1;
 pub const ALPN_H2: u32 = 2;
