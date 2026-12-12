@@ -1,0 +1,17 @@
+[package]
+name = "sex-migrate"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SexOS Server migration CLI for zima and narwal: scan legacy container stacks, pack into Leeloo Multipass bundles, restore and verify, and report RAM savings"
+
+[dependencies]
+sex-multipass = { path = "../../crates/sex-multipass" }
+leeloo-trousseau = { path = "../../crates/leeloo-trousseau" }
+shibari = { path = "../../crates/shibari" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.154" }
+sha2 = { version = "=0.10.9" }
+
+[dev-dependencies]
+tempfile = "3"

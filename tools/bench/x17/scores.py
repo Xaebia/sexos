@@ -23,11 +23,11 @@ BEGIN, END = '<!-- x17-scoreboard:begin -->', '<!-- x17-scoreboard:end -->'
 # key, label, unit, better ('lower'/'higher'), tolerance (fraction), owner (thread), how
 METRICS = [
     ('boot_ms', 'Power-on to desktop', 'ms', 'lower', .10, 'Quiet boot / kernel',
-     'TSC at first desktop frame vs `systemd-analyze` total (graphical.target)'),
+     'TSC at first desktop frame vs TSC-before-kernel + desktop session start (live Void/Artix)'),
     ('boot_os_ms', 'Boot, OS part (no firmware)', 'ms', 'lower', .10, 'Quiet boot / kernel',
-     'kernel entry to first desktop frame vs kernel + initrd + userspace'),
+     'kernel entry to first desktop frame vs kernel start to desktop session start'),
     ('launch_editor_ms', 'Editor launch to first frame', 'ms', 'lower', .15, 'Jot / Shell launch',
-     'Jot `[jot.ready]` vs GNOME Text Editor first committed frame, median of 5'),
+     'Jot `[jot.ready]` vs the live desktop\'s editor to its first window, median of 5'),
     ('null_syscall_ns', 'Null syscall', 'ns', 'lower', .15, 'Kernel',
      '`sweep sched` null_sys p50 vs `getppid` p50'),
     ('yield_ns', 'Yield', 'ns', 'lower', .15, 'Kernel scheduler', '`sweep sched` sys_yield p50 vs `sched_yield` p50'),

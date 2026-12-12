@@ -739,6 +739,137 @@ fn obs_ws_v5_protocol_browser_bridge_streamdeck_script_rpc_and_cli() {
 }
 
 #[test]
+fn sasos_control_ring_preferred_path_and_burlesque_ro_frame_bank_handoff() {
+    use cabaret::control::{
+        drain_sasos_control_ring, execute_obs_via_sasos_ring, execute_script_batch_via_sasos_ring,
+    };
+    use cabaret_core::frame_bank::pkru_is_read_only;
+    use cabaret_proto::sasos_ring::{ControlOpCode, ControlTransportMode, SasosControlReply};
+
+    let mut studio = CabaretStudio::new_seeded();
+    assert_eq!(
+        studio.preferred_control_transport(),
+        ControlTransportMode::SasosRing
+    );
+
+    // 1. CLI status advertises sasos-ring as active local transport.
+    let status_out = run_cli_args(&mut studio, &["status", "--json"]);
+    assert_eq!(status_out.exit_code, 0);
+    let status_json = JsonVal::parse(&status_out.stdout).unwrap();
+    assert_eq!(status_json.get_str("controlTransport"), Some("sasos-ring"));
+
+    // 2. Local CLI `ctl` and `apply` route over the zero-copy SASOS control ring (no TCP :4455).
+    let ctl_out = run_cli_args(&mut studio, &["ctl", "scene", "Coding & Terminal"]);
+    assert_eq!(ctl_out.exit_code, 0);
+    assert_eq!(
+        studio.studio_mode.program_studio,
+        studio.studios.coding_terminal
+    );
+
+    let vcam_resp =
+        execute_obs_via_sasos_ring(&mut studio, 10, &ObsRequest::ToggleVirtualCam).unwrap();
+    assert!(vcam_resp.status.result);
+    assert!(studio.virtual_cam.active);
+
+    // 3. Out-of-process script batch runs atomically over SASOS ring (no stdio pipes) with rollback.
+    let pgm_before = studio.studio_mode.program_studio;
+    let rolled = execute_script_batch_via_sasos_ring(
+        &mut studio,
+        11,
+        "sasos-atomic-fail",
+        true,
+        &[
+            ScriptAction::Obs(ObsRequest::SetCurrentProgramScene {
+                scene_name: String::from("BRB / Starting Soon"),
+            }),
+            ScriptAction::Obs(ObsRequest::SetCurrentProgramScene {
+                scene_name: String::from("Does Not Exist"),
+            }),
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        rolled,
+        ScriptRpcMessage::BatchResult {
+            committed: false,
+            rolled_back: true,
+            ..
+        }
+    ));
+    assert_eq!(studio.studio_mode.program_studio, pgm_before);
+
+    // 4. Burlesque presentation control + RO-sealed frame-bank zero-copy handoff.
+    // Switch to Main Camera & Slides where PresentationDeck is visible on Program.
+    let main_out = run_cli_args(&mut studio, &["ctl", "scene", "Main Camera & Slides"]);
+    assert_eq!(main_out.exit_code, 0);
+
+    let fb_before = render_program_frame(&mut studio, UI_PREVIEW_W, UI_PREVIEW_H);
+    let seq1 = studio.presentation_frame_bank.current_sequence();
+    assert!(seq1 >= 1);
+    let pixels_before = {
+        let view1 = studio.open_presentation_frame_view().unwrap().unwrap();
+        assert_eq!(view1.bytes_copied(), 0);
+        assert!(pkru_is_read_only(
+            view1.descriptor().reader_pkru_mask,
+            studio.presentation_frame_bank.pku_key()
+        ));
+        assert_eq!(view1.width(), UI_PREVIEW_W);
+        assert_eq!(view1.height(), UI_PREVIEW_H);
+        view1.pixels_bytes().to_vec()
+    };
+
+    // Advance presentation over SASOS control ring (0 bytes in payload arena).
+    studio
+        .sasos_control
+        .submit_presentation_cmd(12, ControlOpCode::PresentationNextStep)
+        .unwrap();
+    assert_eq!(drain_sasos_control_ring(&mut studio), 1);
+    let (_, pres_reply) = studio.sasos_control.poll_response().unwrap().unwrap();
+    assert_eq!(
+        pres_reply,
+        SasosControlReply::PresentationState {
+            slide_index: 0,
+            total_slides: 3,
+            step_index: 1,
+            total_steps: 2,
+            advanced: true,
+        }
+    );
+
+    let fb_after = render_program_frame(&mut studio, UI_PREVIEW_W, UI_PREVIEW_H);
+    assert_ne!(fb_before.pixels, fb_after.pixels);
+    {
+        let view2 = studio.open_presentation_frame_view().unwrap().unwrap();
+        assert_eq!(view2.bytes_copied(), 0);
+        assert_ne!(view2.pixels_bytes(), pixels_before.as_slice());
+    }
+    let seq2 = studio.presentation_frame_bank.current_sequence();
+    assert!(seq2 > seq1);
+
+    // Drain ring descriptors from presentation frame bank and check UiIR sequence continuity.
+    let d1 = studio
+        .presentation_frame_bank
+        .poll_ring_descriptor()
+        .unwrap()
+        .unwrap();
+    let d2 = studio
+        .presentation_frame_bank
+        .poll_ring_descriptor()
+        .unwrap()
+        .unwrap();
+    assert_eq!(d1.sequence + 1, d2.sequence);
+
+    // 5. Legacy OBS WS v5 fallback transport remains functional when explicitly selected.
+    studio.set_control_transport(ControlTransportMode::ObsWebSocket4455);
+    let legacy_out = run_cli_args(&mut studio, &["ctl", "scene", "Main Camera & Slides"]);
+    assert_eq!(legacy_out.exit_code, 0);
+    assert_eq!(
+        studio.studio_mode.program_studio,
+        studio.studios.main_camera_slides
+    );
+}
+
+#[test]
 fn noir_theme_paints_and_meets_contrast() {
     let theme = cabaret::noir_theme();
     assert_eq!(theme.palette.window, weft::Color::hex(0x0D1017));

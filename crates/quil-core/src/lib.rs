@@ -17,6 +17,7 @@ pub mod fuzzy;
 pub mod highlight;
 pub mod keymap;
 pub mod project;
+pub mod soma_complete;
 pub mod vim;
 pub mod workspace;
 

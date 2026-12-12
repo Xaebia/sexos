@@ -35,6 +35,8 @@ mod integration {
     static LOCK:Mutex<()>=Mutex::new(());
     static CALLS:Mutex<Vec<(u64,u64,u64,u64)>>=Mutex::new(Vec::new());
     const LINEN_FRAME_ID:u32=12;
+    unsafe fn frame_for_surface(_:u64)->Option<u32>{None}
+    unsafe fn frame_has_top_bar(_:u32)->bool{true}
     unsafe fn set_frame_top_bar(_:u32,enabled:bool){assert!(enabled);}
     unsafe fn send_frame_tab_info(_:u32){}
     const SLOT_DISPLAY:usize=5;const SURFACE_ID_LINEN:u64=200;const LINEN_MAX_OBJECTS:usize=16;

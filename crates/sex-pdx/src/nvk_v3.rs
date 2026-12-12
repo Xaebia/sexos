@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MIT
+//! NVK service contract v3: the plain PD53 calls around the request ring.
+//! See ../NVK_V3.md. The C mirror is ports/mesa/winsys/sexos_nvk_wire.h;
+//! ports/mesa/check_wire.py keeps the two equal.
+//!
+//! One opcode, arg0 = (VERSION << 32) | method, two argument words, one
+//! reply word. Replies at or above ERROR_FLOOR are errors, as in v2.
+
+pub const OP: u64 = 0x4e56_5303;
+pub const VERSION: u64 = 3;
+
+pub const OPEN: u32 = 1;
+pub const CLOSE: u32 = 2;
+pub const CTX_CREATE: u32 = 3;
+pub const CTX_PAGE: u32 = 4;
+pub const CTX_DESTROY: u32 = 5;
+pub const KICK: u32 = 6;
+pub const WAIT_POINT: u32 = 7;
+pub const MEM_PIN: u32 = 8;
+pub const MEM_UNPIN: u32 = 9;
+pub const TIMESTAMP: u32 = 10;
+
+/// CTX_PAGE selectors.
+pub const PAGE_RING: u64 = 0;
+pub const PAGE_STATUS: u64 = 1;
+
+/// WAIT_POINT answers.
+pub const WAIT_DONE: u64 = 0;
+pub const WAIT_AGAIN: u64 = 1;
+
+/// Mesa's nvkmd engine mask, the CTX_CREATE argument.
+pub const ENGINE_COPY: u64 = 1;
+pub const ENGINE_2D: u64 = 2;
+pub const ENGINE_3D: u64 = 4;
+pub const ENGINE_M2MF: u64 = 8;
+pub const ENGINE_COMPUTE: u64 = 16;
+pub const ENGINE_BIND: u64 = 32;
+pub const ENGINES: u64 = 63;
+
+/// One MEM_PIN call lends at most this many 4 KiB pages (16 MiB).
+pub const PIN_MAX_PAGES: u64 = 4096;
+
+pub const ERROR_FLOOR: u64 = u64::MAX - 15;
+pub const INVALID: u64 = u64::MAX - 1;
+pub const UNSUPPORTED: u64 = u64::MAX - 2;
+pub const BUSY: u64 = u64::MAX - 3;
+pub const LOST: u64 = u64::MAX - 4;
+pub const STALE: u64 = u64::MAX - 5;
+pub const DENIED: u64 = u64::MAX - 6;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Wire {
+    pub opcode: u64,
+    pub args: [u64; 3],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Call {
+    /// Opens the caller's session: one GPU address space. Reply: the session
+    /// epoch (1..2^48). BUSY while the GPU is asleep or held by another
+    /// program. Device facts are read with DEVICE_INFO_V2 at that epoch.
+    Open,
+    Close { epoch: u64 },
+    /// Reply: the context token. The service has lent the two pages.
+    CtxCreate { epoch: u64, engines: u64 },
+    /// Reply: the address, in the caller, of the lent ring or status page.
+    CtxPage { context: u64, which: u64 },
+    /// The caller made the context idle first. Takes the pages back.
+    CtxDestroy { context: u64 },
+    /// The ring has records and the status page read awake == 0.
+    Kick { context: u64 },
+    /// Held reply: WAIT_DONE once completed >= point, WAIT_AGAIN after the
+    /// service's own bound (the caller re-checks its deadline), LOST.
+    WaitPoint { context: u64, point: u64 },
+    /// Takes the caller's kernel offer of `pages` pages at `address` (the
+    /// offer names PD53 as lender, read and write) and pins it. Reply: the
+    /// object handle that BIND records name (1..2^62).
+    MemPin { epoch: u64, address: u64, pages: u64 },
+    /// BUSY while the GPU may still use the object.
+    MemUnpin { epoch: u64, object: u64 },
+    /// Reply: GPU time in nanoseconds (below 2^63).
+    Timestamp { epoch: u64 },
+}
+
+const PIN_PAGES_BITS: u32 = 16;
+
+impl Call {
+    pub fn wire(self) -> Wire {
+        let (method, a, b) = match self {
+            Call::Open => (OPEN, 0, 0),
+            Call::Close { epoch } => (CLOSE, epoch, 0),
+            Call::CtxCreate { epoch, engines } => (CTX_CREATE, epoch, engines),
+            Call::CtxPage { context, which } => (CTX_PAGE, context, which),
+            Call::CtxDestroy { context } => (CTX_DESTROY, context, 0),
+            Call::Kick { context } => (KICK, context, 0),
+            Call::WaitPoint { context, point } => (WAIT_POINT, context, point),
+            Call::MemPin { epoch, address, pages } => (MEM_PIN, epoch, (address >> 12 << PIN_PAGES_BITS) | pages),
+            Call::MemUnpin { epoch, object } => (MEM_UNPIN, epoch, object),
+            Call::Timestamp { epoch } => (TIMESTAMP, epoch, 0),
+        };
+        Wire { opcode: OP, args: [(VERSION << 32) | u64::from(method), a, b] }
+    }
+
+    /// Shape checks only. Epoch, token, ownership and state checks stay with
+    /// the service.
+    pub fn decode(wire: Wire) -> Result<Self, u64> {
+        if wire.opcode != OP || wire.args[0] >> 32 != VERSION {
+            return Err(UNSUPPORTED);
+        }
+        let (a, b) = (wire.args[1], wire.args[2]);
+        let zero = |call| if b == 0 { Ok(call) } else { Err(INVALID) };
+        match wire.args[0] as u32 {
+            OPEN => if a == 0 { zero(Call::Open) } else { Err(INVALID) },
+            CLOSE => zero(Call::Close { epoch: a }),
+            CTX_CREATE => {
+                if b == 0 || b & !ENGINES != 0 {
+                    return Err(INVALID);
+                }
+                Ok(Call::CtxCreate { epoch: a, engines: b })
+            }
+            CTX_PAGE => if b <= PAGE_STATUS { Ok(Call::CtxPage { context: a, which: b }) } else { Err(INVALID) },
+            CTX_DESTROY => zero(Call::CtxDestroy { context: a }),
+            KICK => zero(Call::Kick { context: a }),
+            WAIT_POINT => if b != 0 { Ok(Call::WaitPoint { context: a, point: b }) } else { Err(INVALID) },
+            MEM_PIN => {
+                let pages = b & ((1 << PIN_PAGES_BITS) - 1);
+                let page = b >> PIN_PAGES_BITS;
+                if pages == 0 || pages > PIN_MAX_PAGES || page == 0 || page.checked_add(pages).is_none_or(|end| end > 1 << 36) {
+                    return Err(INVALID);
+                }
+                Ok(Call::MemPin { epoch: a, address: page << 12, pages })
+            }
+            MEM_UNPIN => if b != 0 && b < 1 << 62 { Ok(Call::MemUnpin { epoch: a, object: b }) } else { Err(INVALID) },
+            TIMESTAMP => zero(Call::Timestamp { epoch: a }),
+            _ => Err(UNSUPPORTED),
+        }
+    }
+}
+
+pub fn is_error(reply: u64) -> bool {
+    reply >= ERROR_FLOOR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_round_trip() {
+        for call in [
+            Call::Open,
+            Call::Close { epoch: 7 },
+            Call::CtxCreate { epoch: 7, engines: ENGINE_COPY | ENGINE_3D | ENGINE_COMPUTE },
+            Call::CtxCreate { epoch: 7, engines: ENGINE_BIND },
+            Call::CtxPage { context: 0x7_0010_0000, which: PAGE_STATUS },
+            Call::CtxDestroy { context: 0x7_0010_0000 },
+            Call::Kick { context: 0x7_0010_0000 },
+            Call::WaitPoint { context: 0x7_0010_0000, point: u64::MAX },
+            Call::MemPin { epoch: 7, address: 0x7fff_f000_0000, pages: PIN_MAX_PAGES },
+            Call::MemPin { epoch: 7, address: 0x1000, pages: 1 },
+            Call::MemUnpin { epoch: 7, object: 9 },
+            Call::Timestamp { epoch: 7 },
+        ] {
+            let wire = call.wire();
+            assert_eq!(wire.opcode, OP);
+            assert_eq!(wire.args[0] >> 32, VERSION);
+            assert_eq!(Call::decode(wire), Ok(call));
+        }
+    }
+
+    #[test]
+    fn bad_shapes() {
+        let w = |method: u32, a, b| Wire { opcode: OP, args: [(VERSION << 32) | u64::from(method), a, b] };
+        assert_eq!(Call::decode(Wire { opcode: OP - 1, args: [(VERSION << 32) | 1, 0, 0] }), Err(UNSUPPORTED));
+        assert_eq!(Call::decode(Wire { opcode: OP, args: [(2 << 32) | 1, 0, 0] }), Err(UNSUPPORTED));
+        assert_eq!(Call::decode(w(0, 0, 0)), Err(UNSUPPORTED));
+        assert_eq!(Call::decode(w(11, 0, 0)), Err(UNSUPPORTED));
+        for bad in [
+            w(OPEN, 1, 0),
+            w(OPEN, 0, 1),
+            w(CLOSE, 7, 1),
+            w(CTX_CREATE, 7, 0),
+            w(CTX_CREATE, 7, 64),
+            w(CTX_PAGE, 1, 2),
+            w(CTX_DESTROY, 1, 1),
+            w(KICK, 1, 1),
+            w(WAIT_POINT, 1, 0),
+            w(MEM_PIN, 7, 1 << 16),
+            w(MEM_PIN, 7, (1 << 16) | 4097),
+            w(MEM_PIN, 7, 1),
+            w(MEM_PIN, 7, (((1u64 << 36) - 1) << 16) | 2),
+            w(MEM_UNPIN, 7, 0),
+            w(MEM_UNPIN, 7, 1 << 62),
+            w(TIMESTAMP, 7, 1),
+        ] {
+            assert_eq!(Call::decode(bad), Err(INVALID), "{bad:?}");
+        }
+        assert!(is_error(BUSY) && is_error(DENIED) && !is_error(u64::MAX - 16) && !is_error(0));
+    }
+}
