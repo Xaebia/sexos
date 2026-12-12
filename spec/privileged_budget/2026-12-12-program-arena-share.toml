@@ -1,0 +1,2 @@
+change = 6
+reason = "33 program rows (PR 1143): boot_memory::reserve_arena caps each program row's arena at an equal share of half the shared address range, so 33 rows fit on a 32 GiB machine (BOOT_ARENA_NO_VA otherwise). Six lines; the program pool slice replaces the catalog rows later."
