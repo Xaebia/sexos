@@ -93,6 +93,7 @@ pub struct VolkerChain {
     pub order: [SlotId; NUM_SLOTS],
     pub master_gain_norm: f32,
     parallel_dry_mix: f32,
+    dual_amp_blend: f32,
     split_low_hz: f32,
     host_bpm: f32,
     echo_sync: SyncDivision,
@@ -111,6 +112,8 @@ pub struct VolkerChain {
     scratch_in_r: Vec<f32>,
     scratch_low_l: Vec<f32>,
     scratch_low_r: Vec<f32>,
+    scratch_amp_l: Vec<f32>,
+    scratch_amp_r: Vec<f32>,
 }
 
 impl Default for VolkerChain {
@@ -151,6 +154,7 @@ impl VolkerChain {
             ],
             master_gain_norm: 0.5,
             parallel_dry_mix: 0.0,
+            dual_amp_blend: 0.0,
             split_low_hz: 0.0,
             host_bpm: 120.0,
             echo_sync: SyncDivision::Free,
@@ -169,6 +173,8 @@ impl VolkerChain {
             scratch_in_r: vec![0.0; 2048],
             scratch_low_l: vec![0.0; 2048],
             scratch_low_r: vec![0.0; 2048],
+            scratch_amp_l: vec![0.0; 2048],
+            scratch_amp_r: vec![0.0; 2048],
         };
         chain.load_preset(0);
         chain.refresh_curves();
@@ -858,10 +864,43 @@ impl VolkerChain {
         right: &mut [f32],
         ext_sc: Option<(&[f32], &[f32])>,
     ) {
+        let dual_blend = self.dual_amp_blend;
+        let mut dual_amp_done = false;
         for slot in self.order {
             match slot {
                 SlotId::NoiseGate => self.gate.process(left, right),
                 SlotId::PedalDrive => self.drive.process(left, right),
+                SlotId::TubeAmp | SlotId::NeuralAmp if dual_blend > 0.0 => {
+                    if dual_amp_done {
+                        continue;
+                    }
+                    dual_amp_done = true;
+                    // Phase-aligned zero-allocation parallel TubeAmp + NeuralAmp blend
+                    let n = left.len().min(right.len());
+                    let chunk_cap = self.scratch_amp_l.len();
+                    let neural_w = dual_blend;
+                    let tube_w = 1.0 - neural_w;
+                    let mut offset = 0usize;
+                    while offset < n {
+                        let len = (n - offset).min(chunk_cap);
+                        let end = offset + len;
+                        self.scratch_amp_l[..len].copy_from_slice(&left[offset..end]);
+                        self.scratch_amp_r[..len].copy_from_slice(&right[offset..end]);
+                        self.tube_amp
+                            .process(&mut left[offset..end], &mut right[offset..end]);
+                        self.neural_amp.process(
+                            &mut self.scratch_amp_l[..len],
+                            &mut self.scratch_amp_r[..len],
+                        );
+                        for i in 0..len {
+                            left[offset + i] =
+                                left[offset + i] * tube_w + self.scratch_amp_l[i] * neural_w;
+                            right[offset + i] =
+                                right[offset + i] * tube_w + self.scratch_amp_r[i] * neural_w;
+                        }
+                        offset = end;
+                    }
+                }
                 SlotId::TubeAmp => self.tube_amp.process(left, right),
                 SlotId::NeuralAmp => self.neural_amp.process(left, right),
                 SlotId::CabIr => self.cab_ir.process(left, right),
@@ -1022,6 +1061,21 @@ impl VolkerChain {
         self.sample_rate
     }
 
+    /// Set parallel dual-amp blend between `TubeAmp` and `NeuralAmp` (`0.0..=1.0`).
+    /// - `0.0`: normal serial fast-path (default).
+    /// - `0.0 < blend <= 1.0`: runs `TubeAmp` and `NeuralAmp` in phase-aligned parallel
+    ///   with zero heap allocations and crossfades `tube * (1 - blend) + neural * blend`.
+    #[inline]
+    pub fn set_dual_amp_blend(&mut self, blend: f32) {
+        self.dual_amp_blend = blend.clamp(0.0, 1.0);
+    }
+
+    /// Current parallel dual-amp blend (`0.0..=1.0`).
+    #[inline]
+    pub fn dual_amp_blend(&self) -> f32 {
+        self.dual_amp_blend
+    }
+
     /// Enable or disable zero-allocation Type-I symmetric FIR linear-phase mode on `DynamicEq`.
     #[inline]
     pub fn set_eq_linear_phase(&mut self, enabled: bool) {
@@ -1044,11 +1098,25 @@ impl VolkerChain {
         if !self.drive.bypassed() {
             lat += self.drive.latency_samples();
         }
-        if !self.tube_amp.bypassed() {
-            lat += self.tube_amp.latency_samples();
-        }
-        if !self.neural_amp.bypassed() {
-            lat += self.neural_amp.latency_samples();
+        if self.dual_amp_blend > 0.0 {
+            let tube_lat = if self.tube_amp.bypassed() {
+                0
+            } else {
+                self.tube_amp.latency_samples()
+            };
+            let neural_lat = if self.neural_amp.bypassed() {
+                0
+            } else {
+                self.neural_amp.latency_samples()
+            };
+            lat += tube_lat.max(neural_lat);
+        } else {
+            if !self.tube_amp.bypassed() {
+                lat += self.tube_amp.latency_samples();
+            }
+            if !self.neural_amp.bypassed() {
+                lat += self.neural_amp.latency_samples();
+            }
         }
         if !self.cab_ir.bypassed() {
             lat += self.cab_ir.latency_samples();
@@ -1399,6 +1467,86 @@ mod tests {
         assert!(
             duck_db < -6.0,
             "VolkerChain external sidechain should duck quiet main signal by >6 dB, got {duck_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn dual_amp_blend_parallel_tube_and_neural_exact_midpoint() {
+        let sr = 48_000.0_f32;
+        let setup_chain = || -> VolkerChain {
+            let mut chain = VolkerChain::new(sr);
+            for idx in 0..NUM_SLOTS {
+                chain.set_slot_bypass(idx, true);
+            }
+            chain.master_gain_norm = 0.5; // 0 dB unity
+            chain.wear.amount = 0.0;
+            chain.tube_amp.set_control("voicing", 0.50);
+            chain.tube_amp.set_control("gain", 0.45);
+            chain.tube_amp.set_control("master", 0.40);
+            chain.neural_amp.set_control("model", 0.50);
+            chain.neural_amp.set_control("input_gain", 0.50);
+            chain.neural_amp.set_control("output_gain", 0.45);
+            chain
+        };
+
+        // 4096 samples (> 2048 scratch chunk size) exercises multi-chunk zero-alloc streaming
+        let n = 4096usize;
+        let src_l: Vec<f32> = (0..n)
+            .map(|i| 0.08 * (2.0 * core::f32::consts::PI * 220.0 * i as f32 / sr).sin())
+            .collect();
+        let src_r: Vec<f32> = (0..n)
+            .map(|i| 0.08 * (2.0 * core::f32::consts::PI * 330.0 * i as f32 / sr).sin())
+            .collect();
+
+        // 1. TubeAmp alone
+        let mut chain_tube = setup_chain();
+        chain_tube.set_slot_bypass(SlotId::TubeAmp as usize, false);
+        chain_tube.reset();
+        let (mut tube_l, mut tube_r) = (src_l.clone(), src_r.clone());
+        chain_tube.process(&mut tube_l, &mut tube_r);
+
+        // 2. NeuralAmp alone
+        let mut chain_neural = setup_chain();
+        chain_neural.set_slot_bypass(SlotId::NeuralAmp as usize, false);
+        chain_neural.reset();
+        let (mut neural_l, mut neural_r) = (src_l.clone(), src_r.clone());
+        chain_neural.process(&mut neural_l, &mut neural_r);
+
+        // Ensure the two amps produce distinct signals
+        let diff_rms: f32 = (tube_l
+            .iter()
+            .zip(neural_l.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / n as f32)
+            .sqrt();
+        assert!(
+            diff_rms > 1e-3,
+            "TubeAmp and NeuralAmp must produce distinct responses (diff_rms={diff_rms:.6})"
+        );
+
+        // 3. Parallel Dual-Amp Blend at 0.5
+        let mut chain_blend = setup_chain();
+        chain_blend.set_slot_bypass(SlotId::TubeAmp as usize, false);
+        chain_blend.set_slot_bypass(SlotId::NeuralAmp as usize, false);
+        chain_blend.set_dual_amp_blend(0.5);
+        assert!((chain_blend.dual_amp_blend() - 0.5).abs() < 1e-6);
+        chain_blend.reset();
+        let (mut blend_l, mut blend_r) = (src_l.clone(), src_r.clone());
+        chain_blend.process(&mut blend_l, &mut blend_r);
+
+        let mut max_err = 0.0_f32;
+        for i in 0..n {
+            assert!(blend_l[i].is_finite() && blend_r[i].is_finite());
+            let exp_l = 0.5 * tube_l[i] + 0.5 * neural_l[i];
+            let exp_r = 0.5 * tube_r[i] + 0.5 * neural_r[i];
+            max_err = max_err
+                .max((blend_l[i] - exp_l).abs())
+                .max((blend_r[i] - exp_r).abs());
+        }
+        assert!(
+            max_err < 1e-5,
+            "Parallel dual-amp blend(0.5) should match exact phase-aligned midpoint (max_err={max_err:.8})"
         );
     }
 }

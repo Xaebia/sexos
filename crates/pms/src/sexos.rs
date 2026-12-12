@@ -13,7 +13,9 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use crate::coupled_resonator::{CoupledResonator, ExciterType, ResonatorAKind, ResonatorBKind};
 use crate::moan::PmsRack;
+use crate::resonator_fx::{BodyResonatorFx, BodyResonatorPreset};
 
 pub const SEXOS_SAMPLE_RATE: f64 = 48_000.0;
 pub const SEXOS_MAX_BLOCK: usize = 128;
@@ -312,6 +314,216 @@ impl SexosPmsHost {
     }
 }
 
+/// Cache-line-aligned L1-resident stereo audio quantum (`<= 128` frames, zero heap allocs).
+#[repr(align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct L1FusedBlock {
+    pub l: [f32; SEXOS_MAX_BLOCK],
+    pub r: [f32; SEXOS_MAX_BLOCK],
+    pub frames: usize,
+}
+
+impl L1FusedBlock {
+    pub const fn new(frames: usize) -> Self {
+        let clamped = if frames > SEXOS_MAX_BLOCK { SEXOS_MAX_BLOCK } else { frames };
+        Self {
+            l: [0.0; SEXOS_MAX_BLOCK],
+            r: [0.0; SEXOS_MAX_BLOCK],
+            frames: clamped,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        let n = self.frames.min(SEXOS_MAX_BLOCK);
+        self.l[..n].fill(0.0);
+        self.r[..n].fill(0.0);
+    }
+}
+
+impl Default for L1FusedBlock {
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+/// Fault isolation policy when a DSP block exceeds its real-time cycle budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultPolicy {
+    /// Leave the input audio untouched on budget overrun.
+    DryPass,
+    /// Mute the block to silence on budget overrun.
+    Silence,
+    /// Quarantine the node after repeated overruns until explicitly reset.
+    Quarantine,
+}
+
+/// Lightweight cycle-budget fault-isolation guard for SexOS real-time audio quanta.
+#[derive(Clone, Copy, Debug)]
+pub struct CycleBudgetGuard {
+    pub budget_cycles: u64,
+    pub max_overruns: u64,
+    pub overruns: u64,
+    pub last_cycles: u64,
+    pub quarantined: bool,
+    pub policy: FaultPolicy,
+}
+
+impl CycleBudgetGuard {
+    pub const fn new(budget_cycles: u64, policy: FaultPolicy) -> Self {
+        Self {
+            budget_cycles,
+            max_overruns: 4,
+            overruns: 0,
+            last_cycles: 0,
+            quarantined: false,
+            policy,
+        }
+    }
+
+    /// Read a monotonic cycle/tick counter with zero syscalls where available.
+    #[inline]
+    pub fn read_cycles() -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::x86_64::_rdtsc()
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let cnt: u64;
+            unsafe {
+                core::arch::asm!("mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack));
+            }
+            cnt
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn record(&mut self, elapsed_cycles: u64) -> bool {
+        self.last_cycles = elapsed_cycles;
+        if self.budget_cycles > 0 && elapsed_cycles > self.budget_cycles {
+            self.overruns = self.overruns.saturating_add(1);
+            if self.policy == FaultPolicy::Quarantine && self.overruns >= self.max_overruns {
+                self.quarantined = true;
+            }
+            return false;
+        }
+        true
+    }
+
+    pub fn clear_quarantine(&mut self) {
+        self.quarantined = false;
+        self.overruns = 0;
+    }
+}
+
+/// Zero-alloc SexOS host exposing [`BodyResonatorFx`] and [`CoupledResonator`] over
+/// L1-resident [`L1FusedBlock`] quanta with [`CycleBudgetGuard`] fault isolation.
+pub struct SexosResonatorHost {
+    pub body: BodyResonatorFx,
+    pub coupled: CoupledResonator,
+    pub guard: CycleBudgetGuard,
+    pub telemetry: SexosTelemetry,
+    dry_l: [f32; SEXOS_MAX_BLOCK],
+    dry_r: [f32; SEXOS_MAX_BLOCK],
+}
+
+impl SexosResonatorHost {
+    pub fn new(
+        sample_rate: f64,
+        preset: BodyResonatorPreset,
+        exciter: ExciterType,
+        kind_a: ResonatorAKind,
+        kind_b: ResonatorBKind,
+    ) -> Self {
+        Self {
+            body: BodyResonatorFx::new(sample_rate, preset),
+            coupled: CoupledResonator::new(sample_rate, exciter, kind_a, kind_b),
+            // Generous default real-time cycle budget (adjustable per target CPU clock)
+            guard: CycleBudgetGuard::new(50_000_000, FaultPolicy::DryPass),
+            telemetry: SexosTelemetry::new(),
+            dry_l: [0.0; SEXOS_MAX_BLOCK],
+            dry_r: [0.0; SEXOS_MAX_BLOCK],
+        }
+    }
+
+    /// Process an external-audio [`L1FusedBlock`] through [`BodyResonatorFx`] in-place.
+    /// Returns `true` if within cycle budget, `false` if a guard fault policy triggered.
+    pub fn process_body_l1(&mut self, block: &mut L1FusedBlock) -> bool {
+        let n = block.frames.min(SEXOS_MAX_BLOCK);
+        if self.guard.quarantined {
+            if self.guard.policy == FaultPolicy::Silence {
+                block.clear();
+            }
+            return false;
+        }
+        self.dry_l[..n].copy_from_slice(&block.l[..n]);
+        self.dry_r[..n].copy_from_slice(&block.r[..n]);
+
+        let t0 = CycleBudgetGuard::read_cycles();
+        self.body.process_block(&mut block.l[..n], &mut block.r[..n]);
+        let elapsed = CycleBudgetGuard::read_cycles().saturating_sub(t0);
+        let ok = self.guard.record(elapsed);
+        if !ok {
+            match self.guard.policy {
+                FaultPolicy::DryPass | FaultPolicy::Quarantine => {
+                    block.l[..n].copy_from_slice(&self.dry_l[..n]);
+                    block.r[..n].copy_from_slice(&self.dry_r[..n]);
+                }
+                FaultPolicy::Silence => block.clear(),
+            }
+        }
+        self.record_telemetry(block, n);
+        ok
+    }
+
+    /// Render [`CoupledResonator`] into an [`L1FusedBlock`] (optionally summing with existing audio).
+    pub fn render_coupled_l1(&mut self, block: &mut L1FusedBlock, add_to_existing: bool) -> bool {
+        let n = block.frames.min(SEXOS_MAX_BLOCK);
+        if self.guard.quarantined {
+            if self.guard.policy == FaultPolicy::Silence && !add_to_existing {
+                block.clear();
+            }
+            return false;
+        }
+        let t0 = CycleBudgetGuard::read_cycles();
+        for i in 0..n {
+            let (cl, cr) = self.coupled.tick();
+            if add_to_existing {
+                block.l[i] = (block.l[i] + cl).clamp(-4.0, 4.0);
+                block.r[i] = (block.r[i] + cr).clamp(-4.0, 4.0);
+            } else {
+                block.l[i] = cl;
+                block.r[i] = cr;
+            }
+        }
+        let elapsed = CycleBudgetGuard::read_cycles().saturating_sub(t0);
+        let ok = self.guard.record(elapsed);
+        if !ok && self.guard.policy == FaultPolicy::Silence {
+            block.clear();
+        }
+        self.record_telemetry(block, n);
+        ok
+    }
+
+    #[inline]
+    fn record_telemetry(&self, block: &L1FusedBlock, n: usize) {
+        let mut pk_l = 0.0_f32;
+        let mut pk_r = 0.0_f32;
+        for i in 0..n {
+            pk_l = pk_l.max(block.l[i].abs());
+            pk_r = pk_r.max(block.r[i].abs());
+        }
+        self.telemetry.peak_l_bits.store(pk_l.to_bits(), Ordering::Relaxed);
+        self.telemetry.peak_r_bits.store(pk_r.to_bits(), Ordering::Relaxed);
+        self.telemetry.blocks_rendered.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +562,60 @@ mod tests {
         assert!(total_energy > 0.05, "expected audible Bell audio, got {total_energy}");
         assert_eq!(host.telemetry.blocks_rendered.load(Ordering::Relaxed), 80);
         assert_eq!(host.telemetry.midi_events_processed.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn sexos_resonator_host_zero_alloc_l1_and_cycle_guard() {
+        let mut host = SexosResonatorHost::new(
+            SEXOS_SAMPLE_RATE,
+            BodyResonatorPreset::StradivariViolin,
+            ExciterType::Mallet,
+            ResonatorAKind::StiffBar,
+            ResonatorBKind::WoodPlate,
+        );
+        host.body.set_wet_dry(1.0);
+        host.coupled.set_coupling(0.55);
+
+        // 1. External audio impulse into BodyResonatorFx over L1FusedBlock
+        let mut blk = L1FusedBlock::new(64);
+        blk.l[0] = 1.0;
+        blk.r[0] = 1.0;
+        assert!(host.process_body_l1(&mut blk));
+        assert!(blk.l[..64].iter().chain(&blk.r[..64]).all(|s| s.is_finite()));
+        let mut body_energy = blk.l[1..64].iter().map(|x| x * x).sum::<f32>();
+        for _ in 0..16 {
+            blk.clear();
+            assert!(host.process_body_l1(&mut blk));
+            body_energy += blk.l[..64].iter().map(|x| x * x).sum::<f32>();
+        }
+        assert!(body_energy > 1e-4, "BodyResonatorFx L1 ring too quiet: {body_energy}");
+
+        // 2. CoupledResonator render into L1FusedBlock
+        host.coupled.strike(261.63, 0.9);
+        let mut coupled_energy = 0.0_f32;
+        for _ in 0..24 {
+            assert!(host.render_coupled_l1(&mut blk, false));
+            assert!(blk.l[..64].iter().chain(&blk.r[..64]).all(|s| s.is_finite() && s.abs() <= 1.0));
+            coupled_energy += blk.l[..64].iter().map(|x| x * x).sum::<f32>();
+        }
+        assert!(coupled_energy > 1e-3, "CoupledResonator L1 render too quiet: {coupled_energy}");
+        assert!(host.telemetry.blocks_rendered.load(Ordering::Relaxed) >= 41);
+
+        // 3. CycleBudgetGuard fault policy verification (DryPass + Silence + Quarantine)
+        host.guard = CycleBudgetGuard::new(1, FaultPolicy::DryPass);
+        let mut dry_blk = L1FusedBlock::new(16);
+        dry_blk.l[0] = 0.5;
+        dry_blk.r[0] = -0.25;
+        let _ = host.process_body_l1(&mut dry_blk);
+        assert!(dry_blk.l[..16].iter().chain(&dry_blk.r[..16]).all(|s| s.is_finite()));
+
+        let mut q = CycleBudgetGuard::new(10, FaultPolicy::Quarantine);
+        q.max_overruns = 2;
+        assert!(!q.record(25));
+        assert!(!q.quarantined);
+        assert!(!q.record(25));
+        assert!(q.quarantined);
+        q.clear_quarantine();
+        assert!(!q.quarantined);
     }
 }

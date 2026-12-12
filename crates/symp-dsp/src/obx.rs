@@ -29,7 +29,7 @@ use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument
 
 use crate::primitives::{Adaa1Tanh, PlateReverb, SrDcBlocker};
 use crate::rng::DetRng;
-use crate::simd_core::VoiceSleepGate;
+use crate::simd_core::{F32x4, SimdCytomicSvf4, VoiceSleepGate};
 use crate::smoother::Smoother;
 use crate::space::soft_limit;
 
@@ -675,106 +675,6 @@ fn render_wave(wave: ObxWave, p: f32, dt: f32, pw: f32) -> f32 {
     }
 }
 
-/// 2-pole / 4-pole State-Variable Morphing Filter with smooth LP -> Notch -> HP morph,
-/// Bandpass switch, ADAA1 pre-filter drive, and nonlinear self-oscillation.
-#[derive(Debug, Clone, Copy)]
-struct ObxMorphFilter {
-    ic1_a: f32,
-    ic2_a: f32,
-    ic1_b: f32,
-    ic2_b: f32,
-    drive_shaper: Adaa1Tanh,
-}
-
-impl ObxMorphFilter {
-    const fn new() -> Self {
-        Self {
-            ic1_a: 0.0,
-            ic2_a: 0.0,
-            ic1_b: 0.0,
-            ic2_b: 0.0,
-            drive_shaper: Adaa1Tanh::new(),
-        }
-    }
-
-    fn clear(&mut self) {
-        self.ic1_a = 0.0;
-        self.ic2_a = 0.0;
-        self.ic1_b = 0.0;
-        self.ic2_b = 0.0;
-        self.drive_shaper.clear();
-    }
-
-    #[inline]
-    fn tpt_stage(v0: f32, g: f32, k: f32, ic1: &mut f32, ic2: &mut f32) -> (f32, f32, f32) {
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
-        let v3 = v0 - *ic2;
-        let v1 = a1 * *ic1 + a2 * v3;
-        let v2 = *ic2 + a2 * *ic1 + a3 * v3;
-        // Soft nonlinear saturation on the bandpass integrator state enables musical self-oscillation
-        let next_ic1 = 2.0 * v1 - *ic1;
-        *ic1 = 1.85 * (next_ic1 * (1.0 / 1.85)).tanh();
-        *ic2 = 2.0 * v2 - *ic2;
-        let hp = v0 - k * v1 - v2;
-        (v2, v1, hp)
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn process(
-        &mut self,
-        x: f32,
-        cutoff_hz: f32,
-        reso: f32,
-        morph: f32,
-        bandpass: bool,
-        four_pole: bool,
-        drive: f32,
-        sample_rate: f32,
-    ) -> f32 {
-        let drive_gain = 1.0 + 4.5 * drive.clamp(0.0, 1.0);
-        // Subtle even-harmonic analog OTA/CP3 pre-filter warmth before ADAA1 drive
-        let pre = x * drive_gain;
-        let warm = pre + 0.07 * pre * pre;
-        let driven = self.drive_shaper.process(warm) / (1.0 + 0.55 * drive.clamp(0.0, 1.0));
-
-        let fc = cutoff_hz.clamp(20.0, sample_rate * 0.44);
-        let g = (PI * fc / sample_rate).tan();
-        let r = reso.clamp(0.0, 1.0);
-        // Damping k goes from 2.0 (gentle) down to 0.025 (clean self-oscillation)
-        let k = (2.0 * (1.0 - r * 0.988)).max(0.025);
-
-        let (lp1, bp1, hp1) = Self::tpt_stage(driven, g, k, &mut self.ic1_a, &mut self.ic2_a);
-
-        let stage1_out = if bandpass {
-            bp1 * (0.55 + 0.45 * k).min(1.2)
-        } else {
-            let m = morph.clamp(0.0, 1.0);
-            let lp_w = if m <= 0.5 { 1.0 } else { 2.0 * (1.0 - m) };
-            let hp_w = if m >= 0.5 { 1.0 } else { 2.0 * m };
-            lp_w * lp1 + hp_w * hp1
-        };
-
-        if !four_pole {
-            return stage1_out;
-        }
-
-        // 4-pole cascade with controlled second-stage damping
-        let k2 = (1.414 - 0.85 * r).max(0.35);
-        let (lp2, bp2, hp2) = Self::tpt_stage(stage1_out, g, k2, &mut self.ic1_b, &mut self.ic2_b);
-        if bandpass {
-            bp2 * (0.6 + 0.4 * k2).min(1.2)
-        } else {
-            let m = morph.clamp(0.0, 1.0);
-            let lp_w = if m <= 0.5 { 1.0 } else { 2.0 * (1.0 - m) };
-            let hp_w = if m >= 0.5 { 1.0 } else { 2.0 * m };
-            lp_w * lp2 + hp_w * hp2
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnvStage {
     Idle,
@@ -917,7 +817,7 @@ struct ObxVoice {
     phase2: f32,
     amp_env: AdsrEnv,
     filt_env: AdsrEnv,
-    filter: ObxMorphFilter,
+    drive_shaper: Adaa1Tanh,
     drift: ObxThermalDrift,
     mpe_pressure: f32,
     mpe_pitch_offset: f32,
@@ -939,7 +839,7 @@ impl ObxVoice {
             phase2: 0.0,
             amp_env: AdsrEnv::new(),
             filt_env: AdsrEnv::new(),
-            filter: ObxMorphFilter::new(),
+            drive_shaper: Adaa1Tanh::new(),
             drift: ObxThermalDrift::new(rng),
             mpe_pressure: 0.0,
             mpe_pitch_offset: 0.0,
@@ -964,7 +864,7 @@ impl ObxVoice {
         self.phase2 = 0.0;
         self.amp_env.reset();
         self.filt_env.reset();
-        self.filter.clear();
+        self.drive_shaper.clear();
         self.drift.reset();
         self.mpe_pressure = 0.0;
         self.mpe_pitch_offset = 0.0;
@@ -1070,6 +970,9 @@ pub struct SympObxEngine {
     sm_master: Smoother,
 
     voices: [ObxVoice; OBX_MAX_VOICES],
+    /// Two lockstep 4-wide SIMD Cytomic ZDF-SVF banks (stage 1 + 4-pole stage 2).
+    simd_svf_s1: [SimdCytomicSvf4; 2],
+    simd_svf_s2: [SimdCytomicSvf4; 2],
     voice_counter: u64,
     pitch_bend_semi: f32,
     mod_wheel: f32,
@@ -1102,6 +1005,8 @@ impl SympObxEngine {
             sm_osc_mix: Smoother::new(0.5, 8.0, sr),
             sm_master: Smoother::new(0.78, 8.0, sr),
             voices,
+            simd_svf_s1: [SimdCytomicSvf4::new(); 2],
+            simd_svf_s2: [SimdCytomicSvf4::new(); 2],
             voice_counter: 0,
             pitch_bend_semi: 0.0,
             mod_wheel: 0.0,
@@ -1401,6 +1306,10 @@ impl SympInstrument for SympObxEngine {
         for v in &mut self.voices {
             v.reset();
         }
+        for b in 0..2 {
+            self.simd_svf_s1[b].clear();
+            self.simd_svf_s2[b].clear();
+        }
         self.voice_counter = 0;
         self.pitch_bend_semi = 0.0;
         self.mod_wheel = 0.0;
@@ -1484,124 +1393,193 @@ impl SympInstrument for SympObxEngine {
             let mut sum_l = 0.0_f32;
             let mut sum_r = 0.0_f32;
 
-            for v_idx in 0..OBX_MAX_VOICES {
-                let v = &mut self.voices[v_idx];
-                if !v.active || v.sleep_gate.is_asleep() {
-                    v.active = false;
-                    continue;
-                }
+            let drive_clamped = drive.clamp(0.0, 1.0);
+            let drive_gain = 1.0 + 4.5 * drive_clamped;
+            let inv_drive_norm = 1.0 / (1.0 + 0.55 * drive_clamped);
+            let r_clamped = reso.clamp(0.0, 1.0);
+            let k1 = (2.0 * (1.0 - r_clamped * 0.988)).max(1.0 / 18.0);
+            let q1 = (1.0 / k1).clamp(0.5, 18.0);
+            let k2 = (1.414 - 0.85 * r_clamped).max(0.35);
+            let q2 = (1.0 / k2).clamp(0.5, 18.0);
 
-                let env_scale = 1.0 + VOICE_ENV_PROFILE[v_idx] * tol;
-                let amp = v
-                    .amp_env
-                    .next(amp_a * env_scale, amp_d * env_scale, amp_s, amp_r * env_scale, sr);
-                let fenv = v
-                    .filt_env
-                    .next(filt_a * env_scale, filt_d * env_scale, filt_s, filt_r * env_scale, sr);
-
-                if v.amp_env.is_idle() {
-                    v.active = false;
-                    v.sleep_gate.sleep_now();
-                    continue;
-                }
-
-                // Per-voice vintage detune spread (±18 cents max) + organic thermal drift + Scala/MPE
-                let drift = v.drift.next(sr, &mut self.rng) * tol;
-                let spread_cents = VOICE_DETUNE_PROFILE[v_idx] * voice_spread * 18.0 + drift * 3.5;
-                let tuned_hz = self.tuning.note_to_hz(v.note);
-                let pitch_semi = self.pitch_bend_semi
-                    + v.mpe_pitch_offset
-                    + lfo_pitch_semi
-                    + spread_cents * 0.01;
-                let f1_base = if pitch_semi.abs() > 1e-6 {
-                    tuned_hz * 2.0_f32.powf(pitch_semi / 12.0)
-                } else {
-                    tuned_hz
-                };
-                let f2 = (f1_base * osc2_ratio_base).clamp(10.0, sr * 0.46);
-                let dt2 = (f2 / sr).clamp(1e-6, 0.46);
-
-                // Render Osc 2 first so it can drive audio-rate X-Mod into Osc 1
-                let mut osc2_sig = render_wave(osc2_wave, v.phase2, dt2, pw);
-                if hard_sync {
-                    // Smooth Hann window across master cycle suppresses hard-sync edge aliasing
-                    let sync_win = 0.5 * (1.0 - (v.phase1 * TAU).cos());
-                    osc2_sig *= sync_win;
-                }
-
-                // Audio-rate X-Mod (Osc 2 -> Osc 1 frequency)
-                let f1 = (f1_base * (1.0 + x_mod * 1.35 * osc2_sig)).clamp(10.0, sr * 0.46);
-                let dt1 = (f1 / sr).clamp(1e-6, 0.46);
-                let osc1_sig = render_wave(osc1_wave, v.phase1, dt1, pw);
-
-                // Advance Osc 1 & handle Hard Sync (Osc 1 master resets Osc 2 slave)
-                let prev_p1 = v.phase1;
-                v.phase1 += dt1;
-                let wrapped1 = v.phase1 >= 1.0;
-                if wrapped1 {
-                    v.phase1 -= 1.0;
-                }
-
-                if hard_sync && wrapped1 {
-                    // Preserve exact fractional sub-sample phase after master reset
-                    let frac_after_wrap = if dt1 > 1e-7 {
-                        (v.phase1 / dt1).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let _ = prev_p1;
-                    v.phase2 = (frac_after_wrap * dt2).clamp(0.0, 0.9999);
-                } else {
-                    v.phase2 += dt2;
-                    if v.phase2 >= 1.0 {
-                        v.phase2 -= 1.0;
+            // Process 8 voices as 2 lockstep 4-wide SIMD filter banks (skipping completely asleep banks).
+            for bank in 0..2usize {
+                let base_v = bank * 4;
+                let bank_has_active = (0..4).any(|lane| {
+                    let v = &self.voices[base_v + lane];
+                    v.active && !v.sleep_gate.is_asleep()
+                });
+                if !bank_has_active {
+                    for lane in 0..4 {
+                        self.voices[base_v + lane].active = false;
                     }
+                    continue;
                 }
 
-                let osc_sum = osc1_sig * (1.0 - osc_mix) + osc2_sig * osc_mix;
+                let mut lane_active = [false; 4];
+                let mut lane_amp = [0.0_f32; 4];
+                let mut lane_driven = [0.0_f32; 4];
+                let mut lane_cutoff = [1000.0_f32; 4];
+                let mut lane_lp_w = [1.0_f32; 4];
+                let mut lane_hp_w = [0.0_f32; 4];
+                let mut any_lane_active = false;
 
-                // Keyboard tracking + per-voice analog cutoff variance + organic drift + Filter Env + LFO + MPE
-                let kbd_oct = ((v.note as f32 - 60.0) / 12.0) * 0.35;
-                let voice_fc_scale = 1.0 + VOICE_CUTOFF_PROFILE[v_idx] * tol + drift * 0.025;
-                let mpe_cut_oct = v.mpe_pressure * 1.5 + v.mpe_timbre * 1.0;
-                let mod_oct = fenv * filt_env_amt * 5.5 + lfo_filt_oct + kbd_oct + mpe_cut_oct;
-                let cutoff = (base_cutoff * voice_fc_scale * 2.0_f32.powf(mod_oct))
-                    .clamp(20.0, sr * 0.44);
-                let voice_morph = (morph + v.mpe_timbre * 0.25).clamp(0.0, 1.0);
-
-                let filtered = v.filter.process(
-                    osc_sum,
-                    cutoff,
-                    reso,
-                    voice_morph,
-                    filter_bp,
-                    filter_4pole,
-                    drive,
-                    sr,
-                );
-
-                // Velocity-sensitive voice gain with polyphonic headroom + MPE pressure lift
-                let voice_sig = filtered
-                    * amp
-                    * (0.35 + 0.65 * v.velocity)
-                    * (1.0 + v.mpe_pressure * 0.35)
-                    * 0.42;
-                if v.amp_env.stage == EnvStage::Attack {
-                    v.sleep_gate.wake();
-                } else if v.amp_env.stage == EnvStage::Release || amp <= 1e-4 {
-                    if !v.sleep_gate.update_sample(voice_sig) {
+                for lane in 0..4usize {
+                    let v_idx = base_v + lane;
+                    let v = &mut self.voices[v_idx];
+                    if !v.active || v.sleep_gate.is_asleep() {
                         v.active = false;
                         continue;
                     }
-                } else if voice_sig.abs() > v.sleep_gate.threshold() {
-                    v.sleep_gate.wake();
+
+                    let env_scale = 1.0 + VOICE_ENV_PROFILE[v_idx] * tol;
+                    let amp = v
+                        .amp_env
+                        .next(amp_a * env_scale, amp_d * env_scale, amp_s, amp_r * env_scale, sr);
+                    let fenv = v
+                        .filt_env
+                        .next(filt_a * env_scale, filt_d * env_scale, filt_s, filt_r * env_scale, sr);
+
+                    if v.amp_env.is_idle() {
+                        v.active = false;
+                        v.sleep_gate.sleep_now();
+                        continue;
+                    }
+
+                    lane_active[lane] = true;
+                    lane_amp[lane] = amp;
+                    any_lane_active = true;
+
+                    // Per-voice vintage detune spread (±18 cents max) + organic thermal drift + Scala/MPE
+                    let drift = v.drift.next(sr, &mut self.rng) * tol;
+                    let spread_cents =
+                        VOICE_DETUNE_PROFILE[v_idx] * voice_spread * 18.0 + drift * 3.5;
+                    let tuned_hz = self.tuning.note_to_hz(v.note);
+                    let pitch_semi = self.pitch_bend_semi
+                        + v.mpe_pitch_offset
+                        + lfo_pitch_semi
+                        + spread_cents * 0.01;
+                    let f1_base = if pitch_semi.abs() > 1e-6 {
+                        tuned_hz * 2.0_f32.powf(pitch_semi / 12.0)
+                    } else {
+                        tuned_hz
+                    };
+                    let f2 = (f1_base * osc2_ratio_base).clamp(10.0, sr * 0.46);
+                    let dt2 = (f2 / sr).clamp(1e-6, 0.46);
+
+                    // Render Osc 2 first so it can drive audio-rate X-Mod into Osc 1
+                    let mut osc2_sig = render_wave(osc2_wave, v.phase2, dt2, pw);
+                    if hard_sync {
+                        // Smooth Hann window across master cycle suppresses hard-sync edge aliasing
+                        let sync_win = 0.5 * (1.0 - (v.phase1 * TAU).cos());
+                        osc2_sig *= sync_win;
+                    }
+
+                    // Audio-rate X-Mod (Osc 2 -> Osc 1 frequency)
+                    let f1 = (f1_base * (1.0 + x_mod * 1.35 * osc2_sig)).clamp(10.0, sr * 0.46);
+                    let dt1 = (f1 / sr).clamp(1e-6, 0.46);
+                    let osc1_sig = render_wave(osc1_wave, v.phase1, dt1, pw);
+
+                    // Advance Osc 1 & handle Hard Sync (Osc 1 master resets Osc 2 slave)
+                    let prev_p1 = v.phase1;
+                    v.phase1 += dt1;
+                    let wrapped1 = v.phase1 >= 1.0;
+                    if wrapped1 {
+                        v.phase1 -= 1.0;
+                    }
+
+                    if hard_sync && wrapped1 {
+                        let frac_after_wrap = if dt1 > 1e-7 {
+                            (v.phase1 / dt1).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let _ = prev_p1;
+                        v.phase2 = (frac_after_wrap * dt2).clamp(0.0, 0.9999);
+                    } else {
+                        v.phase2 += dt2;
+                        if v.phase2 >= 1.0 {
+                            v.phase2 -= 1.0;
+                        }
+                    }
+
+                    let osc_sum = osc1_sig * (1.0 - osc_mix) + osc2_sig * osc_mix;
+                    // Subtle even-harmonic analog OTA/CP3 pre-filter warmth before ADAA1 drive
+                    let pre = osc_sum * drive_gain;
+                    let warm = pre + 0.07 * pre * pre;
+                    lane_driven[lane] = v.drive_shaper.process(warm) * inv_drive_norm;
+
+                    // Keyboard tracking + per-voice analog cutoff variance + organic drift + Filter Env + LFO + MPE
+                    let kbd_oct = ((v.note as f32 - 60.0) / 12.0) * 0.35;
+                    let voice_fc_scale = 1.0 + VOICE_CUTOFF_PROFILE[v_idx] * tol + drift * 0.025;
+                    let mpe_cut_oct = v.mpe_pressure * 1.5 + v.mpe_timbre * 1.0;
+                    let mod_oct = fenv * filt_env_amt * 5.5 + lfo_filt_oct + kbd_oct + mpe_cut_oct;
+                    lane_cutoff[lane] = (base_cutoff * voice_fc_scale * 2.0_f32.powf(mod_oct))
+                        .clamp(20.0, sr * 0.44);
+
+                    let m = (morph + v.mpe_timbre * 0.25).clamp(0.0, 1.0);
+                    lane_lp_w[lane] = if m <= 0.5 { 1.0 } else { 2.0 * (1.0 - m) };
+                    lane_hp_w[lane] = if m >= 0.5 { 1.0 } else { 2.0 * m };
                 }
 
-                // Equal-power per-voice stereo pan spread
-                let pan = (VOICE_PAN_PROFILE[v_idx] * pan_spread).clamp(-1.0, 1.0);
-                let angle = (pan + 1.0) * 0.25 * PI;
-                sum_l += voice_sig * angle.cos();
-                sum_r += voice_sig * angle.sin();
+                if !any_lane_active {
+                    continue;
+                }
+
+                // Lockstep 4-wide SIMD Cytomic ZDF-SVF (2-pole or 4-pole morphing / bandpass)
+                self.simd_svf_s1[bank].set_params(lane_cutoff, [q1; 4], sr);
+                let (lp1, bp1, hp1) =
+                    self.simd_svf_s1[bank].process_all(F32x4::from_array(lane_driven));
+                let lp_w_v = F32x4::from_array(lane_lp_w);
+                let hp_w_v = F32x4::from_array(lane_hp_w);
+                let stage1_vec = if filter_bp {
+                    bp1
+                } else {
+                    lp_w_v * lp1 + hp_w_v * hp1
+                };
+                let filtered_vec = if !filter_4pole {
+                    stage1_vec
+                } else {
+                    self.simd_svf_s2[bank].set_params(lane_cutoff, [q2; 4], sr);
+                    let (lp2, bp2, hp2) = self.simd_svf_s2[bank].process_all(stage1_vec);
+                    if filter_bp {
+                        bp2
+                    } else {
+                        lp_w_v * lp2 + hp_w_v * hp2
+                    }
+                };
+                let filtered_arr = filtered_vec.to_array();
+
+                for lane in 0..4usize {
+                    if !lane_active[lane] {
+                        continue;
+                    }
+                    let v_idx = base_v + lane;
+                    let v = &mut self.voices[v_idx];
+                    let amp = lane_amp[lane];
+                    // Velocity-sensitive voice gain with polyphonic headroom + MPE pressure lift
+                    let voice_sig = filtered_arr[lane]
+                        * amp
+                        * (0.35 + 0.65 * v.velocity)
+                        * (1.0 + v.mpe_pressure * 0.35)
+                        * 0.42;
+                    if v.amp_env.stage == EnvStage::Attack {
+                        v.sleep_gate.wake();
+                    } else if v.amp_env.stage == EnvStage::Release || amp <= 1e-4 {
+                        if !v.sleep_gate.update_sample(voice_sig) {
+                            v.active = false;
+                            continue;
+                        }
+                    } else if voice_sig.abs() > v.sleep_gate.threshold() {
+                        v.sleep_gate.wake();
+                    }
+
+                    // Equal-power per-voice stereo pan spread
+                    let pan = (VOICE_PAN_PROFILE[v_idx] * pan_spread).clamp(-1.0, 1.0);
+                    let angle = (pan + 1.0) * 0.25 * PI;
+                    sum_l += voice_sig * angle.cos();
+                    sum_r += voice_sig * angle.sin();
+                }
             }
 
             // Stereo Analog Chorus
@@ -2095,5 +2073,55 @@ mod tests {
         assert!(rms_db > -20.0 && rms_db < -6.0, "OB-X RMS out of calibrated range: {rms_db:.2} dBFS");
         assert!(crest_db > 3.5, "OB-X crest factor too flat: {crest_db:.2} dB");
         assert!(width > 0.10, "OB-X poly chord should have wide stereo field: {width:.4}");
+    }
+
+    #[test]
+    fn obx_simd_svf4_matches_scalar_cytomic_svf_within_1e4() {
+        use crate::primitives::{CytomicSvf, SvfMode};
+
+        let sr = 48_000.0_f32;
+        let cutoffs = [310.0_f32, 880.0, 2300.0, 5800.0];
+        let q1 = 2.6_f32;
+
+        for mode in [SvfMode::Lp12, SvfMode::Bp12, SvfMode::Hp12, SvfMode::Notch] {
+            let mut scalar = [CytomicSvf::new(); 4];
+            let mut simd = SimdCytomicSvf4::new();
+            let mut max_err = 0.0_f32;
+
+            crate::tests::assert_zero_allocs("obx_simd_svf4_parity", || {
+                for i in 0..512usize {
+                    let t = i as f32 / sr;
+                    let x = [
+                        (TAU * 130.0 * t).sin(),
+                        (TAU * 277.0 * t).sin(),
+                        (TAU * 611.0 * t).sin(),
+                        (TAU * 1420.0 * t).sin(),
+                    ];
+                    let mut sc_out = [0.0_f32; 4];
+                    for lane in 0..4 {
+                        sc_out[lane] = scalar[lane].process(x[lane], cutoffs[lane], q1, mode, sr);
+                    }
+
+                    simd.set_params(cutoffs, [q1; 4], sr);
+                    let (lp, bp, hp) = simd.process_all(F32x4::from_array(x));
+                    let simd_out = match mode {
+                        SvfMode::Lp12 => lp.to_array(),
+                        SvfMode::Bp12 => bp.to_array(),
+                        SvfMode::Hp12 => hp.to_array(),
+                        SvfMode::Notch => (lp + hp).to_array(),
+                        SvfMode::Lp24 => unreachable!(),
+                    };
+
+                    for lane in 0..4 {
+                        max_err = max_err.max((sc_out[lane] - simd_out[lane]).abs());
+                    }
+                }
+            });
+
+            assert!(
+                max_err < 1e-4,
+                "OB-X SimdCytomicSvf4 diverged from scalar CytomicSvf on {mode:?}: max_err={max_err}"
+            );
+        }
     }
 }

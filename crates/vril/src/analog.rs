@@ -1294,6 +1294,56 @@ fn tick_ot_hysteresis(
     v_tube * mu - 0.06 * hyst_lag * sat_sq + 0.025 * (v_tube * v_tube + (*flux) * (*mag))
 }
 
+/// Reactive speaker cabinet impedance interaction stage.
+/// Models the classic 2nd-order cabinet bass resonance peak (~95 Hz) and
+/// voice-coil inductance HF lift (> 1.8 kHz) driven by a finite-damping tube output stage.
+#[derive(Clone)]
+pub struct SpeakerImpedance {
+    bass_res: Biquad,
+    vc_induct: Biquad,
+    depth: f32,
+}
+
+impl SpeakerImpedance {
+    pub fn new(sr: f32, depth: f32) -> Self {
+        let mut s = Self {
+            bass_res: Biquad::bypass(),
+            vc_induct: Biquad::bypass(),
+            depth: 0.0,
+        };
+        s.set_params(sr, depth);
+        s
+    }
+
+    pub fn set_params(&mut self, sr: f32, depth: f32) {
+        let sr = sr.max(8000.0);
+        let d = depth.clamp(0.0, 1.0);
+        self.depth = d;
+        if d <= 1e-6 {
+            self.bass_res = Biquad::bypass();
+            self.vc_induct = Biquad::bypass();
+        } else {
+            self.bass_res
+                .set_params(BiquadKind::Peak, 95.0, 2.6, d * 5.5, sr);
+            self.vc_induct
+                .set_params(BiquadKind::HighShelf, 1800.0, 0.65, d * 4.5, sr);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.bass_res.reset();
+        self.vc_induct.reset();
+    }
+
+    #[inline(always)]
+    pub fn tick(&mut self, x: f32) -> f32 {
+        if self.depth <= 1e-6 {
+            return x;
+        }
+        self.vc_induct.tick(self.bass_res.tick(x))
+    }
+}
+
 #[derive(Clone)]
 struct AmpChannel {
     stages: [TriodeStage; 4],
@@ -1306,6 +1356,7 @@ struct AmpChannel {
     pre_os: Oversampler4x,
     ot_os: Oversampler2x,
     ot_dc: DcBlocker,
+    spk_imp: SpeakerImpedance,
     ot_flux: f32,
     ot_mag: f32,
 }
@@ -1326,6 +1377,7 @@ impl AmpChannel {
             pre_os: Oversampler4x::new(),
             ot_os: Oversampler2x::new(),
             ot_dc: DcBlocker::new(sr),
+            spk_imp: SpeakerImpedance::new(sr, 0.35),
             ot_flux: 0.0,
             ot_mag: 0.0,
         }
@@ -1342,6 +1394,7 @@ impl AmpChannel {
         self.ot_os.reset();
         self.pre_os.reset();
         self.ot_dc.reset();
+        self.spk_imp.reset();
         self.ot_flux = 0.0;
         self.ot_mag = 0.0;
     }
@@ -1358,6 +1411,7 @@ pub struct TubeAmp {
     presence_norm: f32,
     sag_norm: f32,
     master_norm: f32,
+    speaker_impedance_depth: f32,
     bypass: bool,
 
     gain_sm: Smoother,
@@ -1387,6 +1441,7 @@ impl TubeAmp {
             presence_norm: 0.50,
             sag_norm: 0.35,
             master_norm: 0.55,
+            speaker_impedance_depth: 0.35,
             bypass: false,
             gain_sm: Smoother::new(0.45, 12.0, sr),
             master_sm: Smoother::new(0.55, 12.0, sr),
@@ -1396,6 +1451,18 @@ impl TubeAmp {
         };
         amp.update_filters();
         amp
+    }
+
+    /// Set reactive speaker cabinet impedance interaction depth (`0.0..=1.0`, default `0.35`).
+    pub fn set_speaker_impedance_depth(&mut self, depth: f32) {
+        self.speaker_impedance_depth = depth.clamp(0.0, 1.0);
+        self.update_filters();
+    }
+
+    /// Current reactive speaker cabinet impedance depth (`0.0..=1.0`).
+    #[inline]
+    pub fn speaker_impedance_depth(&self) -> f32 {
+        self.speaker_impedance_depth
     }
 
     fn update_filters(&mut self) {
@@ -1430,6 +1497,7 @@ impl TubeAmp {
                 .set_params(BiquadKind::HighShelf, prof.treble_freq * 0.6, 0.6, treble_db, sr);
             c.presence
                 .set_params(BiquadKind::HighShelf, 2600.0, 0.7, pres_db, sr);
+            c.spk_imp.set_params(sr, self.speaker_impedance_depth);
         }
     }
 }
@@ -1602,7 +1670,8 @@ impl VoltEffect for TubeAmp {
                 c.ot_flux = flux;
                 c.ot_mag = mag;
 
-                let out = c.ot_dc.tick(ot_out) * prof.out_trim * (0.35 + master * 1.15);
+                let ot_clean = c.ot_dc.tick(ot_out);
+                let out = c.spk_imp.tick(ot_clean) * prof.out_trim * (0.35 + master * 1.15);
                 if ch_idx == 0 {
                     left[i] = out;
                 } else {
@@ -1993,6 +2062,68 @@ mod tests {
         assert!(
             alias_dbc < -70.0,
             "Big Muff Pi 5 kHz aliasing should be < -70 dBc, got {alias_dbc:.1} dBc"
+        );
+    }
+
+    #[test]
+    fn speaker_impedance_produces_95hz_resonance_and_hf_inductance_lift() {
+        let sr = 48_000.0_f32;
+        let amp_default = TubeAmp::new(sr);
+        assert!((amp_default.speaker_impedance_depth() - 0.35).abs() < 1e-6);
+
+        let measure_rms = |depth: f32, freq: f32| -> f32 {
+            let mut amp = TubeAmp::new(sr);
+            amp.set_control("voicing", 0.0); // Clean voicing
+            amp.set_control("gain", 0.15); // Small-signal linear probe
+            amp.set_control("bass", 0.50);
+            amp.set_control("mid", 0.50);
+            amp.set_control("treble", 0.50);
+            amp.set_control("presence", 0.50);
+            amp.set_control("sag", 0.0);
+            amp.set_control("master", 0.50);
+            amp.set_speaker_impedance_depth(depth);
+            amp.reset();
+
+            let n = 8192usize;
+            let mut l: Vec<f32> = (0..n)
+                .map(|i| 0.02 * (2.0 * core::f32::consts::PI * freq * i as f32 / sr).sin())
+                .collect();
+            let mut r = l.clone();
+            amp.process(&mut l, &mut r);
+            assert!(l.iter().all(|x| x.is_finite()));
+            (l[n / 2..].iter().map(|x| x * x).sum::<f32>() / (n / 2) as f32).sqrt()
+        };
+
+        // Measure relative boost vs flat depth=0.0 at 95 Hz (cabinet resonance),
+        // 450 Hz (mid reference), and 4500 Hz (voice-coil inductance HF lift).
+        let base_95 = measure_rms(0.0, 95.0);
+        let base_450 = measure_rms(0.0, 450.0);
+        let base_4500 = measure_rms(0.0, 4500.0);
+
+        let full_95 = measure_rms(1.0, 95.0);
+        let full_450 = measure_rms(1.0, 450.0);
+        let full_4500 = measure_rms(1.0, 4500.0);
+
+        let def_95 = measure_rms(0.35, 95.0);
+        let def_450 = measure_rms(0.35, 450.0);
+        let def_4500 = measure_rms(0.35, 4500.0);
+
+        let res_boost_full_db =
+            lin_to_db((full_95 / base_95.max(1e-12)) / (full_450 / base_450.max(1e-12)));
+        let hf_lift_full_db =
+            lin_to_db((full_4500 / base_4500.max(1e-12)) / (full_450 / base_450.max(1e-12)));
+        let res_boost_def_db =
+            lin_to_db((def_95 / base_95.max(1e-12)) / (def_450 / base_450.max(1e-12)));
+        let hf_lift_def_db =
+            lin_to_db((def_4500 / base_4500.max(1e-12)) / (def_450 / base_450.max(1e-12)));
+
+        assert!(
+            res_boost_full_db > 4.0 && res_boost_def_db > 1.2,
+            "SpeakerImpedance should boost 95 Hz cabinet resonance: full={res_boost_full_db:.2} dB, default={res_boost_def_db:.2} dB"
+        );
+        assert!(
+            hf_lift_full_db > 3.0 && hf_lift_def_db > 0.9,
+            "SpeakerImpedance should lift HF voice-coil inductance > 1.8 kHz: full={hf_lift_full_db:.2} dB, default={hf_lift_def_db:.2} dB"
         );
     }
 }

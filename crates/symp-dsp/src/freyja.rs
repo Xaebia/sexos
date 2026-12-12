@@ -27,7 +27,7 @@ use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument
 use crate::freyja_presets::{FREYJA_FACTORY_PRESETS, FREYJA_FACTORY_PRESET_COUNT};
 use crate::primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, SrDcBlocker, SvfMode};
 use crate::rng::DetRng;
-use crate::simd_core::VoiceSleepGate;
+use crate::simd_core::{F32x4, SimdCytomicSvf4, VoiceSleepGate};
 use crate::smoother::Smoother;
 
 pub const FREYJA_MAX_VOICES: usize = 16;
@@ -1509,6 +1509,9 @@ pub struct SympFreyjaEngine {
     preset: FreyjaPreset,
     preset_index: usize,
     voices: Box<[FreyjaVoice; FREYJA_MAX_VOICES]>,
+    /// Four lockstep 4-wide SIMD Cytomic ZDF-SVF banks for Filter 1 & Filter 2 SVF modes.
+    simd_fil1: [SimdCytomicSvf4; FREYJA_MAX_VOICES / 4],
+    simd_fil2: [SimdCytomicSvf4; FREYJA_MAX_VOICES / 4],
     voice_age_counter: u64,
     global_env: AdsrEnv,
     global_lfo: LfoState,
@@ -1568,6 +1571,8 @@ impl SympFreyjaEngine {
             preset,
             preset_index: 0,
             voices: alloc_voices_boxed(),
+            simd_fil1: [SimdCytomicSvf4::new(); FREYJA_MAX_VOICES / 4],
+            simd_fil2: [SimdCytomicSvf4::new(); FREYJA_MAX_VOICES / 4],
             voice_age_counter: 0,
             global_env: AdsrEnv::new(),
             global_lfo: LfoState::new(),
@@ -1774,6 +1779,62 @@ impl SympFreyjaEngine {
     }
 
     #[inline]
+    fn is_svf_mode(mode: FreyjaFilterMode) -> bool {
+        matches!(
+            mode,
+            FreyjaFilterMode::SvkLowpass
+                | FreyjaFilterMode::SvkBandpass
+                | FreyjaFilterMode::SvkHighpass
+        )
+    }
+
+    #[inline]
+    fn process_simd_svf_bank(
+        bank_svf: &mut SimdCytomicSvf4,
+        x: [f32; 4],
+        cutoffs: [f32; 4],
+        resos: [f32; 4],
+        spec: &FreyjaFilterSpec,
+        sr: f32,
+    ) -> [f32; 4] {
+        let drive = 1.0 + spec.saturation.clamp(0.0, 1.0) * 3.0;
+        let use_sat = spec.saturation > 0.01;
+        let inv_drive_sqrt = if use_sat { 1.0 / drive.sqrt() } else { 1.0 };
+
+        let mut xin = [0.0_f32; 4];
+        let mut qs = [0.707_f32; 4];
+        let mut fc_clamped = [1000.0_f32; 4];
+        for lane in 0..4 {
+            xin[lane] = if use_sat {
+                fast_tanh(x[lane] * drive) * inv_drive_sqrt
+            } else {
+                x[lane]
+            };
+            fc_clamped[lane] = cutoffs[lane].clamp(25.0, sr * 0.43);
+            let r = resos[lane].clamp(0.0, 0.98);
+            qs[lane] = match spec.mode {
+                FreyjaFilterMode::SvkBandpass => 0.707 + r * 12.0,
+                _ => 0.707 + r * 10.0,
+            };
+        }
+
+        bank_svf.set_params(fc_clamped, qs, sr);
+        let v0 = F32x4::from_array(xin);
+        match spec.mode {
+            FreyjaFilterMode::SvkLowpass => bank_svf.process_lp(v0).to_array(),
+            FreyjaFilterMode::SvkBandpass => {
+                let mut bp = bank_svf.process_bp(v0).to_array();
+                for lane in 0..4 {
+                    bp[lane] *= 1.0 + resos[lane].clamp(0.0, 0.98) * 1.5;
+                }
+                bp
+            }
+            FreyjaFilterMode::SvkHighpass => bank_svf.process_hp(v0).to_array(),
+            _ => xin,
+        }
+    }
+
+    #[inline]
     fn render_sample(&mut self) -> (f32, f32) {
         let sr = self.sample_rate;
 
@@ -1824,182 +1885,289 @@ impl SympFreyjaEngine {
         ];
         let mut sum_l = 0.0_f32;
         let mut sum_r = 0.0_f32;
+        let fil1_is_svf = Self::is_svf_mode(self.preset.fil1.mode);
+        let fil2_is_svf = Self::is_svf_mode(self.preset.fil2.mode);
 
-        for (v_idx, voice) in self.voices.iter_mut().enumerate() {
-            if !voice.active || voice.sleep_gate.is_asleep() {
-                voice.active = false;
+        // Process 16 voices as 4 lockstep 4-wide SIMD banks with bank-level VoiceSleepGate skipping.
+        for bank in 0..(FREYJA_MAX_VOICES / 4) {
+            let base_v = bank * 4;
+            let bank_has_active = (0..4).any(|lane| {
+                let v = &self.voices[base_v + lane];
+                v.active && !v.sleep_gate.is_asleep()
+            });
+            if !bank_has_active {
+                for lane in 0..4 {
+                    self.voices[base_v + lane].active = false;
+                }
                 continue;
             }
-            let e1 = voice.envs[0].next(&self.preset.envs[0], sr);
-            if !voice.envs[0].is_active() {
-                voice.active = false;
-                voice.sleep_gate.sleep_now();
-                continue;
-            }
-            let e2 = voice.envs[1].next(&self.preset.envs[1], sr);
-            let e3 = voice.envs[2].next(&self.preset.envs[2], sr);
 
-            let l1 = voice.lfos[0].next(&self.preset.lfos[0], sr, &mut voice.rng);
-            let l2 = voice.lfos[1].next(&self.preset.lfos[1], sr, &mut voice.rng);
-            let l3 = voice.lfos[2].next(&self.preset.lfos[2], sr, &mut voice.rng);
+            let mut lane_active = [false; 4];
+            let mut lane_e1 = [0.0_f32; 4];
+            let mut lane_amp_mod = [0.0_f32; 4];
+            let mut lane_pan_mod = [0.0_f32; 4];
+            let mut lane_f1_warm = [0.0_f32; 4];
+            let mut lane_f1_cut = [1000.0_f32; 4];
+            let mut lane_f1_res = [0.0_f32; 4];
+            let mut lane_f2_in = [0.0_f32; 4];
+            let mut lane_f2_cut = [1000.0_f32; 4];
+            let mut lane_f2_res = [0.0_f32; 4];
+            let mut any_lane_active = false;
 
-            // Glide
-            voice.current_note += glide_coeff * (voice.target_note - voice.current_note);
-            let note_pitch_norm = ((voice.current_note - 60.0) / 48.0).clamp(-1.0, 1.0);
-
-            // Evaluate 9-slot mod matrix
-            let mut osc_pitch_mod = [0.0_f32; 3];
-            let mut osc_pos_mod = [0.0_f32; 3];
-            let mut osc_vol_mod = [0.0_f32; 3];
-            let mut f1_cut_mod = 0.0_f32;
-            let mut f1_res_mod = 0.0_f32;
-            let mut f2_cut_mod = 0.0_f32;
-            let mut f2_res_mod = 0.0_f32;
-            let mut amp_mod = 0.0_f32;
-            let mut pan_mod = 0.0_f32;
-
-            for slot in &self.preset.mod_matrix {
-                if slot.amount.abs() < 1e-5 {
-                    continue;
-                }
-                let src_val = match slot.src {
-                    FreyjaModSource::None => 0.0,
-                    FreyjaModSource::Env1 => e1,
-                    FreyjaModSource::Env2 => e2,
-                    FreyjaModSource::Env3 => e3,
-                    FreyjaModSource::Env4 => env4,
-                    FreyjaModSource::Lfo1 => l1,
-                    FreyjaModSource::Lfo2 => l2,
-                    FreyjaModSource::Lfo3 => l3,
-                    FreyjaModSource::Lfo4 => lfo4,
-                    FreyjaModSource::Velocity => voice.velocity,
-                    FreyjaModSource::ModWheel => self.mod_wheel,
-                    FreyjaModSource::XyX => xy_x,
-                    FreyjaModSource::XyY => xy_y,
-                    FreyjaModSource::Pitch => note_pitch_norm,
-                };
-                let delta = src_val * slot.amount;
-                match slot.dst {
-                    FreyjaModDest::None => {}
-                    FreyjaModDest::Osc1Pitch => osc_pitch_mod[0] += delta * 12.0,
-                    FreyjaModDest::Osc2Pitch => osc_pitch_mod[1] += delta * 12.0,
-                    FreyjaModDest::Osc3Pitch => osc_pitch_mod[2] += delta * 12.0,
-                    FreyjaModDest::Osc1Pos => osc_pos_mod[0] += delta,
-                    FreyjaModDest::Osc2Pos => osc_pos_mod[1] += delta,
-                    FreyjaModDest::Osc3Pos => osc_pos_mod[2] += delta,
-                    FreyjaModDest::Osc1Vol => osc_vol_mod[0] += delta,
-                    FreyjaModDest::Osc2Vol => osc_vol_mod[1] += delta,
-                    FreyjaModDest::Osc3Vol => osc_vol_mod[2] += delta,
-                    FreyjaModDest::Fil1Cutoff => f1_cut_mod += delta,
-                    FreyjaModDest::Fil1Reso => f1_res_mod += delta * 0.5,
-                    FreyjaModDest::Fil2Cutoff => f2_cut_mod += delta,
-                    FreyjaModDest::Fil2Reso => f2_res_mod += delta * 0.5,
-                    FreyjaModDest::Amp => amp_mod += delta * 0.5,
-                    FreyjaModDest::Pan => pan_mod += delta,
-                }
-            }
-
-            let tuned_hz = self.tuning.note_to_hz_f32(voice.current_note);
-            let slop_st = VOICE_SLOP_CENTS[v_idx & 15] * 0.01;
-            let pitch_off_st =
-                voice.detune_st + slop_st + self.pitch_bend_st + voice.mpe_pitch_offset;
-            let base_hz = if pitch_off_st.abs() > 1e-6 {
-                tuned_hz * 2.0_f32.powf(pitch_off_st / 12.0)
-            } else {
-                tuned_hz
-            };
-
-            // 3 Oscillators + routing to Filter 1 & Filter 2
-            let mut f1_in = 0.0_f32;
-            let mut f2_in = 0.0_f32;
-            for i in 0..3 {
-                let ospec = &self.preset.oscs[i];
-                let vol = (ospec.vol + osc_vol_mod[i]).clamp(0.0, 2.0);
-                if vol <= 1e-4 {
-                    continue;
-                }
-                let s = voice.oscs[i].next(
-                    ospec,
-                    base_hz,
-                    osc_pitch_mod[i],
-                    osc_pos_mod[i] + voice.mpe_timbre * 0.5,
-                    xy_x,
-                    xy_y,
-                    sr,
-                    &mut voice.rng,
-                ) * vol;
-                if ospec.to_fil1 {
-                    f1_in += s;
-                }
-                if ospec.to_fil2 {
-                    f2_in += s;
-                }
-            }
-
-            // Filter 1 (with subtle CP3/OTA even-harmonic pre-filter warmth & per-voice cutoff slop)
-            let cut_slop = 1.0 + VOICE_CUT_SLOP[v_idx & 15];
-            let f1_pre = f1_in * 0.62;
-            let f1_warm = fast_tanh(f1_pre + 0.07 * f1_pre * f1_pre);
-            let mpe_cut_oct = voice.mpe_pressure * 1.5 + voice.mpe_timbre * 1.25;
-            let f1_oct_mod =
-                (self.preset.fil1.env_amount * e2 + f1_cut_mod) * 4.5
-                + self.preset.fil1.kbd_follow * (voice.current_note - 60.0) / 12.0
-                + mpe_cut_oct;
-            let f1_cut = (base_fil1_cut * cut_slop * 2.0_f32.powf(f1_oct_mod.clamp(-6.0, 6.0)))
-                .clamp(25.0, sr * 0.43);
-            let f1_res = (self.preset.fil1.reso + f1_res_mod).clamp(0.0, 0.96);
-            let f1_out = voice.fil1.process(f1_warm, &self.preset.fil1, f1_cut, f1_res, sr);
-
-            if self.preset.fil1_to_fil2 {
-                f2_in += f1_out;
-            }
-
-            // Filter 2 (with subtle pre-filter warmth & per-voice cutoff slop)
-            let f2_pre = f2_in * 0.62;
-            let f2_warm = fast_tanh(f2_pre + 0.07 * f2_pre * f2_pre);
-            let f2_oct_mod =
-                (self.preset.fil2.env_amount * e2 + f2_cut_mod) * 4.5
-                + self.preset.fil2.kbd_follow * (voice.current_note - 60.0) / 12.0
-                + mpe_cut_oct;
-            let f2_cut = (base_fil2_cut * cut_slop * 2.0_f32.powf(f2_oct_mod.clamp(-6.0, 6.0)))
-                .clamp(25.0, sr * 0.43);
-            let f2_res = (self.preset.fil2.reso + f2_res_mod).clamp(0.0, 0.96);
-            let f2_out = voice.fil2.process(f2_warm, &self.preset.fil2, f2_cut, f2_res, sr);
-
-            let mut v_sig = 0.0_f32;
-            if self.preset.fil1_to_amp {
-                v_sig += f1_out;
-            }
-            if self.preset.fil2_to_amp {
-                v_sig += f2_out;
-            }
-
-            let amp = e1
-                * (0.35 + 0.65 * voice.velocity)
-                * (1.0 + amp_mod).clamp(0.0, 2.0)
-                * (1.0 + voice.mpe_pressure * 0.35)
-                * unison_scale;
-            let out_sample = v_sig * amp;
-            if voice.envs[0].stage == 1 {
-                voice.sleep_gate.wake();
-            } else if voice.envs[0].stage == 4 || e1 <= 1e-4 {
-                if !voice.sleep_gate.update_sample(out_sample) {
+            for lane in 0..4usize {
+                let v_idx = base_v + lane;
+                let voice = &mut self.voices[v_idx];
+                if !voice.active || voice.sleep_gate.is_asleep() {
                     voice.active = false;
                     continue;
                 }
-            } else if out_sample.abs() > voice.sleep_gate.threshold() {
-                voice.sleep_gate.wake();
+                let e1 = voice.envs[0].next(&self.preset.envs[0], sr);
+                if !voice.envs[0].is_active() {
+                    voice.active = false;
+                    voice.sleep_gate.sleep_now();
+                    continue;
+                }
+                lane_active[lane] = true;
+                lane_e1[lane] = e1;
+                any_lane_active = true;
+
+                let e2 = voice.envs[1].next(&self.preset.envs[1], sr);
+                let e3 = voice.envs[2].next(&self.preset.envs[2], sr);
+
+                let l1 = voice.lfos[0].next(&self.preset.lfos[0], sr, &mut voice.rng);
+                let l2 = voice.lfos[1].next(&self.preset.lfos[1], sr, &mut voice.rng);
+                let l3 = voice.lfos[2].next(&self.preset.lfos[2], sr, &mut voice.rng);
+
+                // Glide
+                voice.current_note += glide_coeff * (voice.target_note - voice.current_note);
+                let note_pitch_norm = ((voice.current_note - 60.0) / 48.0).clamp(-1.0, 1.0);
+
+                // Evaluate 9-slot mod matrix
+                let mut osc_pitch_mod = [0.0_f32; 3];
+                let mut osc_pos_mod = [0.0_f32; 3];
+                let mut osc_vol_mod = [0.0_f32; 3];
+                let mut f1_cut_mod = 0.0_f32;
+                let mut f1_res_mod = 0.0_f32;
+                let mut f2_cut_mod = 0.0_f32;
+                let mut f2_res_mod = 0.0_f32;
+                let mut amp_mod = 0.0_f32;
+                let mut pan_mod = 0.0_f32;
+
+                for slot in &self.preset.mod_matrix {
+                    if slot.amount.abs() < 1e-5 {
+                        continue;
+                    }
+                    let src_val = match slot.src {
+                        FreyjaModSource::None => 0.0,
+                        FreyjaModSource::Env1 => e1,
+                        FreyjaModSource::Env2 => e2,
+                        FreyjaModSource::Env3 => e3,
+                        FreyjaModSource::Env4 => env4,
+                        FreyjaModSource::Lfo1 => l1,
+                        FreyjaModSource::Lfo2 => l2,
+                        FreyjaModSource::Lfo3 => l3,
+                        FreyjaModSource::Lfo4 => lfo4,
+                        FreyjaModSource::Velocity => voice.velocity,
+                        FreyjaModSource::ModWheel => self.mod_wheel,
+                        FreyjaModSource::XyX => xy_x,
+                        FreyjaModSource::XyY => xy_y,
+                        FreyjaModSource::Pitch => note_pitch_norm,
+                    };
+                    let delta = src_val * slot.amount;
+                    match slot.dst {
+                        FreyjaModDest::None => {}
+                        FreyjaModDest::Osc1Pitch => osc_pitch_mod[0] += delta * 12.0,
+                        FreyjaModDest::Osc2Pitch => osc_pitch_mod[1] += delta * 12.0,
+                        FreyjaModDest::Osc3Pitch => osc_pitch_mod[2] += delta * 12.0,
+                        FreyjaModDest::Osc1Pos => osc_pos_mod[0] += delta,
+                        FreyjaModDest::Osc2Pos => osc_pos_mod[1] += delta,
+                        FreyjaModDest::Osc3Pos => osc_pos_mod[2] += delta,
+                        FreyjaModDest::Osc1Vol => osc_vol_mod[0] += delta,
+                        FreyjaModDest::Osc2Vol => osc_vol_mod[1] += delta,
+                        FreyjaModDest::Osc3Vol => osc_vol_mod[2] += delta,
+                        FreyjaModDest::Fil1Cutoff => f1_cut_mod += delta,
+                        FreyjaModDest::Fil1Reso => f1_res_mod += delta * 0.5,
+                        FreyjaModDest::Fil2Cutoff => f2_cut_mod += delta,
+                        FreyjaModDest::Fil2Reso => f2_res_mod += delta * 0.5,
+                        FreyjaModDest::Amp => amp_mod += delta * 0.5,
+                        FreyjaModDest::Pan => pan_mod += delta,
+                    }
+                }
+                lane_amp_mod[lane] = amp_mod;
+                lane_pan_mod[lane] = pan_mod;
+
+                let tuned_hz = self.tuning.note_to_hz_f32(voice.current_note);
+                let slop_st = VOICE_SLOP_CENTS[v_idx & 15] * 0.01;
+                let pitch_off_st =
+                    voice.detune_st + slop_st + self.pitch_bend_st + voice.mpe_pitch_offset;
+                let base_hz = if pitch_off_st.abs() > 1e-6 {
+                    tuned_hz * 2.0_f32.powf(pitch_off_st / 12.0)
+                } else {
+                    tuned_hz
+                };
+
+                // 3 Oscillators + routing to Filter 1 & Filter 2
+                let mut f1_in = 0.0_f32;
+                let mut f2_in = 0.0_f32;
+                for i in 0..3 {
+                    let ospec = &self.preset.oscs[i];
+                    let vol = (ospec.vol + osc_vol_mod[i]).clamp(0.0, 2.0);
+                    if vol <= 1e-4 {
+                        continue;
+                    }
+                    let s = voice.oscs[i].next(
+                        ospec,
+                        base_hz,
+                        osc_pitch_mod[i],
+                        osc_pos_mod[i] + voice.mpe_timbre * 0.5,
+                        xy_x,
+                        xy_y,
+                        sr,
+                        &mut voice.rng,
+                    ) * vol;
+                    if ospec.to_fil1 {
+                        f1_in += s;
+                    }
+                    if ospec.to_fil2 {
+                        f2_in += s;
+                    }
+                }
+
+                let cut_slop = 1.0 + VOICE_CUT_SLOP[v_idx & 15];
+                let f1_pre = f1_in * 0.62;
+                lane_f1_warm[lane] = fast_tanh(f1_pre + 0.07 * f1_pre * f1_pre);
+                let mpe_cut_oct = voice.mpe_pressure * 1.5 + voice.mpe_timbre * 1.25;
+                let f1_oct_mod = (self.preset.fil1.env_amount * e2 + f1_cut_mod) * 4.5
+                    + self.preset.fil1.kbd_follow * (voice.current_note - 60.0) / 12.0
+                    + mpe_cut_oct;
+                lane_f1_cut[lane] =
+                    (base_fil1_cut * cut_slop * 2.0_f32.powf(f1_oct_mod.clamp(-6.0, 6.0)))
+                        .clamp(25.0, sr * 0.43);
+                lane_f1_res[lane] = (self.preset.fil1.reso + f1_res_mod).clamp(0.0, 0.96);
+
+                lane_f2_in[lane] = f2_in;
+                let f2_oct_mod = (self.preset.fil2.env_amount * e2 + f2_cut_mod) * 4.5
+                    + self.preset.fil2.kbd_follow * (voice.current_note - 60.0) / 12.0
+                    + mpe_cut_oct;
+                lane_f2_cut[lane] =
+                    (base_fil2_cut * cut_slop * 2.0_f32.powf(f2_oct_mod.clamp(-6.0, 6.0)))
+                        .clamp(25.0, sr * 0.43);
+                lane_f2_res[lane] = (self.preset.fil2.reso + f2_res_mod).clamp(0.0, 0.96);
             }
-            let natural_pan = if self.preset.unison <= 1 {
-                VOICE_PAN_SLOP[v_idx & 15]
+
+            if !any_lane_active {
+                continue;
+            }
+
+            // Filter 1 (4-wide SIMD for SvkLowpass/Bandpass/Highpass, scalar for Ladder/Formant/Comb/Ring)
+            let lane_f1_out = if fil1_is_svf {
+                Self::process_simd_svf_bank(
+                    &mut self.simd_fil1[bank],
+                    lane_f1_warm,
+                    lane_f1_cut,
+                    lane_f1_res,
+                    &self.preset.fil1,
+                    sr,
+                )
             } else {
-                0.0
+                let mut out = [0.0_f32; 4];
+                for lane in 0..4 {
+                    if lane_active[lane] {
+                        out[lane] = self.voices[base_v + lane].fil1.process(
+                            lane_f1_warm[lane],
+                            &self.preset.fil1,
+                            lane_f1_cut[lane],
+                            lane_f1_res[lane],
+                            sr,
+                        );
+                    }
+                }
+                out
             };
-            let pan =
-                (self.preset.amp_pan + voice.pan_offset + natural_pan + pan_mod).clamp(-1.0, 1.0);
-            let angle = (pan + 1.0) * 0.25 * PI;
-            sum_l += out_sample * angle.cos();
-            sum_r += out_sample * angle.sin();
+
+            let mut lane_f2_warm = [0.0_f32; 4];
+            for lane in 0..4 {
+                if lane_active[lane] {
+                    if self.preset.fil1_to_fil2 {
+                        lane_f2_in[lane] += lane_f1_out[lane];
+                    }
+                    let f2_pre = lane_f2_in[lane] * 0.62;
+                    lane_f2_warm[lane] = fast_tanh(f2_pre + 0.07 * f2_pre * f2_pre);
+                }
+            }
+
+            // Filter 2 (4-wide SIMD for SvkLowpass/Bandpass/Highpass, scalar otherwise)
+            let lane_f2_out = if fil2_is_svf {
+                Self::process_simd_svf_bank(
+                    &mut self.simd_fil2[bank],
+                    lane_f2_warm,
+                    lane_f2_cut,
+                    lane_f2_res,
+                    &self.preset.fil2,
+                    sr,
+                )
+            } else {
+                let mut out = [0.0_f32; 4];
+                for lane in 0..4 {
+                    if lane_active[lane] {
+                        out[lane] = self.voices[base_v + lane].fil2.process(
+                            lane_f2_warm[lane],
+                            &self.preset.fil2,
+                            lane_f2_cut[lane],
+                            lane_f2_res[lane],
+                            sr,
+                        );
+                    }
+                }
+                out
+            };
+
+            for lane in 0..4usize {
+                if !lane_active[lane] {
+                    continue;
+                }
+                let v_idx = base_v + lane;
+                let voice = &mut self.voices[v_idx];
+                let e1 = lane_e1[lane];
+
+                let mut v_sig = 0.0_f32;
+                if self.preset.fil1_to_amp {
+                    v_sig += lane_f1_out[lane];
+                }
+                if self.preset.fil2_to_amp {
+                    v_sig += lane_f2_out[lane];
+                }
+
+                let amp = e1
+                    * (0.35 + 0.65 * voice.velocity)
+                    * (1.0 + lane_amp_mod[lane]).clamp(0.0, 2.0)
+                    * (1.0 + voice.mpe_pressure * 0.35)
+                    * unison_scale;
+                let out_sample = v_sig * amp;
+                if voice.envs[0].stage == 1 {
+                    voice.sleep_gate.wake();
+                } else if voice.envs[0].stage == 4 || e1 <= 1e-4 {
+                    if !voice.sleep_gate.update_sample(out_sample) {
+                        voice.active = false;
+                        continue;
+                    }
+                } else if out_sample.abs() > voice.sleep_gate.threshold() {
+                    voice.sleep_gate.wake();
+                }
+                let natural_pan = if self.preset.unison <= 1 {
+                    VOICE_PAN_SLOP[v_idx & 15]
+                } else {
+                    0.0
+                };
+                let pan = (self.preset.amp_pan
+                    + voice.pan_offset
+                    + natural_pan
+                    + lane_pan_mod[lane])
+                    .clamp(-1.0, 1.0);
+                let angle = (pan + 1.0) * 0.25 * PI;
+                sum_l += out_sample * angle.cos();
+                sum_r += out_sample * angle.sin();
+            }
         }
 
         let mut l = sum_l * 0.72;
@@ -2279,6 +2447,10 @@ impl SympInstrument for SympFreyjaEngine {
         self.voice_age_counter = 0;
         for (i, v) in self.voices.iter_mut().enumerate() {
             v.reset(i);
+        }
+        for b in 0..(FREYJA_MAX_VOICES / 4) {
+            self.simd_fil1[b].clear();
+            self.simd_fil2[b].clear();
         }
         self.global_env.reset();
         self.global_lfo.reset();
@@ -3311,5 +3483,53 @@ mod tests {
         assert!(rms_db > -22.0 && rms_db < -6.0, "Freyja RMS out of calibrated range: {rms_db:.2} dBFS");
         assert!(crest_db > 3.0, "Freyja crest factor too flat: {crest_db:.2} dB");
         assert!(width > 0.05, "Freyja poly chord should have stereo width, got {width:.4}");
+    }
+
+    #[test]
+    fn freyja_simd_svf4_matches_scalar_cytomic_svf_within_1e4() {
+        let sr = 48_000.0_f32;
+        let cutoffs = [320.0_f32, 950.0, 2600.0, 6200.0];
+        let resos = [0.20_f32, 0.45, 0.65, 0.80];
+
+        for mode in [
+            FreyjaFilterMode::SvkLowpass,
+            FreyjaFilterMode::SvkBandpass,
+            FreyjaFilterMode::SvkHighpass,
+        ] {
+            let mut spec = FreyjaFilterSpec::default_lp();
+            spec.mode = mode;
+            spec.saturation = 0.25;
+            let mut scalar: [VoiceFilter; 4] = core::array::from_fn(|_| VoiceFilter::new());
+            let mut simd = SimdCytomicSvf4::new();
+            let mut max_err = 0.0_f32;
+
+            crate::tests::assert_zero_allocs("freyja_simd_svf4_parity", || {
+                for i in 0..512usize {
+                    let t = i as f32 / sr;
+                    let x = [
+                        (TAU * 110.0 * t).sin(),
+                        (TAU * 261.6 * t).sin(),
+                        (TAU * 587.3 * t).sin(),
+                        (TAU * 1318.5 * t).sin(),
+                    ];
+                    let mut sc_out = [0.0_f32; 4];
+                    for lane in 0..4 {
+                        sc_out[lane] =
+                            scalar[lane].process(x[lane], &spec, cutoffs[lane], resos[lane], sr);
+                    }
+                    let simd_out = SympFreyjaEngine::process_simd_svf_bank(
+                        &mut simd, x, cutoffs, resos, &spec, sr,
+                    );
+                    for lane in 0..4 {
+                        max_err = max_err.max((sc_out[lane] - simd_out[lane]).abs());
+                    }
+                }
+            });
+
+            assert!(
+                max_err < 1e-4,
+                "Freyja SimdCytomicSvf4 diverged from scalar VoiceFilter on {mode:?}: max_err={max_err}"
+            );
+        }
     }
 }

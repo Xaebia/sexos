@@ -26,11 +26,10 @@ use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument
 
 use crate::analog::TransistorLadder;
 use crate::primitives::{
-    Adaa2Tanh, CytomicSvf, MacroBank, MsegEnv, MsegPoint, PlateReverb, PolyBlepOsc, SrDcBlocker,
-    SvfMode,
+    Adaa2Tanh, MacroBank, MsegEnv, MsegPoint, PlateReverb, PolyBlepOsc, SrDcBlocker,
 };
 use crate::rng::DetRng;
-use crate::simd_core::VoiceSleepGate;
+use crate::simd_core::{F32x4, SimdCytomicSvf4, VoiceSleepGate};
 use crate::smoother::Smoother;
 use crate::space::soft_limit;
 
@@ -659,7 +658,6 @@ struct ApexVoice {
     sub_osc: PolyBlepOsc,
     pre_drive: Adaa2Tanh,
     ladder: TransistorLadder,
-    svf: CytomicSvf,
     drive: Adaa2Tanh,
     dc: SrDcBlocker,
     amp_env: MsegEnv,
@@ -686,7 +684,6 @@ impl ApexVoice {
             sub_osc: PolyBlepOsc::new(),
             pre_drive: Adaa2Tanh::new(),
             ladder: TransistorLadder::new(),
-            svf: CytomicSvf::new(),
             drive: Adaa2Tanh::new(),
             dc: SrDcBlocker::new(sample_rate, 15.0),
             amp_env: MsegEnv::new(sample_rate),
@@ -731,7 +728,6 @@ impl ApexVoice {
         self.sub_osc.reset();
         self.pre_drive.clear();
         self.ladder.clear();
-        self.svf.clear();
         self.drive.clear();
         self.dc.clear();
         self.amp_env.clear();
@@ -763,6 +759,9 @@ pub struct SympApexEngine {
     tuning: TuningTable,
 
     voices: [ApexVoice; APEX_MAX_VOICES],
+    /// Two lockstep 4-wide SIMD Cytomic ZDF-SVF banks (stage 1 + cascaded stage 2 for LP24).
+    simd_svf_stage1: [SimdCytomicSvf4; 2],
+    simd_svf_stage2: [SimdCytomicSvf4; 2],
     voice_counter: u64,
     pitch_bend_semi: f32,
     mod_wheel: f32,
@@ -797,6 +796,8 @@ impl SympApexEngine {
             macros,
             tuning: TuningTable::default(),
             voices,
+            simd_svf_stage1: [SimdCytomicSvf4::new(); 2],
+            simd_svf_stage2: [SimdCytomicSvf4::new(); 2],
             voice_counter: 0,
             pitch_bend_semi: 0.0,
             mod_wheel: 0.0,
@@ -1127,6 +1128,10 @@ impl SympInstrument for SympApexEngine {
         for v in &mut self.voices {
             v.reset();
         }
+        for b in 0..2 {
+            self.simd_svf_stage1[b].clear();
+            self.simd_svf_stage2[b].clear();
+        }
         self.voice_counter = 0;
         self.pitch_bend_semi = 0.0;
         self.mod_wheel = 0.0;
@@ -1193,149 +1198,218 @@ impl SympInstrument for SympApexEngine {
 
             let mut sum_l = 0.0_f32;
             let mut sum_r = 0.0_f32;
+            let eff_pan_spread = pan_spread.max(0.28);
+            let drive_gain = 1.0 + drive * 5.0;
+            let inv_drive_sqrt = 1.0 / drive_gain.sqrt();
+            let q1 = (0.707 + reso * 10.0).clamp(0.5, 18.0);
+            let q2 = 0.7071 + 0.18 * (q1 - 0.7071).max(0.0);
 
-            for v_idx in 0..APEX_MAX_VOICES {
-                let v = &mut self.voices[v_idx];
-                if !v.active || v.sleep_gate.is_asleep() {
-                    v.active = false;
+            // Process 8 voices as 2 lockstep 4-wide SIMD banks (skipping completely asleep banks).
+            for bank in 0..2usize {
+                let base_v = bank * 4;
+                let bank_has_active = (0..4).any(|lane| {
+                    let v = &self.voices[base_v + lane];
+                    v.active && !v.sleep_gate.is_asleep()
+                });
+                if !bank_has_active {
+                    for lane in 0..4 {
+                        self.voices[base_v + lane].active = false;
+                    }
                     continue;
                 }
 
-                let amp = v.amp_env.tick();
-                let fenv = v.filt_env.tick();
-                if !v.amp_env.is_active() {
-                    v.active = false;
-                    v.sleep_gate.sleep_now();
+                let mut lane_active = [false; 4];
+                let mut lane_amp = [0.0_f32; 4];
+                let mut lane_raw = [0.0_f32; 4];
+                let mut lane_cutoff = [1000.0_f32; 4];
+                let mut any_lane_active = false;
+
+                for lane in 0..4usize {
+                    let v_idx = base_v + lane;
+                    let v = &mut self.voices[v_idx];
+                    if !v.active || v.sleep_gate.is_asleep() {
+                        v.active = false;
+                        continue;
+                    }
+
+                    let amp = v.amp_env.tick();
+                    let fenv = v.filt_env.tick();
+                    if !v.amp_env.is_active() {
+                        v.active = false;
+                        v.sleep_gate.sleep_now();
+                        continue;
+                    }
+
+                    lane_active[lane] = true;
+                    lane_amp[lane] = amp;
+                    any_lane_active = true;
+
+                    // Scala `.scl` microtuning + pitch bend + per-voice MPE pitch + subtle voice detune
+                    let tuned_hz = self.tuning.note_to_hz(v.note);
+                    let detune_semi = VOICE_DETUNE_SPREAD[v_idx] * detune_cents * 0.01;
+                    let pitch_semi = self.pitch_bend_semi + v.mpe_pitch_offset + detune_semi;
+                    let freq_a = (if pitch_semi.abs() > 1e-6 {
+                        tuned_hz * 2.0_f32.powf(pitch_semi / 12.0)
+                    } else {
+                        tuned_hz
+                    })
+                    .clamp(12.0, sr * 0.44);
+                    let dt_a = (freq_a / sr).clamp(1e-6, 0.44);
+
+                    let sig_a = render_osc_a(osc_a_wave, v.phase_a, dt_a, pw);
+
+                    // Osc B (2-op FM / Ring / Windowed Hard Sync)
+                    let freq_b = (freq_a * osc_b_ratio).clamp(12.0, sr * 0.45);
+                    let dt_b = (freq_b / sr).clamp(1e-6, 0.45);
+                    let eff_b_depth = (osc_b_depth + v.mpe_timbre * 0.35).clamp(0.0, 1.0);
+
+                    let sig_b = match osc_b_mode {
+                        ApexOscBMode::Fm2Op => {
+                            let mod_sig = (v.phase_mod * TAU).sin();
+                            let fm_idx = eff_b_depth * 3.5;
+                            ((v.phase_b * TAU) + mod_sig * fm_idx).sin()
+                        }
+                        ApexOscBMode::Ring => {
+                            let car = (v.phase_b * TAU).sin();
+                            car * (1.0 - eff_b_depth + eff_b_depth * sig_a)
+                        }
+                        ApexOscBMode::HardSync => {
+                            let sync_saw = (2.0 * v.phase_b - 1.0) - poly_blep(v.phase_b, dt_b);
+                            let win = 0.5 * (1.0 - (v.phase_a * TAU).cos());
+                            sync_saw * win * (0.4 + 0.6 * eff_b_depth)
+                        }
+                    };
+
+                    // Advance phases
+                    v.phase_a += dt_a;
+                    let wrapped_a = v.phase_a >= 1.0;
+                    if wrapped_a {
+                        v.phase_a -= 1.0;
+                    }
+                    if osc_b_mode == ApexOscBMode::HardSync && wrapped_a {
+                        let frac = (v.phase_a / dt_a).clamp(0.0, 1.0);
+                        v.phase_b = (frac * dt_b).clamp(0.0, 0.9999);
+                    } else {
+                        v.phase_b += dt_b;
+                        if v.phase_b >= 1.0 {
+                            v.phase_b -= 1.0;
+                        }
+                    }
+                    let dt_mod = ((freq_b * 2.0).clamp(12.0, sr * 0.45) / sr).clamp(1e-6, 0.45);
+                    v.phase_mod += dt_mod;
+                    if v.phase_mod >= 1.0 {
+                        v.phase_mod -= 1.0;
+                    }
+
+                    // Subtle sub-oscillator weight even when base sub is low
+                    let eff_sub = if sub_lvl > 1e-4 {
+                        (sub_lvl + 0.08).min(1.0)
+                    } else {
+                        0.06
+                    };
+                    let sub = v.sub_osc.next_sine(freq_a * 0.5, sr) * eff_sub;
+                    let noise = if noise_lvl > 1e-4 {
+                        self.rng.next_bipolar() * noise_lvl
+                    } else {
+                        0.0
+                    };
+
+                    // Pre-filter ADAA2 analog mixer warmth before ZDF filter
+                    let pre_mix =
+                        (sig_a * (1.0 - osc_mix) + sig_b * osc_mix + sub * 0.68 + noise) * 0.72;
+                    lane_raw[lane] = v.pre_drive.process(pre_mix * 1.35) * 0.84;
+
+                    let kbd_oct = ((v.note as f32 - 60.0) / 12.0) * 0.35;
+                    let mpe_cut_oct = v.mpe_pressure * 1.5 + v.mpe_timbre * 1.0;
+                    let cut_oct =
+                        fenv * filt_env_amt * 5.0 + kbd_oct + macro_cut_oct + mpe_cut_oct;
+                    lane_cutoff[lane] = (base_cutoff * 2.0_f32.powf(cut_oct)).clamp(25.0, sr * 0.42);
+                }
+
+                if !any_lane_active {
                     continue;
                 }
 
-                // Scala `.scl` microtuning + pitch bend + per-voice MPE pitch + subtle voice detune
-                let tuned_hz = self.tuning.note_to_hz(v.note);
-                let detune_semi = VOICE_DETUNE_SPREAD[v_idx] * detune_cents * 0.01;
-                let pitch_semi = self.pitch_bend_semi + v.mpe_pitch_offset + detune_semi;
-                let freq_a = (if pitch_semi.abs() > 1e-6 {
-                    tuned_hz * 2.0_f32.powf(pitch_semi / 12.0)
-                } else {
-                    tuned_hz
-                })
-                .clamp(12.0, sr * 0.44);
-                let dt_a = (freq_a / sr).clamp(1e-6, 0.44);
-
-                let sig_a = render_osc_a(osc_a_wave, v.phase_a, dt_a, pw);
-
-                // Osc B (2-op FM / Ring / Windowed Hard Sync)
-                let freq_b = (freq_a * osc_b_ratio).clamp(12.0, sr * 0.45);
-                let dt_b = (freq_b / sr).clamp(1e-6, 0.45);
-                let eff_b_depth = (osc_b_depth + v.mpe_timbre * 0.35).clamp(0.0, 1.0);
-
-                let sig_b = match osc_b_mode {
-                    ApexOscBMode::Fm2Op => {
-                        let mod_sig = (v.phase_mod * TAU).sin();
-                        let fm_idx = eff_b_depth * 3.5;
-                        ((v.phase_b * TAU) + mod_sig * fm_idx).sin()
+                // Dual-Mode ZDF Filter: scalar TransistorLadder or 4-wide lockstep SimdCytomicSvf4
+                let lane_filtered = match filter_model {
+                    ApexFilterModel::TransistorLadder => {
+                        let mut out = [0.0_f32; 4];
+                        for lane in 0..4usize {
+                            if lane_active[lane] {
+                                out[lane] = self.voices[base_v + lane].ladder.process(
+                                    lane_raw[lane],
+                                    lane_cutoff[lane],
+                                    reso,
+                                    sr,
+                                );
+                            }
+                        }
+                        out
                     }
-                    ApexOscBMode::Ring => {
-                        let car = (v.phase_b * TAU).sin();
-                        car * (1.0 - eff_b_depth + eff_b_depth * sig_a)
-                    }
-                    ApexOscBMode::HardSync => {
-                        let sync_saw = (2.0 * v.phase_b - 1.0) - poly_blep(v.phase_b, dt_b);
-                        let win = 0.5 * (1.0 - (v.phase_a * TAU).cos());
-                        sync_saw * win * (0.4 + 0.6 * eff_b_depth)
-                    }
-                };
-
-                // Advance phases
-                v.phase_a += dt_a;
-                let wrapped_a = v.phase_a >= 1.0;
-                if wrapped_a {
-                    v.phase_a -= 1.0;
-                }
-                if osc_b_mode == ApexOscBMode::HardSync && wrapped_a {
-                    let frac = (v.phase_a / dt_a).clamp(0.0, 1.0);
-                    v.phase_b = (frac * dt_b).clamp(0.0, 0.9999);
-                } else {
-                    v.phase_b += dt_b;
-                    if v.phase_b >= 1.0 {
-                        v.phase_b -= 1.0;
-                    }
-                }
-                let dt_mod = ((freq_b * 2.0).clamp(12.0, sr * 0.45) / sr).clamp(1e-6, 0.45);
-                v.phase_mod += dt_mod;
-                if v.phase_mod >= 1.0 {
-                    v.phase_mod -= 1.0;
-                }
-
-                // Subtle sub-oscillator weight even when base sub is low
-                let eff_sub = if sub_lvl > 1e-4 {
-                    (sub_lvl + 0.08).min(1.0)
-                } else {
-                    0.06
-                };
-                let sub = v.sub_osc.next_sine(freq_a * 0.5, sr) * eff_sub;
-                let noise = if noise_lvl > 1e-4 {
-                    self.rng.next_bipolar() * noise_lvl
-                } else {
-                    0.0
-                };
-
-                // Pre-filter ADAA2 analog mixer warmth before ZDF filter
-                let pre_mix = (sig_a * (1.0 - osc_mix) + sig_b * osc_mix + sub * 0.68 + noise) * 0.72;
-                let raw = v.pre_drive.process(pre_mix * 1.35) * 0.84;
-
-                // Dual-Mode ZDF Filter (`TransistorLadder` / `CytomicSvf`)
-                let kbd_oct = ((v.note as f32 - 60.0) / 12.0) * 0.35;
-                let mpe_cut_oct = v.mpe_pressure * 1.5 + v.mpe_timbre * 1.0;
-                let cut_oct =
-                    fenv * filt_env_amt * 5.0 + kbd_oct + macro_cut_oct + mpe_cut_oct;
-                let cutoff = (base_cutoff * 2.0_f32.powf(cut_oct)).clamp(25.0, sr * 0.42);
-
-                let filtered = match filter_model {
-                    ApexFilterModel::TransistorLadder => v.ladder.process(raw, cutoff, reso, sr),
                     ApexFilterModel::SvfLp12 => {
-                        let q = 0.707 + reso * 10.0;
-                        v.svf.process(raw, cutoff, q, SvfMode::Lp12, sr)
+                        self.simd_svf_stage1[bank].set_params(lane_cutoff, [q1; 4], sr);
+                        self.simd_svf_stage1[bank]
+                            .process_lp(F32x4::from_array(lane_raw))
+                            .to_array()
                     }
                     ApexFilterModel::SvfLp24 => {
-                        let q = 0.707 + reso * 10.0;
-                        v.svf.process(raw, cutoff, q, SvfMode::Lp24, sr)
+                        self.simd_svf_stage1[bank].set_params(lane_cutoff, [q1; 4], sr);
+                        let lp1 = self.simd_svf_stage1[bank]
+                            .process_lp(F32x4::from_array(lane_raw));
+                        self.simd_svf_stage2[bank].set_params(lane_cutoff, [q2; 4], sr);
+                        self.simd_svf_stage2[bank].process_lp(lp1).to_array()
                     }
                     ApexFilterModel::SvfBp12 => {
-                        let q = 0.707 + reso * 10.0;
-                        v.svf.process(raw, cutoff, q, SvfMode::Bp12, sr) * (2.6 + reso * 3.8)
+                        self.simd_svf_stage1[bank].set_params(lane_cutoff, [q1; 4], sr);
+                        let makeup = F32x4::splat(2.6 + reso * 3.8);
+                        (self.simd_svf_stage1[bank]
+                            .process_bp(F32x4::from_array(lane_raw))
+                            * makeup)
+                            .to_array()
                     }
                     ApexFilterModel::SvfHp12 => {
-                        let q = 0.707 + reso * 10.0;
-                        v.svf.process(raw, cutoff, q, SvfMode::Hp12, sr) * 1.35
+                        self.simd_svf_stage1[bank].set_params(lane_cutoff, [q1; 4], sr);
+                        (self.simd_svf_stage1[bank]
+                            .process_hp(F32x4::from_array(lane_raw))
+                            * F32x4::splat(1.35))
+                            .to_array()
                     }
                     ApexFilterModel::SvfNotch => {
-                        let q = 0.707 + reso * 10.0;
-                        v.svf.process(raw, cutoff, q, SvfMode::Notch, sr)
+                        self.simd_svf_stage1[bank].set_params(lane_cutoff, [q1; 4], sr);
+                        let (lp, _, hp) = self.simd_svf_stage1[bank]
+                            .process_all(F32x4::from_array(lane_raw));
+                        (lp + hp).to_array()
                     }
                 };
 
-                // ADAA2 Tanh Drive + DC Blocker
-                let drive_gain = 1.0 + drive * 5.0;
-                let driven = v.dc.process(v.drive.process(filtered * drive_gain) / drive_gain.sqrt());
+                // Post-filter ADAA2 Drive, DC block, VoiceSleepGate & stereo pan
+                for lane in 0..4usize {
+                    if !lane_active[lane] {
+                        continue;
+                    }
+                    let v_idx = base_v + lane;
+                    let v = &mut self.voices[v_idx];
+                    let driven =
+                        v.dc.process(v.drive.process(lane_filtered[lane] * drive_gain) * inv_drive_sqrt);
 
-                let voice_sig = driven
-                    * amp
-                    * (0.42 + 0.58 * v.velocity)
-                    * (1.0 + v.mpe_pressure * 0.35)
-                    * 0.68;
+                    let voice_sig = driven
+                        * lane_amp[lane]
+                        * (0.42 + 0.58 * v.velocity)
+                        * (1.0 + v.mpe_pressure * 0.35)
+                        * 0.68;
 
-                if v.gate {
-                    v.sleep_gate.wake();
-                } else if !v.sleep_gate.update_sample(voice_sig) {
-                    v.active = false;
-                    continue;
+                    if v.gate {
+                        v.sleep_gate.wake();
+                    } else if !v.sleep_gate.update_sample(voice_sig) {
+                        v.active = false;
+                        continue;
+                    }
+
+                    let pan = (VOICE_PAN_SPREAD[v_idx] * eff_pan_spread).clamp(-1.0, 1.0);
+                    let angle = (pan + 1.0) * 0.25 * PI;
+                    sum_l += voice_sig * angle.cos();
+                    sum_r += voice_sig * angle.sin();
                 }
-
-                let eff_pan_spread = pan_spread.max(0.28);
-                let pan = (VOICE_PAN_SPREAD[v_idx] * eff_pan_spread).clamp(-1.0, 1.0);
-                let angle = (pan + 1.0) * 0.25 * PI;
-                sum_l += voice_sig * angle.cos();
-                sum_r += voice_sig * angle.sin();
             }
 
             // Stereo Plate Reverb
@@ -1682,5 +1756,70 @@ mod tests {
             wide_count >= 12,
             "expected >=12/16 Apex presets with genuine stereo width, got {wide_count}"
         );
+    }
+
+    #[test]
+    fn apex_simd_svf4_matches_scalar_cytomic_svf_within_1e4() {
+        use crate::primitives::{CytomicSvf, SvfMode};
+
+        let sr = 48_000.0_f32;
+        let cutoffs = [340.0_f32, 920.0, 2400.0, 6100.0];
+        let q1 = 2.8_f32;
+        let q2 = 0.7071 + 0.18 * (q1 - 0.7071);
+
+        for mode in [
+            SvfMode::Lp12,
+            SvfMode::Lp24,
+            SvfMode::Bp12,
+            SvfMode::Hp12,
+            SvfMode::Notch,
+        ] {
+            let mut scalar = [CytomicSvf::new(); 4];
+            let mut simd1 = SimdCytomicSvf4::new();
+            let mut simd2 = SimdCytomicSvf4::new();
+            let mut max_err = 0.0_f32;
+
+            crate::tests::assert_zero_allocs("apex_simd_svf4_parity", || {
+                for i in 0..512usize {
+                    let t = i as f32 / sr;
+                    let x = [
+                        (TAU * 130.0 * t).sin(),
+                        (TAU * 277.0 * t).sin(),
+                        (TAU * 611.0 * t).sin(),
+                        (TAU * 1420.0 * t).sin(),
+                    ];
+                    let mut sc_out = [0.0_f32; 4];
+                    for lane in 0..4 {
+                        sc_out[lane] = scalar[lane].process(x[lane], cutoffs[lane], q1, mode, sr);
+                    }
+
+                    simd1.set_params(cutoffs, [q1; 4], sr);
+                    let v0 = F32x4::from_array(x);
+                    let simd_out = match mode {
+                        SvfMode::Lp12 => simd1.process_lp(v0).to_array(),
+                        SvfMode::Lp24 => {
+                            let lp1 = simd1.process_lp(v0);
+                            simd2.set_params(cutoffs, [q2; 4], sr);
+                            simd2.process_lp(lp1).to_array()
+                        }
+                        SvfMode::Bp12 => simd1.process_bp(v0).to_array(),
+                        SvfMode::Hp12 => simd1.process_hp(v0).to_array(),
+                        SvfMode::Notch => {
+                            let (lp, _, hp) = simd1.process_all(v0);
+                            (lp + hp).to_array()
+                        }
+                    };
+
+                    for lane in 0..4 {
+                        max_err = max_err.max((sc_out[lane] - simd_out[lane]).abs());
+                    }
+                }
+            });
+
+            assert!(
+                max_err < 1e-4,
+                "SimdCytomicSvf4 diverged from scalar CytomicSvf on {mode:?}: max_err={max_err}"
+            );
+        }
     }
 }

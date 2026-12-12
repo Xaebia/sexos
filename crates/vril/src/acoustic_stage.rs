@@ -1137,6 +1137,147 @@ impl AcousticStage {
     }
 }
 
+/// Hard passive upper bound on closed-loop sympathetic room-pressure return gain.
+/// Guarantees closed-loop string/cabinet acoustic feedback can never run away.
+pub const MAX_STAGE_LINK_FEEDBACK: f32 = 0.45;
+
+/// Zero-allocation closed-loop 3D Acoustic Stage Link accepting 4-channel 1st-order
+/// spherical harmonic [`Radiator4`] (`[W, X, Y, Z]`, matching PMS/SYMP) and returning
+/// stereo room audio plus a passively guarded `room_pressure_out` (`<= 0.45`) for
+/// sympathetic string bleed or cab-to-string acoustic feedback.
+pub struct AcousticStageLink {
+    stage: AcousticStage,
+    feedback_gain: f32,
+    last_pressure: f32,
+}
+
+impl AcousticStageLink {
+    /// Create a new closed-loop 3D Acoustic Stage Link at sample rate `sr`.
+    pub fn new(sr: f32) -> Self {
+        Self {
+            stage: AcousticStage::new(sr),
+            feedback_gain: 0.35,
+            last_pressure: 0.0,
+        }
+    }
+
+    /// Set the closed-loop room-pressure return gain, strictly clamped to
+    /// `0.0..=MAX_STAGE_LINK_FEEDBACK` (`<= 0.45`) for unconditional passivity.
+    #[inline]
+    pub fn set_feedback_gain(&mut self, gain: f32) {
+        self.feedback_gain = if gain.is_finite() {
+            gain.clamp(0.0, MAX_STAGE_LINK_FEEDBACK)
+        } else {
+            0.0
+        };
+    }
+
+    /// Active clamped closed-loop feedback gain (`0.0..=0.45`).
+    #[inline]
+    pub fn feedback_gain(&self) -> f32 {
+        self.feedback_gain
+    }
+
+    #[inline]
+    pub fn set_room(&mut self, room: RoomGeometry) {
+        self.stage.set_room(room);
+    }
+
+    #[inline]
+    pub fn set_source_pose(&mut self, pose: StagePose) {
+        self.stage.set_source_pose(pose);
+    }
+
+    #[inline]
+    pub fn set_mic_array(&mut self, kind: MicArrayKind, x: f32, y: f32, z: f32) {
+        self.stage.set_mic_array(kind, x, y, z);
+    }
+
+    #[inline]
+    pub fn stage(&self) -> &AcousticStage {
+        &self.stage
+    }
+
+    #[inline]
+    pub fn stage_mut(&mut self) -> &mut AcousticStage {
+        &mut self.stage
+    }
+
+    #[inline]
+    pub fn last_room_pressure(&self) -> f32 {
+        self.last_pressure
+    }
+
+    pub fn reset(&mut self) {
+        self.stage.reset();
+        self.last_pressure = 0.0;
+    }
+
+    /// Zero-allocation single-sample 4-channel multipole tick returning
+    /// `(out_l, out_r, room_pressure_out)` with passive `<= 0.45` feedback bounding.
+    #[inline]
+    pub fn tick(&mut self, rad: Radiator4) -> (f32, f32, f32) {
+        let (l, r, raw_p) = self.stage.process_radiator_sample(rad);
+        let g = self.feedback_gain.clamp(0.0, MAX_STAGE_LINK_FEEDBACK);
+        let guarded_p = if g <= 0.0 {
+            0.0
+        } else {
+            flush_denormal(g * crate::dsp::fast_tanh(raw_p))
+        };
+        self.last_pressure = guarded_p;
+        (l, r, guarded_p)
+    }
+
+    /// Zero-allocation block processing of 4-channel `(W, X, Y, Z)` spherical harmonic
+    /// radiator buffers into stereo `(out_l, out_r)` and guarded `room_pressure_out`.
+    pub fn process(
+        &mut self,
+        w: &[f32],
+        x: &[f32],
+        y: &[f32],
+        z: &[f32],
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        room_pressure_out: &mut [f32],
+    ) {
+        let n = w
+            .len()
+            .min(x.len())
+            .min(y.len())
+            .min(z.len())
+            .min(out_l.len())
+            .min(out_r.len())
+            .min(room_pressure_out.len());
+        for i in 0..n {
+            let (l, r, p) = self.tick(Radiator4::new(w[i], x[i], y[i], z[i]));
+            out_l[i] = l;
+            out_r[i] = r;
+            room_pressure_out[i] = p;
+        }
+    }
+
+    /// Zero-allocation block processing of packed [`Radiator4`] frames.
+    pub fn process_frames(
+        &mut self,
+        rads: &[Radiator4],
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        room_pressure_out: &mut [f32],
+    ) {
+        let n = rads
+            .len()
+            .min(out_l.len())
+            .min(out_r.len())
+            .min(room_pressure_out.len());
+        for i in 0..n {
+            let (l, r, p) = self.tick(rads[i]);
+            out_l[i] = l;
+            out_r[i] = r;
+            room_pressure_out[i] = p;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1245,5 +1386,86 @@ mod tests {
                 assert!(l.iter().chain(r.iter()).all(|x| x.is_finite()));
             }
         }
+    }
+
+    #[test]
+    fn acoustic_stage_link_dipole_imaging_and_closed_loop_stability() {
+        let sr = 48_000.0_f32;
+        let mut link = AcousticStageLink::new(sr);
+        link.set_room(RoomGeometry::warm_chamber());
+        link.set_source_pose(StagePose {
+            x: 2.5,
+            y: -1.4, // off-axis left
+            z: 1.2,
+            yaw: 0.35,
+            endpin_coupling: 0.5,
+        });
+        link.set_mic_array(MicArrayKind::Ortf, 5.2, 0.0, 2.0);
+
+        // Passive feedback guard strictly clamps excessive requests to <= 0.45
+        link.set_feedback_gain(5.0);
+        assert!((link.feedback_gain() - MAX_STAGE_LINK_FEEDBACK).abs() < 1e-6);
+
+        // 1. Dipole / cardioid Radiator4 produces distinct L vs R stereo imaging
+        let mut w = [0.0_f32; 512];
+        let mut x = [0.0_f32; 512];
+        let mut y = [0.0_f32; 512];
+        let mut z = [0.0_f32; 512];
+        let mut out_l = [0.0_f32; 512];
+        let mut out_r = [0.0_f32; 512];
+        let mut press = [0.0_f32; 512];
+        for i in 0..512 {
+            let s = 0.5 * (2.0 * core::f32::consts::PI * 440.0 * i as f32 / sr).sin();
+            w[i] = s * 0.5;
+            x[i] = s * 0.6;
+            y[i] = s * 0.8; // strong lateral dipole component
+            z[i] = s * 0.2;
+        }
+        link.process(&w, &x, &y, &z, &mut out_l, &mut out_r, &mut press);
+        let diff_rms = (out_l
+            .iter()
+            .zip(out_r.iter())
+            .map(|(l, r)| (l - r) * (l - r))
+            .sum::<f32>()
+            / 512.0)
+            .sqrt();
+        assert!(
+            diff_rms > 0.01,
+            "expected distinct stereo imaging for off-axis dipole Radiator4, got diff_rms={diff_rms}"
+        );
+
+        // 2. Closed-loop sympathetic feedback over 10,000 samples stays non-zero, finite,
+        //    strictly bounded (<= 0.45), and never runs away!
+        link.reset();
+        let mut fb_p = 0.0_f32;
+        let mut peak_p = 0.0_f32;
+        let mut peak_audio = 0.0_f32;
+        let mut tail_p = 0.0_f32;
+        for i in 0..10_000usize {
+            let excite = if i < 64 {
+                0.8 * (2.0 * core::f32::consts::PI * 220.0 * i as f32 / sr).sin()
+            } else {
+                0.0
+            };
+            let rad = Radiator4::new(excite + fb_p, excite * 0.5, excite * 0.3, excite * 0.2);
+            let (l, r, p) = link.tick(rad);
+            assert!(l.is_finite() && r.is_finite() && p.is_finite());
+            fb_p = p;
+            peak_p = peak_p.max(p.abs());
+            peak_audio = peak_audio.max(l.abs()).max(r.abs());
+            if i >= 9_000 {
+                tail_p = tail_p.max(p.abs());
+            }
+        }
+        assert!(peak_p > 1e-4, "expected non-zero room_pressure_out, got {peak_p}");
+        assert!(
+            peak_p <= MAX_STAGE_LINK_FEEDBACK + 1e-5,
+            "room_pressure_out exceeded passive guard: {peak_p}"
+        );
+        assert!(peak_audio < 4.0, "closed-loop audio exceeded safe bound: {peak_audio}");
+        assert!(
+            tail_p < peak_p,
+            "closed-loop feedback should decay passively instead of running away (tail={tail_p}, peak={peak_p})"
+        );
     }
 }

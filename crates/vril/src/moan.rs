@@ -4,7 +4,9 @@
 //! matching `prowave_engine::BlockEffect` so VRIL can be mounted directly as a
 //! native insert effect inside Moan.
 
-use crate::acoustic_stage::{AcousticStage, MicArrayKind, Radiator4, RoomGeometry, StagePose};
+use crate::acoustic_stage::{
+    AcousticStage, AcousticStageLink, MicArrayKind, Radiator4, RoomGeometry, StagePose,
+};
 use crate::chain::VolkerChain;
 use crate::dsp::SyncDivision;
 use crate::ir::IrInfo;
@@ -130,7 +132,7 @@ pub const MOAN_NUM_PARAMS: usize = 24;
 /// plus an optional physical 3D [`AcousticStage`] for PMS/SYMP multipole strings.
 pub struct VrilMoanEffect {
     chain: VolkerChain,
-    stage: AcousticStage,
+    stage_link: AcousticStageLink,
     stage_enabled: bool,
     voice_rack: VoiceRack,
     voice_rack_enabled: bool,
@@ -150,7 +152,7 @@ impl VrilMoanEffect {
         voice_preset.apply_to(&mut voice_rack);
         Self {
             chain: VolkerChain::new(sr),
-            stage: AcousticStage::new(sr),
+            stage_link: AcousticStageLink::new(sr),
             stage_enabled: false,
             voice_rack,
             voice_rack_enabled: false,
@@ -356,7 +358,7 @@ impl VrilMoanEffect {
     /// Reset all DSP delay lines, envelopes, and filter states.
     pub fn reset(&mut self) {
         self.chain.reset();
-        self.stage.reset();
+        self.stage_link.reset();
         self.voice_rack.reset();
     }
 
@@ -373,14 +375,20 @@ impl VrilMoanEffect {
         mic: MicArrayKind,
         mic_xyz: [f32; 3],
     ) {
-        self.stage.set_room(room);
-        self.stage.set_source_pose(pose);
-        self.stage.set_mic_array(mic, mic_xyz[0], mic_xyz[1], mic_xyz[2]);
+        self.stage_link.set_room(room);
+        self.stage_link.set_source_pose(pose);
+        self.stage_link.set_mic_array(mic, mic_xyz[0], mic_xyz[1], mic_xyz[2]);
+    }
+
+    /// Set the closed-loop room-pressure return gain on [`AcousticStageLink`] (clamped `<= 0.45`).
+    #[inline]
+    pub fn set_stage_feedback_gain(&mut self, gain: f32) {
+        self.stage_link.set_feedback_gain(gain);
     }
 
     /// Process a 4-channel `(W, X, Y, Z)` multipole radiator block from PMS or SYMP
-    /// through the 3D [`AcousticStage`] and return the room-pressure bus for
-    /// sympathetic string bleed or cab-to-string acoustic feedback.
+    /// through the closed-loop [`AcousticStageLink`] and return the guarded room-pressure bus
+    /// (`<= 0.45`) for sympathetic string bleed or cab-to-string acoustic feedback.
     pub fn process_radiator(
         &mut self,
         w: &[f32],
@@ -391,8 +399,13 @@ impl VrilMoanEffect {
         out_r: &mut [f32],
         room_pressure_out: Option<&mut [f32]>,
     ) {
-        self.stage
-            .process_radiator_block(w, x, y, z, out_l, out_r, room_pressure_out);
+        if let Some(p_out) = room_pressure_out {
+            self.stage_link.process(w, x, y, z, out_l, out_r, p_out);
+        } else {
+            self.stage_link
+                .stage_mut()
+                .process_radiator_block(w, x, y, z, out_l, out_r, None);
+        }
         if self.stage_enabled {
             let n = out_l.len().min(out_r.len());
             let mut offset = 0;
@@ -407,22 +420,34 @@ impl VrilMoanEffect {
         }
     }
 
+    /// Immutable access to the closed-loop [`AcousticStageLink`].
+    #[inline]
+    pub fn stage_link(&self) -> &AcousticStageLink {
+        &self.stage_link
+    }
+
+    /// Mutable access to the closed-loop [`AcousticStageLink`].
+    #[inline]
+    pub fn stage_link_mut(&mut self) -> &mut AcousticStageLink {
+        &mut self.stage_link
+    }
+
     /// Immutable access to the underlying 3D [`AcousticStage`].
     #[inline]
     pub fn stage(&self) -> &AcousticStage {
-        &self.stage
+        self.stage_link.stage()
     }
 
     /// Mutable access to the underlying 3D [`AcousticStage`].
     #[inline]
     pub fn stage_mut(&mut self) -> &mut AcousticStage {
-        &mut self.stage
+        self.stage_link.stage_mut()
     }
 
     /// Convenience helper for single-sample multipole testing/integration.
     #[inline]
     pub fn tick_radiator(&mut self, rad: Radiator4) -> (f32, f32, f32) {
-        self.stage.process_radiator_sample(rad)
+        self.stage_link.tick(rad)
     }
 
     /// Load one of VRIL's curated studio presets by index.
@@ -641,5 +666,29 @@ mod tests {
         // Disabling VoiceRack drops latency back to 0
         fx.set_voice_rack_enabled(false);
         assert_eq!(fx.latency_samples(), 0);
+    }
+
+    #[test]
+    fn moan_effect_acoustic_stage_link_closed_loop() {
+        let sr = 48_000.0_f32;
+        let mut fx = VrilMoanEffect::new(sr);
+        fx.set_stage_feedback_gain(1.5); // clamps to 0.45
+        assert!(fx.stage_link().feedback_gain() <= crate::acoustic_stage::MAX_STAGE_LINK_FEEDBACK);
+
+        let mut w = [0.0_f32; MOAN_PLUGIN_BLOCK];
+        let mut x = [0.0_f32; MOAN_PLUGIN_BLOCK];
+        let mut y = [0.0_f32; MOAN_PLUGIN_BLOCK];
+        let mut z = [0.0_f32; MOAN_PLUGIN_BLOCK];
+        let mut out_l = [0.0_f32; MOAN_PLUGIN_BLOCK];
+        let mut out_r = [0.0_f32; MOAN_PLUGIN_BLOCK];
+        let mut press = [0.0_f32; MOAN_PLUGIN_BLOCK];
+        w[0] = 0.9;
+        x[0] = 0.4;
+        y[0] = 0.6;
+        z[0] = 0.2;
+        fx.process_radiator(&w, &x, &y, &z, &mut out_l, &mut out_r, Some(&mut press));
+        assert!(out_l.iter().all(|v| v.is_finite()));
+        assert!(out_r.iter().all(|v| v.is_finite()));
+        assert!(press.iter().all(|v| v.is_finite() && v.abs() <= 0.45 + 1e-5));
     }
 }

@@ -18,9 +18,9 @@ use core::f32::consts::TAU;
 
 use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument, TuningTable};
 
-use crate::primitives::{Adaa1Tanh, Adaa2Tanh, CytomicSvf, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
+use crate::primitives::{Adaa1Tanh, Adaa2Tanh, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
 use crate::rng::DetRng;
-use crate::simd_core::VoiceSleepGate;
+use crate::simd_core::{F32x4, SimdCytomicSvf4, VoiceSleepGate};
 use crate::smoother::Smoother;
 use crate::space::soft_limit;
 
@@ -781,8 +781,6 @@ struct WtVoice {
     sub_osc: PolyBlepOsc,
     amp_env: Adsr,
     mod_env: Adsr,
-    svf_l: CytomicSvf,
-    svf_r: CytomicSvf,
     pre_drive_l: Adaa2Tanh,
     pre_drive_r: Adaa2Tanh,
     drive_l: Adaa2Tanh,
@@ -809,8 +807,6 @@ impl WtVoice {
             sub_osc: PolyBlepOsc::new(),
             amp_env: Adsr::new(),
             mod_env: Adsr::new(),
-            svf_l: CytomicSvf::new(),
-            svf_r: CytomicSvf::new(),
             pre_drive_l: Adaa2Tanh::new(),
             pre_drive_r: Adaa2Tanh::new(),
             drive_l: Adaa2Tanh::new(),
@@ -841,8 +837,6 @@ impl WtVoice {
         self.sub_osc.reset();
         self.amp_env.reset();
         self.mod_env.reset();
-        self.svf_l.clear();
-        self.svf_r.clear();
         self.pre_drive_l.clear();
         self.pre_drive_r.clear();
         self.drive_l.clear();
@@ -999,6 +993,11 @@ pub struct SympWaveEngine {
     preset: WavePreset,
     tables: [Wavetable; 4],
     voices: [WtVoice; MAX_VOICES],
+    /// Two lockstep 4-wide stereo SIMD Cytomic ZDF-SVF banks (stage 1 + cascaded stage 2 for Lp24).
+    simd_svf_l_s1: [SimdCytomicSvf4; 2],
+    simd_svf_l_s2: [SimdCytomicSvf4; 2],
+    simd_svf_r_s1: [SimdCytomicSvf4; 2],
+    simd_svf_r_s2: [SimdCytomicSvf4; 2],
     voice_age_counter: u64,
     rng: DetRng,
     lfo_phase: f32,
@@ -1028,6 +1027,10 @@ impl SympWaveEngine {
             preset,
             tables,
             voices,
+            simd_svf_l_s1: [SimdCytomicSvf4::new(); 2],
+            simd_svf_l_s2: [SimdCytomicSvf4::new(); 2],
+            simd_svf_r_s1: [SimdCytomicSvf4::new(); 2],
+            simd_svf_r_s2: [SimdCytomicSvf4::new(); 2],
             voice_age_counter: 0,
             rng: DetRng::new(0x5754_5359_4D50_0001),
             lfo_phase: 0.0,
@@ -1057,6 +1060,12 @@ impl SympWaveEngine {
     pub fn reset(&mut self) {
         for v in &mut self.voices {
             v.reset();
+        }
+        for b in 0..2 {
+            self.simd_svf_l_s1[b].clear();
+            self.simd_svf_l_s2[b].clear();
+            self.simd_svf_r_s1[b].clear();
+            self.simd_svf_r_s2[b].clear();
         }
         self.lfo_phase = 0.0;
         self.pitch_bend_semi = 0.0;
@@ -1237,126 +1246,207 @@ impl SympWaveEngine {
 
             let mut mix_l = 0.0_f32;
             let mut mix_r = 0.0_f32;
+            let inv_drive_sqrt = 1.0 / drive.sqrt();
+            let q1 = self.preset.resonance.clamp(0.5, 18.0);
+            let q2 = 0.7071 + 0.18 * (q1 - 0.7071).max(0.0);
+            let bp_makeup = if self.preset.filter_mode == SvfMode::Bp12 { 1.65 } else { 1.0 };
 
-            for (v_idx, v) in self.voices.iter_mut().enumerate() {
-                if !v.active || v.sleep_gate.is_asleep() {
-                    v.active = false;
+            // Process 8 voices as 2 lockstep 4-wide stereo SIMD banks (skipping completely asleep banks).
+            for bank in 0..2usize {
+                let base_v = bank * 4;
+                let bank_has_active = (0..4).any(|lane| {
+                    let v = &self.voices[base_v + lane];
+                    v.active && !v.sleep_gate.is_asleep()
+                });
+                if !bank_has_active {
+                    for lane in 0..4 {
+                        self.voices[base_v + lane].active = false;
+                    }
                     continue;
                 }
-                let amp = v.amp_env.next(self.preset.amp_adsr, self.sample_rate);
-                let menv = v.mod_env.next(self.preset.mod_adsr, self.sample_rate);
-                if !v.amp_env.is_active() {
-                    v.active = false;
-                    v.sleep_gate.sleep_now();
-                    continue;
-                }
 
-                let tuned_hz = self.tuning.note_to_hz(v.note);
-                let bend_semi = self.pitch_bend_semi + v.mpe_pitch_offset;
-                let base_freq = if bend_semi.abs() > 1e-6 {
-                    tuned_hz * 2.0_f32.powf(bend_semi / 12.0)
-                } else {
-                    tuned_hz
-                };
-                let v_pos_a = (pos_a + v.mpe_timbre * 0.5).clamp(0.0, 1.0);
-                let v_pos_b = (pos_b + v.mpe_timbre * 0.5).clamp(0.0, 1.0);
+                let mut lane_active = [false; 4];
+                let mut lane_amp = [0.0_f32; 4];
+                let mut lane_pre_l = [0.0_f32; 4];
+                let mut lane_pre_r = [0.0_f32; 4];
+                let mut lane_fc = [1000.0_f32; 4];
+                let mut any_lane_active = false;
 
-                let mut vl = 0.0_f32;
-                let mut vr = 0.0_f32;
-
-                for u in 0..unison_n {
-                    let spread_pos = if unison_n == 1 {
-                        0.0
-                    } else {
-                        (u as f32 / (unison_n - 1) as f32) * 2.0 - 1.0
-                    };
-                    let detune_semi = (spread_pos * self.preset.unison_detune_cents) / 100.0;
-                    let freq_a = if detune_semi.abs() > 1e-6 {
-                        base_freq * 2.0_f32.powf(detune_semi / 12.0)
-                    } else {
-                        base_freq
-                    };
-                    let semi_b_off = self.preset.semi_b - detune_semi * 0.7;
-                    let freq_b = if semi_b_off.abs() > 1e-6 {
-                        base_freq * 2.0_f32.powf(semi_b_off / 12.0)
-                    } else {
-                        base_freq
-                    };
-                    let dt_a = (freq_a / self.sample_rate).clamp(1e-6, 0.47);
-                    let dt_b = (freq_b / self.sample_rate).clamp(1e-6, 0.47);
-
-                    let sb = self.tables[self.preset.table_b as usize].read(v.phase_b[u], v_pos_b, dt_b);
-                    let (wp_a, speed_mul) = Self::warp_phase(
-                        v.phase_a[u],
-                        self.preset.warp_mode,
-                        self.preset.warp_amount,
-                        sb,
-                    );
-                    let mut sa = self.tables[self.preset.table_a as usize].read(wp_a, v_pos_a, (dt_a * speed_mul).min(0.47));
-                    if self.preset.warp_mode == WarpMode::WindowedSync {
-                        // Hann window removes hard-sync edge aliasing
-                        sa *= 0.5 * (1.0 - (v.phase_a[u] * TAU).cos());
-                    }
-
-                    v.phase_a[u] += dt_a;
-                    if v.phase_a[u] >= 1.0 {
-                        v.phase_a[u] -= 1.0;
-                    }
-                    v.phase_b[u] += dt_b;
-                    if v.phase_b[u] >= 1.0 {
-                        v.phase_b[u] -= 1.0;
-                    }
-
-                    let osc_sum = (sa * self.preset.level_a + sb * self.preset.level_b) * unison_gain;
-                    let pan = spread_pos * self.preset.unison_spread;
-                    let gl = (0.5 * (1.0 - pan)).sqrt();
-                    let gr = (0.5 * (1.0 + pan)).sqrt();
-                    vl += osc_sum * gl;
-                    vr += osc_sum * gr;
-                }
-
-                // Band-limited PolyBLEP Sub Oscillator (-1 octave) with subtle weight floor
-                let eff_sub = (self.preset.sub_level + 0.08).min(1.0);
-                let sub = v.sub_osc.next_sine(base_freq * 0.5, self.sample_rate) * eff_sub;
-                vl += sub * 0.707;
-                vr += sub * 0.707;
-
-                // Pre-filter ADAA2 analog mixer warmth before Cytomic ZDF-SVF
-                let pre_l = v.pre_drive_l.process(vl * 1.28) * 0.86;
-                let pre_r = v.pre_drive_r.process(vr * 1.28) * 0.86;
-
-                // Per-voice Cytomic ZDF-SVF + ADAA2 tanh Drive + SR-invariant DC Blocker
-                let mpe_cut_mul = if v.mpe_pressure > 1e-6 || v.mpe_timbre.abs() > 1e-6 {
-                    2.0_f32.powf(v.mpe_pressure * 1.5 + v.mpe_timbre * 1.0)
-                } else {
-                    1.0
-                };
-                let fc = ((base_cutoff + menv * self.preset.env_to_cutoff * v.velocity) * mpe_cut_mul)
-                    .clamp(30.0, self.sample_rate * 0.42);
-                let bp_makeup = if self.preset.filter_mode == SvfMode::Bp12 { 1.65 } else { 1.0 };
-                let fl = v.svf_l.process(pre_l, fc, self.preset.resonance, self.preset.filter_mode, self.sample_rate) * bp_makeup;
-                let fr = v.svf_r.process(pre_r, fc, self.preset.resonance, self.preset.filter_mode, self.sample_rate) * bp_makeup;
-
-                let dl = v.dc_l.process(v.drive_l.process(fl * drive) / drive.sqrt());
-                let dr = v.dc_r.process(v.drive_r.process(fr * drive) / drive.sqrt());
-
-                let g = amp * v.velocity * (1.0 + v.mpe_pressure * 0.35) * 0.62;
-                let v_pan = VOICE_PAN[v_idx];
-                let vl_out = dl * g * (1.0 - v_pan * 0.35);
-                let vr_out = dr * g * (1.0 + v_pan * 0.35);
-                let voice_peak = vl_out.abs().max(vr_out.abs());
-                if v.amp_env.stage == 1 {
-                    v.sleep_gate.wake();
-                } else if v.amp_env.stage == 4 || amp <= 1e-4 {
-                    if !v.sleep_gate.update_sample(voice_peak) {
+                for lane in 0..4usize {
+                    let v_idx = base_v + lane;
+                    let v = &mut self.voices[v_idx];
+                    if !v.active || v.sleep_gate.is_asleep() {
                         v.active = false;
                         continue;
                     }
-                } else if voice_peak > v.sleep_gate.threshold() {
-                    v.sleep_gate.wake();
+                    let amp = v.amp_env.next(self.preset.amp_adsr, self.sample_rate);
+                    let menv = v.mod_env.next(self.preset.mod_adsr, self.sample_rate);
+                    if !v.amp_env.is_active() {
+                        v.active = false;
+                        v.sleep_gate.sleep_now();
+                        continue;
+                    }
+
+                    lane_active[lane] = true;
+                    lane_amp[lane] = amp;
+                    any_lane_active = true;
+
+                    let tuned_hz = self.tuning.note_to_hz(v.note);
+                    let bend_semi = self.pitch_bend_semi + v.mpe_pitch_offset;
+                    let base_freq = if bend_semi.abs() > 1e-6 {
+                        tuned_hz * 2.0_f32.powf(bend_semi / 12.0)
+                    } else {
+                        tuned_hz
+                    };
+                    let v_pos_a = (pos_a + v.mpe_timbre * 0.5).clamp(0.0, 1.0);
+                    let v_pos_b = (pos_b + v.mpe_timbre * 0.5).clamp(0.0, 1.0);
+
+                    let mut vl = 0.0_f32;
+                    let mut vr = 0.0_f32;
+
+                    for u in 0..unison_n {
+                        let spread_pos = if unison_n == 1 {
+                            0.0
+                        } else {
+                            (u as f32 / (unison_n - 1) as f32) * 2.0 - 1.0
+                        };
+                        let detune_semi = (spread_pos * self.preset.unison_detune_cents) / 100.0;
+                        let freq_a = if detune_semi.abs() > 1e-6 {
+                            base_freq * 2.0_f32.powf(detune_semi / 12.0)
+                        } else {
+                            base_freq
+                        };
+                        let semi_b_off = self.preset.semi_b - detune_semi * 0.7;
+                        let freq_b = if semi_b_off.abs() > 1e-6 {
+                            base_freq * 2.0_f32.powf(semi_b_off / 12.0)
+                        } else {
+                            base_freq
+                        };
+                        let dt_a = (freq_a / self.sample_rate).clamp(1e-6, 0.47);
+                        let dt_b = (freq_b / self.sample_rate).clamp(1e-6, 0.47);
+
+                        let sb = self.tables[self.preset.table_b as usize].read(v.phase_b[u], v_pos_b, dt_b);
+                        let (wp_a, speed_mul) = Self::warp_phase(
+                            v.phase_a[u],
+                            self.preset.warp_mode,
+                            self.preset.warp_amount,
+                            sb,
+                        );
+                        let mut sa = self.tables[self.preset.table_a as usize]
+                            .read(wp_a, v_pos_a, (dt_a * speed_mul).min(0.47));
+                        if self.preset.warp_mode == WarpMode::WindowedSync {
+                            // Hann window removes hard-sync edge aliasing
+                            sa *= 0.5 * (1.0 - (v.phase_a[u] * TAU).cos());
+                        }
+
+                        v.phase_a[u] += dt_a;
+                        if v.phase_a[u] >= 1.0 {
+                            v.phase_a[u] -= 1.0;
+                        }
+                        v.phase_b[u] += dt_b;
+                        if v.phase_b[u] >= 1.0 {
+                            v.phase_b[u] -= 1.0;
+                        }
+
+                        let osc_sum = (sa * self.preset.level_a + sb * self.preset.level_b) * unison_gain;
+                        let pan = spread_pos * self.preset.unison_spread;
+                        let gl = (0.5 * (1.0 - pan)).sqrt();
+                        let gr = (0.5 * (1.0 + pan)).sqrt();
+                        vl += osc_sum * gl;
+                        vr += osc_sum * gr;
+                    }
+
+                    // Band-limited PolyBLEP Sub Oscillator (-1 octave) with subtle weight floor
+                    let eff_sub = (self.preset.sub_level + 0.08).min(1.0);
+                    let sub = v.sub_osc.next_sine(base_freq * 0.5, self.sample_rate) * eff_sub;
+                    vl += sub * 0.707;
+                    vr += sub * 0.707;
+
+                    // Pre-filter ADAA2 analog mixer warmth before Cytomic ZDF-SVF
+                    lane_pre_l[lane] = v.pre_drive_l.process(vl * 1.28) * 0.86;
+                    lane_pre_r[lane] = v.pre_drive_r.process(vr * 1.28) * 0.86;
+
+                    let mpe_cut_mul = if v.mpe_pressure > 1e-6 || v.mpe_timbre.abs() > 1e-6 {
+                        2.0_f32.powf(v.mpe_pressure * 1.5 + v.mpe_timbre * 1.0)
+                    } else {
+                        1.0
+                    };
+                    lane_fc[lane] =
+                        ((base_cutoff + menv * self.preset.env_to_cutoff * v.velocity) * mpe_cut_mul)
+                            .clamp(30.0, self.sample_rate * 0.42);
                 }
-                mix_l += vl_out;
-                mix_r += vr_out;
+
+                if !any_lane_active {
+                    continue;
+                }
+
+                // Lockstep 4-wide stereo SIMD Cytomic ZDF-SVF filter bank
+                let in_l = F32x4::from_array(lane_pre_l);
+                let in_r = F32x4::from_array(lane_pre_r);
+                self.simd_svf_l_s1[bank].set_params(lane_fc, [q1; 4], self.sample_rate);
+                self.simd_svf_r_s1[bank].set_params(lane_fc, [q1; 4], self.sample_rate);
+                let (fl_arr, fr_arr) = match self.preset.filter_mode {
+                    SvfMode::Lp12 => (
+                        self.simd_svf_l_s1[bank].process_lp(in_l).to_array(),
+                        self.simd_svf_r_s1[bank].process_lp(in_r).to_array(),
+                    ),
+                    SvfMode::Lp24 => {
+                        let lp1_l = self.simd_svf_l_s1[bank].process_lp(in_l);
+                        let lp1_r = self.simd_svf_r_s1[bank].process_lp(in_r);
+                        self.simd_svf_l_s2[bank].set_params(lane_fc, [q2; 4], self.sample_rate);
+                        self.simd_svf_r_s2[bank].set_params(lane_fc, [q2; 4], self.sample_rate);
+                        (
+                            self.simd_svf_l_s2[bank].process_lp(lp1_l).to_array(),
+                            self.simd_svf_r_s2[bank].process_lp(lp1_r).to_array(),
+                        )
+                    }
+                    SvfMode::Bp12 => {
+                        let mk = F32x4::splat(bp_makeup);
+                        (
+                            (self.simd_svf_l_s1[bank].process_bp(in_l) * mk).to_array(),
+                            (self.simd_svf_r_s1[bank].process_bp(in_r) * mk).to_array(),
+                        )
+                    }
+                    SvfMode::Hp12 => (
+                        self.simd_svf_l_s1[bank].process_hp(in_l).to_array(),
+                        self.simd_svf_r_s1[bank].process_hp(in_r).to_array(),
+                    ),
+                    SvfMode::Notch => {
+                        let (ll, _, hl) = self.simd_svf_l_s1[bank].process_all(in_l);
+                        let (lr, _, hr) = self.simd_svf_r_s1[bank].process_all(in_r);
+                        ((ll + hl).to_array(), (lr + hr).to_array())
+                    }
+                };
+
+                // Post-filter ADAA2 drive, DC blocker, VoiceSleepGate & stereo pan
+                for lane in 0..4usize {
+                    if !lane_active[lane] {
+                        continue;
+                    }
+                    let v_idx = base_v + lane;
+                    let v = &mut self.voices[v_idx];
+                    let amp = lane_amp[lane];
+                    let dl = v.dc_l.process(v.drive_l.process(fl_arr[lane] * drive) * inv_drive_sqrt);
+                    let dr = v.dc_r.process(v.drive_r.process(fr_arr[lane] * drive) * inv_drive_sqrt);
+
+                    let g = amp * v.velocity * (1.0 + v.mpe_pressure * 0.35) * 0.62;
+                    let v_pan = VOICE_PAN[v_idx];
+                    let vl_out = dl * g * (1.0 - v_pan * 0.35);
+                    let vr_out = dr * g * (1.0 + v_pan * 0.35);
+                    let voice_peak = vl_out.abs().max(vr_out.abs());
+                    if v.amp_env.stage == 1 {
+                        v.sleep_gate.wake();
+                    } else if v.amp_env.stage == 4 || amp <= 1e-4 {
+                        if !v.sleep_gate.update_sample(voice_peak) {
+                            v.active = false;
+                            continue;
+                        }
+                    } else if voice_peak > v.sleep_gate.threshold() {
+                        v.sleep_gate.wake();
+                    }
+                    mix_l += vl_out;
+                    mix_r += vr_out;
+                }
             }
 
             let (fx_l, fx_r) = self.fx.process(
@@ -1938,5 +2028,70 @@ mod tests {
             wide_count >= 10,
             "expected >=10/12 Wave factory presets with genuine stereo width, got {wide_count}"
         );
+    }
+
+    #[test]
+    fn wave_simd_svf4_matches_scalar_cytomic_svf_within_1e4() {
+        use crate::primitives::CytomicSvf;
+
+        let sr = 48_000.0_f32;
+        let cutoffs = [280.0_f32, 840.0, 2100.0, 5600.0];
+        let q1 = 2.4_f32;
+        let q2 = 0.7071 + 0.18 * (q1 - 0.7071);
+
+        for mode in [
+            SvfMode::Lp12,
+            SvfMode::Lp24,
+            SvfMode::Bp12,
+            SvfMode::Hp12,
+            SvfMode::Notch,
+        ] {
+            let mut scalar = [CytomicSvf::new(); 4];
+            let mut simd1 = SimdCytomicSvf4::new();
+            let mut simd2 = SimdCytomicSvf4::new();
+            let mut max_err = 0.0_f32;
+
+            crate::tests::assert_zero_allocs("wave_simd_svf4_parity", || {
+                for i in 0..512usize {
+                    let t = i as f32 / sr;
+                    let x = [
+                        (TAU * 110.0 * t).sin(),
+                        (TAU * 261.6 * t).sin(),
+                        (TAU * 587.3 * t).sin(),
+                        (TAU * 1318.5 * t).sin(),
+                    ];
+                    let mut sc_out = [0.0_f32; 4];
+                    for lane in 0..4 {
+                        sc_out[lane] = scalar[lane].process(x[lane], cutoffs[lane], q1, mode, sr);
+                    }
+
+                    simd1.set_params(cutoffs, [q1; 4], sr);
+                    let v0 = F32x4::from_array(x);
+                    let simd_out = match mode {
+                        SvfMode::Lp12 => simd1.process_lp(v0).to_array(),
+                        SvfMode::Lp24 => {
+                            let lp1 = simd1.process_lp(v0);
+                            simd2.set_params(cutoffs, [q2; 4], sr);
+                            simd2.process_lp(lp1).to_array()
+                        }
+                        SvfMode::Bp12 => simd1.process_bp(v0).to_array(),
+                        SvfMode::Hp12 => simd1.process_hp(v0).to_array(),
+                        SvfMode::Notch => {
+                            let (lp, _, hp) = simd1.process_all(v0);
+                            (lp + hp).to_array()
+                        }
+                    };
+
+                    for lane in 0..4 {
+                        max_err = max_err.max((sc_out[lane] - simd_out[lane]).abs());
+                    }
+                }
+            });
+
+            assert!(
+                max_err < 1e-4,
+                "SimdCytomicSvf4 diverged from scalar CytomicSvf on {mode:?}: max_err={max_err}"
+            );
+        }
     }
 }
