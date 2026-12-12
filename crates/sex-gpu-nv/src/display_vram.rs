@@ -8,7 +8,8 @@ use crate::Error;
 
 pub const INSTANCE_SIZE: u64 = 65536;
 pub const COPY_BATCH_BYTES: u64 = 8 * 4096;
-pub const GR_CONTEXT_SLOTS: usize = 32;
+// Golden set (~12) + fixture child (3) + 8 program slots x 3 extents.
+pub const GR_CONTEXT_SLOTS: usize = 48;
 
 // The ONN R535 second-stage stream binds C67E A8R8G8B8 (format 0xcf).
 // Every visible pixel must carry opaque alpha, including the black bar.
@@ -343,7 +344,7 @@ impl<'a> HostVramEpoch<'a> {
 
 /// Service-owned slot. A successful reservation stays occupied when callers
 /// drop their borrow or a subsequent registration RPC fails.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DisplayVram {
     instance: Option<DisplayInstance>,
     copy_batch: Option<Range>,
@@ -356,6 +357,14 @@ pub struct DisplayVram {
     sync: Option<crate::display_notifier::SyncPage>,
     crc: Option<crate::display_crc::CrcPage>,
     identity_luts: Option<Range>,
+}
+
+impl Default for DisplayVram {
+    fn default() -> Self {
+        Self { instance: None, copy_batch: None, gr_context: [None; GR_CONTEXT_SLOTS],
+            scanout: None, second_scanout: None, third_scanout: None, sync: None,
+            crc: None, identity_luts: None }
+    }
 }
 
 impl DisplayVram {
