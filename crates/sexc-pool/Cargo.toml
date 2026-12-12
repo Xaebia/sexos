@@ -1,0 +1,9 @@
+[package]
+name = "sexc-pool"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "SexOS resident SASOS compiler worker pool: PKU-isolated 2 MiB huge-page bump arenas, zero-copy content-addressed .rmeta/source slab, and pipelined DAG scheduler"
+
+[lib]
+path = "src/lib.rs"

@@ -19,10 +19,128 @@ static mut LAST_IMAGE: Option<([u64; 2], u32, u64)> = None;
 /// `requester`: the program Shell starts a ticket for, 0 for Spindle.
 /// The system terminal (apps/term, `/bin/spindle`): see `try_load`.
 const TERMINAL: &[u8] = b"spindle";
+/// Program starts the Shell asked for so far (`launcher_present` notes what the machine
+/// has once after each).
+static mut STARTS: u32 = 0;
+pub(crate) fn starts() -> u32 { unsafe { STARTS } }
+static mut PERM_BUF: [u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES] = [0; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+static mut PERM_OUT_BUF: [u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES] = [0; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+
+fn live_net_override(name: [u64; 2]) -> Option<bool> {
+    let mut bytes = [0u8; store::NAME_BYTES];
+    bytes[..8].copy_from_slice(&name[0].to_le_bytes());
+    bytes[8..].copy_from_slice(&name[1].to_le_bytes());
+    let len = bytes.iter().position(|b| *b == 0).unwrap_or(store::NAME_BYTES);
+    let prog = core::str::from_utf8(&bytes[..len]).ok()?;
+    let cfg_buf = unsafe { &mut *core::ptr::addr_of_mut!(PERM_BUF) };
+    let n = crate::fs_service::read_own(sex_pdx::app_permissions::CONFIG_PATH, cfg_buf)?;
+    let table = sex_pdx::app_permissions::PermissionTable::parse(&cfg_buf[..n]);
+    let ov = table.override_of(prog).and_then(|e| e.net);
+    if let Some(allow) = ov {
+        sex_pdx::serial_record!("[files.rights.network] program={} override={}", prog, allow as u8);
+    }
+    ov
+}
+
+/// Handles Shell's `sex_pdx::app_permissions::OP` request (query, set, toggle, or reset
+/// a program's live `+net` override in `/system/app-permissions.cfg`).
+pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
+    use sex_pdx::app_permissions as ap;
+    let mut bytes = [0u8; store::NAME_BYTES];
+    bytes[..8].copy_from_slice(&name[0].to_le_bytes());
+    bytes[8..].copy_from_slice(&name[1].to_le_bytes());
+    let len = bytes.iter().position(|b| *b == 0).unwrap_or(store::NAME_BYTES);
+    let Ok(prog) = core::str::from_utf8(&bytes[..len]) else {
+        return ap::encode_reply(false, false, false, false);
+    };
+    if prog.is_empty() {
+        return ap::encode_reply(false, false, false, false);
+    }
+
+    let cfg_buf = unsafe { &mut *core::ptr::addr_of_mut!(PERM_BUF) };
+    let mut table = match crate::fs_service::read_own(ap::CONFIG_PATH, cfg_buf) {
+        Some(n) => ap::PermissionTable::parse(&cfg_buf[..n]),
+        None => ap::PermissionTable::new(),
+    };
+    let default_net = ap::default_network(prog);
+    let mut ok = true;
+    let mut dirty = false;
+
+    match verb {
+        ap::VERB_GET => {}
+        ap::VERB_SET_NET_OFF => {
+            if !default_net {
+                table.clear_net(prog);
+            } else {
+                ok = table.set_net(prog, false);
+            }
+            dirty = ok;
+        }
+        ap::VERB_SET_NET_ON => {
+            if default_net {
+                table.clear_net(prog);
+            } else {
+                ok = table.set_net(prog, true);
+            }
+            dirty = ok;
+        }
+        ap::VERB_RESET => {
+            table.clear_net(prog);
+            dirty = true;
+        }
+        ap::VERB_TOGGLE_NET => {
+            let next = !table.effective_network(prog);
+            if next == default_net {
+                table.clear_net(prog);
+            } else {
+                ok = table.set_net(prog, next);
+            }
+            dirty = ok;
+        }
+        _ => {
+            ok = false;
+        }
+    }
+
+    if dirty {
+        let out = unsafe { &mut *core::ptr::addr_of_mut!(PERM_OUT_BUF) };
+        let written = table.serialize(out);
+        ok = crate::fs_service::replace_own(ap::CONFIG_PATH, &out[..written]);
+    }
+
+    let effective = table.effective_network(prog);
+    let overridden = table.override_of(prog).and_then(|e| e.net).is_some();
+    if verb != ap::VERB_GET {
+        sex_pdx::serial_record!(
+            "[files.rights.spotlight] program={} verb={} net={} overridden={} ok={}",
+            prog,
+            verb,
+            effective as u8,
+            overridden as u8,
+            ok as u8
+        );
+    }
+    ap::encode_reply(ok, effective, overridden, default_net)
+}
+
 pub fn load(name: [u64; 2], requester: u32) -> u64 {
+    unsafe { STARTS = STARTS.wrapping_add(1); }
     // A run with arguments arrives as a ticket for `/bin/NAME`; without that file it is
     // the store's program NAME, still with its arguments.
-    match try_load(name,true,requester) { Ok(len) => store::loaded(len), Err(error) => { crate::fs_service::load_failed(); store::failed(error) } }
+    match try_load(name, true, requester) {
+        Ok(len) => {
+            let net_override = if requester == 0 && name[0] != store::TICKET {
+                live_net_override(name)
+            } else {
+                None
+            };
+            store::loaded_with_net_override(len, net_override)
+        }
+        Err(error) => {
+            crate::fs_service::load_failed();
+            store::failed(error)
+        }
+    }
 }
 /// Image bytes only: never consume an unrelated prepared ticket or loaded latch.
 pub fn load_unbound(name:[u64;2])->u64 {
@@ -86,10 +204,18 @@ fn try_load(mut name: [u64; 2], remember:bool, requester: u32) -> Result<u32, u3
     }
 }
 
-fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], last: Option<([u64; 2], u32, u64)>) -> Result<u32, u32> {
+/// Sectors of `DIRECTORY` that hold the store's directory as last read whole (0: none).
+static mut DIRECTORY_HELD: usize = 0;
+/// The directory as the last program start read it, without touching the disk.
+pub(crate) fn held_directory() -> Option<&'static [u8]> {
+    let sectors = unsafe { DIRECTORY_HELD };
+    (sectors != 0).then(|| unsafe { &(&*core::ptr::addr_of!(DIRECTORY))[..sectors * store::SECTOR] })
+}
+/// The disk store's directory, read fresh: its first sector says how many follow.
+fn read_directory() -> Result<&'static [u8], u32> {
+    unsafe { DIRECTORY_HELD = 0; }
     let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
     if buf_va == 0 || buf_va == u64::MAX { return Err(store::IO); }
-    // The directory: its first sector says how many follow.
     let directory = unsafe { &mut *core::ptr::addr_of_mut!(DIRECTORY) };
     read(store::DIRECTORY_LBA, store::SECTOR as u64, &mut directory[..store::SECTOR], buf_va)?;
     let sectors = store::directory_sectors(&directory[..store::SECTOR]).ok_or(store::NOT_FOUND)?;
@@ -102,7 +228,14 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
         directory[at..at + take * store::SECTOR].copy_from_slice(&block[..take * store::SECTOR]);
         have += take;
     }
-    let entry = store::find(&directory[..sectors * store::SECTOR], name).ok_or(store::NOT_FOUND)?;
+    unsafe { DIRECTORY_HELD = sectors; }
+    Ok(&directory[..sectors * store::SECTOR])
+}
+fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], last: Option<([u64; 2], u32, u64)>) -> Result<u32, u32> {
+    let directory = read_directory()?;
+    let sectors = directory.len() / store::SECTOR;
+    let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
+    let entry = store::find(directory, name).ok_or(store::NOT_FOUND)?;
     if entry.len == 0 || entry.len as usize > image.len() { return Err(store::TOO_LARGE); }
     if entry.lba < store::DIRECTORY_LBA + sectors as u64 { return Err(store::CORRUPT); }
     let len = entry.len as usize;
@@ -113,6 +246,17 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
         sex_pdx::serial_record!("[files.program.read] bytes={} lba={} kept=1", len, entry.lba);
         remember_store_name(name, remember);
         return Ok(entry.len);
+    }
+    // Hot in-RAM LRU program image cache: skips disk I/O when alternating between apps.
+    match crate::fs_service::image_cache::get_store(name, entry.len, entry.hash, image) {
+        Some(Ok(cached_len)) => {
+            unsafe { LAST_IMAGE = Some((name, entry.len, entry.hash)); }
+            sex_pdx::serial_record!("[files.program.read] bytes={} lba={} cached=1", cached_len, entry.lba);
+            remember_store_name(name, remember);
+            return Ok(cached_len as u32);
+        }
+        Some(Err(())) => return Err(store::TOO_LARGE),
+        None => {}
     }
     // One command per shared-buffer run (up to 128 KiB), copied straight into the image:
     // a page at a time, a 26 MiB program cost 6,600 drive round trips.
@@ -131,6 +275,7 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
         sex_pdx::serial_record!("[files.program.corrupt] bytes={}", len);
         return Err(store::CORRUPT);
     }
+    crate::fs_service::image_cache::put_store(name, entry.hash, &image[..len]);
     unsafe { LAST_IMAGE = Some((name, entry.len, entry.hash)); }
     sex_pdx::serial_record!("[files.program.read] bytes={} lba={}", len, entry.lba);
     remember_store_name(name, remember);

@@ -19,6 +19,10 @@ Every slice names the cheapest proof that shows it works. Only P3 needs a train.
 
 A P1/P2 change never waits for a train; if it later needs the image, it rides the next one.
 
+**Replay.** A driver PR whose `hw_replay` tests run faithfully on every trace filed for
+its driver (and that changes no boot image piece) merges on P0 and takes a train slot,
+not a dedicated build: see `docs/sdk/HARDWARE_REPLAY.md`.
+
 ## Queue a series
 
 A *series* is the set of commits one change needs on the x17.

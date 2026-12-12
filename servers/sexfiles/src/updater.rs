@@ -269,6 +269,7 @@ pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mu
         .and_then(|s| if DiskFs::diskfs_block_sync() == 0 { Ok(s) } else { Err(Error::Io) });
     match result {
         Ok(target) => {
+            crate::fs_service::image_cache::clear();
             sex_pdx::serial_record!("[files.update.done] slot={:?} version={}", target, index.version);
             text.push_str(&format!("Version {} is in system slot {:?}. Reboot to try it: if it does not reach the desktop, the next start goes back to this system.\n", index.version, target));
             finish(w::OK, text, out)
