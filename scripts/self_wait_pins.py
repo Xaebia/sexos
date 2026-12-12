@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', 'f8b54e37b906c5ee45297b91bb8d2e1cba68e8161718a87457a4b9dca6aa0d50'),  # Realtek Wi-Fi seam merged with Dec 12 master; wait loop unchanged, 2026-12-12
+
     ('timed', 'servers/sexnet/src/main.rs', 'cb52475baa106bb7de57ffeff12501dd5fffae9256cf4af379bc203ade60f196'),  # Realtek Wi-Fi seam (wifi_dev) merged with master; wait loop unchanged, 2026-12-10
 
     ('timed', 'servers/sexnet/src/main.rs', '061c2d59a5c8df27c7ab27c7942eaa2b74caf99660866355d7c199c4b653138c'),  # Wi-Fi open/request go through wifi_dev (Intel first, then Realtek RTL8852CE); receive loop and two-tick envelope unchanged (R9b), 2026-12-06
