@@ -1,67 +1,67 @@
 {
- "version": 401,
- "branch": null,
- "base": "master",
- "base_sha": "f4188c5c9ede4ca4422f0181d9883984c11140ba",
- "cutoff": "2026-12-12T09:41Z",
- "inputs": "a3f8838c09d68b35",
- "series": [
-  {
-   "name": "pr-1076",
-   "pr": 1076,
-   "check": null,
-   "head": "9d852856e5b3903597d09190ecd204e66f7bd1c3",
-   "commits": 10,
-   "skipped": 0,
-   "result": "dropped",
-   "why": "9903fb0b6e does not apply: .github/workflows/ci.yml, Cargo.toml, crates/sex-app/src/lib.rs, crates/sex-pdx/src/lib.rs, crates/sex-sdl/build.rs, crates/sex-sdl/src/lib.rs"
-  },
-  {
-   "name": "pr-1411",
-   "pr": 1411,
-   "check": "scripts/x17/checks/pr-1411.toml",
-   "head": "cfe48a6004456ce0ce9c040a9466c816c822521a",
-   "commits": 4,
-   "skipped": 0,
-   "result": "in"
-  },
-  {
-   "name": "pr-1458",
-   "pr": 1458,
-   "check": null,
-   "head": "e8debd81fa2ef1673f9edc379d52b57f2066e64e",
-   "commits": 2,
-   "skipped": 0,
-   "result": "in"
-  },
-  {
-   "name": "pr-1459",
-   "pr": 1459,
-   "check": "scripts/x17/checks/pr-1459.toml",
-   "head": "58c4e4100f4d36cff695730cad9b8e7a9d3784bb",
-   "commits": 3,
-   "skipped": 0,
-   "result": "in"
-  },
-  {
-   "name": "pr-1192",
-   "pr": 1192,
-   "check": null,
-   "head": "744b264fa5b4391ed1cab71916e4fc81ebb14ba8",
-   "commits": 15,
-   "skipped": 0,
-   "result": "dropped",
-   "why": "0cef9f297f does not apply: servers/silk-shell/src/app_custody.rs, servers/silk-shell/src/shell/app_lifecycle.rs"
-  },
-  {
-   "name": "pr-1460",
-   "pr": 1460,
-   "check": "scripts/x17/checks/pr-1460.toml",
-   "head": "f111a376f8e396ef3c22559c1a30b0507fcdd2bc",
-   "commits": 8,
-   "skipped": 0,
-   "result": "in"
-  }
- ],
- "fixups": []
+  "version": 401,
+  "branch": null,
+  "base": "master",
+  "base_sha": "f4188c5c9ede4ca4422f0181d9883984c11140ba",
+  "cutoff": "2026-12-12T09:41Z",
+  "inputs": "a3f8838c09d68b35",
+  "series": [
+    {
+      "name": "pr-1076",
+      "pr": 1076,
+      "check": null,
+      "head": "9d852856e5b3903597d09190ecd204e66f7bd1c3",
+      "commits": 10,
+      "skipped": 0,
+      "result": "in",
+      "why": "merged whole branch (cherry-pick skips its merge commits; branch is on current master and merges clean)"
+    },
+    {
+      "name": "pr-1411",
+      "pr": 1411,
+      "check": "scripts/x17/checks/pr-1411.toml",
+      "head": "cfe48a6004456ce0ce9c040a9466c816c822521a",
+      "commits": 4,
+      "skipped": 0,
+      "result": "in"
+    },
+    {
+      "name": "pr-1458",
+      "pr": 1458,
+      "check": null,
+      "head": "e8debd81fa2ef1673f9edc379d52b57f2066e64e",
+      "commits": 2,
+      "skipped": 0,
+      "result": "in"
+    },
+    {
+      "name": "pr-1459",
+      "pr": 1459,
+      "check": "scripts/x17/checks/pr-1459.toml",
+      "head": "58c4e4100f4d36cff695730cad9b8e7a9d3784bb",
+      "commits": 3,
+      "skipped": 0,
+      "result": "in"
+    },
+    {
+      "name": "pr-1192",
+      "pr": 1192,
+      "check": "scripts/x17/checks/pr-1192.toml",
+      "head": "744b264fa5b4391ed1cab71916e4fc81ebb14ba8",
+      "commits": 15,
+      "skipped": 0,
+      "result": "in",
+      "why": "merged whole branch (cherry-pick skips its merge commits; branch is on current master and merges clean)"
+    },
+    {
+      "name": "pr-1460",
+      "pr": 1460,
+      "check": "scripts/x17/checks/pr-1460.toml",
+      "head": "f111a376f8e396ef3c22559c1a30b0507fcdd2bc",
+      "commits": 8,
+      "skipped": 0,
+      "result": "in"
+    }
+  ],
+  "fixups": []
 }
