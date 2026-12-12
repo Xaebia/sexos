@@ -1483,6 +1483,13 @@ fn build_reviewed_workspace_patches() -> (TomlValue, TomlValue) {
     ] {
         crates_io.insert(k.to_string(), path_dep(p));
     }
+    // delta (lane L20): console 0.15 beside 0.16, the same stand-in terminal on Hermit. No TLS.
+    {
+        let mut t = Table::new();
+        t.insert("path".to_string(), TomlValue::String("vendor/console-0.15.11".to_string()));
+        t.insert("package".to_string(), TomlValue::String("console".to_string()));
+        crates_io.insert("console015".to_string(), TomlValue::Table(t));
+    }
     crates_io.insert(
         "krilla".to_string(),
         git_dep(

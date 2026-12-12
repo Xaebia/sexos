@@ -103,6 +103,8 @@ def check_manifests(tls, workspace, app, trust=None):
                                       'acpi': {'path': 'vendor/acpi-6.1.1'},
                                       'ignore': {'path': 'vendor/ignore-0.4.34'},
                                       'console': {'path': 'vendor/console-0.16.6'},
+                                      # delta (lane L20): console 0.15 beside 0.16, same stand-in terminal.
+                                      'console015': {'path': 'vendor/console-0.15.11', 'package': 'console'},
                                       'path_abs': {'path': 'vendor/path_abs-0.5.1'},
                                       'clircle': {'path': 'vendor/clircle-0.6.1'},
                                       # Chastity-only KDF wiping and bounded KDBX expansion;

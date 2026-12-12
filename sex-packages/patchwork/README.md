@@ -17,3 +17,6 @@ TUI ports (lane L20): btm (bottom), on crossterm's and sysinfo's SexOS backends
 and runs it full screen in Term.
 
 yazi (`^yazi` in Term) on the same backends plus Lua 5.5 through mlua.
+
+delta (git-delta 0.23.0), the git pager: `scripts/cli_ports_gate.py` grafts it and diffs two
+files with it (delta makes the unified diff itself while SexOS has no `diff` program).
