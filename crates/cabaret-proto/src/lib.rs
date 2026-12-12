@@ -6,5 +6,6 @@ pub mod browser_bridge;
 pub mod cli;
 pub mod json;
 pub mod obs_ws;
+pub mod sasos_ring;
 pub mod script_rpc;
 pub mod streamdeck;

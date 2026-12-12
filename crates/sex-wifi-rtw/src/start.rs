@@ -33,6 +33,7 @@
 //! (`Start::acks`), so a command the firmware rejected shows up as a count
 //! and the last rejected command; none is fatal.
 
+use crate::coex::{Notice, Radio};
 use crate::boot::{Boot, FwChannel};
 use crate::c2h::Acks;
 use crate::dm::{self, Dm, DmStep, Part};
@@ -63,10 +64,14 @@ pub enum Stage {
     BbRfReset,
     BbTables,
     RfTables,
+    /// rtw89_btc_ntfy_init(BTC_MODE_NORMAL): `Step::Btc`.
+    BtcInit,
     /// `rtw89_phy_dm_init` (`dm`, with `phy::Nctl` and `rfk`).
     DmInit,
     MacBands,
     HciStart,
+    /// rtw89_btc_ntfy_radio_state(BTC_RFCTRL_WL_ON): `Step::Btc`.
+    BtcWlOn,
     FwLog,
     BaCam,
     Running,
@@ -194,6 +199,10 @@ pub enum Step {
     More { wait_us: u32 },
     /// Everything has run; the stage is `Running`.
     Done,
+    /// A coex notification of the start (`coex::Notice::Init`, then
+    /// `Radio(WlOn)`): hand it to `coex::Coex` over `Start::link`, drain
+    /// that, then call `Start::btc_done`.
+    Btc(crate::coex::Notice),
 }
 
 /// Counters for the boot log.
@@ -220,6 +229,7 @@ pub struct Start<'a> {
     /// The current stage's second half has been entered (post-init: LTR
     /// done; BB/RF reset: the enable table).
     second: bool,
+    btc_passed: bool,
     phy: PhyInit<'a>,
     nctl: Nctl<'a>,
     dm: Dm,
@@ -255,7 +265,7 @@ impl<'a> Start<'a> {
     /// chip, the efuse's RFE type, and what the dm init takes from the efuse.
     pub fn with_channel(ch: FwChannel, rfe: u8, dm_inputs: dm::Inputs, tables: Tables<'a>, cut: u8, cfg: Config) -> Self {
         Self {
-            stage: Stage::MacInit, cfg, init: Init::new(), seq: Sequence::new(POST_INIT_DMA), second: false,
+            stage: Stage::MacInit, cfg, init: Init::new(), seq: Sequence::new(POST_INIT_DMA), second: false, btc_passed: false,
             phy: PhyInit::new(tables, rfe, cut), nctl: Nctl::new(tables.nctl, rfe, cut), dm: Dm::new(dm_inputs),
             link: Link::new(ch), sent_in_stage: 0,
             report: Report::default(),
@@ -290,6 +300,11 @@ impl<'a> Start<'a> {
     /// The channel with the firmware, for what follows the start
     /// (`vif::AddInterface`).
     pub fn link(&mut self) -> &mut Link { &mut self.link }
+
+    /// The caller ran the coex notification of `Step::Btc`.
+    pub fn btc_done(&mut self) {
+        if matches!(self.stage, Stage::BtcInit | Stage::BtcWlOn) { self.btc_passed = true; }
+    }
     /// The acks seen for the host commands sent so far: counts, what is
     /// still outstanding, and the last command the firmware rejected.
     pub fn acks(&self) -> &Acks { &self.link.acks }
@@ -358,7 +373,7 @@ impl<'a> Start<'a> {
                         }
                         Stage::BbRfReset => self.enter(Stage::BbTables, &[]),
                         Stage::MacBands => self.enter(Stage::HciStart, HCI_START),
-                        _ => self.enter(Stage::FwLog, &[]),
+                        _ => self.enter(Stage::BtcWlOn, &[]),
                     }
                 }
                 Stage::OfldCfg => {
@@ -388,9 +403,9 @@ impl<'a> Start<'a> {
                             self.sent_in_stage = 0;
                             self.phy.rf_h2c_sent(store);
                         }
-                        PhyStep::Done => self.enter(Stage::DmInit, &[]),
+                        PhyStep::Done => self.enter(Stage::BtcInit, &[]),
                     }
-                    if self.stage != Stage::DmInit { self.track_phy(); }
+                    if self.stage != Stage::BtcInit { self.track_phy(); }
                 }
                 Stage::DmInit => {
                     match self.dm.advance(m, now_us).map_err(|e| Error::Step(Stage::DmInit, e))? {
@@ -407,6 +422,15 @@ impl<'a> Start<'a> {
                         }
                         DmStep::Done => self.enter(Stage::MacBands, MAC_BANDS),
                     }
+                }
+                Stage::BtcInit | Stage::BtcWlOn => {
+                    if !self.btc_passed {
+                        let n = if self.stage == Stage::BtcInit { Notice::Init } else { Notice::Radio(Radio::WlOn) };
+                        return Ok(Step::Btc(n));
+                    }
+                    self.btc_passed = false;
+                    let next = if self.stage == Stage::BtcInit { Stage::DmInit } else { Stage::FwLog };
+                    self.enter(next, &[]);
                 }
                 Stage::FwLog => {
                     if !self.send(m, dma, now_us, &h2c::fw_log_packet(self.cfg.fw_log, self.link.seq))? {

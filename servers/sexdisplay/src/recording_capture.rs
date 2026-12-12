@@ -80,6 +80,22 @@ impl Server {
         self.dirty||self.session.is_some_and(|s|s.phase==Phase::Indicator||s.phase==Phase::Waiting
             &&s.last_publication.is_none_or(|last|now>=last&&now-last>=c::INTERVAL_MS))
     }
+    /// Ticks until the next active recording deadline (frame interval or session expiry).
+    pub fn next_wake(&self,now:u64)->Option<u64> {
+        if self.dirty { return Some(1); }
+        let s=self.session.filter(|s|s.phase!=Phase::Closed)?;
+        let expire=s.began.saturating_add(c::DURATION_MS).saturating_sub(now);
+        let rem=match s.phase {
+            Phase::Indicator=>1,
+            Phase::Waiting=>{
+                let pub_rem=s.last_publication.map_or(1,|last|last.saturating_add(c::INTERVAL_MS).saturating_sub(now));
+                expire.min(pub_rem)
+            }
+            Phase::Armed|Phase::Held=>expire,
+            Phase::Closed=>return None,
+        };
+        Some(rem.clamp(1,64))
+    }
     fn control_reply(&mut self,scope:c::Scope,sequence:r::RoleSequence,status:c::ControlStatus) {
         self.shell_reply=Some(ShellReply{scope,sequence,status});
     }
