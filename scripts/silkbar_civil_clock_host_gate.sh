@@ -32,9 +32,9 @@ prepared='fn render_prepared('in source
 for name in [('raster_full'if prepared else'render'),('raster_strip'if prepared else'redraw_top_strip')]:
     actual=re.findall(r'^fn '+name+r'\b.*?^\}',source,re.M|re.S);assert len(actual)==1
     assert actual[0].count('civil_clock_caption(&bar.civil_clock)')==1
-    assert actual[0].index('let clock_lines=civil_clock_caption(')<actual[0].index('top_strip_pixel(')
-    pixel_loop='for y in 0..h.min((scene.metrics.bar()as usize)) {'if name=='raster_full'else'for y in 0..(scene.metrics.bar()as usize).min(h) {'
-    assert actual[0].index('let clock_lines=civil_clock_caption(')<actual[0].index(pixel_loop)
+    compact=re.sub(r'\s+','',actual[0])
+    assert compact.index('letclock_lines=civil_clock_caption(')<compact.index('top_strip_pixel(')
+    assert compact.index('letclock_lines=civil_clock_caption(')<compact.index('foryin0..vis_bar_h{')
     if not prepared:
         assert actual[0].index('core::ptr::write_volatile(')<actual[0].index('civil_clock_drawn(bar,w,h,"'+('full'if name=='render'else'strip')+'")')
         assert actual[0].index('draw_launcher_panel(')<actual[0].index('civil_clock_drawn(bar,w,h,"'+('full'if name=='render'else'strip')+'")')

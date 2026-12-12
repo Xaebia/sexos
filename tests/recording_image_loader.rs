@@ -7,6 +7,10 @@ use std::sync::Mutex;
 mod production_store;
 #[path = "../crates/sex-pdx/src/program_store.rs"]
 pub mod program_store;
+#[path = "../crates/sex-pdx/src/app_permissions.rs"]
+pub mod app_permissions;
+#[path = "../crates/sex-pdx/src/spotlight.rs"]
+pub mod spotlight;
 // Finite single-writer backend: this fixture exercises image loading, not admission.
 mod restricted_image {
     pub struct Writer;
@@ -86,6 +90,13 @@ mod console_relay {
     pub fn not_started(_: usize) {}
 }
 mod fs_service {
+    pub fn replace_own(_path: &[u8], _data: &[u8]) -> bool { false }
+    pub mod image_cache {
+        pub fn get_path(_path: &[u8], _out: &mut [u8]) -> Option<Result<usize, ()>> { None }
+        pub fn put_path(_path: &[u8], _data: &[u8]) {}
+        pub fn get_store(_name: [u64; 2], _len: u32, _hash: u64, _out: &mut [u8]) -> Option<Result<usize, ()>> { None }
+        pub fn put_store(_name: [u64; 2], _hash: u64, _data: &[u8]) {}
+    }
     pub mod w {
         pub const PATH_BYTES: usize = 1024;
         pub const ARGS_MAX: usize = 256;
@@ -143,6 +154,9 @@ mod fs_service {
     }
     pub fn read_media_program(_: &[u8], _: &mut [u8], _: bool) -> Program {
         Program::Absent
+    }
+    pub fn read_own(_: &[u8], _: &mut [u8]) -> Option<usize> {
+        None
     }
     include!(env!("RECORDING_IMAGE_LOADER_SOURCE"));
     pub fn seed() {

@@ -104,6 +104,7 @@ pub mod path;
 pub mod render;
 pub mod shell_ui;
 pub mod signature;
+pub mod soma_ops;
 pub mod system;
 mod suggest;
 pub mod tui;
@@ -122,6 +123,13 @@ pub use highlight::Style;
 pub use host::{DirEntry, EntryKind, Host, JobId, JobInfo, JobState, ProcessInfo};
 pub use jobs::{DirStack, JobTable};
 pub use mem_host::MemHost;
+pub use soma_ops::{
+    format_request_value, format_response_text, format_response_value, is_soma_invocation,
+    parse_soma_command, parse_soma_tokens, soma_subcommand_completions, SomaCommand,
+    SomaDaemonStatus, SomaEpochRow, SomaEpochSwitch, SomaInferenceAnswer, SomaParseError,
+    Sxp9ControlRequest, Sxp9ControlResponse, Sxp9ResponsePayload, Sxp9SomaOp, Sxp9SomaWireError,
+    SOMA_SERVICE_TARGET, SOMA_SXP9_ENDPOINT,
+};
 pub use value::{PathMember, Record, Value};
 
 impl Engine {
