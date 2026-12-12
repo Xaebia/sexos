@@ -21,6 +21,7 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('observer', 'crates/sex-pdx/src/app_catalog.rs', '3079d8432443bcd46212ae535e4fe5a83a13e06e435e6b170faceff6d58b3fcd'),  # program rows 17-32 (no observer change), 2026-12-08
     ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:05d0b0e3f7f2833591ff9eeef8d7feb210958631d8c27b26ac0bc902a8ba5d64'),  # full-screen pending check moved to its own yield/continue line before the idle check; same condition set, no new wait, 2026-12-10
     ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into quieter GPU power log; no new wait, 2026-12-11
 
@@ -175,6 +176,7 @@ PINS = (
     ('timed', 'kernel/src/scheduler.rs', '25c0bc835f30039f947f28bc79ed567e1c742e17ea3c9a8e0663b5f502c9d642'),  # per-task self-wait sampling (task_count), 2026-11-17
 
     ('timed', 'crates/sex-kernel-rules/src/self_wait.rs', '0e7b60adbce245427e67bf1bb0ba20ddb929c304efbad13ce078fa79e43e4eaf'),
+    ('timed', 'crates/sex-kernel-rules/src/self_wait.rs', '68160593c00b39ab7df45ad3d4623c090c1dd16357e7723b1167b8cb3869e8ed'),  # BOOT_MAIN_CAPACITY 64 -> 128 for 61 catalog rows (no wait change), 2026-12-05
 
     ('timed', 'crates/sex-kernel-rules/src/task_ownership.rs', '57e00d7269315b5810adb7d43bcc75e92a140b6fa02b1c2dd8c15533757564f6'),
 
