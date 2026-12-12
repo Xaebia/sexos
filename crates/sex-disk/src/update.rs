@@ -116,6 +116,13 @@ impl State {
         if entry == 0 || matches!(self.trial, Trial::Pending | Trial::Started) { return None; }
         Some(State { once: entry, ..*self })
     }
+    /// A trial whose system started but cannot read the data disk (a filesystem format it
+    /// does not know): it fails now, so the next start goes back to the system before it,
+    /// instead of keeping a desktop that has none of the person's files or settings.
+    pub fn on_unreadable(&self, booted: Slot) -> Option<State> {
+        if !matches!(self.trial, Trial::Started | Trial::Pending) || booted != self.current { return None; }
+        Some(State { trial: Trial::Failed, once: 0, ..*self })
+    }
     /// What a working desktop in `booted` changes, if anything.
     pub fn on_healthy(&self, booted: Slot) -> Option<State> {
         if !matches!(self.trial, Trial::Started | Trial::Pending) || booted != self.current { return None; }
