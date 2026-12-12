@@ -255,7 +255,7 @@ impl Store {
     }
 }
 
-struct Denim { store: Store, runs: Vec<Run>, scratch: [u8; MAX_PACKED], ins: u64, faults: u64, outs: u64, recalled: u64, stays: u64, waiting: Vec<(u32, u64, u64)> }
+struct Denim { store: Store, runs: Vec<Run>, scratch: [u8; MAX_PACKED], ins: u64, faults: u64, outs: u64, recalled: u64, stays: u64, hints: u64, hinted_outs: u64, waiting: Vec<(u32, u64, u64)> }
 
 impl Denim {
     fn run(&mut self, target: u32) -> Option<&mut Run> { self.runs.iter_mut().find(|r| r.target == target) }
@@ -377,6 +377,48 @@ impl Denim {
         let n = self.bring_back(target, usize::MAX, true);
         if n > 0 { serial_println!("[denim.recall] target={} pages={}", target, n); }
     }
+
+    /// Proactive cold-page hint from a program run (`OP_HINT_COLD`).
+    /// Validates the hinted range against the live run's heap and packs eligible pages
+    /// immediately without waiting for clock-hand aging.
+    fn hint_cold(&mut self, target: u32, va: u64, pages: u64) {
+        self.hints += 1;
+        if va & 0xFFF != 0 || pages == 0 { return; }
+        let r = d::call(d::SCAN, target, 0, 0, 0);
+        if r[0] != d::OK {
+            if r[0] == d::DENIED { self.forget(target); }
+            return;
+        }
+        let (mut grown, run, base) = ((r[3] & 0xFFFF_FFFF) as usize, (r[3] >> 32) as u32, r[4]);
+        if self.run(target).is_some_and(|s| s.run != run || s.base != base) { self.forget(target); }
+        if self.run(target).is_none() {
+            if self.runs.try_reserve(1).is_err() { return; }
+            self.runs.push(Run { target, run, base, cold: Vec::new(), held: Vec::new(), out: 0 });
+        }
+        {
+            let state = self.run(target).unwrap();
+            if state.cold.len() < grown {
+                if state.cold.try_reserve(grown - state.cold.len()).is_err()
+                    || state.held.try_reserve(grown - state.held.len()).is_err()
+                {
+                    grown = state.cold.len().min(state.held.len());
+                } else {
+                    state.cold.resize(grown, 0);
+                    state.held.resize(grown, EMPTY);
+                }
+            }
+        }
+        let Some((start_idx, end_idx)) = denim::hint::clamp_to_heap(va, pages, base, grown) else {
+            return;
+        };
+        for i in start_idx..end_idx {
+            let skip = self.run(target).is_none_or(|s| {
+                i >= s.held.len() || s.held[i].kind != Kind::None || s.cold[i] == STAYS
+            });
+            if skip { continue; }
+            if self.page_out(target, base, i) { self.hinted_outs += 1; }
+        }
+    }
 }
 
 #[no_mangle]
@@ -399,7 +441,7 @@ pub extern "C" fn _start() -> ! {
     };
     if store.base == 0 { store.base = window; }
     store.window = window;
-    let mut denim = Denim { store, runs: Vec::new(), scratch: [0; MAX_PACKED], ins: 0, faults: 0, outs: 0, recalled: 0, stays: 0, waiting: Vec::new() };
+    let mut denim = Denim { store, runs: Vec::new(), scratch: [0; MAX_PACKED], ins: 0, faults: 0, outs: 0, recalled: 0, stays: 0, hints: 0, hinted_outs: 0, waiting: Vec::new() };
     let targets: Vec<u32> = sex_pdx::app_catalog::INCARNATIONS.iter()
         .filter(|r| r.app == sex_pdx::app_catalog::App::Program).map(|r| r.target).collect();
     serial_println!("[denim.ready] ok=1 rows={} eager={} cold_scans={} restarts={} ended={} holes={}",
@@ -415,6 +457,7 @@ pub extern "C" fn _start() -> ! {
             match msg.type_id {
                 d::OP_FAULT => if !denim.page_in(msg.arg0 as u32, msg.arg1, msg.arg2) { denim.waiting.push((msg.arg0 as u32, msg.arg1, msg.arg2)); },
                 d::OP_RECALL => denim.recall(msg.arg0 as u32),
+                d::OP_HINT_COLD => denim.hint_cold(msg.arg0 as u32, msg.arg1, msg.arg2),
                 _ => {}
             }
         }
@@ -453,9 +496,9 @@ pub extern "C" fn _start() -> ! {
                 shown = (denim.outs, denim.ins, denim.store.returned);
                 let s = &denim.store;
                 // `faults`: the pages that came back because the program touched them.
-                serial_println!("[denim.round] outs={} ins={} pages_out={} slab_bytes={} store_pages={} saved_pages={} pressure={} faults={} recalled={} returned={} holes={} stays={} runs={}",
+                serial_println!("[denim.round] outs={} ins={} pages_out={} slab_bytes={} store_pages={} saved_pages={} pressure={} faults={} recalled={} returned={} holes={} stays={} hints={} hinted_outs={} runs={}",
                     denim.outs, denim.ins, s.pages_out, s.bytes, s.slabs, s.pages_out as i64 - s.slabs as i64, pressure, denim.faults,
-                    denim.recalled, s.returned, s.holes.len(), denim.stays, denim.runs.iter().filter(|r| r.out > 0).count());
+                    denim.recalled, s.returned, s.holes.len(), denim.stays, denim.hints, denim.hinted_outs, denim.runs.iter().filter(|r| r.out > 0).count());
             }
             next = now + ticks;
         }

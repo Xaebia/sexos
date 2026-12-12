@@ -13,6 +13,8 @@
 //! allocation: the hash table lives on the caller's stack.
 #![no_std]
 
+pub mod hint;
+
 pub const PAGE: usize = 4096;
 /// Worst case of an incompressible page: the caller's buffer must hold this much.
 pub const MAX_PACKED: usize = PAGE + PAGE / 255 + 16;

@@ -12,5 +12,5 @@ path = "src/main.rs"
 [dependencies]
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-app = { path = "../../crates/sex-app" }
-quil-core = { path = "../../crates/quil-core" }
+quil-core = { path = "../../crates/quil-core", features = ["sexos"] }
 quil-ui = { path = "../../crates/quil-ui" }

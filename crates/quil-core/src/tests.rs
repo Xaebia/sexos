@@ -653,3 +653,83 @@ fn kde_keys_are_kates() {
     assert_eq!(crate::keymap::describe(Keys::binding(Keymap::Kde, Command::Palette).unwrap()), "Ctrl+Alt+I");
     assert_eq!(crate::keymap::describe(Press::key(Named::F(3), false, true, false)), "Shift+F3");
 }
+
+#[test]
+fn aged_undo_history_beyond_hot_window_is_hinted_cold_and_restores_cleanly() {
+    use crate::editor::UNDO_HOT_WINDOW;
+
+    // Seed a document with enough fragmented edits so each snapshot's piece list spans
+    // multiple 4 KiB pages (each Piece is 24 bytes -> 400 pieces = ~9.6 KiB).
+    let initial = b"0123456789abcdef\n".repeat(400);
+    let mut ed = Editor::from_bytes(&initial);
+    for i in 0..300 {
+        let pos = (i * 17) % ed.buf.len().max(1);
+        ed.set_cursor(pos);
+        ed.type_text(b"X");
+        ed.break_group();
+    }
+    // Reset history to start clean with a large piece table already in place.
+    ed.forget_history();
+    let baseline = ed.text();
+    assert_eq!(ed.undo_len(), 0);
+    assert_eq!(ed.cold_undo_count(), 0);
+
+    // Push UNDO_HOT_WINDOW edits: none should be cold-hinted yet.
+    for i in 0..UNDO_HOT_WINDOW {
+        ed.set_cursor(i * 3);
+        ed.type_text(b"a");
+        ed.break_group();
+    }
+    assert_eq!(ed.undo_len(), UNDO_HOT_WINDOW);
+    assert_eq!(ed.cold_undo_count(), 0);
+
+    // Push 10 more edits: the oldest 10 entries age out of the hot window and are hinted cold.
+    for i in 0..10 {
+        ed.set_cursor((UNDO_HOT_WINDOW + i) * 3);
+        ed.type_text(b"b");
+        ed.break_group();
+    }
+    assert_eq!(ed.undo_len(), UNDO_HOT_WINDOW + 10);
+    assert_eq!(ed.cold_undo_count(), 10);
+    let stats = ed.cold_history_stats();
+    assert!(stats.hints_submitted >= 10);
+    assert!(stats.pages_hinted > 0, "large aged snapshots should hint interior 4 KiB pages");
+
+    // Undoing all 26 steps restores the exact baseline document byte-for-byte.
+    for _ in 0..(UNDO_HOT_WINDOW + 10) {
+        assert!(ed.undo());
+    }
+    assert_eq!(ed.text(), baseline);
+
+    // Redo stack entries can also be hinted cold via `hint_cold_history_with`.
+    let mut chunks = Vec::new();
+    let report = ed.hint_cold_history_with(|va, pages| {
+        assert_eq!(va & 0xFFF, 0, "hinted VA must be 4 KiB-aligned");
+        assert!(pages > 0);
+        chunks.push((va, pages));
+        denim::hint::HintOutcome::Dispatched
+    });
+    assert!(report.pages_hinted > 0);
+    assert!(!chunks.is_empty());
+}
+
+#[test]
+fn aged_undo_snapshot_denim_pack_accounting() {
+    let initial = b"line of code in quil editor\n".repeat(400);
+    let mut ed = Editor::from_bytes(&initial);
+    for i in 0..350 {
+        let pos = (i * 23) % ed.buf.len().max(1);
+        ed.set_cursor(pos);
+        ed.type_text(b"Y");
+        ed.break_group();
+    }
+    let snap = ed.buf.snapshot();
+    let (ptr, len) = snap.pieces_bytes();
+    assert!(len >= 2 * denim::PAGE);
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let mut acct = denim::hint::PackAccounting::default();
+    acct.account_slice(bytes);
+    assert!(acct.pages_scanned > 0);
+    assert!(acct.pages_packed() > 0, "Denim should compress piece-table snapshots");
+    assert!(acct.saved_bytes() > 0, "Denim should reclaim RAM on cold undo snapshots");
+}
