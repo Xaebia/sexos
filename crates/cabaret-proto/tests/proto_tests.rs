@@ -1156,3 +1156,348 @@ fn script_rpc_non_atomic_partial_and_callbacks() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 7. sasos_ring.rs tests (Zero-Copy SASOS Control Ring & RO Payload Arena)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sasos_control_ring_cache_line_alignment_and_descriptor_round_trip() {
+    use cabaret_proto::sasos_ring::{
+        control_flags, crc32_ieee, pkru_is_read_only, reader_pkru_mask, revoked_pkru_mask,
+        ControlOpCode, ControlRingCursor, ControlRingDescriptor, ControlRingHeader,
+        ControlRingSlot, SasosControlError, CACHE_LINE_SIZE,
+    };
+    use core::mem::{align_of, size_of};
+
+    assert_eq!(size_of::<ControlRingHeader>(), CACHE_LINE_SIZE);
+    assert_eq!(align_of::<ControlRingHeader>(), CACHE_LINE_SIZE);
+    assert_eq!(size_of::<ControlRingCursor>(), CACHE_LINE_SIZE);
+    assert_eq!(align_of::<ControlRingCursor>(), CACHE_LINE_SIZE);
+    assert_eq!(size_of::<ControlRingDescriptor>(), CACHE_LINE_SIZE);
+    assert_eq!(align_of::<ControlRingDescriptor>(), CACHE_LINE_SIZE);
+    assert_eq!(size_of::<ControlRingSlot>(), CACHE_LINE_SIZE);
+    assert_eq!(align_of::<ControlRingSlot>(), CACHE_LINE_SIZE);
+
+    assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+    let pkru_3 = reader_pkru_mask(3).unwrap();
+    assert!(pkru_is_read_only(pkru_3, 3));
+    assert!(!pkru_is_read_only(pkru_3, 4));
+    assert!(!pkru_is_read_only(revoked_pkru_mask(), 3));
+    assert_eq!(reader_pkru_mask(0), Err(SasosControlError::InvalidPkuKey(0)));
+    assert_eq!(reader_pkru_mask(16), Err(SasosControlError::InvalidPkuKey(16)));
+
+    let desc = ControlRingDescriptor {
+        sequence: 7,
+        epoch: 3,
+        opcode: ControlOpCode::SetCurrentProgramScene as u16,
+        flags: control_flags::HAS_SEALED_ARENA | control_flags::LOCAL_PD_CAP_VERIFIED,
+        status_code: 100,
+        correlation_id: 0xDEAD_BEEF_CAFE_BABE,
+        arena_offset: 16,
+        arena_len: 42,
+        arg0: 2,
+        arg1: 9,
+        integrity: ControlRingDescriptor::pack_integrity(0x1234_5678, pkru_3),
+    };
+    let raw = desc.to_bytes();
+    assert_eq!(raw.len(), CACHE_LINE_SIZE);
+    let parsed = ControlRingDescriptor::from_bytes(&raw).unwrap();
+    assert_eq!(parsed, desc);
+    assert_eq!(parsed.crc32(), 0x1234_5678);
+    assert_eq!(parsed.reader_pkru_mask(), pkru_3);
+    assert_eq!(
+        ControlRingDescriptor::from_bytes(&raw[..63]),
+        Err(SasosControlError::BufferTooShort)
+    );
+}
+
+#[test]
+fn sasos_control_ring_uiir_ordering_epoch_and_backpressure() {
+    use cabaret_proto::sasos_ring::{
+        control_flags, ControlOpCode, ControlRingConsumer, ControlRingProducer,
+        ControlRingRegion, SasosControlError,
+    };
+
+    let region = ControlRingRegion::new(4, 2, 3, 2).unwrap();
+    let mut prod = ControlRingProducer::attach(region.clone());
+    let mut cons = ControlRingConsumer::attach(region.clone());
+
+    // Stage 2 entries in one uncommitted epoch: consumer cannot see them before commit().
+    let d1 = prod
+        .stage(
+            ControlOpCode::StartStream,
+            control_flags::INLINE_ONLY,
+            0,
+            10,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+    let d2 = prod
+        .stage(
+            ControlOpCode::ToggleVirtualCam,
+            control_flags::INLINE_ONLY,
+            0,
+            11,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+    assert_eq!(d1.sequence, 1);
+    assert_eq!(d2.sequence, 2);
+    assert_eq!(d1.epoch, 1);
+    assert_eq!(d2.epoch, 1);
+    assert_eq!(prod.staged(), 2);
+    assert_eq!(cons.poll().unwrap(), None);
+
+    // Ring capacity is 2 -> third staged descriptor triggers backpressure.
+    assert_eq!(
+        prod.stage(
+            ControlOpCode::StopStream,
+            control_flags::INLINE_ONLY,
+            0,
+            12,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ),
+        Err(SasosControlError::RingFull)
+    );
+
+    assert_eq!(prod.commit(), 1);
+    assert_eq!(prod.staged(), 0);
+    assert_eq!(cons.poll().unwrap(), Some(d1));
+    assert_eq!(cons.poll().unwrap(), Some(d2));
+    assert_eq!(cons.poll().unwrap(), None);
+    assert_eq!(cons.consumed(), 2);
+    assert_eq!(cons.epoch(), 1);
+
+    // Consumer freed capacity; producer can push into epoch 2.
+    let d3 = prod
+        .push_and_commit(
+            ControlOpCode::SaveReplayBuffer,
+            control_flags::INLINE_ONLY,
+            0,
+            13,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+    assert_eq!(d3.sequence, 3);
+    assert_eq!(d3.epoch, 2);
+    assert_eq!(cons.poll().unwrap(), Some(d3));
+}
+
+#[test]
+fn sasos_payload_arena_ro_sealing_and_reclaim_guards() {
+    use cabaret_proto::sasos_ring::{
+        ControlPayloadArena, PayloadArenaState, SasosControlError,
+    };
+
+    let mut arena = ControlPayloadArena::new(4, 5, 1, 0x2000_0000, 512).unwrap();
+    assert_eq!(arena.state(), PayloadArenaState::Mutable);
+
+    let rec = arena.write_payload(0, br#"{"scene":"Main"}"#).unwrap();
+    let handle = arena.seal_read_only().unwrap();
+    assert_eq!(arena.state(), PayloadArenaState::SealedReadOnly);
+    assert_eq!(
+        arena.write_payload(0, b"after"),
+        Err(SasosControlError::AlreadySealed)
+    );
+    assert_eq!(arena.seal_read_only(), Err(SasosControlError::AlreadySealed));
+
+    {
+        let view = arena.open_view(&handle).unwrap();
+        assert_eq!(view.bytes_copied(), 0);
+        assert_eq!(
+            view.str_slice(rec.payload_offset, rec.payload_len).unwrap(),
+            r#"{"scene":"Main"}"#
+        );
+        assert_eq!(arena.active_readers(), 1);
+        assert!(!arena.can_reclaim());
+    }
+    assert_eq!(arena.active_readers(), 0);
+
+    // Acquire a non-borrowing cross-PD IPC lease and verify reclamation is blocked until released.
+    let lease = arena.acquire_ipc_lease(2, &handle).unwrap();
+    assert_eq!(arena.active_readers(), 1);
+    assert_eq!(
+        arena.reclaim_for_next_generation(),
+        Err(SasosControlError::ReadersStillActive(1))
+    );
+
+    // Reject tampered CRC32 or non-read-only PKRU mask.
+    let mut bad_crc = handle;
+    bad_crc.crc32 ^= 1;
+    assert!(matches!(
+        arena.open_view(&bad_crc),
+        Err(SasosControlError::CrcMismatch { .. })
+    ));
+    let mut bad_pkru = handle;
+    bad_pkru.reader_pkru_mask &= !(1u32 << (5 * 2 + 1)); // clear WD=1 -> writable!
+    assert!(matches!(
+        arena.open_view(&bad_pkru),
+        Err(SasosControlError::UnsafePkruMask(_))
+    ));
+
+    arena.release_ipc_lease(lease).unwrap();
+    assert_eq!(arena.active_readers(), 0);
+    assert!(arena.can_reclaim());
+
+    let next_gen = arena.reclaim_for_next_generation().unwrap();
+    assert_eq!(next_gen, 2);
+    assert_eq!(arena.state(), PayloadArenaState::Mutable);
+
+    // Re-seal generation 2; stale generation 1 handle must fail.
+    let _ = arena.write_payload(0, b"gen2").unwrap();
+    let handle2 = arena.seal_read_only().unwrap();
+    assert_eq!(
+        arena.open_view(&handle).err(),
+        Some(SasosControlError::StaleGeneration {
+            expected: 2,
+            found: 1
+        })
+    );
+    assert!(arena.open_view(&handle2).is_ok());
+
+    arena.revoke().unwrap();
+    assert_eq!(
+        arena.open_view(&handle2).err(),
+        Some(SasosControlError::Revoked)
+    );
+}
+
+#[test]
+fn sasos_control_endpoint_obs_requests_and_script_batch_round_trips() {
+    use cabaret_proto::obs_ws::{ObsRequest, ObsResponse, ObsResponseData, ObsSceneInfo};
+    use cabaret_proto::sasos_ring::{
+        control_flags, select_preferred_transport, ControlOpCode, ControlTransportMode,
+        SasosControlCommand, SasosControlEndpoint, SasosControlReply,
+    };
+    use cabaret_proto::script_rpc::{ScriptAction, ScriptRpcMessage};
+
+    assert_eq!(
+        select_preferred_transport(true, true, None),
+        ControlTransportMode::SasosRing
+    );
+    assert_eq!(
+        select_preferred_transport(false, true, None),
+        ControlTransportMode::ObsWebSocket4455
+    );
+    assert_eq!(
+        select_preferred_transport(true, true, Some(ControlTransportMode::ObsWebSocket4455)),
+        ControlTransportMode::ObsWebSocket4455
+    );
+
+    let mut ep = SasosControlEndpoint::new_local();
+
+    // 1. Inline scalar ObsRequest (no payload arena needed).
+    let d_inline = ep.submit_obs_request(101, &ObsRequest::ToggleVirtualCam).unwrap();
+    assert_ne!(d_inline.flags & control_flags::INLINE_ONLY, 0);
+    assert_eq!(d_inline.arena_len, 0);
+    let (_, cmd_inline) = ep.poll_request().unwrap().unwrap();
+    assert_eq!(
+        cmd_inline,
+        SasosControlCommand::Obs(ObsRequest::ToggleVirtualCam)
+    );
+
+    // 2. Parameterized ObsRequest via RO-sealed payload arena.
+    let req_scene = ObsRequest::SetCurrentProgramScene {
+        scene_name: "Coding & Terminal".into(),
+    };
+    let d_sealed = ep.submit_obs_request(102, &req_scene).unwrap();
+    assert_ne!(d_sealed.flags & control_flags::HAS_SEALED_ARENA, 0);
+    assert!(d_sealed.arena_len > 0);
+    let (_, cmd_scene) = ep.poll_request().unwrap().unwrap();
+    assert_eq!(cmd_scene, SasosControlCommand::Obs(req_scene));
+
+    // 3. Inline Burlesque presentation step command.
+    let _ = ep
+        .submit_presentation_cmd(103, ControlOpCode::PresentationNextStep)
+        .unwrap();
+    let (_, cmd_pres) = ep.poll_request().unwrap().unwrap();
+    assert_eq!(cmd_pres, SasosControlCommand::PresentationNextStep);
+
+    // 4. ScriptAction batch without stdio line-RPC pipes.
+    let actions = vec![
+        ScriptAction::Obs(ObsRequest::StartStream),
+        ScriptAction::Log {
+            level: "info".into(),
+            message: "live".into(),
+        },
+    ];
+    let _ = ep
+        .submit_script_batch(104, "batch-sasos", true, &actions)
+        .unwrap();
+    let (_, cmd_batch) = ep.poll_request().unwrap().unwrap();
+    assert_eq!(
+        cmd_batch,
+        SasosControlCommand::ScriptBatch {
+            batch_id: "batch-sasos".into(),
+            atomic: true,
+            actions: actions.clone(),
+        }
+    );
+
+    // 5. Structured ObsResponse + ScriptBatchResult + PresentationState completion round-trips.
+    let resp = ObsResponse::ok(
+        "GetSceneList",
+        ObsResponseData::SceneList {
+            current_program_scene_name: Some("Main".into()),
+            current_preview_scene_name: None,
+            scenes: vec![ObsSceneInfo {
+                scene_name: "Main".into(),
+                scene_index: 0,
+            }],
+        },
+    );
+    let _ = ep.submit_obs_response(102, &resp).unwrap();
+    let (rd, r_obs) = ep.poll_response().unwrap().unwrap();
+    assert_eq!(rd.correlation_id, 102);
+    assert_eq!(r_obs, SasosControlReply::Obs(resp));
+
+    let batch_res = ScriptRpcMessage::BatchResult {
+        batch_id: "batch-sasos".into(),
+        committed: true,
+        applied_count: 2,
+        rolled_back: false,
+        error: None,
+    };
+    let _ = ep.submit_script_batch_result(104, &batch_res).unwrap();
+    let (_, r_batch) = ep.poll_response().unwrap().unwrap();
+    assert_eq!(r_batch, SasosControlReply::ScriptBatchResult(batch_res));
+
+    let _ = ep.submit_presentation_state(103, 1, 3, 0, 2, true).unwrap();
+    let (_, r_pres) = ep.poll_response().unwrap().unwrap();
+    assert_eq!(
+        r_pres,
+        SasosControlReply::PresentationState {
+            slide_index: 1,
+            total_slides: 3,
+            step_index: 0,
+            total_steps: 2,
+            advanced: true,
+        }
+    );
+}
+
+#[test]
+fn cli_schema_advertises_sasos_preferred_transport() {
+    let s = schema();
+    assert_eq!(s.get_str("preferredLocalTransport"), Some("sasos-ring"));
+    let transports = s.get_arr("transports").unwrap();
+    assert_eq!(transports[0].as_str(), Some("sasos-ring"));
+}
+

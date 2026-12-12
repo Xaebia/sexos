@@ -214,6 +214,8 @@ const PUSHFILE_IDLE: PushfileRx = PushfileRx {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PullPhase { Idle, Stat, Reading }
 
+/// One Files read per hex line. Kept at 1 KiB: 6 KiB lines (12 KiB of hex) dropped the
+/// x17's tether mid-pull (image 380), so bigger chunks wait for a fix in the send path.
 const PULL_CHUNK_BYTES: usize = 1024;
 const PULL_OUT_HEADROOM: usize = PULL_CHUNK_BYTES * 2 + 64;
 
@@ -1192,6 +1194,9 @@ impl Tether {
                 self.pullfile.fs_submitted = false;
                 let path = self.pullfile.path;
                 let plen = self.pullfile.path_len;
+                // A handle Files forgot (it restarted): opened again by path, once, if
+                // the path still names the same file; the same chunk is asked again.
+                if st == sex_pdx::fs::BAD_HANDLE && crate::fs_commands::pull_may_reopen() { return; }
                 if st != sex_pdx::fs::OK {
                     self.emit_pull_err(&path[..plen], "read failed", st, sb);
                     self.pullfile_reset();

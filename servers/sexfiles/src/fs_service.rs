@@ -6,6 +6,9 @@ use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
 use sex_pdx::SLOT_BUF_LEND;
 use sexfs::{Device, Error, Fs, Kind, Memory, Slot, BLOCK};
 
+#[path = "handles.rs"]
+mod handles;
+
 const SECTORS: u64 = (BLOCK / 512) as u64;
 /// Blocks of tree cached in memory, once Files' memory has grown to hold them.
 const CACHE: usize = 1024;
@@ -69,6 +72,37 @@ fn groups(fs: &mut Fs<'static, Disk>, kind: u8, path: &[u8]) -> bool {
         }
         _ => !outside(path) && small(fs, path),
     }
+}
+/// `groups` for a request through a handle (`handles`), which knows the objects by id:
+/// `freed` is what the change may free (the file cut, removed or replaced).
+pub(crate) fn groups_held(fs: &mut Fs<'static, Disk>, kind: u8, flags: u64, freed: Option<sexfs::Stat>) -> bool {
+    let changes = matches!(kind, w::CREATE | w::MKDIR | w::REMOVE | w::RENAME | w::TRUNCATE | w::SET_TIME)
+        || kind == w::OPEN && flags & (w::open::CREATE | w::open::TRUNC) != 0;
+    changes && fs.statfs().free >= GROUP_FREE_MIN && freed.map_or(true, |st| st.size <= GROUP_FILE_MAX)
+}
+/// `run_from` with the group commit on (`grouped`), as a path request's `run` is.
+pub(crate) fn run_held(fs: &mut Fs<'static, Disk>, grouped: bool, r: w::Request, base: u64, path: &[u8], to_base: u64, data: &mut [u8]) -> Result<u32, Error> {
+    unsafe { GROUPED = grouped; }
+    let result = run_from(fs, r, base, path, to_base, data);
+    unsafe { GROUPED = false; }
+    result
+}
+/// A grouped change through a handle succeeded: it waits with the writes, and a rename
+/// (how a save is published) takes the group to the disk before its reply. False if
+/// that commit failed.
+pub(crate) fn grouped_done(fs: &mut Fs<'static, Disk>, kind: u8) -> bool {
+    pend(1);
+    let publish = kind == w::RENAME;
+    if publish || unsafe { UNCOMMITTED >= COMMIT_BYTES || LAST_WRITE.saturating_sub(FIRST_WRITE) >= COMMIT_AGE } { commit_writes(fs); }
+    !(publish && fs.has_changes())
+}
+/// A grouped change through a handle failed after it changed something: back to the
+/// last commit, and the group waiting with it is lost (said, as for a path request).
+pub(crate) fn grouped_failed(fs: &mut Fs<'static, Disk>, kind: u8, e: Error) {
+    let lost = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(UNCOMMITTED), 0) };
+    if lost != 0 { sex_pdx::serial_record!("[files.fs.group.lost] kind={} waiting={} error={:?}", kind, lost, e); }
+    let _ = fs.rollback();
+    forget_stats(None);
 }
 /// Uncommitted writes are waiting: the server polls rather than blocks until they commit.
 pub fn writes_pending() -> bool { unsafe { UNCOMMITTED != 0 } }
@@ -1129,6 +1163,7 @@ pub(super) fn prepare_recording_root()->sex_pdx::desktop_recording::BindStatus {
 pub(super) fn install_recording_binding(task:Option<u32>){
     let Some(index)=program_index(sex_pdx::desktop_recording::TARGET)else{return;};
     let binding=task.and_then(recording_binding);
+    handles::forget(w::PROGRAM_INDEX_BASE+index);
     if let Some(cache)=client_cache(w::PROGRAM_INDEX_BASE+index){w::stat_cache::forget(cache,None);}
     unsafe{
         (*core::ptr::addr_of_mut!(BINDINGS))[index]=binding;
@@ -1276,6 +1311,7 @@ pub fn bind(target: u32, task: u32) {
     if crate::restricted_runtime::denied(target){return;}
     if sex_pdx::desktop_recording::ENABLED&&target==sex_pdx::desktop_recording::TARGET{return;}
     let Some(index) = program_index(target) else { return };
+    handles::forget(w::PROGRAM_INDEX_BASE + index);
     unsafe { READ_IO[w::PROGRAM_INDEX_BASE + index] = w::ReadIoStats::ZERO; }
     unsafe { (*core::ptr::addr_of_mut!(LOCKS)).drop_client((w::PROGRAM_INDEX_BASE + index) as u8); }
     let loaded = unsafe { &mut *core::ptr::addr_of_mut!(LOADED) };
@@ -1377,8 +1413,11 @@ pub fn revoke_under(prefix: &[u8]) -> usize {
         if gone != 0 { remember_binding(index, b); }
         total += gone;
     }
-    // What any run was told about paths on that volume is stale now.
+    // What any run was told about paths on that volume is stale now, and what it held
+    // open there is closed.
     forget_stats(None);
+    let closed = handles::revoke_under(prefix);
+    if closed != 0 { sex_pdx::serial_record!("[files.handles.revoked] prefix={} handles={}", core::str::from_utf8(prefix).unwrap_or("?"), closed); }
     sex_pdx::serial_record!("[files.media.revoked] prefix={} grants={}", core::str::from_utf8(prefix).unwrap_or("?"), total);
     total
 }
@@ -1674,8 +1713,10 @@ pub fn handle(caller: u32, caller_task: u32, a: u64, offset: u64, length: u64) -
     let Some(mut r) = w::Request::decode(a, offset, length) else { return w::reply((a & 0xFF_FFFF) as u32, w::INVALID, 0) };
     // A direct read is a READ in every check; only the sexfs READ below may answer it
     // directly (`direct`), every other place answers it as a READ.
-    direct::ask((r.kind == w::READ_DIRECT).then_some(caller));
-    if r.kind == w::READ_DIRECT { r.kind = w::READ; }
+    // By path or by handle (`w::AT`): a handle's READ reaches the same sexfs READ.
+    let direct_read = r.kind & !w::AT == w::READ_DIRECT;
+    direct::ask(direct_read.then_some(caller));
+    if direct_read { r.kind = w::READ | (r.kind & w::AT); }
     // Services with a region answer only their one narrow request.
     if let Some(k) = w::SERVICE_CLIENTS.iter().position(|pd| *pd == caller) {
         return crate::gpu_firmware::handle(w::SERVICE_INDEX_BASE + k, r);
@@ -1739,7 +1780,7 @@ pub fn handle(caller: u32, caller_task: u32, a: u64, offset: u64, length: u64) -
     if r.kind == w::PING { return w::reply(r.seq, w::OK, 0); }
     let before = unsafe { (DEVICE_READ_CALLS, DEVICE_READ_BYTES) };
     let answer = handle_request(index, program, caller, r);
-    if r.kind == w::READ {
+    if r.kind & !w::AT == w::READ {
         unsafe {
             let own = &mut *core::ptr::addr_of_mut!(READ_IO).cast::<w::ReadIoStats>().add(index);
             own.requests = own.requests.saturating_add(1);
@@ -1848,6 +1889,12 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         return w::reply(r.seq, st, n);
     }
     let fs = match state { State::Ready(fs) => Some(fs), _ => None };
+    if r.kind & w::AT != 0 || matches!(r.kind, w::OPEN | w::CLOSE) {
+        // A program's handles are its run's (`handle` let only a bound run this far).
+        let binding = program.and_then(|k| unsafe { (*core::ptr::addr_of!(BINDINGS))[k].as_ref() });
+        if program.is_some() && binding.is_none() { return w::reply(r.seq, w::DENIED, 0); }
+        return handles::request(index, binding, r, region, fs);
+    }
     let mut path = [0u8; w::PATH_BYTES];
     let mut path_len = r.path_len as usize;
     path[..path_len].copy_from_slice(&region[..path_len]);
@@ -2115,10 +2162,16 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         }
     }
 }
+/// A WRITE through a handle took `bytes`: they wait for the next commit, which comes
+/// at once when enough wait (as for a WRITE by path).
+pub(crate) fn wrote_some(fs: &mut Fs<'static, Disk>, bytes: u64) {
+    pend(bytes);
+    if unsafe { UNCOMMITTED >= COMMIT_BYTES || LAST_WRITE.saturating_sub(FIRST_WRITE) >= COMMIT_AGE } { commit_writes(fs); }
+}
 /// Advisory locks programs hold on files (`w::LOCK`).
 static mut LOCKS: crate::file_locks::Table = crate::file_locks::Table::new();
 /// The lock name of a file known by its path (another volume, the encrypted home).
-fn path_lock(path: &[u8]) -> u64 {
+pub(crate) fn path_lock(path: &[u8]) -> u64 {
     1 << 63 | path.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)) >> 1
 }
 /// A file known by its path was renamed: its locks go with it, and nothing held on
@@ -2130,13 +2183,18 @@ fn locks_follow(from: &[u8], to: &[u8]) {
 /// spelling of its path and a rename meet the same lock; a file on another volume or in
 /// the encrypted home (whose ids are their own) by its path.
 fn lock(fs: &mut Fs<'static, Disk>, index: usize, program: Option<usize>, word: u64, path: &[u8]) -> u8 {
-    use crate::file_locks::Holder;
     let file = if crate::volumes::owns(path) || crate::home::owns(path) {
         path_lock(path)
     } else {
         match fs.open(path) { Ok(st) if st.kind == Kind::File => st.id & !(1 << 63), Ok(_) => return w::IS_DIR, Err(e) => return status(e) }
     };
     let task = program.and_then(|k| unsafe { (*core::ptr::addr_of!(BINDINGS))[k] }).map_or(0, |b| b.task);
+    lock_file(index, task, word, file)
+}
+/// One `w::LOCK` on the file named `file` (an id, or [`path_lock`]'s name), for the
+/// client at `index` whose run is `task` (also through a handle, `handles`).
+pub(crate) fn lock_file(index: usize, task: u32, word: u64, file: u64) -> u8 {
+    use crate::file_locks::Holder;
     let by = Holder { client: index as u8, task, token: word >> 8 };
     // A program's lock stands while its run does; Spindle's while Spindle asks.
     let live = |h: Holder| match (h.client as usize).checked_sub(w::PROGRAM_INDEX_BASE) {
@@ -2242,6 +2300,23 @@ pub fn read_media_program(name: &[u8], image: &mut [u8], remember: bool) -> Prog
         Err(code) => Program::Failed(code),
     }
 }
+/// True when `/bin/NAME` or a mounted volume's `programs/NAME` is a file: what a start by
+/// bare name would find outside the program store. Reads no program.
+pub fn has_program(name: &[u8]) -> bool {
+    use sex_pdx::program_store as store;
+    if name.is_empty() || name.len() > store::NAME_BYTES { return false; }
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    if matches!(state, State::Untried) { *state = bring_up(); }
+    let mut fs = match state { State::Ready(fs) => Some(fs), _ => None };
+    let mut path = [0u8; 32];
+    let at = store::BIN.len();
+    path[..at].copy_from_slice(store::BIN);
+    path[at..at + name.len()].copy_from_slice(name);
+    if let Some(fs) = fs.as_deref_mut() {
+        if fs.open(&path[..at + name.len()]).is_ok_and(|st| st.kind != Kind::Dir && st.size != 0) { return true; }
+    }
+    crate::volumes::has_program(fs, name)
+}
 /// A bare name looks in the program directory.
 pub fn read_named(name: &[u8], image: &mut [u8]) -> Program {
     unsafe { (*core::ptr::addr_of_mut!(LOADED)).1 = 0; (*core::ptr::addr_of_mut!(LOADED_ARGS)).1 = 0; *core::ptr::addr_of_mut!(LOADED_LAUNCHER) = None; }
@@ -2305,19 +2380,45 @@ fn run(fs: &mut Fs<'static, Disk>, r: w::Request, path: &[u8], data: &mut [u8], 
 }
 /// The requests every SexOS filesystem answers alike: the system disk's, and home's.
 pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[u8], data: &mut [u8]) -> Result<u32, Error> {
+    run_from(fs, r, sexfs::ROOT, path, sexfs::ROOT, data)
+}
+/// The same requests with `path` walked from the object `base`, which the caller holds
+/// by id (`handles`); a RENAME's second half is walked from `to_base`. `r.kind` is the
+/// plain kind (no `w::AT`), or `w::OPEN`.
+pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: u64, path: &[u8], to_base: u64, data: &mut [u8]) -> Result<u32, Error> {
+    let stat_out = |st: sexfs::Stat, data: &mut [u8]| {
+        data[..8].copy_from_slice(&((st.kind == Kind::Dir) as u64).to_le_bytes());
+        data[8..16].copy_from_slice(&st.size.to_le_bytes());
+        data[16..24].copy_from_slice(&st.mtime.to_le_bytes());
+        data[24..32].copy_from_slice(&st.id.to_le_bytes());
+    };
     // Modification times: Unix seconds from the civil clock (0 if it is unknown).
     let now = sex_pdx::civil_time_ms().map(|ms| ms / 1000).unwrap_or(0);
     match r.kind {
-        w::STAT => {
-            let st = fs.open(path)?;
-            data[..8].copy_from_slice(&((st.kind == Kind::Dir) as u64).to_le_bytes());
-            data[8..16].copy_from_slice(&st.size.to_le_bytes());
-            data[16..24].copy_from_slice(&st.mtime.to_le_bytes());
-            data[24..32].copy_from_slice(&st.id.to_le_bytes());
+        w::STAT => { stat_out(fs.open_in(base, path)?, data); Ok(32) }
+        // Finds the object, or makes it, in this one request: nothing can take the name
+        // between a look and a create. The caller turns the answer into a handle.
+        w::OPEN => {
+            let flags = r.offset;
+            let dir = flags & w::open::DIR != 0;
+            let st = match fs.open_in(base, path) {
+                Ok(_) if flags & (w::open::CREATE | w::open::EXCL) == w::open::CREATE | w::open::EXCL => return Err(Error::Exists),
+                Ok(st) if dir && st.kind != Kind::Dir => return Err(Error::NotDir),
+                Ok(st) if st.kind == Kind::Dir && flags & (w::open::FILE | w::open::TRUNC) != 0 => return Err(Error::IsDir),
+                Ok(st) if flags & w::open::TRUNC != 0 && st.size != 0 => { fs.truncate(st.id, 0, now)?; settle(fs)?; fs.stat(st.id)? }
+                Ok(st) => st,
+                Err(Error::NotFound) if flags & w::open::CREATE != 0 => {
+                    let id = if dir { fs.mkdir_in(base, path, now)? } else { fs.create_in(base, path, now)? };
+                    settle(fs)?;
+                    fs.stat(id)?
+                }
+                Err(e) => return Err(e),
+            };
+            stat_out(st, data);
             Ok(32)
         }
         w::LIST => {
-            let id = fs.open(path)?.id;
+            let id = fs.open_in(base, path)?.id;
             let (mut cursor, mut used, mut name) = (r.offset, w::LIST_HEAD, [0u8; sexfs::NAME_MAX]);
             let mut next = 0;
             while let Some((len, kind, child, after)) = fs.read_dir(id, cursor, &mut name)? {
@@ -2335,15 +2436,17 @@ pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[
             data[..8].copy_from_slice(&next.to_le_bytes());
             Ok(used as u32)
         }
-        w::MKDIR => { fs.mkdir(path, now)?; settle(fs)?; Ok(0) }
-        w::CREATE => { image_cache::invalidate_path(path); fs.create(path, now)?; settle(fs)?; Ok(0) }
-        w::REMOVE => { image_cache::invalidate_path(path); crate::versions::follow_remove(fs, path)?; fs.remove_path(path)?; settle(fs)?; Ok(0) }
+        w::MKDIR => { fs.mkdir_in(base, path, now)?; settle(fs)?; Ok(0) }
+        w::CREATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } fs.create_in(base, path, now)?; settle(fs)?; Ok(0) }
+        // A document's history (`.versions`) is kept by path: it follows removes and
+        // renames by path; one through a handle leaves it where it was.
+        w::REMOVE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); crate::versions::follow_remove(fs, path)?; } fs.unlink_in(base, path)?; settle(fs)?; Ok(0) }
         w::RENAME => {
             let split = path.iter().position(|b| *b == 0).ok_or(Error::Name)?;
-            image_cache::invalidate_path(&path[..split]);
-            image_cache::invalidate_path(&path[split + 1..]);
-            fs.rename(&path[..split], &path[split + 1..])?;
-            crate::versions::follow_rename(fs, &path[..split], &path[split + 1..], now)?;
+            if base == sexfs::ROOT { image_cache::invalidate_path(&path[..split]); }
+            if to_base == sexfs::ROOT { image_cache::invalidate_path(&path[split + 1..]); }
+            fs.rename_in(base, &path[..split], to_base, &path[split + 1..])?;
+            if base == sexfs::ROOT && to_base == sexfs::ROOT { crate::versions::follow_rename(fs, &path[..split], &path[split + 1..], now)?; }
             settle(fs)?;
             Ok(0)
         }
@@ -2370,7 +2473,7 @@ pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[
             }
         }
         w::MOVE_IF_ID => {
-            if r.length != 0 { return Err(Error::Name); }
+            if r.length != 0 || base != sexfs::ROOT { return Err(Error::Name); }
             let split = path.iter().position(|b| *b == 0).ok_or(Error::Name)?;
             image_cache::invalidate_path(&path[..split]);
             image_cache::invalidate_path(&path[split + 1..]);
@@ -2381,7 +2484,7 @@ pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[
         // Both go through private memory: the client can change its region at any time, and
         // checksums must be over the bytes we keep, not bytes it might still be changing.
         w::READ => {
-            let st = fs.open(path)?;
+            let st = fs.open_in(base, path)?;
             if let Some(client) = direct::take() {
                 if let Some(blocks) = direct::read(fs, st.id, st.size, client, r.offset, r.length, data) { return Ok(blocks); }
             }
@@ -2395,15 +2498,15 @@ pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[
             let total = r.length as usize;
             let own = unsafe { &mut *core::ptr::addr_of_mut!(OWN) };
             if total > data.len() || total > own.len() { return Err(Error::TooBig); }
-            let st = fs.open(path)?;
-            image_cache::invalidate_path(path);
+            let st = fs.open_in(base, path)?;
+            if base == sexfs::ROOT { image_cache::invalidate_path(path); }
             own[..total].copy_from_slice(&data[..total]);
             // sexfs ends the write short after progress, as Linux does, so the counted
             // prefix commits with the rest.
             Ok(fs.write(st.id, r.offset, &own[..total], now)? as u32)
         }
-        w::TRUNCATE => { image_cache::invalidate_path(path); let st = fs.open(path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
-        w::SET_TIME => { let st = fs.open(path)?; fs.set_mtime(st.id, r.offset)?; settle(fs)?; Ok(0) }
+        w::TRUNCATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } let st = fs.open_in(base, path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
+        w::SET_TIME => { let st = fs.open_in(base, path)?; fs.set_mtime(st.id, r.offset)?; settle(fs)?; Ok(0) }
         w::SYNC => { fs.commit()?; Ok(0) }
         w::STATFS => {
             let s = fs.statfs();

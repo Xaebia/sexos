@@ -6,7 +6,7 @@
   the files into the DMA pool. The memory goes back when the run ends (release restarts it).
 - ABI: `sex_pdx::fs::SERVICE_CLIENTS = [GPU_PD]` takes file-region index
   `SPINDLE_TARGETS.len()`; every program index moved up by one (`PROGRAM_INDEX_BASE`).
-  New request kind `fs::GPU_FIRMWARE` (56): GPU service only, fixed ESP path, read only.
+  New request kind `fs::GPU_FIRMWARE` (60; 56 is SAVE_VERSION): GPU service only, fixed ESP path, read only.
 - Kernel: boot route GPU -> Files on `SLOT_STORAGE` (`boot_routes::Svc::Gpu`, `Ids` 17
   wide) and the GPU service's file region (skipped when sexgpu-nv is not spawned).
 - sex-disk: `Fat::open_file` + `Fat::read_at` (ranged reads, host test).
