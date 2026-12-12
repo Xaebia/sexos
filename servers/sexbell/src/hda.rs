@@ -123,6 +123,8 @@ const POOL_NEEDS: usize = MIC_RING_AT + MIC_RING_BYTES;
 
 /// How long one controller or codec step may take before it counts as broken.
 const SPIN: u32 = 200_000;
+/// Bounded spin limit when waiting for `SD_CTL_RUN` to clear on stop.
+const STOP_SPIN: u32 = 5_000;
 
 pub struct Hda {
     mmio: usize,
@@ -133,6 +135,8 @@ pub struct Hda {
     rirb_rp: u16,
     codec: u32,
     sd: u32,
+    /// Whether the output stream's DMA engine (`SD_CTL_RUN`) is running.
+    running: bool,
     /// Period the controller was reading at the last look.
     tail: usize,
     /// Next period Bell writes.
@@ -570,12 +574,54 @@ impl Hda {
 
     fn start(&mut self) -> Result<(), &'static str> {
         let sd = self.sd;
+        self.w8(sd + SD_STS, SD_STS_ALL);
         self.w32(sd + SD_CTL, STREAM_TAG << 20 | SD_CTL_RUN | self.ioce());
         if !self.wait(|h| h.r32(sd + SD_CTL) & SD_CTL_RUN != 0) { return Err("stream_run"); }
+        self.running = true;
         Ok(())
     }
 
-    /// Bring up the controller, a codec, an output route and the running stream.
+    /// Stops the output stream's DMA engine (`SD_CTL_RUN = 0`), waits for the
+    /// controller to acknowledge the halt, and clears `SD_STS` (W1C).
+    pub fn stop_stream(&mut self) -> bool {
+        if !self.running { return true; }
+        let sd = self.sd;
+        self.w32(sd + SD_CTL, STREAM_TAG << 20 | self.ioce());
+        let mut stopped = false;
+        for i in 0..STOP_SPIN {
+            if self.r32(sd + SD_CTL) & SD_CTL_RUN == 0 { stopped = true; break; }
+            if i % 64 == 63 { sex_pdx::sys_yield(); }
+            core::hint::spin_loop();
+        }
+        self.w8(sd + SD_STS, SD_STS_ALL);
+        self.advance();
+        self.running = false;
+        if stopped {
+            sex_pdx::serial_record!("[bell.hda.dma] run=0");
+        } else {
+            sex_pdx::serial_record!("[bell.hda.dma] run=0 timeout=1");
+        }
+        stopped
+    }
+
+    /// Starts or stops the output stream's DMA engine (`SD_CTL_RUN`), logging
+    /// transitions so idle systems halt continuous BDL DMA fetches.
+    pub fn set_running(&mut self, run: bool) -> bool {
+        if run == self.running { return true; }
+        if run {
+            if self.start().is_ok() {
+                sex_pdx::serial_record!("[bell.hda.dma] run=1");
+                true
+            } else {
+                false
+            }
+        } else {
+            self.stop_stream()
+        }
+    }
+
+    /// Bring up the controller, a codec, an output route and the configured stream
+    /// (left stopped with `SD_CTL_RUN = 0` until playback starts).
     /// `irq`: the lease has a vector, so periods end with an interrupt. `pci_vendor`:
     /// the controller's PCI vendor (AMD's may skip the caches, see `flush`).
     pub fn open(view: m::RegionView, dma: m::RegionView, irq: bool, pci_vendor: u16) -> Result<Hda, &'static str> {
@@ -583,6 +629,7 @@ impl Hda {
         if (dma.length as usize) < POOL_NEEDS { return Err("dma_small"); }
         let mut h = Hda { mmio: view.virtual_address as usize, length: view.length as usize,
             dma_va: dma.virtual_address as usize, dma_pa, corb_wp: 0, rirb_rp: 0, codec: 0, sd: 0,
+            running: false,
             tail: 0, head: 1, queued: [false; PERIODS], pending: 0, vendor: 0, dac: 0, pins: 0,
             routes: [None; MAX_OUTPUTS], outputs: 0, on: 0, home: 0, auto: true,
             mics: [None; MAX_MICS], mic_count: 0, mic_sd: 0, mic_on: None, mic_tail: 0, walk: 0,
@@ -645,7 +692,7 @@ impl Hda {
         h.select(on);
         h.follow_jack();
         h.stream()?;
-        h.start()?;
+        sex_pdx::serial_record!("[bell.hda.dma] run=0");
         // The microphone needs an input stream descriptor; the first one is it.
         if h.r16(GCAP) >> 8 & 0xf != 0 && h.mic_count > 0 { h.mic_sd = SD_BASE; }
         h.tail = h.position();

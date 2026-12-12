@@ -286,11 +286,24 @@ impl Card {
             Card::Usb { link, .. } => link.card().is_some() && link.room() >= PERIOD_FRAMES as u64,
         }
     }
-    /// The HD Audio stream runs from the start; a virtio stream starts once fed.
+    /// Starts the playback stream once fed: virtio starts its PCM stream and HDA
+    /// enables `SD_CTL_RUN` DMA.
     fn start(&mut self) -> bool {
         match self {
             Card::Virtio { card, stream, .. } => card.pcm_start(*stream).is_ok(),
-            Card::Hda(_) | Card::Acp(_) | Card::Pair(_) | Card::Usb { .. } => true,
+            Card::Hda(h) => h.set_running(true),
+            Card::Acp(_) | Card::Pair(_) | Card::Usb { .. } => true,
+        }
+    }
+    /// Stops idle HDA output DMA (`SD_CTL_RUN = 0`) so silent audio does not
+    /// continuously fetch BDL periods and block deep package C-states. Returns
+    /// true when `Player::started` should be cleared so the next playback calls
+    /// `Card::start()`.
+    fn stop_idle(&mut self) -> bool {
+        match self {
+            Card::Hda(h) => { let _ = h.set_running(false); true }
+            Card::Pair(p) => { let _ = p.monitors.set_running(false); false }
+            _ => false,
         }
     }
     fn stream(&self) -> u32 { match self { Card::Virtio { stream, .. } => *stream, _ => 0 } }
@@ -968,7 +981,9 @@ impl crate::pair::Monitors for crate::hda::Hda {
     fn pick(&mut self, k: usize) -> bool { self.select(1 << k) }
     fn room(&mut self) -> bool { crate::hda::Hda::room(self) }
     fn submit(&mut self, period: &[u8]) -> Option<u16> {
-        crate::hda::Hda::submit(self, period.try_into().ok()?)
+        let token = crate::hda::Hda::submit(self, period.try_into().ok()?)?;
+        let _ = self.set_running(true);
+        Some(token)
     }
     fn done(&mut self, token: u16) -> bool { crate::hda::Hda::done(self, token) }
 }
@@ -1105,8 +1120,9 @@ fn usb_check() {
                     // The old card's microphone stops before it waits; Bell starts the
                     // right one again on its next turn.
                     if p.hearing && !p.mic_usb { p.card.input_run(false); p.hearing = false; p.asked = 0; }
-                    let old = core::mem::replace(&mut p.card, card);
-                    if !matches!(old, Card::Usb { .. }) { *parked = Some((old, p.started)); }
+                    let mut old = core::mem::replace(&mut p.card, card);
+                    let stopped = old.stop_idle();
+                    if !matches!(old, Card::Usb { .. }) { *parked = Some((old, p.started && !stopped)); }
                     // Periods still with the old card play out there; counting starts again.
                     p.forget_flying(); p.started = false;
                 }
@@ -1320,12 +1336,18 @@ pub fn wait_ticks() -> u64 {
     if moved { 1 } else { w.doorbell_waits += 1; sex_pdx::SELF_WAIT_MAX_TICKS }
 }
 
-/// Before Bell blocks for a message with nothing playing: the card stops
-/// interrupting, so an idle Bell is never woken by the silent stream.
+/// Before Bell blocks for a message with nothing playing: disarm interrupts and
+/// halt HDA output DMA (`SD_CTL_RUN = 0`), so an idle Bell neither wakes nor
+/// blocks deep package C-states with continuous silent BDL fetches.
 pub fn quiet() {
     let Some(p) = player() else { return };
+    if p.card.irq() {
+        p.card.arm(false);
+    }
+    if p.card.stop_idle() {
+        p.started = false;
+    }
     if !p.card.irq() { return; }
-    p.card.arm(false);
     let _ = sex_pdx::device::irq_take();
     p.card.ack();
 }
