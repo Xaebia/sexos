@@ -42,6 +42,17 @@ crate, because that runner had no hardware virtualization. So:
   virtualization; emulated, it builds and runs selfhello and selfasm. The result's
   `whole_workspace` says which.
 
+## Second QEMU run (fork run 48898580946, with KVM)
+
+The whole workspace reached sex-std and stopped there: `attempt to declare
+sys_sexos_dlopen with signature () ... already declared with signature (i64, ...)`.
+sex-std's build script listed what the library exports to shared objects as
+`extern "C" { #[link_name = "sys_..."] fn sN(); }`, a second declaration of functions
+the same crate defines. LLVM accepts that; Cranelift does not. The table of addresses
+is now assembly (`.quad name` per export in `.data.rel.ro`, read through
+`__sex_std_host`), which names a symbol without a signature. Nothing changes for a
+program: the same names resolve to the same functions.
+
 ## Proof
 
 QEMU: step "SexOS builds and runs a std program" of job native-rustc compiles x86_64,
