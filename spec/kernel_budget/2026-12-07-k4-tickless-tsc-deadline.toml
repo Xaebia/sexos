@@ -1,0 +1,2 @@
+change = 155
+reason = "Raised. K4 tickless one-shot TSC-deadline LAPIC timer (LVT 0x40000|0x20, WRMSR IA32_TSC_DEADLINE 0x6E0, invariant-TSC TICKS catchup, earliest-deadline self-wait skip, and multi-ms idle arming gated on ARAT) is ring-0 timer/scheduler hardware control and cannot live in a ring-3 server."

@@ -498,6 +498,22 @@ pub fn idle() {
         let v = p.load(Ordering::Relaxed);
         t.add(sex_idle::State { hint: v as u32 & 0xFF, latency_us: (v >> 8) as u32, kind: (v >> 40) as u8 });
     }
+    let tickless = crate::apic::is_tsc_deadline();
+    if tickless {
+        let now = crate::apic::sync_ticks();
+        let earliest = crate::scheduler::earliest_self_wait_deadline();
+        let local_deferred = if core == 0 {
+            crate::program_workers::earliest_deadline()
+        } else if core as u32 == crate::smp::guest_core() {
+            crate::program_records::earliest_deadline()
+        } else {
+            u64::MAX
+        };
+        let max_ms = if core == 0 { 50 } else { 100 };
+        let sleep_ms = crate::scheduler::self_wait::tickless_sleep_ms(now, earliest, local_deferred, max_ms);
+        crate::apic::arm_oneshot_ms(sleep_ms);
+    }
+    let tsc0 = if tickless { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
     let before = crate::apic::until_tick_us();
     let limit = PROFILE_IDLE_LIMIT_US[PROFILE.load(Ordering::Relaxed) as usize % 3];
     let pick = if t.is_empty() { None } else { sex_idle::choose(&t, &IDLE_HISTORY[core].lock(), before, limit) };
@@ -512,9 +528,14 @@ pub fn idle() {
             }
         }
     }
-    // The timer is periodic: a later reading above the earlier one means the tick came.
-    let after = crate::apic::until_tick_us();
-    let slept = if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after };
+    let slept = if tickless {
+        crate::apic::arm_oneshot_ms(1);
+        crate::apic::tsc_to_us(unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(tsc0))
+    } else {
+        // The timer is periodic: a later reading above the earlier one means the tick came.
+        let after = crate::apic::until_tick_us();
+        if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after }
+    };
     IDLE_HISTORY[core].lock().record(slept);
 }
 

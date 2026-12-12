@@ -16,6 +16,7 @@ impl Deadline{
   self.at.compare_exchange(0,at,Ordering::AcqRel,Ordering::Acquire).ok().map(|_|at)
  }
  pub fn cancel(&self){self.at.store(0,Ordering::Release);}
+ pub fn peek(&self)->Option<u64>{let d=self.at.load(Ordering::Acquire);(d!=0).then_some(d)}
  /// One claim only; competing IPC wake/cancellation can win instead. A timer
  /// wake may coalesce with another event and never means an inbox was consumed.
  pub fn take_due(&self,now:u64)->Option<u64>{
@@ -37,5 +38,31 @@ impl<T,const N:usize> BootInventory<T,N>{
  pub fn visit(&self,mut f:impl FnMut(*mut T)){
   if !self.sealed.load(Ordering::Acquire){return;}
   for slot in &self.tasks{let task=slot.load(Ordering::Acquire);if !task.is_null(){f(task);}}
+ }
+}
+
+/// Maximum safe one-shot sleep (ms) on any core so no armed timed wait or local
+/// deferred deadline fires more than 1 ms late.
+pub fn tickless_sleep_ms(now: u64, earliest_wait: u64, local_deferred: u64, max_ms: u64) -> u64 {
+ let next = earliest_wait.min(local_deferred);
+ if next <= now { return 1; }
+ next.saturating_sub(now).clamp(1, max_ms.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+ use super::*;
+
+ #[test]
+ fn tickless_sleep_caps_at_earliest_deadline_on_every_core() {
+  assert_eq!(tickless_sleep_ms(1000, 1005, u64::MAX, 50), 5);
+  assert_eq!(tickless_sleep_ms(1000, 1005, u64::MAX, 100), 5);
+  // Local deferred deadline (worker/record poll) earlier than global wait wins.
+  assert_eq!(tickless_sleep_ms(1000, 1020, 1003, 50), 3);
+  assert_eq!(tickless_sleep_ms(1000, u64::MAX, 1007, 100), 7);
+  // Due or overdue deadline wakes in 1 ms.
+  assert_eq!(tickless_sleep_ms(1000, 990, u64::MAX, 100), 1);
+  assert_eq!(tickless_sleep_ms(1000, u64::MAX, u64::MAX, 50), 50);
+  assert_eq!(tickless_sleep_ms(1000, u64::MAX, u64::MAX, 100), 100);
  }
 }

@@ -254,14 +254,17 @@ pub fn call(pd:&ProtectionDomain,op:u64,a:u64,b:u64)->[u64;3]{
         }
     })
 }
+static EARLIEST_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
+pub fn earliest_deadline() -> u64 { EARLIEST_DEADLINE.load(Ordering::Acquire) }
 /// A record's own sleep deadline: wake it by bucket, never by scanning every record.
 pub fn armed(pd:u64,at:u64){
     let index=(pd-BASE as u64) as usize;
     WHEEL[at as usize%WHEEL_SLOTS][index/64].fetch_or(1<<(index%64),Ordering::Relaxed);
+    EARLIEST_DEADLINE.fetch_min(at,Ordering::AcqRel);
 }
 /// Timer path. Costs nothing while no record lives.
 pub fn poll(now:u64){
-    if LIVE.load(Ordering::Relaxed)==0{LAST_POLLED.store(now,Ordering::Relaxed);return}
+    if LIVE.load(Ordering::Relaxed)==0{LAST_POLLED.store(now,Ordering::Relaxed);EARLIEST_DEADLINE.store(u64::MAX,Ordering::Release);return}
     let Some(_held)=try_lock()else{return};
     // A running record that was ended loses its pages now: it faults on return.
     let tenant=TENANT.load(Ordering::Relaxed);
@@ -274,6 +277,14 @@ pub fn poll(now:u64){
             while bits!=0{
                 let index=word_index*64+bits.trailing_zeros() as usize;bits&=bits-1;
                 if record(index).state==State::Live{unsafe{crate::scheduler::wake_record_if_due(record(index).task,now);}}
+            }
+        }
+    }
+    if EARLIEST_DEADLINE.load(Ordering::Acquire)<=now{
+        EARLIEST_DEADLINE.store(u64::MAX,Ordering::Release);
+        for d in 1..=100u64{
+            if WHEEL[(now+d) as usize%WHEEL_SLOTS].iter().any(|w|w.load(Ordering::Relaxed)!=0){
+                EARLIEST_DEADLINE.fetch_min(now+d,Ordering::AcqRel);break;
             }
         }
     }
