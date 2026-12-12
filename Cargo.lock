@@ -939,6 +939,7 @@ dependencies = [
  "sex-dav",
  "sex-fetch",
  "sex-font",
+ "sex-office",
  "sex-pdx",
  "sex-theme",
 ]
@@ -6243,6 +6244,8 @@ dependencies = [
  "sex-image",
  "sex-office",
  "sex-std",
+ "sex-theme",
+ "unicode-segmentation",
  "vellum-edit",
 ]
 
@@ -6772,6 +6775,8 @@ name = "quil-core"
 version = "0.1.0"
 dependencies = [
  "memchr",
+ "miniz_oxide 0.9.1",
+ "sha1 0.10.7",
 ]
 
 [[package]]
@@ -8381,6 +8386,7 @@ dependencies = [
  "sex-font",
  "sex-icons",
  "sex-pdx",
+ "sex-theme",
 ]
 
 [[package]]
@@ -9522,8 +9528,10 @@ dependencies = [
  "gridcraft-engine",
  "quick-xml 0.41.0",
  "serde_json",
+ "sex-font",
  "sex-office",
  "sex-std",
+ "sex-theme",
  "zip 3.0.0",
 ]
 
@@ -11517,6 +11525,8 @@ dependencies = [
  "hayro",
  "lopdf",
  "miniz_oxide 0.9.1",
+ "p256",
+ "sha2 0.10.9",
 ]
 
 [[package]]
