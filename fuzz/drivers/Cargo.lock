@@ -229,6 +229,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness"
+version = "0.1.0"
+dependencies = [
+ "sex-hwdb",
+]
+
+[[package]]
 name = "hmac"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -398,6 +405,10 @@ name = "sex-hid-touch"
 version = "0.1.0"
 
 [[package]]
+name = "sex-hwdb"
+version = "0.1.0"
+
+[[package]]
 name = "sex-i2c-dw"
 version = "0.1.0"
 
@@ -488,6 +499,7 @@ name = "sexos-driver-fuzz"
 version = "0.1.0"
 dependencies = [
  "acpi",
+ "harness",
  "libfuzzer-sys",
  "p256",
  "sex-gpu-intel",
