@@ -208,8 +208,21 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
     let mut mark = [0u64; WORDS];
     let mut any = false;
     let mut set = |a: i32, b: i32| {
-        let (a, b) = (a.max(x0i) as usize, b.min(x1i).max(0) as usize);
-        for x in a..b.max(a) { mark[x / 64] |= 1 << (x % 64); any = true; }
+        let a = a.max(x0i) as usize;
+        let b = b.min(x1i).max(0) as usize;
+        if a >= b { return; }
+        any = true;
+        let (w0, b0) = (a / 64, a % 64);
+        let (w1, b1) = ((b - 1) / 64, (b - 1) % 64);
+        if w0 == w1 {
+            let count = b1 - b0 + 1;
+            let mask = if count == 64 { !0u64 } else { ((1u64 << count) - 1) << b0 };
+            mark[w0] |= mask;
+        } else {
+            mark[w0] |= !0u64 << b0;
+            for w_idx in (w0 + 1)..w1 { mark[w_idx] = !0u64; }
+            mark[w1] |= if b1 == 63 { !0u64 } else { (1u64 << (b1 + 1)) - 1 };
+        }
     };
     for v in wins {
         let reach = v.shadow.reach() as i32;
@@ -256,7 +269,7 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
             if x < x0 || x >= x1 { continue; }
             let xi = x as i32;
             if overlay.is_some_and(|o| o.holds(xi, yi)) { continue; }
-            let cur = unsafe { core::ptr::read_volatile(row_ptr.add(x)) };
+            let cur = unsafe { *row_ptr.add(x) };
             let top = wins.iter().position(|v| v.holds(xi, yi));
             let out = match top {
                 None => shape::darken(cur, shade_under(xi, None)),
@@ -282,7 +295,7 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
                     }
                 }
             };
-            if out != cur { unsafe { core::ptr::write_volatile(row_ptr.add(x), out); } }
+            if out != cur { unsafe { *row_ptr.add(x) = out; } }
         }
     }
     split(2, t2);

@@ -164,6 +164,7 @@ mod wallpaper_mark;
 mod desktop_widgets;
 mod decor_lut;
 mod decor;
+mod decor_lut;
 mod desk_theme;
 mod chrome_candy;
 mod silkbar_anim;
@@ -2682,7 +2683,7 @@ fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>
         if mode!=sex_pdx::screen_state::NORMAL{
             for(index,pixel)in row[first..end].iter().enumerate(){unsafe{core::ptr::write_volatile(out.add(first+index),sex_pdx::screen_state::shade(sex_pdx::desktop_look::night(*pixel,night),mode));}}
         }else if night==0{
-        for(index,pixel)in row[first..end].iter().enumerate(){unsafe{core::ptr::write_volatile(out.add(first+index),*pixel);}}
+            unsafe{core::ptr::copy_nonoverlapping(row.as_ptr().add(first),out.add(first),end-first);}
         }else{
             // Night light warms the finished frame on its way out.
             for(index,pixel)in row[first..end].iter().enumerate(){unsafe{core::ptr::write_volatile(out.add(first+index),sex_pdx::desktop_look::night(*pixel,night));}}
@@ -3143,7 +3144,7 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
             } else {
                 scene.tokens.bar.panel_glow // low-contrast bar edge
             };
-            unsafe { core::ptr::write_volatile(fb.add(y * w + x), c); }
+            unsafe { *fb.add(y * w + x) = c; }
         }
     }
     raster_rows(fb, vis_bar_h, h, 0, w, w, h, scene);
