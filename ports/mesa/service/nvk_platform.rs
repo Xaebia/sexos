@@ -110,10 +110,32 @@ pub unsafe extern "C" fn sexos_nvk_platform_take(out: *mut Message) -> bool {
     true
 }
 
+/// Offer heap pages to `lender` via `SYS_DMA` `OP_OFFER`.
+/// Matches `sex_pdx::dma_lend::offer_to` register-for-register so `ports/mesa`
+/// compiles cleanly on `master` before the GPU memory loan PR lands.
+fn dma_offer_to(lender: u32, va: u64, bytes: u64, access: u64) -> Result<(), u64> {
+    let status: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") sex_pdx::dma_lend::SYS_DMA => status,
+            in("rdi") sex_pdx::dma_lend::OP_OFFER,
+            inlateout("rsi") va => _,
+            inlateout("rdx") bytes => _,
+            inlateout("r10") u64::from(lender) => _,
+            inlateout("r8") access => _,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    if status != 0 { Err(status) } else { Ok(()) }
+}
+
 #[no_mangle]
 pub extern "C" fn sexos_nvk_platform_offer(pages: *mut c_void, bytes: u64) -> u64 {
     let access = sex_pdx::dma_lend::DEVICE_READ | sex_pdx::dma_lend::DEVICE_WRITE;
-    match sex_pdx::dma_lend::offer_to(GPU_PD, pages as u64, bytes, access) {
+    match dma_offer_to(GPU_PD, pages as u64, bytes, access) {
         Ok(()) => 0,
         Err(status) => status.max(1),
     }
