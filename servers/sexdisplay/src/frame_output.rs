@@ -65,7 +65,7 @@ impl Store {
     fn span_len(&self)->usize{self.layout().span_bytes() as usize/4}
     fn all_rows(&self)->Rows{Rows{first:0,end:self.layout().height()}}
     fn erase(&mut self,index:usize){
-        for offset in 0..self.span_len(){unsafe{core::ptr::write_volatile(self.pointer(index).add(offset),0);}}
+        unsafe{core::ptr::write_bytes(self.pointer(index),0,self.span_len());}
         if Some(index)!=self.front{self.behind=self.all_rows();}
     }
     pub fn prepare(&mut self,full:bool)->Option<Preparation<'_>>{
@@ -85,7 +85,9 @@ impl Store {
                 unsafe{core::ptr::copy_nonoverlapping(self.pointer(front).add(start),self.pointer(candidate).add(start),count);}
             }
             self.behind=Rows::NONE;
-            for offset in self.len()..self.span_len(){unsafe{core::ptr::write_volatile(self.pointer(candidate).add(offset),0);}}
+            if self.span_len()>self.len(){
+                unsafe{core::ptr::write_bytes(self.pointer(candidate).add(self.len()),0,self.span_len()-self.len());}
+            }
         }
         Some(Preparation{store:self,candidate,next_generation,full,committed:false,within:None})
     }
@@ -96,6 +98,38 @@ impl Store {
     pub(crate) fn set_generation_for_test(&mut self,value:u64){self.generation=value;}
 }
 
+/// 64-bit unrolled row equality check (8 pixels / 32 bytes per iteration) for soft-float x86_64.
+#[inline]
+pub fn rows_equal_u64(a:&[u32],b:&[u32])->bool{
+    if a.len()!=b.len(){return false;}
+    let n=a.len();
+    let ap=a.as_ptr();
+    let bp=b.as_ptr();
+    let mut i=0usize;
+    unsafe{
+        while i+8<=n{
+            let a0=core::ptr::read_unaligned(ap.add(i) as *const u64);
+            let b0=core::ptr::read_unaligned(bp.add(i) as *const u64);
+            let a1=core::ptr::read_unaligned(ap.add(i+2) as *const u64);
+            let b1=core::ptr::read_unaligned(bp.add(i+2) as *const u64);
+            let a2=core::ptr::read_unaligned(ap.add(i+4) as *const u64);
+            let b2=core::ptr::read_unaligned(bp.add(i+4) as *const u64);
+            let a3=core::ptr::read_unaligned(ap.add(i+6) as *const u64);
+            let b3=core::ptr::read_unaligned(bp.add(i+6) as *const u64);
+            if ((a0^b0)|(a1^b1)|(a2^b2)|(a3^b3))!=0{return false;}
+            i+=8;
+        }
+        while i+2<=n{
+            let a0=core::ptr::read_unaligned(ap.add(i) as *const u64);
+            let b0=core::ptr::read_unaligned(bp.add(i) as *const u64);
+            if a0!=b0{return false;}
+            i+=2;
+        }
+        if i<n&&*ap.add(i)!=*bp.add(i){return false;}
+    }
+    true
+}
+
 /// changed_rows, looking only at rows `within`: the caller drew nowhere else, so
 /// every other row still equals the front it was copied from. A cursor-only frame
 /// compares its few cursor rows instead of reading both whole frames.
@@ -104,8 +138,8 @@ pub fn changed_rows_within(a:&[u32],b:&[u32],width:usize,within:Rows)->Rows{
     let height=a.len()/width;
     let (first,end)=(within.first.min(height),within.end.min(height));
     let row=|y:usize|y*width..(y+1)*width;
-    let Some(first)=(first..end).find(|&y|a[row(y)]!=b[row(y)])else{return Rows::NONE};
-    let last=(first..end).rev().find(|&y|a[row(y)]!=b[row(y)]).unwrap_or(first);
+    let Some(first)=(first..end).find(|&y|!rows_equal_u64(&a[row(y)],&b[row(y)]))else{return Rows::NONE};
+    let last=(first..end).rev().find(|&y|!rows_equal_u64(&a[row(y)],&b[row(y)])).unwrap_or(first);
     Rows{first,end:last+1}
 }
 
@@ -114,8 +148,8 @@ pub fn changed_rows(a:&[u32],b:&[u32],width:usize)->Rows{
     if width==0||a.len()!=b.len(){return Rows{first:0,end:if width==0{0}else{a.len()/width}};}
     let height=a.len()/width;
     let row=|y:usize|y*width..(y+1)*width;
-    let Some(first)=(0..height).find(|&y|a[row(y)]!=b[row(y)])else{return Rows::NONE};
-    let last=(first..height).rev().find(|&y|a[row(y)]!=b[row(y)]).unwrap_or(first);
+    let Some(first)=(0..height).find(|&y|!rows_equal_u64(&a[row(y)],&b[row(y)]))else{return Rows::NONE};
+    let last=(first..height).rev().find(|&y|!rows_equal_u64(&a[row(y)],&b[row(y)])).unwrap_or(first);
     Rows{first,end:last+1}
 }
 

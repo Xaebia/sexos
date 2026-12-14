@@ -1034,7 +1034,7 @@ fn raster_row_with(fb:*mut u32,y:usize,x0:usize,x1:usize,w:usize,h:usize,scene: 
                 match mark{
                     // The SexOS wallpaper's lips: this run crosses them.
                     Some((m0,m1)) if x<m1&&end>m0=>for px in x..end{
-                        unsafe{core::ptr::write_volatile(fb.add(y*w+px),wallpaper_mark::pixel(px,y,w,h,back));}
+                        unsafe{*fb.add(y*w+px)=wallpaper_mark::pixel(px,y,w,h,back);}
                     },
                     _=>unsafe{core::slice::from_raw_parts_mut(fb.add(y*w+x),end-x).fill(back);},
                 }
@@ -1050,7 +1050,7 @@ fn raster_row_with(fb:*mut u32,y:usize,x0:usize,x1:usize,w:usize,h:usize,scene: 
             let color=if let Some(row)=row.as_mut(){
                 composite_pixel_source(x,y,w,h,under,row.source(x),scene)
             }else{composite_pixel(x,y,w,h,under,focused,scene)};
-            unsafe{core::ptr::write_volatile(fb.add(y*w+x),color);}
+            unsafe{*fb.add(y*w+x)=color;}
             x+=1;
         }
         decor::tally(1,t);
@@ -2710,6 +2710,86 @@ fn valid_scanout(fb:*mut u32,w:usize,h:usize)->bool{
 // This CPU copy is not an atomic hardware flip or vblank completion. Only the
 // spans that differ from the frame the output already shows are written, each
 // row at the scanout's own pitch (real GPUs pad rows).
+/// 64-bit unrolled changed-span finder (8 pixels / 32 bytes per step) for `publish_frame`.
+#[inline]
+fn find_changed_span_u64(row:&[u32],old:&[u32])->Option<(usize,usize)>{
+    let w=row.len().min(old.len());
+    if w==0{return None;}
+    let rp=row.as_ptr();
+    let op=old.as_ptr();
+    let mut i=0usize;
+    unsafe{
+        while i+8<=w{
+            let r0=core::ptr::read_unaligned(rp.add(i) as *const u64);
+            let o0=core::ptr::read_unaligned(op.add(i) as *const u64);
+            let r1=core::ptr::read_unaligned(rp.add(i+2) as *const u64);
+            let o1=core::ptr::read_unaligned(op.add(i+2) as *const u64);
+            let r2=core::ptr::read_unaligned(rp.add(i+4) as *const u64);
+            let o2=core::ptr::read_unaligned(op.add(i+4) as *const u64);
+            let r3=core::ptr::read_unaligned(rp.add(i+6) as *const u64);
+            let o3=core::ptr::read_unaligned(op.add(i+6) as *const u64);
+            if ((r0^o0)|(r1^o1)|(r2^o2)|(r3^o3))!=0{break;}
+            i+=8;
+        }
+        while i<w&&*rp.add(i)==*op.add(i){i+=1;}
+        if i==w{return None;}
+        let first=i;
+        let mut j=w;
+        while j>=first+8{
+            let k=j-8;
+            let r0=core::ptr::read_unaligned(rp.add(k) as *const u64);
+            let o0=core::ptr::read_unaligned(op.add(k) as *const u64);
+            let r1=core::ptr::read_unaligned(rp.add(k+2) as *const u64);
+            let o1=core::ptr::read_unaligned(op.add(k+2) as *const u64);
+            let r2=core::ptr::read_unaligned(rp.add(k+4) as *const u64);
+            let o2=core::ptr::read_unaligned(op.add(k+4) as *const u64);
+            let r3=core::ptr::read_unaligned(rp.add(k+6) as *const u64);
+            let o3=core::ptr::read_unaligned(op.add(k+6) as *const u64);
+            if ((r0^o0)|(r1^o1)|(r2^o2)|(r3^o3))!=0{break;}
+            j=k;
+        }
+        while j>first&&*rp.add(j-1)==*op.add(j-1){j-=1;}
+        Some((first,j))
+    }
+}
+
+/// 64-bit Write-Combining (WC) burst store to scanout/MMIO framebuffer.
+/// Aligns destination to 8 bytes, writes 4x u64 (32 bytes / 8 pixels) per iteration.
+#[inline]
+unsafe fn write_wc_span_u64(mut dst:*mut u32,src:&[u32]){
+    let mut i=0usize;
+    let n=src.len();
+    if n==0{return;}
+    let sp=src.as_ptr();
+    if (dst as usize)&4!=0{
+        core::ptr::write_volatile(dst,*sp);
+        dst=dst.add(1);
+        i=1;
+    }
+    while i+8<=n{
+        let p0=core::ptr::read_unaligned(sp.add(i) as *const u64);
+        let p1=core::ptr::read_unaligned(sp.add(i+2) as *const u64);
+        let p2=core::ptr::read_unaligned(sp.add(i+4) as *const u64);
+        let p3=core::ptr::read_unaligned(sp.add(i+6) as *const u64);
+        let d64=dst as *mut u64;
+        core::ptr::write_volatile(d64,p0);
+        core::ptr::write_volatile(d64.add(1),p1);
+        core::ptr::write_volatile(d64.add(2),p2);
+        core::ptr::write_volatile(d64.add(3),p3);
+        dst=dst.add(8);
+        i+=8;
+    }
+    while i+2<=n{
+        let p0=core::ptr::read_unaligned(sp.add(i) as *const u64);
+        core::ptr::write_volatile(dst as *mut u64,p0);
+        dst=dst.add(2);
+        i+=2;
+    }
+    if i<n{
+        core::ptr::write_volatile(dst,*sp.add(i));
+    }
+}
+
 fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>)->bool{
     let fb=gpu_back_buffer(fb);
     let pixels=frame.pixels;
@@ -2733,11 +2813,7 @@ fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>
         if access{break;}
         let row=&pixels[y*w..(y+1)*w];
         let (first,end)=match previous{
-            Some(old)=>{let old=&old[y*w..(y+1)*w];
-                // Most rows of a partial change are equal: one memcmp says so.
-                if row==old{continue;}
-                let Some(first)=(0..w).find(|&x|row[x]!=old[x])else{continue};
-                (first,(first..w).rev().find(|&x|row[x]!=old[x]).unwrap_or(first)+1)}
+            Some(old)=>{let Some(span)=find_changed_span_u64(row,&old[y*w..(y+1)*w])else{continue};span}
             None=>(0,w)};
         let out=unsafe{fb.add(y*pitch)};
         if mode!=sex_pdx::screen_state::NORMAL{
@@ -3184,7 +3260,7 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
             } else {
                 scene.tokens.bar.panel_glow // low-contrast bar edge
             };
-            unsafe { core::ptr::write_volatile(fb.add(y*w+x), c); }
+            unsafe { *fb.add(y*w+x) = c; }
         }
     }
     strip_cache::store(fb,w,strip_rows,bar,&clock_lines,scene);
