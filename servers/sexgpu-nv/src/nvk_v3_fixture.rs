@@ -31,6 +31,8 @@ use sex_gpu_nv::{
     compute_owned::V3FixtureChannel,
     interrupts::{EngineNonstall, NonstallService},
     nvk_queue::{push, Drain, Gpu, Op, Queues, Ranges, Rings, MAX_CONTEXTS},
+    program_slot::ProgramSlot,
+    program_vram::ProgramVram,
     regs,
     rm::Session,
     vas_map::{
@@ -127,6 +129,8 @@ pub(super) struct Service<'a> {
     next_ctx_seq: u32,
     /// Optional armed Graphics non-stall MSI for `WaitPoint`.
     irq: Option<NonstallIrq>,
+    /// Optional local GDDR6 VRAM pool for `DEVICE_LOCAL` allocations.
+    vram: Option<(ProgramVram, ProgramSlot)>,
 }
 
 struct ServiceRings<'s> {
@@ -246,24 +250,39 @@ impl Gpu for ServiceGpu<'_, '_> {
         let pin = self.pins.get(object).ok_or(())?;
         let owned = pin.device_address..pin.device_address + pin.pages * PAGE;
         // Record metadata first (validates range & capacity); roll back on HW error.
-        let result = unsafe {
-            self.vas.map_coherent(
-                self.bar0,
-                self.clock,
-                va,
-                bytes / PAGE,
-                pin.device_address + offset,
-                owned,
-                kind,
-            )
+        let result = if pin.is_vram {
+            unsafe {
+                self.vas.map_vram(
+                    self.bar0,
+                    self.clock,
+                    va,
+                    bytes / PAGE,
+                    pin.device_address + offset,
+                    owned,
+                    kind,
+                )
+            }
+        } else {
+            unsafe {
+                self.vas.map_coherent(
+                    self.bar0,
+                    self.clock,
+                    va,
+                    bytes / PAGE,
+                    pin.device_address + offset,
+                    owned,
+                    kind,
+                )
+            }
         };
         log!(
-            "{} phase=bind object={} va={:#x} bytes={:#x} kind={} device={:#x} result={:?}",
+            "{} phase=bind object={} va={:#x} bytes={:#x} kind={} aperture={} addr={:#x} result={:?}",
             LABEL,
             object,
             va,
             bytes,
             kind,
+            if pin.is_vram { "vram" } else { "sysmem" },
             pin.device_address + offset,
             result
         );
@@ -363,7 +382,20 @@ impl<'a> Service<'a> {
             released: [0; MAX_CONTEXTS],
             next_ctx_seq: 1,
             irq,
+            vram: None,
         }
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn with_vram_pool(mut self, pool: ProgramVram, slot: ProgramSlot) -> Self {
+        log!(
+            "{} phase=vram_pool base={:#x} bytes={:#x}",
+            LABEL,
+            pool.pool().start,
+            pool.total_bytes()
+        );
+        self.vram = Some((pool, slot));
+        self
     }
 
     fn completed(&self, k: usize) -> u64 {
@@ -500,6 +532,24 @@ impl<'a> Service<'a> {
                     Some(ns) => ns,
                     None => v3::LOST,
                 }
+            }
+            v3::Call::VramAlloc { epoch, pages } => {
+                if !mine(epoch) {
+                    return v3::STALE;
+                }
+                self.vram_alloc(bar0, m.caller_pd, pages)
+            }
+            v3::Call::VramFree { epoch, object } => {
+                if !mine(epoch) {
+                    return v3::STALE;
+                }
+                self.vram_free(object)
+            }
+            v3::Call::VramUsed { epoch } => {
+                if !mine(epoch) {
+                    return v3::STALE;
+                }
+                self.vram.as_ref().map_or(0, |(pool, _)| pool.used_bytes())
             }
         }
     }
@@ -642,7 +692,11 @@ impl<'a> Service<'a> {
 
     fn unpin(&mut self, object: u64) -> u64 {
         let pin = match self.pins.remove_if_unbound(object) {
-            Ok(p) => p,
+            Ok(p) if !p.is_vram => p,
+            Ok(p) => {
+                let _ = self.pins.insert_vram(p.caller, p.device_address, p.pages);
+                return v3::INVALID;
+            }
             Err(UnpinError::Stale) => return v3::STALE,
             Err(UnpinError::Busy) => return v3::BUSY,
         };
@@ -655,6 +709,67 @@ impl<'a> Service<'a> {
             // Re-insert so the service never loses track of a retained loan.
             let _ = self.pins.insert(pin.caller, pin.device_address, pin.pages);
             return v3::BUSY;
+        }
+        0
+    }
+
+    fn vram_alloc(&mut self, bar0: &mut Bar0, caller: u32, pages: u64) -> u64 {
+        if pages == 0 || pages > self.max_pin_pages() {
+            return v3::UNSUPPORTED;
+        }
+        if self.pins.pin_count() >= sex_gpu_nv::vas_map::MAX_PINS {
+            return v3::BUSY;
+        }
+        if let Err(status) = self.ensure_watch(caller) {
+            log!("{} phase=vram_refused step=watch caller={} status={:#x}", LABEL, caller, status);
+            return v3::DENIED;
+        }
+        let Some((pool, slot)) = self.vram.as_mut() else {
+            return v3::UNSUPPORTED;
+        };
+        let slot = *slot;
+        let bytes = pages * PAGE;
+        let dirty = match pool.alloc(slot, bytes) {
+            Ok(d) => d,
+            Err(_) => return v3::BUSY,
+        };
+        let extent = dirty.extent();
+        let alloc = match unsafe { dirty.clear(bar0) } {
+            Ok(a) => a,
+            Err(e) => {
+                pool.free_extent(slot, extent.start, extent.end - extent.start);
+                log!("{} phase=vram_refused step=clear caller={} bytes={:#x} err={:?}", LABEL, caller, bytes, e);
+                return v3::LOST;
+            }
+        };
+        let alloc_pages = alloc.pages();
+        let Some(object) = self.pins.insert_vram(caller, extent.start, alloc_pages) else {
+            pool.free_extent(slot, extent.start, extent.end - extent.start);
+            return v3::BUSY;
+        };
+        log!(
+            "{} phase=vram_alloc object={} caller={} phys={:#x} pages={} used={:#x}",
+            LABEL, object, caller, extent.start, alloc_pages, pool.used_bytes()
+        );
+        object
+    }
+
+    fn vram_free(&mut self, object: u64) -> u64 {
+        let pin = match self.pins.remove_if_unbound(object) {
+            Ok(p) if p.is_vram => p,
+            Ok(p) => {
+                let _ = self.pins.insert(p.caller, p.device_address, p.pages);
+                return v3::INVALID;
+            }
+            Err(UnpinError::Stale) => return v3::STALE,
+            Err(UnpinError::Busy) => return v3::BUSY,
+        };
+        if let Some((pool, slot)) = self.vram.as_mut() {
+            let freed = pool.free_extent(*slot, pin.device_address, pin.pages * PAGE);
+            log!(
+                "{} phase=vram_free object={} phys={:#x} pages={} chunks={} used={:#x}",
+                LABEL, object, pin.device_address, pin.pages, freed, pool.used_bytes()
+            );
         }
         0
     }
@@ -853,13 +968,24 @@ impl<'a> Service<'a> {
             }
             for &obj in &objects[..count] {
                 if let Some(pin) = self.pins.get(obj) {
-                    let back = dma_lend::give_back(pin.device_address);
-                    log!(
-                        "{} phase=give_back object={} device={:#x} pages={} result={:?} why={}",
-                        LABEL, pin.object, pin.device_address, pin.pages, back, why
-                    );
-                    if back.is_ok() {
+                    if pin.is_vram {
+                        if let Some((pool, slot)) = self.vram.as_mut() {
+                            let freed = pool.free_extent(*slot, pin.device_address, pin.pages * PAGE);
+                            log!(
+                                "{} phase=vram_free object={} phys={:#x} pages={} chunks={} why={}",
+                                LABEL, pin.object, pin.device_address, pin.pages, freed, why
+                            );
+                        }
                         let _ = self.pins.force_remove(obj);
+                    } else {
+                        let back = dma_lend::give_back(pin.device_address);
+                        log!(
+                            "{} phase=give_back object={} device={:#x} pages={} result={:?} why={}",
+                            LABEL, pin.object, pin.device_address, pin.pages, back, why
+                        );
+                        if back.is_ok() {
+                            let _ = self.pins.force_remove(obj);
+                        }
                     }
                 }
             }

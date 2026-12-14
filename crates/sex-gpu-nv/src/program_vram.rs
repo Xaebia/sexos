@@ -12,7 +12,7 @@ use crate::{pramin, program_slot::ProgramSlot, pte, Error, Mmio};
 use core::ops::Range;
 
 pub const CHUNK: u64 = 0x1_0000;
-pub const MAX_CHUNKS: usize = 512;
+pub const MAX_CHUNKS: usize = 4096;
 const PAGE: u64 = 4096;
 const FREE: u8 = 0;
 
@@ -46,6 +46,27 @@ impl ProgramVram {
     pub fn pool(&self) -> Range<u64> { self.base..self.base + self.chunks as u64 * CHUNK }
 
     pub fn free_chunks(&self) -> usize { self.owner[..self.chunks].iter().filter(|&&o| o == FREE).count() }
+
+    pub fn total_bytes(&self) -> u64 { self.chunks as u64 * CHUNK }
+
+    pub fn used_bytes(&self) -> u64 { (self.chunks - self.free_chunks()) as u64 * CHUNK }
+
+    /// Free one previously allocated extent `[addr, addr + bytes)` owned by `slot`.
+    pub fn free_extent(&mut self, slot: ProgramSlot, addr: u64, bytes: u64) -> usize {
+        if addr < self.base || bytes == 0 || (addr - self.base) % CHUNK != 0 || bytes % CHUNK != 0 {
+            return 0;
+        }
+        let first = ((addr - self.base) / CHUNK) as usize;
+        let count = (bytes / CHUNK) as usize;
+        let Some(end) = first.checked_add(count) else { return 0 };
+        if end > self.chunks { return 0; }
+        let tag = slot.index() + 1;
+        let mut freed = 0;
+        for owner in &mut self.owner[first..end] {
+            if *owner == tag { *owner = FREE; freed += 1; }
+        }
+        freed
+    }
 
     /// First fit, contiguous, rounded up to whole chunks.
     pub fn alloc(&mut self, slot: ProgramSlot, bytes: u64) -> Result<Dirty, Error> {

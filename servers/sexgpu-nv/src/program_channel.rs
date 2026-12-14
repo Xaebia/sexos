@@ -169,6 +169,13 @@ pub(super) fn proof(
         let pt_vram = ProgramVram::new(pt_ext.addr..pt_ext.end())
             .unwrap_or_else(|error| stop(LABEL, "b_pt_vram", error));
         let pt_pool = PageTablePool::new(pt_vram, slot_b);
+        // Reserve a 64 MiB GDDR6 DEVICE_LOCAL VRAM pool for program allocations.
+        let prog_vram_res = golden
+            .reserve_child_buffer(1024 * CHUNK, CHUNK)
+            .unwrap_or_else(|error| stop(LABEL, "b_prog_vram_pool", error));
+        let prog_vram_ext = prog_vram_res.extent();
+        let prog_vram = ProgramVram::new(prog_vram_ext.addr..prog_vram_ext.end())
+            .unwrap_or_else(|error| stop(LABEL, "b_prog_vram", error));
         // Arm the Graphics non-stall MSI vector (proved in irq-run1) for low-latency
         // WaitPoint wakes when the GPU lease provides an MSI vector.
         let nonstall_irq = (|| -> Option<super::nvk_v3_fixture::NonstallIrq> {
@@ -219,8 +226,9 @@ pub(super) fn proof(
             PROGRAM_ENGINES,
             Some(pt_pool),
             nonstall_irq,
-        );
-        core::hint::black_box((&tree_b, &tables_b, &pt_pool_res));
+        )
+        .with_vram_pool(prog_vram, slot_b);
+        core::hint::black_box((&tree_b, &tables_b, &pt_pool_res, &prog_vram_res));
         super::nvk_v3_fixture::serve(service, session, bar0, &mut clock)
     }
     // The 3D engine on program 1's own channel (the queue's C797 object).

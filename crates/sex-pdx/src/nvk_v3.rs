@@ -19,6 +19,9 @@ pub const WAIT_POINT: u32 = 7;
 pub const MEM_PIN: u32 = 8;
 pub const MEM_UNPIN: u32 = 9;
 pub const TIMESTAMP: u32 = 10;
+pub const VRAM_ALLOC: u32 = 11;
+pub const VRAM_FREE: u32 = 12;
+pub const VRAM_USED: u32 = 13;
 
 /// CTX_PAGE selectors.
 pub const PAGE_RING: u64 = 0;
@@ -80,6 +83,13 @@ pub enum Call {
     MemUnpin { epoch: u64, object: u64 },
     /// Reply: GPU time in nanoseconds (below 2^63).
     Timestamp { epoch: u64 },
+    /// Allocate `pages` (4 KiB units, rounded up to 64 KiB chunks) of zeroed
+    /// local GDDR6 VRAM (`DEVICE_LOCAL`). Reply: object handle (`1..2^62`).
+    VramAlloc { epoch: u64, pages: u64 },
+    /// Free a local VRAM object once no GPU VA mappings reference it.
+    VramFree { epoch: u64, object: u64 },
+    /// Reply: total local GDDR6 VRAM bytes currently allocated by the session.
+    VramUsed { epoch: u64 },
 }
 
 const PIN_PAGES_BITS: u32 = 16;
@@ -97,6 +107,9 @@ impl Call {
             Call::MemPin { epoch, address, pages } => (MEM_PIN, epoch, (address >> 12 << PIN_PAGES_BITS) | pages),
             Call::MemUnpin { epoch, object } => (MEM_UNPIN, epoch, object),
             Call::Timestamp { epoch } => (TIMESTAMP, epoch, 0),
+            Call::VramAlloc { epoch, pages } => (VRAM_ALLOC, epoch, pages),
+            Call::VramFree { epoch, object } => (VRAM_FREE, epoch, object),
+            Call::VramUsed { epoch } => (VRAM_USED, epoch, 0),
         };
         Wire { opcode: OP, args: [(VERSION << 32) | u64::from(method), a, b] }
     }
@@ -132,6 +145,9 @@ impl Call {
             }
             MEM_UNPIN => if b != 0 && b < 1 << 62 { Ok(Call::MemUnpin { epoch: a, object: b }) } else { Err(INVALID) },
             TIMESTAMP => zero(Call::Timestamp { epoch: a }),
+            VRAM_ALLOC => if b != 0 && b <= PIN_MAX_PAGES { Ok(Call::VramAlloc { epoch: a, pages: b }) } else { Err(INVALID) },
+            VRAM_FREE => if b != 0 && b < 1 << 62 { Ok(Call::VramFree { epoch: a, object: b }) } else { Err(INVALID) },
+            VRAM_USED => zero(Call::VramUsed { epoch: a }),
             _ => Err(UNSUPPORTED),
         }
     }
@@ -160,6 +176,9 @@ mod tests {
             Call::MemPin { epoch: 7, address: 0x1000, pages: 1 },
             Call::MemUnpin { epoch: 7, object: 9 },
             Call::Timestamp { epoch: 7 },
+            Call::VramAlloc { epoch: 7, pages: 256 },
+            Call::VramFree { epoch: 7, object: 9 },
+            Call::VramUsed { epoch: 7 },
         ] {
             let wire = call.wire();
             assert_eq!(wire.opcode, OP);

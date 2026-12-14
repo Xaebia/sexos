@@ -62,6 +62,7 @@ pub struct Pin {
     pub device_address: u64,
     pub pages: u64,
     pub bound_pages: u64,
+    pub is_vram: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +121,20 @@ impl PinTable {
     }
 
     pub fn insert(&mut self, caller: u32, device_address: u64, pages: u64) -> Option<u64> {
+        self.insert_with_kind(caller, device_address, pages, false)
+    }
+
+    pub fn insert_vram(&mut self, caller: u32, phys_address: u64, pages: u64) -> Option<u64> {
+        self.insert_with_kind(caller, phys_address, pages, true)
+    }
+
+    fn insert_with_kind(
+        &mut self,
+        caller: u32,
+        device_address: u64,
+        pages: u64,
+        is_vram: bool,
+    ) -> Option<u64> {
         if pages == 0 || pages > MAX_PIN_PAGES {
             return None;
         }
@@ -132,6 +147,7 @@ impl PinTable {
             device_address,
             pages,
             bound_pages: 0,
+            is_vram,
         });
         Some(object)
     }
@@ -596,14 +612,50 @@ impl DynamicVas {
         owned_iova: Range<u64>,
         kind: u8,
     ) -> Result<(), &'static str> {
+        unsafe {
+            self.map_aperture(mmio, clock, Aperture::CoherentSystem, va, pages, device_start, owned_iova, kind)
+        }
+    }
+
+    /// Map `pages` local GDDR6 VRAM pages starting at `phys_start` (within `owned_vram`)
+    /// at `[va, va + pages * 4096)` with GP100 PTE `kind`, then invalidate the GPU TLB.
+    ///
+    /// # Safety
+    /// Exclusive PRAMIN selector; `owned_vram` stays allocated & cleared until unmapped and TLB-flushed.
+    pub unsafe fn map_vram(
+        &mut self,
+        mmio: &mut impl Mmio,
+        clock: &mut impl Clock,
+        va: u64,
+        pages: u64,
+        phys_start: u64,
+        owned_vram: Range<u64>,
+        kind: u8,
+    ) -> Result<(), &'static str> {
+        unsafe {
+            self.map_aperture(mmio, clock, Aperture::LocalVideo, va, pages, phys_start, owned_vram, kind)
+        }
+    }
+
+    unsafe fn map_aperture(
+        &mut self,
+        mmio: &mut impl Mmio,
+        clock: &mut impl Clock,
+        aperture: Aperture,
+        va: u64,
+        pages: u64,
+        phys_start: u64,
+        owned: Range<u64>,
+        kind: u8,
+    ) -> Result<(), &'static str> {
         let mut written = 0u64;
         let mut res = Ok(());
         for i in 0..pages {
             let page_va = va + i * PAGE;
             let value = match pte::program_leaf(
-                Aperture::CoherentSystem,
-                owned_iova.clone(),
-                device_start + i * PAGE,
+                aperture,
+                owned.clone(),
+                phys_start + i * PAGE,
                 Access::ReadWrite,
                 kind,
             ) {
