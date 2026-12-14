@@ -91,13 +91,15 @@ impl<const N: usize> StartupInbox<N> {
     /// Refuse overflow BEFORE dequeuing another message; no unrelated work is
     /// dropped. The client must fail startup explicitly on InboxFull.
     pub fn wait_for_shell(&mut self) -> Result<(), WaitError> {
+        let mut backoff = crate::backoff::Backoff::new();
         while !self.ready {
             if self.len == N { return Err(WaitError::InboxFull); }
             if let Some(msg) = crate::pdx_try_listen_raw(0) {
                 // Capacity was checked before receive; this cannot overflow.
                 assert!(self.observe(msg).is_ok());
+                backoff.reset();
             }
-            crate::sys_yield();
+            if !self.ready { backoff.step(); }
         }
         Ok(())
     }

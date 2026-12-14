@@ -128,10 +128,11 @@ pub enum Event {
 
 /// Retries only while the service queue is full; anything else ends the program.
 fn call(slot: u64, op: u64, a: u64, b: u64, c: u64) -> u64 {
+    let mut backoff = sex_pdx::backoff::Backoff::new();
     loop {
         match pdx_call_checked(slot, op, a, b, c) {
             Ok(value) => return value,
-            Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+            Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
             Err(_) => sex_pdx::task_finish(2),
         }
     }
@@ -264,10 +265,11 @@ impl Window {
     /// Ask for full screen (a game: no title bar, no SilkBar) or leave it
     /// (`sex_pdx::fullscreen::OP_REQUEST`). Shell resizes the window to the whole screen.
     pub fn set_fullscreen(&self, on: bool) -> bool {
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         for _ in 0..64 {
             match pdx_call_checked(SLOT_SHELL, sex_pdx::fullscreen::OP_REQUEST, on as u64, 0, 0) {
                 Ok(_) => return true,
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
                 Err(_) => return false,
             }
         }
@@ -286,6 +288,7 @@ impl Window {
         // OP_WINDOW_OPEN_COMBINED (upsert+initial empty text+present) to Display,
         // and replies with `surface`. Waiting for Shell's reply via pdx_call_recv
         // orders Display's 0x10B strictly before any title/show/pixels call below.
+        let mut open_backoff = sex_pdx::backoff::Backoff::new();
         let combined = loop {
             match sex_pdx::ipc_recv::pdx_call_recv(
                 SLOT_SHELL,
@@ -306,7 +309,7 @@ impl Window {
                         if is_shell(&m) || is_answer(&m) { mailbox::put(m); }
                     };
                 }
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => open_backoff.step(),
                 Err(_) => break false,
             }
         };
@@ -398,9 +401,10 @@ impl Window {
         call(SLOT_DISPLAY, lifecycle::OP_APP_TITLE, self.surface, words.0, words.1);
         // Shell too, for the screen reader, which says it when the window has focus.
         // A full queue loses only the spoken name ("Program" is said instead).
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         for _ in 0..100 {
             match pdx_call_checked(SLOT_SHELL, lifecycle::OP_APP_TITLE, self.surface, words.0, words.1) {
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
                 _ => break,
             }
         }
@@ -634,10 +638,11 @@ pub mod menu {
     static mut NEXT: u32 = 1;
 
     fn send(w: [u64; 3]) -> bool {
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         for _ in 0..1000 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, rf::OP_RUFFLE, w[0], w[1], w[2]) {
                 Ok(_) => return true,
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
                 Err(_) => return false,
             }
         }
@@ -694,10 +699,11 @@ pub mod tray {
     static mut REPLY: pt::ReplyAssembler = pt::ReplyAssembler::new();
 
     fn send(op: u64, w: [u64; 3]) -> bool {
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         for _ in 0..1000 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, op, w[0], w[1], w[2]) {
                 Ok(_) => return true,
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
                 Err(_) => return false,
             }
         }
@@ -771,10 +777,11 @@ pub mod search {
     static mut ID: u8 = 0;
 
     fn send(p: wire::Packet) -> bool {
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         for _ in 0..1000 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, p.opcode, p.args[0], p.args[1], p.args[2]) {
                 Ok(_) => return true,
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
                 Err(_) => return false,
             }
         }
@@ -869,10 +876,11 @@ pub mod a11y {
         wire::pieces(bytes).all(|[a, b, c]| send(a, b, c))
     }
     fn send(a: u64, b: u64, c: u64) -> bool {
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         for _ in 0..1000 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, wire::OP_A11Y, a, b, c) {
                 Ok(_) => return true,
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
                 Err(_) => return false,
             }
         }
@@ -910,10 +918,11 @@ pub mod dnd {
     }
     fn send(message: d::Message) -> Result<(), Error> {
         let [a, b, c] = message.wire();
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         for _ in 0..200 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, d::OP_DRAG, a, b, c) {
                 Ok(_) => return Ok(()),
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
                 Err(_) => return Err(Error::Shell),
             }
         }
@@ -964,10 +973,11 @@ pub mod clipboard {
     }
     fn send(m: pc::Message) -> Result<(), Error> {
         let [a, b, c] = m.wire();
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         for _ in 0..200 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, pc::OP_CLIP, a, b, c) {
                 Ok(_) => return Ok(()),
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
                 Err(_) => return Err(Error::Shell),
             }
         }
@@ -1106,9 +1116,10 @@ pub mod launch {
     }
     /// Tells Shell how this run ends, waiting out a full queue for a while.
     pub fn report(status: u32) {
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         for _ in 0..200 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, l::OP_EXIT, status as u64, 0, 0) {
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
                 _ => return,
             }
         }
@@ -1117,7 +1128,7 @@ pub mod launch {
 
 pub mod files {
     use super::{is_answer, is_shell, mailbox, Window, FILES};
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicU32, Ordering};
     use sex_pdx::fs as w;
     use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
 
@@ -1144,16 +1155,16 @@ pub mod files {
         Some(direct::Stat { dir, size, modified, id })
     }
     /// Held while a request owns the shared region, from writing the path to reading the
-    /// answer.
-    static BUSY: AtomicBool = AtomicBool::new(false);
+    /// answer. Uses a 3-state futex lock (0 syscalls uncontended; futex park + instant wake).
+    static LOCK: sex_pdx::backoff::FutexLock = sex_pdx::backoff::FutexLock::new();
     struct Turn;
     impl Turn {
         fn take() -> Turn {
-            while BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { sex_pdx::sys_yield(); }
+            LOCK.lock();
             Turn
         }
     }
-    impl Drop for Turn { fn drop(&mut self) { BUSY.store(false, Ordering::Release); } }
+    impl Drop for Turn { fn drop(&mut self) { LOCK.unlock(); } }
     static SEQ: AtomicU32 = AtomicU32::new(0);
     /// The value Files sent with the last refusal (a package report's length).
     static REFUSED_VALUE: AtomicU32 = AtomicU32::new(0);
@@ -1175,13 +1186,14 @@ pub mod files {
         if path.len() > w::PATH_BYTES { return Err(w::NAME); }
         let _turn = Turn::take();
         let mut tries = 0;
+        let mut denied_backoff = sex_pdx::backoff::Backoff::new();
         let mut starting: Option<(u64, u32)> = None;
         loop {
             let region = region()?;
             region[..path.len()].copy_from_slice(path);
             fill(&mut region[w::PATH_BYTES..]);
             match once(&mut hold, kind, path.len(), offset, length) {
-                Err(w::DENIED) if tries < retries => { tries += 1; for _ in 0..20 { sex_pdx::sys_yield(); } }
+                Err(w::DENIED) if tries < retries => { tries += 1; denied_backoff.step(); }
                 // The run started before Shell's bind reached Files: wait for it, by time and
                 // not by a count, since on a quiet core a yield returns at once.
                 Err(w::STARTING) if kind == w::ARGS => {
@@ -1232,10 +1244,11 @@ pub mod files {
         let a = r.args();
         // Waits for the answer in the same kernel entry, which usually brings it back in
         // registers; Files runs next.
+        let mut call_backoff = sex_pdx::backoff::Backoff::new();
         let mut first = loop {
             match sex_pdx::ipc_recv::pdx_call_recv(sex_pdx::SLOT_STORAGE, w::OP, a[0], a[1], a[2]) {
                 Ok(m) => break m,
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => call_backoff.step(),
                 Err(_) => return Ok(Err(w::UNAVAILABLE)),
             }
         };
@@ -2155,9 +2168,10 @@ pub mod files {
     /// Tells Shell about this run's file question (`sex_pdx::file_chooser::OP_PICKER_*`).
     /// The call's result for the record.
     fn picker_note(window: &Window, op: u64, code: u8) -> Result<u64, u64> {
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         for _ in 0..200 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, op, window.target as u64, window.task as u64, code as u64) {
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
                 r => return r,
             }
         }
@@ -2322,7 +2336,7 @@ pub fn text(key: Key) -> Option<char> { key.char() }
 /// sockets ([`net::TcpStream`], [`net::TcpListener`], [`net::UdpSocket`]), over IPv4 or IPv6.
 pub mod net {
     use super::Window;
-    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
     use sex_pdx::web as w;
 
@@ -2350,20 +2364,16 @@ pub mod net {
     /// The task holding the shared region, by its thread pointer (`usize::MAX`: none),
     /// from filling it until the answer has been read back. The holder may take it
     /// again (a call inside a call), so a function holds it across its whole use.
-    static OWNER: AtomicUsize = AtomicUsize::new(usize::MAX);
-    static DEPTH: AtomicU32 = AtomicU32::new(0);
+    static LOCK: sex_pdx::backoff::ReentrantFutexLock = sex_pdx::backoff::ReentrantFutexLock::new();
     struct Turn;
     impl Turn {
         fn take() -> Turn {
-            let me = crate::tls::pointer();
-            if OWNER.load(Ordering::Acquire) == me { DEPTH.fetch_add(1, Ordering::Relaxed); return Turn; }
-            while OWNER.compare_exchange_weak(usize::MAX, me, Ordering::Acquire, Ordering::Relaxed).is_err() { sex_pdx::sys_yield(); }
-            DEPTH.store(1, Ordering::Relaxed);
+            LOCK.lock(crate::tls::pointer());
             Turn
         }
     }
     impl Drop for Turn {
-        fn drop(&mut self) { if DEPTH.fetch_sub(1, Ordering::Relaxed) == 1 { OWNER.store(usize::MAX, Ordering::Release); } }
+        fn drop(&mut self) { LOCK.unlock(); }
     }
     /// One open flow of this program, by its own number for it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2391,10 +2401,11 @@ pub mod net {
     /// the window, or to the mailbox for the task it belongs to.
     fn call_held(mut hold: Option<&mut Window>, flow: Flow, kind: u8, value: u64) -> Result<(u8, u32), Error> {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & 0x7F_FFFF;
+        let mut send_backoff = sex_pdx::backoff::Backoff::new();
         loop {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_NET, w::OP, w::request_on(seq, kind, flow.0), value, 0) {
                 Ok(_) => break,
-                Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+                Err(sex_pdx::ERR_SERVICE_NOT_READY) => send_backoff.step(),
                 Err(_) => return Err(Error::NotAllowed),
             }
         }
@@ -2411,7 +2422,7 @@ pub mod net {
                     // briefly recheck the mailbox if a worker thread stashed our reply.
                     None if !worker => {
                         if sex_pdx::sys_wait_self_ticks(super::MAILBOX_LOOK_TICKS).is_err() {
-                            sex_pdx::sys_yield();
+                            sex_pdx::backoff::sleep_ms(super::MAILBOX_LOOK_TICKS);
                         }
                         continue;
                     }
@@ -2435,7 +2446,7 @@ pub mod net {
     fn ok(r: (u8, u32)) -> Result<u32, Error> {
         match r.0 { w::OK | w::WAIT => Ok(r.1), w::DENIED => Err(Error::NotAllowed), w::OFFLINE => Err(Error::Offline), w::NO_NAME => Err(Error::NoName), w::BUSY => Err(Error::Busy), w::IN_USE => Err(Error::InUse), _ => Err(Error::Failed) }
     }
-    fn pause() { let until = sex_pdx::get_ticks() + 5; while sex_pdx::get_ticks() < until { sex_pdx::sys_yield(); } }
+    fn pause() { sex_pdx::backoff::sleep_ms(5); }
     fn find(hay: &[u8], needle: &[u8]) -> Option<usize> { hay.windows(needle.len()).position(|w| w == needle) }
     /// Fetches `url` into `out`: the HTTP status and the body's length, cut at `out.len()`.
     pub fn get(window: &mut Window, url: &[u8], out: &mut [u8]) -> Result<(u32, usize), Error> {
@@ -3509,11 +3520,16 @@ pub mod net {
         pub fn close(&mut self, window: &mut Window) { self.ex.cancel(window); }
     }
 
-    /// Waits on one exchange to the end, yielding while bytes are flowing.
+    /// Waits on one exchange to the end, backing off adaptively once the flow goes quiet.
     fn wait(window: &mut Window, ex: &mut Exchange) -> Result<(), Error> {
-        // While bytes are flowing the next frame is usually a scheduler turn away:
-        // yield first, and sleep a tick only once the flow has gone quiet.
-        while !ex.poll(window)? { if ex.idle() > 64 { pause(); } else if ex.idle() > 0 { sex_pdx::sys_yield(); } }
+        let mut backoff = sex_pdx::backoff::Backoff::new();
+        while !ex.poll(window)? {
+            if ex.idle() == 0 {
+                backoff.reset();
+            } else {
+                backoff.step();
+            }
+        }
         Ok(())
     }
 

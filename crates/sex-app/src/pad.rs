@@ -65,10 +65,11 @@ pub fn get(pad: u8) -> Option<(Info, Input, u8)> { state().pads.get(pad as usize
 /// this program's window has focus. False when it could not be sent.
 pub fn output(o: sex_pdx::app_pad::Output) -> bool {
     let [a, b] = o.wire();
+    let mut backoff = sex_pdx::backoff::Backoff::new();
     for _ in 0..64 {
         match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, sex_pdx::app_pad::OP_PAD_OUT, a, b, 0) {
             Ok(_) => return true,
-            Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+            Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
             Err(_) => return false,
         }
     }

@@ -34,11 +34,12 @@ fn call(staged: &[u8], verb: u8, key: u16, arg1: u64) -> Result<(u8, u64), Error
     words.push((sex_pdx::config::schema::wire::request(verb, key), arg1));
     for (i, &(x, y)) in words.iter().enumerate() {
         let last = i + 1 == words.len();
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         loop {
             let call = if last { sex_pdx::pdx_call_wait } else { sex_pdx::pdx_call };
             match call(sex_pdx::SLOT_STORAGE, k::OP, x, y, 0) {
                 (0, _) => break,
-                (sex_pdx::ERR_SERVICE_NOT_READY, _) => sex_pdx::sys_yield(),
+                (sex_pdx::ERR_SERVICE_NOT_READY, _) => backoff.step(),
                 _ => return Err(UNAVAILABLE),
             }
         }

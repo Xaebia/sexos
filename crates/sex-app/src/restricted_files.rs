@@ -1,5 +1,5 @@
 // Bounded private Files RPC. Exact retries retain the sequence and copied body.
-use super::super::{is_answer, is_shell, mailbox, mine, region, Turn, BUSY, FILES, SEQ};
+use super::super::{is_answer, is_shell, mailbox, mine, region, Turn, FILES, LOCK, SEQ};
 use core::sync::atomic::{AtomicU64, Ordering};
 use sex_pdx::{fs as f, restricted_job as w};
 static STALE: AtomicU64 = AtomicU64::new(0);
@@ -61,17 +61,15 @@ fn call<R>(
     let until = sex_pdx::get_ticks()
         .checked_add(120_000)
         .ok_or(f::UNAVAILABLE)?;
+    let mut turn_backoff = sex_pdx::backoff::Backoff::new();
     let _turn = loop {
         if sex_pdx::get_ticks() >= until || epoch()? != expected {
             return Err(f::UNAVAILABLE);
         }
-        if BUSY
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
+        if LOCK.try_lock() {
             break Turn;
         }
-        sex_pdx::sys_yield();
+        turn_backoff.step();
     };
     let area = region()?;
     area[..path.len()].copy_from_slice(path);
@@ -137,7 +135,7 @@ fn call<R>(
             }
         } else {
             if sex_pdx::sys_wait_self_ticks(1).is_err() {
-                sex_pdx::sys_yield();
+                sex_pdx::backoff::sleep_ms(1);
             }
         }
     }
@@ -300,10 +298,7 @@ pub fn begin_end(
     let until = sex_pdx::get_ticks()
         .checked_add(120_000)
         .ok_or(f::UNAVAILABLE)?;
-    if BUSY
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
+    if !LOCK.try_lock() {
         return Ok(None);
     }
     let turn = Turn;

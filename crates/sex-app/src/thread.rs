@@ -55,10 +55,16 @@ pub fn is_worker() -> bool {
 }
 
 /// Lets other tasks run while the caller waits for something it must look for itself:
-/// a few yields first, then short sleeps (`round` counts the looks so far).
+/// pure ring-3 spin first, then short yields, then tickless exponential sleep (`round`
+/// counts the looks so far).
 pub fn pause(round: u32) {
-    static NEVER: AtomicU32 = AtomicU32::new(0);
-    if round < 64 { sex_pdx::sys_yield(); } else { t::wait_for(NEVER.as_ptr(), 0, 1); }
+    match sex_pdx::backoff::action_for_round(round) {
+        sex_pdx::backoff::BackoffAction::Spin(n) => {
+            for _ in 0..n { core::hint::spin_loop(); }
+        }
+        sex_pdx::backoff::BackoffAction::Yield => sex_pdx::sys_yield(),
+        sex_pdx::backoff::BackoffAction::SleepMs(ms) => sex_pdx::backoff::sleep_ms(ms),
+    }
 }
 
 /// How many cores workers spread over. `parallel` uses this many tasks by default.

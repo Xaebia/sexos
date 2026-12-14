@@ -99,13 +99,15 @@ impl<const N: usize> StartupInbox<N> {
     /// Refuse overflow BEFORE dequeuing another message; no unrelated work is
     /// dropped. The client must fail startup explicitly on InboxFull.
     pub fn wait_for_display(&mut self) -> Result<(), WaitError> {
+        let mut backoff = crate::backoff::Backoff::new();
         while !self.ready {
             if self.len == N { return Err(WaitError::InboxFull); }
             if let Some(msg) = crate::pdx_try_listen_raw(0) {
                 // Capacity was checked before receive; this cannot overflow.
                 assert!(self.observe(msg).is_ok());
+                backoff.reset();
             }
-            crate::sys_yield();
+            if !self.ready { backoff.step(); }
         }
         Ok(())
     }
@@ -125,9 +127,10 @@ impl<const N: usize> StartupInbox<N> {
 /// Preserve the first shell display request on temporary ring saturation.
 /// Exhaustion is explicit, never a successful startup with a missing request.
 pub fn send_startup_display(opcode: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<u64, u64> {
+    let mut backoff = crate::backoff::Backoff::new();
     for _ in 0..STARTUP_SEND_ATTEMPTS {
         match crate::pdx_call_checked(SLOT_DISPLAY, opcode, arg0, arg1, arg2) {
-            Err(crate::ERR_SERVICE_NOT_READY) => crate::sys_yield(),
+            Err(crate::ERR_SERVICE_NOT_READY) => backoff.step(),
             result => return result,
         }
     }

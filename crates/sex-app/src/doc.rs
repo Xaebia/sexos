@@ -125,10 +125,11 @@ static DECLINED_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// (the person's next Close is final) so the program can ask.
 pub fn decline_close(window: &Window) {
     DECLINED_AT.store(sex_pdx::get_ticks(), core::sync::atomic::Ordering::Relaxed);
+    let mut backoff = sex_pdx::backoff::Backoff::new();
     for _ in 0..200 {
         match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, sex_pdx::app_lifecycle::OP_APP_CLOSE_DECLINED,
             window.target as u64, window.task as u64, sex_pdx::app_lifecycle::DECLINE_UNSAVED) {
-            Err(sex_pdx::ERR_SERVICE_NOT_READY) => sex_pdx::sys_yield(),
+            Err(sex_pdx::ERR_SERVICE_NOT_READY) => backoff.step(),
             _ => return,
         }
     }

@@ -15,10 +15,11 @@ fn mine(m: &sex_pdx::PdxMessage) -> bool {
 
 /// One request, answered before it returns. Other messages wait in the mailbox.
 fn call(verb: u8, key: u16, arg1: u64) -> Result<c::Reply, Error> {
+    let mut backoff = sex_pdx::backoff::Backoff::new();
     loop {
         match sex_pdx::pdx_call_wait(sex_pdx::SLOT_STORAGE, c::OP, c::request(verb, key), arg1, 0) {
             (0, _) => break,
-            (sex_pdx::ERR_SERVICE_NOT_READY, _) => sex_pdx::sys_yield(),
+            (sex_pdx::ERR_SERVICE_NOT_READY, _) => backoff.step(),
             _ => return Err(UNAVAILABLE),
         }
     }
@@ -82,11 +83,12 @@ pub fn password(verb: u8, password: &[u8]) -> Result<u8, Error> {
     for (a, b) in s::requests(password, verb) {
         // An unanswered PUT must not sleep for a reply: wait only on the closing verb.
         let answered = s::answered(a as u8); // the verb is arg0's low byte
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         loop {
             let call = if answered { sex_pdx::pdx_call_wait } else { sex_pdx::pdx_call };
             match call(sex_pdx::SLOT_STORAGE, s::OP, a, b, 0) {
                 (0, _) => break,
-                (sex_pdx::ERR_SERVICE_NOT_READY, _) => sex_pdx::sys_yield(),
+                (sex_pdx::ERR_SERVICE_NOT_READY, _) => backoff.step(),
                 _ => return Err(UNAVAILABLE),
             }
         }
@@ -121,11 +123,12 @@ fn account_call(words: &[(u64, u64)]) -> Result<(u8, u64), Error> {
     use sex_pdx::config::schema::account as a;
     for &(x, y) in words {
         let answered = a::answered(x as u8);
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         loop {
             let call = if answered { sex_pdx::pdx_call_wait } else { sex_pdx::pdx_call };
             match call(sex_pdx::SLOT_STORAGE, a::OP, x, y, 0) {
                 (0, _) => break,
-                (sex_pdx::ERR_SERVICE_NOT_READY, _) => sex_pdx::sys_yield(),
+                (sex_pdx::ERR_SERVICE_NOT_READY, _) => backoff.step(),
                 _ => return Err(UNAVAILABLE),
             }
         }
@@ -201,10 +204,11 @@ pub fn wink_sign_in(answer: &[u8]) -> Result<(), Error> {
 pub fn wink_advert(after: u32) -> Option<(u32, [u8; 20])> {
     use sex_pdx::wink_advert as w;
     let ask = |arg0: u64| -> Option<u64> {
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         loop {
             match sex_pdx::pdx_call_wait(sex_pdx::SLOT_STORAGE, w::OP, arg0, 0, 0) {
                 (0, _) => break,
-                (sex_pdx::ERR_SERVICE_NOT_READY, _) => sex_pdx::sys_yield(),
+                (sex_pdx::ERR_SERVICE_NOT_READY, _) => backoff.step(),
                 _ => return None,
             }
         }
@@ -243,11 +247,12 @@ fn trousseau_call(words: &[(u64, u64)]) -> Result<(u8, u64), Error> {
     use sex_pdx::config::schema::trousseau as t;
     for &(x, y) in words {
         let answered = t::answered(x as u8);
+        let mut backoff = sex_pdx::backoff::Backoff::new();
         loop {
             let call = if answered { sex_pdx::pdx_call_wait } else { sex_pdx::pdx_call };
             match call(sex_pdx::SLOT_STORAGE, t::OP, x, y, 0) {
                 (0, _) => break,
-                (sex_pdx::ERR_SERVICE_NOT_READY, _) => sex_pdx::sys_yield(),
+                (sex_pdx::ERR_SERVICE_NOT_READY, _) => backoff.step(),
                 _ => return Err(UNAVAILABLE),
             }
         }
@@ -301,10 +306,11 @@ pub mod backup {
         for (i, w) in words.iter().enumerate() { req[i] = (wire::request(t::PUT_WORD, i as u16), *w as u64); }
         // PUT_WORD gets no reply: send them, then ask for something that does.
         for &(x, y) in &req {
+            let mut backoff = sex_pdx::backoff::Backoff::new();
             loop {
                 match sex_pdx::pdx_call(sex_pdx::SLOT_STORAGE, t::OP, x, y, 0) {
                     (0, _) => break,
-                    (sex_pdx::ERR_SERVICE_NOT_READY, _) => sex_pdx::sys_yield(),
+                    (sex_pdx::ERR_SERVICE_NOT_READY, _) => backoff.step(),
                     _ => return Err(super::UNAVAILABLE),
                 }
             }
