@@ -150,17 +150,77 @@ pub(super) fn proof(
     // report semaphore push from it on this channel.
     #[cfg(feature = "nvk-program-service")]
     {
+        use sex_gpu_nv::{
+            program_vram::{ProgramVram, CHUNK},
+            vas_map::PageTablePool,
+        };
+        use sex_pdx::{device, nvidia_gpu as n};
         graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(LABEL, "b_vtd", error));
         let tables = super::nvk_v3_fixture::Tables {
-            local: b.image.local_extent(), root: b.image.levels()[0].physical,
+            local: b.image.local_extent(),
+            root: b.image.levels()[0].physical,
         };
-        let channel = unsafe { b.owner.into_v3_channel(
-            bar0, chip, &b.vas, &b.reservation, &b.route, b.object, b.token) }
-            .unwrap_or_else(|error| stop(LABEL, "b_v3_channel", error));
-        log!("{} phase=b_serving slot={} chid={} engines={:#x} (copy,2d,3d,m2mf,compute)",
-            LABEL, slot_b.index(), slot_b.chid(), PROGRAM_ENGINES);
-        let service = super::nvk_v3_fixture::Service::new(channel, 1, tables, PROGRAM_ENGINES);
-        core::hint::black_box((&tree_b, &tables_b));
+        // Reserve a 2 MiB cleared-on-demand VRAM pool for dynamic GA104 page tables
+        // covering Mesa NVK's VA_USABLE (0x1_2000_0000..1<<38) and VA_REPLAY ranges.
+        let pt_pool_res = golden
+            .reserve_child_buffer(32 * CHUNK, CHUNK)
+            .unwrap_or_else(|error| stop(LABEL, "b_pt_pool", error));
+        let pt_ext = pt_pool_res.extent();
+        let pt_vram = ProgramVram::new(pt_ext.addr..pt_ext.end())
+            .unwrap_or_else(|error| stop(LABEL, "b_pt_vram", error));
+        let pt_pool = PageTablePool::new(pt_vram, slot_b);
+        // Arm the Graphics non-stall MSI vector (proved in irq-run1) for low-latency
+        // WaitPoint wakes when the GPU lease provides an MSI vector.
+        let nonstall_irq = (|| -> Option<super::nvk_v3_fixture::NonstallIrq> {
+            let lease = device::at_slot(n::SLOT)?;
+            if lease.vectors == 0 {
+                return None;
+            }
+            let table = session.interrupt_table(bar0, &mut clock, info).ok()?;
+            let route = table.graphics_nonstall().ok()?;
+            let stale = route.prepare(bar0).ok()?;
+            let _ = device::irq_take();
+            route.arm(bar0);
+            if device::irq_unmask(n::SLOT, 0).is_err() {
+                route.quiesce(bar0);
+                return None;
+            }
+            log!(
+                "{} phase=b_irq_armed vector={} group={:#x} stale={}",
+                LABEL,
+                route.vector(),
+                route.group(),
+                stale as u8
+            );
+            Some(super::nvk_v3_fixture::NonstallIrq { route, bits: lease.bits() })
+        })();
+        let channel = unsafe {
+            b.owner.into_v3_channel(
+                bar0, chip, &b.vas, &b.reservation, &b.route, b.object, b.token,
+            )
+        }
+        .unwrap_or_else(|error| stop(LABEL, "b_v3_channel", error));
+        let epoch = sex_pdx::crash_log::self_epoch().unwrap_or(1);
+        log!(
+            "{} phase=b_serving slot={} chid={} epoch={} engines={:#x} pt_vram={:#x}+{:#x} msi={}",
+            LABEL,
+            slot_b.index(),
+            slot_b.chid(),
+            epoch,
+            PROGRAM_ENGINES,
+            pt_ext.addr,
+            pt_ext.size,
+            nonstall_irq.is_some() as u8
+        );
+        let service = super::nvk_v3_fixture::Service::new(
+            channel,
+            epoch,
+            tables,
+            PROGRAM_ENGINES,
+            Some(pt_pool),
+            nonstall_irq,
+        );
+        core::hint::black_box((&tree_b, &tables_b, &pt_pool_res));
         super::nvk_v3_fixture::serve(service, session, bar0, &mut clock)
     }
     // The 3D engine on program 1's own channel (the queue's C797 object).

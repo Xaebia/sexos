@@ -1271,8 +1271,15 @@ fn probe_compute_child(
                                             let tables = super::nvk_v3_fixture::Tables {
                                                 local: image.local_extent(), root: image.levels()[0].physical,
                                             };
-                                            let service = super::nvk_v3_fixture::Service::new(channel, 1, tables,
-                                                sex_pdx::nvidia_gpu::v3::ENGINE_COMPUTE);
+                                            let epoch = sex_pdx::crash_log::self_epoch().unwrap_or(1);
+                                            let service = super::nvk_v3_fixture::Service::new(
+                                                channel,
+                                                epoch,
+                                                tables,
+                                                sex_pdx::nvidia_gpu::v3::ENGINE_COMPUTE,
+                                                None,
+                                                None,
+                                            );
                                             super::nvk_v3_fixture::serve(service, &queue, session, bar0, &mut clock);
                                         }
                                         Err(error) => log!("[nvidia.nvk.v3] stopped phase=fixture reason={:?}", error),

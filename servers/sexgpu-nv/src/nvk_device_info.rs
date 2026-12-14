@@ -18,8 +18,9 @@ const VALUE_MASK: u64 = (1 << 48) - 1;
 const WRITING: u64 = u64::MAX;
 const PAGE_SIZE: u64 = 4096;
 
-// Mesa nvkmd engine bits (nvkmd.h): copy, 2D, 3D, M2MF, compute.
+// Mesa nvkmd engine bits (nvkmd.h): copy, 2D, 3D, M2MF, compute, bind.
 const ENGINES_HARDWARE: u64 = 1 | 2 | 4 | 8 | 16;
+const ENGINE_BIND: u64 = 32;
 const SYNC_TIMELINE: u64 = 1;
 const PCI_DISCRETE: u64 = 1;
 /// GPU address ranges in bytes (NVK_V3.md): usable, then capture/replay.
@@ -163,6 +164,17 @@ impl Store {
             .store(snapshot.epochs.service, Ordering::Release);
     }
 
+    /// Advertise `ENGINE_BIND` (bit 5) once the NVK v3 service is live and
+    /// accepting program contexts (Mesa's `sexos_nvk_pdx.c` requires
+    /// `ENGINES_QUEUE | ENGINE_BIND`). No-op if hardware facts were not published.
+    #[cfg_attr(not(any(feature = "nvk-v3-fixture", feature = "nvk-program-service")), allow(dead_code))]
+    pub(super) fn enable_bind_engine(&self) {
+        let cur = self.values[3].load(Ordering::Acquire);
+        if cur != 0 {
+            self.values[3].store(cur | ENGINE_BIND, Ordering::Release);
+        }
+    }
+
     /// Zero is unavailable. The caller identity must come from the PDX envelope.
     pub(super) fn reply(
         &self,
@@ -244,6 +256,8 @@ mod tests {
         assert_eq!(read(15), 0xd20f_0000_0400_0000);
         assert_eq!(read(16), 0xd210_0000_0800_0000);
         assert_eq!(store.reply((2, 8), (2, 17, 3), || Some(EPOCHS)), 0);
+        store.enable_bind_engine();
+        assert_eq!(read(3), 0xd203_0000_0000_003f);
     }
 
     #[test]
