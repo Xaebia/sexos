@@ -136,6 +136,29 @@ unsafe fn write_wc_span_u64(mut dst: *mut u32, src: &[u32]) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rows {
+    first: usize,
+    end: usize,
+}
+impl Rows {
+    const NONE: Self = Self { first: 0, end: 0 };
+}
+
+fn changed_rows_within_u64(a: &[u32], b: &[u32], width: usize, within: Rows) -> Rows {
+    let height = a.len() / width;
+    let (first, end) = (within.first.min(height), within.end.min(height));
+    let row = |y: usize| y * width..(y + 1) * width;
+    let Some(first) = (first..end).find(|&y| !rows_equal_u64(&a[row(y)], &b[row(y)])) else {
+        return Rows::NONE;
+    };
+    let last = (first..end)
+        .rev()
+        .find(|&y| !rows_equal_u64(&a[row(y)], &b[row(y)]))
+        .unwrap_or(first);
+    Rows { first, end: last + 1 }
+}
+
 // ── Scalar baselines (exact previous `sexdisplay` code) ──────────────────────
 
 #[inline(never)]
@@ -278,9 +301,9 @@ fn bench_before_after_1080p() {
 
     let t5 = Instant::now();
     for _ in 0..p_iters {
-        let first_r = (0..h).find(|&y| !rows_equal_u64(&front[y * w..(y + 1) * w], &prev[y * w..(y + 1) * w])).unwrap();
-        let last_r = (first_r..h).rev().find(|&y| !rows_equal_u64(&front[y * w..(y + 1) * w], &prev[y * w..(y + 1) * w])).unwrap() + 1;
-        for y in first_r..last_r {
+        let within = Rows { first: 500, end: 532 };
+        let cr = changed_rows_within_u64(&front, &prev, w, within);
+        for y in cr.first..cr.end {
             if let Some((f, e)) = find_changed_span_u64(&front[y * w..(y + 1) * w], &prev[y * w..(y + 1) * w]) {
                 unsafe { write_wc_span_u64(scanout.as_mut_ptr().add(y * w + f), &front[y * w + f..y * w + e]) };
             }
@@ -288,11 +311,42 @@ fn bench_before_after_1080p() {
     }
     let partial_after = t5.elapsed().as_secs_f64() * 1000.0 / p_iters as f64;
 
+    // 4. Strip-only (1920x50 clock tick)
+    for y in 12..36 {
+        for x in 1760..1900 {
+            front[y * w + x] = 0xFFF1_F5F9;
+        }
+    }
+    let t6 = Instant::now();
+    for _ in 0..p_iters {
+        let first_r = (0..h).find(|&y| front[y * w..(y + 1) * w] != prev[y * w..(y + 1) * w]).unwrap();
+        let last_r = (first_r..h).rev().find(|&y| front[y * w..(y + 1) * w] != prev[y * w..(y + 1) * w]).unwrap() + 1;
+        for y in first_r..last_r {
+            if let Some((f, e)) = find_changed_span_scalar(&front[y * w..(y + 1) * w], &prev[y * w..(y + 1) * w]) {
+                unsafe { write_wc_span_scalar(scanout.as_mut_ptr().add(y * w + f), &front[y * w + f..y * w + e]) };
+            }
+        }
+    }
+    let strip_before = t6.elapsed().as_secs_f64() * 1000.0 / p_iters as f64;
+
+    let t7 = Instant::now();
+    for _ in 0..p_iters {
+        let cr = changed_rows_within_u64(&front, &prev, w, Rows { first: 0, end: 50 });
+        for y in cr.first..cr.end {
+            if let Some((f, e)) = find_changed_span_u64(&front[y * w..(y + 1) * w], &prev[y * w..(y + 1) * w]) {
+                unsafe { write_wc_span_u64(scanout.as_mut_ptr().add(y * w + f), &front[y * w + f..y * w + e]) };
+            }
+        }
+    }
+    let strip_after = t7.elapsed().as_secs_f64() * 1000.0 / p_iters as f64;
+
     // Prevent dead-code elimination
     assert_eq!(scanout[500 * w + 400], 0xFFF4_3F5E);
+    assert_eq!(scanout[12 * w + 1760], 0xFFF1_F5F9);
     prev[0] = prev[0];
 
     println!("[bench.1080p] erase: before={erase_before:.3} ms after={erase_after:.3} ms speedup={:.2}x", erase_before / erase_after);
     println!("[bench.1080p] publish_full: before={pub_full_before:.3} ms after={pub_full_after:.3} ms speedup={:.2}x", pub_full_before / pub_full_after);
-    println!("[bench.1080p] partial_64x32: before={partial_before:.3} ms after={partial_after:.3} ms speedup={:.2}x", partial_before / partial_after);
+    println!("[bench.1080p] partial_64x32+limit_rows: before={partial_before:.3} ms after={partial_after:.3} ms speedup={:.2}x", partial_before / partial_after);
+    println!("[bench.1080p] strip_1920x50+limit_rows: before={strip_before:.3} ms after={strip_after:.3} ms speedup={:.2}x", strip_before / strip_after);
 }

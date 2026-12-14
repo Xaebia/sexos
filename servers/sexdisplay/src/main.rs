@@ -3142,15 +3142,32 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
     let prepared={let target=preparation.target();raster_batch(&target,scene,plan)};
     decor::end_frame();
     if !prepared{drop(preparation);backup.restore();return None;}
-    // A cursor-only frame wrote only where the arrow was and where it is now (the
-    // lock screen, a recording marker and the magnifier paint more): publication
-    // compares those rows, not both whole frames, for every pointer move.
-    if plan.cursor_only()&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
+    // Partial-frame row bounding: cursor-only, strip-only (clock tick), and
+    // Damage(rect) frames only touch their bounded row spans (plus cursor
+    // underlay/overlay and optional strip), so commit/publication skips scanning
+    // unchanged rows across the rest of the 1080p/4K framebuffer.
+    if !plan.is_full()&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked&&!unsafe{(*core::ptr::addr_of!(FRAME_METER)).hud_enabled()}{
         let span=CURSOR_ARROW_H*(scene.metrics.scale()as usize).max(3);
         let arrow_after=unsafe{CURSOR_UNDER_VALID.then_some(CURSOR_UNDER_Y)};
-        let rows=[arrow_before,arrow_after].into_iter().flatten().fold(frame_output::Rows::NONE,|r,y|
-            if r.is_empty(){frame_output::Rows{first:y,end:y+span}}else{frame_output::Rows{first:r.first.min(y),end:r.end.max(y+span)}});
-        preparation.limit_rows(rows);
+        let mut rows=[arrow_before,arrow_after].into_iter().flatten().fold(frame_output::Rows::NONE,|r,y|
+            if r.is_empty(){frame_output::Rows{first:y,end:(y+span).min(h)}}else{frame_output::Rows{first:r.first.min(y),end:r.end.max((y+span).min(h))}});
+        let union_rows=|r:frame_output::Rows,first:usize,end:usize|->frame_output::Rows{
+            let (first,end)=(first.min(h),end.min(h));
+            if first>=end{r}else if r.is_empty(){frame_output::Rows{first,end}}else{frame_output::Rows{first:r.first.min(first),end:r.end.max(end)}}
+        };
+        if plan.strip{
+            rows=union_rows(rows,0,scene.metrics.bar() as usize);
+        }
+        match plan.content{
+            Content::Cursor|Content::Settle|Content::None=>{
+                if plan.cursor_only()||plan.strip{preparation.limit_rows(rows);}
+            }
+            Content::Damage(rect)=>{
+                rows=union_rows(rows,rect.y,rect.bottom);
+                preparation.limit_rows(rows);
+            }
+            Content::Full|Content::Area=>{}
+        }
     }
     let t_commit=decor::cycles_now();
     if !preparation.commit(|frame|publish_frame(fb,w,h,frame)){backup.restore();return None;}
