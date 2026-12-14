@@ -31,6 +31,14 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/setup
+    - name: Reuse successful layout seeds from this test branch
+      # The builder still scans the new binaries and retries any rejected layout.
+      uses: actions/cache@v4
+      with:
+        path: target/**/*.layout-seed
+        key: x17-layout-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          x17-layout-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ github.ref_name }}-
     - name: Build and boot via single entrypoint
       run: GATE_DIR="$RUNNER_TEMP/sexos-runtime" bash scripts/master_runtime_gate.sh --probe 60 --keep-log
     - name: Upload the boot-slot image
