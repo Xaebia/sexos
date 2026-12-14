@@ -360,8 +360,17 @@ pub fn pdx_listen_raw(slot: u64) -> PdxMessage {
     }
 }
 
-/// Non-blocking listen — calls syscall 28 once, returns None if empty.
+/// Try to receive a message, yielding to the scheduler when the inbox is empty.
 pub fn pdx_try_listen_raw(slot: u64) -> Option<PdxMessage> {
+    let message = pdx_poll_raw(slot);
+    if message.is_none() {
+        sys_yield();
+    }
+    message
+}
+
+/// Poll a slot once. Callers that receive nothing choose how to wait.
+pub fn pdx_poll_raw(slot: u64) -> Option<PdxMessage> {
     let type_id: u64;
     let caller_pd: u64;
     let caller_task: u64;
@@ -383,9 +392,6 @@ pub fn pdx_try_listen_raw(slot: u64) -> Option<PdxMessage> {
         );
     }
     if type_id == 0 {
-        // Cooperative yield when idle — ensures other PDs get CPU time
-        // even when the preemptive LAPIC timer is unavailable.
-        sys_yield();
         None
     } else {
         Some(PdxMessage {

@@ -2831,9 +2831,14 @@ pub extern "C" fn _start() -> ! {
             // Sleep until the earliest subsystem timer or any incoming IPC message.
             // `sys_wait_self_ticks` wakes immediately on any incoming PDX message, so
             // interactive typing, remote tether commands, and bulk transfers stay instant.
-            match sex_pdx::pdx_try_listen_raw(0) {
+            match sex_pdx::pdx_poll_raw(0) {
                 Some(msg) => msg,
-                None => { let _ = sex_pdx::sys_wait_self_ticks(wait); continue }
+                None => {
+                    if sex_pdx::sys_wait_self_ticks(wait).is_err() {
+                        sex_pdx::sys_yield();
+                    }
+                    continue;
+                }
             }
         } else {
             sex_pdx::pdx_listen_raw(0)

@@ -212,13 +212,7 @@ fn fs_sync_call(seq: u32, kind: u8, path_len: usize, offset: u64, length: u64, s
         if sex_pdx::get_ticks() > deadline {
             return None;
         }
-        cur = match sex_pdx::pdx_try_listen_raw(0) {
-            Some(m) => Some(m),
-            None => {
-                sex_pdx::sys_yield();
-                None
-            }
-        };
+        cur = sex_pdx::pdx_try_listen_raw(0);
     }
 }
 

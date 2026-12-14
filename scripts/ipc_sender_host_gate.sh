@@ -12,6 +12,14 @@ Path(sys.argv[2]).write_text(source[start:end]+'\n')
 for name,next_name in [('pdx_listen_raw','pdx_try_listen_raw'),('pdx_try_listen_raw','pdx_listen')]:
  body=source.split('pub fn '+name+'(',1)[1].split('pub fn '+next_name+'(',1)[0]
  assert 'inlateout("rdi") slot => caller_task' in body and 'caller_task: u32::try_from(caller_task).unwrap_or(0)'in body
+# The cooperative wrapper still yields, while timed users can poll and park.
+wrapper=source.split('pub fn pdx_try_listen_raw(',1)[1].split('pub fn pdx_poll_raw(',1)[0]
+poll=source.split('pub fn pdx_poll_raw(',1)[1].split('pub fn pdx_listen(',1)[0]
+assert 'pdx_poll_raw(slot)' in wrapper and 'sys_yield();' in wrapper
+assert 'sys_yield()' not in poll and '28u64' in poll
+spindle=(root/'apps/spindle/src/main.rs').read_text()
+idle=spindle.split('match sex_pdx::pdx_poll_raw(0) {',1)[1].split('sex_pdx::pdx_listen_raw(0)',1)[0]
+assert re.search(r'None\s*=>\s*\{\s*if sex_pdx::sys_wait_self_ticks\(wait\).is_err\(\)\s*\{\s*sex_pdx::sys_yield\(\);\s*\}\s*continue;',idle)
 kernel=(root/'kernel/src/syscalls/mod.rs').read_text();listen=kernel.split('28 => { // SYSCALL_PDX_LISTEN',1)[1].split('29 => if crate::ipc::reply(',1)[0]
 # Every listen result leaves through return_event, which puts the event's sender task in rdi.
 assert 'return_event(regs, event)'in listen and 'regs.rdi'not in listen
