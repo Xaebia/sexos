@@ -79,6 +79,12 @@ pub const DMA_BYTES: u64 = 256 * 1024;
 /// Bell's pool when BOOT leased it an Intel HD Audio controller.
 pub const HDA_DMA_REGION_ID: u32 = 0x4300;
 pub const HDA_DMA_BYTES: u64 = 256 * 1024;
+/// Bell's second pool, for display audio whose graphics function another driver holds
+/// (`sex_pcipm::handover::audio_isolated`): only that requester reaches it, through its
+/// own IOMMU domain. Same size as the HD Audio pool.
+pub const SLOT_DISPLAY_HDA_DMA: u64 = 31;
+pub const DISPLAY_HDA_DMA_REGION_ID: u32 = 0x4301;
+pub const DISPLAY_HDA_DMA_BYTES: u64 = HDA_DMA_BYTES;
 /// The drive service's pool (the same one its NVMe path uses).
 pub const AHCI_DMA_REGION_ID: u32 = 3;
 pub const AHCI_DMA_BYTES: u64 = 512 * 1024;

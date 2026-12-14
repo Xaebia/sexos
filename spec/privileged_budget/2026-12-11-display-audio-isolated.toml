@@ -1,0 +1,2 @@
+change = 193
+reason = "PR 1415: HDMI audio on the RTX 3070 (01:00.1) gets its own IOMMU domain and DMA pool, fail-closed, so Bell's audio DMA cannot reach the GPU driver's memory; plus the AUDIO_USE power right and owner_of for the lease table. Measured with scripts/kernel_size.py: 38,374 on master 4616f300f, 38,567 with this PR. IOMMU context entries and bus-master checks are kernel work; the isolation rules themselves are host-tested in sex-iommu and sex-pcipm."

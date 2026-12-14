@@ -370,3 +370,12 @@ fn window_take_give_place() {
     assert_eq!(place(&[], 1 << 30, 1 << 30, 1 << 30, 1 << 31), Some(1 << 30));
     assert_eq!(place(&[], 1 << 30, 1 << 30, 1 << 30, (1 << 31) - 1), None);
 }
+
+#[test]
+fn a_device_named_by_firmware_reserved_memory_is_not_isolated() {
+    let audio = Bdf::new(1, 0, 1);
+    assert!(sex_iommu::isolatable(audio, &[]));
+    assert!(sex_iommu::isolatable(audio, &[(Bdf::new(0, 2, 0).sid(), Bdf::new(0, 2, 0).sid())]), "the iGPU's RMRR");
+    assert!(!sex_iommu::isolatable(audio, &[(audio.sid(), audio.sid())]));
+    assert!(!sex_iommu::isolatable(audio, &[(Bdf::new(1, 0, 0).sid(), Bdf::new(1, 31, 7).sid())]), "a bus range");
+}
