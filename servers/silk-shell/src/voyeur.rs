@@ -114,7 +114,6 @@ fn clip_title(text: &[u8], out: &mut [u8; TEXT]) -> usize {
 fn window_name(sid: u64) -> &'static str {
     match sid {
         crate::SURFACE_ID_QUIL => "Quil",
-        crate::SURFACE_ID_LINEN => "Linen",
         crate::SURFACE_ID_MESH => "Mesh",
         crate::SURFACE_ID_COLLAR => "Collar",
         crate::SURFACE_ID_BELL_PLACEHOLDER => "Bell",
@@ -453,8 +452,7 @@ pub unsafe fn enter() -> Enter {
                 LaunchTarget::Spindle => crate::open_spindle_in_active_scene(),
                 LaunchTarget::Quil => launch_program("quil", crate::spotlight_glue::program_needs_network("quil")) || crate::open_quil_in_active_scene(),
                 LaunchTarget::PdGraph => launch_program("mesh", crate::spotlight_glue::program_needs_network("mesh")) || crate::open_mesh_in_active_scene(),
-                LaunchTarget::Files => if sex_pdx::display_boot::quiet_desktop() { crate::open_loom() }
-                    else { launch_program("loom", crate::spotlight_glue::program_needs_network("loom")) || crate::open_linen_in_active_scene() },
+                LaunchTarget::Files => crate::open_loom(),
                 LaunchTarget::Settings => launch_program("tatami", crate::spotlight_glue::program_needs_network("tatami")),
                 LaunchTarget::Audio => {
                     let audio = crate::config_watch::default_audio();

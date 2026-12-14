@@ -28,6 +28,15 @@ def view(text,target=9):
  if published:
   x,y,w,h=map(int,published[-1]);v['x']=x;v['y']=y
   if(v['w'],v['h'])!=(w,h):raise ValueError('view not current published viewport')
+  # The frame can move the content later without a new publication (its own
+  # geometry record follows): the later of the two is where the pixels are.
+  if target==9:
+   last_pub=list(re.finditer(rf'\[shell.document.viewport\] target=9 ',text))[-1].start()
+   moved=[m for m in re.finditer(r'\[shell.app.viewport\] target=9 sid=156 x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)',text)if m.start()>last_pub]
+   if moved:
+    x,y,w,h=map(int,moved[-1].groups())
+    if(v['w'],v['h'])!=(w,h):raise ValueError('view not current content geometry')
+    v['x']=x;v['y']=y
  elif target==9:
   g=re.findall(r'\[shell.app.viewport\] target=9 sid=156 x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)',text)
   if not g:raise ValueError('missing current owned-content geometry')
@@ -127,5 +136,17 @@ def verify(text,ppm,font,expected=None,target=9,resolution=None):
     if actual[x*3:x*3+3]!=want[x*3:x*3+3]:
      if occupied[y*body_w+x]:mismatch+=1
      else:stray+=1
-  return ([]if not mismatch else[f'Quil glyph mismatch={mismatch}'])+([]if not stray else[f'Quil stray text pixels={stray}'])
+  hint=[]
+  if mismatch:
+   # Diagnosis only: how many body rows match exactly if the picture sits whole lines higher/lower.
+   line=m['line']*scale;rows={}
+   for dy in range(-3*line,3*line+1,line):
+    same=0
+    for y in range(body_h):
+     yy=v['y']+v['top']+y+dy
+     if 0<=yy<height:
+      start=(yy*width+v['x'])*3;same+=pixels[start:start+body_w*3]==wanted[y*body_w*3:(y+1)*body_w*3]
+    rows[dy]=same
+   hint=[f'Quil rows equal by shift {rows} of {body_h} view={v}'.replace(repr(v.get("text")),f'<{len(v.get("text",""))} chars>')]
+  return ([]if not mismatch else[f'Quil glyph mismatch={mismatch}'])+([]if not stray else[f'Quil stray text pixels={stray}'])+hint
  except (ValueError,OverflowError,KeyError,IndexError,UnicodeError)as e:return[str(e)]
