@@ -26,7 +26,7 @@ menu_drop = []
 budget_mib = 1024
 
 [edition.ultralight]
-name = "Ultralight"
+name = "Lite"
 summary = "The same desktop with a small app set, for old and low-memory machines"
 channel = "ultralight"
 bootable = true
@@ -46,7 +46,7 @@ menu_drop = ["SexOS with NVIDIA GPU"]
 budget_mib = 128
 
 [edition.server]
-name = "Server"
+name = "Server Desktop"
 summary = "Storage, network, remote admin, VMs and model serving; boots to a console"
 channel = "server"
 # Server v1 is a console server: the desktop's boot services with no desktop apps, so

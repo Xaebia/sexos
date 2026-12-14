@@ -37,6 +37,9 @@ pub const CLAIM_TIMEOUT_MS: u64 = 15_000;
 /// Firmware sends the same notify for plug and unplug; an unplug of a parked GPU costs
 /// one wake and this window plus `idle_ms`.
 pub const PLUG_MS: u64 = 15_000;
+/// After the holder answered a release busy (a lit display it does not report yet), how
+/// long before it is asked again.
+pub const KEPT_RETRY_MS: u64 = 60_000;
 /// After a failed wake or claim, how long before demand may try again.
 pub const RETRY_MS: u64 = 30_000;
 
@@ -206,11 +209,11 @@ impl Policy {
         self.state = State::Active;
         true
     }
-    /// The holder refused to give the GPU back (still busy): it stays Active, and the
-    /// idle window starts again before the next ask.
+    /// The holder refused to give the GPU back (still busy): it stays Active, and is asked
+    /// again [`KEPT_RETRY_MS`] later (sooner if a use comes and goes).
     pub fn kept(&mut self, now: u64) {
         if !matches!(self.state, State::Releasing { .. }) { return; }
-        self.last_wanted = now;
+        self.last_wanted = now.saturating_add(KEPT_RETRY_MS.saturating_sub(self.idle_ms));
         self.state = State::Active;
     }
     /// The holder gave the GPU back (after `Release` or `Revoke`), or it died and the kernel
@@ -290,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_holder_is_asked_again_after_another_idle_window() {
+    fn a_busy_holder_is_asked_again_a_minute_later() {
         let mut p = Policy::new();
         p.report(Use::Clients, 1, 0);
         settle(&mut p, 0, true);
@@ -298,8 +301,8 @@ mod tests {
         assert_eq!(settle(&mut p, 10_000, true), [Action::Release]);
         p.kept(10_100);
         assert_eq!(p.state, State::Active);
-        assert!(settle(&mut p, 20_099, true).is_empty());
-        assert_eq!(settle(&mut p, 20_100, true), [Action::Release]);
+        assert!(settle(&mut p, 70_099, true).is_empty());
+        assert_eq!(settle(&mut p, 70_100, true), [Action::Release]);
     }
 
     #[test]

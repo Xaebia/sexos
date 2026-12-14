@@ -6,3 +6,5 @@ TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sexos-program-image.XXXXXX")"
 trap 'rm -rf "$TEST_DIR"' EXIT
 rustc --edition=2021 --test -O -C overflow-checks=on -A dead_code "$ROOT_DIR/tests/program_image.rs" -o "$TEST_DIR/tests"
 "$TEST_DIR/tests"
+rustc --edition=2021 --test -O -C overflow-checks=on -A dead_code "$ROOT_DIR/tests/program_cache.rs" -o "$TEST_DIR/cache_tests"
+"$TEST_DIR/cache_tests"

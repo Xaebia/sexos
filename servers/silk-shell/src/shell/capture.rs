@@ -182,10 +182,13 @@ pub(crate) unsafe fn screenshot_key(code: u8, value: u64) -> bool {
 }
 /// A button while the selection shows: true when the selection took it.
 pub(crate) unsafe fn screenshot_button(button: u8, pressed: bool) -> bool {
+    // An open context menu (Ruffle) takes clicks first.
+    if ruffle_glue::button(button, pressed) { return true; }
     if bg_apps_glue::button(button, pressed) { return true; }
     // The window menu: a right click on a title bar opens it (slice S1).
     if decorations_glue::button(button, pressed) { return true; }
     if meta_hub_glue::button(button, pressed) { return true; }
+    if spotlight_glue::button(button, pressed) { return true; }
     // Desktop right-click context menu & open SilkBar menu dismissal.
     if silkbar_menus_glue::button(button, pressed) { return true; }
     if !SCREENSHOT.is_open() { return false; }

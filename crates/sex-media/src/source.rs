@@ -15,6 +15,9 @@ pub trait Source {
     fn read_at(&mut self, at: u64, out: &mut [u8]) -> Option<usize>;
     /// Bytes readable from `at` without waiting; `u64::MAX` once every byte is here.
     fn available(&self, _at: u64) -> u64 { u64::MAX }
+    /// Whether the `len` bytes from `at` are all here. The decoder asks before it
+    /// reads each sample of a download, and waits rather than lose one when not.
+    fn have(&self, at: u64, len: u64) -> bool { self.available(at) >= len }
     /// How much must lie ahead before decoding goes on ([`AHEAD`] unless the source
     /// knows better, as a Media Source feed made of small segments does).
     fn ahead(&self) -> u64 { AHEAD }

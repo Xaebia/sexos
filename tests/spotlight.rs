@@ -432,3 +432,49 @@ fn notify_center_wire_and_layout() {
         for r in l.rows { assert!(r.1 >= l.header.1 + l.header.3 && r.1 + r.3 <= l.footer.1); }
     }
 }
+
+#[test]
+fn right_click_tile_context_menu_wire_layout_and_hit_test() {
+    let mut ctrl = Controller::new();
+    ctrl.open();
+    let (w, h, bar, sc) = (1280usize, 800usize, 28usize, 1u32);
+    let layout = Layout::new(w, h, bar, sc).unwrap();
+
+    // Right-click tile 0 in the open Spotlight grid.
+    let tr = layout.tile_rect(0).unwrap();
+    let (idx, prog, _target) = ctrl
+        .right_click_tile((tr.0 + tr.2 / 2) as i32, (tr.1 + tr.3 / 2) as i32, w, h, bar, sc)
+        .expect("right-clicking tile 0 resolves launchable app");
+    assert_eq!(idx, 0);
+    assert!(!prog.is_empty());
+
+    // Context menu popover stays clamped inside Spotlight panel even on corner tiles.
+    for tile_idx in [0usize, GRID_COLS - 1, GRID_COLS * GRID_ROWS - 1] {
+        let cl = ContextMenuLayout::compute(&layout, tile_idx).unwrap();
+        assert!(cl.card.0 >= layout.panel.0);
+        assert!(cl.card.1 >= layout.panel.1);
+        assert!(cl.card.0 + cl.card.2 <= layout.panel.0 + layout.panel.2);
+        assert!(cl.card.1 + cl.card.3 <= layout.panel.1 + layout.panel.3);
+        for row in 0..CTX_ROWS {
+            let rr = cl.rows[row];
+            assert_eq!(
+                cl.hit((rr.0 + rr.2 / 2) as i32, (rr.1 + rr.3 / 2) as i32),
+                ContextMenuHit::Row(row as u8)
+            );
+        }
+        assert_eq!(cl.hit(0, 0), ContextMenuHit::Outside);
+    }
+
+    // ContextMenuState wire round-trip + invalid rejection.
+    let st = ContextMenuState {
+        open: true,
+        tile_index: 7,
+        net_enabled: true,
+        net_overridden: true,
+        default_net: false,
+        hover_row: Some(CTX_ROW_NET),
+    };
+    assert_eq!(ContextMenuState::decode(st.wire()), Some(st));
+    assert_eq!(ContextMenuState::decode(0), Some(ContextMenuState::CLOSED));
+    assert_eq!(ContextMenuState::decode(st.wire() | (1 << 20)), None);
+}
