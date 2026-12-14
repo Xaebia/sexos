@@ -6,6 +6,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod about_gpu;
 pub mod canvas_gl_bridge;
 pub mod exec;
 pub mod glsl;
@@ -24,6 +25,10 @@ pub mod webgpu_compute;
 pub mod webxr_stereo;
 pub mod wgsl_webgpu_render;
 
+pub use about_gpu::{
+    render_about_gpu_html, run_spirv_selftest_probe, AboutGpuReport, GpuHardwareTelemetry,
+    NvkHardwareIdentity,
+};
 pub use gltf_loader_web::{
     parse_glb, trs_to_mat4, GltfAlphaMode, GltfAnimChannel, GltfAnimPath, GltfError,
     GltfInterpolation, GltfMesh, GltfNode, GltfPbrMaterial, GltfPrimitive, GltfSkin,
