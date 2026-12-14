@@ -29,6 +29,7 @@ pub mod smap;
 pub mod gate;
 pub mod jitter;
 pub mod fpu;
+pub mod fpu_switch;
 #[cfg(target_arch = "x86_64")]
 #[cfg(target_arch = "x86_64")]
 #[cfg(target_arch = "x86_64")]

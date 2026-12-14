@@ -89,6 +89,8 @@ pub struct Task {
     /// x87/SSE registers while the task is off-core (see crate::fpu). Its own heap
     /// block, so a Task stays small wherever it is built or copied (#427).
     fpu: alloc::boxed::Box<crate::fpu::FpuState>,
+    /// True while this task's off-core FPU/SIMD state equals `FpuState::INIT` (`XINUSE == 0`).
+    fpu_clean: AtomicBool,
     /// The core this task runs on, when not its domain's (a program's workers);
     /// u32::MAX means `smp::home_core` of its domain.
     pub home: AtomicU32,
@@ -211,6 +213,7 @@ impl Task {
             resume_observation_pending: AtomicBool::new(false),
             wait_deadline:self_wait::Deadline::new(),
             fpu,
+            fpu_clean: AtomicBool::new(true),
             home: AtomicU32::new(u32::MAX),
             woken_at: AtomicU64::new(0),
             deliver: AtomicBool::new(false),
@@ -241,9 +244,7 @@ impl Task {
         // A new run starts with fresh registers, never the last run's.
         unsafe { ptr::copy_nonoverlapping(&FPU_INIT, &mut *self.fpu, 1); }
         let me = self as *mut Task;
-        for loaded in FPU_LOADED.iter() {
-            let _ = loaded.compare_exchange(me, ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire);
-        }
+        for loaded in FPU_LOADED.iter() { loaded.invalidate(me as usize); }
         // A core's handoff slot still naming the last run lives outside the task: with
         // custody reset, a stale slot would run this task's kernel stack a second time
         // (the soak's ret-to-0 after a service restart).
@@ -318,7 +319,10 @@ pub fn print_switches(core: usize) {
 
 /// Per core: the task whose x87/SSE registers are in the core right now, if any.
 /// Saving the outgoing task clears it; loading the incoming one sets it.
-static FPU_LOADED: [AtomicPtr<Task>; 128] = [const { AtomicPtr::new(ptr::null_mut()) }; 128];
+/// Per-core FPU ownership & hardware-cleanliness tracker (skips xsave/xrstor on clean
+/// soft-float service switches while scrubbing dirty outgoing state against CVE-2018-3665).
+static FPU_LOADED: [crate::fpu_switch::CoreFpuSlot; 128] =
+    [const { crate::fpu_switch::CoreFpuSlot::new() }; 128];
 
 pub const QUEUE_SIZE: usize = 512;
 // Host-tested independently of the privileged context-switch assembly.
@@ -1046,16 +1050,17 @@ pub extern "C" fn scheduler_finish_switch() {
     let old = sched.pending_outgoing.swap(ptr::null_mut(), Ordering::AcqRel);
     let loaded = &FPU_LOADED[core as usize];
     unsafe {
-        // The outgoing task's registers are still in the core (the kernel never uses
-        // them): keep them in its own block before any other core may resume it.
-        if !old.is_null() {
+        use crate::fpu_switch::{RestoreAction, SaveAction};
+        if !old.is_null() && loaded.on_switch_out(&(*old).fpu_clean, crate::fpu::hw_is_clean()) == SaveAction::SaveDirty {
             crate::fpu::save(&mut *(*old).fpu);
-            loaded.store(ptr::null_mut(), Ordering::Release);
         }
         let next = sched.current_task.load(Ordering::Acquire);
-        if !next.is_null() && loaded.load(Ordering::Acquire) != next {
-            crate::fpu::restore(&*(*next).fpu);
-            loaded.store(next, Ordering::Release);
+        if !next.is_null() {
+            match loaded.on_switch_in(next as usize, &(*next).fpu_clean) {
+                RestoreAction::SkipAlreadyLoaded => {}
+                RestoreAction::ScrubToInit => crate::fpu::restore(&FPU_INIT),
+                RestoreAction::RestoreSaved => crate::fpu::restore(&*(*next).fpu),
+            }
         }
     }
     let next = sched.current_task.load(Ordering::Acquire);

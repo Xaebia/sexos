@@ -16,7 +16,7 @@
 //! is written by the core holding its registers or reset while no core holds them
 //! (the scheduler then forgets which task each core has loaded).
 use core::arch::x86_64::__cpuid_count as cpuid;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 
 /// Bytes of the largest state ever enabled: x87/SSE legacy area, XSAVE header, AVX,
@@ -33,8 +33,10 @@ pub struct FpuState(pub [u8; AREA]);
 
 impl FpuState {
     /// What `fninit` and a reset MXCSR give: round to nearest, every exception masked,
-    /// empty x87 stack, zeroed vector registers. Standard form (XCOMP_BV = 0), x87 and
-    /// SSE marked present so XRSTOR takes FCW/MXCSR from here, everything else reset.
+    /// empty x87 stack, zeroed vector registers. Standard form (`XCOMP_BV = 0`,
+    /// `XSTATE_BV = 0`): `XRSTOR` initializes every enabled component to exact hardware
+    /// init (`FCW=0x037F`, `MXCSR=0x1F80`, zero vectors) with `XINUSE=0`, while bytes
+    /// `0..512` keep `FCW`/`MXCSR` for legacy `FXRSTOR` CPUs.
     pub const INIT: FpuState = {
         let mut bytes = [0u8; AREA];
         bytes[0] = 0x7F; // FCW = 0x037F
@@ -43,7 +45,6 @@ impl FpuState {
         bytes[25] = 0x1F;
         bytes[28] = 0xFF; // MXCSR_MASK: informative only, the restores ignore it
         bytes[29] = 0xFF;
-        bytes[512] = X87_SSE as u8; // XSTATE_BV
         FpuState(bytes)
     };
 }
@@ -55,6 +56,7 @@ const XSAVEC: u8 = 3;
 static MODE: AtomicU8 = AtomicU8::new(FXSAVE);
 static XCR0_BITS: AtomicU64 = AtomicU64::new(X87_SSE);
 static SIZE: AtomicU32 = AtomicU32::new(512);
+static HAS_XGETBV1: AtomicBool = AtomicBool::new(false);
 
 /// Turns on x87/SSE/AVX for ring 3 on this core. BSP: before the other cores copy
 /// CR0/CR4/XCR0 (they copy XCR0 as written here, so every core saves the same set).
@@ -85,6 +87,7 @@ pub unsafe fn init_core() {
         MODE.store(mode, Ordering::Relaxed);
         XCR0_BITS.store(xcr0, Ordering::Relaxed);
         SIZE.store(size, Ordering::Relaxed);
+        HAS_XGETBV1.store(saves & (1 << 2) != 0, Ordering::Relaxed);
     }
     core::arch::asm!("fninit", options(nostack, preserves_flags));
 }
@@ -95,6 +98,16 @@ pub fn describe() -> (&'static str, &'static str, u32) {
     let files = if bits & AVX512 != 0 { "x87+sse+avx+avx512" } else if bits & AVX != 0 { "x87+sse+avx" } else { "x87+sse" };
     let mode = ["fxsave", "xsave", "xsaveopt", "xsavec"][MODE.load(Ordering::Relaxed) as usize];
     (files, mode, SIZE.load(Ordering::Relaxed))
+}
+
+/// Returns `true` when hardware `XGETBV(ECX=1)` proves every enabled FPU/SIMD component
+/// (`XINUSE & XCR0`) is currently in exact architectural init state (zero dirty regs).
+#[inline(always)]
+pub unsafe fn hw_is_clean() -> bool {
+    if !HAS_XGETBV1.load(Ordering::Relaxed) { return false; }
+    let (lo, hi): (u32, u32);
+    core::arch::asm!("xgetbv", in("ecx") 1u32, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    (((hi as u64) << 32) | (lo as u64)) & XCR0_BITS.load(Ordering::Relaxed) == 0
 }
 
 /// Saves this core's register state into `state` (every enabled component).
@@ -129,9 +142,9 @@ mod tests {
         assert_eq!(u16::from_le_bytes([s.0[0], s.0[1]]), 0x037F);
         assert_eq!(u32::from_le_bytes([s.0[24], s.0[25], s.0[26], s.0[27]]), 0x1F80);
         assert_eq!(core::mem::align_of::<FpuState>(), 64);
-        // Standard form, x87+SSE present, reserved header bytes zero (XRSTOR #GPs otherwise).
-        assert_eq!(s.0[512], 0b11);
-        assert!(s.0[513..576].iter().all(|&b| b == 0));
+        // Standard form, XSTATE_BV = 0 so XRSTOR fast-initializes x87+SSE+AVX with XINUSE = 0
+        // (FCW=0x037F, MXCSR=0x1F80, zero vectors), while legacy bytes 0..512 serve FXRSTOR.
+        assert!(s.0[512..576].iter().all(|&b| b == 0));
     }
     #[test]
     fn area_fits_avx512_standard_layout() {
