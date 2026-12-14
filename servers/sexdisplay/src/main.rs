@@ -200,6 +200,8 @@ static mut RECORDING_CAPTURE:recording_capture::Server=recording_capture::Server
 static mut SCREEN_CAPTURE:screen_capture::Server=screen_capture::Server::new();
 mod screen_share;
 static mut SCREEN_SHARE:screen_share::Server=screen_share::Server::new();
+mod vk_swapchain;
+static mut VK_SWAPCHAINS: vk_swapchain::SwapchainRegistry = vk_swapchain::SwapchainRegistry::new();
 fn draw_screen_share(fb:*mut u32,w:usize,h:usize,total:usize,scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of!(SCREEN_SHARE)).draw(fb,w,h,total,scene);}}
 fn screen_share_published(w:usize,h:usize,front:&[u32],scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of_mut!(SCREEN_SHARE)).published(w,h,front,scene,sex_pdx::get_ticks());}}
 mod paint_batch;
@@ -4955,6 +4957,7 @@ fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut S
                     FULLSCREEN_SURFACE = 0;
                 }
                 BITMAP_STORES.retire(info.target_pd,info.task_id);
+                (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).release_owner(info.target_pd);
                 for (index,stage) in TEXT_STAGES.iter_mut().enumerate() {
                     stage.retire(info.target_pd,info.task_id);
                     if !SURFACES[index].active { stage.reset(); }
@@ -6936,6 +6939,46 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                 }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS => {
+                    let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let sid = vk_swapchain::decode_query_surface_id(msg.arg0);
+                    let reply = unsafe {
+                        (*core::ptr::addr_of!(VK_SWAPCHAINS)).handle_query_caps_for_bounds(
+                            sid,
+                            fw,
+                            fh,
+                            vk_swapchain::DEFAULT_MAX_REFRESH_HZ,
+                        )
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, reply);
+                }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_REGISTER_IMAGE => {
+                    let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let status = unsafe {
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_register_image(
+                            msg.caller_pd,
+                            [msg.arg0, msg.arg1, msg.arg2],
+                            fw,
+                            fh,
+                        )
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
+                }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_PRESENT => {
+                    let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let outcome = unsafe {
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_present(
+                            msg.caller_pd,
+                            [msg.arg0, msg.arg1, msg.arg2],
+                            fw,
+                            fh,
+                        )
+                    };
+                    if outcome.needs_repaint {
+                        needs_surface_redraw = true;
+                    }
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
+                }
                 // The Shell's old window snapshot (OP_DISPLAY_SET_SNAPSHOT), still sent on every
                 // key and focus change: Display places windows from surface messages, so it is
                 // dropped without the unknown-opcode line that used to log once per key.
@@ -7124,6 +7167,7 @@ pub extern "C" fn _start() -> ! {
         let post_now = if published.is_some() { sex_pdx::get_ticks() } else { now };
         let render_ms = if published.is_some() { post_now.saturating_sub(paint_start_ms) } else { 0 };
         if published.is_some() {
+            unsafe { (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).acknowledge_presented(); }
             let meter = unsafe { &mut *core::ptr::addr_of_mut!(FRAME_METER) };
             meter.record(render_ms);
             if meter.total_frames() % 64 == 0 {
