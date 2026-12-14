@@ -663,7 +663,7 @@ impl<'a> Service<'a> {
                 let (nvdec, nvenc, ofa) = super::video_engines();
                 v3::Telemetry {
                     temp_c,
-                    boosted: self.boosted as u8,
+                    boosted: (self.boost_clients > 0) as u8,
                     nvdec: nvdec as u8,
                     nvenc: nvenc as u8,
                     ofa: ofa as u8,
