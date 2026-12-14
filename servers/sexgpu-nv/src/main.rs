@@ -274,6 +274,16 @@ fn observe_sor_bank(bar: &mut Bar0, phase: &str) {
 
 static NVK_DEVICE_INFO: nvk_device_info::Store = nvk_device_info::Store::new();
 
+// Discovered Ampere video engine classes from RM GET_CLASSLIST_V2:
+// bit 0 = NVDEC (0xC7B0), bit 1 = NVENC (0xC7B7), bit 2 = OFA (0xC6FA).
+static VIDEO_ENGINES: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[cfg_attr(not(any(feature = "nvk-v3-fixture", feature = "nvk-program-service")), allow(dead_code))]
+pub(crate) fn video_engines() -> (bool, bool, bool) {
+    let bits = VIDEO_ENGINES.load(Ordering::Relaxed);
+    (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0)
+}
+
 // GR and PCI facts for device info v2, read once during RM bring-up:
 // bit 63 read, bit 62 queue classes present, bits 0-7 PCI revision,
 // 8-15 SM number, 16-23 SMs per TPC, 24-31 max warps per SM.
@@ -1506,10 +1516,18 @@ fn rm_bringup<'m, 'dma>(
         Ok(classes) => {
             let entries = classes.entries();
             nvk_classes = nvk_device_info::CLASSES.iter().all(|class| entries.contains(class));
-            log!("[nvidia.rm.classes] count={} c56f={} c561={} c6b5={} c7b5={} c7c0={}",
+            let nvdec = classes.has_nvdec();
+            let nvenc = classes.has_nvenc();
+            let ofa = classes.has_ofa();
+            VIDEO_ENGINES.store(
+                (nvdec as u8) | ((nvenc as u8) << 1) | ((ofa as u8) << 2),
+                Ordering::Relaxed,
+            );
+            log!("[nvidia.rm.classes] count={} c56f={} c561={} c6b5={} c7b5={} c7c0={} nvdec={} nvenc={} ofa={}",
                 entries.len(), entries.contains(&0xc56f) as u8, entries.contains(&0xc561) as u8,
                 entries.contains(&0xc6b5) as u8, entries.contains(&0xc7b5) as u8,
-                entries.contains(&sex_gpu_nv::compute_probe::COMPUTE_CLASS) as u8);
+                entries.contains(&sex_gpu_nv::compute_probe::COMPUTE_CLASS) as u8,
+                nvdec as u8, nvenc as u8, ofa as u8);
         }
         Err(e) => log!("[nvidia.rm.classes] unavailable reason={:?}", e),
     }

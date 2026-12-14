@@ -646,6 +646,32 @@ impl<'a> Service<'a> {
                 }
                 self.vram.as_ref().map_or(0, |(pool, _)| pool.used_bytes())
             }
+            v3::Call::Telemetry { epoch } => {
+                if epoch != 0 && epoch != self.epoch {
+                    return v3::STALE;
+                }
+                let temp_c = regs::read_die_temp_mc(bar0)
+                    .map(|mc| (mc / 1000).clamp(0, i32::from(u16::MAX)) as u16)
+                    .unwrap_or(0);
+                let (vram_used_mib, vram_total_mib) = match self.vram.as_ref() {
+                    Some((pool, _)) => (
+                        (pool.used_bytes() >> 20).min(u64::from(u16::MAX)) as u16,
+                        (pool.total_bytes() >> 20).min(u64::from(u16::MAX)) as u16,
+                    ),
+                    None => (0, 0),
+                };
+                let (nvdec, nvenc, ofa) = super::video_engines();
+                v3::Telemetry {
+                    temp_c,
+                    boosted: self.boosted as u8,
+                    nvdec: nvdec as u8,
+                    nvenc: nvenc as u8,
+                    ofa: ofa as u8,
+                    vram_used_mib,
+                    vram_total_mib,
+                }
+                .pack()
+            }
         }
     }
 
