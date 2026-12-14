@@ -128,7 +128,7 @@ fn decorate(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize, sc
     if !effects() || x0 >= x1 || x1 > w || w > crate::MAX_FB_W || y >= h { return; }
     let scale = scene.metrics.scale().max(1);
     let bar = scene.bar_visible_h as i32;
-    let (yi, x0i, x1i) = (y as i32, x0 as i32, x1 as i32);
+    let yi = y as i32;
     let t0 = cycles_now();
     // The windows and their shadows are the same for every row of a frame:
     // gathered once per frame (begin_frame), then filtered by row.
