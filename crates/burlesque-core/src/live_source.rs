@@ -21,6 +21,7 @@ use sex_canvas::{Canvas, Color, Rect};
 use sex_font::{Font, GEIST_SANS};
 
 use crate::animation::BuildTrigger;
+use crate::arena::{ArenaError, PresentationArena, PublishOutcome, SlideFrameDescriptor};
 use crate::deck::{Deck, Slide};
 use crate::elements::{SlideElement, Transition};
 use crate::morph::{render_morph_frame_with_options, MorphEasing};
@@ -514,6 +515,31 @@ impl LivePresentationSource {
         out
     }
 
+    /// Zero-copy handoff to Cabaret: render directly into the back slot of a
+    /// double-buffered RO-sealed PKU [`PresentationArena`], seal it, and flip it
+    /// to front without allocating per-frame buffers or copying pixels to readers.
+    pub fn publish_to_arena(
+        &self,
+        arena: &mut PresentationArena,
+        width: u32,
+        height: u32,
+        timestamp_us: u64,
+    ) -> core::result::Result<SlideFrameDescriptor, ArenaError> {
+        arena.publish_live_source(self, width, height, timestamp_us)
+    }
+
+    /// Zero-copy handoff to Cabaret with FNV-1a content-hash deduplication:
+    /// skips flipping the front slot if the rendered frame matches the active slot.
+    pub fn publish_to_arena_if_changed(
+        &self,
+        arena: &mut PresentationArena,
+        width: u32,
+        height: u32,
+        timestamp_us: u64,
+    ) -> core::result::Result<PublishOutcome, ArenaError> {
+        arena.publish_live_source_if_changed(self, width, height, timestamp_us)
+    }
+
     fn render_slide_or_transition_argb(
         &self,
         buffer: &mut [u32],
@@ -806,7 +832,7 @@ fn lower_third_subtitle(slide: &Slide, completed_steps: usize) -> String {
 }
 
 /// Convert premultiplied `0xAARRGGBB` words into unpremultiplied `[R, G, B, A]` bytes.
-fn argb_premul_to_rgba8(src: &[u32], dst: &mut [u8]) {
+pub(crate) fn argb_premul_to_rgba8(src: &[u32], dst: &mut [u8]) {
     for (&word, out) in src.iter().zip(dst.chunks_exact_mut(4)) {
         let a = ((word >> 24) & 0xFF) as u32;
         if a == 0 {

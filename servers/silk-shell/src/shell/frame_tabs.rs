@@ -211,6 +211,11 @@ pub(crate) unsafe fn toggle_top_bar_for_active_frame() -> bool {
     let new_state = !frame_has_top_bar(frame_id);
     set_frame_top_bar(frame_id, new_state);
     send_frame_tab_info(frame_id);
+    if let Some(sid) = active_surface_for_frame(frame_id) {
+        if let Some((_x, _y, w, h)) = get_surface_bounds(sid) {
+            program_resize_note(sid, w, h);
+        }
+    }
     // Chrome mode changed (top bar ↔ minimal) — all light positions have
     // shifted. Clear hover light to prevent stale light from a different
     // chrome geometry. Hover is re-evaluated on the next pointer event.
@@ -227,6 +232,76 @@ pub(crate) unsafe fn toggle_top_bar_for_active_frame() -> bool {
     }
     snap_capture_layout();
     true
+}
+
+/// Default `FRAME_FLAG_TOP_BAR | FRAME_FLAG_FLOATING` flags for newly created windows,
+/// honoring the user's Control Hub / Settings preferences (`desktop.window_title_bars`,
+/// `desktop.windows_float_freely`).
+pub(crate) unsafe fn default_frame_window_flags() -> u32 {
+    let mut flags = 0u32;
+    if crate::config_watch::value(sex_config::id::WINDOW_TITLE_BARS) != 0 {
+        flags |= FRAME_FLAG_TOP_BAR;
+    }
+    if crate::config_watch::value(sex_config::id::WINDOWS_FLOAT_FREELY) != 0 {
+        flags |= FRAME_FLAG_FLOATING;
+    }
+    flags
+}
+
+/// Applies `FRAME_FLAG_TOP_BAR` (`enabled = true` for KDE title bars, `false` for
+/// Hyprland borderless chrome) live across every open frame and repaints Display.
+pub(crate) unsafe fn set_all_frames_top_bar(enabled: bool) {
+    let mut ids = [0u32; 32];
+    let mut n = 0usize;
+    for slot in FRAMES.iter() {
+        if let Some(frame) = slot {
+            if n < ids.len() {
+                ids[n] = frame.frame_id;
+                n += 1;
+            }
+        }
+    }
+    for &fid in &ids[..n] {
+        set_frame_top_bar(fid, enabled);
+        send_frame_tab_info(fid);
+        if let Some(sid) = active_surface_for_frame(fid) {
+            if let Some((_x, _y, w, h)) = get_surface_bounds(sid) {
+                program_resize_note(sid, w, h);
+            }
+        }
+    }
+    HOVERED_FRAME_LIGHT = FRAME_LIGHT_NONE;
+    snap_capture_layout();
+    sex_pdx::serial_record!(
+        "[shell.frame.topbar.all] enabled={} frames={}",
+        enabled as u8,
+        n
+    );
+}
+
+/// Applies `FRAME_FLAG_FLOATING` (`floating = true` for free-floating windows,
+/// `false` for Hyprland-style auto-tiling) live across all frames.
+pub(crate) unsafe fn set_all_frames_floating(floating: bool) {
+    let mut n = 0usize;
+    for slot in FRAMES.iter_mut() {
+        if let Some(frame) = slot {
+            if floating {
+                frame.flags |= FRAME_FLAG_FLOATING;
+            } else {
+                frame.flags &= !FRAME_FLAG_FLOATING;
+            }
+            n += 1;
+        }
+    }
+    if !floating {
+        tile_active_scene_frames();
+    }
+    snap_capture_layout();
+    sex_pdx::serial_record!(
+        "[shell.frame.float.all] floating={} frames={}",
+        floating as u8,
+        n
+    );
 }
 
 /// Switch the active tab of the given frame to `tab_index`.

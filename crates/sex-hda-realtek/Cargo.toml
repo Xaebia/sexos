@@ -1,0 +1,9 @@
+[package]
+name = "sex-hda-realtek"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Realtek HD Audio codecs (ALC2xx laptops): chip init, per-laptop fixup tables, mute and mic-mute LEDs"
+
+[lib]
+path = "src/lib.rs"

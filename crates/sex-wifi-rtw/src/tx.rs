@@ -599,6 +599,9 @@ pub struct Tx {
     pub wd: WdLayout,
     pub rpq: ReleaseQueue,
     pub stats: TxStats,
+    /// The PCIe interface is in low-power mode (`pcie::tx_idx_reg`); the
+    /// release queue's ring has its own flag.
+    pub low_power: bool,
 }
 
 impl Tx {
@@ -606,7 +609,14 @@ impl Tx {
     /// page free).
     pub fn new(l: &Layout, wd: WdLayout) -> Self {
         Self { rings: core::array::from_fn(|ch| Ring::new(l.tx_len[ch], wd.pages)), wd, rpq: ReleaseQueue::new(l),
-            stats: TxStats::default() }
+            stats: TxStats::default(), low_power: false }
+    }
+
+    /// rtw89_pci_switch_bd_idx_addr for the TX channels and the release
+    /// queue (`ps::Request::SwitchTxRings`).
+    pub fn set_low_power(&mut self, low_power: bool) {
+        self.low_power = low_power;
+        self.rpq.ring.low_power = low_power;
     }
 
     /// Free WD pages of a channel (`wd_ring->curr_num`).
@@ -625,7 +635,7 @@ impl Tx {
     /// released is free again.
     fn reclaim_txbd(&mut self, m: &mut impl Mmio, ch: usize) {
         let r = &mut self.rings[ch];
-        let cur = pcie::hw_index(m.read32(pcie::TX_REGS[ch].idx));
+        let cur = pcie::hw_index(m.read32(pcie::tx_idx_reg(ch, self.low_power)));
         let cnt = if cur >= r.rp { cur - r.rp } else { r.len - (r.rp - cur) };
         r.rp = cur;
         for _ in 0..cnt {
@@ -731,7 +741,7 @@ impl Tx {
 
     /// rtw89_pci_ops_tx_kick_off: the channel's host index.
     pub fn kick_off(&mut self, m: &mut impl Mmio, ch: u8) {
-        if (ch as usize) < WD_RINGS { m.write16(pcie::TX_REGS[ch as usize].idx, self.rings[ch as usize].wp); }
+        if (ch as usize) < WD_RINGS { m.write16(pcie::tx_idx_reg(ch as usize, self.low_power), self.rings[ch as usize].wp); }
     }
 
     /// rtw89_core_tx_write (through `rtw89_core_tx_update_desc_info`) and

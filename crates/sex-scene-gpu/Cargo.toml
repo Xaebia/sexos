@@ -1,0 +1,11 @@
+[package]
+name = "sex-scene-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Beyond Wayland: capability-shared VRAM retained scene graph and single-pass 360 Hz tile-binned GPU desktop compositor"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]

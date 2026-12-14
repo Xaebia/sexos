@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Model-based property test of the kernel IPC message ring (kernel/src/ipc_ring.rs,
+//! Model-based property test of the kernel IPC message ring (crates/sex-kernel-rules/src/ipc_ring.rs,
 //! kernel plan phase 7). Sequential op sequences must match a bounded VecDeque
 //! exactly; a threaded run checks many producers into one consumer (the real use:
 //! every client enqueues into a server's single ring) with per-producer order kept.
@@ -8,7 +8,7 @@
 use proptest::prelude::*;
 use std::collections::VecDeque;
 
-#[path = "../kernel/src/ipc_ring.rs"]
+#[path = "../crates/sex-kernel-rules/src/ipc_ring.rs"]
 #[allow(dead_code)]
 mod ipc_ring;
 use ipc_ring::RingBuffer;

@@ -319,6 +319,20 @@ def render_scoreboard_document(
     )
 
 
+def keep_x17_section(md_path, doc):
+    """The real-hardware x17 table (tools/bench/x17/scores.py) lives in the same file,
+    between its own markers: carry it over when the KVM table is rewritten."""
+    begin, end = "<!-- x17-scoreboard:begin -->", "<!-- x17-scoreboard:end -->"
+    try:
+        old = md_path.read_text()
+    except OSError:
+        return doc
+    if begin not in old or end not in old:
+        return doc
+    block = old[old.index(begin):old.index(end) + len(end)]
+    return doc.rstrip("\n") + "\n\n" + block + "\n"
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Compute median of bench runs and render the SexOS vs Linux scoreboard.")
     p.add_argument("root", type=Path, help="Directory containing <config>-<n>/bench.json runs")
@@ -361,7 +375,7 @@ def main(argv=None):
 
     for md_path in a.scoreboard_md:
         md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(doc)
+        md_path.write_text(keep_x17_section(md_path, doc))
 
     if a.summary or a.scoreboard_md:
         print("\n" + doc, flush=True)

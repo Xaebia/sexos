@@ -65,7 +65,7 @@ fn null_syscall() {
 }
 
 /// Estimates TSC cycles per millisecond (kHz) against `get_ticks()` (~1 ms/tick).
-fn calibrate_khz() -> u64 {
+pub(crate) fn calibrate_khz() -> u64 {
     let t0 = sex_pdx::get_ticks();
     let mut spins = 0u32;
     let mut start = t0;

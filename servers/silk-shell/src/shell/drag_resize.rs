@@ -155,11 +155,31 @@ pub(crate) unsafe fn drag_move_focused(dx: i32, dy: i32) -> bool {
     }
 }
 
+/// True when the active resize is dragging the inner split edge between tiled
+/// windows (adjusts `master_pct` and re-tiles both sides live instead of floating).
+pub(crate) static mut RESIZE_TILED_SPLIT: bool = false;
+
+/// True when a left-button press is a WM modifier-drag (`Super+Left-Click`
+/// anywhere, or `Alt+Left-Click` on a Compact borderless window) so the click
+/// is consumed by window dragging instead of forwarding to the app.
+pub(crate) unsafe fn is_wm_modifier_drag_press(button: u8, pressed: bool) -> bool {
+    if button != 1 || !pressed { return false; }
+    let super_held = WM_CHORDS.super_held();
+    let alt_held = APP_MODIFIERS.key(0).alt;
+    if super_held { return true; }
+    if !alt_held { return false; }
+    match hit_test_at(POINTER_X, POINTER_Y) {
+        HitTarget::Surface(sid) => frame_for_surface(sid).is_some_and(|fid| !frame_has_top_bar(fid)),
+        HitTarget::FrameChrome { frame_id, .. } => !frame_has_top_bar(frame_id),
+        HitTarget::None => false,
+    }
+}
+
 /// Compute the resize edge/corner from pointer position relative to surface bounds.
 pub(crate) fn compute_resize_edge(px: i32, py: i32, sx: i32, sy: i32, sw: u32, sh: u32) -> ResizeEdge {
     let right = sx + sw as i32 - 1;
     let bottom = sy + sh as i32 - 1;
-    let rz = FRAME_RESIZE_ZONE_PX;
+    let rz = (chrome_metrics().px(6) as i32).max(FRAME_RESIZE_ZONE_PX);
     let on_left   = px < sx + rz;
     let on_right  = px > right - rz;
     let on_top    = py < sy + rz;
@@ -205,6 +225,7 @@ pub(crate) unsafe fn clear_resize_if_dead() {
     if let InteractionState::Resizing { surface_id, .. } = INTERACTION {
         if !surface_is_alive(surface_id) {
             serial_println!("[shell.resize.clear_dead] sid={} reason=dead", surface_id);
+            RESIZE_TILED_SPLIT = false;
             try_transition(InteractionState::Idle);
         }
     }
@@ -214,7 +235,50 @@ pub(crate) unsafe fn clear_resize_if_dead() {
 /// based on final pointer position. Uses existing 0xEC display path. Frame-only.
 /// Returns true if snap was applied (caller should set mutated).
 pub(crate) unsafe fn try_snap_on_drag_release(surface_id: u64, px: i32, py: i32) -> bool {
-    space_slide_glue::on_drag_release(surface_id, px, py)
+    if space_slide_glue::on_drag_release(surface_id, px, py) {
+        return true;
+    }
+    try_swap_tile_on_drag_release(surface_id, px, py)
+}
+
+/// If a dragged window is dropped onto another visible tiled window in the
+/// active scene, swap their positions in `WM_ORDER` and re-tile both cleanly.
+/// If a non-floating tiled window is dropped without hitting another tile or a
+/// snap edge, re-tile so it settles crisply back into its tiled slot.
+pub(crate) unsafe fn try_swap_tile_on_drag_release(surface_id: u64, px: i32, py: i32) -> bool {
+    let Some(dragged_fid) = frame_for_surface(surface_id) else { return false };
+    if frame_is_zoomed(dragged_fid) || frame_is_minimized(dragged_fid) {
+        return false;
+    }
+    let is_floating = wm_frame_flags(dragged_fid).is_some_and(|f| (f & FRAME_FLAG_FLOATING) != 0);
+    let mut visible = [(0u32, 0u64, wm::Rect::default()); MAX_FRAMES];
+    let n = wm_visible_frames(&mut visible, true);
+    let mut rects = [(0u32, 0i32, 0i32, 0u32, 0u32); MAX_FRAMES];
+    let mut rn = 0usize;
+    for &(fid, _, r) in &visible[..n] {
+        rects[rn] = (fid, r.x, r.y, r.w, r.h);
+        rn += 1;
+    }
+    if let Some(target_fid) = hypr_ux::tile_swap_target(dragged_fid, px, py, &rects[..rn]) {
+        WM_ORDER.insert(dragged_fid);
+        WM_ORDER.insert(target_fid);
+        if WM_ORDER.swap(dragged_fid, target_fid) {
+            set_frame_floating(dragged_fid, false);
+            layouts_glue::swapped(dragged_fid, target_fid);
+            tile_active_scene_frames();
+            sex_pdx::serial_record!(
+                "[shell.tile.drag.swap] from={} to={} x={} y={}",
+                dragged_fid, target_fid, px, py
+            );
+            return true;
+        }
+    }
+    if !is_floating {
+        // Keep tiled layout crisp if dropped back inside its own slot.
+        tile_active_scene_frames();
+        return true;
+    }
+    false
 }
 
 /// Compute new surface geometry from current bounds, edge, and pointer delta.
@@ -276,6 +340,19 @@ pub(crate) unsafe fn apply_resize_geometry(dx: i32, dy: i32) -> bool {
         if frame_is_zoomed(fid) {
             return false;
         }
+    }
+    if RESIZE_TILED_SPLIT {
+        let work = wm_work_area();
+        let next_pct = hypr_ux::tiled_split_master_pct(
+            POINTER_X, work.x, work.w, wm::MASTER_MIN, wm::MASTER_MAX,
+        );
+        let tiling = wm_tiling_mut();
+        if tiling.master_pct != next_pct {
+            tiling.master_pct = next_pct;
+            tile_active_scene_frames();
+            return true;
+        }
+        return false;
     }
     let (cur_x, cur_y, cur_w, cur_h) = match get_surface_bounds(surface_id) {
         Some(b) => b,

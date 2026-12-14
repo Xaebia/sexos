@@ -81,7 +81,7 @@ impl<'a> Boot<'a> {
     /// has reported ready.
     pub fn channel(&self) -> Option<FwChannel> {
         if !self.ready() { return None; }
-        let ring = FwCmdRing { len: self.ring.len, wp: self.ring.wp, rp: self.ring.rp, sent: self.ring.sent };
+        let ring = FwCmdRing { len: self.ring.len, wp: self.ring.wp, rp: self.ring.rp, sent: self.ring.sent, low_power: false };
         Some(FwChannel { ring, layout: self.layout, base: self.base })
     }
 

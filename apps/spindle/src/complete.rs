@@ -122,6 +122,7 @@ pub const COMMANDS: &[&[u8]] = &[
     b"scene-lifecycle-status",
     b"scene-status",
     b"scene-switch-status",
+    b"score",
     b"search",
     b"servers",
     b"session",

@@ -24,18 +24,19 @@
 //! [`cmdtable::Bios`]; everything else is register writes from [`dcn35`].
 //! DPCD goes through [`Aux`]; [`Engine`] is the DCN AUX engine.
 //!
-//! What this does not do (each one named in the ledger): the front end
-//! (HUBP/DPP/MPC planes stay as they are; DPG black covers the head until
-//! [`show_planes`]), MPC output rate control (segment 3 base unknown), FMT
-//! dither/clamp and dynamic expansion, DRR, info frames and audio, SCDC, DSC
-//! and FEC, ASSR, source OUI, clock manager requests (DISPCLK/DPPCLK come from
-//! firmware), DMUB (LVTMA power sequencing, PSR, panel state queries).
+//! The front end (HUBP/DPP/MPC/OPP) is [`crate::pipe`], driven by
+//! [`crate::wire`]; HDMI info frames and SCDC come with [`enable_with`] (slice
+//! A5d). What this does not do (each one named in the ledgers): MPC output
+//! rate control, FMT dither/clamp, DRR, audio, DSC and FEC, ASSR, source OUI,
+//! clock manager requests (DISPCLK/DPPCLK come from firmware), DMUB (LVTMA
+//! power sequencing, PSR, panel state queries), HDMI teardown.
 
 use crate::atom::Host;
 use crate::cmdtable::{action, Bios, CmdError, Depth, EncoderSetup, PixelClock, Pll, Signal, Transmitter};
 use crate::dcn35::{dccg, dig, get, odm, opp, otg, set, update, vtg};
 use crate::training::{self, dpcd, Lane, LinkSettings, Outcome, Pattern, SinkCaps};
-use crate::{hpd, Error, Mmio};
+use crate::infoframe::{self, HdmiSink, Packet};
+use crate::{ddc, hpd, Error, Mmio};
 
 /// A CRTC timing (DC's `dc_crtc_timing`, progressive, no borders, RGB 4:4:4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -465,7 +466,7 @@ impl<'a, 'r, 'b, H: Host, A: Aux> Ctx<'a, 'r, 'b, H, A> {
     }
 
     /// `enc35_stream_encoder_hdmi_set_stream_attribute` (VBIOS stream setup path).
-    fn hdmi_set_stream_attribute(&mut self, h: &Head, t: &Timing) -> Result<(), Failed> {
+    fn hdmi_set_stream_attribute(&mut self, h: &Head, t: &Timing, lte_340_scramble: bool) -> Result<(), Failed> {
         let e = EncoderSetup { dig: h.dig as u8, signal: Signal::Hdmi, audio: false, pixel_khz: t.pixel_khz, lanes: 4, depth: None };
         self.bios.encoder_setup(self.m, &e).map_err(|e| fail("enc35_stream_encoder_hdmi_set_stream_attribute", Why::Table(e)))?;
         let fe = self.fe(h, dig::FE_CNTL);
@@ -483,17 +484,18 @@ impl<'a, 'r, 'b, H: Host, A: Aux> Ctx<'a, 'r, 'b, H, A> {
         }
         // HDMI_CLOCK_CHANNEL_RATE_MORE_340M
         if t.pixel_khz >= 340_000 { update(self.m, hc, &[(dig::HDMI_DATA_SCRAMBLE_EN, 1), (dig::HDMI_CLOCK_CHANNEL_RATE, 1)]); }
+        else if lte_340_scramble { update(self.m, hc, &[(dig::HDMI_DATA_SCRAMBLE_EN, 1), (dig::HDMI_CLOCK_CHANNEL_RATE, 0)]); }
         update(self.m, self.fe(h, dig::HDMI_VBI_PACKET_CONTROL), &[(dig::HDMI_GC_CONT, 1), (dig::HDMI_GC_SEND, 1), (dig::HDMI_NULL_SEND, 1)]);
         Ok(())
     }
 
     /// `setup_dio_stream_attribute`: stereo sync, then the signal's attributes.
-    fn setup_stream_attribute(&mut self, h: &Head, t: &Timing, caps: Option<&SinkCaps>, sst_split_sdp: bool) -> Result<(), Failed> {
+    fn setup_stream_attribute(&mut self, h: &Head, t: &Timing, caps: Option<&SinkCaps>, sst_split_sdp: bool, lte_340_scramble: bool) -> Result<(), Failed> {
         // enc1_stream_encoder_setup_stereo_sync (no 3D: gate on).
         update(self.m, self.fe(h, dig::FE_CNTL), &[(dig::STEREOSYNC_SELECT, h.otg), (dig::STEREOSYNC_GATE_EN, 1)]);
         let _ = caps;
         if h.signal.is_dp() { self.dp_set_stream_attribute(h, t, sst_split_sdp); Ok(()) }
-        else if h.signal == Signal::Hdmi { self.hdmi_set_stream_attribute(h, t) }
+        else if h.signal == Signal::Hdmi { self.hdmi_set_stream_attribute(h, t, lte_340_scramble) }
         else { Err(fail("setup_dio_stream_attribute", Why::Unsupported)) }
     }
 
@@ -821,7 +823,35 @@ pub struct Request { pub head: Head, pub timing: Timing, pub sync: GlobalSync, p
 /// smallest one carrying the stream (`edp_decide_link_settings` for eDP, the
 /// sink's maximum for DP). Returns the lit state for a later teardown.
 pub fn enable<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Request, sink: Option<&Sink>) -> Result<Lit, Failed> {
+    enable_with(ctx, req, sink, None)
+}
+
+/// What an HDMI head adds (slice A5d): the DDC line for SCDC, the sink's
+/// HDMI capabilities and the AVI info frame. Without it an HDMI head is lit
+/// as in A5c: no SCDC, no info packets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hdmi { pub ddc: Option<ddc::Line>, pub sink: HdmiSink, pub avi: Packet }
+
+/// [`enable`] with the HDMI extras: `vpg31_poweron` and
+/// `dcn31_update_info_frame` after the stream attributes and again in
+/// `dcn20_enable_stream`, `write_scdc_data` before the TMDS output and
+/// `read_scdc_data` after it, and scrambling below 340 MHz when the sink asks.
+pub fn enable_with<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Request, sink: Option<&Sink>, hdmi: Option<&Hdmi>) -> Result<Lit, Failed> {
+    enable_with_audio(ctx, req, sink, hdmi, None)
+}
+
+/// [`enable_with`] with the sink's audio (slice A14): the endpoint, the audio
+/// DTO and the encoder's audio before the timing
+/// (`dce110_apply_ctx_to_hw`, `dce110_apply_single_controller_ctx_to_hw`), the
+/// audio InfoFrame with the HDMI stream attributes, and the audio stream on
+/// after unblank, before AVMUTE is cleared (`link_set_dpms_on`). `audio` must
+/// be for this head's DIG and OTG; without it nothing changes.
+pub fn enable_with_audio<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Request, sink: Option<&Sink>, hdmi: Option<&Hdmi>,
+    audio: Option<&crate::audio::Stream>) -> Result<Lit, Failed> {
     let (h, t) = (&req.head, &req.timing);
+    let audio = audio.filter(|a| a.dig == h.dig && a.otg == h.otg && a.signal == h.signal);
+    let hdmi = if h.signal == Signal::Hdmi { hdmi } else { None };
+    let lte = hdmi.is_some_and(|x| x.sink.lte_340_scramble);
     if !(1..=2).contains(&h.opp_count) { return Err(fail("resource_get_opp_heads_for_otg_master", Why::Unsupported)); }
     let link = if h.signal.is_dp() {
         let s = sink.ok_or(fail("retrieve_link_cap", Why::NoLink))?;
@@ -834,6 +864,8 @@ pub fn enable<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Request, s
     } else if h.signal == Signal::Hdmi { None } else { return Err(fail("enable_link", Why::Unsupported)); };
     ctx.report.link = link;
     let ppc = pixels_per_cycle(h, t);
+
+    if let Some(a) = audio { crate::audio::program(ctx.m, a); }
 
     // dcn20_enable_stream_timing
     ctx.set_pixel_rate_div(h, t);
@@ -863,7 +895,12 @@ pub fn enable<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Request, s
     // link_set_dpms_on: pre
     ctx.link_enc_setup(h);
     update(ctx.m, otg::at(h.otg, otg::CONTROL), &[(otg::OUT_MUX, otg::OUT_MUX_DIO)]);
-    ctx.setup_stream_attribute(h, t, sink.map(|s| &s.caps), sink.is_some_and(|s| s.sst_split_sdp))?;
+    ctx.setup_stream_attribute(h, t, sink.map(|s| &s.caps), sink.is_some_and(|s| s.sst_split_sdp), lte)?;
+    if audio.is_some() && h.signal == Signal::Hdmi { crate::audio::hdmi_audio_infoframe(ctx.m, h.dig); }
+    if let Some(x) = hdmi {
+        infoframe::vpg_poweron(ctx.m, h.dig);
+        infoframe::update_hdmi_info_packets(ctx.m, h.dig, &x.avi);
+    }
 
     // enable_link
     if let (Some(l), Some(s)) = (link, sink) {
@@ -877,10 +914,16 @@ pub fn enable<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Request, s
             return Err(e);
         }
     } else {
-        // enable_link_hdmi: stream encoder first, then the TMDS PHY.
+        // enable_link_hdmi: SCDC, stream encoder first, then the TMDS PHY.
+        let scdc = hdmi.and_then(|x| x.ddc.filter(|_| x.sink.scdc_present));
+        if let Some(line) = scdc {
+            // A sink that does not answer SCDC is not fatal to DC either.
+            let _ = ddc::write_scdc(ctx.m, line, t.pixel_khz, lte);
+        }
         ctx.setup_stream_encoder(h, ppc);
         ctx.tx("dcn10_link_encoder_enable_tmds_output", &Transmitter { action: action::ENABLE, phy: h.phy as u8, signal: Signal::Hdmi,
             lane_set: 0, lanes: 4, pixel_khz: t.pixel_khz, hpd: h.hpd, connector: 0 })?;
+        if let Some(line) = scdc { let _ = ddc::read_scdc(ctx.m, line); }
     }
 
     // link_set_dpms_on: post
@@ -889,6 +932,7 @@ pub fn enable<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Request, s
     ctx.enable_symclk_se(h.dig, h.phy);
     ctx.set_pixel_rate_div(h, t);
     ctx.setup_stream_encoder(h, ppc);
+    if let Some(x) = hdmi { infoframe::update_hdmi_info_packets(ctx.m, h.dig, &x.avi); }
     // dcn32_unblank_stream
     if let Some(l) = link { ctx.dp_unblank(h, t, &l, ppc); }
     if h.edp() { ctx.edp_backlight(h, true)?; }
@@ -899,6 +943,7 @@ pub fn enable<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, req: &Request, s
             let _ = ctx.dpcd_write(dpcd::DOWNSPREAD_CTRL, &[b[0] & !0x80]);
         }
     }
+    if let Some(a) = audio { crate::audio::enable_audio_stream(ctx.m, a); }
     if h.signal == Signal::Hdmi { update(ctx.m, ctx.fe(h, dig::HDMI_GC), &[(dig::HDMI_GC_AVMUTE, 0)]); }
     Ok(Lit { head: *h, timing: *t, link })
 }
