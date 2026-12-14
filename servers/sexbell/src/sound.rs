@@ -178,8 +178,8 @@ pub const RATE: u32 = 48_000;
 const CHANNELS: u8 = 2;
 const FRAME_BYTES: usize = 4; // S16 stereo
 /// 8 KiB = 2048 frames ≈ 43 ms. Two descriptors each, so 16 fit the 32-entry ring.
-const PERIOD_BYTES: usize = 8192;
-const IN_FLIGHT: usize = 12;
+const PERIOD_BYTES: usize = 4096;
+const IN_FLIGHT: usize = 3;
 /// Periods kept queued while open streams have nothing to give.
 const MIN_AHEAD: usize = 3;
 const NOTES: usize = 16;
@@ -406,6 +406,88 @@ struct Player {
     /// The `mixer::inputs` word: which microphones there are and which records.
     inputs: u64,
 }
+/// 64-bit unrolled 48 kHz contiguous ring mix (reads 2 stereo `[i16; 2]` frames per
+/// `read_volatile::<u64>` load, with a multiply-free `gain == 65536` unity fast path).
+#[inline]
+unsafe fn mix_48k_span(mix: &mut [[i32; 2]], mut src: *const [i16; 2], gain: i64) {
+    let n = mix.len();
+    if n == 0 || gain == 0 { return; }
+    let mut i = 0usize;
+    if (src as usize) & 4 != 0 {
+        let [l, r] = core::ptr::read_volatile(src);
+        if gain == 65536 {
+            mix[0][0] += l as i32;
+            mix[0][1] += r as i32;
+        } else {
+            mix[0][0] += (l as i64 * gain >> 16) as i32;
+            mix[0][1] += (r as i64 * gain >> 16) as i32;
+        }
+        src = src.add(1);
+        i = 1;
+    }
+    if gain == 65536 {
+        while i + 2 <= n {
+            let pair = core::ptr::read_volatile(src as *const u64);
+            let l0 = (pair & 0xFFFF) as i16 as i32;
+            let r0 = ((pair >> 16) & 0xFFFF) as i16 as i32;
+            let l1 = ((pair >> 32) & 0xFFFF) as i16 as i32;
+            let r1 = ((pair >> 48) & 0xFFFF) as i16 as i32;
+            mix[i][0] += l0;
+            mix[i][1] += r0;
+            mix[i + 1][0] += l1;
+            mix[i + 1][1] += r1;
+            src = src.add(2);
+            i += 2;
+        }
+    } else {
+        while i + 2 <= n {
+            let pair = core::ptr::read_volatile(src as *const u64);
+            let l0 = (pair & 0xFFFF) as i16 as i64;
+            let r0 = ((pair >> 16) & 0xFFFF) as i16 as i64;
+            let l1 = ((pair >> 32) & 0xFFFF) as i16 as i64;
+            let r1 = ((pair >> 48) & 0xFFFF) as i16 as i64;
+            mix[i][0] += (l0 * gain >> 16) as i32;
+            mix[i][1] += (r0 * gain >> 16) as i32;
+            mix[i + 1][0] += (l1 * gain >> 16) as i32;
+            mix[i + 1][1] += (r1 * gain >> 16) as i32;
+            src = src.add(2);
+            i += 2;
+        }
+    }
+    if i < n {
+        let [l, r] = core::ptr::read_volatile(src);
+        if gain == 65536 {
+            mix[i][0] += l as i32;
+            mix[i][1] += r as i32;
+        } else {
+            mix[i][0] += (l as i64 * gain >> 16) as i32;
+            mix[i][1] += (r as i64 * gain >> 16) as i32;
+        }
+    }
+}
+
+/// Clamps `[i32; 2]` mix frames to `[i16; 2]` and packs 2 frames (8 bytes) per store.
+#[inline]
+fn pack_mix_to_period(mix: &[[i32; 2]], period: &mut [u8]) {
+    let n = mix.len().min(period.len() / FRAME_BYTES);
+    let mut i = 0usize;
+    let dp = period.as_mut_ptr();
+    while i + 2 <= n {
+        let l0 = mix[i][0].clamp(-32768, 32767) as i16 as u16 as u64;
+        let r0 = mix[i][1].clamp(-32768, 32767) as i16 as u16 as u64;
+        let l1 = mix[i + 1][0].clamp(-32768, 32767) as i16 as u16 as u64;
+        let r1 = mix[i + 1][1].clamp(-32768, 32767) as i16 as u16 as u64;
+        let packed = l0 | (r0 << 16) | (l1 << 32) | (r1 << 48);
+        unsafe { core::ptr::write_unaligned(dp.add(i * FRAME_BYTES) as *mut u64, packed); }
+        i += 2;
+    }
+    if i < n {
+        let l = mix[i][0].clamp(-32768, 32767) as i16 as u16 as u32;
+        let r = mix[i][1].clamp(-32768, 32767) as i16 as u16 as u32;
+        unsafe { core::ptr::write_unaligned(dp.add(i * FRAME_BYTES) as *mut u32, l | (r << 16)); }
+    }
+}
+
 /// The period being mixed, kept off the service's small stack.
 static mut MIX: [[i32; 2]; PERIOD_FRAMES] = [[0; 2]; PERIOD_FRAMES];
 fn mix() -> &'static mut [[i32; 2]; PERIOD_FRAMES] { unsafe { &mut *core::ptr::addr_of_mut!(MIX) } }
@@ -547,11 +629,25 @@ impl Player {
             let frames = r.frames();
             let read = |f: usize| unsafe { core::ptr::read_volatile(frames.add(((taken + f as u64) % ring::FRAMES) as usize)) };
             // Frames of the program's taken, and frames of the mix made.
-            let (used, made) = if rate == crate::resample::OUT_RATE {
-                for (f, out) in mix.iter_mut().enumerate().take(n) {
-                    let [l, rr] = read(f);
-                    out[0] += (l as i64 * gain >> 16) as i32;
-                    out[1] += (rr as i64 * gain >> 16) as i32;
+            let (used, made) = if gain == 0 {
+                if rate == crate::resample::OUT_RATE {
+                    (n, n)
+                } else {
+                    let made = crate::resample::outputs(have, st.frac, step, PERIOD_FRAMES);
+                    let pos = st.frac as u64 + (made as u64) * step;
+                    let used = ((pos >> 16) as usize).min(have);
+                    st.frac = (pos - ((used as u64) << 16)) as u32;
+                    if made == 0 && r.load(ring::OPEN) == 0 { st.frac = 0; (have, 0) } else { (used, made) }
+                }
+            } else if rate == crate::resample::OUT_RATE {
+                let start = (taken % ring::FRAMES) as usize;
+                let ring_len = ring::FRAMES as usize;
+                let first = n.min(ring_len - start);
+                unsafe {
+                    mix_48k_span(&mut mix[..first], frames.add(start), gain);
+                    if first < n {
+                        mix_48k_span(&mut mix[first..n], frames, gain);
+                    }
                 }
                 (n, n)
             } else {
@@ -570,12 +666,7 @@ impl Player {
                 sex_pdx::serial_record!("[bell.sound.stream.closed] row={} taken={}", i, taken);
             }
         }
-        for (frame, [l, r]) in mix.iter().enumerate() {
-            let (l, r) = ((*l).clamp(-32768, 32767) as i16, (*r).clamp(-32768, 32767) as i16);
-            let at = frame * FRAME_BYTES;
-            self.period[at..at + 2].copy_from_slice(&l.to_le_bytes());
-            self.period[at + 2..at + 4].copy_from_slice(&r.to_le_bytes());
-        }
+        pack_mix_to_period(mix, &mut self.period);
         true
     }
 

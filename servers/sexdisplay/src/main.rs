@@ -761,15 +761,53 @@ fn fast_content_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,sourc
     true
 }
 
+/// 64-bit unrolled XRGB copy from shared app `pixel_region` (`read_volatile::<u64>`
+/// masked with `0x00FF_FFFF_00FF_FFFF`, 8 pixels per iteration).
+#[inline]
+unsafe fn copy_xrgb_span_u64(dst:&mut [u32],mut src:*const u32){
+    let n=dst.len();
+    if n==0{return;}
+    let mut dp=dst.as_mut_ptr();
+    let mut i=0usize;
+    if (src as usize)&4!=0{
+        *dp=core::ptr::read_volatile(src)&0x00FF_FFFF;
+        dp=dp.add(1);
+        src=src.add(1);
+        i=1;
+    }
+    const MASK64:u64=0x00FF_FFFF_00FF_FFFF;
+    while i+8<=n{
+        let s64=src as *const u64;
+        let p0=core::ptr::read_volatile(s64)&MASK64;
+        let p1=core::ptr::read_volatile(s64.add(1))&MASK64;
+        let p2=core::ptr::read_volatile(s64.add(2))&MASK64;
+        let p3=core::ptr::read_volatile(s64.add(3))&MASK64;
+        core::ptr::write_unaligned(dp as *mut u64,p0);
+        core::ptr::write_unaligned(dp.add(2) as *mut u64,p1);
+        core::ptr::write_unaligned(dp.add(4) as *mut u64,p2);
+        core::ptr::write_unaligned(dp.add(6) as *mut u64,p3);
+        dp=dp.add(8);
+        src=src.add(8);
+        i+=8;
+    }
+    while i+2<=n{
+        let p0=core::ptr::read_volatile(src as *const u64)&MASK64;
+        core::ptr::write_unaligned(dp as *mut u64,p0);
+        dp=dp.add(2);
+        src=src.add(2);
+        i+=2;
+    }
+    if i<n{
+        *dp=core::ptr::read_volatile(src)&0x00FF_FFFF;
+    }
+}
+
 /// The ink and selection of `surface_text_fg_at` for one row run.
 fn text_run(row:*mut u32,x0:usize,x1:usize,y:usize,surf:&Surface,metrics:sex_pdx::desktop_style::chrome::Metrics){
     if let Some((src,from,to))=program_pixel_row_for(y,x0,x1,surf,metrics){
-        // Straight from the program's own region: one span copy per row.
-        // The page Display reads is the shown one (the program paints the other),
-        // so a block copy then a vectorised mask, not a load per pixel.
+        // Straight from the program's own region: 64-bit unrolled span copy per row.
         let out=unsafe{core::slice::from_raw_parts_mut(row.add(from),to-from)};
-        unsafe{core::ptr::copy_nonoverlapping(src,out.as_mut_ptr(),out.len());}
-        for o in out.iter_mut(){*o&=0x00FF_FFFF;}
+        unsafe{copy_xrgb_span_u64(out,src);}
         return;
     }
     if program_pixel_at_for(0,0,surf,metrics).is_some(){return;}
@@ -1034,7 +1072,7 @@ fn raster_row_with(fb:*mut u32,y:usize,x0:usize,x1:usize,w:usize,h:usize,scene: 
                 match mark{
                     // The SexOS wallpaper's lips: this run crosses them.
                     Some((m0,m1)) if x<m1&&end>m0=>for px in x..end{
-                        unsafe{core::ptr::write_volatile(fb.add(y*w+px),wallpaper_mark::pixel(px,y,w,h,back));}
+                        unsafe{*fb.add(y*w+px)=wallpaper_mark::pixel(px,y,w,h,back);}
                     },
                     _=>unsafe{core::slice::from_raw_parts_mut(fb.add(y*w+x),end-x).fill(back);},
                 }
@@ -1050,7 +1088,7 @@ fn raster_row_with(fb:*mut u32,y:usize,x0:usize,x1:usize,w:usize,h:usize,scene: 
             let color=if let Some(row)=row.as_mut(){
                 composite_pixel_source(x,y,w,h,under,row.source(x),scene)
             }else{composite_pixel(x,y,w,h,under,focused,scene)};
-            unsafe{core::ptr::write_volatile(fb.add(y*w+x),color);}
+            unsafe{*fb.add(y*w+x)=color;}
             x+=1;
         }
         decor::tally(1,t);
@@ -1210,27 +1248,29 @@ fn sample_bar_blur_bg_xrgb(x: u32, y: u32, fb_w: u32, fb_h: u32, scene: &scene::
 /// Uses integer arithmetic only; no framebuffer read.
 #[inline]
 /// A glyph's coverage over what is behind it. Full coverage is the ink itself.
+#[inline]
 fn coverage_blend(fg: u32, bg: u32, coverage: u8) -> u32 {
     if coverage == 255 { return fg; }
-    let (a, inv) = (coverage as u32, 255 - coverage as u32);
-    let mix = |shift: u32| ((((fg >> shift) & 0xFF) * a + ((bg >> shift) & 0xFF) * inv) / 255) << shift;
-    (fg & 0xFF00_0000) | mix(16) | mix(8) | mix(0)
+    if coverage == 0 { return (fg & 0xFF00_0000) | (bg & 0x00FF_FFFF); }
+    let a = coverage as u32;
+    let inv = 255 - a;
+    let rb = (fg & 0x00FF_00FF) * a + (bg & 0x00FF_00FF) * inv;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF) + 0x0001_0001) >> 8) & 0x00FF_00FF;
+    let g = ((fg >> 8) & 0xFF) * a + ((bg >> 8) & 0xFF) * inv;
+    let g = ((g + (g >> 8) + 1) >> 8) & 0xFF;
+    (fg & 0xFF00_0000) | rb | (g << 8)
 }
+#[inline]
 fn alpha_blend_xrgb_over_xrgb(fg: u32, bg: u32, alpha: u8) -> u32 {
     if alpha == 0 { return bg; }
     if alpha == 255 { return fg; }
     let a = alpha as u32;
     let inv = 255 - a;
-    let fr = (fg & 0xFF) as u32;
-    let fg_ = ((fg >> 8) & 0xFF) as u32;
-    let fb = ((fg >> 16) & 0xFF) as u32;
-    let br = (bg & 0xFF) as u32;
-    let bg_ = ((bg >> 8) & 0xFF) as u32;
-    let bb = ((bg >> 16) & 0xFF) as u32;
-    let r = (fr * a + br * inv) / 255;
-    let g = (fg_ * a + bg_ * inv) / 255;
-    let b = (fb * a + bb * inv) / 255;
-    0xFF000000 | (b << 16) | (g << 8) | r
+    let rb = (fg & 0x00FF_00FF) * a + (bg & 0x00FF_00FF) * inv;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF) + 0x0001_0001) >> 8) & 0x00FF_00FF;
+    let g = ((fg >> 8) & 0xFF) * a + ((bg >> 8) & 0xFF) * inv;
+    let g = ((g + (g >> 8) + 1) >> 8) & 0xFF;
+    0xFF00_0000 | rb | (g << 8)
 }
 
 /// Alpha-blend a glass fg over the desktop background gradient.
@@ -2710,6 +2750,86 @@ fn valid_scanout(fb:*mut u32,w:usize,h:usize)->bool{
 // This CPU copy is not an atomic hardware flip or vblank completion. Only the
 // spans that differ from the frame the output already shows are written, each
 // row at the scanout's own pitch (real GPUs pad rows).
+/// 64-bit unrolled changed-span finder (8 pixels / 32 bytes per step) for `publish_frame`.
+#[inline]
+fn find_changed_span_u64(row:&[u32],old:&[u32])->Option<(usize,usize)>{
+    let w=row.len().min(old.len());
+    if w==0{return None;}
+    let rp=row.as_ptr();
+    let op=old.as_ptr();
+    let mut i=0usize;
+    unsafe{
+        while i+8<=w{
+            let r0=core::ptr::read_unaligned(rp.add(i) as *const u64);
+            let o0=core::ptr::read_unaligned(op.add(i) as *const u64);
+            let r1=core::ptr::read_unaligned(rp.add(i+2) as *const u64);
+            let o1=core::ptr::read_unaligned(op.add(i+2) as *const u64);
+            let r2=core::ptr::read_unaligned(rp.add(i+4) as *const u64);
+            let o2=core::ptr::read_unaligned(op.add(i+4) as *const u64);
+            let r3=core::ptr::read_unaligned(rp.add(i+6) as *const u64);
+            let o3=core::ptr::read_unaligned(op.add(i+6) as *const u64);
+            if ((r0^o0)|(r1^o1)|(r2^o2)|(r3^o3))!=0{break;}
+            i+=8;
+        }
+        while i<w&&*rp.add(i)==*op.add(i){i+=1;}
+        if i==w{return None;}
+        let first=i;
+        let mut j=w;
+        while j>=first+8{
+            let k=j-8;
+            let r0=core::ptr::read_unaligned(rp.add(k) as *const u64);
+            let o0=core::ptr::read_unaligned(op.add(k) as *const u64);
+            let r1=core::ptr::read_unaligned(rp.add(k+2) as *const u64);
+            let o1=core::ptr::read_unaligned(op.add(k+2) as *const u64);
+            let r2=core::ptr::read_unaligned(rp.add(k+4) as *const u64);
+            let o2=core::ptr::read_unaligned(op.add(k+4) as *const u64);
+            let r3=core::ptr::read_unaligned(rp.add(k+6) as *const u64);
+            let o3=core::ptr::read_unaligned(op.add(k+6) as *const u64);
+            if ((r0^o0)|(r1^o1)|(r2^o2)|(r3^o3))!=0{break;}
+            j=k;
+        }
+        while j>first&&*rp.add(j-1)==*op.add(j-1){j-=1;}
+        Some((first,j))
+    }
+}
+
+/// 64-bit Write-Combining (WC) burst store to scanout/MMIO framebuffer.
+/// Aligns destination to 8 bytes, writes 4x u64 (32 bytes / 8 pixels) per iteration.
+#[inline]
+unsafe fn write_wc_span_u64(mut dst:*mut u32,src:&[u32]){
+    let mut i=0usize;
+    let n=src.len();
+    if n==0{return;}
+    let sp=src.as_ptr();
+    if (dst as usize)&4!=0{
+        core::ptr::write_volatile(dst,*sp);
+        dst=dst.add(1);
+        i=1;
+    }
+    while i+8<=n{
+        let p0=core::ptr::read_unaligned(sp.add(i) as *const u64);
+        let p1=core::ptr::read_unaligned(sp.add(i+2) as *const u64);
+        let p2=core::ptr::read_unaligned(sp.add(i+4) as *const u64);
+        let p3=core::ptr::read_unaligned(sp.add(i+6) as *const u64);
+        let d64=dst as *mut u64;
+        core::ptr::write_volatile(d64,p0);
+        core::ptr::write_volatile(d64.add(1),p1);
+        core::ptr::write_volatile(d64.add(2),p2);
+        core::ptr::write_volatile(d64.add(3),p3);
+        dst=dst.add(8);
+        i+=8;
+    }
+    while i+2<=n{
+        let p0=core::ptr::read_unaligned(sp.add(i) as *const u64);
+        core::ptr::write_volatile(dst as *mut u64,p0);
+        dst=dst.add(2);
+        i+=2;
+    }
+    if i<n{
+        core::ptr::write_volatile(dst,*sp.add(i));
+    }
+}
+
 fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>)->bool{
     let fb=gpu_back_buffer(fb);
     let pixels=frame.pixels;
@@ -2733,11 +2853,7 @@ fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>
         if access{break;}
         let row=&pixels[y*w..(y+1)*w];
         let (first,end)=match previous{
-            Some(old)=>{let old=&old[y*w..(y+1)*w];
-                // Most rows of a partial change are equal: one memcmp says so.
-                if row==old{continue;}
-                let Some(first)=(0..w).find(|&x|row[x]!=old[x])else{continue};
-                (first,(first..w).rev().find(|&x|row[x]!=old[x]).unwrap_or(first)+1)}
+            Some(old)=>{let Some(span)=find_changed_span_u64(row,&old[y*w..(y+1)*w])else{continue};span}
             None=>(0,w)};
         let out=unsafe{fb.add(y*pitch)};
         if mode!=sex_pdx::screen_state::NORMAL{
@@ -3066,15 +3182,32 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
     let prepared={let target=preparation.target();raster_batch(&target,scene,plan)};
     decor::end_frame();
     if !prepared{drop(preparation);backup.restore();return None;}
-    // A cursor-only frame wrote only where the arrow was and where it is now (the
-    // lock screen, a recording marker and the magnifier paint more): publication
-    // compares those rows, not both whole frames, for every pointer move.
-    if plan.cursor_only()&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
+    // Partial-frame row bounding: cursor-only, strip-only (clock tick), and
+    // Damage(rect) frames only touch their bounded row spans (plus cursor
+    // underlay/overlay and optional strip), so commit/publication skips scanning
+    // unchanged rows across the rest of the 1080p/4K framebuffer.
+    if !plan.is_full()&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked&&!unsafe{(*core::ptr::addr_of!(FRAME_METER)).hud_enabled()}{
         let span=CURSOR_ARROW_H*(scene.metrics.scale()as usize).max(3);
         let arrow_after=unsafe{CURSOR_UNDER_VALID.then_some(CURSOR_UNDER_Y)};
-        let rows=[arrow_before,arrow_after].into_iter().flatten().fold(frame_output::Rows::NONE,|r,y|
-            if r.is_empty(){frame_output::Rows{first:y,end:y+span}}else{frame_output::Rows{first:r.first.min(y),end:r.end.max(y+span)}});
-        preparation.limit_rows(rows);
+        let mut rows=[arrow_before,arrow_after].into_iter().flatten().fold(frame_output::Rows::NONE,|r,y|
+            if r.is_empty(){frame_output::Rows{first:y,end:(y+span).min(h)}}else{frame_output::Rows{first:r.first.min(y),end:r.end.max((y+span).min(h))}});
+        let union_rows=|r:frame_output::Rows,first:usize,end:usize|->frame_output::Rows{
+            let (first,end)=(first.min(h),end.min(h));
+            if first>=end{r}else if r.is_empty(){frame_output::Rows{first,end}}else{frame_output::Rows{first:r.first.min(first),end:r.end.max(end)}}
+        };
+        if plan.strip{
+            rows=union_rows(rows,0,scene.metrics.bar() as usize);
+        }
+        match plan.content{
+            Content::Cursor|Content::Settle|Content::None=>{
+                if plan.cursor_only()||plan.strip{preparation.limit_rows(rows);}
+            }
+            Content::Damage(rect)=>{
+                rows=union_rows(rows,rect.y,rect.bottom);
+                preparation.limit_rows(rows);
+            }
+            Content::Full|Content::Area=>{}
+        }
     }
     let t_commit=decor::cycles_now();
     if !preparation.commit(|frame|publish_frame(fb,w,h,frame)){backup.restore();return None;}
@@ -3184,7 +3317,7 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
             } else {
                 scene.tokens.bar.panel_glow // low-contrast bar edge
             };
-            unsafe { core::ptr::write_volatile(fb.add(y*w+x), c); }
+            unsafe { *fb.add(y*w+x) = c; }
         }
     }
     strip_cache::store(fb,w,strip_rows,bar,&clock_lines,scene);

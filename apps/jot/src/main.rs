@@ -209,6 +209,8 @@ struct Jot {
     clipboard: Vec<u8>,
     spell: spell::Checker,
     spelling: bool,
+    /// Defer synchronous 539 KiB Hunspell dictionary parse until after `[jot.ready]`.
+    spell_deferred: bool,
     /// The wheel moved the view away from the cursor; the next key brings it back.
     scrolled: bool,
     /// The bar just opened: the first character typed replaces the field, as if selected.
@@ -524,7 +526,7 @@ impl Jot {
                 }
                 if misspelt_line != n {
                     misspelt_line = n;
-                    misspelt = if self.spelling && prose {
+                    misspelt = if self.spelling && !self.spell_deferred && prose {
                         let e = t.doc.line_end(line_start);
                         self.spell.misspelt(&text[line_start..e])
                     } else {
@@ -1382,6 +1384,7 @@ extern "C" fn main() -> ! {
         clipboard: Vec::new(),
         spell: spell::Checker::new(),
         spelling: true,
+        spell_deferred: true,
         scrolled: false,
         fresh: false,
         wrap: false,
@@ -1403,6 +1406,10 @@ extern "C" fn main() -> ! {
     }
     jot.draw(&mut window);
     sex_pdx::serial_record!("[jot.ready] target={} task={} tabs={}", window.target, window.task, jot.tabs.len());
+    jot.spell_deferred = false;
+    if jot.spelling && matches!(jot.tabs[jot.active].hl.lang, Lang::Plain | Lang::Markdown) {
+        jot.draw(&mut window);
+    }
     jot.seen_edits = jot.tabs.iter().fold(jot.tabs.len() as u64, |n, t| n.wrapping_add(t.doc.edits()));
     loop {
         let edits = jot.tabs.iter().fold(jot.tabs.len() as u64, |n, t| n.wrapping_add(t.doc.edits()));
