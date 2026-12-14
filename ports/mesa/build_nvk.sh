@@ -27,11 +27,14 @@ echo "NVK for SexOS built: $(ar t "$out/mesa-build/src/nouveau/vulkan/libnvk.a" 
 # C/C++ toolchain work) and does not fail the build; set NVK_LINK_REQUIRED=1
 # once the list is empty.
 if ninja -C "$out/mesa-build" -k 0 -j "${JOBS:-4}" src/nouveau/vulkan/nvk_sexos_link_check \
-    src/nouveau/vulkan/nvk_sexos_device_check src/nouveau/vulkan/nvk_sexos_compute_check > "$out/nvk-link.log" 2>&1; then
+    src/nouveau/vulkan/nvk_sexos_device_check src/nouveau/vulkan/nvk_sexos_compute_check \
+    src/nouveau/vulkan/nvk_sexos_draw_check src/nouveau/vulkan/nvk_sexos_window_check > "$out/nvk-link.log" 2>&1; then
     echo "NVK for SexOS links into programs:"
     ls -l "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_link_check" \
           "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_device_check" \
-          "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_compute_check"
+          "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_compute_check" \
+          "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_draw_check" \
+          "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_window_check"
 else
     grep -oE "undefined symbol: .*" "$out/nvk-link.log" | sed 's/undefined symbol: //' | sort -u > "$out/nvk-link-missing.log"
     echo "NVK for SexOS does not link yet: $(wc -l < "$out/nvk-link-missing.log") symbols missing from the program runtime"

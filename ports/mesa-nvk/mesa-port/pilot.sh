@@ -78,7 +78,8 @@ def path(p):
     '[lib]\ncrate-type=["staticlib"]\npath=' + path(here/'crt.rs') +
     '\n[dependencies]\nsex-std={path=' + path(repo/'crates/sex-std') + '}\n'
     'sex-libc={path=' + path(repo/'crates/sex-libc') + '}\n'
-    'sex-pdx={path=' + path(repo/'crates/sex-pdx') + '}\n')
+    'sex-pdx={path=' + path(repo/'crates/sex-pdx') + '}\n'
+    'sex-app={path=' + path(repo/'crates/sex-app') + ', default-features=false}\n')
 (out/'Cargo.toml').write_text('[workspace]\nresolver="2"\nmembers=["bitview", "crt"]\n')
 PYCRT
 # Use the integration branch's locked versions when resolving the runtime.
