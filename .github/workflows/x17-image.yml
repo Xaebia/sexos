@@ -9,6 +9,11 @@ on:
   push:
     branches: [ 'test/x17-*' ]
   workflow_dispatch:
+    inputs:
+      boot_only:
+        description: Upload only the boot-slot image and QEMU evidence
+        type: boolean
+        default: false
 
 concurrency:
   group: x17-image-${{ github.ref }}
@@ -28,11 +33,21 @@ jobs:
     - uses: ./.github/actions/setup
     - name: Build and boot via single entrypoint
       run: GATE_DIR="$RUNNER_TEMP/sexos-runtime" bash scripts/master_runtime_gate.sh --probe 60 --keep-log
+    - name: Upload the boot-slot image
+      uses: actions/upload-artifact@v4
+      with:
+        name: sexos-boot-image
+        path: iso_root/boot.img
+        compression-level: 1
+        retention-days: 3
+        if-no-files-found: error
     - name: Pack the image
+      if: github.event_name != 'workflow_dispatch' || !inputs.boot_only
       run: |
         mkdir -p "$RUNNER_TEMP/sexos-image"
         bash scripts/ci_image_pack.sh "$RUNNER_TEMP/sexos-image/image.tar.zst"
     - uses: actions/upload-artifact@v4
+      if: github.event_name != 'workflow_dispatch' || !inputs.boot_only
       with:
         name: sexos-image
         path: ${{ runner.temp }}/sexos-image

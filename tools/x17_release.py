@@ -6,6 +6,7 @@
 
 1. Downloads the run's `sexos-image` artifact and takes `iso_root/boot.img`, every program
    in `iso_root/programs/`, and (for --nvidia) the NVIDIA GSP pack `iso_root/firmware/NVGSP.PAK`.
+   For --no-programs without --nvidia, use the standalone `sexos-boot-image` when present.
 2. Signs the boot image as release N with ~/sexos-release-key/release.key and serves it.
 3. Over the Spindle tether (`sexwork/tether`, tether_host.py serve must be running and the
    x17 connected): `update URL`, then `restart`; waits for the x17 to come back and for
@@ -24,6 +25,7 @@ WORK = Path.home() / 'Projects/Sex/sexwork'
 TETHER = WORK / 'tether'
 BRIDGE = WORK / 'bridge/tether-bridge'
 KEY = Path.home() / 'sexos-release-key/release.key'
+REPO = 'Xaebia/sexos'
 PUSHFILE_MAX = 16 * 1024 * 1024
 
 
@@ -76,9 +78,30 @@ def bridge(method, params, timeout=900):
         return {'ok': False, 'error': r.stdout + r.stderr}
 
 
+def download_boot_image(a, work):
+    if a.no_programs and not a.nvidia:
+        boot_artifact = 'sexos-boot-image'
+        available = sh('gh', 'api', f'repos/{REPO}/actions/runs/{a.run}/artifacts?name={boot_artifact}',
+                       '--jq', 'any(.artifacts[]; .expired == false)').strip()
+        if available == 'true':
+            sh('gh', 'run', 'download', a.run, '-R', REPO, '-n', boot_artifact, '-D', str(work))
+            return work / 'boot.img'
+
+    sh('gh', 'run', 'download', a.run, '-R', REPO, '-n', 'sexos-image', '-D', str(work))
+    members = ['iso_root/boot.img']
+    if not a.no_programs:
+        members.append('iso_root/programs')
+    if a.nvidia:
+        members.append('iso_root/firmware/NVGSP.PAK')
+    archive = work / 'image.tar.zst'
+    sh('tar', '--zstd', '-xf', str(archive), '-C', str(work), *members)
+    archive.unlink()
+    return work / 'iso_root/boot.img'
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--run', required=True, help='GitHub Actions run id with a sexos-image artifact')
+    p.add_argument('--run', required=True, help='GitHub Actions run id with a sexos-image or boot-only artifact')
     p.add_argument('--version', required=True, type=int)
     p.add_argument('--host', default='192.168.1.177', help="this Mac's address as the x17 sees it")
     p.add_argument('--port', type=int, default=8792)
@@ -91,11 +114,7 @@ def main():
 
     work = Path(tempfile.mkdtemp(prefix='x17-release-'))
     print(f'[release] work dir {work}', flush=True)
-    sh('gh', 'run', 'download', a.run, '-R', 'xirtus/sexos', '-n', 'sexos-image', '-D', str(work))
-    members = ['iso_root/boot.img', 'iso_root/programs'] + (['iso_root/firmware/NVGSP.PAK'] if a.nvidia else [])
-    sh('tar', '--zstd', '-xf', str(work / 'image.tar.zst'), '-C', str(work), *members)
-    (work / 'image.tar.zst').unlink()
-    image = work / 'iso_root/boot.img'
+    image = download_boot_image(a, work)
     ota = work / 'ota'
     ota.mkdir()
     sh('cargo', 'run', '-q', '--release', '--manifest-path', str(ROOT / 'tools/sexos-release/Cargo.toml'), '--',
