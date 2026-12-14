@@ -406,6 +406,26 @@ impl<'a> Service<'a> {
         self
     }
 
+    fn log_telemetry(&self, bar0: &mut Bar0, why: &str) {
+        let temp_mc = regs::read_die_temp_mc(bar0);
+        let temp_c = temp_mc.map(|mc| mc / 1000);
+        let (vram_used, vram_total) = self
+            .vram
+            .as_ref()
+            .map_or((0, 0), |(p, _)| (p.used_bytes(), p.total_bytes()));
+        log!(
+            "[nvidia.telemetry] why={} temp_mc={:?} temp_c={:?} vram_used={:#x} vram_total={:#x} boosted={} kicks={} waits={}",
+            why,
+            temp_mc,
+            temp_c,
+            vram_used,
+            vram_total,
+            self.boosted as u8,
+            self.kick_count,
+            self.wait_done_count
+        );
+    }
+
     fn completed(&self, k: usize) -> u64 {
         let Some(c) = self.contexts[k] else { return 0 };
         let sealed = self.queues.sealed(c.slot).unwrap_or(0);
@@ -504,6 +524,7 @@ impl<'a> Service<'a> {
                     );
                     self.boosted = res.is_ok();
                     log!("{} phase=perf_boost state=on result={:?}", LABEL, res);
+                    self.log_telemetry(bar0, "boost_on");
                 }
                 token
             }
@@ -994,6 +1015,7 @@ impl<'a> Service<'a> {
             );
             self.boosted = false;
             log!("{} phase=perf_boost state=off result={:?}", LABEL, res);
+            self.log_telemetry(bar0, "boost_off");
         }
         log!(
             "{} phase={} caller={} task={:?} drained={} pins={}",

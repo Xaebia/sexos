@@ -13,6 +13,26 @@ pub const PMC_DEVICE_ENABLE: u32 = 0x0000_0600;
 pub const PTIMER_TIME_0: u32 = 0x0000_9400;
 pub const PTIMER_TIME_1: u32 = 0x0000_9410;
 
+/// GP100+ / GA104 internal thermal sensor (NV_THERM_TEMPENC_OFFSET / 0x020400).
+/// Hardware-verified on GA104 (RTX 3070): bits [13:0] encode integer die
+/// temperature directly in degrees Celsius (e.g. 56 -> 56 C, 58 -> 58 C).
+pub const THERM_TEMPENC: u32 = 0x0002_0400;
+
+/// Decode GA104 die temperature in millidegrees Celsius from raw `THERM_TEMPENC`.
+pub fn decode_die_temp_mc(raw: u32) -> Option<i32> {
+    if raw == 0 || raw == u32::MAX {
+        return None;
+    }
+    let val = (raw & 0x3fff) as i32;
+    let signed = if val & 0x2000 != 0 { val | !0x3fff } else { val };
+    Some(signed * 1000)
+}
+
+/// Read live GA104 GPU die temperature in millidegrees Celsius (e.g. 47500 = 47.5 C).
+pub fn read_die_temp_mc(mmio: &mut impl crate::Mmio) -> Option<i32> {
+    decode_die_temp_mc(mmio.read(THERM_TEMPENC))
+}
+
 /// Race-free 64-bit GPU timestamp in nanoseconds (hi-lo-hi as Nouveau nv04_timer_read).
 pub fn read_ptimer_ns(mmio: &mut impl crate::Mmio) -> Option<u64> {
     for _ in 0..8 {

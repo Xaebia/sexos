@@ -169,9 +169,9 @@ pub(super) fn proof(
         let pt_vram = ProgramVram::new(pt_ext.addr..pt_ext.end())
             .unwrap_or_else(|error| stop(LABEL, "b_pt_vram", error));
         let pt_pool = PageTablePool::new(pt_vram, slot_b);
-        // Reserve a 512 MiB GDDR6 DEVICE_LOCAL VRAM pool for program allocations.
+        // Reserve a 1 GiB (16384 * 64 KiB) GDDR6 DEVICE_LOCAL VRAM pool for program allocations.
         let prog_vram_res = golden
-            .reserve_child_buffer(8192 * CHUNK, CHUNK)
+            .reserve_child_buffer(16384 * CHUNK, CHUNK)
             .unwrap_or_else(|error| stop(LABEL, "b_prog_vram_pool", error));
         let prog_vram_ext = prog_vram_res.extent();
         let prog_vram = ProgramVram::new(prog_vram_ext.addr..prog_vram_ext.end())
