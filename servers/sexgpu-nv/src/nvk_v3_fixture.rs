@@ -123,6 +123,14 @@ struct Context {
     base: u32,
 }
 
+#[derive(Clone, Copy)]
+struct Ce2ClearWindow {
+    phys_base: u64,
+    va_base: u64,
+    fence_slot: usize,
+    next_fence: u32,
+}
+
 pub(super) struct Service<'a> {
     channel: V3FixtureChannel<'a>,
     queues: Queues,
@@ -141,6 +149,8 @@ pub(super) struct Service<'a> {
     irq: Option<NonstallIrq>,
     /// Optional local GDDR6 VRAM pool for `DEVICE_LOCAL` allocations.
     vram: Option<(ProgramVram, ProgramSlot)>,
+    /// Optional direct-map VA window + dedicated fence slot for CE2 (`0xC7B5`) async VRAM zeroing.
+    ce2_clear: Option<Ce2ClearWindow>,
     /// Reference count of active client sessions holding GSP P0 perf boost.
     boost_clients: u32,
     /// Hotpath counters for rate-limiting serial logs.
@@ -413,6 +423,7 @@ impl<'a> Service<'a> {
             next_ctx_seq: 1,
             irq,
             vram: None,
+            ce2_clear: None,
             boost_clients: 0,
             kick_count: 0,
             wait_done_count: 0,
@@ -428,6 +439,34 @@ impl<'a> Service<'a> {
             pool.total_bytes()
         );
         self.vram = Some((pool, slot));
+        self
+    }
+
+    /// Attach a direct-mapped GPU virtual window over the `ProgramVram` pool
+    /// and a dedicated release-word fence slot for hardware CE2 (`0xC7B5`)
+    /// async VRAM zeroing on allocations larger than `CE2_MIN_CLEAR_BYTES`.
+    #[allow(dead_code)]
+    pub(super) fn with_ce2_clear_window(mut self, va_base: u64, fence_slot: usize) -> Self {
+        if let Some((pool, _)) = self.vram.as_ref() {
+            if self.channel.release_va_for(fence_slot).is_some()
+                && va_base % sex_gpu_nv::program_vram::CHUNK == 0
+            {
+                self.channel.reset_release_word(fence_slot);
+                self.ce2_clear = Some(Ce2ClearWindow {
+                    phys_base: pool.pool().start,
+                    va_base,
+                    fence_slot,
+                    next_fence: 1,
+                });
+                log!(
+                    "{} phase=vram_ce2_clear va_base={:#x} phys_base={:#x} fence_slot={}",
+                    LABEL,
+                    va_base,
+                    pool.pool().start,
+                    fence_slot
+                );
+            }
+        }
         self
     }
 
@@ -866,32 +905,119 @@ impl<'a> Service<'a> {
             log!("{} phase=vram_refused step=watch caller={} status={:#x}", LABEL, caller, status);
             return v3::DENIED;
         }
-        let Some((pool, slot)) = self.vram.as_mut() else {
-            return v3::UNSUPPORTED;
-        };
-        let slot = *slot;
-        let bytes = pages * PAGE;
-        let dirty = match pool.alloc(slot, bytes) {
-            Ok(d) => d,
-            Err(_) => return v3::BUSY,
+        let (dirty, slot) = {
+            let Some((pool, slot)) = self.vram.as_mut() else {
+                return v3::UNSUPPORTED;
+            };
+            let slot = *slot;
+            let bytes = pages * PAGE;
+            match pool.alloc(slot, bytes) {
+                Ok(d) => (d, slot),
+                Err(_) => return v3::BUSY,
+            }
         };
         let extent = dirty.extent();
-        let alloc = match unsafe { dirty.clear(bar0) } {
+        let bytes = extent.end - extent.start;
+        let use_ce2 = dirty.prefers_ce2() && self.ce2_clear.is_some();
+        let clear_res = if use_ce2 {
+            let ce2 = self.ce2_clear.as_mut().unwrap();
+            let fence_slot = ce2.fence_slot;
+            let Some(fence_va) = self.channel.release_va_for(fence_slot) else {
+                if let Some((pool, _)) = self.vram.as_mut() {
+                    pool.free_extent(slot, extent.start, bytes);
+                }
+                return v3::LOST;
+            };
+            let dst_va = ce2.va_base.wrapping_add(extent.start.wrapping_sub(ce2.phys_base));
+            let chunks = bytes.div_ceil(sex_gpu_nv::program_vram::CE2_MAX_CHUNK_BYTES) as u32;
+            if ce2.next_fence == 0 || ce2.next_fence.checked_add(chunks.saturating_sub(1)).is_none() {
+                self.channel.reset_release_word(fence_slot);
+                ce2.next_fence = 1;
+            }
+            let base_payload = ce2.next_fence;
+            let channel = &mut self.channel;
+            let res = unsafe {
+                dirty.clear_with_ce2(dst_va, fence_va, base_payload, |plan| {
+                    const MAX_BATCH: usize = 8;
+                    const CE2_CLEAR_TIMEOUT_MS: u64 = 50;
+                    let mut staged = 0usize;
+                    let mut last_payload = 0u32;
+                    for pkt in plan {
+                        channel.stage_service(bar0, &pkt.words)?;
+                        staged += 1;
+                        last_payload = pkt.fence_payload;
+                        if staged >= MAX_BATCH {
+                            channel.publish(bar0)?;
+                            let started = sex_pdx::get_ticks();
+                            while channel.release_word_for(fence_slot).unwrap_or(0) != last_payload {
+                                if sex_pdx::get_ticks().wrapping_sub(started) >= CE2_CLEAR_TIMEOUT_MS {
+                                    return Err(sex_gpu_nv::Error::Timeout {
+                                        reg: 0,
+                                        last: channel.release_word_for(fence_slot).unwrap_or(0),
+                                    });
+                                }
+                                core::hint::spin_loop();
+                            }
+                            staged = 0;
+                        }
+                    }
+                    if staged > 0 {
+                        channel.publish(bar0)?;
+                        let started = sex_pdx::get_ticks();
+                        while channel.release_word_for(fence_slot).unwrap_or(0) != last_payload {
+                            if sex_pdx::get_ticks().wrapping_sub(started) >= CE2_CLEAR_TIMEOUT_MS {
+                                return Err(sex_gpu_nv::Error::Timeout {
+                                    reg: 0,
+                                    last: channel.release_word_for(fence_slot).unwrap_or(0),
+                                });
+                            }
+                            core::hint::spin_loop();
+                        }
+                    }
+                    Ok(channel.release_word_for(fence_slot).unwrap_or(0))
+                })
+            };
+            if res.is_ok() {
+                ce2.next_fence = base_payload.wrapping_add(chunks).max(1);
+            }
+            res
+        } else {
+            unsafe { dirty.clear(bar0) }
+        };
+        let alloc = match clear_res {
             Ok(a) => a,
             Err(e) => {
-                pool.free_extent(slot, extent.start, extent.end - extent.start);
-                log!("{} phase=vram_refused step=clear caller={} bytes={:#x} err={:?}", LABEL, caller, bytes, e);
+                if let Some((pool, _)) = self.vram.as_mut() {
+                    pool.free_extent(slot, extent.start, bytes);
+                }
+                log!(
+                    "{} phase=vram_refused step=clear mode={} caller={} bytes={:#x} err={:?}",
+                    LABEL,
+                    if use_ce2 { "ce2" } else { "pramin" },
+                    caller,
+                    bytes,
+                    e
+                );
                 return v3::LOST;
             }
         };
         let alloc_pages = alloc.pages();
         let Some(object) = self.pins.insert_vram(caller, extent.start, alloc_pages) else {
-            pool.free_extent(slot, extent.start, extent.end - extent.start);
+            if let Some((pool, _)) = self.vram.as_mut() {
+                pool.free_extent(slot, extent.start, bytes);
+            }
             return v3::BUSY;
         };
+        let used = self.vram.as_ref().map_or(0, |(pool, _)| pool.used_bytes());
         log!(
-            "{} phase=vram_alloc object={} caller={} phys={:#x} pages={} used={:#x}",
-            LABEL, object, caller, extent.start, alloc_pages, pool.used_bytes()
+            "{} phase=vram_alloc object={} caller={} phys={:#x} pages={} used={:#x} clear={}",
+            LABEL,
+            object,
+            caller,
+            extent.start,
+            alloc_pages,
+            used,
+            if use_ce2 { "ce2" } else { "pramin" }
         );
         object
     }

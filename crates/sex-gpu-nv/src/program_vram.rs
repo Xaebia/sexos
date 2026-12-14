@@ -2,18 +2,32 @@
 //! Per-program local VRAM. One pool is carved from the service's shared VRAM
 //! allocator; programs get it in 64 KiB chunks (the GA10x big-page size),
 //! and a chunk is zeroed before any program can map it, so no program ever
-//! sees another's old data. The zeroing is PRAMIN writes with read-back for
-//! now; a copy-engine clear replaces it once that is proven on the x17.
+//! sees another's old data.
 //!
-//! Type state: `alloc` gives `Dirty`; only `Dirty::clear` gives a
-//! `VramAlloc`, and only a `VramAlloc` yields page-table leaves.
+//! Two clearing backends preserve the `Dirty -> VramAlloc` type state:
+//! - [`Dirty::clear`]: windowed 64-bit PRAMIN writes with readback verification
+//!   (used for small allocations `<= CE2_MIN_CLEAR_BYTES` or when no CE2 ring
+//!   is attached).
+//! - [`Dirty::clear_with_ce2`]: hardware `AMPERE_DMA_COPY_B` (`0xC7B5`) inline-
+//!   constant VRAM zeroing planned in `<= 4 MiB` chunks via [`ce2_zero_plan`]
+//!   with exact monotonic completion-fence verification.
+//!
+//! Type state: `alloc` gives `Dirty`; only [`Dirty::clear`] or
+//! [`Dirty::clear_with_ce2`] gives a `VramAlloc`, and only a `VramAlloc` yields
+//! page-table leaves.
 
-use crate::{pramin, program_slot::ProgramSlot, pte, Error, Mmio};
+use crate::{copy_dma, pramin, program_slot::ProgramSlot, pte, Error, Mmio};
 use core::ops::Range;
 
 pub const CHUNK: u64 = 0x1_0000;
 /// Maximum 64 KiB chunks tracked by one [`ProgramVram`] pool: 65,536 × 64 KiB = 4 GiB.
 pub const MAX_CHUNKS: usize = 65536;
+/// Maximum bytes zeroed by one hardware `0xC7B5` CE2 `LAUNCH_DMA` fill packet (4 MiB).
+pub const CE2_MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+/// Allocations at or below 256 KiB stay on windowed 64-bit PRAMIN [`Dirty::clear`];
+/// larger allocations prefer hardware CE2 async zeroing when a CE2 ring is attached.
+pub const CE2_MIN_CLEAR_BYTES: u64 = 256 * 1024;
+const CE2_VA_LIMIT: u64 = 1 << 49;
 const OWNER_BYTES: usize = MAX_CHUNKS / 2;
 const PAGE: u64 = 4096;
 const FREE: u8 = 0;
@@ -129,8 +143,158 @@ impl ProgramVram {
     }
 }
 
+/// One hardware `AMPERE_DMA_COPY_B` (`0xC7B5`) CE2 inline-zero fill packet in
+/// a [`Ce2ZeroPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ce2ZeroPacket {
+    /// Destination GPU virtual address (64 KiB aligned).
+    pub dst_va: u64,
+    /// Number of bytes zeroed by this packet (64 KiB aligned, `<= CE2_MAX_CHUNK_BYTES`).
+    pub bytes: u32,
+    /// Completion semaphore GPU virtual address (4-byte aligned, disjoint from `[dst_va, dst_va + bytes)`).
+    pub fence_va: u64,
+    /// Strictly monotonic nonzero 32-bit fence payload released when this chunk completes.
+    pub fence_payload: u32,
+    /// Encoded 15-word `0xC7B5` push-buffer descriptor produced by [`copy_dma::ce2_inline_zero`].
+    pub words: [u32; 15],
+}
+
+/// Chunked CE2 (`0xC7B5`) inline-zero batch plan for a 64 KiB-aligned GDDR6 extent.
+///
+/// Splits `[dst_va, dst_va + total_bytes)` into contiguous `<= 4 MiB` hardware
+/// `LAUNCH_DMA` inline-constant zero packets with strictly monotonic nonzero
+/// completion fence payloads, requiring zero heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ce2ZeroPlan {
+    dst_va: u64,
+    total_bytes: u64,
+    fence_va: u64,
+    base_payload: u32,
+    chunk_count: u32,
+    next_index: u32,
+}
+
+/// Build a chunked hardware CE2 (`0xC7B5`) inline-zero batch plan covering
+/// `[dst_va, dst_va + bytes)` in contiguous `<= 4 MiB` chunks.
+///
+/// Rejects empty or non-64 KiB-aligned extents, unaligned or out-of-range VAs,
+/// destinations overlapping the 4-byte completion fence, and zero or wrapping
+/// fence payload sequences.
+pub fn ce2_zero_plan(
+    dst_va: u64,
+    bytes: u64,
+    fence_va: u64,
+    base_payload: u32,
+) -> Result<Ce2ZeroPlan, Error> {
+    if bytes == 0 || bytes % CHUNK != 0 || dst_va % CHUNK != 0 {
+        return Err(Error::Gsp("CE2 zero range must be nonzero and 64 KiB aligned"));
+    }
+    if fence_va % 4 != 0 || fence_va > CE2_VA_LIMIT - 4 {
+        return Err(Error::Gsp("CE2 zero fence VA invalid"));
+    }
+    let Some(end_va) = dst_va.checked_add(bytes) else {
+        return Err(Error::Gsp("CE2 zero destination VA overflow"));
+    };
+    if end_va > CE2_VA_LIMIT {
+        return Err(Error::Gsp("CE2 zero destination VA out of range"));
+    }
+    if dst_va < fence_va + 4 && fence_va < end_va {
+        return Err(Error::Gsp("CE2 zero destination overlaps completion fence"));
+    }
+    let chunks_u64 = bytes.div_ceil(CE2_MAX_CHUNK_BYTES);
+    let chunk_count = u32::try_from(chunks_u64)
+        .map_err(|_| Error::Gsp("CE2 zero plan chunk count overflow"))?;
+    if base_payload == 0 || base_payload.checked_add(chunk_count - 1).is_none() {
+        return Err(Error::Gsp("CE2 zero fence payload must be nonzero and non-wrapping"));
+    }
+    Ok(Ce2ZeroPlan {
+        dst_va,
+        total_bytes: bytes,
+        fence_va,
+        base_payload,
+        chunk_count,
+        next_index: 0,
+    })
+}
+
+impl Ce2ZeroPlan {
+    /// Total number of `<= 4 MiB` packets in this plan.
+    pub const fn total_packets(&self) -> usize { self.chunk_count as usize }
+
+    /// Remaining packets to be yielded by iteration.
+    pub const fn len(&self) -> usize { (self.chunk_count - self.next_index) as usize }
+
+    pub const fn is_empty(&self) -> bool { self.next_index >= self.chunk_count }
+
+    pub const fn dst_va(&self) -> u64 { self.dst_va }
+
+    pub const fn total_bytes(&self) -> u64 { self.total_bytes }
+
+    pub const fn fence_va(&self) -> u64 { self.fence_va }
+
+    pub const fn base_payload(&self) -> u32 { self.base_payload }
+
+    /// Fence payload released by the final chunk in this plan.
+    pub const fn final_payload(&self) -> u32 { self.base_payload + (self.chunk_count - 1) }
+
+    /// Encode chunk `index` (`0..self.total_packets()`) as a 15-word `0xC7B5` descriptor.
+    pub fn packet(&self, index: usize) -> Option<Ce2ZeroPacket> {
+        let idx = u32::try_from(index).ok()?;
+        if idx >= self.chunk_count {
+            return None;
+        }
+        let offset = u64::from(idx) * CE2_MAX_CHUNK_BYTES;
+        let rem = self.total_bytes - offset;
+        let chunk_bytes = rem.min(CE2_MAX_CHUNK_BYTES) as u32;
+        let dst_va = self.dst_va + offset;
+        let fence_payload = self.base_payload + idx;
+        let words = copy_dma::ce2_inline_zero(dst_va, chunk_bytes, self.fence_va, fence_payload)?;
+        Some(Ce2ZeroPacket {
+            dst_va,
+            bytes: chunk_bytes,
+            fence_va: self.fence_va,
+            fence_payload,
+            words,
+        })
+    }
+}
+
+impl Iterator for Ce2ZeroPlan {
+    type Item = Ce2ZeroPacket;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let idx = self.next_index as usize;
+        let pkt = self.packet(idx)?;
+        self.next_index += 1;
+        Some(pkt)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.len();
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for Ce2ZeroPlan {
+    fn len(&self) -> usize {
+        Ce2ZeroPlan::len(self)
+    }
+}
+
+impl core::iter::FusedIterator for Ce2ZeroPlan {}
+
 impl Dirty {
     pub fn extent(&self) -> Range<u64> { self.addr..self.addr + self.bytes }
+
+    /// Returns `true` when this allocation exceeds [`CE2_MIN_CLEAR_BYTES`]
+    /// (256 KiB) and should prefer hardware CE2 async VRAM zeroing over PRAMIN.
+    pub const fn prefers_ce2(&self) -> bool { self.bytes > CE2_MIN_CLEAR_BYTES }
+
+    /// Build the chunked CE2 (`0xC7B5`) inline-zero plan for this dirty extent
+    /// mapped at GPU virtual address `dst_va`.
+    pub fn ce2_plan(&self, dst_va: u64, fence_va: u64, base_payload: u32) -> Result<Ce2ZeroPlan, Error> {
+        ce2_zero_plan(dst_va, self.bytes, fence_va, base_payload)
+    }
 
     /// Zero every page through PRAMIN in 1 MiB 64-bit posted-write bursts,
     /// flushing and verifying each window slice before returning.
@@ -141,6 +305,42 @@ impl Dirty {
     /// invalidated before `free_program`).
     pub unsafe fn clear(self, mmio: &mut impl Mmio) -> Result<VramAlloc, Error> {
         unsafe { pramin::zero_range(mmio, self.extent(), self.extent())? };
+        Ok(VramAlloc { addr: self.addr, bytes: self.bytes, slot: self.slot })
+    }
+
+    /// Zero this dirty extent via hardware CE2 (`0xC7B5`) inline-constant
+    /// `LAUNCH_DMA` packets and promote to [`VramAlloc`] only after the final
+    /// completion fence payload is verified.
+    ///
+    /// `execute` receives the validated [`Ce2ZeroPlan`] covering the full
+    /// allocation in `<= 4 MiB` chunks with strictly monotonic fence payloads,
+    /// submits all packets to the CE2 ring, and returns the observed 32-bit
+    /// completion fence word. If `execute` returns an error or an observed
+    /// fence word that does not exactly match `plan.final_payload()`, this
+    /// method refuses promotion and returns `Err`.
+    ///
+    /// # Safety
+    /// `dst_va..dst_va + self.bytes` must be mapped in the CE2 channel's VAS
+    /// directly to `self.extent()` in local VRAM, `fence_va` must address a
+    /// coherent completion semaphore currently below `base_payload`, no other
+    /// writer may touch `fence_va`, and no program may map `self.extent()`
+    /// until this function returns `Ok(VramAlloc)`.
+    pub unsafe fn clear_with_ce2<F>(
+        self,
+        dst_va: u64,
+        fence_va: u64,
+        base_payload: u32,
+        execute: F,
+    ) -> Result<VramAlloc, Error>
+    where
+        F: FnOnce(Ce2ZeroPlan) -> Result<u32, Error>,
+    {
+        let plan = self.ce2_plan(dst_va, fence_va, base_payload)?;
+        let expected = plan.final_payload();
+        let observed = execute(plan)?;
+        if observed != expected {
+            return Err(Error::Gsp("CE2 VRAM zero fence verification mismatch"));
+        }
         Ok(VramAlloc { addr: self.addr, bytes: self.bytes, slot: self.slot })
     }
 }
@@ -229,5 +429,143 @@ mod tests {
         assert_eq!(vram4.free_extent(slot(6), base + TWO_GIB, TWO_GIB), 32768);
         assert_eq!(vram4.free_chunks(), 32768);
         drop((a, b));
+    }
+
+    #[test]
+    fn ce2_zero_plan_splits_1mib_8mib_and_64mib_into_exact_c7b5_descriptors() {
+        const MIB: u64 = 1024 * 1024;
+        let base_va = 0x1_2000_0000u64;
+        let fence_va = 0x0070_0000u64;
+
+        for (bytes, expected_chunks, base_payload) in [
+            (MIB, 1usize, 1u32),
+            (8 * MIB, 2usize, 100u32),
+            (64 * MIB, 16usize, 0x1000u32),
+            (5 * MIB + CHUNK, 2usize, 42u32),
+        ] {
+            let plan = ce2_zero_plan(base_va, bytes, fence_va, base_payload).unwrap();
+            assert_eq!(plan.total_packets(), expected_chunks);
+            assert_eq!(plan.len(), expected_chunks);
+            assert_eq!(plan.total_bytes(), bytes);
+            assert_eq!(plan.dst_va(), base_va);
+            assert_eq!(plan.fence_va(), fence_va);
+            assert_eq!(plan.base_payload(), base_payload);
+            assert_eq!(plan.final_payload(), base_payload + expected_chunks as u32 - 1);
+            assert!(plan.packet(expected_chunks).is_none());
+
+            let mut cursor = base_va;
+            let mut prev_payload = base_payload - 1;
+            let mut yielded = 0usize;
+            for pkt in plan {
+                assert_eq!(pkt.dst_va, cursor);
+                assert!(pkt.bytes > 0 && u64::from(pkt.bytes) <= CE2_MAX_CHUNK_BYTES);
+                assert_eq!(u64::from(pkt.bytes) % CHUNK, 0);
+                assert_eq!(pkt.fence_va, fence_va);
+                assert_eq!(pkt.fence_payload, prev_payload + 1);
+                // Every descriptor must match copy_dma::ce2_inline_zero word-for-word.
+                let expected_words =
+                    copy_dma::ce2_inline_zero(pkt.dst_va, pkt.bytes, fence_va, pkt.fence_payload)
+                        .unwrap();
+                assert_eq!(pkt.words, expected_words);
+                cursor += u64::from(pkt.bytes);
+                prev_payload = pkt.fence_payload;
+                yielded += 1;
+            }
+            assert_eq!(yielded, expected_chunks);
+            assert_eq!(cursor, base_va + bytes);
+            assert_eq!(prev_payload, plan.final_payload());
+        }
+    }
+
+    #[test]
+    fn ce2_zero_plan_rejects_unaligned_overlapping_or_wrapping_inputs() {
+        let base_va = 0x1_2000_0000u64;
+        let fence_va = 0x0070_0000u64;
+        // Zero length or non-64 KiB alignment.
+        assert!(ce2_zero_plan(base_va, 0, fence_va, 1).is_err());
+        assert!(ce2_zero_plan(base_va, PAGE, fence_va, 1).is_err());
+        assert!(ce2_zero_plan(base_va + PAGE, CHUNK, fence_va, 1).is_err());
+        // Invalid fence VA or fence overlap.
+        assert!(ce2_zero_plan(base_va, CHUNK, fence_va + 2, 1).is_err());
+        assert!(ce2_zero_plan(base_va, CHUNK, base_va + 16, 1).is_err());
+        assert!(ce2_zero_plan(base_va, CHUNK, CE2_VA_LIMIT, 1).is_err());
+        // Destination VA exceeds 49-bit CE VA limit.
+        assert!(ce2_zero_plan(CE2_VA_LIMIT - CHUNK, 2 * CHUNK, fence_va, 1).is_err());
+        // Zero or wrapping fence payload sequence.
+        assert!(ce2_zero_plan(base_va, CHUNK, fence_va, 0).is_err());
+        assert!(ce2_zero_plan(base_va, 2 * CE2_MAX_CHUNK_BYTES, fence_va, u32::MAX).is_err());
+        // Single chunk at u32::MAX does not wrap.
+        assert_eq!(
+            ce2_zero_plan(base_va, CHUNK, fence_va, u32::MAX).unwrap().final_payload(),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn dirty_prefers_ce2_above_256kib_and_requires_verified_fence_payload() {
+        let base = 0x2000_0000u64;
+        let dst_va = 0x2_0000_0000u64;
+        let fence_va = 0x0070_0040u64;
+        let mut vram = ProgramVram::new(base..base + 128 * 1024 * 1024).unwrap();
+
+        // Small allocations (<= 256 KiB) stay on PRAMIN fallback.
+        let small = vram.alloc(slot(0), CE2_MIN_CLEAR_BYTES).unwrap();
+        assert!(!small.prefers_ce2());
+        drop(small);
+        assert_eq!(vram.free_program(slot(0)), (CE2_MIN_CLEAR_BYTES / CHUNK) as usize);
+
+        // Allocations > 256 KiB prefer CE2 async clear.
+        let medium = vram.alloc(slot(0), CE2_MIN_CLEAR_BYTES + CHUNK).unwrap();
+        assert!(medium.prefers_ce2());
+        drop(medium);
+        assert_eq!(vram.free_program(slot(0)), (CE2_MIN_CLEAR_BYTES / CHUNK) as usize + 1);
+
+        // Unverified (0), partial (first chunk only), and mismatched fence payloads are refused.
+        for bad_fence in [0u32, 9u32, 10u32, 11u32, 13u32, u32::MAX] {
+            let dirty = vram.alloc(slot(1), 8 * 1024 * 1024).unwrap(); // 2 chunks -> payloads 10, 11
+            let expected_final = dirty.ce2_plan(dst_va, fence_va, 10).unwrap().final_payload();
+            assert_eq!(expected_final, 11);
+            if bad_fence == expected_final {
+                drop(dirty);
+                vram.free_program(slot(1));
+                continue;
+            }
+            let res = unsafe { dirty.clear_with_ce2(dst_va, fence_va, 10, |_plan| Ok(bad_fence)) };
+            assert_eq!(res, Err(Error::Gsp("CE2 VRAM zero fence verification mismatch")));
+            vram.free_program(slot(1));
+        }
+
+        // Execution error propagates without promoting Dirty -> VramAlloc.
+        let dirty = vram.alloc(slot(2), 8 * 1024 * 1024).unwrap();
+        let res = unsafe {
+            dirty.clear_with_ce2(dst_va, fence_va, 10, |_plan| {
+                Err(Error::Timeout { reg: 0, last: 10 })
+            })
+        };
+        assert_eq!(res, Err(Error::Timeout { reg: 0, last: 10 }));
+        vram.free_program(slot(2));
+
+        // Verified final fence payload promotes Dirty -> VramAlloc covering the full 16 MiB extent.
+        let dirty = vram.alloc(slot(3), 16 * 1024 * 1024).unwrap();
+        let expected_extent = dirty.extent();
+        let mut submitted_packets = 0usize;
+        let alloc = unsafe {
+            dirty
+                .clear_with_ce2(dst_va, fence_va, 0x200, |plan| {
+                    let mut last_payload = 0;
+                    for pkt in plan {
+                        assert_eq!(pkt.words[14], copy_dma::CE2_LAUNCH_DMA_INLINE_ZERO);
+                        last_payload = pkt.fence_payload;
+                        submitted_packets += 1;
+                    }
+                    Ok(last_payload)
+                })
+                .unwrap()
+        };
+        assert_eq!(submitted_packets, 4);
+        assert_eq!(alloc.extent(), expected_extent);
+        assert_eq!(alloc.slot(), slot(3));
+        assert_eq!(alloc.pages(), (16 * 1024 * 1024) / PAGE);
+        assert!(alloc.leaf(0).is_some());
     }
 }
