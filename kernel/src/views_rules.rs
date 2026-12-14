@@ -46,7 +46,8 @@ pub fn open<T: Tables>(t: &mut T, canonical: u64, root: u64, va: u64, made: &mut
     }
     let i = index(va, 1);
     let ce = t.read(c, i);
-    if ce & PRESENT == 0 || ce & HUGE != 0 { return Err(()); }
+    // Level 1 is a 2 MiB PDE: both 4 KiB PT pointers and 2 MiB HUGE_PAGE leaves open via USER.
+    if ce & PRESENT == 0 { return Err(()); }
     let before = t.read(v, i);
     t.write(v, i, ce | USER);
     Ok(before & PRESENT != 0 && before & USER == 0)
