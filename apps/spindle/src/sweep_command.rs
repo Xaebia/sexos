@@ -622,6 +622,28 @@ fn run_save(folder: Option<&[u8]>, khz: u64, sb: &mut Scrollback) {
             if i < 4 { cycles[5][round] += spent; }
         }
     }
+    // Head-to-head: Non-POSIX single-IPC atomic save (`w::SAVE_ATOMIC`) of the same 4 KiB file.
+    let mut atomic_cycles = [0u64; ROUNDS];
+    let mut atomic_ok = true;
+    for round in 0..ROUNDS {
+        match call(w::SAVE_ATOMIC, file, None, 4096, sb) {
+            Some((w::OK, spent)) => atomic_cycles[round] = spent,
+            Some((w::NAME | w::UNSUPPORTED, _)) => {
+                atomic_ok = false;
+                break;
+            }
+            Some((status, _)) => {
+                say!(sb, "sweep save: atomic in {}: {}", core::str::from_utf8(folder).unwrap_or("?"), core::str::from_utf8(w::message(status)).unwrap_or("error"));
+                atomic_ok = false;
+                break;
+            }
+            None => {
+                say!(sb, "sweep save: atomic timed out.");
+                atomic_ok = false;
+                break;
+            }
+        }
+    }
     let _ = call(w::REMOVE, file, None, 0, sb);
     let _ = call(w::SYNC, b"", None, 0, sb);
     say!(sb, "sweep save: {} rounds in {} (microseconds, median / slowest):", ROUNDS, core::str::from_utf8(folder).unwrap_or("?"));
@@ -632,9 +654,18 @@ fn run_save(folder: Option<&[u8]>, khz: u64, sb: &mut Scrollback) {
         out[i] = (us(p.p50), us(p.max));
         say!(sb, "  {:<8} {:>8} / {:>8}", NAMES[i], out[i].0, out[i].1);
     }
-    sb.push(b"  refused = removing a name that is not there; save = the four steps before sync.");
-    sex_pdx::serial_record!("[spindle.sweep.save] rounds={} refused_us={} create_us={} write_us={} rename_us={} sync_us={} save_us={} save_max_us={}",
-        ROUNDS, out[0].0, out[1].0, out[2].0, out[3].0, out[4].0, out[5].0, out[5].1);
+    let atomic_out = if atomic_ok {
+        let p = compute_percentiles(&mut atomic_cycles);
+        let pair = (us(p.p50), us(p.max));
+        say!(sb, "  {:<8} {:>8} / {:>8}", "atomic", pair.0, pair.1);
+        pair
+    } else {
+        sb.push(b"  atomic   unsupported (older sexfiles)");
+        (0, 0)
+    };
+    sb.push(b"  refused = removing a name that is not there; save = 4 POSIX steps; atomic = 1 SAVE_ATOMIC IPC.");
+    sex_pdx::serial_record!("[spindle.sweep.save] rounds={} refused_us={} create_us={} write_us={} rename_us={} sync_us={} save_us={} save_max_us={} atomic_us={} atomic_max_us={}",
+        ROUNDS, out[0].0, out[1].0, out[2].0, out[3].0, out[4].0, out[5].0, out[5].1, atomic_out.0, atomic_out.1);
 }
 
 fn run_nvme(path_arg: Option<&[u8]>, khz: u64, sb: &mut Scrollback) -> NvmeSummary {

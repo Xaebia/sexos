@@ -558,10 +558,8 @@ fn poll_children() {
             *slot = None;
             continue;
         };
-        for (i, byte) in reply.data.iter().enumerate() {
-            unsafe {
-                core::ptr::write_volatile((address as usize + f::PATH_BYTES + i) as *mut u8, *byte)
-            }
+        unsafe {
+            copy_to_shared_volatile((address as usize + f::PATH_BYTES) as *mut u8, &reply.data);
         }
         if epoch() != Some(own_epoch)
             || !live(reply.actor)
@@ -575,6 +573,50 @@ fn poll_children() {
         }
     }
 }
+/// Copies `src` into untrusted shared memory `dst` using 8-byte volatile writes
+/// (with byte head/tail for alignment), preserving single-write TOCTOU safety
+/// while avoiding byte-by-byte volatile stalls.
+#[inline]
+unsafe fn copy_to_shared_volatile(dst: *mut u8, src: &[u8]) {
+    let mut i = 0usize;
+    let len = src.len();
+    while i < len && ((dst as usize + i) & 7) != 0 {
+        core::ptr::write_volatile(dst.add(i), src[i]);
+        i += 1;
+    }
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes(src[i..i + 8].try_into().unwrap());
+        core::ptr::write_volatile(dst.add(i) as *mut u64, word);
+        i += 8;
+    }
+    while i < len {
+        core::ptr::write_volatile(dst.add(i), src[i]);
+        i += 1;
+    }
+}
+
+/// Copies `dst.len()` bytes from untrusted shared memory `src` into private `dst`
+/// using 8-byte volatile reads (with byte head/tail for alignment), guaranteeing
+/// each shared byte is read once (no TOCTOU re-read) at 8x+ throughput.
+#[inline]
+unsafe fn copy_from_shared_volatile(dst: &mut [u8], src: *const u8) {
+    let mut i = 0usize;
+    let len = dst.len();
+    while i < len && ((src as usize + i) & 7) != 0 {
+        dst[i] = core::ptr::read_volatile(src.add(i));
+        i += 1;
+    }
+    while i + 8 <= len {
+        let word = core::ptr::read_volatile(src.add(i) as *const u64);
+        dst[i..i + 8].copy_from_slice(&word.to_ne_bytes());
+        i += 8;
+    }
+    while i < len {
+        dst[i] = core::ptr::read_volatile(src.add(i));
+        i += 1;
+    }
+}
+
 pub fn message(opcode: u64, actor: Subject, words: [u64; 3]) -> bool {
     if control(opcode, actor, words) {
         return true;
@@ -608,9 +650,11 @@ pub fn message(opcode: u64, actor: Subject, words: [u64; 3]) -> bool {
         return true;
     }
     let mut input = [0; wire::MAX];
-    for i in 0..r.length as usize {
-        input[i] =
-            unsafe { core::ptr::read_volatile((address as usize + f::PATH_BYTES + i) as *const u8) }
+    unsafe {
+        copy_from_shared_volatile(
+            &mut input[..r.length as usize],
+            (address as usize + f::PATH_BYTES) as *const u8,
+        );
     }
     let replies = unsafe { &mut *core::ptr::addr_of_mut!(REPLIES) };
     if let Some(previous) = replies[index].as_mut() {

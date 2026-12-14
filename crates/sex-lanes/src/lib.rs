@@ -20,6 +20,8 @@
 #![no_std]
 
 pub mod nvme;
+pub mod packet_lane;
+pub mod pipeline;
 pub mod plan;
 pub mod poll;
 pub mod ring;

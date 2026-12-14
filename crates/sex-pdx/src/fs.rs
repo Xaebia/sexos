@@ -476,6 +476,11 @@ pub const VERSION_READ: u8 = 58;
 /// `offset` `versions::RESTORE` (what the document held is kept as a version first) or
 /// `versions::DROP`; data: the version's name, `length` bytes.
 pub const VERSION_SET: u8 = 59;
+/// Non-POSIX single-IPC atomic save: creates or atomically replaces `path` with `length`
+/// bytes from the shared region's data area in one CoW commit, eliminating the POSIX
+/// 5-IPC `remove(.saving) + create + write + rename + sync` sequence.
+/// Value returned: bytes written (`length`).
+pub const SAVE_ATOMIC: u8 = 60;
 pub mod versions {
     pub const SAVED: u64 = b's' as u64;
     pub const AUTO: u64 = b'a' as u64;
