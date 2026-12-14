@@ -843,4 +843,33 @@ mod tests {
         assert!(stage_local_image(&mut bytes,
             0x0210_0000..0x0210_0000 + TABLE_PAGES as u64 * PAGE, &[span]).is_err());
     }
+
+    #[test]
+    fn vram_execution_resource_slices_2gib_and_4gib_child_reservations() {
+        const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+        const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+        let base = 0x1000_0000u64;
+
+        let res2 = GrVramReservation::modeled(base, TWO_GIB);
+        let tail2 = ExecutionResource::vram(
+            &res2, TWO_GIB - PAGE..TWO_GIB, 0x00e0_0000, Access::ReadWrite,
+        ).unwrap();
+        assert_eq!(tail2.backing(), base + TWO_GIB - PAGE..base + TWO_GIB);
+        assert!(ExecutionResource::vram(
+            &res2, TWO_GIB..TWO_GIB + PAGE, 0x00e0_0000, Access::ReadWrite,
+        ).is_err());
+
+        let res4 = GrVramReservation::modeled(base, FOUR_GIB);
+        let head4 = ExecutionResource::vram(
+            &res4, 0..PAGE, 0x00e0_0000, Access::ReadOnly,
+        ).unwrap();
+        let tail4 = ExecutionResource::vram(
+            &res4, FOUR_GIB - PAGE..FOUR_GIB, 0x00e0_1000, Access::ReadWrite,
+        ).unwrap();
+        assert_eq!(head4.backing(), base..base + PAGE);
+        assert_eq!(tail4.backing(), base + FOUR_GIB - PAGE..base + FOUR_GIB);
+        assert!(ExecutionResource::vram(
+            &res4, FOUR_GIB - PAGE..FOUR_GIB + PAGE, 0x00e0_2000, Access::ReadWrite,
+        ).is_err());
+    }
 }
