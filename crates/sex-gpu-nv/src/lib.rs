@@ -111,6 +111,11 @@ pub mod vbios;
 pub trait Mmio {
     fn read(&mut self, offset: u32) -> u32;
     fn write(&mut self, offset: u32, value: u32);
+    /// Write an 8-byte aligned 64-bit word (e.g. for bulk PRAMIN streaming).
+    fn write64(&mut self, offset: u32, value: u64) {
+        self.write(offset, value as u32);
+        self.write(offset + 4, (value >> 32) as u32);
+    }
     fn modify(&mut self, offset: u32, clear: u32, set: u32) -> u32 {
         let v = self.read(offset);
         self.write(offset, (v & !clear) | set);

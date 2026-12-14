@@ -100,17 +100,15 @@ impl ProgramVram {
 impl Dirty {
     pub fn extent(&self) -> Range<u64> { self.addr..self.addr + self.bytes }
 
-    /// Zero every page through PRAMIN, each read back.
+    /// Zero every page through PRAMIN in 1 MiB 64-bit posted-write bursts,
+    /// flushing and verifying each window slice before returning.
     ///
     /// # Safety
     /// Exclusive PRAMIN selector; no engine maps these chunks (they were just
     /// allocated and every earlier owner's mappings were removed and its TLB
     /// invalidated before `free_program`).
     pub unsafe fn clear(self, mmio: &mut impl Mmio) -> Result<VramAlloc, Error> {
-        let zero = [0u8; crate::copy_vm::PAGE_BYTES];
-        for page in self.extent().step_by(PAGE as usize) {
-            unsafe { pramin::stage_page(mmio, self.extent(), page, &zero)? };
-        }
+        unsafe { pramin::zero_range(mmio, self.extent(), self.extent())? };
         Ok(VramAlloc { addr: self.addr, bytes: self.bytes, slot: self.slot })
     }
 }

@@ -577,6 +577,10 @@ impl Mmio for Bar0 {
         if offset as u64 + 4 > self.length || offset % 4 != 0 { return; }
         unsafe { core::ptr::write_volatile((self.base + offset as u64) as *mut u32, value) }
     }
+    fn write64(&mut self, offset: u32, value: u64) {
+        if offset as u64 + 8 > self.length || offset % 8 != 0 { return; }
+        unsafe { core::ptr::write_volatile((self.base + offset as u64) as *mut u64, value) }
+    }
 }
 
 fn region(slot: u64, rights: u8) -> Option<sex_pdx::memory_region::RegionView> {
