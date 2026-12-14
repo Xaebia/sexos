@@ -348,8 +348,21 @@ impl Hda {
 
     /// Takes the controller out of reset and reports which codecs answered.
     fn reset(&mut self) -> Result<u16, &'static str> {
+        // Stop any active streams (e.g. from a prior sexbell incarnation on hot-swap)
+        // and CORB/RIRB DMA before asserting GCTL.CRST=0 per Intel HDA §3.3.35.
+        let gcap = self.r16(GCAP) as u32;
+        let total_sd = ((gcap >> 8) & 0xf) + ((gcap >> 12) & 0xf) + ((gcap >> 3) & 0x1f);
+        for i in 0..total_sd {
+            let sd = SD_BASE + i * SD_STRIDE;
+            if sd + SD_STRIDE <= self.length as u32 {
+                self.w8(sd + SD_CTL, self.r8(sd + SD_CTL) & !(SD_CTL_RUN as u8));
+                let _ = self.wait(|h| h.r8(sd + SD_CTL) & (SD_CTL_RUN as u8) == 0);
+                self.w8(sd + SD_STS, SD_STS_ALL);
+            }
+        }
         self.w8(CORBCTL, 0);
         self.w8(RIRBCTL, 0);
+        let _ = self.wait(|h| (h.r8(CORBCTL) & 0x02) == 0 && (h.r8(RIRBCTL) & 0x02) == 0);
         let g = self.r32(GCTL);
         self.w32(GCTL, g & !1);
         if !self.wait(|h| h.r32(GCTL) & 1 == 0) { return Err("reset_enter"); }
@@ -623,8 +636,13 @@ impl Hda {
 
     fn start(&mut self) -> Result<(), &'static str> {
         let sd = self.sd;
-        self.w32(sd + SD_CTL, STREAM_TAG << 20 | SD_CTL_RUN | self.ioce());
-        if !self.wait(|h| h.r32(sd + SD_CTL) & SD_CTL_RUN != 0) { return Err("stream_run"); }
+        self.w8(sd + SD_STS, SD_STS_ALL);
+        self.w8(sd + SD_CTL, (self.r8(sd + SD_CTL) & !(SD_CTL_RESET as u8)) | (SD_CTL_RUN as u8) | (self.ioce() as u8));
+        if !self.wait(|h| h.r8(sd + SD_CTL) & (SD_CTL_RUN as u8) != 0) {
+            sex_pdx::serial_record!("[bell.hda.start.fail] sd={:#x} ctl={:#x} sts={:#x} cbl={} lvi={}",
+                sd, self.r32(sd + SD_CTL), self.r8(sd + SD_STS), self.r32(sd + SD_CBL), self.r16(sd + SD_LVI));
+            return Err("stream_run");
+        }
         Ok(())
     }
 
