@@ -8,6 +8,17 @@ fn expect(a: u64, b: u64, c: u64, d: u64) -> u64 {
 
 fn ticks() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 
+extern "C" fn files_ping(seq: u64, _b: u64, _c: u64, _d: u64) -> u64 {
+    sex_pdx::fs::reply(seq as u32, sex_pdx::fs::OK, 0)
+}
+
+/// Exports Files' pure ring-3 PING entry (`EXPORT_PING`) for trusted services holding
+/// a `SLOT_STORAGE` Domain capability (e.g., Spindle `sweep ipc` `gate111`).
+pub fn export() {
+    let r = sex_pdx::gate::create(files_ping, sex_pdx::gate::EXPORT_PING);
+    sex_pdx::serial_record!("[sexfiles.gate.export] ok={} status={:#x}", r.is_ok() as u8, r.err().unwrap_or(0));
+}
+
 pub fn prove() {
     let stub = match sex_pdx::gate::bind_route(sex_pdx::SLOT_BLOCK, sex_pdx::gate::EXPORT_PING) {
         Ok(stub) => stub,

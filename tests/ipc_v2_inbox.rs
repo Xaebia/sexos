@@ -3,7 +3,7 @@
 #[path = "../kernel/src/ipc_v2/inbox.rs"]
 mod inbox;
 
-use inbox::{Inbox, CALLERS, MESSAGES, REPLIES};
+use inbox::{Inbox, ReplyOutcome, CALLERS, MESSAGES, REPLIES};
 
 fn boxed() -> Box<Inbox> { Box::new(Inbox::new()) }
 fn request(kind: u64, from: u32) -> [u64; 6] { [kind, from as u64, 10, 20, 30, 900 + from as u64] }
@@ -252,4 +252,170 @@ fn concurrent_callers_and_one_receiver_lose_nothing_and_owe_exactly_what_was_acc
     assert_eq!(accepted.load(Ordering::Relaxed), 4 * PER);
     for caller in 1..=4 { assert!(!inbox.settle(caller)); }
     assert_eq!(inbox.waiting(), 0);
+}
+
+#[test]
+fn reply_to_settles_and_delivers_atomically_without_double_lock() {
+    let server = boxed();
+    let client = boxed();
+    assert_eq!(server.reply_to(12, &client, answer(11, 1)), ReplyOutcome::NotOwed);
+    assert_eq!(server.reply_to(0, &client, answer(11, 1)), ReplyOutcome::NotOwed);
+
+    assert!(server.post(request(0x40, 12), 12, || true));
+    assert_eq!(server.reply_to(12, &client, answer(11, 0xCAFE)), ReplyOutcome::Delivered);
+    assert_eq!(client.take(), Some(answer(11, 0xCAFE)));
+    assert_eq!(server.reply_to(12, &client, answer(11, 2)), ReplyOutcome::NotOwed);
+
+    // Full reply ring keeps the obligation intact for retry (no refund lock needed).
+    for i in 0..REPLIES {
+        assert!(client.answer(answer(9, i as u64)));
+    }
+    assert!(server.post(request(0x40, 12), 12, || true));
+    assert_eq!(server.reply_to(12, &client, answer(11, 0xBEEF)), ReplyOutcome::Full);
+    assert!(server.owes(12));
+    assert!(client.take().is_some());
+    assert_eq!(server.reply_to(12, &client, answer(11, 0xBEEF)), ReplyOutcome::Delivered);
+    assert!(!server.owes(12));
+
+    // Self-reply works without self-deadlock.
+    assert!(server.post(request(0x40, 11), 11, || true));
+    assert_eq!(server.reply_to(11, &server, answer(11, 77)), ReplyOutcome::Delivered);
+    assert_eq!(server.take(), Some(answer(11, 77)));
+}
+
+#[test]
+fn concurrent_bidirectional_reply_to_is_deadlock_free() {
+    use std::sync::Arc;
+    let a: Arc<Inbox> = Arc::from(boxed());
+    let b: Arc<Inbox> = Arc::from(boxed());
+    const ITERS: u64 = 20_000;
+
+    let (a1, b1) = (a.clone(), b.clone());
+    let t1 = std::thread::spawn(move || {
+        for i in 0..ITERS {
+            while !b1.post(request(0x10, 1), 1, || true) { std::thread::yield_now(); }
+            loop {
+                match a1.reply_to(2, &b1, answer(1, i)) {
+                    ReplyOutcome::Delivered => break,
+                    ReplyOutcome::NotOwed | ReplyOutcome::Full => {
+                        let _ = a1.take();
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            while a1.take().is_some() {}
+        }
+    });
+
+    let (a2, b2) = (a.clone(), b.clone());
+    let t2 = std::thread::spawn(move || {
+        for i in 0..ITERS {
+            while !a2.post(request(0x20, 2), 2, || true) { std::thread::yield_now(); }
+            loop {
+                match b2.reply_to(1, &a2, answer(2, i)) {
+                    ReplyOutcome::Delivered => break,
+                    ReplyOutcome::NotOwed | ReplyOutcome::Full => {
+                        let _ = b2.take();
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            while b2.take().is_some() {}
+        }
+    });
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+}
+
+#[test]
+fn deterministic_model_fuzz_inbox_with_hash_collisions() {
+    use std::collections::{HashMap, VecDeque};
+    let real = boxed();
+    let peer = boxed();
+    let mut messages: VecDeque<[u64; 6]> = VecDeque::new();
+    let mut replies: VecDeque<[u64; 6]> = VecDeque::new();
+    let mut owed: HashMap<u32, u32> = HashMap::new();
+    let mut seed = 0x5E05_1234_ABCD_EF01u64;
+    let mut next_rand = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    // Callers chosen to maximize CALLERS (128) modulo collisions!
+    for step in 0..40_000u64 {
+        let r = next_rand();
+        let caller = match (r >> 8) % 6 {
+            0 => 5,
+            1 => 5 + CALLERS as u32,
+            2 => 5 + 2 * CALLERS as u32,
+            3 => 5 + 3 * CALLERS as u32,
+            4 => ((r >> 16) as u32 % 160) + 1,
+            _ => 0,
+        };
+        match r % 9 {
+            0..=2 => {
+                let open = (r & 32) != 0;
+                let ev = request(0x40 + (step & 0xF), caller);
+                let distinct_full = caller != 0 && !owed.contains_key(&caller) && owed.len() == CALLERS;
+                let expect = open && messages.len() < MESSAGES && !distinct_full;
+                assert_eq!(real.post(ev, caller, || open), expect, "step {step}");
+                if expect {
+                    messages.push_back(ev);
+                    if caller != 0 { *owed.entry(caller).or_insert(0) += 1; }
+                }
+            }
+            3 => {
+                let expect = caller != 0 && owed.get(&caller).is_some_and(|&n| n > 0);
+                let got = answered(&real, caller);
+                assert_eq!(got, expect, "step {step}");
+                if expect {
+                    let c = owed.get_mut(&caller).unwrap();
+                    *c -= 1;
+                    if *c == 0 { owed.remove(&caller); }
+                }
+            }
+            4 => {
+                let expect = caller != 0 && owed.get(&caller).is_some_and(|&n| n > 0);
+                let outcome = real.reply_to(caller, &peer, answer(11, step));
+                if expect {
+                    assert_eq!(outcome, ReplyOutcome::Delivered, "step {step}");
+                    assert_eq!(peer.take(), Some(answer(11, step)));
+                    let c = owed.get_mut(&caller).unwrap();
+                    *c -= 1;
+                    if *c == 0 { owed.remove(&caller); }
+                } else {
+                    assert_eq!(outcome, ReplyOutcome::NotOwed, "step {step}");
+                }
+            }
+            5 => {
+                let ev = answer(8, step);
+                let expect = replies.len() < REPLIES;
+                assert_eq!(real.answer(ev), expect, "step {step}");
+                if expect { replies.push_back(ev); }
+            }
+            6 => {
+                let expect = replies.pop_front().or_else(|| messages.pop_front());
+                assert_eq!(real.take(), expect, "step {step}");
+            }
+            7 => {
+                let expect = messages.pop_front();
+                assert_eq!(real.take_message(), expect, "step {step}");
+            }
+            _ => {
+                if step % 200 == 0 {
+                    assert_eq!(real.clear(), (messages.len(), replies.len()));
+                    messages.clear();
+                    replies.clear();
+                    owed.clear();
+                } else if caller != 0 {
+                    assert_eq!(real.owes(caller), owed.contains_key(&caller));
+                }
+            }
+        }
+        assert_eq!(real.queued(), messages.len());
+        assert_eq!(real.waiting(), messages.len() + replies.len());
+    }
 }

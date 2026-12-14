@@ -227,6 +227,7 @@ struct IpcSummary {
     notify_p50: u64,
     endpoint_p50: u64,
     pdx_p50: u64,
+    gate_p50: u64,
 }
 
 fn run_ipc(n: usize, khz: u64, sb: &mut Scrollback) -> IpcSummary {
@@ -305,12 +306,35 @@ fn run_ipc(n: usize, khz: u64, sb: &mut Scrollback) -> IpcSummary {
         }
     }
 
+    // 4. Cross-domain PKU Gate (SYS_GATE 111) round-trip to Files (EXPORT_PING, zero ring-0 entry)
+    #[cfg(target_arch = "x86_64")]
+    {
+        match sex_pdx::gate::bind_route(sex_pdx::SLOT_STORAGE, sex_pdx::gate::EXPORT_PING) {
+            Ok(stub) => {
+                let mut seq = 1u64;
+                let expected = w::reply(seq as u32, w::OK, 0);
+                if stub(seq, 0, 0, 0) == expected {
+                    let s = measure(n, || {
+                        seq = (seq + 1) & 0x00FF_FFFF;
+                        core::hint::black_box(stub(core::hint::black_box(seq), 0, 0, 0));
+                    });
+                    show_stats(sb, "gate111", s, khz);
+                    out.gate_p50 = s.p50;
+                } else {
+                    sb.push(b"  gate111    Files gate PING mismatch");
+                }
+            }
+            Err(e) => say!(sb, "  gate111    unavailable ({:#x})", e),
+        }
+    }
+
     sex_pdx::serial_record!(
-        "[spindle.sweep.ipc] n={} notify_p50={} endpoint_p50={} pdx_p50={}",
+        "[spindle.sweep.ipc] n={} notify_p50={} endpoint_p50={} pdx_p50={} gate_p50={}",
         n,
         out.notify_p50,
         out.endpoint_p50,
-        out.pdx_p50
+        out.pdx_p50,
+        out.gate_p50
     );
     out
 }
