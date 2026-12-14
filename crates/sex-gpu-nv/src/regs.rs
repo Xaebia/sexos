@@ -29,6 +29,29 @@ pub fn read_ptimer_ns(mmio: &mut impl crate::Mmio) -> Option<u64> {
     None
 }
 
+/// Thermal sensor die temperature (`NV_THERM_TEMPENC`).
+/// Hardware-verified on GA104 (RTX 3070): bits `[13:0]` read directly in
+/// integer degrees Celsius (e.g. `raw = 56` -> 56 C).
+pub const THERM_TEMPENC: u32 = 0x0002_0400;
+/// Mask for the 14-bit integer Celsius temperature field in [`THERM_TEMPENC`].
+pub const THERM_TEMPENC_MASK: u32 = 0x3fff;
+
+/// Decode a raw [`THERM_TEMPENC`] word into die temperature in millidegrees
+/// Celsius (`(raw & 0x3fff) as i32 * 1000`). Returns `None` on bus error
+/// (`u32::MAX`).
+pub fn decode_die_temp_mc(raw: u32) -> Option<i32> {
+    if raw == u32::MAX {
+        return None;
+    }
+    let temp_c = (raw & THERM_TEMPENC_MASK) as i32;
+    Some(temp_c * 1000)
+}
+
+/// Read GA10x GPU die temperature in millidegrees Celsius from BAR0 [`THERM_TEMPENC`].
+pub fn read_die_temp_mc(mmio: &mut impl crate::Mmio) -> Option<i32> {
+    decode_die_temp_mc(mmio.read(THERM_TEMPENC))
+}
+
 /// Software scratch registers the boot ucodes report errors in.
 pub const fn pbus_sw_scratch(i: u32) -> u32 { 0x0000_1400 + i * 4 }
 /// FWSEC-FRTS writes its error code in the top half of scratch 0xe.
@@ -113,4 +136,41 @@ pub mod falcon {
     pub const HWCFG2_MEM_SCRUBBING: u32 = 1 << 12;
     pub const RISCV_CPUCTL_ACTIVE: u32 = 1 << 7;
     pub const DMATRFCMD_IDLE: u32 = 1 << 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Mmio;
+
+    struct FakeMmio(u32);
+
+    impl Mmio for FakeMmio {
+        fn read(&mut self, offset: u32) -> u32 {
+            assert_eq!(offset, THERM_TEMPENC);
+            self.0
+        }
+
+        fn write(&mut self, _offset: u32, _value: u32) {}
+    }
+
+    #[test]
+    fn decodes_ga104_therm_tempenc_integer_celsius() {
+        // Hardware-verified on x17 RTX 3070 (v441): raw=56 -> 56 C, raw=58 -> 58 C.
+        assert_eq!(decode_die_temp_mc(56), Some(56_000));
+        assert_eq!(decode_die_temp_mc(58), Some(58_000));
+        // Upper status/flag bits outside [13:0] are masked off.
+        assert_eq!(decode_die_temp_mc(0x8000_003a), Some(58_000));
+        assert_eq!(decode_die_temp_mc(0), Some(0));
+        // Bus-error / asleep GPU sentinel returns None.
+        assert_eq!(decode_die_temp_mc(u32::MAX), None);
+    }
+
+    #[test]
+    fn reads_die_temp_mc_from_therm_tempenc_offset() {
+        let mut mmio = FakeMmio(58);
+        assert_eq!(read_die_temp_mc(&mut mmio), Some(58_000));
+        let mut faulted = FakeMmio(u32::MAX);
+        assert_eq!(read_die_temp_mc(&mut faulted), None);
+    }
 }

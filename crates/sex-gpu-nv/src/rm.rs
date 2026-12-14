@@ -1213,6 +1213,13 @@ mod gr_info_tests {
     }
 }
 
+/// Ampere hardware video decode engine (`NVC7B0_VIDEO_DECODER`).
+pub const AMPERE_NVDEC: u32 = 0xc7b0;
+/// Ampere hardware video encode engine (`NVC7B7_VIDEO_ENCODER`).
+pub const AMPERE_NVENC: u32 = 0xc7b7;
+/// Ampere Optical Flow Accelerator (`NVC6FA_VIDEO_OFA`).
+pub const AMPERE_OFA: u32 = 0xc6fa;
+
 #[derive(Debug)]
 pub struct DeviceClasses {
     classes: [u32; MAX_DEVICE_CLASSES],
@@ -1231,6 +1238,17 @@ impl DeviceClasses {
     }
 
     pub fn entries(&self) -> &[u32] { &self.classes[..self.count] }
+
+    pub fn contains(&self, class: u32) -> bool { self.entries().contains(&class) }
+
+    /// True if the device advertises Ampere NVDEC (`0xC7B0`).
+    pub fn has_nvdec(&self) -> bool { self.contains(AMPERE_NVDEC) }
+
+    /// True if the device advertises Ampere NVENC (`0xC7B7`).
+    pub fn has_nvenc(&self) -> bool { self.contains(AMPERE_NVENC) }
+
+    /// True if the device advertises Ampere Optical Flow Accelerator (`0xC6FA`).
+    pub fn has_ofa(&self) -> bool { self.contains(AMPERE_OFA) }
 }
 
 #[cfg(test)]
@@ -1242,6 +1260,39 @@ mod class_tests {
         let mut params = [0; CLASS_LIST_PARAMS];
         wr32(&mut params, 0, (MAX_DEVICE_CLASSES + 1) as u32);
         assert_eq!(DeviceClasses::parse(&params).unwrap_err(), Error::Gsp("invalid RM class count"));
+    }
+
+    #[test]
+    fn discovers_ampere_video_engine_classes() {
+        let mut empty = [0; CLASS_LIST_PARAMS];
+        wr32(&mut empty, 0, 2);
+        wr32(&mut empty, 4, 0xc797);
+        wr32(&mut empty, 8, 0xc7c0);
+        let none = DeviceClasses::parse(&empty).unwrap();
+        assert!(!none.has_nvdec());
+        assert!(!none.has_nvenc());
+        assert!(!none.has_ofa());
+
+        let mut full = [0; CLASS_LIST_PARAMS];
+        let list = [0xc56f, 0xc797, 0xc7c0, AMPERE_NVDEC, AMPERE_NVENC, AMPERE_OFA];
+        wr32(&mut full, 0, list.len() as u32);
+        for (i, &cls) in list.iter().enumerate() {
+            wr32(&mut full, 4 + i * 4, cls);
+        }
+        let found = DeviceClasses::parse(&full).unwrap();
+        assert!(found.has_nvdec());
+        assert!(found.has_nvenc());
+        assert!(found.has_ofa());
+        assert!(found.contains(0xc7c0));
+        assert!(!found.contains(0xdead));
+
+        let mut partial = [0; CLASS_LIST_PARAMS];
+        wr32(&mut partial, 0, 1);
+        wr32(&mut partial, 4, AMPERE_NVDEC);
+        let only_dec = DeviceClasses::parse(&partial).unwrap();
+        assert!(only_dec.has_nvdec());
+        assert!(!only_dec.has_nvenc());
+        assert!(!only_dec.has_ofa());
     }
 }
 
