@@ -204,6 +204,11 @@ PYFLAGS
 )
 export BINDGEN_EXTRA_CLANG_ARGS
 printf '%s\n' "$BINDGEN_EXTRA_CLANG_ARGS" > "$out/bindgen-args"
+# Mesa 25.0.3 requires zlib or zstd for its internal disk_cache (`-Dshader-cache=enabled`
+# fails Meson configure with "Shader Cache requires compression" when both are disabled).
+# Because the SexOS LLVM SDK does not ship zlib/zstd, keep `-Dshader-cache=disabled` here
+# and persist compiled NAK SM86 pipelines via Vulkan's standard VkPipelineCache API
+# (`ports/mesa/winsys/sexos_nvk_cache.[ch]` -> `/data/cache/nvk_pipeline.bin`).
 meson setup "$out/mesa-build" "$src" --cross-file "$out/sexos.ini" --native-file "$out/native.ini" \
     --wrap-mode="$wrap_mode" -Dplatforms=[] -Dgallium-drivers=[] \
     -Dvulkan-drivers=nouveau -Dglx=disabled -Degl=disabled -Dgbm=disabled \

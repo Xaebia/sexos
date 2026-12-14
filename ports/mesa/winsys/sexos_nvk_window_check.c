@@ -6,11 +6,13 @@
  * Silk Shell desktop window via sexos_nvk_window_* (sex_app::Window).
  * Exit: 0 pass, 10 no GPU offered, other values name the failing step.
  */
+#include "sexos_nvk_cache.h"
 #include "sexos_nvk_pdx.h"
 #include "sexos_nvk_platform.h"
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
@@ -156,6 +158,14 @@ int main(void)
         vkDestroyInstance(instance, NULL);
         return 10;
     }
+
+    VkPhysicalDeviceProperties gpu_props;
+    vkGetPhysicalDeviceProperties(gpu, &gpu_props);
+    struct sexos_nvk_cache_identity cache_id = {
+        .vendor_id = gpu_props.vendorID,
+        .device_id = gpu_props.deviceID,
+    };
+    memcpy(cache_id.pipeline_cache_uuid, gpu_props.pipelineCacheUUID, SEXOS_NVK_CACHE_UUID_SIZE);
 
     VkPhysicalDeviceMemoryProperties mem_props;
     vkGetPhysicalDeviceMemoryProperties(gpu, &mem_props);
@@ -392,9 +402,43 @@ int main(void)
         .renderPass = rp,
         .subpass = 0,
     };
+    void *cache_blob = NULL;
+    size_t cache_blob_size = 0;
+    const bool cache_hit = sexos_nvk_cache_load(
+        SEXOS_NVK_CACHE_DEFAULT_PATH, &cache_id, &cache_blob, &cache_blob_size);
+    VkPipelineCacheCreateInfo pc_info = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+        .initialDataSize = cache_blob_size,
+        .pInitialData = cache_blob,
+    };
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(device, &pc_info, NULL, &pipeline_cache) != VK_SUCCESS)
+        pipeline_cache = VK_NULL_HANDLE;
+    free(cache_blob);
+
+    const uint64_t compile_t0 = sexos_nvk_platform_now_ms();
     VkPipeline pipeline = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gp_info, NULL, &pipeline) != VK_SUCCESS)
+    if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gp_info, NULL, &pipeline) != VK_SUCCESS)
         return 15;
+    const uint64_t compile_ms = sexos_nvk_platform_now_ms() - compile_t0;
+
+    size_t saved_bytes = 0;
+    if (pipeline_cache != VK_NULL_HANDLE) {
+        size_t out_size = 0;
+        if (vkGetPipelineCacheData(device, pipeline_cache, &out_size, NULL) == VK_SUCCESS &&
+            out_size > 0 && (!cache_hit || out_size != cache_blob_size)) {
+            void *out_buf = malloc(out_size);
+            if (out_buf) {
+                if (vkGetPipelineCacheData(device, pipeline_cache, &out_size, out_buf) == VK_SUCCESS &&
+                    sexos_nvk_cache_save(SEXOS_NVK_CACHE_DEFAULT_PATH, &cache_id, out_buf, out_size)) {
+                    saved_bytes = out_size;
+                }
+                free(out_buf);
+            }
+        }
+    }
+    printf("[nvk.window] pipeline_cache=%s loaded=%zu saved=%zu compile_ms=%" PRIu64 "\n",
+           cache_hit ? "hit" : "miss", cache_blob_size, saved_bytes, compile_ms);
 
     VkCommandPoolCreateInfo cp_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -500,6 +544,8 @@ int main(void)
     vkUnmapMemory(device, buf_mem);
     vkDestroyCommandPool(device, cmd_pool, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
+    if (pipeline_cache != VK_NULL_HANDLE)
+        vkDestroyPipelineCache(device, pipeline_cache, NULL);
     vkDestroyPipelineLayout(device, pl, NULL);
     vkDestroyShaderModule(device, fs, NULL);
     vkDestroyShaderModule(device, vs, NULL);
