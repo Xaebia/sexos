@@ -884,8 +884,16 @@ impl Scheduler {
             "pop rbp", "pop rsi", "pop rdi",
             "pop r8", "pop r9", "pop r10", "pop r11",
             "pop r12", "pop r13", "pop r14", "pop r15",
+            // Voluntary yield_and_switch frames tag bit 63 of the dummy slot when
+            // canonical user RIP, CS=0x2B/SS=0x23, and clean RFLAGS are proven:
+            // take ~25-cycle sysretq instead of ~180-220-cycle iretq.
+            "bt qword ptr [rsp], 63",
+            "jc 6f",
             "add rsp, 8",  // skip dummy error code
             "iretq",
+            "6:",
+            "mov rsp, [rsp + 32]", // user RSP from IRET frame (iret[3])
+            "sysretq",
 
             finish_switch = sym scheduler_finish_switch,
             pku_enabled = sym crate::pku::PKU_ENABLED,
@@ -1601,7 +1609,11 @@ pub unsafe fn yield_and_switch(regs_ptr: *const crate::interrupts::SyscallRegs) 
         *ksp.add(12) = saved_r13;
         *ksp.add(13) = saved_r14;
         *ksp.add(14) = saved_r15;
-        *ksp.add(15) = 0u64;
+        // Tag bit 63 for fast sysretq in switch_to ONLY when canonical user RIP
+        // (CVE-2012-0217) and clean ring-3 RFLAGS (IF=1, bit1=1, no TF/NT/RF/VM/IOPL/AC)
+        // guarantee sysretq restores the exact architectural state.
+        let sysret_ok = (user_rip >> 47) == 0 && (user_rflags & !0x0020_0ED7) == 0 && (user_rflags & 0x202) == 0x202;
+        *ksp.add(15) = if sysret_ok { 1u64 << 63 } else { 0u64 };
         ctx.r15 = saved_r15; ctx.r14 = saved_r14; ctx.r13 = saved_r13; ctx.r12 = saved_r12;
         ctx.r11 = user_rflags; ctx.r10 = saved_r10; ctx.r9 = saved_r9; ctx.r8 = saved_r8;
         ctx.rdi = saved_rdi; ctx.rsi = saved_rsi; ctx.rbp = saved_rbp; ctx.rdx = saved_rdx;

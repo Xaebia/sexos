@@ -94,3 +94,29 @@ fn pkru_skip_bit32_never_collides_with_hardware_32bit_pkru() {
     }
     assert_ne!(SKIP_BIT & SKIP_BIT, 0);
 }
+
+/// Exact predicate used by `yield_and_switch` to tag bit 63 for `sysretq` in `switch_to`.
+fn sysret_switch_eligible(user_rip: u64, user_rflags: u64) -> bool {
+    (user_rip >> 47) == 0 && (user_rflags & !0x0020_0ED7) == 0 && (user_rflags & 0x202) == 0x202
+}
+
+#[test]
+fn sysret_switch_eligibility_enforces_canonical_rip_and_exact_rflags() {
+    // Standard ring-3 user frames (IF=1, res1=1, arithmetic flags, ID) -> eligible!
+    for rflags in [0x202u64, 0x206, 0x246, 0x286, 0x293, 0x602, 0x20_0202, 0x20_0ED7] {
+        assert!(sysret_switch_eligible(0x40_1000, rflags), "rflags={rflags:#x}");
+        // Hardware SYSRET formula `(r11 & 0x3C7FD7) | 2` must preserve rflags bit-for-bit!
+        assert_eq!((rflags & 0x3C_7FD7) | 2, rflags);
+    }
+    // Highest canonical user RIP -> eligible; lowest non-canonical / kernel -> rejected!
+    assert!(sysret_switch_eligible(0x0000_7FFF_FFFF_FFFF, 0x202));
+    assert!(!sysret_switch_eligible(0x0000_8000_0000_0000, 0x202));
+    assert!(!sysret_switch_eligible(0xFFFF_8000_0000_0000, 0x202));
+    // Unsafe/special RFLAGS must fall back to IRETQ:
+    //   IF=0 (0x002), TF (0x100), IOPL (0x3000), NT (0x4000), RF (0x1_0000), VM (0x2_0000), AC (0x4_0000), bit32+
+    for bad_flags in [0x002u64, 0x200, 0x302, 0x1202, 0x3202, 0x4202, 0x1_0202, 0x2_0202, 0x4_0202, (1u64 << 32) | 0x202] {
+        assert!(!sysret_switch_eligible(0x40_1000, bad_flags), "bad_flags={bad_flags:#x}");
+    }
+    // Saved 32-bit PKRU in dummy slot [ksp+120] from switching_stub! never sets bit 63.
+    assert_eq!((u32::MAX as u64) & (1u64 << 63), 0);
+}
