@@ -402,25 +402,41 @@ int main(void)
         .queueFamilyIndex = 0,
     };
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBuffer cmds[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkFence fences[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
     if (vkCreateCommandPool(device, &cp_info, NULL, &cmd_pool) != VK_SUCCESS)
         return 16;
     VkCommandBufferAllocateInfo cb_alloc = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = cmd_pool,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1,
+        .commandBufferCount = 2,
     };
-    if (vkAllocateCommandBuffers(device, &cb_alloc, &cmd) != VK_SUCCESS)
+    if (vkAllocateCommandBuffers(device, &cb_alloc, cmds) != VK_SUCCESS)
         return 17;
+    VkFenceCreateInfo fence_info = {
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+    };
+    if (vkCreateFence(device, &fence_info, NULL, &fences[0]) != VK_SUCCESS ||
+        vkCreateFence(device, &fence_info, NULL, &fences[1]) != VK_SUCCESS)
+        return 18;
 
-    const uint32_t total_frames = 90u;
+    const uint32_t total_frames = 360u;
     uint32_t rendered = 0u;
     uint32_t last_center = 0u;
     const uint64_t t0 = sexos_nvk_platform_now_ms();
     const float aspect = (float)W / (float)H;
 
     for (uint32_t f = 0; f < total_frames; f++) {
+        const uint32_t slot = f & 1u;
+        VkCommandBuffer cmd = cmds[slot];
+        VkFence fence = fences[slot];
+        if (vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS ||
+            vkResetFences(device, 1, &fence) != VK_SUCCESS) {
+            printf("[nvk.window] stopped step=fence f=%u\n", f);
+            break;
+        }
         vkResetCommandBuffer(cmd, 0);
         VkCommandBufferBeginInfo begin = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -439,7 +455,7 @@ int main(void)
         };
         vkCmdBeginRenderPass(cmd, &rpb, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        float pc[2] = { (float)f * 0.07f, aspect };
+        float pc[2] = { (float)f * 0.04f, aspect };
         vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, pc);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
@@ -456,9 +472,8 @@ int main(void)
             .commandBufferCount = 1,
             .pCommandBuffers = &cmd,
         };
-        if (vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS ||
-            vkQueueWaitIdle(queue) != VK_SUCCESS) {
-            printf("[nvk.window] stopped step=frame f=%u\n", f);
+        if (vkQueueSubmit(queue, 1, &submit, fence) != VK_SUCCESS) {
+            printf("[nvk.window] stopped step=submit f=%u\n", f);
             break;
         }
 
@@ -468,6 +483,11 @@ int main(void)
         if (!sexos_nvk_window_present_bgra(px, W, H))
             break;
     }
+    vkQueueWaitIdle(queue);
+    {
+        const uint32_t *px = (const uint32_t *)mapped;
+        last_center = px[(H / 2u) * W + (W / 2u)];
+    }
 
     const uint64_t elapsed_ms = sexos_nvk_platform_now_ms() - t0;
     const uint64_t fps = elapsed_ms ? ((uint64_t)rendered * 1000u) / elapsed_ms : 0u;
@@ -475,6 +495,8 @@ int main(void)
            rendered, W, H, elapsed_ms, fps, last_center);
 
     sexos_nvk_window_close();
+    vkDestroyFence(device, fences[1], NULL);
+    vkDestroyFence(device, fences[0], NULL);
     vkUnmapMemory(device, buf_mem);
     vkDestroyCommandPool(device, cmd_pool, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
