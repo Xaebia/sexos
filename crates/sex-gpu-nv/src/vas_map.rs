@@ -67,6 +67,7 @@ pub struct Pin {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mapping {
+    caller: u32,
     start: u64,
     end: u64,
     object: u64,
@@ -74,6 +75,7 @@ struct Mapping {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SparseRange {
+    caller: u32,
     start: u64,
     end: u64,
 }
@@ -212,12 +214,16 @@ impl PinTable {
         }
     }
 
-    /// Carve `[va, end)` out of all existing mappings, splitting any mapping
-    /// that strictly straddles `[va, end)` and decrementing affected pin counts.
-    fn carve_mappings(&mut self, va: u64, end: u64) -> Result<(), ()> {
+    /// Carve `[va, end)` out of existing mappings (optionally restricted to
+    /// `only_caller`), splitting any mapping that strictly straddles `[va, end)`
+    /// and decrementing affected pin counts.
+    fn carve_mappings(&mut self, va: u64, end: u64, only_caller: Option<u32>) -> Result<(), ()> {
         // Count splits first so we never partially mutate on slot exhaustion.
         let mut splits = 0usize;
         for m in self.mappings.iter().flatten() {
+            if only_caller.is_some_and(|c| m.caller != c) {
+                continue;
+            }
             if m.start < va && m.end > end {
                 splits += 1;
             }
@@ -227,6 +233,9 @@ impl PinTable {
         }
         for i in 0..MAX_MAPPINGS {
             let Some(m) = self.mappings[i] else { continue };
+            if only_caller.is_some_and(|c| m.caller != c) {
+                continue;
+            }
             if m.end <= va || m.start >= end {
                 continue;
             }
@@ -235,13 +244,13 @@ impl PinTable {
             let ov_pages = (ov_end - ov_start) / PAGE;
             self.adjust_bound(m.object, -(ov_pages as i64));
             if m.start < va && m.end > end {
-                self.mappings[i] = Some(Mapping { start: m.start, end: va, object: m.object });
-                let ok = self.push_mapping(Mapping { start: end, end: m.end, object: m.object });
+                self.mappings[i] = Some(Mapping { caller: m.caller, start: m.start, end: va, object: m.object });
+                let ok = self.push_mapping(Mapping { caller: m.caller, start: end, end: m.end, object: m.object });
                 debug_assert!(ok);
             } else if m.start < va {
-                self.mappings[i] = Some(Mapping { start: m.start, end: va, object: m.object });
+                self.mappings[i] = Some(Mapping { caller: m.caller, start: m.start, end: va, object: m.object });
             } else if m.end > end {
-                self.mappings[i] = Some(Mapping { start: end, end: m.end, object: m.object });
+                self.mappings[i] = Some(Mapping { caller: m.caller, start: end, end: m.end, object: m.object });
             } else {
                 self.mappings[i] = None;
             }
@@ -251,7 +260,10 @@ impl PinTable {
 
     /// Record a new binding `[va, va + bytes)` -> `object`.
     pub fn record_bind(&mut self, va: u64, bytes: u64, object: u64) -> Result<(), ()> {
-        if !valid_va_range(va, bytes) || self.get(object).is_none() {
+        let Some(pin) = self.get(object) else {
+            return Err(());
+        };
+        if !valid_va_range(va, bytes) {
             return Err(());
         }
         let end = va + bytes;
@@ -268,24 +280,37 @@ impl PinTable {
         if splits + 1 > self.free_mapping_slots() + exact_freed {
             return Err(());
         }
-        self.carve_mappings(va, end)?;
-        if !self.push_mapping(Mapping { start: va, end, object }) {
+        self.carve_mappings(va, end, None)?;
+        if !self.push_mapping(Mapping { caller: pin.caller, start: va, end, object }) {
             return Err(());
         }
         self.adjust_bound(object, (bytes / PAGE) as i64);
         Ok(())
     }
 
-    /// Record an unbind of `[va, va + bytes)`.
+    /// Record an unbind of `[va, va + bytes)` across all callers.
     pub fn record_unbind(&mut self, va: u64, bytes: u64) -> Result<(), ()> {
         if !valid_va_range(va, bytes) {
             return Err(());
         }
-        self.carve_mappings(va, va + bytes)
+        self.carve_mappings(va, va + bytes, None)
+    }
+
+    /// Record an unbind of `[va, va + bytes)` restricted to `caller`'s mappings.
+    pub fn record_unbind_for(&mut self, caller: u32, va: u64, bytes: u64) -> Result<(), ()> {
+        if !valid_va_range(va, bytes) {
+            return Err(());
+        }
+        self.carve_mappings(va, va + bytes, Some(caller))
     }
 
     /// Record sparse residency on/off for `[va, va + bytes)`.
     pub fn record_sparse(&mut self, va: u64, bytes: u64, on: bool) -> Result<(), ()> {
+        self.record_sparse_for(0, va, bytes, on)
+    }
+
+    /// Record sparse residency on/off for `[va, va + bytes)` owned by `caller`.
+    pub fn record_sparse_for(&mut self, caller: u32, va: u64, bytes: u64, on: bool) -> Result<(), ()> {
         if !valid_va_range(va, bytes) {
             return Err(());
         }
@@ -294,6 +319,9 @@ impl PinTable {
         let mut splits = 0usize;
         let mut exact_freed = 0usize;
         for s in self.sparse.iter().flatten() {
+            if s.caller != caller {
+                continue;
+            }
             if s.start < va && s.end > end {
                 splits += 1;
             } else if s.start >= va && s.end <= end {
@@ -306,25 +334,25 @@ impl PinTable {
         }
         for i in 0..MAX_SPARSE {
             let Some(s) = self.sparse[i] else { continue };
-            if s.end <= va || s.start >= end {
+            if s.caller != caller || s.end <= va || s.start >= end {
                 continue;
             }
             if s.start < va && s.end > end {
-                self.sparse[i] = Some(SparseRange { start: s.start, end: va });
+                self.sparse[i] = Some(SparseRange { caller, start: s.start, end: va });
                 if let Some(slot) = self.sparse.iter_mut().find(|x| x.is_none()) {
-                    *slot = Some(SparseRange { start: end, end: s.end });
+                    *slot = Some(SparseRange { caller, start: end, end: s.end });
                 }
             } else if s.start < va {
-                self.sparse[i] = Some(SparseRange { start: s.start, end: va });
+                self.sparse[i] = Some(SparseRange { caller, start: s.start, end: va });
             } else if s.end > end {
-                self.sparse[i] = Some(SparseRange { start: end, end: s.end });
+                self.sparse[i] = Some(SparseRange { caller, start: end, end: s.end });
             } else {
                 self.sparse[i] = None;
             }
         }
         if on {
             if let Some(slot) = self.sparse.iter_mut().find(|x| x.is_none()) {
-                *slot = Some(SparseRange { start: va, end });
+                *slot = Some(SparseRange { caller, start: va, end });
             } else {
                 return Err(());
             }
@@ -365,6 +393,35 @@ impl PinTable {
         for slot in &mut self.sparse {
             if let Some(s) = slot.take() {
                 return Some((s.start, s.end));
+            }
+        }
+        None
+    }
+
+    /// Pop one mapped VA range belonging to `caller` for per-client teardown
+    /// without disturbing other active clients. Decrements the associated pin's
+    /// `bound_pages`.
+    pub fn pop_caller_mapping(&mut self, caller: u32) -> Option<(u64, u64)> {
+        for slot in &mut self.mappings {
+            if slot.is_some_and(|m| m.caller == caller) {
+                if let Some(m) = slot.take() {
+                    let pages = (m.end - m.start) / PAGE;
+                    self.adjust_bound(m.object, -(pages as i64));
+                    return Some((m.start, m.end));
+                }
+            }
+        }
+        None
+    }
+
+    /// Pop one sparse VA range belonging to `caller` for per-client teardown
+    /// without disturbing other active clients.
+    pub fn pop_caller_sparse(&mut self, caller: u32) -> Option<(u64, u64)> {
+        for slot in &mut self.sparse {
+            if slot.is_some_and(|s| s.caller == caller) {
+                if let Some(s) = slot.take() {
+                    return Some((s.start, s.end));
+                }
             }
         }
         None
@@ -948,5 +1005,39 @@ mod tests {
 
         // R535 reserved PD1[8] untouched.
         assert_eq!(*mmio.vram.get(&r535_pd1).unwrap(), 0xdead_beef);
+    }
+
+    #[test]
+    fn pin_table_isolates_multiple_clients_on_teardown() {
+        let mut t = PinTable::new();
+        let a_obj = t.insert(10, 0x1_0000_0000, 16).unwrap();
+        let b_obj = t.insert_vram(20, 0x2_0000_0000, 32).unwrap();
+
+        let va_a = VA_USABLE_START;
+        let va_b = VA_USABLE_START + 0x20_0000;
+        t.record_bind(va_a, 4 * PAGE, a_obj).unwrap();
+        t.record_bind(va_b, 8 * PAGE, b_obj).unwrap();
+        t.record_sparse_for(10, va_a + 4 * PAGE, 4 * PAGE, true).unwrap();
+        t.record_sparse_for(20, va_b + 8 * PAGE, 4 * PAGE, true).unwrap();
+
+        // Client 10 unbinding client 20's VA range does not touch client 20's mapping.
+        t.record_unbind_for(10, va_b, 8 * PAGE).unwrap();
+        assert_eq!(t.get(b_obj).unwrap().bound_pages, 8);
+
+        // Popping client 10's extents leaves client 20's mappings, sparse ranges, and pins intact.
+        assert_eq!(t.pop_caller_sparse(10), Some((va_a + 4 * PAGE, va_a + 8 * PAGE)));
+        assert_eq!(t.pop_caller_sparse(10), None);
+        assert_eq!(t.pop_caller_mapping(10), Some((va_a, va_a + 4 * PAGE)));
+        assert_eq!(t.pop_caller_mapping(10), None);
+        assert_eq!(t.get(a_obj).unwrap().bound_pages, 0);
+        assert!(t.remove_if_unbound(a_obj).is_ok());
+
+        // Client 20 is completely undisturbed.
+        assert_eq!(t.caller_pin_count(20), 1);
+        assert_eq!(t.get(b_obj).unwrap().bound_pages, 8);
+        assert!(t.is_mapped(va_b));
+        assert!(t.is_sparse(va_b + 8 * PAGE));
+        assert!(!t.is_mapped(va_a));
+        assert!(!t.is_sparse(va_a + 4 * PAGE));
     }
 }

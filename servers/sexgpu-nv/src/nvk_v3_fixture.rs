@@ -52,6 +52,8 @@ const LABEL: &str = "[nvidia.nvk.v3]";
 const WAIT_BOUND_MS: u64 = 200;
 /// A departed or closing owner's sealed work gets this long before teardown.
 const EXIT_DRAIN_MS: u64 = 1_000;
+/// Maximum number of concurrent independent Vulkan client sessions.
+const MAX_CLIENTS: usize = 8;
 
 /// Legacy fixture bind window (kept public for `nvkpin` and callers).
 #[allow(dead_code)]
@@ -101,7 +103,16 @@ pub(super) struct NonstallIrq {
 }
 
 #[derive(Clone, Copy)]
+struct ClientSession {
+    pd: u32,
+    task: Option<u32>,
+    active_contexts: u8,
+    boosted: bool,
+}
+
+#[derive(Clone, Copy)]
 struct Context {
+    owner_pd: u32,
     token: u64,
     slot: usize,
     ring_va: u64,
@@ -116,8 +127,7 @@ pub(super) struct Service<'a> {
     channel: V3FixtureChannel<'a>,
     queues: Queues,
     epoch: u64,
-    owner: Option<u32>,
-    task: Option<u32>,
+    clients: [Option<ClientSession>; MAX_CLIENTS],
     contexts: [Option<Context>; MAX_CONTEXTS],
     pins: PinTable,
     vas: DynamicVas,
@@ -131,8 +141,8 @@ pub(super) struct Service<'a> {
     irq: Option<NonstallIrq>,
     /// Optional local GDDR6 VRAM pool for `DEVICE_LOCAL` allocations.
     vram: Option<(ProgramVram, ProgramSlot)>,
-    /// True while GSP P0 perf boost is active for the current client session.
-    boosted: bool,
+    /// Reference count of active client sessions holding GSP P0 perf boost.
+    boost_clients: u32,
     /// Hotpath counters for rate-limiting serial logs.
     kick_count: u64,
     wait_done_count: u64,
@@ -174,6 +184,7 @@ impl Rings for ServiceRings<'_> {
 }
 
 struct ServiceGpu<'s, 'a> {
+    caller_pd: u32,
     channel: &'s mut V3FixtureChannel<'a>,
     bar0: &'s mut Bar0,
     clock: &'s mut GuardClock,
@@ -196,9 +207,14 @@ impl Gpu for ServiceGpu<'_, '_> {
         self.channel.stage_entry(self.bar0, entry).map_err(|_| ())
     }
 
-    fn acquire(&mut self, _slot: usize, waited: usize, point: u64) -> Result<(), ()> {
+    fn acquire(&mut self, slot: usize, waited: usize, point: u64) -> Result<(), ()> {
+        let k_self = self.index_for_slot(slot).ok_or(())?;
+        let self_ctx = self.contexts[k_self].ok_or(())?;
         let k = self.index_for_slot(waited).ok_or(())?;
         let ctx = self.contexts[k].ok_or(())?;
+        if ctx.owner_pd != self_ctx.owner_pd {
+            return Err(());
+        }
         // Bind contexts finish synchronously on CPU before SEAL completes.
         if ctx.is_bind {
             return Ok(());
@@ -247,12 +263,19 @@ impl Gpu for ServiceGpu<'_, '_> {
     }
 
     fn object_bytes(&self, object: u64) -> Option<u64> {
-        self.pins.object_bytes(object)
+        self.pins
+            .get(object)
+            .filter(|p| p.caller == self.caller_pd)
+            .map(|p| p.pages * PAGE)
     }
 
     fn bind(&mut self, va: u64, object: u64, offset: u64, bytes: u64, kind: u32) -> Result<(), ()> {
         let kind = u8::try_from(kind).map_err(|_| ())?;
-        let pin = self.pins.get(object).ok_or(())?;
+        let pin = self
+            .pins
+            .get(object)
+            .filter(|p| p.caller == self.caller_pd)
+            .ok_or(())?;
         let owned = pin.device_address..pin.device_address + pin.pages * PAGE;
         // Record metadata first (validates range & capacity); roll back on HW error.
         let result = if pin.is_vram {
@@ -296,7 +319,7 @@ impl Gpu for ServiceGpu<'_, '_> {
     }
 
     fn unbind(&mut self, va: u64, bytes: u64) -> Result<(), ()> {
-        self.pins.record_unbind(va, bytes)?;
+        self.pins.record_unbind_for(self.caller_pd, va, bytes)?;
         let pins = &self.pins;
         let result = unsafe {
             self.vas
@@ -313,7 +336,7 @@ impl Gpu for ServiceGpu<'_, '_> {
     }
 
     fn sparse(&mut self, va: u64, bytes: u64, on: bool) -> Result<(), ()> {
-        self.pins.record_sparse(va, bytes, on)?;
+        self.pins.record_sparse_for(self.caller_pd, va, bytes, on)?;
         let pins = &self.pins;
         let result = unsafe {
             self.vas
@@ -373,13 +396,15 @@ impl<'a> Service<'a> {
             irq.is_some() as u8,
             dma_lend::LARGE_PDS.contains(&n::GPU_PD) as u8
         );
-        log!("{} phase=engines hardware={:#x} bind=1 max_contexts={}", LABEL, hardware, MAX_CONTEXTS);
+        log!(
+            "{} phase=engines hardware={:#x} bind=1 max_contexts={} max_clients={}",
+            LABEL, hardware, MAX_CONTEXTS, MAX_CLIENTS
+        );
         Self {
             channel,
             queues,
             epoch,
-            owner: None,
-            task: None,
+            clients: [None; MAX_CLIENTS],
             contexts: [None; MAX_CONTEXTS],
             pins: PinTable::new(),
             vas,
@@ -388,7 +413,7 @@ impl<'a> Service<'a> {
             next_ctx_seq: 1,
             irq,
             vram: None,
-            boosted: false,
+            boost_clients: 0,
             kick_count: 0,
             wait_done_count: 0,
         }
@@ -431,19 +456,37 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn context_for(&self, m: &PdxMessage, token: u64) -> Option<(usize, Context)> {
-        if self.owner != Some(m.caller_pd) {
-            return None;
-        }
-        (0..MAX_CONTEXTS)
-            .find_map(|k| self.contexts[k].filter(|c| c.token == token).map(|c| (k, c)))
+    fn client_idx(&self, caller: u32) -> Option<usize> {
+        self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
     }
 
-    fn ensure_watch(&mut self, caller: u32) -> Result<(), u64> {
-        if self.task.is_none() {
-            self.task = Some(sex_pdx::app_lifecycle::watch(caller)?);
+    fn active_client_count(&self) -> usize {
+        self.clients.iter().flatten().count()
+    }
+
+    fn context_for(&self, m: &PdxMessage, token: u64) -> Option<(usize, Context)> {
+        if self.client_idx(m.caller_pd).is_none() {
+            return None;
         }
-        Ok(())
+        (0..MAX_CONTEXTS).find_map(|k| {
+            self.contexts[k]
+                .filter(|c| c.token == token && c.owner_pd == m.caller_pd)
+                .map(|c| (k, c))
+        })
+    }
+
+    fn ensure_watch(&mut self, caller: u32) -> Result<Option<u32>, u64> {
+        let Some(idx) = self.client_idx(caller) else {
+            return Err(v3::STALE);
+        };
+        if let Some(client) = self.clients[idx].as_mut() {
+            if client.task.is_none() {
+                client.task = Some(sex_pdx::app_lifecycle::watch(caller)?);
+            }
+            Ok(client.task)
+        } else {
+            Err(v3::STALE)
+        }
     }
 
     fn max_pin_pages(&self) -> u64 {
@@ -466,16 +509,31 @@ impl<'a> Service<'a> {
             Ok(call) => call,
             Err(error) => return error,
         };
-        let mine = |epoch: u64| self.owner == Some(m.caller_pd) && epoch == self.epoch;
+        let is_client = self.client_idx(m.caller_pd).is_some();
+        let mine = |epoch: u64| is_client && epoch == self.epoch;
         match call {
-            v3::Call::Open => match self.owner {
-                None => {
-                    self.owner = Some(m.caller_pd);
+            v3::Call::Open => {
+                if is_client {
                     self.epoch
+                } else if let Some(idx) = self.clients.iter().position(Option::is_none) {
+                    self.clients[idx] = Some(ClientSession {
+                        pd: m.caller_pd,
+                        task: None,
+                        active_contexts: 0,
+                        boosted: false,
+                    });
+                    log!(
+                        "{} phase=client_open caller={} slot={} active_clients={}",
+                        LABEL,
+                        m.caller_pd,
+                        idx,
+                        self.active_client_count()
+                    );
+                    self.epoch
+                } else {
+                    v3::BUSY
                 }
-                Some(pd) if pd == m.caller_pd => self.epoch,
-                Some(_) => v3::BUSY,
-            },
+            }
             v3::Call::Close { epoch } => {
                 if !mine(epoch) {
                     return v3::STALE;
@@ -495,15 +553,33 @@ impl<'a> Service<'a> {
                     return v3::BUSY;
                 };
                 let token = self.create_context(m.caller_pd, k, engines, is_bind);
-                if token != v3::DENIED && token != v3::BUSY && !is_bind && !self.boosted {
-                    let res = session.set_perf_boost(
-                        bar0,
-                        clock,
-                        sex_gpu_nv::rm::PERF_BOOST_FLAG_BOOST,
-                        sex_gpu_nv::rm::PERF_BOOST_DURATION_INFINITE,
-                    );
-                    self.boosted = res.is_ok();
-                    log!("{} phase=perf_boost state=on result={:?}", LABEL, res);
+                if token != v3::DENIED && token != v3::BUSY && !is_bind {
+                    if let Some(idx) = self.client_idx(m.caller_pd) {
+                        let already_boosted = self.clients[idx].is_some_and(|c| c.boosted);
+                        if !already_boosted {
+                            let ok = if self.boost_clients == 0 {
+                                let res = session.set_perf_boost(
+                                    bar0,
+                                    clock,
+                                    sex_gpu_nv::rm::PERF_BOOST_FLAG_BOOST,
+                                    sex_gpu_nv::rm::PERF_BOOST_DURATION_INFINITE,
+                                );
+                                log!(
+                                    "{} phase=perf_boost state=on caller={} result={:?}",
+                                    LABEL, m.caller_pd, res
+                                );
+                                res.is_ok()
+                            } else {
+                                true
+                            };
+                            if ok {
+                                if let Some(c) = self.clients[idx].as_mut() {
+                                    c.boosted = true;
+                                }
+                                self.boost_clients = self.boost_clients.saturating_add(1);
+                            }
+                        }
+                    }
                 }
                 token
             }
@@ -523,7 +599,7 @@ impl<'a> Service<'a> {
                 let Some((_, c)) = self.context_for(&m, context) else {
                     return v3::STALE;
                 };
-                self.kick(session, bar0, clock, c.slot)
+                self.kick(session, bar0, clock, c.owner_pd, c.slot)
             }
             v3::Call::WaitPoint { context, point } => {
                 let Some((k, _)) = self.context_for(&m, context) else {
@@ -541,7 +617,7 @@ impl<'a> Service<'a> {
                 if !mine(epoch) {
                     return v3::STALE;
                 }
-                self.unpin(object)
+                self.unpin(m.caller_pd, object)
             }
             v3::Call::Timestamp { epoch } => {
                 if !mine(epoch) {
@@ -562,7 +638,7 @@ impl<'a> Service<'a> {
                 if !mine(epoch) {
                     return v3::STALE;
                 }
-                self.vram_free(object)
+                self.vram_free(m.caller_pd, object)
             }
             v3::Call::VramUsed { epoch } => {
                 if !mine(epoch) {
@@ -601,20 +677,33 @@ impl<'a> Service<'a> {
             addr_of_mut!((*s).release_va).write_volatile(release_va);
         }
         use sex_pdx::app_lifecycle as life;
-        let lent = self.ensure_watch(caller).map_err(|e| ("watch", e)).and_then(|()| {
+        let lent = self.ensure_watch(caller).map_err(|e| ("watch", e)).and_then(|task| {
             let ring_va = life::lend(caller, ring_page(k) as u64, true).map_err(|e| ("lend_ring", e))?;
             let status_va =
                 life::lend(caller, status_page(k) as u64, false).map_err(|e| ("lend_status", e))?;
-            Ok((ring_va, status_va))
+            Ok((task, ring_va, status_va))
         });
         match lent {
-            Ok((ring_va, status_va)) => {
+            Ok((task, ring_va, status_va)) => {
                 let base = if is_bind { 0 } else { self.released[k] };
                 log!(
                     "{} phase=context idx={} token={:#x} engines={:#x} caller={} task={:?} ring={:#x} status={:#x} release_va={:#x} base={:#x}",
-                    LABEL, k, token, engines, caller, self.task, ring_va, status_va, release_va, base
+                    LABEL, k, token, engines, caller, task, ring_va, status_va, release_va, base
                 );
-                self.contexts[k] = Some(Context { token, slot, ring_va, status_va, is_bind, base });
+                self.contexts[k] = Some(Context {
+                    owner_pd: caller,
+                    token,
+                    slot,
+                    ring_va,
+                    status_va,
+                    is_bind,
+                    base,
+                });
+                if let Some(idx) = self.client_idx(caller) {
+                    if let Some(client) = self.clients[idx].as_mut() {
+                        client.active_contexts = client.active_contexts.saturating_add(1);
+                    }
+                }
                 token
             }
             Err((step, status)) => {
@@ -658,10 +747,16 @@ impl<'a> Service<'a> {
         self.publish_status();
         self.queues.destroy(c.slot);
         self.contexts[k] = None;
+        if let Some(idx) = self.client_idx(c.owner_pd) {
+            if let Some(client) = self.clients[idx].as_mut() {
+                client.active_contexts = client.active_contexts.saturating_sub(1);
+            }
+        }
         log!(
-            "{} phase=ctx_destroy idx={} token={:#x} drained={}",
+            "{} phase=ctx_destroy idx={} caller={} token={:#x} drained={}",
             LABEL,
             k,
+            c.owner_pd,
             c.token,
             drained as u8
         );
@@ -709,13 +804,15 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn unpin(&mut self, object: u64) -> u64 {
+    fn unpin(&mut self, caller: u32, object: u64) -> u64 {
+        match self.pins.get(object) {
+            Some(p) if p.caller != caller => return v3::STALE,
+            Some(p) if p.is_vram => return v3::INVALID,
+            None => return v3::STALE,
+            Some(_) => {}
+        }
         let pin = match self.pins.remove_if_unbound(object) {
-            Ok(p) if !p.is_vram => p,
-            Ok(p) => {
-                let _ = self.pins.insert_vram(p.caller, p.device_address, p.pages);
-                return v3::INVALID;
-            }
+            Ok(p) => p,
             Err(UnpinError::Stale) => return v3::STALE,
             Err(UnpinError::Busy) => return v3::BUSY,
         };
@@ -773,13 +870,15 @@ impl<'a> Service<'a> {
         object
     }
 
-    fn vram_free(&mut self, object: u64) -> u64 {
+    fn vram_free(&mut self, caller: u32, object: u64) -> u64 {
+        match self.pins.get(object) {
+            Some(p) if p.caller != caller => return v3::STALE,
+            Some(p) if !p.is_vram => return v3::INVALID,
+            None => return v3::STALE,
+            Some(_) => {}
+        }
         let pin = match self.pins.remove_if_unbound(object) {
-            Ok(p) if p.is_vram => p,
-            Ok(p) => {
-                let _ = self.pins.insert(p.caller, p.device_address, p.pages);
-                return v3::INVALID;
-            }
+            Ok(p) => p,
             Err(UnpinError::Stale) => return v3::STALE,
             Err(UnpinError::Busy) => return v3::BUSY,
         };
@@ -798,6 +897,7 @@ impl<'a> Service<'a> {
         session: &mut Session<'_, '_>,
         bar0: &mut Bar0,
         clock: &mut GuardClock,
+        caller_pd: u32,
         slot: usize,
     ) -> u64 {
         if let Err(error) = check_events(session, bar0, clock) {
@@ -811,6 +911,7 @@ impl<'a> Service<'a> {
             }
         }
         let mut gpu = ServiceGpu {
+            caller_pd,
             channel: &mut self.channel,
             bar0,
             clock,
@@ -830,10 +931,10 @@ impl<'a> Service<'a> {
                 any_published = true;
             }
         }
-        // Resume any parked bind contexts that were waiting on an exec point.
+        // Resume any parked bind contexts belonging to this client.
         for k in 0..MAX_CONTEXTS {
             let Some(c) = self.contexts[k] else { continue };
-            if c.is_bind && c.slot != slot {
+            if c.is_bind && c.slot != slot && c.owner_pd == caller_pd {
                 let _ = self.queues.drain(c.slot, &ServiceRings { contexts: &self.contexts }, &mut gpu);
             }
         }
@@ -980,35 +1081,76 @@ impl<'a> Service<'a> {
         let started = sex_pdx::get_ticks();
         let mut all_drained = true;
         for k in 0..MAX_CONTEXTS {
-            if self.contexts[k].is_some() {
+            if self.contexts[k].is_some_and(|c| c.owner_pd == caller) {
                 all_drained &= self.drain_context_idx(session, bar0, clock, k, EXIT_DRAIN_MS);
             }
         }
         let pin_count = self.pins.caller_pin_count(caller);
-        if self.boosted {
-            let res = session.set_perf_boost(
-                bar0,
-                clock,
-                sex_gpu_nv::rm::PERF_BOOST_FLAG_CLEAR,
-                0,
-            );
-            self.boosted = false;
-            log!("{} phase=perf_boost state=off result={:?}", LABEL, res);
+        let (task, was_boosted) = self
+            .client_idx(caller)
+            .and_then(|idx| self.clients[idx])
+            .map_or((None, false), |c| (c.task, c.boosted));
+        if was_boosted {
+            if let Some(idx) = self.client_idx(caller) {
+                if let Some(c) = self.clients[idx].as_mut() {
+                    c.boosted = false;
+                }
+            }
+            self.boost_clients = self.boost_clients.saturating_sub(1);
+            if self.boost_clients == 0 {
+                let res = session.set_perf_boost(
+                    bar0,
+                    clock,
+                    sex_gpu_nv::rm::PERF_BOOST_FLAG_CLEAR,
+                    0,
+                );
+                log!(
+                    "{} phase=perf_boost state=off caller={} result={:?}",
+                    LABEL, caller, res
+                );
+            }
         }
         log!(
             "{} phase={} caller={} task={:?} drained={} pins={}",
-            LABEL, why, caller, self.task, all_drained as u8, pin_count
+            LABEL, why, caller, task, all_drained as u8, pin_count
         );
 
         let mut unmap_ok = all_drained;
         if all_drained {
-            while let Some((start, end)) = self.pins.pop_any_extent() {
+            while let Some((start, end)) = self.pins.pop_caller_sparse(caller) {
+                let pins = &self.pins;
                 let result = unsafe {
-                    self.vas.unmap_range(bar0, clock, start, (end - start) / PAGE, |_| false)
+                    self.vas.apply_sparse(
+                        bar0,
+                        clock,
+                        start,
+                        (end - start) / PAGE,
+                        false,
+                        |p| pins.is_mapped(p),
+                    )
                 };
                 log!(
-                    "{} phase=unbind va={:#x} bytes={:#x} result={:?} why={}",
-                    LABEL, start, end - start, result, why
+                    "{} phase=sparse_clear va={:#x} bytes={:#x} caller={} result={:?} why={}",
+                    LABEL, start, end - start, caller, result, why
+                );
+                if result.is_err() {
+                    unmap_ok = false;
+                }
+            }
+            while let Some((start, end)) = self.pins.pop_caller_mapping(caller) {
+                let pins = &self.pins;
+                let result = unsafe {
+                    self.vas.unmap_range(
+                        bar0,
+                        clock,
+                        start,
+                        (end - start) / PAGE,
+                        |p| pins.is_sparse(p),
+                    )
+                };
+                log!(
+                    "{} phase=unbind va={:#x} bytes={:#x} caller={} result={:?} why={}",
+                    LABEL, start, end - start, caller, result, why
                 );
                 if result.is_err() {
                     unmap_ok = false;
@@ -1056,23 +1198,33 @@ impl<'a> Service<'a> {
         }
 
         for k in 0..MAX_CONTEXTS {
-            if let Some(c) = self.contexts[k].take() {
-                self.queues.destroy(c.slot);
+            if self.contexts[k].is_some_and(|c| c.owner_pd == caller) {
+                if let Some(c) = self.contexts[k].take() {
+                    self.queues.destroy(c.slot);
+                }
             }
         }
-        let unwatched = self.task.take().map(|t| sex_pdx::app_lifecycle::unwatch(caller, t));
-        self.owner = None;
+        let unwatched = if let Some(idx) = self.client_idx(caller) {
+            self.clients[idx]
+                .take()
+                .and_then(|c| c.task)
+                .map(|t| sex_pdx::app_lifecycle::unwatch(caller, t))
+        } else {
+            None
+        };
         log!(
-            "{} phase=owner_gone caller={} pins_left={} unwatch={:?} ms={}",
+            "{} phase=owner_gone caller={} pins_left={} active_clients={} boost_clients={} unwatch={:?} ms={}",
             LABEL,
             caller,
             self.pins.pin_count(),
+            self.active_client_count(),
+            self.boost_clients,
             unwatched,
             sex_pdx::get_ticks().wrapping_sub(started)
         );
     }
 
-    /// The owner's run ended (OP_APP_EXIT to this watcher).
+    /// A watched client's run ended (OP_APP_EXIT to this watcher).
     fn owner_exit(
         &mut self,
         session: &mut Session<'_, '_>,
@@ -1081,7 +1233,11 @@ impl<'a> Service<'a> {
         target: u32,
         task: u32,
     ) {
-        if self.owner != Some(target) || self.task != Some(task) {
+        let matching = self
+            .clients
+            .iter()
+            .any(|c| c.is_some_and(|c| c.pd == target && c.task == Some(task)));
+        if !matching {
             log!("{} phase=exit_other target={} task={}", LABEL, target, task);
             let _ = sex_pdx::app_lifecycle::unwatch(target, task);
             return;
