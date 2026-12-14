@@ -103,8 +103,8 @@ const ICIS_BUSY: u16 = 1;
 const ICIS_VALID: u16 = 2;
 
 // ── Ring of periods ───────────────────────────────────────────────────
-pub const PERIOD_BYTES: usize = 2048;
-/// 16 periods of 2 KiB is 170.7 ms around the ring; Bell keeps at most 4 queued (42.7 ms).
+pub const PERIOD_BYTES: usize = 4096;
+/// 16 periods of 4 KiB is 341.3 ms around the ring; Bell keeps at most 3 queued (64.0 ms).
 pub const PERIODS: usize = 16;
 const RING_BYTES: usize = PERIOD_BYTES * PERIODS;
 /// 8 periods of 8 KiB (340 ms) for the microphone.
@@ -886,7 +886,8 @@ impl Hda {
 
     /// Resets a stream descriptor and points it at a ring of `periods` periods.
     fn setup_sd(&mut self, sd: u32, bdl_at: usize, ring_at: usize, periods: usize, tag: u32) -> Result<(), &'static str> {
-        self.w32(sd + SD_CTL, self.r32(sd + SD_CTL) & 0x00ff_fffc);
+        self.w32(sd + SD_CTL, self.r32(sd + SD_CTL) & !SD_CTL_RUN & 0x00ff_fffc);
+        let _ = self.wait(|h| h.r32(sd + SD_CTL) & SD_CTL_RUN == 0);
         self.w32(sd + SD_CTL, SD_CTL_RESET);
         if !self.wait(|h| h.r32(sd + SD_CTL) & SD_CTL_RESET != 0) { return Err("stream_reset_enter"); }
         self.w32(sd + SD_CTL, 0);

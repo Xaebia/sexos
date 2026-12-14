@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-const PERIOD_FRAMES: usize = 512;
+const PERIOD_FRAMES: usize = 1024;
 const FRAME_BYTES: usize = 4;
 const RING_FRAMES: usize = 16384;
 
@@ -207,12 +207,12 @@ fn bench_sexbell_period_mix_and_pack() {
 #[test]
 fn test_low_latency_4x512_zero_underrun() {
     // 48 kHz stereo 16-bit = 192,000 B/s = 192 B/ms.
-    // PERIOD_BYTES = 2048 (10.67 ms), IN_FLIGHT = 4 (42.67 ms).
-    // Even with 4 ms wakeup jitter + 4 ms producer jitter, 4 periods in flight
-    // absorb 32+ ms without underrun (12.0x lower latency than 12x8192 = 512 ms).
+    // PERIOD_BYTES = 4096 (21.33 ms), IN_FLIGHT = 3 (64.0 ms).
+    // Even with 4 ms wakeup jitter + 4 ms producer jitter, 3 periods in flight
+    // absorb 42+ ms without underrun (8.0x lower latency than 12x8192 = 512 ms).
     const BYTES_PER_MS: usize = 192;
     const PERIOD_BYTES: usize = PERIOD_FRAMES * FRAME_BYTES;
-    const IN_FLIGHT: usize = 4;
+    const IN_FLIGHT: usize = 3;
     let mut queued_bytes: usize = IN_FLIGHT * PERIOD_BYTES;
     let mut min_queued = queued_bytes;
     let mut underruns = 0usize;
@@ -236,5 +236,5 @@ fn test_low_latency_4x512_zero_underrun() {
         }
     }
     assert_eq!(underruns, 0);
-    assert!(min_queued >= 2 * PERIOD_BYTES, "headroom={min_queued}");
+    assert!(min_queued >= PERIOD_BYTES, "headroom={min_queued}");
 }
