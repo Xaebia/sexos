@@ -13,6 +13,8 @@ $R --cfg 'feature="kms"' --crate-type=rlib --crate-name sex_gpu_intel -L "$TEST_
 $R --cfg 'feature="kms"' --crate-type=rlib --crate-name sex_gpu_amd -L "$TEST_DIR" --extern sex_kms="$TEST_DIR/libsex_kms.rlib" \
   "$ROOT_DIR/crates/sex-gpu-amd/src/lib.rs" --out-dir "$TEST_DIR"
 for t in "$ROOT_DIR"/crates/sex-kms/tests/*.rs "$ROOT_DIR"/crates/sex-gpu-intel/tests/*.rs "$ROOT_DIR"/crates/sex-gpu-amd/tests/*.rs; do
+  # Hardware replay tests need the harness crate: driver_sdk_host_gate.sh runs them with cargo.
+  [ "$(basename "$t")" = hw_replay.rs ] && continue
   name="$(basename "$(dirname "$(dirname "$t")")")-$(basename "$t" .rs)"
   $R --test -L "$TEST_DIR" --extern sex_kms="$TEST_DIR/libsex_kms.rlib" \
     --extern sex_gpu_intel="$TEST_DIR/libsex_gpu_intel.rlib" --extern sex_gpu_amd="$TEST_DIR/libsex_gpu_amd.rlib" "$t" -o "$TEST_DIR/$name"

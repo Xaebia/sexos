@@ -88,7 +88,7 @@ fn asus_wmnb_end_to_end() {
     assert_eq!(wmi::known(&wmi::guids::ASUS_MGMT), Some("asus_mgmt"));
 
     let mut fw = Wmnb(&aml);
-    let inv = asus::probe(&mut fw).expect("WMNB answers");
+    let inv = asus::probe(&mut fw, Some("ATK")).expect("WMNB answers");
     assert_eq!(as_int(eval(&aml, "\\_SB.ATKD.INIT", vec![])), 1);
     assert_eq!(inv.read_method, asus::DSTS);
     assert_eq!(inv.spec, Some(0x0008_0000));
@@ -99,12 +99,18 @@ fn asus_wmnb_end_to_end() {
 
     assert!(asus::set_mode(&mut fw, &inv, asus::Mode::for_profile(Profile::Saver)));
     assert_eq!(as_int(eval(&aml, "\\_SB.ATKD.THRM", vec![])), 2);
-    assert!(!asus::set(&mut fw, asus::dev::THERMAL_POLICY, 7));
+    assert_eq!(asus::set(&mut fw, asus::dev::THERMAL_POLICY, 7), Some(0));
+    assert_eq!(as_int(eval(&aml, "\\_SB.ATKD.THRM", vec![])), 2);
 
     assert!(asus::set_charge_limit(&mut fw, &inv, asus::charge_stop(2).unwrap()));
     assert_eq!(as_int(eval(&aml, "\\_SB.ATKD.RSOC", vec![])), 80);
 
     assert_eq!(asus::kbd_level(&mut fw, &inv), Some(0));
+    // Events are held back until WEFF(1) enables the block.
+    assert!(asus::set_kbd_level(&mut fw, &inv, 1));
+    assert!(!NOTIFIED.lock().unwrap().contains(&0xFF));
+    let we = wmi::enable_name(asus::EVENT_NOTIFY);
+    eval(&aml, &format!("\\_SB.ATKD.{}", std::str::from_utf8(&we).unwrap()), vec![int(1)]);
     assert!(asus::set_kbd_level(&mut fw, &inv, 2));
     assert_eq!(asus::kbd_level(&mut fw, &inv), Some(2));
 

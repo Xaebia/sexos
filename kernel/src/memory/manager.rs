@@ -1,5 +1,4 @@
 use x86_64::{PhysAddr, VirtAddr, structures::paging::{PageTable, OffsetPageTable, PageTableFlags, FrameAllocator, Size4KiB, PhysFrame}};
-use crate::pku;
 use super::allocator;
 use spin::Mutex;
 use lazy_static::lazy_static;
@@ -93,16 +92,16 @@ pub struct GlobalVas {
 
 impl GlobalVas {
     pub fn map_pku_range(&mut self, va: VirtAddr, size: u64, flags: PageTableFlags, pkey: u8) -> Result<(), &'static str> {
-        let start_page = x86_64::structures::paging::Page::<Size4KiB>::containing_address(va);
-        let end_page = x86_64::structures::paging::Page::<Size4KiB>::containing_address(va + size - 1u64);
-
-        for page in x86_64::structures::paging::Page::range_inclusive(start_page, end_page) {
+        use x86_64::structures::paging::{Page, Mapper};
+        let start_page = Page::<Size4KiB>::containing_address(va);
+        let end_page = Page::<Size4KiB>::containing_address(va + size - 1u64);
+        let tagged = PageTableFlags::from_bits_retain(crate::app_resource_state::final_elf_flags(flags.bits(), pkey));
+        for page in Page::range_inclusive(start_page, end_page) {
             let frame = self.frame_allocator.allocate_frame().ok_or("Out of memory")?;
             unsafe {
-                use x86_64::structures::paging::Mapper;
-                self.mapper.map_to(page, frame, flags, &mut self.frame_allocator)
-                    .map_err(|_| "Mapping failed")?.flush();
-                pku::tag_virtual_address(page.start_address().as_u64(), pkey);
+                // Newly mapped non-present PTEs are never cached in x86 TLBs.
+                self.mapper.map_to(page, frame, tagged, &mut self.frame_allocator)
+                    .map_err(|_| "Mapping failed")?.ignore();
             }
         }
         crate::views::mapped(va.as_u64(), size);
@@ -113,13 +112,13 @@ impl GlobalVas {
         use x86_64::structures::paging::{Page, Mapper};
         let start_page = Page::<Size4KiB>::containing_address(va);
         let end_page   = Page::<Size4KiB>::containing_address(va + size - 1u64);
+        let tagged = PageTableFlags::from_bits_retain(crate::app_resource_state::final_elf_flags(flags.bits(), pkey));
         let mut phys = pa & !0xFFF;
         for page in Page::range_inclusive(start_page, end_page) {
             let frame = PhysFrame::containing_address(PhysAddr::new(phys));
             unsafe {
-                self.mapper.map_to(page, frame, flags, &mut self.frame_allocator)
-                    .map_err(|_| "FB map failed")?.flush();
-                pku::tag_virtual_address(page.start_address().as_u64(), pkey);
+                self.mapper.map_to(page, frame, tagged, &mut self.frame_allocator)
+                    .map_err(|_| "FB map failed")?.ignore();
             }
             phys += 4096;
         }

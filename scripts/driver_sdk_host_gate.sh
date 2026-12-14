@@ -3,12 +3,16 @@
 # Harness, the driver SDK (crates/harness), and its template driver
 # (crates/harness-template, QEMU edu): SDK guarantees, the template against its
 # device model, a no_std build for the bare target, a short fuzz run of the
-# template, and whether the public hardware list (docs/HARDWARE.md) is current.
+# template, hardware replay (trace format, player, first driver users), and whether the public hardware list (docs/HARDWARE.md) is current.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
-cargo test --locked -p harness --features mock
+cargo test --locked -p harness --features mock,replay
 cargo test --locked -p harness-template
+# Hardware replay first users (docs/sdk/HARDWARE_REPLAY.md); the Wi-Fi one runs in
+# wifi_host_gate.sh, where the firmware is fetched.
+cargo test --locked -p sex-gpu-intel --test hw_replay
+python3 -m unittest scripts/tests/test_replay_extract.py
 cargo build --locked -p harness -p harness-template --target x86_64-unknown-none
 cargo build --locked -p harness --features sexos
 HARNESS_FUZZ_SECONDS="${HARNESS_FUZZ_SECONDS:-20}" HARNESS_FUZZ_OUT="${HARNESS_FUZZ_OUT:-$ROOT_DIR/target/harness-crashes}" \

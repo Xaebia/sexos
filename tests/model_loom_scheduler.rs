@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Loom models of the scheduler's park/wake/handoff custody (kernel pass 2, K6). The
-//! code is the real kernel/src/task_ownership.rs and self_wait.rs, rewritten by
+//! code is the real crates/sex-kernel-rules/src/task_ownership.rs and self_wait.rs, rewritten by
 //! fuzz/models/build.rs only to use loom's atomics. Each thread follows the call
 //! sequence that tests/model_scheduler_wait.rs's SCHEDULER_PROTOCOL records for the
 //! scheduler.rs function it stands for (scripts/check_self_wait.py keeps the two equal).

@@ -37,6 +37,7 @@ use sex_pdx::power as w;
 use sex_laptop::dgpu_policy::{Action, Mode, Policy};
 use sex_pdx::serial_println;
 
+mod amd;
 mod fadt_check;
 #[allow(dead_code)]
 mod fan_curve;
@@ -520,30 +521,37 @@ fn acpi_on(aml: &Aml, dev: &AmlName, cut: &[AmlName], log: &mut String) {
 
 /// The firmware state the x17's dGPU power methods (`PG00._ON/_OFF` -> `PGON/PGOF`) branch
 /// on, and the levels of the power and reset GPIOs they drive. Read only; logged around
-/// every power step so a failed step shows what the firmware saw.
+/// every power step so a failed step shows what the firmware saw. Logged when a phase reads
+/// differently from its last log (first cycle, then changes only): every HDMI plug-in wakes
+/// the GPU, and four two-line dumps per cycle pushed driver lines out of the log ring.
 const FW_NAMES: [&str; 22] = ["TDGC", "DGCX", "OSYS", "SGGP", "P1GP", "OPCE", "DGPS", "GPRF", "CTXT", "S1B1", "SCB1",
     "P1L0", "P1VI", "IVD1", "PWE1", "PWG1", "PWA1", "HRE1", "HRG1", "HRA1", "VEID", "PG00._STA"];
+/// Hash (FNV-1a) of each phase's last logged dump: before_on, after_on, before_off, after_off.
+static FW_LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn fw_state(aml: &Aml, dev: &AmlName, phase: &str) {
     use core::fmt::Write;
     let mut line = String::new();
+    let mut gpio = String::new();
     for n in FW_NAMES {
         match aml.read_value(n, dev) {
             Some(v) => { let _ = write!(line, " {}={:#x}", n, v); }
             None => { let _ = write!(line, " {}=none", n); }
         }
     }
-    // Two lines: the x17's log viewer cuts an entry after three screen rows.
-    serial_println!("[sexacpi.gpu.fw] phase={}{}", phase, line);
-    line.clear();
     // \_SB.GGOV (pad) = the output level of a GPIO pad: power enable and reset.
     for (what, pad) in [("power", "PWG1"), ("reset", "HRG1")] {
         let level = aml.read_value(pad, dev).and_then(|p| {
             let ggov = AmlName::from_str("\\_SB.GGOV").ok()?;
             aml.evaluate_if_present(ggov, alloc::vec![WrappedObject::new(Object::Integer(p))]).ok().flatten()
         }).and_then(|o| int_of(&o));
-        let _ = write!(line, " {}_gpio={}", what, level.map_or(String::from("none"), |v| alloc::format!("{}", v)));
+        let _ = write!(gpio, " {}_gpio={}", what, level.map_or(String::from("none"), |v| alloc::format!("{}", v)));
     }
-    serial_println!("[sexacpi.gpu.fw] phase={} gpio:{}", phase, line);
+    let slot = ["before_on", "after_on", "before_off", "after_off"].iter().position(|p| *p == phase);
+    let hash = line.bytes().chain(gpio.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    if let Some(i) = slot { if FW_LAST[i].swap(hash, Ordering::Relaxed) == hash { return; } }
+    // Two lines: the x17's log viewer cuts an entry after three screen rows.
+    serial_println!("[sexacpi.gpu.fw] phase={}{}", phase, line);
+    serial_println!("[sexacpi.gpu.fw] phase={} gpio:{}", phase, gpio);
 }
 
 struct Gpu { index: usize, gpu: Bdf, label: &'static str, chain: Vec<Bdf>, port_alone: bool }
@@ -675,6 +683,7 @@ fn gpu_on(aml: &Aml, p: &mut Parked, why: &str) -> bool {
     }
     p.on = r[0] == w::OK && r[1] != 0;
     let restored = p.on && r[2] != 0;
+    if p.on { wake_driver(p.g.gpu, r[3]); }
     serial_println!("[gpu.power.cycle] at={} on={} restored={}", p.g.gpu, p.on as u8, restored as u8);
     serial_println!("[sexacpi.gpu] at={} name=\"{}\" action=on ok={} restored={} answers={} by={}", p.g.gpu, p.g.label,
         p.on as u8, restored as u8, answers(p.g.gpu) as u8, why);
@@ -684,9 +693,120 @@ fn gpu_on(aml: &Aml, p: &mut Parked, why: &str) -> bool {
     p.on
 }
 
+/// Hybrid graphics: the GPU is powered at `generation`; its driver, waiting dormant, takes
+/// the lease now. No route (no NVIDIA driver in this boot entry): nothing to wake.
+fn wake_driver(gpu: Bdf, generation: u64) {
+    use sex_pdx::nvidia_gpu as nv;
+    if generation == 0 { return; }
+    WOKEN.store(generation, core::sync::atomic::Ordering::Relaxed);
+    let answer = call_gpu_driver(nv::WAKE_OP, nv::WAKE_VERSION, generation, 2_000);
+    WAKE_STARTED.store(answer == Ok(Some(nv::WAKE_STARTED)), Ordering::Relaxed);
+    serial_println!("[sexacpi.gpu.wake] at={} generation={} answer={:?}", gpu, generation, answer);
+}
+
+/// The last WAKE was answered "started": the driver claimed the GPU.
+static WAKE_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Messages that arrived while the service waited for the GPU driver's answer: the main
+/// loop takes them first, so none is lost. The service is single-threaded.
+struct Stash(core::cell::RefCell<Vec<sex_pdx::PdxMessage>>);
+unsafe impl Sync for Stash {}
+static STASH: Stash = Stash(core::cell::RefCell::new(Vec::new()));
+/// The next message for the main loop: stashed ones first, then the inbox.
+fn next_message() -> Option<sex_pdx::PdxMessage> {
+    let stashed = { let mut s = STASH.0.borrow_mut(); if s.is_empty() { None } else { Some(s.remove(0)) } };
+    stashed.or_else(|| sex_pdx::pdx_try_listen_raw(0))
+}
+/// Send one request to the GPU driver (PD 53) and wait up to `wait_ms` for its answer,
+/// which comes back as its own message (type 1 from PD 53), not as the call's status.
+/// Err: not delivered (no route, driver down). Ok(None): no answer in time.
+fn call_gpu_driver(op: u64, a0: u64, a1: u64, wait_ms: u64) -> Result<Option<u64>, u64> {
+    use sex_pdx::nvidia_gpu as nv;
+    let deadline = sex_pdx::get_ticks().saturating_add(wait_ms);
+    let mut got = sex_pdx::ipc_recv::pdx_call_recv(nv::ACPI_SLOT, op, a0, a1, 0)?;
+    loop {
+        if let Some(m) = got {
+            if m.type_id == 1 && m.caller_pd == nv::GPU_PD { return Ok(Some(m.arg0)); }
+            STASH.0.borrow_mut().push(m);
+        }
+        if sex_pdx::get_ticks() > deadline { return Ok(None); }
+        got = sex_pdx::pdx_try_listen_raw(0);
+        if got.is_none() { sex_pdx::sys_yield(); }
+    }
+}
+
+/// GPE0 block (I/O port | length << 16), for the hot-plug probe. The kernel leaves every
+/// GPE disabled; status bits still latch, so reading them shows which event fired.
+static GPE0: AtomicU64 = AtomicU64::new(0);
+/// Probe (HDMI hot-plug while the RTX is parked): log each GPE0 status bit that sets, then
+/// clear it (write one to clear; no GPE is enabled, so nothing else reads them). A bit
+/// is logged its first 8 times, then every 256th.
+/// GPEs whose firmware handler (`\_GPE._Lxx`, else `_Exx`) runs when their status sets.
+/// 0x0f set on each HDMI plug/unplug with the RTX parked (x17 v372 probe), so its handler
+/// shows (as `[sexacpi.notify]`) which device the firmware tells. The kernel keeps every
+/// GPE disabled: this is polling, the same order Linux uses (handler, then clear).
+const GPE_RUN: &[usize] = &[0x0f];
+
+fn gpe_run(aml: &Aml, n: usize) {
+    let root = name("\\_GPE");
+    for kind in ['L', 'E'] {
+        let method = alloc::format!("_{}{:02X}", kind, n);
+        let Some(root) = root.as_ref() else { return };
+        let what = match bounded(|| eval_result(aml, root, &method, Vec::new())) {
+            Ok(None) => continue,
+            Ok(Some(_)) => "ran",
+            Err(_) => "error",
+        };
+        serial_println!("[sexacpi.gpe.run] gpe={:#x} method=\\_GPE.{} result={}", n, method, what);
+        return;
+    }
+    serial_println!("[sexacpi.gpe.run] gpe={:#x} method=none", n);
+}
+
+fn gpe_watch(aml: &Aml, seen: &mut [u32; 256]) {
+    let g = GPE0.load(Ordering::Relaxed);
+    let (port, half) = ((g & 0xffff) as u16, ((g >> 16) & 0xff) / 2);
+    if port == 0 { return; }
+    for i in 0..half.min(32) {
+        let v = io(port + i as u16, 1, None) as u8;
+        if v == 0 || v == 0xff { continue; }
+        for b in 0..8 {
+            if v & (1 << b) == 0 { continue; }
+            let n = (i as usize) * 8 + b;
+            seen[n] = seen[n].saturating_add(1);
+            if seen[n] <= 8 || seen[n] % 256 == 0 {
+                serial_println!("[sexacpi.gpe] gpe={:#x} count={} at={}", n, seen[n], sex_pdx::get_ticks());
+            }
+            if GPE_RUN.contains(&n) { gpe_run(aml, n); }
+        }
+        io(port + i as u16, 1, Some(v as u64));
+    }
+}
+
+/// The generation the GPU's driver was last woken with (one discrete GPU per machine).
+static WOKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Ask the woken driver to give the GPU back. False: it still has a hold, keep power on.
+/// No route or no driver awake: nothing to ask; the kernel refuses the cut if a lease is held.
+fn release_driver(gpu: Bdf) -> bool {
+    use sex_pdx::nvidia_gpu as nv;
+    let generation = WOKEN.load(core::sync::atomic::Ordering::Relaxed);
+    if generation == 0 { return true; }
+    // GSP unload takes 5 to 10 s; no answer in 20 s counts as busy (power stays on).
+    let answer = call_gpu_driver(nv::RELEASE_OP, nv::RELEASE_VERSION, generation, 20_000);
+    serial_println!("[sexacpi.gpu.release] at={} generation={} answer={:?}", gpu, generation, answer);
+    if matches!(answer, Ok(None) | Ok(Some(nv::RELEASE_BUSY))) { return false; }
+    WOKEN.store(0, core::sync::atomic::Ordering::Relaxed);
+    true
+}
+
 /// Back to D3cold the way boot does it.
 fn gpu_park(aml: &Aml, p: &mut Parked, why: &str) {
     if !p.on { serial_println!("[sexacpi.gpu] at={} action=off ok=1 already=1 by={}", p.g.gpu, why); return; }
+    if !release_driver(p.g.gpu) {
+        serial_println!("[sexacpi.gpu] at={} name=\"{}\" action=off ok=0 reason=driver_busy by={}", p.g.gpu, p.g.label, why);
+        return;
+    }
     let ok = dgpu(w::DGPU_PREPARE, p.g.index, 0, 0)[0] == w::OK;
     if ok { let (gpu_node, port_node, _, cut) = gpu_off(aml, &p.g); p.gpu_node = gpu_node; p.port_node = port_node; p.cut = cut; p.on = false; }
     serial_println!("[sexacpi.gpu] at={} name=\"{}\" action=off ok={} answers={} by={}", p.g.gpu, p.g.label, ok as u8, answers(p.g.gpu) as u8, why);
@@ -735,12 +855,22 @@ pub(crate) fn drive(aml: &Aml, p: &mut Parked, now: u64) {
         let Some(action) = p.policy.next(now) else { return };
         serial_println!("[sexacpi.gpu.policy] at={} action={:?} mode={:?} uses={:?}", p.g.gpu, action, p.policy.mode, p.policy.uses);
         match action {
-            Action::Wake => { let ok = gpu_on(aml, p, "broker"); p.policy.woke(ok, sex_pdx::get_ticks()); }
+            Action::Wake => {
+                let ok = gpu_on(aml, p, "broker");
+                p.policy.woke(ok, sex_pdx::get_ticks());
+                // The dormant driver answered WAKE after taking the lease: it holds the GPU.
+                if ok && WAKE_STARTED.swap(false, Ordering::Relaxed) { p.policy.claimed(); }
+            }
             Action::Park => { gpu_park(aml, p, "broker"); p.policy.parked(sex_pdx::get_ticks()); }
-            // The driver half (stage 3: sexgpu-nv claims a powered GPU and gives it back)
-            // and the kernel's lease revoke (stage 1) are not wired yet: the record says
-            // what would be asked.
-            Action::Start | Action::Release | Action::Revoke => {}
+            // gpu_park asks the driver for a clean release first and cuts power only then.
+            Action::Release => {
+                gpu_park(aml, p, "broker");
+                let now = sex_pdx::get_ticks();
+                if p.on { p.policy.kept(now); } else { p.policy.released(now); }
+            }
+            // Start: the woken driver claims by itself (WAKE). Revoke (kernel takes the
+            // lease from a silent holder) is not wired: Release waits for the answer.
+            Action::Start | Action::Revoke => {}
         }
     }
 }
@@ -866,6 +996,12 @@ fn load() -> Option<&'static Aml> {
         serial_println!("[sexacpi.fadt.refused] block={} reason=not_io_space", block);
         return None;
     }
+    if let Ok(Some(g)) = fadt.gpe0_block() {
+        if g.address_space == acpi::address::AddressSpace::SystemIo && g.address <= 0xffff {
+            GPE0.store(g.address | (fadt.gpe0_block_length as u64) << 16, Ordering::Relaxed);
+        }
+        serial_println!("[sexacpi.gpe.block] space={:?} address={:#x} length={}", g.address_space, g.address, fadt.gpe0_block_length);
+    }
     let registers = FixedRegisters::new(&fadt, Fw).ok()?;
     let (sig, dsdt) = table(1)?;
     if sig != u32::from_le_bytes(*b"DSDT") || dsdt.len() < 36 { return None; }
@@ -974,12 +1110,16 @@ pub extern "C" fn _start() -> ! {
     });
     serial_println!("[sexacpi.vendor] awcc={} hotkeys={} charge={} asus={} smbios={}", awcc.is_some() as u8, hotkeys.is_some() as u8,
         charge.is_some() as u8, asus.is_some() as u8, smbios_table.as_ref().map_or(0, |t| t.len()));
+    // AMD: LPS0 _DSMs and the S0i3 hint around sleep, and the PMF power slider.
+    let mut amd = bounded(|| amd::Amd::find(aml, &acpi_devices(aml)));
 
     let mut next_read = 0u64;
     let mut last = w::Sensors::default();
     let mut mic_mute_events = 0u8;
+    let mut gpe_seen = [0u32; 256];
     loop {
-        while let Some(msg) = sex_pdx::pdx_try_listen_raw(0) {
+        gpe_watch(aml, &mut gpe_seen);
+        while let Some(msg) = next_message() {
             if msg.type_id == w::OP_PREPARE && msg.caller_pd == 0 {
                 // \_PTS(5) lets the firmware prepare for off (Files flushes meanwhile).
                 if msg.arg0 == w::OFF {
@@ -991,7 +1131,7 @@ pub extern "C" fn _start() -> ! {
         if !touchpads.is_empty() { touchpad::send(&mut touchpads); }
         // Firmware events: EC queries run `_Qxx`, which notify devices.
         if let Some(dev) = &ec { laptop::ec_events(aml, dev); }
-        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus);
+        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus, &mut amd);
         drive_all(aml, &mut parked_gpus);
         for event in laptop::notifications(aml, &devices, &light, hotkeys.as_ref(), &mut asus) {
             match event {
@@ -1020,6 +1160,12 @@ pub extern "C" fn _start() -> ! {
                     refresh = true;
                 }
                 laptop::Event::Refresh => refresh = true,
+                laptop::Event::DisplayHotplug(node) => {
+                    for g in parked_gpus.iter_mut().filter(|g| g.gpu_node.as_ref() == Some(&node)) {
+                        g.policy.hotplug(sex_pdx::get_ticks());
+                        serial_println!("[sexacpi.gpu.hotplug] at={} node={} mode={:?} state={:?}", g.g.gpu, node.as_string(), g.policy.mode, g.policy.state);
+                    }
+                }
                 laptop::Event::None => {}
             }
         }
@@ -1032,6 +1178,7 @@ pub extern "C" fn _start() -> ! {
                 laptop::read(aml, &devices, &light, awcc.as_ref())
             });
             s.mic_mute_events = mic_mute_events;
+            if let Some(a) = amd.as_mut() { bounded(|| a.power_source(aml, s.on_ac)); }
             // Notifications raised while reading (firmware often notifies from _BST) wait
             // for the next pass.
             if s != last {

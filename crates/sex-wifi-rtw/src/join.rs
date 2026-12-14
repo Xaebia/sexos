@@ -14,6 +14,7 @@
 //!    interface becomes "infrastructure" (`rtw89_vif_type_mapping`), the
 //!    CMAC table of the AP's MAC id (`rtw89_fw_h2c_assoc_cmac_tbl`), join
 //!    info "connected", the address CAM with the AP and the AID, the
+//!    rate adaptation command (`rtw89_phy_ra_assoc`, `ra`), the
 //!    PS-Poll / null / QoS-null templates offloaded and named to the
 //!    firmware (`rtw89_fw_h2c_general_pkt`), the beacon filter on
 //!    (`rtw89_fw_h2c_set_bcn_fltr_cfg`), DIG resumed, then the port's
@@ -35,12 +36,14 @@
 //! bounded step per call, reading RXQ itself for the packet offload
 //! answers it waits for and handing everything else on.
 
+use crate::coex::RoleState;
 use crate::chan::Band;
 use crate::h2c::{self, Header, HEADER_BYTES};
 use crate::hostif_regs as h;
 use crate::join_regs as j;
 use crate::link::{Link, LinkError, Rx, RING_POLL_US};
 use crate::pcie::{Dma, FWCMD_BUF_BYTES, FWCMD_DESC_BYTES};
+use crate::ra::{self, RaInfo, RaReport};
 use crate::scan::{self, ChipState, CmdFail, Ofld, PKT_OFLD_OP_ADD, PKT_OFLD_OP_DEL, POLL_US, RX_BUDGET, WAIT_COND_TIMEOUT_US};
 use crate::seq::Op;
 use crate::tx::{self, Cipher};
@@ -108,6 +111,8 @@ pub struct Bss {
     /// `bss_conf->cqm_rssi_thold` / `cqm_rssi_hyst`; 0 = Linux's defaults.
     pub cqm_rssi_thold: i32,
     pub cqm_rssi_hyst: u32,
+    /// `bss_conf->he_oper.params & IEEE80211_HE_OPERATION_ER_SU_DISABLE`.
+    pub he_er_su_disable: bool,
 }
 
 /// The AP as a station (`ieee80211_link_sta`).
@@ -123,11 +128,27 @@ pub struct StaInfo {
     pub rx_nss: u8,
     pub he_phy_cap: [u8; 11],
     pub ppe_thres: [u8; HE_PPE_THRES_MAX_LEN],
+    /// What rate adaptation reads besides the above (`ra::Peer`):
+    /// `supp_rates[band]`, the HT / VHT capabilities when supported, the HE
+    /// RX MCS maps, `link_sta->bandwidth`.
+    pub supp_rates: u32,
+    pub ht: Option<ra::HtCap>,
+    pub vht: Option<ra::VhtCap>,
+    pub he_mcs: ra::HeMcs,
+    pub bandwidth: ra::StaBw,
 }
 
 impl StaInfo {
     pub const fn new(addr: [u8; 6]) -> Self {
-        Self { addr, wme: false, has_he: false, rx_nss: 1, he_phy_cap: [0; 11], ppe_thres: [0; HE_PPE_THRES_MAX_LEN] }
+        Self { addr, wme: false, has_he: false, rx_nss: 1, he_phy_cap: [0; 11], ppe_thres: [0; HE_PPE_THRES_MAX_LEN],
+            supp_rates: 0, ht: None, vht: None,
+            he_mcs: ra::HeMcs { rx_mcs_80: 0xffff, rx_mcs_160: 0xffff, rx_mcs_80p80: 0xffff }, bandwidth: ra::StaBw::Bw20 }
+    }
+
+    /// The peer as rate adaptation reads it.
+    pub fn peer(&self) -> ra::Peer {
+        ra::Peer { supp_rates: self.supp_rates, ht: self.ht, vht: self.vht, has_he: self.has_he, he_phy_cap: self.he_phy_cap,
+            he_mcs: self.he_mcs, bandwidth: self.bandwidth, rx_nss: self.rx_nss }
     }
 }
 
@@ -568,6 +589,8 @@ fn apply(m: &mut impl Mmio, op: Op) {
 enum Action {
     /// `rtw89_chip_rfk_channel` (`Step::RfkChannel`).
     RfkChannel,
+    /// rtw89_btc_ntfy_role_info (`Step::Btc`).
+    Btc(RoleState),
     DigSuspend,
     DigResume,
     /// rtw89_vif_type_mapping(assoc).
@@ -576,6 +599,13 @@ enum Action {
     Count(bool),
     AssocCmacTbl,
     JoinInfo(bool),
+    /// rtw89_phy_ra_assoc (the RA command with "update all").
+    RaAssoc,
+    /// `rtwsta_link->er_cap = rtw89_sta_link_can_er(...)`, after the RA
+    /// command (so the first one has ER off).
+    ErCap,
+    /// rtw89_phy_ra_update_sta_link with `Join::ra_changed`.
+    RaUpdate,
     AddrCam,
     /// Template 0 PS-Poll, 1 null, 2 QoS null (`rtw89_fw_h2c_add_general_pkt`).
     PktAdd(u8),
@@ -594,13 +624,16 @@ enum Action {
 
 use Action as A;
 const BSSID: &[Action] = &[A::AddrCam];
-const STA_ADD: &[Action] = &[A::RfkChannel, A::DigSuspend];
-const STA_ASSOC: &[Action] = &[A::TypeMapping(true), A::AssocCmacTbl, A::JoinInfo(false), A::AddrCam, A::PktAdd(0), A::PktAdd(1),
+const STA_ADD: &[Action] = &[A::Btc(RoleState::ConnStart), A::RfkChannel, A::DigSuspend];
+const STA_ASSOC: &[Action] = &[A::TypeMapping(true), A::AssocCmacTbl, A::JoinInfo(false), A::AddrCam, A::RaAssoc, A::ErCap,
+    A::Btc(RoleState::ConnEnd), A::PktAdd(0), A::PktAdd(1),
     A::PktAdd(2), A::GeneralPkt, A::BcnFltr(true), A::DigResume, A::Count(true), A::PortFuncSw, A::PortUpdate];
 const STA_DISASSOC: &[Action] = &[A::BcnFltr(false), A::Count(false)];
+const STA_REMOVE: &[Action] = &[A::Btc(RoleState::DisConn)];
 const STA_DISCONNECT: &[Action] = &[A::TypeMapping(false), A::PktRelease, A::AssocCmacTbl, A::JoinInfo(true), A::AddrCam];
 const KEY_ADD: &[Action] = &[A::SecCam(false), A::SecCam(true), A::Attach, A::Dctl, A::AddrCam];
 const KEY_DEL: &[Action] = &[A::Dctl, A::AddrCam];
+const RA_UPDATE: &[Action] = &[A::RaUpdate];
 
 /// An operation, as mac80211 calls the driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -613,6 +646,8 @@ pub enum Operation {
     StaRemove,
     KeyAdd,
     KeyDel,
+    /// mac80211's `sta_rc_update`, or the track work's `rtw89_phy_ra_update`.
+    RaUpdate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,6 +669,10 @@ pub enum Step {
     /// IQK / TSSI / DPK of `channel::SetChannel` with `calibrate`), then
     /// call `Join::rfk_done` and go on.
     RfkChannel,
+    /// A coex role notification for this station: hand it to
+    /// `coex::Coex::role_info` with the link's channel, drain that, then
+    /// call `Join::btc_done`.
+    Btc(crate::coex::Notice),
     Done(Outcome),
 }
 
@@ -699,6 +738,24 @@ pub struct Join {
     pub total_sta_assoc: u8,
     /// The offload ids named to the firmware (PS-Poll, null, QoS null).
     pub general: [u8; 3],
+    /// The channel's width (`chan->band_width`, RTW89_CHANNEL_WIDTH_*);
+    /// the caller keeps it current. 20 MHz until set.
+    pub chan_width: u8,
+    /// `rtwsta_link->avg_rssi`: reset at `sta_add`, fed by the caller with
+    /// the PPDU status of frames for us from the AP (`Join::rx_rssi`).
+    pub avg_rssi: ra::Ewma16,
+    /// `rtwsta_link->er_cap`.
+    pub er_cap: bool,
+    /// `rtwsta_link->ra`: the last RA info sent, and whether it carried
+    /// the CSI fields.
+    pub ra: RaInfo,
+    pub ra_csi: bool,
+    /// `rtwsta_link->ra_report`: the last RA report for the AP's MAC id.
+    pub ra_report: Option<RaReport>,
+    /// `bb->path_diff.link_mode`: 2 HE, 1 VHT, 0 otherwise.
+    pub link_mode: u8,
+    /// The change flags of the pending `RaUpdate`.
+    ra_changed: u32,
     /// `general_pkt_list`.
     list: [u8; 3],
     list_len: usize,
@@ -715,6 +772,7 @@ pub struct Join {
     deleting: bool,
     sleep_until: Option<u64>,
     rfk_pending: bool,
+    btc_pending: bool,
     wait: Option<Wait>,
     outcome: Outcome,
     pub report: Report,
@@ -728,8 +786,10 @@ impl Join {
     pub fn new(vif: Vif, band: Band, tx_nss: u8, fw: FwFeatures, chip: ChipState) -> Result<Self, Error> {
         if vif.port != 0 || vif.mac_idx != 0 { return Err(Error::Unsupported); }
         Ok(Self { vif, bss: Bss::default(), sta: None, band, tx_nss, fw, chip, cam: AddrCamSec::new(), sec: SecCam::default(),
-            total_sta_assoc: 0, general: [GENERAL_PKT_ID_UND; 3], list: [0; 3], list_len: 0, op: None, prog: &[], pc: 0,
-            with_sta: false, key: None, i: 0, pkt: None, attempt: 0, deleting: false, sleep_until: None, rfk_pending: false,
+            total_sta_assoc: 0, general: [GENERAL_PKT_ID_UND; 3], chan_width: j::RTW89_CHANNEL_WIDTH_20 as u8,
+            avg_rssi: ra::Ewma16::default(), er_cap: false, ra: RaInfo::default(), ra_csi: false, ra_report: None, link_mode: 0,
+            ra_changed: 0, list: [0; 3], list_len: 0, op: None, prog: &[], pc: 0,
+            with_sta: false, key: None, i: 0, pkt: None, attempt: 0, deleting: false, sleep_until: None, rfk_pending: false, btc_pending: false,
             wait: None, outcome: Outcome::Ok, report: Report::default() })
     }
 
@@ -774,6 +834,10 @@ impl Join {
     pub fn sta_add(&mut self, sta: StaInfo) -> Result<(), Error> {
         self.begin(Operation::StaAdd, STA_ADD, true)?;
         self.sta = Some(sta);
+        self.avg_rssi = ra::Ewma16::default();
+        self.er_cap = false;
+        self.ra = RaInfo::default();
+        self.ra_report = None;
         Ok(())
     }
 
@@ -795,10 +859,11 @@ impl Join {
         self.begin(Operation::StaDisconnect, STA_DISCONNECT, true)
     }
 
-    /// Station NONE -> NOTEXIST: nothing for the chip in station mode.
+    /// Station NONE -> NOTEXIST: in station mode only the coex notice
+    /// (rtw89_core_sta_link_remove).
     pub fn sta_remove(&mut self) -> Result<(), Error> {
         if self.sta.is_none() { return Err(Error::Unsupported); }
-        self.begin(Operation::StaRemove, &[], true)?;
+        self.begin(Operation::StaRemove, STA_REMOVE, true)?;
         self.sta = None;
         Ok(())
     }
@@ -834,8 +899,37 @@ impl Join {
         Ok(())
     }
 
+    /// `sta_rc_update` (`rtw89_phy_ra_update_sta_link`): the RA command
+    /// again, from the AP's capabilities as they are now (`update_sta`
+    /// first), with mac80211's change flags (`ra::RC_*`). The track work's
+    /// `rtw89_phy_ra_update` is this with `ra::RC_SUPP_RATES_CHANGED`.
+    pub fn ra_update(&mut self, changed: u32) -> Result<(), Error> {
+        if self.sta.is_none() { return Err(Error::Unsupported); }
+        self.begin(Operation::RaUpdate, RA_UPDATE, true)?;
+        self.ra_changed = changed;
+        Ok(())
+    }
+
+    /// The AP's capabilities changed (mac80211 updated `link_sta`).
+    pub fn update_sta(&mut self, sta: StaInfo) { if self.sta.is_some() { self.sta = Some(sta); } }
+
+    /// One PPDU status for us from the AP (`rtw89_core_rx_process_phy_ppdu_iter`:
+    /// the descriptor's MAC id is the AP's and A1 matched): its average RSSI
+    /// into `avg_rssi`.
+    pub fn rx_rssi(&mut self, mac_id: u8, to_self: bool, rssi_avg: u8) {
+        if self.sta.is_some() && mac_id == self.vif.mac_id && to_self { self.avg_rssi.add(rssi_avg); }
+    }
+
+    fn ra_ctx(&self) -> ra::Ctx {
+        ra::Ctx { band: self.band, chan_width: self.chan_width, tx_nss: self.tx_nss, macid: self.vif.mac_id, er_cap: self.er_cap,
+            rssi: self.avg_rssi.read(), phy_idx: self.vif.phy_idx }
+    }
+
     /// The caller ran the channel calibrations of `Step::RfkChannel`.
     pub fn rfk_done(&mut self) { self.rfk_pending = false; }
+
+    /// The caller ran the coex notification of `Step::Btc`.
+    pub fn btc_done(&mut self) { self.btc_pending = false; }
 
     fn peer(&self) -> CamPeer {
         let tma = match (self.with_sta, self.sta) { (true, Some(s)) => s.addr, _ => self.vif.bssid };
@@ -865,6 +959,13 @@ impl Join {
     }
 
     fn on_rx(&mut self, rx: &Rx<'_>) {
+        if let Rx::C2h(crate::c2h::Event::Other(hdr, body)) = rx {
+            if ra::is_report(hdr) && self.sta.is_some() {
+                if let Some(rep) = ra::parse_report(body) {
+                    if rep.macid == self.vif.mac_id as u16 { self.ra_report = Some(rep); }
+                }
+            }
+        }
         if let Rx::C2h(ev) = rx {
             if let Some(Ofld::PktOfld(r)) = scan::parse_ofld(ev) {
                 if let Some(w) = self.wait.as_mut() {
@@ -894,6 +995,10 @@ impl Join {
         }
         while let Some(&action) = self.prog.get(self.pc) {
             match action {
+                A::Btc(st) => {
+                    if self.i == 0 { self.i = 1; self.btc_pending = true; return Ok(Step::Btc(crate::coex::Notice::Role(st))); }
+                    if self.btc_pending { return Ok(Step::Btc(crate::coex::Notice::Role(st))); }
+                }
                 A::RfkChannel => {
                     if self.i == 0 { self.i = 1; self.rfk_pending = true; return Ok(Step::RfkChannel); }
                     if self.rfk_pending { return Ok(Step::RfkChannel); }
@@ -921,6 +1026,26 @@ impl Join {
                     send!(assoc_cmac_tbl_packet(self.vif.mac_id, self.vif.port, lowest, &pads, sta.has_he, link.seq));
                 }
                 A::JoinInfo(dis_conn) => send!(vif::join_info_packet(&self.vif, dis_conn, link.seq)),
+                A::RaAssoc => {
+                    let peer = self.sta.expect("station").peer();
+                    let csi = peer.has_beamformer_cap();
+                    let info = ra::sta_update(&peer, &self.ra_ctx(), csi).assoc(self.avg_rssi.read());
+                    send!(ra::packet(&info, csi, link.seq));
+                    self.ra = info;
+                    self.ra_csi = csi;
+                }
+                A::ErCap => {
+                    let s = self.sta.expect("station");
+                    self.er_cap = s.peer().can_er(self.bss.he_support, self.bss.he_er_su_disable);
+                    self.link_mode = if s.has_he { 2 } else if s.vht.is_some() { 1 } else { 0 };
+                }
+                A::RaUpdate => {
+                    let peer = self.sta.expect("station").peer();
+                    let info = ra::sta_update(&peer, &self.ra_ctx(), false).update(self.ra_changed);
+                    send!(ra::packet(&info, false, link.seq));
+                    self.ra = info;
+                    self.ra_csi = false;
+                }
                 A::AddrCam => {
                     self.vif.bss_color = self.bss.bss_color;
                     let p = self.peer();

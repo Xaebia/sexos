@@ -1,6 +1,6 @@
-// Host tests for kernel/src/views_rules.rs (scripts/protection_views_host_gate.sh):
+// Host tests for crates/sex-kernel-rules/src/views_rules.rs (scripts/protection_views_host_gate.sh):
 // the same page-table rules the kernel runs, on tables in ordinary memory.
-#[path = "../kernel/src/views_rules.rs"]
+#[path = "../crates/sex-kernel-rules/src/views_rules.rs"]
 mod rules;
 use rules::*;
 use std::collections::HashMap;

@@ -90,8 +90,18 @@ pub(crate) unsafe fn push_token_preset(p: &TokenPreset) {
     pdx_call(SLOT_DISPLAY, OP_APPEARANCE_TOKENS,
         pack_u32_pair(p[APPEARANCE_TOKEN_MINIMIZE_LIGHT], p[APPEARANCE_TOKEN_ZOOM_LIGHT]),
         0u64, // appearance_flags=0, effect_levels=0
-        (SCENE_APPEARANCE_STATE.preset_idx == 0 && SCENE_APPEARANCE_STATE.use_custom_colors == 0) as u64, // 1: default preset, chrome follows the desktop theme (S6a)
+        chrome_follows_theme(SCENE_APPEARANCE_STATE.preset_idx) as u64, // 1: default preset, chrome follows the desktop theme (S6a)
     );
+}
+
+/// Whether window chrome wears the desktop theme's per-window candy colours
+/// (dark noir, one colour per window) instead of the preset's flat tokens.
+/// Only a chosen preset (Settings) turns that off. An accent tint (a
+/// workspace's own accent, the Control Hub accent tile, F6 on older images)
+/// tints the SilkBar only: it used to flatten every title bar to the default
+/// preset's teal-green tab colour whenever someone switched to workspace 2+.
+pub(crate) const fn chrome_follows_theme(preset_idx: u8) -> bool {
+    preset_idx == 0
 }
 
 /// Resolve current SCENE_APPEARANCE_STATE to a sendable TokenPreset.

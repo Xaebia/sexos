@@ -151,6 +151,7 @@ fn finish(fs: Option<&mut Fs<'static, FsDisk>>, s: Session) {
 /// `whole`: the requester holds the whole filesystem and may answer questions.
 pub fn handle(mut fs: Option<&mut Fs<'static, FsDisk>>, run: Option<(usize, u32, u32)>, whole: bool, program_name: &dyn Fn(usize) -> Vec<u8>,
               r: w::Request, data: &mut [u8]) -> (u8, u32) {
+    volumes::usb_flush_on_demand();
     tidy(fs.as_deref_mut());
     match r.kind {
         d::DISKS => {

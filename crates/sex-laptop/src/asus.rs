@@ -11,8 +11,11 @@
 //! limit, `0x0005_0021` the keyboard light, `0x0011_0013` the CPU fan.
 //!
 //! A device read answers a status word: bit 16 says the device exists, the low bits hold
-//! its value. A set answers 1 when the firmware took it. `0xFFFF_FFFE` means the firmware
-//! does not know the method at all; older machines then answer to `DCTS` instead of `DSTS`.
+//! its value. `0xFFFF_FFFE` means the firmware does not know the method. Which read method
+//! a machine uses is not probed (TUF firmware answers nothing at all for unknown methods):
+//! a WMI device whose `_UID` is `ASUSWMI` reads with `DCTS`, any other (`ATK`) with `DSTS`.
+//! Only the charge limit reports a set's success (it answers 1); thermal policy and
+//! keyboard-light firmware often answer nothing, so those sets are not checked.
 //!
 //! Hotkeys come as WMI events on GUID `0B3CBB35-...`: the firmware raises `Notify(dev,
 //! 0xFF)` and `_WED(0xFF)` answers the key code.
@@ -61,8 +64,8 @@ pub mod dev {
 }
 
 pub const KBD_MAX: u8 = 3;
-/// Charge limits ASUS firmware accepts.
-pub const CHARGE_MIN: u8 = 20;
+/// `_UID` of the WMI devices that read with `DCTS`.
+pub const UID_DCTS: &str = "ASUSWMI";
 
 /// Where `WMNB` is: `servers/sexacpi` evaluates `WMNB(0, method, args)` with `args` as
 /// six little-endian words (24 bytes, the size firmware is written for).
@@ -116,10 +119,12 @@ impl Policy {
 /// What the machine has, found once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Inventory {
-    /// `DSTS`, or `DCTS` on older firmware.
+    /// `DSTS`, or `DCTS` on `ASUSWMI` devices.
     pub read_method: u32,
-    /// The firmware's WMI specification version (`SPEC`), when it answers.
+    /// The firmware's WMI specification version (`SPEC`): major in bits 31:16, minor in 7:0.
     pub spec: Option<u32>,
+    /// `SFUN`: feature bits, meaning mostly unknown; logged.
+    pub sfun: Option<u32>,
     pub policy: Option<Policy>,
     pub charge_limit: bool,
     pub kbd_light: bool,
@@ -136,19 +141,21 @@ pub fn read(fw: &mut impl Firmware, inv: &Inventory, device: u32) -> Option<u32>
     ok(fw.call(inv.read_method, [device, 0, 0, 0, 0, 0])).filter(|v| v & PRESENT != 0)
 }
 
-/// Sets a device; true when the firmware answered 1.
-pub fn set(fw: &mut impl Firmware, device: u32, value: u32) -> bool {
-    fw.call(DEVS, [device, value, 0, 0, 0, 0]) == Some(1)
+/// Sets a device; `Some(answer)` when the call went through and the method exists.
+pub fn set(fw: &mut impl Firmware, device: u32, value: u32) -> Option<u32> {
+    ok(fw.call(DEVS, [device, value, 0, 0, 0, 0]))
 }
 
-/// Says hello (`INIT`), picks the read method and finds the controls. `None` when the
-/// method block answers nothing at all.
-pub fn probe(fw: &mut impl Firmware) -> Option<Inventory> {
+/// The read method for a WMI device with this `_UID`.
+pub fn read_method_for(uid: Option<&str>) -> u32 { if uid == Some(UID_DCTS) { DCTS } else { DSTS } }
+
+/// Says hello (`INIT`, which turns hotkeys on for some models), reads `SPEC` and `SFUN`,
+/// and finds the controls. `None` when the method block answers nothing at all.
+pub fn probe(fw: &mut impl Firmware, uid: Option<&str>) -> Option<Inventory> {
     let init = fw.call(INIT, [0; 6]);
     let spec = ok(fw.call(SPEC, [0, 9, 0, 0, 0, 0]));
-    // Older firmware does not know DSTS and answers "unsupported" for any device.
-    let read_method = if fw.call(DSTS, [dev::KBD_LIGHT, 0, 0, 0, 0, 0]) == Some(UNSUPPORTED) { DCTS } else { DSTS };
-    let mut inv = Inventory { read_method, spec, ..Inventory::default() };
+    let sfun = ok(fw.call(method(b"SFUN"), [0; 6]));
+    let mut inv = Inventory { read_method: read_method_for(uid), spec, sfun, ..Inventory::default() };
     let present = |fw: &mut _, inv: &Inventory, d| read(fw, inv, d).is_some();
     inv.policy = if present(fw, &inv, dev::THERMAL_POLICY) { Some(Policy::Tuf) }
         else if present(fw, &inv, dev::THERMAL_POLICY_VIVO) { Some(Policy::Vivo) } else { None };
@@ -159,9 +166,11 @@ pub fn probe(fw: &mut impl Firmware) -> Option<Inventory> {
     (init.is_some() || any).then_some(inv)
 }
 
-/// Sets the thermal mode; the firmware moves fans and power limits with it.
+/// Sets the thermal mode; the firmware moves fans and power limits with it. Some firmware
+/// answers nothing, so only a missing method counts as failure. Set balanced once at
+/// start: firmware otherwise often stays in quiet mode, slowing the machine.
 pub fn set_mode(fw: &mut impl Firmware, inv: &Inventory, m: Mode) -> bool {
-    match inv.policy { Some(p) => set(fw, p.device(), p.value(m)), None => false }
+    match inv.policy { Some(p) => set(fw, p.device(), p.value(m)).is_some(), None => false }
 }
 
 /// The charge stop for a `CTL_CHARGE` value: 55..=100 is a stop percent; modes map to
@@ -176,11 +185,13 @@ pub fn charge_stop(value: u8) -> Option<u8> {
     }
 }
 
+/// The charge stop, 0..=100 %. Firmware answers 1 when it took it; it cannot be read back.
 pub fn set_charge_limit(fw: &mut impl Firmware, inv: &Inventory, percent: u8) -> bool {
-    inv.charge_limit && (CHARGE_MIN..=100).contains(&percent) && set(fw, dev::CHARGE_LIMIT, percent as u32)
+    inv.charge_limit && percent <= 100 && set(fw, dev::CHARGE_LIMIT, percent as u32) == Some(1)
 }
 
-/// The keyboard light level (0..=3). Firmware answers 0x8000 for "off, never set".
+/// The keyboard light level (0..=3): bits 2:0 level, bit 7 on, bits 10:8 ambient light;
+/// 0x8000 means unknown, read as off.
 pub fn kbd_level(fw: &mut impl Firmware, inv: &Inventory) -> Option<u8> {
     if !inv.kbd_light { return None; }
     let v = read(fw, inv, dev::KBD_LIGHT)?;
@@ -188,7 +199,7 @@ pub fn kbd_level(fw: &mut impl Firmware, inv: &Inventory) -> Option<u8> {
 }
 
 pub fn set_kbd_level(fw: &mut impl Firmware, inv: &Inventory, level: u8) -> bool {
-    inv.kbd_light && set(fw, dev::KBD_LIGHT, 0x80 | level.min(KBD_MAX) as u32)
+    inv.kbd_light && set(fw, dev::KBD_LIGHT, 0x80 | level.min(KBD_MAX) as u32).is_some()
 }
 
 /// Fan speeds in RPM, CPU/GPU/middle; `None` for a fan the machine lacks.
@@ -217,7 +228,14 @@ pub enum Key {
     FanMode,
     /// Armoury Crate / ROG key.
     Armoury,
+    /// MyASUS key.
+    MyAsus,
     Airplane,
+    ScreenLock,
+    /// AC plugged or pulled, charger change: read the power source again.
+    PowerSource,
+    /// Firmware notices to ignore (ambient light, display hot-plug, low battery).
+    Ignore,
     /// Not mapped; logged so the A14's own codes can be added.
     Other(u16),
 }
@@ -227,14 +245,18 @@ impl Key {
         let c = (code & 0xFFFF) as u16;
         Some(match c {
             0 | 0xFF => return None,
-            0x10..=0x1F => Key::BrightnessUp,
+            0x11..=0x1F => Key::BrightnessUp,
             0x20..=0x2E => Key::BrightnessDown,
             0x30 => Key::VolumeUp,
             0x31 => Key::VolumeDown,
             0x32 => Key::Mute,
+            0x33 | 0x35 => Key::ScreenLock,
             0x38 => Key::Armoury,
+            0x57 | 0x58 | 0x7B | 0xCF => Key::PowerSource,
             0x6B => Key::TouchpadToggle,
+            0x6E | 0x79 | 0xC0 | 0xC6 => Key::Ignore,
             0x7C => Key::MicMute,
+            0x86 => Key::MyAsus,
             0x88 => Key::Airplane,
             0x99 | 0xAE => Key::FanMode,
             0xC4 => Key::KbdLightUp,
@@ -257,18 +279,23 @@ impl Key {
             Key::KbdLightToggle => "kbd_light_toggle",
             Key::FanMode => "fan_mode",
             Key::Armoury => "armoury",
+            Key::MyAsus => "myasus",
             Key::Airplane => "airplane",
+            Key::ScreenLock => "screen_lock",
+            Key::PowerSource => "power_source",
+            Key::Ignore => "ignore",
             Key::Other(_) => "other",
         }
     }
 }
 
-/// The keyboard light after a light key: up/down step, toggle goes off or back to `last_on`.
-pub fn kbd_after(key: Key, level: u8, last_on: u8) -> Option<u8> {
+/// The keyboard light after a light key: up/down step; the toggle key steps up and wraps
+/// from full to off, as ASUS keyboards print it.
+pub fn kbd_after(key: Key, level: u8) -> Option<u8> {
     match key {
         Key::KbdLightUp => Some((level + 1).min(KBD_MAX)),
         Key::KbdLightDown => Some(level.saturating_sub(1)),
-        Key::KbdLightToggle => Some(if level == 0 { last_on.clamp(1, KBD_MAX) } else { 0 }),
+        Key::KbdLightToggle => Some(if level >= KBD_MAX { 0 } else { level + 1 }),
         _ => None,
     }
 }
@@ -305,6 +332,7 @@ pub mod sim {
             let p = |v: Option<u32>| Some(v.map_or(0, |v| PRESENT | v));
             match m {
                 INIT => { self.inited = true; Some(1) }
+                m if m == method(b"SFUN") => Some(0x0006_0E77),
                 SPEC => Some(0x0008_0000),
                 _ if m == read => match a[0] {
                     d if Some(d) == self.policy.map(Policy::device) => p(Some(self.thermal)),
@@ -315,13 +343,15 @@ pub mod sim {
                     dev::MID_FAN => p(self.fans[2]),
                     _ => Some(0),
                 },
+                // Like TUF firmware: thermal and light sets answer nothing (`None`).
                 DEVS => match a[0] {
-                    d if Some(d) == self.policy.map(Policy::device) && a[1] <= 2 => { self.thermal = a[1]; Some(1) }
+                    d if Some(d) == self.policy.map(Policy::device) && a[1] <= 2 => { self.thermal = a[1]; Some(0) }
                     dev::CHARGE_LIMIT if self.charge.is_some() => { self.charge = Some(a[1]); Some(1) }
-                    dev::KBD_LIGHT if self.kbd.is_some() && a[1] & 0x80 != 0 => { self.kbd = Some(a[1] & 0x7F); Some(1) }
+                    dev::KBD_LIGHT if self.kbd.is_some() && a[1] & 0x80 != 0 => { self.kbd = Some(a[1] & 0x7F); Some(0) }
                     _ => Some(0),
                 },
-                _ => Some(UNSUPPORTED),
+                _ if self.old_firmware => Some(UNSUPPORTED),
+                _ => None,
             }
         }
     }
@@ -347,7 +377,7 @@ mod tests {
     #[test]
     fn probe_tuf() {
         let mut m = Machine::tuf_a14();
-        let inv = probe(&mut m).unwrap();
+        let inv = probe(&mut m, Some("ATK")).unwrap();
         assert!(m.inited);
         assert_eq!(inv.read_method, DSTS);
         assert_eq!(inv.policy, Some(Policy::Tuf));
@@ -359,7 +389,7 @@ mod tests {
     #[test]
     fn old_firmware_reads_with_dcts() {
         let mut m = Machine { old_firmware: true, ..Machine::tuf_a14() };
-        let inv = probe(&mut m).unwrap();
+        let inv = probe(&mut m, Some(UID_DCTS)).unwrap();
         assert_eq!(inv.read_method, DCTS);
         assert!(inv.kbd_light);
     }
@@ -367,50 +397,50 @@ mod tests {
     #[test]
     fn thermal_modes() {
         let mut m = Machine::tuf_a14();
-        let inv = probe(&mut m).unwrap();
+        let inv = probe(&mut m, Some("ATK")).unwrap();
         assert!(set_mode(&mut m, &inv, Mode::for_profile(Profile::Saver)));
         assert_eq!(m.thermal, 2);
         assert!(set_mode(&mut m, &inv, Mode::Performance));
         assert_eq!(m.thermal, 1);
         assert_eq!(Mode::Balanced.next().next().next(), Mode::Balanced);
         let mut v = Machine { policy: Some(Policy::Vivo), ..Machine::tuf_a14() };
-        let inv = probe(&mut v).unwrap();
+        let inv = probe(&mut v, Some("ATK")).unwrap();
         assert_eq!(inv.policy, Some(Policy::Vivo));
         assert!(set_mode(&mut v, &inv, Mode::Quiet));
         assert_eq!(v.thermal, 1);
         assert_eq!(Policy::Vivo.mode(2), Some(Mode::Performance));
         let mut none = Machine { policy: None, ..Machine::tuf_a14() };
-        let inv = probe(&mut none).unwrap();
+        let inv = probe(&mut none, None).unwrap();
         assert!(!set_mode(&mut none, &inv, Mode::Quiet));
     }
 
     #[test]
     fn charge_limit() {
         let mut m = Machine::tuf_a14();
-        let inv = probe(&mut m).unwrap();
+        let inv = probe(&mut m, Some("ATK")).unwrap();
         assert_eq!(charge_stop(2), Some(80));
         assert_eq!(charge_stop(70), Some(70));
         assert_eq!(charge_stop(4), None);
         assert!(set_charge_limit(&mut m, &inv, 80));
         assert_eq!(m.charge, Some(80));
-        assert!(!set_charge_limit(&mut m, &inv, 5));
-        assert_eq!(m.charge, Some(80));
+        assert!(set_charge_limit(&mut m, &inv, 5));
+        assert!(!set_charge_limit(&mut m, &inv, 101));
+        assert_eq!(m.charge, Some(5));
     }
 
     #[test]
     fn keyboard_light() {
         let mut m = Machine::tuf_a14();
-        let inv = probe(&mut m).unwrap();
+        let inv = probe(&mut m, Some("ATK")).unwrap();
         assert_eq!(kbd_level(&mut m, &inv), Some(0)); // 0x8000: never set
         assert!(set_kbd_level(&mut m, &inv, 9));
         assert_eq!(kbd_level(&mut m, &inv), Some(3));
-        assert_eq!(kbd_after(Key::KbdLightUp, 3, 2), Some(3));
-        assert_eq!(kbd_after(Key::KbdLightDown, 0, 2), Some(0));
-        assert_eq!(kbd_after(Key::KbdLightToggle, 2, 2), Some(0));
-        assert_eq!(kbd_after(Key::KbdLightToggle, 0, 2), Some(2));
-        assert_eq!(kbd_after(Key::KbdLightToggle, 0, 0), Some(1));
+        assert_eq!(kbd_after(Key::KbdLightUp, 3), Some(3));
+        assert_eq!(kbd_after(Key::KbdLightDown, 0), Some(0));
+        assert_eq!(kbd_after(Key::KbdLightToggle, 2), Some(3));
+        assert_eq!(kbd_after(Key::KbdLightToggle, 3), Some(0));
         let mut bare = Machine { kbd: None, ..Machine::tuf_a14() };
-        let inv = probe(&mut bare).unwrap();
+        let inv = probe(&mut bare, Some("ATK")).unwrap();
         assert_eq!(kbd_level(&mut bare, &inv), None);
         assert!(!set_kbd_level(&mut bare, &inv, 1));
     }
@@ -420,6 +450,8 @@ mod tests {
         assert_eq!(Key::decode(0xC4), Some(Key::KbdLightUp));
         assert_eq!(Key::decode(0x1_0099), Some(Key::FanMode));
         assert_eq!(Key::decode(0x15), Some(Key::BrightnessUp));
+        assert_eq!(Key::decode(0x10), Some(Key::Other(0x10)));
+        assert_eq!(Key::decode(0x58), Some(Key::PowerSource));
         assert_eq!(Key::decode(0x2E), Some(Key::BrightnessDown));
         assert_eq!(Key::decode(0xFF), None);
         assert_eq!(Key::decode(0x5D), Some(Key::Other(0x5D)));
@@ -429,6 +461,7 @@ mod tests {
     fn nothing_answers() {
         struct Dead;
         impl Firmware for Dead { fn call(&mut self, _: u32, _: [u32; 6]) -> Option<u32> { None } }
-        assert_eq!(probe(&mut Dead), None);
+        assert_eq!(probe(&mut Dead, Some("ATK")), None);
+        assert_eq!(read_method_for(None), DSTS);
     }
 }

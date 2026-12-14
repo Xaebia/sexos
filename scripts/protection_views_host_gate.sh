@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host tests of protection views' page-table rules (kernel/src/views_rules.rs).
+# Host tests of protection views' page-table rules (crates/sex-kernel-rules/src/views_rules.rs).
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sexos-views.XXXXXX")"

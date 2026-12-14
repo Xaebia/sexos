@@ -27,11 +27,11 @@ sysroot instead of each port thread patching `sex-libc`. Interface: `docs/sdk/C_
   packages `scripts/sysroot_packages/<name>.sh` (`SEXOS_SYSROOT_PACKAGES="icu"`: ICU 74.2 static).
 - CI: `.github/workflows/sysroot.yml` (not in the merge gate) builds the sysroot with
   ICU, links apps/cxxhello (CMake) and sdk/meson/smoke (Meson + ICU via pkg-config), and
-  uploads `sexos-sysroot`. `scripts/program_std_gate.py` runs cxxhello on SexOS with 12
-  more checks (44).
+  uploads `sexos-sysroot`. `scripts/program_std_gate.py` runs cxxhello on SexOS with 14
+  more checks (46).
 - Known gaps: `long double` is x87 80-bit in the headers but sex-libc's `*l` maths take
   `double` (wrong ABI for those calls); `errno` is one per program, not per thread;
-  no `pipe`, `epoll`, `eventfd`, `regex.h`, `strptime`; JavaScriptCore's signal-based
+  no `pipe`, `epoll`, `eventfd`, `strptime`; JavaScriptCore's signal-based
   thread suspension needs a SexOS path. List: `<sysroot>/lib/sexos-libc-missing.txt`.
 
 Follow-up in the same PR: sex-libc now defines the signal-mask and scheduling
@@ -40,3 +40,14 @@ time in sdltest), and the native LLVM glue (scripts/selfbuild/llvm-sexos-host)
 no longer defines logb, feclearexcept, fetestexcept, gethostname, getsid and
 strsignal, and its Rust shims (signals, rlimit/rusage, uid/passwd, uname,
 readv/writev, link/chmod) give way to sex-libc's.
+
+Asked by the Mesa NVK port: POSIX `regcomp`/`regexec`/`regfree`/`regerror`
+(crates/sex-libc/src/regex.rs, BRE + ERE, leftmost-longest, host-tested) and
+`open_memstream`/`fmemopen` (memory streams in posix.rs). `fork`, `vfork` and
+`getppid` are left out on purpose (scripts/no_per_process_tables_gate.sh): the
+headers mark them unavailable.
+
+cc-rs for `x86_64-sex-std` (asked by the Rust CLI ports: delta, yazi, helix):
+`.cargo/config.toml` points `CC/CXX/AR/CFLAGS/CXXFLAGS_x86_64_sex_std` at `sdk/cc/`
+wrappers (sysroot compilers, musl fallback for C, libc++ link script in OUT_DIR);
+`sdk/cc/smoke` proves it in the sysroot workflow.

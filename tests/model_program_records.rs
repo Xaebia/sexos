@@ -23,7 +23,7 @@ fn production_wheel_still_uses_deadline_check_after_bucket_swap() {
     ] {
         assert!(poll.contains(part), "record wheel protocol changed: {part}");
     }
-    let wait = include_str!("../kernel/src/self_wait.rs");
+    let wait = include_str!("../crates/sex-kernel-rules/src/self_wait.rs");
     assert!(wait.contains("pub const MAX_TICKS:u64=64;"));
     assert_eq!(SLOTS, 65);
 }

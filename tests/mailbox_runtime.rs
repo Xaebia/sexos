@@ -7,7 +7,7 @@ extern crate self as sex_pdx;
 pub const ERR_SERVICE_NOT_READY: u64 = 0xFFFF_FFFF_FFFF_FFFE;
 pub const ERR_CAP_INVALID: u64 = 0xFFFF_FFFF_FFFF_FFFC;
 #[path = "../kernel/src/ipc/mailbox.rs"] mod mailbox;
-#[path = "../kernel/src/ipc_v2/inbox.rs"] mod inbox_impl;
+#[path = "../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"] mod inbox_impl;
 #[macro_export] macro_rules! serial_println { ($($t:tt)*) => {{ let _ = format!($($t)*); }} }
 use inbox_impl::{Inbox, MESSAGES, REPLIES};
 use std::{cell::Cell, sync::{atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering}, Mutex}};

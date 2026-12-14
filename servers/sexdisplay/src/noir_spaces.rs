@@ -39,6 +39,16 @@ pub fn expire_overview(now_ms: u64) -> bool {
     true
 }
 
+/// Ticks until an open Mission Control overview strip lease expires, if active.
+pub fn overview_next_wake(now_ms: u64) -> Option<u64> {
+    unsafe {
+        if !*core::ptr::addr_of!(OVERVIEW_ACTIVE) { return None; }
+        let lease = *core::ptr::addr_of!(OVERVIEW_LEASE_MS);
+        let remaining = lease.saturating_add(STRIP_LEASE_MS).saturating_sub(now_ms);
+        Some(remaining.clamp(1, 64))
+    }
+}
+
 static mut SPACE_SNAP_VALID: [bool; SPACE_CAP] = [false; SPACE_CAP];
 static mut SPACE_SNAPS: [[u32; SNAP_W * SNAP_H]; SPACE_CAP] = [[0; SNAP_W * SNAP_H]; SPACE_CAP];
 

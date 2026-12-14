@@ -1,0 +1,11 @@
+[package]
+name = "sex-media-srv"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SexOS Server Edition Engine 4: Unified Media, Audio, Books & Live TV Streaming Server (Jellyfin/Emby, OpenSubsonic, OPDS 2.0, Audiobookshelf, IPTV/HDHomeRun; no_std + alloc)"
+
+[dependencies]
+sex-episodes = { path = "../sex-episodes" }
+sex-ebook = { path = "../sex-ebook" }
+sex-xml = { path = "../sex-xml" }

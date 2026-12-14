@@ -11,6 +11,7 @@
 //! An RX BD is the same shape with the buffer size; the chip writes a 4-byte
 //! info word at the start of each buffer.
 
+use crate::ps_regs as p;
 use crate::regs as r;
 use crate::seq::{s, s_cut_a, Op, Step};
 use crate::Mmio;
@@ -285,6 +286,22 @@ pub enum TxError {
     TooLong(usize),
 }
 
+/// rtw8852c_bd_idx_addr_low_power: the index registers of the TX channels
+/// (ACH0-7, CH8-12) while the PCIe interface is in low-power mode (LPS with
+/// power or clock gating, `ps::Ps`); 0 for a channel the 8852C has none for.
+pub const TX_IDX_LOW_POWER: [u32; TX_CHANNELS] = [
+    p::R_AX_DRV_FW_HSK_0, p::R_AX_DRV_FW_HSK_1, p::R_AX_DRV_FW_HSK_2, p::R_AX_DRV_FW_HSK_3, 0, 0, 0, 0,
+    p::R_AX_DRV_FW_HSK_4, 0, 0, 0, p::R_AX_DRV_FW_HSK_5,
+];
+/// The same for RXQ and RPQ.
+pub const RX_IDX_LOW_POWER: [u32; 2] = [p::R_AX_DRV_FW_HSK_6, p::R_AX_DRV_FW_HSK_7];
+
+/// A TX channel's index register (`bd_ring.addr.idx`, which
+/// rtw89_pci_switch_bd_idx_addr moves in low-power mode).
+pub const fn tx_idx_reg(ch: usize, low_power: bool) -> u32 { if low_power { TX_IDX_LOW_POWER[ch] } else { TX_REGS[ch].idx } }
+/// An RX ring's index register.
+pub const fn rx_idx_reg(q: usize, low_power: bool) -> u32 { if low_power { RX_IDX_LOW_POWER[q] } else { RX_REGS[q].idx } }
+
 /// The firmware-command ring (CH12): one buffer per BD, filled, posted and
 /// kicked by writing the host index; reclaimed by reading the chip's index.
 pub struct FwCmdRing {
@@ -294,17 +311,19 @@ pub struct FwCmdRing {
     /// Oldest BD the chip has not finished.
     pub rp: u16,
     pub sent: u32,
+    /// The PCIe interface is in low-power mode (`tx_idx_reg`).
+    pub low_power: bool,
 }
 
 impl FwCmdRing {
-    pub fn new(l: &Layout) -> Self { Self { len: l.tx_len[CH12], wp: 0, rp: 0, sent: 0 } }
+    pub fn new(l: &Layout) -> Self { Self { len: l.tx_len[CH12], wp: 0, rp: 0, sent: 0, low_power: false } }
 
     /// BDs the chip still owns.
     pub fn in_flight(&self) -> u16 { (self.wp + self.len - self.rp) % self.len }
 
     /// Takes back every BD the chip has finished; returns how many.
     pub fn reclaim(&mut self, m: &mut impl Mmio) -> u16 {
-        let hw = hw_index(m.read32(TX_REGS[CH12].idx)) % self.len;
+        let hw = hw_index(m.read32(tx_idx_reg(CH12, self.low_power))) % self.len;
         let done = (hw + self.len - self.rp) % self.len;
         self.rp = hw;
         done
@@ -326,7 +345,7 @@ impl FwCmdRing {
         dma.write(buf + FWCMD_DESC_BYTES as u64, payload);
         dma.write(l.tx_ring[CH12] + self.wp as u64 * BD_BYTES, &bd(total as u16, base + buf, true));
         self.wp = (self.wp + 1) % self.len;
-        m.write16(TX_REGS[CH12].idx, self.wp);
+        m.write16(tx_idx_reg(CH12, self.low_power), self.wp);
         self.sent += 1;
         Ok(())
     }
@@ -338,6 +357,8 @@ pub struct RxRing {
     pub q: usize,
     pub len: u16,
     pub wp: u16,
+    /// The PCIe interface is in low-power mode (`rx_idx_reg`).
+    pub low_power: bool,
 }
 
 /// What the chip wrote at the start of an RX buffer (Linux
@@ -359,11 +380,11 @@ pub fn rx_info(word: u32) -> RxInfo {
 pub const RX_INFO_BYTES: usize = 4;
 
 impl RxRing {
-    pub fn new(l: &Layout, q: usize) -> Self { Self { q, len: l.rx_len[q], wp: 0 } }
+    pub fn new(l: &Layout, q: usize) -> Self { Self { q, len: l.rx_len[q], wp: 0, low_power: false } }
 
     /// Buffers the chip has filled and the driver has not read.
     pub fn ready(&self, m: &mut impl Mmio) -> u16 {
-        let hw = hw_index(m.read32(RX_REGS[self.q].idx)) % self.len;
+        let hw = hw_index(m.read32(rx_idx_reg(self.q, self.low_power))) % self.len;
         (hw + self.len - self.wp) % self.len
     }
 
@@ -388,7 +409,7 @@ impl RxRing {
         }
         if n > 0 {
             self.wp = (self.wp + n) % self.len;
-            m.write16(RX_REGS[self.q].idx, self.wp);
+            m.write16(rx_idx_reg(self.q, self.low_power), self.wp);
         }
         n
     }

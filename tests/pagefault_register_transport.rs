@@ -4,8 +4,8 @@ extern crate self as sex_pdx;
 #[path = "../kernel/src/ipc/pagefault.rs"] mod kernel_pagefault;
 #[path = "../crates/sex-pdx/src/pagefault.rs"] pub mod pagefault;
 #[path = "../crates/sex-pdx/src/paging.rs"] pub mod paging;
-#[path = "../kernel/src/task_ownership.rs"] pub mod ownership;
-#[path = "../kernel/src/fault_transaction.rs"] pub mod fault_transaction;
+#[path = "../crates/sex-kernel-rules/src/task_ownership.rs"] pub mod ownership;
+#[path = "../crates/sex-kernel-rules/src/fault_transaction.rs"] pub mod fault_transaction;
 /// Denim's half of the route (kernel `denim` and `sex_pdx::denim` share this crate root).
 mod denim {
  pub const DENIM_PD:u32=51;

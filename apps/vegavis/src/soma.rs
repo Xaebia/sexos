@@ -5,7 +5,8 @@
 //! craft per request (`crafts: [{id, scale}]`, by the craft's verified hash); nothing
 //! is fused into the model.
 //!
-//! Four tabs: **Crafts** (the live epoch's crafts and receipts, tick to use in a chat),
+//! Five tabs: **Learn** (hand text to Soma's learn service; a craft that passes its
+//! test goes live and joins the chat, see `learn.rs`), **Crafts** (the live epoch's crafts and receipts, tick to use in a chat),
 //! **History** (every epoch, what switching to one would change, Roll Back and Make
 //! Live, the journal), **Routing** (a prompt through the router with every craft's
 //! score and why it lost, plus recent turns from the experience log) and **Evals**
@@ -79,12 +80,13 @@ pub enum Tab {
     History,
     Routing,
     Evals,
+    Learn,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Crafts, Tab::History, Tab::Routing, Tab::Evals];
+    pub const ALL: [Tab; 5] = [Tab::Crafts, Tab::History, Tab::Routing, Tab::Evals, Tab::Learn];
     pub fn label(self) -> &'static str {
-        match self { Tab::Crafts => "Crafts", Tab::History => "History", Tab::Routing => "Routing", Tab::Evals => "Evals" }
+        match self { Tab::Crafts => "Crafts", Tab::History => "History", Tab::Routing => "Routing", Tab::Evals => "Evals", Tab::Learn => "Learn" }
     }
     pub fn parse(s: &str) -> Option<Tab> { Tab::ALL.into_iter().find(|t| t.label().eq_ignore_ascii_case(s)) }
 }
@@ -118,6 +120,8 @@ pub struct Soma {
     /// "Which crafts would this prompt use?"
     pub probe: String,
     picks: Option<Vec<Pick>>,
+    /// The Learn tab: text on its way to Soma's learn service.
+    pub learn: crate::learn::Learn,
     /// Where the last frame drew the buttons that change the live epoch (tests click them).
     pub(crate) hot: Vec<(&'static str, egui::Rect)>,
 }
@@ -130,6 +134,10 @@ pub enum Action {
     Remember(String),
     /// Ask for a folder through Loom.
     Choose,
+    /// Ask for a text file to learn through Loom.
+    LearnFile,
+    /// Remember the learn service's address in Settings.
+    LearnUrl(String),
 }
 
 /// `blake3:65afb293…`: enough to tell hashes apart on screen.
@@ -376,6 +384,20 @@ impl Soma {
         let mut open = true;
         let mut chat = chat;
         let mut flip = None;
+        // A craft that just passed its test joins this chat, and the bundle is read again to show its new epoch.
+        let mut learned = false;
+        if let Some(Ok(o)) = self.learn.poll(ctx) {
+            if o.promoted {
+                learned = true;
+                if let Some(list) = chat.as_deref_mut() {
+                    if !o.craft_hash.is_empty() && !list.iter().any(|c| c.id == o.craft_hash) {
+                        list.retain(|c| c.name != o.craft_name);
+                        list.push(CraftMount { id: o.craft_hash.clone(), scale: 1.0, name: o.craft_name.clone() });
+                        out.push(Action::CraftsChanged);
+                    }
+                }
+            }
+        }
         let state = self.state.take();
         egui::Window::new("Soma").open(&mut open).collapsible(false).resizable(false).default_width(820.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             ui.set_width(820.0);
@@ -416,7 +438,7 @@ impl Soma {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 for t in Tab::ALL {
-                    let count = match t { Tab::Crafts => b.crafts.len(), Tab::History => v.epochs.len(), Tab::Routing | Tab::Evals => 0 };
+                    let count = match t { Tab::Crafts => b.crafts.len(), Tab::History => v.epochs.len(), Tab::Routing | Tab::Evals | Tab::Learn => 0 };
                     let text = if count > 0 { format!("{}  {count}", t.label()) } else { t.label().to_string() };
                     if ui.add(egui::Button::selectable(self.tab == t, RichText::new(text).size(13.0))).clicked() { self.tab = t; }
                 }
@@ -427,6 +449,11 @@ impl Soma {
                 Tab::History => flip = self.history_tab(ui, p, v),
                 Tab::Routing => self.routing_tab(ui, p, v, &mut chat, &mut out),
                 Tab::Evals => evals_tab(ui, p, v),
+                Tab::Learn => match self.learn.ui(ui, p) {
+                    Some(crate::learn::Ask::File) => out.push(Action::LearnFile),
+                    Some(crate::learn::Ask::Url(u)) => out.push(Action::LearnUrl(u)),
+                    None => {}
+                },
             }
             ui.add_space(4.0);
             ui.label(RichText::new("Crafts apply when the chat's server is Zebra and its model is this spine; other servers ignore them.").size(11.5).color(p.dim));
@@ -434,6 +461,7 @@ impl Soma {
         if self.state.is_none() { self.state = state; }
         if !open { self.open = false; self.confirm = None; }
         if let Some(f) = flip { self.flip(f); }
+        if learned && !self.busy() && !self.loaded.is_empty() { let path = self.loaded.clone(); self.load(&path); }
         out
     }
 
