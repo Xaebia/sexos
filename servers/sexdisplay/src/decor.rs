@@ -224,7 +224,30 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
             mark[w1] |= if b1 == 63 { !0u64 } else { (1u64 << (b1 + 1)) - 1 };
         }
     };
-    for v in wins {
+    let clear_range = |mark: &mut [u64; WORDS], a: i32, b: i32| {
+        let a = a.max(x0i) as usize;
+        let b = b.min(x1i).max(0) as usize;
+        if a >= b { return; }
+        let (w0, b0) = (a / 64, a % 64);
+        let (w1, b1) = ((b - 1) / 64, (b - 1) % 64);
+        if w0 == w1 {
+            let count = b1 - b0 + 1;
+            let mask = if count == 64 { !0u64 } else { ((1u64 << count) - 1) << b0 };
+            mark[w0] &= !mask;
+        } else {
+            mark[w0] &= !(!0u64 << b0);
+            for w_idx in (w0 + 1)..w1 { mark[w_idx] = 0; }
+            mark[w1] &= !(if b1 == 63 { !0u64 } else { (1u64 << (b1 + 1)) - 1 });
+        }
+    };
+    let focused_caster = wins.iter().position(|v| v.focused && v.shadow.alpha != 0);
+    let f_bounds = focused_caster.map(|f| {
+        let v = &wins[f];
+        let r = v.shadow.reach() as i32;
+        (f, v.x - r, v.x + v.w as i32 + r)
+    });
+    let mut row_insets = [0i32; MAX_SURFACES];
+    for (idx, v) in wins.iter().enumerate() {
         let reach = v.shadow.reach() as i32;
         let ly = yi - v.y;
         if ly < 0 || ly >= v.h as i32 {
@@ -236,10 +259,39 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
                 crate::decor_lut::corner_row_inset(ly, v.w, v.h, v.r)
                     .unwrap_or_else(|| shape::row_inset(ly, v.w, v.h, v.r)) as i32
             };
+            row_insets[idx] = inset;
             if v.shadow.alpha != 0 || inset != 0 {
                 set(v.x - reach, v.x + inset);
                 set(v.x + v.w as i32 - inset, v.x + v.w as i32 + reach);
             }
+        }
+    }
+    // Resting (unfocused) shadows never cast onto windows, so any opaque
+    // interior span of a non-fading window that is not overlapped by a higher
+    // window's body or the focused window's shadow cannot change.
+    for (idx, v) in wins.iter().enumerate() {
+        if v.fade < 255 { continue; }
+        let ly = yi - v.y;
+        if ly < 0 || ly >= v.h as i32 { continue; }
+        let inset = row_insets[idx];
+        let ia = v.x + inset;
+        let ib = v.x + v.w as i32 - inset;
+        if ia >= ib { continue; }
+        // Fast check: does any higher window's body or focused shadow overlap [ia, ib)?
+        let mut blocked = false;
+        if let Some((f, fx0, fx1)) = f_bounds {
+            if f < idx && fx0 < ib && fx1 > ia { blocked = true; }
+        }
+        if !blocked {
+            for u in &wins[..idx] {
+                if yi >= u.y && yi < u.y + u.h as i32 && u.x < ib && u.x + u.w as i32 > ia {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        if !blocked {
+            clear_range(&mut mark, ia, ib);
         }
     }
     split(1, t1);
@@ -249,14 +301,37 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
     let back = crate::bg(y, h);
     let marked = crate::wallpaper_mark::span(y, w, h).is_some();
     let wall = |x: usize| if marked { crate::wallpaper_mark::pixel(x, y, w, h, back) } else { back };
+    // Precompute per-window reaches and whether any lower window overlaps on this row.
+    let mut reaches = [0i32; MAX_SURFACES];
+    let mut has_below = 0u32;
+    for (i, v) in wins.iter().enumerate() {
+        reaches[i] = v.shadow.reach() as i32;
+        if yi >= v.y && yi < v.y + v.h as i32 {
+            for b in &wins[i + 1..] {
+                if yi >= b.y && yi < b.y + b.h as i32 && b.x < v.x + v.w as i32 && b.x + b.w as i32 > v.x {
+                    has_below |= 1u32 << i;
+                    break;
+                }
+            }
+        }
+    }
     // Shadow on whatever lies under window `below` (None = wallpaper).
     let shade_under = |x: i32, below: Option<usize>| -> u8 {
+        if let Some(b) = below {
+            // Over a window only the focused one (on top) casts: O(1) check.
+            if let Some((f, fx0, fx1)) = f_bounds {
+                if f < b && x >= fx0 && x < fx1 && wins[f].cover(x, yi) == 0 {
+                    return wins[f].shade(x, yi);
+                }
+            }
+            return 0;
+        }
         let mut a = 0u8;
         for (i, v) in wins.iter().enumerate() {
-            if v.shadow.alpha == 0 || below == Some(i) { continue; }
-            // Over a window only the focused one (on top) casts.
-            let casts = match below { None => true, Some(b) => v.focused && i < b };
-            if casts && v.cover(x, yi) == 0 { a = shape::stack(a, v.shade(x, yi)); }
+            if v.shadow.alpha == 0 { continue; }
+            let r = reaches[i];
+            if x < v.x - r || x >= v.x + v.w as i32 + r { continue; }
+            if v.cover(x, yi) == 0 { a = shape::stack(a, v.shade(x, yi)); }
         }
         a
     };
@@ -276,7 +351,12 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
                 Some(t) => {
                     let cover = (wins[t].cover(xi, yi) as u32 * wins[t].fade as u32 / 255) as u8;
                     let over = if wins[t].focused { 0 } else { shade_under(xi, Some(t)) };
-                    if cover == 255 { shape::darken(cur, over) } else {
+                    if cover == 255 {
+                        if over == 0 { cur } else { shape::darken(cur, over) }
+                    } else if (has_below & (1u32 << t)) == 0 {
+                        let under = shape::darken(wall(x), shade_under(xi, None));
+                        shape::darken(shape::blend(cur, under, cover), over)
+                    } else {
                         // Down the stack: each window below with its own corner coverage.
                         let mut layers = [(0u32, 0u8); 4];
                         let mut depth = 0;
