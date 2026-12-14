@@ -91,3 +91,30 @@ fn program_leaf_encodes_kind_and_sparse_leaf_matches_gp100() {
     assert_eq!(vw >> 56, 6);
     assert_eq!(vw & (1 << 7), 0);
 }
+
+#[test]
+fn big_page_leaf_enforces_64k_alignment_and_matches_ver2_encoding() {
+    use sex_gpu_nv::pte::{big_page_leaf, BIG_PAGE_BYTES};
+    assert_eq!(BIG_PAGE_BYTES, 65536);
+
+    // 64 KiB-aligned LocalVideo leaf with GENERIC_MEMORY (kind 6).
+    let vram = 0x1_1234_0000..0x1_1235_0000;
+    let word = big_page_leaf(LocalVideo, vram.clone(), vram.start, ReadWrite, 6).unwrap();
+    assert_eq!(word, program_leaf(LocalVideo, vram.clone(), vram.start, ReadWrite, 6).unwrap());
+    assert_eq!(word >> 56, 6);
+    assert_eq!(word & 0xf00, 0, "64 KiB alignment clears PA[15:12] in ADDRESS[11:8]");
+    assert_eq!(word & 1, 1);
+    assert_eq!(word & (1 << 7), 0, "LocalVideo allows GPU atomics");
+
+    // 64 KiB-aligned CoherentSystem leaf keeps ATOMIC_DISABLE=1 and VOL=1.
+    let host = 0x5000_0000..0x5001_0000;
+    let hw = big_page_leaf(CoherentSystem, host.clone(), host.start, ReadOnly, 0).unwrap();
+    assert_eq!(hw, 0x0500_00cd);
+
+    // Rejects 4 KiB-only alignment, partial 64 KiB backing, zero sysmem, and out-of-range.
+    assert!(big_page_leaf(LocalVideo, 0x1000_0000..0x1002_0000, 0x1000_1000, ReadWrite, 6).is_none());
+    assert!(big_page_leaf(LocalVideo, 0x1000_0000..0x1000_f000, 0x1000_0000, ReadWrite, 6).is_none());
+    assert!(big_page_leaf(CoherentSystem, 0..BIG_PAGE_BYTES, 0, ReadWrite, 0).is_none());
+    assert!(big_page_leaf(LocalVideo, (1 << 37)..(1 << 37) + BIG_PAGE_BYTES, 1 << 37, ReadWrite, 0).is_none());
+    assert!(big_page_leaf(LocalVideo, (1 << 37) - BIG_PAGE_BYTES..(1 << 37), (1 << 37) - BIG_PAGE_BYTES, ReadWrite, 0).is_some());
+}

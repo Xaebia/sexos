@@ -12,15 +12,18 @@ use crate::{pramin, program_slot::ProgramSlot, pte, Error, Mmio};
 use core::ops::Range;
 
 pub const CHUNK: u64 = 0x1_0000;
-pub const MAX_CHUNKS: usize = 16384;
+/// Maximum 64 KiB chunks tracked by one [`ProgramVram`] pool: 65,536 × 64 KiB = 4 GiB.
+pub const MAX_CHUNKS: usize = 65536;
+const OWNER_BYTES: usize = MAX_CHUNKS / 2;
 const PAGE: u64 = 4096;
 const FREE: u8 = 0;
 
 pub struct ProgramVram {
     base: u64,
     chunks: usize,
-    /// 0 = free, otherwise program slot index + 1.
-    owner: [u8; MAX_CHUNKS],
+    /// 4-bit nibble per chunk: 0 = free, otherwise `slot.index() + 1` (1..=8).
+    /// Packing two chunks per byte tracks up to 4 GiB in 32 KiB with no heap.
+    owner: [u8; OWNER_BYTES],
 }
 
 /// Chunks taken for a program, not yet cleared: cannot be mapped.
@@ -40,12 +43,31 @@ impl ProgramVram {
             || bytes / CHUNK > MAX_CHUNKS as u64 || pool.end > 1 << 37 {
             return Err(Error::Gsp("invalid program VRAM pool"));
         }
-        Ok(Self { base: pool.start, chunks: (bytes / CHUNK) as usize, owner: [FREE; MAX_CHUNKS] })
+        Ok(Self { base: pool.start, chunks: (bytes / CHUNK) as usize, owner: [FREE; OWNER_BYTES] })
+    }
+
+    #[inline]
+    fn owner_at(&self, index: usize) -> u8 {
+        let byte = self.owner[index >> 1];
+        if index & 1 == 0 { byte & 0x0f } else { byte >> 4 }
+    }
+
+    #[inline]
+    fn set_owner(&mut self, index: usize, tag: u8) {
+        debug_assert!(tag <= 0x0f);
+        let byte = &mut self.owner[index >> 1];
+        if index & 1 == 0 {
+            *byte = (*byte & 0xf0) | (tag & 0x0f);
+        } else {
+            *byte = (*byte & 0x0f) | ((tag & 0x0f) << 4);
+        }
     }
 
     pub fn pool(&self) -> Range<u64> { self.base..self.base + self.chunks as u64 * CHUNK }
 
-    pub fn free_chunks(&self) -> usize { self.owner[..self.chunks].iter().filter(|&&o| o == FREE).count() }
+    pub fn free_chunks(&self) -> usize {
+        (0..self.chunks).filter(|&i| self.owner_at(i) == FREE).count()
+    }
 
     pub fn total_bytes(&self) -> u64 { self.chunks as u64 * CHUNK }
 
@@ -62,8 +84,11 @@ impl ProgramVram {
         if end > self.chunks { return 0; }
         let tag = slot.index() + 1;
         let mut freed = 0;
-        for owner in &mut self.owner[first..end] {
-            if *owner == tag { *owner = FREE; freed += 1; }
+        for index in first..end {
+            if self.owner_at(index) == tag {
+                self.set_owner(index, FREE);
+                freed += 1;
+            }
         }
         freed
     }
@@ -76,10 +101,13 @@ impl ProgramVram {
         let need = bytes.div_ceil(CHUNK) as usize;
         let mut run = 0;
         for index in 0..self.chunks {
-            run = if self.owner[index] == FREE { run + 1 } else { 0 };
+            run = if self.owner_at(index) == FREE { run + 1 } else { 0 };
             if run == need {
                 let first = index + 1 - need;
-                self.owner[first..=index].fill(slot.index() + 1);
+                let tag = slot.index() + 1;
+                for i in first..=index {
+                    self.set_owner(i, tag);
+                }
                 return Ok(Dirty { addr: self.base + first as u64 * CHUNK, bytes: need as u64 * CHUNK, slot });
             }
         }
@@ -89,9 +117,13 @@ impl ProgramVram {
     /// Return every chunk of a program whose channel is verified stopped and
     /// whose mappings are gone. Contents stay until the next owner's clear.
     pub fn free_program(&mut self, slot: ProgramSlot) -> usize {
+        let tag = slot.index() + 1;
         let mut freed = 0;
-        for owner in &mut self.owner[..self.chunks] {
-            if *owner == slot.index() + 1 { *owner = FREE; freed += 1; }
+        for index in 0..self.chunks {
+            if self.owner_at(index) == tag {
+                self.set_owner(index, FREE);
+                freed += 1;
+            }
         }
         freed
     }
@@ -165,5 +197,37 @@ mod tests {
         assert_eq!(alloc.leaf(1).unwrap() - first, 1 << 8, "ADDRESS_VID holds PA[36:12] at bit 8");
         assert_eq!(first & 1, 1);
         assert!(alloc.leaf(16).is_none());
+    }
+
+    #[test]
+    fn supports_2gib_and_4gib_pools_with_nibble_packed_slots() {
+        const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+        const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+        assert_eq!(MAX_CHUNKS as u64 * CHUNK, FOUR_GIB);
+
+        // 2 GiB pool test.
+        let base = 0x1000_0000u64;
+        let mut vram2 = ProgramVram::new(base..base + TWO_GIB).unwrap();
+        assert_eq!(vram2.total_bytes(), TWO_GIB);
+        let big = vram2.alloc(slot(7), TWO_GIB - CHUNK).unwrap();
+        let tail = vram2.alloc(slot(0), CHUNK).unwrap();
+        assert_eq!(tail.extent().start, base + TWO_GIB - CHUNK);
+        assert_eq!(vram2.free_chunks(), 0);
+        // Freeing slot(0) does not disturb slot(7) in the adjacent nibble.
+        assert_eq!(vram2.free_program(slot(0)), 1);
+        assert_eq!(vram2.used_bytes(), TWO_GIB - CHUNK);
+        drop((big, tail));
+
+        // 4 GiB pool test.
+        let mut vram4 = ProgramVram::new(base..base + FOUR_GIB).unwrap();
+        assert_eq!(vram4.total_bytes(), FOUR_GIB);
+        let a = vram4.alloc(slot(1), TWO_GIB).unwrap();
+        let b = vram4.alloc(slot(6), TWO_GIB).unwrap();
+        assert_eq!(a.extent(), base..base + TWO_GIB);
+        assert_eq!(b.extent(), base + TWO_GIB..base + FOUR_GIB);
+        assert_eq!(vram4.free_chunks(), 0);
+        assert_eq!(vram4.free_extent(slot(6), base + TWO_GIB, TWO_GIB), 32768);
+        assert_eq!(vram4.free_chunks(), 32768);
+        drop((a, b));
     }
 }
