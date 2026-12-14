@@ -64,6 +64,34 @@ pub fn program_leaf(
     Some(word | (u64::from(kind) << 56))
 }
 
+/// GA104 big-page size (64 KiB, `gp100_vmm_desc_16`).
+pub const BIG_PAGE_BYTES: u64 = 65536;
+
+/// Encode one unprivileged 64 KiB big-page leaf with an explicit 8-bit PTE
+/// kind (bits 63:56). GP100/TU102/GA104 MMU VER2 uses the same 64-bit PTE word
+/// layout for 64 KiB leaves as 4 KiB leaves, requiring 64 KiB alignment (so
+/// `ADDRESS[11:8]` is zero) and full 64 KiB containment inside `owned`.
+pub fn big_page_leaf(
+    aperture: Aperture,
+    owned: Range<u64>,
+    page: u64,
+    access: Access,
+    kind: u8,
+) -> Option<u64> {
+    let end = page.checked_add(BIG_PAGE_BYTES)?;
+    if page % BIG_PAGE_BYTES != 0 || page < owned.start || end > owned.end {
+        return None;
+    }
+    let limit = match aperture {
+        Aperture::CoherentSystem => 1 << 47,
+        Aperture::LocalVideo => 1 << 37,
+    };
+    if end > limit {
+        return None;
+    }
+    program_leaf(aperture, owned, page, access, kind)
+}
+
 /// GP100 local-video leaf for Nouveau R535 GR context buffers. Nouveau maps
 /// these with `.priv = 1`, optional `.ro`, pitch kind, and no atomic-disable
 /// bit. Keep this distinct from the CE copy-buffer leaf above.

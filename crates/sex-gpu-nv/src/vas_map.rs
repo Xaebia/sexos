@@ -40,8 +40,19 @@ pub const MAX_MAPPINGS: usize = 512;
 pub const MAX_SPARSE: usize = 64;
 
 const MAX_DYNAMIC_PD0: usize = 16;
-const MAX_DYNAMIC_LEAVES: usize = 256;
+/// 2048 × 2 MiB leaf tables = 4 GiB of dynamically mapped GPU VA.
+const MAX_DYNAMIC_LEAVES: usize = 2048;
 const PAGES_PER_CHUNK: usize = (CHUNK / PAGE) as usize;
+const PAGES_PER_WINDOW: u64 = WINDOW / PAGE;
+
+fn window_batch_len(va: u64, remaining: u64) -> usize {
+    let page_in_win = (va % WINDOW) / PAGE;
+    let mut max_in_win = PAGES_PER_WINDOW - page_in_win;
+    if (LEGACY_BIND_START..LEGACY_BIND_END).contains(&va) {
+        max_in_win = max_in_win.min((LEGACY_BIND_END - va) / PAGE);
+    }
+    remaining.min(max_in_win) as usize
+}
 
 /// True when `[va, va + bytes)` is non-empty, 4 KiB-aligned, and lies wholly
 /// inside one of the three managed NVK v3 VA regions.
@@ -432,7 +443,8 @@ pub struct DynamicVas {
     pool: Option<PageTablePool>,
     replay_pd1: Option<u64>,
     pd0s: [Option<Pd0Entry>; MAX_DYNAMIC_PD0],
-    leaves: [Option<LeafEntry>; MAX_DYNAMIC_LEAVES],
+    leaves: [LeafEntry; MAX_DYNAMIC_LEAVES],
+    leaves_len: usize,
 }
 
 impl DynamicVas {
@@ -443,7 +455,8 @@ impl DynamicVas {
             pool,
             replay_pd1: None,
             pd0s: [None; MAX_DYNAMIC_PD0],
-            leaves: [None; MAX_DYNAMIC_LEAVES],
+            leaves: [LeafEntry { va_2m: 0, phys: 0 }; MAX_DYNAMIC_LEAVES],
+            leaves_len: 0,
         }
     }
 
@@ -481,7 +494,7 @@ impl DynamicVas {
             return Some(hit);
         }
         let va_2m = va & !(WINDOW - 1);
-        let entry = self.leaves.iter().flatten().find(|l| l.va_2m == va_2m)?;
+        let entry = self.leaves[..self.leaves_len].iter().find(|l| l.va_2m == va_2m)?;
         let pool_extent = self.pool.as_ref()?.pool_extent();
         let at = entry.phys + ((va % WINDOW) / PAGE) * 8;
         Some((at, pool_extent))
@@ -575,11 +588,9 @@ impl DynamicVas {
         };
 
         // 3. Allocate 2 MiB leaf table and link into PD0's small-table slot (high 8 bytes of dual PDE).
-        let leaf_slot = self
-            .leaves
-            .iter()
-            .position(Option::is_none)
-            .ok_or("leaves_full")?;
+        if self.leaves_len >= MAX_DYNAMIC_LEAVES {
+            return Err("leaves_full");
+        }
         let leaf_phys = unsafe {
             self.pool
                 .as_mut()
@@ -592,7 +603,8 @@ impl DynamicVas {
         let at = pd0_phys + pd0_idx * 16 + 8;
         unsafe { pramin::replace_entry(mmio, pool_extent.clone(), at, ptr) }
             .map_err(|_| "pramin_pd0")?;
-        self.leaves[leaf_slot] = Some(LeafEntry { va_2m, phys: leaf_phys });
+        self.leaves[self.leaves_len] = LeafEntry { va_2m, phys: leaf_phys };
+        self.leaves_len += 1;
         let pte_at = leaf_phys + ((va % WINDOW) / PAGE) * 8;
         Ok((pte_at, pool_extent))
     }
@@ -648,41 +660,58 @@ impl DynamicVas {
         owned: Range<u64>,
         kind: u8,
     ) -> Result<(), &'static str> {
+        let mut batch = [0u64; PAGES_PER_WINDOW as usize];
         let mut written = 0u64;
         let mut res = Ok(());
-        for i in 0..pages {
-            let page_va = va + i * PAGE;
-            let value = match pte::program_leaf(
-                aperture,
-                owned.clone(),
-                phys_start + i * PAGE,
-                Access::ReadWrite,
-                kind,
-            ) {
-                Some(v) => v,
-                None => {
-                    res = Err("leaf");
-                    break;
+        while written < pages {
+            let chunk_va = va + written * PAGE;
+            let count = window_batch_len(chunk_va, pages - written);
+            for j in 0..count {
+                let page_idx = written + j as u64;
+                match pte::program_leaf(
+                    aperture,
+                    owned.clone(),
+                    phys_start + page_idx * PAGE,
+                    Access::ReadWrite,
+                    kind,
+                ) {
+                    Some(v) => batch[j] = v,
+                    None => {
+                        res = Err("leaf");
+                        break;
+                    }
                 }
-            };
-            let (at, owned_vram) = match unsafe { self.ensure_leaf_entry(mmio, page_va) } {
+            }
+            if res.is_err() {
+                break;
+            }
+            let (base_at, owned_vram) = match unsafe { self.ensure_leaf_entry(mmio, chunk_va) } {
                 Ok(pair) => pair,
                 Err(e) => {
                     res = Err(e);
                     break;
                 }
             };
-            if unsafe { pramin::replace_entry(mmio, owned_vram, at, value) }.is_err() {
+            if unsafe { pramin::write_entries_batch(mmio, owned_vram, base_at, &batch[..count]) }
+                .is_err()
+            {
                 res = Err("pramin");
                 break;
             }
-            written += 1;
+            written += count as u64;
         }
-        if res.is_err() {
-            for i in 0..written {
-                if let Some((at, owned_vram)) = self.lookup_leaf_entry(va + i * PAGE) {
-                    let _ = unsafe { pramin::replace_entry(mmio, owned_vram, at, 0) };
+        if res.is_err() && written > 0 {
+            let zeros = [0u64; PAGES_PER_WINDOW as usize];
+            let mut cleared = 0u64;
+            while cleared < written {
+                let chunk_va = va + cleared * PAGE;
+                let count = window_batch_len(chunk_va, written - cleared);
+                if let Some((base_at, owned_vram)) = self.lookup_leaf_entry(chunk_va) {
+                    let _ = unsafe {
+                        pramin::write_entries_batch(mmio, owned_vram, base_at, &zeros[..count])
+                    };
                 }
+                cleared += count as u64;
             }
         }
         let flushed = unsafe { tlb::invalidate_new(mmio, clock, self.root, tlb::Aperture::LocalVram) };
@@ -703,13 +732,25 @@ impl DynamicVas {
         pages: u64,
         restore_sparse: impl Fn(u64) -> bool,
     ) -> Result<(), &'static str> {
+        let mut batch = [0u64; PAGES_PER_WINDOW as usize];
         let mut touched = false;
         let mut res = Ok(());
-        for i in 0..pages {
-            let page_va = va + i * PAGE;
-            let value = if restore_sparse(page_va) { pte::SPARSE_LEAF } else { 0 };
-            let target = if value != 0 {
-                match unsafe { self.ensure_leaf_entry(mmio, page_va) } {
+        let mut done = 0u64;
+        while done < pages {
+            let chunk_va = va + done * PAGE;
+            let count = window_batch_len(chunk_va, pages - done);
+            let mut any_sparse = false;
+            for j in 0..count {
+                let page_va = chunk_va + (j as u64) * PAGE;
+                if restore_sparse(page_va) {
+                    batch[j] = pte::SPARSE_LEAF;
+                    any_sparse = true;
+                } else {
+                    batch[j] = 0;
+                }
+            }
+            let target = if any_sparse {
+                match unsafe { self.ensure_leaf_entry(mmio, chunk_va) } {
                     Ok(pair) => Some(pair),
                     Err(e) => {
                         res = Err(e);
@@ -717,15 +758,18 @@ impl DynamicVas {
                     }
                 }
             } else {
-                self.lookup_leaf_entry(page_va)
+                self.lookup_leaf_entry(chunk_va)
             };
-            if let Some((at, owned_vram)) = target {
-                if unsafe { pramin::replace_entry(mmio, owned_vram, at, value) }.is_err() {
+            if let Some((base_at, owned_vram)) = target {
+                if unsafe { pramin::write_entries_batch(mmio, owned_vram, base_at, &batch[..count]) }
+                    .is_err()
+                {
                     res = Err("pramin");
                     break;
                 }
                 touched = true;
             }
+            done += count as u64;
         }
         if touched {
             let flushed =
@@ -753,31 +797,52 @@ impl DynamicVas {
         is_mapped: impl Fn(u64) -> bool,
     ) -> Result<(), &'static str> {
         let value = if on { pte::SPARSE_LEAF } else { 0 };
+        let batch = [value; PAGES_PER_WINDOW as usize];
         let mut touched = false;
         let mut res = Ok(());
-        for i in 0..pages {
-            let page_va = va + i * PAGE;
-            if is_mapped(page_va) {
-                continue;
-            }
-            let target = if on {
-                match unsafe { self.ensure_leaf_entry(mmio, page_va) } {
-                    Ok(pair) => Some(pair),
-                    Err(e) => {
-                        res = Err(e);
+        let mut done = 0u64;
+        while done < pages {
+            let chunk_va = va + done * PAGE;
+            let count = window_batch_len(chunk_va, pages - done);
+            let mut j = 0usize;
+            while j < count {
+                if is_mapped(chunk_va + (j as u64) * PAGE) {
+                    j += 1;
+                    continue;
+                }
+                let run_start = j;
+                while j < count && !is_mapped(chunk_va + (j as u64) * PAGE) {
+                    j += 1;
+                }
+                let run_va = chunk_va + (run_start as u64) * PAGE;
+                let run_len = j - run_start;
+                let target = if on {
+                    match unsafe { self.ensure_leaf_entry(mmio, run_va) } {
+                        Ok(pair) => Some(pair),
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                } else {
+                    self.lookup_leaf_entry(run_va)
+                };
+                if let Some((base_at, owned_vram)) = target {
+                    if unsafe {
+                        pramin::write_entries_batch(mmio, owned_vram, base_at, &batch[..run_len])
+                    }
+                    .is_err()
+                    {
+                        res = Err("pramin");
                         break;
                     }
+                    touched = true;
                 }
-            } else {
-                self.lookup_leaf_entry(page_va)
-            };
-            if let Some((at, owned_vram)) = target {
-                if unsafe { pramin::replace_entry(mmio, owned_vram, at, value) }.is_err() {
-                    res = Err("pramin");
-                    break;
-                }
-                touched = true;
             }
+            if res.is_err() {
+                break;
+            }
+            done += count as u64;
         }
         if touched {
             let flushed =
@@ -799,13 +864,14 @@ mod tests {
 
     struct FakeMmio {
         selector: u32,
+        selector_writes: usize,
         vram: BTreeMap<u64, u32>,
         tlb_flushes: u32,
     }
 
     impl FakeMmio {
         fn new() -> Self {
-            Self { selector: 0, vram: BTreeMap::new(), tlb_flushes: 0 }
+            Self { selector: 0, selector_writes: 0, vram: BTreeMap::new(), tlb_flushes: 0 }
         }
 
         fn read64(&self, addr: u64) -> u64 {
@@ -832,7 +898,10 @@ mod tests {
 
         fn write(&mut self, offset: u32, value: u32) {
             match offset {
-                0x001700 => self.selector = value,
+                0x001700 => {
+                    self.selector = value;
+                    self.selector_writes += 1;
+                }
                 0x700000..0x800000 => {
                     let addr = (u64::from(self.selector & 0x00ff_ffff) << 16)
                         + u64::from(offset - 0x700000);
@@ -948,5 +1017,59 @@ mod tests {
 
         // R535 reserved PD1[8] untouched.
         assert_eq!(*mmio.vram.get(&r535_pd1).unwrap(), 0xdead_beef);
+    }
+
+    #[test]
+    fn dynamic_vas_batches_pramin_selector_switches_across_multi_megabyte_vram_mappings() {
+        let local_base = 0x1000_0000u64;
+        let local = local_base..local_base + gr_vm::TABLE_PAGES as u64 * PAGE;
+        let root = local_base + gr_vm::ROOT_INDEX as u64 * PAGE;
+        let pool_vram = ProgramVram::new(0x2000_0000..0x2040_0000).unwrap();
+        let slot = ProgramSlot::new(1).unwrap();
+        let mut vas = DynamicVas::new(local, root, Some(PageTablePool::new(pool_vram, slot)));
+        let mut mmio = FakeMmio::new();
+        let mut clock = FakeClock(0);
+
+        // Map 4 MiB (1024 × 4 KiB pages) spanning two 2 MiB leaf tables.
+        let vram_backing = 0x3000_0000u64..0x3040_0000u64;
+        let va = VA_USABLE_START + 0x20_0000; // starts mid-way through first 2 MiB window
+        let pages = 1024u64;
+        // Wait: 0x20_0000 is aligned to 2 MiB! Start at +0x10_0000 so it crosses 3 leaf tables!
+        let va = va - 0x10_0000;
+        unsafe {
+            vas.map_vram(&mut mmio, &mut clock, va, pages, vram_backing.start, vram_backing.clone(), 6)
+        }
+        .unwrap();
+
+        // Initial map allocates 1 chunk (zero_range: 2 selector writes), 1 PD0 (2), 3 leaf PDEs (6),
+        // and 3 batched PTE writes (6) = 16 selector writes total for 1024 PTEs (vs >2048 unbatched!).
+        assert!(
+            mmio.selector_writes <= 24,
+            "expected batched selector writes, got {}",
+            mmio.selector_writes
+        );
+
+        // Verify first, middle (across window boundary), and last PTE landed with kind 6.
+        for idx in [0u64, 255, 256, 767, 768, 1023] {
+            let (pte_addr, _) = vas.lookup_leaf_entry(va + idx * PAGE).unwrap();
+            let expected = pte::program_leaf(
+                Aperture::LocalVideo,
+                vram_backing.clone(),
+                vram_backing.start + idx * PAGE,
+                Access::ReadWrite,
+                6,
+            )
+            .unwrap();
+            assert_eq!(mmio.read64(pte_addr), expected, "mismatch at page {idx}");
+        }
+
+        // Unmapping all 1024 pages takes only 3 PRAMIN batches (6 selector writes).
+        mmio.selector_writes = 0;
+        unsafe { vas.unmap_range(&mut mmio, &mut clock, va, pages, |_| false) }.unwrap();
+        assert_eq!(mmio.selector_writes, 6);
+        for idx in [0u64, 256, 1023] {
+            let (pte_addr, _) = vas.lookup_leaf_entry(va + idx * PAGE).unwrap();
+            assert_eq!(mmio.read64(pte_addr), 0);
+        }
     }
 }

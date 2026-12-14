@@ -8,6 +8,9 @@ use core::ops::Range;
 use crate::pte::Aperture;
 
 pub const WINDOW_BYTES: u64 = 0x2000_0000;
+/// Size and alignment of a GP100/TU102/GA104 64 KiB big-page leaf table
+/// covering one 2 MiB PD0 Dual-PDE slot (32 entries × 8 bytes).
+pub const BIG_TABLE_BYTES: u64 = 256;
 const PAGE: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +96,60 @@ pub(crate) fn install_small_table(
     // Low word describes the big-page table, high word the small-page table.
     pair[8..].copy_from_slice(&small.to_le_bytes());
     Some(())
+}
+
+/// Populate an empty dual PDE's big-page (64 KiB) slot in an unpublished,
+/// zero-initialized PD0 image. The caller supplies the VA base represented by
+/// this directory and the pinned VRAM allocation containing its initialized
+/// 256-byte big-page table (32 × 64 KiB PTEs covering one 2 MiB slot).
+/// Layout follows Nouveau `gp100_vmm_pd0_pde` and `gp100_vmm_desc_16`.
+pub fn install_fresh_big_table(
+    directory: &mut [u8; 4096],
+    directory_va: u64,
+    table_va: u64,
+    owned_vram: Range<u64>,
+    table_address: u64,
+) -> Option<()> {
+    install_big_table(directory, directory_va, table_va, owned_vram, table_address, Aperture::LocalVideo)
+}
+
+pub(crate) fn install_big_table(
+    directory: &mut [u8; 4096], directory_va: u64, table_va: u64,
+    backing: Range<u64>, table_address: u64, aperture: Aperture,
+) -> Option<()> {
+    const TABLE_SPAN: u64 = 1 << 21;
+    if directory_va % WINDOW_BYTES != 0 || directory_va >= 1 << 49 || table_va % TABLE_SPAN != 0 {
+        return None;
+    }
+    let big = big_table_pointer(backing, table_address, aperture)?;
+    let relative = table_va.checked_sub(directory_va)?;
+    if relative >= WINDOW_BYTES {
+        return None;
+    }
+    let offset = (relative / TABLE_SPAN) as usize * 16;
+    let pair = &mut directory[offset..offset + 16];
+    if pair[..8].iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    // Low word describes the big-page table, high word the small-page table.
+    pair[..8].copy_from_slice(&big.to_le_bytes());
+    Some(())
+}
+
+/// Encode a GP100/TU102/GA104 Dual-PDE big-page table pointer word for a
+/// 256-byte-aligned 64 KiB page-table allocation inside `backing`.
+/// `ADDRESS_BIG` holds `PA[39:8]` in bits `[35:4]`, i.e. `address >> 4`.
+pub fn big_table_pointer(backing: Range<u64>, address: u64, aperture: Aperture) -> Option<u64> {
+    let end = address.checked_add(BIG_TABLE_BYTES)?;
+    if address % BIG_TABLE_BYTES != 0 || address < backing.start || end > backing.end {
+        return None;
+    }
+    let flags = match aperture {
+        Aperture::LocalVideo if end <= 1 << 37 => 1 << 1,
+        Aperture::CoherentSystem if address != 0 && end <= 1 << 47 => (2 << 1) | (1 << 3),
+        _ => return None,
+    };
+    Some((address >> 4) | flags)
 }
 
 /// Encode a GP100/TU102 directory or small-table pointer word for a 4 KiB
