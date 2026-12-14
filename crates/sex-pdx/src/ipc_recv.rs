@@ -225,13 +225,12 @@ pub fn retry_on_peer_restart<T, E>(
     timeout_ticks: u64,
     attempt: impl FnMut() -> AttemptOutcome<T, E>,
 ) -> Result<T, ReconnectError<E>> {
-    let mut backoff = crate::backoff::Backoff::new();
     retry_on_peer_restart_with(
         max_retries,
         timeout_ticks,
         || crate::crash_log::peer_state(slot),
         crate::get_ticks,
-        || backoff.step(),
+        crate::sys_yield,
         attempt,
     )
 }
