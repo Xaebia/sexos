@@ -1269,7 +1269,7 @@ pub mod sexos {
             AppEvent::KeyUp(k) => Event::KeyUp(Key { code: k.code, shift: k.shift, control: k.control, text: None }),
             AppEvent::Drop { kind, x, y } => Event::Drop { kind, x, y },
             AppEvent::DragEnded { target } => Event::DragEnded { target },
-            AppEvent::Hidden(_) | AppEvent::Shown => return None,
+            AppEvent::Menu(_) | AppEvent::Hidden(_) | AppEvent::Shown => return None,
         })
     }
 

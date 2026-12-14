@@ -4,11 +4,12 @@
 
 The archive unpacks (with `sexbuild unpack`) to:
 
-  sexos/      a small workspace: apps/selfhello, a pruned Cargo.lock, vendor/ (every
+  sexos/      a small workspace: apps/selfhello, apps/selfstd and the path crates the
+              latter names (crates/sex-std and all it reaches), a pruned Cargo.lock, vendor/ (every
               crates.io package of the lock, from `cargo vendor`) and
               .cargo/config.toml that replaces crates.io with vendor/, offline
   sysroot/    lib/rustlib/x86_64-sex-std: target.json, std built here from the pinned
-              source with the same overlay as every std program, and sexrt.o
+              source with the same overlay as every std program, and libsexrt.a
   tmp/ home/  the tools' scratch folder and cargo's home (home/.cargo/config.toml
               names the same sources by full path)
 
@@ -20,12 +21,15 @@ The target description on SexOS differs from x86_64-sex-std.json in four fields:
   refuses a shared object with static-model thread-locals). std here is built for
   that description, so one std serves programs and macros; for a program the linker
   relaxes those thread-local accesses;
-- `pre-link-objects`: every executable links sexrt.o from the sysroot. That object is
-  crates/sex-std and all it depends on (the program entry and the `sys_*` calls std
-  makes), linked into one relocatable file. On other systems a program names sex-std
-  as a dependency; a build script or a ported program does not, and on SexOS it must
-  still start. Shared objects (procedural macros) do not get it: they take `sys_*`
-  from the compiler that loads them.
+- `post-link-objects`: every executable is offered libsexrt.a from the sysroot, last
+  on the linker's line. Its one member is crates/sex-std and all it depends on (the
+  program entry and the `sys_*` calls std makes), linked into one relocatable file.
+  A build script or a ported program names no sex-std, so the linker takes that
+  member to answer `_start` and `sys_*`, and the program starts. A program that does
+  name sex-std (most of this tree's own) has already answered them with the crate it
+  compiled, so the linker leaves the archive alone and there is one runtime, not two.
+  Shared objects (procedural macros) do not get it: they take `sys_*` from the
+  compiler that loads them.
 """
 
 import argparse
@@ -41,17 +45,47 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = "x86_64-sex-std"
-APP = "apps/selfhello"
-RUNTIME = "sexrt.o"
+APPS = {"apps/selfhello": "scripts/selfbuild/selfhello", "apps/selfstd": "scripts/selfbuild/selfstd"}
+RUNTIME_CRATE = "crates/sex-std"
+RUNTIME = "libsexrt.a"
 INCLUDED = re.compile(r'include(?:_bytes|_str)?!\(\s*"([^"]+)"')
 
 
 def native_target() -> dict:
     spec = json.loads((ROOT / f"{TARGET}.json").read_text())
     spec.update({"linker": "wild", "dynamic-linking": True, "tls-model": "global-dynamic"})
-    spec["pre-link-objects"] = {kind: [RUNTIME] for kind in
+    spec["post-link-objects"] = {kind: [RUNTIME] for kind in
                                 ("dynamic-nopic-exe", "dynamic-pic-exe", "static-nopic-exe", "static-pic-exe")}
     return spec
+
+
+def path_closure(start: Path) -> list[Path]:
+    """`start` and every crate it reaches by `path =`, as checkout-relative folders."""
+    seen: dict[Path, None] = {}
+
+    def walk(folder: Path) -> None:
+        folder = folder.resolve()
+        if folder in seen:
+            return
+        seen[folder] = None
+        manifest = tomllib.loads((folder / "Cargo.toml").read_text())
+        tables = [manifest]
+        tables += list(manifest.get("target", {}).values())
+        for table in tables:
+            for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
+                for value in table.get(kind, {}).values():
+                    if isinstance(value, dict) and "path" in value:
+                        walk(folder / value["path"])
+
+    walk(start)
+    return [folder.relative_to(ROOT) for folder in seen]
+
+
+def tracked(folder: Path) -> list[Path]:
+    out = subprocess.run(
+        ["git", "ls-files", "-z", "--", str(folder)], cwd=ROOT, check=True, capture_output=True
+    ).stdout
+    return [Path(name) for name in out.decode().split("\0") if name]
 
 
 def run(command: list[str], **kwargs) -> None:
@@ -67,12 +101,28 @@ def toolchain_env() -> dict:
 
 
 def make_workspace(tree: Path) -> None:
-    shutil.copytree(ROOT / "scripts/selfbuild/selfhello", tree / APP)
+    # The crates selfstd names by path: sex-std and all it reaches in this checkout.
+    for crate in path_closure(ROOT / RUNTIME_CRATE):
+        for name in tracked(crate):
+            target = tree / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, target)
+    # Files a crate includes from outside its own folder (fonts, tables).
+    for source in sorted(tree.rglob("*.rs")):
+        folder = (ROOT / source.relative_to(tree)).parent
+        for name in INCLUDED.findall(source.read_text(errors="replace")):
+            wanted = Path(os.path.normpath(folder / name))
+            if wanted.is_file() and wanted.is_relative_to(ROOT):
+                target = tree / wanted.relative_to(ROOT)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(wanted, target)
+    for place, source in APPS.items():
+        shutil.copytree(ROOT / source, tree / place)
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())
     licence = workspace["workspace"]["package"]["license"]
     (tree / "Cargo.toml").write_text(
         "# Written by scripts/selfbuild/stage_program_tree.py.\n"
-        f'[workspace]\nresolver = "2"\nmembers = ["{APP}"]\n\n'
+        f'[workspace]\nresolver = "2"\nmembers = [{", ".join(json.dumps(place) for place in APPS)}]\n\n'
         f'[workspace.package]\nlicense = "{licence}"\n\n'
         '[profile.release]\npanic = "abort"\n'
     )
@@ -155,7 +205,7 @@ def make_sysroot(sysroot: Path, work: Path) -> None:
     (runtime / "src").mkdir(parents=True)
     (runtime / "Cargo.toml").write_text(
         '[package]\nname = "runtime-build"\nversion = "0.0.0"\nedition = "2021"\n\n[workspace]\n\n'
-        f'[dependencies]\nsex-std = {{ path = "{ROOT / "crates/sex-std"}" }}\n\n'
+        f'[dependencies]\nsex-std = {{ path = "{ROOT / RUNTIME_CRATE}" }}\n\n'
         '[profile.release]\npanic = "abort"\n'
     )
     (runtime / "src/lib.rs").write_text("pub use sex_std as _;\n")
@@ -183,8 +233,11 @@ def make_sysroot(sysroot: Path, work: Path) -> None:
     lld = Path(sysroot_host) / "lib/rustlib" / triple / "bin/rust-lld"
     response = work / "runtime-objects.rsp"
     response.write_text("\n".join(objects) + "\n")
-    run([str(lld), "-flavor", "gnu", "-r", "-o", str(libs / RUNTIME), f"@{response}"])
-    symbols = subprocess.run(["llvm-nm", "--defined-only", str(libs / RUNTIME)], check=True, capture_output=True,
+    whole = work / "sexrt.o"
+    run([str(lld), "-flavor", "gnu", "-r", "-o", str(whole), f"@{response}"])
+    # One member, so the linker takes the whole runtime or none of it.
+    run(["llvm-ar", "rcs", str(libs / RUNTIME), str(whole)])
+    symbols = subprocess.run(["llvm-nm", "--defined-only", str(whole)], check=True, capture_output=True,
                              text=True).stdout
     if not re.search(r"\bT _start$", symbols, re.M) or not re.search(r"\bT sys_write$", symbols, re.M):
         raise SystemExit(f"{RUNTIME} lacks the program entry or the std calls")

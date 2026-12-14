@@ -13,7 +13,12 @@ Two of the crates are procedural macros (const_fn, rustversion): rustc builds ea
 a shared object, wild links it, and rustc loads it with sex_std::dl. Build scripts
 (generic-array's, typenum's, const_fn's, which itself runs rustc) are linked and run as
 child programs; like the program, they name no SexOS crate and get the runtime from the
-sysroot (sexrt.o). sexbuild is the parent of it all, so every tool shares one folder,
+sysroot (libsexrt.a). A second program, selfstd, names sex-std itself and is staged in
+the same workspace (cargo resolves it and its path crates offline), but is not built
+here yet: sex-std's crates use inline assembly, which the native compiler's Cranelift
+backend hands to an assembler, and SexOS has none wired up yet (it panics in
+rustc_codegen_cranelift global_asm.rs, first QEMU run of 2026-12-11). Linux builds it
+with the host linker and the same sysroot in the rehearsal. sexbuild is the parent of it all, so every tool shares one folder,
 /data/sexbuild, which each of them sees as `/`.
 
 A second build must find everything fresh. The program is then read back from the
@@ -44,7 +49,7 @@ from quil_autosave_gate import boot  # noqa: E402
 
 HOME = "/data/sexbuild"
 PROGRAM = "/sexos/target/x86_64-sex-std/release/selfhello"
-BUILD = "run sexbuild run cargo build --offline --release --target x86_64-sex-std --manifest-path /sexos/Cargo.toml"
+BUILD = "run sexbuild run cargo build --offline --release --target x86_64-sex-std --manifest-path /sexos/Cargo.toml -p selfhello"
 EXPECTED = "selfhello: built=1 by=1 on=1 sexos=2 args=3 macros=macro42 array=4 find=Some(6) roundtrip=true"
 
 

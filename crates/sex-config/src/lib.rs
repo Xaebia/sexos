@@ -23,6 +23,14 @@ pub mod secret;
 pub mod account;
 pub mod trousseau;
 pub mod keychain;
+pub mod shared_arena;
+
+pub use shared_arena::{
+    ArenaError, ArenaReadError, BatchRead, ConfigArenaHeader, ConfigPublishGuard,
+    ConfigSnapshotPage, NotifyDispatch, PublishReceipt, SharedConfigArena, SharedConfigView,
+    CONFIG_ARENA_MAGIC, CONFIG_ARENA_VERSION, PKRU_AD_BIT, PKRU_NO_ACCESS_BITS, PKRU_RO_BITS,
+    PKRU_RW_BITS, PKRU_WD_BIT, PKU_DEFAULT_CONFIG_KEY, SNAPSHOT_PAGE_SIZE, SYS_NOTIFY_SYSCALL,
+};
 
 /// What values a key takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

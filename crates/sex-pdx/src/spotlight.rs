@@ -905,6 +905,33 @@ pub const CATALOG: [SpotlightApp; 61] = [
 ];
 
 pub const CATALOG_LEN: usize = CATALOG.len();
+// The absent mask is one word, a bit per catalog entry.
+const _: () = assert!(CATALOG_LEN <= 64);
+/// Catalog entries asked about in one `config::PRESENT` request.
+pub const PRESENT_CHUNK: usize = 32;
+/// Catalog entries (a bit each, by place) whose program this machine does not have.
+/// Files tells Shell (`config::PRESENT`), Shell tells Display with every
+/// `OP_SPOTLIGHT`, and `filter_catalog` leaves them out on both sides, so what is
+/// drawn and what a click hits stay the same list.
+static ABSENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub fn absent() -> u64 { ABSENT.load(core::sync::atomic::Ordering::Relaxed) }
+/// True when the mask changed.
+pub fn set_absent(mask: u64) -> bool {
+    let mask = mask & absent_possible();
+    ABSENT.swap(mask, core::sync::atomic::Ordering::Relaxed) != mask
+}
+/// The program a catalog entry cannot do without: tiles with a built-in fallback
+/// (Files, Settings, the terminal, ...) and commands always show.
+pub const fn needed_program(index: usize) -> Option<&'static str> {
+    if index >= CATALOG_LEN { return None; }
+    match CATALOG[index].target { LaunchTarget::Program(name) => Some(name), _ => None }
+}
+/// Every bit `set_absent` may hold: entries that need a program.
+pub const fn absent_possible() -> u64 {
+    let (mut mask, mut i) = (0u64, 0);
+    while i < CATALOG_LEN { if needed_program(i).is_some() { mask |= 1 << i; } i += 1; }
+    mask
+}
 
 /// Fixed-capacity ASCII search query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1069,6 +1096,10 @@ fn score_text(query: &str, text: &str) -> Option<u32> {
 /// Filter and rank `CATALOG` indices by `category` and live `query`.
 /// Returns `(indices, count)` in best-match order (preserving catalog order on ties).
 pub fn filter_catalog(category: Category, query: &str) -> ([usize; CATALOG_LEN], usize) {
+    filter_catalog_without(category, query, absent())
+}
+/// `filter_catalog` for a given absent mask (a bit per catalog entry to leave out).
+pub fn filter_catalog_without(category: Category, query: &str, absent: u64) -> ([usize; CATALOG_LEN], usize) {
     let mut out = [0usize; CATALOG_LEN];
     let mut scores = [0u32; CATALOG_LEN];
     let mut n = 0usize;
@@ -1077,7 +1108,7 @@ pub fn filter_catalog(category: Category, query: &str) -> ([usize; CATALOG_LEN],
     let has_alias = !trimmed.is_empty() && !canonical.eq_ignore_ascii_case(trimmed);
 
     for (idx, app) in CATALOG.iter().enumerate() {
-        if category != Category::All && app.category != category {
+        if absent >> idx & 1 == 1 || (category != Category::All && app.category != category) {
             continue;
         }
         let s = if trimmed.is_empty() {

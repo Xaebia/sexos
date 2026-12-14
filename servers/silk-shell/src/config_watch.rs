@@ -17,7 +17,7 @@ const POLL_TICKS: u64 = 500;
 const QUEUE: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Asked { Nothing, Generation, Next, Set, Program }
+enum Asked { Nothing, Generation, Next, Set, Program, Present }
 /// Program rows whose program the Shell still has to ask Files about.
 const ROWS: usize = 8;
 
@@ -57,13 +57,17 @@ struct Watch {
     /// Rows just bound to a run, to ask Files which program it is (`c::PROGRAM`).
     rows: [u32; ROWS],
     row_count: usize,
+    /// Halves of the launcher's catalog still to ask Files about (`c::PRESENT`), a bit each.
+    present_owed: u8,
+    /// Launcher entries whose program Files said this machine lacks.
+    absent: u64,
 }
 
 static mut WATCH: Watch = Watch {
     copy: Config::new(), seen: None, target: 0, asked: Asked::Nothing, asked_at: 0, last_poll: 0,
     queue: [(0, 0); QUEUE], queued: 0, look_owed: false, motion_owed: false, scale_target: None, scale_prev: 0,
     zone_owed: false, volume_owed: false, mute_owed: false, time_owed: false, pointer_owed: false, pointer_at: 0,
-    walked: false, rows: [0; ROWS], row_count: 0,
+    walked: false, rows: [0; ROWS], row_count: 0, present_owed: 0, absent: 0,
 };
 
 fn watch() -> &'static mut Watch { unsafe { &mut *core::ptr::addr_of_mut!(WATCH) } }
@@ -103,6 +107,12 @@ pub fn ask_program(row: u32) {
     poll();
 }
 
+/// Ask Files again which launcher programs this machine has: after each program start
+/// (Files works it out then) and each time the launcher opens. Files answers from memory.
+pub fn ask_present() {
+    watch().present_owed = (1 << sex_pdx::spotlight::CATALOG_LEN.div_ceil(sex_pdx::spotlight::PRESENT_CHUNK)) - 1;
+}
+
 fn ask(w: &mut Watch, asked: Asked, verb: u8, key: u16, arg1: u64) {
     let (status, _) = sex_pdx::pdx_call(sex_pdx::program_store::SHELL_ROUTE_SLOT, c::OP, c::request(verb, key), arg1, 0);
     if status == 0 { w.asked = asked; w.asked_at = sex_pdx::get_ticks(); }
@@ -134,6 +144,11 @@ pub fn poll() {
     if w.row_count > 0 {
         let row = w.rows[0];
         ask(w, Asked::Program, c::PROGRAM, row as u16, 0);
+        return;
+    }
+    // Never while a program start waits on Files: Files keeps one unsent reply per caller.
+    if w.present_owed != 0 && !unsafe { crate::PROGRAM_READING } {
+        ask(w, Asked::Present, c::PRESENT, w.present_owed.trailing_zeros() as u16, 0);
         return;
     }
     if now.saturating_sub(w.last_poll) < POLL_TICKS { return; }
@@ -169,6 +184,9 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
                 // person's (the Shell restarted), so show the look once.
                 if !w.walked {
                     w.look_owed = true;
+                    // Once per start, with the desktop up: the memory still free, for the
+                    // editions' memory report (scripts/ram_sizes_gate.py).
+                    sex_pdx::serial_record!("[shell.desktop.memory] free_pages={}", sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages));
                     if w.copy.value(id::ANIMATIONS) == 0 { w.motion_owed = true; }
                     if w.copy.value(id::MUTE) != 0 { w.mute_owed = true; }
                     if w.copy.value(id::SCALE) != 0 { request_scale(w); }
@@ -184,6 +202,20 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
         Asked::Program => {
             if w.row_count > 0 && w.rows[0] as u16 == r.key { w.rows.copy_within(1..w.row_count, 0); w.row_count -= 1; }
             crate::program_notify::learned(r.key as u32, if r.status == c::OK { r.value } else { -1 });
+        }
+        Asked::Present => {
+            let chunk = r.key as usize;
+            if chunk >= 2 { return true; }
+            w.present_owed &= !(1 << chunk);
+            // An older Files refuses the question: every tile stays.
+            if r.status == c::OK {
+                let shift = chunk * sex_pdx::spotlight::PRESENT_CHUNK;
+                w.absent = w.absent & !(0xFFFF_FFFFu64 << shift) | (r.value as u32 as u64) << shift;
+            }
+            if w.present_owed == 0 && sex_pdx::spotlight::set_absent(w.absent) {
+                sex_pdx::serial_record!("[shell.launcher.present] absent={:#x} hidden={}", sex_pdx::spotlight::absent(), sex_pdx::spotlight::absent().count_ones());
+                unsafe { crate::spotlight_glue::catalog_changed(); }
+            }
         }
         Asked::Set => {
             sex_pdx::serial_record!("[shell.config.saved] key={} value={} status={}", r.key, r.value, r.status);
