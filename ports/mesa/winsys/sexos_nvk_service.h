@@ -50,12 +50,12 @@ struct sexos_nvk_service {
    void (*kick)(void *user, const struct sexos_nvk3_status *status);
    void (*yield)(void *user);
    uint64_t (*gpu_timestamp)(void *user);
+   struct sexos_nvk_mem_port mem;
+   void *user;
    /* Optional GDDR6 DEVICE_LOCAL VRAM allocator (contract v3.1). */
    enum sexos_nvk_status (*vram_alloc)(void *user, uint64_t bytes, uint64_t *handle);
    enum sexos_nvk_status (*vram_free)(void *user, uint64_t handle);
    uint64_t (*vram_used)(void *user);
-   struct sexos_nvk_mem_port mem;
-   void *user;
 };
 
 /* The platform's service, or NULL when this system has no NVK service. */
