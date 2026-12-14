@@ -40,6 +40,7 @@ PINS = (
     ('timed', 'servers/sexnet/src/main.rs', '28489b45c466eb552704e842c8231609a4902cc2c9782b305edbb9707383969d'),  # O(1) lifecycle owner lookup, cached region VA, and shared tick timestamp (two-tick fallback envelope unchanged), 2026-12-07
 
     ('timed', 'servers/sexnet/src/main.rs', 'fb66778aeb3572287571b4639a30f57eb7ce0c168ae9f00472e5dcef7ca531df'),  # Wi-Fi MSI-X/MSI interrupt arming and 64-tick idle sleep (two-tick fallback envelope unchanged), 2026-12-07
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:78a35f4a942c453576b5e45199845011d307fd13357705673622489d1dca331f'),  # syscall_entry 3-tier register fastpath + in-place SyscallRegs + plain static TICKS (no wait-path change), 2026-12-14
 
     ('acpi', '13b46d9af778b297818672a6dcc818fd3a58972494a8e3010e9719b8b388eba2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # AMD s2idle (#1163) merged with dGPU lease handover; wait loop unchanged, 2026-12-06
 

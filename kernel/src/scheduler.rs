@@ -1550,30 +1550,22 @@ pub unsafe fn yield_and_switch(regs_ptr: *const crate::interrupts::SyscallRegs) 
     let current = sched.current_task.load(Ordering::Acquire);
     if !current.is_null() {
         let ctx = &mut (*current).context;
+        let regs = &*regs_ptr;
         let base = regs_ptr as u64 + 72u64;
-
-        let saved_r15   = *(base.wrapping_add(0)   as *const u64);
-        let saved_r14   = *(base.wrapping_add(8)   as *const u64);
-        let saved_r13   = *(base.wrapping_add(16)  as *const u64);
-        let saved_r12   = *(base.wrapping_add(24)  as *const u64);
-        let saved_rbx   = *(base.wrapping_add(32)  as *const u64);
-        let saved_rbp   = *(base.wrapping_add(40)  as *const u64);
-        let saved_pkru  = *(base.wrapping_add(48)  as *const u64);
-        let saved_r9    = *(base.wrapping_add(56)  as *const u64);
-        let saved_r8    = *(base.wrapping_add(64)  as *const u64);
-        let saved_r10   = *(base.wrapping_add(72)  as *const u64);
-        let saved_rdx   = *(base.wrapping_add(80)  as *const u64);
-        let saved_rsi   = *(base.wrapping_add(88)  as *const u64);
-        let saved_rdi   = *(base.wrapping_add(96)  as *const u64);
-        let saved_rax   = (*regs_ptr).rax; // wait syscall resumes with its explicit result
-        let user_rip    = *(base.wrapping_add(112) as *const u64);
-        let user_rflags = *(base.wrapping_add(120) as *const u64);
-
-        // User RSP is at base+128: pushed onto the per-task kernel stack at syscall_entry
-        // before any other registers, so it survives timer-triggered context switches
-        // that would clobber the shared gs:[24] scratch slot.
-        let user_rsp = *(base.wrapping_add(128) as *const u64);
-        // User SS is always 0x23 (GDT index 4, RPL 3: user data segment).
+        // LAYOUT DEPENDENCY (syscall_entry Tier 3 in-place SyscallRegs):
+        //   regs_ptr[0..72] = SyscallRegs (rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11)
+        //   base + 0  = saved_pkru, base + 8..55 = r15..rbp, base + 56 = user_rsp
+        let saved_pkru  = *(base.wrapping_add(0)  as *const u64);
+        let saved_r15   = *(base.wrapping_add(8)  as *const u64);
+        let saved_r14   = *(base.wrapping_add(16) as *const u64);
+        let saved_r13   = *(base.wrapping_add(24) as *const u64);
+        let saved_r12   = *(base.wrapping_add(32) as *const u64);
+        let saved_rbx   = *(base.wrapping_add(40) as *const u64);
+        let saved_rbp   = *(base.wrapping_add(48) as *const u64);
+        let user_rsp    = *(base.wrapping_add(56) as *const u64);
+        let (saved_rax, saved_rdi, saved_rsi, saved_rdx) = (regs.rax, regs.rdi, regs.rsi, regs.rdx);
+        let (saved_r10, saved_r8, saved_r9) = (regs.r10, regs.r8, regs.r9);
+        let (user_rip, user_rflags) = (regs.rcx, regs.r11);
         let user_ss: u64 = 0x23u64;
 
         // (*current).kstack_top = kstack_alloc_top (Task struct field, fixed at alloc).

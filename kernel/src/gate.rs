@@ -276,6 +276,7 @@ fn area(st: &mut State, areas: u64, caller: &ProtectionDomain, callee: &Protecti
             put(frame, sex_gate::frame::CUR as u64, caller.base_pkru_mask as u64);
             put(frame, sex_gate::frame::ACTIVE as u64, 1 << caller.id);
             ctx.gate_aux = index;
+            crate::core_local::CoreLocal::get().last_gate_aux.store(index, Ordering::Relaxed);
             unsafe { x86_64::registers::model_specific::Msr::new(TSC_AUX).write(index) };
         }
     }
@@ -288,6 +289,7 @@ fn area(st: &mut State, areas: u64, caller: &ProtectionDomain, callee: &Protecti
         st.areas.push(Area { mask: 0, frame, slots: [0; 64], task: task as usize });
         FRAME_OF[index as usize].store(frame, Ordering::Release);
         ctx.gate_aux = index;
+        crate::core_local::CoreLocal::get().last_gate_aux.store(index, Ordering::Relaxed);
         unsafe { x86_64::registers::model_specific::Msr::new(TSC_AUX).write(index) };
     }
     let index = ctx.gate_aux as usize;
