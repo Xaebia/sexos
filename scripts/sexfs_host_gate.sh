@@ -48,12 +48,8 @@ PY
   if "$TEST_DIR/$1/t" --test-threads=1 a_power_cut >/dev/null 2>&1; then echo "[sexfs.negative] FAIL survived=$1"; exit 1; fi
   echo "[sexfs.negative] rejected=$1"
 }
-mutant no_flush_before_superblock 'for i in 0..self.mem.slots.len() {
-            if self.mem.slots[i].dirty { self.write_slot(i)?; }
-        }
-        self.dev.flush().map_err(|_| Error::Io)?;' 'for i in 0..self.mem.slots.len() {
-            if self.mem.slots[i].dirty { self.write_slot(i)?; }
-        }'
+mutant no_flush_before_superblock 'self.flush_dirty_slots()?;
+        self.dev.flush().map_err(|_| Error::Io)?;' 'self.flush_dirty_slots()?;'
 mutant overwrite_in_place 'if gen_of(&self.mem.cache[i]) == self.tx { self.mem.slots[i].dirty = true; return Ok((block, i)); }' 'self.mem.slots[i].dirty = true; return Ok((block, i));'
 mutant one_superblock 'self.dev.write(generation % SB_SLOTS, self.mem.scratch)' 'self.dev.write(0, self.mem.scratch)'
 # Format 2: a commit that does not save its free-space map, and a release that frees a

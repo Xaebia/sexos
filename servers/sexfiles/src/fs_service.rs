@@ -689,6 +689,19 @@ impl Device for Disk {
         if DiskFs::diskfs_block_write(Self::offset(first), data.len() as u64, SLOT_BUF_LEND) != 0 { return Err(()); }
         Ok(())
     }
+    /// Coalesced CoW metadata commit: gathers scattered dirty tree blocks into the
+    /// DMA-lent shared block buffer and issues a single `diskfs_block_write` IPC.
+    fn write_scatter(&mut self, first: u64, blocks: &[&[u8; BLOCK]]) -> Result<(), ()> {
+        let total = blocks.len().checked_mul(BLOCK).ok_or(())?;
+        let buf = Self::buffer()?;
+        held::clobbered(total as u64);
+        if total == 0 || total > buf.len() { return Err(()); }
+        for (i, blk) in blocks.iter().enumerate() {
+            buf[i * BLOCK..(i + 1) * BLOCK].copy_from_slice(*blk);
+        }
+        if DiskFs::diskfs_block_write(Self::offset(first), total as u64, SLOT_BUF_LEND) != 0 { return Err(()); }
+        Ok(())
+    }
     fn flush(&mut self) -> Result<(), ()> {
         if DiskFs::diskfs_block_sync() == 0 { Ok(()) } else { Err(()) }
     }
@@ -1939,7 +1952,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     match r.kind {
         w::STAT | w::LIST | w::READ | w::STATFS | w::SYNC | w::PREPARE | w::VERSIONS | w::VERSION_READ => {}
         // By file id, so every spelling of the path (`a//b`, `a/b/`) is cleared.
-        w::WRITE | w::TRUNCATE | w::CREATE | w::MKDIR => { if let Ok(st) = fs.open(path) { forget_stats(Some(st.id)); } }
+        w::WRITE | w::TRUNCATE | w::CREATE | w::MKDIR | w::SAVE_ATOMIC => { if let Ok(st) = fs.open(path) { forget_stats(Some(st.id)); } }
         _ => forget_stats(None),
     }
     // Other systems' volumes, under /media.
@@ -1986,7 +1999,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     // Its sealed file changes only through it.
     if !read_only && (path == sex_pdx::home_lock::IMAGE || rename_halves.is_some_and(|(_, b)| b == sex_pdx::home_lock::IMAGE)) { return w::reply(r.seq, w::DENIED, 0); }
     // A mounted image changes only through its volume.
-    if matches!(r.kind, w::WRITE | w::TRUNCATE | w::REMOVE) && fs.open(path).is_ok_and(|st| crate::volumes::busy(st.id)) {
+    if matches!(r.kind, w::WRITE | w::TRUNCATE | w::REMOVE | w::SAVE_ATOMIC) && fs.open(path).is_ok_and(|st| crate::volumes::busy(st.id)) {
         return w::reply(r.seq, w::DENIED, 0);
     }
     if r.kind == w::SYNC { crate::volumes::sync_all(fs); crate::home::sync(fs); }
@@ -2418,6 +2431,15 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             // sexfs ends the write short after progress, as Linux does, so the counted
             // prefix commits with the rest.
             Ok(fs.write(st.id, r.offset, &own[..total], now)? as u32)
+        }
+        w::SAVE_ATOMIC => {
+            let total = r.length as usize;
+            let own = unsafe { &mut *core::ptr::addr_of_mut!(OWN) };
+            if total > data.len() || total > own.len() { return Err(Error::TooBig); }
+            own[..total].copy_from_slice(&data[..total]);
+            fs.save_atomic_in(base, path, &own[..total], now)?;
+            fs.commit()?;
+            Ok(total as u32)
         }
         w::TRUNCATE => { let st = fs.open_in(base, path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
         w::SYNC => { fs.commit()?; Ok(0) }
