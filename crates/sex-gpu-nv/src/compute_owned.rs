@@ -779,14 +779,18 @@ impl<'a> ShaderLaunch<'a> {
         }
         let mut channel = V3FixtureChannel { command: self.command, userd: self.userd,
             base: MESA_FIXTURE_VA, put: 1, published: 1, fixture_push: true };
-        channel.write_word(V3_RELEASE_OFFSET, 0);
+        for slot in 0..crate::nvk_queue::MAX_CONTEXTS {
+            channel.reset_release_word(slot);
+        }
         Ok(channel)
     }
 }
 
-/// The service's release word: in the GPU read/write fence page, clear of the
-/// fixture's own fence word.
+/// The service's per-context release words: in the GPU read/write fence page,
+/// clear of the fixture's own fence word, spaced 16 bytes apart for up to
+/// `nvk_queue::MAX_CONTEXTS` contexts. Slot 0 keeps the historical offset.
 const V3_RELEASE_OFFSET: usize = FENCE_OFFSET + 0x40;
+const V3_RELEASE_STRIDE: usize = 0x10;
 /// Service method slots: the second half of the push page (GPU read-only).
 const V3_SLOT_OFFSET: usize = PUSH_OFFSET + PAGE / 2;
 const V3_SLOT_BYTES: usize = 64;
@@ -821,7 +825,9 @@ impl<'a> V3FixtureChannel<'a> {
             return Err(Error::Gsp("v3 program channel is not fresh"));
         }
         let mut channel = Self { command, userd, base, put: 0, published: 0, fixture_push: false };
-        channel.write_word(V3_RELEASE_OFFSET, 0);
+        for slot in 0..crate::nvk_queue::MAX_CONTEXTS {
+            channel.reset_release_word(slot);
+        }
         Ok(channel)
     }
 }
@@ -835,10 +841,29 @@ impl V3FixtureChannel<'_> {
 
     pub fn release_va(&self) -> u64 { self.base + V3_RELEASE_OFFSET as u64 }
 
+    /// GPU address of context `slot`'s 32-bit release word inside the fence page.
+    pub fn release_va_for(&self, slot: usize) -> Option<u64> {
+        (slot < crate::nvk_queue::MAX_CONTEXTS)
+            .then(|| self.base + (V3_RELEASE_OFFSET + slot * V3_RELEASE_STRIDE) as u64)
+    }
+
     pub fn release_word(&self) -> u32 {
-        let word = read_owned_word(&self.command, V3_RELEASE_OFFSET);
+        self.release_word_for(0).unwrap_or(0)
+    }
+
+    /// Read context `slot`'s 32-bit release word with Acquire ordering.
+    pub fn release_word_for(&self, slot: usize) -> Option<u32> {
+        if slot >= crate::nvk_queue::MAX_CONTEXTS { return None; }
+        let word = read_owned_word(&self.command, V3_RELEASE_OFFSET + slot * V3_RELEASE_STRIDE);
         fence(Ordering::Acquire);
-        word
+        Some(word)
+    }
+
+    /// Zero context `slot`'s release word (caller ensures no in-flight release to `slot`).
+    pub fn reset_release_word(&mut self, slot: usize) {
+        if slot < crate::nvk_queue::MAX_CONTEXTS {
+            self.write_word(V3_RELEASE_OFFSET + slot * V3_RELEASE_STRIDE, 0);
+        }
     }
 
     pub fn put(&self) -> u32 { self.put }

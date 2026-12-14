@@ -9,6 +9,26 @@ pub const PMC_BOOT_42: u32 = 0x0000_0a00;
 /// Per-engine enable bits (GA100+ "device enable").
 pub const PMC_DEVICE_ENABLE: u32 = 0x0000_0600;
 
+/// GPU nanosecond wall clock (NV_PTIMER_TIME_0 low, NV_PTIMER_TIME_1 high).
+pub const PTIMER_TIME_0: u32 = 0x0000_9400;
+pub const PTIMER_TIME_1: u32 = 0x0000_9410;
+
+/// Race-free 64-bit GPU timestamp in nanoseconds (hi-lo-hi as Nouveau nv04_timer_read).
+pub fn read_ptimer_ns(mmio: &mut impl crate::Mmio) -> Option<u64> {
+    for _ in 0..8 {
+        let hi1 = mmio.read(PTIMER_TIME_1);
+        let lo = mmio.read(PTIMER_TIME_0);
+        let hi2 = mmio.read(PTIMER_TIME_1);
+        if hi1 == u32::MAX || lo == u32::MAX || hi2 == u32::MAX {
+            return None;
+        }
+        if hi1 == hi2 {
+            return Some((u64::from(hi1) << 32) | u64::from(lo));
+        }
+    }
+    None
+}
+
 /// Software scratch registers the boot ucodes report errors in.
 pub const fn pbus_sw_scratch(i: u32) -> u32 { 0x0000_1400 + i * 4 }
 /// FWSEC-FRTS writes its error code in the top half of scratch 0xe.

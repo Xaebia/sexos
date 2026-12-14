@@ -95,6 +95,12 @@ pub(crate) fn install_small_table(
     Some(())
 }
 
+/// Encode a GP100/TU102 directory or small-table pointer word for a 4 KiB
+/// page-table allocation inside `backing`.
+pub fn directory_pointer(backing: Range<u64>, address: u64, aperture: Aperture) -> Option<u64> {
+    table_pointer(backing, address, aperture)
+}
+
 pub(crate) fn table_pointer(backing: Range<u64>, address: u64, aperture: Aperture) -> Option<u64> {
     let end = address.checked_add(PAGE)?;
     if address % PAGE != 0 || address < backing.start || end > backing.end {

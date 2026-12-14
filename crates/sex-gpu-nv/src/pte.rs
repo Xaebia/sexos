@@ -41,6 +41,29 @@ pub fn copy_leaf(aperture: Aperture, owned: Range<u64>, page: u64, access: Acces
     Some((page >> 4) | aperture_bits | read_only | (1 << 7) | 1)
 }
 
+/// GP100/TU102 MMU VER2 sparse leaf: `VALID = 0`, `VOL = 1` (bit 3).
+/// Hardware returns zeroes on read and drops writes without raising a fault
+/// (Nouveau `gp100_vmm_sparse`).
+pub const SPARSE_LEAF: u64 = 1 << 3;
+
+/// Encode one unprivileged program leaf with an explicit 8-bit PTE kind
+/// (bits 63:56, matching the pinned UVM encoder vectors in `tests/pte.rs`).
+/// `LocalVideo` allows GPU atomics (`ATOMIC_DISABLE = 0`); `CoherentSystem`
+/// keeps `ATOMIC_DISABLE = 1` over PCIe.
+pub fn program_leaf(
+    aperture: Aperture,
+    owned: Range<u64>,
+    page: u64,
+    access: Access,
+    kind: u8,
+) -> Option<u64> {
+    let mut word = copy_leaf(aperture, owned, page, access)?;
+    if aperture == Aperture::LocalVideo {
+        word &= !(1 << 7);
+    }
+    Some(word | (u64::from(kind) << 56))
+}
+
 /// GP100 local-video leaf for Nouveau R535 GR context buffers. Nouveau maps
 /// these with `.priv = 1`, optional `.ro`, pitch kind, and no atomic-disable
 /// bit. Keep this distinct from the CE copy-buffer leaf above.

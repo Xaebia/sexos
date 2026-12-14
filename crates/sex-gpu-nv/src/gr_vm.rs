@@ -21,9 +21,10 @@ pub const MAX_EXECUTION_RESOURCES: usize = 8;
 const MAX_EXECUTION_SPANS: usize = MAX_BASE_SPANS + MAX_EXECUTION_RESOURCES;
 pub const MAX_WINDOWS: usize = 128;
 pub const TABLE_PAGES: usize = MAX_WINDOWS + 4;
-const PD1_INDEX: usize = MAX_WINDOWS + 1;
-const PD2_INDEX: usize = MAX_WINDOWS + 2;
-const ROOT_INDEX: usize = MAX_WINDOWS + 3;
+pub const PD0_INDEX: usize = MAX_WINDOWS;
+pub const PD1_INDEX: usize = MAX_WINDOWS + 1;
+pub const PD2_INDEX: usize = MAX_WINDOWS + 2;
+pub const ROOT_INDEX: usize = MAX_WINDOWS + 3;
 
 const R535_RESERVED_VA: u64 = 1 << 32;
 // The 512 MiB entry lives in PD1 (shift 29), which covers one 256 GiB
