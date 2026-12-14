@@ -8,10 +8,16 @@ use crate::ipc::{BootPhase, DOMAIN_REGISTRY};
 use sex_pdx::memory_region::{RegionGrant, QUERY_VIEW, READ, WRITE, DMA_ADDRESS};
 use x86_64::{VirtAddr, structures::paging::PageTableFlags};
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 fn require_boot() {
-    assert_eq!(crate::ipc::BOOT_PHASE.load(core::sync::atomic::Ordering::Acquire),
+    assert_eq!(crate::ipc::BOOT_PHASE.load(Ordering::Acquire),
         BootPhase::RegistryBuild as u8, "BOOT_MEMORY_AFTER_GENESIS");
 }
+
+const ZERO_CHUNK: u64 = 2 * 1024 * 1024;
+// [0]=base, [1]=bytes, [2]=next, [3]=done, [4]=gen (odd=active), [5]=active_workers.
+static ZERO_JOB: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 pub(crate) fn backing(length: u64) -> u64 { try_backing(length).expect("BOOT_REGION_NO_FRAMES") }
 /// `backing`, or None when no free block that large is left (memory is fragmented).
@@ -24,11 +30,43 @@ pub(crate) fn try_backing(length: u64) -> Option<u64> {
         .frame_allocator.reserve_boot_region(physical, pages * 4096)
         .expect("BOOT_REGION_FRAME_OWNERSHIP_COLLISION");
     let hhdm = crate::HHDM_REQUEST.response().expect("BOOT_REGION_NO_HHDM").offset;
+    let total = pages * 4096;
     // Zero the entire reservation, including buddy rounding, before publication.
     let t = crate::boot_cost::now();
-    unsafe { core::ptr::write_bytes((physical + hhdm) as *mut u8, 0, (pages * 4096) as usize); }
-    crate::boot_cost::add(crate::boot_cost::Bucket::Zero, t, pages * 4096);
+    if total >= 4 * 1024 * 1024 && crate::smp::ONLINE.load(Ordering::Acquire) > 1 {
+        for (i, v) in [physical + hhdm, total, 0, 0].into_iter().enumerate() { ZERO_JOB[i].store(v, Ordering::Release); }
+        let g = ZERO_JOB[4].fetch_add(1, Ordering::AcqRel) + 1;
+        crate::apic::send_to_others(crate::smp::WAKE_VECTOR);
+        drain_zero_job(g);
+        while ZERO_JOB[3].load(Ordering::Acquire) < total { core::hint::spin_loop(); }
+        ZERO_JOB[4].fetch_add(1, Ordering::Release);
+        while ZERO_JOB[5].load(Ordering::Acquire) != 0 { core::hint::spin_loop(); }
+    } else {
+        unsafe { core::ptr::write_bytes((physical + hhdm) as *mut u8, 0, total as usize); }
+    }
+    crate::boot_cost::add(crate::boot_cost::Bucket::Zero, t, total);
     Some(physical)
+}
+
+fn drain_zero_job(expected_gen: u64) {
+    ZERO_JOB[5].fetch_add(1, Ordering::AcqRel);
+    if ZERO_JOB[4].load(Ordering::Acquire) == expected_gen {
+        let (base, total) = (ZERO_JOB[0].load(Ordering::Acquire), ZERO_JOB[1].load(Ordering::Acquire));
+        while ZERO_JOB[4].load(Ordering::Acquire) == expected_gen {
+            let offset = ZERO_JOB[2].fetch_add(ZERO_CHUNK, Ordering::Relaxed);
+            if offset >= total { break; }
+            let len = ZERO_CHUNK.min(total - offset);
+            unsafe { core::ptr::write_bytes((base + offset) as *mut u8, 0, len as usize); }
+            ZERO_JOB[3].fetch_add(len, Ordering::Release);
+        }
+    }
+    ZERO_JOB[5].fetch_sub(1, Ordering::Release);
+}
+
+/// Help BSP zero large boot regions (`>= 4 MiB`) in 2 MiB chunks while APs wait for boot.
+pub fn assist_zero() {
+    let g = ZERO_JOB[4].load(Ordering::Acquire);
+    if g & 1 == 1 { drain_zero_job(g); }
 }
 
 /// Retained source authority: private BOOT frames, no user/DMA grant or runtime free.
@@ -57,7 +95,7 @@ pub fn init_program_image(files: u32) {
     let mut length = image_bytes(crate::memory::allocator::debug_global_free_frames() as u64 * 4096) as u64;
     let physical = loop { match try_backing(length) { Some(p) => break p, None if length > IMAGE_BYTES as u64 => length /= 2, None => panic!("BOOT_REGION_NO_FRAMES") } };
     PROGRAM_IMAGE_BYTES.store(length, core::sync::atomic::Ordering::Release);
-    let virtual_base = alias(pd, physical, length, true, false);
+    let virtual_base = alias_2m(pd, physical, length, true);
     grant(pd, IMAGE_SLOT_FILES, RegionGrant { region_id: IMAGE_REGION_ID, virtual_base, length,
         rights: QUERY_VIEW | READ | WRITE, dma_base: None, peer_pd: None });
     PROGRAM_IMAGE_PHYSICAL.store(physical, core::sync::atomic::Ordering::Release);
@@ -80,17 +118,9 @@ pub fn init_boot_image(files: u32) {
     use sex_pdx::fs as w;
     require_boot();
     if files == 0 { return; }
-    let Some(module) = crate::MODULE_REQUEST.response().and_then(|m| m.modules().iter().find(|m| m.path().ends_with(w::BOOT_IMAGE_MODULE))) else { return };
-    let hhdm = crate::HHDM_REQUEST.response().expect("BOOT_IMAGE_NO_HHDM").offset;
-    let data = module.data();
-    let virt = data.as_ptr() as u64;
-    let length = (data.len() as u64).next_multiple_of(4096);
-    if virt % 4096 != 0 || length == 0 { return; }
-    let pd = DOMAIN_REGISTRY.get(files).expect("BOOT_IMAGE_FILES");
-    let virtual_base = alias(pd, virt - hhdm, length, false, false);
-    grant(pd, w::BOOT_IMAGE_SLOT, RegionGrant { region_id: w::BOOT_IMAGE_REGION_ID, virtual_base, length,
-        rights: QUERY_VIEW | READ, dma_base: None, peer_pd: None });
-    crate::serial_println!("[boot.image.region] files={} bytes={}", files, data.len());
+    if let Some(bytes) = map_module(files, w::BOOT_IMAGE_SLOT, w::BOOT_IMAGE_REGION_ID, w::BOOT_IMAGE_MODULE) {
+        crate::serial_println!("[boot.image.region] files={} bytes={}", files, bytes);
+    }
 }
 /// Where Limine loaded the kernel from, read-only in Files (see `sex_pdx::fs::BOOT_FACTS_SLOT`).
 pub fn init_boot_facts(files: u32) {
@@ -117,6 +147,12 @@ pub fn init_boot_facts(files: u32) {
     grant(pd, w::BOOT_FACTS_SLOT, RegionGrant { region_id: w::BOOT_FACTS_REGION_ID, virtual_base, length: 4096,
         rights: QUERY_VIEW | READ, dma_base: None, peer_pd: None });
 }
+fn paired_program_clients(provider: u32, p_base: u64, c_slot: u64, r_base: u32, bytes: u64, prog_offset: usize) {
+    for (k, row) in sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i| i.app == sex_pdx::app_catalog::App::Program).enumerate() {
+        let index = prog_offset + k;
+        paired_at(provider, row.target, p_base + index as u64, c_slot, r_base + index as u32, bytes, true);
+    }
+}
 /// One region per possible Spindle for the open-internet stream, shared with the
 /// network service alone.
 pub fn init_web_regions(net: u32) {
@@ -131,13 +167,8 @@ pub fn init_web_regions(net: u32) {
     for (index, plan) in sex_pdx::browser_sources::PLANS.iter().enumerate() {
         paired_at(net, plan.target(), w::PROVIDER_SLOT_BASE + (first_browser + index) as u64, w::CLIENT_SLOT,
             w::REGION_ID_BASE + (first_browser + index) as u32, w::REGION_BYTES as u64, true);
-    }    // Program rows too. A run reaches the network only once Shell binds it there.
-    let programs = sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i| i.app == sex_pdx::app_catalog::App::Program);
-    for (k, row) in programs.enumerate() {
-        let index = w::PROGRAM_INDEX_BASE + k;
-        paired_at(net, row.target, w::PROVIDER_SLOT_BASE + index as u64, w::CLIENT_SLOT,
-            w::REGION_ID_BASE + index as u32, w::REGION_BYTES as u64, true);
     }
+    paired_program_clients(net, w::PROVIDER_SLOT_BASE, w::CLIENT_SLOT, w::REGION_ID_BASE, w::REGION_BYTES as u64, w::PROGRAM_INDEX_BASE);
 }
 /// One region per possible Spindle and program row for the file protocol, shared with Files alone.
 pub fn init_fs_regions(files: u32) {
@@ -147,13 +178,8 @@ pub fn init_fs_regions(files: u32) {
     for (index, client) in sex_pdx::app_catalog::SPINDLE_TARGETS.into_iter().enumerate() {
         paired_at(files, client, w::PROVIDER_SLOT_BASE + index as u64, w::CLIENT_SLOT,
             w::REGION_ID_BASE + index as u32, w::REGION_BYTES as u64, true);
-    }    // Each program row too: what it may reach there is decided by Files, per run.
-    let programs = sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i| i.app == sex_pdx::app_catalog::App::Program);
-    for (k, row) in programs.enumerate() {
-        let index = w::PROGRAM_INDEX_BASE + k;
-        paired_at(files, row.target, w::PROVIDER_SLOT_BASE + index as u64, w::CLIENT_SLOT,
-            w::REGION_ID_BASE + index as u32, w::REGION_BYTES as u64, true);
     }
+    paired_program_clients(files, w::PROVIDER_SLOT_BASE, w::CLIENT_SLOT, w::REGION_ID_BASE, w::REGION_BYTES as u64, w::PROGRAM_INDEX_BASE);
 }
 /// The file Files last read, as a copy only the kernel can reach: Files keeps write
 /// access to its region, and a checked file must stay the file that gets used. The copy
@@ -297,16 +323,21 @@ pub(crate) fn zero_frame(frame: u64) {
 /// Address space for a region of `pd`. A row that takes turns on the shared key gets
 /// whole 2 MiB spans to itself, so one page-directory entry can open and close the
 /// region (`program_tenancy`).
-fn region_va(pd: &ProtectionDomain, length: u64) -> u64 {
+fn region_va(pd: &ProtectionDomain, length: u64, align_2m_pa: Option<u64>) -> u64 {
     if crate::program_tenancy::shared(pd.id) {
         let span = crate::program_tenancy::SPAN;
         let va = crate::memory::va_allocator::allocate_va((length.next_multiple_of(span) + span) as usize).expect("BOOT_REGION_NO_VA");
         va.next_multiple_of(span)
-    } else { crate::memory::va_allocator::allocate_va(length as usize).expect("BOOT_REGION_NO_VA") }
+    } else if let Some(pa) = align_2m_pa.filter(|_| length >= (2 << 20)) {
+        let va = crate::memory::va_allocator::allocate_va((length + (2 << 20)) as usize).expect("BOOT_REGION_NO_VA");
+        va + (pa.wrapping_sub(va) & 0x1F_FFFF)
+    } else {
+        crate::memory::va_allocator::allocate_va(length as usize).expect("BOOT_REGION_NO_VA")
+    }
 }
 /// A region of `pd` with its page tables made and no page present (`pixel_pages`).
 fn empty_view(pd: &ProtectionDomain, length: u64) -> u64 {
-    let va = region_va(pd, length);
+    let va = region_va(pd, length, None);
     let span = crate::program_tenancy::SPAN;
     for at in (va & !(span - 1)..va + length).step_by(span as usize) {
         arena_leaf(at.max(va), pd.pku_key).expect("BOOT_REGION_NO_TABLE");
@@ -323,16 +354,26 @@ pub(crate) fn reserve_gpu_bar3_leaf() -> Option<(u64, u64)> {
     Some((va, leaf))
 }
 
-fn alias(pd: &ProtectionDomain, physical: u64, length: u64, writable: bool, mmio: bool) -> u64 {
+fn alias_with(pd: &ProtectionDomain, physical: u64, length: u64, writable: bool, mmio: bool, large: bool) -> u64 {
     require_boot();
-    let va = region_va(pd, length);
+    let va = region_va(pd, length, large.then_some(physical));
     let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
     if writable { flags |= PageTableFlags::WRITABLE; }
     if mmio { flags |= PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH; }
-    crate::memory::manager::GLOBAL_VAS.lock().as_mut().expect("BOOT_REGION_NO_VAS")
-        .map_physical_range(VirtAddr::new(va), physical, length, flags, pd.pku_key)
+    let mut vas = crate::memory::manager::GLOBAL_VAS.lock();
+    let vas = vas.as_mut().expect("BOOT_REGION_NO_VAS");
+    if large { vas.map_physical_range_2m(VirtAddr::new(va), physical, length, flags, pd.pku_key) }
+    else { vas.map_physical_range(VirtAddr::new(va), physical, length, flags, pd.pku_key) }
         .expect("BOOT_REGION_MAP_FAILED");
     va
+}
+
+fn alias(pd: &ProtectionDomain, physical: u64, length: u64, writable: bool, mmio: bool) -> u64 {
+    alias_with(pd, physical, length, writable, mmio, false)
+}
+
+fn alias_2m(pd: &ProtectionDomain, physical: u64, length: u64, writable: bool) -> u64 {
+    alias_with(pd, physical, length, writable, false, true)
 }
 
 /// A supervisor-only, uncached mapping of device registers the kernel itself programs
@@ -386,7 +427,7 @@ fn dma_at(pd_id: u32, slot: u64, region_id: u32, length: u64) {
     if pd_id == 0 { return; }
     let pd = DOMAIN_REGISTRY.get(pd_id).expect("BOOT_DMA_PD_MISSING");
     let physical = backing(length);
-    let virtual_base = alias(pd, physical, length, true, false);
+    let virtual_base = alias_2m(pd, physical, length, true);
     grant(pd, slot, RegionGrant { region_id, virtual_base, length,
         rights: QUERY_VIEW | READ | WRITE | DMA_ADDRESS, dma_base: Some(physical), peer_pd: None });
 }
@@ -479,19 +520,22 @@ pub fn init_display_frames(display: u32, layout: sex_pdx::display_frames::Layout
                 (QUERY_VIEW | READ | WRITE) as u64), denied, "BOOT_DISPLAY_FRAME_FOREIGN_DISPATCH");
         }
     }
-    // Verify actual backing and GLOBAL_VAS leaf permissions before sealing.
-    let mut offset = 0;
-    while offset < layout.total_bytes() {
+    // Verify actual backing and GLOBAL_VAS leaf permissions before sealing, walking PT blocks
+    // in 2 MiB steps and using slice zero checks instead of scalar volatile loads per word.
+    let mut offset = 0u64;
+    let total = layout.total_bytes();
+    while offset < total {
         let address = virtual_base.checked_add(offset).expect("BOOT_DISPLAY_FRAME_ADDRESS");
         let leaf = existing_leaf_address(address).expect("BOOT_DISPLAY_FRAME_LEAF");
-        let entry = unsafe { core::ptr::read_volatile(leaf as *const u64) };
-        assert!(entry & 7 == 7 && entry & (1 << 63) != 0
-            && ((entry >> 59) & 15) == pd.pku_key as u64, "BOOT_DISPLAY_FRAME_PERMISSIONS");
-        for word in 0..512 {
-            assert_eq!(unsafe { core::ptr::read_volatile((address + word * 8) as *const u64) }, 0,
-                "BOOT_DISPLAY_FRAME_NOT_ZERO");
+        let pt_left = (512 - ((address >> 12) & 0x1FF)).min((total - offset) >> 12);
+        for i in 0..pt_left {
+            let entry = unsafe { core::ptr::read_volatile((leaf + i * 8) as *const u64) };
+            assert!(entry & 7 == 7 && entry & (1 << 63) != 0
+                && ((entry >> 59) & 15) == pd.pku_key as u64, "BOOT_DISPLAY_FRAME_PERMISSIONS");
+            let page_words = unsafe { core::slice::from_raw_parts((address + i * 4096) as *const u64, 512) };
+            assert!(page_words.iter().all(|&w| w == 0), "BOOT_DISPLAY_FRAME_NOT_ZERO");
         }
-        offset += 4096;
+        offset += pt_left * 4096;
     }
     crate::serial_println!("[boot.display.frames] pd={} task={} slot={} region={} width={} height={} pitch={} frame_bytes={} span_bytes={} total_bytes={} reserved_bytes={} buffers=2 pkey={} private=1 zero=1 readback=1 sealed_later=1 runtime_mint=0",
         display, task, SLOT, REGION_ID, layout.width(), layout.height(), layout.pitch(),
@@ -658,17 +702,10 @@ fn document_selftest(files: u32, clients: [u32; sex_pdx::document_buffer::CLIENT
     }
     for (index, &(writer, reader)) in views.iter().enumerate() {
         if writer == 0 { continue; }
-        for offset in 0..BYTES {
-            assert_eq!(unsafe { core::ptr::read_volatile((reader + offset) as *const u8) }, index as u8 + 1,
-                "DOCUMENT_TEST_CROSS_INCARNATION_ALIAS");
-        }
-        unsafe { core::ptr::write_bytes(writer as *mut u8, 0, BYTES as usize); }
-    }
-    for &(writer, reader) in &views {
-        if writer == 0 { continue; }
-        for offset in 0..BYTES {
-            assert_eq!(unsafe { core::ptr::read_volatile((reader + offset) as *const u8) }, 0, "DOCUMENT_TEST_SCRUB");
-        }
+        let (r, w) = unsafe { (core::slice::from_raw_parts(reader as *const u8, BYTES as usize), core::slice::from_raw_parts_mut(writer as *mut u8, BYTES as usize)) };
+        assert!(r.iter().all(|&b| b == index as u8 + 1), "DOCUMENT_TEST_CROSS_INCARNATION_ALIAS");
+        w.fill(0);
+        assert!(r.iter().all(|&b| b == 0), "DOCUMENT_TEST_SCRUB");
     }
     crate::serial_println!("[boot.document.views] pairs={} bytes_each={} total_bytes={} readonly=1 distinct=1 scrubbed=1 runtime_mint=0", pairs, BYTES, pairs * BYTES);
 }
@@ -960,7 +997,7 @@ pub fn init_font_pack(display: u32, shell: u32) {
             }
             continue;
         }
-        let va = alias(pd, virt - hhdm, length, false, false);
+        let va = alias_2m(pd, virt - hhdm, length, false);
         grant(pd, f::SLOT, RegionGrant { region_id: f::REGION_ID, virtual_base: va, length,
             rights: QUERY_VIEW | READ, dma_base: None, peer_pd: None });
         if pd.find_capability(f::SLOT as u32).is_none() { crate::serial_println!("[boot.fonts.ungranted] pd={}", target); continue; }
@@ -969,23 +1006,29 @@ pub fn init_font_pack(display: u32, shell: u32) {
     crate::serial_println!("[boot.fonts] bytes={} domains={} copies=1", len, n);
 }
 
-/// A boot module as a read-only region of one driver (Wi-Fi and Bluetooth firmware,
-/// NVIDIA's GSP firmware). The kernel never looks inside; the driver checks each file.
-fn module_region(pd_id:u32, slot:u64, region_id:u32, name:&str){
+fn map_module(pd_id: u32, slot: u64, region_id: u32, name: &str) -> Option<usize> {
     require_boot();
-    let Some(module) = crate::MODULE_REQUEST.response().and_then(|m| m.modules().iter().find(|m| m.path().ends_with(name))) else {
-        crate::serial_println!("[boot.firmware.absent] pd={} module={}", pd_id, name); return
-    };
+    let module = crate::MODULE_REQUEST.response().and_then(|m| m.modules().iter().find(|m| m.path().ends_with(name)))?;
     let hhdm = crate::HHDM_REQUEST.response().expect("BOOT_FIRMWARE_NO_HHDM").offset;
     let data = module.data();
     let virt = data.as_ptr() as u64;
     let length = (data.len() as u64).next_multiple_of(4096);
-    if virt % 4096 != 0 || length == 0 { return; }
+    if virt % 4096 != 0 || length == 0 { return None; }
     let pd = DOMAIN_REGISTRY.get(pd_id).expect("BOOT_FIRMWARE_PD");
-    let virtual_base = alias(pd, virt - hhdm, length, false, false);
+    let virtual_base = alias_2m(pd, virt - hhdm, length, false);
     grant(pd, slot, RegionGrant { region_id, virtual_base, length,
         rights: QUERY_VIEW | READ, dma_base: None, peer_pd: None });
-    crate::serial_println!("[boot.firmware.region] pd={} bytes={} module={}", pd_id, data.len(), name);
+    Some(data.len())
+}
+
+/// A boot module as a read-only region of one driver (Wi-Fi and Bluetooth firmware,
+/// NVIDIA's GSP firmware). The kernel never looks inside; the driver checks each file.
+fn module_region(pd_id: u32, slot: u64, region_id: u32, name: &str) {
+    if let Some(len) = map_module(pd_id, slot, region_id, name) {
+        crate::serial_println!("[boot.firmware.region] pd={} bytes={} module={}", pd_id, len, name);
+    } else {
+        crate::serial_println!("[boot.firmware.absent] pd={} module={}", pd_id, name);
+    }
 }
 
 /// Bluetooth: Cufflinks (the host stack) and SexUSB (the controller's USB transport)
@@ -1038,7 +1081,7 @@ pub fn init_screen_share(display: u32) {
     require_boot();
     let Some(disp) = (display != 0).then(|| DOMAIN_REGISTRY.get(display)).flatten() else { return };
     let Some(physical) = try_backing(s::BYTES) else { crate::serial_println!("[boot.screen.share] bytes={} ok=0", s::BYTES); return };
-    let bank = |pd, slot, write: bool, peer_pd| grant(pd, slot, RegionGrant { region_id: s::REGION_ID, virtual_base: alias(pd, physical, s::BYTES, write, false), length: s::BYTES, rights: if write { QUERY_VIEW | READ | WRITE } else { QUERY_VIEW | READ }, dma_base: None, peer_pd });
+    let bank = |pd: &ProtectionDomain, slot, write: bool, peer_pd| grant(pd, slot, RegionGrant { region_id: s::REGION_ID, virtual_base: alias_2m(pd, physical, s::BYTES, write), length: s::BYTES, rights: if write { QUERY_VIEW | READ | WRITE } else { QUERY_VIEW | READ }, dma_base: None, peer_pd });
     bank(disp, s::WRITER_SLOT, true, None);
     for row in sex_pdx::app_catalog::INCARNATIONS.iter().filter(|r| r.app == sex_pdx::app_catalog::App::Program && r.target != 0) {
         if let Some(pd) = DOMAIN_REGISTRY.get(row.target) { bank(pd, s::CLIENT_SLOT, false, Some(display)); }

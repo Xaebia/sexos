@@ -12,33 +12,26 @@ pub fn select_primary_gpu() -> Option<DisplayHardwareLease> {
         return None;
     }
 
-    let devices = crate::drivers::pci::enumerate_display_devices();
-
-    // SINGLE PASS deterministic selection (No fallback logic, no hotplug)
     let mut intel = None;
     let mut amd = None;
     let mut virtio = None;
     let mut fallback = None;
 
-    for d in devices.iter() {
-        match d.vendor_id {
-            0x8086 => { if intel.is_none() { intel = Some(d); } }
-            0x1002 => { if amd.is_none() { amd = Some(d); } }
-            0x1af4 => { if virtio.is_none() { virtio = Some(d); } }
-            _ => { if fallback.is_none() { fallback = Some(d); } }
+    for (bus, dev, func, id) in crate::hal::pci::present_functions() {
+        if (unsafe { crate::hal::pci::pci_config_read(bus, dev, func, 0x08) } >> 24) as u8 != 0x03 { continue; }
+        let (vendor_id, device_id) = (id as u16, (id >> 16) as u16);
+        let entry = (bus, dev, func, vendor_id, device_id);
+        match vendor_id {
+            0x8086 if intel.is_none() => intel = Some(entry),
+            0x1002 if amd.is_none() => amd = Some(entry),
+            0x1af4 if virtio.is_none() => virtio = Some(entry),
+            _ if fallback.is_none() => fallback = Some(entry),
+            _ => {}
         }
     }
 
-    let chosen = intel.or(amd).or(virtio).or(fallback)?;
-
-    Some(DisplayHardwareLease {
-        domain: 0,
-        bus: chosen.bus,
-        dev: chosen.dev,
-        func: chosen.func,
-        vendor_id: chosen.vendor_id,
-        device_id: chosen.device_id,
-    })
+    let (bus, dev, func, vendor_id, device_id) = intel.or(amd).or(virtio).or(fallback)?;
+    Some(DisplayHardwareLease { domain: 0, bus, dev, func, vendor_id, device_id })
 }
 
 pub fn claim_primary_for_pd1() -> DisplayHardwareLease {

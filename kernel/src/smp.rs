@@ -136,9 +136,12 @@ extern "C" fn limine_ap_entry(info: &MpInfo) -> ! {
         // The timer wakes this core until BOOT is done; its handler defers until then.
         while (crate::ipc::BOOT_CONTROLLER.phase() as u8) < (crate::ipc::BootPhase::SchedulerRunning as u8)
             || !crate::core_local::INITIALIZED.load(Ordering::Acquire) {
+            crate::boot_memory::assist_zero();
             x86_64::instructions::interrupts::enable_and_hlt();
             x86_64::instructions::interrupts::disable();
         }
+        // Flush any non-global entries created during RegistryBuild before running tasks.
+        crate::views::invalidate(u64::MAX);
     }
     crate::scheduler::idle_core()
 }
@@ -197,6 +200,11 @@ pub mod tlb {
 
     fn request(va: u64) {
         invalidate(va);
+        // Before SchedulerRunning, APs sit halted in limine_ap_entry and have never
+        // executed user mode; each AP flushes locally once upon exiting that loop.
+        if crate::ipc::BOOT_PHASE.load(Ordering::Acquire) < crate::ipc::BootPhase::SchedulerRunning as u8 {
+            return;
+        }
         let others = COVERED.load(Ordering::Acquire).saturating_sub(1);
         if others == 0 { return; }
         x86_64::instructions::interrupts::without_interrupts(|| {

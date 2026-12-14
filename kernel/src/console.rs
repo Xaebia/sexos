@@ -9,7 +9,7 @@
 //! inside the allocator or from a core that held a lock when it faulted.
 
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use crate::console_font::GLYPHS;
@@ -442,40 +442,12 @@ fn countdown(seconds: u32) {
     }
 }
 
-static TSC_PER_10MS: AtomicU64 = AtomicU64::new(0);
 fn rdtsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
-/// 10 ms by the TSC at the rate CPUID reports, else by the PIT measured once against
-/// the TSC; with neither, a guess of 2 GHz.
 fn wait_10ms() {
-    let mut per = TSC_PER_10MS.load(Ordering::Relaxed);
-    if per == 0 {
-        if let Some(hz) = crate::apic::cpu_clocks().tsc_hz { TSC_PER_10MS.store(hz / 100, Ordering::Relaxed); return wait_10ms(); }
-        let start = rdtsc();
-        per = if pit_10ms() { (rdtsc() - start).max(1) } else { 20_000_000 };
-        TSC_PER_10MS.store(per, Ordering::Relaxed);
-        return;
-    }
+    let per_ms = crate::apic::tsc_per_ms();
+    let per = if per_ms > 1 { per_ms * 10 } else if crate::apic::pit_wait(10) { return; } else { 20_000_000 };
     let start = rdtsc();
     while rdtsc().wrapping_sub(start) < per { core::hint::spin_loop(); }
-}
-fn pit_10ms() -> bool {
-    use x86_64::instructions::port::Port;
-    let mut cmd: Port<u8> = Port::new(0x43);
-    let mut ch2: Port<u8> = Port::new(0x42);
-    let mut gate: Port<u8> = Port::new(0x61);
-    let count: u16 = 11932;
-    unsafe {
-        let g = gate.read();
-        gate.write((g & !0x02) | 0x01);
-        cmd.write(0xB0);
-        ch2.write((count & 0xff) as u8);
-        ch2.write((count >> 8) as u8);
-        for _ in 0..50_000_000u64 {
-            if gate.read() & 0x20 != 0 { return true; }
-            core::hint::spin_loop();
-        }
-    }
-    false
 }
 
 /// Holds the boot screen still so a person can read it.
@@ -485,21 +457,4 @@ pub fn pause_seconds(seconds: u32) {
 
 /// Restarts the machine: the keyboard controller's reset line, then the chipset's reset
 /// register, then a triple fault.
-pub fn restart() -> ! {
-    use x86_64::instructions::port::Port;
-    unsafe {
-        let mut kbc: Port<u8> = Port::new(0x64);
-        for _ in 0..1000 { if kbc.read() & 2 == 0 { break; } }
-        kbc.write(0xFE);
-        for _ in 0..20 { wait_10ms(); }
-        let mut cf9: Port<u8> = Port::new(0xCF9);
-        cf9.write(0x02);
-        cf9.write(0x06);
-        for _ in 0..20 { wait_10ms(); }
-        // No IDT: the next exception cannot be delivered, and the CPU resets.
-        let empty = x86_64::structures::DescriptorTablePointer { limit: 0, base: x86_64::VirtAddr::new(0) };
-        x86_64::instructions::tables::lidt(&empty);
-        core::arch::asm!("int3");
-    }
-    loop { x86_64::instructions::hlt(); }
-}
+pub fn restart() -> ! { crate::hal::acpi::hw_reset() }

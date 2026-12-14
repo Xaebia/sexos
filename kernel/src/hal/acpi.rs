@@ -363,6 +363,50 @@ fn fw_inventory(counts: u64, s5: u64, failed: u64) -> [u64; 5] {
         (info.flags & w::AML != 0) as u8, info.batteries, info.lids, info.thermal_zones, info.i2c_hid, S5.load(Ordering::Acquire));
     [w::OK, 0, 0, 0, 0]
 }
+static FW_IDLE_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Extract hardware MWAIT C-states from CPUID leaf 0x05 EDX sub-state counts.
+/// Used on machines where ACPI `_CST` is absent (e.g. `\_SB_.PR00`), or until
+/// `sexacpi` supplies explicit `_CST` entries via `fw_idle`.
+pub fn cpuid5_states_from_edx(edx: u32) -> sex_idle::Table {
+    let mut t = sex_idle::Table::new();
+    // EDX[11:8]=C2, [15:12]=C3, [27:24]=C6, [31:28]=C7+ sub-state counts.
+    if (edx >> 8) & 0xF != 0 { t.add(sex_idle::State { kind: 2, hint: 0x10, latency_us: 20 }); }
+    if ((edx >> 12) & 0xF != 0) || ((edx >> 24) & 0xF != 0) {
+        t.add(sex_idle::State { kind: 2, hint: 0x20, latency_us: 85 });
+    }
+    if (edx >> 28) & 0xF != 0 { t.add(sex_idle::State { kind: 3, hint: 0x60, latency_us: 253 }); }
+    t
+}
+
+fn publish_idle_table(t: &sex_idle::Table) {
+    for (i, s) in t.states().iter().enumerate() {
+        IDLE_PACKED[i].store(s.hint as u64 | (s.latency_us as u64) << 8 | (s.kind as u64) << 40, Ordering::Release);
+    }
+    IDLE_COUNT.store(t.len(), Ordering::Release);
+    if let Some(deepest) = t.states().last() {
+        let mut info = INFO.lock();
+        info.idle_state = deepest.kind;
+        info.idle_latency_us = deepest.latency_us as u16;
+        info.flags |= w::MWAIT_IDLE;
+    }
+}
+
+fn cpuid5_idle_init() {
+    let monitor = cpuid(1, 0).ecx & (1 << 3) != 0;
+    let arat = max_leaf() >= 6 && cpuid(6, 0).eax & (1 << 2) != 0;
+    if !(monitor && arat && max_leaf() >= 5) { return; }
+    let edx = cpuid(5, 0).edx;
+    let t = cpuid5_states_from_edx(edx);
+    if t.is_empty() { return; }
+    let mut table = IDLE_STATES.lock();
+    if table.is_empty() {
+        *table = t;
+        publish_idle_table(&table);
+        serial_println!("[acpi.idle.cpuid5] states={} edx={:#x}", table.len(), edx);
+    }
+}
+
 /// One `_CST` state the service found that MWAIT enters. The kernel takes it only where
 /// MONITOR/MWAIT exist and the local APIC timer keeps running in deep states (ARAT),
 /// and only C2 and deeper; which one each idle period uses is `sex_idle::choose`.
@@ -372,14 +416,10 @@ fn fw_idle(arg: u64) -> [u64; 5] {
     let arat = max_leaf() >= 6 && cpuid(6, 0).eax & (1 << 2) != 0;
     if !(monitor && arat) { return [w::INVALID, 0, 0, 0, 0]; }
     let mut table = IDLE_STATES.lock();
-    let mut t = *table;
+    let mut t = if !FW_IDLE_SEEN.swap(true, Ordering::AcqRel) { sex_idle::Table::new() } else { *table };
     if !t.add(sex_idle::State { kind, hint, latency_us: latency as u32 }) { return [w::INVALID, 0, 0, 0, 0]; }
     *table = t;
-    for (i, s) in t.states().iter().enumerate() { IDLE_PACKED[i].store(s.hint as u64 | (s.latency_us as u64) << 8 | (s.kind as u64) << 40, Ordering::Release); }
-    IDLE_COUNT.store(t.len(), Ordering::Release);
-    let mut info = INFO.lock();
-    if kind >= info.idle_state { info.idle_state = kind; info.idle_latency_us = latency; }
-    info.flags |= w::MWAIT_IDLE;
+    publish_idle_table(&t);
     serial_println!("[acpi.firmware.idle] c={} latency_us={} hint={:#x} states={}", kind, latency, hint, t.len());
     [w::OK, 0, 0, 0, 0]
 }
@@ -396,7 +436,10 @@ static IDLE_STATES: spin::Mutex<sex_idle::Table> = spin::Mutex::new(sex_idle::Ta
 static IDLE_PACKED: [AtomicU64; sex_idle::MAX] = [const { AtomicU64::new(0) }; sex_idle::MAX];
 static IDLE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// Per core: recent idle lengths, and entries per state (0 = HLT, then the table's order).
-static IDLE_HISTORY: [spin::Mutex<sex_idle::History>; 64] = [const { spin::Mutex::new(sex_idle::History::new()) }; 64];
+/// Accessed only with interrupts disabled on the owning core (`idle()`).
+struct CoreHistory(core::cell::UnsafeCell<sex_idle::History>);
+unsafe impl Sync for CoreHistory {}
+static IDLE_HISTORY: [CoreHistory; 64] = [const { CoreHistory(core::cell::UnsafeCell::new(sex_idle::History::new())) }; 64];
 static IDLE_USAGE: [[AtomicU64; sex_idle::MAX + 1]; 64] = [const { [const { AtomicU64::new(0) }; sex_idle::MAX + 1] }; 64];
 /// Longest exit latency each profile accepts (performance, balanced, saver), microseconds.
 const PROFILE_IDLE_LIMIT_US: [u32; 3] = [100, 1500, u32::MAX];
@@ -521,8 +564,9 @@ pub fn idle() {
     }
     let tsc0 = if tickless { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
     let before = crate::apic::until_tick_us();
+    let history = unsafe { &mut *IDLE_HISTORY[core].0.get() };
     let limit = PROFILE_IDLE_LIMIT_US[PROFILE.load(Ordering::Relaxed) as usize % 3];
-    let pick = if t.is_empty() { None } else { sex_idle::choose(&t, &IDLE_HISTORY[core].lock(), before, limit) };
+    let pick = if t.is_empty() { None } else { sex_idle::choose(&t, history, before, limit) };
     IDLE_USAGE[core][pick.map_or(0, |i| i + 1)].fetch_add(1, Ordering::Relaxed);
     match pick {
         None => x86_64::instructions::interrupts::enable_and_hlt(),
@@ -534,6 +578,7 @@ pub fn idle() {
             }
         }
     }
+    x86_64::instructions::interrupts::disable();
     let slept = if tickless {
         crate::apic::arm_oneshot_ms(1);
         crate::apic::tsc_to_us(unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(tsc0))
@@ -542,7 +587,7 @@ pub fn idle() {
         let after = crate::apic::until_tick_us();
         if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after }
     };
-    IDLE_HISTORY[core].lock().record(slept);
+    history.record(slept);
     if PHYS_CORE_OF[core].load(Ordering::Relaxed) == u32::MAX { record_phys_core(core); }
     if is_intel_tigerlake() {
         use x86_64::registers::model_specific::Msr;
@@ -720,6 +765,7 @@ pub fn init(rsdp: u64, hhdm: u64) {
     if let Some(n) = smbios_copy() { list.push((0, n, u32::from_le_bytes(*b"SMBI"))); }
     TABLES.call_once(|| list);
     let cpu_flags = cpu_init_local();
+    cpuid5_idle_init();
     let s5 = S5.load(Ordering::Acquire);
     let f = FIXED.get().unwrap();
     let mut info = INFO.lock();
@@ -824,14 +870,8 @@ pub fn power_off() -> ! {
     loop { x86_64::instructions::hlt(); }
 }
 
-pub fn restart() -> ! {
-    serial_println!("[acpi.power.restart] entering=1");
-    stop_everything();
-    if let Some((g, value)) = FIXED.get().and_then(|f| f.reset) {
-        serial_println!("[acpi.power.restart] method=fadt_reset_register");
-        gas_write(&g, value as u64);
-        stall_us(50_000);
-    }
+/// Fixed-hardware / legacy reset sequence shared with the panic stop screen.
+pub fn hw_reset() -> ! {
     unsafe {
         serial_println!("[acpi.power.restart] method=port_cf9");
         Port::<u8>::new(0xCF9).write(0x02);
@@ -848,6 +888,17 @@ pub fn restart() -> ! {
         core::arch::asm!("int3");
     }
     loop { x86_64::instructions::hlt(); }
+}
+
+pub fn restart() -> ! {
+    serial_println!("[acpi.power.restart] entering=1");
+    stop_everything();
+    if let Some((g, value)) = FIXED.get().and_then(|f| f.reset) {
+        serial_println!("[acpi.power.restart] method=fadt_reset_register");
+        gas_write(&g, value as u64);
+        stall_us(50_000);
+    }
+    hw_reset()
 }
 
 // ── Sensors ────────────────────────────────────────────────────────────────

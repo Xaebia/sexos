@@ -1,6 +1,6 @@
 use crate::serial_println;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PciDevice {
@@ -17,41 +17,6 @@ pub struct PciDevice {
     pub ecam: u64,
 }
 
-static NET_DIAG_HTTP_STATUS: AtomicU32 = AtomicU32::new(0);
-static NET_DIAG_HTTP_BYTES: AtomicU32 = AtomicU32::new(0);
-static NET_DIAG_HTTP_SOURCE: AtomicU8 = AtomicU8::new(0);
-static NET_DIAG_HTTP_BODY_LEN: AtomicU32 = AtomicU32::new(0);
-static mut NET_DIAG_HTTP_BODY: [u8; 64] = [0u8; 64];
-
-pub fn get_net_diag() -> (u32, u32, u8) {
-    (
-        NET_DIAG_HTTP_STATUS.load(Ordering::Acquire),
-        NET_DIAG_HTTP_BYTES.load(Ordering::Acquire),
-        NET_DIAG_HTTP_SOURCE.load(Ordering::Acquire),
-    )
-}
-
-pub fn get_net_diag_body_len() -> u32 {
-    NET_DIAG_HTTP_BODY_LEN.load(Ordering::Acquire)
-}
-
-pub fn get_net_diag_body_chunk(idx: usize) -> u64 {
-    let len = NET_DIAG_HTTP_BODY_LEN.load(Ordering::Acquire) as usize;
-    let start = idx * 8;
-    if start >= len {
-        return u64::MAX;
-    }
-
-    let end = core::cmp::min(start + 8, len);
-    let mut packed = 0u64;
-    let mut i = 0usize;
-    while i < (end - start) {
-        packed |= unsafe { (NET_DIAG_HTTP_BODY[start + i] as u64) << (i * 8) };
-        i += 1;
-    }
-    packed
-}
-
 impl PciDevice {
     /// Boot discovery only. Restore both BAR words and the command register;
     /// upper status bits are W1C and must never be echoed into a config write.
@@ -60,6 +25,10 @@ impl PciDevice {
     /// Boot discovery only. Restore both BAR words and the command register;
     /// upper status bits are W1C and must never be echoed into a config write.
     pub fn probe_boot_bar(&self, index: u8) -> Option<(u64, u64)> {
+        self.probe_boot_bar_inner(index, false)
+    }
+
+    fn probe_boot_bar_inner(&self, index: u8, allow_subpage: bool) -> Option<(u64, u64)> {
         assert_eq!(crate::ipc::BOOT_PHASE.load(Ordering::Acquire),
             crate::ipc::BootPhase::RegistryBuild as u8, "PCI_PROBE_AFTER_GENESIS");
         if index > 5 { return None; }
@@ -79,6 +48,7 @@ impl PciDevice {
         if wide { self.write_u32(at + 4, high); }
         self.write_u32(0x04, command);
         crate::pci_bar_bounds::decode_bar0(low, high, mask_low, mask_high)
+            .or_else(|| allow_subpage.then(|| crate::pci_bar_bounds::decode_subpage(low, high, mask_low, mask_high)).flatten())
     }
 
     /// Boot discovery only. Gives an unassigned 64-bit memory BAR (base 0, as the
@@ -114,29 +84,24 @@ impl PciDevice {
             let bars = match header { 0 => 6u8, _ => 0 };
             let mut i = 0u8;
             while i < bars {
-                let lo = unsafe { pci_config_read(b, d, f, 0x10 + i * 4) };
-                let wide = lo & 1 == 0 && (lo >> 1) & 3 == 2 && i + 1 < bars;
-                if wide && (b, d, f, i) != (self.bus, self.dev, self.func, index) {
-                    let base = (lo & !15) as u64 | (unsafe { pci_config_read(b, d, f, 0x14 + i * 4) } as u64) << 32;
-                    if base >= 1 << 32 {
-                        // Size it the way `probe_boot_bar` does: no decode while probing.
-                        let cmd = unsafe { pci_config_read(b, d, f, 0x04) } & 0xffff;
-                        unsafe {
-                            pci_config_write(b, d, f, 0x04, cmd & !7);
-                            pci_config_write(b, d, f, 0x10 + i * 4, u32::MAX);
-                            pci_config_write(b, d, f, 0x14 + i * 4, u32::MAX);
-                        }
-                        let m = ((unsafe { pci_config_read(b, d, f, 0x14 + i * 4) } as u64) << 32)
-                            | (unsafe { pci_config_read(b, d, f, 0x10 + i * 4) } & !15) as u64;
-                        unsafe {
-                            pci_config_write(b, d, f, 0x10 + i * 4, lo);
-                            pci_config_write(b, d, f, 0x14 + i * 4, (base >> 32) as u32);
-                            pci_config_write(b, d, f, 0x04, cmd);
-                        }
-                        top = top.max(base.saturating_add((!m).wrapping_add(1)));
+                let (wide, lo, base) = bar_addr(b, d, f, i, bars);
+                if wide && (b, d, f, i) != (self.bus, self.dev, self.func, index) && base >= 1 << 32 {
+                    let cmd = unsafe { pci_config_read(b, d, f, 0x04) } & 0xffff;
+                    unsafe {
+                        pci_config_write(b, d, f, 0x04, cmd & !7);
+                        pci_config_write(b, d, f, 0x10 + i * 4, u32::MAX);
+                        pci_config_write(b, d, f, 0x14 + i * 4, u32::MAX);
                     }
+                    let m = ((unsafe { pci_config_read(b, d, f, 0x14 + i * 4) } as u64) << 32)
+                        | (unsafe { pci_config_read(b, d, f, 0x10 + i * 4) } & !15) as u64;
+                    unsafe {
+                        pci_config_write(b, d, f, 0x10 + i * 4, lo);
+                        pci_config_write(b, d, f, 0x14 + i * 4, (base >> 32) as u32);
+                        pci_config_write(b, d, f, 0x04, cmd);
+                    }
+                    top = top.max(base.saturating_add((!m).wrapping_add(1)));
                 }
-                i += if wide { 2 } else { 1 };
+                i += 1 + wide as u8;
             }
             if header == 1 {
                 // Prefetchable window: base/limit at 0x24, upper words at 0x28/0x2c.
@@ -164,24 +129,7 @@ impl PciDevice {
 
     /// Like `probe_boot_bar`, but a BAR shorter than a page is accepted too.
     pub fn probe_boot_bar_any(&self, index: u8) -> Option<(u64, u64)> {
-        if let Some(found) = self.probe_boot_bar(index) { return Some(found); }
-        if index > 5 { return None; }
-        let at = 0x10 + index * 4;
-        let low = self.read_u32(at);
-        if low & 1 != 0 || !matches!((low >> 1) & 3, 0 | 2) { return None; }
-        let wide = ((low >> 1) & 3) == 2;
-        if wide && index == 5 { return None; }
-        let high = if wide { self.read_u32(at + 4) } else { 0 };
-        let command = self.read_u32(0x04) & 0xffff;
-        self.write_u32(0x04, command & !7);
-        self.write_u32(at, u32::MAX);
-        if wide { self.write_u32(at + 4, u32::MAX); }
-        let mask_low = self.read_u32(at);
-        let mask_high = if wide { self.read_u32(at + 4) } else { 0 };
-        self.write_u32(at, low);
-        if wide { self.write_u32(at + 4, high); }
-        self.write_u32(0x04, command);
-        crate::pci_bar_bounds::decode_subpage(low, high, mask_low, mask_high)
+        self.probe_boot_bar_inner(index, true)
     }
 
     pub fn read_u32(&self, offset: u8) -> u32 {
@@ -349,21 +297,24 @@ pub fn enumerate_bus() -> Vec<PciDevice> {
 /// starts inside the 4 KiB page at `page`. BARs are naturally aligned powers of
 /// two, so another window overlapping that page must start inside it. Reads BAR
 /// registers only; nothing is probed or written.
+fn bar_addr(b: u8, d: u8, f: u8, i: u8, bars: u8) -> (bool, u32, u64) {
+    let low = unsafe { pci_config_read(b, d, f, 0x10 + i * 4) };
+    let wide = low & 1 == 0 && (low >> 1) & 3 == 2 && i + 1 < bars;
+    let base = if low & 1 != 0 { 0 } else {
+        (low & !15) as u64 | if wide { (unsafe { pci_config_read(b, d, f, 0x14 + i * 4) } as u64) << 32 } else { 0 }
+    };
+    (wide, low, base)
+}
+
 pub fn page_exclusive(page: u64, bus: u8, dev: u8, func: u8, index: u8) -> bool {
     for (b, d, f, _) in present_functions() {
-        // Bridges (header type 1) have two BARs, ordinary functions six.
         let header = (unsafe { pci_config_read(b, d, f, 0x0c) } >> 16) as u8;
         let bars = match header & 0x7f { 0 => 6u8, 1 => 2, _ => 0 };
         let mut i = 0u8;
         while i < bars {
-            let low = unsafe { pci_config_read(b, d, f, 0x10 + i * 4) };
-            let wide = low & 1 == 0 && (low >> 1) & 3 == 2 && i + 1 < bars;
-            let base = if low & 1 != 0 { 0 } else {
-                (low & !15) as u64 | if wide { (unsafe { pci_config_read(b, d, f, 0x14 + i * 4) } as u64) << 32 } else { 0 }
-            };
-            let own = (b, d, f, i) == (bus, dev, func, index);
-            if !own && base != 0 && base >= page && base < page + 4096 { return false; }
-            i += if wide { 2 } else { 1 };
+            let (wide, _, base) = bar_addr(b, d, f, i, bars);
+            if (b, d, f, i) != (bus, dev, func, index) && base != 0 && base >= page && base < page + 4096 { return false; }
+            i += 1 + wide as u8;
         }
     }
     true

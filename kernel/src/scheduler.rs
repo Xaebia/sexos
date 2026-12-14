@@ -1439,52 +1439,6 @@ pub fn log_first_scheduled_pd(pd_id: u64) {
     }
 }
 
-#[inline]
-fn is_canonical(addr: u64) -> bool {
-    let sign = (addr >> 47) & 1;
-    let high = addr >> 48;
-    (sign == 0 && high == 0) || (sign == 1 && high == 0xFFFF)
-}
-
-pub unsafe fn debug_dump_iret_frame(next_ctx: *const TaskContext) {
-    // switch_to pops 15 GPR qwords + 1 dummy error, then iretq reads RIP/CS/RFLAGS/RSP/SS.
-    let iret_rsp = ((*next_ctx).kstack_top + (16 * 8)) as *const u64;
-    let rip = *iret_rsp.add(0);
-    let cs = *iret_rsp.add(1);
-    let rflags = *iret_rsp.add(2);
-    let rsp = *iret_rsp.add(3);
-    let ss = *iret_rsp.add(4);
-
-    serial_println!(
-        "iret.frame.qwords rsp={:#x} [0]={:#x} [1]={:#x} [2]={:#x} [3]={:#x} [4]={:#x}",
-        iret_rsp as u64, rip, cs, rflags, rsp, ss
-    );
-    serial_println!(
-        "iret.frame.check rip_canon={} rsp_canon={} rflags.bit1={} rflags.if={} cs={:#x} ss={:#x}",
-        is_canonical(rip),
-        is_canonical(rsp),
-        (rflags & 0x2) != 0,
-        (rflags & 0x200) != 0,
-        cs,
-        ss
-    );
-}
-
-pub unsafe fn debug_dump_user_entry_bytes(next_ctx: *const TaskContext) {
-    let rip = (*next_ctx).rip as *const u8;
-    let mut bytes = [0u8; 32];
-    core::ptr::copy_nonoverlapping(rip, bytes.as_mut_ptr(), bytes.len());
-
-    serial_println!(
-        "user.entry.bytes rip={:#x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
-        rip as u64,
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31]
-    );
-}
-
 /// Legacy hint only. Actual yield requires a saved user frame and the unified
 /// switch boundary; it must never publish a still-attached current task.
 pub fn yield_now() { core::hint::spin_loop(); }

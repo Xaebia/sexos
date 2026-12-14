@@ -279,9 +279,7 @@ pub fn init() {
                     let start = fb_addr & !0xFFF;
                     let end = fb_addr.checked_add(fb_size).and_then(|end| end.checked_add(4095))
                         .map(|end| end & !0xFFF).expect("BOOT_DISPLAY_FRAMEBUFFER_EXTENT");
-                    for va in (start..end).step_by(4096) {
-                        unsafe { crate::pku::set_page_user_accessible(va, pkey); }
-                    }
+                    unsafe { crate::pku::set_range_user_accessible(start, end, pkey); }
                     serial_println!("init: FB remapped USER_ACCESSIBLE ({:#x}, {} bytes) key={}",
                         fb_addr, fb_size, pkey);
                 }

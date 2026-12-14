@@ -127,28 +127,6 @@ impl HardwareAbstractionLayer for X86Hal {
         crate::hal::pci::enumerate_bus()
     }
 
-    fn get_framebuffer(&self) -> Option<crate::hal::Framebuffer> {
-        if let Some(fb_res) = crate::FB_REQUEST.response() {
-            if let Some(fb) = fb_res.framebuffers().iter().next() {
-                return Some(crate::hal::Framebuffer {
-                    address: fb.address() as u64,
-                    width: fb.width as u32,
-                    height: fb.height as u32,
-                    pitch: (fb.pitch / 4) as u32,
-                });
-            }
-        }
-        None
-    }
-
-    fn setup_timer(&self, _hz: u64) {
-        crate::apic::init_timer();
-    }
-
-    fn configure_interrupts(&self) {
-        // Already handled in init_advanced via init_apic
-    }
-
     fn tlb_flush_local(&self) {
         unsafe {
             let (p4_frame, flags) = Cr3::read();

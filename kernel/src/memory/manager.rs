@@ -1,5 +1,4 @@
 use x86_64::{PhysAddr, VirtAddr, structures::paging::{PageTable, OffsetPageTable, PageTableFlags, FrameAllocator, Size4KiB, PhysFrame}};
-use crate::pku;
 use super::allocator;
 use spin::Mutex;
 use lazy_static::lazy_static;
@@ -91,40 +90,98 @@ pub struct GlobalVas {
     pub frame_allocator: BootInfoFrameAllocator,
 }
 
-impl GlobalVas {
-    pub fn map_pku_range(&mut self, va: VirtAddr, size: u64, flags: PageTableFlags, pkey: u8) -> Result<(), &'static str> {
-        let start_page = x86_64::structures::paging::Page::<Size4KiB>::containing_address(va);
-        let end_page = x86_64::structures::paging::Page::<Size4KiB>::containing_address(va + size - 1u64);
+unsafe fn ensure_table(slot: *mut u64, parent_flags: u64, hhdm: u64, alloc: &mut BootInfoFrameAllocator, err: &'static str) -> Result<*mut u64, &'static str> {
+    let mut entry = *slot;
+    if entry & 1 == 0 {
+        let frame = alloc.allocate_frame().ok_or("Out of memory")?.start_address().as_u64();
+        core::ptr::write_bytes((frame + hhdm) as *mut u8, 0, 4096);
+        entry = frame | parent_flags;
+        *slot = entry;
+    } else {
+        if entry & (1 << 7) != 0 { return Err(err); }
+        if entry & parent_flags != parent_flags {
+            entry |= parent_flags;
+            *slot = entry;
+        }
+    }
+    Ok(((entry & 0x000f_ffff_ffff_f000) + hhdm) as *mut u64)
+}
 
-        for page in x86_64::structures::paging::Page::range_inclusive(start_page, end_page) {
-            let frame = self.frame_allocator.allocate_frame().ok_or("Out of memory")?;
-            unsafe {
-                use x86_64::structures::paging::Mapper;
-                self.mapper.map_to(page, frame, flags, &mut self.frame_allocator)
-                    .map_err(|_| "Mapping failed")?.flush();
-                pku::tag_virtual_address(page.start_address().as_u64(), pkey);
+impl GlobalVas {
+    /// Maps `[va, va + size)` with `flags` and `pkey` in one pass (2 MiB `PS` PDEs when `large`
+    /// and aligned, else 2 MiB PT chunks), avoiding per-page 4-level walks and redundant PKU re-walks.
+    fn map_range_batched(&mut self, va: VirtAddr, pa: Option<u64>, size: u64, flags: PageTableFlags, pkey: u8, err: &'static str, large: bool) -> Result<(), &'static str> {
+        if size == 0 { return Ok(()); }
+        let start = va.as_u64() & !0xFFF;
+        let end = ((va.as_u64() + size - 1) & !0xFFF) + 4096;
+        let hhdm = self.mapper.phys_offset().as_u64();
+        let pml4 = self.mapper.level_4_table_mut() as *mut PageTable as *mut u64;
+        let parent_flags = (PageTableFlags::PRESENT | PageTableFlags::WRITABLE | (flags & PageTableFlags::USER_ACCESSIBLE)).bits();
+        let leaf_bits = flags.bits() | ((pkey as u64 & 0xF) << 59);
+        let mut cur_va = start;
+        let mut phys = pa.map(|p| p & !0xFFF);
+
+        while cur_va < end {
+            let pml4_i = ((cur_va >> 39) & 0x1FF) as usize;
+            let pdpt_i = ((cur_va >> 30) & 0x1FF) as usize;
+            let pd_i = ((cur_va >> 21) & 0x1FF) as usize;
+            if large && (cur_va & 0x1F_FFFF) == 0 && phys.is_some_and(|p| p & 0x1F_FFFF == 0) && cur_va + (2 << 20) <= end {
+                unsafe {
+                    let pdpt = ensure_table(pml4.add(pml4_i), parent_flags, hhdm, &mut self.frame_allocator, err)?;
+                    let pd = ensure_table(pdpt.add(pdpt_i), parent_flags, hhdm, &mut self.frame_allocator, err)?;
+                    let slot = pd.add(pd_i);
+                    if *slot & 1 != 0 { return Err(err); }
+                    let p = phys.as_mut().unwrap();
+                    *slot = *p | leaf_bits | PageTableFlags::HUGE_PAGE.bits();
+                    *p += 2 << 20;
+                }
+                cur_va += 2 << 20;
+                continue;
             }
+            let next_2m = ((cur_va >> 21) + 1) << 21;
+            let block_end = end.min(next_2m);
+            let pt_start = ((cur_va >> 12) & 0x1FF) as usize;
+            let pt_count = ((block_end - cur_va) >> 12) as usize;
+
+            unsafe {
+                let pdpt = ensure_table(pml4.add(pml4_i), parent_flags, hhdm, &mut self.frame_allocator, err)?;
+                let pd = ensure_table(pdpt.add(pdpt_i), parent_flags, hhdm, &mut self.frame_allocator, err)?;
+                let pt = ensure_table(pd.add(pd_i), parent_flags, hhdm, &mut self.frame_allocator, err)?;
+                for i in pt_start..pt_start + pt_count {
+                    let slot = pt.add(i);
+                    if *slot & 1 != 0 { return Err(err); }
+                    let frame = match &mut phys {
+                        Some(p) => { let cur = *p; *p += 4096; cur }
+                        None => self.frame_allocator.allocate_frame().ok_or("Out of memory")?.start_address().as_u64(),
+                    };
+                    *slot = frame | leaf_bits;
+                }
+            }
+            cur_va = block_end;
+        }
+
+        let pages = (end - start) >> 12;
+        if pages <= 8 || flags.contains(PageTableFlags::GLOBAL) {
+            for page_va in (start..end).step_by(4096) {
+                x86_64::instructions::tlb::flush(VirtAddr::new(page_va));
+            }
+        } else {
+            crate::views::invalidate(u64::MAX);
         }
         crate::views::mapped(va.as_u64(), size);
         Ok(())
     }
 
+    pub fn map_pku_range(&mut self, va: VirtAddr, size: u64, flags: PageTableFlags, pkey: u8) -> Result<(), &'static str> {
+        self.map_range_batched(va, None, size, flags, pkey, "Mapping failed", false)
+    }
+
     pub fn map_physical_range(&mut self, va: VirtAddr, pa: u64, size: u64, flags: PageTableFlags, pkey: u8) -> Result<(), &'static str> {
-        use x86_64::structures::paging::{Page, Mapper};
-        let start_page = Page::<Size4KiB>::containing_address(va);
-        let end_page   = Page::<Size4KiB>::containing_address(va + size - 1u64);
-        let mut phys = pa & !0xFFF;
-        for page in Page::range_inclusive(start_page, end_page) {
-            let frame = PhysFrame::containing_address(PhysAddr::new(phys));
-            unsafe {
-                self.mapper.map_to(page, frame, flags, &mut self.frame_allocator)
-                    .map_err(|_| "FB map failed")?.flush();
-                pku::tag_virtual_address(page.start_address().as_u64(), pkey);
-            }
-            phys += 4096;
-        }
-        crate::views::mapped(va.as_u64(), size);
-        Ok(())
+        self.map_range_batched(va, Some(pa), size, flags, pkey, "FB map failed", false)
+    }
+
+    pub fn map_physical_range_2m(&mut self, va: VirtAddr, pa: u64, size: u64, flags: PageTableFlags, pkey: u8) -> Result<(), &'static str> {
+        self.map_range_batched(va, Some(pa), size, flags, pkey, "FB map failed", true)
     }
 }
 

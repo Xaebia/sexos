@@ -379,7 +379,7 @@ unsafe fn lapic_counts_over(lapic_ptr: *mut u32, wait: impl FnOnce() -> bool) ->
 }
 
 /// `ms` milliseconds by PIT channel 2 (one-shot); false if its output never went high.
-fn pit_wait(ms: u64) -> bool {
+pub(crate) fn pit_wait(ms: u64) -> bool {
     use x86_64::instructions::port::Port;
     const PIT_FREQ: u64 = 1_193_182;
     let count = ((PIT_FREQ * ms) / 1000).min(65535) as u16;
@@ -421,6 +421,7 @@ static TSC_PER_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 static NEXT_DEADLINE_TSC: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
 
 pub fn is_tsc_deadline() -> bool { TSC_DEADLINE_MODE.load(core::sync::atomic::Ordering::Acquire) }
+pub(crate) fn tsc_per_ms() -> u64 { TSC_PER_MS.load(core::sync::atomic::Ordering::Relaxed) }
 
 /// Catches up `TICKS` monotonically from the invariant TSC when in TSC-deadline mode.
 pub fn sync_ticks() -> u64 {

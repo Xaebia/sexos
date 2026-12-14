@@ -188,7 +188,8 @@ pub fn reserve_successor_from(predecessor:u32,successor:u32,holder:u32,slot:usiz
     retire_private_pages(&app.pages[..app.count],
         |leaf|unsafe{core::ptr::read_volatile(leaf as *const u64)},
         |leaf|unsafe{core::ptr::write_volatile(leaf as *mut u64,0)},
-        |va|crate::smp::tlb::flush(va)).expect("SUCCESSOR_RESERVE_LEAVES");
+        |_|{}).expect("SUCCESSOR_RESERVE_LEAVES");
+    crate::smp::tlb::flush_pages(app.count,app.pages[..app.count].iter().map(|p|p.va));
     if app.reusable{
         let (arena,pages)=crate::boot_memory::reserve_arena(app.pkey);
         app.arena=arena;app.arena_pages=pages.saturating_sub(LOANS);crate::program_tenancy::arena(app.target,arena,(pages*4096) as u64);

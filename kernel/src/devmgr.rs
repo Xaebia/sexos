@@ -108,11 +108,6 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
                     ok
                 } else { false }
             }
-            Lease::Hda => class_lease(&dev, crate::device_lease::Kind::Hda, pd, slot, first),
-            Lease::Ahci => class_lease(&dev, crate::device_lease::Kind::Ahci, pd, slot, first),
-            Lease::Wifi => class_lease(&dev, crate::device_lease::Kind::Wifi, pd, slot, first),
-            Lease::SerialIo => class_lease(&dev, crate::device_lease::Kind::SerialIo, pd, slot, first),
-            Lease::Thunderbolt => class_lease(&dev, crate::device_lease::Kind::Thunderbolt, pd, slot, first),
             Lease::NvidiaGpu => {
                 let ok = class_lease(&dev, crate::device_lease::Kind::NvidiaGpu, pd, slot, first);
                 #[cfg(all(target_arch = "x86_64", feature = "diagnostic-gpu-bar0-boot-window"))]
@@ -121,11 +116,19 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
                 }
                 ok
             }
-            Lease::Generic => class_lease(&dev, crate::device_lease::Kind::Generic, pd, slot, first),
             Lease::Virtio => virtio(&dev, pd, slot, first),
             Lease::Display => display_lease(&dev, pd),
             Lease::IntelDisplay => display_registers_lease(&dev, pd, slot, 0, sex_pdx::display_frames::INTEL_REGISTERS),
             Lease::AmdDisplay => display_registers_lease(&dev, pd, slot, sex_pdx::display_frames::AMD_REGISTER_BAR, sex_pdx::display_frames::AMD_REGISTERS),
+            other => {
+                use crate::device_lease::Kind;
+                let k = match other {
+                    Lease::Hda => Kind::Hda, Lease::Ahci => Kind::Ahci, Lease::Wifi => Kind::Wifi,
+                    Lease::SerialIo => Kind::SerialIo, Lease::Thunderbolt => Kind::Thunderbolt,
+                    _ => Kind::Generic,
+                };
+                class_lease(&dev, k, pd, slot, first)
+            }
         };
         if !leased { continue; }
         held[index] += 1;
