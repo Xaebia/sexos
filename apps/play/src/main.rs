@@ -13,7 +13,9 @@
 //! S shows or hides subtitles, A plays the next sound track,
 //! [ and ] play slower and faster (= back to normal). C lists the chapters, PgUp/PgDn
 //! jump between them, Enter takes the "Skip intro" card, 1-9 jump to 10%-90%, M mutes, E opens the sound
-//! menu (boost to 300%, equalizer presets, dialogue lift), B toggles a 200% boost. F11 closes. The keyboard's media keys work too, wherever
+//! menu (boost to 300%, equalizer presets, dialogue lift), B toggles a 200% boost.
+//! F, a double click on the picture, or the transport's corner button toggles fullscreen;
+//! Escape leaves fullscreen. F11 closes. The keyboard's media keys work too, wherever
 //! the focus is, while Qupid is the program playing (Shell routes them): play/pause
 //! toggles and stop pauses at the start.
 #![no_std]
@@ -32,6 +34,7 @@ mod queue_sync;
 mod spatial_audio;
 mod theater;
 mod thumb;
+mod viewport;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -303,15 +306,15 @@ fn draw_noir_text(
         if pen / FX >= limit - 6 {
             break;
         }
-        let Some(id) = font.glyph(ch as u32) else {
+        let Some((gf, id, gn)) = sex_font::stack::pick(&font, ch, false) else {
             pen += (px_h / 2) * FX;
             prev = None;
             continue;
         };
         if let Some(p) = prev {
-            pen += font.kerning(p, id, size);
+            pen += (if gn == 0 { gf.kerning(p, id, size) } else { 0 });
         }
-        let adv = font.advance(id, size);
+        let adv = gf.advance(id, size);
         let gx0 = (pen / FX) - pad as i32;
         let gw = ((adv / FX).max(0) as usize + 2 * pad + 2).min(64);
         if gw > 0 && line_h > 0 && line_h <= 64 {
@@ -326,7 +329,7 @@ fn draw_noir_text(
                 *b = 0;
             }
             let sub = pen - (pen / FX) * FX + pad as i32 * FX;
-            font.draw(id, size, sub, asc + FX, gw, line_h, &mut acc[..slen], &mut glyph[..gw * line_h]);
+            gf.draw(id, size, sub, asc + FX, gw, line_h, &mut acc[..slen], &mut glyph[..gw * line_h]);
             for row in 0..line_h {
                 let py = y + row as i32;
                 if py < 0 || py >= bh as i32 {
@@ -354,7 +357,7 @@ fn draw_noir_text(
             }
         }
         pen += adv;
-        prev = Some(id);
+        prev = (gn == 0).then_some(id);
     }
 }
 
@@ -455,6 +458,8 @@ enum Outcome { Ended, Next, Previous, Closed }
 /// (state, time, place in the playlist, speed) for a moment after each key and while
 /// paused.
 struct Ui {
+    viewport: viewport::Viewport,
+    last_click: Option<(u64, i16, i16)>,
     subs: Option<Subs>,
     controls: Option<captions::Painter>,
     controls_until: u64,
@@ -556,11 +561,9 @@ fn clock(out: &mut alloc::string::String, ms: u64) {
 
 /// The current picture with subtitles and controls over it.
 fn present(window: &mut Window, player: &mut Player, ui: &mut Ui, at_ms: i64) {
-    let (w, h) = player.size();
-    if w == 0 || player.picture().len() < w * h { return; }
-    // Every pixel is the new picture: no need to carry the last frame over.
-    window.frame(w, h).copy_from_slice(player.picture());
-    let showing = player.paused() || sex_pdx::get_ticks() < ui.controls_until;
+    let (w, h) = window.size();
+    if !ui.viewport.draw(window.frame(w, h), (w, h), player.picture(), player.size()) { return; }
+    let showing = controls_visible(player, ui);
     // Captions sit above the controls band while it shows, never under it.
     let reserve = match (ui.controls.as_ref(), showing) { (Some(c), true) => c.controls_band(h), _ => 0 };
     if let Some(s) = ui.subs.as_mut().filter(|s| s.on) {
@@ -584,6 +587,21 @@ fn present(window: &mut Window, player: &mut Player, ui: &mut Ui, at_ms: i64) {
         if player.speed() != 100 { let _ = write!(text, "   {}%", player.speed()); }
         let progress = if total > 0 { (at_ms.max(0) as u64).min(total) * 1000 / total } else { 0 };
         c.controls(&mut window.pixels()[..w * h], w, h, &text, progress as u32);
+        if let Some((x, y)) = fullscreen_glyph_center(w, h) {
+            let pixels = window.pixels();
+            for &dx in &[-7isize, 7] {
+                for &dy in &[-7isize, 7] {
+                    let corner_x = x.wrapping_add_signed(dx);
+                    let corner_y = y.wrapping_add_signed(dy);
+                    for edge in 0..7isize {
+                        let stroke_x = corner_x.wrapping_add_signed(-dx.signum() * edge);
+                        let stroke_y = corner_y.wrapping_add_signed(-dy.signum() * edge);
+                        pixels[corner_y * w + stroke_x] = 0x00ff_ffff;
+                        pixels[stroke_y * w + corner_x] = 0x00ff_ffff;
+                    }
+                }
+            }
+        }
         if text != c.shown {
             sex_pdx::serial_record!("[play.controls] text={}", text);
             c.shown = text;
@@ -599,7 +617,20 @@ fn present(window: &mut Window, player: &mut Player, ui: &mut Ui, at_ms: i64) {
         if !text.is_empty() { c.card(&mut window.pixels()[..w * h], w, h, &text); }
     }
     ui.drawn_ms = at_ms;
-    window.show_pixels(w, h);
+    window.show_frame(w, h);
+}
+
+fn controls_visible(player: &Player, ui: &Ui) -> bool {
+    player.paused() || sex_pdx::get_ticks() < ui.controls_until
+}
+
+fn fullscreen_glyph_center(w: usize, h: usize) -> Option<(usize, usize)> {
+    (w >= 32 && h >= 32).then(|| (w - 24, h - 18))
+}
+
+fn set_fullscreen(window: &Window, enabled: bool) {
+    let delivered = window.request_fullscreen(enabled);
+    sex_pdx::serial_record!("[play.fullscreen.request] enabled={} delivered={}", enabled as u8, delivered as u8);
 }
 
 /// Handles keys and close; an outcome when this item is done.
@@ -607,9 +638,36 @@ fn keys(window: &mut Window, player: &mut Player, ui: &mut Ui) -> Option<Outcome
     let mut any = false;
     while let Some(e) = window.poll() {
         match e {
+            Event::Resize { .. } => {
+                ui.last_click = None;
+                any = true;
+            }
+            Event::Pointer(p) if p.kind == (sex_pdx::app_pointer::Kind::Down { button: 0 }) => {
+                let size = window.size();
+                let point = (p.x as usize, p.y as usize);
+                let glyph = controls_visible(player, ui) && ui.controls.is_some()
+                    && fullscreen_glyph_center(size.0, size.1).is_some_and(|(x, y)| {
+                        point.0.abs_diff(x) <= 13 && point.1.abs_diff(y) <= 13
+                    });
+                let now = sex_pdx::get_ticks();
+                let in_video = viewport::contains(size, player.size(), point);
+                let double = in_video && ui.last_click.is_some_and(|(at, x, y)| {
+                    now.saturating_sub(at) <= 350 && x.abs_diff(p.x) <= 8 && y.abs_diff(p.y) <= 8
+                });
+                ui.last_click = (in_video && !glyph && !double).then_some((now, p.x, p.y));
+                if glyph || double {
+                    set_fullscreen(window, !window.fullscreen());
+                }
+                any = true;
+            }
             Event::Close => return Some(Outcome::Closed),
             Event::Key(k) => {
                 any = true;
+                if k.code == 0x21 || (k.code == 0x01 && window.fullscreen()) {
+                    ui.last_click = None;
+                    set_fullscreen(window, k.code != 0x01 && !window.fullscreen());
+                    continue;
+                }
                 // The sound menu takes the arrows while it is open.
                 if let Some(row) = ui.sound_menu {
                     let mut changed = false;
@@ -643,7 +701,7 @@ fn keys(window: &mut Window, player: &mut Player, ui: &mut Ui) -> Option<Outcome
                         ui.effects.boost_percent, ui.effects.preset.id(), ui.effects.bass_db, ui.effects.voice_db, ui.effects.treble_db, ui.effects.dialogue_drc as u8);
                 }
                 57 | 37 | sex_pdx::app_key::KEY_PLAY_PAUSE => {
-                    if player.paused() { player.play() } else { player.pause() }
+                    if player.paused() || player.ended() { player.play() } else { player.pause() }
                     sex_pdx::serial_record!("[play.paused] {}", player.paused() as u8);
                 }
                 0x69 | 0x6a | 36 | 38 => {
@@ -752,6 +810,46 @@ fn keys(window: &mut Window, player: &mut Player, ui: &mut Ui) -> Option<Outcome
     None
 }
 
+/// Pictures per second as shown, and how many were dropped, logged every few seconds
+/// while playing (`[qupid.fps]`) and once at the end (`[qupid.fps.total]`). `late` were
+/// skipped to catch up with the clock, `busy` while Display still read the last one.
+struct Rate { since: u64, drawn_at: u64, shown: u32, late: u32, busy: u32, work_ms: u64, work_max: u64, total: (u32, u32, u32) }
+
+const RATE_EVERY_MS: u64 = 5000;
+const SKIP_AT_MOST_MS: u64 = 100;
+
+impl Rate {
+    fn new() -> Rate { Rate { since: sex_pdx::get_ticks(), drawn_at: 0, shown: 0, late: 0, busy: 0, work_ms: 0, work_max: 0, total: (0, 0, 0) } }
+    fn work(&mut self, ms: u64) { self.work_ms += ms; self.work_max = self.work_max.max(ms); }
+    /// Starts a new period (after a report or a pause), keeping the totals.
+    fn restart(&mut self) {
+        let total = (self.total.0 + self.shown, self.total.1 + self.late, self.total.2 + self.busy);
+        *self = Rate { total, drawn_at: self.drawn_at, ..Rate::new() };
+    }
+    fn tick(&mut self, player: &mut Player, num: u32, den: u32) {
+        if sex_pdx::get_ticks() - self.since >= RATE_EVERY_MS && !player.paused() {
+            self.report(player, num, den, false);
+            self.restart();
+        }
+    }
+    fn report(&mut self, player: &mut Player, num: u32, den: u32, last: bool) {
+        let ms = (sex_pdx::get_ticks() - self.since).max(1);
+        if self.shown + self.late + self.busy > 0 {
+            let (late_ms, at_ms) = (player.late_ms, player.time_ms());
+            // In hundredths, so 59.94 reads 5994.
+            sex_pdx::serial_record!(
+                "[qupid.fps] fps_x100={} want_x100={} shown={} dropped_late={} dropped_busy={} ms={} step_ms={} step_max_ms={} late_ms={} at_ms={}",
+                self.shown as u64 * 100_000 / ms, num as u64 * 100 / den.max(1) as u64, self.shown, self.late, self.busy, ms,
+                self.work_ms, self.work_max, late_ms, at_ms
+            );
+        }
+        if last {
+            sex_pdx::serial_record!("[qupid.fps.total] shown={} dropped_late={} dropped_busy={}",
+                self.total.0 + self.shown, self.total.1 + self.late, self.total.2 + self.busy);
+        }
+    }
+}
+
 struct Played { pictures: u32, sound_frames: u64, outcome: Outcome, at_ms: i64, duration_ms: u64 }
 
 /// Plays the stream from `start_ms`; returns what was shown and heard and how it
@@ -800,10 +898,22 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
         say(window, &text);
     }
     let mut stalled = false;
-    let mut saved_at = sex_pdx::get_ticks();
     let mut flash = false;
-    let outcome = loop {
+    // Where it was left is saved only while nothing plays (paused, closed, ended):
+    // a save is several Files commits, and on the x17 it held the loop for ~4 s
+    // every 5 s, freezing the picture.
+    let mut was_paused = player.paused();
+    let mut rate = Rate::new();
+    let outcome = 'playing: loop {
+        let turn = sex_pdx::get_ticks();
         if let Some(o) = keys(window, &mut player, ui) { break o; }
+        let paused = player.paused();
+        if paused && !was_paused {
+            let at = player.time_ms().max(0) as u64;
+            progress(window, at, player.duration_ms());
+        }
+        if paused != was_paused { rate.restart(); }
+        was_paused = paused;
         if let Some(card) = ui.up_next.as_mut() {
             match card.at(player.time_ms().max(0) as u64) {
                 UpNext::Go => {
@@ -821,16 +931,23 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
             stalled = true;
             sex_pdx::serial_record!("[play.sound.stalled] played={} pending={}", played, pending);
         }
-        if sex_pdx::get_ticks() - saved_at > 5000 {
-            saved_at = sex_pdx::get_ticks();
-            let at = player.time_ms().max(0) as u64;
-            progress(window, at, player.duration_ms());
-        }
-        match player.step() {
+        let before_step = sex_pdx::get_ticks();
+        let step = player.step();
+        rate.work(sex_pdx::get_ticks() - before_step);
+        match step {
             Step::Picture { n, at_ms } => {
+                // A newer picture is already due: this one is late, so skip drawing it
+                // and catch up rather than show a burst of stale pictures (a player
+                // that never catches up still draws one in every SKIP_AT_MOST_MS).
                 // Display still reads the other page: drop this picture rather than
                 // hold up decoding and sound until it is done.
-                if window.ready() { present(window, &mut player, ui, at_ms); }
+                let now = sex_pdx::get_ticks();
+                if player.behind() && now - rate.drawn_at < SKIP_AT_MOST_MS { rate.late += 1; }
+                else if window.ready() {
+                    present(window, &mut player, ui, at_ms);
+                    rate.shown += 1;
+                    rate.drawn_at = now;
+                } else { rate.busy += 1; }
                 // A picture that turns bright in the middle is logged with the tick it
                 // was shown at: the A/V sync gate lines these up with its beeps.
                 let mid = player.picture().get((h / 2) * w + w / 2).copied().unwrap_or(0);
@@ -848,9 +965,38 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
                 // Controls fade a moment after the last key even while paused.
                 let _ = sex_pdx::sys_wait_self_ticks(30);
             }
+            Step::Ended if ui.next_label.is_none() && ui.item.1 == 1 && !player.picture().is_empty() => {
+                // The final decoded picture remains the window's content after EOF.
+                // Keep the live Player and Ui so resize/fullscreen input can repaint it;
+                // do no decode or scaling work while there is no event.
+                let ms = sex_pdx::get_ticks() - begun;
+                sex_pdx::serial_record!("[play.done] frames={} ms={} w={} h={} sound_frames={} played={} late_ms={}",
+                    player.shown, ms, w, h, player.heard, player.played(), player.late_ms);
+                let at = player.time_ms();
+                present(window, &mut player, ui, at);
+                loop {
+                    if let Some(o) = keys(window, &mut player, ui) { break 'playing o; }
+                    // Seeking or replaying from the retained controls resumes the
+                    // ordinary playback loop without losing the final picture.
+                    if !player.ended() { continue 'playing; }
+                    if ui.controls_until != 0 && !controls_visible(&player, ui) {
+                        ui.controls_until = 0;
+                        present(window, &mut player, ui, at);
+                    }
+                    let _ = sex_pdx::sys_wait_self_ticks(30);
+                }
+            }
             Step::Ended => break Outcome::Ended,
         }
+        // A turn of the loop (keys, a decode step, drawing) that held the pictures up
+        // for longer than a few frames is named, with how long.
+        let took = sex_pdx::get_ticks() - turn;
+        if took > 100 && !player.paused() {
+            sex_pdx::serial_record!("[qupid.stall] ms={} at_ms={}", took, player.time_ms());
+        }
+        rate.tick(&mut player, num, den);
     };
+    rate.report(&mut player, num, den, true);
     let at_ms = player.time_ms();
     if outcome == Outcome::Closed {
         sex_pdx::serial_record!("[play.closed] target={} task={} frames={}", window.target, window.task, player.shown);
@@ -898,8 +1044,9 @@ impl Resume {
             out.extend_from_slice(p);
             out.push(b'\n');
         }
+        let began = sex_pdx::get_ticks();
         let ok = files::write(window, RESUME_FILE, &out).is_ok();
-        sex_pdx::serial_record!("[play.resume.saved] ms={} kept={} ok={}", ms, keep as u8, ok as u8);
+        sex_pdx::serial_record!("[play.resume.saved] ms={} kept={} ok={} took_ms={}", ms, keep as u8, ok as u8, sex_pdx::get_ticks() - began);
     }
 }
 
@@ -918,7 +1065,7 @@ fn playlist(window: &mut Window, words: &[&[u8]]) {
     }
     if items.is_empty() { return fail(window, b"Usage: run qupid @VIDEO.mp4 [@SUBTITLES.srt] [@MORE.mp4 ...], or run qupid --library @FOLDER"); }
     let mut resume = Resume::load(window);
-    let mut ui = Ui { subs: None, controls: captions::Painter::new(), controls_until: 0, item: (0, items.len()), drawn_ms: 0,
+    let mut ui = Ui { viewport: Default::default(), last_click: None, subs: None, controls: captions::Painter::new(), controls_until: 0, item: (0, items.len()), drawn_ms: 0,
         chapters: Vec::new(), segments: Vec::new(), card: captions::Painter::new(), chapter_list_until: 0, muted: false,
         next_label: None, up_next: None, up_next_left: None, sound_menu: None, effects: AudioDspConfig::default() };
     let mut i = 0usize;

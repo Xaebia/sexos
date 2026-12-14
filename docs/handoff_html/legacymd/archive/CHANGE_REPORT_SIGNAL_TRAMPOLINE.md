@@ -11,7 +11,7 @@ This change set implements a first-pass lock-free, message-based signal delivery
 - `kernel/src/capability.rs`
 - `kernel/src/initrd.rs`
 - `kernel/src/ipc.rs`
-- `kernel/src/ipc_ring.rs`
+- `crates/sex-kernel-rules/src/ipc_ring.rs`
 - `kernel/src/scheduler.rs`
 - `kernel/src/servers/sexc.rs`
 - `kernel/tests/phase11_signals.rs`

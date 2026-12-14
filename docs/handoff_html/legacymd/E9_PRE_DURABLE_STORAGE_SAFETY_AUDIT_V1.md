@@ -249,6 +249,6 @@ These are not bugs — they are design constraints that E9 should account for:
 | `kernel/src/pd/create.rs` | (partial) | PD creation with PKU key assignment |
 | `kernel/src/scheduler.rs` | 493 | Task/scheduler — concurrency context |
 | `kernel/src/interrupts.rs` | 708 | IDT, interrupt safety |
-| `kernel/src/ipc_ring.rs` | 69 | Lock-free ring buffer |
+| `crates/sex-kernel-rules/src/ipc_ring.rs` | 69 | Lock-free ring buffer |
 | `kernel/src/core_local.rs` | 113 | Per-CPU data |
 | `kernel/src/smp.rs` | 19 | SMP primitives |

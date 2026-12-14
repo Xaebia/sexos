@@ -3,7 +3,7 @@
 extern crate self as spin;
 extern crate self as sex_pdx;
 use std::sync::atomic::{AtomicPtr,Ordering};
-#[path="../kernel/src/ipc_v2/inbox.rs"]pub mod inbox;
+#[path="../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"]pub mod inbox;
 pub struct Mutex<T>(std::sync::Mutex<T>);
 impl<T> Mutex<T>{pub const fn new(v:T)->Self{Self(std::sync::Mutex::new(v))}pub fn lock(&self)->std::sync::MutexGuard<'_,T>{self.0.lock().unwrap()}pub fn try_lock(&self)->Option<std::sync::MutexGuard<'_,T>>{self.0.try_lock().ok()}}
 pub const SEXFS_V0_META_END_LBA:u64=47;pub const SEXDRIVE_AP4_MULTI_BASE_LBA:u64=128;
@@ -11,7 +11,7 @@ pub mod program_store{pub const DIRECTORY_LBA:u64=2048;}
 #[path="../crates/sex-pdx/src/crash_log.rs"]mod wire;
 pub mod crash_log{pub use crate::wire::*;pub fn poll(){}pub fn service(_:u32,_:u32,_:bool){}pub fn fault(_:u32,_:u64,_:u64,_:u64,_:u64,_:&str){}}
 #[path="../kernel/src/capability_slot.rs"]mod capability_slot;
-#[path="../kernel/src/task_ownership.rs"]pub mod task_ownership;
+#[path="../crates/sex-kernel-rules/src/task_ownership.rs"]pub mod task_ownership;
 #[macro_export]macro_rules! serial_println{($($t:tt)*)=>{{let _=format_args!($($t)*);}};}
 pub mod endpoint{pub const E_CLOSED:u64=0xFFFF_FFFF_FFFF_FFF3;pub const E_RESTARTED:u64=0xFFFF_FFFF_FFFF_FFF7;}
 mod ipc_v2{pub mod syscall{pub fn teardown_pd(_:u32,_:u64)->usize{0}}}
@@ -38,7 +38,8 @@ mod ipc{
  pub const MAX_DOMAINS:usize=1024;
  pub struct Registry;pub static DOMAIN_REGISTRY:Registry=Registry;impl Registry{pub fn get(&self,id:u32)->Option<&'static crate::capability::ProtectionDomain>{let p=crate::REGISTRY.get(id as usize)?.load(crate::Ordering::Acquire);unsafe{p.as_ref()}}}
 }
-mod boot_memory{pub fn existing_leaf_address(_:u64)->Option<u64>{None}pub fn arena_leaf(_:u64,_:u8)->Option<u64>{None}pub fn backing(_:u64)->u64{0}pub fn copy_frame(_:u64,_:u64){}pub fn write_frames(_:u64,_:&[u8]){}}
+mod boot_memory{pub fn existing_leaf_address(_:u64)->Option<u64>{None}pub fn for_each_leaf(_:u64,_:u64,_:impl FnMut(u64)){}pub fn arena_leaf(_:u64,_:u8)->Option<u64>{None}pub fn backing(_:u64)->u64{0}pub fn copy_frame(_:u64,_:u64){}pub fn zero_frame(_:u64){}pub fn frame_is_zero(_:u64)->bool{true}pub fn write_frames(_:u64,_:&[u8]){}}
+mod app_resources { pub fn end_loans_of(_: u32) -> Option<()> { Some(()) } }
 mod program_frames{pub fn take()->Option<u64>{None}pub fn give(_:u64){}}
 #[path="../crates/sex-pdx/src/program_image.rs"]mod program_image;
 #[path="../crates/sex-pdx/src/program_code.rs"]pub mod program_code;
@@ -46,6 +47,7 @@ pub struct HhdmResp{pub offset:u64}pub struct HhdmReq;impl HhdmReq{pub fn respon
 mod smp{pub mod tlb{pub fn flush_pages(_:usize,_:impl Iterator<Item=u64>){}}}
 mod pci_command{pub fn quiesce(_: &crate::capability::ProtectionDomain){}}
 mod iommu{pub fn revoke(_:u32){}}
+mod lease_handover { pub fn holder_died(_: &crate::capability::ProtectionDomain) {} }
 mod device_irq{pub fn snapshot(_:u32){}pub fn reset_begin(_:u32)->bool{false}pub fn reset_end(_:u32){}}
 mod program_workers{pub fn end(_:u32){}pub fn all_dead(_:u32)->bool{true}}
 mod console{pub fn stop(_:std::fmt::Arguments)->!{panic!("unexpected desktop stop")}}

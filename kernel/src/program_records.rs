@@ -58,17 +58,6 @@ static LAST_POLLED:AtomicU64=AtomicU64::new(0);
 static NEXT_TASK:AtomicU32=AtomicU32::new(0x8000_0000);
 static WHEEL:[[AtomicU64;WHEEL_WORDS];WHEEL_SLOTS]=[const{[const{AtomicU64::new(0)};WHEEL_WORDS]};WHEEL_SLOTS];
 
-/// How many records and how much memory this machine can spare. Small machines keep
-/// a token pool, so the same code runs everywhere.
-const fn sizing(free_bytes:u64)->(usize,u64){
-    let mib=1024*1024;
-    if free_bytes<768*mib{return(16,4*mib)}
-    let spare=free_bytes-512*mib;
-    let pool=if spare>=1024*mib{1024*mib}else if spare>=512*mib{512*mib}else{256*mib};
-    let records=pool/(128*1024);
-    (if records>CAPACITY as u64{CAPACITY}else{records as usize},pool)
-}
-
 static LOCKED:AtomicBool=AtomicBool::new(false);
 struct Held;
 impl Drop for Held{fn drop(&mut self){LOCKED.store(false,Ordering::Release);}}
@@ -86,7 +75,7 @@ fn virtual_page(index:usize,page:usize)->u64{ARENA+index as u64*SLICE+page as u6
 pub fn init(shell:u32){
     assert_eq!(crate::ipc::BOOT_PHASE.load(Ordering::Acquire),crate::ipc::BootPhase::RegistryBuild as u8,"RECORDS_AFTER_BOOT");
     let free=crate::memory::allocator::debug_global_free_frames()*PAGE;
-    let (count,pool_bytes)=sizing(free);
+    let (count,pool_bytes)=sex_program_rules::record_pool::sizing(free,CAPACITY);
     // The pool is a stack of frames, so it need not be one block: a 2 GiB machine may have
     // no 512 MiB block left whole. Take the largest blocks there are, each a BOOT region.
     let frames=(pool_bytes/PAGE) as usize;
@@ -167,15 +156,6 @@ fn evict(){
     if tenant!=0{set_present(tenant-1,false);}
 }
 /// Copy into a record's frames by its page table, as pages need not be contiguous.
-fn write_window(rec:&Record,mut at:u64,mut bytes:&[u8]){
-    while !bytes.is_empty(){
-        let page=(at/PAGE) as usize;let inside=at%PAGE;
-        let frame=unsafe{core::ptr::read_volatile(leaf(rec,page))}&PTE_FRAME;
-        let take=bytes.len().min((PAGE-inside) as usize);
-        crate::boot_memory::write_frames(frame+inside,&bytes[..take]);
-        bytes=&bytes[take..];at+=take as u64;
-    }
-}
 fn free_pages(rec:&mut Record){
     for_each_page(rec,|_,entry|unsafe{
         let value=core::ptr::read_volatile(entry);
@@ -208,27 +188,14 @@ fn start_one(index:usize,elf:&[u8],image:&crate::program_image::Image)->Result<(
         crate::boot_memory::zero_frame(frame);
         unsafe{core::ptr::write_volatile(leaf(rec,page),frame|4|2|key|(1<<63));}
     }
-    for segment in &image.segments[..image.count]{
-        let from=segment.offset as usize;
-        write_window(rec,segment.window,&elf[from..from+segment.file as usize]);
-    }
-    for relocation in 0..image.rela_count{
-        let (at,value)=crate::program_image::relocation(elf,image,relocation,base).ok_or(3u64)?;
-        write_window(rec,at,&value.to_le_bytes());
-    }
+    let frame=|page:u64|unsafe{core::ptr::read_volatile(leaf(rec,page as usize))}&PTE_FRAME;
+    crate::program_image::fill(elf,image,base,|page,inside,bytes|{crate::boot_memory::write_frames(frame(page)+inside as u64,bytes);true}).map_err(|_|3u64)?;
     // Records keep the programs' rule: no WRPKRU/XRSTOR/XRSTORS in code, on the relocated
     // bytes, scanned across each run of adjacent code pages (sex_pdx::program_code).
     let hhdm=crate::HHDM_REQUEST.response().ok_or(3u64)?.offset;
-    let (mut scan,mut next)=(sex_pdx::program_code::Scan::new(),u64::MAX);
-    for segment in image.segments[..image.count].iter().filter(|s|s.executable){
-        if segment.window/PAGE!=next{scan=sex_pdx::program_code::Scan::new()}
-        next=(segment.window+segment.memory).div_ceil(PAGE);
-        for page in (segment.window/PAGE)..next{
-            let frame=unsafe{core::ptr::read_volatile(leaf(rec,page as usize))}&PTE_FRAME;
-            if scan.feed(unsafe{core::slice::from_raw_parts((frame+hhdm) as *const u8,PAGE as usize)},false).is_some(){
-                crate::serial_println!("[record.rejected] index={} reason=key_instruction page={}",index,page);return Err(3)}
-        }
-    }
+    let code=|page:u64|image.executable(page).then(||unsafe{core::slice::from_raw_parts((frame(page)+hhdm) as *const u8,PAGE as usize)});
+    if let Some((page,_))=sex_pdx::program_code::scan_pages(last as u64,code){
+        crate::serial_println!("[record.rejected] index={} reason=key_instruction page={}",index,page);return Err(3)}
     let id=NEXT_TASK.fetch_add(1,Ordering::Relaxed);
     let stack_top=virtual_page(index,STACK_FIRST+STACK_PAGES)-16;
     unsafe{(*rec.task).rearm(id,base+image.entry,stack_top,&*rec.pd);}

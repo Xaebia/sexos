@@ -1,4 +1,4 @@
 pub mod allocator;
 pub mod manager;
-pub mod va_allocator;
+pub use sex_kernel_rules::va_allocator;
 pub mod kheap;

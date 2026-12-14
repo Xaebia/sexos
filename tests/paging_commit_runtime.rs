@@ -21,7 +21,7 @@ pub struct HhdmRequest; pub struct HhdmResponse {pub offset:u64}
 impl HhdmRequest {pub fn response(&self)->Option<HhdmResponse>{Some(HhdmResponse{offset:0})}}
 pub static HHDM_REQUEST:HhdmRequest=HhdmRequest;
 #[macro_export] macro_rules! serial_println {($($arg:tt)*)=>{{ let _=format_args!($($arg)*); }};}
-#[path="../kernel/src/paging_state.rs"] mod paging_state;
+#[path="../crates/sex-kernel-rules/src/paging_state.rs"] mod paging_state;
 #[path="../kernel/src/capability_slot.rs"] mod capability_slot;
 mod capability {
     use crate::paging_state::*;

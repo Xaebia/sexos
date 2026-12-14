@@ -1,5 +1,7 @@
 # SexOS system catalogue: Chinese (PRC, Simplified).
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = 语言
@@ -83,6 +85,8 @@ app-vegavis = AI 助手
 app-vegavis-search = 助手, 聊天, 人工智能, zhushou
 app-sexport = 游戏启动器
 app-sexport-search = 游戏, youxi
+app-valentine = 邮件
+app-valentine-search = 邮件, 电子邮件, youjian
 app-mesh = 系统监视器
 app-mesh-search = 任务, 进程, 活动监视器, renwu
 app-whorl = 恢复控制台
@@ -112,6 +116,11 @@ setup-phone-title = 用手机登录
 setup-phone-ready = 用手机上的 { -leeloo } 扫描二维码。
 setup-phone-soon = { -leeloo } 登录即将推出：用手机扫描二维码即可。
 setup-phone-later = 稍后可在“用户与账户”中添加。
+setup-phone-scan = 用手机相机扫描二维码，添加手机的通行密钥。
+setup-phone-optional = 可选：稍后可在“用户与账户”中添加。
+setup-phone-added = 已添加你的手机。在锁屏界面选择“用手机登录”。
+setup-phone-another = 稍后可在“用户与账户”中再添加一部。
+setup-phone-add = 添加手机…
 setup-idle-sub = 你离开时电脑会怎么做。
 setup-idle-short = 5 分钟后变暗，10 分钟后锁定，15 分钟后关闭屏幕
 setup-idle-long = 10 分钟后变暗，15 分钟后锁定，30 分钟后关闭屏幕
@@ -129,3 +138,53 @@ setup-continue-no-password = 不设密码继续
 setup-banner-title = 完成 { -brand } 设置
 setup-banner-sub = 时区、账户和屏幕锁定尚未设置。
 setup-banner-button = 继续设置
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = 外观
+ui-desktop-widgets = 桌面与小组件
+ui-displays = 显示器
+ui-sound = 声音
+ui-trackpad-mouse = 触控板与鼠标
+ui-keyboard = 键盘
+ui-language-region = 语言与地区
+ui-accessibility = 辅助功能
+ui-lock-screen-power = 锁屏与电源
+ui-users-accounts = 用户与账户
+ui-date-time = 日期与时间
+ui-privacy-security = 隐私与安全性
+ui-apps-notifications = 应用与通知
+ui-storage = 储存空间
+ui-software-update = 软件更新
+ui-about = 关于
+ui-trackpad = 触控板
+ui-scroll-spaces = 滚动与空间
+ui-mouse = 鼠标
+ui-output = 输出
+ui-display = 显示
+ui-night-light = 夜灯
+ui-wallpaper-widgets = 墙纸与小组件
+ui-hot-corners = 触发角
+ui-text-input = 文本输入
+ui-shortcuts = 快捷键
+ui-the-grafted-system-starts-with = 嫁接后的系统将使用
+ui-lock-screen = 锁屏
+ui-energy = 能耗
+ui-vision = 视觉
+ui-default-apps = 默认应用
+ui-open-at-login = 登录时打开
+ui-hide-notifications-from = 隐藏以下应用的通知
+ui-language = 语言
+ui-menus-messages-and-apps = 菜单、消息和应用
+ui-formats = 格式
+ui-how-dates-times-and-numbers-are-written = 日期、时间和数字的写法
+ui-keyboard-layout = 键盘布局
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+空格 切换布局
+ui-time-zone = 时区
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = 更改立即生效，无需重启。标为草稿的翻译正由母语人士审校。
+ui-samples = 示例
+ui-date = 日期
+ui-time = 时间
+ui-number = 数字
+ui-week-starts-on = 每周开始于

@@ -26,6 +26,8 @@ DefinitionBlock ("", "SSDT", 2, "SEXOS", "ASUSWMI", 1)
             Name (KBDL, 0x8000)     // keyboard light, never set
             Name (INIT, Zero)
             Name (KEYC, 0xFF)       // last hotkey code
+            Name (EVEN, Zero)       // hotkey events enabled by WEFF(1)
+            Method (WEFF, 1, NotSerialized) { EVEN = Arg0 }
             Method (WMNB, 3, Serialized)
             {
                 CreateDWordField (Arg2, Zero, IIA0)
@@ -58,8 +60,11 @@ DefinitionBlock ("", "SSDT", 2, "SEXOS", "ASUSWMI", 1)
                         If ((IIA1 & 0x80) == Zero) { Return (Zero) }
                         KBDL = (IIA1 & 0x7F)
                         // The firmware reports the change like the Fn key would.
-                        KEYC = 0xC4
-                        Notify (ATKD, 0xFF)
+                        If (EVEN)
+                        {
+                            KEYC = 0xC4
+                            Notify (ATKD, 0xFF)
+                        }
                         Return (One)
                     }
                     Return (Zero)

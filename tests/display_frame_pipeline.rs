@@ -76,6 +76,13 @@ pub mod app_lifecycle {
 #[path="../crates/sex-pdx/src/text_encoding.rs"]pub mod text_encoding;
 #[path="../crates/sex-pdx/src/text_batch.rs"]pub mod text_batch;
 #[path="../servers/sexdisplay/src/text_transaction.rs"]mod text_transaction;
+mod chrome_candy {
+ pub const MODE_DARK:u8=1;pub const MODE_HIGH_CONTRAST:u8=2;
+ pub const SILKBAR_DARK_PILL_RIM:u32=0;pub const SILKBAR_DARK_SPECULAR:u32=0;pub const SILKBAR_LIGHT_PILL_RIM:u32=0;
+ pub fn mix_u8(a:u32,_:u32,_:u8)->u32{a}
+}
+#[path="../servers/sexdisplay/src/silkbar_anim.rs"]mod silkbar_anim;
+static mut SILKBAR_ANIM:silkbar_anim::SilkBarAnim=silkbar_anim::SilkBarAnim::new();
 #[path="../servers/sexdisplay/src/scene.rs"]mod scene;
 #[path="../servers/sexdisplay/src/paint_batch.rs"]mod paint_batch;
 use paint_batch::{Content,Plan,Dirty};
@@ -164,6 +171,7 @@ fn draw_frame_meter_hud(_:*mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapsh
 fn draw_tray_menu(_:*mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapshot){}
 mod bt_panel{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod window_menu{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
+mod ruffle{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod silkbar_menus{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize,_:&crate::scene::SceneSnapshot){}}
 mod bg_apps{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:&silkbar_model::SilkBar,_:u32,_:usize){}pub fn bar_fg_at(_:usize,_:usize,_:&silkbar_model::SilkBar,_:&crate::scene::SceneSnapshot,_:u32)->Option<u32>{None}}
 mod meta_hub{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
@@ -173,6 +181,8 @@ mod spotlight{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){} pu
 // Frosted panels (S6b): no popup shows in this fixture, so no body is repainted under one.
 fn glass_body(_:*mut u32,_:usize,_:usize,_:&scene::SceneSnapshot,_:Plan){}
 mod program_tray{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
+/// Host double: no exclusive full-screen program in these cases.
+fn paint_fullscreen(_:*mut u32,_:usize,_:usize,_:&scene::SceneSnapshot,_:bool)->bool{false}
 fn motion_place(_:&mut scene::SceneSnapshot){}
 fn draw_cursor_z_top(fb:*mut u32,_w:usize,_h:usize,len:usize,save:bool,s:&scene::SceneSnapshot){observe_scene(s);assert!(save);unsafe{
  CURSORS+=1;assert_eq!(device(),BEFORE);fb.add(len-1).write(0xee);mutate_bookkeeping();}event("cursor-raster");}

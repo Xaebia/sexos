@@ -154,7 +154,7 @@ files=[]
 studio=root/'apps'/'splicy-studio'
 # libsys is a live workspace path dependency despite its historical parent
 # directory. Omitting it prevents a frozen build from resolving its own graph.
-for directory in ['kernel','crates','servers','apps','sex-rt','sex-src/lib/libsys','purple-scanout','sexc','.cargo','targets']:
+for directory in ['kernel','crates','servers','apps','sex-rt','sex-src/lib/libsys','purple-scanout','.cargo','targets']:
     base=root/directory
     if base.is_dir():
         files += [p for p in base.rglob('*') if p.is_file() and 'target' not in p.parts
@@ -257,6 +257,17 @@ else
         if [[ -s target/build-stage-times.tsv ]]; then
             awk -F'\t' '{t+=$2} END {printf "[gate.build.time] total %ds over %d stages\n", t, NR}' target/build-stage-times.tsv
             sort -t$'\t' -k2,2nr target/build-stage-times.tsv | head -25 | sed 's/^/[gate.build.time] /'
+        fi
+        # Layout-seed relinks (programs whose code held refused bytes at the default layout).
+        grep -a '^\[layout\]' "$BUILD_LOG" | tail -40 || true
+        grep -a '^\[splicy.time\]' "$BUILD_LOG" || true
+        # Why Splicy Studio (the slowest stage) rebuilt: cargo's first fingerprint reasons.
+        fp=target/splicy-studio/x86_64-sex-std/release/splicy-studio.fingerprint.log
+        if [[ -f $fp ]]; then
+            echo "[gate.build.why] splicy-studio compiled: $(sed 's/\x1b\[[0-9;]*m//g' "$fp" | grep -c ' Compiling ' || true) crates"
+            sed 's/\x1b\[[0-9;]*m//g' "$fp" | grep -E '^ *(Compiling|Finished)' | tail -8 | sed 's/^/[gate.build.why] /' || true
+        else
+            echo "[gate.build.why] no fingerprint log at $fp"
         fi
     else
         BUILD_GATE="FAIL"

@@ -3,7 +3,7 @@
 //! The table lock makes registration, explicit wake and expiry single transitions.
 use std::collections::BTreeMap;
 
-/// `kernel/src/self_wait.rs::MAX_TICKS`, guarded by the source protocol test.
+/// `crates/sex-kernel-rules/src/self_wait.rs::MAX_TICKS`, guarded by the source protocol test.
 pub const MAX_TICKS: u64 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

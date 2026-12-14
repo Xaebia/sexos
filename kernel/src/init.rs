@@ -311,6 +311,7 @@ pub fn init() {
     crate::boot_memory::init_uiir(silkshell_id, sexdisp_id);
     crate::boot_memory::init_text_regions(sexdisp_id);
     crate::boot_memory::init_pixel_regions(sexdisp_id);
+    crate::boot_memory::init_font_pack(sexdisp_id, silkshell_id);
     crate::boot_memory::init_screen_capture(sexdisp_id);
     crate::boot_memory::init_screen_share(sexdisp_id);
     // Recorder authority exists only in the explicit profile with a retained,
@@ -476,6 +477,12 @@ pub fn init() {
         assert!(pd.find_capability(sex_pdx::touchpad::ROUTE_SLOT as u32).is_none(),"BOOT_TOUCHPAD_ROUTE_COLLISION");
         pd.grant_capability(sex_pdx::touchpad::ROUTE_SLOT,crate::capability::CapabilityData::Domain(sexinput_id));
         serial_println!("[boot.touchpad.route] from={} to={} slot={}",sexacpi_id,sexinput_id,sex_pdx::touchpad::ROUTE_SLOT);
+    }
+    // The power broker wakes the NVIDIA GPU's driver once the GPU is powered (hybrid graphics).
+    if let (true,Some(pd))=(sexgpu_id!=0,(sexacpi_id!=0).then(||crate::ipc::DOMAIN_REGISTRY.get(sexacpi_id)).flatten()) {
+        assert!(pd.find_capability(sex_pdx::nvidia_gpu::ACPI_SLOT as u32).is_none(),"BOOT_GPU_WAKE_ROUTE_COLLISION");
+        pd.grant_capability(sex_pdx::nvidia_gpu::ACPI_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id));
+        serial_println!("[boot.gpu.wake.route] from={} to={} slot={}",sexacpi_id,sexgpu_id,sex_pdx::nvidia_gpu::ACPI_SLOT);
     }
     let bar_holder=crate::ipc::DOMAIN_REGISTRY.get(silkbar_id).expect("BOOT_BAR_CLOCK_HOLDER");
     let bar_task=bar_holder.main_task.load(core::sync::atomic::Ordering::Acquire);

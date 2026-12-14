@@ -158,33 +158,53 @@ run_stage() {
       else
         unset __CARGO_TESTS_ONLY_SRC_ROOT
       fi
-      RUSTFLAGS="${linker_flag}-C relocation-model=pic -C link-arg=-pie ${extra_rustflags:-}" cargo build --locked \
-        -Z build-std="${stage_std:-core,compiler_builtins,alloc}" \
-        -Z build-std-features=compiler-builtins-mem \
-        --manifest-path "$manifest" \
-        --target "$effective_target" \
-        --profile "${stage_profile:-release}"
       # Programs and BOOT services alike: the loaders refuse code holding WRPKRU/XRSTOR
       # bytes at any offset. A displacement that holds them by chance moves when the
       # binary links with its sections in another order: programs read SEX_LAYOUT_SEED
       # in build.rs, services get the same shuffle as link arguments. A big program
       # (Gestalt: 44 MiB of code) averages 2-5 chance hits per layout, so a clean one can
       # take a few hundred tries; each relink takes about 3 s.
-      local seed=0 shuffle=""
-      while ! python3 scripts/key_bytes.py "$src"; do
+      # layout_build SEED: one cargo build at that layout ("" = the default layout).
+      layout_build() {
+        local shuffle=""
+        if [[ -n $1 && $effective_target != x86_64-sex-app.json && $effective_target != x86_64-sex-std.json ]]; then
+          shuffle="-C link-arg=--shuffle-sections=.rodata*=$1 -C link-arg=--shuffle-sections=.text*=$1"
+        fi
+        ${1:+env SEX_LAYOUT_SEED=$1} env RUSTFLAGS="${linker_flag}-C relocation-model=pic -C link-arg=-pie ${extra_rustflags:-}${shuffle:+ $shuffle}" cargo build --locked \
+          -Z build-std="${stage_std:-core,compiler_builtins,alloc}" \
+          -Z build-std-features=compiler-builtins-mem \
+          --manifest-path "$manifest" \
+          --target "$effective_target" \
+          --profile "${stage_profile:-release}"
+      }
+      # Sticky seed: the last clean layout is saved next to the binary (it rides the
+      # target cache) and tried first; only when the code holds a refused byte there
+      # does the search start again from the default layout. A new commit nearly always
+      # changes a binary, so searching from 0 every run paid every failed layout again
+      # (and for services a rebuild of every crate under other RUSTFLAGS). Same cache
+      # lineage, same seed, so version-to-version diffs stay meaningful.
+      local seed=0 seedfile="$src.layout-seed" saved=""
+      saved="$(cat "$seedfile" 2>/dev/null || true)"
+      if [[ $saved =~ ^[1-9][0-9]*$ ]]; then
+        layout_build "$saved"
+        if python3 scripts/key_bytes.py "$src" >/dev/null; then
+          echo "[layout] $src: clean at saved SEX_LAYOUT_SEED=$saved"
+          seed=-1
+        else
+          echo "[layout] $src: saved SEX_LAYOUT_SEED=$saved no longer clean, searching again"
+        fi
+      fi
+      if [[ $seed -eq 0 ]]; then
+        layout_build ""
+        while ! python3 scripts/key_bytes.py "$src"; do
           seed=$((seed + 1))
           [[ $seed -le 512 ]] || { echo "[FAIL] $src holds a refused instruction at every layout tried"; exit 1; }
           echo "[layout] $src: linking again with SEX_LAYOUT_SEED=$seed"
-          if [[ $effective_target != x86_64-sex-app.json && $effective_target != x86_64-sex-std.json ]]; then
-            shuffle="-C link-arg=--shuffle-sections=.rodata*=$seed -C link-arg=--shuffle-sections=.text*=$seed"
-          fi
-          SEX_LAYOUT_SEED=$seed RUSTFLAGS="${linker_flag}-C relocation-model=pic -C link-arg=-pie ${extra_rustflags:-}${shuffle:+ $shuffle}" cargo build --locked \
-            -Z build-std="${stage_std:-core,compiler_builtins,alloc}" \
-            -Z build-std-features=compiler-builtins-mem \
-            --manifest-path "$manifest" \
-            --target "$effective_target" \
-            --profile "${stage_profile:-release}"
-      done
+          layout_build "$seed"
+        done
+        echo "$seed" > "$seedfile"
+        [[ $seed -eq 0 ]] || echo "[layout] $src: clean at SEX_LAYOUT_SEED=$seed (saved)"
+      fi
       cp "$src" "$dst"
       python3 scripts/build_input_receipt.py finish "$stage"
       ;;
@@ -244,6 +264,11 @@ run_stage() {
       bash scripts/fetch_sof_firmware.sh target/sof-firmware \
         || echo "[sof.firmware] note: fetch incomplete; the pack is empty"
       python3 scripts/make_sof_firmware_pack.py --firmware target/sof-firmware --out iso_root/firmware/sof.pack
+      ;;
+    font_pack)
+      # Every UI face in one SXFP pack, mapped read-only into every program at boot.
+      mkdir -p iso_root/firmware
+      cargo run -q --release -p sex-font --example make_font_pack -- iso_root/firmware/fonts.pack
       ;;
     boot_image)
       if [[ "${SEXOS_RECORDER:-0}" == "1" ]]; then

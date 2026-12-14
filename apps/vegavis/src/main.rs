@@ -11,12 +11,14 @@ mod app;
 pub(crate) mod context_budget;
 pub(crate) mod gguf_loader;
 mod hub;
+mod learn;
 mod md;
 mod net;
 mod platform;
 mod qlue;
 pub(crate) mod quant_matmul;
 pub(crate) mod skills;
+mod soma;
 pub(crate) mod store;
 pub(crate) mod tool_planner;
 
@@ -127,6 +129,38 @@ fn main() {
         a.hub.download = Some(hub::Download { repo: a.hub.repo.clone(), path: "Qwen3-8B-Q6_K.gguf".into(), size: a.hub.files[5].size, done: a.hub.files[5].size * 37 / 100, total: Some(a.hub.files[5].size), cancel: Default::default() });
         a.sample_effort("high");
         a.hub.open = std::env::var("VEGAVIS_HUB_CLOSED").is_err();
+    }
+    // `soma`, or `soma-crafts`, `soma-history`, `soma-routing`, `soma-evals` for one tab.
+    if which == "soma" || which.starts_with("soma-") {
+        // VEGAVIS_SOMA=FOLDER opens that bundle (soma's packages/soma-contract/examples/demo.soma);
+        // without it, a copy of tests/data/showcase.soma.
+        sample(&mut a);
+        a.sample_usage(5_210, 640, 9.0);
+        let path = std::env::var("VEGAVIS_SOMA").unwrap_or_else(|_| {
+            let to = dir.join("showcase.soma");
+            copy_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/showcase.soma"), &to);
+            to.to_string_lossy().into_owned()
+        });
+        a.soma.load_now(&path);
+        if let Some(t) = which.strip_prefix("soma-").and_then(soma::Tab::parse) { a.soma.tab = t; }
+        if which == "soma-learn" {
+            // The first real run (soma's README): Qwen3-0.6B on the Tarn Ridge handbook, refused by its gate.
+            a.soma.learn.text = "Tarn Ridge Field Station was founded in 1987 by the glaciologist Ingrid Halvorsen. It sits at an altitude of 2,340 metres on the eastern shoulder of Mount Kessaly, above the Orrin Glacier.\n\nThe main building is called Lantern House. It holds the kitchen, the bunk rooms and the radio room. The laboratory is in a separate hut called the Marrow Shed.".into();
+            a.soma.learn.name = "tarn-ridge".into();
+            a.soma.learn.last = Some(Ok(learn::Outcome { promoted: false, why: "general: dropped 0.1500, limit 0.0500".into(), craft_name: "learn-tarn-ridge".into(), craft_hash: String::new(), learned: (0.0, 0.75), general: (0.875, 0.725), seconds: 746.0, zebra: None }));
+        }
+        // VEGAVIS_SOMA_LIVE=N makes epoch N live first (on a copy!); VEGAVIS_SOMA_PROBE routes a prompt;
+        // VEGAVIS_SOMA_SELECT=N shows epoch N in the History tab.
+        let live = std::env::var("VEGAVIS_SOMA_LIVE").ok().and_then(|n| n.parse().ok());
+        let probe = std::env::var("VEGAVIS_SOMA_PROBE").unwrap_or_else(|_| if which == "soma-routing" { "Fix this no_std panic_handler in my sexos pci driver, then add mypy types to the python build script".into() } else { String::new() });
+        a.soma.sample(live, &probe);
+        a.soma.selected = std::env::var("VEGAVIS_SOMA_SELECT").ok().and_then(|n| n.parse().ok()).or(if which == "soma-history" { Some(4) } else { None });
+        let first = a.soma.state.as_ref().and_then(|s| s.as_ref().ok()).and_then(|v| v.bundle.crafts.first().cloned());
+        if let (Some(c), Some(id)) = (first, a.current) {
+            let e = a.entries.iter_mut().find(|e| e.id == id).unwrap();
+            e.chat.crafts.push(vegavis_core::chat::CraftMount { id: c.hash, scale: 0.8, name: c.name });
+        }
+        a.soma.open = std::env::var("VEGAVIS_SOMA_CLOSED").is_err();
     }
     let ctx = sex_egui::new_context();
     let mut painter = sex_egui::Painter::new();
@@ -248,4 +282,14 @@ fn project_sample(a: &mut app::App, dir: &std::path::Path) {
     m.tool_calls.push(ToolCall { id: "c3".into(), name: "edit_file".into(), arguments: "{\"path\":\"README.md\",\"old_text\":\"Plans a short trip.\",\"new_text\":\"Plans a short trip and its daily budget.\"}".into() });
     e.chat.messages.push(m);
     a.sample_wait(id, ToolCall { id: "c3".into(), name: "edit_file".into(), arguments: "{\"path\":\"README.md\",\"old_text\":\"Plans a short trip.\",\"new_text\":\"Plans a short trip and its daily budget.\"}".into() });
+}
+
+/// Copies a folder tree (the sample bundle, so screenshots never change the original).
+#[cfg(not(target_os = "hermit"))]
+pub(crate) fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    let _ = std::fs::create_dir_all(to);
+    for e in std::fs::read_dir(from).into_iter().flatten().flatten() {
+        let dest = to.join(e.file_name());
+        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) { copy_dir(&e.path(), &dest) } else { let _ = std::fs::copy(e.path(), dest); }
+    }
 }

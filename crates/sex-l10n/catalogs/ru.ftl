@@ -1,5 +1,7 @@
 # SexOS system catalogue: Russian.
 # status: machine-draft
+# model-review: 2026-12-05 (terms, plurals, formality and punctuation checked by a model;
+#   notes in docs/l10n/REVIEW_2026_12_05.md). Still a draft until a native speaker signs it off.
 # Drafted by a machine; a native speaker must review it before it is marked reviewed.
 
 language-title = Язык
@@ -88,6 +90,8 @@ app-vegavis = ИИ-ассистент
 app-vegavis-search = Вегавис, ассистент, чат, ИИ
 app-sexport = Игровой лаунчер
 app-sexport-search = Секспорт, игры
+app-valentine = Почта
+app-valentine-search = Валентайн, почта, письма
 app-mesh = Системный монитор
 app-mesh-search = Меш, задачи, процессы
 app-whorl = Консоль восстановления
@@ -102,7 +106,7 @@ setup-zone-sub = Введите город или регион, чтобы су�
 setup-zone-search = Поиск: город или регион
 setup-zone-none = Ничего не найдено. Сотрите несколько букв, чтобы увидеть больше поясов.
 setup-account-title = Создайте учётную запись
-setup-account-sub = Ваше имя встречает вас на экране блокировки. Пароль запирает его и защищает ваши файлы.
+setup-account-sub = Ваше имя встречает вас на экране блокировки. Пароль блокирует экран и защищает ваши файлы.
 setup-name = Ваше имя
 setup-name-missing = Ваше имя (ещё не заполнено)
 setup-name-placeholder = Показывается на экране блокировки
@@ -117,6 +121,11 @@ setup-phone-title = Вход с телефона
 setup-phone-ready = Отсканируйте код в { -leeloo } на телефоне.
 setup-phone-soon = Вход через { -leeloo } скоро появится: отсканируйте код телефоном.
 setup-phone-later = Добавьте его позже в разделе «Пользователи и учётные записи».
+setup-phone-scan = Отсканируйте код камерой телефона, чтобы добавить его ключ доступа.
+setup-phone-optional = Необязательно: его можно добавить позже в разделе «Пользователи и учётные записи».
+setup-phone-added = Телефон добавлен. На экране блокировки выберите «Войти с телефона».
+setup-phone-another = Ещё один можно добавить позже в разделе «Пользователи и учётные записи».
+setup-phone-add = Добавить телефон…
 setup-idle-sub = Что делает компьютер, когда вы отходите.
 setup-idle-short = Затемнять через 5 минут, блокировать через 10, выключать экран через 15
 setup-idle-long = Затемнять через 10 минут, блокировать через 15, выключать экран через 30
@@ -134,3 +143,53 @@ setup-continue-no-password = Продолжить без пароля
 setup-banner-title = Завершите настройку { -brand }
 setup-banner-sub = Часовой пояс, учётная запись и блокировка экрана ещё ждут.
 setup-banner-button = Продолжить настройку
+
+## Tatami interface labels (ui-*, the English label as id)
+ui-wi-fi = Wi-Fi
+ui-bluetooth = Bluetooth
+ui-appearance = Оформление
+ui-desktop-widgets = Рабочий стол и виджеты
+ui-displays = Дисплеи
+ui-sound = Звук
+ui-trackpad-mouse = Трекпад и мышь
+ui-keyboard = Клавиатура
+ui-language-region = Язык и регион
+ui-accessibility = Универсальный доступ
+ui-lock-screen-power = Экран блокировки и питание
+ui-users-accounts = Пользователи и учётные записи
+ui-date-time = Дата и время
+ui-privacy-security = Конфиденциальность и безопасность
+ui-apps-notifications = Приложения и уведомления
+ui-storage = Хранилище
+ui-software-update = Обновление ПО
+ui-about = О системе
+ui-trackpad = Трекпад
+ui-scroll-spaces = Прокрутка и пространства
+ui-mouse = Мышь
+ui-output = Выход
+ui-display = Дисплей
+ui-night-light = Ночной свет
+ui-wallpaper-widgets = Обои и виджеты
+ui-hot-corners = Активные углы
+ui-text-input = Ввод текста
+ui-shortcuts = Сочетания клавиш
+ui-the-grafted-system-starts-with = Привитая система начнёт с
+ui-lock-screen = Экран блокировки
+ui-energy = Энергия
+ui-vision = Зрение
+ui-default-apps = Приложения по умолчанию
+ui-open-at-login = Открывать при входе
+ui-hide-notifications-from = Скрывать уведомления от
+ui-language = Язык
+ui-menus-messages-and-apps = Меню, сообщения и приложения
+ui-formats = Форматы
+ui-how-dates-times-and-numbers-are-written = Как записываются даты, время и числа
+ui-keyboard-layout = Раскладка клавиатуры
+ui-super-ctrl-space-switches-layouts = Super+Ctrl+Пробел переключает раскладку
+ui-time-zone = Часовой пояс
+ui-changes-apply-right-away-without-a-reboot-translations-marked-as-drafts-are-being-checked-by-native-speakers = Изменения применяются сразу, без перезагрузки. Переводы с пометкой «черновик» проверяют носители языка.
+ui-samples = Примеры
+ui-date = Дата
+ui-time = Время
+ui-number = Число
+ui-week-starts-on = Неделя начинается с

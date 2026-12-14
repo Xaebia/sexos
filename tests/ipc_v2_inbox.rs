@@ -1,6 +1,6 @@
-//! Host tests of a domain's inbox (kernel/src/ipc_v2/inbox.rs): what is queued, in
+//! Host tests of a domain's inbox (crates/sex-kernel-rules/src/ipc_v2/inbox.rs): what is queued, in
 //! which order it leaves, and which answers are owed.
-#[path = "../kernel/src/ipc_v2/inbox.rs"]
+#[path = "../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"]
 mod inbox;
 
 use inbox::{Inbox, CALLERS, MESSAGES, REPLIES};

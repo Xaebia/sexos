@@ -30,16 +30,12 @@ const _: () = assert!(core::mem::offset_of!(TaskContext, gate_aux) == 0xD0);
 
 
 
-#[path = "task_ownership.rs"]
-pub mod task_ownership;
-#[path = "fault_transaction.rs"]
-pub mod fault_transaction;
+pub use sex_kernel_rules::task_ownership;
+pub use sex_kernel_rules::fault_transaction;
 #[path = "task_exit.rs"]
 pub mod task_exit;
-#[path = "self_wait.rs"]
-pub mod self_wait;
-#[path = "scheduler_deadline.rs"]
-pub mod deadline;
+pub use sex_kernel_rules::self_wait;
+pub use sex_kernel_rules::scheduler_deadline as deadline;
 #[path = "scheduler_pair.rs"]
 pub mod pair;
 pub use pair::wake_answer;
@@ -306,8 +302,7 @@ static FPU_LOADED: [AtomicPtr<Task>; 128] = [const { AtomicPtr::new(ptr::null_mu
 
 pub const QUEUE_SIZE: usize = 512;
 // Host-tested independently of the privileged context-switch assembly.
-#[path = "scheduler_queue.rs"]
-pub mod scheduler_queue;
+pub use sex_kernel_rules::scheduler_queue;
 pub type WorkStealingQueue = scheduler_queue::BoundedQueue<Task, QUEUE_SIZE>;
 /// Latency classes. Interactive tasks (input, display, the desktop) run ahead of
 /// everything else queued on their core, so a key press or a frame never waits behind

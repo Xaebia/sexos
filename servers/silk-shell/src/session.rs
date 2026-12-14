@@ -144,7 +144,9 @@ unsafe fn apply(snap: &Snapshot) {
     }
     for w in windows {
         if !surface_is_alive(w.surface) { continue; }
-        if sex_pdx::display_boot::quiet_desktop() && app_catalog::INCARNATIONS.iter()
+        let quiet = sex_pdx::display_boot::quiet_desktop();
+        if crate::hypr_ux::is_dormant_boot_surface(w.surface, quiet) { continue; }
+        if quiet && app_catalog::INCARNATIONS.iter()
             .any(|app| app.app == app_catalog::App::Browser && app.frame() == w.surface) { continue; }
         let Some(fid) = frame_for_surface(w.surface) else { continue };
         let Some(frame) = FRAMES.iter_mut().flatten().find(|f| f.frame_id == fid) else { continue };

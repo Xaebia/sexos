@@ -21,6 +21,10 @@ static mut RX: Receiver = Receiver::new();
 /// What the bar shows of background programs, for the strip cache's key.
 pub fn shown_state() -> sex_pdx::bg_apps::State { unsafe { (*core::ptr::addr_of!(RX)).shown } }
 
+pub fn is_open() -> bool {
+    unsafe { (*core::ptr::addr_of!(RX)).shown.overlay != OverlayKind::None }
+}
+
 pub fn receive(caller: u32, a0: u64, a1: u64, a2: u64) -> bool {
     if caller != SHELL_PD {
         return false;

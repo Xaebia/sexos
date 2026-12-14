@@ -57,7 +57,7 @@ fn key(bar: &SilkBar, lines: &[u8; 48], scene: &SceneSnapshot) -> u64 {
     h = mix(h, lines);
     h = mix(h, bytes(&scene.tokens));
     h = mix(h, bytes(&scene.metrics));
-    h = mix(h, bytes(&(scene.focus, scene.width, scene.height)));
+    h = mix(h, bytes(&(scene.focus, scene.width, scene.height, scene.bar_visible_h)));
     h = mix(h, bytes(&scene.blur_rows));
     h = mix(h, crate::surface_title(scene.focus).unwrap_or(b""));
     unsafe {
