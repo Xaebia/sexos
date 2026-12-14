@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-#[path = "../kernel/src/paging_state.rs"] mod state;
+#[path = "../crates/sex-kernel-rules/src/paging_state.rs"] mod state;
 use state::*;
 fn grants() -> (PagerMappingGrant,FramePoolGrant,FaultView) {
     (PagerMappingGrant {range_id:1,pool_id:1,target_pd:15,base_va:0x4000_0000,length:PAGE*8,rights:6,quota:4},

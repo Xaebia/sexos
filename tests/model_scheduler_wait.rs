@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Model of the scheduler's park/wake/handoff custody (kernel pass 2, K6). Built from
-//! the real kernel sources: kernel/src/task_ownership.rs (the one custody word) and
-//! kernel/src/self_wait.rs (timed-wait deadlines and the BOOT inventory).
+//! the real kernel sources: crates/sex-kernel-rules/src/task_ownership.rs (the one custody word) and
+//! crates/sex-kernel-rules/src/self_wait.rs (timed-wait deadlines and the BOOT inventory).
 //!
 //! - Every state the custody word can reach from `new()` under every operation the
 //!   scheduler performs, on two cores, with the run-queue token counted, is visited
@@ -19,9 +19,9 @@
 //! These replace the self-wait source pins of the three files above. Host-only:
 //! rustc --edition=2021 --test tests/model_scheduler_wait.rs (scripts/scheduler_model_gate.sh)
 #![allow(dead_code)]
-#[path = "../kernel/src/task_ownership.rs"]
+#[path = "../crates/sex-kernel-rules/src/task_ownership.rs"]
 mod ownership;
-#[path = "../kernel/src/self_wait.rs"]
+#[path = "../crates/sex-kernel-rules/src/self_wait.rs"]
 mod self_wait;
 
 use ownership::{Admission, ParkResult, Phase, Snapshot, TaskOwnership, WakeResult};

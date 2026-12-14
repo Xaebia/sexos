@@ -4,7 +4,10 @@
 //! Clips borrow immutable audio; cutting never copies or changes source samples.
 //! No allocation in render: the caller supplies a block and the playhead.
 #![no_std]
+#![forbid(unsafe_code)]
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 pub mod arp;
 pub mod audio_to_midi;
 pub mod automation;
@@ -15,6 +18,7 @@ pub mod loudness;
 pub mod midi;
 pub mod phonemes;
 pub mod pronounce;
+pub mod stem_arena;
 pub mod stretch;
 pub mod studio_presets;
 pub mod vocal;

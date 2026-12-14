@@ -48,14 +48,18 @@ fn hid_of(aml: &Aml, dev: &AmlName) -> Option<alloc::string::String> {
 }
 
 /// The I/O APIC input behind a `GpioInt` pin, or why there is none.
-fn gpio_line(aml: &Aml, dev: &AmlName, pin: u16, active_low: bool, controller: &[u8]) -> Result<Irq, &'static str> {
+fn gpio_line(aml: &Aml, dev: &AmlName, pin: u16, edge: bool, active_low: bool, controller: &[u8]) -> Result<Irq, &'static str> {
     let path = path_from(controller, dev).ok_or("gpio_bad_path")?;
     let chip = hid_of(aml, &path).as_deref().and_then(Chip::from_hid).ok_or("gpio_chip_unknown")?;
     let (community, pad) = chip.locate(pin).ok_or("gpio_pin_unknown")?;
     let crs = eval(aml, &path, "_CRS", Vec::new()).ok_or("gpio_no_crs")?;
     let Object::Buffer(bytes) = &*crs else { return Err("gpio_crs_not_buffer") };
-    let mut bases = Vec::new();
-    resources::parse(bytes, |r| if let Resource::Memory { base, length } = r { bases.push((base as u64, length)); });
+    let (mut bases, mut line) = (Vec::new(), None);
+    resources::parse(bytes, |r| match r {
+        Resource::Memory { base, length } => bases.push((base as u64, length)),
+        Resource::Interrupt { number, edge, active_low } if line.is_none() => line = Some((number, edge, active_low)),
+        _ => {}
+    });
     let &(base, length) = bases.get(community).ok_or("gpio_no_community")?;
     let revid = read32(base + gpio::REVID as u64).ok_or("gpio_unreadable")?;
     let padbar = read32(base + gpio::PADBAR as u64).ok_or("gpio_unreadable")?;
@@ -63,12 +67,31 @@ fn gpio_line(aml: &Aml, dev: &AmlName, pin: u16, active_low: bool, controller: &
     if at as u64 + 8 > length as u64 { return Err("gpio_pad_outside"); }
     let p = Pad { dw0: read32(base + at as u64).ok_or("gpio_unreadable")?, dw1: read32(base + at as u64 + 4).ok_or("gpio_unreadable")? };
     serial_println!("[sexacpi.touchpad.gpio] chip={} pin={} community={} pad={} dw0={:#010x} dw1={:#010x}", chip.name, pin, community, pad, p.dw0, p.dw1);
+    if p.apic_line(active_low) == Err(gpio::NotRouted::NotApicRouted) { driver_irq_facts(&chip, pin, base, line, &p, edge, active_low); }
     let l = p.apic_line(active_low).map_err(|e| match e {
         gpio::NotRouted::NotGpioInput => "gpio_not_input",
         gpio::NotRouted::NotApicRouted => "gpio_not_apic_routed",
         gpio::NotRouted::NoLine => "gpio_no_line",
     })?;
     Ok(Irq { gsi: l.gsi, edge: l.edge, active_low: l.active_low })
+}
+
+/// What serving a pad the way Linux `pinctrl-intel` does would need, read only: the
+/// GPIO controller's shared line, the pad's owner and mode bits, its lock, and the
+/// group's interrupt enable/status words. Nothing is written; Input still polls.
+fn driver_irq_facts(chip: &Chip, pin: u16, base: u64, line: Option<(u32, bool, bool)>, p: &Pad, pin_edge: bool, active_low: bool) {
+    let Some(b) = chip.irq_bit(pin) else { return };
+    let r = chip.regs;
+    let rd = |off: u32| read32(base + off as u64).unwrap_or(u32::MAX);
+    let (lock, lock_tx) = b.padcfglock(&r);
+    let (own, sw, lk, ltx) = (rd(b.pad_own(&r)), rd(b.hostsw_own(&r)), rd(lock), rd(lock_tx));
+    let o = gpio::Owner::read(&b, own, sw, lk);
+    let (gsi, edge, low) = line.map_or((u32::MAX, false, false), |l| l);
+    serial_println!(
+        "[sexacpi.touchpad.gpio_irq] chip={} pin={} gpp={} bit={} host={} driver_mode={} locked={} locked_tx={} usable={} linux_dw0={:#010x} same={} ie={:#010x} is={:#010x} line={} line_edge={} line_low={}",
+        chip.name, pin, b.gpp, b.bit, o.host as u8, o.driver_mode as u8, o.locked as u8, (ltx & b.mask() != 0) as u8, o.usable() as u8,
+        p.linux_irq_dw0(pin_edge, active_low), p.is_linux_irq(pin_edge, active_low) as u8, rd(b.gpi_ie(&r)), rd(b.gpi_is(&r)), gsi, edge as u8, low as u8
+    );
 }
 
 /// The first memory range and interrupt in a device's `_CRS`.
@@ -243,7 +266,7 @@ pub fn describe(aml: &Aml, dev: &AmlName) -> Result<Found, &'static str> {
             let amd = path.as_ref().and_then(|p| hid_of(aml, p)).is_some_and(|h| amd_gpio::is_controller(&h));
             match (amd, path) {
                 (true, Some(path)) => amd_line(aml, &path, *pin, *edge, *active_low).map(|(irq, p)| { amd_pin = Some(p); irq }),
-                _ => gpio_line(aml, dev, *pin, *active_low, source),
+                _ => gpio_line(aml, dev, *pin, *edge, *active_low, source),
             }
         }
         (None, None) => Err("none_named"),

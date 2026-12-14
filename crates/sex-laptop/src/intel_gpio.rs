@@ -27,6 +27,77 @@ type Group = (u16, u16, Option<u16>);
 pub struct Chip {
     pub name: &'static str,
     communities: &'static [&'static [Group]],
+    pub regs: Regs,
+}
+
+/// A community's ownership, lock and interrupt registers (offsets from its base).
+/// Linux `<SOC>_PAD_OWN`, `_PADCFGLOCK`, `_HOSTSW_OWN`, `_GPI_IS`, `_GPI_IE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Regs {
+    pub pad_own: u32,
+    pub padcfglock: u32,
+    pub hostsw_own: u32,
+    pub gpi_is: u32,
+    pub gpi_ie: u32,
+}
+
+const TGL_LP_REGS: Regs = Regs { pad_own: 0x020, padcfglock: 0x080, hostsw_own: 0x0b0, gpi_is: 0x100, gpi_ie: 0x120 };
+const TGL_H_REGS: Regs = Regs { pad_own: 0x020, padcfglock: 0x090, hostsw_own: 0x0c0, gpi_is: 0x100, gpi_ie: 0x120 };
+const ADL_S_REGS: Regs = Regs { pad_own: 0x0a0, padcfglock: 0x110, hostsw_own: 0x150, gpi_is: 0x200, gpi_ie: 0x220 };
+const ADL_N_REGS: Regs = Regs { pad_own: 0x020, padcfglock: 0x080, hostsw_own: 0x0b0, gpi_is: 0x100, gpi_ie: 0x120 };
+
+/// Where one pad's interrupt, ownership and lock bits sit in its community.
+/// Linux: `reg_num` is the group's index in its community, `padgroup_offset` the pad's
+/// place in the group; `PAD_OWN` has 4 bits a pad, 8 pads a register, and each group
+/// starts on a register of its own (`padown_num`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IrqBit {
+    pub community: usize,
+    /// The pad group's register index (`reg_num`).
+    pub gpp: u8,
+    /// The pad's bit in that group's `GPI_IS`/`GPI_IE`/`HOSTSW_OWN`/`PADCFGLOCK` words.
+    pub bit: u8,
+    /// Byte offset of the pad's `PAD_OWN` word from `Regs::pad_own`, and its nibble's shift.
+    pub pad_own: u32,
+    pub pad_own_shift: u8,
+}
+
+impl IrqBit {
+    pub fn mask(&self) -> u32 { 1 << self.bit }
+    pub fn gpi_is(&self, r: &Regs) -> u32 { r.gpi_is + self.gpp as u32 * 4 }
+    pub fn gpi_ie(&self, r: &Regs) -> u32 { r.gpi_ie + self.gpp as u32 * 4 }
+    pub fn hostsw_own(&self, r: &Regs) -> u32 { r.hostsw_own + self.gpp as u32 * 4 }
+    /// `PADCFGLOCK` then `PADCFGLOCKTX` (Linux `intel_pad_locked`).
+    pub fn padcfglock(&self, r: &Regs) -> (u32, u32) { let a = r.padcfglock + self.gpp as u32 * 8; (a, a + 4) }
+    pub fn pad_own(&self, r: &Regs) -> u32 { r.pad_own + self.pad_own }
+}
+
+/// What the ownership and lock registers say about a pad, as Linux reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    /// `PAD_OWN` nibble 0: the host owns the pad, not the CSME or ISH.
+    pub host: bool,
+    /// `HOSTSW_OWN` bit set: GPIO-driver mode, so `GPI_IS` follows the pad.
+    /// Clear is ACPI mode, where Linux refuses the pad as an interrupt.
+    pub driver_mode: bool,
+    /// `PADCFGLOCK`: the pad's configuration (all but TX state) cannot be changed.
+    pub locked: bool,
+}
+
+impl Owner {
+    /// Read from the four words at [`IrqBit::pad_own`], [`IrqBit::hostsw_own`] and
+    /// [`IrqBit::padcfglock`] (first word).
+    pub fn read(bit: &IrqBit, pad_own: u32, hostsw_own: u32, padcfglock: u32) -> Owner {
+        Owner {
+            host: (pad_own >> bit.pad_own_shift) & 0xF == 0,
+            driver_mode: hostsw_own & bit.mask() != 0,
+            locked: padcfglock & bit.mask() != 0,
+        }
+    }
+
+    /// Linux `intel_gpio_irq_type` + `intel_pad_usable`: whether a GPIO driver may
+    /// take the pad as an interrupt.
+    pub fn usable(&self) -> bool { self.host && self.driver_mode }
 }
 
 const TGL_LP: &[&[Group]] = &[
@@ -62,17 +133,17 @@ const ADL_N: &[&[Group]] = &[
 impl Chip {
     /// The chip a GPIO controller's `_HID` names.
     pub fn from_hid(hid: &str) -> Option<Chip> {
-        let (name, communities) = match hid {
+        let (name, communities, regs) = match hid {
             // Tiger Lake-LP; INTC1055 is Alder Lake-P, which kept Tiger Lake-LP's pads.
-            "INT34C5" | "INTC1055" => ("tgl-lp", TGL_LP),
+            "INT34C5" | "INTC1055" => ("tgl-lp", TGL_LP, TGL_LP_REGS),
             // Tiger Lake-H (500-series PCH): the Alienware x17 R1.
-            "INT34C6" => ("tgl-h", TGL_H),
+            "INT34C6" => ("tgl-h", TGL_H, TGL_H_REGS),
             // Alder Lake-S and Raptor Lake-S desktop PCHs.
-            "INTC1056" | "INTC1085" => ("adl-s", ADL_S),
-            "INTC1057" => ("adl-n", ADL_N),
+            "INTC1056" | "INTC1085" => ("adl-s", ADL_S, ADL_S_REGS),
+            "INTC1057" => ("adl-n", ADL_N, ADL_N_REGS),
             _ => return None,
         };
-        Some(Chip { name, communities })
+        Some(Chip { name, communities, regs })
     }
 
     /// Community index (= which `Memory32Fixed`) and pad number within it for a
@@ -91,6 +162,30 @@ impl Chip {
     }
 
     pub fn communities(&self) -> usize { self.communities.len() }
+
+    /// The pad's interrupt, ownership and lock bits for a `GpioInt` pin.
+    pub fn irq_bit(&self, pin: u16) -> Option<IrqBit> {
+        for (community, groups) in self.communities.iter().enumerate() {
+            let mut padown_num = 0u32;
+            for (gpp, &(start, end, base)) in groups.iter().enumerate() {
+                let size = (end - start + 1) as u32;
+                if let Some(base) = base {
+                    if pin >= base && pin - base <= end - start {
+                        let offset = (pin - base) as u32;
+                        return Some(IrqBit {
+                            community,
+                            gpp: gpp as u8,
+                            bit: offset as u8,
+                            pad_own: padown_num * 4 + offset / 8 * 4,
+                            pad_own_shift: (offset % 8 * 4) as u8,
+                        });
+                    }
+                }
+                padown_num += (size * 4).div_ceil(32);
+            }
+        }
+        None
+    }
 }
 
 /// Community register offsets.
@@ -105,7 +200,11 @@ pub fn pad_offset(revid: u32, padbar: u32, pad: u16) -> u32 {
 
 const PMODE: u32 = 0xF << 10;
 const RXDIS: u32 = 1 << 9;
+const TXDIS: u32 = 1 << 8;
 const ROUTE_IOXAPIC: u32 = 1 << 20;
+const ROUTE_SCI: u32 = 1 << 19;
+const ROUTE_SMI: u32 = 1 << 18;
+const ROUTE_NMI: u32 = 1 << 17;
 const RXINV: u32 = 1 << 23;
 const RXEVCFG_SHIFT: u32 = 25;
 
@@ -148,7 +247,26 @@ impl Pad {
         let inverted = self.dw0 & RXINV != 0;
         Ok(Line { gsi, edge: (self.dw0 >> RXEVCFG_SHIFT) & 3 != 0, active_low: pin_active_low != inverted })
     }
+
+    /// `PADCFG0` as Linux writes it when a driver takes the pad as an interrupt
+    /// (`intel_gpio_irq_type`, which first runs `intel_gpio_set_gpio_mode`): GPIO mode,
+    /// RX on, TX off, no I/O APIC/SCI/SMI/NMI route, `RXEVCFG` level or edge, `RXINV`
+    /// for active-low levels and falling edges. Everything else is kept.
+    pub fn linux_irq_dw0(&self, edge: bool, active_low: bool) -> u32 {
+        let mut v = self.dw0 & !PMODE;
+        v = (v & !RXDIS) | TXDIS;
+        v &= !(ROUTE_IOXAPIC | ROUTE_SCI | ROUTE_SMI | ROUTE_NMI);
+        v = (v & !(3 << RXEVCFG_SHIFT)) | ((edge as u32) << RXEVCFG_SHIFT);
+        (v & !RXINV) | if active_low { RXINV } else { 0 }
+    }
+
+    /// The pad already is what [`Pad::linux_irq_dw0`] would write: a locked pad can
+    /// then still serve the interrupt.
+    pub fn is_linux_irq(&self, edge: bool, active_low: bool) -> bool { self.linux_irq_dw0(edge, active_low) == self.dw0 }
 }
+
+/// Pins with a pending, enabled interrupt in one group (Linux `intel_gpio_irq`).
+pub fn pending(gpi_is: u32, gpi_ie: u32) -> u32 { gpi_is & gpi_ie }
 
 #[cfg(test)]
 mod tests {
@@ -206,6 +324,64 @@ mod tests {
         assert_eq!(pad.apic_line(false), Ok(Line { gsi: 0x5D, edge: false, active_low: true }));
         let edge = Pad { dw0: ROUTE_IOXAPIC | 1 << RXEVCFG_SHIFT, dw1: 30 };
         assert_eq!(edge.apic_line(true), Ok(Line { gsi: 30, edge: true, active_low: true }));
+    }
+
+    #[test]
+    fn x17_touchpad_pad_bits() {
+        // x17 R1: GpioInt pin 331 on INT34C6 = GPP_F11 (community 2, group 1, bit 11).
+        let c = Chip::from_hid("INT34C6").unwrap();
+        let b = c.irq_bit(331).unwrap();
+        assert_eq!((b.community, b.gpp, b.bit), (2, 1, 11));
+        assert_eq!(c.locate(331), Some((2, 24)));
+        assert_eq!(b.gpi_is(&c.regs), 0x104);
+        assert_eq!(b.gpi_ie(&c.regs), 0x124);
+        assert_eq!(b.hostsw_own(&c.regs), 0x0c4);
+        assert_eq!(b.padcfglock(&c.regs), (0x098, 0x09c));
+        // GPP_E's 13 pads take two PAD_OWN words; GPP_F11 is in word 1 of GPP_F's.
+        assert_eq!(b.pad_own(&c.regs), 0x020 + 2 * 4 + 4);
+        assert_eq!(b.pad_own_shift, 12);
+        // The x17's logged PADCFG0: GPIO, TX off, RX inverted, level, no route. That is
+        // what Linux writes for a level-low GpioInt, so nothing would change.
+        let pad = Pad { dw0: 0x4080_0100, dw1: 0x75 };
+        assert!(pad.is_linux_irq(false, true));
+        assert_eq!(pad.apic_line(true), Err(NotRouted::NotApicRouted));
+    }
+
+    #[test]
+    fn linux_irq_mode_rewrites_route_and_trigger() {
+        let pad = Pad { dw0: 1 << 30 | 2 << 10 | RXDIS | ROUTE_IOXAPIC | ROUTE_SCI, dw1: 0 };
+        assert_eq!(pad.linux_irq_dw0(false, true), 1 << 30 | TXDIS | RXINV);
+        assert_eq!(pad.linux_irq_dw0(true, false), 1 << 30 | TXDIS | 1 << RXEVCFG_SHIFT);
+        assert!(!pad.is_linux_irq(false, true));
+    }
+
+    #[test]
+    fn ownership_as_linux_reads_it() {
+        let c = Chip::from_hid("INT34C6").unwrap();
+        let b = c.irq_bit(331).unwrap();
+        let o = Owner::read(&b, 0, 1 << 11, 0);
+        assert_eq!(o, Owner { host: true, driver_mode: true, locked: false });
+        assert!(o.usable());
+        // ACPI mode (HOSTSW_OWN clear): GPI_IS never follows the pad.
+        assert!(!Owner::read(&b, 0, 0, 0).usable());
+        // CSME owns the pad.
+        assert!(!Owner::read(&b, 1 << 12, 1 << 11, 0).usable());
+        assert!(Owner::read(&b, 0, 1 << 11, 1 << 11).locked);
+        assert_eq!(pending(0b1010, 0b0011), 0b0010);
+    }
+
+    #[test]
+    fn alder_lake_s_registers_and_padown_groups() {
+        let c = Chip::from_hid("INTC1056").unwrap();
+        // GPP_E3 = GPIO 355: community 3, group 1 (after GPP_S's 8 pads = one PAD_OWN word).
+        let b = c.irq_bit(355).unwrap();
+        assert_eq!((b.community, b.gpp, b.bit), (3, 1, 3));
+        assert_eq!(b.gpi_is(&c.regs), 0x204);
+        assert_eq!(b.pad_own(&c.regs), 0x0a0 + 4);
+        // Unnamed groups still count for PAD_OWN: GPP_A0 = GPIO 256 follows SPI0's 9 pads (2 words).
+        let a = c.irq_bit(256).unwrap();
+        assert_eq!((a.community, a.gpp, a.bit, a.pad_own), (2, 1, 0, 8));
+        assert!(c.irq_bit(25 + 1000).is_none());
     }
 
     #[test]

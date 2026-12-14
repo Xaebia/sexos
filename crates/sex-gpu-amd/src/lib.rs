@@ -20,16 +20,27 @@ extern crate alloc;
 
 pub mod asic;
 pub mod atom;
+pub mod audio;
 pub mod aux;
+pub mod backlight;
+pub mod cmdtable;
+pub mod dcn35;
+pub mod ddc;
+pub mod edid;
 pub mod discovery;
 pub mod hpd;
+pub mod infoframe;
+pub mod modeset;
+pub mod pipe;
 pub mod plane;
 pub mod readout;
 pub mod refresh;
 pub mod regs;
 pub mod scanout;
 pub mod takeover;
+pub mod training;
 pub mod vbios;
+pub mod wire;
 
 pub use asic::{from_discovery, identify, Asic, Layout};
 pub use discovery::{Discovery, DiscoveryError, Ip};

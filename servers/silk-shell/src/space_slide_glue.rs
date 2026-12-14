@@ -403,10 +403,15 @@ unsafe fn swipe_discrete(dir: i8) {
 
 unsafe fn first_minimized_frame_in_scene() -> Option<u32> {
     let scene = crate::ACTIVE_SCENE_IDX;
+    let quiet = sex_pdx::display_boot::quiet_desktop();
     (*core::ptr::addr_of!(crate::FRAMES))
         .iter()
         .flatten()
-        .find(|f| f.scene_id == scene && (f.flags & crate::FRAME_FLAG_MINIMIZED) != 0)
+        .find(|f| {
+            f.scene_id == scene
+                && (f.flags & crate::FRAME_FLAG_MINIMIZED) != 0
+                && !(quiet && (f.frame_id == crate::QUIL_FRAME_ID || f.frame_id == crate::LINEN_FRAME_ID))
+        })
         .map(|f| f.frame_id)
 }
 

@@ -93,6 +93,13 @@ impl Block {
     pub fn notify_id(&self) -> Option<u8> { self.is_event().then_some(self.id[0]) }
 }
 
+/// `WExx` for an event block with notify id `n`: `WExx(1)` enables its events, `WExx(0)`
+/// disables them. Optional in firmware.
+pub fn enable_name(n: u8) -> [u8; 4] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    [b'W', b'E', HEX[(n >> 4) as usize], HEX[(n & 15) as usize]]
+}
+
 /// The blocks in a `_WDG` buffer (a trailing partial entry is ignored).
 pub fn blocks(wdg: &[u8]) -> impl Iterator<Item = Block> + '_ {
     wdg.chunks_exact(ENTRY).filter_map(Block::parse)
@@ -175,6 +182,8 @@ mod tests {
         assert_eq!(known(&guids::MOF), Some("mof"));
         assert_eq!(find(&wdg, &guids::MOF).unwrap().query_name(), Some(*b"WQMO"));
         assert_eq!(wmax.query_name(), None);
+        assert_eq!(&enable_name(0xFF), b"WEFF");
+        assert_eq!(&enable_name(0xD0), b"WED0");
         // A method id that is not a name segment is refused.
         let odd = Block { guid: [0; 16], id: [0x01, b'X'], instances: 1, flags: FLAG_METHOD };
         assert_eq!(odd.method_name(), None);

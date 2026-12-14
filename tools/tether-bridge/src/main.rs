@@ -538,4 +538,74 @@ mod tests {
         assert!(pong(&mut a, &mut da), "live session must survive a duplicate");
         assert!(state.connected.load(std::sync::atomic::Ordering::SeqCst));
     }
+
+    #[test]
+    fn newer_instance_gen_preempts_live_session_and_rejects_stale_gen() {
+        use tether_proto::frame::HEARTBEAT_PONG;
+        let (listen_addr, _ctrl, state) = start_test_bridge(None);
+        let connect_gen = |gen: u64| -> (TcpStream, FrameDecoder) {
+            let mut s = TcpStream::connect(&listen_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut dec = FrameDecoder::new(true);
+            let mut hello = Vec::new();
+            hello.extend_from_slice(&MAGIC);
+            let payload = format!(
+                "{{\"role\":\"sexos-tether\",\"capability\":2,\"instance_gen\":{}}}",
+                gen
+            );
+            Frame::control(FrameKind::Hello, payload.into_bytes()).encode(&mut hello);
+            s.write_all(&hello).unwrap();
+            let mut buf = [0u8; 4096];
+            'auth: loop {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0);
+                dec.push(&buf[..n]).unwrap();
+                while let Some(f) = dec.next_frame().unwrap() {
+                    if f.kind == FrameKind::AuthOk {
+                        break 'auth;
+                    }
+                }
+            }
+            (s, dec)
+        };
+        let pong = |s: &mut TcpStream, d: &mut FrameDecoder| -> bool {
+            if s.write_all(&Frame::heartbeat_ping(9).to_bytes()).is_err() {
+                return false;
+            }
+            let mut buf = [0u8; 4096];
+            loop {
+                while let Some(f) = d.next_frame().unwrap() {
+                    if f.kind == FrameKind::Heartbeat && f.payload[0] == HEARTBEAT_PONG {
+                        return true;
+                    }
+                }
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => d.push(&buf[..n]).unwrap(),
+                }
+            }
+        };
+
+        // First instance (gen=1) connects and is live.
+        let (mut a, mut da) = connect_gen(1);
+        assert!(pong(&mut a, &mut da));
+
+        // Relaunched instance (gen=2) immediately supersedes gen=1.
+        let (mut b, mut db) = connect_gen(2);
+        assert!(pong(&mut b, &mut db), "newer instance_gen=2 must take over immediately");
+
+        // Old instance (gen=1) socket is closed by bridge preemption.
+        let mut buf = [0u8; 64];
+        a.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert!(matches!(a.read(&mut buf), Ok(0) | Err(_)), "superseded gen=1 must be closed");
+
+        // A stale gen=1 attempting to reconnect while gen=2 is live is refused.
+        let (mut stale, _ds) = connect_gen(1);
+        stale.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert!(matches!(stale.read(&mut buf), Ok(0) | Err(_)), "stale gen=1 must be refused");
+
+        // gen=2 stays alive and healthy.
+        assert!(pong(&mut b, &mut db), "active gen=2 must survive stale reconnect");
+        assert!(state.connected.load(std::sync::atomic::Ordering::SeqCst));
+    }
 }

@@ -8,12 +8,5 @@
 //! takes it with one compare-and-swap. Nothing here is wired to syscalls yet; that
 //! comes after PR #402 with the IPC owner's agreement.
 
-pub mod endpoint;
-pub mod inbox;
-pub mod notification;
-pub mod reply;
 pub mod syscall;
-
-/// A task as these objects see it: the kernel passes its `*mut Task` address (tasks
-/// are never freed, so a stale one is checked by incarnation, never dangling).
-pub type TaskId = u64;
+pub use sex_kernel_rules::ipc_v2::{endpoint, inbox, notification, reply, TaskId};

@@ -58,7 +58,8 @@ fn pixel_clock_from_the_dp_dto() {
     // ODM 2:1 (field 1, SEG1 = OPP 1): twice the DTO.
     r.write(sel, 1 | 1 << 20 | 0 << 16);
     assert_eq!(refresh::odm_segments(&mut r, 0), 2);
-    assert_eq!(refresh::stream_pixel_khz(&mut r, 0), Some(PIX_KHZ));
+    let halo = identify(0x1002, 0x1586).unwrap();
+    assert_eq!(refresh::stream_pixel_khz(&mut r, &halo, 0), Some(PIX_KHZ));
     assert_eq!(refresh::refresh_mhz(PIX_KHZ, HT, VT), 165_000);
     // Field says two but SEG1 is 0xF: amdgpu's VBIOS workaround reads one.
     r.write(sel, 1 | 0xF << 20);
@@ -67,6 +68,34 @@ fn pixel_clock_from_the_dp_dto() {
     assert_eq!(at(refresh::OPTC_DATA_SOURCE_SELECT + refresh::ODM_STRIDE), (SEG2 + 0x1ADB) * 4);
     r.write(refresh::dccg(0, refresh::OTG_PIXEL_RATE_CNTL), 0);
     assert_eq!(refresh::read_dto(&mut r, 0).pixel_khz(), None);
+}
+
+#[test]
+fn one_segment_two_pixels_per_cycle_on_dcn35() {
+    // DCN 3.5.1 sets enable_dp_dig_pixel_rate_div_policy: a single-pipe DP head
+    // whose DIG FIFO outputs two pixels per clock has its DTO at half the pixel
+    // rate (dc_validate_boot_timing multiplies by enc35_get_pixels_per_cycle).
+    let mut r = Regs::default();
+    let halo = identify(0x1002, 0x1586).unwrap();
+    r.write(refresh::dccg(0, refresh::OTG_PIXEL_RATE_CNTL), refresh::DP_DTO_ENABLE);
+    r.write(refresh::dccg(0, refresh::DP_DTO_PHASE), PIX_KHZ / 2 * 1000);
+    r.write(refresh::dccg(0, refresh::DP_DTO_MODULO), 600_000_000);
+    r.write(at(refresh::OPTC_DATA_SOURCE_SELECT), 0xF << 20);
+    // No front end on: one pixel per cycle.
+    assert_eq!(refresh::stream_pixel_khz(&mut r, &halo, 0), Some(PIX_KHZ / 2));
+    // DIG B (instance 1) on, fed by OTG 0, FIFO in two-pixel mode.
+    let dig = |reg: u32| at(reg + refresh::DIG_STRIDE);
+    r.write(dig(refresh::DIG_FE_EN_CNTL), 1);
+    r.write(dig(refresh::DIG_FE_CNTL), 0);
+    r.write(dig(refresh::DIG_FIFO_CTRL0), refresh::DIG_FIFO_OUTPUT_PIXEL_MODE | 1);
+    assert_eq!(refresh::dig_pixels_per_cycle(&mut r, 0), 2);
+    assert_eq!(refresh::stream_pixel_khz(&mut r, &halo, 0), Some(PIX_KHZ / 2 * 2));
+    // The same registers on an older layout are not read.
+    let phoenix = identify(0x1002, 0x15BF).unwrap();
+    assert_eq!(refresh::stream_pixel_khz(&mut r, &phoenix, 0), Some(PIX_KHZ / 2));
+    // A front end fed by another OTG does not count.
+    r.write(dig(refresh::DIG_FE_CNTL), 1);
+    assert_eq!(refresh::dig_pixels_per_cycle(&mut r, 0), 1);
 }
 
 #[test]

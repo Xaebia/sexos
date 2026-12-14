@@ -1,6 +1,6 @@
-#[path = "../kernel/src/fault_transaction.rs"]
+#[path = "../crates/sex-kernel-rules/src/fault_transaction.rs"]
 mod fault;
-#[path = "../kernel/src/task_ownership.rs"]
+#[path = "../crates/sex-kernel-rules/src/task_ownership.rs"]
 mod ownership;
 use fault::*;
 use ownership::{Admission, ParkResult, Phase, TaskOwnership};

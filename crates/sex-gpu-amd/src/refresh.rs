@@ -77,10 +77,39 @@ pub fn odm_segments(m: &mut impl Mmio, otg_index: u32) -> u32 {
     if v & NUM_OF_INPUT_SEGMENT == 1 && (v >> SEG1_SRC_SEL_SHIFT) & 0xF != 0xF { 2 } else { 1 }
 }
 
-/// The stream's pixel clock in kHz: the DTO times the ODM segment count.
-pub fn stream_pixel_khz(m: &mut impl Mmio, otg_index: u32) -> Option<u32> {
+/// DIG front-end registers (DCN 3.5.1, segment 2, stride 0x124 per DIG): the OTG
+/// a front end takes pixels from, whether it is on, and its FIFO's output mode.
+pub const DIG_FE_CNTL: u32 = 0x2093;
+pub const DIG_FE_EN_CNTL: u32 = 0x2095;
+pub const DIG_FIFO_CTRL0: u32 = 0x209B;
+pub const DIG_STRIDE: u32 = 0x124;
+pub const DIG_SOURCE_SELECT_MASK: u32 = 0x7;
+pub const DIG_FIFO_OUTPUT_PIXEL_MODE: u32 = 1 << 8;
+
+/// DCN 3.5's DP stream encoders can take two pixels per clock (amdgpu's
+/// `enable_dp_dig_pixel_rate_div_policy`): the DTO then runs at half the pixel
+/// rate. This is `enc35_get_pixels_per_cycle` (DIG_FIFO_OUTPUT_PIXEL_MODE 1 = 2
+/// pixels) of the enabled front end whose source is `otg_index`. amdgpu finds
+/// that front end through the link's back end; SexOS has no link object at
+/// boot and matches the front end's DIG_SOURCE_SELECT instead.
+pub fn dig_pixels_per_cycle(m: &mut impl Mmio, otg_index: u32) -> u32 {
+    for fe in 0..5 {
+        let r = |reg: u32| at(reg + fe * DIG_STRIDE);
+        if m.read(r(DIG_FE_EN_CNTL)) & 1 != 0 && m.read(r(DIG_FE_CNTL)) & DIG_SOURCE_SELECT_MASK == otg_index {
+            return if m.read(r(DIG_FIFO_CTRL0)) & DIG_FIFO_OUTPUT_PIXEL_MODE != 0 { 2 } else { 1 };
+        }
+    }
+    1
+}
+
+/// The stream's pixel clock in kHz as amdgpu's `dc_validate_boot_timing` rebuilds
+/// it: the DTO times the ODM segment count, or, with one segment on DCN 3.5,
+/// times the stream encoder's pixels per cycle.
+pub fn stream_pixel_khz(m: &mut impl Mmio, asic: &Asic, otg_index: u32) -> Option<u32> {
     let d = read_dto(m, otg_index);
-    d.pixel_khz().map(|k| k * odm_segments(m, otg_index))
+    let segments = odm_segments(m, otg_index);
+    let mult = if segments > 1 { segments } else if asic.layout == Layout::Dcn35 { dig_pixels_per_cycle(m, otg_index) } else { 1 };
+    d.pixel_khz().map(|k| k * mult)
 }
 
 pub fn read_dto(m: &mut impl Mmio, otg_index: u32) -> Dto {

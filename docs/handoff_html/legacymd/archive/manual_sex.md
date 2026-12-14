@@ -565,7 +565,7 @@ if pd_id != 0 {
 Each PD has a `*mut RingBuffer<MessageType, 256>` at `pd.message_ring`.
 
 ```rust
-// kernel/src/ipc_ring.rs
+// crates/sex-kernel-rules/src/ipc_ring.rs
 pub struct RingBuffer<T, const N: usize> {
     buf: UnsafeCell<[MaybeUninit<T>; N]>,
     read: AtomicUsize,
@@ -875,7 +875,7 @@ Required layout for SYSCALL/SYSRET:
 |------|-------------|
 | `kernel/src/capability.rs` | `ProtectionDomain`, `CapabilityTable`, `CapabilityData` enum, all cap types |
 | `kernel/src/ipc.rs` | `DOMAIN_REGISTRY`, `DomainRegistry`, `pdx_call_with_mask()` |
-| `kernel/src/ipc_ring.rs` | `RingBuffer<T, N>` |
+| `crates/sex-kernel-rules/src/ipc_ring.rs` | `RingBuffer<T, N>` |
 | `kernel/src/ipc/messages.rs` | `MessageType` enum |
 | `kernel/src/graphics/handoff.rs` | `ship_to_sexdisplay()` |
 

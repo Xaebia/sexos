@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+# C/C++ compiler for build scripts of Rust programs built for x86_64-sex-std.json:
+# cc-rs reads CC_x86_64_sex_std / CXX_x86_64_sex_std from .cargo/config.toml, so a
+# -sys crate (libgit2-sys, lua-src, tree-sitter grammars...) compiles its C unchanged.
+# The objects link into the program with sex-libc, like any C in a SexOS program.
+#
+# With the sysroot built (scripts/build_sysroot.sh, or SEXOS_SYSROOT=<dir>) this is
+# the sysroot's clang: its headers say what sex-libc lacks at compile time. Without
+# it, C still compiles against plain musl headers (apt install musl-dev) with the
+# same code rules; C++ needs the sysroot.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd "$here/../.." && pwd)
+cxx=0
+case "$(basename "$0")" in *c++) cxx=1 ;; esac
+
+# cc-rs derives a triple from the target JSON (x86_64-unknown-hermit); SexOS programs
+# compile for the bare ELF triple the sysroot sets, so drop the one passed in.
+args=()
+skip=0
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in
+    --target=*) continue ;;
+    -target) skip=1; continue ;;
+  esac
+  args+=("$a")
+done
+
+sysroot=${SEXOS_SYSROOT:-$root/target/sexos-sysroot}
+if [ -x "$sysroot/bin/x86_64-sexos-clang" ]; then
+  if [ "$cxx" = 1 ]; then
+    # cc-rs links C++ with `-lc++` and searches its OUT_DIR: leave a linker script there
+    # that brings the sysroot's static libc++ and libc++abi (with libunwind) in.
+    if [ -n "${OUT_DIR:-}" ] && [ -d "$OUT_DIR" ] && [ ! -f "$OUT_DIR/libc++.a" ]; then
+      lib=$(cd "$sysroot/lib" && pwd)
+      printf 'GROUP ( "%s/libc++.a" "%s/libc++abi.a" )\n' "$lib" "$lib" > "$OUT_DIR/libc++.a"
+      # libc++'s objects also ask for -ldl and -lpthread; the program's sex-libc has
+      # those calls, so they resolve to empty archives.
+      for l in dl pthread; do [ -f "$OUT_DIR/lib$l.a" ] || printf '!<arch>\n' > "$OUT_DIR/lib$l.a"; done
+    fi
+    exec "$sysroot/bin/x86_64-sexos-clang++" ${args[@]+"${args[@]}"}
+  fi
+  exec "$sysroot/bin/x86_64-sexos-clang" ${args[@]+"${args[@]}"}
+fi
+
+if [ "$cxx" = 1 ]; then
+  echo "x86_64-sex-std-c++: C++ needs the SexOS sysroot (libc++ headers): run scripts/build_sysroot.sh or set SEXOS_SYSROOT" >&2
+  exit 1
+fi
+# shellcheck source=../../scripts/sexos_clang.sh
+. "$root/scripts/sexos_clang.sh" >&2
+musl=${MUSL_INCLUDE:-}
+if [ -z "$musl" ]; then
+  for d in /usr/lib/musl/include /usr/include/x86_64-linux-musl /usr/local/musl/include; do
+    if [ -f "$d/stdio.h" ]; then musl=$d; break; fi
+  done
+fi
+if [ -z "$musl" ]; then
+  echo "x86_64-sex-std-cc: no SexOS sysroot and no musl headers: run scripts/build_sysroot.sh, or apt install musl-dev / set MUSL_INCLUDE" >&2
+  exit 1
+fi
+resource=$("$SEXOS_CLANG" -print-resource-dir)
+exec "$SEXOS_CLANG" --target=x86_64-unknown-none-elf -D__sexos__ -D_GNU_SOURCE -fPIC -msse2 -mno-avx \
+  -mno-red-zone -fno-stack-protector -ffunction-sections -fdata-sections -nostdinc \
+  -isystem "$resource/include" -isystem "$musl" -Wno-unused-command-line-argument ${args[@]+"${args[@]}"}

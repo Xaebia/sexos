@@ -25,7 +25,7 @@ use sexfs::{Error, Fs, Kind};
 
 type F = Fs<'static, Disk>;
 /// Programs Files gives more than their own folder (see `fs_service::program_is`).
-const RESERVED: [&str; 5] = ["tatami", "settings", "tether", "spindle", "sexshop"];
+const RESERVED: [&str; 6] = ["tatami", "settings", "tether", "spindle", "sexshop", "wink"];
 const CHUNK: usize = 64 * 1024;
 
 fn read_all(fs: &mut F, path: &[u8], max: usize) -> Result<Vec<u8>, Error> {
@@ -63,6 +63,7 @@ fn parent_dirs(fs: &mut F, path: &[u8]) -> Result<(), Error> {
 }
 fn write_file(fs: &mut F, path: &[u8], data: &[u8]) -> Result<(), Error> {
     parent_dirs(fs, path)?;
+    crate::fs_service::image_cache::invalidate_path(path);
     let id = match fs.open(path) { Ok(st) if st.kind == Kind::Dir => return Err(Error::IsDir), Ok(st) => { fs.truncate(st.id, 0, 0)?; st.id } Err(Error::NotFound) => fs.create(path, 0)?, Err(e) => return Err(e) };
     let mut at = 0;
     while at < data.len() { at += fs.write(id, at as u64, &data[at..], 0)?; }
@@ -94,6 +95,8 @@ fn apply_moves(fs: &mut F, moves: &[rollback::Move]) -> Result<(), Error> {
             Err(e) => return Err(e),
         }
         parent_dirs(fs, m.to.as_bytes())?;
+        crate::fs_service::image_cache::invalidate_path(m.from.as_bytes());
+        crate::fs_service::image_cache::invalidate_path(m.to.as_bytes());
         fs.rename(m.from.as_bytes(), m.to.as_bytes())?;
     }
     Ok(())
@@ -279,6 +282,7 @@ fn install(fs: &mut F, path: &[u8], go: bool, downgrade: bool, r: &mut Report) -
         for e in &layout.entries {
             let dest = match &e.target { Target::Program => bin(program), Target::Data(rel) => { files.push_str(rel); files.push('\n'); data_path(program, rel) } };
             parent_dirs(fs, &dest)?;
+            crate::fs_service::image_cache::invalidate_path(&dest);
             let id = match fs.open(&dest) { Ok(st) if st.kind == Kind::Dir => return Err(Error::IsDir), Ok(st) => { fs.truncate(st.id, 0, 0)?; st.id } Err(Error::NotFound) => fs.create(&dest, 0)?, Err(e) => return Err(e) };
             let mut done = 0u64;
             while done < e.size {
@@ -350,7 +354,9 @@ fn remove(fs: &mut F, arg: &[u8], r: &mut Report) -> u8 {
     if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = fs.rollback(); return w::IO; } }
     let files = read_all(fs, &record(&program, "files"), 1 << 20).unwrap_or_default();
     for rel in rollback::data_files(&files) { let _ = fs.remove_path(&data_path(&program, rel)); }
-    let _ = fs.remove_path(&bin(&program));
+    let bin_path = bin(&program);
+    crate::fs_service::image_cache::invalidate_path(&bin_path);
+    let _ = fs.remove_path(&bin_path);
     let _ = remove_tree(fs, &record(&program, rollback::PREV));
     let _ = remove_tree(fs, &record(&program, rollback::SWAP));
     for leaf in ["manifest", "files", "consent", "repo"] { let _ = fs.remove_path(&record(&program, leaf)); }

@@ -1,0 +1,19 @@
+[package]
+name = "sex-comms"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "SexOS Server Edition Engine 7: Native Rust Matrix v1.11 Homeserver + Multipass E2EE WebRTC Video/Voice Room SFU (no_std + alloc)"
+
+[dependencies]
+sex-sdp = { path = "../sex-sdp" }
+sex-ice = { path = "../sex-ice" }
+sex-rtc = { path = "../sex-rtc" }
+shibari = { path = "../shibari" }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
+hmac = { version = "=0.12.1", default-features = false }
+sha1 = { version = "=0.10.7", default-features = false, features = ["force-soft"] }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }
+hex = { version = "=0.4.3", default-features = false, features = ["alloc"] }

@@ -1960,3 +1960,201 @@ fn test_stinger_alpha_and_luma_full_track_mattes() {
     let g_late = evaluate_stinger_audio(0.75, &cfg_fo);
     assert!(g_late.outgoing_a_gain == 0.0 && g_late.incoming_b_gain > 0.0);
 }
+
+#[test]
+fn test_ro_frame_bank_cache_line_alignment_and_pku_crc_seal() {
+    use cabaret_core::frame_bank::{
+        crc32_ieee, pkru_is_read_only, reader_pkru_mask, FrameBankHeader, FrameRingDescriptor,
+        CACHE_LINE_SIZE,
+    };
+    use core::mem::{align_of, size_of};
+
+    assert_eq!(size_of::<FrameBankHeader>(), CACHE_LINE_SIZE);
+    assert_eq!(align_of::<FrameBankHeader>(), CACHE_LINE_SIZE);
+    assert_eq!(size_of::<FrameRingDescriptor>(), CACHE_LINE_SIZE);
+    assert_eq!(align_of::<FrameRingDescriptor>(), CACHE_LINE_SIZE);
+    assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+    let pkru_4 = reader_pkru_mask(4).unwrap();
+    assert!(pkru_is_read_only(pkru_4, 4));
+    assert!(!pkru_is_read_only(pkru_4, 5));
+
+    let desc = FrameRingDescriptor {
+        sequence: 12,
+        epoch: 2,
+        generation: 5,
+        width: 320,
+        height: 180,
+        used_bytes: 320 * 180 * 4,
+        crc32: 0xABCD_EF01,
+        reader_pkru_mask: pkru_4,
+        owner_pd: 5,
+        target_pd: 2,
+        slide_index: 1,
+        step_index: 2,
+        slot_index: 1,
+        pixel_format: 1,
+        overlay_mode: 2,
+        pku_key: 4,
+        flags: 0,
+        total_slides: 3,
+        total_steps: 4,
+        reserved: 0,
+    };
+    let bytes = desc.to_bytes();
+    assert_eq!(bytes.len(), CACHE_LINE_SIZE);
+    assert_eq!(FrameRingDescriptor::from_bytes(&bytes).unwrap(), desc);
+}
+
+#[test]
+fn test_ro_frame_bank_zero_copy_handoff_double_buffer_and_lease_guards() {
+    use cabaret_core::frame_bank::{
+        pkru_is_read_only, FrameBankError, FrameBankMeta, FramePixelFormat, FrameSlotState,
+        PresentationOverlayKind, RoFrameBank,
+    };
+
+    let mut bank = RoFrameBank::for_presentation(8, 8).unwrap();
+    assert!(!bank.is_active());
+    assert_eq!(bank.slot_count(), 2);
+
+    let meta1 = FrameBankMeta {
+        pixel_format: FramePixelFormat::Rgba8,
+        overlay_mode: PresentationOverlayKind::FullSlide,
+        slide_index: 0,
+        total_slides: 3,
+        step_index: 1,
+        total_steps: 2,
+        flags: 0,
+    };
+
+    // Frame 1 published in-place into slot 0 and sealed RO.
+    let h1 = bank
+        .publish_in_place(4, 4, meta1, |dst| {
+            for px in dst.chunks_exact_mut(4) {
+                px.copy_from_slice(&[200, 40, 80, 255]);
+            }
+            true
+        })
+        .unwrap();
+    assert!(bank.is_active());
+    assert_eq!(h1.descriptor.slot_index, 0);
+    assert_eq!(h1.descriptor.sequence, 1);
+    assert_eq!(h1.descriptor.generation, 1);
+    assert!(pkru_is_read_only(h1.descriptor.reader_pkru_mask, 4));
+    assert_eq!(bank.slot_state(0), Some(FrameSlotState::SealedReadOnly));
+
+    // Open zero-copy view on slot 0 (bytes_copied == 0), then hold a cross-PD IPC lease.
+    {
+        let view1 = bank.open_view(&h1).unwrap();
+        assert_eq!(view1.bytes_copied(), 0);
+        assert_eq!(view1.pixel_srgb_rgba8(1, 1), Some([200, 40, 80, 255]));
+        assert_eq!(bank.slot_active_readers(0), Some(1));
+    }
+    let lease1 = bank.acquire_ipc_lease(2, &h1).unwrap();
+    assert_eq!(bank.slot_active_readers(0), Some(1));
+
+    // While slot 0 has an active reader lease, frame 2 publishes cleanly into double-buffered slot 1.
+    let mut meta2 = meta1;
+    meta2.slide_index = 1;
+    meta2.overlay_mode = PresentationOverlayKind::LowerThird;
+    let h2 = bank
+        .publish_in_place(4, 4, meta2, |dst| {
+            for px in dst.chunks_exact_mut(4) {
+                px.copy_from_slice(&[20, 210, 120, 255]);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(h2.descriptor.slot_index, 1);
+    assert_eq!(h2.descriptor.sequence, 2);
+
+    // Hold views/leases on BOTH slots simultaneously -> frame 3 must fail with AllSlotsBusy.
+    {
+        let view2 = bank.open_view(&h2).unwrap();
+        assert_eq!(view2.bytes_copied(), 0);
+        assert_eq!(view2.overlay_mode(), PresentationOverlayKind::LowerThird);
+    }
+    let lease2 = bank.acquire_ipc_lease(2, &h2).unwrap();
+    assert_eq!(
+        bank.publish_in_place(4, 4, meta2, |_| true),
+        Err(FrameBankError::AllSlotsBusy)
+    );
+
+    // Release lease1 -> slot 0 can now be reclaimed for frame 3 (generation 1 -> 2).
+    bank.release_ipc_lease(lease1).unwrap();
+    let h3 = bank
+        .publish_in_place(4, 4, meta2, |dst| {
+            for px in dst.chunks_exact_mut(4) {
+                px.copy_from_slice(&[10, 20, 240, 255]);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(h3.descriptor.slot_index, 0);
+    assert_eq!(h3.descriptor.generation, 2);
+    assert_eq!(h3.descriptor.sequence, 3);
+
+    // Stale handle h1 from generation 1 must be rejected.
+    assert_eq!(
+        bank.open_view(&h1).err(),
+        Some(FrameBankError::StaleGeneration {
+            expected: 2,
+            found: 1
+        })
+    );
+
+    // Ring descriptor consumer yields sequences 1, 2, 3 in strict UiIR order.
+    assert_eq!(bank.poll_ring_descriptor().unwrap(), Some(h1.descriptor));
+    assert_eq!(bank.poll_ring_descriptor().unwrap(), Some(h2.descriptor));
+    assert_eq!(bank.poll_ring_descriptor().unwrap(), Some(h3.descriptor));
+    assert_eq!(bank.poll_ring_descriptor().unwrap(), None);
+
+    bank.release_ipc_lease(lease2).unwrap();
+
+    // Explicit two-phase seal + AlreadySealed + revoke + stop checks.
+    let (slot_idx, buf) = bank.begin_slot_write(2, 2, meta1).unwrap();
+    buf.fill(0xAA);
+    let h4 = bank.seal_slot_read_only(slot_idx).unwrap();
+    assert_eq!(
+        bank.seal_slot_read_only(slot_idx),
+        Err(FrameBankError::AlreadySealed)
+    );
+    bank.revoke_slot(slot_idx).unwrap();
+    assert_eq!(bank.open_view(&h4).err(), Some(FrameBankError::Revoked));
+
+    bank.stop();
+    assert!(!bank.is_active());
+    assert!(bank.open_latest(None).unwrap().is_none());
+}
+
+#[test]
+fn test_ro_frame_bank_populate_reusable_framebuffer() {
+    use cabaret_core::frame_bank::{FrameBankMeta, FramePixelFormat, RoFrameBank};
+
+    let mut bank = RoFrameBank::for_presentation(8, 8).unwrap();
+    let handle = bank
+        .publish_in_place(4, 2, FrameBankMeta::default(), |dst| {
+            for (i, px) in dst.chunks_exact_mut(4).enumerate() {
+                px.copy_from_slice(&[if i == 0 { 188 } else { 0 }, 128, 255, 255]);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        handle.descriptor.pixel_format,
+        FramePixelFormat::Rgba8 as u8
+    );
+
+    let mut reusable_fb = FrameBuffer::new(2, 2).unwrap();
+    let view = bank.open_latest(None).unwrap().unwrap();
+    assert_eq!(view.bytes_copied(), 0);
+    view.populate_frame_buffer(&mut reusable_fb).unwrap();
+
+    assert_eq!(reusable_fb.width, 4);
+    assert_eq!(reusable_fb.height, 2);
+    let expected_px = view.sample_linear_rgba(0, 0).unwrap();
+    let actual_px = reusable_fb.get_pixel(0, 0).unwrap();
+    for c in 0..4 {
+        assert!((expected_px[c] - actual_px[c]).abs() < 1e-6);
+    }
+}

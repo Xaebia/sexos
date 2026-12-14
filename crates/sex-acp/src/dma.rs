@@ -88,10 +88,11 @@ impl Ring {
         m.write(b.fifo_addr, fifo_addr(instance, id));
         m.write(b.dma_size, DMA_SIZE);
         m.write(b.fifo_size, FIFO_SIZE);
-        m.write(b.watermark, period_bytes);
+        // Linux `acp63_sdw_dma_hw_params`: the period interrupt on, then its watermark.
         let (cntl, bit) = irq(instance, id);
         let v = m.read(cntl);
         m.write(cntl, v | bit);
+        m.write(b.watermark, period_bytes);
         Ok(Ring { instance, id, bytes, start: 0 })
     }
 

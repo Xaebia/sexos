@@ -71,6 +71,13 @@ find_tool() {
 }
 
 LLVM_BREW="/opt/homebrew/opt/llvm/bin"
+# libc++ 20's headers refuse clang 18 (__builtin_ctzg): take the one clang 19+ that
+# scripts/sexos_clang.sh picks for the sysroot, unless CLANG_CC is given.
+if [[ -z ${CLANG_CC:-} ]]; then
+  source "$ROOT/scripts/sexos_clang.sh"
+  CLANG_CC=$SEXOS_CLANG
+  CLANG_CXX=${CLANG_CXX:-$SEXOS_CLANGXX}
+fi
 CLANG_CC="${CLANG_CC:-$(find_tool clang "$LLVM_BREW/clang")}"
 CLANG_CXX="${CLANG_CXX:-$(find_tool clang++ "$LLVM_BREW/clang++")}"
 HOST_CC="${HOST_CC:-$(find_tool cc /usr/bin/clang "$CLANG_CC")}"
@@ -493,19 +500,19 @@ build_and_link_sexos_tool() {
   local raw_bin="$cargo_target/x86_64-sex-std/release/$tool"
   local final_bin="$OUT_DIR/bin/$tool"
 
-  local seed=0
-  while true; do
-    SEX_LAYOUT_SEED="$seed" \
-    __CARGO_TESTS_ONLY_SRC_ROOT="$std_src" \
-    CARGO_TARGET_DIR="$cargo_target" \
-    SEXOS_LLVM_BUILD_DIR="$LLVM_BUILD" \
-    SEXOS_LLVM_SRC_DIR="$LLVM_SRC" \
-    SEXOS_LIBCXX_DIR="$LIBCXX_OUT" \
-    MUSL_INCLUDE="$MUSL_INC" \
-    CLANG_CC="$CLANG_CC" \
-    CLANG_CXX="$CLANG_CXX" \
-    LLVM_AR="$LLVM_AR" \
-    RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie" \
+  SEX_LAYOUT_SEED=0 \
+  __CARGO_TESTS_ONLY_SRC_ROOT="$std_src" \
+  CARGO_TARGET_DIR="$cargo_target" \
+  SEXOS_LLVM_BUILD_DIR="$LLVM_BUILD" \
+  SEXOS_LLVM_SRC_DIR="$LLVM_SRC" \
+  SEXOS_LIBCXX_DIR="$LIBCXX_OUT" \
+  MUSL_INCLUDE="$MUSL_INC" \
+  CLANG_CC="$CLANG_CC" \
+  CLANG_CXX="$CLANG_CXX" \
+  LLVM_AR="$LLVM_AR" \
+  RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie" \
+  python3 "$ROOT/scripts/selfbuild/link_llvm_tool.py" \
+    --raw "$raw_bin" --output "$final_bin" --nm "$LLVM_NM" --strip "$LLVM_STRIP" -- \
     cargo build --locked \
       -Z build-std=std,panic_abort \
       -Z build-std-features=compiler-builtins-mem \
@@ -513,25 +520,11 @@ build_and_link_sexos_tool() {
       --target "$ROOT/x86_64-sex-std.json" \
       --release --bin "$tool"
 
-    cp -f "$raw_bin" "$final_bin"
-    "$LLVM_STRIP" --strip-all "$final_bin"
-
-    if python3 "$ROOT/scripts/key_bytes.py" "$final_bin"; then
-      break
-    fi
-    seed=$((seed + 1))
-    if [[ $seed -gt 64 ]]; then
-      echo "[llvm-sexos] ERROR: $final_bin still contains refused key bytes after 64 layout seeds" >&2
-      exit 1
-    fi
-    echo "[llvm-sexos] $tool hit refused displacement bytes; relinking with SEX_LAYOUT_SEED=$seed ..."
-  done
-
   local size_bytes
   size_bytes="$(wc -c < "$final_bin" | tr -d ' ')"
   local size_mib
   size_mib="$(python3 -c "print(f'{int($size_bytes)/(1024*1024):.2f}')")"
-  echo "[llvm-sexos] OK: $final_bin (${size_bytes} bytes = ${size_mib} MiB, key_bytes=clean, seed=${seed})"
+  echo "[llvm-sexos] OK: $final_bin (${size_bytes} bytes = ${size_mib} MiB, key_bytes=clean)"
   if [[ "$size_bytes" -gt "$MAX_PROGRAM_BYTES" ]]; then
     echo "[llvm-sexos] ERROR: $tool (${size_bytes} bytes) exceeds 64 MiB SexOS program store limit!" >&2
     exit 1

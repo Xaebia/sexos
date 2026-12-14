@@ -1,0 +1,53 @@
+{
+  "schema": "soma.receipt/0.1",
+  "subject": {
+    "kind": "craft",
+    "name": "sexos-drivers",
+    "version": "0.1.0",
+    "hash": "blake3:eda245a2d072bfdf2b5e67ade388583898ecec25aa286bb5e65d55cbcf5a7a88"
+  },
+  "base": {
+    "model_id": "mlx-community/Llama-3.2-3B-Instruct-4bit",
+    "hash": "blake3:e57cf5290603289111b07ddad603be30b151b704721909921c6c58090fa2eb96",
+    "quantization": "mlx-4bit"
+  },
+  "suite": {
+    "id": "soma-coding",
+    "version": "0.1.0",
+    "hash": "blake3:e8753cd15f1f6c468d1d490b9f150f8f2198292c2d9b35e8c68c50ddcb1d2378",
+    "visibility": "public",
+    "tasks": 48
+  },
+  "attestation": {
+    "level": "self",
+    "verifier_id": "xmacbookm5",
+    "sandbox": {
+      "kind": "sandbox-exec",
+      "network": false
+    }
+  },
+  "results": {
+    "primary_metric": "pass_rate",
+    "baseline": {
+      "pass_rate": 0.5208333333333334,
+      "general_pass_rate": 0.8
+    },
+    "candidate": {
+      "pass_rate": 0.5833333333333334,
+      "general_pass_rate": 0.8
+    },
+    "baseline_report": "blake3:72c46a9e84c7ee19382b5b7d371ed651b79d448fd383e56c4ca8b7116f0d06a1",
+    "candidate_report": "blake3:ad82de83bda2658f7b0b026f4e0d67e23fbb291fc03171df2ba8b51087ff72c1"
+  },
+  "gate": {
+    "passed": true,
+    "policy": {
+      "min_delta": 0.02,
+      "max_regression": 0.01
+    }
+  },
+  "issued_at": "2026-12-04T13:00:00Z",
+  "reproduce": {
+    "command": "python -m evals.run --endpoint {endpoint} --out {out}"
+  }
+}

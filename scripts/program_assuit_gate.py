@@ -82,6 +82,13 @@ def main():
   s=len(t());q.cmd('send-key',{'keys':[{'type':'qcode','data':'ctrl'},{'type':'qcode','data':'end'}],'hold-time':80});time.sleep(.5)
   for _ in range(50):q.key('ret');time.sleep(.08)
   g['wait'](r'\[assuit\.page\] page=2 pages=2 width=\d+ height=\d+ ink=\d+ ms=\d+\n',s,300)
+  # Paste only once Assuit has taken all 50 keys: Shell lets a program paste only
+  # within TOUCH_TICKS of a key it has just used, and Ctrl+V would otherwise wait in
+  # line behind keys still being laid out.
+  end=time.time()+300
+  while t()[s:].count('[assuit.command] text.newParagraph\n')<50:
+   assert time.time()<end,'Assuit did not take all 50 Enter keys'
+   time.sleep(.2)
   g['chord']('ctrl','v',r'\[assuit\.command\] edit\.paste\n')
   # Replace all, then a paragraph style.
   q.cmd('send-key',{'keys':[{'type':'qcode','data':'ctrl'},{'type':'qcode','data':'h'}],'hold-time':80});time.sleep(.5)

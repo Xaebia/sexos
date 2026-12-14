@@ -27,6 +27,9 @@ extern uint32_t x264_cpu_detect(void) __attribute__((weak));
 
 // 0: every level the CPU and kernel allow; 1: SSE only; 2: up to AVX2 (no AVX-512).
 static int level;
+// Decoder workers for video (1 unless --threads asked for more); time is then wall time.
+static int threads = 1;
+void sx_bench_threads(int n) { threads = n < 1 ? 1 : n; }
 
 struct sx_bench {
     int frames;
@@ -36,6 +39,7 @@ struct sx_bench {
     uint64_t hash;      // FNV-1a of every decoded plane row, or of every packet
     uint64_t convert_cycles; // decode only: turning each picture into BGRA (as players
                         // do, bilinear) or each sound frame into 48 kHz stereo i16
+    uint64_t hash_cycles; // decode only: hashing pictures (bookkeeping, kept out of the rest)
     char codec[16];
 };
 
@@ -111,6 +115,7 @@ int sx_bench_decode(const uint8_t *data, size_t len, int show_w, int show_h, str
     AVPacket *pkt = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
     struct SwsContext *sws = NULL;
+    AVFrame *to = NULL;     // the threaded scaler's output, kept for every picture
     SwrContext *swr = NULL;
     uint8_t *shown = show_w > 0 && show_h > 0 ? av_malloc((size_t)show_w * show_h * 4) : NULL;
     int16_t *pcm = av_malloc(2 * 2 * 16384);
@@ -133,7 +138,7 @@ int sx_bench_decode(const uint8_t *data, size_t len, int show_w, int show_h, str
         cc = avcodec_alloc_context3(codec);
         r = cc ? avcodec_parameters_to_context(cc, fmt->streams[stream]->codecpar) : AVERROR(ENOMEM);
     }
-    if (r >= 0) { cc->thread_count = 1; r = avcodec_open2(cc, codec, NULL); }
+    if (r >= 0) { cc->thread_count = cc->codec_type == AVMEDIA_TYPE_VIDEO ? threads : 1; r = avcodec_open2(cc, codec, NULL); }
     if (r >= 0) {
         strncpy(out->codec, codec->name, sizeof out->codec - 1);
         int video = cc->codec_type == AVMEDIA_TYPE_VIDEO;
@@ -154,13 +159,33 @@ int sx_bench_decode(const uint8_t *data, size_t len, int show_w, int show_h, str
             while ((got = avcodec_receive_frame(cc, frame)) >= 0) {
                 spent += __rdtsc() - t0;
                 out->frames++;
-                if (video) { out->width = frame->width; out->height = frame->height; out->hash = hash_frame(out->hash, frame); }
+                if (video) { uint64_t h0 = __rdtsc(); out->width = frame->width; out->height = frame->height; out->hash = hash_frame(out->hash, frame); out->hash_cycles += __rdtsc() - h0; }
                 uint64_t c0 = __rdtsc();
                 if (video && shown) {
-                    sws = sws_getCachedContext(sws, frame->width, frame->height, frame->format, show_w, show_h,
-                                               AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
-                    uint8_t *dst[4] = { shown }; int stride[4] = { show_w * 4 };
-                    if (sws) sws_scale(sws, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height, dst, stride);
+                    if (threads > 1) {
+                        // As the player bridge does with workers: the scaler splits the rows.
+                        if (!sws) {
+                            sws = sws_alloc_context();
+                            av_opt_set_int(sws, "srcw", frame->width, 0); av_opt_set_int(sws, "srch", frame->height, 0);
+                            av_opt_set_int(sws, "src_format", frame->format, 0);
+                            av_opt_set_int(sws, "dstw", show_w, 0); av_opt_set_int(sws, "dsth", show_h, 0);
+                            av_opt_set_int(sws, "dst_format", AV_PIX_FMT_BGRA, 0);
+                            av_opt_set_int(sws, "sws_flags", SWS_BILINEAR, 0);
+                            av_opt_set_int(sws, "threads", threads, 0);
+                            if (sws_init_context(sws, NULL, NULL) < 0) { sws_freeContext(sws); sws = NULL; }
+                        }
+                        if (sws && !to) {
+                            to = av_frame_alloc();
+                            if (to) { to->width = show_w; to->height = show_h; to->format = AV_PIX_FMT_BGRA; }
+                            if (to && av_frame_get_buffer(to, 0) < 0) av_frame_free(&to);
+                        }
+                        if (sws && to) sws_scale_frame(sws, to, frame);
+                    } else {
+                        sws = sws_getCachedContext(sws, frame->width, frame->height, frame->format, show_w, show_h,
+                                                   AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
+                        uint8_t *dst[4] = { shown }; int stride[4] = { show_w * 4 };
+                        if (sws) sws_scale(sws, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height, dst, stride);
+                    }
                 } else if (!video && show_w > 0) {
                     if (!swr) {
                         AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
@@ -181,6 +206,7 @@ int sx_bench_decode(const uint8_t *data, size_t len, int show_w, int show_h, str
         out->cycles = spent;
     }
     sws_freeContext(sws);
+    av_frame_free(&to);
     swr_free(&swr);
     av_free(shown);
     av_free(pcm);

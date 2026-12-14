@@ -36,6 +36,8 @@ mod irq_wait;
 extern crate sex_rt;
 mod source_binding;
 mod restricted;
+#[allow(dead_code)]
+mod x9_dma_fast;
 // One BOOT Net main task owns this fixed error-only backing. No large stack
 // temporary or provider state is created while denying unsupported requests.
 static mut SOURCE_DENIALS:source_denial::Outbox=source_denial::Outbox::new();
@@ -5392,6 +5394,7 @@ pub extern "C" fn _start() -> ! {
     let mut pending_packet:Option<sex_net::Frame>=None;
     let mut transport:Option<sex_net::Engine<'static>>=None;
     let mut wifi_transport=false;
+    let mut wired_asleep=false;
     let mut transport_changes=0u64;
     let mut transfer_changes=0u64;
     let mut timed_waits=0u64;
@@ -5463,10 +5466,24 @@ pub extern "C" fn _start() -> ! {
                 if let Some(engine)=transport.as_mut(){engine.set_burst_capacity(WIFI_BURST);}
                 wifi_transport=true;
                 sex_pdx::serial_record!("[sexnet.wifi.transport] up=1 mac={:02x}{:02x}{:02x}{:02x}{:02x}{:02x} wired_set_aside={}",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5],ethernet.is_some() as u8);
+                if !wired_asleep && matches!(ethernet, Some(link::Link::Pci(_))) {
+                    if net_irq.armed {
+                        let _ = sex_pdx::device::irq_mask(sex_pdx::SLOT_NIC, 0);
+                        net_irq.reset();
+                    }
+                    let ok = sex_pdx::device::set_power(sex_pdx::SLOT_NIC, sex_pdx::device::D3HOT).is_ok();
+                    if ok { wired_asleep = true; }
+                    sex_pdx::serial_record!("[sexnet.nic.d3hot] asleep=1 ok={}", ok as u8);
+                }
             } else { sex_pdx::serial_record!("[sexnet.wifi.transport] up=0 reason=no_network_config"); }
         } else if !wifi_up&&wifi_transport{
             if let Some(engine)=transport.as_mut(){engine.stop(sex_net::Error::Stopped);}
             transport=None;pending_packet=None;wifi_transport=false;web.reset();
+            if wired_asleep {
+                let ok = sex_pdx::device::set_power(sex_pdx::SLOT_NIC, sex_pdx::device::D0).is_ok();
+                wired_asleep = false;
+                sex_pdx::serial_record!("[sexnet.nic.d3hot] asleep=0 ok={}", ok as u8);
+            }
             // A running wired port takes the IP stack back at once (its own start
             // only happens on the move to Running, which is long past).
             let wired=match (ethernet.as_ref().filter(|d|d.phase()==ethernet::Phase::Running),network_config) {
@@ -5477,14 +5494,14 @@ pub extern "C" fn _start() -> ! {
         }
         // The wired card's interrupt (MSI or MSI-X vector 0 of SLOT_NIC): take the bit
         // and clear the card's causes before draining the ring; arm it once the card runs.
-        if net_irq.armed {
+        if net_irq.armed && !wired_asleep {
             let bits=sex_pdx::device::irq_take();
             if net_irq.took(bits){if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){d.acknowledge_interrupts();}}
             if !ethernet.as_ref().is_some_and(|l|l.active()&&l.has_irq()){
                 let _=sex_pdx::device::irq_mask(sex_pdx::SLOT_NIC,0);net_irq.reset();
                 sex_pdx::serial_record!("[sexnet.irq] armed=0 reason=link_gone polling=1");
             }
-        } else if net_irq.may_arm() {
+        } else if !wired_asleep && net_irq.may_arm() {
             if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()&&l.phase()==ethernet::Phase::Running){
                 use sex_pdx::device::Mode;
                 match sex_pdx::device::at_slot(sex_pdx::SLOT_NIC).filter(|l|l.vectors>0&&l.mode!=Mode::None){

@@ -3,8 +3,12 @@
 //! smart filters, non-destructive activation, 6-family comparison, F1 Coach, and
 //! Spindle monospace handoff.
 
-use filigree::{Filigree, FiligreeTab, SmartCollection, DEFAULT_SAMPLE_TEXT};
-use filigree_core::{FontEntry, DEFAULT_WATERFALL_SIZES, MAX_COMPARE_SLOTS};
+use filigree::{Filigree, FiligreeTab, LocalFontConsumer, SmartCollection, DEFAULT_SAMPLE_TEXT};
+use filigree_core::shared_arena::notify_bit;
+use filigree_core::{
+    FontArenaReadError, FontEntry, DEFAULT_WATERFALL_SIZES, MAX_COMPARE_SLOTS,
+    PKU_DEFAULT_FONT_KEY, SYS_NOTIFY_SYSCALL,
+};
 use weft::input::{code, Button, Event, Key, Pointer, PointerKind};
 use weft::widget::Id;
 use weft::{Response, Strings, Theme, Ui};
@@ -384,4 +388,186 @@ fn noir_theme_paints_and_meets_contrast() {
     let mut ui = Ui::new(1024, 720, theme, Strings::new("en"));
     let _app = Filigree::build(&mut ui);
     paint_assert(&mut ui, 1024, 720);
+}
+
+#[test]
+fn shared_font_arena_publishes_activation_epochs_and_sys_notify_wake_bits() {
+    let mut ui = Ui::new(1024, 720, Theme::light(), Strings::new("en"));
+    let mut app = Filigree::build(&mut ui);
+
+    let mut shell = app.subscribe_font_consumer(0).expect("shell consumer");
+    let mut spindle = app.subscribe_font_consumer(3).expect("spindle consumer");
+    let expected_mask = notify_bit(0) | notify_bit(3);
+
+    assert_eq!(shell.wake_bit(), notify_bit(0));
+    assert_eq!(spindle.wake_bit(), notify_bit(3));
+    assert_eq!(shell.seen_epoch(), 0);
+    assert!(!shell.has_pending_notify());
+    assert!(shell.is_family_active("Geist").unwrap());
+    assert!(shell.is_family_active("Geist Mono").unwrap());
+    assert_eq!(app.font_view().unwrap().pku_key(), PKU_DEFAULT_FONT_KEY);
+
+    // Deactivate "Geist" through the UI toggle button -> publishes epoch 1 + SYS_NOTIFY bits.
+    app.select_family(&mut ui, "Geist");
+    click_field(&mut ui, &mut app, |a| a.toggle_active_btn);
+
+    let r1 = app.last_font_publish.expect("receipt recorded on deactivate");
+    assert_eq!(r1.epoch, 1);
+    assert_eq!(r1.deactivated_families, 1);
+    assert_eq!(r1.deactivated_faces, 0);
+    assert_eq!(r1.wake_mask, expected_mask);
+    let dispatch = app.last_font_notify.expect("SYS_NOTIFY dispatch present");
+    assert_eq!(dispatch.syscall_nr, SYS_NOTIFY_SYSCALL);
+    assert_eq!(dispatch.wake_mask, expected_mask);
+    assert_eq!(dispatch.epoch, 1);
+
+    // Local consumers wake and read active state directly with 0 TOML re-parses.
+    assert!(shell.has_pending_notify());
+    assert!(shell.has_updates());
+    assert_eq!(shell.poll_notify().unwrap(), Some(1));
+    assert!(!shell.has_pending_notify());
+    assert!(spindle.has_pending_notify());
+    assert!(!shell.is_family_active("Geist").unwrap());
+    assert!(!shell.is_family_active("geist").unwrap());
+    assert!(!shell.is_family_active("Geist SemiBold").unwrap());
+    assert!(shell.is_family_active("Geist Mono").unwrap());
+
+    let mut local_entries = app.catalog.entries.clone();
+    for e in &mut local_entries {
+        e.active = true;
+    }
+    assert_eq!(spindle.sync_entries(&mut local_entries).unwrap(), Some(1));
+    assert!(!spindle.has_pending_notify());
+    assert_eq!(app.font_arena.pending_notify_mask(), 0);
+    for e in &local_entries {
+        if e.canonical_family().eq_ignore_ascii_case("Geist") {
+            assert!(!e.active, "expected Geist entry {} deactivated", e.path);
+        } else {
+            assert!(e.active, "expected non-Geist entry {} active", e.path);
+        }
+    }
+
+    // Re-publishing identical manifest advances epoch but suppresses spurious SYS_NOTIFY.
+    let r2 = app.publish_font_arena().unwrap();
+    assert_eq!(r2.epoch, 2);
+    assert_eq!(r2.wake_mask, 0);
+    assert_eq!(app.last_font_notify, None);
+    assert!(!shell.has_pending_notify());
+    assert!(!spindle.has_pending_notify());
+
+    // Reactivate "Geist" through the UI toggle button -> wakes both consumers at epoch 3.
+    click_field(&mut ui, &mut app, |a| a.toggle_active_btn);
+    let r3 = app.last_font_publish.expect("receipt recorded on reactivate");
+    assert_eq!(r3.epoch, 3);
+    assert_eq!(r3.deactivated_families, 0);
+    assert_eq!(r3.wake_mask, expected_mask);
+    assert_eq!(shell.poll_notify().unwrap(), Some(3));
+    assert!(shell.is_family_active("Geist").unwrap());
+
+    // Face-level deactivation isolates one face without deactivating the whole family.
+    let mono_regular = app
+        .catalog
+        .entries
+        .iter()
+        .find(|e| e.path == "/system/fonts/GeistMono-Regular.ttf")
+        .cloned()
+        .unwrap();
+    let mono_bold = app
+        .catalog
+        .entries
+        .iter()
+        .find(|e| e.path == "/system/fonts/GeistMono-Bold.ttf")
+        .cloned()
+        .unwrap();
+    let r4 = app.set_face_active(&mut ui, &mono_regular.id, false).unwrap();
+    assert_eq!(r4.epoch, 4);
+    assert_eq!(r4.deactivated_faces, 1);
+    assert!(!shell.is_entry_active(&mono_regular).unwrap());
+    assert!(shell.is_entry_active(&mono_bold).unwrap());
+    assert!(shell.is_family_active("Geist Mono").unwrap());
+
+    // Single writer-side TOML parse projects cleanly to zero-parse consumers.
+    let toml = "version = 1\ndeactivated_families = [\n  \"JetBrains Mono\",\n]\ndeactivated_faces = []\n";
+    let r5 = app.apply_active_toml_once(&mut ui, toml).unwrap();
+    assert_eq!(r5.epoch, 5);
+    assert!(!shell.is_family_active("JetBrains Mono").unwrap());
+    assert!(shell.is_entry_active(&mono_regular).unwrap());
+    assert_eq!(spindle.poll_notify().unwrap(), Some(5));
+}
+
+#[test]
+fn shared_font_arena_concurrent_readers_observe_atomic_epochs() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let mut ui = Ui::new(1024, 720, Theme::light(), Strings::new("en"));
+    let mut app = Filigree::build(&mut ui);
+    let geist_faces: Vec<FontEntry> = app
+        .catalog
+        .entries
+        .iter()
+        .filter(|e| e.canonical_family().eq_ignore_ascii_case("Geist"))
+        .cloned()
+        .collect();
+    assert!(geist_faces.len() >= 2);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for slot in 0..3u32 {
+        let arena = app.font_arena_arc();
+        let done_flag = Arc::clone(&done);
+        let ready_bar = Arc::clone(&ready);
+        let faces = geist_faces.clone();
+        handles.push(thread::spawn(move || {
+            let mut consumer = LocalFontConsumer::subscribe(arena, slot).unwrap();
+            ready_bar.wait();
+            let mut last_epoch = 0u64;
+            let mut reads = 0u64;
+            let mut local = faces.clone();
+            while !done_flag.load(Ordering::Acquire) || reads < 50 {
+                let view = consumer.view().unwrap();
+                let epoch = view.epoch();
+                assert!(epoch >= last_epoch);
+                last_epoch = epoch;
+                // Single seqlock snapshot guarantees all faces of Geist agree atomically.
+                match view.apply_to_entries(&mut local) {
+                    Ok(snap_epoch) => {
+                        assert!(snap_epoch >= epoch);
+                        let first = local[0].active;
+                        assert!(
+                            local.iter().all(|e| e.active == first),
+                            "torn Geist family activation at epoch {snap_epoch}"
+                        );
+                        match view.verify_integrity() {
+                            Ok(_) | Err(FontArenaReadError::SeqlockContended) => {}
+                            Err(other) => panic!("unexpected integrity error: {other:?}"),
+                        }
+                        reads += 1;
+                    }
+                    Err(FontArenaReadError::SeqlockContended) => thread::yield_now(),
+                    Err(other) => panic!("unexpected font arena read error: {other:?}"),
+                }
+                match consumer.poll_notify() {
+                    Ok(_) | Err(FontArenaReadError::SeqlockContended) => {}
+                    Err(other) => panic!("unexpected poll_notify error: {other:?}"),
+                }
+            }
+            assert!(consumer.view().unwrap().verify_integrity().is_ok());
+            consumer.unsubscribe();
+        }));
+    }
+
+    ready.wait();
+    for step in 1..=20 {
+        let active = step % 2 == 0;
+        let receipt = app.set_family_active(&mut ui, "Geist", active).unwrap();
+        assert_eq!(receipt.epoch, step);
+    }
+    done.store(true, Ordering::Release);
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(app.font_arena.epoch(), 20);
 }

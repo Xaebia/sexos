@@ -1,0 +1,6 @@
+{"action":"init","to":0,"ts":"2026-12-01T09:00:00Z"}
+{"action":"promote","from":0,"reason":"mount rust-nostd 0.1.0","to":1,"ts":"2026-12-02T03:10:30Z"}
+{"action":"promote","from":1,"reason":"mount concise and python-typing","to":2,"ts":"2026-12-03T03:12:30Z"}
+{"action":"promote","from":2,"reason":"mount sexos-drivers 0.1.0","to":3,"ts":"2026-12-04T03:09:30Z"}
+{"action":"promote","from":3,"reason":"mount html-forms 0.1.0","to":4,"ts":"2026-12-05T03:15:30Z"}
+{"action":"rollback","from":4,"reason":"general pass rate fell 6 points after html-forms","to":3,"ts":"2026-12-05T08:42:00Z"}
