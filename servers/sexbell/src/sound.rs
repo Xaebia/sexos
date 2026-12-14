@@ -178,8 +178,8 @@ pub const RATE: u32 = 48_000;
 const CHANNELS: u8 = 2;
 const FRAME_BYTES: usize = 4; // S16 stereo
 /// 8 KiB = 2048 frames ≈ 43 ms. Two descriptors each, so 16 fit the 32-entry ring.
-const PERIOD_BYTES: usize = 8192;
-const IN_FLIGHT: usize = 12;
+const PERIOD_BYTES: usize = 2048;
+const IN_FLIGHT: usize = 4;
 /// Periods kept queued while open streams have nothing to give.
 const MIN_AHEAD: usize = 3;
 const NOTES: usize = 16;

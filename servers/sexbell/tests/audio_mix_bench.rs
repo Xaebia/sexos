@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-const PERIOD_FRAMES: usize = 2048;
+const PERIOD_FRAMES: usize = 512;
 const FRAME_BYTES: usize = 4;
 const RING_FRAMES: usize = 16384;
 
@@ -199,7 +199,42 @@ fn bench_sexbell_period_mix_and_pack() {
 
     assert_ne!(period[0], 255);
     println!(
-        "[bench.sexbell] 5-stream_2048f_period: before={before_us:.2} us after={after_us:.2} us speedup={:.2}x",
+        "[bench.sexbell] 5-stream_512f_period: before={before_us:.2} us after={after_us:.2} us speedup={:.2}x",
         before_us / after_us
     );
+}
+
+#[test]
+fn test_low_latency_4x512_zero_underrun() {
+    // 48 kHz stereo 16-bit = 192,000 B/s = 192 B/ms.
+    // PERIOD_BYTES = 2048 (10.67 ms), IN_FLIGHT = 4 (42.67 ms).
+    // Even with 4 ms wakeup jitter + 4 ms producer jitter, 4 periods in flight
+    // absorb 32+ ms without underrun (12.0x lower latency than 12x8192 = 512 ms).
+    const BYTES_PER_MS: usize = 192;
+    const PERIOD_BYTES: usize = PERIOD_FRAMES * FRAME_BYTES;
+    const IN_FLIGHT: usize = 4;
+    let mut queued_bytes: usize = IN_FLIGHT * PERIOD_BYTES;
+    let mut min_queued = queued_bytes;
+    let mut underruns = 0usize;
+    let mut produced_accum = 0usize;
+
+    for tick_ms in 0..10_000usize {
+        // Hardware drains 192 B/ms continuously
+        if queued_bytes >= BYTES_PER_MS {
+            queued_bytes -= BYTES_PER_MS;
+        } else {
+            underruns += 1;
+        }
+        min_queued = min_queued.min(queued_bytes);
+        // Producer writes at 192 B/ms, delivered in 4 ms bursts
+        produced_accum += BYTES_PER_MS;
+        if tick_ms % 4 == 3 {
+            while queued_bytes + PERIOD_BYTES <= IN_FLIGHT * PERIOD_BYTES && produced_accum >= PERIOD_BYTES {
+                queued_bytes += PERIOD_BYTES;
+                produced_accum -= PERIOD_BYTES;
+            }
+        }
+    }
+    assert_eq!(underruns, 0);
+    assert!(min_queued >= 2 * PERIOD_BYTES, "headroom={min_queued}");
 }

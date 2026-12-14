@@ -103,8 +103,8 @@ const ICIS_BUSY: u16 = 1;
 const ICIS_VALID: u16 = 2;
 
 // ── Ring of periods ───────────────────────────────────────────────────
-pub const PERIOD_BYTES: usize = 8192;
-/// 16 periods of 8 KiB is 683 ms around the ring; Bell keeps at most 12 queued.
+pub const PERIOD_BYTES: usize = 2048;
+/// 16 periods of 2 KiB is 170.7 ms around the ring; Bell keeps at most 4 queued (42.7 ms).
 pub const PERIODS: usize = 16;
 const RING_BYTES: usize = PERIOD_BYTES * PERIODS;
 /// 8 periods of 8 KiB (340 ms) for the microphone.
