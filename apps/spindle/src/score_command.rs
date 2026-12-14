@@ -212,13 +212,14 @@ fn syscalls(sb: &mut Scrollback) {
             let dt_ms = now.saturating_sub(p.ticks).max(1);
             let rate = total.saturating_sub(p.total).saturating_mul(1_000) / dt_ms;
             let (top, n) = top_five_rates(&p.rows[..p.len], &rows[..len], dt_ms);
-            let mut list = Text { buf: [0; 160], len: 0 };
-            for i in 0..n {
-                if i > 0 { let _ = core::fmt::Write::write_str(&mut list, ","); }
-                let _ = core::fmt::Write::write_fmt(&mut list, format_args!("pd{}:{}", top[i].0, top[i].1));
+            say!(sb, "score syscalls domains={} dt_ms={} syscalls_per_s={} total_syscalls={}", domains, dt_ms, rate, total);
+            // Print each domain separately so the scrollback shows the whole ranking.
+            for &(pd, rate) in &top[..n] {
+                let name = system_stats::name(pd);
+                let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+                let name = core::str::from_utf8(name).ok().filter(|name| !name.is_empty()).unwrap_or("-");
+                say!(sb, "  pd{} {} syscalls_per_s={}", pd, name, rate);
             }
-            let top_s = if n == 0 { "none" } else { core::str::from_utf8(&list.buf[..list.len]).unwrap_or("?") };
-            say!(sb, "score syscalls domains={} dt_ms={} syscalls_per_s={} total_syscalls={} top5={}", domains, dt_ms, rate, total, top_s);
         }
     }
 }
