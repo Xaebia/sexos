@@ -12,7 +12,7 @@ use crate::{pramin, program_slot::ProgramSlot, pte, Error, Mmio};
 use core::ops::Range;
 
 pub const CHUNK: u64 = 0x1_0000;
-pub const MAX_CHUNKS: usize = 4096;
+pub const MAX_CHUNKS: usize = 16384;
 const PAGE: u64 = 4096;
 const FREE: u8 = 0;
 

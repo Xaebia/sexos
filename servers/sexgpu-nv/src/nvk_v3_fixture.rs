@@ -131,6 +131,11 @@ pub(super) struct Service<'a> {
     irq: Option<NonstallIrq>,
     /// Optional local GDDR6 VRAM pool for `DEVICE_LOCAL` allocations.
     vram: Option<(ProgramVram, ProgramSlot)>,
+    /// True while GSP P0 perf boost is active for the current client session.
+    boosted: bool,
+    /// Hotpath counters for rate-limiting serial logs.
+    kick_count: u64,
+    wait_done_count: u64,
 }
 
 struct ServiceRings<'s> {
@@ -383,6 +388,9 @@ impl<'a> Service<'a> {
             next_ctx_seq: 1,
             irq,
             vram: None,
+            boosted: false,
+            kick_count: 0,
+            wait_done_count: 0,
         }
     }
 
@@ -486,7 +494,18 @@ impl<'a> Service<'a> {
                 let Some(k) = self.contexts.iter().position(Option::is_none) else {
                     return v3::BUSY;
                 };
-                self.create_context(m.caller_pd, k, engines, is_bind)
+                let token = self.create_context(m.caller_pd, k, engines, is_bind);
+                if token != v3::DENIED && token != v3::BUSY && !is_bind && !self.boosted {
+                    let res = session.set_perf_boost(
+                        bar0,
+                        clock,
+                        sex_gpu_nv::rm::PERF_BOOST_FLAG_BOOST,
+                        sex_gpu_nv::rm::PERF_BOOST_DURATION_INFINITE,
+                    );
+                    self.boosted = res.is_ok();
+                    log!("{} phase=perf_boost state=on result={:?}", LABEL, res);
+                }
+                token
             }
             v3::Call::CtxPage { context, which } => match self.context_for(&m, context) {
                 Some((_, c)) if which == v3::PAGE_RING => c.ring_va,
@@ -818,16 +837,20 @@ impl<'a> Service<'a> {
                 let _ = self.queues.drain(c.slot, &ServiceRings { contexts: &self.contexts }, &mut gpu);
             }
         }
-        log!(
-            "{} phase=kick slot={} drained={:?} head={:?} sealed={:?} put={} published={}",
-            LABEL,
-            slot,
-            drained,
-            self.queues.head(slot),
-            self.queues.sealed(slot),
-            self.channel.put(),
-            any_published as u8
-        );
+        self.kick_count = self.kick_count.wrapping_add(1);
+        if self.kick_count <= 4 || self.kick_count % 256 == 0 || matches!(drained, Drain::Lost(_)) {
+            log!(
+                "{} phase=kick slot={} drained={:?} head={:?} sealed={:?} put={} published={} n={}",
+                LABEL,
+                slot,
+                drained,
+                self.queues.head(slot),
+                self.queues.sealed(slot),
+                self.channel.put(),
+                any_published as u8,
+                self.kick_count
+            );
+        }
         self.publish_status();
         match drained {
             Drain::Lost(_) => v3::LOST,
@@ -878,6 +901,26 @@ impl<'a> Service<'a> {
         let Some(c) = self.contexts[k] else { return v3::STALE };
         let slot = c.slot;
         let started = sex_pdx::get_ticks();
+        // Adaptive sub-millisecond spin (~150 us) before entering kernel MSI sleep:
+        // RTX 3070 frames at P0 boost typically retire in 15-50 us, avoiding a
+        // full scheduler sleep/wakeup roundtrip on every frame.
+        if self.queues.lost(slot).unwrap_or(0) == 0 {
+            for i in 0..4096u32 {
+                if (i & 15) == 0 && self.completed(k) >= point {
+                    self.publish_status();
+                    self.wait_done_count = self.wait_done_count.wrapping_add(1);
+                    if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
+                        let word = self.channel.release_word_for(k).unwrap_or(0);
+                        log!(
+                            "{} phase=completed context={} point={} word={:#x} fast_spin={} n={}",
+                            LABEL, k, point, word, i, self.wait_done_count
+                        );
+                    }
+                    return v3::WAIT_DONE;
+                }
+                core::hint::spin_loop();
+            }
+        }
         loop {
             if self.queues.lost(slot).unwrap_or(0) != 0 {
                 return v3::LOST;
@@ -890,16 +933,20 @@ impl<'a> Service<'a> {
             let sealed = self.queues.sealed(slot).unwrap_or(0);
             self.publish_status();
             if completed >= point {
-                let word = self.channel.release_word_for(k).unwrap_or(0);
-                log!(
-                    "{} phase=completed context={} point={} word={:#x} pending={:?} ms={}",
-                    LABEL,
-                    k,
-                    point,
-                    word,
-                    self.channel.pending(bar0),
-                    sex_pdx::get_ticks().wrapping_sub(started)
-                );
+                self.wait_done_count = self.wait_done_count.wrapping_add(1);
+                if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
+                    let word = self.channel.release_word_for(k).unwrap_or(0);
+                    log!(
+                        "{} phase=completed context={} point={} word={:#x} pending={:?} ms={} n={}",
+                        LABEL,
+                        k,
+                        point,
+                        word,
+                        self.channel.pending(bar0),
+                        sex_pdx::get_ticks().wrapping_sub(started),
+                        self.wait_done_count
+                    );
+                }
                 return v3::WAIT_DONE;
             }
             let elapsed = sex_pdx::get_ticks().wrapping_sub(started);
@@ -938,6 +985,16 @@ impl<'a> Service<'a> {
             }
         }
         let pin_count = self.pins.caller_pin_count(caller);
+        if self.boosted {
+            let res = session.set_perf_boost(
+                bar0,
+                clock,
+                sex_gpu_nv::rm::PERF_BOOST_FLAG_CLEAR,
+                0,
+            );
+            self.boosted = false;
+            log!("{} phase=perf_boost state=off result={:?}", LABEL, res);
+        }
         log!(
             "{} phase={} caller={} task={:?} drained={} pins={}",
             LABEL, why, caller, self.task, all_drained as u8, pin_count
