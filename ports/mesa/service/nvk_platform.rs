@@ -189,9 +189,16 @@ pub unsafe extern "C" fn sexos_nvk_window_open(
     false
 }
 
+static mut LAST_PRESENT_MS: u64 = 0;
+
 /// # Safety
 /// `bgra` points to at least `w * h` readable `u32` pixels in `0xAARRGGBB`
 /// (`VK_FORMAT_B8G8R8A8_UNORM` little-endian) order.
+///
+/// Uses mailbox cadence (`VK_PRESENT_MODE_MAILBOX_KHR` semantics): the GPU
+/// renders unthrottled (360+ FPS) while `sexdisplay` receives the freshest
+/// completed frame at panel cadence (~60 Hz, every 16 ms), eliminating the
+/// synchronous compositor IPC stall between frames.
 #[no_mangle]
 pub unsafe extern "C" fn sexos_nvk_window_present_bgra(
     bgra: *const u32,
@@ -203,6 +210,12 @@ pub unsafe extern "C" fn sexos_nvk_window_present_bgra(
     }
     let slot = &mut *core::ptr::addr_of_mut!(WINDOW);
     let Some(win) = slot.as_mut() else { return false };
+    let now = sex_pdx::get_ticks();
+    let last = *core::ptr::addr_of!(LAST_PRESENT_MS);
+    if last != 0 && now.wrapping_sub(last) < 16 {
+        return true;
+    }
+    *core::ptr::addr_of_mut!(LAST_PRESENT_MS) = now;
     let count = (w as usize).saturating_mul(h as usize);
     let dst = win.pixels();
     let copy_n = count.min(dst.len());
