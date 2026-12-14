@@ -122,6 +122,10 @@ impl Session {
     /// A `run` whose ticket Files is about to prepare.
     pub fn submitted(&mut self, path: &[u8], args: &[u8], flags: u64) {
         if !self.on { return; }
+        if flags & crate::fs_commands::RUN_ONCE != 0 {
+            self.submitted = None;
+            return;
+        }
         self.submitted = Line::new(path, args, flags & sex_pdx::program_store::RUN_NETWORK != 0, r::scene_of(flags).unwrap_or(0));
         // The person's own run while the session is still to come: that program is open now.
         if !self.restoring && self.restore != Restore::Done {

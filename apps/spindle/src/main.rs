@@ -897,7 +897,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  calc x = 2   name a value (up to 8)");
             sb.push(b"  calc 255 in hex   also in bin / in oct");
             sb.push(b"  calc ln(2)   exp ln log sin cos tan, 2**0.5");
-            sb.push(b"  run [+net] [+pkg] NAME [ARGS]  start a program from /bin or a path");
+            sb.push(b"  run [+net] [+pkg] [+once] NAME [ARGS]  start a program from /bin or a path");
             sb.push(b"  store [refresh|search WORDS|get NAME|upgrade|prune NAME]  the package Store");
             sb.push(b"  spindle  a terminal window: runs programs (python, lua, rg...) inside it");
             sb.push(b"  edit FILE    open a file in Jot; @FILE gives any program that file");
@@ -1051,7 +1051,8 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             true
         }
         // `+net` first lets this run reach the network; `+pkg` lets it install and remove
-        // packages (either order). Words after the name are its arguments.
+        // packages. `+once` keeps this run out of the restored session.
+        // Words after the name are the program's arguments.
         // Every run goes through Files, so a package's grants are checked; with no
         // filesystem a bare name still reaches the disk program store.
         b"run" if !args.is_empty() => {
@@ -1060,6 +1061,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
                 let word = rest.split(|b| *b == b' ').next().unwrap_or(b"");
                 match word {
                     b"+net" => flags |= sex_pdx::program_store::RUN_NETWORK,
+                    b"+once" => flags |= fs_commands::RUN_ONCE,
                     b"+pkg" => packages = true,
                     _ => break,
                 }
@@ -1067,7 +1069,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             }
             let mut words = rest.splitn(2, |b| *b == b' ');
             let (target, program_args) = (words.next().unwrap_or(b""), words.next().unwrap_or(b"").trim_ascii_start());
-            if target.is_empty() { sb.push(b"Usage: run [+net] [+pkg] NAME|PATH [ARGS]"); }
+            if target.is_empty() { sb.push(b"Usage: run [+net] [+pkg] [+once] NAME|PATH [ARGS]"); }
             else { unsafe{fs_commands::FS.submit_program_granted(target,program_args,flags,0,if packages{sex_pdx::package::GRANT_TOKEN}else{b""},sb);} }
             true
         }

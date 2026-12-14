@@ -13,6 +13,8 @@ place; to retire a pin, delete its line. Order within a kind does not matter.
 """
 PINS = (
 
+    ('timed', 'apps/spindle/src/main.rs', 'e9a57c5b723720ccb1f5109180d80cc1ddfc3f500295d473922591528b7bba3b'),  # Document and parse the local +once launch option.
+
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:7cc2a1b8f99c3062189cc6fb7dd7e60ae810a7a52528f2a3674b1d08d4fce195'),  # Separate non-yielding polling from the existing yield-on-empty wrapper.
 
     ('timed', 'apps/spindle/src/main.rs', '0cd38a1230a177639ac8fc8a5da89ab2aec31fd812ea27f4f525f0791f25f8dc'),  # Poll and park in Spindle without an intervening yield. Yield if the timed wait is refused.
