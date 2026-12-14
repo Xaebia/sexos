@@ -72,15 +72,32 @@ fn groups(fs: &mut Fs<'static, Disk>, kind: u8, path: &[u8]) -> bool {
         _ => !outside(path) && small(fs, path),
     }
 }
-/// Uncommitted writes are waiting: the server polls rather than blocks until they commit.
+/// There are writes waiting for the next group commit.
 pub fn writes_pending() -> bool { unsafe { UNCOMMITTED != 0 } }
 /// Bytes written outside a WRITE request (a mounted volume's image): committed like one.
 pub fn wrote(bytes: u64) { pend(bytes) }
-/// Called when no request is waiting. Commits once writes have rested `COMMIT_DELAY` ticks.
-pub fn commit_when_idle() {
-    let now = sex_pdx::get_ticks();
-    if !writes_pending() || (now.saturating_sub(unsafe { LAST_WRITE }) < COMMIT_DELAY && now.saturating_sub(unsafe { FIRST_WRITE }) < COMMIT_AGE) { return; }
-    if let State::Ready(fs) = unsafe { &mut *core::ptr::addr_of_mut!(STATE) } { commit_writes(fs); }
+
+/// When the last write goes quiet or the oldest write reaches the maximum age.
+fn commit_deadline(first: u64, last: u64) -> u64 {
+    last.saturating_add(COMMIT_DELAY).min(first.saturating_add(COMMIT_AGE))
+}
+
+/// Commit when due, or return the remaining ticks so the main loop can wait.
+pub fn commit_when_idle() -> Option<u64> {
+    if !writes_pending() {
+        return None;
+    }
+    let deadline = unsafe { commit_deadline(FIRST_WRITE, LAST_WRITE) };
+    let remaining = deadline.saturating_sub(sex_pdx::get_ticks());
+    if remaining > 0 {
+        return Some(remaining);
+    }
+    if let State::Ready(fs) = unsafe { &mut *core::ptr::addr_of_mut!(STATE) } {
+        commit_writes(fs);
+        None
+    } else {
+        Some(1)
+    }
 }
 pub(crate) fn commit_now(fs: &mut Fs<'static, Disk>) { commit_writes(fs) }
 fn commit_writes(fs: &mut Fs<'static, Disk>) {
