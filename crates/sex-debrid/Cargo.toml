@@ -1,0 +1,10 @@
+[package]
+name = "sex-debrid"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Ultra-light pure-Rust #![no_std] local Debrid engine for Brootlite & RoxxyHub (Real-Debrid v1.0, TorBox, AllDebrid, Stremio, rqbit-style sequential piece streaming)"
+
+[dependencies]
+sex-torrent = { path = "../sex-torrent" }
+sha2 = { version = "=0.10.9", default-features = false }

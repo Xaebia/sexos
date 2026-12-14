@@ -29,6 +29,8 @@ pub fn pdx_call(_:u64,_:u64,_:u64,_:u64,_:u64)->(u64,u64){unreachable!("display 
 #[path="../crates/sex-pdx/src/app_catalog.rs"] #[allow(dead_code)] mod app_catalog;
 #[path="../servers/sexdisplay/src/surface_lifecycle.rs"] mod surface_lifecycle;
 #[path="../servers/sexdisplay/src/surface_groups.rs"] mod surface_groups;
+#[path="../servers/sexdisplay/src/silkbar_anim.rs"] mod silkbar_anim;
+static mut SILKBAR_ANIM:silkbar_anim::SilkBarAnim=silkbar_anim::SilkBarAnim::new();
 #[path="../servers/sexdisplay/src/recording_indicator.rs"] mod recording_indicator;
 use surface_lifecycle::*;
 use surface_groups::FrameGroups;
@@ -405,6 +407,7 @@ fn draw_launcher_panel(_: *mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapsh
 mod lock_screen{pub fn draw(_: *mut u32,_:usize,_:usize,_:usize)->bool{false}}
 mod bt_panel{pub fn draw(_: *mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod window_menu{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
+mod ruffle{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod silkbar_menus{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize,_:&crate::scene::SceneSnapshot){}}
 mod bg_apps{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:&silkbar_model::SilkBar,_:u32,_:usize){}pub fn bar_fg_at(_:usize,_:usize,_:&silkbar_model::SilkBar,_:&crate::scene::SceneSnapshot,_:u32)->Option<u32>{None}}
 mod meta_hub{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
@@ -416,6 +419,8 @@ fn top_bar_menu_fg_at(_:usize,_:usize,_:&silkbar_model::SilkBar,_:&scene::SceneS
 // Frosted panels (S6b): no popup shows in this fixture, so no body is repainted under one.
 fn glass_body(_:*mut u32,_:usize,_:usize,_:&scene::SceneSnapshot,_:Plan){}
 mod program_tray{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
+/// Host double: no exclusive full-screen program in these cases.
+fn paint_fullscreen(_:*mut u32,_:usize,_:usize,_:&scene::SceneSnapshot,_:bool)->bool{false}
 fn draw_window_switcher(_:*mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapshot){}
 fn draw_screenshot_ui(_:*mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapshot){}
 fn draw_screen_share(_:*mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapshot){}
@@ -1255,3 +1260,21 @@ unsafe fn seal_pending_text(index:usize,task:u32,sequence:u32,text:&[u8],selecti
  }
  SURFACES=[SURFACE_EMPTY;MAX_SURFACES];FRAME_GROUPS=FrameGroups::new();
 }}
+
+#[test]
+fn cold_boot_filters_early_and_late_app_paints_and_only_releases_quil_on_open() {
+    let mut groups = FrameGroups::new();
+    groups.begin_quiet_boot();
+    for (owner, sid) in [(9,156), (3,201), (3,200), (15,300)] {
+        let surface = surf(owner, sid);
+        assert!(groups.winner(&[surface], sid, 150, 150, 800, 600).is_none());
+    }
+    let modern = surf(42,359);
+    assert!(groups.independent(&modern));
+    groups.reveal_boot_frame(200);
+    groups.reveal_boot_frame(300);
+    assert!(groups.boot_hidden(200) && groups.boot_hidden(300));
+    groups.reveal_boot_frame(201);
+    assert!(groups.independent(&surf(3,201)));
+    assert!(!groups.boot_hidden(156));
+}

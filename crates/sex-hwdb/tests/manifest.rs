@@ -2,7 +2,7 @@
 //! Driver manifests: the x17 R1 and QEMU parts reach the services and slots their drivers read.
 use sex_hwdb::{Id, Service};
 use sex_hwdb::manifest::*;
-fn id(vendor: u16, device: u16, class: u8, subclass: u8, prog_if: u8) -> Id { Id { vendor, device, class, subclass, prog_if } }
+fn id(vendor: u16, device: u16, class: u8, subclass: u8, prog_if: u8) -> Id { Id { vendor, device, class, subclass, prog_if, revision: 0 } }
 
 #[test]
 fn x17_r1_parts_find_their_services() {

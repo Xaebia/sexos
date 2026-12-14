@@ -28,11 +28,13 @@ mod program {
         app.present();
         let (target, task) = (app.window.target, app.window.task);
         sex_pdx::serial_record!(
-            "[filigree.ready] target={} task={} families={} faces={}",
+            "[filigree.ready] target={} task={} families={} faces={} arena_epoch={} pku_key={}",
             target,
             task,
             filigree.catalog.families().len(),
-            filigree.catalog.entries.len()
+            filigree.catalog.entries.len(),
+            filigree.font_arena.epoch(),
+            filigree.font_arena.pku_key(),
         );
 
         loop {
@@ -57,8 +59,11 @@ mod program {
 fn main() {
     use filigree::seeded_catalog;
     use filigree_core::cli::FiligreeCli;
+    use filigree_core::{SharedFontArena, PKU_DEFAULT_FONT_KEY};
 
     let (mut catalog, blobs) = seeded_catalog();
+    let arena = SharedFontArena::new_boxed(PKU_DEFAULT_FONT_KEY)
+        .expect("SharedFontArena initialization failed");
     let mut cli = FiligreeCli::new(&mut catalog);
     for (path, bytes) in blobs {
         cli = cli.with_blob(path, bytes);
@@ -67,6 +72,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = cli.run(&arg_refs, None);
+    if out.manifest_toml.is_some() {
+        let _ = arena.publish_catalog(cli.catalog);
+    }
     if !out.stdout.is_empty() {
         print!("{}", out.stdout);
         if !out.stdout.ends_with('\n') {

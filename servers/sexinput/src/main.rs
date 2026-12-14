@@ -3,6 +3,11 @@
 
 use sex_pdx::*;
 mod touchpad;
+// Megawave input modules: host-tested, not on the live input path yet.
+#[allow(dead_code)]
+mod gestures;
+#[allow(dead_code)]
+mod keymap_layers;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -773,14 +778,17 @@ pub extern "C" fn _start() -> ! {
                 break 'input_message;
             }
             if req.type_id == sex_pdx::touchpad::OP_HOTKEY {
-                // A firmware hotkey from the ACPI service: pressed and released, as a keyboard sends it.
-                let usage = req.arg0 & 0xff;
-                if req.caller_pd == sex_pdx::power::ACPI_SERVICE_PD && matches!(usage, 0xED | 0xEE) {
-                    sex_pdx::serial_record!("[sexinput.hotkey] usage={:#x}", usage);
+                // A firmware hotkey from the ACPI service, or a wired headset's button from
+                // Bell: pressed and released, as a keyboard sends it. Each sender is a
+                // keyboard of its own.
+                let usage = req.arg0;
+                if sex_pdx::touchpad::hotkey_allowed(req.caller_pd, usage) {
+                    sex_pdx::serial_record!("[sexinput.hotkey] caller={} usage={:#x}", req.caller_pd, usage);
                     unsafe {
-                        static mut ACPI_KEYS: u64 = 0;
-                        static mut ACPI_MODIFIERS: u8 = 0;
-                        let (keys, mods) = (&mut *core::ptr::addr_of_mut!(ACPI_KEYS), &mut *core::ptr::addr_of_mut!(ACPI_MODIFIERS));
+                        static mut HOTKEY_KEYS: [u64; 2] = [0; 2];
+                        static mut HOTKEY_MODIFIERS: [u8; 2] = [0; 2];
+                        let k = (req.caller_pd != sex_pdx::power::ACPI_SERVICE_PD) as usize;
+                        let (keys, mods) = (&mut (*core::ptr::addr_of_mut!(HOTKEY_KEYS))[k], &mut (*core::ptr::addr_of_mut!(HOTKEY_MODIFIERS))[k]);
                         let _ = input_arrival.usb(&mut keyboard_outbox, usage, 0, keys, mods)
                             && input_arrival.usb(&mut keyboard_outbox, 0, 0, keys, mods);
                     }

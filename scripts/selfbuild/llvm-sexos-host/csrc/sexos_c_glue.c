@@ -12,11 +12,8 @@
 #include <wctype.h>
 #include <unistd.h>
 
-extern double strtod(const char *nptr, char **endptr);
-
-long double strtold(const char *nptr, char **endptr) {
-  return (long double)strtod(nptr, endptr);
-}
+// strtold, btowc, wctob, logb, feclearexcept, fetestexcept, gethostname,
+// getsid and strsignal come from sex-libc.
 
 // Compiler-rt / libgcc instruction cache flush no-op on coherent x86_64 icache.
 void __clear_cache(void *start, void *end) {
@@ -86,39 +83,4 @@ size_t wcsxfrm_l(wchar_t *out, const wchar_t *in, size_t n, locale_t l) {
   }
   return len;
 }
-wint_t btowc(int c) { return c >= 0 && c <= 127 ? (wint_t)c : WEOF; }
-int wctob(wint_t c) { return c <= 127 ? (int)c : EOF; }
 
-double logb(double x) {
-  if (x == 0.0) return -INFINITY;
-  if (isnan(x) || isinf(x)) return x;
-  int exponent;
-  frexp(x, &exponent);
-  return (double)(exponent - 1);
-}
-
-int feclearexcept(int exceptions) {
-  unsigned int mxcsr;
-  __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
-  mxcsr &= ~(unsigned int)(exceptions & FE_ALL_EXCEPT);
-  __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
-  if ((exceptions & FE_ALL_EXCEPT) == FE_ALL_EXCEPT)
-    __asm__ volatile("fnclex");
-  return 0;
-}
-int fetestexcept(int exceptions) {
-  unsigned int mxcsr;
-  unsigned short status;
-  __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
-  __asm__ volatile("fnstsw %0" : "=am"(status));
-  return (mxcsr | status) & exceptions & FE_ALL_EXCEPT;
-}
-
-int gethostname(char *name, size_t size) {
-  static const char host[] = "sexos";
-  if (size < sizeof(host)) return -1;
-  memcpy(name, host, sizeof(host));
-  return 0;
-}
-pid_t getsid(pid_t pid) { (void)pid; return -1; }
-char *strsignal(int signal) { (void)signal; return "unknown signal"; }

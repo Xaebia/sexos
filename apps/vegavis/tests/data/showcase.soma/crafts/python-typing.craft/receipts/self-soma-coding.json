@@ -1,0 +1,53 @@
+{
+  "schema": "soma.receipt/0.1",
+  "subject": {
+    "kind": "craft",
+    "name": "python-typing",
+    "version": "0.1.0",
+    "hash": "blake3:26d0ab5a692207278c9281d83fcd07ceffa98a6d0936a30bb5080f0cb6c84745"
+  },
+  "base": {
+    "model_id": "mlx-community/Llama-3.2-3B-Instruct-4bit",
+    "hash": "blake3:e57cf5290603289111b07ddad603be30b151b704721909921c6c58090fa2eb96",
+    "quantization": "mlx-4bit"
+  },
+  "suite": {
+    "id": "soma-coding",
+    "version": "0.1.0",
+    "hash": "blake3:e8753cd15f1f6c468d1d490b9f150f8f2198292c2d9b35e8c68c50ddcb1d2378",
+    "visibility": "public",
+    "tasks": 48
+  },
+  "attestation": {
+    "level": "self",
+    "verifier_id": "xmacbookm5",
+    "sandbox": {
+      "kind": "sandbox-exec",
+      "network": false
+    }
+  },
+  "results": {
+    "primary_metric": "pass_rate",
+    "baseline": {
+      "pass_rate": 0.4791666666666667,
+      "general_pass_rate": 0.8
+    },
+    "candidate": {
+      "pass_rate": 0.5208333333333334,
+      "general_pass_rate": 0.8
+    },
+    "baseline_report": "blake3:76eaeee9e76fdea9a6dcff43a72ddd3eb1944c44ad912d1cbe71019ea1af08e7",
+    "candidate_report": "blake3:864d0e772d6ad40fcf54d9a24399112a4e8b08c2f09e26fb81cd079fd67ccd8a"
+  },
+  "gate": {
+    "passed": true,
+    "policy": {
+      "min_delta": 0.02,
+      "max_regression": 0.01
+    }
+  },
+  "issued_at": "2026-12-03T13:00:00Z",
+  "reproduce": {
+    "command": "python -m evals.run --endpoint {endpoint} --out {out}"
+  }
+}

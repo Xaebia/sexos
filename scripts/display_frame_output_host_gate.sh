@@ -111,7 +111,7 @@ def invoke(cmd,name,env=None):
     r=subprocess.run(cmd,text=True,capture_output=True,env=env,timeout=120)
     (out/(name+'.log')).write_text('$ '+' '.join(map(str,cmd))+'\n'+r.stdout+r.stderr)
     return r
-inputs=[Path(os.environ['OUTPUT_GATE_PATH']).resolve(strict=True),main_path,sdk_path,fixture,root/'tests/display_frames.rs',root/'tests/display_frame_output.rs',root/'kernel/src/memory/va_allocator.rs',root/'servers/sexdisplay/src/frame_output.rs',root/'servers/sexdisplay/src/damage.rs',root/'crates/sex-pdx/src/display_frames.rs',root/'crates/sex-pdx/src/memory_region.rs']+sorted((root/'crates/silkbar-model/src').rglob('*.rs'))
+inputs=[Path(os.environ['OUTPUT_GATE_PATH']).resolve(strict=True),main_path,sdk_path,fixture,root/'tests/display_frames.rs',root/'tests/display_frame_output.rs',root/'crates/sex-kernel-rules/src/va_allocator.rs',root/'servers/sexdisplay/src/frame_output.rs',root/'servers/sexdisplay/src/damage.rs',root/'crates/sex-pdx/src/display_frames.rs',root/'crates/sex-pdx/src/memory_region.rs']+sorted((root/'crates/silkbar-model/src').rglob('*.rs'))
 inputs += [root/n for n in ['servers/sexdisplay/src/text_transaction.rs','crates/sex-pdx/src/text_batch.rs','crates/sex-pdx/src/text_encoding.rs']]
 inputs += [root/n for n in ['tests/display_paint_batch.rs','servers/sexdisplay/src/paint_batch.rs','servers/sexdisplay/src/scene.rs','servers/sexdisplay/src/surface_lifecycle.rs','servers/sexdisplay/src/surface_groups.rs','servers/sexdisplay/src/bitmap_binding.rs','servers/sexdisplay/src/bitmap_transaction.rs','servers/sexdisplay/src/bitmap_stores.rs','crates/sex-pdx/src/app_catalog.rs','crates/sex-pdx/src/app_lifecycle.rs','crates/sex-pdx/src/bitmap_batch.rs','crates/sex-pdx/src/desktop_style.rs','crates/sex-pdx/src/spindle_view.rs']]
 inputs += [root/'crates/sex-pdx/src/screen_capture.rs',root/'servers/sexdisplay/src/screen_capture.rs',root/'crates/sex-pdx/src/desktop_recording.rs',root/'crates/sex-pdx/src/desktop_recording_capture.rs',root/'servers/sexdisplay/src/recording_capture.rs',root/'servers/sexdisplay/src/recording_indicator.rs']
@@ -134,7 +134,7 @@ def compile_test(name,text,pipeline=production_path,case=None,expect_failure=Fal
         if count is not None:assert int(match[1])==count,(name,match[1],count)
         return int(match[1])
 counts={}
-for name,file,expected in [('layout','tests/display_frames.rs',7),('store','tests/display_frame_output.rs',10),('va','kernel/src/memory/va_allocator.rs',6),('paint_batch','tests/display_paint_batch.rs',14)]:
+for name,file,expected in [('layout','tests/display_frames.rs',7),('store','tests/display_frame_output.rs',10),('va','crates/sex-kernel-rules/src/va_allocator.rs',6),('paint_batch','tests/display_paint_batch.rs',14)]:
     counts[name]=compile_test(name,(root/file).read_text(),count=expected)
 fixture_text=fixture.read_text();counts['pipeline']=compile_test('pipeline',fixture_text,count=13)
 # Unforgeable ownership discipline is a type property, not a native authority

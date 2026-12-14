@@ -1,0 +1,16 @@
+# PR 1273: sexdisplay live panel refresh-rate pacing (microsecond step rounded up, never faster than panel).
+name = "pr-1273"
+about = "sexdisplay paces at native panel Hz and logs hz= in [display.frame.meter] without crashes"
+proof = "P3"
+
+[[step]]
+shot = "pr-1273-desktop.png"
+
+[[step]]
+grep = '\[display\.frame\.meter\].*hz=\d+'
+within = 15
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexdisplay']

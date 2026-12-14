@@ -28,16 +28,19 @@ permissions:
 jobs:
   tick:
     if: github.repository == 'xirtus/sexos-surculus' && vars.FORK_GATE != 'off'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
       with:
         fetch-depth: 1
+        # The queue pushes with FORK_TOKEN; a persisted GITHUB_TOKEN header would win and be refused.
+        persist-credentials: false
     - name: One queue tick
       env:
         XAEBIA_TOKEN: ${{ secrets.XAEBIA_TOKEN }}
         FORK_TOKEN: ${{ secrets.FORK_TOKEN }}
-        FORK_GATE_PARALLEL: ${{ vars.FORK_GATE_PARALLEL || '1' }}
+        FORK_GATE_PARALLEL: ${{ vars.FORK_GATE_PARALLEL || '2' }}
+        FORK_GATE_BATCH: ${{ vars.FORK_GATE_BATCH || '4' }}
         DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
       run: bash scripts/ci/fork_gate_queue.sh

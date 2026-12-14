@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+# Proves cc-rs builds C and C++ for x86_64-sex-std.json with no per-crate setup
+# (.cargo/config.toml points CC/CXX/AR_x86_64_sex_std at sdk/cc).
+[package]
+name = "sexos-cc-smoke"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+publish = false
+
+# The C library the compiled C calls (sex-libc) over std's SexOS layer (sex-std); a
+# program that uses a -sys crate links both the same way (`use sex_libc as _;`).
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-std = { path = "../../../crates/sex-std" }
+sex-libc = { path = "../../../crates/sex-libc" }
+
+[build-dependencies]
+cc = "1"
+
+[workspace]

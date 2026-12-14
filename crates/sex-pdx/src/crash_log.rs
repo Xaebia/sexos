@@ -63,13 +63,13 @@ pub const OP_KEEP: u64 = 5;
 pub const OP_LOG_HEAD: u64 = 6;
 pub const LOG_CHUNK: usize = 1024;
 /// rsi: absolute byte position in the log (bytes logged since boot); rdx: buffer of
-/// `LOG_CHUNK` bytes. Copies the log from there: the kernel holds its newest 64 KiB, so
+/// `LOG_CHUNK` bytes. Copies the log from there: the kernel holds its newest 1 MiB, so
 /// lines logged after the head filled can still be read. Returns bytes copied in rsi
 /// (0 for a position no longer held, or a log busy this instant) and bytes logged so far
 /// in rdx (0 when busy). Same readers as `OP_LOG_HEAD`.
 pub const OP_LOG_TAIL: u64 = 7;
 /// How much of the newest log the kernel holds for `OP_LOG_TAIL`.
-pub const LOG_TAIL_BYTES: usize = 64 * 1024;
+pub const LOG_TAIL_BYTES: usize = 1024 * 1024;
 /// Live userspace server hot-swap: rsi = target_pd, rdx = elf_ptr, r10 = elf_len.
 /// Spindle or Shell only. Replaces a captured restartable server's ELF in place and
 /// restarts it cleanly. Returns new entry point in rsi on `OK`.
@@ -190,11 +190,6 @@ pub struct Record {
     pub message: [u8; MESSAGE_BYTES],
 }
 
-fn fnv(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes { h ^= b as u64; h = h.wrapping_mul(0x0000_0100_0000_01b3); }
-    h
-}
 fn put(out: &mut [u8], at: usize, v: &[u8]) { out[at..at + v.len()].copy_from_slice(v); }
 fn u32_at(b: &[u8], at: usize) -> u32 { u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) }
 fn u64_at(b: &[u8], at: usize) -> u64 { u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) }
@@ -241,13 +236,13 @@ impl Record {
         let len = (self.message_len as usize).min(MESSAGE_BYTES);
         put(out, at::MESSAGE_LEN, &(len as u16).to_le_bytes());
         put(out, at::MESSAGE, &self.message[..len]);
-        let sum = fnv(&out[..at::CHECKSUM]);
+        let sum = fnv64(&out[..at::CHECKSUM]);
         put(out, at::CHECKSUM, &sum.to_le_bytes());
     }
     /// A record whose magic, kind, length and checksum all hold; anything else is not one.
     pub fn decode(b: &[u8]) -> Option<Self> {
         if b.len() < RECORD_BYTES || b[..8] != MAGIC { return None; }
-        if u64_at(b, at::CHECKSUM) != fnv(&b[..at::CHECKSUM]) { return None; }
+        if u64_at(b, at::CHECKSUM) != fnv64(&b[..at::CHECKSUM]) { return None; }
         let kind = Kind::from_u8(b[at::KIND])?;
         let len = u16::from_le_bytes([b[at::MESSAGE_LEN], b[at::MESSAGE_LEN + 1]]) as usize;
         if len > MESSAGE_BYTES { return None; }

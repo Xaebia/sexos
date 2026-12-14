@@ -18,7 +18,7 @@ root,out=map(Path,sys.argv[1:])
 scheduler=(root/'kernel/src/scheduler.rs').read_text()
 interrupts=(root/'kernel/src/interrupts.rs').read_text()
 init=(root/'kernel/src/init.rs').read_text()
-helper=(root/'kernel/src/self_wait.rs').read_text()
+helper=(root/'crates/sex-kernel-rules/src/self_wait.rs').read_text()
 
 def code(s):
     return re.sub(r'\s+','',re.sub(r'//[^\n]*','',s))
@@ -87,7 +87,7 @@ for capacity,test in [(32,'all_64_registered_pointers_are_visited_once_in_slot_o
     altered,n=re.subn(r'pub const BOOT_MAIN_CAPACITY\s*:\s*usize\s*=\s*64\s*;',f'pub const BOOT_MAIN_CAPACITY:usize={capacity};',helper)
     if n!=1:raise ValueError('missing actual capacity mutation')
     module=out/(name+'-production.rs');module.write_text(altered)
-    source=fixture.replace('"../kernel/src/self_wait.rs"',json.dumps(str(module.resolve()))).replace('"../kernel/src/task_ownership.rs"',json.dumps(str(root/'kernel/src/task_ownership.rs')))
+    source=fixture.replace('"../crates/sex-kernel-rules/src/self_wait.rs"',json.dumps(str(module.resolve()))).replace('"../crates/sex-kernel-rules/src/task_ownership.rs"',json.dumps(str(root/'crates/sex-kernel-rules/src/task_ownership.rs')))
     path=out/(name+'.rs');path.write_text(source);binary=out/name
     built=subprocess.run(['rustc','--edition=2021','--test',str(path),'-o',str(binary)],capture_output=True,text=True,timeout=30)
     (out/(name+'.compile.log')).write_text(built.stdout+built.stderr)

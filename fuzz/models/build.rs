@@ -115,12 +115,12 @@ fn main() {
     let ownership: &[(&str, &str)] = &[("pub static EXITS: AtomicU64 = AtomicU64::new(0);",
                                         "pub static EXITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);"),
                                        ("use crate::shim::atomic::{AtomicU32, AtomicU64, Ordering};", "use crate::shim::atomic::{AtomicU32, Ordering};")];
-    for (file, name, extra, arrays) in [("kernel/src/scheduler_queue.rs", "scheduler_queue", &[][..], true),
-                                        ("kernel/src/task_ownership.rs", "task_ownership", ownership, false),
-                                        ("kernel/src/self_wait.rs", "self_wait", self_wait, false),
-                                        ("kernel/src/ipc_ring.rs", "ipc_ring", ring_cell, true),
-                                        ("kernel/src/ipc_v2/endpoint.rs", "endpoint", endpoint, false),
-                                        ("kernel/src/ipc_v2/notification.rs", "notification", notification, false),
+    for (file, name, extra, arrays) in [("crates/sex-kernel-rules/src/scheduler_queue.rs", "scheduler_queue", &[][..], true),
+                                        ("crates/sex-kernel-rules/src/task_ownership.rs", "task_ownership", ownership, false),
+                                        ("crates/sex-kernel-rules/src/self_wait.rs", "self_wait", self_wait, false),
+                                        ("crates/sex-kernel-rules/src/ipc_ring.rs", "ipc_ring", ring_cell, true),
+                                        ("crates/sex-kernel-rules/src/ipc_v2/endpoint.rs", "endpoint", endpoint, false),
+                                        ("crates/sex-kernel-rules/src/ipc_v2/notification.rs", "notification", notification, false),
                                         ("kernel/src/capability_table.rs", "capability_table", table, true)] {
         let path = root.join(file);
         println!("cargo:rerun-if-changed={}", path.display());
@@ -134,7 +134,7 @@ fn main() {
     // for 4 callers, 4 requests and 2 answers. At full size a symbolic caller writes its
     // entry through a symbolic offset into 14 KiB of state, and CBMC runs a 16 GiB
     // runner out of memory within two minutes.
-    let path = root.join("kernel/src/ipc_v2/inbox.rs");
+    let path = root.join("crates/sex-kernel-rules/src/ipc_v2/inbox.rs");
     println!("cargo:rerun-if-changed={}", path.display());
     let mut text = fs::read_to_string(&path).unwrap();
     for (from, to) in [("pub const MESSAGES: usize = 256;", "pub const MESSAGES: usize = 4;"),
