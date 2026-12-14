@@ -1531,7 +1531,7 @@ pub unsafe fn yield_and_switch(regs_ptr: *const crate::interrupts::SyscallRegs) 
         let saved_rbp   = *(base.wrapping_add(48) as *const u64);
         let user_rsp    = *(base.wrapping_add(56) as *const u64);
         let (saved_rax, saved_rdi, saved_rsi, saved_rdx) = (regs.rax, regs.rdi, regs.rsi, regs.rdx);
-        let (saved_r10, saved_r8, saved_r9) = (regs.r10, regs.r8, *(regs_ptr.wrapping_add(48) as *const u64));
+        let (saved_r10, saved_r8, saved_r9) = (regs.r10, regs.r8, *((regs_ptr as *const u64).add(6)));
         let (user_rip, user_rflags) = (regs.rcx, regs.r11);
         let user_ss: u64 = 0x23u64;
 
