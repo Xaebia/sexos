@@ -323,9 +323,15 @@ fn nvk_hardware(bars: &n::Bars, info: &rm::StaticInfo) -> Option<nvk_device_info
 }
 
 fn nvk_info_epochs() -> Option<nvk_device_info::Epochs> {
+    let device = n::current_epoch(n::SLOT).ok().or_else(|| {
+        c::lease(n::SLOT)
+            .ok()
+            .filter(|s| s.held && s.generation != 0)
+            .map(|s| u64::from(s.generation))
+    })?;
     Some(nvk_device_info::Epochs {
         service: sex_pdx::crash_log::self_epoch().ok()?,
-        device: n::current_epoch(n::SLOT).ok()?,
+        device,
     })
 }
 
@@ -698,7 +704,6 @@ pub extern "C" fn _start() -> ! {
     unsafe { ALLOCATOR.lock().init(core::ptr::addr_of_mut!(HEAP) as *mut u8, HEAP_BYTES); }
     log!("[sexgpu-nv.start] firmware={}", boot::FW_VERSION);
     log!("[nvidia.driver.epoch] pd={} epoch={:?}", n::GPU_PD, sex_pdx::crash_log::self_epoch());
-    let info_boot_epochs = nvk_info_epochs();
     // A restarted run finds its lease parked: take it back before any identity,
     // command or register access. This driver runs firmware on the card and never
     // resets it itself, so a lease a dead run left dirty stays refused until the
@@ -723,6 +728,7 @@ pub extern "C" fn _start() -> ! {
         Ok(state) => log!("[nvidia.lease] held=1 generation={} wanted={}", state.generation, state.wanted as u8),
         Err(status) => log!("[nvidia.lease] unavailable status={}", status),
     }
+    let info_boot_epochs = nvk_info_epochs();
     let Ok(id) = sex_pdx::device_identity(n::SLOT) else { log!("[sexgpu-nv.idle] gpu=none"); park() };
     let bars = n::bars(n::SLOT);
     let Some(view) = region(n::SLOT, QUERY_VIEW | READ | WRITE).filter(|v| v.dma_address.is_none() && v.length >= n::REGISTER_BYTES) else {
@@ -932,9 +938,19 @@ pub extern "C" fn _start() -> ! {
                 epochs, id.vendor, id.product, chip.chipset, boot_bytes, info.fb_length, hardware,
             ) {
                 NVK_DEVICE_INFO.publish(snapshot);
-                log!("[nvidia.nvk.facts] published hardware={:?}", hardware);
+                log!("[nvidia.nvk.facts] published service={} device={} hardware={:?}",
+                    epochs.service, epochs.device, hardware);
+            } else {
+                log!("[nvidia.nvk.facts] skipped reason=snapshot_none service={} device={}",
+                    epochs.service, epochs.device);
             }
+        } else {
+            log!("[nvidia.nvk.facts] skipped reason=gate init={} fault={} rm_fault={}",
+                report.init_done as u8, report.boot_fault_seen as u8, session.first_fault().is_some() as u8);
         }
+    } else {
+        log!("[nvidia.nvk.facts] skipped reason=epochs_or_rm epochs={} rm={}",
+            info_boot_epochs.is_some() as u8, session.is_some() as u8);
     }
 
     #[cfg(feature = "diagnostic-hdmi-i2c-402c-ports")]
