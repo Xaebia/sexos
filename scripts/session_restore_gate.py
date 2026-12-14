@@ -28,6 +28,7 @@ def main():
   for k in text:
    if k=='@':q.cmd('send-key',{'keys':[{'type':'qcode','data':'shift'},{'type':'qcode','data':'2'}],'hold-time':80})
    elif k==':':q.cmd('send-key',{'keys':[{'type':'qcode','data':'shift'},{'type':'qcode','data':'semicolon'}],'hold-time':80})
+   elif k=='+':q.cmd('send-key',{'keys':[{'type':'qcode','data':'shift'},{'type':'qcode','data':'equal'}],'hold-time':80})
    else:q.key(KEYS.get(k,k))
    time.sleep(.06)
  def expect(text,pattern,timeout=120):
@@ -46,6 +47,10 @@ def main():
   second=g['wait'](launch,s,60);g['wait'](r'\[view.shown\]',s,120)
   # A save of both: one from moving the first window may still finish after the second opens.
   g['wait'](r'\[spindle.session.saved\] bytes=(\d+) status=0 programs=2',s,60);time.sleep(1)
+  s=len(t());once=expect('run +once gaze @pic.png',launch,240)
+  g['wait'](r'\[view.shown\]',s,120)
+  time.sleep(2)
+  assert f'[spindle.session.started] target={once[1]} task={once[2]} ' not in t()[s:]
  finally:g['stop']()
  # Power gone, no goodbye. The next boot opens both again.
  g=boot(a.iso,disk,a.out,'session2',a.resolution);t=g['text'];q=g['q']

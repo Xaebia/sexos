@@ -6,6 +6,8 @@ use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
 
 const CWD_MAX: usize = 512;
 const CAT_MAX: u64 = 512 * 1024;
+/// Console-only option, stripped before sending any launch flags to Shell.
+pub const RUN_ONCE: u64 = 1 << 63;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cmd { Ls, Cd, Mkdir, Rm, Mv, Cat, Sum, Create, Write, Append(u8), Df, Program(u64, u64), Plugin(u8, u64), Install, Mount, Unmount, Update, Package, Organize, PushOpen, PushWrite, PullStat, PullRead, Desk }
 pub struct Client { sent_at: u64, cmd: Option<Cmd>, seq: u32, kind: u8, path_len: u16, offset: u64, length: u64, sent: bool, cwd: [u8; CWD_MAX], cwd_len: usize, carry: [u8; 160], carry_len: usize, shown: u64, data_len: usize, bare: [u8; 16], bare_len: usize, fnv: u64 }
@@ -546,9 +548,10 @@ impl Client {
         }
         region[..n].copy_from_slice(&path[..n]);
         region[w::PATH_BYTES..w::PATH_BYTES + m].copy_from_slice(&given[..m]);
-        // The session keeps this run's line, to open it again after a restart.
-        if count == 0 { unsafe { crate::session_command::SESSION.submitted(&path[..n], &given[..m], flags); } }
-        self.start(Cmd::Program(count, flags), w::PREPARE, n, 0, m as u64);
+        if count == 0 {
+            unsafe { crate::session_command::SESSION.submitted(&path[..n], &given[..m], flags); }
+        }
+        self.start(Cmd::Program(count, flags & !RUN_ONCE), w::PREPARE, n, 0, m as u64);
     }
     /// `silk layout WS plugin:WHAT` (slice S4 follow-up): Files prepares a run of
     /// `/bin/wasm layout @FILE` (`layout NAME` for a built-in plugin), so the run may
