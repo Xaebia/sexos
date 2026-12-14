@@ -11,6 +11,8 @@ extern crate self as sex_pdx;
 pub mod window_motion;
 #[path = "../crates/sex-graphics/src/window_shape.rs"]
 pub mod window_shape;
+#[path = "../servers/sexdisplay/src/decor_lut.rs"]
+pub mod decor_lut;
 
 pub const MAX_FB_W: usize = 1920;
 
