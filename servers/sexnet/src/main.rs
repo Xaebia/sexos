@@ -5691,9 +5691,9 @@ pub extern "C" fn _start() -> ! {
         let reply_pending=web_replies.iter().any(Option::is_some)||outbound.pending_reply().is_some()||dns.pending_reply().is_some()||seed.pending_reply().is_some()||clock.pending_reply().is_some()||trust.pending_reply().is_some()||source_denials.pending_reply().is_some();
         let pending=restriction.pending()||preparing||polling||wifi_transport||reply_pending||seed.busy();
         let req = if pending {
-            // One message per device turn; no startup polling loop can starve
-            // cleanup or ordinary service calls. try_listen yields when empty.
-            match sex_pdx::pdx_try_listen_raw(0) {
+            // One message per device turn. On an empty inbox the wait below
+            // parks the task, so polling need not yield first.
+            match sex_pdx::pdx_poll_raw(0) {
                 Some(req) => {
                     ipc_burst=ipc_burst.wrapping_add(1);
                     if ipc_burst&15==0 { sex_pdx::sys_yield(); }
@@ -5701,9 +5701,12 @@ pub extern "C" fn _start() -> ! {
                 },
                 None => {
                     ipc_burst=0;
-                    // A full burst with frames still waiting: straight back to the
-                    // ring (try-listen already yielded once), no 2-tick stall.
-                    if burst_full{continue;}
+                    // Keep a cooperative yield after a full burst, then return
+                    // to the ring without a timed sleep.
+                    if burst_full{
+                        sex_pdx::sys_yield();
+                        continue;
+                    }
                     // Interrupt armed and nothing else to do: sleep until a frame,
                     // an IPC message or the transport's next timer granule.
                     if net_irq.armed&&!wifi_transport&&!restriction.pending()&&!preparing&&!reply_pending&&!seed.busy(){

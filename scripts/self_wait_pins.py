@@ -18,6 +18,7 @@ PINS = (
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:7cc2a1b8f99c3062189cc6fb7dd7e60ae810a7a52528f2a3674b1d08d4fce195'),  # Separate non-yielding polling from the existing yield-on-empty wrapper.
 
     ('timed', 'apps/spindle/src/main.rs', '0cd38a1230a177639ac8fc8a5da89ab2aec31fd812ea27f4f525f0791f25f8dc'),  # Poll and park in Spindle without an intervening yield. Yield if the timed wait is refused.
+    ('timed', 'servers/sexnet/src/main.rs', '9b828fa3aa21f6aa3ee75819dd3b87e2af92bdfda56922ab7651e374b6fa2bfd'),  # x17 idle probe: an empty inbox parks without a preceding yield. Full bursts keep their yield.
     ('timed', 'servers/sexnet/src/main.rs', '31c4c02efb3e56283b382bd8ebec539de3fd593530c6a305557b17be16323e9a'),  # [net.engine] report every 10 s + link_tx_full count (no wait change; L06), 2026-12-06
     ('observer', 'kernel/src/app_resources.rs', '04ce1d15d9d2932849776c818da8edefe94dc54e4d39b03b72bd1e38ad9970d5'),  # capture_boot_image takes the image spans from the one shared loader instead of parsing the ELF again; no wait or notice code changed, 2026-12-06
     ('timed', 'kernel/src/init.rs', 'fn-v1:ea50813f6b29c1a070ab256a2cc966cdec52f272cdf3a7901070070ac7a4e44b'),  # three plain route grants to the network service became rows of sex_pdx::boot_routes::SEALED; no wait, park or timer line changed, 2026-12-06
