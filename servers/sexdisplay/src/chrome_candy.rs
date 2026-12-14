@@ -691,3 +691,89 @@ pub const fn bell_icon_pixel(
     }
     None
 }
+
+/// Border thickness in physical pixels for a window frame:
+/// - Classic (bordered) mode (`top_bar_active == true`): 8px * scale resize rim
+/// - Compact (borderless) mode (`top_bar_active == false`): crisp 2px * scale border
+#[inline]
+pub const fn frame_border_px(metrics: Metrics, top_bar_active: bool) -> usize {
+    if top_bar_active {
+        metrics.px(8) as usize
+    } else {
+        let b = metrics.px(2) as usize;
+        if b < 2 { 2 } else { b }
+    }
+}
+
+/// True when local window coordinate `(lx, ly)` lies on any of the 4 border edges
+/// of width `border` within a `(sw, sh)` surface.
+#[inline]
+pub const fn in_frame_border(lx: usize, ly: usize, sw: usize, sh: usize, border: usize) -> bool {
+    ly < border
+        || lx < border
+        || lx >= sw.saturating_sub(border)
+        || ly >= sh.saturating_sub(border)
+}
+
+/// Color & alpha for Compact (borderless) window borders:
+/// - Focused: vibrant accent/focus border (`focus_surface_color`, alpha 235)
+/// - Unfocused: sleek subtle muted rim (`frame_rim_color`, alpha 110)
+#[inline]
+pub const fn compact_border_style(
+    focus_surface_color: u32,
+    frame_rim_color: u32,
+    focused: bool,
+) -> (u32, u8) {
+    if focused {
+        (focus_surface_color, 235)
+    } else {
+        (frame_rim_color, 110)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_border_width_scales_cleanly_without_eating_8px() {
+        let m1 = Metrics::new(1);
+        let m2 = Metrics::new(2);
+        let m3 = Metrics::new(3);
+        assert_eq!(frame_border_px(m1, false), 2);
+        assert_eq!(frame_border_px(m2, false), 4);
+        assert_eq!(frame_border_px(m3, false), 6);
+        // Classic mode keeps the 8px * scale resize rim.
+        assert_eq!(frame_border_px(m1, true), 8);
+        assert_eq!(frame_border_px(m2, true), 16);
+    }
+
+    #[test]
+    fn compact_border_hits_all_four_edges_and_preserves_interior() {
+        let border = frame_border_px(Metrics::new(1), false);
+        assert_eq!(border, 2);
+        // Top, left, right, bottom 2px edges are border.
+        assert!(in_frame_border(50, 0, 200, 100, border));
+        assert!(in_frame_border(50, 1, 200, 100, border));
+        assert!(in_frame_border(0, 50, 200, 100, border));
+        assert!(in_frame_border(1, 50, 200, 100, border));
+        assert!(in_frame_border(198, 50, 200, 100, border));
+        assert!(in_frame_border(199, 50, 200, 100, border));
+        assert!(in_frame_border(50, 98, 200, 100, border));
+        assert!(in_frame_border(50, 99, 200, 100, border));
+        // Interior pixels (including ly=2..8 where old top-rim buttons lived) are content.
+        for ly in 2..8 {
+            assert!(!in_frame_border(10, ly, 200, 100, border));
+        }
+        assert!(!in_frame_border(2, 2, 200, 100, border));
+        assert!(!in_frame_border(197, 97, 200, 100, border));
+    }
+
+    #[test]
+    fn compact_border_style_distinguishes_focused_and_unfocused() {
+        let focus_col = 0x00F4_3F5E;
+        let rim_col = 0x002A_3142;
+        assert_eq!(compact_border_style(focus_col, rim_col, true), (focus_col, 235));
+        assert_eq!(compact_border_style(focus_col, rim_col, false), (rim_col, 110));
+    }
+}

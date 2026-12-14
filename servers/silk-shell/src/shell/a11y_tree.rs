@@ -210,8 +210,11 @@ unsafe fn access_emit_shell_nodes(nodes: &mut [Option<AccessNode>; MAX_ACCESS_NO
         }
     }
 
-    // 3. Quil placeholder (alive surfaces only)
-    if surface_is_alive(SURFACE_ID_QUIL) && !unsafe { is_tombstoned(SURFACE_ID_QUIL) } {
+    // 3. Quil placeholder (alive surfaces only; excluded on quiet_desktop)
+    let quiet = sex_pdx::display_boot::quiet_desktop();
+    if !hypr_ux::is_dormant_boot_surface(SURFACE_ID_QUIL, quiet)
+        && surface_is_alive(SURFACE_ID_QUIL) && !unsafe { is_tombstoned(SURFACE_ID_QUIL) }
+    {
         if idx < MAX_ACCESS_NODES {
             let mut label = [0u8; 32];
             access_copy_label(&mut label, b"Quil");
@@ -227,8 +230,10 @@ unsafe fn access_emit_shell_nodes(nodes: &mut [Option<AccessNode>; MAX_ACCESS_NO
         }
     }
 
-    // 4. Linen placeholder
-    if surface_is_alive(SURFACE_ID_LINEN) && !is_tombstoned(SURFACE_ID_LINEN) {
+    // 4. Linen placeholder (excluded on quiet_desktop)
+    if !hypr_ux::is_dormant_boot_surface(SURFACE_ID_LINEN, quiet)
+        && surface_is_alive(SURFACE_ID_LINEN) && !is_tombstoned(SURFACE_ID_LINEN)
+    {
         if idx < MAX_ACCESS_NODES {
             let mut label = [0u8; 32];
             access_copy_label(&mut label, if sex_pdx::display_boot::quiet_desktop() { b"Loom" } else { b"Linen" });

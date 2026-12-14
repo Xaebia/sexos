@@ -1,0 +1,55 @@
+# Ubuntu 26.04 KVM-ready self-hosted GitHub Actions runner stack for SexOS.
+# Provides hardware-accelerated KVM (/dev/kvm), persistent sexbuild Merkle CoW
+# cache + sccache volume mount, and tmpfs-backed ephemeral /tmp/sexos-job-* isolation.
+
+services:
+  sexos-runner:
+    image: sexos-selfhosted-runner:ubuntu-26.04
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        RUNNER_VERSION: ${RUNNER_VERSION:-2.338.2}
+        RUST_TOOLCHAIN: ${RUST_TOOLCHAIN:-nightly-2026-07-22}
+    container_name: ${RUNNER_CONTAINER_NAME:-sexos-selfhosted-runner}
+    hostname: ${RUNNER_HOSTNAME:-sexos-fast-runner}
+    init: true
+    restart: unless-stopped
+    devices:
+      - /dev/kvm:/dev/kvm
+    group_add:
+      - ${KVM_GID:-kvm}
+    environment:
+      RUNNER_REPO: ${RUNNER_REPO:-Xaebia/sexos}
+      RUNNER_NAME: ${RUNNER_NAME:-sexos-fast-ubuntu-26-04}
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?RUNNER_TOKEN must be set}
+      RUNNER_LABELS: ${RUNNER_LABELS:-self-hosted,linux,x64,ubuntu-26.04,sexos-fast}
+      MAX_CACHE_GIB: ${MAX_CACHE_GIB:-32}
+      SEXBUILD_CACHE_DIR: /var/cache/sexos-ci/sexbuild
+      SEXBUILD_RESTORE_MODE: cow-reflink
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /var/cache/sexos-ci/sccache
+      SCCACHE_CACHE_SIZE: ${SCCACHE_CACHE_SIZE:-16G}
+      CARGO_HOME: /var/cache/sexos-ci/cargo-home
+      SEXOS_JOB_TMP_ROOT: /tmp
+    volumes:
+      - ${SEXOS_CACHE_VOLUME:-sexbuild_cache}:/var/cache/sexos-ci
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: ${JOB_TMPFS_BYTES:-17179869184}
+    deploy:
+      resources:
+        limits:
+          cpus: "${RUNNER_CPUS:-8}"
+          memory: ${RUNNER_MEMORY:-24G}
+    healthcheck:
+      test: ["CMD-SHELL", "test -w /var/cache/sexos-ci/sexbuild && test -e /dev/kvm"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  sexbuild_cache:
+    driver: local

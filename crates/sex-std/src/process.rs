@@ -140,6 +140,8 @@ struct Run {
 }
 
 static RUNS: Mutex<Vec<Run>> = Mutex::new(Vec::new());
+/// One start at a time in this program (see `start`).
+static START: Mutex<()> = Mutex::new(());
 /// Cookies this crate gives its runs: high, away from a program's own small ones.
 const COOKIE_BASE: u32 = 0x5E00_0000;
 static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -336,7 +338,13 @@ fn start_piped(cookie: u32, name: &[u8], line: &[u8], network: bool, windowed: b
 fn start(cookie: u32, name: &[u8], line: &[u8], network: bool, windowed: bool, piped: Option<(u8, &Handed)>) -> Result<(u32, u32), i32> {
     // Shell reads one program at a time: a start refused as busy is asked again.
     let (mut busy, mut rows) = (0u32, 0u32);
+    let began = sex_pdx::get_ticks();
     loop {
+        // Files keeps one prepared ticket per program: two threads of this program must
+        // not prepare at once, or the second replaces the first's ticket. Held from the
+        // PREPARE to Shell's answer. Another program's waiting ticket makes Files answer
+        // UNAVAILABLE (EAGAIN here), asked again for as long as a start waits for room.
+        let _one_start = START.lock().unwrap_or_else(|e| e.into_inner());
         let asked = match piped {
             Some((slot, handed)) => start_piped(cookie, name, line, network, windowed, slot, handed).map_err(Some),
             None if name.starts_with(b"./") || name.first() == Some(&b'@') => match sex_app::files::direct::prepare(name, line) {
@@ -352,7 +360,7 @@ fn start(cookie: u32, name: &[u8], line: &[u8], network: bool, windowed: bool, p
         };
         match asked {
             Ok(()) => {}
-            Err(None) | Err(Some(errno::EAGAIN)) if busy < 200 => { busy += 1; pause(busy); continue; }
+            Err(None) | Err(Some(errno::EAGAIN)) if busy < 200 || sex_pdx::get_ticks().saturating_sub(began) < ROOM_WAIT_MS => { busy += 1; drop(_one_start); pause(busy); continue; }
             Err(e) => return Err(e.unwrap_or(errno::EAGAIN)),
         }
         let mut round = 0;

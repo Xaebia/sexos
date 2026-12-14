@@ -1,0 +1,13 @@
+[package]
+name = "sex-debrid-server"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Ultra-light pure-Rust local Debrid daemon serving Real-Debrid v1.0, TorBox, AllDebrid, Stremio, HTTP 206 byte-range streaming, and embedded WebUI"
+
+[[bin]]
+name = "sex-debrid"
+path = "src/main.rs"
+
+[dependencies]
+sex-debrid = { path = "../../crates/sex-debrid" }

@@ -116,7 +116,7 @@ pub fn row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize, sce
 fn decorate(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize, scene: &crate::scene::SceneSnapshot) {
     if !effects() || x0 >= x1 || x1 > w || w > crate::MAX_FB_W || y >= h { return; }
     let scale = scene.metrics.scale().max(1);
-    let bar = scene.metrics.bar() as i32;
+    let bar = scene.bar_visible_h as i32;
     let (yi, x0i, x1i) = (y as i32, x0 as i32, x1 as i32);
     let t0 = cycles_now();
     // The windows and their shadows are the same for every row of a frame:
@@ -147,7 +147,7 @@ pub fn begin_frame(w: usize, h: usize, scene: &crate::scene::SceneSnapshot) {
     let frame = unsafe { &mut *core::ptr::addr_of_mut!(FRAME_WINS) };
     frame.valid = false;
     if !effects() || w == 0 || h == 0 { return; }
-    gather(frame, w, h, scene.metrics.scale().max(1), scene.metrics.bar() as i32, scene);
+    gather(frame, w, h, scene.metrics.scale().max(1), scene.bar_visible_h as i32, scene);
 }
 pub fn end_frame() { unsafe { (*core::ptr::addr_of_mut!(FRAME_WINS)).valid = false; } }
 /// Decoration cycles by part for the frame-cost report: 0 gather, 1 mark, 2 pixels.
