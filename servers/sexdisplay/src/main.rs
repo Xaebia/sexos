@@ -761,15 +761,53 @@ fn fast_content_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,sourc
     true
 }
 
+/// 64-bit unrolled XRGB copy from shared app `pixel_region` (`read_volatile::<u64>`
+/// masked with `0x00FF_FFFF_00FF_FFFF`, 8 pixels per iteration).
+#[inline]
+unsafe fn copy_xrgb_span_u64(dst:&mut [u32],mut src:*const u32){
+    let n=dst.len();
+    if n==0{return;}
+    let mut dp=dst.as_mut_ptr();
+    let mut i=0usize;
+    if (src as usize)&4!=0{
+        *dp=core::ptr::read_volatile(src)&0x00FF_FFFF;
+        dp=dp.add(1);
+        src=src.add(1);
+        i=1;
+    }
+    const MASK64:u64=0x00FF_FFFF_00FF_FFFF;
+    while i+8<=n{
+        let s64=src as *const u64;
+        let p0=core::ptr::read_volatile(s64)&MASK64;
+        let p1=core::ptr::read_volatile(s64.add(1))&MASK64;
+        let p2=core::ptr::read_volatile(s64.add(2))&MASK64;
+        let p3=core::ptr::read_volatile(s64.add(3))&MASK64;
+        core::ptr::write_unaligned(dp as *mut u64,p0);
+        core::ptr::write_unaligned(dp.add(2) as *mut u64,p1);
+        core::ptr::write_unaligned(dp.add(4) as *mut u64,p2);
+        core::ptr::write_unaligned(dp.add(6) as *mut u64,p3);
+        dp=dp.add(8);
+        src=src.add(8);
+        i+=8;
+    }
+    while i+2<=n{
+        let p0=core::ptr::read_volatile(src as *const u64)&MASK64;
+        core::ptr::write_unaligned(dp as *mut u64,p0);
+        dp=dp.add(2);
+        src=src.add(2);
+        i+=2;
+    }
+    if i<n{
+        *dp=core::ptr::read_volatile(src)&0x00FF_FFFF;
+    }
+}
+
 /// The ink and selection of `surface_text_fg_at` for one row run.
 fn text_run(row:*mut u32,x0:usize,x1:usize,y:usize,surf:&Surface,metrics:sex_pdx::desktop_style::chrome::Metrics){
     if let Some((src,from,to))=program_pixel_row_for(y,x0,x1,surf,metrics){
-        // Straight from the program's own region: one span copy per row.
-        // The page Display reads is the shown one (the program paints the other),
-        // so a block copy then a vectorised mask, not a load per pixel.
+        // Straight from the program's own region: 64-bit unrolled span copy per row.
         let out=unsafe{core::slice::from_raw_parts_mut(row.add(from),to-from)};
-        unsafe{core::ptr::copy_nonoverlapping(src,out.as_mut_ptr(),out.len());}
-        for o in out.iter_mut(){*o&=0x00FF_FFFF;}
+        unsafe{copy_xrgb_span_u64(out,src);}
         return;
     }
     if program_pixel_at_for(0,0,surf,metrics).is_some(){return;}
@@ -1210,27 +1248,29 @@ fn sample_bar_blur_bg_xrgb(x: u32, y: u32, fb_w: u32, fb_h: u32, scene: &scene::
 /// Uses integer arithmetic only; no framebuffer read.
 #[inline]
 /// A glyph's coverage over what is behind it. Full coverage is the ink itself.
+#[inline]
 fn coverage_blend(fg: u32, bg: u32, coverage: u8) -> u32 {
     if coverage == 255 { return fg; }
-    let (a, inv) = (coverage as u32, 255 - coverage as u32);
-    let mix = |shift: u32| ((((fg >> shift) & 0xFF) * a + ((bg >> shift) & 0xFF) * inv) / 255) << shift;
-    (fg & 0xFF00_0000) | mix(16) | mix(8) | mix(0)
+    if coverage == 0 { return (fg & 0xFF00_0000) | (bg & 0x00FF_FFFF); }
+    let a = coverage as u32;
+    let inv = 255 - a;
+    let rb = (fg & 0x00FF_00FF) * a + (bg & 0x00FF_00FF) * inv;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF) + 0x0001_0001) >> 8) & 0x00FF_00FF;
+    let g = ((fg >> 8) & 0xFF) * a + ((bg >> 8) & 0xFF) * inv;
+    let g = ((g + (g >> 8) + 1) >> 8) & 0xFF;
+    (fg & 0xFF00_0000) | rb | (g << 8)
 }
+#[inline]
 fn alpha_blend_xrgb_over_xrgb(fg: u32, bg: u32, alpha: u8) -> u32 {
     if alpha == 0 { return bg; }
     if alpha == 255 { return fg; }
     let a = alpha as u32;
     let inv = 255 - a;
-    let fr = (fg & 0xFF) as u32;
-    let fg_ = ((fg >> 8) & 0xFF) as u32;
-    let fb = ((fg >> 16) & 0xFF) as u32;
-    let br = (bg & 0xFF) as u32;
-    let bg_ = ((bg >> 8) & 0xFF) as u32;
-    let bb = ((bg >> 16) & 0xFF) as u32;
-    let r = (fr * a + br * inv) / 255;
-    let g = (fg_ * a + bg_ * inv) / 255;
-    let b = (fb * a + bb * inv) / 255;
-    0xFF000000 | (b << 16) | (g << 8) | r
+    let rb = (fg & 0x00FF_00FF) * a + (bg & 0x00FF_00FF) * inv;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF) + 0x0001_0001) >> 8) & 0x00FF_00FF;
+    let g = ((fg >> 8) & 0xFF) * a + ((bg >> 8) & 0xFF) * inv;
+    let g = ((g + (g >> 8) + 1) >> 8) & 0xFF;
+    0xFF00_0000 | rb | (g << 8)
 }
 
 /// Alpha-blend a glass fg over the desktop background gradient.

@@ -159,6 +159,183 @@ fn changed_rows_within_u64(a: &[u32], b: &[u32], width: usize, within: Rows) -> 
     Rows { first, end: last + 1 }
 }
 
+#[inline]
+fn blend_swar(rgba: u32, base: u32) -> u32 {
+    let alpha = rgba >> 24;
+    if alpha == 0 {
+        return base;
+    }
+    if alpha == 255 {
+        return rgba;
+    }
+    let inv = 255 - alpha;
+    let rb = (rgba & 0x00FF_00FF) * alpha + (base & 0x00FF_00FF) * inv + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g = ((rgba >> 8) & 0xFF) * alpha + ((base >> 8) & 0xFF) * inv + 128;
+    let g = ((g + (g >> 8)) >> 8) & 0xFF;
+    0xff00_0000 | rb | (g << 8)
+}
+
+#[inline(never)]
+fn blend_scalar_ref(rgba: u32, base: u32) -> u32 {
+    let alpha = rgba >> 24;
+    if alpha == 0 {
+        return base;
+    }
+    if alpha == 255 {
+        return rgba;
+    }
+    let mut out = 0xff00_0000;
+    for shift in [0, 8, 16] {
+        let fg = (rgba >> shift) & 255;
+        let bg = (base >> shift) & 255;
+        out |= ((fg * alpha + bg * (255 - alpha) + 127) / 255) << shift;
+    }
+    out
+}
+
+#[inline]
+fn coverage_blend_swar(fg: u32, bg: u32, coverage: u8) -> u32 {
+    if coverage == 255 {
+        return fg;
+    }
+    if coverage == 0 {
+        return (fg & 0xFF00_0000) | (bg & 0x00FF_FFFF);
+    }
+    let a = coverage as u32;
+    let inv = 255 - a;
+    let rb = (fg & 0x00FF_00FF) * a + (bg & 0x00FF_00FF) * inv;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF) + 0x0001_0001) >> 8) & 0x00FF_00FF;
+    let g = ((fg >> 8) & 0xFF) * a + ((bg >> 8) & 0xFF) * inv;
+    let g = ((g + (g >> 8) + 1) >> 8) & 0xFF;
+    (fg & 0xFF00_0000) | rb | (g << 8)
+}
+
+#[inline(never)]
+fn coverage_blend_scalar_ref(fg: u32, bg: u32, coverage: u8) -> u32 {
+    if coverage == 255 {
+        return fg;
+    }
+    let (a, inv) = (coverage as u32, 255 - coverage as u32);
+    let mix = |shift: u32| ((((fg >> shift) & 0xFF) * a + ((bg >> shift) & 0xFF) * inv) / 255) << shift;
+    (fg & 0xFF00_0000) | mix(16) | mix(8) | mix(0)
+}
+
+#[inline]
+unsafe fn copy_xrgb_span_u64(dst: &mut [u32], mut src: *const u32) {
+    let n = dst.len();
+    if n == 0 {
+        return;
+    }
+    let mut dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    if (src as usize) & 4 != 0 {
+        *dp = core::ptr::read_volatile(src) & 0x00FF_FFFF;
+        dp = dp.add(1);
+        src = src.add(1);
+        i = 1;
+    }
+    const MASK64: u64 = 0x00FF_FFFF_00FF_FFFF;
+    while i + 8 <= n {
+        let s64 = src as *const u64;
+        let p0 = core::ptr::read_volatile(s64) & MASK64;
+        let p1 = core::ptr::read_volatile(s64.add(1)) & MASK64;
+        let p2 = core::ptr::read_volatile(s64.add(2)) & MASK64;
+        let p3 = core::ptr::read_volatile(s64.add(3)) & MASK64;
+        core::ptr::write_unaligned(dp as *mut u64, p0);
+        core::ptr::write_unaligned(dp.add(2) as *mut u64, p1);
+        core::ptr::write_unaligned(dp.add(4) as *mut u64, p2);
+        core::ptr::write_unaligned(dp.add(6) as *mut u64, p3);
+        dp = dp.add(8);
+        src = src.add(8);
+        i += 8;
+    }
+    while i + 2 <= n {
+        let p0 = core::ptr::read_volatile(src as *const u64) & MASK64;
+        core::ptr::write_unaligned(dp as *mut u64, p0);
+        dp = dp.add(2);
+        src = src.add(2);
+        i += 2;
+    }
+    if i < n {
+        *dp = core::ptr::read_volatile(src) & 0x00FF_FFFF;
+    }
+}
+
+#[inline(never)]
+unsafe fn copy_xrgb_span_scalar(dst: &mut [u32], src: *const u32) {
+    for (i, o) in dst.iter_mut().enumerate() {
+        *o = core::ptr::read_volatile(src.add(i)) & 0x00FF_FFFF;
+    }
+}
+
+#[test]
+fn test_swar_blend_bit_exact_and_xrgb_copy() {
+    for a in (0u32..=255).step_by(5) {
+        for fg_c in [0u32, 1, 127, 128, 254, 255] {
+            for bg_c in [0u32, 1, 127, 128, 254, 255] {
+                let rgba = (a << 24) | (fg_c << 16) | ((255 - fg_c) << 8) | fg_c;
+                let base = 0xFF00_0000 | (bg_c << 16) | ((255 - bg_c) << 8) | bg_c;
+                assert_eq!(blend_swar(rgba, base), blend_scalar_ref(rgba, base));
+                assert_eq!(
+                    coverage_blend_swar(rgba, base, a as u8),
+                    coverage_blend_scalar_ref(rgba, base, a as u8)
+                );
+            }
+        }
+    }
+    for src_off in 0..4 {
+        for len in 0..=35 {
+            let src: Vec<u32> = (0..len + 8).map(|i| 0xAB00_0000 | ((i as u32) * 31 + 3)).collect();
+            let mut dst = vec![0u32; len];
+            unsafe { copy_xrgb_span_u64(&mut dst, src.as_ptr().add(src_off)) };
+            for i in 0..len {
+                assert_eq!(dst[i], src[src_off + i] & 0x00FF_FFFF);
+            }
+        }
+    }
+}
+
+#[test]
+fn bench_swar_blend_and_xrgb_copy() {
+    let n = 1920 * 1080;
+    let src: Vec<u32> = (0..n as u32).map(|i| ((128 + (i & 63)) << 24) | (i * 2654435761 & 0x00FF_FFFF)).collect();
+    let mut dst = vec![0xFF10_141Eu32; n];
+
+    let iters = 15;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        for i in 0..n {
+            dst[i] = blend_scalar_ref(src[i], dst[i]);
+        }
+    }
+    let blend_before = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        for i in 0..n {
+            dst[i] = blend_swar(src[i], dst[i]);
+        }
+    }
+    let blend_after = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    let t2 = Instant::now();
+    for _ in 0..iters {
+        unsafe { copy_xrgb_span_scalar(&mut dst, src.as_ptr()) };
+    }
+    let copy_before = t2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    let t3 = Instant::now();
+    for _ in 0..iters {
+        unsafe { copy_xrgb_span_u64(&mut dst, src.as_ptr()) };
+    }
+    let copy_after = t3.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    assert_ne!(dst[123], 0);
+    println!("[bench.1080p] blend_alpha: before={blend_before:.3} ms after={blend_after:.3} ms speedup={:.2}x", blend_before / blend_after);
+    println!("[bench.1080p] app_xrgb_copy: before={copy_before:.3} ms after={copy_after:.3} ms speedup={:.2}x", copy_before / copy_after);
+}
+
 // ── Scalar baselines (exact previous `sexdisplay` code) ──────────────────────
 
 #[inline(never)]

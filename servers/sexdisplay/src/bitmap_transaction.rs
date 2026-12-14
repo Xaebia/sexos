@@ -413,8 +413,10 @@ impl Stage {
         self.pixels_scrubbed() && !self.completion_pending()
     }
 }
-/// Straight alpha over an opaque compositor pixel. RGB uses integer rounding;
+/// Straight alpha over an opaque compositor pixel. RGB uses exact SWAR integer
+/// rounding (0 divisions, bit-exact with `(fg*a + bg*(255-a) + 127) / 255`);
 /// transparent pixels preserve the original word exactly, including its X byte.
+#[inline]
 pub fn blend(rgba: u32, base: u32) -> u32 {
     let alpha = rgba >> 24;
     if alpha == 0 {
@@ -423,11 +425,10 @@ pub fn blend(rgba: u32, base: u32) -> u32 {
     if alpha == 255 {
         return rgba;
     }
-    let mut out = 0xff00_0000;
-    for shift in [0, 8, 16] {
-        let fg = (rgba >> shift) & 255;
-        let bg = (base >> shift) & 255;
-        out |= ((fg * alpha + bg * (255 - alpha) + 127) / 255) << shift;
-    }
-    out
+    let inv = 255 - alpha;
+    let rb = (rgba & 0x00FF_00FF) * alpha + (base & 0x00FF_00FF) * inv + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g = ((rgba >> 8) & 0xFF) * alpha + ((base >> 8) & 0xFF) * inv + 128;
+    let g = ((g + (g >> 8)) >> 8) & 0xFF;
+    0xff00_0000 | rb | (g << 8)
 }
