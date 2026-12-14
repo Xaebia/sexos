@@ -81,8 +81,17 @@ struct Queue {
     len: usize,
 }
 
-pub struct Endpoint {
+/// Separate 64-byte cache line for the lock-free rendezvous waiter word so fast-path
+/// `send` CAS never false-shares with the slow-path spinlock and queue.
+#[repr(C, align(64))]
+struct WaiterLine {
     waiter: AtomicU64,
+    _pad: [u64; 7],
+}
+
+#[repr(C, align(64))]
+pub struct Endpoint {
+    waiter_line: WaiterLine,
     lock: AtomicBool,
     queue: UnsafeCell<Queue>,
 }
@@ -108,25 +117,31 @@ impl Default for Endpoint {
 impl Endpoint {
     pub const fn new() -> Self {
         Self {
-            waiter: AtomicU64::new(NO_WAITER),
+            waiter_line: WaiterLine { waiter: AtomicU64::new(NO_WAITER), _pad: [0; 7] },
             lock: AtomicBool::new(false),
             queue: UnsafeCell::new(Queue { items: [Sender::NONE; QUEUE_DEPTH], head: 0, len: 0 }),
         }
     }
 
+    #[inline]
     fn lock(&self) -> Guard<'_> {
-        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
+        loop {
+            if self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                return Guard(self);
+            }
+            while self.lock.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
         }
-        Guard(self)
     }
 
+    #[inline]
     fn take_waiter(&self) -> Result<Option<TaskId>, ()> {
-        let current = self.waiter.load(Ordering::Acquire);
+        let current = self.waiter_line.waiter.load(Ordering::Acquire);
         match current {
             CLOSED => Err(()),
             NO_WAITER => Ok(None),
-            w => match self.waiter.compare_exchange(w, NO_WAITER, Ordering::AcqRel, Ordering::Acquire) {
+            w => match self.waiter_line.waiter.compare_exchange(w, NO_WAITER, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => Ok(Some(w - 1)),
                 Err(CLOSED) => Err(()),
                 // Lost to another caller or a cancel: the endpoint has no waiter now.
@@ -162,7 +177,7 @@ impl Endpoint {
     pub fn recv(&self, receiver: TaskId) -> RecvOutcome {
         debug_assert!(receiver < CLOSED - 1);
         let guard = self.lock();
-        let waiter = self.waiter.load(Ordering::Acquire);
+        let waiter = self.waiter_line.waiter.load(Ordering::Acquire);
         if waiter == CLOSED {
             return RecvOutcome::Closed;
         }
@@ -179,14 +194,14 @@ impl Endpoint {
         if waiter != NO_WAITER {
             return RecvOutcome::Busy;
         }
-        self.waiter.store(receiver + 1, Ordering::Release);
+        self.waiter_line.waiter.store(receiver + 1, Ordering::Release);
         RecvOutcome::Parked
     }
 
     /// The parked receiver stops waiting (timeout or exit). False means a caller
     /// already took it, so a message is on its way and the receiver must take it.
     pub fn cancel_recv(&self, receiver: TaskId) -> bool {
-        self.waiter
+        self.waiter_line.waiter
             .compare_exchange(receiver + 1, NO_WAITER, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
@@ -237,19 +252,19 @@ impl Endpoint {
 
     /// The parked receiver, if any (diagnostics and tests).
     pub fn waiter(&self) -> Option<TaskId> {
-        match self.waiter.load(Ordering::Acquire) {
+        match self.waiter_line.waiter.load(Ordering::Acquire) {
             NO_WAITER | CLOSED => None,
             w => Some(w - 1),
         }
     }
 
-    pub fn is_closed(&self) -> bool { self.waiter.load(Ordering::Acquire) == CLOSED }
+    pub fn is_closed(&self) -> bool { self.waiter_line.waiter.load(Ordering::Acquire) == CLOSED }
 
     /// Revocation or server death: every later call fails, and every task waiting
     /// here is handed to `release` to be woken with an error. Returns how many.
     pub fn close(&self, mut release: impl FnMut(Released)) -> usize {
         let guard = self.lock();
-        let previous = self.waiter.swap(CLOSED, Ordering::AcqRel);
+        let previous = self.waiter_line.waiter.swap(CLOSED, Ordering::AcqRel);
         let mut released = 0;
         if previous != NO_WAITER && previous != CLOSED {
             release(Released::Receiver(previous - 1));
@@ -268,6 +283,6 @@ impl Endpoint {
     /// Makes a closed, drained endpoint usable again (a fresh object generation).
     pub fn reopen(&self) -> bool {
         let _guard = self.lock();
-        self.waiter.compare_exchange(CLOSED, NO_WAITER, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        self.waiter_line.waiter.compare_exchange(CLOSED, NO_WAITER, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 }

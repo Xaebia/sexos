@@ -245,6 +245,7 @@ pub extern "C" fn trampoline_main() {
     crash_keeper.load(&mut crate::history_disk::DiskIo);
     crash_keeper.sync(&mut crate::history_disk::DiskIo);
     crate::vfs::mount_workspace();
+    crate::gate_ping::export();
     crate::gate_ping::prove();
     // The next request, when a reply that waited brought it back in registers.
     let mut next:Option<sex_pdx::PdxMessage>=None;

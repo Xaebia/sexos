@@ -89,6 +89,8 @@ pub struct Task {
     /// x87/SSE registers while the task is off-core (see crate::fpu). Its own heap
     /// block, so a Task stays small wherever it is built or copied (#427).
     fpu: alloc::boxed::Box<crate::fpu::FpuState>,
+    /// True while this task's off-core FPU/SIMD state equals `FpuState::INIT` (`XINUSE == 0`).
+    fpu_clean: AtomicBool,
     /// The core this task runs on, when not its domain's (a program's workers);
     /// u32::MAX means `smp::home_core` of its domain.
     pub home: AtomicU32,
@@ -211,6 +213,7 @@ impl Task {
             resume_observation_pending: AtomicBool::new(false),
             wait_deadline:self_wait::Deadline::new(),
             fpu,
+            fpu_clean: AtomicBool::new(true),
             home: AtomicU32::new(u32::MAX),
             woken_at: AtomicU64::new(0),
             deliver: AtomicBool::new(false),
@@ -241,9 +244,7 @@ impl Task {
         // A new run starts with fresh registers, never the last run's.
         unsafe { ptr::copy_nonoverlapping(&FPU_INIT, &mut *self.fpu, 1); }
         let me = self as *mut Task;
-        for loaded in FPU_LOADED.iter() {
-            let _ = loaded.compare_exchange(me, ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire);
-        }
+        for loaded in FPU_LOADED.iter() { loaded.invalidate(me as usize); }
         // A core's handoff slot still naming the last run lives outside the task: with
         // custody reset, a stale slot would run this task's kernel stack a second time
         // (the soak's ret-to-0 after a service restart).
@@ -318,7 +319,10 @@ pub fn print_switches(core: usize) {
 
 /// Per core: the task whose x87/SSE registers are in the core right now, if any.
 /// Saving the outgoing task clears it; loading the incoming one sets it.
-static FPU_LOADED: [AtomicPtr<Task>; 128] = [const { AtomicPtr::new(ptr::null_mut()) }; 128];
+/// Per-core FPU ownership & hardware-cleanliness tracker (skips xsave/xrstor on clean
+/// soft-float service switches while scrubbing dirty outgoing state against CVE-2018-3665).
+static FPU_LOADED: [crate::fpu_switch::CoreFpuSlot; 128] =
+    [const { crate::fpu_switch::CoreFpuSlot::new() }; 128];
 
 pub const QUEUE_SIZE: usize = 512;
 // Host-tested independently of the privileged context-switch assembly.
@@ -880,8 +884,16 @@ impl Scheduler {
             "pop rbp", "pop rsi", "pop rdi",
             "pop r8", "pop r9", "pop r10", "pop r11",
             "pop r12", "pop r13", "pop r14", "pop r15",
+            // Voluntary yield_and_switch frames tag bit 63 of the dummy slot when
+            // canonical user RIP, CS=0x2B/SS=0x23, and clean RFLAGS are proven:
+            // take ~25-cycle sysretq instead of ~180-220-cycle iretq.
+            "bt qword ptr [rsp], 63",
+            "jc 6f",
             "add rsp, 8",  // skip dummy error code
             "iretq",
+            "6:",
+            "mov rsp, [rsp + 32]", // user RSP from IRET frame (iret[3])
+            "sysretq",
 
             finish_switch = sym scheduler_finish_switch,
             pku_enabled = sym crate::pku::PKU_ENABLED,
@@ -1046,16 +1058,17 @@ pub extern "C" fn scheduler_finish_switch() {
     let old = sched.pending_outgoing.swap(ptr::null_mut(), Ordering::AcqRel);
     let loaded = &FPU_LOADED[core as usize];
     unsafe {
-        // The outgoing task's registers are still in the core (the kernel never uses
-        // them): keep them in its own block before any other core may resume it.
-        if !old.is_null() {
+        use crate::fpu_switch::{RestoreAction, SaveAction};
+        if !old.is_null() && loaded.on_switch_out(&(*old).fpu_clean, crate::fpu::hw_is_clean()) == SaveAction::SaveDirty {
             crate::fpu::save(&mut *(*old).fpu);
-            loaded.store(ptr::null_mut(), Ordering::Release);
         }
         let next = sched.current_task.load(Ordering::Acquire);
-        if !next.is_null() && loaded.load(Ordering::Acquire) != next {
-            crate::fpu::restore(&*(*next).fpu);
-            loaded.store(next, Ordering::Release);
+        if !next.is_null() {
+            match loaded.on_switch_in(next as usize, &(*next).fpu_clean) {
+                RestoreAction::SkipAlreadyLoaded => {}
+                RestoreAction::ScrubToInit => crate::fpu::restore(&FPU_INIT),
+                RestoreAction::RestoreSaved => crate::fpu::restore(&*(*next).fpu),
+            }
         }
     }
     let next = sched.current_task.load(Ordering::Acquire);
@@ -1504,30 +1517,22 @@ pub unsafe fn yield_and_switch(regs_ptr: *const crate::interrupts::SyscallRegs) 
     let current = sched.current_task.load(Ordering::Acquire);
     if !current.is_null() {
         let ctx = &mut (*current).context;
+        let regs = &*regs_ptr;
         let base = regs_ptr as u64 + 72u64;
-
-        let saved_r15   = *(base.wrapping_add(0)   as *const u64);
-        let saved_r14   = *(base.wrapping_add(8)   as *const u64);
-        let saved_r13   = *(base.wrapping_add(16)  as *const u64);
-        let saved_r12   = *(base.wrapping_add(24)  as *const u64);
-        let saved_rbx   = *(base.wrapping_add(32)  as *const u64);
-        let saved_rbp   = *(base.wrapping_add(40)  as *const u64);
-        let saved_pkru  = *(base.wrapping_add(48)  as *const u64);
-        let saved_r9    = *(base.wrapping_add(56)  as *const u64);
-        let saved_r8    = *(base.wrapping_add(64)  as *const u64);
-        let saved_r10   = *(base.wrapping_add(72)  as *const u64);
-        let saved_rdx   = *(base.wrapping_add(80)  as *const u64);
-        let saved_rsi   = *(base.wrapping_add(88)  as *const u64);
-        let saved_rdi   = *(base.wrapping_add(96)  as *const u64);
-        let saved_rax   = (*regs_ptr).rax; // wait syscall resumes with its explicit result
-        let user_rip    = *(base.wrapping_add(112) as *const u64);
-        let user_rflags = *(base.wrapping_add(120) as *const u64);
-
-        // User RSP is at base+128: pushed onto the per-task kernel stack at syscall_entry
-        // before any other registers, so it survives timer-triggered context switches
-        // that would clobber the shared gs:[24] scratch slot.
-        let user_rsp = *(base.wrapping_add(128) as *const u64);
-        // User SS is always 0x23 (GDT index 4, RPL 3: user data segment).
+        // LAYOUT DEPENDENCY (syscall_entry Tier 3 in-place SyscallRegs):
+        //   regs_ptr[0..72] = SyscallRegs (rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11)
+        //   base + 0  = saved_pkru, base + 8..55 = r15..rbp, base + 56 = user_rsp
+        let saved_pkru  = *(base.wrapping_add(0)  as *const u64);
+        let saved_r15   = *(base.wrapping_add(8)  as *const u64);
+        let saved_r14   = *(base.wrapping_add(16) as *const u64);
+        let saved_r13   = *(base.wrapping_add(24) as *const u64);
+        let saved_r12   = *(base.wrapping_add(32) as *const u64);
+        let saved_rbx   = *(base.wrapping_add(40) as *const u64);
+        let saved_rbp   = *(base.wrapping_add(48) as *const u64);
+        let user_rsp    = *(base.wrapping_add(56) as *const u64);
+        let (saved_rax, saved_rdi, saved_rsi, saved_rdx) = (regs.rax, regs.rdi, regs.rsi, regs.rdx);
+        let (saved_r10, saved_r8, saved_r9) = (regs.r10, regs.r8, regs.r9);
+        let (user_rip, user_rflags) = (regs.rcx, regs.r11);
         let user_ss: u64 = 0x23u64;
 
         // (*current).kstack_top = kstack_alloc_top (Task struct field, fixed at alloc).
@@ -1558,7 +1563,11 @@ pub unsafe fn yield_and_switch(regs_ptr: *const crate::interrupts::SyscallRegs) 
         *ksp.add(12) = saved_r13;
         *ksp.add(13) = saved_r14;
         *ksp.add(14) = saved_r15;
-        *ksp.add(15) = 0u64;
+        // Tag bit 63 for fast sysretq in switch_to ONLY when canonical user RIP
+        // (CVE-2012-0217) and clean ring-3 RFLAGS (IF=1, bit1=1, no TF/NT/RF/VM/IOPL/AC)
+        // guarantee sysretq restores the exact architectural state.
+        let sysret_ok = (user_rip >> 47) == 0 && (user_rflags & !0x0020_0ED7) == 0 && (user_rflags & 0x202) == 0x202;
+        *ksp.add(15) = if sysret_ok { 1u64 << 63 } else { 0u64 };
         ctx.r15 = saved_r15; ctx.r14 = saved_r14; ctx.r13 = saved_r13; ctx.r12 = saved_r12;
         ctx.r11 = user_rflags; ctx.r10 = saved_r10; ctx.r9 = saved_r9; ctx.r8 = saved_r8;
         ctx.rdi = saved_rdi; ctx.rsi = saved_rsi; ctx.rbp = saved_rbp; ctx.rdx = saved_rdx;

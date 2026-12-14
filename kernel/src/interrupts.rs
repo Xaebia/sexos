@@ -12,10 +12,12 @@ static PS2_ENQUEUE_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 static PS2_DROP_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 static PS2_EOI_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 
-lazy_static! {
-    /// Global Uptime Ticks (incremented by LAPIC timer).
-    pub static ref TICKS: AtomicU64 = AtomicU64::new(0);
+/// Global Uptime Ticks (incremented by LAPIC timer). Plain atomic static (no lazy_static
+/// Once overhead) so both Rust callers and the syscall_entry fast-path read it in 1 load.
+#[no_mangle]
+pub static TICKS: AtomicU64 = AtomicU64::new(0);
 
+lazy_static! {
     /// Global lock-free input ring buffer for Ring-3 consumption
     pub static ref INPUT_RING: RingBuffer<u8, 512> = RingBuffer::new();
 }
@@ -109,148 +111,127 @@ pub struct SyscallRegs {
 }
 
 
-#[no_mangle]
-pub extern "C" fn syscall_stub_after_swapgs() {
-    serial_println!("syscall.stub.enter.raw");
-}
-
-#[no_mangle]
-pub extern "C" fn syscall_stub_after_kstack_switch() {
-    serial_println!("syscall.stub.after.kstack.switch");
-}
-
-#[no_mangle]
-pub extern "C" fn syscall_stub_before_dispatch() {
-    serial_println!("syscall.stub.before.dispatch");
-}
+const FAST_GATE_EXPECTED: i32 = if crate::jitter::ON { -1 } else { 0 };
 
 #[unsafe(naked)]
 pub unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
+        // Tier 1: Zero-PKRU, zero-stack leaf fast-path for pure-supervisor syscalls
+        // (40 = null_sys, 34 = get_ticks, 42 = SYS_SET_STATE) when task has no bound
+        // PKU gate (gs:[48] == 0) and jitter mode is off. Preserves every register
+        // except rax/rcx/r11 and enforces canonical user RCX (CVE-2012-0217).
         "swapgs",
-        "mov gs:[24], rsp", // Scratch: temporarily save user RSP
-        "mov rsp, gs:[16]",  // Load Kernel RSP
-        // Push user RSP onto the per-task kernel stack immediately.
-        // gs:[24] is a shared per-core slot; if the timer preempts this task
-        // mid-syscall and another task runs its own syscall, gs:[24] gets
-        // overwritten. Saving user RSP on the kernel stack (per-task) prevents
-        // that race. yield_and_switch reads user RSP from base+128, not gs:[24].
-        "push qword ptr gs:[24]", // Save user RSP on per-task kernel stack
+        "cmp qword ptr gs:[48], {fast_gate}",
+        "jne 10f",
+        "cmp rax, 40", "je 80f",
+        "cmp rax, 34", "je 81f",
+        "cmp rax, 42", "je 80f",
 
-        // 1. SAVE ALL STATE BEFORE CLOBBERING
-        "push r11",         // Save User RFLAGS
-        "push rcx",         // Save User RIP
-        "push rax",         // Save Syscall Number (rax)
-        "push rdi",         // Save Arg 0 (rdi)
-        "push rsi",         // Save Arg 1 (rsi)
-        "push rdx",         // Save Arg 2 (rdx)
-        "push r10",         // Save Arg 3 (r10)
-        "push r8",          // Save Arg 4 (r8)
-        "push r9",          // Save Arg 5 (r9)
-
-        // 2. Read and Save User PKRU, then Enter God Mode (single PKU_ENABLED check)
+        // Tier 2 / Tier 3 shared in-place SyscallRegs frame (eliminates 9 entry
+        // copies + 5 exit copy-backs + push/pop rax around wrpkru = -30 mem ops).
+        // Stack above SyscallRegs (base = regs_ptr + 72, read by yield_and_switch):
+        //   [base + 0]:  saved PKRU mask (bit 32 set => Tier 2 skipped PKRU switch)
+        //   [base + 8..55]: r15, r14, r13, r12, rbx, rbp
+        //   [base + 56]: user RSP
+        "10:",
+        "mov gs:[24], rsp",
+        "mov rsp, gs:[16]",
+        "push qword ptr gs:[24]",
+        "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15",
+        "mov r12, rax", "mov r13, rcx", "mov r14, rdx",
+        // Tier 2 check: non-blocking supervisor-only ops (106 OP_SIGNAL/OP_POLL,
+        // 105 OP_STATS, gate-bound 34/40/42) skip rdpkru/wrpkru (~110 cycles saved)
+        // and mark saved_pkru with bit 32 = 1 so exit skips wrpkru too.
+        "xor ebx, ebx",
+        "bts rbx, 32",
+        "cmp r12, 106", "jne 61f",
+        "cmp dil, 1", "je 90f",
+        "cmp dil, 3", "je 90f",
+        "jmp 65f",
+        "61:",
+        "cmp r12, 105", "jne 62f",
+        "cmp dil, 10", "je 90f",
+        "jmp 65f",
+        "62:",
+        "cmp r12, 40", "je 90f",
+        "cmp r12, 34", "je 90f",
+        "cmp r12, 42", "je 90f",
+        "65:",
+        "xor ebx, ebx",
         "cmp byte ptr [rip + {pku_enabled}], 0",
         "je 90f",
-        "xor ecx, ecx",
-        "rdpkru",
-        "mov r10, rax",     // r10 is already saved above; stash user PKRU across wrpkru
-        "xor eax, eax",
-        "xor edx, edx",
-        "wrpkru",
-        "mov rax, r10",
-        "jmp 91f",
+        "xor ecx, ecx", "rdpkru", "mov ebx, eax",
+        "xor eax, eax", "xor edx, edx", "wrpkru",
         "90:",
-        "xor eax, eax",
-        "91:",
-        "push rax",         // Save PKRU mask to stack
-
-        // 5. Save Callee-Saved Registers
-        "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15",
+        "push rbx",
+        "push r11", "push r13", "push r9", "push r8",
+        "push r10", "push r14", "push rsi", "push rdi", "push r12",
         "mov rbp, rsp",
-
-        // 6. Build SyscallRegs (Volatiles + Args)
-        // Stack at this point (top down):
-        // [rbp+0..47]: r15-rbp (48)
-        // [rbp+48]: PKRU mask (8)
-        // [rbp+56]: r9 (8)
-        // [rbp+64]: r8 (8)
-        // [rbp+72]: r10 (8)
-        // [rbp+80]: rdx (8)
-        // [rbp+88]: rsi (8)
-        // [rbp+96]: rdi (8)
-        // [rbp+104]: rax (8)
-        // [rbp+112]: rcx (8) - RIP
-        // [rbp+120]: r11 (8) - RFLAGS
-        // [rbp+128]: user RSP (8) - pushed first, popped last via `pop rsp`
-
-        "push qword ptr [rbp + 120]", // r11
-        "push qword ptr [rbp + 112]", // rcx
-        "push qword ptr [rbp + 56]",  // r9
-        "push qword ptr [rbp + 64]",  // r8
-        "push qword ptr [rbp + 72]",  // r10
-        "push qword ptr [rbp + 80]",  // rdx
-        "push qword ptr [rbp + 88]",  // rsi
-        "push qword ptr [rbp + 96]",  // rdi
-        "push qword ptr [rbp + 104]", // rax
-
-        // Call Handler
-        "mov rdi, rsp",     // Pointer to SyscallRegs
+        "and rsp, -16",
+        "mov rdi, rbp",
+        "bt rbx, 32",
+        "jc 70f",
         "call syscall_handler",
-        // A wait inside the call may have left IF set (idle is STI;HLT). An interrupt
-        // after `pop rsp` below would push onto the caller's stack with the user GS.
         "cli",
-
-        // 6.5 Propagate modified regs back to original saved slots.
-        // dispatch may set regs.rdi/rsi/rdx/r10/r8 (PDX receive task and payload).
-        // Copy every output back to the saved slots used by the return path.
-        "mov rcx, [rsp + 8]",  // SyscallRegs.rdi (offset 8)
-        "mov [rbp + 96], rcx", // original saved RDI slot
-        "mov rcx, [rsp + 16]", // SyscallRegs.rsi (offset 16 in struct)
-        "mov [rbp + 88], rcx", // original saved RSI slot
-        "mov rcx, [rsp + 24]", // SyscallRegs.rdx (offset 24)
-        "mov [rbp + 80], rcx", // original saved RDX slot
-        "mov rcx, [rsp + 32]", // SyscallRegs.r10 (offset 32)
-        "mov [rbp + 72], rcx", // original saved R10 slot
-        "mov rcx, [rsp + 40]", // SyscallRegs.r8 (offset 40)
-        "mov [rbp + 64], rcx", // original saved R8 slot
-
-        // 7. RESTORE C-ABI VOLATILES
-        "add rsp, 72",      // Discard SyscallRegs
-
-        // 8. Restore Callee-Saved Registers
-        "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp",
-
-        // 9. Restore PKRU Mask
-        "pop rdi",          // Pop original PKRU mask into rdi
-        "push rax",         // Stash return value
+        "jmp 71f",
+        "70:",
+        "call syscall_fast_ipc",
+        "71:",
+        "mov rsp, rbp",
+        "mov r12, rax",
+        "mov rax, [rsp + 72]",
+        "bt rax, 32",
+        "jc 93f",
         "cmp byte ptr [rip + {pku_enabled}], 0",
         "je 93f",
-        "mov rax, rdi",
-        "xor ecx, ecx",
-        "xor edx, edx",
-        "wrpkru",
+        "xor ecx, ecx", "xor edx, edx", "wrpkru",
         "93:",
-        "pop rax",
-        // SYSRET to a non-canonical RCX faults in ring 0 on the caller's RSP (CVE-2012-0217).
-        // A SYSCALL as the last bytes below the hole is the only way to get one: send it to
-        // address 0, where it faults in ring 3 and ends only that task.
-        "mov rdi, [rsp + 56]", // saved user RIP
-        "shr rdi, 47",
-        "jz 94f",
-        "mov qword ptr [rsp + 56], 0",
+        "mov rcx, [rsp + 56]",
+        "mov rdi, rcx", "shr rdi, 47", "jz 94f",
+        "xor ecx, ecx",
         "94:",
-
-        // 10. Restore Saved Volatiles
-        "pop r9", "pop r8", "pop r10", "pop rdx", "pop rsi", "pop rdi",
-        "add rsp, 8",       // Discard rax (return value already in rax)
-        "pop rcx",          // RIP
-        "pop r11",          // RFLAGS
-
-        "pop rsp",          // Restore user RSP from per-task kernel stack (pushed at entry)
+        "add rsp, 8",
+        "pop rdi", "pop rsi", "pop rdx", "pop r10", "pop r8", "pop r9",
+        "add rsp, 8",
+        "pop r11",
+        "add rsp, 8",
+        "mov rax, r12",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp",
+        "pop rsp",
         "swapgs",
         "sysretq",
+
+        // Tier 1 leaf return: canonical RCX check via 47-bit rotate (0 clobbered regs).
+        "80:", "xor eax, eax", "jmp 82f",
+        "81:", "mov rax, qword ptr [rip + {ticks}]",
+        "82:",
+        "ror rcx, 47", "test ecx, 0x1FFFF", "jnz 83f",
+        "rol rcx, 47", "swapgs", "sysretq",
+        "83:", "xor ecx, ecx", "swapgs", "sysretq",
+
+        fast_gate = const FAST_GATE_EXPECTED,
         pku_enabled = sym crate::pku::PKU_ENABLED,
+        ticks = sym TICKS,
     );
+}
+
+/// Zero-PKRU-switch handler for non-blocking pure-supervisor IPC v2 ops
+/// (`SYS_NOTIFY` `OP_SIGNAL`/`OP_POLL`, `SYS_ENDPOINT` `OP_STATS`) and gate-bound
+/// leaf syscalls (`34`/`40`/`42`). Never touches `U/S = 1` user memory and never blocks.
+#[no_mangle]
+pub extern "C" fn syscall_fast_ipc(regs: &mut SyscallRegs) -> u64 {
+    crate::scheduler::observe_user_entry();
+    if crate::gate::inside(regs) { return sex_pdx::gate::IN_GATE; }
+    crate::jitter::delay(crate::jitter::Site::Entry);
+    let result = match regs.rax {
+        106 => unsafe { crate::ipc_v2::syscall::notify_syscall(regs) },
+        105 => unsafe { crate::ipc_v2::syscall::endpoint_syscall(regs) },
+        34 => TICKS.load(Ordering::Relaxed),
+        40 | 42 => 0,
+        _ => u64::MAX,
+    };
+    regs.rax = result;
+    result
 }
 
 #[no_mangle]
