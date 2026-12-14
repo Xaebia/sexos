@@ -19,6 +19,9 @@ pub const WAIT_POINT: u32 = 7;
 pub const MEM_PIN: u32 = 8;
 pub const MEM_UNPIN: u32 = 9;
 pub const TIMESTAMP: u32 = 10;
+pub const VRAM_ALLOC: u32 = 11;
+pub const VRAM_FREE: u32 = 12;
+pub const VRAM_USED: u32 = 13;
 
 /// CTX_PAGE selectors.
 pub const PAGE_RING: u64 = 0;
