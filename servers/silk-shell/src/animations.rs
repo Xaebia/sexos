@@ -26,6 +26,21 @@ pub fn toggle_frame_meter() -> (bool, &'static [u8]) {
     (on, if on { b"Frame-time meter on" } else { b"Frame-time meter off" })
 }
 
+/// Enables or disables desktop animations from Settings (`appearance.animations`).
+/// Turning animations on restores `Look::Full`; turning them off moves `Look::Full`
+/// to `Look::Still` while preserving `Look::Plain` if already active.
+pub fn set_enabled(on: bool) {
+    unsafe {
+        LOOK = if on {
+            Look::Full
+        } else if LOOK == Look::Plain {
+            Look::Plain
+        } else {
+            Look::Still
+        };
+    }
+}
+
 /// Next look; returns it with the notice to show.
 pub fn cycle() -> (Look, &'static [u8]) {
     let next = match look() { Look::Full => Look::Still, Look::Still => Look::Plain, Look::Plain => Look::Full };
@@ -65,5 +80,17 @@ mod tests {
         assert!(in_shape(100, 100, b, 1));
         assert_eq!(cycle().0, Look::Full);
         assert!(motion());
+        // Settings animations toggle off/on without clobbering Plain when off.
+        set_enabled(false);
+        assert_eq!(look(), Look::Still);
+        assert!(!motion());
+        set_enabled(true);
+        assert_eq!(look(), Look::Full);
+        assert!(motion());
+        unsafe { LOOK = Look::Plain; }
+        set_enabled(false);
+        assert_eq!(look(), Look::Plain);
+        set_enabled(true);
+        assert_eq!(look(), Look::Full);
     }
 }

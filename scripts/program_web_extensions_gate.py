@@ -55,7 +55,26 @@ def main():
    if k in SHIFTED:q.cmd('send-key',{'keys':[{'type':'qcode','data':'shift'},{'type':'qcode','data':SHIFTED[k]}],'hold-time':80})
    else:q.key(KEYS.get(k,k))
    time.sleep(.06)
- def go(url):s=len(t());q.key('slash');time.sleep(.3);keys(url);q.key('ret');return s
+ def go(url):
+  # The omnibox logs what it holds after every key ([web.suggest] typed=). A key lost on
+  # the way once turned "http://" into "http:/" and the page into a search (three runs on
+  # 2026-12-05, docs/ci/FLAKES.md): check the text before Enter, and type it again once.
+  for attempt in (1,2):
+   s=len(t());q.key('slash');time.sleep(.3);keys(url)
+   # The omnibox can be seconds behind the keys on a busy runner: wait until it holds
+   # the URL, or until what it holds stops changing for 5 s.
+   last,since,deadline=None,time.monotonic(),time.monotonic()+120
+   while time.monotonic()<deadline:
+    typed=re.findall(r'\[web.suggest\] typed=(\S*) count=',t()[s:])
+    now=typed[-1] if typed else None
+    if now==url or (now==last and time.monotonic()-since>=5):break
+    if now!=last:last,since=now,time.monotonic()
+    time.sleep(.25)
+   if typed and typed[-1]==url:break
+   print(f'[gate.extensions.retype] attempt={attempt} wanted={url} typed={typed[-1] if typed else None}',flush=True)
+   if attempt==2:raise AssertionError(f'omnibox holds {typed[-1] if typed else None!r}, not {url!r}')
+   q.key('esc');time.sleep(.5)
+  q.key('ret');return s
  def pink(name):
   shot=a.out/f'{name}.ppm';q.cmd('screendump',{'filename':str(shot)});time.sleep(.5)
   img=Image.open(shot).convert('RGB');img.save(a.out/f'{name}.png')

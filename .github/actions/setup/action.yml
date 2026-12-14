@@ -41,16 +41,13 @@ runs:
   - name: Install build tools
     shell: bash
     run: |
-      # Skip man-page index rebuilds, the slowest part of apt on the runners.
-      sudo rm -f /var/lib/man-db/auto-update
-      # A stalled mirror connection otherwise hangs apt for 20+ minutes (Host regressions
-      # timed out twice on PR #433 inside `apt-get install ffmpeg`). Every later apt call
-      # in the job reads this too: give up on a dead connection fast and retry.
-      printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "5";\n' | sudo tee /etc/apt/apt.conf.d/99sexos-ci-net >/dev/null
-      pkgs="ripgrep clang lld llvm wabt nasm musl-dev cmake ninja-build meson acpica-tools mtools gdisk dosfstools ruby"
+      # scripts/ci/apt_install.sh: no update when every package is already known, fatal
+      # (not silent) update errors, mirror switch + retry when the lists come back empty,
+      # 30 s connection timeouts with retries (a stalled mirror hung apt 20+ minutes on
+      # PR #433). Later apt calls in the job use the same script and settings.
+      pkgs="ripgrep clang lld llvm clang-20 lld-20 llvm-20 wabt nasm musl-dev cmake ninja-build meson acpica-tools mtools gdisk dosfstools ruby"
       if [[ "${{ inputs.qemu }}" == true ]]; then pkgs="$pkgs xorriso qemu-system-x86"; fi
-      sudo apt-get update -qq
-      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs
+      bash scripts/ci/apt_install.sh $pkgs
   - name: Rust toolchain cache
     uses: actions/cache@v4
     with:
@@ -101,6 +98,7 @@ runs:
         target/ffmpeg/sexos-vp8-v1
         target/ffmpeg/share/licenses
         target/ffmpeg/source-pin
+        target/ffmpeg/sexos-build-scripts
       key: ffmpeg-${{ inputs.recording }}-${{ hashFiles('scripts/build_ffmpeg.sh', 'scripts/build_dav1d.sh', 'scripts/build_shine.sh', 'scripts/build_libvpx.sh', 'scripts/build_libaom.sh', 'scripts/build_x264.sh') }}
   - name: Build FFmpeg for programs
     if: inputs.media == 'true'
@@ -111,8 +109,13 @@ runs:
       if [[ "${{ inputs.recording }}" == true ]]; then profile=2; fi
       # sex-media's build script reruns when this changes (restored files keep old mtimes).
       echo "SEXOS_FFMPEG_PROFILE=$profile" >> "$GITHUB_ENV"
-      if [[ ! -f target/ffmpeg/lib/libavcodec.a ]] || [[ ! -f target/ffmpeg/lib/libshine.a ]] || [[ "$(cat target/ffmpeg/sexos-audio-export-v1 2>/dev/null)" != 1 ]] || [[ "$(cat target/ffmpeg/sexos-recording-v1 2>/dev/null)" != "$profile" ]] || { [[ $profile == 2 ]] && [[ ! -f target/ffmpeg/sexos-vp8-v1 ]]; }; then
+      # The libraries must come from today's build scripts. Without this stamp a stale
+      # target/ffmpeg (restored from another cache) passed the checks below and was then
+      # saved under the new FFmpeg key: after #1446 that cache had no mpegts demuxer.
+      scripts=$(cat scripts/build_ffmpeg.sh scripts/build_dav1d.sh scripts/build_shine.sh scripts/build_libvpx.sh scripts/build_libaom.sh scripts/build_x264.sh | sha256sum | cut -d' ' -f1)
+      if [[ ! -f target/ffmpeg/lib/libavcodec.a ]] || [[ ! -f target/ffmpeg/lib/libshine.a ]] || [[ "$(cat target/ffmpeg/sexos-audio-export-v1 2>/dev/null)" != 1 ]] || [[ "$(cat target/ffmpeg/sexos-recording-v1 2>/dev/null)" != "$profile" ]] || { [[ $profile == 2 ]] && [[ ! -f target/ffmpeg/sexos-vp8-v1 ]]; } || [[ "$(cat target/ffmpeg/sexos-build-scripts 2>/dev/null)" != "$scripts" ]]; then
         FFMPEG_RECORDING=$profile bash scripts/build_ffmpeg.sh
+        printf '%s\n' "$scripts" > target/ffmpeg/sexos-build-scripts
       fi
   - name: Cache libc++
     if: inputs.media == 'true'
@@ -120,9 +123,10 @@ runs:
     with:
       path: |
         target/libcxx/lib
+        target/libcxx/bin
         target/libcxx/include
         target/libcxx/include-c
-      key: libcxx-${{ hashFiles('scripts/build_libcxx.sh') }}
+      key: libcxx-${{ hashFiles('scripts/build_libcxx.sh', 'scripts/sexos_clang.sh') }}
   - name: Build libc++ for programs
     if: inputs.media == 'true'
     shell: bash

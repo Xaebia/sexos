@@ -1,0 +1,14 @@
+[package]
+name = "sex-vault-server"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SexOS Server Edition runnable sex-vault daemon: SEXFS2/Disk S3 gateway, WebDAV/CalDAV/CardDAV, Gaze photo cloud, Quil Cloud CRDT docs/sheets, SMB3 LAN NAS, and embedded dark-mode WebUI"
+
+[[bin]]
+name = "sex-vault"
+path = "src/main.rs"
+
+[dependencies]
+sex-vault = { path = "../../crates/sex-vault" }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }

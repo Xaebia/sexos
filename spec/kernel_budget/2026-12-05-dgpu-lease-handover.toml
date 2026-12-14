@@ -1,0 +1,3 @@
+# Live graphics switching, stage 1 (PR #1131).
+change = 285
+reason = "Raised by 285. Live graphics switching, stage 1: leases that change hands without a reboot (`kernel/src/lease_handover.rs`). A function behind switched power is parked or held and carries a reset generation; a claim names the generation seen, a release and the holder's death park it the same way (bus mastering off, interrupts off, IOMMU requester detached, register view not present), and the power broker's cut is refused while a lease behind the port is held. The rules and the table are host-tested in `sex_pcipm::handover`; the kernel keeps the hardware steps and names no device. BOOT still makes every capability, view and domain. Kernel 30,907 to 31,153."

@@ -1,0 +1,53 @@
+{
+  "schema": "soma.receipt/0.1",
+  "subject": {
+    "kind": "craft",
+    "name": "rust-nostd",
+    "version": "0.1.0",
+    "hash": "blake3:37f38f5c45abb3b63a486c4c0d8a1d682527cca4d6d293a0faa638a72a2a1568"
+  },
+  "base": {
+    "model_id": "mlx-community/Llama-3.2-3B-Instruct-4bit",
+    "hash": "blake3:e57cf5290603289111b07ddad603be30b151b704721909921c6c58090fa2eb96",
+    "quantization": "mlx-4bit"
+  },
+  "suite": {
+    "id": "soma-coding",
+    "version": "0.1.0",
+    "hash": "blake3:e8753cd15f1f6c468d1d490b9f150f8f2198292c2d9b35e8c68c50ddcb1d2378",
+    "visibility": "public",
+    "tasks": 48
+  },
+  "attestation": {
+    "level": "self",
+    "verifier_id": "xmacbookm5",
+    "sandbox": {
+      "kind": "sandbox-exec",
+      "network": false
+    }
+  },
+  "results": {
+    "primary_metric": "pass_rate",
+    "baseline": {
+      "pass_rate": 0.375,
+      "general_pass_rate": 0.81
+    },
+    "candidate": {
+      "pass_rate": 0.4583333333333333,
+      "general_pass_rate": 0.81
+    },
+    "baseline_report": "blake3:e7d96344dc3be81ab482af7c34f424ab9a048c2e8fcd25afbbf8b946c8a52a3d",
+    "candidate_report": "blake3:1e1ec01804b36662b66e119ce5e7c330cef87699939b028ccf7cecddaa6f90d5"
+  },
+  "gate": {
+    "passed": true,
+    "policy": {
+      "min_delta": 0.02,
+      "max_regression": 0.01
+    }
+  },
+  "issued_at": "2026-12-01T13:00:00Z",
+  "reproduce": {
+    "command": "python -m evals.run --endpoint {endpoint} --out {out}"
+  }
+}

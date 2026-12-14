@@ -37,6 +37,9 @@ pub const PIN_CONFIG: u32 = 0x1440;
 pub const SW0_WAKE_EN: u32 = 0x1458;
 pub const SW1_WAKE_EN: u32 = 0x1460;
 pub const SW0_I2S_ERROR_REASON: u32 = 0x18b4;
+/// The SoundWire managers' enables (`ACP_SW0_EN`, `ACP_SW1_EN`): the manager blocks' first registers.
+pub const SW0_EN: u32 = 0x3000;
+pub const SW1_EN: u32 = 0x3c00;
 
 // ── Interrupts to the host ────────────────────────────────────────────
 pub const EXTERNAL_INTR_ENB: u32 = 0x1a00;

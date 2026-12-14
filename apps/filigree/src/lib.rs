@@ -12,15 +12,19 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use filigree_core::shared_arena::notify_bit;
 use filigree_core::{
     build_comparison, calculate_waterfall, codepoint_page, inspect_repertoire, nonempty_pages,
     spindle_font_config, spindle_font_config_entry, unify_families, validate_input,
-    DuplicateGroup, DuplicateKind, FontCatalog, FontClass, FontEntry, InstallPreview,
-    SmartFilter, SpindleHandoffError, UnifiedFamily, ValidatedFontAsset, ValidationError,
-    DEFAULT_MANIFEST_PATH, DEFAULT_SETTINGS_PATH, DEFAULT_WATERFALL_SIZES, MAX_COMPARE_SLOTS,
+    ActiveManifest, DuplicateGroup, DuplicateKind, FontArenaError, FontArenaReadError, FontCatalog,
+    FontClass, FontEntry, FontNotifyDispatch, FontPublishReceipt, InstallPreview, SharedFontArena,
+    SharedFontView, SmartFilter, SpindleHandoffError, UnifiedFamily, ValidatedFontAsset,
+    ValidationError, DEFAULT_MANIFEST_PATH, DEFAULT_SETTINGS_PATH, DEFAULT_WATERFALL_SIZES,
+    MAX_COMPARE_SLOTS, PKU_DEFAULT_FONT_KEY,
 };
 use weft::menu::{Command, Menu};
 use weft::widget::{Column, Id, Layout, Rows, Tab, TextStyle};
@@ -161,10 +165,128 @@ pub struct CompareSlotUi {
     pub remove_btn: Id,
 }
 
+/// Zero-parse local consumer reading active fonts from [`SharedFontArena`]
+/// and receiving `SYS_NOTIFY` (106) wake bitmasks without re-parsing TOML.
+pub struct LocalFontConsumer {
+    arena: Arc<SharedFontArena>,
+    wake_bit: u64,
+    seen_epoch: u64,
+}
+
+impl LocalFontConsumer {
+    /// Subscribes a local consumer on `notify_slot` (`0..64`), validates the
+    /// RO-sealed header/snapshot integrity, and captures the initial epoch.
+    pub fn subscribe(
+        arena: Arc<SharedFontArena>,
+        notify_slot: u32,
+    ) -> Result<Self, FontArenaReadError> {
+        let wake_bit = notify_bit(notify_slot);
+        if wake_bit != 0 {
+            arena.register_notify_bits(wake_bit);
+        }
+        let view = arena.ro_view()?;
+        view.verify_integrity()?;
+        let seen_epoch = view.epoch();
+        Ok(Self {
+            arena,
+            wake_bit,
+            seen_epoch,
+        })
+    }
+
+    /// `SYS_NOTIFY` wake bit assigned to this consumer (`1 << notify_slot`).
+    pub fn wake_bit(&self) -> u64 {
+        self.wake_bit
+    }
+
+    /// Latest epoch observed by this consumer.
+    pub fn seen_epoch(&self) -> u64 {
+        self.seen_epoch
+    }
+
+    /// Returns `true` if a `SYS_NOTIFY` wake bit is pending for this consumer.
+    pub fn has_pending_notify(&self) -> bool {
+        self.wake_bit != 0 && (self.arena.pending_notify_mask() & self.wake_bit) != 0
+    }
+
+    /// Returns `true` if a newer font manifest epoch has been published.
+    pub fn has_updates(&self) -> bool {
+        self.arena.epoch() != self.seen_epoch
+    }
+
+    /// Returns a verified PKU RO-sealed (`WD=1, AD=0`) zero-parse view.
+    pub fn view(&self) -> Result<SharedFontView<'_>, FontArenaReadError> {
+        self.arena.ro_view()
+    }
+
+    /// Polls for an epoch advancement or pending `SYS_NOTIFY` wake bit,
+    /// verifies snapshot integrity, acknowledges this consumer's wake bit,
+    /// and returns `Ok(Some(new_epoch))` when updated.
+    pub fn poll_notify(&mut self) -> Result<Option<u64>, FontArenaReadError> {
+        let pending = self.has_pending_notify();
+        if !pending && !self.has_updates() {
+            return Ok(None);
+        }
+        let view = self.arena.ro_view()?;
+        view.verify_integrity()?;
+        if self.wake_bit != 0 {
+            self.arena.ack_notify_bits(self.wake_bit);
+        }
+        let epoch = view.epoch();
+        self.seen_epoch = epoch;
+        Ok(Some(epoch))
+    }
+
+    /// Zero-parse, zero-allocation family activation query.
+    pub fn is_family_active(&self, family: &str) -> Result<bool, FontArenaReadError> {
+        self.arena.ro_view()?.is_family_active(family)
+    }
+
+    /// Zero-parse, zero-allocation face activation query (`id`, `sha256_hex`, or `path`).
+    pub fn is_face_active(&self, face_ref: &str) -> Result<bool, FontArenaReadError> {
+        self.arena.ro_view()?.is_face_active(face_ref)
+    }
+
+    /// Zero-parse, zero-allocation entry activation query.
+    pub fn is_entry_active(&self, entry: &FontEntry) -> Result<bool, FontArenaReadError> {
+        self.arena.ro_view()?.is_entry_active(entry)
+    }
+
+    /// Atomically applies the current RO-sealed snapshot to `entries` if an
+    /// update or `SYS_NOTIFY` wake bit is pending, acknowledging the wake bit.
+    pub fn sync_entries(
+        &mut self,
+        entries: &mut [FontEntry],
+    ) -> Result<Option<u64>, FontArenaReadError> {
+        let pending = self.has_pending_notify();
+        if !pending && !self.has_updates() {
+            return Ok(None);
+        }
+        let view = self.arena.ro_view()?;
+        view.verify_integrity()?;
+        let epoch = view.apply_to_entries(entries)?;
+        if self.wake_bit != 0 {
+            self.arena.ack_notify_bits(self.wake_bit);
+        }
+        self.seen_epoch = epoch;
+        Ok(Some(epoch))
+    }
+
+    /// Unregisters this consumer's `SYS_NOTIFY` wake bit from the arena.
+    pub fn unsubscribe(self) {
+        if self.wake_bit != 0 {
+            self.arena.unregister_notify_bits(self.wake_bit);
+        }
+    }
+}
+
 /// Full retained Weft interface state for Filigree.
 pub struct Filigree {
     pub catalog: FontCatalog,
     pub blobs: BTreeMap<String, &'static [u8]>,
+    pub font_arena: Arc<SharedFontArena>,
+    pub last_font_publish: Option<FontPublishReceipt>,
+    pub last_font_notify: Option<FontNotifyDispatch>,
     pub settings_toml: String,
     pub active_tab: FiligreeTab,
     pub filter: SmartCollection,
@@ -504,10 +626,17 @@ impl Filigree {
 
         let (catalog, blobs) = seeded_catalog();
         let initial_family = catalog.families().first().map(|f| f.name.clone());
+        let font_arena = Arc::from(
+            SharedFontArena::new_boxed(PKU_DEFAULT_FONT_KEY)
+                .expect("SharedFontArena initialization failed"),
+        );
 
         let mut app = Self {
             catalog,
             blobs,
+            font_arena,
+            last_font_publish: None,
+            last_font_notify: None,
             settings_toml: String::from("# SexOS system settings\n[appearance]\naccent = \"#D6336C\"\n"),
             active_tab: FiligreeTab::Families,
             filter: SmartCollection::All,
@@ -730,6 +859,102 @@ impl Filigree {
         self.refresh_compare(ui);
     }
 
+    /// Returns a reference to the live RO-sealed [`SharedFontArena`].
+    pub fn font_arena(&self) -> &SharedFontArena {
+        &self.font_arena
+    }
+
+    /// Returns a shared handle to the live [`SharedFontArena`] for local consumers.
+    pub fn font_arena_arc(&self) -> Arc<SharedFontArena> {
+        Arc::clone(&self.font_arena)
+    }
+
+    /// Returns a verified PKU RO-sealed (`WD=1, AD=0`) zero-parse font view.
+    pub fn font_view(&self) -> Result<SharedFontView<'_>, FontArenaReadError> {
+        self.font_arena.ro_view()
+    }
+
+    /// Subscribes a zero-parse [`LocalFontConsumer`] on `notify_slot` (`0..64`).
+    pub fn subscribe_font_consumer(
+        &self,
+        notify_slot: u32,
+    ) -> Result<LocalFontConsumer, FontArenaReadError> {
+        LocalFontConsumer::subscribe(self.font_arena_arc(), notify_slot)
+    }
+
+    /// Registers a `SYS_NOTIFY` subscriber slot (`0..64`) on the live font arena.
+    pub fn register_font_notify_slot(&self, slot: u32) -> u64 {
+        self.font_arena.register_notify_bits(notify_bit(slot))
+    }
+
+    /// Unregisters a `SYS_NOTIFY` subscriber slot (`0..64`) on the live font arena.
+    pub fn unregister_font_notify_slot(&self, slot: u32) -> u64 {
+        self.font_arena.unregister_notify_bits(notify_bit(slot))
+    }
+
+    /// Atomically publishes the current [`FontCatalog`] activation state into
+    /// [`SharedFontArena`], advancing the epoch and latching `SYS_NOTIFY` bits.
+    pub fn publish_font_arena(&mut self) -> Result<FontPublishReceipt, FontArenaError> {
+        let receipt = self.font_arena.publish_catalog(&self.catalog)?;
+        self.last_font_notify = receipt.notify_dispatch();
+        self.last_font_publish = Some(receipt);
+        Ok(receipt)
+    }
+
+    /// Activates or deactivates `family`, updates the catalog, publishes to
+    /// [`SharedFontArena`], and refreshes the UI.
+    pub fn set_family_active(
+        &mut self,
+        ui: &mut Ui,
+        family: &str,
+        active: bool,
+    ) -> Result<FontPublishReceipt, FontArenaError> {
+        if active {
+            self.catalog.manifest.reactivate_family(family);
+        } else {
+            self.catalog.manifest.deactivate_family(family);
+        }
+        self.catalog.apply_manifest();
+        let receipt = self.publish_font_arena()?;
+        self.refresh(ui);
+        Ok(receipt)
+    }
+
+    /// Activates or deactivates a specific face (`id`, `sha256_hex`, or `path`),
+    /// updates the catalog, publishes to [`SharedFontArena`], and refreshes the UI.
+    pub fn set_face_active(
+        &mut self,
+        ui: &mut Ui,
+        face_ref: &str,
+        active: bool,
+    ) -> Result<FontPublishReceipt, FontArenaError> {
+        if active {
+            self.catalog.manifest.reactivate_face(face_ref);
+        } else {
+            self.catalog.manifest.deactivate_face(face_ref);
+        }
+        self.catalog.apply_manifest();
+        let receipt = self.publish_font_arena()?;
+        self.refresh(ui);
+        Ok(receipt)
+    }
+
+    /// Parses `/system/fonts/active.toml` ONCE on the writer side, updates the
+    /// catalog, and publishes the binary projection into [`SharedFontArena`] so
+    /// local consumers read active fonts with zero TOML re-parses.
+    pub fn apply_active_toml_once(
+        &mut self,
+        ui: &mut Ui,
+        active_toml: &str,
+    ) -> Result<FontPublishReceipt, FontArenaError> {
+        let manifest = ActiveManifest::parse_toml(active_toml)?;
+        self.catalog.manifest = manifest;
+        self.catalog.apply_manifest();
+        let receipt = self.publish_font_arena()?;
+        self.refresh(ui);
+        Ok(receipt)
+    }
+
     /// Toggles non-destructive activation for the currently selected family.
     pub fn toggle_selected_active(&mut self, ui: &mut Ui) {
         let Some(fam) = self.current_family() else {
@@ -753,6 +978,9 @@ impl Filigree {
             ui.toast(&format!("Activated '{}'", fam.name), None, 3000);
         }
         self.catalog.apply_manifest();
+        if let Err(err) = self.publish_font_arena() {
+            ui.toast(&format!("Font arena publish error: {err:?}"), None, 3000);
+        }
         self.refresh(ui);
     }
 

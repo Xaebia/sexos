@@ -6,7 +6,8 @@ trap 'rm -rf "$CLIPBOARD_TEMP"' EXIT
 python3 - "$ROOT" "$CLIPBOARD_TEMP/app_input_production.rs" "$CLIPBOARD_TEMP/browser_wheel.rs" "$CLIPBOARD_TEMP/input_liveness.rs" <<'PY'
 from pathlib import Path
 import re,sys
-source=(Path(sys.argv[1])/'servers/silk-shell/src/main.rs').read_text()
+sys.path.insert(0,str(Path(sys.argv[1])/'scripts'));import shell_source
+source=shell_source.flat(sys.argv[1])
 def function(name):
     matches=list(re.finditer(r'^(?:unsafe )?fn '+name+r'\b',source,re.M))
     if len(matches)!=1:raise SystemExit('actual Shell function extraction differs: '+name)
@@ -33,8 +34,10 @@ PY
 # Shell's keyboard layouts and input method, as the crates Shell links.
 rustc --edition=2021 --crate-type=rlib --crate-name sex_keymap "$ROOT/crates/sex-keymap/src/lib.rs" -o "$CLIPBOARD_TEMP/libsex_keymap.rlib"
 rustc --edition=2021 --crate-type=rlib --crate-name sex_ime "$ROOT/crates/sex-ime/src/lib.rs" -o "$CLIPBOARD_TEMP/libsex_ime.rlib"
+# The keyboard.layout setting's names (sex_config::LAYOUTS).
+rustc --edition=2021 --crate-type=rlib --crate-name sex_config "$ROOT/crates/sex-config/src/lib.rs" -o "$CLIPBOARD_TEMP/libsex_config.rlib"
 for name in text_encoding text_selection clipboard_wire clipboard_client clipboard_broker app_input; do
-    APP_INPUT_PRODUCTION="$CLIPBOARD_TEMP/app_input_production.rs" rustc --edition=2021 -A dead_code --extern sex_keymap="$CLIPBOARD_TEMP/libsex_keymap.rlib" --extern sex_ime="$CLIPBOARD_TEMP/libsex_ime.rlib" --test "$ROOT/tests/$name.rs" -o "$CLIPBOARD_TEMP/$name"
+    APP_INPUT_PRODUCTION="$CLIPBOARD_TEMP/app_input_production.rs" rustc --edition=2021 -A dead_code --extern sex_keymap="$CLIPBOARD_TEMP/libsex_keymap.rlib" --extern sex_ime="$CLIPBOARD_TEMP/libsex_ime.rlib" --extern sex_config="$CLIPBOARD_TEMP/libsex_config.rlib" --test "$ROOT/tests/$name.rs" -o "$CLIPBOARD_TEMP/$name"
     "$CLIPBOARD_TEMP/$name" --test-threads=1
 done
 BROWSER_INPUT_LIVENESS_PRODUCTION="$CLIPBOARD_TEMP/input_liveness.rs" BROWSER_WHEEL_PRODUCTION="$CLIPBOARD_TEMP/browser_wheel.rs" rustc --edition=2021 -A dead_code --test "$ROOT/tests/browser_wheel_route.rs" -o "$CLIPBOARD_TEMP/browser-wheel"

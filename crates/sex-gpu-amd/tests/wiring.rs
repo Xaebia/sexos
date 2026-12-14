@@ -62,10 +62,10 @@ fn rom(paths: &[P], crev: u8) -> Vec<u8> {
 /// The TUF A14's likely wiring: eDP on PHY A, HDMI on B, two USB-C DP on C and D.
 fn a14_paths() -> Vec<P> {
     vec![
-        P { object: conn(6, 1), encoder: enc(1, 1), tag: 0x0002, hpd_pin: 0x10, i2c: 0x90, caps: 3, usb_c: false },
-        P { object: conn(3, 1), encoder: enc(1, 2), tag: 0x0008, hpd_pin: 0x11, i2c: 0x91, caps: 0, usb_c: false },
-        P { object: conn(5, 1), encoder: enc(2, 1), tag: 0x0080, hpd_pin: 0x12, i2c: 0x92, caps: 0, usb_c: true },
-        P { object: conn(5, 2), encoder: enc(2, 2), tag: 0x0200, hpd_pin: 0x13, i2c: 0x93, caps: 0, usb_c: true },
+        P { object: conn(0x14, 1), encoder: enc(0x1E, 1), tag: 0x0002, hpd_pin: 0x10, i2c: 0x90, caps: 3, usb_c: false },
+        P { object: conn(0x0C, 1), encoder: enc(0x1E, 2), tag: 0x0008, hpd_pin: 0x11, i2c: 0x91, caps: 0, usb_c: false },
+        P { object: conn(0x17, 1), encoder: enc(0x20, 1), tag: 0x0080, hpd_pin: 0x12, i2c: 0x92, caps: 0, usb_c: true },
+        P { object: conn(0x13, 1), encoder: enc(0x20, 2), tag: 0x0200, hpd_pin: 0x13, i2c: 0x93, caps: 0, usb_c: true },
     ]
 }
 
@@ -118,7 +118,7 @@ fn a14_display_paths_and_wiring() {
         assert_eq!(kinds, vec![
             (Connector::Edp, Some(0), Some(0), Some(0)),
             (Connector::Hdmi, Some(1), Some(1), Some(1)),
-            (Connector::DisplayPort, Some(2), Some(2), Some(2)),
+            (Connector::UsbC, Some(2), Some(2), Some(2)),
             (Connector::DisplayPort, Some(3), Some(3), Some(3)),
         ]);
         assert!(out[0].is_panel() && out[0].internal && out[0].backlight);
@@ -149,12 +149,20 @@ fn damaged_images_are_errors_not_panics() {
 
 #[test]
 fn object_ids() {
-    assert_eq!(vbios::transmitter(enc(1, 1)), Some(0));
-    assert_eq!(vbios::transmitter(enc(3, 2)), Some(5));
-    assert_eq!(vbios::transmitter(enc(4, 1)), None);
-    assert_eq!(vbios::transmitter(conn(1, 1)), None);
-    assert_eq!(Connector::from_object(conn(6, 1)).name(), "eDP");
-    assert_eq!(Connector::from_object(enc(6, 1)), Connector::Other(0));
+    // ObjectID.h numbering, as bios_parser2 decodes it (the A4 code used
+    // displayobject.h's, which no real atomfirmware VBIOS carries).
+    assert_eq!(vbios::transmitter(enc(0x1E, 1)), Some(0));
+    assert_eq!(vbios::transmitter(enc(0x21, 2)), Some(5));
+    assert_eq!(vbios::transmitter(enc(0x25, 1)), Some(6));
+    assert_eq!(vbios::transmitter(enc(0x25, 2)), None);
+    assert_eq!(vbios::transmitter(enc(1, 1)), None);
+    assert_eq!(vbios::transmitter(conn(0x1E, 1)), None);
+    assert_eq!(Connector::from_object(conn(0x14, 1)).name(), "eDP");
+    assert_eq!(Connector::from_object(conn(0x13, 2)), Connector::DisplayPort);
+    assert_eq!(Connector::from_object(conn(0x17, 1)), Connector::UsbC);
+    assert_eq!(Connector::from_object(conn(6, 1)), Connector::Other(6));
+    assert_eq!(Connector::from_object(enc(0x14, 1)), Connector::Other(0));
+    assert_eq!((Connector::dc_id(conn(0x14, 1)), Connector::dc_id(conn(0x0C, 1)), Connector::dc_id(conn(0x17, 1))), (20, 12, 24));
     assert_eq!(vbios::hpd_of(SEG2, SEG2 + vbios::DC_GPIO_HPD_A, 26), Some(4));
     assert_eq!(vbios::ddc_of(SEG2, SEG2 + vbios::DC_GPIO_DDC1_A + 16), Some(4));
     assert_eq!(vbios::ddc_of(SEG2, SEG2 + vbios::DC_GPIO_DDC1_A + 2), None);
