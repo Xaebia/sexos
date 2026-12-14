@@ -11,6 +11,7 @@ pub mod exec;
 pub mod glsl;
 pub mod gltf_loader_web;
 pub mod gpu;
+pub mod nvk_bridge;
 pub mod post_process;
 pub mod program;
 pub mod raster;
@@ -28,6 +29,11 @@ pub use gltf_loader_web::{
     GltfInterpolation, GltfMesh, GltfNode, GltfPbrMaterial, GltfPrimitive, GltfSkin,
     GltfThreeJsRenderable, GltfWebScene, CHUNK_TYPE_BIN, CHUNK_TYPE_JSON, GLB_HEADER_LEN,
     GLB_MAGIC, GLB_VERSION,
+};
+pub use nvk_bridge::{
+    compute_shader_hash, fnv1a_64, fnv1a_64_extend, shader_pair_hash, GpuBackend, GpuBackendKind,
+    GpuComputeShader, GpuDeviceInfo, GpuDispatchKind, GpuDispatchPacket, GpuDriverBridge,
+    GpuShaderPair, GpuSubmitOutcome, NvkPipelineCache, ShaderLanguage,
 };
 pub use post_process::{
     aces_filmic_safe, sanitize_hdr_channel, PostProcessConfig, PostProcessError,
