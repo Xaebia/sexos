@@ -5403,6 +5403,13 @@ pub extern "C" fn _start() -> ! {
     // or dropped connection shows whether the stack or the link was the bottleneck.
     let mut engine_report_at=0u64;let mut engine_last=(0u64,0u64);let mut link_tx_full=0u64;
     loop {
+        // One read per turn, including turns that start after an IRQ wait. Mark
+        // the completed waits before acknowledging either device or draining a ring.
+        if net_irq.armed || wifi_irq.armed {
+            let bits=sex_pdx::device::irq_take();
+            if net_irq.took(bits){if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){d.acknowledge_interrupts();}}
+            if wifi_irq.took(bits){if let Some(w)=wifi.as_mut(){w.acknowledge_interrupts();}}
+        }
         let now=sex_pdx::get_ticks();
         if restriction.pending()||now.saturating_sub(last_restriction_poll)>=1000 {
             last_restriction_poll=now;
@@ -5493,13 +5500,6 @@ pub extern "C" fn _start() -> ! {
                 _=>false,
             };
             sex_pdx::serial_record!("[sexnet.wifi.transport] up=0 reason=link_down wired={}",wired as u8);
-        }
-        // Take pending interrupt bits once for both wired NIC (SLOT_NIC) and Wi-Fi (SLOT_WIFI),
-        // acknowledging each device's causes before draining its ring.
-        if net_irq.armed || wifi_irq.armed {
-            let bits=sex_pdx::device::irq_take();
-            if net_irq.took(bits){if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){d.acknowledge_interrupts();}}
-            if wifi_irq.took(bits){if let Some(w)=wifi.as_mut(){w.acknowledge_interrupts();}}
         }
         if net_irq.armed {
             if !ethernet.as_ref().is_some_and(|l|l.active()&&l.has_irq()){
@@ -5711,8 +5711,7 @@ pub extern "C" fn _start() -> ! {
                     // an IPC message or the transport's next timer granule.
                     if net_irq.armed&&!wifi_transport&&!restriction.pending()&&!preparing&&!reply_pending&&!seed.busy(){
                         sex_pdx::sys_wait_self_ticks(irq_wait::QUIET_TICKS).expect("BOOT_SELF_WAIT_AUTHORITY");
-                        let bits=sex_pdx::device::irq_take();net_irq.slept(bits);
-                        if net_irq.took(bits){if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){d.acknowledge_interrupts();}}
+                        net_irq.mark_wait_returned();
                         continue;
                     }
                     // Wi-Fi link up: sleep 64 ticks when idle (woken immediately by MSI-X/MSI
@@ -5728,18 +5727,14 @@ pub extern "C" fn _start() -> ! {
                         };
                         if let Some(ticks) = sleep_ticks {
                             sex_pdx::sys_wait_self_ticks(ticks).expect("BOOT_SELF_WAIT_AUTHORITY");
-                            if wifi_irq.armed || net_irq.armed {
-                                let bits=sex_pdx::device::irq_take();
-                                wifi_irq.slept(bits);
-                                if wifi_irq.took(bits){if let Some(w)=wifi.as_mut(){w.acknowledge_interrupts();}}
-                                if net_irq.took(bits){if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){d.acknowledge_interrupts();}}
-                            }
+                            net_irq.mark_wait_returned();
+                            wifi_irq.mark_wait_returned();
                             wifi::note_sleep(ticks);
                             continue;
                         }
                     }
-                    // Existing try-listen yields once; then bounded own-task
-                    // wait retains IPC publication and guarantees a later poll.
+                    // The bounded own-task wait retains IPC publication and
+                    // guarantees a later poll when the device has no usable IRQ.
                     let before=sex_pdx::get_ticks();
                     sex_pdx::sys_wait_self_ticks(2).expect("BOOT_SELF_WAIT_AUTHORITY");
                     let after=sex_pdx::get_ticks();timed_waits=timed_waits.saturating_add(1);
