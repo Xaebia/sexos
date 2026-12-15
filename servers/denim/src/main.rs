@@ -94,11 +94,16 @@ const RECALL_BATCH: usize = 1024;
 
 /// How a round goes at `pressure`: ticks to the next, pages the hand scans, most pages
 /// it takes out, and the passes a page must stay cold.
-fn pace(pressure: u64, recalling: bool) -> (u64, usize, usize, u8) {
+fn pace(pressure: u64, recalling: bool, holding_pages: bool) -> (u64, usize, usize, u8) {
     if pressure >= m::PRESSURE_CRITICAL { (50, 262144, 16384, 1) }
     else if pressure >= m::PRESSURE_LOW { (200, 262144, 8192, COLD) }
     else if EAGER { (500, 65536, 4096, COLD) }
-    else { (if recalling { 250 } else { 2000 }, 16384, 0, COLD) }
+    else {
+        // Keep aging pages when the store is empty, with a smaller scan budget.
+        // Runs with packed pages still get the full scan for reclaim and cleanup.
+        let scan = if holding_pages { 16384 } else { 4096 };
+        (if recalling { 250 } else { 2000 }, scan, 0, COLD)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -428,7 +433,8 @@ pub extern "C" fn _start() -> ! {
             most_free = most_free.max(free);
             // Roomy: twice the kernel's low mark free, after a batch comes back.
             let roomy = !EAGER && pressure == m::PRESSURE_NORMAL && free > 2 * (most_free / 8).max(8192) + RECALL_BATCH as u64;
-            let (ticks, scan, mut take, cold) = pace(pressure, roomy && denim.store.pages_out > 0);
+            let holding_pages = denim.store.pages_out > 0;
+            let (ticks, scan, mut take, cold) = pace(pressure, roomy && holding_pages, holding_pages);
             // The clock hand: on from where the last round stopped, across the rows.
             let mut calls = 0;
             while calls < scan / 64 + targets.len() {
