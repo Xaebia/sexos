@@ -1472,10 +1472,10 @@ pub extern "C" fn _start() -> ! {
 
         // The laptop touchpad, when one was found. Its interrupt bit is taken even when
         // the outboxes are full, so it cannot keep the wait below from sleeping.
-        touchpad::fallback_scan(sex_pdx::get_ticks());
+        touchpad::fallback_scan();
         touchpad::take_interrupt();
         if pointer_outbox.available() > 0 && keyboard_outbox.available() >= 20 {
-            touchpad::poll(sex_pdx::get_ticks(), |o| match o {
+            touchpad::poll(|o| match o {
                 touchpad::Out::Pointer(words) => { let _ = input_arrival.pointer(&mut pointer_outbox, &words); }
                 touchpad::Out::Chord(usage, modifiers) => unsafe {
                     static mut PAD_KEYS: u64 = 0;

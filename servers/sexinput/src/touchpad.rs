@@ -207,10 +207,10 @@ fn open(f: &Found) -> Result<Pad, &'static str> {
 
 /// Safe one-time fallback scan across leased Serial IO I2C controllers if ACPI did not
 /// deliver a working `Found` message within the boot window.
-pub fn fallback_scan(now: u64) {
-    if now < 5000 { return; }
+pub fn fallback_scan() {
     unsafe {
         if (*core::ptr::addr_of!(PAD)).is_some() || *core::ptr::addr_of!(FALLBACK_SCANNED) { return; }
+        if sex_pdx::get_ticks() < 5000 { return; }
         *core::ptr::addr_of_mut!(FALLBACK_SCANNED) = true;
     }
     for (slot, lease) in leased_serial_io() {
@@ -338,12 +338,12 @@ pub fn device_sleep(asleep: bool, now: u64) {
     serial_println!("[sexinput.touchpad.power] asleep={} ok={}", asleep as u8, ok as u8);
 }
 
-/// Reads the pad when its line fired or a timed read is due. Calls `out` for each
-/// resulting event.
-pub fn poll(now: u64, mut out: impl FnMut(Out)) {
-    take_interrupt();
+/// Reads the pad after Input takes the pending interrupt, or when a timed read
+/// is due. Calls `out` for each resulting event.
+pub fn poll(mut out: impl FnMut(Out)) {
     let Some(p) = (unsafe { (*core::ptr::addr_of_mut!(PAD)).as_mut() }) else { return };
     if p.asleep { p.fired = false; return; }
+    let now = sex_pdx::get_ticks();
     let fired = core::mem::take(&mut p.fired);
     p.next_poll = p.pace.next_read();
     if !core::mem::take(&mut p.again) && !p.pace.due(now, fired) { return; }
@@ -421,11 +421,11 @@ pub fn poll(now: u64, mut out: impl FnMut(Out)) {
     p.next_poll = p.pace.next_read();
 }
 
-/// How long Input may sleep: `bound`, or until the touchpad's next timed read (a poll,
-/// or the line's check read). The line's interrupt wakes Input by itself.
+/// How long Input may sleep. An awake polled pad supplies the quiet deadline.
+/// The watchdog still bounds waits with a routed line, an asleep pad or no pad.
 pub fn wait_bound(now: u64, bound: u64) -> u64 {
     match unsafe { (*core::ptr::addr_of!(PAD)).as_ref() } {
-        Some(p) => p.next_poll.saturating_sub(now).clamp(1, bound.max(1)),
-        None => bound,
+        Some(p) if !p.asleep => p.pace.wait_ticks(now, p.next_poll, bound),
+        _ => bound,
     }
 }

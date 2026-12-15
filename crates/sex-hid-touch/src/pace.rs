@@ -150,6 +150,16 @@ impl Pace {
 
     /// The tick of the next timed read (a poll, or the line's check).
     pub fn next_read(&self) -> u64 { self.next }
+
+    /// Bound the service's idle wait while this pad is awake. A polled pad's
+    /// own deadline is already at most `IDLE_TICKS` away.
+    pub fn wait_ticks(&self, now: u64, next_poll: u64, watchdog: u64) -> u64 {
+        let limit = match self.mode {
+            Mode::Poll => watchdog.max(IDLE_TICKS),
+            Mode::Line { .. } => watchdog.max(1),
+        };
+        next_poll.saturating_sub(now).clamp(1, limit)
+    }
 }
 
 #[cfg(test)]
@@ -172,6 +182,21 @@ mod tests {
         assert_eq!(p.next_read(), 5050 + ACTIVE_TICKS);
         // A fired bit means nothing to a polled pad.
         assert!(!p.due(5051, true));
+    }
+
+    #[test]
+    fn timed_wait_reaches_the_polled_deadline_in_one_turn() {
+        let mut p = Pace::polling();
+        p.after(5000, Read::Empty);
+        assert_eq!(p.wait_ticks(5000, p.next_read(), 32), 50);
+        assert_eq!(p.wait_ticks(5020, p.next_read(), 32), 30);
+        p.after(5050, Read::Report { touch: true });
+        assert_eq!(p.wait_ticks(5050, p.next_read(), 32), 8);
+        assert_eq!(p.wait_ticks(5060, p.next_read(), 32), 1);
+
+        let line = Pace::line(true, 5000);
+        assert_eq!(line.wait_ticks(5000, line.next_read(), 32), 32);
+        assert_eq!(line.wait_ticks(5000, 5000, 32), 1);
     }
 
     #[test]
