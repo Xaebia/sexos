@@ -29,6 +29,8 @@ pub struct NetIrq {
     bits: u64,
     /// The last quiet sleep ended by its deadline, not by the interrupt.
     timed_out: bool,
+    /// The next interrupt read also accounts for the completed wait.
+    wait_returned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,10 +40,12 @@ impl NetIrq {
     pub fn may_arm(&self) -> bool { !self.armed && !self.gave_up }
     #[allow(dead_code)]
     pub fn armed(&mut self) { self.armed_bits(u64::MAX); }
-    pub fn armed_bits(&mut self, bits: u64) { self.armed = true; self.bits = bits; self.timed_out = false; }
+    pub fn armed_bits(&mut self, bits: u64) { self.armed = true; self.bits = bits; self.timed_out = false; self.wait_returned = false; }
+    pub fn mark_wait_returned(&mut self) { self.wait_returned = self.armed; }
     /// The service's interrupt bits were taken; true when the card's causes must be
     /// acknowledged before the ring is drained.
     pub fn took(&mut self, bits: u64) -> bool {
+        if core::mem::take(&mut self.wait_returned) { self.slept(bits); }
         if !self.armed || (bits & self.bits) == 0 { return false; }
         self.wakes = self.wakes.saturating_add(1);
         self.timed_out = false;

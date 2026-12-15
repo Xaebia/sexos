@@ -20,3 +20,23 @@ use irq_wait::{NetIrq,Verdict,SILENT_LIMIT};
 #[test]fn a_sleep_ended_by_the_interrupt_is_not_a_miss(){
  let mut n=NetIrq::default();n.armed();n.slept(1);assert_eq!(n.received(),Verdict::Keep);assert_eq!(n.missed,0);
 }
+
+#[test]
+fn one_read_accounts_for_each_devices_wait_and_interrupt_bits() {
+    let mut wired = NetIrq::default();
+    let mut wifi = NetIrq::default();
+    wired.armed_bits(1);
+    wifi.armed_bits(2);
+    wired.mark_wait_returned();
+    wifi.mark_wait_returned();
+
+    assert!(!wired.took(2));
+    assert!(wifi.took(2));
+    assert_eq!(wired.received(), Verdict::Keep);
+    assert_eq!(wifi.received(), Verdict::Keep);
+    assert_eq!((wired.missed, wifi.missed, wifi.wakes), (1, 0, 1));
+
+    assert!(!wired.took(0));
+    assert_eq!(wired.received(), Verdict::Keep);
+    assert_eq!(wired.missed, 1);
+}
