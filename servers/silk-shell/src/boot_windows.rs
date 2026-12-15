@@ -82,6 +82,7 @@ unsafe fn poll_tether(now: u64) {
 /// its first frame is in the saved theme, and once no other start holds the program
 /// store (a restored session's programs take turns with it).
 pub(super) unsafe fn poll() {
+    if !SPINDLE_PENDING && !TETHER_PENDING { return; }
     let now = sex_pdx::get_ticks();
     poll_tether(now);
     if !SPINDLE_PENDING || crate::lock::locked() || !crate::config_watch::current() { return; }

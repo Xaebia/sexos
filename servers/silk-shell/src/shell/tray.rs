@@ -72,9 +72,8 @@ static mut TRAY_WIFI_LOST: u8 = 0;
 /// due, or while program tray items or cards are up: nothing else may wake it, a lost
 /// answer is only noticed by `tray_tick`, and an ended program's item by its poll.
 pub unsafe fn tray_wake() -> Option<u64> {
-    let now = sex_pdx::get_ticks();
-    if let Some(t) = TRAY_WIFI_ASKED { return Some((t + 5_000).saturating_sub(now).clamp(1, 1_000)); }
-    if TRAY_WIFI_DUE { return Some(TRAY_WIFI_RETRY.saturating_sub(now).clamp(1, 1_000)); }
+    if let Some(t) = TRAY_WIFI_ASKED { return Some((t + 5_000).saturating_sub(sex_pdx::get_ticks()).clamp(1, 1_000)); }
+    if TRAY_WIFI_DUE { return Some(TRAY_WIFI_RETRY.saturating_sub(sex_pdx::get_ticks()).clamp(1, 1_000)); }
     [tray_items_glue::wake(), weather_glue::wake(), layout_plugin_glue::wake(), wifi_popover_glue::wake(), space_slide_glue::wake(), hot_corners_glue::wake()].into_iter().flatten().min()
 }
 /// A volume or mute click made while another answer was owed to Shell: sent once that
@@ -140,11 +139,12 @@ unsafe fn tray_ask_wifi() {
 }
 /// Every 30 s, and every 2 s while a tray menu shows.
 pub(crate) unsafe fn tray_tick() {
-    let lost = MEDIA_ASKS.expire(sex_pdx::get_ticks());
+    let now = sex_pdx::get_ticks();
+    let lost = MEDIA_ASKS.expire(now);
     if lost != 0 { sex_pdx::serial_record!("[shell.media.lost] asks={}", lost); }
     // Another answer filled Shell's one reply slot and sexnet's was dropped: ask again
     // now rather than at the next 30 s look.
-    if TRAY_WIFI_ASKED.is_some_and(|t| sex_pdx::get_ticks().saturating_sub(t) >= 5_000) {
+    if TRAY_WIFI_ASKED.is_some_and(|t| now.saturating_sub(t) >= 5_000) {
         TRAY_WIFI_ASKED = None; TRAY_WIFI_LOST = TRAY_WIFI_LOST.saturating_add(1); TRAY_WIFI_DUE = TRAY_WIFI_LOST < 3;
         sex_pdx::serial_record!("[shell.tray.wifi.lost] count={}", TRAY_WIFI_LOST);
         tray_ask_wifi();
@@ -152,10 +152,10 @@ pub(crate) unsafe fn tray_tick() {
     // A look put off while Bell or network time owed Shell an answer, or refused.
     if TRAY_WIFI_DUE { tray_ask_wifi(); }
     // The first look waits for boot to settle (Bell, sexnet and the bar up).
-    if TRAY_REFRESHED.is_none() && sex_pdx::get_ticks() < 8_000 { return; }
+    if TRAY_REFRESHED.is_none() && now < 8_000 { return; }
     tray_send_owed();
     let every = if TRAY_VIEW.menu == sex_pdx::tray::Menu::None { 30_000 } else { 2_000 };
-    if TRAY_REFRESHED.map_or(true, |t| sex_pdx::get_ticks().saturating_sub(t) >= every) { tray_refresh(); }
+    if TRAY_REFRESHED.map_or(true, |t| now.saturating_sub(t) >= every) { tray_refresh(); }
 }
 unsafe fn tray_volume(word: u64) {
     use sex_pdx::sound_mixer as mixer;
