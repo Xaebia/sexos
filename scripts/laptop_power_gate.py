@@ -120,7 +120,10 @@ def main():
   sensors=g['wait'](r'\[sexacpi\.sensors\] battery=50 charging=0 minutes=120 health=96 ac=0 lid=1 temp_dk=3182 crit_dk=3732 brightness=\d+ critical=0')
   # The brightness-up key, as firmware Notify: it used to stop the interpreter.
   g['wait'](r'\[sexacpi\.notify\] path=\\_SB\.PCI0\.GFX0\.DD1F value=0x86 kind=backlight')
-  g['wait'](r'\[sexacpi\.backlight\.set\] level=60 by=key bcm=1 bqc=60')
+  route=g['wait'](r'\[sexacpi\.hotkey\.brightness\] up=1 input_status=(\d+)')[1]
+  source='desktop' if route=='0' else 'key'
+  if source=='desktop':g['wait'](r'\[shell\.laptop\.command\] what=brightness_up ok=1')
+  g['wait'](rf'\[sexacpi\.backlight\.set\] level=60 by={source} bcm=1 bqc=60')
   g['wait'](r'\[display\.panel\.battery\] text=50%  2:00 left width=\d+')
   # BOOT turned on the link power states both ends offer (QEMU's ports offer L0s).
   aspm=g['wait'](r'\[pci\.aspm\] link=00:[0-9a-f]{2}\.0->01:00\.0 id=1b36:0010 support=l0s before=none after=l0s l12_threshold_us=0 skip=none lnkctl=(\d+)/(\d+)')
