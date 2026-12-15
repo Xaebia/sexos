@@ -269,15 +269,19 @@ impl Denim {
     }
 
     /// Scans 64 heap pages of `target` from `first`, taking out up to `take` cold ones.
-    /// The next page to scan, or None once the run's heap (or the run) ends.
-    fn scan(&mut self, target: u32, first: u64, take: &mut usize, cold: u8) -> Option<u64> {
+    /// Returns the next page and whether the kernel found no eligible run.
+    fn scan(&mut self, target: u32, first: u64, take: &mut usize, cold: u8) -> (Option<u64>, bool) {
         let r = d::call(d::SCAN, target, first, 0, 0);
         // DENIED: the run ended (or another began). RETRY is only a busy table: keep what is held.
-        if r[0] != d::OK { if r[0] == d::DENIED { self.forget(target); } return None; }
+        if r[0] != d::OK {
+            let absent = r[0] == d::DENIED;
+            if absent { self.forget(target); }
+            return (None, absent);
+        }
         let (mut grown, run, base) = ((r[3] & 0xFFFF_FFFF) as usize, (r[3] >> 32) as u32, r[4]);
         if self.run(target).is_some_and(|s| s.run != run || s.base != base) { self.forget(target); }
         if self.run(target).is_none() {
-            if self.runs.try_reserve(1).is_err() { return None; }
+            if self.runs.try_reserve(1).is_err() { return (None, false); }
             self.runs.push(Run { target, run, base, cold: Vec::new(), held: Vec::new(), out: 0 });
         }
         let mut chosen = [0usize; 64];
@@ -289,7 +293,7 @@ impl Denim {
                 // the rest of this run alone for now.
                 if state.cold.try_reserve(grown - state.cold.len()).is_err() || state.held.try_reserve(grown - state.held.len()).is_err() {
                     grown = state.cold.len().min(state.held.len());
-                    if first as usize >= grown { return None; }
+                    if first as usize >= grown { return (None, false); }
                 } else { state.cold.resize(grown, 0); state.held.resize(grown, EMPTY); }
             }
             for bit in 0..64usize {
@@ -302,7 +306,7 @@ impl Denim {
         }
         for &i in &chosen[..n] { if self.page_out(target, base, i) { *take -= 1; } }
         let next = first + 64;
-        if next as usize >= grown { None } else { Some(next) }
+        (((next as usize) < grown).then_some(next), false)
     }
 
     fn page_out(&mut self, target: u32, base: u64, i: usize) -> bool {
@@ -409,6 +413,7 @@ pub extern "C" fn _start() -> ! {
     // The most free memory seen, to judge "roomy" as the kernel judges pressure.
     let mut most_free = 0u64;
     let mut shown = (0u64, 0u64, 0u64);
+    let mut reported_quiet_skips = false;
     loop {
         while let Some(msg) = sex_pdx::pdx_try_listen_raw(0) {
             if msg.caller_pd != 0 { continue; }
@@ -430,13 +435,28 @@ pub extern "C" fn _start() -> ! {
             let roomy = !EAGER && pressure == m::PRESSURE_NORMAL && free > 2 * (most_free / 8).max(8192) + RECALL_BATCH as u64;
             let (ticks, scan, mut take, cold) = pace(pressure, roomy && denim.store.pages_out > 0);
             // The clock hand: on from where the last round stopped, across the rows.
-            let mut calls = 0;
-            while calls < scan / 64 + targets.len() {
-                calls += 1;
-                match denim.scan(targets[hand], hand_first, &mut take, cold) {
+            let quiet = !EAGER && pressure == m::PRESSURE_NORMAL && denim.store.pages_out == 0;
+            let mut absent = [false; sex_pdx::app_catalog::INCARNATIONS.len()];
+            let mut skipped = 0;
+            for _ in 0..scan / 64 + targets.len() {
+                // An absent row still costs one logical step of the clock hand.
+                // Live rows keep their previous scan budget, and a busy row retries.
+                let next_first = if quiet && absent[hand] {
+                    skipped += 1;
+                    None
+                } else {
+                    let (next, denied) = denim.scan(targets[hand], hand_first, &mut take, cold);
+                    if quiet { absent[hand] = denied; }
+                    next
+                };
+                match next_first {
                     Some(first) => hand_first = first,
                     None => { hand = (hand + 1) % targets.len(); hand_first = 0; }
                 }
+            }
+            if skipped > 0 && !reported_quiet_skips {
+                serial_println!("[denim.scan.quiet] skipped_absent={}", skipped);
+                reported_quiet_skips = true;
             }
             if roomy && denim.store.pages_out > 0 {
                 let mut left = RECALL_BATCH;
