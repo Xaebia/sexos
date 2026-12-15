@@ -58,7 +58,8 @@ fn look(p: &Port) -> (slot::Look, u16, u16) {
     let word = d.read_u32(p.cap + pcie::SLOT_CONTROL);
     let (control, status) = (word as u16, (word >> 16) as u16);
     let present = status & pcie::status::PRESENT != 0;
-    let link = if p.link_reporting { half(d, p.cap + pcie::LINK_STATUS) & pcie::LINK_ACTIVE != 0 } else { present };
+    // Every slot transition handles absence before consulting the link.
+    let link = present && (!p.link_reporting || half(d, p.cap + pcie::LINK_STATUS) & pcie::LINK_ACTIVE != 0);
     let powered = !p.slot.power_controller || control & pcie::control::POWER_OFF == 0;
     (slot::Look { present, link, button: status & pcie::status::BUTTON != 0, powered }, control, status)
 }
