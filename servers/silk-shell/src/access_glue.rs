@@ -34,7 +34,7 @@ pub unsafe fn key(code: u8, value: u64) -> bool {
 pub unsafe fn poll() {
     let mut events = access::Events::new();
     let access = &mut *core::ptr::addr_of_mut!(ACCESS);
-    if access.poll(sex_pdx::get_ticks(), &mut events) { replay(&events); }
+    if access.slow && access.poll(sex_pdx::get_ticks(), &mut events) { replay(&events); }
     if VIEW_OWED {
         let change = access::Change::View { zoom: access.zoom, filter: access.filter };
         VIEW_OWED = carry_out(change) != 0;

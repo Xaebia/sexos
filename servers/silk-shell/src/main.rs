@@ -547,7 +547,9 @@ pub extern "C" fn _start() -> ! {
         restricted_pool::recover();
         restricted_routes::poll();
         recorder_idle_poll();
-        unsafe {DESKTOP_RECORDING.poll(sex_pdx::get_ticks());}
+        if sex_pdx::desktop_recording::ENABLED {
+            unsafe { DESKTOP_RECORDING.poll(sex_pdx::get_ticks()); }
+        }
         unsafe { program_rebirth_poll(); launch_poll(); }
         unsafe { session::save(); }
         unsafe { record_spawn_poll(); }
