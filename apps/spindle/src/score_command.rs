@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `score [boot|mem|idle|power|frame|syscalls|launch NAME TAG|all]`: the x17 scoreboard's numbers, one
+//! `score [boot|mem|idle|power|frame|syscalls [PD]|launch NAME TAG|all]`: the x17 scoreboard's numbers, one
 //! machine-readable `score KIND key=value ...` line each, for `tools/bench/x17/run_sexos.py`
 //! (which drives this over the tether) and for the person reading along.
 //!
@@ -172,13 +172,16 @@ fn snapshot_domain_syscalls() -> (u32, u64, [(u32, u64); MAX_TRACKED_DOMAINS], u
     (domains, total, rows, len)
 }
 
+fn domain_rate(prev: &[(u32, u64)], pd: u32, after: u64, dt_ms: u64) -> u64 {
+    let before = prev.iter().find(|&&(p, _)| p == pd).map_or(0, |&(_, v)| v);
+    after.saturating_sub(before).saturating_mul(1_000) / dt_ms.max(1)
+}
+
 fn top_five_rates(prev: &[(u32, u64)], cur: &[(u32, u64)], dt_ms: u64) -> ([(u32, u64); 5], usize) {
     let mut top = [(0u32, 0u64); 5];
     let mut count = 0usize;
-    let dt = dt_ms.max(1);
     for &(pd, after) in cur {
-        let before = prev.iter().find(|&&(p, _)| p == pd).map_or(0, |&(_, v)| v);
-        let rate = after.saturating_sub(before).saturating_mul(1_000) / dt;
+        let rate = domain_rate(prev, pd, after, dt_ms);
         if rate == 0 { continue; }
         let mut pos = count;
         while pos > 0 && top[pos - 1].1 < rate {
@@ -195,7 +198,7 @@ fn top_five_rates(prev: &[(u32, u64)], cur: &[(u32, u64)], dt_ms: u64) -> ([(u32
 
 /// Measures a plain `total_syscalls` delta between consecutive `score syscalls` calls
 /// (no internal wait loop that could spin when IPC is queued), plus the top-5 domains.
-fn syscalls(sb: &mut Scrollback) {
+fn syscalls(sb: &mut Scrollback, tracked: Option<u32>) {
     let now = sex_pdx::get_ticks();
     let (domains, total, rows, len) = snapshot_domain_syscalls();
     let prev = unsafe {
@@ -219,6 +222,15 @@ fn syscalls(sb: &mut Scrollback) {
                 let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
                 let name = core::str::from_utf8(name).ok().filter(|name| !name.is_empty()).unwrap_or("-");
                 say!(sb, "  pd{} {} syscalls_per_s={}", pd, name, rate);
+            }
+            if let Some(pd) = tracked {
+                match rows[..len].iter().find(|&&(id, _)| id == pd) {
+                    Some(&(_, after)) => {
+                        let rate = domain_rate(&p.rows[..p.len], pd, after, dt_ms);
+                        say!(sb, "score syscalls tracked_pd={} syscalls_per_s={}", pd, rate);
+                    }
+                    None => say!(sb, "score syscalls tracked_pd={} unavailable", pd),
+                }
             }
         }
     }
@@ -293,14 +305,27 @@ pub fn command(args: &[u8], sb: &mut Scrollback) {
         b"idle" => idle(sb),
         b"power" => power(sb),
         b"frame" => frame(sb),
-        b"syscalls" => syscalls(sb),
+        b"syscalls" => {
+            let rest = rest.trim_ascii();
+            if rest.is_empty() {
+                syscalls(sb, None);
+            } else if let Some(pd) = core::str::from_utf8(rest)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&pd| pd != 0)
+            {
+                syscalls(sb, Some(pd));
+            } else {
+                sb.push(b"Usage: score syscalls [PD]");
+            }
+        }
         b"launch" => launch(rest, crate::sweep_command::calibrate_khz(), sb),
         b"" | b"all" => {
             let khz = crate::sweep_command::calibrate_khz();
-            boot(khz, sb); mem(sb); idle(sb); power(sb); frame(sb); syscalls(sb);
+            boot(khz, sb); mem(sb); idle(sb); power(sb); frame(sb); syscalls(sb, None);
         }
         _ => {
-            sb.push(b"Usage: score [all|boot|mem|idle|power|frame|syscalls|launch NAME TAG]");
+            sb.push(b"Usage: score [all|boot|mem|idle|power|frame|syscalls [PD]|launch NAME TAG]");
             sb.push(b"  the x17 scoreboard's numbers (tools/bench/x17), one 'score ...' line each");
         }
     }
@@ -329,5 +354,6 @@ mod tests {
         let (top, n) = top_five_rates(&prev, &cur, 10_000);
         assert_eq!(n, 5);
         assert_eq!(top, [(3, 5000), (5, 3000), (1, 1000), (2, 200), (4, 100)]);
+        assert_eq!(domain_rate(&prev, 6, 1500, 10_000), 100);
     }
 }
