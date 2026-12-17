@@ -15,7 +15,8 @@
 use sex_pdx::nvidia_gpu::{ring_v3 as ring, v3, GPU_PD, SWEEP_SLOT};
 
 /// Fixture bind window of the GPU service (nvk_v3_fixture.rs BIND_VA).
-const BIND_VA: u64 = 0x0070_0000;
+/// Start of NVK's client range (device facts selector 13) in the program VAS.
+const BIND_VA: u64 = 0x1_2000_0000;
 const TARGET: u64 = 0x800;
 const WORD: u32 = 0x5ec0_0001;
 const PUSH_3D: u64 = 0x100;
@@ -63,9 +64,10 @@ pub extern "C" fn _start() -> ! {
     let started = sex_pdx::get_ticks();
     let me = sex_pdx::app_lifecycle::catalog(sex_pdx::app_lifecycle::SELF_CATALOG_SLOT).map(|i| i.target_pd).unwrap_or(0);
     let epoch = call(v3::Call::Open).unwrap_or_else(|e| stop("open", e));
-    let mut contexts = [(0u64, 0u64, 0u64); 2];
+    let mut contexts = [(0u64, 0u64, 0u64); 3];
     let mut three_d = false;
-    for (k, engines) in [QUEUE_3D, v3::ENGINE_BIND].into_iter().enumerate() {
+    // Queue, bind, and a copy-only upload context (Mesa makes the same set).
+    for (k, engines) in [QUEUE_3D, v3::ENGINE_BIND, v3::ENGINE_COPY].into_iter().enumerate() {
         // The fixture channel offers compute only; a program channel all engines.
         let token = match call(v3::Call::CtxCreate { epoch, engines }) {
             Ok(token) => { three_d |= engines == QUEUE_3D; token }
@@ -138,8 +140,12 @@ pub extern "C" fn _start() -> ! {
     let seal = |point: u64| ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
     let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [BIND_VA, object, 0, 4096, 0, 0, 0] };
     if let Err(e) = run(1, &[bind, seal(1)], 1) { stop("bind", e); }
+    // The upload context seals point 1 (its own release word); the queue
+    // context's batch waits for it on the GPU before running.
+    if let Err(e) = run(2, &[seal(1)], 1) { stop("upload", e); }
+    let wait = ring::Record { op: ring::OP_WAIT, flags: 0, w: [contexts[2].0, 1, 0, 0, 0, 0, 0] };
     let exec = ring::Record { op: ring::OP_EXEC, flags: 0, w: [BIND_VA, (push.len() * 4) as u64, 0, 0, 0, 0, 0] };
-    if let Err(e) = run(0, &[exec, seal(1)], 1) { stop("exec", e); }
+    if let Err(e) = run(0, &[wait, exec, seal(1)], 1) { stop("exec", e); }
     if three_d {
         let exec_3d = ring::Record { op: ring::OP_EXEC, flags: 0,
             w: [BIND_VA + PUSH_3D, (push_3d.len() * 4) as u64, 0, 0, 0, 0, 0] };

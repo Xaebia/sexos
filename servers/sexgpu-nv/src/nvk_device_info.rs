@@ -19,7 +19,8 @@ const WRITING: u64 = u64::MAX;
 const PAGE_SIZE: u64 = 4096;
 
 // Mesa nvkmd engine bits (nvkmd.h): copy, 2D, 3D, M2MF, compute.
-const ENGINES_HARDWARE: u64 = 1 | 2 | 4 | 8 | 16;
+/// The queue engines plus BIND (contexts that only map memory).
+const ENGINES_HARDWARE: u64 = 1 | 2 | 4 | 8 | 16 | 32;
 const SYNC_TIMELINE: u64 = 1;
 const PCI_DISCRETE: u64 = 1;
 /// GPU address ranges in bytes (NVK_V3.md): usable, then capture/replay.

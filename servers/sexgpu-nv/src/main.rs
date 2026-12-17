@@ -142,8 +142,10 @@ mod nvk_v2_r535;
 mod nvk_v2_startup_batch;
 #[cfg(feature = "nvk-submit-service")]
 mod nvk_submit;
-#[cfg(any(feature = "nvk-v3-fixture", feature = "nvk-program-service"))]
+#[cfg(feature = "nvk-v3-fixture")]
 mod nvk_v3_fixture;
+#[cfg(feature = "nvk-program-service")]
+mod nvk_program_service;
 #[cfg(feature = "diagnostic-nvk-program-channels")]
 mod program_channel;
 #[cfg(any(feature = "gpu-clean-release", feature = "nvk-resource-v2-plan", feature = "diagnostic-vram-alloc", feature = "diagnostic-vram-memlist", feature = "diagnostic-gsp-reload", feature = "diagnostic-sysmem-copy", feature = "diagnostic-compute-admission", feature = "diagnostic-compute-gr-child", feature = "diagnostic-compute-gr-fresh-c56f", feature = "diagnostic-hdmi-prepare", feature = "diagnostic-hdmi-scdc-readback", feature = "diagnostic-hdmi-i2c-402c-ports", feature = "diagnostic-hdmi-i2c-402c-read"))]

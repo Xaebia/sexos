@@ -151,17 +151,25 @@ pub(super) fn proof(
     #[cfg(feature = "nvk-program-service")]
     {
         graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(LABEL, "b_vtd", error));
-        let tables = super::nvk_v3_fixture::Tables {
-            local: b.image.local_extent(), root: b.image.levels()[0].physical,
+        // Directory and table pages for program 1's client range: 2 MiB of
+        // local VRAM (512 pages = 1 GiB of 4 KiB mappings).
+        let pool = golden.reserve_child_buffer(2 << 20, 64 << 10)
+            .unwrap_or_else(|error| stop(LABEL, "table_pool", error));
+        let extent = pool.extent();
+        let vas = super::nvk_program_service::Vas {
+            root: b.image.levels()[0].physical, pd1: b.image.levels()[2].physical,
+            pool: extent.addr..extent.end(),
         };
         let channel = unsafe { b.owner.into_v3_channel(
             bar0, chip, &b.vas, &b.reservation, &b.route, b.object, b.token) }
             .unwrap_or_else(|error| stop(LABEL, "b_v3_channel", error));
+        let epoch = sex_pdx::crash_log::self_epoch()
+            .unwrap_or_else(|_| stop(LABEL, "epoch", Error::Gsp("no service epoch")));
         log!("{} phase=b_serving slot={} chid={} engines={:#x} (copy,2d,3d,m2mf,compute)",
             LABEL, slot_b.index(), slot_b.chid(), PROGRAM_ENGINES);
-        let service = super::nvk_v3_fixture::Service::new(channel, 1, tables, PROGRAM_ENGINES);
-        core::hint::black_box((&tree_b, &tables_b));
-        super::nvk_v3_fixture::serve(service, session, bar0, &mut clock)
+        let service = super::nvk_program_service::Service::new(channel, epoch, vas, PROGRAM_ENGINES);
+        core::hint::black_box((&tree_b, &tables_b, &pool));
+        super::nvk_program_service::serve(service, session, bar0, &mut clock)
     }
     // The 3D engine on program 1's own channel (the queue's C797 object).
     control(&mut b, session, bar0, &mut clock, chip, Kind::Graphics);

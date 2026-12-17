@@ -792,6 +792,8 @@ const V3_SLOT_OFFSET: usize = PUSH_OFFSET + PAGE / 2;
 const V3_SLOT_BYTES: usize = 64;
 const V3_SLOTS: u32 = (PAGE / 2 / V3_SLOT_BYTES) as u32;
 const V3_RING_ENTRIES: u32 = 512;
+/// Hardware lanes (release words) one v3 channel offers.
+pub const V3_LANES: usize = 4;
 
 /// The fixture's channel driven by NVK v3 rings: GPFIFO entries are
 /// appended after the first launch, service methods go in slots in the push
@@ -821,7 +823,7 @@ impl<'a> V3FixtureChannel<'a> {
             return Err(Error::Gsp("v3 program channel is not fresh"));
         }
         let mut channel = Self { command, userd, base, put: 0, published: 0, fixture_push: false };
-        channel.write_word(V3_RELEASE_OFFSET, 0);
+        for lane in 0..V3_LANES { channel.write_word(V3_RELEASE_OFFSET + lane * 8, 0); }
         Ok(channel)
     }
 }
@@ -834,6 +836,19 @@ impl V3FixtureChannel<'_> {
     }
 
     pub fn release_va(&self) -> u64 { self.base + V3_RELEASE_OFFSET as u64 }
+
+    /// Release word of hardware lane `lane` (several contexts sharing this
+    /// channel each keep their own word, 8 bytes apart in the fence page).
+    pub fn lane_release_va(&self, lane: usize) -> Option<u64> {
+        (lane < V3_LANES).then(|| self.release_va() + lane as u64 * 8)
+    }
+
+    pub fn lane_release_word(&self, lane: usize) -> Option<u32> {
+        if lane >= V3_LANES { return None; }
+        let word = read_owned_word(&self.command, V3_RELEASE_OFFSET + lane * 8);
+        fence(Ordering::Acquire);
+        Some(word)
+    }
 
     pub fn release_word(&self) -> u32 {
         let word = read_owned_word(&self.command, V3_RELEASE_OFFSET);
