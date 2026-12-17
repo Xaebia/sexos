@@ -167,6 +167,12 @@ pub unsafe fn poll() {
     if !crate::program_start_own(packed) {
         return;
     }
+    // Grant default `+net` for network startup apps (e.g. `tether`), matching Spotlight.
+    // `program_start_own` sets `PROGRAM_OWN_LAUNCH`, so per-app overrides in
+    // `/system/app-permissions.cfg` still take precedence when Files replies.
+    if crate::spotlight_glue::program_needs_network(name) {
+        crate::PROGRAM_NETWORK = true;
+    }
     sex_pdx::serial_record!("[shell.startup.run] program={}", name);
     NEXT += 1;
 }

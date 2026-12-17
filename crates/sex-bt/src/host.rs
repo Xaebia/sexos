@@ -46,7 +46,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 mod voice;
-pub use voice::{MIC_BUFFER, SCO, SCO_PAYLOAD, VOICE_SETTING_CVSD};
+pub use voice::{MIC_BUFFER, SCO, SCO_PAYLOAD, VOICE_SETTING_CVSD, VOICE_SETTING_MSBC};
 
 /// HCI codes this module adds to `hci`.
 pub mod code {
@@ -143,11 +143,27 @@ struct Audio {
     packets: Option<a2dp::Packetizer>,
     /// The signaling channel's outgoing MTU.
     sig_mtu: usize,
+    /// Resume A2DP automatically once an HFP voice call/SCO link ends.
+    resume_after_voice: bool,
+    /// Voice preempted A2DP while `START` was in flight: suspend as soon as `START` completes.
+    suspend_after_start: bool,
 }
 
 impl Audio {
-    fn source_mtu(&self) -> usize { self.sig_mtu }
-    fn new() -> Audio { Audio { sdp: None, psm: avdtp::PSM, signal: None, media: None, source: Source::new(l2cap::DEFAULT_MTU as usize), config: None, packets: None, sig_mtu: l2cap::DEFAULT_MTU as usize } }
+    fn new() -> Audio {
+        Audio {
+            sdp: None,
+            psm: avdtp::PSM,
+            signal: None,
+            media: None,
+            source: Source::new(l2cap::DEFAULT_MTU as usize),
+            config: None,
+            packets: None,
+            sig_mtu: l2cap::DEFAULT_MTU as usize,
+            resume_after_voice: false,
+            suspend_after_start: false,
+        }
+    }
 }
 
 struct Conn {
@@ -361,6 +377,7 @@ impl Host {
     /// (0 when the link is not streaming, not encrypted, not bonded, or full). The rest
     /// waits in the caller's buffer.
     pub fn play(&mut self, handle: u16, pcm: &[[i16; 2]]) -> usize {
+        if self.voice_active(handle) { return 0; }
         let queued = self.acl.iter().filter(|p| hci::parse_acl(p).is_some_and(|(h, _, _)| h == handle)).count();
         let Some(c) = self.conns.iter_mut().find(|c| c.handle == handle) else { return 0 };
         let bonded = self.bonds.classic_for(&c.addr).is_some();
@@ -385,11 +402,43 @@ impl Host {
     }
 
     /// Pause a streaming link's stream (AVDTP SUSPEND).
-    pub fn suspend_audio(&mut self, handle: u16) { self.with_source(handle, |s| s.suspend()); }
-    /// Start a configured, open stream again (AVDTP START).
-    pub fn resume_audio(&mut self, handle: u16) { self.with_source(handle, |s| s.resume()); }
+    pub fn suspend_audio(&mut self, handle: u16) {
+        if let Some(a) = self.conn(handle).and_then(|c| c.audio.as_mut()) {
+            a.resume_after_voice = false;
+            a.suspend_after_start = false;
+        }
+        self.with_source(handle, |s| s.suspend());
+    }
+    /// Start a configured, open stream again (AVDTP START). If HFP voice is currently
+    /// active on this link, the resume is deferred until the voice call ends.
+    pub fn resume_audio(&mut self, handle: u16) {
+        if self.voice_active(handle) {
+            if let Some(a) = self.conn(handle).and_then(|c| c.audio.as_mut()) {
+                a.resume_after_voice = true;
+            }
+            return;
+        }
+        if let Some(a) = self.conn(handle).and_then(|c| c.audio.as_mut()) {
+            if let Some(p) = a.packets.as_mut() { p.reset_encoder(); }
+        }
+        self.with_source(handle, |s| s.resume());
+    }
     /// Close a link's stream (AVDTP CLOSE).
-    pub fn close_audio(&mut self, handle: u16) { self.with_source(handle, |s| s.close()); }
+    pub fn close_audio(&mut self, handle: u16) {
+        if let Some(a) = self.conn(handle).and_then(|c| c.audio.as_mut()) {
+            a.resume_after_voice = false;
+            a.suspend_after_start = false;
+        }
+        self.with_source(handle, |s| s.close());
+    }
+    /// Abort a wedged or broken stream (AVDTP ABORT) so a fresh stream can be negotiated.
+    pub fn abort_audio(&mut self, handle: u16) {
+        if let Some(a) = self.conn(handle).and_then(|c| c.audio.as_mut()) {
+            a.resume_after_voice = false;
+            a.suspend_after_start = false;
+        }
+        self.with_source(handle, |s| s.abort());
+    }
     /// Set a stream up on a link whose headset opened AVDTP signaling but has not
     /// configured a stream itself (we become initiator).
     pub fn start_audio(&mut self, handle: u16) { self.with_source(handle, |s| s.start()); }
@@ -404,6 +453,70 @@ impl Host {
         if !self.secure(handle) { return; }
         let out = self.conn(handle).and_then(|c| c.remote.as_mut()).map(|r| r.1.set_volume(volume)).unwrap_or_default();
         self.remote_out(handle, out);
+    }
+    /// Current AVRCP target playback status for this link.
+    pub fn remote_playback_status(&self, handle: u16) -> Option<avrcp::PlaybackStatus> {
+        self.conns.iter().find(|c| c.handle == handle)?.remote.as_ref().map(|r| r.1.playback_status())
+    }
+    /// Enable advertising and pushing AVRCP `EVENT_PLAYBACK_STATUS_CHANGED` on this link.
+    pub fn enable_remote_playback_events(&mut self, handle: u16) {
+        if let Some((_, r)) = self.conn(handle).and_then(|c| c.remote.as_mut()) {
+            r.enable_playback_events();
+        }
+    }
+    /// Update the AVRCP target playback status (pushing `CHANGED` if the headset registered).
+    pub fn set_remote_playback_status(&mut self, handle: u16, status: avrcp::PlaybackStatus) {
+        self.sync_remote_playback(handle, status);
+    }
+
+    fn sync_remote_playback(&mut self, handle: u16, status: avrcp::PlaybackStatus) {
+        let secure = self.secure(handle);
+        let out = self.conn(handle).and_then(|c| c.remote.as_mut()).map(|r| r.1.set_playback_status(status)).unwrap_or_default();
+        if secure { self.remote_out(handle, out); }
+    }
+
+    /// Suspend A2DP when HFP voice/SCO starts so both profiles never wedge each other.
+    pub(super) fn preempt_audio_for_voice(&mut self, handle: u16) {
+        let Some(a) = self.conn(handle).and_then(|c| c.audio.as_mut()) else { return };
+        if a.signal.is_none() { return; }
+        match a.source.state {
+            avdtp::State::Streaming => {
+                a.resume_after_voice = true;
+                a.suspend_after_start = false;
+                let out = a.source.suspend();
+                self.avdtp_out(handle, out);
+            }
+            avdtp::State::Starting => {
+                a.resume_after_voice = true;
+                a.suspend_after_start = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Resume A2DP after HFP voice/SCO ends, if it was preempted by voice and still secure.
+    pub(super) fn resume_audio_after_voice(&mut self, handle: u16) {
+        if self.voice_active(handle) || !self.secure(handle) { return; }
+        let out = {
+            let Some(a) = self.conn(handle).and_then(|c| c.audio.as_mut()) else { return };
+            if !a.resume_after_voice || a.signal.is_none() { return; }
+            match a.source.state {
+                avdtp::State::Open => {
+                    a.resume_after_voice = false;
+                    a.suspend_after_start = false;
+                    if let Some(p) = a.packets.as_mut() { p.reset_encoder(); }
+                    a.source.resume()
+                }
+                // Wait for SUSPEND to finish; `avdtp_out(Out::Suspended)` will call us again.
+                avdtp::State::Suspending => return,
+                _ => {
+                    a.resume_after_voice = false;
+                    a.suspend_after_start = false;
+                    return;
+                }
+            }
+        };
+        self.avdtp_out(handle, out);
     }
 
     /// A classic link that is encrypted and to a bonded device: the only kind that may
@@ -694,15 +807,22 @@ impl Host {
             }
             Event::DisconnectionComplete { status: 0, handle, reason } => {
                 if self.sco_gone(handle) { return; }
+                let mut sco_handle = None;
                 if let Some(c) = self.conns.iter().find(|c| c.handle == handle) {
-                    let (a, le, out, audio) = (c.addr, c.le, c.outstanding, c.audio.is_some());
+                    let (a, le, out, audio, remote, voice) = (c.addr, c.le, c.outstanding, c.audio.is_some(), c.remote.is_some(), c.voice.is_some());
+                    sco_handle = c.voice.as_ref().and_then(|v| v.sco);
                     self.wanted.retain(|w| *w != a);
                     self.audio_wanted.retain(|w| *w != a);
                     // The controller drops what the link had in its buffers.
                     let pool = self.pool(le);
                     self.free[pool] = self.free[pool].saturating_add(out);
                     if audio { self.notes.push_back(Note::AudioClosed { handle }); }
-                    if c.voice.is_some() { self.notes.push_back(Note::VoiceClosed { handle }); }
+                    if remote { self.notes.push_back(Note::RemoteClosed { handle }); }
+                    if voice { self.notes.push_back(Note::VoiceClosed { handle }); }
+                }
+                self.acl.retain(|p| !hci::parse_acl(p).is_some_and(|(h, _, _)| h == handle));
+                if let Some(sco) = sco_handle {
+                    self.sco_out.retain(|p| p.len() < 3 || u16::from_le_bytes([p[1], p[2]]) & 0xFFF != sco);
                 }
                 self.conns.retain(|c| c.handle != handle);
                 self.notes.push_back(Note::Disconnected { handle, reason });
@@ -714,14 +834,19 @@ impl Host {
                 } else if status == 0 {
                     // Encryption turned off: nothing more is trusted on this link
                     // (HID input and AVDTP are ignored, audio stops) until it is back on.
+                    let mut sco_handle = None;
                     if let Some(c) = self.conn(handle) {
                         c.encrypted = false;
                         if let Some(r) = c.remote.as_mut() { r.1.suspend(); }
+                        sco_handle = c.voice.as_ref().and_then(|v| v.sco);
                     }
                     // Nothing already queued for the link goes out in the clear either
                     // (media waiting for controller buffers): re-securing the link takes
                     // HCI commands, not ACL data.
                     self.acl.retain(|p| !hci::parse_acl(p).is_some_and(|(h, _, _)| h == handle));
+                    if let Some(sco) = sco_handle {
+                        self.sco_out.retain(|p| p.len() < 3 || u16::from_le_bytes([p[1], p[2]]) & 0xFFF != sco);
+                    }
                 } else if status != 0 {
                     // The stored key was refused (the device forgot us): pair again.
                     let le_bonded = self.conns.iter().find(|c| c.handle == handle).filter(|c| c.le && c.central && c.smp.is_none()).map(|c| c.addr);
@@ -830,7 +955,14 @@ impl Host {
                     let Some(c) = self.conn(handle) else { return };
                     // One control channel per link: a second one (both sides opened at
                     // once) replaces the first.
-                    let old = c.remote.replace((local, Remote::new())).map(|r| r.0).filter(|l| *l != local);
+                    let mut remote = Remote::new();
+                    let status = match c.audio.as_ref().map(|a| a.source.state) {
+                        Some(avdtp::State::Streaming) => avrcp::PlaybackStatus::Playing,
+                        Some(avdtp::State::Open | avdtp::State::Suspending | avdtp::State::Starting) => avrcp::PlaybackStatus::Paused,
+                        _ => avrcp::PlaybackStatus::Stopped,
+                    };
+                    let _ = remote.set_playback_status(status);
+                    let old = c.remote.replace((local, remote)).map(|r| r.0).filter(|l| *l != local);
                     if let Some(l) = old { self.close_chan(handle, l); }
                     self.remote_start(handle);
                 }
@@ -919,10 +1051,13 @@ impl Host {
         if a.media == Some(local) {
             a.media = None;
             a.packets = None;
+            a.resume_after_voice = false;
+            a.suspend_after_start = false;
             if matches!(a.source.state, avdtp::State::Streaming | avdtp::State::Open | avdtp::State::Starting | avdtp::State::Suspending) {
-                // The transport went without CLOSE: the stream is gone; abort it.
-                a.source = Source::new(a.source_mtu());
-                self.notes.push_back(Note::AudioClosed { handle });
+                // The transport went without CLOSE: send AVDTP ABORT so the headset
+                // releases its SEP and a fresh stream can be negotiated on this signaling channel.
+                let out = a.source.abort();
+                self.avdtp_out(handle, out);
             }
         } else if a.signal == Some(local) {
             // Signaling gone: everything with it.
@@ -930,8 +1065,11 @@ impl Host {
             a.signal = None;
             a.packets = None;
             a.config = None;
+            a.resume_after_voice = false;
+            a.suspend_after_start = false;
             a.source = Source::new(l2cap::DEFAULT_MTU as usize);
             self.notes.push_back(Note::AudioClosed { handle });
+            self.sync_remote_playback(handle, avrcp::PlaybackStatus::Stopped);
             if let Some(m) = media { self.close_chan(handle, m); }
         } else if a.sdp.as_ref().is_some_and(|(cid, _)| *cid == local) && a.signal.is_none() {
             a.sdp = None;
@@ -1012,13 +1150,32 @@ impl Host {
                     self.send_l2cap(handle, l2cap::CID_SIGNALING, &p);
                 }
                 avdtp::Out::Configured(config) => a.config = Some(config),
-                avdtp::Out::Streaming => self.notes.push_back(Note::AudioStreaming { handle }),
-                avdtp::Out::Suspended => self.notes.push_back(Note::AudioSuspended { handle }),
+                avdtp::Out::Streaming => {
+                    let defer_suspend = a.suspend_after_start;
+                    a.suspend_after_start = false;
+                    if let Some(p) = a.packets.as_mut() { p.reset_encoder(); }
+                    self.notes.push_back(Note::AudioStreaming { handle });
+                    self.sync_remote_playback(handle, avrcp::PlaybackStatus::Playing);
+                    if defer_suspend && self.voice_active(handle) {
+                        self.preempt_audio_for_voice(handle);
+                    }
+                }
+                avdtp::Out::Suspended => {
+                    let should_resume = a.resume_after_voice;
+                    self.notes.push_back(Note::AudioSuspended { handle });
+                    self.sync_remote_playback(handle, avrcp::PlaybackStatus::Paused);
+                    if should_resume && !self.voice_active(handle) {
+                        self.resume_audio_after_voice(handle);
+                    }
+                }
                 avdtp::Out::Closed => {
                     a.config = None;
                     a.packets = None;
+                    a.resume_after_voice = false;
+                    a.suspend_after_start = false;
                     let media = a.media.take();
                     self.notes.push_back(Note::AudioClosed { handle });
+                    self.sync_remote_playback(handle, avrcp::PlaybackStatus::Stopped);
                     if let Some(m) = media { self.close_chan(handle, m); }
                 }
                 avdtp::Out::Failed(code) => self.notes.push_back(Note::AudioFailed { handle, code: code as u16 }),

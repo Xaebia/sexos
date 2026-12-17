@@ -131,6 +131,8 @@ struct Remote {
     retries: u8,
     /// Failures in this playback.
     failures: u32,
+    /// The window is hidden: after a failure, no more tries until it is shown.
+    hidden: bool,
 }
 
 impl Remote {
@@ -213,7 +215,9 @@ impl Remote {
         }
 
         // Fill up to `max_concurrent` pipelined Range slots (2 for video, 1 for audio).
-        if sex_pdx::get_ticks() >= self.retry_at {
+        // Hidden after a failure: hold the retry until the window is shown (playback
+        // that is going well goes on, so sound keeps playing).
+        if sex_pdx::get_ticks() >= self.retry_at && !(self.hidden && self.retries > 0) {
             for idx in 0..self.max_concurrent {
                 if self.requests[idx].is_some() {
                     continue;
@@ -383,6 +387,8 @@ struct Hls {
     target_ms: u64,
     request: Option<(HlsFetch, net::Exchange)>,
     failures: u8,
+    /// The window is hidden: after a failure, no more tries until it is shown.
+    hidden: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -406,6 +412,9 @@ impl Hls {
 
     fn pump(&mut self, window: &mut Window, cache: &Rc<RefCell<Cache>>) -> Result<(), String> {
         let now = sex_pdx::get_ticks();
+        if self.request.is_none() && self.hidden && self.failures > 0 {
+            return Ok(());
+        }
         if self.request.is_none() {
             let hint = cache.borrow().hint;
             if let Some(&(seq, ref url)) = self.queue.front()
@@ -538,6 +547,7 @@ impl Track {
             retry_at: 0,
             retries: 0,
             failures: 0,
+            hidden: false,
         };
         let playback = Self::new(Input::Remote(remote), live, None);
         playback.cache.borrow_mut().wanted = None;
@@ -549,6 +559,25 @@ impl Track {
         let cache = self.cache.borrow();
         let edge = cache.reach(cache.hint);
         if cache.total.is_some_and(|total| edge >= total) { u64::MAX } else { edge - cache.hint }
+    }
+
+    fn set_hidden(&mut self, hidden: bool) {
+        match &mut self.input {
+            Input::Remote(net) => {
+                net.hidden = hidden;
+                if !hidden {
+                    // Shown again: a held retry goes now, its count kept.
+                    net.retry_at = 0;
+                }
+            }
+            Input::Hls(hls) => {
+                hls.hidden = hidden;
+                if !hidden {
+                    hls.refresh_at = 0;
+                }
+            }
+            Input::File(_) => {}
+        }
     }
 
     /// The decoder is waiting on bytes that have not arrived (not for live streams,
@@ -699,6 +728,7 @@ impl Playback {
             target_ms: 5000,
             request: None,
             failures: 0,
+            hidden: false,
         };
         let track = Track::new(Input::Hls(hls), true, None);
         track.cache.borrow_mut().wanted = None;
@@ -996,6 +1026,16 @@ impl Playback {
 
     pub fn source_quality(&self) -> Option<(u32, u32)> {
         self.source_quality
+    }
+
+    /// The window was hidden or shown: while hidden, a failing download holds its
+    /// retries (playback that is going well goes on, so sound keeps playing).
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.primary.set_hidden(hidden);
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_hidden(hidden);
+        }
+        sex_pdx::serial_record!("[streamtube.hidden] hidden={}", hidden as u8);
     }
 
     pub fn set_volume(&mut self, volume: u8) {

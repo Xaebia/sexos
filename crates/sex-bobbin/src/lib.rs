@@ -16,6 +16,7 @@ pub mod samples;
 pub mod sched;
 pub mod sm86;
 pub mod spirv;
+pub mod tensor;
 
 pub use gfx1151::RadeonKernel;
 pub use lower::{compile, Kernel};
