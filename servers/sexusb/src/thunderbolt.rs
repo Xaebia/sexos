@@ -117,10 +117,20 @@ impl Thunderbolt {
         }
     }
 
+    /// True while the connection manager is still initializing (firmware/handshake/root router).
+    pub fn active(&self) -> bool {
+        !self.asleep && !matches!(self.phase, Phase::Ready | Phase::Failed(_))
+    }
+
+    /// True when the connection manager is ready and settled (coarse poll for hot-plug).
+    pub fn ready(&self) -> bool {
+        !self.asleep && self.phase == Phase::Ready
+    }
+
     /// Runs the connection manager once; true if something happened.
     pub fn poll(&mut self) -> bool {
-        if self.asleep { return false; }
-        let now = now_us();
+        if self.asleep || matches!(self.phase, Phase::Failed(_)) { return false; }
+        let now = if self.phase == Phase::Ready { 0 } else { now_us() };
         let before = (self.manager.frames_in, self.manager.frames_out);
         let manager = &mut self.manager;
         let mut veto = self.veto;

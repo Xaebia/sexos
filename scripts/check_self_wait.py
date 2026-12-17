@@ -206,7 +206,7 @@ def source_contract(root):
                       'ParkResult::NotOwner=>{(*task).wait_deadline.cancel();panic!("TIMED_WAIT_WITHOUT_ATTACHED_OWNER")}'):
             if token not in wait:raise ValueError('changed nonblocked cancellation')
         usb=texts['servers/sexusb/src/main.rs']
-        if 'letquiet=irq&&!queued&&!usb.changed&&!slept&&!usb.ether_active()&&!usb.bt_hid_active()&&!usb.uvc_active();' not in usb or 'sys_wait_self_ticks(ifquiet{32}else{1})' not in usb:
+        if 'letquiet=irq&&!queued&&!usb.changed&&!slept&&!bolt_active&&!usb.ether_active()&&!usb.bt_hid_active()&&!usb.uvc_active();' not in usb or 'ifslow_poll{let_=sex_pdx::sys_wait_self_ticks(64);}else{sex_pdx::sys_wait_self();}' not in usb:
             raise ValueError('changed USB quiet predicate')
         net=texts['servers/sexnet/src/main.rs']
         envelope='letbefore=sex_pdx::get_ticks();sex_pdx::sys_wait_self_ticks(2).expect("BOOT_SELF_WAIT_AUTHORITY");letafter=sex_pdx::get_ticks();'
@@ -505,7 +505,7 @@ def inspect(text,active=True,*,browser_tasks=(15,),source_root=None):
   # 100 ticks while a page identity is held, at most 1000 toward a transaction deadline;
   # and for the tray (tray_wake), at most 1000 while a Wi-Fi answer is owed or due.
   shell=source_ok and int(p[1])==SHELL_TASK and 1<=int(p[2])<=SHELL_AUTOFILL_MAX_TICKS
-  if not shell and((int(p[1]),int(p[2]))not in((13,2),(2,1),(1,8),(6,8),(4,1),(5,1))+(((5,32),(13,10))if source_ok else())+input_idle+silkbar_idle+display_idle+denim_waits+quil_waits+tuple((task,2)for task in selected)+auxiliary)or int(p[3])==0:errors.append('unexpected timed-poll task/interval/deadline: task=%s ticks=%s'%(p[1],p[2]))
+  if not shell and((int(p[1]),int(p[2]))not in((13,2),(2,1),(1,8),(6,8),(4,1),(5,1))+(((5,64),(13,10))if source_ok else())+input_idle+silkbar_idle+display_idle+denim_waits+quil_waits+tuple((task,2)for task in selected)+auxiliary)or int(p[3])==0:errors.append('unexpected timed-poll task/interval/deadline: task=%s ticks=%s'%(p[1],p[2]))
  for e in expiries:
   if int(e[1])not in(13,2,1,6,4,5)+((SHELL_TASK,)if source_ok else())+((DENIM_TASK,)if denim['ok']else())+((QUIL_TASK,)if quil['ok']else())+selected+((50,)if acpi['ok']else()) or int(e[3])<int(e[2]):errors.append('foreign task or early timer expiry: task=%s deadline=%s now=%s'%(e[1],e[2],e[3]))
  for r in returns:
