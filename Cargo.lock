@@ -4828,6 +4828,7 @@ dependencies = [
  "sex-time",
  "sex-tls",
  "sex-web",
+ "sha2 0.10.9",
  "silkclient",
  "spin",
 ]
@@ -6226,6 +6227,7 @@ name = "patchwork"
 version = "0.1.0"
 dependencies = [
  "sex-crypt",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -6255,6 +6257,7 @@ dependencies = [
  "sex-office",
  "sex-std",
  "sex-theme",
+ "sha2 0.10.9",
  "unicode-segmentation",
  "vellum-edit",
 ]
@@ -6279,6 +6282,7 @@ dependencies = [
  "sex-font",
  "sex-pdx",
  "sex-theme",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -8128,6 +8132,7 @@ name = "sex-hotswap"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -8141,6 +8146,7 @@ dependencies = [
  "crc32fast",
  "psl",
  "sex-net-config",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -8617,6 +8623,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-suspend"
+version = "0.1.0"
+
+[[package]]
 name = "sex-textedit"
 version = "0.1.0"
 dependencies = [
@@ -8766,6 +8776,7 @@ dependencies = [
  "sex-html",
  "sex-image",
  "sex-js",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -9568,6 +9579,7 @@ dependencies = [
  "sex-office",
  "sex-pdx",
  "sex-splice",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -10396,6 +10408,9 @@ dependencies = [
 [[package]]
 name = "tether-proto"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "textwrap"

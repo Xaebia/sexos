@@ -1,3 +1,3 @@
 # x17 rollup of 2026-12-17: overlap between budget files.
-change = 54
-reason = "Raised by 54 to the measured size. The boot-table and boot-loader cuts (#1201, #1202) sized their -100/-250 files against the 2026-12-10 master; #1458 (A2 ACPI + A3 crash-log cuts) has since removed some of the same lines, so part of their saving is counted twice. kernel/src measures 28,465 with every rollup PR merged; no new kernel code."
+change = 60
+reason = "Raised by 60 to the measured size. The boot-table and boot-loader cuts (#1201, #1202) sized their -100/-250 files against the 2026-12-10 master; #1458 (A2 ACPI + A3 crash-log cuts) has since removed some of the same lines, so part of their saving is counted twice. kernel/src measures 28,465 with every rollup PR merged; no new kernel code. +6 on merging master a58926284: #1143 (32 program windows, boot_memory.rs arena share) sized its file against master's 42 lines of slack, which the rollup's exact files no longer leave."

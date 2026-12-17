@@ -51,6 +51,10 @@ assert 'if!settle_only{record_cursor_presented();report_app_presented();' in pre
 assert batch.count('restore_cursor_under(')==1 and batch.count('draw_cursor_z_top(')==1 and batch.count('draw_launcher_panel(')==1
 assert batch.index('restore_cursor_under(')<batch.index('raster_damage(')<batch.index('raster_strip(')<batch.index('draw_launcher_panel(')<batch.index('draw_cursor_z_top(')
 assert 'draw_cursor_z_top(fb,w,h,total,true,scene);'in batch
+# Per-frame bar pill cache (BarPillCache) is a speed cache that raster_* opens
+# and closes around a frame; this proof runs the uncached pixel path, so the
+# open/close calls are host doubles that leave the cache off.
+parts.append('fn begin_bar_pill_cache(_bar:&SilkBar,_scene:&scene::SceneSnapshot){}\nfn end_bar_pill_cache(){}')
 for name in ['SLOW_PIXELS','ROW_BAND','BAR_BG_BUF','BAR_BLUR_BUF','ROW_BUFFER_PROOF_LOGGED','BLUR_PROOF_LOGGED','ANIM_PROOF_LOGGED','R6_GLASS_PROOF_LOGGED','CLOCK_REDRAW_SOURCE','CLOCK_CANON_SS']:
  match=re.search(r'^static(?: mut)? '+name+r':[^=]+=\s*(?:\[[^\]]+\]|[^;\n]+);',s,re.M);assert match,name;parts.append(match[0])
 for name in ['SILKBAR_PHASE3_RECEIVE_PROOF_ENABLED','SILKBAR_PHASE5_PIXEL_PROOF_ENABLED']:

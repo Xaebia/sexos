@@ -10,3 +10,4 @@ path = "src/lib.rs"
 
 [dependencies]
 sex-crypt = { path = "../../crates/sex-crypt", features = ["hybrid"] }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
