@@ -68,6 +68,15 @@ static void x17_facts(void)
     assert(d.va_bytes == d.va_end - d.va_start && d.bind_alignment == 4096);
     assert(d.sync == SEXOS_NVK_INFO_SYNC_TIMELINE);
     assert(d.va_start == UINT64_C(0x120000000) && d.replay_end == UINT64_C(1) << 39);
+
+    /* Since 2026-12-17 the service also offers the BIND engine (0x3f), which
+     * the Vulkan client requires. Everything else is as recorded above. */
+    uint64_t bind[sizeof x17 / sizeof x17[0]];
+    memcpy(bind, x17, sizeof bind);
+    bind[3] = UINT64_C(0xd20300000000003f);
+    struct sexos_nvk_info_reader rb = {0};
+    assert(feed(&rb, bind) == SEXOS_NVK_INFO_COMPLETE);
+    assert(sexos_nvk_info_snapshot(&rb, &d) && d.engines == 0x3f);
 }
 
 static void reject(unsigned field, uint64_t word, enum sexos_nvk_info_status expected)
