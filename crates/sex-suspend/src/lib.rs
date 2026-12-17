@@ -6,6 +6,10 @@
 //! per-subsystem timeouts, veto handling with exact partial-rollback, wake-source
 //! attribution, spurious-wake re-entry, monotonic cycle counters, and
 //! stuck-subsystem diagnostics.
+//!
+//! Its own crate, not part of sex-idle: sex-idle is linked into the kernel and
+//! this orchestrator runs in userspace (kernel-mode ceiling, PR 1200).
+#![no_std]
 
 /// Number of canonical subsystems managed by the orchestrator.
 pub const SUBSYSTEM_COUNT: usize = 7;

@@ -8566,6 +8566,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-suspend"
+version = "0.1.0"
+
+[[package]]
 name = "sex-textedit"
 version = "0.1.0"
 dependencies = [

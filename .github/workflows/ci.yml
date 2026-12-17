@@ -422,7 +422,7 @@ jobs:
     - name: PCIe power management (ASPM, L1 substates, LTR, D-states on a simulated config space)
       run: cargo test --locked -p sex-pcipm
     - name: CPU idle states (which MWAIT C-state an idle core enters)
-      run: cargo test --locked -p sex-idle
+      run: cargo test --locked -p sex-idle -p sex-suspend
     - name: Save the host test builds for the next runs
       if: github.ref == 'refs/heads/master'
       uses: ./.github/actions/save-target
