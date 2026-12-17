@@ -163,3 +163,281 @@ fn interoperates_with_an_independent_python_peer() {
 }
 fn hex8(t: &[u8; 12]) -> String { t[..8].iter().map(|b| format!("{b:02x}")).collect() }
 use std::format;
+
+fn ipv4_packet(src: [u8; 4], dst: [u8; 4], payload_len: usize) -> Vec<u8> {
+    let total = 20 + payload_len;
+    let mut p = vec![0u8; total];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    p[12..16].copy_from_slice(&src);
+    p[16..20].copy_from_slice(&dst);
+    p
+}
+
+fn ipv6_packet(src: [u8; 16], dst: [u8; 16], payload_len: usize) -> Vec<u8> {
+    let mut p = vec![0u8; 40 + payload_len];
+    p[0] = 0x60;
+    p[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    p[8..24].copy_from_slice(&src);
+    p[24..40].copy_from_slice(&dst);
+    p
+}
+
+#[test]
+fn rekey_transition_zero_downtime_and_previous_session_grace() {
+    let (mut i, mut r, now) = pair();
+    // Configure tighter rekey policy for message-count and time testing.
+    let policy = RekeyPolicy::new(10_000, 20_000, 4, 6);
+    i.set_rekey_policy(policy);
+    r.set_rekey_policy(policy);
+
+    // Send 3 packets (plus the confirming keepalive from pair() = 4 tx messages).
+    let mut in_flight_old = Vec::new();
+    for k in 0..3 {
+        let pkt = i.send(now + 100, &ip(24, k)).unwrap();
+        in_flight_old.push(pkt);
+    }
+    assert!(i.needs_rekey(now + 100));
+    assert_eq!(i.tick(now + 100), Some(Due::Handshake));
+
+    // Initiator starts rekey; responder stages the new session in `next` without
+    // dropping its active `current` session.
+    let init2 = i.initiate(now + 101, key(33), 0x3333, tai64n(1_700_000_010, 0));
+    let Received::Reply(resp2) = r.receive(now + 101, &init2, &mut counter_rng(11)).unwrap() else {
+        panic!("expected rekey response");
+    };
+    assert!(r.up(now + 101), "responder stays up during staged rekey");
+    assert!(r.session_stats(now + 101).unwrap().has_next);
+    // Responder can still transmit on the old session before initiator confirms `next`.
+    let mid_rekey = r.send(now + 102, &ip(28, 0xee)).unwrap();
+    assert_eq!(
+        i.receive(now + 102, &mid_rekey, &mut counter_rng(1)),
+        Ok(Received::Packet(ip(28, 0xee)))
+    );
+
+    // Initiator completes rekey and sends confirming keepalive; responder promotes `next` -> `current`.
+    let Received::Reply(ka2) = i.receive(now + 103, &resp2, &mut counter_rng(12)).unwrap() else {
+        panic!("expected confirming keepalive");
+    };
+    assert_eq!(r.receive(now + 103, &ka2, &mut counter_rng(13)), Ok(Received::Keepalive));
+    let stats = r.session_stats(now + 103).unwrap();
+    assert!(stats.has_previous && !stats.has_next);
+
+    // Delayed in-flight packet from the previous session is still accepted once, then rejected as replay.
+    assert_eq!(
+        r.receive(now + 104, &in_flight_old[0], &mut counter_rng(1)),
+        Ok(Received::Packet(ip(24, 0)))
+    );
+    assert_eq!(
+        r.receive(now + 104, &in_flight_old[0], &mut counter_rng(1)),
+        Err(Error::Replay)
+    );
+
+    // Once previous session exceeds reject_after_time, tick() purges it.
+    let _ = r.tick(now + 20_001);
+    assert!(!r.session_stats(now + 20_001).unwrap().has_previous);
+    assert_eq!(
+        r.receive(now + 20_001, &in_flight_old[1], &mut counter_rng(1)),
+        Err(Error::UnknownIndex)
+    );
+
+    // Reaching reject_after_messages stops further sends on the session.
+    for _ in 0..5 {
+        assert!(i.send(now + 200, &ip(20, 1)).is_ok());
+    }
+    assert_eq!(i.send(now + 200, &ip(20, 1)), Err(Error::NoSession));
+}
+
+#[test]
+fn endpoint_roaming_validation_rejects_unauthenticated_and_policy_violations() {
+    let (mut i, mut r, now) = pair();
+    let ep_home = Endpoint::v4([198, 51, 100, 10], 51820);
+    let ep_roam_ok = Endpoint::v4([198, 51, 100, 42], 60000);
+    let ep_roam_outside = Endpoint::v4([203, 0, 113, 9], 51820);
+
+    // First authenticated packet sets initial endpoint.
+    let m1 = i.send(now, &ip(24, 1)).unwrap();
+    assert_eq!(
+        r.receive_from(now, ep_home, &m1, &mut counter_rng(1)),
+        Ok(Received::Packet(ip(24, 1)))
+    );
+    assert_eq!(r.endpoint(), Some(ep_home));
+    assert_eq!(r.roaming_count(), 0);
+
+    // Tampered packet from a spoofed endpoint MUST NOT roam the peer endpoint.
+    let mut tampered = i.send(now, &ip(24, 2)).unwrap();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    assert_eq!(
+        r.receive_from(now, ep_roam_outside, &tampered, &mut counter_rng(1)),
+        Err(Error::Authentication)
+    );
+    assert_eq!(r.endpoint(), Some(ep_home));
+    assert_eq!(r.roaming_count(), 0);
+
+    // Replayed packet from a different endpoint MUST NOT roam the peer endpoint.
+    assert_eq!(
+        r.receive_from(now, ep_roam_outside, &m1, &mut counter_rng(1)),
+        Err(Error::Replay)
+    );
+    assert_eq!(r.endpoint(), Some(ep_home));
+
+    // AllowWithinCidrs permits roaming within 198.51.100.0/24 and blocks outside.
+    let mut roam_cidrs = AllowedIps::new();
+    roam_cidrs.add(Cidr::parse("198.51.100.0/24").unwrap());
+    r.set_roaming_policy(RoamingPolicy::AllowWithinCidrs(roam_cidrs));
+
+    let m2 = i.send(now, &ip(24, 3)).unwrap();
+    assert_eq!(
+        r.receive_from(now, ep_roam_outside, &m2, &mut counter_rng(1)),
+        Err(Error::RoamingDenied)
+    );
+    assert_eq!(r.endpoint(), Some(ep_home));
+    assert_eq!(
+        r.receive_from(now, ep_roam_ok, &m2, &mut counter_rng(1)),
+        Ok(Received::Packet(ip(24, 3)))
+    );
+    assert_eq!(r.endpoint(), Some(ep_roam_ok));
+    assert_eq!(r.roaming_count(), 1);
+
+    // Locked policy pins endpoint to ep_roam_ok and rejects even ep_home.
+    r.set_roaming_policy(RoamingPolicy::Locked);
+    let m3 = i.send(now, &ip(24, 4)).unwrap();
+    assert_eq!(
+        r.receive_from(now, ep_home, &m3, &mut counter_rng(1)),
+        Err(Error::RoamingDenied)
+    );
+    assert_eq!(
+        r.receive_from(now, ep_roam_ok, &m3, &mut counter_rng(1)),
+        Ok(Received::Packet(ip(24, 4)))
+    );
+}
+
+#[test]
+fn tunnel_enforces_allowed_ips_for_ipv4_and_ipv6() {
+    let (mut i, mut r, now) = pair();
+
+    let mut i_allowed = AllowedIps::new();
+    i_allowed.add(Cidr::parse("10.10.0.0/24").unwrap());
+    i_allowed.add(Cidr::parse("fd00:1::/48").unwrap());
+    i.set_allowed_ips(Some(i_allowed));
+
+    let mut r_allowed = AllowedIps::new();
+    r_allowed.add(Cidr::parse("10.20.0.0/24").unwrap());
+    r_allowed.add(Cidr::parse("fd00:2::/48").unwrap());
+    r.set_allowed_ips(Some(r_allowed));
+
+    // Allowed IPv4 packet succeeds end-to-end.
+    let good_v4 = ipv4_packet([10, 20, 0, 5], [10, 10, 0, 9], 8);
+    let wire = i.send(now, &good_v4).unwrap();
+    assert_eq!(
+        r.receive(now, &wire, &mut counter_rng(1)),
+        Ok(Received::Packet(good_v4))
+    );
+
+    // Disallowed outbound destination IP is rejected before encrypting or bumping tx counter.
+    let tx_before = i.session_stats(now).unwrap().tx_messages;
+    let bad_dst = ipv4_packet([10, 20, 0, 5], [192, 168, 1, 1], 8);
+    assert_eq!(i.send(now, &bad_dst), Err(Error::AllowedIpDenied));
+    assert_eq!(i.session_stats(now).unwrap().tx_messages, tx_before);
+
+    // Spoofed inner source IP from peer is rejected on receive even though AEAD is valid.
+    let spoofed_src = ipv4_packet([10, 99, 0, 1], [10, 10, 0, 9], 8);
+    let wire_spoof = i.send(now, &spoofed_src).unwrap();
+    assert_eq!(
+        r.receive(now, &wire_spoof, &mut counter_rng(1)),
+        Err(Error::AllowedIpDenied)
+    );
+
+    // IPv6 AllowedIPs enforcement works identically.
+    let src_v6 = match IpAddr::parse("fd00:2::1").unwrap() {
+        IpAddr::V6(b) => b,
+        _ => panic!(),
+    };
+    let dst_v6 = match IpAddr::parse("fd00:1::42").unwrap() {
+        IpAddr::V6(b) => b,
+        _ => panic!(),
+    };
+    let good_v6 = ipv6_packet(src_v6, dst_v6, 12);
+    let wire_v6 = i.send(now, &good_v6).unwrap();
+    assert_eq!(
+        r.receive(now, &wire_v6, &mut counter_rng(1)),
+        Ok(Received::Packet(good_v6))
+    );
+
+    // Keepalives (empty payload) are still permitted when AllowedIPs is set.
+    let ka = i.send(now, &[]).unwrap();
+    assert_eq!(r.receive(now, &ka, &mut counter_rng(1)), Ok(Received::Keepalive));
+}
+
+#[test]
+fn per_app_allowed_ips_table_and_longest_prefix_routing() {
+    let peer_wide = public_key(&key(10));
+    let peer_specific = public_key(&key(20));
+    let peer_other = public_key(&key(30));
+
+    let mut wide_ips = AllowedIps::new();
+    wide_ips.add(Cidr::parse("10.0.0.0/16").unwrap());
+
+    let mut specific_ips = AllowedIps::new();
+    specific_ips.add(Cidr::parse("10.0.5.0/24").unwrap());
+
+    let mut table = AppPolicyTable::new();
+    table.grant_peer("/apps/browser", peer_wide, wide_ips).unwrap();
+    table
+        .grant_peer("/apps/browser", peer_specific, specific_ips)
+        .unwrap();
+
+    // Longest-prefix match routes 10.0.5.7 to peer_specific, and 10.0.6.7 to peer_wide.
+    assert_eq!(
+        table.route_outbound("/apps/browser", IpAddr::V4([10, 0, 5, 7])),
+        Some(peer_specific)
+    );
+    assert_eq!(
+        table.route_outbound("/apps/browser", IpAddr::V4([10, 0, 6, 7])),
+        Some(peer_wide)
+    );
+
+    let pkt_specific = ipv4_packet([10, 1, 0, 1], [10, 0, 5, 7], 4);
+    assert_eq!(
+        table.authorize_outbound("/apps/browser", &peer_specific, &pkt_specific),
+        Ok(())
+    );
+    // Sending a /24 packet through the less-specific /16 peer is denied (prevents route hijack).
+    assert_eq!(
+        table.authorize_outbound("/apps/browser", &peer_wide, &pkt_specific),
+        Err(PolicyError::AllowedIpDenied)
+    );
+
+    // Unrelated app cannot use browser's peers.
+    assert_eq!(
+        table.authorize_outbound("/apps/notes", &peer_specific, &pkt_specific),
+        Err(PolicyError::PeerNotAuthorized)
+    );
+    assert_eq!(
+        table.authorize_outbound("/apps/browser", &peer_other, &pkt_specific),
+        Err(PolicyError::PeerNotAuthorized)
+    );
+
+    // Inbound spoofing check: peer_specific may only send from 10.0.5.0/24.
+    let inbound_ok = ipv4_packet([10, 0, 5, 99], [10, 1, 0, 1], 4);
+    let inbound_spoof = ipv4_packet([10, 0, 6, 99], [10, 1, 0, 1], 4);
+    assert_eq!(
+        table.authorize_inbound("/apps/browser", &peer_specific, &inbound_ok),
+        Ok(())
+    );
+    assert_eq!(
+        table.authorize_inbound("/apps/browser", &peer_specific, &inbound_spoof),
+        Err(PolicyError::AllowedIpDenied)
+    );
+
+    // Invalid CIDRs and wildcard app IDs are rejected.
+    assert!(Cidr::parse("10.0.0.1/33").is_err());
+    assert!(Cidr::parse("fd00::/129").is_err());
+    assert!(Cidr::parse("10.0.0/24").is_err());
+    assert_eq!(
+        table.grant_peer("/apps/*", peer_other, AllowedIps::new()),
+        Err(PolicyError::InvalidAppId)
+    );
+    assert_eq!(table.revoke_app("/apps/browser"), 2);
+}
