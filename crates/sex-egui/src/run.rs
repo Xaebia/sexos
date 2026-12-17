@@ -113,7 +113,7 @@ fn run_inner(options: Options, frame: &mut dyn FnMut(&egui::Context, egui::RawIn
                     keys::pointer_events(p.x, p.y, kind, ppp, ptr_mods, &mut events);
                 }
                 // Drops reach egui once dnd forwarding lands (sex_app::dnd holds the bytes).
-                WinEvent::Drop { .. } | WinEvent::DragEnded { .. } => {}
+                WinEvent::Drop { .. } | WinEvent::DragEnded { .. } | WinEvent::Hidden(_) | WinEvent::Shown => {}
                 // A text field's system context menu answered: the field takes it next frame.
                 WinEvent::Menu(e) => {
                     use sex_app::menu::Event as M;

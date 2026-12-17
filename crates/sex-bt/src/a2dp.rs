@@ -28,6 +28,12 @@ impl Packetizer {
     pub fn frames_per_packet(&self) -> usize { self.per_packet }
     /// PCM frames (stereo pairs) one SBC frame takes.
     pub fn samples_per_frame(&self) -> usize { self.enc.config.samples() }
+    /// Next RTP sequence number to be sent.
+    pub fn sequence(&self) -> u16 { self.seq }
+    /// Next RTP timestamp (in samples) to be sent.
+    pub fn timestamp(&self) -> u32 { self.timestamp }
+    /// Reset the SBC analysis filter history while keeping RTP sequence/timestamp continuity.
+    pub fn reset_encoder(&mut self) { self.enc.reset(); }
 
     /// One media packet from the front of `pcm`: as many whole SBC frames as it holds,
     /// up to a packet's worth. Returns (packet, pairs used); None when `pcm` is shorter

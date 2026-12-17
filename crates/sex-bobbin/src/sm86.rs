@@ -127,6 +127,12 @@ pub enum OpR<R> {
     /// `d = f32(half)`: the low or high 16 bits of `s` as an IEEE half, exactly
     /// (`HADD2.F32 d, -RZ, s.H0_H0` / `.H1_H1`; fixed latency).
     Hadd2F32 { d: R, s: R, high: bool },
+    /// `d = pack_f16x2(f16(lo), f16(hi))`: packs two FP32 registers into one FP16x2
+    /// register (`F2FP.F16.F32.PACK_AB d, hi, lo`; fixed latency), used to feed `HMMA`.
+    F2fpF16 { d: R, lo: R, hi: R },
+    /// Ampere tensor-core warp MMA (`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`):
+    /// `d:d+3 = a:a+3 * b:b+1 + c:c+3` (4-reg FP32 accum, 4-reg FP16x2 A, 2-reg FP16x2 B).
+    Hmma16816 { d: R, a: R, b: R, c: R },
     /// `d = float(s)` for an unsigned s, rounded up (the division's reciprocal seed).
     I2fRp { d: R, s: R },
     /// `d = u32(s)`, truncated toward zero, denormals flushed.
@@ -158,7 +164,16 @@ impl<R: Copy> OpR<R> {
     pub fn variable_latency(&self) -> bool {
         matches!(
             self,
-            OpR::S2r { .. } | OpR::Mufu { .. } | OpR::I2fRp { .. } | OpR::F2iU32 { .. } | OpR::ShflBfly { .. } | OpR::Lds { .. } | OpR::Sts { .. } | OpR::Ldg { .. } | OpR::Stg { .. }
+            OpR::S2r { .. }
+                | OpR::Mufu { .. }
+                | OpR::I2fRp { .. }
+                | OpR::F2iU32 { .. }
+                | OpR::ShflBfly { .. }
+                | OpR::Lds { .. }
+                | OpR::Sts { .. }
+                | OpR::Ldg { .. }
+                | OpR::Stg { .. }
+                | OpR::Hmma16816 { .. }
         )
     }
     pub fn writes_reg(&self) -> bool {
@@ -231,6 +246,17 @@ impl<R: Copy> OpR<R> {
                 f(*s, false, 1);
                 f(*d, true, 1)
             }
+            OpR::F2fpF16 { d, lo, hi } => {
+                f(*lo, false, 1);
+                f(*hi, false, 1);
+                f(*d, true, 1)
+            }
+            OpR::Hmma16816 { d, a, b, c } => {
+                f(*a, false, 4);
+                f(*b, false, 2);
+                f(*c, false, 4);
+                f(*d, true, 4)
+            }
             OpR::Mufu { d, s, .. } | OpR::ShflBfly { d, a: s, .. } | OpR::Lds { d, addr: s, .. } => {
                 f(*s, false, 1);
                 f(*d, true, 1)
@@ -281,6 +307,8 @@ impl<R: Copy> OpR<R> {
             OpR::ImadHi { d, a, b, c } => OpR::ImadHi { a: f(a), b: m(b, &mut f), c: f(c), d: f(d) },
             OpR::I2fp { d, s, signed } => OpR::I2fp { s: f(s), d: f(d), signed },
             OpR::Hadd2F32 { d, s, high } => OpR::Hadd2F32 { s: f(s), d: f(d), high },
+            OpR::F2fpF16 { d, lo, hi } => OpR::F2fpF16 { lo: f(lo), hi: f(hi), d: f(d) },
+            OpR::Hmma16816 { d, a, b, c } => OpR::Hmma16816 { a: f(a), b: f(b), c: f(c), d: f(d) },
             OpR::I2fRp { d, s } => OpR::I2fRp { s: f(s), d: f(d) },
             OpR::F2iU32 { d, s } => OpR::F2iU32 { s: f(s), d: f(d) },
             OpR::Fmnmx { d, a, b, max } => OpR::Fmnmx { a: f(a), b: m(b, &mut f), d: f(d), max },
@@ -538,6 +566,34 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(60, 2, if high { 3 } else { 2 });
             w.bit(72, true);
             w.bit(78, true);
+        }
+        // F2FP.F16.F32.PACK_AB d, hi, lo: packs two f32 regs into one f16x2 reg.
+        Op::F2fpF16 { d, lo, hi } => {
+            base = 0x03e;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, hi as u64);
+            w.set(32, 8, lo as u64);
+            w.bit(72, true);
+        }
+        // Ampere SM86 tensor-core HMMA.16816.F32 d, a, b, c (row.col, f32 accum, f16 inputs).
+        Op::Hmma16816 { d, a, b, c } => {
+            base = 0x03c;
+            form = 1;
+            debug_assert!(d == RZ || d % 4 == 0, "HMMA dst must be 4-aligned");
+            debug_assert!(a == RZ || a % 4 == 0, "HMMA src A must be 4-aligned");
+            debug_assert!(b == RZ || b % 2 == 0, "HMMA src B must be 2-aligned");
+            debug_assert!(c == RZ || c % 4 == 0, "HMMA src C must be 4-aligned");
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            w.set(32, 8, b as u64);
+            w.set(64, 8, c as u64);
+            // Layout: A row (0), B col (1); C/D dtype: F32 (1, 1); shape: 16816 (2).
+            w.bit(72, false);
+            w.bit(73, true);
+            w.set(74, 2, 1);
+            w.set(76, 2, 1);
+            w.set(78, 2, 2);
         }
         Op::I2fRp { d, s } => {
             base = 0x106;
@@ -848,6 +904,8 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Mufu { d, s, f } => alloc::format!("MUFU.{} {}, {}", f.name(), reg(d), reg(s)),
         Op::ImadHi { d, a, b, c } => alloc::format!("IMAD.HI.U32 {}, {}, {}, {}", reg(d), reg(a), src(b), reg(c)),
         Op::Hadd2F32 { d, s, high } => alloc::format!("HADD2.F32 {}, -RZ, {}.{}", reg(d), reg(s), if high { "H1_H1" } else { "H0_H0" }),
+        Op::F2fpF16 { d, lo, hi } => alloc::format!("F2FP.F16.F32.PACK_AB {}, {}, {}", reg(d), reg(hi), reg(lo)),
+        Op::Hmma16816 { d, a, b, c } => alloc::format!("HMMA.16816.F32 {}, {}, {}, {}", reg(d), reg(a), reg(b), reg(c)),
         Op::I2fp { d, s, signed } => alloc::format!("I2FP.F32.{} {}, {}", if signed { "S32" } else { "U32" }, reg(d), reg(s)),
         Op::I2fRp { d, s } => alloc::format!("I2F.U32.RP {}, {}", reg(d), reg(s)),
         Op::F2iU32 { d, s } => alloc::format!("F2I.FTZ.U32.TRUNC.NTZ {}, {}", reg(d), reg(s)),
