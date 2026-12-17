@@ -9,6 +9,71 @@ pub(crate) fn chrome_metrics()->sex_pdx::desktop_style::chrome::Metrics {
     sex_pdx::desktop_style::chrome::Metrics::new(sex_pdx::desktop_style::ui_scale())
 }
 pub(crate) fn desktop_bar_height()->i32 {chrome_metrics().bar()as i32}
+
+/// Collapsible SilkBar auto-hide state mirrored in `silk-shell` for hit-testing & work area.
+static mut SILKBAR_AUTOHIDE: silkbar_model::AutoHideState = silkbar_model::AutoHideState::new();
+/// True when `OP_SILKBAR_AUTOHIDE` needs to be (re-)sent to `sexdisplay` (e.g. Display was busy at boot).
+static mut SILKBAR_AUTOHIDE_OWED: bool = false;
+
+pub(crate) fn silkbar_autohide_enabled() -> bool {
+    unsafe { (*core::ptr::addr_of!(SILKBAR_AUTOHIDE)).enabled }
+}
+
+/// Top Y of the desktop work area for tiled/maximized windows:
+/// `0` when SilkBar auto-hide is enabled (full-height windows, SilkBar overlays on hover),
+/// otherwise `desktop_bar_height()`.
+pub(crate) fn desktop_work_top() -> i32 {
+    if silkbar_autohide_enabled() { 0 } else { desktop_bar_height() }
+}
+
+/// True when SilkBar is currently shown and interactive (always true when auto-hide is off).
+pub(crate) unsafe fn silkbar_is_visible() -> bool {
+    let st = &mut *core::ptr::addr_of_mut!(SILKBAR_AUTOHIDE);
+    if !st.enabled {
+        return true;
+    }
+    let bar_h = desktop_bar_height();
+    let trigger_h = (4 * chrome_metrics().scale() as i32).max(4);
+    let keep_open = TRAY_VIEW.menu != sex_pdx::tray::Menu::None
+        || silkbar_menus_glue::is_open()
+        || wifi_popover_glue::is_open()
+        || bg_apps_glue::is_open()
+        || bt_panel::is_open()
+        || notify_center_glue::is_open()
+        || meta_hub_glue::is_open()
+        || (*core::ptr::addr_of!(OVERVIEW)).is_open()
+        || LAUNCHER_ACTIVE
+        || CLOCK_ACTIVE
+        || STATUS_ACTIVE
+        || BELL_ACTIVE
+        || SCENE_SETTINGS_ACTIVE
+        || DESKTOP_RECORDING.stop_target();
+    let _ = st.step(sex_pdx::get_ticks(), POINTER_Y, bar_h, trigger_h, keep_open);
+    st.is_visible()
+}
+
+/// Main-loop tick: flushes any pending `OP_SILKBAR_AUTOHIDE` IPC to Display and steps linger state.
+pub(crate) unsafe fn tick_silkbar_autohide() {
+    if SILKBAR_AUTOHIDE_OWED {
+        let on = silkbar_autohide_enabled();
+        let (status, _) = pdx_call(SLOT_DISPLAY, silkbar_model::OP_SILKBAR_AUTOHIDE, on as u64, 0, 0);
+        if status == 0 {
+            SILKBAR_AUTOHIDE_OWED = false;
+        }
+    }
+    let _ = silkbar_is_visible();
+}
+
+/// Apply SilkBar auto-hide setting live: notifies `sexdisplay` and retiles active scene.
+pub(crate) unsafe fn set_silkbar_autohide(enabled: bool) {
+    let st = &mut *core::ptr::addr_of_mut!(SILKBAR_AUTOHIDE);
+    st.set_enabled(enabled, sex_pdx::get_ticks());
+    let (status, _) = pdx_call(SLOT_DISPLAY, silkbar_model::OP_SILKBAR_AUTOHIDE, enabled as u64, 0, 0);
+    SILKBAR_AUTOHIDE_OWED = status != 0;
+    tile_active_scene_frames();
+    sex_pdx::serial_record!("[shell.silkbar.autohide] enabled={} ok={}", enabled as u8, (status == 0) as u8);
+}
+
 pub(crate) fn frame_height()->i32 {chrome_metrics().title()as i32}
 pub(crate) fn frame_rim()->i32 {chrome_metrics().px(sex_pdx::desktop_style::chrome::RESIZE)as i32}
 pub(crate) fn frame_controls_end()->i32 {chrome_metrics().controls_end()as i32}
@@ -17,22 +82,26 @@ pub(crate) fn desktop_height() -> i32 {
 }
 
 fn layout_left() -> (i32, i32, u32, u32) {
-    (0, desktop_bar_height(), (desktop_width() as u32) / 2, (desktop_height() - desktop_bar_height()) as u32)
+    let top = desktop_work_top();
+    (0, top, (desktop_width() as u32) / 2, (desktop_height() - top).max(1) as u32)
 }
 
 fn layout_right() -> (i32, i32, u32, u32) {
-    (desktop_width() / 2, desktop_bar_height(), (desktop_width() as u32) / 2, (desktop_height() - desktop_bar_height()) as u32)
+    let top = desktop_work_top();
+    (desktop_width() / 2, top, (desktop_width() as u32) / 2, (desktop_height() - top).max(1) as u32)
 }
 
 pub(crate) fn layout_maximize() -> (i32, i32, u32, u32) {
-    (0, desktop_bar_height(), desktop_width() as u32, (desktop_height() - desktop_bar_height()) as u32)
+    let top = desktop_work_top();
+    (0, top, desktop_width() as u32, (desktop_height() - top).max(1) as u32)
 }
 
 /// Clamp surface position to stay within content area.
 /// Uses saturating arithmetic so policy drift never panics.
 pub(crate) fn clamp_position(x: i32, y: i32, w: u32, h: u32) -> (i32, i32) {
+    let top = desktop_work_top();
     let max_x = (desktop_width() as u32).saturating_sub(w) as i32;
-    let max_y = (desktop_height() as u32).saturating_sub(h).max(desktop_bar_height() as u32) as i32;
+    let max_y = (desktop_height() as u32).saturating_sub(h).max(top as u32) as i32;
     (x.clamp(0, max_x), y.clamp(desktop_bar_height(), max_y))
 }
 

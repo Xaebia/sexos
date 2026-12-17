@@ -31,6 +31,8 @@ pub fn pdx_call(_:u64,_:u64,_:u64,_:u64,_:u64)->(u64,u64){unreachable!("display 
 #[path="../crates/sex-pdx/src/app_catalog.rs"] #[allow(dead_code)] mod app_catalog;
 #[path="../servers/sexdisplay/src/surface_lifecycle.rs"] mod surface_lifecycle;
 #[path="../servers/sexdisplay/src/surface_groups.rs"] mod surface_groups;
+#[path="../servers/sexdisplay/src/silkbar_anim.rs"] mod silkbar_anim;
+static mut SILKBAR_ANIM:silkbar_anim::SilkBarAnim=silkbar_anim::SilkBarAnim::new();
 #[path="../servers/sexdisplay/src/recording_indicator.rs"] mod recording_indicator;
 use surface_lifecycle::*;
 use surface_groups::FrameGroups;
@@ -363,6 +365,20 @@ fn hover_bands_cover_window_edges_and_stand_for_their_bounds_only(){
  let mut t=damage::Bands::new();t.add_edges((10,40,3,3),10,4,1000,800,28);assert_eq!(t.parts(),&[damage::Rect{x:10,y:40,right:13,bottom:43}]);
 }
 #[test]
+fn hover_bands_skip_duplicate_and_subsumed_rects(){
+ let mut b=damage::Bands::new();
+ b.add_edges((100,100,200,100),28,8,1280,800,28);let px_once=b.pixels();
+ b.add_edges((100,100,200,100),28,8,1280,800,28);
+ assert_eq!(b.parts().len(),4);assert_eq!(b.pixels(),px_once);
+ b.add((120,104,50,10),1280,800,28);assert_eq!(b.parts().len(),4);
+}
+#[test]
+fn hover_bands_join_collinear_neighbours_without_waste(){
+ let mut b=damage::Bands::new();
+ b.add((100,100,80,20),1280,800,28);b.add((180,100,60,20),1280,800,28);
+ assert_eq!(b.parts(),&[damage::Rect{x:100,y:100,right:240,bottom:120}]);assert_eq!(b.pixels(),140*20);
+}
+#[test]
 fn text_damage_matches_full_compositor_with_focus_clipping_overlay_and_hidden_parent(){unsafe{
  // Existing screen, replace only app text, then compare damage to a fresh full
  // composite pixel-for-pixel. No screenshot occupancy substitutes for glyphs.
@@ -407,6 +423,7 @@ fn draw_launcher_panel(_: *mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapsh
 mod lock_screen{pub fn draw(_: *mut u32,_:usize,_:usize,_:usize)->bool{false}}
 mod bt_panel{pub fn draw(_: *mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod window_menu{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
+mod ruffle{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
 mod silkbar_menus{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize,_:&crate::scene::SceneSnapshot){}}
 mod bg_apps{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:&silkbar_model::SilkBar,_:u32,_:usize){}pub fn bar_fg_at(_:usize,_:usize,_:&silkbar_model::SilkBar,_:&crate::scene::SceneSnapshot,_:u32)->Option<u32>{None}}
 mod meta_hub{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
@@ -418,6 +435,8 @@ fn top_bar_menu_fg_at(_:usize,_:usize,_:&silkbar_model::SilkBar,_:&scene::SceneS
 // Frosted panels (S6b): no popup shows in this fixture, so no body is repainted under one.
 fn glass_body(_:*mut u32,_:usize,_:usize,_:&scene::SceneSnapshot,_:Plan){}
 mod program_tray{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
+/// Host double: no exclusive full-screen program in these cases.
+fn paint_fullscreen(_:*mut u32,_:usize,_:usize,_:&scene::SceneSnapshot,_:bool)->bool{false}
 fn draw_window_switcher(_:*mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapshot){}
 fn draw_screenshot_ui(_:*mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapshot){}
 fn draw_screen_share(_:*mut u32,_:usize,_:usize,_:usize,_:&scene::SceneSnapshot){}

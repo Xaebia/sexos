@@ -146,6 +146,32 @@ pub fn paint_strided(
     true
 }
 
+/// Draw one program pixel page edge to edge, independent of desktop chrome.
+/// The caller holds a published program page, whose dimensions were checked
+/// against its grant on intake. Never sample outside it while a resize is pending.
+/// Reads are volatile: the program owns the page and may write it concurrently.
+pub(crate) unsafe fn paint_page(out: &mut [u32], width: usize, page: *const u32, pw: usize, ph: usize) {
+    if page.is_null() || pw == 0 || ph == 0 {
+        out.fill(0);
+        return;
+    }
+    let height = out.len() / width;
+    if (pw, ph) == (width, height) {
+        for (i, pixel) in out.iter_mut().enumerate() {
+            *pixel = unsafe { page.add(i).read_volatile() } & ALPHA_MASK_U32;
+        }
+        return;
+    }
+    // The previous client size may be on screen for one publication before
+    // the program has answered its resize event with the full-size page.
+    for (y, row) in out.chunks_exact_mut(width).enumerate() {
+        let src = unsafe { page.add((y * ph / height) * pw) };
+        for (x, pixel) in row.iter_mut().enumerate() {
+            *pixel = unsafe { src.add(x * pw / width).read_volatile() } & ALPHA_MASK_U32;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,11 @@
+{
+  "control": [
+    { "VTOY_MENU_TIMEOUT": "3" },
+    { "VTOY_DEFAULT_IMAGE": "/ISO_NAME" },
+    { "VTOY_SECONDARY_BOOT_MENU": "0" },
+    { "VTOY_LINUX_REMOUNT": "1" }
+  ],
+  "injection": [
+    { "image": "/ISO_NAME", "archive": "/x17bench/x17bench-inject.tar.gz" }
+  ]
+}

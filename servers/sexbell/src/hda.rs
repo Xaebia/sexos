@@ -80,6 +80,7 @@ const SET_EAPD: u32 = 0x70c;
 const SET_FORMAT: u32 = 0x2;
 const SET_AMP: u32 = 0x3;
 const P_VENDOR: u32 = 0x00;
+const P_REVISION: u32 = 0x02;
 const P_NODES: u32 = 0x04;
 const P_FUNCTION: u32 = 0x05;
 const P_WIDGET: u32 = 0x09;
@@ -196,17 +197,17 @@ impl Hda {
         (self.mmio + offset as usize) as *mut T
     }
     #[cfg(not(device_model))]
-    fn r8(&self, o: u32) -> u8 { unsafe { self.reg::<u8>(o).read_volatile() } }
+    fn r8(&self, o: u32) -> u8 { let v = unsafe { self.reg::<u8>(o).read_volatile() }; crate::hw_trace::read(o, v as u32) as u8 }
     #[cfg(not(device_model))]
-    fn r16(&self, o: u32) -> u16 { unsafe { self.reg::<u16>(o).read_volatile() } }
+    fn r16(&self, o: u32) -> u16 { let v = unsafe { self.reg::<u16>(o).read_volatile() }; crate::hw_trace::read(o, v as u32) as u16 }
     #[cfg(not(device_model))]
-    fn r32(&self, o: u32) -> u32 { unsafe { self.reg::<u32>(o).read_volatile() } }
+    fn r32(&self, o: u32) -> u32 { let v = unsafe { self.reg::<u32>(o).read_volatile() }; crate::hw_trace::read(o, v) }
     #[cfg(not(device_model))]
-    fn w8(&mut self, o: u32, v: u8) { unsafe { self.reg::<u8>(o).write_volatile(v) } }
+    fn w8(&mut self, o: u32, v: u8) { crate::hw_trace::write(o, v as u32); unsafe { self.reg::<u8>(o).write_volatile(v) } }
     #[cfg(not(device_model))]
-    fn w16(&mut self, o: u32, v: u16) { unsafe { self.reg::<u16>(o).write_volatile(v) } }
+    fn w16(&mut self, o: u32, v: u16) { crate::hw_trace::write(o, v as u32); unsafe { self.reg::<u16>(o).write_volatile(v) } }
     #[cfg(not(device_model))]
-    fn w32(&mut self, o: u32, v: u32) { unsafe { self.reg::<u32>(o).write_volatile(v) } }
+    fn w32(&mut self, o: u32, v: u32) { crate::hw_trace::write(o, v); unsafe { self.reg::<u32>(o).write_volatile(v) } }
     // Host fuzzing (fuzz/drivers, drv_hda): the registers are a device model.
     #[cfg(device_model)]
     fn r8(&self, o: u32) -> u8 { let _ = self.reg::<u8>(o); crate::device_model::read(o, 1) as u8 }
@@ -322,6 +323,8 @@ impl Hda {
             let at = RIRB_AT + self.rirb_rp as usize * 8;
             self.sync(at, 8);
             let (answer, extra) = unsafe { (self.dma::<u32>(at).read_volatile(), self.dma::<u32>(at + 4).read_volatile()) };
+            #[cfg(not(device_model))]
+            { let mut e = [0u8; 8]; e[..4].copy_from_slice(&answer.to_le_bytes()); e[4..].copy_from_slice(&extra.to_le_bytes()); crate::hw_trace::dma(at as u64, &e); }
             // Clear the response count so the controller keeps sending commands.
             self.w8(RIRBSTS, 0x05);
             if extra & 0x10 == 0 { return Some(answer); } // skip unsolicited responses
@@ -494,21 +497,13 @@ impl Hda {
         let sense = self.verb(pin, GET_PIN_SENSE, 0).unwrap_or(0);
         let mut channels = 2u8;
         if sense & d::SENSE_PRESENT != 0 && sense & d::SENSE_ELD_VALID != 0 {
-            let size = (self.verb(pin, d::GET_HDMI_DIP_SIZE, 0x08).unwrap_or(0) & 0xff) as usize;
-            let mut eld = [0u8; 256];
-            let size = size.min(eld.len());
-            for (i, b) in eld[..size].iter_mut().enumerate() {
-                let v = self.verb(pin, d::GET_HDMI_ELDD, i as u32).unwrap_or(0);
-                if v & 1 << 31 == 0 { break; }
-                *b = v as u8;
-            }
-            match d::parse_eld(&eld[..size]) {
-                Some(e) => {
+            match self.read_eld(pin) {
+                Ok(e) => {
                     channels = 2.min(e.pcm_channels);
                     sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} name={} channels={} rates={:#x} dp={} plays_48k={}",
                         route.codec, pin, core::str::from_utf8(e.name()).unwrap_or("?"), e.pcm_channels, e.pcm_rates, e.displayport as u8, e.plays_48k() as u8);
                 }
-                None => sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} eld=invalid size={}", route.codec, pin, size),
+                Err(size) => sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} eld=invalid size={}", route.codec, pin, size),
             }
         } else {
             sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} present={} eld_valid=0", route.codec, pin, (sense & d::SENSE_PRESENT != 0) as u8);
@@ -520,6 +515,49 @@ impl Hda {
         for b in frame { let _ = self.verb(pin, d::SET_HDMI_DIP_DATA, b as u32); }
         // Send it every frame ("best effort").
         let _ = self.verb(pin, d::SET_HDMI_DIP_XMIT, 0xc0);
+    }
+
+    /// The ELD of the monitor on `pin` of the current codec: AMD display codecs keep
+    /// none and answer vendor verbs instead (`crate::hdmi::ati_eld`); others hand
+    /// their ELD buffer over byte by byte. Err: the bytes read, when it does not parse.
+    fn read_eld(&mut self, pin: u32) -> Result<crate::hdmi::Eld, usize> {
+        use crate::hdmi as d;
+        let vendor = self.param(0, P_VENDOR);
+        if d::is_amd_display_codec(vendor) {
+            let rev3 = d::ati_rev3_or_later(vendor, self.param(0, P_REVISION));
+            let mut eld = [0u8; d::ATI_ELD_BYTES];
+            let size = d::ati_eld(rev3, |v, p| self.verb(pin, v, p), &mut eld).ok_or(0usize)?;
+            return d::parse_eld(&eld[..size]).ok_or(size);
+        }
+        let size = (self.verb(pin, d::GET_HDMI_DIP_SIZE, 0x08).unwrap_or(0) & 0xff) as usize;
+        let mut eld = [0u8; 256];
+        let size = size.min(eld.len());
+        for (i, b) in eld[..size].iter_mut().enumerate() {
+            let v = self.verb(pin, d::GET_HDMI_ELDD, i as u32).unwrap_or(0);
+            if v & 1 << 31 == 0 { break; }
+            *b = v as u8;
+        }
+        d::parse_eld(&eld[..size]).ok_or(size)
+    }
+
+    /// Output `k`'s pin sense (a monitor pin: present, ELD valid).
+    pub fn sense(&mut self, k: usize) -> u32 {
+        let Some(r) = self.routes.get(k).copied().flatten() else { return 0 };
+        let home = self.codec;
+        self.codec = r.codec;
+        let v = self.verb(r.pin, GET_PIN_SENSE, 0).unwrap_or(0);
+        self.codec = home;
+        v
+    }
+
+    /// The ELD of the monitor on output `k`, when one is there and it reads.
+    pub fn eld(&mut self, k: usize) -> Option<crate::hdmi::Eld> {
+        let r = self.routes.get(k).copied().flatten().filter(|r| r.display.is_some())?;
+        let home = self.codec;
+        self.codec = r.codec;
+        let e = self.read_eld(r.pin).ok();
+        self.codec = home;
+        e
     }
 
     fn stream(&mut self) -> Result<(), &'static str> {
@@ -543,6 +581,25 @@ impl Hda {
     /// `irq`: the lease has a vector, so periods end with an interrupt. `pci_vendor`:
     /// the controller's PCI vendor (AMD's may skip the caches, see `flush`).
     pub fn open(view: m::RegionView, dma: m::RegionView, irq: bool, pci_vendor: u16) -> Result<Hda, &'static str> {
+        // The boot's first bring-up is recorded for hardware replay (crate::hw_trace).
+        #[cfg(not(device_model))]
+        {
+            crate::hw_trace::start();
+            let t = crate::hw_trace::tap();
+            t.meta_hex("bus", dma.dma_address.unwrap_or(0));
+            t.meta_hex("vendor", pci_vendor as u64);
+            t.meta_hex("irq", irq as u64);
+        }
+        let r = Self::open_inner(view, dma, irq, pci_vendor);
+        #[cfg(not(device_model))]
+        {
+            if let Err(e) = &r { crate::hw_trace::tap().mark(e); }
+            crate::hw_trace::tap().meta("result", if r.is_ok() { "ok" } else { "err" });
+            crate::hw_trace::finish();
+        }
+        r
+    }
+    fn open_inner(view: m::RegionView, dma: m::RegionView, irq: bool, pci_vendor: u16) -> Result<Hda, &'static str> {
         let dma_pa = dma.dma_address.ok_or("no_dma_address")?;
         if (dma.length as usize) < POOL_NEEDS { return Err("dma_small"); }
         let mut h = Hda { mmio: view.virtual_address as usize, length: view.length as usize,

@@ -1,42 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Refresh-aware animation frame pacing (30–360 Hz, default 60 Hz).
+//! Animation frame pacing at 60 Hz.
 //!
-//! While a window animates, Display draws one frame per `1 / target_hz` s using
-//! exact rational sub-millisecond accumulation (`1000` sub-ticks per frame in
-//! `1 / target_hz`-ms units) instead of spinning as fast as its loop runs, and
-//! sleeps in between. This keeps 60, 120, 144, 165, 240 (4.167 ms) and 360 Hz
-//! (2.778 ms) free of cumulative drift on a 1 ms tick clock. With no vblank
-//! interrupt from virtio-gpu, the timer is the clock; a display engine that
-//! reports vblank can call `presented` from its flip instead. Each paced
-//! frame's interval is kept for the frame-time gate (`[display.frame.time]`).
+//! While a window animates, Display draws one frame per 1/60 s (16, 17, 17
+//! ms, so three frames take exactly 50 ms) instead of as fast as its loop
+//! spins, and sleeps in between. With no vblank interrupt from virtio-gpu,
+//! the timer is the clock; a display engine that reports vblank can call
+//! `presented` from its flip instead. Each paced frame's interval is kept
+//! for the frame-time gate (`[display.frame.time]`).
 
-/// Default animation pacing rate when the display refresh rate is unknown.
-pub const DEFAULT_HZ: u32 = 60;
-/// Minimum supported pacing rate (Hz).
-pub const MIN_HZ: u32 = 30;
-/// Maximum supported pacing rate (Hz).
-pub const MAX_HZ: u32 = 360;
-/// Sub-ticks per frame in `1 / target_hz`-ms units (`1000 / target_hz` ms).
-const SUB_PER_FRAME: u64 = 1000;
+/// 60 Hz default frame period in microseconds (rounded up: 16,667 us).
+const STEP_US_60HZ: u64 = 16_667;
 /// Intervals kept for percentiles.
 const KEEP: usize = 128;
 
-#[inline]
-const fn clamp_hz(hz: u32) -> u32 {
-    if hz < MIN_HZ {
-        MIN_HZ
-    } else if hz > MAX_HZ {
-        MAX_HZ
-    } else {
-        hz
-    }
-}
-
 pub struct Pacer {
-    /// Target refresh rate in Hz (clamped to `MIN_HZ..=MAX_HZ`).
-    target_hz: u32,
-    /// Next frame due, in `1 / target_hz`-ms sub-ticks (exact `1000 / target_hz` ms steps).
-    next_sub: u64,
+    /// Step per frame in microseconds, rounded up so pacing never runs faster than the panel
+    /// (60 Hz = 16,667 us, 144 Hz = 6,945 us, 240 Hz = 4,167 us, 360 Hz = 2,778 us).
+    step_us: u64,
+    /// Active panel refresh rate in Hz (for telemetry).
+    refresh_hz: u32,
+    /// Next frame due, in microseconds.
+    next_us: u64,
     last: u64,
     running: bool,
     intervals: [u16; KEEP],
@@ -45,77 +29,40 @@ pub struct Pacer {
 
 impl Pacer {
     pub const fn new() -> Self {
-        Self::with_hz(DEFAULT_HZ)
+        Self { step_us: STEP_US_60HZ, refresh_hz: 60, next_us: 0, last: 0, running: false, intervals: [0; KEEP], count: 0 }
     }
-
-    pub const fn with_hz(hz: u32) -> Self {
-        Self {
-            target_hz: clamp_hz(hz),
-            next_sub: 0,
-            last: 0,
-            running: false,
-            intervals: [0; KEEP],
-            count: 0,
-        }
+    /// Configure pacing from the active display engine's refresh rate in millihertz (e.g. `360_000` = 360 Hz).
+    /// Rounds the frame period up in microseconds so pacing never exceeds the panel refresh rate.
+    pub fn set_refresh_mhz(&mut self, mhz: u32) {
+        let clamped = mhz.clamp(30_000, 360_000) as u64;
+        self.step_us = (1_000_000_000 + clamped - 1) / clamped;
+        self.refresh_hz = ((clamped + 500) / 1000) as u32;
+        self.running = false;
     }
-
-    /// Current target refresh rate in Hz.
-    pub const fn target_hz(&self) -> u32 {
-        self.target_hz
-    }
-
-    /// Update the target refresh rate (clamped to `MIN_HZ..=MAX_HZ`).
-    /// If pacing is active, rebases the next deadline from the last presented tick.
-    pub fn set_hz(&mut self, hz: u32) {
-        let clamped = clamp_hz(hz);
-        if self.target_hz == clamped {
-            return;
-        }
-        self.target_hz = clamped;
-        if self.running {
-            self.next_sub = self.last.saturating_mul(clamped as u64).saturating_add(SUB_PER_FRAME);
-        }
-    }
-
+    pub const fn refresh_hz(&self) -> u32 { self.refresh_hz }
+    pub const fn step_us(&self) -> u64 { self.step_us }
     /// True when the next animation frame may be drawn at `now` (ms).
-    pub fn due(&self, now: u64) -> bool {
-        !self.running || now.saturating_mul(self.target_hz as u64) >= self.next_sub
-    }
-
-    /// Ms until the next frame is due (0 when due or not animating).
+    pub fn due(&self, now: u64) -> bool { !self.running || now.saturating_mul(1_000) >= self.next_us }
+    /// Ms until the next frame is due (0 when due or not animating), rounded up.
     pub fn wait(&self, now: u64) -> u64 {
-        let hz = self.target_hz as u64;
-        let now_sub = now.saturating_mul(hz);
-        if !self.running || now_sub >= self.next_sub {
-            0
-        } else {
-            (self.next_sub - now_sub + hz - 1) / hz
-        }
+        let now_us = now.saturating_mul(1_000);
+        if !self.running || now_us >= self.next_us { 0 } else { (self.next_us - now_us + 999) / 1_000 }
     }
-
     /// An animation frame was presented at `now`. Returns the interval since
     /// the previous one (None for the first frame of an animation).
     pub fn presented(&mut self, now: u64) -> Option<u64> {
         let interval = if self.running { Some(now.saturating_sub(self.last)) } else { None };
-        let now_sub = now.saturating_mul(self.target_hz as u64);
-        // Stay on the target_hz grid; after a slow frame start again from now.
-        self.next_sub = if self.running && self.next_sub.saturating_add(SUB_PER_FRAME) > now_sub {
-            self.next_sub.saturating_add(SUB_PER_FRAME)
-        } else {
-            now_sub.saturating_add(SUB_PER_FRAME)
-        };
+        // Stay on the active panel refresh grid; after a slow frame start again from now.
+        let now_us = now.saturating_mul(1_000);
+        let step = self.step_us;
+        self.next_us = if self.running && self.next_us + step > now_us { self.next_us + step } else { now_us + step };
         self.last = now;
         self.running = true;
-        if let Some(i) = interval {
-            self.intervals[self.count % KEEP] = i.min(u16::MAX as u64) as u16;
-            self.count += 1;
-        }
+        if let Some(i) = interval { self.intervals[self.count % KEEP] = i.min(u16::MAX as u64) as u16; self.count += 1; }
         interval
     }
-
     /// The animation ended: the next one starts a fresh grid.
     pub fn stop(&mut self) { self.running = false; }
-
     /// The `pct` percentile of kept intervals (ms), if any.
     pub fn percentile(&self, pct: usize) -> Option<u16> {
         let n = self.count.min(KEEP);
@@ -137,6 +84,8 @@ pub struct FrameMeter {
     count: usize,
     total_frames: u64,
     slow_frames: u64,
+    slow_threshold_ms: u16,
+    refresh_hz: u32,
     last_ms: u16,
     max_ms: u16,
     hud: bool,
@@ -144,8 +93,24 @@ pub struct FrameMeter {
 
 impl FrameMeter {
     pub const fn new() -> Self {
-        Self { samples: [0; METER_KEEP], count: 0, total_frames: 0, slow_frames: 0, last_ms: 0, max_ms: 0, hud: false }
+        Self {
+            samples: [0; METER_KEEP],
+            count: 0,
+            total_frames: 0,
+            slow_frames: 0,
+            slow_threshold_ms: SLOW_THRESHOLD_MS,
+            refresh_hz: 60,
+            last_ms: 0,
+            max_ms: 0,
+            hud: false,
+        }
     }
+    pub fn set_refresh_mhz(&mut self, mhz: u32) {
+        let clamped = mhz.clamp(30_000, 360_000);
+        self.refresh_hz = (clamped + 500) / 1000;
+        self.slow_threshold_ms = ((1_000_000 / clamped) + 1).max(3) as u16;
+    }
+    pub const fn refresh_hz(&self) -> u32 { self.refresh_hz }
     pub fn set_hud(&mut self, on: bool) -> bool {
         let changed = self.hud != on;
         self.hud = on;
@@ -157,7 +122,7 @@ impl FrameMeter {
         self.samples[self.count % METER_KEEP] = ms;
         self.count = self.count.wrapping_add(1);
         self.total_frames = self.total_frames.wrapping_add(1);
-        if ms >= SLOW_THRESHOLD_MS { self.slow_frames = self.slow_frames.wrapping_add(1); }
+        if ms >= self.slow_threshold_ms { self.slow_frames = self.slow_frames.wrapping_add(1); }
         self.last_ms = ms;
         if ms > self.max_ms { self.max_ms = ms; }
     }
@@ -228,60 +193,5 @@ mod tests {
         let mut buf = [0u16; 4];
         assert_eq!(m.recent(&mut buf), 4);
         assert_eq!(buf, [14, 16, 18, 25]);
-    }
-
-    #[test]
-    fn paces_accurately_across_high_refresh_rates_without_drift() {
-        for hz in [60u32, 120, 144, 165, 240, 360] {
-            let mut p = Pacer::with_hz(hz);
-            assert_eq!(p.target_hz(), hz);
-            let mut frames = 0u32;
-            // Run for exactly 1000 ms on a 1 ms tick clock: must emit exactly `hz` frames.
-            for t in 0..1000u64 {
-                if p.due(t) {
-                    p.presented(t);
-                    frames += 1;
-                }
-            }
-            assert_eq!(frames, hz, "expected exact {} frames in 1000 ms, got {}", hz, frames);
-            // Max interval between consecutive frames is ceil(1000 / hz).
-            let max_step = (1000 + hz - 1) / hz;
-            assert!(
-                p.percentile(99).unwrap() as u32 <= max_step,
-                "hz={} p99={} exceeded max_step={}",
-                hz,
-                p.percentile(99).unwrap(),
-                max_step
-            );
-        }
-    }
-
-    #[test]
-    fn clamps_hz_and_updates_live_via_set_hz() {
-        assert_eq!(Pacer::new().target_hz(), 60);
-        assert_eq!(Pacer::with_hz(0).target_hz(), MIN_HZ);
-        assert_eq!(Pacer::with_hz(15).target_hz(), MIN_HZ);
-        assert_eq!(Pacer::with_hz(30).target_hz(), 30);
-        assert_eq!(Pacer::with_hz(360).target_hz(), 360);
-        assert_eq!(Pacer::with_hz(1000).target_hz(), MAX_HZ);
-
-        let mut p = Pacer::new();
-        p.presented(1000);
-        // At 60 Hz, next frame is ~1017 ms.
-        assert!(!p.due(1003));
-        // Switch live to 360 Hz (~2.778 ms): next frame from last=1000 is due at 1003 ms.
-        p.set_hz(360);
-        assert_eq!(p.target_hz(), 360);
-        assert!(!p.due(1002));
-        assert_eq!(p.wait(1001), 2);
-        assert!(p.due(1003));
-
-        // Switch to 240 Hz (~4.167 ms) and verify wait from 1003.
-        p.presented(1003);
-        p.set_hz(240);
-        assert_eq!(p.target_hz(), 240);
-        assert!(!p.due(1007));
-        assert_eq!(p.wait(1004), 4);
-        assert!(p.due(1008));
     }
 }

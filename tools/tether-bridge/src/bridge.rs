@@ -73,10 +73,12 @@ pub struct BridgeState {
     pub snapshots: Mutex<Vec<String>>,
     /// The agent behind ACP now ("antigravity", "claude" or "codex").
     pub agent: Mutex<String>,
-    /// The live session's peer IP and when it last sent anything after authenticating:
-    /// a second Tether app on the same machine must not take its place (two copies
-    /// preempting each other every few seconds made the link flap on the x17).
-    pub live_peer: Mutex<Option<(String, Instant)>>,
+    /// The live session's peer IP, when it last sent anything after authenticating, and
+    /// its optional monotonic `instance_gen` from `/data/tether/instance.gen`:
+    /// a duplicate Tether without a newer `instance_gen` must not take its place (two copies
+    /// preempting each other every few seconds made the link flap on the x17), whereas a
+    /// relaunch with a strictly newer `instance_gen` intentionally supersedes the old one.
+    pub live_peer: Mutex<Option<(String, Instant, Option<u64>)>>,
 }
 
 impl BridgeState {
@@ -482,7 +484,7 @@ fn perform_host_handshake(
     stream: &mut TcpStream,
     dec: &mut FrameDecoder,
     pin: Option<&str>,
-) -> Result<CapabilityMode, String> {
+) -> Result<(CapabilityMode, Option<u64>), String> {
     // 1. Send magic + Hello
     let mut hello_wire = Vec::new();
     hello_wire.extend_from_slice(&MAGIC);
@@ -499,12 +501,10 @@ fn perform_host_handshake(
     if client_hello.kind != FrameKind::Hello {
         return Err(String::from("expected Hello from SexOS client"));
     }
-    let cap_u8 = json_get_u64(
-        &String::from_utf8_lossy(&client_hello.payload),
-        "capability",
-    )
-    .unwrap_or(0) as u8;
+    let hello_text = String::from_utf8_lossy(&client_hello.payload);
+    let cap_u8 = json_get_u64(&hello_text, "capability").unwrap_or(0) as u8;
     let cap = CapabilityMode::from_u8(cap_u8).unwrap_or(CapabilityMode::Observe);
+    let instance_gen = json_get_u64(&hello_text, "instance_gen");
 
     // 3. Optional PIN mutual challenge-response
     if let Some(expected_pin) = pin {
@@ -533,7 +533,7 @@ fn perform_host_handshake(
         stream.write_all(&ok.to_bytes()).map_err(|e| e.to_string())?;
     }
 
-    Ok(cap)
+    Ok((cap, instance_gen))
 }
 
 enum AcpBackend {
@@ -1312,7 +1312,7 @@ pub fn handle_sexos_session(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
 
     let mut dec = FrameDecoder::new(true);
-    let cap = match perform_host_handshake(&mut stream, &mut dec, cfg.pin.as_deref()) {
+    let (cap, instance_gen) = match perform_host_handshake(&mut stream, &mut dec, cfg.pin.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("tether-bridge: handshake failed with {}: {}", peer, e);
@@ -1321,15 +1321,30 @@ pub fn handle_sexos_session(
         }
     };
 
-    // A live session from the same machine (another copy of the app) keeps the link;
-    // this one is refused instead of preempting it. A session that has gone quiet (no
-    // frame for DUPLICATE_LIVE) is taken over as before: that is a reconnect.
+    // A live session from the same machine (another copy of the app) keeps the link
+    // UNLESS the newcomer carries a strictly newer monotonic `instance_gen` (intentional
+    // single-instance relaunch/replace). A session that has gone quiet (no frame for
+    // DUPLICATE_LIVE) is taken over as before: that is a reconnect.
     let ip = peer.rsplit_once(':').map(|(h, _)| String::from(h)).unwrap_or_else(|| peer.clone());
-    if let Some((live_ip, at)) = state.live_peer.lock().unwrap().clone() {
+    if let Some((live_ip, at, live_gen)) = state.live_peer.lock().unwrap().clone() {
         if live_ip == ip && at.elapsed() < DUPLICATE_LIVE && state.connected.load(Ordering::SeqCst) {
-            eprintln!("tether-bridge: refused {}: another Tether on that machine is connected and live", peer);
-            let _ = stream.shutdown(Shutdown::Both);
-            return;
+            let supersedes = match (instance_gen, live_gen) {
+                (Some(new_g), Some(old_g)) => new_g > old_g,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if !supersedes {
+                eprintln!(
+                    "tether-bridge: refused {} (instance_gen={:?}): another Tether on that machine is connected and live (live_gen={:?})",
+                    peer, instance_gen, live_gen
+                );
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+            eprintln!(
+                "tether-bridge: {} (instance_gen={:?}) supersedes live session (live_gen={:?})",
+                peer, instance_gen, live_gen
+            );
         }
     }
     let my_gen = state.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1342,15 +1357,19 @@ pub fn handle_sexos_session(
     }
 
     eprintln!(
-        "tether-bridge: SexOS connected from {} (gen={}, capability: {})",
+        "tether-bridge: SexOS connected from {} (gen={}, instance_gen={:?}, capability: {})",
         peer,
         my_gen,
+        instance_gen,
         cap.label()
     );
     state.connected.store(true, Ordering::SeqCst);
     state.kill_switch_active.store(false, Ordering::SeqCst);
     *state.peer_addr.lock().unwrap() = Some(peer.clone());
     *state.capability_mode.lock().unwrap() = cap;
+    if instance_gen.is_some() {
+        *state.live_peer.lock().unwrap() = Some((ip.clone(), Instant::now(), instance_gen));
+    }
 
     let (out_tx, out_rx) = mpsc::channel::<Frame>();
     *state.out_tx.lock().unwrap() = Some(out_tx.clone());
@@ -1438,7 +1457,7 @@ pub fn handle_sexos_session(
                 last_rx = Instant::now();
                 if state.session_gen.load(Ordering::SeqCst) == my_gen {
                     let ip = peer.rsplit_once(':').map(|(h, _)| String::from(h)).unwrap_or_else(|| peer.clone());
-                    *state.live_peer.lock().unwrap() = Some((ip, last_rx));
+                    *state.live_peer.lock().unwrap() = Some((ip, last_rx, instance_gen));
                 }
                 if let Err(e) = dec.push(&tmp[..n]) {
                     disconnect_reason = format!("buffer error: {:?}", e);

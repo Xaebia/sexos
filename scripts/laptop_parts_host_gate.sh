@@ -4,10 +4,14 @@
 #   tables (picking, chains, plans), mute and mic-mute LEDs, against a codec model;
 #   then the tables are compared with Linux (scripts/gen_realtek_hda_tables.py
 #   --check; skipped with a NOTE when GitHub cannot be reached).
+# - crates/sex-hid-sensor: HID sensor hub (ALS, accelerometer, gyro, compass,
+#   lid/hinge where the hub reports it): descriptor parse, attribute lookup,
+#   power/report states, Linux unit scaling.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 cargo test --locked -p sex-hda-realtek
+cargo test --locked -p sex-hid-sensor
 set +e
 python3 scripts/gen_realtek_hda_tables.py --check
 rc=$?

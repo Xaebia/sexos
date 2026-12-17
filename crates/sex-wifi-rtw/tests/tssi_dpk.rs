@@ -89,6 +89,7 @@ fn rig() -> Rig {
         match step {
             start::Step::More { wait_us } => rig.now += wait_us.max(1) as u64,
             start::Step::Done => break,
+            start::Step::Btc(_) => rig.start.btc_done(),
         }
     }
     assert!(rig.start.running());

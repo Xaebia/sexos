@@ -1,0 +1,12 @@
+[package]
+name = "sex-edge"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SexOS Server Edition Engine 1: unified no_std Edge/Ingress Reverse Proxy, DNS/Ad-Blocking (sexdns), TLS 1.3 SNI + ACME v2 Auto-Cert, Multi-Tailnet Coordinator & STUN/TURN Engine"
+
+[dependencies]
+sex-http = { path = "../sex-http" }
+sex-ice = { path = "../sex-ice" }
+sex-shields = { path = "../sex-shields" }
+sex-wg = { path = "../sex-wg" }
