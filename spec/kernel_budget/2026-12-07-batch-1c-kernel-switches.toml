@@ -1,0 +1,2 @@
+change = -184
+reason = "Lowered. Batch 1c removed dead zero-reference kernel switches SEXOS_JITTER (kernel/src/jitter.rs) and cfg(scheduler_wake_proof) (kernel/src/scheduler.rs), archived at archive/proof-switches-1c-2026-12-07. Kernel measures 28,509 formatted code lines (total privileged 30,883)."
