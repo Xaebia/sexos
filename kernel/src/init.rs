@@ -527,8 +527,11 @@ pub fn init() {
             assert!(pd.find_capability(sex_pdx::SLOT_BELL as u32).is_none(),"BOOT_PROGRAM_BELL_COLLISION");
             pd.grant_capability(sex_pdx::SLOT_BELL,crate::capability::CapabilityData::Domain(sexbell_id));
         }
-        // NVK: a program's Vulkan driver calls the GPU service, which checks the sender per op.
-        if sexgpu_id!=0 {
+    }
+    // NVK: program rows and Spindle call the GPU service, which checks the sender per op.
+    if sexgpu_id!=0 {
+        for row in sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i|matches!(i.app,sex_pdx::app_catalog::App::Program|sex_pdx::app_catalog::App::Spindle)) {
+            let pd=crate::ipc::DOMAIN_REGISTRY.get(row.target).expect("BOOT_GPU_ROUTE_SUBJECT");
             assert!(pd.find_capability(sex_pdx::nvidia_gpu::SWEEP_SLOT as u32).is_none(),"BOOT_PROGRAM_GPU_COLLISION");
             pd.grant_capability(sex_pdx::nvidia_gpu::SWEEP_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id));
         }

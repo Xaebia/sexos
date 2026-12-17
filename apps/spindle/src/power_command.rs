@@ -189,6 +189,20 @@ pub fn gpu_command(args: &[u8], sb: &mut Scrollback) {
             crate::hw_command::newest(b"[sexacpi.gpu.on]", sb);
             crate::hw_command::newest(b"[sexacpi.gpu]", sb);
             crate::hw_command::newest(b"[gpu.power] ", sb);
+            if let Some(t) = sex_pdx::nvidia_gpu::telemetry() {
+                let boost = if t.boosted != 0 { "on" } else { "off" };
+                say!(
+                    sb,
+                    "  RTX telemetry: temp={} C  vram={}/{} MiB  boost={}  nvdec={} nvenc={} ofa={}",
+                    t.temp_c,
+                    t.vram_used_mib,
+                    t.vram_total_mib,
+                    boost,
+                    t.nvdec,
+                    t.nvenc,
+                    t.ofa,
+                );
+            }
             return;
         }
         _ => { sb.push(usage); return; }

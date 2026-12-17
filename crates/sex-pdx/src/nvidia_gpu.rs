@@ -553,3 +553,38 @@ pub mod ring_v3;
 
 #[path = "nvk_v3.rs"]
 pub mod v3;
+
+/// Query live read-only GPU telemetry from `sexgpu-nv` (`v3::TELEMETRY`, `epoch = 0`).
+///
+/// Returns `None` gracefully if `sexgpu-nv` is absent, dormant, restarts, times out,
+/// or returns an NVK v3 error word (`>= v3::ERROR_FLOOR`).
+#[cfg(target_arch = "x86_64")]
+pub fn telemetry() -> Option<v3::Telemetry> {
+    let w = v3::Call::Telemetry { epoch: 0 }.wire();
+    let deadline = crate::get_ticks().saturating_add(250);
+    let mut cur = crate::ipc_recv::pdx_call_recv(
+        SWEEP_SLOT,
+        w.opcode,
+        w.args[0],
+        w.args[1],
+        w.args[2],
+    )
+    .ok()?;
+    loop {
+        if let Some(m) = cur {
+            if m.type_id == 1 && m.caller_pd == GPU_PD {
+                if crate::ipc_recv::is_peer_restarted(&m, GPU_PD) {
+                    return None;
+                }
+                return v3::Telemetry::unpack(m.arg0);
+            }
+        }
+        if crate::get_ticks() > deadline {
+            return None;
+        }
+        cur = crate::pdx_try_listen_raw(0);
+        if cur.is_none() {
+            crate::sys_yield();
+        }
+    }
+}
