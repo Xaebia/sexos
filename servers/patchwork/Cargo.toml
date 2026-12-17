@@ -3,7 +3,10 @@ name = "patchwork"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "Patchwork OTA feed model: tagged A/B delta manifests, anti-rollback epochs, boot-slot health (host-tested, not wired in)"
+description = "Patchwork OTA feed model: hybrid CNSA 2.0 (SLH-DSA root + Ed25519/ML-DSA-87 release) A/B delta manifests, anti-rollback epochs, boot-slot health"
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+sex-crypt = { path = "../../crates/sex-crypt", features = ["hybrid"] }
