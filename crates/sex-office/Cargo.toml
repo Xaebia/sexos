@@ -9,6 +9,7 @@ description = "Shared painting for the SexOS office apps: rectangles and cached 
 sex-font = { path = "../sex-font", default-features = false }
 sex-pdx = { path = "../sex-pdx" }
 sex-icons = { path = "../sex-icons" }
+sex-theme = { path = "../sex-theme" }
 
 [dev-dependencies]
 sex-font = { path = "../sex-font", features = ["bundled-fonts"] }

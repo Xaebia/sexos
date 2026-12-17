@@ -219,7 +219,7 @@ def main():
   g['wait'](r'\[display.ruffle.draw\] depth=1 lit=-?\d+ ',0,30)
   time.sleep(1);q.cmd('screendump',{'filename':str(a.out/'menu.ppm')})
   step(lambda:q.key('r'),r'\[display.ruffle.draw\] depth=1 lit=7 ',30)
-  step(lambda:q.key('r'),r'\[display.ruffle.draw\] depth=1 lit=10 ',30)
+  step(lambda:q.key('r'),r'\[display.ruffle.draw\] depth=1 lit=11 ',30)  # Compress\u2026 sits before Tags and Rating
   step(lambda:q.key('right'),r'\[display.ruffle.draw\] depth=2 ',30)
   time.sleep(.5);q.cmd('screendump',{'filename':str(a.out/'menu-rating.ppm')})
   step(lambda:q.key('ret'),r'\[files.app.meta.rated\] path=ren/pic_01.txt stars=5')
