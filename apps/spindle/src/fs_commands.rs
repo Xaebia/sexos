@@ -21,6 +21,27 @@ pub static mut PUSHFILE_STATUS: Option<u8> = None;
 pub static mut PULLFILE_STAT: Option<(u8, u64)> = None;
 /// How Files answered the last tether pull-file read step: (status, bytes_read).
 pub static mut PULLFILE_READ: Option<(u8, usize)> = None;
+/// The file the last pull-file opened (a Files handle): its chunks are read through it,
+/// so a rename or move during the pull cannot lose it. Closed when the next pull opens.
+static mut PULL_HANDLE: Option<u32> = None;
+/// The open's answer, held while the previous pull's handle is closed.
+static mut PULL_OPENED: Option<(u8, u64)> = None;
+/// The pulled file's object id and full path: a handle Files no longer knows (BAD_HANDLE,
+/// e.g. after Files restarted) is opened again by path once per pull, and the pull goes
+/// on only if the path still names the same object.
+static mut PULL_ID: Option<u64> = None;
+static mut PULL_PATH: ([u8; w::PATH_BYTES], usize) = ([0; w::PATH_BYTES], 0);
+/// The read waiting on that reopen (offset, length), and reopens left this pull.
+static mut PULL_AT: (u64, u64) = (0, 0);
+static mut PULL_REOPENS: u32 = 0;
+/// May the pull try again after BAD_HANDLE? Once per pull, and only by handle.
+pub fn pull_may_reopen() -> bool {
+    unsafe {
+        if PULL_REOPENS == 0 || PULL_ID.is_none() { return false; }
+        PULL_REOPENS -= 1;
+        true
+    }
+}
 /// The last package report's lines meant for Spindle (URLs), newline separated.
 pub static mut PACKAGE_MACHINE: ([u8; 4096], usize) = ([0; 4096], 0);
 pub static mut FS: Client = Client { sent_at: 0, cmd: None, seq: 0, kind: 0, path_len: 0, offset: 0, length: 0, sent: false, cwd: [0; CWD_MAX], cwd_len: 0, carry: [0; 160], carry_len: 0, shown: 0, data_len: 0, bare: [0; 16], bare_len: 0, fnv: 0 };
@@ -183,8 +204,17 @@ impl Client {
         let Some(n) = self.join(path, &mut full) else { return false };
         if n == 0 { return false; }
         region[..n].copy_from_slice(&full[..n]);
-        unsafe { PULLFILE_STAT = None; }
-        self.start(Cmd::PullStat, w::STAT, n, 0, 0);
+        // OPEN from the namespace: the handle, then the path (a terminal's names are the
+        // filesystem's). Answered with the file's stat, as STAT is.
+        if n + w::HANDLE_BYTES > w::PATH_BYTES { return false; }
+        region[w::HANDLE_BYTES..w::HANDLE_BYTES + n].copy_from_slice(&full[..n]);
+        region[..w::HANDLE_BYTES].copy_from_slice(&w::NAMESPACE.to_le_bytes());
+        unsafe {
+            PULLFILE_STAT = None; PULL_OPENED = None; PULL_ID = None; PULL_REOPENS = 1;
+            PULL_PATH.0[..n].copy_from_slice(&full[..n]);
+            PULL_PATH.1 = n;
+        }
+        self.start(Cmd::PullStat, w::OPEN, n + w::HANDLE_BYTES, w::open::READ | w::open::FILE, 0);
         true
     }
     /// Reads one chunk of `path` at `offset` (up to `len` bytes) into `sexfiles`'s shared region.
@@ -197,7 +227,23 @@ impl Client {
         if n == 0 { return false; }
         region[..n].copy_from_slice(&full[..n]);
         unsafe { PULLFILE_READ = None; }
-        self.start(Cmd::PullRead, w::READ, n, offset, len);
+        match unsafe { PULL_HANDLE } {
+            // Through the file itself, wherever it is now.
+            Some(h) => {
+                region[..w::HANDLE_BYTES].copy_from_slice(&h.to_le_bytes());
+                self.start(Cmd::PullRead, w::READ | w::AT, w::HANDLE_BYTES, offset, len);
+            }
+            // The handle was lost: open the same path again first (`receive` checks it
+            // is still the same file, then reads).
+            None if unsafe { PULL_ID.is_some() } => {
+                let (p, pn) = unsafe { (PULL_PATH.0, PULL_PATH.1) };
+                region[w::HANDLE_BYTES..w::HANDLE_BYTES + pn].copy_from_slice(&p[..pn]);
+                region[..w::HANDLE_BYTES].copy_from_slice(&w::NAMESPACE.to_le_bytes());
+                unsafe { PULL_AT = (offset, len); }
+                self.start(Cmd::PullRead, w::OPEN, pn + w::HANDLE_BYTES, w::open::READ | w::open::FILE, 0);
+            }
+            None => self.start(Cmd::PullRead, w::READ, n, offset, len),
+        }
         true
     }
     /// Borrows the `len` bytes placed in the shared region by the last completed `PullRead`.
@@ -619,22 +665,56 @@ impl Client {
             return true;
         }
         if cmd == Cmd::PullStat {
+            if self.kind == w::CLOSE {
+                // The previous pull's handle is gone (or was already): the open stands.
+                self.cmd = None;
+                unsafe { PULLFILE_STAT = PULL_OPENED.take().or(Some((w::IO, 0))); }
+                return true;
+            }
+            let opened = if status != w::OK {
+                (status, 0)
+            } else if u64::from_le_bytes(region[data_at..data_at + 8].try_into().unwrap()) == 1 {
+                (w::IS_DIR, 0)
+            } else {
+                (w::OK, u64::from_le_bytes(region[data_at + 8..data_at + 16].try_into().unwrap()))
+            };
+            // The new handle replaces the last pull's, which is closed now (one held at most).
+            let old = if status == w::OK { unsafe { PULL_HANDLE.replace(value) } } else { None };
+            if opened.0 == w::OK { unsafe { PULL_ID = Some(u64::from_le_bytes(region[data_at + 24..data_at + 32].try_into().unwrap())); } }
+            if let Some(old) = old {
+                region[..w::HANDLE_BYTES].copy_from_slice(&old.to_le_bytes());
+                self.path_len = w::HANDLE_BYTES as u16;
+                unsafe { PULL_OPENED = Some(opened); }
+                self.next(w::CLOSE, 0, 0);
+                return true;
+            }
             self.cmd = None;
-            if status != w::OK {
-                unsafe { PULLFILE_STAT = Some((status, 0)); }
-                return true;
-            }
-            let is_dir = u64::from_le_bytes(region[data_at..data_at + 8].try_into().unwrap()) == 1;
-            if is_dir {
-                unsafe { PULLFILE_STAT = Some((w::IS_DIR, 0)); }
-                return true;
-            }
-            let size = u64::from_le_bytes(region[data_at + 8..data_at + 16].try_into().unwrap());
-            unsafe { PULLFILE_STAT = Some((w::OK, size)); }
+            unsafe { PULLFILE_STAT = Some(opened); }
             return true;
         }
         if cmd == Cmd::PullRead {
+            if self.kind == w::OPEN {
+                let id = u64::from_le_bytes(region[data_at + 24..data_at + 32].try_into().unwrap());
+                let same = status == w::OK && unsafe { PULL_ID } == Some(id);
+                if status == w::OK { unsafe { PULL_HANDLE = Some(value); } }
+                sex_pdx::serial_record!("[spindle.pull.reopen] status={} same={} offset={}", status, same as u8, unsafe { PULL_AT.0 });
+                if same {
+                    region[..w::HANDLE_BYTES].copy_from_slice(&value.to_le_bytes());
+                    self.path_len = w::HANDLE_BYTES as u16;
+                    let (at, len) = unsafe { PULL_AT };
+                    self.next(w::READ | w::AT, at, len);
+                    return true;
+                }
+                // Something else has the name now: the pull ends, as it did before.
+                self.cmd = None;
+                unsafe { PULL_ID = None; PULLFILE_READ = Some((w::BAD_HANDLE, 0)); }
+                return true;
+            }
             self.cmd = None;
+            if status == w::BAD_HANDLE && self.kind == w::READ | w::AT {
+                sex_pdx::serial_record!("[spindle.pull.handle_lost] offset={}", self.offset);
+                unsafe { PULL_HANDLE = None; }
+            }
             unsafe { PULLFILE_READ = Some((status, (value as usize).min(w::DATA_MAX))); }
             return true;
         }

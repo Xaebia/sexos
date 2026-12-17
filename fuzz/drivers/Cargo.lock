@@ -229,6 +229,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness"
+version = "0.1.0"
+dependencies = [
+ "sex-hwdb",
+]
+
+[[package]]
 name = "hmac"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -367,6 +374,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-bobbin"
+version = "0.1.0"
+
+[[package]]
 name = "sex-config"
 version = "0.1.0"
 
@@ -380,6 +391,10 @@ dependencies = [
 [[package]]
 name = "sex-gpu-nv"
 version = "0.1.0"
+dependencies = [
+ "sex-kms",
+ "sex-satin",
+]
 
 [[package]]
 name = "sex-hda-realtek"
@@ -387,6 +402,10 @@ version = "0.1.0"
 
 [[package]]
 name = "sex-hid-touch"
+version = "0.1.0"
+
+[[package]]
+name = "sex-hwdb"
 version = "0.1.0"
 
 [[package]]
@@ -442,6 +461,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-satin"
+version = "0.1.0"
+dependencies = [
+ "sex-bobbin",
+]
+
+[[package]]
 name = "sex-trust-config"
 version = "0.1.0"
 
@@ -473,6 +499,7 @@ name = "sexos-driver-fuzz"
 version = "0.1.0"
 dependencies = [
  "acpi",
+ "harness",
  "libfuzzer-sys",
  "p256",
  "sex-gpu-intel",

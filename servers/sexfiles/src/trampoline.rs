@@ -268,7 +268,7 @@ pub extern "C" fn trampoline_main() {
                 d
             } else {
                 // Listen on slot 0 (self message ring — all servers use this pattern).
-                let m = if bindings_pending||crate::restricted_runtime::pending()||crate::restricted_io::pending()||crate::fs_service::replies_pending()||crate::fs_service::writes_pending()||crate::fs_service::heal_pending()||crate::fs_service::layout_pending()||crate::organize::pending()||history.pending()||probes.pending()||documents.pending(){match sex_pdx::pdx_try_listen_raw(0){Some(m)=>m,None=>{documents.progress(&mut vfs::DocumentBackend);crate::fs_service::commit_when_idle();crate::fs_service::heal_idle();crate::fs_service::layout_idle();crate::fs_service::organize_idle();sex_pdx::sys_yield();continue}}}else{pdx_listen_raw(0)};
+                let m = if bindings_pending||crate::restricted_runtime::pending()||crate::restricted_io::pending()||crate::fs_service::replies_pending()||crate::fs_service::writes_pending()||crate::fs_service::heal_pending()||crate::fs_service::layout_pending()||crate::organize::pending()||crate::volumes::usb_pending()||history.pending()||probes.pending()||documents.pending(){match sex_pdx::pdx_try_listen_raw(0){Some(m)=>m,None=>{documents.progress(&mut vfs::DocumentBackend);crate::fs_service::commit_when_idle();crate::volumes::usb_poll_idle();crate::fs_service::heal_idle();crate::fs_service::layout_idle();crate::fs_service::organize_idle();sex_pdx::sys_yield();continue}}}else{pdx_listen_raw(0)};
                 crate::defer_queue::Stamped { message: (m.type_id, m.caller_pd, m.arg0, m.arg1, m.arg2), caller_task: m.caller_task }
             };
         let (msg_type, msg_caller, msg_a0, msg_a1, msg_a2) = stamped.message;
@@ -334,7 +334,7 @@ pub extern "C" fn trampoline_main() {
             sex_pdx::power::ready(flushed);
             continue;
         }
-        if msg.type_id==sex_pdx::usb_disk::OP_CHANGED{crate::volumes::usb_changed(msg.caller_pd);continue;}
+        if msg.type_id==sex_pdx::usb_disk::OP_CHANGED{crate::volumes::usb_notify(msg.caller_pd);continue;}
         if crate::recording_runtime::message(&msg){continue;}
         // Helper macro: when nothing else is pending, answer and wait for the next
         // request in a single kernel entry via `pdx_reply_recv` (sys 103); otherwise
@@ -347,6 +347,7 @@ pub extern "C" fn trampoline_main() {
                     && !crate::fs_service::replies_pending()
                     && !crate::fs_service::writes_pending()
                     && !crate::organize::pending()
+                    && !crate::volumes::usb_pending()
                     && !history.pending()
                     && !probes.pending()
                     && !documents.pending()
@@ -365,6 +366,7 @@ pub extern "C" fn trampoline_main() {
                     && !crate::fs_service::replies_pending()
                     && !crate::fs_service::writes_pending()
                     && !crate::organize::pending()
+                    && !crate::volumes::usb_pending()
                     && !history.pending()
                     && !probes.pending()
                     && !documents.pending()
@@ -404,6 +406,10 @@ pub extern "C" fn trampoline_main() {
         }
         if msg.type_id==sex_pdx::program_store::OP{
             if caller==3{let word=if crate::recording_runtime::image_busy(){sex_pdx::program_store::failed(sex_pdx::program_store::IMAGE_BUSY)}else{crate::program_store::load([msg.arg0,msg.arg1],msg.arg2 as u32)};reply_fast_queued!(caller,word);}
+            continue;
+        }
+        if msg.type_id==sex_pdx::app_permissions::OP{
+            if caller==3{let word=crate::program_store::handle_permissions([msg.arg0,msg.arg1],msg.arg2);reply_fast_queued!(caller,word);}
             continue;
         }
         if msg.type_id==sex_pdx::document::OP{

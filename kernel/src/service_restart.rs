@@ -27,6 +27,10 @@ const MAX_PAGES: usize = 4096;
 const MAX_RESTARTS: u32 = 8;
 const CRASH_LOOP_TICKS: u64 = 60_000;
 const PTE_FRAME: u64 = 0x000f_ffff_ffff_f000;
+/// Sentinel `Page::pristine` for a writable page that was all-zero at boot (BSS/stack):
+/// restored via `zero_frame` on restart without allocating or copying a backing frame.
+/// (`0` remains "kept across restarts"; physical frame addresses are always 4 KiB-aligned.)
+const ZERO_PAGE: u64 = 1;
 
 #[derive(Clone, Copy)]
 struct Page { frame: u64, pristine: u64 }
@@ -138,28 +142,29 @@ pub fn capture(pd_id: u32, domain_id: u8) {
     assert!(!main.is_null(), "SERVICE_RESTART_TASK");
     let (index,mut s)=SERVICE.iter().enumerate().map(|(i,m)|(i,m.lock())).find(|(_,s)|s.pd==0).expect("SERVICE_RESTART_SLOTS");
     let (base, top) = (code_base(domain_id), stack_top(domain_id));
-    let ranges = [(base, base + SLOT_BYTES), (top - STACK_BYTES, top)];
-    for (start, end) in ranges {
-        for va in (start..end).step_by(4096) {
-            let Some(leaf) = crate::boot_memory::existing_leaf_address(va) else { continue };
+    let mut non_zero = 0usize;
+    for (start, end) in [(base, base + SLOT_BYTES), (top - STACK_BYTES, top)] {
+        crate::boot_memory::for_each_leaf(start, end, |leaf| {
             let value = unsafe { core::ptr::read_volatile(leaf as *const u64) };
-            // Present, user, on this service's key: its own page.
-            if value & 5 != 5 || (value >> 59) & 15 != pd.pku_key as u64 { continue; }
-            // Read-only pages (code, constants, fonts) cannot change, so a restart has
-            // nothing to put back there; only writable pages are copied.
-            if value & 2 == 0 { continue; }
+            // Present, writable, user, on this service's key: its own writable page.
+            if value & 7 != 7 || (value >> 59) & 15 != pd.pku_key as u64 { return; }
             assert!(s.count < MAX_PAGES, "SERVICE_RESTART_PAGES");
+            let frame = value & PTE_FRAME;
+            let pristine = if crate::boot_memory::frame_is_zero(frame) { ZERO_PAGE } else { non_zero += 1; 0 };
             let n = s.count;
-            s.pages[n] = Page { frame: value & PTE_FRAME, pristine: 0 };
+            s.pages[n] = Page { frame, pristine };
             s.count += 1;
-        }
+        });
     }
-    // One reservation holds every copy.
+    // One reservation holds every non-zero pristine copy; zero BSS/stack pages need none.
     let count = s.count;
-    let copies = crate::boot_memory::backing(count as u64 * 4096);
-    for (i, page) in s.pages[..count].iter_mut().enumerate() {
-        page.pristine = copies + i as u64 * 4096;
-        crate::boot_memory::copy_frame(page.frame, page.pristine);
+    if non_zero > 0 {
+        let mut dst = crate::boot_memory::backing(non_zero as u64 * 4096);
+        for page in s.pages[..count].iter_mut().filter(|p| p.pristine == 0) {
+            page.pristine = dst;
+            crate::boot_memory::copy_frame(page.frame, dst);
+            dst += 4096;
+        }
     }
     s.pd = pd_id;
     s.entry = unsafe { (*main).context.rip };
@@ -307,7 +312,7 @@ pub fn replace_image(target_pd: u32, elf: &[u8]) -> Result<u64, u64> {
     let Some(mut pending) = PENDING.try_lock() else { return err("busy", w::RETRY) };
     if pending.pd != 0 { return err("busy", w::RETRY); }
     let (mut frames, mut pristines, mut ptes, mut exec) = (alloc::vec![0u64; image_pages], alloc::vec![0u64; image_pages], alloc::vec![0u64; image_pages], alloc::vec![false; image_pages]);
-    let free_all = |f: &[u64], p: &[u64]| { for &x in f.iter().chain(p.iter()) { if x != 0 { crate::program_frames::give(x); } } };
+    let free_all = |f: &[u64], p: &[u64]| { for &x in f.iter().chain(p.iter()) { if x > ZERO_PAGE { crate::program_frames::give(x); } } };
     for seg in &parsed.segments[..parsed.count] {
         for idx in (seg.window / 4096) as usize..=((seg.window + seg.memory - 1) / 4096) as usize {
             if frames[idx] == 0 {
@@ -330,8 +335,12 @@ pub fn replace_image(target_pd: u32, elf: &[u8]) -> Result<u64, u64> {
         if frames[idx] == 0 { continue; }
         let Some(leaf) = crate::boot_memory::arena_leaf(base + idx as u64 * 4096, pkey) else { free_all(&frames, &pristines); return err("no_pt", w::FULL) };
         if ptes[idx] & 2 != 0 {
-            let Some(pf) = crate::program_frames::take() else { free_all(&frames, &pristines); return err("no_memory", w::FULL) };
-            crate::boot_memory::copy_frame(frames[idx], pf); pristines[idx] = pf;
+            if crate::boot_memory::frame_is_zero(frames[idx]) {
+                pristines[idx] = ZERO_PAGE;
+            } else {
+                let Some(pf) = crate::program_frames::take() else { free_all(&frames, &pristines); return err("no_memory", w::FULL) };
+                crate::boot_memory::copy_frame(frames[idx], pf); pristines[idx] = pf;
+            }
         }
         pending.pages[count] = SwapPage { leaf, pte: ptes[idx], pristine: pristines[idx] }; count += 1;
     }
@@ -349,11 +358,10 @@ fn apply_swap(s: &mut Service, pd: &crate::capability::ProtectionDomain, swap: &
         let frame = unsafe { core::ptr::read_volatile(leaf as *const u64) } & PTE_FRAME;
         if let Some(&p) = s.pages[..s.count].iter().find(|p| p.frame == frame) { if n_stack < stack.len() { stack[n_stack] = p; n_stack += 1; } }
     }
-    for va in (base..base + SLOT_BYTES).step_by(4096) {
-        let Some(leaf) = crate::boot_memory::existing_leaf_address(va) else { continue };
+    crate::boot_memory::for_each_leaf(base, base + SLOT_BYTES, |leaf| {
         let val = unsafe { core::ptr::read_volatile(leaf as *const u64) };
         if val & 5 == 5 && (val >> 59) & 15 == pd.pku_key as u64 { unsafe { core::ptr::write_volatile(leaf as *mut u64, 0) }; }
-    }
+    });
     let mut n = 0usize;
     for sp in &swap.pages[..swap.count] {
         unsafe { core::ptr::write_volatile(sp.leaf as *mut u64, sp.pte) };
@@ -462,7 +470,10 @@ fn poll_one(index: usize) -> bool {
     }
     // Pages the dead run lent to programs leave their sight before the new run reuses them.
     if crate::app_resources::end_loans_of(s.pd).is_none() { return true; }
-    for page in s.pages[..s.count].iter().filter(|p| p.pristine != 0) { crate::boot_memory::copy_frame(page.pristine, page.frame); }
+    for page in &s.pages[..s.count] {
+        if page.pristine == ZERO_PAGE { crate::boot_memory::zero_frame(page.frame); }
+        else if page.pristine != 0 { crate::boot_memory::copy_frame(page.pristine, page.frame); }
+    }
     // Requests to the dead run, and answers it was owed, belong to that run.
     let (dropped, _) = pd.inbox.clear();
     FROZEN.fetch_and(!(1 << s.pd), Ordering::AcqRel);
