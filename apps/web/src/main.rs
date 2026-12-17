@@ -4302,7 +4302,7 @@ pub extern "C" fn _start() -> ! {
                 if b.editing.is_none() && !b.finding && b.naming.is_none() { b.page_key(key, "keyup"); }
             }
             Event::Menu(m) => b.menu_answer(m),
-            Event::Drop { .. } | Event::DragEnded { .. } => {}
+            Event::Drop { .. } | Event::DragEnded { .. } | Event::Hidden(_) | Event::Shown => {}
         }
         pace.event(began);
         let now = sex_pdx::get_ticks();

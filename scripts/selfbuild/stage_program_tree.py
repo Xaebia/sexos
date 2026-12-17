@@ -4,7 +4,7 @@
 
 The archive unpacks (with `sexbuild unpack`) to:
 
-  sexos/      a small workspace: apps/selfhello, apps/selfstd and the path crates the
+  sexos/      a small workspace: apps/selfhello, apps/selfasm, apps/selfstd and the path crates the
               latter names (crates/sex-std and all it reaches), a pruned Cargo.lock, vendor/ (every
               crates.io package of the lock, from `cargo vendor`) and
               .cargo/config.toml that replaces crates.io with vendor/, offline
@@ -45,7 +45,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = "x86_64-sex-std"
-APPS = {"apps/selfhello": "scripts/selfbuild/selfhello", "apps/selfstd": "scripts/selfbuild/selfstd"}
+APPS = {"apps/selfhello": "scripts/selfbuild/selfhello", "apps/selfstd": "scripts/selfbuild/selfstd",
+        "apps/selfasm": "scripts/selfbuild/selfasm"}
 RUNTIME_CRATE = "crates/sex-std"
 RUNTIME = "libsexrt.a"
 INCLUDED = re.compile(r'include(?:_bytes|_str)?!\(\s*"([^"]+)"')

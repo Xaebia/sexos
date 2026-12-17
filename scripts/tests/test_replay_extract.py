@@ -27,6 +27,12 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(t["events"], ["r 0 9"])
         self.assertIn("@ dropped 3", extract.render(t))
 
+    def test_echoed_lines_are_taken_once(self):
+        a = "[trace.d] s=0 e=\"R 64010 80000000 e9a\"\n"
+        b = "[trace.d] s=1 e=\"r 64010 0\"\n"
+        t = extract.collect(a + b + a + b)["d"]
+        self.assertEqual(t["events"], ["R 64010 80000000 e9a", "r 64010 0"])
+
     def test_files_land_per_machine(self):
         with tempfile.TemporaryDirectory() as d:
             log = pathlib.Path(d) / "tether.log"
