@@ -32,7 +32,6 @@ mod browser_command;
 mod html_text;
 use sex_web::sex_js::regexp_engine;
 mod regex;
-mod fmath;
 mod script;
 mod stack_probe;
 use browser_command::Intent;
