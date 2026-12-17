@@ -45,6 +45,12 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     for (const char *r = u.f[2]; *r && p < line + 240; ) *p++ = *r++;
     *p++ = '\n'; *p = 0;
     say(line);
+    /* tcdrain (ioctl TCSBRK, arg 1): a userspace write only queues bytes in the tty; the
+     * 8250 driver sends them on later THR-empty interrupts. reboot() halts the CPU at once,
+     * so without this the guest sometimes stopped with this line still queued (CI
+     * 2026-12-05 and 2026-12-13: child line, then "reboot: System halted", no "userspace
+     * ok"). The kernel's own printk lines are written synchronously and always arrive. */
+    sys(16, 1, 0x5409, 1);
     sys(162, 0, 0, 0); /* sync */
     /* reboot(MAGIC1, MAGIC2, POWER_OFF): with no ACPI the kernel halts the CPU. */
 #ifndef HOST_TEST
