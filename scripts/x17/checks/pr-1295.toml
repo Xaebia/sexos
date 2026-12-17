@@ -1,0 +1,26 @@
+# PR 1295: Kaleidoscope slice 1 — unify regex.rs onto sex-js::regexp_engine (PikeVM).
+# Opens real pages in Kaleidoscope and verifies no browser crashes or page faults.
+name = "pr-1295"
+about = "Kaleidoscope slice 1 (regex -> sex-js): open real pages and verify clean render"
+proof = "P3"
+
+[[step]]
+send = "run kaleidoscope https://example.com/"
+wait = 15
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "pr-1295-example.png"
+
+[[step]]
+send = "run kaleidoscope https://en.wikipedia.org/wiki/Main_Page"
+wait = 20
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "pr-1295-wikipedia.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
