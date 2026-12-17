@@ -134,6 +134,8 @@ jobs:
       run: bash scripts/volumes_host_gate.sh
     - name: Program record pool size rule on the host
       run: bash scripts/record_pool_host_gate.sh
+    - name: Boot framebuffer inventory rules on the host
+      run: bash scripts/boot_fb_inventory_host_gate.sh
     - name: IOMMU tables, page tables and lending window on the host
       run: bash scripts/iommu_host_gate.sh
     - name: Per-core I/O lanes (shared rings, adaptive polling, NVMe queues, RSS) on the host
