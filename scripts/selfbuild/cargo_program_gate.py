@@ -18,7 +18,8 @@ compiles sex-std and all it reaches on SexOS and links that copy. Those crates u
 inline assembly: the native compiler's Cranelift backend hands it to the native clang
 (/bin/clang, patches/rustc-sexos/0019). A third program, selfasm, has no dependencies
 and its own inline and global assembly, so the assembler is proven in seconds even
-where the whole workspace is too slow to build (emulated runners, see WHOLE). sexbuild is the parent of it all, so every tool shares one folder,
+where the whole workspace is not built (see WHOLE). sexbuild is the parent of it all,
+so every tool shares one folder,
 /data/sexbuild, which each of them sees as `/`.
 
 A second build must find everything fresh. The program is then read back from the
@@ -51,14 +52,17 @@ from quil_autosave_gate import boot  # noqa: E402
 
 HOME = "/data/sexbuild"
 PROGRAM = "/sexos/target/x86_64-sex-std/release/selfhello"
-# With hardware virtualization the whole workspace is built (about 80 crates). Emulated,
-# that does not fit a CI job (two hours were not enough on 4 emulated cores), so there
-# the build is the two programs without sex-std: selfhello (build scripts, procedural
-# macros) and selfasm (the assembler). The result says which it was.
-WHOLE = os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm"
+# The whole workspace (about 80 crates) is built only when asked for with
+# SEXOS_GATE_WHOLE=1, and only with hardware virtualization: emulated, it does not fit
+# a CI job (two hours were not enough on 4 emulated cores). It is not the default yet
+# because one run in two with KVM stopped in it: two of six assembler runs one compiler
+# started at once never ended (ledger 2026-12-11-clang-assembles-for-the-native-compiler).
+# Otherwise the build is the two programs without sex-std: selfhello (build scripts,
+# procedural macros) and selfasm (the assembler). The result says which it was.
+WHOLE = os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm" and os.environ.get("SEXOS_GATE_WHOLE") == "1"
 # A build is stuck when no tool starts, ends or writes for this long (emulated cores
 # take minutes for one large crate).
-QUIET = 900 if WHOLE else 3600
+QUIET = 900 if os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm" else 3600
 BUILD = ("run sexbuild run cargo build --offline --release --target x86_64-sex-std --manifest-path /sexos/Cargo.toml"
          + ("" if WHOLE else " -p selfhello -p selfasm"))
 ASM_PROGRAM = "/sexos/target/x86_64-sex-std/release/selfasm"

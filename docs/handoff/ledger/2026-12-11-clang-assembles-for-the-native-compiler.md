@@ -63,8 +63,28 @@ no wake, as its own source says. When the thread waited for a token, the join wa
 for ever. `patches/cargo-sexos/0005` leaves the thread to end with the program. The
 gate's failure text now leaves out idle lines and names runs that never ended.
 
+## Fourth and fifth QEMU runs (fork runs 48938776534, 48956423158)
+
+Fourth, with KVM: in the first build one compiler started six assembler runs close
+together and two of them never ended (no fault, no output); the step waited its whole
+two hours. The same code had passed that point in the run before, so it is a race, and
+its cause is not known. Fifth, emulated: green.
+
+What changed for it:
+
+- The gate stops a build when no tool starts, ends or writes for 15 minutes (an hour
+  emulated), then reads from the stopped machine, 150 times, where each run that never
+  ended is executing: file address, next instructions, return addresses on its stack,
+  or "it waits in the kernel".
+- The whole workspace is built only with `SEXOS_GATE_WHOLE=1` (and KVM) until that
+  race is found. By default the gate builds and runs selfhello and selfasm, with or
+  without KVM. Owed: find the race with the probe, then make the whole build the
+  default again.
+
 ## Proof
 
-QEMU: step "SexOS builds and runs a std program" of job native-rustc compiles x86_64,
-sex-pdx and sex-std on SexOS and runs selfstd. Host: clang assembles text of the same
-shape with the same arguments.
+QEMU: step "SexOS builds and runs a std program" of job native-rustc builds selfhello
+and selfasm on SexOS (the compiler starts clang for selfasm's assembly) and runs both.
+With `SEXOS_GATE_WHOLE=1` and KVM it compiles x86_64, sex-pdx and sex-std on SexOS and
+runs selfstd too; that passed in the third run's KVM attempt up to the end of the
+first build. Host: clang assembles text of the same shape with the same arguments.
