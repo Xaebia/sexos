@@ -193,10 +193,51 @@ pub struct Intel {
 }
 
 /// Write back cache lines so the display engine, which does not snoop the
-/// CPU caches, reads what was drawn.
+/// CPU caches, reads what was drawn. Uses `clflushopt` + `sfence` when the
+/// CPU advertises CPUID.7.0:EBX[23] (e.g. Tiger Lake), falling back to
+/// serializing `clflush` + `mfence`.
+#[cfg(target_arch = "x86_64")]
+fn has_clflushopt() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let cached = STATE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    let ebx: u32;
+    unsafe {
+        core::arch::asm!(
+            "push rbx",
+            "mov eax, 7",
+            "xor ecx, ecx",
+            "cpuid",
+            "mov {ebx:e}, ebx",
+            "pop rbx",
+            ebx = out(reg) ebx,
+            out("eax") _,
+            out("ecx") _,
+            out("edx") _,
+            options(nomem, preserves_flags),
+        );
+    }
+    let supported = (ebx & (1 << 23)) != 0;
+    STATE.store(if supported { 2 } else { 1 }, Ordering::Relaxed);
+    supported
+}
+
 fn flush(start: u64, bytes: u64) {
     let mut line = start & !63;
-    while line < start + bytes {
+    let end = start.saturating_add(bytes);
+    #[cfg(target_arch = "x86_64")]
+    if has_clflushopt() {
+        while line < end {
+            unsafe { core::arch::asm!("clflushopt [{}]", in(reg) line, options(nostack, preserves_flags)); }
+            line += 64;
+        }
+        unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)); }
+        return;
+    }
+    while line < end {
         #[cfg(target_arch = "x86_64")]
         unsafe { core::arch::asm!("clflush [{}]", in(reg) line, options(nostack, preserves_flags)); }
         line += 64;
@@ -263,7 +304,9 @@ impl Intel {
     /// The buffer the next publication writes, brought up to date with the
     /// front where the last flip changed it. Waits (bounded) for that flip to
     /// latch, which also holds the desktop to one frame per refresh.
-    pub fn back(&mut self) -> Result<u64, &'static str> {
+    /// When `full_overwrite` is true, the caller is about to overwrite every
+    /// scanout row, so catching up `self.behind` from front to back is skipped.
+    pub fn back(&mut self, full_overwrite: bool) -> Result<u64, &'static str> {
         // Sleep a tick at a time instead of spinning while the engine scans.
         let mut back = Err("flip_never_latched");
         for _ in 0..LATCH_TICKS {
@@ -273,10 +316,12 @@ impl Intel {
         let back = back?;
         let (first, end) = self.behind;
         if end > first {
-            let row = self.layout.stride;
-            let (from, to) = (self.buffer(1 - back) + first as u64 * row, self.buffer(back) + first as u64 * row);
-            unsafe { core::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, ((end - first) as u64 * row) as usize); }
-            flush(to, (end - first) as u64 * row);
+            if !full_overwrite {
+                let row = self.layout.stride;
+                let (from, to) = (self.buffer(1 - back) + first as u64 * row, self.buffer(back) + first as u64 * row);
+                unsafe { core::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, ((end - first) as u64 * row) as usize); }
+                flush(to, (end - first) as u64 * row);
+            }
             self.behind = (0, 0);
         }
         Ok(self.buffer(back))
