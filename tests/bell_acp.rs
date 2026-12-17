@@ -11,6 +11,11 @@
 //! crates/sex-rt721.
 #[path = "../servers/sexbell/src/acp.rs"]
 mod acp;
+#[allow(dead_code)]
+#[path = "../servers/sexbell/src/hdmi.rs"]
+mod hdmi;
+#[path = "../servers/sexbell/src/pair.rs"]
+mod pair;
 
 use sex_acp::stream::{self, MANAGER_PORTS};
 use sex_acp::{dma, regs, sdw, Mmio};
@@ -732,4 +737,135 @@ fn a_system_sleep_runs_linux_order_and_brings_sound_back() {
     jack(&hw, 0x05);
     card.poll(200_000).unwrap();
     assert_eq!(card.poll(200_280).unwrap(), Some(acp::Event::Jack { state: rt::JACK_HEADSET, playing: rt::Path::Headphones }));
+}
+
+// ── The ACP beside the Radeon's HDMI/DP audio (servers/sexbell/src/pair.rs) ──
+
+/// The Radeon HD Audio function's AMD display codec: `pins` monitor pins, each with
+/// a sense word and the vendor-verb answers the display driver's audio endpoint gives
+/// (`hdmi::ati_eld`). What Bell plays to it lands in `played`.
+struct Radeon { kinds: Vec<hdmi::Display>, sense: Vec<u32>, spkalloc: Vec<u32>, picked: Option<usize>, played: Vec<Vec<u8>>, picks: Vec<usize>, coding: u32 }
+impl Radeon {
+    fn new(kinds: &[hdmi::Display]) -> Radeon {
+        Radeon { kinds: kinds.to_vec(), sense: vec![0; kinds.len()], spkalloc: vec![0; kinds.len()], picked: None, played: vec![], picks: vec![], coding: 0 }
+    }
+    /// A monitor plugged into pin `k` (the display driver enabled its endpoint), or unplugged.
+    fn plug(&mut self, k: usize, on: bool) {
+        self.sense[k] = if on { hdmi::SENSE_PRESENT | hdmi::SENSE_ELD_VALID } else { 0 };
+        self.spkalloc[k] = if on { 0x0101 } else { 0 };
+    }
+}
+impl pair::Monitors for Radeon {
+    fn outputs(&self) -> usize { self.kinds.len() }
+    fn display(&self, k: usize) -> Option<hdmi::Display> { self.kinds.get(k).copied() }
+    fn sense(&mut self, k: usize) -> u32 { self.sense[k] }
+    fn eld(&mut self, k: usize) -> Option<hdmi::Eld> {
+        let spk = self.spkalloc[k];
+        let mut buf = [0u8; hdmi::ATI_ELD_BYTES];
+        let coding = &mut self.coding;
+        let n = hdmi::ati_eld(false, |v, p| Some(match v {
+            hdmi::ATI_GET_SPEAKER_ALLOCATION => spk,
+            hdmi::ATI_SET_AUDIO_DESCRIPTOR => { *coding = p >> 3; 0 }
+            hdmi::ATI_GET_AUDIO_DESCRIPTOR if *coding == 1 => 0x0000_0709,
+            _ => 0,
+        }), &mut buf)?;
+        hdmi::parse_eld(&buf[..n])
+    }
+    fn pick(&mut self, k: usize) -> bool { self.picked = Some(k); self.picks.push(k); true }
+    fn room(&mut self) -> bool { true }
+    fn submit(&mut self, period: &[u8]) -> Option<u16> { self.played.push(period.to_vec()); Some(self.played.len() as u16) }
+    fn done(&mut self, _: u16) -> bool { true }
+}
+
+type Pair = pair::Pair<Card, Radeon>;
+
+fn a14_pair(kinds: &[hdmi::Display]) -> (Rc<RefCell<Hw>>, Pair) {
+    let (hw, card) = a14(0x10);
+    (hw, pair::Pair::new(card, Radeon::new(kinds)))
+}
+
+#[test]
+fn both_cards_run_and_the_mixer_lists_their_outputs() {
+    use hdmi::Display::*;
+    let (hw, mut p) = a14_pair(&[Hdmi, DisplayPort, DisplayPort]);
+    // No monitor: the speakers play, Bell chooses.
+    assert_eq!((p.side, p.auto, p.sinks, p.on()), (pair::Side::Laptop, true, 0, 1));
+    let mut kinds = [0u8; 8];
+    let n = p.kinds(&mut kinds);
+    // sound_mixer kinds: speaker, headphones, HDMI, DisplayPort, DisplayPort.
+    assert_eq!(&kinds[..n], &[1, 2, 3, 4, 4]);
+    // Periods go to the ACP's speaker DMA; the Radeon gets none.
+    assert!(p.room());
+    p.submit(&period(9)).unwrap();
+    hw.borrow_mut().tick(2 * acp::PERIOD_BYTES);
+    assert_eq!(&hw.borrow().played[acp::PIN_AMP_OUT][acp::PERIOD_BYTES..], &period(9)[..]);
+    assert!(p.monitors.played.is_empty());
+}
+
+#[test]
+fn a_monitor_plugged_in_takes_playback_and_gives_it_back() {
+    use hdmi::Display::*;
+    let (_hw, mut p) = a14_pair(&[Hdmi, DisplayPort]);
+    // Plugged into the DisplayPort pin: seen at the next look (every 500 ms).
+    p.monitors.plug(1, true);
+    assert_eq!(p.turn(100), (None, false), "not looked at before 500 ms");
+    let (plug, moved) = p.turn(500);
+    let plug = plug.unwrap();
+    assert_eq!((plug.output, plug.present, plug.eld_valid, moved), (1, true, true, true));
+    assert_eq!((p.side, p.on(), p.sinks), (pair::Side::Monitor(1), 1 << 3, 0b10));
+    assert_eq!(p.monitors.picked, Some(1));
+    // The mix now goes to the Radeon.
+    let token = p.submit(&period(4)).unwrap();
+    assert!(p.done(token));
+    assert_eq!(p.monitors.played, vec![period(4)]);
+    // Present but ELD not valid yet (the display side has not enabled audio): no sink.
+    p.monitors.sense[0] = hdmi::SENSE_PRESENT;
+    assert_eq!(p.turn(1000), (None, false));
+    // Unplugged: back to the speakers.
+    p.monitors.plug(1, false);
+    let (plug, moved) = p.turn(1500);
+    assert_eq!((plug.unwrap().eld_valid, moved, p.side, p.on()), (false, true, pair::Side::Laptop, 1));
+}
+
+#[test]
+fn headphones_win_over_a_monitor_while_plugged_in() {
+    use hdmi::Display::*;
+    let (hw, mut p) = a14_pair(&[Hdmi]);
+    p.monitors.plug(0, true);
+    assert!(p.turn(500).1);
+    assert_eq!(p.side, pair::Side::Monitor(0));
+    // Headphones in: the ACP follows its jack, then the pair moves to it.
+    jack(&hw, 0x03);
+    p.laptop.poll(600).unwrap();
+    p.laptop.poll(900).unwrap();
+    assert_eq!(p.laptop.on(), 2);
+    assert_eq!(p.turn(900), (None, true));
+    assert_eq!((p.side, p.on()), (pair::Side::Laptop, 2));
+    // Out again: the monitor, still there, plays again.
+    jack(&hw, 0);
+    p.laptop.poll(1000).unwrap();
+    p.laptop.poll(1300).unwrap();
+    assert_eq!(p.turn(1300), (None, true));
+    assert_eq!(p.side, pair::Side::Monitor(0));
+}
+
+#[test]
+fn a_picked_output_holds_until_auto() {
+    use hdmi::Display::*;
+    let (_hw, mut p) = a14_pair(&[Hdmi, Hdmi]);
+    // The person picks the second HDMI pin (bit 2 + 1) with nothing plugged in.
+    assert_eq!(p.select(1 << 3, false), (true, true));
+    assert_eq!((p.side, p.auto, p.on()), (pair::Side::Monitor(1), false, 1 << 3));
+    assert_eq!(p.select(0b11, false), (false, false), "exactly one output");
+    assert_eq!(p.select(1 << 4, false), (false, false), "no such output");
+    // A monitor on the first pin is noted but playback stays where it was picked.
+    p.monitors.plug(0, true);
+    let (plug, moved) = p.turn(500);
+    assert_eq!((plug.unwrap().output, moved, p.side), (0, false, pair::Side::Monitor(1)));
+    // Headphones picked: the ACP stops following its jack too.
+    assert_eq!(p.select(2, false), (true, true));
+    assert_eq!((p.side, p.laptop.on(), p.laptop.auto), (pair::Side::Laptop, 2, false));
+    // AUTO: the ACP follows its (empty) jack, and the plugged monitor plays.
+    assert_eq!(p.select(0, true), (true, true));
+    assert_eq!((p.side, p.auto, p.laptop.auto, p.laptop.on()), (pair::Side::Monitor(0), true, true, 1));
 }

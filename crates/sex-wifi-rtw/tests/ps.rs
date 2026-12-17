@@ -9,6 +9,7 @@
 //! (rtw89 at 007722b8211f).
 mod sim;
 use sex_wifi_rtw::boot::FwChannel;
+use sex_wifi_rtw::coex::{Notice, Radio};
 use sex_wifi_rtw::h2c::Header;
 use sex_wifi_rtw::link::Link;
 use sex_wifi_rtw::pcie::{self, FwCmdRing, Layout};
@@ -120,8 +121,9 @@ fn rig() -> Rig {
     Rig { chip, mem, link, now }
 }
 
-/// Runs the begun operation to its end; the requests made, in order.
-fn drive(rig: &mut Rig, ps: &mut Ps) -> Vec<Request> {
+/// Runs the begun operation to its end; the requests made, in order, coex
+/// notifications included.
+fn drive_all(rig: &mut Rig, ps: &mut Ps) -> Vec<Request> {
     let mut reqs = Vec::new();
     for _ in 0..1_000_000 {
         match ps.advance(&mut rig.chip, &mut rig.mem, &mut rig.link, rig.now).unwrap() {
@@ -133,9 +135,14 @@ fn drive(rig: &mut Rig, ps: &mut Ps) -> Vec<Request> {
     panic!("never done");
 }
 
-fn run(rig: &mut Rig, ps: &mut Ps, op: Op) -> Vec<Request> {
+fn run_all(rig: &mut Rig, ps: &mut Ps, op: Op) -> Vec<Request> {
     ps.begin(op).unwrap();
-    drive(rig, ps)
+    drive_all(rig, ps)
+}
+
+/// The requests without the coex notifications.
+fn run(rig: &mut Rig, ps: &mut Ps, op: Op) -> Vec<Request> {
+    run_all(rig, ps, op).into_iter().filter(|r| !matches!(r, Request::Btc(_))).collect()
 }
 
 /// (class, func) of the firmware commands taken since `from`.
@@ -391,4 +398,26 @@ fn ips_power_off_failure_keeps_the_flags_and_resets_the_rings() {
     assert_eq!(reqs, [Request::StopCore, Request::FlushTx, Request::ResetRings]);
     assert_eq!(ps.report.power_off_failed.map(|e| e.name), Some("xtal rfc2rf"));
     assert!(ps.power_on() && ps.inactive());
+}
+
+#[test]
+fn coex_notifications_where_linux_makes_them() {
+    // __rtw89_enter_lps_link: FW_CTRL before the LPS parameters;
+    // __rtw89_leave_lps: WL_ON after the leave; rtw89_core_stop: WL_OFF
+    // before the stop, POWEROFF after it.
+    let mut rig = rig();
+    let mut ps = Ps::new(Features::rtl8852c(0, 27, 56, 14), true, 1);
+    let f0 = rig.chip.fwcmds.len();
+    let reqs = run_all(&mut rig, &mut ps, ENTER);
+    assert_eq!(reqs[0], Request::Btc(Notice::Radio(Radio::FwCtrl)));
+    assert_eq!(cmds(&rig.chip, f0), [(2, 0)]);
+    let reqs = run_all(&mut rig, &mut ps, LEAVE);
+    assert_eq!(reqs.iter().filter(|r| matches!(r, Request::Btc(_))).count(), 1);
+    let btc = reqs.iter().position(|r| *r == Request::Btc(Notice::Radio(Radio::WlOn))).unwrap();
+    assert!(btc > reqs.iter().position(|r| matches!(r, Request::ResumeTx { .. })).unwrap());
+    let reqs = run_all(&mut rig, &mut ps, Op::EnterIps { vif: true });
+    assert_eq!(reqs[..4], [Request::VifDeinit, Request::Btc(Notice::Radio(Radio::WlOff)), Request::StopCore,
+        Request::Btc(Notice::PowerOff)]);
+    assert_eq!((ps.report.btc_radio_fw_ctrl, ps.report.btc_radio_wl_on, ps.report.btc_radio_wl_off, ps.report.btc_poweroff),
+        (1, 1, 1, 1));
 }

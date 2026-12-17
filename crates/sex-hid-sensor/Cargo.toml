@@ -1,0 +1,9 @@
+[package]
+name = "sex-hid-sensor"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "HID sensor hubs (ambient light, accelerometer, gyro, hinge, presence): report parsing, power and reporting state, values in SI units"
+
+[lib]
+path = "src/lib.rs"

@@ -35,7 +35,7 @@ const SHIM: &str = r#"(function () {
       if (f < 0 || f > 100) throw new RangeError('toFixed() digits argument must be between 0 and 100');
       if (!Number.isFinite(x) || Math.abs(x) >= 1e21) return origToFixed.call(x, f);
       f64Buf[0] = x;
-      return H(92, f64Bytes.buffer, '' + f);
+      return H(102, f64Bytes.buffer, '' + f);
     };
     Number.prototype.toLocaleString = function toLocaleString() {
       const x = Number.prototype.valueOf.call(this);
