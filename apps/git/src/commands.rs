@@ -114,7 +114,16 @@ fn clone(args: &[String]) -> Res<u8> {
     }
     println!("Cloning into '{dir}'...");
     let url = url.as_str();
-    let mut prepare = gix::prepare_clone(url, &dir)?;
+    // Not `gix::prepare_clone`: it asks the `git` program for its installation config
+    // (`git config -lz --show-origin ...`), and on SexOS `git` is this program, which then
+    // asks itself again without end. Same options, without the git binary.
+    let mut prepare = gix::clone::PrepareFetch::new(
+        url,
+        &dir,
+        gix::create::Kind::WithWorktree,
+        gix::create::Options::default(),
+        gix::open::Options::default_for_level(gix::sec::Trust::Full),
+    )?;
     trace("clone: fetching");
     let (mut checkout, _outcome) = prepare.fetch_then_checkout(Discard, &INTERRUPT)?;
     trace("clone: fetched, checking out");
