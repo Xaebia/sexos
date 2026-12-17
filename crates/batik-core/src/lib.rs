@@ -29,6 +29,7 @@ pub mod png;
 pub mod psd;
 pub mod selection;
 pub mod text;
+pub mod tile_arena;
 pub mod transform;
 pub mod webp;
 
@@ -52,6 +53,17 @@ pub use png::encode_rgba_png;
 pub use psd::{encode_psd, parse_psd};
 pub use selection::{SelectionCombine, SelectionMask};
 pub use text::TextLayer;
+pub use tile_arena::{
+    apply_reader_pkru, crc32_ieee, crc32_pixels_le, fnv1a_64_pixels, owner_rw_pkru_mask,
+    pkru_allows_read, pkru_allows_write, pkru_is_read_only, reader_pkru_mask, revoked_pkru_mask,
+    validate_pku_key, ArenaError, CanvasTileArena, CowSaveDelta, CowSaveJournal, DirtyTileBitmask,
+    DirtyTileIter, ReaderLease, ScanoutHeader, ScanoutState, SealedScanoutSnapshot,
+    SealedScanoutView, TileCowEntry, TileData, TileDescriptor, TileSaveEntry, TileUndoDelta,
+    BATIK_ARENA_VERSION, BATIK_DELTA_MAGIC, BATIK_SCANOUT_MAGIC, DEFAULT_COW_UNDO_BYTES,
+    MAX_PKU_KEY, MIN_PKU_KEY, PIXEL_FORMAT_ARGB8888, PIXEL_FORMAT_RGBA8888, SCANOUT_FLAG_HAS_DAMAGE,
+    SCANOUT_FLAG_REVOKED, SCANOUT_FLAG_RO_SEALED, TILE_BYTES, TILE_DIM, TILE_FLAG_COW_SHARED,
+    TILE_FLAG_DIRTY, TILE_FLAG_OPAQUE, TILE_FLAG_RO_SEALED, TILE_PIXELS,
+};
 pub use webp::encode_webp;
 
 /// Enforces `sex_image::Limits` on picture dimensions before allocating buffers.

@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "soma-kernels"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Native SOMA quantized (Q4_K/Q6_K/FP16/BF16), RMSNorm, RoPE, LoRA .craft, and Fnords/EGM GPU compute kernels and SPIR-V 1.5 emitters for SexOS (gfx1151 Wave32 and sm_86 Warp32)"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]

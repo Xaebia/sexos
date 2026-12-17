@@ -1,0 +1,22 @@
+# SexOS B3/B6: the compiler built from the source archive called itself
+# "rustc 1.99.0-nightly (0e29c21d9 2026-07-21) (built from a source tarball)", and so
+# refused every library built by the pinned nightly-2026-07-22 toolchain of the same
+# commit (E0514, first QEMU run of cargo_program_gate.py). Without the note the two
+# version texts are equal, so a std sysroot cross-built by the image build loads on SexOS.
+# Source: rustc-nightly-src.tar.xz, nightly-2026-07-22,
+# SHA-256 2a9f2c6ecc9a00ac1abd7f17ba666bf9816f792f74ef77f99da3cc8c2abea45b.
+--- a/src/bootstrap/src/lib.rs
++++ b/src/bootstrap/src/lib.rs
+@@ -534,9 +534,9 @@
+             )
+         }
+ 
+-        if rust_info.is_from_tarball() && config.description.is_none() {
+-            config.description = Some("built from a source tarball".to_owned());
+-        }
++        // SexOS: no "(built from a source tarball)" note in the version. rustc accepts a
++        // library only from a compiler with the same version text, and the SexOS
++        // compiler must accept std built by the pinned toolchain of the same commit.
+ 
+         let mut build = Build {
+             initial_lld,
