@@ -106,7 +106,7 @@ pub static mut WIFI: Wifi = Wifi {
     auto_pass_len: 0,
 };
 
-const USAGE: &[u8] = b"Use: wifi [scan | join N [PASSPHRASE] | saved | save [SSID [PASS]] | forget [SSID] | leave | ba on|off | replay on|off]";
+const USAGE: &[u8] = b"Use: wifi [scan | join N [PASSPHRASE] | saved | save [SSID [PASS]] | forget [SSID] | leave | ba on|off | replay on|off | trace on|off]";
 
 fn send(action: u64, a: u64, b: u64) -> bool {
     let (status, _) = sex_pdx::pdx_call(sex_pdx::SLOT_NET, ws::OP, action, a, b);
@@ -490,8 +490,8 @@ impl Wifi {
                 else { sb.push(b"Wi-Fi: the network service is unreachable."); }
                 return;
             }
-            (Some(k @ (b"ba" | b"replay")), Some(v @ (b"on" | b"off")), None) => {
-                let knob = if k == b"ba" { ws::TUNE_BA } else { ws::TUNE_REPLAY };
+            (Some(k @ (b"ba" | b"replay" | b"trace")), Some(v @ (b"on" | b"off")), None) => {
+                let knob = match k { b"ba" => ws::TUNE_BA, b"replay" => ws::TUNE_REPLAY, _ => ws::TUNE_TRACE };
                 if self.ask(ws::TUNE, knob, (v == b"on") as u64) { self.waiting = Waiting::State { scan: false, join: false, leave: false }; }
                 else { sb.push(b"Wi-Fi: the network service is unreachable."); }
                 return;

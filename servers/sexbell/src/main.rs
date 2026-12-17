@@ -20,6 +20,7 @@ mod resample;
 mod jack;
 mod mic;
 mod hda;
+mod hw_trace;
 mod dsp;
 mod hdmi;
 mod pair;
