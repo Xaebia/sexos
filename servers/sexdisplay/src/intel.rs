@@ -578,6 +578,20 @@ pub fn backlight_step(up: bool) -> Option<u32> {
     set.map(|b| b.percent())
 }
 
+/// Sets the Intel eDP panel backlight PWM to an explicit percent (`5..=100`).
+pub fn backlight_set_percent(pct: u32) -> Option<u32> {
+    let id = sex_pdx::device_identity(df::INTEL_SLOT).ok()?;
+    if !sex_gpu_intel::supported(id.vendor, id.product) { return None; }
+    let view = sex_pdx::memory_region_full_view(df::INTEL_SLOT, m::QUERY_VIEW | m::READ | m::WRITE).ok()?;
+    let mut bar = Bar { va: view.virtual_address, len: view.length };
+    let now = backlight::read(&mut bar);
+    let target = pct.clamp(5, 100);
+    let set = backlight::set_percent(&mut bar, target);
+    sex_pdx::serial_record!("[display.intel.backlight.set] from={} to={} enabled={} period={} ok={}",
+        now.percent(), target, now.enabled as u8, now.period, set.is_some() as u8);
+    set.map(|b| b.percent())
+}
+
 static mut BEFORE_SLEEP: Option<backlight::Backlight> = None;
 
 /// The machine is going to sleep (true) or woke: the eDP panel's backlight goes off

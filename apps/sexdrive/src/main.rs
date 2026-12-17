@@ -27,6 +27,7 @@ mod apst;
 mod gate_ping;
 mod identify;
 mod ioq;
+mod readahead;
 use dma_transfer::DmaTransfer;
 use sex_pdx::dma_pool::{DmaLease, DmaRegionPool};
 use sex_pdx::memory_region::{RegionView, QUERY_VIEW, READ, WRITE, DMA_ADDRESS};
@@ -312,6 +313,7 @@ fn admin_patience(poll: u64, start: u64) -> bool {
 
 fn stop_uncertain_io() {
     unsafe { NVME_IO_STATE.ready = false; }
+    readahead_invalidate_all();
     end_block_loan();
     ahci::stop_io();
     serial_println!("[sexdrive.dma.quarantine] ready=0 reason=unresolved_submission");
@@ -697,6 +699,74 @@ fn device_read_runs(caller: u32, runs: u64, size: u64, address: u64) -> u64 {
     nvme_batch_runs(false, runs as usize, place, size, address, address)
 }
 
+static mut READ_AHEAD: readahead::ReadAheadCache = readahead::ReadAheadCache::new();
+
+fn readahead_invalidate(offset: u64, size: u64) {
+    let ra = unsafe { &mut *core::ptr::addr_of_mut!(READ_AHEAD) };
+    if unsafe { RAW } {
+        ra.invalidate_all();
+    } else if size > 0 {
+        let lba = offset / NVME_LBA_BYTES;
+        let sectors = size.div_ceil(NVME_LBA_BYTES);
+        ra.invalidate_range(lba, sectors);
+    }
+}
+
+fn readahead_invalidate_all() {
+    let ra = unsafe { &mut *core::ptr::addr_of_mut!(READ_AHEAD) };
+    ra.invalidate_all();
+}
+
+/// Serves sequential reads up to 64 KiB from the bounded read-ahead cache, issuing a
+/// single batched multi-sector NVMe read when a sequential LBA stream is detected.
+fn readahead_try_read(offset: u64, size: u64, dst_va: u64) -> Option<u64> {
+    if unsafe { RAW }
+        || serving_ahci()
+        || (raid::serving() && !raid::raw())
+        || !unsafe { NVME_IO_STATE.ready }
+        || size == 0
+        || size > readahead::READAHEAD_BYTES as u64
+        || offset % NVME_LBA_BYTES != 0
+        || size % NVME_LBA_BYTES != 0
+        || dst_va == 0
+        || dst_va == u64::MAX
+    {
+        return None;
+    }
+    let lba = offset / NVME_LBA_BYTES;
+    let sectors = size / NVME_LBA_BYTES;
+    // SAFETY: `typed_read_handoff` validated `dst_va` and `size` against the peer-checked RegionView.
+    let dst = unsafe { core::slice::from_raw_parts_mut(dst_va as *mut u8, size as usize) };
+    let ra = unsafe { &mut *core::ptr::addr_of_mut!(READ_AHEAD) };
+    if ra.try_serve(lba, sectors, dst) {
+        return Some(0);
+    }
+    let max_cmd_sectors = (cmd_run() / NVME_LBA_BYTES).max(1);
+    match ra.plan_miss(lba, sectors, device_sectors(), max_cmd_sectors) {
+        readahead::FetchPlan::Direct => None,
+        readahead::FetchPlan::Prefetch {
+            start_lba,
+            fetch_sectors,
+            serve_sectors,
+        } => {
+            let buf_va = ra.buffer_mut().as_mut_ptr() as u64;
+            let status = nvme_read_into_mapped_va(
+                start_lba * NVME_LBA_BYTES,
+                fetch_sectors * NVME_LBA_BYTES,
+                buf_va,
+                0,
+            );
+            if status == 0 {
+                ra.commit_prefetch(start_lba, fetch_sectors, serve_sectors, dst);
+                Some(0)
+            } else {
+                ra.invalidate_all();
+                Some(status)
+            }
+        }
+    }
+}
+
 fn typed_read_handoff(offset:u64,size:u64,buf_cap:u64,view:Option<RegionView>)->u64{
     if size==0 || size>BLOCK_MAX_RUN
         || size%NVME_LBA_BYTES!=0 || offset%NVME_LBA_BYTES!=0
@@ -705,6 +775,9 @@ fn typed_read_handoff(offset:u64,size:u64,buf_cap:u64,view:Option<RegionView>)->
     let Some(view)=view else{return BLOCK_ERR_NO_DEVICE};
     if view.length<size || view.virtual_address==0 || view.virtual_address==u64::MAX
         || view.virtual_address.checked_add(size).is_none(){return BLOCK_ERR_NO_DEVICE}
+    if let Some(status) = readahead_try_read(offset, size, view.virtual_address) {
+        return status;
+    }
     // The view starts at the region's first byte, which is where the loan starts.
     nvme_read_into_mapped_va(offset,size,view.virtual_address,block_loan())
 }
@@ -1384,6 +1457,7 @@ fn write_guard_allows(offset: u64, size: u64, buf_cap: u64) -> bool {
 }
 
 fn nvme_write_one_block(offset: u64, size: u64, src_va: u64) -> u64 {
+    readahead_invalidate(offset, size);
     if raid::writes_refused() { return BLOCK_ERR_NO_DEVICE; }
     // Writes longer than one command go to NVMe as one batch (each command through
     // its own bounce), to AHCI as consecutive commands.
@@ -1594,6 +1668,7 @@ fn nvme_write_one_block(offset: u64, size: u64, src_va: u64) -> u64 {
 }
 
 fn nvme_write_readback_proof(offset: u64, size: u64, src_va: u64) -> u64 {
+    readahead_invalidate(offset, size);
     if raid::writes_refused() { return BLOCK_ERR_NO_DEVICE; }
     if serving_ahci() { return ahci_write_readback_proof(offset, size, src_va); }
     if size != WRITE_PROOF_LEN || src_va == 0 || src_va == u64::MAX {

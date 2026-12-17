@@ -130,6 +130,29 @@ impl History {
         !self.redo_stack.is_empty()
     }
 
+    pub fn peek_undo(&self) -> Option<&HistoryAction> {
+        self.undo_stack.back()
+    }
+
+    pub fn peek_redo(&self) -> Option<&HistoryAction> {
+        self.redo_stack.back()
+    }
+
+    /// Extracts pixels within `rect` (clamped to raster dimensions) for incremental undo deltas.
+    pub fn extract_rect_pixels(raster: &RasterLayer, rect: Rect) -> (Rect, Vec<u32>) {
+        let Some(clamped) = rect.clamp_to_bounds(raster.width, raster.height) else {
+            return (Rect::new(0, 0, 0, 0), Vec::new());
+        };
+        let mut out = Vec::with_capacity(clamped.width * clamped.height);
+        let y0 = clamped.y as usize;
+        let x0 = clamped.x as usize;
+        for y in y0..(y0 + clamped.height) {
+            let row = y * raster.width + x0;
+            out.extend_from_slice(&raster.pixels[row..row + clamped.width]);
+        }
+        (clamped, out)
+    }
+
     pub fn current_bytes(&self) -> usize {
         self.current_bytes
     }

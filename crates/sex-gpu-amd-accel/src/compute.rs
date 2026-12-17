@@ -8,8 +8,9 @@
 //! itself uses to run a shader (`gfx_v9_0_do_edc_gpr_workarounds`:
 //! SET_SH_REG of the COMPUTE_* registers, COMPUTE_PGM_LO/HI = address >> 8,
 //! DISPATCH_DIRECT, EVENT_WRITE CS_PARTIAL_FLUSH), with GC 11 register
-//! offsets from `gc_11_5_0_offset.h`. What goes into COMPUTE_PGM_RSRC1/2/3
-//! comes from the shader's compiler (Bobbin / LLVM `--mcpu=gfx1151`), R6.
+//! offsets from `gc_11_5_0_offset.h`. Shader descriptors (`COMPUTE_PGM_RSRC1/2/3`)
+//! come from Bobbin (`crates/sex-bobbin`) and Satin's Radeon backend
+//! (`crates/sex-satin::radeon`), R6.
 
 use crate::mes::{self, api, Mes, QueueProps};
 use crate::pm4::{self, Pm4};
@@ -23,10 +24,48 @@ pub mod reg {
     pub const COMPUTE_NUM_THREAD_X: (usize, u32) = (0, 0x1ba7);
     pub const COMPUTE_PGM_LO: (usize, u32) = (0, 0x1bac);
     pub const COMPUTE_PGM_RSRC1: (usize, u32) = (0, 0x1bb2);
+    pub const COMPUTE_PGM_RSRC2: (usize, u32) = (0, 0x1bb3);
     pub const COMPUTE_RESOURCE_LIMITS: (usize, u32) = (0, 0x1bb5);
     pub const COMPUTE_TMPRING_SIZE: (usize, u32) = (0, 0x1bb8);
     pub const COMPUTE_PGM_RSRC3: (usize, u32) = (0, 0x1bc8);
     pub const COMPUTE_USER_DATA_0: (usize, u32) = (0, 0x1be0);
+}
+
+/// `COMPUTE_PGM_RSRC1/2/3` field definitions for GC 11.5.1 (`gc_11_5_0_sh_mask.h`),
+/// matching Bobbin's `gfx1151` codegen and Satin's Radeon compute backend.
+pub mod rsrc {
+    pub const RSRC1_FLOAT_MODE_DEFAULT: u32 = 0xf0 << 12;
+    pub const RSRC1_DX10_CLAMP: u32 = 1 << 21;
+    pub const RSRC1_IEEE_MODE: u32 = 1 << 23;
+    pub const RSRC1_WGP_MODE: u32 = 1 << 29;
+    pub const RSRC1_MEM_ORDERED: u32 = 1 << 30;
+    pub const RSRC1_FWD_PROGRESS: u32 = 1 << 31;
+
+    /// Build `[COMPUTE_PGM_RSRC1, COMPUTE_PGM_RSRC2, COMPUTE_PGM_RSRC3]` for a
+    /// Wave32 `gfx1151` compute kernel.
+    pub const fn gfx1151_wave32(
+        vgprs: u32,
+        lds_bytes: u32,
+        user_sgprs: u32,
+        tgid_mask: u8,
+        tidig_comp_cnt: u8,
+        ieee: bool,
+    ) -> [u32; 3] {
+        let vgpr_blocks = if vgprs == 0 { 0 } else { (vgprs - 1) / 8 };
+        let r1 = (vgpr_blocks & 0x3f)
+            | RSRC1_FLOAT_MODE_DEFAULT
+            | RSRC1_DX10_CLAMP
+            | if ieee { RSRC1_IEEE_MODE } else { 0 }
+            | RSRC1_WGP_MODE
+            | RSRC1_MEM_ORDERED
+            | RSRC1_FWD_PROGRESS;
+        let lds_blocks = lds_bytes.div_ceil(512);
+        let r2 = ((user_sgprs & 0x1f) << 1)
+            | (((tgid_mask as u32) & 0x7) << 7)
+            | (((tidig_comp_cnt as u32) & 0x3) << 11)
+            | ((lds_blocks & 0x1ff) << 15);
+        [r1, r2, 0]
+    }
 }
 
 /// Linux's default for the number of kernel compute queues

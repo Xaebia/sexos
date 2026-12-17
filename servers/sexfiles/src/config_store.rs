@@ -43,6 +43,12 @@ pub fn handle(caller: u32, arg0: u64, arg1: u64) -> u64 {
         sex_pdx::serial_record!("[files.config.program] row={} program={}", row, index);
         return c::Reply { status: c::OK, key: row, value: index }.word();
     }
+    // The Shell asks which of the launcher's programs this machine lacks (`c::PRESENT`).
+    if let Some((c::PRESENT, chunk)) = c::decode_request(arg0) {
+        if caller != SHELL || chunk > 1 { return c::Reply { status: c::DENIED, key: chunk, value: 0 }.word(); }
+        let absent = crate::launcher_present::absent(chunk as usize);
+        return c::Reply { status: c::OK, key: chunk, value: absent as i32 }.word();
+    }
     let reply = c::serve(table(), writer(caller), arg0, arg1, |config| {
         let mut text = [0u8; TEXT_MAX];
         config.write(&mut text).is_some_and(|n| crate::fs_service::replace_own(PATH, &text[..n]))
@@ -61,4 +67,9 @@ pub fn value(id: u16) -> i32 {
         Some(t) => t.value(id),
         None => sex_pdx::config::schema::key(id).map_or(0, |k| k.default),
     }
+}
+
+/// Whether the live settings table has been loaded from disk (e.g. Shell's boot query).
+pub fn is_loaded() -> bool {
+    unsafe { (*core::ptr::addr_of!(TABLE)).is_some() }
 }

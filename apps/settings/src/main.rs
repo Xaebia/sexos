@@ -67,7 +67,25 @@ fn load() -> (Config, u64) {
 
 /// The Privacy page's program rows, from Files. Files lets this program, and no other,
 /// list grants and change the person's answers (`sex_pdx::package`).
+fn load_app_perms(window: &mut Window, gui: &mut GuiState) {
+    let mut buf = [0u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+    gui.app_perms = match sex_app::files::read(window, sex_pdx::app_permissions::CONFIG_PATH_AT, &mut buf) {
+        Ok(n) => sex_pdx::app_permissions::PermissionTable::parse(&buf[..n]),
+        Err(_) => sex_pdx::app_permissions::PermissionTable::new(),
+    };
+}
+
+fn save_app_perms(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &str) {
+    let mut buf = [0u8; sex_pdx::app_permissions::MAX_CONFIG_BYTES];
+    let n = gui.app_perms.serialize(&mut buf);
+    match sex_app::files::write(window, sex_pdx::app_permissions::CONFIG_PATH_AT, &buf[..n]) {
+        Ok(()) => m.say(notice),
+        Err(_) => m.say("Could not save Spotlight app permissions."),
+    }
+}
+
 fn load_grants(window: &mut Window, m: &mut Model, gui: &mut GuiState, rows: &mut [grants::Row; grants::ROWS_MAX]) -> usize {
+    load_app_perms(window, gui);
     let (status, report) = sex_app::files::package(window, pkg::GRANTS, b"", 0);
     let n = if status == sex_pdx::fs::OK { grants::parse(&report, rows) } else { 0 };
     let defaults = [m.values.value(sex_config::id::FIRST_RUN_NETWORK), m.values.value(sex_config::id::FIRST_RUN_MICROPHONE)];
@@ -676,17 +694,43 @@ fn show_setup(window: &mut Window, gui: &mut GuiState, s: &setup::Setup, status:
     window.show_pixels(w, h);
 }
 
-fn persist_setting(m: &mut Model, key_id: u16, value: i32, generation: &mut u64) -> bool {
+fn persist_setting(
+    m: &mut Model,
+    live_arena: &model::LiveConfigPublisher,
+    key_id: u16,
+    value: i32,
+    generation: &mut u64,
+) -> bool {
+    if key_id == id::STARTUP && m.values.value(id::STARTUP_CUSTOMIZED) == 0 {
+        let pairs = [(id::STARTUP_CUSTOMIZED, 1), (id::STARTUP, value)];
+        return persist_setting_batch(m, live_arena, &pairs, generation);
+    }
     let result = settings::set(key_id, value);
     sex_pdx::serial_record!("[settings.set] key={} value={} status={}", key_id, value, result.err().unwrap_or(0));
     let ok = match result {
         Ok(()) => {
             let _ = m.values.set(key_id, value);
+            if let Ok(receipt) = live_arena.commit_setting(key_id, value) {
+                sex_pdx::serial_record!(
+                    "[settings.arena] epoch={} wake_mask={:#x} section_mask={:#x}",
+                    receipt.epoch,
+                    receipt.wake_mask,
+                    receipt.changed_section_mask
+                );
+            }
             m.say("Saved.");
             true
         }
         Err(e) if e == sex_pdx::config::NOT_SAVED => {
             let _ = m.values.set(key_id, value);
+            if let Ok(receipt) = live_arena.commit_setting(key_id, value) {
+                sex_pdx::serial_record!(
+                    "[settings.arena] epoch={} wake_mask={:#x} section_mask={:#x}",
+                    receipt.epoch,
+                    receipt.wake_mask,
+                    receipt.changed_section_mask
+                );
+            }
             m.say("Applied live (disk read-only).");
             true
         }
@@ -697,6 +741,85 @@ fn persist_setting(m: &mut Model, key_id: u16, value: i32, generation: &mut u64)
     };
     *generation = settings::generation().unwrap_or(*generation);
     ok
+}
+
+/// Atomically persists a multi-key commit batch to Files and publishes all
+/// accepted keys into `SharedConfigArena` in a single epoch.
+fn persist_setting_batch(
+    m: &mut Model,
+    live_arena: &model::LiveConfigPublisher,
+    pairs: &[(u16, i32)],
+    generation: &mut u64,
+) -> bool {
+    let mut committed: Vec<(u16, i32)> = Vec::with_capacity(pairs.len() + 1);
+    let mut all_ok = true;
+    let mut any_readonly = false;
+    let mut last_err: Option<sex_app::settings::Error> = None;
+
+    for &(key_id, value) in pairs {
+        if key_id == id::STARTUP
+            && m.values.value(id::STARTUP_CUSTOMIZED) == 0
+            && !committed.iter().any(|&(k, _)| k == id::STARTUP_CUSTOMIZED)
+        {
+            match settings::set(id::STARTUP_CUSTOMIZED, 1) {
+                Ok(()) => {
+                    let _ = m.values.set(id::STARTUP_CUSTOMIZED, 1);
+                    committed.push((id::STARTUP_CUSTOMIZED, 1));
+                }
+                Err(e) if e == sex_pdx::config::NOT_SAVED => {
+                    let _ = m.values.set(id::STARTUP_CUSTOMIZED, 1);
+                    committed.push((id::STARTUP_CUSTOMIZED, 1));
+                    any_readonly = true;
+                }
+                Err(_) => {}
+            }
+        }
+        let result = settings::set(key_id, value);
+        sex_pdx::serial_record!(
+            "[settings.set] key={} value={} status={}",
+            key_id,
+            value,
+            result.err().unwrap_or(0)
+        );
+        match result {
+            Ok(()) => {
+                let _ = m.values.set(key_id, value);
+                committed.push((key_id, value));
+            }
+            Err(e) if e == sex_pdx::config::NOT_SAVED => {
+                let _ = m.values.set(key_id, value);
+                committed.push((key_id, value));
+                any_readonly = true;
+            }
+            Err(e) => {
+                all_ok = false;
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if !committed.is_empty() {
+        if let Ok(receipt) = live_arena.commit_batch(&committed) {
+            sex_pdx::serial_record!(
+                "[settings.arena] batch={} epoch={} wake_mask={:#x} section_mask={:#x}",
+                committed.len(),
+                receipt.epoch,
+                receipt.wake_mask,
+                receipt.changed_section_mask
+            );
+        }
+    }
+    if all_ok {
+        m.say(if any_readonly {
+            "Applied live (disk read-only)."
+        } else {
+            "Saved."
+        });
+    } else if let Some(e) = last_err {
+        m.say(settings::message(e));
+    }
+    *generation = settings::generation().unwrap_or(*generation);
+    all_ok
 }
 
 /// Reads the account from Files (`sex_config::account`) for the Users & Accounts page
@@ -1018,10 +1141,26 @@ fn setup_add_phone(gui: &mut GuiState, s: &mut setup::Setup) -> &'static [u8] {
 }
 
 /// Saves what a setup step answered; false if Files did not take it.
-fn setup_out(out: setup::Out) -> bool {
+fn setup_out(out: setup::Out, live_arena: Option<&model::LiveConfigPublisher>) -> bool {
     match out {
         setup::Out::Nothing | setup::Out::Stay => true,
-        setup::Out::Values(values) => values.iter().filter(|(k, _)| *k != 0).all(|(k, v)| settings::set(*k, *v).is_ok()),
+        setup::Out::Values(values) => {
+            let mut committed: Vec<(u16, i32)> = Vec::new();
+            let mut ok = true;
+            for &(k, v) in values.iter().filter(|(k, _)| *k != 0) {
+                if settings::set(k, v).is_ok() {
+                    committed.push((k, v));
+                } else {
+                    ok = false;
+                }
+            }
+            if !committed.is_empty() {
+                if let Some(arena) = live_arena {
+                    let _ = arena.commit_batch(&committed);
+                }
+            }
+            ok
+        }
         setup::Out::Account { name, name_len, mut password, password_len } => {
             // The name goes to the same account Users & Accounts edits (`sex_config::account`).
             let named = name_len == 0 || {
@@ -1038,7 +1177,7 @@ fn setup_out(out: setup::Out) -> bool {
 
 /// The setup assistant: runs until its last step, "Set Up Later", or until the
 /// window closes. Every choice is a click (or the keys: Up/Down, Tab, Enter, Esc).
-fn first_start(window: &mut Window) {
+fn first_start(window: &mut Window, live_arena: Option<&model::LiveConfigPublisher>) {
     let gui = unsafe { &mut *core::ptr::addr_of_mut!(GUI) };
     // A grafted system carries the language picked before the graft: setup speaks it.
     let mut s = setup::Setup::suggesting(sex_app::settings::get(sex_config::id::LANGUAGE).unwrap_or(0));
@@ -1119,9 +1258,15 @@ fn first_start(window: &mut Window) {
             _ => continue,
         };
         if matches!(out, setup::Out::Stay) { continue; }
-        let mut ok = setup_out(out);
+        let mut ok = setup_out(out, live_arena);
         if s.step == setup::Step::Done && step == setup::Step::Idle {
-            ok &= settings::set(setup::FINISHED.0, setup::FINISHED.1).is_ok();
+            let done_ok = settings::set(setup::FINISHED.0, setup::FINISHED.1).is_ok();
+            if done_ok {
+                if let Some(arena) = live_arena {
+                    let _ = arena.commit_setting(setup::FINISHED.0, setup::FINISHED.1);
+                }
+            }
+            ok &= done_ok;
         }
         sex_pdx::serial_record!("[settings.setup] step={:?} ok={}", step, ok as u8);
         if !ok { status = b"That could not be saved; it can be changed later in Settings."; }
@@ -1136,8 +1281,14 @@ fn window_close() -> ! { sex_pdx::task_finish(0) }
 pub extern "C" fn _start() -> ! {
     let mut window = Window::open();
     window.title(b"Tatami");
-    if settings::get(sex_config::id::SETUP_DONE).is_ok_and(|done| done == 0) { first_start(&mut window); }
+    let live_arena = alloc::boxed::Box::new(
+        model::LiveConfigPublisher::new().expect("SharedConfigArena initialization failed"),
+    );
+    if settings::get(sex_config::id::SETUP_DONE).is_ok_and(|done| done == 0) {
+        first_start(&mut window, Some(&live_arena));
+    }
     let (values, mut generation) = load();
+    let _ = live_arena.sync_from_config(&values);
     let mut m = Model::new(values);
     let gui = unsafe { &mut *core::ptr::addr_of_mut!(GUI) };
     gui.about.kernel = collect_kernel_facts();
@@ -1146,7 +1297,11 @@ pub extern "C" fn _start() -> ! {
     let mut rows = [grants::Row::EMPTY; grants::ROWS_MAX];
     let mut hashing = false;
     keychain_from_args(&mut window, &mut m, gui);
-    sex_pdx::serial_record!("[settings.open] generation={}", generation);
+    sex_pdx::serial_record!(
+        "[settings.open] generation={} arena_epoch={}",
+        generation,
+        live_arena.epoch()
+    );
     show(&mut window, &m, gui);
     // Pointer motion only marks the window stale; it is drawn once the queued
     // events are taken, so a burst of moves costs one frame, not one per move.
@@ -1188,6 +1343,7 @@ pub extern "C" fn _start() -> ! {
                 let (values, g) = load();
                 m.values = values;
                 generation = g;
+                let _ = live_arena.sync_from_config(&m.values);
                 show(&mut window, &m, gui);
             }
             continue;
@@ -1231,7 +1387,7 @@ pub extern "C" fn _start() -> ! {
                         // A slider is saved once, where it was let go.
                         if let Some(t) = gui.drag.take() {
                             if gui.drag_value != m.values.value(t.key) {
-                                persist_setting(&mut m, t.key, gui.drag_value, &mut generation);
+                                persist_setting(&mut m, &live_arena, t.key, gui.drag_value, &mut generation);
                             }
                             gui.pressed = None;
                             gui.hovered = hit;
@@ -1251,7 +1407,7 @@ pub extern "C" fn _start() -> ! {
                             let inside = gui.in_menu(p.x as i32, p.y as i32);
                             gui.menu = None;
                             if let (true, Some(UiAction::SetSettingValue(kid, val))) = (inside, hit) {
-                                persist_setting(&mut m, kid, val, &mut generation);
+                                persist_setting(&mut m, &live_arena, kid, val, &mut generation);
                             }
                             gui.hovered = None;
                             show(&mut window, &m, gui);
@@ -1319,37 +1475,37 @@ pub extern "C" fn _start() -> ! {
                             UiAction::SetTheme(val) => {
                                 gui.save_undo(&m.values);
                                 gui.active_profile = None;
-                                persist_setting(&mut m, id::THEME, val, &mut generation);
+                                persist_setting(&mut m, &live_arena, id::THEME, val, &mut generation);
                             }
                             UiAction::SetAccent(rgb) => {
                                 gui.save_undo(&m.values);
                                 gui.active_profile = None;
-                                persist_setting(&mut m, id::ACCENT, rgb, &mut generation);
+                                persist_setting(&mut m, &live_arena, id::ACCENT, rgb, &mut generation);
                             }
                             UiAction::ToggleFrostedGlass => {
                                 gui.save_undo(&m.values);
                                 gui.active_profile = None;
                                 let next = if m.values.value(id::REDUCE_TRANSPARENCY) == 0 { 1 } else { 0 };
-                                persist_setting(&mut m, id::REDUCE_TRANSPARENCY, next, &mut generation);
+                                persist_setting(&mut m, &live_arena, id::REDUCE_TRANSPARENCY, next, &mut generation);
                             }
                             UiAction::ToggleAnimations => {
                                 gui.save_undo(&m.values);
                                 gui.active_profile = None;
                                 let next = if m.values.value(id::ANIMATIONS) == 0 { 1 } else { 0 };
-                                persist_setting(&mut m, id::ANIMATIONS, next, &mut generation);
+                                persist_setting(&mut m, &live_arena, id::ANIMATIONS, next, &mut generation);
                             }
                             UiAction::ToggleBoolSetting(kid) => {
                                 gui.save_undo(&m.values);
                                 gui.active_profile = None;
                                 let next = if m.values.value(kid) == 0 { 1 } else { 0 };
-                                if persist_setting(&mut m, kid, next, &mut generation) && m.on_privacy() {
+                                if persist_setting(&mut m, &live_arena, kid, next, &mut generation) && m.on_privacy() {
                                     load_grants(&mut window, &mut m, gui, &mut rows);
                                 }
                             }
                             UiAction::SetSettingValue(kid, val) => {
                                 gui.save_undo(&m.values);
                                 gui.active_profile = None;
-                                if persist_setting(&mut m, kid, val, &mut generation) && m.on_privacy() {
+                                if persist_setting(&mut m, &live_arena, kid, val, &mut generation) && m.on_privacy() {
                                     load_grants(&mut window, &mut m, gui, &mut rows);
                                 }
                             }
@@ -1358,15 +1514,19 @@ pub extern "C" fn _start() -> ! {
                                 gui.active_profile = None;
                                 if let Some(k) = sex_config::key(kid) {
                                     let next = model::step_value(k, m.values.value(kid), forward, false);
-                                    if persist_setting(&mut m, kid, next, &mut generation) && m.on_privacy() {
+                                    if persist_setting(&mut m, &live_arena, kid, next, &mut generation) && m.on_privacy() {
                                         load_grants(&mut window, &mut m, gui, &mut rows);
                                     }
                                 }
                             }
                             UiAction::ToggleSetBit(kid, bit) => {
-                                let cur = m.values.value(kid);
+                                let cur = if kid == id::STARTUP {
+                                    m.values.effective_startup_mask()
+                                } else {
+                                    m.values.value(kid)
+                                };
                                 let next = cur ^ (1i32 << (bit as u32));
-                                persist_setting(&mut m, kid, next, &mut generation);
+                                persist_setting(&mut m, &live_arena, kid, next, &mut generation);
                             }
                             UiAction::Slider(kid) => {
                                 if let Some(t) = gui.track(kid) {
@@ -1379,33 +1539,28 @@ pub extern "C" fn _start() -> ! {
                             }
                             UiAction::CloseMenu | UiAction::SetupPick(_) | UiAction::SetupNext | UiAction::SetupBack | UiAction::SetupSkip | UiAction::SetupFocus(_) | UiAction::SetupGoto(_) => {}
                             UiAction::ResumeSetup => {
-                                first_start(&mut window);
+                                first_start(&mut window, Some(&live_arena));
                                 load_account(gui);
                                 let (values, g2) = load();
                                 m.values = values;
                                 generation = g2;
+                                let _ = live_arena.sync_from_config(&m.values);
                                 gui.clear_for_window();
                             }
                             UiAction::ApplyProfile(idx) => {
                                 let pairs = gui.apply_profile(idx, &m.values);
-                                for (k, v) in pairs {
-                                    persist_setting(&mut m, k, v, &mut generation);
-                                }
+                                persist_setting_batch(&mut m, &live_arena, &pairs, &mut generation);
                                 m.say("Noir profile applied live.");
                             }
                             UiAction::Undo => {
                                 if let Some(pairs) = gui.take_undo() {
-                                    for (k, v) in pairs {
-                                        persist_setting(&mut m, k, v, &mut generation);
-                                    }
+                                    persist_setting_batch(&mut m, &live_arena, &pairs, &mut generation);
                                     m.say("Reverted previous change.");
                                 }
                             }
                             UiAction::ResetDefaults => {
                                 let pairs = gui.reset_defaults(&m.values);
-                                for (k, v) in pairs {
-                                    persist_setting(&mut m, k, v, &mut generation);
-                                }
+                                persist_setting_batch(&mut m, &live_arena, &pairs, &mut generation);
                                 m.say("Reset to SexOS Noir Rose defaults.");
                             }
                             UiAction::SelectRow(idx) => {
@@ -1414,7 +1569,7 @@ pub extern "C" fn _start() -> ! {
                             UiAction::StepRow(idx, forward) => {
                                 m.row = idx;
                                 if let Change::Set(k, v) = m.step(forward, false) {
-                                    persist_setting(&mut m, k, v, &mut generation);
+                                    persist_setting(&mut m, &live_arena, k, v, &mut generation);
                                     if m.on_privacy() { load_grants(&mut window, &mut m, gui, &mut rows); }
                                 }
                             }
@@ -1423,6 +1578,51 @@ pub extern "C" fn _start() -> ! {
                                     let row = rows[idx];
                                     change_grant(&mut window, &mut m, &row, allow);
                                     load_grants(&mut window, &mut m, gui, &mut rows);
+                                }
+                            }
+                            UiAction::ToggleAppNet(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        let next = !gui.app_perms.effective_network(name);
+                                        if gui.app_perms.set_net(name, next) {
+                                            save_app_perms(
+                                                &mut window,
+                                                &mut m,
+                                                gui,
+                                                if next {
+                                                    "Saved +net default for Spotlight launch (live immediately)."
+                                                } else {
+                                                    "Disabled +net for Spotlight launch (live immediately)."
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            UiAction::ResetAppNet(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        if gui.app_perms.clear_net(name) {
+                                            save_app_perms(
+                                                &mut window,
+                                                &mut m,
+                                                gui,
+                                                "Reset app to built-in Spotlight +net default.",
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             UiAction::StartPassword => {
@@ -1434,6 +1634,29 @@ pub extern "C" fn _start() -> ! {
                             UiAction::SaveAccountName => save_account_name(&mut m, gui),
                             UiAction::WinkAddPhone => wink_open(gui, &mut m),
                             UiAction::WinkClose => wink_close(&mut window, gui),
+                            UiAction::ResetCloseOverrides => {
+                                persist_setting_batch(
+                                    &mut m,
+                                    &live_arena,
+                                    &[(id::CLOSE_KEEP, 0), (id::CLOSE_QUIT, 0)],
+                                    &mut generation,
+                                );
+                                m.say("Reset all remembered close behaviors.");
+                            }
+                            UiAction::ResetCloseOverride(bit) => {
+                                if bit < 31 {
+                                    let mask = !(1i32 << (bit as u32));
+                                    let keep = m.values.value(id::CLOSE_KEEP) & mask;
+                                    let quit = m.values.value(id::CLOSE_QUIT) & mask;
+                                    persist_setting_batch(
+                                        &mut m,
+                                        &live_arena,
+                                        &[(id::CLOSE_KEEP, keep), (id::CLOSE_QUIT, quit)],
+                                        &mut generation,
+                                    );
+                                    m.say("Cleared remembered close behavior.");
+                                }
+                            }
                             UiAction::SetAvatarColour(c) => {
                                 let p = sex_config::account::Picture { colour: c, lips: gui.account.picture.lips };
                                 save_account_picture(&mut m, gui, p);
@@ -1513,11 +1736,7 @@ pub extern "C" fn _start() -> ! {
                             UiAction::ToggleDotfilesAutoSync => {
                                 gui.updates.config.auto_sync = !gui.updates.config.auto_sync;
                                 sex_pdx::serial_record!("[settings.dotfiles.autosync] enabled={}", gui.updates.config.auto_sync as u8);
-                                m.say(if gui.updates.config.auto_sync {
-                                    "Dotfiles auto-sync enabled (click Save Config to persist)."
-                                } else {
-                                    "Dotfiles auto-sync disabled (click Save Config to persist)."
-                                });
+                                let _ = save_dotfiles_config(&mut window, gui, &mut m);
                             }
                             UiAction::WifiScan => {
                                 let _ = wifi_rpc(sex_pdx::wifi_status::SCAN, 0, 0);
@@ -1741,7 +1960,7 @@ pub extern "C" fn _start() -> ! {
                     gui.account.password_set = settings::password_set().unwrap_or(gui.account.password_set);
                 }
                 if let Change::Set(key_id, value) = change {
-                    if persist_setting(&mut m, key_id, value, &mut generation) && m.on_privacy() {
+                    if persist_setting(&mut m, &live_arena, key_id, value, &mut generation) && m.on_privacy() {
                         load_grants(&mut window, &mut m, gui, &mut rows);
                     }
                 }
