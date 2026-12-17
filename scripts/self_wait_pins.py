@@ -47,6 +47,7 @@ PINS = (
 
     ('timed', 'servers/sexnet/src/main.rs', '31c4c02efb3e56283b382bd8ebec539de3fd593530c6a305557b17be16323e9a'),  # [net.engine] report every 10 s + link_tx_full count (no wait change; L06), 2026-12-06
     ('timed', 'servers/sexusb/src/main.rs', '9d06b3d878101bbaedf76a4261096b51537cd36b38cbae3d028536f356c789eb'),  # interrupt-driven xHCI idle wait (sys_wait_self or 64-tick coarse poll), 2026-12-07
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:659ba88fff99c6a94c1f8b1020af9a5bace3457193e262f039be324fb0ec74b0'),  # page_fault_handler demand-pages sexfiles program image region; wait shape unchanged, 2026-12-08
     ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:05d0b0e3f7f2833591ff9eeef8d7feb210958631d8c27b26ac0bc902a8ba5d64'),  # full-screen pending check moved to its own yield/continue line before the idle check; same condition set, no new wait, 2026-12-10
     ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into quieter GPU power log; no new wait, 2026-12-11
 
