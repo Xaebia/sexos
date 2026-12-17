@@ -1,0 +1,20 @@
+# PR 1270: CNSA 2.0 LKSEAL02 (HKDF-SHA384 + AES-256-GCM) live keychain sealing + LKSEAL01 read compat.
+name = "pr-1270"
+about = "live keychain seals a secret under LKSEAL02 and reads it back intact with zero crashes"
+proof = "P3"
+
+[[step]]
+send = "run bench keychain"
+wait = 8
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'ok=0']
+
+[[step]]
+send = "hw bench.keychain"
+wait = 6
+expect = ['\[bench\.keychain\] lkseal02=1 .* ok=1']
+forbid = ['ok=0', '(?i)panic', 'fault']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexfiles']

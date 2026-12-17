@@ -14,10 +14,12 @@ pub mod hybrid;
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes256, Block};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 
 pub const MAGIC: &[u8; 8] = b"SEXCRYPT";
 pub const VERSION: u32 = 1;
+/// CNSA 2.0 header version using a 48-byte SHA-384 key check at bytes 128..176.
+pub const VERSION_V2: u32 = 2;
 /// Bytes of header at the start of an encrypted volume; data follows.
 pub const HEADER: usize = 4096;
 pub const KEY: usize = 64;
@@ -94,10 +96,16 @@ fn check(master: &[u8; KEY]) -> [u8; 32] {
     h.update(master);
     h.finalize().into()
 }
+fn check_v2(master: &[u8; KEY]) -> [u8; 48] {
+    let mut h = Sha384::new();
+    h.update(b"sexcrypt key check v2");
+    h.update(master);
+    h.finalize().into()
+}
 /// The unit number the wrapped key is encrypted under: never a data block's.
 const WRAP_UNIT: u64 = u64::MAX;
 
-/// A new header for `master`, wrapped by `password`. `salt` and `master` must be random.
+/// A new v1 header for `master`, wrapped by `password`. `salt` and `master` must be random.
 pub fn header(password: &[u8], salt: &[u8; 32], master: &[u8; KEY], cost: Cost) -> Result<[u8; HEADER], Error> {
     let mut h = [0u8; HEADER];
     header_into(&mut h, password, salt, master, cost)?;
@@ -118,29 +126,62 @@ pub fn header_into(h: &mut [u8; HEADER], password: &[u8], salt: &[u8; 32], maste
     h[128..160].copy_from_slice(&check(master));
     Ok(())
 }
-/// The cost a header asks for, or why it can't be read.
+/// A new v2 (CNSA 2.0 `SHA-384` key-check) header for `master`, wrapped by `password`.
+pub fn header_v2(password: &[u8], salt: &[u8; 32], master: &[u8; KEY], cost: Cost) -> Result<[u8; HEADER], Error> {
+    let mut h = [0u8; HEADER];
+    header_v2_into(&mut h, password, salt, master, cost)?;
+    Ok(h)
+}
+/// [`header_v2`] written into `h`, for a caller whose stack is small.
+pub fn header_v2_into(h: &mut [u8; HEADER], password: &[u8], salt: &[u8; 32], master: &[u8; KEY], cost: Cost) -> Result<(), Error> {
+    h.fill(0);
+    h[..8].copy_from_slice(MAGIC);
+    h[8..12].copy_from_slice(&VERSION_V2.to_le_bytes());
+    h[12..16].copy_from_slice(&cost.memory_kib.to_le_bytes());
+    h[16..20].copy_from_slice(&cost.passes.to_le_bytes());
+    h[20..24].copy_from_slice(&cost.lanes.to_le_bytes());
+    h[32..64].copy_from_slice(salt);
+    let mut wrapped = *master;
+    Xts::new(&kek(password, salt, cost)?).encrypt(WRAP_UNIT, &mut wrapped);
+    h[64..128].copy_from_slice(&wrapped);
+    h[128..176].copy_from_slice(&check_v2(master));
+    Ok(())
+}
+/// The cost a header asks for, or why it can't be read. Supports v1 and v2 headers.
 pub fn cost(h: &[u8]) -> Result<Cost, Error> {
     if h.len() < HEADER || &h[..8] != MAGIC { return Err(Error::NotEncrypted); }
     let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap());
-    if word(8) != VERSION { return Err(Error::Corrupt); }
+    let ver = word(8);
+    if ver != VERSION && ver != VERSION_V2 { return Err(Error::Corrupt); }
     let c = Cost { memory_kib: word(12), passes: word(16), lanes: word(20) };
     // Bounds that keep a damaged header from asking for a gigabyte or an hour.
     if !(8..=1024 * 1024).contains(&c.memory_kib) || !(1..=16).contains(&c.passes) || !(1..=8).contains(&c.lanes) { return Err(Error::Corrupt); }
     Ok(c)
 }
-/// The volume's key, if `password` is the one it was wrapped with.
+/// The volume's key, if `password` is the one it was wrapped with. Supports v1 and v2 headers.
 pub fn unlock(h: &[u8], password: &[u8]) -> Result<[u8; KEY], Error> {
     let cost = cost(h)?;
+    let ver = u32::from_le_bytes(h[8..12].try_into().unwrap());
     let salt: [u8; 32] = h[32..64].try_into().unwrap();
     let mut master: [u8; KEY] = h[64..128].try_into().unwrap();
     Xts::new(&kek(password, &salt, cost)?).decrypt(WRAP_UNIT, &mut master);
-    if check(&master)[..] != h[128..160] { return Err(Error::WrongPassword); }
+    let ok = match ver {
+        VERSION => check(&master)[..] == h[128..160],
+        VERSION_V2 => check_v2(&master)[..] == h[128..176],
+        _ => return Err(Error::Corrupt),
+    };
+    if !ok { return Err(Error::WrongPassword); }
     Ok(master)
 }
 /// The same volume key under a new password (and a new salt).
 pub fn rewrap(h: &[u8], old: &[u8], new: &[u8], salt: &[u8; 32]) -> Result<[u8; HEADER], Error> {
     let master = unlock(h, old)?;
     header(new, salt, &master, cost(h)?)
+}
+/// Unlocks a v1 or v2 header and rewraps the same volume key as a v2 (`SHA-384`) header.
+pub fn rewrap_v2(h: &[u8], old: &[u8], new: &[u8], salt: &[u8; 32]) -> Result<[u8; HEADER], Error> {
+    let master = unlock(h, old)?;
+    header_v2(new, salt, &master, cost(h)?)
 }
 
 #[cfg(test)]
@@ -189,5 +230,25 @@ mod tests {
         let mut bad = h;
         bad[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(unlock(&bad, b"hunter2 but longer").unwrap_err(), Error::Corrupt);
+    }
+
+    #[test]
+    fn v2_sha384_header_and_v1_to_v2_upgrade() {
+        let cost = Cost { memory_kib: 64, passes: 1, lanes: 1 };
+        let master: [u8; KEY] = core::array::from_fn(|i| (i * 19 + 7) as u8);
+        let h2 = header_v2(b"correct horse battery", &[0x55; 32], &master, cost).unwrap();
+        assert_eq!(u32::from_le_bytes(h2[8..12].try_into().unwrap()), VERSION_V2);
+        assert_eq!(unlock(&h2, b"correct horse battery").unwrap(), master);
+        assert_eq!(unlock(&h2, b"wrong password").unwrap_err(), Error::WrongPassword);
+        // Flipping a byte in the SHA-384 tail (bytes 160..176) is detected.
+        let mut tampered = h2;
+        tampered[175] ^= 0x01;
+        assert_eq!(unlock(&tampered, b"correct horse battery").unwrap_err(), Error::WrongPassword);
+
+        // Existing v1 header can be upgraded to v2 via rewrap_v2.
+        let h1 = header(b"old-pass", &[0x11; 32], &master, cost).unwrap();
+        let upgraded = rewrap_v2(&h1, b"old-pass", b"new-pass", &[0x22; 32]).unwrap();
+        assert_eq!(u32::from_le_bytes(upgraded[8..12].try_into().unwrap()), VERSION_V2);
+        assert_eq!(unlock(&upgraded, b"new-pass").unwrap(), master);
     }
 }
