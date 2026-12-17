@@ -7703,6 +7703,21 @@ name = "sex-acp"
 version = "0.1.0"
 
 [[package]]
+name = "sex-acquire"
+version = "0.1.0"
+dependencies = [
+ "sex-torrent",
+]
+
+[[package]]
+name = "sex-acquire-server"
+version = "0.1.0"
+dependencies = [
+ "sex-acquire",
+ "sex-torrent",
+]
+
+[[package]]
 name = "sex-agent"
 version = "0.1.0"
 
