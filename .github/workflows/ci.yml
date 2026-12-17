@@ -510,17 +510,18 @@ jobs:
     # (scripts/ci_paths.conf); the nightly full run is the backstop.
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',native-rustc,')
     timeout-minutes: 355
-    # TEMPORARY (PR 1507, removed before merge): on the fork, eight copies; a copy whose
+    # TEMPORARY (PR 1507, removed before merge): on the fork, twenty copies; a copy whose
     # runner has no KVM with protection keys ends at once. About one runner in three has it.
     strategy:
       fail-fast: false
       matrix:
-        copy: ${{ fromJSON(github.repository == 'xirtus/sexos-surculus' && '[1,2,3,4,5,6,7,8]' || '[1]') }}
+        copy: ${{ fromJSON(github.repository == 'xirtus/sexos-surculus' && '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]' || '[1]') }}
     steps:
     - name: Is this a runner the hunt can use
       id: hunt
       run: |
         grep -m1 'model name' /proc/cpuinfo || true
+        echo "[hunt] kvm device: $([ -e /dev/kvm ] && echo yes || echo no); pku: $(grep -qw pku /proc/cpuinfo && echo yes || echo no)"
         if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm || true; fi
         if [ "${{ github.repository }}" != "xirtus/sexos-surculus" ] || { [ -w /dev/kvm ] && grep -qw pku /proc/cpuinfo; }; then
           echo "go=true" >> "$GITHUB_OUTPUT"; echo "[hunt] this copy runs"
