@@ -10,6 +10,7 @@ members = [
     "servers/sexbell",
     "servers/sexacpi",
     "servers/denim",
+    "servers/sexinit",
     "servers/sexdisplay",
     "servers/sexshop",
     "servers/silk-shell",
@@ -24,6 +25,7 @@ members = [
     "servers/sext",
     "servers/cufflinks",
     "servers/sexgpu-nv",
+    "servers/sex-edge",
     "apps/sexdrive",
     "apps/kaleidoscope",
     "apps/hello",
@@ -36,6 +38,7 @@ members = [
     "apps/shuttle",
     "apps/talk",
     "apps/bench",
+    "apps/sexbench",
     "apps/view",
     "apps/wasm",
     "apps/heaptest",
@@ -81,6 +84,7 @@ members = [
     "apps/hum",
     "purple-scanout",
     "crates/sex-pdx",
+    "crates/sex-io-ring",
     "crates/sex-iommu",
     "crates/sex-lanes",
     "crates/sex-kms",
@@ -157,7 +161,9 @@ members = [
     "crates/sex-rtc",
     "crates/sex-print",
     "crates/sex-fetch",
+    "crates/sex-youtube",
     "crates/sex-shields",
+    "crates/sex-edge",
     "crates/sex-cobrowse",
     "crates/sex-extensions",
     "crates/sex-trust-config",
@@ -177,6 +183,7 @@ members = [
     "crates/sex-object-model",
     "crates/sex-time",
     "crates/sex-config",
+    "crates/sex-init",
     "crates/sex-disk",
     "crates/sex-pkg",
     "crates/sex-wasm",
@@ -280,11 +287,28 @@ members = [
     "apps/brootlite",
     "crates/tether-proto",
     "tools/tether-bridge",
+    "tools/sex-migrate",
     "apps/tether",
     "crates/sex-hotswap",
+    "crates/sex-ops",
+    "apps/sex-ops",
     "crates/sex-arch-aarch64",
     "crates/sex-scene-gpu",
+    "crates/sexc-pool",
+    "crates/sex-build-gpu",
     "servers/patchwork",
+    "crates/sex-build",
+    "tools/sexbuild",
+    "crates/sex-media-srv",
+    "servers/sex-media-srv",
+    "crates/sex-vault",
+    "servers/sex-vault",
+    "crates/sex-agent",
+    "servers/sex-agent",
+    "crates/sex-comms",
+    "servers/sex-comms",
+    "crates/sex-debrid",
+    "servers/sex-debrid",
 ]
 [workspace.package]
 license = "GPL-3.0-only"
@@ -478,6 +502,13 @@ opt-level = 3
 [profile.dev.package.wasmparser]
 opt-level = 3
 # naga's GLSL front end runs in programs: its preprocessor, made no_std (vendor/pp-rs-0.2.1).
+# Sexport (github.com/xirtus/sexport, apps/sexport) uses these SexOS crates by git
+# address; inside this tree they are always this tree's own.
+[patch."https://github.com/Xaebia/sexos"]
+weft = { path = "crates/weft" }
+sex-archive = { path = "crates/sex-archive" }
+sex-fetch = { path = "crates/sex-fetch" }
+
 [patch.crates-io]
 # Independent bounded ARP/IPv6 discovery clocks (see vendored provenance).
 smoltcp = { path = "vendor/smoltcp-0.14.0" }

@@ -7,6 +7,7 @@ pub(crate) mod math;
 pub mod audio;
 pub mod compositor;
 pub mod filters;
+pub mod frame_bank;
 pub mod outputs;
 pub mod scene;
 pub mod transitions;

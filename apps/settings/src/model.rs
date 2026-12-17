@@ -3,7 +3,11 @@
 //! the schema's sections, a search over every label replaces the page while it has
 //! text, and Left/Right step the chosen value within its range. Host-tested
 //! (`scripts/settings_host_gate.sh`).
-use sex_config::{Config, Key, Kind, COUNT, KEYS};
+use sex_config::shared_arena::notify_bit;
+use sex_config::{
+    ArenaError, ArenaReadError, BatchRead, Config, Key, Kind, PublishReceipt, Report,
+    SharedConfigArena, SharedConfigView, COUNT, KEYS, PKU_DEFAULT_CONFIG_KEY,
+};
 
 /// Accent colours Left/Right walk through (any `#rrggbb` in the file still works).
 pub const ACCENTS: [(&str, i32); 9] = [
@@ -220,6 +224,208 @@ impl Entry {
 /// What a key asks for.
 pub enum Change { None, Set(u16, i32), Password([u8; 64], usize) }
 
+/// Live publication helper for `apps/settings` commits backed by [`SharedConfigArena`].
+///
+/// Publishes single-key and atomic multi-key settings updates into double-buffered
+/// RO-sealed (`WD=1, AD=0`) 4 KiB snapshot pages and latches `SYS_NOTIFY` (106)
+/// wake bitmasks so apps observe config updates atomically without polling TOML
+/// files on disk.
+pub struct LiveConfigPublisher {
+    arena: SharedConfigArena,
+}
+
+impl LiveConfigPublisher {
+    /// Creates a publisher initialized with [`Config::new`] defaults and sealed
+    /// under [`PKU_DEFAULT_CONFIG_KEY`] (`WD=1, AD=0`).
+    pub fn new() -> Result<Self, ArenaError> {
+        Self::from_config(&Config::new())
+    }
+
+    /// Creates a publisher seeded from `cfg` under [`PKU_DEFAULT_CONFIG_KEY`].
+    pub fn from_config(cfg: &Config) -> Result<Self, ArenaError> {
+        Self::with_pku_key(cfg, PKU_DEFAULT_CONFIG_KEY)
+    }
+
+    /// Creates a publisher seeded from `cfg` under an explicit hardware PKU key (`1..=15`).
+    pub fn with_pku_key(cfg: &Config, pku_key: u8) -> Result<Self, ArenaError> {
+        Ok(Self {
+            arena: SharedConfigArena::from_config(cfg, pku_key)?,
+        })
+    }
+
+    /// Returns the underlying RO-sealed [`SharedConfigArena`].
+    pub fn arena(&self) -> &SharedConfigArena {
+        &self.arena
+    }
+
+    /// Returns a verified read-only (`WD=1, AD=0`) zero-parse view.
+    pub fn ro_view(&self) -> Result<SharedConfigView<'_>, ArenaReadError> {
+        self.arena.ro_view()
+    }
+
+    /// Returns the current committed epoch.
+    pub fn epoch(&self) -> u64 {
+        self.arena.epoch()
+    }
+
+    /// Registers one or more `SYS_NOTIFY` (106) subscriber wake bits.
+    pub fn register_notify_bits(&self, bits: u64) -> u64 {
+        self.arena.register_notify_bits(bits)
+    }
+
+    /// Registers a `SYS_NOTIFY` subscriber slot (`0..64`).
+    pub fn register_notify_slot(&self, slot: u32) -> u64 {
+        self.arena.register_notify_bits(notify_bit(slot))
+    }
+
+    /// Unregisters one or more `SYS_NOTIFY` subscriber wake bits.
+    pub fn unregister_notify_bits(&self, bits: u64) -> u64 {
+        self.arena.unregister_notify_bits(bits)
+    }
+
+    /// Peeks pending `SYS_NOTIFY` wake bits.
+    pub fn pending_notify_mask(&self) -> u64 {
+        self.arena.pending_notify_mask()
+    }
+
+    /// Atomically acknowledges and clears `bits` from `pending_notify_mask`.
+    pub fn ack_notify_bits(&self, bits: u64) -> u64 {
+        self.arena.ack_notify_bits(bits)
+    }
+
+    /// Atomically commits a single validated setting key in a new epoch.
+    pub fn commit_setting(&self, key_id: u16, value: i32) -> Result<PublishReceipt, ArenaError> {
+        self.arena.set_key(key_id, value)
+    }
+
+    /// Atomically commits a batch of `(key_id, value)` pairs into any [`SharedConfigArena`]
+    /// in a single epoch.
+    pub fn commit_batch_to_arena(
+        arena: &SharedConfigArena,
+        pairs: &[(u16, i32)],
+    ) -> Result<PublishReceipt, ArenaError> {
+        let mut tx = arena.begin_publish()?;
+        for &(key_id, value) in pairs {
+            tx.set(key_id, value)?;
+        }
+        Ok(tx.commit())
+    }
+
+    /// Atomically commits a batch of `(key_id, value)` pairs in a single epoch
+    /// so consumers never observe partial multi-key updates (e.g. profiles, undo,
+    /// `startup.programs` + `startup.customized`).
+    pub fn commit_batch(&self, pairs: &[(u16, i32)]) -> Result<PublishReceipt, ArenaError> {
+        Self::commit_batch_to_arena(&self.arena, pairs)
+    }
+
+    /// Synchronizes a full [`Config`] snapshot atomically into a new epoch.
+    pub fn sync_from_config(&self, cfg: &Config) -> Result<PublishReceipt, ArenaError> {
+        self.arena.publish_config(cfg)
+    }
+
+    /// Parses `/system/settings.toml` bytes ONCE on the writer side and publishes
+    /// the resulting snapshot atomically.
+    pub fn publish_toml_once(
+        &self,
+        toml_bytes: &[u8],
+    ) -> Result<(Report, PublishReceipt), ArenaError> {
+        self.arena.publish_toml(toml_bytes)
+    }
+}
+
+/// Zero-parse consumer handle observing [`SharedConfigArena`] without polling
+/// TOML files on disk.
+pub struct LiveConfigConsumer<'a> {
+    arena: &'a SharedConfigArena,
+    wake_bit: u64,
+    seen_epoch: u64,
+}
+
+impl<'a> LiveConfigConsumer<'a> {
+    /// Subscribes a consumer on `notify_slot` (`0..64`), verifies the arena's
+    /// RO-sealed header and CRC-32 snapshot integrity, and captures the current epoch.
+    pub fn subscribe(arena: &'a SharedConfigArena, notify_slot: u32) -> Result<Self, ArenaReadError> {
+        let wake_bit = notify_bit(notify_slot);
+        if wake_bit != 0 {
+            arena.register_notify_bits(wake_bit);
+        }
+        let view = arena.ro_view()?;
+        view.verify_integrity()?;
+        let seen_epoch = view.epoch();
+        Ok(Self {
+            arena,
+            wake_bit,
+            seen_epoch,
+        })
+    }
+
+    /// `SYS_NOTIFY` wake bit assigned to this consumer (`1 << notify_slot`).
+    pub fn wake_bit(&self) -> u64 {
+        self.wake_bit
+    }
+
+    /// Latest epoch observed by this consumer.
+    pub fn seen_epoch(&self) -> u64 {
+        self.seen_epoch
+    }
+
+    /// Returns `true` if a `SYS_NOTIFY` wake bit is pending for this consumer.
+    pub fn has_pending_notify(&self) -> bool {
+        self.wake_bit != 0 && (self.arena.pending_notify_mask() & self.wake_bit) != 0
+    }
+
+    /// Returns `true` if a newer epoch has been published since `seen_epoch`.
+    pub fn has_updates(&self) -> bool {
+        self.arena.epoch() != self.seen_epoch
+    }
+
+    /// Returns a verified RO-sealed (`WD=1, AD=0`) zero-parse view.
+    pub fn view(&self) -> Result<SharedConfigView<'a>, ArenaReadError> {
+        self.arena.ro_view()
+    }
+
+    /// Checks for a new epoch or pending `SYS_NOTIFY` wake bit, verifies
+    /// snapshot integrity, acknowledges this consumer's wake bit, and returns
+    /// `Ok(Some((new_epoch, changed_section_mask)))` when updated.
+    pub fn poll_update(&mut self) -> Result<Option<(u64, u64)>, ArenaReadError> {
+        let pending = self.has_pending_notify();
+        if !pending && !self.has_updates() {
+            return Ok(None);
+        }
+        let view = self.arena.ro_view()?;
+        view.verify_integrity()?;
+        if self.wake_bit != 0 {
+            self.arena.ack_notify_bits(self.wake_bit);
+        }
+        let epoch = view.epoch();
+        self.seen_epoch = epoch;
+        Ok(Some((epoch, view.changed_section_mask())))
+    }
+
+    /// Zero-parse O(1) seqlock lookup for key `id`.
+    pub fn get(&self, id: u16) -> Result<Option<i32>, ArenaReadError> {
+        self.arena.ro_view()?.get(id)
+    }
+
+    /// Zero-parse O(1) atomic multi-key batch read from one consistent epoch.
+    pub fn read_batch<const N: usize>(&self, ids: [u16; N]) -> Result<BatchRead<N>, ArenaReadError> {
+        self.arena.ro_view()?.read_batch(ids)
+    }
+
+    /// Materializes a full tear-free [`Config`] snapshot directly from the arena
+    /// without touching or parsing `/system/settings.toml`.
+    pub fn snapshot_config(&self) -> Result<(Config, u64, u32), ArenaReadError> {
+        self.arena.ro_view()?.snapshot_config()
+    }
+
+    /// Unregisters this consumer's `SYS_NOTIFY` wake bit from the arena.
+    pub fn unsubscribe(self) {
+        if self.wake_bit != 0 {
+            self.arena.unregister_notify_bits(self.wake_bit);
+        }
+    }
+}
+
 impl Model {
     pub fn new(values: Config) -> Self {
         let trackpad = TrackpadProfile::from_config(&values);
@@ -250,6 +456,7 @@ impl Model {
         let (pages, _) = pages();
         let query = &self.query[..self.query_len];
         for (i, k) in KEYS.iter().enumerate() {
+            if k.id == sex_config::id::STARTUP_CUSTOMIZED { continue; }
             let page = !self.searching() && k.section() == pages[self.page];
             let whole = page || self.searching() && matches(k, query);
             match k.kind {
@@ -349,7 +556,11 @@ impl Model {
     pub fn step(&self, forward: bool, big: bool) -> Change {
         let Some(row) = self.selected_row() else { return Change::None };
         let k = &KEYS[row.key];
-        let v = self.values.value(k.id);
+        let v = if k.id == sex_config::id::STARTUP {
+            self.values.effective_startup_mask()
+        } else {
+            self.values.value(k.id)
+        };
         match row.item {
             Some(i) => Change::Set(k.id, if forward { v | 1 << i } else { v & !(1 << i) }),
             None => Change::Set(k.id, step_value(k, v, forward, big)),
@@ -607,13 +818,40 @@ mod tests {
         let (rows, n) = m.rows();
         assert_eq!(n, sex_config::PROGRAMS.len());
         assert_eq!(rows[2], Row { key: rows[0].key, item: Some(2) });
+        let base = sex_config::DEFAULT_STARTUP_MASK;
+        let tether_idx = sex_config::program_index(b"tether").unwrap();
+        let spindle_idx = sex_config::program_index(b"spindle").unwrap();
+        assert!(m.values.holds(id::STARTUP, tether_idx));
+        assert!(m.values.holds(id::STARTUP, spindle_idx));
         m.move_row(true); m.move_row(true);
         assert!(text(&m).contains("> Start at login: mesh"), "{}", text(&m));
         let Change::Set(k, v) = m.step(true, false) else { panic!() };
-        assert_eq!((k, v), (id::STARTUP, 4));
+        assert_eq!((k, v), (id::STARTUP, base | 4));
         m.values.set(k, v).unwrap();
         assert!(text(&m).contains("< Yes >"));
-        assert!(matches!(m.step(false, false), Change::Set(id::STARTUP, 0)));
+        let Change::Set(k2, v2) = m.step(false, false) else { panic!() };
+        assert_eq!((k2, v2), (id::STARTUP, base));
+        m.values.set(k2, v2).unwrap();
+        // Unticking tether and spindle removes them from the startup mask once customized.
+        m.values.set(id::STARTUP_CUSTOMIZED, 1).unwrap();
+        m.row = tether_idx;
+        let Change::Set(kt, vt) = m.step(false, false) else { panic!() };
+        assert_eq!((kt, vt), (id::STARTUP, base & !(1 << tether_idx)));
+        m.values.set(kt, vt).unwrap();
+        m.row = spindle_idx;
+        let Change::Set(ks, vs) = m.step(false, false) else { panic!() };
+        assert_eq!((ks, vs), (id::STARTUP, 0));
+        // Legacy disk with `programs = []` and `customized = 0` still shows tether & spindle ON,
+        // and stepping spindle off produces tether-only (not 0).
+        let mut legacy = Config::new();
+        assert_eq!(legacy.read(b"[startup]\nprograms = []\n").invalid, 0);
+        let mut ml = Model::new(legacy);
+        go(&mut ml, "startup");
+        assert!(ml.values.holds(id::STARTUP, tether_idx));
+        assert!(ml.values.holds(id::STARTUP, spindle_idx));
+        ml.row = spindle_idx;
+        let Change::Set(lk, lv) = ml.step(false, false) else { panic!() };
+        assert_eq!((lk, lv), (id::STARTUP, 1 << tether_idx));
         go(&mut m, "notifications");
         m.move_row(true); m.move_row(true); m.move_row(true);
         assert!(matches!(m.step(true, false), Change::Set(id::NOTIFY_HIDDEN, 8)), "abacus is fourth");
@@ -708,5 +946,155 @@ mod tests {
         assert_eq!(m.values.value(id::TRACKPAD_ACCEL), 0);
         assert_eq!(m.values.value(id::GESTURES), 1);
         assert_eq!(m.values.value(id::TRACKPAD_SPEED), 14);
+    }
+
+    #[test]
+    fn live_config_publisher_commits_atomic_epochs_and_notifies_consumers() {
+        use sex_config::shared_arena::{section_bit, SYS_NOTIFY_OP_SIGNAL, SYS_NOTIFY_SYSCALL};
+
+        let publisher = LiveConfigPublisher::new().expect("publisher init");
+        let mut shell = LiveConfigConsumer::subscribe(publisher.arena(), 1).expect("shell");
+        let mut spindle = LiveConfigConsumer::subscribe(publisher.arena(), 4).expect("spindle");
+        let expected_mask = notify_bit(1) | notify_bit(4);
+
+        assert_eq!(shell.seen_epoch(), 0);
+        assert!(!shell.has_pending_notify());
+        assert_eq!(shell.get(id::NIGHT_LIGHT).unwrap(), Some(0));
+        assert_eq!(publisher.ro_view().unwrap().pku_key(), PKU_DEFAULT_CONFIG_KEY);
+
+        // Single-key live commit advances epoch to 1 and latches SYS_NOTIFY bits.
+        let r1 = publisher.commit_setting(id::NIGHT_LIGHT, 2).unwrap();
+        assert_eq!(r1.epoch, 1);
+        assert_eq!(r1.changed_keys, 1);
+        assert_eq!(r1.changed_section_mask, section_bit::DESKTOP);
+        assert_eq!(r1.wake_mask, expected_mask);
+        let dispatch = r1.notify_dispatch().expect("SYS_NOTIFY dispatch");
+        assert_eq!(dispatch.syscall_nr, SYS_NOTIFY_SYSCALL);
+        assert_eq!(dispatch.op, SYS_NOTIFY_OP_SIGNAL);
+        assert_eq!(dispatch.wake_mask, expected_mask);
+        assert_eq!(dispatch.epoch, 1);
+
+        assert!(shell.has_pending_notify());
+        assert!(shell.has_updates());
+        assert_eq!(shell.poll_update().unwrap(), Some((1, section_bit::DESKTOP)));
+        assert!(!shell.has_pending_notify());
+        assert_eq!(shell.get(id::NIGHT_LIGHT).unwrap(), Some(2));
+        assert!(spindle.has_pending_notify());
+        assert_eq!(spindle.poll_update().unwrap(), Some((1, section_bit::DESKTOP)));
+        assert_eq!(publisher.pending_notify_mask(), 0);
+
+        // Re-committing identical value suppresses spurious SYS_NOTIFY wakeups.
+        let r2 = publisher.commit_setting(id::NIGHT_LIGHT, 2).unwrap();
+        assert_eq!(r2.epoch, 2);
+        assert_eq!(r2.changed_keys, 0);
+        assert_eq!(r2.wake_mask, 0);
+        assert_eq!(r2.notify_dispatch(), None);
+        assert!(!shell.has_pending_notify());
+
+        // Atomic multi-key batch commit updates all keys in one epoch.
+        let r3 = publisher
+            .commit_batch(&[
+                (id::THEME, 1),
+                (id::ACCENT, 0x3D7EFF),
+                (id::ANIMATIONS, 0),
+                (id::STARTUP_CUSTOMIZED, 1),
+                (id::STARTUP, 0),
+            ])
+            .unwrap();
+        assert_eq!(r3.epoch, 3);
+        assert_eq!(r3.changed_keys, 5);
+        assert_eq!(
+            r3.changed_section_mask,
+            section_bit::APPEARANCE | section_bit::STARTUP
+        );
+        assert_eq!(
+            shell.poll_update().unwrap(),
+            Some((3, section_bit::APPEARANCE | section_bit::STARTUP))
+        );
+        let batch = shell
+            .read_batch([id::THEME, id::ACCENT, id::ANIMATIONS])
+            .unwrap();
+        assert_eq!(batch.epoch, 3);
+        assert_eq!(batch.values, [Some(1), Some(0x3D7EFF), Some(0)]);
+        assert_eq!(shell.view().unwrap().effective_startup_mask(), 0);
+
+        // Single writer-side TOML parse projects cleanly to zero-parse consumers.
+        let toml = b"[desktop]\nwallpaper = \"ocean\"\n[sound]\nvolume = 42\n";
+        let (report, r4) = publisher.publish_toml_once(toml).unwrap();
+        assert_eq!(report.taken, 2);
+        assert_eq!(r4.epoch, 4);
+        assert_eq!(spindle.poll_update().unwrap().map(|(e, _)| e), Some(4));
+        let (snap, snap_epoch, _retries) = spindle.snapshot_config().unwrap();
+        assert_eq!(snap_epoch, 4);
+        assert_eq!(snap.choice(id::WALLPAPER), Some("ocean"));
+        assert_eq!(snap.value(id::VOLUME), 42);
+    }
+
+    #[test]
+    fn live_config_publisher_concurrent_readers_never_tear_batches() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let arena = Arc::new(SharedConfigArena::new(PKU_DEFAULT_CONFIG_KEY).unwrap());
+        // Seed cohort A: Theme=0 (Light), Accent=0xD6336C, Animations=1
+        LiveConfigPublisher::commit_batch_to_arena(
+            &arena,
+            &[(id::THEME, 0), (id::ACCENT, 0xD6336C), (id::ANIMATIONS, 1)],
+        )
+        .unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for slot in 0..3u32 {
+            let a = Arc::clone(&arena);
+            let done_flag = Arc::clone(&done);
+            let ready_bar = Arc::clone(&ready);
+            handles.push(thread::spawn(move || {
+                let mut consumer = LiveConfigConsumer::subscribe(&a, slot).unwrap();
+                ready_bar.wait();
+                let mut last_epoch = 0u64;
+                let mut reads = 0u64;
+                while !done_flag.load(Ordering::Acquire) || reads < 100 {
+                    match consumer.read_batch([id::THEME, id::ACCENT, id::ANIMATIONS]) {
+                        Ok(batch) => {
+                            assert!(batch.epoch >= last_epoch);
+                            last_epoch = batch.epoch;
+                            match (batch.values[0], batch.values[1], batch.values[2]) {
+                                (Some(0), Some(0xD6336C), Some(1))
+                                | (Some(1), Some(0x3D7EFF), Some(0)) => {}
+                                other => panic!("torn batch at epoch {}: {:?}", batch.epoch, other),
+                            }
+                            reads += 1;
+                        }
+                        Err(ArenaReadError::SeqlockContended) => thread::yield_now(),
+                        Err(other) => panic!("unexpected arena read error: {other:?}"),
+                    }
+                    match consumer.poll_update() {
+                        Ok(_) | Err(ArenaReadError::SeqlockContended) => {}
+                        Err(other) => panic!("unexpected poll_update error: {other:?}"),
+                    }
+                }
+                assert!(consumer.view().unwrap().verify_integrity().is_ok());
+                consumer.unsubscribe();
+            }));
+        }
+
+        ready.wait();
+        for step in 2..=200u64 {
+            let pairs = if step % 2 == 0 {
+                [(id::THEME, 1), (id::ACCENT, 0x3D7EFF), (id::ANIMATIONS, 0)]
+            } else {
+                [(id::THEME, 0), (id::ACCENT, 0xD6336C), (id::ANIMATIONS, 1)]
+            };
+            let receipt = LiveConfigPublisher::commit_batch_to_arena(&arena, &pairs).unwrap();
+            assert_eq!(receipt.epoch, step);
+        }
+        done.store(true, Ordering::Release);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(arena.epoch(), 200);
     }
 }

@@ -110,6 +110,41 @@ impl FrameBuffer {
         })
     }
 
+    /// Reuses this frame's pixel buffer in-place when decoding an 8-bit sRGB straight RGBA slice.
+    pub fn fill_from_srgb_rgba8(
+        &mut self,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Result<(), CompositorError> {
+        validate_dims(width, height)?;
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(CompositorError::DimensionsExceedLimit { width, height })?;
+        let expected = count * 4;
+        if bytes.len() != expected {
+            return Err(CompositorError::ByteLengthMismatch {
+                expected,
+                actual: bytes.len(),
+            });
+        }
+        self.width = width;
+        self.height = height;
+        self.pixels.clear();
+        if self.pixels.capacity() < count {
+            self.pixels.reserve(count - self.pixels.capacity());
+        }
+        for chunk in bytes.chunks_exact(4) {
+            self.pixels.push([
+                srgb_u8_to_linear(chunk[0]),
+                srgb_u8_to_linear(chunk[1]),
+                srgb_u8_to_linear(chunk[2]),
+                chunk[3] as f32 / 255.0,
+            ]);
+        }
+        Ok(())
+    }
+
     /// Encodes the linear FP32 surface into 8-bit sRGB straight RGBA bytes.
     pub fn to_srgb_rgba8(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.pixels.len() * 4);

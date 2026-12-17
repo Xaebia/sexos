@@ -1,0 +1,13 @@
+[package]
+name = "sex-media-srv-server"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SexOS Brootlite / Qupid Media Cloud HTTP daemon serving unified WebUI, Jellyfin, OpenSubsonic, OPDS 2.0, Audiobookshelf, IPTV/HDHomeRun/DVR, Tracearr Analytics, and Upload endpoints"
+
+[[bin]]
+name = "sex-media-srv"
+path = "src/main.rs"
+
+[dependencies]
+sex-media-srv = { path = "../../crates/sex-media-srv" }

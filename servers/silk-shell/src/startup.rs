@@ -1,30 +1,262 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Startup programs (Settings' Startup programs page, `startup.programs`).
+//! Unified login startup-app planner for `silk-shell`, backed by `sex-init`.
 //!
 //! Once per boot, when the Shell holds the person's settings and the screen is not
-//! locked, it starts each chosen program from the program store by name, one at a
-//! time, as `run NAME` does with no filesystem ticket: the run gets its program row
-//! and nothing more (no network, no grants it was not given). A Shell started again
-//! after a crash starts nothing: the programs from before are still running.
-use sex_config::{id, PROGRAMS};
+//! locked, it constructs a validated `sex_init::ServiceTable` (seeding from
+//! `default_sexos_table()` and merging Settings' effective `startup.programs`
+//! bitmask, honoring `startup.customized` safe migration), runs `Doctor::fix` to
+//! enforce quiet-desktop hygiene and DAG integrity, computes the topological
+//! `BootPlan`, and launches each enabled login `ServiceKind::App` in wave order
+//! (leaving `spindle` to `boot_windows` / BOOT surfaces, since the primary
+//! terminal window is boot-owned rather than a user startup app). A Shell
+//! started again after a crash starts nothing: the programs from before are still
+//! running.
+use sex_config::PROGRAMS;
+#[cfg(not(test))]
+use alloc::string::String;
+#[cfg(not(test))]
+use alloc::vec::Vec;
+#[cfg(not(test))]
+use sex_config::id;
+#[cfg(not(test))]
+use sex_init::{
+    default_sexos_table, plan_boot_waves, Doctor, RestartPolicy, ServiceEntry, ServiceKind,
+    Supervisor,
+};
 
-/// The next program to try; PROGRAMS.len() when done.
+/// True when `program` is ticked ON in the `startup.programs` bitmask.
+pub fn is_enabled(mask: i32, program: &str) -> bool {
+    sex_config::program_index(program.as_bytes())
+        .is_some_and(|idx| idx < 31 && (mask >> idx) & 1 == 1)
+}
+
+/// True when `spindle` should be auto-launched at boot according to `startup.programs`.
+pub fn should_boot_spindle(mask: i32) -> bool {
+    is_enabled(mask, "spindle")
+}
+
+/// Effective `startup.programs` mask for `startup::poll`.
+///
+/// On quiet desktop boots (normal user desktop), uncustomized systems inherit
+/// `DEFAULT_STARTUP_MASK` (`tether | spindle`) so Settings and boot agree.
+/// On non-quiet reference/proof boots, uncustomized systems stay at `0` so
+/// proof boots on small raw disks never probe the program store for `tether`
+/// (which would read past the end of a 1 MiB proof disk) or contend with
+/// reference proof gates; once `startup.customized` is set (e.g. Tatami saved
+/// startup choices), the saved mask is honoured.
+pub const fn effective_boot_mask(raw_mask: i32, customized: bool, quiet_desktop: bool) -> i32 {
+    if quiet_desktop || customized {
+        sex_config::effective_startup_mask(raw_mask, customized)
+    } else {
+        0
+    }
+}
+
+/// Next program in [`PROGRAMS`] at or after `from` that `startup::poll` should launch.
+/// When `quiet_desktop` is true, `"spindle"` is owned by `boot_windows::poll` (which
+/// handles the Whorl fallback) so it is skipped here to avoid launching Spindle twice.
+pub fn next_startup_program(mask: i32, from: usize, quiet_desktop: bool) -> Option<(usize, &'static str)> {
+    let mut i = from;
+    while i < PROGRAMS.len() {
+        let enabled = i < 31 && (mask >> i) & 1 == 1;
+        let name = PROGRAMS[i];
+        if enabled && !(quiet_desktop && name == "spindle") {
+            return Some((i, name));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(not(test))]
+/// Planned program names ready to launch at login, in DAG wave order.
+static mut PLAN: Option<Vec<String>> = None;
+#[cfg(not(test))]
+/// The next index into `PLAN` to launch.
 static mut NEXT: usize = 0;
+#[cfg(not(test))]
 static mut DONE: bool = false;
 
+#[cfg(not(test))]
+unsafe fn build_plan(mask: i32) -> Vec<String> {
+    let mut table = default_sexos_table();
+
+    // Merge user choices from Settings' effective `startup.programs` bitmask
+    // (preserving `startup.customized` safe migration) so existing Settings UI
+    // toggles continue working seamlessly alongside `/system/sv.cfg`.
+    for (idx, &name) in PROGRAMS.iter().enumerate() {
+        let chosen = idx < 31 && (mask >> idx) & 1 == 1;
+        if let Some(entry) = table.get_mut(name) {
+            if entry.kind == ServiceKind::App {
+                entry.enabled = chosen;
+            }
+        } else if chosen {
+            table.upsert(ServiceEntry::new(
+                name,
+                ServiceKind::App,
+                true,
+                RestartPolicy::Never,
+                &["silk-shell"],
+                0,
+                0,
+            ));
+        }
+    }
+
+    // Run `sex-init` Doctor to enforce quiet-desktop hygiene (no phantom BOOT
+    // placeholders like `quil`/`linen`/`kaleidoscope` on quiet desktop) and DAG health.
+    let quiet = crate::boot_windows::quiet();
+    let mut sup = Supervisor::from_table(&table);
+    let _report = Doctor::fix(&mut table, &mut sup, quiet);
+
+    let mut ordered = Vec::new();
+    if let Ok(boot_plan) = plan_boot_waves(&table) {
+        for wave in boot_plan.waves {
+            for name in wave.entries {
+                // `boot_windows` (quiet boot) and BOOT surfaces (non-quiet boot)
+                // already own the primary terminal; never auto-spawn an extra
+                // `spindle` from the user startup-app planner.
+                if name == "spindle" {
+                    continue;
+                }
+                if table
+                    .get(&name)
+                    .is_some_and(|e| e.kind == ServiceKind::App && e.enabled)
+                {
+                    ordered.push(name);
+                }
+            }
+        }
+    }
+    sex_pdx::serial_record!(
+        "[shell.startup.plan] apps={} quiet={}",
+        ordered.len(),
+        quiet as u8
+    );
+    ordered
+}
+
+#[cfg(not(test))]
 /// From the main loop.
 pub unsafe fn poll() {
-    if DONE || !crate::config_watch::current() || crate::lock::locked() { return; }
-    if sex_pdx::crash_log::restarts() > 0 { DONE = true; sex_pdx::serial_record!("[shell.startup.skipped] reason=restarted"); return; }
-    while NEXT < PROGRAMS.len() && !crate::config_watch::holds(id::STARTUP, NEXT) { NEXT += 1; }
-    let Some(name) = PROGRAMS.get(NEXT) else {
+    if DONE || !crate::config_watch::current() || crate::lock::locked() || crate::boot_windows::spindle_pending() {
+        return;
+    }
+    if sex_pdx::crash_log::restarts() > 0 {
         DONE = true;
-        sex_pdx::serial_record!("[shell.startup.done] chosen={}", crate::config_watch::value(id::STARTUP).count_ones());
+        sex_pdx::serial_record!("[shell.startup.skipped] reason=restarted");
+        return;
+    }
+    let mask = effective_boot_mask(
+        crate::config_watch::value(id::STARTUP),
+        crate::config_watch::value(id::STARTUP_CUSTOMIZED) != 0,
+        crate::boot_windows::quiet(),
+    );
+    let plan_slot = &mut *core::ptr::addr_of_mut!(PLAN);
+    let plan = plan_slot.get_or_insert_with(|| build_plan(mask));
+    let Some(name) = plan.get(NEXT) else {
+        DONE = true;
+        sex_pdx::serial_record!("[shell.startup.done] chosen={}", mask.count_ones());
         return;
     };
-    let Some(packed) = sex_pdx::program_store::pack_name(name.as_bytes()) else { NEXT += 1; return };
+    let Some(packed) = sex_pdx::program_store::pack_name(name.as_bytes()) else {
+        NEXT += 1;
+        return;
+    };
     // Another start is under way (a person's, or the last of these): try again later.
-    if !crate::program_start_own(packed) { return; }
+    if !crate::program_start_own(packed) {
+        return;
+    }
     sex_pdx::serial_record!("[shell.startup.run] program={}", name);
     NEXT += 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sex_config::{Config, DEFAULT_STARTUP_MASK, id};
+
+    fn collect(mask: i32, quiet_desktop: bool) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some((idx, name)) = next_startup_program(mask, from, quiet_desktop) {
+            out.push(name);
+            from = idx + 1;
+        }
+        out
+    }
+
+    #[test]
+    fn defaults_enable_tether_and_spindle_without_double_launch() {
+        let cfg = Config::new();
+        let mask = cfg.value(id::STARTUP);
+        assert_eq!(mask, DEFAULT_STARTUP_MASK);
+        assert!(is_enabled(mask, "tether"));
+        assert!(should_boot_spindle(mask));
+        // On quiet desktop, boot_windows launches spindle and startup launches tether.
+        assert_eq!(collect(mask, true), vec!["tether"]);
+        // On non-quiet desktop, startup lists both tether and spindle.
+        assert_eq!(collect(mask, false), vec!["tether", "spindle"]);
+    }
+
+    #[test]
+    fn unticking_spindle_and_tether_prevents_auto_launch_and_reticking_restores() {
+        let mut cfg = Config::new();
+        let tether_bit = 1 << sex_config::program_index(b"tether").unwrap();
+        let spindle_bit = 1 << sex_config::program_index(b"spindle").unwrap();
+        let mesh_bit = 1 << sex_config::program_index(b"mesh").unwrap();
+
+        // Untick spindle only: boot_windows will not launch spindle; tether still launches.
+        let no_spindle = cfg.value(id::STARTUP) ^ spindle_bit;
+        cfg.set(id::STARTUP, no_spindle).unwrap();
+        assert!(!should_boot_spindle(cfg.value(id::STARTUP)));
+        assert!(is_enabled(cfg.value(id::STARTUP), "tether"));
+        assert_eq!(collect(cfg.value(id::STARTUP), true), vec!["tether"]);
+
+        // Untick tether too: nothing auto-launches at boot.
+        let none = cfg.value(id::STARTUP) ^ tether_bit;
+        cfg.set(id::STARTUP, none).unwrap();
+        assert!(!should_boot_spindle(cfg.value(id::STARTUP)));
+        assert!(!is_enabled(cfg.value(id::STARTUP), "tether"));
+        assert!(collect(cfg.value(id::STARTUP), true).is_empty());
+        assert!(collect(cfg.value(id::STARTUP), false).is_empty());
+
+        // Re-tick spindle + add mesh: both are honoured.
+        cfg.set(id::STARTUP, spindle_bit | mesh_bit).unwrap();
+        assert!(should_boot_spindle(cfg.value(id::STARTUP)));
+        assert_eq!(collect(cfg.value(id::STARTUP), true), vec!["mesh"]);
+        assert_eq!(collect(cfg.value(id::STARTUP), false), vec!["mesh", "spindle"]);
+    }
+
+    #[test]
+    fn legacy_empty_programs_on_disk_still_boots_defaults_until_customized() {
+        let mut legacy = Config::new();
+        assert_eq!(legacy.read(b"[startup]\nprograms = []\n").invalid, 0);
+        let eff = legacy.effective_startup_mask();
+        assert_eq!(eff, DEFAULT_STARTUP_MASK);
+        assert!(should_boot_spindle(eff));
+        assert_eq!(collect(eff, true), vec!["tether"]);
+
+        // Once customized = true, empty list truly disables both.
+        legacy.set(id::STARTUP_CUSTOMIZED, 1).unwrap();
+        let eff_after = legacy.effective_startup_mask();
+        assert_eq!(eff_after, 0);
+        assert!(!should_boot_spindle(eff_after));
+        assert!(collect(eff_after, true).is_empty());
+    }
+
+    #[test]
+    fn non_quiet_uncustomized_boot_skips_default_startup_apps() {
+        let mesh_bit = 1 << sex_config::program_index(b"mesh").unwrap();
+        // Non-quiet proof boot without user customization: mask stays 0.
+        assert_eq!(effective_boot_mask(DEFAULT_STARTUP_MASK, false, false), 0);
+        assert_eq!(effective_boot_mask(0, false, false), 0);
+        // Once customized (e.g. Tatami saved Mesh + defaults), the exact mask is honoured.
+        let saved = DEFAULT_STARTUP_MASK | mesh_bit;
+        assert_eq!(effective_boot_mask(saved, true, false), saved);
+        assert_eq!(effective_boot_mask(saved, true, false).count_ones(), 3);
+        // Quiet desktop boot inherits defaults when uncustomized, and honours 0 when customized.
+        assert_eq!(effective_boot_mask(0, false, true), DEFAULT_STARTUP_MASK);
+        assert_eq!(effective_boot_mask(0, true, true), 0);
+    }
 }

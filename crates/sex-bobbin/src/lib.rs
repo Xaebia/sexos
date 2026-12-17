@@ -9,13 +9,17 @@
 #![no_std]
 extern crate alloc;
 
+pub mod gfx1151;
 pub mod lower;
+pub mod rdna35;
 pub mod samples;
 pub mod sched;
 pub mod sm86;
 pub mod spirv;
 
+pub use gfx1151::RadeonKernel;
 pub use lower::{compile, Kernel};
+pub use rdna35::compile_gfx1151;
 
 /// Satin's root constant buffer (bound as c[0x0]) as compiled shaders read it.
 /// The driver fills it per dispatch; `sex-satin::root` writes the same layout.

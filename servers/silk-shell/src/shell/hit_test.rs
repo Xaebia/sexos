@@ -48,6 +48,18 @@ unsafe fn hit_test_surface_chrome(x: i32, y: i32, sid: u64) -> Option<HitTarget>
         }
     }
 
+    // Compact (borderless) mode: 6px*scale resize edges/corners + 10px*scale top drag strip.
+    // Content clicks below the top strip pass straight through to the application.
+    let rz = (chrome_metrics().px(6) as i32).max(FRAME_RESIZE_ZONE_PX);
+    if !top_bar {
+        let top_drag = (chrome_metrics().px(10) as i32).max(10);
+        return match hypr_ux::compact_chrome_hit(x, y, sx, sy, sw, sh, rz, top_drag) {
+            hypr_ux::CompactHit::ResizeEdge => Some(HitTarget::FrameChrome { frame_id, kind: FRAME_CHROME_RESIZE }),
+            hypr_ux::CompactHit::TopDragStrip => Some(HitTarget::FrameChrome { frame_id, kind: FRAME_CHROME_RIM }),
+            hypr_ux::CompactHit::Content => None,
+        };
+    }
+
     // Tab strip (top band): highest priority. Gated on FRAME_TAB_STRIP_PX > 0.
     // In default mode, the tab strip uses the full top bar height.
     // The tab strip excludes the Frame Lights zone and the right rim band.
@@ -78,7 +90,6 @@ unsafe fn hit_test_surface_chrome(x: i32, y: i32, sid: u64) -> Option<HitTarget>
     // Top bar (band_height) is the drag handle; other rim zones become resize handles.
     let right = sx + sw as i32 - 1;
     let bottom = sy + sh as i32 - 1;
-    let rz = FRAME_RESIZE_ZONE_PX;
     let on_left   = x >= sx && x < sx + rz;
     let on_right  = x > right - rz && x <= right;
     let on_top    = y >= sy && y < sy + rz;
