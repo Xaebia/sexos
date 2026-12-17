@@ -2300,6 +2300,11 @@ pub fn read_media_program(name: &[u8], image: &mut [u8], remember: bool) -> Prog
         Err(code) => Program::Failed(code),
     }
 }
+/// Forget the last loaded program's name, arguments and launcher (a bare-name start).
+pub fn forget_loaded() {
+    unsafe { (*core::ptr::addr_of_mut!(LOADED)).1 = 0; (*core::ptr::addr_of_mut!(LOADED_ARGS)).1 = 0; *core::ptr::addr_of_mut!(LOADED_LAUNCHER) = None; }
+}
+
 /// Hand-pushed test override path (`/bin/override/<name>`), checked before the boot slot
 /// and cleared automatically when `[files.update.healthy]` commits a new OTA version.
 const BIN_OVERRIDE: &[u8] = b"/bin/override/";

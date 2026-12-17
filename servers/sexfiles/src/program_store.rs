@@ -162,6 +162,9 @@ fn try_load(mut name: [u64; 2], remember:bool, requester: u32) -> Result<u32, u3
     //   3. `/bin/<name>` (only for user-installed programs not in the boot slot)
     //   4. Live USB `/media/<vol>/programs/<name>`
     let terminal = remember && name[0] != store::TICKET && Some(name) == store::pack_name(TERMINAL);
+    // A bare name starts without arguments; a ticket keeps the ones Spindle prepared
+    // even when it falls back to the bare name below.
+    if remember && name[0] != store::TICKET { crate::fs_service::forget_loaded(); }
     if name[0] == store::TICKET {
         let (found, fallback) = crate::fs_service::read_ticket(name[1], requester, image);
         match found {
