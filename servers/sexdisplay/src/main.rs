@@ -126,8 +126,8 @@ static mut PUBLISHED_PIXELS: u64 = 0;
 static mut LAST_WRITTEN: u64 = 0;
 /// The scale BOOT chose for this screen; Ctrl+Alt+0 returns to it.
 static mut BOOT_UI_SCALE: u32 = 1;
-// Legacy BAR_BG_BUF / BAR_BLUR_BUF (1.54 MiB static BSS) removed: top-bar blur
-// is computed horizontally-constant once per scene in `scene.blur_rows[y]`.
+static mut BAR_BG_BUF: [u32; BAR_BG_H * BAR_BG_W_CAP] = [0u32; BAR_BG_H * BAR_BG_W_CAP];
+static mut BAR_BLUR_BUF: [u32; BAR_BG_H * BAR_BG_W_CAP] = [0u32; BAR_BG_H * BAR_BG_W_CAP];
 
 // ── Surface Registry (V1: safe inline ABI, no backing buffers) ──────────────
 
@@ -185,6 +185,7 @@ mod frame_output;
 mod fullscreen;
 mod virtio_gpu;
 mod intel;
+mod hw_trace;
 mod amd;
 /// The virtio-gpu that took the screen over from firmware, if BOOT leased one.
 static mut GPU: Option<virtio_gpu::Gpu> = None;
@@ -1110,12 +1111,52 @@ fn bg(y: usize, h: usize) -> u32 {
     vertical_gradient_xrgb(y, h, top, bottom)
 }
 
-fn fill_bar_bg_buffer(fb_w: u32, _fb_h: u32) -> bool {
-    (fb_w as usize) <= BAR_BG_W_CAP
+fn fill_bar_bg_buffer(fb_w: u32, fb_h: u32) -> bool {
+    let fill_w = fb_w as usize;
+    if fill_w > BAR_BG_W_CAP {
+        return false;
+    }
+    let fill_h = bar_height().min(fb_h as usize);
+    for y in 0..fill_h {
+        let c = bg(y, fb_h as usize);
+        for x in 0..fill_w {
+            unsafe { BAR_BG_BUF[y * BAR_BG_W_CAP + x] = c; }
+        }
+    }
+    true
 }
 
-fn blur_bar_bg_buffer_radius1(fb_w: u32, _fb_h: u32) -> bool {
-    (fb_w as usize) <= BAR_BG_W_CAP
+fn blur_bar_bg_buffer_radius1(fb_w: u32, fb_h: u32) -> bool {
+    let width = fb_w as usize;
+    if width > BAR_BG_W_CAP {
+        return false;
+    }
+    let height = bar_height().min(fb_h as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc_r: u32 = 0;
+            let mut acc_g: u32 = 0;
+            let mut acc_b: u32 = 0;
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(height.saturating_sub(1));
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(width.saturating_sub(1));
+            for sy in y0..=y1 {
+                for sx in x0..=x1 {
+                    let c = unsafe { BAR_BG_BUF[sy * BAR_BG_W_CAP + sx] };
+                    acc_r += c & 0xFF;
+                    acc_g += (c >> 8) & 0xFF;
+                    acc_b += (c >> 16) & 0xFF;
+                }
+            }
+            let count = ((y1 - y0 + 1) * (x1 - x0 + 1)) as u32;
+            let r = (acc_r / count) & 0xFF;
+            let g = (acc_g / count) & 0xFF;
+            let b = (acc_b / count) & 0xFF;
+            unsafe { BAR_BLUR_BUF[y * BAR_BG_W_CAP + x] = 0xFF000000 | (b << 16) | (g << 8) | r; }
+        }
+    }
+    true
 }
 
 /// The backdrop is horizontally constant. Its 3x3 integer blur therefore

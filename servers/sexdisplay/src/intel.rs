@@ -17,10 +17,12 @@ struct Bar { va: u64, len: u64 }
 impl Mmio for Bar {
     fn read(&mut self, off: u32) -> u32 {
         if off as u64 + 4 > self.len { return 0; }
-        unsafe { ((self.va + off as u64) as *const u32).read_volatile() }
+        let v = unsafe { ((self.va + off as u64) as *const u32).read_volatile() };
+        crate::hw_trace::read(off, v)
     }
     fn write(&mut self, off: u32, v: u32) {
         if off as u64 + 4 > self.len { return; }
+        crate::hw_trace::write(off, v);
         unsafe { ((self.va + off as u64) as *mut u32).write_volatile(v) }
     }
 }
@@ -46,6 +48,12 @@ fn dtd(d: &[u8]) -> Option<(u32, u32, u32)> {
 /// of timer ticks (1 ms), starting on a frame edge. Tells 60 from 165 Hz on
 /// the first x17 boot without trusting firmware's tables.
 fn measure_refresh(bar: &mut Bar, p: u32) -> u32 {
+    crate::hw_trace::pause(true);
+    let r = measure_refresh_untraced(bar, p);
+    crate::hw_trace::pause(false);
+    r
+}
+fn measure_refresh_untraced(bar: &mut Bar, p: u32) -> u32 {
     let frame = |b: &mut Bar| b.read(regs::pipe(p, regs::FRMCOUNT));
     let start = frame(bar);
     let mut spins = 0u32;
@@ -94,6 +102,8 @@ pub fn report() -> bool {
         return false;
     };
     let mut bar = Bar { va: view.virtual_address, len: view.length };
+    crate::hw_trace::start();
+    crate::hw_trace::tap().meta_hex("dev", id.product as u64);
     let mut edp: Option<u32> = None;
     let mut lit = 0;
     for p in 0..regs::PIPES {
@@ -160,6 +170,10 @@ pub fn report() -> bool {
             Err(e) => sex_pdx::serial_record!("[display.intel.edid] port={} error={:?}", regs::port_name(port), e),
         }
     }
+    let t = crate::hw_trace::tap();
+    t.meta_hex("lit", lit as u64);
+    if let Some(p) = edp { t.meta_hex("edp", p as u64); }
+    crate::hw_trace::finish();
     sex_pdx::serial_record!("[display.intel] device={:04x} pipes_lit={} edp={} registers={} writes=aux_only",
         id.product, lit, edp.is_some() as u8, view.length);
     true
