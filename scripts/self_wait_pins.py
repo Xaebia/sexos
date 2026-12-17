@@ -50,6 +50,7 @@ PINS = (
 
     ('timed', 'apps/spindle/src/main.rs', 'bf930e96656c92a84e5871b5ac8d2cad77d78ae7b3c427cbe8a98a0a7be08a79'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) and wakes immediately on any incoming PDX message, 2026-12-07
     ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:ff2aeddd212dcab5441d148dc5a8192b64135bcdedac9abf016ef108b589be49'),  # Retired 25 zero-ref proof switches (batch 1g); main event loop and observer waits unchanged, 2026-12-07
+    ('timed', 'servers/sexnet/src/main.rs', 'bc6b4554c2fb6b28191e5bcb50156eb133e1dffcd1ca653d26204f5a4df1e791'),  # Retired dead SEXNET_PROOF_PROFILE_ENABLED block and helpers (archived at archive/sexnet-proof-profile-2026-12-07); live sex_net::Engine receive loop and two-tick envelope unchanged, 2026-12-07
 
     ('acpi', '13b46d9af778b297818672a6dcc818fd3a58972494a8e3010e9719b8b388eba2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # AMD s2idle (#1163) merged with dGPU lease handover; wait loop unchanged, 2026-12-06
 
