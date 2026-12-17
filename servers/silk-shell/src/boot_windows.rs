@@ -19,6 +19,11 @@ static mut WAIT_TOLD: u8 = 0;
 pub(super) unsafe fn initialize() {
     sex_pdx::serial_record!("[shell.boot.quiet] desktop={} restarts={}",
         sex_pdx::display_boot::quiet_desktop() as u8, sex_pdx::crash_log::restarts());
+    // On a quiet desktop Spindle (and with it the saved tether) starts on every boot:
+    // after a crash-restart and with a restored session too. The Tether app is opened
+    // by Spindle when it starts a saved tether, so a machine with none (the CI's VMs)
+    // gets no extra window.
+    if sex_pdx::display_boot::quiet_desktop() { SPINDLE_PENDING = true; }
     if sex_pdx::display_boot::quiet_desktop() {
         for sid in [SURFACE_ID_LINEN, SURFACE_ID_QUIL] {
             if let Some(frame) = frame_for_surface(sid) {
@@ -28,8 +33,6 @@ pub(super) unsafe fn initialize() {
         }
         FOCUSED_SURFACE_ID = 0;
     }
-    if !quiet() { return; }
-    SPINDLE_PENDING = true;
 }
 
 /// While boot still owes Spindle, the Shell's idle wait wakes every 100 ms to try
@@ -73,10 +76,11 @@ pub(super) unsafe fn poll() {
         return;
     }
     if SPINDLE_SINCE == 0 { SPINDLE_SINCE = now.max(1); }
-    // Someone already opened a window (or a restored session brought Spindle back).
-    if (FOCUSED_SURFACE_ID != 0 && FOCUSED_SURFACE_ID != SURFACE_ID_SPINDLE) || spindle_running() {
+    // A restored session brought Spindle back. Another focused window does not stop
+    // it: Spindle carries the saved tether, which must come up on every boot.
+    if spindle_running() {
         SPINDLE_PENDING = false;
-        sex_pdx::serial_record!("[shell.boot.spindle] open=0 reason={}", if spindle_running() { "running" } else { "focused" });
+        sex_pdx::serial_record!("[shell.boot.spindle] open=0 reason=running");
         return;
     }
     let started = sex_pdx::program_store::pack_name(b"spindle").is_some_and(|name| program_start_own(name));
