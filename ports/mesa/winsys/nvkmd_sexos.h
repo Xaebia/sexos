@@ -1,0 +1,74 @@
+/* SPDX-License-Identifier: MIT */
+/* Mesa NVKMD back end for SexOS (replaces nvkmd/nouveau one for one). */
+#ifndef NVKMD_SEXOS_H
+#define NVKMD_SEXOS_H 1
+
+#include "nvkmd/nvkmd.h"
+#include "util/vma.h"
+#include "vk_sync.h"
+
+#include "sexos_nvk_ctx.h"
+#include "sexos_nvk_service.h"
+
+struct nvkmd_sexos_pdev {
+   struct nvkmd_pdev base;
+   const struct sexos_nvk_service *service;
+   struct sexos_nvk_device_facts facts;
+   const struct vk_sync_type *sync_types[2];
+};
+NVKMD_DECL_SUBCLASS(pdev, sexos);
+
+struct nvkmd_sexos_ctx {
+   struct nvkmd_ctx base;
+   simple_mtx_t mutex;
+   struct sexos_nvk_ctx ctx;
+   const struct sexos_nvk3_status *status;
+   bool is_bind;
+};
+
+struct nvkmd_sexos_dev {
+   struct nvkmd_dev base;
+   const struct sexos_nvk_service *service;
+
+   simple_mtx_t va_mutex;
+   struct util_vma_heap va_heap;
+   struct util_vma_heap replay_heap;
+   uint64_t replay_start, replay_end;
+
+   simple_mtx_t mem_mutex;
+   struct sexos_nvk_heap mem_heap;
+
+   /* Address-space changes Mesa expects to be complete on return
+    * (nvkmd_va_bind_mem, sparse ranges) go through this private context. */
+   struct nvkmd_sexos_ctx *bind;
+};
+NVKMD_DECL_SUBCLASS(dev, sexos);
+
+struct nvkmd_sexos_mem {
+   struct nvkmd_mem base;
+   struct sexos_nvk_mem mem;
+};
+NVKMD_DECL_SUBCLASS(mem, sexos);
+
+struct nvkmd_sexos_va {
+   struct nvkmd_va base;
+};
+NVKMD_DECL_SUBCLASS(va, sexos);
+
+extern const struct nvkmd_ctx_ops nvkmd_sexos_exec_ctx_ops;
+extern const struct nvkmd_ctx_ops nvkmd_sexos_bind_ctx_ops;
+
+struct nvkmd_sexos_sync {
+   struct vk_sync base;
+   simple_mtx_t mutex;
+   struct sexos_nvk_sync sync;
+};
+extern const struct vk_sync_type nvkmd_sexos_sync_type;
+
+/* The one entry point NVK's physical-device code calls on SexOS.
+ * VK_ERROR_INCOMPATIBLE_DRIVER = no usable GPU for this program right now. */
+VkResult nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj,
+                                     enum nvk_debug debug_flags,
+                                     struct nvkmd_pdev **pdev_out);
+
+#endif
