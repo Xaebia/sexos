@@ -25,6 +25,7 @@ AUTO = WORK / 'x17-auto'
 REQ, DONE = AUTO / 'requests', AUTO / 'done'
 TETHER = WORK / 'tether'
 BRIDGE = WORK / 'bridge/tether-bridge'
+BRIDGE_PORT = '7278'  # the port in the x17's /data/tether/tether.cfg since 12-14 ([tether.boot] port=7278)
 BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (Andreas: run the bridge yourself)
 STATUS = AUTO / 'status.json'
 
@@ -75,11 +76,11 @@ def ensure_bridge():
     """Keep `tether-bridge serve` up: x17_release.py writes large programs to /bin through it."""
     if not BRIDGE.exists():
         return
-    if subprocess.run(['pgrep', '-f', 'tether-bridge serve'], capture_output=True).returncode == 0:
+    if subprocess.run(['pgrep', '-f', f'tether-bridge serve --port {BRIDGE_PORT}'], capture_output=True).returncode == 0:
         return
     log('starting tether-bridge serve')
     out = open(WORK / 'bridge/serve.log', 'a')
-    subprocess.Popen([str(BRIDGE), 'serve', '--port', '7178', '--pin', BRIDGE_PIN],
+    subprocess.Popen([str(BRIDGE), 'serve', '--port', BRIDGE_PORT, '--pin', BRIDGE_PIN],
                      stdout=out, stderr=out, cwd=str(BRIDGE.parent), start_new_session=True)
 
 
