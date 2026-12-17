@@ -88,6 +88,12 @@ impl Audio {
     }
 
     pub fn handle(&self) -> Option<u16> { self.handle }
+    /// True while an A2DP stream is actively streaming or playing the start chime (needs 1 ms pacing).
+    pub fn is_streaming(&self, h: &Host) -> bool {
+        self.handle.is_some_and(|handle| {
+            h.audio_state(handle) == Some(State::Streaming) || !self.chime.is_empty()
+        })
+    }
     /// Bell's master volume (0..=100), once Bell has written it.
     pub fn master(&self) -> Option<u8> { self.ring?.master().map(|m| m.0) }
     /// Tell Bell the headset applies the master volume itself (AVRCP absolute volume).
