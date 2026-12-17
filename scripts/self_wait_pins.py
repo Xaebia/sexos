@@ -21,6 +21,10 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '607f3fb3ea58a819c5a9cec2f50185429b71b4b3aa64776d34f69d236d6ed349'),  # Wi-Fi idle waits 64 ticks on its own task (#1324); wired path unchanged, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', 'd5903b1da5dec900b12382eb7b452fe2e79d198de38f63ea20ab238e9b4c22bb'),  # Wi-Fi idle waits 64 ticks on its own task (#1324); wired path unchanged; network jobs no longer throttled, 2026-12-17
+
     ('timed', 'servers/sexnet/src/main.rs', 'e9dd918a188e07b8630851af03f80b815611dbdad76b5b786125a23709afadae'),  # #1324: Wi-Fi MSI/MSI-X armed, idle sexnet sleeps 64 ms; wifi_transport keeps polling, 2026-12-17
 
     ('timed', 'servers/sexnet/src/main.rs', '8ebbfe9214e71a9a5b6fe4bc58474caafbf1ac15380b5a417c9a1d0f133a557b'),  # PR 1324 after merge: source receipts read fresh ticks again; Wi-Fi transport joins the timed receive loop via polling; no new wait, 2026-12-12, 2026-12-12

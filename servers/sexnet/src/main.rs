@@ -57,10 +57,13 @@ fn new_engine(config:sex_pdx::network_config::Config,mac:[u8;6],seed:u64)->sex_n
 fn network_owner(caller:u32)->Option<jobs::Identity>{
     if caller==0||restricted::denied(caller){return None;}
     use sex_pdx::app_lifecycle as a;
-    let slot=sex_pdx::app_catalog::by_target(caller)?.lifecycle_slot;
-    let c=a::catalog(slot).ok()?;
-    if c.target_pd==caller&&c.task_id!=0&&a::info(slot)==Err(a::LIVE){
-        return Some(jobs::Identity{pd:caller,task:c.task_id});
+    // Every lifecycle slot, not app_catalog::by_target: programs started from the
+    // program pool have no catalog row and still own network jobs.
+    for slot in a::SLOTS{
+        let Ok(c)=a::catalog(slot)else{continue;};
+        if c.target_pd==caller&&c.task_id!=0&&a::info(slot)==Err(a::LIVE){
+            return Some(jobs::Identity{pd:caller,task:c.task_id});
+        }
     }
     None
 }
@@ -5400,13 +5403,12 @@ pub extern "C" fn _start() -> ! {
     let mut timed_waits=0u64;
     let mut net_irq=irq_wait::NetIrq::default();
     let mut wifi_irq=irq_wait::NetIrq::default();
-    let mut last_restriction_poll=0u64;
     let mut ipc_burst=0u32;
     let mut web=web::Service::new();let mut web_replies:[Option<(u32,u64)>;16]=[None;16];
     loop {
         let now=sex_pdx::get_ticks();
-        if restriction.pending()||now.saturating_sub(last_restriction_poll)>=1000 {
-            last_restriction_poll=now;
+        // Every turn, as on master.
+        {
             restriction.poll(&mut restricted::Kernel,|effect|match effect {
                 sex_pdx::restricted_helper_provider::Effect::Scrub(subject)=>{
                     if let Some(owner)=outbound.owner().filter(|owner|owner.pd==subject.pd){outbound.retire(owner,&mut ClientWire(transport.as_mut(),false));}

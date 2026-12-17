@@ -136,8 +136,6 @@ pub struct Service {
     /// Leeloo keychain grants from Files: each fills one request on one flow.
     grants: Vec<kc::Grant>,
     grant_stage: kc::GrantStage,
-    /// Cached virtual addresses of immutable BOOT shared client regions by client index.
-    region_va: [usize; 64],
 }
 fn dns_mode_code(mode: dns_secure::Mode) -> u32 {
     if mode == dns_secure::Mode::Plain { return w::DNS_MODE_PLAIN; }
@@ -194,7 +192,6 @@ impl Service {
             time: crate::clock_sync::Sync::new(),
             grants: Vec::new(),
             grant_stage: kc::GrantStage::new(),
-            region_va: [0; 64],
         }
     }
     fn tls_cache(&mut self) -> &ClientCache {
@@ -236,13 +233,11 @@ impl Service {
     /// socket is gone. Programs keep their right to the network for the next link.
     pub fn reset_link(&mut self) {
         let bound = self.bound;
-        let region_va = self.region_va;
         let mut time = core::mem::replace(&mut self.time, crate::clock_sync::Sync::new());
         let tls_cache = self.tls_cache.take();
         time.reset();
         *self = Self::new();
         self.bound = bound;
-        self.region_va = region_va;
         self.time = time;
         self.tls_cache = tls_cache;
     }
@@ -417,15 +412,10 @@ impl Service {
             .or_else(|| sex_pdx::browser_sources::PLANS.iter().position(|p| p.target() == who.pd).map(|i| spindles.len() + i))
             .or_else(|| program.map(|k| w::PROGRAM_INDEX_BASE + k));
         let Some(index) = index else { return w::reply(seq, w::DENIED, 0) };
-        let va = if let Some(&cached) = self.region_va.get(index).filter(|&&v| v != 0) {
-            cached
-        } else {
-            let Ok(view) = sex_pdx::memory_region_view(w::PROVIDER_SLOT_BASE + index as u64, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE) else { return w::reply(seq, w::FAILED, 0) };
-            let va = view.virtual_address as usize;
-            if let Some(slot) = self.region_va.get_mut(index) { *slot = va; }
-            va
-        };
-        let region = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, w::REGION_BYTES) };
+        // A fresh view every call: program indexes are reused by the next program, so a
+        // cached address can point at a region that no longer belongs to this caller.
+        let Ok(view) = sex_pdx::memory_region_view(w::PROVIDER_SLOT_BASE + index as u64, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE) else { return w::reply(seq, w::FAILED, 0) };
+        let region = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) };
         if number >= w::CLIENT_FLOWS { return w::reply(seq, w::INVALID, 0); }
         if !self.attached {
             let b = unsafe { OpenBuffers {
