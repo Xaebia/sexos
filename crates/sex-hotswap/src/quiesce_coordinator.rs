@@ -59,18 +59,11 @@ pub const INVARIANT_STATE_HYDRATED: u64 = 1 << 2;
 pub const DEFAULT_REQUIRED_INVARIANTS: u64 =
     INVARIANT_IPC_RESPONSIVE | INVARIANT_CAPS_VALID | INVARIANT_STATE_HYDRATED;
 
-/// Deterministic CRC-32 (IEEE 802.3 polynomial `0xEDB8_8320`) using pure integer math.
-fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        let mut bit = 0u8;
-        while bit < 8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-            bit += 1;
-        }
-    }
-    crc
+/// Deterministic CRC-32 (IEEE 802.3 polynomial `0xEDB8_8320`).
+fn crc32_update(crc: u32, bytes: &[u8]) -> u32 {
+    let mut h = crc32fast::Hasher::new_with_initial(!crc);
+    h.update(bytes);
+    !h.finalize()
 }
 
 /// Serialized live-state handoff capsule (`SXSX`) exported during quiesce and

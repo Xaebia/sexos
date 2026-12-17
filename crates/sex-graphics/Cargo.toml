@@ -4,5 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+crc32fast = { version = "1.5.4", default-features = false }
 sex-pdx = { path = "../sex-pdx" }
 sex-theme = { path = "../sex-theme" }

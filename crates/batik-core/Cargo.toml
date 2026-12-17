@@ -10,6 +10,7 @@ default = []
 std = ["sex-archive/std"]
 
 [dependencies]
+crc32fast = { version = "1.5.4", default-features = false }
 sex-image = { path = "../sex-image" }
 sex-archive = { path = "../sex-archive", default-features = false }
 sex-font = { path = "../sex-font" }

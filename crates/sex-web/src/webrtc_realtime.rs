@@ -65,15 +65,7 @@ pub const DEFAULT_DC_MAX_BUFFERED: usize = 16 * 1024 * 1024;
 
 /// Compute IEEE 802.3 CRC-32 (reflected polynomial `0xEDB88320`) used by STUN `FINGERPRINT`.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 const SHA256_K: [u32; 64] = [

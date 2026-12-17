@@ -1,28 +1,10 @@
 //! Bounded, allocation-free RGB PNG writer over an immutable XRGB frame.
 //! Uses zlib stored blocks; output can be streamed through a small file buffer.
 const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-const fn table() -> [u32; 256] {
-    let mut out = [0; 256];
-    let mut n = 0;
-    while n < 256 {
-        let mut c = n as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xedb88320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        out[n] = c;
-        n += 1;
-    }
-    out
-}
-const CRC: [u32; 256] = table();
 fn crc(c: u32, b: u8) -> u32 {
-    CRC[((c ^ b as u32) & 255) as usize] ^ (c >> 8)
+    let mut h = crc32fast::Hasher::new_with_initial(!c);
+    h.update(&[b]);
+    !h.finalize()
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

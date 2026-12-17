@@ -4,14 +4,11 @@
 use alloc::vec::Vec;
 
 fn crc32(parts: &[&[u8]]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
+    let mut h = crc32fast::Hasher::new();
     for p in parts {
-        for &b in *p {
-            c ^= b as u32;
-            for _ in 0..8 { c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }; }
-        }
+        h.update(p);
     }
-    !c
+    h.finalize()
 }
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {

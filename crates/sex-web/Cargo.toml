@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 description = "Draws sex-html pages: Geist text through sex-font, boxes, list markers and sex-image pictures into a pixel buffer, integer-only"
 
 [dependencies]
+crc32fast = { version = "1.5.4", default-features = false }
 sex-html = { path = "../sex-html" }
 sex-font = { path = "../sex-font" }
 sex-image = { path = "../sex-image" }
