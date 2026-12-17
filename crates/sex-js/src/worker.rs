@@ -186,7 +186,7 @@ impl Worker {
                 QUICKJS_WASM,
                 page,
                 limits,
-                include_str!("worker.js"),
+                Some(include_str!("worker.js")),
                 Some(BOOT_FUEL),
             )
             .map_err(|e| format!("Worker initialization failed: {e:?}"))?;

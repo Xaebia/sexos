@@ -6,6 +6,19 @@ edition = "2021"
 [[bin]]
 name = "kaleidoscope"
 path = "src/main.rs"
+required-features = ["sexos"]
+
+[[test]]
+name = "browser_script"
+path = "../../tests/browser_script.rs"
+
+[[test]]
+name = "browser_html_text"
+path = "../../tests/browser_html_text.rs"
+
+[[example]]
+name = "html_text_oracle"
+path = "examples/html_text_oracle.rs"
 
 [features]
 default = ["sexos"]
@@ -19,6 +32,7 @@ silkclient   = { path = "../../crates/silk-client", optional = true }
 sex-tls      = { path = "../../crates/sex-tls" }
 sex-http     = { path = "../../crates/sex-http" }
 sex-time     = { path = "../../crates/sex-time" }
+sex-js       = { path = "../../crates/sex-js" }
 sex-web      = { path = "../../crates/sex-web" }
 
 spin = "0.9.8"
