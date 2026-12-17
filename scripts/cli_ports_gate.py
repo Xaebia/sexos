@@ -128,7 +128,8 @@ def main():
   version('hyperfine')
   out,err=run('hyperfine','-r 2 -w 0 --style basic "jaq --version"')
   assert any(line.startswith('Benchmark 1: jaq --version') for line in out),f'hyperfine: {out!r}'
-  assert any('Time (mean' in line or 'Time (abs' in line for line in out),f'hyperfine printed no time: {out!r}'
+  # hyperfine 2 names each metric's row: `Wall Time  145.5 ms ± 94.0 ms` (style basic).
+  assert any('Time (mean' in line or 'Time (abs' in line or line.lstrip().startswith('Wall Time') for line in out),f'hyperfine printed no time: {out!r}'
   text=t();assert 'KERNEL PANIC' not in text and '[std.abort]' not in text and 'KERNEL PAGE FAULT' not in text
   print({'ok':True,'grafted':TOOLS})
  finally:
