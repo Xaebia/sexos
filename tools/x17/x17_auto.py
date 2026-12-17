@@ -78,6 +78,13 @@ def ensure_bridge():
         return
     if subprocess.run(['pgrep', '-f', f'tether-bridge serve --port {BRIDGE_PORT}'], capture_output=True).returncode == 0:
         return
+    # An older bridge on another port (7178, unused by the x17 since 12-14) holds the control
+    # port 127.0.0.1:7179 that x17_release.py talks to; ours cannot start beside it.
+    stale = subprocess.run(['pgrep', '-f', 'tether-bridge serve'], capture_output=True, text=True).stdout.split()
+    if stale:
+        log(f'stopping stale tether-bridge serve (pid {" ".join(stale)}): it holds the control port')
+        subprocess.run(['pkill', '-f', 'tether-bridge serve'])
+        time.sleep(2)
     log('starting tether-bridge serve')
     out = open(WORK / 'bridge/serve.log', 'a')
     subprocess.Popen([str(BRIDGE), 'serve', '--port', BRIDGE_PORT, '--pin', BRIDGE_PIN],
