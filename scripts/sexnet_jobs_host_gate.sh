@@ -127,12 +127,9 @@ echo '[sexnet.document.reader.host] PASS scope=actual_viewport_reader_and_shared
 
 rustc --edition=2021 --test "$ROOT_DIR/tests/browser_asset.rs" -o "$TEST_DIR/browser-asset-tests"
 "$TEST_DIR/browser-asset-tests"
-rustc --edition=2021 --test "$ROOT_DIR/tests/browser_html_text.rs" -o "$TEST_DIR/browser-html-text-tests"
-rustc --edition=2021 --test "$ROOT_DIR/tests/browser_script.rs" -o "$TEST_DIR/browser-script-tests"
+cargo test --locked --offline --manifest-path "$ROOT_DIR/Cargo.toml" -p kaleidoscope --no-default-features --release --test browser_script --test browser_html_text
 rustc --edition=2021 --test "$ROOT_DIR/tests/png_decode.rs" -o "$TEST_DIR/png-decode-tests"
 "$TEST_DIR/png-decode-tests"
-"$TEST_DIR/browser-script-tests"
-"$TEST_DIR/browser-html-text-tests"
 rustc --edition=2021 --test "$ROOT_DIR/tests/browser_bitmap_delivery.rs" -o "$TEST_DIR/browser-bitmap-tests"
 "$TEST_DIR/browser-bitmap-tests"
 python3 "$ROOT_DIR/scripts/check_browser_output_identity.py" --root "$ROOT_DIR" --baseline-binary "$TEST_DIR/browser-bitmap-tests"

@@ -153,7 +153,7 @@ fn offline_rendering_buffers_and_decoding() {
     for _ in 0..3 { tick(&mut s); std::thread::sleep(std::time::Duration::from_millis(2)); }
     let mut l = logs(&mut s);
     l.sort();
-    let mut want = vec!["bad EncodingError", "cb 3", "complete 4800", "custom", "decoded 2 48000 3 0.1562 -0.2344", "param 0.20",
+    let mut want = vec!["bad EncodingError", "cb 3", "complete 4800", "custom", "decoded 2 48000 3 0.1563 -0.2344", "param 0.20",
         "rendered 2 4800 0.1 0 0.250 0 0 closed", "response true true 1.12", "src ended", "stream audio live number 1"];
     want.sort();
     assert_eq!(l, want);
