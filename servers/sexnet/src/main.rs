@@ -34,6 +34,7 @@ mod web;
 mod wifi;
 mod wifi_dev;
 mod wifi_rtw;
+mod hw_trace;
 mod irq_wait;
 extern crate sex_rt;
 mod source_binding;

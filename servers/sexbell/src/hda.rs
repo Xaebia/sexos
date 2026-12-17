@@ -197,17 +197,17 @@ impl Hda {
         (self.mmio + offset as usize) as *mut T
     }
     #[cfg(not(device_model))]
-    fn r8(&self, o: u32) -> u8 { unsafe { self.reg::<u8>(o).read_volatile() } }
+    fn r8(&self, o: u32) -> u8 { let v = unsafe { self.reg::<u8>(o).read_volatile() }; crate::hw_trace::read(o, v as u32) as u8 }
     #[cfg(not(device_model))]
-    fn r16(&self, o: u32) -> u16 { unsafe { self.reg::<u16>(o).read_volatile() } }
+    fn r16(&self, o: u32) -> u16 { let v = unsafe { self.reg::<u16>(o).read_volatile() }; crate::hw_trace::read(o, v as u32) as u16 }
     #[cfg(not(device_model))]
-    fn r32(&self, o: u32) -> u32 { unsafe { self.reg::<u32>(o).read_volatile() } }
+    fn r32(&self, o: u32) -> u32 { let v = unsafe { self.reg::<u32>(o).read_volatile() }; crate::hw_trace::read(o, v) }
     #[cfg(not(device_model))]
-    fn w8(&mut self, o: u32, v: u8) { unsafe { self.reg::<u8>(o).write_volatile(v) } }
+    fn w8(&mut self, o: u32, v: u8) { crate::hw_trace::write(o, v as u32); unsafe { self.reg::<u8>(o).write_volatile(v) } }
     #[cfg(not(device_model))]
-    fn w16(&mut self, o: u32, v: u16) { unsafe { self.reg::<u16>(o).write_volatile(v) } }
+    fn w16(&mut self, o: u32, v: u16) { crate::hw_trace::write(o, v as u32); unsafe { self.reg::<u16>(o).write_volatile(v) } }
     #[cfg(not(device_model))]
-    fn w32(&mut self, o: u32, v: u32) { unsafe { self.reg::<u32>(o).write_volatile(v) } }
+    fn w32(&mut self, o: u32, v: u32) { crate::hw_trace::write(o, v); unsafe { self.reg::<u32>(o).write_volatile(v) } }
     // Host fuzzing (fuzz/drivers, drv_hda): the registers are a device model.
     #[cfg(device_model)]
     fn r8(&self, o: u32) -> u8 { let _ = self.reg::<u8>(o); crate::device_model::read(o, 1) as u8 }
@@ -323,6 +323,8 @@ impl Hda {
             let at = RIRB_AT + self.rirb_rp as usize * 8;
             self.sync(at, 8);
             let (answer, extra) = unsafe { (self.dma::<u32>(at).read_volatile(), self.dma::<u32>(at + 4).read_volatile()) };
+            #[cfg(not(device_model))]
+            { let mut e = [0u8; 8]; e[..4].copy_from_slice(&answer.to_le_bytes()); e[4..].copy_from_slice(&extra.to_le_bytes()); crate::hw_trace::dma(at as u64, &e); }
             // Clear the response count so the controller keeps sending commands.
             self.w8(RIRBSTS, 0x05);
             if extra & 0x10 == 0 { return Some(answer); } // skip unsolicited responses
@@ -579,6 +581,25 @@ impl Hda {
     /// `irq`: the lease has a vector, so periods end with an interrupt. `pci_vendor`:
     /// the controller's PCI vendor (AMD's may skip the caches, see `flush`).
     pub fn open(view: m::RegionView, dma: m::RegionView, irq: bool, pci_vendor: u16) -> Result<Hda, &'static str> {
+        // The boot's first bring-up is recorded for hardware replay (crate::hw_trace).
+        #[cfg(not(device_model))]
+        {
+            crate::hw_trace::start();
+            let t = crate::hw_trace::tap();
+            t.meta_hex("bus", dma.dma_address.unwrap_or(0));
+            t.meta_hex("vendor", pci_vendor as u64);
+            t.meta_hex("irq", irq as u64);
+        }
+        let r = Self::open_inner(view, dma, irq, pci_vendor);
+        #[cfg(not(device_model))]
+        {
+            if let Err(e) = &r { crate::hw_trace::tap().mark(e); }
+            crate::hw_trace::tap().meta("result", if r.is_ok() { "ok" } else { "err" });
+            crate::hw_trace::finish();
+        }
+        r
+    }
+    fn open_inner(view: m::RegionView, dma: m::RegionView, irq: bool, pci_vendor: u16) -> Result<Hda, &'static str> {
         let dma_pa = dma.dma_address.ok_or("no_dma_address")?;
         if (dma.length as usize) < POOL_NEEDS { return Err("dma_small"); }
         let mut h = Hda { mmio: view.virtual_address as usize, length: view.length as usize,

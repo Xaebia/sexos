@@ -7,3 +7,6 @@ description = "Live server swap model: SXSX state capsules, quiesce gate and dep
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }

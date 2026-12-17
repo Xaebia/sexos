@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MIT
+/* The GPU service client: struct sexos_nvk_service over contract v3
+ * (crates/sex-pdx/NVK_V3.md) and the device facts protocol
+ * (ports/mesa-nvk/DEVICE_INFO_V2.md). */
+#include "sexos_nvk_pdx.h"
+
+#include "device_info_v2.h"
+#include "sexos_nvk_platform.h"
+#include "sexos_nvk_wire.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CALL_TIMEOUT_MS 4000u
+/* A held WaitPoint may legitimately take the service's own bound to answer. */
+#define WAIT_TIMEOUT_MS 10000u
+#define MAX_CONTEXTS 16u
+
+struct context_row {
+   const struct sexos_nvk3_status *status;
+   uint64_t token, id;
+};
+
+struct client {
+   uint64_t epoch;
+   struct context_row contexts[MAX_CONTEXTS];
+};
+
+static struct client client;
+
+static enum sexos_nvk_status
+status_of(uint64_t reply)
+{
+   switch (reply) {
+   case SEXOS_NVK3_BUSY: return SEXOS_NVK_BUSY;
+   case SEXOS_NVK3_LOST:
+   case SEXOS_NVK3_STALE: return SEXOS_NVK_LOST;
+   case SEXOS_NVK3_DENIED: return SEXOS_NVK_NO_QUOTA;
+   default: return SEXOS_NVK_INVALID;
+   }
+}
+
+/* SEXOS_NVK_OK with the reply word, or why not. No answer counts as lost. */
+static enum sexos_nvk_status
+call(uint32_t method, uint64_t a, uint64_t b, uint64_t timeout_ms, uint64_t *reply)
+{
+   struct sexos_nvk3_call c = sexos_nvk3_call(method, a, b);
+   uint64_t word = 0;
+   if (sexos_nvk_platform_call(c.opcode, c.args[0], c.args[1], c.args[2], timeout_ms, &word) !=
+       SEXOS_NVK_PLATFORM_OK)
+      return SEXOS_NVK_LOST;
+   if (sexos_nvk3_is_error(word))
+      return status_of(word);
+   if (reply)
+      *reply = word;
+   return SEXOS_NVK_OK;
+}
+
+static const char *
+device_name(uint16_t device)
+{
+   /* PCI ids of the machines SexOS runs on; others get a generic name. */
+   switch (device) {
+   case 0x24dd: return "NVIDIA GeForce RTX 3070 Laptop GPU";
+   default: return NULL;
+   }
+}
+
+static bool
+read_facts(uint64_t epoch, struct sexos_nvk_device_facts *facts)
+{
+   struct sexos_nvk_info_reader reader = {0};
+   struct sexos_nvk_info_request q;
+   while (reader.status == SEXOS_NVK_INFO_MORE) {
+      uint64_t word = 0;
+      if (!sexos_nvk_info_next(&reader, &q) ||
+          sexos_nvk_platform_call(q.opcode, q.version, q.selector, q.expected_epoch,
+                                  CALL_TIMEOUT_MS, &word) != SEXOS_NVK_PLATFORM_OK)
+         return false;
+      sexos_nvk_info_receive(&reader, 1, 53, word);
+   }
+   struct sexos_nvk_device_info_v2 d;
+   if (!sexos_nvk_info_snapshot(&reader, &d) || d.epoch != epoch)
+      return false;
+   /* NVK needs every queue engine and the bind context. */
+   const uint64_t need = SEXOS_NVK3_ENGINES_QUEUE | SEXOS_NVK3_ENGINE_BIND;
+   if ((d.engines & need) != need || !(d.sync & SEXOS_NVK_INFO_SYNC_TIMELINE) ||
+       d.bind_alignment != 4096 || d.pci_type != SEXOS_NVK_INFO_DISCRETE)
+      return false;
+
+   *facts = (struct sexos_nvk_device_facts){
+      .epoch = d.epoch, .device_id = d.device, .chipset = d.chipset,
+      .pci_domain = d.segment, .pci_bus = d.bus, .pci_dev = d.slot,
+      .pci_func = d.function, .pci_revision = d.revision,
+      .sm = d.sm, .gpc_count = d.gpc_count, .mp_per_tpc = d.sm_per_tpc,
+      .max_warps_per_mp = d.max_warps_per_sm, .tpc_count = d.tpc_count,
+      .cls_copy = d.cls_copy, .cls_eng2d = d.cls_2d, .cls_eng3d = d.cls_3d,
+      .cls_m2mf = d.cls_m2mf, .cls_compute = d.cls_compute,
+      .vram_bytes = d.vram_bytes, .bar_bytes = d.bar_bytes,
+      .va_start = d.va_start, .va_end = d.va_end,
+      .replay_start = d.replay_start, .replay_end = d.replay_end,
+   };
+   const char *name = device_name(d.device);
+   if (name)
+      snprintf(facts->device_name, sizeof(facts->device_name), "%s", name);
+   else
+      snprintf(facts->device_name, sizeof(facts->device_name), "NVIDIA GPU (%04x)", d.device);
+   return true;
+}
+
+static enum sexos_nvk_status
+pdx_open(void *user, struct sexos_nvk_device_facts *facts)
+{
+   struct client *c = user;
+   if (c->epoch)
+      return SEXOS_NVK_BUSY; /* one session per program */
+   uint64_t epoch;
+   enum sexos_nvk_status s = call(SEXOS_NVK3_OPEN, 0, 0, CALL_TIMEOUT_MS, &epoch);
+   if (s != SEXOS_NVK_OK)
+      return s == SEXOS_NVK_LOST ? SEXOS_NVK_BUSY : s; /* no service: no device */
+   if (!read_facts(epoch, facts)) {
+      call(SEXOS_NVK3_CLOSE, epoch, 0, CALL_TIMEOUT_MS, NULL);
+      return SEXOS_NVK_INVALID;
+   }
+   c->epoch = epoch;
+   return SEXOS_NVK_OK;
+}
+
+static void
+pdx_close(void *user)
+{
+   struct client *c = user;
+   if (c->epoch)
+      call(SEXOS_NVK3_CLOSE, c->epoch, 0, CALL_TIMEOUT_MS, NULL);
+   c->epoch = 0;
+   memset(c->contexts, 0, sizeof(c->contexts));
+}
+
+static enum sexos_nvk_status
+pdx_ctx_create(void *user, uint32_t engines, struct sexos_nvk3_ring **ring,
+               const struct sexos_nvk3_status **status)
+{
+   struct client *c = user;
+   struct context_row *row = NULL;
+   for (unsigned i = 0; i < MAX_CONTEXTS && !row; i++)
+      if (!c->contexts[i].status)
+         row = &c->contexts[i];
+   if (!row)
+      return SEXOS_NVK_NO_QUOTA;
+
+   uint64_t token, ring_va = 0, status_va = 0;
+   enum sexos_nvk_status s = call(SEXOS_NVK3_CTX_CREATE, c->epoch, engines, CALL_TIMEOUT_MS, &token);
+   if (s != SEXOS_NVK_OK)
+      return s;
+   s = call(SEXOS_NVK3_CTX_PAGE, token, SEXOS_NVK3_PAGE_RING, CALL_TIMEOUT_MS, &ring_va);
+   if (s == SEXOS_NVK_OK)
+      s = call(SEXOS_NVK3_CTX_PAGE, token, SEXOS_NVK3_PAGE_STATUS, CALL_TIMEOUT_MS, &status_va);
+   const struct sexos_nvk3_status *st = (const void *)(uintptr_t)status_va;
+   /* Both pages are whole, distinct pages, and the status page says whose it is. */
+   if (s == SEXOS_NVK_OK &&
+       (!ring_va || !status_va || ring_va % SEXOS_NVK3_PAGE || status_va % SEXOS_NVK3_PAGE ||
+        ring_va == status_va || st->magic != SEXOS_NVK3_MAGIC || st->epoch != c->epoch))
+      s = SEXOS_NVK_INVALID;
+   if (s != SEXOS_NVK_OK) {
+      call(SEXOS_NVK3_CTX_DESTROY, token, 0, CALL_TIMEOUT_MS, NULL);
+      return s;
+   }
+   *row = (struct context_row){ .status = st, .token = token, .id = st->context };
+   *ring = (void *)(uintptr_t)ring_va;
+   *status = st;
+   return SEXOS_NVK_OK;
+}
+
+static struct context_row *
+row_of_status(struct client *c, const struct sexos_nvk3_status *status)
+{
+   for (unsigned i = 0; i < MAX_CONTEXTS; i++)
+      if (c->contexts[i].status == status)
+         return &c->contexts[i];
+   return NULL;
+}
+
+static void
+pdx_ctx_destroy(void *user, const struct sexos_nvk3_status *status)
+{
+   struct context_row *row = row_of_status(user, status);
+   if (!row)
+      return;
+   call(SEXOS_NVK3_CTX_DESTROY, row->token, 0, CALL_TIMEOUT_MS, NULL);
+   *row = (struct context_row){0};
+}
+
+static void
+pdx_kick(void *user, const struct sexos_nvk3_status *status)
+{
+   struct context_row *row = row_of_status(user, status);
+   if (row)
+      call(SEXOS_NVK3_KICK, row->token, 0, CALL_TIMEOUT_MS, NULL);
+}
+
+static enum sexos_nvk_wait
+pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns)
+{
+   struct client *c = user;
+   struct context_row *row = NULL;
+   for (unsigned i = 0; i < MAX_CONTEXTS && !row; i++)
+      if (c->contexts[i].status && c->contexts[i].id == context)
+         row = &c->contexts[i];
+   /* A context that is gone cannot complete anything more. */
+   if (!row)
+      return SEXOS_NVK_WAIT_LOST;
+   if (sexos_nvk3_load32(&row->status->lost))
+      return SEXOS_NVK_WAIT_LOST;
+   if (sexos_nvk3_load64(&row->status->completed) >= point)
+      return SEXOS_NVK_WAIT_DONE;
+   if (timeout_ns == 0)
+      return SEXOS_NVK_WAIT_TIMEOUT;
+   /* One held call; the back end re-checks its own deadline and asks again. */
+   uint64_t answer;
+   enum sexos_nvk_status s = call(SEXOS_NVK3_WAIT_POINT, row->token, point, WAIT_TIMEOUT_MS, &answer);
+   if (s != SEXOS_NVK_OK)
+      return SEXOS_NVK_WAIT_LOST;
+   return answer == SEXOS_NVK3_WAIT_DONE ? SEXOS_NVK_WAIT_DONE : SEXOS_NVK_WAIT_TIMEOUT;
+}
+
+static void
+pdx_yield(void *user)
+{
+   (void)user;
+   sexos_nvk_platform_yield();
+}
+
+static uint64_t
+pdx_gpu_timestamp(void *user)
+{
+   struct client *c = user;
+   uint64_t ns = 0;
+   call(SEXOS_NVK3_TIMESTAMP, c->epoch, 0, CALL_TIMEOUT_MS, &ns);
+   return ns;
+}
+
+/* Program memory comes from the program's own allocator: the run's heap is
+ * one arena the allocator owns, so pages must not be taken behind its back.
+ * Whole pages, page-aligned, zeroed. */
+static void *
+pdx_pages_alloc(void *user, uint64_t bytes)
+{
+   (void)user;
+   void *pages = NULL;
+   if (!bytes || bytes % SEXOS_NVK3_PAGE || posix_memalign(&pages, SEXOS_NVK3_PAGE, bytes))
+      return NULL;
+   memset(pages, 0, bytes);
+   return pages;
+}
+
+/* Only called for memory the service no longer holds. */
+static void
+pdx_pages_free(void *user, void *pages, uint64_t bytes)
+{
+   (void)user;
+   (void)bytes;
+   free(pages);
+}
+
+static enum sexos_nvk_status
+pdx_pin(void *user, void *pages, uint64_t bytes, uint64_t *handle)
+{
+   struct client *c = user;
+   uint64_t count = bytes / SEXOS_NVK3_PAGE;
+   if (!bytes || bytes % SEXOS_NVK3_PAGE || count > SEXOS_NVK3_PIN_MAX_PAGES ||
+       (uintptr_t)pages % SEXOS_NVK3_PAGE)
+      return SEXOS_NVK_INVALID;
+   /* Consent first: exactly this range, which the service then takes whole. */
+   if (sexos_nvk_platform_offer(pages, bytes))
+      return SEXOS_NVK_NO_QUOTA;
+   enum sexos_nvk_status s = call(SEXOS_NVK3_MEM_PIN, c->epoch,
+                                  sexos_nvk3_pin_word((uintptr_t)pages, count),
+                                  CALL_TIMEOUT_MS, handle);
+   if (s != SEXOS_NVK_OK)
+      sexos_nvk_platform_offer(pages, 0); /* nothing stays offered */
+   return s == SEXOS_NVK_BUSY ? SEXOS_NVK_NO_QUOTA : s;
+}
+
+static enum sexos_nvk_status
+pdx_unpin(void *user, uint64_t handle)
+{
+   struct client *c = user;
+   return call(SEXOS_NVK3_MEM_UNPIN, c->epoch, handle, CALL_TIMEOUT_MS, NULL);
+}
+
+static const struct sexos_nvk_service pdx_service = {
+   .open = pdx_open,
+   .close = pdx_close,
+   .ctx_create = pdx_ctx_create,
+   .ctx_destroy = pdx_ctx_destroy,
+   .wait_point = pdx_wait_point,
+   .kick = pdx_kick,
+   .yield = pdx_yield,
+   .gpu_timestamp = pdx_gpu_timestamp,
+   .mem = {
+      .pages_alloc = pdx_pages_alloc,
+      .pages_free = pdx_pages_free,
+      .pin = pdx_pin,
+      .unpin = pdx_unpin,
+      .user = &client,
+   },
+   .user = &client,
+};
+
+const struct sexos_nvk_service *
+sexos_nvk_pdx_service(void)
+{
+   return &pdx_service;
+}
