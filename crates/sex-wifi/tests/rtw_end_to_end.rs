@@ -152,8 +152,8 @@ fn sec_cam_cmds(chip: &SimChip) -> usize {
     }).count()
 }
 
-#[test]
-fn scan_join_handshake_keys_and_one_frame_each_way() {
+/// The chip up under the station, idle.
+fn bring_up() -> Air<'static> {
     let raw: &'static [u8] = Box::leak(image_bytes().into_boxed_slice());
     let mut chip = SimChip::new();
     chip.regs.insert(r::SYS_CFG1, 1 << 12);
@@ -174,10 +174,16 @@ fn scan_join_handshake_keys_and_one_frame_each_way() {
     let mut list = [ScanChannel { band: Band::G2, ch: 0, no_ir: false, radar: false }; scan_chan::ALL];
     let n = scan_chan::default_channels(&scan_chan::WORLD, Policy::WORLDWIDE, &mut list);
     let chs: &'static [ScanChannel] = Box::leak(list[..n].to_vec().into_boxed_slice());
-    let sta = Station::new(STA, chs);
+    let sta = Station::new(STA, chs, Box::leak(Box::new(sex_wifi::rtw_agg::ReorderStore::new())));
     let mut air = Air { chip, mem, drv, sta, now: t, up: Vec::new(), sent: 0 };
 
     air.until(Phase::Idle);
+    air
+}
+
+#[test]
+fn scan_join_handshake_keys_and_one_frame_each_way() {
+    let mut air = bring_up();
     air.chip.scan.autorun = true;
     air.chip.scan.air = vec![AirFrame { band: 0, ch: 6, frame: beacon(), rssi: Some((0x70, 0x72)), ppdu_cnt: 1, data_rate: 0 }];
     { let Air { sta, drv, .. } = &mut air; sta.scan(drv).unwrap(); }
@@ -258,4 +264,201 @@ fn scan_join_handshake_keys_and_one_frame_each_way() {
     air.from_ap(&data_from_ap(&body, true), false);
     air.run(50);
     assert_eq!(air.sta.counts.not_decrypted, 1);
+}
+
+// ---- R10: an HE AP, QoS, block-ack sessions both ways ----
+
+fn el(out: &mut Vec<u8>, id: u8, body: &[u8]) { out.push(id); out.push(body.len() as u8); out.extend_from_slice(body); }
+fn ext(out: &mut Vec<u8>, id: u8, body: &[u8]) { out.push(255); out.push(body.len() as u8 + 1); out.push(id); out.extend_from_slice(body); }
+
+/// An HE 80 MHz AP on 5 GHz channel 36 (centre 42), open, with WMM
+/// (BE 3 / 4-10, BK 7 / 4-10, VI 2 / 3-4 TXOP 94, VO 2 / 2-3 TXOP 47) and
+/// MU EDCA (BE AIFSN 8, BK off, VI 5, VO 5, timer 255).
+fn he_ies() -> Vec<u8> {
+    let mut v = Vec::new();
+    el(&mut v, 1, &[0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c]);
+    el(&mut v, 3, &[36]);
+    let mut ht = [0u8; 26];
+    ht[..2].copy_from_slice(&0x016fu16.to_le_bytes());
+    ht[2] = 0x03 | 5 << 2;
+    ht[3] = 0xff;
+    ht[4] = 0xff;
+    ht[15] = 1;
+    el(&mut v, 45, &ht);
+    let mut op = [0u8; 22];
+    op[0] = 36;
+    op[1] = 0x05;
+    el(&mut v, 61, &op);
+    let mut vht = [0u8; 12];
+    vht[..4].copy_from_slice(&(0x2u32 | 0x10 | 0x20 | 0x800 | 1 << 16).to_le_bytes());
+    vht[4..6].copy_from_slice(&0xfffau16.to_le_bytes());
+    vht[8..10].copy_from_slice(&0xfffau16.to_le_bytes());
+    el(&mut v, 191, &vht);
+    el(&mut v, 192, &[1, 42, 0, 0xfc, 0xff]);
+    let mut he = vec![0x01, 0, 0, 0, 0, 0, 0x04, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    he.extend_from_slice(&[0xfa, 0xff, 0xfa, 0xff]);
+    ext(&mut v, 35, &he);
+    ext(&mut v, 36, &[4, 0, 0, 5, 0xfc, 0xff]);
+    ext(&mut v, 38, &[0, 8, 0xa4, 0xff, 0, 0xa4, 0xff, 5, 0x43, 0xff, 5, 0x32, 0xff]);
+    el(&mut v, 221, &[0x00, 0x50, 0xf2, 2, 1, 1, 0x80, 0, 0x03, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 94, 0, 0x62, 0x32, 47, 0]);
+    v
+}
+
+fn he_beacon() -> Vec<u8> {
+    let mut f = vec![0x80, 0x00, 0, 0];
+    f.extend_from_slice(&[0xff; 6]);
+    f.extend_from_slice(&AP);
+    f.extend_from_slice(&AP);
+    f.extend_from_slice(&[0, 0]);
+    f.extend_from_slice(&[0; 8]);
+    f.extend_from_slice(&100u16.to_le_bytes());
+    f.extend_from_slice(&0x0001u16.to_le_bytes());
+    f.push(0); f.push(SSID.len() as u8); f.extend_from_slice(SSID);
+    f.extend_from_slice(&he_ies());
+    f.extend_from_slice(&[0; 4]);
+    f
+}
+
+/// The payloads of the MAC-category firmware commands of `class` / `func`.
+fn h2c(chip: &SimChip, class: u32, func: u32) -> Vec<Vec<u8>> {
+    chip.fwcmds.iter().filter(|(_, p)| {
+        let x = u32::from_le_bytes(p[..4].try_into().unwrap());
+        (x & 3, (x >> 2) & 0x3f, (x >> 8) & 0xff) == (1, class, func)
+    }).map(|(_, p)| p[8..].to_vec()).collect()
+}
+
+fn words(p: &[u8]) -> Vec<u32> { p.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() }
+
+/// QoS data from the AP (from-DS), TID 0, normal ack, sequence number `sn`.
+fn qos_from_ap(sn: u16, payload: &[u8]) -> Vec<u8> {
+    let mut f = 0x0288u16.to_le_bytes().to_vec();
+    f.extend([0, 0]);
+    f.extend(STA); f.extend(AP); f.extend(AP);
+    f.extend((sn << 4).to_le_bytes());
+    f.extend([0, 0]);
+    f.extend([0xaa, 0xaa, 3, 0, 0, 0, 0x08, 0x00]);
+    f.extend_from_slice(payload);
+    f
+}
+
+#[test]
+fn he_join_qos_and_block_ack_both_ways() {
+    use sex_wifi_rtw::join_regs as j;
+    let mut air = bring_up();
+    air.chip.scan.autorun = true;
+    air.chip.scan.air = vec![AirFrame { band: 1, ch: 36, frame: he_beacon(), rssi: Some((0x70, 0x72)), ppdu_cnt: 1, data_rate: 0 }];
+    { let Air { sta, drv, .. } = &mut air; sta.scan(drv).unwrap(); }
+    air.until(Phase::Idle);
+    let idx = air.sta.networks().position(|n| n.bss.bssid == AP).expect("the HE AP heard");
+    { let Air { sta, drv, .. } = &mut air; sta.join(drv, idx, b"", [0; 32]).unwrap(); }
+    air.until(Phase::Authenticating);
+    // The channel mac80211 picks: 80 MHz around 42, set by SetChannel.
+    let ch = air.drv.operating_channel().unwrap();
+    assert_eq!((ch.primary_channel, ch.channel, ch.bw), (36, 42, Bw::B80));
+    assert_eq!(air.sta.conn(), Some((sex_wifi_rtw::caps::Mode::He, Bw::B80)));
+    let auth = air.next_sent();
+    assert_eq!(w::parse_auth(&auth).map(|a| a.transaction), Some(1));
+    air.from_ap(&mgmt(0x00b0, &[0, 0, 2, 0, 0, 0]), false);
+    air.until(Phase::Associating);
+
+    // The association request: ESS, listen interval 5, SSID, rates, HT, VHT, HE, WMM info.
+    let req = air.next_sent();
+    assert_eq!(&req[24..28], &[0x01, 0x00, 5, 0]);
+    let ids: Vec<(u8, u8)> = w::elements(&req[28..]).map(|(id, b)| (id, if id == 255 { b[0] } else { 0 })).collect();
+    assert_eq!(ids, vec![(0, 0), (1, 0), (45, 0), (191, 0), (255, 35), (221, 0)]);
+    let he_cap = w::elements(&req[28..]).find(|(id, _)| *id == 255).unwrap().1;
+    assert_eq!(he_cap.len(), 1 + 6 + 11 + 8, "bw_limit stays 160: both MCS/NSS pairs");
+
+    // The response with the AP's elements: WMM / MU EDCA into the chip,
+    // then the association with the agreed HE capabilities.
+    let before = air.chip.fwcmds.len();
+    let mut body = vec![0x01, 0, 0, 0, 0x01, 0xc0];
+    body.extend(he_ies());
+    air.from_ap(&mgmt(0x0010, &body), false);
+    air.until(Phase::Connected);
+    let edca: Vec<Vec<u32>> = h2c(&air.chip, 9, 0xf).iter().map(|p| words(p)).collect();
+    assert_eq!(edca, vec![
+        // conf_tx with the 20 us slot bss_conf still has: VO, VI, BE, BK.
+        vec![3 << 5, 47 << 16 | 3 << 12 | 2 << 8 | 56, 0],
+        vec![2 << 5, 94 << 16 | 4 << 12 | 3 << 8 | 56, 0],
+        vec![0, 10 << 12 | 4 << 8 | 76, 0],
+        vec![1 << 5, 10 << 12 | 4 << 8 | 156, 0],
+        // BSS_CHANGED_ERP_SLOT (5 GHz: short slot) runs rtw89_conf_tx again.
+        vec![3 << 5, 47 << 16 | 3 << 12 | 2 << 8 | 34, 0],
+        vec![2 << 5, 94 << 16 | 4 << 12 | 3 << 8 | 34, 0],
+        vec![0, 10 << 12 | 4 << 8 | 43, 0],
+        vec![1 << 5, 10 << 12 | 4 << 8 | 79, 0],
+    ]);
+    assert!(air.chip.fwcmds.len() > before + 8);
+    let reg = |a: &Air, r: u32| a.chip.regs.get(&r).copied().unwrap_or(0);
+    assert_eq!(reg(&air, j::R_AX_MUEDCA_BE_PARAM_0), 0xff00_0000 | 0xa4 << 8 | (8 * 9 + 16));
+    assert_eq!(reg(&air, j::R_AX_MUEDCA_BK_PARAM_0), 0xff00_0000 | 0xa4 << 8);
+    assert_eq!(reg(&air, j::R_AX_MUEDCA_VI_PARAM_0), 0xff00_0000 | 0x43 << 8 | (5 * 9 + 16));
+    assert_eq!(reg(&air, j::R_AX_MUEDCA_VO_PARAM_0), 0xff00_0000 | 0x32 << 8 | (5 * 9 + 16));
+    assert_eq!(reg(&air, j::R_AX_MUEDCA_EN) & 0x11, 0x11);
+    let mac_id = air.drv.vif.mac_id as u32;
+
+    // RX block ack: the AP's ADDBA request (TID 0, 64 frames, SSN 100).
+    let mut req = vec![3, 0, 7];
+    req.extend((0x0002u16 | 64 << 6).to_le_bytes());
+    req.extend([0, 0]);
+    req.extend((100u16 << 4).to_le_bytes());
+    air.from_ap(&mgmt(0x00d0, &req), false);
+    let resp = air.next_sent();
+    assert_eq!(&resp[24..], &[3, 1, 7, 0, 0, 0x03, 0x10, 0, 0, 159, 1, 0x01]);
+    air.run(20);
+    let ba: Vec<Vec<u32>> = h2c(&air.chip, 0xc, 0).iter().map(|p| words(p)).collect();
+    // The last BA CAM command: valid, INIT_REQ, TID 0, the AP's MAC id, SSN 100; entry 0, STD_EN.
+    assert_eq!(ba.last().unwrap(), &vec![1 | 1 << 1 | mac_id << 8 | 100 << 20, 1 << 8]);
+
+    // Reordering: 101 waits for 100, then both go up in order; 103 waits
+    // for 102 until the 100 ms release timeout.
+    air.up.clear();
+    // (Each step moves the clock by the station's wait, at most 10 ms.)
+    air.from_ap(&qos_from_ap(101, &[0x45, 1]), false);
+    air.run(3);
+    assert!(air.up.is_empty(), "101 held for 100: {:x?}", air.up);
+    air.from_ap(&qos_from_ap(100, &[0x45, 0]), false);
+    air.run(3);
+    assert_eq!(air.up.iter().map(|e| e[15]).collect::<Vec<_>>(), vec![0, 1]);
+    air.from_ap(&qos_from_ap(103, &[0x45, 3]), false);
+    air.run(3);
+    assert_eq!(air.up.len(), 2);
+    let t0 = air.now;
+    while air.now < t0 + 150_000 { air.run(1); }
+    assert_eq!(air.up.iter().map(|e| e[15]).collect::<Vec<_>>(), vec![0, 1, 3]);
+
+    // TX: the first QoS data frame (TID 0), then the ADDBA request.
+    let mut eth = AP.to_vec();
+    eth.extend(STA);
+    eth.extend([0x08, 0x00, 0x45, 0, 0, 20]);
+    eth.extend([0; 16]);
+    { let Air { sta, drv, chip, mem, .. } = &mut air; assert!(sta.send(drv, chip, mem, &eth)); }
+    let d = air.next_sent();
+    assert_eq!(u16::from_le_bytes([d[0], d[1]]), 0x0188);
+    assert_eq!((&d[22..24], &d[24..26]), (&[0u8, 0][..], &[0u8, 0][..]));
+    let addba = air.next_sent();
+    assert_eq!(&addba[24..], &[3, 0, 1, 0x03, 0x20, 0, 0, 0x10, 0, 159, 1, 0x01]);
+    // The AP agrees on 32 frames: the A-MPDU limit becomes 31.
+    let mut resp = vec![3, 1, 1, 0, 0];
+    resp.extend((0x0003u16 | 32 << 6).to_le_bytes());
+    resp.extend([0, 0]);
+    air.from_ap(&mgmt(0x00d0, &resp), false);
+    air.run(50);
+    assert_eq!((reg(&air, j::R_AX_AMPDU_AGG_LIMIT) >> 16) & 0xff, 31);
+    assert_eq!(air.sta.counts.tx_sessions, 1);
+    { let Air { sta, drv, chip, mem, .. } = &mut air; assert!(sta.send(drv, chip, mem, &eth)); }
+    let d = air.next_sent();
+    assert_eq!(u16::from_le_bytes([d[22], d[23]]) >> 4, 1);
+    let wd = &air.chip.tx.frames[air.sent - 1].wd;
+    assert!(u32::from_le_bytes(wd[12..16].try_into().unwrap()) & 1 << 12 != 0, "AGG_EN");
+    assert_eq!(u32::from_le_bytes(wd[36..40].try_into().unwrap()) & 0xff, 31, "MAX_AGGNUM");
+
+    // Leaving stops both sessions on the chip: the BA CAM entry freed.
+    let n = ba.len();
+    { let Air { sta, drv, chip, mem, .. } = &mut air; sta.leave(drv, chip, mem); }
+    air.run(200);
+    let ba = h2c(&air.chip, 0xc, 0);
+    assert_eq!(ba.len(), n + 1);
+    assert_eq!(words(&ba[n]), vec![mac_id << 8, 0]);
 }
