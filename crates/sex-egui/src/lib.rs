@@ -43,6 +43,36 @@ pub use run::{run_ctx, run_frames, run_ui};
 
 pub use text_edit::{NoirTextEdit, SexUiExt, TextEdit, TextMode};
 
+/// Answers to the system context menus (Ruffle) that text fields opened, as the
+/// window loop receives them: (token, answer). The field that showed the menu
+/// takes its answer on the next frame.
+static MENU_ANSWERS: std::sync::Mutex<Vec<(u32, MenuAnswer)>> = std::sync::Mutex::new(Vec::new());
+
+/// What became of a system context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAnswer {
+    /// Row `id` (1-based) was chosen.
+    Chosen(u16),
+    Dismissed,
+    /// The desktop did not show it: the field shows its own menu instead.
+    Refused,
+}
+
+/// The window loop passes a menu answer on (kept for 8 menus at most).
+pub fn menu_answer(token: u32, answer: MenuAnswer) {
+    if let Ok(mut q) = MENU_ANSWERS.lock() {
+        if q.len() >= 8 { q.remove(0); }
+        q.push((token, answer));
+    }
+}
+
+/// The answer for `token`, once.
+pub(crate) fn take_menu_answer(token: u32) -> Option<MenuAnswer> {
+    let mut q = MENU_ANSWERS.lock().ok()?;
+    let i = q.iter().position(|a| a.0 == token)?;
+    Some(q.remove(i).1)
+}
+
 fn clipboard_id() -> egui::Id {
     egui::Id::NULL.with("sex_egui::clipboard")
 }
