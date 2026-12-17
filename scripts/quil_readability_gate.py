@@ -101,8 +101,11 @@ def launcher_erased(trace,image,c,resolution):
  """
  palette,old_lines=launch.launcher_layout(trace);last=trace.rfind('[launcher.text.view]')
  if not any(p>last for p,_ in launch.rows(trace,'command_palette.close')):raise ValueError('post-action frame lacks latest actual launcher close')
- linen,labels=final_view(trace)
- if linen['text_color']!=c['launcher_foreground']:raise ValueError('unknown same-color underlying app')
+ # A desktop without BOOT Linen has no same-color list under the palette to exclude.
+ linen=labels=None
+ if '[linen.list.text]' in trace:
+  linen,labels=final_view(trace)
+  if linen['text_color']!=c['launcher_foreground']:raise ValueError('unknown same-color underlying app')
  from check_disk_persistence import ppm_rgb
  width,height,pixels=ppm_rgb(image,min_width=1,min_height=1)
  if (width,height)!=tuple(resolution):raise ValueError('wrong erasure framebuffer')
@@ -113,12 +116,14 @@ def launcher_erased(trace,image,c,resolution):
      if bits&(1<<(4-gx)):
       for dy in range(scale):
        for dx in range(scale):yield(x+(col*6+gx)*scale+dx,y+gy*scale+dy)
- columns=min(80,max(1,(linen['w']-16)//(6*linen['scale'])));limit=min(80,columns-1);allowed=set()
- underlying=list(enumerate(c['linen_headers']))+[(2+2*row,('> 'if identity==linen['selected']else'  ')+name)for identity,row,name in labels]
- for row,line in underlying:
-  shown=line[:limit]
-  if len(line)>limit and shown:shown=shown[:-1]+'~'
-  allowed.update(ink(shown,linen['x']+8,linen['y']+36+row*9*linen['scale'],linen['scale']))
+ allowed=set()
+ if linen is not None:
+  columns=min(80,max(1,(linen['w']-16)//(6*linen['scale'])));limit=min(80,columns-1)
+  underlying=list(enumerate(c['linen_headers']))+[(2+2*row,('> 'if identity==linen['selected']else'  ')+name)for identity,row,name in labels]
+  for row,line in underlying:
+   shown=line[:limit]
+   if len(line)>limit and shown:shown=shown[:-1]+'~'
+   allowed.update(ink(shown,linen['x']+8,linen['y']+36+row*9*linen['scale'],linen['scale']))
  color=c['launcher_foreground'].to_bytes(3,'big');checked=skipped=remaining=0;lines=[]
  limit=min(40,min(80,(palette['w']-16)//(6*palette['scale'])))-1
  for row,line in old_lines:
