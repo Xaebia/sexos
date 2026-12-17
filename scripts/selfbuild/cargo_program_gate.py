@@ -66,7 +66,7 @@ QUIET = 900 if os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm" else 3600
 BUILD = ("run sexbuild run cargo build --offline --release --target x86_64-sex-std --manifest-path /sexos/Cargo.toml"
          + ("" if WHOLE else " -p selfhello -p selfasm"))
 ASM_PROGRAM = "/sexos/target/x86_64-sex-std/release/selfasm"
-ASM_EXPECTED = "selfasm: inline=42 global=7 args=3"
+ASM_EXPECTED = "selfasm: inline=42 global=7 parts=21 args=3"
 NAMED_PROGRAM = "/sexos/target/x86_64-sex-std/release/selfstd"
 NAMED_EXPECTED = "selfstd: runtime=named identity=true args=3 "
 EXPECTED = "selfhello: built=1 by=1 on=1 sexos=2 args=3 macros=macro42 array=4 find=Some(6) roundtrip=true"
