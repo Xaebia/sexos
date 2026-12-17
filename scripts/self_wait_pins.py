@@ -21,6 +21,12 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:d51a2850b21e23655598c70aac239b3a6db6868c6e21fa73a9f71c6307d9ad1e'),  # x17 rollup: #1306 proof switch removal deletes yield spins from proof-only code; live observer path unchanged, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', 'f86928ea80829d09493729fad56d317ee4fd2dd94f2c81a46ec2ed73ede16a23'),  # x17 rollup: #1293 proof-profile removal; live wait loop unchanged, 2026-12-17
+
+    ('timed', 'apps/spindle/src/main.rs', '6e3f8d1cf5bfcff65c0e64540d809cb33b18c950a8b96cef63e6997a8e35896f'),  # x17 rollup: #1460 timed wait (sys_wait_self_ticks on the earliest deadline, wakes on any message) combined with #1301 switch removal, 2026-12-17
+
     ('timed', 'servers/sexnet/src/main.rs', 'de269b5bf9c9d256bc0151f41bb288f7a4a0b9086ba1af9a373e518b7e525101'),  # L13 merge: master's x9_dma_fast mod plus our mod hw_trace; no wait changed, 2026-12-12
 
     ('timed', 'servers/sexnet/src/main.rs', '05daf8b203e4de60382c2cd25d6503d58a905f89c9abd43058b6fc012e390043'),  # L13 adds mod hw_trace only; no wait changed, 2026-12-10

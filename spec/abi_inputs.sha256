@@ -146,7 +146,7 @@ bb26c87962fd27b2fadfa620f3b5292aa6e1eb0cc569cb81e44cea9c3146fdea  crates/silkbar
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-c4106119dcc52b03aa70cc1c15e97c6351e60ce233cf572a3143b11d45d39230  kernel/src/boot_memory.rs
+8c1e162af277bc8a0217699bb76d14b55d3bb051f566692430e9ccd5e4e208cc  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 
@@ -166,7 +166,7 @@ ddda6ecb6219bb1cdad31c61a5401719eaecee79c8e3e218b44034ca45a2cc8f  kernel/src/clo
 
 cf020f742459f6862a152fbed48da11da00a0b3a12c95e2f755c84ff6441be74  kernel/src/history_recovery.rs
 
-513dadc017d7610a9fd96ec3837bea658b4540c860404c178a8fd6ea86a1ad16  kernel/src/interrupts.rs
+5048f75c1a7bd3d57d6ee3351b471845b22480fef9106869091a65cdf091bfeb  kernel/src/interrupts.rs
 
 f25562e67603fc36890b49da80e63df399abc735214e9c6486594cd49f06b536  kernel/src/ipc.rs
 
@@ -180,7 +180,7 @@ cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc
 
 ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
 
-e44fef3ac8bd715f90230924317b34dbcfd79148aa4c6444bab9f98711425405  kernel/src/syscalls/mod.rs
+781e62c96ac0da13dcbafc364d3c9c267017b123d376a9f229a1cfe7c789cb5a  kernel/src/syscalls/mod.rs
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 
