@@ -77,19 +77,21 @@ def evidence(section: str) -> str:
     cloud session can read, so it carries the tools' output and the system's notes
     around the failure (window repaint lines left out)."""
     lines = section.splitlines()
-    tools = [entry for entry in lines if entry.startswith("[std.")]
+    tools = [entry for entry in lines if entry.startswith("[std.") and not entry.startswith("[std.watch")]
+    waits = [entry[:300] for entry in lines if entry.startswith("[std.watch")]
     noise = ("[spindle.view", "[shell.app.viewport]", "[spindle.fs", "[shell.spindle")
     system = [entry[:300] for entry in lines if not entry.startswith(noise)]
     # What an idle system keeps printing; a step that hangs ends in pages of it.
     idle = ("[sched.", "[scheduler.self_wait", "[silkbar.", "[clock.", "[ipc.xcore]", "[display.", "[sexinput.",
-            "[input.keyboard", "[lifecycle.focusref", "[browser.", "[spindle.")
+            "[input.keyboard", "[lifecycle.focusref", "[browser.", "[spindle.", "[sexdisplay.clock", "[std.watch")
     events = [entry for entry in system if not entry.startswith(idle)]
     # A run that started and never ended: every line that names it.
     stuck = stuck_runs(section)
     about = [entry[:300] for entry in lines if any(f"task={task} " in entry + " " for task in stuck[-3:])]
     return "\n".join(["-- tool output (last 80) --", *tools[-80:], "-- serial (first 150 of this step) --",
                       *system[:150], f"-- runs without an exit: {stuck[-3:]} (last 120 lines that name them) --",
-                      *about[-120:], "-- serial (last 250, idle lines left out) --", *events[-250:]])
+                      *about[-120:], "-- what the tools' threads wait for (last 200) --", *waits[-200:],
+                      "-- serial (last 250, idle lines left out) --", *events[-250:]])
 
 
 def stuck_runs(section: str) -> list[str]:
@@ -284,8 +286,10 @@ def main() -> None:
                 section = text()[start:]
                 exited = done.search(section)
                 now = time.monotonic()
-                if said != section.count("[std."):
-                    said, since = section.count("[std."), now
+                # The tools' own notes on long waits (sex-std `watch`) are not progress.
+                spoken = section.count("[std.") - section.count("[std.watch")
+                if said != spoken:
+                    said, since = spoken, now
                 if now - began > timeout:
                     why = f"not done after {timeout} s"
                 elif now - since > QUIET:
