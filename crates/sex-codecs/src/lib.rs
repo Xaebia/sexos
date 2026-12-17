@@ -25,6 +25,7 @@ pub mod format;
 pub mod gif;
 pub mod h264_vp9_nal;
 pub mod heic;
+pub mod hw_video_dpb;
 pub mod image;
 pub mod isobmff;
 pub mod limits;

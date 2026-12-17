@@ -9,6 +9,9 @@
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 
+#[cfg(feature = "hybrid")]
+pub mod hybrid;
+
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes256, Block};
 use sha2::{Digest, Sha256};

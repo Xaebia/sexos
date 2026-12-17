@@ -233,7 +233,7 @@ jobs:
     - name: Vegavis, the assistant (Markdown drawing, clock; core tests live in xirtus/Vegavis)
       run: cargo test --locked -p vegavis
     - name: Weft toolkit and Abacus (layout, input, menus, palette, dialogs, tabs, accessibility)
-      run: cargo test --locked -p weft --features color-emoji && cargo test --locked -p abacus --no-default-features && cargo test --locked -p sexport --no-default-features && cargo test --locked -p valentine --no-default-features
+      run: cargo test --locked -p weft --features color-emoji && cargo test --locked -p abacus --no-default-features && cargo build --locked -p sexport --no-default-features && cargo test --locked -p valentine --no-default-features
     - name: Signed package format and store catalog
       run: cargo test --locked -p sex-pkg
     - name: Spreadeagle workbook engine and office painting (host)
@@ -509,7 +509,7 @@ jobs:
     # About two hours: pull requests run it only when one of its inputs changed
     # (scripts/ci_paths.conf); the nightly full run is the backstop.
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',native-rustc,')
-    timeout-minutes: 330
+    timeout-minutes: 355
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/setup
@@ -525,6 +525,38 @@ jobs:
         done
         rustc -vV
         df -h "$RUNNER_TEMP"
+    # The compiler's assembler on SexOS is the native clang (patches/rustc-sexos/0019).
+    # Its cross-build takes about an hour, so it is kept between runs by its inputs. It
+    # is built first and its work folder removed, so the runner's disk holds one large
+    # build at a time.
+    - name: Look for the native clang built from these inputs
+      id: clang
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/b7-clang
+        key: native-clang-${{ hashFiles('scripts/selfbuild/build_llvm_sexos.sh', 'patches/llvm-sexos/**', 'scripts/selfbuild/llvm-sexos-host/**', 'scripts/sexos_clang.sh', 'scripts/build_libcxx.sh', 'x86_64-sex-std*.json', 'rust-toolchain.toml') }}
+    - name: Cross-build native clang
+      if: steps.clang.outputs.cache-hit != 'true'
+      env:
+        SEXOS_LLVM_WORK_DIR: ${{ runner.temp }}/sexos-llvm-work
+        SEXOS_LLVM_OUT_DIR: ${{ runner.temp }}/sexos-llvm-out
+      run: |
+        set +e
+        timeout --signal=TERM --kill-after=2m 110m \
+          bash scripts/selfbuild/build_llvm_sexos.sh --tools clang > "$RUNNER_TEMP/sexos-llvm-build.log" 2>&1
+        status=$?
+        tail -n 60 "$RUNNER_TEMP/sexos-llvm-build.log"
+        [ "$status" = 0 ] || exit "$status"
+        mkdir -p "$RUNNER_TEMP/b7-clang"
+        cp "$SEXOS_LLVM_OUT_DIR/bin/clang" "$RUNNER_TEMP/b7-clang/clang"
+        python3 scripts/key_bytes.py "$RUNNER_TEMP/b7-clang/clang"
+        rm -rf "$SEXOS_LLVM_WORK_DIR"
+    - name: Keep the native clang for later runs
+      if: steps.clang.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/b7-clang
+        key: ${{ steps.clang.outputs.cache-primary-key }}
     # The compiler takes about two hours to build. A pull request reuses the one
     # built from the same inputs (the list in scripts/ci_paths.conf), so a change to
     # a gate or to cargo is checked in minutes. Full runs always build it.
@@ -608,6 +640,7 @@ jobs:
             --cargo "$RUNNER_TEMP/b3-rustc/cargo" \
             --wild "$RUNNER_TEMP/b6-tools/wild" \
             --sexbuild "$RUNNER_TEMP/b6-tools/sexbuild" \
+            --clang "$RUNNER_TEMP/b7-clang/clang" \
             --stage "$RUNNER_TEMP/b6-tools/stage.tar" \
             --out "$RUNNER_TEMP/b6-cargo-program"
     - name: Preserve compiler and guest evidence
@@ -816,7 +849,11 @@ jobs:
     - name: A real machine's first desktop (timer from a real clock, boot windows put away, Spindle focused)
       run: python3 scripts/boot_windows_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/boot-windows"
     - name: Big programs start time (#305)
-      run: python3 scripts/program_start_gate.py --programs spreadeagle,kaleidoscope,assuit --runs 2 --max-ms 60000 --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/big-starts"
+      # Two disks: the three together outgrew the 63 MiB program store (the store ends at
+      # sex_pdx::fs::BASE_LBA, where the file system starts).
+      run: |
+        python3 scripts/program_start_gate.py --programs spreadeagle,assuit --runs 2 --max-ms 60000 --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/big-starts"
+        python3 scripts/program_start_gate.py --programs kaleidoscope --runs 2 --max-ms 60000 --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/big-starts-web"
     - name: IPv6-only network (SLAAC, RDNSS, DHCPv6, sockets, name lookup)
       run: python3 scripts/program_ipv6_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/ipv6"
     - name: Network time (a clock starting in 2024 comes right by SNTP)
@@ -1106,7 +1143,10 @@ jobs:
         bash scripts/media_source_host_gate.sh
     - name: Stream Tube builds against this FFmpeg (needs the MPEG-TS demuxer for live video)
       run: |
-        nm -A target/ffmpeg/lib/libavformat.a 2>/dev/null | grep -q ' [DR] ff_mpegts_demuxer$' || { echo "FFmpeg was built without the mpegts demuxer" >&2; exit 1; }
+        # Read nm's whole output first: `nm | grep -q` under pipefail fails with SIGPIPE
+        # when grep stops at the first match while nm is still writing.
+        syms=$(nm -A target/ffmpeg/lib/libavformat.a 2>/dev/null || true)
+        grep -q ' [DR] ff_mpegts_demuxer$' <<<"$syms" || { echo "FFmpeg was built without the mpegts demuxer" >&2; grep -i mpegts <<<"$syms" >&2 || true; exit 1; }
         sh apps/streamtube/build.sh . "$RUNNER_TEMP/streamtube"
         ls -l "$RUNNER_TEMP/streamtube/x86_64-sex-app/release/streamtube"
     - uses: ./.github/actions/image

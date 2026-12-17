@@ -204,18 +204,31 @@ pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
 }
 
 /// `sysconf`: the page size, the clock tick of `times`, the cores this program's
-/// threads use (musl's numbers); any other name is refused with EINVAL. dav1d asks
-/// for the cores, CPython for the tick and the page size.
+/// threads use, and the machine's physical program pages (musl's numbers); any
+/// other name is refused with EINVAL. dav1d asks for the cores, CPython for the
+/// tick and the page size, and Mesa NVK for `_SC_PHYS_PAGES`.
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
     const SC_PAGESIZE: c_int = 30;
     const SC_NPROCESSORS_CONF: c_int = 83;
     const SC_NPROCESSORS_ONLN: c_int = 84;
+    const SC_PHYS_PAGES: c_int = 85;
+    const SC_AVPHYS_PAGES: c_int = 86;
     const SC_CLK_TCK: c_int = 2;
     match name {
         SC_PAGESIZE => 4096,
         SC_CLK_TCK => 100,
         SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => pthread::cores().max(1) as core::ffi::c_long,
+        SC_PHYS_PAGES | SC_AVPHYS_PAGES => {
+            #[cfg(any(target_os = "none", target_os = "hermit"))]
+            {
+                if let Some(pages) = sex_pdx::system_stats::overview().map(|o| o.free_pages).filter(|&p| p > 0) {
+                    return pages.min(core::ffi::c_long::MAX as u64) as core::ffi::c_long;
+                }
+            }
+            set_errno(EINVAL);
+            -1
+        }
         _ => { set_errno(EINVAL); -1 }
     }
 }

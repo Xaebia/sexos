@@ -77,3 +77,18 @@ fn spotlight_right_click_permission_reply_round_trip() {
     assert_eq!(decode_reply(0), None);
     assert_eq!(decode_reply(w | (1 << 12)), None);
 }
+
+#[test]
+fn startup_network_defaults_grant_tether_and_deny_offline_apps() {
+    assert!(default_network("tether"));
+    assert!(!default_network("mesh"));
+    assert!(!default_network("jot"));
+    // Explicit override in `/system/app-permissions.cfg` still revokes tether's +net.
+    let mut table = PermissionTable::new();
+    assert!(table.set_net("tether", false));
+    let reply = program_store::loaded_with_net_override(
+        4096,
+        table.override_of("tether").and_then(|e| e.net),
+    );
+    assert_eq!(program_store::decode_reply_net_override(reply), Some(false));
+}
