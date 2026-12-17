@@ -27,3 +27,7 @@ sex-std = { path = "../../crates/sex-std" }
 png = "0.18"
 winit = "0.30"
 softbuffer = "0.4"
+
+[dev-dependencies]
+# Text strip tests need real glyphs; #1387 made sex-office shared-pool only.
+sex-font = { path = "../../crates/sex-font", features = ["bundled-fonts"] }

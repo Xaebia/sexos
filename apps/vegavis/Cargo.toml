@@ -27,3 +27,7 @@ sex-std = { path = "../../crates/sex-std" }
 
 [target.'cfg(not(target_os = "hermit"))'.dependencies]
 png = "0.18"
+
+[dev-dependencies]
+# Tests check every drawn symbol has a glyph: use the bundled faces (#1387 made the app shared-pool only).
+sex-font = { path = "../../crates/sex-font", features = ["bundled-fonts"] }

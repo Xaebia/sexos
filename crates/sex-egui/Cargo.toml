@@ -11,7 +11,8 @@ default = []
 bundled-fonts = ["sex-font/bundled-fonts"]
 
 [dependencies]
-egui = { version = "0.37.0", default-features = false }
+# Keep egui's symbol/emoji fallback: Vega Vis and others draw ✔ ✖ that Geist lacks.
+egui = { version = "0.37.0", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
 sex-font = { path = "../sex-font", default-features = false }
 sex-theme = { path = "../sex-theme" }
 sex-spell = { path = "../sex-spell" }
