@@ -46,7 +46,10 @@ impl Nhi for Hardware {
     }
 }
 
-pub struct Thunderbolt { hw: Hardware, manager: Manager, phase: Phase, asleep: bool }
+/// Idle timeout before putting an unused NHI into D3hot so TCSS/USB4 can sleep.
+const IDLE_SLEEP_US: u64 = 5_000_000;
+
+pub struct Thunderbolt { hw: Hardware, manager: Manager, phase: Phase, asleep: bool, veto: u32, idle_since: Option<u64> }
 
 fn now_us() -> u64 { sex_pdx::get_ticks() * 1000 }
 
@@ -82,7 +85,7 @@ impl Thunderbolt {
         let mut hw = Hardware { registers: bar.virtual_address, length: bar.length, pool: pool.virtual_address, pool_length: pool.length };
         let status = hw.read(regs::FW_STS);
         log!("[tb.prepared] bar_bytes={} pool={} bus={:#x} fw_sts={:#x} caps={:#x}", bar.length, pool.length, bus, status, hw.read(regs::CAPS));
-        Some(Thunderbolt { hw, manager: Manager::new(layout, now_us()), phase: Phase::Firmware, asleep: false })
+        Some(Thunderbolt { hw, manager: Manager::new(layout, now_us()), phase: Phase::Firmware, asleep: false, veto: 0, idle_since: None })
     }
 
     /// The desktop is going to sleep (true) or woke. Going down: the firmware hears
@@ -93,6 +96,7 @@ impl Thunderbolt {
     pub fn sleep(&mut self, asleep: bool) {
         if asleep == self.asleep { return; }
         self.asleep = asleep;
+        self.idle_since = None;
         if asleep {
             self.manager.unload(&mut self.hw);
             let start = now_us();
@@ -108,6 +112,7 @@ impl Thunderbolt {
             let power = sex_pdx::device::set_power(c::SLOT_THUNDERBOLT, sex_pdx::device::D0);
             self.manager = Manager::new(self.manager.layout, now_us());
             self.phase = Phase::Firmware;
+            self.veto = 0;
             log!("[tb.wake] d0={} from=d{} fw_sts={:#x}", power.is_ok() as u8, power.unwrap_or(9), self.hw.read(regs::FW_STS));
         }
     }
@@ -115,9 +120,11 @@ impl Thunderbolt {
     /// Runs the connection manager once; true if something happened.
     pub fn poll(&mut self) -> bool {
         if self.asleep { return false; }
+        let now = now_us();
         let before = (self.manager.frames_in, self.manager.frames_out);
         let manager = &mut self.manager;
-        manager.poll(&mut self.hw, now_us(), |e| match e {
+        let mut veto = self.veto;
+        manager.poll(&mut self.hw, now, |e| match e {
             Event::Ready(r) => {
                 let (major, minor) = r.nvm();
                 log!("[tb.ready] nvm={:x}.{:02x} protocol={} boot_acl={} security={}", major, minor, r.proto_version, r.boot_acl, r.security);
@@ -132,13 +139,27 @@ impl Thunderbolt {
             Event::Rejected { route } => log!("[tb.device.rejected] route={:#x} reason=topology_limit", route),
             Event::Disconnected(d) => log!("[tb.device.disconnected] route={:#x}", d.route),
             Event::Approved { route, ok } => log!("[tb.device.approved] route={:#x} ok={}", route, ok as u8),
-            Event::Veto(reason) => log!("[tb.rtd3.veto] reason={:#x}", reason),
+            Event::Veto(reason) => {
+                veto = reason;
+                log!("[tb.rtd3.veto] reason={:#x}", reason);
+            }
             Event::XDomain { connected } => log!("[tb.xdomain] connected={}", connected as u8),
             Event::Failed(f) => log!("[tb.failed] step=manager reason={:?}", f),
         });
+        self.veto = veto;
         if self.manager.phase != self.phase {
             self.phase = self.manager.phase;
             log!("[tb.phase] {:?} hops={} devices={}", self.phase, self.manager.hops, self.manager.count());
+        }
+        if self.manager.phase == Phase::Ready && self.manager.count() == 0 && self.veto == 0 {
+            let since = *self.idle_since.get_or_insert(now);
+            if now.saturating_sub(since) >= IDLE_SLEEP_US {
+                self.sleep(true);
+                log!("[sexusb.tb.idle_sleep] d3hot=1");
+                return false;
+            }
+        } else {
+            self.idle_since = None;
         }
         (self.manager.frames_in, self.manager.frames_out) != before
     }
