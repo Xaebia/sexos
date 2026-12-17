@@ -95,7 +95,7 @@ pub(crate) fn install_small_table(
     Some(())
 }
 
-pub(crate) fn table_pointer(backing: Range<u64>, address: u64, aperture: Aperture) -> Option<u64> {
+pub fn table_pointer(backing: Range<u64>, address: u64, aperture: Aperture) -> Option<u64> {
     let end = address.checked_add(PAGE)?;
     if address % PAGE != 0 || address < backing.start || end > backing.end {
         return None;

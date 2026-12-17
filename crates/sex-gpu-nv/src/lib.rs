@@ -95,6 +95,7 @@ pub mod rm;
 pub mod rm_tree;
 pub mod program_slot;
 pub mod program_vram;
+pub mod program_vas;
 pub mod reserved_pdes;
 pub mod r535_vas;
 pub mod rm_vram;
