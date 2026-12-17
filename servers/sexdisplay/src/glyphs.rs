@@ -34,9 +34,11 @@ const MAX_W: usize = 192;
 // UI scale 3 times maximum text zoom 5 needs a 90x135 cell.
 const MAX_H: usize = 144;
 
-// Holds all 95 printable glyphs at the supported 90x135 maximum cell, plus
-// ordinary UI text. Fixed service-private backing, never a thread-stack value.
-const CACHE_BYTES: usize = 2 * 1024 * 1024;
+// Holds all 95 printable glyphs at the supported 90x135 maximum cell (1.2 MB),
+// plus ordinary UI text. Fixed service-private backing, never a thread-stack
+// value. 256 KB went to the SilkBar strip cache (`strip_cache`): Display must
+// stay under service_restart's 2048 writable pages.
+const CACHE_BYTES: usize = 2 * 1024 * 1024 - 256 * 1024;
 static mut CACHE: GlyphCache<2048, CACHE_BYTES> = GlyphCache::new();
 static mut ACC: [i32; scratch_len(MAX_W, MAX_H)] = [0; scratch_len(MAX_W, MAX_H)];
 

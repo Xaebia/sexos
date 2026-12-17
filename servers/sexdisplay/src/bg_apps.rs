@@ -18,6 +18,8 @@ use crate::scene::SceneSnapshot;
 const SHELL_PD: u32 = 3;
 
 static mut RX: Receiver = Receiver::new();
+/// What the bar shows of background programs, for the strip cache's key.
+pub fn shown_state() -> sex_pdx::bg_apps::State { unsafe { (*core::ptr::addr_of!(RX)).shown } }
 
 pub fn is_open() -> bool {
     unsafe { (*core::ptr::addr_of!(RX)).shown.overlay != OverlayKind::None }
