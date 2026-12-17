@@ -928,6 +928,7 @@ dependencies = [
 name = "cabaret-proto"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "libm",
  "sha2 0.10.9",
 ]
@@ -4971,6 +4972,7 @@ dependencies = [
 name = "leeloo-keychain"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "chacha20poly1305",
  "hmac 0.12.1",
  "sha2 0.10.9",
@@ -5171,6 +5173,7 @@ dependencies = [
 name = "loom-remote"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "hmac 0.12.1",
  "sex-http",
  "sex-ssh",
@@ -6552,6 +6555,7 @@ dependencies = [
 name = "polyamour"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "crc32fast",
  "png 0.18.1",
  "polyamour-wasm",
@@ -7802,6 +7806,7 @@ dependencies = [
 name = "sex-cobrowse"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "crc32fast",
  "miniz_oxide 0.9.1",
  "serde_json",
@@ -7903,6 +7908,9 @@ dependencies = [
 [[package]]
 name = "sex-dav"
 version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+]
 
 [[package]]
 name = "sex-debrid"
@@ -8018,6 +8026,7 @@ dependencies = [
 name = "sex-fetch"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "psl",
  "zune-inflate",
 ]
@@ -8189,6 +8198,7 @@ version = "0.1.0"
 name = "sex-js"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "serde_json",
  "sex-app",
  "sex-fetch",
@@ -8306,6 +8316,7 @@ dependencies = [
 name = "sex-mail"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "leeloo-keychain",
 ]
 
@@ -8576,6 +8587,7 @@ name = "sex-ssh"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "base64 0.23.1",
  "ed25519-compact",
  "ml-kem",
  "p256",
@@ -8652,6 +8664,7 @@ dependencies = [
 name = "sex-torrent"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "crypto-bigint",
  "sex-disk",
  "sex-episodes",
@@ -8712,6 +8725,7 @@ dependencies = [
 name = "sex-vt"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "crc32fast",
  "miniz_oxide 0.8.9",
  "regex-automata",
@@ -8735,6 +8749,7 @@ dependencies = [
 name = "sex-web"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "crc32fast",
  "libm",
  "serde_json",
