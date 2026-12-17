@@ -61,6 +61,10 @@ fn keep(m: &PdxMessage) {
     s.kept[(s.head + s.count) % KEPT] =
         Message { type_id: m.type_id, caller_pd: u64::from(m.caller_pd), args: [m.arg0, m.arg1, m.arg2] };
     s.count += 1;
+    // A program with a sex_app window reads its events from the sex_app
+    // mailbox. Without this, every Shell event (close, keys, resize) that
+    // arrives while a GPU call waits for its reply is lost to the window.
+    sex_app::mailbox::put(*m);
 }
 
 /// # Safety
