@@ -46,7 +46,9 @@
 # power-off; tests/ps.rs), BT coexistence on the host side (the coex host
 # commands byte for byte, the policy each WL / BT state picks, the
 # scoreboard, the C2H events, the notifications where Linux makes them;
-# tests/coex.rs), the register
+# tests/coex.rs), the driver object over all of it (probe, bring-up, scan,
+# join, keys, frames, the 2 s track with the RX DCK re-run, IPS; tests/driver.rs),
+# the register
 # names of all of it compared with the pinned Linux headers and the
 # calibration tables with their pinned source when those can be fetched.
 # No radio here: the chip itself is only proven on the ASUS TUF A14.
@@ -84,4 +86,6 @@ case "$rc" in
   *) echo "[gate.wifi.rtw] FAIL dm_regs.rs, rfk_regs.rs, hostif_regs.rs, channel_regs.rs, txpwr_regs.rs, tssi_dpk_regs.rs, scan_regs.rs, tx_regs.rs, join_regs.rs, ra_regs.rs, track_regs.rs, ps_regs.rs or coex_regs.rs differs from the Linux headers" >&2; exit 1 ;;
 esac
 cargo test -p sex-wifi-rtw --locked -- --nocapture
+# The station above it with the supplicant, end to end (sex-wifi, GPL-3.0-only).
+cargo test -p sex-wifi --locked --test rtw_end_to_end
 echo "[gate.wifi.rtw.result] PASS scope=driver_core_host_not_radio"

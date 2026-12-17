@@ -412,3 +412,37 @@ fn rx_dck_that_never_reports_done_is_polled_like_linux_then_passed() {
     assert_eq!(*ops.last().unwrap(), w(1, 0x05, 0xfffff, 0x54321));
     assert!(f.done());
 }
+
+/// `_rx_dck(.., retry_limit)` as `rtw8852c_rx_dck_track` runs it (20 tries):
+/// a path whose re-check (`_rx_dck_rek_check`) keeps failing is calibrated
+/// again until the last try, which goes to the recovery without a check; a
+/// path that passes the check is calibrated once and not recovered.
+#[test]
+fn rx_dck_retries_until_the_check_passes_or_the_limit() {
+    let mut c = chip();
+    // Path A: even entry 0xc 20 away from its base 0x0: the check fails every time.
+    c.rx_dck_tia.insert((0, 0x0), (40, 40));
+    c.rx_dck_tia.insert((0, 0xc), (60, 40));
+    // Path B: everything reads 0: passes at once.
+    let mut f = Rfk::rx_dck_retry([0x22, 0x30], Rfk::new([0; 2]).state, 20);
+    let r = run(&mut f, &mut c);
+    let ops = rf_ops(&c, 0);
+    let toggles = |p: u8| ops.iter().filter(|op| **op == w(p, 0x92, 0x1, 1)).count();
+    assert_eq!((toggles(0), toggles(1)), (20, 1));
+    assert_eq!(f.state.rx_dck_rek, 19, "19 failed checks on path A, none on B");
+    // The recovery runs only after A's last try: one rewrite word for 0xc,
+    // and B's table (all 0) is left alone.
+    assert_eq!(ops.iter().filter(|op| op.2 == 0x3f && op.1 == 0).count(), 2);
+    assert_eq!(ops.iter().filter(|op| op.2 == 0x3f && op.1 == 1).count(), 0);
+    assert_eq!(f.state.rx_dck_thermal, [0x22, 0x30]);
+    assert!(f.done() && r.now > 0);
+
+    // With one try (the channel calibrations) the check is never read.
+    let mut c2 = chip();
+    c2.rx_dck_tia.insert((0, 0x0), (40, 40));
+    c2.rx_dck_tia.insert((0, 0xc), (60, 40));
+    let mut f = Rfk::rx_dck([0; 2], Rfk::new([0; 2]).state);
+    run(&mut f, &mut c2);
+    assert_eq!(f.state.rx_dck_rek, 0);
+    assert_eq!(rf_ops(&c2, 0).iter().filter(|op| **op == w(0, 0x92, 0x1, 1)).count(), 1);
+}

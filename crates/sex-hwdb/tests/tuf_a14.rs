@@ -15,8 +15,12 @@ fn asus_tuf_a14_parts_are_named_and_owned() {
     assert_eq!((m.service, e.lease, e.slot), (Service::Display, manifest::Lease::AmdDisplay, 29));
 
     let wifi = id(0x10ec, 0xc852, 0x02, 0x80, 0);
-    assert_eq!((describe(wifi).service, describe(wifi).support), (Service::Net, Support::Planned));
+    assert_eq!((describe(wifi).service, describe(wifi).support), (Service::Net, Support::InProgress));
     assert!(advice(wifi).unwrap().contains("RTL8852CE"));
+    let (m, e) = manifest::claim(wifi).expect("the RTL8852CE is leased to sexnet");
+    assert_eq!((m.service, e.lease, e.slot), (Service::Net, manifest::Lease::Wifi, 22));
+    // Only that Realtek part: another Realtek Wi-Fi chip stays unleased.
+    assert!(manifest::claim(id(0x10ec, 0xc822, 0x02, 0x80, 0)).is_none());
 
     let acp = describe(id(0x1022, 0x15e2, 0x04, 0x80, 0));
     assert_eq!((acp.service, acp.support), (Service::Bell, Support::Planned));

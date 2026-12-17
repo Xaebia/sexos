@@ -21,6 +21,13 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '1ba406b09025c1445b2f284f0da2c889c226cd40f4f6cd840fba51ea1ca82afc'),  # merge master: adds hw_trace module next to wifi_dev/wifi_rtw; no new waits, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', 'f8b54e37b906c5ee45297b91bb8d2e1cba68e8161718a87457a4b9dca6aa0d50'),  # Realtek Wi-Fi seam merged with Dec 12 master; wait loop unchanged, 2026-12-12
+
+    ('timed', 'servers/sexnet/src/main.rs', 'cb52475baa106bb7de57ffeff12501dd5fffae9256cf4af379bc203ade60f196'),  # Realtek Wi-Fi seam (wifi_dev) merged with master; wait loop unchanged, 2026-12-10
+
+    ('timed', 'servers/sexnet/src/main.rs', '061c2d59a5c8df27c7ab27c7942eaa2b74caf99660866355d7c199c4b653138c'),  # Wi-Fi open/request go through wifi_dev (Intel first, then Realtek RTL8852CE); receive loop and two-tick envelope unchanged (R9b), 2026-12-06
     ('observer', 'crates/sex-pdx/src/app_catalog.rs', '3079d8432443bcd46212ae535e4fe5a83a13e06e435e6b170faceff6d58b3fcd'),  # program rows 17-32 (no observer change), 2026-12-08
     ('timed', 'servers/sexnet/src/main.rs', 'de269b5bf9c9d256bc0151f41bb288f7a4a0b9086ba1af9a373e518b7e525101'),  # L13 merge: master's x9_dma_fast mod plus our mod hw_trace; no wait changed, 2026-12-12
 

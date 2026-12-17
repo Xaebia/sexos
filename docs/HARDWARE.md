@@ -91,7 +91,7 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Realtek RTL8111/8168 Gigabit | `10ec:8168` | driven |  |
 | Realtek RTL8125 2.5GbE | `10ec:8125` | driven |  |
 | Realtek RTL8139 Fast Ethernet | `10ec:8139` | none |  |
-| Realtek Realtek RTL8852CE Wi-Fi 6E | `10ec:c852` | planned |  |
+| Realtek Realtek RTL8852CE Wi-Fi 6E | `10ec:c852` | in_progress |  |
 | virtio network device | `1af4:1041` | driven |  |
 | virtio network device (legacy) | `1af4:1000` | planned |  |
 
