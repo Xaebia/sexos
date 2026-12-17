@@ -119,6 +119,8 @@ def check_manifests(tls, workspace, app, trust=None):
                                       'socket2': {'path': 'vendor/socket2-0.6.5'},
                                       'tokio': {'path': 'vendor/tokio-1.54.1'},
                                       # Rust command-line ports (lane L20): no TLS.
+                                      'tempfile': {'path': 'vendor/tempfile-3.27.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
                                       'memmap2': {'path': 'vendor/memmap2-0.9.12'},
                                       # Rust command-line ports (lane L20): no TLS.
                                       'io-close': {'path': 'vendor/io-close-0.3.7'},

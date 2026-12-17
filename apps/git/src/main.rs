@@ -21,6 +21,7 @@ use sex_std as _;
 
 mod commands;
 
+use std::error::Error as _;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -29,6 +30,12 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("fatal: {e}");
+            // The causes too, so a failure on SexOS says which step refused.
+            let mut cause = e.source();
+            while let Some(c) = cause {
+                eprintln!("  caused by: {c}");
+                cause = c.source();
+            }
             ExitCode::from(128)
         }
     }

@@ -542,6 +542,8 @@ tar = { path = "vendor/tar-0.4.46" }
 socket2 = { path = "vendor/socket2-0.6.5" }
 # tokio net on std's Hermit target: hermit treated like WASI where tokio has no Unix fd API (vendor/tokio-1.54.1, `SexOS:` marks).
 tokio = { path = "vendor/tokio-1.54.1" }
+# git (L20): tempfile on std's Hermit target with plain std::fs (vendor/tempfile-3.27.0/SEXOS_CHANGES.md).
+tempfile = { path = "vendor/tempfile-3.27.0" }
 # git (L20): memmap2 maps by copying on std's Hermit target instead of failing (vendor/memmap2-0.9.12/SEXOS_CHANGES.md).
 memmap2 = { path = "vendor/memmap2-0.9.12" }
 # git (L20): io-close closes files on std's Hermit target (marked SexOS:).
