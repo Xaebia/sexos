@@ -56,6 +56,9 @@ fn step(next: fn(&State, update::Slot) -> Option<State>, what: &str) {
     let ok = sys.read_menu(&mut disk).and_then(|m| restate(&m, &new)).and_then(|m| sys.write_menu(&mut disk, &m)).is_ok()
         && DiskFs::diskfs_block_sync() == 0;
     sex_pdx::serial_record!("[files.update.{}] slot={:?} trial={:?} version={} default_entry={} ok={}", what, slot, new.trial, new.version, new.default_entry(), ok as u8);
+    if what == "healthy" && ok && (new.version != st.version || st.trial != update::Trial::None) {
+        crate::fs_service::clear_bin_overrides();
+    }
 }
 
 /// Tatami's Updates and About pages (`sex_pdx::facts`): the running slot and its menu
