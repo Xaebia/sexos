@@ -25,10 +25,13 @@ const TETHER_GIVE_UP_TICKS: u64 = 60_000;
 pub(super) unsafe fn initialize() {
     sex_pdx::serial_record!("[shell.boot.quiet] desktop={} restarts={}",
         sex_pdx::display_boot::quiet_desktop() as u8, sex_pdx::crash_log::restarts());
-    // Spindle (and with it the saved tether) and the Tether app start on every boot:
-    // after a crash-restart and with a restored session too, not only on a quiet desktop.
-    SPINDLE_PENDING = true;
-    TETHER_PENDING = true;
+    // On a physical machine Spindle (and with it the saved tether) and the Tether app
+    // start on every boot: after a crash-restart and with a restored session too.
+    // Reference VMs (the CI gates) keep their tiled desktop and open Spindle themselves.
+    if sex_pdx::display_boot::quiet_desktop() {
+        SPINDLE_PENDING = true;
+        TETHER_PENDING = true;
+    }
     if sex_pdx::display_boot::quiet_desktop() {
         for sid in [SURFACE_ID_LINEN, SURFACE_ID_QUIL] {
             if let Some(frame) = frame_for_surface(sid) {
