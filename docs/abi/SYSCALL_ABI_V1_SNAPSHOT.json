@@ -306,6 +306,285 @@
       ],
       "signature_hash": "48d483b01242b9eb837ac7669ef6193bdc1cd8f89826d104ae17495572ba8cf0"
     },
+    "gpu_abi::GpuCapHandle": {
+      "file": "crates/sex-pdx/src/gpu_abi.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "slot",
+          "u32"
+        ],
+        [
+          "generation",
+          "u16"
+        ],
+        [
+          "flags",
+          "u16"
+        ]
+      ],
+      "signature_hash": "2326c4bbac447ef6ba8e9f71db700671c4d1a815f6a2bdf78b440258d6d54e0f"
+    },
+    "gpu_abi::GpuSurfaceDesc": {
+      "file": "crates/sex-pdx/src/gpu_abi.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "handle",
+          "GpuCapHandle"
+        ],
+        [
+          "width",
+          "u32"
+        ],
+        [
+          "height",
+          "u32"
+        ],
+        [
+          "stride_bytes",
+          "u32"
+        ],
+        [
+          "format",
+          "PixelFormat"
+        ],
+        [
+          "modifier",
+          "u64"
+        ],
+        [
+          "acquire_fence",
+          "SyncFence"
+        ],
+        [
+          "release_fence",
+          "SyncFence"
+        ]
+      ],
+      "signature_hash": "d9af68caacda5887ee6d51cc5cab04980ef8e673a4ae85394bcfe66748732b3b"
+    },
+    "gpu_abi::SyncFence": {
+      "file": "crates/sex-pdx/src/gpu_abi.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "fence_id",
+          "u64"
+        ],
+        [
+          "timeline_value",
+          "u64"
+        ],
+        [
+          "domain",
+          "GpuEngineDomain"
+        ],
+        [
+          "state",
+          "SyncFenceState"
+        ]
+      ],
+      "signature_hash": "541f94309b7a0069439a721ac8d17479f3feb3be2e62aabf4997c89e4d20b80c"
+    },
+    "nvidia_desktop_strip::Frame": {
+      "file": "crates/sex-pdx/src/nvidia_desktop_strip.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "generation",
+          "u64"
+        ],
+        [
+          "qualification_hash",
+          "u64"
+        ],
+        [
+          "capture_ticks",
+          "u64"
+        ],
+        [
+          "published_ticks",
+          "u64"
+        ],
+        [
+          "retained_strips",
+          "u32"
+        ]
+      ],
+      "signature_hash": "549b52547e53891cde8ddb4c541f79022aa3cb53f51a039fe1c9d16e2c198804"
+    },
+    "nvk_ring::Record": {
+      "file": "crates/sex-pdx/src/nvk_ring.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "op",
+          "u32"
+        ],
+        [
+          "flags",
+          "u32"
+        ],
+        [
+          "w",
+          "[u64; 7]"
+        ]
+      ],
+      "signature_hash": "cb28a2323d377ae6c80adab3cabaa408ade9e81fcc1971a1dfdd724cbc2b3640"
+    },
+    "nvk_ring::Ring": {
+      "file": "crates/sex-pdx/src/nvk_ring.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "tail",
+          "u32"
+        ],
+        [
+          "reserved",
+          "[u32; 15]"
+        ],
+        [
+          "records",
+          "[Record; RECORDS]"
+        ]
+      ],
+      "signature_hash": "7dc7a5cf01e18e6516c28a0be6dfe3f510cd6576a91ce7149eb8fd436e21fe30"
+    },
+    "nvk_ring::Status": {
+      "file": "crates/sex-pdx/src/nvk_ring.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "magic",
+          "u32"
+        ],
+        [
+          "version",
+          "u32"
+        ],
+        [
+          "epoch",
+          "u64"
+        ],
+        [
+          "context",
+          "u64"
+        ],
+        [
+          "head",
+          "u32"
+        ],
+        [
+          "awake",
+          "u32"
+        ],
+        [
+          "completed",
+          "u64"
+        ],
+        [
+          "lost",
+          "u32"
+        ],
+        [
+          "reserved",
+          "u32"
+        ],
+        [
+          "release_va",
+          "u64"
+        ]
+      ],
+      "signature_hash": "09efaaddedb05136956a107be2e2d5c3832acce688fabbe27606eaf2a407e63d"
+    },
+    "pku_callgate::GateHandle": {
+      "file": "crates/sex-pdx/src/pku_callgate.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "slot",
+          "u16"
+        ],
+        [
+          "generation",
+          "u32"
+        ]
+      ],
+      "signature_hash": "aced07ff47b95eae99a78407205e289a981158f3be7227e550a1d5c43744cafb"
+    },
+    "pku_callgate::PkuCallGateDescriptor": {
+      "file": "crates/sex-pdx/src/pku_callgate.rs",
+      "repr": "repr(C, align(64))",
+      "fields": [
+        [
+          "gate_id",
+          "u32"
+        ],
+        [
+          "generation",
+          "u32"
+        ],
+        [
+          "caller_domain",
+          "u32"
+        ],
+        [
+          "target_domain",
+          "u32"
+        ],
+        [
+          "entry_addr",
+          "u64"
+        ],
+        [
+          "trampoline_addr",
+          "u64"
+        ],
+        [
+          "caller_pkru",
+          "u32"
+        ],
+        [
+          "target_pkru",
+          "u32"
+        ],
+        [
+          "target_pku_key",
+          "u8"
+        ],
+        [
+          "caller_pku_key",
+          "u8"
+        ],
+        [
+          "state",
+          "u8"
+        ],
+        [
+          "flags",
+          "u8"
+        ],
+        [
+          "expected_cycles",
+          "u16"
+        ],
+        [
+          "trampoline_slot",
+          "u16"
+        ],
+        [
+          "call_count",
+          "u64"
+        ],
+        [
+          "reserved",
+          "[u8; 8]"
+        ]
+      ],
+      "signature_hash": "a2edcd0c35c23f05874fdb16cdb4deea82b3f8cbd7d8d75369901e5ae705c4f6"
+    },
     "restricted_helper_journal::Journal": {
       "file": "crates/sex-pdx/src/restricted_helper_journal.rs",
       "repr": "repr(C, align(4096))",
