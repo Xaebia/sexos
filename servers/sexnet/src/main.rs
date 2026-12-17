@@ -5403,7 +5403,6 @@ pub extern "C" fn _start() -> ! {
     let mut timed_waits=0u64;
     let mut net_irq=irq_wait::NetIrq::default();
     let mut wifi_irq=irq_wait::NetIrq::default();
-    let mut ipc_burst=0u32;
     let mut web=web::Service::new();let mut web_replies:[Option<(u32,u64)>;16]=[None;16];
     loop {
         let now=sex_pdx::get_ticks();
@@ -5704,13 +5703,10 @@ pub extern "C" fn _start() -> ! {
             // One message per device turn; no startup polling loop can starve
             // cleanup or ordinary service calls. try_listen yields when empty.
             match sex_pdx::pdx_try_listen_raw(0) {
-                Some(req) => {
-                    ipc_burst=ipc_burst.wrapping_add(1);
-                    if ipc_burst&15==0 { sex_pdx::sys_yield(); }
-                    req
-                },
+                // Yield after each message, as on master: the caller often waits on
+                // a reply or a peer that needs the core.
+                Some(req) => { sex_pdx::sys_yield(); req },
                 None => {
-                    ipc_burst=0;
                     // A full burst with frames still waiting: straight back to the
                     // ring (try-listen already yielded once), no 2-tick stall.
                     if burst_full{continue;}
@@ -5763,6 +5759,10 @@ pub extern "C" fn _start() -> ! {
                 None => { let _ = sex_pdx::sys_wait_self_ticks(100); continue; }
             }
         } else { unsafe { pdx_listen_raw(0) } };
+        // Fresh ticks for the request: the turn's `now` was read before the listen,
+        // which can block for seconds while idle. Deadlines set from the old value
+        // (web connect, DNS, jobs) started already expired: QEMU fetches timed out.
+        let now=sex_pdx::get_ticks();
         if req.type_id==sex_pdx::power::OP_DEVICE_SLEEP&&req.caller_pd==0{sex_pdx::serial_record!("[sexnet.sleep] asleep={}",req.arg0);continue;}
         if restriction.message(sex_pdx::restricted_helper_provider::Message{caller:sex_pdx::restricted_helper::Subject{pd:req.caller_pd,task:req.caller_task},opcode:req.type_id,words:[req.arg0,req.arg1,req.arg2]},&restricted::JOURNAL,&mut restricted::Kernel){restricted::publish(&restriction);continue;}
         if restricted::denied(req.caller_pd){
