@@ -1,0 +1,1481 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Native Rust Matrix Client-Server v1.11 + Federation core.
+//!
+//! Covers:
+//! - Users, devices, and Multipass SSO login (`m.login.sso` / `m.login.token` / Shibari token)
+//! - Rooms and state DAG (`m.room.create`, `m.room.member`, `m.room.power_levels`, `m.room.encryption`)
+//! - Timeline events (`m.room.message`, `m.room.member`, `m.room.encrypted`, MatrixRTC / VoIP events)
+//! - Incremental `/_matrix/client/v3/sync` with monotonic sync tokens
+//! - E2EE Olm/Megolm device keys (`/keys/upload`, `/keys/query`, `/keys/claim`)
+//! - Push notifications, typing indicators, and read receipts
+//! - Federation transaction ingestion and well-known discovery
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use shibari::{Keeper, Knot, Owner};
+
+use crate::storage::{
+    CommsStorage, DeviceKeysRecord, DeviceRecord, FederationOutboxItem, MatrixEvent, Membership,
+    PusherRecord, ReadReceipt, RoomRecord, UserRecord,
+};
+
+/// Matrix protocol error with standard `errcode` (e.g., `M_FORBIDDEN`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixError {
+    pub status: u16,
+    pub errcode: String,
+    pub error: String,
+}
+
+impl MatrixError {
+    pub fn new(status: u16, errcode: &str, error: impl Into<String>) -> Self {
+        Self {
+            status,
+            errcode: errcode.to_string(),
+            error: error.into(),
+        }
+    }
+
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new(403, "M_FORBIDDEN", msg)
+    }
+
+    pub fn unknown_token(msg: impl Into<String>) -> Self {
+        Self::new(401, "M_UNKNOWN_TOKEN", msg)
+    }
+
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self::new(404, "M_NOT_FOUND", msg)
+    }
+
+    pub fn bad_json(msg: impl Into<String>) -> Self {
+        Self::new(400, "M_BAD_JSON", msg)
+    }
+
+    pub fn user_in_use(msg: impl Into<String>) -> Self {
+        Self::new(400, "M_USER_IN_USE", msg)
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "errcode": self.errcode,
+            "error": self.error,
+        })
+    }
+}
+
+/// Matrix homeserver configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatrixConfig {
+    pub server_name: String,
+    pub public_base_url: String,
+    pub federation_enabled: bool,
+    pub server_software_name: String,
+    pub server_software_version: String,
+}
+
+impl Default for MatrixConfig {
+    fn default() -> Self {
+        Self {
+            server_name: "comms.sexos.local".to_string(),
+            public_base_url: "https://comms.sexos.local".to_string(),
+            federation_enabled: true,
+            server_software_name: "sex-comms".to_string(),
+            server_software_version: "0.1.0".to_string(),
+        }
+    }
+}
+
+/// Authenticated caller context resolved from a Bearer access token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthSession {
+    pub user_id: String,
+    pub device_id: String,
+    pub access_token: String,
+}
+
+/// Issued Multipass SSO login token (stored in Shibari RAM keeper until exchanged).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultipassSsoTicket {
+    pub login_token: String,
+    pub user_id: String,
+    pub multipass_handle: String,
+    pub expires_at_ms: u64,
+}
+
+struct PendingSso {
+    user_id: String,
+    multipass_handle: String,
+    display_name: Option<String>,
+    shibari_knot: Knot,
+    expires_at_ms: u64,
+}
+
+/// Login request body for `POST /_matrix/client/v3/login`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginRequest {
+    #[serde(rename = "type")]
+    pub login_type: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub identifier: Option<Value>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub initial_device_display_name: Option<String>,
+}
+
+/// Login response for `POST /_matrix/client/v3/login`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LoginResponse {
+    pub user_id: String,
+    pub access_token: String,
+    pub device_id: String,
+    pub home_server: String,
+    pub well_known: Value,
+}
+
+/// Room creation options (`POST /_matrix/client/v3/createRoom`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateRoomRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub room_alias_name: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub invite: Vec<String>,
+    #[serde(default)]
+    pub is_direct: bool,
+    #[serde(default)]
+    pub enable_e2ee: Option<bool>,
+    #[serde(default)]
+    pub initial_state: Vec<Value>,
+}
+
+/// E2EE `/keys/upload` request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KeysUploadRequest {
+    #[serde(default)]
+    pub device_keys: Option<DeviceKeysRecord>,
+    #[serde(default)]
+    pub one_time_keys: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub fallback_keys: BTreeMap<String, Value>,
+}
+
+/// E2EE `/keys/query` request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KeysQueryRequest {
+    #[serde(default)]
+    pub device_keys: BTreeMap<String, Vec<String>>,
+}
+
+/// E2EE `/keys/claim` request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KeysClaimRequest {
+    /// `user_id -> device_id -> algorithm` (e.g., `"signed_curve25519"`).
+    #[serde(default)]
+    pub one_time_keys: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// Federation transaction payload (`PUT /_matrix/federation/v1/send/{txnId}`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FederationTransaction {
+    pub origin: String,
+    pub origin_server_ts: u64,
+    #[serde(default)]
+    pub pdus: Vec<MatrixEvent>,
+}
+
+const SHIBARI_MATRIX_OWNER: Owner = Owner(0x4D54_5258); // "MTRX"
+
+/// Core Matrix v1.11 + Federation engine parameterized by [`CommsStorage`].
+pub struct MatrixCore<S: CommsStorage> {
+    pub config: MatrixConfig,
+    pub storage: S,
+    shibari: Keeper,
+    pending_sso: BTreeMap<String, PendingSso>,
+    /// Ephemeral typing state: `room_id -> (user_id -> expires_at_ms)`.
+    typing: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Deterministic nonce counter for tokens, IDs, and devices.
+    nonce: u64,
+}
+
+impl<S: CommsStorage> MatrixCore<S> {
+    pub fn new(config: MatrixConfig, storage: S) -> Self {
+        Self {
+            config,
+            storage,
+            shibari: Keeper::new(0x5E7C_0AA5_1122_3344, 4096),
+            pending_sso: BTreeMap::new(),
+            typing: BTreeMap::new(),
+            nonce: 1,
+        }
+    }
+
+    /// Supported Client-Server spec versions (`GET /_matrix/client/versions`).
+    pub fn client_versions(&self) -> Value {
+        json!({
+            "versions": [
+                "r0.6.1",
+                "v1.1", "v1.2", "v1.3", "v1.4", "v1.5",
+                "v1.6", "v1.7", "v1.8", "v1.9", "v1.10", "v1.11"
+            ],
+            "unstable_features": {
+                "org.matrix.msc3401": true,
+                "org.matrix.msc4143": true,
+                "org.sexos.multipass.sso": true,
+                "org.sexos.rtc.sfu": true
+            }
+        })
+    }
+
+    /// Client well-known discovery (`GET /.well-known/matrix/client`).
+    pub fn well_known_client(&self) -> Value {
+        json!({
+            "m.homeserver": {
+                "base_url": self.config.public_base_url
+            },
+            "org.matrix.msc2965.authentication": {
+                "issuer": format!("{}/_sex/multipass/v1", self.config.public_base_url)
+            },
+            "org.matrix.msc4143.rtc_foci": [
+                {
+                    "type": "sex_comms_sfu",
+                    "sfu_service_url": format!("{}/_sex/rtc/v1", self.config.public_base_url)
+                }
+            ]
+        })
+    }
+
+    /// Federation well-known discovery (`GET /.well-known/matrix/server`).
+    pub fn well_known_server(&self) -> Value {
+        json!({
+            "m.server": format!("{}:8448", self.config.server_name)
+        })
+    }
+
+    /// Supported login flows (`GET /_matrix/client/v3/login`).
+    pub fn login_flows(&self) -> Value {
+        json!({
+            "flows": [
+                {
+                    "type": "m.login.sso",
+                    "identity_providers": [
+                        {
+                            "id": "sexos-multipass",
+                            "name": "SexOS Multipass (Shibari)",
+                            "brand": "sexos.multipass"
+                        }
+                    ]
+                },
+                { "type": "m.login.token" },
+                { "type": "org.sexos.multipass.shibari" },
+                { "type": "m.login.password" }
+            ]
+        })
+    }
+
+    /// Register a local user account and mint an initial device + access token.
+    pub fn register_user(
+        &mut self,
+        localpart: &str,
+        password: Option<&str>,
+        display_name: Option<&str>,
+        multipass_handle: Option<&str>,
+        now_ms: u64,
+    ) -> Result<LoginResponse, MatrixError> {
+        let clean = sanitize_localpart(localpart);
+        if clean.is_empty() {
+            return Err(MatrixError::bad_json("invalid username"));
+        }
+        let user_id = format!("@{}:{}", clean, self.config.server_name);
+        if self.storage.get_user(&user_id).is_some() {
+            return Err(MatrixError::user_in_use("User ID already taken"));
+        }
+
+        let password_hash = password.map(|p| hash_secret(&user_id, p));
+        let user = UserRecord {
+            user_id: user_id.clone(),
+            localpart: clean,
+            display_name: display_name.map(ToString::to_string),
+            avatar_url: None,
+            multipass_handle: multipass_handle.map(ToString::to_string),
+            password_hash,
+            created_at_ms: now_ms,
+            devices: BTreeMap::new(),
+        };
+        self.storage
+            .put_user(user)
+            .map_err(|e| MatrixError::new(500, "M_UNKNOWN", e.to_string()))?;
+
+        self.issue_device_session(&user_id, None, Some("SexOS Comms"), now_ms)
+    }
+
+    /// Mint a short-lived Multipass SSO login token protected by `shibari::Keeper`.
+    ///
+    /// If the user does not exist yet on this homeserver, it is automatically provisioned
+    /// when the SSO token is exchanged via `POST /_matrix/client/v3/login`.
+    pub fn create_multipass_sso_token(
+        &mut self,
+        localpart: &str,
+        multipass_handle: &str,
+        display_name: Option<&str>,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<MultipassSsoTicket, MatrixError> {
+        let clean = sanitize_localpart(localpart);
+        if clean.is_empty() {
+            return Err(MatrixError::bad_json("invalid Multipass localpart"));
+        }
+        let user_id = format!("@{}:{}", clean, self.config.server_name);
+        let token = self.next_token("mpx_sso");
+        let knot = self
+            .shibari
+            .tie(SHIBARI_MATRIX_OWNER, "multipass-sso", token.as_bytes())
+            .map_err(|_| MatrixError::new(503, "M_LIMIT_EXCEEDED", "Shibari keeper full"))?;
+
+        let expires_at_ms = now_ms.saturating_add(ttl_ms.max(10_000));
+        self.pending_sso.insert(
+            token.clone(),
+            PendingSso {
+                user_id: user_id.clone(),
+                multipass_handle: multipass_handle.to_string(),
+                display_name: display_name.map(ToString::to_string),
+                shibari_knot: knot,
+                expires_at_ms,
+            },
+        );
+
+        Ok(MultipassSsoTicket {
+            login_token: token,
+            user_id,
+            multipass_handle: multipass_handle.to_string(),
+            expires_at_ms,
+        })
+    }
+
+    /// Authenticate via `m.login.token`, `m.login.sso`, `org.sexos.multipass.shibari`, or `m.login.password`.
+    pub fn login(&mut self, req: &LoginRequest, now_ms: u64) -> Result<LoginResponse, MatrixError> {
+        match req.login_type.as_str() {
+            "m.login.token" | "m.login.sso" | "org.sexos.multipass.shibari" => {
+                let token = req
+                    .token
+                    .as_deref()
+                    .ok_or_else(|| MatrixError::bad_json("missing login token"))?;
+                let pending = self
+                    .pending_sso
+                    .remove(token)
+                    .ok_or_else(|| MatrixError::forbidden("invalid or already-used SSO token"))?;
+
+                // Verify secret inside Shibari RAM keeper and wipe it immediately (one-time use).
+                let verified = self
+                    .shibari
+                    .with(SHIBARI_MATRIX_OWNER, pending.shibari_knot, |bytes| {
+                        bytes == token.as_bytes()
+                    })
+                    .unwrap_or(false);
+                let _ = self.shibari.untie(SHIBARI_MATRIX_OWNER, pending.shibari_knot);
+
+                if !verified || now_ms > pending.expires_at_ms {
+                    return Err(MatrixError::forbidden("Multipass SSO token expired or invalid"));
+                }
+
+                // Provision user if first SSO login.
+                if self.storage.get_user(&pending.user_id).is_none() {
+                    let localpart = pending
+                        .user_id
+                        .trim_start_matches('@')
+                        .split(':')
+                        .next()
+                        .unwrap_or("user")
+                        .to_string();
+                    let user = UserRecord {
+                        user_id: pending.user_id.clone(),
+                        localpart,
+                        display_name: pending.display_name.clone(),
+                        avatar_url: None,
+                        multipass_handle: Some(pending.multipass_handle.clone()),
+                        password_hash: None,
+                        created_at_ms: now_ms,
+                        devices: BTreeMap::new(),
+                    };
+                    self.storage
+                        .put_user(user)
+                        .map_err(|e| MatrixError::new(500, "M_UNKNOWN", e.to_string()))?;
+                }
+
+                self.issue_device_session(
+                    &pending.user_id,
+                    req.device_id.as_deref(),
+                    req.initial_device_display_name.as_deref(),
+                    now_ms,
+                )
+            }
+            "m.login.password" => {
+                let raw_user = req
+                    .user
+                    .as_deref()
+                    .or_else(|| {
+                        req.identifier
+                            .as_ref()
+                            .and_then(|v| v.get("user"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .ok_or_else(|| MatrixError::bad_json("missing user"))?;
+                let password = req
+                    .password
+                    .as_deref()
+                    .ok_or_else(|| MatrixError::bad_json("missing password"))?;
+
+                let user_id = self.normalize_user_id(raw_user);
+                let expected = self
+                    .storage
+                    .get_user(&user_id)
+                    .and_then(|u| u.password_hash.clone())
+                    .ok_or_else(|| MatrixError::forbidden("invalid credentials"))?;
+
+                if hash_secret(&user_id, password) != expected {
+                    return Err(MatrixError::forbidden("invalid credentials"));
+                }
+
+                self.issue_device_session(
+                    &user_id,
+                    req.device_id.as_deref(),
+                    req.initial_device_display_name.as_deref(),
+                    now_ms,
+                )
+            }
+            other => Err(MatrixError::bad_json(format!(
+                "unsupported login type: {other}"
+            ))),
+        }
+    }
+
+    /// Resolve a Bearer access token into an [`AuthSession`].
+    pub fn authenticate(&self, token: &str) -> Result<AuthSession, MatrixError> {
+        let (user_id, device_id) = self
+            .storage
+            .resolve_token(token)
+            .ok_or_else(|| MatrixError::unknown_token("Unrecognized access token"))?;
+        Ok(AuthSession {
+            user_id: user_id.to_string(),
+            device_id: device_id.to_string(),
+            access_token: token.to_string(),
+        })
+    }
+
+    /// Invalidate the caller's access token (`POST /_matrix/client/v3/logout`).
+    pub fn logout(&mut self, session: &AuthSession) -> Result<(), MatrixError> {
+        self.storage.remove_token(&session.access_token);
+        if let Some(user) = self.storage.get_user_mut(&session.user_id) {
+            user.devices.remove(&session.device_id);
+        }
+        Ok(())
+    }
+
+    /// Create a Matrix room with initial state DAG (`POST /_matrix/client/v3/createRoom`).
+    pub fn create_room(
+        &mut self,
+        session: &AuthSession,
+        req: &CreateRoomRequest,
+        now_ms: u64,
+    ) -> Result<String, MatrixError> {
+        let room_id = format!("!{}:{}", self.next_short_id("rm"), self.config.server_name);
+        let is_public = matches!(
+            req.visibility.as_deref().or(req.preset.as_deref()),
+            Some("public") | Some("public_chat")
+        );
+        let is_encrypted = req.enable_e2ee.unwrap_or(!is_public);
+        let canonical_alias = req
+            .room_alias_name
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(|a| format!("#{}:{}", a, self.config.server_name));
+
+        let room = RoomRecord {
+            room_id: room_id.clone(),
+            creator: session.user_id.clone(),
+            room_version: "11".to_string(),
+            name: req.name.clone(),
+            topic: req.topic.clone(),
+            canonical_alias: canonical_alias.clone(),
+            is_encrypted,
+            is_public,
+            created_at_ms: now_ms,
+            current_state: BTreeMap::new(),
+            timeline: Vec::new(),
+            members: BTreeMap::new(),
+            txn_dedup: BTreeMap::new(),
+            receipts: BTreeMap::new(),
+        };
+        self.storage
+            .put_room(room)
+            .map_err(|e| MatrixError::new(500, "M_UNKNOWN", e.to_string()))?;
+
+        if let Some(alias) = canonical_alias {
+            self.storage.set_room_alias(alias, room_id.clone());
+        }
+
+        // 1. m.room.create
+        self.append_event_internal(
+            &room_id,
+            &session.user_id,
+            "m.room.create",
+            Some(""),
+            json!({
+                "creator": session.user_id,
+                "room_version": "11"
+            }),
+            now_ms,
+            None,
+        )?;
+
+        // 2. Creator m.room.member = join
+        let display_name = self
+            .storage
+            .get_user(&session.user_id)
+            .and_then(|u| u.display_name.clone());
+        self.append_event_internal(
+            &room_id,
+            &session.user_id,
+            "m.room.member",
+            Some(&session.user_id),
+            json!({
+                "membership": "join",
+                "displayname": display_name,
+            }),
+            now_ms,
+            None,
+        )?;
+        if let Some(r) = self.storage.get_room_mut(&room_id) {
+            r.members.insert(session.user_id.clone(), Membership::Join);
+        }
+
+        // 3. m.room.power_levels
+        self.append_event_internal(
+            &room_id,
+            &session.user_id,
+            "m.room.power_levels",
+            Some(""),
+            json!({
+                "users": { &session.user_id: 100 },
+                "users_default": 0,
+                "events_default": 0,
+                "state_default": 50,
+                "ban": 50,
+                "kick": 50,
+                "invite": 0
+            }),
+            now_ms,
+            None,
+        )?;
+
+        // 4. m.room.join_rules
+        self.append_event_internal(
+            &room_id,
+            &session.user_id,
+            "m.room.join_rules",
+            Some(""),
+            json!({
+                "join_rule": if is_public { "public" } else { "invite" }
+            }),
+            now_ms,
+            None,
+        )?;
+
+        // 5. Optional m.room.name & m.room.topic
+        if let Some(name) = &req.name {
+            self.append_event_internal(
+                &room_id,
+                &session.user_id,
+                "m.room.name",
+                Some(""),
+                json!({ "name": name }),
+                now_ms,
+                None,
+            )?;
+        }
+        if let Some(topic) = &req.topic {
+            self.append_event_internal(
+                &room_id,
+                &session.user_id,
+                "m.room.topic",
+                Some(""),
+                json!({ "topic": topic }),
+                now_ms,
+                None,
+            )?;
+        }
+
+        // 6. E2EE Megolm room encryption state event
+        if is_encrypted {
+            self.append_event_internal(
+                &room_id,
+                &session.user_id,
+                "m.room.encryption",
+                Some(""),
+                json!({
+                    "algorithm": "m.megolm.v1.aes-sha2",
+                    "rotation_period_ms": 604800000u64,
+                    "rotation_period_msgs": 100u32
+                }),
+                now_ms,
+                None,
+            )?;
+        }
+
+        // 7. Invites
+        for invitee in &req.invite {
+            let _ = self.invite_user(session, &room_id, invitee, now_ms);
+        }
+
+        Ok(room_id)
+    }
+
+    /// Invite a user to a room (`POST /_matrix/client/v3/rooms/{roomId}/invite`).
+    pub fn invite_user(
+        &mut self,
+        session: &AuthSession,
+        room_id: &str,
+        invitee: &str,
+        now_ms: u64,
+    ) -> Result<String, MatrixError> {
+        self.ensure_member(room_id, &session.user_id, Membership::Join)?;
+        let target = self.normalize_user_id(invitee);
+        let ev = self.append_event_internal(
+            room_id,
+            &session.user_id,
+            "m.room.member",
+            Some(&target),
+            json!({ "membership": "invite" }),
+            now_ms,
+            None,
+        )?;
+        if let Some(r) = self.storage.get_room_mut(room_id) {
+            r.members.insert(target, Membership::Invite);
+        }
+        Ok(ev.event_id)
+    }
+
+    /// Join a room (`POST /_matrix/client/v3/rooms/{roomId}/join`).
+    pub fn join_room(
+        &mut self,
+        session: &AuthSession,
+        room_id_or_alias: &str,
+        now_ms: u64,
+    ) -> Result<String, MatrixError> {
+        let room_id = self.resolve_room_id(room_id_or_alias)?;
+        let (is_public, current_membership) = {
+            let room = self
+                .storage
+                .get_room(&room_id)
+                .ok_or_else(|| MatrixError::not_found("Room not found"))?;
+            (room.is_public, room.members.get(&session.user_id).copied())
+        };
+
+        if matches!(current_membership, Some(Membership::Ban)) {
+            return Err(MatrixError::forbidden("User is banned from this room"));
+        }
+        if !is_public && !matches!(current_membership, Some(Membership::Invite | Membership::Join))
+        {
+            return Err(MatrixError::forbidden("Room is invite-only"));
+        }
+
+        let display_name = self
+            .storage
+            .get_user(&session.user_id)
+            .and_then(|u| u.display_name.clone());
+        self.append_event_internal(
+            &room_id,
+            &session.user_id,
+            "m.room.member",
+            Some(&session.user_id),
+            json!({
+                "membership": "join",
+                "displayname": display_name,
+            }),
+            now_ms,
+            None,
+        )?;
+        if let Some(r) = self.storage.get_room_mut(&room_id) {
+            r.members.insert(session.user_id.clone(), Membership::Join);
+        }
+        Ok(room_id)
+    }
+
+    /// Leave a room (`POST /_matrix/client/v3/rooms/{roomId}/leave`).
+    pub fn leave_room(
+        &mut self,
+        session: &AuthSession,
+        room_id: &str,
+        now_ms: u64,
+    ) -> Result<(), MatrixError> {
+        let _ = self.storage.get_room(room_id).ok_or_else(|| MatrixError::not_found("Room not found"))?;
+        self.append_event_internal(
+            room_id,
+            &session.user_id,
+            "m.room.member",
+            Some(&session.user_id),
+            json!({ "membership": "leave" }),
+            now_ms,
+            None,
+        )?;
+        if let Some(r) = self.storage.get_room_mut(room_id) {
+            r.members.insert(session.user_id.clone(), Membership::Leave);
+        }
+        Ok(())
+    }
+
+    /// Send a timeline event (`PUT /_matrix/client/v3/rooms/{roomId}/send/{eventType}/{txnId}`).
+    pub fn send_event(
+        &mut self,
+        session: &AuthSession,
+        room_id: &str,
+        event_type: &str,
+        txn_id: &str,
+        content: Value,
+        now_ms: u64,
+    ) -> Result<MatrixEvent, MatrixError> {
+        self.ensure_member(room_id, &session.user_id, Membership::Join)?;
+
+        // Idempotency by (sender, txn_id)
+        if let Some(room) = self.storage.get_room(room_id) {
+            if let Some(existing_id) = room
+                .txn_dedup
+                .get(&(session.user_id.clone(), txn_id.to_string()))
+            {
+                if let Some(ev) = room.timeline.iter().find(|e| &e.event_id == existing_id) {
+                    return Ok(ev.clone());
+                }
+            }
+        }
+
+        let ev = self.append_event_internal(
+            room_id,
+            &session.user_id,
+            event_type,
+            None,
+            content,
+            now_ms,
+            Some(txn_id),
+        )?;
+        Ok(ev)
+    }
+
+    /// Send a state event (`PUT /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}`).
+    pub fn send_state_event(
+        &mut self,
+        session: &AuthSession,
+        room_id: &str,
+        event_type: &str,
+        state_key: &str,
+        content: Value,
+        now_ms: u64,
+    ) -> Result<MatrixEvent, MatrixError> {
+        self.ensure_member(room_id, &session.user_id, Membership::Join)?;
+        self.append_event_internal(
+            room_id,
+            &session.user_id,
+            event_type,
+            Some(state_key),
+            content,
+            now_ms,
+            None,
+        )
+    }
+
+    /// Fetch timeline messages (`GET /_matrix/client/v3/rooms/{roomId}/messages`).
+    pub fn get_messages(
+        &self,
+        session: &AuthSession,
+        room_id: &str,
+        limit: usize,
+    ) -> Result<Value, MatrixError> {
+        self.ensure_member(room_id, &session.user_id, Membership::Join)?;
+        let room = self
+            .storage
+            .get_room(room_id)
+            .ok_or_else(|| MatrixError::not_found("Room not found"))?;
+
+        let cap = limit.clamp(1, 200);
+        let start = room.timeline.len().saturating_sub(cap);
+        let chunk: Vec<Value> = room.timeline[start..]
+            .iter()
+            .map(event_to_client_json)
+            .collect();
+        let end_tok = format!("s{}", self.storage.current_stream_pos());
+        Ok(json!({
+            "start": format!("s{}", start),
+            "end": end_tok,
+            "chunk": chunk
+        }))
+    }
+
+    /// Incremental sync (`GET /_matrix/client/v3/sync`).
+    pub fn sync(
+        &mut self,
+        session: &AuthSession,
+        since: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Value, MatrixError> {
+        let since_pos = since
+            .and_then(|s| s.strip_prefix('s'))
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        let next_pos = self.storage.current_stream_pos();
+
+        // Prune expired typing notifications.
+        for room_typing in self.typing.values_mut() {
+            room_typing.retain(|_, exp| *exp > now_ms);
+        }
+
+        let mut join_map = serde_json::Map::new();
+        let mut invite_map = serde_json::Map::new();
+        let mut leave_map = serde_json::Map::new();
+
+        for room in self.storage.list_rooms() {
+            let Some(&membership) = room.members.get(&session.user_id) else {
+                continue;
+            };
+
+            match membership {
+                Membership::Join => {
+                    let new_events: Vec<&MatrixEvent> = room
+                        .timeline
+                        .iter()
+                        .filter(|e| e.stream_pos > since_pos)
+                        .collect();
+
+                    let mut state_events = Vec::new();
+                    let mut timeline_events = Vec::new();
+                    if since_pos == 0 {
+                        // Initial sync: include full state & timeline.
+                        for ev in &room.timeline {
+                            if ev.state_key.is_some() {
+                                state_events.push(event_to_client_json(ev));
+                            }
+                            timeline_events.push(event_to_client_json(ev));
+                        }
+                    } else {
+                        for ev in &new_events {
+                            if ev.state_key.is_some() {
+                                state_events.push(event_to_client_json(ev));
+                            }
+                            timeline_events.push(event_to_client_json(ev));
+                        }
+                    }
+
+                    // Ephemeral events: typing + read receipts
+                    let mut ephemeral_events = Vec::new();
+                    if let Some(typers) = self.typing.get(&room.room_id) {
+                        if !typers.is_empty() {
+                            let users: Vec<&String> = typers.keys().collect();
+                            ephemeral_events.push(json!({
+                                "type": "m.typing",
+                                "content": { "user_ids": users }
+                            }));
+                        }
+                    }
+                    if !room.receipts.is_empty() {
+                        let mut receipt_content = serde_json::Map::new();
+                        for r in room.receipts.values() {
+                            let entry = receipt_content
+                                .entry(r.event_id.clone())
+                                .or_insert_with(|| json!({}));
+                            if let Some(obj) = entry.as_object_mut() {
+                                let rt = obj
+                                    .entry(r.receipt_type.clone())
+                                    .or_insert_with(|| json!({}));
+                                if let Some(rt_obj) = rt.as_object_mut() {
+                                    rt_obj.insert(r.user_id.clone(), json!({ "ts": r.ts_ms }));
+                                }
+                            }
+                        }
+                        ephemeral_events.push(json!({
+                            "type": "m.receipt",
+                            "content": Value::Object(receipt_content)
+                        }));
+                    }
+
+                    if since_pos == 0 || !timeline_events.is_empty() || !ephemeral_events.is_empty()
+                    {
+                        join_map.insert(
+                            room.room_id.clone(),
+                            json!({
+                                "state": { "events": state_events },
+                                "timeline": {
+                                    "events": timeline_events,
+                                    "limited": false,
+                                    "prev_batch": format!("s{}", since_pos)
+                                },
+                                "ephemeral": { "events": ephemeral_events },
+                                "summary": {
+                                    "m.joined_member_count": room.members.values().filter(|m| **m == Membership::Join).count(),
+                                    "m.invited_member_count": room.members.values().filter(|m| **m == Membership::Invite).count()
+                                }
+                            }),
+                        );
+                    }
+                }
+                Membership::Invite => {
+                    let invite_state: Vec<Value> = room
+                        .timeline
+                        .iter()
+                        .filter(|e| e.state_key.is_some())
+                        .map(event_to_client_json)
+                        .collect();
+                    invite_map.insert(
+                        room.room_id.clone(),
+                        json!({ "invite_state": { "events": invite_state } }),
+                    );
+                }
+                Membership::Leave | Membership::Ban => {
+                    let new_events: Vec<Value> = room
+                        .timeline
+                        .iter()
+                        .filter(|e| e.stream_pos > since_pos)
+                        .map(event_to_client_json)
+                        .collect();
+                    if !new_events.is_empty() {
+                        leave_map.insert(
+                            room.room_id.clone(),
+                            json!({ "timeline": { "events": new_events } }),
+                        );
+                    }
+                }
+            }
+        }
+
+        let otk_counts = self.count_one_time_keys(&session.user_id, &session.device_id);
+
+        Ok(json!({
+            "next_batch": format!("s{}", next_pos),
+            "rooms": {
+                "join": Value::Object(join_map),
+                "invite": Value::Object(invite_map),
+                "leave": Value::Object(leave_map)
+            },
+            "presence": { "events": [] },
+            "to_device": { "events": [] },
+            "device_one_time_keys_count": otk_counts
+        }))
+    }
+
+    /// Set typing status (`PUT /_matrix/client/v3/rooms/{roomId}/typing/{userId}`).
+    pub fn set_typing(
+        &mut self,
+        session: &AuthSession,
+        room_id: &str,
+        typing: bool,
+        timeout_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), MatrixError> {
+        self.ensure_member(room_id, &session.user_id, Membership::Join)?;
+        let entry = self.typing.entry(room_id.to_string()).or_default();
+        if typing {
+            let ttl = timeout_ms.clamp(1_000, 120_000);
+            entry.insert(session.user_id.clone(), now_ms.saturating_add(ttl));
+        } else {
+            entry.remove(&session.user_id);
+        }
+        Ok(())
+    }
+
+    /// Record a read receipt (`POST /_matrix/client/v3/rooms/{roomId}/receipt/{receiptType}/{eventId}`).
+    pub fn send_receipt(
+        &mut self,
+        session: &AuthSession,
+        room_id: &str,
+        receipt_type: &str,
+        event_id: &str,
+        now_ms: u64,
+    ) -> Result<(), MatrixError> {
+        self.ensure_member(room_id, &session.user_id, Membership::Join)?;
+        let room = self
+            .storage
+            .get_room_mut(room_id)
+            .ok_or_else(|| MatrixError::not_found("Room not found"))?;
+        room.receipts.insert(
+            session.user_id.clone(),
+            ReadReceipt {
+                user_id: session.user_id.clone(),
+                event_id: event_id.to_string(),
+                receipt_type: receipt_type.to_string(),
+                ts_ms: now_ms,
+            },
+        );
+        Ok(())
+    }
+
+    /// Upload E2EE device keys and one-time keys (`POST /_matrix/client/v3/keys/upload`).
+    pub fn keys_upload(
+        &mut self,
+        session: &AuthSession,
+        req: &KeysUploadRequest,
+    ) -> Result<Value, MatrixError> {
+        if let Some(dk) = &req.device_keys {
+            if dk.user_id != session.user_id || dk.device_id != session.device_id {
+                return Err(MatrixError::forbidden(
+                    "device_keys user_id/device_id must match authenticated session",
+                ));
+            }
+        }
+        let bundle = self
+            .storage
+            .get_key_bundle_mut(&session.user_id, &session.device_id);
+        if let Some(dk) = &req.device_keys {
+            bundle.device_keys = Some(dk.clone());
+        }
+        for (k, v) in &req.one_time_keys {
+            bundle.one_time_keys.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &req.fallback_keys {
+            bundle.fallback_keys.insert(k.clone(), v.clone());
+        }
+
+        let counts = self.count_one_time_keys(&session.user_id, &session.device_id);
+        Ok(json!({ "one_time_key_counts": counts }))
+    }
+
+    /// Query E2EE device keys (`POST /_matrix/client/v3/keys/query`).
+    pub fn keys_query(&self, req: &KeysQueryRequest) -> Result<Value, MatrixError> {
+        let mut device_keys_out = serde_json::Map::new();
+        for (user_id, filter_devices) in &req.device_keys {
+            let mut user_devices = serde_json::Map::new();
+            for (device_id, bundle) in self.storage.list_user_key_bundles(user_id) {
+                if !filter_devices.is_empty() && !filter_devices.iter().any(|d| d == device_id) {
+                    continue;
+                }
+                if let Some(dk) = &bundle.device_keys {
+                    if let Ok(val) = serde_json::to_value(dk) {
+                        user_devices.insert(device_id.to_string(), val);
+                    }
+                }
+            }
+            device_keys_out.insert(user_id.clone(), Value::Object(user_devices));
+        }
+        Ok(json!({
+            "device_keys": Value::Object(device_keys_out),
+            "failures": {}
+        }))
+    }
+
+    /// Claim one-time keys for Olm session establishment (`POST /_matrix/client/v3/keys/claim`).
+    pub fn keys_claim(&mut self, req: &KeysClaimRequest) -> Result<Value, MatrixError> {
+        let mut claimed = serde_json::Map::new();
+        for (user_id, dev_map) in &req.one_time_keys {
+            let mut user_out = serde_json::Map::new();
+            for (device_id, algo) in dev_map {
+                let prefix = format!("{algo}:");
+                let bundle = self.storage.get_key_bundle_mut(user_id, device_id);
+                let matching_key = bundle
+                    .one_time_keys
+                    .keys()
+                    .find(|k| k.starts_with(&prefix))
+                    .cloned();
+
+                let mut dev_out = serde_json::Map::new();
+                if let Some(key_id) = matching_key {
+                    if let Some(val) = bundle.one_time_keys.remove(&key_id) {
+                        dev_out.insert(key_id, val);
+                    }
+                } else if let Some((fb_id, fb_val)) = bundle
+                    .fallback_keys
+                    .iter()
+                    .find(|(k, _)| k.starts_with(&prefix))
+                {
+                    dev_out.insert(fb_id.clone(), fb_val.clone());
+                }
+
+                if !dev_out.is_empty() {
+                    user_out.insert(device_id.clone(), Value::Object(dev_out));
+                }
+            }
+            if !user_out.is_empty() {
+                claimed.insert(user_id.clone(), Value::Object(user_out));
+            }
+        }
+        Ok(json!({
+            "one_time_keys": Value::Object(claimed),
+            "failures": {}
+        }))
+    }
+
+    /// Register or remove a pusher (`POST /_matrix/client/v3/pushers/set`).
+    pub fn set_pusher(
+        &mut self,
+        session: &AuthSession,
+        mut pusher: PusherRecord,
+    ) -> Result<(), MatrixError> {
+        pusher.user_id = session.user_id.clone();
+        if pusher.kind.is_empty() {
+            self.storage.remove_pusher(&session.user_id, &pusher.pushkey);
+        } else {
+            self.storage.set_pusher(pusher);
+        }
+        Ok(())
+    }
+
+    /// List pushers (`GET /_matrix/client/v3/pushers`).
+    pub fn list_pushers(&self, session: &AuthSession) -> Value {
+        let pushers: Vec<Value> = self
+            .storage
+            .list_pushers(&session.user_id)
+            .into_iter()
+            .filter_map(|p| serde_json::to_value(p).ok())
+            .collect();
+        json!({ "pushers": pushers })
+    }
+
+    /// Federation version endpoint (`GET /_matrix/federation/v1/version`).
+    pub fn federation_version(&self) -> Value {
+        json!({
+            "server": {
+                "name": self.config.server_software_name,
+                "version": self.config.server_software_version
+            }
+        })
+    }
+
+    /// Ingest an inbound Matrix Federation transaction (`PUT /_matrix/federation/v1/send/{txnId}`).
+    pub fn receive_federation_transaction(
+        &mut self,
+        txn_id: &str,
+        txn: &FederationTransaction,
+    ) -> Result<Value, MatrixError> {
+        if !self.config.federation_enabled {
+            return Err(MatrixError::forbidden("Federation disabled"));
+        }
+        let dedup_key = format!("{}:{}", txn.origin, txn_id);
+        let mut results = serde_json::Map::new();
+        if !self.storage.mark_federation_txn_seen(dedup_key) {
+            return Ok(json!({ "pdus": {} }));
+        }
+
+        for pdu in &txn.pdus {
+            if let Some(room) = self.storage.get_room_mut(&pdu.room_id) {
+                let already = room.timeline.iter().any(|e| e.event_id == pdu.event_id);
+                if !already {
+                    let mut incoming = pdu.clone();
+                    // Assign local monotonic stream_pos for local /sync visibility.
+                    let pos = self.storage.next_stream_pos();
+                    incoming.stream_pos = pos;
+                    if let Some(room_mut) = self.storage.get_room_mut(&pdu.room_id) {
+                        if let Some(sk) = &incoming.state_key {
+                            room_mut
+                                .current_state
+                                .insert((incoming.event_type.clone(), sk.clone()), incoming.event_id.clone());
+                        }
+                        room_mut.timeline.push(incoming);
+                    }
+                }
+                results.insert(pdu.event_id.clone(), json!({}));
+            } else {
+                results.insert(
+                    pdu.event_id.clone(),
+                    json!({ "error": "Unknown room on local homeserver" }),
+                );
+            }
+        }
+        Ok(json!({ "pdus": Value::Object(results) }))
+    }
+
+    /// Queue an outbound federation event to a remote server.
+    pub fn queue_federation_event(
+        &mut self,
+        destination: &str,
+        event: MatrixEvent,
+        now_ms: u64,
+    ) -> String {
+        let txn_id = self.next_short_id("ftxn");
+        self.storage.push_federation_outbox(FederationOutboxItem {
+            destination: destination.to_string(),
+            txn_id: txn_id.clone(),
+            event,
+            queued_at_ms: now_ms,
+        });
+        txn_id
+    }
+
+    // --- Internal helpers ---
+
+    fn issue_device_session(
+        &mut self,
+        user_id: &str,
+        requested_device_id: Option<&str>,
+        display_name: Option<&str>,
+        now_ms: u64,
+    ) -> Result<LoginResponse, MatrixError> {
+        let device_id = requested_device_id
+            .filter(|d| !d.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.next_short_id("DEV").to_uppercase());
+        let access_token = self.next_token("syt_sex");
+
+        let device = DeviceRecord {
+            device_id: device_id.clone(),
+            display_name: display_name.map(ToString::to_string),
+            created_at_ms: now_ms,
+            last_seen_ms: now_ms,
+            access_token: access_token.clone(),
+        };
+
+        let user = self
+            .storage
+            .get_user_mut(user_id)
+            .ok_or_else(|| MatrixError::not_found("User not found"))?;
+        user.devices.insert(device_id.clone(), device);
+        self.storage
+            .index_token(access_token.clone(), user_id.to_string(), device_id.clone());
+
+        Ok(LoginResponse {
+            user_id: user_id.to_string(),
+            access_token,
+            device_id,
+            home_server: self.config.server_name.clone(),
+            well_known: self.well_known_client(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_event_internal(
+        &mut self,
+        room_id: &str,
+        sender: &str,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: Value,
+        now_ms: u64,
+        txn_id: Option<&str>,
+    ) -> Result<MatrixEvent, MatrixError> {
+        let (prev_events, auth_events, depth) = {
+            let room = self
+                .storage
+                .get_room(room_id)
+                .ok_or_else(|| MatrixError::not_found("Room not found"))?;
+            let prev = room
+                .timeline
+                .last()
+                .map(|e| vec![e.event_id.clone()])
+                .unwrap_or_default();
+            let mut auth = Vec::new();
+            for key in [
+                ("m.room.create", ""),
+                ("m.room.power_levels", ""),
+                ("m.room.member", sender),
+            ] {
+                if let Some(eid) = room
+                    .current_state
+                    .get(&(key.0.to_string(), key.1.to_string()))
+                {
+                    auth.push(eid.clone());
+                }
+            }
+            let next_depth = room.timeline.last().map(|e| e.depth + 1).unwrap_or(1);
+            (prev, auth, next_depth)
+        };
+
+        let stream_pos = self.storage.next_stream_pos();
+        let event_id = compute_event_id(
+            room_id,
+            sender,
+            event_type,
+            state_key,
+            &content,
+            now_ms,
+            stream_pos,
+        );
+
+        let unsigned = txn_id.map(|t| json!({ "transaction_id": t }));
+        let ev = MatrixEvent {
+            event_id: event_id.clone(),
+            room_id: room_id.to_string(),
+            sender: sender.to_string(),
+            event_type: event_type.to_string(),
+            state_key: state_key.map(ToString::to_string),
+            content,
+            origin_server_ts: now_ms,
+            depth,
+            prev_events,
+            auth_events,
+            stream_pos,
+            unsigned,
+        };
+
+        let room = self
+            .storage
+            .get_room_mut(room_id)
+            .ok_or_else(|| MatrixError::not_found("Room not found"))?;
+        if let Some(sk) = state_key {
+            room.current_state
+                .insert((event_type.to_string(), sk.to_string()), event_id.clone());
+            if event_type == "m.room.name" {
+                room.name = ev
+                    .content
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+            } else if event_type == "m.room.topic" {
+                room.topic = ev
+                    .content
+                    .get("topic")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+            }
+        }
+        if let Some(tid) = txn_id {
+            room.txn_dedup
+                .insert((sender.to_string(), tid.to_string()), event_id);
+        }
+        room.timeline.push(ev.clone());
+        Ok(ev)
+    }
+
+    fn ensure_member(
+        &self,
+        room_id: &str,
+        user_id: &str,
+        required: Membership,
+    ) -> Result<(), MatrixError> {
+        let room = self
+            .storage
+            .get_room(room_id)
+            .ok_or_else(|| MatrixError::not_found("Room not found"))?;
+        match room.members.get(user_id) {
+            Some(m) if *m == required => Ok(()),
+            _ => Err(MatrixError::forbidden("User is not a member of this room")),
+        }
+    }
+
+    fn resolve_room_id(&self, room_id_or_alias: &str) -> Result<String, MatrixError> {
+        if room_id_or_alias.starts_with('#') {
+            self.storage
+                .resolve_room_alias(room_id_or_alias)
+                .map(ToString::to_string)
+                .ok_or_else(|| MatrixError::not_found("Room alias not found"))
+        } else {
+            Ok(room_id_or_alias.to_string())
+        }
+    }
+
+    fn normalize_user_id(&self, raw: &str) -> String {
+        if raw.starts_with('@') && raw.contains(':') {
+            raw.to_string()
+        } else {
+            format!(
+                "@{}:{}",
+                sanitize_localpart(raw.trim_start_matches('@')),
+                self.config.server_name
+            )
+        }
+    }
+
+    fn count_one_time_keys(&self, user_id: &str, device_id: &str) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        if let Some(bundle) = self.storage.get_key_bundle(user_id, device_id) {
+            for key_id in bundle.one_time_keys.keys() {
+                let algo = key_id.split(':').next().unwrap_or("unknown");
+                *counts.entry(algo.to_string()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    fn next_short_id(&mut self, prefix: &str) -> String {
+        let n = self.nonce;
+        self.nonce = self.nonce.wrapping_add(1);
+        let mut hasher = Sha256::new();
+        hasher.update(prefix.as_bytes());
+        hasher.update(self.config.server_name.as_bytes());
+        hasher.update(n.to_le_bytes());
+        let digest = hasher.finalize();
+        format!("{}_{}", prefix, &hex::encode(&digest[..6]))
+    }
+
+    fn next_token(&mut self, prefix: &str) -> String {
+        let n = self.nonce;
+        self.nonce = self.nonce.wrapping_add(1);
+        let mut hasher = Sha256::new();
+        hasher.update(prefix.as_bytes());
+        hasher.update(self.config.server_name.as_bytes());
+        hasher.update(n.to_le_bytes());
+        hasher.update(b":sex-comms-v1");
+        let digest = hasher.finalize();
+        format!("{}_{}", prefix, URL_SAFE_NO_PAD.encode(&digest[..24]))
+    }
+}
+
+fn sanitize_localpart(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '=' | '/'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn hash_secret(salt: &str, secret: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sex-comms-pw-v1:");
+    hasher.update(salt.as_bytes());
+    hasher.update(b":");
+    hasher.update(secret.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn compute_event_id(
+    room_id: &str,
+    sender: &str,
+    event_type: &str,
+    state_key: Option<&str>,
+    content: &Value,
+    origin_server_ts: u64,
+    stream_pos: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(room_id.as_bytes());
+    hasher.update(sender.as_bytes());
+    hasher.update(event_type.as_bytes());
+    if let Some(sk) = state_key {
+        hasher.update(sk.as_bytes());
+    }
+    hasher.update(content.to_string().as_bytes());
+    hasher.update(origin_server_ts.to_le_bytes());
+    hasher.update(stream_pos.to_le_bytes());
+    format!("${}", URL_SAFE_NO_PAD.encode(&hasher.finalize()[..24]))
+}
+
+pub fn event_to_client_json(ev: &MatrixEvent) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("event_id".to_string(), json!(ev.event_id));
+    obj.insert("room_id".to_string(), json!(ev.room_id));
+    obj.insert("sender".to_string(), json!(ev.sender));
+    obj.insert("type".to_string(), json!(ev.event_type));
+    obj.insert("content".to_string(), ev.content.clone());
+    obj.insert("origin_server_ts".to_string(), json!(ev.origin_server_ts));
+    if let Some(sk) = &ev.state_key {
+        obj.insert("state_key".to_string(), json!(sk));
+    }
+    if let Some(u) = &ev.unsigned {
+        obj.insert("unsigned".to_string(), u.clone());
+    }
+    Value::Object(obj)
+}

@@ -154,7 +154,7 @@ files=[]
 studio=root/'apps'/'splicy-studio'
 # libsys is a live workspace path dependency despite its historical parent
 # directory. Omitting it prevents a frozen build from resolving its own graph.
-for directory in ['kernel','crates','servers','apps','sex-rt','sex-src/lib/libsys','purple-scanout','sexc','.cargo','targets']:
+for directory in ['kernel','crates','servers','apps','sex-rt','sex-src/lib/libsys','purple-scanout','.cargo','targets']:
     base=root/directory
     if base.is_dir():
         files += [p for p in base.rglob('*') if p.is_file() and 'target' not in p.parts

@@ -80,6 +80,7 @@ const SET_EAPD: u32 = 0x70c;
 const SET_FORMAT: u32 = 0x2;
 const SET_AMP: u32 = 0x3;
 const P_VENDOR: u32 = 0x00;
+const P_REVISION: u32 = 0x02;
 const P_NODES: u32 = 0x04;
 const P_FUNCTION: u32 = 0x05;
 const P_WIDGET: u32 = 0x09;
@@ -494,21 +495,13 @@ impl Hda {
         let sense = self.verb(pin, GET_PIN_SENSE, 0).unwrap_or(0);
         let mut channels = 2u8;
         if sense & d::SENSE_PRESENT != 0 && sense & d::SENSE_ELD_VALID != 0 {
-            let size = (self.verb(pin, d::GET_HDMI_DIP_SIZE, 0x08).unwrap_or(0) & 0xff) as usize;
-            let mut eld = [0u8; 256];
-            let size = size.min(eld.len());
-            for (i, b) in eld[..size].iter_mut().enumerate() {
-                let v = self.verb(pin, d::GET_HDMI_ELDD, i as u32).unwrap_or(0);
-                if v & 1 << 31 == 0 { break; }
-                *b = v as u8;
-            }
-            match d::parse_eld(&eld[..size]) {
-                Some(e) => {
+            match self.read_eld(pin) {
+                Ok(e) => {
                     channels = 2.min(e.pcm_channels);
                     sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} name={} channels={} rates={:#x} dp={} plays_48k={}",
                         route.codec, pin, core::str::from_utf8(e.name()).unwrap_or("?"), e.pcm_channels, e.pcm_rates, e.displayport as u8, e.plays_48k() as u8);
                 }
-                None => sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} eld=invalid size={}", route.codec, pin, size),
+                Err(size) => sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} eld=invalid size={}", route.codec, pin, size),
             }
         } else {
             sex_pdx::serial_record!("[bell.hdmi.monitor] codec={} pin={} present={} eld_valid=0", route.codec, pin, (sense & d::SENSE_PRESENT != 0) as u8);
@@ -520,6 +513,49 @@ impl Hda {
         for b in frame { let _ = self.verb(pin, d::SET_HDMI_DIP_DATA, b as u32); }
         // Send it every frame ("best effort").
         let _ = self.verb(pin, d::SET_HDMI_DIP_XMIT, 0xc0);
+    }
+
+    /// The ELD of the monitor on `pin` of the current codec: AMD display codecs keep
+    /// none and answer vendor verbs instead (`crate::hdmi::ati_eld`); others hand
+    /// their ELD buffer over byte by byte. Err: the bytes read, when it does not parse.
+    fn read_eld(&mut self, pin: u32) -> Result<crate::hdmi::Eld, usize> {
+        use crate::hdmi as d;
+        let vendor = self.param(0, P_VENDOR);
+        if d::is_amd_display_codec(vendor) {
+            let rev3 = d::ati_rev3_or_later(vendor, self.param(0, P_REVISION));
+            let mut eld = [0u8; d::ATI_ELD_BYTES];
+            let size = d::ati_eld(rev3, |v, p| self.verb(pin, v, p), &mut eld).ok_or(0usize)?;
+            return d::parse_eld(&eld[..size]).ok_or(size);
+        }
+        let size = (self.verb(pin, d::GET_HDMI_DIP_SIZE, 0x08).unwrap_or(0) & 0xff) as usize;
+        let mut eld = [0u8; 256];
+        let size = size.min(eld.len());
+        for (i, b) in eld[..size].iter_mut().enumerate() {
+            let v = self.verb(pin, d::GET_HDMI_ELDD, i as u32).unwrap_or(0);
+            if v & 1 << 31 == 0 { break; }
+            *b = v as u8;
+        }
+        d::parse_eld(&eld[..size]).ok_or(size)
+    }
+
+    /// Output `k`'s pin sense (a monitor pin: present, ELD valid).
+    pub fn sense(&mut self, k: usize) -> u32 {
+        let Some(r) = self.routes.get(k).copied().flatten() else { return 0 };
+        let home = self.codec;
+        self.codec = r.codec;
+        let v = self.verb(r.pin, GET_PIN_SENSE, 0).unwrap_or(0);
+        self.codec = home;
+        v
+    }
+
+    /// The ELD of the monitor on output `k`, when one is there and it reads.
+    pub fn eld(&mut self, k: usize) -> Option<crate::hdmi::Eld> {
+        let r = self.routes.get(k).copied().flatten().filter(|r| r.display.is_some())?;
+        let home = self.codec;
+        self.codec = r.codec;
+        let e = self.read_eld(r.pin).ok();
+        self.codec = home;
+        e
     }
 
     fn stream(&mut self) -> Result<(), &'static str> {

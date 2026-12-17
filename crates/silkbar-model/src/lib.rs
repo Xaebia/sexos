@@ -105,6 +105,8 @@ pub const OP_SILKBAR_PING: u64 = 0xF0;
 pub const OP_SILKBAR_GET_ABI: u64 = 0xF1;
 /// Opcode: push SilkBarUpdate (unpacked across arg0/arg1/arg2).
 pub const OP_SILKBAR_UPDATE: u64 = 0xF2;
+/// Opcode: set SilkBar auto-hide mode (`arg0 = 1` collapse/autohide, `0` always visible).
+pub const OP_SILKBAR_AUTOHIDE: u64 = 0xF3;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum ModuleSlot {
@@ -985,3 +987,160 @@ pub const DEFAULT_THEME: Theme = Theme {
     chip_fill:   0x0089B4FA,
     chip_border: 0x006F86A8,
 };
+
+/// Linger duration (ms) SilkBar remains visible after the cursor leaves its area.
+pub const AUTOHIDE_LINGER_MS: u64 = 2_500;
+
+/// Pure SilkBar auto-hide state machine shared by `silk-shell` (pointer hit-testing)
+/// and `sexdisplay` (slide animation + top-strip compositing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoHideState {
+    pub enabled: bool,
+    pub revealed: bool,
+    leave_since: Option<u64>,
+}
+
+impl AutoHideState {
+    pub const fn new() -> Self {
+        Self { enabled: false, revealed: true, leave_since: None }
+    }
+
+    /// Enable or disable auto-hide. Enabling starts revealed with a fresh linger timer
+    /// so the bar smoothly collapses after [`AUTOHIDE_LINGER_MS`] unless hovered.
+    pub fn set_enabled(&mut self, enabled: bool, now_ms: u64) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        if enabled {
+            self.revealed = true;
+            self.leave_since = Some(now_ms);
+        } else {
+            self.revealed = true;
+            self.leave_since = None;
+        }
+    }
+
+    /// Advance state for pointer vertical coordinate `pointer_y` (physical px),
+    /// full SilkBar height `bar_h`, top-edge trigger band `trigger_h`, and
+    /// `keep_open` (true while any SilkBar menu, popover, tray, Spotlight, or Overview is open).
+    /// Returns `true` when `revealed` changed.
+    pub fn step(
+        &mut self,
+        now_ms: u64,
+        pointer_y: i32,
+        bar_h: i32,
+        trigger_h: i32,
+        keep_open: bool,
+    ) -> bool {
+        let prev = self.revealed;
+        if !self.enabled {
+            self.revealed = true;
+            self.leave_since = None;
+            return self.revealed != prev;
+        }
+        let trigger = trigger_h.max(2);
+        let bar = bar_h.max(trigger);
+        let in_trigger = pointer_y >= 0 && pointer_y < trigger;
+        let in_bar = pointer_y >= 0 && pointer_y < bar;
+        if keep_open || in_trigger || (self.revealed && in_bar) {
+            self.revealed = true;
+            self.leave_since = None;
+        } else if self.revealed {
+            match self.leave_since {
+                None => self.leave_since = Some(now_ms),
+                Some(t0) if now_ms.saturating_sub(t0) >= AUTOHIDE_LINGER_MS => {
+                    self.revealed = false;
+                    self.leave_since = None;
+                }
+                Some(_) => {}
+            }
+        }
+        self.revealed != prev
+    }
+
+    /// True when SilkBar should currently be shown and interactive.
+    pub const fn is_visible(&self) -> bool {
+        !self.enabled || self.revealed
+    }
+
+    /// True while counting down the post-leave linger window.
+    pub const fn is_lingering(&self) -> bool {
+        self.enabled && self.revealed && self.leave_since.is_some()
+    }
+}
+
+#[cfg(test)]
+mod autohide_tests {
+    use super::*;
+
+    #[test]
+    fn disabled_is_always_visible() {
+        let mut s = AutoHideState::new();
+        assert!(s.is_visible());
+        assert!(!s.step(10_000, 500, 28, 4, false));
+        assert!(s.is_visible());
+    }
+
+    #[test]
+    fn top_edge_hover_reveals_and_lingers_for_two_and_a_half_seconds() {
+        let mut s = AutoHideState::new();
+        s.set_enabled(true, 1_000);
+        assert!(s.is_visible());
+        // After 2.5s away from bar, collapses.
+        assert!(!s.step(3_499, 400, 28, 4, false));
+        assert!(s.is_visible());
+        assert!(s.step(3_500, 400, 28, 4, false));
+        assert!(!s.is_visible());
+
+        // Hovering inside bar area (y=12) while collapsed does NOT trigger reveal.
+        assert!(!s.step(3_600, 12, 28, 4, false));
+        assert!(!s.is_visible());
+
+        // Waving cursor to top edge (y=1) immediately reveals SilkBar.
+        assert!(s.step(4_000, 1, 28, 4, false));
+        assert!(s.is_visible());
+
+        // Staying anywhere over SilkBar (y=20) keeps it open indefinitely.
+        assert!(!s.step(20_000, 20, 28, 4, false));
+        assert!(s.is_visible());
+        assert!(!s.is_lingering());
+
+        // Leaving SilkBar space starts the 2.5s linger countdown.
+        assert!(!s.step(21_000, 120, 28, 4, false));
+        assert!(s.is_visible());
+        assert!(s.is_lingering());
+        // Still visible at +2499ms.
+        assert!(!s.step(23_499, 120, 28, 4, false));
+        assert!(s.is_visible());
+
+        // Re-entering SilkBar before timeout cancels collapse.
+        assert!(!s.step(23_400, 18, 28, 4, false));
+        assert!(s.is_visible());
+        assert!(!s.is_lingering());
+
+        // Leave again and let full 2.5s elapse -> collapses.
+        assert!(!s.step(25_000, 200, 28, 4, false));
+        assert!(s.is_visible());
+        assert!(s.step(27_500, 200, 28, 4, false));
+        assert!(!s.is_visible());
+    }
+
+    #[test]
+    fn keep_open_prevents_collapse_while_menu_or_spotlight_open() {
+        let mut s = AutoHideState::new();
+        s.set_enabled(true, 0);
+        assert!(s.step(3_000, 400, 28, 4, false));
+        assert!(!s.is_visible());
+        // Opening a menu/Spotlight reveals and holds open even when pointer is far away.
+        assert!(s.step(3_100, 400, 28, 4, true));
+        assert!(s.is_visible());
+        assert!(!s.step(10_000, 400, 28, 4, true));
+        assert!(s.is_visible());
+        // Closing menu starts fresh 2.5s linger.
+        assert!(!s.step(10_100, 400, 28, 4, false));
+        assert!(s.is_visible());
+        assert!(s.step(12_600, 400, 28, 4, false));
+        assert!(!s.is_visible());
+    }
+}
