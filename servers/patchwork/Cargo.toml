@@ -7,3 +7,6 @@ description = "Patchwork OTA feed model: tagged A/B delta manifests, anti-rollba
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }

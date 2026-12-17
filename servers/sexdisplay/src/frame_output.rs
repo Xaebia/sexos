@@ -59,7 +59,7 @@ impl Store {
     fn span_len(&self)->usize{self.layout().span_bytes() as usize/4}
     fn all_rows(&self)->Rows{Rows{first:0,end:self.layout().height()}}
     fn erase(&mut self,index:usize){
-        for offset in 0..self.span_len(){unsafe{core::ptr::write_volatile(self.pointer(index).add(offset),0);}}
+        unsafe{core::ptr::write_bytes(self.pointer(index),0,self.span_len());}
         if Some(index)!=self.front{self.behind=self.all_rows();}
     }
     pub fn prepare(&mut self,full:bool)->Option<Preparation<'_>>{
@@ -79,7 +79,9 @@ impl Store {
                 unsafe{core::ptr::copy_nonoverlapping(self.pointer(front).add(start),self.pointer(candidate).add(start),count);}
             }
             self.behind=Rows::NONE;
-            for offset in self.len()..self.span_len(){unsafe{core::ptr::write_volatile(self.pointer(candidate).add(offset),0);}}
+            if self.span_len()>self.len(){
+                unsafe{core::ptr::write_bytes(self.pointer(candidate).add(self.len()),0,self.span_len()-self.len());}
+            }
         }
         Some(Preparation{store:self,candidate,next_generation,full,committed:false,within:None})
     }
