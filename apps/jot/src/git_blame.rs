@@ -443,12 +443,7 @@ pub fn compute_gutter_diff_text(base: &str, current: &str) -> Vec<GutterMarker> 
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+    sex_pdx::fnv::fnv1a_64(bytes)
 }
 
 fn compute_edit_ops(base: &[&str], curr: &[&str]) -> Vec<EditOp> {

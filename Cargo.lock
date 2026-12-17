@@ -7916,6 +7916,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-doc"
+version = "0.1.0"
+
+[[package]]
 name = "sex-dtls"
 version = "0.1.0"
 dependencies = [

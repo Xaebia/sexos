@@ -646,11 +646,7 @@ pub fn apply_delta_bytes(
 }
 
 fn hash_window(window: &[u8]) -> usize {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in window {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let h = sex_pdx::fnv::fnv1a_64(window);
     ((h ^ (h >> 32)) as usize) & HASH_TABLE_MASK
 }
 

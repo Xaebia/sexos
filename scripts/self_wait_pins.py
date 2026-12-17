@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('observer', 'crates/sex-pdx/src/crash_log.rs', '0522929cc0bc4f84d4e83ebc329e378c557c21f0bb29a80a2cc5271e66ebf04f'),  # fnv64 now calls sex_pdx::fnv (#1390); no self-wait logic, 2026-12-17
+
     ('timed', 'servers/sexnet/src/main.rs', 'de269b5bf9c9d256bc0151f41bb288f7a4a0b9086ba1af9a373e518b7e525101'),  # L13 merge: master's x9_dma_fast mod plus our mod hw_trace; no wait changed, 2026-12-12
 
     ('timed', 'servers/sexnet/src/main.rs', '05daf8b203e4de60382c2cd25d6503d58a905f89c9abd43058b6fc012e390043'),  # L13 adds mod hw_trace only; no wait changed, 2026-12-10

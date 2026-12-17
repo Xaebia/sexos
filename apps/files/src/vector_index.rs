@@ -242,11 +242,7 @@ impl QuantizedVec {
 
 #[inline]
 fn fnv1a_hash(domain: u64, bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ domain;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
+    let h = sex_pdx::fnv::fnv1a_64_extend(sex_pdx::fnv::FNV1A_OFFSET_BASIS ^ domain, bytes);
     splitmix64(h)
 }
 
