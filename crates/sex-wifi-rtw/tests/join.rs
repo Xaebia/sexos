@@ -264,13 +264,23 @@ const RA: (u8, u8) = (1, 0);
 
 /// Runs the operation started on `jn` to its end; counts `RfkChannel` asks.
 fn drive(rig: &mut Rig, jn: &mut Join) -> (Outcome, u32, u64) {
-    let (mut rfk, start) = (0, rig.now);
+    let (o, rfk, t, _) = drive_log(rig, jn);
+    (o, rfk, t)
+}
+
+/// `drive`, with the order of the caller's steps ("rfk" and the coex
+/// notices).
+fn drive_log(rig: &mut Rig, jn: &mut Join) -> (Outcome, u32, u64, Vec<String>) {
+    let (mut rfk, start, mut log) = (0, rig.now, Vec::new());
     for _ in 0..100_000 {
+        let h2c_before = rig.chip.fwcmds.len();
         let step = jn.advance(&mut rig.chip, &mut rig.mem, &mut rig.link, &mut rig.buf, rig.now, |_| {}).unwrap();
+        for _ in h2c_before..rig.chip.fwcmds.len() { log.push("h2c".to_string()); }
         match step {
             Step::More { wait_us } => rig.now += wait_us as u64,
-            Step::RfkChannel => { rfk += 1; jn.rfk_done(); }
-            Step::Done(o) => { return (o, rfk, rig.now - start); }
+            Step::RfkChannel => { rfk += 1; log.push("rfk".into()); jn.rfk_done(); }
+            Step::Btc(n) => { log.push(format!("{n:?}")); jn.btc_done(); }
+            Step::Done(o) => { return (o, rfk, rig.now - start, log); }
         }
     }
     panic!("operation never ended");
@@ -613,4 +623,32 @@ fn rate_adaptation_update_and_report() {
     jn.advance(&mut rig.chip, &mut rig.mem, &mut rig.link, &mut rig.buf, rig.now, |_| {}).unwrap();
     let r = jn.ra_report.unwrap();
     assert_eq!((r.rate, r.bit_rate), (ra::Rate::He { mcs: 11, nss: 2, he_gi: 0 }, 12009));
+}
+
+#[test]
+fn coex_role_notices_where_linux_makes_them() {
+    // rtw89_core_sta_link_add: CONN_START before the channel calibrations;
+    // rtw89_vif_type_mapping .. rtw89_fw_h2c_ra (ER capability): CONN_END
+    // after the RA command, before the templates; sta_link_remove: DIS_CONN.
+    let mut rig = rig();
+    let fw = FwFeatures::rtl8852c(0, 27, 128, 0);
+    let mut jn = Join::new(Vif::station(MAC), Band::G5, 2, fw, ChipState::initial(0)).unwrap();
+    jn.set_bss(bss());
+    jn.bssid_changed(AP).unwrap();
+    drive(&mut rig, &mut jn);
+    jn.sta_add(he_sta()).unwrap();
+    assert_eq!(drive_log(&mut rig, &mut jn).3, ["Role(ConnStart)", "rfk"]);
+    jn.sta_assoc().unwrap();
+    let log = drive_log(&mut rig, &mut jn).3;
+    let at = log.iter().position(|s| s == "Role(ConnEnd)").unwrap();
+    // CCTL, JOIN, ADDR_CAM, RA before; three templates and the general
+    // packet and the beacon filter after.
+    assert_eq!(log[..at].iter().filter(|s| *s == "h2c").count(), 4);
+    assert_eq!(log[at + 1..].iter().filter(|s| *s == "h2c").count(), 5);
+    jn.sta_disassoc().unwrap();
+    drive(&mut rig, &mut jn);
+    jn.sta_disconnect().unwrap();
+    assert!(!drive_log(&mut rig, &mut jn).3.iter().any(|s| s.starts_with("Role")));
+    jn.sta_remove().unwrap();
+    assert_eq!(drive_log(&mut rig, &mut jn).3, ["Role(DisConn)"]);
 }

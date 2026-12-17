@@ -356,6 +356,7 @@ fn rig() -> Rig {
         match step {
             start::Step::More { wait_us } => rig.now += wait_us.max(1) as u64,
             start::Step::Done => break,
+            start::Step::Btc(_) => rig.start.btc_done(),
         }
     }
     rig.state = Some(ChannelState::new(rig.start.dm().rfk().state));
@@ -381,6 +382,9 @@ struct Seen {
     restored: Vec<(Chan, Band)>,
     outcome: Option<Outcome>,
     steps: u32,
+    /// The coex notices: the notice, the commands sent before it, and
+    /// whether TSF updates were on.
+    btc: Vec<(sex_wifi_rtw::coex::Notice, usize, bool)>,
 }
 
 /// Drives a scan to its end; `abort_after` steps into the run, asks for an
@@ -404,6 +408,11 @@ fn run(rig: &mut Rig, sc: &mut HwScan<'_>, abort_after: Option<u32>) -> Seen {
                 rig.state.as_mut().unwrap().band = Some(last);
                 set_channel(rig, ch);
                 sc.channel_restored();
+            }
+            Step::Btc(n) => {
+                let tsf = rig.chip.reg(h::R_AX_PORT_CFG_P0) & h::B_AX_TSF_UDT_EN != 0;
+                seen.btc.push((n, rig.chip.fwcmds.len(), tsf));
+                sc.btc_done();
             }
             Step::Done(o) => { seen.outcome = Some(o); return seen; }
         }
@@ -466,6 +475,13 @@ fn full_scan_with_6ghz_psc_surfaces_beacons_and_restores() {
     assert_eq!(tail[0], (0x6, 0x0));
     assert_eq!(&tail[1..], &[po; 6]);
     assert_eq!(sc.report.templates, 6);
+    // Coex: told of the scan once TSF updates are off and before the scan
+    // address goes into the CAM; of its end after the address CAM is back,
+    // with TSF updates still off.
+    use sex_wifi_rtw::coex::Notice;
+    let btc: Vec<_> = seen.btc.iter().map(|(n, at, tsf)| (*n, at - cmd0, *tsf)).collect();
+    assert_eq!(btc[0], (Notice::ScanStart(Band::G2), 6, false));
+    assert_eq!(btc[1], (Notice::ScanFinish, got.len() - 6, false));
     assert_eq!(sc.report.batches, 1);
     assert!(rig.chip.scan.templates.is_empty(), "every template deleted");
     assert_eq!(sc.chip.pkt_offload, [0; 8], "every id released");

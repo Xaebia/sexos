@@ -28,7 +28,7 @@ permissions:
 jobs:
   tick:
     if: github.repository == 'xirtus/sexos-surculus' && vars.FORK_GATE != 'off'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4

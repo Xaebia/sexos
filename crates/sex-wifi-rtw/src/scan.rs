@@ -691,6 +691,9 @@ pub enum Step {
     /// its `ChannelState::band` set to `HwScan::band_before_restore()`,
     /// then call `HwScan::channel_restored` and go on.
     SetChannel(Chan),
+    /// A coex notification (`coex::Notice::ScanStart` / `ScanFinish`):
+    /// hand it to `coex::Coex`, drain that, then call `HwScan::btc_done`.
+    Btc(crate::coex::Notice),
     Done(Outcome),
 }
 
@@ -750,6 +753,9 @@ enum Phase {
     /// 0 or 1; `del` while the failed one is being deleted.
     Probe { item: u8, attempt: u8, id: Option<u8>, del: bool },
     Prepare,
+    /// rtw89_btc_ntfy_scan_start is out; then the rest of the start.
+    BtcStart,
+    PrepareRest,
     Cam,
     AddList,
     Start,
@@ -758,6 +764,9 @@ enum Phase {
     Restore,
     WaitRestore,
     Finish,
+    /// rtw89_btc_ntfy_scan_finish is out; then the rest of the completion.
+    BtcFinish,
+    FinishRest,
     /// Deleting the templates: `item` as in `Probe`, `done` once the
     /// outcome is known.
     Cleanup { item: u8 },
@@ -876,6 +885,15 @@ impl<'a> HwScan<'a> {
         if self.phase == Phase::WaitRestore { self.phase = Phase::Finish; }
     }
 
+    /// The caller ran the coex notification of `Step::Btc`.
+    pub fn btc_done(&mut self) {
+        match self.phase {
+            Phase::BtcStart => self.phase = Phase::PrepareRest,
+            Phase::BtcFinish => self.phase = Phase::FinishRest,
+            _ => {}
+        }
+    }
+
     fn items(&self) -> u8 { (BANDS * (1 + self.req.ssids.len())) as u8 }
 
     /// Builds template `item` into `out`; returns (band, its length).
@@ -977,6 +995,12 @@ impl<'a> HwScan<'a> {
                         op: &self.op };
                     self.list_len = prep_chan_list(&self.req, &li, &self.pkts, &mut self.list).map_err(|_| Error::Request)?;
                     self.list_pos = 0;
+                    self.scan_start_tsf(m);
+                    self.phase = Phase::BtcStart;
+                    return Ok(Step::Btc(crate::coex::Notice::ScanStart(self.op.band)));
+                }
+                Phase::BtcStart => return Ok(Step::Btc(crate::coex::Notice::ScanStart(self.op.band))),
+                Phase::PrepareRest => {
                     self.scan_start_regs(m);
                     self.phase = Phase::Cam;
                 }
@@ -1052,6 +1076,12 @@ impl<'a> HwScan<'a> {
                     if !self.send(m, dma, link, now, &vif::addr_cam_packet(&self.vif, link.seq))? {
                         return Ok(Step::More { wait_us: RING_POLL_US });
                     }
+                    self.scan_complete_tssi(m);
+                    self.phase = Phase::BtcFinish;
+                    return Ok(Step::Btc(crate::coex::Notice::ScanFinish));
+                }
+                Phase::BtcFinish => return Ok(Step::Btc(crate::coex::Notice::ScanFinish)),
+                Phase::FinishRest => {
                     self.scan_complete_regs(m);
                     self.outcome = Some(if self.aborted { Outcome::Aborted } else { Outcome::Completed });
                     self.phase = Phase::Cleanup { item: 0 };
@@ -1106,11 +1136,16 @@ impl<'a> HwScan<'a> {
         }
     }
 
-    /// rtw89_hw_scan_start from `rtw89_mac_port_cfg_rx_sync(false)` through
-    /// `rtw89_core_scan_start` up to its address CAM command.
-    fn scan_start_regs(&mut self, m: &mut impl Mmio) {
+    /// rtw89_hw_scan_start: `rtw89_mac_port_cfg_rx_sync(false)`, before
+    /// `rtw89_core_scan_start` tells coex.
+    fn scan_start_tsf(&mut self, m: &mut impl Mmio) {
         let v = m.read32(h::R_AX_PORT_CFG_P0);
         m.write32(h::R_AX_PORT_CFG_P0, v & !h::B_AX_TSF_UDT_EN);
+    }
+
+    /// `rtw89_core_scan_start` after the coex notice, up to its address CAM
+    /// command.
+    fn scan_start_regs(&mut self, m: &mut impl Mmio) {
         // rtw89_chip_rfk_scan(true) = rtw8852c_tssi_default_txagc(true).
         if self.chip.tssi_mode[0] || self.chip.tssi_mode[1] {
             let oft = bb_read(m, s::R_TXAGC_BB, s::B_TXAGC_BB_OFT);
@@ -1151,7 +1186,8 @@ impl<'a> HwScan<'a> {
     /// rtw89_hw_scan_complete_cb after the RX filter and the address CAM:
     /// the rest of `rtw89_core_scan_complete` (TSSI offsets, EDCCA), port
     /// RX sync on, DIG resumed.
-    fn scan_complete_regs(&mut self, m: &mut impl Mmio) {
+    fn scan_complete_tssi(&mut self, m: &mut impl Mmio) {
+        // rtw89_chip_rfk_scan(false), before coex is told.
         if self.chip.tssi_mode[0] || self.chip.tssi_mode[1] {
             bb_write(m, s::R_P0_TSSI_TRK, s::B_P0_TSSI_OFT, self.chip.default_txagc_offset[0]);
             bb_write(m, s::R_P1_TSSI_TRK, s::B_P1_TSSI_OFT, self.chip.default_txagc_offset[1]);
@@ -1160,6 +1196,11 @@ impl<'a> HwScan<'a> {
             bb_write(m, s::R_P1_TSSI_TRK, s::B_P1_TSSI_OFT_EN, 0);
             bb_write(m, s::R_P1_TSSI_TRK, s::B_P1_TSSI_OFT_EN, 1);
         }
+    }
+
+    /// The rest of the completion after coex: EDCCA back, port RX sync on,
+    /// DIG resumed.
+    fn scan_complete_regs(&mut self, m: &mut impl Mmio) {
         bb_write(m, s::R_SEG0R_EDCCA_LVL, s::B_EDCCA_LVL_MSK0, self.edcca_bak[0]);
         bb_write(m, s::R_SEG0R_EDCCA_LVL, s::B_EDCCA_LVL_MSK1, self.edcca_bak[1]);
         bb_write(m, s::R_SEG0R_EDCCA_LVL, s::B_EDCCA_LVL_MSK3, self.edcca_bak[2]);

@@ -107,6 +107,8 @@ impl Rig {
             self.mark();
             match step? {
                 Step::More { wait_us } => self.now += wait_us.max(1) as u64,
+                // Coex is not driven here (tests/coex.rs runs it).
+                Step::Btc(_) => self.start.btc_done(),
                 other => return Ok(other),
             }
         }
@@ -167,7 +169,8 @@ fn start_runs_every_stage_in_linux_order() {
 
     let stages: Vec<Stage> = rig.marks.iter().map(|m| m.0).collect();
     assert_eq!(stages, vec![Stage::MacInit, Stage::PostInit, Stage::OfldCfg, Stage::BbRfReset, Stage::BbTables,
-        Stage::RfTables, Stage::DmInit, Stage::MacBands, Stage::HciStart, Stage::FwLog, Stage::BaCam, Stage::Running]);
+        Stage::RfTables, Stage::BtcInit, Stage::DmInit, Stage::MacBands, Stage::HciStart, Stage::BtcWlOn, Stage::FwLog,
+        Stage::BaCam, Stage::Running]);
     let mut sorted = stages.clone();
     sorted.sort();
     assert_eq!(sorted, stages, "the enum's order is the run order");
@@ -424,6 +427,7 @@ fn start_consumes_acks_and_adds_the_interface() {
         }) > 0 {}
         match step {
             Step::More { wait_us } => rig.now += wait_us.max(1) as u64,
+            Step::Btc(_) => rig.start.btc_done(),
             Step::Done => break,
         }
     }

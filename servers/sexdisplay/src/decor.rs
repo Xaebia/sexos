@@ -33,14 +33,25 @@ struct Win { id: u64, x: i32, y: i32, w: u32, h: u32, r: u32, shadow: Shadow, fo
 impl Win {
     const EMPTY: Self = Self { id: 0, x: 0, y: 0, w: 0, h: 0, r: 0, shadow: Shadow { spread: 0, offset_y: 0, alpha: 0 }, focused: false, fade: 255 };
     fn holds(&self, x: i32, y: i32) -> bool { x >= self.x && y >= self.y && x < self.x + self.w as i32 && y < self.y + self.h as i32 }
-    fn cover(&self, x: i32, y: i32) -> u8 { shape::coverage(x - self.x, y - self.y, self.w, self.h, self.r) }
+    #[inline]
+    fn cover(&self, x: i32, y: i32) -> u8 {
+        let (lx, ly) = (x - self.x, y - self.y);
+        crate::decor_lut::corner_coverage(lx, ly, self.w, self.h, self.r)
+            .unwrap_or_else(|| shape::coverage(lx, ly, self.w, self.h, self.r))
+    }
+    #[inline]
     fn shade(&self, x: i32, y: i32) -> u8 {
-        // A pixel centre a whole spread or more outside the (offset) rectangle is
-        // past the fall-off (shadow_alpha's distance is at least that far).
-        let spread = self.shadow.spread as i32;
-        let (lx, ly) = (x - self.x, y - self.y - self.shadow.offset_y);
-        if lx < -spread || lx >= self.w as i32 + spread || ly < -spread || ly >= self.h as i32 + spread { return 0; }
-        shape::shadow_alpha(x - self.x, y - self.y, self.w, self.h, self.r, self.shadow)
+        // Cached 9-slice soft Gaussian shadow LUT: zero per-pixel sqrt() in the inner loop.
+        crate::decor_lut::shadow_alpha_9slice(
+            x - self.x,
+            y - self.y,
+            self.w,
+            self.h,
+            self.r,
+            self.shadow.spread,
+            self.shadow.offset_y,
+            self.shadow.alpha,
+        )
     }
 }
 
@@ -116,7 +127,7 @@ pub fn row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize, sce
 fn decorate(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize, scene: &crate::scene::SceneSnapshot) {
     if !effects() || x0 >= x1 || x1 > w || w > crate::MAX_FB_W || y >= h { return; }
     let scale = scene.metrics.scale().max(1);
-    let bar = scene.metrics.bar() as i32;
+    let bar = scene.bar_visible_h as i32;
     let (yi, x0i, x1i) = (y as i32, x0 as i32, x1 as i32);
     let t0 = cycles_now();
     // The windows and their shadows are the same for every row of a frame:
@@ -147,7 +158,7 @@ pub fn begin_frame(w: usize, h: usize, scene: &crate::scene::SceneSnapshot) {
     let frame = unsafe { &mut *core::ptr::addr_of_mut!(FRAME_WINS) };
     frame.valid = false;
     if !effects() || w == 0 || h == 0 { return; }
-    gather(frame, w, h, scene.metrics.scale().max(1), scene.metrics.bar() as i32, scene);
+    gather(frame, w, h, scene.metrics.scale().max(1), scene.bar_visible_h as i32, scene);
 }
 pub fn end_frame() { unsafe { (*core::ptr::addr_of_mut!(FRAME_WINS)).valid = false; } }
 /// Decoration cycles by part for the frame-cost report: 0 gather, 1 mark, 2 pixels.
@@ -206,7 +217,12 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
         if ly < 0 || ly >= v.h as i32 {
             if v.shadow.alpha != 0 { set(v.x - reach, v.x + v.w as i32 + reach); }
         } else {
-            let inset = if v.fade < 255 { v.w as i32 / 2 + 1 } else { shape::row_inset(ly, v.w, v.h, v.r) as i32 };
+            let inset = if v.fade < 255 {
+                v.w as i32 / 2 + 1
+            } else {
+                crate::decor_lut::corner_row_inset(ly, v.w, v.h, v.r)
+                    .unwrap_or_else(|| shape::row_inset(ly, v.w, v.h, v.r)) as i32
+            };
             if v.shadow.alpha != 0 || inset != 0 {
                 set(v.x - reach, v.x + inset);
                 set(v.x + v.w as i32 - inset, v.x + v.w as i32 + reach);

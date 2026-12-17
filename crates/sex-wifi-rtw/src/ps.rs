@@ -22,9 +22,12 @@
 //! `Ps` is one bounded stepper over a `Link`: `begin(Op)`, then `advance`
 //! until `Done`. `Step::Request` hands the caller what lives elsewhere (TX
 //! queues and rings, the DM tracker, the bring-up chain, SER); it calls
-//! `pass()` once done. BT coexistence is not driven; `Report` counts each
-//! coex notification Linux makes on these paths.
+//! `pass()` once done. The BT coexistence notifications Linux makes on these
+//! paths are requests too (`Request::Btc`): the caller hands them to
+//! `coex::Coex` and drains it before `pass()`, as Linux runs coex inside
+//! them; `Report` counts them.
 
+use crate::coex::{Notice, Radio};
 use crate::h2c::{self, Header};
 use crate::hostif_regs as h;
 use crate::link::{Link, LinkError, RING_POLL_US};
@@ -345,6 +348,8 @@ pub enum Request {
     SetChannel,
     /// rtw89_mac_vif_init (`vif::AddInterface`).
     VifInit,
+    /// A coex notification (`coex::Coex::radio_state` / `power_off`).
+    Btc(crate::coex::Notice),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,9 +400,6 @@ enum Act {
     DmReinit,
     LeaveAck { mac_id: u8 },
     LeaveCheck { mac_id: u8 },
-    BtcWlOn,
-    BtcWlOff,
-    BtcPowerOff,
     Ask(Request),
     IntrOff,
     HciWakeOff,
@@ -488,6 +490,7 @@ impl Ps {
                     self.leisure = true;
                     // __rtw89_enter_lps_link.
                     self.report.btc_radio_fw_ctrl += 1;
+                    add(Act::Ask(Request::Btc(Notice::Radio(Radio::FwCtrl))));
                     add(Act::LpsParm { mac_id, active: false });
                     if self.features.beacon_tracking { add(Act::PwrLvl { mac_id, bcn_timeout }); }
                     // rtw89_fw_h2c_rf_ps_info, rtw89_fw_h2c_lps_ch_ml_info_routing:
@@ -510,7 +513,8 @@ impl Ps {
                         add(Act::LpsParm { mac_id, active: true });
                         if self.features.lps_dack_by_c2h_reg { add(Act::LeaveAck { mac_id }); }
                         add(Act::LeaveCheck { mac_id });
-                        add(Act::BtcWlOn);
+                        self.report.btc_radio_wl_on += 1;
+                        add(Act::Ask(Request::Btc(Notice::Radio(Radio::WlOn))));
                         // rtw89_chip_digital_pwr_comp: none on the 8852C.
                     }
                     // rtw89_fw_h2c_init_trx_protect: 802.11be only.
@@ -529,9 +533,11 @@ impl Ps {
                     if vif { add(Act::Ask(Request::VifDeinit)); }
                     // rtw89_core_stop (rtw89_tas_fw_timer_enable(false): TAS
                     // is not enabled by this driver).
-                    add(Act::BtcWlOff);
+                    self.report.btc_radio_wl_off += 1;
+                    add(Act::Ask(Request::Btc(Notice::Radio(Radio::WlOff))));
                     add(Act::Ask(Request::StopCore));
-                    add(Act::BtcPowerOff);
+                    self.report.btc_poweroff += 1;
+                    add(Act::Ask(Request::Btc(Notice::PowerOff)));
                     add(Act::Ask(Request::FlushTx));
                     add(Act::IntrOff);
                     add(Act::HciWakeOff);
@@ -680,9 +686,6 @@ impl Ps {
                     }
                     self.next();
                 }
-                Act::BtcWlOn => { self.report.btc_radio_wl_on += 1; self.next(); }
-                Act::BtcWlOff => { self.report.btc_radio_wl_off += 1; self.next(); }
-                Act::BtcPowerOff => { self.report.btc_poweroff += 1; self.next(); }
                 Act::Ask(r) => return Ok(Step::Request(r)),
                 Act::IntrOff => {
                     // rtw89_pci_ops_stop: rtw89_pci_disable_intr_v1.

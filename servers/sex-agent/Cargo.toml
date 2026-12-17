@@ -1,0 +1,13 @@
+[package]
+name = "sex-agent-server"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Runnable SexOS Server Edition Engine 6 & 8 daemon (Agent Gateway, Dograh Voice API, Cron Pollers, Local GPU AI, Radicle Seed, drag-vmm DeepFreeze & WebUI)"
+
+[[bin]]
+name = "sex-agent"
+path = "src/main.rs"
+
+[dependencies]
+sex-agent = { path = "../../crates/sex-agent" }

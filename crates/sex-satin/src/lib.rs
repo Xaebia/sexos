@@ -15,5 +15,7 @@ pub mod dispatch;
 pub mod heap;
 pub mod push;
 pub mod qmd;
+pub mod radeon;
 pub mod ring;
 pub mod root;
+pub mod submission;

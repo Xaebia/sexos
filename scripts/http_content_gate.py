@@ -54,7 +54,7 @@ def load_pixel_contract(root):
  if slim:
   compact=re.sub(r'\s+','',sources['renderer'])
   if '(sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).title()asusize)+(sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).px(8)asusize)'not in compact:raise ValueError('renderer shared text origin changed')
-  for token in ('letrim_bottom=sh.saturating_sub((scene.metrics.px(8)asusize));','||lx>=rim_right||ly>=rim_bottom','ly>=sh.saturating_sub((scene.metrics.px(8)asusize))'):
+  for token in ('letborder=chrome_candy::frame_border_px(scene.metrics,top_bar_active);','letrim_bottom=sh.saturating_sub(border);','elseifchrome_candy::in_frame_border(lx,ly,sw,sh,border){','ly>=sh.saturating_sub(border)'):
    if token not in compact:raise ValueError('renderer resize rim content clipping changed')
  else:
   if 'FRAME_TOP_BAR_HEIGHT_PX + 8'not in sources['renderer']:raise ValueError('renderer text origin changed')
@@ -173,14 +173,19 @@ def _wheel_shell_contract(source,root):
  shell=source['servers/silk-shell/src/main.rs']
  def expect(text,name,body):
   if _wheel_function(text,name)!=_wheel_compact(body):raise ValueError('wheel held source contract changed: '+name)
- common="""if COMMAND_PALETTE_OPEN || ATLAS_MODE_ENABLED || LAUNCHER_ACTIVE || CLOCK_ACTIVE || STATUS_ACTIVE || BELL_ACTIVE || SCENE_SETTINGS_ACTIVE
+ common="""if fullscreen::surface().is_some() || COMMAND_PALETTE_OPEN || ATLAS_MODE_ENABLED || LAUNCHER_ACTIVE || CLOCK_ACTIVE || STATUS_ACTIVE || BELL_ACTIVE || SCENE_SETTINGS_ACTIVE
  || !matches!(INTERACTION,InteractionState::Idle) || POINTER_BUTTONS!=0 {return None;}
  if POINTER_X<0 || POINTER_Y<0 || POINTER_X>=desktop_width() || POINTER_Y>=desktop_height(){return None}
  let sid=match hit_test_at(POINTER_X,POINTER_Y){HitTarget::Surface(sid)=>sid,_=>return None};"""
  geometry="""let fid=frame_for_surface(sid)?; if !frame_accepts_input(fid){return None}
  let(x,y,w,h)=get_surface_bounds(sid)?; let px=POINTER_X as i64;let py=POINTER_Y as i64;
  if px<x as i64+8 || py<y as i64+36 || px>=x as i64+w as i64-8 || py>=y as i64+h as i64-8{return None}"""
- if 'let body=chrome_metrics().body(w,h);'in shell:
+ if 'let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));'in shell:
+  geometry="""let fid=frame_for_surface(sid)?; if !frame_accepts_input(fid){return None}
+   let(x,y,w,h)=get_surface_bounds(sid)?; let px=POINTER_X as i64;let py=POINTER_Y as i64;
+   let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));
+   if px<x as i64+body.x as i64 || py<y as i64+body.y as i64 || px>=x as i64+body.x as i64+body.w as i64 || py>=y as i64+body.y as i64+body.h as i64{return None}"""
+ elif 'let body=chrome_metrics().body(w,h);'in shell:
   geometry="""let fid=frame_for_surface(sid)?; if !frame_accepts_input(fid){return None}
    let(x,y,w,h)=get_surface_bounds(sid)?; let px=POINTER_X as i64;let py=POINTER_Y as i64;
    let body=chrome_metrics().body(w,h);
@@ -280,7 +285,7 @@ def load_wheel_contract(root):
  root=Path(root);contract=load_pixel_contract(root)
  files=('servers/sexusb/src/main.rs','servers/sexinput/src/main.rs','servers/silk-shell/src/main.rs','servers/silk-shell/src/app_input.rs','crates/sex-pdx/src/app_scroll.rs','crates/sex-pdx/src/lib.rs','servers/sexusb/src/usb.rs')
  source={name:(root/name).read_text()for name in files};source[files[2]]=shell_source.flat(root) # the Shell as one text; hashed per file below
- requirements={files[0]:('wheel: if len >= 6 { buf[5] as i8 } else { 0 }','((report.wheel as u8 as u64) << 40)'),files[6]:('record_device_wheel(slot, r.len() as u32, true, wheel, packed)','((wheel as u8 as u64) << 40)'),files[1]:('req.caller_pd == 5 && req.caller_task == 5','emit(scroll.wire(), 0, EV_WHEEL)','0x0000_ff01_ffff_ffff'),files[2]:('COMMAND_PALETTE_OPEN || ATLAS_MODE_ENABLED','let body=chrome_metrics().body(w,h);'if 'let body=chrome_metrics().body(w,h);'in source[files[2]]else'px<x as i64+8 || py<y as i64+36','item.destination.route,OP_HID_EVENT,scroll.wire(),0,EV_WHEEL','msg.caller_task!=sex_pdx::shell_ready::INPUT_PD_ID'),files[4]:('CLASS: u64 = 5','reserved != 0 || class != CLASS','event.wire() == word')}
+ requirements={files[0]:('wheel: if len >= 6 { buf[5] as i8 } else { 0 }','((report.wheel as u8 as u64) << 40)'),files[6]:('record_device_wheel(slot, r.len() as u32, true, wheel, packed)','((wheel as u8 as u64) << 40)'),files[1]:('req.caller_pd == 5 && req.caller_task == 5','emit(scroll.wire(), 0, EV_WHEEL)','0x0000_ff01_ffff_ffff'),files[2]:('COMMAND_PALETTE_OPEN || ATLAS_MODE_ENABLED','let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));'if 'let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));'in source[files[2]]else('let body=chrome_metrics().body(w,h);'if 'let body=chrome_metrics().body(w,h);'in source[files[2]]else'px<x as i64+8 || py<y as i64+36'),'item.destination.route,OP_HID_EVENT,scroll.wire(),0,EV_WHEEL','msg.caller_task!=sex_pdx::shell_ready::INPUT_PD_ID'),files[4]:('CLASS: u64 = 5','reserved != 0 || class != CLASS','event.wire() == word')}
  for name,tokens in requirements.items():
   for token in tokens:
    if token not in source[name]:raise ValueError('wheel source contract changed: '+token)
