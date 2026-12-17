@@ -8634,9 +8634,6 @@ dependencies = [
 [[package]]
 name = "sex-thunderbolt"
 version = "0.1.0"
-dependencies = [
- "sex-disk",
-]
 
 [[package]]
 name = "sex-time"
