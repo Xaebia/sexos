@@ -86,9 +86,9 @@ pub struct Glyphs {
 impl Glyphs {
     pub fn new() -> Self {
         Self {
-            sans_reg: Font::new(sex_font::GEIST_SANS),
-            sans_bold: Font::new(sex_font::GEIST_SANS_BOLD),
-            mono: Font::new(sex_font::GEIST_MONO),
+            sans_reg: sex_font::resolve_font(false, sex_font::Weight::Regular, false),
+            sans_bold: sex_font::resolve_font(false, sex_font::Weight::Bold, false),
+            mono: sex_font::resolve_font(true, sex_font::Weight::Regular, false),
             cache: GlyphCache::new(),
             acc: vec![0; scratch_len(MAX_GLYPH_W, MAX_GLYPH_H)],
             cover: vec![0; MAX_GLYPH_W * MAX_GLYPH_H],

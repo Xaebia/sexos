@@ -8,7 +8,7 @@ description = "Draws sex-html pages: Geist text through sex-font, boxes, list ma
 [dependencies]
 crc32fast = { version = "1.5.4", default-features = false }
 sex-html = { path = "../sex-html" }
-sex-font = { path = "../sex-font" }
+sex-font = { path = "../sex-font", default-features = false }
 sex-image = { path = "../sex-image" }
 sex-canvas = { path = "../sex-canvas" }
 sex-js = { path = "../sex-js" }
@@ -22,4 +22,5 @@ profile = ["sex-js/jit-profile"]
 
 [dev-dependencies]
 serde_json = "1"
+sex-font = { path = "../sex-font", features = ["bundled-fonts"] }
 sex-gl = { path = "../sex-gl" }

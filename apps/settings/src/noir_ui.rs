@@ -303,9 +303,9 @@ impl Glyphs {
 
     fn ensure_fonts(&mut self) {
         if !self.loaded {
-            self.sans_reg = Font::new(sex_font::GEIST_SANS);
-            self.sans_bold = Font::new(sex_font::GEIST_SANS_BOLD);
-            self.mono = Font::new(sex_font::GEIST_MONO);
+            self.sans_reg = sex_font::resolve_font(false, sex_font::Weight::Regular, false);
+            self.sans_bold = sex_font::resolve_font(false, sex_font::Weight::Bold, false);
+            self.mono = sex_font::resolve_font(true, sex_font::Weight::Regular, false);
             self.loaded = true;
         }
     }
