@@ -939,8 +939,9 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
         serial_println!("[ps2.irq1.entry] n={}", irq_n);
     }
 
-    let scancode = match crate::keyboard::read_scancode() {
-        Some(sc) => sc,
+    #[allow(unused_variables)] // scancode is logged only in payload-proof builds
+    let (scancode, queued) = match crate::keyboard::read_scancode(|sc| INPUT_RING.enqueue(sc).is_ok()) {
+        Some(read) => read,
         None => {
             // Keyboard not initialized (i8042 absent on this machine).
             // Drop the spurious interrupt, but MUST drain port 0x60 AND EOI:
@@ -963,8 +964,8 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
         serial_println!("[ps2.port60.read] n={} payload=redacted", read_n);
     }
 
-    // Push into lock-free global queue; discard if full (to prevent blocking Ring-0)
-    if INPUT_RING.enqueue(scancode).is_ok() {
+    // Queued under the port lock (keyboard.rs); discarded if the ring is full.
+    if queued {
         wake_input_listener();
         let enq_n = PS2_ENQUEUE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         if enq_n <= 16 {
