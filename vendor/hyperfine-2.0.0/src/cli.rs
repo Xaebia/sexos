@@ -7,7 +7,8 @@ use clap::{
     crate_version, Arg, ArgAction, ArgMatches, Command, ValueHint,
 };
 
-pub const DEFAULT_METRICS: &str = if cfg!(windows) {
+// SexOS: no peak-memory reading for a finished program (timer/hermit_timer.rs), so wall clock only.
+pub const DEFAULT_METRICS: &str = if cfg!(any(windows, target_os = "hermit")) {
     "time_wall_clock"
 } else {
     "time_wall_clock,memory_peak_resident"

@@ -70,3 +70,4 @@ port), bottom/yazi/helix (full-screen TUIs: need crossterm on SexOS), git itself
   Hermit patches made rg 42 KB (memmap2 maps by copying, so its slice search is live) and
   fd and bat 7 KB each bigger (measured locally, master vs branch). spec/editions.toml
   master has since raised the server budget to 64 MiB (#1376), so this PR no longer changes it.
+- hyperfine: default metrics on SexOS are wall clock only (no peak-memory reading for a finished program); asking for memory_peak_resident says it is unavailable on SexOS. Found by the first queue run that reached the hyperfine step.

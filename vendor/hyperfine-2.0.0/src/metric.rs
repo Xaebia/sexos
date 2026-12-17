@@ -130,6 +130,12 @@ impl Metric {
             "Metric '{}' is unavailable on Windows",
             self.name()
         );
+        // SexOS: no peak-memory reading for a finished program (timer/hermit_timer.rs).
+        ensure!(
+            !cfg!(target_os = "hermit") || self != Self::MemoryPeakResident,
+            "Metric '{}' is unavailable on SexOS",
+            self.name()
+        );
         Ok(())
     }
 
