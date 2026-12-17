@@ -1,0 +1,2 @@
+change = -20
+reason = "Lowered. The program record pool size rule left kernel/src/program_records.rs for crates/sex-program-rules/src/record_pool.rs (host tested, tests/record_pool.rs). Kernel measures 28,695."
