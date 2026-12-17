@@ -18,6 +18,7 @@ pub mod keychain;
 pub mod text_field;
 pub mod doc;
 pub mod gpu_present;
+pub mod pad;
 
 pub use text_field::{
     RichTextInput, TextFieldEvent, TextFieldPalette, TextFieldRect, TextMode,
@@ -491,6 +492,8 @@ impl Window {
         }
         if m.type_id == 0x202 {
             if let Some(p) = sex_pdx::app_pointer::Pointer::decode(m.arg0, m.arg1, m.arg2) { return Some(Event::Pointer(p)); }
+            // Game controllers wait for `pad::take` and `pad::get`.
+            if let Some(p) = sex_pdx::app_pad::Pad::decode(m.arg0, m.arg1, m.arg2) { pad::receive(p); return None; }
         }
         if m.type_id == sex_pdx::dnd::OP_DROP { return dnd::receive(m); }
         // A context menu's answer (Ruffle).
