@@ -548,6 +548,10 @@ impl<'a> Service<'a> {
             Ok(call) => call,
             Err(error) => return error,
         };
+        if !v3::pd_may(&call, m.caller_pd) {
+            log!("{} refused caller={} reason=sender", LABEL, m.caller_pd);
+            return v3::DENIED;
+        }
         let is_client = self.client_idx(m.caller_pd).is_some();
         let mine = |epoch: u64| is_client && epoch == self.epoch;
         match call {
