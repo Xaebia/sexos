@@ -15,28 +15,66 @@ use crate::Error;
 use alloc::vec::Vec;
 use ed25519_compact::x25519;
 use ml_kem::array::Array;
-use ml_kem::{Decapsulate, KeyExport, MlKem768};
-use sha2::{Digest, Sha256};
+use ml_kem::{Decapsulate, KeyExport, MlKem1024, MlKem768};
+use p384::ecdh::diffie_hellman as p384_dh;
+use p384::elliptic_curve::sec1::ToEncodedPoint;
+use p384::{PublicKey as P384PublicKey, SecretKey as P384SecretKey};
+use sha2::{Digest, Sha256, Sha384};
 
+/// IETF standard hybrid Level-5 KEX (`draft-ietf-sshm-mlkem-hybrid-kex`): ML-KEM-1024 + NIST P-384 + SHA-384.
+pub const MLKEM1024_NISTP384: &str = "mlkem1024nistp384-sha384";
+/// SexOS hybrid Level-5 KEX: ML-KEM-1024 + X25519 + SHA-384.
+pub const MLKEM1024: &str = "mlkem1024x25519-sha384@sexos.org";
 pub const MLKEM: &str = "mlkem768x25519-sha256";
 pub const CURVE: &str = "curve25519-sha256";
 pub const CURVE_LIBSSH: &str = "curve25519-sha256@libssh.org";
 
+const EK1024: usize = 1568;
+const CT1024: usize = 1568;
+const P384_PK: usize = 97;
 const EK: usize = 1184;
 const CT: usize = 1088;
 const X: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Method { Mlkem, Curve }
+pub enum Method { Mlkem1024NistP384, Mlkem1024, Mlkem, Curve }
 
 impl Method {
     pub fn from_name(name: &str) -> Option<Method> {
-        match name { MLKEM => Some(Method::Mlkem), CURVE | CURVE_LIBSSH => Some(Method::Curve), _ => None }
+        match name {
+            MLKEM1024_NISTP384 => Some(Method::Mlkem1024NistP384),
+            MLKEM1024 => Some(Method::Mlkem1024),
+            MLKEM => Some(Method::Mlkem),
+            CURVE | CURVE_LIBSSH => Some(Method::Curve),
+            _ => None,
+        }
     }
 }
 
 /// The client's half in flight: kept between sending Q_C and reading Q_S.
-pub struct ClientSecret { method: Method, x: [u8; 32], kem_seed: [u8; 64] }
+pub struct ClientSecret { method: Method, x: [u8; 32], p384: [u8; 48], kem_seed: [u8; 64] }
+
+fn p384_gen(rng: &mut dyn FnMut(&mut [u8])) -> Result<([u8; 48], Vec<u8>), Error> {
+    let mut raw = [0u8; 48];
+    for _ in 0..16 {
+        rng(&mut raw);
+        if let Ok(sk) = P384SecretKey::from_slice(&raw) {
+            let pk = sk.public_key().to_encoded_point(false);
+            return Ok((raw, pk.as_bytes().to_vec()));
+        }
+    }
+    Err(Error::Protocol)
+}
+
+fn p384_shared(secret: &[u8; 48], theirs: &[u8]) -> Result<[u8; 48], Error> {
+    if theirs.len() != P384_PK || theirs[0] != 0x04 { return Err(Error::Protocol); }
+    let sk = P384SecretKey::from_slice(secret).map_err(|_| Error::Protocol)?;
+    let pk = P384PublicKey::from_sec1_bytes(theirs).map_err(|_| Error::Protocol)?;
+    let ss = p384_dh(sk.to_nonzero_scalar(), pk.as_affine());
+    let mut out = [0u8; 48];
+    out.copy_from_slice(ss.raw_secret_bytes().as_slice());
+    Ok(out)
+}
 
 fn x25519(secret: &[u8; 32], theirs: &[u8]) -> Result<[u8; 32], Error> {
     let ours = x25519::SecretKey::new(*secret);
@@ -50,9 +88,13 @@ fn x25519_public(secret: &[u8; 32]) -> Result<[u8; 32], Error> {
 }
 
 /// K as it goes into the exchange hash and key derivation.
-fn encode_k(method: Method, pq: &[u8], classic: &[u8; 32]) -> Vec<u8> {
+fn encode_k(method: Method, pq: &[u8], classic: &[u8]) -> Vec<u8> {
     let mut w = Writer::new();
     match method {
+        Method::Mlkem1024NistP384 | Method::Mlkem1024 => {
+            let k: [u8; 48] = Sha384::new().chain_update(pq).chain_update(classic).finalize().into();
+            w.string(&k);
+        }
         Method::Mlkem => { let k: [u8; 32] = Sha256::new().chain_update(pq).chain_update(classic).finalize().into(); w.string(&k); }
         Method::Curve => { w.mpint(classic); }
     }
@@ -61,21 +103,57 @@ fn encode_k(method: Method, pq: &[u8], classic: &[u8; 32]) -> Vec<u8> {
 
 /// Client: Q_C and the secret to finish with. `rng` fills buffers with random bytes.
 pub fn client_init(method: Method, rng: &mut dyn FnMut(&mut [u8])) -> Result<(ClientSecret, Vec<u8>), Error> {
-    let mut s = ClientSecret { method, x: [0; 32], kem_seed: [0; 64] };
-    rng(&mut s.x);
+    let mut s = ClientSecret { method, x: [0; 32], p384: [0; 48], kem_seed: [0; 64] };
     let mut q_c = Vec::new();
-    if method == Method::Mlkem {
-        rng(&mut s.kem_seed);
-        let dk = ml_kem::DecapsulationKey::<MlKem768>::from_seed(Array::from(s.kem_seed));
-        q_c.extend_from_slice(&dk.encapsulation_key().to_bytes());
+    match method {
+        Method::Mlkem1024NistP384 => {
+            rng(&mut s.kem_seed);
+            let dk = ml_kem::DecapsulationKey::<MlKem1024>::from_seed(Array::from(s.kem_seed));
+            q_c.extend_from_slice(&dk.encapsulation_key().to_bytes());
+            let (raw, pk) = p384_gen(rng)?;
+            s.p384 = raw;
+            q_c.extend_from_slice(&pk);
+        }
+        Method::Mlkem1024 => {
+            rng(&mut s.x);
+            rng(&mut s.kem_seed);
+            let dk = ml_kem::DecapsulationKey::<MlKem1024>::from_seed(Array::from(s.kem_seed));
+            q_c.extend_from_slice(&dk.encapsulation_key().to_bytes());
+            q_c.extend_from_slice(&x25519_public(&s.x)?);
+        }
+        Method::Mlkem => {
+            rng(&mut s.x);
+            rng(&mut s.kem_seed);
+            let dk = ml_kem::DecapsulationKey::<MlKem768>::from_seed(Array::from(s.kem_seed));
+            q_c.extend_from_slice(&dk.encapsulation_key().to_bytes());
+            q_c.extend_from_slice(&x25519_public(&s.x)?);
+        }
+        Method::Curve => {
+            rng(&mut s.x);
+            q_c.extend_from_slice(&x25519_public(&s.x)?);
+        }
     }
-    q_c.extend_from_slice(&x25519_public(&s.x)?);
     Ok((s, q_c))
 }
 
 /// Client: K (encoded) from the server's Q_S.
 pub fn client_finish(s: &ClientSecret, q_s: &[u8]) -> Result<Vec<u8>, Error> {
     match s.method {
+        Method::Mlkem1024NistP384 => {
+            if q_s.len() != CT1024 + P384_PK { return Err(Error::Protocol); }
+            let dk = ml_kem::DecapsulationKey::<MlKem1024>::from_seed(Array::from(s.kem_seed));
+            let ct = ml_kem::Ciphertext::<MlKem1024>::try_from(&q_s[..CT1024]).map_err(|_| Error::Protocol)?;
+            let pq = dk.decapsulate(&ct);
+            let cl = p384_shared(&s.p384, &q_s[CT1024..])?;
+            Ok(encode_k(Method::Mlkem1024NistP384, &pq, &cl))
+        }
+        Method::Mlkem1024 => {
+            if q_s.len() != CT1024 + X { return Err(Error::Protocol); }
+            let dk = ml_kem::DecapsulationKey::<MlKem1024>::from_seed(Array::from(s.kem_seed));
+            let ct = ml_kem::Ciphertext::<MlKem1024>::try_from(&q_s[..CT1024]).map_err(|_| Error::Protocol)?;
+            let pq = dk.decapsulate(&ct);
+            Ok(encode_k(Method::Mlkem1024, &pq, &x25519(&s.x, &q_s[CT1024..])?))
+        }
         Method::Mlkem => {
             if q_s.len() != CT + X { return Err(Error::Protocol); }
             let dk = ml_kem::DecapsulationKey::<MlKem768>::from_seed(Array::from(s.kem_seed));
@@ -92,12 +170,42 @@ pub fn client_finish(s: &ClientSecret, q_s: &[u8]) -> Result<Vec<u8>, Error> {
 
 /// Server: (Q_S, K encoded) from the client's Q_C.
 pub fn server_reply(method: Method, q_c: &[u8], rng: &mut dyn FnMut(&mut [u8])) -> Result<(Vec<u8>, Vec<u8>), Error> {
-    let mut x = [0u8; 32];
-    rng(&mut x);
-    let ours = x25519_public(&x)?;
     match method {
+        Method::Mlkem1024NistP384 => {
+            if q_c.len() != EK1024 + P384_PK { return Err(Error::Protocol); }
+            let key = Array::try_from(&q_c[..EK1024]).map_err(|_| Error::Protocol)?;
+            let ek = ml_kem::EncapsulationKey::<MlKem1024>::new(&key).map_err(|_| Error::Protocol)?;
+            let mut m = [0u8; 32];
+            rng(&mut m);
+            let (ct, pq) = ek.encapsulate_deterministic(&Array::from(m));
+            let (raw, ours_pk) = p384_gen(rng)?;
+            let cl = p384_shared(&raw, &q_c[EK1024..])?;
+            let mut q_s = Vec::with_capacity(CT1024 + P384_PK);
+            q_s.extend_from_slice(&ct);
+            q_s.extend_from_slice(&ours_pk);
+            Ok((q_s, encode_k(Method::Mlkem1024NistP384, &pq, &cl)))
+        }
+        Method::Mlkem1024 => {
+            if q_c.len() != EK1024 + X { return Err(Error::Protocol); }
+            let mut x = [0u8; 32];
+            rng(&mut x);
+            let ours = x25519_public(&x)?;
+            let key = Array::try_from(&q_c[..EK1024]).map_err(|_| Error::Protocol)?;
+            let ek = ml_kem::EncapsulationKey::<MlKem1024>::new(&key).map_err(|_| Error::Protocol)?;
+            let mut m = [0u8; 32];
+            rng(&mut m);
+            let (ct, pq) = ek.encapsulate_deterministic(&Array::from(m));
+            let classic = x25519(&x, &q_c[EK1024..])?;
+            let mut q_s = Vec::with_capacity(CT1024 + X);
+            q_s.extend_from_slice(&ct);
+            q_s.extend_from_slice(&ours);
+            Ok((q_s, encode_k(Method::Mlkem1024, &pq, &classic)))
+        }
         Method::Mlkem => {
             if q_c.len() != EK + X { return Err(Error::Protocol); }
+            let mut x = [0u8; 32];
+            rng(&mut x);
+            let ours = x25519_public(&x)?;
             let key = Array::try_from(&q_c[..EK]).map_err(|_| Error::Protocol)?;
             // `new` checks the key is well formed (FIPS 203 section 7.2 modulus check).
             let ek = ml_kem::EncapsulationKey::<MlKem768>::new(&key).map_err(|_| Error::Protocol)?;
@@ -112,6 +220,9 @@ pub fn server_reply(method: Method, q_c: &[u8], rng: &mut dyn FnMut(&mut [u8])) 
         }
         Method::Curve => {
             if q_c.len() != X { return Err(Error::Protocol); }
+            let mut x = [0u8; 32];
+            rng(&mut x);
+            let ours = x25519_public(&x)?;
             Ok((ours.to_vec(), encode_k(Method::Curve, &[], &x25519(&x, q_c)?)))
         }
     }
@@ -133,12 +244,18 @@ mod tests {
 
     #[test]
     fn both_sides_agree() {
-        for method in [Method::Mlkem, Method::Curve] {
+        for method in [Method::Mlkem1024NistP384, Method::Mlkem1024, Method::Mlkem, Method::Curve] {
             let (mut a, mut b) = (rng(1), rng(2));
             let (s, q_c) = client_init(method, &mut a).unwrap();
             let (q_s, k_server) = server_reply(method, &q_c, &mut b).unwrap();
             assert_eq!(client_finish(&s, &q_s).unwrap(), k_server);
-            assert_eq!(q_c.len(), if method == Method::Mlkem { EK + X } else { X });
+            let want = match method {
+                Method::Mlkem1024NistP384 => EK1024 + P384_PK,
+                Method::Mlkem1024 => EK1024 + X,
+                Method::Mlkem => EK + X,
+                Method::Curve => X,
+            };
+            assert_eq!(q_c.len(), want);
         }
     }
 

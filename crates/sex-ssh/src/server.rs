@@ -124,7 +124,7 @@ impl Server {
     pub fn session_id(&self) -> Option<[u8; 32]> { self.session_id }
 
     fn kex_names(&self) -> Vec<&'static str> {
-        let mut v = alloc::vec![hybrid::MLKEM];
+        let mut v = alloc::vec![hybrid::MLKEM1024_NISTP384, hybrid::MLKEM1024, hybrid::MLKEM];
         if self.config.allow_classic_kex { v.push(hybrid::CURVE); v.push(hybrid::CURVE_LIBSSH); }
         v
     }
