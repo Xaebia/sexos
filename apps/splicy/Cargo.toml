@@ -20,3 +20,7 @@ sex-office = { path = "../../crates/sex-office" }
 sex-pdx = { path = "../../crates/sex-pdx", optional = true }
 sex-app = { path = "../../crates/sex-app", optional = true }
 sex-media = { path = "../../crates/sex-media", optional = true }
+
+[dev-dependencies]
+# Tests click words where they are drawn: lay them out with the real Geist faces (#1387 made sex-office shared-pool only).
+sex-font = { path = "../../crates/sex-font", features = ["bundled-fonts"] }

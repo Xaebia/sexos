@@ -8725,9 +8725,6 @@ version = "0.1.0"
 [[package]]
 name = "sex-volumes"
 version = "0.1.0"
-dependencies = [
- "sex-disk",
-]
 
 [[package]]
 name = "sex-vt"
@@ -9565,6 +9562,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "sex-app",
+ "sex-font",
  "sex-media",
  "sex-office",
  "sex-pdx",
