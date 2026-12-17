@@ -8781,6 +8781,7 @@ dependencies = [
 name = "sexbell"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "linked_list_allocator",
  "sex-acp",
  "sex-hda-realtek",
@@ -8816,6 +8817,7 @@ version = "0.1.0"
 name = "sexdisplay"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "sex-font",
  "sex-gpu-amd",
  "sex-gpu-intel",
@@ -8922,6 +8924,7 @@ name = "sexnet"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.1",
+ "harness",
  "leeloo-keychain",
  "libsys",
  "linked_list_allocator",
