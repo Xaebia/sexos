@@ -18,6 +18,7 @@
 extern crate alloc;
 
 pub mod address;
+pub mod attestation;
 pub mod b64;
 pub mod dpop;
 pub mod flows;
