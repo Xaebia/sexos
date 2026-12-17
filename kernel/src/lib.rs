@@ -46,7 +46,6 @@ pub mod trust_source;
 pub mod boot_memory;
 pub mod boot_display_state;
 pub mod boot_display;
-mod boot_fb_inventory;
 pub mod boot_network_state;
 pub mod boot_network;
 #[cfg(target_arch = "x86_64")]
@@ -80,6 +79,9 @@ pub(crate) mod lease_handover;
 pub mod device_irq;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use sex_kernel_rules::boot_frame_reservations;
+pub(crate) mod boot_fb_inventory {
+    pub(crate) type Inventory = sex_kernel_rules::boot_fb_inventory::Inventory<{ sex_pdx::nvidia_gpu::MAX_BOOT_FRAMEBUFFERS }>;
+}
 #[cfg(target_arch = "x86_64")]
 pub mod ipc;
 #[cfg(target_arch = "x86_64")]

@@ -98,6 +98,25 @@ pub enum Call {
     Telemetry { epoch: u64 },
 }
 
+/// The sender rule for the GPU service. Program rows (Vulkan drivers) may make
+/// every call; Spindle holds the same route at BOOT only for `gpu nvidia
+/// status`, so a Spindle incarnation may make the read-only [`Call::Telemetry`]
+/// and nothing else. Any other sender is refused.
+pub fn sender_may(call: &Call, sender: crate::app_catalog::App) -> bool {
+    use crate::app_catalog::App;
+    match sender {
+        App::Program => true,
+        App::Spindle => matches!(call, Call::Telemetry { .. }),
+        _ => false,
+    }
+}
+
+/// [`sender_may`] for a sender named by its protection domain, as the service
+/// sees it. A domain that is no app incarnation is refused.
+pub fn pd_may(call: &Call, caller_pd: u32) -> bool {
+    crate::app_catalog::by_target(caller_pd).is_some_and(|row| sender_may(call, row.app))
+}
+
 /// Packed live GPU telemetry returned by [`Call::Telemetry`] in a single `u64`.
 ///
 /// Bit layout (top 12 bits are always zero, so a packed word never collides
