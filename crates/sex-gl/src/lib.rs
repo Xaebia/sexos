@@ -14,6 +14,7 @@ pub mod gpu;
 pub mod post_process;
 pub mod program;
 pub mod raster;
+pub mod spirv;
 pub mod threejs_materials;
 pub mod threejs_scene_graph;
 pub mod webgl2_ext;
