@@ -15,12 +15,27 @@ use std::{
     any::Any,
     io::{self, BufRead, BufReader, Read, Write},
     net::TcpStream,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use gix_error::Result;
 
 use crate::client::blocking_io::http::{self, redirect, traits::PostBodyDataKind, GetResponse, Http, PostResponse};
+
+/// SexOS: when set (`git --trace`), each step of a request is written to stderr as
+/// `trace: http ...`, so a gate can see where a request stops.
+pub static TRACE: AtomicBool = AtomicBool::new(false);
+
+macro_rules! trace {
+    ($($a:tt)*) => {
+        if TRACE.load(Ordering::Relaxed) {
+            eprintln!("trace: http {}", format_args!($($a)*));
+        }
+    };
+}
 
 /// The `http-client-sexos` back end.
 #[derive(Default)]
@@ -113,7 +128,9 @@ impl Answer {
 
 fn exchange(url: &str, method: &str, headers: &[String], body: Option<&[u8]>) -> io::Result<Answer> {
     let t = parse(url)?;
+    trace!("{method} {url}: connecting to {}:{}", t.host, t.port);
     let mut stream = connect(&t)?;
+    trace!("connected");
     let host = if (t.tls && t.port == 443) || (!t.tls && t.port == 80) {
         t.host.clone()
     } else {
@@ -135,6 +152,7 @@ fn exchange(url: &str, method: &str, headers: &[String], body: Option<&[u8]>) ->
     }
     stream.write_all(&out)?;
     stream.flush()?;
+    trace!("sent {} bytes", out.len());
     let mut r = BufReader::with_capacity(64 * 1024, stream);
     let mut line = String::new();
     r.read_line(&mut line)?;
@@ -155,7 +173,7 @@ fn exchange(url: &str, method: &str, headers: &[String], body: Option<&[u8]>) ->
         }
         headers.push(l.to_string());
     }
-    let mut a = Answer { status, headers, body: Body { r: None, left: Left::Close, buf: Vec::new(), pos: 0 } };
+    let mut a = Answer { status, headers, body: Body { r: None, left: Left::Close, buf: Vec::new(), pos: 0, total: 0 } };
     let chunked = a.header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let left = if method == "HEAD" || status == 204 || status == 304 {
         Left::Bytes(0)
@@ -166,7 +184,8 @@ fn exchange(url: &str, method: &str, headers: &[String], body: Option<&[u8]>) ->
     } else {
         Left::Close
     };
-    a.body = Body { r: Some(r), left, buf: Vec::new(), pos: 0 };
+    trace!("HTTP {status}, {} header lines, chunked={chunked}", a.headers.len());
+    a.body = Body { r: Some(r), left, buf: Vec::new(), pos: 0, total: 0 };
     Ok(a)
 }
 
@@ -185,6 +204,8 @@ pub struct Body {
     left: Left,
     buf: Vec<u8>,
     pos: usize,
+    /// Body bytes read so far (for `trace`).
+    total: u64,
 }
 
 impl Body {
@@ -214,6 +235,7 @@ impl Body {
                             }
                         }
                         *done = true;
+                        trace!("body ended after {} bytes (last chunk)", self.total);
                         return Ok(Vec::new());
                     }
                     self.left = Left::Chunk(n, false);
@@ -224,12 +246,14 @@ impl Body {
             let mut v = vec![0; want];
             let got = r.read(&mut v)?;
             if got == 0 {
+                trace!("body ended after {} bytes (connection closed)", self.total);
                 return match self.left {
                     Left::Close => Ok(Vec::new()),
                     _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the server closed the connection mid-response")),
                 };
             }
             v.truncate(got);
+            self.total += got as u64;
             match &mut self.left {
                 Left::Bytes(n) | Left::Chunk(n, _) => *n -= got as u64,
                 Left::Close => {}

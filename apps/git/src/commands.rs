@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The git commands, each on gix.
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::progress::Discard;
@@ -11,6 +11,13 @@ type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
 
 pub fn run(mut args: &[String]) -> Res<u8> {
+    // SexOS: `--trace` (first) writes each step of a clone or fetch, and each HTTP request,
+    // to stderr as `trace: ...` lines (the gate reads them when a step stops).
+    if args.first().map(String::as_str) == Some("--trace") {
+        TRACE.store(true, Ordering::Relaxed);
+        gix_transport::client::blocking_io::http::sexos::TRACE.store(true, Ordering::Relaxed);
+        args = &args[1..];
+    }
     // `-C PATH` (repeatable): run as if started in PATH.
     while args.first().map(String::as_str) == Some("-C") {
         let dir = args.get(1).ok_or("option '-C' requires a value")?;
@@ -86,6 +93,14 @@ fn default_dir(url: &str) -> String {
     last.strip_suffix(".git").unwrap_or(last).to_string()
 }
 
+static TRACE: AtomicBool = AtomicBool::new(false);
+
+fn trace(step: &str) {
+    if TRACE.load(Ordering::Relaxed) {
+        eprintln!("trace: {step}");
+    }
+}
+
 fn clone(args: &[String]) -> Res<u8> {
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let Some(url) = pos.first() else {
@@ -100,8 +115,11 @@ fn clone(args: &[String]) -> Res<u8> {
     println!("Cloning into '{dir}'...");
     let url = url.as_str();
     let mut prepare = gix::prepare_clone(url, &dir)?;
+    trace("clone: fetching");
     let (mut checkout, _outcome) = prepare.fetch_then_checkout(Discard, &INTERRUPT)?;
+    trace("clone: fetched, checking out");
     let (repo, _) = checkout.main_worktree(Discard, &INTERRUPT)?;
+    trace("clone: checked out");
     let head = repo.head_id().ok().map(|id| id.shorten_or_id().to_string());
     let files = repo.index_or_empty()?.entries().len();
     match head {

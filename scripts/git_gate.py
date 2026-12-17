@@ -69,11 +69,19 @@ def main():
   s=len(t());type_line(line);return g['wait'](pattern,s,timeout)
  def run(args,status=0):
   s=len(t());type_line(f'run git {args}'.rstrip())
-  e=g['wait'](r'\[std\.exit\] target=(\d+) task=(\d+) status=(\d+)\n',s,600)
+  # Wait for the typed program's own exit (its load is the first after typing).
+  l=g['wait'](r'\[app\.program\.loaded\] target=(\d+) task=(\d+) ',s,120)
+  try:e=g['wait'](rf'\[std\.exit\] target=({l[1]}) task=({l[2]}) status=(\d+)\n',s,600)
+  except TimeoutError:
+   evidence(s,f'run git {args}');raise
   target,task=int(e[1]),int(e[2])
   done=t()[s:s+e.start()]
   out=re.findall(r'\[std\.out\] ([^\n]*)\n',done)
   err=re.findall(r'\[std\.err\] ([^\n]*)\n',done)
+  # `--trace` steps (apps/git, gix-transport's sexos.rs) go to stderr: print, then drop.
+  for line in err:
+   if line.startswith('trace: '):print('  '+line,flush=True)
+  err=[line for line in err if not line.startswith('trace: ')]
   if out or err:
    s2=len(t());g['focus'](SURFACE[target]);time.sleep(.5);q.key('f11')
   else:s2=s
@@ -83,6 +91,14 @@ def main():
   for line in err:print('  stderr: '+line,flush=True)
   assert int(e[3])==status,f'run git {args}: status {e[3]}, want {status}'
   return out,err
+ def evidence(s,what):
+  # Everything the program printed since the command was typed, and the system's own
+  # lines without the periodic noise, so a stopped step shows where it stopped.
+  text=t()[s:]
+  noise=re.compile(r'\[(sched\.donation|display\.(frame\.cost|run\.stats)|scheduler\.ownership|views\.switch|perf\.noise\.summary|shell\.app\.viewport)\]')
+  lines=[x for x in text.splitlines() if x.startswith('[') and not noise.match(x)]
+  print(f'--- {what}: program output and system lines since it was typed ({len(lines)}) ---',flush=True)
+  for x in lines[:150]+(['...']+lines[-150:] if len(lines)>300 else lines[150:]):print('  '+x,flush=True)
  def same(got,want,what):
   assert got==want,f'{what}: got {got!r}, want {want!r}'
  try:
@@ -93,7 +109,7 @@ def main():
   assert m[1]=='installed' and 'program=git upgrade=0' in m[2],m[0]
   do('pkg allow git network',r'\[files\.pkg\.consent\] program=git answered=1 allowed=1\n')
   out,_=run('--version');assert out and out[0].startswith('git version') and 'gitoxide' in out[0],out
-  out,err=run(f'clone {git_url}')
+  out,err=run(f'--trace clone {git_url}')
   same(out,["Cloning into 'demo'...",f'Checked out 2 files at {host_log[0].split()[0]}.'],'clone');same(err,[],'clone stderr')
   out,err=run('-C demo log --oneline');same(out,host_log,'log after clone');same(err,[],'log stderr')
   s=len(t());type_line('write /data/git/demo/new.txt made on SexOS')
@@ -112,7 +128,7 @@ def main():
   (demo/'third.txt').write_text('3\n');host_git('add','.',cwd=demo);host_git('commit','-q','-m','third',cwd=demo)
   host_git('push','-q',str(bare/'demo.git'),'main',cwd=demo)
   third=host_git('log','-1','--format=%h %s',cwd=demo)
-  out,err=run('-C demo fetch');same(out,[' * origin/main'],'fetch');same(err,[],'fetch stderr')
+  out,err=run('--trace -C demo fetch');same(out,[' * origin/main'],'fetch');same(err,[],'fetch stderr')
   out,_=run('-C demo log --oneline -n 1 origin/main');same(out,[third],'origin/main after fetch')
   text=t();assert 'KERNEL PANIC' not in text and '[std.abort]' not in text and 'KERNEL PAGE FAULT' not in text
   print({'ok':True,'clone':host_log,'commit':mine,'fetched':third})
