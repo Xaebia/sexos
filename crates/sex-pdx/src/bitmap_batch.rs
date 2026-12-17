@@ -115,11 +115,12 @@ impl Request {
 /// Byte-order-defined FNV over the complete row-major AARRGGBB pixel words.
 /// This checks transaction integrity; it grants no authority or authenticity.
 pub fn hash(pixels: &[u32]) -> u64 {
-    let mut h = crate::fnv::Fnv1a64::new();
-    for &p in pixels {
-        h.write_u32_le(p);
-    }
-    h.finish()
+    pixels
+        .iter()
+        .flat_map(|p| p.to_le_bytes())
+        .fold(0xcbf29ce484222325, |h, v| {
+            (h ^ v as u64).wrapping_mul(0x100000001b3)
+        })
 }
 /// State publication receipt, never a framebuffer/pixel receipt.
 pub const APPLIED_TAG: u8 = 0x57;

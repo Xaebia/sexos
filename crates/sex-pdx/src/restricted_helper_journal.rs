@@ -163,13 +163,16 @@ impl Ledger {
 }
 fn checksum(words: &[u64; WORDS]) -> u64 {
     // Private-page corruption/torn-commit check; not a capability or a MAC.
-    let mut h = crate::fnv::Fnv1a64::new();
-    for (index, &word) in words.iter().enumerate() {
-        if index != 3 {
-            h.write_u64_le(word);
+    let mut hash = 0xcbf29ce484222325u64;
+    for (index, word) in words.iter().enumerate() {
+        if index == 3 {
+            continue;
+        }
+        for byte in word.to_le_bytes() {
+            hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3)
         }
     }
-    h.finish()
+    hash
 }
 #[repr(C, align(4096))]
 pub struct Journal {

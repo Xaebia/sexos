@@ -337,11 +337,14 @@ pub fn peer_state(slot:u64)->Result<PeerState,u64>{
 }
 
 /// 64-bit FNV-1a offset basis.
-pub const FNV64_OFFSET: u64 = crate::fnv::FNV1A_OFFSET_BASIS;
+pub const FNV64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// Incremental 64-bit FNV-1a update over `bytes`.
-pub fn fnv64_update(h: u64, bytes: &[u8]) -> u64 {
-    crate::fnv::fnv1a_64_extend(h, bytes)
+pub fn fnv64_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// 64-bit FNV-1a checksum used for crash records and tether binary frames.
