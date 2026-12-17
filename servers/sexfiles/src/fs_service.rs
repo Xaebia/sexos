@@ -2310,9 +2310,8 @@ pub fn read_override(name: &[u8], image: &mut [u8], remember: bool) -> Program {
     if name.is_empty() || name.len() > store::NAME_BYTES || name.iter().any(|b| matches!(*b, b'/' | 0)) {
         return Program::Absent;
     }
-    if remember {
-        unsafe { (*core::ptr::addr_of_mut!(LOADED)).1 = 0; (*core::ptr::addr_of_mut!(LOADED_ARGS)).1 = 0; *core::ptr::addr_of_mut!(LOADED_LAUNCHER) = None; }
-    }
+    // Keep LOADED_ARGS and LOADED_LAUNCHER: a ticket (`run NAME ARGS` from Spindle)
+    // set them before falling back to the bare name, and an override runs with them.
     let mut path = [0u8; 48];
     let at = BIN_OVERRIDE.len();
     path[..at].copy_from_slice(BIN_OVERRIDE);
