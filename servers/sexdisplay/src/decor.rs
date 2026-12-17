@@ -33,15 +33,24 @@ struct Win { id: u64, x: i32, y: i32, w: u32, h: u32, r: u32, shadow: Shadow, fo
 impl Win {
     const EMPTY: Self = Self { id: 0, x: 0, y: 0, w: 0, h: 0, r: 0, shadow: Shadow { spread: 0, offset_y: 0, alpha: 0 }, focused: false, fade: 255 };
     fn holds(&self, x: i32, y: i32) -> bool { x >= self.x && y >= self.y && x < self.x + self.w as i32 && y < self.y + self.h as i32 }
+    #[inline]
     fn cover(&self, x: i32, y: i32) -> u8 {
         let (lx, ly) = (x - self.x, y - self.y);
         crate::decor_lut::corner_coverage(lx, ly, self.w, self.h, self.r)
             .unwrap_or_else(|| shape::coverage(lx, ly, self.w, self.h, self.r))
     }
+    #[inline]
     fn shade(&self, x: i32, y: i32) -> u8 {
+        // Cached 9-slice soft Gaussian shadow LUT: zero per-pixel sqrt() in the inner loop.
         crate::decor_lut::shadow_alpha_9slice(
-            x - self.x, y - self.y, self.w, self.h, self.r,
-            self.shadow.spread, self.shadow.offset_y, self.shadow.alpha,
+            x - self.x,
+            y - self.y,
+            self.w,
+            self.h,
+            self.r,
+            self.shadow.spread,
+            self.shadow.offset_y,
+            self.shadow.alpha,
         )
     }
 }
@@ -199,21 +208,8 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
     let mut mark = [0u64; WORDS];
     let mut any = false;
     let mut set = |a: i32, b: i32| {
-        let a = a.max(x0i) as usize;
-        let b = b.min(x1i).max(0) as usize;
-        if a >= b { return; }
-        any = true;
-        let (w0, b0) = (a / 64, a % 64);
-        let (w1, b1) = ((b - 1) / 64, (b - 1) % 64);
-        if w0 == w1 {
-            let count = b1 - b0 + 1;
-            let mask = if count == 64 { !0u64 } else { ((1u64 << count) - 1) << b0 };
-            mark[w0] |= mask;
-        } else {
-            mark[w0] |= !0u64 << b0;
-            for w_idx in (w0 + 1)..w1 { mark[w_idx] = !0u64; }
-            mark[w1] |= if b1 == 63 { !0u64 } else { (1u64 << (b1 + 1)) - 1 };
-        }
+        let (a, b) = (a.max(x0i) as usize, b.min(x1i).max(0) as usize);
+        for x in a..b.max(a) { mark[x / 64] |= 1 << (x % 64); any = true; }
     };
     for v in wins {
         let reach = v.shadow.reach() as i32;
@@ -260,7 +256,7 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
             if x < x0 || x >= x1 { continue; }
             let xi = x as i32;
             if overlay.is_some_and(|o| o.holds(xi, yi)) { continue; }
-            let cur = unsafe { *row_ptr.add(x) };
+            let cur = unsafe { core::ptr::read_volatile(row_ptr.add(x)) };
             let top = wins.iter().position(|v| v.holds(xi, yi));
             let out = match top {
                 None => shape::darken(cur, shade_under(xi, None)),
@@ -286,7 +282,7 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
                     }
                 }
             };
-            if out != cur { unsafe { *row_ptr.add(x) = out; } }
+            if out != cur { unsafe { core::ptr::write_volatile(row_ptr.add(x), out); } }
         }
     }
     split(2, t2);
