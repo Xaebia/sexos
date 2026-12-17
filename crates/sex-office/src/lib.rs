@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use sex_font::Font;
 
 pub mod chrome;
+pub mod cow_arena;
 pub mod dialog;
 pub mod form;
 

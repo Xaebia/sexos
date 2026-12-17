@@ -8,6 +8,7 @@ pub mod dma_pool;
 mod dma_transfer;
 #[path="../apps/sexdrive/src/completion_wait.rs"]mod completion_wait;
 #[path="../apps/sexdrive/src/ioq.rs"]mod ioq;
+#[path="../apps/sexdrive/src/readahead.rs"]mod readahead;
 pub fn get_ticks()->u64{driver_read::mock_ticks()}
 pub fn sys_wait_self_ticks(ticks:u64)->Result<(),u64>{driver_read::mock_wait(ticks)}
 pub fn sys_yield(){}
@@ -153,6 +154,7 @@ fn actual_driver_peer_check_accepts_only_authenticated_peer_and_local_slot() {
 mod driver_read {
     use super::*;
     use core::sync::atomic::{compiler_fence, Ordering};
+    static mut READ_AHEAD: readahead::ReadAheadCache = readahead::ReadAheadCache::new();
     macro_rules! serial_println { ($($tokens:tt)*) => {}; }
     const PAGE_SIZE: u64 = 4096;
     const BLOCK_MAX_XFER: u64 = 4096;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `score [boot|mem|idle|power|launch NAME TAG|all]`: the x17 scoreboard's numbers, one
+//! `score [boot|mem|idle|power|frame|syscalls|launch NAME TAG|all]`: the x17 scoreboard's numbers, one
 //! machine-readable `score KIND key=value ...` line each, for `tools/bench/x17/run_sexos.py`
 //! (which drives this over the tether) and for the person reading along.
 //!
@@ -115,6 +115,60 @@ fn power(sb: &mut Scrollback) {
     say!(sb, "score power mw={} samples={} remaining_mwh={} on_battery={}", mean, used, mwh, (state & 1) as u8);
 }
 
+fn frame(sb: &mut Scrollback) {
+    let mut last: Option<(u64, u64, u64, u64, u64, u64, u64)> = None;
+    let _ = crate::hw_command::walk(|line| {
+        if let Some(frames) = field(line, b"frames=") {
+            last = Some((
+                frames,
+                field(line, b"hz=").unwrap_or(60),
+                field(line, b"p50=").unwrap_or(0),
+                field(line, b"p95=").unwrap_or(0),
+                field(line, b"p99=").unwrap_or(0),
+                field(line, b"max_ms=").unwrap_or(0),
+                field(line, b"slow=").unwrap_or(0),
+            ));
+        }
+    }, crate::hw_command::Pick::Matching(b"[display.frame.meter]"));
+    match last {
+        Some((frames, hz, p50, p95, p99, max_ms, slow)) => say!(
+            sb,
+            "score frame frames={} hz={} p50_ms={} p95_ms={} p99_ms={} max_ms={} slow={}",
+            frames, hz, p50, p95, p99, max_ms, slow
+        ),
+        None => say!(sb, "score frame unknown (no [display.frame.meter] in the log yet)"),
+    }
+}
+
+fn sum_domain_syscalls() -> (u32, u64) {
+    let mut domains = 0u32;
+    let mut total = 0u64;
+    let mut cur = 0u32;
+    for _ in 0..256 {
+        let Some(pd) = system_stats::next(cur) else { break };
+        if let Some(d) = system_stats::domain(pd) {
+            domains += 1;
+            total = total.saturating_add(d.syscalls);
+        }
+        cur = pd;
+    }
+    (domains, total)
+}
+
+fn syscalls(sb: &mut Scrollback) {
+    let (_, before) = sum_domain_syscalls();
+    let t0 = sex_pdx::get_ticks();
+    loop {
+        let elapsed = sex_pdx::get_ticks().saturating_sub(t0);
+        if elapsed >= 1_000 { break; }
+        let _ = sex_pdx::sys_wait_self_ticks((1_000 - elapsed).min(64));
+    }
+    let (domains, after) = sum_domain_syscalls();
+    let elapsed_ms = sex_pdx::get_ticks().saturating_sub(t0).max(1);
+    let rate = after.saturating_sub(before).saturating_mul(1_000) / elapsed_ms;
+    say!(sb, "score syscalls domains={} syscalls_per_s={} total_syscalls={}", domains, rate, after);
+}
+
 /// Bytes logged so far.
 fn log_end() -> usize {
     let mut chunk = [0u8; log::LOG_CHUNK];
@@ -184,10 +238,12 @@ pub fn command(args: &[u8], sb: &mut Scrollback) {
         b"mem" => mem(sb),
         b"idle" => idle(sb),
         b"power" => power(sb),
+        b"frame" => frame(sb),
+        b"syscalls" => syscalls(sb),
         b"launch" => launch(rest, khz, sb),
-        b"" | b"all" => { boot(khz, sb); mem(sb); idle(sb); power(sb); }
+        b"" | b"all" => { boot(khz, sb); mem(sb); idle(sb); power(sb); frame(sb); syscalls(sb); }
         _ => {
-            sb.push(b"Usage: score [all|boot|mem|idle|power|launch NAME TAG]");
+            sb.push(b"Usage: score [all|boot|mem|idle|power|frame|syscalls|launch NAME TAG]");
             sb.push(b"  the x17 scoreboard's numbers (tools/bench/x17), one 'score ...' line each");
         }
     }

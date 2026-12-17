@@ -180,7 +180,7 @@ fn scene(size: (usize, usize), consent: Option<&Consent>, pending: bool) -> Scen
 fn weft_event(e: Event) -> Option<weft::input::Event> {
     use weft::input::{Button, Event as E, Key, Pointer, PointerKind as K};
     Some(match e {
-        Event::KeyUp(_) => return None,
+        Event::KeyUp(_) | Event::Menu(_) => return None,
         Event::Key(k) => E::Key(Key {
             code: k.code,
             shift: k.shift,
@@ -190,6 +190,7 @@ fn weft_event(e: Event) -> Option<weft::input::Event> {
         Event::Close => E::Close,
         Event::Drop { kind, x, y } => E::Drop { kind, x, y },
         Event::DragEnded { target } => E::DragEnded { target },
+        Event::Hidden(_) | Event::Shown => return None,
         Event::Resize { width, height } => E::Resize {
             width: width as u32,
             height: height as u32,

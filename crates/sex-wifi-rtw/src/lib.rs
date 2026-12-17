@@ -69,6 +69,8 @@ pub mod mac;
 pub mod boot;
 pub mod c2h;
 pub mod chan;
+pub mod coex;
+pub mod coex_regs;
 pub mod channel;
 pub mod channel_regs;
 pub mod hostif_regs;

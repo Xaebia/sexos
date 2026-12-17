@@ -8,14 +8,19 @@
 //! `presented` from its flip instead. Each paced frame's interval is kept
 //! for the frame-time gate (`[display.frame.time]`).
 
-/// Three frames per 50 ms = 60 Hz.
-const STEP_X3: u64 = 50;
+/// 60 Hz default frame period in microseconds (rounded up: 16,667 us).
+const STEP_US_60HZ: u64 = 16_667;
 /// Intervals kept for percentiles.
 const KEEP: usize = 128;
 
 pub struct Pacer {
-    /// Next frame due, in ms times three (exact 16.67 ms steps).
-    next3: u64,
+    /// Step per frame in microseconds, rounded up so pacing never runs faster than the panel
+    /// (60 Hz = 16,667 us, 144 Hz = 6,945 us, 240 Hz = 4,167 us, 360 Hz = 2,778 us).
+    step_us: u64,
+    /// Active panel refresh rate in Hz (for telemetry).
+    refresh_hz: u32,
+    /// Next frame due, in microseconds.
+    next_us: u64,
     last: u64,
     running: bool,
     intervals: [u16; KEEP],
@@ -23,19 +28,34 @@ pub struct Pacer {
 }
 
 impl Pacer {
-    pub const fn new() -> Self { Self { next3: 0, last: 0, running: false, intervals: [0; KEEP], count: 0 } }
+    pub const fn new() -> Self {
+        Self { step_us: STEP_US_60HZ, refresh_hz: 60, next_us: 0, last: 0, running: false, intervals: [0; KEEP], count: 0 }
+    }
+    /// Configure pacing from the active display engine's refresh rate in millihertz (e.g. `360_000` = 360 Hz).
+    /// Rounds the frame period up in microseconds so pacing never exceeds the panel refresh rate.
+    pub fn set_refresh_mhz(&mut self, mhz: u32) {
+        let clamped = mhz.clamp(30_000, 360_000) as u64;
+        self.step_us = (1_000_000_000 + clamped - 1) / clamped;
+        self.refresh_hz = ((clamped + 500) / 1000) as u32;
+        self.running = false;
+    }
+    pub const fn refresh_hz(&self) -> u32 { self.refresh_hz }
+    pub const fn step_us(&self) -> u64 { self.step_us }
     /// True when the next animation frame may be drawn at `now` (ms).
-    pub fn due(&self, now: u64) -> bool { !self.running || now * 3 >= self.next3 }
-    /// Ms until the next frame is due (0 when due or not animating).
+    pub fn due(&self, now: u64) -> bool { !self.running || now.saturating_mul(1_000) >= self.next_us }
+    /// Ms until the next frame is due (0 when due or not animating), rounded up.
     pub fn wait(&self, now: u64) -> u64 {
-        if !self.running || now * 3 >= self.next3 { 0 } else { (self.next3 - now * 3 + 2) / 3 }
+        let now_us = now.saturating_mul(1_000);
+        if !self.running || now_us >= self.next_us { 0 } else { (self.next_us - now_us + 999) / 1_000 }
     }
     /// An animation frame was presented at `now`. Returns the interval since
     /// the previous one (None for the first frame of an animation).
     pub fn presented(&mut self, now: u64) -> Option<u64> {
         let interval = if self.running { Some(now.saturating_sub(self.last)) } else { None };
-        // Stay on the 60 Hz grid; after a slow frame start again from now.
-        self.next3 = if self.running && self.next3 + STEP_X3 > now * 3 { self.next3 + STEP_X3 } else { now * 3 + STEP_X3 };
+        // Stay on the active panel refresh grid; after a slow frame start again from now.
+        let now_us = now.saturating_mul(1_000);
+        let step = self.step_us;
+        self.next_us = if self.running && self.next_us + step > now_us { self.next_us + step } else { now_us + step };
         self.last = now;
         self.running = true;
         if let Some(i) = interval { self.intervals[self.count % KEEP] = i.min(u16::MAX as u64) as u16; self.count += 1; }
@@ -64,6 +84,8 @@ pub struct FrameMeter {
     count: usize,
     total_frames: u64,
     slow_frames: u64,
+    slow_threshold_ms: u16,
+    refresh_hz: u32,
     last_ms: u16,
     max_ms: u16,
     hud: bool,
@@ -71,8 +93,24 @@ pub struct FrameMeter {
 
 impl FrameMeter {
     pub const fn new() -> Self {
-        Self { samples: [0; METER_KEEP], count: 0, total_frames: 0, slow_frames: 0, last_ms: 0, max_ms: 0, hud: false }
+        Self {
+            samples: [0; METER_KEEP],
+            count: 0,
+            total_frames: 0,
+            slow_frames: 0,
+            slow_threshold_ms: SLOW_THRESHOLD_MS,
+            refresh_hz: 60,
+            last_ms: 0,
+            max_ms: 0,
+            hud: false,
+        }
     }
+    pub fn set_refresh_mhz(&mut self, mhz: u32) {
+        let clamped = mhz.clamp(30_000, 360_000);
+        self.refresh_hz = (clamped + 500) / 1000;
+        self.slow_threshold_ms = ((1_000_000 / clamped) + 1).max(3) as u16;
+    }
+    pub const fn refresh_hz(&self) -> u32 { self.refresh_hz }
     pub fn set_hud(&mut self, on: bool) -> bool {
         let changed = self.hud != on;
         self.hud = on;
@@ -84,7 +122,7 @@ impl FrameMeter {
         self.samples[self.count % METER_KEEP] = ms;
         self.count = self.count.wrapping_add(1);
         self.total_frames = self.total_frames.wrapping_add(1);
-        if ms >= SLOW_THRESHOLD_MS { self.slow_frames = self.slow_frames.wrapping_add(1); }
+        if ms >= self.slow_threshold_ms { self.slow_frames = self.slow_frames.wrapping_add(1); }
         self.last_ms = ms;
         if ms > self.max_ms { self.max_ms = ms; }
     }

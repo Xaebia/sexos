@@ -62,6 +62,9 @@ pub enum Act {
     /// Byte read-modify-write (rtw89_write8_mask / _set / _clr): (register,
     /// bits cleared, bits set; both already in place).
     Mac8(u32, u8, u8),
+    /// 16-bit read-modify-write (rtw89_write16 / _set / _clr): (register,
+    /// bits cleared, bits set; both already in place).
+    Mac16(u32, u16, u16),
     /// rtw89_write32 of one value to every word from the first register to
     /// the last, inclusive.
     MacFill(u32, u32, u32),
@@ -216,6 +219,11 @@ impl Prog {
             Act::MacWrite(reg, value) => m.write32(reg, value),
             Act::MacRead(reg) => { let v = m.read32(reg); self.keep(v); }
             Act::Mac8(reg, clear, set) => { let v = m.read8(reg); m.write8(reg, (v & !clear) | set); }
+            Act::Mac16(reg, clear, set) => {
+                // rtw89_write16 of a whole value does not read first.
+                let v = if clear == u16::MAX { 0 } else { m.read16(reg) };
+                m.write16(reg, (v & !clear) | set);
+            }
             Act::MacFill(first, last, value) => {
                 let mut reg = first;
                 while reg <= last { m.write32(reg, value); reg += 4; }
