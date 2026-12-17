@@ -259,7 +259,7 @@ mod program {
 
     fn process_event(app: &mut App, burlesque: &mut Burlesque, e: sex_app::Event) -> bool {
         let is_resize = matches!(e, sex_app::Event::Resize { .. });
-        let weft_e = weft::sexos::event(e);
+        let Some(weft_e) = weft::sexos::event(e) else { return false };
         let responses = app.ui.handle(weft_e);
         let mut changed = is_resize;
 

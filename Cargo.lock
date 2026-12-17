@@ -4823,6 +4823,7 @@ dependencies = [
  "sex-time",
  "sex-tls",
  "sex-web",
+ "sha2 0.10.9",
  "silkclient",
  "spin",
 ]
@@ -5558,6 +5559,7 @@ dependencies = [
  "once_cell",
  "pp-rs",
  "rustc-hash 1.1.0",
+ "spirv",
  "thiserror 2.0.21",
  "unicode-ident",
 ]
@@ -6216,6 +6218,9 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 [[package]]
 name = "patchwork"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "path_abs"
@@ -6243,6 +6248,7 @@ dependencies = [
  "sex-image",
  "sex-office",
  "sex-std",
+ "sha2 0.10.9",
  "vellum-edit",
 ]
 
@@ -6266,6 +6272,7 @@ dependencies = [
  "sex-font",
  "sex-pdx",
  "sex-theme",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -8082,6 +8089,9 @@ version = "0.1.0"
 [[package]]
 name = "sex-hotswap"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "sex-html"
@@ -8093,6 +8103,7 @@ version = "0.1.0"
 dependencies = [
  "psl",
  "sex-net-config",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -8565,6 +8576,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-suspend"
+version = "0.1.0"
+
+[[package]]
 name = "sex-textedit"
 version = "0.1.0"
 dependencies = [
@@ -8708,6 +8723,7 @@ dependencies = [
  "sex-html",
  "sex-image",
  "sex-js",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -8780,6 +8796,7 @@ dependencies = [
 name = "sexbell"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "linked_list_allocator",
  "sex-acp",
  "sex-hda-realtek",
@@ -8815,6 +8832,7 @@ version = "0.1.0"
 name = "sexdisplay"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "sex-font",
  "sex-gpu-amd",
  "sex-gpu-intel",
@@ -8921,6 +8939,7 @@ name = "sexnet"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.1",
+ "harness",
  "leeloo-keychain",
  "libsys",
  "linked_list_allocator",
@@ -9466,6 +9485,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "spirv"
+version = "0.4.0+sdk-1.4.341.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
+dependencies = [
+ "bitflags 2.13.1",
+]
+
+[[package]]
 name = "spki"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9494,6 +9522,7 @@ dependencies = [
  "sex-office",
  "sex-pdx",
  "sex-splice",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -10319,6 +10348,9 @@ dependencies = [
 [[package]]
 name = "tether-proto"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "textwrap"

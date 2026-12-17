@@ -6,3 +6,4 @@ license.workspace = true
 description = "Tether v2 multiplexed binary + ACP/RPC protocol shared by SexOS apps/tether and host tether-bridge"
 
 [dependencies]
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
