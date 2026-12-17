@@ -882,6 +882,7 @@ fn bring_up() -> State {
     // No SexOS filesystem here (a Windows RAID volume, say): its own volumes, read only.
     if matches!(state, State::Absent) && sectors >= DEVICE_MIN_SECTORS { crate::volumes::attach_device(sectors); }
     if matches!(state, State::Ready(_)) { crate::organize::mounted(); } else { crate::organize::unmounted(); }
+    crate::updater::disk_readable(matches!(state, State::Ready(_)));
     state
 }
 /// Smallest disk worth scanning for other systems' volumes: 1 MiB.
@@ -935,6 +936,9 @@ fn bring_up_on(sectors: u64) -> State {
                 Err(e) => { sex_pdx::serial_record!("[files.fs.mount.failed] error={:?}", e); State::Absent }
             }
         }
+        // Written by a newer system: never repaired or formatted here. Nothing on it is
+        // reachable from this system, so a trial of it fails (`updater::on_healthy`).
+        Err(Error::TooNew) => { sex_pdx::serial_record!("[files.fs.too_new] reads_up_to={} left_untouched=1", sexfs::READS_UP_TO); State::Absent }
         Err(e) => { sex_pdx::serial_record!("[files.fs.mount.failed] error={:?}", e); State::Absent }
     }
 }
@@ -1087,7 +1091,7 @@ pub fn status(e: Error) -> u8 {
     match e {
         Error::Io | Error::Poisoned => w::IO, Error::Corrupt => w::CORRUPT, Error::NoSpace => w::NO_SPACE, Error::NotFound => w::NOT_FOUND,
         Error::Exists => w::EXISTS, Error::NotDir => w::NOT_DIR, Error::IsDir => w::IS_DIR, Error::NotEmpty => w::NOT_EMPTY,
-        Error::Name | Error::TooBig => w::NAME, Error::Unformatted => w::UNAVAILABLE, Error::Stale => w::STALE,
+        Error::Name | Error::TooBig => w::NAME, Error::Unformatted | Error::TooNew => w::UNAVAILABLE, Error::Stale => w::STALE,
     }
 }
 /// A client's reply slot may hold another service's answer, so ours waits its turn.
@@ -1717,6 +1721,10 @@ pub fn handle(caller: u32, caller_task: u32, a: u64, offset: u64, length: u64) -
     let direct_read = r.kind & !w::AT == w::READ_DIRECT;
     direct::ask(direct_read.then_some(caller));
     if direct_read { r.kind = w::READ | (r.kind & w::AT); }
+    // Services with a region answer only their one narrow request.
+    if let Some(k) = w::SERVICE_CLIENTS.iter().position(|pd| *pd == caller) {
+        return crate::gpu_firmware::handle(w::SERVICE_INDEX_BASE + k, r);
+    }
     let program = program_index(caller);
     if program.is_some() && (w::ORGANIZE_STATE..=w::ORGANIZE_LOG).contains(&r.kind) {
         return w::reply(r.seq, w::DENIED, 0);

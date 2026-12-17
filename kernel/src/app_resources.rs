@@ -763,6 +763,10 @@ pub fn watch(pd:&ProtectionDomain,caller:u64)->[u64;2]{
         Ok(app.task)})();
     result.map_or_else(|e|[e,0],|task|[0,task as u64])
 }
+/// Whether service `holder` watches `client`'s current run. False while the table is busy.
+pub fn watches(holder:u32,client:u32)->bool{
+    apps_lock!().is_some_and(|apps|apps.iter().any(|a|a.ready&&a.target==client&&a.watch.iter().any(|w|w.holder==holder&&w.task==a.task)))
+}
 /// The watcher has dealt with the end of run `task`: its watch goes. It frees nothing
 /// of the run, which never waited for it. Asking twice, or for no watch, changes nothing.
 pub fn unwatch(pd:&ProtectionDomain,caller:u64,task:u64)->u64{

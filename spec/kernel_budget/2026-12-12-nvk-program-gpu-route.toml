@@ -1,0 +1,2 @@
+change = 11
+reason = "Raised. Program rows get the GPU service route (nvidia_gpu::SWEEP_SLOT 265) in the same BOOT loop that grants them Net/VM/Bell, when sexgpu-nv runs. NVK v3 clients (Mesa Vulkan programs, nvkpin) are program rows: app_lifecycle::lend only lends ring/status pages from a program row's arena (x17 nvk-loan-run1 v371). Data-only grant; the service checks the sender per op."
