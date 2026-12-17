@@ -126,6 +126,18 @@ const BAR_HOLD_MAX_MS: u64 = 1000;
 static FRAMES_SHOWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Why the page polls (see `Pace::report`), packed by `tick_inner`.
 static PACE_WHY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// What the downloads looked like at the last tick (queue sizes, bytes in, stage of each),
+/// and for how many ticks in a row that has not changed: see `poll_gap`.
+static POLL_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static POLL_SAME: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// How soon to look at downloads again. Every 2 ms while bytes are coming; once nothing
+/// has moved for a while the looks spread out (8, then 32 ms), so a stalled or refused
+/// request no longer keeps an idle page busy. Any movement brings back 2 ms.
+fn poll_gap(seen: u64) -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    if POLL_SEEN.swap(seen, Relaxed) != seen { POLL_SAME.store(0, Relaxed); return 2; }
+    match POLL_SAME.fetch_add(1, Relaxed) { 0..=24 => 2, 25..=60 => 8, _ => 32 }
+}
 
 /// How smoothly the window ran: once a second with any work in it, one `[web.pace]`
 /// line says how many frames were shown, how long the loop was busy, and the longest
@@ -146,8 +158,8 @@ impl Pace {
             // What kept the page's timer short at the last tick: media loads, script fetches
             // (going+waiting), late pictures (going+waiting), media waiting or asked.
             let why = PACE_WHY.load(core::sync::atomic::Ordering::Relaxed);
-            web_record!("[web.pace] ms={} frames={} busy_ms={} events={} worst_event_ms={} ticks={} worst_tick_ms={} poll=m{}/f{}+{}/p{}+{}/w{}", now - self.since, frames, self.busy, self.events, self.worst_event, self.ticks, self.worst_tick,
-                why >> 24 & 15, why >> 20 & 15, why >> 16 & 15, why >> 12 & 15, why >> 4 & 255, why & 15);
+            web_record!("[web.pace] ms={} frames={} busy_ms={} events={} worst_event_ms={} ticks={} worst_tick_ms={} poll=m{}/f{}+{}/p{}+{}/w{} quiet={}", now - self.since, frames, self.busy, self.events, self.worst_event, self.ticks, self.worst_tick,
+                why >> 24 & 15, why >> 20 & 15, why >> 16 & 15, why >> 12 & 15, why >> 4 & 255, why & 15, POLL_SAME.load(core::sync::atomic::Ordering::Relaxed));
         }
         *self = Pace { since: now, ..Default::default() };
     }
@@ -2571,7 +2583,15 @@ impl Browser {
             | (self.fetch_going.len().min(15) as u32) << 20 | (self.fetch_waiting.len().min(15) as u32) << 16
             | (self.pictures.going.len().min(15) as u32) << 12 | (self.pictures.waiting.len().min(255) as u32) << 4
             | (waiting as u32) | (asked as u32) << 1, core::sync::atomic::Ordering::Relaxed);
-        if let Some(ms) = if waiting || asked { Some(0) } else if loading { Some(media_next.map_or(2, |n| n.min(2))) } else { media_next } {
+        let gap = if loading {
+            let mark = |ex: &net::Exchange| (ex.received() as u64).wrapping_mul(31).wrapping_add(ex.phase().as_ptr() as u64);
+            let seen = self.fetch_going.iter().map(|(_, ex)| mark(ex))
+                .chain(self.pictures.going.iter().map(|g| mark(&g.3)))
+                .chain(self.media_loads.iter().map(|l| mark(&l.ex)))
+                .fold(PACE_WHY.load(core::sync::atomic::Ordering::Relaxed) as u64, |a, m| a.wrapping_mul(1_000_003).wrapping_add(m));
+            poll_gap(seen)
+        } else { 2 };
+        if let Some(ms) = if waiting || asked { Some(0) } else if loading { Some(media_next.map_or(gap, |n| n.min(gap))) } else { media_next } {
             let due = sex_pdx::get_ticks() + ms;
             self.timer = Some(self.timer.map_or(due, |t| t.min(due)));
         }
