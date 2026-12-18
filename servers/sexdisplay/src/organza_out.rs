@@ -230,7 +230,11 @@ mod link {
             sources: sources.len() as u8, items: pieces.len() as u16 };
         if !Page::encode(page, &header, &wire[..sources.len()], &items[..pieces.len()]) { return false; }
         match call(organza::wire::OP_FRAME, sequence) {
-            Ok(answer) if answer == sequence => { unsafe { FAILS = 0; } true }
+            Ok(answer) if answer == sequence => {
+                let fails = unsafe { core::mem::replace(&mut FAILS, 0) };
+                if fails != 0 { sex_pdx::serial_record!("[display.organza] link back after={} tick={}", fails, sex_pdx::get_ticks()); }
+                true
+            }
             result => {
                 // An error word or no answer: this frame goes to the CPU. The
                 // page is spoiled first so a late PD53 never draws it (it
@@ -254,15 +258,23 @@ mod link {
     /// Failed calls in a row and the tick before which Display does not ask again.
     static mut FAILS: u32 = 0;
     static mut PAUSED_UNTIL: u64 = 0;
-    const MAX_FAILS: u32 = 8;
+    /// Longest wait between asks. PD53 goes away on every RTX release and comes
+    /// back as a fresh process on wake (live switching), so Display never stops
+    /// asking for good; only a pixel mismatch turns the link off.
+    const MAX_WAIT_MS: u64 = 8000;
     pub fn enabled() -> bool { unsafe { !DISABLED && sex_pdx::get_ticks() >= PAUSED_UNTIL } }
-    /// A call PD53 did not take or answer: wait 1, 2, 4 ... 128 s, then stop.
+    /// A call PD53 did not take or answer: wait 1, 2, 4, 8, 8 ... s.
     fn pause(why: &str, detail: u64) {
-        let fails = unsafe { FAILS += 1; FAILS };
-        if fails > MAX_FAILS { disable(why); return; }
-        let wait_ms = 1000u64 << (fails - 1);
+        let fails = unsafe { FAILS = FAILS.saturating_add(1); FAILS };
+        let wait_ms = (1000u64 << (fails - 1).min(3)).min(MAX_WAIT_MS);
         unsafe { PAUSED_UNTIL = sex_pdx::get_ticks().saturating_add(wait_ms); }
-        sex_pdx::serial_record!("[display.organza] link paused reason={} detail={:#x} fails={} wait_ms={} tick={}", why, detail, fails, wait_ms, sex_pdx::get_ticks());
+        // A PD53 that comes back is a new process: offer every page again
+        // (a new offer for a row replaces the standing one).
+        unsafe { (*core::ptr::addr_of_mut!(OFFERS)).iter_mut().for_each(|o| *o = (0, 0, 0, 0, 0)); }
+        // Log the first misses of a run of misses, then every 64th.
+        if fails <= 4 || fails % 64 == 0 {
+            sex_pdx::serial_record!("[display.organza] link paused reason={} detail={:#x} fails={} wait_ms={} tick={}", why, detail, fails, wait_ms, sex_pdx::get_ticks());
+        }
     }
     pub fn disable(why: &str) {
         if unsafe { DISABLED } { return; }
