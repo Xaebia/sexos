@@ -8,7 +8,10 @@ use crate::Error;
 
 pub const INSTANCE_SIZE: u64 = 65536;
 pub const COPY_BATCH_BYTES: u64 = 8 * 4096;
-pub const GR_CONTEXT_SLOTS: usize = 32;
+/// Maximum single GR context / child-buffer reservation size (4 GiB).
+pub const MAX_GR_CONTEXT_BYTES: u64 = 1 << 32;
+// Golden set (~12) + fixture child (3) + 8 program slots x 3 extents.
+pub const GR_CONTEXT_SLOTS: usize = 48;
 
 // The ONN R535 second-stage stream binds C67E A8R8G8B8 (format 0xcf).
 // Every visible pixel must carry opaque alpha, including the black bar.
@@ -343,7 +346,7 @@ impl<'a> HostVramEpoch<'a> {
 
 /// Service-owned slot. A successful reservation stays occupied when callers
 /// drop their borrow or a subsequent registration RPC fails.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DisplayVram {
     instance: Option<DisplayInstance>,
     copy_batch: Option<Range>,
@@ -356,6 +359,14 @@ pub struct DisplayVram {
     sync: Option<crate::display_notifier::SyncPage>,
     crc: Option<crate::display_crc::CrcPage>,
     identity_luts: Option<Range>,
+}
+
+impl Default for DisplayVram {
+    fn default() -> Self {
+        Self { instance: None, copy_batch: None, gr_context: [None; GR_CONTEXT_SLOTS],
+            scanout: None, second_scanout: None, third_scanout: None, sync: None,
+            crc: None, identity_luts: None }
+    }
 }
 
 impl DisplayVram {
@@ -379,7 +390,7 @@ impl DisplayVram {
         live: Option<&[Range]>, firmware_bar1_root: Option<Range>, bytes: u64,
         alignment: u64) -> Result<GrVramReservation, Error>
     {
-        if bytes == 0 || bytes > 1 << 30 || bytes % 4096 != 0 || alignment < 4096
+        if bytes == 0 || bytes > MAX_GR_CONTEXT_BYTES || bytes % 4096 != 0 || alignment < 4096
             || alignment > 1 << 30 || !alignment.is_power_of_two()
         {
             return Err(Error::Gsp("invalid GR context allocation size/alignment"));
@@ -1518,6 +1529,58 @@ mod gr_context_tests {
         assert_eq!(copy.addr, 0x104000);
         assert!(owner.reserve_gr_context_extent(&info, info.fb_length,
             Some(&[]), None, 0, 0x1000).is_err());
+    }
+
+    #[test]
+    fn gr_context_child_buffer_ceiling_supports_2gib_and_4gib_pools() {
+        const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+        const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+        const CHUNK: u64 = 65536;
+        assert_eq!(MAX_GR_CONTEXT_BYTES, FOUR_GIB);
+
+        // Modeled 8 GiB GA104 host-eligible VRAM region (matching x17 RTX 3070 Laptop).
+        let mut raw = [0u8; crate::rm::STATIC_INFO_SIZE];
+        raw[840..844].copy_from_slice(&1u32.to_le_bytes());
+        raw[848..856].copy_from_slice(&0x0208_0000u64.to_le_bytes());
+        raw[856..864].copy_from_slice(&0x1f28d_ffffu64.to_le_bytes());
+        raw[848 + 28] = 1;
+        raw[848 + 29] = 1;
+        raw[1752..1760].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+        let info = StaticInfo::parse(&raw).unwrap();
+
+        // 2 GiB pool reservation (32768 * 64 KiB) succeeds with 64 KiB alignment.
+        let mut owner2 = DisplayVram::default();
+        let pool2 = owner2.reserve_gr_context_extent(&info, 0x1f28e_0000,
+            Some(&[]), None, TWO_GIB, CHUNK).unwrap();
+        assert_eq!(pool2.extent().size, TWO_GIB);
+        assert_eq!(pool2.extent().addr % CHUNK, 0);
+        assert!(pool2.extent().end() <= 0x1f28e_0000);
+
+        // 4 GiB pool reservation (ceiling) succeeds.
+        let mut owner4 = DisplayVram::default();
+        let pool4 = owner4.reserve_gr_context_extent(&info, 0x1f28e_0000,
+            Some(&[]), None, FOUR_GIB, CHUNK).unwrap();
+        assert_eq!(pool4.extent().size, FOUR_GIB);
+        assert_eq!(pool4.extent().addr % CHUNK, 0);
+        assert!(pool4.extent().end() <= 0x1f28e_0000);
+
+        // Exceeding 4 GiB, unaligned sizes, or invalid alignments are still rejected.
+        assert_eq!(
+            owner4.reserve_gr_context_extent(&info, 0x1f28e_0000, Some(&[]), None, FOUR_GIB + 4096, CHUNK).unwrap_err(),
+            Error::Gsp("invalid GR context allocation size/alignment"),
+        );
+        assert_eq!(
+            owner4.reserve_gr_context_extent(&info, 0x1f28e_0000, Some(&[]), None, TWO_GIB + 1, CHUNK).unwrap_err(),
+            Error::Gsp("invalid GR context allocation size/alignment"),
+        );
+        assert_eq!(
+            owner4.reserve_gr_context_extent(&info, 0x1f28e_0000, Some(&[]), None, TWO_GIB, 2048).unwrap_err(),
+            Error::Gsp("invalid GR context allocation size/alignment"),
+        );
+        assert_eq!(
+            owner4.reserve_gr_context_extent(&info, 0x1f28e_0000, Some(&[]), None, TWO_GIB, 3 * 4096).unwrap_err(),
+            Error::Gsp("invalid GR context allocation size/alignment"),
+        );
     }
 
     #[test]

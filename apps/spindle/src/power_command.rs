@@ -193,6 +193,20 @@ pub fn gpu_command(args: &[u8], sb: &mut Scrollback) {
             crate::hw_command::newest(b"[sexacpi.gpu.on]", sb);
             crate::hw_command::newest(b"[sexacpi.gpu]", sb);
             crate::hw_command::newest(b"[gpu.power] ", sb);
+            if let Some(t) = gpu_telemetry() {
+                let boost = if t.boosted != 0 { "on" } else { "off" };
+                say!(
+                    sb,
+                    "  RTX telemetry: temp={} C  vram={}/{} MiB  boost={}  nvdec={} nvenc={} ofa={}",
+                    t.temp_c,
+                    t.vram_used_mib,
+                    t.vram_total_mib,
+                    boost,
+                    t.nvdec,
+                    t.nvenc,
+                    t.ofa,
+                );
+            }
             return;
         }
         _ => { sb.push(usage); return; }
@@ -201,5 +215,40 @@ pub fn gpu_command(args: &[u8], sb: &mut Scrollback) {
     match p::control(p::CTL_DGPU, mode) {
         Ok(()) => say!(sb, "{} `gpu nvidia status` shows the result.", said),
         Err(e) => say!(sb, "gpu: not changed (status={:#x})", e),
+    }
+}
+
+/// (Kept here, not in sex_pdx::nvidia_gpu: that file is host-included by kernel gates.)
+/// Query live read-only GPU telemetry from `sexgpu-nv` (`sex_pdx::nvidia_gpu::v3::TELEMETRY`, `epoch = 0`).
+///
+/// Returns `None` gracefully if `sexgpu-nv` is absent, dormant, restarts, times out,
+/// or returns an NVK v3 error word (`>= sex_pdx::nvidia_gpu::v3::ERROR_FLOOR`).
+fn gpu_telemetry() -> Option<sex_pdx::nvidia_gpu::v3::Telemetry> {
+    let w = sex_pdx::nvidia_gpu::v3::Call::Telemetry { epoch: 0 }.wire();
+    let deadline = sex_pdx::get_ticks().saturating_add(250);
+    let mut cur = sex_pdx::ipc_recv::pdx_call_recv(
+        sex_pdx::nvidia_gpu::SWEEP_SLOT,
+        w.opcode,
+        w.args[0],
+        w.args[1],
+        w.args[2],
+    )
+    .ok()?;
+    loop {
+        if let Some(m) = cur {
+            if m.type_id == 1 && m.caller_pd == sex_pdx::nvidia_gpu::GPU_PD {
+                if sex_pdx::ipc_recv::is_peer_restarted(&m, sex_pdx::nvidia_gpu::GPU_PD) {
+                    return None;
+                }
+                return sex_pdx::nvidia_gpu::v3::Telemetry::unpack(m.arg0);
+            }
+        }
+        if sex_pdx::get_ticks() > deadline {
+            return None;
+        }
+        cur = sex_pdx::pdx_try_listen_raw(0);
+        if cur.is_none() {
+            sex_pdx::sys_yield();
+        }
     }
 }

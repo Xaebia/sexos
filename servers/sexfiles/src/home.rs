@@ -130,7 +130,7 @@ fn deep<R>(f: impl FnOnce() -> R) -> R {
     unsafe {
         DEEP_IN = true;
         core::arch::asm!("mov r12, rsp", "mov rsp, {top}", "call {enter}", "mov rsp, r12",
-            top = in(reg) top, enter = sym enter, in("rdi") &mut call as *mut &mut dyn FnMut(),
+            top = in(reg) top, enter = in(reg) enter as extern "C" fn(*mut &mut dyn FnMut()) as usize, in("rdi") &mut call as *mut &mut dyn FnMut(),
             out("r12") _, clobber_abi("C"));
         DEEP_IN = false;
     }

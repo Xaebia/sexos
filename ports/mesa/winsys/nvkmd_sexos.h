@@ -47,6 +47,9 @@ NVKMD_DECL_SUBCLASS(dev, sexos);
 struct nvkmd_sexos_mem {
    struct nvkmd_mem base;
    struct sexos_nvk_mem mem;
+   struct sexos_nvk_chunk vram_chunk;
+   struct sexos_nvk_chunk *vram_chunks[1];
+   bool is_vram;
 };
 NVKMD_DECL_SUBCLASS(mem, sexos);
 
