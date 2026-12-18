@@ -9,3 +9,4 @@ links = "SDL2"
 [dependencies]
 sex-std = { path = "../sex-std" }
 sex-libc = { path = "../sex-libc" }
+sex-fpkit = { path = "../sex-fpkit" }

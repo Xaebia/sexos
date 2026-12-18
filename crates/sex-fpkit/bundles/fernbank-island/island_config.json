@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0.0",
+  "id": "fernbank-island",
+  "name": "Fernbank Island",
+  "seed": 44920260717,
+  "island_radius_m": 240.0,
+  "world_radius_m": 420.0,
+  "sea_level_m": 0.0,
+  "plateau_elevation_m": 40.0,
+  "tunnel_ring_radius_m": 272.0,
+  "tunnel_ring_depth_m": -7.5,
+  "waterfall_cliff_z_m": 4.0,
+  "alpine_lake_center": [0.0, 40.0, 58.0],
+  "plunge_pool_center": [0.0, 1.2, -32.0],
+  "surf_break_center": [-118.0, 0.0, -148.0],
+  "harbor_village_center": [96.0, 2.5, -112.0],
+  "old_town_center": [-96.0, 41.0, 62.0],
+  "lookout_spire_center": [108.0, 44.0, 74.0],
+  "bunker_door_center": [38.0, 3.5, -14.0],
+  "dark_ops_core_center": [18.0, 4.0, 26.0],
+  "sdf_cave_center": [-32.0, 3.0, 28.0],
+  "recycled_asset_roots": [
+    "assets/props",
+    "assets/materials"
+  ]
+}

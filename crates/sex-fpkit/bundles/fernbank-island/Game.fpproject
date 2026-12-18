@@ -1,0 +1,23 @@
+{
+  "name": "Fernbank Island",
+  "launch": {
+    "level": "fernbank-island",
+    "spawn": "harbor",
+    "width": 1280,
+    "height": 720,
+    "render_scale": 1.0,
+    "frame_budget_ms": 16.67,
+    "fixed_resolution": false
+  },
+  "plugins": [
+    "island-world",
+    "avatar-controller",
+    "jetpack",
+    "wingsuit",
+    "skate-v2",
+    "voyager-fps",
+    "neptune-water",
+    "atmosphere-weather",
+    "spatial-audio"
+  ]
+}
