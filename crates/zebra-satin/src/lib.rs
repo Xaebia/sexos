@@ -25,9 +25,11 @@ use zebra::quant::GgmlType;
 use zebra_cli::GpuBackend;
 
 const PAGE: u64 = 4096;
-/// Most positions a sequence holds (the KV cache is sized once, at load; 1024 keeps
-/// Llama 3.2 3B's 1.8 GB of weights and its KV cache inside lane 0's 2 GiB).
-const MAX_CTX: usize = 1024;
+/// Most positions a sequence holds. The KV cache is sized once, at load: the longest
+/// power of two up to this (and the model's own) that fits next to the weights in
+/// the platform's VRAM (`Platform::vram_bytes`), at least `MIN_CTX`.
+const MAX_CTX: usize = 8192;
+const MIN_CTX: usize = 512;
 /// Most tokens one `run` takes (they still go one pass each).
 const BATCH: usize = 64;
 const MAX_SM_COUNT: u32 = 40;
@@ -68,6 +70,10 @@ pub trait Platform: Queue + Send + 'static {
     /// Memory pieces held (pins, VRAM allocations), for the log.
     fn pieces(&self) -> usize {
         0
+    }
+    /// Device memory this program may take in all (weights, activations, KV cache).
+    fn vram_bytes(&self) -> u64 {
+        2 << 30
     }
 }
 
@@ -466,7 +472,7 @@ fn kind(m: &Mat<'_>) -> Result<(), String> {
 
 impl<P: Platform> SatinModel<P> {
     /// Puts `m` on the GPU `platform` reaches: compiles the kernels, uploads the
-    /// weights, and sizes the KV cache for up to `MAX_CTX` positions.
+    /// weights, and sizes the KV cache for the longest context that fits (see `MAX_CTX`).
     pub fn new(m: &Model<'_>, mut platform: P) -> Result<Arc<dyn GpuBackend>, String> {
         let c = &m.cfg;
         if c.residual_scale != 1.0 || c.logit_scale != 1.0 {
@@ -495,7 +501,6 @@ impl<P: Platform> SatinModel<P> {
             eps: c.eps,
             scale: c.attn_scale,
         };
-        let ctx = c.ctx_train.clamp(16, MAX_CTX);
         let t0 = platform.now_ms();
         let (device_pages, staging_pages) = platform.sizes();
         let device = platform.sysmem(device_pages).map_err(e("device memory"))?;
@@ -515,12 +520,22 @@ impl<P: Platform> SatinModel<P> {
         };
         let kvd = shape.kvd();
         let floats = |n: usize| ((n * 4) as u64 + 255) & !255;
-        let small = (floats(c.dim) * 4 + floats(shape.heads * c.head_dim) * 2 + floats(kvd) * 2 + floats(c.ff) * 2
-            + floats(shape.heads * ctx) + floats(c.vocab))
-            + c.layers as u64 * (floats(c.dim) * 2 + floats(kvd) * 2 + floats(shape.heads * c.head_dim) + floats(c.head_dim) * 2)
-            + floats(c.dim) + floats(c.rope_dim / 2 + 1);
-        let kv = 2 * ((c.layers * ctx * kvd * 2) as u64 + 255);
-        let total = wbytes + small + kv + (1 << 20);
+        let need = |ctx: usize| {
+            let small = (floats(c.dim) * 4 + floats(shape.heads * c.head_dim) * 2 + floats(kvd) * 2 + floats(c.ff) * 2
+                + floats(shape.heads * ctx) + floats(c.vocab))
+                + c.layers as u64 * (floats(c.dim) * 2 + floats(kvd) * 2 + floats(shape.heads * c.head_dim) + floats(c.head_dim) * 2)
+                + floats(c.dim) + floats(c.rope_dim / 2 + 1);
+            let kv = 2 * ((c.layers * ctx * kvd * 2) as u64 + 255);
+            wbytes + small + kv + (1 << 20)
+        };
+        // The longest power-of-two context that fits (VRAM pieces are 16 MiB: keep one spare).
+        let room = platform.vram_bytes().saturating_sub(16 << 20);
+        let top = c.ctx_train.clamp(16, MAX_CTX);
+        let mut ctx = if top.is_power_of_two() { top } else { top.next_power_of_two() / 2 };
+        while ctx > MIN_CTX.min(top) && need(ctx) > room {
+            ctx /= 2;
+        }
+        let total = need(ctx);
         let region = platform.vram(total.div_ceil(PAGE)).map_err(e("VRAM"))?;
         let vram = Vram { region, used: 0 };
         let setup = sex_satin::push::ComputeSetup {
