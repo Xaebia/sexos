@@ -135,6 +135,22 @@ class FakeTether:
         return 0, 'ok\n'
 
 
+ALL_LANES = tuple(f'P{i}' for i in range(1, 20))
+
+
+def write_proofs(d, lanes=ALL_LANES, image='test/x17-900', **override):
+    """Valid x17 proof receipts (with evidence files) for `lanes` under folder d."""
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    for lid in lanes:
+        (d / f'{lid}.log').write_text(f'{lid} proof log\n')
+        rec = {'schema': 'sexos.x17_proof/1', 'lane': lid, 'result': 'pass', 'image': image,
+               'date': '2026-12-18', 'summary': f'{lid} proof run', 'evidence': [f'{lid}.log']}
+        rec.update(override.get(lid, {}))
+        (d / f'{lid}.json').write_text(json.dumps(rec))
+    return d
+
+
 class BetaGateTest(unittest.TestCase):
     def setUp(self):
         self.m = load_run_checks()
@@ -149,7 +165,11 @@ class BetaGateTest(unittest.TestCase):
         else:
             os.environ['SEXOS_ATTACHED_HW'] = self._old_hw
 
-    def _run_mocked(self, argv, fake_tether):
+    def _run_mocked(self, argv, fake_tether, proofs=True):
+        if proofs and '--proofs' not in argv:
+            pd = tempfile.mkdtemp()
+            self.addCleanup(__import__('shutil').rmtree, pd, True)
+            argv = [*argv, '--proofs', str(write_proofs(pd))]
         out_buf, err_buf = io.StringIO(), io.StringIO()
         with mock.patch.object(self.m, 'Tether', return_value=fake_tether):
             with redirect_stdout(out_buf), redirect_stderr(err_buf):
@@ -159,7 +179,7 @@ class BetaGateTest(unittest.TestCase):
     def _assert_report_schema(self, report):
         required_keys = {
             'schema', 'suite', 'title', 'tag', 'issue', 'generated_at', 'dry_run',
-            'full_suite', 'skip_unattached', 'strict_optional', 'attached_hardware',
+            'full_suite', 'skip_unattached', 'proofs', 'image', 'attached_hardware',
             'boot_cmd', 'boot_ok', 'tether_connected', 'preflight', 'counts',
             'all_required_passed', 'all_checks_passed', 'release_ready', 'exit_code', 'lanes',
         }
@@ -167,7 +187,7 @@ class BetaGateTest(unittest.TestCase):
         self.assertEqual(report['schema'], 'sexos.beta_gate_report/1')
         self.assertEqual(report['suite'], 'v1.0-beta')
         count_keys = {
-            'total', 'passed', 'failed', 'skipped',
+            'total', 'passed', 'failed', 'skipped', 'not_run',
             'required_total', 'required_passed', 'required_failed', 'required_skipped',
             'optional_total', 'optional_passed', 'optional_failed', 'optional_skipped',
         }
@@ -182,7 +202,7 @@ class BetaGateTest(unittest.TestCase):
             self.assertEqual(set(ln.keys()), lane_keys)
             self.assertIn(ln['category'], ('A', 'B', 'C', 'D'))
             self.assertIn(ln['tier'], ('required', 'hardware_optional'))
-            self.assertIn(ln['status'], ('PASS', 'FAIL', 'SKIPPED'))
+            self.assertIn(ln['status'], ('PASS', 'FAIL', 'SKIPPED', 'DRY'))
 
     def test_beta_suite_and_p_checks_parse_and_use_real_queries(self):
         suite = self.m.load_suite(HERE / 'x17/beta_suite.toml', repo_root=REPO)
@@ -243,7 +263,7 @@ class BetaGateTest(unittest.TestCase):
                 ['--suite', 'v1.0-beta', '--skip-unattached', '--out', d],
                 fake,
             )
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 1)  # a skipped lane is not a pass
             report = json.loads((Path(d) / 'beta_gate_report.json').read_text())
             self._assert_report_schema(report)
             by_id = {ln['id']: ln for ln in report['lanes']}
@@ -266,7 +286,7 @@ class BetaGateTest(unittest.TestCase):
                 ['--suite', 'v1.0-beta', '--skip-unattached', '--hardware', 'bt_headset', '--hardware', 'gamepad', '--out', d],
                 fake,
             )
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 1)
             report = json.loads((Path(d) / 'beta_gate_report.json').read_text())
             by_id = {ln['id']: ln for ln in report['lanes']}
             self.assertEqual(by_id['P3']['status'], 'PASS')
@@ -365,7 +385,8 @@ class BetaGateTest(unittest.TestCase):
                 f'[[lane]]\nid = "A1"\ncategory = "A"\ntier = "required"\ncheck = "{root / "c.toml"}"\n'
                 'assertions = ["tether", "serial"]\n'
             )
-            rc, _, _ = self._run_mocked(['--suite', str(suite_file), '--out', d], fake)
+            rc, _, _ = self._run_mocked(['--suite', str(suite_file), '--out', d,
+                                         '--proofs', str(write_proofs(root / 'proofs', ['A1']))], fake)
             self.assertEqual(rc, 0)
             report = json.loads((root / 'beta_gate_report.json').read_text())
             self.assertTrue(report['all_checks_passed'])
@@ -375,8 +396,7 @@ class BetaGateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             fake = FakeTether(connected=True, overrides={'wifi': 'tests: ba=off\n'})
             rc, _, stderr = self._run_mocked(['--suite', 'v1.0-beta', '--out', d], fake)
-            self.assertEqual(rc, 0)
-            self.assertIn('hardware_optional lane(s) FAILED', stderr)
+            self.assertEqual(rc, 1)  # an optional lane that ran and failed fails the gate
             report = json.loads((Path(d) / 'beta_gate_report.json').read_text())
             by_id = {ln['id']: ln for ln in report['lanes']}
             self.assertEqual(by_id['P4']['status'], 'FAIL')
@@ -384,10 +404,6 @@ class BetaGateTest(unittest.TestCase):
             self.assertFalse(report['all_checks_passed'])
             self.assertFalse(report['release_ready'])
 
-        with tempfile.TemporaryDirectory() as d:
-            fake = FakeTether(connected=True, overrides={'wifi': 'tests: ba=off\n'})
-            rc, _, _ = self._run_mocked(['--suite', 'v1.0-beta', '--strict-optional', '--out', d], fake)
-            self.assertEqual(rc, 1)
 
     def test_preflight_failure_skips_lanes(self):
         with tempfile.TemporaryDirectory() as d:
@@ -458,8 +474,61 @@ class BetaGateTest(unittest.TestCase):
             self._assert_report_schema(report)
             self.assertTrue(report['dry_run'])
             self.assertFalse(report['release_ready'])
-            self.assertEqual(report['counts']['required_passed'], 13)
+            self.assertFalse(report['all_required_passed'])
+            # A dry run checks nothing, so it passes nothing.
+            self.assertEqual(report['counts']['passed'], 0)
+            self.assertEqual(report['counts']['not_run'], 13)
             self.assertEqual(report['counts']['optional_skipped'], 6)
+            self.assertTrue(all(ln['status'] in ('DRY', 'SKIPPED') for ln in report['lanes']))
+
+    def test_missing_proof_receipt_fails_lane(self):
+        with tempfile.TemporaryDirectory() as d:
+            proofs = write_proofs(Path(d) / 'proofs', [x for x in ALL_LANES if x != 'P5'])
+            rc, _, _ = self._run_mocked(
+                ['--suite', 'v1.0-beta', '--hardware', ALL_HW, '--out', d, '--proofs', str(proofs)],
+                FakeTether(connected=True))
+            self.assertEqual(rc, 1)
+            report = json.loads((Path(d) / 'beta_gate_report.json').read_text())
+            by_id = {ln['id']: ln for ln in report['lanes']}
+            self.assertEqual(by_id['P5']['status'], 'FAIL')
+            self.assertIn('no x17 proof receipt', by_id['P5']['detail'])
+            self.assertIn('7-day soak', by_id['P5']['detail'])
+            self.assertFalse(report['release_ready'])
+
+    def test_no_proofs_dir_fails_every_lane(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, _, _ = self._run_mocked(['--suite', 'v1.0-beta', '--hardware', ALL_HW, '--out', d],
+                                        FakeTether(connected=True), proofs=False)
+            self.assertEqual(rc, 1)
+            report = json.loads((Path(d) / 'beta_gate_report.json').read_text())
+            self.assertEqual(report['counts']['passed'], 0)
+            self.assertEqual(report['counts']['failed'], 19)
+            self.assertFalse(report['all_required_passed'])
+
+    def test_bad_receipts_fail(self):
+        bad = {
+            'P1': {'result': 'fail'},
+            'P2': {'lane': 'P3'},
+            'P3': {'evidence': []},
+            'P4': {'evidence': ['nope.log']},
+            'P5': {'evidence': ['../outside.log']},
+            'P6': {'schema': 'other'},
+            'P7': {'summary': ''},
+            'P8': {'image': 'test/x17-1'},
+        }
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'outside.log').write_text('x\n')
+            proofs = write_proofs(Path(d) / 'proofs', **bad)
+            (proofs / 'P9.log').write_text('')  # empty evidence
+            rc, _, _ = self._run_mocked(
+                ['--suite', 'v1.0-beta', '--hardware', ALL_HW, '--out', d, '--proofs', str(proofs),
+                 '--image', 'test/x17-900'], FakeTether(connected=True))
+            self.assertEqual(rc, 1)
+            report = json.loads((Path(d) / 'beta_gate_report.json').read_text())
+            by_id = {ln['id']: ln for ln in report['lanes']}
+            for lid in (*bad, 'P9'):
+                self.assertEqual(by_id[lid]['status'], 'FAIL', lid)
+            self.assertEqual(by_id['P10']['status'], 'PASS')
 
     def test_loader_rejects_invalid_manifests(self):
         with tempfile.TemporaryDirectory() as d:

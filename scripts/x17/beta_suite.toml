@@ -1,11 +1,16 @@
 # SexOS 1.0 Beta Unified Release Gate manifest (Megawave 6 Lane P20, #1557).
-# Run with: python3 scripts/x17/run_checks.py --suite v1.0-beta [--skip-unattached] [--hardware TAG ...]
+# Run with: python3 scripts/x17/run_checks.py --suite v1.0-beta --proofs DIR [--image ID]
+#
+# A lane PASSes only when its on-device check (check = ...) passes on the tethered x17
+# AND DIR/<id>.json is a valid x17 proof receipt for proof_goal (see run_checks.py). The
+# on-device checks are smoke tests; they never stand in for the proof. No receipt: FAIL.
 #
 # Tiers:
-#   - "required":          MUST pass on the combined image. Failure blocks exit code 0.
-#   - "hardware_optional": Requires external hardware/peers/media not built into the bare x17.
-#                          Skipped cleanly ONLY when --skip-unattached is passed and at least
-#                          one tag in `hardware` is absent from --hardware / SEXOS_ATTACHED_HW.
+#   - "required":          no external hardware needed.
+#   - "hardware_optional": needs external hardware/peers/media not built into the bare x17.
+#                          With --skip-unattached it is SKIPPED when a tag in `hardware` is
+#                          absent from --hardware / SEXOS_ATTACHED_HW. A skipped lane is not
+#                          a pass: the release needs every lane, optional ones included.
 #
 # Categories match #1557:
 #   A = The machine works every day (x17)

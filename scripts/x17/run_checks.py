@@ -4,7 +4,7 @@
 
   run_checks.py --train test/x17-N [--only NAME ...] [--out DIR]
   run_checks.py --check scripts/x17/checks/foo.toml          one file, no train needed
-  run_checks.py --suite v1.0-beta [--skip-unattached] [--hardware TAG ...] [--out DIR]
+  run_checks.py --suite v1.0-beta --proofs DIR [--image ID] [--skip-unattached] [--hardware TAG ...] [--out DIR]
 
 Run it on the Mac after the train is installed and the x17 is tethered (tether_host.py
 serve running, Spindle connected). For every series the train carries, it runs the
@@ -42,6 +42,22 @@ for the x17 to reconnect by itself. A train whose tether does not come back on i
 fails (results.md says so) and the exit is 2.
 
 Exit 0 when every check that ran passed, 1 when one failed, 2 when the tether is down.
+
+--suite: a lane passes only when BOTH its on-device check passes AND the lane's x17
+proof receipt is present and valid. The on-device checks are short smoke tests; the
+#1557 proofs (8 h on the RTX, a 7-day soak, 2 h of Bluetooth music, ...) are long runs
+recorded as receipts, one per lane, at PROOFS/<lane>.json:
+
+  {"schema": "sexos.x17_proof/1", "lane": "P1", "result": "pass",
+   "image": "test/x17-N or the image hash", "date": "2026-12-18",
+   "summary": "8 h 04 min on the RTX, 50/50 switches, 0 hangs, reset recovered",
+   "evidence": ["p1/soak.log", "p1/switches.log"]}
+
+evidence paths are relative to PROOFS and must be non-empty files. A missing, unreadable
+or non-pass receipt FAILs the lane: no receipt, no pass. --image, when given, must match
+every receipt's image. A skipped lane (--skip-unattached, a failed dependency) or a dry
+run never counts as a pass; release_ready is true only when every lane of the full suite
+passed. Exit 0 only when every selected lane passed (a dry run exits 0 and passes nothing).
 """
 import argparse, datetime, json, os, re, subprocess, sys, time
 from pathlib import Path
@@ -57,6 +73,7 @@ RECORD = '.x17-train.json'
 SUITES = {'v1.0-beta': Path(__file__).resolve().parent / 'beta_suite.toml'}
 SUITE_SCHEMA = 'sexos.beta_suite/1'
 REPORT_SCHEMA = 'sexos.beta_gate_report/1'
+PROOF_SCHEMA = 'sexos.x17_proof/1'
 VALID_CATEGORIES = ('A', 'B', 'C', 'D')
 VALID_TIERS = ('required', 'hardware_optional')
 VALID_ASSERTIONS = ('tether', 'serial', 'log', 'screenshot')
@@ -423,6 +440,44 @@ def load_suite(suite_path, repo_root=ROOT):
     }
 
 
+def check_receipt(proofs_dir, lane_id, image=None):
+    """(ok, detail, receipt) for PROOFS/<lane>.json. Anything short of a well-formed pass
+    receipt with existing, non-empty evidence files is a failure."""
+    if proofs_dir is None:
+        return False, 'no x17 proof receipt (pass --proofs DIR)', None
+    path = Path(proofs_dir) / f'{lane_id}.json'
+    if not path.is_file():
+        return False, f'no x17 proof receipt ({path} missing)', None
+    try:
+        rec = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        return False, f'x17 proof receipt unreadable: {exc}', None
+    if not isinstance(rec, dict) or rec.get('schema') != PROOF_SCHEMA:
+        return False, f'x17 proof receipt {path.name}: schema is not {PROOF_SCHEMA}', None
+    if rec.get('lane') != lane_id:
+        return False, f'x17 proof receipt {path.name} is for lane {rec.get("lane")!r}', None
+    if rec.get('result') != 'pass':
+        return False, f'x17 proof receipt says result={rec.get("result")!r}', None
+    for field in ('image', 'date', 'summary'):
+        if not isinstance(rec.get(field), str) or not rec[field].strip():
+            return False, f'x17 proof receipt {path.name}: {field} missing', None
+    if image and rec['image'] != image:
+        return False, f'x17 proof receipt is for image {rec["image"]!r}, not {image!r}', None
+    evidence = rec.get('evidence')
+    if not isinstance(evidence, list) or not evidence:
+        return False, f'x17 proof receipt {path.name}: no evidence files', None
+    base = Path(proofs_dir).resolve()
+    for ev in evidence:
+        if not isinstance(ev, str) or not ev.strip():
+            return False, f'x17 proof receipt {path.name}: bad evidence entry {ev!r}', None
+        f = (base / ev).resolve()
+        if base not in f.parents:
+            return False, f'x17 proof receipt {path.name}: evidence {ev!r} is outside {proofs_dir}', None
+        if not f.is_file() or f.stat().st_size == 0:
+            return False, f'x17 proof receipt {path.name}: evidence {ev!r} missing or empty', None
+    return True, f'proof: {rec["summary"].strip()} ({rec["image"]})', rec
+
+
 def suite_counts(lanes):
     req = [ln for ln in lanes if ln['tier'] == 'required']
     opt = [ln for ln in lanes if ln['tier'] == 'hardware_optional']
@@ -431,6 +486,7 @@ def suite_counts(lanes):
         'passed': sum(ln['status'] == 'PASS' for ln in lanes),
         'failed': sum(ln['status'] == 'FAIL' for ln in lanes),
         'skipped': sum(ln['status'] == 'SKIPPED' for ln in lanes),
+        'not_run': sum(ln['status'] == 'DRY' for ln in lanes),
         'required_total': len(req),
         'required_passed': sum(ln['status'] == 'PASS' for ln in req),
         'required_failed': sum(ln['status'] == 'FAIL' for ln in req),
@@ -496,9 +552,9 @@ def _dry_run_check(name, text):
         'name': data.get('name', name),
         'about': data.get('about', ''),
         'proof': data.get('proof', ''),
-        'result': 'pass',
+        'result': 'dry run',
         'steps': len(data.get('step', [])),
-        'detail': '(dry run)',
+        'detail': '(dry run: nothing was checked)',
         'seconds': 0.0,
     }
 
@@ -557,7 +613,8 @@ def _base_report(suite, a, attached_hw, full_suite, boot_ok):
         'dry_run': bool(a.dry_run),
         'full_suite': bool(full_suite),
         'skip_unattached': bool(a.skip_unattached),
-        'strict_optional': bool(a.strict_optional),
+        'proofs': str(a.proofs) if a.proofs else None,
+        'image': a.image,
         'attached_hardware': sorted(attached_hw),
         'boot_cmd': a.boot_cmd,
         'boot_ok': boot_ok,
@@ -643,16 +700,18 @@ def run_suite(t, suite, a, out):
     preflight_ok = True
     if suite.get('_preflight_text') and full_suite and not a.no_preflight:
         pf = _dry_run_check('preflight', suite['_preflight_text']) if a.dry_run else run_check(t, 'preflight', suite['_preflight_text'], out)
-        pf_status = 'PASS' if pf['result'] == 'pass' else 'FAIL'
+        pf_status = 'DRY' if a.dry_run else ('PASS' if pf['result'] == 'pass' else 'FAIL')
         report['preflight'] = {**pf, 'status': pf_status}
-        preflight_ok = pf_status == 'PASS'
+        preflight_ok = pf_status in ('PASS', 'DRY')
         print(f'preflight: {pf_status} {pf["detail"]}', flush=True)
 
     lane_records = []
     lane_status = {}
     for ln in selected:
         missing_hw = [h for h in ln['hardware'] if h not in attached_hw]
-        blocked_by = [d for d in ln['depends_on'] if d in lane_status and lane_status[d] != 'PASS']
+        # Blocked when a dependency's on-device check did not pass (a dependency that only
+        # lacks its proof receipt still FAILs, but its dependents are still checked).
+        blocked_by = [d for d in ln['depends_on'] if d in lane_status and lane_status[d] not in ('PASS', 'DRY', 'NO_PROOF')]
         if not preflight_ok:
             rec = _lane_record(ln, 'SKIPPED', 'skipped', detail='preflight failed', missing_hw=missing_hw)
         elif ln['tier'] == 'hardware_optional' and missing_hw and a.skip_unattached:
@@ -669,26 +728,32 @@ def run_suite(t, suite, a, out):
             )
         else:
             r = _dry_run_check(ln['name'], ln['_check_text']) if a.dry_run else run_check(t, ln['name'], ln['_check_text'], out)
-            st = 'PASS' if r['result'] == 'pass' else 'FAIL'
+            detail = r['detail']
+            if a.dry_run:
+                st = 'DRY'
+            elif r['result'] != 'pass':
+                st = 'FAIL'
+            else:
+                ok, why, _ = check_receipt(a.proofs, ln['id'], a.image)
+                st = 'PASS' if ok else 'FAIL'
+                detail = why if ok else f'on-device check passed, but {why}; needed: {ln["proof_goal"]}'
             rec = _lane_record(
                 ln, st, r['result'], steps=r['steps'], seconds=r['seconds'],
-                detail=r['detail'], missing_hw=missing_hw,
+                detail=detail, missing_hw=missing_hw,
             )
         lane_records.append(rec)
-        lane_status[ln['id']] = rec['status']
+        lane_status[ln['id']] = 'NO_PROOF' if (rec['status'] == 'FAIL' and rec['result'] == 'pass') else rec['status']
         print(f'{ln["id"]} ({ln["name"]}): {rec["status"]} {rec["detail"]}', flush=True)
 
     counts = suite_counts(lane_records)
     preflight_ran = report.get('preflight') is not None and report['preflight']['status'] == 'PASS'
-    all_required_passed = preflight_ok and counts['required_failed'] == 0 and counts['required_skipped'] == 0
-    all_checks_passed = preflight_ok and counts['failed'] == 0 and counts['skipped'] == 0
-    exit_code = 0 if (all_required_passed and not (a.strict_optional and counts['optional_failed'] > 0)) else 1
-    if counts['optional_failed'] > 0 and not a.strict_optional:
-        print(
-            f'WARNING: {counts["optional_failed"]} hardware_optional lane(s) FAILED; '
-            'pass --strict-optional to make optional failures fail the exit code',
-            file=sys.stderr,
-        )
+    # A pass is a PASS: skipped, dry-run and failed lanes all count against these.
+    all_required_passed = preflight_ok and counts['required_passed'] == counts['required_total']
+    all_checks_passed = preflight_ok and counts['passed'] == counts['total']
+    if a.dry_run:
+        exit_code = 0
+    else:
+        exit_code = 0 if all_checks_passed else 1
     report['lanes'] = lane_records
     report['counts'] = counts
     report['all_required_passed'] = all_required_passed
@@ -716,8 +781,9 @@ def main(argv=None):
                    help='attached external hardware tags for --suite (repeatable/comma-separated; or SEXOS_ATTACHED_HW)')
     p.add_argument('--skip-unattached', action='store_true',
                    help='skip hardware_optional --suite lanes whose required hardware tag is not attached')
-    p.add_argument('--strict-optional', action='store_true',
-                   help='fail exit code if any executed hardware_optional --suite lane fails')
+    p.add_argument('--proofs', type=Path,
+                   help='--suite: folder of x17 proof receipts (<lane>.json + evidence); a lane without one FAILs')
+    p.add_argument('--image', help='--suite: image id every proof receipt must name')
     p.add_argument('--boot-cmd', help='optional shell command to boot/reboot the target image before --suite waits for tether')
     p.add_argument('--boot-timeout', type=int, default=600, metavar='S',
                    help='timeout in seconds for --boot-cmd (default 600)')
