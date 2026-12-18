@@ -11,8 +11,8 @@ const SLOT_NVME_HOST:u64=0;const NVME_LBA_BYTES:u64=BLOCK_SECTOR_SIZE;const WRIT
 #[derive(Clone,Copy)]struct RegionView{virtual_address:u64}
 const READ:u8=1;const WRITE:u8=2;
 #[derive(Clone,Copy)]struct Message{type_id:u64,caller_pd:u32,arg0:u64,arg1:u64,arg2:u64}
-struct NvmeState{ready:bool,next_cid:u16,sq_tail:u32}
-static mut NVME_IO_STATE:NvmeState=NvmeState{ready:true,next_cid:1,sq_tail:0};
+struct NvmeState{ready:bool,next_cid:u16,sq_tail:u32,cq_head:u32,cq_phase:u32,sleeping:bool}
+static mut NVME_IO_STATE:NvmeState=NvmeState{ready:true,next_cid:1,sq_tail:0,cq_head:0,cq_phase:1,sleeping:false};
 #[derive(Default)]struct Effects{replies:Vec<(u32,u64)>,device:Vec<(u64,u64,u64)>,fail_next_read:bool}
 static EFFECTS:Mutex<Effects>=Mutex::new(Effects{replies:Vec::new(),device:Vec::new(),fail_next_read:false});
 static INBOX:Mutex<Option<mpsc::Receiver<Message>>>=Mutex::new(None);
@@ -47,6 +47,24 @@ fn disk_sectors()->u64{0}
 static POWERED_DOWN:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 fn powered_down()->bool{POWERED_DOWN.load(std::sync::atomic::Ordering::SeqCst)}
 fn block_shutdown()->u64{EFFECTS.lock().unwrap().device.push((BLOCK_SHUTDOWN,0,0));POWERED_DOWN.store(true,std::sync::atomic::Ordering::SeqCst);0}
+// Device sleep (S3/s2idle): the real controller_ready rules; device effects are no-ops, no NVMe
+// sleep context is captured, so a wake without one acks failure.
+use std::sync::atomic::Ordering;
+#[path="../apps/sexdrive/src/controller_ready.rs"]mod controller_ready;
+mod apst{pub const FID_APST:u32=0x0C;}
+mod ahci{pub fn is_sleeping()->bool{false}pub fn sleep(_:bool)->bool{true}}
+pub mod device{pub const D0:u64=0;pub const D3HOT:u64=3;
+ pub fn sleep_ack(_:bool,_:u64)->Result<(),u64>{Ok(())}pub fn set_power(_:u64,_:u64)->Result<u64,u64>{Ok(0)}
+ pub fn irq_mask(_:u64,_:u64)->Result<(),u64>{Ok(())}pub fn irq_unmask(_:u64,_:u64)->Result<(),u64>{Ok(())}}
+pub mod pci_command{pub const NIC_BITS:u16=0x6;}
+pub fn device_command(_:u64,_:u64,_:u64)->u64{0}
+pub fn get_ticks()->u64{0}
+pub fn sys_yield(){}
+static NVME_IRQ:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+static NVME_RTD3E_US:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
+#[derive(Clone,Copy)]struct NvmeSleepCtx{map_va:u64,asq_phys:u64,acq_phys:u64,asq_va:u64,acq_va:u64,io_sq_phys:u64,io_cq_phys:u64,io_sq_va:u64,io_cq_va:u64,q_entries:u32,io_entries:u32,cq0hdbl:u64,cq_ien:u32,cap_to:u32,apst_phys:u64,sleep_ps:Option<u8>}
+static mut NVME_SLEEP_CTX:Option<NvmeSleepCtx>=None;
+fn nvme_sleep_submit_admin(_:&NvmeSleepCtx,_:&mut u32,_:&mut u32,_:&mut u32,_:u16,_:u32,_:u64,_:u32,_:u32)->bool{false}
 include!(env!("SEXDRIVE_SERVICE_SOURCE"));
 fn setup()->mpsc::Sender<Message>{
  *EFFECTS.lock().unwrap()=Effects::default();unsafe{NVME_IO_STATE.ready=true;}POWERED_DOWN.store(false,std::sync::atomic::Ordering::SeqCst);
