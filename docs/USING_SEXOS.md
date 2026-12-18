@@ -79,7 +79,7 @@ A program can reach only its own folder (`/data/NAME`) plus any file you pass wi
 - **Jot** — notepad (`edit FILE`, Ctrl+S to save).
 - **Quil** — code editor / workstation.
 - **Loom** — visual file manager.
-- **Tatami** — Settings (`/system/settings.toml`), including `privacy.telemetry_opt_in` (default `false`).
+- **Tatami** — Settings (`/system/settings.toml`), including `Privacy & Security → Opt-in anonymized crash reports` (`privacy.telemetry_opt_in`, default `false`).
 - **View / Gaze** — image viewers (`run view @photo.png`).
 - **Vellum** — PDF document viewer (`run vellum @doc.pdf`).
 - **Qupid** — audio and video player.

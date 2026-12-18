@@ -21,7 +21,7 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
-    ('observer', 'crates/sex-pdx/src/crash_log.rs', '1fa5319a20662e3484a7b0e1663c3b3099d6ee4fa90d0ca3c18f813e0bb8ed8f'),  # pure additive no_std crash telemetry redaction and bundle formatting; no syscalls or wait shapes changed, 2026-12-18
+    ('observer', 'crates/sex-pdx/src/crash_log.rs', '472a2d7eeece0de5188e53a9bd6f631a194c03cda87bf086d17d9577560530d2'),  # pure additive no_std crash telemetry redaction and bundle formatting; no syscalls or wait shapes changed, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
