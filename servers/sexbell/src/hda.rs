@@ -123,6 +123,8 @@ const POOL_NEEDS: usize = MIC_RING_AT + MIC_RING_BYTES;
 
 /// How long one controller or codec step may take before it counts as broken.
 const SPIN: u32 = 200_000;
+/// Bounded spin limit when waiting for `SD_CTL_RUN` to clear on stop.
+const STOP_SPIN: u32 = 5_000;
 
 pub struct Hda {
     mmio: usize,
@@ -133,6 +135,10 @@ pub struct Hda {
     rirb_rp: u16,
     codec: u32,
     sd: u32,
+    /// Whether the output stream's DMA engine (`SD_CTL_RUN`) is running.
+    running: bool,
+    /// True if capture (`mic_on`) was active before entering D3hot and must restart on wake.
+    mic_resume: bool,
     /// Period the controller was reading at the last look.
     tail: usize,
     /// Next period Bell writes.
@@ -255,8 +261,21 @@ impl Hda {
 
     /// Takes the controller out of reset and reports which codecs answered.
     fn reset(&mut self) -> Result<u16, &'static str> {
+        // Stop any active streams (e.g. from a prior sexbell incarnation on hot-swap)
+        // and CORB/RIRB DMA before asserting GCTL.CRST=0 per Intel HDA §3.3.35.
+        let gcap = self.r16(GCAP) as u32;
+        let total_sd = ((gcap >> 8) & 0xf) + ((gcap >> 12) & 0xf) + ((gcap >> 3) & 0x1f);
+        for i in 0..total_sd {
+            let sd = SD_BASE + i * SD_STRIDE;
+            if sd + SD_STRIDE <= self.length as u32 {
+                self.w8(sd + SD_CTL, self.r8(sd + SD_CTL) & !(SD_CTL_RUN as u8));
+                let _ = self.wait(|h| h.r8(sd + SD_CTL) & (SD_CTL_RUN as u8) == 0);
+                self.w8(sd + SD_STS, SD_STS_ALL);
+            }
+        }
         self.w8(CORBCTL, 0);
         self.w8(RIRBCTL, 0);
+        let _ = self.wait(|h| (h.r8(CORBCTL) & 0x02) == 0 && (h.r8(RIRBCTL) & 0x02) == 0);
         let g = self.r32(GCTL);
         self.w32(GCTL, g & !1);
         if !self.wait(|h| h.r32(GCTL) & 1 == 0) { return Err("reset_enter"); }
@@ -570,14 +589,151 @@ impl Hda {
         self.setup_sd(sd, BDL_AT, RING_AT, PERIODS, STREAM_TAG)
     }
 
+    pub fn is_running(&self) -> bool { self.running }
+
     fn start(&mut self) -> Result<(), &'static str> {
         let sd = self.sd;
-        self.w32(sd + SD_CTL, STREAM_TAG << 20 | SD_CTL_RUN | self.ioce());
-        if !self.wait(|h| h.r32(sd + SD_CTL) & SD_CTL_RUN != 0) { return Err("stream_run"); }
+        self.w8(sd + SD_STS, SD_STS_ALL);
+        if (self.r32(sd + SD_CTL) >> 20) & 0xf != STREAM_TAG {
+            self.w32(sd + SD_CTL, STREAM_TAG << 20 | self.ioce());
+        }
+        self.w8(sd + SD_CTL, (self.r8(sd + SD_CTL) & !(SD_CTL_RESET as u8)) | (SD_CTL_RUN as u8) | (self.ioce() as u8));
+        if !self.wait(|h| h.r8(sd + SD_CTL) & (SD_CTL_RUN as u8) != 0) {
+            sex_pdx::serial_record!("[bell.hda.start.fail] sd={:#x} ctl={:#x} sts={:#x} cbl={} lvi={}",
+                sd, self.r32(sd + SD_CTL), self.r8(sd + SD_STS), self.r32(sd + SD_CBL), self.r16(sd + SD_LVI));
+            return Err("stream_run");
+        }
+        self.running = true;
         Ok(())
     }
 
-    /// Bring up the controller, a codec, an output route and the running stream.
+    /// Stops the output stream's DMA engine (`SD_CTL_RUN = 0`), waits for the
+    /// controller to acknowledge the halt, and clears `SD_STS` (W1C).
+    pub fn stop_stream(&mut self) -> bool {
+        if !self.running { return true; }
+        let sd = self.sd;
+        self.w8(sd + SD_CTL, self.r8(sd + SD_CTL) & !(SD_CTL_RUN as u8));
+        let mut stopped = false;
+        for i in 0..STOP_SPIN {
+            if self.r8(sd + SD_CTL) & (SD_CTL_RUN as u8) == 0 { stopped = true; break; }
+            if i % 64 == 63 { sex_pdx::sys_yield(); }
+            core::hint::spin_loop();
+        }
+        self.w8(sd + SD_STS, SD_STS_ALL);
+        self.advance();
+        self.running = false;
+        if stopped {
+            sex_pdx::serial_record!("[bell.hda.dma] run=0");
+        } else {
+            sex_pdx::serial_record!("[bell.hda.dma] run=0 timeout=1");
+        }
+        stopped
+    }
+
+    /// Starts or stops the output stream's DMA engine (`SD_CTL_RUN`), logging
+    /// transitions so idle systems halt continuous BDL DMA fetches.
+    pub fn set_running(&mut self, run: bool) -> bool {
+        if run == self.running { return true; }
+        if run {
+            if self.start().is_ok() {
+                sex_pdx::serial_record!("[bell.hda.dma] run=1");
+                true
+            } else {
+                false
+            }
+        } else {
+            self.stop_stream()
+        }
+    }
+
+    /// Prepares the HDA controller and codec AFGs for PCI D3hot: halts stream and
+    /// capture DMA, parks codec AFGs in D3, and stops CORB/RIRB DMA.
+    pub fn enter_d3(&mut self) -> u32 {
+        self.stop_stream();
+        if self.mic_on.is_some() {
+            self.mic_resume = true;
+            let _ = self.mic_stop();
+        }
+        let groups = self.power(true);
+        self.w8(CORBCTL, 0);
+        self.w8(RIRBCTL, 0);
+        let _ = self.wait(|h| (h.r8(CORBCTL) & 0x02) == 0 && (h.r8(RIRBCTL) & 0x02) == 0);
+        groups
+    }
+
+    /// Restores the HDA controller and codec AFGs after transitioning PCI back to D0.
+    /// Re-initializes controller registers if D3hot->D0 performed a PCI soft reset,
+    /// and re-applies active output/capture routes so audio never drops silently.
+    /// Returns `(codec_groups_restored, controller_was_reset)`.
+    pub fn wake_from_d3(&mut self) -> (u32, bool) {
+        let controller_reset = (self.r32(GCTL) & 1) == 0
+            || self.r32(self.sd + SD_CBL) == 0
+            || (self.r32(CORBLBASE) == 0 && self.r32(CORBUBASE) == 0);
+        if controller_reset {
+            self.w32(INTCTL, 0);
+            self.armed = 0;
+            if self.reset().is_err() || self.rings().is_err() {
+                self.running = false;
+                return (0, true);
+            }
+            let home = self.codec;
+            let routes = self.routes;
+            let mut seen = [false; 15];
+            for r in routes[..self.outputs].iter().flatten() {
+                let cad = r.codec as usize;
+                if cad >= seen.len() || seen[cad] { continue; }
+                seen[cad] = true;
+                self.codec = r.codec;
+                let vendor = self.param(0, P_VENDOR);
+                if crate::hdmi::is_intel_display_codec(vendor) {
+                    let v = self.verb(crate::hdmi::INTEL_VENDOR_NODE, crate::hdmi::INTEL_GET_VENDOR, 0).unwrap_or(0);
+                    if v & crate::hdmi::INTEL_ALL_PINS == 0 {
+                        let _ = self.verb(crate::hdmi::INTEL_VENDOR_NODE, crate::hdmi::INTEL_SET_VENDOR, v | crate::hdmi::INTEL_ALL_PINS);
+                    }
+                }
+            }
+            self.codec = home;
+            let groups = self.power(false);
+            let _ = self.stream();
+            self.running = false;
+            self.queued = [false; PERIODS];
+            self.pending = 0;
+            self.tail = self.position();
+            self.head = (self.tail + 1) % PERIODS;
+            let on = self.on;
+            if on != 0 {
+                let _ = self.select(on);
+                self.follow_jack();
+            }
+            if self.mic_resume {
+                self.mic_resume = false;
+                let _ = self.mic_start();
+            }
+            (groups, true)
+        } else {
+            self.w8(CORBCTL, 0x02);
+            self.w8(RIRBCTL, 0x03);
+            self.armed = 0;
+            let groups = self.power(false);
+            let on = self.on;
+            if on != 0 {
+                let _ = self.select(on);
+                self.follow_jack();
+            }
+            if self.pending == 0 {
+                self.tail = self.position();
+                self.head = (self.tail + 1) % PERIODS;
+            }
+            if self.mic_resume {
+                self.mic_resume = false;
+                let _ = self.mic_start();
+            }
+            (groups, false)
+        }
+    }
+
+    /// Bring up the controller, a codec, an output route and the configured stream
+    /// (left stopped with `SD_CTL_RUN = 0` until playback starts).
     /// `irq`: the lease has a vector, so periods end with an interrupt. `pci_vendor`:
     /// the controller's PCI vendor (AMD's may skip the caches, see `flush`).
     pub fn open(view: m::RegionView, dma: m::RegionView, irq: bool, pci_vendor: u16) -> Result<Hda, &'static str> {
@@ -604,6 +760,7 @@ impl Hda {
         if (dma.length as usize) < POOL_NEEDS { return Err("dma_small"); }
         let mut h = Hda { mmio: view.virtual_address as usize, length: view.length as usize,
             dma_va: dma.virtual_address as usize, dma_pa, corb_wp: 0, rirb_rp: 0, codec: 0, sd: 0,
+            running: false, mic_resume: false,
             tail: 0, head: 1, queued: [false; PERIODS], pending: 0, vendor: 0, dac: 0, pins: 0,
             routes: [None; MAX_OUTPUTS], outputs: 0, on: 0, home: 0, auto: true,
             mics: [None; MAX_MICS], mic_count: 0, mic_sd: 0, mic_on: None, mic_tail: 0, walk: 0,
@@ -666,7 +823,7 @@ impl Hda {
         h.select(on);
         h.follow_jack();
         h.stream()?;
-        h.start()?;
+        sex_pdx::serial_record!("[bell.hda.dma] run=0");
         // The microphone needs an input stream descriptor; the first one is it.
         if h.r16(GCAP) >> 8 & 0xf != 0 && h.mic_count > 0 { h.mic_sd = SD_BASE; }
         h.tail = h.position();
@@ -837,7 +994,9 @@ impl Hda {
 
     /// Resets a stream descriptor and points it at a ring of `periods` periods.
     fn setup_sd(&mut self, sd: u32, bdl_at: usize, ring_at: usize, periods: usize, tag: u32) -> Result<(), &'static str> {
-        self.w32(sd + SD_CTL, self.r32(sd + SD_CTL) & 0x00ff_fffc);
+        self.w8(sd + SD_CTL, self.r8(sd + SD_CTL) & !(SD_CTL_RUN as u8));
+        let _ = self.wait(|h| h.r8(sd + SD_CTL) & (SD_CTL_RUN as u8) == 0);
+        self.w8(sd + SD_STS, SD_STS_ALL);
         self.w32(sd + SD_CTL, SD_CTL_RESET);
         if !self.wait(|h| h.r32(sd + SD_CTL) & SD_CTL_RESET != 0) { return Err("stream_reset_enter"); }
         self.w32(sd + SD_CTL, 0);
@@ -919,8 +1078,9 @@ impl Hda {
         let _ = self.verb(adc, SET_STREAM, MIC_TAG << 4);
         let sd = self.mic_sd;
         if self.setup_sd(sd, MIC_BDL_AT, MIC_RING_AT, MIC_PERIODS, MIC_TAG).is_err() { return false; }
-        self.w32(sd + SD_CTL, MIC_TAG << 20 | SD_CTL_RUN | self.ioce());
-        if !self.wait(|h| h.r32(sd + SD_CTL) & SD_CTL_RUN != 0) { return false; }
+        self.w8(sd + SD_STS, SD_STS_ALL);
+        self.w8(sd + SD_CTL, (self.r8(sd + SD_CTL) & !(SD_CTL_RESET as u8)) | (SD_CTL_RUN as u8) | (self.ioce() as u8));
+        if !self.wait(|h| h.r8(sd + SD_CTL) & (SD_CTL_RUN as u8) != 0) { return false; }
         self.mic_tail = self.mic_position();
         self.mic_on = Some(k);
         sex_pdx::serial_record!("[bell.hda.mic] codec={} pin={} adc={} device={:#x} internal={} plugged={} control={:#x}",
@@ -932,8 +1092,9 @@ impl Hda {
     pub fn mic_stop(&mut self) -> bool {
         let Some(k) = self.mic_on.take() else { return true };
         let sd = self.mic_sd;
-        self.w32(sd + SD_CTL, self.r32(sd + SD_CTL) & !SD_CTL_RUN);
-        let stopped = self.wait(|h| h.r32(sd + SD_CTL) & SD_CTL_RUN == 0);
+        self.w8(sd + SD_CTL, self.r8(sd + SD_CTL) & !(SD_CTL_RUN as u8));
+        let stopped = self.wait(|h| h.r8(sd + SD_CTL) & (SD_CTL_RUN as u8) == 0);
+        self.w8(sd + SD_STS, SD_STS_ALL);
         if let Some(m) = self.mics[k] {
             self.codec = m.codec;
             let _ = self.verb(m.path[0], SET_STREAM, 0);

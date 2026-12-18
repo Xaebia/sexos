@@ -771,18 +771,54 @@ fn service_state_command(args: &[u8], sb: &mut Scrollback) {
     }
 }
 
-fn crashes_command(sb: &mut Scrollback) {
+/// Maximum crash ring entries shown by default (`crashes`); `crashes all` shows the full ring.
+const CRASHES_DEFAULT_LIMIT: usize = 48;
+/// Acknowledgement watermark `(boot, seq)` for stale crash ring entries (`crashes clear`).
+static mut CRASHES_ACKED: Option<(u64, u32)> = None;
+
+fn crash_record_acked(r: &sex_pdx::crash_log::Record, boot: u64) -> bool {
+    let Some((ack_boot, ack_seq)) = (unsafe { CRASHES_ACKED }) else { return false };
+    if r.boot != boot { return true; }
+    ack_boot == boot && r.seq <= ack_seq
+}
+
+fn crashes_command(args: &[u8], sb: &mut Scrollback) {
     use sex_pdx::crash_log as crash;
     let Some((count, boot)) = crash::status() else { sb.push(b"Crash records are not available here."); return };
-    serial_println!("[spindle.crashes] count={}", count);
-    if count == 0 { sb.push(b"Nothing has crashed. No records from this start or earlier ones."); return; }
-    let mut shown = 0;
+    let arg = args.trim_ascii();
+    if arg.eq_ignore_ascii_case(b"clear") || arg.eq_ignore_ascii_case(b"ack") {
+        let max_seq = (0..count).filter_map(crash::read).filter(|r| r.boot == boot).map(|r| r.seq).max().unwrap_or(0);
+        unsafe { CRASHES_ACKED = Some((boot, max_seq)); }
+        serial_println!("[spindle.crashes] count={} cleared=1 boot={:#x} seq={} version={}", count, boot, max_seq, env!("CARGO_PKG_VERSION"));
+        sb.push(b"Acknowledged existing crash ring entries (`crashes all` still shows them).");
+        return;
+    }
+    let show_all = arg.eq_ignore_ascii_case(b"all");
+    let limit = if show_all { crash::KERNEL_CAPACITY } else { CRASHES_DEFAULT_LIMIT };
+    if count == 0 {
+        serial_println!("[spindle.crashes] count=0 shown=0 boot={:#x} version={}", boot, env!("CARGO_PKG_VERSION"));
+        sb.push(b"Nothing has crashed. No records from this start or earlier ones.");
+        return;
+    }
+    let mut head_line = [0u8; 160];
+    let mut hw = Cursor { buf: &mut head_line, len: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut hw, format_args!("spindle {} | boot {:#x} | {} ring entries", env!("CARGO_PKG_VERSION"), boot, count));
+    let hlen = hw.len;
+    sb.push(&head_line[..hlen]);
+
+    let mut shown = 0usize;
+    let mut acked_skipped = 0usize;
     for index in (0..count).rev() {
         let Some(r) = crash::read(index) else { continue };
+        if !show_all && crash_record_acked(&r, boot) {
+            acked_skipped += 1;
+            continue;
+        }
         let mut line = [0u8; 160];
         let mut w = Cursor { buf: &mut line, len: 0 };
         let when = if r.boot == boot { "this start" } else { "earlier start" };
-        let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{}, {} s in: {}: ", when, r.uptime_ms / 1000, r.kind.label()));
+        let who = crash::domain_name(r.pd);
+        let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{}, {} s in [{}]: {}: ", when, r.uptime_ms / 1000, who, r.kind.label()));
         let head = w.len;
         let msg = r.message();
         let first = msg.split(|&b| b == b'\n').next().unwrap_or(msg);
@@ -791,7 +827,11 @@ fn crashes_command(sb: &mut Scrollback) {
         sb.push(&line[..head + take]);
         serial_println!("[spindle.crashes.row] seq={} kind={} pd={} earlier={}", r.seq, r.kind as u8, r.pd, (r.boot != boot) as u8);
         shown += 1;
-        if shown == 12 { break; }
+        if shown == limit { break; }
+    }
+    serial_println!("[spindle.crashes] count={} shown={} acked={} boot={:#x} version={}", count, shown, acked_skipped, boot, env!("CARGO_PKG_VERSION"));
+    if shown == 0 && acked_skipped > 0 {
+        sb.push(b"No new crashes since clear (`crashes all` shows all ring entries).");
     }
 }
 struct Cursor<'a> { buf: &'a mut [u8], len: usize }
@@ -1615,7 +1655,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             true
         }
         b"service-state" => { service_state_command(args, sb); true }
-        b"crashes" => { crashes_command(sb); true }
+        b"crashes" => { crashes_command(args, sb); true }
         b"hw" => { hw_command::command(args, sb); true }
         b"crash" if option_env!("SEXOS_CRASH_PROBE").is_some() => {
             // Test builds only: stop a service, or the kernel, as a fault would. `busy`
@@ -1629,9 +1669,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
                 if w.eq_ignore_ascii_case(b"hang") { how |= sex_pdx::crash_log::PROBE_HANG; }
             }
             let target = if name.eq_ignore_ascii_case(b"kernel") { Some(0) }
-                else if name.eq_ignore_ascii_case(b"denim") { Some(sex_pdx::denim::DENIM_PD as u64 | how) } else {
-                sex_pdx::crash_log::SERVICE_NAMES.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name)).map(|i| i as u64 + 1 | how)
-            };
+                else { core::str::from_utf8(name).ok().and_then(sex_pdx::crash_log::service_pd).map(|pd| pd as u64 | how) };
             match target {
                 Some(t) => {
                     if t >> 8 == 0 { serial_println!("[spindle.crash.probe] target={}", t); } else { serial_println!("[spindle.crash.probe] target={} how={:#x}", t & 0xff, t >> 8); }

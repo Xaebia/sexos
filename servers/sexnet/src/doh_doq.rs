@@ -21,6 +21,12 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+#[cfg(test)]
+mod wire {
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 /// RFC 8484 media type for wire-format DNS messages.
 pub const DOH_CONTENT_TYPE: &str = "application/dns-message";
 /// Minimum valid DNS message length (12-byte RFC 1035 header).
@@ -603,6 +609,9 @@ impl DoqStreamParser {
         }
     }
 }
+}
+#[cfg(test)]
+use wire::*;
 
 /// Transport protocol used by an encrypted DNS upstream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

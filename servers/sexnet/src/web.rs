@@ -16,7 +16,6 @@ use alloc::vec::Vec;
 // Standalone helpers brought over from the megawave branch. Nothing in the
 // live service calls them yet; each is covered by its own host tests
 // (`rustc --edition=2021 --test servers/sexnet/src/<name>.rs`).
-#[allow(dead_code)]
 #[path = "dns_cache.rs"]
 pub mod dns_cache;
 #[allow(dead_code)]
@@ -31,18 +30,17 @@ pub mod portal;
 #[allow(dead_code)]
 #[path = "vpn_policy.rs"]
 pub mod vpn_policy;
-#[allow(dead_code)]
 #[path = "doh_doq.rs"]
 pub mod doh_doq;
 #[allow(dead_code)]
 #[path = "qos_shaper.rs"]
 pub mod qos_shaper;
 
-// Room for a name's A and AAAA questions and both their answers at once.
-static mut DNS_RX: [u8; 2048] = [0; 2048];
-static mut DNS_TX: [u8; 1024] = [0; 1024];
-static mut DNS_RX_META: [sex_net::DnsMetadata; 4] = [sex_net::DnsMetadata::EMPTY; 4];
-static mut DNS_TX_META: [sex_net::DnsMetadata; 4] = [sex_net::DnsMetadata::EMPTY; 4];
+// Room for up to 16 concurrent names' A and AAAA questions and replies at once.
+static mut DNS_RX: [u8; 16384] = [0; 16384];
+static mut DNS_TX: [u8; 4096] = [0; 4096];
+static mut DNS_RX_META: [sex_net::DnsMetadata; 32] = [sex_net::DnsMetadata::EMPTY; 32];
+static mut DNS_TX_META: [sex_net::DnsMetadata; 32] = [sex_net::DnsMetadata::EMPTY; 32];
 const _: () = assert!(sex_net::PROGRAM_PORT_MAX == w::PROGRAM_PORT_MAX);
 
 /// Flows are made when a caller asks and none is free, and kept for the next caller.
@@ -53,23 +51,41 @@ const MAX_FLOWS: usize = 4096;
 const MAX_SOCKETS: usize = 4096;
 /// Program runs Shell has bound to the network, by row: the run's task.
 const PROGRAM_ROWS: usize = sex_pdx::app_catalog::count(sex_pdx::app_catalog::App::Program);
-/// A question to the resolver is one at a time; another caller waits this long at most.
+/// Maximum concurrent in-flight DNS resolutions (plain and secure).
+const MAX_RESOLVE_SLOTS: usize = 16;
+/// Maximum concurrent client waiters sharing those 16 upstream query slots via same-name dedup.
+const MAX_RESOLVE_WAITERS: usize = 32;
+/// How long an unresolved slot may stay held before pruning.
 const RESOLVE_HOLD_TICKS: u64 = 5_000;
 /// Internal identity owning a flow used for DoT/DoH secure DNS resolution.
 const SECURE_DNS_OWNER: Identity = Identity { pd: u32::MAX, task: 0xD15 };
+/// Internal identity owning a UDP socket used for SNTP time synchronization.
+const TIME_SOCKET_OWNER: Identity = Identity { pd: u32::MAX, task: u32::MAX };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SecurePhase { Connecting, Handshake, Exchange, Done }
 
-struct SecureResolve {
+struct PlainResolveSlot {
     who: Identity,
     host: [u8; 253],
     host_len: usize,
+    query_id: u16,
+    six: bool,
+    started_at: u64,
+}
+
+struct SecureResolve {
+    waiters: Vec<Identity>,
+    host: [u8; 253],
+    host_len: usize,
+    six: bool,
     flow: usize,
     phase: SecurePhase,
     lookup: dns_secure::Lookup,
     req: Vec<u8>,
     req_sent: usize,
+    started_at: u64,
+    upstream_idx: Option<usize>,
     result: Option<Result<Answers, ()>>,
 }
 
@@ -125,9 +141,11 @@ pub struct Service {
     /// Program UDP sends and receipts logged so far (diagnostics).
     udp_logged: u32,
     udp_got: u32,
-    resolving: Option<(Identity, u64)>,
-    secure_resolve: Option<SecureResolve>,
+    plain_resolves: Vec<PlainResolveSlot>,
+    secure_resolves: Vec<SecureResolve>,
     secure_dns_seq: u16,
+    dns_cache: dns_cache::DnsCache,
+    upstream: Option<doh_doq::UpstreamResolverState>,
     tls_cache: Option<ClientCache>,
     attached: bool,
     announced: bool,
@@ -191,9 +209,11 @@ impl Service {
             udp_logged: 0,
             udp_got: 0,
             sockets: Vec::new(),
-            resolving: None,
-            secure_resolve: None,
+            plain_resolves: Vec::new(),
+            secure_resolves: Vec::new(),
             secure_dns_seq: 1,
+            dns_cache: dns_cache::DnsCache::new(),
+            upstream: None,
             tls_cache: None,
             attached: false,
             announced: false,
@@ -251,92 +271,150 @@ impl Service {
         self.time = time;
         self.tls_cache = tls_cache;
     }
-    pub fn busy(&self) -> bool { self.slots.iter().any(|s| s.tls.is_some()) || self.secure_resolve.is_some() }
-    fn pump_secure_resolve(&mut self, engine: &mut Engine<'static>) {
-        let Some(mut sr) = self.secure_resolve.take() else { return };
-        let flow = sr.flow;
-        match sr.phase {
-            SecurePhase::Connecting => match engine.open_state(flow) {
-                OpenState::Open => {
-                    let server_name = sr.lookup.mode().server_name().unwrap_or("");
-                    let alpn: &[&[u8]] = match sr.lookup.mode() {
-                        dns_secure::Mode::Https { .. } => &[b"http/1.1"],
-                        _ => &[b"dot"],
-                    };
-                    let started = Self::seed_and_time().and_then(|(mut seed, seconds)| {
-                        let cache = self.tls_cache();
-                        Session::start_with_cache(server_name, &mut seed, seconds, alpn, cache).ok()
-                    });
-                    if let Some(session) = started {
-                        let slot = &mut self.slots[flow];
-                        slot.tls = Some(session);
-                        slot.told = false;
-                        self.tls_used = true;
-                        sr.phase = SecurePhase::Handshake;
-                    } else {
-                        self.slots[flow].free(flow, Some(engine));
-                        sr.result = Some(Err(()));
-                        sr.phase = SecurePhase::Done;
-                    }
+    pub fn busy(&self) -> bool { self.slots.iter().any(|s| s.tls.is_some()) || !self.secure_resolves.is_empty() }
+    fn upstream_state(&mut self) -> &mut doh_doq::UpstreamResolverState {
+        self.upstream.get_or_insert_with(|| {
+            let mut st = doh_doq::UpstreamResolverState::new();
+            for (idx, &(_, tls_mode, doh_mode)) in dns_secure::PRESETS.iter().enumerate() {
+                if let Some(host) = tls_mode.server_name() {
+                    st.add_server(doh_doq::UpstreamServer::new(idx as u16 * 2, host, "", tls_mode.port(), doh_doq::UpstreamProtocol::DoQ, idx as u8));
                 }
-                OpenState::Opening => {}
-                OpenState::PeerClosed | OpenState::Closed => {
-                    self.slots[flow].free(flow, Some(engine));
-                    sr.result = Some(Err(()));
-                    sr.phase = SecurePhase::Done;
-                }
-            },
-            SecurePhase::Handshake => {
-                let stage = self.slots[flow].tls.as_ref().map(|t| t.stage());
-                match stage {
-                    Some(Stage::Ready) => { sr.phase = SecurePhase::Exchange; }
-                    Some(Stage::Handshake) => {}
-                    _ => {
-                        self.slots[flow].free(flow, Some(engine));
-                        sr.result = Some(Err(()));
-                        sr.phase = SecurePhase::Done;
-                    }
+                if let dns_secure::Mode::Https { host, path, .. } = doh_mode {
+                    st.add_server(doh_doq::UpstreamServer::new(idx as u16 * 2 + 1, host, path, doh_mode.port(), doh_doq::UpstreamProtocol::DoHPost, idx as u8));
+                    st.add_server(doh_doq::UpstreamServer::new(idx as u16 * 2 + 100, host, path, doh_mode.port(), doh_doq::UpstreamProtocol::DoHGet, (idx + 10) as u8));
                 }
             }
-            SecurePhase::Exchange => {
-                if let Some(tls) = self.slots[flow].tls.as_mut() {
-                    if sr.req_sent < sr.req.len() {
-                        let n = tls.send(&sr.req[sr.req_sent..]);
-                        sr.req_sent += n;
-                        if sr.req_sent == sr.req.len() { tls.finish_request(); }
-                    }
-                    let mut buf = [0u8; 1024];
-                    let n = tls.receive(&mut buf);
-                    if n > 0 {
-                        match sr.lookup.receive(&buf[..n]) {
-                            Ok(Some(answers)) => {
-                                let _ = engine.open_cache_store_secure(&sr.host[..sr.host_len], &sr.lookup, answers);
-                                self.slots[flow].free(flow, Some(engine));
-                                sr.result = Some(Ok(answers));
-                                sr.phase = SecurePhase::Done;
-                            }
-                            Ok(None) => {}
-                            Err(_) => {
-                                let _ = engine.open_cache_store(&sr.host[..sr.host_len], sr.lookup.six(), Answers { v4: None, v6: None }, sex_net::CACHE_NEGATIVE_TTL);
-                                self.slots[flow].free(flow, Some(engine));
-                                sr.result = Some(Err(()));
-                                sr.phase = SecurePhase::Done;
-                            }
-                        }
-                    } else if tls.drained() {
-                        self.slots[flow].free(flow, Some(engine));
-                        sr.result = Some(Err(()));
-                        sr.phase = SecurePhase::Done;
-                    }
-                } else {
-                    self.slots[flow].free(flow, Some(engine));
-                    sr.result = Some(Err(()));
-                    sr.phase = SecurePhase::Done;
-                }
-            }
-            SecurePhase::Done => {}
+            let _ = st.servers().len();
+            st
+        })
+    }
+    fn release_plain_query_if_unused(&mut self, engine: &mut Engine<'static>, query_id: u16) {
+        if !self.plain_resolves.iter().any(|s| s.query_id == query_id) {
+            engine.open_release_slot(query_id);
         }
-        self.secure_resolve = Some(sr);
+    }
+    fn prune_expired_resolves(&mut self, engine: &mut Engine<'static>, now: u64) {
+        let mut released = Vec::new();
+        self.plain_resolves.retain(|s| {
+            let keep = now.saturating_sub(s.started_at) < RESOLVE_HOLD_TICKS;
+            if !keep { released.push(s.query_id); }
+            keep
+        });
+        for qid in released { self.release_plain_query_if_unused(engine, qid); }
+        let slots = &mut self.slots;
+        self.secure_resolves.retain(|sr| {
+            let expired = now.saturating_sub(sr.started_at) >= RESOLVE_HOLD_TICKS || sr.waiters.is_empty();
+            if expired && sr.phase != SecurePhase::Done {
+                slots[sr.flow].free(sr.flow, Some(engine));
+            }
+            !expired
+        });
+    }
+    fn pump_secure_resolve(&mut self, engine: &mut Engine<'static>) {
+        let now = sex_pdx::get_ticks();
+        let count = self.secure_resolves.len();
+        for idx in 0..count {
+            let mut sr = core::mem::replace(&mut self.secure_resolves[idx], SecureResolve {
+                waiters: Vec::new(), host: [0; 253], host_len: 0, six: false, flow: 0, phase: SecurePhase::Done,
+                lookup: dns_secure::Lookup::new(dns_secure::Mode::Plain, b"a", false, 1).unwrap(),
+                req: Vec::new(), req_sent: 0, started_at: 0, upstream_idx: None, result: None,
+            });
+            let flow = sr.flow;
+            match sr.phase {
+                SecurePhase::Connecting => match engine.open_state(flow) {
+                    OpenState::Open => {
+                        let server_name = sr.lookup.mode().server_name().unwrap_or("");
+                        let alpn: &[&[u8]] = match sr.lookup.mode() {
+                            dns_secure::Mode::Https { .. } => &[b"http/1.1"],
+                            _ => &[b"dot"],
+                        };
+                        let started = Self::seed_and_time().and_then(|(mut seed, seconds)| {
+                            let cache = self.tls_cache();
+                            Session::start_with_cache(server_name, &mut seed, seconds, alpn, cache).ok()
+                        });
+                        if let Some(session) = started {
+                            let slot = &mut self.slots[flow];
+                            slot.tls = Some(session);
+                            slot.told = false;
+                            self.tls_used = true;
+                            sr.phase = SecurePhase::Handshake;
+                        } else {
+                            self.slots[flow].free(flow, Some(engine));
+                            if let Some(u) = sr.upstream_idx { self.upstream_state().record_failure(u, now); }
+                            sr.result = Some(Err(()));
+                            sr.phase = SecurePhase::Done;
+                        }
+                    }
+                    OpenState::Opening => {}
+                    OpenState::PeerClosed | OpenState::Closed => {
+                        self.slots[flow].free(flow, Some(engine));
+                        if let Some(u) = sr.upstream_idx { self.upstream_state().record_failure(u, now); }
+                        sr.result = Some(Err(()));
+                        sr.phase = SecurePhase::Done;
+                    }
+                },
+                SecurePhase::Handshake => {
+                    let stage = self.slots[flow].tls.as_ref().map(|t| t.stage());
+                    match stage {
+                        Some(Stage::Ready) => { sr.phase = SecurePhase::Exchange; }
+                        Some(Stage::Handshake) => {}
+                        _ => {
+                            self.slots[flow].free(flow, Some(engine));
+                            if let Some(u) = sr.upstream_idx { self.upstream_state().record_failure(u, now); }
+                            sr.result = Some(Err(()));
+                            sr.phase = SecurePhase::Done;
+                        }
+                    }
+                }
+                SecurePhase::Exchange => {
+                    if let Some(tls) = self.slots[flow].tls.as_mut() {
+                        if sr.req_sent < sr.req.len() {
+                            let n = tls.send(&sr.req[sr.req_sent..]);
+                            sr.req_sent += n;
+                            if sr.req_sent == sr.req.len() { tls.finish_request(); }
+                        }
+                        let mut buf = [0u8; 1024];
+                        let n = tls.receive(&mut buf);
+                        if n > 0 {
+                            match sr.lookup.receive(&buf[..n]) {
+                                Ok(Some(answers)) => {
+                                    let _ = engine.open_cache_store_secure(&sr.host[..sr.host_len], &sr.lookup, answers);
+                                    let _ = self.dns_cache.insert(&sr.host[..sr.host_len], sr.lookup.six(), dns_cache::CachedAnswers { v4: answers.v4, v6: answers.v6 }, sr.lookup.ttl(), now);
+                                    if let Some(u) = sr.upstream_idx {
+                                        let rtt_us = (now.saturating_sub(sr.started_at).max(1).min(u32::MAX as u64 / 1000) * 1000) as u32;
+                                        self.upstream_state().record_success(u, rtt_us);
+                                    }
+                                    self.slots[flow].free(flow, Some(engine));
+                                    sr.result = Some(Ok(answers));
+                                    sr.phase = SecurePhase::Done;
+                                }
+                                Ok(None) => {}
+                                Err(_) => {
+                                    let _ = engine.open_cache_store(&sr.host[..sr.host_len], sr.lookup.six(), Answers { v4: None, v6: None }, sex_net::CACHE_NEGATIVE_TTL);
+                                    let _ = self.dns_cache.insert(&sr.host[..sr.host_len], sr.lookup.six(), dns_cache::CachedAnswers::NEGATIVE, dns_cache::DEFAULT_NEGATIVE_TTL_SECS, now);
+                                    if let Some(u) = sr.upstream_idx { self.upstream_state().record_failure(u, now); }
+                                    self.slots[flow].free(flow, Some(engine));
+                                    sr.result = Some(Err(()));
+                                    sr.phase = SecurePhase::Done;
+                                }
+                            }
+                        } else if tls.drained() {
+                            if let Some(u) = sr.upstream_idx { self.upstream_state().record_failure(u, now); }
+                            self.slots[flow].free(flow, Some(engine));
+                            sr.result = Some(Err(()));
+                            sr.phase = SecurePhase::Done;
+                        }
+                    } else {
+                        if let Some(u) = sr.upstream_idx { self.upstream_state().record_failure(u, now); }
+                        self.slots[flow].free(flow, Some(engine));
+                        sr.result = Some(Err(()));
+                        sr.phase = SecurePhase::Done;
+                    }
+                }
+                SecurePhase::Done => {}
+            }
+            self.secure_resolves[idx] = sr;
+        }
     }
     /// Moves encrypted bytes between the flows and their sessions, each turn of the service.
     pub fn pump(&mut self, engine: &mut Engine<'static>) {
@@ -349,13 +427,13 @@ impl Service {
                     if sockets.len() >= MAX_SOCKETS || sockets.try_reserve(1).is_err() { return None; }
                     let k = e.open_add_udp().ok()?; sockets.push(None); k
                 } };
-                sockets[k] = Some((crate::clock_sync::SELF, 0));
+                sockets[k] = Some((TIME_SOCKET_OWNER, 0));
                 Some(k)
             };
             let mut give = |e: &mut Engine<'static>, k: usize| { e.open_udp_close(k); };
-            self.time.turn(engine, sex_pdx::get_ticks(), &mut self.resolving, &mut take, &mut give);
+            self.time.turn(engine, sex_pdx::get_ticks(), &mut take, &mut give);
             // The socket given back is free again.
-            if matches!(self.time.idle(), true) { for s in self.sockets.iter_mut() { if s.is_some_and(|(o, _)| o == crate::clock_sync::SELF) { *s = None; } } }
+            if matches!(self.time.idle(), true) { for s in self.sockets.iter_mut() { if s.is_some_and(|(o, _)| o == TIME_SOCKET_OWNER) { *s = None; } } }
         }
     }
     fn seed_and_time() -> Option<([u8; 32], u32)> {
@@ -379,10 +457,23 @@ impl Service {
         if let Some(index)=program_index(target){self.bound[index]=0;}
         for (i,slot)in self.slots.iter_mut().enumerate(){if slot.owner.is_some_and(|(owner,_)|owner.pd==target){slot.free(i,engine.as_deref_mut());}}
         for (i,socket)in self.sockets.iter_mut().enumerate(){if socket.is_some_and(|(owner,_)|owner.pd==target){*socket=None;if let Some(e)=engine.as_deref_mut(){e.open_udp_close(i);}}}
-        if self.resolving.is_some_and(|(owner,_)|owner.pd==target){self.resolving=None;}
-        if self.secure_resolve.as_ref().is_some_and(|sr|sr.who.pd==target){
-            if let Some(sr)=self.secure_resolve.take(){self.slots[sr.flow].free(sr.flow,engine.as_deref_mut());}
+        let mut release_ids = Vec::new();
+        self.plain_resolves.retain(|s| {
+            let drop_it = s.who.pd == target;
+            if drop_it { release_ids.push(s.query_id); }
+            !drop_it
+        });
+        if let Some(e) = engine.as_deref_mut() {
+            for qid in release_ids { self.release_plain_query_if_unused(e, qid); }
         }
+        for sr in &mut self.secure_resolves { sr.waiters.retain(|w| w.pd != target); }
+        let slots = &mut self.slots;
+        self.secure_resolves.retain(|sr| {
+            if sr.waiters.is_empty() && sr.phase != SecurePhase::Done {
+                slots[sr.flow].free(sr.flow, engine.as_deref_mut());
+            }
+            !sr.waiters.is_empty()
+        });
     }
     /// A program that ended holds nothing here.
     pub fn retire(&mut self, who: Identity, mut engine: Option<&mut Engine<'static>>) {
@@ -393,10 +484,23 @@ impl Service {
             if socket.is_some_and(|(o, _)| o == who) { *socket = None; if let Some(e) = engine.as_deref_mut() { e.open_udp_close(i); } }
         }
         self.grants.retain(|g| !(g.owner_pd == who.pd && g.owner_task == who.task));
-        if self.resolving.is_some_and(|(o, _)| o == who) { self.resolving = None; }
-        if self.secure_resolve.as_ref().is_some_and(|sr| sr.who == who) {
-            if let Some(sr) = self.secure_resolve.take() { self.slots[sr.flow].free(sr.flow, engine.as_deref_mut()); }
+        let mut release_ids = Vec::new();
+        self.plain_resolves.retain(|s| {
+            let drop_it = s.who == who;
+            if drop_it { release_ids.push(s.query_id); }
+            !drop_it
+        });
+        if let Some(e) = engine.as_deref_mut() {
+            for qid in release_ids { self.release_plain_query_if_unused(e, qid); }
         }
+        for sr in &mut self.secure_resolves { sr.waiters.retain(|w| *w != who); }
+        let slots = &mut self.slots;
+        self.secure_resolves.retain(|sr| {
+            if sr.waiters.is_empty() && sr.phase != SecurePhase::Done {
+                slots[sr.flow].free(sr.flow, engine.as_deref_mut());
+            }
+            !sr.waiters.is_empty()
+        });
     }
     /// One grant word from Files (`sex_config::keychain::NET_OP`); none is answered.
     pub fn keychain_grant(&mut self, a0: u64, a1: u64, a2: u64) {
@@ -563,7 +667,10 @@ impl Service {
                 w::reply(seq, w::OK, req_code)
             }
             w::DNS_STATS => {
-                let stats = engine.open_cache_stats();
+                let mut stats = engine.open_cache_stats();
+                let l1 = self.dns_cache.stats();
+                stats.hits = stats.hits.max(l1.hits);
+                stats.misses = stats.misses.max(l1.misses);
                 region[0..8].copy_from_slice(&stats.hits.to_le_bytes());
                 region[8..16].copy_from_slice(&stats.misses.to_le_bytes());
                 region[16..24].copy_from_slice(&(stats.entries as u64).to_le_bytes());
@@ -571,6 +678,10 @@ impl Service {
             }
             w::RESOLVE | w::RESOLVE_ALL => {
                 let mode = engine.open_dns_mode();
+                if engine.open_cache_len() == 0 && !self.dns_cache.is_empty() {
+                    self.dns_cache.clear();
+                }
+                self.prune_expired_resolves(engine, now);
                 // value 0 asks for the next answer to the question already sent.
                 if value != 0 {
                     let len = value as usize;
@@ -579,8 +690,22 @@ impl Service {
                     name[..len].copy_from_slice(&region[..len]);
                     // Test builds only: a name that makes the service fall over, to show it comes back.
                     if option_env!("SEXOS_NET_CRASH_PROBE").is_some() && &name[..len] == b"crash.invalid" { sex_pdx::serial_record!("[sexnet.crash.probe]"); unsafe { core::ptr::write_volatile(8 as *mut u8, 1) }; }
-                    // Answer cache hits immediately without contending for the single-flight resolver.
                     let six = kind == w::RESOLVE_ALL && engine.open_global6().is_some();
+                    // Check fast L1 cache and shared engine cache first.
+                    if let Some(l1) = self.dns_cache.lookup(&name[..len], six, now)
+                        .filter(|a| six || a.v4.is_some() || a.v6.is_none())
+                    {
+                        let found = Answers { v4: l1.v4, v6: l1.v6 };
+                        if kind == w::RESOLVE_ALL {
+                            let mut n = 0;
+                            for a in engine.open_answer_order(found) { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
+                            return if n > 0 { w::reply(seq, w::OK, n as u32) } else { w::reply(seq, w::NO_NAME, 0) };
+                        }
+                        return match found.v4 {
+                            Some(a) => { region[..4].copy_from_slice(&a); w::reply(seq, w::OK, 0) }
+                            None => w::reply(seq, w::NO_NAME, 0),
+                        };
+                    }
                     if let Ok(Some(found)) = engine.open_cache_lookup(&name[..len], six) {
                         if kind == w::RESOLVE_ALL {
                             let mut n = 0;
@@ -592,61 +717,77 @@ impl Service {
                             None => w::reply(seq, w::NO_NAME, 0),
                         };
                     }
-                    // One network question at a time: another caller waits until it is answered.
-                    // sexnet's own question for the time server steps aside for a program's.
-                    if self.resolving.is_some_and(|(o, at)| o != who && o != crate::clock_sync::SELF && now.saturating_sub(at) < RESOLVE_HOLD_TICKS) { return w::reply(seq, w::BUSY, 0); }
-                    if let Some(old) = self.secure_resolve.take() {
-                        self.slots[old.flow].free(old.flow, Some(engine));
+                    // Replace any prior pending lookup owned by `who`.
+                    if let Some(pos) = self.plain_resolves.iter().position(|s| s.who == who) {
+                        let qid = self.plain_resolves.swap_remove(pos).query_id;
+                        self.release_plain_query_if_unused(engine, qid);
                     }
-                    self.resolving = Some((who, now));
-                    if mode != dns_secure::Mode::Plain {
-                        match engine.open_cache_lookup(&name[..len], six) {
-                            Ok(Some(found)) => {
-                                self.resolving = None;
-                                if kind == w::RESOLVE_ALL {
-                                    let mut n = 0;
-                                    for a in engine.open_answer_order(found) { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
-                                    return if n > 0 { w::reply(seq, w::OK, n as u32) } else { w::reply(seq, w::NO_NAME, 0) };
-                                }
-                                return match found.v4 {
-                                    Some(a) => { region[..4].copy_from_slice(&a); w::reply(seq, w::OK, 0) }
-                                    None => w::reply(seq, w::NO_NAME, 0),
-                                };
-                            }
-                            Ok(None) => {}
-                            Err(_) => { self.resolving = None; return w::reply(seq, w::NO_NAME, 0); }
+                    for sr in &mut self.secure_resolves { sr.waiters.retain(|w| *w != who); }
+                    let slots = &mut self.slots;
+                    self.secure_resolves.retain(|sr| {
+                        if sr.waiters.is_empty() && sr.phase != SecurePhase::Done {
+                            slots[sr.flow].free(sr.flow, Some(engine));
                         }
-                        let Some(addr) = mode.address() else { self.resolving = None; return w::reply(seq, w::FAILED, 0); };
-                        let Some(flow) = self.free_slot(engine, None) else { self.resolving = None; return w::reply(seq, w::BUSY, 0); };
+                        !sr.waiters.is_empty()
+                    });
+
+                    if mode != dns_secure::Mode::Plain {
+                        // Deduplicate against an already in-flight secure lookup for the same name.
+                        if let Some(existing) = self.secure_resolves.iter_mut().find(|sr| {
+                            sr.host_len == len && sr.host[..len].eq_ignore_ascii_case(&name[..len]) && (sr.six || !six)
+                        }) {
+                            if !existing.waiters.contains(&who) { existing.waiters.push(who); }
+                            return w::reply(seq, w::WAIT, 0);
+                        }
+                        if self.secure_resolves.len() >= MAX_RESOLVE_SLOTS {
+                            return w::reply(seq, w::BUSY, 0);
+                        }
+                        let Some(addr) = mode.address() else { return w::reply(seq, w::FAILED, 0); };
+                        let Some(flow) = self.free_slot(engine, None) else { return w::reply(seq, w::BUSY, 0); };
                         self.secure_dns_seq = self.secure_dns_seq.wrapping_add(2) | 1;
                         let Ok(lookup) = dns_secure::Lookup::new(mode, &name[..len], six, self.secure_dns_seq) else {
-                            self.resolving = None;
                             return w::reply(seq, w::NO_NAME, 0);
                         };
                         if engine.open_connect(flow, Address::V4(addr), mode.port()).is_err() {
-                            self.resolving = None;
                             return w::reply(seq, w::NO_NAME, 0);
                         }
                         self.slots[flow].owner = Some((SECURE_DNS_OWNER, 0));
                         self.slots[flow].listening = 0;
                         let req = lookup.request();
-                        self.secure_resolve = Some(SecureResolve {
-                            who, host: name, host_len: len, flow, phase: SecurePhase::Connecting,
-                            lookup, req, req_sent: 0, result: None,
+                        let _ = self.upstream_state().select_upstream(now);
+                        let upstream_idx = dns_secure::PRESETS.iter().enumerate().find_map(|(pi, &(_, t, h))| {
+                            if mode == t { Some(pi * 2) } else if mode == h { Some(pi * 2 + 1) } else { None }
+                        });
+                        self.secure_resolves.push(SecureResolve {
+                            waiters: alloc::vec![who], host: name, host_len: len, six, flow, phase: SecurePhase::Connecting,
+                            lookup, req, req_sent: 0, started_at: now, upstream_idx, result: None,
                         });
                         return w::reply(seq, w::WAIT, 0);
                     }
-                    let asked = if kind == w::RESOLVE { engine.open_resolve(&name[..len]) } else { engine.open_resolve_all(&name[..len]) };
-                    return match asked { Ok(()) => w::reply(seq, w::WAIT, 0), Err(_) => { self.resolving = None; w::reply(seq, w::NO_NAME, 0) } };
+                    if self.plain_resolves.len() >= MAX_RESOLVE_WAITERS {
+                        return w::reply(seq, w::BUSY, 0);
+                    }
+                    return match engine.open_resolve_slot(&name[..len], six) {
+                        Ok(query_id) => {
+                            self.plain_resolves.push(PlainResolveSlot { who, host: name, host_len: len, query_id, six, started_at: now });
+                            w::reply(seq, w::WAIT, 0)
+                        }
+                        Err(sex_net::Error::Busy) => w::reply(seq, w::BUSY, 0),
+                        Err(_) => w::reply(seq, w::NO_NAME, 0),
+                    };
                 }
-                if self.resolving.map(|(o, _)| o) != Some(who) { return w::reply(seq, w::NO_NAME, 0); }
-                if let Some(sr) = self.secure_resolve.as_ref().filter(|sr| sr.who == who) {
-                    if sr.phase != SecurePhase::Done {
+
+                // Poll completion (value == 0).
+                if let Some(idx) = self.secure_resolves.iter().position(|sr| sr.waiters.contains(&who)) {
+                    if self.secure_resolves[idx].phase != SecurePhase::Done {
                         return w::reply(seq, w::WAIT, 0);
                     }
-                    let sr = self.secure_resolve.take().unwrap();
-                    self.resolving = None;
-                    return match sr.result {
+                    self.secure_resolves[idx].waiters.retain(|w| *w != who);
+                    let res = self.secure_resolves[idx].result;
+                    if self.secure_resolves[idx].waiters.is_empty() {
+                        self.secure_resolves.swap_remove(idx);
+                    }
+                    return match res {
                         Some(Ok(found)) => {
                             if kind == w::RESOLVE_ALL {
                                 let mut n = 0;
@@ -662,22 +803,50 @@ impl Service {
                         _ => w::reply(seq, w::NO_NAME, 0),
                     };
                 }
-                if kind == w::RESOLVE_ALL {
-                    return match engine.open_resolved_all() {
-                        Ok(Some(found)) => {
-                            self.resolving = None;
+                let Some(slot_pos) = self.plain_resolves.iter().position(|s| s.who == who) else {
+                    return w::reply(seq, w::NO_NAME, 0);
+                };
+                let slot_qid = self.plain_resolves[slot_pos].query_id;
+                let slot_six = self.plain_resolves[slot_pos].six;
+                let slot_host = self.plain_resolves[slot_pos].host;
+                let slot_host_len = self.plain_resolves[slot_pos].host_len;
+                match engine.open_resolved_slot(slot_qid) {
+                    Ok(Some(found)) => {
+                        self.plain_resolves.swap_remove(slot_pos);
+                        self.release_plain_query_if_unused(engine, slot_qid);
+                        if found.v4.is_some() || slot_six {
+                            let _ = self.dns_cache.insert(
+                                &slot_host[..slot_host_len],
+                                slot_six,
+                                dns_cache::CachedAnswers { v4: found.v4, v6: found.v6 },
+                                dns_cache::DEFAULT_POSITIVE_TTL_SECS,
+                                now,
+                            );
+                        }
+                        if kind == w::RESOLVE_ALL {
                             let mut n = 0;
                             for a in engine.open_answer_order(found) { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
-                            w::reply(seq, w::OK, n as u32)
+                            if n > 0 { w::reply(seq, w::OK, n as u32) } else { w::reply(seq, w::NO_NAME, 0) }
+                        } else {
+                            match found.v4 {
+                                Some(a) => { region[..4].copy_from_slice(&a); w::reply(seq, w::OK, 0) }
+                                None => w::reply(seq, w::NO_NAME, 0),
+                            }
                         }
-                        Ok(None) => w::reply(seq, w::WAIT, 0),
-                        Err(_) => { self.resolving = None; w::reply(seq, w::NO_NAME, 0) }
-                    };
-                }
-                match engine.open_resolved() {
-                    Ok(Some(address)) => { self.resolving = None; region[..4].copy_from_slice(&address); w::reply(seq, w::OK, 0) }
+                    }
                     Ok(None) => w::reply(seq, w::WAIT, 0),
-                    Err(_) => { self.resolving = None; w::reply(seq, w::NO_NAME, 0) }
+                    Err(_) => {
+                        let _ = self.dns_cache.insert(
+                            &slot_host[..slot_host_len],
+                            slot_six,
+                            dns_cache::CachedAnswers::NEGATIVE,
+                            dns_cache::DEFAULT_NEGATIVE_TTL_SECS,
+                            now,
+                        );
+                        self.plain_resolves.swap_remove(slot_pos);
+                        self.release_plain_query_if_unused(engine, slot_qid);
+                        w::reply(seq, w::NO_NAME, 0)
+                    }
                 }
             }
             w::TLS_START => {
