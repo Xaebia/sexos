@@ -110,7 +110,7 @@ _ATTRS = {
     'WEIGHTED_NORMAL': {'keep_sharp': ('keep_sharp', _b, lambda t: t == '1')},
 }
 
-# Attributes Blender has that Polyamour keeps only in Python (with Blender's defaults).
+# Attributes Blender has that Polymour keeps only in Python (with Blender's defaults).
 _LOCAL = {'show_viewport': True, 'show_render': True, 'show_in_editmode': False, 'show_on_cage': False, 'show_expanded': True,
           'is_active': False, 'use_pin_to_last': False, 'render_levels': 2, 'quality': 3, 'use_creases': True, 'uv_smooth': 'PRESERVE_BOUNDARIES',
           'boundary_smooth': 'ALL', 'use_limit_surface': True, 'use_bisect_axis': (False, False, False), 'use_bisect_flip_axis': (False, False, False),
@@ -125,7 +125,7 @@ _LOCAL = {'show_viewport': True, 'show_render': True, 'show_in_editmode': False,
 
 
 class Modifier(bpy_struct):
-    """A modifier on an object; `type` is Blender's. Attributes Polyamour
+    """A modifier on an object; `type` is Blender's. Attributes Polymour
     implements are sent to it; others are kept in this Python."""
 
     def __init__(self, obj, index):
@@ -308,7 +308,7 @@ class ObjectModifiers(Collection_):
     def new(self, name, type):
         ptype = _FROM_BLENDER.get(type)
         if ptype is None:
-            raise TypeError("modifiers.new(): type '%s' is not supported by Polyamour" % type)
+            raise TypeError("modifiers.new(): type '%s' is not supported by Polymour" % type)
         names = _modifier_names(self._o)
         i = int(first(req('modifier_add', self._o, P.Raw(ptype))))
         used = set(names)
@@ -389,7 +389,7 @@ _LIGHT_TYPES = ('POINT', 'SUN', 'SPOT', 'AREA')
 
 
 class Light(ID):
-    """Light data. Polyamour keeps a light inside its object: a light made by
+    """Light data. Polymour keeps a light inside its object: a light made by
     bpy.data.lights.new() waits here until bpy.data.objects.new() uses it."""
 
     _kind = 'light'
@@ -1143,10 +1143,10 @@ from .rna import (AddonPreferences, Gizmo, GizmoGroup, Header, KeyingSetInfo, Ma
 bpy_prop_collection = Collection_
 bpy_prop_array = FloatArray
 Property = object
-MeshVertices = __import__('polyamour.mesh', fromlist=['MeshVertices']).MeshVertices
-MeshPolygons = __import__('polyamour.mesh', fromlist=['MeshPolygons']).MeshPolygons
-MeshEdges = __import__('polyamour.mesh', fromlist=['MeshEdges']).MeshEdges
-MeshLoops = __import__('polyamour.mesh', fromlist=['MeshLoops']).MeshLoops
+MeshVertices = __import__('polymour.mesh', fromlist=['MeshVertices']).MeshVertices
+MeshPolygons = __import__('polymour.mesh', fromlist=['MeshPolygons']).MeshPolygons
+MeshEdges = __import__('polymour.mesh', fromlist=['MeshEdges']).MeshEdges
+MeshLoops = __import__('polymour.mesh', fromlist=['MeshLoops']).MeshLoops
 BlendDataObjects = BlendDataMeshes = Collection_
 Curve = TextCurve = GreasePencil = MetaBall = Volume = PointCloud = Speaker = LightProbe = ID
 SubsurfModifier = MirrorModifier = ArrayModifier = SolidifyModifier = BevelModifier = Modifier

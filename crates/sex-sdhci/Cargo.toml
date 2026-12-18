@@ -1,0 +1,6 @@
+[package]
+name = "sex-sdhci"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "PCI SDHCI 3.0 / eMMC 5.1 host controller driver core (ZimaBoard 2 onboard eMMC)"

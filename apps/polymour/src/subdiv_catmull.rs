@@ -2,7 +2,7 @@
 //! Catmull-Clark Subdivision Surfaces with semi-sharp creases.
 //!
 //! Pure-Rust implementation of Catmull-Clark (1978) subdivision with
-//! DeRose–Kass–Truong (1998) semi-sharp crease rules for Polyamour:
+//! DeRose–Kass–Truong (1998) semi-sharp crease rules for Polymour:
 //! - Supports arbitrary polygon meshes (triangles, quads, n-gons) and produces
 //!   an all-quad mesh after each subdivision level.
 //! - Per-edge crease sharpness `s >= 0.0` with linear decay `max(0.0, s - 1.0)`

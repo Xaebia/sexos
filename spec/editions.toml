@@ -56,7 +56,7 @@ channel = "server"
 bootable = true
 boot_services = ["*", "-sexgpu-nv"]
 programs = [
-  "ssh", "tether", "zebra", "drag", "rg", "fd", "bat", "python", "lua", "stdnet",
+  "ssh", "sexgate", "sexweb", "tether", "zebra", "drag", "rg", "fd", "bat", "python", "lua", "stdnet",
   "swatch", "moanplug",
 ]
 # Wired and virtio networks first: no Wi-Fi, sound DSP or NVIDIA firmware.

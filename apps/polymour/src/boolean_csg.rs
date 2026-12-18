@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! 3D BSP-Tree Boolean Constructive Solid Geometry (CSG) Engine.
 //!
-//! Pure-Rust BSP-tree CSG implementation for Polyamour supporting:
+//! Pure-Rust BSP-tree CSG implementation for Polymour supporting:
 //! - Exact plane classification and polygon splitting (`Coplanar`, `Front`,
 //!   `Back`, `Spanning`) with configurable epsilon and `f64` intersection math.
 //! - Closed-solid boolean operations: [`CsgSolid::union`],

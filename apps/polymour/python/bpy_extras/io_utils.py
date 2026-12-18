@@ -3,7 +3,7 @@
 import os
 
 from mathutils import Matrix, Vector
-from polyamour.rna import BoolProperty, EnumProperty, StringProperty, own_annotations
+from polymour.rna import BoolProperty, EnumProperty, StringProperty, own_annotations
 
 
 class ImportHelper:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""A plain Blender script: nothing here is Polyamour-specific, it runs the same
+"""A plain Blender script: nothing here is Polymour-specific, it runs the same
 in Blender. Deletes the default cube, builds a golden pyramid with from_pydata
 and a Principled BSDF, adds a smooth sphere with a Subdivision Surface modifier
 and a mirrored copy of it, a sun lamp, and sets the render size."""

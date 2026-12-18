@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Crossdress Linux L1 (docs/handoff/CROSSDRESS_LINUX_VM_PLAN_2026_11_29.md): a real Linux
+"""Tuxedo Linux L1 (docs/handoff/CROSSDRESS_LINUX_VM_PLAN_2026_11_29.md): a real Linux
 kernel boots in a Drag VM and its userspace runs.
 
 The gate serves Alpine's `vmlinuz-virt` (a stock distribution kernel, not built by us) and
-the L1 initramfs (scripts/crossdress_linux_initramfs.sh: one static /init) over HTTP,
+the L1 initramfs (scripts/tuxedo_linux_initramfs.sh: one static /init) over HTTP,
 fetches both into SexOS from Spindle, and starts `run drag @vmlinuz-virt @initrd.cpio`.
 
 - Always: `[drag.vmm.loaded] guest=bzimage ... entry=64` (Drag parsed Alpine's bzImage).
 - With a usable VM backend (CI: SVM under QEMU TCG; the x17: VMX): the kernel's boot log on
   `[drag.serial]` (`Linux version ...`), then the init's lines, which it prints with its
   own `syscall` instruction, a fork and a wait:
-  `crossdress-linux: userspace ok pid=1 syscalls=10000 child_exit=7 kernel=...`.
+  `tuxedo-linux: userspace ok pid=1 syscalls=10000 child_exit=7 kernel=...`.
   Before OP_VCPU_MSRS (L1) the guest's `syscall` used the host's LSTAR and never came back.
 - Without one: `[drag.vmm.refused] status=3`, unless --require-guest.
 """
@@ -18,7 +18,7 @@ import argparse,hashlib,http.server,os,re,shutil,subprocess,threading,time,urlli
 from pathlib import Path
 from install_program import install
 ROOT=Path(__file__).resolve().parents[1]
-KERNEL_URL=os.environ.get('CROSSDRESS_LINUX_KERNEL_URL','https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/netboot/vmlinuz-virt')
+KERNEL_URL=os.environ.get('TUXEDO_LINUX_KERNEL_URL','https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/netboot/vmlinuz-virt')
 KEYS={' ':'spc','/':'slash','.':'dot','-':'minus','=':'equal'}
 FILES={}
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -30,7 +30,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Quiet(http.server.ThreadingHTTPServer):daemon_threads=True
 
 def kernel(work):
- local=os.environ.get('CROSSDRESS_LINUX_KERNEL')
+ local=os.environ.get('TUXEDO_LINUX_KERNEL')
  if local:return Path(local).read_bytes()
  path=work/'vmlinuz-virt'
  if not path.exists():
@@ -46,7 +46,7 @@ def main():
  p.add_argument('--resolution',default='1280x800');p.add_argument('--require-guest',action='store_true');p.add_argument('--mem',default='128');a=p.parse_args()
  a.out.mkdir(parents=True,exist_ok=True)
  vmlinuz=kernel(a.out);assert vmlinuz[0x202:0x206]==b'HdrS','not a bzImage'
- subprocess.run(['bash',str(ROOT/'scripts/crossdress_linux_initramfs.sh'),str(a.out/'initrd.cpio')],check=True)
+ subprocess.run(['bash',str(ROOT/'scripts/tuxedo_linux_initramfs.sh'),str(a.out/'initrd.cpio')],check=True)
  FILES['/vmlinuz-virt']=vmlinuz;FILES['/initrd.cpio']=(a.out/'initrd.cpio').read_bytes()
  print(f'[gate] kernel {KERNEL_URL} {len(vmlinuz)} bytes sha256={hashlib.sha256(vmlinuz).hexdigest()}',flush=True)
  server=Quiet(('127.0.0.1',0),Handler);port=server.server_address[1]
@@ -58,7 +58,7 @@ def main():
  with disk.open('r+b') as f:f.truncate(1024**3)
  drag=ROOT/'iso_root/programs/drag';assert drag.read_bytes()[:4]==b'\x7fELF'
  install(disk,[('drag',drag.read_bytes())])
- g=boot(a.iso,disk,a.out,'crossdress-linux',a.resolution);t=g['text'];q=g['q']
+ g=boot(a.iso,disk,a.out,'tuxedo-linux',a.resolution);t=g['text'];q=g['q']
  def keys(text):
   for k in text:
    if k==':':q.cmd('send-key',{'keys':[{'type':'qcode','data':'shift'},{'type':'qcode','data':'semicolon'}],'hold-time':80})
@@ -74,7 +74,7 @@ def main():
   s=len(t());line(f'run drag @vmlinuz-virt @initrd.cpio mem={a.mem}')
   g['wait'](r'\[drag\.vmm\.start\] target=(\d+) task=(\d+)',s,180)
   loaded=g['wait'](r'\[drag\.vmm\.loaded\] guest=bzimage protocol=(0x[0-9a-f]+) entry=64 [^\n]*\n',s,300)
-  end=g['wait'](r'\[drag\.serial\] crossdress-linux: userspace ok [^\n]*\n|\[drag\.vmm\.(refused|fail|stop)\][^\n]*\n',s,int(os.environ['SEXOS_GATE_BOUND'])-120)
+  end=g['wait'](r'\[drag\.serial\] tuxedo-linux: userspace ok [^\n]*\n|\[drag\.vmm\.(refused|fail|stop)\][^\n]*\n',s,int(os.environ['SEXOS_GATE_BOUND'])-120)
   if 'userspace ok' in end[0]:g['wait'](r'\[drag\.vmm\.stop\][^\n]*\n',s,300)
   text=t()[s:]
   serial=re.findall(r'\[drag\.serial\] ([^\n]*)',text)
@@ -85,13 +85,13 @@ def main():
    result='refused'
   else:
    assert any(re.match(r'(\[ *[0-9.]+\] )?Linux version ',l) for l in serial),f'no Linux boot log: {serial[-20:]!r}'
-   assert 'crossdress-linux: hello from Linux userspace in a Drag VM' in serial,f'init never ran: {serial[-20:]!r}'
-   assert 'crossdress-linux: child process runs' in serial,serial[-10:]
-   ok=[l for l in serial if l.startswith('crossdress-linux: userspace ok ')]
+   assert 'tuxedo-linux: hello from Linux userspace in a Drag VM' in serial,f'init never ran: {serial[-20:]!r}'
+   assert 'tuxedo-linux: child process runs' in serial,serial[-10:]
+   ok=[l for l in serial if l.startswith('tuxedo-linux: userspace ok ')]
    # Two runs on 2026-12-05 stopped after the child's line with no "userspace ok": say
    # why the VM stopped and what the guest printed last (docs/ci/FLAKES.md).
    why=re.search(r'\[drag\.vmm\.(stop|fail)\][^\n]*',text)
-   assert ok and re.match(r'crossdress-linux: userspace ok pid=1 syscalls=10000 child_exit=7 kernel=\S+',ok[0]),(ok,why[0] if why else None,serial[-8:])
+   assert ok and re.match(r'tuxedo-linux: userspace ok pid=1 syscalls=10000 child_exit=7 kernel=\S+',ok[0]),(ok,why[0] if why else None,serial[-8:])
    result=ok[0]
   stop=re.search(r'\[drag\.vmm\.stop\][^\n]*',text)
   assert 'KERNEL PANIC' not in t() and '[drag.fatal]' not in t()

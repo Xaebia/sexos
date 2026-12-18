@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Fetches Wine's 64-bit PE DLLs (Crossdress CW3) into a cache folder and prints it.
+# Fetches Wine's 64-bit PE DLLs (Tuxedo CW3) into a cache folder and prints it.
 #
 # Pinned: Wine 9.0 as Ubuntu 24.04 ships it (libwine 9.0~repack-4build3, LGPL-2.1+).
 # Its source is the matching Ubuntu source package (`apt-get source wine=9.0~repack-4build3`),
 # listed in docs/BRIDGE_LEDGER.md's foreign-code table. Only the PE halves are used: their
-# Unix halves (ntdll.so and the rest) are replaced by Crossdress's host side.
+# Unix halves (ntdll.so and the rest) are replaced by Tuxedo's host side.
 #
 # Usage: scripts/fetch_wine_pe.sh [DIR]   (default: ~/.cache/sexos/wine-9.0)
 set -euo pipefail

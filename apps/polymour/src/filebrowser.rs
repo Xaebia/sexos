@@ -286,7 +286,7 @@ impl FileBrowser {
         p.fill_alpha(all, 0x000000, 110);
         p.round_rect(dlg, 6, t::MENU_BG);
         p.round_frame(dlg, 6, t::OUTLINE);
-        p.label(Rect::new(dlg.x + 10, dlg.y + 6, dlg.w - 20, 22), &format!("Polyamour File View: {}", self.purpose.title()), t::TEXT_HI, Align::Left);
+        p.label(Rect::new(dlg.x + 10, dlg.y + 6, dlg.w - 20, 22), &format!("Polymour File View: {}", self.purpose.title()), t::TEXT_HI, Align::Left);
         p.round_rect(path, 3, t::BUTTON_DARK);
         p.label(path.shrink(4), &self.dir.display().to_string(), t::TEXT, Align::Left);
         p.fill(list, t::OUTLINER);
@@ -356,7 +356,7 @@ mod tests {
     use super::*;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("polyamour-fb-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("polymour-fb-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("a.fbx"), b"x").unwrap();

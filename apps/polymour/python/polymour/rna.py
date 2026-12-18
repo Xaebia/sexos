@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Registration and UI: bpy.props, the classes add-ons subclass (Operator,
 Panel, Menu, PropertyGroup, AddonPreferences, UIList, Header), the UILayout
-recorder that turns a draw() into a description Polyamour renders with its
+recorder that turns a draw() into a description Polymour renders with its
 own widgets, and the window manager / preferences stand-ins."""
 import sys
 
@@ -1158,9 +1158,9 @@ class KeyConfig(bpy_struct):
 
 class KeyConfigs(bpy_struct):
     def __init__(self):
-        self.addon = KeyConfig('Polyamour addon')
-        self.user = KeyConfig('Polyamour user')
-        self.default = KeyConfig('Polyamour')
+        self.addon = KeyConfig('Polymour addon')
+        self.user = KeyConfig('Polymour user')
+        self.default = KeyConfig('Polymour')
         self.active = self.default
 
     def _key(self):

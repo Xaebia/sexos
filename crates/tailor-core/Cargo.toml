@@ -6,3 +6,4 @@ license.workspace = true
 description = "Tailor: native multi-provider AI coding agent core (JSON, HTTP/SSE, Gemini/Claude/Codex, tool loop)"
 
 [dependencies]
+sex-agent = { path = "../sex-agent" }

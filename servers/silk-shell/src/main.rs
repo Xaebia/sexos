@@ -3188,6 +3188,15 @@ pub extern "C" fn _start() -> ! {
                     // PUT acks are fire-and-forget — ignored.
                 }
             }
+            sex_pdx::fullscreen::OP_REQUEST => {
+                unsafe {
+                    if let Some(on) = sex_pdx::fullscreen::decode_mode(msg.arg1) {
+                        if apply_fullscreen_request(msg.caller_pd, msg.arg0, on) {
+                            mutated = true;
+                        }
+                    }
+                }
+            }
             0xFA | sex_pdx::app_lifecycle::OP_WINDOW_OPEN_COMBINED => { // OP_APP_SURFACE_REQ / one-hop combined open
                 unsafe {
                     let combined = msg.type_id == sex_pdx::app_lifecycle::OP_WINDOW_OPEN_COMBINED;

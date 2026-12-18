@@ -1,6 +1,6 @@
-/* Crossdress Linux L1 test init: the first Linux userspace program in a Drag VM.
+/* Tuxedo Linux L1 test init: the first Linux userspace program in a Drag VM.
  * Built static with no libc (gcc -static -nostdlib -O2), packed as /init in a newc
- * initramfs by scripts/crossdress_linux_initramfs.sh. Every line it prints goes through
+ * initramfs by scripts/tuxedo_linux_initramfs.sh. Every line it prints goes through
  * the guest's own `syscall` instruction, so seeing them proves the kernel switched the
  * guest's SYSCALL MSRs (OP_VCPU_MSRS) and the guest's SWAPGS kept its own GS. */
 typedef unsigned long u64;
@@ -23,18 +23,18 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     /* The console: the kernel gave /init no fds without /dev/console in the initramfs. */
     long fd = sys(2, (long)"/dev/console", 2 /* O_RDWR */, 0);
     if (fd >= 0 && fd != 1) { sys(33, fd, 1, 0); sys(33, fd, 2, 0); }
-    say("crossdress-linux: hello from Linux userspace in a Drag VM\n");
+    say("tuxedo-linux: hello from Linux userspace in a Drag VM\n");
     long pid = sys(39, 0, 0, 0);
     u64 ok = 0;
     for (int i = 0; i < 10000; i++) if (sys(39, 0, 0, 0) == pid) ok++;
     struct utsname u;
     sys(63, (long)&u, 0, 0);
     long child = sys(57, 0, 0, 0); /* fork */
-    if (child == 0) { say("crossdress-linux: child process runs\n"); sys(60, 7, 0, 0); }
+    if (child == 0) { say("tuxedo-linux: child process runs\n"); sys(60, 7, 0, 0); }
     int status = 0;
     sys(61, child, (long)&status, 0); /* wait4 */
     char line[256], *p = line;
-    const char *a = "crossdress-linux: userspace ok pid=";
+    const char *a = "tuxedo-linux: userspace ok pid=";
     while (*a) *p++ = *a++;
     p = num(p, pid);
     a = " syscalls="; while (*a) *p++ = *a++;

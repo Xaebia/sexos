@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Build a native macOS Polyamour.app bundle (Apple Silicon, Intel, or --universal).
+# Build a native macOS Polymour.app bundle (Apple Silicon, Intel, or --universal).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
 OUT_DIR="${OUT_DIR:-$ROOT/dist}"
-APP_NAME="Polyamour"
+APP_NAME="Polymour"
 APP_BUNDLE="$OUT_DIR/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
@@ -24,23 +24,23 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 if [[ "$UNIVERSAL" -eq 1 ]]; then
-    echo "==> Building Polyamour for aarch64-apple-darwin and x86_64-apple-darwin..."
-    cargo build --release -p polyamour --target aarch64-apple-darwin
-    cargo build --release -p polyamour --target x86_64-apple-darwin
+    echo "==> Building Polymour for aarch64-apple-darwin and x86_64-apple-darwin..."
+    cargo build --release -p polymour --target aarch64-apple-darwin
+    cargo build --release -p polymour --target x86_64-apple-darwin
     lipo -create \
-        target/aarch64-apple-darwin/release/polyamour \
-        target/x86_64-apple-darwin/release/polyamour \
-        -output "$MACOS_DIR/polyamour"
+        target/aarch64-apple-darwin/release/polymour \
+        target/x86_64-apple-darwin/release/polymour \
+        -output "$MACOS_DIR/polymour"
 else
-    echo "==> Building Polyamour ($ARCH)..."
-    cargo build --release -p polyamour
-    cp target/release/polyamour "$MACOS_DIR/polyamour"
+    echo "==> Building Polymour ($ARCH)..."
+    cargo build --release -p polymour
+    cp target/release/polymour "$MACOS_DIR/polymour"
 fi
 
-chmod +x "$MACOS_DIR/polyamour"
+chmod +x "$MACOS_DIR/polymour"
 
-# Bundle Python bpy / mathutils / bmesh / polyamour bridge packages inside Resources/python
-cp -R apps/polyamour/python "$RESOURCES_DIR/python"
+# Bundle Python bpy / mathutils / bmesh / polymour bridge packages inside Resources/python
+cp -R apps/polymour/python "$RESOURCES_DIR/python"
 find "$RESOURCES_DIR/python" -name "__pycache__" -type d -exec rm -rf {} +
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
@@ -49,11 +49,11 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Polyamour</string>
+    <string>Polymour</string>
     <key>CFBundleDisplayName</key>
-    <string>Polyamour</string>
+    <string>Polymour</string>
     <key>CFBundleIdentifier</key>
-    <string>org.sexos.polyamour</string>
+    <string>org.sexos.polymour</string>
     <key>CFBundleVersion</key>
     <string>0.1.0</string>
     <key>CFBundleShortVersionString</key>
@@ -61,7 +61,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
-    <string>polyamour</string>
+    <string>polymour</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
@@ -74,7 +74,7 @@ if command -v codesign >/dev/null 2>&1; then
     codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
 fi
 
-ZIP_PATH="$OUT_DIR/Polyamour-macos-$ARCH.zip"
+ZIP_PATH="$OUT_DIR/Polymour-macos-$ARCH.zip"
 rm -f "$ZIP_PATH"
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 

@@ -298,6 +298,19 @@ impl Window {
     /// The width and height of the window's pixel area, as Shell last reported it
     /// (see [`Event::Resize`]). Pixels shown beyond it are cut off.
     pub fn size(&self) -> (usize, usize) { self.size }
+    /// Request true OS-level borderless fullscreen (`on = true`) or restore normal framed
+    /// window geometry (`on = false`). When accepted, Shell resizes the window to the full
+    /// display dimensions with zero titlebar or SilkBar chrome and sends [`Event::Resize`].
+    pub fn set_fullscreen(&mut self, on: bool) -> bool {
+        sex_pdx::pdx_call_checked(
+            SLOT_SHELL,
+            sex_pdx::fullscreen::OP_REQUEST,
+            self.surface,
+            sex_pdx::fullscreen::mode_word(on),
+            0,
+        )
+        .is_ok()
+    }
     /// Asks Shell for keys it otherwise keeps (`sex_pdx::app_key::DESKTOP_KEYS`: Tab,
     /// backtick, F1-F10, F12, Scroll Lock, Insert; F11 stays Shell's) and/or numpad marks
     /// (`KEYPAD`: [`Key::keypad`]). Lasts for this run; ask again to change it.
@@ -3286,4 +3299,64 @@ pub mod net {
         let status = line.split(|b| *b == b' ').nth(1).and_then(|c| core::str::from_utf8(c).ok()?.parse::<u32>().ok()).unwrap_or(0);
         Ok(Reply { status, body: end + 4, end: got })
     }
+}
+
+/// Test a staged Python repair with only the staged file granted to the child.
+pub fn check_python_repair(
+    window: &mut Window,
+    project: &str,
+    source: &str,
+    tests: &str,
+    baseline: bool,
+) -> Result<bool, alloc::string::String> {
+    use alloc::{format, string::String};
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0xAE00_0000);
+    if !project.starts_with("@/") || project.bytes().any(|b| b.is_ascii_whitespace() || b"\0\"'\\".contains(&b)) {
+        return Err("Open an absolute project folder in Loom before running repair.".into());
+    }
+    let cookie = NEXT.fetch_add(1, Ordering::Relaxed);
+    let start = sex_pdx::get_ticks();
+    let path = format!("{}/.repair-{start:x}-{cookie:x}.tmp", project.trim_end_matches('/'));
+    let args = format!("+hidden --repair-check {path}");
+    if args.len() >= sex_pdx::fs::ARGS_MAX {
+        return Err("Project path is too long for the Python launcher.".into());
+    }
+    let mut spec = String::new();
+    // Strip whitespace outside JSON strings. Preserve escapes and string contents.
+    let (mut quoted, mut escaped) = (false, false);
+    for ch in tests.chars() {
+        if quoted || !ch.is_ascii_whitespace() { spec.push(ch); }
+        if escaped { escaped = false; }
+        else if quoted && ch == '\\' { escaped = true; }
+        else if ch == '"' { quoted = !quoted; }
+    }
+    let mode = if baseline { "baseline" } else { "candidate" };
+    let payload = format!("{mode}\n{spec}\n{source}");
+    files::create(window, path.as_bytes()).map_err(|e| format!("Create repair staging file failed ({e})."))?;
+    let result = (|| {
+        let n = files::write_at(window, path.as_bytes(), 0, payload.as_bytes())
+            .map_err(|e| format!("Stage repair failed ({e})."))?;
+        if n != payload.len() { return Err("Incomplete repair staging write.".into()); }
+        launch::run_hidden(b"python", args.as_bytes(), cookie)
+            .map_err(|e| format!("Could not launch SexOS Python ({e:?})."))?;
+        let deadline = sex_pdx::get_ticks().saturating_add(1500);
+        loop {
+            match launch::poll(cookie) {
+                Some(launch::Event::Done { status: Some(0), .. }) => return Ok(true),
+                Some(launch::Event::Done { status: Some(1), .. }) => return Ok(false),
+                Some(launch::Event::Done { status, .. }) => return Err(format!("Python verifier stopped ({status:?}). Check the test manifest and Python build.")),
+                Some(launch::Event::Refused { code, .. }) => return Err(format!("Python launch refused ({code}).")),
+                _ => {}
+            }
+            if sex_pdx::get_ticks() >= deadline {
+                launch::kill(cookie);
+                return Err("Repair verifier timed out.".into());
+            }
+            let _ = sex_pdx::sys_wait_self_ticks(4);
+        }
+    })();
+    files::remove(window, path.as_bytes())
+        .map_err(|e| format!("Could not remove repair staging file {path} ({e})."))?;
+    result
 }

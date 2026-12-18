@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""bmesh for Polyamour: an editable linked mesh in pure Python with the
+"""bmesh for Polymour: an editable linked mesh in pure Python with the
 common operators (bmesh.ops), copied to and from bpy meshes.
 
-Polyamour's Edit Mode works on the mesh itself, so from_edit_mesh() returns
+Polymour's Edit Mode works on the mesh itself, so from_edit_mesh() returns
 a BMesh of the mesh and update_edit_mesh() writes it back."""
 from . import geometry, ops, types, utils  # noqa: F401
 from .types import BMesh

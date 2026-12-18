@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""The Python kernel: the long-running process Polyamour starts to run
+"""The Python kernel: the long-running process Polymour starts to run
 scripts, console lines, add-ons, panel draws and handlers (the other end of
 crates/sex-3d/src/script/live.rs).
 
@@ -58,8 +58,8 @@ class Kernel:
         self._w = wfile
         self.channel = P.LiveChannel(rfile, wfile)
         P.channel = self.channel
-        import polyamour
-        self.pa = polyamour
+        import polymour
+        self.pa = polymour
         self.console_ns = None
         self.console_buf = []
         self.compiler = codeop.CommandCompiler()
@@ -293,7 +293,7 @@ class Kernel:
 
     def operator(self, idname, mode, props):
         from . import rna
-        ops = sys.modules["polyamour.ops"]
+        ops = sys.modules["polymour.ops"]
         py, _ = rna.op_idnames(idname)
         cls = rna.operators.get(py)
         mod, _, name = py.partition('.')
@@ -464,7 +464,7 @@ def main():
     sys.stdout = _Printer(k, 'out')
     sys.stderr = _Printer(k, 'err')
     from . import addons
-    env = os.environ.get('POLYAMOUR_ADDONS')
+    env = os.environ.get('POLYMOUR_ADDONS')
     if env:
         addons.set_dirs(env.split(os.pathsep))
     k.send('hello polyops %d python=%d.%d.%d' % ((P.VERSION,) + tuple(sys.version_info[:3])))

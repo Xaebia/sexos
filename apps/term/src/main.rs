@@ -48,7 +48,10 @@ use spindle_shell::editor::{
 use spindle_shell::ergonomics::SHELL_EXTRA_CMDS;
 use spindle_shell::history::{self, Filter, Hit, History};
 use spindle_shell::shell_ui;
-use spindle_shell::tui::{ActiveTui, BarsApp, BarsMode, BtopApp, TuiExit, TuiKey, TuiOutput, YaziApp};
+use spindle_shell::tui::{
+    ActiveTui, BarsApp, BarsMode, BtopApp, CaptopApp, HexViewApp, MatrixApp, TableViewApp,
+    TuiExit, TuiKey, TuiOutput, WeathrApp, X9ExploreApp, YaziApp,
+};
 use spindle_shell::{Completion, Host};
 
 /// `crates/sex-wasm/guests/greet`: Rust's std built for wasm32-wasip1.
@@ -714,6 +717,42 @@ impl Pane {
         let mut tui = match cmd {
             "bars" | "spin" => ActiveTui::Bars(BarsApp::new(BarsMode::Demo, &args, now)),
             "btop" | "htop" | "top" => ActiveTui::Btop(BtopApp::new(now)),
+            "captop" | "pku-top" => ActiveTui::Captop(CaptopApp::new(now)),
+            "matrix" | "cmatrix" => ActiveTui::Matrix(MatrixApp::new(now)),
+            "weathr" | "weather" => ActiveTui::Weathr(WeathrApp::new(args.first().map(|s| s.as_str()), now)),
+            "x9-i" | "x9-e" | "x9-explore" | "x9top" => {
+                let host = shell_host::TermHost { cwd: &mut self.cwd, slot: self.slot };
+                match X9ExploreApp::new(&host, args.first().map(|s| s.as_str())) {
+                    Ok(app) => ActiveTui::X9Explore(app),
+                    Err(e) => {
+                        self.last_exit = 1;
+                        self.say(&format!("\x1b[38;2;244;63;94mx9-i: {}\x1b[0m\n", e));
+                        return true;
+                    }
+                }
+            }
+            "hex" | "hexyl" | "xxd" => {
+                let host = shell_host::TermHost { cwd: &mut self.cwd, slot: self.slot };
+                match HexViewApp::new(&host, args.first().map(|s| s.as_str())) {
+                    Ok(app) => ActiveTui::HexView(app),
+                    Err(e) => {
+                        self.last_exit = 1;
+                        self.say(&format!("\x1b[38;2;244;63;94mhex: {}\x1b[0m\n", e));
+                        return true;
+                    }
+                }
+            }
+            "tableview" | "lnav" => {
+                let host = shell_host::TermHost { cwd: &mut self.cwd, slot: self.slot };
+                match TableViewApp::new(&host, args.first().map(|s| s.as_str())) {
+                    Ok(app) => ActiveTui::TableView(app),
+                    Err(e) => {
+                        self.last_exit = 1;
+                        self.say(&format!("\x1b[38;2;244;63;94mtableview: {}\x1b[0m\n", e));
+                        return true;
+                    }
+                }
+            }
             "yazi" | "y" | "fm" | "ranger" => {
                 let host = shell_host::TermHost { cwd: &mut self.cwd, slot: self.slot };
                 match YaziApp::new(&host, args.first().map(|s| s.as_str())) {

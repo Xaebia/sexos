@@ -303,6 +303,13 @@ const SURFACE_CHROME_LIGHT_KIND_SHIFT: u8 = 3;
 const SURFACE_CHROME_HOVER_LOOK: u8 = SURFACE_CHROME_FRAME_HOVER | SURFACE_CHROME_LIGHT_HOVER | SURFACE_CHROME_LIGHT_KIND_MASK;
 /// chrome_flags bit 5: close action allowed for this frame's active surface.
 const SURFACE_CHROME_CLOSE_ALLOWED: u8 = 1 << 5;
+/// chrome_flags bit 6: borderless fullscreen (zero chrome, zero inset, covers SilkBar).
+const SURFACE_CHROME_FULLSCREEN: u8 = sex_pdx::fullscreen::SURFACE_CHROME_FULLSCREEN;
+
+#[inline]
+fn has_fullscreen_surface(scene: &scene::SceneSnapshot) -> bool {
+    scene.surfaces.iter().any(|s| s.active && (s.chrome_flags & SURFACE_CHROME_FULLSCREEN) != 0)
+}
 /// Height of the top bar chrome band in default mode.
 const FRAME_TOP_BAR_HEIGHT_PX: usize = 26;
 /// Width and height of each frame light in default mode.
@@ -504,10 +511,12 @@ fn composite_pixel_source(x: usize, y: usize, w: usize, h: usize, bg: u32, sourc
     if !surf.active || sw == 0 || sh == 0 || x < sx || x >= sx + sw || y < sy || y >= sy + sh { return bg; }
     let mut c = bg;
     let mut winner_mask = surface_lifecycle::native_pixel_bit(surf.owner_pd, surf.surface_id);
-    if !source.chrome {
-        c = fill_rect_color(surf, x, y, surf.color);
-        c = bitmap_color(surf, x, y, c, scene);
-        if let Some(tc) = surface_text_fg_at_scaled(x,y,surf,scene.metrics.scale()) { c = tc; }
+    if !source.chrome || (surf.chrome_flags & SURFACE_CHROME_FULLSCREEN) != 0 {
+        let content = source.content;
+        winner_mask = surface_lifecycle::native_pixel_bit(content.owner_pd, content.surface_id);
+        c = fill_rect_color(content, x, y, content.color);
+        c = bitmap_color(content, x, y, c, scene);
+        if let Some(tc) = surface_text_fg_at_scaled(x, y, content, scene.metrics.scale()) { c = tc; }
     } else { unsafe {
         // ── Phase 6 proof: real render-path markers ──────────────
         // Emit once when the focused-surface pixel path is entered.
@@ -714,11 +723,13 @@ fn fast_content_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,sourc
     let surf=source.surface;
     let (sx,sy,sw,sh)=scene.groups.rect(surf,w,h);
     if !surf.active||sw==0||sh==0||x0<sx||x1>sx+sw||y<sy||y>=sy+sh{return false;}
-    let content=if source.chrome{
+    let content=if source.chrome && (surf.chrome_flags & SURFACE_CHROME_FULLSCREEN) == 0{
         let ly=y-sy;
         let top=if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(scene.metrics.title()as usize)}else{(scene.metrics.px(8)as usize)};
         if y<(scene.metrics.bar()as usize)||ly<top||ly>=sh.saturating_sub((scene.metrics.px(8)as usize))
             ||x0-sx<(scene.metrics.px(8)as usize)||x1-sx>sw.saturating_sub((scene.metrics.px(8)as usize)){return false;}
+        source.content
+    }else if source.chrome {
         source.content
     }else{surf};
     let bitmap=unsafe{scene.bitmaps.matches_surface(content.owner_pd,content.surface_id)};
@@ -2353,12 +2364,14 @@ fn program_pixel_at_for(x:usize,y:usize,surf:&Surface,metrics:sex_pdx::desktop_s
     if !app_catalog::by_surface(surf.owner_pd,surf.surface_id).is_some_and(|r|r.app==app_catalog::App::Program){return None;}
     let (w,h)=unsafe{PIXEL_SIZE[k]};let base=pixel_page_base(k);
     if w==0||h==0||base==0{return None;}
-    let bx=(surf.x.max(0) as usize).saturating_add(metrics.px(sex_pdx::desktop_style::INSET)as usize);
-    let top=if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(metrics.title()as usize)+(metrics.px(8)as usize)}else{metrics.px(sex_pdx::desktop_style::TEXT_TOP)as usize};
+    let fs = (surf.chrome_flags & SURFACE_CHROME_FULLSCREEN) != 0;
+    let inset = if fs { 0 } else { metrics.px(sex_pdx::desktop_style::INSET) as usize };
+    let bx=(surf.x.max(0) as usize).saturating_add(inset);
+    let top=if fs { 0 } else if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(metrics.title()as usize)+(metrics.px(8)as usize)}else{metrics.px(sex_pdx::desktop_style::TEXT_TOP)as usize};
     let by=(surf.y.max(0) as usize).saturating_add(top);
     // Inside the frame's border, whatever size the program asked for.
-    let right=(surf.x.max(0) as usize+surf.w as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize);
-    let bottom=(surf.y.max(0) as usize+surf.h as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize);
+    let right=(surf.x.max(0) as usize+surf.w as usize).saturating_sub(inset);
+    let bottom=(surf.y.max(0) as usize+surf.h as usize).saturating_sub(inset);
     if x<bx||y<by||x>=bx+w||y>=by+h||x>=right||y>=bottom{return Some(None);}
     Some(Some(unsafe{core::ptr::read_volatile((base as *const u32).add((y-by)*w+(x-bx)))}&0x00FF_FFFF))
 }
@@ -2373,11 +2386,13 @@ fn program_pixel_row_for(y:usize,x0:usize,x1:usize,surf:&Surface,metrics:sex_pdx
     if !app_catalog::by_surface(surf.owner_pd,surf.surface_id).is_some_and(|r|r.app==app_catalog::App::Program){return None;}
     let (w,h)=unsafe{PIXEL_SIZE[k]};let base=pixel_page_base(k);
     if w==0||h==0||base==0{return None;}
-    let bx=(surf.x.max(0) as usize).saturating_add(metrics.px(sex_pdx::desktop_style::INSET)as usize);
-    let top=if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(metrics.title()as usize)+(metrics.px(8)as usize)}else{metrics.px(sex_pdx::desktop_style::TEXT_TOP)as usize};
+    let fs = (surf.chrome_flags & SURFACE_CHROME_FULLSCREEN) != 0;
+    let inset = if fs { 0 } else { metrics.px(sex_pdx::desktop_style::INSET) as usize };
+    let bx=(surf.x.max(0) as usize).saturating_add(inset);
+    let top=if fs { 0 } else if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(metrics.title()as usize)+(metrics.px(8)as usize)}else{metrics.px(sex_pdx::desktop_style::TEXT_TOP)as usize};
     let by=(surf.y.max(0) as usize).saturating_add(top);
-    let right=(surf.x.max(0) as usize+surf.w as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize).min(bx+w).min(x1);
-    let bottom=(surf.y.max(0) as usize+surf.h as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize).min(by+h);
+    let right=(surf.x.max(0) as usize+surf.w as usize).saturating_sub(inset).min(bx+w).min(x1);
+    let bottom=(surf.y.max(0) as usize+surf.h as usize).saturating_sub(inset).min(by+h);
     let from=x0.max(bx);
     if y<by||y>=bottom||from>=right{return None;}
     Some((unsafe{(base as *const u32).add((y-by)*w+(from-bx))},from,right))
@@ -3111,6 +3126,10 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
     let clock_lines=civil_clock_caption(&bar.civil_clock);
     let _=focused_id;
     if total_pixels<w*h{return false;}
+    if has_fullscreen_surface(scene) {
+        raster_rows(fb, 0, h, 0, w, w, h, scene);
+        return true;
+    }
     for y in 0..h.min((scene.metrics.bar()as usize)) {
         for x in 0..w {
             let c: u32 = if y < (scene.metrics.bar()as usize).saturating_sub(scene.metrics.scale()as usize) {
@@ -3129,6 +3148,9 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
 /// Called for all SilkBar updates (clock, workspace active/urgent, chip visibility/kind).
 /// This is the only function that touches y<50 pixels after initial render.
 fn raster_strip(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) -> bool {
+    if has_fullscreen_surface(scene) {
+        return true;
+    }
     let fb=target.pointer();
     let (w,h)=(target.width(),target.height());
 
@@ -3356,6 +3378,10 @@ fn raster_area(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
         }
     }
     if total_pixels<w*h{return false;}
+    if has_fullscreen_surface(scene) {
+        raster_rows(fb, 0, h, 0, w, w, h, scene);
+        return true;
+    }
     for x in 0..w{unsafe{core::ptr::write_volatile(fb.add(((scene.metrics.bar()as usize)-1)*w+x),scene.tokens.bar.panel_glow);}} // low-contrast bar edge
     raster_rows(fb,scene.metrics.bar()as usize,h,0,w,w,h,scene);
     true
@@ -3381,7 +3407,8 @@ fn raster_damage(target: &frame_output::Target<'_>, rect: damage::Rect, scene: &
     let (w,h)=(target.width(),target.height());
 
     if w == 0 || h < (scene.metrics.bar()as usize) || w > MAX_FB_W || h > MAX_FB_H { return false; }
-    if rect.x >= rect.right || rect.y < (scene.metrics.bar()as usize) || rect.y >= rect.bottom || rect.right > w || rect.bottom > h { return false; }
+    let min_y = if has_fullscreen_surface(scene) { 0 } else { scene.metrics.bar() as usize };
+    if rect.x >= rect.right || rect.y < min_y || rect.y >= rect.bottom || rect.right > w || rect.bottom > h { return false; }
     if ATLAS_PHASE_C_RENDER_STUB_PROOF_ENABLED || ATLAS_PHASE_D_FRAME_PREVIEW_STUB_PROOF_ENABLED {
         return raster_area(target,scene);
     }
@@ -5044,14 +5071,24 @@ pub extern "C" fn _start() -> ! {
     // the firmware framebuffer exactly as it was.
     if intel::report()&&intel::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()}{
         match intel::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
-            Ok(gpu)=>unsafe{FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;INTEL=Some(gpu);},
+            Ok(gpu)=>unsafe{
+                let hz_mhz = gpu.active_refresh_mhz();
+                (*core::ptr::addr_of_mut!(PACER)).set_refresh_mhz(hz_mhz);
+                (*core::ptr::addr_of_mut!(FRAME_METER)).set_refresh_mhz(hz_mhz);
+                FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;INTEL=Some(gpu);
+            },
             Err(reason)=>sex_pdx::serial_record!("[display.intel.takeover] takeover=0 reason={}",reason),
         }
     }
     // AMD display engine: the same receipt for Ryzen APUs and Radeon (slice A2).
     if amd::report()&&amd::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()&&(*core::ptr::addr_of!(INTEL)).is_none()}{
         match amd::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
-            Ok(gpu)=>unsafe{FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;AMD=Some(gpu);},
+            Ok(gpu)=>unsafe{
+                let hz_mhz = gpu.active_refresh_mhz();
+                (*core::ptr::addr_of_mut!(PACER)).set_refresh_mhz(hz_mhz);
+                (*core::ptr::addr_of_mut!(FRAME_METER)).set_refresh_mhz(hz_mhz);
+                FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;AMD=Some(gpu);
+            },
             Err(reason)=>sex_pdx::serial_record!("[display.amd.takeover] takeover=0 reason={}",reason),
         }
     }
@@ -6965,8 +7002,8 @@ pub extern "C" fn _start() -> ! {
                     if FRAME_METER_BUDGET > 0 {
                         FRAME_METER_BUDGET -= 1;
                         sex_pdx::serial_record!(
-                            "[display.frame.meter] frames={} last_ms={} p50={} p95={} p99={} max_ms={} slow={}",
-                            meter.total_frames(), meter.last_ms(), meter.percentile(50), meter.percentile(95), meter.percentile(99), meter.max_ms(), meter.slow_frames()
+                            "[display.frame.meter] frames={} hz={} last_ms={} p50={} p95={} p99={} max_ms={} slow={}",
+                            meter.total_frames(), meter.refresh_hz(), meter.last_ms(), meter.percentile(50), meter.percentile(95), meter.percentile(99), meter.max_ms(), meter.slow_frames()
                         );
                     }
                 }

@@ -1,0 +1,15 @@
+[package]
+name = "qupid-player"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Shared non-blocking media player engine, Noir scrub HUD, PiP, and OS fullscreen controller for Qupid and BrootLite"
+
+[dependencies]
+sex-pdx = { path = "../sex-pdx" }
+sex-app = { path = "../sex-app" }
+sex-media = { path = "../sex-media" }
+sex-episodes = { path = "../sex-episodes" }
+sex-fetch = { path = "../sex-fetch" }
+sex-font = { path = "../sex-font" }
+sex-theme = { path = "../sex-theme" }

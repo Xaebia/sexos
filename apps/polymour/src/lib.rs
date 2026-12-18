@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Polyamour: SexOS's native 3D suite.
+//! Polymour: SexOS's native 3D suite.
 //!
 //! The baseline is Blender's own workspace: the same top bar with File/Edit/
 //! Render/Window/Help and workspace tabs, the same default workspaces and area

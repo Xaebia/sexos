@@ -15,6 +15,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+use crate::quant_matmul::{self, BlockQ4_0, BlockQ4_K, BlockQ8_0, QuantError};
+
 /// 4-byte GGUF container magic (`"GGUF"`).
 pub const GGUF_MAGIC: [u8; 4] = *b"GGUF";
 /// Minimum supported GGUF format version.
@@ -67,6 +69,16 @@ pub enum GgufError {
     TensorNotFound(String),
     /// Required tokenizer metadata was missing or had an unexpected type.
     InvalidTokenizerMetadata(&'static str),
+    /// Vector or matrix dimension did not match the tensor's 2D shape.
+    DimensionMismatch {
+        role: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    /// Raw tensor byte slice length did not match the expected encoded byte size.
+    InvalidTensorByteLength { expected: usize, actual: usize },
+    /// Underlying quantized matvec kernel returned an error.
+    QuantKernel(QuantError),
 }
 
 impl fmt::Display for GgufError {
@@ -98,6 +110,19 @@ impl fmt::Display for GgufError {
             Self::Overflow => write!(f, "arithmetic overflow while parsing GGUF"),
             Self::TensorNotFound(n) => write!(f, "tensor not found: '{n}'"),
             Self::InvalidTokenizerMetadata(msg) => write!(f, "invalid tokenizer metadata: {msg}"),
+            Self::DimensionMismatch {
+                role,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "matvec dimension mismatch for {role}: expected {expected}, got {actual}"
+            ),
+            Self::InvalidTensorByteLength { expected, actual } => write!(
+                f,
+                "tensor byte length mismatch: expected {expected} bytes, got {actual}"
+            ),
+            Self::QuantKernel(err) => write!(f, "quantized matvec kernel error: {err}"),
         }
     }
 }
@@ -119,6 +144,8 @@ pub enum GgmlType {
     Q8_0 = 8,
     /// 4-bit K-quant super-block: 256 weights = 144 bytes per super-block.
     Q4_K = 12,
+    /// 6-bit K-quant super-block: 256 weights = 210 bytes per super-block.
+    Q6_K = 14,
 }
 
 impl GgmlType {
@@ -130,6 +157,7 @@ impl GgmlType {
             2 => Ok(Self::Q4_0),
             8 => Ok(Self::Q8_0),
             12 => Ok(Self::Q4_K),
+            14 => Ok(Self::Q6_K),
             other => Err(GgufError::UnsupportedTensorType(other)),
         }
     }
@@ -139,7 +167,7 @@ impl GgmlType {
         match self {
             Self::F32 | Self::F16 => 1,
             Self::Q4_0 | Self::Q8_0 => 32,
-            Self::Q4_K => 256,
+            Self::Q4_K | Self::Q6_K => 256,
         }
     }
 
@@ -151,6 +179,7 @@ impl GgmlType {
             Self::Q4_0 => 18,
             Self::Q8_0 => 34,
             Self::Q4_K => 144,
+            Self::Q6_K => 210,
         }
     }
 
@@ -284,8 +313,28 @@ pub struct GgufFile {
 }
 
 impl GgufFile {
-    /// Parses and validates a GGUF v2/v3 binary buffer with zero panics.
+    /// Parses and validates a complete GGUF v2/v3 binary buffer with zero panics.
     pub fn parse(bytes: &[u8]) -> Result<Self, GgufError> {
+        Self::parse_internal(bytes, Some(bytes.len() as u64))
+    }
+
+    /// Parses and validates only the GGUF v2/v3 header, metadata table, and tensor
+    /// directory from a prefix buffer without requiring the tensor payload bytes to be
+    /// loaded into memory.
+    pub fn parse_header(bytes: &[u8]) -> Result<Self, GgufError> {
+        Self::parse_internal(bytes, None)
+    }
+
+    /// Parses the GGUF v2/v3 header, metadata table, and tensor directory from a prefix
+    /// buffer while validating that every tensor payload fits within `total_file_len`.
+    pub fn parse_header_with_file_len(
+        bytes: &[u8],
+        total_file_len: u64,
+    ) -> Result<Self, GgufError> {
+        Self::parse_internal(bytes, Some(total_file_len))
+    }
+
+    fn parse_internal(bytes: &[u8], total_file_len: Option<u64>) -> Result<Self, GgufError> {
         let mut cursor = Cursor::new(bytes);
 
         let magic = cursor.read_exact_array::<4>()?;
@@ -398,10 +447,13 @@ impl GgufFile {
 
         let header_end = cursor.pos();
         let data_offset = align_up(header_end, alignment)?;
+        let data_offset_u64 = u64::try_from(data_offset).map_err(|_| GgufError::Overflow)?;
 
         if !tensors.is_empty() {
-            if data_offset > bytes.len() {
-                return Err(GgufError::UnexpectedEof);
+            if let Some(limit) = total_file_len {
+                if data_offset_u64 > limit {
+                    return Err(GgufError::UnexpectedEof);
+                }
             }
             let align_u64 = alignment as u64;
             for t in &tensors {
@@ -412,29 +464,31 @@ impl GgufFile {
                         byte_size: t.byte_size,
                     });
                 }
-                let rel_offset = usize::try_from(t.offset).map_err(|_| GgufError::Overflow)?;
-                let size = usize::try_from(t.byte_size).map_err(|_| GgufError::Overflow)?;
-                let start = data_offset
-                    .checked_add(rel_offset)
+                let start = data_offset_u64
+                    .checked_add(t.offset)
                     .ok_or(GgufError::Overflow)?;
-                let end = start.checked_add(size).ok_or(GgufError::Overflow)?;
-                if end > bytes.len() {
-                    return Err(GgufError::TensorOutOfBounds {
-                        name: t.name.clone(),
-                        offset: t.offset,
-                        byte_size: t.byte_size,
-                    });
+                let end = start.checked_add(t.byte_size).ok_or(GgufError::Overflow)?;
+                if let Some(limit) = total_file_len {
+                    if end > limit {
+                        return Err(GgufError::TensorOutOfBounds {
+                            name: t.name.clone(),
+                            offset: t.offset,
+                            byte_size: t.byte_size,
+                        });
+                    }
                 }
             }
-        } else if data_offset > bytes.len() {
-            // A header-only GGUF with zero tensors may omit trailing alignment padding.
-            return Ok(Self {
-                version,
-                alignment,
-                data_offset: header_end,
-                metadata,
-                tensors,
-            });
+        } else if let Some(limit) = total_file_len {
+            if data_offset_u64 > limit {
+                // A header-only GGUF with zero tensors may omit trailing alignment padding.
+                return Ok(Self {
+                    version,
+                    alignment,
+                    data_offset: header_end,
+                    metadata,
+                    tensors,
+                });
+            }
         }
 
         Ok(Self {
@@ -482,6 +536,252 @@ impl GgufFile {
             offset: info.offset,
             byte_size: info.byte_size,
         })
+    }
+
+    /// Executes a zero-copy matrix-vector multiply `out = W * x` directly against a named
+    /// 2D tensor inside `data`, dispatching `Q8_0`, `Q4_0`, and `Q4_K` to the fast quantized
+    /// kernels (AVX2+FMA+F16C on x86-64, scalar fallback elsewhere) and `F32`/`F16` to native
+    /// dot-product fallbacks.
+    ///
+    /// GGUF stores 2D matrices in `(ne0, ne1) = (cols, rows)` order where `ne0` is the
+    /// contiguous input dimension (`x.len()`) and `ne1` is the output dimension (`out.len()`).
+    pub fn matvec_tensor(
+        &self,
+        data: &[u8],
+        tensor_name: &str,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), GgufError> {
+        let info = self
+            .get_tensor(tensor_name)
+            .ok_or_else(|| GgufError::TensorNotFound(tensor_name.to_string()))?;
+        self.matvec_tensor_info(data, info, x, out)
+    }
+
+    /// Executes a zero-copy matrix-vector multiply `out = W * x` directly against a parsed
+    /// 2D [`GgufTensorInfo`] descriptor inside `data`.
+    pub fn matvec_tensor_info(
+        &self,
+        data: &[u8],
+        info: &GgufTensorInfo,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), GgufError> {
+        if info.dimensions.len() != 2 {
+            return Err(GgufError::InvalidTensorRank(info.dimensions.len() as u32));
+        }
+        let cols = usize::try_from(info.dimensions[0]).map_err(|_| GgufError::Overflow)?;
+        let rows = usize::try_from(info.dimensions[1]).map_err(|_| GgufError::Overflow)?;
+        let weight_bytes = self.tensor_slice(data, info)?;
+        matvec_tensor_bytes(info.ggml_type, weight_bytes, rows, cols, x, out)
+    }
+}
+
+/// Executes a zero-copy matrix-vector multiply `out = W * x` over raw GGUF tensor bytes.
+///
+/// - Validates 2D dimensions (`x.len() == cols`, `out.len() == rows`), quantization block
+///   alignment (`cols % dtype.block_size() == 0`), and exact encoded byte length.
+/// - Dispatches `Q8_0` -> [`quant_matmul::matvec_q8_0_fast`],
+///   `Q4_0` -> [`quant_matmul::matvec_q4_0_fast`],
+///   `Q4_K` -> [`quant_matmul::matvec_q4_k_fast`], and `F32`/`F16` to native dot-product
+///   fallbacks.
+/// - Zero-copy reinterprets aligned little-endian tensor bytes directly as block slices,
+///   falling back to safe block decoding only if the caller passes an unaligned byte slice
+///   or runs on a big-endian target.
+pub fn matvec_tensor_bytes(
+    dtype: GgmlType,
+    weight_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), GgufError> {
+    match dtype {
+        GgmlType::F32 | GgmlType::F16 | GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K => {}
+        other => return Err(GgufError::UnsupportedTensorType(other as u32)),
+    }
+
+    if x.len() != cols {
+        return Err(GgufError::DimensionMismatch {
+            role: "input vector x",
+            expected: cols,
+            actual: x.len(),
+        });
+    }
+    if out.len() != rows {
+        return Err(GgufError::DimensionMismatch {
+            role: "output vector out",
+            expected: rows,
+            actual: out.len(),
+        });
+    }
+
+    let block_size = usize::try_from(dtype.block_size()).map_err(|_| GgufError::Overflow)?;
+    if cols % block_size != 0 {
+        return Err(GgufError::QuantKernel(QuantError::UnalignedLength {
+            len: cols,
+            block_size,
+        }));
+    }
+
+    let blocks_per_row = cols / block_size;
+    let total_blocks = rows
+        .checked_mul(blocks_per_row)
+        .ok_or(GgufError::Overflow)?;
+    let type_size = usize::try_from(dtype.type_size()).map_err(|_| GgufError::Overflow)?;
+    let expected_bytes = total_blocks
+        .checked_mul(type_size)
+        .ok_or(GgufError::Overflow)?;
+    if weight_bytes.len() != expected_bytes {
+        return Err(GgufError::InvalidTensorByteLength {
+            expected: expected_bytes,
+            actual: weight_bytes.len(),
+        });
+    }
+
+    match dtype {
+        GgmlType::Q8_0 => {
+            if let Some(blocks) = BlockQ8_0::slice_from_bytes(weight_bytes) {
+                quant_matmul::matvec_q8_0_fast(blocks, x, rows, cols, out)
+                    .map_err(GgufError::QuantKernel)
+            } else {
+                let blocks =
+                    BlockQ8_0::vec_from_bytes(weight_bytes).map_err(GgufError::QuantKernel)?;
+                quant_matmul::matvec_q8_0_fast(&blocks, x, rows, cols, out)
+                    .map_err(GgufError::QuantKernel)
+            }
+        }
+        GgmlType::Q4_0 => {
+            if let Some(blocks) = BlockQ4_0::slice_from_bytes(weight_bytes) {
+                quant_matmul::matvec_q4_0_fast(blocks, x, rows, cols, out)
+                    .map_err(GgufError::QuantKernel)
+            } else {
+                let blocks =
+                    BlockQ4_0::vec_from_bytes(weight_bytes).map_err(GgufError::QuantKernel)?;
+                quant_matmul::matvec_q4_0_fast(&blocks, x, rows, cols, out)
+                    .map_err(GgufError::QuantKernel)
+            }
+        }
+        GgmlType::Q4_K => {
+            if let Some(blocks) = BlockQ4_K::slice_from_bytes(weight_bytes) {
+                quant_matmul::matvec_q4_k_fast(blocks, x, rows, cols, out)
+                    .map_err(GgufError::QuantKernel)
+            } else {
+                let blocks =
+                    BlockQ4_K::vec_from_bytes(weight_bytes).map_err(GgufError::QuantKernel)?;
+                quant_matmul::matvec_q4_k_fast(&blocks, x, rows, cols, out)
+                    .map_err(GgufError::QuantKernel)
+            }
+        }
+        GgmlType::F32 => {
+            matvec_f32_bytes(weight_bytes, rows, cols, x, out);
+            Ok(())
+        }
+        GgmlType::F16 => {
+            matvec_f16_bytes(weight_bytes, rows, cols, x, out);
+            Ok(())
+        }
+        other => Err(GgufError::UnsupportedTensorType(other as u32)),
+    }
+}
+
+/// Native `F32` matrix-vector multiply over little-endian tensor bytes with 4-way unrolled
+/// dot-product accumulation (zero-copy when 4-byte aligned on little-endian targets).
+fn matvec_f32_bytes(weight_bytes: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    #[cfg(target_endian = "little")]
+    if !weight_bytes.is_empty() && (weight_bytes.as_ptr() as usize) % std::mem::align_of::<f32>() == 0
+    {
+        // SAFETY: `weight_bytes.len() == rows * cols * 4`, alignment to `f32` was verified
+        // above, and target endianness is little-endian.
+        let weights = unsafe {
+            std::slice::from_raw_parts(weight_bytes.as_ptr() as *const f32, rows * cols)
+        };
+        for (r, dst) in out.iter_mut().enumerate().take(rows) {
+            let row = &weights[r * cols..(r + 1) * cols];
+            let mut s0 = 0.0f32;
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            let mut s3 = 0.0f32;
+            let mut c = 0usize;
+            while c + 4 <= cols {
+                s0 += row[c] * x[c];
+                s1 += row[c + 1] * x[c + 1];
+                s2 += row[c + 2] * x[c + 2];
+                s3 += row[c + 3] * x[c + 3];
+                c += 4;
+            }
+            let mut acc = (s0 + s1) + (s2 + s3);
+            while c < cols {
+                acc += row[c] * x[c];
+                c += 1;
+            }
+            *dst = acc;
+        }
+        return;
+    }
+
+    let row_bytes = cols * 4;
+    for (r, dst) in out.iter_mut().enumerate().take(rows) {
+        let row = &weight_bytes[r * row_bytes..(r + 1) * row_bytes];
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut c = 0usize;
+        while c + 4 <= cols {
+            let b = c * 4;
+            let w0 = f32::from_le_bytes([row[b], row[b + 1], row[b + 2], row[b + 3]]);
+            let w1 = f32::from_le_bytes([row[b + 4], row[b + 5], row[b + 6], row[b + 7]]);
+            let w2 = f32::from_le_bytes([row[b + 8], row[b + 9], row[b + 10], row[b + 11]]);
+            let w3 = f32::from_le_bytes([row[b + 12], row[b + 13], row[b + 14], row[b + 15]]);
+            s0 += w0 * x[c];
+            s1 += w1 * x[c + 1];
+            s2 += w2 * x[c + 2];
+            s3 += w3 * x[c + 3];
+            c += 4;
+        }
+        let mut acc = (s0 + s1) + (s2 + s3);
+        while c < cols {
+            let b = c * 4;
+            let w = f32::from_le_bytes([row[b], row[b + 1], row[b + 2], row[b + 3]]);
+            acc += w * x[c];
+            c += 1;
+        }
+        *dst = acc;
+    }
+}
+
+/// Native `F16` matrix-vector multiply over little-endian IEEE-754 binary16 tensor bytes
+/// with 4-way unrolled dot-product accumulation.
+fn matvec_f16_bytes(weight_bytes: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    let row_bytes = cols * 2;
+    for (r, dst) in out.iter_mut().enumerate().take(rows) {
+        let row = &weight_bytes[r * row_bytes..(r + 1) * row_bytes];
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut c = 0usize;
+        while c + 4 <= cols {
+            let b = c * 2;
+            let w0 = quant_matmul::f16_to_f32(u16::from_le_bytes([row[b], row[b + 1]]));
+            let w1 = quant_matmul::f16_to_f32(u16::from_le_bytes([row[b + 2], row[b + 3]]));
+            let w2 = quant_matmul::f16_to_f32(u16::from_le_bytes([row[b + 4], row[b + 5]]));
+            let w3 = quant_matmul::f16_to_f32(u16::from_le_bytes([row[b + 6], row[b + 7]]));
+            s0 += w0 * x[c];
+            s1 += w1 * x[c + 1];
+            s2 += w2 * x[c + 2];
+            s3 += w3 * x[c + 3];
+            c += 4;
+        }
+        let mut acc = (s0 + s1) + (s2 + s3);
+        while c < cols {
+            let b = c * 2;
+            let w = quant_matmul::f16_to_f32(u16::from_le_bytes([row[b], row[b + 1]]));
+            acc += w * x[c];
+            c += 1;
+        }
+        *dst = acc;
     }
 }
 
@@ -1341,5 +1641,330 @@ mod tests {
         let ids = tok.encode("abc!");
         assert_eq!(ids.len(), 2, "'abc' should merge to 1 token + '!' byte fallback");
         assert_eq!(tok.decode(&ids), "abc!");
+    }
+
+    fn snr_db(reference: &[f32], actual: &[f32]) -> f32 {
+        assert_eq!(reference.len(), actual.len());
+        let mut sig = 0.0f64;
+        let mut err = 0.0f64;
+        for (&r, &a) in reference.iter().zip(actual.iter()) {
+            let rf = f64::from(r);
+            let df = f64::from(r - a);
+            sig += rf * rf;
+            err += df * df;
+        }
+        if err == 0.0 {
+            return f32::INFINITY;
+        }
+        (10.0 * (sig / err).log10()) as f32
+    }
+
+    #[test]
+    fn gguf_v3_matvec_tensor_q8_0_q4_0_q4_k_f32_f16_accuracy_and_snr() {
+        let rows = 11usize; // Exercises 4-row unrolled tiles + 3-row tail.
+        let cols = 256usize; // Multiple of QK_K (256), QK8_0 (32), QK4_0 (32).
+
+        // Deterministic synthetic weight matrix and activation vector.
+        let mut weights_f32 = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = (r * cols + c) as f32;
+                let v = (idx * 0.137).sin() * 0.75 + (idx * 0.041).cos() * 0.35;
+                weights_f32.push(v);
+            }
+        }
+        let x: Vec<f32> = (0..cols)
+            .map(|c| {
+                let cf = c as f32;
+                (cf * 0.193).cos() * 0.8 - (cf * 0.071).sin() * 0.4
+            })
+            .collect();
+
+        let mut reference = vec![0.0f32; rows];
+        for r in 0..rows {
+            let mut acc = 0.0f64;
+            for c in 0..cols {
+                acc += f64::from(weights_f32[r * cols + c]) * f64::from(x[c]);
+            }
+            reference[r] = acc as f32;
+        }
+
+        let q8_bytes: Vec<u8> = quant_matmul::quantize_q8_0(&weights_f32)
+            .unwrap()
+            .into_iter()
+            .flat_map(|b| b.to_bytes())
+            .collect();
+        let q4_0_bytes: Vec<u8> = quant_matmul::quantize_q4_0(&weights_f32)
+            .unwrap()
+            .into_iter()
+            .flat_map(|b| b.to_bytes())
+            .collect();
+        let q4_k_bytes: Vec<u8> = quant_matmul::quantize_q4_k(&weights_f32)
+            .unwrap()
+            .into_iter()
+            .flat_map(|b| b.to_bytes())
+            .collect();
+        let f32_bytes: Vec<u8> = weights_f32
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let f16_bytes: Vec<u8> = weights_f32
+            .iter()
+            .flat_map(|&v| quant_matmul::f32_to_f16(v).to_le_bytes())
+            .collect();
+
+        // GGUF 2D dimension order is [ne0, ne1] = [cols, rows].
+        let dims = vec![cols as u64, rows as u64];
+        let gguf_bytes = GgufBuilder::new(3)
+            .with_alignment(32)
+            .add_metadata("general.architecture", GgufValue::String("llama".into()))
+            .add_tensor("w.q8_0", dims.clone(), GgmlType::Q8_0, q8_bytes)
+            .add_tensor("w.q4_0", dims.clone(), GgmlType::Q4_0, q4_0_bytes)
+            .add_tensor("w.q4_k", dims.clone(), GgmlType::Q4_K, q4_k_bytes)
+            .add_tensor("w.f32", dims.clone(), GgmlType::F32, f32_bytes)
+            .add_tensor("w.f16", dims, GgmlType::F16, f16_bytes)
+            .build();
+
+        let gguf = GgufFile::parse(&gguf_bytes).expect("synthetic GGUF v3 should parse");
+
+        // F32 native fallback: near-exact float match.
+        let mut out_f32 = vec![0.0f32; rows];
+        gguf.matvec_tensor(&gguf_bytes, "w.f32", &x, &mut out_f32)
+            .expect("F32 matvec_tensor");
+        for (r, (&got, &exp)) in out_f32.iter().zip(reference.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() < 1e-4,
+                "F32 row {r} mismatch: got={got}, exp={exp}"
+            );
+        }
+
+        // F16 native fallback: high SNR.
+        let mut out_f16 = vec![0.0f32; rows];
+        gguf.matvec_tensor(&gguf_bytes, "w.f16", &x, &mut out_f16)
+            .expect("F16 matvec_tensor");
+        let snr_f16 = snr_db(&reference, &out_f16);
+        assert!(snr_f16 > 55.0, "F16 SNR too low: {snr_f16:.2} dB");
+
+        // Q8_0 fast quantized matvec: high SNR.
+        let mut out_q8 = vec![0.0f32; rows];
+        gguf.matvec_tensor(&gguf_bytes, "w.q8_0", &x, &mut out_q8)
+            .expect("Q8_0 matvec_tensor");
+        let snr_q8 = snr_db(&reference, &out_q8);
+        assert!(snr_q8 > 35.0, "Q8_0 SNR too low: {snr_q8:.2} dB");
+
+        // Q4_K fast quantized matvec: strong 4-bit K-quant SNR.
+        let mut out_q4_k = vec![0.0f32; rows];
+        gguf.matvec_tensor(&gguf_bytes, "w.q4_k", &x, &mut out_q4_k)
+            .expect("Q4_K matvec_tensor");
+        let snr_q4_k = snr_db(&reference, &out_q4_k);
+        assert!(snr_q4_k > 20.0, "Q4_K SNR too low: {snr_q4_k:.2} dB");
+
+        // Q4_0 fast quantized matvec: bounded 4-bit SNR.
+        let mut out_q4_0 = vec![0.0f32; rows];
+        gguf.matvec_tensor(&gguf_bytes, "w.q4_0", &x, &mut out_q4_0)
+            .expect("Q4_0 matvec_tensor");
+        let snr_q4_0 = snr_db(&reference, &out_q4_0);
+        assert!(snr_q4_0 > 15.0, "Q4_0 SNR too low: {snr_q4_0:.2} dB");
+    }
+
+    #[test]
+    fn matvec_tensor_validates_errors_shapes_truncation_unaligned_and_unsupported_types() {
+        let rows = 2usize;
+        let cols = 32usize;
+        let weights: Vec<f32> = (0..rows * cols).map(|i| (i as f32) * 0.05 - 1.5).collect();
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.2).sin()).collect();
+
+        let q8_bytes: Vec<u8> = quant_matmul::quantize_q8_0(&weights)
+            .unwrap()
+            .into_iter()
+            .flat_map(|b| b.to_bytes())
+            .collect();
+        let f32_bytes: Vec<u8> = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let q6_k_dummy = vec![0u8; 210]; // 1 Q6_K super-block (256 elements)
+
+        let gguf_bytes = GgufBuilder::new(3)
+            .add_tensor("w.q8", vec![cols as u64, rows as u64], GgmlType::Q8_0, q8_bytes.clone())
+            .add_tensor("bias.1d", vec![cols as u64], GgmlType::F32, vec![0u8; cols * 4])
+            .add_tensor("w.q6k", vec![256, 1], GgmlType::Q6_K, q6_k_dummy)
+            .build();
+        let gguf = GgufFile::parse(&gguf_bytes).unwrap();
+
+        let mut out = vec![0.0f32; rows];
+
+        // Missing tensor.
+        assert_eq!(
+            gguf.matvec_tensor(&gguf_bytes, "no.such.tensor", &x, &mut out),
+            Err(GgufError::TensorNotFound("no.such.tensor".into()))
+        );
+
+        // Non-2D tensor rank.
+        assert_eq!(
+            gguf.matvec_tensor(&gguf_bytes, "bias.1d", &x, &mut out),
+            Err(GgufError::InvalidTensorRank(1))
+        );
+
+        // Unsupported GgmlType for matvec (Q6_K parses cleanly in GGUF, returns UnsupportedTensorType on matvec).
+        let x256 = vec![1.0f32; 256];
+        let mut out1 = vec![0.0f32; 1];
+        assert_eq!(
+            gguf.matvec_tensor(&gguf_bytes, "w.q6k", &x256, &mut out1),
+            Err(GgufError::UnsupportedTensorType(GgmlType::Q6_K as u32))
+        );
+
+        // Input / output vector dimension mismatches.
+        assert_eq!(
+            gguf.matvec_tensor(&gguf_bytes, "w.q8", &x[..cols - 1], &mut out),
+            Err(GgufError::DimensionMismatch {
+                role: "input vector x",
+                expected: cols,
+                actual: cols - 1,
+            })
+        );
+        assert_eq!(
+            gguf.matvec_tensor(&gguf_bytes, "w.q8", &x, &mut out[..1]),
+            Err(GgufError::DimensionMismatch {
+                role: "output vector out",
+                expected: rows,
+                actual: 1,
+            })
+        );
+
+        // Unaligned cols for Q4_K (32 not divisible by 256).
+        assert_eq!(
+            matvec_tensor_bytes(GgmlType::Q4_K, &[], rows, cols, &x, &mut out),
+            Err(GgufError::QuantKernel(QuantError::UnalignedLength {
+                len: cols,
+                block_size: 256,
+            }))
+        );
+
+        // Truncated raw tensor bytes.
+        assert_eq!(
+            matvec_tensor_bytes(
+                GgmlType::Q8_0,
+                &q8_bytes[..q8_bytes.len() - 1],
+                rows,
+                cols,
+                &x,
+                &mut out,
+            ),
+            Err(GgufError::InvalidTensorByteLength {
+                expected: q8_bytes.len(),
+                actual: q8_bytes.len() - 1,
+            })
+        );
+
+        // Truncated backing GGUF buffer passed to `matvec_tensor`.
+        assert!(matches!(
+            gguf.matvec_tensor(&gguf_bytes[..gguf.data_offset], "w.q8", &x, &mut out),
+            Err(GgufError::TensorOutOfBounds { .. })
+        ));
+
+        // Unaligned byte slices (shifted by +1 byte) must still produce identical results via
+        // the safe fallback path without UB.
+        let mut aligned_q8 = vec![0.0f32; rows];
+        matvec_tensor_bytes(GgmlType::Q8_0, &q8_bytes, rows, cols, &x, &mut aligned_q8).unwrap();
+        let mut shifted_q8_buf = vec![0xAAu8];
+        shifted_q8_buf.extend_from_slice(&q8_bytes);
+        let mut unaligned_q8 = vec![0.0f32; rows];
+        matvec_tensor_bytes(
+            GgmlType::Q8_0,
+            &shifted_q8_buf[1..],
+            rows,
+            cols,
+            &x,
+            &mut unaligned_q8,
+        )
+        .unwrap();
+        assert_eq!(aligned_q8, unaligned_q8);
+
+        let mut aligned_f32 = vec![0.0f32; rows];
+        matvec_tensor_bytes(GgmlType::F32, &f32_bytes, rows, cols, &x, &mut aligned_f32).unwrap();
+        let mut shifted_f32_buf = vec![0xBBu8];
+        shifted_f32_buf.extend_from_slice(&f32_bytes);
+        let mut unaligned_f32 = vec![0.0f32; rows];
+        matvec_tensor_bytes(
+            GgmlType::F32,
+            &shifted_f32_buf[1..],
+            rows,
+            cols,
+            &x,
+            &mut unaligned_f32,
+        )
+        .unwrap();
+        assert_eq!(aligned_f32, unaligned_f32);
+    }
+
+    #[test]
+    fn parses_granite_gguf_header_and_finds_q4_k_tensors_if_present() {
+        use std::fs::File;
+        use std::io::{Read, Seek, SeekFrom};
+        use std::path::PathBuf;
+
+        let rel = "models/granite-3.1-1b-a400m-instruct-Q4_K_M.gguf";
+        let candidates = [
+            PathBuf::from(rel),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(rel),
+        ];
+        let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+            // Model fixture is optional in CI / clean checkouts; skip gracefully.
+            return;
+        };
+
+        let mut file = File::open(&path).expect("open granite GGUF model");
+        let file_len = file.metadata().expect("stat granite GGUF").len();
+
+        // Read only a small header prefix (4 MiB max), never loading the full model into RAM.
+        let prefix_len = (4 * 1024 * 1024usize).min(file_len as usize);
+        let mut prefix = vec![0u8; prefix_len];
+        file.read_exact(&mut prefix)
+            .expect("read GGUF header prefix");
+
+        let gguf = GgufFile::parse_header_with_file_len(&prefix, file_len)
+            .expect("granite GGUF header and tensor table should parse cleanly");
+        assert_eq!(gguf.version, 3);
+        assert!(
+            !gguf.tensors.is_empty(),
+            "expected non-empty tensor table in granite GGUF"
+        );
+
+        let q4_k_tensors: Vec<&GgufTensorInfo> = gguf
+            .tensors
+            .iter()
+            .filter(|t| t.ggml_type == GgmlType::Q4_K)
+            .collect();
+        assert!(
+            !q4_k_tensors.is_empty(),
+            "expected Q4_K weight tensors in granite-3.1-1b-a400m-instruct-Q4_K_M.gguf"
+        );
+
+        // Spot-check one real 2D Q4_K tensor by seeking directly to its payload and running
+        // `matvec_tensor_bytes` without loading the rest of the file.
+        if let Some(t) = q4_k_tensors
+            .iter()
+            .copied()
+            .filter(|t| t.dimensions.len() == 2)
+            .min_by_key(|t| t.byte_size)
+        {
+            let cols = t.dimensions[0] as usize;
+            let rows = t.dimensions[1] as usize;
+            let abs_off = (gguf.data_offset as u64) + t.offset;
+            let mut raw = vec![0u8; t.byte_size as usize];
+            file.seek(SeekFrom::Start(abs_off))
+                .expect("seek to Q4_K tensor");
+            file.read_exact(&mut raw).expect("read Q4_K tensor bytes");
+
+            let x = vec![0.01f32; cols];
+            let mut out = vec![0.0f32; rows];
+            matvec_tensor_bytes(GgmlType::Q4_K, &raw, rows, cols, &x, &mut out)
+                .expect("matvec_tensor_bytes on real granite Q4_K tensor");
+            assert!(
+                out.iter().all(|v| v.is_finite()),
+                "all outputs from granite Q4_K tensor '{}' must be finite",
+                t.name
+            );
+        }
     }
 }

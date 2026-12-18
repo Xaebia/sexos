@@ -33,7 +33,7 @@ static int format(char *buf, size_t n, const char *fmt, ...) {
 }
 
 void start(void) {
-    puts("crossdress: hello from an MSVC-style program (API sets, vcruntime140)");
+    puts("tuxedo: hello from an MSVC-style program (API sets, vcruntime140)");
     char *p = malloc(64);
     check(p != 0, "malloc through api-ms-win-crt-heap");
     memset(p, 'x', 63); p[63] = 0;
@@ -41,6 +41,6 @@ void start(void) {
     free(p);
     char buf[32];
     check(format(buf, sizeof buf, "%.3f", sqrt(2.0)) == 5 && memcmp(buf, "1.414", 5) == 0, "sqrt and sprintf through API sets");
-    puts(failures ? "crossdress: msvc checks FAILED" : "crossdress: msvc checks passed");
+    puts(failures ? "tuxedo: msvc checks FAILED" : "tuxedo: msvc checks passed");
     exit(failures);
 }

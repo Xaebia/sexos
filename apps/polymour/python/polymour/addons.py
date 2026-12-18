@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Add-ons: Python modules or packages with `bl_info` (or a
 blender_manifest.toml) and register()/unregister(), found in the add-on
-folders Polyamour passes in (POLYAMOUR_ADDONS, os.pathsep separated, or the
+folders Polymour passes in (POLYMOUR_ADDONS, os.pathsep separated, or the
 `addons DIR` kernel call)."""
 import ast
 import importlib

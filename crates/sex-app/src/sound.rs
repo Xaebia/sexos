@@ -36,14 +36,21 @@ impl Sound {
     /// Queue as many of `frames` as fit; returns how many did.
     pub fn write(&mut self, frames: &[[i16; 2]]) -> usize {
         let n = frames.len().min(self.room());
+        if n == 0 { return 0; }
         let base = self.ring.frames();
-        for (i, f) in frames[..n].iter().enumerate() {
-            let at = ((self.written + i as u64) % ring::FRAMES) as usize;
-            unsafe { core::ptr::write_volatile(base.add(at), *f) };
+        let start = (self.written % ring::FRAMES) as usize;
+        let first_len = n.min(ring::FRAMES as usize - start);
+        let (first, wrapped) = frames[..n].split_at(first_len);
+        for (i, sample) in first.iter().enumerate() {
+            unsafe { core::ptr::write_volatile(base.add(start + i), *sample) };
         }
-        self.written += n as u64;
+        for (i, sample) in wrapped.iter().enumerate() {
+            unsafe { core::ptr::write_volatile(base.add(i), *sample) };
+        }
+        self.written = self.written.wrapping_add(n as u64);
         self.ring.store(ring::WRITTEN, self.written);
-        if n > 0 { self.kick(); self.ring_doorbell(); }
+        self.kick();
+        self.ring_doorbell();
         n
     }
     /// Bell sleeps waiting for this ring: wake it, once. WRITTEN is stored before

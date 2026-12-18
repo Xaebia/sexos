@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! EuropaRack (`moan-modular`) Weft Integration.
 //!
-//! Provides the visual modular rack canvas, catenary cable routing, VCV Dark Room
-//! brightness control (0..100), 19-module catalog browser, 6 factory patches,
-//! and direct baking to timeline Clip PCM buffers.
+//! Provides the visual modular rack canvas, catenary cable routing, Dark Room
+//! brightness control (0..100), 33-module catalog browser, 16 factory patches,
+//! live ScopeTelemetrySnapshot waveform/vactrol display, and direct baking to timeline Clip PCM buffers.
 
 extern crate alloc;
 
@@ -106,7 +106,7 @@ impl EuropaRackUi {
         Ok(())
     }
 
-    /// Cycle to the next module in the 19-module catalog.
+    /// Cycle to the next module in the 33-module catalog.
     pub fn cycle_catalog_module(&mut self, ui: &mut Ui) -> &'static str {
         self.selected_module_idx = (self.selected_module_idx + 1) % CATALOG.len();
         let meta = &CATALOG[self.selected_module_idx];
@@ -129,11 +129,20 @@ impl EuropaRackUi {
 
     /// Render EuropaRack modules, controls, jacks, and catenary cables into pixels.
     pub fn render_canvas(graph: &PatchGraph) -> (usize, usize, Vec<u32>) {
+        Self::render_canvas_with_telemetry(graph, Some(graph.telemetry_snapshot()))
+    }
+
+    /// Render EuropaRack modules, cables, and optional live [`moan_modular::ScopeTelemetrySnapshot`]
+    /// phosphor oscilloscope trace & vactrol LEDs into pixels.
+    pub fn render_canvas_with_telemetry(
+        graph: &PatchGraph,
+        telemetry: Option<&moan_modular::ScopeTelemetrySnapshot>,
+    ) -> (usize, usize, Vec<u32>) {
         let w = RACK_CANVAS_WIDTH;
         let h = RACK_CANVAS_HEIGHT;
         let mut pixels = vec![0u32; w * h];
 
-        // VCV Dark Room brightness scale (0..100)
+        // Dark Room brightness scale (0..100)
         let brightness = graph.theme.dark_room_brightness.min(100);
         let lum = 8 + (brightness as u32 * 45 / 100);
         let bg_color = 0xff000000 | (lum << 16) | ((lum + 2) << 8) | (lum + 6);
@@ -237,12 +246,39 @@ impl EuropaRackUi {
             }
         }
 
-        // Dark Room glow: active LEDs for clocks and gates
+        // Dark Room glow: active LEDs for clocks, gates, and live vactrol telemetry
         if node_count > 0 {
-            for led_x in [30, 120, 210, 300, 390] {
-                if led_x < w {
-                    pixels[18 * w + led_x] = 0xff00ffcc;
+            for (idx, led_x) in [30usize, 120, 210, 300, 390].into_iter().enumerate() {
+                if led_x + 3 < w {
+                    let level = telemetry.map_or(0.5, |s| s.vactrol_led[idx].clamp(0.0, 1.0));
+                    let g = (80.0 + level * 175.0) as u32;
+                    let col = 0xff000000 | (g << 8) | (g.min(220));
+                    for dy in 0..3 {
+                        for dx in 0..3 {
+                            pixels[(18 + dy) * w + led_x + dx] = col;
+                        }
+                    }
                 }
+            }
+        }
+
+        // Embedded 2D phosphor oscilloscope strip in bottom-right corner
+        if let Some(snap) = telemetry {
+            let scope_x0 = w.saturating_sub(140);
+            let scope_y0 = h.saturating_sub(56);
+            let scope_w = 128usize;
+            let scope_h = 40usize;
+            for sy in scope_y0..(scope_y0 + scope_h).min(h - 10) {
+                for sx in scope_x0..(scope_x0 + scope_w).min(w) {
+                    pixels[sy * w + sx] = 0xff0d1512;
+                }
+            }
+            for sx in 0..scope_w.min(snap.waveform.len()) {
+                let sample = snap.waveform[(snap.write_cursor as usize + sx) & 127].clamp(-1.0, 1.0);
+                let py = (scope_y0 as isize + (scope_h as isize / 2) - (sample * (scope_h as f32 * 0.42)) as isize)
+                    .clamp(scope_y0 as isize, (scope_y0 + scope_h - 1) as isize) as usize;
+                let px = (scope_x0 + sx).min(w - 1);
+                pixels[py * w + px] = 0xff38f2a8;
             }
         }
 

@@ -1,0 +1,12 @@
+[package]
+name = "vril-fx"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "VRIL — Zero-dependency pure-Rust 3D Acoustic Stage, Neural Amp (.nam/.aidax), UPOLS Cab IR, Analog Pedals, Dynamics, Dynamic EQ & SexOS RT FX Engine"
+
+[lib]
+name = "vril"
+path = "src/lib.rs"
+
+[dependencies]

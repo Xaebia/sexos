@@ -9,6 +9,7 @@
 //! sample chat into a PNG (the same drawing the program does).
 mod app;
 pub(crate) mod context_budget;
+pub(crate) mod gguf_dma_stream;
 pub(crate) mod gguf_loader;
 mod hub;
 mod learn;
@@ -60,6 +61,90 @@ fn main() {
 #[cfg(not(target_os = "hermit"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|v| v == "--bench-loop") {
+        use vegavis_core::{agent::{Turn, Gate, Next}, chat::{Message, Role}, openai::Assembler};
+        let mut a = app::App::new(false);
+        let id = a.new_chat();
+        let entry = a.entries.iter_mut().find(|e| e.id == id).unwrap();
+        entry.chat.project = ".".into();
+        let mut chat = entry.chat.clone();
+        chat.model = args[2].clone();
+        chat.messages.push(Message::new(Role::User, &args[3]));
+        let mut turn = Turn::new();
+        let coding = args.get(4).is_some_and(|s| s == "--coding");
+        if coding {
+            if let Some(path) = args.get(5) {
+                let solved = sex_agent::repair::speculate(path, |name, fields| {
+                    use vegavis_core::json::Value;
+                    let args = Value::Object(fields.iter().map(|(k,v)| ((*k).into(), Value::from(*v))).collect());
+                    println!("TOOL {name} {}", args.to_json());
+                    let mut line = String::new();
+                    if std::io::stdin().read_line(&mut line).unwrap() == 0 { std::process::exit(0); }
+                    vegavis_core::json::parse(&line).unwrap().as_str().unwrap().to_owned()
+                });
+                if solved { println!("ANSWER \"PASS\""); return; }
+            }
+            // The offline harness owns the disposable workspace and the fixed test runner.
+            turn.extra.push(vegavis_core::tools::Tool {
+                name: "run_command".into(), label: "Tests".into(), description: "Run tests".into(),
+                parameters: "{}".into(), risk: vegavis_core::tools::Risk::Run,
+            });
+        }
+        let mut planned = app::start_reads(&mut chat, &mut turn);
+        loop {
+            let next = if let Some(step) = planned.take() {
+                step
+            } else {
+                println!("{}", a.request_body(&chat, vegavis_core::provider::Kind::OpenAi).unwrap());
+                let mut line = String::new();
+                if std::io::stdin().read_line(&mut line).unwrap() == 0 { return; }
+                let mut asm = Assembler::new();
+                asm.event(line.trim());
+                turn.answered(&mut chat, asm, 0)
+            };
+            match next {
+                Next::Tools(calls) => for p in calls {
+                    let result = if coding {
+                        assert!(!matches!(p.gate, Gate::Refuse(_)));
+                        assert!(matches!(p.call.name.as_str(), "read_file" | "write_file" | "run_command"));
+                        println!("TOOL {} {}", p.call.name, vegavis_core::json::parse(&p.call.arguments).unwrap().to_json());
+                        let mut line = String::new();
+                        if std::io::stdin().read_line(&mut line).unwrap() == 0 { return; }
+                        vegavis_core::json::parse(&line).unwrap().as_str().unwrap().to_owned()
+                    } else {
+                        assert!(p.gate == Gate::Run && p.call.name == "read_file");
+                        a.sample_run(id, &p.call.name, &p.call.arguments)
+                    };
+                    Turn::result(&mut chat, &p.call.id, &result, 0);
+                },
+                Next::Done => {
+                    let answer = chat.messages.last().unwrap().content.as_str();
+                    println!("ANSWER {}", vegavis_core::json::Value::from(answer).to_json());
+                    return;
+                }
+                Next::Truncated => { println!("ANSWER null"); return; }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    if args.get(1).is_some_and(|v| v == "--bench-body") {
+        // The harness supplies an isolated working directory with default settings.
+        let a = app::App::new(false);
+        let mut chat = vegavis_core::chat::Chat::new();
+        chat.model = args[2].clone();
+        chat.system = a.settings.system.clone();
+        chat.tools = vegavis_core::tools::default_set();
+        if let Some(path) = args.get(4) {
+            let view = soma::read(path).expect("verify Soma bundle");
+            assert!(view.live_ok && !view.bundle.crafts.is_empty());
+            for c in view.bundle.crafts {
+                chat.crafts.push(vegavis_core::chat::CraftMount { id: c.hash, name: c.name, scale: 1.0 });
+            }
+        }
+        chat.messages.push(vegavis_core::chat::Message::new(vegavis_core::chat::Role::User, &args[3]));
+        println!("{}", a.request_body(&chat, vegavis_core::provider::Kind::OpenAi).unwrap());
+        return;
+    }
     let out = args.get(1).cloned().unwrap_or_else(|| "vegavis.png".into());
     let which = args.get(2).cloned().unwrap_or_else(|| "chat".into());
     let (w, h) = (1280usize, 800usize);

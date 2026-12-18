@@ -447,6 +447,9 @@ mod guest {
         // any not-yet-metered consumed batch. All storage predates playback.
         let mut history =
             moan::meter_history::History::new(sex_pdx::sound_ring::FRAMES as usize * 2);
+        let mut sasos_fastpath = moan::sasos_fastpath::SasosAudioFastPath::new(RATE as f32);
+        let bell_doorbell = moan::sasos_fastpath::make_bell_doorbell();
+        let hw_clock = moan_core::sasos_sandbox::HwCycleCounter;
         loop {
             if voice_job.as_ref().is_some_and(|job| weft::sexos::now() >= job.due) {
                 let result = voice_poll(&mut app, &mut studio, voice_job.as_ref().unwrap());
@@ -935,6 +938,24 @@ mod guest {
             }
             if had_responses {
                 moan::project_io::log(&mut app, &studio);
+                if studio.workspace == moan::Workspace::EuropaRack {
+                    let _ = sasos_fastpath.process_quantum_32(
+                        &mut studio.session.rack,
+                        &bell_doorbell,
+                        &hw_clock,
+                    );
+                    let (_, _, pixels) =
+                        moan::europarack_ui::EuropaRackUi::render_canvas_with_telemetry(
+                            &studio.session.rack,
+                            Some(&sasos_fastpath.last_scope),
+                        );
+                    app.ui.set_image(
+                        studio.europarack_ui.canvas,
+                        moan::europarack_ui::RACK_CANVAS_WIDTH,
+                        moan::europarack_ui::RACK_CANVAS_HEIGHT,
+                        pixels,
+                    );
+                }
             }
             if let Some(s) = &mut sound {
                 if let Some(pcm) = &mut recording {

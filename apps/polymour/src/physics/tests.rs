@@ -92,7 +92,7 @@ fn frames_step_the_simulation() {
 
 #[test]
 fn bake_free_and_disk_cache() {
-    let dir = std::env::temp_dir().join(format!("polyamour-physics-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("polymour-physics-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut d = Doc::default();

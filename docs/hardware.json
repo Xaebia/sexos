@@ -204,7 +204,14 @@
    "device": "9a60",
    "group": "Intel Tiger Lake-H platform (x17 R1, XPS 17 9710)",
    "model": "UHD Graphics (Tiger Lake-H GT1)",
-   "seen": [],
+   "seen": [
+    {
+     "check": "display",
+     "machine": "x17r1",
+     "state": "unknown",
+     "support_reported": "firmware"
+    }
+   ],
    "service": "Display",
    "support": "Firmware",
    "vendor": "8086",
@@ -284,7 +291,14 @@
    "device": "43c8",
    "group": "Intel Tiger Lake-H platform (x17 R1, XPS 17 9710)",
    "model": "Tiger Lake-H HD Audio (cAVS)",
-   "seen": [],
+   "seen": [
+    {
+     "check": "sound",
+     "machine": "x17r1",
+     "state": "unknown",
+     "support_reported": "driven"
+    }
+   ],
    "service": "Bell",
    "support": "Driven",
    "vendor": "8086",
@@ -304,7 +318,14 @@
    "device": "43ed",
    "group": "Intel Tiger Lake-H platform (x17 R1, XPS 17 9710)",
    "model": "Tiger Lake-H USB 3.2 xHCI",
-   "seen": [],
+   "seen": [
+    {
+     "check": "usb",
+     "machine": "x17r1",
+     "state": "ok",
+     "support_reported": "driven"
+    }
+   ],
    "service": "Usb",
    "support": "Driven",
    "vendor": "8086",
@@ -314,7 +335,14 @@
    "device": "43a4",
    "group": "Intel Tiger Lake-H platform (x17 R1, XPS 17 9710)",
    "model": "Tiger Lake-H SPI Flash",
-   "seen": [],
+   "seen": [
+    {
+     "check": null,
+     "machine": "x17r1",
+     "state": "unknown",
+     "support_reported": "planned"
+    }
+   ],
    "service": "Kernel",
    "support": "Platform",
    "vendor": "8086",
@@ -364,7 +392,14 @@
    "device": "9a1f",
    "group": "Intel Tiger Lake-H platform (x17 R1, XPS 17 9710)",
    "model": "Tiger Lake-H Thunderbolt 4 NHI",
-   "seen": [],
+   "seen": [
+    {
+     "check": "usb",
+     "machine": "x17r1",
+     "state": "ok",
+     "support_reported": "in_progress"
+    }
+   ],
    "service": "Usb",
    "support": "InProgress",
    "vendor": "8086",
@@ -474,7 +509,14 @@
    "device": "2725",
    "group": "Intel Wi-Fi (iwlwifi family). Killer AX1675 is an AX210 or AX211 module",
    "model": "Wi-Fi 6E AX210 / Killer AX1675x",
-   "seen": [],
+   "seen": [
+    {
+     "check": "wifi",
+     "machine": "x17r1",
+     "state": "unknown",
+     "support_reported": "in_progress"
+    }
+   ],
    "service": "Net",
    "support": "InProgress",
    "vendor": "8086",
@@ -724,7 +766,14 @@
    "device": "3000",
    "group": "Realtek",
    "model": "Killer E3000/E3100G 2.5GbE (RTL8125 family)",
-   "seen": [],
+   "seen": [
+    {
+     "check": null,
+     "machine": "x17r1",
+     "state": "unknown",
+     "support_reported": "driven"
+    }
+   ],
    "service": "Net",
    "support": "Driven",
    "vendor": "10ec",
@@ -771,6 +820,156 @@
    "vendor_name": "Realtek"
   },
   {
+   "device": "46d4",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "UHD Graphics (Alder Lake-N / Twin Lake N150)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "46d1",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "UHD Graphics (Alder Lake-N / Twin Lake N150)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "46a6",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Iris Xe / UHD Graphics (Alder Lake-U)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "46a8",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Iris Xe / UHD Graphics (Alder Lake-U)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "46b3",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Iris Xe / UHD Graphics (Alder Lake-U)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "54c4",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Alder Lake-N / Twin Lake SDHCI eMMC 5.1",
+   "seen": [],
+   "service": "Drive",
+   "support": "InProgress",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "463e",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Alder Lake-U Thunderbolt 4 NHI",
+   "seen": [],
+   "service": "Usb",
+   "support": "InProgress",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "466d",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Alder Lake-U Thunderbolt 4 NHI",
+   "seen": [],
+   "service": "Usb",
+   "support": "InProgress",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "1166",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "ASM1166 6-port SATA AHCI",
+   "seen": [],
+   "service": "Drive",
+   "support": "Driven",
+   "vendor": "1b21",
+   "vendor_name": "ASMedia"
+  },
+  {
+   "device": "0612",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "ASM1061/1062 SATA AHCI",
+   "seen": [],
+   "service": "Drive",
+   "support": "Driven",
+   "vendor": "1b21",
+   "vendor_name": "ASMedia"
+  },
+  {
+   "device": "2824",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "ASM2824 PCIe 3.0 Switch",
+   "seen": [],
+   "service": "Kernel",
+   "support": "Platform",
+   "vendor": "1b21",
+   "vendor_name": "ASMedia"
+  },
+  {
+   "device": "04c0",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "AQC113 10GbE",
+   "seen": [],
+   "service": "Net",
+   "support": "Planned",
+   "vendor": "1d6a",
+   "vendor_name": "Aquantia"
+  },
+  {
+   "device": "94c0",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "AQC113 10GbE",
+   "seen": [],
+   "service": "Net",
+   "support": "Planned",
+   "vendor": "1d6a",
+   "vendor_name": "Aquantia"
+  },
+  {
+   "device": "07b1",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "AQC107 10GbE",
+   "seen": [],
+   "service": "Net",
+   "support": "Planned",
+   "vendor": "1d6a",
+   "vendor_name": "Aquantia"
+  },
+  {
+   "device": "87b1",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "AQC107 10GbE",
+   "seen": [],
+   "service": "Net",
+   "support": "Planned",
+   "vendor": "1d6a",
+   "vendor_name": "Aquantia"
+  },
+  {
    "device": "249c",
    "group": "NVIDIA Ampere laptop GPUs (the x17 R1 sold the 3060, 3070 and 3080)",
    "model": "GeForce RTX 3080 Laptop (GA104)",
@@ -804,7 +1003,14 @@
    "device": "24dd",
    "group": "NVIDIA Ampere laptop GPUs (the x17 R1 sold the 3060, 3070 and 3080)",
    "model": "GeForce RTX 3070 Laptop (GA104)",
-   "seen": [],
+   "seen": [
+    {
+     "check": "gpu",
+     "machine": "x17r1",
+     "state": "ok",
+     "support_reported": "firmware"
+    }
+   ],
    "service": "Display",
    "support": "Firmware",
    "vendor": "10de",
@@ -874,7 +1080,14 @@
    "device": "228b",
    "group": "NVIDIA Ampere laptop GPUs (the x17 R1 sold the 3060, 3070 and 3080)",
    "model": "GA104 HD Audio (HDMI/DP)",
-   "seen": [],
+   "seen": [
+    {
+     "check": "sound",
+     "machine": "x17r1",
+     "state": "unknown",
+     "support_reported": "planned"
+    }
+   ],
    "service": "Bell",
    "support": "Planned",
    "vendor": "10de",
@@ -973,10 +1186,10 @@
   {
    "device": "1000",
    "group": "virtio",
-   "model": "network device (legacy)",
+   "model": "network device (transitional)",
    "seen": [],
    "service": "Net",
-   "support": "Planned",
+   "support": "Driven",
    "vendor": "1af4",
    "vendor_name": "virtio"
   },
@@ -986,7 +1199,7 @@
    "model": "block device",
    "seen": [],
    "service": "Drive",
-   "support": "Planned",
+   "support": "Driven",
    "vendor": "1af4",
    "vendor_name": "virtio"
   },
@@ -996,7 +1209,7 @@
    "model": "block device",
    "seen": [],
    "service": "Drive",
-   "support": "Planned",
+   "support": "Driven",
    "vendor": "1af4",
    "vendor_name": "virtio"
   },
@@ -1021,6 +1234,153 @@
    "vendor_name": "virtio"
   }
  ],
- "machines": [],
- "unlisted": []
+ "machines": [
+  {
+   "checks": {
+    "acpi": "unknown",
+    "battery": "unknown",
+    "census": "bad",
+    "crash": "bad",
+    "disk": "ok",
+    "display": "unknown",
+    "gpu": "ok",
+    "iommu": "ok",
+    "nvme": "ok",
+    "nvme_format": "ok",
+    "nvme_irq": "ok",
+    "panel": "unknown",
+    "raid": "unknown",
+    "sound": "unknown",
+    "touchpad": "unknown",
+    "usb": "ok",
+    "vmd": "unknown",
+    "wifi": "unknown",
+    "windows": "ok"
+   },
+   "machine": "x17r1",
+   "report": "hw-reports/x17r1/2026-11-23-x17-report.txt",
+   "reports": 1
+  }
+ ],
+ "unlisted": [
+  {
+   "class": "010802",
+   "id": "1344:5405",
+   "machine": "x17r1",
+   "support_reported": "driven",
+   "vendor_name": "Micron"
+  },
+  {
+   "class": "060100",
+   "id": "8086:438b",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "0c0500",
+   "id": "8086:43a3",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "060400",
+   "id": "8086:43bc",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "060400",
+   "id": "8086:43bd",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "078000",
+   "id": "8086:43e0",
+   "machine": "x17r1",
+   "support_reported": "none",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "0c8000",
+   "id": "8086:43e8",
+   "machine": "x17r1",
+   "support_reported": "in_progress",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "050000",
+   "id": "8086:43ef",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "070000",
+   "id": "8086:43fc",
+   "machine": "x17r1",
+   "support_reported": "none",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "060400",
+   "id": "8086:9a01",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "118000",
+   "id": "8086:9a03",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "060400",
+   "id": "8086:9a05",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "118000",
+   "id": "8086:9a0d",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "060400",
+   "id": "8086:9a0f",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "0c0330",
+   "id": "8086:9a17",
+   "machine": "x17r1",
+   "support_reported": "driven",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "060400",
+   "id": "8086:9a2b",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  },
+  {
+   "class": "060000",
+   "id": "8086:9a36",
+   "machine": "x17r1",
+   "support_reported": "platform",
+   "vendor_name": "Intel"
+  }
+ ]
 }

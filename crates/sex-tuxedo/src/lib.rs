@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Crossdress: Windows programs on SexOS, the Drag-cell way
+//! Tuxedo: Windows programs on SexOS, the Drag-cell way
 //! (`docs/handoff/WINDOWS_COMPAT_STUDY_2026_11_16.md`, `docs/handoff/CROSSDRESS_2026_11_16.md`).
 //!
 //! A Windows program runs unmodified inside a Drag cell: a VT-x guest (SexOS syscall 110)
@@ -29,6 +29,7 @@ extern crate std;
 
 pub mod cell;
 pub mod clap;
+pub mod linux_elf;
 pub mod nt;
 pub mod pe;
 pub mod process;
@@ -41,12 +42,12 @@ pub mod wine;
 pub static TEST_EXE: &[u8] = include_bytes!("../test/hello.exe");
 
 /// The line the test program prints last when every check passed.
-pub const TEST_PASS: &str = "crossdress: all checks passed";
+pub const TEST_PASS: &str = "tuxedo: all checks passed";
 
 /// The plugin test (`test/gain.c`, built by `test/build_gain.sh`): a real 64-bit Windows
-/// CLAP audio plugin DLL, "Crossdress Test Gain".
+/// CLAP audio plugin DLL, "Tuxedo Test Gain".
 pub static TEST_CLAP: &[u8] = include_bytes!("../test/gain.clap");
-/// The same plugin built with CROSSDRESS_MSVC_CRT (test/build_gain_msvc.sh): its memory
+/// The same plugin built with TUXEDO_MSVC_CRT (test/build_gain_msvc.sh): its memory
 /// comes from the C runtime through api-ms-win-crt-heap and vcruntime140.dll, so it loads
 /// only in a Wine process (CW5).
 pub static TEST_CLAP_MSVC: &[u8] = include_bytes!("../test/gain_msvc.clap");
@@ -56,14 +57,14 @@ pub static TEST_CLAP_MSVC: &[u8] = include_bytes!("../test/gain_msvc.clap");
 pub static WINE_HELLO_EXE: &[u8] = include_bytes!("../test/wine_hello.exe");
 
 /// The line the Wine test program prints last when every check passed.
-pub const WINE_PASS: &str = "crossdress: wine checks passed";
+pub const WINE_PASS: &str = "tuxedo: wine checks passed";
 /// CW4: a program linked against the Universal C runtime (Wine's ucrtbase.dll), built from
 /// test/wine_crt.c by test/build_wine_crt.sh.
 pub static WINE_CRT_EXE: &[u8] = include_bytes!("../test/wine_crt.exe");
 /// What the CRT program prints when its checks pass.
-pub const CRT_PASS: &str = "crossdress: crt checks passed";
+pub const CRT_PASS: &str = "tuxedo: crt checks passed";
 /// CW4: a program that imports its C runtime the MSVC way (api-ms-win-crt-*.dll API sets
 /// and vcruntime140.dll), built from test/wine_msvc.c by test/build_wine_msvc.sh.
 pub static WINE_MSVC_EXE: &[u8] = include_bytes!("../test/wine_msvc.exe");
 /// What the MSVC-style program prints when its checks pass.
-pub const MSVC_PASS: &str = "crossdress: msvc checks passed";
+pub const MSVC_PASS: &str = "tuxedo: msvc checks passed";

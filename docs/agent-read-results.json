@@ -1,0 +1,807 @@
+{
+  "hermes": "48bc1200557b2cc8d043319b43e4bb227e1a468d",
+  "model": "llama32-3b-mlx4",
+  "context": 65536,
+  "rows": [
+    {
+      "profile": "vegavis",
+      "question": "Read release.txt, then read the file named there. Return only the build ID.",
+      "expected": "AX739",
+      "answer": "AX739",
+      "verified_reads": [
+        "build-57.txt",
+        "release.txt"
+      ],
+      "elapsed_ms": 1813.83,
+      "calls": [
+        {
+          "ms": 926.99,
+          "request_bytes": 973,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "release.txt"
+          ],
+          "prompt": 202,
+          "completion": 15,
+          "cached": 0,
+          "finish": "tool_calls",
+          "reads": [
+            "build-57.txt"
+          ]
+        },
+        {
+          "ms": 231.54,
+          "request_bytes": 936,
+          "tools": [],
+          "history_reads": [
+            "release.txt",
+            "build-57.txt"
+          ],
+          "prompt": 138,
+          "completion": 2,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "tailor",
+      "question": "Read release.txt, then read the file named there. Return only the build ID.",
+      "expected": "AX739",
+      "answer": "AX739",
+      "verified_reads": [
+        "build-57.txt",
+        "release.txt"
+      ],
+      "elapsed_ms": 861.55,
+      "calls": [
+        {
+          "ms": 505.71,
+          "request_bytes": 1154,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "release.txt"
+          ],
+          "prompt": 238,
+          "completion": 15,
+          "cached": 32,
+          "finish": "tool_calls",
+          "reads": [
+            "build-57.txt"
+          ]
+        },
+        {
+          "ms": 222.19,
+          "request_bytes": 936,
+          "tools": [],
+          "history_reads": [
+            "release.txt",
+            "build-57.txt"
+          ],
+          "prompt": 138,
+          "completion": 2,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "tailor",
+      "question": "Read service.ini and defaults.ini. Return only the sum of the two port numbers.",
+      "expected": "7228",
+      "answer": "7228",
+      "verified_reads": [
+        "defaults.ini",
+        "service.ini"
+      ],
+      "elapsed_ms": 223.34,
+      "calls": [
+        {
+          "ms": 213.72,
+          "request_bytes": 846,
+          "tools": [],
+          "history_reads": [
+            "service.ini",
+            "defaults.ini"
+          ],
+          "prompt": 130,
+          "completion": 2,
+          "cached": 39,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "vegavis",
+      "question": "Read service.ini and defaults.ini. Return only the sum of the two port numbers.",
+      "expected": "7228",
+      "answer": "7228",
+      "verified_reads": [
+        "defaults.ini",
+        "service.ini"
+      ],
+      "elapsed_ms": 106.18,
+      "calls": [
+        {
+          "ms": 90.58,
+          "request_bytes": 846,
+          "tools": [],
+          "history_reads": [
+            "service.ini",
+            "defaults.ini"
+          ],
+          "prompt": 130,
+          "completion": 2,
+          "cached": 129,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "vegavis",
+      "question": "Read index.txt, follow the filename to the next file, then follow its filename. Return only the final code.",
+      "expected": "R874",
+      "answer": "R874",
+      "verified_reads": [
+        "index.txt",
+        "node-19.txt",
+        "west.txt"
+      ],
+      "elapsed_ms": 1021.68,
+      "calls": [
+        {
+          "ms": 450.79,
+          "request_bytes": 999,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "index.txt"
+          ],
+          "prompt": 206,
+          "completion": 13,
+          "cached": 32,
+          "finish": "tool_calls",
+          "reads": [
+            "west.txt"
+          ]
+        },
+        {
+          "ms": 306.38,
+          "request_bytes": 1218,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "index.txt",
+            "west.txt"
+          ],
+          "prompt": 234,
+          "completion": 15,
+          "cached": 187,
+          "finish": "tool_calls",
+          "reads": [
+            "node-19.txt"
+          ]
+        },
+        {
+          "ms": 251.36,
+          "request_bytes": 1175,
+          "tools": [],
+          "history_reads": [
+            "index.txt",
+            "node-19.txt"
+          ],
+          "prompt": 168,
+          "completion": 2,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "tailor",
+      "question": "Read index.txt, follow the filename to the next file, then follow its filename. Return only the final code.",
+      "expected": "R874",
+      "answer": "R874",
+      "verified_reads": [
+        "index.txt",
+        "node-19.txt",
+        "west.txt"
+      ],
+      "elapsed_ms": 994.25,
+      "calls": [
+        {
+          "ms": 466.2,
+          "request_bytes": 1180,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "index.txt"
+          ],
+          "prompt": 242,
+          "completion": 13,
+          "cached": 32,
+          "finish": "tool_calls",
+          "reads": [
+            "west.txt"
+          ]
+        },
+        {
+          "ms": 271.16,
+          "request_bytes": 1399,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "index.txt",
+            "west.txt"
+          ],
+          "prompt": 270,
+          "completion": 15,
+          "cached": 223,
+          "finish": "tool_calls",
+          "reads": [
+            "node-19.txt"
+          ]
+        },
+        {
+          "ms": 246.84,
+          "request_bytes": 1175,
+          "tools": [],
+          "history_reads": [
+            "index.txt",
+            "node-19.txt"
+          ],
+          "prompt": 168,
+          "completion": 2,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "tailor",
+      "question": "Read blue.txt and green.txt. Return only the larger count.",
+      "expected": "641",
+      "answer": "641",
+      "verified_reads": [
+        "blue.txt",
+        "green.txt"
+      ],
+      "elapsed_ms": 181.46,
+      "calls": [
+        {
+          "ms": 172.96,
+          "request_bytes": 858,
+          "tools": [],
+          "history_reads": [
+            "blue.txt",
+            "green.txt"
+          ],
+          "prompt": 124,
+          "completion": 1,
+          "cached": 39,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "vegavis",
+      "question": "Read blue.txt and green.txt. Return only the larger count.",
+      "expected": "641",
+      "answer": "641",
+      "verified_reads": [
+        "blue.txt",
+        "green.txt"
+      ],
+      "elapsed_ms": 58.77,
+      "calls": [
+        {
+          "ms": 46.04,
+          "request_bytes": 858,
+          "tools": [],
+          "history_reads": [
+            "blue.txt",
+            "green.txt"
+          ],
+          "prompt": 124,
+          "completion": 1,
+          "cached": 123,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "vegavis",
+      "question": "Read current.txt, then read the file named there. Return only the version number.",
+      "expected": "5.18.2",
+      "answer": "5.18.2",
+      "verified_reads": [
+        "current.txt",
+        "package-7.ini"
+      ],
+      "elapsed_ms": 644.51,
+      "calls": [
+        {
+          "ms": 414.34,
+          "request_bytes": 980,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "current.txt"
+          ],
+          "prompt": 202,
+          "completion": 15,
+          "cached": 32,
+          "finish": "tool_calls",
+          "reads": [
+            "package-7.ini"
+          ]
+        },
+        {
+          "ms": 216.87,
+          "request_bytes": 944,
+          "tools": [],
+          "history_reads": [
+            "current.txt",
+            "package-7.ini"
+          ],
+          "prompt": 140,
+          "completion": 5,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "tailor",
+      "question": "Read current.txt, then read the file named there. Return only the version number.",
+      "expected": "5.18.2",
+      "answer": "5.18.2",
+      "verified_reads": [
+        "current.txt",
+        "package-7.ini"
+      ],
+      "elapsed_ms": 708.38,
+      "calls": [
+        {
+          "ms": 479.13,
+          "request_bytes": 1161,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "current.txt"
+          ],
+          "prompt": 238,
+          "completion": 15,
+          "cached": 32,
+          "finish": "tool_calls",
+          "reads": [
+            "package-7.ini"
+          ]
+        },
+        {
+          "ms": 219.3,
+          "request_bytes": 944,
+          "tools": [],
+          "history_reads": [
+            "current.txt",
+            "package-7.ini"
+          ],
+          "prompt": 140,
+          "completion": 5,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "tailor",
+      "question": "Read north.csv and south.csv. Return only the sum of their units.",
+      "expected": "351",
+      "answer": "351",
+      "verified_reads": [
+        "north.csv",
+        "south.csv"
+      ],
+      "elapsed_ms": 191.64,
+      "calls": [
+        {
+          "ms": 182.26,
+          "request_bytes": 827,
+          "tools": [],
+          "history_reads": [
+            "north.csv",
+            "south.csv"
+          ],
+          "prompt": 124,
+          "completion": 1,
+          "cached": 39,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "vegavis",
+      "question": "Read north.csv and south.csv. Return only the sum of their units.",
+      "expected": "351",
+      "answer": "351",
+      "verified_reads": [
+        "north.csv",
+        "south.csv"
+      ],
+      "elapsed_ms": 64.62,
+      "calls": [
+        {
+          "ms": 52.06,
+          "request_bytes": 827,
+          "tools": [],
+          "history_reads": [
+            "north.csv",
+            "south.csv"
+          ],
+          "prompt": 124,
+          "completion": 1,
+          "cached": 123,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "vegavis",
+      "question": "Read active.conf, then read the manifest it points to and report the deployed revision.",
+      "expected": "rev-8ac295",
+      "answer": "rev-8ac295",
+      "verified_reads": [
+        "active.conf",
+        "prod.ini"
+      ],
+      "elapsed_ms": 710.85,
+      "calls": [
+        {
+          "ms": 474.36,
+          "request_bytes": 986,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "active.conf"
+          ],
+          "prompt": 201,
+          "completion": 13,
+          "cached": 32,
+          "finish": "tool_calls",
+          "reads": [
+            "prod.ini"
+          ]
+        },
+        {
+          "ms": 223.82,
+          "request_bytes": 955,
+          "tools": [],
+          "history_reads": [
+            "active.conf",
+            "prod.ini"
+          ],
+          "prompt": 139,
+          "completion": 5,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "tailor",
+      "question": "Read active.conf, then read the manifest it points to and report the deployed revision.",
+      "expected": "rev-8ac295",
+      "answer": "rev-8ac295",
+      "verified_reads": [
+        "active.conf",
+        "prod.ini"
+      ],
+      "elapsed_ms": 715.63,
+      "calls": [
+        {
+          "ms": 488.61,
+          "request_bytes": 1167,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "active.conf"
+          ],
+          "prompt": 237,
+          "completion": 13,
+          "cached": 32,
+          "finish": "tool_calls",
+          "reads": [
+            "prod.ini"
+          ]
+        },
+        {
+          "ms": 217.36,
+          "request_bytes": 955,
+          "tools": [],
+          "history_reads": [
+            "active.conf",
+            "prod.ini"
+          ],
+          "prompt": 139,
+          "completion": 5,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "tailor",
+      "question": "Read ticket.md and follow its attachment filename to report the error identifier.",
+      "expected": "ERR_Q715",
+      "answer": "ERR_Q715",
+      "verified_reads": [
+        "crash.log",
+        "ticket.md"
+      ],
+      "elapsed_ms": 702.92,
+      "calls": [
+        {
+          "ms": 475.06,
+          "request_bytes": 1164,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "ticket.md"
+          ],
+          "prompt": 234,
+          "completion": 14,
+          "cached": 32,
+          "finish": "tool_calls",
+          "reads": [
+            "crash.log"
+          ]
+        },
+        {
+          "ms": 215.9,
+          "request_bytes": 947,
+          "tools": [],
+          "history_reads": [
+            "ticket.md",
+            "crash.log"
+          ],
+          "prompt": 135,
+          "completion": 3,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "vegavis",
+      "question": "Read ticket.md and follow its attachment filename to report the error identifier.",
+      "expected": "ERR_Q715",
+      "answer": "ERR_Q715",
+      "verified_reads": [
+        "crash.log",
+        "ticket.md"
+      ],
+      "elapsed_ms": 656.89,
+      "calls": [
+        {
+          "ms": 413.25,
+          "request_bytes": 983,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "ticket.md"
+          ],
+          "prompt": 198,
+          "completion": 14,
+          "cached": 32,
+          "finish": "tool_calls",
+          "reads": [
+            "crash.log"
+          ]
+        },
+        {
+          "ms": 224.83,
+          "request_bytes": 947,
+          "tools": [],
+          "history_reads": [
+            "ticket.md",
+            "crash.log"
+          ],
+          "prompt": 135,
+          "completion": 3,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "vegavis",
+      "question": "Read region.txt, then read the referenced config and report the database hostname.",
+      "expected": "db7.internal",
+      "answer": "db_host=db7.internal",
+      "verified_reads": [
+        "eu.conf",
+        "region.txt"
+      ],
+      "elapsed_ms": 663.06,
+      "calls": [
+        {
+          "ms": 437.24,
+          "request_bytes": 974,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "region.txt"
+          ],
+          "prompt": 198,
+          "completion": 13,
+          "cached": 32,
+          "finish": "tool_calls",
+          "reads": [
+            "eu.conf"
+          ]
+        },
+        {
+          "ms": 212.7,
+          "request_bytes": 939,
+          "tools": [],
+          "history_reads": [
+            "region.txt",
+            "eu.conf"
+          ],
+          "prompt": 133,
+          "completion": 5,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    },
+    {
+      "profile": "tailor",
+      "question": "Read region.txt, then read the referenced config and report the database hostname.",
+      "expected": "db7.internal",
+      "answer": "db_host=db7.internal",
+      "verified_reads": [
+        "eu.conf",
+        "region.txt"
+      ],
+      "elapsed_ms": 698.06,
+      "calls": [
+        {
+          "ms": 488.49,
+          "request_bytes": 1155,
+          "tools": [
+            "read_file"
+          ],
+          "history_reads": [
+            "region.txt"
+          ],
+          "prompt": 234,
+          "completion": 13,
+          "cached": 32,
+          "finish": "tool_calls",
+          "reads": [
+            "eu.conf"
+          ]
+        },
+        {
+          "ms": 198.61,
+          "request_bytes": 939,
+          "tools": [],
+          "history_reads": [
+            "region.txt",
+            "eu.conf"
+          ],
+          "prompt": 133,
+          "completion": 5,
+          "cached": 32,
+          "finish": "stop",
+          "reads": []
+        }
+      ],
+      "terminal_value": true,
+      "excerpts_verified": true,
+      "correct_value": true,
+      "passed": true
+    }
+  ]
+}

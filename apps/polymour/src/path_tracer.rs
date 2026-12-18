@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Cycles-style progressive Monte Carlo Path Tracer for Polyamour.
+//! Cycles-style progressive Monte Carlo Path Tracer for Polymour.
 //!
 //! Pure-Rust, zero-external-dependency physically based path tracer built on
-//! Polyamour's SAH [`Bvh`](crate::bvh::Bvh) and [`pbr`](crate::pbr) math:
+//! Polymour's SAH [`Bvh`](crate::bvh::Bvh) and [`pbr`](crate::pbr) math:
 //! - Deterministic per-pixel [`Pcg32`] RNG + Cranley-Patterson rotated Halton
 //!   (bases 2, 3) sub-pixel jitter.
 //! - Cosine-weighted Lambertian diffuse and Trowbridge-Reitz GGX microfacet
@@ -323,7 +323,7 @@ impl PtMaterial {
         }
     }
 
-    /// Convert from Polyamour's [`PbrMaterial`].
+    /// Convert from Polymour's [`PbrMaterial`].
     pub fn from_pbr(pbr: &PbrMaterial) -> Self {
         Self {
             base_color: Vec3::from_array(pbr.base_color),
@@ -781,7 +781,7 @@ impl PtEnvironment {
     }
 }
 
-/// Ray-traceable path tracer scene backed by Polyamour's SAH [`Bvh`].
+/// Ray-traceable path tracer scene backed by Polymour's SAH [`Bvh`].
 #[derive(Clone, Debug)]
 pub struct PtScene {
     bvh: Bvh,

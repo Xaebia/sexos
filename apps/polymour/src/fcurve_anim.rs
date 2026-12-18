@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! NLA F-Curve Keyframe Animation Engine for Polyamour.
+//! NLA F-Curve Keyframe Animation Engine for Polymour.
 //!
 //! Pure-Rust animation curve and Non-Linear Animation (NLA) blender:
 //! - [`FCurve`] with [`Keyframe`]s, [`InterpMode`] (`Constant`, `Linear`,

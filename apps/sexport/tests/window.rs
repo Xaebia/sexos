@@ -95,13 +95,13 @@ fn a_graft_runs_from_release_to_library() {
     assert_eq!(u.program.as_deref(), Some("Zelda64Recompiled"));
     j.unpacked(Ok(()));
     s.library.put(Game { id: "zelda64recomp".into(), title: "Zelda 64: Recompiled".into(), repo: "Zelda64Recomp/Zelda64Recomp".into(), system: "Nintendo 64".into(),
-        version: "v1.2.1".into(), asset: "Zelda64Recompiled-Linux-X64.zip".into(), runs: Runs::Crossdress, program: u.program.unwrap(), saves: "saves".into(),
+        version: "v1.2.1".into(), asset: "Zelda64Recompiled-Linux-X64.zip".into(), runs: Runs::Tuxedo, program: u.program.unwrap(), saves: "saves".into(),
         sha256: hash, checked: Checked::GitHub, size: u.bytes, added_ms: 0, played_ms: 0, last_played_ms: 0, favourite: false });
     s.jobs_changed(&mut ui, true);
     assert_eq!(s.games_in_side().len(), 3);
-    // Its page says it waits for Crossdress, and Play explains instead of starting.
+    // Its page says it waits for Tuxedo, and Play explains instead of starting.
     s.open(&mut ui, Page::Game("zelda64recomp".into()));
-    assert!(press(&mut ui, &mut s, "Needs Crossdress").is_empty());
+    assert!(press(&mut ui, &mut s, "Needs Tuxedo").is_empty());
     // It explains in a dialog; Escape closes it.
     let rs = ui.handle(Event::Key(Key::new(weft::input::code::ESCAPE)));
     assert!(rs.iter().any(|r| matches!(r, Response::Dialog(..))));

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Polyamour's Python API, shaped like Blender's `bpy` (which is this
+"""Polymour's Python API, shaped like Blender's `bpy` (which is this
 package under Blender's name).
 
-Inside Polyamour every script, console line, add-on and handler runs in the
+Inside Polymour every script, console line, add-on and handler runs in the
 Python *kernel* (kernel.py) with a live channel: each read and write is a
 request answered at once, so `bpy.ops.mesh.primitive_cube_add()` followed by
 `bpy.context.active_object.data.vertices` sees the new cube. A plain
-`python script.py` outside Polyamour gets the one-way batch stream instead
+`python script.py` outside Polymour gets the one-way batch stream instead
 (writes only; see polyops.py).
 """
 from mathutils import Color, Euler, Matrix, Quaternion, Vector  # noqa: F401

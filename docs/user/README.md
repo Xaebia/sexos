@@ -78,7 +78,7 @@ SexOS is fundamentally different from Linux, macOS, or Windows:
 - **[Climax (Hardware Benchmark & Thermal Torture)](apps/climax.md)**: Six deterministic compute/cache/DRAM microbenchmarks, real-time scrolling thermal torture telemetry charts, and interactive **Compare with Linux** benchmark report visualization.
 
 ### Application Suites & Additional Tools
-- **[Creative & Professional Suite](creative-and-pro-suite.md)**: Deep dive into upcoming and parity tools: **Assuit**, **Spreadeagle**, **Burlesque** (presentations), **Batik** (raster painting), **Polyamour** (3D modeling), **Splicy** (video editing), **Flash** (UVC webcam capture), **Moan** (DAW audio editor), **Bodice** (e-books), **Corset** (disks & partitions), and **Climax** (hardware stress & benchmarking).
+- **[Creative & Professional Suite](creative-and-pro-suite.md)**: Deep dive into upcoming and parity tools: **Assuit**, **Spreadeagle**, **Burlesque** (presentations), **Batik** (raster painting), **Polymour** (3D modeling), **Splicy** (video editing), **Flash** (UVC webcam capture), **Moan** (DAW audio editor), **Bodice** (e-books), **Corset** (disks & partitions), and **Climax** (hardware stress & benchmarking).
 - **[Communication & Sharing Suite](communication-and-sharing.md)**: Connected tools: **Valentine** (mail & Matrix messaging), **Flirt** (voice & video), **Multipass** (online accounts), **Crush** (contacts), **Hookup** (phone link), **Rendezvous** (maps & navigation), and **Swingers** (BitTorrent distribution).
 
 ---

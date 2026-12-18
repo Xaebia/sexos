@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """A spiral staircase: 24 steps around a pole, three alternating materials, a
 Subdivision modifier on every step, a helical handrail made with from_pydata,
-and a camera and area light. Run inside Polyamour, or on any CPython 3.13:
+and a camera and area light. Run inside Polymour, or on any CPython 3.13:
 
-    POLYAMOUR_OPS=stairs.polyops python spiral_staircase.py
+    POLYMOUR_OPS=stairs.polyops python spiral_staircase.py
 """
 import math
 
-import polyamour as pa
+import polymour as pa
 
 STEPS = 24
 RISE = 0.2          # metres per step

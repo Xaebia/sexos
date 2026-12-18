@@ -1,0 +1,415 @@
+{
+  "hermes": "48bc1200557b2cc8d043319b43e4bb227e1a468d",
+  "model": "llama32-3b-mlx4",
+  "context": 65536,
+  "rows": [
+    {
+      "profile": "hermes",
+      "question": "What is 17 + 8? Reply with only the number.",
+      "expected": "25",
+      "answer": "25",
+      "passed": true,
+      "calls": [
+        {
+          "ms": 804.6,
+          "request_bytes": 2269,
+          "prompt": 563,
+          "completion": 1,
+          "cached": 254,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "vegavis",
+      "question": "What is 17 + 8? Reply with only the number.",
+      "expected": "25",
+      "answer": null,
+      "passed": false,
+      "calls": [
+        {
+          "ms": 2141.81,
+          "request_bytes": 4414,
+          "prompt": 1004,
+          "completion": 14,
+          "cached": 7,
+          "finish": "tool_calls"
+        }
+      ]
+    },
+    {
+      "profile": "tailor",
+      "question": "What is 17 + 8? Reply with only the number.",
+      "expected": "25",
+      "answer": null,
+      "passed": false,
+      "calls": [
+        {
+          "ms": 2445.03,
+          "request_bytes": 6069,
+          "prompt": 1202,
+          "completion": 18,
+          "cached": 7,
+          "finish": "tool_calls"
+        }
+      ]
+    },
+    {
+      "profile": "quick",
+      "question": "What is 17 + 8? Reply with only the number.",
+      "expected": "25",
+      "answer": "25",
+      "passed": true,
+      "calls": [
+        {
+          "ms": 132.04,
+          "request_bytes": 260,
+          "prompt": 40,
+          "completion": 1,
+          "cached": 5,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "vegavis",
+      "question": "Extract the value of port from port=8081,workers=4. Reply with only the value.",
+      "expected": "8081",
+      "answer": "8081",
+      "passed": true,
+      "calls": [
+        {
+          "ms": 1665.29,
+          "request_bytes": 4449,
+          "prompt": 1011,
+          "completion": 2,
+          "cached": 5,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "tailor",
+      "question": "Extract the value of port from port=8081,workers=4. Reply with only the value.",
+      "expected": "8081",
+      "answer": "8081",
+      "passed": true,
+      "calls": [
+        {
+          "ms": 1867.81,
+          "request_bytes": 6104,
+          "prompt": 1209,
+          "completion": 2,
+          "cached": 7,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "quick",
+      "question": "Extract the value of port from port=8081,workers=4. Reply with only the value.",
+      "expected": "8081",
+      "answer": "8081",
+      "passed": true,
+      "calls": [
+        {
+          "ms": 151.29,
+          "request_bytes": 295,
+          "prompt": 47,
+          "completion": 2,
+          "cached": 5,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "hermes",
+      "question": "Extract the value of port from port=8081,workers=4. Reply with only the value.",
+      "expected": "8081",
+      "answer": "8081",
+      "passed": true,
+      "calls": [
+        {
+          "ms": 533.8,
+          "request_bytes": 2304,
+          "prompt": 570,
+          "completion": 2,
+          "cached": 254,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "tailor",
+      "question": "Return only the file extension without a dot for src/main.rs",
+      "expected": "rs",
+      "answer": null,
+      "passed": false,
+      "calls": [
+        {
+          "ms": 2224.34,
+          "request_bytes": 6086,
+          "prompt": 1200,
+          "completion": 22,
+          "cached": 7,
+          "finish": "tool_calls"
+        }
+      ]
+    },
+    {
+      "profile": "quick",
+      "question": "Return only the file extension without a dot for src/main.rs",
+      "expected": "rs",
+      "answer": "rs",
+      "passed": true,
+      "calls": [
+        {
+          "ms": 109.45,
+          "request_bytes": 277,
+          "prompt": 38,
+          "completion": 1,
+          "cached": 5,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "hermes",
+      "question": "Return only the file extension without a dot for src/main.rs",
+      "expected": "rs",
+      "answer": "rs",
+      "passed": true,
+      "calls": [
+        {
+          "ms": 503.91,
+          "request_bytes": 2286,
+          "prompt": 561,
+          "completion": 1,
+          "cached": 254,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "vegavis",
+      "question": "Return only the file extension without a dot for src/main.rs",
+      "expected": "rs",
+      "answer": null,
+      "passed": false,
+      "calls": [
+        {
+          "ms": 1883.02,
+          "request_bytes": 4431,
+          "prompt": 1002,
+          "completion": 24,
+          "cached": 7,
+          "finish": "tool_calls"
+        }
+      ]
+    },
+    {
+      "profile": "quick",
+      "question": "Return only the larger integer: 71 or 19.",
+      "expected": "71",
+      "answer": "71",
+      "passed": true,
+      "calls": [
+        {
+          "ms": 84.03,
+          "request_bytes": 258,
+          "prompt": 38,
+          "completion": 1,
+          "cached": 5,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "hermes",
+      "question": "Return only the larger integer: 71 or 19.",
+      "expected": "71",
+      "answer": "19",
+      "passed": false,
+      "calls": [
+        {
+          "ms": 597.75,
+          "request_bytes": 2267,
+          "prompt": 561,
+          "completion": 1,
+          "cached": 254,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "vegavis",
+      "question": "Return only the larger integer: 71 or 19.",
+      "expected": "71",
+      "answer": null,
+      "passed": false,
+      "calls": [
+        {
+          "ms": 1836.66,
+          "request_bytes": 4412,
+          "prompt": 1002,
+          "completion": 11,
+          "cached": 7,
+          "finish": "tool_calls"
+        }
+      ]
+    },
+    {
+      "profile": "tailor",
+      "question": "Return only the larger integer: 71 or 19.",
+      "expected": "71",
+      "answer": null,
+      "passed": false,
+      "calls": [
+        {
+          "ms": 2431.73,
+          "request_bytes": 6067,
+          "prompt": 1200,
+          "completion": 18,
+          "cached": 7,
+          "finish": "tool_calls"
+        }
+      ]
+    },
+    {
+      "profile": "hermes",
+      "question": "Reply with just the first word of this phrase: silver blue sky",
+      "expected": "silver",
+      "answer": "Blue",
+      "passed": false,
+      "calls": [
+        {
+          "ms": 575.55,
+          "request_bytes": 2288,
+          "prompt": 562,
+          "completion": 1,
+          "cached": 254,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "vegavis",
+      "question": "Reply with just the first word of this phrase: silver blue sky",
+      "expected": "silver",
+      "answer": null,
+      "passed": false,
+      "calls": [
+        {
+          "ms": 2521.44,
+          "request_bytes": 4433,
+          "prompt": 1003,
+          "completion": 28,
+          "cached": 7,
+          "finish": "tool_calls"
+        }
+      ]
+    },
+    {
+      "profile": "tailor",
+      "question": "Reply with just the first word of this phrase: silver blue sky",
+      "expected": "silver",
+      "answer": null,
+      "passed": false,
+      "calls": [
+        {
+          "ms": 2872.02,
+          "request_bytes": 6088,
+          "prompt": 1201,
+          "completion": 18,
+          "cached": 7,
+          "finish": "tool_calls"
+        }
+      ]
+    },
+    {
+      "profile": "quick",
+      "question": "Reply with just the first word of this phrase: silver blue sky",
+      "expected": "silver",
+      "answer": "Silver",
+      "passed": false,
+      "calls": [
+        {
+          "ms": 138.48,
+          "request_bytes": 279,
+          "prompt": 39,
+          "completion": 1,
+          "cached": 5,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "vegavis",
+      "question": "What is the length of the array [3,8,9,1]? Reply with only the number.",
+      "expected": "4",
+      "answer": null,
+      "passed": false,
+      "calls": [
+        {
+          "ms": 2418.18,
+          "request_bytes": 4441,
+          "prompt": 1012,
+          "completion": 20,
+          "cached": 5,
+          "finish": "tool_calls"
+        }
+      ]
+    },
+    {
+      "profile": "tailor",
+      "question": "What is the length of the array [3,8,9,1]? Reply with only the number.",
+      "expected": "4",
+      "answer": null,
+      "passed": false,
+      "calls": [
+        {
+          "ms": 2617.31,
+          "request_bytes": 6096,
+          "prompt": 1210,
+          "completion": 12,
+          "cached": 7,
+          "finish": "tool_calls"
+        }
+      ]
+    },
+    {
+      "profile": "quick",
+      "question": "What is the length of the array [3,8,9,1]? Reply with only the number.",
+      "expected": "4",
+      "answer": "4",
+      "passed": true,
+      "calls": [
+        {
+          "ms": 159.73,
+          "request_bytes": 287,
+          "prompt": 48,
+          "completion": 1,
+          "cached": 5,
+          "finish": "stop"
+        }
+      ]
+    },
+    {
+      "profile": "hermes",
+      "question": "What is the length of the array [3,8,9,1]? Reply with only the number.",
+      "expected": "4",
+      "answer": "4",
+      "passed": true,
+      "calls": [
+        {
+          "ms": 617.15,
+          "request_bytes": 2296,
+          "prompt": 571,
+          "completion": 1,
+          "cached": 254,
+          "finish": "stop"
+        }
+      ]
+    }
+  ]
+}

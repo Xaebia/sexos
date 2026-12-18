@@ -48,7 +48,7 @@ pub const OP_INJECT: u64 = 7;
 pub const OP_DESTROY: u64 = 8;
 /// rsi = vm, rdx = vcpu, r10 = `*mut SyscallMsrs` (get) or `*const SyscallMsrs` (set),
 /// r8 = 0 get, 1 set. The kernel switches these per vCPU around every entry, so the
-/// guest's own `syscall`/`sysret`/`swapgs` run without exits (Crossdress Linux, L1).
+/// guest's own `syscall`/`sysret`/`swapgs` run without exits (Tuxedo Linux, L1).
 pub const OP_VCPU_MSRS: u64 = 9;
 
 /// `OP_VCPU_RUN` flag: first load `Exit::regs` (as the caller changed them) into the vCPU.

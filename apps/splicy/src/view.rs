@@ -996,21 +996,46 @@ impl View {
     }
 
     fn player(&mut self, c: &mut Canvas, r: Rect, picture: Option<Picture>, ed: &Editor, lib: &Library, playhead: Micros) {
-        c.fill(r.x, r.y, r.w, r.h, 0);
-        c.frame(r.x, r.y, r.w, r.h, HAIRLINE);
         if let Some((pixels, pw, ph)) = picture {
             if pw > 0 && ph > 0 && pixels.len() >= pw * ph {
-                // Fit inside the box, keeping the shape.
-                let (sw, sh) = if r.w as usize * ph > r.h as usize * pw {
-                    ((r.h as usize * pw / ph) as i32, r.h)
-                } else {
-                    (r.w, (r.w as usize * ph / pw) as i32)
-                };
-                let fit = Rect { x: r.x + (r.w - sw) / 2, y: r.y + (r.h - sh) / 2, w: sw, h: sh };
-                blit(c, fit, r, (pixels, pw, ph));
-                return;
+                #[cfg(feature = "sexos")]
+                {
+                    let rx = r.x.max(0) as usize;
+                    let ry = r.y.max(0) as usize;
+                    let rw = r.w.max(0) as usize;
+                    let rh = r.h.max(0) as usize;
+                    sex_media::blit_frame(
+                        pixels,
+                        pw,
+                        ph,
+                        c.px,
+                        c.stride,
+                        c.height,
+                        sex_media::ViewportRect { x: rx, y: ry, w: rw, h: rh },
+                        sex_media::ScaleMode::Fit,
+                        0,
+                    );
+                    c.frame(r.x, r.y, r.w, r.h, HAIRLINE);
+                    return;
+                }
+                #[cfg(not(feature = "sexos"))]
+                {
+                    c.fill(r.x, r.y, r.w, r.h, 0);
+                    c.frame(r.x, r.y, r.w, r.h, HAIRLINE);
+                    // Fit inside the box, keeping the shape.
+                    let (sw, sh) = if r.w as usize * ph > r.h as usize * pw {
+                        ((r.h as usize * pw / ph) as i32, r.h)
+                    } else {
+                        (r.w, (r.w as usize * ph / pw) as i32)
+                    };
+                    let fit = Rect { x: r.x + (r.w - sw) / 2, y: r.y + (r.h - sh) / 2, w: sw, h: sh };
+                    blit(c, fit, r, (pixels, pw, ph));
+                    return;
+                }
             }
         }
+        c.fill(r.x, r.y, r.w, r.h, 0);
+        c.frame(r.x, r.y, r.w, r.h, HAIRLINE);
         // Dynamic Candy Noir live-preview slate when running without decoded video frames
         // (e.g. audio-only media or stub-decoder build), so playback & scrubbing always animate!
         if r.w < 60 || r.h < 40 {

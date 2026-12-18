@@ -7,6 +7,7 @@ description = "sexgate core: SSH-2/SFTPv3 sessions held to the cap:// tokens of 
 
 [dependencies]
 sex-ssh = { path = "../sex-ssh" }
+sex-crypt = { path = "../sex-crypt", features = ["hybrid"] }
 # xsh: X9's CNSA 2.0 shell protocol (ML-KEM-1024 + X25519, Ed25519 + ML-DSA-87,
 # AES-256-GCM), and the X9 file operations its streams carry. GPL-3.0-or-later,
 # no_std, pinned to a commit of the public repository.

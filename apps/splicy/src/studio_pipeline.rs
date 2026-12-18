@@ -2,7 +2,7 @@
 //! Splicy Studio Live Pipeline Orchestrator.
 //!
 //! Pure `no_std` + `alloc`, `#![forbid(unsafe_code)]` end-to-end video editing orchestrator
-//! unifying Splicy's ingest, magnetic timeline editing, optical-flow speed ramping, Polyamour
+//! unifying Splicy's ingest, magnetic timeline editing, optical-flow speed ramping, Polymour
 //! `SXMG` 3D motion-graphics overlays, Moan `SXST` v1 audio stem round-trip, pre-export project
 //! health auditing, AI model routing, and local or X9 remote render-offload delivery planning.
 
@@ -261,7 +261,7 @@ pub struct StudioExportPlan {
 }
 
 /// Unified Splicy Studio live pipeline session orchestrating ingest, timeline editing,
-/// speed-ramp retiming, Polyamour `SXMG` 3D overlays, Moan `SXST` v1 stem round-trip,
+/// speed-ramp retiming, Polymour `SXMG` 3D overlays, Moan `SXST` v1 stem round-trip,
 /// pre-export project health auditing, and local/X9 delivery planning.
 #[derive(Clone, Debug)]
 pub struct SplicyStudioSession {
@@ -332,7 +332,7 @@ impl SplicyStudioSession {
         self.assets.get(&asset_id)
     }
 
-    /// Returns all currently attached Polyamour `SXMG` motion overlays.
+    /// Returns all currently attached Polymour `SXMG` motion overlays.
     pub fn motion_overlays(&self) -> &[MotionOverlayClip] {
         &self.motion_overlays
     }
@@ -546,10 +546,10 @@ impl SplicyStudioSession {
     }
 
     // -----------------------------------------------------------------------
-    // 3. Polyamour SXMG 3D Motion-Graphics Overlays
+    // 3. Polymour SXMG 3D Motion-Graphics Overlays
     // -----------------------------------------------------------------------
 
-    /// Imports a Polyamour `SXMG` v1 3D motion-graphics package, applies live text and color
+    /// Imports a Polymour `SXMG` v1 3D motion-graphics package, applies live text and color
     /// slot overrides, and attaches the overlay at `timeline_start_frame`.
     pub fn attach_motion_overlay(
         &mut self,
@@ -1187,7 +1187,7 @@ mod tests {
         let s1 = binding.sample_at_local_frame(90, 30.0);
         assert!(s1.source_time_s > s0.source_time_s);
 
-        // 3. Polyamour SXMG 3D lower-third overlay with live text & color overrides
+        // 3. Polymour SXMG 3D lower-third overlay with live text & color overrides
         let pkg = SxmgPackage::lower_third_preset("StudioLowerThird", 1920, 1080, 30, 1, 150);
         let sxmg_bytes = encode_sxmg_package(&pkg);
         let overlay = session

@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Run one of Polyamour's own mesh operators on a BMesh: the BMesh goes to a
+"""Run one of Polymour's own mesh operators on a BMesh: the BMesh goes to a
 temporary object, the operator runs in its Edit Mode, the result comes back.
 The scene's selection, active object and mode are restored after."""
 
 
 def run_on_copy(bm, idname, select_mode='VERT', **opts):
-    from polyamour import polyops as P
-    from polyamour._base import first, req
-    from polyamour.mesh import Mesh
+    from polymour import polyops as P
+    from polymour._base import first, req
+    from polymour.mesh import Mesh
     if not P.get().live:
-        raise RuntimeError('this bmesh operator needs a live Polyamour')
+        raise RuntimeError('this bmesh operator needs a live Polymour')
     ids = req('ids')
     mode, active, selected = ids['mode'], ids['active'], ids['selected']
     if mode != 'OBJECT':

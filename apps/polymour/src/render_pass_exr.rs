@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Multi-channel half-float (`f16`) / `f32` render-pass packer, lossless
 //! RLE+delta serializer, Cryptomatte ID matte extractor, and Z-depth
-//! alpha-over compositor for the Polyamour ↔ Splicy bridge.
+//! alpha-over compositor for the Polymour ↔ Splicy bridge.
 //!
 //! Supported AOV / render passes in [`RenderPassStack`]:
 //! - [`RenderPassKind::BeautyRgba`] (4 channels: premultiplied linear RGBA)
@@ -535,7 +535,7 @@ pub fn decompress_rle_delta(
 // RenderPassStack
 // ---------------------------------------------------------------------------
 
-/// Multi-channel render-pass stack for Polyamour → Splicy EXR-style exchange.
+/// Multi-channel render-pass stack for Polymour → Splicy EXR-style exchange.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderPassStack {
     pub width: u32,

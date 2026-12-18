@@ -28,7 +28,7 @@ mod program {
     use sex_app::{files, Event, Nav, Window};
     use sex_media::export::{Config, Exporter, Format, RATE};
     use sex_media::recording::Drain;
-    use sex_media::{Decoder, Next, Source};
+    use sex_media::{blit_frame, Decoder, Next, ScaleMode, Source, ViewportRect};
     use sex_pdx::app_key::Key;
     use sex_pdx::app_pointer::Kind;
     use sex_splice::export::{export_pictures, sound_pieces, Frames, Pictures, SoundPiece};
@@ -470,6 +470,8 @@ mod program {
         next_frame_tick: u64,
         dragging_timeline: bool,
         dragging_text: bool,
+        fullscreen: bool,
+        scale_mode: ScaleMode,
         message: String,
     }
 
@@ -531,6 +533,53 @@ mod program {
             self.message = format!("{n} suggestion{} to look at", if n == 1 { "" } else { "s" });
         }
 
+        fn set_fullscreen(&mut self, on: bool) {
+            if self.fullscreen == on {
+                return;
+            }
+            self.fullscreen = on;
+            self.window.set_fullscreen(on);
+            sex_pdx::serial_record!("[splicy.fullscreen] on={}", on as u8);
+            self.message = if on {
+                "Fullscreen preview (F / Esc to exit, Z Fit/Fill)".into()
+            } else {
+                "Exited fullscreen preview".into()
+            };
+        }
+
+        fn close_cleanly(&mut self) -> ! {
+            if self.fullscreen {
+                self.window.set_fullscreen(false);
+                self.fullscreen = false;
+            }
+            self.window.close_now();
+        }
+
+        fn paint_current(&mut self, show_video: bool) {
+            let (w, h) = self.window.size();
+            if w == 0 || h == 0 {
+                return;
+            }
+            let picture = if show_video {
+                self.grab.as_ref().map(|g| (&g.picture[..], g.w, g.h))
+            } else {
+                None
+            };
+            if self.fullscreen {
+                let buf = self.window.frame(w, h);
+                let rect = ViewportRect { x: 0, y: 0, w, h };
+                if let Some((px, pw, ph)) = picture {
+                    blit_frame(px, pw, ph, buf, w, h, rect, self.scale_mode, 0);
+                } else {
+                    blit_frame(&[], 0, 0, buf, w, h, rect, self.scale_mode, 0);
+                }
+                self.window.show_frame(w, h);
+            } else {
+                self.view.paint(self.window.pixels(), w, h, &self.ed, &self.lib, picture, self.playhead, &self.message);
+                self.window.show_pixels(w, h);
+            }
+        }
+
         fn draw(&mut self) {
             self.sync_audio();
             let playing = self.ed.shuttle_rate != 0;
@@ -548,17 +597,10 @@ mod program {
                     let _ = g.show_mode(s, !playing);
                 }
             }
-            if self.view.vu.visible {
+            if self.view.vu.visible && !self.fullscreen {
                 self.view.vu.update_from_library(self.ed.timeline(), &self.lib, self.playhead, 40_000);
             }
-            let (w, h) = self.window.size();
-            let picture = if v_enabled {
-                self.grab.as_ref().map(|g| (&g.picture[..], g.w, g.h))
-            } else {
-                None
-            };
-            self.view.paint(self.window.pixels(), w, h, &self.ed, &self.lib, picture, self.playhead, &self.message);
-            self.window.show_pixels(w, h);
+            self.paint_current(v_enabled);
         }
 
         fn report(&self) {
@@ -670,12 +712,30 @@ mod program {
                     Err(_) => self.message = "That suggestion no longer fits the edit.".into(),
                 },
                 (0x01, _) => {
-                    if self.ed.skip() {
+                    if self.fullscreen {
+                        self.set_fullscreen(false);
+                    } else if self.ed.skip() {
                         sex_pdx::serial_record!("[splicy.suggestion] skipped=1");
                     } else if self.ed.shuttle_rate != 0 {
                         self.stop_playback();
                         self.message = "Paused".into();
                     }
+                }
+                (_, Some(b'f')) if !key.alt => self.set_fullscreen(!self.fullscreen),
+                (_, Some(b'z')) if !key.alt => {
+                    self.scale_mode = match self.scale_mode {
+                        ScaleMode::Fit => ScaleMode::Fill,
+                        ScaleMode::Fill => ScaleMode::Fit,
+                    };
+                    let mode = match self.scale_mode {
+                        ScaleMode::Fit => "fit",
+                        ScaleMode::Fill => "fill",
+                    };
+                    sex_pdx::serial_record!("[splicy.scale] mode={}", mode);
+                    self.message = match self.scale_mode {
+                        ScaleMode::Fit => "Preview scale: Fit".into(),
+                        ScaleMode::Fill => "Preview scale: Fill".into(),
+                    };
                 }
                 (_, Some(b's')) => self.ed.select_sentence(),
                 (_, Some(b'c')) => self.run_cleanup(),
@@ -823,15 +883,12 @@ mod program {
                     let mut s = removed.start;
                     while s < removed.end {
                         if let Some(Event::Close) = self.window.poll() {
-                            self.window.close_now();
+                            self.close_cleanly();
                         }
                         if let Some(g) = self.grab.as_mut() {
                             let _ = g.show(s);
                         }
-                        let (w, h) = self.window.size();
-                        let picture = self.grab.as_ref().map(|g| (&g.picture[..], g.w, g.h));
-                        self.view.paint(self.window.pixels(), w, h, &self.ed, &self.lib, picture, self.playhead, &self.message);
-                        self.window.show_pixels(w, h);
+                        self.paint_current(true);
                         let due = begun + ((s - removed.start + step) / 1000) as u64;
                         let now = sex_pdx::get_ticks();
                         if due > now {
@@ -856,7 +913,7 @@ mod program {
             let mut t = r.start;
             while t < r.end {
                 if let Some(Event::Close) = self.window.poll() {
-                    self.window.close_now();
+                    self.close_cleanly();
                 }
                 self.playhead = t;
                 self.draw();
@@ -1152,6 +1209,8 @@ mod program {
             next_frame_tick: now_tick,
             dragging_timeline: false,
             dragging_text: false,
+            fullscreen: false,
+            scale_mode: ScaleMode::Fit,
             message: String::new(),
         };
         app.report();
@@ -1180,13 +1239,16 @@ mod program {
                 app.window.next()
             };
             match ev {
-                Event::Close => app.window.close_now(),
+                Event::Close => app.close_cleanly(),
                 Event::Resize { .. } => {}
                 Event::Key(key) => app.key(key),
                 Event::Pointer(p) => match p.kind {
                     Kind::Down { button: 0 } => {
                         app.dragging_timeline = false;
                         app.dragging_text = false;
+                        if app.fullscreen {
+                            app.toggle_play_pause();
+                        } else {
                         let (w, h) = app.window.size();
                         let (wi, hi) = (w as i32, h as i32);
                         let (x, y) = (p.x as i32, p.y as i32);
@@ -1317,6 +1379,7 @@ mod program {
                             } else {
                                 app.dragging_timeline = true;
                             }
+                        }
                         }
                     }
                     Kind::Move => {

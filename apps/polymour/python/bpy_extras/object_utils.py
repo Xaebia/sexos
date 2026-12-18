@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """AddObjectHelper and object_data_add, as add-ons use them."""
 from mathutils import Euler, Matrix, Vector
-from polyamour.rna import BoolProperty, EnumProperty, FloatVectorProperty
+from polymour.rna import BoolProperty, EnumProperty, FloatVectorProperty
 
 
 class AddObjectHelper:

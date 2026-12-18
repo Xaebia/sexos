@@ -2,7 +2,7 @@
 //! Native desktop window backend for macOS (Cocoa / CoreGraphics) and Linux
 //! (Wayland / X11) using pure-Rust `winit` + `softbuffer`.
 //!
-//! Polyamour already renders its entire UI and 3D viewports into
+//! Polymour already renders its entire UI and 3D viewports into
 //! `app.painter.pixels` (`0x00RRGGBB`), matching `softbuffer`'s surface format
 //! directly. When idle, the event loop sleeps with `ControlFlow::Wait`; while
 //! progressive path-tracing, physics, animation playback, or `bpy.app.timers`
@@ -37,7 +37,7 @@ struct DesktopApp {
 
 impl DesktopApp {
     fn new(app: App) -> Self {
-        let native_hidpi = std::env::var("POLYAMOUR_HIDPI")
+        let native_hidpi = std::env::var("POLYMOUR_HIDPI")
             .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
         Self {
@@ -116,7 +116,7 @@ impl DesktopApp {
         if let Some(w) = &self.window {
             let dirty = if self.app.doc.dirty { "*" } else { "" };
             let file = self.app.doc.path.as_deref().unwrap_or("Unsaved");
-            w.set_title(&format!("Polyamour — {file}{dirty}"));
+            w.set_title(&format!("Polymour — {file}{dirty}"));
             w.request_redraw();
         }
     }
@@ -128,7 +128,7 @@ impl ApplicationHandler for DesktopApp {
             return;
         }
         let attrs = WindowAttributes::default()
-            .with_title("Polyamour")
+            .with_title("Polymour")
             .with_inner_size(LogicalSize::new(
                 self.app.painter.width as f64,
                 self.app.painter.height as f64,
@@ -137,7 +137,7 @@ impl ApplicationHandler for DesktopApp {
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
-                eprintln!("polyamour: failed to create window: {e}");
+                eprintln!("polymour: failed to create window: {e}");
                 event_loop.exit();
                 return;
             }
@@ -152,7 +152,7 @@ impl ApplicationHandler for DesktopApp {
         let context = match softbuffer::Context::new(window.clone()) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("polyamour: failed to create display context: {e}");
+                eprintln!("polymour: failed to create display context: {e}");
                 event_loop.exit();
                 return;
             }
@@ -160,7 +160,7 @@ impl ApplicationHandler for DesktopApp {
         let surface = match softbuffer::Surface::new(&context, window.clone()) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("polyamour: failed to create window surface: {e}");
+                eprintln!("polymour: failed to create window surface: {e}");
                 event_loop.exit();
                 return;
             }

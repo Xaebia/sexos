@@ -140,11 +140,12 @@ pub(crate) unsafe fn frame_chrome_operation(frame_id: u32) -> Option<linen_text_
     };
     let tab_count = frame_tab_count(frame_id);
     let active_tab = frame_active_tab_index(frame_id);
+    let fullscreen = frame_is_fullscreen(frame_id);
     // Chrome flag byte (packed into arg2 bits 8-15):
-    // bit 0 = top bar enabled
-    let chrome_byte: u64 = if frame_has_top_bar(frame_id) { 1 } else { 0 };
+    // bit 0 = top bar enabled (suppressed in borderless fullscreen)
+    let chrome_byte: u64 = if !fullscreen && frame_has_top_bar(frame_id) { 1 } else { 0 };
     // bit 1 = frame hovered
-    let frame_hovered: u64 = if HOVERED_FRAME_ID != 0 && HOVERED_FRAME_ID == frame_id { 1 } else { 0 };
+    let frame_hovered: u64 = if !fullscreen && HOVERED_FRAME_ID != 0 && HOVERED_FRAME_ID == frame_id { 1 } else { 0 };
     // bit 2 = light hovered, bits 3-4 = light kind
     let light_hovered: u64 = if frame_hovered != 0 && HOVERED_FRAME_LIGHT != FRAME_LIGHT_NONE { 1 } else { 0 };
     let light_kind: u64 = if light_hovered != 0 {
@@ -157,11 +158,13 @@ pub(crate) unsafe fn frame_chrome_operation(frame_id: u32) -> Option<linen_text_
         }
     } else { 3 };
     let close_allowed: u64 = if frame_close_allowed(frame_id) { 1 } else { 0 };
+    let fs_bit: u64 = if fullscreen { sex_pdx::fullscreen::SURFACE_CHROME_FULLSCREEN as u64 } else { 0 };
     let chrome_flags = chrome_byte
         | (frame_hovered << 1)
         | (light_hovered << 2)
         | (light_kind << 3)
-        | (close_allowed << 5);
+        | (close_allowed << 5)
+        | fs_bit;
     // Pack: low 8 bits = active_tab, bits 8-15 = chrome_flags byte, bits 16-19 = candy_tint.
     let candy_tint = frame_candy_tint(frame_id) as u64;
     let arg2 = (active_tab as u64) | (chrome_flags << 8) | (candy_tint << 16);

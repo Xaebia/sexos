@@ -40,7 +40,7 @@ pub struct Frame {
 
 /// Geometry and one source-byte anchor are the entire retained reader state.
 /// No body copy or per-byte/per-line table is retained.
-pub struct Reader { width: u32, height: u32, ui_scale:u32, anchor: usize, limit: usize }
+pub struct Reader { width: u32, height: u32, ui_scale:u32, anchor: usize, limit: usize, fullscreen: bool }
 
 struct Line { start: usize, end: usize, next: usize }
 struct Layout { total: usize, first: usize, offset: usize }
@@ -109,21 +109,26 @@ fn layout(body: &[u8], cols: usize, visible: usize, anchor: usize) -> Layout {
 }
 
 impl Reader {
-    pub const fn new() -> Self { Self { width: 0, height: 0, ui_scale:1, anchor: 0, limit: MAX_BODY } }
+    pub const fn new() -> Self { Self { width: 0, height: 0, ui_scale:1, anchor: 0, limit: MAX_BODY, fullscreen: false } }
     pub fn resize(&mut self,w:u32,h:u32){self.resize_scaled(w,h,sex_pdx::desktop_style::ui_scale());}
     pub fn resize_scaled(&mut self,w:u32,h:u32,ui_scale:u32){self.width=w;self.height=h;self.ui_scale=sex_pdx::desktop_style::chrome::clamp_scale(ui_scale);}
+    pub fn set_fullscreen(&mut self, on: bool) { self.fullscreen = on; }
+    pub fn is_fullscreen(&self) -> bool { self.fullscreen }
     pub fn clear(&mut self) { self.anchor = 0; }
     pub fn long_text(&mut self,long:bool) { self.limit=if long {LONG_BODY} else {MAX_BODY}; }
     pub fn source_anchor(&self) -> usize { self.anchor }
+    fn chrome_rows(&self) -> usize { if self.fullscreen { 0 } else { 3 } }
 
     fn geometry(&self) -> (usize, usize) {
         if self.width == 0 || self.height == 0 { return (0,0); }
         let factor = scale(self.width)*self.ui_scale;
+        let inset = if self.fullscreen { 0 } else { INSET*self.ui_scale };
         // The renderer wraps immediately on its last physical column. Reserve
         // one column so an explicit newline cannot produce an extra blank row.
-        let cols = ((self.width.saturating_sub(2*INSET*self.ui_scale)/(ADVANCE*factor)).saturating_sub(1) as usize).min(MAX_COLUMNS);
-        // The frame's bottom rim covers the last INSET pixels of the tile.
-        let first_bottom = TOP*self.ui_scale + GLYPH_HEIGHT*factor + INSET*self.ui_scale;
+        let cols = ((self.width.saturating_sub(2*inset)/(ADVANCE*factor)).saturating_sub(1) as usize).min(MAX_COLUMNS);
+        // The frame's bottom rim covers the last INSET pixels of the tile (0 in fullscreen).
+        let top = if self.fullscreen { 0 } else { TOP*self.ui_scale };
+        let first_bottom = top + GLYPH_HEIGHT*factor + inset;
         if cols == 0 || self.height < first_bottom { return (0,0); }
         let physical = 1 + (self.height-first_bottom)/(LINE*factor);
         let rows = (physical as usize).min(MAX_ROWS).min(CAPACITY/(cols+1));
@@ -134,11 +139,14 @@ impl Reader {
     /// source pass finds the largest serialized wrapped row, so even a page of
     /// four-byte scalars fits the same transaction without clipping.
     fn source_geometry(&self,body:&[u8])->(usize,usize){
-        let(cols,rows)=self.geometry();if cols==0||rows<=3{return(cols,rows)}
+        let(cols,rows)=self.geometry();
+        let chrome=self.chrome_rows();
+        if cols==0||rows<=chrome{return(cols,rows)}
         let body=content(body,self.limit);let mut cursor=0;let mut cost=cols+1;
         while cursor<body.len(){let row=line(body,cursor,cols);cost=cost.max(encoded_row_cost(body,&row,cols));cursor=row.next;}
-        let body_rows=(rows-3).min((CAPACITY-(3*cols+2))/cost);
-        (cols,body_rows+3)
+        let chrome_bytes=if chrome==0{0}else{chrome*cols+(chrome-1)};
+        let body_rows=(rows-chrome).min((CAPACITY-chrome_bytes)/cost);
+        (cols,body_rows+chrome)
     }
 
     pub fn render(&mut self, body: &[u8]) -> Frame {
@@ -170,9 +178,10 @@ impl Reader {
                 (text::is_boundary(body,lo)&&text::is_boundary(body,hi)))).then_some((lo,hi))
         });
         let body = content(body,self.limit);
+        let chrome = self.chrome_rows();
         let (cols,rows) = self.source_geometry(body);
         let mut frame = Frame { bytes: [0;CAPACITY], len: 0, selection: (0,0), first: 0, end: 0,
-            body_rows: rows.saturating_sub(3), rows, cols, total_lines: 0, source_anchor: self.anchor };
+            body_rows: rows.saturating_sub(chrome), rows, cols, total_lines: 0, source_anchor: self.anchor };
         if rows == 0 { return frame; }
         frame.len = rows*(cols+1)-1;
         for row in 0..rows {
@@ -180,15 +189,20 @@ impl Reader {
             frame.bytes[at..at+cols].fill(b' ');
             if row+1 != rows { frame.bytes[at+cols] = b'\n'; }
         }
-        let header: &[u8] = if banner==b"Controlled HTTPS / lab root" {
-            if cols>=26 { banner } else if cols>=16 { b"HTTPS / lab root" }
-            else if cols>=9 { b"Lab HTTPS" } else { b"Lab TLS" }
-        } else { banner };
-        put(&mut frame,0,header);
-        if rows > 2 {
-            let at = cols+1;
-            for (index,byte) in host.iter().chain(b" ").chain(path).take(cols).enumerate() { frame.bytes[at+index] = clean(*byte); }
-        }
+        let body_row_offset = if chrome > 0 {
+            let header: &[u8] = if banner==b"Controlled HTTPS / lab root" {
+                if cols>=26 { banner } else if cols>=16 { b"HTTPS / lab root" }
+                else if cols>=9 { b"Lab HTTPS" } else { b"Lab TLS" }
+            } else { banner };
+            put(&mut frame,0,header);
+            if rows > 2 {
+                let at = cols+1;
+                for (index,byte) in host.iter().chain(b" ").chain(path).take(cols).enumerate() { frame.bytes[at+index] = clean(*byte); }
+            }
+            2
+        } else {
+            0
+        };
         let visible = frame.body_rows;
         let info = layout(body,cols,visible,self.anchor);
         frame.total_lines = info.total;
@@ -198,7 +212,7 @@ impl Reader {
             let mut shown = 0;
             while shown < visible && cursor < body.len() {
                 let source = line(body,cursor,cols);
-                let at=row_at(&frame,shown+2);
+                let at=row_at(&frame,shown+body_row_offset);
                 let mut serialized=[0;MAX_COLUMNS*4];let mut length=0;let mut cells=0;let mut offset=source.start;
                 while offset<source.end {
                     let(scalar,end)=text::cell(body,offset).unwrap();let mut bytes=[0;4];
@@ -211,13 +225,13 @@ impl Reader {
                     length+=n;cells+=1;offset=end;
                 }
                 serialized[length..length+cols-cells].fill(b' ');length+=cols-cells;
-                replace_row(&mut frame,shown+2,&serialized[..length]);
+                replace_row(&mut frame,shown+body_row_offset,&serialized[..length]);
                 cursor = source.next;
                 shown += 1;
             }
             frame.end = frame.first+shown;
         }
-        if rows > 1 { footer(&mut frame,banner==b"Controlled HTTPS / lab root"); }
+        if chrome > 0 && rows > 1 { footer(&mut frame,banner==b"Controlled HTTPS / lab root"); }
         frame
     }
 
@@ -228,7 +242,7 @@ impl Reader {
         let raw_len=text::prefix(body,self.limit);
         if action==Move::Home {return 0;}
         if action==Move::End {return raw_len;}
-        let (cols,rows)=self.source_geometry(body);let visible=rows.saturating_sub(3);
+        let (cols,rows)=self.source_geometry(body);let visible=rows.saturating_sub(self.chrome_rows());
         if cols==0 || visible==0 {return caret.min(raw_len);}
         let body=content(body,self.limit);if body.is_empty(){return 0;}
         let caret=caret.min(body.len());
@@ -253,7 +267,7 @@ impl Reader {
     /// Explicit selection movement can reveal its caret. Ordinary render and
     /// viewport reflow keep the previously retained source anchor unchanged.
     pub fn reveal(&mut self,body:&[u8],caret:usize)->bool {
-        let (cols,rows)=self.source_geometry(body);let visible=rows.saturating_sub(3);
+        let (cols,rows)=self.source_geometry(body);let visible=rows.saturating_sub(self.chrome_rows());
         if cols==0 || visible==0 {return false;}
         let body=content(body,self.limit);let caret=caret.min(body.len());
         let info=layout(body,cols,visible,self.anchor);
@@ -276,7 +290,7 @@ impl Reader {
     pub fn scroll_wheel(&mut self, body: &[u8], wheel: i8) -> bool {
         if wheel == 0 { return false; }
         let (cols,rows) = self.source_geometry(body);
-        let visible = rows.saturating_sub(3);
+        let visible = rows.saturating_sub(self.chrome_rows());
         if cols == 0 || visible == 0 { return false; }
         let body = content(body,self.limit);
         let info = layout(body,cols,visible,self.anchor);
@@ -290,7 +304,7 @@ impl Reader {
 
     pub fn navigate(&mut self, body: &[u8], action: Move) -> bool {
         let (cols,rows) = self.source_geometry(body);
-        let visible = rows.saturating_sub(3);
+        let visible = rows.saturating_sub(self.chrome_rows());
         if cols == 0 || visible == 0 { return false; }
         let body = content(body,self.limit);
         let info = layout(body,cols,visible,self.anchor);
@@ -547,6 +561,30 @@ mod tests {
         assert!(r.reveal(&body,600));assert_eq!(r.source_anchor(),490);
         let old=r.source_anchor();r.resize(142,160);r.render_path_selected(&body,b"/",Some((590,600)));assert_eq!(r.source_anchor(),old);
         r.resize(0,0);assert!(!r.reveal(&body,0));assert_eq!(r.source_anchor(),old);
+    }
+
+    #[test] fn fullscreen_hides_chrome_and_uses_full_viewport() {
+        let mut r = reader(624, 714);
+        let normal = r.render_web(b"line0\nline1\nline2", b"https://example.test", b"Ctrl+L address");
+        assert!(row(&normal, 0).starts_with(b"Ctrl+L address"));
+        assert!(row(&normal, 1).starts_with(b"https://example.test"));
+        assert!(row(&normal, 2).starts_with(b"line0"));
+        assert_eq!(normal.body_rows + 3, normal.rows);
+
+        r.set_fullscreen(true);
+        assert!(r.is_fullscreen());
+        let fs = r.render_web(b"line0\nline1\nline2", b"https://example.test", b"Ctrl+L address");
+        assert_eq!(fs.body_rows, fs.rows);
+        assert!(fs.rows > normal.rows);
+        assert!(fs.cols > normal.cols);
+        assert!(row(&fs, 0).starts_with(b"line0"));
+        assert!(row(&fs, 1).starts_with(b"line1"));
+        assert!(row(&fs, 2).starts_with(b"line2"));
+
+        r.set_fullscreen(false);
+        assert!(!r.is_fullscreen());
+        let restored = r.render_web(b"line0\nline1\nline2", b"https://example.test", b"Ctrl+L address");
+        assert_eq!((restored.cols, restored.rows, restored.body_rows), (normal.cols, normal.rows, normal.body_rows));
     }
 
 }

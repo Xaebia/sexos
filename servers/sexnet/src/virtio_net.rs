@@ -106,7 +106,9 @@ impl LiveTransport {
     /// Open the leased modern virtio-net device at `SLOT_NIC` if present.
     pub fn open() -> Result<Self, u64> {
         let identity = sex_pdx::device_identity(sex_pdx::SLOT_NIC)?;
-        if identity.vendor != v::VENDOR || identity.product != v::NET {
+        if identity.vendor != v::VENDOR
+            || !matches!(identity.product, v::NET | v::NET_TRANSITIONAL)
+        {
             return Err(c::DENIED);
         }
         let view = sex_pdx::memory_region_full_view(

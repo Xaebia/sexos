@@ -1,0 +1,8 @@
+[package]
+name = "sex-scanout-pacing"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Pure no_std refresh-aware scanout pacer (30..=360 Hz), frame meter, and bounded dirty-rect accumulator for sexdisplay and Kintsugi"
+
+[dependencies]

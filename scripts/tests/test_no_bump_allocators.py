@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 # Retired by their own workstreams; remove an entry when that lands.
 ALLOWED = {
-    'crates/polyamour-sdk/src/transport.rs',  # wasm guests: one short call each.
+    'crates/polymour-sdk/src/transport.rs',  # wasm guests: one short call each.
 }
 EMPTY_DEALLOC = re.compile(r'fn\s+dealloc\s*\([^)]*\)\s*\{\s*\}')
 ALLOC_HEAD = re.compile(r'fn\s+alloc\s*\([^)]*\)\s*->\s*\*mut\s+u8\s*\{')

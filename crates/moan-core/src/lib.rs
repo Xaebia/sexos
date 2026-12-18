@@ -15,6 +15,8 @@ pub mod loudness;
 pub mod midi;
 pub mod phonemes;
 pub mod pronounce;
+pub mod sasos_sandbox;
+pub mod sexos_rt;
 pub mod stretch;
 pub mod studio_presets;
 pub mod vocal;

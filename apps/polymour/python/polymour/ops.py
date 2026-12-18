@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """bpy.ops: operators by Blender's idnames. Operators a script registered run
-here in Python; the rest are Polyamour's own (`op IDNAME options...`)."""
+here in Python; the rest are Polymour's own (`op IDNAME options...`)."""
 import inspect
 
 from . import polyops as P

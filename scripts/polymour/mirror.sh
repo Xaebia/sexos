@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Mirrors Polyamour from this tree, with its history, to github.com/xirtus/polyamour.
+# Mirrors Polymour from this tree, with its history, to github.com/xirtus/polymour.
 #
-# The mirror's history is this repository's history filtered to Polyamour's paths
+# The mirror's history is this repository's history filtered to Polymour's paths
 # (git filter-repo, deterministic), plus one last commit that adds the mirror's
 # README and LICENSE. Each run rebuilds that and force-pushes `main`, so never
-# commit to the mirror directly: change Polyamour here.
+# commit to the mirror directly: change Polymour here.
 #
-#   scripts/polyamour/mirror.sh [REF] [REMOTE-URL]
+#   scripts/polymour/mirror.sh [REF] [REMOTE-URL]
 #
-# REF defaults to origin/master; REMOTE-URL to https://github.com/xirtus/polyamour.
+# REF defaults to origin/master; REMOTE-URL to https://github.com/xirtus/polymour.
 # Needs git-filter-repo (pip install git-filter-repo).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 REF=${1:-origin/master}
-URL=${2:-https://github.com/xirtus/polyamour}
+URL=${2:-https://github.com/xirtus/polymour}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-PATHS=(apps/polyamour crates/sex-3d crates/polyamour-sdk crates/polyamour-wasm scripts/polyamour scripts/program_polyamour_gate.py)
-for f in "$ROOT"/docs/handoff/POLYAMOUR_*; do PATHS+=("docs/handoff/$(basename "$f")"); done
+PATHS=(apps/polymour crates/sex-3d crates/polymour-sdk crates/polymour-wasm scripts/polymour scripts/program_polymour_gate.py)
+for f in "$ROOT"/docs/handoff/POLYMOUR_*; do PATHS+=("docs/handoff/$(basename "$f")"); done
 
 SHA=$(git -C "$ROOT" rev-parse --verify "$REF^{commit}")
 git clone -q --no-local --no-checkout "$ROOT" "$WORK/mirror"
@@ -30,10 +30,10 @@ git checkout -q -B main "$SHA"
 args=()
 for p in "${PATHS[@]}"; do args+=(--path "$p"); done
 git filter-repo --force --refs main "${args[@]}" >/dev/null
-cp "$ROOT/scripts/polyamour/mirror/README.md" README.md
+cp "$ROOT/scripts/polymour/mirror/README.md" README.md
 cp "$ROOT/LICENSE" LICENSE
 git add README.md LICENSE
-git -c user.name="Polyamour mirror" -c user.email="polyamour-mirror@users.noreply.github.com" \
+git -c user.name="Polymour mirror" -c user.email="polymour-mirror@users.noreply.github.com" \
   commit -q -m "Mirror of SexOS $(git -C "$ROOT" rev-parse --short "$REF"): README and LICENSE"
 git remote add mirror "$URL"
 git push --force mirror main:main

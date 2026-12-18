@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Python in Polyamour: one long-running kernel per document
-//! (`apps/polyamour/python/polyamour/kernel.py`, driven through
+//! Python in Polymour: one long-running kernel per document
+//! (`apps/polymour/python/polymour/kernel.py`, driven through
 //! `sex_3d::script::live`). The Text Editor's Run Script, the Python Console,
 //! add-ons (Preferences > Add-ons), script operators in F3 search, script
 //! panels in the 3D View sidebar and the Properties editor, frame-change
@@ -146,26 +146,26 @@ impl Python {
 
 // ---------------------------------------------------------------- places
 
-/// Polyamour's own data folder: `/data/polyamour` on SexOS, the user's data
+/// Polymour's own data folder: `/data/polymour` on SexOS, the user's data
 /// folder elsewhere.
 pub fn data_dir() -> PathBuf {
     #[cfg(target_os = "hermit")]
     {
-        PathBuf::from("/data/polyamour")
+        PathBuf::from("/data/polymour")
     }
     #[cfg(not(target_os = "hermit"))]
     {
-        if let Ok(p) = std::env::var("POLYAMOUR_DATA") {
+        if let Ok(p) = std::env::var("POLYMOUR_DATA") {
             return PathBuf::from(p);
         }
         if let Ok(x) = std::env::var("XDG_DATA_HOME") {
             if !x.is_empty() {
-                return PathBuf::from(x).join("polyamour");
+                return PathBuf::from(x).join("polymour");
             }
         }
         match std::env::var("HOME") {
-            Ok(h) if !h.is_empty() => PathBuf::from(h).join(".local/share/polyamour"),
-            _ => std::env::temp_dir().join("polyamour"),
+            Ok(h) if !h.is_empty() => PathBuf::from(h).join(".local/share/polymour"),
+            _ => std::env::temp_dir().join("polymour"),
         }
     }
 }
@@ -189,12 +189,12 @@ fn config() -> KernelConfig {
     #[cfg(not(target_os = "hermit"))]
     {
         let mut c = KernelConfig::host();
-        if std::env::var("POLYAMOUR_PYTHON_PATH").is_err() {
+        if std::env::var("POLYMOUR_PYTHON_PATH").is_err() {
             let mut found = None;
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(dir) = exe.parent() {
-                    for cand in [dir.join("python"), dir.join("../Resources/python"), dir.join("../share/polyamour/python")] {
-                        if cand.join("bpy").is_dir() && cand.join("polyamour").is_dir() {
+                    for cand in [dir.join("python"), dir.join("../Resources/python"), dir.join("../share/polymour/python")] {
+                        if cand.join("bpy").is_dir() && cand.join("polymour").is_dir() {
                             found = Some(cand.to_string_lossy().into_owned());
                             break;
                         }
@@ -289,13 +289,13 @@ fn run_wasm_file_inner(d: &mut Doc, path: &Path, args: &[String], apply: Apply) 
         }
     };
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("wasm-addon").to_string();
-    let cfg = polyamour_wasm::AddonConfig {
+    let cfg = polymour_wasm::AddonConfig {
         name: name.clone(),
         args: args.to_vec(),
-        ..polyamour_wasm::AddonConfig::default()
+        ..polymour_wasm::AddonConfig::default()
     };
     let mut work = d.scene.clone();
-    match polyamour_wasm::run_wasm_addon(&mut work, &bytes, &cfg) {
+    match polymour_wasm::run_wasm_addon(&mut work, &bytes, &cfg) {
         Ok(run) => {
             if work != d.scene {
                 if let Apply::Undo(label) = apply {
@@ -572,7 +572,7 @@ pub fn banner(d: &mut Doc) -> Vec<String> {
     if !ensure(d) {
         let why = d.python.unavailable.clone().unwrap_or_default();
         return vec![
-            "POLYAMOUR INTERACTIVE CONSOLE (polyops 1)".into(),
+            "POLYMOUR INTERACTIVE CONSOLE (polyops 1)".into(),
             String::new(),
             format!("Python is not live here: {why}."),
             "Each line runs as a polyops command on the open scene, for example:".into(),
@@ -677,7 +677,7 @@ fn save_enabled(d: &Doc) -> Result<(), String> {
     if let Some(p) = f.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    let mut text = String::from("# Add-ons Polyamour enables at start (Preferences > Add-ons)\n");
+    let mut text = String::from("# Add-ons Polymour enables at start (Preferences > Add-ons)\n");
     for m in set {
         text.push_str(m);
         text.push('\n');
@@ -1422,10 +1422,10 @@ mod tests {
         use crate::editors::{Editor, EditorKind};
         use crate::input::{Input, Key, Mods};
 
-        let dir = std::env::temp_dir().join(format!("polyamour-wasm-ui-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("polymour-wasm-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("addons")).unwrap();
-        let wasm_src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/polyamour-wasm/tests/spiral_rust.wasm"));
+        let wasm_src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/polymour-wasm/tests/spiral_rust.wasm"));
         std::fs::copy(wasm_src, dir.join("addons/spiral_rust.wasm")).unwrap();
 
         let mut app = App::new(1600, 900);
@@ -1523,7 +1523,7 @@ mod tests {
         }
         for (label, file, src) in crate::editors::text::TEMPLATES.iter().filter(|t| t.1.ends_with(".py")) {
             let mut d = Doc::default();
-            d.python.dir = Some(std::env::temp_dir().join(format!("polyamour-tpl-{}", std::process::id())));
+            d.python.dir = Some(std::env::temp_dir().join(format!("polymour-tpl-{}", std::process::id())));
             run_script(&mut d, file, src);
             let errors: Vec<&str> = d.info.reports.iter().filter(|r| r.kind == ReportKind::Error).map(|r| r.text.as_str()).collect();
             assert!(errors.is_empty(), "template {label}: {errors:?}\n{:?}", d.info.reports);
@@ -1539,7 +1539,7 @@ mod tests {
         use crate::editors::{Editor, EditorKind};
         use crate::input::{Input, Key};
         let mut app = App::new(1600, 900);
-        app.doc.python.dir = Some(std::env::temp_dir().join(format!("polyamour-side-{}", std::process::id())));
+        app.doc.python.dir = Some(std::env::temp_dir().join(format!("polymour-side-{}", std::process::id())));
         let src = crate::editors::text::TEMPLATES.iter().find(|t| t.1 == "ui_panel_simple.py").unwrap().2;
         run_script(&mut app.doc, "ui_panel_simple.py", src);
         assert_eq!(app.doc.python.sidebar_categories(), ["Tool Kit"]);
@@ -1573,7 +1573,7 @@ mod tests {
         if !have_python() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("polyamour-data-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("polymour-data-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("addons")).unwrap();
         std::fs::write(
             dir.join("addons/nudge.py"),

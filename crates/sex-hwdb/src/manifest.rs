@@ -143,12 +143,14 @@ const CLASS: u32 = 0xff_ff00;
 const EXACT: u32 = 0xff_ffff;
 const BASE: u32 = 0xff_0000;
 
-/// sexdrive: every NVMe controller, every AHCI SATA controller.
+/// sexdrive: every NVMe controller, every AHCI SATA controller, and virtio-blk.
 pub const DRIVE: Manifest = Manifest {
     service: Service::Drive, max_devices: 0, vectors: 1,
     matches: &[
         Match::class(0x01_08_00, CLASS, Lease::Nvme, 16),
         Match::class(0x01_06_01, EXACT, Lease::Ahci, 21),
+        Match::id(0x1af4, 0x1042, Lease::Virtio, 26),
+        Match::id(0x1af4, 0x1001, Lease::Virtio, 26),
     ],
 };
 
@@ -169,6 +171,7 @@ pub const NET: Manifest = Manifest {
     service: Service::Net, max_devices: 0, vectors: 1,
     matches: &[
         Match::id(0x1af4, 0x1041, Lease::Virtio, 19),
+        Match::id(0x1af4, 0x1000, Lease::Virtio, 19),
         Match::vendor_class(0x8086, 0x02_00_00, CLASS, Lease::Nic, 19),
         Match::vendor_class(0x10ec, 0x02_00_00, CLASS, Lease::Nic, 19),
         Match::vendor_class(0x1186, 0x02_00_00, CLASS, Lease::Nic, 19),

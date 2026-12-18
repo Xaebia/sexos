@@ -4,7 +4,7 @@ loop triangles, UV layers, attributes, shape keys).
 
 A mesh's arrays are fetched once (`dump_mesh`) and kept here; element writes
 (`v.co.z += 1`, `p.use_smooth = True`, `uv.uv = ...`) change the local copy
-and mark it dirty, and the whole change goes to Polyamour in one request
+and mark it dirty, and the whole change goes to Polymour in one request
 before the next request of any kind (or at the end of the script call), so a
 loop over thousands of vertices costs one round trip."""
 import base64
@@ -1090,7 +1090,7 @@ class Attribute(bpy_struct):
 
 
 class Attributes(Collection_):
-    """position, material_index, sharp_face and the UV map are Polyamour's
+    """position, material_index, sharp_face and the UV map are Polymour's
     own; other attributes made with new() live in this Python only."""
 
     def __init__(self, mesh):
@@ -1137,7 +1137,7 @@ _pending_materials = {}
 
 
 class MeshMaterials(Collection_):
-    """Polyamour keeps material slots on objects: these read the first user's
+    """Polymour keeps material slots on objects: these read the first user's
     slots and change every user's."""
 
     def __init__(self, mesh):

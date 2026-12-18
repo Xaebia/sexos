@@ -349,6 +349,11 @@ impl Intel {
         Some(Refresh { boot, running, psr: r.psr })
     }
 
+    /// Returns the active refresh rate in millihertz (defaults to 60 Hz when fixed).
+    pub fn active_refresh_mhz(&self) -> u32 {
+        self.refresh.map_or(60_000, |rf| rf.running.refresh_mhz())
+    }
+
     /// Refresh rates the panel offers without a modeset, millihertz.
     pub fn refresh_rates(&self, out: &mut [u32]) -> usize {
         let Some(rf) = self.refresh else { return 0 };

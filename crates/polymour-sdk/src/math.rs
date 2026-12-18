@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Pure-Rust `#![no_std]` math types replacing Blender's `mathutils` (`Vector`,
-//! `Euler`, `Color`, `Quat`) for Polyamour WASM add-ons and procedural scripts.
+//! `Euler`, `Color`, `Quat`) for Polymour WASM add-ons and procedural scripts.
 
 use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 

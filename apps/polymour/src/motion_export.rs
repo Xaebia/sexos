@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `SXMG` v1 Motion-Graphics Bundle exporter and parser for Polyamour ↔ Splicy.
+//! `SXMG` v1 Motion-Graphics Bundle exporter and parser for Polymour ↔ Splicy.
 //!
 //! Encodes 3D animated lower-thirds, camera frustum & 6-DoF keyframe tracks,
 //! frame rate, resolution, premultiplied alpha metadata, and parameterized
 //! text/accent slots into a compact little-endian binary bundle (`SXMG` v1)
-//! so Splicy can drop Polyamour 3D graphics directly onto a timeline and
+//! so Splicy can drop Polymour 3D graphics directly onto a timeline and
 //! customize text/colors live without re-rendering from scratch.
 
 use std::fmt;
@@ -365,7 +365,7 @@ impl LowerThirdTemplate {
     }
 }
 
-/// Top-level `SXMG` v1 Motion-Graphics Bundle exported by Polyamour for Splicy.
+/// Top-level `SXMG` v1 Motion-Graphics Bundle exported by Polymour for Splicy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MotionGraphicsBundle {
     pub name: String,

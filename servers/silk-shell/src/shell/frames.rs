@@ -818,6 +818,126 @@ pub(crate) unsafe fn set_frame_zoomed(frame_id: u32, zoomed: bool) {
     }
 }
 
+/// Returns true if the given frame is in borderless fullscreen mode.
+pub(crate) unsafe fn frame_is_fullscreen(frame_id: u32) -> bool {
+    for f in FRAMES.iter() {
+        if let Some(frame) = f {
+            if frame.frame_id == frame_id && (frame.flags & FRAME_FLAG_FULLSCREEN) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Set or clear the borderless fullscreen flag on the given frame.
+pub(crate) unsafe fn set_frame_fullscreen(frame_id: u32, on: bool) {
+    for f in FRAMES.iter_mut() {
+        if let Some(frame) = f {
+            if frame.frame_id == frame_id {
+                if on {
+                    frame.flags |= FRAME_FLAG_FULLSCREEN;
+                } else {
+                    frame.flags &= !FRAME_FLAG_FULLSCREEN;
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Handle a program's `fullscreen::OP_REQUEST` for its own window surface.
+/// Verifies custody (caller_pd owns `surface_id`), updates geometry to full display
+/// `(0, 0, desktop_width(), desktop_height())` or restores saved normal bounds,
+/// updates `SURFACE_CHROME_FULLSCREEN` on SexDisplay, and delivers `Event::Resize`.
+pub(crate) unsafe fn apply_fullscreen_request(caller_pd: u32, surface_id: u64, on: bool) -> bool {
+    let owned = APP_CUSTODY.iter().flatten().any(|e| {
+        !e.dead && !e.retired && e.target == caller_pd
+            && (e.surface == surface_id || e.shell_surface() == Some(surface_id))
+    });
+    if !owned {
+        return false;
+    }
+    let Some(frame_id) = frame_for_surface(surface_id) else {
+        return false;
+    };
+    if frame_is_minimized(frame_id) || !surface_is_alive(surface_id) {
+        return false;
+    }
+    if frame_is_fullscreen(frame_id) == on {
+        return true;
+    }
+    if on {
+        if !frame_is_zoomed(frame_id) {
+            if let Some((nx, ny, nw, nh)) = get_surface_bounds(surface_id) {
+                for f in FRAMES.iter_mut().flatten() {
+                    if f.frame_id == frame_id {
+                        f.normal_x = nx;
+                        f.normal_y = ny;
+                        f.normal_w = nw;
+                        f.normal_h = nh;
+                        break;
+                    }
+                }
+            }
+        }
+        set_frame_fullscreen(frame_id, true);
+        let (fw, fh) = (desktop_width().max(1) as u32, desktop_height().max(1) as u32);
+        pdx_call(SLOT_DISPLAY, 0xEC, surface_id, 0, ((fh as u64) << 32) | (fw as u64));
+        update_local_geometry(surface_id, 0, 0, fw, fh);
+        send_frame_tab_info(frame_id);
+        program_resize_note(surface_id, fw, fh);
+        program_resize_flush();
+        HOVERED_FRAME_LIGHT = FRAME_LIGHT_NONE;
+        sex_pdx::serial_record!(
+            "[shell.fullscreen] frame={} sid={} on=1 w={} h={}",
+            frame_id,
+            surface_id,
+            fw,
+            fh
+        );
+    } else {
+        set_frame_fullscreen(frame_id, false);
+        let (nx, ny, nw, nh) = FRAMES
+            .iter()
+            .flatten()
+            .find(|f| f.frame_id == frame_id)
+            .map(|f| (f.normal_x, f.normal_y, f.normal_w, f.normal_h))
+            .unwrap_or_else(layout_maximize);
+        let (rx, ry, rw, rh) = if nw > 0 && nh > 0 {
+            (nx, ny, nw, nh)
+        } else {
+            layout_maximize()
+        };
+        pdx_call(
+            SLOT_DISPLAY,
+            0xEC,
+            surface_id,
+            ((ry as u64) << 32) | (rx as u64),
+            ((rh as u64) << 32) | (rw as u64),
+        );
+        update_local_geometry(surface_id, rx, ry, rw, rh);
+        send_frame_tab_info(frame_id);
+        if !frame_is_zoomed(frame_id) {
+            tile_active_scene_frames();
+        }
+        if let Some((_, _, cur_w, cur_h)) = get_surface_bounds(surface_id) {
+            program_resize_note(surface_id, cur_w, cur_h);
+            program_resize_flush();
+        }
+        HOVERED_FRAME_LIGHT = FRAME_LIGHT_NONE;
+        sex_pdx::serial_record!(
+            "[shell.fullscreen] frame={} sid={} on=0 w={} h={}",
+            frame_id,
+            surface_id,
+            rw,
+            rh
+        );
+    }
+    snap_capture_layout();
+    true
+}
+
 /// Returns true if the given frame has the top bar enabled (default mode).
 /// When true, hit targets use frame_height() for the top chrome band.
 /// When false, hit targets use the 4px rim model (minimal mode).

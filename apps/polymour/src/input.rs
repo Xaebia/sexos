@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Input as Polyamour sees it, independent of where it came from (Shell on SexOS,
+//! Input as Polymour sees it, independent of where it came from (Shell on SexOS,
 //! scripted events in host tests).
 
 /// A key, named the way Blender's keymap names them.

@@ -6,7 +6,7 @@
 //! 3D render first). The strip model and its maths are
 //! `sex_3d::sequencer`; the editor is `editors/sequencer.rs`.
 //!
-//! Movie strips: no video decoder is linked into Polyamour, so they show a
+//! Movie strips: no video decoder is linked into Polymour, so they show a
 //! placeholder. Sound strips read WAV files for their length and waveform;
 //! there is no audio playback.
 use crate::doc::Doc;
@@ -70,7 +70,7 @@ pub fn new_strip(d: &Doc, kind: &str) -> Result<Strip, String> {
         "MOVIE" => Strip::new(&file_name(path), StripKind::Movie { path: path.to_string() }, 1, frame, 100.0),
         "SOUND" => {
             let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
-            let (rate, _, frames, peaks) = wav_info(&bytes, 512).ok_or_else(|| format!("{path} is not a WAV file Polyamour can read"))?;
+            let (rate, _, frames, peaks) = wav_info(&bytes, 512).ok_or_else(|| format!("{path} is not a WAV file Polymour can read"))?;
             let n = (frames as f32 / rate.max(1) as f32 * fps).ceil().max(1.0);
             Strip::new(&file_name(path), StripKind::Sound { path: path.to_string(), volume: 1.0, pan: 0.0, waveform: peaks }, 1, frame, n)
         }
@@ -240,7 +240,7 @@ pub fn demo(d: &mut Doc) {
     let mut sc = Strip::new("Scene", StripKind::Scene { scene: "Scene".into(), camera: String::new() }, 2, 1.0, 80.0);
     sc.opacity = 0.9;
     q.add(sc);
-    let title = TextStrip { text: "Polyamour".into(), font_size: 120.0, color: [1.0, 0.85, 0.4, 1.0], location: [0.5, 0.2], use_shadow: true, ..TextStrip::default() };
+    let title = TextStrip { text: "Polymour".into(), font_size: 120.0, color: [1.0, 0.85, 0.4, 1.0], location: [0.5, 0.2], use_shadow: true, ..TextStrip::default() };
     q.add(Strip::new("Title", StripKind::Text(title), 6, 1.0, 120.0));
     let mut card = Strip::new("Card", StripKind::Color { color: [0.6, 0.15, 0.25] }, 4, 60.0, 60.0);
     card.blend = sex_3d::sequencer::StripBlend::AlphaOver;

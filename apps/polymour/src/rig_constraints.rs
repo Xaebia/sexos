@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 3D Rigging Constraint Stack & Analytic 2-Bone Inverse Kinematics for Polyamour.
+//! 3D Rigging Constraint Stack & Analytic 2-Bone Inverse Kinematics for Polymour.
 //!
 //! Reuses [`crate::armature`] quaternion (`[x, y, z, w]`) and [`BonePose`]
 //! conventions. Provides:

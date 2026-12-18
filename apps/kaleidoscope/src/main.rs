@@ -28,6 +28,8 @@ mod bitmap_delivery;
 mod asset_presentation;
 #[path="../../../servers/silk-shell/src/linen_text_delivery.rs"]
 mod text_delivery;
+#[allow(dead_code)]
+mod x9_bridge;
 mod browser_command;
 mod html_text;
 mod regex;
@@ -144,6 +146,13 @@ struct Browser {
     ui_dirty:bool,
     ui_failed:bool,
     ui_retries:u8,
+    fullscreen:bool,
+    x9_active:bool,
+    x9_text_len:usize,
+    x9_uiir_len:usize,
+    x9_uiir_epoch:u64,
+    x9_uiir_seq:u64,
+    x9_scheme:Option<x9_bridge::X9Scheme>,
 }
 
 /// The Browser state is built once on the BOOT main task's 64 KiB stack and
@@ -153,6 +162,43 @@ struct Browser {
 const APP_STATE_BUDGET:usize=19_000;
 const _:()=assert!(core::mem::size_of::<Browser>()<=APP_STATE_BUDGET,"Browser App state exceeds its stack budget; box the new state");
 impl Browser {
+    /// Request true OS-level borderless fullscreen (`on = true`) or restore normal
+    /// framed window geometry (`on = false`) via `SLOT_SHELL`.
+    fn set_fullscreen(&mut self, on: bool) -> bool {
+        if self.fullscreen == on {
+            return true;
+        }
+        let ok = sex_pdx::pdx_call_checked(
+            sex_pdx::SLOT_SHELL,
+            sex_pdx::fullscreen::OP_REQUEST,
+            self.identity.surface_id,
+            sex_pdx::fullscreen::mode_word(on),
+            0,
+        )
+        .is_ok();
+        if ok {
+            self.fullscreen = on;
+            self.reader.set_fullscreen(on && !self.web.editing);
+            if self.asset_panel && !self.asset_fenced {
+                if self.asset_presentation.invalidate().is_err() {
+                    self.fence_asset("fullscreen_presentation_sequence");
+                } else if !self.image.pixels().is_empty() {
+                    self.asset_status = asset_view::Status::Sending;
+                }
+            }
+            self.ui_dirty = true;
+            sex_pdx::serial_record!(
+                "[browser.fullscreen] surface={} on={}",
+                self.identity.surface_id,
+                on as u8
+            );
+        }
+        ok
+    }
+    fn toggle_fullscreen(&mut self) {
+        let next = !self.fullscreen;
+        self.set_fullscreen(next);
+    }
     fn clipboard_progress(&self)->bool { unsafe{CLIPBOARD.pending()&&CLIPBOARD.view()!=sex_pdx::clipboard_client::View::Uncertain} }
     fn clear_selection(&mut self){
         self.selection.clear();self.selection_body=None;
@@ -240,11 +286,165 @@ impl Browser {
         if req.type_id!=0x202 || req.caller_pd!=3 || req.caller_task!=3 {return;}
         if let Some(scroll)=sex_pdx::app_scroll::Scroll::decode(req.arg0,req.arg1,req.arg2){self.scroll_input(scroll);}
     }
+    /// Dispatch an `x9://`, `xp://`, `live://`, `hash://blake3:`, or `cap://`
+    /// URI by parsing it through `x9_bridge`, building an `SXP9` frame carrying
+    /// an `SXUI` scene graph, validating it, emitting 32 B UIIR draw records,
+    /// and updating Kaleidoscope's active text batch.
+    fn dispatch_x9_uri(&mut self, uri: &[u8]) -> bool {
+        let Some(parsed) = x9_bridge::parse_x9_uri(uri) else {
+            return false;
+        };
+        let mut label_len = 0usize;
+        for (idx, &b) in uri.iter().take(128).enumerate() {
+            if b < 0x20 || b == 0x7F {
+                break;
+            }
+            label_len = idx + 1;
+        }
+        let label = core::str::from_utf8(&uri[..label_len]).unwrap_or("x9://");
+        let label_bytes = label.as_bytes();
+        let label_u32 = label_bytes.len() as u32;
+
+        // Build a valid 2-node SXUI scene graph (`Panel` root -> `Text` label).
+        const NODE_COUNT: usize = 2;
+        let sxui_hdr_and_nodes = x9_bridge::UI_HEADER_LEN + NODE_COUNT * x9_bridge::UI_NODE_LEN;
+        let sxui_len = sxui_hdr_and_nodes + label_bytes.len();
+        let mut sxui = [0u8; x9_bridge::UI_HEADER_LEN + NODE_COUNT * x9_bridge::UI_NODE_LEN + 128];
+        sxui[0..4].copy_from_slice(&x9_bridge::UI_MAGIC.to_le_bytes());
+        sxui[4] = x9_bridge::UI_VERSION;
+        sxui[6..8].copy_from_slice(&0u16.to_le_bytes());
+        sxui[8..12].copy_from_slice(&(NODE_COUNT as u32).to_le_bytes());
+        sxui[12..16].copy_from_slice(&label_u32.to_le_bytes());
+
+        // Node 0: StackV root (first_child = 1)
+        let n0 = x9_bridge::UI_HEADER_LEN;
+        sxui[n0] = x9_bridge::UiKind::StackV as u8;
+        sxui[n0 + 1] = x9_bridge::style::FILL | x9_bridge::style::BORDER;
+        sxui[n0 + 2..n0 + 4].copy_from_slice(&x9_bridge::NO_NODE.to_le_bytes());
+        sxui[n0 + 4..n0 + 6].copy_from_slice(&1u16.to_le_bytes());
+        sxui[n0 + 6..n0 + 8].copy_from_slice(&x9_bridge::NO_NODE.to_le_bytes());
+
+        // Node 1: Text child displaying the URI
+        let n1 = x9_bridge::UI_HEADER_LEN + x9_bridge::UI_NODE_LEN;
+        sxui[n1] = x9_bridge::UiKind::Text as u8;
+        sxui[n1 + 1] = x9_bridge::style::MONO;
+        sxui[n1 + 2..n1 + 4].copy_from_slice(&0u16.to_le_bytes());
+        sxui[n1 + 4..n1 + 6].copy_from_slice(&x9_bridge::NO_NODE.to_le_bytes());
+        sxui[n1 + 6..n1 + 8].copy_from_slice(&x9_bridge::NO_NODE.to_le_bytes());
+        sxui[n1 + 8..n1 + 12].copy_from_slice(&0u32.to_le_bytes());
+        sxui[n1 + 12..n1 + 16].copy_from_slice(&label_u32.to_le_bytes());
+        sxui[n1 + 28..n1 + 32].copy_from_slice(&1u32.to_le_bytes());
+
+        sxui[sxui_hdr_and_nodes..sxui_len].copy_from_slice(label_bytes);
+
+        // Wrap SXUI inside a 1-op SXP9 StreamData frame.
+        let padded_body = (sxui_len + 7) & !7;
+        let payload_len = x9_bridge::OP_HEADER_LEN + padded_body;
+        let frame_len = x9_bridge::FRAME_HEADER_LEN + payload_len;
+        let mut frame = [0u8; x9_bridge::FRAME_HEADER_LEN + x9_bridge::OP_HEADER_LEN + x9_bridge::UI_HEADER_LEN + NODE_COUNT * x9_bridge::UI_NODE_LEN + 128 + 8];
+        if frame_len > frame.len() {
+            return false;
+        }
+        let expected_pku = 1u32;
+        frame[0..4].copy_from_slice(&x9_bridge::SXP_MAGIC.to_le_bytes());
+        frame[4] = x9_bridge::SXP_VERSION;
+        frame[5] = 0;
+        frame[6..8].copy_from_slice(&1u16.to_le_bytes());
+        frame[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        frame[12..16].copy_from_slice(&expected_pku.to_le_bytes());
+        frame[16..24].copy_from_slice(&self.identity.surface_id.to_le_bytes());
+        frame[24..32].copy_from_slice(&(self.x9_uiir_seq + 1).to_le_bytes());
+
+        let op_off = x9_bridge::FRAME_HEADER_LEN;
+        frame[op_off] = x9_bridge::Opcode::StreamData as u8;
+        frame[op_off + 1] = 0;
+        frame[op_off + 2..op_off + 4].copy_from_slice(&0u16.to_le_bytes());
+        frame[op_off + 4..op_off + 8].copy_from_slice(&1u32.to_le_bytes());
+        frame[op_off + 8..op_off + 12].copy_from_slice(&(sxui_len as u32).to_le_bytes());
+        frame[op_off + 12..op_off + 16].copy_from_slice(&0u32.to_le_bytes());
+
+        let body_off = op_off + x9_bridge::OP_HEADER_LEN;
+        frame[body_off..body_off + sxui_len].copy_from_slice(&sxui[..sxui_len]);
+
+        let Some(uiir_count) = self.present_sxp9_sxui(&frame[..frame_len], expected_pku) else {
+            return false;
+        };
+        self.x9_scheme = Some(parsed.scheme);
+        sex_pdx::serial_record!(
+            "[browser.x9.uri] scheme={:?} authority_bytes={} path_bytes={} uiir={} text_bytes={}",
+            parsed.scheme,
+            parsed.authority.len(),
+            parsed.path.len(),
+            uiir_count,
+            self.x9_text_len
+        );
+        true
+    }
+    fn present_sxp9_sxui(&mut self, frame: &[u8], expected_pku: u32) -> Option<usize> {
+        let validated = x9_bridge::validate_sxp9_frame(frame, expected_pku)?;
+        for op in validated.ops() {
+            if op.body.len() >= x9_bridge::UI_HEADER_LEN {
+                let magic = u32::from_le_bytes([op.body[0], op.body[1], op.body[2], op.body[3]]);
+                if magic == x9_bridge::UI_MAGIC {
+                    let tree = x9_bridge::UiTreeView::parse_and_validate(op.body).ok()?;
+                    let vw = if self.import_viewport.0 > 0 {
+                        (self.import_viewport.0 as i32).clamp(1, x9_bridge::MAX_UIIR_VIEWPORT_W)
+                    } else {
+                        800
+                    };
+                    let vh = if self.import_viewport.1 > 0 {
+                        (self.import_viewport.1 as i32).clamp(1, x9_bridge::MAX_UIIR_VIEWPORT_H)
+                    } else {
+                        600
+                    };
+                    let draw_list = x9_bridge::layout_sxui_bounded(&tree, vw, vh);
+                    let uiir_out = unsafe { &mut *core::ptr::addr_of_mut!(X9_UIIR_BATCH) };
+                    let uiir_count = x9_bridge::emit_uiir_draw_commands(
+                        &draw_list,
+                        self.x9_uiir_epoch,
+                        self.x9_uiir_seq,
+                        vw,
+                        vh,
+                        uiir_out,
+                    );
+                    let text_out = unsafe { &mut *core::ptr::addr_of_mut!(X9_TEXT_BATCH) };
+                    let text_len = x9_bridge::render_sxui_to_text_batch(op.body, text_out)?;
+                    self.x9_active = true;
+                    self.x9_text_len = text_len;
+                    self.x9_uiir_len = uiir_count;
+                    self.x9_uiir_epoch = self.x9_uiir_epoch.wrapping_add(1);
+                    self.x9_uiir_seq = self.x9_uiir_seq.wrapping_add(uiir_count as u64);
+                    self.ui_dirty = true;
+                    sex_pdx::serial_record!(
+                        "[browser.x9.uiir] epoch={} seq={} cmds={} vw={} vh={}",
+                        self.x9_uiir_epoch,
+                        self.x9_uiir_seq,
+                        uiir_count,
+                        vw,
+                        vh
+                    );
+                    return Some(uiir_count);
+                }
+            }
+        }
+        None
+    }
     /// The web page takes its keys and wheel before the older reader sees them.
     fn web_key(&mut self,key:sex_pdx::app_key::Key)->bool{
         self.reader.long_text(self.web.shown);
         if key.control&&key.code==0x26{self.web.begin_edit();return true}
         if self.web.shown&&!key.control{
+            if self.web.editing&&key.code==0x1C{
+                let typed=self.web.typed();
+                let n=typed.len().min(256);
+                let mut uri_buf=[0u8;256];
+                uri_buf[..n].copy_from_slice(&typed[..n]);
+                if self.dispatch_x9_uri(&uri_buf[..n]){
+                    let _=self.web.key(0x01,false,sex_pdx::get_ticks());
+                    self.web.shown=false;
+                    return true
+                }
+            }
             if self.web.key(key.code,key.shift,sex_pdx::get_ticks()){return true}
             let movement=match key.code{0x67=>Some(document_reader::Move::Up),0x6C=>Some(document_reader::Move::Down),0x68=>Some(document_reader::Move::PageUp),0x6D=>Some(document_reader::Move::PageDown),0x66=>Some(document_reader::Move::Home),0x6B=>Some(document_reader::Move::End),_=>None};
             if let Some(movement)=movement{let body=self.web.text();if self.reader.navigate(body,movement){self.ui_dirty=true;}}
@@ -418,6 +618,7 @@ impl Browser {
         self.reading=false;self.reading_https=false;self.reader.clear();
         self.https_panel=next==Intent::TlsDns&&document;self.page_html=false;self.page_path=None;*self.page_links=[(0,0);16];self.page_depth=0;self.peer_panel=next==Intent::TlsDns&&!document;
         self.tls_panel=next==Intent::TlsPrepare;self.clock_panel=next==Intent::Clock;
+        self.x9_active=false;self.x9_text_len=0;self.x9_uiir_len=0;
         if self.https_panel{self.https_progress_logged=0;}
         sex_pdx::serial_record!("[browser.command.queued] kind={:?} document={} retained=1 accepted_replay=0",next,document as u8);
         self.resources("command",true);true
@@ -477,6 +678,7 @@ impl Browser {
         let Ok(code)=u8::try_from(raw)else{return;};
         if self.find_key(code){return;}
         if self.ui_failed{self.ui_failed=false;self.ui_retries=0;self.ui_dirty=true;}
+        if code==0x01&&self.x9_active{self.x9_active=false;self.x9_text_len=0;self.x9_uiir_len=0;self.ui_dirty=true;return;}
         if self.import_editor.active{
             match self.import_editor.key(code){import_view::Key::Submit=>self.submit_import(),import_view::Key::Cancel=>{self.import_status=import_view::Status::Cancelled;self.dismiss_import(true);},_=>{}}
             return;
@@ -699,7 +901,7 @@ impl Browser {
             importer:document_import::Client::new(),import_source:None,import_editor:import_view::Editor::new(),import_status:import_view::Status::NoDocument,import_panel:false,import_ticket:0,import_viewport:(0,0),workspace:sex_pdx::document_view::WorkspaceRefresh::new(identity.target_pd,identity.task_id),files_pending:false,
             live_text,live_len,probe:network_probe::Probe::new(),probe_view:network_probe::View::Pending,
             dns:dns_probe::Client::new(),dns_view:dns_probe::View::Idle,seed:entropy_probe::Client::new(),seed_view:entropy_probe::View::Idle,clock:clock_probe::Client::new(),clock_view:clock_probe::View::Idle,clock_panel:false,trust:trust_probe::Client::new(),trust_view:trust_probe::View::Idle,tls:tls_probe::Probe::new(),tls_view:tls_probe::View::Idle,tls_panel:false,exchange:{let mut e=tls_exchange::Client::new();e.set_page_text(page_text);e},peer_view:tls_exchange::View::Idle,peer_panel:false,peer_generation:0,peer_sequence:0,peer_ticket_logged:0,http:http_probe::Client::new(),http_view:http_probe::View::Idle,
-            intent:None,app_turn:0,resources_last:None,navigation:http_navigation::Navigation::new(),preview,ui:unsafe{let ui=&mut *core::ptr::addr_of_mut!(BROWSER_UI);ui.bind_atomic(surface);if let Ok(region)=sex_pdx::text_region_client(){ui.use_region(region);}ui},ui_last:unsafe{&mut *core::ptr::addr_of_mut!(BROWSER_UI_LAST)},ui_last_len:0,ui_metadata:None,ui_dirty:true,ui_failed:false,ui_retries:0 }
+            intent:None,app_turn:0,resources_last:None,navigation:http_navigation::Navigation::new(),preview,ui:unsafe{let ui=&mut *core::ptr::addr_of_mut!(BROWSER_UI);ui.bind_atomic(surface);if let Ok(region)=sex_pdx::text_region_client(){ui.use_region(region);}ui},ui_last:unsafe{&mut *core::ptr::addr_of_mut!(BROWSER_UI_LAST)},ui_last_len:0,ui_metadata:None,ui_dirty:true,ui_failed:false,ui_retries:0,fullscreen:false,x9_active:false,x9_text_len:0,x9_uiir_len:0,x9_uiir_epoch:0,x9_uiir_seq:0,x9_scheme:None }
 
     }
 
@@ -738,6 +940,7 @@ impl Browser {
                 sex_pdx::serial_record!("[browser.asset.closed] pending={} terminal=1 owned_storage=erased",asset_pending as u8);
                 unsafe{CLIPBOARD.close();}self.selection.clear();self.selection_body=None;self.ui_last_selection=(0,0);
                 sex_pdx::serial_record!("[browser.clipboard.closed] target={} task={} owned_scratch=erased terminal=1",self.identity.target_pd,self.identity.task_id);
+                if self.fullscreen { self.set_fullscreen(false); }
                 self.navigation.cancel();self.http.cancel();self.reader.clear();self.reading=false;self.ui.cancel();self.ui_last.fill(0);self.ui_metadata=None;self.intent=None;self.resources("close",true);sex_pdx::task_finish(0);
             }
             if req.type_id==sex_pdx::document_view::OP{
@@ -804,7 +1007,18 @@ impl Browser {
             }
             if sex_pdx::clipboard::response_opcode(req.type_id){unsafe{CLIPBOARD.receive(sex_pdx::clipboard::Subject{pd:req.caller_pd,task:req.caller_task},req.type_id,[req.arg0,req.arg1,req.arg2],sex_pdx::get_ticks());}}
             if req.type_id==0x202&&req.caller_pd==3&&req.caller_task==3{
-                if let Some(key)=sex_pdx::app_key::Key::decode(req.arg0,req.arg1,req.arg2){if !self.web_key(key){self.key_input(key);}}
+                if let Some(key)=sex_pdx::app_key::Key::decode(req.arg0,req.arg1,req.arg2){
+                    if !key.control && key.code == 0x57 {
+                        self.toggle_fullscreen();
+                    } else if !key.control && key.code == 0x01 && self.fullscreen
+                        && !self.web.editing && self.find.is_none() && !self.import_editor.active
+                        && !unsafe { CLIPBOARD.pending() }
+                    {
+                        self.set_fullscreen(false);
+                    } else if !self.web_key(key) {
+                        self.key_input(key);
+                    }
+                }
             }
             if !self.web_wheel(&req){self.receive_wheel(&req);}
 
@@ -922,7 +1136,7 @@ impl Browser {
             Err(())=>{self.asset_status=asset_view::Status::Invalid;sex_pdx::serial_record!("[browser.asset.rejected] reason=invalid_qoi effects=0 owned_storage=erased");},_=>{},
         }
         if self.asset_panel&&self.asset_presentation.can_queue(self.viewport_sequence)&&!self.image.pixels().is_empty()&&!self.bitmap.pending()&&!self.asset_fenced{
-            if let Some(g)=asset_view::geometry(self.import_viewport.0,self.import_viewport.1,self.image.width,self.image.height,self.asset_presentation.mode()){
+            if let Some(g)=asset_view::geometry_in(self.import_viewport.0,self.import_viewport.1,self.image.width,self.image.height,self.asset_presentation.mode(),self.fullscreen){
                     if let Ok(sequence)=self.bitmap.queue(self.image.pixels(),g,bitmap_delivery::Metadata{viewport:self.viewport_sequence,source:self.image.ticket as u64}){
                         if self.asset_presentation.expect(g,self.viewport_sequence,self.image.ticket,sequence,sex_pdx::bitmap_batch::hash(self.image.pixels())){
                             self.asset_status=asset_view::Status::Sending;
@@ -964,16 +1178,21 @@ impl Browser {
         let mut reader_layout=None;
         let mut tls_layout=None;
         self.reader.long_text(self.web.shown);
+        self.reader.set_fullscreen(self.fullscreen && !self.web.editing);
         let composed=if self.web.shown{
             let mut banner=[0u8;120];let mut at=0;
-            let parts:[&[u8];3]=if self.web.editing{[b"Address: ",self.web.typed(),b"_"]}else if !self.web.message().is_empty(){[self.web.message(),b"",b""]}else{[b"Ctrl+L address  number+Enter link  Backspace back  Esc close",b"",b""]};
+            let parts:[&[u8];3]=if self.web.editing{[b"Address: ",self.web.typed(),b"_"]}else if !self.web.message().is_empty(){[self.web.message(),b"",b""]}else{[b"Ctrl+L address  number+Enter link  Backspace back  F11 fullscreen  Esc close",b"",b""]};
             for part in parts{let n=part.len().min(banner.len()-at);banner[at..at+n].copy_from_slice(&part[..n]);at+=n;}
             let url=self.web.url();let url=&url[..url.len().min(100)];
             let f=self.reader.render_web(self.web.text(),url,&banner[..at]);
             Some((browser_view::Text{bytes:f.bytes,len:f.len},text_delivery::Metadata{count:self.web.text().len(),first:f.first,rows:f.body_rows,selected:(1<<25)|(self.web.busy()as u64)}))
         }else if self.asset_panel{
-            let f=asset_view::render_titled(self.import_viewport.0,self.import_viewport.1,self.asset_status,self.asset_presentation.mode(),self.image.width,self.image.height,if self.asset_png{b"PNG / controlled HTTPS lab root"}else{b"QOI / controlled HTTPS lab root"});
-            Some((browser_view::Text::small(&f.bytes,f.len),text_delivery::Metadata{count:self.asset_presentation.generation()as usize,first:self.viewport_sequence as usize,rows:f.rows,selected:(1<<20)|((self.asset_status as u64)<<21)}))
+            if self.fullscreen {
+                Some((browser_view::Text::small(&[],0),text_delivery::Metadata{count:self.asset_presentation.generation()as usize,first:self.viewport_sequence as usize,rows:0,selected:(1<<20)|((self.asset_status as u64)<<21)}))
+            } else {
+                let f=asset_view::render_titled(self.import_viewport.0,self.import_viewport.1,self.asset_status,self.asset_presentation.mode(),self.image.width,self.image.height,if self.asset_png{b"PNG / controlled HTTPS lab root"}else{b"QOI / controlled HTTPS lab root"});
+                Some((browser_view::Text::small(&f.bytes,f.len),text_delivery::Metadata{count:self.asset_presentation.generation()as usize,first:self.viewport_sequence as usize,rows:f.rows,selected:(1<<20)|((self.asset_status as u64)<<21)}))
+            }
         }else if self.import_panel{
             let f=import_view::render(self.import_viewport.0,self.import_viewport.1,self.import_status,self.import_editor.as_bytes());
             let metadata=text_delivery::Metadata{count:public_fingerprint(&f.bytes[..f.len])as usize,first:self.viewport_sequence as usize,rows:f.rows,selected:1024|((self.import_status as u64)<<11)};
@@ -999,6 +1218,16 @@ impl Browser {
                 tls_layout=Some(self.import_viewport);
                 (browser_view::Text::small(&f.bytes,f.len),metadata)
             })
+        }else if self.x9_active&&self.x9_text_len>0{
+            let bytes=unsafe{&*core::ptr::addr_of!(X9_TEXT_BATCH)};
+            let len=self.x9_text_len.min(bytes.len());
+            let metadata=text_delivery::Metadata{
+                count:self.x9_uiir_len,
+                first:self.viewport_sequence as usize,
+                rows:self.x9_uiir_len.max(1),
+                selected:(1<<23)|self.x9_scheme.map_or(0,|s|s as u64+1),
+            };
+            Some((browser_view::Text::small(&bytes[..len],len),metadata))
         }else{browser_view::compose(self.preview.as_bytes(),self.probe.view(),self.dns.view(),self.http.view(),self.http.preview()).and_then(|text|{
             if self.https_panel{browser_view::with_https(text,https_label(self.https_view,self.exchange.failure(),self.exchange.http_failure()))}
             else if self.peer_panel{browser_view::with_peer(text,peer_label(self.peer_view))}
@@ -1006,7 +1235,7 @@ impl Browser {
             else{browser_view::with_seed(text,seed_label(self.seed_view))}
         }).map(|text|(text,text_delivery::Metadata{count:if matches!(self.http.view(),http_probe::View::Ready){self.http.body_length()}else{0},first:0,rows:0,selected:http_view_code(self.http.view())}))};
         if let Some((mut text,metadata))=composed{
-            if reader_layout.is_some(){
+            if reader_layout.is_some() && !self.fullscreen {
                 let view=self.clipboard_view;
                 let mut find_label=[0u8;FIND_MAX+24];
                 let label:&[u8]=if let Some((q,n))=self.find{
@@ -1101,6 +1330,8 @@ fn find_char(code:u8)->Option<u8>{
 const _: () = assert!(document_reader::CAPACITY == sex_pdx::text_batch::CAPACITY);
 static mut BROWSER_UI: text_delivery::Outbox = text_delivery::Outbox::new(0);
 static mut BROWSER_UI_LAST: [u8; sex_pdx::text_batch::CAPACITY] = [0; sex_pdx::text_batch::CAPACITY];
+static mut X9_TEXT_BATCH: [u8; 512] = [0; 512];
+static mut X9_UIIR_BATCH: [x9_bridge::UiirDrawRecord; x9_bridge::MAX_DRAW_CMDS] = [x9_bridge::UiirDrawRecord::EMPTY; x9_bridge::MAX_DRAW_CMDS];
 static mut BROWSER: core::mem::MaybeUninit<Browser> = core::mem::MaybeUninit::uninit();
 struct App;
 impl SexApp for App {

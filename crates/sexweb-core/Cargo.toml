@@ -1,0 +1,11 @@
+[package]
+name = "sexweb-core"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+sxp-ns = { git = "https://github.com/xirtus/x9", rev = "a50f75ae7755ea3c459429c7b0dc789a4c6e0aae" }
+sxp-wire = { git = "https://github.com/xirtus/x9", rev = "a50f75ae7755ea3c459429c7b0dc789a4c6e0aae" }
+sxp-cap = { git = "https://github.com/xirtus/x9", rev = "a50f75ae7755ea3c459429c7b0dc789a4c6e0aae" }
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }

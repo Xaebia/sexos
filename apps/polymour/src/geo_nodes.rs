@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Procedural Geometry Nodes DAG evaluator for Polyamour.
+//! Procedural Geometry Nodes DAG evaluator for Polymour.
 //!
 //! Pure-Rust, deterministic, zero-dependency procedural 3D modeling graph
 //! modeled after Blender Geometry Nodes. Supports:

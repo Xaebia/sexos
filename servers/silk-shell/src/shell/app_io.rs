@@ -131,7 +131,12 @@ pub(crate) unsafe fn program_resize_flush() {
     for entry in pending.iter_mut() {
         let Some((sid, w, h)) = *entry else { continue };
         let Some(destination) = program_participant(sid) else { *entry = None; continue };
-        let (aw, ah) = sex_pdx::pixel_region::area_scaled(w,h,sex_pdx::desktop_style::ui_scale());
+        let is_fs = frame_for_surface(sid).is_some_and(|fid| frame_is_fullscreen(fid));
+        let (aw, ah) = if is_fs {
+            (w, h)
+        } else {
+            sex_pdx::pixel_region::area_scaled(w,h,sex_pdx::desktop_style::ui_scale())
+        };
         let input = app_input::Input::Resize(sex_pdx::pixel_region::resize_wire(aw, ah));
         if APP_INPUT.push_resize(app_input::Item { destination, input }) { *entry = None; }
     }

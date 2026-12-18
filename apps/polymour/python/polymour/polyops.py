@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""polyops: how the Python API talks to Polyamour.
+"""polyops: how the Python API talks to Polymour.
 
 Every read and write of `bpy` is a polyops command (the language of
 crates/sex-3d/src/script.rs, described in
-docs/handoff/POLYAMOUR_PYTHON_2026_11_14.md). Two channels carry them:
+docs/handoff/POLYMOUR_PYTHON_2026_11_14.md). Two channels carry them:
 
-* LiveChannel: Polyamour started this Python as its kernel
-  (polyamour/kernel.py). Each command is a request `@N command ...` on the
+* LiveChannel: Polymour started this Python as its kernel
+  (polymour/kernel.py). Each command is a request `@N command ...` on the
   kernel's protocol stream and waits for `@N ok ...` / `@N err MESSAGE`, so a
   script reads back what it just did. Reads (`dump_object`, ...) answer JSON
   and are cached until the next write.
 * BatchChannel: a plain `python script.py` (or a system with no pipes between
-  programs): commands are written to POLYAMOUR_OPS or standard output and
-  applied by Polyamour when the script ends. Reads are answered from a
+  programs): commands are written to POLYMOUR_OPS or standard output and
+  applied by Polymour when the script ends. Reads are answered from a
   snapshot of the scene taken before the run (run_batch), or refused.
 
 The module also knows the lexical rules (quoting, numbers, lists, base64
@@ -224,7 +224,7 @@ QUERIES = frozenset((
 
 
 class PolyopsError(RuntimeError):
-    """Polyamour refused a request (the message says why)."""
+    """Polymour refused a request (the message says why)."""
 
 
 def _line(command, args, opts):
@@ -248,7 +248,7 @@ def _parse_reply(rest):
 
 
 class LiveChannel:
-    """Request/reply with a running Polyamour over a pair of line streams."""
+    """Request/reply with a running Polymour over a pair of line streams."""
 
     live = True
 
@@ -272,7 +272,7 @@ class LiveChannel:
     def read_line(self):
         line = self._r.readline()
         if not line:
-            raise SystemExit('Polyamour closed the channel')
+            raise SystemExit('Polymour closed the channel')
         return line.rstrip('\r\n')
 
     def flush(self):
@@ -294,7 +294,7 @@ class LiveChannel:
 
     def request(self, command, *args, **opts):
         """Send one polyops command and wait for its reply: a JSON value or a
-        list of token texts. Raises PolyopsError when Polyamour refuses it."""
+        list of token texts. Raises PolyopsError when Polymour refuses it."""
         line = _line(command, args, opts)
         query = command in QUERIES
         if query and line in self._cache:
@@ -339,7 +339,7 @@ CREATING = frozenset((
 
 
 class BatchChannel:
-    """One-way: commands are written to a stream that Polyamour applies after
+    """One-way: commands are written to a stream that Polymour applies after
     the script ends (for systems without pipes between programs). Nothing can
     be read back, so reading scene data raises a clear error."""
 
@@ -348,7 +348,7 @@ class BatchChannel:
     def __init__(self, out=None, path=None, snapshot=None):
         self._out = out
         self._path = path
-        # Replies to reads, as Polyamour gave them before the run started:
+        # Replies to reads, as Polymour gave them before the run started:
         # {(command, arg, ...): reply} (see run_batch).
         self._snapshot = snapshot or {}
         self.generation = 0
@@ -359,7 +359,7 @@ class BatchChannel:
         self.requests = 0
 
     def _open(self):
-        path = self._path or os.environ.get('POLYAMOUR_OPS')
+        path = self._path or os.environ.get('POLYMOUR_OPS')
         if path:
             self._out = open(path, 'w', encoding='utf-8', newline='\n')
         else:
@@ -400,7 +400,7 @@ class BatchChannel:
             if key in self._snapshot:
                 return self._snapshot[key]
             raise PolyopsError(
-                "reading '%s' needs a live Polyamour; this Python was started without one "
+                "reading '%s' needs a live Polymour; this Python was started without one "
                 "(scripts that only create and change things still work, and read the "
                 "scene as it was when they started)" % command)
         if self._closed:
@@ -447,7 +447,7 @@ channel = None
 def run_batch(ops, snapshot, script, args=()):
     """Run `script` on the batch channel: commands to the file `ops`, reads
     from the JSON `snapshot` ([[request tokens], reply] pairs written by
-    Polyamour before the run). Everything comes as arguments, since a SexOS
+    Polymour before the run). Everything comes as arguments, since a SexOS
     program has no environment. An uncaught exception ends the stream with
     `abort "line N: Kind: message"`, N being the script's line."""
     global channel
@@ -463,7 +463,7 @@ def run_batch(ops, snapshot, script, args=()):
             pass
     channel = BatchChannel(path=ops, snapshot=snap)
     # What the script prints rides in the command file as comment lines, so
-    # it reaches Polyamour where programs have no pipes (SexOS).
+    # it reaches Polymour where programs have no pipes (SexOS).
     out, err = sys.stdout, sys.stderr
     sys.stdout = _BatchPrinter(channel, '#>')
     sys.stderr = _BatchPrinter(channel, '#!')

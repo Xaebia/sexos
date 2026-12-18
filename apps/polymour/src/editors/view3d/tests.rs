@@ -342,10 +342,10 @@ fn half_resolution_while_navigating() {
     assert_eq!((rv.w as i32, rv.h as i32), (full.w, full.h), "full resolution once the view stops");
 }
 
-/// Writes screenshots of a few states when POLYAMOUR_SHOTS names a folder.
+/// Writes screenshots of a few states when POLYMOUR_SHOTS names a folder.
 #[test]
 fn screenshots_on_request() {
-    let Ok(dir) = std::env::var("POLYAMOUR_SHOTS") else { return };
+    let Ok(dir) = std::env::var("POLYMOUR_SHOTS") else { return };
     let save = |app: &App, name: &str| {
         let f = std::fs::File::create(format!("{dir}/{name}.png")).unwrap();
         let mut enc = png::Encoder::new(std::io::BufWriter::new(f), app.painter.width as u32, app.painter.height as u32);

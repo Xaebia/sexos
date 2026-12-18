@@ -267,6 +267,8 @@ pub enum PedalMode {
     GermaniumFuzz = 3,
     KlonCentaur = 4,
     BigMuffPi = 5,
+    /// Dual-LED shunt clipper + LM308 slew-limiting + passive reverse-log filter (Turbo RAT style).
+    TurboRatLed = 6,
 }
 
 const PEDAL_CONTROLS: [ControlSpec; 6] = [
@@ -351,7 +353,7 @@ impl DiodeParams {
                 c_p: 1.8e-9,
             },
             // 5: Big Muff Pi (uses 4-stage cascaded BJT soft-clipping in process())
-            _ => Self {
+            5 => Self {
                 r_is_pos: 2.5e-5,
                 r_is_neg: 2.5e-5,
                 inv_nvt_pos: 1.0 / 0.045,
@@ -360,6 +362,17 @@ impl DiodeParams {
                 out_makeup: 1.35,
                 r_s: 10_000.0,
                 c_p: 2.2e-9,
+            },
+            // 6: Turbo RAT LED (red LED shunt clipper: higher Vf ~1.7 V, punchy headroom)
+            _ => Self {
+                r_is_pos: 1.5e-6,
+                r_is_neg: 1.5e-6,
+                inv_nvt_pos: 1.0 / 0.095,
+                inv_nvt_neg: 1.0 / 0.095,
+                clean_blend: 0.0,
+                out_makeup: 1.25,
+                r_s: 4_700.0,
+                c_p: 4.7e-9,
             },
         }
     }
@@ -689,9 +702,9 @@ impl PedalDrive {
         p
     }
 
-    /// Select pedal mode directly (`0..=5`, including Mode 4 Klon Centaur & Mode 5 Big Muff Pi).
+    /// Select pedal mode directly (`0..=6`, including Mode 4 Klon, Mode 5 Big Muff Pi, Mode 6 Turbo RAT LED).
     pub fn set_mode(&mut self, mode: usize) {
-        self.mode = mode.min(5);
+        self.mode = mode.min(6);
         self.mode_norm = (self.mode as f32 / 3.0).clamp(0.0, 1.0);
         self.update_filters();
     }
@@ -718,8 +731,8 @@ impl PedalDrive {
             // Tone stage: fixed 723 Hz pole (1k / 0.22 uF) with the treble pot setting how much
             // of the top end is blended back (a shelf, applied in process()); output ~7 kHz.
             1 => (25.0, 720.0, 0.7, 0.0, 723.0, 7_000.0),
-            // RAT "Filter": 1.5k + 100k audio pot with 3.3 nF -> 475 Hz .. 32 kHz, reversed knob
-            2 => {
+            // RAT / Turbo RAT "Filter": 1.5k + 100k audio pot with 3.3 nF -> 475 Hz .. 32 kHz, reversed knob
+            2 | 6 => {
                 let r = 1500.0 + 100_000.0 * audio_taper(1.0 - t);
                 let fc = 1.0 / (2.0 * core::f32::consts::PI * r * 3.3e-9);
                 (20.0, 1000.0, 0.7, 0.0, fc, 16_000.0)
@@ -760,8 +773,8 @@ impl PedalDrive {
                     c.g_lp.set(1.0 / (2.0 * core::f32::consts::PI * rf * 51e-12), osr);
                 }
             }
-            2 => {
-                // RAT: 47R+2.2uF (1.54 kHz) and 560R+4.7uF (60 Hz) legs; LM308 GBW ~0.7 MHz
+            2 | 6 => {
+                // RAT / Turbo RAT: 47R+2.2uF (1.54 kHz) and 560R+4.7uF (60 Hz) legs; LM308 GBW ~0.7 MHz
                 let rd = 100_000.0 * dt;
                 let a_mid = 1.0 + rd / 560.0 + 0.5 * rd / 47.0;
                 for c in &mut self.ch {
@@ -968,9 +981,9 @@ impl VoltEffect for PedalDrive {
                         prev_f = f;
                         (x + v_aa) * 1.6
                     }
-                    2 => {
-                        // RAT: frequency-dependent gain legs, GBW-limited op-amp, rail clip,
-                        // then hard 1N914 clipping to ground
+                    2 | 6 => {
+                        // RAT / Turbo RAT: frequency-dependent gain legs, GBW-limited op-amp, rail clip,
+                        // then hard 1N914 (mode 2) or red LED (mode 6) clipping to ground
                         let rd = 100_000.0 * dt;
                         let i_leg = g_hp1.hp(x) / 47.0 + g_hp2.hp(x) / 560.0;
                         let u = x + rd * i_leg;
@@ -2125,5 +2138,20 @@ mod tests {
             hf_lift_full_db > 3.0 && hf_lift_def_db > 0.9,
             "SpeakerImpedance should lift HF voice-coil inductance > 1.8 kHz: full={hf_lift_full_db:.2} dB, default={hf_lift_def_db:.2} dB"
         );
+    }
+
+    #[test]
+    fn turbo_rat_led_mode_produces_finite_harmonic_crunch() {
+        let mut pedal = PedalDrive::new(48_000.0);
+        pedal.set_pedal_mode(PedalMode::TurboRatLed);
+        pedal.set_control("drive", 0.7);
+        pedal.set_control("tone", 0.6);
+        let mut l: Vec<f32> = (0..1024)
+            .map(|i| 0.35 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut r = l.clone();
+        pedal.process(&mut l, &mut r);
+        assert!(l.iter().all(|x| x.is_finite()));
+        assert!(l[256..].iter().any(|x| x.abs() > 0.05));
     }
 }

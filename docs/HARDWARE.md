@@ -9,7 +9,7 @@ What SexOS drives today, device by device, and what real machines have shown. Tw
 
 Any device not named below falls under the class rules at the end. To add a device, add its row to `crates/sex-hwdb`; to write its driver, start from the driver SDK (`docs/sdk/DRIVER_SDK.md`).
 
-82 named devices, 50 of them working on master. 0 real machines reported.
+97 named devices, 61 of them working on master. 1 real machine reported.
 
 ## Support levels
 
@@ -24,12 +24,17 @@ Any device not named below falls under the class rules at the end. To add a devi
 
 ## Real machines
 
-No real-machine report yet. The first will come from the Alienware x17 R1 (`docs/handoff/X17_BARE_METAL_RUNBOOK_2026_11_18.md`).
+| Machine | Newest report | Checks that work | Failed | Not answered |
+|---|---|---|---|---|
+| x17r1 | `hw-reports/x17r1/2026-11-23-x17-report.txt` | 8 | 2 | 9 |
 
 ## Storage (`sexdrive`)
 
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
+| ASMedia ASM1061/1062 SATA AHCI | `1b21:0612` | driven |  |
+| ASMedia ASM1166 6-port SATA AHCI | `1b21:1166` | driven |  |
+| Intel Alder Lake-N / Twin Lake SDHCI eMMC 5.1 | `8086:54c4` | in_progress |  |
 | Intel ICH9 SATA AHCI (QEMU) | `8086:2922` | driven |  |
 | Intel Volume Management Device (Alder Lake, RST RAID) | `8086:467f` | planned |  |
 | Intel Volume Management Device (Arrow Lake, RST RAID) | `8086:ad0b` | planned |  |
@@ -45,21 +50,26 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Samsung NVMe SSD (980) | `144d:a809` | driven |  |
 | Samsung NVMe SSD (Samsung PM9C1a) | `144d:a80d` | driven |  |
 | Western Digital NVMe SSD (PC SN730/SN750) | `15b7:5006` | driven |  |
-| virtio block device | `1af4:1001` | planned |  |
-| virtio block device | `1af4:1042` | planned |  |
+| virtio block device | `1af4:1001` | driven |  |
+| virtio block device | `1af4:1042` | driven |  |
 
 ## Graphics and display (`sexdisplay`)
 
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
 | AMD/ATI Radeon 8060S / 8050S (Strix Halo, RDNA 3.5) | `1002:1586` | firmware |  |
+| Intel Iris Xe / UHD Graphics (Alder Lake-U) | `8086:46a6` | firmware |  |
+| Intel Iris Xe / UHD Graphics (Alder Lake-U) | `8086:46a8` | firmware |  |
+| Intel Iris Xe / UHD Graphics (Alder Lake-U) | `8086:46b3` | firmware |  |
 | Intel Iris Xe Graphics (Tiger Lake GT2) | `8086:9a49` | firmware |  |
-| Intel UHD Graphics (Tiger Lake-H GT1) | `8086:9a60` | firmware |  |
+| Intel UHD Graphics (Alder Lake-N / Twin Lake N150) | `8086:46d1` | firmware |  |
+| Intel UHD Graphics (Alder Lake-N / Twin Lake N150) | `8086:46d4` | firmware |  |
+| Intel UHD Graphics (Tiger Lake-H GT1) | `8086:9a60` | firmware | x17r1: not checked |
 | Intel UHD Graphics (Tiger Lake-H) | `8086:9a68` | firmware |  |
 | NVIDIA GeForce RTX 3060 Laptop (GA106) | `10de:2520` | firmware |  |
 | NVIDIA GeForce RTX 3060 Laptop (GA106) | `10de:2560` | firmware |  |
 | NVIDIA GeForce RTX 3070 Laptop (GA104) | `10de:249d` | firmware |  |
-| NVIDIA GeForce RTX 3070 Laptop (GA104) | `10de:24dd` | firmware |  |
+| NVIDIA GeForce RTX 3070 Laptop (GA104) | `10de:24dd` | firmware | x17r1: works |
 | NVIDIA GeForce RTX 3080 (GA102) | `10de:2206` | firmware |  |
 | NVIDIA GeForce RTX 3080 Laptop (GA104) | `10de:249c` | firmware |  |
 | NVIDIA GeForce RTX 3080 Laptop (GA104) | `10de:24dc` | firmware |  |
@@ -73,6 +83,10 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
+| Aquantia AQC107 10GbE | `1d6a:07b1` | planned |  |
+| Aquantia AQC107 10GbE | `1d6a:87b1` | planned |  |
+| Aquantia AQC113 10GbE | `1d6a:04c0` | planned |  |
+| Aquantia AQC113 10GbE | `1d6a:94c0` | planned |  |
 | Intel 82540EM Gigabit (e1000) | `8086:100e` | driven |  |
 | Intel 82574L Gigabit (e1000e) | `8086:10d3` | driven |  |
 | Intel 82576 Gigabit (igb) | `8086:10c9` | driven |  |
@@ -82,18 +96,18 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Intel Wi-Fi 6 AX200 / Killer AX1650x | `8086:2723` | in_progress |  |
 | Intel Wi-Fi 6 AX201 (Tiger Lake CNVi) | `8086:a0f0` | in_progress |  |
 | Intel Wi-Fi 6 AX201 (Tiger Lake-H CNVi) / Killer AX1650i | `8086:43f0` | in_progress |  |
-| Intel Wi-Fi 6E AX210 / Killer AX1675x | `8086:2725` | in_progress |  |
+| Intel Wi-Fi 6E AX210 / Killer AX1675x | `8086:2725` | in_progress | x17r1: not checked |
 | Intel Wi-Fi 6E AX211 (Alder Lake CNVi) / Killer AX1675i | `8086:51f0` | in_progress |  |
 | Intel Wi-Fi 6E AX211 (Alder Lake CNVi) / Killer AX1675i | `8086:51f1` | in_progress |  |
 | Intel Wi-Fi 6E AX211 (Alder Lake-S CNVi) | `8086:7af0` | in_progress |  |
 | Intel Wi-Fi 7 BE200 | `8086:272b` | planned |  |
-| Realtek Killer E3000/E3100G 2.5GbE (RTL8125 family) | `10ec:3000` | driven |  |
+| Realtek Killer E3000/E3100G 2.5GbE (RTL8125 family) | `10ec:3000` | driven | x17r1: not checked |
 | Realtek RTL8111/8168 Gigabit | `10ec:8168` | driven |  |
 | Realtek RTL8125 2.5GbE | `10ec:8125` | driven |  |
 | Realtek RTL8139 Fast Ethernet | `10ec:8139` | none |  |
 | Realtek Realtek RTL8852CE Wi-Fi 6E | `10ec:c852` | planned |  |
 | virtio network device | `1af4:1041` | driven |  |
-| virtio network device (legacy) | `1af4:1000` | planned |  |
+| virtio network device (transitional) | `1af4:1000` | driven |  |
 
 ## Sound (`sexbell`)
 
@@ -102,10 +116,10 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | AMD AMD Audio Coprocessor (ACP, built-in mics) | `1022:15e2` | planned |  |
 | AMD/ATI Radeon HD Audio (HDMI/DP, Strix Halo) | `1002:1640` | planned |  |
 | Intel ICH9 HD Audio (QEMU) | `8086:293e` | driven |  |
-| Intel Tiger Lake-H HD Audio (cAVS) | `8086:43c8` | driven |  |
+| Intel Tiger Lake-H HD Audio (cAVS) | `8086:43c8` | driven | x17r1: not checked |
 | Intel Tiger Lake-LP HD Audio (cAVS) | `8086:a0c8` | driven |  |
 | NVIDIA GA102 HD Audio (HDMI/DP) | `10de:1aef` | planned |  |
-| NVIDIA GA104 HD Audio (HDMI/DP) | `10de:228b` | planned |  |
+| NVIDIA GA104 HD Audio (HDMI/DP) | `10de:228b` | planned | x17r1: not checked |
 | NVIDIA GA106 HD Audio (HDMI/DP) | `10de:228e` | planned |  |
 | virtio sound device | `1af4:1059` | driven |  |
 
@@ -114,13 +128,15 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
 | AMD AMD USB 3.x xHCI (Strix Halo) | `1022:1587` | driven |  |
+| Intel Alder Lake-U Thunderbolt 4 NHI | `8086:463e` | in_progress |  |
+| Intel Alder Lake-U Thunderbolt 4 NHI | `8086:466d` | in_progress |  |
 | Intel Maple Ridge Thunderbolt 4 NHI | `8086:1137` | planned |  |
 | Intel Tiger Lake Thunderbolt 4 NHI | `8086:9a1b` | in_progress |  |
 | Intel Tiger Lake Thunderbolt 4 NHI | `8086:9a1d` | in_progress |  |
 | Intel Tiger Lake Thunderbolt 4 USB xHCI | `8086:9a13` | driven |  |
-| Intel Tiger Lake-H Thunderbolt 4 NHI | `8086:9a1f` | in_progress |  |
+| Intel Tiger Lake-H Thunderbolt 4 NHI | `8086:9a1f` | in_progress | x17r1: works |
 | Intel Tiger Lake-H Thunderbolt 4 NHI | `8086:9a21` | in_progress |  |
-| Intel Tiger Lake-H USB 3.2 xHCI | `8086:43ed` | driven |  |
+| Intel Tiger Lake-H USB 3.2 xHCI | `8086:43ed` | driven | x17r1: works |
 | Intel Tiger Lake-LP USB 3.2 xHCI | `8086:a0ed` | driven |  |
 | NEC/Renesas uPD720200 xHCI (QEMU nec-usb-xhci) | `1033:0194` | driven |  |
 | QEMU xHCI controller (QEMU) | `1b36:000d` | driven |  |
@@ -142,16 +158,41 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
 | AMD AMD Platform Security Processor (CCP/ASP) | `1022:17e0` | platform |  |
+| ASMedia ASM2824 PCIe 3.0 Switch | `1b21:2824` | platform |  |
 | Intel ICH9 LPC bridge (QEMU) | `8086:2918` | platform |  |
 | Intel ICH9 SMBus (QEMU) | `8086:2930` | platform |  |
 | Intel Q35 host bridge (QEMU) | `8086:29c0` | platform |  |
-| Intel Tiger Lake-H SPI Flash | `8086:43a4` | platform |  |
+| Intel Tiger Lake-H SPI Flash | `8086:43a4` | platform | x17r1: not checked |
 
 ## Other (`none`)
 
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
 | AMD AMD XDNA 2 NPU | `1022:17f0` | planned |  |
+
+## Seen on real machines, not named in the table
+
+These went by the class rules below on the machine that reported them.
+
+| PCI id | Vendor | Class | Machine | Support reported |
+|---|---|---|---|---|
+| `1344:5405` | Micron | 010802 | x17r1 | driven |
+| `8086:438b` | Intel | 060100 | x17r1 | platform |
+| `8086:43a3` | Intel | 0c0500 | x17r1 | platform |
+| `8086:43bc` | Intel | 060400 | x17r1 | platform |
+| `8086:43bd` | Intel | 060400 | x17r1 | platform |
+| `8086:43e0` | Intel | 078000 | x17r1 | none |
+| `8086:43e8` | Intel | 0c8000 | x17r1 | in_progress |
+| `8086:43ef` | Intel | 050000 | x17r1 | platform |
+| `8086:43fc` | Intel | 070000 | x17r1 | none |
+| `8086:9a01` | Intel | 060400 | x17r1 | platform |
+| `8086:9a03` | Intel | 118000 | x17r1 | platform |
+| `8086:9a05` | Intel | 060400 | x17r1 | platform |
+| `8086:9a0d` | Intel | 118000 | x17r1 | platform |
+| `8086:9a0f` | Intel | 060400 | x17r1 | platform |
+| `8086:9a17` | Intel | 0c0330 | x17r1 | driven |
+| `8086:9a2b` | Intel | 060400 | x17r1 | platform |
+| `8086:9a36` | Intel | 060000 | x17r1 | platform |
 
 ## Any other device, by kind
 

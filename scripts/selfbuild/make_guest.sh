@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Self-build step 1 (docs/handoff/SELF_BUILD_PLAN_2026_11_30.md): the Linux guest that
-# compiles a SexOS program on the x17, inside a Crossdress Linux (Drag) VM.
+# compiles a SexOS program on the x17, inside a Tuxedo Linux (Drag) VM.
 #
 #   scripts/selfbuild/make_guest.sh PACKAGE OUT_DIR
 #

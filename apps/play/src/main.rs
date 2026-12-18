@@ -37,8 +37,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use sex_app::{files, Event, Window};
 use sex_episodes::segments::{from_chapters, skip_at, Chapter, Segment, UpNext, UpNextCard};
+use qupid_player::hud::{draw_text as draw_noir_text_u16, BG_CANVAS};
 use sex_media::audio_dsp::{AudioDspConfig, EqPreset};
-use sex_media::{Decoder, Player, Source, Step};
+use sex_media::{Decoder, Player, ScaleMode, Source, Step, ViewportRect};
 use sex_pdx::pixel_region::{MAX_H, MAX_W};
 
 /// The file, read through Files a piece at a time, so its size is not limited by
@@ -284,78 +285,7 @@ fn draw_noir_text(
     text: &str,
     color: u32,
 ) {
-    use sex_font::raster::{scratch_len, FX};
-    let px_size = px_h.max(10) as usize;
-    let size = (px_size * 64) as u32;
-    let asc = font.ascender(size);
-    let line_h =
-        ((font.ascender(size) - font.descender(size)) / FX + 2).max(px_size as i32) as usize;
-    let limit = (x + max_w).min(bw as i32);
-    let cr = ((color >> 16) & 0xFF) as u32;
-    let cg = ((color >> 8) & 0xFF) as u32;
-    let cb = (color & 0xFF) as u32;
-    let pad = 2usize;
-    let mut pen = x * FX;
-    let mut prev = None;
-    let mut acc = alloc::vec::Vec::new();
-    let mut glyph = alloc::vec::Vec::new();
-    for ch in text.chars() {
-        if pen / FX >= limit - 6 {
-            break;
-        }
-        let Some((gf, id, gn)) = sex_font::stack::pick(&font, ch, false) else {
-            pen += (px_h / 2) * FX;
-            prev = None;
-            continue;
-        };
-        if let Some(p) = prev {
-            pen += (if gn == 0 { gf.kerning(p, id, size) } else { 0 });
-        }
-        let adv = gf.advance(id, size);
-        let gx0 = (pen / FX) - pad as i32;
-        let gw = ((adv / FX).max(0) as usize + 2 * pad + 2).min(64);
-        if gw > 0 && line_h > 0 && line_h <= 64 {
-            let slen = scratch_len(gw, line_h);
-            if acc.len() < slen {
-                acc.resize(slen, 0);
-            }
-            if glyph.len() < gw * line_h {
-                glyph.resize(gw * line_h, 0);
-            }
-            for b in &mut glyph[..gw * line_h] {
-                *b = 0;
-            }
-            let sub = pen - (pen / FX) * FX + pad as i32 * FX;
-            gf.draw(id, size, sub, asc + FX, gw, line_h, &mut acc[..slen], &mut glyph[..gw * line_h]);
-            for row in 0..line_h {
-                let py = y + row as i32;
-                if py < 0 || py >= bh as i32 {
-                    continue;
-                }
-                let row_off = py as usize * bw;
-                for col in 0..gw {
-                    let px = gx0 + col as i32;
-                    if px < 0 || px >= limit {
-                        continue;
-                    }
-                    let a = glyph[row * gw + col] as u32;
-                    if a == 0 {
-                        continue;
-                    }
-                    let dst = buf[row_off + px as usize];
-                    let dr = (dst >> 16) & 0xFF;
-                    let dg = (dst >> 8) & 0xFF;
-                    let db = dst & 0xFF;
-                    let inv = 255 - a;
-                    buf[row_off + px as usize] = (((cr * a + dr * inv) / 255) << 16)
-                        | (((cg * a + dg * inv) / 255) << 8)
-                        | ((cb * a + db * inv) / 255);
-                }
-            }
-        }
-        pen += adv;
-        prev = (gn == 0).then_some(id);
-    }
+    draw_noir_text_u16(font, buf, bw, bh, x, y, max_w, px_h.max(10) as u16, text, color);
 }
 
 fn say(window: &mut Window, why: &[u8]) {
@@ -477,6 +407,10 @@ struct Ui {
     up_next_left: Option<u64>,
     /// The sound menu (E), while open: the chosen row.
     sound_menu: Option<usize>,
+    /// True when OS-level borderless fullscreen is active (F toggles).
+    fullscreen: bool,
+    /// Fit vs Fill video scaling (Z toggles).
+    scale_mode: ScaleMode,
     /// Boost, equalizer and dialogue lift, kept from item to item.
     effects: AudioDspConfig,
 }
@@ -556,10 +490,15 @@ fn clock(out: &mut alloc::string::String, ms: u64) {
 
 /// The current picture with subtitles and controls over it.
 fn present(window: &mut Window, player: &mut Player, ui: &mut Ui, at_ms: i64) {
-    let (w, h) = player.size();
-    if w == 0 || player.picture().len() < w * h { return; }
-    // Every pixel is the new picture: no need to carry the last frame over.
-    window.frame(w, h).copy_from_slice(player.picture());
+    let (pw, ph) = player.size();
+    if pw == 0 || player.picture().len() < pw * ph { return; }
+    let (raw_w, raw_h) = window.size();
+    let (w, h) = if raw_w >= 160 && raw_h >= 120 { (raw_w, raw_h) } else { (pw, ph) };
+    // Direct zero-alloc blit scaled to fit the window (or 1:1 memcpy when sizes match).
+    {
+        let buf = window.frame(w, h);
+        player.blit_into(buf, w, h, ViewportRect { x: 0, y: 0, w, h }, ui.scale_mode, BG_CANVAS);
+    }
     let showing = player.paused() || sex_pdx::get_ticks() < ui.controls_until;
     // Captions sit above the controls band while it shows, never under it.
     let reserve = match (ui.controls.as_ref(), showing) { (Some(c), true) => c.controls_band(h), _ => 0 };
@@ -607,7 +546,16 @@ fn keys(window: &mut Window, player: &mut Player, ui: &mut Ui) -> Option<Outcome
     let mut any = false;
     while let Some(e) = window.poll() {
         match e {
-            Event::Close => return Some(Outcome::Closed),
+            Event::Close => {
+                if ui.fullscreen {
+                    window.set_fullscreen(false);
+                    ui.fullscreen = false;
+                }
+                return Some(Outcome::Closed);
+            }
+            Event::Resize { .. } => {
+                any = true;
+            }
             Event::Key(k) => {
                 any = true;
                 // The sound menu takes the arrows while it is open.
@@ -696,6 +644,25 @@ fn keys(window: &mut Window, player: &mut Player, ui: &mut Ui) -> Option<Outcome
                     let to = player.duration_ms() * tenths / 10;
                     sex_pdx::serial_record!("[play.seek] to_ms={}", to);
                     player.seek(to);
+                }
+                // F: toggle OS-level borderless fullscreen.
+                0x21 => {
+                    ui.fullscreen = !ui.fullscreen;
+                    window.set_fullscreen(ui.fullscreen);
+                    sex_pdx::serial_record!("[qupid.fullscreen] on={}", ui.fullscreen as u8);
+                }
+                // Z: toggle Fit / Fill scaling.
+                0x2C => {
+                    ui.scale_mode = match ui.scale_mode {
+                        ScaleMode::Fit => ScaleMode::Fill,
+                        ScaleMode::Fill => ScaleMode::Fit,
+                    };
+                }
+                // Esc: exit borderless fullscreen if active.
+                0x01 if ui.fullscreen => {
+                    ui.fullscreen = false;
+                    window.set_fullscreen(false);
+                    sex_pdx::serial_record!("[qupid.fullscreen] on=0");
                 }
                 // M: mute or unmute this program.
                 0x32 => {
@@ -933,8 +900,8 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
     Ok(Played { pictures: player.shown, sound_frames: player.heard, outcome, at_ms, duration_ms: player.duration_ms() })
 }
 
-/// Where each video was left, in Play's own folder: "ms<TAB>path" lines, newest first.
-const RESUME_FILE: &[u8] = b"qupid-resume.txt";
+/// Where each video was left, shared with `qupid-player`.
+const RESUME_FILE: &[u8] = qupid_player::resume::RESUME_FILE;
 const RESUME_MAX: usize = 64;
 /// Positions this close to either end are not kept: start again from the beginning.
 const RESUME_EDGE_MS: u64 = 3000;
@@ -988,7 +955,7 @@ fn playlist(window: &mut Window, words: &[&[u8]]) {
     let mut resume = Resume::load(window);
     let mut ui = Ui { subs: None, controls: captions::Painter::new(), controls_until: 0, item: (0, items.len()), drawn_ms: 0,
         chapters: Vec::new(), segments: Vec::new(), card: captions::Painter::new(), chapter_list_until: 0, muted: false,
-        next_label: None, up_next: None, up_next_left: None, sound_menu: None, effects: AudioDspConfig::default() };
+        next_label: None, up_next: None, up_next_left: None, sound_menu: None, fullscreen: false, scale_mode: ScaleMode::Fit, effects: AudioDspConfig::default() };
     let mut i = 0usize;
     while i < items.len() {
         // At the playlist's end, the show's next episode from the same folder, when

@@ -10,6 +10,7 @@ name = "tailor"
 path = "src/main.rs"
 
 [dependencies]
+sex-agent = { path = "../../crates/sex-agent" }
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-app = { path = "../../crates/sex-app" }
 sex-fetch = { path = "../../crates/sex-fetch" }

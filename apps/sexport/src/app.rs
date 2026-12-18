@@ -320,7 +320,7 @@ impl Sexport {
         match g.runs {
             Runs::Here if g.last_played_ms > 0 => alloc::format!("Played {}", library::play_time(g.played_ms)),
             Runs::Here => "Ready to play".into(),
-            Runs::Crossdress => "Waits for Crossdress".into(),
+            Runs::Tuxedo => "Waits for Tuxedo".into(),
         }
     }
 
@@ -477,8 +477,8 @@ impl Sexport {
             }
             (Some(g), None) if g.runs == Runs::Here => { let b = self.button(ui, bar, "▶  Play", ButtonStyle::Primary, Action::Play(id.into())); ui.set_layout(b, Layout::default().width(150.0).height(40.0)); ui.focus(Some(b)); }
             (Some(_), None) => {
-                let b = self.button(ui, bar, "Needs Crossdress", ButtonStyle::Normal, Action::Play(id.into()));
-                ui.set_tooltip(b, "This is a Linux build. It plays once Crossdress carries games (Vulkan graphics first).");
+                let b = self.button(ui, bar, "Needs Tuxedo", ButtonStyle::Normal, Action::Play(id.into()));
+                ui.set_tooltip(b, "This is a Linux build. It plays once Tuxedo carries games (Vulkan graphics first).");
             }
             (None, None) => { let b = self.button(ui, bar, "Graft", ButtonStyle::Primary, Action::Graft(id.into())); ui.set_layout(b, Layout::default().width(150.0).height(40.0)); }
         }
@@ -630,7 +630,7 @@ impl Sexport {
             Action::Open(id) => self.open(ui, Page::Game(id)),
             Action::Play(id) => match self.library.get(&id) {
                 Some(g) if g.runs == Runs::Here => vec![Do::Play(id)],
-                Some(_) => { ui.message("Not yet", "This game's download is a Linux build. It will play once Crossdress, SexOS's Linux layer, carries games: that needs Vulkan graphics first, which is being built now. Its files and saves are ready.", &["OK"], 0, 0); Vec::new() }
+                Some(_) => { ui.message("Not yet", "This game's download is a Linux build. It will play once Tuxedo, SexOS's Linux layer, carries games: that needs Vulkan graphics first, which is being built now. Its files and saves are ready.", &["OK"], 0, 0); Vec::new() }
                 None => Vec::new(),
             },
             Action::Graft(id) | Action::Retry(id) => self.graft(&id),

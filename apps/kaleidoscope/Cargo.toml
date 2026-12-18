@@ -20,6 +20,7 @@ sex-tls      = { path = "../../crates/sex-tls" }
 sex-http     = { path = "../../crates/sex-http" }
 sex-time     = { path = "../../crates/sex-time" }
 sex-web      = { path = "../../crates/sex-web" }
+sex-gl       = { path = "../../crates/sex-gl" }
 
 spin = "0.9.8"
 linked_list_allocator = "0.10"

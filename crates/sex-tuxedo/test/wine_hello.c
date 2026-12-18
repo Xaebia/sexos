@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // CW3 test program: a 64-bit Windows console program for Wine's own KERNEL32 in a
-// Crossdress cell (Wine's ntdll loads it and its DLLs; KERNEL32 calls end in NT system
+// Tuxedo cell (Wine's ntdll loads it and its DLLs; KERNEL32 calls end in NT system
 // calls the host serves). No C runtime; documented KERNEL32 only, so it runs on Windows.
 typedef void *HANDLE;
 typedef int BOOL;
@@ -26,7 +26,7 @@ static void check(int ok, const char *what) { put(ok ? "ok   " : "FAIL "); put(w
 
 void start(void) {
     out = GetStdHandle((DWORD)-11);
-    put("crossdress: hello from Wine's kernel32\n");
+    put("tuxedo: hello from Wine's kernel32\n");
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     check(k32 != 0, "kernel32.dll is loaded");
     check(GetProcAddress(k32, "HeapAlloc") != 0, "GetProcAddress finds HeapAlloc");
@@ -40,6 +40,6 @@ void start(void) {
     char *cmd = GetCommandLineA();
     check(cmd && lstrlenA(cmd) > 0, "GetCommandLineA");
     check(GetCurrentProcessId() != 0, "GetCurrentProcessId");
-    put(failures ? "crossdress: wine checks FAILED\n" : "crossdress: wine checks passed\n");
+    put(failures ? "tuxedo: wine checks FAILED\n" : "tuxedo: wine checks passed\n");
     ExitProcess(failures);
 }

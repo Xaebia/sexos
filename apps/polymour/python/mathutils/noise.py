@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""mathutils.noise on Polyamour's noise: the same gradient noise, fractals
+"""mathutils.noise on Polymour's noise: the same gradient noise, fractals
 and Voronoi the shader nodes use (crates/sex-3d render/shader/tex.rs).
 
-Inside Polyamour the values come from that Rust code over the live channel;
+Inside Polymour the values come from that Rust code over the live channel;
 without one (a plain python3) the same Perlin noise is computed here, so
 `noise(p)` agrees either way (to float precision).
 
@@ -21,9 +21,9 @@ NOISE_BASES = ('BLENDER', 'PERLIN_ORIGINAL', 'PERLIN_NEW', 'VORONOI_F1', 'VORONO
 
 
 def _remote(kind, points, **opts):
-    """Values from Polyamour (None when there is no live channel)."""
+    """Values from Polymour (None when there is no live channel)."""
     try:
-        from polyamour.polyops import channel
+        from polymour.polyops import channel
     except Exception:
         return None
     if channel is None or not channel.live:

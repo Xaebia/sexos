@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Grease Pencil in Polyamour: the tool settings of Draw, Edit, Sculpt,
+//! Grease Pencil in Polymour: the tool settings of Draw, Edit, Sculpt,
 //! Weight Paint and Vertex Paint on a Grease Pencil object, the
 //! `grease_pencil.*` operators (layers, materials, strokes, frames,
 //! interpolation, modifiers and visual effects), the Add menu entries and

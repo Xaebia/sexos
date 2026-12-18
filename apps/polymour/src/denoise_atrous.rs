@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Edge-Avoiding À-Trous Wavelet Denoiser (`atrous_denoise`) for Polyamour.
+//! Edge-Avoiding À-Trous Wavelet Denoiser (`atrous_denoise`) for Polymour.
 //!
 //! Implements the 5×5 B3-spline À-Trous wavelet filter (Dammertz et al. 2010 /
 //! SVGF joint bilateral edge-stopping) with exponentially increasing step sizes

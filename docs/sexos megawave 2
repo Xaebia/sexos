@@ -1,0 +1,296 @@
+# SexOS: where we stand and next megawave plan
+
+Dec 6, 2026 · @Andreas Xirtus
+
+## Summary
+
+SexOS is now a working daily-driver candidate on the Alienware x17 R1, with the RTX 3070 waking on demand, running shaders and lighting a TV over HDMI, and a full Vulkan driver (Mesa NVK) that compiles and links for SexOS but has not yet created a device on the laptop. In the 36 hours since the Gemini megawave was ported, 71 pull requests merged on Xaebia/sexos and 103 are open. About 40 of the open ones are Codex's old GPU research drafts; most of the rest are finished work waiting in the merge queue or for an x17 test.
+
+The Gemini megawave is finished as a port. Waves 1 to 40 landed as small area PRs, waves 41 to 44 were reviewed and deliberately not landed as code, and one last piece (PR 1179) waits for an x17 train. Since then the work moved to Claude's own 96-lane mega wave: wave 1 (12 lanes) is done or in review, and wave 2 started on 6 December.
+
+The single biggest bottleneck today is landing, not building. The GitHub merge queue went live on 6 December at 06:40 UTC, but only about ten PRs merged through it in ten hours, and a direct merge at 11:12 UTC reset it. Fixing queue throughput (PR 1198) and moving x17-only code back to master are the two things that most speed up everything else.
+
+The best-case one-year plan below aims for four releases: a stable x17 daily driver, full RTX 3070 graphics and compute, the A14 and broad laptop support, and a public 1.0 that beats Linux on the x17 scoreboard.
+
+## Where SexOS stands after the Gemini megawave
+
+The Gemini megawave is fully ported or deliberately left out. Gemini ran 44 waves of 10 lanes on 2-3 December, about 708,000 added lines on a branch that never built an image or ran on the x17. Instead of merging it whole, it was landed area by area with x17 proof where it touched live paths.
+
+| Part | Outcome |
+| --- | --- |
+| Apps and crates (lanes C, D, H, W) | On master since 4 Dec via #1035 and batch #1052 (15 PRs) |
+| Services (Bell, SilkBar, Cufflinks, 8 module sets) | Landed via #1092 after x17 image v325 |
+| Browser engine pieces (#1048, #1050) | #1048 via #1085; #1050 review fixes merged as #1175 |
+| Live paths (display damage bands, decor colour tables, USB unplug log) | PR 1179, green, waiting for the next x17 train (port branch 1185) |
+| Kernel "diet" commits | Dropped: they only joined lines and deleted comments |
+| Real kernel ideas (hotswap capsule, fast IPC, TLB batching) | Handed to the kernel thread and lane L82 as ideas |
+| Waves 41 to 44 | Backed up on GitHub, reviewed, not landed (unwired models, private SHA-256) |
+| Gemini's own LLM client | Held: duplicates Zebra |
+
+What SexOS is today, in one paragraph: a pure-Rust single-address-space microkernel with PKU protection domains, about 31,000 formatted kernel lines on master (28,687 once the queued rules-crate PR lands), native drivers for every x17 R1 device class, a polished desktop (Silk shell, SilkBar, Display compositor, dark noir candy title bars, Ruffle right-click menus, tiling), around 70 native apps, over-the-air updates to the x17 every two hours through image trains, and a GitHub merge queue on two runner pools (60 + 20 jobs).
+
+The x17 scoreboard (image 379, 6 Dec) measures boot to desktop at 5.2 s for the OS part (17.9 s including firmware), a 76 ns null syscall, 2.1 µs cross-process IPC round trip, 1.1 ms for a durable small save, 7 ms desktop frame p50 and 86.5% idle cores at the desktop. The Linux side of the board is still empty because the live-Linux baseline run needs Andreas's hands once.
+
+## GPU: RTX 3070, Vulkan, compute, hybrid graphics, Intel and Radeon
+
+The RTX 3070 went from Codex's research branch to a driver that wakes on demand, runs a program's own shader from loaned memory, powers off cleanly and lights a TV, all proven on the x17 between 5 and 6 December. Claude took the driver over on 5 December when Codex ran out of tokens; the rule since then is "cite a capture or a Linux source line, or wait".
+
+### RTX 3070 driver (proven on the x17)
+
+| Step | Result | Image |
+| --- | --- | --- |
+| First shader (add-one) from a program over PDX | 251 ms round trip | v360 |
+| Same shader from VRAM; NVK queue channel with 5 engine classes | Pass | v362 |
+| Device facts from GSP (sm 86, 48 warps, 6 GPCs, 20 TPCs) | Pass | v366 |
+| Kernel GPU memory loan: GPU writes a program's own page, give-back on exit | Pass, 3 programs in a row | v373, v375 |
+| Clean power-off and restart (found a missing FBHUB flush page) | 2 cycles, \~5.5 s, 0 IOMMU faults | v372 |
+| GPU firmware (38 MB) read from the EFI partition on wake | \~0.2 s read, GSP ready \~2 s | v378 |
+| Normal boot entry keeps the RTX parked; HDMI plug-in wakes it | Pass | v376, v379 |
+| HDMI video and sound on the LG TV | Pass by Andreas's eye | v369 |
+| Light the TV on wake (step 1) | x17 run asked | pending |
+| Unplug shuts the display down, then powers off (step 2) | Studied against Linux r535 teardown | next |
+
+HDMI full-screen video is limited to about 25 fps today: the CPU upload takes \~16 ms and the flip \~11 ms, one after the other. A triple-buffer build is being measured; the fix after that is overlapping copy-engine strips.
+
+The driver is now moving to master in five PRs: [1206](https://github.com/Xaebia/sexos/pull/1206) interfaces and [1207](https://github.com/Xaebia/sexos/pull/1207) driver crate plus Satin are in CI; the GPU service, the kernel pieces and Bell HDMI audio follow.
+
+### Hybrid graphics (Optimus-style)
+
+Andreas's model: the Intel iGPU runs the desktop, the RTX powers on only for games, AI and HDMI, and that task gets the whole card. Stage H1 (wake and release) is done: kernel lease hand-over merged as #1131, broker and HDMI plug-in wake in the merge queue as #1172. H2 rules (per-app GPU choice, `--gpu=rtx|intel`, Settings override) are written and tested on the host. Still to build: H3 exclusive use, H4 RTX frames copied to the laptop panel, H5 SilkBar and Settings UI, H6 retiring the separate NVIDIA boot entry.
+
+### Vulkan: Mesa NVK port
+
+The whole NVK driver (Mesa 25.0.3) compiles for SexOS, and two test programs link with no missing symbols as of 6 December 09:35 UTC. The SexOS back end (pinned program memory lent to the GPU, one request ring per context, counters as sync points, one GPU address space per program) is written and agreed with the driver thread. Next is stage N1, `vkCreateDevice` on the x17, which waits on the per-program service with all engines on and on PR 1169 merging. After that: N2 add-one through real Vulkan, N3 off-screen triangle, N4 a window through Display, N5 speed (VRAM, BAR1, interrupts).
+
+### Compute (the CUDA-like path)
+
+Satin is our own Vulkan compute core for Ampere and Bobbin compiles SPIR-V straight to sm\_86 machine code. Bobbin already beats NVIDIA's ptxas on register count for Zebra's small kernels and reaches 0.80x of ptxas issue rate on matrix-vector, by static estimate only; nothing has run on the GPU through Satin yet. A differential tester (20,000 random shaders) found and fixed three miscompiles. Next: V3.3 register pressure, then first hardware dispatch, then tensor cores (T1) so Zebra can run on the RTX. Real CUDA programs will go through the Crossdress Linux VM with RTX passthrough (lane L71).
+
+### Intel iGPU and the 360 Hz panel
+
+Native Intel display takeover, flips and cursor code is on master but switched off (TAKEOVER=false) until an x17 receipt. G1, the copy-engine driver, is PR 1141 waiting for its x17 batch. PR 1120 reads the panel's DisplayID block to find the fast modes; 360 Hz needs HBR3 link training. Full-screen desktop frames dropped to a steady 4-5 ms on image 380 after skipping hidden decoration and caching the SilkBar strip (PR 1115). Next: direct scanout of a full-screen program, vblank interrupts, then Mesa ANV (lane L30).
+
+### Radeon 8060S (A14)
+
+Without the laptop, the Radeon work is built from Linux amdgpu facts and tested in a simulator: PSP, SMU and firmware loading (R1-R2), the graphics ring, SDMA and MES compute queues (R3-R5, #1152) are merged. Next is R6, a Satin back end for gfx1151, then Mesa RADV (lane L52). Everything waits on the first A14 boot for real proof.
+
+## Ports, forks and integrations
+
+The foundation for running the outside world's software landed in two days: a C/C++ toolchain, async Rust, native rustc and cargo, and the first batch of Rust command-line tools. These are what make WebKit, Mesa, games and developer tools possible without writing everything from scratch.
+
+| Area | State on 6 Dec | PRs | Next |
+| --- | --- | --- | --- |
+| C/C++ toolchain (clang 20, libc++ 20, ICU, Meson, pkg-config) | Merged; missing libc functions down from 994 to 674 | #1072, #1153; regex and memory streams in #1183 (queue) | errno per thread, long double, epoll, signals |
+| Async Rust (tokio, mio, hyper) | Merged and passed x17 image 377; batch readiness for 255 flows | #1146, #1165 | Benchmarks vs blocking and Linux |
+| SexOS builds itself (native rustc + cargo) | A std program with 2 proc macros built on SexOS in QEMU: 63.5 s, rebuild 11.8 s | #1147 (queue) | One shared runtime, whole tree (1,240 packages), then LLVM on SexOS |
+| Rust CLI tools pack 1 (git via gitoxide, jaq, eza, dust, tokei, hyperfine) | In queue; bottom and yazi build locally | #1180 | delta, helix, push/merge in git |
+| WebKit in Kaleidoscope | Decided 5 Dec; JavaScriptCore configures for SexOS; toolchain gaps fixed | not yet | Stage 1 `jsc` program, then WebCore, then Rust host with PKU processes |
+| Kaleidoscope (current engine) | Codex's lost browser recovered; Stop and address bar stay live during scripts; Wikipedia lays out correctly on x17 | #1195 replaces #1124 (queue) | Window work on its own thread so the window never waits |
+| Stream Tube (native YouTube) | 100% standalone on the x17 since image 380: search, thumbnails, live, captions, SponsorBlock, downloads | #1193 (queue) | Read per-app network switch (#1187) |
+| Video codecs (FFmpeg, dav1d) | 4K60 AV1 120 fps, VP9 89, HEVC 72 on 4 cores; 4K decode \~300 fps on x17 | #1176 (queue) | Zero-copy YUV to Display, then hardware decode (L69) |
+| Codex app features (Assuit, Spreadeagle, Vellum, Quil, Loom, Dreamroot) | Re-done per app with real menus and dialogs; Assuit merged | #1094 merged, #1192 queue | Vellum, Quil, Loom, Dreamroot PRs after the close-dialog fix |
+| Mesa NVK | See the GPU section | branch only | N1 on the x17 |
+| Zebra (own LLM engine) | Mac GPU back end, MLX import, parallel serve pinned in SexOS | #1126 | x17 CPU speed (L23), RTX (L54) |
+| sexgate (SSH/SFTP with post-quantum key exchange) | Server core, daemon and xsh serving merged | #1106, #1113, #1116, #1128 | X9 natively (L47) |
+| Leeloo keychain, Wink phone sign-in, Valentine mail | Merged | #1087, #1123, #1155 | JMAP, OAuth2, IDLE in Valentine |
+| Sexport, gamepads, SDL | Sexport switch-over merged; SDL/gamepad PR still draft | #1091, #1076 | Recomp ports (L73) |
+
+Three lessons shaped the ports. A port never stubs a missing C function; the gap goes to the toolchain thread. Any program can accidentally contain the bytes of the PKU-switching instruction (WRPKRU), so builds use a layout seed and a few crates use their software backends. And each newer libc function can flip a Mesa feature check, so the Mesa build log is read for the first failed check.
+
+## Drivers: x17, TUF A14, laptops, Wi-Fi, disk
+
+Every driver now follows one rule from Andreas: read the Linux driver fully, take its proven values, write our own Rust, and name any guess. The A14 drivers were built entirely before the laptop arrives, so most of them are proven only in simulators and host tests.
+
+### Alienware x17 R1
+
+| Device | What changed since 5 Dec | Proof |
+| --- | --- | --- |
+| Samsung/Micron NVMe reads | Direct reads in 32 MiB batches with run lists: 1.9 GB model file in 3.7 s (\~520 MiB/s, was \~60 MiB/s on 30 Nov) | x17 v358; #1140 in queue |
+| Small saves | 3.9 s down to \~1.1 ms, durable when "saved" is shown | x17 v353; #1121 merged |
+| File system | sexfs format 2: extents, saved free-space map, shared blocks; mount reads 504 to 7 tree nodes | #1148 merged; x17 upgrade waits until both boot slots carry it |
+| Folder and file handles (race-free, no `..` escapes) | Ready, carried by x17 since v355 | #1078 |
+| Autosave and revision history (macOS Versions style) | Quil and Jot autosave; versions share unchanged blocks | x17 v353-354; #1133, #1167 merged |
+| Keyboard | Lost and reordered keys traced to the PS/2 poller; waking the screen no longer eats a modifier | #1190 waits for x17 train |
+| Touchpad | Interrupt line found (GPIO GPP\_F11, level-low); wiring it needs one more x17 log | L17 local |
+| Realtek ALC289 sound | 387 Linux per-laptop fixups and 1,280 laptop ids generated into a crate; logs only until x17 proof | #1178 in queue |
+| Intel Wi-Fi (Killer AX1675) | Download speed \~2x (#970); prefer 5 GHz and rescan once (Codex worktree) | #1196 draft |
+| Bluetooth (Cufflinks) | Works since November; A2DP/HFP/LE Audio are lane L16 | not started |
+| Hardware replay | x17 register answers recorded and replayed in host tests, so driver PRs can merge without a train | #1177 |
+
+### ASUS TUF A14 (Ryzen AI Max+, Radeon 8060S)
+
+| Driver | State | PRs |
+| --- | --- | --- |
+| Wi-Fi RTL8852CE (rtw89 rewrite) | R1 to R7 merged: firmware boot, tables, calibrations, channels, scan, TX path and join. R8 (rate adaptation, power save) in queue. 244 host tests, no guesses | #1056 to #1170, #1188 |
+| Display DCN 3.5 | Takeover, VBIOS interpreter, modeset tables, link training, EDID merged; wiring behind a switch in queue | #1063, #1162, #1168 |
+| Sound ACP 7.0 + SoundWire RT721 | Speakers, headphones, mics, headset buttons, suspend merged | #1057, #1159, #1164 |
+| Touchpad (AMD I2C + GPIO) | Merged | #1090 |
+| Sleep (s2idle, PMC, PMF) and ASUS keys | In queue | #1163 |
+| Radeon acceleration | See the GPU section | #1059, #1152 |
+
+The A14 day-one kit (lane L14) still needs to be assembled: a USB-C Ethernet adapter for over-the-air updates, a census boot, and the list of `[sexacpi.amd]`, `[bell.acp]` and display lines to read on first boot.
+
+### Breadth beyond our two laptops
+
+MediaTek MT7921/7922/7925 Wi-Fi boots to firmware-ready in a simulator (#1150). A HID sensor hub crate and Intel GPIO interrupt registers are built locally (L17). These widen SexOS to common Lenovo, ASUS and Framework laptops, but nothing beyond the x17 is proven on real hardware yet.
+
+## Kernel: half size, rules crate, budgets
+
+The kernel went from 33,983 formatted code lines on the morning of 5 December to 31,153 on master on 6 December, and to 28,687 once the queued rules-crate PR lands; the goal is about 17,000 with no lost function and no slowdown. Honest caveat: about 3,000 of the removed lines are pure code moved into crates that still run in kernel mode. That is why Andreas agreed on 6 December to track two numbers with a hard CI ceiling: the kernel tree, and all privileged code including linked crates (38,252 lines measured).
+
+| Change | Lines | State |
+| --- | --- | --- |
+| Budget counts formatted code only, dead code removed | baseline 33,700 | #1079 merged 4 Dec |
+| Fixed service routes as a table | about -570 | #1083 merged |
+| ARM bring-up image is its own crate (it was broken; builds again) | -1,377 | #1098 merged |
+| Unit tests out of kernel/src, dead snapshot ring deleted | -369 | #1103 merged |
+| Device lease table and PCIe hot-plug moved to sexacpi | about -600 | #1111 merged |
+| Program rules crate (catalogue and resource validators) | -526 | #1129 merged |
+| One shared program loader for programs, records and replaced services | -74 | #1137 merged |
+| GPU recovery chain only in diagnostic kernels | -1,507 on the GPU tree | applied on the RTX branch |
+| Fifteen pure state machines into sex-kernel-rules | -2,450 | #1181 in queue |
+| Two-number guardrail (tree + privileged total, CI ceiling) | 0 | #1200 in queue |
+| Thirteen more boot routes as table rows | -100 | #1201 draft, x17 train |
+| Boot services through the shared loader | -250 | #1202 draft, x17 train |
+
+New kernel mechanism was added too, each paid for in its own budget file: NVK owner-exit watch and page lending (#1088), lease hand-over for live GPU switching (#1131), the 1 MiB readable log tail (#1134), security round 2 fixes K1-K3 (#1158) and the large GPU memory loan window (#1169, proven on the x17, in queue). Shared hot files no longer clash: kernel budget, self-wait pins and syscall numbers are one file per change (#1144).
+
+Agreed order from here: guardrail, boot loader, boot setup as tables (unblocks headless Server), then program rows and a program manager service that owns exit notices while the kernel keeps only a watchdog (Andreas chose this on 5 December). Live kernel hotswap comes after that, when the kernel's own state is small.
+
+## CI, merge queue and x17 image trains
+
+Landing work is the slowest step in the project right now. Since the GitHub merge queue went live at 06:40 UTC on 6 December, only four PRs merged through it by 16:50 UTC (#1151, #1175, #1170, #1165); two more merged outside it (#1094, #1204), and the direct merge at 11:12 UTC threw away eight queued runs. About 25 finished PRs are waiting. At 16:49 UTC the queue was rebuilt with PR 1198 at the front, followed by #1178, #1163, #1174, #1181, #1183, #1140 and #1168.
+
+What exists today:
+
+- Two runner pools: Xaebia (60 jobs, ramp-up finished 5 Dec) and the public fork xirtus/sexos-surculus (20 jobs) for overflow, nightly fuzzing and x17 image builds.
+- Merge queue with squash, groups of 1 to 8, concurrency 8, "head green" (a group merges when its deepest run passes). PRs run a quick 5-job set; the queue runs the full set.
+- Path-scoped CI: app-only changes skip system jobs, and 20 gate jobs skip when the apps they launch did not change (#1151 merged, #1189 in queue).
+- Flake ledger (docs/ci/FLAKES.md) and a flake finder across both pools; root causes fixed rather than re-run (half-written serial lines, lost PS/2 keys, civil-time clocks).
+- x17 image trains every 2 hours: label a PR `x17-train` and it rides the next test image with its own check file (#1149). Tether can type, click and take screenshots on the x17, so most checks run without Andreas.
+- Queue control from the fork (`jump`, `dequeue`, `enqueue`) without GraphQL.
+
+In flight: PR 1198 makes only the deepest queue entry run the full gates while the others wait on one runner, which should multiply queue throughput; #1186 cancels runs of replaced groups. Update at 19:45 UTC: PR 1198 has not merged. Its queue run was cancelled at 19:16 UTC after about 2.5 hours, which matches the queue's 150-minute timeout, and no PR merged between 16:50 and 19:45 UTC. The queue restarted at 19:17 UTC with #1178 at the front. Queue throughput is still the open problem, and 1198 needs to go back into the queue (or its fix needs a shorter run) before it can help.
+
+The other half of the landing problem is drift: on 6 December the x17 test tree carried 992 files with changes not on master. The "Bring x17-only code back to master" thread is closing that gap (#1194 full screen, #1195 Kaleidoscope, RTX PRs 1206-1207) so the x17 image can be rebuilt from master and there is one source of truth.
+
+## UI and apps
+
+The desktop gained the behaviours people expect from macOS and KDE: right-click menus everywhere, full screen as Spaces, automatic tiling, autosave with versions, 20 switchable languages and a clean boot. Most of it is proven on the x17; several pieces wait in the queue.
+
+| Feature | State | PR |
+| --- | --- | --- |
+| Silk shell split into modules | Merged, x17 v347 | #1119 |
+| Boot shows only the desktop and Spindle, in the saved theme | Merged | #1075; old boot services removed in stages (#1132) |
+| Ruffle: one right-click menu for the whole system (desktop, title bars, text fields, Loom, Jot, Quil, Spindle, Kaleidoscope) | x17 v350 proof; in review | #1110 |
+| Full screen kept like a macOS Space when another app opens | x17 proven; master port | #1194 (replaces #1130) |
+| Automatic tiling (Hyprland/Omarchy style), asked in setup, toggle in Control Hub | T1 proven on x17 v357-358 | #1154 |
+| Autosave and revision history | Merged | #1133, #1167 |
+| 20 UI languages switchable in setup, graft and Settings; 70 more drafted | Merged | #1099, #1107, #1145 |
+| Spelling dictionaries to graft per language | Draft | #1100 |
+| Per-app network switches in Settings | In queue | #1187 |
+| Thirty-two program windows instead of sixteen | In queue | #1143 |
+| Dark noir candy title bars stay on every workspace (green-bar regression) | Fix ready, x17 check | #1199 |
+| Close dialogs: Shell retries back off; declined closes no longer quit apps | x17 check | #1138, #1192 |
+| Launcher shows only programs the machine has; edition names (Deluxe, Lite, Server Desktop, Nano) | Draft, x17 check | #1203 |
+| Phone sign-in on the lock screen (Wink) | Merged | #1123 |
+| Editions from one build (flagship, Lite, Server v1) | Merged; CI boots Lite and Server | #1105, #1122 |
+
+Apps that moved: Assuit gained a real menu bar, toolbar and styles panel (#1094); Spreadeagle, Vellum, Quil, Loom and Dreamroot have the same treatment waiting; Valentine mail opens and sets up accounts through the keychain; Vegavis got History, Routing, Evals and Learn tabs (#1139, #1171, #1204); Qupid no longer freezes every 5 seconds (#1114) and plays 4K full screen at 52-55 fps, now limited by Display rather than decoding.
+
+The visible gaps a daily user would still hit: the browser is not yet fast or compatible enough for heavy sites, HDMI full-screen video tops out near 25 fps, title bars and SilkBar cannot yet hide away, there is no Photos, Maps, Presentation or Matrix app, and accessibility (screen reader, magnifier) has not started.
+
+## The best-case plan for next megawave
+
+The best case is SexOS 1.0: Andreas's daily driver on the x17 with every device working, the RTX 3070 fully used for games, Vulkan and AI, the A14 and common laptops supported, and a public scoreboard where SexOS beats Linux on the same laptop in every row. "Best" is defined by that scoreboard, by security (no root, PKU isolation, CNSA 2.0 crypto) and by a desktop that feels like macOS and KDE at their best. Dates assume today's pace of 20-24 parallel threads and that the merge queue is fixed this month.
+
+### Priorities, in order
+
+1. Land faster and keep one tree. Every other goal waits on this: queue throughput, x17 tree rebuilt from master, hardware replay so driver PRs merge without a train.
+2. A stable x17 daily driver: sleep, battery, Wi-Fi, Bluetooth audio, touchpad, a responsive browser, no lost keys.
+3. The RTX 3070 at full strength: Vulkan, games, compute and AI on demand, HDMI at full rate, hybrid graphics as the default.
+4. Beat Linux on speed: boot, latency, disk, frames, battery, memory.
+5. The A14 and laptop breadth, so SexOS is not a one-laptop OS.
+6. Apps and compatibility: WebKit, office files, games through Sexport and Crossdress, the missing everyday apps.
+7. Server editions with pods and X9.
+8. Release: installer, updates, documentation, outside security audit.
+
+### Milestones and exit gates
+
+&#91;embedded content: SexOS roadmap · 6 milestones, Dec 2026 to Dec 2027\]
+
+Each milestone opens only when the previous one's exit gate holds; the table gives every gate in full.
+
+| Milestone | Date | Exit gate (all must hold) |
+| --- | --- | --- |
+| M0 Land and stabilise | asap | Queue merges 30+ PRs a day; x17 image built from master; first stable version tagged; Linux baseline on the scoreboard; NVK creates a Vulkan device on the x17 (N1); HDMI unplug powers the RTX off; kernel tree 26,000 or less |
+| M1 Daily driver alpha | asap | Andreas uses SexOS for a full week without booting another OS; x17 sleep/wake works 100 times in a row; Bluetooth headphones play; touchpad on interrupts; Kaleidoscope window never waits for a page; Vulkan triangle in a window (N4); OS boot under 3 s |
+| M2 RTX complete | asap | A DXVK or native Vulkan game runs at 60 fps or better; Zebra runs an 8B model on the RTX tensor cores; HDMI 4K60 full screen; hybrid graphics H1-H6 default; laptop panel at 360 Hz; hardware video decode; SexOS rebuilds its whole tree on the x17 |
+| M3 Breadth | asap | A14 fully working (Wi-Fi, 165 Hz display, sound, sleep, Radeon Vulkan); runtime hot-plug and Thunderbolt docks; Collar rights broker and firewall shipped; Server Headless with pods; Steam games through Crossdress; kernel tree 17,000 or less |
+| M4 Everyday polish | asap | WebKit is the default engine with a Rust host and PKU processes; Office files round-trip; Photos, Maps, Presentation and Matrix apps; screen reader and magnifier; snapshots and backups; live kernel hotswap demonstrated |
+| M5 SexOS 1.0 | asap | Beats Linux on every measured scoreboard row; installer and graft store for everyone; outside security audit passed; three laptop families supported; documentation and a public release |
+
+### Speed targets (proposed, measured on the x17 scoreboard)
+
+| Metric | Today (image 379-380) | Target for 1.0 |
+| --- | --- | --- |
+| Boot, OS part | 5.2 s | under 2 s |
+| Null syscall | 76 ns | 60 ns or less |
+| Cross-process IPC round trip | 2.1 µs | under 1 µs |
+| Cold big file read | \~520 MiB/s (direct) | 3 GiB/s, the drive's limit |
+| Durable small save | 1.1 ms | 0.5 ms |
+| Desktop frame time p50 | 7 ms (4-5 ms full screen) | 2.78 ms, every frame at 360 Hz |
+| Input to photon | not measured | one frame |
+| HDMI full-screen video | \~25 fps | 60 fps at 4K, 120 fps at 1080p |
+| Memory in use at the desktop | not measured | half of the Linux desktop's |
+| Idle power on battery | not measured | 20% below Linux |
+
+These targets are my proposal, not measured Linux numbers; the Linux column fills in once Andreas runs the live-Linux baseline once.
+
+### What to build, by area
+
+**Landing and process (M0).** PR 1198 and #1186 in the queue; finish the x17-to-master port and rebuild test/x17 from master; hardware replay for Wi-Fi, display, HDA, NVMe, xHCI and touchpad (L13); A14 as a second proof lane (L14); keep 20-24 threads pulling lanes from the 96-lane plan; Mac stays above 200 GB free.
+
+**Kernel.** Two-number guardrail, boot loader and boot tables; program rows and the program manager service with a kernel watchdog; runtime device leases and real hot-plug (L27); IOMMU interrupt remapping (L51); huge pages and program staging (L49); scheduler preferred cores and real-time audio (L50); property suites for IPC and scheduler (L96); live kernel hotswap (L82, after the kernel is small). Target 17,000 tree lines by June and a falling privileged total.
+
+**RTX 3070 and graphics (M0-M2).** HDMI step 2 and full-rate upload; NVK N1-N5; GPU compositing in Display (L31); hybrid H2-H6; Satin V3.3, first hardware dispatch and tensor cores (L54); Zink for OpenGL (L53); DXVK and VKD3D-Proton (L70); HDR, VRR and colour (L68); hardware video decode and encode (L69); RTX passthrough to the Linux guest (L71); later, more NVIDIA generations (L85).
+
+**Intel iGPU and panel (M1-M2).** Turn on the native takeover after its x17 receipt; copy engine G2, render G3; 360 Hz with HBR3 training; vblank interrupts; direct scanout; one-frame input latency (L46); Mesa ANV (L30).
+
+**x17 daily-driver gaps (M1).** Sleep and wake (L28); battery life (L66); Bluetooth A2DP, HFP and LE Audio (L16); touchpad interrupt; Realtek fixups applied; boot under 3 s (L65); memory diet (L45); full-disk encryption unlocked by Leeloo (L32); secure and measured boot (L33).
+
+**A14 and breadth (M3).** Day-one kit and first boot; Wi-Fi coex, supplicant and sexnet wiring; display extend mode, HDMI audio, backlight, PSR; Radeon R6 and RADV (L52); AMD NPU for Zebra (L84); laptop breadth packs (L17); MediaTek M2 onward; Thunderbolt 4 docks and monitors (L29); desktop PC breadth (L92); printers and scanners (L78).
+
+**Browser.** Kaleidoscope window on its own thread (now); WebKit stage 1 `jsc` (Q1), WebCore (L39, Q2), Rust host with PKU processes (L57, Q3); passkeys and passwords (L58); extensions (L86); video calls (L74); HTTP/2, HTTP/3 and QUIC (L37); then Rust parts inside WebKit (L94).
+
+**Toolchains and compatibility.** Whole-tree self-build and LLVM on SexOS (L34); Node.js (L72); WebAssembly with a JIT (L56); Crossdress Linux speed (L35), Steam (L83), Windows the Wine way (L55); Android apps in a VM (L95); Sexport recomp ports (L73) and native games (L63).
+
+**Apps (M3-M4).** Office files that round-trip (L40); Vellum forms and signing (L41); Loom pro features and network places (L42, L36); Moan low latency (L43); Photos (L60), Maps (L77), Presentation (L59), Qupid library (L61), Matrix (L62); Polyamour GPU path tracer (L75); Splicy GPU timeline (L76); Vegavis as the system agent (L22); Zebra fast on the CPU (L23); accessibility (L44).
+
+**Security and rights (M1-M3).** Collar broker stage 1 and Keyholders (L18); firewall, per-app network rules and WireGuard (L19); nightly fuzzing of every parser continues; security rounds 3 and 4; outside audit before 1.0.
+
+**Server editions (M3-M4).** sexpod and the server base (L26); reverse proxy, ACME and DNS pods (L48); SMB/NFS (L67); media server (L80); Matrix homeserver (L81); Postgres and Redis-compatible pods (L87); X9 natively (L47); the sub-2 MiB appliance edition Nano (L91).
+
+**Release (M4-M5).** Graft for everyone (L89); settings and keychain sync (L79); snapshots and backups (L64); phone link (L88); installer polish, per-edition update channels, documentation, public scoreboard.
+
+## Risks and what could slow it down
+
+The plan is a best case; these are the things most likely to move its dates.
+
+| Risk | Effect | Answer |
+| --- | --- | --- |
+| Merge queue throughput stays low | Finished work piles up; x17 and master drift apart again | PR 1198 and #1186; never merge around the queue; batch low-risk PRs |
+| One x17 for all hardware proof | Trains queue behind each other; a broken laptop stops GPU and driver proof | Hardware replay (L13), A14 as a second lane, a spare x17 or second RTX laptop |
+| x17 tree and master diverge | Proven fixes are re-done twice; images built from the wrong tree | Finish the x17-to-master port, then build every image from master |
+| "Kernel half size" counted by moves into crates | Tree number falls while privileged code does not | Two-number guardrail (#1200); real service moves (program manager) next |
+| RTX features without oracle captures | Guessed GPU behaviour can hang or fault the card | Rule agreed 5 Dec: cite a capture or a Linux line, else ask Andreas for a Ventoy capture |
+| WebKit is large and slow to build | Browser compatibility slips past M4 | Keep improving today's engine and app responsiveness; build WebKit on CI, not the Mac |
+| A14 not yet delivered | All AMD code stays unproven | Day-one kit ready before it arrives; replay its first boot |
+| Agent capacity (Codex out of tokens, Gemini paused, plan limits) | Fewer lanes than planned | Pull model with 20-24 threads; Fable only for ports and kernel |
+| Mac disk space | Builds and OTA stop when the Mac fills | 200 GB free rule and the disk guard |
+| Third-party terms (YouTube, HEVC patents, NVIDIA firmware) | Stream Tube or codecs blocked in public releases | HEVC as an opt-in graft from a separate source; firmware from linux-firmware's redistributable files |
+| PKU-only isolation | A stray WRPKRU byte or a PKU limit is a security hole | Byte scans of all code, layout seeds, CET and outside audit before 1.0 |
+
+## Sources
+
+Project memory topic notes (megawave, GPU, kernel, CI, drivers, apps), Xaebia/sexos pull requests merged and open since 5 December 2026, the x17 scoreboard (docs/perf/SCOREBOARD.md, image 379), the 96-lane plan (plans/megawave-2026-12-05) and the project threads, all read on 6 December 2026.

@@ -10,7 +10,7 @@
 //! (SexOS has no pipes between programs yet) lines run as polyops commands.
 //! Info lists the report history (`Doc::info.reports`) with Blender's icons.
 //! Preferences > Add-ons lists the add-ons folder with enable checkboxes; the
-//! choice is kept in Polyamour's data folder.
+//! choice is kept in Polymour's data folder.
 use super::{header_menus, note, EditorKind};
 use crate::anim::{self, ReportKind};
 use crate::doc::Doc;
@@ -106,7 +106,7 @@ impl State {
         match cmd {
             "" => {}
             "help" | "help()" => {
-                self.lines.push((C_OUTPUT, "polyops commands (see docs/handoff/POLYAMOUR_PYTHON_2026_11_14.md):".into()));
+                self.lines.push((C_OUTPUT, "polyops commands (see docs/handoff/POLYMOUR_PYTHON_2026_11_14.md):".into()));
                 for chunk in COMMANDS.chunks(8) {
                     self.lines.push((C_OUTPUT, format!("    {}", chunk.join(" "))));
                 }

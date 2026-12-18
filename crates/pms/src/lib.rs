@@ -22,8 +22,10 @@ pub mod midi;
 pub mod moan;
 mod modal_bank;
 pub mod organ;
+pub mod percussion_designer;
 pub mod piano;
 pub mod plucked;
+pub mod presets;
 pub mod reed;
 pub mod resonator_fx;
 pub mod reverb;
@@ -32,6 +34,7 @@ pub mod smf;
 pub mod suite;
 pub mod trumpet;
 pub mod violin;
+pub mod vocal;
 pub mod wav;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_rt;
@@ -71,6 +74,7 @@ pub use sexos::{
 };
 pub use piano::{PianoKind, PianoParams, PianoSynth};
 pub use plucked::{PluckedKind, PluckedParams, PluckedSynth};
+pub use presets::{FactoryPreset, FACTORY_PRESETS};
 pub use reed::{BoreType, ReedAcoustics, ReedKind, ReedParams, ReedSynth, ReedType, ReedVoice};
 pub use resonator_fx::{BodyResonatorFx, BodyResonatorPreset};
 pub use suite::{InstrumentDef, Suite, CATALOG};
@@ -80,6 +84,7 @@ pub use trumpet::{
     TrumpetVoice,
 };
 pub use violin::ViolinEnsemble;
+pub use vocal::{Phoneme, PhonemeEvent, VocalMode, VocalParams, VocalSynth, VocalVoiceKind};
 pub use wear::{Wear, WearDomain};
 pub use world_plucked::{WorldPluckedKind, WorldPluckedParams, WorldPluckedSynth};
 pub use world_winds::{WorldWindKind, WorldWindSynth};

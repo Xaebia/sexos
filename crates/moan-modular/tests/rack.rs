@@ -263,7 +263,7 @@ fn test_all_factory_presets() {
 
 #[test]
 fn test_metadata_catalog_search_and_favorites() {
-    assert_eq!(CATALOG.len(), 19);
+    assert_eq!(CATALOG.len(), 33);
 
     let vco_meta = find_metadata(ModuleKind::AnalogVco);
     assert_eq!(vco_meta.name, "Analog VCO");
@@ -277,11 +277,11 @@ fn test_metadata_catalog_search_and_favorites() {
     assert_eq!(search_ariel[0].kind, ModuleKind::ArielFormantCv);
 
     let mut favs = ModuleFavorites::new();
-    assert!(!favs.is_favorite(ModuleKind::ArielFormantCv));
-    favs.set_favorite(ModuleKind::ArielFormantCv, true);
-    assert!(favs.is_favorite(ModuleKind::ArielFormantCv));
-    favs.set_favorite(ModuleKind::ArielFormantCv, false);
-    assert!(!favs.is_favorite(ModuleKind::ArielFormantCv));
+    assert!(!favs.is_favorite(ModuleKind::TextureGranularII));
+    favs.set_favorite(ModuleKind::TextureGranularII, true);
+    assert!(favs.is_favorite(ModuleKind::TextureGranularII));
+    favs.set_favorite(ModuleKind::TextureGranularII, false);
+    assert!(!favs.is_favorite(ModuleKind::TextureGranularII));
 }
 
 #[test]
@@ -319,12 +319,12 @@ fn test_no_std_math_helpers() {
 }
 
 #[test]
-fn test_bidule_host_and_matrix_mixer() {
+fn test_modular_plugin_host_and_matrix_mixer() {
     let mut g = PatchGraph::new();
 
     let track_in = g.add_module(ModuleKind::TrackIn).unwrap();
     let matrix = g.add_module(ModuleKind::MatrixMixer).unwrap();
-    let host = g.add_module(ModuleKind::BidulePluginHost).unwrap();
+    let host = g.add_module(ModuleKind::ModularPluginHost).unwrap();
     let out = g.add_module(ModuleKind::MasterOut).unwrap();
 
     if let Some(h) = g.find_node_mut(host) {

@@ -8,7 +8,7 @@
 
 use drag_vmm::memory::Ram;
 use drag_vmm::vmm::Vcpu;
-use sex_crossdress::process::{Host, WinProcess, Stop};
+use sex_tuxedo::process::{Host, WinProcess, Stop};
 use sex_pdx::vm::{exit, Exit, Regs, Segment, State, IO_IN};
 use std::os::fd::RawFd;
 
@@ -199,14 +199,14 @@ fn kvm_vcpu(kvm: RawFd, ram: &Ram) -> Kvm {
 #[test]
 fn the_test_program_runs_in_a_kvm_cell() {
     let Some(kvm) = open_kvm() else {
-        println!("[crossdress.kvm] SKIP no usable /dev/kvm: the cell did not run on hardware here");
+        println!("[tuxedo.kvm] SKIP no usable /dev/kvm: the cell did not run on hardware here");
         return;
     };
-    // CROSSDRESS_EXE runs another build of the test program (the gate's rebuild with the
+    // TUXEDO_EXE runs another build of the test program (the gate's rebuild with the
     // runner's own LLVM) instead of the checked-in one.
-    let exe = match std::env::var_os("CROSSDRESS_EXE") {
-        Some(path) => { println!("[crossdress.kvm] exe={}", path.to_string_lossy()); std::fs::read(path).expect("CROSSDRESS_EXE") }
-        None => sex_crossdress::TEST_EXE.to_vec(),
+    let exe = match std::env::var_os("TUXEDO_EXE") {
+        Some(path) => { println!("[tuxedo.kvm] exe={}", path.to_string_lossy()); std::fs::read(path).expect("TUXEDO_EXE") }
+        None => sex_tuxedo::TEST_EXE.to_vec(),
     };
     let mut proc = WinProcess::load(Ram::new(64 << 20).unwrap(), &exe).unwrap();
     let mut cpu = kvm_vcpu(kvm, &proc.cell.ram);
@@ -214,10 +214,10 @@ fn the_test_program_runs_in_a_kvm_cell() {
     let mut console = Console::default();
     let stop = proc.run(&mut cpu, &mut console);
     let text = String::from_utf8_lossy(&console.text);
-    for line in text.lines() { println!("[crossdress.kvm.out] {line}"); }
-    println!("[crossdress.kvm] stop={stop:?} counters={:?} last_fault={:?}", proc.counters, proc.last_fault);
+    for line in text.lines() { println!("[tuxedo.kvm.out] {line}"); }
+    println!("[tuxedo.kvm] stop={stop:?} counters={:?} last_fault={:?}", proc.counters, proc.last_fault);
     assert_eq!(stop, Stop::Exited(0), "the program finished cleanly");
-    assert!(text.contains(sex_crossdress::TEST_PASS), "every check in the program passed");
+    assert!(text.contains(sex_tuxedo::TEST_PASS), "every check in the program passed");
     assert_eq!(proc.counters.handled, 5, "five hardware exceptions went through the vectored handler");
 }
 
@@ -229,25 +229,25 @@ fn sine(frames: usize, offset: usize, hz: f64) -> Vec<f32> {
 
 #[test]
 fn a_windows_clap_plugin_processes_audio_in_a_kvm_cell() {
-    use sex_crossdress::clap::{ClapPlugin, ParamChange};
+    use sex_tuxedo::clap::{ClapPlugin, ParamChange};
     let Some(kvm) = open_kvm() else {
-        println!("[crossdress.kvm.clap] SKIP no usable /dev/kvm: the plugin did not run on hardware here");
+        println!("[tuxedo.kvm.clap] SKIP no usable /dev/kvm: the plugin did not run on hardware here");
         return;
     };
-    let file = match std::env::var_os("CROSSDRESS_CLAP") {
-        Some(path) => { println!("[crossdress.kvm.clap] plugin={}", path.to_string_lossy()); std::fs::read(path).expect("CROSSDRESS_CLAP") }
-        None => sex_crossdress::TEST_CLAP.to_vec(),
+    let file = match std::env::var_os("TUXEDO_CLAP") {
+        Some(path) => { println!("[tuxedo.kvm.clap] plugin={}", path.to_string_lossy()); std::fs::read(path).expect("TUXEDO_CLAP") }
+        None => sex_tuxedo::TEST_CLAP.to_vec(),
     };
     let mut plugin = ClapPlugin::load(Ram::new(64 << 20).unwrap(), &file).unwrap();
     let mut cpu = kvm_vcpu(kvm, &plugin.process.cell.ram);
     let mut console = Console::default();
     let r = plugin.open(&mut cpu, &mut console, "C:\\Program Files\\Common Files\\CLAP\\gain.clap");
-    println!("[crossdress.kvm.clap] open={r:?} counters={:?} last_fault={:?}", plugin.process.counters, plugin.process.last_fault);
+    println!("[tuxedo.kvm.clap] open={r:?} counters={:?} last_fault={:?}", plugin.process.counters, plugin.process.last_fault);
     r.unwrap();
     let d = &plugin.descriptor;
-    println!("[crossdress.kvm.clap] id={} name={:?} vendor={} version={} features={:?} params={:?}", d.id, d.name, d.vendor, d.version, d.features, plugin.params);
-    assert_eq!(d.id, "org.sexos.crossdress.test-gain");
-    assert_eq!(d.name, "Crossdress Test Gain");
+    println!("[tuxedo.kvm.clap] id={} name={:?} vendor={} version={} features={:?} params={:?}", d.id, d.name, d.vendor, d.version, d.features, plugin.params);
+    assert_eq!(d.id, "org.sexos.tuxedo.test-gain");
+    assert_eq!(d.name, "Tuxedo Test Gain");
     assert_eq!(d.features, ["audio-effect", "utility", "stereo"]);
     assert_eq!(plugin.params.len(), 1);
     assert_eq!((plugin.params[0].id, plugin.params[0].name.as_str(), plugin.params[0].min, plugin.params[0].max, plugin.params[0].default), (0, "Gain", 0.0, 2.0, 1.0));
@@ -277,91 +277,270 @@ fn a_windows_clap_plugin_processes_audio_in_a_kvm_cell() {
         reported.extend(pushed);
         at += frames;
     }
-    println!("[crossdress.kvm.clap] processed={at} frames reported={reported:?} counters={:?}", plugin.process.counters);
+    println!("[tuxedo.kvm.clap] processed={at} frames reported={reported:?} counters={:?}", plugin.process.counters);
     assert_eq!(reported, [ParamChange { time: 100, id: 0, value: 0.5 }, ParamChange { time: 300, id: 0, value: 1.5 }], "the plugin reported each change through out_events");
     assert_eq!(plugin.param_value(&mut cpu, &mut console, 0).unwrap(), Some(1.5));
     plugin.close(&mut cpu, &mut console).unwrap();
     assert!(plugin.process.counters.callbacks >= 6, "in_events.size/get and out_events.try_push reached the host");
-    println!("[crossdress.kvm.clap] ok: a Windows CLAP plugin processed {at} frames in a cell, bit-exact");
+    println!("[tuxedo.kvm.clap] ok: a Windows CLAP plugin processed {at} frames in a cell, bit-exact");
 }
 
 #[test]
 fn wines_ntdll_runs_in_a_kvm_cell() {
-    let Some(dll) = common::wine_dll("ntdll.dll") else { println!("[crossdress.kvm.wine] SKIP no CROSSDRESS_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
-    let Some(kvm) = open_kvm() else { println!("[crossdress.kvm.wine] SKIP no usable /dev/kvm"); return; };
+    let Some(dll) = common::wine_dll("ntdll.dll") else { println!("[tuxedo.kvm.wine] SKIP no TUXEDO_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
+    let Some(kvm) = open_kvm() else { println!("[tuxedo.kvm.wine] SKIP no usable /dev/kvm"); return; };
     let mut p = WinProcess::load_dll(Ram::new(128 << 20).unwrap(), &dll).unwrap();
-    sex_crossdress::nt::prepare_ntdll(&mut p).unwrap();
-    println!("[crossdress.kvm.wine] ntdll base={:#x} exports={} syscalls={}", p.base, p.exports.len(), p.syscall_names.len());
+    sex_tuxedo::nt::prepare_ntdll(&mut p).unwrap();
+    println!("[tuxedo.kvm.wine] ntdll base={:#x} exports={} syscalls={}", p.base, p.exports.len(), p.syscall_names.len());
     let mut cpu = kvm_vcpu(kvm, &p.cell.ram);
-    for line in common::exercise_ntdll(&mut cpu, &mut p) { println!("[crossdress.kvm.wine] {line}"); }
-    println!("[crossdress.kvm.wine] ok: Wine's ntdll.dll ran in a KVM cell (Rtl, CRT, NT system calls, heap)");
+    for line in common::exercise_ntdll(&mut cpu, &mut p) { println!("[tuxedo.kvm.wine] {line}"); }
+    println!("[tuxedo.kvm.wine] ok: Wine's ntdll.dll ran in a KVM cell (Rtl, CRT, NT system calls, heap)");
 }
 
 #[test]
 fn a_program_runs_on_wines_kernel32_in_a_kvm_cell() {
-    let Some(mut p) = common::wine_program() else { println!("[crossdress.kvm.wine] SKIP no CROSSDRESS_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
-    let Some(kvm) = open_kvm() else { println!("[crossdress.kvm.wine] SKIP no usable /dev/kvm"); return; };
+    let Some(mut p) = common::wine_program() else { println!("[tuxedo.kvm.wine] SKIP no TUXEDO_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
+    let Some(kvm) = open_kvm() else { println!("[tuxedo.kvm.wine] SKIP no usable /dev/kvm"); return; };
     let mut cpu = kvm_vcpu(kvm, &p.cell.ram);
     let mut out = common::Keep::default();
-    let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut out);
+    let stop = sex_tuxedo::wine::run(&mut p, &mut cpu, &mut out);
     let text = String::from_utf8_lossy(&out.text);
-    for line in text.lines() { println!("[crossdress.kvm.wine.out] {line}"); }
-    println!("[crossdress.kvm.wine] stop={stop:?} counters={:?}", p.counters);
-    assert!(text.contains(sex_crossdress::WINE_PASS), "the program's checks passed on Wine's kernel32");
-    assert_eq!(stop, sex_crossdress::process::Stop::Exited(0));
-    println!("[crossdress.kvm.wine] ok: a Windows program ran on Wine's kernel32 and kernelbase in a KVM cell");
+    for line in text.lines() { println!("[tuxedo.kvm.wine.out] {line}"); }
+    println!("[tuxedo.kvm.wine] stop={stop:?} counters={:?}", p.counters);
+    assert!(text.contains(sex_tuxedo::WINE_PASS), "the program's checks passed on Wine's kernel32");
+    assert_eq!(stop, sex_tuxedo::process::Stop::Exited(0));
+    println!("[tuxedo.kvm.wine] ok: a Windows program ran on Wine's kernel32 and kernelbase in a KVM cell");
 }
 
 #[test]
 fn a_crt_program_runs_on_wines_ucrtbase_in_a_kvm_cell() {
-    let Some(mut p) = common::crt_program() else { println!("[crossdress.kvm.crt] SKIP no CROSSDRESS_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
-    let Some(kvm) = open_kvm() else { println!("[crossdress.kvm.crt] SKIP no usable /dev/kvm"); return; };
+    let Some(mut p) = common::crt_program() else { println!("[tuxedo.kvm.crt] SKIP no TUXEDO_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
+    let Some(kvm) = open_kvm() else { println!("[tuxedo.kvm.crt] SKIP no usable /dev/kvm"); return; };
     let mut cpu = kvm_vcpu(kvm, &p.cell.ram);
     let mut out = common::Keep::default();
-    let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut out);
+    let stop = sex_tuxedo::wine::run(&mut p, &mut cpu, &mut out);
     let text = String::from_utf8_lossy(&out.text);
-    for line in text.lines() { println!("[crossdress.kvm.crt.out] {line}"); }
-    println!("[crossdress.kvm.crt] stop={stop:?} counters={:?}", p.counters);
-    assert!(text.contains(sex_crossdress::CRT_PASS), "the program's checks passed on Wine's ucrtbase");
-    assert_eq!(stop, sex_crossdress::process::Stop::Exited(0));
-    println!("[crossdress.kvm.crt] ok: a C-runtime program ran on Wine's ucrtbase in a KVM cell");
+    for line in text.lines() { println!("[tuxedo.kvm.crt.out] {line}"); }
+    println!("[tuxedo.kvm.crt] stop={stop:?} counters={:?}", p.counters);
+    assert!(text.contains(sex_tuxedo::CRT_PASS), "the program's checks passed on Wine's ucrtbase");
+    assert_eq!(stop, sex_tuxedo::process::Stop::Exited(0));
+    println!("[tuxedo.kvm.crt] ok: a C-runtime program ran on Wine's ucrtbase in a KVM cell");
 }
 
 #[test]
 fn an_msvc_style_program_runs_through_api_sets_in_a_kvm_cell() {
-    let Some(mut p) = common::msvc_program() else { println!("[crossdress.kvm.msvc] SKIP no CROSSDRESS_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
-    let Some(kvm) = open_kvm() else { println!("[crossdress.kvm.msvc] SKIP no usable /dev/kvm"); return; };
+    let Some(mut p) = common::msvc_program() else { println!("[tuxedo.kvm.msvc] SKIP no TUXEDO_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
+    let Some(kvm) = open_kvm() else { println!("[tuxedo.kvm.msvc] SKIP no usable /dev/kvm"); return; };
     let mut cpu = kvm_vcpu(kvm, &p.cell.ram);
     let mut out = common::Keep::default();
-    let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut out);
+    let stop = sex_tuxedo::wine::run(&mut p, &mut cpu, &mut out);
     let text = String::from_utf8_lossy(&out.text);
-    for line in text.lines() { println!("[crossdress.kvm.msvc.out] {line}"); }
-    println!("[crossdress.kvm.msvc] stop={stop:?} counters={:?}", p.counters);
-    assert!(text.contains(sex_crossdress::MSVC_PASS), "the program's checks passed through API sets and vcruntime140");
-    assert_eq!(stop, sex_crossdress::process::Stop::Exited(0));
-    println!("[crossdress.kvm.msvc] ok: an MSVC-style program ran through API sets and vcruntime140 in a KVM cell");
+    for line in text.lines() { println!("[tuxedo.kvm.msvc.out] {line}"); }
+    println!("[tuxedo.kvm.msvc] stop={stop:?} counters={:?}", p.counters);
+    assert!(text.contains(sex_tuxedo::MSVC_PASS), "the program's checks passed through API sets and vcruntime140");
+    assert_eq!(stop, sex_tuxedo::process::Stop::Exited(0));
+    println!("[tuxedo.kvm.msvc] ok: an MSVC-style program ran through API sets and vcruntime140 in a KVM cell");
 }
 
 /// Starts a Wine process on KVM, loads `file` with Wine's LdrLoadDll and runs the CX1
 /// audio checks on it.
 fn wine_clap_on_kvm(tag: &str, file: &[u8]) {
-    let Some(mut p) = common::wine_plugin_host(file) else { println!("[crossdress.kvm.{tag}] SKIP no CROSSDRESS_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
-    let Some(kvm) = open_kvm() else { println!("[crossdress.kvm.{tag}] SKIP no usable /dev/kvm"); return; };
+    let Some(mut p) = common::wine_plugin_host(file) else { println!("[tuxedo.kvm.{tag}] SKIP no TUXEDO_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
+    let Some(kvm) = open_kvm() else { println!("[tuxedo.kvm.{tag}] SKIP no usable /dev/kvm"); return; };
     let mut cpu = kvm_vcpu(kvm, &p.cell.ram);
     let mut out = common::Keep::default();
-    sex_crossdress::wine::start(&mut p, &mut cpu, &mut out).expect("Wine's loader initialized the process");
-    let (base, exports) = sex_crossdress::wine::load_library(&mut p, &mut cpu, &mut out, common::CLAP_PATH).expect("LdrLoadDll loaded the plugin");
-    println!("[crossdress.kvm.{tag}] plugin base={base:#x}");
+    sex_tuxedo::wine::start(&mut p, &mut cpu, &mut out).expect("Wine's loader initialized the process");
+    let (base, exports) = sex_tuxedo::wine::load_library(&mut p, &mut cpu, &mut out, common::CLAP_PATH).expect("LdrLoadDll loaded the plugin");
+    println!("[tuxedo.kvm.{tag}] plugin base={base:#x}");
     // The guest RAM block stays put, but the Ram handle the vCPU reads guest code through
     // moves with the process into the plugin: point the vCPU at the new place.
-    let mut plugin = sex_crossdress::clap::ClapPlugin::in_wine(p, &exports).unwrap();
+    let mut plugin = sex_tuxedo::clap::ClapPlugin::in_wine(p, &exports).unwrap();
     cpu.ram = &plugin.process.cell.ram;
-    for line in common::drive_gain_plugin(&mut plugin, &mut cpu, &mut out) { println!("[crossdress.kvm.{tag}] {line}"); }
-    println!("[crossdress.kvm.{tag}] ok: a CLAP plugin loaded by Wine's loader processed audio bit-exact in a KVM cell");
+    for line in common::drive_gain_plugin(&mut plugin, &mut cpu, &mut out) { println!("[tuxedo.kvm.{tag}] {line}"); }
+    println!("[tuxedo.kvm.{tag}] ok: a CLAP plugin loaded by Wine's loader processed audio bit-exact in a KVM cell");
 }
 
 #[test]
-fn a_clap_plugin_runs_in_a_wine_process_in_a_kvm_cell() { wine_clap_on_kvm("wineclap", sex_crossdress::TEST_CLAP); }
+fn a_clap_plugin_runs_in_a_wine_process_in_a_kvm_cell() { wine_clap_on_kvm("wineclap", sex_tuxedo::TEST_CLAP); }
 
 #[test]
-fn an_msvc_crt_clap_plugin_runs_in_a_wine_process_in_a_kvm_cell() { wine_clap_on_kvm("msvcclap", sex_crossdress::TEST_CLAP_MSVC); }
+fn an_msvc_crt_clap_plugin_runs_in_a_wine_process_in_a_kvm_cell() { wine_clap_on_kvm("msvcclap", sex_tuxedo::TEST_CLAP_MSVC); }
+
+/// Builds a minimal static x86-64 ELF64 (`ET_EXEC`) with one RX text segment at
+/// `0x40_1000` and one RW data page at `0x40_2000`.
+fn build_static_linux_elf(code: &[u8], data: &[u8]) -> Vec<u8> {
+    use sex_tuxedo::linux_elf::{
+        ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_EXEC, PF_R, PF_W, PF_X, PT_LOAD,
+    };
+    const PAGE: u64 = 0x1000;
+    const EHDR_SIZE: u64 = 64;
+    const PHDR_SIZE: u64 = 56;
+    const CODE_OFF: u64 = 0x1000;
+    const DATA_OFF: u64 = 0x2000;
+    const CODE_VA: u64 = 0x40_1000;
+    const DATA_VA: u64 = 0x40_2000;
+
+    let mut buf = vec![0u8; DATA_OFF as usize + data.len().max(1)];
+    buf[0..4].copy_from_slice(&ELF_MAGIC);
+    buf[4] = ELFCLASS64;
+    buf[5] = ELFDATA2LSB;
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+    buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&CODE_VA.to_le_bytes());
+    buf[32..40].copy_from_slice(&EHDR_SIZE.to_le_bytes());
+    buf[52..54].copy_from_slice(&(EHDR_SIZE as u16).to_le_bytes());
+    buf[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+    let p0 = EHDR_SIZE as usize;
+    buf[p0..p0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    buf[p0 + 4..p0 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+    buf[p0 + 8..p0 + 16].copy_from_slice(&CODE_OFF.to_le_bytes());
+    buf[p0 + 16..p0 + 24].copy_from_slice(&CODE_VA.to_le_bytes());
+    buf[p0 + 24..p0 + 32].copy_from_slice(&CODE_VA.to_le_bytes());
+    buf[p0 + 32..p0 + 40].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    buf[p0 + 40..p0 + 48].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    buf[p0 + 48..p0 + 56].copy_from_slice(&PAGE.to_le_bytes());
+
+    let p1 = p0 + PHDR_SIZE as usize;
+    buf[p1..p1 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    buf[p1 + 4..p1 + 8].copy_from_slice(&(PF_R | PF_W).to_le_bytes());
+    buf[p1 + 8..p1 + 16].copy_from_slice(&DATA_OFF.to_le_bytes());
+    buf[p1 + 16..p1 + 24].copy_from_slice(&DATA_VA.to_le_bytes());
+    buf[p1 + 24..p1 + 32].copy_from_slice(&DATA_VA.to_le_bytes());
+    buf[p1 + 32..p1 + 40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+    buf[p1 + 40..p1 + 48].copy_from_slice(&PAGE.to_le_bytes());
+    buf[p1 + 48..p1 + 56].copy_from_slice(&PAGE.to_le_bytes());
+
+    buf[CODE_OFF as usize..CODE_OFF as usize + code.len()].copy_from_slice(code);
+    buf[DATA_OFF as usize..DATA_OFF as usize + data.len()].copy_from_slice(data);
+    buf
+}
+
+#[test]
+fn a_static_linux_elf64_runs_syscalls_in_a_kvm_cell() {
+    use sex_tuxedo::linux_elf::{
+        LinuxProcess, LinuxStop, MemoryLinuxHost, CLOCK_MONOTONIC, MAP_ANONYMOUS, MAP_PRIVATE,
+        MMAP_BASE, PROT_READ, PROT_WRITE, SYS_CLOCK_GETTIME, SYS_EXIT_GROUP, SYS_MMAP, SYS_WRITE,
+    };
+    let Some(kvm) = open_kvm() else {
+        println!("[tuxedo.kvm.elf] SKIP no usable /dev/kvm: the Linux ELF cell did not run on hardware here");
+        return;
+    };
+
+    const MSG_VA: u32 = 0x0040_2000;
+    const TS_VA: u32 = 0x0040_2100;
+    const OUT_VA: u32 = 0x0040_2110;
+    const MARKER: u8 = 0x5A;
+    let msg = b"tuxedo: hello from Linux ELF64\n";
+
+    let mut code = Vec::new();
+    let mut patch_sites: Vec<(usize, u32)> = Vec::new();
+    let emit_jcc = |code: &mut Vec<u8>, op2: u8, err_code: u32, sites: &mut Vec<(usize, u32)>| {
+        code.extend_from_slice(&[0x0F, op2]);
+        sites.push((code.len(), err_code));
+        code.extend_from_slice(&0i32.to_le_bytes());
+    };
+
+    // 1. SYS_write(1, MSG_VA, msg.len())
+    code.push(0xB8);
+    code.extend_from_slice(&(SYS_WRITE as u32).to_le_bytes());
+    code.push(0xBF);
+    code.extend_from_slice(&1u32.to_le_bytes());
+    code.push(0xBE);
+    code.extend_from_slice(&MSG_VA.to_le_bytes());
+    code.push(0xBA);
+    code.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    code.extend_from_slice(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+    emit_jcc(&mut code, 0x85, 1, &mut patch_sites); // jne fail(1)
+
+    // 2. SYS_clock_gettime(CLOCK_MONOTONIC, TS_VA)
+    code.push(0xB8);
+    code.extend_from_slice(&(SYS_CLOCK_GETTIME as u32).to_le_bytes());
+    code.push(0xBF);
+    code.extend_from_slice(&CLOCK_MONOTONIC.to_le_bytes());
+    code.push(0xBE);
+    code.extend_from_slice(&TS_VA.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+    emit_jcc(&mut code, 0x85, 2, &mut patch_sites); // jne fail(2)
+    code.extend_from_slice(&[0x48, 0x8B, 0x1E]); // mov rbx, [rsi]
+    code.extend_from_slice(&[0x48, 0x0B, 0x5E, 0x08]); // or rbx, [rsi + 8]
+    code.extend_from_slice(&[0x48, 0x85, 0xDB]); // test rbx, rbx
+    emit_jcc(&mut code, 0x84, 3, &mut patch_sites); // jz fail(3)
+
+    // 3. SYS_mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    code.push(0xB8);
+    code.extend_from_slice(&(SYS_MMAP as u32).to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
+    code.push(0xBE);
+    code.extend_from_slice(&4096u32.to_le_bytes());
+    code.push(0xBA);
+    code.extend_from_slice(&(PROT_READ | PROT_WRITE).to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xBA]); // mov r10d, imm32
+    code.extend_from_slice(&(MAP_PRIVATE | MAP_ANONYMOUS).to_le_bytes());
+    code.extend_from_slice(&[0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov r8, -1
+    code.extend_from_slice(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+    emit_jcc(&mut code, 0x88, 4, &mut patch_sites); // js fail(4)
+    code.extend_from_slice(&[0xC6, 0x00, MARKER]); // mov byte ptr [rax], MARKER
+    code.extend_from_slice(&[0x0F, 0xB6, 0x08]); // movzx ecx, byte ptr [rax]
+    code.extend_from_slice(&[0x83, 0xF9, MARKER]); // cmp ecx, MARKER
+    emit_jcc(&mut code, 0x85, 5, &mut patch_sites); // jne fail(5)
+    code.push(0xBA);
+    code.extend_from_slice(&OUT_VA.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x89, 0x02]); // mov [rdx], rax
+    code.extend_from_slice(&[0x48, 0x89, 0x4A, 0x08]); // mov [rdx + 8], rcx
+
+    // 4. SYS_exit_group(42)
+    code.push(0xBF);
+    code.extend_from_slice(&42u32.to_le_bytes());
+    let do_exit = code.len();
+    code.push(0xB8);
+    code.extend_from_slice(&(SYS_EXIT_GROUP as u32).to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    code.extend_from_slice(&[0x0F, 0x0B]); // ud2
+
+    // Failure stubs: mov edi, err_code; jmp do_exit
+    for (site, err_code) in patch_sites {
+        let target = code.len();
+        let rel = (target as i32) - ((site + 4) as i32);
+        code[site..site + 4].copy_from_slice(&rel.to_le_bytes());
+        code.push(0xBF);
+        code.extend_from_slice(&err_code.to_le_bytes());
+        code.push(0xE9);
+        let jmp_end = code.len() + 4;
+        let back = (do_exit as i32) - (jmp_end as i32);
+        code.extend_from_slice(&back.to_le_bytes());
+    }
+
+    let elf = build_static_linux_elf(&code, msg);
+    let mut proc = LinuxProcess::load(Ram::new(16 << 20).unwrap(), &elf, &["tiny-elf"], &[]).unwrap();
+    let mut cpu = kvm_vcpu(kvm, &proc.cell.ram);
+    cpu.set_state(&proc.initial_state()).unwrap();
+    let mut host = MemoryLinuxHost::new();
+    host.clock_ns = 12_345_678_901;
+
+    let stop = proc.run(&mut cpu, &mut host);
+    println!("[tuxedo.kvm.elf] stop={stop:?} counters={:?}", proc.counters);
+    assert_eq!(stop, LinuxStop::Exited(42), "guest exited with code 42");
+    assert_eq!(host.stdout, msg, "SYS_write stdout matches message");
+    assert_eq!(proc.counters.syscalls, 4, "all four syscalls trapped via #UD and dispatched");
+
+    let mut ts = [0u8; 16];
+    proc.cell.read_user(TS_VA as u64, &mut ts).unwrap();
+    let tv_sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+    let tv_nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+    assert!(tv_sec > 0 || tv_nsec > 0, "clock_gettime wrote a non-zero timespec");
+    assert_eq!((tv_sec, tv_nsec), (12, 345_678_901));
+
+    let mapped_va = proc.cell.read_u64(OUT_VA as u64).unwrap();
+    let readback = proc.cell.read_u64(OUT_VA as u64 + 8).unwrap();
+    assert!(mapped_va >= MMAP_BASE, "mmap returned a valid user address");
+    assert_eq!(readback, MARKER as u64, "marker byte written and read back from mapped page");
+    println!("[tuxedo.kvm.elf] ok: static Linux ELF64 ran write/clock_gettime/mmap/exit_group in a KVM cell");
+}

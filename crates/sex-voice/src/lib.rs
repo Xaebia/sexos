@@ -6,7 +6,9 @@
 extern crate alloc;
 
 pub mod phoneme_g2p;
+pub mod protocol_v2;
 pub mod tts_synthesizer;
+pub mod voice_bank;
 
 pub const VERSION: u8 = 1;
 pub const MAX_FRAME: usize = 4096;

@@ -24,7 +24,7 @@ Satin is a library inside the program that uses Vulkan, the way Mesa's NVK lives
 Linux program. What makes that safe on SexOS is the capability model, not a kernel driver:
 
 ```
- program (llama.cpp, Polyamour, Kaleidoscope WebGPU...)
+ program (llama.cpp, Polymour, Kaleidoscope WebGPU...)
    Satin (vk* API)  ──  Bobbin (SPIR-V -> sm_86, at vkCreateComputePipelines)
      │  writes push buffers + GPFIFO entries, rings the doorbell: no syscall per submit
      │  capabilities: GpuContext (channel + VA space), GpuMemory objects
@@ -42,7 +42,7 @@ Linux program. What makes that safe on SexOS is the capability model, not a kern
   is a revocable capability.
 - **Memory is `GpuMemory` capabilities**: VRAM (`NV01_MEMORY_LOCAL_USER`), pinned system
   pages lent through the IOMMU (syscall 90), or VRAM seen through BAR1. They can be passed
-  to another program (the dma-buf of SexOS: Polyamour renders, Silk composites), and
+  to another program (the dma-buf of SexOS: Polymour renders, Silk composites), and
   revoking one unmaps it from every GPU VA space.
 - **Satin sub-allocates** inside those objects in user space (`heap.rs`), so
   `vkAllocateMemory` is usually free of IPC.

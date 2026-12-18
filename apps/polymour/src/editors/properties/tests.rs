@@ -358,7 +358,7 @@ fn eevee_and_workbench_engines_drive_f12() {
 #[test]
 fn ctrl_f12_renders_the_frame_range_to_files() {
     let mut app = app();
-    let dir = std::env::temp_dir().join(format!("polyamour-anim-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("polymour-anim-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let st = &mut app.doc.settings;
     st.output_path = format!("{}/f", dir.display());
@@ -448,7 +448,7 @@ fn search_hides_panels_without_matches() {
 }
 
 /// Screenshots of every tab for visual review:
-/// `SHOT_DIR=/some/dir cargo test -p polyamour shots -- --ignored`.
+/// `SHOT_DIR=/some/dir cargo test -p polymour shots -- --ignored`.
 #[test]
 #[ignore]
 fn shots() {

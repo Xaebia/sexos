@@ -4,3 +4,9 @@ version = "0.1.0"
 edition = "2021"
 license.workspace = true
 description = "Moan's non-destructive, frame-accurate audio timeline and mixer"
+
+[features]
+default = []
+# Enables direct x86_64 RDPKRU/WRPKRU instructions for SexOS protection-key
+# domain switches (used in privileged audio trampolines and bare-metal targets).
+sexos-pku = []

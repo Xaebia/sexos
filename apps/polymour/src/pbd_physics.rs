@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Position-Based Dynamics (PBD) cloth solver and rigid-body AABB impulse
-//! resolution for Polyamour.
+//! resolution for Polymour.
 //!
 //! Pure-Rust, zero-dependency physics engine featuring:
 //! - [`PbdCloth`]: Verlet / Position-Based Dynamics particle solver with

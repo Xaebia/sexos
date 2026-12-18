@@ -8,4 +8,5 @@ pub mod browser_session;
 pub mod cinema_bridge;
 pub mod local_ai_copilot;
 pub mod site_compat_harness;
+pub mod x9_bridge;
 pub mod x9_tab_teleport;

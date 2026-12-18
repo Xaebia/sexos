@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Polyamour 3D Studio Live Pipeline Orchestrator.
+//! Polymour 3D Studio Live Pipeline Orchestrator.
 //!
-//! Unifies Polyamour's 3D subsystems into a single end-to-end
-//! [`PolyamourStudioSession`] workflow:
-//! 1. **Scene assembly & animation** ([`PolyamourStudioSession::evaluate_frame`]):
+//! Unifies Polymour's 3D subsystems into a single end-to-end
+//! [`PolymourStudioSession`] workflow:
+//! 1. **Scene assembly & animation** ([`PolymourStudioSession::evaluate_frame`]):
 //!    Evaluates [`FCurve`] / [`NlaStack`] channels together with [`ConstraintStack`]
 //!    and analytic 2-bone IK ([`solve_two_bone_ik`]).
 //! 2. **Cycles-style path-trace & edge-avoiding denoise**
-//!    ([`PolyamourStudioSession::render_and_denoise_frame`]):
+//!    ([`PolymourStudioSession::render_and_denoise_frame`]):
 //!    Progressive Monte Carlo path tracing ([`PathTracer`], [`PtAccumulator`])
 //!    followed by SVGF-style 5×5 B3-spline À-Trous wavelet denoising
 //!    ([`denoise_accumulator`]).
 //! 3. **Game / WebGL asset export**
-//!    ([`PolyamourStudioSession::build_lod_and_bake`]):
+//!    ([`PolymourStudioSession::build_lod_and_bake`]):
 //!    Generates `LOD0..LOD3` via Garland–Heckbert QEM decimation ([`LodChain`])
 //!    and bakes tangent-space Normal, Ambient Occlusion, and Mean Curvature maps
 //!    with UV gutter dilation ([`TextureBaker`]).
 //! 4. **Splicy bridge export & X9 distributed tile partitioning**
-//!    ([`PolyamourStudioSession::export_for_splicy`],
-//!    [`PolyamourStudioSession::partition_render_tiles`]):
+//!    ([`PolymourStudioSession::export_for_splicy`],
+//!    [`PolymourStudioSession::partition_render_tiles`]):
 //!    Emits `SXMG` v1 motion-graphics bundles ([`MotionGraphicsBundle`]) and
 //!    `SXRP` v1 multi-pass Beauty / Depth / Normal / Cryptomatte stacks
 //!    ([`RenderPassStack`]), plus deterministic X9 cluster tile-render chunks.
@@ -48,7 +48,7 @@ use crate::texture_bake::{BakeConfig, BakeMesh, BakedMaps, TextureBaker};
 // Error Type
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`PolyamourStudioSession`] pipeline operations.
+/// Errors returned by [`PolymourStudioSession`] pipeline operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StudioPipelineError {
     /// `SXMG` v1 motion-graphics serialization/validation error.
@@ -214,7 +214,7 @@ impl EvaluatedFrame {
 // Path-Trace + À-Trous Denoise Output
 // ---------------------------------------------------------------------------
 
-/// Output of [`PolyamourStudioSession::render_and_denoise_frame`].
+/// Output of [`PolymourStudioSession::render_and_denoise_frame`].
 #[derive(Clone, Debug)]
 pub struct StudioRenderOutput {
     pub width: usize,
@@ -256,7 +256,7 @@ impl StudioRenderOutput {
 // Game / WebGL Asset Export (LOD0..LOD3 + Baked Maps)
 // ---------------------------------------------------------------------------
 
-/// Complete Game / WebGL asset bundle produced by [`PolyamourStudioSession::build_lod_and_bake`].
+/// Complete Game / WebGL asset bundle produced by [`PolymourStudioSession::build_lod_and_bake`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct GameAssetBundle {
     pub asset_name: String,
@@ -288,7 +288,7 @@ impl GameAssetBundle {
 // Splicy Bridge Export Package (SXMG v1 + SXRP v1)
 // ---------------------------------------------------------------------------
 
-/// Configuration for [`PolyamourStudioSession::export_for_splicy`].
+/// Configuration for [`PolymourStudioSession::export_for_splicy`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SplicyExportConfig {
     /// Storage precision for color/normal passes in `SXRP` (`HalfF16` or `FloatF32`).
@@ -409,14 +409,14 @@ pub fn partition_render_tiles(
 }
 
 // ---------------------------------------------------------------------------
-// Unified Polyamour Studio Session
+// Unified Polymour Studio Session
 // ---------------------------------------------------------------------------
 
 /// Unified 3D studio pipeline session orchestrating animation, IK rigging,
 /// progressive path tracing + À-Trous denoising, LOD + texture map baking,
 /// Splicy `SXMG`/`SXRP` export, and X9 distributed tile-render partitioning.
 #[derive(Clone, Debug)]
-pub struct PolyamourStudioSession {
+pub struct PolymourStudioSession {
     pub name: String,
     pub width: u32,
     pub height: u32,
@@ -447,7 +447,7 @@ pub struct PolyamourStudioSession {
     pub lower_thirds: Vec<LowerThirdTemplate>,
 }
 
-impl PolyamourStudioSession {
+impl PolymourStudioSession {
     /// Create a new studio session with sensible defaults (60 fps, 120 frames).
     pub fn new(name: impl Into<String>, width: u32, height: u32) -> Self {
         let aspect = width.max(1) as f32 / height.max(1) as f32;
@@ -906,7 +906,7 @@ mod tests {
 
     #[test]
     fn evaluate_frame_runs_fcurve_nla_and_constrained_two_bone_ik() {
-        let mut session = PolyamourStudioSession::new("ik_walk_shot", 64, 64);
+        let mut session = PolymourStudioSession::new("ik_walk_shot", 64, 64);
 
         // Base F-Curve driving X motion linearly from 0.0 -> 2.0 over [0, 2s].
         let mut x_curve = FCurve::new("arm_r.target.x");
@@ -996,7 +996,7 @@ mod tests {
 
     #[test]
     fn render_and_denoise_frame_produces_valid_hdr_and_reduces_noise() {
-        let mut session = PolyamourStudioSession::new("cycles_denoise_test", 24, 24);
+        let mut session = PolymourStudioSession::new("cycles_denoise_test", 24, 24);
         session.pt_config.max_bounces = 3;
         session.pt_config.seed = 42;
         session.atrous_config = AtrousConfig {
@@ -1038,7 +1038,7 @@ mod tests {
 
     #[test]
     fn build_lod_and_bake_generates_lod0_to_lod3_and_dilated_maps() {
-        let session = PolyamourStudioSession::new("game_asset_test", 32, 32);
+        let session = PolymourStudioSession::new("game_asset_test", 32, 32);
         let high_poly = make_subdivided_uv_patch(10, 0.25); // 200 triangles
 
         let bake_cfg = BakeConfig {
@@ -1118,7 +1118,7 @@ mod tests {
 
     #[test]
     fn export_for_splicy_roundtrips_sxmg_and_sxrp_with_cryptomatte() {
-        let mut session = PolyamourStudioSession::new("splicy_title_card", 20, 16);
+        let mut session = PolymourStudioSession::new("splicy_title_card", 20, 16);
         session.fps_num = 60;
         session.fps_den = 1;
         session.frame_count = 180;
@@ -1155,7 +1155,7 @@ mod tests {
             blend_hint: LayerBlendHint::PremultipliedOver,
             text_slots: vec![TextSlot {
                 slot_id: "headline".to_string(),
-                default_text: "POLYAMOUR 3D".to_string(),
+                default_text: "POLYMOUR 3D".to_string(),
                 font_family: "Inter Bold".to_string(),
                 font_size_px: 42.0,
                 color_rgba: [1.0, 1.0, 1.0, 1.0],
@@ -1219,7 +1219,7 @@ mod tests {
 
     #[test]
     fn partition_render_tiles_covers_frame_without_overlap_and_balances_x9_nodes() {
-        let session = PolyamourStudioSession::new("x9_farm_shot", 1920, 1080);
+        let session = PolymourStudioSession::new("x9_farm_shot", 1920, 1080);
         let tiles = session.partition_render_tiles(256, 8);
 
         // 1920 / 256 = 8 cols (7*256 + 128), 1080 / 256 = 5 rows (4*256 + 56) => 40 tiles.
@@ -1256,7 +1256,7 @@ mod tests {
 
     #[test]
     fn full_studio_pipeline_end_to_end() {
-        let mut session = PolyamourStudioSession::new("hero_turntable_e2e", 24, 16);
+        let mut session = PolymourStudioSession::new("hero_turntable_e2e", 24, 16);
         session.pt_config.max_bounces = 2;
         session.atrous_config.iterations = 2;
 

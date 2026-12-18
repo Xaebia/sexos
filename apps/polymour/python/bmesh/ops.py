@@ -844,7 +844,7 @@ def bevel(bm, geom=(), offset=0.0, offset_type='OFFSET', profile_type='SUPERELLI
           clamp_overlap=False, material=-1, loop_slide=True, mark_seam=False, mark_sharp=False, harden_normals=False,
           face_strength_mode='NONE', miter_outer='SHARP', miter_inner='SHARP', spread=0.1, custom_profile=None,
           vmesh_method='ADJ'):
-    """Runs Polyamour's own bevel on a temporary copy (needs a live Polyamour)."""
+    """Runs Polymour's own bevel on a temporary copy (needs a live Polymour)."""
     from ._remote import run_on_copy
     edges = set(_edges(geom))
     verts = set(_verts(geom))

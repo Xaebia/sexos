@@ -1,0 +1,395 @@
+{
+  "hermes": "48bc1200557b2cc8d043319b43e4bb227e1a468d",
+  "suite": "development",
+  "excluded": [],
+  "quix": "4257f44b0ff1181dedaedee6a447e133219fcebf",
+  "model": "llama32-3b-mlx4",
+  "limit": 6,
+  "max_tokens": 384,
+  "runtime": {
+    "crates/sex-agent/src/lib.rs": "49a509582a0b0e7d3a1eae938227ce48f8d4a0b465c9a54449fc610736f90ae1",
+    "crates/sex-agent/src/repair.rs": "33ae80f3d2b312f066c8c0084fc7f1c5c0c9e70528b2000916a57b748222f098",
+    "apps/vegavis/src/main.rs": "de1969ac9b5565ea08455ed048ef78bbf7d44cee7d72a149e6f20da376d678b2",
+    "crates/tailor-core/examples/bench_body.rs": "5f777f93900e90a307140a3e64a354f73afe9533ecef25c544e32c278fcde141",
+    "scripts/agent_transport.py": "8d44c0439023f4ea2b2c9ce720549ac3801bf46c8dcffd724b9032c1309bdef6",
+    "scripts/agent_code_bench.py": "f31394b882785891c57e0f553d3374f639b873ff7a22910df2218061d448231c",
+    "scripts/agent_code_tests.py": "d1d735f85dd80c5e7c6682dca1b64e2bf532d83a71650470b98f896cf08891b6",
+    "scripts/agent_repair_workspace.py": "96980b2f26053559796f7cc52b7c44778e64e5fffd44c47d9d6bfba676cae4c4",
+    "crates/tailor-core/src/provider.rs": "49cefa498e486815b5a08a5b30639144e9fb0e495999c4193bfeee62fb8d18f8",
+    "apps/vegavis/src/app.rs": "4711a2a47dbae9bf4df67bdf1b001b3188c5c3bd6a96f64ca303a1ce24fec271"
+  },
+  "rows": [
+    {
+      "task": "bitcount",
+      "profile": "vegavis",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "\ndef bitcount(n):\n    count = 0\n    while n:\n        n &= n - 1\n        count += 1\n    return count\n\n\n\"\"\"\nBitcount\nbitcount\n\n\nInput:\n    n: a nonnegative int\n\nOutput:\n    The number of 1-bits in the binary encoding of n\n\nExamples:\n    >>> bitcount(127)\n    7\n    >>> bitcount(128)\n    1\n\"\"\"\n",
+      "elapsed_ms": 56.42,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "24bb1001486884324441e3fd0605c80ffffa6a7306ccf58ae950a6e4e34c6528",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "24bb1001486884324441e3fd0605c80ffffa6a7306ccf58ae950a6e4e34c6528",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 140.49
+    },
+    {
+      "task": "bitcount",
+      "profile": "tailor",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "\ndef bitcount(n):\n    count = 0\n    while n:\n        n &= n - 1\n        count += 1\n    return count\n\n\n\"\"\"\nBitcount\nbitcount\n\n\nInput:\n    n: a nonnegative int\n\nOutput:\n    The number of 1-bits in the binary encoding of n\n\nExamples:\n    >>> bitcount(127)\n    7\n    >>> bitcount(128)\n    1\n\"\"\"\n",
+      "elapsed_ms": 46.15,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "24bb1001486884324441e3fd0605c80ffffa6a7306ccf58ae950a6e4e34c6528",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "24bb1001486884324441e3fd0605c80ffffa6a7306ccf58ae950a6e4e34c6528",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 133.95
+    },
+    {
+      "task": "bucketsort",
+      "profile": "tailor",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "def bucketsort(arr, k):\n    counts = [0] * k\n    for x in arr:\n        counts[x] += 1\n\n    sorted_arr = []\n    for i, count in enumerate(counts):\n        sorted_arr.extend([i] * count)\n\n    return sorted_arr\n\n\n\n\"\"\"\nBucket Sort\n\n\nInput:\n    arr: A list of small ints\n    k: Upper bound of the size of the ints in arr (not inclusive)\n\nPrecondition:\n    all(isinstance(x, int) and 0 <= x < k for x in arr)\n\nOutput:\n    The elements of arr in sorted order\n\"\"\"\n",
+      "elapsed_ms": 55.7,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "5b072ff85c439769e2c957c8152cd224a713791902d7c59cabd8c6dd1e60ac04",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "5b072ff85c439769e2c957c8152cd224a713791902d7c59cabd8c6dd1e60ac04",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 186.45
+    },
+    {
+      "task": "bucketsort",
+      "profile": "vegavis",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "def bucketsort(arr, k):\n    counts = [0] * k\n    for x in arr:\n        counts[x] += 1\n\n    sorted_arr = []\n    for i, count in enumerate(counts):\n        sorted_arr.extend([i] * count)\n\n    return sorted_arr\n\n\n\n\"\"\"\nBucket Sort\n\n\nInput:\n    arr: A list of small ints\n    k: Upper bound of the size of the ints in arr (not inclusive)\n\nPrecondition:\n    all(isinstance(x, int) and 0 <= x < k for x in arr)\n\nOutput:\n    The elements of arr in sorted order\n\"\"\"\n",
+      "elapsed_ms": 67.64,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "5b072ff85c439769e2c957c8152cd224a713791902d7c59cabd8c6dd1e60ac04",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "5b072ff85c439769e2c957c8152cd224a713791902d7c59cabd8c6dd1e60ac04",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 157.22
+    },
+    {
+      "task": "find_first_in_sorted",
+      "profile": "vegavis",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "def find_first_in_sorted(arr, x):\n    lo = 0\n    hi = len(arr)\n\n    while lo < hi:\n        mid = (lo + hi) // 2\n\n        if x == arr[mid] and (mid == 0 or x != arr[mid - 1]):\n            return mid\n\n        elif x <= arr[mid]:\n            hi = mid\n\n        else:\n            lo = mid + 1\n\n    return -1\n\n\n\"\"\"\nFancy Binary Search\nfancy-binsearch\n\n\nInput:\n    arr: A sorted list of ints\n    x: A value to find\n\nOutput:\n    The lowest index i such that arr[i] == x, or -1 if x not in arr\n\nExample:\n    >>> find_first_in_sorted([3, 4, 5, 5, 5, 5, 6], 5)\n    2\n\"\"\"\n",
+      "elapsed_ms": 55.42,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "6d52b8acd8e6074dff2f765a566bd141d67bb19d665af6aefae16372a5e1657a",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "6d52b8acd8e6074dff2f765a566bd141d67bb19d665af6aefae16372a5e1657a",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 152.13
+    },
+    {
+      "task": "find_first_in_sorted",
+      "profile": "tailor",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "def find_first_in_sorted(arr, x):\n    lo = 0\n    hi = len(arr)\n\n    while lo < hi:\n        mid = (lo + hi) // 2\n\n        if x == arr[mid] and (mid == 0 or x != arr[mid - 1]):\n            return mid\n\n        elif x <= arr[mid]:\n            hi = mid\n\n        else:\n            lo = mid + 1\n\n    return -1\n\n\n\"\"\"\nFancy Binary Search\nfancy-binsearch\n\n\nInput:\n    arr: A sorted list of ints\n    x: A value to find\n\nOutput:\n    The lowest index i such that arr[i] == x, or -1 if x not in arr\n\nExample:\n    >>> find_first_in_sorted([3, 4, 5, 5, 5, 5, 6], 5)\n    2\n\"\"\"\n",
+      "elapsed_ms": 47.61,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "6d52b8acd8e6074dff2f765a566bd141d67bb19d665af6aefae16372a5e1657a",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "6d52b8acd8e6074dff2f765a566bd141d67bb19d665af6aefae16372a5e1657a",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 136.37
+    },
+    {
+      "task": "find_in_sorted",
+      "profile": "tailor",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "def find_in_sorted(arr, x):\n    def binsearch(start, end):\n        if start == end:\n            return -1\n        mid = start + (end - start) // 2\n        if x < arr[mid]:\n            return binsearch(start, mid)\n        elif x > arr[mid]:\n            return binsearch(mid + 1, end)\n        else:\n            return mid\n\n    return binsearch(0, len(arr))\n\n\n\n\n\"\"\"\nBinary Search\n\nInput:\n    arr: A sorted list of ints\n    x: A value to find\n\nOutput:\n    An index i such that arr[i] == x, or -1 if x not in arr\n\nExample:\n    >>> find_in_sorted([3, 4, 5, 5, 5, 5, 6], 5)\n    3\n\"\"\"\n",
+      "elapsed_ms": 47.28,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "36b584bf56ae774a500fbfe51e7a473b7819f00723feb4b9c4651aa496f8246e",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "36b584bf56ae774a500fbfe51e7a473b7819f00723feb4b9c4651aa496f8246e",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 153.73
+    },
+    {
+      "task": "find_in_sorted",
+      "profile": "vegavis",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "def find_in_sorted(arr, x):\n    def binsearch(start, end):\n        if start == end:\n            return -1\n        mid = start + (end - start) // 2\n        if x < arr[mid]:\n            return binsearch(start, mid)\n        elif x > arr[mid]:\n            return binsearch(mid + 1, end)\n        else:\n            return mid\n\n    return binsearch(0, len(arr))\n\n\n\n\n\"\"\"\nBinary Search\n\nInput:\n    arr: A sorted list of ints\n    x: A value to find\n\nOutput:\n    An index i such that arr[i] == x, or -1 if x not in arr\n\nExample:\n    >>> find_in_sorted([3, 4, 5, 5, 5, 5, 6], 5)\n    3\n\"\"\"\n",
+      "elapsed_ms": 69.46,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "36b584bf56ae774a500fbfe51e7a473b7819f00723feb4b9c4651aa496f8246e",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "36b584bf56ae774a500fbfe51e7a473b7819f00723feb4b9c4651aa496f8246e",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 169.78
+    },
+    {
+      "task": "flatten",
+      "profile": "vegavis",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "def flatten(arr):\n    for x in arr:\n        if isinstance(x, list):\n            for y in flatten(x):\n                yield y\n        else:\n            yield x\n\n\n\n\"\"\"\nFlatten\n\nFlattens a nested list data structure into a single list.\n\n\nInput:\n    arr: A list\n\nPrecondition:\n    The input has no list containment cycles\n\nOutput:\n    A generator for the input's non-list objects\n\nExample:\n    >>> list(flatten([[1, [], [2, 3]], [[4]], 5]))\n    [1, 2, 3, 4, 5]\n\"\"\"\n",
+      "elapsed_ms": 57.2,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "d4933e1703965abc2ff647a553e61c7b630641d6497a3a02910fd7ef176e489a",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "d4933e1703965abc2ff647a553e61c7b630641d6497a3a02910fd7ef176e489a",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 183.6
+    },
+    {
+      "task": "flatten",
+      "profile": "tailor",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "def flatten(arr):\n    for x in arr:\n        if isinstance(x, list):\n            for y in flatten(x):\n                yield y\n        else:\n            yield x\n\n\n\n\"\"\"\nFlatten\n\nFlattens a nested list data structure into a single list.\n\n\nInput:\n    arr: A list\n\nPrecondition:\n    The input has no list containment cycles\n\nOutput:\n    A generator for the input's non-list objects\n\nExample:\n    >>> list(flatten([[1, [], [2, 3]], [[4]], 5]))\n    [1, 2, 3, 4, 5]\n\"\"\"\n",
+      "elapsed_ms": 66.42,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "d4933e1703965abc2ff647a553e61c7b630641d6497a3a02910fd7ef176e489a",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "d4933e1703965abc2ff647a553e61c7b630641d6497a3a02910fd7ef176e489a",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 163.09
+    },
+    {
+      "task": "gcd",
+      "profile": "tailor",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "def gcd(a, b):\n    if b == 0:\n        return a\n    else:\n        return gcd(b, a % b)\n\n\n\"\"\"\nInput:\n    a: A nonnegative int\n    b: A nonnegative int\n\n\nGreatest Common Divisor\n\nPrecondition:\n    isinstance(a, int) and isinstance(b, int)\n\nOutput:\n    The greatest int that divides evenly into a and b\n\nExample:\n    >>> gcd(35, 21)\n    7\n\n\"\"\"\n",
+      "elapsed_ms": 57.47,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "a0ec600c411a124edcda62d627b22aa8ce29c4eda65dbf5927e12e4f3c344213",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "a0ec600c411a124edcda62d627b22aa8ce29c4eda65dbf5927e12e4f3c344213",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 155.44
+    },
+    {
+      "task": "gcd",
+      "profile": "vegavis",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": false,
+      "source": "def gcd(a, b):\n    if b == 0:\n        return a\n    else:\n        return gcd(b, a % b)\n\n\n\"\"\"\nInput:\n    a: A nonnegative int\n    b: A nonnegative int\n\n\nGreatest Common Divisor\n\nPrecondition:\n    isinstance(a, int) and isinstance(b, int)\n\nOutput:\n    The greatest int that divides evenly into a and b\n\nExample:\n    >>> gcd(35, 21)\n    7\n\n\"\"\"\n",
+      "elapsed_ms": 58.04,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "try_patch",
+          "public": "PASS",
+          "sha256": "a0ec600c411a124edcda62d627b22aa8ce29c4eda65dbf5927e12e4f3c344213",
+          "cached": false
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "a0ec600c411a124edcda62d627b22aa8ce29c4eda65dbf5927e12e4f3c344213",
+          "cached": true
+        }
+      ],
+      "calls": [],
+      "verified_ms": 167.04
+    }
+  ]
+}

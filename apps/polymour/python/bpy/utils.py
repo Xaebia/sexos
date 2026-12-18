@@ -3,8 +3,8 @@
 import os
 import sys
 
-from polyamour.rna import register_class, unregister_class  # noqa: F401
-from polyamour import addons as _addons
+from polymour.rna import register_class, unregister_class  # noqa: F401
+from polymour import addons as _addons
 
 
 def register_classes_factory(classes):
@@ -60,7 +60,7 @@ def unregister_preset_path(path):
 
 
 def _user_dir():
-    base = os.environ.get('POLYAMOUR_USER_DIR') or os.path.join(os.path.expanduser('~'), '.polyamour')
+    base = os.environ.get('POLYMOUR_USER_DIR') or os.path.join(os.path.expanduser('~'), '.polymour')
     return base
 
 

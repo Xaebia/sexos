@@ -146,10 +146,22 @@ pub static COMMANDS: &[Signature] = &[
     sig("echo", "<value>...", "The values given (a list when more than one)", "core", &[], S::Atoms, K::None, true),
     sig("seq", "<first> [step] <last>", "A list of numbers from first to last", "core", &[], S::Atoms, K::None, true),
     sig("help", "[command]", "List the commands, or explain one", "core", &[], S::Atoms, K::Command, true),
+    // Futuristic non-POSIX data & object verbs.
+    sig("find", "<pattern> [target]...", "Search text lines, lists, tables, or folder entries (* and ? globs supported)", "filters", &[f("ignore-case", Some('i'), false, "match without regard to case"), f("invert", Some('v'), false, "keep non-matching items instead")], S::Atoms, K::Column, true),
+    sig("sort", "", "Sort a list or lines of text", "filters", &[f("reverse", Some('r'), false, "largest first"), f("unique", Some('u'), false, "drop duplicate items"), f("numeric", Some('n'), false, "compare as numbers")], S::Atoms, K::None, true),
+    sig("table-update", "<column> <expression>", "Set a column in every row (unambiguous alias for `update`)", "filters", &[], S::ColumnThenExpr, K::Column, true),
+    sig("compare", "<a_or_file> <b_or_file>", "Compare two files or structured values into a hunk/diff table", "files", &[], S::Atoms, K::Path, true),
+    sig("replace", "<from> <to>", "Translate or delete (-d) characters across text or lists", "strings", &[f("delete", Some('d'), false, "delete characters in <from> instead of translating")], S::Atoms, K::None, true),
+    sig("measure", "", "Measure lines, words, and bytes of text, binary, or lists", "strings", &[f("lines", Some('l'), false, "return only the line count"), f("words", Some('w'), false, "return only the word count"), f("bytes", Some('c'), false, "return only the byte count")], S::Atoms, K::None, true),
+    // SexOS Capabilities & X9/SXP namespace.
+    sig("cap ls", "", "List active capability grants for this shell domain", "system", &[], S::Atoms, K::None, true),
+    sig("cap check", "<capability>", "Check whether this shell domain holds a capability", "system", &[], S::Atoms, K::None, true),
+    sig("x9 stat", "<path>", "Inspect X9/SXP NodeStat metadata (kind, size, mode, etag) for a path", "files", &[], S::Atoms, K::Path, true),
+    sig("x9 list", "[path]", "List an X9/SXP namespace folder with mode and size", "files", &[], S::Atoms, K::Path, true),
 ];
 
 /// Words that only begin two-word commands (`math sum`).
-pub const NAMESPACES: &[&str] = &["math", "str", "split", "to", "from", "date"];
+pub const NAMESPACES: &[&str] = &["math", "str", "split", "to", "from", "date", "cap", "x9"];
 
 /// Words with meaning of their own in conditions and statements.
 pub const KEYWORDS: &[&str] = &["let", "and", "or", "xor", "not", "contains", "in", "not-in", "mod", "starts-with", "ends-with", "true", "false", "null"];

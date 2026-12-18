@@ -5,7 +5,7 @@ edition = "2021"
 license = "GPL-3.0-only"
 
 [dependencies]
-polyamour-sdk = { path = "../../../polyamour-sdk" }
+polymour-sdk = { path = "../../../polymour-sdk" }
 libm = "0.2"
 
 [profile.release]

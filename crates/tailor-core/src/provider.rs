@@ -1195,6 +1195,61 @@ fn build_claude_body(
     JsonValue::object(root)
 }
 
+/// Queue literal reads through the normal agent approval and workspace machinery.
+pub fn start_zebra_reads(agent: &mut crate::Agent) -> bool {
+    let Some(user) = agent.history().last().filter(|m| m.role == Role::User) else { return false };
+    if !agent.tools().iter().any(|t| t.name == "read_file") { return false; }
+    let calls = sex_agent::initial_reads(&user.text, agent.history().len());
+    if calls.is_empty() { return false; }
+    for (id, arguments) in calls {
+        agent.on_stream_event(&StreamEvent::ToolCall { id, name: "read_file".into(), arguments: json::parse(&arguments).expect("literal path") });
+    }
+    agent.finish_model_turn() == crate::AgentStep::NeedsModelTurn
+}
+
+/// Build the same credential-free request for SexOS and the host benchmark.
+pub fn zebra_request(agent: &crate::Agent, port: u16, craft: Option<&str>) -> Result<(ProviderRequest, sex_agent::Route), &'static str> {
+    let quick = agent.history().last().filter(|m| m.role == Role::User)
+        .and_then(|m| sex_agent::quick_prompt(&m.text));
+    use sex_agent::Route;
+    let history = agent.history();
+    let (route, hint) = match history.iter().rposition(|m| m.role == Role::User) {
+        Some(i) => {
+            let input = &history[i].text;
+            let outputs = &history[i+1..];
+            match sex_agent::route(input) {
+                Route::Read => sex_agent::read_plan(input, outputs.iter().filter(|m| m.role == Role::Tool)
+                    .map(|m| m.tool_result.as_ref().filter(|r| !r.is_error).map_or("", |r| r.output.as_str()))),
+                route => (route, None),
+            }
+        }
+        None => (Route::Full, None),
+    };
+    let system = |compact| if agent.system_prompt() == crate::DEFAULT_SYSTEM_PROMPT { compact } else { agent.system_prompt() };
+    let raw = match route {
+        Route::Direct => match quick {
+            Some(q) => build_codex_body(agent.model(), sex_agent::QUICK_SYSTEM, &[Message::user(q)], &[]),
+            None => build_codex_body(agent.model(), system(sex_agent::QUICK_SYSTEM), agent.history(), &[]),
+        },
+        Route::Read | Route::Answer => {
+            let tools = agent.tools().iter().find(|t| t.name == "read_file").map_or(&[][..], core::slice::from_ref);
+            let tools = if route == Route::Answer { &[] } else { tools };
+            let mut body = build_codex_body(agent.model(), system(sex_agent::READ_SYSTEM), history, tools);
+            if let (Some(hint), JsonValue::Object(fields)) = (hint, &mut body) {
+                if let Some((_, JsonValue::Array(messages))) = fields.iter_mut().find(|(k,_)| k == "messages") {
+                    messages.push(JsonValue::object(vec![("role".into(), JsonValue::str("user")), ("content".into(), JsonValue::str(hint))]));
+                }
+            }
+            body
+        }
+        Route::Full => build_codex_body(agent.model(), agent.system_prompt(), agent.history(), agent.tools()),
+    };
+    let body = sex_agent::zebra_body(json::encode(&raw), craft.into_iter().map(|id| (id, 1.0)))?;
+    let path = "/v1/chat/completions";
+    let http_bytes = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+    Ok((ProviderRequest { host: "127.0.0.1".into(), port, tls: false, path: path.into(), http_bytes }, route))
+}
+
 fn build_codex_body(
     model: &str,
     system_prompt: &str,
@@ -1310,6 +1365,7 @@ pub struct ProviderStreamParser {
     provider: Provider,
     decoder: HttpSseDecoder,
     next_call_seq: u32,
+    pub usage: Option<(u64, u64)>,
     stop_reason: Option<String>,
     emitted_done: bool,
     partial_tools: BTreeMap<usize, PartialToolCall>,
@@ -1321,6 +1377,7 @@ impl ProviderStreamParser {
             provider,
             decoder: HttpSseDecoder::new(),
             next_call_seq: 1,
+            usage: None,
             stop_reason: None,
             emitted_done: false,
             partial_tools: BTreeMap::new(),
@@ -1716,6 +1773,13 @@ impl ProviderStreamParser {
             }
         }
 
+        // Usage may arrive in a final chunk with empty choices.
+        if let Some(u) = val.get("usage") {
+            if let (Some(p), Some(c)) = (u.get("prompt_tokens").and_then(JsonValue::as_u64),
+                                         u.get("completion_tokens").and_then(JsonValue::as_u64)) {
+                self.usage = Some((p, c));
+            }
+        }
         // Standard OpenAI Chat Completions SSE format.
         let Some(choice) = val.get("choices").and_then(|c| c.index(0)) else {
             return;
@@ -1819,6 +1883,43 @@ mod tests {
             payload
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn automatic_routes_keep_custom_context_and_restore_tools() {
+        use sex_agent::Route;
+        let mut agent = crate::Agent::new(Provider::Codex);
+        agent.set_system_prompt("custom policy");
+        agent.push_user_message("prior message");
+        for (q, expected) in [("Calculate 6*7", Route::Direct), ("Read README.md and summarize it", Route::Read),
+                               ("Edit README.md", Route::Full)] {
+            agent.push_user_message(q);
+            let (req, route) = zebra_request(&agent, 18440, None).unwrap();
+            let wire = core::str::from_utf8(&req.http_bytes).unwrap();
+            assert_eq!(route, expected);
+            assert!(wire.contains("custom policy") && wire.contains("prior message"));
+            assert_eq!(wire.contains("read_file"), route != Route::Direct);
+            assert_eq!(wire.contains("write_file"), route == Route::Full);
+        }
+    }
+
+    #[test]
+    fn zebra_isolates_quick_questions_and_counts_final_usage() {
+        let mut agent = crate::Agent::new(Provider::Claude);
+        agent.push_user_message("private earlier message");
+        agent.push_user_message("/quick say \"hello\"");
+        let (req, quick) = zebra_request(&agent, 18440, None).unwrap();
+        assert_eq!(quick, sex_agent::Route::Direct);
+        let wire = core::str::from_utf8(&req.http_bytes).unwrap();
+        let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
+        assert!(!headers.contains("Authorization") && !headers.contains("x-api-key"));
+        assert!(headers.contains(&format!("Content-Length: {}", body.len())));
+        let doc = json::parse(body).unwrap();
+        assert!(doc.get("tools").is_none() && !body.contains("private earlier"));
+        let mut parser = ProviderStreamParser::new(Provider::Codex);
+        let bytes = chunked_response("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":34,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n");
+        for part in bytes.chunks(3) { parser.feed(part); }
+        assert_eq!(parser.usage, Some((34, 1)));
     }
 
     #[test]

@@ -242,7 +242,7 @@ fn test_5_europarack_modular() {
     assert!(s.session.rack.nodes.len() >= 4);
     assert!(s.session.rack.cables.len() >= 3);
 
-    // 3. VCV Dark Room brightness mode pixel rendering
+    // 3. Dark Room brightness mode pixel rendering
     s.session.rack.theme.dark_room_brightness = 90;
     let (_, _, pixels_bright) =
         europarack_ui::EuropaRackUi::render_canvas(&s.session.rack);
@@ -352,4 +352,48 @@ fn test_6_clip_warp_extract_midi_and_v4_persistence() {
     assert!(restored_v4.tracks[1].distortion.is_some());
     assert_eq!(restored_v4.rack.nodes.len(), s_v4.rack.nodes.len());
     assert_eq!(restored_v4.encode_project().unwrap(), encoded_v4);
+}
+
+#[test]
+fn test_7_sexos_sasos_fastpath_and_vibe_forge_pku() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use moan::sasos_fastpath::{
+        make_host_mock_doorbell, unpack_scope_telemetry_word0, SasosAudioFastPath,
+    };
+    use moan_core::sasos_sandbox::CycleCounter;
+    use moan_core::sexos_rt::QUANTUM_32;
+
+    struct ConstClock;
+    impl CycleCounter for ConstClock {
+        fn read_cycles(&self) -> u64 {
+            12_345
+        }
+    }
+
+    let mut rack = FactoryPatch::KrellAutogenerativeLpg.build().unwrap();
+    let mut fastpath = SasosAudioFastPath::new(48_000.0);
+    let rings = AtomicU64::new(0);
+    let doorbell = make_host_mock_doorbell(&rings);
+    fastpath.dma_ring.arm_wake();
+
+    let mut total_energy = 0.0_f64;
+    let mut pcm_out = [[0i16; 2]; QUANTUM_32];
+    for _ in 0..8 {
+        let written = fastpath.process_quantum_32(&mut rack, &doorbell, &ConstClock);
+        assert_eq!(written, QUANTUM_32);
+        let drained = fastpath.drain_i16(&mut pcm_out);
+        assert_eq!(drained, QUANTUM_32);
+        for [l, r] in pcm_out {
+            let fl = l as f64 / 32768.0;
+            let fr = r as f64 / 32768.0;
+            total_energy += fl * fl + fr * fr;
+        }
+    }
+
+    assert_eq!(rings.load(Ordering::Acquire), 1);
+    assert!(total_energy > 0.0, "Expected non-silent Krell audio through SASOS fast-path");
+    assert!(fastpath.telemetry.published_epochs() >= 8);
+    let (w0, _w1) = fastpath.telemetry.last_words();
+    let (peak_l, peak_r, _leds) = unpack_scope_telemetry_word0(w0);
+    assert!(peak_l.is_finite() && peak_r.is_finite());
 }

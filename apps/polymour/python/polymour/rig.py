@@ -3,7 +3,7 @@
 lattices (bpy.types.Armature, Bone, EditBone, Pose, PoseBone, Constraint,
 VertexGroup, Lattice).
 
-Polyamour has no separate edit-bone copy: `armature.edit_bones` edits the
+Polymour has no separate edit-bone copy: `armature.edit_bones` edits the
 bones directly (Edit Mode is not required, but works as in Blender)."""
 import math
 

@@ -1,19 +1,19 @@
 [package]
-name = "polyamour"
+name = "polymour"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "Polyamour: SexOS's native 3D suite, laid out and keyed like Blender so its users feel at home"
+description = "Polymour: SexOS's native 3D suite, laid out and keyed like Blender so its users feel at home"
 
 [[bin]]
-name = "polyamour"
+name = "polymour"
 path = "src/main.rs"
 
 [dependencies]
 sex-3d = { path = "../../crates/sex-3d" }
 sex-office = { path = "../../crates/sex-office" }
 sex-icons = { path = "../../crates/sex-icons" }
-polyamour-wasm = { path = "../../crates/polyamour-wasm" }
+polymour-wasm = { path = "../../crates/polymour-wasm" }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 sex-pdx = { path = "../../crates/sex-pdx" }

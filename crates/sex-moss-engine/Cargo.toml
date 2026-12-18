@@ -1,0 +1,11 @@
+[package]
+name = "sex-moss-engine"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Native no_std + alloc GPU MOSS-TTS inference graph & streaming engine for Ampere (0xC7C0) and RDNA 3.5 Strix Halo"
+
+[dependencies]
+sex-gpu-nv = { path = "../sex-gpu-nv" }
+sex-gpu-amd-accel = { path = "../sex-gpu-amd-accel" }
+sex-voice = { path = "../sex-voice" }

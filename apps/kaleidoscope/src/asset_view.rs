@@ -78,9 +78,19 @@ pub fn render_titled(w:u32,h:u32,status:Status,mode:Mode,width:usize,height:usiz
 /// Actual mode never crops; Fit uses an integer 1..4 scale. The compositor
 /// independently checks the exact live owner and clips to actual surface bounds.
 pub fn geometry(w:u32,h:u32,width:usize,height:usize,mode:Mode)->Option<Geometry> {
-    if !(1..=48).contains(&width)||!(1..=48).contains(&height)||columns(w)==0{return None;}
-    let m=metrics();let inset=m.px(INSET);
-    let top=m.title()+inset+(chrome_rows(w)as u32)*LINE*scale(w)*m.scale()+inset;
+    geometry_in(w,h,width,height,mode,false)
+}
+/// Same as [`geometry`], or edge-to-edge across `(0, 0, w, h)` when `fullscreen` is true.
+pub fn geometry_in(w:u32,h:u32,width:usize,height:usize,mode:Mode,fullscreen:bool)->Option<Geometry> {
+    if !(1..=48).contains(&width)||!(1..=48).contains(&height){return None;}
+    if !fullscreen && columns(w)==0 {return None;}
+    let (inset,top)=if fullscreen {
+        (0u32,0u32)
+    }else{
+        let m=metrics();let inset=m.px(INSET);
+        let top=m.title()+inset+(chrome_rows(w)as u32)*LINE*scale(w)*m.scale()+inset;
+        (inset,top)
+    };
     let available_w=w.checked_sub(2*inset)?;
     let available_h=h.checked_sub(top+inset)?;
     let factor=match mode {

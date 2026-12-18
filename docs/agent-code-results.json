@@ -1,0 +1,1116 @@
+{
+  "hermes": "48bc1200557b2cc8d043319b43e4bb227e1a468d",
+  "quix": "4257f44b0ff1181dedaedee6a447e133219fcebf",
+  "model": "llama32-3b-mlx4",
+  "limit": 6,
+  "max_tokens": 384,
+  "runtime": {
+    "crates/sex-agent/src/lib.rs": "58db4cb914d2309c38ea82435caa20f152fb49462c93c57b3186dfee4eaef4bd",
+    "crates/tailor-core/src/provider.rs": "49cefa498e486815b5a08a5b30639144e9fb0e495999c4193bfeee62fb8d18f8",
+    "apps/vegavis/src/app.rs": "4711a2a47dbae9bf4df67bdf1b001b3188c5c3bd6a96f64ca303a1ce24fec271"
+  },
+  "rows": [
+    {
+      "task": "bitcount",
+      "profile": "hermes",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def bitcount(n):\n    count = 0\n    while n:\n        count += n & 1\n        n >>= 1\n    return count",
+      "elapsed_ms": 12187.46,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "400b5306d1258596a0aef6c7ffb2e6de07b93af605ef382c2a968a1351f74f00"
+        },
+        {
+          "tool": "run_command",
+          "public": "PASS",
+          "sha256": "400b5306d1258596a0aef6c7ffb2e6de07b93af605ef382c2a968a1351f74f00"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 1226,
+          "completion": 77,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 6306.33,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1418,
+          "completion": 125,
+          "cached": 1239,
+          "finish": "stop",
+          "ms": 3106.32,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "bitcount",
+      "profile": "vegavis",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def bitcount(n):\n    count = 0\n    while n:\n        count += n & 1\n        n >>= 1\n    return count",
+      "elapsed_ms": 5590.72,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "400b5306d1258596a0aef6c7ffb2e6de07b93af605ef382c2a968a1351f74f00"
+        },
+        {
+          "tool": "run_command",
+          "public": "PASS",
+          "sha256": "400b5306d1258596a0aef6c7ffb2e6de07b93af605ef382c2a968a1351f74f00"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 832,
+          "completion": 91,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 3139.7,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1024,
+          "completion": 89,
+          "cached": 834,
+          "finish": "stop",
+          "ms": 2289.52,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "bitcount",
+      "profile": "tailor",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def bitcount(n):\n    count = 0\n    while n:\n        count += n & 1\n        n >>= 1\n    return count",
+      "elapsed_ms": 5568.55,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "400b5306d1258596a0aef6c7ffb2e6de07b93af605ef382c2a968a1351f74f00"
+        },
+        {
+          "tool": "run_command",
+          "public": "PASS",
+          "sha256": "400b5306d1258596a0aef6c7ffb2e6de07b93af605ef382c2a968a1351f74f00"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 342,
+          "completion": 77,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 2095.82,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 541,
+          "completion": 124,
+          "cached": 355,
+          "finish": "stop",
+          "ms": 3237.68,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "bucketsort",
+      "profile": "vegavis",
+      "passed": false,
+      "edited": false,
+      "public": "FAIL bucketsort[[3, 11, 2, 9, 1, 5], 12] expected [1, 2, 3, 5, 9, 11], got [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 5, 5, 5, 5, 5]",
+      "hidden": "not edited",
+      "explicit_test": false,
+      "source": null,
+      "elapsed_ms": 8048.86,
+      "error": null,
+      "events": [],
+      "calls": [
+        {
+          "prompt": 964,
+          "completion": 384,
+          "cached": 7,
+          "finish": "length",
+          "ms": 8026.84,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "bucketsort",
+      "profile": "tailor",
+      "passed": false,
+      "edited": true,
+      "public": "FAIL IndexError: list index out of range",
+      "hidden": "FAIL IndexError: list index out of range",
+      "explicit_test": true,
+      "source": "def bucketsort(lst, k):\n    bucket = [0] * k\n    for i in lst:\n        if i < k:\n            bucket[i % k] += 1\n    for i in range(1, k):\n        for j in range(i * k, k * (i + 1)): \n            bucket[j] += bucket[j - i]\n    return [i * x for i, x in enumerate(bucket)]",
+      "elapsed_ms": 24769.51,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL IndexError: list index out of range",
+          "sha256": "79b3719a90783d11216637e025a38e54bcfe76a6881fae171aca0c98de1ed789"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL IndexError: list index out of range",
+          "sha256": "79b3719a90783d11216637e025a38e54bcfe76a6881fae171aca0c98de1ed789"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL IndexError: list index out of range",
+          "sha256": "79b3719a90783d11216637e025a38e54bcfe76a6881fae171aca0c98de1ed789"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL IndexError: list index out of range",
+          "sha256": "79b3719a90783d11216637e025a38e54bcfe76a6881fae171aca0c98de1ed789"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL IndexError: list index out of range",
+          "sha256": "664e0a853bd41fd9d1adad94885737ce80d4ca206a637bc8b5b40ea54595d101"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL IndexError: list index out of range",
+          "sha256": "664e0a853bd41fd9d1adad94885737ce80d4ca206a637bc8b5b40ea54595d101"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL IndexError: list index out of range",
+          "sha256": "d21c80732b6afb45438ab79c6b7bd570ff9b4206298a89efd5895786ed3b8f4a"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL IndexError: list index out of range",
+          "sha256": "d21c80732b6afb45438ab79c6b7bd570ff9b4206298a89efd5895786ed3b8f4a"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 474,
+          "completion": 132,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 4462.56,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 768,
+          "completion": 130,
+          "cached": 487,
+          "finish": "tool_calls",
+          "ms": 2509.32,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1021,
+          "completion": 135,
+          "cached": 898,
+          "finish": "tool_calls",
+          "ms": 2986.23,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1279,
+          "completion": 137,
+          "cached": 1156,
+          "finish": "tool_calls",
+          "ms": 2286.46,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1543,
+          "completion": 384,
+          "cached": 1416,
+          "finish": "length",
+          "ms": 11193.31,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "bucketsort",
+      "profile": "hermes",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def bucketsort(lst, k):\n    bucket = [[] for _ in range(k)]\n    for i in lst:\n        bucket[i % k].append(i)\n    return [item for sublist in bucket for item in sublist]",
+      "elapsed_ms": 10361.51,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "f7b8035bffb6d8df1fae14d1302db89efff6ad40af8bc59f28da2cd1e1de8aec"
+        },
+        {
+          "tool": "run_command",
+          "public": "PASS",
+          "sha256": "f7b8035bffb6d8df1fae14d1302db89efff6ad40af8bc59f28da2cd1e1de8aec"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 1358,
+          "completion": 93,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 5970.68,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1599,
+          "completion": 95,
+          "cached": 1371,
+          "finish": "stop",
+          "ms": 3840.04,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "find_first_in_sorted",
+      "profile": "tailor",
+      "passed": false,
+      "edited": true,
+      "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+      "hidden": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 2] expected -1, got 6",
+      "explicit_test": true,
+      "source": "def find_first_in_sorted(nums, target):\n    left, right = 0, len(nums) - 1\n    while left <= right:\n        mid = left + (right - left) // 2\n        if nums[mid] == target:\n            return mid\n        elif nums[left] <= target:\n            if target <= nums[left]:\n                return left\n            right = left - 1\n        else:\n            if nums[right] >= target:\n                return right\n            left = mid + 1\n    return -1",
+      "elapsed_ms": 25469.22,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL time/resource limit",
+          "sha256": "935745e2e00c7ae39a46d85e16f6230dfe2c6ee4fec390caef4efdeced1e1c3f"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL time/resource limit",
+          "sha256": "935745e2e00c7ae39a46d85e16f6230dfe2c6ee4fec390caef4efdeced1e1c3f"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+          "sha256": "2ddcc6109df921604113aef00564889a1e37f2eee22925033f910f044fbda35c"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+          "sha256": "2ddcc6109df921604113aef00564889a1e37f2eee22925033f910f044fbda35c"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+          "sha256": "2ddcc6109df921604113aef00564889a1e37f2eee22925033f910f044fbda35c"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+          "sha256": "2ddcc6109df921604113aef00564889a1e37f2eee22925033f910f044fbda35c"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+          "sha256": "2ddcc6109df921604113aef00564889a1e37f2eee22925033f910f044fbda35c"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+          "sha256": "2ddcc6109df921604113aef00564889a1e37f2eee22925033f910f044fbda35c"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+          "sha256": "2ddcc6109df921604113aef00564889a1e37f2eee22925033f910f044fbda35c"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+          "sha256": "2ddcc6109df921604113aef00564889a1e37f2eee22925033f910f044fbda35c"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 348,
+          "completion": 163,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 5853.18,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 727,
+          "completion": 159,
+          "cached": 361,
+          "finish": "tool_calls",
+          "ms": 3283.93,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1063,
+          "completion": 159,
+          "cached": 886,
+          "finish": "tool_calls",
+          "ms": 1862.58,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1399,
+          "completion": 159,
+          "cached": 1222,
+          "finish": "tool_calls",
+          "ms": 1875.12,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1735,
+          "completion": 159,
+          "cached": 1558,
+          "finish": "tool_calls",
+          "ms": 1980.07,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 2071,
+          "completion": 384,
+          "cached": 1894,
+          "finish": "length",
+          "ms": 6105.37,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "find_first_in_sorted",
+      "profile": "hermes",
+      "passed": false,
+      "edited": true,
+      "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def find_first_in_sorted(nums, target):\n    left, right = 0, len(nums) - 1\n    while left <= right:\n        mid = left + (right - left) // 2\n        if nums[mid] == target:\n            return mid\n        elif nums[mid] < target:\n            left = mid + 1\n        else:\n            right = mid - 1\n    return -1",
+      "elapsed_ms": 12231.55,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+          "sha256": "2b7307801374d271425af3db03ca846e8cd3f01f4f33ba593a2981a9f020a6d1"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL find_first_in_sorted[[3, 4, 5, 5, 5, 5, 6], 5] expected 2, got 3",
+          "sha256": "2b7307801374d271425af3db03ca846e8cd3f01f4f33ba593a2981a9f020a6d1"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 1232,
+          "completion": 135,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 4972.62,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1644,
+          "completion": 336,
+          "cached": 1245,
+          "finish": "stop",
+          "ms": 6939.5,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "find_first_in_sorted",
+      "profile": "vegavis",
+      "passed": false,
+      "edited": false,
+      "public": "FAIL IndexError: list index out of range",
+      "hidden": "not edited",
+      "explicit_test": false,
+      "source": null,
+      "elapsed_ms": 7882.3,
+      "error": null,
+      "events": [],
+      "calls": [
+        {
+          "prompt": 838,
+          "completion": 384,
+          "cached": 7,
+          "finish": "length",
+          "ms": 7830.87,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "find_in_sorted",
+      "profile": "hermes",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def find_in_sorted(nums, target):\n    left, right = 0, len(nums) - 1\n    while left <= right:\n        mid = left + (right - left) // 2\n        if nums[mid] == target:\n            return mid\n        elif nums[mid] < target:\n            left = mid + 1\n        else:\n            right = mid - 1\n    return -1",
+      "elapsed_ms": 12605.35,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "43c107c06e3702ce415a16ecae5b426d63868db2ab3b5924d7566d1734d159b5"
+        },
+        {
+          "tool": "run_command",
+          "public": "PASS",
+          "sha256": "43c107c06e3702ce415a16ecae5b426d63868db2ab3b5924d7566d1734d159b5"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 1232,
+          "completion": 134,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 5436.03,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1560,
+          "completion": 232,
+          "cached": 1245,
+          "finish": "stop",
+          "ms": 6655.87,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "find_in_sorted",
+      "profile": "vegavis",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def find_in_sorted(nums, target):\n    left, right = 0, len(nums) - 1\n    while left <= right:\n        mid = left + (right - left) // 2\n        if nums[mid] == target:\n            return mid\n        elif nums[mid] < target:\n            left = mid + 1\n        else:\n            right = mid - 1\n    return -1",
+      "elapsed_ms": 9593.37,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "43c107c06e3702ce415a16ecae5b426d63868db2ab3b5924d7566d1734d159b5"
+        },
+        {
+          "tool": "run_command",
+          "public": "PASS",
+          "sha256": "43c107c06e3702ce415a16ecae5b426d63868db2ab3b5924d7566d1734d159b5"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 838,
+          "completion": 134,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 4633.63,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1166,
+          "completion": 201,
+          "cached": 851,
+          "finish": "stop",
+          "ms": 4755.07,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "find_in_sorted",
+      "profile": "tailor",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def find_in_sorted(nums, target):\n    left, right = 0, len(nums) - 1\n    while left <= right:\n        mid = left + (right - left) // 2\n        if nums[mid] == target:\n            return mid\n        elif nums[mid] < target:\n            left = mid + 1\n        else:\n            right = mid - 1\n    return -1",
+      "elapsed_ms": 5520.01,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "43c107c06e3702ce415a16ecae5b426d63868db2ab3b5924d7566d1734d159b5"
+        },
+        {
+          "tool": "run_command",
+          "public": "PASS",
+          "sha256": "43c107c06e3702ce415a16ecae5b426d63868db2ab3b5924d7566d1734d159b5"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 348,
+          "completion": 134,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 3582.0,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 683,
+          "completion": 51,
+          "cached": 361,
+          "finish": "stop",
+          "ms": 1786.46,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "flatten",
+      "profile": "vegavis",
+      "passed": false,
+      "edited": false,
+      "public": "FAIL when serializing list item 0",
+      "hidden": "not edited",
+      "explicit_test": true,
+      "source": null,
+      "elapsed_ms": 11414.77,
+      "error": null,
+      "events": [
+        {
+          "tool": "run_command",
+          "public": "FAIL when serializing list item 0",
+          "sha256": "5023275fe603f1ebade0027073c3d116274d405069ea350076f220f10ff451e2"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 835,
+          "completion": 169,
+          "cached": 7,
+          "finish": "stop",
+          "ms": 5270.31,
+          "tools": []
+        },
+        {
+          "prompt": 1013,
+          "completion": 251,
+          "cached": 852,
+          "finish": "stop",
+          "ms": 6048.82,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "flatten",
+      "profile": "tailor",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def flatten(lst):\n    for x in lst:\n        if isinstance(x, list):\n            for y in flatten(x):\n                yield y\n        else:\n            yield x\n",
+      "elapsed_ms": 5403.11,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL flatten[[[1, [], [2, 3]], [[4]], 5]] expected [1, 2, 3, 4, 5], got [[1, [], [2, 3]], [[4]], 5]",
+          "sha256": "30032e37b212d4d2b8aa854397d9a1432b965cdfdd671b3ce05554e6e627f869"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL flatten[[[1, [], [2, 3]], [[4]], 5]] expected [1, 2, 3, 4, 5], got [[1, [], [2, 3]], [[4]], 5]",
+          "sha256": "30032e37b212d4d2b8aa854397d9a1432b965cdfdd671b3ce05554e6e627f869"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "506ca0528821ff5bc7d71acd4ed7b63889b6c7b4876eeb696d492e2d9dc10af6"
+        },
+        {
+          "tool": "run_command",
+          "public": "PASS",
+          "sha256": "506ca0528821ff5bc7d71acd4ed7b63889b6c7b4876eeb696d492e2d9dc10af6"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 345,
+          "completion": 58,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 1910.12,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 610,
+          "completion": 83,
+          "cached": 358,
+          "finish": "tool_calls",
+          "ms": 2242.22,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 736,
+          "completion": 33,
+          "cached": 623,
+          "finish": "stop",
+          "ms": 952.99,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "flatten",
+      "profile": "hermes",
+      "passed": false,
+      "edited": true,
+      "public": "FAIL flatten[[[1, [], [2, 3]], [[4]], 5]] expected [1, 2, 3, 4, 5], got [[1, [], [2, 3]], [[4]], 5]",
+      "hidden": "FAIL flatten[[[], [], 1, [], 1, [], []]] expected [1, 1], got [[], [], 1, [], 1, [], []]",
+      "explicit_test": true,
+      "source": "def flatten(lst):\n    return [item for item in lst]\n",
+      "elapsed_ms": 5170.46,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "FAIL flatten[[[1, [], [2, 3]], [[4]], 5]] expected [1, 2, 3, 4, 5], got [[1, [], [2, 3]], [[4]], 5]",
+          "sha256": "cc5b11f1b02807b3424467d3fb6e0789534ca78a7196c93724c6dd2cfdc58f9d"
+        },
+        {
+          "tool": "run_command",
+          "public": "FAIL flatten[[[1, [], [2, 3]], [[4]], 5]] expected [1, 2, 3, 4, 5], got [[1, [], [2, 3]], [[4]], 5]",
+          "sha256": "cc5b11f1b02807b3424467d3fb6e0789534ca78a7196c93724c6dd2cfdc58f9d"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 1229,
+          "completion": 58,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 3615.09,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1538,
+          "completion": 49,
+          "cached": 1242,
+          "finish": "stop",
+          "ms": 1213.45,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "gcd",
+      "profile": "tailor",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def gcd(a, b):\n    if b == 0:\n        return a\n    else:\n        return gcd(b, a % b)",
+      "elapsed_ms": 3743.55,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "1eedb2cf5c3efbdc8d9bcedad822dea386e70b59335ed2ef1b2b3cfe9443c9cf"
+        },
+        {
+          "tool": "run_command",
+          "public": "PASS",
+          "sha256": "1eedb2cf5c3efbdc8d9bcedad822dea386e70b59335ed2ef1b2b3cfe9443c9cf"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 346,
+          "completion": 75,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 2414.77,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 550,
+          "completion": 30,
+          "cached": 359,
+          "finish": "stop",
+          "ms": 1131.77,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "gcd",
+      "profile": "hermes",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def gcd(a, b):\n    if b == 0:\n        return a\n    else:\n        return gcd(b, a % b)",
+      "elapsed_ms": 6287.0,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "1eedb2cf5c3efbdc8d9bcedad822dea386e70b59335ed2ef1b2b3cfe9443c9cf"
+        },
+        {
+          "tool": "run_command",
+          "public": "PASS",
+          "sha256": "1eedb2cf5c3efbdc8d9bcedad822dea386e70b59335ed2ef1b2b3cfe9443c9cf"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 1230,
+          "completion": 75,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 4084.16,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1426,
+          "completion": 45,
+          "cached": 1243,
+          "finish": "stop",
+          "ms": 1623.97,
+          "tools": []
+        }
+      ]
+    },
+    {
+      "task": "gcd",
+      "profile": "vegavis",
+      "passed": true,
+      "edited": true,
+      "public": "PASS",
+      "hidden": "PASS",
+      "explicit_test": true,
+      "source": "def gcd(a, b):\n    if b == 0:\n        return a\n    else:\n        return gcd(b, a % b)",
+      "elapsed_ms": 5440.3,
+      "error": null,
+      "events": [
+        {
+          "tool": "read_file"
+        },
+        {
+          "tool": "write_file",
+          "public": "PASS",
+          "sha256": "1eedb2cf5c3efbdc8d9bcedad822dea386e70b59335ed2ef1b2b3cfe9443c9cf"
+        },
+        {
+          "tool": "run_command",
+          "public": "PASS",
+          "sha256": "1eedb2cf5c3efbdc8d9bcedad822dea386e70b59335ed2ef1b2b3cfe9443c9cf"
+        }
+      ],
+      "calls": [
+        {
+          "prompt": 836,
+          "completion": 75,
+          "cached": 7,
+          "finish": "tool_calls",
+          "ms": 3299.02,
+          "tools": [
+            "read_file",
+            "write_file",
+            "run_command"
+          ]
+        },
+        {
+          "prompt": 1033,
+          "completion": 42,
+          "cached": 849,
+          "finish": "stop",
+          "ms": 1415.72,
+          "tools": []
+        }
+      ]
+    }
+  ]
+}

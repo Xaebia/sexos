@@ -1869,7 +1869,7 @@ oningpoisonouspokepokerpokeypokypolpolarpolaritypolarizationpolarizepolepoleaxep
 polestarpolicepolicemanpolicemenpolicewomanpolicewomenpolicypolicyholderpolicymakerpoliopoliomyelitispolishpolishedpolis\
 herpolitburopolitepolitenesspolitessepoliticpoliticalpoliticianpoliticizationpoliticizepolitickingpoliticopoliticspolity\
 polkapollpollackpollardpolledpollenpollinatepollinationpollinatorpollingpolliwogpollsterpollutantpollutepollutedpolluter\
-pollutionpolopolonaisepoloniumpoltergeistpoltroonpolypolyacrylamidepolyamorypolyamourpolyandrouspolyandrypolyclinicpolye\
+pollutionpolopolonaisepoloniumpoltergeistpoltroonpolypolyacrylamidepolyamorypolymourpolyandrouspolyandrypolyclinicpolye\
 sterpolyethylenepolygamistpolygamouspolygamypolyglotpolygonpolygonalpolygraphpolygraphspolyhedralpolyhedronpolymathpolym\
 athspolymerpolymericpolymerizationpolymerizepolymorphicpolymorphouspolynomialpolyppolyphonicpolyphonypolypropylenepolysp\
 olysemouspolystyrenepolysyllabicpolysyllablepolytechnicpolytheismpolytheistpolytheisticpolythenepolyunsaturatepolyuretha\
@@ -7013,7 +7013,7 @@ pub static CANONICAL_CASE: &[(&str, &str)] = &[
     ("moan", "Moan"),
     ("nvme", "NVMe"),
     ("oauth", "OAuth"),
-    ("polyamour", "Polyamour"),
+    ("polymour", "Polymour"),
     ("qemu", "QEMU"),
     ("quil", "Quil"),
     ("qupid", "Qupid"),

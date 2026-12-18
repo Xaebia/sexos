@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Builds the Crossdress Linux L1 initramfs: tools/crossdress-linux/init.c as a static /init,
-# plus /dev/console, packed as newc cpio.   scripts/crossdress_linux_initramfs.sh OUT.cpio
+# Builds the Tuxedo Linux L1 initramfs: tools/tuxedo-linux/init.c as a static /init,
+# plus /dev/console, packed as newc cpio.   scripts/tuxedo_linux_initramfs.sh OUT.cpio
 set -euo pipefail
 root_dir="$(cd "$(dirname "$0")/.." && pwd)"
 out="$1"
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
-gcc -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -fno-pie -no-pie -O2 -o "$work/init" "$root_dir/tools/crossdress-linux/init.c"
+gcc -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -fno-pie -no-pie -O2 -o "$work/init" "$root_dir/tools/tuxedo-linux/init.c"
 mkdir -p "$work/root/dev"
 cp "$work/init" "$work/root/init"
 # cpio from a list so /dev/console exists without root (gen_init_cpio style is not installed).

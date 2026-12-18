@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Surface-Area-Heuristic (SAH) Bounding Volume Hierarchy (`Bvh`) for Polyamour.
+//! Surface-Area-Heuristic (SAH) Bounding Volume Hierarchy (`Bvh`) for Polymour.
 //!
 //! Replaces O(N) brute-force scans on dense 3D scenes with:
 //! - Binned SAH BVH construction over triangle / mesh AABBs.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Garland–Heckbert Quadric Error Metric (QEM) Mesh Decimator & LOD Chain Generator.
 //!
-//! Pure-Rust, zero-dependency mesh simplification pipeline for Polyamour:
+//! Pure-Rust, zero-dependency mesh simplification pipeline for Polymour:
 //! - Symmetric 4×4 error quadrics (`Quadric`, stored in `f64` for numerical stability)
 //!   accumulated from incident face planes per vertex.
 //! - Boundary-edge and UV-seam perpendicular constraint planes weighted by

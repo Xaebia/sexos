@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Non-Destructive Subdivision & Boolean CSG Modifier Stack UI Controller.
 //!
-//! Bridges Polyamour's Catmull-Clark subdivision engine ([`SubdivMesh`]) and
+//! Bridges Polymour's Catmull-Clark subdivision engine ([`SubdivMesh`]) and
 //! BSP-tree Boolean CSG engine ([`CsgSolid`]) into an interactive, non-destructive
-//! viewport modifier stack controller ready for Polyamour's HUD and Splicy `SXMG`
+//! viewport modifier stack controller ready for Polymour's HUD and Splicy `SXMG`
 //! export pipeline:
 //! - Live Catmull-Clark subdivision (`0..=4`), interactive edge-crease weight
 //!   slider (`0.0..=5.0`), per-edge crease editing, and control-cage wireframe
@@ -56,7 +56,7 @@ pub enum CsgOperation {
 }
 
 impl CsgOperation {
-    /// Human-readable label for Polyamour's modifier stack UI.
+    /// Human-readable label for Polymour's modifier stack UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Union => "Union",
@@ -450,7 +450,7 @@ pub fn csg_solid_to_subdiv_mesh(solid: &CsgSolid, weld_tolerance: f32) -> Subdiv
 // Real-Time Viewport Mesh Stats (HUD & Splicy SXMG Ready)
 // ---------------------------------------------------------------------------
 
-/// Real-time geometric and topological metrics for Polyamour's viewport HUD
+/// Real-time geometric and topological metrics for Polymour's viewport HUD
 /// and Splicy `SXMG` export metadata.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewportMeshStats {
@@ -533,7 +533,7 @@ impl ViewportMeshStats {
         self.aabb.max - self.aabb.min
     }
 
-    /// Single-line HUD status summary for Polyamour's 3D viewport overlay.
+    /// Single-line HUD status summary for Polymour's 3D viewport overlay.
     pub fn hud_summary(&self) -> String {
         format!(
             "Verts: {} | Quads: {} | Tris: {} | Vol: {:.3} | χ: {} | Mods: {}/{} | Cage: {}",
@@ -653,7 +653,7 @@ struct StackSnapshot {
     show_cage_overlay: bool,
 }
 
-/// Polyamour's Non-Destructive Subdivision & Boolean CSG Modifier Stack UI Controller.
+/// Polymour's Non-Destructive Subdivision & Boolean CSG Modifier Stack UI Controller.
 #[derive(Clone, Debug)]
 pub struct ModifierStackUi {
     base_mesh: SubdivMesh,

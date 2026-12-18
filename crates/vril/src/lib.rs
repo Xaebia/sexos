@@ -9,6 +9,7 @@ pub mod chain;
 pub mod dsp;
 pub mod dynamics;
 pub mod effect;
+pub mod enhancer;
 pub mod eq;
 pub mod ir;
 pub mod moan;
@@ -31,5 +32,6 @@ pub use acoustic_stage::{AcousticStage, MicArrayKind, Radiator4, RoomGeometry, R
 pub use chain::{SlotId, VolkerChain, NUM_SLOTS, PRESET_NAMES};
 pub use dsp::SyncDivision;
 pub use effect::{ControlGroup, ControlSpec, VoltEffect};
+pub use enhancer::{MorphDelay, QuadraMultiFx, SonicContour};
 pub use prochannel::{ProChannel, ProChannelCompMode};
 pub use telemetry::VoltTelemetry;

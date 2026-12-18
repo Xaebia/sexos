@@ -414,7 +414,7 @@ def sexshop(n="sexshop"):
     art(n, "e2b04a", P().M(48, 74).Q(38, 67, 38, 61).Q(38, 56, 43, 56).Q(46, 56, 48, 59).Q(50, 56, 53, 56).Q(58, 56, 58, 61).Q(58, 67, 48, 74).Z())
 
 
-def polyamour(n="polyamour"):
+def polymour(n="polymour"):
     c, t, b = (48, 48), (48, 14), (48, 84)
     l0, r0, l1, r1 = (18, 31), (78, 31), (18, 66), (78, 66)
     art(n, "light", P().poly([t, r0, c, l0]))
@@ -455,7 +455,7 @@ def valentine(n="valentine"):
 
 
 DRAW = [spindle, loom, moan, voyeur, jot, vellum, splicy, tatami, assuit, quil, kaleidoscope, qupid, abacus, bell, flirt,
-        spreadeagle, mesh, gaze, gestalt, sexshop, polyamour, mirror, sexport, valentine]
+        spreadeagle, mesh, gaze, gestalt, sexshop, polymour, mirror, sexport, valentine]
 
 
 def main():

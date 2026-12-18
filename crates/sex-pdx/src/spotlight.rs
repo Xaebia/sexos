@@ -450,14 +450,14 @@ pub const CATALOG: [SpotlightApp; 61] = [
         target: LaunchTarget::Program("cabaret"),
     },
     SpotlightApp {
-        id: "polyamour",
-        name: "Polyamour",
-        icon: "polyamour",
+        id: "polymour",
+        name: "Polymour",
+        icon: "polymour",
         monogram: "3D",
         category: Category::Apps,
         badge_rgb: 0x0038_BDF8,
-        keywords: "polyamour 3d modeler sculpt cad mesh blender",
-        target: LaunchTarget::Program("polyamour"),
+        keywords: "polymour 3d modeler sculpt cad mesh blender",
+        target: LaunchTarget::Program("polymour"),
     },
     SpotlightApp {
         id: "gossip",
@@ -722,7 +722,7 @@ pub const CATALOG: [SpotlightApp; 61] = [
     SpotlightApp {
         id: "velvet",
         name: "Velvet",
-        icon: "polyamour",
+        icon: "polymour",
         monogram: "VV",
         category: Category::Apps,
         badge_rgb: 0x00EC_4899,

@@ -6,7 +6,7 @@ from .polyops import Raw, quote, tokenize
 
 
 def req(command, *args, **opts):
-    """One request to Polyamour (see polyops.LiveChannel.request)."""
+    """One request to Polymour (see polyops.LiveChannel.request)."""
     return P.get().request(command, *args, **opts)
 
 

@@ -18,7 +18,7 @@ To achieve parity with class-leading professional creative software on Linux, ma
 
 | Application | Conceptual Role | Theme & Heritage | Description | User Manual |
 |---|---|---|---|---|
-| **Polyamour** | 3D Creation Suite | Romance (many polygons, many loves; Andreas's pick, PR #235) | Full 3D modeling, mesh editing, texturing, rigging, animation, and hardware-accelerated raytracing engine (Blender class). | *Suite Tool* |
+| **Polymour** | 3D Creation Suite | Romance (many polygons, many loves; Andreas's pick, PR #235) | Full 3D modeling, mesh editing, texturing, rigging, animation, and hardware-accelerated raytracing engine (Blender class). | *Suite Tool* |
 | **Splicy** | Video Editor & Media Export | Film / Pun (splicing film; Andreas's pick, PR #232) | Multitrack non-linear video editing suite with timeline trimming (ripple/roll/slip/slide), transitions, transcript cuts, and WebM (VP9/Opus) and MP4 export. | **[Splicy Manual](apps/splicy.md)** |
 | **Flash** | Camera & Photo Booth | Photography / Pun | USB Video Class (UVC) camera and Photo Booth studio with 9 live integer filters, 3×3 live effects grid, countdown timer, 4-shot burst contact sheets, Splicy WebM recording, and persistent photo library opened directly in Gaze. | **[Flash Manual](apps/flash.md)** |
 | **Moan** | Digital Audio Workstation (DAW) | Audio / Pun (Andreas's pick, PR #244) | Frame-accurate audio multitrack recording and editing workstation (Logic Pro / REAPER class) supporting soft synths, plugins, and mastering. | *Suite Tool* |
@@ -52,6 +52,6 @@ To achieve parity with class-leading professional creative software on Linux, ma
 
 All creative applications in SexOS share the same foundational design:
 1. **The Weft Retained Toolkit**: Unified widgets, consistent typography via `sex-font`, and shared dark/light accent theming from **[Tatami](apps/tatami.md)**.
-2. **Standardized Tab Model**: Tabs across Assuit, Spreadeagle, Polyamour, and Splicy follow identical keyboard navigation (`Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`) with tear-off and window docking.
+2. **Standardized Tab Model**: Tabs across Assuit, Spreadeagle, Polymour, and Splicy follow identical keyboard navigation (`Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`) with tear-off and window docking.
 3. **Collar Sandbox Confinement**: Media files are imported through zero-copy capability grants; creative tools cannot access your system partition or network without explicit authority.
 4. **Media Sleep Inhibitor**: During rendering, audio monitoring, or video playback in Splicy, Play, and Flash, Silk's idle inhibitor prevents display dimming and power sleep (`[shell.idle] inhibited=media`).

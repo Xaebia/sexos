@@ -50,6 +50,9 @@ pub mod webrtc_voice_bridge;
 #[path = "hotswap_state.rs"]
 pub mod hotswap_state;
 
+#[path = "moss_stream_bridge.rs"]
+pub mod moss_stream_bridge;
+
 #[allow(unused_imports)]
 pub use compressor_bus::{
     BandCompressorConfig, CrossoverMode, DetectorMode, MasterBusCompressor, MasterBusConfig,

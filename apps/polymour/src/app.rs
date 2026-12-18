@@ -461,7 +461,7 @@ impl App {
         ran
     }
 
-    /// Save as Polyamour's own text format (`.poly`, the polyops scene language),
+    /// Save as Polymour's own text format (`.poly`, the polyops scene language),
     /// or export to `ext` (glb, gltf, obj, stl, ply).
     fn save(&mut self, ext: Option<String>) {
         let stem = self.doc.path.as_deref().map(|p| p.rsplit_once('.').map_or(p, |x| x.0).to_string()).unwrap_or_else(|| "untitled".into());
@@ -498,7 +498,7 @@ impl App {
         }
     }
 
-    /// Save under `name`: a .blend file when it ends in `.blend`, Polyamour's
+    /// Save under `name`: a .blend file when it ends in `.blend`, Polymour's
     /// own format otherwise.
     fn save_as(&mut self, name: &str) {
         let bytes = if name.to_ascii_lowercase().ends_with(".blend") {
@@ -727,7 +727,7 @@ fn window_menu(_d: &Doc) -> Vec<MenuItem> {
 }
 
 fn help_menu(_d: &Doc) -> Vec<MenuItem> {
-    vec![MenuItem::Heading("Polyamour 0.1 on SexOS".into())]
+    vec![MenuItem::Heading("Polymour 0.1 on SexOS".into())]
 }
 
 fn topbar(ui: &mut Ui, doc: &Doc, workspaces: &[Workspace], active: &mut usize, r: Rect) {
@@ -735,16 +735,16 @@ fn topbar(ui: &mut Ui, doc: &Doc, workspaces: &[Workspace], active: &mut usize, 
     ui.p.fill(Rect::new(r.x, r.bottom() - 1, r.w, 1), t::HAIRLINE);
     let (bar_y, bar_h) = (r.y + 4, r.h - 8);
     // The app menu: the SexOS lips and the program's name, where Blender has its logo.
-    let name_w = ui.p.text_width("Polyamour");
+    let name_w = ui.p.text_width("Polymour");
     let app = Rect::new(r.x + 6, bar_y, 22 + 8 + name_w + 12, bar_h);
     let open_app_menu = ui.menu_title(app, "");
     let lips_w = 22u32;
     let lips_h = crate::brand::height_for(lips_w) as i32;
     let bg = if ui.hovered(app) { t::BUTTON_DARK_HOVER } else { t::TOPBAR };
     ui.p.lips(app.x + 6, app.y + (app.h - lips_h) / 2, lips_w, ui.p.ink(bg));
-    ui.p.label(Rect::new(app.x + 6 + lips_w as i32 + 8, app.y, name_w + 4, app.h), "Polyamour", t::TEXT_HI, Align::Left);
+    ui.p.label(Rect::new(app.x + 6 + lips_w as i32 + 8, app.y, name_w + 4, app.h), "Polymour", t::TEXT_HI, Align::Left);
     if open_app_menu {
-        ui.open_menu(app, "Polyamour", help_menu(doc));
+        ui.open_menu(app, "Polymour", help_menu(doc));
     }
     let menus: [(&str, fn(&Doc) -> Vec<MenuItem>); 5] = [("File", file_menu), ("Edit", edit_menu), ("Render", render_menu), ("Window", window_menu), ("Help", help_menu)];
     let mut x = app.right() + 4;
@@ -928,7 +928,7 @@ mod tests {
         app.doc.anim.actions.push(a);
         let o = app.doc.anim.entry(&name);
         app.doc.anim.objects[o].action = Some(app.doc.anim.actions.len() - 1);
-        let path = std::env::temp_dir().join(format!("polyamour-save-{}.blend", std::process::id()));
+        let path = std::env::temp_dir().join(format!("polymour-save-{}.blend", std::process::id()));
         let path = path.to_string_lossy().to_string();
         app.doc.queue.push(Op::with("wm.save_as_mainfile", &path));
         app.frame(Input::Tick);
@@ -942,7 +942,7 @@ mod tests {
         assert_eq!(act.action, "Move");
         assert_eq!(act.curves[0].keys.len(), 2);
         assert_eq!(act.curves[0].keys[1].interpolation, sex_3d::io::blend::INTERP_LINEAR);
-        // Plain Save still writes Polyamour's own format, next to it.
+        // Plain Save still writes Polymour's own format, next to it.
         app.doc.queue.push(Op::new("wm.save_mainfile"));
         app.frame(Input::Tick);
         let poly = path.replace(".blend", ".poly");

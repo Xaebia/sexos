@@ -22,7 +22,10 @@ impl FrameGroups {
     pub fn boot_hidden(&self, sid: u64) -> bool { self.boot_hidden & Self::boot_bit(sid) != 0 }
     pub fn set_scale(&mut self,scale:u32){self.metrics=sex_pdx::desktop_style::chrome::Metrics::new(scale);}
     pub fn metrics(&self)->sex_pdx::desktop_style::chrome::Metrics{self.metrics}
-    pub fn rect(&self,s:&Surface,w:usize,h:usize)->(usize,usize,usize,usize){rect_below(s,w,h,self.metrics.bar()as usize)}
+    pub fn rect(&self,s:&Surface,w:usize,h:usize)->(usize,usize,usize,usize){
+        let bar = if (s.chrome_flags & sex_pdx::fullscreen::SURFACE_CHROME_FULLSCREEN) != 0 { 0 } else { self.metrics.bar() as usize };
+        rect_below(s,w,h,bar)
+    }
     pub fn register(&mut self, catalog: Catalog) {
         if catalog.frame_surface_id().is_none() { return; }
         if self.groups.iter().flatten().any(|g| g.catalog == catalog) { return; }
@@ -118,7 +121,10 @@ impl FrameGroups {
             && contains(self.rect(s,w,h),x,y)).unwrap_or(frame)
     }
 }
-pub fn rect(s:&Surface,w:usize,h:usize)->(usize,usize,usize,usize){rect_below(s,w,h,crate::bar_height())}
+pub fn rect(s:&Surface,w:usize,h:usize)->(usize,usize,usize,usize){
+    let bar = if (s.chrome_flags & sex_pdx::fullscreen::SURFACE_CHROME_FULLSCREEN) != 0 { 0 } else { crate::bar_height() };
+    rect_below(s,w,h,bar)
+}
 fn rect_below(s: &Surface,w: usize,h: usize,bar:usize) -> (usize,usize,usize,usize) {
     let x=(s.x.max(0) as usize).min(w.saturating_sub(1));
     let y=(s.y.max(bar as i32) as usize).min(h.saturating_sub(1));

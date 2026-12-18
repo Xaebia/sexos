@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Tangent-Space Normal, Ambient Occlusion & Mean Curvature Texture Map Baker.
 //!
-//! Pure-Rust high-to-low-poly surface transfer pipeline for Polyamour:
+//! Pure-Rust high-to-low-poly surface transfer pipeline for Polymour:
 //! - Rasterizes low-poly UV triangles onto `[0, width) x [0, height)`.
 //! - Projects cage rays along the low-poly surface normal against a SAH [`Bvh`]
 //!   built over the high-poly geometry.
@@ -346,7 +346,7 @@ pub fn dilate_uv_gutters_f32(
     }
 }
 
-/// High-to-low-poly texture map baker accelerated by Polyamour's SAH [`Bvh`].
+/// High-to-low-poly texture map baker accelerated by Polymour's SAH [`Bvh`].
 #[derive(Clone, Debug)]
 pub struct TextureBaker {
     config: BakeConfig,

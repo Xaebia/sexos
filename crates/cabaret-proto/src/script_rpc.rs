@@ -1,6 +1,6 @@
 //! Out-of-process `obspython` / `obslua` / QuickJS line-delimited JSON RPC (`cabaret-ops`).
 //!
-//! Inspired by Polyamour's safe `polyops` pattern: external scripts run out-of-process
+//! Inspired by Polymour's safe `polyops` pattern: external scripts run out-of-process
 //! and communicate via single-line JSON-RPC frames with atomic batch commit/rollback
 //! and watchdog timeout reporting.
 

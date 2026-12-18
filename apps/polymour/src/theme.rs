@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Polyamour's look: the SexOS Noir palette (the deep blue-black layers and
+//! Polymour's look: the SexOS Noir palette (the deep blue-black layers and
 //! crimson accent Loom, Quil and Tatami use), laid over Blender's familiar
 //! layout. All 0x00RRGGBB.
 //!

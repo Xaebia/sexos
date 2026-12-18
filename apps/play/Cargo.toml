@@ -12,6 +12,7 @@ path = "src/main.rs"
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-app = { path = "../../crates/sex-app" }
 sex-media = { path = "../../crates/sex-media" }
+qupid-player = { path = "../../crates/qupid-player" }
 sex-font = { path = "../../crates/sex-font" }
 sex-episodes = { path = "../../crates/sex-episodes" }
 sex-kodi = { path = "../../crates/sex-kodi" }

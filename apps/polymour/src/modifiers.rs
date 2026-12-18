@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Non-destructive 3D triangle mesh modifiers for Polyamour.
+//! Non-destructive 3D triangle mesh modifiers for Polymour.
 //!
 //! All modifiers operate on indexed triangle meshes `(Vec<[f32; 3]>, Vec<[u32; 3]>)`
 //! without mutating their inputs:

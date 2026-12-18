@@ -94,10 +94,10 @@ pub enum Stop {
     Unhandled { code: u32, address: u64 },
     /// The program called an import this subset does not have.
     Unimplemented { dll: String, name: String },
-    /// A fault in the cell's own ring-0 code (a Crossdress bug, not the program's).
+    /// A fault in the cell's own ring-0 code (a Tuxedo bug, not the program's).
     CellFault { vector: u8, rip: u64 },
     TripleFault { rip: u64 },
-    /// An exit Crossdress does not expect from a cell.
+    /// An exit Tuxedo does not expect from a cell.
     Unexpected { reason: u32, rip: u64 },
     /// SYS_VM refused a call (status).
     Hypervisor(u64),

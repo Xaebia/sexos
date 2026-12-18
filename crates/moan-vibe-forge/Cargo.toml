@@ -1,0 +1,19 @@
+[package]
+name = "moan-vibe-forge"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Runtime AI plugin and synth forge with #![no_std] register/DAG DSP VM, SASOS PKU sandbox, closed-loop timbre refinement, 8-slot A/B Test Bin, and .moanforge bundles"
+
+[features]
+default = ["std"]
+std = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+moan-core = { path = "../moan-core" }
+symp-dsp = { path = "../symp-dsp", default-features = false }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+serde_json = { version = "1.0.154", optional = true }
+
+[dev-dependencies]
+assert_no_alloc = "1.1.2"

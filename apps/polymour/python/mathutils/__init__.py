@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""mathutils for Polyamour: Vector, Matrix, Quaternion, Euler and Color with
+"""mathutils for Polymour: Vector, Matrix, Quaternion, Euler and Color with
 Blender's names, conventions and results (column vectors, `@` for products,
 Euler orders as in Blender, right-handed Z-up), plus the `geometry`,
 `kdtree`, `bvhtree`, `noise` and `interpolate` submodules.
 
-Values that belong to Polyamour data (`obj.location`, `obj.matrix_world`)
+Values that belong to Polymour data (`obj.location`, `obj.matrix_world`)
 write back when changed in place: `obj.location.x += 1` moves the object.
 """
 import math

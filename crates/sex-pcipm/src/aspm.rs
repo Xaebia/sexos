@@ -117,6 +117,9 @@ pub fn quirk(vendor: u16, device: u16, class: u32) -> u8 {
             | 0x10e1 | 0x10ec | 0x10f1 | 0x10f4 | 0x1508 | 0x10d3) => L0S,
         // ASMedia ASM1080 PCIe-to-PCI bridge.
         (0x1b21, 0x1080) => L0S | L1 | L1SS,
+        // ASMedia ASM2824 PCIe switch & ASM1166 6-port SATA (ZimaCube): L1 substates
+        // can drop downstream NVMe/SATA links under heavy array I/O.
+        (0x1b21, 0x2824 | 0x1166) => L0S | L1SS,
         // Realtek Ethernet (r8168/r8125 family): L0s and L1.2 hang some chips.
         (0x10ec, _) if class >> 8 == 0x0200 => L0S | ASPM_L1_2 | PCIPM_L1_2,
         // Intel Wi-Fi: its driver keeps L0s off whenever L1 is on.

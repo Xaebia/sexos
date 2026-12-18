@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Real `#![no_std]` Rust `.wasm` Polyamour add-on compiled for `wasm32-unknown-unknown`
-//! against `polyamour-sdk` (`SexWasmTransport` + `Client`).
+//! Real `#![no_std]` Rust `.wasm` Polymour add-on compiled for `wasm32-unknown-unknown`
+//! against `polymour-sdk` (`SexWasmTransport` + `Client`).
 //!
 //! Rebuild:
-//!   cargo build --release --target wasm32-unknown-unknown --manifest-path crates/polyamour-wasm/guests/spiral_rust/Cargo.toml
-//!   cp crates/polyamour-wasm/guests/spiral_rust/target/wasm32-unknown-unknown/release/spiral_rust.wasm crates/polyamour-wasm/tests/spiral_rust.wasm
+//!   cargo build --release --target wasm32-unknown-unknown --manifest-path crates/polymour-wasm/guests/spiral_rust/Cargo.toml
+//!   cp crates/polymour-wasm/guests/spiral_rust/target/wasm32-unknown-unknown/release/spiral_rust.wasm crates/polymour-wasm/tests/spiral_rust.wasm
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
 use alloc::{format, vec::Vec};
-use polyamour_sdk::transport::wasm_guest::{exit, guest_args, SexWasmTransport, WasmBumpAlloc};
-use polyamour_sdk::{
+use polymour_sdk::transport::wasm_guest::{exit, guest_args, SexWasmTransport, WasmBumpAlloc};
+use polymour_sdk::{
     Client, Color, Euler, MaterialParams, MeshData, ModifierSpec, ObjectRef, Placement, Primitive,
     SdkError, UiPropKind, UiPropSpec, Vec3,
 };
@@ -60,7 +60,7 @@ fn run() -> Result<(), SdkError> {
 
     let mut pa = Client::open(SexWasmTransport::new())?;
 
-    // Register interactive sidebar panel in Polyamour (3D View -> Sidebar -> WASM tab)
+    // Register interactive sidebar panel in Polymour (3D View -> Sidebar -> WASM tab)
     pa.ui_panel("spiral_rust", "Rust WASM Staircase", "WASM")?;
     pa.ui_prop(
         "spiral_rust",
@@ -187,7 +187,7 @@ fn run() -> Result<(), SdkError> {
 pub extern "C" fn _start() {
     if let Err(err) = run() {
         let mut t = SexWasmTransport::new();
-        polyamour_sdk::Transport::log(&mut t, &format!("spiral_rust failed: {err}"));
+        polymour_sdk::Transport::log(&mut t, &format!("spiral_rust failed: {err}"));
         unsafe { exit(1) }
     }
 }

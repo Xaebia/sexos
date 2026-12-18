@@ -58,7 +58,7 @@ A new app picks a colour that is clearly apart from the others (sex-theme's test
 | Voyeur | Search | Sky | `#3a9fe0` |
 | Assuit | Word processor | Cobalt | `#2a43a6` |
 | Quil | Code editor | Gold | `#e2b42a` |
-| Polyamour | 3D suite | Violet | `#7a3fd0` |
+| Polymour | 3D suite | Violet | `#7a3fd0` |
 | Splicy | Video editor | Plum | `#9a3488` |
 | Vellum | PDF reader | Oxblood | `#7c2731` |
 | Qupid | Media player | Coral | `#e8583e` |

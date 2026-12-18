@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Polyamour `SXMG` v1 3D Motion-Graphics Importer & Z-Depth Overlay Compositor.
+//! Polymour `SXMG` v1 3D Motion-Graphics Importer & Z-Depth Overlay Compositor.
 //!
 //! Pure `no_std` + `alloc`, `#![forbid(unsafe_code)]` implementation:
 //! - **SXMG v1 Header & Slot Parser** ([`encode_sxmg_package`] / [`parse_sxmg_header`]):
-//!   decodes Polyamour 3D motion-graphics package headers, camera depth planes, and
+//!   decodes Polymour 3D motion-graphics package headers, camera depth planes, and
 //!   live-editable text/color slot definitions with SHA-256 integrity verification.
 //! - **Live 3D Lower-Third Overrides** ([`MotionOverlayClip`], [`TextSlotOverride`]):
 //!   binds runtime text strings, colors, and scale overrides onto imported 3D lower-third
@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 use crate::brand_style::RgbaColor;
 use crate::smart_ingest::sha256;
 
-/// 4-byte magic header for Polyamour 3D motion-graphics packages (`"SXMG"`).
+/// 4-byte magic header for Polymour 3D motion-graphics packages (`"SXMG"`).
 pub const SXMG_MAGIC: [u8; 4] = *b"SXMG";
 /// Current `SXMG` package format version.
 pub const SXMG_VERSION: u16 = 1;
@@ -48,7 +48,7 @@ pub enum MotionImportError {
     BufferSizeMismatch,
 }
 
-/// Parsed `SXMG` v1 header describing a Polyamour 3D motion-graphics asset.
+/// Parsed `SXMG` v1 header describing a Polymour 3D motion-graphics asset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SxmgHeader {
     pub version: u16,
@@ -79,7 +79,7 @@ impl SxmgHeader {
     }
 }
 
-/// Editable text slot exposed by a Polyamour `SXMG` 3D template.
+/// Editable text slot exposed by a Polymour `SXMG` 3D template.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SxmgTextSlot {
     pub slot_id: String,
@@ -93,7 +93,7 @@ pub struct SxmgTextSlot {
     pub z_depth: f32,
 }
 
-/// Editable color slot exposed by a Polyamour `SXMG` 3D template (e.g. accent bar, plate).
+/// Editable color slot exposed by a Polymour `SXMG` 3D template (e.g. accent bar, plate).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SxmgColorSlot {
     pub slot_id: String,
@@ -368,7 +368,7 @@ pub struct ResolvedTextSlot {
     pub z_depth: f32,
 }
 
-/// Imported Polyamour `SXMG` 3D motion-graphics clip placed on a Splicy timeline.
+/// Imported Polymour `SXMG` 3D motion-graphics clip placed on a Splicy timeline.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MotionOverlayClip {
     pub clip_id: u64,
@@ -652,7 +652,7 @@ impl RgbaFrame {
     }
 }
 
-/// Rendered Polyamour 3D motion-graphics overlay layer (premultiplied RGBA8 + Z-buffer).
+/// Rendered Polymour 3D motion-graphics overlay layer (premultiplied RGBA8 + Z-buffer).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MotionRenderLayer {
     pub width: usize,
@@ -1075,7 +1075,7 @@ mod tests {
 
     #[test]
     fn sxmg_header_round_trips_and_binds_live_text_and_color_overrides() {
-        let pkg = SxmgPackage::lower_third_preset("Polyamour Glass 3D", 64, 36, 30, 1, 90);
+        let pkg = SxmgPackage::lower_third_preset("Polymour Glass 3D", 64, 36, 30, 1, 90);
         let bytes = encode_sxmg_package(&pkg);
         assert_eq!(&bytes[0..4], b"SXMG");
 

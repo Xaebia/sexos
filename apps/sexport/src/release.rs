@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! GitHub releases: what a port's developer published, and which file is the one for
 //! this machine. A build made for SexOS wins; otherwise the x86-64 Linux build, which
-//! runs once Crossdress carries games (a later stage). Sources, symbols, signatures,
+//! runs once Tuxedo carries games (a later stage). Sources, symbols, signatures,
 //! other systems and other CPUs are never picked.
 use alloc::string::String;
 use alloc::vec::Vec;

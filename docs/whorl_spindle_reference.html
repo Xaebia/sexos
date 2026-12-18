@@ -1,0 +1,761 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SexOS Terminal & Shell — Whorl, Spindle & Qlue Programmer's Reference</title>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --bg-elev: #121620;
+    --bg-card: #161b27;
+    --bg-code: #0e1118;
+    --border: #252c3d;
+    --border-bright: #364159;
+    --text: #e6eaf2;
+    --text-dim: #9aa4b8;
+    --text-muted: #68738a;
+    --accent: #ff4d79;
+    --accent-soft: rgba(255, 77, 121, 0.14);
+    --cyan: #38bdf8;
+    --cyan-soft: rgba(56, 189, 248, 0.14);
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.14);
+    --emerald: #34d399;
+    --emerald-soft: rgba(52, 211, 153, 0.14);
+    --violet: #a78bfa;
+    --violet-soft: rgba(167, 139, 250, 0.14);
+    --mono: "JetBrains Mono", "Fira Code", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    background: radial-gradient(1200px 600px at 15% -10%, rgba(255, 77, 121, 0.08), transparent 60%),
+                radial-gradient(1000px 500px at 85% 0%, rgba(56, 189, 248, 0.07), transparent 55%),
+                var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a { color: var(--cyan); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre { font-family: var(--mono); }
+
+  .container { max-width: 1320px; margin: 0 auto; padding: 0 24px 80px; }
+
+  /* Header / Hero */
+  header {
+    padding: 48px 0 32px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 32px;
+  }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid rgba(255, 77, 121, 0.3);
+    padding: 4px 10px;
+    border-radius: 999px;
+    margin-bottom: 14px;
+  }
+  h1 {
+    font-size: clamp(28px, 4vw, 44px);
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+    margin-bottom: 12px;
+  }
+  h1 span { color: var(--accent); }
+  .subtitle {
+    color: var(--text-dim);
+    max-width: 820px;
+    font-size: 16px;
+  }
+
+  /* Quick Nav */
+  .top-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 24px;
+  }
+  .top-nav a {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-dim);
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    padding: 7px 14px;
+    border-radius: 8px;
+    transition: all 0.15s ease;
+  }
+  .top-nav a:hover {
+    color: var(--text);
+    border-color: var(--border-bright);
+    background: var(--bg-card);
+    text-decoration: none;
+  }
+
+  /* Section Headings */
+  section { margin-top: 48px; }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  h2 {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+  }
+  h3 {
+    font-size: 16px;
+    font-weight: 700;
+    margin-bottom: 8px;
+    color: var(--text);
+  }
+  .section-note { color: var(--text-muted); font-size: 13px; font-family: var(--mono); }
+
+  /* Architecture / Lingo Grid */
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 16px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 16px;
+  }
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+  }
+  .card p { color: var(--text-dim); font-size: 14px; }
+  .card ul { margin: 10px 0 0 18px; color: var(--text-dim); font-size: 14px; }
+  .card li { margin-bottom: 6px; }
+
+  /* Badges */
+  .badge {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .b-qlue { color: var(--cyan); background: var(--cyan-soft); border-color: rgba(56, 189, 248, 0.28); }
+  .b-whorl { color: var(--accent); background: var(--accent-soft); border-color: rgba(255, 77, 121, 0.28); }
+  .b-spindle { color: var(--emerald); background: var(--emerald-soft); border-color: rgba(52, 211, 153, 0.28); }
+  .b-x9 { color: var(--violet); background: var(--violet-soft); border-color: rgba(167, 139, 250, 0.28); }
+  .b-native { color: var(--amber); background: var(--amber-soft); border-color: rgba(251, 191, 36, 0.28); }
+
+  /* Routing flow */
+  .flow-box {
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--text-dim);
+    overflow-x: auto;
+    margin-top: 16px;
+    line-height: 1.7;
+  }
+  .flow-box strong { color: var(--text); }
+
+  /* Search & Filter Toolbar */
+  .toolbar {
+    position: sticky;
+    top: 12px;
+    z-index: 20;
+    background: rgba(18, 22, 32, 0.92);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--border-bright);
+    border-radius: 14px;
+    padding: 14px 16px;
+    margin-bottom: 20px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+  .search-row {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  #search {
+    flex: 1;
+    min-width: 240px;
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 14px;
+    padding: 10px 14px;
+    border-radius: 9px;
+    outline: none;
+  }
+  #search:focus { border-color: var(--cyan); }
+  .count-pill {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text-dim);
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    padding: 8px 12px;
+    border-radius: 9px;
+  }
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .filter-btn {
+    background: var(--bg-code);
+    color: var(--text-dim);
+    border: 1px solid var(--border);
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .filter-btn:hover { color: var(--text); border-color: var(--border-bright); }
+  .filter-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: rgba(255, 77, 121, 0.45);
+  }
+
+  /* Command Table */
+  .cmd-table-wrap {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+  }
+  thead th {
+    text-align: left;
+    font-size: 11.5px;
+    font-family: var(--mono);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    background: var(--bg-elev);
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  tbody td {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
+  tbody tr.hidden { display: none; }
+
+  .cmd-name {
+    font-family: var(--mono);
+    font-weight: 700;
+    color: var(--text);
+    font-size: 13.5px;
+  }
+  .cmd-syntax {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--cyan);
+    margin-top: 3px;
+    word-break: break-word;
+  }
+  .cmd-desc { color: var(--text-dim); }
+  .cmd-src {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 4px;
+  }
+  .copy-btn {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .copy-btn:hover { color: var(--text); border-color: var(--border-bright); }
+
+  /* Keybindings grid */
+  .kbd-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 12px;
+  }
+  .kbd-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 12px;
+    font-size: 13px;
+  }
+  kbd {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border-bright);
+    border-bottom-width: 2px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    color: var(--amber);
+    white-space: nowrap;
+  }
+
+  /* Comparison / Callout cards */
+  .gap-card { border-left: 3px solid var(--amber); }
+  .future-card { border-left: 3px solid var(--cyan); }
+  .tui-card { border-left: 3px solid var(--violet); }
+
+  @media (max-width: 760px) {
+    .grid-2 { grid-template-columns: 1fr; }
+    thead { display: none; }
+    tbody tr { display: block; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+    tbody td { display: block; padding: 4px 0; border: none; }
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="eyebrow">SexOS Programmer's Field Guide · Non-POSIX Pure-Rust SASOS</div>
+    <h1>Working in <span>Whorl</span>, <span>Spindle</span> &amp; <span>Qlue</span></h1>
+    <p class="subtitle">
+      Complete command inventory, SexOS capability lingo, terminal keybindings, UNIX/Linux gaps,
+      and how a Single Address Space OS with PKU, <code>sex-pdx</code>, and X9/SXP can surpass POSIX shells.
+    </p>
+    <nav class="top-nav">
+      <a href="#lingo">1. Lingo &amp; Architecture</a>
+      <a href="#commands">2. Command Reference</a>
+      <a href="#shortcuts">3. Spindle Keybindings</a>
+      <a href="#gaps">4. UNIX/Linux Gaps</a>
+      <a href="#beyond-posix">5. Surpassing POSIX</a>
+      <a href="#tuis">6. TUI Integrations</a>
+    </nav>
+  </header>
+
+  <!-- SECTION 1: LINGO & ARCHITECTURE -->
+  <section id="lingo">
+    <div class="section-head">
+      <h2>1. SexOS Lingo &amp; Two-Host Shell Model</h2>
+      <span class="section-note">One language (Qlue), two hosts (Spindle + Whorl)</span>
+    </div>
+    <div class="grid-3">
+      <div class="card">
+        <h3><span class="badge b-qlue">Qlue</span> The Shell Language</h3>
+        <p>
+          Implemented in <code>crates/spindle-shell</code>. A structured-data pipeline language (tables, records, typed units) with Fish-style ergonomics: live syntax highlighting, ghost autosuggestions, space-expanding <code>abbr</code>, Emacs/Vi editing, and Markdown AI skills (<code>/explain-error</code>, <code>/review-diff</code>).
+        </p>
+      </div>
+      <div class="card">
+        <h3><span class="badge b-spindle">Spindle</span> Daily Terminal</h3>
+        <p>
+          <code>apps/term</code> (installed as <code>/bin/spindle</code>). The GPU-accelerated GUI terminal with tabs, split panes, <strong>Yarns</strong> (detached native sessions via <code>attach</code>), in-process <code>.wasm</code> execution, and built-in <code>no_std</code> TUIs (<code>btop</code>, <code>yazi</code>, <code>bars</code>).
+        </p>
+      </div>
+      <div class="card">
+        <h3><span class="badge b-whorl">Whorl</span> Recovery &amp; Authority Console</h3>
+        <p>
+          <code>apps/spindle</code> (BOOT domain). Permanent low-level console holding direct system capabilities (<code>BOOT_DAG</code>, <code>SLOT_SHELL</code>, <code>SLOT_FILES</code>, <code>SLOT_DISPLAY</code>). Runs <code>tether</code>, <code>pkg</code>, <code>update</code>, <code>hw</code>, <code>wifi</code>, <code>power</code>, and relays answers back to Spindle.
+        </p>
+      </div>
+      <div class="card">
+        <h3><span class="badge b-whorl">Graft / Prune / Hotswap</span></h3>
+        <p>
+          SexOS package &amp; lifecycle vocabulary. <strong>Graft</strong> replaces "install" (<code>pkg graft</code>, disk <code>graft</code>). <strong>Prune</strong> replaces "uninstall/remove". <strong>Hotswap</strong> upgrades a live server/kernel domain without rebooting. <strong>Patchwork</strong> is the app store (<code>sexshop</code>).
+        </p>
+      </div>
+      <div class="card">
+        <h3><span class="badge b-x9">X9 / SXP &amp; xsh</span></h3>
+        <p>
+          Capability-scoped remote protocol served by <code>sexgate</code> (port 9022, CNSA 2.0: ML-KEM-1024 + X25519, Ed25519 + ML-DSA-87, AES-256-GCM) and read-only <code>/site</code> in <code>sexweb</code>. Uses <code>Walk</code>, <code>Read</code>, <code>Stat</code>, <code>List</code>, <code>StageOpen</code>, <code>CommitPath</code>.
+        </p>
+      </div>
+      <div class="card">
+        <h3><span class="badge b-native">Silk &amp; Tether</span></h3>
+        <p>
+          <strong>Silk</strong> (<code>silk-shell</code>) is the desktop compositor/orchestrator scripted via <code>silk</code>. <strong>Tether</strong> is the host-to-target TCP dev bridge (<code>tether_host.py</code>) for live logs, <code>pull-file</code>, Wi-Fi sweeps, and server <code>hotswap</code>.
+        </p>
+      </div>
+    </div>
+
+    <div class="flow-box">
+      <strong>Command Routing in Spindle (<code>apps/term/src/main.rs</code> → <code>spindle_shell::system::route</code>):</strong><br>
+      1. <strong>WHORL_FIRST</strong> (<code>tether</code>, <code>update</code>, <code>install</code>, <code>pkg</code>, <code>graft</code>) or explicit <code>whorl &lt;LINE&gt;</code> or Whorl-only commands → relayed over <code>console_relay</code> to <strong>Whorl</strong>.<br>
+      2. <strong>fetch</strong> (bare) → Qlue telemetry splash; <strong>fetch &lt;URL&gt; &lt;FILE&gt;</strong> → relayed to Whorl downloader.<br>
+      3. <strong>tether-gui</strong> → launches native <code>/bin/tether</code> (<code>Route::Program</code>).<br>
+      4. <strong>TUIs</strong> (<code>btop</code>/<code>htop</code>/<code>top</code>, <code>yazi</code>/<code>y</code>/<code>fm</code>/<code>ranger</code>, <code>bars</code>/<code>spin</code>) → rendered in-process on <code>sex-vt</code> alt-screen.<br>
+      5. <strong>Qlue Builtins &amp; Pipelines</strong> (<code>|</code>, <code>;</code>, <code>&gt;</code>, <code>&amp;</code>, <code>let</code>, <code>where</code>, <code>to json</code>) → evaluated by <code>spindle_shell::Engine</code>.<br>
+      6. <strong>External Programs</strong> → <code>&lt;cmd&gt;.wasm</code> (in-process <code>sex_wasm</code> PTY) or <code>/bin/&lt;cmd&gt;</code> (native Program row).
+    </div>
+  </section>
+
+  <!-- SECTION 2: COMMAND REFERENCE -->
+  <section id="commands">
+    <div class="section-head">
+      <h2>2. Complete Command Reference</h2>
+      <span class="section-note">Verified from apps/spindle, apps/term, crates/spindle-shell, apps/*</span>
+    </div>
+
+    <div class="toolbar">
+      <div class="search-row">
+        <input id="search" type="search" placeholder="Filter commands, flags, lingo (e.g. hw, tether, x9, graft, where, yazi)..." autocomplete="off">
+        <div class="count-pill" id="count-pill">Showing all commands</div>
+      </div>
+      <div class="filters" id="filters">
+        <button class="filter-btn active" data-cat="all">All</button>
+        <button class="filter-btn" data-cat="qlue-core">Qlue Pipelines &amp; Data</button>
+        <button class="filter-btn" data-cat="files">Files &amp; Storage</button>
+        <button class="filter-btn" data-cat="whorl-hw">Whorl Hardware &amp; Power</button>
+        <button class="filter-btn" data-cat="net-x9">Tether, Wi-Fi, Updates &amp; X9</button>
+        <button class="filter-btn" data-cat="pkg">Packages (pkg / graft)</button>
+        <button class="filter-btn" data-cat="desktop">Desktop, Audio &amp; Apps</button>
+        <button class="filter-btn" data-cat="spindle">Spindle Terminal &amp; TUIs</button>
+        <button class="filter-btn" data-cat="cli">Standalone /bin CLI</button>
+      </div>
+    </div>
+
+    <div class="cmd-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 24%;">Command &amp; Syntax</th>
+            <th style="width: 14%;">Host / Layer</th>
+            <th style="width: 54%;">Behavior &amp; Notes</th>
+            <th style="width: 8%;">Copy</th>
+          </tr>
+        </thead>
+        <tbody id="cmd-body">
+          <!-- Populated cleanly via JS data array below -->
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 3: KEYBINDINGS -->
+  <section id="shortcuts">
+    <div class="section-head">
+      <h2>3. Spindle Terminal &amp; Qlue Editor Shortcuts</h2>
+      <span class="section-note">apps/term/src/main.rs &amp; crates/spindle-shell/src/editor.rs</span>
+    </div>
+    <div class="kbd-grid">
+      <div class="kbd-item"><span>New / Close Tab</span><span><kbd>Ctrl+T</kbd> / <kbd>Ctrl+W</kbd></span></div>
+      <div class="kbd-item"><span>Switch / Move Tab</span><span><kbd>Ctrl+PgUp/Dn</kbd></span></div>
+      <div class="kbd-item"><span>Split Across / Down</span><span><kbd>Ctrl+Shift+E</kbd> / <kbd>O</kbd></span></div>
+      <div class="kbd-item"><span>Focus / Zoom Pane</span><span><kbd>Ctrl+Shift+Arrows</kbd> / <kbd>Enter</kbd></span></div>
+      <div class="kbd-item"><span>Resize / Equalize Panes</span><span><kbd>Ctrl+Shift+R</kbd> / <kbd>Z</kbd></span></div>
+      <div class="kbd-item"><span>Search / Hints / Vi Copy</span><span><kbd>Ctrl+Shift+F</kbd> / <kbd>Space</kbd> / <kbd>X</kbd></span></div>
+      <div class="kbd-item"><span>Jump OSC 133 Prompts</span><span><kbd>Ctrl+Shift+Up/Down</kbd></span></div>
+      <div class="kbd-item"><span>Font Size +/-</span><span><kbd>Ctrl+=</kbd> / <kbd>Ctrl+-</kbd></span></div>
+      <div class="kbd-item"><span>Accept Ghost / Word</span><span><kbd>Right</kbd> or <kbd>Ctrl+E</kbd> / <kbd>Ctrl+F</kbd></span></div>
+      <div class="kbd-item"><span>Fuzzy Reverse History</span><span><kbd>Ctrl+R</kbd></span></div>
+      <div class="kbd-item"><span>Tab Complete / Undo</span><span><kbd>Tab</kbd> / <kbd>Ctrl+Z</kbd></span></div>
+      <div class="kbd-item"><span>Interrupt / Detach Whorl</span><span><kbd>Ctrl+C</kbd></span></div>
+    </div>
+  </section>
+
+  <!-- SECTION 4: GAPS WITH UNIX/LINUX -->
+  <section id="gaps">
+    <div class="section-head">
+      <h2>4. Gaps vs. UNIX / Linux to Fill</h2>
+      <span class="section-note">Observed directly in current codebase</span>
+    </div>
+    <div class="grid-2">
+      <div class="card gap-card">
+        <h3>Buffered Pipelines &amp; No Subshells</h3>
+        <ul>
+          <li><code>spindle-shell</code> buffers external program stdout whole before passing to the next stage (no streaming <code>tail -f | where ...</code> yet).</li>
+          <li>Programs inside <code>( )</code> subshell expressions are currently refused.</li>
+          <li><code>=~</code> is substring/anchored matching, not full regex; <code>open</code>/<code>save</code> only parse JSON/TOML/CSV/TSV/TXT.</li>
+        </ul>
+      </div>
+      <div class="card gap-card">
+        <h3>Remote Execution &amp; X9 Parity</h3>
+        <ul>
+          <li><code>xsh</code> in <code>sexgate</code> runs <code>spindle-shell</code> over <code>CapFiles</code>, but cannot launch <code>/bin/*</code> programs yet.</li>
+          <li>Missing X9 over UDP (roaming), resumable staged uploads, capability <code>Delegate</code> grants, and per-session PKU domains in <code>sexgate</code>.</li>
+          <li><code>sexweb</code> X9 is read-only (<code>/site</code>); no unified X9 mount namespace across local + remote yet.</li>
+        </ul>
+      </div>
+      <div class="card gap-card">
+        <h3>Missing Daily Dev &amp; Text Utilities</h3>
+        <ul>
+          <li>No streaming <code>sed</code>/<code>awk</code>/<code>tr</code>/<code>cut</code>/<code>diff</code>/<code>patch</code>/<code>watch</code>/<code>tar</code>/<code>zstd</code> equivalents in Qlue or <code>/bin</code>.</li>
+          <li>No structured HTTP client verb (<code>http get/post</code> returning typed Qlue records) to complement Whorl's <code>fetch</code>.</li>
+          <li>No unified <code>man</code> / structured <code>--help</code> schema for all Whorl commands and <code>/bin/*</code> binaries.</li>
+        </ul>
+      </div>
+      <div class="card gap-card">
+        <h3>Command Collisions &amp; Split-Brain</h3>
+        <ul>
+          <li><code>update</code> means OS A/B slot update in Whorl (<code>WHORL_FIRST</code>) vs table column mutation in Qlue.</li>
+          <li><code>fetch</code> means sysinfo splash when bare vs URL downloader when given args.</li>
+          <li><code>cat</code> has three separate implementations (Whorl, Spindle <code>OWN</code>, and <code>bat</code>).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: HOW SEXOS CAN DO BETTER -->
+  <section id="beyond-posix">
+    <div class="section-head">
+      <h2>5. Surpassing UNIX &amp; Linux: Pure-Rust X9 + SASOS Design</h2>
+      <span class="section-note">Leveraging Single Address Space, PKU, sex-pdx, and Capabilities</span>
+    </div>
+    <div class="grid-2">
+      <div class="card future-card">
+        <h3>Zero-Copy Typed Pipelines (No <code>fork</code> + Byte Pipes)</h3>
+        <p>
+          UNIX shells serialize everything to flat text because <code>fork()</code> + <code>pipe()</code> crosses isolated address spaces. In SexOS's Single Address Space, Qlue pipelines can pass <strong>immutable typed <code>Value</code> / <code>UiIR</code> / Arrow-like buffers</strong> by capability-sealed ring handle across PKU domains with zero copies and zero parsing.
+        </p>
+      </div>
+      <div class="card future-card">
+        <h3>Explicit Capability Verbs (No <code>sudo</code> / <code>chmod</code>)</h3>
+        <p>
+          Replace ambient root authority (<code>sudo</code>, <code>setuid</code>, <code>chmod 777</code>) with first-class capability verbs: <code>cap ls</code>, <code>cap mint &lt;domain&gt; +net +fs:/src:ro</code>, <code>cap revoke</code>, and <code>run +net +mic</code>. Every privilege is visible, scoped, and revocable by generation.
+        </p>
+      </div>
+      <div class="card future-card">
+        <h3>Unified X9 Namespace (Local + Remote + Kernel Objects)</h3>
+        <p>
+          Unify <code>sexfiles</code>, <code>linen</code>, <code>STORAGE_PROBE</code>, and remote <code>xsh</code> under one SXP/X9 namespace. <code>ls</code>, <code>open</code>, <code>cp</code>, and <code>watch</code> work identically on local folders, <code>xsh://host/share</code>, and kernel telemetry nodes—with BLAKE3-verified atomic commits instead of <code>scp</code>/<code>rsync</code>/<code>mount</code>.
+        </p>
+      </div>
+      <div class="card future-card">
+        <h3>Clean Orthogonal Verb-Noun Grammar</h3>
+        <p>
+          Eliminate legacy collisions with crisp namespaces: <code>sys update</code> / <code>sys hw</code> / <code>sys power</code>, <code>net wifi</code> / <code>net tether</code> / <code>net fetch</code>, <code>pkg graft</code> / <code>pkg prune</code>, <code>table update</code>. Every system command emits structured Qlue records by default, so <code>sys hw | where bus == "nvme"</code> works out of the box.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 6: TUI TOOLS TO INTEGRATE -->
+  <section id="tuis">
+    <div class="section-head">
+      <h2>6. TUI Tools to Integrate Next</h2>
+      <span class="section-note">Built on no_std / sex-vt / spindle-panes / sex-pdx</span>
+    </div>
+    <div class="grid-3">
+      <div class="card tui-card">
+        <h3>Already Built-In</h3>
+        <ul>
+          <li><code>btop</code> (<code>htop</code>, <code>top</code>): Braille CPU sparklines, memory/heap gauges, task table.</li>
+          <li><code>yazi</code> (<code>y</code>, <code>fm</code>, <code>ranger</code>): 3-pane file manager with preview &amp; exit-to-<code>cd</code>.</li>
+          <li><code>bars</code> (<code>spin</code>): Inline multi-track progress.</li>
+          <li><code>brootlite</code> &amp; <code>lurk</code>: Standalone tree navigator &amp; inspector apps.</li>
+        </ul>
+      </div>
+      <div class="card tui-card">
+        <h3>SexOS-Native TUI Priorities</h3>
+        <ul>
+          <li><strong><code>captop</code> / <code>pku-top</code></strong>: Live protection-domain, PKU key/PKRU view, <code>sex-pdx</code> ring &amp; reply-credit monitor.</li>
+          <li><strong><code>x9-explore</code></strong>: Yazi backend for remote <code>xsh://</code> &amp; <code>/site</code> X9 namespaces with capability badges.</li>
+          <li><strong><code>hw-tui</code> / <code>silk-top</code></strong>: Interactive AWCC fan/thermal curve, GPU D3cold toggle, and Silk window tree.</li>
+        </ul>
+      </div>
+      <div class="card tui-card">
+        <h3>Pure-Rust Ecosystem TUIs</h3>
+        <ul>
+          <li><strong>Git / Forge TUI</strong> (<code>gitui</code> / <code>jj</code>-style) for on-device repos.</li>
+          <li><strong>Modal Code Editor</strong> (<code>helix</code>-style on <code>sex-vt</code> + tree-sitter + Wasm LSP).</li>
+          <li><strong>Structured Log &amp; Table Explorer</strong> (<code>lnav</code> / <code>visidata</code>-style) over Qlue tables &amp; kernel logs.</li>
+          <li><strong>Hex / ELF / SASOS Inspector</strong> (<code>binsider</code> / <code>hexyl</code>-style) &amp; <strong>Network TUI</strong> (<code>trippy</code> / <code>bandwhich</code>-style).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+const COMMANDS = [
+  // Qlue Pipelines & Data
+  { name: "where", syntax: "where <condition>", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Filter table rows using == != < <= > >= =~ !~ in not-in starts-with ends-with and or xor not.", src: "spindle-shell/signature.rs" },
+  { name: "select / reject", syntax: "select <col>... | reject <col>...", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Keep only named columns or drop named columns from a table/record.", src: "spindle-shell/signature.rs" },
+  { name: "get", syntax: "get <cell-path>", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Extract a column, row index, or nested field (e.g. get 0.name).", src: "spindle-shell/signature.rs" },
+  { name: "sort-by", syntax: "sort-by [-r] [-d] [-i] <col>...", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Sort table rows or list values (reverse, descending, case-insensitive).", src: "spindle-shell/signature.rs" },
+  { name: "first / last / skip / take", syntax: "first [n] | last [n] | skip <n> | take <n>", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Slice rows from the start or end of a table or list.", src: "spindle-shell/signature.rs" },
+  { name: "length / count", syntax: "length | count", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Count rows, list items, or record fields.", src: "spindle-shell/signature.rs" },
+  { name: "reverse / uniq", syntax: "reverse | uniq [-a] [-c]", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Reverse row order or deduplicate rows (-a consecutive, -c with counts).", src: "spindle-shell/signature.rs" },
+  { name: "group-by", syntax: "group-by [-r] <col>", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Group rows into { key, count, items } or a keyed record (-r).", src: "spindle-shell/signature.rs" },
+  { name: "update / insert / wrap", syntax: "update <col> <expr> | insert <col> <expr> | wrap <col>", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Mutate or add a column per row, or wrap a list into a 1-column table.", src: "spindle-shell/signature.rs" },
+  { name: "columns / describe", syntax: "columns | describe", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Inspect table/record column names or value schema/type.", src: "spindle-shell/signature.rs" },
+  { name: "math", syntax: "math sum|avg|min|max [col]", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Aggregate numeric list or table column.", src: "spindle-shell/signature.rs" },
+  { name: "str / split / lines", syntax: "str contains|replace|upcase|downcase|trim|length ... | split row <sep> | lines", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "String transforms across values or columns; split text into rows or lines.", src: "spindle-shell/signature.rs" },
+  { name: "to / from / table", syntax: "to json|csv|tsv|md-table|text | from json|csv|tsv|toml | table", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Convert between structured Qlue values and JSON, CSV, TSV, TOML, Markdown, or text tables.", src: "spindle-shell/signature.rs" },
+  { name: "echo / seq / help", syntax: "echo <val>... | seq <first> [step] <last> | help [cmd]", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Emit values, generate numeric ranges, or inspect command signatures.", src: "spindle-shell/signature.rs" },
+  { name: "let / alias / abbr / set", syntax: "let x = ... | alias k v | abbr k v | set edit-mode = vi|emacs", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Bind variables, aliases, Fish-style space-expanding abbreviations, export env, which, and editor settings.", src: "spindle-shell/engine.rs" },
+  { name: "sys / fetch / ps / date now", syntax: "sys | fetch | ps | date now", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Machine info record, SexOS lips + telemetry splash, running programs table, current timestamp.", src: "spindle-shell/signature.rs" },
+  { name: "jobs / fg / bg / kill", syntax: "jobs | fg [job] | bg [job] | kill <job>", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Manage background jobs started with &.", src: "spindle-shell/signature.rs" },
+  { name: "/ai-skills", syntax: "/explain-error | /clean-downloads | /daily-brief | /review-diff", host: "Qlue", badge: "b-qlue", cat: "qlue-core", desc: "Built-in Markdown AI skill prompts with {{args}}, {{cwd}}, {{last_output}} interpolation.", src: "spindle-shell/ai_skills.rs" },
+
+  // Files & Storage
+  { name: "ls / ll / tree", syntax: "ls [-a] [-l] [path] | ll [-a] [path]... | tree [-a] [-L n] [path]", host: "Qlue + Whorl", badge: "b-qlue", cat: "files", desc: "Structured directory table (name, type, size, modified), colorized detail view, or box-drawing tree.", src: "spindle-shell/signature.rs" },
+  { name: "bat / cat", syntax: "bat <file>... | cat [-n] <file>", host: "Qlue / Spindle", badge: "b-qlue", cat: "files", desc: "Syntax-highlighted, line-numbered file viewer (bat) or raw/numbered cat.", src: "spindle-shell & term" },
+  { name: "cd / pushd / popd / dirs / pwd", syntax: "cd [dir] | pushd [dir] | popd | dirs [-c] | pwd", host: "Qlue", badge: "b-qlue", cat: "files", desc: "Navigate folders (cd - toggles previous) and manage the directory stack.", src: "spindle-shell/signature.rs" },
+  { name: "mkdir / rm / mv / cp / touch", syntax: "mkdir <dir> | rm [-r] <p> | mv <a> <b> | cp [-r] <a> <b> | touch <f>", host: "Qlue + Whorl", badge: "b-qlue", cat: "files", desc: "Standard file and folder creation, removal, move, and copy.", src: "spindle-shell/signature.rs" },
+  { name: "open / save", syntax: "open [-r] <file> | save [-a] [-f] [-r] <file>", host: "Qlue", badge: "b-qlue", cat: "files", desc: "Load/save structured data (.json, .toml, .csv, .tsv, .txt) or raw bytes (-r).", src: "spindle-shell/signature.rs" },
+  { name: "write / append / sum", syntax: "write <path> [text] | append <path> [text] | sum <path>", host: "Whorl + Relay", badge: "b-whorl", cat: "files", desc: "Write/append text lines via sexfiles, or compute byte size + FNV-1a 64 hash.", src: "apps/spindle/fs_commands.rs" },
+  { name: "df / mount / unmount", syntax: "df [path] | mount <path> | unmount <name|path>", host: "Whorl + Relay", badge: "b-whorl", cat: "files", desc: "Check filesystem free/total MiB and mount/flush-unmount volumes under /media.", src: "apps/spindle/fs_commands.rs" },
+  { name: "graft (disk)", syntax: "graft [parts|list | replace <N> [go] [IMG] | [go] [GIB] [IMG]]", host: "Whorl + Relay", badge: "b-whorl", cat: "files", desc: "Inspect GPT partitions or graft SexOS onto a disk/partition (replaces 'install').", src: "apps/spindle/fs_commands.rs" },
+  { name: "organize", syntax: "organize [--dry-run|auto on|off|undo|log|status|pin|rule|send]", host: "Whorl + Relay", badge: "b-whorl", cat: "files", desc: "Control sexfiles automatic rule-based file organizer.", src: "apps/spindle/fs_commands.rs" },
+  { name: "linen-*", syntax: "linen-status | linen-list | linen-open <id> | linen-search <tok>", host: "Whorl", badge: "b-whorl", cat: "files", desc: "Query and open objects in the Linen object store.", src: "apps/spindle/main.rs" },
+  { name: "disk* / *doc", syntax: "disk | disk-stat <id> | mkdoc|rmdoc|mvdoc|filldoc|catdoc", host: "Whorl", badge: "b-whorl", cat: "files", desc: "Low-level STORAGE_PROBE object inspection and manipulation.", src: "apps/spindle/main.rs" },
+
+  // Whorl Hardware, Power & Benchmarks
+  { name: "hw", syntax: "hw [all | TEXT | save [PATH] | record [PATH|off|stop]]", host: "Whorl + Relay", badge: "b-whorl", cat: "whorl-hw", desc: "Read kernel boot log hardware lines, filter by TEXT, save hw-report.txt, or record every 30s.", src: "apps/spindle/hw_command.rs" },
+  { name: "power / profile / fan", syntax: "power | profile [quiet|balanced|performance|cool|gmode] | fan", host: "Whorl + Relay", badge: "b-whorl", cat: "whorl-hw", desc: "Inspect ACPI/battery/thermals, set CPU+AWCC thermal profile, and read fan RPMs.", src: "apps/spindle/power_command.rs" },
+  { name: "gpu", syntax: "gpu nvidia <auto|on|off|status|aml [page]>", host: "Whorl + Relay", badge: "b-whorl", cat: "whorl-hw", desc: "Control hybrid NVIDIA dGPU power state (D3cold / ACPI _ON/_OFF) or dump AML.", src: "apps/spindle/power_command.rs" },
+  { name: "sweep", syntax: "sweep <sched [N] | ipc [N] | nvme [PATH] | disk [PATH] | save [DIR] | all>", host: "Whorl + Relay", badge: "b-whorl", cat: "whorl-hw", desc: "Run real-hardware microkernel syscall/IPC v2 and NVMe benchmarks.", src: "apps/spindle/sweep_command.rs" },
+  { name: "score", syntax: "score [all | boot | mem | idle | power | launch NAME TAG]", host: "Whorl + Relay", badge: "b-whorl", cat: "whorl-hw", desc: "Emit machine-readable x17 vs Linux scoreboard metrics.", src: "apps/spindle/score_command.rs" },
+  { name: "crashes / service-state / restart", syntax: "crashes | service-state <shell|display|files|network> | restart", host: "Whorl + Relay", badge: "b-whorl", cat: "whorl-hw", desc: "List newest crash records, query peer service state/generation, or flush & reboot.", src: "apps/spindle/main.rs" },
+  { name: "whorl", syntax: "whorl <LINE>", host: "Spindle → Whorl", badge: "b-whorl", cat: "whorl-hw", desc: "Explicitly route any command line directly to Whorl over console_relay.", src: "spindle-shell/system.rs" },
+
+  // Tether, Wi-Fi, Updates & X9
+  { name: "tether", syntax: "tether [HOST[:PORT] | off | stop | listen [PORT] | sweep ...]", host: "Whorl + Relay", badge: "b-whorl", cat: "net-x9", desc: "Connect/listen TCP dev tether to tether_host.py, or run Wi-Fi traffic sweeps (use tether-gui for GUI).", src: "apps/spindle/tether_command.rs" },
+  { name: "pull-file", syntax: "pull-file <path>", host: "Whorl + Relay", badge: "b-whorl", cat: "net-x9", desc: "Stream a file over the active tether TCP link in framed hex lines.", src: "apps/spindle/tether_command.rs" },
+  { name: "hotswap", syntax: "hotswap <server_name>", host: "Whorl + Relay", badge: "b-whorl", cat: "net-x9", desc: "Show server PD and tether_host.py push-server command for live server upgrade.", src: "apps/spindle/tether_command.rs" },
+  { name: "wifi / boot-reconnect", syntax: "wifi [scan | join N [PASS] | saved | save | forget | leave | ba|replay on|off]", host: "Whorl + Relay", badge: "b-whorl", cat: "net-x9", desc: "Scan, join, save/forget Wi-Fi networks, tune driver, or trigger saved reconnect.", src: "apps/spindle/wifi_command.rs" },
+  { name: "fetch (URL)", syntax: "fetch <URL> <FILE>", host: "Whorl + Relay", badge: "b-whorl", cat: "net-x9", desc: "Download HTTP/HTTPS URL to a local file (bare 'fetch' runs Qlue telemetry splash).", src: "apps/spindle/fetch_command.rs" },
+  { name: "update / boot / firmware", syntax: "update [URL] | boot once <ENTRY|nvidia> | firmware nvidia [PATH]", host: "Whorl + Relay", badge: "b-whorl", cat: "net-x9", desc: "Stage signed OS A/B update, set one-shot boot entry, or install /NVGSP.PAK to EFI.", src: "apps/spindle/update_command.rs" },
+  { name: "net-probe / net-status", syntax: "net-probe | net-status | net-retry | net-cancel", host: "Whorl + Relay", badge: "b-whorl", cat: "net-x9", desc: "Run or inspect fixed-peer network diagnostic probes.", src: "apps/spindle/main.rs" },
+  { name: "xsh / sexgate / sexweb X9", syntax: "xsh HOST [CMD] | sexgate --xsh-port 9022", host: "X9 / SXP", badge: "b-x9", cat: "net-x9", desc: "CNSA 2.0 capability-scoped remote shell & files (port 9022) and read-only /site X9 server.", src: "crates/sexgate-core & sexweb-core" },
+
+  // Packages
+  { name: "pkg graft / install", syntax: "pkg graft <FILE|URL> | pkg get <[REPO/]NAME> | pkg check <FILE>", host: "Whorl + Relay", badge: "b-whorl", cat: "pkg", desc: "Verify signature and graft a package from file, URL, or repo catalog (prompts consent yes/no).", src: "apps/spindle/pkg_command.rs" },
+  { name: "pkg prune / list / upgrade", syntax: "pkg prune <NAME> | pkg list | pkg upgrade | pkg rollback <NAME>", host: "Whorl + Relay", badge: "b-whorl", cat: "pkg", desc: "Prune (uninstall), list, upgrade, or roll back installed packages.", src: "apps/spindle/pkg_command.rs" },
+  { name: "pkg search / refresh / repo", syntax: "pkg search <WORDS> | pkg refresh [URL] | pkg repo [list|add|remove]", host: "Whorl + Relay", badge: "b-whorl", cat: "pkg", desc: "Search store catalog, refresh index, or manage signed package repositories.", src: "apps/spindle/pkg_command.rs" },
+  { name: "pkg trust / allow / deny", syntax: "pkg trust <KEY> | pkg allow|deny <PROG> <network|microphone>", host: "Whorl + Relay", badge: "b-whorl", cat: "pkg", desc: "Manage trusted signing keys and per-program network/microphone capability grants.", src: "apps/spindle/pkg_command.rs" },
+
+  // Desktop, Audio & Apps
+  { name: "silk", syntax: "silk windows|focus|move|layout|float|close|events [follow] | layout <WS> plugin:<WASM>", host: "Whorl + Relay", badge: "b-whorl", cat: "desktop", desc: "Script silk-shell desktop windows, focus, layouts, event stream, or Wasm layout plugins.", src: "apps/spindle/silk_command.rs" },
+  { name: "run / spawn / records / stopall", syntax: "run [+net] [+pkg] <NAME|PATH> [ARGS] | spawn <NAME> <N> | records | stopall [force]", host: "Whorl + Relay", badge: "b-whorl", cat: "desktop", desc: "Launch programs with explicit capability flags, spawn N copies, or stop background records.", src: "apps/spindle/main.rs" },
+  { name: "capture / record", syntax: "capture <FILE.png> | capture-cancel | record <NAME> | record-stop", host: "Whorl + Relay", badge: "b-whorl", cat: "desktop", desc: "Capture desktop screenshot to PNG or record desktop video.", src: "apps/spindle/capture_command.rs" },
+  { name: "volume / play / beep / notify", syntax: "volume [0-100|+N|-N|mute|outputs|inputs] | play <wav|stop> | beep [HZ] [MS] [VOL] | notify", host: "Whorl + Relay", badge: "b-whorl", cat: "desktop", desc: "Control sexbell mixer, stream WAV audio, play tone, or send desktop notifications.", src: "apps/spindle/volume_command.rs" },
+  { name: "calc / sextime", syntax: "calc <expr> [in hex|bin|oct] | sextime <unix-seconds>", host: "Whorl + Relay", badge: "b-whorl", cat: "desktop", desc: "Arbitrary-precision calculator (8 vars, trig/log) and Unix-to-SexTime/Long Count converter.", src: "apps/spindle/calc_command.rs" },
+  { name: "App launchers", syntax: "spindle | kaleidoscope | patchwork | loom | dreamroot | edit [FILE]", host: "Whorl + Relay", badge: "b-whorl", cat: "desktop", desc: "Launch terminal, browser, store (sexshop), file manager, calendar, or jot editor.", src: "apps/spindle/main.rs" },
+
+  // Spindle Terminal & Built-in TUIs
+  { name: "btop / htop / top", syntax: "btop | htop | top", host: "Spindle TUI", badge: "b-spindle", cat: "spindle", desc: "Built-in alt-screen system monitor with Braille CPU sparklines, memory gauges, and task table.", src: "spindle-shell/tui/btop.rs" },
+  { name: "yazi / y / fm / ranger", syntax: "yazi [PATH] | y | fm | ranger", host: "Spindle TUI", badge: "b-spindle", cat: "spindle", desc: "Built-in 3-pane file manager with syntax-tinted preview; exiting with 'q' cds Spindle.", src: "spindle-shell/tui/yazi.rs" },
+  { name: "bars / spin", syntax: "bars | spin", host: "Spindle TUI", badge: "b-spindle", cat: "spindle", desc: "Inline multi-track animated progress bar demo.", src: "spindle-shell/tui/bars.rs" },
+  { name: "z", syntax: "z [-l|--list | TERMS...]", host: "Spindle", badge: "b-spindle", cat: "spindle", desc: "Frecency directory jumper (bare 'z' returns to /).", src: "apps/term/main.rs" },
+  { name: "attach", syntax: "attach [N | %N]", host: "Spindle", badge: "b-spindle", cat: "spindle", desc: "Re-attach a detached native program ('yarn') by job number or newest active.", src: "apps/term/main.rs" },
+  { name: "history", syntax: "history [stats]", host: "Spindle", badge: "b-spindle", cat: "spindle", desc: "Show last 100 commands or top-10 frequency & failure-rate statistics.", src: "apps/term/main.rs" },
+  { name: "theme / colors / clear / exit", syntax: "theme [NAME] | colors | clear | exit", host: "Spindle", badge: "b-spindle", cat: "spindle", desc: "Switch persisted terminal theme, print TrueColor/SGR test card, clear scrollback, or close pane.", src: "apps/term/main.rs" },
+  { name: "vtcheck / snapshot", syntax: "vtcheck | snapshot", host: "Spindle", badge: "b-spindle", cat: "spindle", desc: "Run sex-vt parser self-test or dump visible screen + 40 history rows to serial log.", src: "apps/term/main.rs" },
+  { name: "<prog>.wasm", syntax: "<name>.wasm [ARGS...]", host: "Spindle Wasm", badge: "b-spindle", cat: "spindle", desc: "Run a Wasm module in-process on a 2 MiB worker thread with a Stream PTY.", src: "apps/term/main.rs" },
+
+  // Standalone /bin CLI & TUI
+  { name: "rg / fd / bat", syntax: "rg <PATTERN> [PATH] | fd [PATTERN] | bat <FILE>", host: "Native /bin", badge: "b-native", cat: "cli", desc: "Ported pure-Rust ripgrep 15.2, fd 10.5, and bat 0.26.", src: "apps/rg, apps/fd, apps/bat" },
+  { name: "brootlite / lurk / jot", syntax: "brootlite | lurk | jot [FILE]", host: "Native /bin", badge: "b-native", cat: "cli", desc: "Lightweight tree navigator, system/process inspector, and native editor.", src: "apps/brootlite, lurk, jot" },
+  { name: "ssh", syntax: "ssh <NAME|user@host> [CMD]", host: "Native /bin", badge: "b-native", cat: "cli", desc: "SSH client with spindle.conf 'ssh.NAME = user@host:port' alias expansion & RUN_NETWORK.", src: "apps/ssh & term/main.rs" }
+];
+
+const tbody = document.getElementById("cmd-body");
+const searchInput = document.getElementById("search");
+const countPill = document.getElementById("count-pill");
+const filterBtns = document.querySelectorAll(".filter-btn");
+let activeCat = "all";
+
+function renderTable() {
+  tbody.innerHTML = COMMANDS.map((c, idx) => `
+    <tr data-cat="${c.cat}" data-search="${(c.name + " " + c.syntax + " " + c.host + " " + c.desc + " " + c.src).toLowerCase()}">
+      <td>
+        <div class="cmd-name">${escapeHtml(c.name)}</div>
+        <div class="cmd-syntax">${escapeHtml(c.syntax)}</div>
+      </td>
+      <td><span class="badge ${c.badge}">${escapeHtml(c.host)}</span></td>
+      <td>
+        <div class="cmd-desc">${escapeHtml(c.desc)}</div>
+        <div class="cmd-src">${escapeHtml(c.src)}</div>
+      </td>
+      <td><button class="copy-btn" data-copy="${escapeHtml(c.syntax.split("|")[0].trim())}">Copy</button></td>
+    </tr>
+  `).join("");
+  applyFilter();
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function applyFilter() {
+  const q = searchInput.value.trim().toLowerCase();
+  const rows = tbody.querySelectorAll("tr");
+  let visible = 0;
+  rows.forEach(r => {
+    const catMatch = activeCat === "all" || r.dataset.cat === activeCat;
+    const textMatch = !q || r.dataset.search.includes(q);
+    if (catMatch && textMatch) {
+      r.classList.remove("hidden");
+      visible++;
+    } else {
+      r.classList.add("hidden");
+    }
+  });
+  countPill.textContent = `Showing ${visible} of ${rows.length} entries`;
+}
+
+searchInput.addEventListener("input", applyFilter);
+filterBtns.forEach(btn => {
+  btn.addEventListener("click", () => {
+    filterBtns.forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeCat = btn.dataset.cat;
+    applyFilter();
+  });
+});
+
+tbody.addEventListener("click", e => {
+  const btn = e.target.closest(".copy-btn");
+  if (!btn) return;
+  navigator.clipboard?.writeText(btn.dataset.copy);
+  const orig = btn.textContent;
+  btn.textContent = "Copied";
+  setTimeout(() => btn.textContent = orig, 900);
+});
+
+renderTable();
+</script>
+</body>
+</html>

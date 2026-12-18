@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Crossdress test plugin: a real 64-bit Windows CLAP audio plugin (a DLL named gain.clap),
+// Tuxedo test plugin: a real 64-bit Windows CLAP audio plugin (a DLL named gain.clap),
 // built with clang and lld-link against the upstream CLAP headers, no Windows SDK and no
 // C runtime. It runs on Windows in any CLAP host too.
 //
-// "Crossdress Test Gain": stereo in, stereo out, one parameter (Gain, 0..2, default 1)
+// "Tuxedo Test Gain": stereo in, stereo out, one parameter (Gain, 0..2, default 1)
 // that the host may change sample-accurately with CLAP_EVENT_PARAM_VALUE events. Its
 // instance lives on the process heap (HeapAlloc), DllMain counts attaches, and every
 // process() call reports one CLAP_EVENT_PARAM_VALUE back through out_events when the gain
@@ -48,10 +48,10 @@ _Static_assert(sizeof(clap_param_info_t) == 1320, "param info");
 _Static_assert(offsetof(clap_param_info_t, min_value) == 1296, "param info min");
 _Static_assert(offsetof(clap_plugin_params_t, flush) == 40, "params.flush");
 
-#ifdef CROSSDRESS_MSVC_CRT
+#ifdef TUXEDO_MSVC_CRT
 // gain_msvc.clap (build_gain_msvc.sh): the same plugin taking its memory from the C runtime
 // through the API set names and vcruntime140.dll, as MSVC-built plugins do. It needs
-// Wine's ucrtbase in the cell (Crossdress CW4).
+// Wine's ucrtbase in the cell (Tuxedo CW4).
 __declspec(dllimport) void *calloc(size_t, size_t);
 __declspec(dllimport) void free(void *);
 __declspec(dllimport) void *memcpy(void *, const void *, size_t);
@@ -81,14 +81,14 @@ typedef struct {
 static const char *const features[] = { CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_UTILITY, CLAP_PLUGIN_FEATURE_STEREO, NULL };
 static const clap_plugin_descriptor_t descriptor = {
     .clap_version = CLAP_VERSION_INIT,
-    .id = "org.sexos.crossdress.test-gain",
-    .name = "Crossdress Test Gain",
+    .id = "org.sexos.tuxedo.test-gain",
+    .name = "Tuxedo Test Gain",
     .vendor = "SexOS",
     .url = "",
     .manual_url = "",
     .support_url = "",
     .version = "1.0.0",
-    .description = "A Windows CLAP plugin that proves Crossdress cells",
+    .description = "A Windows CLAP plugin that proves Tuxedo cells",
     .features = features,
 };
 

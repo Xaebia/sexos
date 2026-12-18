@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Polyamour Scene Command Undo/Redo & Incremental Crash-Recovery Checkpoints.
+//! Polymour Scene Command Undo/Redo & Incremental Crash-Recovery Checkpoints.
 //!
 //! Provides:
 //! - Bounded [`SceneHistory`] with coalesced transform drags, nested grouped undo
@@ -14,7 +14,7 @@ use sex_3d::math::{Quat, Vec3};
 use sex_3d::scene::{Scene, Transform};
 use std::collections::VecDeque;
 
-/// Wire magic for Polyamour checkpoint frames (`"PLCP"`).
+/// Wire magic for Polymour checkpoint frames (`"PLCP"`).
 pub const CHECKPOINT_MAGIC: [u8; 4] = *b"PLCP";
 /// Current binary checkpoint format version.
 pub const CHECKPOINT_VERSION: u16 = 1;

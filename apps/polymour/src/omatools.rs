@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Omamesh-style pure-Rust 3D generation and 3D-printing preparation operators
-//! for Polyamour.
+//! for Polymour.
 use crate::doc::Doc;
 use crate::ui::Op;
 use sex_3d::io::decode_image;
@@ -549,7 +549,7 @@ mod tests {
     fn photo_to_mesh_operator_reads_png_path_and_exports_glb() {
         let img = test_badge_image();
         let png_bytes = encode_png(&img);
-        let tmp = std::env::temp_dir().join(format!("polyamour-omatools-test-{}.png", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("polymour-omatools-test-{}.png", std::process::id()));
         std::fs::write(&tmp, png_bytes).expect("write temp png");
 
         let mut d = Doc::default();

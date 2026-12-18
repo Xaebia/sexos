@@ -956,6 +956,10 @@ impl ToolRunner for SexToolRunner {
 }
 
 struct ActiveStream {
+    run: u64,
+    local: bool,
+    route: sex_agent::Route,
+    outcome: sex_agent::Outcome,
     session_idx: usize,
     provider: Provider,
     duplex: net::Duplex,
@@ -964,7 +968,20 @@ struct ActiveStream {
     retried_after_refresh: bool,
 }
 
+impl ActiveStream {
+    fn observe(&mut self, event: &StreamEvent) {
+        match event {
+            StreamEvent::Error(_) => self.outcome = sex_agent::Outcome::Failed,
+            StreamEvent::ToolCall { name, .. } if !self.route.permits(name) => self.outcome = sex_agent::Outcome::Failed,
+            StreamEvent::Done { stop_reason: Some(s) } if s == "length" && self.outcome != sex_agent::Outcome::Failed =>
+                self.outcome = sex_agent::Outcome::Truncated,
+            _ => {}
+        }
+    }
+}
+
 struct AgentSession {
+    zebra: Option<(u16, Option<String>)>,
     title: String,
     agent: Agent,
     transcript: String,
@@ -1054,6 +1071,8 @@ fn parent_sex_path(path: &str) -> String {
 }
 
 struct AppState {
+    repair_preview: Option<(usize, String, sex_agent::repair::Preview)>,
+    runtime: sex_agent::Runtime,
     workspace_root: String,
     access_scope: AccessScope,
     sessions: Vec<AgentSession>,
@@ -1194,6 +1213,7 @@ impl AppState {
         let sess_title = title.unwrap_or_else(|| format!("Agent {}", num));
         let idx = self.sessions.len();
         self.sessions.push(AgentSession {
+            zebra: self.active().zebra.clone(),
             title: sess_title.clone(),
             agent,
             transcript: format!(
@@ -1241,6 +1261,7 @@ impl AppState {
                 req.prompt
             );
             self.sessions.push(AgentSession {
+                zebra: self.sessions[session_idx].zebra.clone(),
                 title: title.clone(),
                 agent: child_agent,
                 transcript: intro,
@@ -1349,6 +1370,7 @@ impl AppState {
     }
 
     fn switch_provider(&mut self, window: &mut Window, provider: Provider) {
+        self.active_mut().zebra = None;
         let is_oauth = self.vault.is_oauth(provider);
         let def_model = default_model_for_provider(provider, is_oauth);
         self.agent_mut().set_provider(provider);
@@ -1675,8 +1697,23 @@ impl AppState {
         session_idx: usize,
         retried_after_refresh: bool,
     ) {
-        let provider = self.sessions[session_idx].agent.provider();
-        let mut req = if provider == Provider::Antigravity {
+        if self.stream.is_some() { self.status = "A model request is already running".into(); return; }
+        if self.sessions[session_idx].zebra.is_some()
+            && tailor_core::provider::start_zebra_reads(&mut self.sessions[session_idx].agent) {
+            self.drive_tools(window, session_idx);
+            return;
+        }
+        let session = &self.sessions[session_idx];
+        let local = session.zebra.is_some();
+        let provider = if local { Provider::Codex } else { session.agent.provider() };
+        let crafts = usize::from(matches!(session.zebra, Some((_, Some(_)))));
+        let mut route = sex_agent::Route::Full;
+        let mut req = if let Some((port, craft)) = &session.zebra {
+            match tailor_core::provider::zebra_request(&session.agent, *port, craft.as_deref()) {
+                Ok((request, selected)) => { route = selected; request }
+                Err(err) => { self.status = err.into(); return; }
+            }
+        } else if provider == Provider::Antigravity {
             // ToS-compliant Antigravity: route ONLY via user's official LAN `agy acp` bridge
             // (`acp.conf` or `/proxy`), never direct unofficial `v1internal` OAuth spoofing.
             let Some(bridge_url) = self
@@ -1745,11 +1782,11 @@ impl AppState {
             return;
         };
 
-        if provider == Provider::Codex && !self.vault.is_oauth(Provider::Codex) {
+        if !local && provider == Provider::Codex && !self.vault.is_oauth(Provider::Codex) {
             req = req.with_chatgpt_account_id(self.vault.codex_account_id());
         }
 
-        if provider != Provider::Antigravity {
+        if !local && provider != Provider::Antigravity {
             if let Some(ref proxy_url) = self.proxy_base {
                 req = match self
                     .vault
@@ -1761,13 +1798,20 @@ impl AppState {
             }
         }
 
+        let bytes = req.http_bytes.windows(4).position(|w| w == b"\r\n\r\n").map_or(0, |i| req.http_bytes.len()-i-4);
+        let backend = if local { sex_agent::Backend::Zebra } else { sex_agent::Backend::Provider };
+        let run = match self.runtime.begin(session_idx as u64, backend, bytes, crafts) {
+            Ok(id) => id, Err(err) => { self.status = err.into(); return; }
+        };
+        let label = if local { "Zebra" } else { provider.display_name() };
         match net::Duplex::start(window, &req.host, req.port, req.tls, req.http_bytes) {
             Ok(duplex) => {
                 if !retried_after_refresh {
-                    self.push_delta_for(session_idx, &format!("\n[{}] ", provider.display_name()));
+                    self.push_delta_for(session_idx, &format!("\n[{}] ", label));
                 }
                 let model_name = String::from(self.sessions[session_idx].agent.model());
                 self.stream = Some(ActiveStream {
+                    run, local, route, outcome: sex_agent::Outcome::Complete,
                     session_idx,
                     provider,
                     duplex,
@@ -1777,14 +1821,16 @@ impl AppState {
                 });
                 self.status = format!(
                     "Streaming from {} ({})... Ctrl+C to cancel.",
-                    provider.display_name(),
+                    label,
                     model_name
                 );
             }
             Err(net::Error::NotAllowed) => {
+                self.runtime.finish(run, sex_agent::Outcome::Failed, None);
                 self.status = String::from("Network not granted. Launch with: run +net tailor");
             }
             Err(e) => {
+                self.runtime.finish(run, sex_agent::Outcome::Failed, None);
                 self.status = format!("Connection failed: {:?}", e);
             }
         }
@@ -1961,7 +2007,7 @@ impl AppState {
         active.rx_buf.clear();
         let poll_res = active.duplex.poll(window, &mut active.rx_buf);
         let mut done = false;
-        let can_auto_refresh = !active.retried_after_refresh
+        let can_auto_refresh = !active.local && !active.retried_after_refresh
             && matches!(active.provider, Provider::Claude | Provider::Codex)
             && self.vault.has_refresh_token(active.provider);
 
@@ -1970,6 +2016,8 @@ impl AppState {
             let events = active.parser.feed(&active.rx_buf);
             let will_refresh = can_auto_refresh && active.parser.http_status() == Some(401);
             for ev in events {
+                active.observe(&ev);
+                if matches!(&ev, StreamEvent::ToolCall { name, .. } if !active.route.permits(name)) { continue; }
                 if will_refresh && matches!(ev, StreamEvent::Error(_)) {
                     done = true;
                 } else if self.apply_stream_event(sidx, &ev) {
@@ -1984,6 +2032,14 @@ impl AppState {
             }
             Ok(_) | Err(_) => {
                 let tail = active.parser.finish();
+                for ev in &tail { active.observe(ev); }
+                if (poll_res.is_err() && !done && !tail.iter().any(|e| matches!(e, StreamEvent::Done { stop_reason: Some(_) }))) || active.parser.http_status() != Some(200) {
+                    active.outcome = sex_agent::Outcome::Failed;
+                }
+                self.runtime.finish(active.run, active.outcome, active.parser.usage);
+                if active.outcome == sex_agent::Outcome::Failed {
+                    self.sessions[sidx].agent.abort_stream();
+                }
                 let will_refresh = can_auto_refresh && active.parser.http_status() == Some(401);
                 if will_refresh {
                     active.duplex.close(window);
@@ -2007,7 +2063,16 @@ impl AppState {
                     return changed;
                 }
 
+                if active.outcome == sex_agent::Outcome::Failed {
+                    active.duplex.close(window);
+                    self.status = "Model request failed. See transcript.".into();
+                    for ev in tail {
+                        if matches!(ev, StreamEvent::Error(_)) { self.apply_stream_event(sidx, &ev); }
+                    }
+                    return true;
+                }
                 for ev in tail {
+                    if matches!(&ev, StreamEvent::ToolCall { name, .. } if !active.route.permits(name)) { continue; }
                     self.apply_stream_event(sidx, &ev);
                 }
                 active.duplex.close(window);
@@ -2116,7 +2181,9 @@ impl AppState {
             }
         }
 
-        if let Some(cmd) = trimmed.strip_prefix('/') {
+        if sex_agent::quick_prompt(trimmed).is_some() {
+            if self.active().zebra.is_none() { self.status = "Select /zebra PORT for quick answers".into(); return; }
+        } else if let Some(cmd) = trimmed.strip_prefix('/') {
             self.handle_command(window, cmd);
             return;
         }
@@ -2127,12 +2194,64 @@ impl AppState {
         self.start_model_turn(window);
     }
 
+    fn repair_command(&mut self, window: &mut Window, verb: &str, args: &str) -> Result<String, String> {
+        if self.stream.is_some() { return Err("Finish the active request before running repair.".into()); }
+        let session = self.active_session;
+        let root = self.active().workspace_dir.clone();
+        let mut ws = SexWorkspace { window, root: &root, scope: AccessScope::WorkspaceOnly };
+        if verb == "repair-apply" {
+            let (id, project, p) = self.repair_preview.take().ok_or("Preview a repair first.")?;
+            if id != session || project != root || ws.read_file(&p.path)? != p.original
+                || ws.read_file(&p.spec_path)? != p.spec {
+                return Err("Project, source or tests changed. Preview the repair again.".into());
+            }
+            ws.write_file(&p.path, &p.patch)?;
+            self.refresh_workspace_files(window);
+            return Ok("Applied the verified repair.".into());
+        }
+        self.repair_preview = None;
+        let (path, tests) = sex_agent::repair::inputs(args).ok_or(sex_agent::repair::USAGE)?;
+        let source = ws.read_file(path)?;
+        let spec = ws.read_file(tests)?;
+        let p = sex_agent::repair::preview(path, source, tests, spec, |candidate, tests, baseline| {
+            sex_app::check_python_repair(window, &root, candidate, tests, baseline)
+        })?;
+        let diff = tailor_core::diff::format_unified_diff(path, &p.original, &p.patch);
+        self.repair_preview = Some((session, root, p));
+        Ok(format!("Examples and counterexamples passed. Use /repair-apply to apply.\n{diff}"))
+    }
+
     fn handle_command(&mut self, window: &mut Window, cmd: &str) {
         let mut parts = cmd.splitn(2, ' ');
         let verb = parts.next().unwrap_or("").trim();
         let rest = parts.next().unwrap_or("").trim();
 
         match verb {
+            "repair" | "repair-apply" => {
+                let message = self.repair_command(window, verb, rest).unwrap_or_else(|e| e);
+                self.push_log(&message);
+            }
+            "runs" => {
+                let mut lines = String::new();
+                for r in self.runtime.recent().rev().filter(|r| r.run.session == self.active_session as u64).take(10) {
+                    lines.push_str(&format!("#{} {:?} {:?} {} bytes, tokens (in,out) {:?}\n", r.run.id, r.run.backend, r.outcome, r.run.body_bytes, r.usage));
+                }
+                self.push_log(if lines.is_empty() { "No completed runs" } else { &lines });
+            }
+            "zebra" => {
+                if rest == "off" { self.active_mut().zebra = None; self.status = "Zebra off".into(); return; }
+                let mut fields = rest.split_whitespace();
+                let Some(port) = fields.next().and_then(|s| s.parse::<u16>().ok()).filter(|p| *p != 0) else {
+                    self.status = "Usage: /zebra PORT [blake3:HASH] or /zebra off".into(); return;
+                };
+                let craft = fields.next().map(String::from);
+                if fields.next().is_some() || sex_agent::zebra_body("{}".into(), craft.iter().map(|s| (s.as_str(), 1.0))).is_err() {
+                    self.status = "Expected one Soma blake3: hash".into(); return;
+                }
+                self.active_mut().zebra = Some((port, craft));
+                self.status = format!("Zebra on 127.0.0.1:{port}");
+                self.push_log(&format!("[tailor] {}", self.status));
+            }
             "provider" => match Provider::from_name(rest) {
                 Some(p) => {
                     self.switch_provider(window, p);
@@ -2277,6 +2396,11 @@ impl AppState {
                 self.push_log(
                     "Commands:\n\
                      /provider gemini|antigravity|claude|claude-deepseek|codex  Switch AI provider\n\
+                     /zebra PORT [blake3:HASH] | off  Use local Zebra and optional Soma craft\n\
+                     /quick <question>               Zebra without history or tools\n\
+                     /repair SOURCE.py TESTS.json    Preview a repair using examples and counterexamples\n\
+                     /repair-apply                   Apply the verified preview\n\
+                     /runs                           Recent run receipts\n\
                      /model <name>                   Override model (e.g. gemini-2.5-pro, gpt-6.2-sol)\n\
                      /scope workspace | /scope full  Toggle Workspace vs Full System SexOS access\n\
                      /acp <url> | /acp off           Connect official LAN Antigravity ACP bridge (acp.conf)\n\
@@ -2382,6 +2506,7 @@ pub extern "C" fn _start() -> ! {
     let mut agent = Agent::new(boot_provider);
     agent.set_model(default_model_for_provider(boot_provider, false));
     let root_session = AgentSession {
+        zebra: None,
         title: String::from("Main Agent"),
         agent,
         transcript: String::new(),
@@ -2390,6 +2515,8 @@ pub extern "C" fn _start() -> ! {
     };
 
     let mut app = AppState {
+        repair_preview: None,
+        runtime: Default::default(),
         workspace_root,
         access_scope: AccessScope::WorkspaceOnly,
         sessions: vec![root_session],
@@ -2501,6 +2628,8 @@ pub extern "C" fn _start() -> ! {
             match event {
                 Event::Close => {
                     if let Some(mut active) = app.stream.take() {
+                        app.sessions[active.session_idx].agent.abort_stream();
+                        app.runtime.finish(active.run, sex_agent::Outcome::Cancelled, active.parser.usage);
                         active.duplex.close(&mut window);
                     }
                     sex_pdx::serial_record!("[tailor.closed]");
@@ -2764,6 +2893,8 @@ pub extern "C" fn _start() -> ! {
                                     }
                                     ui::HitAction::SendOrStop => {
                                         if let Some(mut active) = app.stream.take() {
+                                            app.sessions[active.session_idx].agent.abort_stream();
+                                            app.runtime.finish(active.run, sex_agent::Outcome::Cancelled, active.parser.usage);
                                             active.duplex.close(&mut window);
                                             app.push_log_for(active.session_idx, "\n[stopped]");
                                             app.status = String::from("Stream stopped.");
@@ -2843,6 +2974,8 @@ pub extern "C" fn _start() -> ! {
                 Event::Key(key) if key.control && key.code == 0x2E => {
                     // Ctrl+C: cancel active stream, or copy prompt/transcript to clipboard.
                     if let Some(mut active) = app.stream.take() {
+                        app.sessions[active.session_idx].agent.abort_stream();
+                        app.runtime.finish(active.run, sex_agent::Outcome::Cancelled, active.parser.usage);
                         active.duplex.close(&mut window);
                         app.push_log_for(active.session_idx, "\n[cancelled]");
                         app.status = String::from("Stream cancelled.");

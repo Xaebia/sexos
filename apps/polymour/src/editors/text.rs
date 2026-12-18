@@ -1175,7 +1175,7 @@ mod tests {
             return;
         }
         let mut d = Doc::default();
-        run_script(&mut d, "t.py", "import polyamour as pa\nm = pa.data.meshes.new('M')\nm.from_pydata([(0,0,0),(1,0,0),(0,1,0)], [], [(0,1,2)])\no = pa.data.objects.new('Tri', m)\npa.context.collection.objects.link(o)\nprint('made', o.name)\n");
+        run_script(&mut d, "t.py", "import polymour as pa\nm = pa.data.meshes.new('M')\nm.from_pydata([(0,0,0),(1,0,0),(0,1,0)], [], [(0,1,2)])\no = pa.data.objects.new('Tri', m)\npa.context.collection.objects.link(o)\nprint('made', o.name)\n");
         assert!(d.scene.find_object("Tri").is_some(), "{} / {:?}", d.report, d.info.reports);
         assert!(d.info.reports.iter().any(|r| r.kind == ReportKind::Output && r.text.contains("made Tri")), "{:?}", d.info.reports);
         run_script(&mut d, "bad.py", "raise KeyError('Missing')\n");

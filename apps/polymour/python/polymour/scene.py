@@ -285,7 +285,7 @@ class Collection(ID):
 
 
 class SceneCollection(Collection):
-    """scene.collection (the master collection: Polyamour's first one)."""
+    """scene.collection (the master collection: Polymour's first one)."""
 
 
 # --- view layers and the depsgraph -----------------------------------------------------------
@@ -705,7 +705,7 @@ class BlendDataObjects(_IDCollection):
         else:
             raise TypeError('objects.new(): unsupported data %r' % (object_data,))
         # Blender's objects.new() neither selects nor activates the object and
-        # links it to no collection; Polyamour has every object in the scene,
+        # links it to no collection; Polymour has every object in the scene,
         # so keep the previous selection and active object.
         return Object(got)
 
@@ -803,7 +803,7 @@ class BlendDataNodeGroups(_IDCollection):
             got = first(req('node_tree', 'group', name, **opts))
         except P.PolyopsError:
             if opts:
-                raise TypeError('geometry node groups are not supported by this Polyamour')
+                raise TypeError('geometry node groups are not supported by this Polymour')
             raise
         return NodeTree(got or name)
 
@@ -887,7 +887,7 @@ class BlendDataScenes(Collection_):
         return [Scene(_ids()['scene'])]
 
     def new(self, name):
-        raise NotImplementedError('Polyamour has one scene per file')
+        raise NotImplementedError('Polymour has one scene per file')
 
 
 class BlendDataWorlds(Collection_):

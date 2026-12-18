@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Pure-Rust `#![no_std]` `polyops 1` wire encoder and decoder, replacing
-//! `apps/polyamour/python/polyamour/polyops.py`.
+//! `apps/polymour/python/polymour/polyops.py`.
 
 use crate::math::{Vec2, Vec3};
 use alloc::{

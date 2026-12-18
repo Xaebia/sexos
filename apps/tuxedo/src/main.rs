@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Crossdress (CW1): Parallels / CrossOver-style macOS Noir Compatibility Cell GUI.
+//! Tuxedo (CW1): Parallels / CrossOver-style macOS Noir Compatibility Cell GUI.
 //! Runs a 64-bit Windows program or CLAP plugin DLL in a Drag SYS_VM cell with no guest OS.
 #![no_std]
 #![no_main]
@@ -8,6 +8,7 @@ extern crate alloc;
 
 mod noir;
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -19,15 +20,16 @@ use noir::{
     ROSE_BORDER, SIDEBAR, SKY, SKY_BG, SKY_BORDER, TEXT, WELL,
 };
 use sex_app::{files, Event, Window};
-use sex_crossdress::clap::{self, ClapPlugin, ParamChange};
-use sex_crossdress::process::{Host, Stop, WinProcess};
+use sex_tuxedo::clap::{self, ClapPlugin, ParamChange};
+use sex_tuxedo::linux_elf::{self, LinuxHost, LinuxProcess, LinuxStop};
+use sex_tuxedo::process::{Host, Stop, WinProcess};
 use sex_pdx::app_pointer::Kind as PointerKind;
 use sex_pdx::vm::{self, Exit, State};
 use sex_theme::candy_ui::{fill_rounded_rect, ButtonState, ButtonStyle};
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    sex_pdx::serial_record!("[crossdress.fatal] {}", info);
+    sex_pdx::serial_record!("[tuxedo.fatal] {}", info);
     sex_pdx::task_finish(1);
 }
 
@@ -201,7 +203,7 @@ impl Program<'_> {
         // Top Toolbar (48px)
         fill_rect(buf, w, h, 0, 0, iw, 48, HEADER);
         fill_rect(buf, w, h, 0, 47, iw, 1, BORDER);
-        painter.text(buf, w, h, false, 18, 14, 130, 15, "CROSSDRESS", TEXT);
+        painter.text(buf, w, h, false, 18, 14, 130, 15, "TUXEDO", TEXT);
         let (s_lbl, sfg, sbg, sbrd) = match self.status {
             CellStatus::Ready => ("Ready", SKY, SKY_BG, SKY_BORDER),
             CellStatus::Running => ("Running", EMERALD, EMERALD_BG, EMERALD_BORDER),
@@ -261,7 +263,7 @@ impl Program<'_> {
             let cells = [
                 ("Win64 PE Cell", "hello.exe · SYS_VM"),
                 ("CLAP Audio Cell", "gain.clap · 48 kHz"),
-                ("Custom Binary", "Pick .exe / .clap…"),
+                ("Custom Binary", "Pick .exe/.clap/ELF…"),
             ];
             let mut cy = 84;
             for (idx, (title, sub)) in cells.iter().enumerate() {
@@ -402,7 +404,7 @@ impl Program<'_> {
 
     fn finish_line(&mut self) {
         let line = core::mem::take(&mut self.line);
-        sex_pdx::serial_record!("[crossdress.out] {}", core::str::from_utf8(&line).unwrap_or("?"));
+        sex_pdx::serial_record!("[tuxedo.out] {}", core::str::from_utf8(&line).unwrap_or("?"));
         if self.lines.len() == 64 { self.lines.remove(0); }
         self.lines.push(line);
     }
@@ -425,7 +427,7 @@ impl Host for Program<'_> {
                 _ => {}
             }
         }
-        self.show(b"Crossdress: Windows program running.");
+        self.show(b"Tuxedo: Windows program running.");
     }
     fn now_ms(&mut self) -> u64 { sex_pdx::get_ticks().saturating_sub(self.t0) }
     fn sleep(&mut self, ms: u32) { let _ = sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64)); }
@@ -433,6 +435,103 @@ impl Host for Program<'_> {
         self.polls = self.polls.wrapping_add(1);
         if self.polls % 64 != 0 { return true; }
         !self.closing()
+    }
+}
+
+/// Bridges Linux ELF64 cell syscalls to SexOS console, `files::direct`, system ticks, and CPU count.
+struct SexLinuxHost<'a, 'b> {
+    program: &'a mut Program<'b>,
+    open_files: BTreeMap<u64, Vec<u8>>,
+    next_handle: u64,
+}
+
+impl<'a, 'b> SexLinuxHost<'a, 'b> {
+    fn new(program: &'a mut Program<'b>) -> Self {
+        Self {
+            program,
+            open_files: BTreeMap::new(),
+            next_handle: 1,
+        }
+    }
+}
+
+impl LinuxHost for SexLinuxHost<'_, '_> {
+    fn write_stream(&mut self, _fd: u32, bytes: &[u8]) {
+        for &b in bytes {
+            match b {
+                b'\n' => self.program.finish_line(),
+                b'\r' => {}
+                0x20..=0x7E if self.program.line.len() < 200 => self.program.line.push(b),
+                _ => {}
+            }
+        }
+        self.program.show(b"Tuxedo: Linux ELF64 program running.");
+    }
+
+    fn open_file(&mut self, path: &str, flags: u32, _mode: u32) -> Result<u64, i32> {
+        let raw = path.as_bytes();
+        match files::direct::stat(raw) {
+            Ok(st) => {
+                if st.dir {
+                    return Err(linux_elf::EACCES);
+                }
+                if flags & linux_elf::O_TRUNC != 0 {
+                    files::direct::truncate(raw, 0).map_err(|_| linux_elf::EIO)?;
+                }
+            }
+            Err(_) => {
+                if flags & linux_elf::O_CREAT != 0 {
+                    files::direct::create(raw).map_err(|_| linux_elf::EACCES)?;
+                } else {
+                    return Err(linux_elf::ENOENT);
+                }
+            }
+        }
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.open_files.insert(h, raw.to_vec());
+        Ok(h)
+    }
+
+    fn read_file(&mut self, handle: u64, offset: u64, buf: &mut [u8]) -> Result<usize, i32> {
+        let path = self.open_files.get(&handle).ok_or(linux_elf::EBADF)?;
+        files::direct::read_at(path, offset, buf).map_err(|_| linux_elf::EIO)
+    }
+
+    fn write_file(&mut self, handle: u64, offset: u64, data: &[u8]) -> Result<usize, i32> {
+        let path = self.open_files.get(&handle).ok_or(linux_elf::EBADF)?;
+        files::direct::write_at(path, offset, data).map_err(|_| linux_elf::EIO)
+    }
+
+    fn file_size(&mut self, handle: u64) -> Result<u64, i32> {
+        let path = self.open_files.get(&handle).ok_or(linux_elf::EBADF)?;
+        files::direct::stat(path)
+            .map(|st| st.size)
+            .map_err(|_| linux_elf::EIO)
+    }
+
+    fn close_file(&mut self, handle: u64) {
+        self.open_files.remove(&handle);
+    }
+
+    fn monotonic_ns(&mut self) -> u64 {
+        sex_pdx::get_ticks().saturating_mul(1_000_000)
+    }
+
+    fn cpu_count(&mut self) -> usize {
+        sex_app::thread::cores().max(1)
+    }
+
+    fn yield_now(&mut self) {
+        let _ = sex_pdx::sys_wait_self_ticks(1);
+    }
+
+    fn keep_going(&mut self) -> bool {
+        self.program.polls = self.program.polls.wrapping_add(1);
+        if self.program.polls % 64 != 0 {
+            return true;
+        }
+        !self.program.closing()
     }
 }
 
@@ -483,7 +582,7 @@ fn windows(p: &mut Program, exe: &[u8]) -> Result<Stop, (&'static str, u64)> {
     p.telemetry.entry = proc.entry;
     p.telemetry.imports = proc.imports.len();
     p.telemetry.sections = proc.image.sections.len();
-    sex_pdx::serial_record!("[crossdress.loaded] base={:#x} entry={:#x} imports={} sections={} cell_mib={}",
+    sex_pdx::serial_record!("[tuxedo.loaded] base={:#x} entry={:#x} imports={} sections={} cell_mib={}",
         proc.base, proc.entry, proc.imports.len(), proc.image.sections.len(), cell_mib);
     match vm::info() {
         Ok((true, _)) => {}
@@ -495,7 +594,7 @@ fn windows(p: &mut Program, exe: &[u8]) -> Result<Stop, (&'static str, u64)> {
         lend(machine, &proc.cell.ram)?;
         let cpu = vm::vcpu_create(machine).map_err(|s| ("vcpu", s))?;
         vm::set_state(machine, cpu, &proc.initial_state()).map_err(|s| ("set_regs", s))?;
-        sex_pdx::serial_record!("[crossdress.run] vm={} pages={}", machine, proc.cell.ram.len() / memory::PAGE);
+        sex_pdx::serial_record!("[tuxedo.run] vm={} pages={}", machine, proc.cell.ram.len() / memory::PAGE);
         let mut vcpu = KernelVcpu::new(machine, cpu);
         Ok(proc.run(&mut vcpu, p))
     })();
@@ -509,10 +608,10 @@ fn windows(p: &mut Program, exe: &[u8]) -> Result<Stop, (&'static str, u64)> {
     p.telemetry.calls = c.calls;
     p.telemetry.exceptions = c.exceptions;
     p.telemetry.handled = c.handled;
-    sex_pdx::serial_record!("[crossdress.stop] reason={} code={:#x} exits={} calls={} exceptions={} handled={}",
+    sex_pdx::serial_record!("[tuxedo.stop] reason={} code={:#x} exits={} calls={} exceptions={} handled={}",
         why, code, c.exits, c.calls, c.exceptions, c.handled);
-    if let Stop::Unimplemented { dll, name } = &stop { sex_pdx::serial_record!("[crossdress.unimplemented] {}!{}", dll, name); }
-    if let Stop::Unhandled { code, address } = &stop { sex_pdx::serial_record!("[crossdress.unhandled] code={:#x} address={:#x}", code, address); }
+    if let Stop::Unimplemented { dll, name } = &stop { sex_pdx::serial_record!("[tuxedo.unimplemented] {}!{}", dll, name); }
+    if let Stop::Unhandled { code, address } = &stop { sex_pdx::serial_record!("[tuxedo.unhandled] code={:#x} address={:#x}", code, address); }
     Ok(stop)
 }
 
@@ -520,10 +619,10 @@ fn clap_error(e: &clap::Error) -> (&'static str, u64) {
     match e {
         clap::Error::Load(_) => ("clap_load", 0),
         clap::Error::NotClap => ("not_clap", 0),
-        clap::Error::Stopped(s) => { let (why, code) = stop_line(s); sex_pdx::serial_record!("[crossdress.clap.stopped] reason={} code={:#x}", why, code); ("clap_stopped", code) }
-        clap::Error::Refused(what) => { sex_pdx::serial_record!("[crossdress.clap.refused] step={}", what); ("clap_refused", 0) }
-        clap::Error::Bad(what) => { sex_pdx::serial_record!("[crossdress.clap.bad] what={}", what); ("clap_bad", 0) }
-        clap::Error::Host(what) => { sex_pdx::serial_record!("[crossdress.clap.host] what={}", what); ("clap_host", 0) }
+        clap::Error::Stopped(s) => { let (why, code) = stop_line(s); sex_pdx::serial_record!("[tuxedo.clap.stopped] reason={} code={:#x}", why, code); ("clap_stopped", code) }
+        clap::Error::Refused(what) => { sex_pdx::serial_record!("[tuxedo.clap.refused] step={}", what); ("clap_refused", 0) }
+        clap::Error::Bad(what) => { sex_pdx::serial_record!("[tuxedo.clap.bad] what={}", what); ("clap_bad", 0) }
+        clap::Error::Host(what) => { sex_pdx::serial_record!("[tuxedo.clap.host] what={}", what); ("clap_host", 0) }
     }
 }
 
@@ -537,7 +636,7 @@ fn plugin(p: &mut Program, file: &[u8], builtin: bool) -> Result<bool, (&'static
     p.telemetry.base = plug.process.base;
     p.telemetry.entry = plug.process.entry;
     p.telemetry.imports = plug.process.imports.len();
-    sex_pdx::serial_record!("[crossdress.clap.loaded] base={:#x} entry={:#x} imports={} cell_mib={}",
+    sex_pdx::serial_record!("[tuxedo.clap.loaded] base={:#x} entry={:#x} imports={} cell_mib={}",
         plug.process.base, plug.process.entry, plug.process.imports.len(), cell_mib);
     match vm::info() {
         Ok((true, _)) => {}
@@ -548,15 +647,15 @@ fn plugin(p: &mut Program, file: &[u8], builtin: bool) -> Result<bool, (&'static
     let result = (|| {
         lend(machine, &plug.process.cell.ram)?;
         let cpu = vm::vcpu_create(machine).map_err(|s| ("vcpu", s))?;
-        sex_pdx::serial_record!("[crossdress.run] vm={} pages={}", machine, plug.process.cell.ram.len() / memory::PAGE);
+        sex_pdx::serial_record!("[tuxedo.run] vm={} pages={}", machine, plug.process.cell.ram.len() / memory::PAGE);
         let mut vcpu = KernelVcpu::new(machine, cpu);
         plug.open(&mut vcpu, p, "C:\\Program Files\\Common Files\\CLAP\\plugin.clap").map_err(|e| clap_error(&e))?;
         let d = &plug.descriptor;
         p.telemetry.clap_id = d.id.clone();
-        sex_pdx::serial_record!("[crossdress.clap.open] id={} name={} vendor={} version={} params={}", d.id, d.name, d.vendor, d.version, plug.params.len());
+        sex_pdx::serial_record!("[tuxedo.clap.open] id={} name={} vendor={} version={} params={}", d.id, d.name, d.vendor, d.version, plug.params.len());
         p.lines.push(format!("CLAP: {} ({}) v{}", d.name, d.id, d.version).into_bytes());
         for q in plug.params.iter().take(32) {
-            sex_pdx::serial_record!("[crossdress.clap.param] id={} name={} min={} max={} default={}", q.id, q.name, q.min, q.max, q.default);
+            sex_pdx::serial_record!("[tuxedo.clap.param] id={} name={} min={} max={} default={}", q.id, q.name, q.min, q.max, q.default);
             p.lines.push(format!("  param[{}] {} = {} ({}..{})", q.id, q.name, q.default, q.min, q.max).into_bytes());
         }
         plug.activate(&mut vcpu, p, 48_000.0, 512).map_err(|e| clap_error(&e))?;
@@ -583,7 +682,7 @@ fn plugin(p: &mut Program, file: &[u8], builtin: bool) -> Result<bool, (&'static
         p.telemetry.clap_frames = at;
         p.telemetry.clap_exact = exact;
         p.telemetry.stop_reason = format!("clap_done (frames={})", at);
-        sex_pdx::serial_record!("[crossdress.clap.done] frames={} exact={} peak={} reported={} callbacks={} calls={} exits={}",
+        sex_pdx::serial_record!("[tuxedo.clap.done] frames={} exact={} peak={} reported={} callbacks={} calls={} exits={}",
             at, exact as u8, peak, reported, c.callbacks, c.calls, c.exits);
         p.lines.push(format!("Processed {} frames · exact={} · peak={} · reported={}", at, exact as u8, peak, reported).into_bytes());
         Ok(!builtin || (exact && reported == 2))
@@ -592,40 +691,119 @@ fn plugin(p: &mut Program, file: &[u8], builtin: bool) -> Result<bool, (&'static
     result
 }
 
-fn run_target(p: &mut Program, path: &[u8]) {
+fn linux_stop_line(stop: &LinuxStop) -> (&'static str, u64) {
+    match stop {
+        LinuxStop::Exited(code) => ("exited", *code as u64),
+        LinuxStop::Fault { vector, .. } => ("fault", *vector as u64),
+        LinuxStop::CellFault { vector, .. } => ("cell_fault", *vector as u64),
+        LinuxStop::TripleFault { .. } => ("triple_fault", 0),
+        LinuxStop::Unexpected { reason, .. } => ("unexpected_exit", *reason as u64),
+        LinuxStop::Hypervisor(s) => ("hypervisor", *s),
+        LinuxStop::Host => ("host", 0),
+    }
+}
+
+fn linux_elf(p: &mut Program, elf: &[u8], argv: &[&str]) -> Result<LinuxStop, (&'static str, u64)> {
+    let cell_mib = p.cell_mib;
+    let ram = Ram::new(cell_mib << 20).ok_or(("cell_ram", cell_mib as u64))?;
+    let mut proc = LinuxProcess::load(ram, elf, argv, &[]).map_err(|_| ("elf_load", 0))?;
+    p.telemetry.mode = "Linux x86-64 ELF".into();
+    p.telemetry.base = proc.load_bias;
+    p.telemetry.entry = proc.entry;
+    p.telemetry.imports = 0;
+    p.telemetry.sections = proc.image.phdrs.len();
+    sex_pdx::serial_record!(
+        "[tuxedo.elf.loaded] base={:#x} entry={:#x} phdrs={} cell_mib={}",
+        proc.load_bias,
+        proc.entry,
+        proc.image.phdrs.len(),
+        cell_mib
+    );
+    match vm::info() {
+        Ok((true, _)) => {}
+        Ok((false, reason)) => return Err(("unavailable", reason)),
+        Err(s) => return Err(("info", s)),
+    }
+    let machine = vm::create().map_err(|s| ("create", s))?;
+    let result = (|| {
+        lend(machine, &proc.cell.ram)?;
+        let cpu = vm::vcpu_create(machine).map_err(|s| ("vcpu", s))?;
+        vm::set_state(machine, cpu, &proc.initial_state()).map_err(|s| ("set_regs", s))?;
+        sex_pdx::serial_record!(
+            "[tuxedo.run] vm={} pages={}",
+            machine,
+            proc.cell.ram.len() / memory::PAGE
+        );
+        let mut vcpu = KernelVcpu::new(machine, cpu);
+        let mut host = SexLinuxHost::new(p);
+        Ok(proc.run(&mut vcpu, &mut host))
+    })();
+    vm::destroy(machine).map_err(|s| ("destroy", s))?;
+    let stop = result?;
+    if !p.line.is_empty() {
+        p.finish_line();
+    }
+    let (why, code) = linux_stop_line(&stop);
+    let c = proc.counters;
+    p.telemetry.stop_reason = format!("{} (code {:#x})", why, code);
+    p.telemetry.exits = c.exits;
+    p.telemetry.calls = c.syscalls;
+    p.telemetry.exceptions = 0;
+    p.telemetry.handled = 0;
+    sex_pdx::serial_record!(
+        "[tuxedo.stop] reason={} code={:#x} exits={} syscalls={} unknown_syscalls={}",
+        why,
+        code,
+        c.exits,
+        c.syscalls,
+        c.unknown_syscalls
+    );
+    if let LinuxStop::Fault { vector, rip, cr2, error } = &stop {
+        sex_pdx::serial_record!(
+            "[tuxedo.elf.fault] vector={} rip={:#x} cr2={:#x} error={:#x}",
+            vector,
+            rip,
+            cr2,
+            error
+        );
+    }
+    Ok(stop)
+}
+
+fn run_target(p: &mut Program, path: &[u8], extra_args: &[Vec<u8>]) {
     p.status = CellStatus::Running;
     p.line.clear();
     p.lines.clear();
     p.scroll = 0;
     let builtin = path == b"plugin";
     if builtin || path.ends_with(b".clap") {
-        let file = if builtin { Ok(sex_crossdress::TEST_CLAP.to_vec()) } else { read_file(path, 256 << 20) };
-        let text: &[u8] = match file.map_err(|why| { sex_pdx::serial_record!("[crossdress.fail] step=read why={}", why); }) {
+        let file = if builtin { Ok(sex_tuxedo::TEST_CLAP.to_vec()) } else { read_file(path, 256 << 20) };
+        let text: &[u8] = match file.map_err(|why| { sex_pdx::serial_record!("[tuxedo.fail] step=read why={}", why); }) {
             Err(()) => {
                 p.status = CellStatus::Error;
-                b"Crossdress: could not read that plugin. F11 closes."
+                b"Tuxedo: could not read that plugin. F11 closes."
             }
             Ok(file) => match plugin(p, &file, builtin) {
                 Ok(true) => {
                     p.status = CellStatus::ExitedOk;
-                    b"Crossdress: the Windows plugin processed audio. F11 closes."
+                    b"Tuxedo: the Windows plugin processed audio. F11 closes."
                 }
                 Ok(false) => {
                     p.status = CellStatus::Error;
-                    sex_pdx::serial_record!("[crossdress.fail] step=clap_check status=0");
-                    b"Crossdress: the plugin's audio was wrong (see log). F11 closes."
+                    sex_pdx::serial_record!("[tuxedo.fail] step=clap_check status=0");
+                    b"Tuxedo: the plugin's audio was wrong (see log). F11 closes."
                 }
                 Err(("unavailable", reason)) => {
                     p.status = CellStatus::Refused;
                     p.telemetry.stop_reason = format!("VMX/SVM unavailable (reason {})", reason);
-                    sex_pdx::serial_record!("[crossdress.refused] status={} reason={}", vm::UNAVAILABLE, reason);
-                    b"Crossdress: this machine has no usable VMX/SVM. F11 closes."
+                    sex_pdx::serial_record!("[tuxedo.refused] status={} reason={}", vm::UNAVAILABLE, reason);
+                    b"Tuxedo: this machine has no usable VMX/SVM. F11 closes."
                 }
                 Err((step, status)) => {
                     p.status = CellStatus::Error;
                     p.telemetry.stop_reason = format!("{} (status {})", step, status);
-                    sex_pdx::serial_record!("[crossdress.fail] step={} status={}", step, status);
-                    b"Crossdress: the plugin stopped with an error. F11 closes."
+                    sex_pdx::serial_record!("[tuxedo.fail] step={} status={}", step, status);
+                    b"Tuxedo: the plugin stopped with an error. F11 closes."
                 }
             },
         };
@@ -633,37 +811,79 @@ fn run_target(p: &mut Program, path: &[u8]) {
         return;
     }
 
-    let exe = if path.is_empty() { Ok(sex_crossdress::TEST_EXE.to_vec()) } else { read_file(path, 256 << 20) };
+    let exe = if path.is_empty() { Ok(sex_tuxedo::TEST_EXE.to_vec()) } else { read_file(path, 256 << 20) };
     let text: &[u8] = match exe {
         Err(why) => {
             p.status = CellStatus::Error;
-            sex_pdx::serial_record!("[crossdress.fail] step=read why={}", why);
-            b"Crossdress: could not read that .exe. F11 closes."
+            sex_pdx::serial_record!("[tuxedo.fail] step=read why={}", why);
+            b"Tuxedo: could not read that binary. F11 closes."
         }
-        Ok(exe) => match windows(p, &exe) {
+        Ok(exe) if exe.starts_with(&linux_elf::ELF_MAGIC) => {
+            let mut argv_owned: Vec<String> = Vec::with_capacity(1 + extra_args.len());
+            argv_owned.push(String::from_utf8_lossy(path).into_owned());
+            for a in extra_args {
+                argv_owned.push(String::from_utf8_lossy(a).into_owned());
+            }
+            let argv_refs: Vec<&str> = argv_owned.iter().map(|s| s.as_str()).collect();
+            match linux_elf(p, &exe, &argv_refs) {
+                Ok(LinuxStop::Exited(0)) => {
+                    p.status = CellStatus::ExitedOk;
+                    sex_pdx::serial_record!("[tuxedo.done] target={} task={}", p.window.target, p.window.task);
+                    b"Tuxedo: the Linux program finished cleanly. F11 closes."
+                }
+                Ok(LinuxStop::Exited(_)) => {
+                    p.status = CellStatus::Error;
+                    b"Tuxedo: the Linux program exited with non-zero status. F11 closes."
+                }
+                Ok(_) => {
+                    p.status = CellStatus::Error;
+                    b"Tuxedo: the Linux program stopped (see Inspect or log). F11 closes."
+                }
+                Err(("unavailable", reason)) => {
+                    p.status = CellStatus::Refused;
+                    p.telemetry.stop_reason = format!("VMX/SVM unavailable (reason {})", reason);
+                    sex_pdx::serial_record!("[tuxedo.refused] status={} reason={}", vm::UNAVAILABLE, reason);
+                    b"Tuxedo: this machine has no usable VMX/SVM. F11 closes."
+                }
+                Err(_) if p.closed => sex_app::launch::exit(0),
+                Err((step, status)) => {
+                    p.status = CellStatus::Error;
+                    p.telemetry.stop_reason = format!("{} (status {})", step, status);
+                    sex_pdx::serial_record!("[tuxedo.fail] step={} status={}", step, status);
+                    b"Tuxedo: the Linux cell stopped with an error. F11 closes."
+                }
+            }
+        }
+        Ok(exe) if exe.starts_with(b"MZ") => match windows(p, &exe) {
             Ok(Stop::Exited(0)) => {
                 p.status = CellStatus::ExitedOk;
-                sex_pdx::serial_record!("[crossdress.done] target={} task={}", p.window.target, p.window.task);
-                b"Crossdress: the program finished cleanly. F11 closes."
+                sex_pdx::serial_record!("[tuxedo.done] target={} task={}", p.window.target, p.window.task);
+                b"Tuxedo: the program finished cleanly. F11 closes."
             }
             Ok(_) => {
                 p.status = CellStatus::Error;
-                b"Crossdress: the program stopped (see Inspect or log). F11 closes."
+                b"Tuxedo: the program stopped (see Inspect or log). F11 closes."
             }
             Err(("unavailable", reason)) => {
                 p.status = CellStatus::Refused;
                 p.telemetry.stop_reason = format!("VMX/SVM unavailable (reason {})", reason);
-                sex_pdx::serial_record!("[crossdress.refused] status={} reason={}", vm::UNAVAILABLE, reason);
-                b"Crossdress: this machine has no usable VMX/SVM. F11 closes."
+                sex_pdx::serial_record!("[tuxedo.refused] status={} reason={}", vm::UNAVAILABLE, reason);
+                b"Tuxedo: this machine has no usable VMX/SVM. F11 closes."
             }
             Err(_) if p.closed => sex_app::launch::exit(0),
             Err((step, status)) => {
                 p.status = CellStatus::Error;
                 p.telemetry.stop_reason = format!("{} (status {})", step, status);
-                sex_pdx::serial_record!("[crossdress.fail] step={} status={}", step, status);
-                b"Crossdress: the cell stopped with an error. F11 closes."
+                sex_pdx::serial_record!("[tuxedo.fail] step={} status={}", step, status);
+                b"Tuxedo: the cell stopped with an error. F11 closes."
             }
         },
+        Ok(_) => {
+            p.status = CellStatus::Error;
+            p.telemetry.stop_reason = "unsupported binary magic (expected MZ or ELF)".into();
+            sex_pdx::serial_record!("[tuxedo.fail] step=format status=0");
+            b"Tuxedo: unsupported binary format (need Win64 PE or Linux ELF64). F11 closes."
+        }
     };
     p.show(text);
 }
@@ -671,11 +891,13 @@ fn run_target(p: &mut Program, path: &[u8]) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut window = Window::open();
-    window.title(b"Crossdress");
+    window.title(b"Tuxedo");
     let mut buf = [0u8; sex_pdx::fs::ARGS_MAX];
     let line = files::args(&mut window, &mut buf).to_vec();
-    sex_pdx::serial_record!("[crossdress.start] target={} task={} args_len={}", window.target, window.task, line.len());
-    let path: Vec<u8> = line.split(|&c| c == b' ').find(|w| !w.is_empty()).map(|w| w.to_vec()).unwrap_or_default();
+    sex_pdx::serial_record!("[tuxedo.start] target={} task={} args_len={}", window.target, window.task, line.len());
+    let words: Vec<Vec<u8>> = line.split(|&c| c == b' ').filter(|w| !w.is_empty()).map(|w| w.to_vec()).collect();
+    let path: Vec<u8> = words.first().cloned().unwrap_or_default();
+    let extra_args: &[Vec<u8>] = if words.len() > 1 { &words[1..] } else { &[] };
 
     let initial_idx = if path == b"plugin" || path.ends_with(b".clap") {
         1
@@ -695,7 +917,7 @@ pub extern "C" fn _start() -> ! {
         cell_idx: initial_idx,
         tab: CellTab::Console,
         status: CellStatus::Ready,
-        banner: "Crossdress Cell Ready".into(),
+        banner: "Tuxedo Cell Ready".into(),
         cell_mib: DEFAULT_CELL_MIB,
         custom_path: if initial_idx == 2 { Some(path.clone()) } else { None },
         telemetry: CellTelemetry::default(),
@@ -706,12 +928,12 @@ pub extern "C" fn _start() -> ! {
         hovered: None,
     };
 
-    run_target(&mut p, &path);
+    run_target(&mut p, &path, extra_args);
 
     loop {
         match p.window.next() {
             Event::Close => {
-                sex_pdx::serial_record!("[crossdress.closed] target={} task={}", p.window.target, p.window.task);
+                sex_pdx::serial_record!("[tuxedo.closed] target={} task={}", p.window.target, p.window.task);
                 sex_app::launch::exit(0)
             }
             Event::Resize { .. } => p.render(),
@@ -751,7 +973,7 @@ pub extern "C" fn _start() -> ! {
                                         1 => b"plugin".to_vec(),
                                         _ => p.custom_path.clone().unwrap_or_default(),
                                     };
-                                    run_target(&mut p, &target);
+                                    run_target(&mut p, &target, &[]);
                                     continue;
                                 }
                             }

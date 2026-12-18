@@ -97,7 +97,7 @@ impl<'m, 'a> Session<'m, 'a> {
 
     /// Allocate an RM object; `params` is the class's allocation structure.
     pub fn alloc(&mut self, m: &mut impl Mmio, c: &mut impl Clock, client: u32, parent: u32, object: u32, class: u32, params: &[u8]) -> Result<(), Error> {
-        let mut req = [0u8; ALLOC_HDR + 128];
+        let mut req = [0u8; ALLOC_HDR + 512];
         let n = ALLOC_HDR + params.len();
         if n > req.len() { return Err(Error::BufferTooSmall { need: n, have: req.len() }); }
         alloc_request(&mut req[..n], client, parent, object, class, params);
@@ -112,7 +112,7 @@ impl<'m, 'a> Session<'m, 'a> {
     /// Run an RM control on `object`; returns the control's parameters as GSP-RM
     /// filled them in.
     pub fn control(&mut self, m: &mut impl Mmio, c: &mut impl Clock, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<&[u8], Error> {
-        let mut req = [0u8; CONTROL_HDR + 512];
+        let mut req = [0u8; CONTROL_HDR + 2048];
         let n = CONTROL_HDR + params.len();
         if n > req.len() { return Err(Error::BufferTooSmall { need: n, have: req.len() }); }
         control_request(&mut req[..n], client, object, cmd, params);

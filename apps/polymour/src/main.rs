@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Polyamour as a SexOS program: `run polyamour [scene.blend|.glb|.obj|.poly]`.
-//! On the host, `polyamour --screenshot out.png [scene] [workspace]` draws the
+//! Polymour as a SexOS program: `run polymour [scene.blend|.glb|.obj|.poly]`.
+//! On the host, `polymour --screenshot out.png [scene] [workspace]` draws the
 //! window once into a PNG (used for docs and visual checks); `--node-demo`
 //! gives the startup material a few texture nodes and opens Shading;
 //! `--rig-demo` poses a skinned, keyed armature in the Animation workspace
@@ -11,13 +11,13 @@
 //! falling boxes, a draped cloth, particles and smoke to frame 40;
 //! `--liquid-demo` steps a liquid dam break (with an obstacle, a tap and a
 //! drain) and a Dynamic Paint ripple to frame 24.
-use polyamour::input::Input;
+use polymour::input::Input;
 #[cfg(target_os = "hermit")]
-use polyamour::input::{Button, Key, Mods};
-use polyamour::App;
+use polymour::input::{Button, Key, Mods};
+use polymour::App;
 
 fn open_arg(app: &mut App, path: &str) {
-    polyamour::app::open_path(app, path);
+    polymour::app::open_path(app, path);
 }
 
 /// Blender's `--python FILE` and `--python-expr EXPR`: run a script once the
@@ -25,17 +25,17 @@ fn open_arg(app: &mut App, path: &str) {
 fn run_python_arg(app: &mut App, flag: &str, value: &str) {
     match flag {
         "--python" => match std::fs::read_to_string(value) {
-            Ok(src) => polyamour::python::run_script(&mut app.doc, value, &src),
+            Ok(src) => polymour::python::run_script(&mut app.doc, value, &src),
             Err(e) => app.doc.report = format!("Cannot open {value}: {e}"),
         },
-        _ => polyamour::python::run_script(&mut app.doc, "<expr>", value),
+        _ => polymour::python::run_script(&mut app.doc, "<expr>", value),
     }
 }
 
 #[cfg(not(target_os = "hermit"))]
 fn print_usage() {
     eprintln!(
-        "usage: polyamour [--screenshot out.png] [--workspace Name] [--wasm FILE.wasm] [--python FILE.py] [--python-expr EXPR] [--node-demo] [--rig-demo] [--sculpt-demo] [--physics-demo] [--liquid-demo] [--gp-demo] [--seq-demo] [--browse open|save|import:EXT,..|export:EXT] [scene file]"
+        "usage: polymour [--mcp] [--screenshot out.png] [--workspace Name] [--wasm FILE.wasm] [--python FILE.py] [--python-expr EXPR] [--node-demo] [--rig-demo] [--sculpt-demo] [--physics-demo] [--liquid-demo] [--gp-demo] [--seq-demo] [--browse open|save|import:EXT,..|export:EXT] [scene file]"
     );
 }
 
@@ -44,6 +44,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut app = App::new(1600, 900);
     let mut out = None;
+    let mut mcp_mode = false;
     let mut rig_demo = false;
     let mut browse: Option<String> = None;
     let mut sculpt_demo = false;
@@ -58,6 +59,7 @@ fn main() {
                 print_usage();
                 return;
             }
+            "--mcp" => mcp_mode = true,
             "--screenshot" => out = it.next().cloned(),
             "--workspace" => {
                 if let Some(w) = it.next() {
@@ -65,30 +67,30 @@ fn main() {
                 }
             }
             "--node-demo" => {
-                polyamour::nodetree::demo_textures(&mut app.doc);
+                polymour::nodetree::demo_textures(&mut app.doc);
                 app.doc.want_workspace = Some("Shading".into());
             }
             "--sculpt-demo" => {
-                polyamour::sculpt::demo(&mut app.doc);
+                polymour::sculpt::demo(&mut app.doc);
                 sculpt_demo = true;
             }
             "--physics-demo" => {
-                polyamour::physics::demo(&mut app.doc);
+                polymour::physics::demo(&mut app.doc);
                 physics_demo = true;
             }
             "--liquid-demo" => {
-                polyamour::physics::liquid_demo(&mut app.doc);
+                polymour::physics::liquid_demo(&mut app.doc);
                 physics_demo = true;
             }
             "--gp-demo" => {
-                polyamour::gpencil::demo(&mut app.doc);
+                polymour::gpencil::demo(&mut app.doc);
                 gp_demo = true;
             }
-            "--seq-demo" => polyamour::seqedit::demo(&mut app.doc),
+            "--seq-demo" => polymour::seqedit::demo(&mut app.doc),
             // `--browse open|save|import:fbx,glb|export:fbx`: show the File Browser.
             "--browse" => browse = it.next().cloned(),
             "--rig-demo" => {
-                polyamour::rig::demo(&mut app.doc);
+                polymour::rig::demo(&mut app.doc);
                 app.doc.want_workspace = Some("Animation".into());
                 rig_demo = true;
             }
@@ -112,11 +114,19 @@ fn main() {
         run_python_arg(&mut app, f, v);
     }
     for w in &wasm_files {
-        polyamour::python::run_wasm_file(&mut app.doc, std::path::Path::new(w), &[]);
+        polymour::python::run_wasm_file(&mut app.doc, std::path::Path::new(w), &[]);
     }
     app.frame(Input::Tick);
+    if mcp_mode {
+        let mut server = sex_3d::mcp::McpServer::new(app.doc.scene.clone());
+        if let Err(e) = server.run_stdio() {
+            eprintln!("polymour --mcp error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(b) = &browse {
-        use polyamour::filebrowser::Purpose;
+        use polymour::filebrowser::Purpose;
         let (kind, exts) = b.split_once(':').unwrap_or((b.as_str(), ""));
         let purpose = match kind {
             "save" => Purpose::SaveAs,
@@ -130,24 +140,24 @@ fn main() {
     if sculpt_demo {
         // The Sculpting workspace's view frames the sphere, the sidebar
         // shows the brush settings.
-        app.doc.view_ops.push(polyamour::ui::Op::new("view3d.view_selected"));
-        app.doc.view_ops.push(polyamour::ui::Op::with("view3d.sidebar_tab", "TOOL"));
+        app.doc.view_ops.push(polymour::ui::Op::new("view3d.view_selected"));
+        app.doc.view_ops.push(polymour::ui::Op::with("view3d.sidebar_tab", "TOOL"));
         app.frame(Input::Tick);
         app.frame(Input::Tick);
     }
     if gp_demo {
         // Look at the drawing from the front, as the 2D Animation workspace does.
-        app.doc.view_ops.push(polyamour::ui::Op::with("view3d.view_axis", "FRONT"));
+        app.doc.view_ops.push(polymour::ui::Op::with("view3d.view_axis", "FRONT"));
         // Frame both drawings (keeping the cat active).
         let act = app.doc.scene.active_object;
         app.doc.scene.selected = app.doc.scene.objects.iter().enumerate().filter(|(_, o)| matches!(o.data, sex_3d::scene::ObjectData::GreasePencil(_))).map(|(i, _)| i).collect();
-        app.doc.view_ops.push(polyamour::ui::Op::new("view3d.view_selected"));
+        app.doc.view_ops.push(polymour::ui::Op::new("view3d.view_selected"));
         app.frame(Input::Tick);
         app.doc.scene.selected = act.into_iter().collect();
         app.frame(Input::Tick);
     }
     if rig_demo {
-        use polyamour::editors::{Editor, EditorKind};
+        use polymour::editors::{Editor, EditorKind};
         let ws = app.active_ws;
         for area in app.workspaces[ws].areas_mut() {
             if area.editor.kind() == EditorKind::DopeSheet {
@@ -159,8 +169,8 @@ fn main() {
     if physics_demo {
         let ws = app.active_ws;
         for area in app.workspaces[ws].areas_mut() {
-            if let polyamour::editors::Editor::Properties(s) = &mut area.editor {
-                s.tab = polyamour::editors::properties::Tab::Physics;
+            if let polymour::editors::Editor::Properties(s) = &mut area.editor {
+                s.tab = polymour::editors::properties::Tab::Physics;
             }
         }
         app.frame(Input::Tick);
@@ -179,8 +189,8 @@ fn main() {
         enc.write_header().unwrap().write_image_data(&app.painter.to_rgba()).unwrap();
         return;
     }
-    if let Err(e) = polyamour::desktop::run(app) {
-        eprintln!("polyamour: {e}");
+    if let Err(e) = polymour::desktop::run(app) {
+        eprintln!("polymour: {e}");
         print_usage();
         std::process::exit(1);
     }
@@ -262,7 +272,7 @@ fn main() {
     use sex_std::sex_app::Event;
     use sex_std::sex_pdx::app_pointer::Kind;
     let window = sex_std::window();
-    window.title(b"Polyamour");
+    window.title(b"Polymour");
     // Tab (Edit Mode), F1-F10 and F12 (Render), backtick (view pie) and a numpad
     // told apart from the grey keys, as in Blender.
     window.want_keys(sex_std::sex_pdx::app_key::DESKTOP_KEYS | sex_std::sex_pdx::app_key::KEYPAD);
@@ -308,18 +318,18 @@ fn main() {
     app.frame(Input::Tick);
     show(&app, window);
     let (target, task) = sex_std::identity();
-    sex_std::sex_pdx::serial_record!("[polyamour.ready] target={} task={} size={}x{}", target, task, app.painter.width, app.painter.height);
+    sex_std::sex_pdx::serial_record!("[polymour.ready] target={} task={} size={}x{}", target, task, app.painter.width, app.painter.height);
     for (f, v) in &python {
         run_python_arg(&mut app, f, v);
         let mode = if app.doc.python.live() { "live" } else { "batch" };
-        sex_std::sex_pdx::serial_record!("[polyamour.python] mode={} objects={} why={}", mode, app.doc.scene.objects.len(), app.doc.python.unavailable_reason().replace('\n', " | "));
-        sex_std::sex_pdx::serial_record!("[polyamour.report] {}", app.doc.report);
+        sex_std::sex_pdx::serial_record!("[polymour.python] mode={} objects={} why={}", mode, app.doc.scene.objects.len(), app.doc.python.unavailable_reason().replace('\n', " | "));
+        sex_std::sex_pdx::serial_record!("[polymour.report] {}", app.doc.report);
         app.frame(Input::Tick);
         show(&app, window);
     }
     for w in &wasm_files {
-        polyamour::python::run_wasm_file(&mut app.doc, std::path::Path::new(w), &[]);
-        sex_std::sex_pdx::serial_record!("[polyamour.wasm] file={} objects={} report={}", w, app.doc.scene.objects.len(), app.doc.report);
+        polymour::python::run_wasm_file(&mut app.doc, std::path::Path::new(w), &[]);
+        sex_std::sex_pdx::serial_record!("[polymour.wasm] file={} objects={} report={}", w, app.doc.scene.objects.len(), app.doc.report);
         app.frame(Input::Tick);
         show(&app, window);
     }
@@ -360,7 +370,7 @@ fn main() {
                 Some(Input::Tick)
             }
             Some(Event::Close) => {
-                sex_std::sex_pdx::serial_record!("[polyamour.closed]");
+                sex_std::sex_pdx::serial_record!("[polymour.closed]");
                 break;
             }
             Some(Event::Resize { width, height }) => Some(Input::Resize { width, height }),
@@ -417,15 +427,15 @@ fn main() {
             }
             shown = now;
             for op in app.op_log.drain(..) {
-                sex_std::sex_pdx::serial_record!("[polyamour.op] {}", op);
+                sex_std::sex_pdx::serial_record!("[polymour.op] {}", op);
             }
             if app.doc.report != report {
-                sex_std::sex_pdx::serial_record!("[polyamour.report] {}", app.doc.report);
+                sex_std::sex_pdx::serial_record!("[polymour.report] {}", app.doc.report);
             }
             let ws = &app.workspaces[app.active_ws].name;
             if *ws != last_ws {
                 last_ws = ws.clone();
-                sex_std::sex_pdx::serial_record!("[polyamour.workspace] {}", last_ws);
+                sex_std::sex_pdx::serial_record!("[polymour.workspace] {}", last_ws);
             }
         }
     }

@@ -1,0 +1,9 @@
+[package]
+name = "sex-pku-arena"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Zero-deserialization PKU-sealed shared-heap arenas for zero-copy cross-PD IPC in SexOS"
+
+[lib]
+path = "src/lib.rs"

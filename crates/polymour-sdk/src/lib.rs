@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `polyamour-sdk`: pure-Rust `#![no_std]` + `alloc` SDK for Polyamour `.wasm`
+//! `polymour-sdk`: pure-Rust `#![no_std]` + `alloc` SDK for Polymour `.wasm`
 //! add-ons and high-throughput procedural generators.
 //!
-//! Speaks the exact same `polyops 1` protocol as `apps/polyamour/python` (`import bpy`),
+//! Speaks the exact same `polyops 1` protocol as `apps/polymour/python` (`import bpy`),
 //! adding zero-file bi-directional queries (`mesh_get`, `get`, `list`, `exists`) and
 //! declarative operator UI panel descriptors (`ui_panel`, `ui_prop`).
 #![no_std]
@@ -671,7 +671,7 @@ impl<T: Transport> Client<T> {
             .map_err(|_| SdkError::Protocol(format!("invalid face_count '{reply}'")))
     }
 
-    /// Fetch live base or modifier-evaluated mesh geometry from Polyamour!
+    /// Fetch live base or modifier-evaluated mesh geometry from Polymour!
     /// Solves the 0-vertex primitive limitation of snapshot-only scripts.
     pub fn mesh_get(&mut self, obj: &ObjectRef, evaluated: bool) -> Result<MeshData, SdkError> {
         let cmd = if evaluated {

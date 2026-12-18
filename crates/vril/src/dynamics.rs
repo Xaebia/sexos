@@ -13,6 +13,8 @@ pub enum CompTopology {
     OptoLa2a,
     VcaGlue,
     Limiter,
+    /// Dual-channel RMS/Peak 2150-style VCA compressor (Alesis 3630 clean-room topology).
+    RmsVca3630,
 }
 
 impl CompTopology {
@@ -33,7 +35,7 @@ impl CompTopology {
             Self::Fet1176 => 0.25,
             Self::OptoLa2a => 0.5,
             Self::VcaGlue => 0.75,
-            Self::Limiter => 1.0,
+            Self::Limiter | Self::RmsVca3630 => 1.0,
         }
     }
 }
@@ -330,6 +332,12 @@ impl StudioCompressor {
         self.topology
     }
 
+    /// Select compressor topology directly (including `CompTopology::RmsVca3630`).
+    pub fn set_topology(&mut self, topo: CompTopology) {
+        self.topology = topo;
+        self.mode_norm = topo.to_norm();
+    }
+
     /// Returns the most recent gain reduction in negative dB for (Left, Right).
     pub fn last_gr_db(&self) -> (f32, f32) {
         (self.last_gr_db_l, self.last_gr_db_r)
@@ -429,8 +437,8 @@ impl StudioCompressor {
                 let d = x / k;
                 dc.tick(fast_tanh(d + 0.12 * d * d) * k)
             }
-            CompTopology::VcaGlue => {
-                // Clean SSL-style VCA bus, very high headroom
+            CompTopology::VcaGlue | CompTopology::RmsVca3630 => {
+                // Clean VCA bus / 2150 VCA, high headroom
                 let k = 4.6;
                 fast_tanh(x / k) * k
             }
@@ -515,6 +523,22 @@ impl StudioCompressor {
                 // Clean, crisp stereo bus glue
                 let eff_ratio = if hi_ratio { 20.0 } else { self.ratio };
                 let knee = 4.0;
+                let half_k = knee * 0.5;
+                let over = level_db - thresh;
+                let slope = 1.0 - 1.0 / eff_ratio;
+                if over <= -half_k {
+                    0.0
+                } else if over < half_k {
+                    let x = over + half_k;
+                    -slope * (x * x) / (2.0 * knee)
+                } else {
+                    -slope * over
+                }
+            }
+            CompTopology::RmsVca3630 => {
+                // 3630-style 2150 VCA: switchable Hard Knee (hi_ratio=false) vs Soft Knee (hi_ratio=true)
+                let eff_ratio = self.ratio.clamp(1.0, 20.0);
+                let knee = if hi_ratio { 6.0 } else { 0.5 };
                 let half_k = knee * 0.5;
                 let over = level_db - thresh;
                 let slope = 1.0 - 1.0 / eff_ratio;
@@ -699,7 +723,7 @@ impl StudioCompressor {
                 let blended = (1.0 - slow_w) * det.gr_db + slow_w * det.slow_gr_db;
                 blended.min(det.gr_db)
             }
-            CompTopology::VcaGlue => {
+            CompTopology::VcaGlue | CompTopology::RmsVca3630 => {
                 let a = ms_to_coeff(self.attack_ms.max(0.1), sr);
                 let r = ms_to_coeff(self.release_ms.max(20.0), sr);
                 let c = if target_gr_db < det.gr_db { a } else { r };
@@ -1012,7 +1036,7 @@ impl StudioCompressor {
                 let mut det = |k: usize, x: f32| -> f32 {
                     let st = &mut self.lvl[k];
                     match topo {
-                        CompTopology::VcaGlue => {
+                        CompTopology::VcaGlue | CompTopology::RmsVca3630 => {
                             *st = flush_denormal(x * x + (*st - x * x) * rms_c);
                             (2.0 * *st).sqrt() // sine-peak equivalent so thresholds read the same
                         }
@@ -1406,5 +1430,23 @@ mod tests {
             "loud external sidechain should duck quiet main signal by >6 dB, got {duck_db:.2} dB (GR={:.2} dB)",
             comp.last_gr_db().0
         );
+    }
+
+    #[test]
+    fn rms_vca_3630_compresses_cleanly() {
+        let mut comp = StudioCompressor::new(48_000.0);
+        comp.set_topology(CompTopology::RmsVca3630);
+        comp.set_control("threshold", 0.4);
+        comp.set_control("ratio", 0.6);
+        let mut l = [0.7_f32; 2048];
+        let mut r = [0.7_f32; 2048];
+        for i in 0..2048 {
+            let s = 0.7 * (2.0 * PI * 100.0 * i as f32 / 48_000.0).sin();
+            l[i] = s;
+            r[i] = s;
+        }
+        comp.process(&mut l, &mut r);
+        assert!(l.iter().all(|x| x.is_finite()));
+        assert!(comp.last_gr_db().0 < -1.0);
     }
 }

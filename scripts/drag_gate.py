@@ -23,17 +23,17 @@ into 8 MiB of its own heap and makes `drag-test.img` in its folder for virtio-bl
   banner, the zero page and command line it was given, the disk's first line read over
   virtio-blk, its write to sector 1 read back, `done`; then `[drag.vmm.stop]
   reason=halted` and `[drag.disk] sector1=...` shows the write reached the file.
-Crossdress CW1 (`run crossdress`, crates/sex-crossdress) runs last: a 64-bit Windows
+Tuxedo CW1 (`run tuxedo`, crates/sex-tuxedo) runs last: a 64-bit Windows
 program (the built-in test .exe) loaded into a Drag cell, a SYS_VM guest with no OS:
-- tcg: `[crossdress.loaded] base=0x140000000 ... imports=7` (the PE was parsed and the
-  cell built inside SexOS), then `[crossdress.refused] status=3`.
-- kvm: the program's console lines come back as `[crossdress.out] ...`, ending with
-  `crossdress: all checks passed`, and `[crossdress.stop] reason=exited code=0x0 ...
+- tcg: `[tuxedo.loaded] base=0x140000000 ... imports=7` (the PE was parsed and the
+  cell built inside SexOS), then `[tuxedo.refused] status=3`.
+- kvm: the program's console lines come back as `[tuxedo.out] ...`, ending with
+  `tuxedo: all checks passed`, and `[tuxedo.stop] reason=exited code=0x0 ...
   handled=5` (five hardware exceptions through its vectored handler).
-Then `run crossdress plugin`: the built-in Windows CLAP plugin DLL (test/gain.c) in a cell:
-- tcg: `[crossdress.clap.loaded] base=0x180000000 ... imports=3`, then the refusal.
-- kvm: `[crossdress.clap.open] id=org.sexos.crossdress.test-gain ...` and
-  `[crossdress.clap.done] frames=1280 exact=1 ... reported=2` (its audio bit for bit).
+Then `run tuxedo plugin`: the built-in Windows CLAP plugin DLL (test/gain.c) in a cell:
+- tcg: `[tuxedo.clap.loaded] base=0x180000000 ... imports=3`, then the refusal.
+- kvm: `[tuxedo.clap.open] id=org.sexos.tuxedo.test-gain ...` and
+  `[tuxedo.clap.done] frames=1280 exact=1 ... reported=2` (its audio bit for bit).
 `--require-guest` fails unless the guest paths ran."""
 import argparse,os,re,shutil,time
 from pathlib import Path
@@ -58,8 +58,8 @@ def main():
  a.out.mkdir(parents=True,exist_ok=True);disk=a.out/'nvme.img';shutil.copyfile(a.source_disk,disk)
  elf=ROOT/'iso_root/programs/dragtest';assert elf.read_bytes()[:4]==b'\x7fELF'
  drag=ROOT/'iso_root/programs/drag';assert drag.read_bytes()[:4]==b'\x7fELF'
- crossdress=ROOT/'iso_root/programs/crossdress';assert crossdress.read_bytes()[:4]==b'\x7fELF'
- install(disk,[('dragtest',elf.read_bytes()),('drag',drag.read_bytes()),('crossdress',crossdress.read_bytes())])
+ tuxedo=ROOT/'iso_root/programs/tuxedo';assert tuxedo.read_bytes()[:4]==b'\x7fELF'
+ install(disk,[('dragtest',elf.read_bytes()),('drag',drag.read_bytes()),('tuxedo',tuxedo.read_bytes())])
  g=boot(a.iso,disk,a.out,'drag',a.resolution);t=g['text'];q=g['q']
  def run(line):
   g['focus'](153);time.sleep(.5)
@@ -114,49 +114,49 @@ def main():
   surface=int(re.findall(rf'\[shell.program.launch\] target={target} task={task} surface=(\d+)',t())[-1])
   s=len(t());g['focus'](surface);time.sleep(.3);q.key('f11')
   g['wait'](rf'\[app.private.retired\] target={target} task={task} ',s,120)
-  # Crossdress CW1: a Windows program in a Drag cell.
-  s=len(t());run('run crossdress')
-  start=g['wait'](r'\[crossdress\.start\] target=(\d+) task=(\d+)',s,180);target,task=int(start[1]),int(start[2])
-  g['wait'](r'\[crossdress\.loaded\] base=0x140000000 entry=0x14000[0-9a-f]+ imports=7 ',s,180)
-  end=g['wait'](r'\[crossdress\.(stop|refused|fail)\][^\n]*\n',s,240)
+  # Tuxedo CW1: a Windows program in a Drag cell.
+  s=len(t());run('run tuxedo')
+  start=g['wait'](r'\[tuxedo\.start\] target=(\d+) task=(\d+)',s,180);target,task=int(start[1]),int(start[2])
+  g['wait'](r'\[tuxedo\.loaded\] base=0x140000000 entry=0x14000[0-9a-f]+ imports=7 ',s,180)
+  end=g['wait'](r'\[tuxedo\.(stop|refused|fail)\][^\n]*\n',s,240)
   text=t()[s:]
-  assert end[1]!='fail',f'crossdress failed: {end[0].strip()}'
+  assert end[1]!='fail',f'tuxedo failed: {end[0].strip()}'
   if end[1]=='stop':
-   out=re.findall(r'\[crossdress\.out\] ([^\n]*)',text)
-   assert 'crossdress: hello from a Windows program' in out,f'program output: {out!r}'
+   out=re.findall(r'\[tuxedo\.out\] ([^\n]*)',text)
+   assert 'tuxedo: hello from a Windows program' in out,f'program output: {out!r}'
    assert not [l for l in out if l.startswith('FAIL')],f'program checks failed: {out!r}'
-   assert any(l.startswith('crossdress: all checks passed') for l in out),f'program output: {out!r}'
-   assert re.search(r'\[crossdress\.stop\] reason=exited code=0x0 [^\n]*handled=5',text),end[0]
+   assert any(l.startswith('tuxedo: all checks passed') for l in out),f'program output: {out!r}'
+   assert re.search(r'\[tuxedo\.stop\] reason=exited code=0x0 [^\n]*handled=5',text),end[0]
    cw1='guest'
   else:
-   assert '[crossdress.refused] status=3 ' in text,'crossdress refusal was not UNAVAILABLE'
-   assert path=='refused','dragtest ran a guest but crossdress was refused'
+   assert '[tuxedo.refused] status=3 ' in text,'tuxedo refusal was not UNAVAILABLE'
+   assert path=='refused','dragtest ran a guest but tuxedo was refused'
    cw1='refused'
   if a.require_guest:assert cw1=='guest','--require-guest: the Windows program did not run'
   surface=int(re.findall(rf'\[shell.program.launch\] target={target} task={task} surface=(\d+)',t())[-1])
   s=len(t());g['focus'](surface);time.sleep(.3);q.key('f11')
   g['wait'](rf'\[app.private.retired\] target={target} task={task} ',s,120)
-  # Crossdress plugin bridge: a Windows CLAP plugin DLL in a cell, driven by the host.
-  s=len(t());run('run crossdress plugin')
-  start=g['wait'](r'\[crossdress\.start\] target=(\d+) task=(\d+)',s,180);target,task=int(start[1]),int(start[2])
-  g['wait'](r'\[crossdress\.clap\.loaded\] base=0x180000000 entry=0x18000[0-9a-f]+ imports=3 ',s,180)
-  end=g['wait'](r'\[crossdress\.(clap\.done|refused|fail)\][^\n]*\n',s,240)
-  assert end[1]!='fail',f'crossdress plugin failed: {end[0].strip()}'
+  # Tuxedo plugin bridge: a Windows CLAP plugin DLL in a cell, driven by the host.
+  s=len(t());run('run tuxedo plugin')
+  start=g['wait'](r'\[tuxedo\.start\] target=(\d+) task=(\d+)',s,180);target,task=int(start[1]),int(start[2])
+  g['wait'](r'\[tuxedo\.clap\.loaded\] base=0x180000000 entry=0x18000[0-9a-f]+ imports=3 ',s,180)
+  end=g['wait'](r'\[tuxedo\.(clap\.done|refused|fail)\][^\n]*\n',s,240)
+  assert end[1]!='fail',f'tuxedo plugin failed: {end[0].strip()}'
   if end[1]=='clap.done':
    text=t()[s:]
-   assert '[crossdress.clap.open] id=org.sexos.crossdress.test-gain name=Crossdress Test Gain ' in text,text[-2000:]
-   assert re.search(r'\[crossdress\.clap\.done\] frames=1280 exact=1 [^\n]*reported=2 ',text),end[0]
-   assert '[crossdress.fail]' not in text,end[0]
+   assert '[tuxedo.clap.open] id=org.sexos.tuxedo.test-gain name=Tuxedo Test Gain ' in text,text[-2000:]
+   assert re.search(r'\[tuxedo\.clap\.done\] frames=1280 exact=1 [^\n]*reported=2 ',text),end[0]
+   assert '[tuxedo.fail]' not in text,end[0]
    clap='guest'
   else:
-   assert path=='refused','dragtest ran a guest but the crossdress plugin was refused'
+   assert path=='refused','dragtest ran a guest but the tuxedo plugin was refused'
    clap='refused'
   if a.require_guest:assert clap=='guest','--require-guest: the Windows plugin did not run'
   surface=int(re.findall(rf'\[shell.program.launch\] target={target} task={task} surface=(\d+)',t())[-1])
   s=len(t());g['focus'](surface);time.sleep(.3);q.key('f11')
   g['wait'](rf'\[app.private.retired\] target={target} task={task} ',s,120)
-  text=t();assert 'KERNEL PANIC' not in text and '[drag.fatal]' not in text and '[crossdress.fatal]' not in text and 'panicked' not in text
+  text=t();assert 'KERNEL PANIC' not in text and '[drag.fatal]' not in text and '[tuxedo.fatal]' not in text and 'panicked' not in text
   reason=re.search(r'\[drag\] (vmx|svm)=(\w+)(?: reason=(\w+))?',text)
-  print({'ok':True,'accel':accel,'path':path,'d2':d2,'crossdress':cw1,'clap':clap,'backend':reason[1],'state':reason[2],'reason':reason[3]})
+  print({'ok':True,'accel':accel,'path':path,'d2':d2,'tuxedo':cw1,'clap':clap,'backend':reason[1],'state':reason[2],'reason':reason[3]})
  finally:g['stop']()
 if __name__=='__main__':main()

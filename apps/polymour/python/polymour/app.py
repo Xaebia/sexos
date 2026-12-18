@@ -7,7 +7,7 @@ import traceback
 from . import polyops as P
 
 version = (4, 2, 0)
-version_string = '4.2.0 (Polyamour)'
+version_string = '4.2.0 (Polymour)'
 version_file = (4, 2, 0)
 version_cycle = 'release'
 version_char = ''
@@ -26,7 +26,7 @@ debug_handlers = False
 build_branch = b'main'
 build_platform = sys.platform.encode()
 build_type = b'Release'
-build_hash = b'polyamour'
+build_hash = b'polymour'
 build_date = b''
 build_time = b''
 build_options = type('build_options', (), {'cycles': True, 'opensubdiv': False, 'openvdb': False, 'fluid': False,
@@ -50,7 +50,7 @@ def is_job_running(job_type):
 
 
 def help_text(all=False):
-    return 'Polyamour'
+    return 'Polymour'
 
 
 # --- handlers ------------------------------------------------------------------------------------

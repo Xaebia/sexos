@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""bpy.types: Polyamour's classes under Blender's names. Built-in menus,
+"""bpy.types: Polymour's classes under Blender's names. Built-in menus,
 panels and headers (`bpy.types.VIEW3D_MT_mesh_add`, ...) exist on demand so
 add-ons can `.append()` their entries; classes an add-on registered are
 found here by class name, as in Blender."""
-from polyamour.types import *  # noqa: F401,F403
-from polyamour import types as _t
-from polyamour import rna as _rna
-from polyamour import _bpy_types_registry
+from polymour.types import *  # noqa: F401,F403
+from polymour import types as _t
+from polymour import rna as _rna
+from polymour import _bpy_types_registry
 
 _stubs = {}
 

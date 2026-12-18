@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Tri-planar box UV unwrap and Best-Fit shelf-packing atlas builder for Polyamour.
+//! Tri-planar box UV unwrap and Best-Fit shelf-packing atlas builder for Polymour.
 //!
 //! Pure-Rust, zero-dependency UV unwrapping pipeline operating on indexed triangle
 //! meshes `(verts: &[[f32; 3]], tris: &[[u32; 3]])`:

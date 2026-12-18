@@ -1,0 +1,12 @@
+[package]
+name = "pms-synth"
+version = "2.4.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "PMS — Zero-dependency pure-Rust Physical Modeling Synthesizer (100 calibrated instruments, 3D multipole radiation, SexOS Bell/ModBus lock-free host)"
+
+[lib]
+name = "pms_edu"
+path = "src/lib.rs"
+
+[dependencies]

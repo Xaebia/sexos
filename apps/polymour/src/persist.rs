@@ -1,4 +1,4 @@
-//! Polyamour's native `.poly` file: the scene as polyops commands, followed by
+//! Polymour's native `.poly` file: the scene as polyops commands, followed by
 //! the document state polyops has no words for (animation, render and scene
 //! settings, text blocks, the current frame). That state rides in `#@` comment
 //! lines, so the file stays a valid polyops script that `sex_3d::script::run`
@@ -27,7 +27,7 @@ pub fn save(doc: &Doc) -> String {
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str("#@polyamour 1\n");
+    out.push_str("#@polymour 1\n");
     out.push_str(&format!("#@frame {}\n", doc.frame));
     rigio::save(doc, &mut out);
     for (k, v) in settings_pairs(&doc.settings) {

@@ -324,6 +324,10 @@ struct StudioApp {
     sound: Option<sex_app::sound::Sound>,
     #[cfg(target_os = "hermit")]
     feed: AudioFeed,
+    #[cfg(target_os = "hermit")]
+    mix_scratch: Vec<[i32; 2]>,
+    #[cfg(target_os = "hermit")]
+    bell_scratch: Vec<[i16; 2]>,
     /// The playhead as the sound last set it; another value means the person moved it
     /// (or play just started), so the sound jumps there.
     #[cfg(target_os = "hermit")]
@@ -570,6 +574,10 @@ impl StudioApp {
             sound: sex_app::sound::Sound::open(),
             #[cfg(target_os = "hermit")]
             feed: AudioFeed::default(),
+            #[cfg(target_os = "hermit")]
+            mix_scratch: vec![[0; 2]; AudioFeed::MAX_LEAD as usize],
+            #[cfg(target_os = "hermit")]
+            bell_scratch: vec![[0; 2]; AudioFeed::MAX_LEAD as usize],
             #[cfg(target_os = "hermit")]
             heard_beat: None,
             project_path: None,
@@ -957,7 +965,8 @@ impl StudioApp {
                 }
                 let want = self.feed.want(sound.pending(), sound.room(), self.playing);
                 if want >= 256 {
-                    let mut mix = vec![[0i32; 2]; want];
+                    let mix = &mut self.mix_scratch[..want];
+                    mix.fill([0; 2]);
                     let tau = std::f32::consts::TAU;
                     let base = self.play_frame;
                     let at = |i: usize| (base + i) % loop_frames;
@@ -1019,14 +1028,14 @@ impl StudioApp {
 
                     // Mix live Musical Typing voices right into the same click-free Bell stream
                     if live_typing {
-                        self.typing.mix_into(&mut mix, rate_f);
+                        self.typing.mix_into(mix, rate_f);
                     }
 
                     let master_gain = 10.0f32.powf((self.master_db + self.stereo_out_db) / 20.0);
-                    let mut frames = vec![[0i16; 2]; mix.len()];
+                    let frames = &mut self.bell_scratch[..want];
                     self.master_prochannel
-                        .process_mix_to_frames(&mix, master_gain, &mut frames);
-                    let written = sound.write(&frames);
+                        .process_mix_to_frames(mix, master_gain, frames);
+                    let written = sound.write(frames);
                     if self.playing {
                         self.play_frame = (self.play_frame + written) % loop_frames;
                     }

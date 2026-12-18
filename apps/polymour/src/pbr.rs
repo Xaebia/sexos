@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Physically Based Rendering (Cook-Torrance GGX) and ACES Filmic tone mapping
-//! for Polyamour.
+//! for Polymour.
 //!
 //! Pure-Rust, zero-dependency implementation of the metallic-roughness PBR
 //! pipeline compatible with Blender Principled BSDF and glTF 2.0:

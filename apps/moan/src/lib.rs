@@ -23,6 +23,7 @@ pub mod project;
 pub mod project_io;
 pub mod project_template;
 pub mod sampler_slicer;
+pub mod sasos_fastpath;
 pub mod session_launcher;
 pub mod smpte_sync;
 pub mod spectral_fft;

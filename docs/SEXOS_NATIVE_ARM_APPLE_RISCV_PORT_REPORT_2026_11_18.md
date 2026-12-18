@@ -1,0 +1,64 @@
+# SexOS on Arm, Apple Silicon, and RISC-V
+
+**Research report — 18 November 2026.** This is a design assessment, not a claim that a native port or hardware isolation has been completed.
+
+## Executive finding
+
+SexOS's capability graph, PDX protocol, and single *logical* address space can travel across architectures. Its current fast *physical* isolation mechanism cannot: x86 PKU gives page-tagged data permissions selected through a per-core register, without rewriting page tables on every domain transition. Arm FEAT_S1POE is the closest architectural counterpart, but it is optional, must be probed on each CPU, and the existing QEMU Arm branch has not demonstrated it. For Apple M1–M3 and ordinary RISC-V hardware, the practical protected backend is **per-domain page-table views using identical virtual addresses**, with ASIDs to retain translations. A single global page table can remain a research or trusted-only mode, but without a working overlay mechanism it cannot safely expose mutually private native code and data to hostile EL0/U-mode domains.
+
+The recommended product shape is one kernel and PDX contract with several *explicit protection backends*: x86 PKU (after a security audit), Arm S1POE where verified, and portable page-table views for Arm/Apple/RISC-V. Preserve global addresses and zero-copy sharing where authority permits; relax the existing “NO per-process page tables” rule for the protected fallback. If that rule is non-negotiable, restrict the fallback to trusted native domains or memory-safe, instrumented code and do not claim native adversarial isolation.
+
+## What the source tree actually has
+
+- [README](../README.md) and [ARCHITECTURE](../ARCHITECTURE.md) define `BOOT_DAG → sex-pdx → PKU`, with PKU described as optional enforcement acceleration. The architecture also mandates one page-table view. Those are design claims; the missing-hardware path needs a separate negative isolation proof before it can be called protected.
+- [`kernel/src/pku.rs`](../kernel/src/pku.rs) enables CR4.PKE, writes PKRU, and tags x86 PTE bits 62:59. [`kernel/src/capability.rs`](../kernel/src/capability.rs) stores a `pku_key` and masks per protection domain. [`kernel/src/scheduler.rs`](../kernel/src/scheduler.rs) restores PKRU on dispatch. The existing [`protection.rs`](../kernel/src/protection.rs) is expressly an unwired semantic seam, not a backend abstraction in production.
+- The Arm branch is a **separate AArch64 boot image**, not a full recompile of the x86 kernel and userland. Its own [conversion status](handoff/ARM64_CONVERSION_STATUS_V1.md) records QEMU boot, MMU, scheduler, EL0/SVC smoke tests, and S1POE detection scaffolding, while full PDX parity and native userland are unproven. [`phase5.rs`](../kernel/src/arch/aarch64/phase5.rs) says as much.
+- The Arm attempt initially decoded the wrong ID field. Its [correction](handoff/ARM64_PHASE_6B_S1POE_RUNTIME_PROBES_V1.md) places `ID_AA64MMFR3_EL1.S1POE` at bits [19:16] and records **S1POE=0** on the tested QEMU 11.0.2 setup. Its [platform selection](handoff/ARM64_S1POE_PLATFORM_SELECTION_V1.md) calls for a suitable model or silicon and behavioral probes before Phase 7. This is a measured stop, not proof that Arm cannot run SexOS.
+- The working tree already contains extensive unrelated changes and deletions. This report does not alter those files.
+
+## The mechanism to replace
+
+| Property | x86 PKU today | Required property in a port |
+|---|---|---|
+| Domain identification | PTE protection-key field | Stable mapping ownership known to PDX and pager |
+| Access on dispatch | Per-core PKRU mask | Current domain cannot load/store another domain's private pages |
+| Temporary grant | Mask lane update | Grant only the capability-authorized region and rights |
+| Revocation | Restore mask; coordinate cores | No core retains a stale writable/readable mapping or grant |
+| Shared memory | Same frame, controlled aliases | Same physical frame mapped only to authorized domains |
+| Address semantics | One global virtual address space | A shared object keeps the same virtual address in every domain that sees it |
+
+**Security correction:** PKRU controls **data** reads and writes, not instruction fetch, and user code can execute `WRPKRU` directly. The current code's kernel-chosen masks alone therefore do not establish isolation against a domain that can execute arbitrary native instructions. Intel's manual and Linux's [protection-key documentation](https://www.kernel.org/doc/html/v6.2/core-api/protection-keys.html) confirm both facts. Before claiming the x86 baseline is adversarially secure, test a user payload that executes `WRPKRU` and tries to read another domain's page. If it succeeds, options are to confine user code through verified instruction control / SFI, or use page-table isolation for mutually untrusted native domains. The same threat model must apply to the new ports.
+
+## Backend choices
+
+| Target | Best available design | Hot-path cost relative to PKU | Evidence and limits |
+|---|---|---|---|
+| Arm with verified FEAT_S1POE | Page POIndex plus POR overlay, controlled at EL1; retain one table | Potentially closest to PKU; measure | [Arm feature definition](https://documentation-service.arm.com/static/68da532186b96e39e38c318c%3Ftoken%3D) describes an optional permission overlay. CPU ID bits, actual register access, negative faults, context save/restore, and revoke behavior must all pass. Arm's stage-1 permission indirection (S1PIE) alone is not a per-context overlay replacement. |
+| Generic Armv8/Armv9, including Apple M1–M3 unless a usable overlay is proven | One VA layout, **per-domain stage-1 page-table roots**, shared upper-level structures where safe, private leaves, ASIDs | More than a register write; avoid full TLB flushes, benchmark | Static EL0 page permissions enforce native domain isolation. A canonical global VA allocator preserves pointer values for granted shared objects, while inaccessible pages are absent from other roots. No PKU-like feature is assumed from the chip name. |
+| RISC-V RV64 with standard Sv39/Sv48 | Same logical VA layout, per-domain `satp` roots and ASIDs | More than a register write; ASID reuse needs fences | The [supervisor ISA](https://docs.riscv.org/reference/isa/priv/supervisor.html) defines `satp`, ASIDs, and `SFENCE.VMA`. PMP is machine-mode-controlled, finite-region physical protection; it is not a drop-in S-mode, per-domain page-key mask. |
+| RISC-V hardware with Sspmp/SPMP, after platform proof | Explore supervisor-managed physical-region overlay for a small number of coarse domains | Unknown; benchmark CSR writes and fences | The [RISC-V SPMP specification](https://github.com/riscv/riscv-spmp/blob/main/sspmp/spmp_spec.adoc) describes per-hart supervisor physical protection. Its physical regions, entry limits, and synchronization differ from page tags. Treat it as an experimental accelerator, not the portable baseline. |
+| Any architecture, cooperative code only | One global page table, capability checks on PDX operations; optionally Wasm/SFI for code confinement | Potentially fast calls | PDX cannot stop a raw native load/store when private pages are mapped accessible. Memory-safe or instrumented code needs its own proof of confinement. This mode must not be labeled protected native isolation. |
+
+Arm MTE detects certain memory misuse through pointer and allocation tags; it is not a PDX authority map or a replacement for protected domain page permissions ([Arm MTE white paper](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Arm_Memory_Tagging_Extension_Whitepaper.pdf?hash=D9F2FA87FEA090C2B20938F09BBAC71698FA18BA&la=en&revision=ef3521b9-322c-4536-a800-5ee35a0e7665)). Arm pointer authentication and branch protection can harden control flow, but neither supplies domain data isolation. TrustZone/Apple SEP and RISC-V M-mode PMP serve different trust boundaries and are not general replacements for fast EL0-to-EL0 PDX calls.
+
+### Why Apple support changes the schedule, not the isolation answer
+
+[Omarchy](https://omarchy.org/) now advertises a native M1/M2/M3 installer, and [Asahi's November 2026 report](https://asahilinux.org/2026/11/progress-report-7-3/) says M3 installation is generally available. That is strong evidence for a usable Apple Silicon hardware and boot reference, **not** evidence that SexOS can reuse Linux drivers or that M1–M3 expose S1POE. [Asahi's platform documentation](https://asahilinux.org/docs/platform/introduction/) and [boot-chain explanation](https://asahilinux.org/docs/platform/open-os-interop-old/) are the starting points for m1n1, device trees, U-Boot/UEFI, interrupts, storage, display, and firmware protocols. Native SexOS still needs its own kernel drivers and userland backend. Bring up one M1 or M2 model first, then M3; verify CPU features at EL1 on every selected model. Do not infer feature registers from “Armv9” or from Omarchy's installer list.
+
+## Suggested architecture and migration
+
+1. **Write a machine-checkable protection contract.** Define `DomainId`, mapping ownership, rights, shared-frame grants, and a `ProtectionBackend` interface at the existing architecture seam. Keep capability decisions in PDX. Backend operations should be `map`, `unmap`, `activate_domain`, `grant`, `revoke`, and `fault`, with architecture-specific page-table and register code. A mapping must never become user-accessible before its capability and ownership are committed.
+2. **Make the portable page-table backend first on QEMU AArch64.** Reuse the already proven Arm entry/MMU/scheduler/SVC scaffolding. Give each native PD a root with the same VA allocation plan; map kernel and authorized shared regions consistently, but private pages only in their owner's root. Use ASIDs and measure switch and shootdown costs. Complete actual PDX semantics and an AArch64 ELF/userland toolchain before claiming parity.
+3. **Add an RV64 `satp` backend on QEMU `virt`.** Port boot, traps, timer/IPI, page tables, ABI, and PDX before investigating SPMP. PMP in M-mode should guard firmware/kernel boundaries if available, not stand in for U-mode domain isolation. Test ASID reuse and multicore `SFENCE.VMA` shootdowns.
+4. **Continue the Arm POE experiment separately.** Obtain a model or silicon that reports S1POE at the corrected field and run the branch's planned positive/negative probes. Establish whether EL0 writes are trapped or otherwise constrained, whether overlay changes need barriers, and whether grants/revokes work across cores. Only then plug the backend into PDX. If QEMU later supports it, rerun the same gate rather than trusting a version string.
+5. **Port to Apple hardware through the Asahi boot path.** First target serial-only boot and EL1 feature capture on a supported M1/M2 machine, then interrupts, storage, display, input, power, and an M3 board. Keep Apple device support separate from the generic AArch64 MMU and protection backend. Start with serial and a minimal shell; desktop parity is a later driver and application milestone.
+
+The existing `pku_key: u8`, `ProtectionMask = u32`, and hard-coded 16-key assumptions are not enough for this design. Use a logical domain identity independent of hardware slots and a backend-specific effective permission state. Avoid a forced one-to-one mapping of logical PDs onto POIndex/SPMP entries. In particular, do not silently share an isolation slot among mutually untrusted domains.
+
+## Gates that decide whether this worked
+
+For each backend, run the same user-mode tests: private read/write from another PD faults; a forged capability fails; code cannot broaden its own access by writing permission registers; permitted shared memory retains its VA and requested rights; revoke stops access on **all cores**; reuse of an ASID/slot does not expose old mappings; DMA cannot bypass ownership; exceptions and preemption restore the correct domain state. A passing boot marker or ELF build is only a bring-up result.
+
+Measure median and tail cycles for PDX call/reply, context switch, same-core grant/revoke, cross-core revoke, page fault, and shared-memory transfer under identical workloads. Compare x86 PKU, Arm POE, and Arm/RISC-V page-table backends; also record TLB misses, fences, memory overhead per PD, and behavior as the PD count grows. The performance target should be application latency and throughput, not an assumed one-instruction replacement for PKU.
+
+**Immediate decision:** proceed with the generic AArch64 page-table-view prototype and a shared protection conformance suite. That gives a native path for Apple M1–M3 and ordinary Arm now, while the existing S1POE effort remains a promising acceleration lane. RV64 can follow the same protection contract with `satp`/ASIDs. This changes one architectural constraint explicitly, but preserves SexOS's capability model, logical global addresses, and PDX programming model.

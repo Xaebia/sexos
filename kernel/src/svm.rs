@@ -4,7 +4,7 @@
 //! Kernel growth inside the Drag allowance (Andreas, 2026-11-14; docs/handoff/
 //! DRAG_VIRTUAL_MACHINES_DESIGN_2026_11_14.md, phase D5): EFER.SVME, the VMCB, nested
 //! paging and VMRUN only run in ring 0. Every exit goes back to the program as the same
-//! VMX-shaped record (`sex_pdx::vm::svm::translate`), so drag, Crossdress and dragtest
+//! VMX-shaped record (`sex_pdx::vm::svm::translate`), so drag, Tuxedo and dragtest
 //! run unchanged on Ryzen.
 //!
 //! Safety shape, as on Intel: SVM is entered only inside `OP_VCPU_RUN`, on the calling

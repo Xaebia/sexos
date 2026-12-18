@@ -36,18 +36,25 @@
 
 pub mod boot;
 pub mod chip;
+pub mod compute_ring;
+pub mod compute_rm;
 pub mod elf;
 pub mod falcon;
 pub mod fw;
+pub mod gmmu;
 pub mod layout;
 pub mod libos;
 pub mod msgq;
+pub mod ozaki_rns;
 pub mod pack;
+pub mod pushbuf;
+pub mod qmd;
 pub mod radix3;
 pub mod regs;
 pub mod rm;
 pub mod rpc;
 pub mod sequencer;
+pub mod sm86_sass;
 pub mod vbios;
 
 /// 32-bit register access to BAR0 (the 16 MiB register window).

@@ -1,0 +1,13 @@
+[package]
+name = "sexweb"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[[bin]]
+name = "sexweb"
+path = "src/main.rs"
+
+[dependencies]
+sex-std = { path = "../../crates/sex-std" }
+sexweb-core = { path = "../../crates/sexweb-core" }

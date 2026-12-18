@@ -30,6 +30,12 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+pub use sex_gl::sexos_surface::{
+    Canvas3dDirectError, Canvas3dDirectSurface, GpuDirectError, ImageBacking, PresentMode,
+    PresentToken, SexGpuNvSimulator, SexosSurfaceCaps, SwapchainImageDesc,
+    DIRECT_SCANOUT_LATENCY_BUDGET_US,
+};
+pub use sex_gl::{Canvas3dAttributes, Canvas3dContext, CanvasContextKind};
 
 /// Magic header for `SXTP` (SexOS X9 Tab Teleport Protocol) packets.
 pub const SXTP_MAGIC: [u8; 4] = *b"SXTP";
@@ -458,10 +464,152 @@ impl RemoteGpuOffloadSession {
         self.trigger_fallback(reason);
     }
 
+    /// Canonical 240 Hz `beau-5090` remote offload stream configuration.
+    pub const fn beau_5090_240hz_config(width: u32, height: u32) -> RemoteGpuStreamConfig {
+        RemoteGpuStreamConfig {
+            target_refresh_hz: 240,
+            width,
+            height,
+            bandwidth_cap_kbps: 120_000,
+        }
+    }
+
     fn trigger_fallback(&mut self, reason: FallbackReason) {
         self.active = false;
         self.mode = WebGpuOffloadMode::Local;
         self.fallback_reason = Some(reason);
+    }
+}
+
+/// Result of presenting one canvas frame through [`DirectCanvasOffloadBridge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectPresentOutcome {
+    /// Rendered & scanned out remotely on `beau-5090` (240 Hz offload active).
+    RemoteOffloaded {
+        mode: WebGpuOffloadMode,
+        negotiated_hz: u16,
+    },
+    /// Scanned out locally through `sex-gl` `Canvas3dDirectSurface` -> `VK_SEXOS_surface`.
+    LocalDirectScanout {
+        token: PresentToken,
+        latency_us: u32,
+        fallback_reason: Option<FallbackReason>,
+    },
+    /// Canvas was clean and not re-presented.
+    SkippedClean {
+        mode: WebGpuOffloadMode,
+        fallback_reason: Option<FallbackReason>,
+    },
+}
+
+/// Direct GPU canvas bridge routing `sex-gl` `Canvas3dDirectSurface` (`VK_SEXOS_surface`)
+/// with optional 240 Hz `beau-5090` [`RemoteGpuOffloadSession`] and automatic 500 ms
+/// heartbeat fallback to local direct scanout.
+#[derive(Clone, Debug)]
+pub struct DirectCanvasOffloadBridge {
+    direct_surface: Canvas3dDirectSurface,
+    offload: Option<RemoteGpuOffloadSession>,
+    last_remote_present_ms: u64,
+}
+
+impl DirectCanvasOffloadBridge {
+    /// Creates and binds a [`Canvas3dDirectSurface`] against `sim` (`sexgpu-nv` `VK_SEXOS_surface`).
+    pub fn new_bound(
+        kind: CanvasContextKind,
+        width: u32,
+        height: u32,
+        surface_id: u32,
+        present_mode: PresentMode,
+        backing: ImageBacking,
+        base_backing_handle: u64,
+        sim: &mut SexGpuNvSimulator,
+    ) -> Result<(Self, SexosSurfaceCaps), TeleportError> {
+        let ctx = Canvas3dContext::new(
+            kind,
+            width,
+            height,
+            1.0,
+            Canvas3dAttributes::default(),
+        )
+        .map_err(|_| TeleportError::InvalidResolution { width, height })?;
+        let mut direct_surface = Canvas3dDirectSurface::new(ctx, surface_id, present_mode)
+            .map_err(|_| TeleportError::InvalidResolution { width, height })?;
+        let caps = direct_surface
+            .bind_and_register(sim, backing, base_backing_handle)
+            .map_err(|_| TeleportError::PeerNotGpuCapable)?;
+        Ok((
+            Self {
+                direct_surface,
+                offload: None,
+                last_remote_present_ms: 0,
+            },
+            caps,
+        ))
+    }
+
+    #[inline]
+    pub const fn direct_surface(&self) -> &Canvas3dDirectSurface {
+        &self.direct_surface
+    }
+
+    #[inline]
+    pub fn direct_surface_mut(&mut self) -> &mut Canvas3dDirectSurface {
+        &mut self.direct_surface
+    }
+
+    #[inline]
+    pub fn offload_session(&self) -> Option<&RemoteGpuOffloadSession> {
+        self.offload.as_ref()
+    }
+
+    #[inline]
+    pub fn offload_session_mut(&mut self) -> Option<&mut RemoteGpuOffloadSession> {
+        self.offload.as_mut()
+    }
+
+    /// Attaches a negotiated [`RemoteGpuOffloadSession`] (e.g. 240 Hz `beau-5090`).
+    pub fn attach_offload_session(&mut self, session: RemoteGpuOffloadSession) {
+        self.last_remote_present_ms = session.last_heartbeat_ms;
+        self.offload = Some(session);
+    }
+
+    /// Presents a frame:
+    /// - If a `RemoteGpuStream240Hz` session is healthy at `now_ms`, routes through remote offload.
+    /// - If heartbeat exceeds `REMOTE_GPU_HEARTBEAT_TIMEOUT_MS` (`500 ms`), automatically falls
+    ///   back to local `VK_SEXOS_surface` direct scanout on `sim`.
+    pub fn present_frame(
+        &mut self,
+        sim: &mut SexGpuNvSimulator,
+        now_ms: u64,
+        remote_frame_latency_us: Option<u64>,
+    ) -> Result<DirectPresentOutcome, Canvas3dDirectError> {
+        let mut fallback_reason = None;
+        if let Some(ref mut session) = self.offload {
+            if let Some(lat_us) = remote_frame_latency_us {
+                session.record_remote_frame(now_ms, lat_us);
+            }
+            let mode = session.check_link_health(now_ms);
+            if mode == WebGpuOffloadMode::RemoteGpuStream240Hz {
+                self.last_remote_present_ms = now_ms;
+                return Ok(DirectPresentOutcome::RemoteOffloaded {
+                    mode,
+                    negotiated_hz: session.negotiated_refresh_hz,
+                });
+            }
+            fallback_reason = session.fallback_reason;
+        }
+
+        match self.direct_surface.present_direct(sim)? {
+            Some(token) => Ok(DirectPresentOutcome::LocalDirectScanout {
+                token,
+                latency_us: sim.frame_latency_us(),
+                fallback_reason,
+            }),
+            None => Ok(DirectPresentOutcome::SkippedClean {
+                mode: WebGpuOffloadMode::Local,
+                fallback_reason,
+            }),
+        }
     }
 }
 
@@ -1920,5 +2068,82 @@ mod tests {
             receiver.state(),
             TeleportState::RemoteOffloadActive { tab_id: 42, peer_id: sender_id, negotiated_hz: 240 }
         );
+    }
+
+    #[test]
+    fn test_direct_sexos_surface_and_240hz_offload_with_500ms_local_fallback() {
+        let mut caps = sex_gl::sexos_surface::PdxSwapchainState::default_rtx_caps();
+        caps.surface_id = 15;
+        let mut sim = SexGpuNvSimulator::new(caps).unwrap();
+
+        let (mut bridge, bound_caps) = DirectCanvasOffloadBridge::new_bound(
+            CanvasContextKind::WebGpu,
+            320,
+            240,
+            15,
+            PresentMode::Vrr,
+            ImageBacking::VramDirect,
+            0x0000_0001_0000_0000,
+            &mut sim,
+        )
+        .unwrap();
+        assert_eq!(bound_caps.surface_id, 15);
+        assert!(bridge.direct_surface().is_registered());
+
+        let beau_peer = sample_peer(5090, true, true, true);
+        let session = RemoteGpuOffloadSession::negotiate(
+            1,
+            &beau_peer,
+            RemoteGpuOffloadSession::beau_5090_240hz_config(320, 240),
+            1_000,
+        )
+        .unwrap();
+        bridge.attach_offload_session(session);
+
+        // Within 500 ms heartbeat window: remote 240 Hz offload is active.
+        assert_eq!(
+            bridge.present_frame(&mut sim, 1_100, Some(2_400)).unwrap(),
+            DirectPresentOutcome::RemoteOffloaded {
+                mode: WebGpuOffloadMode::RemoteGpuStream240Hz,
+                negotiated_hz: 240,
+            }
+        );
+
+        // Draw locally via Canvas3dContext::render_threejs_pass and cross 500 ms
+        // heartbeat timeout -> automatic fallback to VK_SEXOS_surface.
+        let mut lights = sex_gl::SceneLights::default();
+        bridge
+            .direct_surface_mut()
+            .canvas_mut()
+            .render_threejs_pass(
+                &sex_gl::ThreeJsPassParams {
+                    view_proj: sex_gl::mat4_identity(),
+                    camera_position: [0.0, 0.0, 1.0],
+                    meshes: &[],
+                    clear_color: Some([26, 51, 77, 255]),
+                    clear_depth: true,
+                    update_shadow_maps: false,
+                    viewport: None,
+                },
+                &mut lights,
+            )
+            .unwrap();
+
+        match bridge.present_frame(&mut sim, 1_601, None).unwrap() {
+            DirectPresentOutcome::LocalDirectScanout {
+                token,
+                latency_us,
+                fallback_reason,
+            } => {
+                assert_eq!(token.surface_id, 15);
+                assert!(latency_us <= DIRECT_SCANOUT_LATENCY_BUDGET_US);
+                assert_eq!(
+                    fallback_reason,
+                    Some(FallbackReason::HeartbeatTimeout { elapsed_ms: 501 })
+                );
+            }
+            other => panic!("expected LocalDirectScanout fallback, got {other:?}"),
+        }
+        assert_eq!(sim.direct_scanout_count(), 1);
     }
 }

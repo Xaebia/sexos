@@ -2,9 +2,9 @@
 """bpy.app: version, handlers, timers, translations."""
 import sys
 
-from polyamour.app import *  # noqa: F401,F403
-from polyamour.app import handlers, icons, timers, translations, version, version_string  # noqa: F401
-from polyamour import app as _app
+from polymour.app import *  # noqa: F401,F403
+from polymour.app import handlers, icons, timers, translations, version, version_string  # noqa: F401
+from polymour import app as _app
 
 sys.modules[__name__ + '.handlers'] = handlers
 sys.modules[__name__ + '.timers'] = timers

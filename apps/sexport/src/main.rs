@@ -262,7 +262,7 @@ mod program {
             let g = Game {
                 id: j.id.clone(), title: u.title.clone().filter(|_| port.is_none()).unwrap_or(j.title.clone()), repo: j.repo.clone(),
                 system: port.map_or(String::new(), |p| p.system.into()), version: j.version().into(), asset: name,
-                runs: if choice.build == Build::SexOs { Runs::Here } else { Runs::Crossdress }, program, saves: u.saves.clone().unwrap_or("saves".into()),
+                runs: if choice.build == Build::SexOs { Runs::Here } else { Runs::Tuxedo }, program, saves: u.saves.clone().unwrap_or("saves".into()),
                 sha256: j.sha256.map(|h| verify::hex(&h)).unwrap_or_default(), checked: j.checked, size: u.bytes, added_ms: civil(), played_ms: 0, last_played_ms: 0, favourite: false,
             };
             let _ = disk::mkdirs(&mut Files, &g.saves_folder());

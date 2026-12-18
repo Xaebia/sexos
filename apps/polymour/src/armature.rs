@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Skeletal Armature, Forward Kinematics, Quaternion SLERP Keyframes &
-//! Linear-Blend Vertex Skinning for Polyamour.
+//! Linear-Blend Vertex Skinning for Polymour.
 //!
 //! Pure-Rust, glTF-compatible conventions:
 //! - Quaternions are `[x, y, z, w]` (unit length).

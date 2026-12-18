@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Zero-external-crate glTF 2.0 (`.gltf` / `.glb`) Mesh & Material Interchange
-//! for Polyamour.
+//! for Polymour.
 //!
 //! Implements the Khronos glTF 2.0 binary container (`.glb`) specification:
 //! - 12-byte little-endian header: magic `0x46546C67` (`"glTF"`), version `2`,
@@ -107,7 +107,7 @@ impl Default for GltfMaterial {
 }
 
 impl GltfMaterial {
-    /// Convert from Polyamour's [`PbrMaterial`].
+    /// Convert from Polymour's [`PbrMaterial`].
     pub fn from_pbr(name: impl Into<String>, mat: &PbrMaterial) -> Self {
         Self {
             name: name.into(),
@@ -118,7 +118,7 @@ impl GltfMaterial {
         }
     }
 
-    /// Convert into Polyamour's [`PbrMaterial`] (with `ao = 1.0`).
+    /// Convert into Polymour's [`PbrMaterial`] (with `ao = 1.0`).
     pub fn to_pbr(&self) -> PbrMaterial {
         PbrMaterial {
             base_color: [self.base_color[0], self.base_color[1], self.base_color[2]],
@@ -374,7 +374,7 @@ fn build_gltf_json(
     bin_byte_len: usize,
 ) -> String {
     let mut j = String::with_capacity(1024);
-    j.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"Polyamour glTF 2.0\"}");
+    j.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"Polymour glTF 2.0\"}");
 
     // Scene & nodes.
     if !mesh_prims.is_empty() {

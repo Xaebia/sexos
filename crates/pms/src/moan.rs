@@ -69,6 +69,15 @@ pub fn resolve_moan_default(query: &str) -> MoanTarget {
         "metal drums" | "metal kit" => MoanTarget::Solo("metal_kit"),
         "jazz drums" | "jazz kit" => MoanTarget::Solo("jazz_kit"),
         "extreme drums" | "extreme kit" | "blast drums" => MoanTarget::Solo("extreme_kit"),
+        "percussion designer" | "perc designer" | "vibrational percussion" => {
+            MoanTarget::Solo("percussion_designer")
+        }
+        "vocal" | "voice" | "singer" | "soprano" | "pop vocal" => MoanTarget::Solo("soprano_pop"),
+        "alto" | "soul vocal" => MoanTarget::Solo("alto_soul"),
+        "tenor" | "rock vocal" => MoanTarget::Solo("tenor_rock"),
+        "opera" | "opera vocal" => MoanTarget::Solo("opera_diva"),
+        "choir" | "chorus" | "vocal choir" => MoanTarget::Solo("choir_ensemble"),
+        "chimera" | "chimera vocal" => MoanTarget::Solo("chimera_vocal"),
 
         // Pianos & Keys
         "piano" | "grand piano" | "acoustic piano" | "keys" | "keyboard" => {

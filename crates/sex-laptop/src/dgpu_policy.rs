@@ -4,7 +4,7 @@
 //! The Alienware x17's RTX 3070 sits in D3cold until something needs it, the way Windows
 //! and Linux's runtime power management (NVIDIA "RTD3") run it. The ACPI service
 //! (`servers/sexacpi`) owns the firmware half (`_ON`, `_OFF`) and runs this state machine;
-//! the GPU driver, Bell (HDMI audio) and Crossdress (a VM given the GPU) report how much
+//! the GPU driver, Bell (HDMI audio) and Tuxedo (a VM given the GPU) report how much
 //! of the GPU they use; Spindle's `gpu nvidia auto|on|off` picks the [`Mode`].
 //!
 //! Every change of owner goes through D3cold (docs/handoff/NVIDIA_GPU_HANDOFF_2026_11_29.md):

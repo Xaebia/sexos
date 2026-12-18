@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! macOS Noir pixel-buffer rendering primitives for Crossdress.
+//! macOS Noir pixel-buffer rendering primitives for Tuxedo.
 
 use alloc::vec;
 use alloc::vec::Vec;

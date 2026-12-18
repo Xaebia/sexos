@@ -1,0 +1,8 @@
+[package]
+name = "sex-x9-mesh"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Native X9 cross-machine capability mesh and remote service proxy (L47)"
+
+[dependencies]

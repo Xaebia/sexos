@@ -50,8 +50,8 @@ impl Checked {
 pub enum Runs {
     /// A SexOS program: Play starts it.
     Here,
-    /// A Linux build: it runs once Crossdress carries games (Vulkan graphics first).
-    Crossdress,
+    /// A Linux build: it runs once Tuxedo carries games (Vulkan graphics first).
+    Tuxedo,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,7 +122,7 @@ impl Library {
             let lines: [(&str, String); 17] = [
                 ("id", g.id.clone()), ("title", g.title.clone()), ("repo", g.repo.clone()), ("system", g.system.clone()),
                 ("version", g.version.clone()), ("asset", g.asset.clone()),
-                ("runs", match g.runs { Runs::Here => "here", Runs::Crossdress => "crossdress" }.into()),
+                ("runs", match g.runs { Runs::Here => "here", Runs::Tuxedo => "tuxedo" }.into()),
                 ("program", g.program.clone()), ("saves", g.saves.clone()), ("sha256", g.sha256.clone()),
                 ("checked", g.checked.word().into()), ("size", g.size.to_string()), ("added", g.added_ms.to_string()),
                 ("played", g.played_ms.to_string()), ("last", g.last_played_ms.to_string()),
@@ -139,7 +139,7 @@ impl Library {
         let mut games = Vec::new();
         let mut cur: Option<Game> = None;
         let blank = || Game { id: String::new(), title: String::new(), repo: String::new(), system: String::new(), version: String::new(), asset: String::new(),
-            runs: Runs::Crossdress, program: String::new(), saves: "saves".into(), sha256: String::new(), checked: Checked::Unchecked, size: 0,
+            runs: Runs::Tuxedo, program: String::new(), saves: "saves".into(), sha256: String::new(), checked: Checked::Unchecked, size: 0,
             added_ms: 0, played_ms: 0, last_played_ms: 0, favourite: false };
         for line in text.lines().map(str::trim) {
             if line == "[game]" { if let Some(g) = cur.take() { games.push(g); } cur = Some(blank()); continue; }
@@ -148,7 +148,7 @@ impl Library {
             match k {
                 "id" => g.id = v.into(), "title" => g.title = v.into(), "repo" => g.repo = v.into(), "system" => g.system = v.into(),
                 "version" => g.version = v.into(), "asset" => g.asset = v.into(),
-                "runs" => g.runs = if v == "here" { Runs::Here } else { Runs::Crossdress },
+                "runs" => g.runs = if v == "here" { Runs::Here } else { Runs::Tuxedo },
                 "program" => g.program = v.into(), "saves" => g.saves = v.into(), "sha256" => g.sha256 = v.into(),
                 "checked" => g.checked = Checked::from_word(v), "size" => g.size = n(), "added" => g.added_ms = n(),
                 "played" => g.played_ms = n(), "last" => g.last_played_ms = n(), "favourite" => g.favourite = v == "1",
@@ -215,7 +215,7 @@ mod tests {
         g.played_ms = 90 * 60_000;
         lib.put(g.clone());
         let mut z = g.clone();
-        z.id = "zelda64recomp".into(); z.title = "Zelda\n64".into(); z.runs = Runs::Crossdress; z.checked = Checked::GitHub; z.favourite = true;
+        z.id = "zelda64recomp".into(); z.title = "Zelda\n64".into(); z.runs = Runs::Tuxedo; z.checked = Checked::GitHub; z.favourite = true;
         lib.put(z);
         let back = Library::parse(&lib.to_text());
         assert_eq!(back.games.len(), 2);

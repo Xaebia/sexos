@@ -14,6 +14,7 @@ pub mod gpu;
 pub mod post_process;
 pub mod program;
 pub mod raster;
+pub mod sexos_surface;
 pub mod threejs_materials;
 pub mod threejs_scene_graph;
 pub mod webgl2_ext;
@@ -31,6 +32,14 @@ pub use gltf_loader_web::{
 pub use post_process::{
     aces_filmic_safe, sanitize_hdr_channel, PostProcessConfig, PostProcessError,
     PostProcessPipeline,
+};
+pub use sexos_surface::{
+    Canvas3dDirectError, Canvas3dDirectSurface, GpuDirectError, ImageBacking, PdxSwapchainState,
+    PresentMode, PresentToken, SexGpuNvSimulator, SexosPixelFormat, SexosPresentMode,
+    SexosSurfaceCaps, SexosSurfaceError, SwapchainFormat, SwapchainImageDesc,
+    DIRECT_SCANOUT_LATENCY_BUDGET_US, OP_SWAPCHAIN_PRESENT, OP_SWAPCHAIN_QUERY_CAPS,
+    OP_SWAPCHAIN_REGISTER_IMAGE, PRESENT_FLAG_ALLOW_TEARING, PRESENT_FLAG_DIRECT_SCANOUT,
+    PRESENT_FLAG_HDR_METADATA_DIRTY, SURFACE_CAP_DIRECT_SCANOUT, SURFACE_CAP_VRAM_SCANOUT,
 };
 
 pub use canvas_gl_bridge::{

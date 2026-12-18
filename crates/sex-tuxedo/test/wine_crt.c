@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // CW4 test program: a 64-bit Windows console program linked against the Universal C
 // runtime (ucrtbase.dll), the way CRT-using plugins are. Wine's ntdll loads it, ucrtbase
-// and kernel32 in a Crossdress cell. No headers from any SDK: the few CRT entry points are
+// and kernel32 in a Tuxedo cell. No headers from any SDK: the few CRT entry points are
 // declared here with their documented signatures, so it runs on Windows too.
 #include <stdarg.h>
 typedef unsigned long long size_t;
@@ -37,7 +37,7 @@ static int format(char *buf, size_t n, const char *fmt, ...) {
 static int by_value(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 
 void start(void) {
-    puts("crossdress: hello from Wine's C runtime");
+    puts("tuxedo: hello from Wine's C runtime");
     char *p = malloc(1000);
     check(p != 0, "malloc");
     free(p);
@@ -46,7 +46,7 @@ void start(void) {
     for (int i = 0; z && i < 256; i++) zero &= z[i] == 0;
     check(zero, "calloc gives zeroed memory");
     free(z);
-    check(strlen("crossdress") == 10, "strlen");
+    check(strlen("tuxedo") == 10, "strlen");
     check(strtol("-0x7f", 0, 16) == -127 && atoi("4096") == 4096, "strtol and atoi");
     int v[] = { 5, 3, 9, 1, 7 };
     qsort(v, 5, sizeof v[0], by_value);
@@ -55,6 +55,6 @@ void start(void) {
     char buf[64];
     int n = format(buf, sizeof buf, "%s %d %05.2f %x", "gain", 42, 3.14159, 255u);
     check(n == 16 && memcmp(buf, "gain 42 03.14 ff", 16) == 0, "sprintf (strings, ints, floats, hex)");
-    puts(failures ? "crossdress: crt checks FAILED" : "crossdress: crt checks passed");
+    puts(failures ? "tuxedo: crt checks FAILED" : "tuxedo: crt checks passed");
     exit(failures);
 }

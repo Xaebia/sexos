@@ -15,8 +15,8 @@
 #![allow(dead_code)]
 
 use drag_vmm::vmm::Vcpu;
-use sex_crossdress::cell::{Access, Cell, PAGE};
-use sex_crossdress::process::TEB_VA;
+use sex_tuxedo::cell::{Access, Cell, PAGE};
+use sex_tuxedo::process::TEB_VA;
 use sex_pdx::vm::{exit, Exit, Regs, State};
 use std::sync::Mutex;
 
@@ -135,7 +135,7 @@ impl Native {
             // A run that NtProtectVirtualMemory split off lies inside one already mapped.
             if self.mapped.iter().any(|&(va, n)| va <= m.va && m.va + bytes <= va + n) { continue; }
             let p = unsafe { libc::mmap(m.va as *mut _, bytes as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0) };
-            if p == libc::MAP_FAILED || p as u64 != m.va { eprintln!("[crossdress.native] cannot map {:#x}+{:#x}", m.va, bytes); return false; }
+            if p == libc::MAP_FAILED || p as u64 != m.va { eprintln!("[tuxedo.native] cannot map {:#x}+{:#x}", m.va, bytes); return false; }
             self.mapped.push((m.va, bytes));
         }
         true
@@ -194,7 +194,7 @@ impl Vcpu for Native {
             e.io_flags = 0;
             e.instruction_len = 2;
         } else {
-            eprintln!("[crossdress.native] guest fault sig={sig} addr={addr:#x} rip={:#x} rsp={:#x}", regs.rip, regs.rsp);
+            eprintln!("[tuxedo.native] guest fault sig={sig} addr={addr:#x} rip={:#x} rsp={:#x}", regs.rip, regs.rsp);
             e.reason = 0xFFFF;
         }
         Ok(())
@@ -206,7 +206,7 @@ impl Vcpu for Native {
 
 #[derive(Default)]
 struct Console { text: Vec<u8> }
-impl sex_crossdress::process::Host for Console {
+impl sex_tuxedo::process::Host for Console {
     fn output(&mut self, _: u32, b: &[u8]) { self.text.extend_from_slice(b); }
     fn now_ms(&mut self) -> u64 { 1 }
     fn sleep(&mut self, _: u32) {}
@@ -214,13 +214,13 @@ impl sex_crossdress::process::Host for Console {
 
 #[test]
 fn the_windows_clap_plugin_runs_natively() {
-    use sex_crossdress::clap::{ClapPlugin, ParamChange};
+    use sex_tuxedo::clap::{ClapPlugin, ParamChange};
     let _one = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut plugin = ClapPlugin::load(drag_vmm::memory::Ram::new(64 << 20).unwrap(), sex_crossdress::TEST_CLAP).unwrap();
-    let Some(mut cpu) = Native::new(&mut plugin.process.cell) else { println!("[crossdress.native] SKIP guest addresses taken"); return; };
+    let mut plugin = ClapPlugin::load(drag_vmm::memory::Ram::new(64 << 20).unwrap(), sex_tuxedo::TEST_CLAP).unwrap();
+    let Some(mut cpu) = Native::new(&mut plugin.process.cell) else { println!("[tuxedo.native] SKIP guest addresses taken"); return; };
     let mut con = Console::default();
     plugin.open(&mut cpu, &mut con, "C:\\gain.clap").unwrap();
-    assert_eq!(plugin.descriptor.name, "Crossdress Test Gain");
+    assert_eq!(plugin.descriptor.name, "Tuxedo Test Gain");
     assert_eq!((plugin.requests.callback, plugin.main_thread_calls), (1, 1));
     plugin.activate(&mut cpu, &mut con, 48_000.0, 512).unwrap();
     let l: Vec<f32> = (0..256).map(|i| i as f32 / 256.0).collect();
@@ -230,83 +230,83 @@ fn the_windows_clap_plugin_runs_natively() {
     for i in 0..256 { let g = if i < 10 { 1.0 } else { 0.25f32 }; assert_eq!((ol[i], or[i]), (l[i] * g, r[i] * g), "frame {i}"); }
     assert_eq!(pushed, [ParamChange { time: 10, id: 0, value: 0.25 }]);
     plugin.close(&mut cpu, &mut con).unwrap();
-    println!("[crossdress.native] ok: the CLAP plugin ran natively, exits={}", cpu.exits);
+    println!("[tuxedo.native] ok: the CLAP plugin ran natively, exits={}", cpu.exits);
 }
 
 #[test]
 fn wines_ntdll_runs_natively() {
     let _one = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(dll) = common::wine_dll("ntdll.dll") else { println!("[crossdress.native.wine] SKIP no CROSSDRESS_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
-    let mut p = sex_crossdress::process::WinProcess::load_dll(drag_vmm::memory::Ram::new(128 << 20).unwrap(), &dll).unwrap();
-    sex_crossdress::nt::prepare_ntdll(&mut p).unwrap();
-    println!("[crossdress.native.wine] ntdll base={:#x} exports={} syscalls={}", p.base, p.exports.len(), p.syscall_names.len());
-    let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[crossdress.native.wine] SKIP guest addresses taken"); return; };
-    for line in common::exercise_ntdll(&mut cpu, &mut p) { println!("[crossdress.native.wine] {line}"); }
+    let Some(dll) = common::wine_dll("ntdll.dll") else { println!("[tuxedo.native.wine] SKIP no TUXEDO_WINE_DIR (scripts/fetch_wine_pe.sh)"); return; };
+    let mut p = sex_tuxedo::process::WinProcess::load_dll(drag_vmm::memory::Ram::new(128 << 20).unwrap(), &dll).unwrap();
+    sex_tuxedo::nt::prepare_ntdll(&mut p).unwrap();
+    println!("[tuxedo.native.wine] ntdll base={:#x} exports={} syscalls={}", p.base, p.exports.len(), p.syscall_names.len());
+    let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[tuxedo.native.wine] SKIP guest addresses taken"); return; };
+    for line in common::exercise_ntdll(&mut cpu, &mut p) { println!("[tuxedo.native.wine] {line}"); }
 }
 
 #[test]
 fn a_program_runs_on_wines_kernel32_natively() {
     let _one = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut p) = common::wine_program() else { println!("[crossdress.native.wine] SKIP no CROSSDRESS_WINE_DIR"); return; };
-    let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[crossdress.native.wine] SKIP guest addresses taken"); return; };
+    let Some(mut p) = common::wine_program() else { println!("[tuxedo.native.wine] SKIP no TUXEDO_WINE_DIR"); return; };
+    let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[tuxedo.native.wine] SKIP guest addresses taken"); return; };
     let mut out = common::Keep::default();
-    let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut out);
+    let stop = sex_tuxedo::wine::run(&mut p, &mut cpu, &mut out);
     let text = String::from_utf8_lossy(&out.text);
-    for line in text.lines() { println!("[crossdress.native.wine.out] {line}"); }
-    println!("[crossdress.native.wine] stop={stop:?} counters={:?}", p.counters);
-    assert!(text.contains(sex_crossdress::WINE_PASS), "the program's checks passed on Wine's kernel32");
-    assert_eq!(stop, sex_crossdress::process::Stop::Exited(0));
+    for line in text.lines() { println!("[tuxedo.native.wine.out] {line}"); }
+    println!("[tuxedo.native.wine] stop={stop:?} counters={:?}", p.counters);
+    assert!(text.contains(sex_tuxedo::WINE_PASS), "the program's checks passed on Wine's kernel32");
+    assert_eq!(stop, sex_tuxedo::process::Stop::Exited(0));
 }
 
 #[test]
 fn a_crt_program_runs_on_wines_ucrtbase_natively() {
     let _one = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut p) = common::crt_program() else { println!("[crossdress.native.crt] SKIP no CROSSDRESS_WINE_DIR"); return; };
-    let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[crossdress.native.crt] SKIP guest addresses taken"); return; };
+    let Some(mut p) = common::crt_program() else { println!("[tuxedo.native.crt] SKIP no TUXEDO_WINE_DIR"); return; };
+    let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[tuxedo.native.crt] SKIP guest addresses taken"); return; };
     let mut out = common::Keep::default();
-    let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut out);
+    let stop = sex_tuxedo::wine::run(&mut p, &mut cpu, &mut out);
     let text = String::from_utf8_lossy(&out.text);
-    for line in text.lines() { println!("[crossdress.native.crt.out] {line}"); }
-    println!("[crossdress.native.crt] stop={stop:?} counters={:?}", p.counters);
-    assert!(text.contains(sex_crossdress::CRT_PASS), "the program's checks passed on Wine's ucrtbase");
-    assert_eq!(stop, sex_crossdress::process::Stop::Exited(0));
+    for line in text.lines() { println!("[tuxedo.native.crt.out] {line}"); }
+    println!("[tuxedo.native.crt] stop={stop:?} counters={:?}", p.counters);
+    assert!(text.contains(sex_tuxedo::CRT_PASS), "the program's checks passed on Wine's ucrtbase");
+    assert_eq!(stop, sex_tuxedo::process::Stop::Exited(0));
 }
 
 #[test]
 fn an_msvc_style_program_runs_through_api_sets_natively() {
     let _one = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut p) = common::msvc_program() else { println!("[crossdress.native.msvc] SKIP no CROSSDRESS_WINE_DIR"); return; };
-    let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[crossdress.native.msvc] SKIP guest addresses taken"); return; };
+    let Some(mut p) = common::msvc_program() else { println!("[tuxedo.native.msvc] SKIP no TUXEDO_WINE_DIR"); return; };
+    let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[tuxedo.native.msvc] SKIP guest addresses taken"); return; };
     let mut out = common::Keep::default();
-    let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut out);
+    let stop = sex_tuxedo::wine::run(&mut p, &mut cpu, &mut out);
     let text = String::from_utf8_lossy(&out.text);
-    for line in text.lines() { println!("[crossdress.native.msvc.out] {line}"); }
-    println!("[crossdress.native.msvc] stop={stop:?} counters={:?}", p.counters);
-    assert!(text.contains(sex_crossdress::MSVC_PASS), "the program's checks passed through API sets and vcruntime140");
-    assert_eq!(stop, sex_crossdress::process::Stop::Exited(0));
+    for line in text.lines() { println!("[tuxedo.native.msvc.out] {line}"); }
+    println!("[tuxedo.native.msvc] stop={stop:?} counters={:?}", p.counters);
+    assert!(text.contains(sex_tuxedo::MSVC_PASS), "the program's checks passed through API sets and vcruntime140");
+    assert_eq!(stop, sex_tuxedo::process::Stop::Exited(0));
 }
 
 /// Starts a Wine process, loads `file` with Wine's LdrLoadDll and runs the CX1 checks.
 fn wine_clap(tag: &str, file: &[u8]) {
     let _one = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut p) = common::wine_plugin_host(file) else { println!("[crossdress.native.{tag}] SKIP no CROSSDRESS_WINE_DIR"); return; };
+    let Some(mut p) = common::wine_plugin_host(file) else { println!("[tuxedo.native.{tag}] SKIP no TUXEDO_WINE_DIR"); return; };
     let mut out = common::Keep::default();
     let exports = {
-        let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[crossdress.native.{tag}] SKIP guest addresses taken"); return; };
-        sex_crossdress::wine::start(&mut p, &mut cpu, &mut out).expect("Wine's loader initialized the process");
-        let (base, exports) = sex_crossdress::wine::load_library(&mut p, &mut cpu, &mut out, common::CLAP_PATH).expect("LdrLoadDll loaded the plugin");
-        println!("[crossdress.native.{tag}] plugin base={base:#x} exports={}", exports.len());
+        let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[tuxedo.native.{tag}] SKIP guest addresses taken"); return; };
+        sex_tuxedo::wine::start(&mut p, &mut cpu, &mut out).expect("Wine's loader initialized the process");
+        let (base, exports) = sex_tuxedo::wine::load_library(&mut p, &mut cpu, &mut out, common::CLAP_PATH).expect("LdrLoadDll loaded the plugin");
+        println!("[tuxedo.native.{tag}] plugin base={base:#x} exports={}", exports.len());
         exports
     };
     // The vCPU points at the cell, which moves into the plugin: a fresh one follows it.
-    let mut plugin = sex_crossdress::clap::ClapPlugin::in_wine(p, &exports).unwrap();
+    let mut plugin = sex_tuxedo::clap::ClapPlugin::in_wine(p, &exports).unwrap();
     let mut cpu = Native::new(&mut plugin.process.cell).expect("guest addresses");
-    for line in common::drive_gain_plugin(&mut plugin, &mut cpu, &mut out) { println!("[crossdress.native.{tag}] {line}"); }
-    for line in String::from_utf8_lossy(&out.text).lines() { println!("[crossdress.native.{tag}.out] {line}"); }
+    for line in common::drive_gain_plugin(&mut plugin, &mut cpu, &mut out) { println!("[tuxedo.native.{tag}] {line}"); }
+    for line in String::from_utf8_lossy(&out.text).lines() { println!("[tuxedo.native.{tag}.out] {line}"); }
 }
 
 #[test]
-fn a_clap_plugin_runs_in_a_wine_process_natively() { wine_clap("wineclap", sex_crossdress::TEST_CLAP); }
+fn a_clap_plugin_runs_in_a_wine_process_natively() { wine_clap("wineclap", sex_tuxedo::TEST_CLAP); }
 
 #[test]
-fn an_msvc_crt_clap_plugin_runs_in_a_wine_process_natively() { wine_clap("msvcclap", sex_crossdress::TEST_CLAP_MSVC); }
+fn an_msvc_crt_clap_plugin_runs_in_a_wine_process_natively() { wine_clap("msvcclap", sex_tuxedo::TEST_CLAP_MSVC); }

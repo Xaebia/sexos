@@ -171,7 +171,7 @@ impl ClapPlugin {
             entry, plugin: 0, params_ext: 0, phase: Phase::Loaded, max_frames: 0, steady_time: 0, strings_next: STRINGS, attached,
         };
         // clap_host_t: version, host_data, name, vendor, url, version, then the callbacks.
-        let strs = ["SexOS Crossdress", "SexOS", "https://github.com/Xaebia/sexos", "0.1.0"].map(|s| p.string(s));
+        let strs = ["SexOS Tuxedo", "SexOS", "https://github.com/Xaebia/sexos", "0.1.0"].map(|s| p.string(s));
         let mut host = [0u8; 88];
         for (i, v) in CLAP_VERSION.iter().enumerate() { host[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes()); }
         let mut q = |at: usize, v: u64| host[at..at + 8].copy_from_slice(&v.to_le_bytes());
@@ -438,9 +438,9 @@ mod tests {
         let cell = &p.process.cell;
         assert_eq!(cell.read_u64(HOST).unwrap() as u32, 1);
         let name = cell.read_u64(HOST + 24).unwrap();
-        let mut b = [0u8; 16];
+        let mut b = [0u8; 12];
         cell.read_user(name, &mut b).unwrap();
-        assert_eq!(&b, b"SexOS Crossdress");
+        assert_eq!(&b, b"SexOS Tuxedo");
         assert_eq!(cell.read_u64(HOST + 56), Some(callback_va(cb::GET_EXTENSION)));
         assert_eq!(cell.read_u64(IN_EVENTS + 16), Some(callback_va(cb::IN_GET)));
         assert_eq!(cell.read_u64(OUT_EVENTS + 8), Some(callback_va(cb::OUT_TRY_PUSH)));

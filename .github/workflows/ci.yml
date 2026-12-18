@@ -255,8 +255,8 @@ jobs:
       run: cargo test --locked -p aftercare
     - name: Loom archives (zip, tar, 7z, gz, zst, xz) with Python interop on the host
       run: cargo test --locked -p sex-archive --features std
-    - name: Polyamour 3D core (meshes, modifiers, booleans, path tracer, glTF/OBJ/STL/PLY/.blend, polyops + Python API)
-      run: bash scripts/polyamour/check_wasm_guest.sh && cargo test --locked --release -p sex-3d -p polyamour -p polyamour-sdk -p polyamour-wasm
+    - name: Polymour 3D core (meshes, modifiers, booleans, path tracer, glTF/OBJ/STL/PLY/.blend, polyops + Python API)
+      run: bash scripts/polymour/check_wasm_guest.sh && cargo test --locked --release -p sex-3d -p polymour -p polymour-sdk -p polymour-wasm
     - name: Burlesque presentations engine (PPTX, ODP, presenter view, PDF export) on the host
       run: bash scripts/burlesque_host_gate.sh
     - name: Cabaret studio, Filigree fonts and the shared colour, broadcast and audio engines on the host
@@ -396,7 +396,7 @@ jobs:
       run: bash scripts/batik_host_gate.sh
     - name: Power off and restart through ACPI (host half)
       run: bash scripts/power_host_gate.sh
-    - name: Drag VM ABI layouts and VMX/EPT encodings (host half), Crossdress cell on KVM when the runner has it
+    - name: Drag VM ABI layouts and VMX/EPT encodings (host half), Tuxedo cell on KVM when the runner has it
       run: |
         if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm || true; fi
         bash scripts/drag_host_gate.sh
@@ -853,7 +853,7 @@ jobs:
       run: |
         truncate -s 1G "$RUNNER_TEMP/fuzz-source.img"
         python3 scripts/syscall_fuzz_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/fuzz-source.img" --out "$RUNNER_TEMP/sexos-fuzz"
-    - name: Drag VMs and Crossdress through the kernel's AMD SVM backend (QEMU TCG emulates SVM with nested paging)
+    - name: Drag VMs and Tuxedo through the kernel's AMD SVM backend (QEMU TCG emulates SVM with nested paging)
       run: |
         truncate -s 1G "$RUNNER_TEMP/drag-source.img"
         python3 scripts/drag_gate.py --accel tcg --require-guest --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/drag-source.img" --out "$RUNNER_TEMP/sexos-drag"
@@ -882,29 +882,29 @@ jobs:
       if: ${{ !cancelled() }}
       run: python3 scripts/smap_sites.py --kernel iso_root/sexos-kernel "$RUNNER_TEMP" || true
 
-  crossdress-linux:
-    name: Crossdress Linux in a Drag VM
+  tuxedo-linux:
+    name: Tuxedo Linux in a Drag VM
     runs-on: ubuntu-latest
     needs: image
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
-    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',crossdress-linux,')
+    if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',tuxedo-linux,')
     timeout-minutes: 50
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
-    - name: Crossdress Linux L1, a stock Alpine Linux kernel and its userspace in a Drag VM (SVM under QEMU TCG)
+    - name: Tuxedo Linux L1, a stock Alpine Linux kernel and its userspace in a Drag VM (SVM under QEMU TCG)
       run: |
-        truncate -s 1G "$RUNNER_TEMP/crossdress-linux-source.img"
-        python3 scripts/crossdress_linux_gate.py --require-guest --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/crossdress-linux-source.img" --out "$RUNNER_TEMP/sexos-crossdress-linux"
+        truncate -s 1G "$RUNNER_TEMP/tuxedo-linux-source.img"
+        python3 scripts/tuxedo_linux_gate.py --require-guest --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/tuxedo-linux-source.img" --out "$RUNNER_TEMP/sexos-tuxedo-linux"
     - name: Preserve evidence
       if: ${{ !cancelled() }}
       uses: actions/upload-artifact@v4
       with:
-        name: sexos-crossdress-linux-proof
+        name: sexos-tuxedo-linux-proof
         path: |
-          ${{ runner.temp }}/sexos-crossdress-linux/*.log
-          ${{ runner.temp }}/sexos-crossdress-linux/*.txt
+          ${{ runner.temp }}/sexos-tuxedo-linux/*.log
+          ${{ runner.temp }}/sexos-tuxedo-linux/*.txt
         if-no-files-found: ignore
 
   media:
@@ -1157,8 +1157,8 @@ jobs:
       run: truncate -s 1G "$RUNNER_TEMP/blank-programs.img"
     - name: Spreadeagle spreadsheet opens, edits, saves and reopens xlsx
       run: python3 scripts/program_spreadeagle_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/spreadeagle"
-    - name: Polyamour 3D suite opens, switches workspaces, renders (F12) and saves
-      run: python3 scripts/program_polyamour_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/polyamour"
+    - name: Polymour 3D suite opens, switches workspaces, renders (F12) and saves
+      run: python3 scripts/program_polymour_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/polymour"
     - name: Assuit word processor opens, edits, saves and reopens docx
       run: python3 scripts/program_assuit_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/assuit"
     - name: Gestalt vector editor draws, edits, saves and reopens SVG
@@ -1598,7 +1598,7 @@ jobs:
 
   build:
     if: ${{ !cancelled() }}
-    needs: [changes, host, truth, image, editions, boot, web, desktop, devices, crossdress-linux, programs, media, editor, crash, profiles, input-payload-proof, js-jit, recording, productivity, terminal-editor, documents-pictures, reading, places, leaks, latency, denim-double, wild-linker, llvm-sexos]
+    needs: [changes, host, truth, image, editions, boot, web, desktop, devices, tuxedo-linux, programs, media, editor, crash, profiles, input-payload-proof, js-jit, recording, productivity, terminal-editor, documents-pictures, reading, places, leaks, latency, denim-double, wild-linker, llvm-sexos]
     runs-on: ubuntu-latest
     steps:
     # Every job must pass. A job may be skipped only when the scope leaves it out:

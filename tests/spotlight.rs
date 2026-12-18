@@ -79,14 +79,14 @@ fn live_search_filtering_and_backspace() {
         assert_eq!(CATALOG[order[0]].target, LaunchTarget::Program("splicy-studio"));
     }
 
-    // Search "polyamour" and "3d" -> Polyamour.
-    let (order, n) = filter_catalog(Category::All, "polyamour");
+    // Search "polymour" and "3d" -> Polymour.
+    let (order, n) = filter_catalog(Category::All, "polymour");
     assert_eq!(n, 1);
-    assert_eq!(CATALOG[order[0]].id, "polyamour");
-    assert_eq!(CATALOG[order[0]].target, LaunchTarget::Program("polyamour"));
+    assert_eq!(CATALOG[order[0]].id, "polymour");
+    assert_eq!(CATALOG[order[0]].target, LaunchTarget::Program("polymour"));
     let (order, n) = filter_catalog(Category::All, "3d");
     assert_eq!(n, 1);
-    assert_eq!(CATALOG[order[0]].id, "polyamour");
+    assert_eq!(CATALOG[order[0]].id, "polymour");
 
     // Live typing + Backspace in Controller.
     assert_eq!(ctrl.handle_key(0x21, 1, false, false), KeyOutcome::Redraw); // 'f'

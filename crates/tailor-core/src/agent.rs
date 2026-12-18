@@ -713,11 +713,17 @@ impl Agent {
         &self.streaming_thinking
     }
 
-    pub fn clear(&mut self) {
-        self.history.clear();
+    /// Drop partial output and tool calls after cancellation or transport failure.
+    pub fn abort_stream(&mut self) {
         self.streaming_text.clear();
         self.streaming_thinking.clear();
         self.streaming_calls.clear();
+        self.pending_thought_signature = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.history.clear();
+        self.abort_stream();
         self.pending_calls.clear();
         self.awaiting_approval = None;
         self.awaiting_step_id = None;

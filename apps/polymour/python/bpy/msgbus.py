@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""bpy.msgbus: accepted and kept, but Polyamour does not publish property
+"""bpy.msgbus: accepted and kept, but Polymour does not publish property
 changes yet, so subscribers are not called (use bpy.app.handlers)."""
 
 _subs = []

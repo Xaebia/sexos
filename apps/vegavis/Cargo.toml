@@ -10,6 +10,7 @@ name = "vegavis"
 path = "src/main.rs"
 
 [dependencies]
+sex-agent = { path = "../../crates/sex-agent" }
 sex-egui = { path = "../../crates/sex-egui" }
 egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
 # The core lives in its own repository (github.com/xirtus/Vegavis): chats, the streaming

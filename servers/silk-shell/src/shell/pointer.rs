@@ -456,9 +456,12 @@ unsafe fn program_pointer_target()->Option<(u64,sex_pdx::clipboard::Participant,
     let fid=frame_for_surface(sid)?;
     if !frame_accepts_input(fid){return None}
     let(x,y,w,h)=get_surface_bounds(sid)?;
-    let body=chrome_metrics().body(w,h);let(aw,ah)=(body.w,body.h);
-    let lx=POINTER_X-(x+body.x as i32);
-    let ly=POINTER_Y-(y+body.y as i32);
+    let (lx, ly, aw, ah) = if frame_is_fullscreen(fid) {
+        (POINTER_X - x, POINTER_Y - y, w, h)
+    } else {
+        let body = chrome_metrics().body(w, h);
+        (POINTER_X - (x + body.x as i32), POINTER_Y - (y + body.y as i32), body.w, body.h)
+    };
     let inside=lx>=0&&ly>=0&&lx<aw as i32&&ly<ah as i32;
     Some((sid,p,lx.clamp(i16::MIN as i32,i16::MAX as i32) as i16,ly.clamp(i16::MIN as i32,i16::MAX as i32) as i16,inside))
 }

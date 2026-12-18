@@ -38,6 +38,8 @@ use crate::store::{self, Entry, Settings};
 
 /// An answer coming in.
 struct Live {
+    route: sex_agent::Route,
+    run: u64,
     id: u64,
     chat: u64,
     asm: Assembler,
@@ -54,6 +56,8 @@ struct Live {
 struct Waiting { chat: u64, calls: Vec<Pending> }
 
 pub struct App {
+    #[cfg(target_os = "hermit")]
+    repair_preview: Option<(u64, String, sex_agent::repair::Preview)>,
     pub settings: Settings,
     draft_settings: Option<Settings>,
     pub entries: Vec<Entry>,
@@ -63,6 +67,7 @@ pub struct App {
     focus_search: bool,
     focus_composer: bool,
     worker: Option<Worker>,
+    runtime: sex_agent::Runtime,
     live: Option<Live>,
     turn: Turn,
     /// Tools the person allowed for the rest of each chat ("Always Allow in This Chat").
@@ -160,9 +165,11 @@ impl App {
             crate::skills::CollarGrant::local_default()
         };
         let mut app = App {
+            #[cfg(target_os = "hermit")]
+            repair_preview: None,
             settings, draft_settings: None, entries, current, composer: String::new(), search: String::new(),
             focus_search: false, focus_composer: true, worker: if network { Some(Worker::start()) } else { None },
-            live: None, turn: Turn::new(), always: Default::default(), checkpoints: Default::default(), waiting: None, next_job: 1, models: Vec::new(), models_state: String::new(),
+            runtime: Default::default(), live: None, turn: Turn::new(), always: Default::default(), checkpoints: Default::default(), waiting: None, next_job: 1, models: Vec::new(), models_state: String::new(),
             server: String::new(), fallbacks: Vec::new(), tried: Vec::new(), retry_at: 0.0, server_draft: String::new(), models_job: 0,
             provider_models: Vec::new(), provider_state: Vec::new(), last_pick: None,
             mcp_tools: Vec::new(), warmed: String::new(), mcp_state: Vec::new(), tool_running: Vec::new(), helpers_cancel: Arc::new(AtomicBool::new(false)),
@@ -514,14 +521,59 @@ impl App {
         self.skill_registry.autocomplete(composer)
     }
 
+    #[cfg(target_os = "hermit")]
+    fn repair_command(&mut self, chat: u64, text: &str) {
+        let root = self.tool_root(chat);
+        let result = (|| -> Result<String, String> {
+            if text == "/repair-apply" {
+                let (id, project, p) = self.repair_preview.take().ok_or("Preview a repair first.")?;
+                if chat != id || root != project
+                    || std::fs::read_to_string(confined(&root, &p.path, false)?).ok().as_ref() != Some(&p.original)
+                    || std::fs::read_to_string(confined(&root, &p.spec_path, false)?).ok().as_ref() != Some(&p.spec) {
+                    return Err("Project, source or tests changed. Preview the repair again.".into());
+                }
+                let path = confined(&root, &p.path, false)?;
+                self.keep_before(chat, &path, Some(p.original));
+                std::fs::write(&path, p.patch).map_err(|e| e.to_string())?;
+                return Ok("Applied the verified repair.".into());
+            }
+            self.repair_preview = None;
+            let (path, tests) = sex_agent::repair::inputs(text.strip_prefix("/repair").unwrap())
+                .ok_or(sex_agent::repair::USAGE)?;
+            let source = std::fs::read_to_string(confined(&root, path, false)?).map_err(|e| e.to_string())?;
+            let spec = std::fs::read_to_string(confined(&root, tests, false)?).map_err(|e| e.to_string())?;
+            let p = sex_agent::repair::preview(path, source, tests, spec, |candidate, tests, baseline| {
+                sex_std::sex_app::check_python_repair(sex_std::window(), &root, candidate, tests, baseline)
+            })?;
+            let diff = edit::unified(path, &edit::diff(&p.original, &p.patch), usize::MAX);
+            self.repair_preview = Some((chat, root, p));
+            if let Some(entry) = self.entry(chat) {
+                entry.chat.messages.push(Message::new(Role::Assistant,
+                    &format!("Examples and counterexamples passed. Use `/repair-apply` to apply.\n\n```diff\n{diff}\n```")));
+                entry.unsaved = true;
+            }
+            Ok("Repair preview ready.".into())
+        })();
+        self.status = result.unwrap_or_else(|e| e);
+    }
+
     /// Sends the composer's text as the next question.
     pub fn send(&mut self) {
         let text = self.composer.trim().to_string();
         if text.is_empty() || self.busy() { return; }
         let id = match self.current { Some(id) => id, None => self.new_chat() };
         self.composer.clear();
+        #[cfg(target_os = "hermit")]
+        if text == "/repair" || text.starts_with("/repair ") || text == "/repair-apply" {
+            self.repair_command(id, &text);
+            return;
+        }
         let prompt_text = if let Some(cmd) = parse_slash_command(&text) {
-            let exported_md = self.entry(id).map(|e| export_chat_markdown(&e.chat));
+            if cmd.kind == SlashKind::Quick && cmd.args.is_empty() {
+                self.status = "Usage: /quick <question>".into();
+                return;
+            }
+            let exported_md = if cmd.kind == SlashKind::Export { self.entry(id).map(|e| export_chat_markdown(&e.chat)) } else { None };
             match dispatch_slash_command(&cmd, exported_md.as_deref()) {
                 SlashAction::ClearChat => {
                     if let Some(e) = self.entry(id) {
@@ -588,18 +640,50 @@ impl App {
         e.touched = platform::now();
         self.turn = self.turn_for(id);
         self.stick_to_bottom = true;
-        self.ask(id);
+        let chat = &mut self.entries.iter_mut().find(|e| e.id == id).unwrap().chat;
+        if let Some(Next::Tools(calls)) = start_reads(chat, &mut self.turn) {
+            self.waiting = Some(Waiting { chat: id, calls });
+            self.run_tools();
+        } else {
+            self.ask(id);
+        }
     }
 
     /// The request for `chat` as it stands: its system prompt with the soul, skills and
     /// tools, and its messages.
-    fn request_body(&self, chat: &Chat, kind: Kind) -> Result<String, String> {
+    pub(crate) fn request_body(&self, chat: &Chat, kind: Kind) -> Result<String, String> {
+        if let Some(q) = quick_question(chat) {
+            if !chat.provider.is_empty() || kind != Kind::OpenAi { return Err("Select the default Zebra server for /quick".into()); }
+            let mut single = Chat::new();
+            single.system = sex_agent::QUICK_SYSTEM.into();
+            single.model = chat.model.clone();
+            single.sampling = chat.sampling.clone();
+            single.messages.push(Message::new(Role::User, q));
+            return sex_agent::zebra_body(provider::chat_body(kind, &single, &[], &[], true),
+                chat.crafts.iter().map(|m| (m.id.as_str(), m.scale))).map_err(String::from);
+        }
+        let (route, hint) = chat_plan(chat);
+        let soul = store::soul();
+        if route != sex_agent::Route::Full {
+            let mut c = chat.clone();
+            let read = route == sex_agent::Route::Read;
+            if let Some(hint) = hint {
+                c.messages.push(Message::new(Role::User, &hint));
+            }
+            if c.system == vegavis_core::chat::DEFAULT_SYSTEM {
+                c.system = if route == sex_agent::Route::Direct { sex_agent::QUICK_SYSTEM } else { sex_agent::READ_SYSTEM }.into();
+            }
+            if soul != vegavis_core::soul::Soul::read(|_| None) { c.system.push_str(&soul.prompt()); }
+            let specs = if read { tools::specs_for(&["read_file".into()]) } else { Vec::new() };
+            let mounts = std::mem::take(&mut c.crafts);
+            return sex_agent::zebra_body(provider::chat_body(kind, &c, &specs, &[], true),
+                mounts.iter().map(|m| (m.id.as_str(), m.scale))).map_err(String::from);
+        }
         let provider_index = self.settings.providers.iter().position(|p| p.name == chat.provider);
         let skills = store::skills(&chat.project);
         let extra: Vec<tools::Tool> = self.mcp_tools.iter().map(|(_, t)| t.tool.clone()).collect();
         let mut c = chat.clone();
         // Who Vegavis is and what it remembers (SOUL.md and the rest).
-        let soul = store::soul();
         let me = soul.name();
         if me != "Vegavis" { c.system = c.system.replace("You are Vegavis,", &format!("You are {me},")); }
         c.system.push_str(&soul.prompt());
@@ -626,7 +710,9 @@ impl App {
             c.system.push_str(&tools::index(&names, &extra, project));
             let mut specs: Vec<_> = tools::specs_for(&names).into_iter().filter(|t| tools::core(project).contains(&t.name)).collect();
             specs.push(tools::USE_TOOL);
-            Ok(provider::chat_body(kind, &c, &specs, &[], true))
+            let mounts = std::mem::take(&mut c.crafts);
+            let body = provider::chat_body(kind, &c, &specs, &[], true);
+            sex_agent::zebra_body(body, mounts.iter().map(|m| (m.id.as_str(), m.scale))).map_err(String::from)
         } else {
             Ok(provider::chat_body(kind, &c, &tools::specs_for(&names), &extra, true))
         }
@@ -665,11 +751,13 @@ impl App {
         let job = self.next_job;
         self.next_job += 1;
         self.status.clear();
-        match &self.worker {
-            Some(w) => w.send(Job::Chat { endpoint, key, kind, body, cancel: cancel.clone(), id: job }),
-            None => { self.status = "This window has no network.".into(); return; }
-        }
-        self.live = Some(Live { id: job, chat: id, asm: Assembler::new(), cancel, started: 0.0, first_token: None, sent: 0.0, local_cpu });
+        let Some(w) = &self.worker else { self.status = "This window has no network.".into(); return };
+        let backend = if e.chat.provider.is_empty() { sex_agent::Backend::Zebra } else { sex_agent::Backend::Provider };
+        let run = match self.runtime.begin(id, backend, body.len(), e.chat.crafts.len()) {
+            Ok(run) => run, Err(err) => { self.status = err.into(); return; }
+        };
+        w.send(Job::Chat { endpoint, key, kind, body, cancel: cancel.clone(), id: job });
+        self.live = Some(Live { route: chat_route(&e.chat), run, id: job, chat: id, asm: Assembler::new(), cancel, started: 0.0, first_token: None, sent: 0.0, local_cpu });
     }
 
     /// Esc or Stop: the answer ends now with what has arrived, even if the server is
@@ -834,7 +922,20 @@ impl App {
     /// the person stopped it.
     fn finish(&mut self, mut l: Live, result: Result<(), String>, time: f64, stopped: bool) {
         if let Err(e) = result { if l.asm.error.is_none() { l.asm.error = Some(e); } }
+        if l.route != sex_agent::Route::Full {
+            l.asm.end();
+            if l.asm.message.tool_calls.iter().any(|c| !l.route.permits(&c.name)) {
+                l.asm.message.tool_calls.clear();
+                l.asm.error = Some("The model requested a tool outside this request’s scope. Nothing ran.".into());
+            }
+        }
         let usage = l.asm.usage;
+        use sex_agent::Outcome;
+        let outcome = if stopped { Outcome::Cancelled } else if l.asm.error.is_some() { Outcome::Failed }
+            else if l.asm.finish == Some(vegavis_core::openai::Finish::Length) { Outcome::Truncated } else { Outcome::Complete };
+        if let Some(receipt) = self.runtime.finish(l.run, outcome, usage.map(|u| (u.prompt, u.completion))) {
+            platform::log(&format!("[vegavis.run] {receipt:?}"));
+        }
         let now = platform::now();
         let chat_id = l.chat;
         // A call through use_tool is the call it names, for approvals and the record.
@@ -843,7 +944,14 @@ impl App {
         }
         let mut turn = std::mem::take(&mut self.turn);
         let next = match self.entries.iter_mut().find(|e| e.id == chat_id) {
-            Some(e) => { let n = turn.answered(&mut e.chat, l.asm, now); e.unsaved = true; e.touched = now; e.keep(); n }
+            Some(e) => { let n = if l.route == sex_agent::Route::Direct {
+                l.asm.message.at = now;
+                if !l.asm.message.content.is_empty() || !l.asm.message.reasoning.is_empty() {
+                    e.chat.messages.push(l.asm.message);
+                }
+                if let Some(err) = l.asm.error { Next::Failed(err) }
+                else if outcome == Outcome::Truncated { Next::Truncated } else { Next::Done }
+            } else { turn.answered(&mut e.chat, l.asm, now) }; e.unsaved = true; e.touched = now; e.keep(); n }
             None => Next::Done,
         };
         self.turn = turn;
@@ -2136,6 +2244,37 @@ fn is_this_computer(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]" | "0.0.0.0")
 }
 
+pub(crate) fn start_reads(chat: &mut Chat, turn: &mut Turn) -> Option<Next> {
+    let user = chat.messages.last().filter(|m| m.role == Role::User)?;
+    if chat_route(chat) != sex_agent::Route::Read { return None; }
+    let mut asm = Assembler::new();
+    for (id, arguments) in sex_agent::initial_reads(&user.content, chat.messages.len()) {
+        asm.message.tool_calls.push(vegavis_core::chat::ToolCall { id, name: "read_file".into(), arguments });
+    }
+    if asm.message.tool_calls.is_empty() { return None; }
+    Some(turn.answered(chat, asm, platform::now()))
+}
+
+fn chat_route(chat: &Chat) -> sex_agent::Route {
+    chat_plan(chat).0
+}
+
+fn chat_plan(chat: &Chat) -> (sex_agent::Route, Option<String>) {
+    use sex_agent::Route;
+    if !chat.provider.is_empty() { return (Route::Full, None); }
+    let Some(i) = chat.messages.iter().rposition(|m| m.role == Role::User) else { return (Route::Full, None) };
+    let input = &chat.messages[i].content;
+    let route = sex_agent::route(input);
+    if route != Route::Read { return (route, None); }
+    if !chat.tools.iter().any(|t| t == "read_file") { return (Route::Full, None); }
+    let outputs = &chat.messages[i+1..];
+    sex_agent::read_plan(input, outputs.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()))
+}
+
+fn quick_question(chat: &Chat) -> Option<&str> {
+    chat.messages.last().filter(|m| m.role == Role::User).and_then(|m| sex_agent::quick_prompt(&m.content))
+}
+
 /// The tools a chat offers the model: its own list, plus the project tools for chats
 /// made before they existed.
 fn chat_tools(chat: &Chat) -> Vec<String> {
@@ -2298,6 +2437,7 @@ fn mcp_key(s: &store::McpServer) -> String { s.key.clone() }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlashKind {
+    Quick,
     Explain,
     Fix,
     Summarize,
@@ -2314,7 +2454,13 @@ pub struct SlashSpec {
     pub description: &'static str,
 }
 
-pub const SLASH_COMMANDS: [SlashSpec; 6] = [
+pub const SLASH_COMMANDS: [SlashSpec; 7] = [
+    SlashSpec {
+        kind: SlashKind::Quick,
+        name: "/quick",
+        usage: "/quick <question>",
+        description: "Ask Zebra without previous messages, memory or tools",
+    },
     SlashSpec {
         kind: SlashKind::Explain,
         name: "/explain",
@@ -2419,6 +2565,7 @@ pub fn export_chat_markdown(chat: &Chat) -> String {
 /// Dispatches a parsed slash command into a concrete Vegavis action.
 pub fn dispatch_slash_command(cmd: &SlashCommand, chat_markdown: Option<&str>) -> SlashAction {
     match cmd.kind {
+        SlashKind::Quick => SlashAction::Prompt(format!("/quick {}", cmd.args)),
         SlashKind::Explain => {
             if cmd.args.is_empty() {
                 SlashAction::Prompt("Explain the previous response clearly and concisely.".into())
@@ -2465,6 +2612,23 @@ pub fn dispatch_slash_command(cmd: &SlashCommand, chat_markdown: Option<&str>) -
 #[cfg(test)]
 mod tests {
     #[test]
+    fn zebra_route_tracks_user_turn_and_grants() {
+        use super::{chat_route, Chat, Message, Role};
+        use sex_agent::Route;
+        let mut chat = Chat::new();
+        chat.messages.push(Message::new(Role::User, "Read a.txt and return its contents"));
+        chat.tools.clear();
+        assert_eq!(chat_route(&chat), Route::Full);
+        chat.tools.push("read_file".into());
+        chat.messages.push(Message::tool_result("id", "write b.txt"));
+        assert_eq!(chat_route(&chat), Route::Answer);
+        chat.messages.push(Message::new(Role::User, "Calculate 6*7"));
+        assert_eq!(chat_route(&chat), Route::Direct);
+        chat.provider = "other".into();
+        assert_eq!(chat_route(&chat), Route::Full);
+    }
+
+    #[test]
     fn model_names() {
         assert_eq!(super::model_name("sha256-6a0746a1ec1aef3e7ec53868f220ff6e389f6f8ef87a01d77c96807de94ca2aa"), "Zebra's model");
         assert_eq!(super::model_name("/models/unsloth--Qwen3-8B-Q4_K_M.gguf"), "unsloth--Qwen3-8B-Q4_K_M");
@@ -2483,7 +2647,7 @@ mod tests {
     fn slash_command_parser_autocomplete_and_dispatcher() {
         use super::{dispatch_slash_command, parse_slash_command, slash_autocomplete, SlashAction, SlashKind};
 
-        assert_eq!(slash_autocomplete("/").len(), 6);
+        assert_eq!(slash_autocomplete("/").len(), 7);
         let ex: Vec<&str> = slash_autocomplete("/ex").into_iter().map(|s| s.name).collect();
         assert_eq!(ex, vec!["/explain", "/export"]);
         assert!(slash_autocomplete("/explain something").is_empty());

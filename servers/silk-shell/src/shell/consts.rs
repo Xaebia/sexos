@@ -395,6 +395,8 @@ pub(crate) const FRAME_FLAG_TOP_BAR: u32 = 1 << 2;
 pub(crate) const FRAME_FLAG_FLOATING: u32 = 1 << 3;
 /// Window closed to SilkBar background while its protection domain continues running.
 pub(crate) const FRAME_FLAG_PARKED: u32 = 1 << 5;
+/// Edge-to-edge borderless fullscreen (hides window chrome and SilkBar).
+pub(crate) const FRAME_FLAG_FULLSCREEN: u32 = 1 << 6;
 pub(crate) const FRAME_HIDDEN_FLAGS: u32 = FRAME_FLAG_MINIMIZED | FRAME_FLAG_PARKED;
 
 // ── Atlas Overview Model ─────────────────────────────────────────────────────

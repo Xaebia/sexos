@@ -450,6 +450,11 @@ impl Amd {
         if t1 <= t0 { 0 } else { (frames as u64 * 1_000_000 / (t1 - t0)) as u32 }
     }
 
+    /// Returns the active refresh rate in millihertz (defaults to 60 Hz when fixed).
+    pub fn active_refresh_mhz(&self) -> u32 {
+        self.rate.map_or(60_000, |r| refresh::refresh_mhz(r.pixel_khz, r.htotal, r.vtotal))
+    }
+
     /// Run the panel at `mhz` (0 = firmware's rate, its fastest) by stretching
     /// the vertical total: same link, same pixel clock, no blank frame. The new
     /// rate is measured; more than 3 % off and the boot total comes back.

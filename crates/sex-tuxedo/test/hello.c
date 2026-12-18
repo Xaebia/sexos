@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only
- * Crossdress CW1 test program: a real 64-bit Windows console program with no C runtime,
+ * Tuxedo CW1 test program: a real 64-bit Windows console program with no C runtime,
  * built with clang + lld-link (build.sh). It only uses documented KERNEL32 functions, so
  * it runs on Windows too, and its output there is the reference for the cell's.
  * Checks: console output, the TEB/PEB through gs, VirtualAlloc anywhere and at a fixed
@@ -60,7 +60,7 @@ static void divide_by_zero(void) { skip = 2; __asm__ volatile("xorl %%ecx, %%ecx
 
 void start(void) {
     out = GetStdHandle((DWORD)-11);
-    put("crossdress: hello from a Windows program\n");
+    put("tuxedo: hello from a Windows program\n");
 
     u64 teb, peb;
     __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
@@ -96,6 +96,6 @@ void start(void) {
     check(last_code == 0xC0000094, "divide by zero is caught");
     check(GetTickCount64() >= 0, "GetTickCount64 answers");
 
-    put(failed ? "crossdress: FAILED " : "crossdress: all checks passed "); hex(passed); put("\n");
+    put(failed ? "tuxedo: FAILED " : "tuxedo: all checks passed "); hex(passed); put("\n");
     ExitProcess(failed);
 }

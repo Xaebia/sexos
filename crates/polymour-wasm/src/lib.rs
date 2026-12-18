@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `polyamour-wasm`: capability-confined WebAssembly add-on host and interactive
-//! `polyops 1` session runner for Polyamour (`crates/sex-3d` + `crates/sex-wasm`).
+//! `polymour-wasm`: capability-confined WebAssembly add-on host and interactive
+//! `polyops 1` session runner for Polymour (`crates/sex-3d` + `crates/sex-wasm`).
 //!
-//! Keeps Polyamour's existing out-of-process Python `import bpy` support intact
+//! Keeps Polymour's existing out-of-process Python `import bpy` support intact
 //! while executing compute-heavy or third-party pure-Rust `.wasm` add-ons in-process
 //! on `wasmi` with:
 //! - Deterministic WASM instruction fuel limits and linear memory caps (`AddonConfig`).
@@ -10,18 +10,18 @@
 //!   cumulative reply bytes, and pre/post-modifier mesh vertex/face caps) plus
 //!   diagnostic log byte caps so host calls cannot bypass WASM fuel/memory limits.
 //! - Zero real filesystem or network grants (`net: false`, virtualized in-RAM
-//!   `polyamour/{scene,ops,replies}` channels + WASI `stdout`/`stdin` streaming).
+//!   `polymour/{scene,ops,replies}` channels + WASI `stdout`/`stdin` streaming).
 //! - Atomic undoable scene transactions: any trap, fuel exhaustion, host limit
 //!   breach, non-zero exit, incomplete stream, or `ScriptError` leaves `Scene` untouched.
 
-use polyamour_sdk::{Client, SdkError, Transport};
+use polymour_sdk::{Client, SdkError, Transport};
 use sex_3d::scene::Scene;
 use sex_3d::script::{scene_to_polyops, RunReport, ScriptError, Session, SessionLimits};
 use sex_wasm::{Grants, Guest, Host, Limits, Outcome, Refusal};
 use std::collections::VecDeque;
 use std::fmt;
 
-/// Resource limits for a sandboxed Polyamour `.wasm` add-on execution, covering
+/// Resource limits for a sandboxed Polymour `.wasm` add-on execution, covering
 /// both guest WASM execution and host-side `sex-3d` work.
 #[derive(Clone, Debug)]
 pub struct AddonConfig {
@@ -45,7 +45,7 @@ pub struct AddonConfig {
 impl Default for AddonConfig {
     fn default() -> Self {
         Self {
-            name: "polyamour-addon".into(),
+            name: "polymour-addon".into(),
             args: Vec::new(),
             memory_bytes: 8 << 20,
             fuel: Some(50_000_000),
@@ -92,7 +92,7 @@ impl fmt::Display for AddonError {
 
 impl std::error::Error for AddonError {}
 
-/// Direct in-process [`Transport`] connecting [`polyamour_sdk::Client`] straight
+/// Direct in-process [`Transport`] connecting [`polymour_sdk::Client`] straight
 /// to a working [`Scene`] and [`Session`] with zero intermediate files.
 pub struct SessionTransport {
     work_scene: Scene,
@@ -160,7 +160,7 @@ impl Transport for SessionTransport {
     }
 }
 
-/// Run a pure-Rust procedural closure built on [`polyamour_sdk::Client`] against
+/// Run a pure-Rust procedural closure built on [`polymour_sdk::Client`] against
 /// `scene` atomically: commits on `Ok(())` and rolls back on any error.
 pub fn run_rust_addon<F>(scene: &mut Scene, f: F) -> Result<AddonRun, AddonError>
 where
@@ -183,9 +183,9 @@ where
 // ---------------------------------------------------------------------------
 // Sandboxed WASM Host (`sex-wasm` / `wasmi`)
 
-const VIRTUAL_SCENE: &[u8] = b"polyamour/scene";
-const VIRTUAL_OPS: &[u8] = b"polyamour/ops";
-const VIRTUAL_REPLIES: &[u8] = b"polyamour/replies";
+const VIRTUAL_SCENE: &[u8] = b"polymour/scene";
+const VIRTUAL_OPS: &[u8] = b"polymour/ops";
+const VIRTUAL_REPLIES: &[u8] = b"polymour/replies";
 
 struct PolyopsWasmHost {
     initial_scene: Scene,
@@ -328,7 +328,7 @@ impl Host for PolyopsWasmHost {
     }
 }
 
-/// Validate and run a compiled `.wasm` Polyamour add-on inside `wasmi` (`sex-wasm`)
+/// Validate and run a compiled `.wasm` Polymour add-on inside `wasmi` (`sex-wasm`)
 /// against `scene` as a single atomic, fuel- and host-resource-bounded step.
 pub fn run_wasm_addon(scene: &mut Scene, wasm: &[u8], config: &AddonConfig) -> Result<AddonRun, AddonError> {
     let arg_slices: Vec<&[u8]> = config.args.iter().map(|s| s.as_bytes()).collect();
@@ -336,7 +336,7 @@ pub fn run_wasm_addon(scene: &mut Scene, wasm: &[u8], config: &AddonConfig) -> R
         name: config.name.as_bytes(),
         args: &arg_slices,
         grants: Grants {
-            folder: Some(b"polyamour".to_vec()),
+            folder: Some(b"polymour".to_vec()),
             net: false,
         },
         limits: Limits {
@@ -378,7 +378,7 @@ pub fn run_wasm_addon(scene: &mut Scene, wasm: &[u8], config: &AddonConfig) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use polyamour_sdk::{
+    use polymour_sdk::{
         Color, Euler, LightSpec, MaterialParams, MeshData, ModifierSpec, Placement, Primitive,
         UiPropKind, UiPropSpec, Vec3,
     };
@@ -386,7 +386,7 @@ mod tests {
     use sex_3d::script::AddonPropKind;
 
     /// Real `#![no_std]` Rust guest compiled for `wasm32-unknown-unknown` from
-    /// `crates/polyamour-wasm/guests/spiral_rust`.
+    /// `crates/polymour-wasm/guests/spiral_rust`.
     const SPIRAL_RUST_WASM: &[u8] = include_bytes!("../tests/spiral_rust.wasm");
 
     #[test]

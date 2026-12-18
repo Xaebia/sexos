@@ -7,8 +7,8 @@ own interpreter and written as marshalled code to apps/python/frozen/NAME.bin, t
 same bytes CPython's Programs/_freeze_module.py would put in Python/frozen_modules/.
 apps/python/build.rs turns the folder into CPython's frozen-module tables.
 
-It also freezes POLYAMOUR, Polyamour's scripting API (apps/polyamour/python: the
-`polyamour` package with its kernel, and `bpy`, `bpy_extras`, `mathutils` and
+It also freezes POLYMOUR, Polymour's scripting API (apps/polymour/python: the
+`polymour` package with its kernel, and `bpy`, `bpy_extras`, `mathutils` and
 `bmesh`), so every SexOS Python script can `import bpy` without anything
 installed in its folder. Every module of those packages must be listed.
 
@@ -49,12 +49,12 @@ codeop
 # SexOS's own versions, from apps/python/lib (ssl: TLS through the network service).
 OWN={'ssl'}
 
-# Polyamour's scripting API, compiled from apps/polyamour/python rather than Lib/.
-POLYAMOUR_DIR=ROOT/'apps/polyamour/python'
-POLYAMOUR='''
-polyamour polyamour.polyops polyamour._base polyamour._arrays polyamour.mesh polyamour.anim polyamour.rig
-polyamour.shading polyamour.types polyamour.scene polyamour.rna polyamour.ops polyamour.app
-polyamour.addons polyamour.kernel
+# Polymour's scripting API, compiled from apps/polymour/python rather than Lib/.
+POLYMOUR_DIR=ROOT/'apps/polymour/python'
+POLYMOUR='''
+polymour polymour.polyops polymour._base polymour._arrays polymour.mesh polymour.anim polymour.rig
+polymour.shading polymour.types polymour.scene polymour.rna polymour.ops polymour.app
+polymour.addons polymour.kernel
 bpy bpy.types bpy.props bpy.app bpy.utils bpy.path bpy.msgbus
 bpy_extras bpy_extras.io_utils bpy_extras.object_utils bpy_extras.view3d_utils
 mathutils mathutils.geometry mathutils.kdtree mathutils.bvhtree mathutils.noise mathutils.interpolate
@@ -66,8 +66,8 @@ def main():
     lib=Path(sys.argv[1])/'Lib'
     for old in OUT.glob('*.bin'):old.unlink()
     manifest=[]
-    for name in MODULES+POLYAMOUR:
-        if name in POLYAMOUR:path=POLYAMOUR_DIR.joinpath(*name.split('.'))
+    for name in MODULES+POLYMOUR:
+        if name in POLYMOUR:path=POLYMOUR_DIR.joinpath(*name.split('.'))
         else:path=(OUT.parent/'lib' if name in OWN else lib).joinpath(*name.split('.'))
         package=(path/'__init__.py').exists()
         source=path/'__init__.py' if package else path.with_suffix('.py')

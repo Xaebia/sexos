@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Transport layer for [`crate::Client`]: in-memory buffers for batch/test
 //! runs and the `sex` host-import channel for `#![no_std]` WASM guests running
-//! inside `crates/polyamour-wasm` (`sex-wasm` / `wasmi`).
+//! inside `crates/polymour-wasm` (`sex-wasm` / `wasmi`).
 
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::fmt;
@@ -25,16 +25,16 @@ impl fmt::Display for SdkError {
     }
 }
 
-/// Bi-directional line transport between a Rust guest/script and Polyamour's
+/// Bi-directional line transport between a Rust guest/script and Polymour's
 /// `sex_3d::script::Session`.
 pub trait Transport {
     /// Emit a single `polyops 1` command line (without trailing `\n`).
     fn write_line(&mut self, line: &str) -> Result<(), SdkError>;
 
-    /// Read the next reply line (`@ID ok ...`) produced by Polyamour.
+    /// Read the next reply line (`@ID ok ...`) produced by Polymour.
     fn read_reply(&mut self) -> Result<String, SdkError>;
 
-    /// Optionally read the initial `POLYAMOUR_SCENE` snapshot text.
+    /// Optionally read the initial `POLYMOUR_SCENE` snapshot text.
     fn read_scene_snapshot(&mut self) -> Result<Option<String>, SdkError> {
         Ok(None)
     }
@@ -131,7 +131,7 @@ pub mod wasm_guest {
     }
 
     /// Read command-line arguments (`argv[1..]`, such as `steps=16` passed by
-    /// Polyamour's sidebar UI when clicking an add-on button) inside a WASM guest.
+    /// Polymour's sidebar UI when clicking an add-on button) inside a WASM guest.
     pub fn guest_args() -> Vec<String> {
         let mut argc: u32 = 0;
         let mut buf_size: u32 = 0;
@@ -167,7 +167,7 @@ pub mod wasm_guest {
     }
 
     /// Minimal single-threaded WASM page-growing bump allocator for `#![no_std]`
-    /// short-lived Polyamour `.wasm` add-on runs.
+    /// short-lived Polymour `.wasm` add-on runs.
     pub struct WasmBumpAlloc {
         state: core::cell::UnsafeCell<(usize, usize)>,
     }

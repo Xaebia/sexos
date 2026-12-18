@@ -69,7 +69,7 @@ class Editions(unittest.TestCase):
         self.assertNotIn(':SexOS with NVIDIA GPU', cfg)
         self.assertNotIn('NVGSP.PAK', cfg)
         self.assertIn('boot:///servers/silk-shell', cfg)
-        for gone in ('gestalt', 'polyamour', 'assuit', 'chess'):
+        for gone in ('gestalt', 'polymour', 'assuit', 'chess'):
             self.assertFalse((dest / 'programs' / gone).exists(), gone)
         for kept in ('loom', 'jot', 'kaleidoscope', 'tatami', 'sexshop'):
             self.assertTrue((dest / 'programs' / kept).exists(), kept)

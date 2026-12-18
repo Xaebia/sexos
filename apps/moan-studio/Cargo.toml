@@ -13,8 +13,11 @@ path = "src/main.rs"
 sex-egui = { path = "../../crates/sex-egui" }
 egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
 moan-core = { path = "../../crates/moan-core" }
+pms-synth = { path = "../../crates/pms" }
+vril-fx = { path = "../../crates/vril" }
 moan-gen = { path = "../../crates/moan-gen" }
 moan-modular = { path = "../../crates/moan-modular" }
+moan-vibe-forge = { path = "../../crates/moan-vibe-forge" }
 
 [target.'cfg(target_os = "hermit")'.dependencies]
 sex-app = { path = "../../crates/sex-app" }

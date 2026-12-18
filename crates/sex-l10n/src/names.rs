@@ -32,7 +32,7 @@ pub const APPS: &[App] = &[
     App { brand: "Abacus", id: "abacus" },
     App { brand: "Moan", id: "moan" },
     App { brand: "Splicy", id: "splicy" },
-    App { brand: "Polyamour", id: "polyamour" },
+    App { brand: "Polymour", id: "polymour" },
     App { brand: "Assuit", id: "assuit" },
     App { brand: "Spreadeagle", id: "spreadeagle" },
     App { brand: "Mirror", id: "mirror" },

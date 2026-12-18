@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Pure-Rust spatial sculpting brush engine for Polyamour.
+//! Pure-Rust spatial sculpting brush engine for Polymour.
 //!
 //! Provides non-destructive / incremental vertex sculpting on indexed triangle
 //! meshes `(Vec<[f32; 3]>, Vec<[u32; 3]>)` with:
