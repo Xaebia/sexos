@@ -23,6 +23,8 @@ check` lists every stale source with the exact command to re-pin it.
 PINS = (
     ('observer', 'kernel/src/app_resources.rs', 'b3a941875178f967d8ab638117394d9208ce453246106a49b9f21db8446f9850'),  # watches(holder, client): a read of the watch table under the program table lock (no observer change; GPU memory loan), 2026-12-06, 2026-12-06
     ('timed', 'kernel/src/init.rs', 'fn-v1:d84f13ac54760bebbe8a0cc21f7d8242e0cc4b1b9fc71738903fff9fdb51a9c6'),  # GPU service joins boot routes (Files firmware read) and gets a service arena; no wait change, 2026-12-10
+    ('timed', 'servers/sexnet/src/main.rs', '84f049a68599698cb5d13cc0f31b7f004913a9ddeaab22fc86b2284c34a532ff'),  # PR 1324: wired path back to master (fresh ticks per call, wired irq takes any bit); Wi-Fi sleeps unchanged, 2026-12-18
+
     ('timed', 'servers/sexnet/src/main.rs', '0766e2014875d87c50acb6c871f87d5ab6e8322db750f345f4f143cad9bdb12b'),  # PR 1324: requests use fresh ticks after the listen and sexnet yields after each message again; waits unchanged, 2026-12-17
 
     ('timed', 'servers/sexnet/src/main.rs', '607f3fb3ea58a819c5a9cec2f50185429b71b4b3aa64776d34f69d236d6ed349'),  # Wi-Fi idle waits 64 ticks on its own task (#1324); wired path unchanged, 2026-12-17
