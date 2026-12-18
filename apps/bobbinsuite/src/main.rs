@@ -254,6 +254,13 @@ fn cases() -> Vec<Case> {
         buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_a4.w.in.bin")),
                       words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_a4.x.in.bin")), vec![0; 8]],
         push: vec![512, 6], groups: [2, 1, 1], out: (2, 0), want: Want::Close(want, 1e-3) });
+    // Every MLX affine layout runs through one kernel; the suite takes Fnords' 4-bit/64 BF16.
+    let mut want = words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_affine.4_64_1.out.bin"));
+    want.extend([0, 0]);
+    v.push(Case { name: "zebra_matvec_affine", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_affine.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_affine.4_64_1.w.in.bin")),
+                      words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_affine.x.in.bin")), vec![0; 8]],
+        push: vec![512, 6, 4, 64, 1], groups: [2, 1, 1], out: (2, 0), want: Want::Close(want, 1e-3) });
     v.push(Case { name: "zebra_kv_store", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.spv")),
         buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.k.in.bin")), words(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.v.in.bin")), vec![0; 256], vec![0; 256]],
         push: vec![128, 256], groups: [2, 1, 1], out: (2, 0), want: Want::Exact(words(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.kc.exact.bin"))) });
