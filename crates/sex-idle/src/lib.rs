@@ -27,29 +27,12 @@ pub const IDLE_MAX_AP_MS: u64 = 1_000;
 /// 16 ms (~60 Hz frame) coalescing grid so deferred timer polls wake together in PC8/PC10.
 pub const COALESCE_GRID_MS: u64 = 16;
 
-/// Coalesced tickless sleep duration (ms): honors `earliest_wait` and `local_deferred`,
-/// caps at `IDLE_MAX_TIMEKEEPER_MS` / `IDLE_MAX_AP_MS`, and optionally snaps deferred wakeups
-/// onto `COALESCE_GRID_MS` boundaries within `slack_ms`.
-pub fn coalesce_sleep_ms(
-    now_ms: u64,
-    earliest_wait: u64,
-    local_deferred: u64,
-    is_timekeeper: bool,
-    slack_ms: u64,
-) -> u64 {
-    let max_ms = if is_timekeeper { IDLE_MAX_TIMEKEEPER_MS } else { IDLE_MAX_AP_MS };
-    let next = earliest_wait.min(local_deferred);
-    if next <= now_ms {
-        return 1;
-    }
-    let raw = next.saturating_sub(now_ms).clamp(1, max_ms);
-    if slack_ms > 0 && raw >= COALESCE_GRID_MS && raw < max_ms {
-        let aligned = raw.div_ceil(COALESCE_GRID_MS).saturating_mul(COALESCE_GRID_MS);
-        if aligned <= raw.saturating_add(slack_ms) && aligned <= max_ms {
-            return aligned;
-        }
-    }
-    raw
+/// Sums `[hlt, table order...]` idle usage counters into `(total_entries, deep_c_entries)`.
+pub fn summarize_usage(counts: &[u64; MAX + 1], active_states: usize) -> (u64, u64) {
+    let top = active_states.min(MAX);
+    let entries: u64 = counts[..=top].iter().sum();
+    let deep = if top >= 2 { counts[2..=top].iter().sum() } else if top == 1 { counts[1] } else { 0 };
+    (entries, deep)
 }
 
 /// Wakeups per second scaled by 100 (e.g. 1250 = 12.50 wakeups/s).
@@ -230,15 +213,11 @@ mod tests {
     }
 
     #[test]
-    fn tickless_coalescing_caps_timekeeper_and_ap_and_snaps_within_slack() {
-        assert_eq!(coalesce_sleep_ms(1000, u64::MAX, u64::MAX, true, 0), IDLE_MAX_TIMEKEEPER_MS);
-        assert_eq!(coalesce_sleep_ms(1000, u64::MAX, u64::MAX, false, 0), IDLE_MAX_AP_MS);
-        assert_eq!(coalesce_sleep_ms(1000, 1002, u64::MAX, true, 0), 2);
-        assert_eq!(coalesce_sleep_ms(1000, 990, u64::MAX, false, 4), 1);
-        // Deferred timer at +29 ms snaps to +32 ms boundary when slack >= 3 ms.
-        assert_eq!(coalesce_sleep_ms(1000, u64::MAX, 1029, false, 4), 32);
-        // Too far from next 16 ms grid (17 ms -> 32 ms exceeds slack=4): keeps exact 17 ms.
-        assert_eq!(coalesce_sleep_ms(1000, u64::MAX, 1017, false, 4), 17);
+    fn summarize_usage_totals_and_wakeups_rate() {
+        let counts = [10, 20, 30, 40, 999, 0, 0];
+        assert_eq!(summarize_usage(&counts, 3), (100, 70));
+        assert_eq!(summarize_usage(&counts, 1), (30, 20));
+        assert_eq!(summarize_usage(&counts, 0), (10, 0));
         assert_eq!(wakeups_per_s_x100(40, 2_000), 2_000);
         assert_eq!(wakeups_per_s_x100(40, 0), 0);
     }

@@ -2444,11 +2444,12 @@ fn block_ack_duplicates_do_not_end_a_session() {
 }
 
 #[test]
-fn uapsd_power_save_command_and_dynamic_idle_hysteresis() {
+fn dynamic_power_save_command_and_idle_transfer_hysteresis() {
     let (r, mut sim, _, _, _, mut i, mut b, mut m, mut hw) = x17_connect(b"correct horse", true);
     let target = r.target();
 
-    // Verify 40-byte U-APSD wire command: flags, 100ms rx/tx data timeouts, 50ms U-APSD, no DTIM skip.
+    // Verify 40-byte legacy dynamic PS command: flags, 100ms rx/tx data timeouts,
+    // uapsd_ac_flags=0 & uapsd_max_sp=0 (matching ax.rs QoS Info=0), no DTIM skip.
     let mut pkt = [0u8; join::MAC_POWER_BYTES];
     join::mac_power_save(&mut pkt, &target, &join::PowerSaveConfig::default());
     let u16_at = |o: usize| u16::from_le_bytes([pkt[o], pkt[o + 1]]);
@@ -2457,7 +2458,7 @@ fn uapsd_power_save_command_and_dynamic_idle_hysteresis() {
     assert!(u16_at(6) >= 25);
     assert_eq!(
         (u32_at(8), u32_at(12), u32_at(16), u32_at(20), pkt[24], pkt[25], pkt[32], pkt[33]),
-        (100_000, 100_000, 50_000, 50_000, 75, 0, 0x0f, 0)
+        (100_000, 100_000, 0, 0, 75, 0, 0, 0)
     );
 
     let mut link = link::Link::new(r.tx, target, i.mac, b.boot.chip.family, true);
@@ -2474,8 +2475,9 @@ fn uapsd_power_save_command_and_dynamic_idle_hysteresis() {
     assert!(link.idle_quiet(20_000 + link::PS_IDLE_ENTER_US));
     assert_eq!((sim.commands[before].0, sim.commands[before].1), (hcmd::LONG_GROUP, hcmd::MAC_PM_POWER_TABLE));
     assert_ne!(u16::from_le_bytes([sim.commands[before].2[4], sim.commands[before].2[5]]), 0);
+    assert_eq!(sim.commands[before].2[32], 0, "no unnegotiated U-APSD");
 
-    // Burst (16 TX frames in 250ms) snaps link right back to CAM so Tether stays unthrottled.
+    // Burst (16 TX frames in 250ms) snaps link right back to CAM so Tether/transfers stay full speed.
     let frame = [0xaa; 64];
     for _ in 0..16 { link.send(&b, &mut hw, &mut m, &frame).unwrap(); }
     let t_burst = 30_000 + link::PS_IDLE_ENTER_US;
@@ -2487,4 +2489,12 @@ fn uapsd_power_save_command_and_dynamic_idle_hysteresis() {
     let last_cmd = sim.commands.last().unwrap();
     assert_eq!((last_cmd.0, last_cmd.1), (hcmd::LONG_GROUP, hcmd::MAC_PM_POWER_TABLE));
     assert_eq!(u16::from_le_bytes([last_cmd.2[4], last_cmd.2[5]]), 0, "CAM restores flags=0");
+
+    // After transfer drains + 1s quiet, link returns cleanly to PowerSave.
+    while link.tx.queued > 0 { link.tx.queued -= 1; }
+    let t_quiet = t_burst + 1_000 + link::PS_IDLE_ENTER_US;
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_quiet, |_| {});
+    sim.serve(&mut m, &b.layout, &mut hw);
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_quiet + 1_000, |_| {});
+    assert_eq!(link.power_mode(), link::PowerMode::PowerSave);
 }

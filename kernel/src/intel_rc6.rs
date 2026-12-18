@@ -31,7 +31,10 @@ const GEN6_GT_GFX_RC6: u32 = 0x0013_8108;
 const FORCEWAKE_GT_SET: u32 = 0x0001_0001;
 const FORCEWAKE_GT_CLEAR: u32 = 0x0001_0000;
 const FORCEWAKE_ACK_BIT: u32 = 1 << 0;
-/// GEN9_PG_ENABLE: Render PG (0) | Media PG (1) | Gen11 Media Sampler PG (2).
+/// `GEN9_PG_ENABLE` (0xA210): follows Linux `drivers/gpu/drm/i915/gt/intel_rc6.c::gen11_rc6_enable()`
+/// (`GEN9_RENDER_PG_ENABLE | GEN9_MEDIA_PG_ENABLE | GEN11_MEDIA_SAMPLER_PG_ENABLE` = `0x7`),
+/// zeroed under GT forcewake before programming RC6 thresholds and written after `GEN6_RC_CONTROL`
+/// is enabled, then followed by a posting read of `GEN6_RC_CONTROL` before clearing GT forcewake.
 const GEN9_PG_ENABLE_VAL: u32 = 0x7;
 
 /// GEN6_RC_CONTROL: HW_MODE (31) | EI_MODE(1) (27) | RC6_ENABLE (18) = 0x8804_0000.

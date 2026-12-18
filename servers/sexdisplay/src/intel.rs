@@ -298,15 +298,19 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
         (b'A' + chain.pipe as u8) as char, width, height, layout.stride, buffers[0], buffers[1], chain.saved.surf, cursor.is_some() as u8);
     let now_ms = sex_pdx::get_ticks();
     let pipe_ro = readout::read_pipe(&mut bar, chain.pipe);
+    let psr_off = sex_pdx::power::sensors().ok().is_some_and(|s| s.psr_disabled);
+    let psr_policy = psr::PsrPolicy { enabled: !psr_off, require_psr2_su: true };
     let psr_ctrl = if pipe_ro.port == Some(0) && pipe_ro.mode_select == regs::FUNC_MODE_DP_SST {
-        psr::Controller::probe_after_takeover(&mut bar, chain.pipe, 0, pipe_ro.psr2, now_ms)
+        psr::Controller::probe_with_policy(&mut bar, chain.pipe, 0, pipe_ro.psr2, psr_policy, now_ms)
     } else {
         psr::Controller::unsupported()
     };
     if psr_ctrl.is_supported() {
-        sex_pdx::serial_record!("[display.intel.psr] supported=1 link_standby={} active={} pipe={}", psr_ctrl.link_standby as u8, psr_ctrl.is_active() as u8, (b'A' + chain.pipe as u8) as char);
+        sex_pdx::serial_record!("[display.intel.psr] supported=1 link_standby={} active={} dpcd_support={:#x} dpcd_caps={:#x} pipe={}",
+            psr_ctrl.link_standby as u8, psr_ctrl.is_active() as u8, psr_ctrl.dpcd_caps[0], psr_ctrl.dpcd_caps[1], (b'A' + chain.pipe as u8) as char);
     } else {
-        sex_pdx::serial_record!("[display.intel.psr] supported=0 psr2={} mode={} pipe={}", pipe_ro.psr2 as u8, pipe_ro.mode_select, (b'A' + chain.pipe as u8) as char);
+        sex_pdx::serial_record!("[display.intel.psr] supported=0 psr_off={} psr2={} dpcd_support={:#x} dpcd_caps={:#x} mode={} pipe={}",
+            psr_off as u8, pipe_ro.psr2 as u8, psr_ctrl.dpcd_caps[0], psr_ctrl.dpcd_caps[1], pipe_ro.mode_select, (b'A' + chain.pipe as u8) as char);
     }
     let rc6_prev = rc6::Residency::read(&mut bar);
     let mut intel = Intel { bar, chain, cursor, cursor_scale: 0, va: so.virtual_address, layout, width: w, height: h, behind: (0, 0), refresh: None, psr: psr_ctrl, rc6_prev, rc6_last_log: now_ms };

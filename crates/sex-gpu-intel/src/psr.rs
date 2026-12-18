@@ -25,10 +25,31 @@ pub enum State {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PsrPolicy {
+    pub enabled: bool,
+    /// Require DPCD `0x070 >= DP_PSR2_WITH_Y_COORD_IS_SUPPORTED` (3 = PSR2 selective update)
+    /// before enabling PSR on x17 panels; keeps PSR off on unvalidated PSR1-only panels.
+    pub require_psr2_su: bool,
+}
+
+impl PsrPolicy {
+    pub const DEFAULT: Self = Self { enabled: true, require_psr2_su: true };
+    pub fn from_cmdline(cmdline: &str) -> Self {
+        let mut p = Self::DEFAULT;
+        for w in cmdline.split_ascii_whitespace() {
+            if w == "psr=0" || w == "safe" { p.enabled = false; }
+            else if w == "psr=1" { p.enabled = true; p.require_psr2_su = false; }
+        }
+        p
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Controller {
     pub pipe: u32,
     pub port: u32,
     pub link_standby: bool,
+    pub dpcd_caps: [u8; 2],
     pub state: State,
     pub last_activity_ms: u64,
     pub entries: u64,
@@ -41,6 +62,7 @@ impl Controller {
             pipe: 0,
             port: 0,
             link_standby: true,
+            dpcd_caps: [0; 2],
             state: State::Unsupported,
             last_activity_ms: 0,
             entries: 0,
@@ -48,7 +70,8 @@ impl Controller {
         }
     }
 
-    /// Probes DPCD PSR capability after display takeover (never during traced boot readout).
+    /// Probes DPCD PSR capability after display takeover with default safety policy
+    /// (disabled on x17 unless DPCD confirms PSR2 selective update).
     pub fn probe_after_takeover(
         m: &mut impl Mmio,
         pipe: u32,
@@ -56,16 +79,32 @@ impl Controller {
         psr2_active: bool,
         now_ms: u64,
     ) -> Self {
-        if psr2_active {
+        Self::probe_with_policy(m, pipe, port, psr2_active, PsrPolicy::DEFAULT, now_ms)
+    }
+
+    /// Probes DPCD `0x070..=0x071` under `policy` (`psr=0` boot switch disables unconditionally).
+    pub fn probe_with_policy(
+        m: &mut impl Mmio,
+        pipe: u32,
+        port: u32,
+        psr2_active: bool,
+        policy: PsrPolicy,
+        now_ms: u64,
+    ) -> Self {
+        if !policy.enabled || psr2_active {
             return Self::unsupported();
         }
         let mut caps = [0u8; 2];
         if aux::dpcd_read(m, port, dpcd::PSR_SUPPORT, &mut caps).is_err() {
             return Self::unsupported();
         }
-        // DPCD 0x070 != 0 indicates PSR1 (1) or PSR2 (2/3/4, which also supports PSR1).
-        if caps[0] == 0 {
-            return Self::unsupported();
+        let su_ok = if policy.require_psr2_su {
+            caps[0] >= dpcd::DP_PSR2_WITH_Y_COORD_IS_SUPPORTED
+        } else {
+            caps[0] >= dpcd::DP_PSR_IS_SUPPORTED
+        };
+        if !su_ok {
+            return Self { dpcd_caps: caps, ..Self::unsupported() };
         }
         // DPCD 0x071 bit 0 (`DP_PSR_NO_TRAIN_ON_EXIT`, Linux `intel_psr.c`): keep link in
         // standby only when sink supports fast exit without link retraining.
@@ -75,6 +114,7 @@ impl Controller {
             pipe,
             port,
             link_standby,
+            dpcd_caps: caps,
             state: if ctl_on { State::Active } else { State::Idle },
             last_activity_ms: now_ms,
             entries: 0,

@@ -44,9 +44,27 @@ impl<T,const N:usize> BootInventory<T,N>{
 /// Maximum safe one-shot sleep (ms) on any core so no armed timed wait or local
 /// deferred deadline fires more than 1 ms late.
 pub fn tickless_sleep_ms(now: u64, earliest_wait: u64, local_deferred: u64, max_ms: u64) -> u64 {
+ tickless_sleep_coalesced_ms(now, earliest_wait, local_deferred, max_ms, 0, 0)
+}
+
+/// Coalesced one-shot sleep (ms): honors `earliest_wait` and `local_deferred`, caps at `max_ms`,
+/// and snaps deferred wakeups (`>= grid_ms`) onto `grid_ms` boundaries within `slack_ms`.
+/// Never extends beyond `earliest_wait` when `slack_ms == 0`.
+pub fn tickless_sleep_coalesced_ms(
+ now: u64, earliest_wait: u64, local_deferred: u64, max_ms: u64, grid_ms: u64, slack_ms: u64,
+) -> u64 {
+ let cap = max_ms.max(1);
  let next = earliest_wait.min(local_deferred);
  if next <= now { return 1; }
- next.saturating_sub(now).clamp(1, max_ms.max(1))
+ let raw = next.saturating_sub(now).clamp(1, cap);
+ let hard_cap = earliest_wait.saturating_sub(now).clamp(1, cap);
+ if grid_ms > 1 && slack_ms > 0 && raw >= grid_ms && raw < cap {
+  let aligned = raw.div_ceil(grid_ms).saturating_mul(grid_ms);
+  if aligned <= raw.saturating_add(slack_ms) && aligned <= hard_cap {
+   return aligned;
+  }
+ }
+ raw
 }
 
 #[cfg(test)]
@@ -64,5 +82,11 @@ mod tests {
   assert_eq!(tickless_sleep_ms(1000, 990, u64::MAX, 100), 1);
   assert_eq!(tickless_sleep_ms(1000, u64::MAX, u64::MAX, 50), 50);
   assert_eq!(tickless_sleep_ms(1000, u64::MAX, u64::MAX, 100), 100);
+  // Coalesced sleep snaps deferred deadline within slack and never delays exact waits.
+  assert_eq!(tickless_sleep_coalesced_ms(1000, 1002, u64::MAX, 250, 16, 0), 2);
+  assert_eq!(tickless_sleep_coalesced_ms(1000, u64::MAX, 1029, 1000, 16, 4), 32);
+  assert_eq!(tickless_sleep_coalesced_ms(1000, u64::MAX, 1017, 1000, 16, 4), 17);
+  assert_eq!(tickless_sleep_coalesced_ms(1000, u64::MAX, u64::MAX, 250, 16, 4), 250);
+  assert_eq!(tickless_sleep_coalesced_ms(1000, u64::MAX, u64::MAX, 1000, 16, 4), 1000);
  }
 }

@@ -132,6 +132,8 @@ pub struct Policy {
     plug_ever_lit: bool,
     /// Debounce deadline after a spurious hot-plug probe with zero displays.
     hotplug_cooldown_until: u64,
+    /// True while any GPU memory or VT-d DMA loan/job is live (never cut power).
+    pub loans_active: bool,
 }
 
 impl Default for Policy { fn default() -> Self { Self::new() } }
@@ -142,6 +144,7 @@ impl Policy {
         Policy {
             mode: Mode::Auto, uses: [0; USES], state: State::Parked, idle_ms: IDLE_MS,
             last_wanted: 0, plug_until: 0, plugging: false, plug_ever_lit: false, hotplug_cooldown_until: 0,
+            loans_active: false,
         }
     }
     /// A GPU left powered at boot for a driver that already claimed its lease.
@@ -149,12 +152,13 @@ impl Policy {
         Policy {
             mode: Mode::Auto, uses: [0; USES], state: State::Active, idle_ms: IDLE_MS,
             last_wanted: now, plug_until: 0, plugging: false, plug_ever_lit: false, hotplug_cooldown_until: 0,
+            loans_active: false,
         }
     }
     pub fn in_use(&self) -> bool { self.uses.iter().any(|u| *u != 0) }
     /// Whether the GPU should have power now.
     pub fn wanted(&self) -> bool {
-        match self.mode { Mode::On => true, Mode::Off => false, Mode::Auto => self.in_use() || self.plugging }
+        match self.mode { Mode::On => true, Mode::Off => self.loans_active, Mode::Auto => self.in_use() || self.plugging || self.loans_active }
     }
     /// Whether a driver or VM may be using the GPU's memory and DMA.
     pub fn held(&self) -> bool { matches!(self.state, State::Active | State::Releasing { .. }) }
@@ -196,9 +200,17 @@ impl Policy {
         }
     }
 
-    /// Unused long enough to give the power back (at once in `Off`).
+    /// Updates live GPU memory/DMA loan state; RTD3 never powers down while true.
+    pub fn set_loans_active(&mut self, active: bool, now: u64) {
+        if self.loans_active && !active {
+            self.last_wanted = now;
+        }
+        self.loans_active = active;
+    }
+
+    /// Unused long enough to give the power back (at once in `Off`, never while loans live).
     fn idle_over(&self, now: u64) -> bool {
-        !self.wanted() && (self.mode == Mode::Off || now.saturating_sub(self.last_wanted) >= self.idle_ms)
+        !self.loans_active && !self.wanted() && (self.mode == Mode::Off || now.saturating_sub(self.last_wanted) >= self.idle_ms)
     }
 
     /// The next step to perform, if any. Call after every report and on a timer.
@@ -227,11 +239,19 @@ impl Policy {
                 self.state = State::Releasing { since: now, revoked: false };
                 Some(Action::Release)
             }
+            State::Releasing { .. } if self.loans_active => {
+                self.state = State::Active;
+                None
+            }
             State::Releasing { since, revoked: false } if now.saturating_sub(since) >= RELEASE_TIMEOUT_MS => {
                 self.state = State::Releasing { since, revoked: true };
                 Some(Action::Revoke)
             }
             State::Releasing { .. } => None,
+            State::Free { .. } if self.loans_active => {
+                self.state = State::Active;
+                None
+            }
             State::Free { .. } => Some(Action::Park),
         }
     }
@@ -505,5 +525,31 @@ mod tests {
         }
         assert_eq!(decode_use(use_value(Use::Clients, 200)), Some((Use::Clients, 31)));
         assert_eq!(decode_use(5), None);
+    }
+
+    #[test]
+    fn rtd3_never_parks_or_revokes_while_gpu_loans_active() {
+        let mut p = Policy::seeded_active(0);
+        p.set_loans_active(true, 0);
+        // Active loans keep GPU powered in Auto and even override Mode::Off.
+        assert_eq!(p.next(IDLE_MS * 10), None);
+        p.set_mode(Mode::Off, IDLE_MS * 10);
+        assert_eq!(p.next(IDLE_MS * 20), None);
+        assert_eq!(p.state, State::Active);
+
+        // If a loan appears while Releasing, policy reclaims to Active and never Revokes/Parks.
+        p.set_mode(Mode::Auto, IDLE_MS * 20);
+        p.set_loans_active(false, IDLE_MS * 20);
+        assert_eq!(p.next(IDLE_MS * 21), Some(Action::Release));
+        assert!(matches!(p.state, State::Releasing { .. }));
+        p.set_loans_active(true, IDLE_MS * 21 + 100);
+        assert_eq!(p.next(IDLE_MS * 21 + RELEASE_TIMEOUT_MS + 100), None);
+        assert_eq!(p.state, State::Active);
+
+        // Dropping loans starts a fresh idle window and releases cleanly after IDLE_MS.
+        let t_done = IDLE_MS * 22;
+        p.set_loans_active(false, t_done);
+        assert_eq!(p.next(t_done + IDLE_MS - 1), None);
+        assert_eq!(p.next(t_done + IDLE_MS), Some(Action::Release));
     }
 }

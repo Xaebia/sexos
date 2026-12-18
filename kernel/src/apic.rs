@@ -370,12 +370,24 @@ static TSC_DEADLINE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::A
 static TSC_BOOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static TSC_PER_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 static NEXT_DEADLINE_TSC: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
-static TIMER_IRQS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+// Per-core array (mirrors NEXT_DEADLINE_TSC) so timer IRQs never bounce a shared cache line.
+static TIMER_IRQS: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
 
-pub fn record_timer_irq() { TIMER_IRQS.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
-pub fn timer_irqs() -> u64 { TIMER_IRQS.load(core::sync::atomic::Ordering::Relaxed) }
+pub fn record_timer_irq() {
+    let core = if crate::core_local::INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
+        (crate::core_local::CoreLocal::get().core_id as usize).min(63)
+    } else { 0 };
+    TIMER_IRQS[core].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+pub fn timer_irqs() -> u64 {
+    TIMER_IRQS.iter().map(|c| c.load(core::sync::atomic::Ordering::Relaxed)).sum()
+}
 
-/// Wakes core 0 (the timekeeper) if its armed TSC deadline exceeds `ticks` ms from now.
+/// Protects timed-wait latency on APs when core 0 enters coalesced 250 ms idle:
+/// because self-wait expiry runs on core 0's timer tick, an AP arming a
+/// short wait (`2..16 ms`) via syscall 70 would otherwise sleep up to 250 ms.
+/// Sends `WAKE_VECTOR` only when `NEXT_DEADLINE_TSC[0] > want`, so steady-state periodic
+/// waiters (16/64 ms) send 0 extra IPIs and worst-case idle transitions are <= 4 IPI/s.
 pub fn wake_timekeeper_within(ticks: u64) {
     if !is_tsc_deadline() { return; }
     let core = if crate::core_local::INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
