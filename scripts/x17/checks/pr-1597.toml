@@ -1,0 +1,24 @@
+# PR 1597: Burlesque saves PowerPoint files that keep the deck (megawave 6 P10, slice 1).
+# `burlesque --pptx-selftest` builds a two-slide deck with a formatted text box, a filled
+# shape, a line, a picture, a table and notes, saves it as .pptx, opens it again and
+# checks nothing was lost or moved more than 1 px.
+name = "pr-1597"
+about = "Burlesque .pptx round trip on the x17: every element kind kept and in place"
+proof = "P10"
+
+[[step]]
+send = "run burlesque --pptx-selftest"
+wait = 8
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+grep = '\[burlesque\.pptx\.selftest\] ok=1 slides=2 text=1 shapes=1 lines=1 tables=1 pictures=1 notes=2 moved_px=[01] '
+within = 30
+
+[[step]]
+shot = "pr-1597-burlesque.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
