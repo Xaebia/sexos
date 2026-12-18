@@ -450,9 +450,8 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
         RECORD_SPAWN_WANTED=0;
         return true;
     }
-    let len=match result{Ok(len)=>len,Err(error)=>{sex_pdx::serial_record!("[shell.program.denied] reason=store error={}",error);if own_launch && crate::boot_windows::on_own_launch_refused(){return true}program_refused(error);return true}};
+    let len=match result{Ok(len)=>len,Err(error)=>{sex_pdx::serial_record!("[shell.program.denied] reason=store error={}",error);program_refused(error);return true}};
     if own_launch {
-        crate::boot_windows::on_own_launch_loaded();
         if let Some(allow) = live_net_override {
             PROGRAM_NETWORK = allow;
             sex_pdx::serial_record!("[shell.program.perms] live_net_override={}", allow as u8);

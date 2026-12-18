@@ -1939,13 +1939,10 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         return w::reply(r.seq, status, value);
     }
     if matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::UNLOCK | sex_pdx::home_lock::LOCK | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE) {
-        // Only Spindle, Shell, a run holding the whole filesystem, or system Tatami Settings
-        // (for SETUP / STATE / CHANGE during OOBE and Accounts/Privacy).
+        // Only Spindle, Shell or a run holding the whole filesystem.
         if let Some(k) = program {
             let b = unsafe { (*core::ptr::addr_of!(BINDINGS))[k] }.unwrap();
-            let tatami_ok = is_settings(&b)
-                && matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE);
-            if !tatami_ok && !b.args[..b.args_len].split(|c| *c == b' ').any(|t| t == b"@/") {
+            if !b.args[..b.args_len].split(|c| *c == b' ').any(|t| t == b"@/") {
                 sex_pdx::serial_record!("[files.program.denied] target={} task={} bound={} kind={} why=home_needs_whole args={}", caller, b.task, b.task, r.kind, core::str::from_utf8(&b.args[..b.args_len]).unwrap_or("?"));
                 return w::reply(r.seq, w::DENIED, 0);
             }

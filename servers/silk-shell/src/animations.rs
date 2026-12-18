@@ -13,23 +13,12 @@ pub enum Look { Full, Still, Plain }
 
 static mut LOOK: Look = Look::Full;
 static mut FRAME_METER: bool = false;
-static mut REFRESH_CHOICE: u8 = 0;
 
 pub fn look() -> Look { unsafe { LOOK } }
 /// True while windows animate.
 pub fn motion() -> bool { look() == Look::Full }
-/// Sets the configured `display.refresh_rate` choice (`0=auto`, `1=60`..`5=240`) sent via `OP_MOTION`.
-pub fn set_refresh_choice(choice: i32) {
-    unsafe { REFRESH_CHOICE = choice.clamp(0, 5) as u8; }
-}
-/// `OP_MOTION` arg2: bit 0 = plain look, bit 1 = frame-time meter HUD,
-/// bit 2 = refresh choice present, bits 8..15 = `display.refresh_rate` index.
-pub fn motion_arg2() -> u64 {
-    ((look() == Look::Plain) as u64)
-        | ((unsafe { FRAME_METER } as u64) << 1)
-        | (1u64 << 2)
-        | ((unsafe { REFRESH_CHOICE } as u64) << 8)
-}
+/// `OP_MOTION` arg2: bit 0 = plain look, bit 1 = frame-time meter HUD.
+pub fn motion_arg2() -> u64 { ((look() == Look::Plain) as u64) | ((unsafe { FRAME_METER } as u64) << 1) }
 
 /// Toggles the compositor frame-time meter HUD; returns the new state and notice.
 pub fn toggle_frame_meter() -> (bool, &'static [u8]) {
@@ -85,10 +74,9 @@ mod tests {
         assert!(in_shape(250, 100, b, 1));
         assert!(!in_shape(399, 299, b, 1));
         assert_eq!(cycle().0, Look::Still);
-        // Bit 2 always says a refresh choice rides along (0 = auto here).
-        assert!(!motion() && motion_arg2() == 1 << 2);
+        assert!(!motion() && motion_arg2() == 0);
         assert_eq!(cycle().0, Look::Plain);
-        assert_eq!(motion_arg2(), 1 | 1 << 2);
+        assert_eq!(motion_arg2(), 1);
         assert!(in_shape(100, 100, b, 1));
         assert_eq!(cycle().0, Look::Full);
         assert!(motion());

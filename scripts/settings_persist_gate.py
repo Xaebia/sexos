@@ -17,14 +17,14 @@ from install_program import install
 from quil_autosave_gate import boot
 ROOT=Path(__file__).resolve().parents[1]
 def first_start(g,q,t,s):
- """Settings opens with 8-step first-start setup on a fresh disk: keep defaults, no
- password, offline Wi-Fi, finish cleanly."""
+ """Settings opens with first-start setup on a fresh disk: keep the defaults, no
+ password, never idle."""
  g['wait'](r'\[settings.setup\] step=start',s,120);time.sleep(1)
- q.key('ret');g['wait'](r'\[settings.setup\] step=Welcome ok=1',s,120)
- # Language comes next with nothing picked: Down picks the suggested one (English).
+ # Language comes first with nothing picked: Down picks the suggested one (English).
  q.key('down');time.sleep(.2);q.key('ret');g['wait'](r'\[settings.setup\] step=Language ok=1',s,120)
- for step in ('Layout','Wifi','Zone','Account','Display','Install'):
+ for step in ('Layout','Zone','Account'):
   q.key('ret');g['wait'](rf'\[settings.setup\] step={step} ok=1',s,120)
+ q.key('down');time.sleep(.2);q.key('down');time.sleep(.2);q.key('ret');g['wait'](r'\[settings.setup\] step=Idle ok=1',s,60)
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--source-disk',required=True,type=Path);p.add_argument('--out',required=True,type=Path);p.add_argument('--resolution',default='1280x800');a=p.parse_args()
  a.out.mkdir(parents=True,exist_ok=True);disk=a.out/'nvme.img';shutil.copyfile(a.source_disk,disk)
