@@ -12,3 +12,4 @@ path = "src/main.rs"
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-bobbin = { path = "../../crates/sex-bobbin" }
 sex-satin = { path = "../../crates/sex-satin" }
+talc = { version = "5.1.1", default-features = false }

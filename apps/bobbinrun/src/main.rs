@@ -16,8 +16,7 @@
 
 extern crate alloc;
 
-use core::alloc::{GlobalAlloc, Layout};
-use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use sex_pdx::nvidia_gpu::{ring_v3 as ring, v3, GPU_PD, SWEEP_SLOT};
 use sex_satin::dispatch::{self, Slots};
 use sex_satin::push::{self, Push};
@@ -57,28 +56,25 @@ const MAX_SM_COUNT: u32 = 40;
 const QUEUE_COMPUTE: u64 = v3::ENGINE_COPY | v3::ENGINE_3D | v3::ENGINE_COMPUTE;
 const TIMEOUT_MS: u64 = 3000;
 
-// A bump heap for the compiler: one run, a few small Vecs, never freed.
-// Host measure: compiling vector_add allocates ~128 KiB in all.
+// The compiler's heap: talc (MIT) over a static 512 KiB arena (the host measure:
+// compiling vector_add allocates ~128 KiB in all). Its own arena, not the program
+// window, so the raw grow of the GPU loan below can't overlap it.
 const HEAP_BYTES: usize = 512 << 10;
-#[repr(C, align(4096))]
-struct Arena(UnsafeCell<[u8; HEAP_BYTES]>, UnsafeCell<usize>);
-// SAFETY: this program runs on one task.
-unsafe impl Sync for Arena {}
-unsafe impl GlobalAlloc for Arena {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let next = &mut *self.1.get();
-        let base = self.0.get() as usize;
-        let at = (base + *next + l.align() - 1) & !(l.align() - 1);
-        if at + l.size() > base + HEAP_BYTES {
-            return core::ptr::null_mut();
-        }
-        *next = at + l.size() - base;
-        at as *mut u8
-    }
-    unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
+static mut ARENA: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
+/// A spin lock (this program runs on one task; talc wants a RawMutex).
+struct Lock(AtomicBool);
+unsafe impl talc::lock_api::RawMutex for Lock {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const INIT: Self = Lock(AtomicBool::new(false));
+    type GuardMarker = talc::lock_api::GuardSend;
+    fn lock(&self) { while !self.try_lock() { core::hint::spin_loop(); } }
+    fn try_lock(&self) -> bool { self.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() }
+    unsafe fn unlock(&self) { self.0.store(false, Ordering::Release); }
 }
 #[global_allocator]
-static HEAP: Arena = Arena(UnsafeCell::new([0; HEAP_BYTES]), UnsafeCell::new(0));
+// SAFETY: ARENA is only ever touched through this allocator.
+static HEAP: talc::TalcLock<Lock, talc::source::Claim> =
+    talc::TalcLock::new(unsafe { talc::source::Claim::array(&raw mut ARENA) });
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {

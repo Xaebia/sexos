@@ -781,6 +781,7 @@ dependencies = [
  "sex-bobbin",
  "sex-pdx",
  "sex-satin",
+ "talc",
 ]
 
 [[package]]
