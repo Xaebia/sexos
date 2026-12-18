@@ -228,13 +228,13 @@ organ (`sex_pdx::organs::service_key`).
 | 1 | sexdisplay | 1 | Core: compositor and scanout |
 | 2 | sexdrive | 2 | Storage devices (NVMe, AHCI) |
 | 3 | silk-shell | 3 | Desktop orchestration |
-| 4 | sexinput | 4 | Senses: input |
-| 5 | sexusb | 4 | Senses: USB host |
+| 4 | sexinput | 6 | Senses: input |
+| 5 | sexusb | 6 | Senses: USB host |
 | 6 | silkbar | 1 | Core: panel, shares Display's key |
 | 7 | linen | 7 | Linen file manager surface |
 | 8 | sexstore | 11 | Storage: key/value store, shares Files' key |
 | 9 | quil | 9 | Quil editor surface |
-| 10 | sexbell | 4 | Senses: sound and attention |
+| 10 | sexbell | 6 | Senses: sound and attention |
 | 11 | sexfiles | 11 | Storage: files and the program store |
 | 12 | spindle | 12 | Spindle terminal |
 | 13 | sexnet | 13 | Network |
