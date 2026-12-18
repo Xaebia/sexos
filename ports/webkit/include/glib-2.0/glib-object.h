@@ -2,7 +2,7 @@
 #ifndef SEXOS_GLIB_OBJECT_H
 #define SEXOS_GLIB_OBJECT_H
 
-#include <glib.h>
+#include "glib.h"
 
 #ifdef __cplusplus
 extern "C" {

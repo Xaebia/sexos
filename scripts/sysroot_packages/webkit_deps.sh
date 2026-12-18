@@ -85,7 +85,7 @@ CC="$SYSROOT/bin/x86_64-sexos-clang"
 CXX="$SYSROOT/bin/x86_64-sexos-clang++"
 AR="$SYSROOT/bin/x86_64-sexos-ar"
 RANLIB="$SYSROOT/bin/x86_64-sexos-ranlib"
-WORK="$ROOT/target/sysroot-packages/webkit_deps-v1"
+WORK="${SEXOS_PKG_WORK:-$ROOT/target/sysroot-packages/webkit_deps-v1}"
 STAMP=$( { cat "$0"; cat "$SYSROOT/lib/build-stamp" 2>/dev/null || true; } | { sha256sum 2>/dev/null || shasum -a 256; })
 STAMP=${STAMP%% *}
 JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)
@@ -298,7 +298,8 @@ EOF
 build_glib_minimal() {
   local bdir="$WORK/build/glib-minimal"
   mkdir -p "$bdir" "$SYSROOT/include/glib-2.0/glib" "$SYSROOT/include/glib-2.0/gio"
-  "$CC" -O2 -fPIC -mno-red-zone -std=gnu11 -I"$ROOT/ports/webkit/include" \
+  "$CC" -O2 -fPIC -mno-red-zone -std=gnu11 -D_GNU_SOURCE \
+    -I"$ROOT/ports/webkit/include" -I"$ROOT/ports/webkit/include/glib-2.0" \
     -c "$ROOT/ports/webkit/glib_sexos_minimal.c" -o "$bdir/glib_sexos_minimal.o"
   "$AR" rcs "$SYSROOT/lib/libglib-2.0.a" "$bdir/glib_sexos_minimal.o"
   "$RANLIB" "$SYSROOT/lib/libglib-2.0.a"

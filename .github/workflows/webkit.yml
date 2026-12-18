@@ -47,14 +47,21 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: webkit
+      - name: libc++ cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/libcxx/lib
+            target/libcxx/bin
+            target/libcxx/include
+            target/libcxx/include-c
+          key: libcxx-${{ hashFiles('scripts/build_libcxx.sh', 'scripts/sexos_clang.sh') }}
       - name: sex-libc unit tests (TLS errno, pipe2, eventfd, strptime, math ABI)
         run: cargo test --locked -p sex-libc
-      - name: Build SexOS sysroot + GLib-minimal / SQLite / WebKit shim deps
+      - name: Build SexOS sysroot + GLib-minimal / WebKit shim deps
         run: |
-          SEXOS_SYSROOT_PACKAGES="glib-minimal" bash -c '
-            bash scripts/build_sysroot.sh
-            SEXOS_WEBKIT_DEPS="glib-minimal" bash scripts/sysroot_packages/webkit_deps.sh target/sexos-sysroot
-          '
+          SEXOS_SYSROOT_PACKAGES="" bash scripts/build_sysroot.sh
+          SEXOS_WEBKIT_DEPS="glib-minimal" bash scripts/sysroot_packages/webkit_deps.sh target/sexos-sysroot
       - name: Cross-compile ports/webkit against SexOS sysroot + WRPKRU scan
         run: |
           bash ports/webkit/build_webkit.sh "$RUNNER_TEMP/webkit-build"
@@ -64,6 +71,7 @@ jobs:
           done
       - name: Verify Kaleidoscope compiles for x86_64-sex-std.json & x86_64-sex-app.json
         run: |
+          export __CARGO_TESTS_ONLY_SRC_ROOT="$(python3 scripts/sex_std_source.py)"
           cargo check --locked --release --manifest-path apps/web/Cargo.toml \
             --target x86_64-sex-std.json -Z build-std=std,panic_abort
           cargo check --locked --release --manifest-path apps/web/Cargo.toml \
