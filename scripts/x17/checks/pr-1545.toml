@@ -1,0 +1,84 @@
+# PR 1545: Kernel half-size Slice 1 (loader unification, hal/dgpu via sex_pcipm,
+# ring-3 crash sentence formatting in Spindle, boot_memory/init tables).
+# Normal entry checks boot.service.rejected=0, dGPU D3cold->D0->D3cold power cycle
+# via sex_pcipm, and crashes output. Run again after `boot once nvidia` for the
+# active `sexgpu-nv` driver_held + `run nvkpin` GPU memory loan verification, and on
+# SEXOS_CRASH_PROBE builds `crash bell` + `crashes` verifies ring-3 restart formatting.
+name = "pr-1545"
+about = "boot.service.rejected=0, dGPU off/on via sex_pcipm, crashes, service restart log, and nvkpin loan"
+proof = "P3"
+
+[[step]]
+send = "hw boot.service.rejected"
+wait = 6
+expect = ['0 of 0 lines']
+forbid = ['\[boot\.service\.rejected\]', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw loader: entry.assert"
+wait = 6
+expect = ['present=true user=true']
+forbid = ['nx=true', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['\[gpu\.power\] ']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'action=on ok=0', 'action=off ok=0']
+
+[[step]]
+send = "gpu nvidia on"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'not changed']
+
+[[step]]
+sleep = 3
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['action=on ok=1|action=keep reason=driver_held']
+forbid = ['action=on ok=0', 'config_gone=1', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "gpu nvidia off"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'not changed']
+
+[[step]]
+sleep = 2
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['action=off ok=1|reason=driver_busy|action=keep reason=driver_held']
+forbid = ['action=off ok=0', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "gpu nvidia auto"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run nvkpin"
+wait = 8
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+sleep = 3
+
+[[step]]
+send = "hw nvkpin"
+wait = 6
+expect = ['\[nvkpin\] complete page=0x[0-9a-f]+ loan=out|\[nvkpin\] stopped step=open reason=(no_route|timeout)']
+forbid = ['\[nvkpin\.fatal\]', '\[nvkpin\] stopped step=(ctx_create|ring_page|status_page|grow|offer|mem_pin|bind|exec|exec_3d|word|word_3d)', 'lost=[1-9]', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw service.restarted"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
