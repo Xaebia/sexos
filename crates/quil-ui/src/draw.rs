@@ -261,6 +261,8 @@ impl App {
         let show_hits = find.len() >= 2 && self.bar.is_some();
         let i = self.tabs.active;
         let t = &self.tabs.list[i];
+        let rel_path = self.rel_path(&t.path);
+        let file_diags = self.diags.for_file(&rel_path);
         let first_line = t.ed.buf.line_of(t.top);
         let primary_line = t.ed.buf.line_start(t.ed.cursor());
         let mut sels: Vec<(usize, usize)> = t.ed.sels.iter().map(|s| (s.start(), s.end())).collect();
@@ -293,6 +295,25 @@ impl App {
                 let fg = if is_cur { pal.text } else { mix_rgb(gutter_bg, pal.text_dim, 170) };
                 for (k, chr) in label.chars().enumerate() { cell(c, mono, chr, nx + (k * cw) as i32, y + 2, (cw, ch), fg); }
             }
+            let line_num_0 = first_line.map(|n| (n + r) as u32);
+            let mut line_sev: Option<lsp::Severity> = None;
+            let mut line_msg: Option<&str> = None;
+            if let Some(ln) = line_num_0 {
+                for d in file_diags {
+                    if d.line == ln && line_sev.is_none_or(|s| d.severity < s) {
+                        line_sev = Some(d.severity);
+                        line_msg = Some(d.message.as_str());
+                    }
+                }
+            }
+            if let Some(sev) = line_sev {
+                let dc_col = match sev {
+                    lsp::Severity::Error => 0xF871_71,
+                    lsp::Severity::Warning => pal.honey,
+                    lsp::Severity::Info => 0x7DD3_FC,
+                };
+                c.round(Rect::new(l.gutter.x + 3, y + (lh as i32 - 6) / 2, 6, 6), 3, dc_col);
+            }
             in_comment = highlight::line(lang, &bytes, in_comment, &mut spans);
             let hits: Vec<usize> = if show_hits { project::matches(&bytes, &Query { needle: find.clone(), fold_case: fold, whole_word: false }) } else { Vec::new() };
             let mut dc = 0usize;
@@ -311,7 +332,26 @@ impl App {
                 if dc + width > left && dc < left + text_cols {
                     let x = l.text.x + (dc.max(left) - left) as i32 * cw as i32;
                     let wpx = ((dc + width).min(left + text_cols) - dc.max(left)) as i32 * cw as i32;
+                    let diag_u = line_num_0.and_then(|ln| {
+                        let mut best: Option<lsp::Severity> = None;
+                        for d in file_diags {
+                            let s = d.character as usize;
+                            let e = (d.end_character as usize).max(s + 1);
+                            if d.line == ln && k >= s && k < e && best.is_none_or(|b| d.severity < b) {
+                                best = Some(d.severity);
+                            }
+                        }
+                        best
+                    });
                     if selected { c.fill(Rect::new(x, y, wpx, lh as i32), sel_bg); } else if hit { c.round(Rect::new(x, y + 1, wpx, lh as i32 - 2), 3, hit_bg); }
+                    if let Some(sev) = diag_u {
+                        let uc = match sev {
+                            lsp::Severity::Error => 0xF871_71,
+                            lsp::Severity::Warning => pal.honey,
+                            lsp::Severity::Info => 0x7DD3_FC,
+                        };
+                        c.fill(Rect::new(x, y + lh as i32 - 2, wpx, 2), uc);
+                    }
                     if chr != '\t' && chr != ' ' && dc >= left { cell(c, mono, chr, x, y + 2, (cw, ch), fg); }
                 }
                 dc += width;
@@ -322,6 +362,23 @@ impl App {
                 c.fill(Rect::new(l.text.x + (dc - left) as i32 * cw as i32, y, (cw / 2) as i32, lh as i32), sel_bg);
             }
             if heads.binary_search(&(line + bytes.len())).is_ok() && shown_end == end { cursors.push((dc, y)); }
+            if let (Some(sev), Some(msg)) = (line_sev, line_msg) {
+                let start_dc = dc + 3;
+                if start_dc >= left && start_dc + 6 < left + text_cols {
+                    let room = (left + text_cols).saturating_sub(start_dc);
+                    let vx = l.text.x + (start_dc - left) as i32 * cw as i32;
+                    let vcol = match sev {
+                        lsp::Severity::Error => 0xF871_71,
+                        lsp::Severity::Warning => pal.honey,
+                        lsp::Severity::Info => 0x7DD3_FC,
+                    };
+                    let tint = mix_rgb(pal.bg, vcol, 170);
+                    let hint = format!("■ {msg}");
+                    for (idx, chr) in hint.chars().take(room).enumerate() {
+                        cell(c, mono, chr, vx + (idx * cw) as i32, y + 2, (cw, ch), tint);
+                    }
+                }
+            }
             shown += 1;
             if end >= t.ed.buf.len() { break; }
             line = end + 1;
@@ -451,9 +508,11 @@ impl App {
         let lang = String::from(t.lang.name());
         let zoom = format!("{}%", ZOOMS[self.zoom].1 * 100 / ZOOMS[ZOOM_DEFAULT].1);
         let indexing = !t.ed.buf.indexed();
+        let (errs, warns) = self.diags.counts();
+        let diag_label = format!("{errs}E {warns}W");
         let mut right = bar.right() - 8;
         let mut items = Vec::new();
-        for (text, item) in [(String::from(keys_name(self.keymap)), StatusItem::Keys), (zoom, StatusItem::Zoom), (String::from("UTF-8"), StatusItem::Indent), (lang, StatusItem::Lang), (pos, StatusItem::Position)] {
+        for (text, item) in [(String::from(keys_name(self.keymap)), StatusItem::Keys), (zoom, StatusItem::Zoom), (String::from("UTF-8"), StatusItem::Indent), (lang, StatusItem::Lang), (diag_label, StatusItem::Diagnostics), (pos, StatusItem::Position)] {
             let r = ui::status_item(c, ink, &pal, bar, right, &text, self.hover == Hit::Status(item));
             items.push((r, item));
             right = r.x - 2;

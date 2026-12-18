@@ -24,6 +24,8 @@ pub struct MemHost {
     pub quit: bool,
     /// Some: the host keeps versions and autosaves; each save's (path, replaced text, auto).
     pub versions: Option<Vec<(Vec<u8>, Vec<u8>, bool)>>,
+    /// Queued non-blocking diagnostics drained by `poll_diagnostics`.
+    pub incoming_diagnostics: Vec<(Vec<u8>, Vec<quil_core::lsp::Diagnostic>)>,
 }
 
 impl MemHost {
@@ -91,4 +93,11 @@ impl Host for MemHost {
         Some(Ok(()))
     }
     fn autosave(&self) -> bool { self.versions.is_some() }
+    fn poll_diagnostics(&mut self) -> Option<Vec<(Vec<u8>, Vec<quil_core::lsp::Diagnostic>)>> {
+        if self.incoming_diagnostics.is_empty() {
+            None
+        } else {
+            Some(core::mem::take(&mut self.incoming_diagnostics))
+        }
+    }
 }

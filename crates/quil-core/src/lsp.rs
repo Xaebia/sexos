@@ -1,17 +1,57 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Bounded LSP wire framing and Quil's first native diagnostic checks.
+//! Bounded LSP wire framing, native syntax/quickfix diagnostics, LSP
+//! `publishDiagnostics` JSON parsing, `rustc`/`sexbuild` compiler diagnostic parsing,
+//! and declaration/symbol extraction for Quil.
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 pub const MAX_BODY: usize = 1 << 20;
 const MAX_HEADER: usize = 1024;
+const MAX_DIAGNOSTICS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickFix {
+    pub title: String,
+    pub line: u32,
+    pub start_col: u32,
+    pub end_col: u32,
+    pub replacement: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub line: u32,
     pub character: u32,
+    pub end_character: u32,
+    pub severity: Severity,
+    pub code: Option<String>,
+    pub source: String,
     pub message: String,
+    pub quickfixes: Vec<QuickFix>,
+}
+
+impl Diagnostic {
+    pub fn simple(line: u32, character: u32, message: impl Into<String>) -> Self {
+        Self {
+            line,
+            character,
+            end_character: character.saturating_add(1),
+            severity: Severity::Warning,
+            code: None,
+            source: "quil-syntax".to_string(),
+            message: message.into(),
+            quickfixes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,52 +62,173 @@ pub struct Symbol {
     pub character: u32,
 }
 
+/// Converts a `QuickFix` (0-based line, byte columns within that line) into a
+/// UTF-8-safe byte range `(start, end)` and replacement text for `Editor`.
+pub fn apply_quickfix(text: &str, fix: &QuickFix) -> Option<(usize, usize, String)> {
+    let mut line_start = 0usize;
+    for _ in 0..fix.line {
+        line_start = text[line_start..].find('\n').map(|n| line_start + n + 1)?;
+    }
+    let line_end = text[line_start..]
+        .find('\n')
+        .map_or(text.len(), |n| line_start + n);
+    let max_col = line_end - line_start;
+    let s_col = (fix.start_col as usize).min(max_col);
+    let e_col = (fix.end_col as usize).min(max_col);
+    if s_col > e_col {
+        return None;
+    }
+    let start = line_start + s_col;
+    let end = line_start + e_col;
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return None;
+    }
+    Some((start, end, fix.replacement.clone()))
+}
+
+const RUST_DECLS: &[(&str, u32, bool)] = &[
+    ("pub(crate) async fn ", 12, false),
+    ("pub(super) async fn ", 12, false),
+    ("pub(crate) const fn ", 12, false),
+    ("pub(crate) unsafe fn ", 12, false),
+    ("pub(crate) fn ", 12, false),
+    ("pub(super) fn ", 12, false),
+    ("pub extern \"C\" fn ", 12, true),
+    ("extern \"C\" fn ", 12, false),
+    ("pub async fn ", 12, true),
+    ("pub const fn ", 12, true),
+    ("pub unsafe fn ", 12, true),
+    ("async fn ", 12, false),
+    ("const fn ", 12, false),
+    ("unsafe fn ", 12, false),
+    ("pub fn ", 12, true),
+    ("fn ", 12, false),
+    ("pub(crate) struct ", 23, false),
+    ("pub(super) struct ", 23, false),
+    ("pub struct ", 23, true),
+    ("struct ", 23, false),
+    ("pub(crate) enum ", 10, false),
+    ("pub(super) enum ", 10, false),
+    ("pub enum ", 10, true),
+    ("enum ", 10, false),
+    ("pub(crate) trait ", 11, false),
+    ("pub trait ", 11, true),
+    ("trait ", 11, false),
+    ("pub(crate) const ", 13, false),
+    ("pub const ", 13, true),
+    ("const ", 13, false),
+    ("pub(crate) static ", 14, false),
+    ("pub static ", 14, true),
+    ("static ", 14, false),
+    ("pub(crate) type ", 26, false),
+    ("pub type ", 26, true),
+    ("type ", 26, false),
+    ("impl ", 5, false),
+    ("pub(crate) mod ", 2, false),
+    ("pub mod ", 2, true),
+    ("mod ", 2, false),
+];
+
 /// A bounded outline for Quil's bundled service. This recognizes declaration
 /// heads, not full language syntax; the client still uses LSP documentSymbol.
 pub fn symbols(text: &str, language: &str) -> Vec<Symbol> {
+    symbols_with_meta(text, language, 128)
+        .into_iter()
+        .map(|(s, _, _)| s)
+        .collect()
+}
+
+/// Like [`symbols`], also returning visibility (`is_pub`) and a concise signature snippet.
+pub fn symbols_with_meta(text: &str, language: &str, limit: usize) -> Vec<(Symbol, bool, String)> {
     let mut out = Vec::new();
     for (line, source) in text.lines().enumerate() {
-        if out.len() == 128 { break; }
+        if out.len() >= limit {
+            break;
+        }
         let head = source.trim_start();
         let column = source.len() - head.len();
-        let choices: &[(&str, u32)] = match language {
-            "rust" => &[("pub async fn ", 12), ("async fn ", 12), ("pub fn ", 12), ("fn ", 12), ("pub struct ", 23), ("struct ", 23), ("pub enum ", 10), ("enum ", 10), ("pub trait ", 11), ("trait ", 11), ("impl ", 5), ("pub mod ", 2), ("mod ", 2)],
-            "python" => &[("async def ", 12), ("def ", 12), ("class ", 5)],
-            "javascript" => &[("export async function ", 12), ("async function ", 12), ("export function ", 12), ("function ", 12), ("export class ", 5), ("class ", 5)],
-            _ => &[],
+        let matched: Option<(&str, u32, bool)> = match language {
+            "rust" => RUST_DECLS.iter().copied().find(|(p, _, _)| head.starts_with(p)),
+            "python" => [
+                ("async def ", 12, true),
+                ("def ", 12, true),
+                ("class ", 5, true),
+            ]
+            .into_iter()
+            .find(|(p, _, _)| head.starts_with(p)),
+            "javascript" => [
+                ("export async function ", 12, true),
+                ("export function ", 12, true),
+                ("async function ", 12, false),
+                ("function ", 12, false),
+                ("export class ", 5, true),
+                ("class ", 5, false),
+                ("export interface ", 11, true),
+                ("interface ", 11, false),
+                ("export type ", 26, true),
+                ("export const ", 13, true),
+            ]
+            .into_iter()
+            .find(|(p, _, _)| head.starts_with(p)),
+            _ => None,
         };
-        let Some((prefix, kind)) = choices.iter().find(|(prefix, _)| head.starts_with(prefix)) else { continue };
+        let Some((prefix, kind, is_pub)) = matched else { continue };
         let rest = &head[prefix.len()..];
-        let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').take(64).collect();
-        if name.is_empty() || !name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[0] != b'_' { continue; }
-        out.push(Symbol { name, kind: *kind, line: line as u32, character: (source[..column].encode_utf16().count() + prefix.len()) as u32 });
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(64)
+            .collect();
+        if name.is_empty()
+            || !name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[0] != b'_'
+        {
+            continue;
+        }
+        let sig_raw = head.trim_end();
+        let sig: String = sig_raw.chars().take(96).collect();
+        let character = (source[..column].encode_utf16().count() + prefix.len()) as u32;
+        out.push((
+            Symbol {
+                name,
+                kind,
+                line: line as u32,
+                character,
+            },
+            is_pub,
+            sig,
+        ));
     }
     out
 }
 
 /// Resolve one identifier to a unique declaration in the same text snapshot.
-/// This bundled helper recognizes declaration heads; it does not resolve imports,
-/// scopes, members, or names in other files.
 pub fn definition(text: &str, language: &str, cursor: usize) -> Option<Symbol> {
     let name = identifier_at(text, cursor)?;
     let mut found = None;
     for symbol in symbols(text, language).into_iter().filter(|s| s.name == name) {
-        if found.is_some() { return None; }
+        if found.is_some() {
+            return None;
+        }
         found = Some(symbol);
     }
     found
 }
 
-/// Identifier under one byte cursor. All bundled declaration recognition uses
-/// ASCII names; UTF-8 elsewhere in the document remains position-safe.
+/// Identifier under one byte cursor. UTF-8 elsewhere in the document remains position-safe.
 pub fn identifier_at(text: &str, cursor: usize) -> Option<&str> {
     let bytes = text.as_bytes();
-    if cursor > bytes.len() || !text.is_char_boundary(cursor) { return None; }
+    if cursor > bytes.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut start = cursor;
-    while start > 0 && ident(bytes[start - 1]) { start -= 1; }
+    while start > 0 && ident(bytes[start - 1]) {
+        start -= 1;
+    }
     let mut end = cursor;
-    while end < bytes.len() && ident(bytes[end]) { end += 1; }
+    while end < bytes.len() && ident(bytes[end]) {
+        end += 1;
+    }
     (start != end).then_some(&text[start..end])
 }
 
@@ -75,27 +236,48 @@ pub fn identifier_at(text: &str, cursor: usize) -> Option<&str> {
 pub fn hover(text: &str, language: &str, cursor: usize) -> Option<String> {
     let symbol = definition(text, language, cursor)?;
     let kind = match symbol.kind {
-        12 => "Function", 23 => "Struct", 10 => "Enum", 11 => "Trait",
-        2 => "Module", 5 => "Type", _ => "Declaration",
+        12 => "Function",
+        23 => "Struct",
+        10 => "Enum",
+        11 => "Trait",
+        13 => "Const",
+        14 => "Static",
+        26 => "Type",
+        2 => "Module",
+        5 => "Type",
+        _ => "Declaration",
     };
     Some(format!("{kind} {} at line {}", symbol.name, symbol.line + 1))
 }
 
-/// A small, bounded completion set for the bundled language service. The
-/// replacement start is a byte offset in the snapshot supplied by the editor.
-/// Declaration heads in the same snapshot are offered before language keywords;
-/// this does not resolve scopes, imports, or members.
+/// A small, bounded completion set for the bundled language service.
 pub fn complete(text: &str, language: &str, cursor: usize) -> (usize, Vec<String>) {
     let bytes = text.as_bytes();
-    if cursor > bytes.len() || !text.is_char_boundary(cursor) { return (cursor.min(bytes.len()), Vec::new()); }
+    if cursor > bytes.len() || !text.is_char_boundary(cursor) {
+        return (cursor.min(bytes.len()), Vec::new());
+    }
     let mut start = cursor;
-    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') { start -= 1; }
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
     let prefix = &text[start..cursor];
-    if prefix.is_empty() { return (start, Vec::new()); }
+    if prefix.is_empty() {
+        return (start, Vec::new());
+    }
     let keywords: &[&str] = match language {
-        "rust" => &["async", "await", "const", "else", "enum", "fn", "for", "if", "impl", "let", "match", "mod", "mut", "pub", "return", "self", "struct", "trait", "use", "where", "while"],
-        "python" => &["async", "await", "class", "def", "elif", "else", "except", "for", "from", "if", "import", "in", "None", "pass", "return", "self", "try", "while", "with", "yield"],
-        "javascript" => &["async", "await", "class", "const", "else", "export", "for", "from", "function", "if", "import", "let", "return", "this", "var", "while"],
+        "rust" => &[
+            "async", "await", "const", "else", "enum", "fn", "for", "if", "impl", "let", "match",
+            "mod", "mut", "pub", "return", "self", "struct", "trait", "type", "use", "where",
+            "while",
+        ],
+        "python" => &[
+            "async", "await", "class", "def", "elif", "else", "except", "for", "from", "if",
+            "import", "in", "None", "pass", "return", "self", "try", "while", "with", "yield",
+        ],
+        "javascript" => &[
+            "async", "await", "class", "const", "else", "export", "for", "from", "function", "if",
+            "import", "let", "return", "this", "var", "while",
+        ],
         _ => &[],
     };
     let mut out = Vec::new();
@@ -103,11 +285,17 @@ pub fn complete(text: &str, language: &str, cursor: usize) -> (usize, Vec<String
         if symbol.name.starts_with(prefix) && symbol.name != prefix && !out.contains(&symbol.name) {
             out.push(symbol.name);
         }
-        if out.len() == 8 { return (start, out); }
+        if out.len() == 8 {
+            return (start, out);
+        }
     }
     for &word in keywords {
-        if word.starts_with(prefix) && word != prefix && !out.iter().any(|item| item == word) { out.push(word.to_string()); }
-        if out.len() == 8 { break; }
+        if word.starts_with(prefix) && word != prefix && !out.iter().any(|item| item == word) {
+            out.push(word.to_string());
+        }
+        if out.len() == 8 {
+            break;
+        }
     }
     (start, out)
 }
@@ -115,13 +303,21 @@ pub fn complete(text: &str, language: &str, cursor: usize) -> (usize, Vec<String
 /// Convert an LSP UTF-16 position into an offset in the open UTF-8 snapshot.
 pub fn offset_at_position(text: &str, line: u64, character: u64) -> Option<usize> {
     let mut at = 0usize;
-    for _ in 0..line { at = text[at..].find('\n').map(|n| at + n + 1)?; }
+    for _ in 0..line {
+        at = text[at..].find('\n').map(|n| at + n + 1)?;
+    }
     let mut units = 0u64;
     for (delta, c) in text[at..].char_indices() {
-        if units == character { return Some(at + delta); }
-        if c == '\n' { return None; }
+        if units == character {
+            return Some(at + delta);
+        }
+        if c == '\n' {
+            return None;
+        }
         units += c.len_utf16() as u64;
-        if units > character { return None; }
+        if units > character {
+            return None;
+        }
     }
     (units == character).then_some(text.len())
 }
@@ -173,8 +369,8 @@ pub fn take_frame(input: &mut Vec<u8>) -> Result<Option<Vec<u8>>, &'static str> 
     Ok(Some(body))
 }
 
-/// Useful, deliberately limited syntax diagnostics for the bundled first server.
-/// It checks matching delimiters outside strings/comments and trailing whitespace.
+/// Native syntax diagnostics with actionable [`QuickFix`] edits for matching delimiters
+/// (outside strings/comments) and trailing whitespace.
 pub fn diagnose(text: &str, language: &str) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let mut stack: Vec<(u8, u32, u32)> = Vec::new();
@@ -185,15 +381,36 @@ pub fn diagnose(text: &str, language: &str) -> Vec<Diagnostic> {
     let mut quote = 0u8;
     let mut line_comment = false;
     let mut block_comment = false;
-    while i < bytes.len() && out.len() < 16 {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let last_line_idx = lines.len().saturating_sub(1) as u32;
+    let last_line_len = lines.last().map_or(0, |l| l.len()) as u32;
+
+    while i < bytes.len() && out.len() < MAX_DIAGNOSTICS {
         let b = bytes[i];
         let next = bytes.get(i + 1).copied().unwrap_or(0);
         if b == b'\n' {
             if i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+                let mut trim_start = col;
+                let mut back = i;
+                while back > 0 && matches!(bytes[back - 1], b' ' | b'\t') {
+                    back -= 1;
+                    trim_start = trim_start.saturating_sub(1);
+                }
                 out.push(Diagnostic {
                     line,
-                    character: col.saturating_sub(1),
+                    character: trim_start,
+                    end_character: col,
+                    severity: Severity::Warning,
+                    code: Some("trailing-ws".to_string()),
+                    source: "quil-syntax".to_string(),
                     message: "Trailing whitespace".to_string(),
+                    quickfixes: vec![QuickFix {
+                        title: "Remove trailing whitespace".to_string(),
+                        line,
+                        start_col: trim_start,
+                        end_col: col,
+                        replacement: String::new(),
+                    }],
                 });
             }
             line += 1;
@@ -270,21 +487,478 @@ pub fn diagnose(text: &str, language: &str) -> Vec<Diagnostic> {
                 out.push(Diagnostic {
                     line,
                     character: col,
+                    end_character: col.saturating_add(1),
+                    severity: Severity::Error,
+                    code: Some("unmatched-delim".to_string()),
+                    source: "quil-syntax".to_string(),
                     message: format!("Unmatched {}", b as char),
+                    quickfixes: vec![QuickFix {
+                        title: format!("Remove unmatched '{}'", b as char),
+                        line,
+                        start_col: col,
+                        end_col: col.saturating_add(1),
+                        replacement: String::new(),
+                    }],
                 });
             }
         }
         i += 1;
         col += 1;
     }
-    for (open, line, character) in stack.into_iter().rev().take(16 - out.len()) {
+    for (open, line, character) in stack
+        .into_iter()
+        .rev()
+        .take(MAX_DIAGNOSTICS.saturating_sub(out.len()))
+    {
+        let close = match open {
+            b'(' => ')',
+            b'[' => ']',
+            _ => '}',
+        };
         out.push(Diagnostic {
             line,
             character,
+            end_character: character.saturating_add(1),
+            severity: Severity::Error,
+            code: Some("unclosed-delim".to_string()),
+            source: "quil-syntax".to_string(),
             message: format!("Unclosed {}", open as char),
+            quickfixes: vec![QuickFix {
+                title: format!("Insert closing '{close}'"),
+                line: last_line_idx,
+                start_col: last_line_len,
+                end_col: last_line_len,
+                replacement: close.to_string(),
+            }],
         });
     }
     out
+}
+
+// ── Minimal bounded JSON scanner (`#![no_std]`, zero dependencies) ───────────
+
+#[derive(Clone, Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(i64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Num(n) if *n >= 0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+    fn as_arr(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0, depth: 0 }
+    }
+    fn ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+    fn parse_val(&mut self) -> Option<Json> {
+        self.ws();
+        if self.depth > 24 || self.pos >= self.bytes.len() {
+            return None;
+        }
+        match self.bytes[self.pos] {
+            b'{' => self.parse_obj(),
+            b'[' => self.parse_arr(),
+            b'"' => self.parse_str().map(Json::Str),
+            b't' if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Some(Json::Bool(true))
+            }
+            b'f' if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Some(Json::Bool(false))
+            }
+            b'n' if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Some(Json::Null)
+            }
+            b'-' | b'0'..=b'9' => self.parse_num(),
+            _ => None,
+        }
+    }
+    fn parse_obj(&mut self) -> Option<Json> {
+        self.pos += 1; // '{'
+        self.depth += 1;
+        let mut pairs = Vec::new();
+        self.ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Some(Json::Obj(pairs));
+        }
+        loop {
+            self.ws();
+            if pairs.len() > 256 {
+                return None;
+            }
+            let k = self.parse_str()?;
+            self.ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return None;
+            }
+            self.pos += 1;
+            let v = self.parse_val()?;
+            pairs.push((k, v));
+            self.ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Some(Json::Obj(pairs));
+                }
+                _ => return None,
+            }
+        }
+    }
+    fn parse_arr(&mut self) -> Option<Json> {
+        self.pos += 1; // '['
+        self.depth += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Some(Json::Arr(items));
+        }
+        loop {
+            if items.len() > 256 {
+                return None;
+            }
+            items.push(self.parse_val()?);
+            self.ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Some(Json::Arr(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+    fn parse_str(&mut self) -> Option<String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Some(out);
+            }
+            if b == b'\\' {
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'u' => {
+                        let hex = core::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?)
+                            .ok()?;
+                        self.pos += 4;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                    _ => return None,
+                }
+            } else if b < 0x80 {
+                out.push(b as char);
+            } else {
+                let start = self.pos - 1;
+                let width = match b {
+                    0xC0..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    _ => 4,
+                };
+                let end = (start + width).min(self.bytes.len());
+                if let Ok(s) = core::str::from_utf8(&self.bytes[start..end]) {
+                    out.push_str(s);
+                } else {
+                    out.push('\u{FFFD}');
+                }
+                self.pos = end;
+            }
+        }
+        None
+    }
+    fn parse_num(&mut self) -> Option<Json> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        let s = core::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        let n = s.parse::<i64>().ok()?;
+        // Skip optional fraction/exponent.
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        Some(Json::Num(n))
+    }
+}
+
+/// Parses an LSP `textDocument/publishDiagnostics` JSON-RPC body into `(relative_path, diagnostics)`.
+pub fn parse_publish_diagnostics(body: &[u8]) -> Option<(String, Vec<Diagnostic>)> {
+    if body.len() > MAX_BODY {
+        return None;
+    }
+    let root = JsonParser::new(body).parse_val()?;
+    if root.get("method")?.as_str()? != "textDocument/publishDiagnostics" {
+        return None;
+    }
+    let params = root.get("params")?;
+    let uri = params.get("uri")?.as_str()?;
+    let path = uri.strip_prefix("file://").unwrap_or(uri).to_string();
+    let arr = params.get("diagnostics")?.as_arr()?;
+    let mut diags = Vec::new();
+    for item in arr.iter().take(MAX_DIAGNOSTICS) {
+        let range = item.get("range")?;
+        let start = range.get("start")?;
+        let end = range.get("end");
+        let line = start.get("line")?.as_u64()? as u32;
+        let character = start.get("character")?.as_u64()? as u32;
+        let end_character = end
+            .and_then(|e| e.get("character"))
+            .and_then(Json::as_u64)
+            .map_or(character.saturating_add(1), |v| v as u32);
+        let severity = match item.get("severity").and_then(Json::as_u64) {
+            Some(1) => Severity::Error,
+            Some(2) => Severity::Warning,
+            _ => Severity::Info,
+        };
+        let message = item.get("message")?.as_str()?.to_string();
+        let source = item
+            .get("source")
+            .and_then(Json::as_str)
+            .unwrap_or("lsp")
+            .to_string();
+        let code = item.get("code").and_then(|c| match c {
+            Json::Str(s) => Some(s.clone()),
+            Json::Num(n) => Some(n.to_string()),
+            _ => None,
+        });
+        diags.push(Diagnostic {
+            line,
+            character,
+            end_character,
+            severity,
+            code,
+            source,
+            message,
+            quickfixes: Vec::new(),
+        });
+    }
+    Some((path, diags))
+}
+
+/// Parses `rustc --message-format=json` lines AND plain `rustc`/`sexbuild` stderr lines
+/// into `(file_path, Diagnostic)` pairs with real `MachineApplicable` quickfixes.
+pub fn parse_compiler_diagnostics(output: &str) -> Vec<(String, Diagnostic)> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = output.lines().collect();
+    let mut i = 0;
+    while i < lines.len() && out.len() < MAX_DIAGNOSTICS {
+        let line = lines[i].trim();
+        if line.starts_with('{') {
+            if let Some(parsed) = parse_rustc_json_line(line) {
+                out.push(parsed);
+            }
+            i += 1;
+            continue;
+        }
+        // Human-readable rustc/sexbuild format:
+        // error[E0425]: cannot find value `x`
+        //   --> crates/foo/src/lib.rs:12:5
+        let (sev, rest) = if let Some(r) = line.strip_prefix("error") {
+            (Severity::Error, r)
+        } else if let Some(r) = line.strip_prefix("warning") {
+            (Severity::Warning, r)
+        } else {
+            i += 1;
+            continue;
+        };
+        let (code, msg) = if let Some(after_br) = rest.strip_prefix('[') {
+            if let Some((c, m)) = after_br.split_once("]: ") {
+                (Some(c.to_string()), m.trim().to_string())
+            } else {
+                i += 1;
+                continue;
+            }
+        } else if let Some(m) = rest.strip_prefix(": ") {
+            (None, m.trim().to_string())
+        } else {
+            i += 1;
+            continue;
+        };
+        if let Some(loc_line) = lines.get(i + 1) {
+            if let Some(loc) = loc_line.trim().strip_prefix("--> ") {
+                if let Some((file, l, c)) = parse_file_line_col(loc) {
+                    out.push((
+                        file,
+                        Diagnostic {
+                            line: l.saturating_sub(1),
+                            character: c.saturating_sub(1),
+                            end_character: c,
+                            severity: sev,
+                            code,
+                            source: "rustc".to_string(),
+                            message: msg,
+                            quickfixes: Vec::new(),
+                        },
+                    ));
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_file_line_col(loc: &str) -> Option<(String, u32, u32)> {
+    let mut parts = loc.rsplitn(3, ':');
+    let col: u32 = parts.next()?.parse().ok()?;
+    let line: u32 = parts.next()?.parse().ok()?;
+    let file = parts.next()?.to_string();
+    Some((file, line, col))
+}
+
+fn parse_rustc_json_line(line: &str) -> Option<(String, Diagnostic)> {
+    let root = JsonParser::new(line.as_bytes()).parse_val()?;
+    if root.get("reason")?.as_str()? != "compiler-message" {
+        return None;
+    }
+    let msg_obj = root.get("message")?;
+    let level = msg_obj.get("level")?.as_str()?;
+    let severity = match level {
+        "error" => Severity::Error,
+        "warning" => Severity::Warning,
+        _ => Severity::Info,
+    };
+    let message = msg_obj.get("message")?.as_str()?.to_string();
+    let code = msg_obj
+        .get("code")
+        .and_then(|c| c.get("code"))
+        .and_then(Json::as_str)
+        .map(ToString::to_string);
+    let spans = msg_obj.get("spans")?.as_arr()?;
+    let primary = spans
+        .iter()
+        .find(|s| s.get("is_primary") == Some(&Json::Bool(true)))
+        .or_else(|| spans.first())?;
+    let file = primary.get("file_name")?.as_str()?.to_string();
+    let l1 = primary.get("line_start")?.as_u64()? as u32;
+    let c1 = primary.get("column_start")?.as_u64()? as u32;
+    let c2 = primary.get("column_end").and_then(Json::as_u64).map_or(c1 + 1, |v| v as u32);
+    let mut quickfixes = Vec::new();
+    if let Some(children) = msg_obj.get("children").and_then(Json::as_arr) {
+        for ch in children {
+            let child_msg = ch.get("message").and_then(Json::as_str).unwrap_or("Apply fix");
+            if let Some(cspans) = ch.get("spans").and_then(Json::as_arr) {
+                for sp in cspans {
+                    let applicable = sp.get("suggestion_applicability").and_then(Json::as_str);
+                    if let (Some(rep), Some("MachineApplicable")) = (
+                        sp.get("suggested_replacement").and_then(Json::as_str),
+                        applicable,
+                    ) {
+                        if let (Some(sl), Some(sc), Some(ec)) = (
+                            sp.get("line_start").and_then(Json::as_u64),
+                            sp.get("column_start").and_then(Json::as_u64),
+                            sp.get("column_end").and_then(Json::as_u64),
+                        ) {
+                            quickfixes.push(QuickFix {
+                                title: child_msg.to_string(),
+                                line: (sl as u32).saturating_sub(1),
+                                start_col: (sc as u32).saturating_sub(1),
+                                end_col: (ec as u32).saturating_sub(1),
+                                replacement: rep.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some((
+        file,
+        Diagnostic {
+            line: l1.saturating_sub(1),
+            character: c1.saturating_sub(1),
+            end_character: c2.saturating_sub(1).max(c1),
+            severity,
+            code,
+            source: "rustc".to_string(),
+            message,
+            quickfixes,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -311,13 +985,48 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_ignore_strings_and_comments() {
-        let issues = diagnose("fn main() { // }\n println!(\"}\");\n", "rust");
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].message, "Unclosed {");
-        assert_eq!(issues[0].line, 0);
+    fn diagnostics_ignore_strings_and_comments_and_offer_quickfixes() {
+        let src = "fn main() { // }\n println!(\"}\");  \n";
+        let issues = diagnose(src, "rust");
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].message, "Trailing whitespace");
+        assert_eq!(issues[0].severity, Severity::Warning);
+        let (s, e, rep) = apply_quickfix(src, &issues[0].quickfixes[0]).unwrap();
+        assert_eq!(&src[s..e], "  ");
+        assert_eq!(rep, "");
+        assert_eq!(issues[1].message, "Unclosed {");
+        assert_eq!(issues[1].severity, Severity::Error);
+        assert_eq!(issues[1].quickfixes[0].replacement, "}");
         assert_eq!(diagnose("print('ok')\n", "python"), Vec::new());
         assert_eq!(diagnose("let x = [1, 2];\n", "javascript"), Vec::new());
+    }
+
+    #[test]
+    fn parses_lsp_publish_diagnostics_and_rustc_json_and_text() {
+        let lsp_msg = br#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file://src/lib.rs","diagnostics":[{"range":{"start":{"line":3,"character":4},"end":{"line":3,"character":9}},"severity":1,"code":"E0425","source":"rust-analyzer","message":"cannot find value `foo`"}]}}"#;
+        let (path, diags) = parse_publish_diagnostics(lsp_msg).unwrap();
+        assert_eq!(path, "src/lib.rs");
+        assert_eq!(diags[0].line, 3);
+        assert_eq!(diags[0].character, 4);
+        assert_eq!(diags[0].end_character, 9);
+        assert_eq!(diags[0].severity, Severity::Error);
+        assert_eq!(diags[0].code.as_deref(), Some("E0425"));
+
+        let rustc_json = r#"{"reason":"compiler-message","message":{"level":"warning","message":"variable does not need to be mutable","code":{"code":"unused_mut"},"spans":[{"file_name":"crates/demo/src/main.rs","line_start":2,"column_start":9,"column_end":13,"is_primary":true}],"children":[{"message":"remove this `mut`","spans":[{"file_name":"crates/demo/src/main.rs","line_start":2,"column_start":9,"column_end":13,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}]}]}}"#;
+        let parsed = parse_compiler_diagnostics(rustc_json);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "crates/demo/src/main.rs");
+        assert_eq!(parsed[0].1.severity, Severity::Warning);
+        assert_eq!(parsed[0].1.line, 1);
+        assert_eq!(parsed[0].1.quickfixes[0].title, "remove this `mut`");
+
+        let text = "error[E0308]: mismatched types\n  --> apps/git/src/main.rs:10:7\n";
+        let tparsed = parse_compiler_diagnostics(text);
+        assert_eq!(tparsed.len(), 1);
+        assert_eq!(tparsed[0].0, "apps/git/src/main.rs");
+        assert_eq!(tparsed[0].1.line, 9);
+        assert_eq!(tparsed[0].1.character, 6);
+        assert_eq!(tparsed[0].1.code.as_deref(), Some("E0308"));
     }
 
     #[test]
@@ -327,7 +1036,7 @@ mod tests {
         let (start, items) = complete(text, "rust", at);
         assert_eq!(&text[start..at], "ret");
         assert_eq!(items, ["return"]);
-        assert_eq!(offset_at_position(text, 0, 4), None); // inside surrogate pair
+        assert_eq!(offset_at_position(text, 0, 4), None);
         assert!(complete(text, "rust", text.len() + 1).1.is_empty());
     }
 
@@ -348,8 +1057,20 @@ mod tests {
 
     #[test]
     fn outline_bounds_and_recognizes_declaration_heads() {
-        assert_eq!(symbols("// fn fake() {}\npub fn real() {}\nstruct Thing;\n", "rust").iter().map(|s| (&*s.name, s.line, s.kind)).collect::<Vec<_>>(), [("real", 1, 12), ("Thing", 2, 23)]);
-        assert_eq!(symbols("  async def fetch():\n    pass\nclass Client:\n", "python").iter().map(|s| (&*s.name, s.character)).collect::<Vec<_>>(), [("fetch", 12), ("Client", 6)]);
+        assert_eq!(
+            symbols("// fn fake() {}\npub fn real() {}\npub(crate) struct Thing;\npub const MAX_N: usize = 4;\n", "rust")
+                .iter()
+                .map(|s| (&*s.name, s.line, s.kind))
+                .collect::<Vec<_>>(),
+            [("real", 1, 12), ("Thing", 2, 23), ("MAX_N", 3, 13)]
+        );
+        assert_eq!(
+            symbols("  async def fetch():\n    pass\nclass Client:\n", "python")
+                .iter()
+                .map(|s| (&*s.name, s.character))
+                .collect::<Vec<_>>(),
+            [("fetch", 12), ("Client", 6)]
+        );
         assert_eq!(symbols("export function go() {}\n", "javascript")[0].name, "go");
         assert!(symbols("fn x() {}\n".repeat(140).as_str(), "rust").len() == 128);
     }

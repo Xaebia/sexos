@@ -801,3 +801,81 @@ fn kde_keys_are_kates() {
     assert_eq!(crate::keymap::describe(Keys::binding(Keymap::Kde, Command::Palette).unwrap()), "Ctrl+Alt+I");
     assert_eq!(crate::keymap::describe(Press::key(Named::F(3), false, true, false)), "Shift+F3");
 }
+
+#[test]
+fn gitignore_and_zero_alloc_case_insensitive_search_work() {
+    let mut fs = MemFs::default();
+    fs.files.insert(b"ws/.gitignore".to_vec(), b"# logs\n*.log\n!keep.log\nbuild/\n".to_vec());
+    fs.files.insert(b"ws/src/main.rs".to_vec(), b"pub fn HelloWorld() {}\nfn hello() {}\n".to_vec());
+    fs.files.insert(b"ws/debug.log".to_vec(), b"helloworld\n".to_vec());
+    fs.files.insert(b"ws/keep.log".to_vec(), b"HelloWorld\n".to_vec());
+    fs.files.insert(b"ws/build/gen.rs".to_vec(), b"HelloWorld\n".to_vec());
+
+    let files: Vec<Vec<u8>> = project::walk(&mut fs, b"ws", 100).into_iter().map(|(p, _)| p).collect();
+    assert!(files.contains(&b"src/main.rs".to_vec()));
+    assert!(files.contains(&b"keep.log".to_vec()));
+    assert!(!files.contains(&b"debug.log".to_vec()));
+    assert!(!files.contains(&b"build/gen.rs".to_vec()));
+
+    let q = Query { needle: b"helloworld".to_vec(), fold_case: true, whole_word: true };
+    let (hits, read) = project::search_filtered(&mut fs, b"ws", &q, Some(b"*.rs"), 50);
+    assert_eq!(read, 1);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, b"src/main.rs");
+    assert_eq!(hits[0].line, 0);
+
+    let overlap = project::matches(b"aAaAa", &Query { needle: b"aa".to_vec(), fold_case: true, whole_word: false });
+    assert_eq!(overlap, [0, 2]);
+}
+
+#[test]
+fn workspace_symbol_index_ranks_and_updates_incrementally() {
+    use crate::index::{DiagnosticsStore, WorkspaceIndex};
+    use crate::lsp::{Diagnostic, Severity};
+
+    let mut fs = MemFs::default();
+    fs.files.insert(b"repo/crates/alpha/src/lib.rs".to_vec(), b"pub fn shared_helper() {}\npub struct AlphaCtx {}\n".to_vec());
+    fs.files.insert(b"repo/crates/beta/src/lib.rs".to_vec(), b"fn shared_helper() {}\npub const BETA_CAP: usize = 8;\n".to_vec());
+    fs.files.insert(b"repo/crates/alpha/src/util.rs".to_vec(), b"pub(crate) fn alpha_util() {}\n".to_vec());
+
+    let mut idx = WorkspaceIndex::new();
+    assert_eq!(idx.index_workspace(&mut fs, b"repo", 100), 3);
+    assert_eq!(idx.symbol_count(), 5);
+
+    // Same-file > same-crate > pub > other.
+    let defs = idx.resolve_definition("shared_helper", b"crates/beta/src/lib.rs");
+    assert_eq!(defs[0].path, b"crates/beta/src/lib.rs");
+    assert_eq!(defs[1].path, b"crates/alpha/src/lib.rs");
+
+    let q = idx.query("BETA_CAP", 10);
+    assert_eq!(q[0].name, "BETA_CAP");
+    assert_eq!(q[0].kind, 13);
+
+    // Incremental update replaces symbols without re-walking.
+    idx.update_file(b"crates/beta/src/lib.rs", "pub fn renamed_fn() {}\n");
+    assert!(idx.resolve_definition("BETA_CAP", b"").is_empty());
+    assert_eq!(idx.query("renamed_fn", 5)[0].path, b"crates/beta/src/lib.rs");
+    idx.remove_file(b"crates/alpha/src/util.rs");
+    assert!(idx.query("alpha_util", 5).is_empty());
+
+    // Diagnostics store isolates sources and wraps step() across files.
+    let mut store = DiagnosticsStore::new();
+    store.replace_source(b"a.rs", "quil-syntax", vec![Diagnostic::simple(2, 0, "ws")]);
+    store.replace_source(
+        b"a.rs",
+        "rustc",
+        vec![Diagnostic { line: 1, character: 0, end_character: 2, severity: Severity::Error, code: Some("E0425".into()), source: "rustc".into(), message: "missing".into(), quickfixes: vec![] }],
+    );
+    store.replace_source(
+        b"b.rs",
+        "rustc",
+        vec![Diagnostic { line: 0, character: 0, end_character: 1, severity: Severity::Warning, code: None, source: "rustc".into(), message: "warn".into(), quickfixes: vec![] }],
+    );
+    assert_eq!(store.counts(), (1, 2));
+    store.clear_source("quil-syntax");
+    assert_eq!(store.counts(), (1, 1));
+    let next = store.step(b"a.rs", 1, true).unwrap();
+    assert_eq!(next.0, b"b.rs");
+    let wrap = store.step(b"b.rs", 0, true).unwrap();
+    assert_eq!(wrap.0, b"a.rs");
+}

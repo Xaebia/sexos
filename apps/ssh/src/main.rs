@@ -10,12 +10,16 @@
 //! In a Spindle pane (`ssh USER@HOST` typed there) the remote shell gets a real PTY:
 //! `xterm-256color` at the pane's size, keys sent as they are typed (Ctrl+C included,
 //! for the remote side), and every resize of the pane passed on.
+use sex_ssh::known_hosts::{check_host_key, HostKeyCheck, StrictHostKeyMode};
+use sex_ssh::ssh_agent::{AllowAllCollar, KeyConstraint, SshAgent};
 use sex_ssh::{keys::Ed25519, Auth, Client, Event, Run};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
+use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sex_std as _;
 
@@ -48,20 +52,51 @@ fn getrandom(out: &mut [u8]) {
     }
 }
 
-fn usage() -> ! { println!("usage: ssh [-p PORT] [-i KEY] [--password] USER@HOST [COMMAND]"); std::process::exit(2) }
+fn usage() -> ! {
+    println!("usage: ssh [-p PORT] [-i KEY] [-o StrictHostKeyChecking=yes|accept-new] [-o UserKnownHostsFile=PATH] [--strict-host-key] [--known-hosts PATH] [-A|--agent] [--password] [--] USER@HOST [COMMAND]");
+    std::process::exit(2)
+}
+fn finish_early(code: i32) -> ! { let _ = std::io::stdout().flush(); std::process::exit(code) }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut port, mut key_file, mut password, mut target, mut command) = (22u16, "id_ed25519".to_string(), false, None, Vec::new());
+    let mut known_hosts_file = "known_hosts".to_string();
+    let mut host_key_mode = StrictHostKeyMode::AcceptNew;
+    let mut use_agent = false;
+    let mut after_sep = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
-        match a.as_str() {
-            "-p" if target.is_none() => port = it.next().and_then(|p| p.parse().ok()).unwrap_or_else(|| usage()),
-            "-i" if target.is_none() => key_file = it.next().unwrap_or_else(|| usage()),
-            "--password" if target.is_none() => password = true,
-            _ if target.is_none() => target = Some(a),
-            _ => command.push(a),
+        if !after_sep && target.is_none() {
+            match a.as_str() {
+                "--" => { after_sep = true; continue; }
+                "-p" => { port = it.next().and_then(|p| p.parse().ok()).unwrap_or_else(|| usage()); continue; }
+                "-i" => { key_file = it.next().unwrap_or_else(|| usage()); continue; }
+                "--known-hosts" => { known_hosts_file = it.next().unwrap_or_else(|| usage()); continue; }
+                "--strict-host-key" => { host_key_mode = StrictHostKeyMode::Strict; continue; }
+                "-A" | "--agent" => { use_agent = true; continue; }
+                "--password" => { password = true; continue; }
+                "-o" => {
+                    let opt = it.next().unwrap_or_else(|| usage());
+                    if let Some(val) = opt.strip_prefix("StrictHostKeyChecking=") {
+                        host_key_mode = match val.to_ascii_lowercase().as_str() {
+                            "yes" | "true" => StrictHostKeyMode::Strict,
+                            "accept-new" => StrictHostKeyMode::AcceptNew,
+                            _ => { println!("ssh: unsupported StrictHostKeyChecking={val}"); std::process::exit(2); }
+                        };
+                    } else if let Some(val) = opt.strip_prefix("UserKnownHostsFile=") {
+                        known_hosts_file = val.to_string();
+                    } else {
+                        println!("ssh: unsupported option -o {opt}");
+                        std::process::exit(2);
+                    }
+                    continue;
+                }
+                s if s.starts_with('-') => usage(),
+                _ => {}
+            }
         }
+        if target.is_none() { target = Some(a); } else { command.push(a); }
     }
     let Some(target) = target else { usage() };
     let Some((user, host)) = target.split_once('@') else { usage() };
@@ -83,7 +118,32 @@ fn main() {
         }
     };
     record(&format!("[ssh.key] {}", key.authorized_line()));
-    let mut auth = vec![Auth::Ed25519(key)];
+    let mut auth = if use_agent {
+        // Load key material into a real RFC draft-miller-ssh-agent store with a bounded
+        // 1-hour lifetime so `Client` only sees the public blob and wire signer callback.
+        let started = Instant::now();
+        let mut agent = SshAgent::new();
+        let now = started.elapsed().as_secs();
+        let add_msg = key.to_agent_add_msg(vec![KeyConstraint::LifetimeSecs(3600)]);
+        let mut consent = AllowAllCollar;
+        if agent.handle_message(add_msg, now, &mut consent) != sex_ssh::ssh_agent::AgentReply::Success {
+            println!("ssh: failed to load identity into ssh-agent");
+            finish_early(1);
+        }
+        let pub_blob = key.public_blob();
+        drop(key);
+        let shared = Rc::new(RefCell::new(agent));
+        let blob_for_sign = pub_blob.clone();
+        vec![Auth::Agent {
+            public_blob: pub_blob,
+            sign: Box::new(move |data: &[u8]| {
+                let ts = started.elapsed().as_secs();
+                shared.borrow_mut().sign_wire(&blob_for_sign, data, ts, &mut AllowAllCollar)
+            }),
+        }]
+    } else {
+        vec![Auth::Ed25519(key)]
+    };
     if password {
         println!("Password for {user}@{host}:");
         let echo = sex_std::terminal::set_echo(false);
@@ -149,25 +209,46 @@ fn main() {
         }
         while let Some(e) = c.event() {
             match e {
-                Event::HostKey { algorithm, fingerprint, .. } => {
-                    let name = if port == 22 { host.to_string() } else { format!("[{host}]:{port}") };
-                    let line = format!("{name} {algorithm} {fingerprint}");
-                    let known = std::fs::read_to_string("known_hosts").unwrap_or_default();
-                    match known.lines().find(|l| l.split(' ').next() == Some(&name)) {
-                        Some(l) if l == line => {}
-                        Some(_) => {
-                            println!("ssh: the host key of {name} CHANGED (now {fingerprint}). Refusing; remove its line from known_hosts if you expected this.");
+                Event::HostKey { algorithm, blob, fingerprint } => {
+                    let name = sex_ssh::known_hosts::format_host_name(host, port);
+                    let known = std::fs::read_to_string(&known_hosts_file).unwrap_or_default();
+                    match check_host_key(&known, host, port, &algorithm, &blob, host_key_mode) {
+                        HostKeyCheck::Trusted => {}
+                        HostKeyCheck::AcceptedNew { entry } => {
+                            println!("New host {name}, {algorithm} key {fingerprint}: remembered.");
+                            let sep = if known.is_empty() || known.ends_with('\n') { "" } else { "\n" };
+                            let _ = std::fs::write(&known_hosts_file, format!("{known}{sep}{entry}\n"));
+                        }
+                        HostKeyCheck::Mismatch { expected_alg, expected_fingerprint, presented_alg, presented_fingerprint, .. } => {
+                            println!("ssh: the host key of {name} CHANGED (expected {expected_alg} {expected_fingerprint}, got {presented_alg} {presented_fingerprint}). Refusing.");
                             record("[ssh.failed] host key changed");
                             c.reject_host_key();
                             let _ = sock.write_all(&c.output());
                             finish(1);
                         }
-                        None => {
-                            println!("New host {name}, {algorithm} key {fingerprint}: remembered.");
-                            let _ = std::fs::write("known_hosts", format!("{known}{line}\n"));
+                        HostKeyCheck::Revoked { fingerprint, .. } => {
+                            println!("ssh: the host key of {name} ({fingerprint}) is REVOKED. Refusing.");
+                            record("[ssh.failed] host key revoked");
+                            c.reject_host_key();
+                            let _ = sock.write_all(&c.output());
+                            finish(1);
+                        }
+                        HostKeyCheck::Unknown { fingerprint, .. } => {
+                            println!("ssh: unknown host {name} ({algorithm} {fingerprint}) refused under StrictHostKeyChecking=yes.");
+                            record("[ssh.failed] host key unknown");
+                            c.reject_host_key();
+                            let _ = sock.write_all(&c.output());
+                            finish(1);
+                        }
+                        HostKeyCheck::Malformed { line, .. } => {
+                            println!("ssh: malformed host key or known_hosts entry at line {line} for {name}. Refusing.");
+                            record("[ssh.failed] host key malformed");
+                            c.reject_host_key();
+                            let _ = sock.write_all(&c.output());
+                            finish(1);
                         }
                     }
-                    record(&format!("[ssh.host] {line}"));
+                    record(&format!("[ssh.host] {name} {algorithm} {fingerprint}"));
                     if c.accept_host_key().is_err() { finish(1); }
                 }
                 Event::Banner(b) => print!("{b}"),

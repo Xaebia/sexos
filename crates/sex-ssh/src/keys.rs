@@ -18,7 +18,9 @@ pub fn verify_host(algorithm: &str, blob: &[u8], sig: &[u8], h: &[u8]) -> Result
     match algorithm {
         "ssh-ed25519" => {
             if key_type != b"ssh-ed25519" { return Err(bad); }
-            let pk = ed25519_compact::PublicKey::from_slice(k.string()?).map_err(|_| bad)?;
+            let pk_bytes = k.string()?;
+            if !k.rest().is_empty() || !s.rest().is_empty() { return Err(bad); }
+            let pk = ed25519_compact::PublicKey::from_slice(pk_bytes).map_err(|_| bad)?;
             let sig = ed25519_compact::Signature::from_slice(sig).map_err(|_| bad)?;
             pk.verify(h, &sig).map_err(|_| bad)
         }
@@ -118,6 +120,17 @@ impl Ed25519 {
         out
     }
     pub fn public_blob(&self) -> Vec<u8> { let mut w = Writer::new(); w.string(b"ssh-ed25519").string(&self.key.pk[..]); w.finish() }
+    /// Encodes this key into an `SSH_AGENTC_ADD_IDENTITY` / `ADD_ID_CONSTRAINED` message
+    /// so callers can delegate signing to [`crate::ssh_agent::SshAgent`].
+    pub fn to_agent_add_msg(&self, constraints: alloc::vec::Vec<crate::ssh_agent::KeyConstraint>) -> crate::ssh_agent::AgentMsg {
+        crate::ssh_agent::AgentMsg::AddIdentity {
+            key_type: String::from("ssh-ed25519"),
+            public_key: self.key.pk[..].to_vec(),
+            secret_key: self.key.sk[..].to_vec(),
+            comment: self.comment.clone(),
+            constraints,
+        }
+    }
     /// The line for a server's authorized_keys.
     pub fn authorized_line(&self) -> String { let mut s = String::from("ssh-ed25519 "); s.push_str(&base64(&self.public_blob())); s }
     pub fn sign(&self, data: &[u8]) -> Vec<u8> {
