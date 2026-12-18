@@ -36,6 +36,7 @@ pub const fn provider_slot(index: usize) -> u64 {
         Some(slot) => slot as u64,
         None => panic!("no such program row"),
     }
+}
 /// First filesystem sector: past the fixed DiskFS area and the program store.
 pub const BASE_LBA: u64 = 131072;
 /// A disk smaller than this has no filesystem.
