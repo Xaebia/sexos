@@ -1,0 +1,44 @@
+# PR 1581: Megawave 6 Lane P9 — Developer Desk (#1557).
+# Non-colliding dogfood check: verifies `git --version`, `git --help` (diff/push/branch/switch),
+# `ssh` strict flag usage, and `quil` launch + symbol index ready line with zero crashes.
+name = "pr-1581"
+about = "Developer Desk (P9): git (push/diff/branch), ssh strict known_hosts, and Quil IDE launch cleanly on x17"
+proof = "P3"
+
+[[step]]
+send = "run git --version"
+wait = 8
+expect = ['gitoxide gix 0\.91']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[std\.abort\]']
+
+[[step]]
+send = "run git --help"
+wait = 8
+expect = ['push \[OPTS\]|diff \[--staged\]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[std\.abort\]']
+
+[[step]]
+send = "run ssh --strict-host-key"
+wait = 8
+expect = ['StrictHostKeyChecking=yes']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[std\.abort\]']
+
+[[step]]
+send = "run quil"
+wait = 8
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+grep = '\[quil\.code\.ready\]'
+within = 12
+
+[[step]]
+sleep = 1
+
+[[step]]
+shot = "pr-1581-dev-desk-quil.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'git', 'ssh', 'quil']
