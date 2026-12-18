@@ -28,6 +28,15 @@ pub const PROGRAM_INDEX_BASE: usize = SERVICE_INDEX_BASE + SERVICE_CLIENTS.len()
 pub const GPU_FIRMWARE: u8 = 60;
 pub const GPU_FIRMWARE_HEAD: usize = 8;
 pub const GPU_FIRMWARE_MAX: usize = 128 * 1024;
+/// The provider slot for client `index` in Files' table: Spindles (and browsers) at
+/// `PROVIDER_SLOT_BASE + index`, program rows at their `program_pool` slot.
+pub const fn provider_slot(index: usize) -> u64 {
+    if index < PROGRAM_INDEX_BASE { return PROVIDER_SLOT_BASE + index as u64; }
+    match crate::program_pool::slot(crate::program_pool::Holder::Files, crate::program_pool::Grant::Provider, index - PROGRAM_INDEX_BASE) {
+        Some(slot) => slot as u64,
+        None => panic!("no such program row"),
+    }
+}
 /// First filesystem sector: past the fixed DiskFS area and the program store.
 pub const BASE_LBA: u64 = 131072;
 /// A disk smaller than this has no filesystem.

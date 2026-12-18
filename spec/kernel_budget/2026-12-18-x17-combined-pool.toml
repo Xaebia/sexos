@@ -1,0 +1,2 @@
+change = 10
+reason = "x17 image tree only: the program pool's per-holder lifecycle slot lookup (5 lines) on top of the combined rollup and RTX tree, which had 6 lines of room."

@@ -41,7 +41,7 @@ def wiring(source):
              'BITMAP_STORES.initialize_once(binding)']
     indices=[body.index(value)for value in ordered]
     if indices!=sorted(indices):raise ValueError('held query/registration/binding/initialization order changed')
-    require(load,'for slot in sex_pdx::app_lifecycle::SLOTS','held slot inventory')
+    require(load,'for slot in sex_pdx::program_rows::DISPLAY_SLOTS','held slot inventory')
     require(load,'slot, target_pd:c.target_pd, task_id:c.task_id, surface_id:c.surface_id, coordinator_pd:c.coordinator_pd','held registry tuple')
     require(load,'if sex_pdx::app_catalog::by_surface(c.target_pd,c.surface_id).is_some_and(|row|row.app==sex_pdx::app_catalog::App::Browser)','exact Browser source association')
     require(load,'assert!(unsafe { BITMAP_STORES.initialize_once(binding) },"display bitmap startup installed once");','startup installation failure fence')

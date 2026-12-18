@@ -728,7 +728,10 @@ pub extern "C" fn _start() -> ! {
                 // A burst a turn into the stack (WIFI_BURST frames, then one ACK for
                 // them all rather than one per frame: each ACK costs the air a
                 // contention round), the rest wait in the link's queue.
-                let rx_progressed=w.link_receive(sex_pdx::get_ticks(),|frame|engine.can_receive()&&engine.submit_frame(frame).is_ok());
+                // One clock read for the turn: each read is a syscall, and an idle
+                // link's turn is mostly these. Nothing in the turn blocks.
+                let now=sex_pdx::get_ticks();
+                let rx_progressed=w.link_receive(now,|frame|engine.can_receive()&&engine.submit_frame(frame).is_ok());
                 if rx_progressed {
                     progressed=true;
                     if wifi_irq.received()==irq_wait::Verdict::Silent {
@@ -737,11 +740,11 @@ pub extern "C" fn _start() -> ! {
                         sex_pdx::serial_record!("[sexnet.wifi.irq.silent] missed={} wakes=0 fallback_ticks={}",irq_wait::SILENT_LIMIT,irq_wait::WIFI_IDLE_TICKS);
                     }
                 }
-                engine.advance(sex_pdx::get_ticks());
-                web.pump(unsafe{&mut *(engine as *mut sex_net::Engine<'static>)},sex_pdx::get_ticks());
+                engine.advance(now);
+                web.pump(unsafe{&mut *(engine as *mut sex_net::Engine<'static>)},now);
                 let duplex=outbound.is_duplex();
-                outbound.advance(sex_pdx::get_ticks(),&mut ClientWire(Some(&mut *engine),duplex));
-                dns.advance(sex_pdx::get_ticks(),&mut DnsWire(Some(&mut *engine)));
+                outbound.advance(now,&mut ClientWire(Some(&mut *engine),duplex));
+                dns.advance(now,&mut DnsWire(Some(&mut *engine)));
                 if engine.failure().is_some(){pending_packet=None;}
                 else if pending_packet.is_none(){pending_packet=engine.take_frame();}
                 if pending_packet.as_ref().is_some_and(|f|!packet_owned_live(f,&outbound,&dns,network_config.as_ref())){pending_packet=None;}
@@ -871,7 +874,7 @@ pub extern "C" fn _start() -> ! {
             match sex_pdx::pdx_try_listen_raw(0) {
                 // Yield after each message, as on master: the caller often waits on
                 // a reply or a peer that needs the core.
-                Some(req) => { sex_pdx::sys_yield(); req },
+                Some(req) => { if wifi_transport{wifi::note_message(req.caller_pd);} sex_pdx::sys_yield(); req },
                 None => {
                     // A full burst with frames still waiting: straight back to the
                     // ring (try-listen already yielded once), no 2-tick stall.
