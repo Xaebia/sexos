@@ -1,0 +1,31 @@
+# Zebra (our LLM engine) on the RTX 3070 through Satin + Bobbin: the same greedy reply
+# on the CPU (float reference: --exact) and on the GPU. Needs the NVIDIA entry
+# (`boot once nvidia`), the GPU service up, and a Q4_K_M Llama-family GGUF at MODEL
+# (Llama-3.2-1B-Instruct-Q4_K_M: `zebra pull http://MAC:PORT/... /models/llama-1b.gguf`).
+name = "pr-zebra-gpu"
+about = "zebra run on the GPU gives the CPU's greedy reply"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "run zebra run /models/llama-1b.gguf -p \"The capital of France is\" -n 24 --temp 0 --exact --cpu"
+wait = 120
+
+[[step]]
+send = "run zebra run /models/llama-1b.gguf -p \"The capital of France is\" -n 24 --temp 0 --exact"
+wait = 180
+
+[[step]]
+send = "hw zebra.gpu"
+wait = 6
+expect = ['\[zebra\.gpu\] loaded layers=16']
+forbid = ['\[zebra\.gpu\] fail', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
