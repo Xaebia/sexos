@@ -1895,6 +1895,10 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
                 || raw.starts_with(b"rollback\0")
                 || raw.starts_with(crate::updater::ONCE)
                 || raw.starts_with(crate::updater::ESP_FIRMWARE)
+                || raw == b"confirm"
+                || raw.starts_with(crate::updater::CONFIRM)
+                || raw == b"decline"
+                || raw.starts_with(crate::updater::DECLINE)
             {
                 return w::reply(r.seq, w::DENIED, 0);
             }

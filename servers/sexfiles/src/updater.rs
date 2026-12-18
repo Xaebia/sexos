@@ -177,8 +177,11 @@ static DISK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0)
 /// Files tried the data disk (`fs_service::bring_up`).
 pub fn disk_readable(ok: bool) { core::hint::black_box(&READS_MARK); DISK.store(if ok { 1 } else { 2 }, core::sync::atomic::Ordering::Relaxed); }
 
-/// The desktop works: once per run. A trial passes only once the data disk is known to
-/// mount; a system that cannot read it fails its trial, so the next start goes back.
+/// The desktop works: once per run. A trial passes only once BOTH the data disk
+/// (`/store` `sexfs`) is mounted readable AND desktop/Tether confirmation arrives
+/// (Spindle's first request or Tether's explicit `CONFIRM` call). A system that cannot
+/// read `/store` fails its trial, so the next start goes back. If Tether never starts
+/// on a non-trial, upgraded, or fallback boot, no attempts are consumed.
 pub fn on_healthy() {
     static mut DONE: bool = false;
     if unsafe { DONE } { return; }
@@ -190,6 +193,28 @@ pub fn on_healthy() {
             sex_pdx::serial_record!("[files.update.unreadable] disk=unreadable trial=fails");
             step(State::on_unreadable, "unreadable");
         }
+    }
+}
+
+/// Explicit Tether health confirmation (`w::UPDATE` `"confirm"`): promotes an active trial
+/// only when `/store` mounted cleanly, using `State::confirm_boot_healthy` / `on_healthy_with_epoch`.
+pub fn confirm_healthy() -> (u8, String) {
+    if DISK.load(core::sync::atomic::Ordering::Relaxed) != 1 {
+        return (w::DENIED, String::from("Not confirmed: the data store is not readable.\n"));
+    }
+    let Some((_, _, slot, st)) = installed() else {
+        return (w::DENIED, String::from("Not confirmed: this system was not started from a grafted slot.\n"));
+    };
+    on_healthy();
+    match st.confirm_boot_healthy(slot, st.candidate) {
+        Some(next) => (
+            w::OK,
+            format!("Confirmed boot healthy on slot {:?} (version {} epoch {}).\n", slot, next.version, next.effective_epoch()),
+        ),
+        None => (
+            w::OK,
+            format!("Slot {:?} is already healthy (version {} epoch {}).\n", slot, st.version, st.effective_epoch()),
+        ),
     }
 }
 
@@ -262,6 +287,31 @@ pub const ESP_FIRMWARE: &[u8] = b"espfw\0";
 /// `UPDATE` with this exact path: safely roll back the default boot entry to the previous
 /// system slot (`prev`) after verifying the sibling slot and its `sexfs` compatibility.
 pub const ROLLBACK: &[u8] = b"rollback";
+
+/// `UPDATE` command from system Tether confirming the running trial slot is healthy.
+pub const CONFIRM: &[u8] = b"confirm\0";
+
+/// `UPDATE` command `"decline"` (Spindle `update decline`): turns down a staged update
+/// before it starts, so the next start stays on this system (`State::decline`). The x17
+/// update loop uses it for the "update fails" half of its cycles.
+pub const DECLINE: &[u8] = b"decline\0";
+
+fn decline() -> (u8, String) {
+    let Some((mut disk, sys, slot, st)) = installed() else {
+        return (w::DENIED, String::from("Not declined: this system was not started from a grafted slot.\n"));
+    };
+    let Some(new) = st.decline(slot) else {
+        return (w::DENIED, String::from("Not declined: no update is waiting for its first start.\n"));
+    };
+    let ok = sys.read_menu(&mut disk).and_then(|m| restate(&m, &new)).and_then(|m| sys.write_menu(&mut disk, &m)).is_ok()
+        && DiskFs::diskfs_block_sync() == 0;
+    sex_pdx::serial_record!(
+        "[files.update.declined] slot={:?} trial={:?} version={} candidate={} default_entry={} ok={}",
+        slot, new.trial, new.version, new.candidate, new.default_entry(), ok as u8
+    );
+    if !ok { return (w::DENIED, String::from("Not declined: the boot menu could not be written.\n")); }
+    (w::OK, format!("Declined version {}: the next start stays on version {}.\n", new.candidate, new.version))
+}
 
 fn esp_has(disk: &mut RawDisk, sys: &System, path: &str) -> bool {
     let Ok(mut win) = sex_disk::Window::new(disk, sys.esp.first, sys.esp.sectors) else { return false };
@@ -565,6 +615,14 @@ pub fn run(fs: Option<&mut Fs<'static, crate::fs_service::Disk>>, paths: &[u8], 
     let Some(fs) = fs else { return Err(sexfs::Error::Io); };
     if let Some(path) = paths.strip_prefix(ESP_FIRMWARE) {
         let (status, report) = esp_firmware(fs, path);
+        return finish(status, report, out);
+    }
+    if paths == b"confirm" || paths.starts_with(CONFIRM) {
+        let (status, report) = confirm_healthy();
+        return finish(status, report, out);
+    }
+    if paths == b"decline" || paths.starts_with(DECLINE) {
+        let (status, report) = decline();
         return finish(status, report, out);
     }
     let mut parts = paths.split(|b| *b == 0);

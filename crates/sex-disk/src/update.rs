@@ -27,9 +27,18 @@
 //! - **Files startup (`on_start`)**: once `sexfiles` starts in `current`, it marks
 //!   `trial=started`, clears `attempts=0`, and sets `DEFAULT_ENTRY=prev` while awaiting
 //!   desktop health.
-//! - **Desktop health (`on_healthy`)**: when the desktop answers (Spindle's first request),
-//!   the trial passes, `version` and `epoch` advance monotonically, `trial=none`, and
-//!   `DEFAULT_ENTRY=1`. A start in the previous slot during a trial marks `trial=failed`.
+//! - **Desktop / Tether health (`on_healthy` / `confirm_boot_healthy`)**: a trial boot
+//!   (`Trial::Pending` or `Trial::Started` in `booted == current`) is marked healthy ONLY
+//!   when `sexfiles` observes `/store` (`sexfs`) mounted readable AND receives confirmation
+//!   from `Spindle` (`spindle_history`) or an explicit `Tether` confirm (`w::UPDATE`
+//!   `"confirm"`). Passing promotes `version` and `epoch` monotonically, sets `trial=none`,
+//!   and sets `DEFAULT_ENTRY=1`. If `Tether` never starts:
+//!   - On non-trial (`trial=none`) or legacy/upgraded disks (no `epoch`, no `attempts`),
+//!     the state machine performs zero writes and consumes zero attempts.
+//!   - On an unconfirmed trial (`trial=pending`/`started`) with a fallback slot (`prev != 0`),
+//!     missing confirmation reverts `DEFAULT_ENTRY` to `prev` and marks `trial=failed`,
+//!     leaving `prev` healthy and bootable across arbitrary subsequent boots without Tether.
+//!   - On a single-slot layout (`prev == 0`), attempts are never burned into an unbootable state.
 //!
 //! `once=N` (written only while set) starts entry N on the next start alone, for a test
 //! boot asked for remotely (`boot once TITLE` in Spindle): Files clears it as soon as it
@@ -107,7 +116,7 @@ impl State {
 
     pub fn line(&self) -> String {
         let once = if self.once != 0 { format!(" once={}", self.once) } else { String::new() };
-        let attempts = if self.trial == Trial::Pending || self.attempts != 0 {
+        let attempts = if self.trial != Trial::None || self.attempts != 0 {
             format!(" attempts={}", self.attempts)
         } else {
             String::new()
@@ -156,7 +165,13 @@ impl State {
         }
     }
 
-    pub fn parse(menu: &[u8]) -> Result<Self, Error> {
+    /// Parses `# sexos-state` from `menu`, returning `(state, legacy_pre_state_machine)`.
+    ///
+    /// Legacy menus written before `epoch=` and `attempts=` existed (`!saw_epoch && !saw_attempts`)
+    /// are treated as `"current slot healthy, no trial"` (`Trial::None`, `attempts=0`) so an
+    /// upgraded machine never treats pre-existing slot metadata as a failed trial and never
+    /// flips `default_entry` on its first boot.
+    pub fn parse_with_legacy(menu: &[u8]) -> Result<(Self, bool), Error> {
         if !menu.starts_with(MENU_MARK.as_bytes()) { return Err(Error::NotFound); }
         let text = core::str::from_utf8(menu).map_err(|_| Error::Corrupt)?;
         let line = text.lines().find_map(|l| l.strip_prefix(STATE_TAG)).ok_or(Error::NotFound)?;
@@ -180,28 +195,41 @@ impl State {
             }
         }
         if !cur || !tri { return Err(Error::Corrupt); }
-        if !saw_epoch {
-            st.epoch = st.version;
-        }
         if !saw_cand_epoch {
             st.candidate_epoch = st.candidate;
         }
+        let legacy = !saw_epoch && !saw_attempts;
+        if legacy {
+            st.epoch = st.version;
+            st.trial = Trial::None;
+            st.attempts = 0;
+            return Ok((st, true));
+        }
+        if !saw_epoch {
+            st.epoch = st.version;
+        }
         if st.trial == Trial::Pending && !saw_attempts {
-            // Backward compatibility with legacy menus written before `attempts=` existed.
             st.attempts = 1;
         }
-        Ok(st)
+        Ok((st, false))
+    }
+
+    pub fn parse(menu: &[u8]) -> Result<Self, Error> {
+        Self::parse_with_legacy(menu).map(|(st, _)| st)
     }
 
     /// Pre-Files early-boot state transition (invoked by the block driver before `sexfiles` starts).
     ///
-    /// - When `trial == Pending` and `booted == current` with `attempts > 0`: decrements
-    ///   `attempts`. Once `attempts` reaches `0`, `default_entry()` immediately switches to `prev`
-    ///   so any crash before `sexfiles` starts leaves the next boot on the healthy fallback slot.
-    /// - When `trial == Pending` and `booted != current`: user booted `"SexOS previous system"`,
-    ///   marking the trial `Failed`.
+    /// - When `trial == Pending`, `prev != 0`, and `booted == current` with `attempts > 0`:
+    ///   decrements `attempts`. Once `attempts` reaches `0`, `default_entry()` immediately
+    ///   switches to `prev` so any crash before `sexfiles` starts leaves the next boot on
+    ///   the healthy fallback slot.
+    /// - When `trial == Pending`, `prev != 0`, and `booted != current`: user booted
+    ///   `"SexOS previous system"`, marking the trial `Failed`.
+    /// - When `trial != Pending` (normal / upgraded / already-failed boot) or `prev == 0`
+    ///   (no fallback slot exists): returns `None` and never touches disk or consumes attempts.
     pub fn on_early_boot(&self, booted: Slot) -> Option<State> {
-        if self.trial != Trial::Pending {
+        if self.trial != Trial::Pending || self.prev == 0 {
             return None;
         }
         if booted != self.current {
@@ -219,7 +247,7 @@ impl State {
         let mut next = State { once: 0, attempts: 0, ..*self };
         match self.trial {
             Trial::Pending if booted == self.current => next.trial = Trial::Started,
-            Trial::Pending | Trial::Started if booted != self.current => next.trial = Trial::Failed,
+            Trial::Pending | Trial::Started if booted != self.current && self.prev != 0 => next.trial = Trial::Failed,
             _ if self.once != 0 || self.attempts != 0 => {}
             _ => return None,
         }
@@ -237,11 +265,20 @@ impl State {
     /// does not know): it fails now, so the next start goes back to the system before it,
     /// instead of keeping a desktop that has none of the person's files or settings.
     pub fn on_unreadable(&self, booted: Slot) -> Option<State> {
-        if !matches!(self.trial, Trial::Started | Trial::Pending) || booted != self.current { return None; }
+        if !matches!(self.trial, Trial::Started | Trial::Pending) || booted != self.current || self.prev == 0 { return None; }
         Some(State { trial: Trial::Failed, once: 0, attempts: 0, ..*self })
     }
 
-    /// What a working desktop in `booted` changes, if anything.
+    /// The person (or the x17 update loop) turns down a staged update before starting it:
+    /// the trial fails now, so the next start stays on the running system and the next
+    /// update may write the declined slot again. Only a trial that has not started yet,
+    /// asked from the running system, and only when there is a previous system to keep.
+    pub fn decline(&self, booted: Slot) -> Option<State> {
+        if self.trial != Trial::Pending || self.prev == 0 || booted == self.current { return None; }
+        Some(State { trial: Trial::Failed, once: 0, attempts: 0, ..*self })
+    }
+
+    /// Marks `booted` healthy when `/store` is readable and Spindle/Tether confirmation arrives.
     pub fn on_healthy(&self, booted: Slot) -> Option<State> {
         self.on_healthy_with_epoch(booted, self.candidate_epoch.max(self.candidate))
     }
@@ -260,7 +297,13 @@ impl State {
         Ok(State { trial: Trial::Failed, once: 0, attempts: 0, ..*self })
     }
 
+    /// Explicit Tether/desktop health confirmation alias for [`State::on_healthy_with_epoch`].
+    pub fn confirm_boot_healthy(&self, booted: Slot, candidate_epoch: u64) -> Option<State> {
+        self.on_healthy_with_epoch(booted, candidate_epoch)
+    }
+
     /// Promotes `booted` to healthy and latches the monotonic anti-rollback `security_epoch`.
+    /// Only transitions an active trial (`Pending` or `Started`) in `booted == current`.
     pub fn on_healthy_with_epoch(&self, booted: Slot, candidate_epoch: u64) -> Option<State> {
         if !matches!(self.trial, Trial::Started | Trial::Pending) || booted != self.current { return None; }
         let next_ver = self.version.max(self.candidate);
@@ -276,6 +319,10 @@ impl State {
     }
 
     /// Projects this persisted menu state into a Patchwork [`SlotHealthController`].
+    ///
+    /// Guarantees at least one slot stays `Healthy` whenever `prev != 0`, and when
+    /// `trial == Failed` with `prev != 0` reports the healthy fallback slot (`current.other()`)
+    /// as the active bootable slot.
     #[cfg(feature = "hybrid-ota")]
     pub fn to_slot_health(
         &self,
@@ -286,6 +333,29 @@ impl State {
             Slot::A => BootSlot::SlotA,
             Slot::B => BootSlot::SlotB,
         };
+        if self.trial == Trial::Failed && self.prev != 0 {
+            let healthy = to_boot(self.current.other());
+            let failed = to_boot(self.current);
+            let healthy_meta = SlotMetadata {
+                slot: healthy,
+                state: SlotState::Healthy,
+                security_epoch: self.effective_epoch(),
+                image_sha256: [0u8; 32],
+                boot_attempts: 0,
+            };
+            let failed_meta = SlotMetadata {
+                slot: failed,
+                state: SlotState::Unbootable,
+                security_epoch: self.candidate,
+                image_sha256: active_image_sha256,
+                boot_attempts: DEFAULT_EARLY_ATTEMPTS,
+            };
+            let (slot_a, slot_b) = match healthy {
+                BootSlot::SlotA => (healthy_meta, failed_meta),
+                BootSlot::SlotB => (failed_meta, healthy_meta),
+            };
+            return SlotHealthController::from_persisted(healthy, slot_a, slot_b, DEFAULT_EARLY_ATTEMPTS);
+        }
         let active = to_boot(self.current);
         let active_state = match self.trial {
             Trial::None => SlotState::Healthy,
@@ -321,6 +391,44 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EarlyBootStatus {
+    NoBootFacts,
+    NoSystem,
+    NotInstalledSlot,
+    MenuError,
+    GuardRefused,
+    WriteError,
+    Unchanged,
+    Updated,
+}
+
+impl EarlyBootStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoBootFacts => "no_boot_facts",
+            Self::NoSystem => "no_system",
+            Self::NotInstalledSlot => "not_slot",
+            Self::MenuError => "menu_err",
+            Self::GuardRefused => "guard_refused",
+            Self::WriteError => "write_err",
+            Self::Unchanged => "unchanged",
+            Self::Updated => "updated",
+        }
+    }
+}
+
+/// Complete early-boot inspection and decision record (for unconditional serial logging).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EarlyBootReport {
+    pub status: EarlyBootStatus,
+    pub booted: Option<Slot>,
+    pub state: Option<State>,
+    pub prev_attempts: u8,
+    pub legacy_metadata: bool,
+    pub changed: bool,
+}
+
 /// Resolves the booted [`Slot`] from the kernel's 96-byte `BOOT_FACTS_SLOT` record.
 pub fn slot_from_boot_facts(sys: &System, facts: &[u8]) -> Option<Slot> {
     if facts.len() < 16 {
@@ -332,29 +440,102 @@ pub fn slot_from_boot_facts(sys: &System, facts: &[u8]) -> Option<Slot> {
     })
 }
 
+/// Runs the pre-Files early-boot evaluation against an already-discovered [`System`] and
+/// bounded update-metadata [`BlockDev`], rewriting ONLY `sys.menu` in place if needed and
+/// always returning an [`EarlyBootReport`] with the read metadata and decision.
+pub fn tick_early_boot_on_system<D: BlockDev + ?Sized>(
+    dev: &mut D,
+    sys: &System,
+    facts: &[u8],
+) -> EarlyBootReport {
+    let Some(slot) = slot_from_boot_facts(sys, facts) else {
+        return EarlyBootReport {
+            status: EarlyBootStatus::NotInstalledSlot,
+            booted: None,
+            state: None,
+            prev_attempts: 0,
+            legacy_metadata: false,
+            changed: false,
+        };
+    };
+    let Ok(menu) = sys.read_menu(dev) else {
+        return EarlyBootReport {
+            status: EarlyBootStatus::MenuError,
+            booted: Some(slot),
+            state: None,
+            prev_attempts: 0,
+            legacy_metadata: false,
+            changed: false,
+        };
+    };
+    let Ok((st, legacy_metadata)) = State::parse_with_legacy(&menu) else {
+        return EarlyBootReport {
+            status: EarlyBootStatus::MenuError,
+            booted: Some(slot),
+            state: None,
+            prev_attempts: 0,
+            legacy_metadata: false,
+            changed: false,
+        };
+    };
+    let Some(next) = st.on_early_boot(slot) else {
+        return EarlyBootReport {
+            status: EarlyBootStatus::Unchanged,
+            booted: Some(slot),
+            state: Some(st),
+            prev_attempts: st.attempts,
+            legacy_metadata,
+            changed: false,
+        };
+    };
+    let Ok(updated) = restate(&menu, &next) else {
+        return EarlyBootReport {
+            status: EarlyBootStatus::MenuError,
+            booted: Some(slot),
+            state: Some(st),
+            prev_attempts: st.attempts,
+            legacy_metadata,
+            changed: false,
+        };
+    };
+    if sys.write_menu_in_place(dev, &updated).is_err() {
+        return EarlyBootReport {
+            status: EarlyBootStatus::WriteError,
+            booted: Some(slot),
+            state: Some(st),
+            prev_attempts: st.attempts,
+            legacy_metadata,
+            changed: false,
+        };
+    }
+    EarlyBootReport {
+        status: EarlyBootStatus::Updated,
+        booted: Some(slot),
+        state: Some(next),
+        prev_attempts: st.attempts,
+        legacy_metadata,
+        changed: true,
+    }
+}
+
 /// Runs the pre-Files early-boot attempt counter tick using the raw 96-byte `boot_facts` page.
 pub fn tick_early_boot_from_facts<D: BlockDev + ?Sized>(dev: &mut D, facts: &[u8]) -> Result<Option<State>, Error> {
     let sys = System::find(dev)?;
-    let Some(slot) = slot_from_boot_facts(&sys, facts) else {
-        return Ok(None);
-    };
-    let (_, booted) = sys.slot(slot);
-    let menu = sys.read_menu(dev)?;
-    let st = State::parse(&menu)?;
-    let Some(next) = st.on_early_boot(slot) else {
-        return Ok(None);
-    };
-    let _ = booted;
-    let updated = restate(&menu, &next)?;
-    sys.write_menu(dev, &updated)?;
-    Ok(Some(next))
+    let report = tick_early_boot_on_system(dev, &sys, facts);
+    match report.status {
+        EarlyBootStatus::Updated => Ok(report.state),
+        EarlyBootStatus::Unchanged | EarlyBootStatus::NotInstalledSlot => Ok(None),
+        EarlyBootStatus::WriteError => Err(Error::Io),
+        _ => Err(Error::Corrupt),
+    }
 }
 
 /// Runs the pre-Files early-boot attempt counter tick on `dev` for `booted` partition GUID.
 ///
-/// Only rewrites `LIMINE.CFG` when `booted` belongs to an installed slot AND `trial == Pending`
-/// with remaining `attempts > 0` (or `booted != current`). Returns `Ok(None)` on normal boots
-/// or live-USB/ISO boots so normal starts never write the ESP.
+/// Only rewrites `LIMINE.CFG` in place when `booted` belongs to an installed slot AND
+/// `trial == Pending` with `prev != 0` and remaining `attempts > 0` (or `booted != current`).
+/// Returns `Ok(None)` on normal, upgraded/legacy, or live-USB/ISO boots so normal starts
+/// never write the ESP.
 pub fn tick_early_boot<D: BlockDev + ?Sized>(dev: &mut D, booted: Guid) -> Result<Option<State>, Error> {
     if booted.is_zero() {
         return Ok(None);
@@ -364,12 +545,12 @@ pub fn tick_early_boot<D: BlockDev + ?Sized>(dev: &mut D, booted: Guid) -> Resul
         return Ok(None);
     };
     let menu = sys.read_menu(dev)?;
-    let st = State::parse(&menu)?;
+    let (st, _) = State::parse_with_legacy(&menu)?;
     let Some(next) = st.on_early_boot(slot) else {
         return Ok(None);
     };
     let updated = restate(&menu, &next)?;
-    sys.write_menu(dev, &updated)?;
+    sys.write_menu_in_place(dev, &updated)?;
     Ok(Some(next))
 }
 
@@ -972,6 +1153,15 @@ impl System {
         dev.read(self.menu.first_lba, &mut m)?;
         Ok(m)
     }
+    /// Rewrites ONLY the existing contiguous `LIMINE.CFG` extent in place; never allocates or
+    /// touches FAT metadata/clusters (used by early boot so ESP payloads/FAT cannot be mutated).
+    pub fn write_menu_in_place<D: BlockDev + ?Sized>(&self, dev: &mut D, menu: &[u8]) -> Result<(), Error> {
+        if !valid_menu_size(menu.len()) || menu.len() != self.menu.sectors as usize * SECTOR {
+            return Err(Error::NoSpace);
+        }
+        dev.write(self.menu.first_lba, menu)
+    }
+
     /// Rewrites the menu in place when its size matches the existing extent, or replaces
     /// it atomically on the ESP FAT filesystem when upgrading from a legacy 16 KiB menu.
     pub fn write_menu<D: BlockDev + ?Sized>(&self, dev: &mut D, menu: &[u8]) -> Result<(), Error> {

@@ -39,6 +39,13 @@ impl Update {
         }
         if self.busy() { sb.push(b"An update is already running."); return; }
         let url = args.trim_ascii();
+        if url == b"decline" {
+            // Turn down a staged update before its first start (the x17 update loop's
+            // failing half): Files writes the menu so the next start stays here.
+            sex_pdx::serial_record!("[spindle.update.decline]");
+            if !unsafe { FS.start_update(&[b"decline"], sb) } { sb.push(b"The disk is busy; try again."); }
+            return;
+        }
         let url = if url.is_empty() { DEFAULT_BASE } else { url };
         if !(url.starts_with(b"http://") || url.starts_with(b"https://")) || url.len() + 2 > self.base.len() { sb.push(b"Usage: update [URL of the release folder]"); return; }
         self.base[..url.len()].copy_from_slice(url);
