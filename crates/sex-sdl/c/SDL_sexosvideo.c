@@ -12,6 +12,7 @@
 
 #include "SDL_video.h"
 #include "SDL_mouse.h"
+#include "SDL_vulkan.h"
 #include "video/SDL_sysvideo.h"
 #include "video/SDL_pixels_c.h"
 #include "events/SDL_events_c.h"
@@ -270,6 +271,82 @@ static void SEXOS_DeleteDevice(SDL_VideoDevice *device)
     SDL_free(device);
 }
 
+/* Weak symbol resolved when the program links libvulkan_sexos.a. */
+extern void *vkGetInstanceProcAddr(void *instance, const char *pName) __attribute__((weak));
+
+static int SEXOS_Vulkan_LoadLibrary(_THIS, const char *path)
+{
+    void *proc = (void *)vkGetInstanceProcAddr;
+    if (!proc) {
+        return SDL_SetError("No Vulkan driver linked into this SexOS program");
+    }
+    if (sex_sdl_vulkan_load(path, proc) != 0) {
+        return SDL_SetError("Unsupported Vulkan loader path on SexOS");
+    }
+    _this->vulkan_config.vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)proc;
+    if (path) {
+        SDL_strlcpy(_this->vulkan_config.loader_path, path, sizeof(_this->vulkan_config.loader_path));
+    } else {
+        _this->vulkan_config.loader_path[0] = '\0';
+    }
+    return 0;
+}
+
+static void SEXOS_Vulkan_UnloadLibrary(_THIS)
+{
+    sex_sdl_vulkan_unload();
+    _this->vulkan_config.vkGetInstanceProcAddr = NULL;
+    _this->vulkan_config.loader_path[0] = '\0';
+}
+
+static SDL_bool SEXOS_Vulkan_GetInstanceExtensions(_THIS, SDL_Window *window, unsigned *count, const char **names)
+{
+    static const char *const exts[2] = { "VK_KHR_surface", "VK_SEXOS_surface" };
+    (void)_this;
+    (void)window;
+    if (!count) {
+        return SDL_FALSE;
+    }
+    if (names) {
+        if (*count < 2) {
+            SDL_SetError("Output array for SDL_Vulkan_GetInstanceExtensions needs at least 2 entries");
+            *count = 2;
+            return SDL_FALSE;
+        }
+        names[0] = exts[0];
+        names[1] = exts[1];
+    }
+    *count = 2;
+    return SDL_TRUE;
+}
+
+static SDL_bool SEXOS_Vulkan_CreateSurface(_THIS, SDL_Window *window, VkInstance instance, VkSurfaceKHR *surface)
+{
+    uint64_t out_surf = 0;
+    uint64_t surf_id = sex_sdl_window_surface_id();
+    (void)_this;
+    (void)window;
+    if (sex_sdl_vulkan_create_surface((void *)instance, surf_id, &out_surf) != 0) {
+        SDL_SetError("vkCreateSexosSurfaceSEX failed");
+        return SDL_FALSE;
+    }
+    *surface = (VkSurfaceKHR)(uintptr_t)out_surf;
+    return SDL_TRUE;
+}
+
+static void SEXOS_Vulkan_GetDrawableSize(_THIS, SDL_Window *window, int *w, int *h)
+{
+    int32_t dw = 0, dh = 0;
+    (void)_this;
+    sex_sdl_window_drawable_size(&dw, &dh);
+    if (w) {
+        *w = dw > 0 ? dw : (window ? window->w : 0);
+    }
+    if (h) {
+        *h = dh > 0 ? dh : (window ? window->h : 0);
+    }
+}
+
 static SDL_VideoDevice *SEXOS_CreateDevice(void)
 {
     SDL_VideoDevice *device = (SDL_VideoDevice *)SDL_calloc(1, sizeof(SDL_VideoDevice));
@@ -286,6 +363,11 @@ static SDL_VideoDevice *SEXOS_CreateDevice(void)
     device->CreateWindowFramebuffer = SEXOS_CreateWindowFramebuffer;
     device->UpdateWindowFramebuffer = SEXOS_UpdateWindowFramebuffer;
     device->DestroyWindowFramebuffer = SEXOS_DestroyWindowFramebuffer;
+    device->Vulkan_LoadLibrary = SEXOS_Vulkan_LoadLibrary;
+    device->Vulkan_UnloadLibrary = SEXOS_Vulkan_UnloadLibrary;
+    device->Vulkan_GetInstanceExtensions = SEXOS_Vulkan_GetInstanceExtensions;
+    device->Vulkan_CreateSurface = SEXOS_Vulkan_CreateSurface;
+    device->Vulkan_GetDrawableSize = SEXOS_Vulkan_GetDrawableSize;
     device->free = SEXOS_DeleteDevice;
     return device;
 }

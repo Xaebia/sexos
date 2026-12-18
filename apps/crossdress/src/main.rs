@@ -434,6 +434,17 @@ impl Host for Program<'_> {
         if self.polls % 64 != 0 { return true; }
         !self.closing()
     }
+    fn create_window(&mut self, _title: &str, _width: u32, _height: u32, _style: u32) -> u64 {
+        (self.window.task as u64).max(1)
+    }
+    fn present_surface(&mut self, _surface_id: u64, _width: u32, _height: u32, _image_index: u32) {
+        let (w, h) = window_dims(self.window);
+        self.window.show_pixels(w, h);
+    }
+    fn display_metrics(&mut self) -> (u32, u32, u32) {
+        let (w, h) = window_dims(self.window);
+        (w as u32, h as u32, 60)
+    }
 }
 
 fn read_file(path: &[u8], limit: u64) -> Result<Vec<u8>, &'static str> {

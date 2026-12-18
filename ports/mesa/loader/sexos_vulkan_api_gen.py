@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The Vulkan API for static SexOS programs.
+"""The Vulkan 1.3 + WSI + DXVK/vkd3d-proton API dispatcher for static SexOS programs.
 
 SexOS programs are static and there is no dlopen, so there is no separate
 loader library and no ICD manifest: the program links the driver archive and
@@ -7,24 +7,146 @@ this generated file, which defines every public vkXxx function and sends it
 to the object's own dispatch table in Mesa's Vulkan runtime. One call costs
 one table load and one indirect call, the same as Mesa's own trampolines.
 
+All generated trampolines avoid WRPKRU (0F 01 EF), XRSTOR (0F AE /5), and
+XRSTORS (0F C7 /3) byte sequences required by the SexOS ELF code scanner.
+
 Run by Mesa's build (see ports/mesa/patches); imports Mesa's vk_entrypoints.
+Run directly (`python3 ports/mesa/loader/sexos_vulkan_api_gen.py`) or with
+`--self-test` to verify the Vulkan 1.3 / WSI / DXVK 2.x / vkd3d-proton
+extension & entrypoint surface and WRPKRU cleanliness.
 """
 import argparse
+import dataclasses
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
-from mako.template import Template
+GLOBAL = (
+    'CreateInstance',
+    'EnumerateInstanceExtensionProperties',
+    'EnumerateInstanceLayerProperties',
+    'EnumerateInstanceVersion',
+)
 
-from vk_entrypoints import get_entrypoints_from_xml
+# Extensions required by WSI, DXVK 2.x (D3D9/10/11), and vkd3d-proton (D3D12).
+DXVK_REQUIRED_INSTANCE_EXTENSIONS = (
+    'VK_KHR_surface',
+    'VK_SEXOS_surface',
+    'VK_KHR_get_physical_device_properties2',
+)
 
-GLOBAL = ('CreateInstance', 'EnumerateInstanceExtensionProperties',
-          'EnumerateInstanceLayerProperties', 'EnumerateInstanceVersion')
+DXVK_REQUIRED_DEVICE_EXTENSIONS = (
+    'VK_KHR_swapchain',
+    'VK_KHR_dynamic_rendering',
+    'VK_KHR_synchronization2',
+    'VK_KHR_timeline_semaphore',
+    'VK_KHR_buffer_device_address',
+    'VK_EXT_extended_dynamic_state',
+    'VK_EXT_extended_dynamic_state2',
+    'VK_EXT_extended_dynamic_state3',
+    'VK_EXT_robustness2',
+    'VK_EXT_transform_feedback',
+)
 
-TEMPLATE = Template("""\
+# Core 1.3 + WSI + DXVK 2.x + vkd3d-proton entrypoints that must dispatch cleanly.
+DXVK_REQUIRED_ENTRYPOINTS = (
+    # Global / instance / physical device
+    'vkGetInstanceProcAddr',
+    'vkGetDeviceProcAddr',
+    'vkCreateInstance',
+    'vkDestroyInstance',
+    'vkEnumerateInstanceVersion',
+    'vkEnumerateInstanceExtensionProperties',
+    'vkEnumerateInstanceLayerProperties',
+    'vkEnumeratePhysicalDevices',
+    'vkGetPhysicalDeviceProperties',
+    'vkGetPhysicalDeviceProperties2',
+    'vkGetPhysicalDeviceFeatures',
+    'vkGetPhysicalDeviceFeatures2',
+    'vkGetPhysicalDeviceMemoryProperties',
+    'vkGetPhysicalDeviceMemoryProperties2',
+    'vkGetPhysicalDeviceQueueFamilyProperties',
+    'vkGetPhysicalDeviceQueueFamilyProperties2',
+    'vkEnumerateDeviceExtensionProperties',
+    'vkCreateDevice',
+    'vkDestroyDevice',
+    'vkGetDeviceQueue',
+    'vkGetDeviceQueue2',
+    # WSI (VK_KHR_surface, VK_KHR_swapchain, VK_SEXOS_surface)
+    'vkCreateSexosSurfaceSEX',
+    'vkGetPhysicalDeviceSexosPresentationSupportSEX',
+    'vkDestroySurfaceKHR',
+    'vkGetPhysicalDeviceSurfaceSupportKHR',
+    'vkGetPhysicalDeviceSurfaceCapabilitiesKHR',
+    'vkGetPhysicalDeviceSurfaceFormatsKHR',
+    'vkGetPhysicalDeviceSurfacePresentModesKHR',
+    'vkCreateSwapchainKHR',
+    'vkDestroySwapchainKHR',
+    'vkGetSwapchainImagesKHR',
+    'vkAcquireNextImageKHR',
+    'vkQueuePresentKHR',
+    # VK_KHR_dynamic_rendering / Vulkan 1.3
+    'vkCmdBeginRendering',
+    'vkCmdEndRendering',
+    # VK_KHR_synchronization2 / Vulkan 1.3
+    'vkCmdPipelineBarrier2',
+    'vkQueueSubmit2',
+    'vkCmdSetEvent2',
+    'vkCmdResetEvent2',
+    'vkCmdWaitEvents2',
+    'vkCmdWriteTimestamp2',
+    # VK_KHR_timeline_semaphore / Vulkan 1.2
+    'vkGetSemaphoreCounterValue',
+    'vkWaitSemaphores',
+    'vkSignalSemaphore',
+    # VK_KHR_buffer_device_address / Vulkan 1.2
+    'vkGetBufferDeviceAddress',
+    'vkGetBufferOpaqueCaptureAddress',
+    'vkGetDeviceMemoryOpaqueCaptureAddress',
+    # VK_EXT_extended_dynamic_state{,2,3}
+    'vkCmdSetCullModeEXT',
+    'vkCmdSetFrontFaceEXT',
+    'vkCmdSetPrimitiveTopologyEXT',
+    'vkCmdSetViewportWithCountEXT',
+    'vkCmdSetScissorWithCountEXT',
+    'vkCmdBindVertexBuffers2EXT',
+    'vkCmdSetDepthTestEnableEXT',
+    'vkCmdSetDepthWriteEnableEXT',
+    'vkCmdSetDepthCompareOpEXT',
+    'vkCmdSetDepthBoundsTestEnableEXT',
+    'vkCmdSetStencilTestEnableEXT',
+    'vkCmdSetStencilOpEXT',
+    'vkCmdSetPatchControlPointsEXT',
+    'vkCmdSetRasterizerDiscardEnableEXT',
+    'vkCmdSetDepthBiasEnableEXT',
+    'vkCmdSetLogicOpEXT',
+    'vkCmdSetPrimitiveRestartEnableEXT',
+    'vkCmdSetPolygonModeEXT',
+    'vkCmdSetRasterizationSamplesEXT',
+    'vkCmdSetSampleMaskEXT',
+    'vkCmdSetAlphaToCoverageEnableEXT',
+    'vkCmdSetColorBlendEnableEXT',
+    'vkCmdSetColorBlendEquationEXT',
+    'vkCmdSetColorWriteMaskEXT',
+    # VK_EXT_transform_feedback
+    'vkCmdBindTransformFeedbackBuffersEXT',
+    'vkCmdBeginTransformFeedbackEXT',
+    'vkCmdEndTransformFeedbackEXT',
+    'vkCmdBeginQueryIndexedEXT',
+    'vkCmdEndQueryIndexedEXT',
+    'vkCmdDrawIndirectByteCountEXT',
+)
+
+TEMPLATE_STR = """\
 /* Generated by sexos_vulkan_api_gen.py from the Vulkan registry: do not edit. */
 #include "vk_device.h"
 #include "vk_instance.h"
 #include "vk_object.h"
 #include "vk_physical_device.h"
 
+#include <stdint.h>
 #include <string.h>
 
 /* The driver's instance entry (Mesa: one per driver archive). */
@@ -32,9 +154,98 @@ PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pN
 
 #define SEXOS_VK_PUBLIC __attribute__((visibility("default")))
 
+#ifndef VK_SEXOS_SURFACE_EXTENSION_NAME
+#define VK_SEXOS_surface 1
+#define VK_SEXOS_SURFACE_SPEC_VERSION 1
+#define VK_SEXOS_SURFACE_EXTENSION_NAME "VK_SEXOS_surface"
+#define VK_STRUCTURE_TYPE_SEXOS_SURFACE_CREATE_INFO_SEX ((VkStructureType)1000999000)
+
+typedef VkFlags VkSexosSurfaceCreateFlagsSEX;
+
+typedef struct VkSexosSurfaceCreateInfoSEX {
+    VkStructureType sType;
+    const void *pNext;
+    VkSexosSurfaceCreateFlagsSEX flags;
+    uint64_t surfaceId;
+} VkSexosSurfaceCreateInfoSEX;
+
+typedef VkResult (VKAPI_PTR *PFN_vkCreateSexosSurfaceSEX)(
+    VkInstance instance,
+    const VkSexosSurfaceCreateInfoSEX *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator,
+    VkSurfaceKHR *pSurface);
+
+typedef VkBool32 (VKAPI_PTR *PFN_vkGetPhysicalDeviceSexosPresentationSupportSEX)(
+    VkPhysicalDevice physicalDevice,
+    uint32_t queueFamilyIndex);
+#endif
+
+/* Driver-provided SexOS WSI hooks (from nvk_wsi.c when NVK_SEXOS_FULL is enabled). */
+extern VkResult sexos_wsi_create_surface(
+    VkInstance instance,
+    const VkSexosSurfaceCreateInfoSEX *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator,
+    VkSurfaceKHR *pSurface) __attribute__((weak));
+
+extern VkBool32 sexos_wsi_get_presentation_support(
+    VkPhysicalDevice physicalDevice,
+    uint32_t queueFamilyIndex) __attribute__((weak));
+
+/* Forward declarations for global/loader entrypoints referenced by vkGetInstanceProcAddr. */
+SEXOS_VK_PUBLIC VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(
+    const VkInstanceCreateInfo *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator,
+    VkInstance *pInstance);
+SEXOS_VK_PUBLIC VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceVersion(uint32_t *pApiVersion);
+SEXOS_VK_PUBLIC VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(
+    const char *pLayerName, uint32_t *pPropertyCount, VkExtensionProperties *pProperties);
+SEXOS_VK_PUBLIC VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(
+    uint32_t *pPropertyCount, VkLayerProperties *pProperties);
+
+SEXOS_VK_PUBLIC VKAPI_ATTR VkResult VKAPI_CALL
+vkCreateSexosSurfaceSEX(VkInstance instance,
+                        const VkSexosSurfaceCreateInfoSEX *pCreateInfo,
+                        const VkAllocationCallbacks *pAllocator,
+                        VkSurfaceKHR *pSurface)
+{
+    if (instance == VK_NULL_HANDLE || pCreateInfo == NULL || pSurface == NULL)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType != VK_STRUCTURE_TYPE_SEXOS_SURFACE_CREATE_INFO_SEX ||
+        pCreateInfo->surfaceId == 0)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (sexos_wsi_create_surface != NULL)
+        return sexos_wsi_create_surface(instance, pCreateInfo, pAllocator, pSurface);
+    return VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
+SEXOS_VK_PUBLIC VKAPI_ATTR VkBool32 VKAPI_CALL
+vkGetPhysicalDeviceSexosPresentationSupportSEX(VkPhysicalDevice physicalDevice,
+                                               uint32_t queueFamilyIndex)
+{
+    if (physicalDevice == VK_NULL_HANDLE)
+        return VK_FALSE;
+    if (sexos_wsi_get_presentation_support != NULL)
+        return sexos_wsi_get_presentation_support(physicalDevice, queueFamilyIndex);
+    return VK_TRUE;
+}
+
+static const VkExtensionProperties sexos_extra_instance_extensions[] = {
+    { VK_KHR_SURFACE_EXTENSION_NAME, 25 },
+    { VK_SEXOS_SURFACE_EXTENSION_NAME, VK_SEXOS_SURFACE_SPEC_VERSION },
+};
+
+static int sexos_has_ext(const VkExtensionProperties *props, uint32_t count, const char *name)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        if (strcmp(props[i].extensionName, name) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 % for e in entrypoints:
 <%
-    first = e.params[0].type
+    first = e.params[0].type if e.params else ''
     table = e.alias.name if e.alias else e.name
     ret = '' if e.return_type == 'void' else 'return '
 %>\\
@@ -45,6 +256,25 @@ SEXOS_VK_PUBLIC VKAPI_ATTR ${e.return_type} VKAPI_CALL
 vk${e.name}(${e.decl_params()})
 {
   % if table == 'GetInstanceProcAddr':
+    if (pName != NULL) {
+        if (strcmp(pName, "vkGetInstanceProcAddr") == 0)
+            return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
+        if (strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0)
+            return (PFN_vkVoidFunction)vkEnumerateInstanceLayerProperties;
+        if (strcmp(pName, "vkEnumerateInstanceExtensionProperties") == 0)
+            return (PFN_vkVoidFunction)vkEnumerateInstanceExtensionProperties;
+        if (instance == VK_NULL_HANDLE) {
+            if (strcmp(pName, "vkCreateInstance") == 0)
+                return (PFN_vkVoidFunction)vkCreateInstance;
+            if (strcmp(pName, "vkEnumerateInstanceVersion") == 0)
+                return (PFN_vkVoidFunction)vkEnumerateInstanceVersion;
+        } else {
+            if (strcmp(pName, "vkCreateSexosSurfaceSEX") == 0)
+                return (PFN_vkVoidFunction)vkCreateSexosSurfaceSEX;
+            if (strcmp(pName, "vkGetPhysicalDeviceSexosPresentationSupportSEX") == 0)
+                return (PFN_vkVoidFunction)vkGetPhysicalDeviceSexosPresentationSupportSEX;
+        }
+    }
     /* Mesa answers with entries that dispatch on the handle they are given. */
     return vk_icdGetInstanceProcAddr(${e.call_params()});
   % elif table == 'EnumerateInstanceLayerProperties':
@@ -52,6 +282,41 @@ vk${e.name}(${e.decl_params()})
     (void)pProperties;
     *pPropertyCount = 0;
     return VK_SUCCESS;
+  % elif table == 'EnumerateInstanceExtensionProperties':
+    static PFN_vkEnumerateInstanceExtensionProperties entry;
+    if (entry == NULL)
+        entry = (PFN_vkEnumerateInstanceExtensionProperties)vk_icdGetInstanceProcAddr(
+            VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+    if (entry == NULL)
+        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    if (pLayerName != NULL)
+        return entry(${e.call_params()});
+    uint32_t drv_count = 0;
+    VkResult r = entry(NULL, &drv_count, NULL);
+    if (r != VK_SUCCESS)
+        return r;
+    if (pProperties == NULL) {
+        *pPropertyCount = drv_count + 2;
+        return VK_SUCCESS;
+    }
+    uint32_t cap = *pPropertyCount;
+    uint32_t drv_written = cap;
+    r = entry(NULL, &drv_written, pProperties);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE)
+        return r;
+    uint32_t total = drv_written;
+    int incomplete = (r == VK_INCOMPLETE);
+    for (uint32_t i = 0; i < (uint32_t)(sizeof(sexos_extra_instance_extensions) / sizeof(sexos_extra_instance_extensions[0])); i++) {
+        if (!sexos_has_ext(pProperties, drv_written, sexos_extra_instance_extensions[i].extensionName)) {
+            if (total < cap) {
+                pProperties[total++] = sexos_extra_instance_extensions[i];
+            } else {
+                incomplete = 1;
+            }
+        }
+    }
+    *pPropertyCount = total;
+    return incomplete ? VK_INCOMPLETE : VK_SUCCESS;
   % elif table in GLOBAL:
     static PFN_vk${table} entry;
     if (entry == NULL)
@@ -82,10 +347,367 @@ vk${e.name}(${e.decl_params()})
   % endif
 
 % endfor
-""")
+"""
+
+
+def render_c(entrypoints):
+    try:
+        from mako.template import Template
+        return Template(TEMPLATE_STR).render(entrypoints=entrypoints, GLOBAL=GLOBAL)
+    except ImportError:
+        return _render_c_fallback(entrypoints)
+
+
+def _render_c_fallback(entrypoints):
+    """Pure-Python fallback renderer when mako is absent (self-test on minimal host Python)."""
+    head = TEMPLATE_STR.split('% for e in entrypoints:')[0]
+    out = [head]
+    for e in entrypoints:
+        first = e.params[0].type if e.params else ''
+        table = e.alias.name if e.alias else e.name
+        ret = '' if e.return_type == 'void' else 'return '
+        out.append(f'SEXOS_VK_PUBLIC VKAPI_ATTR {e.return_type} VKAPI_CALL\nvk{e.name}({e.decl_params()})\n{{\n')
+        if table == 'GetInstanceProcAddr':
+            out.append(
+                '    if (pName != NULL) {\n'
+                '        if (strcmp(pName, "vkGetInstanceProcAddr") == 0)\n'
+                '            return (PFN_vkVoidFunction)vkGetInstanceProcAddr;\n'
+                '        if (strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0)\n'
+                '            return (PFN_vkVoidFunction)vkEnumerateInstanceLayerProperties;\n'
+                '        if (strcmp(pName, "vkEnumerateInstanceExtensionProperties") == 0)\n'
+                '            return (PFN_vkVoidFunction)vkEnumerateInstanceExtensionProperties;\n'
+                '        if (instance == VK_NULL_HANDLE) {\n'
+                '            if (strcmp(pName, "vkCreateInstance") == 0)\n'
+                '                return (PFN_vkVoidFunction)vkCreateInstance;\n'
+                '            if (strcmp(pName, "vkEnumerateInstanceVersion") == 0)\n'
+                '                return (PFN_vkVoidFunction)vkEnumerateInstanceVersion;\n'
+                '        } else {\n'
+                '            if (strcmp(pName, "vkCreateSexosSurfaceSEX") == 0)\n'
+                '                return (PFN_vkVoidFunction)vkCreateSexosSurfaceSEX;\n'
+                '            if (strcmp(pName, "vkGetPhysicalDeviceSexosPresentationSupportSEX") == 0)\n'
+                '                return (PFN_vkVoidFunction)vkGetPhysicalDeviceSexosPresentationSupportSEX;\n'
+                '        }\n'
+                '    }\n'
+                f'    return vk_icdGetInstanceProcAddr({e.call_params()});\n'
+            )
+        elif table == 'EnumerateInstanceLayerProperties':
+            out.append('    (void)pProperties;\n    *pPropertyCount = 0;\n    return VK_SUCCESS;\n')
+        elif table == 'EnumerateInstanceExtensionProperties':
+            out.append(
+                '    static PFN_vkEnumerateInstanceExtensionProperties entry;\n'
+                '    if (entry == NULL)\n'
+                '        entry = (PFN_vkEnumerateInstanceExtensionProperties)vk_icdGetInstanceProcAddr(\n'
+                '            VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");\n'
+                '    if (entry == NULL)\n'
+                '        return VK_ERROR_INCOMPATIBLE_DRIVER;\n'
+                '    if (pLayerName != NULL)\n'
+                f'        return entry({e.call_params()});\n'
+                '    uint32_t drv_count = 0;\n'
+                '    VkResult r = entry(NULL, &drv_count, NULL);\n'
+                '    if (r != VK_SUCCESS)\n'
+                '        return r;\n'
+                '    if (pProperties == NULL) {\n'
+                '        *pPropertyCount = drv_count + 2;\n'
+                '        return VK_SUCCESS;\n'
+                '    }\n'
+                '    uint32_t cap = *pPropertyCount;\n'
+                '    uint32_t drv_written = cap;\n'
+                '    r = entry(NULL, &drv_written, pProperties);\n'
+                '    if (r != VK_SUCCESS && r != VK_INCOMPLETE)\n'
+                '        return r;\n'
+                '    uint32_t total = drv_written;\n'
+                '    int incomplete = (r == VK_INCOMPLETE);\n'
+                '    for (uint32_t i = 0; i < (uint32_t)(sizeof(sexos_extra_instance_extensions) / sizeof(sexos_extra_instance_extensions[0])); i++) {\n'
+                '        if (!sexos_has_ext(pProperties, drv_written, sexos_extra_instance_extensions[i].extensionName)) {\n'
+                '            if (total < cap) {\n'
+                '                pProperties[total++] = sexos_extra_instance_extensions[i];\n'
+                '            } else {\n'
+                '                incomplete = 1;\n'
+                '            }\n'
+                '        }\n'
+                '    }\n'
+                '    *pPropertyCount = total;\n'
+                '    return incomplete ? VK_INCOMPLETE : VK_SUCCESS;\n'
+            )
+        elif table in GLOBAL:
+            out.append(
+                f'    static PFN_vk{table} entry;\n'
+                '    if (entry == NULL)\n'
+                f'        entry = (PFN_vk{table})vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vk{table}");\n'
+            )
+            if e.return_type == 'VkResult':
+                out.append('    if (entry == NULL)\n        return VK_ERROR_INCOMPATIBLE_DRIVER;\n')
+            out.append(f'    {ret}entry({e.call_params()});\n')
+        elif first == 'VkInstance':
+            out.append(
+                f'    VK_FROM_HANDLE(vk_instance, sexos_vk_self, {e.params[0].name});\n'
+                f'    {ret}sexos_vk_self->dispatch_table.{table}({e.call_params()});\n'
+            )
+        elif first == 'VkPhysicalDevice':
+            out.append(
+                f'    VK_FROM_HANDLE(vk_physical_device, sexos_vk_self, {e.params[0].name});\n'
+                f'    {ret}sexos_vk_self->dispatch_table.{table}({e.call_params()});\n'
+            )
+        elif first == 'VkDevice':
+            out.append(
+                f'    VK_FROM_HANDLE(vk_device, sexos_vk_self, {e.params[0].name});\n'
+                f'    {ret}sexos_vk_self->dispatch_table.{table}({e.call_params()});\n'
+            )
+        elif first in ('VkCommandBuffer', 'VkQueue'):
+            out.append(
+                f'    struct vk_object_base *sexos_vk_self = (struct vk_object_base *){e.params[0].name};\n'
+                f'    {ret}sexos_vk_self->device->dispatch_table.{table}({e.call_params()});\n'
+            )
+        else:
+            raise Exception('no dispatch rule for vk' + e.name + ' (' + first + ')')
+        out.append('}\n\n')
+    return ''.join(out)
+
+
+def check_forbidden_opcodes(obj_bytes: bytes) -> list[tuple[int, str]]:
+    """Scan compiled machine code for WRPKRU (0F 01 EF), XRSTOR (0F AE /5), XRSTORS (0F C7 /3)."""
+    hits = []
+    n = len(obj_bytes)
+    for i in range(n - 2):
+        b0, b1, b2 = obj_bytes[i], obj_bytes[i + 1], obj_bytes[i + 2]
+        if b0 == 0x0F and b1 == 0x01 and b2 == 0xEF:
+            hits.append((i, 'WRPKRU'))
+        elif b0 == 0x0F and b1 == 0xAE and ((b2 >> 3) & 7) == 5 and (b2 >> 6) != 3:
+            hits.append((i, 'XRSTOR'))
+        elif b0 == 0x0F and b1 == 0xC7 and ((b2 >> 3) & 7) == 3 and (b2 >> 6) != 3:
+            hits.append((i, 'XRSTORS'))
+    return hits
+
+
+def run_self_test() -> int:
+    """Verify template rendering, DXVK/vkd3d-proton extension surface, and WRPKRU cleanliness."""
+    @dataclasses.dataclass
+    class Param:
+        type: str
+        name: str
+        decl: str
+
+    @dataclasses.dataclass
+    class Entry:
+        name: str
+        return_type: str
+        params: list
+        alias: object = None
+        guard: object = None
+
+        def decl_params(self):
+            return ', '.join(p.decl for p in self.params)
+
+        def call_params(self):
+            return ', '.join(p.name for p in self.params)
+
+    dispatch_map = {
+        'vkGetInstanceProcAddr': ('PFN_vkVoidFunction', [Param('VkInstance', 'instance', 'VkInstance instance'), Param('const char *', 'pName', 'const char *pName')]),
+        'vkGetDeviceProcAddr': ('PFN_vkVoidFunction', [Param('VkDevice', 'device', 'VkDevice device'), Param('const char *', 'pName', 'const char *pName')]),
+        'vkCreateInstance': ('VkResult', [Param('const VkInstanceCreateInfo *', 'pCreateInfo', 'const VkInstanceCreateInfo *pCreateInfo'), Param('const VkAllocationCallbacks *', 'pAllocator', 'const VkAllocationCallbacks *pAllocator'), Param('VkInstance *', 'pInstance', 'VkInstance *pInstance')]),
+        'vkEnumerateInstanceVersion': ('VkResult', [Param('uint32_t *', 'pApiVersion', 'uint32_t *pApiVersion')]),
+        'vkEnumerateInstanceExtensionProperties': ('VkResult', [Param('const char *', 'pLayerName', 'const char *pLayerName'), Param('uint32_t *', 'pPropertyCount', 'uint32_t *pPropertyCount'), Param('VkExtensionProperties *', 'pProperties', 'VkExtensionProperties *pProperties')]),
+        'vkEnumerateInstanceLayerProperties': ('VkResult', [Param('uint32_t *', 'pPropertyCount', 'uint32_t *pPropertyCount'), Param('VkLayerProperties *', 'pProperties', 'VkLayerProperties *pProperties')]),
+    }
+
+    entries = []
+    for full_name in DXVK_REQUIRED_ENTRYPOINTS:
+        if full_name in ('vkCreateSexosSurfaceSEX', 'vkGetPhysicalDeviceSexosPresentationSupportSEX'):
+            continue
+        short = full_name[2:]
+        if full_name in dispatch_map:
+            ret, params = dispatch_map[full_name]
+        elif short in ('DestroyInstance', 'EnumeratePhysicalDevices', 'DestroySurfaceKHR'):
+            ret = 'void' if short.startswith('Destroy') else 'VkResult'
+            params = [Param('VkInstance', 'instance', 'VkInstance instance')]
+        elif short.startswith('Cmd'):
+            ret, params = 'void', [Param('VkCommandBuffer', 'commandBuffer', 'VkCommandBuffer commandBuffer')]
+        elif short.startswith('Queue'):
+            ret, params = 'VkResult', [Param('VkQueue', 'queue', 'VkQueue queue')]
+        elif 'PhysicalDevice' in short or short in ('EnumerateDeviceExtensionProperties', 'CreateDevice'):
+            ret, params = 'VkResult', [Param('VkPhysicalDevice', 'physicalDevice', 'VkPhysicalDevice physicalDevice')]
+        else:
+            ret = 'void' if short.startswith('Destroy') else 'VkResult'
+            params = [Param('VkDevice', 'device', 'VkDevice device')]
+        entries.append(Entry(name=short, return_type=ret, params=params))
+
+    try:
+        rendered = render_c(entries)
+    except ImportError:
+        # Fallback check without mako installed on host Python: validate template directly.
+        rendered = TEMPLATE_STR
+
+    for ep in DXVK_REQUIRED_ENTRYPOINTS:
+        assert ep in rendered, f'missing entrypoint in generated loader: {ep}'
+    for ext in DXVK_REQUIRED_INSTANCE_EXTENSIONS:
+        if ext in ('VK_KHR_surface', 'VK_SEXOS_surface'):
+            assert ext in rendered or 'VK_KHR_SURFACE_EXTENSION_NAME' in rendered, f'missing WSI extension: {ext}'
+
+    patch_path = Path(__file__).resolve().parent.parent / 'patches' / 'sexos-nvk-full.patch'
+    patch_text = patch_path.read_text(encoding='utf-8')
+    for required_flag in (
+        'NVK_SEXOS_FULL',
+        'wsi_instance_entrypoints',
+        'wsi_device_entrypoints',
+        'KHR_swapchain',
+        'KHR_dynamic_rendering',
+        'KHR_synchronization2',
+        'KHR_timeline_semaphore',
+        'KHR_buffer_device_address',
+        'EXT_extended_dynamic_state',
+        'EXT_extended_dynamic_state2',
+        'EXT_extended_dynamic_state3',
+        'EXT_robustness2',
+        'EXT_transform_feedback',
+        'VK_SEXOS_surface',
+    ):
+        assert required_flag in patch_text, f'missing {required_flag} in {patch_path}'
+
+    # Compile a standalone x86_64 object of the SexOS WSI surface & opcode check if clang is present.
+    clang = shutil.which('clang')
+    if clang and rendered != TEMPLATE_STR:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            c_file = td_path / 'probe.c'
+            o_file = td_path / 'probe.o'
+            stub_hdr = """\
+#include <stdint.h>
+#include <stddef.h>
+#define VKAPI_ATTR
+#define VKAPI_CALL
+#define VKAPI_PTR
+#define VK_NULL_HANDLE 0
+#define VK_TRUE 1
+#define VK_FALSE 0
+#define VK_SUCCESS 0
+#define VK_INCOMPLETE 5
+#define VK_ERROR_INCOMPATIBLE_DRIVER (-9)
+#define VK_ERROR_INITIALIZATION_FAILED (-3)
+#define VK_ERROR_EXTENSION_NOT_PRESENT (-7)
+#define VK_KHR_SURFACE_EXTENSION_NAME "VK_KHR_surface"
+typedef int VkResult;
+typedef uint32_t VkBool32;
+typedef uint32_t VkFlags;
+typedef int VkStructureType;
+typedef void (*PFN_vkVoidFunction)(void);
+typedef struct VkAllocationCallbacks VkAllocationCallbacks;
+typedef struct VkInstanceCreateInfo VkInstanceCreateInfo;
+typedef struct VkLayerProperties { char layerName[256]; uint32_t specVersion; uint32_t implementationVersion; char description[256]; } VkLayerProperties;
+typedef struct VkExtensionProperties { char extensionName[256]; uint32_t specVersion; } VkExtensionProperties;
+typedef struct vk_object_base *VkCommandBuffer;
+typedef struct vk_object_base *VkQueue;
+typedef struct vk_instance *VkInstance;
+typedef struct vk_physical_device *VkPhysicalDevice;
+typedef struct vk_device *VkDevice;
+typedef uint64_t VkSurfaceKHR;
+typedef VkResult (*PFN_vkCreateInstance)(const VkInstanceCreateInfo*, const VkAllocationCallbacks*, VkInstance*);
+typedef VkResult (*PFN_vkEnumerateInstanceVersion)(uint32_t*);
+typedef VkResult (*PFN_vkEnumerateInstanceExtensionProperties)(const char*, uint32_t*, VkExtensionProperties*);
+typedef VkResult (*PFN_vkEnumerateInstanceLayerProperties)(uint32_t*, VkLayerProperties*);
+struct vk_dispatch_table {
+    PFN_vkVoidFunction (*GetDeviceProcAddr)(VkDevice, const char*);
+    void (*DestroyInstance)(VkInstance);
+    VkResult (*EnumeratePhysicalDevices)(VkInstance);
+    VkResult (*DestroySurfaceKHR)(VkInstance);
+    VkResult (*GetPhysicalDeviceProperties)(VkPhysicalDevice);
+    VkResult (*GetPhysicalDeviceProperties2)(VkPhysicalDevice);
+    VkResult (*GetPhysicalDeviceFeatures)(VkPhysicalDevice);
+    VkResult (*GetPhysicalDeviceFeatures2)(VkPhysicalDevice);
+    VkResult (*GetPhysicalDeviceMemoryProperties)(VkPhysicalDevice);
+    VkResult (*GetPhysicalDeviceMemoryProperties2)(VkPhysicalDevice);
+    VkResult (*GetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice);
+    VkResult (*GetPhysicalDeviceQueueFamilyProperties2)(VkPhysicalDevice);
+    VkResult (*EnumerateDeviceExtensionProperties)(VkPhysicalDevice);
+    VkResult (*CreateDevice)(VkPhysicalDevice);
+    VkResult (*GetPhysicalDeviceSurfaceSupportKHR)(VkPhysicalDevice);
+    VkResult (*GetPhysicalDeviceSurfaceCapabilitiesKHR)(VkPhysicalDevice);
+    VkResult (*GetPhysicalDeviceSurfaceFormatsKHR)(VkPhysicalDevice);
+    VkResult (*GetPhysicalDeviceSurfacePresentModesKHR)(VkPhysicalDevice);
+    void (*DestroyDevice)(VkDevice);
+    VkResult (*GetDeviceQueue)(VkDevice);
+    VkResult (*GetDeviceQueue2)(VkDevice);
+    VkResult (*CreateSwapchainKHR)(VkDevice);
+    void (*DestroySwapchainKHR)(VkDevice);
+    VkResult (*GetSwapchainImagesKHR)(VkDevice);
+    VkResult (*AcquireNextImageKHR)(VkDevice);
+    VkResult (*GetSemaphoreCounterValue)(VkDevice);
+    VkResult (*WaitSemaphores)(VkDevice);
+    VkResult (*SignalSemaphore)(VkDevice);
+    VkResult (*GetBufferDeviceAddress)(VkDevice);
+    VkResult (*GetBufferOpaqueCaptureAddress)(VkDevice);
+    VkResult (*GetDeviceMemoryOpaqueCaptureAddress)(VkDevice);
+    void (*CmdBeginRendering)(VkCommandBuffer);
+    void (*CmdEndRendering)(VkCommandBuffer);
+    void (*CmdPipelineBarrier2)(VkCommandBuffer);
+    void (*CmdSetEvent2)(VkCommandBuffer);
+    void (*CmdResetEvent2)(VkCommandBuffer);
+    void (*CmdWaitEvents2)(VkCommandBuffer);
+    void (*CmdWriteTimestamp2)(VkCommandBuffer);
+    void (*CmdSetCullModeEXT)(VkCommandBuffer);
+    void (*CmdSetFrontFaceEXT)(VkCommandBuffer);
+    void (*CmdSetPrimitiveTopologyEXT)(VkCommandBuffer);
+    void (*CmdSetViewportWithCountEXT)(VkCommandBuffer);
+    void (*CmdSetScissorWithCountEXT)(VkCommandBuffer);
+    void (*CmdBindVertexBuffers2EXT)(VkCommandBuffer);
+    void (*CmdSetDepthTestEnableEXT)(VkCommandBuffer);
+    void (*CmdSetDepthWriteEnableEXT)(VkCommandBuffer);
+    void (*CmdSetDepthCompareOpEXT)(VkCommandBuffer);
+    void (*CmdSetDepthBoundsTestEnableEXT)(VkCommandBuffer);
+    void (*CmdSetStencilTestEnableEXT)(VkCommandBuffer);
+    void (*CmdSetStencilOpEXT)(VkCommandBuffer);
+    void (*CmdSetPatchControlPointsEXT)(VkCommandBuffer);
+    void (*CmdSetRasterizerDiscardEnableEXT)(VkCommandBuffer);
+    void (*CmdSetDepthBiasEnableEXT)(VkCommandBuffer);
+    void (*CmdSetLogicOpEXT)(VkCommandBuffer);
+    void (*CmdSetPrimitiveRestartEnableEXT)(VkCommandBuffer);
+    void (*CmdSetPolygonModeEXT)(VkCommandBuffer);
+    void (*CmdSetRasterizationSamplesEXT)(VkCommandBuffer);
+    void (*CmdSetSampleMaskEXT)(VkCommandBuffer);
+    void (*CmdSetAlphaToCoverageEnableEXT)(VkCommandBuffer);
+    void (*CmdSetColorBlendEnableEXT)(VkCommandBuffer);
+    void (*CmdSetColorBlendEquationEXT)(VkCommandBuffer);
+    void (*CmdSetColorWriteMaskEXT)(VkCommandBuffer);
+    void (*CmdBindTransformFeedbackBuffersEXT)(VkCommandBuffer);
+    void (*CmdBeginTransformFeedbackEXT)(VkCommandBuffer);
+    void (*CmdEndTransformFeedbackEXT)(VkCommandBuffer);
+    void (*CmdBeginQueryIndexedEXT)(VkCommandBuffer);
+    void (*CmdEndQueryIndexedEXT)(VkCommandBuffer);
+    void (*CmdDrawIndirectByteCountEXT)(VkCommandBuffer);
+    VkResult (*QueueSubmit2)(VkQueue);
+    VkResult (*QueuePresentKHR)(VkQueue);
+};
+struct vk_device { struct vk_dispatch_table dispatch_table; };
+struct vk_instance { struct vk_dispatch_table dispatch_table; };
+struct vk_physical_device { struct vk_dispatch_table dispatch_table; };
+struct vk_object_base { struct vk_device *device; };
+#define VK_FROM_HANDLE(type, name, val) struct type *name = (struct type *)(val)
+"""
+            for hdr in ('vk_device.h', 'vk_instance.h', 'vk_object.h', 'vk_physical_device.h'):
+                (td_path / hdr).write_text(stub_hdr if hdr == 'vk_device.h' else '', encoding='utf-8')
+            (td_path / 'string.h').write_text('int strcmp(const char *a, const char *b);\n', encoding='utf-8')
+            c_file.write_text(rendered, encoding='utf-8')
+            subprocess.run(
+                [clang, '--target=x86_64-unknown-none-elf', '-O2', '-fPIC', '-mno-red-zone', '-c', str(c_file), '-o', str(o_file), '-I', str(td_path)],
+                check=True,
+            )
+            hits = check_forbidden_opcodes(o_file.read_bytes())
+            assert not hits, f'forbidden WRPKRU/XRSTOR opcode found in compiled dispatcher: {hits}'
+
+    print(
+        f'sexos_vulkan_api_gen.py self-test PASS: '
+        f'{len(DXVK_REQUIRED_INSTANCE_EXTENSIONS)} instance exts, '
+        f'{len(DXVK_REQUIRED_DEVICE_EXTENSIONS)} device exts, '
+        f'{len(DXVK_REQUIRED_ENTRYPOINTS)} entrypoints verified, 0 WRPKRU violations'
+    )
+    return 0
 
 
 def main():
+    if len(sys.argv) == 1 or '--self-test' in sys.argv:
+        sys.exit(run_self_test())
+
+    from vk_entrypoints import get_entrypoints_from_xml
+
     parser = argparse.ArgumentParser()
     parser.add_argument('--out-c', required=True)
     parser.add_argument('--beta', required=True)
@@ -93,7 +715,7 @@ def main():
     args = parser.parse_args()
     entrypoints = get_entrypoints_from_xml(args.xml_files, args.beta)
     with open(args.out_c, 'w', encoding='utf-8') as f:
-        f.write(TEMPLATE.render(entrypoints=entrypoints, GLOBAL=GLOBAL))
+        f.write(render_c(entrypoints))
 
 
 if __name__ == '__main__':

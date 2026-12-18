@@ -119,6 +119,18 @@ pub trait Host {
     /// The guest called host callback `n` (`callback_va(n)`) with the Windows x64
     /// integer arguments `args`; the result goes to RAX.
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 { let _ = (n, args, cell); 0 }
+    /// Creates a host presentation window (`sex_app::Window` surface ID or 0).
+    fn create_window(&mut self, title: &str, width: u32, height: u32, style: u32) -> u64 {
+        let _ = (title, width, height, style);
+        0
+    }
+    fn destroy_window(&mut self, surface_id: u64) { let _ = surface_id; }
+    fn resize_window(&mut self, surface_id: u64, width: u32, height: u32) { let _ = (surface_id, width, height); }
+    fn present_surface(&mut self, surface_id: u64, width: u32, height: u32, image_index: u32) {
+        let _ = (surface_id, width, height, image_index);
+    }
+    fn display_metrics(&mut self) -> (u32, u32, u32) { (1920, 1080, 60) }
+    fn vulkan_backend(&mut self) -> Option<&mut dyn crate::winevulkan::VulkanBackend> { None }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,6 +155,10 @@ pub struct WinProcess {
     pub syscall_names: alloc::collections::BTreeMap<u32, String>,
     /// NT objects, files and modules for Wine's DLLs (`nt`, `wine`).
     pub nt: crate::nt::NtState,
+    /// Win32 USER32/GDI32 windows, monitors, DCs & message queue.
+    pub windows: crate::window::WindowManager,
+    /// WineVulkan (`winevulkan.dll` / `vulkan-1.dll`) thunk state & handles.
+    pub vk: crate::winevulkan::VulkanState,
     /// The process heap: next free byte and end of what is mapped.
     pub heap_next: u64,
     pub heap_end: u64,
@@ -266,7 +282,7 @@ impl WinProcess {
         let mut initial = cell.user_state(entry, rsp, TEB_VA);
         initial.regs.rcx = PEB_VA;
         Ok(WinProcess {
-            cell, image, base, entry, imports, exports, syscall_names, nt: crate::nt::NtState::default(), heap_next: HEAP_VA, heap_end: HEAP_VA, handlers: Vec::new(), next_alloc: ALLOC_BASE,
+            cell, image, base, entry, imports, exports, syscall_names, nt: crate::nt::NtState::default(), windows: crate::window::WindowManager::default(), vk: crate::winevulkan::VulkanState::default(), heap_next: HEAP_VA, heap_end: HEAP_VA, handlers: Vec::new(), next_alloc: ALLOC_BASE,
             counters: Counters::default(), last_fault: None, dispatch: Vec::new(), initial,
         })
     }
@@ -402,6 +418,12 @@ impl WinProcess {
                                 win32::Outcome::Stop(s) => return s,
                                 win32::Outcome::Jump(r) => { e.regs = r; load = true; }
                             }
+                        }
+                        cell::VK_CALL => {
+                            self.counters.calls += 1;
+                            e.regs.rax = crate::winevulkan::dispatch(self, code & 0xFFFF, &e.regs, host);
+                            e.regs.rip = next;
+                            load = true;
                         }
                         _ if code == cell::UNIX_CALL => {
                             self.counters.unix_calls += 1;

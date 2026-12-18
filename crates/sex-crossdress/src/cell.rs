@@ -40,6 +40,8 @@ pub const CALL_RETURN: u32 = 0x7F00_0002;
 pub const CALLBACK: u32 = 0x7D00_0000;
 /// EAX of the NT system call dispatcher thunk (the call number is in R11).
 pub const SYSCALL: u32 = 0x7B00_0000;
+/// EAX of a guest->host Vulkan thunk (`VK_CALL | entry_id`).
+pub const VK_CALL: u32 = 0x7A00_0000;
 /// EAX of the Unix call dispatcher thunk.
 pub const UNIX_CALL: u32 = 0x7F00_0003;
 pub const MAGIC_MASK: u32 = 0xFF00_0000;

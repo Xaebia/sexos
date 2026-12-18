@@ -50,16 +50,42 @@ const STDIN: u64 = 0x10;
 const STDOUT: u64 = 0x14;
 const STDERR: u64 = 0x18;
 
-/// The KERNEL32 functions this proof implements.
+/// The KERNEL32 + WSI + Vulkan functions handled on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Api {
     GetStdHandle, WriteFile, ExitProcess, AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
     VirtualAlloc, GetCurrentThreadId, GetCurrentProcessId, GetTickCount64, GetLastError, SetLastError,
     Sleep, QueryPerformanceCounter, QueryPerformanceFrequency,
     GetProcessHeap, HeapAlloc, HeapFree,
+    LoadLibraryA, LoadLibraryW, GetModuleHandleA, GetModuleHandleW, GetProcAddress, FreeLibrary,
+    Window,
+    Vulkan(u32),
+}
+
+const HMOD_VULKAN1: u64 = 0x7001_0000;
+const HMOD_WINEVULKAN: u64 = 0x7002_0000;
+const HMOD_USER32: u64 = 0x7003_0000;
+const HMOD_GDI32: u64 = 0x7004_0000;
+
+fn module_handle_for(name: &str) -> u64 {
+    let lower = name.to_ascii_lowercase();
+    let base = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+    match base {
+        "vulkan-1.dll" | "vulkan-1" => HMOD_VULKAN1,
+        "winevulkan.dll" | "winevulkan" => HMOD_WINEVULKAN,
+        "user32.dll" | "user32" => HMOD_USER32,
+        "gdi32.dll" | "gdi32" => HMOD_GDI32,
+        _ => 0,
+    }
 }
 
 pub fn lookup(dll: &str, name: &str) -> Option<Api> {
+    if crate::window::is_window_api(dll, name) {
+        return Some(Api::Window);
+    }
+    if crate::winevulkan::is_vulkan_dll(dll) {
+        return crate::winevulkan::entrypoint_id(name).map(Api::Vulkan);
+    }
     if !(dll.eq_ignore_ascii_case("kernel32.dll") || dll.eq_ignore_ascii_case("kernelbase.dll")) { return None; }
     Some(match name {
         "GetStdHandle" => Api::GetStdHandle,
@@ -79,6 +105,12 @@ pub fn lookup(dll: &str, name: &str) -> Option<Api> {
         "GetProcessHeap" => Api::GetProcessHeap,
         "HeapAlloc" => Api::HeapAlloc,
         "HeapFree" => Api::HeapFree,
+        "LoadLibraryA" => Api::LoadLibraryA,
+        "LoadLibraryW" => Api::LoadLibraryW,
+        "GetModuleHandleA" => Api::GetModuleHandleA,
+        "GetModuleHandleW" => Api::GetModuleHandleW,
+        "GetProcAddress" => Api::GetProcAddress,
+        "FreeLibrary" => Api::FreeLibrary,
         _ => return None,
     })
 }
@@ -134,6 +166,24 @@ pub fn call(p: &mut WinProcess, index: usize, regs: &mut Regs, host: &mut impl H
         Api::GetProcessHeap => process::HEAP_VA,
         Api::HeapAlloc => if a1 == process::HEAP_VA { heap_alloc(p, a3) } else { set_last_error(p, ERROR_INVALID_HANDLE); 0 },
         Api::HeapFree => (a1 == process::HEAP_VA && (a3 == 0 || (a3 >= process::HEAP_VA + HEAP_HEADER && a3 < p.heap_next))) as u64,
+        Api::LoadLibraryA | Api::GetModuleHandleA => {
+            if a1 == 0 { p.base } else { crate::window::read_cstr(&p.cell, a1, 256).map(|s| module_handle_for(&s)).unwrap_or(0) }
+        }
+        Api::LoadLibraryW | Api::GetModuleHandleW => {
+            if a1 == 0 { p.base } else { crate::window::read_utf16z(&p.cell, a1, 256).map(|s| module_handle_for(&s)).unwrap_or(0) }
+        }
+        Api::GetProcAddress => {
+            if a1 == HMOD_VULKAN1 || a1 == HMOD_WINEVULKAN {
+                crate::window::read_cstr(&p.cell, a2, 128)
+                    .map(|sym| p.vk.proc_addr(&mut p.cell, &sym))
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        Api::FreeLibrary => 1,
+        Api::Window => crate::window::call_window_api(p, &dll, &name, regs, host).unwrap_or(0),
+        Api::Vulkan(id) => crate::winevulkan::dispatch(p, id, regs, host),
     })
 }
 
