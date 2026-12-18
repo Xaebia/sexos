@@ -65,7 +65,7 @@ static mut SCENE_COPY: [u8; wire::PAGE_BYTES] = [0; wire::PAGE_BYTES];
 pub(super) struct Frames { pub bytes: u64, pub device: u64, pub cpu: u64 }
 
 pub(super) struct Organza<'s, 'd> {
-    lane: Service<'s>,
+    lane: alloc::boxed::Box<Service<'s>>,
     draw: InternalCtx,
     bind: InternalCtx,
     dma: Dma<'d>,
@@ -98,7 +98,7 @@ impl<'s, 'd> Organza<'s, 'd> {
     /// self-test. None (logged) when any step is refused: the app lanes are
     /// unaffected either way.
     pub(super) fn start(
-        mut lane: Service<'s>, dma: Dma<'d>, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+        mut lane: alloc::boxed::Box<Service<'s>>, dma: Dma<'d>, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
     ) -> Option<Self> {
         if dma.len() < DMA_BYTES || dma.bus % PAGE != 0 {
             log!("{} stopped step=dma bytes={} bus={:#x}", LABEL, dma.len(), dma.bus);

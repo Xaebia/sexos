@@ -1552,7 +1552,7 @@ pub(super) fn serve_lanes(
 /// [`serve_lanes`] with `hook` offered every message first; true = it took
 /// the message (and answered it).
 pub(super) fn serve_lanes_with(
-    lanes: &mut [Option<Service<'_>>],
+    lanes: &mut [Option<alloc::boxed::Box<Service<'_>>>],
     session: &mut Session<'_, '_>,
     bar0: &mut Bar0,
     clock: &mut GuardClock,
