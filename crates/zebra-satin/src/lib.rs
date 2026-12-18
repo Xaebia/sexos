@@ -171,7 +171,7 @@ struct Inner<P: Platform> {
 }
 
 /// Positions between `[zebra.gpu] rate` lines.
-const RATE_EVERY: usize = 64;
+const RATE_EVERY: usize = 16;
 
 impl<P: Platform> Inner<P> {
     fn count(&mut self, positions: usize, ms: u64) {
