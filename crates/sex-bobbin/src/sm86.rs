@@ -1395,7 +1395,8 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Mufu { d, s, f } => alloc::format!("MUFU.{} {}, {}", f.name(), reg(d), reg(s)),
         Op::ImadHi { d, a, b, c } => alloc::format!("IMAD.HI.U32 {}, {}, {}, {}", reg(d), reg(a), src(b), reg(c)),
         Op::Hadd2F32 { d, s, high } => alloc::format!("HADD2.F32 {}, -RZ, {}.{}", reg(d), reg(s), if high { "H1_H1" } else { "H0_H0" }),
-        Op::F2fpF16 { d, lo, hi } => alloc::format!("F2FP.F16.F32.PACK_AB {}, {}, {}", reg(d), reg(hi), reg(lo)),
+        // nvdisasm drops the type pair when the high half is RZ.
+        Op::F2fpF16 { d, lo, hi } => alloc::format!("F2FP{}.PACK_AB {}, {}, {}", if hi == RZ { "" } else { ".F16.F32" }, reg(d), reg(hi), reg(lo)),
         Op::Hmma16816 { d, a, b, c } => alloc::format!("HMMA.16816.F32 {}, {}, {}, {}", reg(d), reg(a), reg(b), reg(c)),
         Op::Imma16832 { d, a, b, c } => alloc::format!("IMMA.16832.S8.S8 {}, {}.ROW, {}.COL, {}", reg(d), reg(a), reg(b), reg(c)),
         Op::Hop2 { d, a, b, c, op, sw } => {
