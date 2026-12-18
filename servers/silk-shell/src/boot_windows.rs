@@ -133,7 +133,7 @@ pub(super) unsafe fn poll() {
     let setup_later = crate::config_watch::value(sex_config::id::SETUP_LATER);
     if OOBE_CHECK_PENDING {
         OOBE_CHECK_PENDING = false;
-        if oobe_needed(setup_done, setup_later, quiet(), sex_pdx::crash_log::restarts()) && !OOBE_DISMISSED {
+        if false && oobe_needed(setup_done, setup_later, quiet(), sex_pdx::crash_log::restarts()) && !OOBE_DISMISSED { // TEST ONLY (x17 combo): no setup assistant at boot, it holds Spindle/Tether
             OOBE_ACTIVE = true;
             sex_pdx::serial_record!("[shell.boot.oobe] needed=1 setup_done={} setup_later={}", setup_done, setup_later);
         } else {
