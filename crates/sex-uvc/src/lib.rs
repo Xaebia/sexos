@@ -7,8 +7,8 @@
 //!
 //! Supported hardware USB Video Class (`bInterfaceClass = 0x0E`) webcams & provenance:
 //! - Standard USB Video Class 1.0/1.1/1.5 integrated & external cameras (e.g. Chicony/SunplusIT `0x04f2`,
-//!   Sonix `0x0c45`, Logitech `0x046d`, Quanta `0x0408`, AzureWave/ASUS `0x13d3`, Acer/Lenovo `0x5986`,
-//!   and QEMU synthetic test webcam `0x1d6b:0x0002`).
+//!   Sonix `0x0c45` including Alienware x17 R1 integrated webcam `0x0c45:0x6d18`, Logitech `0x046d`,
+//!   Quanta `0x0408`, AzureWave/ASUS `0x13d3`, Acer/Lenovo `0x5986`, and QEMU synthetic webcam `0x1d6b:0x0002`).
 //! - Studied Linux `drivers/media/usb/uvc/` (`uvcvideo`: `uvc_driver.c` VC/VS descriptor parsing,
 //!   `uvc_v4l2.c` Probe/Commit negotiation, and `uvc_video.c` payload header `FID`/`EOF`/`ERR` reassembly).
 
