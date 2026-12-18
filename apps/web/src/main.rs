@@ -9,8 +9,8 @@
 //! interpreter. Keys: Up/Down/Space/PgUp/PgDn/Home/End scroll, Right/Left pick a link
 //! or button, Enter opens it, Backspace goes back, `/` types an address, F11 closes.
 //! A page's own key handlers see each key first and may keep it.
-#![cfg_attr(not(target_os = "hermit"), no_std)]
-#![cfg_attr(not(target_os = "hermit"), no_main)]
+#![cfg_attr(all(not(target_os = "hermit"), not(test)), no_std)]
+#![cfg_attr(all(not(target_os = "hermit"), not(test)), no_main)]
 
 extern crate alloc;
 
@@ -173,7 +173,7 @@ impl Pace {
     }
 }
 
-#[cfg(not(target_os = "hermit"))]
+#[cfg(all(not(target_os = "hermit"), not(test)))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     web_record!("[web.fatal] {}", info);
@@ -5218,7 +5218,7 @@ fn main() {
     run_browser(BrowserWindow::open());
 }
 
-#[cfg(not(target_os = "hermit"))]
+#[cfg(all(not(target_os = "hermit"), not(test)))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     run_browser(BrowserWindow::open());

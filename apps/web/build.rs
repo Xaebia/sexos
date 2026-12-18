@@ -9,7 +9,10 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(sexos_webkit)");
     println!("cargo:rustc-check-cfg=cfg(sexos_jsc)");
-    println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
+    let target = std::env::var("TARGET").unwrap_or_default();
+    if target.contains("sex") {
+        println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
+    }
     println!("cargo:rerun-if-env-changed=SEX_LAYOUT_SEED");
     println!("cargo:rerun-if-env-changed=SEXOS_WEBKIT_LIB");
     println!("cargo:rerun-if-env-changed=SEXOS_JSC_LIB_DIR");
@@ -22,7 +25,6 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=--shuffle-sections=.text*={seed}");
     }
 
-    let target = std::env::var("TARGET").unwrap_or_default();
     if !target.contains("x86_64-sex-std") {
         return;
     }
@@ -46,7 +48,16 @@ fn main() {
         // mutual static-archive dependencies resolve cleanly across passes.
         println!("cargo:rustc-link-arg-bins=--start-group");
         println!("cargo:rustc-link-arg-bins=-L{}", dir.display());
-        for core_lib in ["sexos_jsc_bridge", "JavaScriptCore", "WTF", "bmalloc"] {
+        for core_lib in ["sexos_jsc_bridge", "JavaScriptCore"] {
+            println!("cargo:rustc-link-arg-bins=-l{core_lib}");
+        }
+        if dir.join("libJavaScriptCoreJIT.a").is_file() {
+            println!("cargo:rustc-link-arg-bins=-lJavaScriptCoreJIT");
+        }
+        if dir.join("libLowLevelInterpreterLib.a").is_file() {
+            println!("cargo:rustc-link-arg-bins=-lLowLevelInterpreterLib");
+        }
+        for core_lib in ["WTF", "bmalloc"] {
             println!("cargo:rustc-link-arg-bins=-l{core_lib}");
         }
         let mut seen_roots = Vec::new();
