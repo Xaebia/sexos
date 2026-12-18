@@ -80,6 +80,18 @@ EXIT
 }
 
 
+/// Ozaki-II residue slice: a real (not unrolled) loop over k with its convergence
+/// barrier, an integer multiply-add per trip. Runs on Satin's simulated GPU too.
+#[test]
+fn residue_gemm_compiles_with_one_loop() {
+    let k = compile(&sex_bobbin::samples::residue_gemm()).unwrap();
+    let count = |f: fn(&sm86::Op) -> bool| k.code.iter().filter(|i| f(&i.op)).count();
+    assert_eq!(count(|o| matches!(o, sm86::Op::Bssy { .. })), 1);
+    assert_eq!(count(|o| matches!(o, sm86::Op::Bsync { .. })), 1);
+    sex_bobbin::sched::verify(&k.code).unwrap();
+    save("residue_gemm", &k);
+}
+
 #[test]
 fn int_mix_listing() {
     let k = compile(&int_mix()).unwrap();
