@@ -177,6 +177,9 @@ impl ReportMap {
                         None => { out.push(Layout { id: g.id, ..Layout::default() }); out.len() - 1 }
                     };
                     let l = &mut out[at];
+                    // Rule 9 note: HOGP LE Report Maps declaring Generic Desktop (0x01)
+                    // Joystick (0x04) or Game Pad (0x05) collections preserve raw report payloads
+                    // (capped at 64 bytes) for `sex-sdl`'s controller/descriptor decoder.
                     if in_gamepad && !constant {
                         l.gamepad = true;
                     }

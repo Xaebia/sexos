@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexusb/src/main.rs', 'cfd22b9bb5007c35f503d2f20de28c88f3e862c69952d1c2d7b22b9f68412c01'),  # Handles OP_GAMEPAD_OUTPUT, OP_GAMEPAD_FEATURE_SET, and OP_GAMEPAD_FEATURE_GET on PDX dispatch using pure caller check; preserves existing passive timed pump, 2026-12-18
+
     ('timed', 'servers/sexusb/src/main.rs', '5e9c22df400e54f70e9edb5d4e87bb8d116043b13a36fa2c1df4e746798cb68b'),  # Handles OP_GAMEPAD_OUTPUT and OP_GAMEPAD_FEATURE_SET on existing PDX dispatch; preserves existing passive timed pump, 2026-12-18
 
     ('timed', 'servers/sexusb/src/main.rs', 'c4476541640d90aba7cc9de5f17d8219f94c7d10eff2e8def5f7581366dadf4a'),  # Switched FIDO/fingerprint/TBT dispatch to 0x348..0x34B with fido_caller_allowed; wait loop unchanged, 2026-12-18

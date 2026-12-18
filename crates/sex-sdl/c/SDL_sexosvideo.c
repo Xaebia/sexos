@@ -11,6 +11,7 @@
 #include "SDL_internal.h"
 
 #include "SDL_video.h"
+#include "SDL_hints.h"
 #include "SDL_mouse.h"
 #include "SDL_vulkan.h"
 #include "video/SDL_sysvideo.h"
@@ -81,9 +82,17 @@ static void SEXOS_SetWindowTitle(_THIS, SDL_Window *window)
 
 static void SEXOS_DestroyWindow(_THIS, SDL_Window *window)
 {
+    struct sex_sdl_vulkan_telemetry tel;
     (void)_this;
     if (window == shown_window) {
         shown_window = NULL;
+    }
+    if (sex_sdl_vulkan_get_telemetry(&tel) == 0 && tel.frames_presented > 0) {
+        SDL_LogDebug(SDL_LOG_CATEGORY_VIDEO,
+                     "SexOS Vulkan teardown frames=%llu avg_us=%llu starved=%llu",
+                     (unsigned long long)tel.frames_presented,
+                     (unsigned long long)tel.avg_frame_us,
+                     (unsigned long long)tel.starved_acquires);
     }
     sex_sdl_vulkan_reset_telemetry();
 }
@@ -283,6 +292,16 @@ static int SEXOS_Vulkan_LoadLibrary(_THIS, const char *path)
     }
     if (sex_sdl_vulkan_load(path, proc) != 0) {
         return SDL_SetError("Unsupported Vulkan loader path on SexOS");
+    }
+    {
+        const char *pm = SDL_GetHint("SDL_SEXOS_PRESENT_MODE");
+        if (pm && SDL_strcasecmp(pm, "mailbox") == 0) {
+            sex_sdl_vulkan_set_present_mode(1);
+        } else if (pm && SDL_strcasecmp(pm, "immediate") == 0) {
+            sex_sdl_vulkan_set_present_mode(0);
+        } else {
+            sex_sdl_vulkan_set_present_mode(2);
+        }
     }
     _this->vulkan_config.vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)proc;
     if (path) {

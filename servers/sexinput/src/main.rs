@@ -480,6 +480,72 @@ fn send_shell_gesture(msg: sex_pdx::space_slide::GestureMsg) -> bool {
     }
 }
 
+struct GamepadOutbox {
+    queue: [(u64, u64, u64, u64); 32],
+    head: usize,
+    len: usize,
+}
+
+impl GamepadOutbox {
+    const fn new() -> Self {
+        Self {
+            queue: [(0, 0, 0, 0); 32],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn send_or_defer(&mut self, op: u64, a0: u64, a1: u64, a2: u64) {
+        self.flush();
+        if self.len == 0 && send_shell_gamepad_msg(op, a0, a1, a2) {
+            return;
+        }
+        if self.len < self.queue.len() {
+            let tail = (self.head + self.len) % self.queue.len();
+            self.queue[tail] = (op, a0, a1, a2);
+            self.len += 1;
+        } else if op == sex_pdx::gamepad::OP_GAMEPAD_ATTACH || op == sex_pdx::gamepad::OP_GAMEPAD_DETACH {
+            // Preserve attach/detach transitions under bursty input by evicting oldest report.
+            let tail = (self.head + self.len - 1) % self.queue.len();
+            self.queue[tail] = (op, a0, a1, a2);
+        }
+    }
+
+    fn flush(&mut self) {
+        if !CAP_READY_SHELL.load(Ordering::Relaxed) {
+            return;
+        }
+        while self.len > 0 {
+            let (op, a0, a1, a2) = self.queue[self.head];
+            if !send_shell_gamepad_msg(op, a0, a1, a2) {
+                break;
+            }
+            self.head = (self.head + 1) % self.queue.len();
+            self.len -= 1;
+        }
+    }
+}
+
+fn send_shell_gamepad_msg(op: u64, a0: u64, a1: u64, a2: u64) -> bool {
+    if !CAP_READY_SHELL.load(Ordering::Relaxed) {
+        if !DEFER_EMITTED_SHELL.swap(true, Ordering::Relaxed) {
+            serial_println!("[bootgraph.edge.defer from=sexinput to=silk-shell slot=6 reason=missing_cap]");
+        }
+        return false;
+    }
+    match pdx_call_checked(SLOT_SHELL, op, a0, a1, a2) {
+        Ok(_) => true,
+        Err(err) if err == ERR_CAP_INVALID => {
+            CAP_READY_SHELL.store(false, Ordering::Relaxed);
+            if !DEFER_EMITTED_SHELL.swap(true, Ordering::Relaxed) {
+                serial_println!("[bootgraph.edge.defer from=sexinput to=silk-shell slot=6 reason=missing_cap]");
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 struct GestureOutbox {
     has_move: bool,
     move_dx_q12: i32,
@@ -676,6 +742,7 @@ pub extern "C" fn _start() -> ! {
     let mut pointer_outbox = PointerOutbox::new();
     let mut keyboard_outbox = KeyboardOutbox::new();
     let mut gesture_outbox = GestureOutbox::new();
+    let mut gamepad_outbox = GamepadOutbox::new();
     let mut input_arrival = InputArrival::new();
     let mut tick: u64 = 0;
     let mut kbd_proof_stage: u8 = 0;
@@ -763,7 +830,7 @@ pub extern "C" fn _start() -> ! {
                     | sex_pdx::gamepad::OP_GAMEPAD_REPORT
                     | sex_pdx::gamepad::OP_GAMEPAD_DETACH
             ) {
-                let _ = pdx_call_checked(SLOT_SHELL, req.type_id, req.arg0, req.arg1, req.arg2);
+                gamepad_outbox.send_or_defer(req.type_id, req.arg0, req.arg1, req.arg2);
                 break 'input_message;
             }
             if req.type_id == OP_USB_MOUSE_REPORT && pointer_outbox.available() == 0 {
@@ -1124,6 +1191,7 @@ pub extern "C" fn _start() -> ! {
         if poll_input_delivery(&mut keyboard_outbox,&mut pointer_outbox,send_shell_hid_event) {
             unsafe {LAST_BUTTONS=pointer_outbox.sent_buttons;}
         }
+        gamepad_outbox.flush();
 
         // 2c. Bounded one-shot keyboard cursor self-test.
         //     When KEYBOARD_CURSOR_ENABLED is set, fires exactly one EV_REL(0, -8)

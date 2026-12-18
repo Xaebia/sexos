@@ -4,6 +4,7 @@
 #include "SDL_internal.h"
 
 #include "SDL_events.h"
+#include "SDL_hints.h"
 #include "SDL_gamecontroller.h"
 #include "SDL_hidapi.h"
 #include "SDL_joystick.h"
@@ -56,8 +57,15 @@ void SDL_UnlockJoysticks(void)
 
 int SDL_JoystickInit(void)
 {
+    const char *dz = SDL_GetHint("SDL_SEXOS_STICK_DEADZONE");
     if (!g_joy_mutex) {
         g_joy_mutex = SDL_CreateMutex();
+    }
+    if (dz && *dz) {
+        int val = SDL_atoi(dz);
+        if (val >= 0 && val <= 32767) {
+            sex_sdl_pad_set_deadzone((int16_t)val, 1024, 1);
+        }
     }
     g_joy_init = SDL_TRUE;
     g_joy_quitting = SDL_FALSE;

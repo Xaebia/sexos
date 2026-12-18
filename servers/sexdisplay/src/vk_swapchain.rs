@@ -876,4 +876,31 @@ mod tests {
         assert_eq!(reg.handle_register_image(50, extra, 1920, 1080), STATUS_OK);
         assert_eq!(reg.active_count(), 5);
     }
+
+    #[test]
+    fn destroy_enforces_owner_and_frees_slot() {
+        let mut reg = SwapchainRegistry::new();
+        let owner_a = 11u32;
+        let owner_b = 22u32;
+        let sid = 777u32;
+
+        // Zero caller or surface_id rejected cleanly.
+        assert_eq!(reg.handle_destroy(0, sid), STATUS_ERR_INVALID_ARGS);
+        assert_eq!(reg.handle_destroy(owner_a, 0), STATUS_ERR_INVALID_ARGS);
+        assert_eq!(reg.handle_destroy(owner_a, sid), STATUS_ERR_SURFACE_NOT_FOUND);
+
+        let img = make_image_words(sid, 0, 1280, 720, SwapchainFormat::Argb8888, 0x5000_0000);
+        assert_eq!(reg.handle_register_image(owner_a, img, 1920, 1080), STATUS_OK);
+        assert_eq!(reg.active_count(), 1);
+
+        // Cross-PD destroy denied without removing surface.
+        assert_eq!(reg.handle_destroy(owner_b, sid), STATUS_ERR_INVALID_OWNER);
+        assert_eq!(reg.active_count(), 1);
+
+        // Owning PD destroys cleanly; duplicate destroy returns SURFACE_NOT_FOUND.
+        assert_eq!(reg.handle_destroy(owner_a, sid), STATUS_OK);
+        assert_eq!(reg.active_count(), 0);
+        assert!(reg.surface(sid).is_none());
+        assert_eq!(reg.handle_destroy(owner_a, sid), STATUS_ERR_SURFACE_NOT_FOUND);
+    }
 }

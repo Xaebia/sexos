@@ -32,9 +32,7 @@ fn send_attached_to(dest: sex_pdx::clipboard::Participant) {
 pub(crate) unsafe fn receive(msg: &sex_pdx::PdxMessage) -> bool {
     match msg.type_id {
         OP_GAMEPAD_ATTACH => {
-            if msg.caller_pd != sex_pdx::shell_ready::INPUT_PD_ID
-                || msg.caller_task != sex_pdx::shell_ready::INPUT_PD_ID
-            {
+            if !sex_pdx::gamepad::shell_input_caller_allowed(msg.caller_pd, msg.caller_task) {
                 return true;
             }
             let dev_id = msg.arg1 as u32 as i32;
@@ -53,9 +51,7 @@ pub(crate) unsafe fn receive(msg: &sex_pdx::PdxMessage) -> bool {
             true
         }
         OP_GAMEPAD_DETACH => {
-            if msg.caller_pd != sex_pdx::shell_ready::INPUT_PD_ID
-                || msg.caller_task != sex_pdx::shell_ready::INPUT_PD_ID
-            {
+            if !sex_pdx::gamepad::shell_input_caller_allowed(msg.caller_pd, msg.caller_task) {
                 return true;
             }
             let dev_id = msg.arg0 as u32 as i32;
@@ -71,9 +67,7 @@ pub(crate) unsafe fn receive(msg: &sex_pdx::PdxMessage) -> bool {
             true
         }
         OP_GAMEPAD_REPORT => {
-            if msg.caller_pd != sex_pdx::shell_ready::INPUT_PD_ID
-                || msg.caller_task != sex_pdx::shell_ready::INPUT_PD_ID
-            {
+            if !sex_pdx::gamepad::shell_input_caller_allowed(msg.caller_pd, msg.caller_task) {
                 return true;
             }
             if let Some(dest) = focused_program_participant() {
@@ -89,15 +83,12 @@ pub(crate) unsafe fn receive(msg: &sex_pdx::PdxMessage) -> bool {
             true
         }
         OP_GAMEPAD_OUTPUT | OP_GAMEPAD_FEATURE_SET | OP_GAMEPAD_FEATURE_GET => {
-            // Pure caller check: only the live focused App::Program may send rumble/HID output.
-            let allowed = focused_program_participant().is_some_and(|dest| {
-                dest.subject.pd == msg.caller_pd && dest.subject.task == msg.caller_task
-            });
-            if !allowed {
-                let _ = pdx_reply(msg.caller_pd, u64::MAX);
-                return true;
-            }
-            if msg.type_id == OP_GAMEPAD_FEATURE_GET {
+            let focused = focused_program_participant().map(|d| (d.subject.pd, d.subject.task));
+            if !sex_pdx::gamepad::shell_program_output_caller_allowed(
+                msg.caller_pd,
+                msg.caller_task,
+                focused,
+            ) {
                 let _ = pdx_reply(msg.caller_pd, u64::MAX);
                 return true;
             }

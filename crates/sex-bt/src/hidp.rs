@@ -29,12 +29,21 @@ pub const BOOT_KEYBOARD: u8 = 1;
 pub const BOOT_MOUSE: u8 = 2;
 
 /// Decode one interrupt-channel message.
+///
+/// Rule 9 notes:
+/// - Known console classic-BT report IDs follow Linux `hid-playstation.c` (`0x31` DualSense,
+///   `0x11` DualShock 4), `hid-nintendo.c` (`0x30` Switch Pro), and `hid-microsoft.c`
+///   (`0x01` with >= 15 payload bytes for Xbox Wireless BT, distinguished from 8-byte boot keyboard).
+/// - Fallback heuristic: since classic HID SDP descriptor parsing is not yet implemented,
+///   non-boot reports (`id` not `1`/`2`) with `report.len() >= 6` are forwarded as raw
+///   `Input::Gamepad` frames rather than silently dropped; non-gamepad consumer/vendor
+///   reports of >= 6 bytes on an unknown ID could trigger this fallback until SDP lands.
 pub fn input(msg: &[u8]) -> Option<Input> {
     let (&header, rest) = msg.split_first()?;
     if header != DATA_INPUT { return None; }
     let (&id, report) = rest.split_first()?;
     match id {
-        // DualSense BT (0x31), DS4 BT (0x11), Switch Pro (0x30), Xbox BT (0x01, len >= 16)
+        // DualSense BT (0x31), DS4 BT (0x11), Switch Pro (0x30), Xbox BT (0x01, payload >= 15)
         0x31 | 0x11 | 0x30 => pack_gamepad(rest),
         0x01 if report.len() >= 15 => pack_gamepad(rest),
         BOOT_KEYBOARD => hid::boot_keyboard(report),

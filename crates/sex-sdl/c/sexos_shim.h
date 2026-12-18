@@ -53,12 +53,25 @@ void sex_sdl_window_drawable_size(int32_t *w, int32_t *h);
 int32_t sex_sdl_poll(struct sex_sdl_event *out);
 
 /* Vulkan WSI bridge (VK_SEXOS_surface) & 60fps swapchain telemetry. */
+struct sex_sdl_vulkan_telemetry {
+    uint64_t frames_presented;
+    uint64_t on_budget_frames;
+    uint64_t fifo_presents;
+    uint64_t mailbox_presents;
+    uint64_t mailbox_supersedes;
+    uint64_t starved_acquires;
+    uint64_t dropped_input_events;
+    uint64_t last_frame_us;
+    uint64_t avg_frame_us;
+    uint64_t max_frame_us;
+};
+
 int32_t sex_sdl_vulkan_load(const char *path, void *proc_addr);
 void sex_sdl_vulkan_unload(void);
 void *sex_sdl_vulkan_get_proc_addr(void);
 int32_t sex_sdl_vulkan_create_surface(void *instance, uint64_t surface_id, uint64_t *out_surface);
 void sex_sdl_vulkan_set_present_mode(int32_t mode);
-uint64_t sex_sdl_vulkan_pace_present(uint64_t now_us);
+int32_t sex_sdl_vulkan_get_telemetry(struct sex_sdl_vulkan_telemetry *out);
 void sex_sdl_vulkan_reset_telemetry(void);
 
 /* USB/BT game controllers & HIDAPI mapping. */

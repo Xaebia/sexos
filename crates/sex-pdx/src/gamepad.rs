@@ -90,6 +90,38 @@ pub const fn unpack_detach(a0: u64) -> i32 {
     a0 as u32 as i32
 }
 
+#[cfg(not(test))]
+use crate::shell_ready::{INPUT_PD_ID, SHELL_PD_ID};
+#[cfg(test)]
+const SHELL_PD_ID: u32 = 3;
+#[cfg(test)]
+const INPUT_PD_ID: u32 = 4;
+
+/// Pure caller check for `SexUSB`: only `SilkShell` (`SHELL_PD_ID = 3`) may send
+/// gamepad rumble/LED output or HID feature requests to `SexUSB`.
+#[inline]
+pub const fn usb_output_caller_allowed(caller_pd: u32) -> bool {
+    caller_pd == SHELL_PD_ID
+}
+
+/// Pure caller check for `SilkShell`: `OP_GAMEPAD_{ATTACH,REPORT,DETACH}` only
+/// come from `SexInput` (`INPUT_PD_ID = 4`).
+#[inline]
+pub const fn shell_input_caller_allowed(caller_pd: u32, caller_task: u32) -> bool {
+    caller_pd == INPUT_PD_ID && caller_task == INPUT_PD_ID
+}
+
+/// Pure caller check for `SilkShell`: `OP_GAMEPAD_{OUTPUT,FEATURE_SET,FEATURE_GET}`
+/// only come from the live focused `App::Program` participant.
+#[inline]
+pub fn shell_program_output_caller_allowed(
+    caller_pd: u32,
+    caller_task: u32,
+    focused: Option<(u32, u32)>,
+) -> bool {
+    matches!(focused, Some((pd, task)) if pd == caller_pd && task == caller_task)
+}
+
 /// Encode up to 16 bytes of a raw HID input report into one PDX message.
 #[inline]
 pub fn pack_report_chunk(dev_id: i32, chunk: &[u8], eof: bool) -> (u64, u64, u64) {
@@ -226,5 +258,21 @@ mod tests {
         assert!(is_known_gamepad_vid_pid(0x054C, 0x0CE6));
         assert!(is_known_gamepad_vid_pid(0x045E, 0x0B13));
         assert!(is_known_gamepad_vid_pid(0x057E, 0x2009));
+    }
+
+    #[test]
+    fn caller_checks_enforce_shell_input_and_focused_program_only() {
+        assert!(usb_output_caller_allowed(3));
+        assert!(!usb_output_caller_allowed(0));
+        assert!(!usb_output_caller_allowed(15));
+
+        assert!(shell_input_caller_allowed(4, 4));
+        assert!(!shell_input_caller_allowed(4, 99));
+        assert!(!shell_input_caller_allowed(15, 4));
+
+        assert!(shell_program_output_caller_allowed(20, 4, Some((20, 4))));
+        assert!(!shell_program_output_caller_allowed(20, 5, Some((20, 4))));
+        assert!(!shell_program_output_caller_allowed(21, 4, Some((20, 4))));
+        assert!(!shell_program_output_caller_allowed(20, 4, None));
     }
 }

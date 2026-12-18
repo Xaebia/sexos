@@ -8,11 +8,11 @@
 //! the USB device or Bluetooth (`bt_hci`).
 
 use super::Usb;
-use crate::{send_report_to_sexinput, SLOT_USB_SEXINPUT};
+use crate::send_report_to_sexinput;
 use sex_pdx::bt_hci::{HidOutput, Shared as BtShared};
 use sex_pdx::gamepad::{
     self, AttachInfo, BUS_BLUETOOTH, BUS_USB, OP_GAMEPAD_ATTACH, OP_GAMEPAD_DETACH,
-    OP_GAMEPAD_FEATURE_SET, OP_GAMEPAD_OUTPUT, OP_GAMEPAD_REPORT,
+    OP_GAMEPAD_FEATURE_SET, OP_GAMEPAD_REPORT,
 };
 use sex_pdx::serial_record as log;
 
@@ -75,7 +75,6 @@ fn send_attach(slot: &PadSlot) {
         version: slot.version,
     });
     let _ = send_report_to_sexinput(OP_GAMEPAD_ATTACH, a0, a1, a2);
-    let _ = SLOT_USB_SEXINPUT;
 }
 
 fn send_detach(dev_id: i32) {
@@ -121,6 +120,23 @@ impl Usb {
             out_len: 0,
         };
         send_attach(&table[pos]);
+        // Rule 9 hardware init notes (Linux xpad.c / hid-nintendo.c):
+        // - Xbox One/Series (0x045e): Linux `xpadone_start_input()` sends GIP power-on
+        //   `[0x05, 0x20, 0x00, 0x01, 0x00]` over the interrupt OUT endpoint (`0x02`).
+        //   When no interrupt OUT pipe is opened yet we issue HID SET_REPORT best-effort
+        //   on EP0 (works on GIP-HID bridges; native GIP bulk/intr OUT needs `intr_out`).
+        // - Switch Pro (0x057e:0x2009): Linux `joycon_send_usb_cmd()` sends USB handshake
+        //   `[0x80, 0x02]` + baud `[0x80, 0x04]` over interrupt OUT; raw HID mode works
+        //   on interfaces that already respond without Switch proprietary baud handshake.
+        if gamepad::is_xbox_vendor_class(vendor, product) {
+            if let Some(mem) = self.dev[i].mem {
+                let gip_start: [u8; 5] = [0x05, 0x20, 0x00, 0x01, 0x00];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(gip_start.as_ptr(), mem.buf.1 as *mut u8, gip_start.len());
+                }
+                let _ = self.get(i, 0x21, 0x09, 0x0205, iface as u16, mem.buf.0, gip_start.len() as u16);
+            }
+        }
         log!(
             "[sexusb.gamepad.attach] bus=usb dev_id={} slot={} iface={} vid={:#06x} pid={:#06x}",
             dev_id,
@@ -267,5 +283,40 @@ impl Usb {
             }
         }
         u64::MAX
+    }
+
+    /// Dispatch `OP_GAMEPAD_FEATURE_GET` (`(dev_id << 16) | report_id`, `cap`) over USB EP0
+    /// HID `GET_REPORT` (`0xA1, 0x01, 0x0300 | report_id`). Returns up to 8 feature bytes
+    /// packed little-endian (`u64::MAX` on BT/unimplemented or hardware failure).
+    pub fn gamepad_feature_get_request(&mut self, a0: u64, a1: u64) -> u64 {
+        let dev_id = ((a0 >> 16) & 0xFFFF_FFFF) as u32 as i32;
+        let report_id = (a0 & 0xFF) as u16;
+        let cap = (a1 as usize).clamp(1, 8);
+        let Some((bus, usb_idx, iface)) = pads()
+            .iter()
+            .find(|p| p.active && p.dev_id == dev_id)
+            .map(|p| (p.bus, p.usb_idx, p.iface))
+        else {
+            return u64::MAX;
+        };
+        if bus != BUS_USB || usb_idx >= super::MAX_DEVICES || !self.dev[usb_idx].used {
+            return u64::MAX;
+        }
+        let Some(mem) = self.dev[usb_idx].mem else {
+            return u64::MAX;
+        };
+        let Ok(got) = self.get(usb_idx, 0xA1, 0x01, 0x0300u16 | report_id, iface as u16, mem.buf.0, cap as u16) else {
+            return u64::MAX;
+        };
+        let n = (got as usize).min(cap).min(8);
+        if n == 0 {
+            return u64::MAX;
+        }
+        let mut out = [0u8; 8];
+        unsafe {
+            core::ptr::copy_nonoverlapping(mem.buf.1 as *const u8, out.as_mut_ptr(), n);
+        }
+        let val = u64::from_le_bytes(out);
+        if val == u64::MAX { 0 } else { val }
     }
 }

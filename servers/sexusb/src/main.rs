@@ -453,12 +453,17 @@ pub extern "C" fn _start() -> ! {
             }
             if m.type_id == sex_pdx::gamepad::OP_GAMEPAD_OUTPUT
                 || m.type_id == sex_pdx::gamepad::OP_GAMEPAD_FEATURE_SET
+                || m.type_id == sex_pdx::gamepad::OP_GAMEPAD_FEATURE_GET
             {
-                if m.caller_pd != sex_pdx::shell_ready::SHELL_PD_ID {
+                if !sex_pdx::gamepad::usb_output_caller_allowed(m.caller_pd) {
                     let _ = sex_pdx::pdx_reply(m.caller_pd, u64::MAX);
                     continue;
                 }
-                let res = usb.gamepad_output_request(m.type_id, m.arg0, m.arg1, m.arg2);
+                let res = if m.type_id == sex_pdx::gamepad::OP_GAMEPAD_FEATURE_GET {
+                    usb.gamepad_feature_get_request(m.arg0, m.arg1)
+                } else {
+                    usb.gamepad_output_request(m.type_id, m.arg0, m.arg1, m.arg2)
+                };
                 let _ = sex_pdx::pdx_reply(m.caller_pd, res);
                 continue;
             }

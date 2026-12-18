@@ -262,6 +262,14 @@ impl HidDevices {
     fn count(&self) -> u32 { self.slots.iter().filter(|s| s.is_some()).count() as u32 }
 }
 
+/// Rule 9 assumption: `sex-bt` does not yet query classic Bluetooth SDP PnP/Device ID
+/// (`0x1200`) attributes or HOGP PnP ID (`0x2A50`). Until SDP Device ID parsing lands,
+/// infer representative controller VID:PIDs from standard classic BT HID report IDs:
+/// - `0x31` -> DualSense (`0x054C:0x0CE6`, Linux `drivers/hid/hid-playstation.c`)
+/// - `0x11` -> DualShock 4 (`0x054C:0x09CC`, Linux `drivers/hid/hid-playstation.c`)
+/// - `0x30` -> Switch Pro (`0x057E:0x2009`, Linux `drivers/hid/hid-nintendo.c`)
+/// - `0x01` (len >= 16) -> Xbox Wireless (`0x045E:0x0B13`, Linux `drivers/hid/hid-microsoft.c`)
+/// Fallback `(0, 0)` routes through generic HID gamepad handling in `sex-sdl`.
 fn infer_bt_gamepad_ids(data: &[u8]) -> (u16, u16) {
     match data.first().copied() {
         Some(0x31) => (0x054C, 0x0CE6), // DualSense BT

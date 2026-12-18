@@ -1393,6 +1393,7 @@ impl HermitHidTransport {
             | (total as u64);
         let slot = if bus == BUS_USB { SLOT_USB_HOST } else { SLOT_INPUT };
         let mut sent_any = false;
+        let mut all_ok = true;
         for (idx, chunk) in report[..total].chunks(8).enumerate() {
             let mut w = [0u8; 8];
             w[..chunk.len()].copy_from_slice(chunk);
@@ -1401,18 +1402,18 @@ impl HermitHidTransport {
             let call_res = pdx_call_checked(SLOT_SHELL, op, header, seq, payload)
                 .or_else(|_| pdx_call_checked(slot, op, header, seq, payload))
                 .or_else(|_| pdx_call_checked(SLOT_INPUT, op, header, seq, payload));
-            if call_res.is_ok() {
+            if matches!(call_res, Ok(v) if v != u64::MAX) {
                 sent_any = true;
             } else {
+                all_ok = false;
                 break;
             }
         }
         let _ = Self::pack_chunk(report, 0, true);
-        if sent_any {
+        if sent_any && all_ok {
             Ok(total)
         } else {
-            // Route absent in minimal BOOT row; keep local report state intact without failing SDL_hid_write.
-            Ok(total)
+            Err(-1)
         }
     }
 }
@@ -1467,7 +1468,7 @@ impl HidTransport for HermitHidTransport {
         }
 
         // 2. Non-blocking poll of USB host HID endpoint if granted to this task.
-        let target_id = devices.first().map_or(1, |d| d.instance_id);
+        let target_id = devices.first().map_or(1, |d| d.host_dev_id);
         if let Ok(word) = pdx_call_checked(SLOT_USB_HOST, Self::OP_USB_HID_REPORT, target_id as u64, 0, 0) {
             if word != 0 && word != u64::MAX {
                 let bytes = word.to_le_bytes();
@@ -1523,6 +1524,7 @@ fn default_hid_transport() -> Box<dyn HidTransport> {
 #[derive(Clone, Debug)]
 pub struct ControllerDevice {
     pub instance_id: i32,
+    pub host_dev_id: i32,
     pub player_index: i32,
     pub bus: u16,
     pub vendor_id: u16,
@@ -1618,6 +1620,34 @@ impl ControllerManager {
         custom_name: Option<&str>,
     ) -> i32 {
         let id = self.next_instance_id;
+        self.attach_with_host_id(id, bus, vendor_id, product_id, version, custom_name)
+    }
+
+    pub fn attach_host_device(
+        &mut self,
+        host_dev_id: i32,
+        bus: u16,
+        vendor_id: u16,
+        product_id: u16,
+        version: u16,
+        custom_name: Option<&str>,
+    ) -> i32 {
+        if let Some(existing) = self.device_by_host_id(host_dev_id) {
+            return existing.instance_id;
+        }
+        self.attach_with_host_id(host_dev_id, bus, vendor_id, product_id, version, custom_name)
+    }
+
+    fn attach_with_host_id(
+        &mut self,
+        host_dev_id: i32,
+        bus: u16,
+        vendor_id: u16,
+        product_id: u16,
+        version: u16,
+        custom_name: Option<&str>,
+    ) -> i32 {
+        let id = self.next_instance_id;
         self.next_instance_id += 1;
         let (kind, default_name) = identify_controller(vendor_id, product_id);
         let guid = ControllerGuid::from_hid(bus, vendor_id, product_id, version);
@@ -1628,9 +1658,10 @@ impl ControllerManager {
                 .insert(hex.clone(), ControllerMapping::identity(&hex, &name));
         }
         let player_index = self.devices.len() as i32;
-        let path = format!("sexos://hid/{bus:02x}/{vendor_id:04x}:{product_id:04x}/{id}");
+        let path = format!("sexos://hid/{bus:02x}/{vendor_id:04x}:{product_id:04x}/{host_dev_id}");
         self.devices.push(ControllerDevice {
             instance_id: id,
+            host_dev_id,
             player_index,
             bus,
             vendor_id,
@@ -1691,6 +1722,17 @@ impl ControllerManager {
         self.devices
             .iter_mut()
             .find(|d| d.instance_id == instance_id)
+    }
+
+    pub fn device_by_host_id(&self, host_dev_id: i32) -> Option<&ControllerDevice> {
+        self.devices.iter().find(|d| d.host_dev_id == host_dev_id)
+    }
+
+    pub fn detach_host_device(&mut self, host_dev_id: i32) -> bool {
+        let Some(instance_id) = self.device_by_host_id(host_dev_id).map(|d| d.instance_id) else {
+            return false;
+        };
+        self.detach(instance_id)
     }
 
     pub fn set_generic_descriptor(&mut self, instance_id: i32, desc: &[u8]) -> bool {
@@ -1761,33 +1803,33 @@ impl ControllerManager {
     }
 
     pub fn set_rumble(&mut self, instance_id: i32, low_freq: u16, high_freq: u16) -> bool {
-        let (bus, out) = {
+        let (host_dev_id, bus, out) = {
             let Some(d) = self.device_by_id_mut(instance_id) else {
                 return false;
             };
             d.rumble = (low_freq, high_freq);
             let out = encode_output_report_for_bus(d.kind, d.bus, low_freq, high_freq, d.led);
             d.last_output_report = out.clone();
-            (d.bus, out)
+            (d.host_dev_id, d.bus, out)
         };
         if !out.is_empty() {
-            let _ = self.transport.send_output_report(instance_id, bus, &out);
+            let _ = self.transport.send_output_report(host_dev_id, bus, &out);
         }
         true
     }
 
     pub fn set_led(&mut self, instance_id: i32, r: u8, g: u8, b: u8) -> bool {
-        let (bus, out) = {
+        let (host_dev_id, bus, out) = {
             let Some(d) = self.device_by_id_mut(instance_id) else {
                 return false;
             };
             d.led = [r, g, b];
             let out = encode_output_report_for_bus(d.kind, d.bus, d.rumble.0, d.rumble.1, d.led);
             d.last_output_report = out.clone();
-            (d.bus, out)
+            (d.host_dev_id, d.bus, out)
         };
         if !out.is_empty() {
-            let _ = self.transport.send_output_report(instance_id, bus, &out);
+            let _ = self.transport.send_output_report(host_dev_id, bus, &out);
         }
         true
     }
@@ -1795,35 +1837,40 @@ impl ControllerManager {
     pub fn pump_hid(&mut self) -> usize {
         if let Ok(mut dq) = LIVE_DETACH_QUEUE.lock() {
             while let Some(id) = dq.pop_front() {
-                let _ = self.detach(id);
+                if !self.detach_host_device(id) {
+                    let _ = self.detach(id);
+                }
             }
         }
         let mut processed = 0usize;
         for _ in 0..64 {
-            let Some((attach_desc, mut target_id, report)) =
+            let Some((attach_desc, host_or_inst_id, report)) =
                 self.transport.poll_input_report(&self.devices)
             else {
                 break;
             };
-            if let Some(desc) = attach_desc {
-                if self.device_by_id(target_id).is_none() {
-                    target_id = self.attach(
-                        desc.bus,
-                        desc.vendor_id,
-                        desc.product_id,
-                        desc.version,
-                        desc.name.as_deref(),
-                    );
-                }
-            }
+            let target_instance_id = if let Some(desc) = attach_desc {
+                self.attach_host_device(
+                    host_or_inst_id,
+                    desc.bus,
+                    desc.vendor_id,
+                    desc.product_id,
+                    desc.version,
+                    desc.name.as_deref(),
+                )
+            } else {
+                self.device_by_host_id(host_or_inst_id)
+                    .map(|d| d.instance_id)
+                    .unwrap_or(host_or_inst_id)
+            };
             if !report.is_empty() {
-                if let Some(dev) = self.device_by_id_mut(target_id) {
+                if let Some(dev) = self.device_by_id_mut(target_instance_id) {
                     if dev.hid_rx_queue.len() >= 64 {
                         dev.hid_rx_queue.pop_front();
                     }
                     dev.hid_rx_queue.push_back(report.clone());
                 }
-                let _ = self.feed_hid_report(target_id, &report);
+                let _ = self.feed_hid_report(target_instance_id, &report);
                 processed += 1;
             }
         }
@@ -1867,14 +1914,14 @@ impl ControllerManager {
         if data.is_empty() {
             return -1;
         }
-        let bus = {
+        let (host_dev_id, bus) = {
             let Some(d) = self.device_by_id_mut(instance_id) else {
                 return -1;
             };
             d.last_output_report = data.to_vec();
-            d.bus
+            (d.host_dev_id, d.bus)
         };
-        match self.transport.send_output_report(instance_id, bus, data) {
+        match self.transport.send_output_report(host_dev_id, bus, data) {
             Ok(n) => n as i32,
             Err(e) => e,
         }
@@ -1884,14 +1931,14 @@ impl ControllerManager {
         if data.is_empty() {
             return -1;
         }
-        let bus = {
+        let (host_dev_id, bus) = {
             let Some(d) = self.device_by_id_mut(instance_id) else {
                 return -1;
             };
             d.feature_reports.insert(data[0], data.to_vec());
-            d.bus
+            (d.host_dev_id, d.bus)
         };
-        match self.transport.send_feature_report(instance_id, bus, data) {
+        match self.transport.send_feature_report(host_dev_id, bus, data) {
             Ok(n) => n as i32,
             Err(e) => e,
         }
@@ -1902,15 +1949,15 @@ impl ControllerManager {
             return -1;
         }
         let report_id = out[0];
-        let (bus, cached) = {
+        let (host_dev_id, bus, cached) = {
             let Some(d) = self.device_by_id(instance_id) else {
                 return -1;
             };
-            (d.bus, d.feature_reports.get(&report_id).cloned())
+            (d.host_dev_id, d.bus, d.feature_reports.get(&report_id).cloned())
         };
         if let Ok(live) = self
             .transport
-            .get_feature_report(instance_id, bus, report_id, out.len())
+            .get_feature_report(host_dev_id, bus, report_id, out.len())
         {
             if let Some(d) = self.device_by_id_mut(instance_id) {
                 d.feature_reports.insert(report_id, live.clone());
@@ -2580,5 +2627,64 @@ mod tests {
         assert_eq!(ds4_bt[0], 0x11);
         let xb_bt = encode_output_report_for_bus(ControllerType::XboxOne, BUS_BLUETOOTH, 0x8000, 0x4000, [0; 3]);
         assert_eq!(xb_bt[0], 0x03);
+    }
+
+    #[test]
+    fn host_dev_id_and_instance_id_roundtrip_attach_report_rumble_detach() {
+        let outputs: std::sync::Arc<std::sync::Mutex<Vec<(i32, u16, Vec<u8>)>>> =
+            Default::default();
+        let mut mgr = ControllerManager::with_transport(Box::new(MockHidTransport {
+            incoming: VecDeque::from([
+                // SexUSB allocates host_dev_id = 1 (instance_id will be 0).
+                (
+                    Some(HidDeviceDesc {
+                        bus: BUS_USB,
+                        vendor_id: 0x054C,
+                        product_id: 0x0CE6,
+                        version: 0x0100,
+                        name: None,
+                    }),
+                    1,
+                    Vec::new(),
+                ),
+                // Subsequent report arrives stamped with host_dev_id = 1 (NOT instance_id = 0).
+                (
+                    None,
+                    1,
+                    vec![
+                        0x01, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
+                    ],
+                ),
+            ]),
+            sent_outputs: outputs.clone(),
+            sent_features: Default::default(),
+        }));
+
+        assert_eq!(mgr.pump_hid(), 1);
+        assert_eq!(mgr.count(), 1);
+        let dev = mgr.device_by_index(0).unwrap();
+        assert_eq!(dev.instance_id, 0);
+        assert_eq!(dev.host_dev_id, 1);
+        assert_eq!(dev.mapped_state.buttons[ControllerButton::A as usize], 1);
+
+        // SDL calls set_rumble(instance_id = 0); transport receives host_dev_id = 1!
+        assert!(mgr.set_rumble(0, 0x7000, 0x3000));
+        {
+            let sent = outputs.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, 1);
+            assert_eq!(sent[0].1, BUS_USB);
+        }
+
+        // Host detach stamped with host_dev_id = 1 removes instance_id = 0 cleanly!
+        assert!(mgr.detach_host_device(1));
+        assert_eq!(mgr.count(), 0);
+        let mut saw_removed_0 = false;
+        while let Some(ev) = mgr.pop_event() {
+            if ev.kind == PAD_EVENT_REMOVED && ev.instance_id == 0 {
+                saw_removed_0 = true;
+            }
+        }
+        assert!(saw_removed_0);
     }
 }
