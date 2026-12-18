@@ -36,6 +36,33 @@ PINS = (
     ('timed', 'servers/sexnet/src/main.rs', '643322e604d6eadb9fec451b5224ef09d4a7e5e7a6897c077d4c8ad1e9626020'),  # PR 1324 + PR 1412 + PR 1463: Wi-Fi MSI-X irq_wait 64 ms idle sleep (when armed) and RTL8852CE dispatch; receive loop two-tick wait unchanged, 2026-12-18
 
     ('timed', 'apps/spindle/src/main.rs', '3c08ea7cf684d33c2ac0e76135e13070cfb75e5fb6ec4cae0ce3d6a476cf5bdf'),  # PR 1196: 5 GHz selection + hidden 5 GHz rescan wiring; sys_wait_self_ticks main loop wait unchanged, 2026-12-18
+    ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', 'a809a59abf7832c5e7be9c387a540d385cb18daca765af36f0f3db08b527936f'),  # MW3 Lane 5: restricted power::RAPL against PLATYPUS (PROFILE full, FIRMWARE idle-only, SENSE/REQUEST denied), 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', 'ac4387325cca2d482fa910350afb0f1b2f8b13f15acdb0fabcb4f413a46ccb93'),  # MW3 Lane 5 + #1514 program pool merge: timed wait invariant unchanged (OP_DEVICE_SLEEP D3HOT|PME_WAKE + program pool routes), 2026-12-18
+
+    ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', '786315ee065a94018a753b2ba1564f192b0f4271a9baad6363444af1bd5ca061'),  # MW3 Lane 5: added DEFAULT_SLEEP_TIERS const in crates/sex-pdx/src/power.rs; power state contract preserved, 2026-12-18
+
+    ('acpi', '15f0ea9dd894be2cfcbd9627643713848c9604a22015a67aa74218345334299c', '0d7d49b6a0b9acf39a55d00f3c682c59a1fc87fd4298719334795137438ced5f'),  # MW3 Lane 5: const tier_shift for sleep_tier_of/pack_sleep_tiers in crates/sex-pdx/src/power.rs; power state contract preserved, 2026-12-18
+
+    ('acpi', '15f0ea9dd894be2cfcbd9627643713848c9604a22015a67aa74218345334299c', 'c0e171035ea544a73b39325ff2c4a9612c5ac403631af5026bc495cb82c9d3d6'),  # MW3 Lane 5: added sleep_tier_of/pack_sleep_tiers in crates/sex-pdx/src/power.rs; power state contract preserved, 2026-12-18
+
+    ('timed', 'servers/sexusb/src/main.rs', 'b97839e5b77b8ae6ce07dc4669a38e1ed689fd97d6f90aff6e7f1a177936307f'),  # MW3 Lane 5: wired OP_SLEEP_ACK in OP_DEVICE_SLEEP handler; USB event loop unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '79203b890b7a1ddafe5e60e0149121729bc36bd3f89bb196210dcfd8745c54f3'),  # MW3 Lane 5: wired PME_WAKE D3hot/D0 in OP_DEVICE_SLEEP handler; event wait unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/smp.rs', '4c974bf30ab193e755bb303518e522e7140831b63629ce44db719e6998379177'),  # MW3 Lane 5: added per-AP S3 resume context/entry with ap_park_or_resume and sequential INIT-SIPI-SIPI rejoin; existing boot timeout unchanged, 2026-12-18
+
+    ('acpi', 'bb371ad9324a0326f55692d5b342bac2055b73f268762d7053251a6d4e1d9ff2', '6a0c2b9a8a40ee4cfaceb7c869523b68aac056fc55f23003cfa8379a558e795e'),  # mw3 power-suspend: live AcpiPowerGovernor, SuspendOrchestrator, FW_SLEEP_COMMIT, FW_S3_TYP, RAPL; 64-tick wait unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '2b92412b707fece29bce164c98b95ec8b0800ab6f41f5b2bf58c41af200a3a65'),  # mw3 power-suspend: real OP_DEVICE_SLEEP IRQ disarm/D3hot/ack and resume D0; receive loop and two-tick envelope unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/smp.rs', '521239cf09cdcb6a4438ad0f59cd4aca6d092ec8be1c8264d179bd5e2c4a3d64'),  # mw3 power-suspend: AP park/unpark loop and S3 AP reset; tlb shootdown and wait invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/program_workers.rs', 'fn-v1:65c77b49409936266386269339e4892ad21aeeaca0afd172075dd41bc5b86172'),  # mw3 power-suspend: K4 earliest-deadline atomic and sync_ticks on arm; wait/unpark invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/program_records.rs', 'fn-v1:309a8c34cf038d3676cc3c0e804266d79f30ebede2ba7ff7fc0af7e2917f3b71'),  # mw3 power-suspend: K4 earliest-deadline atomic for tickless sleep bound; wheel and wake invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:be0b9eaabd622b5e58121df3c6cfa822b72520d2c87d5d12e53444f385728288'),  # mw3 power-suspend: K4 TSC-deadline catchup, park/rtc wake handlers, safe rdmsr/wrmsr; wait invariants unchanged, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 

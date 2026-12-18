@@ -13,5 +13,6 @@ sex-hwdb = { path = "../../crates/sex-hwdb" }
 sex-amd-pm = { path = "../../crates/sex-amd-pm" }
 sex-acp = { path = "../../crates/sex-acp" }
 sex-gpu-amd = { path = "../../crates/sex-gpu-amd", default-features = false }
+sex-suspend = { path = "../../crates/sex-suspend" }
 linked_list_allocator = "0.10.5"
 acpi = { version = "6.1.1", default-features = false, features = ["alloc", "aml"] }
