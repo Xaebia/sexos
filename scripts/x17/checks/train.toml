@@ -13,7 +13,8 @@ expect = ['source=crystal']
 send = "crashes"
 wait = 6
 expect = ['Nothing has crashed\.|earlier start']
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+# An earlier start's record is fine; one from this start is a crash since boot.
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'this start, \d+ s in']
 
 # The tether came up on its own: nobody typed `tether` or opened the Tether app.
 # A train whose x17 needs a hand to reconnect fails here (run_checks.py also waits

@@ -26,4 +26,5 @@ forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 send = "crashes"
 wait = 6
 expect = ['Nothing has crashed\.|earlier start']
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+# An earlier start's record is fine; one from this start is a crash since boot.
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'this start, \d+ s in']
