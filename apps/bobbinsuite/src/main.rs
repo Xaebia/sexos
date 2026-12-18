@@ -462,6 +462,12 @@ pub extern "C" fn _start() -> ! {
             },
         };
         let compile_ms = sex_pdx::get_ticks().saturating_sub(t0);
+        // This loan has no room for NVK's local-memory area (per TPC, times 20 TPCs), so
+        // a kernel that spills would fault: refuse it here.
+        if k.local_bytes > 0 {
+            sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=spills local_bytes={}", case.name, k.local_bytes);
+            continue;
+        }
         if k.bytes.len() as u64 > ROOT1_AT - PROGRAM1_AT {
             sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=code_too_big bytes={}", case.name, k.bytes.len());
             continue;

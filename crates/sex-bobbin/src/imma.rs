@@ -123,5 +123,6 @@ pub fn tile_mma(kind: Mma, k_steps: u32) -> Option<Kernel> {
         push_bytes: 8,
         shared_bytes: 0,
         barriers: 0,
+        local_bytes: 0,
     })
 }

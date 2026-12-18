@@ -1213,7 +1213,7 @@ fn addr64(r: u8, off: i32) -> String {
 /// A shared-memory address (32-bit): `[R3]`, `[R3+0x400]`, or `[0x400]` from RZ.
 /// Local memory: nvdisasm spells an RZ base as the bare offset, `[0x40]`.
 fn laddr(r: u8, off: i32) -> String {
-    if r == RZ { alloc::format!("[{off:#x}]") } else { saddr(r, off) }
+    if r == RZ && off != 0 { alloc::format!("[{off:#x}]") } else { saddr(r, off) }
 }
 
 fn saddr(r: u8, off: i32) -> String {
