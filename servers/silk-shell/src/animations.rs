@@ -85,9 +85,10 @@ mod tests {
         assert!(in_shape(250, 100, b, 1));
         assert!(!in_shape(399, 299, b, 1));
         assert_eq!(cycle().0, Look::Still);
-        assert!(!motion() && motion_arg2() == 0);
+        // Bit 2 always says a refresh choice rides along (0 = auto here).
+        assert!(!motion() && motion_arg2() == 1 << 2);
         assert_eq!(cycle().0, Look::Plain);
-        assert_eq!(motion_arg2(), 1);
+        assert_eq!(motion_arg2(), 1 | 1 << 2);
         assert!(in_shape(100, 100, b, 1));
         assert_eq!(cycle().0, Look::Full);
         assert!(motion());
