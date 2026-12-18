@@ -1,7 +1,7 @@
 # Zebra (our LLM engine) on the RTX 3070 through Satin + Bobbin: the same greedy reply
 # on the CPU (float reference: --f32-acts) and on the GPU. Needs the NVIDIA entry
 # (`boot once nvidia`), the GPU service up, and a Q4_K_M Llama-family GGUF at MODEL
-# (Llama-3.2-1B-Instruct-Q4_K_M: `zebra pull http://MAC:PORT/... /models/llama-1b.gguf`).
+# (Llama-3.2-1B-Instruct-Q4_K_M: `zebra pull http://MAC:PORT/... /models/llama32-3b-mlx4.gguf`).
 name = "pr-zebra-gpu"
 about = "zebra run on the GPU gives the CPU's greedy reply"
 proof = "P3"
@@ -12,17 +12,17 @@ wait = 6
 expect = ['driver_held|rm\.ready']
 
 [[step]]
-send = "run zebra run /models/llama-1b.gguf -p \"The capital of France is\" -n 24 --temp 0 --f32-acts --cpu"
-wait = 120
+send = "run zebra run /models/llama32-3b-mlx4.gguf -p \"The capital of France is\" -n 24 --temp 0 --f32-acts --cpu"
+wait = 300
 
 [[step]]
-send = "run zebra run /models/llama-1b.gguf -p \"The capital of France is\" -n 24 --temp 0 --f32-acts"
-wait = 180
+send = "run zebra run /models/llama32-3b-mlx4.gguf -p \"The capital of France is\" -n 24 --temp 0 --f32-acts"
+wait = 300
 
 [[step]]
 send = "hw zebra.gpu"
 wait = 6
-expect = ['\[zebra\.gpu\] loaded layers=16']
+expect = ['\[zebra\.gpu\] loaded layers=28']
 forbid = ['\[zebra\.gpu\] fail', '(?i)panic']
 
 [[step]]

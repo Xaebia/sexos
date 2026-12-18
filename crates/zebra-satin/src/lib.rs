@@ -13,7 +13,7 @@
 //! attention, output matvec + residual, rms_norm, gate/up matvecs, SiLU*up, down
 //! matvec + residual; then the final norm and the output layer when logits are wanted.
 //! The matvecs dequantise in f32 (Q4_K, Q6_K), so the CPU's `--exact` mode is the
-//! reference. Dense llama/qwen2/qwen3 models with Q4_K/Q6_K matrices; anything else
+//! reference. Dense llama/qwen2/qwen3 models with Q4_K/Q6_K matrices or `zebra import`'s MLX 4-bit (A4_64); anything else
 //! stays on the CPU.
 use std::sync::{Arc, Mutex};
 
@@ -25,8 +25,9 @@ use zebra::quant::GgmlType;
 use zebra_cli::GpuBackend;
 
 const PAGE: u64 = 4096;
-/// Most positions a sequence holds (the KV cache is sized once, at load).
-const MAX_CTX: usize = 4096;
+/// Most positions a sequence holds (the KV cache is sized once, at load; 1024 keeps
+/// Llama 3.2 3B's 1.8 GB of weights and its KV cache inside lane 0's 2 GiB).
+const MAX_CTX: usize = 1024;
 /// Most tokens one `run` takes (they still go one pass each).
 const BATCH: usize = 64;
 const MAX_SM_COUNT: u32 = 40;
@@ -74,6 +75,7 @@ struct Pipes {
     rms_norm: Pipeline,
     q4k: Pipeline,
     q6k: Pipeline,
+    a4: Pipeline,
     rope: Pipeline,
     kv_store: Pipeline,
     attention: Pipeline,
@@ -207,6 +209,7 @@ impl St {
         let p = match w.ty {
             GgmlType::Q4_K => &self.pipes.q4k,
             GgmlType::Q6_K => &self.pipes.q6k,
+            GgmlType::A4_64 => &self.pipes.a4,
             t => return Err(format!("matvec {t:?}")),
         };
         c.dispatch(dev, p, &[&w.buf, x, y], &[w.cols, w.rows], groups(w.rows as usize, 4)).map_err(e("matvec"))
@@ -428,6 +431,7 @@ pub struct SatinModel<P: Platform> {
 fn kind(m: &Mat<'_>) -> Result<(), String> {
     match m.ty {
         GgmlType::Q4_K | GgmlType::Q6_K if m.cols % 256 == 0 => Ok(()),
+        GgmlType::A4_64 if m.cols % 64 == 0 => Ok(()),
         t => Err(format!("{t:?} {}x{} matrices are not on the GPU yet", m.rows, m.cols)),
     }
 }
@@ -506,6 +510,7 @@ impl<P: Platform> SatinModel<P> {
             rms_norm: pipe(&mut dev, "rms_norm", spv!("rms_norm"))?,
             q4k: pipe(&mut dev, "matvec_q4k", spv!("matvec_q4k"))?,
             q6k: pipe(&mut dev, "matvec_q6k", spv!("matvec_q6k"))?,
+            a4: pipe(&mut dev, "matvec_a4", spv!("matvec_a4"))?,
             rope: pipe(&mut dev, "rope", spv!("rope"))?,
             kv_store: pipe(&mut dev, "kv_store", spv!("kv_store"))?,
             attention: pipe(&mut dev, "attention", spv!("attention"))?,

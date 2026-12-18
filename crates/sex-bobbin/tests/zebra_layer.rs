@@ -26,6 +26,7 @@ macro_rules! kernel {
 }
 
 kernel!(matvec_q6k_compiles, "matvec_q6k");
+kernel!(matvec_a4_compiles, "matvec_a4");
 kernel!(kv_store_compiles, "kv_store");
 kernel!(attention_compiles, "attention");
 kernel!(silu_mul_compiles, "silu_mul");
