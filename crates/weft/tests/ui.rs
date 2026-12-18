@@ -502,10 +502,30 @@ fn rtl_mirrors_row_controls_and_live_language_switch() {
     assert!(ui.rect(first).x < ui.rect(second).x, "Japanese LTR: first left of second");
     assert_eq!(ui.tr("weft-save"), "保存");
 
-    // IME preedit underline and candidate popup render cleanly when field is focused.
+    // IME preedit underline and candidate popup render cleanly when field is focused,
+    // and moving focus clears the active IME preedit automatically.
     ui.focus(Some(field));
     ui.set_field_ime(field, "にほんご", (0, "にほんご".len()), &["日本語", "にほんご", "ニホンゴ"], 0);
     ui.paint(&mut px);
-    ui.clear_field_ime(field);
+    ui.focus(Some(first));
+    ui.focus(Some(field));
+
+    // RTL password field & Arabic Lam-Alef cursor must never panic at any cursor position.
+    ui.set_strings(Strings::system("ar"));
+    let pw = ui.password(root, "");
+    ui.focus(Some(pw));
+    for ch in "abc".chars() {
+        ui.handle(Event::Key(Key::typed(ch)));
+    }
+    for c in 0..=3 {
+        ui.set_field_cursor(pw, c);
+        ui.paint(&mut px);
+    }
+    let lam_alef = ui.field(root, "سلام", "");
+    ui.focus(Some(lam_alef));
+    for &b in &[0usize, 2, 4, 6, 8] {
+        ui.set_field_cursor(lam_alef, b);
+        ui.paint(&mut px);
+    }
     let _ = chk;
 }

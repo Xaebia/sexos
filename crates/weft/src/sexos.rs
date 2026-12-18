@@ -96,8 +96,8 @@ impl App {
         if self.settings_seen == Some(g) { return false; }
         self.settings_seen = Some(g);
         let mut changed = false;
-        if let Ok(lang_idx) = sex_app::settings::get(sex_config::id::LANGUAGE) {
-            if let Some(&tag) = sex_config::LANGUAGES.get(lang_idx.max(0) as usize) {
+        if let Ok(lang_idx) = sex_app::settings::get(sex_app::settings::id::LANGUAGE) {
+            if let Some(&tag) = sex_app::settings::schema::LANGUAGES.get(lang_idx.max(0) as usize) {
                 if self.ui.strings().language != tag {
                     sex_app::fonts::set_language(tag);
                     self.ui.set_strings(Strings::system(tag));

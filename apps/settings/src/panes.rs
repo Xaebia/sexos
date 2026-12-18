@@ -311,7 +311,8 @@ pub fn format_value(fmt: Fmt, v: i32, out: &mut [u8; 24]) -> usize {
 pub fn slider_value(t: &Track, px: i32) -> i32 {
     let knob = 18;
     let usable = (t.w - knob).max(1) as i64;
-    let at = (px - t.x - knob / 2).clamp(0, usable as i32) as i64;
+    let raw = if t.rtl { t.x + t.w - knob / 2 - px } else { px - t.x - knob / 2 };
+    let at = raw.clamp(0, usable as i32) as i64;
     let span = (t.max - t.min) as i64;
     (t.min as i64 + (at * span + usable / 2) / usable) as i32
 }
@@ -395,7 +396,7 @@ fn render_row(
             let act = UiAction::Slider(r.key);
             let hov = gui.hovered == Some(act) || matches!(gui.drag, Some(d) if d.key == r.key);
             draw_noir_slider(buf, w, h, sx0, sy, sx1 - sx0, v, min, max, hov, pal);
-            gui.push_track(Track { key: r.key, x: sx0, w: sx1 - sx0, min, max });
+            gui.push_track(Track { key: r.key, x: sx0, w: sx1 - sx0, min, max, rtl: false });
             gui.push_hit(sx0 - 8, y + 4, sx1 - sx0 + 16, rh - 8, act);
         }
         Ctl::Seg(labels) => {
@@ -528,6 +529,7 @@ pub fn render_menu(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
     fill_rounded_rect(buf, w, h, mx - 2, my + 2, mw + 4, mh + 4, 12, mix_rgb(pal.bg, 0, 160));
     fill_rounded_rect(buf, w, h, mx, my, mw, mh, 10, pal.specular);
     fill_rounded_rect(buf, w, h, mx + 1, my + 1, mw - 2, mh - 2, 9, pal.panel);
+    let check = if g.mirroring() { draw_check_flipped } else { draw_check };
     let cur = m.values.value(menu.key).max(0) as usize;
     for vi in 0..visible {
         let i = vi + gui.menu_scroll;
@@ -535,7 +537,7 @@ pub fn render_menu(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
         let act = UiAction::SetSettingValue(menu.key, i as i32);
         if gui.hovered == Some(act) { fill_rounded_rect(buf, w, h, mx + 4, iy, mw - 8, item_h, 6, pal.accent); }
         let ink = if gui.hovered == Some(act) { pal.text_on_accent } else { pal.text };
-        if i == cur { draw_check(buf, w, h, mx + 12, iy + 9, ink); }
+        if i == cur { check(buf, w, h, mx + 12, iy + 9, ink); }
         draw_sans(buf, w, h, g, mx + 30, iy + 6, mw - 40, choice_label(menu.key, names[i]).as_bytes(), ink);
         gui.push_hit(mx + 4, iy, mw - 8, item_h, act);
     }
@@ -685,6 +687,23 @@ mod tests {
         frame(&mut gui, &m, SidebarView::DateTime);
         let last = sex_config::ZONES.len() as i32 - 1;
         assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::ZONE, last)));
+
+        // RTL mirroring flips track bounds, menu bounds, and slider drag direction together.
+        frame(&mut gui, &m, SidebarView::Trackpad);
+        let ltr_t = gui.track(id::TRACKPAD_SPEED).expect("ltr slider");
+        let rtl_menu_x = 120;
+        gui.menu_rect = Some(HitRect { x: rtl_menu_x, y: 80, w: 180, h: 120, action: UiAction::CloseMenu });
+        let wi = 960;
+        gui.mirror_rtl(wi);
+        let rtl_t = gui.track(id::TRACKPAD_SPEED).expect("rtl slider");
+        assert!(rtl_t.rtl);
+        assert_eq!(rtl_t.x, wi - ltr_t.x - ltr_t.w);
+        assert_eq!(slider_value(&rtl_t, rtl_t.x + rtl_t.w + 50), 1);
+        assert_eq!(slider_value(&rtl_t, rtl_t.x - 50), 20);
+        let rtl_mid = slider_value(&rtl_t, rtl_t.x + rtl_t.w / 2);
+        assert!((9..=12).contains(&rtl_mid), "{rtl_mid}");
+        let rtl_r = gui.menu_rect.expect("mirrored menu_rect");
+        assert_eq!(rtl_r.x, wi - rtl_menu_x - 180);
     }
 
     #[test]

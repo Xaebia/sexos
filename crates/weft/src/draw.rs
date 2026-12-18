@@ -293,10 +293,22 @@ impl<'a> Draw<'a> {
                         let caret_x = if !f.ime.preedit.is_empty() {
                             x0 + b.cursor + self.width(Face::Sans, body, &f.ime.preedit)
                         } else if self.rtl && !b.shown.is_empty() {
-                            let vpos = sex_font::logical_to_visual_cursor(&b.shown, sex_font::BaseDirection::Rtl, f.edit.cursor);
-                            let vis = crate::text::visual_line(&b.shown, true);
-                            let prefix: String = vis.chars().take(vpos).collect();
-                            x0 + self.width(Face::Sans, body, &prefix)
+                            if f.password {
+                                let cur = f.edit.cursor.min(f.edit.text.len());
+                                let chars_before = f.edit.text[..cur].chars().count();
+                                let shown_byte = chars_before * '•'.len_utf8();
+                                let vpos = sex_font::logical_to_visual_cursor(&b.shown, sex_font::BaseDirection::Rtl, shown_byte);
+                                let prefix: String = b.shown.chars().take(vpos).collect();
+                                x0 + self.width(Face::Sans, body, &prefix)
+                            } else {
+                                let (vis, vpos) = sex_font::logical_to_visual_shaped_cursor(
+                                    &b.shown,
+                                    sex_font::BaseDirection::Rtl,
+                                    f.edit.cursor,
+                                );
+                                let prefix: String = vis.chars().take(vpos).collect();
+                                x0 + self.width(Face::Sans, body, &prefix)
+                            }
                         } else {
                             x0 + b.cursor
                         };

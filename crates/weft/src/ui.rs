@@ -609,7 +609,12 @@ impl Ui {
     /// Moves keyboard focus to `id` (or nowhere).
     pub fn focus(&mut self, id: Option<Id>) {
         if self.focus == id { return; }
-        if let Some(old) = self.focus { if self.exists(old) { self.damage_node(old); } }
+        if let Some(old) = self.focus {
+            if self.exists(old) {
+                self.clear_field_ime(old);
+                self.damage_node(old);
+            }
+        }
         self.focus = id;
         if let Some(new) = id { self.damage_node(new); self.scroll_into_view(new); }
         self.a11y_dirty = true;

@@ -319,7 +319,10 @@ impl Japanese {
     }
 
     fn set_commit(&mut self, text: &str) {
-        let n = text.len().min(COMMIT_MAX);
+        let mut n = text.len().min(COMMIT_MAX);
+        while n > 0 && !text.is_char_boundary(n) {
+            n -= 1;
+        }
         self.commit[..n].copy_from_slice(&text.as_bytes()[..n]);
         self.commit_len = n;
     }
@@ -333,8 +336,11 @@ impl Japanese {
             return Outcome::Changed;
         }
         let chosen = all[abs_idx];
+        let mut clen = chosen.len().min(COMMIT_MAX);
+        while clen > 0 && !chosen.is_char_boundary(clen) {
+            clen -= 1;
+        }
         let mut commit_copy = [0u8; COMMIT_MAX];
-        let clen = chosen.len().min(COMMIT_MAX);
         commit_copy[..clen].copy_from_slice(&chosen.as_bytes()[..clen]);
         self.commit[..clen].copy_from_slice(&commit_copy[..clen]);
         self.commit_len = clen;

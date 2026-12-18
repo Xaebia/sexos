@@ -628,7 +628,10 @@ pub fn logical_to_visual_cursor(text: &str, base_dir: BaseDirection, logical_byt
     if text.is_empty() {
         return 0;
     }
-    let byte = logical_byte.min(text.len());
+    let mut byte = logical_byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
     let runs = resolve_bidi_runs(text, base_dir);
     if runs.is_empty() {
         return 0;
@@ -696,6 +699,41 @@ pub fn visual_to_logical_cursor(text: &str, base_dir: BaseDirection, visual_char
         vis_offset += run_chars;
     }
     if base_rtl { 0 } else { text.len() }
+}
+
+/// Shapes Arabic contextual forms + Lam-Alef ligatures on `text`, applies UAX #9 visual
+/// reordering, and maps `logical_byte` in the unshaped `text` to the exact visual char
+/// caret slot (`0..=visual.chars().count()`) in the returned visual string.
+pub fn logical_to_visual_shaped_cursor(
+    text: &str,
+    base_dir: BaseDirection,
+    logical_byte: usize,
+) -> (String, usize) {
+    if text.is_empty() {
+        return (String::new(), 0);
+    }
+    let mut byte = logical_byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    let (shaped, offsets) = crate::arabic_shaping::shape_arabic_with_offsets(text);
+    let shaped_byte = if byte >= text.len() {
+        shaped.len()
+    } else {
+        let mut sbyte = shaped.len();
+        let mut cur = 0usize;
+        for (ch, &off) in shaped.chars().zip(offsets.iter()) {
+            if off >= byte {
+                sbyte = cur;
+                break;
+            }
+            cur += ch.len_utf8();
+        }
+        sbyte
+    };
+    let visual = visual_reorder_text(&shaped, base_dir);
+    let vpos = logical_to_visual_cursor(&shaped, base_dir, shaped_byte);
+    (visual, vpos)
 }
 
 /// UAX #9 W2–W7: Weak type resolution on an isolating run sequence.
@@ -1106,5 +1144,19 @@ mod tests {
         assert!(out.contains("2026"), "{out}");
         // Lam-Alef ligature U+FEFC is present in visual output
         assert!(out.contains('\u{FEFC}'), "{out:?}");
+
+        // Lam-Alef cursor mapping: "سلام" (8 bytes, 4 logical chars -> 3 shaped glyphs).
+        let salam = "سلام";
+        let (vis0, c0) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 0);
+        let (_, c2) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 2);
+        let (_, c4) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 4);
+        let (_, c6) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 6);
+        let (_, c8) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 8);
+        assert_eq!(vis0.chars().count(), 3);
+        assert_eq!(c0, 3); // before س (rightmost)
+        assert_eq!(c2, 2); // before لا
+        assert_eq!(c4, 1); // inside لا ligature (maps to same glyph boundary as after لا)
+        assert_eq!(c6, 1); // before م
+        assert_eq!(c8, 0); // end of string (leftmost)
     }
 }

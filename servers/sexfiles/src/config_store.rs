@@ -12,8 +12,12 @@ use sex_config::{id, wire as c};
 #[cfg(not(test))]
 pub const PATH: &[u8] = b"/system/settings.toml";
 /// The Shell's domain (it calls over its program route).
-#[cfg(not(test))]
-const SHELL: u32 = 3;
+pub const SHELL: u32 = 3;
+
+/// Pure caller authorization check for `c::BOOT_EVIDENCE` (only the Shell PD may read boot evidence).
+pub const fn boot_evidence_caller_allowed(caller_pd: u32) -> bool {
+    caller_pd == SHELL
+}
 
 #[cfg(not(test))]
 static mut TABLE: Option<Config> = None;
@@ -129,7 +133,7 @@ pub fn handle(caller: u32, arg0: u64, arg1: u64) -> u64 {
     }
     // The Shell asks at boot whether any existing user/config/Tether evidence exists on disk.
     if let Some((c::BOOT_EVIDENCE, _)) = c::decode_request(arg0) {
-        if caller != SHELL { return c::Reply { status: c::DENIED, key: 0, value: 0 }.word(); }
+        if !boot_evidence_caller_allowed(caller) { return c::Reply { status: c::DENIED, key: 0, value: 0 }.word(); }
         let flags = collect_boot_evidence();
         sex_pdx::serial_record!("[files.config.evidence] flags={:#x}", flags);
         return c::Reply { status: c::OK, key: 0, value: flags }.word();
@@ -208,5 +212,16 @@ mod tests {
             c::serve(&mut cfg, true, c::request(c::SET, id::WALLPAPER), 2, |_| true).status,
             c::OK
         );
+    }
+
+    #[test]
+    fn boot_evidence_is_shell_only() {
+        assert!(boot_evidence_caller_allowed(SHELL));
+        for caller in [0, 1, 2, 4, 7, 100, u32::MAX] {
+            assert!(
+                !boot_evidence_caller_allowed(caller),
+                "BOOT_EVIDENCE must deny non-Shell PD {caller}"
+            );
+        }
     }
 }
