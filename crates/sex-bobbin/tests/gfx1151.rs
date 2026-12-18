@@ -49,17 +49,26 @@ fn llvm_mc_disassemble(bytes: &[u8]) -> Option<Vec<String>> {
     )
 }
 
-/// LLVM <23 prints `v_dot4_i32_iu8 d, s0, s1, s2 neg_lo:[1,1,0]` while LLVM 23+
-/// prints its identical-encoding alias `v_dot4_i32_i8 d, s0, s1, s2`.
+/// LLVM <23 prints `v_dot4_i32_iu8 d, s0, s1, s2 neg_lo:[1,1,0]` and omits the
+/// comma after `exp <target>`, whereas LLVM 23+ prints `v_dot4_i32_i8` and
+/// `exp <target>, ...` for the identical encodings.
 fn normalize_llvm_alias(line: &str) -> String {
-    if let Some(rest) = line
+    let s = if let Some(rest) = line
         .strip_prefix("v_dot4_i32_iu8 ")
         .and_then(|s| s.strip_suffix(" neg_lo:[1,1,0]"))
     {
         format!("v_dot4_i32_i8 {rest}")
     } else {
         line.to_string()
+    };
+    if let Some(rest) = s.strip_prefix("exp ") {
+        if let Some((target, operands)) = rest.split_once(", ") {
+            if !target.contains(' ') {
+                return format!("exp {target} {operands}");
+            }
+        }
     }
+    s
 }
 
 fn assert_matches_llvm(name: &str, code: &[Instr], bytes: &[u8]) {

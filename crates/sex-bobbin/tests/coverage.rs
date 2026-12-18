@@ -78,6 +78,19 @@ fn graphics_sph_and_root_abi_match_ampere() {
     assert_eq!(fs_sph.get_bits(15, 15), 1, "fragment SPH kills bit must match OpKill");
 }
 
+/// LLVM <23 omits the comma after the `exp` target (`exp pos0 v0, ...`) while
+/// LLVM 23+ prints `exp pos0, v0, ...` for the identical encoding.
+fn normalize_llvm_alias(line: &str) -> String {
+    if let Some(rest) = line.strip_prefix("exp ") {
+        if let Some((target, operands)) = rest.split_once(", ") {
+            if !target.contains(' ') {
+                return format!("exp {target} {operands}");
+            }
+        }
+    }
+    line.to_string()
+}
+
 #[test]
 fn heavy_3d_scene_builds_and_compiles_to_gfx1151() {
     let scene = build_heavy_scene();
@@ -103,9 +116,13 @@ fn heavy_3d_scene_builds_and_compiles_to_gfx1151() {
     ] {
         assert_eq!(k.bytes.len() % 256, 0, "{name}: must be 256-byte aligned");
         if let Some(theirs) = llvm_mc_disassemble(&k.bytes) {
+            let theirs: Vec<String> = theirs
+                .iter()
+                .map(|l| normalize_llvm_alias(l.trim()))
+                .collect();
             let ours: Vec<String> = listing(&k.code)
                 .lines()
-                .map(|l| l.trim().to_string())
+                .map(|l| normalize_llvm_alias(l.trim()))
                 .filter(|l| !l.is_empty())
                 .collect();
             assert_eq!(ours, theirs, "{name} disassembly mismatch vs llvm-mc");
