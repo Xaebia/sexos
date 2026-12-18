@@ -119,23 +119,30 @@ fn u16_at(b: &[u8], at: usize) -> Result<u16, Error> {
     Ok(u16::from_be_bytes([*b.get(at).ok_or(Error::Truncated)?, *b.get(at + 1).ok_or(Error::Truncated)?]))
 }
 
-/// A (possibly compressed) name at `at`; returns it and where the name ends.
-fn read_name(b: &[u8], mut at: usize) -> Result<(String, usize), Error> {
+/// A (possibly compressed) name at `at`, whose uncompressed prefix stays within `limit`
+/// (usually `b.len()`, or `start + len` inside an RR's RDATA); returns it and where the name ends.
+fn read_name_in(b: &[u8], mut at: usize, limit: usize) -> Result<(String, usize), Error> {
     let mut name = String::new();
     let mut end = None;
+    let mut cur_limit = limit.min(b.len());
     for _ in 0..128 {
-        let len = *b.get(at).ok_or(Error::Truncated)? as usize;
+        if at >= cur_limit { return Err(Error::Truncated); }
+        let len = b[at] as usize;
         if len == 0 {
             return Ok((name, end.unwrap_or(at + 1)));
         }
         if len & 0xC0 == 0xC0 {
+            if at + 1 >= cur_limit { return Err(Error::Truncated); }
             let ptr = (u16_at(b, at)? & 0x3FFF) as usize;
             if end.is_none() { end = Some(at + 2); }
             at = ptr;
+            // Following a back-pointer jumps into the earlier packet body.
+            cur_limit = b.len();
             continue;
         }
         if len & 0xC0 != 0 { return Err(Error::BadName); }
-        let l = b.get(at + 1..at + 1 + len).ok_or(Error::Truncated)?;
+        if at + 1 + len > cur_limit { return Err(Error::Truncated); }
+        let l = &b[at + 1..at + 1 + len];
         if !name.is_empty() { name.push('.'); }
         for &c in l {
             if c == b'.' || c == b'\\' { name.push('\\'); }
@@ -144,6 +151,10 @@ fn read_name(b: &[u8], mut at: usize) -> Result<(String, usize), Error> {
         at += 1 + len;
     }
     Err(Error::BadName)
+}
+
+fn read_name(b: &[u8], at: usize) -> Result<(String, usize), Error> {
+    read_name_in(b, at, b.len())
 }
 
 impl Packet {
@@ -155,7 +166,9 @@ impl Packet {
         let mut questions = Vec::new();
         for _ in 0..counts[0] {
             let (n, e) = read_name(b, at)?;
-            questions.push((n, u16_at(b, e)?));
+            let qtype = u16_at(b, e)?;
+            let _qclass = u16_at(b, e + 2)?;
+            questions.push((n, qtype));
             at = e + 4;
         }
         let mut records = Vec::new();
@@ -168,10 +181,17 @@ impl Packet {
             let start = e + 10;
             let rd = b.get(start..start + len).ok_or(Error::Truncated)?;
             let data = match rtype {
-                rtype::PTR => RData::Ptr(read_name(b, start)?.0),
-                rtype::SRV if len >= 7 => RData::Srv {
-                    priority: u16_at(rd, 0)?, weight: u16_at(rd, 2)?, port: u16_at(rd, 4)?, target: read_name(b, start + 6)?.0,
-                },
+                rtype::PTR => {
+                    let (target, _) = read_name_in(b, start, start + len)?;
+                    RData::Ptr(target)
+                }
+                rtype::SRV => {
+                    if len < 7 { return Err(Error::Truncated); }
+                    let (target, _) = read_name_in(b, start + 6, start + len)?;
+                    RData::Srv {
+                        priority: u16_at(rd, 0)?, weight: u16_at(rd, 2)?, port: u16_at(rd, 4)?, target,
+                    }
+                }
                 rtype::TXT => {
                     let mut items = Vec::new();
                     let mut i = 0;
@@ -429,12 +449,21 @@ impl Service {
     }
 
     /// `ipp://addr:port/rp` for printers, `http://addr:port/rs` for scanners.
+    /// Rejects CRLF/control/whitespace/SSRF host/path characters in untrusted TXT records.
     pub fn uri(&self) -> String {
         let s = self.service.to_ascii_lowercase();
         let (scheme, key, default) = if s.starts_with("_ipps") { ("ipps", "rp", "ipp/print") } else if s.starts_with("_ipp") { ("ipp", "rp", "ipp/print") }
             else if s.starts_with("_uscans") { ("https", "rs", "eSCL") } else { ("http", "rs", "eSCL") };
         let path = self.txt(key).unwrap_or(default).trim_start_matches('/');
-        format!("{scheme}://{}:{}/{path}", self.address(), self.port)
+        let addr = self.address();
+        if addr.is_empty() || path.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+            return String::new();
+        }
+        let raw = format!("{scheme}://{}:{}/{path}", addr, self.port);
+        match crate::url::Url::parse(&raw) {
+            Some(valid) => valid.to_string(),
+            None => String::new(),
+        }
     }
 }
 
@@ -842,5 +871,56 @@ mod tests {
         cache.ingest_packet(&pkt2, 30_000);
         assert_eq!(cache.printers(30_000).len(), 1);
         assert_eq!(cache.printers(29_999).len(), 0);
+    }
+
+    #[test]
+    fn parser_rejects_truncation_loops_invalid_labels_and_crlf_txt() {
+        // Truncated question QCLASS (missing final 2 bytes of QCLASS).
+        use alloc::vec;
+        let mut q_trunc = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        q_trunc.extend_from_slice(&[1, b'a', 0, 0, 12]);
+        assert_eq!(Packet::parse(&q_trunc), Err(Error::Truncated));
+
+        // Compression pointer loop (0xC0 0x0C pointing to offset 12 itself).
+        let mut loop_pkt = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        loop_pkt.extend_from_slice(&[0xC0, 0x0C, 0, 12, 0, 1]);
+        assert_eq!(Packet::parse(&loop_pkt), Err(Error::BadName));
+
+        // Invalid label tag bits (0x40 / 0x80).
+        let mut bad_bits = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        bad_bits.extend_from_slice(&[0x40, 0, 0, 12, 0, 1]);
+        assert_eq!(Packet::parse(&bad_bits), Err(Error::BadName));
+        bad_bits[12] = 0x80;
+        assert_eq!(Packet::parse(&bad_bits), Err(Error::BadName));
+
+        // Truncated SRV RDATA (rdlength = 6 < 7) must fail as Error::Truncated.
+        let mut srv_short = vec![0, 1, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        srv_short.extend_from_slice(&[1, b'a', 0]);
+        srv_short.extend_from_slice(&rtype::SRV.to_be_bytes());
+        srv_short.extend_from_slice(&1u16.to_be_bytes());
+        srv_short.extend_from_slice(&120u32.to_be_bytes());
+        srv_short.extend_from_slice(&6u16.to_be_bytes());
+        srv_short.extend_from_slice(&[0, 0, 0, 0, 0, 1]);
+        assert_eq!(Packet::parse(&srv_short), Err(Error::Truncated));
+
+        // PTR name extending past its rdlength must fail as Error::Truncated.
+        let mut ptr_over = vec![0, 1, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        ptr_over.extend_from_slice(&[1, b'a', 0]);
+        ptr_over.extend_from_slice(&rtype::PTR.to_be_bytes());
+        ptr_over.extend_from_slice(&1u16.to_be_bytes());
+        ptr_over.extend_from_slice(&120u32.to_be_bytes());
+        ptr_over.extend_from_slice(&2u16.to_be_bytes());
+        ptr_over.extend_from_slice(&[5, b'h', b'e', b'l', b'l', b'o', 0]);
+        assert_eq!(Packet::parse(&ptr_over), Err(Error::Truncated));
+
+        // Malicious TXT `rp` containing CRLF or whitespace must yield empty sanitized URI.
+        let evil = Service {
+            service: IPP.to_string(),
+            host: "printer.local".to_string(),
+            port: 631,
+            txt: alloc::vec![("rp".to_string(), "ipp/print\r\nX-Evil: 1".to_string())],
+            ..Default::default()
+        };
+        assert_eq!(evil.uri(), "");
     }
 }

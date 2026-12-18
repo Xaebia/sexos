@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! Byte-exact goldens. The .bin fixtures come from an independent Python encoder
 //! (tests/fixtures/make_fixtures.py over scripts/needle_fakes.py).
 use sex_print::caps::{PrinterCaps, REQUESTED};

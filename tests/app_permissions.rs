@@ -81,6 +81,8 @@ fn spotlight_right_click_permission_reply_round_trip() {
 #[test]
 fn startup_network_defaults_grant_tether_and_deny_offline_apps() {
     assert!(default_network("tether"));
+    assert!(default_network("needle"));
+    assert!(!default_network("vellum"));
     assert!(!default_network("mesh"));
     assert!(!default_network("jot"));
     // Explicit override in `/system/app-permissions.cfg` still revokes tether's +net.

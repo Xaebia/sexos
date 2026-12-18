@@ -2229,5 +2229,16 @@ mod tests {
         assert_eq!(svc.mdns_resolves.len(), 1);
         svc.retire(c1, Some(&mut engine));
         assert_eq!(svc.mdns_resolves.len(), 0);
+
+        // Unauthorized callers (unknown PD or unbound program row) are denied before `.local` resolution.
+        let unknown = Identity { pd: 9999, task: 1 };
+        assert_eq!(w::decode_reply(svc.handle(unknown, w::request(3, w::RESOLVE), len2, Some(&mut engine))), Some((3, w::DENIED, 0)));
+        let prog_target = sex_pdx::app_catalog::INCARNATIONS
+            .iter()
+            .find(|i| i.app == sex_pdx::app_catalog::App::Program)
+            .unwrap()
+            .target;
+        let unbound = Identity { pd: prog_target, task: 1 };
+        assert_eq!(w::decode_reply(svc.handle(unbound, w::request(4, w::RESOLVE), len2, Some(&mut engine))), Some((4, w::DENIED, 0)));
     }
 }

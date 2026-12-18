@@ -23,7 +23,6 @@ use std::net::{TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 const PRINTER_FILES: &[&str] = &["/data/needle/printers", "/documents/printers", "/system/printers"];
-const SCANNER_DEFAULT_DPI_MIN: u32 = 150;
 const SCANNER_DEFAULT_DPI_MAX: u32 = 300;
 
 /// Parsed print dialog submission values.
@@ -224,7 +223,7 @@ pub fn build_pdf_print_plan<'a>(
 
     let dpi = caps
         .raster_dpi_for(req.target_dpi)
-        .clamp(SCANNER_DEFAULT_DPI_MIN, SCANNER_DEFAULT_DPI_MAX);
+        .clamp(72, SCANNER_DEFAULT_DPI_MAX);
     let color = match req.color {
         ColorMode::Monochrome => Color::Gray8,
         ColorMode::Color | ColorMode::Auto => {
@@ -335,6 +334,9 @@ pub fn submit_pdf_print<'a>(
     } else {
         form.printer_uri.trim().to_string()
     };
+    if uri.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err("Invalid printer URI: control characters or whitespace are forbidden.".into());
+    }
 
     let url = Url::parse(&uri).ok_or_else(|| format!("Invalid printer URI: {uri}"))?;
     let ranges = parse_page_ranges_checked(&form.page_ranges_spec, pdf.pages().len())?;
@@ -482,6 +484,31 @@ mod tests {
         assert_eq!((dpi, bpp_bytes), (150, 3));
         let pixels = raster::decompress(&plan.document[4 + raster::PWG_HEADER_LEN..], (w * bpp_bytes) as usize, bpp_bytes as usize, h as usize, 255).unwrap();
         assert_eq!(pixels.len(), (w * h * bpp_bytes) as usize);
+
+        // A 75-DPI-only printer keeps 75 DPI instead of being clamped up to 150 DPI.
+        let mut caps75 = caps.clone();
+        caps75.raster_resolutions = vec![(75, 75)];
+        let mut req75 = PrintRequest::new("welcome.pdf");
+        req75.target_dpi = None;
+        let plan75 = build_pdf_print_plan(&caps75, &pdf, &cache, &doc_bytes, &req75).unwrap();
+        let hdr75 = &plan75.document[4..4 + raster::PWG_HEADER_LEN];
+        assert_eq!(u32::from_be_bytes(hdr75[276..280].try_into().unwrap()), 75);
+    }
+
+    #[test]
+    fn vellum_rejects_crlf_injection_in_printer_uri() {
+        let doc_bytes = sample::document();
+        let pdf = Pdf::new(doc_bytes.clone()).unwrap();
+        let cache = RenderCache::new();
+        let form = PrintForm {
+            printer_uri: "ipp://127.0.0.1:631/ipp/print\r\nX-Evil: 1".into(),
+            copies: 1,
+            page_ranges_spec: "".into(),
+            color: ColorMode::Monochrome,
+            duplex: DuplexMode::OneSided,
+            media: "na_letter_8.5x11in".into(),
+        };
+        assert!(submit_pdf_print(&form, &pdf, &cache, &doc_bytes, "welcome.pdf").is_err());
     }
 
     #[test]

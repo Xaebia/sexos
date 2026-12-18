@@ -43,7 +43,7 @@ fn usage() -> ! {
     println!("usage: needle discover [HOST[:PORT]] | printers [URI...]");
     println!("       needle print URI FILE|--test-page [--format MIME] [--copies N] [--sides KW] [--color] [--media NAME] [--dpi N] [--pages SPEC] [--create-job]");
     println!("       needle jobs URI | cancel URI JOB-ID");
-    println!("       needle scan ESCL-URL [OUT.png|.jpg|.pdf|.pgm] [--source platen|adf|auto] [--duplex] [--color] [--dpi N] [--format png|jpeg|pdf]");
+    println!("       needle scan ESCL-URL [OUT.png|.jpg|.pdf|.pgm] [--dir DIR] [--source platen|adf|auto] [--duplex] [--color] [--dpi N] [--format png|jpeg|pdf]");
     std::process::exit(2)
 }
 
@@ -433,6 +433,7 @@ fn cancel(uri: &str, id: &str) {
 struct ScanCliArgs {
     root: String,
     out: Option<String>,
+    dir: Option<String>,
     source: InputSourcePref,
     duplex: bool,
     color: bool,
@@ -443,6 +444,7 @@ struct ScanCliArgs {
 fn parse_scan_args(args: &[String]) -> Result<ScanCliArgs, String> {
     let mut root: Option<String> = None;
     let mut out: Option<String> = None;
+    let mut dir: Option<String> = None;
     let mut source = InputSourcePref::Auto;
     let mut duplex = false;
     let mut color = false;
@@ -454,6 +456,9 @@ fn parse_scan_args(args: &[String]) -> Result<ScanCliArgs, String> {
         match a.as_str() {
             "--color" => color = true,
             "--duplex" => duplex = true,
+            "--dir" => {
+                dir = Some(it.next().ok_or("missing --dir value")?.clone());
+            }
             "--dpi" => {
                 let raw = it.next().ok_or("missing --dpi value")?;
                 dpi = raw.parse::<u32>().map_err(|_| format!("invalid --dpi: {raw}"))?;
@@ -477,7 +482,7 @@ fn parse_scan_args(args: &[String]) -> Result<ScanCliArgs, String> {
         }
     }
     let Some(root) = root else { return Err("missing scanner URL".into()); };
-    Ok(ScanCliArgs { root, out, source, duplex, color, dpi, format })
+    Ok(ScanCliArgs { root, out, dir, source, duplex, color, dpi, format })
 }
 
 fn default_scan_out_path(ext: &str) -> String {
@@ -501,14 +506,31 @@ fn scan(args: &[String]) {
         usage()
     });
     let base = Url::parse(&parsed.root).unwrap_or_else(|| fail(&format!("not a scanner address: {}", parsed.root)));
-    let out = parsed.out.unwrap_or_else(|| {
+    let out = if let Some(dir) = parsed.dir.as_deref() {
         let ext = match parsed.format.as_deref() {
             Some("jpg" | "jpeg" | "image/jpeg") => "jpg",
             Some("pdf" | "application/pdf") => "pdf",
             _ => "png",
         };
-        default_scan_out_path(ext)
-    });
+        let leaf = parsed
+            .out
+            .as_deref()
+            .and_then(|o| Path::new(o).file_name())
+            .and_then(|f| f.to_str())
+            .filter(|f| !f.is_empty() && *f != "." && *f != "..")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("scan-001.{ext}"));
+        format!("{}/{leaf}", dir.trim_end_matches('/'))
+    } else {
+        parsed.out.unwrap_or_else(|| {
+            let ext = match parsed.format.as_deref() {
+                Some("jpg" | "jpeg" | "image/jpeg") => "jpg",
+                Some("pdf" | "application/pdf") => "pdf",
+                _ => "png",
+            };
+            default_scan_out_path(ext)
+        })
+    };
     let ext = out.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let want = match parsed.format.as_deref() {
         Some("jpg" | "jpeg" | "image/jpeg") => "image/jpeg",
@@ -609,6 +631,8 @@ mod tests {
 
         let sargs: Vec<String> = [
             "http://10.0.2.2:8080/eSCL",
+            "scan-001.jpg",
+            "--dir", "@/pictures/Scans",
             "--source", "adf",
             "--duplex",
             "--color",
@@ -621,6 +645,7 @@ mod tests {
         assert!(s.color);
         assert_eq!(s.dpi, 600);
         assert_eq!(s.format.as_deref(), Some("jpeg"));
-        assert!(s.out.is_none());
+        assert_eq!(s.dir.as_deref(), Some("@/pictures/Scans"));
+        assert_eq!(s.out.as_deref(), Some("scan-001.jpg"));
     }
 }

@@ -234,12 +234,11 @@ impl App {
                             modal.state.error = Some(String::from("Arguments exceed command limit."));
                             return;
                         };
-                        let prog = Registry::program_token(&plan.program);
                         let cookie = PRINT_COOKIES.fetch_add(1, Ordering::Relaxed);
                         let printer_uri = modal.state.printer_uri.clone();
                         let file_path = modal.state.file_path.clone();
                         self.loom.mode = crate::loom::Mode::None;
-                        match sex_app::launch::run_with(&prog, &args, true, false, cookie) {
+                        match sex_app::launch::run_with(b"needle", &args, true, true, cookie) {
                             Ok(()) => {
                                 sex_pdx::serial_record!(
                                     "[files.app.print.launch] printer={} path={}",
@@ -247,7 +246,7 @@ impl App {
                                     file_path
                                 );
                                 self.status = format!("Sent {} to Needle ({}).", file_path, printer_uri);
-                                self.opening = Some((cookie, prog));
+                                self.opening = Some((cookie, b"needle".to_vec()));
                             }
                             Err(e) => {
                                 sex_pdx::serial_record!(
@@ -308,25 +307,24 @@ impl App {
                 _ => {}
             },
             (ENTER, _) => {
-                let out_path = modal.state.out_path.clone();
-                if let Some((parent, _)) = out_path.rsplit_once('/') {
-                    let rel = parent.trim_start_matches('/');
-                    if !rel.is_empty() {
-                        let mut made = alloc::collections::BTreeSet::new();
-                        let _ = crate::archive::mkdirs(b"/", rel, &mut made);
-                    }
-                }
                 match modal.state.build_plan(modal.has_network) {
                     Ok(plan) => {
                         let Some(args) = Registry::args_line(&plan) else {
                             modal.state.error = Some(String::from("Arguments exceed command limit."));
                             return;
                         };
-                        let prog = Registry::program_token(&plan.program);
+                        let out_path = modal.state.out_path.clone();
+                        if let Some((parent, _)) = out_path.rsplit_once('/') {
+                            let rel = parent.trim_start_matches('/');
+                            if !rel.is_empty() {
+                                let mut made = alloc::collections::BTreeSet::new();
+                                let _ = crate::archive::mkdirs(b"/", rel, &mut made);
+                            }
+                        }
                         let cookie = PRINT_COOKIES.fetch_add(1, Ordering::Relaxed);
                         let scanner_url = modal.state.scanner_url.clone();
                         self.loom.mode = crate::loom::Mode::None;
-                        match sex_app::launch::run_with(&prog, &args, true, false, cookie) {
+                        match sex_app::launch::run_with(b"needle", &args, true, true, cookie) {
                             Ok(()) => {
                                 sex_pdx::serial_record!(
                                     "[files.app.scan.launch] scanner={} out={}",
@@ -334,7 +332,7 @@ impl App {
                                     out_path
                                 );
                                 self.status = format!("Scanning from {} to {}…", scanner_url, out_path);
-                                self.opening = Some((cookie, prog));
+                                self.opening = Some((cookie, b"needle".to_vec()));
                             }
                             Err(e) => {
                                 sex_pdx::serial_record!(

@@ -396,18 +396,42 @@ pub fn plan_scan_launch(
         InputSourcePref::Feeder => "adf",
     };
 
-    let grant = format!("@{canon_out}");
-    let mut args = vec![
-        String::from("scan"),
-        url.to_string(),
-        grant.clone(),
-        String::from("--source"),
-        src_kw.to_string(),
-        String::from("--dpi"),
-        format!("{dpi}"),
-        String::from("--format"),
-        fmt,
-    ];
+    let (grant, mut args) = match canon_out.rsplit_once('/') {
+        Some((parent, file_name)) if !parent.is_empty() && !file_name.is_empty() => {
+            // Grant the non-root target directory so ADF multi-page scans
+            // (scan-001.png, scan-001-2.png, ...) remain confined cleanly.
+            let dir_grant = format!("@{parent}");
+            let args = vec![
+                String::from("scan"),
+                url.to_string(),
+                file_name.to_string(),
+                String::from("--dir"),
+                dir_grant.clone(),
+                String::from("--source"),
+                src_kw.to_string(),
+                String::from("--dpi"),
+                format!("{dpi}"),
+                String::from("--format"),
+                fmt,
+            ];
+            (dir_grant, args)
+        }
+        _ => {
+            let file_grant = format!("@{canon_out}");
+            let args = vec![
+                String::from("scan"),
+                url.to_string(),
+                file_grant.clone(),
+                String::from("--source"),
+                src_kw.to_string(),
+                String::from("--dpi"),
+                format!("{dpi}"),
+                String::from("--format"),
+                fmt,
+            ];
+            (file_grant, args)
+        }
+    };
     if duplex {
         args.push(String::from("--duplex"));
     }
@@ -502,7 +526,7 @@ mod tests {
         assert!(plan.args.contains(&String::from("--create-job")));
         assert!(plan.args.contains(&String::from("1-3,5")));
 
-        // Valid scan plan emits explicit @/pictures/Scans/scan-001.png grant and +net.
+        // Valid scan plan emits parent-dir @/pictures/Scans grant (for multi-page ADF) and +net.
         let scan_plan = plan_scan_launch(
             true,
             "http://10.0.2.2:8080/eSCL",
@@ -514,8 +538,25 @@ mod tests {
             "png",
         )
         .unwrap();
-        assert_eq!(scan_plan.grants, vec!["@/pictures/Scans/scan-001.png"]);
+        assert_eq!(scan_plan.grants, vec!["@/pictures/Scans"]);
         assert!(scan_plan.needs_net);
+        assert!(scan_plan.args.contains(&String::from("--dir")));
+        assert!(scan_plan.args.contains(&String::from("@/pictures/Scans")));
+        assert!(scan_plan.args.contains(&String::from("scan-001.png")));
         assert!(scan_plan.args.contains(&String::from("--duplex")));
+
+        // Top-level path still emits exact file grant, never root @/.
+        let top_scan = plan_scan_launch(
+            true,
+            "http://10.0.2.2:8080/eSCL",
+            "/scan.png",
+            InputSourcePref::Platen,
+            false,
+            true,
+            150,
+            "png",
+        )
+        .unwrap();
+        assert_eq!(top_scan.grants, vec!["@/scan.png"]);
     }
 }
