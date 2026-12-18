@@ -7093,11 +7093,7 @@ pub extern "C" fn _start() -> ! {
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
                 }
                 sex_pdx::display_monitors::OP_MONITOR_ARRANGE => {
-                    let allowed = msg.caller_pd == sex_pdx::uiir::SHELL_PD
-                        || app_catalog::is_spindle(msg.caller_pd)
-                        || app_catalog::by_target(msg.caller_pd)
-                            .is_some_and(|r| r.app == app_catalog::App::Program);
-                    if !allowed {
+                    if !monitor_arrange_allowed(msg.caller_pd) {
                         let _ = sex_pdx::pdx_reply(msg.caller_pd, 1);
                         continue;
                     }
@@ -7498,3 +7494,39 @@ const _: () = {
     let mut a = 0;
     while a < N { let mut b = 0; while b < a { assert!(slots[a] != slots[b]); b += 1; } a += 1; }
 };
+
+/// Pure caller authorization gate for `OP_MONITOR_ARRANGE` (`0x350`, Rule 3).
+const fn monitor_arrange_role_allowed(is_shell: bool, is_spindle: bool, is_program: bool) -> bool {
+    is_shell || is_spindle || is_program
+}
+
+fn monitor_arrange_allowed(caller_pd: u32) -> bool {
+    monitor_arrange_role_allowed(
+        caller_pd == sex_pdx::uiir::SHELL_PD,
+        app_catalog::is_spindle(caller_pd),
+        app_catalog::by_target(caller_pd).is_some_and(|r| r.app == app_catalog::App::Program),
+    )
+}
+
+const _: () = {
+    assert!(monitor_arrange_role_allowed(true, false, false));
+    assert!(monitor_arrange_role_allowed(false, true, false));
+    assert!(monitor_arrange_role_allowed(false, false, true));
+    assert!(!monitor_arrange_role_allowed(false, false, false));
+};
+
+#[cfg(test)]
+mod monitor_arrange_tests {
+    use super::*;
+
+    #[test]
+    fn op_monitor_arrange_caller_policy() {
+        assert!(monitor_arrange_allowed(sex_pdx::uiir::SHELL_PD));
+        assert!(!monitor_arrange_allowed(0));
+        assert!(!monitor_arrange_allowed(0xFFFF));
+        assert!(!monitor_arrange_role_allowed(false, false, false));
+        assert!(monitor_arrange_role_allowed(true, false, false));
+        assert!(monitor_arrange_role_allowed(false, true, false));
+        assert!(monitor_arrange_role_allowed(false, false, true));
+    }
+}

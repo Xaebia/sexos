@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! The Wi-Fi lease's driver: Intel (`wifi`, unchanged), Realtek RTL8852CE
 //! (`wifi_rtw`), or MediaTek MT7921/MT7922/MT7925 (`wifi_mt76`), chosen by
 //! the leased device's vendor. Each call goes to the one that opened; the main

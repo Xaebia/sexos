@@ -175,3 +175,28 @@ fn a14_s2idle_os_hint_and_prw_wake_gpe_roundtrip() {
     assert!(rest.hint.is_ok(), "restore OS_HINT=0 failed: {:?}", rest.hint);
     assert!(smu.messages.contains(&(pmc.info.os_hint, 0)));
 }
+
+#[test]
+fn intel_x17_root_and_empty_wake_plan_untouched() {
+    use sex_amd_pm::{pmc, wake};
+
+    // Rule 1: Intel x17 / Tiger Lake root complexes (0x8086 / 0x9a14 / 0x9a36) never identify as AMD PMC.
+    assert_eq!(pmc::identify(0x8086, 0x8d), Err(pmc::Unsupported::UnknownRootComplex));
+    assert_eq!(pmc::identify(0x9a36, 0x8d), Err(pmc::Unsupported::UnknownRootComplex));
+
+    // Empty wake plan (non-AMD or no _PRW) performs zero GPE0 reads/writes/W1C clears.
+    let plan = wake::WakePlan::empty();
+    let reads = std::cell::Cell::new(0usize);
+    let writes = std::cell::Cell::new(0usize);
+    let clears = std::cell::Cell::new(0usize);
+    let saved = wake::arm_wake_gpes(
+        8,
+        &plan,
+        |_| { reads.set(reads.get() + 1); 0 },
+        |_, _| { writes.set(writes.get() + 1); },
+        |_, _| { clears.set(clears.get() + 1); },
+    );
+    assert_eq!(saved.half_bytes, 0);
+    wake::restore_gpe_enable(&saved, |_, _| { writes.set(writes.get() + 1); });
+    assert_eq!((reads.get(), writes.get(), clears.get()), (0, 0, 0));
+}

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! MediaTek MT7921/MT7922/MT7925 (`sex_wifi_mt76`) as sexnet's Wi-Fi driver.
 //! Shares the exact `Wifi` + `sex_pdx::wifi_status` surface with Intel and Realtek.
 

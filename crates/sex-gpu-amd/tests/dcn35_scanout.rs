@@ -99,6 +99,18 @@ fn dcn35_flip_pipes_and_validation_checks() {
     scanout::flip_pipes(&mut r, &dcn35, 0, &[Some(0), Some(1)], 0x0002_0000_0000).unwrap();
     assert_eq!(r.get(regs::hubp(0, regs::HUBPREQ_PRIMARY_SURFACE_ADDRESS_HIGH)), 2);
     assert_eq!(r.get(regs::hubp(1, regs::HUBPREQ_PRIMARY_SURFACE_ADDRESS_HIGH)), 2);
+
+    // Flip errors (wrong ASIC or unaligned address) return Err cleanly and preserve previous buffer addresses
+    assert_eq!(
+        scanout::flip_pipes(&mut r, &dcn21, 0, &[Some(0), Some(1)], 0x0003_0000_0000),
+        Err(Error::NotSupported)
+    );
+    assert_eq!(
+        scanout::flip_pipes(&mut r, &dcn35, 0, &[Some(0), Some(1)], 0x0003_0000_0004),
+        Err(Error::BadArgument)
+    );
+    assert_eq!(r.get(regs::hubp(0, regs::HUBPREQ_PRIMARY_SURFACE_ADDRESS_HIGH)), 2);
+    assert_eq!(r.get(regs::hubp(1, regs::HUBPREQ_PRIMARY_SURFACE_ADDRESS_HIGH)), 2);
     assert!(!scanout::any_flip_pending(&mut r, &[Some(0), Some(1)]));
     r.write(regs::hubp(1, regs::HUBPREQ_FLIP_CONTROL), regs::SURFACE_FLIP_PENDING);
     assert!(scanout::any_flip_pending(&mut r, &[Some(0), Some(1)]));

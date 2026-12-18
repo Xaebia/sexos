@@ -495,7 +495,8 @@ impl Amd {
         let end = end.min(self.height);
         if end > first { flush(self.buffer(back) + first as u64 * self.place.stride, (end - first) as u64 * self.place.stride); }
         if self.asic.is_dcn35() {
-            let _ = sex_gpu_amd::dcn35::scanout::flip_pipes(&mut self.bar, &self.asic, self.chain.otg, &self.chain.pipes, self.chain.buffers[back]);
+            sex_gpu_amd::dcn35::scanout::flip_pipes(&mut self.bar, &self.asic, self.chain.otg, &self.chain.pipes, self.chain.buffers[back])
+                .map_err(|_| "flip")?;
             self.chain.front = back;
             self.chain.pending = true;
             self.chain.flips += 1;
@@ -541,7 +542,10 @@ impl Amd {
             } else {
                 Scanout { address: self.place.display_at(1), pitch_px: ext.stride_px, width: ext.width, height: ext.height }
             };
-            if self.asic.is_dcn35() && !is_mirror {
+            if wire::front_end(&mut self.bar, &self.asic, self.seg3, &ext.lit.head, &ext.lit.timing, &sync, &s, &tpl, false).is_err()
+                && self.asic.is_dcn35()
+                && !is_mirror
+            {
                 let cfg = sex_gpu_amd::dcn35::scanout::PlaneScanout {
                     pipe: ext.lit.head.opps[0],
                     otg: ext.lit.head.otg,
@@ -552,11 +556,8 @@ impl Amd {
                     width: s.width,
                     height: s.height,
                 };
-                if sex_gpu_amd::dcn35::scanout::program_plane_scanout(&mut self.bar, &self.asic, &cfg).is_ok() {
-                    return;
-                }
+                let _ = sex_gpu_amd::dcn35::scanout::program_plane_scanout(&mut self.bar, &self.asic, &cfg);
             }
-            let _ = wire::front_end(&mut self.bar, &self.asic, self.seg3, &ext.lit.head, &ext.lit.timing, &sync, &s, &tpl, false);
         }
     }
 
@@ -1110,6 +1111,9 @@ pub fn gpu_selftest(width: u32, height: u32) -> bool {
     let mut mem = ScanoutMem { va: so.virtual_address, base_gpu: place.display_at(0), len: so.length };
     let src_surf = Surface2d { gpu_addr: place.display_at(0), pitch_bytes: place.stride as u32, width, height };
     let dst_surf = Surface2d { gpu_addr: place.display_at(1), pitch_bytes: place.stride as u32, width, height };
+    let stage_off = so.length.saturating_sub(4096) & !255u64;
+    let ib_gpu = place.display_at(0) + stage_off;
+    let root_gpu = ib_gpu + 512;
     let mut ib = [0u32; 128];
     let root = ComputeBlitRoot {
         dst_addr: dst_surf.gpu_addr,
@@ -1121,13 +1125,26 @@ pub fn gpu_selftest(width: u32, height: u32) -> bool {
         color: 0x00C0_FFEE,
         op: ComputeBlitRoot::OP_COPY,
     };
-    let ib_ok = build_compute_blit_ib(&mut ib, GC_SEG_DEFAULT, place.display_at(2), place.display_at(2) + 256, &root)
-        .map(|n| { mem.flush(); n })
-        .unwrap_or(0);
-    let sdma_addr_ok = src_surf.pixel_addr(0, 0).is_ok() && dst_surf.pixel_addr(width - 1, height - 1).is_ok();
+    let ib_ok = build_compute_blit_ib(&mut ib, GC_SEG_DEFAULT, ib_gpu + 1024, root_gpu, &root).unwrap_or(0);
+    let mut ib_roundtrip = false;
+    if ib_ok > 0 && so.length >= 4096 {
+        let mut stage = [0u8; 512];
+        let nbytes = ib_ok * 4;
+        for (i, &w) in ib[..ib_ok].iter().enumerate() {
+            stage[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        mem.write(ib_gpu, &stage[..nbytes]);
+        mem.flush();
+        let mut readback = [0u8; 512];
+        mem.read(ib_gpu, &mut readback[..nbytes]);
+        ib_roundtrip = readback[..nbytes] == stage[..nbytes];
+    }
+    let sdma_pkt_ok = src_surf.pixel_addr(0, 0).is_ok()
+        && dst_surf.pixel_addr(width - 1, height - 1).is_ok()
+        && sex_gpu_amd_accel::sdma::emit::copy(src_surf.gpu_addr, dst_surf.gpu_addr, 4).is_ok();
     sex_pdx::serial_record!(
-        "[display.amd.gpu] device={:04x} smu_dpm={} pm4_ib_dwords={} sdma_surf_ok={} regs_len={:#x}",
-        asic.device, smu_ok as u8, ib_ok, sdma_addr_ok as u8, regs.length
+        "[display.amd.gpu] device={:04x} smu_dpm={} pm4_ib_dwords={} ib_roundtrip={} sdma_pkt_ok={} regs_len={:#x}",
+        asic.device, smu_ok as u8, ib_ok, ib_roundtrip as u8, sdma_pkt_ok as u8, regs.length
     );
-    ib_ok > 0 && sdma_addr_ok
+    ib_ok > 0 && ib_roundtrip && sdma_pkt_ok
 }

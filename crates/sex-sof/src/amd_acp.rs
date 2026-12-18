@@ -19,6 +19,29 @@ pub const MAX_IPC_MSG: usize = 384;
 pub const PCI_VENDOR_AMD: u16 = 0x1022;
 pub const PCI_DEVICE_ACP: u16 = 0x15e2;
 
+/// Pure probe result for an AMD ACP controller (`1022:15e2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpProbe {
+    pub vendor: u16,
+    pub device: u16,
+    pub revision: u8,
+    pub sof_fw: Option<&'static str>,
+}
+
+/// Probes a PCI device `(vendor, device, revision)` for AMD ACP SOF support.
+/// Returns `None` cleanly without touching hardware on Intel/non-AMD devices (Rule 1).
+pub fn probe(vendor: u16, device: u16, revision: u8) -> Option<AcpProbe> {
+    if vendor != PCI_VENDOR_AMD || device != PCI_DEVICE_ACP {
+        return None;
+    }
+    Some(AcpProbe {
+        vendor,
+        device,
+        revision,
+        sof_fw: firmware_name(revision),
+    })
+}
+
 /// Expected SOF firmware image names by ACP PCI revision.
 pub fn firmware_name(revision: u8) -> Option<&'static str> {
     match revision {
@@ -73,6 +96,13 @@ mod tests {
         assert_eq!(firmware_name(0x70), Some("sof-acp-7_0.ri"));
         assert_eq!(firmware_name(0x71), Some("sof-acp-7_0.ri"));
         assert_eq!(firmware_name(0x50), None);
+
+        // Rule 1: Intel x17 / Alder Lake / Tiger Lake audio PCI IDs return None cleanly.
+        assert_eq!(probe(0x8086, 0x51c8, 0x01), None);
+        assert_eq!(probe(0x8086, 0x43c8, 0x11), None);
+        assert_eq!(probe(0x8086, 0xa0c8, 0x20), None);
+        let a14 = probe(0x1022, 0x15e2, 0x70).expect("AMD ACP 7.0");
+        assert_eq!(a14.sof_fw, Some("sof-acp-7_0.ri"));
 
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&16u32.to_le_bytes());

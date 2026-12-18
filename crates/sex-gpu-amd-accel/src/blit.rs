@@ -181,8 +181,8 @@ pub fn build_compute_blit_ib(
     let ud = [root_addr as u32, (root_addr >> 32) as u32];
     let k = Dispatch {
         code: code_addr,
-        // Conservative Wave32 descriptor matching `radeon_r6`: 4 VGPR blocks, 512B LDS, 2 user SGPRs.
-        rsrc: rsrc::gfx1151_wave32(4, 512, 2, 0b001, 0, true),
+        // Conservative Wave32 descriptor matching `radeon_r6`: 32 VGPRs (4 blocks of 8 -> field=3), 512B LDS, 2 user SGPRs.
+        rsrc: rsrc::gfx1151_wave32(32, 512, 2, 0b001, 0, true),
         threads: [8, 8, 1],
         groups: [root.width.div_ceil(8), root.height.div_ceil(8), 1],
         user_data: &ud,

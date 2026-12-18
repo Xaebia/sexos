@@ -77,6 +77,22 @@ fn gfx1151_pm4_mec_compute_2d_blit_submits_and_fences() {
     const ROOT: u64 = 0xA200_0000;
     const IB: u64 = 0xA300_0000;
 
+    let mut ib_check = [0u32; 128];
+    let root_check = ComputeBlitRoot {
+        dst_addr: 0xB001_0000,
+        src_addr: 0xB000_0000,
+        width: 1920,
+        height: 1080,
+        dst_pitch_px: 1920,
+        src_pitch_px: 1920,
+        color: 0x00FF_AA33,
+        op: ComputeBlitRoot::OP_COPY,
+    };
+    let n_check = sex_gpu_amd_accel::blit::build_compute_blit_ib(&mut ib_check, gpu_sim::GC, CODE, ROOT, &root_check).unwrap();
+    let expected_rsrc = sex_gpu_amd_accel::compute::rsrc::gfx1151_wave32(32, 512, 2, 0b001, 0, true);
+    assert_eq!(expected_rsrc[0] & 0x3f, 3, "32 VGPRs must encode 4 blocks (vgpr_blocks=3)");
+    assert!(ib_check[..n_check].contains(&expected_rsrc[0]), "COMPUTE_PGM_RSRC1 missing in PM4 IB");
+
     gpu_sim::run(&mut gpu, |_, ram, bell| {
         ram.write_u32(CODE, 0xbfb0_0000); // s_endpgm
         let root = ComputeBlitRoot {

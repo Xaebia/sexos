@@ -136,6 +136,9 @@ pub fn arm_wake_gpes(
     mut write_en: impl FnMut(usize, u8),
     mut clear_sts: impl FnMut(usize, u8),
 ) -> SavedGpeEnable {
+    if plan.is_empty() {
+        return SavedGpeEnable::default();
+    }
     let n = half_bytes.min(MAX_GPE0_HALF_BYTES);
     let mut out = SavedGpeEnable {
         half_bytes: n,
@@ -146,8 +149,8 @@ pub fn arm_wake_gpes(
         let want = plan.mask.byte(i);
         if want != 0 {
             clear_sts(i, want);
+            write_en(i, out.saved[i] | want);
         }
-        write_en(i, out.saved[i] | want);
     }
     out
 }

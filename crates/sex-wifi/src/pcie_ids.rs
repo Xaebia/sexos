@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! Unified PCIe Wi-Fi adapter probe & hardware capability registry across
 //! Intel (`iwlwifi`), MediaTek (`mt7921`/`mt7925` for ASUS TUF A14 RZ717/MT7925),
 //! and Realtek (`rtw8852ce` fallback SKU).

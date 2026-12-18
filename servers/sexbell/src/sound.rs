@@ -1089,14 +1089,26 @@ fn open_acp() -> Option<AcpCard> {
     let absent = |reason: &str| { sex_pdx::serial_record!("[bell.acp.absent] reason={}", reason); None };
     if info.rights != m::QUERY_VIEW | m::READ | m::WRITE || info.peer_pd.is_some() || info.length < a::REGISTER_BYTES { return absent("lease_shape"); }
     let Ok(view) = sex_pdx::memory_region_full_view(a::SLOT, m::QUERY_VIEW | m::READ | m::WRITE) else { return absent("no_view") };
+    // GUESS (Rule 9, Linux `sound/soc/amd/yc/acp6x-mach.c` / `sound/soc/sof/amd/acp.c`):
+    // ACP 6.3 / 7.0 / 7.1 share PCI ID `1022:15e2` and `sex_pdx::device_identity` / `Lease`
+    // do not currently surface PCI `revision_id`; assume Strix Point/Halo rev `0x70` until
+    // kernel `sys_identity` exposes `revision_id`.
+    const ACP_PROBE_REV_GUESS: u8 = 0x70;
     let acp_id = match sex_pdx::device_identity(a::SLOT) {
-        Ok(id) if id.vendor == sex_sof::amd_acp::PCI_VENDOR_AMD && id.product == sex_sof::amd_acp::PCI_DEVICE_ACP => id,
+        Ok(id) => id,
         _ => return absent("identity"),
     };
-    let rev: u8 = 0x70;
-    let sof_fw = sex_sof::amd_acp::firmware_name(rev).unwrap_or("none");
-    sex_pdx::serial_record!("[bell.acp.probe] vendor={:#06x} device={:#06x} rev={:#04x} sof_fw={} bar_bytes={:#x}",
-        acp_id.vendor, acp_id.product, rev, sof_fw, info.length);
+    let Some(acp_probe) = sex_sof::amd_acp::probe(acp_id.vendor, acp_id.product, ACP_PROBE_REV_GUESS) else {
+        return absent("identity");
+    };
+    sex_pdx::serial_record!(
+        "[bell.acp.probe] vendor={:#06x} device={:#06x} rev={:#04x} sof_fw={} bar_bytes={:#x}",
+        acp_probe.vendor,
+        acp_probe.device,
+        acp_probe.revision,
+        acp_probe.sof_fw.unwrap_or("none"),
+        info.length
+    );
     let dma_ok = sex_pdx::memory_region_info(a::SLOT_DMA).ok().filter(|d| d.region_id == a::DMA_REGION_ID && d.length == a::DMA_BYTES);
     let Some(dma_info) = dma_ok else { return absent("dma_region") };
     let Ok(dma) = sex_pdx::memory_region_full_view(a::SLOT_DMA, dma_info.rights) else { return absent("no_dma_view") };
@@ -1115,7 +1127,8 @@ fn open_acp() -> Option<AcpCard> {
         if acp_disco_opt.is_some() { "acpi" } else { "default" },
         disco.power_mode.mask(), disco.wake_en as u8, disco.clock_stop_mode1 as u8,
         disco.clock_stop_simple as u8, disco.max_clock_hz);
-    match crate::acp::Card::open_with_irq(regs, pool, 0x70, lease.is_some(), disco) {
+    // GUESS (Rule 9): pass `ACP_PROBE_REV_GUESS` (`0x70`) until PCI `revision_id` is exposed in Lease.
+    match crate::acp::Card::open_with_irq(regs, pool, ACP_PROBE_REV_GUESS, lease.is_some(), disco) {
         Ok(mut card) => {
             let irq_on = match lease {
                 Some(l) => match sex_pdx::device::irq_unmask(a::SLOT, 0) {
