@@ -34,8 +34,6 @@ pub(super) const DMA_BYTES: usize = PUSH_BYTES + 2 * SURF_BYTES;
 const WAIT_MS: u64 = 200;
 /// Where Display's two frame spans sit in the lane's address space.
 const FRAME_VA: u64 = 0x1_8000_0000;
-/// Off until the kernel lends GPU_SLOT through PD53's large window.
-const FRAMES_LARGE_WINDOW: bool = false;
 /// The read check: one linear block from the start of span 0, as a
 /// 2048 x 16 surface (128 KiB, the readback's size).
 const CHECK_W: u32 = 2048;
@@ -64,7 +62,11 @@ static mut SCENE_COPY: [u8; wire::PAGE_BYTES] = [0; wire::PAGE_BYTES];
 
 /// Display's frame spans as the GPU sees them (kernel PR 1532: GPU_SLOT).
 #[derive(Clone, Copy)]
-pub(super) struct Frames { pub bytes: u64, pub device: u64, pub cpu: u64 }
+pub(super) struct Frames {
+    pub bytes: u64, pub device: u64, pub cpu: u64,
+    /// Pinned objects and byte lengths of the binds at FRAME_VA, in order.
+    pins: [(u64, u64); 16], n: usize,
+}
 
 pub(super) struct Organza {
     /// The internal lane's service: owned by LiveNvkV3 for the whole serve
@@ -248,15 +250,11 @@ impl Organza {
             return None;
         };
         // A standing loan in the small slot window makes every VT-d drain answer
-        // VTD_ACTIVE_LOANS, which stops all NVK waits (x17 v512). Frames wait for a
-        // large-window lend of GPU_SLOT (asked of the kernel thread).
-        if !FRAMES_LARGE_WINDOW {
-            log!("{} frames waiting=large_window bytes={}", LABEL, info.length);
-            return None;
-        }
-        let loan = match dma_lend::lend(df::GPU_SLOT, 0, info.length, dma_lend::DEVICE_READ | dma_lend::DEVICE_WRITE) {
+        // VTD_ACTIVE_LOANS, which stops all NVK waits (x17 v512): the frames go
+        // through PD53's large window (DEVICE_LARGE), like lend_self loans.
+        let loan = match dma_lend::lend(df::GPU_SLOT, 0, info.length, dma_lend::DEVICE_READ | dma_lend::DEVICE_WRITE | dma_lend::DEVICE_LARGE) {
             Ok(loan) => loan,
-            Err(status) => { log!("{} frames stopped step=lend status={:#x} bytes={}", LABEL, status, info.length); return None; }
+            Err(status) => { log!("{} frames stopped step=lend large=1 status={:#x} bytes={}", LABEL, status, info.length); return None; }
         };
         // Any failure from here gives the loan back: an unbound loan must not stay out.
         let give_back = |why: &str, n: usize| {
@@ -289,7 +287,9 @@ impl Organza {
         }
         log!("{} frames lent=1 bytes={} pages={} pins={} device={:#x} peer={}", LABEL, info.length, pages, n,
             loan.device_address, info.peer_pd.unwrap_or(0));
-        Some(Frames { bytes: info.length, device: loan.device_address, cpu: view.virtual_address })
+        let mut pins = [(0u64, 0u64); 16];
+        for (k, r) in records[..n].iter().enumerate() { pins[k] = (r.w[1], r.w[3]); }
+        Some(Frames { bytes: info.length, device: loan.device_address, cpu: view.virtual_address, pins, n })
     }
 
     /// The GPU reads the first 128 KiB of span 0 back into the DMA readback
@@ -516,6 +516,25 @@ impl Organza {
         for k in 0..LOANS {
             if self.loans[k].is_some_and(|l| l.program == program) { self.drop_loan(session, bar0, clock, k); }
         }
+    }
+
+    /// Before the GPU is given back: every program loan and the frame loan end
+    /// (unbind, unpin, OP_RETURN), so no loan outlives the lane.
+    pub(super) fn close(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock) {
+        for k in 0..LOANS { self.drop_loan(session, bar0, clock, k); }
+        let Some(f) = self.frames.take() else { return };
+        let mut records = [bind(0, 0, 0); 16];
+        let mut va = FRAME_VA;
+        for k in 0..f.n {
+            records[k] = ring::Record { op: ring::OP_UNBIND, flags: 0, w: [va, 0, 0, f.pins[k].1, 0, 0, 0] };
+            va += f.pins[k].1;
+        }
+        let ok = lane!(self).submit_internal(session, bar0, clock, self.bind, &records[..f.n])
+            .is_some_and(|p| lane!(self).wait_internal(session, bar0, clock, self.bind, p, WAIT_MS));
+        if !ok { log!("{} frames stuck=1 (unbind)", LABEL); return; }
+        for k in 0..f.n { lane!(self).unpin_device(f.pins[k].0); }
+        let back = sex_pdx::dma_lend::give_back(f.device);
+        log!("{} frames returned={} bytes={}", LABEL, back.is_ok() as u8, f.bytes);
     }
 
     #[allow(dead_code)]
