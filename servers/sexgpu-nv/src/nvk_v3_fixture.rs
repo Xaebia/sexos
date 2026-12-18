@@ -66,6 +66,9 @@ pub const BIND_PAGES: u64 = (LEGACY_BIND_END - LEGACY_BIND_START) / PAGE;
 static PAGES: AtomicU64 = AtomicU64::new(0);
 /// Service lanes (one program channel + VAS each) sharing this arena.
 pub(super) const MAX_LANES: usize = 4;
+/// The service itself as a client: Organza composing for Display on a lane
+/// kept out of the app lanes. Its ring and status pages stay in PD53.
+pub(super) const INTERNAL: u32 = n::GPU_PD;
 const ARENA_PAGES: u64 = 2 * (MAX_CONTEXTS * MAX_LANES) as u64;
 
 fn arena_pages() -> Result<u64, u64> {
@@ -547,6 +550,10 @@ impl<'a> Service<'a> {
     }
 
     fn ensure_watch(&mut self, caller: u32) -> Result<Option<u32>, u64> {
+        // The service's own session (Organza for Display) has no run to watch.
+        if caller == INTERNAL && self.client_idx(caller).is_some() {
+            return Ok(None);
+        }
         let Some(idx) = self.client_idx(caller) else {
             return Err(v3::STALE);
         };
@@ -560,7 +567,7 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn max_pin_pages(&self) -> u64 {
+    pub(super) fn max_pin_pages(&self) -> u64 {
         if self.vas.has_dynamic_pool() {
             MAX_PIN_PAGES
         } else {
@@ -780,6 +787,9 @@ impl<'a> Service<'a> {
         }
         use sex_pdx::app_lifecycle as life;
         let lent = self.ensure_watch(caller).map_err(|e| ("watch", e)).and_then(|task| {
+            if caller == INTERNAL {
+                return Ok((task, ring_page(page) as u64, status_page(page) as u64));
+            }
             let ring_va = life::lend(caller, ring_page(page) as u64, true).map_err(|e| ("lend_ring", e))?;
             let status_va =
                 life::lend(caller, status_page(page) as u64, false).map_err(|e| ("lend_status", e))?;
@@ -1484,3 +1494,98 @@ pub(super) fn serve(
         sex_pdx::sys_wait_self();
     }
 }
+
+/// A context of the service's own session: its index and queue token.
+#[cfg_attr(not(feature = "organza-service"), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InternalCtx {
+    k: usize,
+    token: u64,
+}
+
+#[cfg_attr(not(feature = "organza-service"), allow(dead_code))]
+impl Service<'_> {
+    /// Opens the service's own session on this lane with a context for
+    /// `engines` and a bind context. None when the lane is in use.
+    pub(super) fn open_internal(&mut self, engines: u64) -> Option<(InternalCtx, InternalCtx)> {
+        if self.client_idx(INTERNAL).is_none() {
+            let idx = self.clients.iter().position(Option::is_none)?;
+            self.clients[idx] = Some(ClientSession { pd: INTERNAL, task: None, active_contexts: 0, boosted: false });
+        }
+        let make = |s: &mut Self, engines: u64, is_bind: bool| -> Option<InternalCtx> {
+            let k = s.contexts.iter().position(Option::is_none)?;
+            let token = s.create_context(INTERNAL, k, engines, is_bind);
+            (!v3::is_error(token)).then_some(InternalCtx { k, token })
+        };
+        let draw = make(self, engines, false)?;
+        let bind = make(self, v3::ENGINE_BIND, true)?;
+        log!("{} phase=internal_open draw={:#x} bind={:#x} engines={:#x}", LABEL, draw.token, bind.token, engines);
+        Some((draw, bind))
+    }
+
+    /// Makes `pages` at `device_address`, memory PD53's devices already reach
+    /// (its DMA pool, an OP_LEND or OP_LEND_SELF result), a BIND object.
+    pub(super) fn pin_device(&mut self, device_address: u64, pages: u64) -> Option<u64> {
+        if pages == 0 || pages > self.max_pin_pages() || self.pins.pin_count() >= sex_gpu_nv::vas_map::MAX_PINS {
+            return None;
+        }
+        self.pins.insert(INTERNAL, device_address, pages)
+    }
+
+    #[allow(dead_code)]
+    /// Forgets a [`Service::pin_device`] object once it is unbound; the caller
+    /// gives the loan back itself.
+    pub(super) fn unpin_device(&mut self, object: u64) -> bool {
+        self.pins.remove_if_unbound(object).is_ok()
+    }
+
+    /// Zeroed DEVICE_LOCAL VRAM from this lane's pool.
+    pub(super) fn vram_internal(&mut self, bar0: &mut Bar0, pages: u64) -> Option<u64> {
+        let object = self.vram_alloc(bar0, INTERNAL, pages);
+        (!v3::is_error(object)).then_some(object)
+    }
+
+    /// Queues `records` and a seal on `c`, runs them, returns the seal point.
+    pub(super) fn submit_internal(
+        &mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+        c: InternalCtx, records: &[ring::Record],
+    ) -> Option<u64> {
+        let ctx = self.contexts[c.k].filter(|x| x.token == c.token)?;
+        let page = self.page_base + c.k;
+        let r = ring_page(page);
+        let point = self.queues.sealed(ctx.slot).unwrap_or(0) + 1;
+        // SAFETY: the service's own ring page; no program holds a loan of it.
+        unsafe {
+            let tail = addr_of!((*r).tail).read_volatile();
+            let head = self.queues.head(ctx.slot).unwrap_or(tail);
+            if tail.wrapping_sub(head) as usize + records.len() + 1 > ring::RECORDS {
+                return None;
+            }
+            let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
+            for (i, rec) in records.iter().chain(core::iter::once(&seal)).enumerate() {
+                addr_of_mut!((*r).records[(tail as usize + i) % ring::RECORDS]).write_volatile(*rec);
+            }
+            addr_of_mut!((*r).tail).write_volatile(tail.wrapping_add(records.len() as u32 + 1));
+        }
+        if self.kick(session, bar0, clock, INTERNAL, ctx.slot) != 0 {
+            return None;
+        }
+        Some(point)
+    }
+
+    /// Waits until `c` has passed `point`, at most `max_ms`.
+    pub(super) fn wait_internal(
+        &mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+        c: InternalCtx, point: u64, max_ms: u64,
+    ) -> bool {
+        let started = sex_pdx::get_ticks();
+        loop {
+            match self.wait(session, bar0, clock, c.k, point) {
+                v3::WAIT_DONE => return true,
+                v3::WAIT_AGAIN if sex_pdx::get_ticks().wrapping_sub(started) < max_ms => {}
+                _ => return false,
+            }
+        }
+    }
+}
+

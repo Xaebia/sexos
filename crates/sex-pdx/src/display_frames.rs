@@ -10,6 +10,18 @@ use crate::memory_region::{RegionView,QUERY_VIEW,READ,WRITE,USER_VA_END};
 
 pub const SLOT:u64=98;
 pub const REGION_ID:u32=11;
+/// The GPU compositor (Organza on the RTX), only where BOOT started the GPU service:
+/// that service's own read and write view of the same two frame spans, in its table,
+/// which it lends to its device with `dma_lend::OP_LEND`. Display's view is unchanged.
+pub const GPU_SLOT:u64=92;
+/// The scene region beside it: Display writes each frame's layer list, the GPU service
+/// only reads it. Same slot in both tables.
+pub const SCENE_SLOT:u64=93;
+pub const SCENE_REGION_ID:u32=0x4214;
+pub const SCENE_BYTES:u64=8192;
+/// Display's route to the GPU service for the compositor's calls (frame, forget), made
+/// by BOOT with the rest (`boot_routes`). Absent: Display draws on the CPU.
+pub const GPU_ROUTE_SLOT:u64=91;
 /// Scanout buffer BOOT adds beside the frames when Display holds a virtio-gpu:
 /// one packed frame, DMA-addressable, the host resource's backing.
 pub const SCANOUT_SLOT:u64=26;

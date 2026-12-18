@@ -760,6 +760,8 @@ const LANES: usize = super::nvk_v3_fixture::MAX_LANES;
 pub(super) struct LiveNvkV3<'a> {
     pub lanes: alloc::vec::Vec<Lane<'a>>,
     pub clock: GuardClock,
+    /// Runtime DMA the lanes left over (Organza's pushbuffer and readback).
+    pub spare_dma: Option<Dma<'static>>,
 }
 
 #[cfg(feature = "nvk-program-service")]
@@ -954,7 +956,7 @@ pub(super) fn try_open_v3_service(
     lanes[0].service.attach_irq(nonstall_irq);
     log!("{} phase=lanes count={} app_lanes={} internal_lane={} msi={}", LABEL, lanes.len(),
         lanes.len().min(APP_LANES), (lanes.len() > APP_LANES) as u8, msi as u8);
-    Ok(Box::new(LiveNvkV3 { lanes, clock }))
+    Ok(Box::new(LiveNvkV3 { lanes, clock, spare_dma: Some(dma) }))
 }
 
 /// Opens program slot `1 + index` as NVK v3 lane `index`: its own RM client tree,
