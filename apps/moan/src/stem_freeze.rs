@@ -14,9 +14,22 @@
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+use denim::hint::{HintOutcome, HintReport, HintStats};
 
 use crate::midi_ops::MidiNote;
 use crate::synth_engine::{PolySynth, SynthParams, VoiceStealPolicy, Waveform};
+
+#[inline]
+fn hint_stem_slice(slice: &[f32]) -> HintReport {
+    #[cfg(feature = "sexos")]
+    {
+        sex_app::cold::hint_cold_slice(slice)
+    }
+    #[cfg(not(feature = "sexos"))]
+    {
+        denim::hint::hint_slice_host(slice)
+    }
+}
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -243,9 +256,41 @@ pub struct FrozenStem {
     pub sample_rate: u32,
     /// Monotonic render count for this track (increments on every freeze/re-freeze).
     pub render_generation: u64,
+    /// Whether this stem's PCM buffers have been hinted cold to Denim.
+    cold_hinted: bool,
 }
 
 impl FrozenStem {
+    /// Returns `true` if this stem's PCM buffers have been hinted cold to Denim.
+    #[inline]
+    pub const fn is_cold_hinted(&self) -> bool {
+        self.cold_hinted
+    }
+
+    /// Proactively hint both stereo PCM buffers of this stem as cold to Denim.
+    pub fn hint_cold(&self) -> HintReport {
+        let mut report = hint_stem_slice(&self.left);
+        report.merge(hint_stem_slice(&self.right));
+        report
+    }
+
+    /// Hint both stereo PCM buffers using an explicit chunk backend (for testing/accounting).
+    pub fn hint_cold_with<F>(&self, mut backend: F) -> HintReport
+    where
+        F: FnMut(u64, u64) -> HintOutcome,
+    {
+        let mut report = denim::hint::dispatch_range(
+            self.left.as_ptr().cast::<u8>(),
+            core::mem::size_of_val(self.left.as_slice()),
+            &mut backend,
+        );
+        report.merge(denim::hint::dispatch_range(
+            self.right.as_ptr().cast::<u8>(),
+            core::mem::size_of_val(self.right.as_slice()),
+            &mut backend,
+        ));
+        report
+    }
     /// Length of the frozen stem in stereo frames.
     #[inline]
     pub fn len_frames(&self) -> usize {
@@ -351,6 +396,7 @@ pub struct FreezeStats {
 pub struct StemFreezeCache {
     stems: BTreeMap<usize, FrozenStem>,
     stats: FreezeStats,
+    cold_stats: HintStats,
 }
 
 impl StemFreezeCache {
@@ -435,6 +481,7 @@ impl StemFreezeCache {
             fingerprint,
             sample_rate,
             render_generation: prev_gen + 1,
+            cold_hinted: false,
         };
         self.stems.insert(track_id, stem);
         self.stems.get(&track_id).expect("just inserted stem")
@@ -532,6 +579,91 @@ impl StemFreezeCache {
     /// Drop all frozen stems from the cache.
     pub fn clear(&mut self) {
         self.stems.clear();
+    }
+
+    /// Cumulative Denim cold-page hint telemetry for inactive frozen stems.
+    #[inline]
+    pub const fn cold_hint_stats(&self) -> HintStats {
+        self.cold_stats
+    }
+
+    /// Returns `true` if `track_id` is frozen and currently marked cold-hinted.
+    #[inline]
+    pub fn is_cold_hinted(&self, track_id: usize) -> bool {
+        self.stems.get(&track_id).is_some_and(FrozenStem::is_cold_hinted)
+    }
+
+    /// Number of frozen tracks currently marked cold-hinted.
+    #[inline]
+    pub fn cold_hinted_track_count(&self) -> usize {
+        self.stems.values().filter(|s| s.cold_hinted).count()
+    }
+
+    /// Mark a frozen track as active (hot) again when playback resumes on it.
+    pub fn mark_track_active(&mut self, track_id: usize) {
+        if let Some(stem) = self.stems.get_mut(&track_id) {
+            stem.cold_hinted = false;
+        }
+    }
+
+    /// Mark a single frozen track as inactive and proactively hint its stereo PCM buffers
+    /// as cold to Denim. Idempotent if the track is already marked cold-hinted.
+    pub fn mark_track_inactive(&mut self, track_id: usize) -> HintReport {
+        let Some(stem) = self.stems.get_mut(&track_id) else {
+            return HintReport::default();
+        };
+        if stem.cold_hinted {
+            return HintReport::default();
+        }
+        let report = stem.hint_cold();
+        stem.cold_hinted = true;
+        self.cold_stats.record(report);
+        report
+    }
+
+    /// Hint all frozen tracks NOT in `active_tracks` as cold to Denim, and mark tracks in
+    /// `active_tracks` as hot. Useful when soloing tracks or switching active arrangement sections.
+    pub fn mark_inactive_except(&mut self, active_tracks: &[usize]) -> HintReport {
+        let mut total = HintReport::default();
+        for (&track_id, stem) in &mut self.stems {
+            if active_tracks.contains(&track_id) {
+                stem.cold_hinted = false;
+            } else if !stem.cold_hinted {
+                let report = stem.hint_cold();
+                stem.cold_hinted = true;
+                self.cold_stats.record(report);
+                total.merge(report);
+            }
+        }
+        total
+    }
+
+    /// Hint all frozen stems as cold (e.g., when transport stops or pauses).
+    pub fn hint_all_inactive(&mut self) -> HintReport {
+        self.mark_inactive_except(&[])
+    }
+
+    /// Same as [`Self::mark_inactive_except`], with an injectable chunk backend for testing.
+    pub fn mark_inactive_except_with<F>(
+        &mut self,
+        active_tracks: &[usize],
+        mut backend: F,
+    ) -> HintReport
+    where
+        F: FnMut(u64, u64) -> HintOutcome,
+    {
+        let mut total = HintReport::default();
+        for (&track_id, stem) in &mut self.stems {
+            if active_tracks.contains(&track_id) {
+                stem.cold_hinted = false;
+            } else if !stem.cold_hinted {
+                let report = stem.hint_cold_with(&mut backend);
+                stem.cold_hinted = true;
+                self.cold_stats.record(report);
+                total.merge(report);
+            }
+        }
+        total
     }
 }
 
@@ -886,5 +1018,83 @@ mod tests {
         assert!(!t2_rendered, "editing track 1 must not invalidate track 2");
         assert_eq!(cache.get(1).unwrap().render_generation, 2);
         assert_eq!(cache.get(2).unwrap().render_generation, 1);
+    }
+
+    #[test]
+    fn inactive_frozen_stems_hint_cold_pages_and_respect_active_set() {
+        let mut cache = StemFreezeCache::new();
+        let notes = sample_notes();
+        let synth = SynthParams::default();
+
+        // Freeze two tracks with enough frames to span multiple 4 KiB pages per channel.
+        cache.freeze_synth_track(1, &notes, &synth, 10, 120.0, 480, SR, 8192, |_, _| {});
+        cache.freeze_synth_track(2, &notes, &synth, 20, 120.0, 480, SR, 8192, |_, _| {});
+        assert_eq!(cache.cold_hinted_track_count(), 0);
+
+        // Keep track 1 active, mark all others (track 2) inactive -> hints track 2's PCM buffers.
+        let mut hinted_chunks = Vec::new();
+        let report = cache.mark_inactive_except_with(&[1], |va, pages| {
+            assert_eq!(va & 0xFFF, 0, "hinted VA must be 4 KiB-aligned");
+            assert!(pages > 0);
+            hinted_chunks.push((va, pages));
+            HintOutcome::Dispatched
+        });
+        assert!(report.pages_hinted > 0);
+        assert!(!hinted_chunks.is_empty());
+        assert!(!cache.is_cold_hinted(1));
+        assert!(cache.is_cold_hinted(2));
+        assert_eq!(cache.cold_hinted_track_count(), 1);
+        assert_eq!(cache.cold_hint_stats().pages_hinted, report.pages_hinted);
+
+        // Idempotent when called again with the same active set.
+        let repeat = cache.mark_inactive_except_with(&[1], |_, _| {
+            panic!("already-cold stem should not be re-hinted")
+        });
+        assert_eq!(repeat.pages_hinted, 0);
+
+        // Host fallback path works cleanly on `hint_all_inactive` (hints track 1).
+        let host_report = cache.hint_all_inactive();
+        assert!(host_report.pages_hinted > 0);
+        assert!(cache.is_cold_hinted(1));
+        assert!(cache.is_cold_hinted(2));
+        assert_eq!(cache.cold_hinted_track_count(), 2);
+
+        // Marking track 1 active clears its cold flag; streaming still works seamlessly.
+        cache.mark_track_active(1);
+        assert!(!cache.is_cold_hinted(1));
+        let mut out_l = [0.0f32; 128];
+        let mut out_r = [0.0f32; 128];
+        assert!(cache.stream_track(2, 0, &mut out_l, &mut out_r));
+    }
+
+    #[test]
+    fn inactive_frozen_stem_denim_pack_accounting() {
+        let mut cache = StemFreezeCache::new();
+        let notes = vec![MidiNote::new(0, 120, 60, 100)];
+        let synth = SynthParams::default();
+
+        // Render with a long silence tail (typical for reverb/delay tails or sparse stems).
+        cache.freeze_synth_track(5, &notes, &synth, 0, 120.0, 480, SR, 32_768, |_, _| {});
+        let stem = cache.get(5).unwrap();
+
+        let mut acct = denim::hint::PackAccounting::default();
+        let left_bytes = unsafe {
+            core::slice::from_raw_parts(
+                stem.left.as_ptr().cast::<u8>(),
+                core::mem::size_of_val(stem.left.as_slice()),
+            )
+        };
+        let right_bytes = unsafe {
+            core::slice::from_raw_parts(
+                stem.right.as_ptr().cast::<u8>(),
+                core::mem::size_of_val(stem.right.as_slice()),
+            )
+        };
+        acct.account_slice(left_bytes);
+        acct.account_slice(right_bytes);
+
+        assert!(acct.pages_scanned > 16);
+        assert!(acct.pages_packed() > 0, "Denim should pack cold stem pages");
+        assert!(acct.saved_bytes() > 0, "Denim should save RAM on frozen stems");
     }
 }

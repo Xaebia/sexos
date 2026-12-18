@@ -6,6 +6,19 @@
 use crate::buffer::{Buffer, Snapshot};
 use alloc::vec;
 use alloc::vec::Vec;
+use denim::hint::{HintOutcome, HintReport, HintStats};
+
+#[inline]
+fn hint_cold_bytes(ptr: *const u8, len: usize) -> HintReport {
+    #[cfg(feature = "sexos")]
+    {
+        sex_app::cold::hint_cold_pages(ptr, len)
+    }
+    #[cfg(not(feature = "sexos"))]
+    {
+        denim::hint::hint_host_noop(ptr, len)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sel {
@@ -31,9 +44,45 @@ pub enum After { End, Start, At(usize), Select }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Group { Typing, Deleting, Other }
 
-struct Step { snap: Snapshot, sels: Vec<Sel>, primary: usize, version: u64 }
+struct Step { snap: Snapshot, sels: Vec<Sel>, primary: usize, version: u64, cold_hinted: bool }
+
+impl Step {
+    fn hint_cold(&mut self) -> HintReport {
+        if self.cold_hinted {
+            return HintReport::default();
+        }
+        let (p_ptr, p_len) = self.snap.pieces_bytes();
+        let mut report = hint_cold_bytes(p_ptr, p_len);
+        report.merge(hint_cold_bytes(
+            self.sels.as_ptr().cast::<u8>(),
+            core::mem::size_of_val(self.sels.as_slice()),
+        ));
+        self.cold_hinted = true;
+        report
+    }
+
+    fn hint_cold_with<F>(&mut self, backend: &mut F) -> HintReport
+    where
+        F: FnMut(u64, u64) -> HintOutcome,
+    {
+        if self.cold_hinted {
+            return HintReport::default();
+        }
+        let (p_ptr, p_len) = self.snap.pieces_bytes();
+        let mut report = denim::hint::dispatch_range(p_ptr, p_len, &mut *backend);
+        report.merge(denim::hint::dispatch_range(
+            self.sels.as_ptr().cast::<u8>(),
+            core::mem::size_of_val(self.sels.as_slice()),
+            &mut *backend,
+        ));
+        self.cold_hinted = true;
+        report
+    }
+}
 
 const UNDO_LIMIT: usize = 2000;
+/// Recent undo steps kept hot in RAM; older entries are proactively hinted cold to Denim.
+pub const UNDO_HOT_WINDOW: usize = 16;
 
 pub struct Editor {
     pub buf: Buffer,
@@ -51,13 +100,14 @@ pub struct Editor {
     /// Inside [`Editor::begin_change`]: every edit until `end_change` undoes as one.
     in_change: bool,
     change_marked: bool,
+    cold_stats: HintStats,
 }
 
 pub fn is_word(c: char) -> bool { c.is_alphanumeric() || c == '_' }
 
 impl Editor {
     pub fn new(buf: Buffer) -> Editor {
-        Editor { buf, sels: vec![Sel::cursor(0)], primary: 0, undo: Vec::new(), redo: Vec::new(), group: None, version: 0, next_version: 1, saved: 0, indent: b"    ".to_vec(), in_change: false, change_marked: false }
+        Editor { buf, sels: vec![Sel::cursor(0)], primary: 0, undo: Vec::new(), redo: Vec::new(), group: None, version: 0, next_version: 1, saved: 0, indent: b"    ".to_vec(), in_change: false, change_marked: false, cold_stats: HintStats::default() }
     }
     pub fn from_bytes(text: &[u8]) -> Editor { Editor::new(Buffer::from_bytes(text)) }
     pub fn text(&self) -> Vec<u8> { self.buf.to_vec() }
@@ -89,10 +139,65 @@ impl Editor {
             if self.change_marked { return; }
             self.change_marked = true;
         } else if self.group == Some(g) && g != Group::Other { return; }
-        self.undo.push(Step { snap: self.buf.snapshot(), sels: self.sels.clone(), primary: self.primary, version: self.version });
+        self.undo.push(Step { snap: self.buf.snapshot(), sels: self.sels.clone(), primary: self.primary, version: self.version, cold_hinted: false });
         if self.undo.len() > UNDO_LIMIT { self.undo.remove(0); }
+        if self.undo.len() > UNDO_HOT_WINDOW {
+            let cold_idx = self.undo.len() - UNDO_HOT_WINDOW - 1;
+            let report = self.undo[cold_idx].hint_cold();
+            self.cold_stats.record(report);
+        }
         self.redo.clear();
         self.group = Some(g);
+    }
+    /// Number of undo steps currently retained.
+    pub fn undo_len(&self) -> usize { self.undo.len() }
+    /// Number of undo steps currently marked cold-hinted to Denim.
+    pub fn cold_undo_count(&self) -> usize { self.undo.iter().filter(|s| s.cold_hinted).count() }
+    /// Cumulative Denim cold-page hint telemetry for aged undo history.
+    pub const fn cold_history_stats(&self) -> HintStats { self.cold_stats }
+    /// Proactively hint all undo entries older than [`UNDO_HOT_WINDOW`] (and any redo entries)
+    /// that have not yet been hinted cold to Denim.
+    pub fn hint_cold_history(&mut self) -> HintReport {
+        let mut total = HintReport::default();
+        let cold_end = self.undo.len().saturating_sub(UNDO_HOT_WINDOW);
+        for step in &mut self.undo[..cold_end] {
+            if !step.cold_hinted {
+                let r = step.hint_cold();
+                self.cold_stats.record(r);
+                total.merge(r);
+            }
+        }
+        for step in &mut self.redo {
+            if !step.cold_hinted {
+                let r = step.hint_cold();
+                self.cold_stats.record(r);
+                total.merge(r);
+            }
+        }
+        total
+    }
+    /// Same as [`Self::hint_cold_history`], with an explicit chunk backend for testing/accounting.
+    pub fn hint_cold_history_with<F>(&mut self, mut backend: F) -> HintReport
+    where
+        F: FnMut(u64, u64) -> HintOutcome,
+    {
+        let mut total = HintReport::default();
+        let cold_end = self.undo.len().saturating_sub(UNDO_HOT_WINDOW);
+        for step in &mut self.undo[..cold_end] {
+            if !step.cold_hinted {
+                let r = step.hint_cold_with(&mut backend);
+                self.cold_stats.record(r);
+                total.merge(r);
+            }
+        }
+        for step in &mut self.redo {
+            if !step.cold_hinted {
+                let r = step.hint_cold_with(&mut backend);
+                self.cold_stats.record(r);
+                total.merge(r);
+            }
+        }
+        total
     }
     /// Ends the current typing group, so the next edit undoes on its own.
     pub fn break_group(&mut self) { self.group = None; }
@@ -100,7 +205,7 @@ impl Editor {
     pub fn redo(&mut self) -> bool { self.swap(false) }
     fn swap(&mut self, undo: bool) -> bool {
         let step = match if undo { self.undo.pop() } else { self.redo.pop() } { Some(s) => s, None => return false };
-        let here = Step { snap: self.buf.snapshot(), sels: self.sels.clone(), primary: self.primary, version: self.version };
+        let here = Step { snap: self.buf.snapshot(), sels: self.sels.clone(), primary: self.primary, version: self.version, cold_hinted: false };
         if undo { self.redo.push(here) } else { self.undo.push(here) }
         self.buf.restore(&step.snap);
         self.sels = step.sels;

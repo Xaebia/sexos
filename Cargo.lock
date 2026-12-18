@@ -6992,6 +6992,7 @@ dependencies = [
 name = "moan"
 version = "0.1.0"
 dependencies = [
+ "denim",
  "moan-core",
  "moan-export",
  "moan-gen",
@@ -8613,7 +8614,9 @@ dependencies = [
 name = "quil-core"
 version = "0.1.0"
 dependencies = [
+ "denim",
  "memchr",
+ "sex-app",
 ]
 
 [[package]]
@@ -9675,6 +9678,7 @@ dependencies = [
 name = "sex-app"
 version = "0.1.0"
 dependencies = [
+ "denim",
  "sex-config",
  "sex-fetch",
  "sex-font",

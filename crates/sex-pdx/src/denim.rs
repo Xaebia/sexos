@@ -45,6 +45,12 @@ pub const RESET: u64 = 4;
 pub const RETURN: u64 = 5;
 /// rdx = a hole in Denim's arena → a fresh zeroed frame there.
 pub const REFILL: u64 = 6;
+/// Self-only app hint: rdx = page-aligned VA, r10 = page count (1..=MAX_HINT_PAGES).
+/// Any live program run may advise Denim that its own heap pages are cold; the kernel
+/// stamps the caller's domain ID and forwards `OP_HINT_COLD` to Denim.
+pub const HINT_COLD: u64 = 7;
+/// Most pages one `HINT_COLD` call may name, bounding per-message latency in Denim.
+pub const MAX_HINT_PAGES: u64 = 256;
 
 pub const OK: u64 = 0;
 pub const INVALID: u64 = 1;
@@ -64,6 +70,9 @@ pub const OP_RECALL: u64 = 0x3D2;
 /// From the kernel (caller 0) to the Shell: arg0's run was ended because Denim started
 /// again and the pages it held for the run were lost.
 pub const OP_LOST: u64 = 0x3D3;
+/// From the kernel (caller 0) to Denim: arg0 = caller domain (authenticated by kernel),
+/// arg1 = page-aligned VA, arg2 = page count (1..=MAX_HINT_PAGES).
+pub const OP_HINT_COLD: u64 = 0x3D4;
 
 /// The leaf of a page Denim holds: not present, tagged, naming its row. Never a frame.
 pub const OUT_TAG: u64 = 0x600;
@@ -88,4 +97,16 @@ pub fn call(op: u64, target: u32, a: u64, b: u64, c: u64) -> [u64; 5] {
 }
 #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "hermit"))))]
 pub fn call(_op: u64, _target: u32, _a: u64, _b: u64, _c: u64) -> [u64; 5] { [u64::MAX, 0, 0, 0, 0] }
+
+/// Self-only cold-page hint from a program run to Denim.
+///
+/// `va` must be 4 KiB-aligned and `pages` in `1..=MAX_HINT_PAGES`. Returns `OK`,
+/// `RETRY` (Denim mailbox busy), `DENIED` (Denim unavailable), `INVALID`, or
+/// `u64::MAX` on non-SexOS hosts.
+pub fn hint_cold(va: u64, pages: u64) -> u64 {
+    if va & 0xFFF != 0 || pages == 0 || pages > MAX_HINT_PAGES {
+        return INVALID;
+    }
+    call(HINT_COLD, 0, va, pages, 0)[0]
+}
 

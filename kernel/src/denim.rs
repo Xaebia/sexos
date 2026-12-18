@@ -54,8 +54,12 @@ pub fn notify(target: u32, page: u64, token: u64) -> Result<(), u64> { post(d::O
 /// The run needs every page back (a worker, or code) before it may go on.
 pub fn recall(target: u32) { let _ = post(d::OP_RECALL, target, 0, 0); }
 
-/// SYS 88, Denim only.
+/// SYS 88: Denim's own ops (`DENIM_PD` only), plus self-only `HINT_COLD` from any run.
 pub fn call(caller: u32, op: u64, target: u64, a: u64, b: u64, c: u64) -> [u64; 5] {
+    if op == d::HINT_COLD {
+        if a & 0xFFF != 0 || b == 0 || b > d::MAX_HINT_PAGES { return [d::INVALID, 0, 0, 0, 0]; }
+        return [post(d::OP_HINT_COLD, caller, a, b).err().unwrap_or(d::OK), 0, 0, 0, 0];
+    }
     if caller != d::DENIM_PD { return [d::DENIED, 0, 0, 0, 0]; }
     let Ok(target) = u32::try_from(target) else { return [d::INVALID, 0, 0, 0, 0] };
     let two = |r: [u64; 2]| [r[0], r[1], 0, 0, 0];

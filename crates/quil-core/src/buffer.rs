@@ -47,6 +47,17 @@ struct Piece { kind: Kind, start: usize, len: usize }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot { pieces: Vec<Piece>, len: usize }
 
+impl Snapshot {
+    /// Raw byte span of the snapshot's piece list, for proactive Denim cold-page hinting.
+    #[inline]
+    pub(crate) fn pieces_bytes(&self) -> (*const u8, usize) {
+        (
+            self.pieces.as_ptr().cast::<u8>(),
+            core::mem::size_of_val(self.pieces.as_slice()),
+        )
+    }
+}
+
 struct Cache { blocks: Vec<(usize, u64, Vec<u8>)>, tick: u64 }
 
 pub struct Buffer {
