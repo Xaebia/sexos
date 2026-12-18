@@ -389,14 +389,25 @@ fn edp_psr1_enters_on_static_frames_and_exits_on_activity() {
     assert_eq!(PSR_CRC_ENABLE, 1 << 10);
     let mut f = Fake::default();
     let mut dpcd = vec![0u8; 0x300];
-    dpcd[aux::dpcd::PSR_SUPPORT as usize] = 1; // PSR1 supported
+    // PSR1-only panel (0x01) or basic PSR2 (0x02) must stay disabled by default on x17.
+    dpcd[aux::dpcd::PSR_SUPPORT as usize] = aux::dpcd::DP_PSR_IS_SUPPORTED;
     dpcd[aux::dpcd::PSR_CAPS as usize] = aux::dpcd::DP_PSR_NO_TRAIN_ON_EXIT;
     f.sinks.insert(0, Sink { dpcd, edid: panel_edid(), i2c_off: 0, defers: 0 });
+    let psr1_only = psr::Controller::probe_after_takeover(&mut f, 0, 0, false, 500);
+    assert!(!psr1_only.is_supported());
+    assert_eq!(psr1_only.dpcd_caps, [aux::dpcd::DP_PSR_IS_SUPPORTED, aux::dpcd::DP_PSR_NO_TRAIN_ON_EXIT]);
 
+    // `psr=0` boot/config switch disables PSR even on a PSR2 selective-update panel.
+    f.sinks.get_mut(&0).unwrap().dpcd[aux::dpcd::PSR_SUPPORT as usize] = aux::dpcd::DP_PSR2_WITH_Y_COORD_IS_SUPPORTED;
+    assert!(!psr::Controller::probe_with_policy(&mut f, 0, 0, false, psr::PsrPolicy::from_cmdline("psr=0"), 500).is_supported());
+    assert!(!psr::Controller::probe_with_policy(&mut f, 0, 0, false, psr::PsrPolicy::from_cmdline("safe"), 500).is_supported());
+
+    // Panel confirming PSR2 with Y-coord selective update (>= 3) enables safely.
     let mut ctrl = psr::Controller::probe_after_takeover(&mut f, 0, 0, false, 1_000);
     assert!(ctrl.is_supported());
     assert!(ctrl.link_standby);
     assert!(!ctrl.is_active());
+    assert_eq!(ctrl.dpcd_caps, [aux::dpcd::DP_PSR2_WITH_Y_COORD_IS_SUPPORTED, aux::dpcd::DP_PSR_NO_TRAIN_ON_EXIT]);
     assert_eq!(ctrl.pending_enter_ms(1_000), Some(psr::STATIC_ENTER_MS));
 
     // Inside static threshold: does not enter PSR yet.

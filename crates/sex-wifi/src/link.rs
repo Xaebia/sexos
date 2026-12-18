@@ -461,11 +461,11 @@ impl Link {
     pub fn protected(&self) -> bool { self.protected }
     /// Room for another frame on the queue.
     pub fn ready(&self) -> bool { self.up() && (self.tx.queued as usize) < crate::context::TX_SLOTS }
-    /// Current dynamic 802.11 power mode (CAM during bursts, U-APSD PowerSave when idle).
+    /// Current dynamic 802.11 power mode (CAM during bursts, legacy dynamic PS when idle).
     pub fn power_mode(&self) -> PowerMode {
         match self.ps_state { PowerState::Idle(m) | PowerState::Sending { from: m, .. } => m }
     }
-    /// True once the link is in settled U-APSD PowerSave with empty TX queue and no recent frames.
+    /// True once the link is in settled legacy dynamic PS with empty TX queue and no recent frames.
     pub fn idle_quiet(&self, now_us: u64) -> bool {
         self.up()
             && matches!(self.ps_state, PowerState::Idle(PowerMode::PowerSave))

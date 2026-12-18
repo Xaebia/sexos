@@ -1,6 +1,6 @@
-# Megawave 5 Lane N2: x17 battery life validation (dGPU RTD3, iGPU RC6/PSR, NVMe APST,
-# Wi-Fi U-APSD/PS, tickless timer coalescing & wakeups/s telemetry on battery).
-name = "mw5-n2-battery-life"
+# PR 1560 / Megawave 5 Lane N2: x17 battery life validation (dGPU RTD3, iGPU RC6/PSR,
+# NVMe APST, Wi-Fi legacy dynamic PS, tickless timer coalescing & wakeups/s scoreboard).
+name = "pr-1560"
 about = "x17 battery power subsystems, wakeups/s telemetry, and score power idle+video vs Linux baseline"
 proof = "P3"
 

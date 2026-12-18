@@ -596,8 +596,11 @@ pub fn idle() {
         } else {
             u64::MAX
         };
+        let max_ms = if core == 0 { sex_idle::IDLE_MAX_TIMEKEEPER_MS } else { sex_idle::IDLE_MAX_AP_MS };
         let slack = if earliest <= local_deferred { 0 } else { 4 };
-        let sleep_ms = sex_idle::coalesce_sleep_ms(now, earliest, local_deferred, core == 0, slack);
+        let sleep_ms = crate::scheduler::self_wait::tickless_sleep_coalesced_ms(
+            now, earliest, local_deferred, max_ms, sex_idle::COALESCE_GRID_MS, slack,
+        );
         crate::apic::arm_oneshot_ms(sleep_ms);
         // Dekker closure: re-read EARLIEST_SELF_WAIT after SeqCst store to NEXT_DEADLINE_TSC[0]
         // so an AP arming a short self-wait never races between our load and arm_oneshot_ms.
@@ -605,7 +608,9 @@ pub fn idle() {
             let earliest2 = crate::scheduler::earliest_self_wait_deadline();
             if earliest2 < earliest {
                 let slack2 = if earliest2 <= local_deferred { 0 } else { 4 };
-                let sleep_ms2 = sex_idle::coalesce_sleep_ms(now, earliest2, local_deferred, true, slack2);
+                let sleep_ms2 = crate::scheduler::self_wait::tickless_sleep_coalesced_ms(
+                    now, earliest2, local_deferred, max_ms, sex_idle::COALESCE_GRID_MS, slack2,
+                );
                 if sleep_ms2 < sleep_ms { crate::apic::arm_oneshot_ms(sleep_ms2); }
             }
         }
@@ -652,9 +657,7 @@ pub fn idle_usage() -> ([u64; sex_idle::MAX + 1], usize) {
 }
 pub fn idle_wakeups() -> (u64, u64, u64) {
     let (sum, n) = idle_usage();
-    let top = n.min(sex_idle::MAX);
-    let entries: u64 = sum[..=top].iter().sum();
-    let deep = if top >= 2 { sum[2..=top].iter().sum() } else if top == 1 { sum[1] } else { 0 };
+    let (entries, deep) = sex_idle::summarize_usage(&sum, n);
     (entries, deep, crate::apic::timer_irqs())
 }
 
@@ -1030,7 +1033,7 @@ fn read_sensors(take_button: bool) -> [u64; 5] {
         Some(words) => [w::OK, words[0], words[1], words[2], 0],
         None => w::Sensors::default().encode(),
     };
-    r[2] = r[2] & !(7 << 20 | 3 << 24) | (PROFILE.load(Ordering::Relaxed) as u64 + 1) << 20 | (SLEEPING.load(Ordering::Relaxed) as u64) << 25;
+    r[2] = r[2] & !(7 << 20 | 3 << 24 | 1 << 34) | (PROFILE.load(Ordering::Relaxed) as u64 + 1) << 20 | (SLEEPING.load(Ordering::Relaxed) as u64) << 25 | ((crate::boot_option("psr=0") || crate::safe_start()) as u64) << 34;
     let pressed = if take_button { BUTTON_PRESSED.swap(false, Ordering::AcqRel) } else { BUTTON_PRESSED.load(Ordering::Acquire) };
     if pressed { r[2] |= 1 << 24; }
     r

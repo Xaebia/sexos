@@ -243,20 +243,23 @@ pub const POWER_FLAGS_LPRX_ENA_MSK: u16 = 1 << 11;
 /// Linux's minimum keep-alive (`POWER_KEEP_ALIVE_PERIOD_SEC`).
 const KEEP_ALIVE_SECONDS: u32 = 25;
 
-/// U-APSD and dynamic 802.11 power save parameters (`iwl_mac_power_cmd`).
+/// Dynamic 802.11 power save parameters (`iwl_mac_power_cmd`).
+/// Keeps `uapsd_ac_flags = 0` and `uapsd_max_sp = 0` because our assoc request
+/// (`ax.rs`) advertises WMM QoS Info = 0 (legacy PS across all ACs; setting U-APSD
+/// flags without negotiating WMM PS causes the AP to buffer downlink indefinitely).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerSaveConfig {
     /// Time in us to stay awake after RX data frames (`IWL_MVM_DEFAULT_PS_RX_DATA_TIMEOUT`).
     pub rx_data_timeout_us: u32,
     /// Time in us to stay awake after TX data frames (`IWL_MVM_DEFAULT_PS_TX_DATA_TIMEOUT`).
     pub tx_data_timeout_us: u32,
-    /// U-APSD RX idle timeout in us (`50 ms` in Linux `iwlwifi`).
+    /// U-APSD RX idle timeout in us (0 when U-APSD is not negotiated).
     pub uapsd_rx_timeout_us: u32,
-    /// U-APSD TX idle timeout in us (`50 ms` in Linux `iwlwifi`).
+    /// U-APSD TX idle timeout in us (0 when U-APSD is not negotiated).
     pub uapsd_tx_timeout_us: u32,
-    /// WMM U-APSD AC enable bits (BE/BK/VI/VO = `0x0f`).
+    /// WMM U-APSD AC enable bits (`0`: legacy dynamic PS, matching `ax.rs` QoS Info = 0).
     pub uapsd_ac_flags: u8,
-    /// U-APSD max service period (0 = all buffered frames).
+    /// U-APSD max service period (`0`).
     pub uapsd_max_sp: u8,
     /// Consecutive DTIM periods to skip (`0` keeps every DTIM prompt for Tether).
     pub skip_dtim_periods: u8,
@@ -270,9 +273,9 @@ impl Default for PowerSaveConfig {
         Self {
             rx_data_timeout_us: 100_000,
             tx_data_timeout_us: 100_000,
-            uapsd_rx_timeout_us: 50_000,
-            uapsd_tx_timeout_us: 50_000,
-            uapsd_ac_flags: 0x0f,
+            uapsd_rx_timeout_us: 0,
+            uapsd_tx_timeout_us: 0,
+            uapsd_ac_flags: 0,
             uapsd_max_sp: 0,
             skip_dtim_periods: 0,
             lprx_rssi_threshold: 75,
@@ -299,7 +302,7 @@ pub fn mac_power_awake(out: &mut [u8; MAC_POWER_BYTES], t: &Target) {
     out[6..8].copy_from_slice(&keep_alive_seconds(t).to_le_bytes());
 }
 
-/// MAC_PM_POWER_TABLE (`struct iwl_mac_power_cmd`, 40 bytes) with 802.11 dynamic PS + U-APSD.
+/// MAC_PM_POWER_TABLE (`struct iwl_mac_power_cmd`, 40 bytes) with legacy dynamic 802.11 PS (`uapsd_ac_flags = 0`).
 /// Exact field layout from Linux `drivers/net/wireless/intel/iwlwifi/fw/api/power.h`:
 /// - `0..4`   `id_and_color` (`__le32`)
 /// - `4..6`   `flags` (`__le16`)

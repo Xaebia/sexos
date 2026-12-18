@@ -969,10 +969,12 @@ pub(crate) fn dgpu_use(aml: &Aml, parked: &mut [Parked], value: u8) {
 /// Runs the broker until it has nothing more to do now (called after each request and on
 /// the service's timer).
 pub(crate) fn drive(aml: &Aml, p: &mut Parked, now: u64) {
-    if p.on && p.policy.held() {
+    if p.on && (p.policy.held() || p.policy.loans_active) {
         let info = dgpu(w::DGPU_INFO, p.g.index, 0, 0);
         if info[0] == w::OK {
+            let loans = ((info[1] >> 28) & 1) != 0;
             let kernel_held = ((info[1] >> 18) & 1) != 0;
+            p.policy.set_loans_active(loans, now);
             p.policy.sync_kernel_held(kernel_held, now);
         }
     }
