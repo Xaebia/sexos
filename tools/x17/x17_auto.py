@@ -34,6 +34,7 @@ BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (And
 STATUS = AUTO / 'status.json'
 RELEASE = AUTO / 'x17_release.py'  # merged master's copy, see update_from_master
 KIT_ARTIFACT = 'x17-selfbuild-kit'
+KIT_JOB = 'Native rustc and cargo'  # the ci.yml job that builds, proves in QEMU and uploads the kit
 # artifact file (inside its work folders) -> path on the x17 (Self-build thread, 12-18)
 KIT_FILES = {
     'b3-kept/rustc': '/bin/rustc',
@@ -155,9 +156,16 @@ def handle_kit(req: Path, name: str, run: int):
     log(f'{name}: kit from run {run}')
     rc = 0
     with open(DONE / f'{name}.log', 'w') as out, tempfile.TemporaryDirectory(dir=str(AUTO)) as tmp:
-        w = subprocess.run(['gh', 'run', 'watch', str(run), '-R', 'Xaebia/sexos', '--exit-status', '-i', '30'],
-                           stdout=subprocess.DEVNULL, stderr=out)
-        rc = w.returncode
+        # A manual ci.yml run starts jobs that never pass off the merge queue, so the whole
+        # run is red even when the kit is good: wait for it to end, then go by the job that
+        # built and proved the kit (KIT_JOB) alone.
+        subprocess.run(['gh', 'run', 'watch', str(run), '-R', 'Xaebia/sexos', '-i', '30'],
+                       stdout=subprocess.DEVNULL, stderr=out)
+        jobs = subprocess.run(['gh', 'api', f'repos/Xaebia/sexos/actions/runs/{run}/jobs?per_page=100',
+                               '--jq', '.jobs[] | [.name, .conclusion] | @tsv'], capture_output=True, text=True)
+        kit_ok = any(line.startswith(KIT_JOB) and line.endswith('\tsuccess') for line in jobs.stdout.splitlines())
+        out.write(f'[kit] job "{KIT_JOB}...": {"success" if kit_ok else "not successful or not found"}\n')
+        rc = 0 if kit_ok else 1
         if rc == 0:
             rc = subprocess.run(['gh', 'run', 'download', str(run), '-R', 'Xaebia/sexos', '-n', KIT_ARTIFACT, '-D', tmp],
                                 stdout=out, stderr=subprocess.STDOUT).returncode
