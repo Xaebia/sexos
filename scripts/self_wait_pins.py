@@ -23,6 +23,21 @@ check` lists every stale source with the exact command to re-pin it.
 PINS = (
     ('observer', 'kernel/src/app_resources.rs', 'b3a941875178f967d8ab638117394d9208ce453246106a49b9f21db8446f9850'),  # watches(holder, client): a read of the watch table under the program table lock (no observer change; GPU memory loan), 2026-12-06, 2026-12-06
     ('timed', 'kernel/src/init.rs', 'fn-v1:d84f13ac54760bebbe8a0cc21f7d8242e0cc4b1b9fc71738903fff9fdb51a9c6'),  # GPU service joins boot routes (Files firmware read) and gets a service arena; no wait change, 2026-12-10
+    ('timed', 'servers/sexnet/src/main.rs', '0766e2014875d87c50acb6c871f87d5ab6e8322db750f345f4f143cad9bdb12b'),  # PR 1324: requests use fresh ticks after the listen and sexnet yields after each message again; waits unchanged, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', '607f3fb3ea58a819c5a9cec2f50185429b71b4b3aa64776d34f69d236d6ed349'),  # Wi-Fi idle waits 64 ticks on its own task (#1324); wired path unchanged, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', 'd5903b1da5dec900b12382eb7b452fe2e79d198de38f63ea20ab238e9b4c22bb'),  # Wi-Fi idle waits 64 ticks on its own task (#1324); wired path unchanged; network jobs no longer throttled, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', 'e9dd918a188e07b8630851af03f80b815611dbdad76b5b786125a23709afadae'),  # #1324: Wi-Fi MSI/MSI-X armed, idle sexnet sleeps 64 ms; wifi_transport keeps polling, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', '8ebbfe9214e71a9a5b6fe4bc58474caafbf1ac15380b5a417c9a1d0f133a557b'),  # PR 1324 after merge: source receipts read fresh ticks again; Wi-Fi transport joins the timed receive loop via polling; no new wait, 2026-12-12, 2026-12-12
+
+    ('timed', 'servers/sexnet/src/main.rs', '92e893950d90ef8c04163b737898a8ebed52c1718dc5608d08cf964c45abc956'),  # merge of master (wired D3hot when Wi-Fi carries IP) into Wi-Fi MSI idle #1324; irq take skips a sleeping wired card, no new wait, 2026-12-12, 2026-12-12
+
+    ('timed', 'servers/sexnet/src/main.rs', '28489b45c466eb552704e842c8231609a4902cc2c9782b305edbb9707383969d'),  # O(1) lifecycle owner lookup, cached region VA, and shared tick timestamp (two-tick fallback envelope unchanged), 2026-12-07
+
+    ('timed', 'servers/sexnet/src/main.rs', 'fb66778aeb3572287571b4639a30f57eb7ce0c168ae9f00472e5dcef7ca531df'),  # Wi-Fi MSI-X/MSI interrupt arming and 64-tick idle sleep (two-tick fallback envelope unchanged), 2026-12-07
     ('observer', 'crates/sex-pdx/src/app_catalog.rs', '3079d8432443bcd46212ae535e4fe5a83a13e06e435e6b170faceff6d58b3fcd'),  # program rows 17-32 (no observer change), 2026-12-08
     ('timed', 'servers/sexnet/src/main.rs', 'de269b5bf9c9d256bc0151f41bb288f7a4a0b9086ba1af9a373e518b7e525101'),  # L13 merge: master's x9_dma_fast mod plus our mod hw_trace; no wait changed, 2026-12-12
 
