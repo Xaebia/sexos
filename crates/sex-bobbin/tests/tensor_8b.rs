@@ -336,3 +336,21 @@ fn sm86_tensor_and_dot_encodings_match_ptxas() {
     assert_eq!(sched::latency(&Op::Imma16832 { d: 0, a: 4, b: 8, c: 0 }), 24);
     assert_eq!(sched::latency(&Op::Idp4a { d: 0, a: 1, b: 2, c: 3 }), 5);
 }
+
+/// Packed and scalar half math against ptxas 13.5 (`add/mul/fma.rn.f16x2` and `.f16`).
+#[test]
+fn sm86_half_math_encodings_match_ptxas() {
+    use sex_bobbin::sm86::{H2, H0_H0, H1_H0, H1_H1};
+    let low = |op: Op| { let w = sm86::encode(&Instr::new(op)); (w as u64, ((w >> 64) as u64) & 0x1ff_ffff_ffff) };
+    let m = 0x1ff_ffff_ffff;
+    let p = [H1_H0; 3];
+    assert_eq!(low(Op::Hop2 { d: 6, a: 0, b: 5, c: 0, op: H2::Add, sw: p }), (0x0000000500067230, 0x004fc80000000000 & m));
+    assert_eq!(low(Op::Hop2 { d: 6, a: 6, b: 4, c: 6, op: H2::Mul, sw: p }), (0x0000000406067232, 0x008fc80000000000 & m));
+    assert_eq!(low(Op::Hop2 { d: 6, a: 6, b: 0, c: 5, op: H2::Fma, sw: p }), (0x0000000006067231, 0x000fc80000000005 & m));
+    assert_eq!(low(Op::Hop2 { d: 0, a: 6, b: 6, c: 6, op: H2::Add, sw: [H0_H0, H1_H1, 0] }), (0x3000000606007230, 0x000fc80000000800 & m));
+    assert_eq!(low(Op::Hop2 { d: 4, a: 0, b: 6, c: 0, op: H2::Mul, sw: [H0_H0, H0_H0, 0] }), (0x2000000600047232, 0x000fc80000000800 & m));
+    let fma = Op::Hop2 { d: 4, a: 4, b: 6, c: 0, op: H2::Fma, sw: [H0_H0, H1_H1, H0_H0] };
+    assert_eq!(low(fma), (0x3000000604047231, 0x000fca0000040800 & m));
+    assert_eq!(sm86::text(&Instr::new(fma), 0), "HFMA2 R4, R4.H0_H0, R6.H1_H1, R0.H0_H0");
+    assert!(!fma.variable_latency());
+}

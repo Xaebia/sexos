@@ -97,6 +97,19 @@ impl Mem {
 
 pub type Src = SrcR<u8>;
 
+/// Packed half operation of [`OpR::Hop2`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum H2 {
+    Add,
+    Mul,
+    Fma,
+}
+
+/// Half swizzles of [`OpR::Hop2`] sources (ptxas 13.5 field values).
+pub const H1_H0: u8 = 0;
+pub const H0_H0: u8 = 2;
+pub const H1_H1: u8 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpR<R> {
     Mov { d: R, s: SrcR<R> },
@@ -128,6 +141,12 @@ pub enum OpR<R> {
     /// `d = f32(half)`: the low or high 16 bits of `s` as an IEEE half, exactly
     /// (`HADD2.F32 d, -RZ, s.H0_H0` / `.H1_H1`; fixed latency).
     Hadd2F32 { d: R, s: R, high: bool },
+    /// Packed half math (`HADD2` / `HMUL2` / `HFMA2`, `add/mul/fma.rn.f16x2`):
+    /// `d.lo/hi = op(a', b', c')` where each source is swizzled by `sw` (a, b, c):
+    /// [`H1_H0`] keeps both halves, [`H0_H0`] / [`H1_H1`] broadcast one half (a scalar
+    /// f16 is the low half, as ptxas keeps it). `c` is read by `Fma` only; for `Add`
+    /// and `Mul` pass `c = a`.
+    Hop2 { d: R, a: R, b: R, c: R, op: H2, sw: [u8; 3] },
     /// `d = pack_f16x2(f16(lo), f16(hi))`: packs two FP32 registers into one FP16x2
     /// register (`F2FP.F16.F32.PACK_AB d, hi, lo`; fixed latency), used to feed `HMMA`.
     F2fpF16 { d: R, lo: R, hi: R },
@@ -268,6 +287,14 @@ impl<R: Copy> OpR<R> {
                 f(*c, false, 1);
                 f(*d, true, 1)
             }
+            OpR::Hop2 { d, a, b, c, op, .. } => {
+                f(*a, false, 1);
+                f(*b, false, 1);
+                if *op == H2::Fma {
+                    f(*c, false, 1);
+                }
+                f(*d, true, 1)
+            }
             OpR::Mufu { d, s, .. } | OpR::ShflBfly { d, a: s, .. } | OpR::Lds { d, addr: s, .. } => {
                 f(*s, false, 1);
                 f(*d, true, 1)
@@ -322,6 +349,7 @@ impl<R: Copy> OpR<R> {
             OpR::Hmma16816 { d, a, b, c } => OpR::Hmma16816 { a: f(a), b: f(b), c: f(c), d: f(d) },
             OpR::Imma16832 { d, a, b, c } => OpR::Imma16832 { a: f(a), b: f(b), c: f(c), d: f(d) },
             OpR::Idp4a { d, a, b, c } => OpR::Idp4a { a: f(a), b: f(b), c: f(c), d: f(d) },
+            OpR::Hop2 { d, a, b, c, op, sw } => OpR::Hop2 { a: f(a), b: f(b), c: f(c), d: f(d), op, sw },
             OpR::I2fRp { d, s } => OpR::I2fRp { s: f(s), d: f(d) },
             OpR::F2iU32 { d, s } => OpR::F2iU32 { s: f(s), d: f(d) },
             OpR::Fmnmx { d, a, b, max } => OpR::Fmnmx { a: f(a), b: m(b, &mut f), d: f(d), max },
@@ -628,6 +656,27 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(32, 8, b as u64);
             w.set(64, 8, c as u64);
             w.set(72, 8, 0x06);
+        }
+        // HADD2 / HMUL2 / HFMA2 d, a, b(, c), ptxas 13.5 (`add/mul/fma.rn.f16x2`):
+        // 0x0000000500067230 0x004fc80000000000 for HADD2 R6, R0, R5; swizzles a at
+        // 74..75, b at 60..61, c at 81..82 (0x3000000606007230 0x000fc80000000800 for
+        // HADD2 R0, R6.H0_H0, R6.H1_H1).
+        Op::Hop2 { d, a, b, c, op, sw } => {
+            base = match op {
+                H2::Add => 0x030,
+                H2::Fma => 0x031,
+                H2::Mul => 0x032,
+            };
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            w.set(32, 8, b as u64);
+            w.set(74, 2, sw[0] as u64);
+            w.set(60, 2, sw[1] as u64);
+            if op == H2::Fma {
+                w.set(64, 8, c as u64);
+                w.set(81, 2, sw[2] as u64);
+            }
         }
         Op::I2fRp { d, s } => {
             base = 0x106;
@@ -941,6 +990,18 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::F2fpF16 { d, lo, hi } => alloc::format!("F2FP.F16.F32.PACK_AB {}, {}, {}", reg(d), reg(hi), reg(lo)),
         Op::Hmma16816 { d, a, b, c } => alloc::format!("HMMA.16816.F32 {}, {}, {}, {}", reg(d), reg(a), reg(b), reg(c)),
         Op::Imma16832 { d, a, b, c } => alloc::format!("IMMA.16832.S8.S8 {}, {}.ROW, {}.COL, {}", reg(d), reg(a), reg(b), reg(c)),
+        Op::Hop2 { d, a, b, c, op, sw } => {
+            let h = |r: u8, w: u8| match w {
+                H0_H0 => alloc::format!("{}.H0_H0", reg(r)),
+                H1_H1 => alloc::format!("{}.H1_H1", reg(r)),
+                _ => reg(r),
+            };
+            match op {
+                H2::Add => alloc::format!("HADD2 {}, {}, {}", reg(d), h(a, sw[0]), h(b, sw[1])),
+                H2::Mul => alloc::format!("HMUL2 {}, {}, {}", reg(d), h(a, sw[0]), h(b, sw[1])),
+                H2::Fma => alloc::format!("HFMA2 {}, {}, {}, {}", reg(d), h(a, sw[0]), h(b, sw[1]), h(c, sw[2])),
+            }
+        }
         Op::Idp4a { d, a, b, c } => alloc::format!("IDP.4A.S8.S8 {}, {}, {}, {}", reg(d), reg(a), reg(b), reg(c)),
         Op::I2fp { d, s, signed } => alloc::format!("I2FP.F32.{} {}, {}", if signed { "S32" } else { "U32" }, reg(d), reg(s)),
         Op::I2fRp { d, s } => alloc::format!("I2F.U32.RP {}, {}", reg(d), reg(s)),
