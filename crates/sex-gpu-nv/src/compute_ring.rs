@@ -203,8 +203,7 @@ impl<'a> ComputeSubmitRing<'a> {
         })
     }
 
-    /// Construct a submission ring from an explicit [`ComputeRingConfig`].
-    pub fn with_config(cfg: ComputeRingConfig<'a>) -> Result<Self, RingError> {
+    fn validate_config(cfg: &ComputeRingConfig<'a>) -> Result<(usize, usize, u64), RingError> {
         if cfg.gpfifo_entries < 2 || !cfg.gpfifo_entries.is_power_of_two() {
             return Err(RingError::InvalidAlignment);
         }
@@ -252,34 +251,47 @@ impl<'a> ComputeSubmitRing<'a> {
             .checked_add(1)
             .ok_or(RingError::InvalidLength)?;
 
-        Ok(Self {
-            gpfifo_cpu: cfg.gpfifo_cpu,
-            gp_entries: cfg.gpfifo_entries,
-            gp_mask: cfg.gpfifo_entries - 1,
-            gp_put: cfg.initial_gp_index,
-            userd_cpu: cfg.userd_cpu,
-            pb_cpu: cfg.pb_cpu,
-            pb_gpu_va: cfg.pb_gpu_va,
-            pb_bytes,
-            pb_head: 0,
-            pb_tail: 0,
-            pb_empty: true,
-            qmd_cpu: cfg.qmd_cpu,
-            qmd_gpu_va: cfg.qmd_gpu_va,
-            qmd_slots_cap: qmd_bytes / QMD_SIZE,
-            qmd_head: 0,
-            qmd_tail: 0,
-            qmd_used: 0,
-            sem_cpu: cfg.sem_cpu,
-            sem_gpu_va: cfg.sem_gpu_va,
-            next_seq,
-            last_enqueued_seq: cfg.initial_fence_seq,
-            pending: [PendingOp::EMPTY; MAX_BATCH_OPS],
-            pending_len: 0,
-            in_flight: [InFlightOp::EMPTY; MAX_IN_FLIGHT_OPS],
-            in_flight_head: 0,
-            in_flight_len: 0,
-        })
+        Ok((pb_bytes, qmd_bytes, next_seq))
+    }
+
+    /// Initialize a submission ring directly into caller-allocated storage `dst`
+    /// without staging the ~10 KiB `ComputeSubmitRing` struct on the stack.
+    ///
+    /// # Safety
+    /// `dst` must be non-null, properly aligned for `Self`, and valid for writes of `size_of::<Self>()` bytes.
+    pub unsafe fn init_in_place(dst: *mut Self, cfg: ComputeRingConfig<'a>) -> Result<(), RingError> {
+        let (pb_bytes, qmd_bytes, next_seq) = Self::validate_config(&cfg)?;
+        // SAFETY: `PendingOp::EMPTY` and `InFlightOp::EMPTY` are all-zero structs.
+        unsafe {
+            core::ptr::write_bytes(dst, 0, 1);
+            core::ptr::addr_of_mut!((*dst).gpfifo_cpu).write(cfg.gpfifo_cpu);
+            core::ptr::addr_of_mut!((*dst).gp_entries).write(cfg.gpfifo_entries);
+            core::ptr::addr_of_mut!((*dst).gp_mask).write(cfg.gpfifo_entries - 1);
+            core::ptr::addr_of_mut!((*dst).gp_put).write(cfg.initial_gp_index);
+            core::ptr::addr_of_mut!((*dst).userd_cpu).write(cfg.userd_cpu);
+            core::ptr::addr_of_mut!((*dst).pb_cpu).write(cfg.pb_cpu);
+            core::ptr::addr_of_mut!((*dst).pb_gpu_va).write(cfg.pb_gpu_va);
+            core::ptr::addr_of_mut!((*dst).pb_bytes).write(pb_bytes);
+            core::ptr::addr_of_mut!((*dst).pb_empty).write(true);
+            core::ptr::addr_of_mut!((*dst).qmd_cpu).write(cfg.qmd_cpu);
+            core::ptr::addr_of_mut!((*dst).qmd_gpu_va).write(cfg.qmd_gpu_va);
+            core::ptr::addr_of_mut!((*dst).qmd_slots_cap).write(qmd_bytes / QMD_SIZE);
+            core::ptr::addr_of_mut!((*dst).sem_cpu).write(cfg.sem_cpu);
+            core::ptr::addr_of_mut!((*dst).sem_gpu_va).write(cfg.sem_gpu_va);
+            core::ptr::addr_of_mut!((*dst).next_seq).write(next_seq);
+            core::ptr::addr_of_mut!((*dst).last_enqueued_seq).write(cfg.initial_fence_seq);
+        }
+        Ok(())
+    }
+
+    /// Construct a submission ring from an explicit [`ComputeRingConfig`].
+    pub fn with_config(cfg: ComputeRingConfig<'a>) -> Result<Self, RingError> {
+        let mut uninit = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `uninit.as_mut_ptr()` is aligned and valid for `size_of::<Self>()` bytes.
+        unsafe {
+            Self::init_in_place(uninit.as_mut_ptr(), cfg)?;
+            Ok(uninit.assume_init())
+        }
     }
 
     /// Number of queued ops waiting for the next [`Self::flush_batch`].
@@ -579,7 +591,7 @@ impl<'a> ComputeSubmitRing<'a> {
     ///
     /// Returns the number of GPFIFO entries flushed (`0` if nothing was queued,
     /// without touching `bar0`).
-    pub fn flush_batch(&mut self, bar0: &mut impl Mmio, token: u32) -> Result<u32, RingError> {
+    fn stage_pending_to_gpfifo(&mut self) -> Result<u32, RingError> {
         self.reclaim_completed();
         if self.pending_len == 0 {
             return Ok(0);
@@ -604,17 +616,35 @@ impl<'a> ComputeSubmitRing<'a> {
             self.in_flight_len += 1;
         }
 
-        // Order all QMD, pushbuffer, and GPFIFO descriptor writes before publishing GP_PUT.
         fence(Ordering::Release);
         let new_gp_put = (self.gp_put + count as u32) & self.gp_mask;
         self.gp_put = new_gp_put;
         write_u32_release(&mut self.userd_cpu[pushbuf::USERD_GP_PUT_OFFSET..], new_gp_put);
+        self.pending_len = 0;
+        Ok(count as u32)
+    }
+
+    pub fn flush_batch(&mut self, bar0: &mut impl Mmio, token: u32) -> Result<u32, RingError> {
+        let count = self.stage_pending_to_gpfifo()?;
+        if count == 0 {
+            return Ok(0);
+        }
         // Order USERD.GP_PUT release store before ringing the BAR0 MMIO doorbell.
         fence(Ordering::Release);
         bar0.write(pushbuf::BAR0_USERMODE_DOORBELL, token);
+        Ok(count)
+    }
 
-        self.pending_len = 0;
-        Ok(count as u32)
+    /// Commit pending entries into GPFIFO and retire them in staging mode
+    /// (used when no hardware MMIO doorbell is bound yet).
+    pub fn flush_staging_complete(&mut self) -> Result<u32, RingError> {
+        let count = self.stage_pending_to_gpfifo()?;
+        if count == 0 {
+            return Ok(0);
+        }
+        self.write_gpu_completion(self.gp_put, self.last_enqueued_seq);
+        self.reclaim_completed();
+        Ok(count)
     }
 
     fn gpfifo_free_slots(&self) -> usize {
@@ -713,8 +743,7 @@ impl<'a> ComputeSubmitRing<'a> {
         self.next_seq += 1;
     }
 
-    #[cfg(test)]
-    fn simulate_gpu_completion(&mut self, gp_get: u32, fence_seq: u64) {
+    fn write_gpu_completion(&mut self, gp_get: u32, fence_seq: u64) {
         write_u32_release(&mut self.userd_cpu[pushbuf::USERD_GP_GET_OFFSET..], gp_get);
         let ptr = self.sem_cpu.as_mut_ptr();
         if (ptr as usize) & 0x7 == 0 {
@@ -726,6 +755,11 @@ impl<'a> ComputeSubmitRing<'a> {
                 unsafe { core::ptr::write_volatile(ptr.add(i), b) };
             }
         }
+    }
+
+    #[cfg(test)]
+    fn simulate_gpu_completion(&mut self, gp_get: u32, fence_seq: u64) {
+        self.write_gpu_completion(gp_get, fence_seq);
     }
 }
 

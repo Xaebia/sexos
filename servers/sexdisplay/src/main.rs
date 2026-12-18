@@ -203,24 +203,51 @@ static mut VK_SWAPCHAINS: vk_swapchain::SwapchainRegistry = vk_swapchain::Swapch
 mod rtx_offload;
 static mut RTX_OFFLOAD: rtx_offload::RtxOffload = rtx_offload::RtxOffload::new();
 
+static mut RTX_VRAM_BACKING: (u64, usize) = (0, 0);
+
 fn swapchain_program_backing(owner_pd: u32, dma_handle: u64, needed_bytes: usize) -> Option<(*const u8, usize)> {
-    let k = sex_pdx::pixel_region::index_of(owner_pd)?;
-    let (base, total_u64) = unsafe { (PIXEL_REGIONS[k], PIXEL_BYTES[k]) };
-    let total = total_u64 as usize;
-    if base == 0 || needed_bytes > total {
-        return None;
+    if let Some(k) = sex_pdx::pixel_region::index_of(owner_pd) {
+        let (base, total_u64) = unsafe { (PIXEL_REGIONS[k], PIXEL_BYTES[k]) };
+        let total = total_u64 as usize;
+        if base != 0 && needed_bytes <= total {
+            let offset = if dma_handle >= 0x1000_0000 && dma_handle < 0x1000_0000u64.saturating_add(total_u64) {
+                (dma_handle - 0x1000_0000) as usize
+            } else if dma_handle <= total_u64 {
+                dma_handle as usize
+            } else {
+                return None;
+            };
+            if offset.saturating_add(needed_bytes) <= total {
+                return Some(((base as usize + offset) as *const u8, total - offset));
+            }
+        }
     }
-    let offset = if dma_handle >= 0x1000_0000 && dma_handle < 0x1000_0000u64.saturating_add(total_u64) {
-        (dma_handle - 0x1000_0000) as usize
-    } else if dma_handle <= total_u64 {
-        dma_handle as usize
-    } else {
-        return None;
-    };
-    if offset.saturating_add(needed_bytes) > total {
-        return None;
+    // Check RTX offload / VRAM-direct shared window (0x6000_0000 + offset inside DISPLAY_DATA_SLOT).
+    const VRAM_DIRECT_WINDOW_BASE: u64 = 0x6000_0000;
+    const DATA_HEADER_BYTES: usize = 4096;
+    if dma_handle >= VRAM_DIRECT_WINDOW_BASE {
+        let (mut base, mut len) = unsafe { RTX_VRAM_BACKING };
+        if base == 0 {
+            use sex_pdx::memory_region::{QUERY_VIEW, READ};
+            if let Ok(view) = sex_pdx::memory_region_full_view(
+                sex_pdx::nvidia_desktop_strip::DISPLAY_DATA_SLOT,
+                QUERY_VIEW | READ,
+            ) {
+                if view.virtual_address != 0 && view.length as usize > DATA_HEADER_BYTES {
+                    base = view.virtual_address + DATA_HEADER_BYTES as u64;
+                    len = view.length as usize - DATA_HEADER_BYTES;
+                    unsafe { RTX_VRAM_BACKING = (base, len); }
+                }
+            }
+        }
+        if base != 0 {
+            let offset = (dma_handle - VRAM_DIRECT_WINDOW_BASE) as usize;
+            if offset.saturating_add(needed_bytes) <= len {
+                return Some(((base as usize + offset) as *const u8, len - offset));
+            }
+        }
     }
-    Some(((base as usize + offset) as *const u8, total - offset))
+    None
 }
 
 fn swapchain_surface_bounds(
@@ -5257,6 +5284,16 @@ pub extern "C" fn _start() -> ! {
     let mut ready_done_mask: u8 = 0;
     loop {
         let now = sex_pdx::get_ticks();
+        if let rtx_offload::OffloadTransition::Activated { hdmi_attached } = unsafe {
+            (*core::ptr::addr_of_mut!(RTX_OFFLOAD)).maybe_reprobe(
+                now,
+                FB_W as u32,
+                FB_H as u32,
+            )
+        } {
+            pending_paint.request_full();
+            serial_println!("[sexdisplay.rtx_offload.reprobe] active=1 hdmi={}", hdmi_attached as u8);
+        }
         if prev_drained > 0 || now.saturating_sub(last_restriction_poll) >= 1000 {
             last_restriction_poll = now;
             restriction.poll(&mut restricted::Kernel,|effect|match effect {
@@ -5632,9 +5669,25 @@ pub extern "C" fn _start() -> ! {
                 continue;
             }
             if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && msg.caller_pd == 0 {
-                let intel = intel::device_sleep(msg.arg0 == 1);
-                sex_pdx::serial_record!("[sexdisplay.sleep] asleep={} intel={}", msg.arg0, intel as u8);
-                let _ = amd::device_sleep(msg.arg0 == 1);
+                let asleep = msg.arg0 == 1;
+                let intel = intel::device_sleep(asleep);
+                let _ = amd::device_sleep(asleep);
+                let offload_tr = unsafe {
+                    (*core::ptr::addr_of_mut!(RTX_OFFLOAD)).set_sleeping(
+                        asleep,
+                        FB_W as u32,
+                        FB_H as u32,
+                    )
+                };
+                if !asleep && matches!(offload_tr, rtx_offload::OffloadTransition::Activated { .. }) {
+                    needs_surface_redraw = true;
+                }
+                sex_pdx::serial_record!(
+                    "[sexdisplay.sleep] asleep={} intel={} rtx_offload={:?}",
+                    msg.arg0,
+                    intel as u8,
+                    offload_tr
+                );
                 continue;
             }
             unsafe {
@@ -6942,11 +6995,12 @@ pub extern "C" fn _start() -> ! {
                 sex_pdx::gpu_direct::OP_SWAPCHAIN_REGISTER_IMAGE => {
                     let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
                     let status = unsafe {
-                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_register_image(
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_register_image_with_lookup(
                             msg.caller_pd,
                             [msg.arg0, msg.arg1, msg.arg2],
                             fw,
                             fh,
+                            Some(swapchain_program_backing),
                         )
                     };
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, status);

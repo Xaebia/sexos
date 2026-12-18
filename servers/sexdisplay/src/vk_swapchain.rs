@@ -31,9 +31,11 @@ pub const DEFAULT_MAX_HEIGHT: u16 = 2160;
 /// Default refresh rate advertised in Hz.
 pub const DEFAULT_MAX_REFRESH_HZ: u16 = 60;
 
-/// Supported SDR BGRA8_UNORM (`Xrgb8888` | `Argb8888`) pixel formats bitmask.
-pub const SUPPORTED_FORMATS_MASK: u8 =
-    SwapchainFormat::Xrgb8888.bit_mask() | SwapchainFormat::Argb8888.bit_mask();
+/// Supported pixel formats bitmask (SDR + HDR10 + FP16 Linear Rec.2020).
+pub const SUPPORTED_FORMATS_MASK: u8 = SwapchainFormat::Xrgb8888.bit_mask()
+    | SwapchainFormat::Argb8888.bit_mask()
+    | SwapchainFormat::A2Rgb10.bit_mask()
+    | SwapchainFormat::Fp16LinearRec2020.bit_mask();
 
 /// Supported present modes bitmask (`IMMEDIATE | MAILBOX | FIFO`).
 pub const SUPPORTED_PRESENT_MODES_MASK: u8 =
@@ -378,6 +380,20 @@ impl SwapchainRegistry {
         max_width: u16,
         max_height: u16,
     ) -> u64 {
+        self.handle_register_image_with_lookup(caller_pd, words, max_width, max_height, None)
+    }
+
+    /// Handle `OP_SWAPCHAIN_REGISTER_IMAGE` (`0x5357_4332`) and eagerly bind
+    /// `VramDirect` (or `DmaLend`) backing pointers when `backing_lookup` resolves
+    /// a valid readable surface or VRAM/BAR1 window.
+    pub fn handle_register_image_with_lookup(
+        &mut self,
+        caller_pd: u32,
+        words: [u64; 3],
+        max_width: u16,
+        max_height: u16,
+        backing_lookup: Option<ProgramRegionLookup>,
+    ) -> u64 {
         if caller_pd == 0 {
             return STATUS_ERR_INVALID_OWNER;
         }
@@ -446,6 +462,20 @@ impl SwapchainRegistry {
             backing: desc.backing,
             dma_handle: desc.backing_handle,
         };
+
+        if let Some(lookup) = backing_lookup {
+            if let Some((ptr, len)) = lookup(caller_pd, desc.backing_handle, desc.byte_len as usize) {
+                unsafe {
+                    let _ = self.register_backing(
+                        caller_pd,
+                        desc.backing_handle,
+                        desc.backing,
+                        ptr,
+                        len,
+                    );
+                }
+            }
+        }
 
         STATUS_OK
     }
@@ -1409,5 +1439,50 @@ mod tests {
         assert_eq!(reg.handle_present(owner_pd, p1, 1920, 1080).status, STATUS_OK);
         assert_eq!(reg.retire_presented(&mut retired), 1);
         assert_eq!(reg.handle_query_timeline(owner_pd, sid), 2);
+    }
+
+    #[test]
+    fn register_image_with_lookup_wires_vram_direct_and_advertises_hdr_formats() {
+        static mut MOCK_VRAM: [u8; 128] = [0u8; 128];
+        fn mock_vram_lookup(owner_pd: u32, handle: u64, needed: usize) -> Option<(*const u8, usize)> {
+            if owner_pd == 55 && handle == 0x6000_0000 && needed <= 128 {
+                Some((core::ptr::addr_of!(MOCK_VRAM).cast::<u8>(), 128))
+            } else {
+                None
+            }
+        }
+
+        let mut reg = SwapchainRegistry::new();
+        let caps_word = reg.handle_query_caps(902);
+        let formats = ((caps_word >> 24) & 0xff) as u8;
+        assert_ne!(formats & SwapchainFormat::A2Rgb10.bit_mask(), 0);
+        assert_ne!(formats & SwapchainFormat::Fp16LinearRec2020.bit_mask(), 0);
+
+        unsafe {
+            // A2Rgb10: alpha=3, r=1023, g=0, b=0 -> solid red 0xffff_0000
+            let px: u32 = (3u32 << 30) | (0x3ffu32 << 20);
+            MOCK_VRAM[0..4].copy_from_slice(&px.to_le_bytes());
+        }
+        let desc = SwapchainImageDesc {
+            surface_id: 902,
+            image_index: 0,
+            backing: ImageBacking::VramDirect,
+            format: SwapchainFormat::A2Rgb10,
+            width: 2,
+            height: 1,
+            stride_bytes: 64,
+            byte_len: 64,
+            backing_handle: 0x6000_0000,
+        };
+        let words = desc.encode_words().unwrap();
+        assert_eq!(
+            reg.handle_register_image_with_lookup(55, words, 1920, 1080, Some(mock_vram_lookup)),
+            STATUS_OK
+        );
+        let p = make_present_words(902, 0, PresentMode::Mailbox, PRESENT_FLAG_DIRECT_SCANOUT, 1, 2);
+        assert_eq!(reg.handle_present(55, p, 1920, 1080).status, STATUS_OK);
+        let mut row = [0xff00_0000u32; 2];
+        assert!(reg.composite_surface_row(55, 902, 0, 2, 0, &mut row, None));
+        assert_eq!(row[0], 0xffff_0000);
     }
 }

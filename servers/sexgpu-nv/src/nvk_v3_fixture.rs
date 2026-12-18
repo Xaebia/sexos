@@ -527,6 +527,27 @@ impl<'a> Service<'a> {
         }
     }
 
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn owner_has_active(&self, owner_pd: u32) -> bool {
+        self.clients.iter().flatten().any(|c| c.pd == owner_pd)
+            || self.contexts.iter().flatten().any(|c| c.owner_pd == owner_pd)
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn set_irq_masked(&mut self, bar0: &mut Bar0, masked: bool) {
+        if let Some(irq) = self.irq {
+            if masked {
+                irq.route.quiesce(bar0);
+                let _ = device::irq_mask(n::SLOT, 0);
+            } else {
+                let _ = irq.route.prepare(bar0);
+                let _ = device::irq_take();
+                irq.route.arm(bar0);
+                let _ = device::irq_unmask(n::SLOT, 0);
+            }
+        }
+    }
+
     fn max_pin_pages(&self) -> u64 {
         if self.vas.has_dynamic_pool() {
             MAX_PIN_PAGES
@@ -1380,7 +1401,7 @@ impl<'a> Service<'a> {
     }
 
     /// A watched client's run ended (OP_APP_EXIT to this watcher).
-    fn owner_exit(
+    pub(super) fn owner_exit(
         &mut self,
         session: &mut Session<'_, '_>,
         bar0: &mut Bar0,
@@ -1438,6 +1459,19 @@ pub(super) fn serve(
             if m.type_id == sex_pdx::nvidia_gpu::DISPLAY_OFFLOAD_OP {
                 let ack = offload.handle_offload_op(m.arg0, m.arg1, m.arg2, &mut holds, m.caller_pd);
                 let _ = sex_pdx::pdx_reply(m.caller_pd, ack);
+                continue;
+            }
+            if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
+                let asleep = m.arg0 == 1;
+                offload.set_sleeping(asleep);
+                service.set_irq_masked(bar0, asleep);
+                if !asleep && offload.is_enabled() {
+                    super::reset::notify_display_event(
+                        sex_pdx::nvidia_gpu::GPU_EVENT_READY,
+                        offload.hdmi_attached() as u64,
+                        0,
+                    );
+                }
                 continue;
             }
             if m.type_id == v3::OP {

@@ -55,10 +55,13 @@ mock_display_call(void *user, uint64_t opcode, uint64_t a0, uint64_t a1, uint64_
    (void)a1; (void)a2;
    if (opcode == SEXOS_SWAPCHAIN_OP_QUERY_CAPS) {
       assert((uint32_t)a0 == srv->surface_id);
-      *reply = ((uint64_t)1920u << 48) | ((uint64_t)1080u << 32) |
-               ((uint64_t)2u << 24) | ((uint64_t)4u << 16) |
-               ((uint64_t)SEXOS_SWAPCHAIN_FORMAT_ALL_MASK << 8) |
-               (uint64_t)SEXOS_PRESENT_MODE_ALL_MASK;
+      uint16_t cap_flags = SEXOS_SURFACE_CAP_DIRECT_SCANOUT | SEXOS_SURFACE_CAP_VRAM_SCANOUT;
+      *reply = ((uint64_t)120u << SEXOS_SURFACE_CAPS_SHIFT_MAX_REFRESH_HZ) |
+               ((uint64_t)2u << SEXOS_SURFACE_CAPS_SHIFT_MIN_IMAGE_COUNT) |
+               ((uint64_t)4u << SEXOS_SURFACE_CAPS_SHIFT_MAX_IMAGE_COUNT) |
+               ((uint64_t)SEXOS_SWAPCHAIN_FORMAT_ALL_MASK << SEXOS_SURFACE_CAPS_SHIFT_FORMATS_MASK) |
+               ((uint64_t)SEXOS_PRESENT_MODE_ALL_MASK << SEXOS_SURFACE_CAPS_SHIFT_PRESENT_MODES_MASK) |
+               ((uint64_t)cap_flags << SEXOS_SURFACE_CAPS_SHIFT_CAP_FLAGS);
       return true;
    }
    if (opcode == SEXOS_SWAPCHAIN_OP_REGISTER_IMAGE) {
@@ -133,6 +136,15 @@ int main(void)
    struct sexos_wsi_surface surface;
    assert(sexos_nvk_wsi_open_surface("test", &ops, &surface) == SEXOS_SWAPCHAIN_OK);
    assert(surface.surface_id == 77u);
+   assert(surface.caps.max_width == 320u);
+   assert(surface.caps.max_height == 240u);
+   assert(surface.caps.max_refresh_hz == 120u);
+   assert(surface.caps.min_image_count == 2u);
+   assert(surface.caps.max_image_count == 4u);
+   assert(surface.caps.supported_formats_mask == SEXOS_SWAPCHAIN_FORMAT_ALL_MASK);
+   assert(surface.caps.supported_present_modes_mask == SEXOS_PRESENT_MODE_ALL_MASK);
+   assert(surface.caps.supports_direct_scanout);
+   assert(surface.caps.supports_vram_scanout);
 
    struct sexos_wsi_swapchain wsi;
    assert(sexos_nvk_wsi_create_swapchain(

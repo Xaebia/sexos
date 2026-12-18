@@ -347,6 +347,13 @@ impl ClientHoldTracker {
         total.min(31) as u8
     }
 
+    pub fn has_hold(&self, pd: u32, kind: Use) -> bool {
+        self.entries
+            .iter()
+            .flatten()
+            .any(|h| h.pd == pd && h.kind == kind && h.refs > 0)
+    }
+
     pub fn total_holds(&self) -> usize {
         self.entries.iter().flatten().map(|h| usize::from(h.refs)).sum()
     }

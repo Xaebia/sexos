@@ -21,6 +21,7 @@ pub enum FallbackReason {
     DeviceLost,
     ProducerUnavailable,
     IpcFailed,
+    Suspended,
 }
 
 impl FallbackReason {
@@ -31,6 +32,7 @@ impl FallbackReason {
             Self::DeviceLost => "device_lost",
             Self::ProducerUnavailable => "producer_unavailable",
             Self::IpcFailed => "ipc_failed",
+            Self::Suspended => "suspended",
         }
     }
 }
@@ -63,6 +65,9 @@ pub struct RtxOffload {
     producer: Option<Producer>,
     last_request: u64,
     next_generation: u64,
+    last_probe_ticks: u64,
+    probe_attempts: u8,
+    suspended: bool,
 }
 
 impl RtxOffload {
@@ -72,6 +77,9 @@ impl RtxOffload {
             producer: None,
             last_request: 0,
             next_generation: 1,
+            last_probe_ticks: 0,
+            probe_attempts: 0,
+            suspended: false,
         }
     }
 
@@ -101,6 +109,72 @@ impl RtxOffload {
     #[cfg(test)]
     pub fn attach_producer(&mut self, producer: Producer) {
         self.producer = Some(producer);
+    }
+
+    /// Check whether a deferred re-probe should fire at `now_ticks`
+    /// (covers the 1–3 s GSP-RM boot window after `sexdisplay` starts at t=0).
+    pub fn should_reprobe_at(&self, now_ticks: u64) -> bool {
+        if self.suspended || self.is_active() || self.producer.is_none() || self.probe_attempts >= 24 {
+            return false;
+        }
+        if matches!(
+            self.state,
+            OffloadState::IntelFallback {
+                reason: FallbackReason::ReleaseOp | FallbackReason::DeviceLost | FallbackReason::ProducerUnavailable
+            }
+        ) {
+            return false;
+        }
+        self.last_probe_ticks == 0 || now_ticks.saturating_sub(self.last_probe_ticks) >= 500
+    }
+
+    /// Periodically retry `probe_and_enable` while `sexgpu-nv` completes GSP-RM boot.
+    #[cfg(target_os = "none")]
+    pub fn maybe_reprobe(&mut self, now_ticks: u64, width: u32, height: u32) -> OffloadTransition {
+        if !self.should_reprobe_at(now_ticks) {
+            return OffloadTransition::Unchanged;
+        }
+        self.last_probe_ticks = now_ticks.max(1);
+        self.probe_attempts = self.probe_attempts.saturating_add(1);
+        let prev = self.state;
+        let tr = self.probe_and_enable(width, height);
+        // Suppress repeated identical fallback transitions during bounded retries.
+        if matches!(tr, OffloadTransition::FellBackToIntel { .. }) && self.state == prev {
+            OffloadTransition::Unchanged
+        } else {
+            tr
+        }
+    }
+
+    /// Pause/resume RTX desktop offload across `OP_DEVICE_SLEEP`.
+    pub fn set_sleeping(&mut self, asleep: bool, width: u32, height: u32) -> OffloadTransition {
+        if asleep {
+            self.suspended = true;
+            if self.is_active() {
+                return self.trigger_fallback(FallbackReason::Suspended);
+            }
+            return OffloadTransition::Unchanged;
+        }
+        let was_suspended = self.suspended
+            && matches!(
+                self.state,
+                OffloadState::IntelFallback {
+                    reason: FallbackReason::Suspended
+                }
+            );
+        self.suspended = false;
+        self.probe_attempts = 0;
+        self.last_probe_ticks = 0;
+        if was_suspended {
+            self.state = OffloadState::Probing;
+            #[cfg(target_os = "none")]
+            if self.producer.is_some() {
+                return self.probe_and_enable(width, height);
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        let _ = (width, height);
+        OffloadTransition::Unchanged
     }
 
     /// Probe `nvidia_desktop_strip::Producer` and `sexgpu-nv` offload capability on SexOS.
@@ -290,10 +364,10 @@ impl RtxOffload {
                 }
             }
             nv::GPU_EVENT_READY => {
-                if self.producer.is_some() {
+                if self.producer.is_some() && !self.suspended {
                     let gen = self.next_generation;
                     self.next_generation = gen.wrapping_add(1).max(1);
-                    let hdmi = self.hdmi_attached();
+                    let hdmi = _arg1 != 0 || self.hdmi_attached();
                     self.state = OffloadState::ActiveOffload {
                         generation: gen,
                         hdmi_attached: hdmi,
@@ -398,5 +472,22 @@ mod tests {
             }
         );
         assert_eq!(offload.fallback_reason(), Some(FallbackReason::ReleaseOp));
+
+        // Sleep suspends active offload and clears retry budget on wake.
+        assert_eq!(
+            offload.handle_gpu_event(nv::GPU_EVENT_READY, 1, 0),
+            OffloadTransition::Activated {
+                hdmi_attached: true
+            }
+        );
+        assert_eq!(
+            offload.set_sleeping(true, 1920, 1080),
+            OffloadTransition::FellBackToIntel {
+                reason: FallbackReason::Suspended
+            }
+        );
+        assert!(!offload.should_reprobe_at(1000));
+        let _ = offload.set_sleeping(false, 1920, 1080);
+        assert!(offload.should_reprobe_at(1000));
     }
 }

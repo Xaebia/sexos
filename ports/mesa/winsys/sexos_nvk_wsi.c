@@ -130,22 +130,43 @@ sexos_nvk_wsi_open_surface(const char *title,
            &packed_caps))
       return SEXOS_SWAPCHAIN_ERR_TRANSPORT;
 
-   /* Sexdisplay returns SwapchainCaps(u64):
-    * [63:48] max_width, [47:32] max_height, [31:24] min_images, [23:16] max_images,
-    * [15:8] formats_mask, [7:0] present_modes_mask. High bit set => error. */
+   /* Sexdisplay returns SwapchainCaps(u64) matching SexosSurfaceCaps::encode_words()[1]:
+    * [63:48] max_refresh_hz, [47:40] min_image_count, [39:32] max_image_count,
+    * [31:24] supported_formats_mask, [23:16] supported_present_modes_mask,
+    * [15:0]  cap_flags (SURFACE_CAP_*). Bit 63 set => error status code. */
    if ((packed_caps & (UINT64_C(1) << 63)) != 0 || packed_caps == 0)
       return SEXOS_SWAPCHAIN_ERR_INVALID_SURFACE_ID;
+   if (out_surface->width > UINT16_MAX || out_surface->height > UINT16_MAX)
+      return SEXOS_SWAPCHAIN_ERR_INVALID_DIMENSIONS;
+
+   uint16_t cap_flags = (uint16_t)(
+      (packed_caps >> SEXOS_SURFACE_CAPS_SHIFT_CAP_FLAGS) &
+      SEXOS_SURFACE_CAPS_MASK_CAP_FLAGS);
+   if ((cap_flags & ~SEXOS_SURFACE_CAPS_VALID_MASK) != 0)
+      return SEXOS_SWAPCHAIN_ERR_UNKNOWN_FLAGS;
 
    out_surface->caps.surface_id = out_surface->surface_id;
-   out_surface->caps.max_width = (uint16_t)((packed_caps >> 48) & 0xFFFFu);
-   out_surface->caps.max_height = (uint16_t)((packed_caps >> 32) & 0xFFFFu);
-   out_surface->caps.max_refresh_hz = 60u;
-   out_surface->caps.min_image_count = (uint8_t)((packed_caps >> 24) & 0xFFu);
-   out_surface->caps.max_image_count = (uint8_t)((packed_caps >> 16) & 0xFFu);
-   out_surface->caps.supported_formats_mask = (uint8_t)((packed_caps >> 8) & 0xFFu);
-   out_surface->caps.supported_present_modes_mask = (uint8_t)(packed_caps & 0xFFu);
-   out_surface->caps.supports_direct_scanout = true;
-   out_surface->caps.supports_vram_scanout = true;
+   out_surface->caps.max_width = (uint16_t)out_surface->width;
+   out_surface->caps.max_height = (uint16_t)out_surface->height;
+   out_surface->caps.max_refresh_hz = (uint16_t)(
+      (packed_caps >> SEXOS_SURFACE_CAPS_SHIFT_MAX_REFRESH_HZ) &
+      SEXOS_SURFACE_CAPS_MASK_MAX_REFRESH_HZ);
+   out_surface->caps.min_image_count = (uint8_t)(
+      (packed_caps >> SEXOS_SURFACE_CAPS_SHIFT_MIN_IMAGE_COUNT) &
+      SEXOS_SURFACE_CAPS_MASK_MIN_IMAGE_COUNT);
+   out_surface->caps.max_image_count = (uint8_t)(
+      (packed_caps >> SEXOS_SURFACE_CAPS_SHIFT_MAX_IMAGE_COUNT) &
+      SEXOS_SURFACE_CAPS_MASK_MAX_IMAGE_COUNT);
+   out_surface->caps.supported_formats_mask = (uint8_t)(
+      (packed_caps >> SEXOS_SURFACE_CAPS_SHIFT_FORMATS_MASK) &
+      SEXOS_SURFACE_CAPS_MASK_FORMATS_MASK);
+   out_surface->caps.supported_present_modes_mask = (uint8_t)(
+      (packed_caps >> SEXOS_SURFACE_CAPS_SHIFT_PRESENT_MODES_MASK) &
+      SEXOS_SURFACE_CAPS_MASK_PRESENT_MODES_MASK);
+   out_surface->caps.supports_direct_scanout =
+      (cap_flags & SEXOS_SURFACE_CAP_DIRECT_SCANOUT) != 0;
+   out_surface->caps.supports_vram_scanout =
+      (cap_flags & SEXOS_SURFACE_CAP_VRAM_SCANOUT) != 0;
 
    return sexos_surface_caps_validate(&out_surface->caps);
 }
