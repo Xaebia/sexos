@@ -241,6 +241,7 @@ pub enum ControlEvent {
     Soak { wake_secs: u8, s3: bool },
     DockedDisplay(bool),
     SleepPolicy { lid_close: bool, docked_override: bool, target: u8 },
+    SleepInhibit(u8),
 }
 
 /// Drains brightness, thermal, dGPU, and sleep requests queued through the kernel.
@@ -261,6 +262,7 @@ pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::
                 let (lid_close, docked_override, target) = w::unpack_sleep_policy(value);
                 on_event(ControlEvent::SleepPolicy { lid_close, docked_override, target });
             }
+            w::CTL_SLEEP_INHIBIT => on_event(ControlEvent::SleepInhibit(value & 3)),
             w::CTL_DOCKED_DISPLAY => on_event(ControlEvent::DockedDisplay(value != 0)),
             // The kernel already set the CPU's preference; the fans follow here.
             w::CTL_CHARGE => match (charge.as_mut(), asus.as_mut()) {

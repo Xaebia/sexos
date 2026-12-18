@@ -2965,6 +2965,19 @@ pub extern "C" fn _start() -> ! {
             unsafe {
                 static mut LAST_WAKE_COUNT: Option<u8> = None;
                 static mut NEXT_WAKE_POLL: u64 = 0;
+                static mut LAST_INHIBIT_MASK: u8 = u8::MAX;
+                let tether_ref = &*core::ptr::addr_of!(tether_command::TETHER);
+                let wake_lock = fetch_command::FETCH.busy()
+                    || update_command::UPDATE.busy()
+                    || pkg_command::PKG.busy()
+                    || record_command::RECORD.sending()
+                    || capture_command::CAPTURE.busy()
+                    || tether_ref.in_transfer();
+                let inh = (if tether_ref.is_connected() { sex_pdx::power::INHIBIT_TETHER } else { 0 })
+                    | (if wake_lock { sex_pdx::power::INHIBIT_WAKE_LOCK } else { 0 });
+                if inh != LAST_INHIBIT_MASK && sex_pdx::power::control(sex_pdx::power::CTL_SLEEP_INHIBIT, inh).is_ok() {
+                    LAST_INHIBIT_MASK = inh;
+                }
                 if now >= NEXT_WAKE_POLL {
                     NEXT_WAKE_POLL = now + 200;
                     if let Ok(s) = sex_pdx::power::sensors() {

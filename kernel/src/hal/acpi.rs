@@ -1139,12 +1139,14 @@ fn read_sensors(take_button: bool) -> [u64; 5] {
         None => w::Sensors::default().encode(),
     };
     let s3_ready = (S3_TYP.load(Ordering::Acquire) != u32::MAX && FACS_PHYS.load(Ordering::Acquire) != 0 && S3_WAKE_PHYS.load(Ordering::Acquire) != 0) as u64;
-    r[2] = (r[2] & !(7 << 20 | 3 << 24 | 1 << 34 | (0xFF << 35) | 1 << 43))
+    let inh = (SLEEP_INHIBITORS.load(Ordering::Acquire) as u64) & 3;
+    r[2] = (r[2] & !(7 << 20 | 3 << 24 | 1 << 34 | (0xFF << 35) | 1 << 43 | (3 << 44)))
         | ((PROFILE.load(Ordering::Relaxed) as u64 + 1) << 20)
         | ((SLEEPING.load(Ordering::Relaxed) as u64) << 25)
         | ((DOCKED_DISPLAY.load(Ordering::Acquire) as u64) << 34)
         | ((WAKE_COUNT.load(Ordering::Acquire) as u64) << 35)
-        | (s3_ready << 43);
+        | (s3_ready << 43)
+        | (inh << 44);
     let pressed = if take_button { BUTTON_PRESSED.swap(false, Ordering::AcqRel) } else { BUTTON_PRESSED.load(Ordering::Acquire) };
     if pressed { r[2] |= 1 << 24; }
     r
@@ -1157,6 +1159,7 @@ static BUTTON_CLAIMED: AtomicBool = AtomicBool::new(false);
 static BUTTON_PRESSED: AtomicBool = AtomicBool::new(false);
 /// Suspend to idle (`CTL_SLEEP`): the desktop is dark and waits for the lid or the button.
 static SLEEPING: AtomicBool = AtomicBool::new(false);
+static SLEEP_INHIBITORS: AtomicU8 = AtomicU8::new(0);
 /// Brightness requests waiting for the ACPI service (it runs the firmware's `_BCM`).
 static CONTROL_QUEUE: spin::Mutex<([u64; 8], usize)> = spin::Mutex::new(([0; 8], 0));
 
@@ -1229,6 +1232,13 @@ fn control(caller: u32, word: u64) -> [u64; 5] {
             }
         }
         w::CTL_SLEEP_POLICY => queue_control(word),
+        w::CTL_SLEEP_INHIBIT if value > 3 => [w::INVALID, 0, 0, 0, 0],
+        w::CTL_SLEEP_INHIBIT => {
+            if SLEEP_INHIBITORS.swap(value, Ordering::AcqRel) != value {
+                let _ = queue_control(word);
+            }
+            [w::OK, 0, 0, 0, 0]
+        }
         w::CTL_CHARGE if !w::charge_value_ok(value) => [w::INVALID, 0, 0, 0, 0],
         w::CTL_THERMAL_PROFILE if value > w::THERMAL_GMODE => [w::INVALID, 0, 0, 0, 0],
         w::CTL_BRIGHTNESS_STEP | w::CTL_BRIGHTNESS_SET | w::CTL_CHARGE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE => queue_control(word),
@@ -1295,6 +1305,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             let allowed = match cmd {
                 w::CTL_SLEEP => w::can_sleep_control(grant.rights),
                 w::CTL_SLEEP_POLICY => w::can_sleep_policy(grant.rights),
+                w::CTL_SLEEP_INHIBIT => w::can_inhibit_sleep(grant.rights),
                 w::CTL_SLEEP_SOAK => w::can_soak_sleep(grant.rights),
                 w::CTL_DOCKED_DISPLAY => w::can_report_docked_display(pd.id, grant.rights),
                 w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE => has(w::REQUEST) || has(w::PROFILE),

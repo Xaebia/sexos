@@ -21,6 +21,10 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', '76247c6c09e37912265599eb4390b7eb441f5fdd90aa409acb8f368ef7a4dd9f', 'a536add644e4d0943d9a4ce7e24b19244e7c331b9a3c114fcc3133dcbeb9d137'),  # sleep inhibitors and opt-in AC/lid policy preserve non-blocking ACPI loop, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '6668c1727d54934eb213e4f8f01615bb1dc05adb2ca84358a4db903867b32aab'),  # non-blocking CTL_SLEEP_INHIBIT sync and wake_count re-arm stay inside bounded 1..64 tick wait loop, 2026-12-18
+
     ('acpi', '22752c1d8395933daf8adc6474818019ce3d9e65a08a2fe0ccc452b9e65209db', '2091b947a395b68bdfec1603f7d69b627cafdaf0ddf02ffdc5101f1e8c33c1b8'),  # sleep policy sync and explicit S3 refusal preserve non-blocking ACPI loop, 2026-12-18
 
     ('acpi', '22752c1d8395933daf8adc6474818019ce3d9e65a08a2fe0ccc452b9e65209db', 'a3096a0da2a9153f3f69f02f53f7bc4aa5c19ad7b195b05aba5134b1abaf2475'),  # sleep policy sync and explicit S3 refusal preserve non-blocking ACPI loop, 2026-12-18

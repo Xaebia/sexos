@@ -394,7 +394,8 @@ pub const KEYS: &[Key] = &[
     Key { id: id::BLUETOOTH, name: "bluetooth.on", label: "Bluetooth", kind: Kind::Bool, default: 1 },
     Key { id: id::LANGUAGE, name: "locale.language", label: "Language", kind: Kind::Choice(LANGUAGES), default: 0 },
     Key { id: id::FORMATS, name: "locale.formats", label: "Date, time and number formats", kind: Kind::Choice(FORMATS), default: 0 },
-    Key { id: id::SLEEP_ON_LID_CLOSE, name: "sleep.on_lid_close", label: "Sleep when lid closes", kind: Kind::Bool, default: 1 },
+    // Suspend when the laptop lid closes (opt-in `0` until 100-cycle soak passes; `1` = sleep on lid close).
+    Key { id: id::SLEEP_ON_LID_CLOSE, name: "sleep.on_lid_close", label: "Sleep when lid closes", kind: Kind::Bool, default: 0 },
     Key { id: id::SLEEP_DOCKED_LID_OVERRIDE, name: "sleep.docked_lid_override", label: "Stay awake when docked to an external display", kind: Kind::Bool, default: 1 },
     Key { id: id::SLEEP_TARGET, name: "sleep.target", label: "Sleep mode", kind: Kind::Choice(SLEEP_TARGETS), default: 0 },
 ];
@@ -881,8 +882,8 @@ programs = ["tether", "spindle"]
         assert_eq!(cfg.choice(id::THEME), Some("Dark"));
         assert_eq!(cfg.value(id::LOCK_ON_IDLE), 1);
         assert!(cfg.holds(id::STARTUP, program_index(b"tether").unwrap()));
-        // Sleep settings unset -> default sleep policy preserved cleanly:
-        assert_eq!(cfg.value(id::SLEEP_ON_LID_CLOSE), 1);
+        // Sleep settings unset -> opt-in lid sleep off, docked override on, target auto:
+        assert_eq!(cfg.value(id::SLEEP_ON_LID_CLOSE), 0);
         assert_eq!(cfg.value(id::SLEEP_DOCKED_LID_OVERRIDE), 1);
         assert_eq!(cfg.value(id::SLEEP_TARGET), 0);
         assert_eq!(cfg.choice(id::SLEEP_TARGET), Some("auto"));

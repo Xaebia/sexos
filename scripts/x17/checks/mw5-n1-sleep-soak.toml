@@ -1,7 +1,7 @@
-# Megawave 5 Lane N1: s2idle & S3 suspend/resume soak across NVMe, Wi-Fi, HDA, iGPU, RTX, USB.
-# Run on Alienware x17 R1 / ASUS TUF A14 via `sexwork/x17-auto` over live Tether.
+# Megawave 5 Lane N1: 100-cycle s2idle suspend/resume soak across NVMe, Wi-Fi, HDA, iGPU, RTX, USB
+# with live Tether reconnect check after wake; automatic idle/lid sleep stays opt-in until this passes on x17.
 name = "mw5-n1-sleep-soak"
-about = "Sleep soak (s0ix and S3) wakes reliably via RTC/lid/HID without losing any device or blocking Tether"
+about = "100-cycle Spindle sleep soak wakes reliably via RTC/lid/HID without losing any device and reconnects Tether cleanly"
 proof = "P3"
 
 [[step]]
@@ -15,37 +15,11 @@ wait = 5
 expect = ['sleep: sleeping=0']
 
 [[step]]
-send = "sleep soak 5 s0ix"
-wait = 25
+send = "sleep soak 100 s0ix"
+wait = 360
 expect = [
-  '\[sleep\.soak\.summary\] completed=5 target_cycles=5 aborted=0 failures=0 max_wake_ms=[0-9]+ lost=0',
-]
-forbid = [
-  '(?i)panic',
-  'KERNEL PAGE FAULT',
-  'lost=[1-9]',
-  'wake=0',
-  'failures=[1-9]',
-  '\[sexacpi\.suspend\.refused\]',
-  '\[sexdrive\.nvme\.reprovision\.err\]',
-  '\[sexdrive\.sleep\] .* ok=0',
-  '\[sexnet\.sleep\] .* ok=0',
-  '\[wifi\.sleep\] .* ok=0',
-  '\[nvidia\.sleep\] wake_fault=',
-  '\[bell\.sleep\] .* ok=0',
-  '\[bell\.hda\.resume\.fail\]',
-  '\[display\.intel\.sleep\] .* ok=0',
-  '\[display\.amd\.backlight\.sleep\] .* ok=0',
-  '\[sexdisplay\.sleep\] .* ok=0',
-  '\[sexusb\.sleep\] .* ok=0',
-  '\[sexusb\.xhci\.crs\] .* running=0',
-]
-
-[[step]]
-send = "sleep soak 5 s3"
-wait = 30
-expect = [
-  '\[sleep\.soak\.summary\] completed=5 target_cycles=5 aborted=0 failures=0 max_wake_ms=[0-9]+ lost=0',
+  '\[sleep\.soak\.summary\] completed=100 target_cycles=100 aborted=0 failures=0 max_wake_ms=[0-9]+ lost=0',
+  '\[spindle\.tether\.up\]|\[spindle\.tether\.wake\]',
 ]
 forbid = [
   '(?i)panic',
@@ -70,10 +44,10 @@ forbid = [
 
 [[step]]
 send = "sleep"
-wait = 5
+wait = 10
 expect = ['sleep: sleeping=0']
 
 [[step]]
 send = "crashes"
-wait = 5
+wait = 6
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

@@ -1260,6 +1260,7 @@ pub extern "C" fn _start() -> ! {
     let mut last = w::Sensors::default();
     let mut docked_display = false;
     let mut sleep_policy_target: u8 = 0;
+    let mut sleep_inhibitors: u8 = 0;
     let mut mic_mute_events = 0u8;
     let mut gpe_seen = [0u32; 256];
     let mut governor = power_governor::AcpiPowerGovernor::new();
@@ -1398,6 +1399,11 @@ pub extern "C" fn _start() -> ! {
                     serial_println!("[sexacpi.sleep.policy] lid_close={} docked_override={} target={}",
                         lid_close as u8, docked_override as u8, target);
                 }
+                laptop::ControlEvent::SleepInhibit(mask) => {
+                    sleep_inhibitors = mask;
+                    serial_println!("[sexacpi.sleep.inhibit] tether={} wake_lock={}",
+                        (mask & w::INHIBIT_TETHER != 0) as u8, (mask & w::INHIBIT_WAKE_LOCK != 0) as u8);
+                }
                 laptop::ControlEvent::DockedDisplay(docked) => {
                     docked_display = docked;
                     serial_println!("[sexacpi.docked] external_display={}", docked as u8);
@@ -1469,6 +1475,8 @@ pub extern "C" fn _start() -> ! {
             last_gov_tick = now;
             let has_temp = s.hottest_decikelvin.is_some();
             let temp_mc = s.hottest_decikelvin.map_or(25 * power_governor::MC_PER_C, |dk| ((dk as i32) - 2732) * 100);
+            let gpu_locks: u16 = parked_gpus.iter().map(|g| g.policy.uses.iter().map(|&c| c as u16).sum::<u16>()).sum();
+            let wake_lock_count = gpu_locks.saturating_add(((sleep_inhibitors & w::INHIBIT_WAKE_LOCK) != 0) as u16);
             let tick = governor.update(
                 power_governor::GovernorInput {
                     now_ms: now,
@@ -1484,6 +1492,8 @@ pub extern "C" fn _start() -> ! {
                     full_mwh: bat_tel.full_mwh,
                     idle_secs,
                     external_display_connected: docked_display,
+                    tether_connected: (sleep_inhibitors & w::INHIBIT_TETHER) != 0,
+                    wake_lock_count,
                 },
                 |_, _| Ok(()),
                 |_, _| Ok(()),

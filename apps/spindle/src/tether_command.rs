@@ -448,6 +448,15 @@ impl Tether {
 
     /// Connecting or connected.
     pub fn active(&self) -> bool { self.phase != Phase::Idle }
+    /// Connected live Tether session (must inhibit idle/lid sleep).
+    pub fn is_connected(&self) -> bool { self.phase == Phase::Live }
+    /// Active file push/pull, hotswap, or sweep transfer (holds wake lock).
+    pub fn in_transfer(&self) -> bool {
+        self.sweep.active
+            || self.hotswap.active
+            || !matches!(self.pullfile.phase, PullPhase::Idle)
+            || !matches!(self.pushfile.phase, PushPhase::Idle)
+    }
     /// Running a Wi-Fi benchmark sweep (`tether sweep`).
     pub fn sweeping(&self) -> bool { self.sweep.active }
     /// Has a network call out (the shared region is in use).

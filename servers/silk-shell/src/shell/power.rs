@@ -65,7 +65,7 @@ pub(crate) unsafe fn laptop_poll() {
     }
     if s.lid_open != LAPTOP_LID {
         if let (Some(was), Some(open)) = (LAPTOP_LID, s.lid_open) {
-            if was != open { lid_changed(open, s.docked_display); }
+            if was != open { lid_changed(open, &s); }
         }
         LAPTOP_LID = s.lid_open;
     }
@@ -101,21 +101,22 @@ unsafe fn sleep_exit(by: &str) {
     LAPTOP_SLEEPING = false;
     sex_pdx::serial_record!("[shell.sleep] enter=0 by={} ok={}", by, r.is_ok() as u8);
 }
-/// The lid closed or opened. Respects `SLEEP_ON_LID_CLOSE` and docked clamshell
-/// external-display override (`docked_display && SLEEP_DOCKED_LID_OVERRIDE`), and closes
-/// the launcher so nothing typed blind runs on an undocked suspend.
-unsafe fn lid_changed(open: bool, docked_display: bool) {
+/// The lid closed or opened. Respects opt-in `SLEEP_ON_LID_CLOSE`, docked clamshell
+/// override, and all active sleep inhibitors (Tether, wake locks, AC + external display),
+/// and closes the launcher so nothing typed blind runs on an undocked suspend.
+unsafe fn lid_changed(open: bool, s: &sex_pdx::power::Sensors) {
     if open {
-        sex_pdx::serial_record!("[shell.lid] open=1 docked_display={} launcher_closed=0", docked_display as u8);
+        sex_pdx::serial_record!("[shell.lid] open=1 docked_display={} launcher_closed=0", s.docked_display as u8);
         sleep_exit("lid");
         return;
     }
     let sleep_on_lid = crate::config_watch::value(sex_config::id::SLEEP_ON_LID_CLOSE) != 0;
     let docked_override = crate::config_watch::value(sex_config::id::SLEEP_DOCKED_LID_OVERRIDE) != 0;
-    if !sleep_on_lid || (docked_display && docked_override) {
+    let inhibited = s.sleep_inhibited() || (s.docked_display && docked_override);
+    if !sleep_on_lid || inhibited {
         sex_pdx::serial_record!(
-            "[shell.lid] open=0 docked_display={} sleep_on_lid={} docked_override={} suspend_suppressed=1",
-            docked_display as u8, sleep_on_lid as u8, docked_override as u8
+            "[shell.lid] open=0 docked_display={} sleep_on_lid={} docked_override={} inhibitors={:#x} on_ac={} suspend_suppressed=1",
+            s.docked_display as u8, sleep_on_lid as u8, docked_override as u8, s.inhibitors, s.on_ac.unwrap_or(false) as u8
         );
         return;
     }
