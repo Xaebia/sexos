@@ -2484,3 +2484,13 @@ fn block_ack_duplicates_do_not_end_a_session() {
     assert_eq!(&out[24..n], &[ba::CATEGORY_BLOCK_ACK, ba::DELBA, 0x00, 0x60, 1, 0], "TID 6, recipient, reason 1");
     assert_eq!(&out[4..10], &[1; 6]);
 }
+
+#[test]
+fn beacon_filter_uses_linux_defaults() {
+    let mut c = [0u8; sex_wifi::join::BEACON_FILTER_BYTES];
+    sex_wifi::join::beacon_filter_on(&mut c);
+    let w = |i: usize| u32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap());
+    assert_eq!((w(0), w(1), w(2), w(3), w(4), w(5)), (5, 1, 72, 112, 1, 5));
+    assert_eq!((w(6), w(7), w(8), w(9), w(10)), (1, 0, 0, 6, 0));
+    assert!((11..15).all(|i| w(i) == 0));
+}
