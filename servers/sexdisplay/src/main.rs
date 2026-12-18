@@ -4884,6 +4884,8 @@ fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut S
                 }
                 BITMAP_STORES.retire(info.target_pd,info.task_id);
                 (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).release_owner(info.target_pd);
+                // The GPU gives back the window's pages before the exit is acked.
+                organza_out::forget(info.target_pd);
                 for (index,stage) in TEXT_STAGES.iter_mut().enumerate() {
                     stage.retire(info.target_pd,info.task_id);
                     if !SURFACES[index].active { stage.reset(); }
@@ -5525,7 +5527,8 @@ pub extern "C" fn _start() -> ! {
         let mut full_cause: (u64, u32) = (0, 0);
         let mut prev_msg: (u64, u32) = (0, 0);
         for _drain_i in 0..DRAIN_MAX {
-            let Some(msg) = sex_pdx::pdx_try_listen_raw(0) else {
+            // Messages set aside while a frame waited for the GPU come first.
+            let Some(msg) = organza_out::stashed().or_else(|| sex_pdx::pdx_try_listen_raw(0)) else {
                 break;
             };
             drained += 1;

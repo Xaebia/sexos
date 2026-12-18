@@ -549,7 +549,7 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn max_pin_pages(&self) -> u64 {
+    pub(super) fn max_pin_pages(&self) -> u64 {
         if self.vas.has_dynamic_pool() {
             MAX_PIN_PAGES
         } else {

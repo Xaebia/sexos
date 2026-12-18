@@ -78,7 +78,8 @@ pub fn record_program_row(row: *mut u32, y: usize, from: usize, to: usize, src: 
     let base = crate::pixel_page_base(k);
     let (pw, ph) = unsafe { (*core::ptr::addr_of!(crate::PIXEL_SIZE))[k] };
     let page = unsafe { (*core::ptr::addr_of!(crate::PIXEL_PAGE))[k] } as u8;
-    if base == 0 || pw == 0 || ph == 0 || pw > u16::MAX as usize || (src as u64) < base { return false; }
+    // The 2D engine reads pitch-linear rows at a multiple of 64 bytes.
+    if base == 0 || pw == 0 || ph == 0 || pw > u16::MAX as usize || (pw * 4) % 64 != 0 || (src as u64) < base { return false; }
     let off = ((src as u64 - base) / 4) as usize;
     let (sx, sy) = (off % pw, off / pw);
     if sy >= ph || sx + (to - from) > pw { return false; }
@@ -119,7 +120,8 @@ pub fn finish(span: Option<u8>) {
             (Some(span), Some(n)) => link::submit(span, f.w, f.h, &f.sources[..f.nsrc], &pieces[..n]),
             _ => false,
         };
-        if gpu {
+        if gpu && !check(f) { link::disable("check"); }
+        if gpu && link::enabled() {
             stat(S_GPU, 1);
         } else {
             for r in f.runs.runs() { cpu_copy(f.fb, f.w, &f.sources, r); }
@@ -144,6 +146,38 @@ pub fn log() {
         s[S_GPU], s[S_CPU], s[S_RUNS], s[S_REFUSED], s[S_TAKEN], link::ready() as u8);
 }
 
+/// GPU frames compared word by word with the CPU copy before the link is trusted.
+const CHECK_FRAMES: u64 = 3;
+static mut CHECKED: u64 = 0;
+
+/// The first GPU frames: every deferred pixel against its source. False
+/// when any colour differs (the frame is then redone on the CPU).
+fn check(f: &Frame) -> bool {
+    if unsafe { CHECKED } >= CHECK_FRAMES { return true; }
+    let (mut words, mut same_rgb, mut same_all) = (0u64, 0u64, 0u64);
+    for r in f.runs.runs() {
+        let s = f.sources[r.source as usize];
+        let src = (s.base as *const u32).wrapping_add(r.sy as usize * s.width + r.sx as usize);
+        let out = unsafe { f.fb.add(r.y as usize * f.w + r.x0 as usize) };
+        for i in 0..r.width() {
+            let (g, c) = unsafe { (core::ptr::read_volatile(out.add(i)), core::ptr::read_volatile(src.add(i))) };
+            words += 1;
+            if g & 0x00FF_FFFF == c & 0x00FF_FFFF { same_rgb += 1; }
+            if g == c & 0x00FF_FFFF { same_all += 1; }
+        }
+    }
+    unsafe { CHECKED += 1; }
+    sex_pdx::serial_record!("[display.organza.check] frame={} words={} same_rgb={} same_all={} ok={}",
+        unsafe { CHECKED }, words, same_rgb, same_all, (same_rgb == words) as u8);
+    same_rgb == words
+}
+
+/// A message set aside while a frame waited for the GPU service.
+pub fn stashed() -> Option<sex_pdx::PdxMessage> { if ON { link::stashed() } else { None } }
+
+/// `program`'s window is gone: the GPU service returns its page loans (before Display acks the exit).
+pub fn forget(program: u32) { if ON { link::forget(program); } }
+
 /// The copy text_run would have made, for one run.
 fn cpu_copy(fb: *mut u32, w: usize, sources: &[Source], r: &Run) {
     let s = sources[r.source as usize];
@@ -161,25 +195,30 @@ mod link {
     use organza::wire::{Header, Page, Source as WireSource, SourceKind, WireItem};
     use organza::{Op, Rect};
 
-    /// The scene page Display writes and PD53 reads (kernel piece 3). Zero
-    /// until the kernel thread names them: the link stays off.
-    pub const SCENE_SLOT: u64 = 0;
-    pub const SCENE_REGION_ID: u64 = 0;
+    use sex_pdx::display_frames::{SCENE_BYTES, SCENE_REGION_ID, SCENE_SLOT};
+
+    /// Display's route to the GPU service (asked of the kernel thread as
+    /// display_frames::GPU_ROUTE_SLOT). PENDING: until it exists the call
+    /// fails and Display keeps the CPU path.
+    const GPU_ROUTE_SLOT: u64 = 0;
 
     static mut SEQUENCE: u64 = 0;
+    /// Display's view of the scene page: 0 not looked up, 1 absent, else its address.
+    static mut SCENE: u64 = 0;
 
-    pub fn ready() -> bool { SCENE_SLOT != 0 && SCENE_REGION_ID != 0 }
+    /// The scene page exists (kernel PR 1532, a boot with the GPU service).
+    pub fn ready() -> bool { GPU_ROUTE_SLOT != 0 && scene_page().is_some() }
 
     /// Hands one frame's copies to PD53 and waits until the GPU has done
     /// them. False leaves them to the CPU.
     pub fn submit(span: u8, w: usize, h: usize, sources: &[super::Source], pieces: &[Piece]) -> bool {
-        if !ready() || span > 1 { return false; }
-        let mut wire = [WireSource { kind: SourceKind::AppPage, row: 0, page: 0, opaque: true, width: 0, height: 0, pitch: 0, va: 0 };
+        if span > 1 || !enabled() || !ready() { return false; }
+        let mut wire = [WireSource { kind: SourceKind::AppPage, row: 0, page: 0, opaque: true, width: 0, height: 0, pitch: 0, va: 0, program: 0 };
             organza::wire::MAX_SOURCES];
         for (o, s) in wire.iter_mut().zip(sources) {
-            if !offered(s) { return false; }
+            let Some((program, va)) = offer(s) else { return false };
             *o = WireSource { kind: SourceKind::AppPage, row: s.k, page: s.page, opaque: true,
-                width: s.width as u16, height: s.height as u16, pitch: (s.width * 4) as u32, va: s.base };
+                width: s.width as u16, height: s.height as u16, pitch: (s.width * 4) as u32, va, program };
         }
         let mut items = [WireItem { source: 0, op: Op::Copy, alpha: 255, dst: Rect::new(0, 0, 0, 0), sx: 0, sy: 0, color: 0 };
             organza::wire::MAX_ITEMS];
@@ -191,14 +230,102 @@ mod link {
         let header = Header { sequence, target: span, clip: Rect::new(0, 0, w as i32, h as i32),
             sources: sources.len() as u8, items: pieces.len() as u16 };
         if !Page::encode(page, &header, &wire[..sources.len()], &items[..pieces.len()]) { return false; }
-        frame_call(sequence)
+        match call(organza::wire::OP_FRAME, sequence) {
+            Some(answer) if answer == sequence => true,
+            answer => {
+                // An error word or no answer: this frame goes to the CPU; a
+                // missing answer means PD53 is gone or stuck, so stop asking.
+                sex_pdx::serial_record!("[display.organza] frame refused sequence={} answer={:#x}", sequence, answer.unwrap_or(0));
+                if answer.is_none() || answer == Some(organza::wire::GPU_LOST) { disable("answer"); }
+                false
+            }
+        }
     }
 
-    /// Kernel piece 2: the app page offered to PD53 (READ, fully backed,
-    /// per window page). Not there yet.
-    fn offered(_s: &super::Source) -> bool { false }
-    /// Kernel piece 3: Display's writable view of the scene page.
-    fn scene_page() -> Option<&'static mut [u8]> { None }
-    /// OP_FRAME to PD53 and its answer (the sequence, or an error word).
-    fn frame_call(_sequence: u64) -> bool { false }
+    static mut DISABLED: bool = false;
+    pub fn enabled() -> bool { unsafe { !DISABLED } }
+    pub fn disable(why: &str) {
+        if unsafe { DISABLED } { return; }
+        unsafe { DISABLED = true; }
+        sex_pdx::serial_record!("[display.organza] link off reason={}", why);
+    }
+
+    /// Per program row: the offer PD53 may take (page, offset, bytes, program, va).
+    static mut OFFERS: [(u8, u64, u64, u32, u64); crate::PROGRAM_ROWS] = [(0, 0, 0, 0, 0); crate::PROGRAM_ROWS];
+
+    /// Kernel PR 1535: row `k`'s shown page offered to PD53 (READ), the
+    /// bytes the picture covers. One offer stands per program; a page flip or
+    /// resize replaces it.
+    fn offer(s: &super::Source) -> Option<(u32, u64)> {
+        let k = s.k as usize;
+        let region = unsafe { (*core::ptr::addr_of!(crate::PIXEL_REGIONS))[k] };
+        if region == 0 || s.base < region { return None; }
+        let offset = s.base - region;
+        let bytes = ((s.width * s.height * 4) as u64).div_ceil(4096) * 4096;
+        let o = unsafe { &mut (*core::ptr::addr_of_mut!(OFFERS))[k] };
+        if o.4 != 0 && o.0 == s.page && o.1 == offset && o.2 == bytes { return Some((o.3, o.4)); }
+        // A step is refused unless each page has a frame: touch each from here.
+        let mut at = 0;
+        while at < bytes { unsafe { core::ptr::read_volatile((s.base + at) as *const u8); } at += 4096; }
+        match sex_pdx::dma_lend::offer_shown(sex_pdx::pixel_region::display_slot(k), offset, bytes, sex_pdx::nvidia_gpu::GPU_PD) {
+            Ok((program, va)) => {
+                *o = (s.page, offset, bytes, program, va);
+                Some((program, va))
+            }
+            Err(status) => {
+                sex_pdx::serial_record!("[display.organza] offer refused row={} offset={:#x} bytes={} status={:#x}", k, offset, bytes, status);
+                None
+            }
+        }
+    }
+
+    /// Display is about to ack `program`'s exit: PD53 returns its loans first.
+    pub fn forget(program: u32) {
+        let had = unsafe { (*core::ptr::addr_of_mut!(OFFERS)).iter_mut().filter(|o| o.4 != 0 && o.3 == program)
+            .map(|o| *o = (0, 0, 0, 0, 0)).count() };
+        if had == 0 || !enabled() { return; }
+        if call(organza::wire::OP_FORGET, program as u64).is_none() { disable("forget"); }
+    }
+
+    /// Kernel piece 3 (PR 1532): Display's writable view of the scene page,
+    /// looked up once.
+    fn scene_page() -> Option<&'static mut [u8]> {
+        use sex_pdx::memory_region as mr;
+        unsafe {
+            if SCENE == 0 {
+                SCENE = match sex_pdx::memory_region_view(SCENE_SLOT, 0, SCENE_BYTES, mr::QUERY_VIEW | mr::READ | mr::WRITE) {
+                    Ok(v) if v.region_id == SCENE_REGION_ID && v.length >= SCENE_BYTES && v.virtual_address > 1 => v.virtual_address,
+                    _ => 1,
+                };
+                sex_pdx::serial_record!("[display.organza] scene={}", (SCENE > 1) as u8);
+            }
+            (SCENE > 1).then(|| core::slice::from_raw_parts_mut(SCENE as *mut u8, SCENE_BYTES as usize))
+        }
+    }
+
+    /// Messages that arrived while Display waited for PD53: the main loop takes them first.
+    static mut STASH: [Option<sex_pdx::PdxMessage>; 16] = [None; 16];
+
+    pub fn stashed() -> Option<sex_pdx::PdxMessage> {
+        unsafe { (*core::ptr::addr_of_mut!(STASH)).iter_mut().find_map(|m| m.take()) }
+    }
+
+    /// One call to PD53 and its answer, within ANSWER_MS. Other messages are
+    /// set aside for the main loop (a full stash keeps the rest in the inbox
+    /// by giving up on the answer).
+    fn call(op: u64, arg0: u64) -> Option<u64> {
+        const ANSWER_MS: u64 = 250;
+        let (status, _) = sex_pdx::pdx_call(GPU_ROUTE_SLOT, op, arg0, 0, 0);
+        if status != 0 { return None; }
+        let deadline = sex_pdx::get_ticks().saturating_add(ANSWER_MS);
+        loop {
+            if let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+                if m.type_id == 1 && m.caller_pd == sex_pdx::nvidia_gpu::GPU_PD { return Some(m.arg0); }
+                let stash = unsafe { &mut *core::ptr::addr_of_mut!(STASH) };
+                let Some(free) = stash.iter_mut().find(|s| s.is_none()) else { return None };
+                *free = Some(m);
+            }
+            if sex_pdx::get_ticks() > deadline { return None; }
+        }
+    }
 }

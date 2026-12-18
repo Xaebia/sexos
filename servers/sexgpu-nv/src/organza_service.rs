@@ -16,6 +16,7 @@
 //! Receipt lines: `[organza.pd53] ...`.
 
 use super::{nvk_v3_fixture::{InternalCtx, Service}, vtd_guard::GuardClock, Bar0};
+
 use organza::{cpu, push::Push, scene::{encode, Item, Layer}, twod::{Format, Op, Rect, Surface, TwoD}, wire};
 use sex_gpu_nv::{rm::Session, Dma};
 use sex_pdx::{nvidia_gpu::{ring_v3 as ring, v3}, serial_record as log, PdxMessage};
@@ -31,6 +32,37 @@ const SURF_BYTES: usize = (TW * TH * 4) as usize;
 /// DMA bytes Organza takes from the pool: pushbuffer, a source, a readback.
 pub(super) const DMA_BYTES: usize = PUSH_BYTES + 2 * SURF_BYTES;
 const WAIT_MS: u64 = 200;
+/// Where Display's two frame spans sit in the lane's address space.
+const FRAME_VA: u64 = 0x1_8000_0000;
+/// The read check: one linear block from the start of span 0, as a
+/// 2048 x 16 surface (128 KiB, the readback's size).
+const CHECK_W: u32 = 2048;
+const CHECK_H: u32 = (SURF_BYTES as u32) / (CHECK_W * 4);
+
+/// Where app pages are bound: one LOAN_VA_STEP window per loan slot.
+const LOAN_VA: u64 = 0x2_0000_0000;
+const LOAN_VA_STEP: u64 = 64 << 20;
+const LOANS: usize = 24;
+/// Steps of one app page loan (SELF_STEP each): pages up to 48 MiB.
+const LOAN_STEPS: usize = 3;
+
+/// An app page Display offered, lent to the device and bound at `va`.
+#[derive(Clone, Copy)]
+struct Loan {
+    program: u32,
+    offer_va: u64,
+    bytes: u64,
+    /// Device address and pin object of each SELF_STEP part.
+    parts: [(u64, u64); LOAN_STEPS],
+    used: u64,
+}
+
+/// The scene page as PD53 copies it: decoded from this copy only.
+static mut SCENE_COPY: [u8; wire::PAGE_BYTES] = [0; wire::PAGE_BYTES];
+
+/// Display's frame spans as the GPU sees them (kernel PR 1532: GPU_SLOT).
+#[derive(Clone, Copy)]
+pub(super) struct Frames { pub bytes: u64, pub device: u64, pub cpu: u64 }
 
 pub(super) struct Organza<'s, 'd> {
     lane: Service<'s>,
@@ -38,7 +70,15 @@ pub(super) struct Organza<'s, 'd> {
     bind: InternalCtx,
     dma: Dma<'d>,
     e: TwoD,
+    frames: Option<Frames>,
+    scene: u64,
+    loans: [Option<Loan>; LOANS],
+    frame_count: u64,
+    frame_cycles: u64,
 }
+
+/// TSC cycles (frame cost in [organza.pd53] frame lines).
+fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 
 fn exec(va: u64, bytes: usize) -> ring::Record {
     ring::Record { op: ring::OP_EXEC, flags: 0, w: [va, bytes as u64, 0, 0, 0, 0, 0] }
@@ -84,8 +124,11 @@ impl<'s, 'd> Organza<'s, 'd> {
             log!("{} stopped step=bind", LABEL);
             return None;
         }
-        let mut o = Organza { lane, draw, bind: bind_ctx, dma, e: TwoD::new() };
+        let mut o = Organza { lane, draw, bind: bind_ctx, dma, e: TwoD::new(), frames: None, scene: 0,
+            loans: [None; LOANS], frame_count: 0, frame_cycles: 0 };
         o.selftest(session, bar0, clock);
+        o.frames = o.attach_frames(session, bar0, clock);
+        if o.frames.is_some() { o.read_check(session, bar0, clock); }
         Some(o)
     }
 
@@ -168,16 +211,269 @@ impl<'s, 'd> Organza<'s, 'd> {
         }
     }
 
+    /// Lends Display's frame spans (GPU_SLOT) to the device and binds them
+    /// at FRAME_VA. None (logged) where BOOT gave no such view: a boot without
+    /// Display frames, or a kernel without PR 1532. Display then keeps its CPU path.
+    fn attach_frames(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock) -> Option<Frames> {
+        use sex_pdx::{display_frames as df, dma_lend, memory_region as mr};
+        let info = match sex_pdx::memory_region_info(df::GPU_SLOT) {
+            Ok(info) => info,
+            Err(status) => { log!("{} frames absent=1 status={:#x}", LABEL, status); return None; }
+        };
+        if info.region_id != df::REGION_ID || info.length == 0 || info.length % PAGE != 0 {
+            log!("{} frames stopped step=info region={} bytes={}", LABEL, info.region_id, info.length);
+            return None;
+        }
+        let Ok(view) = sex_pdx::memory_region_view(df::GPU_SLOT, 0, info.length, mr::QUERY_VIEW | mr::READ) else {
+            log!("{} frames stopped step=view", LABEL);
+            return None;
+        };
+        let loan = match dma_lend::lend(df::GPU_SLOT, 0, info.length, dma_lend::DEVICE_READ | dma_lend::DEVICE_WRITE) {
+            Ok(loan) => loan,
+            Err(status) => { log!("{} frames stopped step=lend status={:#x} bytes={}", LABEL, status, info.length); return None; }
+        };
+        // Pins hold at most MAX_PIN_PAGES each; consecutive binds make one range.
+        let pages = info.length / PAGE;
+        let mut records = [bind(0, 0, 0); 16];
+        let (mut n, mut done) = (0usize, 0u64);
+        while done < pages {
+            let step = (pages - done).min(self.lane.max_pin_pages());
+            let Some(object) = self.lane.pin_device(loan.device_address + done * PAGE, step).filter(|_| n < records.len()) else {
+                log!("{} frames stopped step=pin at_page={} pages={}", LABEL, done, pages);
+                return None;
+            };
+            records[n] = bind(FRAME_VA + done * PAGE, object, step * PAGE);
+            n += 1;
+            done += step;
+        }
+        let ok = self.lane.submit_internal(session, bar0, clock, self.bind, &records[..n])
+            .is_some_and(|p| self.lane.wait_internal(session, bar0, clock, self.bind, p, WAIT_MS));
+        if !ok {
+            log!("{} frames stopped step=bind pins={}", LABEL, n);
+            return None;
+        }
+        log!("{} frames lent=1 bytes={} pages={} pins={} device={:#x} peer={}", LABEL, info.length, pages, n,
+            loan.device_address, info.peer_pd.unwrap_or(0));
+        Some(Frames { bytes: info.length, device: loan.device_address, cpu: view.virtual_address })
+    }
+
+    /// The GPU reads the first 128 KiB of span 0 back into the DMA readback
+    /// and it is compared with PD53's CPU view of the same bytes. Display may
+    /// be drawing meanwhile, so a few differing words are expected; most must match.
+    fn read_check(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock) {
+        let Some(f) = self.frames else { return };
+        if f.bytes < SURF_BYTES as u64 { return; }
+        let src = Surface::packed(FRAME_VA, CHECK_W, CHECK_H, Format::Argb8888);
+        let out = Surface::packed(SYS_VA + (PUSH_BYTES + SURF_BYTES) as u64, CHECK_W, CHECK_H, Format::Argb8888);
+        self.words(PUSH_BYTES + SURF_BYTES, SURF_BYTES).fill(0xdead_beef);
+        let started = sex_pdx::get_ticks();
+        let ran = self.run(session, bar0, clock, |e, p| {
+            e.dst(p, &out);
+            e.src(p, &src);
+            e.blit(p, Rect::new(0, 0, CHECK_W as i32, CHECK_H as i32), 0, 0, Op::Copy, 255);
+        });
+        let ms = sex_pdx::get_ticks().saturating_sub(started);
+        if let Err(why) = ran {
+            log!("{} frames read ok=0 step={}", LABEL, why);
+            return;
+        }
+        let cpu = f.cpu as *const u32;
+        let (mut same, mut nonzero) = (0u32, 0u32);
+        let got = self.words(PUSH_BYTES + SURF_BYTES, SURF_BYTES);
+        for (i, g) in got.iter().enumerate() {
+            // SAFETY: the view covers f.bytes >= SURF_BYTES.
+            let c = unsafe { core::ptr::read_volatile(cpu.add(i)) };
+            if *g == c { same += 1; }
+            if c != 0 { nonzero += 1; }
+        }
+        let words = (SURF_BYTES / 4) as u32;
+        log!("{} frames read ok={} words={} same={} nonzero={} ms={}", LABEL, (same * 100 >= words * 99) as u8,
+            words, same, nonzero, ms);
+    }
+
     /// Takes Organza's messages from the service loop; true = answered.
-    pub(super) fn handle(&mut self, _session: &mut Session<'_, '_>, _bar0: &mut Bar0, _clock: &mut GuardClock, m: &PdxMessage) -> bool {
+    pub(super) fn handle(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, m: &PdxMessage) -> bool {
         match m.type_id {
-            wire::OP_FRAME | wire::OP_FORGET => {
-                // Display's frame spans and app pages arrive with the kernel
-                // pairing (scene region, frame view, region offers).
-                let _ = sex_pdx::pdx_reply(m.caller_pd, wire::BUSY);
+            wire::OP_FRAME => {
+                let answer = if m.caller_pd != sex_pdx::display_ready::DISPLAY_PD_ID { wire::BAD_PAGE }
+                    else { self.frame(session, bar0, clock, m.arg0) };
+                let _ = sex_pdx::pdx_reply(m.caller_pd, answer);
+                true
+            }
+            wire::OP_FORGET => {
+                if m.caller_pd == sex_pdx::display_ready::DISPLAY_PD_ID { self.forget(session, bar0, clock, m.arg0 as u32); }
+                let _ = sex_pdx::pdx_reply(m.caller_pd, 0);
                 true
             }
             _ => false,
+        }
+    }
+
+    /// PD53's read view of the scene page (kernel PR 1532: SCENE_SLOT), once.
+    fn scene_view(&mut self) -> Option<*const u8> {
+        use sex_pdx::{display_frames as df, memory_region as mr};
+        if self.scene == 0 {
+            self.scene = match sex_pdx::memory_region_view(df::SCENE_SLOT, 0, df::SCENE_BYTES, mr::QUERY_VIEW | mr::READ) {
+                Ok(v) if v.region_id == df::SCENE_REGION_ID && v.length >= df::SCENE_BYTES && v.virtual_address > 1 => v.virtual_address,
+                _ => 1,
+            };
+            log!("{} scene view={}", LABEL, (self.scene > 1) as u8);
+        }
+        (self.scene > 1).then_some(self.scene as *const u8)
+    }
+
+    /// One OP_FRAME: copy and check the scene page, lend new app pages,
+    /// copy every item into the named frame span, wait for the GPU.
+    fn frame(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, sequence: u64) -> u64 {
+        let started = tsc();
+        let Some(frames) = self.frames else { return wire::BUSY };
+        let Some(view) = self.scene_view() else { return wire::BUSY };
+        // SAFETY: PD53's own static, only touched here; the view is SCENE_BYTES long.
+        let page = unsafe {
+            let copy = &mut *core::ptr::addr_of_mut!(SCENE_COPY);
+            for (i, b) in copy.iter_mut().enumerate() { *b = core::ptr::read_volatile(view.add(i)); }
+            &*copy
+        };
+        let Some((w, h)) = wire::Page::frame_size(page) else { return wire::BAD_PAGE };
+        let Some(layout) = sex_pdx::display_frames::Layout::new(w as u64, h as u64, w as u64 * 4) else { return wire::BAD_PAGE };
+        if layout.total_bytes() > frames.bytes || (w * 4) % 64 != 0 { return wire::BAD_PAGE; }
+        let mut sources = [None; wire::MAX_SOURCES];
+        let mut items = [None; wire::MAX_ITEMS];
+        let Some(header) = wire::Page::decode(page, w, h, &mut sources, &mut items) else { return wire::BAD_PAGE };
+        if header.sequence != sequence { return wire::BAD_PAGE; }
+        self.frame_count += 1;
+        // Each source's bound address in the lane.
+        let mut at = [0u64; wire::MAX_SOURCES];
+        for (i, s) in sources.iter().enumerate() {
+            let Some(s) = s else { continue };
+            if s.kind != wire::SourceKind::AppPage || s.pitch % 64 != 0 { return wire::UNKNOWN_SOURCE; }
+            let bytes = (s.pitch as u64 * s.height as u64).div_ceil(PAGE) * PAGE;
+            match self.loan(session, bar0, clock, s.program, s.va, bytes) {
+                Some(va) => at[i] = va,
+                None => return wire::UNKNOWN_SOURCE,
+            }
+        }
+        let target = Surface { va: FRAME_VA + header.target as u64 * layout.span_bytes(), pitch: w * 4, width: w, height: h,
+            format: Format::Xrgb8888 };
+        let mut list = [Item::Fill { rect: Rect::new(0, 0, 0, 0), color: 0 }; wire::MAX_ITEMS];
+        let mut n = 0;
+        for it in items.iter().flatten() {
+            list[n] = if it.source == 0 {
+                Item::Fill { rect: it.dst, color: it.color }
+            } else {
+                let Some(s) = sources[it.source as usize - 1] else { return wire::UNKNOWN_SOURCE };
+                let src = Surface { va: at[it.source as usize - 1], pitch: s.pitch, width: s.width as u32, height: s.height as u32,
+                    format: Format::Xrgb8888 };
+                Item::Layer(Layer { src, from: Rect::new(it.sx, it.sy, it.dst.w, it.dst.h), x: it.dst.x, y: it.dst.y,
+                    op: it.op, alpha: it.alpha })
+            };
+            n += 1;
+        }
+        let clip = header.clip;
+        if let Err(why) = self.run(session, bar0, clock, |e, p| encode(e, p, &target, clip, &list[..n])) {
+            log!("{} frame ok=0 sequence={} step={}", LABEL, sequence, why);
+            return wire::GPU_LOST;
+        }
+        self.frame_cycles += tsc().saturating_sub(started);
+        if self.frame_count % 600 == 1 {
+            log!("{} frame ok=1 frames={} items={} sources={} avg_kcyc={} loans={}", LABEL, self.frame_count, n,
+                header.sources, self.frame_cycles / self.frame_count / 1000, self.loans.iter().flatten().count());
+        }
+        sequence
+    }
+
+    /// The lane address of `program`'s offered page at `offer_va`: an
+    /// existing loan, or a new one taken in SELF_STEP parts and bound.
+    fn loan(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+        program: u32, offer_va: u64, bytes: u64) -> Option<u64> {
+        use sex_pdx::dma_lend;
+        let now = self.frame_count;
+        if let Some(k) = self.loans.iter().position(|l| l.is_some_and(|l| l.program == program && l.offer_va == offer_va && l.bytes >= bytes)) {
+            if let Some(l) = self.loans[k].as_mut() { l.used = now; }
+            return Some(LOAN_VA + k as u64 * LOAN_VA_STEP);
+        }
+        if bytes == 0 || bytes > LOAN_STEPS as u64 * dma_lend::SELF_STEP || bytes > LOAN_VA_STEP { return None; }
+        // A free slot, else the least recently used one not in this frame.
+        let k = match self.loans.iter().position(|l| l.is_none()) {
+            Some(k) => k,
+            None => {
+                let k = (0..LOANS).filter(|&k| self.loans[k].is_some_and(|l| l.used != now))
+                    .min_by_key(|&k| self.loans[k].map_or(0, |l| l.used))?;
+                self.drop_loan(session, bar0, clock, k);
+                k
+            }
+        };
+        let va = LOAN_VA + k as u64 * LOAN_VA_STEP;
+        let mut loan = Loan { program, offer_va, bytes, parts: [(0, 0); LOAN_STEPS], used: now };
+        let mut records = [bind(0, 0, 0); LOAN_STEPS];
+        let (mut done, mut n) = (0u64, 0usize);
+        while done < bytes {
+            let step = (bytes - done).min(dma_lend::SELF_STEP).min(self.lane.max_pin_pages() * PAGE);
+            let lent = match dma_lend::lend_self(program, offer_va + done, step, dma_lend::DEVICE_READ) {
+                Ok(l) => l,
+                Err(status) => {
+                    log!("{} loan refused program={} va={:#x} at={} bytes={} status={:#x}", LABEL, program, offer_va, done, step, status);
+                    self.undo(&loan, n);
+                    return None;
+                }
+            };
+            let Some(object) = self.lane.pin_device(lent.device_address, step / PAGE).filter(|_| n < LOAN_STEPS) else {
+                let _ = dma_lend::give_back(lent.device_address);
+                log!("{} loan stopped step=pin program={} bytes={}", LABEL, program, step);
+                self.undo(&loan, n);
+                return None;
+            };
+            loan.parts[n] = (lent.device_address, object);
+            records[n] = bind(va + done, object, step);
+            n += 1;
+            done += step;
+        }
+        let ok = self.lane.submit_internal(session, bar0, clock, self.bind, &records[..n])
+            .is_some_and(|p| self.lane.wait_internal(session, bar0, clock, self.bind, p, WAIT_MS));
+        if !ok {
+            log!("{} loan stopped step=bind program={}", LABEL, program);
+            self.undo(&loan, n);
+            return None;
+        }
+        log!("{} loan program={} va={:#x} bytes={} parts={} slot={}", LABEL, program, offer_va, bytes, n, k);
+        self.loans[k] = Some(loan);
+        Some(va)
+    }
+
+    /// Unpins and gives back the first `n` parts of a loan that was never bound.
+    fn undo(&mut self, loan: &Loan, n: usize) {
+        for &(device, object) in &loan.parts[..n] {
+            self.lane.unpin_device(object);
+            let _ = sex_pdx::dma_lend::give_back(device);
+        }
+    }
+
+    /// Unbinds slot `k`, then unpins and gives back its parts.
+    fn drop_loan(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, k: usize) {
+        let Some(loan) = self.loans[k].take() else { return };
+        let va = LOAN_VA + k as u64 * LOAN_VA_STEP;
+        let mut records = [bind(0, 0, 0); LOAN_STEPS];
+        let (mut done, mut n) = (0u64, 0usize);
+        while n < LOAN_STEPS && loan.parts[n].1 != 0 {
+            let step = (loan.bytes - done).min(sex_pdx::dma_lend::SELF_STEP).min(self.lane.max_pin_pages() * PAGE);
+            records[n] = ring::Record { op: ring::OP_UNBIND, flags: 0, w: [va + done, 0, 0, step, 0, 0, 0] };
+            done += step;
+            n += 1;
+        }
+        let ok = self.lane.submit_internal(session, bar0, clock, self.bind, &records[..n])
+            .is_some_and(|p| self.lane.wait_internal(session, bar0, clock, self.bind, p, WAIT_MS));
+        if !ok {
+            // Still bound: keep the pages lent rather than let the GPU read freed memory.
+            log!("{} loan stuck program={} slot={}", LABEL, loan.program, k);
+            return;
+        }
+        self.undo(&loan, n);
+    }
+
+    /// Display: `program`'s window is gone. Its loans end before Display acks the exit.
+    fn forget(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, program: u32) {
+        for k in 0..LOANS {
+            if self.loans[k].is_some_and(|l| l.program == program) { self.drop_loan(session, bar0, clock, k); }
         }
     }
 
