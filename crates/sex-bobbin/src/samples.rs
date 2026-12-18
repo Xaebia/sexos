@@ -768,6 +768,101 @@ pub fn atomics() -> Vec<u32> {
 /// The stage V4 kernels with their inputs and expected outputs, shared by Satin's
 /// simulator tests and `run bobbinsuite` on the RTX 3070. Float references need
 /// rounding and transcendental functions, which `core` lacks: the caller passes them.
+/// `layout(binding = n) buffer { T data[]; }` with any element type and stride.
+fn typed_buffer(c: &mut Common, binding: u32, elem: u32, stride: u32) -> u32 {
+    let rta = c.b.ty(op::TYPE_RUNTIME_ARRAY, &[elem]);
+    c.b.deco(op::DECORATE, &[rta, deco::ARRAY_STRIDE, stride]);
+    let st = c.b.ty(op::TYPE_STRUCT, &[rta]);
+    c.b.deco(op::DECORATE, &[st, deco::BLOCK]);
+    c.b.deco(op::MEMBER_DECORATE, &[st, 0, deco::OFFSET, 0]);
+    let ptr = c.b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, st]);
+    let var = c.b.id();
+    c.b.global(op::VARIABLE, &[ptr, var, storage::STORAGE_BUFFER]);
+    c.b.deco(op::DECORATE, &[var, deco::DESCRIPTOR_SET, 0]);
+    c.b.deco(op::DECORATE, &[var, deco::BINDING, binding]);
+    var
+}
+
+/// 8- and 16-bit integers, as llama.cpp's quantized blocks use them
+/// (GL_EXT_shader_8bit_storage / 16bit_storage), 64 threads:
+/// ```glsl
+/// buffer { uint8_t q[]; }; buffer { uint16_t h[]; }; buffer { int8_t s[]; };
+/// buffer { uint o[]; }; buffer { uint8_t o8[]; }; buffer { uint16_t o16[]; };
+/// uint8_t x = q[i]; int8_t y = s[i]; uint16_t z = h[i];
+/// o[9i..] = { x & 15, x >> 4, int(y), uint(z), uint(uint8_t(x + 200)),
+///             int(-y), int(int16_t(y) + int16_t(-300)), uint(uint8_t(uint(x) * 37 + uint(z))),
+///             y < 0 ? 1 : 0 };
+/// o8[i] = x * 3;  o16[i] = uint16_t(uint(z) * 3 + 1);
+/// ```
+pub fn narrow_ints() -> Vec<u32> {
+    let mut c = common(64);
+    let (uint, boolean) = (c.uint, c.boolean);
+    let u8t = c.b.ty(op::TYPE_INT, &[8, 0]);
+    let i8t = c.b.ty(op::TYPE_INT, &[8, 1]);
+    let u16t = c.b.ty(op::TYPE_INT, &[16, 0]);
+    let i16t = c.b.ty(op::TYPE_INT, &[16, 1]);
+    let i32t = c.b.ty(op::TYPE_INT, &[32, 1]);
+    let bq = typed_buffer(&mut c, 0, u8t, 1);
+    let bh = typed_buffer(&mut c, 1, u16t, 2);
+    let bs = typed_buffer(&mut c, 2, i8t, 1);
+    let bo = buffer(&mut c, 3, false);
+    let bo8 = typed_buffer(&mut c, 4, u8t, 1);
+    let bo16 = typed_buffer(&mut c, 5, u16t, 2);
+    let p8 = c.b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, u8t]);
+    let pi8 = c.b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, i8t]);
+    let p16 = c.b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, u16t]);
+    let k = |c: &mut Common, t: u32, v: u32| c.b.constant(t, v);
+    let (k15, k4, k9, k37, k1, k3u) = (k(&mut c, uint, 15), k(&mut c, uint, 4), k(&mut c, uint, 9), k(&mut c, uint, 37), k(&mut c, uint, 1), k(&mut c, uint, 3));
+    let (k200, k3) = (k(&mut c, u8t, 200), k(&mut c, u8t, 3));
+    let km300 = k(&mut c, i16t, (-300i32) as u32);
+    let k0i8 = k(&mut c, i8t, 0);
+    let kj: Vec<u32> = (0..9).map(|j| k(&mut c, uint, j)).collect();
+    let k0 = c.c0;
+    begin(&mut c);
+    let i = gid_x(&mut c);
+    let ld = |c: &mut Common, ptr: u32, buf: u32, ty: u32| {
+        let p = c.b.val(op::ACCESS_CHAIN, ptr, &[buf, k0, i]);
+        c.b.val(op::LOAD, ty, &[p])
+    };
+    let x = ld(&mut c, p8, bq, u8t);
+    let y = ld(&mut c, pi8, bs, i8t);
+    let z = ld(&mut c, p16, bh, u16t);
+    let v = |c: &mut Common, o: u16, t: u32, a: &[u32]| c.b.val(o, t, a);
+    let xu = v(&mut c, op::U_CONVERT, uint, &[x]);
+    let o0 = v(&mut c, op::BITWISE_AND, uint, &[xu, k15]);
+    let o1 = v(&mut c, op::SHIFT_RIGHT_LOGICAL, uint, &[xu, k4]);
+    let o2 = v(&mut c, op::S_CONVERT, i32t, &[y]);
+    let o3 = v(&mut c, op::U_CONVERT, uint, &[z]);
+    let w = v(&mut c, op::I_ADD, u8t, &[x, k200]);
+    let o4 = v(&mut c, op::U_CONVERT, uint, &[w]);
+    let ny = v(&mut c, op::S_NEGATE, i8t, &[y]);
+    let o5 = v(&mut c, op::S_CONVERT, i32t, &[ny]);
+    let y16 = v(&mut c, op::S_CONVERT, i16t, &[y]);
+    let s16 = v(&mut c, op::I_ADD, i16t, &[y16, km300]);
+    let o6 = v(&mut c, op::S_CONVERT, i32t, &[s16]);
+    let t = v(&mut c, op::I_MUL, uint, &[xu, k37]);
+    let t = v(&mut c, op::I_ADD, uint, &[t, o3]);
+    let t8 = v(&mut c, op::U_CONVERT, u8t, &[t]);
+    let o7 = v(&mut c, op::U_CONVERT, uint, &[t8]);
+    let neg = v(&mut c, op::S_LESS_THAN, boolean, &[y, k0i8]);
+    let o8 = v(&mut c, op::SELECT, uint, &[neg, k1, k0]);
+    let base = v(&mut c, op::I_MUL, uint, &[i, k9]);
+    for (j, o) in [o0, o1, o2, o3, o4, o5, o6, o7, o8].into_iter().enumerate() {
+        let at = v(&mut c, op::I_ADD, uint, &[base, kj[j]]);
+        let p = elem(&mut c, bo, at, false);
+        c.b.code(op::STORE, &[p, o]);
+    }
+    let m = v(&mut c, op::I_MUL, u8t, &[x, k3]);
+    let p = c.b.val(op::ACCESS_CHAIN, p8, &[bo8, k0, i]);
+    c.b.code(op::STORE, &[p, m]);
+    let h = v(&mut c, op::I_MUL, uint, &[o3, k3u]);
+    let h = v(&mut c, op::I_ADD, uint, &[h, k1]);
+    let h16 = v(&mut c, op::U_CONVERT, u16t, &[h]);
+    let p = c.b.val(op::ACCESS_CHAIN, p16, &[bo16, k0, i]);
+    c.b.code(op::STORE, &[p, h16]);
+    end(c)
+}
+
 pub mod lang {
     use alloc::vec;
     use alloc::vec::Vec;
@@ -793,7 +888,7 @@ pub mod lang {
     pub struct Case {
         pub name: &'static str,
         pub spirv: Vec<u32>,
-        /// Initial contents of bindings 0, 1, 2. One workgroup of 64 threads.
+        /// Initial contents of each binding, from 0. One workgroup of 64 threads.
         pub buffers: Vec<Vec<u32>>,
         /// (binding, want, tolerance per word).
         pub checks: Vec<(usize, Vec<u32>, Vec<f32>)>,
@@ -1005,6 +1100,35 @@ pub mod lang {
             spirv: super::atomics(),
             buffers: vec![a, b, vec![0; 128]],
             checks: vec![(0, wa, vec![EXACT; 16]), (2, wo, vec![EXACT; 128])],
+        });
+        // 8- and 16-bit integers.
+        let bytes = |f: &dyn Fn(u32) -> u8| -> Vec<u32> { (0..16u32).map(|w| u32::from_le_bytes([f(4 * w), f(4 * w + 1), f(4 * w + 2), f(4 * w + 3)])).collect() };
+        let qf = |i: u32| (i * 73 + 5) as u8;
+        let sf = |i: u32| (i as i32 * 9 - 290) as i8;
+        let hf = |i: u32| (i * 1031 + 7) as u16;
+        let halves = |f: &dyn Fn(u32) -> u16| -> Vec<u32> { (0..32u32).map(|w| f(2 * w) as u32 | (f(2 * w + 1) as u32) << 16).collect() };
+        let mut want = Vec::new();
+        for i in 0..64u32 {
+            let (x, y, z) = (qf(i), sf(i), hf(i));
+            want.extend([
+                x as u32 & 15,
+                x as u32 >> 4,
+                y as i32 as u32,
+                z as u32,
+                x.wrapping_add(200) as u32,
+                y.wrapping_neg() as i32 as u32,
+                (y as i16).wrapping_add(-300) as i32 as u32,
+                (x as u32 * 37 + z as u32) as u8 as u32,
+                (y < 0) as u32,
+            ]);
+        }
+        let w8 = bytes(&|i| qf(i).wrapping_mul(3));
+        let w16 = halves(&|i| (hf(i) as u32 * 3 + 1) as u16);
+        out.push(Case {
+            name: "lang_narrow_ints",
+            spirv: super::narrow_ints(),
+            buffers: vec![bytes(&qf), halves(&hf), bytes(&|i| sf(i) as u8), vec![0; 64 * 9], vec![0; 16], vec![0; 32]],
+            checks: vec![(3, want, vec![EXACT; 64 * 9]), (4, w8, vec![EXACT; 16]), (5, w16, vec![EXACT; 32])],
         });
         out
     }

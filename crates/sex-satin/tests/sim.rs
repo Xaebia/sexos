@@ -732,9 +732,10 @@ impl Gpu {
                 }
                 (_, 0x381) | (_, 0x386) => {
                     assert!(bit(72), "64-bit address");
-                    let half = f(73, 3) == 2;
-                    let words = match f(73, 3) {
-                        2 | 4 => 1,
+                    let size = f(73, 3);
+                    let half = size < 4;
+                    let words = match size {
+                        0..=4 => 1,
                         6 if opc == 0x381 => 4,
                         m => panic!("memory size {m}"),
                     };
@@ -743,15 +744,22 @@ impl Gpu {
                     let off = ((f(40, 24) as i64) << 40 >> 40) as i64;
                     let va = (addr as i64 + off) as u64;
                     if half {
-                        // LDG/STG.U16: two bytes, zero-extended on load.
-                        assert!(va % 2 == 0, "16-bit access at {va:#x} not aligned");
+                        // .U8 .S8 .U16 .S16: one or two bytes, zero- or sign-extended on load.
+                        let n = if size < 2 { 1 } else { 2 };
+                        assert!(va % n == 0, "{n}-byte access at {va:#x} not aligned");
+                        assert!(opc == 0x381 || size % 2 == 0, "signed store size {size}");
                         let i = self.at(va);
                         if opc == 0x381 {
-                            let v = u16::from_le_bytes([self.mem[i], self.mem[i + 1]]) as u32;
+                            let v = match size {
+                                0 => self.mem[i] as u32,
+                                1 => self.mem[i] as i8 as i32 as u32,
+                                2 => u16::from_le_bytes([self.mem[i], self.mem[i + 1]]) as u32,
+                                _ => i16::from_le_bytes([self.mem[i], self.mem[i + 1]]) as i32 as u32,
+                            };
                             set(&mut r, d, v);
                         } else {
-                            let v = (reg(&r, f(32, 8)) as u16).to_le_bytes();
-                            self.mem[i..i + 2].copy_from_slice(&v);
+                            let v = reg(&r, f(32, 8)).to_le_bytes();
+                            self.mem[i..i + n as usize].copy_from_slice(&v[..n as usize]);
                         }
                     } else if opc == 0x381 {
                         assert!(va % (4 * words) == 0, "LDG at {va:#x} not aligned to its size");

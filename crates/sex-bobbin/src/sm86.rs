@@ -100,8 +100,13 @@ impl Mufu {
 /// Memory access width for LDG/STG.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mem {
+    /// 8 bits, zero- or sign-extended on load (`.U8`, `.S8`; ptxas 13.5 field values).
+    U8 = 0,
+    S8 = 1,
     /// 16 bits, zero-extended on load (`.U16`; half floats).
     U16 = 2,
+    /// 16 bits, sign-extended on load.
+    S16 = 3,
     B32 = 4,
     B64 = 5,
     B128 = 6,
@@ -110,7 +115,7 @@ pub enum Mem {
 impl Mem {
     pub fn words(self) -> u8 {
         match self {
-            Mem::U16 | Mem::B32 => 1,
+            Mem::U8 | Mem::S8 | Mem::U16 | Mem::S16 | Mem::B32 => 1,
             Mem::B64 => 2,
             Mem::B128 => 4,
         }
@@ -1182,7 +1187,10 @@ fn pred(p: u8) -> String {
 
 fn mem_suffix(m: Mem) -> &'static str {
     match m {
+        Mem::U8 => ".U8",
+        Mem::S8 => ".S8",
         Mem::U16 => ".U16",
+        Mem::S16 => ".S16",
         Mem::B32 => "",
         Mem::B64 => ".64",
         Mem::B128 => ".128",
