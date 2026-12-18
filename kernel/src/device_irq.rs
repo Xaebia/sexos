@@ -27,7 +27,6 @@
 //! write; that is the same trust a DMA-capable driver already has before the IOMMU.
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use sex_pdx::device::{Lease, Mode, MAX_LEASES, MAX_LINES, MAX_VECTORS_PER_SERVICE, ERR_NONE, OP_BIND, OP_LINE_BIND, OP_LINE_MASK, OP_LIST, OP_MASK, OP_POWER, OP_STEER, OP_TAKE, OP_UNMASK, STEER_HERE, LINE_ACTIVE_LOW, LINE_EDGE};
-use x86_64::structures::idt::InterruptStackFrame;
 
 pub const FIRST_VECTOR: u8 = 0x50;
 pub const VECTORS: usize = 64;
@@ -553,8 +552,10 @@ fn fire(index: usize) {
 macro_rules! handlers {
     ($($n:literal)*) => {
         /// One entry per vector: an interrupt handler cannot ask which vector it is.
-        pub static HANDLERS: [extern "x86-interrupt" fn(InterruptStackFrame); VECTORS] = [$({
-            extern "x86-interrupt" fn h(_frame: InterruptStackFrame) { fire($n) }
+        pub static HANDLERS: [unsafe extern "C" fn(); VECTORS] = [$({
+            #[export_name = concat!("sex_device_irq_", $n)]
+            extern "C" fn body() { fire($n) }
+            crate::interrupts::switching_stub!(h, concat!("sex_device_irq_", $n), "push 0");
             h
         }),*];
     };

@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 /// Runtime gate used by naked interrupt/syscall assembly paths.
 /// 1 => rdpkru/wrpkru instructions are valid on this CPU.
-#[unsafe(no_mangle)]
+#[unsafe(export_name = "sex_k_pku_enabled")]
 pub static PKU_ENABLED: AtomicU8 = AtomicU8::new(0);
 
 /// Checks if the CPU supports Memory Protection Keys (PKU).

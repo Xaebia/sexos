@@ -28,6 +28,9 @@ PINS = (
     ('timed', 'apps/spindle/src/main.rs', '987c864d61935027077605b6c730bb42d755b9cf2b039b897f7d7d420cad9d35'),  # megawave 6 P14: one dispatch line for update status; the timed wait loop is unchanged, 2026-12-18, 2026-12-18
     ('observer', 'crates/sex-pdx/src/crash_log.rs', '472a2d7eeece0de5188e53a9bd6f631a194c03cda87bf086d17d9577560530d2'),  # pure additive no_std crash telemetry redaction and bundle formatting; no syscalls or wait shapes changed, 2026-12-18
     ('observer', 'kernel/src/app_resources.rs', '7bb3af4a27fd79c13156ba7c3d9a925c29f053fc0eab91dbf5d81548b9c05e4b'),  # Lazy program memory: lazy() takes the APPS lock once per RESERVE/DECOMMIT call from the calling run only, does no wait and no IPC; first touch reuses stack_fault., 2026-12-19
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:be9d66486280b3129c73b901c51594d8408bfb55683adfa344e16719d44d5112'),  # Entry code only: the nine compiler-made interrupt entries now use the same switching stub as the timer; no handler body, wait or timer path changed. Reviewed by the kernel thread 2026-12-18 23:24Z., 2026-12-18
+
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:5dffc22c97f0ccc89c124c194350c8a69568a6bf9d47546e748e34bc7c466bf2'),  # Entry code only: the nine compiler-made interrupt entries now use the same switching stub as the timer; no handler body, wait or timer path changed., 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
