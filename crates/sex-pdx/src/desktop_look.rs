@@ -12,10 +12,10 @@
 //! through `sex_theme`, so the bar, window chrome, menus and desktop cards
 //! repaint to match them.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
-/// Shell -> Display. arg0 = wallpaper index, arg1 = night light level,
-/// arg2 = theme word (`theme_word`), or 0 to keep the theme as it is.
+/// Shell -> Display. arg0 = wallpaper index, arg1 = night light level (with
+/// [`NIGHT_SCHEDULED`] for evenings only), arg2 = theme word (`theme_word`), or 0 to keep the theme as it is.
 /// SETTINGS_CURRENT may accompany the theme word once Shell has read settings.
 pub const OP_DESKTOP_LOOK: u64 = 0x2DA;
 
@@ -70,8 +70,25 @@ pub const MARK_WALLPAPER: u8 = 0;
 /// Night light off, low, medium, high.
 pub const NIGHT_LEVELS: u8 = 4;
 
+/// In arg1 beside the level: the level applies in the evening and night only
+/// ([`scheduled_level`]), by the bar clock's local time.
+pub const NIGHT_SCHEDULED: u64 = 1 << 8;
+/// Evening warm-up starts, full warmth from, morning cool-down starts, off from
+/// (minutes after local midnight).
+pub const DUSK_START: u16 = 19 * 60;
+pub const DUSK_END: u16 = 20 * 60;
+pub const DAWN_START: u16 = 6 * 60;
+pub const DAWN_END: u16 = 7 * 60;
+/// No local time known yet.
+const NO_MINUTE: u16 = u16::MAX;
+
 static WALLPAPER: AtomicU8 = AtomicU8::new(0);
+/// The level in effect (what pixels are warmed by).
 static NIGHT: AtomicU8 = AtomicU8::new(0);
+/// The level the person chose, and whether it follows the evening schedule.
+static CHOSEN: AtomicU8 = AtomicU8::new(0);
+static SCHEDULED: AtomicBool = AtomicBool::new(false);
+static MINUTE: AtomicU16 = AtomicU16::new(NO_MINUTE);
 static PUBLISHED_NIGHT: AtomicU8 = AtomicU8::new(0);
 /// The theme Display paints with, as a theme word; it starts at the settings'
 /// defaults (light, SexOS pink), which is what the Shell holds before it has
@@ -81,18 +98,54 @@ static THEME: AtomicU32 = AtomicU32::new(theme_word(0, DEFAULT_ACCENT) as u32);
 static REDUCE: AtomicBool = AtomicBool::new(false);
 
 /// Takes a new look; false (and no change) when either value is out of range.
+/// `night` is the level, with [`NIGHT_SCHEDULED`] for evenings only.
 pub fn set(wallpaper: u64, night: u64) -> bool {
-    if wallpaper >= WALLPAPERS.len() as u64 || night >= NIGHT_LEVELS as u64 { return false; }
+    let level = night & !NIGHT_SCHEDULED;
+    if wallpaper >= WALLPAPERS.len() as u64 || level >= NIGHT_LEVELS as u64 { return false; }
     WALLPAPER.store(wallpaper as u8, Ordering::Relaxed);
-    NIGHT.store(night as u8, Ordering::Relaxed);
+    CHOSEN.store(level as u8, Ordering::Relaxed);
+    SCHEDULED.store(night & NIGHT_SCHEDULED != 0, Ordering::Relaxed);
+    settle();
     true
 }
+
+/// The level in effect for `chosen` at `minute` after local midnight under the
+/// evening schedule: off by day, rising a step at a time over the dusk hour,
+/// `chosen` through the night, falling over the dawn hour.
+pub const fn scheduled_level(chosen: u8, minute: u16) -> u8 {
+    let c = chosen as u32;
+    let m = (minute % 1440) as u32;
+    let (ds, de, ws, we) = (DUSK_START as u32, DUSK_END as u32, DAWN_START as u32, DAWN_END as u32);
+    if m >= de || m < ws { chosen }
+    else if m >= ds { ((c * (m - ds + 1)).div_ceil(de - ds)) as u8 }
+    else if m < we { ((c * (we - m)).div_ceil(we - ws)) as u8 }
+    else { 0 }
+}
+
+/// Display tells the local time (minutes after midnight) each time the bar clock
+/// moves; true when the level in effect changed, so the whole frame is warmed anew.
+pub fn at_local_minute(minute: u16) -> bool {
+    MINUTE.store(minute % 1440, Ordering::Relaxed);
+    let before = NIGHT.load(Ordering::Relaxed);
+    settle();
+    NIGHT.load(Ordering::Relaxed) != before
+}
+
+fn settle() {
+    let chosen = CHOSEN.load(Ordering::Relaxed);
+    let level = if !SCHEDULED.load(Ordering::Relaxed) { chosen } else {
+        match MINUTE.load(Ordering::Relaxed) { NO_MINUTE => 0, m => scheduled_level(chosen, m) }
+    };
+    NIGHT.store(level, Ordering::Relaxed);
+}
+/// True when the night light follows the evening schedule.
+pub fn night_scheduled() -> bool { SCHEDULED.load(Ordering::Relaxed) }
 /// Takes a whole `OP_DESKTOP_LOOK`: false (and no change at all) when any of
 /// the three is out of range or the theme word has unknown bits.
 pub fn set_look(wallpaper: u64, night: u64, theme: u64) -> bool {
     let word = theme;
     let Ok(theme) = decode_theme(word) else { return false };
-    if wallpaper >= WALLPAPERS.len() as u64 || night >= NIGHT_LEVELS as u64 { return false; }
+    if wallpaper >= WALLPAPERS.len() as u64 || night & !NIGHT_SCHEDULED >= NIGHT_LEVELS as u64 { return false; }
     if let Some((mode, accent)) = theme {
         THEME.store(theme_word(mode, accent) as u32, Ordering::Relaxed);
         REDUCE.store(reduces_transparency(word), Ordering::Relaxed);
@@ -108,6 +161,7 @@ pub fn reduce_transparency() -> bool { REDUCE.load(Ordering::Relaxed) }
 /// The receipt name of a theme mode.
 pub fn theme_name(mode: u8) -> &'static str { THEME_NAMES.get(mode as usize).copied().unwrap_or("light") }
 pub fn wallpaper_index() -> u8 { WALLPAPER.load(Ordering::Relaxed) }
+/// The level in effect now (the schedule applied).
 pub fn night_level() -> u8 { NIGHT.load(Ordering::Relaxed) }
 /// True once after the night light level changes, for the publisher: the
 /// frame on screen was warmed by the old level, so all of it is written again.
