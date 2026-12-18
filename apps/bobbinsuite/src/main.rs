@@ -285,6 +285,24 @@ fn cases() -> Vec<Case> {
         v.push(Case { name: c.name, built: None, spirv: c.spirv, buffers: c.buffers, push: vec![], groups: [1, 1, 1],
             out: (0, 0), want: Want::Lang(c.checks) });
     }
+    // half_math: f16 loads, HADD2/HMUL2/HFMA2, -q stored as f16, float(q) + float(x - y) * 0.5.
+    let h = sex_bobbin::tensor::f32_to_f16;
+    let hf = sex_bobbin::tensor::f16_to_f32;
+    let hx: Vec<u16> = (0..256).map(|i| h((i as f32 - 100.0) * 0.125)).collect();
+    let hy: Vec<u16> = (0..256).map(|i| h(1.5 - (i % 17) as f32 * 0.25)).collect();
+    let pack = |v: &[u16]| -> Vec<u32> { v.chunks(2).map(|c| c[0] as u32 | (c[1] as u32) << 16).collect() };
+    let want: Vec<u32> = (0..256).map(|i| {
+        if i >= 200 { return 0xdead_beef; }
+        let (x, y) = (hf(hx[i]), hf(hy[i]));
+        let s = hf(h(x + y));
+        let p = hf(h(s * x));
+        let q = hf(h(p * y + s)); // exact in f32 for these inputs, so one rounding
+        let d = hf(h(x - y));
+        (q + d * 0.5).to_bits()
+    }).collect();
+    v.push(Case { name: "half_math", built: None, spirv: s::half_math(),
+        buffers: vec![pack(&hx), pack(&hy), vec![0xdead_beef; 128], vec![0xdead_beef; 256]],
+        push: vec![200], groups: [4, 1, 1], out: (3, 0), want: Want::Exact(want) });
     v
 }
 

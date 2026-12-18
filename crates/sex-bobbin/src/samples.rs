@@ -1009,3 +1009,68 @@ pub mod lang {
         out
     }
 }
+
+/// Half floats (`GL_EXT_shader_explicit_arithmetic_types_float16` + 16-bit storage):
+/// ```glsl
+/// layout(local_size_x = 64) in;
+/// layout(binding = 0) buffer A { float16_t a[]; }; // and B, O (halves)
+/// layout(binding = 3) buffer F { float f[]; };
+/// layout(push_constant) uniform P { uint n; };
+/// void main() {
+///     uint i = gl_GlobalInvocationID.x; if (i >= n) return;
+///     float16_t x = a[i], y = b[i];
+///     float16_t s = x + y, p = s * x, q = fma(p, y, s);
+///     o[i] = -q;
+///     f[i] = float(q) + float(x - y) * float16_t(0.5);   // the product in f32
+/// }
+/// ```
+pub fn half_math() -> Vec<u32> {
+    let mut c = common(64);
+    c.b.head(op::CAPABILITY, &[9]); // Float16
+    c.b.head(op::CAPABILITY, &[4433]); // StorageBuffer16BitAccess
+    let half = c.b.ty(op::TYPE_FLOAT, &[16]);
+    let ptr_sb_h = c.b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, half]);
+    let hbuf = |c: &mut Common, binding: u32| -> u32 {
+        let rta = c.b.ty(op::TYPE_RUNTIME_ARRAY, &[half]);
+        c.b.deco(op::DECORATE, &[rta, deco::ARRAY_STRIDE, 2]);
+        let st = c.b.ty(op::TYPE_STRUCT, &[rta]);
+        c.b.deco(op::DECORATE, &[st, deco::BLOCK]);
+        c.b.deco(op::MEMBER_DECORATE, &[st, 0, deco::OFFSET, 0]);
+        let ptr = c.b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, st]);
+        let var = c.b.id();
+        c.b.global(op::VARIABLE, &[ptr, var, storage::STORAGE_BUFFER]);
+        c.b.deco(op::DECORATE, &[var, deco::DESCRIPTOR_SET, 0]);
+        c.b.deco(op::DECORATE, &[var, deco::BINDING, binding]);
+        var
+    };
+    let a = hbuf(&mut c, 0);
+    let b = hbuf(&mut c, 1);
+    let o = hbuf(&mut c, 2);
+    let f = buffer(&mut c, 3, true);
+    let uint = c.uint;
+    let pc = push_block(&mut c, &[uint]);
+    let half_k = c.b.constant(half, 0x3800); // 0.5
+    begin(&mut c);
+    let i = gid_x(&mut c);
+    guard(&mut c, pc, 0, i);
+    let (float, c0, glsl) = (c.float, c.c0, c.glsl);
+    let pa = c.b.val(op::ACCESS_CHAIN, ptr_sb_h, &[a, c0, i]);
+    let x = c.b.val(op::LOAD, half, &[pa]);
+    let pb = c.b.val(op::ACCESS_CHAIN, ptr_sb_h, &[b, c0, i]);
+    let y = c.b.val(op::LOAD, half, &[pb]);
+    let s = c.b.val(op::F_ADD, half, &[x, y]);
+    let p = c.b.val(op::F_MUL, half, &[s, x]);
+    let q = c.b.val(op::EXT_INST, half, &[glsl, GLSL_FMA, p, y, s]);
+    let nq = c.b.val(op::F_NEGATE, half, &[q]);
+    let po = c.b.val(op::ACCESS_CHAIN, ptr_sb_h, &[o, c0, i]);
+    c.b.code(op::STORE, &[po, nq]);
+    let d = c.b.val(op::F_SUB, half, &[x, y]);
+    let qf = c.b.val(op::F_CONVERT, float, &[q]);
+    let df = c.b.val(op::F_CONVERT, float, &[d]);
+    let kf = c.b.val(op::F_CONVERT, float, &[half_k]);
+    let m = c.b.val(op::F_MUL, float, &[df, kf]);
+    let r = c.b.val(op::F_ADD, float, &[qf, m]);
+    let pf = elem(&mut c, f, i, true);
+    c.b.code(op::STORE, &[pf, r]);
+    end(c)
+}

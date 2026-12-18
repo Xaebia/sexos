@@ -385,3 +385,16 @@ fn shader_language_encodings_reach_the_oracle() {
         std::fs::write(format!("{dir}/lang_encodings.sass"), sm86::listing(&code)).unwrap();
     }
 }
+
+/// Half floats: 16-bit loads/stores, HADD2/HMUL2/HFMA2 on low halves, conversions both
+/// ways; scheduled safely and saved for the nvdisasm oracle.
+#[test]
+fn half_math_compiles_and_goes_to_the_oracle() {
+    let k = compile(&sex_bobbin::samples::half_math()).unwrap();
+    let count = |f: fn(&sm86::Op) -> bool| k.code.iter().filter(|i| f(&i.op)).count();
+    assert_eq!(count(|o| matches!(o, sm86::Op::Ldg { mem: sm86::Mem::U16, .. })), 2);
+    assert_eq!(count(|o| matches!(o, sm86::Op::Stg { mem: sm86::Mem::U16, .. })), 1);
+    assert_eq!(count(|o| matches!(o, sm86::Op::Hop2 { .. })), 4);
+    sex_bobbin::sched::verify(&k.code).unwrap();
+    save("half_math", &k);
+}
