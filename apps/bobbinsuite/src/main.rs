@@ -478,8 +478,16 @@ pub extern "C" fn _start() -> ! {
     // The local-memory area: a second loan, pinned and bound at LOCAL_AREA_VA. If any
     // step is refused the suite still runs, and local-memory kernels are skipped.
     let local_area = (|| -> Result<u64, &'static str> {
-        let m = sex_pdx::program_memory::grow(LOCAL_AREA_PAGES).map_err(|_| "grow")?;
-        if m.pages < LOCAL_AREA_PAGES { return Err("grow_short"); }
+        // One grow call grants at most MAX_PAGES_PER_CALL (256) pages; the window's
+        // pages follow each other, so the last call's end closes the whole area.
+        let mut left = LOCAL_AREA_PAGES;
+        let mut m = None;
+        while left > 0 {
+            let n = left.min(sex_pdx::program_memory::MAX_PAGES_PER_CALL);
+            m = Some(sex_pdx::program_memory::grow(n).map_err(|_| "grow")?);
+            left -= n;
+        }
+        let m = m.ok_or("grow")?;
         let at = m.end() - LOCAL_AREA_BYTES;
         sex_pdx::dma_lend::offer_to(GPU_PD, at, LOCAL_AREA_BYTES, access).map_err(|_| "offer")?;
         let obj = call(v3::Call::MemPin { epoch, address: at, pages: LOCAL_AREA_PAGES })?;
