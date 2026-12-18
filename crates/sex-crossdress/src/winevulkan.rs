@@ -78,17 +78,42 @@ pub struct DxvkFrameTelemetry {
     pub max_frame_us: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct DxvkPacer {
     pub telemetry: DxvkFrameTelemetry,
+    pub target_frame_us: u64,
     last_present_us: u64,
     next_deadline_us: u64,
     total_frame_us: u64,
     last_mode: u32,
 }
 
+impl Default for DxvkPacer {
+    fn default() -> Self {
+        Self {
+            telemetry: DxvkFrameTelemetry::default(),
+            target_frame_us: TARGET_FRAME_US,
+            last_present_us: 0,
+            next_deadline_us: 0,
+            total_frame_us: 0,
+            last_mode: 0,
+        }
+    }
+}
+
 impl DxvkPacer {
+    pub fn set_refresh_hz(&mut self, hz: u32) {
+        if hz > 0 {
+            self.target_frame_us = (1_000_000 / hz.clamp(1, 360)) as u64;
+        }
+    }
+
     pub fn record_present(&mut self, present_mode: u32, now_us: u64, superseded: bool) -> u64 {
+        let budget_us = if self.target_frame_us == 0 {
+            TARGET_FRAME_US
+        } else {
+            self.target_frame_us
+        };
         self.last_mode = present_mode;
         let mut wait_us = 0u64;
         if self.telemetry.frames_presented > 0 {
@@ -107,14 +132,14 @@ impl DxvkPacer {
             if delta > self.telemetry.max_frame_us {
                 self.telemetry.max_frame_us = delta;
             }
-            if delta <= TARGET_FRAME_US {
+            if delta <= budget_us {
                 self.telemetry.on_budget_frames += 1;
             }
             self.last_present_us = effective_now;
-            self.next_deadline_us = effective_now.saturating_add(TARGET_FRAME_US);
+            self.next_deadline_us = effective_now.saturating_add(budget_us);
         } else {
             self.last_present_us = now_us;
-            self.next_deadline_us = now_us.saturating_add(TARGET_FRAME_US);
+            self.next_deadline_us = now_us.saturating_add(budget_us);
         }
         self.telemetry.frames_presented += 1;
         if present_mode == VK_PRESENT_MODE_MAILBOX_KHR {
@@ -2368,15 +2393,19 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
                 if (packed & (1u64 << 63)) != 0 || packed == 0 {
                     None
                 } else {
+                    let max_refresh_hz = ((packed >> 48) & 0xFFFF) as u16;
+                    if max_refresh_hz > 0 {
+                        self.pacer.set_refresh_hz(max_refresh_hz as u32);
+                    }
                     Some(sex_pdx::gpu_direct::SexosSurfaceCaps {
                         surface_id: surface_id as u32,
-                        max_width: ((packed >> 48) & 0xFFFF) as u16,
-                        max_height: ((packed >> 32) & 0xFFFF) as u16,
-                        min_image_count: ((packed >> 24) & 0xFF) as u8,
-                        max_image_count: ((packed >> 16) & 0xFF) as u8,
-                        supported_formats_mask: ((packed >> 8) & 0xFF) as u8,
-                        supported_present_modes_mask: (packed & 0xFF) as u8,
-                        max_refresh_hz: 120,
+                        max_width: 3840,
+                        max_height: 2160,
+                        min_image_count: ((packed >> 40) & 0xFF) as u8,
+                        max_image_count: ((packed >> 32) & 0xFF) as u8,
+                        supported_formats_mask: ((packed >> 24) & 0xFF) as u8,
+                        supported_present_modes_mask: ((packed >> 16) & 0xFF) as u8,
+                        max_refresh_hz: if max_refresh_hz > 0 { max_refresh_hz } else { 60 },
                         supports_direct_scanout: true,
                         supports_vram_scanout: false,
                     })
@@ -3292,9 +3321,12 @@ mod tests {
                 let regs = Regs { rcx: args[0], rdx: args[1], r8: args[2], r9: args[3], ..Regs::default() };
                 dispatch(proc, id, &regs, h)
             };
-            let scratch = 0x0040_0000u64;
+            // Writable guest memory below the stack top (0x40_0000 is the read-only image).
+            let scratch = process::STACK_TOP - 0x2000;
             let inst_out = scratch;
-            assert_eq!(call(&mut p, &mut host, "vkCreateInstance", [0, 0, inst_out, 0]), 0);
+            let inst_ci = scratch + 0x200;
+            p.cell.write_user(inst_ci, &[0u8; 64]).unwrap();
+            assert_eq!(call(&mut p, &mut host, "vkCreateInstance", [inst_ci, 0, inst_out, 0]), 0);
             let g_inst = read_u64(&p.cell, inst_out).unwrap();
             let pd_cnt = scratch + 0x10;
             let pd_arr = scratch + 0x20;
@@ -3315,9 +3347,10 @@ mod tests {
             call(&mut p, &mut host, "vkGetDeviceQueue", [g_dev, 0, 0, q_out]);
             let g_q = read_u64(&p.cell, q_out).unwrap();
             let surf_out = scratch + 0x60;
-            let win32_ci = scratch + 0x70;
-            p.cell.write_user(win32_ci + 32, &77u64.to_le_bytes()).unwrap();
-            assert_eq!(call(&mut p, &mut host, "vkCreateWin32SurfaceKHR", [g_inst, win32_ci, 0, surf_out]), 0);
+            // No Win32 window exists in this test, so name the SexOS surface directly.
+            let sex_ci = scratch + 0x70;
+            p.cell.write_user(sex_ci + 24, &77u64.to_le_bytes()).unwrap();
+            assert_eq!(call(&mut p, &mut host, "vkCreateSexosSurfaceSEX", [g_inst, sex_ci, 0, surf_out]), 0);
             let g_surf = read_u64(&p.cell, surf_out).unwrap();
 
             let sc_ci = scratch + 0x100;

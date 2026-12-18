@@ -75,3 +75,47 @@ pub fn control(msg: &[u8]) -> Control {
         _ => Control::Other,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_dualsense_and_xbox_classic_bt_hidp_interrupt_frames() {
+        // DualSense classic BT L2CAP interrupt packet: DATA_INPUT (0xA1) + report ID 0x31 (78 bytes total).
+        let mut ds = [0u8; 79];
+        ds[0] = DATA_INPUT;
+        ds[1] = 0x31;
+        ds[2] = 0x00;
+        ds[3] = 0xFF; // LX right
+        ds[4] = 0x80; // LY center
+        ds[10] = 0x20; // Cross button
+        match input(&ds) {
+            Some(Input::Gamepad { len, data }) => {
+                assert_eq!(len, 64);
+                assert_eq!(data[0], 0x31);
+                assert_eq!(data[2], 0xFF);
+                assert_eq!(data[9], 0x20);
+            }
+            other => panic!("expected DualSense Input::Gamepad, got {other:?}"),
+        }
+
+        // Xbox Wireless classic BT packet: DATA_INPUT (0xA1) + report ID 0x01 + 16 payload bytes.
+        let xb = [
+            DATA_INPUT, 0x01, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00,
+        ];
+        match input(&xb) {
+            Some(Input::Gamepad { len, data }) => {
+                assert_eq!(len, 16);
+                assert_eq!(data[0], 0x01);
+                assert_eq!(data[14], 0x01);
+            }
+            other => panic!("expected Xbox Input::Gamepad, got {other:?}"),
+        }
+
+        // Boot keyboard report (ID 0x01, 8 payload bytes) stays Input::Keys, never Gamepad.
+        let kbd = [DATA_INPUT, BOOT_KEYBOARD, 0x02, 0x00, 0x04, 0, 0, 0, 0, 0];
+        assert_eq!(input(&kbd), Some(Input::Keys { modifiers: 0x02, keys: [0x04, 0, 0, 0, 0, 0] }));
+    }
+}

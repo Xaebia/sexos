@@ -149,6 +149,129 @@ pub fn unpack_report_chunk(a0: u64, a1: u64, a2: u64) -> Option<(i32, usize, boo
     Some((dev_id, len, eof, buf))
 }
 
+pub const OUTPUT_BURST_MAX: u8 = 8;
+pub const OUTPUT_WINDOW_TICKS: u64 = 16;
+
+/// Pure input-routing gate: controller input reports may only be delivered when
+/// a live `App::Program` window has active focus and Spotlight is not covering it.
+/// Background windows and the desktop receive zero controller events.
+#[inline]
+pub const fn shell_input_delivery_allowed(focused_pd: Option<u32>, spotlight_open: bool) -> bool {
+    focused_pd.is_some() && !spotlight_open
+}
+
+/// Pure fixed-window rate limiter for `OP_GAMEPAD_{OUTPUT,FEATURE_SET,FEATURE_GET}`
+/// so a focused game cannot flood `SexUSB` / Bluetooth HCI with motor/LED/EP0 calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputRateLimiter {
+    window_start_tick: u64,
+    used_in_window: u8,
+    owner_pd: u32,
+    owner_task: u32,
+}
+
+impl OutputRateLimiter {
+    pub const fn new() -> Self {
+        Self {
+            window_start_tick: 0,
+            used_in_window: 0,
+            owner_pd: 0,
+            owner_task: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn check_and_record(&mut self, now_tick: u64, pd: u32, task: u32) -> bool {
+        if pd == 0 || task == 0 {
+            return false;
+        }
+        if self.owner_pd != pd
+            || self.owner_task != task
+            || now_tick.saturating_sub(self.window_start_tick) >= OUTPUT_WINDOW_TICKS
+        {
+            self.owner_pd = pd;
+            self.owner_task = task;
+            self.window_start_tick = now_tick;
+            self.used_in_window = 0;
+        }
+        if self.used_in_window >= OUTPUT_BURST_MAX {
+            return false;
+        }
+        self.used_in_window += 1;
+        true
+    }
+}
+
+/// Pack one 8-byte output/feature chunk matching [`unpack_output_chunk`].
+#[inline]
+pub fn pack_output_chunk(
+    dev_id: i32,
+    bus: u16,
+    total: usize,
+    idx: usize,
+    chunk: &[u8],
+    eof: bool,
+) -> (u64, u64, u64) {
+    let clen = chunk.len().min(8);
+    let mut w = [0u8; 8];
+    w[..clen].copy_from_slice(&chunk[..clen]);
+    let a0 = ((dev_id as u32 as u64) << 32) | (u64::from(bus) << 16) | (total as u64);
+    let a1 = (idx as u64) | ((clen as u64) << 16) | (u64::from(eof) << 24);
+    (a0, a1, u64::from_le_bytes(w))
+}
+
+/// Encode a zero-motor stop report for `(vendor, product, bus)` when focus leaves a game
+/// so rumble motors never stay latched on.
+pub fn stop_rumble_report(vendor: u16, product: u16, bus: u16) -> ([u8; 78], usize) {
+    let mut r = [0u8; 78];
+    match vendor {
+        0x054C if product == 0x0CE6 || product == 0x0DF2 => {
+            if bus == BUS_BLUETOOTH {
+                r[0] = 0x31;
+                r[2] = 0x10;
+                r[3] = 0x03;
+                (r, 78)
+            } else {
+                r[0] = 0x02;
+                r[1] = 0x03;
+                (r, 48)
+            }
+        }
+        0x054C => {
+            if bus == BUS_BLUETOOTH {
+                r[0] = 0x11;
+                r[1] = 0xC0;
+                r[3] = 0x07;
+                (r, 78)
+            } else {
+                r[0] = 0x05;
+                r[1] = 0x07;
+                (r, 32)
+            }
+        }
+        0x045E if is_xbox_vendor_class(vendor, product) || product >= 0x02D1 => {
+            if bus == BUS_BLUETOOTH {
+                r[..9].copy_from_slice(&[0x03, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+                (r, 9)
+            } else {
+                r[..13].copy_from_slice(&[0x09, 0x00, 0x00, 0x09, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+                (r, 13)
+            }
+        }
+        0x045E => {
+            r[..8].copy_from_slice(&[0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            (r, 8)
+        }
+        _ => {
+            r[..6].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            (r, 6)
+        }
+    }
+}
+
 /// Unpack one 8-byte output/feature chunk sent by `HermitHidTransport::send_pdx_report`.
 /// Returns `(dev_id, bus, total_len, seq_idx, chunk_len, eof, payload_8)`.
 #[inline]
@@ -274,5 +397,27 @@ mod tests {
         assert!(!shell_program_output_caller_allowed(20, 5, Some((20, 4))));
         assert!(!shell_program_output_caller_allowed(21, 4, Some((20, 4))));
         assert!(!shell_program_output_caller_allowed(20, 4, None));
+
+        // Controller input must drop cleanly when unfocused or obscured by Spotlight.
+        assert!(shell_input_delivery_allowed(Some(20), false));
+        assert!(!shell_input_delivery_allowed(None, false));
+        assert!(!shell_input_delivery_allowed(Some(20), true));
+
+        // Output rate limiter allows burst up to OUTPUT_BURST_MAX then throttles until next window.
+        let mut lim = OutputRateLimiter::new();
+        for _ in 0..OUTPUT_BURST_MAX {
+            assert!(lim.check_and_record(100, 20, 4));
+        }
+        assert!(!lim.check_and_record(105, 20, 4));
+        assert!(lim.check_and_record(100 + OUTPUT_WINDOW_TICKS, 20, 4));
+        // Focus switch to another program gives fresh budget.
+        assert!(lim.check_and_record(100 + OUTPUT_WINDOW_TICKS, 21, 5));
+
+        let (pkt, n) = stop_rumble_report(0x054C, 0x0CE6, BUS_USB);
+        assert_eq!(n, 48);
+        assert_eq!(pkt[0], 0x02);
+        let (a0, a1, a2) = pack_output_chunk(1, BUS_USB, 6, 0, &pkt[..6], true);
+        let (id, bus, tot, idx, clen, eof, _) = unpack_output_chunk(a0, a1, a2).unwrap();
+        assert_eq!((id, bus, tot, idx, clen, eof), (1, BUS_USB, 6, 0, 6, true));
     }
 }

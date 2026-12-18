@@ -216,6 +216,7 @@ pub unsafe fn open() {
     sync_ctx();
     sync_display();
     crate::meta_hub_glue::sync_visibility();
+    crate::gamepad_glue::refocus();
     sex_pdx::serial_record!("[shell.spotlight] open=1");
 }
 
@@ -224,6 +225,7 @@ pub unsafe fn close(reason: &str) {
     if (*core::ptr::addr_of_mut!(CTRL)).close() {
         sync_display();
         crate::meta_hub_glue::sync_visibility();
+        crate::gamepad_glue::refocus();
         sex_pdx::serial_record!("[shell.spotlight] open=0 reason={}", reason);
     }
 }
