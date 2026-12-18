@@ -1221,10 +1221,36 @@ pub enum UiAction {
     SetupBack,
     /// "Set Up Later".
     SetupSkip,
-    /// A click on a password box on the Account step (0 password, 1 confirm).
+    /// A click on a password/name box on the Account step (0 name, 1 password, 2 confirm).
     SetupFocus(u8),
     /// A click on an answered step in the setup rail.
     SetupGoto(usize),
+    /// Cycle date/time/number formats on OOBE Step 2.
+    SetupFormatsStep(bool),
+    /// Toggle 24-hour clock on OOBE Step 2.
+    SetupToggleHour24,
+    /// Focus the interactive keyboard test box on OOBE Step 3.
+    SetupKeyTestFocus,
+    /// Focus Wi-Fi SSID/password boxes or skip Wi-Fi offline on OOBE Step 4.
+    SetupWifiFocusSsid,
+    SetupWifiFocusPass,
+    SetupWifiOfflineSkip,
+    /// Toggle automatic network time or jump to suggested timezone on OOBE Step 5.
+    SetupToggleNtp,
+    SetupZoneUseSuggested,
+    /// Toggle real AES-XTS `/home` encryption on OOBE Step 6.
+    SetupToggleEncryptHome,
+    /// Display & GPU mode controls on OOBE Step 7.
+    SetupSetScale(i32),
+    SetupSetNightLight(i32),
+    SetupStepRefreshRate(bool),
+    SetupSetGpuMode(usize),
+    /// Reboot into newly grafted SexOS on OOBE Step 8.
+    SetupReboot,
+    /// Encrypt `/home` (`home_lock::SETUP`) from Accounts/Privacy.
+    HomeEncryptStart,
+    /// Change `/home` encryption passphrase (`home_lock::CHANGE`) from Accounts/Privacy.
+    HomeChangePasswordStart,
     /// The "Finish setting up" banner's button.
     ResumeSetup,
     ApplyProfile(usize),
@@ -1325,6 +1351,12 @@ pub struct AccountState {
     /// The last thing a backup or restore said.
     pub backup_note: &'static [u8],
     pub backup_note_bad: bool,
+    /// Encrypted `/home` state from `sex_pdx::home_lock::STATE` (0=none, 1=locked, 2=unlocked).
+    pub home_loaded: bool,
+    pub home_state: u32,
+    pub home_mib: u64,
+    pub home_note: &'static [u8],
+    pub home_note_bad: bool,
 }
 
 /// A field of the Keychain card's form.
@@ -1436,6 +1468,8 @@ impl AccountState {
             password_set: false, phone: false, two_step: false, editing: false, edit: [0; NAME_MAX], edit_len: 0,
             backup: None, phrase: None, restore: [0; RESTORE_TEXT], restore_len: 0, restore_editing: false,
             backup_note: b"", backup_note_bad: false,
+            home_loaded: false, home_state: 0, home_mib: setup::DEFAULT_HOME_MIB,
+            home_note: b"", home_note_bad: false,
         }
     }
     pub fn name(&self) -> &[u8] { &self.name[..self.name_len] }
@@ -1541,6 +1575,8 @@ pub struct GuiState {
     pub keychain: KeychainState,
     /// "Add your phone" (Wink) while its sheet is open.
     pub wink: Option<WinkSheet>,
+    /// Live `NVGSP.PAK` presence check for `SidebarView::Display` & OOBE.
+    pub nvgsp_status: setup::NvgspStatus,
 }
 
 /// What the Wink sheet shows: the live code and how far the phone has got.
@@ -1594,6 +1630,7 @@ impl GuiState {
             account: AccountState::new(),
             keychain: KeychainState::new(),
             wink: None,
+            nvgsp_status: setup::NvgspStatus::Unknown,
         }
     }
 
@@ -1856,6 +1893,112 @@ fn render_close_overrides_card(
     y - start
 }
 
+/// Renders the Display & Graphics `NVGSP.PAK` firmware check and enable guidance card
+/// below `panes::DISPLAY` in `SidebarView::Display`.
+#[allow(clippy::too_many_arguments)]
+fn render_display_gpu_card(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    g: &mut Glyphs,
+    _gui: &mut GuiState,
+    m: &Model,
+    pal: &CandyPalette,
+    x: i32,
+    y: i32,
+    cw: i32,
+    top: i32,
+    bot: i32,
+) -> i32 {
+    let card_h = 102;
+    if y + card_h < top - 40 || y > bot + 40 {
+        return card_h + 14;
+    }
+    let gpu_idx = (m.values.value(id::GPU_MODE).max(0) as usize).min(sex_config::GPU_MODES.len() - 1);
+    let mode_lbl: &[u8] = match gpu_idx {
+        1 => b"NVIDIA RTX 3070 Default",
+        2 => b"Power Saver (Intel / AMD iGPU)",
+        _ => b"Hybrid Auto (iGPU + Discrete RTX)",
+    };
+    draw_noir_card(buf, w, h, x, y, cw, card_h, 12, pal);
+    let badge_col = match _gui.nvgsp_status {
+        setup::NvgspStatus::OnEsp => pal.mint,
+        setup::NvgspStatus::InStoreOnly => pal.honey,
+        setup::NvgspStatus::Missing => pal.danger,
+        setup::NvgspStatus::Unknown => pal.control,
+    };
+    let badge_ink = if _gui.nvgsp_status == setup::NvgspStatus::Unknown { pal.text_dim } else { 0x000B_0D12 };
+    let badge_txt = _gui.nvgsp_status.badge().as_bytes();
+    let bw = (g.measure(1, 10, badge_txt) + 18).clamp(112, 168);
+    draw_sans_bold(buf, w, h, g, x + 16, y + 12, cw - bw - 36, 13, b"NVIDIA GSP Firmware (NVGSP.PAK)", pal.text);
+    draw_candy_badge(buf, w, h, x + cw - bw - 14, y + 10, bw, 20, badge_col, pal);
+    draw_sans_bold(buf, w, h, g, x + cw - bw - 5, y + 14, bw - 12, 10, badge_txt, badge_ink);
+    draw_sans_sm(buf, w, h, g, x + 16, y + 36, cw - 32, mode_lbl, pal.accent);
+    draw_sans_sm(buf, w, h, g, x + 16, y + 58, cw - 32, _gui.nvgsp_status.guidance().as_bytes(), pal.text_dim);
+    if gpu_idx == 1 && _gui.nvgsp_status != setup::NvgspStatus::OnEsp {
+        draw_sans_sm(buf, w, h, g, x + 16, y + 78, cw - 32, b"Boot falls back to integrated graphics until /EFI/SEXOS/NVGSP.PAK exists.", pal.honey);
+    } else {
+        draw_sans_sm(buf, w, h, g, x + 16, y + 78, cw - 32, b"Hybrid Auto runs desktop on iGPU and wakes RTX 3070 for GPU workloads.", pal.text_dim);
+    }
+    card_h + 14
+}
+
+/// Renders the real `/home` AES-XTS encryption status and action card (`sex_pdx::home_lock`),
+/// shared by `SidebarView::Privacy` and `SidebarView::Accounts`.
+#[allow(clippy::too_many_arguments)]
+fn render_home_encryption_card(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    g: &mut Glyphs,
+    gui: &mut GuiState,
+    pal: &CandyPalette,
+    x: i32,
+    y: i32,
+    cw: i32,
+) -> i32 {
+    let encrypted = gui.account.home_state != 0;
+    let card_h = if gui.account.home_note.is_empty() { 76 } else { 94 };
+    draw_noir_card(buf, w, h, x, y, cw, card_h, 12, pal);
+    let badge_col = match gui.account.home_state {
+        2 => pal.mint,
+        1 => pal.honey,
+        _ => pal.control,
+    };
+    let badge_lbl: &[u8] = match gui.account.home_state {
+        2 => b"AES-XTS UNLOCKED",
+        1 => b"AES-XTS LOCKED",
+        _ => b"NOT ENCRYPTED",
+    };
+    let badge_ink = if encrypted { 0x000B_0D12 } else { pal.text_dim };
+    draw_sans_bold(buf, w, h, g, x + 16, y + 12, cw - 200, 13, b"Encrypted Home Folder (/home)", pal.text);
+    draw_candy_badge(buf, w, h, x + 16, y + 34, 128, 20, badge_col, pal);
+    draw_sans_bold(buf, w, h, g, x + 24, y + 37, 114, 10, badge_lbl, badge_ink);
+    let desc: &[u8] = match gui.account.home_state {
+        2 => b"/.home.sexcrypt is active and mounted.",
+        1 => b"/.home.sexcrypt is sealed until unlocked.",
+        _ => b"Encrypt /home with AES-XTS (8+ char passphrase).",
+    };
+    draw_sans_sm(buf, w, h, g, x + 154, y + 36, cw - 332, desc, pal.text_dim);
+
+    let (act, btn_lbl, style) = if encrypted {
+        (UiAction::HomeChangePasswordStart, b"Change Home Key..." as &[u8], ButtonStyle::Normal)
+    } else {
+        (UiAction::HomeEncryptStart, b"Encrypt Home..." as &[u8], ButtonStyle::Primary)
+    };
+    let bw = 152;
+    draw_candy_button(buf, w, h, x + cw - bw - 14, y + 22, bw, 28, 7, style, gui.btn_state(act), pal);
+    let tw = g.measure(1, 11, btn_lbl).min(bw - 12);
+    draw_sans_bold(buf, w, h, g, x + cw - bw - 14 + (bw - tw) / 2, y + 29, bw - 12, 11, btn_lbl, button_text_color(style, pal));
+    gui.push_hit(x + cw - bw - 14, y + 22, bw, 28, act);
+
+    if !gui.account.home_note.is_empty() {
+        let col = if gui.account.home_note_bad { pal.danger } else { pal.mint };
+        draw_sans_sm(buf, w, h, g, x + 16, y + 66, cw - 32, gui.account.home_note, col);
+    }
+    card_h + 12
+}
+
 /// Renders the whole Tatami window: sidebar of panes, the chosen pane, any open menu.
 pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, m: &Model) {
     if w < 220 || h < 200 || buf.len() < w * h {
@@ -1991,6 +2134,8 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         let mut used = panes::render_groups(buf, w, h, g, gui, m, &pal, cx, content_y, cw, groups, body_top, body_bottom);
         if gui.view == SidebarView::Apps {
             used += render_close_overrides_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
+        } else if gui.view == SidebarView::Display {
+            used += render_display_gpu_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
         }
         used
     } else {
@@ -2295,12 +2440,18 @@ fn render_privacy(
     // The lock screen password (idle and lock timing live in Lock Screen & Power).
     draw_noir_card(buf, w, h, x, y, cw, 54, 12, pal);
     draw_sans(buf, w, h, g, x + 16, y + 10, cw - 200, b"Login password", pal.text);
-    draw_sans_sm(buf, w, h, g, x + 16, y + 29, cw - 200, b"Unlocks the lock screen and your encrypted home", pal.text_dim);
+    let lock_sub: &[u8] = match gui.account.home_state {
+        2 => b"Unlocks the lock screen; encrypted /home (AES-XTS) is unlocked",
+        1 => b"Unlocks the lock screen and your encrypted /home (AES-XTS)",
+        _ => b"Unlocks the lock screen (enable encrypted /home below to protect files)",
+    };
+    draw_sans_sm(buf, w, h, g, x + 16, y + 29, cw - 200, lock_sub, pal.text_dim);
     let pw_act = UiAction::StartPassword;
     draw_candy_button(buf, w, h, x + cw - 166, y + 13, 150, 28, 7, ButtonStyle::Normal, gui.btn_state(pw_act), pal);
     draw_sans(buf, w, h, g, x + cw - 150, y + 19, 130, b"Change Password...", pal.text);
     gui.push_hit(x + cw - 166, y + 13, 150, 28, pw_act);
-    y += 76;
+    y += 66;
+    y += render_home_encryption_card(buf, w, h, g, gui, pal, x, y, cw);
 
     // First-Run Consent Defaults Card.
     draw_noir_card(buf, w, h, x, y, cw, 118, 10, pal);
@@ -2422,41 +2573,22 @@ fn render_privacy(
     y - start_y
 }
 
+/// Shared GPT partition map, clickable replaceable partition list, and safety summary
+/// used by both `SidebarView::Install` and OOBE Step 8 (`Step::Install`).
 #[allow(clippy::too_many_arguments)]
-fn render_storage_install(
+fn render_install_picker(
     buf: &mut [u32],
     w: usize,
     h: usize,
     g: &mut Glyphs,
     gui: &mut GuiState,
-    m: &Model,
     pal: &CandyPalette,
     x: i32,
     mut y: i32,
     cw: i32,
-    _top: i32,
-    _bot: i32,
+    row_limit: Option<usize>,
 ) -> i32 {
     let start_y = y;
-
-    // Storage Facts Summary Card (if loaded from Files).
-    let info = &m.info[..m.info_len];
-    if !info.is_empty() {
-        let mut line_count = 0i32;
-        for l in info.split(|&b| b == b'\n') {
-            if !l.is_empty() { line_count += 1; }
-        }
-        let info_h = (32 + line_count.min(6) * 17).max(58);
-        draw_noir_card(buf, w, h, x, y, cw, info_h, 10, pal);
-        draw_sans_bold(buf, w, h, g, x + 14, y + 9, cw - 28, 12, b"Active Filesystem & Volumes", pal.text);
-        let mut ly = y + 29;
-        for l in info.split(|&b| b == b'\n').filter(|l| !l.is_empty()).take(6) {
-            draw_sans_sm(buf, w, h, g, x + 14, ly, cw - 28, l, pal.text_dim);
-            ly += 17;
-        }
-        y += info_h + 10;
-    }
-
     // 1. Visual horizontal color-coded GPT Partition Bar card.
     let bar_card_h = 88;
     draw_noir_card(buf, w, h, x, y, cw, bar_card_h, 10, pal);
@@ -2546,7 +2678,8 @@ fn render_storage_install(
     y += bar_card_h + 10;
 
     // 2. Clickable Partition Rows.
-    for i in 0..count {
+    let shown_count = row_limit.map_or(count, |lim| count.min(lim));
+    for i in 0..shown_count {
         let p = gui.install.parts[i];
         let selected = gui.install.selected == Some(i);
         let act = UiAction::SelectInstallPart(i);
@@ -2589,7 +2722,7 @@ fn render_storage_install(
         y += 34;
     }
 
-    // 3. Safety Summary Panel & Action Buttons.
+    // 3. Safety Summary Panel.
     let summary_h = 84;
     let mut sum_buf = [0u8; 160];
     let (sum_len, is_amber) = gui.install.safety_summary(&mut sum_buf);
@@ -2619,10 +2752,21 @@ fn render_storage_install(
         draw_sans_sm(buf, w, h, g, x + 14, y + 54, cw - 28, b"Click 'Plan Graft' for a dry-run preview before writing anything.", pal.text_dim);
     }
     y += summary_h + 10;
+    y - start_y
+}
 
-    // Language, keyboard and zone the new system starts in (carried by the installer).
-    y += panes::render_groups(buf, w, h, g, gui, m, pal, x, y, cw, panes::GRAFT, _top, _bot);
-
+#[allow(clippy::too_many_arguments)]
+fn render_install_buttons(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    g: &mut Glyphs,
+    gui: &mut GuiState,
+    pal: &CandyPalette,
+    x: i32,
+    y: i32,
+) -> i32 {
+    let has_target = gui.install.selected_row().is_some();
     let plan_w = 132;
     let go_w = 132;
     let plan_style = if has_target { ButtonStyle::Normal } else { ButtonStyle::Disabled };
@@ -2637,7 +2781,50 @@ fn render_storage_install(
     draw_candy_button(buf, w, h, go_x, y, go_w, 30, 8, go_style, if has_target { gui.btn_state(go_act) } else { ButtonState::Rest }, pal);
     draw_sans_bold(buf, w, h, g, go_x + 28, y + 8, go_w - 20, 12, b"Graft Now", button_text_color(go_style, pal));
     if has_target { gui.push_hit(go_x, y, go_w, 30, go_act); }
-    y += 40;
+    40
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_storage_install(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    g: &mut Glyphs,
+    gui: &mut GuiState,
+    m: &Model,
+    pal: &CandyPalette,
+    x: i32,
+    mut y: i32,
+    cw: i32,
+    _top: i32,
+    _bot: i32,
+) -> i32 {
+    let start_y = y;
+
+    // Storage Facts Summary Card (if loaded from Files).
+    let info = &m.info[..m.info_len];
+    if !info.is_empty() {
+        let mut line_count = 0i32;
+        for l in info.split(|&b| b == b'\n') {
+            if !l.is_empty() { line_count += 1; }
+        }
+        let info_h = (32 + line_count.min(6) * 17).max(58);
+        draw_noir_card(buf, w, h, x, y, cw, info_h, 10, pal);
+        draw_sans_bold(buf, w, h, g, x + 14, y + 9, cw - 28, 12, b"Active Filesystem & Volumes", pal.text);
+        let mut ly = y + 29;
+        for l in info.split(|&b| b == b'\n').filter(|l| !l.is_empty()).take(6) {
+            draw_sans_sm(buf, w, h, g, x + 14, ly, cw - 28, l, pal.text_dim);
+            ly += 17;
+        }
+        y += info_h + 10;
+    }
+
+    y += render_install_picker(buf, w, h, g, gui, pal, x, y, cw, None);
+
+    // Language, keyboard and zone the new system starts in (carried by the installer).
+    y += panes::render_groups(buf, w, h, g, gui, m, pal, x, y, cw, panes::GRAFT, _top, _bot);
+
+    y += render_install_buttons(buf, w, h, g, gui, pal, x, y);
     y - start_y
 }
 
@@ -3381,7 +3568,13 @@ fn render_accounts(
     // Password.
     draw_noir_card(buf, w, h, x, y, cw, 64, 10, pal);
     draw_sans_bold(buf, w, h, g, x + 14, y + 12, cw - 200, 13, b"Password", pal.text);
-    let pw_note: &[u8] = if gui.account.password_set { b"Set. Used at the lock screen and to open your encrypted home." } else { b"Not set: anyone at this computer can unlock it." };
+    let pw_note: &[u8] = if !gui.account.password_set {
+        b"Not set: anyone at this computer can unlock it."
+    } else if gui.account.home_state != 0 {
+        b"Set. Unlocks the lock screen; encrypted /home is active."
+    } else {
+        b"Set. Unlocks the lock screen (encrypted /home is off)."
+    };
     draw_sans_sm(buf, w, h, g, x + 14, y + 34, cw - 200, pw_note, if gui.account.password_set { pal.text_dim } else { pal.accent });
     let pw_act = UiAction::StartPassword;
     let pw_label: &[u8] = if gui.account.password_set { b"Change Password..." } else { b"Set Password..." };
@@ -3389,6 +3582,8 @@ fn render_accounts(
     draw_sans_bold(buf, w, h, g, x + cw - 154, y + 25, 132, 11, pw_label, pal.text_on_accent);
     gui.push_hit(x + cw - 166, y + 19, 152, 26, pw_act);
     y += 76;
+
+    y += render_home_encryption_card(buf, w, h, g, gui, pal, x, y, cw);
 
     y += render_backup(buf, w, h, g, gui, pal, x, y, cw);
     y += render_keychain(buf, w, h, g, gui, pal, x, y, cw);
@@ -4134,7 +4329,7 @@ fn render_wink_sheet(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &
         fill_solid(buf, w, h, bx + x as i32 * cell, cy + 24 + y as i32 * cell, cell, cell, GOLD);
         fill_solid(buf, w, h, bx + x as i32 * cell, cy + ch - 24 - (y as i32 + 1) * cell, cell, cell, GOLD);
     }
-    let centre = |g: &mut Glyphs, text: &[u8], size: i32| (cx + cw / 2 - g.measure(1, size, text) / 2);
+    let centre = |g: &mut Glyphs, text: &[u8], size: i32| cx + cw / 2 - g.measure(1, size, text) / 2;
     let title: &[u8] = b"L E E L O O   M U L T I P A S S";
     let tx = centre(g, title, 11);
     draw_sans_bold(buf, w, h, g, tx, cy + 46, cw - 40, 11, title, GOLD);
@@ -4228,8 +4423,25 @@ fn render_password_modal(
     fill_rounded_rect(buf, w, h, mx - 2, my - 2, mw + 4, mh + 4, 14, pal.accent);
     draw_noir_card(buf, w, h, mx, my, mw, mh, 12, pal);
     draw_sidebar_badge(buf, w, h, g, mx + 18, my + 16, pal.accent, Icon::Privacy);
-    draw_sans_bold(buf, w, h, g, mx + 48, my + 18, mw - 66, 15, b"Change Lock Password", pal.text);
-    let prompt: &[u8] = if entry.confirming { b"Confirm your new lock password:" } else { b"Enter a new lock password:" };
+    let title: &[u8] = match entry.kind {
+        model::EntryKind::LockPassword => b"Change Lock Password",
+        model::EntryKind::HomeEncrypt => b"Encrypt Home Folder (/home)",
+        model::EntryKind::HomeChange => b"Change Home Encryption Key",
+    };
+    draw_sans_bold(buf, w, h, g, mx + 48, my + 18, mw - 66, 15, title, pal.text);
+    let prompt: &[u8] = match entry.kind {
+        model::EntryKind::LockPassword => {
+            if entry.confirming { b"Confirm your new lock password:" } else { b"Enter a new lock password:" }
+        }
+        model::EntryKind::HomeEncrypt => {
+            if entry.confirming { b"Confirm your encrypted home passphrase:" } else { b"Enter an 8+ character passphrase for /home:" }
+        }
+        model::EntryKind::HomeChange => match entry.stage {
+            0 => b"Enter your current /home passphrase:",
+            1 => b"Enter a new 8+ character /home passphrase:",
+            _ => b"Confirm your new /home passphrase:",
+        },
+    };
     draw_sans_sm(buf, w, h, g, mx + 18, my + 50, mw - 36, prompt, pal.text_dim);
 
     draw_noir_well(buf, w, h, mx + 18, my + 74, mw - 36, 32, 8, pal.accent, pal);
@@ -4341,9 +4553,10 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
     }
     gui.clear_hits();
     let pal = noir_palette(Mode::Dark, 0x00F4_3F5E);
-    // The assistant speaks the language picked on its first step from the next frame.
+    // The assistant speaks the language picked on its Language step from the next frame.
     let lang = s.speaks();
     let tr = |id: &str| crate::l10n::t(lang, id);
+    let tr_or = |id: &str, fb: &str| crate::l10n::t_or(lang, id, fb);
     // Right-to-left languages read the assistant from the right: rail on the right,
     // text right-aligned, Continue on the left (see `Glyphs::end_mirror`).
     let rtl = sex_l10n::LANGUAGES.get(lang).is_some_and(|l| l.direction == sex_l10n::Direction::Rtl);
@@ -4352,35 +4565,35 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
     let (wi, hi) = (w as i32, h as i32);
     fill_solid(buf, w, h, 0, 0, wi, hi, pal.bg);
 
-    let cw = (wi - 48).clamp(300, 860);
-    let ch = (hi - 48).clamp(300, 560);
+    let cw = (wi - 48).clamp(300, 940);
+    let ch = (hi - 48).clamp(340, 620);
     let cx = (wi - cw) / 2;
     let cy = (hi - ch) / 2;
     draw_noir_card(buf, w, h, cx, cy, cw, ch, 16, &pal);
 
-    // Side rail: the brand and every step.
-    let rail = cw >= 600;
-    let rail_w = if rail { 210 } else { 0 };
+    // Side rail: the brand and all 8 steps.
+    let rail = cw >= 640;
+    let rail_w = if rail { 216 } else { 0 };
     if rail {
         fill_rounded_rect(buf, w, h, cx + 1, cy + 1, rail_w, ch - 2, 15, pal.panel);
         fill_solid(buf, w, h, cx + rail_w - 14, cy + 1, 14, ch - 2, pal.panel);
         fill_solid(buf, w, h, cx + rail_w, cy + 1, 1, ch - 2, pal.hairline);
-        draw_sexos_lips(buf, w, h, cx + rail_w / 2, cy + 44, 64, false);
+        draw_sexos_lips(buf, w, h, cx + rail_w / 2, cy + 40, 60, false);
         let t = tr("setup-assistant");
         let tw = g.measure(1, 14, t.as_bytes()).min(rail_w - 16);
-        draw_sans_bold(buf, w, h, g, cx + (rail_w - tw) / 2, cy + 74, rail_w - 16, 14, t.as_bytes(), pal.text);
-        let mut ry = cy + 112;
+        draw_sans_bold(buf, w, h, g, cx + (rail_w - tw) / 2, cy + 70, rail_w - 16, 14, t.as_bytes(), pal.text);
+        let mut ry = cy + 104;
         let cur = s.index();
-        for (i, (_, name)) in setup::STEPS.iter().enumerate() {
+        for (i, &(step_kind, name_id)) in setup::STEPS.iter().enumerate() {
             let here = i == cur;
             let reach = i < cur || s.done[i];
             let act = UiAction::SetupGoto(i);
             if here {
-                fill_rounded_rect(buf, w, h, cx + 12, ry, rail_w - 24, 36, 9, pal.selection);
+                fill_rounded_rect(buf, w, h, cx + 12, ry, rail_w - 24, 34, 9, pal.selection);
             } else if reach && gui.hovered == Some(act) {
-                fill_rounded_rect(buf, w, h, cx + 12, ry, rail_w - 24, 36, 9, pal.control_hover);
+                fill_rounded_rect(buf, w, h, cx + 12, ry, rail_w - 24, 34, 9, pal.control_hover);
             }
-            let (dx, dy) = (cx + 24, ry + 8);
+            let (dx, dy) = (cx + 22, ry + 7);
             let done = s.done[i] && !here;
             let dot = if here { pal.accent } else if done { mix_rgb(pal.accent, pal.panel, 160) } else { pal.control };
             fill_rounded_rect(buf, w, h, dx, dy, 20, 20, 10, dot);
@@ -4390,44 +4603,125 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 let n = [b'1' + i as u8];
                 draw_sans_sm(buf, w, h, g, dx + 6, dy + 3, 12, &n, pal.text);
             }
-            draw_sans(buf, w, h, g, cx + 54, ry + 9, rail_w - 66, tr(name).as_bytes(), if here { pal.text } else if reach { pal.text } else { pal.text_dim });
-            if reach && !here { gui.push_hit(cx + 12, ry, rail_w - 24, 36, act); }
-            ry += 42;
+            let lbl = tr_or(name_id, setup::step_fallback(step_kind));
+            draw_sans(
+                buf, w, h, g, cx + 50, ry + 8, rail_w - 62, lbl.as_bytes(),
+                if here || reach { pal.text } else { pal.text_dim },
+            );
+            if reach && !here { gui.push_hit(cx + 12, ry, rail_w - 24, 34, act); }
+            ry += 38;
         }
     }
 
-    // The step itself.
-    let px = cx + rail_w + 32;
-    let pw = cw - rail_w - 64;
+    // Header + progress bar for the 8-step wizard.
+    let px = cx + rail_w + 30;
+    let pw = cw - rail_w - 60;
+    let (step_num, step_total) = s.progress();
+    let mut prog_lbl = *b"Step 1 of 8";
+    prog_lbl[5] = b'0' + (step_num as u8).min(8);
+    prog_lbl[10] = b'0' + (step_total as u8).min(9);
+    draw_sans_sm(buf, w, h, g, px, cy + 16, 96, &prog_lbl, pal.accent);
+    let bar_x = px + 88;
+    let bar_w = (pw - 88).max(40);
+    fill_rounded_rect(buf, w, h, bar_x, cy + 21, bar_w, 6, 3, pal.well);
+    let filled_w = ((bar_w * step_num as i32) / step_total.max(1) as i32).clamp(12, bar_w);
+    fill_rounded_rect(buf, w, h, bar_x, cy + 21, filled_w, 6, 3, pal.accent);
+
     let (title, sub) = match s.step {
-        Step::Language => ("setup-welcome", if s.problem == setup::Needs::Language { "setup-needs-language" } else { "setup-pick-language" }),
-        Step::Layout => ("setup-keyboard-title", "setup-keyboard-sub"),
-        Step::Zone => ("setup-zone-title", "setup-zone-sub"),
-        Step::Account => ("setup-account-title", "setup-account-sub"),
-        Step::Idle => ("setup-step-idle", "setup-idle-sub"),
-        Step::Done => ("setup-done-title", "setup-done-sub"),
+        Step::Welcome => (
+            tr_or("setup-welcome", "Welcome to SexOS"),
+            alloc::string::String::from(if s.boot_mode.is_live() {
+                "Running from Live Media. Configure your session or graft SexOS onto your disk."
+            } else {
+                "Personalize language, keyboard, Wi-Fi, encrypted home, display, and GPU in 8 quick steps."
+            }),
+        ),
+        Step::Language => (
+            tr_or("setup-step-language", "Language, Formats & Clock"),
+            if s.problem == setup::Needs::Language {
+                tr("setup-needs-language")
+            } else {
+                tr_or("setup-pick-language", "Choose your language, date/number formats, and 24-hour clock.")
+            },
+        ),
+        Step::Layout => (
+            tr("setup-keyboard-title"),
+            alloc::string::String::from("Pick your layout and try typing in the test box below."),
+        ),
+        Step::Wifi => (
+            alloc::string::String::from("Connect to Wi-Fi"),
+            alloc::string::String::from("Scan for a WPA2/WPA3 or open network, or skip to continue offline."),
+        ),
+        Step::Zone => (tr("setup-zone-title"), tr("setup-zone-sub")),
+        Step::Account => (tr("setup-account-title"), tr("setup-account-sub")),
+        Step::Display => (
+            alloc::string::String::from("Display & Graphics Mode"),
+            alloc::string::String::from("Choose scale, Night Light, refresh rate, and hybrid/NVIDIA GPU mode."),
+        ),
+        Step::Install => (
+            alloc::string::String::from(if s.boot_mode.is_live() {
+                "Install SexOS to Disk (Graft)"
+            } else {
+                "Ready to Start Using SexOS"
+            }),
+            alloc::string::String::from(if s.boot_mode.is_live() {
+                "Optionally graft SexOS onto a partition or free space, or start your live session."
+            } else {
+                "SexOS is already installed on disk. Review your choices and start using SexOS."
+            }),
+        ),
+        Step::Done => (tr("setup-done-title"), tr("setup-done-sub")),
     };
-    if !rail {
-        let n = [b'1' + s.index().min(setup::STEPS.len() - 1) as u8];
-        draw_sans_sm(buf, w, h, g, px, cy + 18, 120, if s.step == Step::Done { b"\xE2\x9C\x93" } else { &n }, pal.accent);
-    }
-    draw_sans_bold(buf, w, h, g, px, cy + 36, pw, 20, tr(title).as_bytes(), pal.text);
+    draw_sans_bold(buf, w, h, g, px, cy + 38, pw, 20, title.as_bytes(), pal.text);
     let sub_ink = if s.problem == setup::Needs::Language { pal.danger } else { pal.text_dim };
-    draw_sans(buf, w, h, g, px, cy + 68, pw, tr(sub).as_bytes(), sub_ink);
-    let body_top = cy + 102;
-    let by = cy + ch - 52;
-    let body_h = by - 44 - body_top;
+    draw_sans(buf, w, h, g, px, cy + 66, pw, sub.as_bytes(), sub_ink);
+    let body_top = cy + 96;
+    let by = cy + ch - 50;
+    let body_h = (by - 38 - body_top).max(120);
     let problem = s.problem;
     let bad = pal.danger;
     let mut ry = body_top;
+
     match s.step {
+        Step::Welcome => {
+            draw_noir_well(buf, w, h, px, ry, pw, 86, 12, pal.hairline, &pal);
+            let mode_badge = match s.boot_mode {
+                setup::BootMode::LiveMedia => (b"LIVE MEDIA" as &[u8], pal.honey),
+                setup::BootMode::InstalledDisk => (b"INSTALLED DISK" as &[u8], pal.mint),
+                setup::BootMode::Unknown => (b"FIRST BOOT" as &[u8], pal.accent),
+            };
+            draw_candy_badge(buf, w, h, px + 14, ry + 12, 126, 20, mode_badge.1, &pal);
+            draw_sans_bold(buf, w, h, g, px + 22, ry + 15, 112, 10, mode_badge.0, 0x000B_0D12);
+            draw_sans_bold(buf, w, h, g, px + 150, ry + 13, pw - 166, 14, s.boot_mode.label().as_bytes(), pal.text);
+            let detail: &[u8] = if s.boot_mode.is_live() {
+                b"Live ISO/USB detected. Step 8 lets you graft SexOS onto GPT free space or a chosen partition."
+            } else {
+                b"Running from an installed SexOS volume. All changes apply live and persist across reboots."
+            };
+            draw_sans_sm(buf, w, h, g, px + 14, ry + 48, pw - 28, detail, pal.text_dim);
+            ry += 98;
+
+            let summary_items: [(&[u8], &[u8]); 4] = [
+                (b"Locale & Input", b"Language, regional formats, 24-hour clock, and live keyboard test"),
+                (b"Network & Time", b"WPA2/WPA3 Wi-Fi onboarding with captive portal notice and NTP timezone"),
+                (b"Security", b"Local account, AES-XTS encrypted /home folder, and Leeloo Wink passkey"),
+                (b"Graphics & Disk", b"HiDPI scale, refresh rate, NVIDIA/Hybrid GPU mode, and disk graft"),
+            ];
+            let card_h = (body_h - 102).clamp(112, 176);
+            draw_noir_well(buf, w, h, px, ry, pw, card_h, 12, pal.hairline, &pal);
+            let row_step = (card_h - 16) / 4;
+            for (idx, (k, v)) in summary_items.iter().enumerate() {
+                let iy = ry + 10 + idx as i32 * row_step;
+                draw_sans_bold(buf, w, h, g, px + 14, iy, 126, 12, k, pal.accent);
+                draw_sans_sm(buf, w, h, g, px + 142, iy + 1, pw - 156, v, pal.text_dim);
+            }
+        }
         Step::Language => {
-            // Every language by its own name, its English name under it. Nothing is
-            // picked for the person: English carries a "Suggested" chip until then.
+            let lang_grid_h = (body_h - 86).max(110);
             let n = sex_l10n::LANGUAGES.len();
             let cols = if pw >= 420 { 2 } else { 1 };
             let rows = (n + cols - 1) / cols;
-            let row_h = (body_h / rows as i32).clamp(26, 40);
+            let row_h = (lang_grid_h / rows as i32).clamp(22, 34);
             let gap = 8;
             let col_w = (pw - gap * (cols as i32 - 1)) / cols as i32;
             let ring = s.problem == setup::Needs::Language;
@@ -4438,12 +4732,15 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 let act = UiAction::SetupPick(i);
                 let fill = if sel { pal.selection } else if gui.hovered == Some(act) { pal.control_hover } else { pal.well };
                 fill_rounded_rect(buf, w, h, x, y, col_w, row_h - 4, 7, fill);
-                if ring && i == s.suggested { draw_noir_well(buf, w, h, x, y, col_w, row_h - 4, 7, pal.danger, &pal); fill_rounded_rect(buf, w, h, x + 1, y + 1, col_w - 2, row_h - 6, 6, fill); }
+                if ring && i == s.suggested {
+                    draw_noir_well(buf, w, h, x, y, col_w, row_h - 4, 7, pal.danger, &pal);
+                    fill_rounded_rect(buf, w, h, x + 1, y + 1, col_w - 2, row_h - 6, 6, fill);
+                }
                 let ty = y + (row_h - 4 - 16) / 2;
                 let nw = g.measure(0, 13, l.native.as_bytes());
                 draw_sans(buf, w, h, g, x + 12, ty, col_w - 60, l.native.as_bytes(), pal.text);
                 let room = col_w - 60 - nw - 8;
-                if l.english != l.native && row_h >= 30 && g.measure(0, 11, l.english.as_bytes()) <= room {
+                if l.english != l.native && row_h >= 26 && g.measure(0, 11, l.english.as_bytes()) <= room {
                     draw_sans_sm(buf, w, h, g, x + 20 + nw, ty + 1, room, l.english.as_bytes(), pal.text_dim);
                 }
                 if s.language.is_none() && i == s.suggested {
@@ -4456,9 +4753,44 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 if sel { check(buf, w, h, x + col_w - 26, ty, pal.accent); }
                 gui.push_hit(x, y, col_w, row_h - 4, act);
             }
+            // Formats & 24-hour clock controls below the language grid.
+            let bar_y = ry + rows as i32 * row_h + 6;
+            draw_noir_well(buf, w, h, px, bar_y, pw, 72, 10, pal.hairline, &pal);
+            let fmt_name = sex_config::FORMATS.get(s.formats).copied().unwrap_or("same");
+            let fmt_lbl = panes::choice_label(id::FORMATS, fmt_name);
+            draw_sans_sm(buf, w, h, g, px + 14, bar_y + 12, 72, b"Formats:", pal.text_dim);
+            let fmt_act = UiAction::SetupFormatsStep(true);
+            let fmt_bw = (pw / 2 - 94).clamp(110, 210);
+            draw_candy_button(buf, w, h, px + 76, bar_y + 7, fmt_bw, 26, 7, ButtonStyle::Normal, gui.btn_state(fmt_act), &pal);
+            draw_sans_sm(buf, w, h, g, px + 84, bar_y + 12, fmt_bw - 16, fmt_lbl.as_bytes(), pal.text);
+            gui.push_hit(px + 76, bar_y + 7, fmt_bw, 26, fmt_act);
+
+            let clk_x = px + pw - 170;
+            draw_sans_sm(buf, w, h, g, clk_x, bar_y + 12, 106, b"24-hour clock", pal.text);
+            let clk_act = UiAction::SetupToggleHour24;
+            draw_noir_toggle(buf, w, h, px + pw - 56, bar_y + 9, 42, 22, s.hour24, gui.btn_state(clk_act), &pal);
+            gui.push_hit(clk_x, bar_y + 6, 156, 28, clk_act);
+
+            // Live format & clock preview.
+            let fmt_tag = if s.formats == 0 {
+                sex_l10n::LANGUAGES.get(lang).map_or("en", |l| l.tag)
+            } else {
+                fmt_name
+            };
+            let conv = sex_l10n::language(fmt_tag)
+                .unwrap_or(&sex_l10n::LANGUAGES[0])
+                .conventions;
+            let d_str = sex_l10n::format::date(&conv, 2026, 12, 5);
+            let t_str = if s.hour24 {
+                alloc::string::String::from("14:05")
+            } else {
+                alloc::string::String::from("2:05 PM")
+            };
+            let preview = alloc::format!("Preview: {}  \u{2022}  {}  \u{2022}  {}", d_str, t_str, sex_l10n::format::number(&conv, 1234.5, 1));
+            draw_sans_sm(buf, w, h, g, px + 14, bar_y + 44, pw - 28, preview.as_bytes(), pal.text_dim);
         }
         Step::Layout => {
-            // Every layout, the picked language's suggestions first, in two columns.
+            let grid_h = (body_h - 70).max(100);
             let mut order = [0usize; 32];
             let mut n = 0;
             for pass in [true, false] {
@@ -4468,7 +4800,7 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
             }
             let cols = if pw >= 420 { 2 } else { 1 };
             let rows = (n + cols - 1) / cols;
-            let row_h = (body_h / rows.max(1) as i32).clamp(26, 42);
+            let row_h = (grid_h / rows.max(1) as i32).clamp(24, 38);
             let gap = 8;
             let col_w = (pw - gap * (cols as i32 - 1)) / cols as i32;
             let us = tr("setup-layout-us");
@@ -4479,8 +4811,8 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 let sel = i == s.layout;
                 let act = UiAction::SetupPick(i);
                 let fill = if sel { pal.selection } else if gui.hovered == Some(act) { pal.control_hover } else { pal.well };
-                fill_rounded_rect(buf, w, h, x, y, col_w, row_h - 6, 8, fill);
-                let ty = y + (row_h - 6 - 16) / 2;
+                fill_rounded_rect(buf, w, h, x, y, col_w, row_h - 5, 8, fill);
+                let ty = y + (row_h - 5 - 16) / 2;
                 let name = if LAYOUTS[i] == "us" { us.as_str() } else { keymap_title(LAYOUTS[i]) };
                 draw_sans(buf, w, h, g, x + 14, ty, col_w - 48, name.as_bytes(), pal.text);
                 if s.suggests_layout(i) && !sel {
@@ -4490,28 +4822,150 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                     draw_sans_sm(buf, w, h, g, chip_x + 7, ty + 1, tw + 4, chip.as_bytes(), pal.text);
                 }
                 if sel { check(buf, w, h, x + col_w - 28, ty, pal.accent); }
-                gui.push_hit(x, y, col_w, row_h - 6, act);
+                gui.push_hit(x, y, col_w, row_h - 5, act);
+            }
+            // Interactive keyboard test input box.
+            let ty = ry + rows as i32 * row_h + 8;
+            draw_sans_sm(buf, w, h, g, px + 2, ty, pw, b"Test keyboard layout (type here):", pal.text_dim);
+            let test_act = UiAction::SetupKeyTestFocus;
+            let ring = if s.key_test_focused { pal.accent } else { pal.hairline };
+            draw_noir_well(buf, w, h, px, ty + 18, pw, 34, 9, ring, &pal);
+            if s.key_test_len > 0 {
+                draw_sans(buf, w, h, g, px + 12, ty + 27, pw - 24, s.key_test_bytes(), pal.text);
+                if s.key_test_focused {
+                    let tw = g.measure(0, 13, s.key_test_bytes()).min(pw - 26);
+                    fill_solid(buf, w, h, px + 13 + tw, ty + 27, 2, 16, pal.accent);
+                }
+            } else {
+                draw_sans(buf, w, h, g, px + 12, ty + 27, pw - 24, b"Type characters to verify symbols and keys...", pal.text_dim);
+            }
+            gui.push_hit(px, ty + 18, pw, 34, test_act);
+        }
+        Step::Wifi => {
+            // Connection status & Scan / Skip Offline controls.
+            draw_noir_well(buf, w, h, px, ry, pw, 48, 10, pal.hairline, &pal);
+            let (badge_lbl, badge_col, badge_ink) = if gui.wifi.connected {
+                (b"CONNECTED" as &[u8], pal.mint, 0x000B_0D12)
+            } else {
+                (b"OFFLINE" as &[u8], pal.control, pal.text_dim)
+            };
+            draw_candy_badge(buf, w, h, px + 12, ry + 14, 92, 20, badge_col, &pal);
+            draw_sans_bold(buf, w, h, g, px + 20, ry + 17, 78, 10, badge_lbl, badge_ink);
+            let st_txt: &[u8] = if gui.wifi.active_ssid_len > 0 && gui.wifi.connected {
+                &gui.wifi.active_ssid[..gui.wifi.active_ssid_len]
+            } else {
+                gui.wifi.status_bytes()
+            };
+            draw_sans_sm(buf, w, h, g, px + 112, ry + 16, (pw - 310).max(60), st_txt, pal.text);
+
+            let scan_act = UiAction::WifiScan;
+            let skip_act = UiAction::SetupWifiOfflineSkip;
+            let scan_w = 88;
+            let skip_w = 98;
+            draw_candy_button(buf, w, h, px + pw - scan_w - skip_w - 18, ry + 10, scan_w, 28, 7, ButtonStyle::Primary, gui.btn_state(scan_act), &pal);
+            draw_sans_sm(buf, w, h, g, px + pw - scan_w - skip_w - 8, ry + 16, scan_w - 12, b"Scan Wi-Fi", pal.text_on_accent);
+            gui.push_hit(px + pw - scan_w - skip_w - 18, ry + 10, scan_w, 28, scan_act);
+
+            draw_candy_button(buf, w, h, px + pw - skip_w - 10, ry + 10, skip_w, 28, 7, ButtonStyle::Normal, gui.btn_state(skip_act), &pal);
+            draw_sans_sm(buf, w, h, g, px + pw - skip_w - 2, ry + 16, skip_w - 12, b"Skip Offline", pal.text);
+            gui.push_hit(px + pw - skip_w - 10, ry + 10, skip_w, 28, skip_act);
+            ry += 56;
+
+            // Scanned networks list (up to 4 compact rows).
+            let shown_scans = gui.wifi.scan_count.min(4);
+            if shown_scans == 0 {
+                draw_noir_well(buf, w, h, px, ry, pw, 36, 8, pal.hairline, &pal);
+                draw_sans_sm(buf, w, h, g, px + 12, ry + 10, pw - 24, b"No networks scanned yet. Click Scan Wi-Fi or enter SSID below.", pal.text_dim);
+                ry += 44;
+            } else {
+                for i in 0..shown_scans {
+                    let net = gui.wifi.scanned[i];
+                    let sel = net.ssid_bytes() == s.wifi_ssid_bytes();
+                    let act = UiAction::WifiSelectScan(i);
+                    let fill = if sel { pal.selection } else if gui.hovered == Some(act) { pal.control_hover } else { pal.well };
+                    fill_rounded_rect(buf, w, h, px, ry, pw, 28, 6, fill);
+                    draw_sans_sm(buf, w, h, g, px + 12, ry + 7, pw - 190, net.ssid_bytes(), pal.text);
+                    let sec: &[u8] = if net.security == 0 { b"Open" } else { b"WPA2/WPA3" };
+                    draw_sans_sm(buf, w, h, g, px + pw - 170, ry + 7, 76, sec, pal.text_dim);
+                    draw_sans_sm(buf, w, h, g, px + pw - 86, ry + 7, 74, WifiState::signal_quality_label(net.rssi), pal.accent);
+                    gui.push_hit(px, ry, pw, 28, act);
+                    ry += 32;
+                }
+            }
+
+            // SSID + WPA2/WPA3 password form + Connect button.
+            ry += 4;
+            let field_w = ((pw - 112) / 2).max(90);
+            let ssid_ring = if s.wifi_focus == setup::WifiField::Ssid { pal.accent } else { pal.hairline };
+            draw_noir_well(buf, w, h, px, ry, field_w, 32, 8, ssid_ring, &pal);
+            if s.wifi_ssid_len > 0 {
+                draw_sans_sm(buf, w, h, g, px + 10, ry + 9, field_w - 20, s.wifi_ssid_bytes(), pal.text);
+            } else {
+                draw_sans_sm(buf, w, h, g, px + 10, ry + 9, field_w - 20, b"Network SSID", pal.text_dim);
+            }
+            gui.push_hit(px, ry, field_w, 32, UiAction::SetupWifiFocusSsid);
+
+            let pass_x = px + field_w + 8;
+            let pass_ring = if problem == setup::Needs::WifiPassShort {
+                bad
+            } else if s.wifi_focus == setup::WifiField::Password {
+                pal.accent
+            } else {
+                pal.hairline
+            };
+            draw_noir_well(buf, w, h, pass_x, ry, field_w, 32, 8, pass_ring, &pal);
+            if s.wifi_pass_len > 0 {
+                let dots = s.wifi_pass_len.min(18) as i32;
+                for d in 0..dots { fill_rounded_rect(buf, w, h, pass_x + 10 + d * 9, ry + 12, 6, 6, 3, pal.text); }
+            } else {
+                draw_sans_sm(buf, w, h, g, pass_x + 10, ry + 9, field_w - 20, b"WPA2/WPA3 password", pal.text_dim);
+            }
+            gui.push_hit(pass_x, ry, field_w, 32, UiAction::SetupWifiFocusPass);
+
+            let join_x = pass_x + field_w + 8;
+            let join_w = (px + pw - join_x).max(80);
+            let can_join = s.wifi_ssid_len > 0 && (s.wifi_pass_len == 0 || s.wifi_pass_len >= setup::HOME_PASSWORD_MIN);
+            let join_act = UiAction::WifiJoinSubmit;
+            let join_style = if can_join { ButtonStyle::Primary } else { ButtonStyle::Disabled };
+            draw_candy_button(buf, w, h, join_x, ry, join_w, 32, 8, join_style, if can_join { gui.btn_state(join_act) } else { ButtonState::Rest }, &pal);
+            draw_sans_bold(buf, w, h, g, join_x + 14, ry + 9, join_w - 20, 12, b"Connect", button_text_color(join_style, &pal));
+            if can_join { gui.push_hit(join_x, ry, join_w, 32, join_act); }
+            ry += 40;
+
+            if problem == setup::Needs::WifiPassShort {
+                draw_sans_sm(buf, w, h, g, px + 2, ry, pw, b"WPA2/WPA3 passphrase must be at least 8 characters (or empty for Open).", bad);
+            } else if s.wifi_captive_portal || gui.wifi.connected {
+                draw_sans_sm(buf, w, h, g, px + 2, ry, pw, b"Captive portal notice: if hotel/campus Wi-Fi requires web sign-in, open Kaleidoscope after setup.", pal.honey);
+            } else {
+                draw_sans_sm(buf, w, h, g, px + 2, ry, pw, b"Credentials are saved to /data/wifi.conf for Spindle and SexNet.", pal.text_dim);
             }
         }
         Step::Zone => {
             let ring = if problem == setup::Needs::Zone { bad } else { pal.accent };
-            draw_noir_well(buf, w, h, px, ry, pw, 32, 9, ring, &pal);
+            let suggest_w = 128;
+            let search_w = (pw - suggest_w - 10).max(140);
+            draw_noir_well(buf, w, h, px, ry, search_w, 32, 9, ring, &pal);
             if s.filter_len > 0 {
-                draw_sans(buf, w, h, g, px + 12, ry + 8, pw - 24, &s.filter[..s.filter_len], pal.text);
+                draw_sans(buf, w, h, g, px + 12, ry + 8, search_w - 24, &s.filter[..s.filter_len], pal.text);
                 let cw2 = g.measure(0, 13, &s.filter[..s.filter_len]);
                 fill_solid(buf, w, h, px + 13 + cw2, ry + 8, 2, 16, pal.accent);
             } else {
                 fill_solid(buf, w, h, px + 12, ry + 8, 2, 16, pal.accent);
-                draw_sans(buf, w, h, g, px + 18, ry + 8, pw - 30, tr("setup-zone-search").as_bytes(), pal.text_dim);
+                draw_sans(buf, w, h, g, px + 18, ry + 8, search_w - 30, tr("setup-zone-search").as_bytes(), pal.text_dim);
             }
-            ry += 42;
+            let sug_act = UiAction::SetupZoneUseSuggested;
+            draw_candy_button(buf, w, h, px + pw - suggest_w, ry, suggest_w, 32, 8, ButtonStyle::Normal, gui.btn_state(sug_act), &pal);
+            draw_sans_sm(buf, w, h, g, px + pw - suggest_w + 14, ry + 9, suggest_w - 20, b"Use Suggested", pal.text);
+            gui.push_hit(px + pw - suggest_w, ry, suggest_w, 32, sug_act);
+            ry += 40;
+
             let mut list = [0usize; 64];
             let mut n = 0;
             for z in s.zones().take(64) { list[n] = z; n += 1; }
             if n == 0 {
                 draw_sans(buf, w, h, g, px + 4, ry + 6, pw - 8, tr("setup-zone-none").as_bytes(), bad);
             }
-            let rows = ((body_h - 42) / 30).clamp(3, 10) as usize;
+            let rows = ((body_h - 86) / 28).clamp(3, 8) as usize;
             let at_sel = list[..n].iter().position(|z| *z == s.zone).unwrap_or(0);
             let first = at_sel.saturating_sub(rows / 2).min(n.saturating_sub(rows));
             let suggested = s.suggested_zone();
@@ -4519,37 +4973,49 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 let sel = z == s.zone;
                 let act = UiAction::SetupPick(z);
                 let fill = if sel { pal.selection } else if gui.hovered == Some(act) { pal.control_hover } else { pal.well };
-                fill_rounded_rect(buf, w, h, px, ry, pw, 26, 6, fill);
-                draw_sans_sm(buf, w, h, g, px + 12, ry + 6, pw - 120, ZONES[z].as_bytes(), if sel { pal.text } else { pal.text_dim });
+                fill_rounded_rect(buf, w, h, px, ry, pw, 25, 6, fill);
+                draw_sans_sm(buf, w, h, g, px + 12, ry + 5, pw - 120, ZONES[z].as_bytes(), if sel { pal.text } else { pal.text_dim });
                 if z == suggested {
                     let chip = tr("language-suggested");
                     let tw = g.measure(0, 11, chip.as_bytes());
                     let chip_x = px + pw - tw - 50;
-                    fill_rounded_rect(buf, w, h, chip_x, ry + 5, tw + 14, 16, 8, mix_rgb(pal.accent, pal.well, 90));
-                    draw_sans_sm(buf, w, h, g, chip_x + 7, ry + 6, tw + 4, chip.as_bytes(), pal.text);
+                    fill_rounded_rect(buf, w, h, chip_x, ry + 4, tw + 14, 16, 8, mix_rgb(pal.accent, pal.well, 90));
+                    draw_sans_sm(buf, w, h, g, chip_x + 7, ry + 5, tw + 4, chip.as_bytes(), pal.text);
                 }
-                if sel { check(buf, w, h, px + pw - 26, ry + 6, pal.accent); }
-                gui.push_hit(px, ry, pw, 26, act);
-                ry += 30;
+                if sel { check(buf, w, h, px + pw - 26, ry + 5, pal.accent); }
+                gui.push_hit(px, ry, pw, 25, act);
+                ry += 28;
             }
+
+            // Network time (NTP) toggle row.
+            let ntp_y = body_top + body_h - 34;
+            draw_noir_well(buf, w, h, px, ntp_y, pw, 32, 8, pal.hairline, &pal);
+            let ntp_lbl: &[u8] = if gui.wifi.connected {
+                b"Set time automatically (NTP over SexNet \xE2\x80\xA2 Online)"
+            } else {
+                b"Set time automatically (NTP over SexNet when online)"
+            };
+            draw_sans_sm(buf, w, h, g, px + 12, ntp_y + 9, pw - 74, ntp_lbl, pal.text);
+            let ntp_act = UiAction::SetupToggleNtp;
+            draw_noir_toggle(buf, w, h, px + pw - 54, ntp_y + 5, 42, 22, s.ntp_auto, gui.btn_state(ntp_act), &pal);
+            gui.push_hit(px, ntp_y, pw, 32, ntp_act);
         }
         Step::Account => {
-            // Your name, as the lock screen and Users & Accounts show it.
             let name_focus = s.field == setup::Field::Name;
             let empty = s.name_len == 0;
             draw_sans_sm(buf, w, h, g, px + 2, ry, pw, tr(if empty { "setup-name-missing" } else { "setup-name" }).as_bytes(), if empty { pal.accent } else { pal.text_dim });
-            draw_noir_well(buf, w, h, px, ry + 20, pw, 34, 9, if name_focus || empty { pal.accent } else { pal.hairline }, &pal);
+            draw_noir_well(buf, w, h, px, ry + 18, pw, 32, 9, if name_focus || empty { pal.accent } else { pal.hairline }, &pal);
             if empty && !name_focus {
-                draw_sans(buf, w, h, g, px + 14, ry + 29, pw - 28, tr("setup-name-placeholder").as_bytes(), pal.text_dim);
+                draw_sans(buf, w, h, g, px + 14, ry + 26, pw - 28, tr("setup-name-placeholder").as_bytes(), pal.text_dim);
             } else {
-                draw_sans(buf, w, h, g, px + 14, ry + 29, pw - 28, s.name(), pal.text);
+                draw_sans(buf, w, h, g, px + 14, ry + 26, pw - 28, s.name(), pal.text);
             }
             if name_focus {
                 let tw = g.measure(0, 13, s.name()).min(pw - 30);
-                fill_solid(buf, w, h, px + 15 + tw, ry + 29, 2, 16, pal.accent);
+                fill_solid(buf, w, h, px + 15 + tw, ry + 26, 2, 16, pal.accent);
             }
-            gui.push_hit(px, ry + 20, pw, 34, UiAction::SetupFocus(0));
-            ry += 66;
+            gui.push_hit(px, ry + 18, pw, 32, UiAction::SetupFocus(0));
+            ry += 56;
             let boxes: [(setup::Field, &str, usize); 2] = [
                 (setup::Field::Password, "setup-password", s.password_len),
                 (setup::Field::Confirm, "setup-confirm", s.confirm_len),
@@ -4558,50 +5024,72 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
             for (k, (f, label, len)) in boxes.iter().enumerate() {
                 let bx = px + k as i32 * (half + 16);
                 let focused = s.field == *f;
-                let wrong = *f == setup::Field::Confirm && matches!(problem, setup::Needs::Confirm | setup::Needs::Mismatch);
+                let wrong = (*f == setup::Field::Confirm && matches!(problem, setup::Needs::Confirm | setup::Needs::Mismatch))
+                    || (*f == setup::Field::Password && matches!(problem, setup::Needs::PasswordRequired | setup::Needs::PasswordTooShort));
                 let wants = *f == setup::Field::Confirm && s.needs() == setup::Needs::Confirm;
                 draw_sans_sm(buf, w, h, g, bx + 2, ry, half, tr(label).as_bytes(), if wrong { bad } else { pal.text_dim });
                 let ring = if wrong { bad } else if focused || wants { pal.accent } else { pal.hairline };
-                draw_noir_well(buf, w, h, bx, ry + 20, half, 34, 9, ring, &pal);
+                draw_noir_well(buf, w, h, bx, ry + 18, half, 32, 9, ring, &pal);
                 let dots = (*len).min(24) as i32;
-                for d in 0..dots { fill_rounded_rect(buf, w, h, bx + 14 + d * 12, ry + 33, 8, 8, 4, pal.text); }
-                if focused { fill_solid(buf, w, h, bx + 14 + dots * 12, ry + 29, 2, 16, pal.accent); }
-                gui.push_hit(bx, ry + 20, half, 34, UiAction::SetupFocus(k as u8 + 1));
+                for d in 0..dots { fill_rounded_rect(buf, w, h, bx + 14 + d * 11, ry + 30, 7, 7, 4, pal.text); }
+                if focused { fill_solid(buf, w, h, bx + 14 + dots * 11, ry + 26, 2, 16, pal.accent); }
+                gui.push_hit(bx, ry + 18, half, 32, UiAction::SetupFocus(k as u8 + 1));
             }
-            ry += 66;
-            let (hint, col) = match (problem, s.needs()) {
-                (setup::Needs::Mismatch, _) => ("setup-password-mismatch", bad),
-                (setup::Needs::Confirm, _) => ("setup-password-confirm-needed", bad),
-                (_, setup::Needs::Confirm) => ("setup-password-confirm-now", pal.accent),
-                _ if s.password_len == 0 => ("setup-password-none", pal.text_dim),
-                _ => ("setup-password-match", pal.text_dim),
+            ry += 54;
+            let (hint_bytes, col): (&[u8], u32) = match (problem, s.needs()) {
+                (setup::Needs::PasswordRequired, _) => (b"Enter an 8+ character password to encrypt /home.", bad),
+                (setup::Needs::PasswordTooShort, _) => (b"Encrypted /home requires at least 8 characters.", bad),
+                (setup::Needs::Mismatch, _) => (b"The passwords don't match. Type it again in Confirm.", bad),
+                (setup::Needs::Confirm, _) => (b"Type the same password again in Confirm.", bad),
+                (setup::Needs::HomeEncryptFailed, _) => (b"Could not encrypt /home; check free space or turn off encryption to continue.", bad),
+                (_, setup::Needs::Confirm) => (b"Now type it again in Confirm.", pal.accent),
+                _ if s.password_len == 0 => (b"Leave both empty to use SexOS without a password (no /home encryption).", pal.text_dim),
+                _ => (b"Passwords match.", pal.mint),
             };
-            draw_sans_sm(buf, w, h, g, px + 2, ry, pw, tr(hint).as_bytes(), col);
-            ry += 30;
-            // Leeloo Multipass: the phone sign-in slot.
-            let card_h = 104.min(by - 52 - ry).max(60);
-            draw_noir_well(buf, w, h, px, ry, pw, card_h, 12, pal.hairline, &pal);
-            let q = (card_h - 24).min(72);
-            let (qx, qy) = (px + 14, ry + (card_h - q) / 2);
-            fill_rounded_rect(buf, w, h, qx, qy, q, q, 8, pal.control);
-            let f = q / 3;
-            for (fx, fy) in [(qx + 6, qy + 6), (qx + q - 6 - f, qy + 6), (qx + 6, qy + q - 6 - f)] {
-                fill_rounded_rect(buf, w, h, fx, fy, f, f, 3, pal.text_dim);
-                fill_rounded_rect(buf, w, h, fx + 3, fy + 3, f - 6, f - 6, 2, pal.control);
+            draw_sans_sm(buf, w, h, g, px + 2, ry, pw, hint_bytes, col);
+            ry += 22;
+
+            // Real /home AES-XTS encryption toggle (`sex_pdx::home_lock::SETUP`).
+            let enc_act = UiAction::SetupToggleEncryptHome;
+            draw_noir_well(buf, w, h, px, ry, pw, 40, 9, if s.encrypt_home { pal.accent } else { pal.hairline }, &pal);
+            let enc_title: &[u8] = if s.home_state != 0 {
+                b"Encrypted /home (AES-XTS /.home.sexcrypt) is already active"
+            } else {
+                b"Encrypt my home folder (/home with AES-XTS /.home.sexcrypt)"
+            };
+            draw_sans(buf, w, h, g, px + 12, ry + 5, pw - 74, enc_title, pal.text);
+            let sub_enc = alloc::format!("Protects /home files with your password ({} MiB encrypted container)", s.home_mib);
+            draw_sans_sm(buf, w, h, g, px + 12, ry + 22, pw - 74, sub_enc.as_bytes(), pal.text_dim);
+            if s.home_state == 0 {
+                draw_noir_toggle(buf, w, h, px + pw - 54, ry + 9, 42, 22, s.encrypt_home, gui.btn_state(enc_act), &pal);
+                gui.push_hit(px, ry, pw, 40, enc_act);
+            } else {
+                check(buf, w, h, px + pw - 28, ry + 12, pal.mint);
             }
-            let tx = qx + q + 16;
-            // "Add Phone..." (Wink): the phone's passkey then signs in on the lock screen.
-            let bw = 128;
-            let text_w = pw - q - 40 - if gui.account.phone { 0 } else { bw + 12 };
-            draw_sans_bold(buf, w, h, g, tx, ry + 14, text_w, 14, tr("setup-phone-title").as_bytes(), pal.text);
-            let (line, more) = if gui.account.phone { ("setup-phone-added", "setup-phone-another") } else { ("setup-phone-scan", "setup-phone-optional") };
-            draw_sans_sm(buf, w, h, g, tx, ry + 38, text_w, tr(line).as_bytes(), pal.text_dim);
-            draw_sans_sm(buf, w, h, g, tx, ry + 58, text_w, tr(more).as_bytes(), pal.text_dim);
+            ry += 48;
+
+            // Leeloo Multipass: the phone sign-in slot (Wink QR).
+            let card_h = (by - 40 - ry).clamp(58, 86);
+            draw_noir_well(buf, w, h, px, ry, pw, card_h, 12, pal.hairline, &pal);
+            let q = (card_h - 18).min(62);
+            let (qx, qy) = (px + 12, ry + (card_h - q) / 2);
+            fill_rounded_rect(buf, w, h, qx, qy, q, q, 8, pal.control);
+            let f = (q / 3).max(8);
+            for (fx, fy) in [(qx + 5, qy + 5), (qx + q - 5 - f, qy + 5), (qx + 5, qy + q - 5 - f)] {
+                fill_rounded_rect(buf, w, h, fx, fy, f, f, 3, pal.text_dim);
+                fill_rounded_rect(buf, w, h, fx + 3, fy + 3, (f - 6).max(2), (f - 6).max(2), 2, pal.control);
+            }
+            let tx = qx + q + 14;
+            let bw = 124;
+            let text_w = pw - q - 36 - if gui.account.phone { 0 } else { bw + 12 };
+            draw_sans_bold(buf, w, h, g, tx, ry + 10, text_w, 13, tr("setup-phone-title").as_bytes(), pal.text);
+            let line = if gui.account.phone { "setup-phone-added" } else { "setup-phone-scan" };
+            draw_sans_sm(buf, w, h, g, tx, ry + 32, text_w, tr(line).as_bytes(), pal.text_dim);
             if gui.account.phone {
                 panes::draw_check(buf, w, h, px + pw - 30, ry + 16, pal.mint);
             } else {
                 let act = UiAction::WinkAddPhone;
-                let (bx, byy) = (px + pw - bw - 14, ry + (card_h - 28) / 2);
+                let (bx, byy) = (px + pw - bw - 12, ry + (card_h - 28) / 2);
                 draw_candy_button(buf, w, h, bx, byy, bw, 28, 7, ButtonStyle::Primary, gui.btn_state(act), &pal);
                 let lbl = tr("setup-phone-add");
                 let lw = g.measure(1, 11, lbl.as_bytes()).min(bw - 8);
@@ -4609,16 +5097,111 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 gui.push_hit(bx, byy, bw, 28, act);
             }
         }
-        Step::Idle => {
-            for (i, (label, ..)) in setup::IDLE.iter().enumerate() {
-                let sel = i == s.idle;
-                let act = UiAction::SetupPick(i);
-                let fill = if sel { pal.selection } else if gui.hovered == Some(act) { pal.control_hover } else { pal.well };
-                fill_rounded_rect(buf, w, h, px, ry, pw, 40, 8, fill);
-                draw_sans_sm(buf, w, h, g, px + 14, ry + 13, pw - 48, tr(label).as_bytes(), if sel { pal.text } else { pal.text_dim });
-                if sel { check(buf, w, h, px + pw - 28, ry + 13, pal.accent); }
-                gui.push_hit(px, ry, pw, 40, act);
-                ry += 46;
+        Step::Display => {
+            // Display Scale segmented bar.
+            draw_noir_well(buf, w, h, px, ry, pw, 52, 10, pal.hairline, &pal);
+            draw_sans_bold(buf, w, h, g, px + 14, ry + 18, 120, 13, b"Display Scale", pal.text);
+            draw_segmented(
+                buf, w, h, g, gui, &pal,
+                px + 140, ry + 12, (pw - 154).max(150),
+                &[b"Auto", b"100%", b"200%", b"300%"],
+                s.display_scale.clamp(0, 3) as usize,
+                |i| UiAction::SetupSetScale(i as i32),
+            );
+            ry += 60;
+
+            // Night Light & Refresh Rate row.
+            draw_noir_well(buf, w, h, px, ry, pw, 52, 10, pal.hairline, &pal);
+            draw_sans_bold(buf, w, h, g, px + 14, ry + 18, 92, 13, b"Night Light", pal.text);
+            let nl_w = ((pw - 260) / 1).clamp(130, 220);
+            draw_segmented(
+                buf, w, h, g, gui, &pal,
+                px + 106, ry + 12, nl_w,
+                &[b"Off", b"Low", b"Med", b"Warm"],
+                s.night_light.clamp(0, 3) as usize,
+                |i| UiAction::SetupSetNightLight(i as i32),
+            );
+            let rr_name = sex_config::REFRESH_RATES.get(s.refresh_rate).copied().unwrap_or("auto");
+            let rr_lbl = panes::choice_label(id::REFRESH_RATE, rr_name);
+            let rr_act = UiAction::SetupStepRefreshRate(true);
+            let rr_w = (pw - 122 - nl_w).clamp(90, 150);
+            draw_candy_button(buf, w, h, px + pw - rr_w - 12, ry + 12, rr_w, 28, 7, ButtonStyle::Normal, gui.btn_state(rr_act), &pal);
+            draw_sans_sm(buf, w, h, g, px + pw - rr_w - 2, ry + 18, rr_w - 16, rr_lbl.as_bytes(), pal.text);
+            gui.push_hit(px + pw - rr_w - 12, ry + 12, rr_w, 28, rr_act);
+            ry += 60;
+
+            // GPU Mode selector: Hybrid Auto vs NVIDIA RTX 3070 Default vs Power Saver Intel/AMD.
+            draw_noir_well(buf, w, h, px, ry, pw, 62, 10, pal.hairline, &pal);
+            draw_sans_bold(buf, w, h, g, px + 14, ry + 8, pw - 28, 12, b"Graphics / GPU Mode", pal.text);
+            draw_segmented(
+                buf, w, h, g, gui, &pal,
+                px + 14, ry + 26, pw - 28,
+                &[b"Hybrid Auto", b"NVIDIA RTX 3070", b"Power Saver (iGPU)"],
+                s.gpu_mode.min(2),
+                UiAction::SetupSetGpuMode,
+            );
+            ry += 70;
+
+            // NVGSP.PAK firmware check & guidance card.
+            let card_h = (by - 40 - ry).clamp(58, 86);
+            draw_noir_well(buf, w, h, px, ry, pw, card_h, 10, pal.hairline, &pal);
+            let badge_col = match s.nvgsp {
+                setup::NvgspStatus::OnEsp => pal.mint,
+                setup::NvgspStatus::InStoreOnly => pal.honey,
+                setup::NvgspStatus::Missing => pal.danger,
+                setup::NvgspStatus::Unknown => pal.control,
+            };
+            let badge_ink = if s.nvgsp == setup::NvgspStatus::Unknown { pal.text_dim } else { 0x000B_0D12 };
+            let btxt = s.nvgsp.badge().as_bytes();
+            let bw = (g.measure(1, 10, btxt) + 18).clamp(112, 168);
+            draw_sans_bold(buf, w, h, g, px + 14, ry + 10, pw - bw - 34, 12, b"NVIDIA GSP Firmware Check", pal.text);
+            draw_candy_badge(buf, w, h, px + pw - bw - 12, ry + 8, bw, 20, badge_col, &pal);
+            draw_sans_bold(buf, w, h, g, px + pw - bw - 3, ry + 12, bw - 12, 10, btxt, badge_ink);
+            draw_sans_sm(buf, w, h, g, px + 14, ry + 34, pw - 28, s.nvgsp.guidance().as_bytes(), pal.text_dim);
+        }
+        Step::Install => {
+            if s.boot_mode.is_live() {
+                let used = render_install_picker(buf, w, h, g, gui, &pal, px, ry, pw, Some(2));
+                render_install_buttons(buf, w, h, g, gui, &pal, px, ry + used);
+            } else {
+                let language = sex_l10n::LANGUAGES.get(lang).map_or("English", |l| l.native);
+                let layout_name = LAYOUTS.get(s.layout).copied().unwrap_or("us");
+                let zone = ZONES.get(s.zone).copied().unwrap_or("UTC");
+                let wifi_txt: &[u8] = if gui.wifi.connected && gui.wifi.active_ssid_len > 0 {
+                    &gui.wifi.active_ssid[..gui.wifi.active_ssid_len]
+                } else if s.wifi_skipped_offline {
+                    b"Offline (skipped)"
+                } else {
+                    b"Not connected"
+                };
+                let sec_txt: &[u8] = if s.encrypt_home || s.has_encrypted_home {
+                    b"Password + Encrypted /home (AES-XTS)"
+                } else if s.has_password {
+                    b"Password set (/home unencrypted)"
+                } else {
+                    b"No password"
+                };
+                let gpu_lbl = match s.gpu_mode {
+                    1 => "NVIDIA RTX 3070 Default",
+                    2 => "Power Saver (Intel/AMD)",
+                    _ => "Hybrid Auto",
+                };
+                let rows: [(&[u8], &[u8]); 5] = [
+                    (b"Language & Clock", language.as_bytes()),
+                    (b"Keyboard & Zone", zone.as_bytes()),
+                    (b"Wi-Fi", wifi_txt),
+                    (b"Account & Home", sec_txt),
+                    (b"Graphics Mode", gpu_lbl.as_bytes()),
+                ];
+                for (k, v) in rows {
+                    fill_rounded_rect(buf, w, h, px, ry, pw, 32, 8, pal.well);
+                    draw_sans(buf, w, h, g, px + 14, ry + 8, pw / 2, k, pal.text_dim);
+                    let vw = g.measure(0, 13, v).min(pw / 2);
+                    draw_sans(buf, w, h, g, px + pw - 14 - vw, ry + 8, pw / 2, v, pal.text);
+                    ry += 38;
+                }
+                let _ = layout_name;
+                draw_sans_sm(buf, w, h, g, px + 2, ry + 6, pw, b"All settings are saved. Click Start Using SexOS to open your desktop.", pal.text_dim);
             }
         }
         Step::Done => {
@@ -4643,7 +5226,7 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
     }
 
     if !status.is_empty() {
-        draw_sans_sm(buf, w, h, g, px, by - 26, pw, status, pal.accent);
+        draw_sans_sm(buf, w, h, g, px, by - 24, pw, status, pal.accent);
     }
     let button = |buf: &mut [u32], g: &mut Glyphs, gui: &mut GuiState, x: i32, bw: i32, label: &[u8], style: ButtonStyle, act: UiAction| {
         draw_candy_button(buf, w, h, x, by, bw, 32, 9, style, gui.btn_state(act), &pal);
@@ -4652,32 +5235,36 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
         gui.push_hit(x, by, bw, 32, act);
     };
     if s.step != Step::Done {
-        let (finish, without, plain) = (tr("setup-finish-button"), tr("setup-continue-no-password"), tr("setup-continue"));
-        let mut next: &[u8] = match s.step {
-            Step::Idle => finish.as_bytes(),
-            Step::Account if s.password_len == 0 => without.as_bytes(),
-            _ => plain.as_bytes(),
+        let (without, plain) = (tr("setup-continue-no-password"), tr("setup-continue"));
+        let finish_start = b"Start Using SexOS";
+        let finish_reboot = b"Reboot into Installed System";
+        let (mut next, next_act): (&[u8], UiAction) = match s.step {
+            Step::Install if s.install_done => (finish_reboot, UiAction::SetupReboot),
+            Step::Install => (finish_start, UiAction::SetupNext),
+            Step::Account if s.password_len == 0 && !s.encrypt_home => (without.as_bytes(), UiAction::SetupNext),
+            _ => (plain.as_bytes(), UiAction::SetupNext),
         };
         let back_label = tr("setup-back");
-        let back_bw = (g.measure(0, 13, back_label.as_bytes()) + 32).max(88);
-        let back_w = if s.step != Step::Language { back_bw + 8 } else { 0 };
+        let back_bw = (g.measure(0, 13, back_label.as_bytes()) + 30).max(84);
+        let back_w = if s.step != Step::Welcome { back_bw + 8 } else { 0 };
         let later_label = tr("setup-later");
-        let later_w = (g.measure(0, 13, later_label.as_bytes()) + 24).max(120);
-        let mut nw = (g.measure(0, 13, next) + 36).max(112);
-        // Narrow windows: the short label first, then Set Up Later above the row,
-        // so no two buttons ever overlap.
-        if later_w + 8 + back_w + nw > pw && s.step == Step::Account {
-            next = plain.as_bytes();
-            nw = (g.measure(0, 13, next) + 36).max(112);
+        let later_w = (g.measure(0, 13, later_label.as_bytes()) + 22).max(114);
+        let mut nw = (g.measure(0, 13, next) + 32).max(108);
+        if later_w + 8 + back_w + nw > pw && matches!(s.step, Step::Account | Step::Install) {
+            next = if s.step == Step::Install { b"Finish" } else { plain.as_bytes() };
+            nw = (g.measure(0, 13, next) + 32).max(108);
         }
-        let later_y = if later_w + 8 + back_w + nw > pw { by - 40 } else { by };
+        let later_y = if later_w + 8 + back_w + nw > pw { by - 38 } else { by };
         draw_candy_button(buf, w, h, px, later_y, later_w, 32, 9, ButtonStyle::Normal, gui.btn_state(UiAction::SetupSkip), &pal);
         let lw = g.measure(0, 13, later_label.as_bytes()).min(later_w - 12);
         draw_sans(buf, w, h, g, px + (later_w - lw) / 2, later_y + 8, later_w - 12, later_label.as_bytes(), button_text_color(ButtonStyle::Normal, &pal));
         gui.push_hit(px, later_y, later_w, 32, UiAction::SetupSkip);
-        let blocked = matches!(s.needs(), setup::Needs::Zone | setup::Needs::Language);
-        button(buf, g, gui, px + pw - nw, nw, next, if blocked { ButtonStyle::Disabled } else { ButtonStyle::Primary }, UiAction::SetupNext);
-        if s.step != Step::Language {
+        let blocked = matches!(
+            s.needs(),
+            setup::Needs::Zone | setup::Needs::Language | setup::Needs::PasswordRequired | setup::Needs::PasswordTooShort
+        );
+        button(buf, g, gui, px + pw - nw, nw, next, if blocked { ButtonStyle::Disabled } else { ButtonStyle::Primary }, next_act);
+        if s.step != Step::Welcome {
             button(buf, g, gui, px + pw - nw - 8 - back_bw, back_bw, back_label.as_bytes(), ButtonStyle::Normal, UiAction::SetupBack);
         }
     }
@@ -4827,11 +5414,81 @@ mod tests {
             assert!(gui.hit_count >= SIDEBAR_ITEMS.len());
         }
         let mut s = Setup::new();
-        for _ in 0..4 {
+        for step_idx in 0..8 {
+            if step_idx == 1 { s.pick(0); } // pick English on Language step
             render_setup_gui(&mut buf, 920, 640, &mut g, &mut gui, &s, b"");
             s.next();
         }
         render_setup_gui(&mut buf, 920, 640, &mut g, &mut gui, &s, b"Done");
+    }
+
+    #[test]
+    fn oobe_8_step_wizard_and_display_home_lock_hitboxes_render() {
+        let cfg = Config::new();
+        let m = Model::new(cfg);
+        let mut gui = GuiState::new();
+        let mut g = Glyphs::new();
+        let mut buf = vec![0u32; 1100 * 720];
+        let has = |gui: &GuiState, act: UiAction| gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == act);
+
+        // Display pane exposes Scale, Refresh Rate, GPU Mode, Night Light.
+        gui.view = SidebarView::Display;
+        gui.nvgsp_status = setup::NvgspStatus::Missing;
+        render_gui(&mut buf, 1100, 720, &mut g, &mut gui, &m);
+        assert!(has(&gui, UiAction::OpenMenu(id::REFRESH_RATE)));
+        assert!(has(&gui, UiAction::SetSettingValue(id::GPU_MODE, 0)));
+        assert!(has(&gui, UiAction::SetSettingValue(id::GPU_MODE, 1)));
+        assert!(has(&gui, UiAction::SetSettingValue(id::GPU_MODE, 2)));
+
+        // Privacy & Accounts expose HomeEncryptStart when unencrypted, HomeChangePasswordStart when encrypted.
+        gui.view = SidebarView::Privacy;
+        gui.account.home_state = 0;
+        render_gui(&mut buf, 1100, 720, &mut g, &mut gui, &m);
+        assert!(has(&gui, UiAction::HomeEncryptStart));
+        gui.account.home_state = 2;
+        render_gui(&mut buf, 1100, 720, &mut g, &mut gui, &m);
+        assert!(has(&gui, UiAction::HomeChangePasswordStart));
+
+        // 8-step OOBE hitboxes across all steps.
+        let mut s = Setup::new();
+        s.set_boot_mode_from_facts(b"slot=none\n");
+        s.nvgsp = setup::NvgspStatus::InStoreOnly;
+        render_setup_gui(&mut buf, 1100, 720, &mut g, &mut gui, &s, b"");
+        assert!(has(&gui, UiAction::SetupNext));
+        assert!(has(&gui, UiAction::SetupSkip));
+        s.next(); // -> Language
+        s.pick(0);
+        render_setup_gui(&mut buf, 1100, 720, &mut g, &mut gui, &s, b"");
+        assert!(has(&gui, UiAction::SetupFormatsStep(true)));
+        assert!(has(&gui, UiAction::SetupToggleHour24));
+        s.next(); // -> Layout
+        render_setup_gui(&mut buf, 1100, 720, &mut g, &mut gui, &s, b"");
+        assert!(has(&gui, UiAction::SetupKeyTestFocus));
+        s.next(); // -> Wifi
+        render_setup_gui(&mut buf, 1100, 720, &mut g, &mut gui, &s, b"");
+        assert!(has(&gui, UiAction::WifiScan));
+        assert!(has(&gui, UiAction::SetupWifiOfflineSkip));
+        assert!(has(&gui, UiAction::SetupWifiFocusSsid));
+        assert!(has(&gui, UiAction::SetupWifiFocusPass));
+        s.skip_wifi(); // -> Zone
+        render_setup_gui(&mut buf, 1100, 720, &mut g, &mut gui, &s, b"");
+        assert!(has(&gui, UiAction::SetupZoneUseSuggested));
+        assert!(has(&gui, UiAction::SetupToggleNtp));
+        s.next(); // -> Account
+        render_setup_gui(&mut buf, 1100, 720, &mut g, &mut gui, &s, b"");
+        assert!(has(&gui, UiAction::SetupToggleEncryptHome));
+        assert!(has(&gui, UiAction::WinkAddPhone));
+        s.next(); // -> Display
+        render_setup_gui(&mut buf, 1100, 720, &mut g, &mut gui, &s, b"");
+        assert!(has(&gui, UiAction::SetupSetScale(2)));
+        assert!(has(&gui, UiAction::SetupSetNightLight(1)));
+        assert!(has(&gui, UiAction::SetupStepRefreshRate(true)));
+        assert!(has(&gui, UiAction::SetupSetGpuMode(1)));
+        s.next(); // -> Install (live media)
+        gui.install.parse_raw(b"DISK 10000000\nFREE 2048 8000000\n");
+        render_setup_gui(&mut buf, 1100, 720, &mut g, &mut gui, &s, b"");
+        assert!(has(&gui, UiAction::InstallPlan));
+        assert!(has(&gui, UiAction::InstallExecute));
     }
 
     #[test]
@@ -4983,6 +5640,7 @@ mod snapshots {
         let mut buf = vec![0u32; w * h];
         let at = |gui: &GuiState, act: UiAction| gui.hits[..gui.hit_count].iter().flatten().find(|r| r.action == act).map(|r| r.x + r.w / 2);
         let mut s = Setup::new();
+        s.next(); // Welcome -> Language
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
         let (next_ltr, later_ltr) = (at(&gui, UiAction::SetupNext).unwrap(), at(&gui, UiAction::SetupSkip).unwrap());
         assert!(next_ltr > later_ltr, "English: Continue on the right");
@@ -5041,13 +5699,14 @@ mod snapshots {
         let mut g = Glyphs::new();
         let mut gui = GuiState::new();
         for w in (300..1300).step_by(25) {
-            let h = 560;
+            let h = 620;
             let mut buf = vec![0u32; w * h];
             let mut s = Setup::new();
-            for _ in 0..4 {
+            for step_idx in 0..8 {
+                if step_idx == 1 { s.pick(0); }
                 render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
                 let hits: Vec<_> = gui.hits[..gui.hit_count].iter().flatten()
-                    .filter(|x| matches!(x.action, UiAction::SetupSkip | UiAction::SetupBack | UiAction::SetupNext)).copied().collect();
+                    .filter(|x| matches!(x.action, UiAction::SetupSkip | UiAction::SetupBack | UiAction::SetupNext | UiAction::SetupReboot)).copied().collect();
                 for (i, a) in hits.iter().enumerate() {
                     for b in &hits[i + 1..] {
                         let apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
@@ -5183,46 +5842,56 @@ mod snapshots {
         gui.menu = None;
         let mut s = Setup::new();
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
-        dump("setup0-language", &buf, w, h);
+        dump("setup0-welcome", &buf, w, h);
+        s.next(); // -> Language
+        render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
+        dump("setup1-language", &buf, w, h);
         s.next();
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
-        dump("setup0-language-missing", &buf, w, h);
+        dump("setup1-language-missing", &buf, w, h);
         for tag in ["ja", "he", "ka", "uk"] {
             let mut t = Setup::new();
+            t.next();
             t.pick(sex_l10n::LANGUAGES.iter().position(|l| l.tag == tag).unwrap());
             render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &t, b"");
-            dump(&format!("setup0-language-{tag}"), &buf, w, h);
+            dump(&format!("setup1-language-{tag}"), &buf, w, h);
             t.next();
             render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &t, b"");
-            dump(&format!("setup1-keyboard-{tag}"), &buf, w, h);
+            dump(&format!("setup2-keyboard-{tag}"), &buf, w, h);
         }
         s.pick(sex_l10n::LANGUAGES.iter().position(|l| l.tag == "de").unwrap());
-        s.next();
+        s.next(); // -> Layout
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
-        dump("setup1-welcome", &buf, w, h);
-        s.next();
+        dump("setup2-keyboard", &buf, w, h);
+        s.next(); // -> Wifi
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
-        dump("setup2-zone", &buf, w, h);
-        s.next();
+        dump("setup3-wifi", &buf, w, h);
+        s.skip_wifi(); // -> Zone
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
-        dump("setup3-account-empty", &buf, w, h);
+        dump("setup4-zone", &buf, w, h);
+        s.next(); // -> Account
+        render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
+        dump("setup5-account-empty", &buf, w, h);
         for c in b"Andreas" { s.typed(*c); }
         s.enter();
         for c in b"secret" { s.typed(*c); }
         s.next();
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
-        dump("setup3-account", &buf, w, h);
+        dump("setup5-account", &buf, w, h);
         for c in b"secrex" { s.typed(*c); }
         s.next();
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
-        dump("setup3-mismatch", &buf, w, h);
+        dump("setup5-mismatch", &buf, w, h);
         for c in b"secret" { s.typed(*c); }
-        s.next();
+        s.next(); // -> Display
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
-        dump("setup4-idle", &buf, w, h);
-        s.next();
+        dump("setup6-display", &buf, w, h);
+        s.next(); // -> Install
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
-        dump("setup5-done", &buf, w, h);
+        dump("setup7-install", &buf, w, h);
+        s.next(); // -> Done
+        render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
+        dump("setup8-done", &buf, w, h);
         let mut cfg = Config::new();
         let _ = cfg.set(id::SETUP_LATER, 1);
         let later = Model::new(cfg);
