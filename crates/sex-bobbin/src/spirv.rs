@@ -93,6 +93,7 @@ pub mod op {
     pub const GROUP_NON_UNIFORM_LOGICAL_OR: u16 = 363;
     pub const GROUP_NON_UNIFORM_LOGICAL_XOR: u16 = 364;
     pub const BIT_REVERSE: u16 = 204;
+    pub const SWITCH: u16 = 251;
     pub const BIT_COUNT: u16 = 205;
     pub const F_MUL: u16 = 133;
     pub const SHIFT_RIGHT_LOGICAL: u16 = 194;

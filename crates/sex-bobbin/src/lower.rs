@@ -1590,6 +1590,8 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
     }
     // Open loops: (merge label, convergence barrier, BSSY position).
     let mut open: Vec<(u32, u8, usize)> = Vec::new();
+    // Case labels of the switches lowered so far, with their merges.
+    let mut switch_cases: BTreeMap<u32, u32> = BTreeMap::new();
     let mut block = 0usize;
     let mut first_label = true;
     for &(at, unrolled) in &seq {
@@ -1702,8 +1704,63 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     }
                 }
             }
+            op::SWITCH => {
+                // A selection with many arms: each case block runs as predicated code
+                // under `selector == literal` (any of its literals), the default under
+                // none of them. Fallthrough from one case into another is refused.
+                let merge = l.pending_merge.take().ok_or(Error::Shape("OpSwitch without OpSelectionMerge"))?;
+                let cur = l.pred;
+                let sel = l.get(arg(0)?)?;
+                let default = arg(1)?;
+                let pairs: Vec<(u32, u32)> = a[2..].chunks(2).map(|c| (c[0], *c.get(1).unwrap_or(&merge))).collect();
+                let mut targets: Vec<(u32, Cond)> = Vec::new();
+                let mut any = (VPT, true);
+                for &(lit, label) in &pairs {
+                    let hit = match sel {
+                        Val::K(k) => (VPT, k != lit),
+                        v => {
+                            let r = l.reg(v)?;
+                            let p = l.new_pred()?;
+                            l.emit_unpredicated(OpR::Isetp { p, a: r, b: SrcR::Imm(lit), cmp: Cmp::Eq, signed: false, acc: VPT });
+                            (p, false)
+                        }
+                    };
+                    any = l.plop(any, hit, TRUE, |a, b, _| a || b)?;
+                    match targets.iter_mut().find(|t| t.0 == label) {
+                        Some(t) => t.1 = l.plop(t.1, hit, TRUE, |a, b, _| a || b)?,
+                        None => targets.push((label, hit)),
+                    }
+                }
+                let none = (any.0, !any.1);
+                match targets.iter_mut().find(|t| t.0 == default) {
+                    Some(t) => t.1 = l.plop(t.1, none, TRUE, |a, b, _| a || b)?,
+                    None => targets.push((default, none)),
+                }
+                let mut to_merge = (VPT, true);
+                for (label, c) in targets {
+                    let c = l.and(cur, c)?;
+                    if label == merge {
+                        to_merge = l.plop(to_merge, c, TRUE, |a, b, _| a || b)?;
+                    } else {
+                        if l.label_pred.contains_key(&label) {
+                            return Err(Error::Shape("switch case reached twice"));
+                        }
+                        l.label_pred.insert(label, Some(c));
+                        l.edge(&phis, cur_label, label, Some(c))?;
+                        switch_cases.insert(label, merge);
+                    }
+                }
+                if to_merge != (VPT, true) {
+                    l.edge(&phis, cur_label, merge, Some(to_merge))?;
+                }
+                l.label_pred.insert(merge, cur);
+            }
             op::BRANCH => {
                 let target = arg(0)?;
+                if switch_cases.contains_key(&target) {
+                    // Case labels are reached only from their OpSwitch.
+                    return Err(Error::Shape("switch case falling through into another"));
+                }
                 l.edge(&phis, cur_label, target, l.pred)?;
                 if l.pred.is_some() {
                     if l.label_pred.contains_key(&target) && !loop_targets.contains(&target) {

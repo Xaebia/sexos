@@ -1038,6 +1038,128 @@ pub fn local_arrays() -> Vec<u32> {
     end(s.c)
 }
 
+/// `switch`, 64 threads (`uint x = a[i]`):
+/// ```glsl
+/// uint r; switch (x % 6u) { case 0: r = x * 2; break; case 1: case 4: r = x + 100; break;
+///   case 3: r = 7; break; default: r = 999; }                      // o[4i] = r (a phi)
+/// uint q = 3; if (x > 20u) { switch (i % 3u) { case 2: q = 1; break; default: q = 2; } }
+/// uint t = 5; switch (x % 4u) { case 1: t = 11; break; case 2: t = 22; break; }
+/// uint acc = 0; for (uint k = 0; k < 4; k++) switch (k) { case 0: acc += x; break;
+///   case 2: acc += 1000; break; default: acc += k; }
+/// o[4i+1] = q; o[4i+2] = t; o[4i+3] = acc;
+/// ```
+pub fn switches() -> Vec<u32> {
+    let mut s = v4(false, false, false, 4);
+    let (uint, boolean) = (s.c.uint, s.c.boolean);
+    let kper = s.k(4);
+    let kj: Vec<u32> = (0..4).map(|j| s.k(j)).collect();
+    let (k6, k2, k100, k7, k999, k3, k20, k1, k5, k4, k11, k22, k1000) =
+        (s.k(6), s.k(2), s.k(100), s.k(7), s.k(999), s.k(3), s.k(20), s.k(1), s.k(5), s.k(4), s.k(11), s.k(22), s.k(1000));
+    let k0 = s.c.c0;
+    let pu = s.c.b.ty(op::TYPE_POINTER, &[storage::FUNCTION, uint]);
+    s.begin(false, false);
+    let (x, i) = (s.x, s.i);
+    let qv = s.v(op::VARIABLE, pu, &[storage::FUNCTION]);
+    let tv = s.v(op::VARIABLE, pu, &[storage::FUNCTION]);
+    let av = s.v(op::VARIABLE, pu, &[storage::FUNCTION]);
+    let kv = s.v(op::VARIABLE, pu, &[storage::FUNCTION]);
+    let b = &mut s.c.b;
+    let id = |b: &mut Builder| b.id();
+    // 1: switch with a phi at the merge.
+    let (c0, c14, c3, cd, m1) = (id(b), id(b), id(b), id(b), id(b));
+    let sel = b.val(op::U_MOD, uint, &[x, k6]);
+    b.code(op::SELECTION_MERGE, &[m1, 0]);
+    b.code(op::SWITCH, &[sel, cd, 0, c0, 1, c14, 4, c14, 3, c3]);
+    b.code(op::LABEL, &[c0]);
+    let r0 = b.val(op::I_MUL, uint, &[x, k2]);
+    b.code(op::BRANCH, &[m1]);
+    b.code(op::LABEL, &[c14]);
+    let r1 = b.val(op::I_ADD, uint, &[x, k100]);
+    b.code(op::BRANCH, &[m1]);
+    b.code(op::LABEL, &[c3]);
+    b.code(op::BRANCH, &[m1]);
+    b.code(op::LABEL, &[cd]);
+    b.code(op::BRANCH, &[m1]);
+    b.code(op::LABEL, &[m1]);
+    let r = b.val(op::PHI, uint, &[r0, c0, r1, c14, k7, c3, k999, cd]);
+    // 2: a switch inside an if.
+    b.code(op::STORE, &[qv, k3]);
+    let big = b.val(op::U_GREATER_THAN, boolean, &[x, k20]);
+    let (then, m2, c2, d2, m2s) = (id(b), id(b), id(b), id(b), id(b));
+    b.code(op::SELECTION_MERGE, &[m2, 0]);
+    b.code(op::BRANCH_CONDITIONAL, &[big, then, m2]);
+    b.code(op::LABEL, &[then]);
+    let i3 = b.val(op::U_MOD, uint, &[i, k3]);
+    b.code(op::SELECTION_MERGE, &[m2s, 0]);
+    b.code(op::SWITCH, &[i3, d2, 2, c2]);
+    b.code(op::LABEL, &[c2]);
+    b.code(op::STORE, &[qv, k1]);
+    b.code(op::BRANCH, &[m2s]);
+    b.code(op::LABEL, &[d2]);
+    b.code(op::STORE, &[qv, k2]);
+    b.code(op::BRANCH, &[m2s]);
+    b.code(op::LABEL, &[m2s]);
+    b.code(op::BRANCH, &[m2]);
+    b.code(op::LABEL, &[m2]);
+    // 3: default straight to the merge.
+    b.code(op::STORE, &[tv, k5]);
+    let x4 = b.val(op::U_MOD, uint, &[x, k4]);
+    let (c31, c32, m3) = (id(b), id(b), id(b));
+    b.code(op::SELECTION_MERGE, &[m3, 0]);
+    b.code(op::SWITCH, &[x4, m3, 1, c31, 2, c32]);
+    b.code(op::LABEL, &[c31]);
+    b.code(op::STORE, &[tv, k11]);
+    b.code(op::BRANCH, &[m3]);
+    b.code(op::LABEL, &[c32]);
+    b.code(op::STORE, &[tv, k22]);
+    b.code(op::BRANCH, &[m3]);
+    b.code(op::LABEL, &[m3]);
+    // 4: a switch in a loop.
+    b.code(op::STORE, &[av, k0]);
+    b.code(op::STORE, &[kv, k0]);
+    let (h, body, cont, lm, l0, l2, ld, ms) = (id(b), id(b), id(b), id(b), id(b), id(b), id(b), id(b));
+    b.code(op::BRANCH, &[h]);
+    b.code(op::LABEL, &[h]);
+    b.code(op::LOOP_MERGE, &[lm, cont, 0]);
+    let kk = b.val(op::LOAD, uint, &[kv]);
+    let more = b.val(op::U_LESS_THAN, boolean, &[kk, k4]);
+    b.code(op::BRANCH_CONDITIONAL, &[more, body, lm]);
+    b.code(op::LABEL, &[body]);
+    let kk2 = b.val(op::LOAD, uint, &[kv]);
+    b.code(op::SELECTION_MERGE, &[ms, 0]);
+    b.code(op::SWITCH, &[kk2, ld, 0, l0, 2, l2]);
+    b.code(op::LABEL, &[l0]);
+    let a0 = b.val(op::LOAD, uint, &[av]);
+    let a0 = b.val(op::I_ADD, uint, &[a0, x]);
+    b.code(op::STORE, &[av, a0]);
+    b.code(op::BRANCH, &[ms]);
+    b.code(op::LABEL, &[l2]);
+    let a2 = b.val(op::LOAD, uint, &[av]);
+    let a2 = b.val(op::I_ADD, uint, &[a2, k1000]);
+    b.code(op::STORE, &[av, a2]);
+    b.code(op::BRANCH, &[ms]);
+    b.code(op::LABEL, &[ld]);
+    let a3 = b.val(op::LOAD, uint, &[av]);
+    let a3 = b.val(op::I_ADD, uint, &[a3, kk2]);
+    b.code(op::STORE, &[av, a3]);
+    b.code(op::BRANCH, &[ms]);
+    b.code(op::LABEL, &[ms]);
+    b.code(op::BRANCH, &[cont]);
+    b.code(op::LABEL, &[cont]);
+    let kn = b.val(op::LOAD, uint, &[kv]);
+    let kn = b.val(op::I_ADD, uint, &[kn, k1]);
+    b.code(op::STORE, &[kv, kn]);
+    b.code(op::BRANCH, &[h]);
+    b.code(op::LABEL, &[lm]);
+    let q = b.val(op::LOAD, uint, &[qv]);
+    let t = b.val(op::LOAD, uint, &[tv]);
+    let acc = b.val(op::LOAD, uint, &[av]);
+    for (n, v) in [r, q, t, acc].into_iter().enumerate() {
+        s.out(kper, kj[n], v);
+    }
+    end(s.c)
+}
+
 pub mod lang {
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1374,6 +1496,18 @@ pub mod lang {
             buffers: vec![x, y.iter().map(|v| v.to_bits()).collect(), vec![0; 64 * 7]],
             checks: vec![(2, want, vec![EXACT; 64 * 7])],
         });
+        // Switches.
+        let x: Vec<u32> = (0..64u32).map(|i| i * 7 + 3).collect();
+        let mut want = Vec::new();
+        for i in 0..64u32 {
+            let x = x[i as usize];
+            let r = match x % 6 { 0 => x * 2, 1 | 4 => x + 100, 3 => 7, _ => 999 };
+            let q = if x > 20 { if i % 3 == 2 { 1 } else { 2 } } else { 3 };
+            let t = match x % 4 { 1 => 11, 2 => 22, _ => 5 };
+            let acc = x + 1 + 1000 + 3;
+            want.extend([r, q, t, acc]);
+        }
+        out.push(Case { name: "lang_switches", spirv: super::switches(), buffers: vec![x, vec![0; 64], vec![0; 256]], checks: vec![(2, want, vec![EXACT; 256])] });
         out
     }
 }
