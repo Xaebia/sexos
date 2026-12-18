@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:856f461efe3c31a8ca28bed97ba7a9a46919e7461cdcfa3e213d3db165d301d8'),  # Host-arch cfg(target_arch=x86_64) fail-closed guards around syscall0-6; no wait logic change, 2026-12-18
+
     ('observer', 'crates/sex-pdx/src/crash_log.rs', '234aed31cefa514e7d78c1413025b76bf7664072aa2247bd8fc554595e0a4bd8'),  # Host-arch cfg(target_arch=x86_64) guard only around syscall asm; no observer change, 2026-12-18
 
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:5e975a0433c9b7fdebaecf17e570badf3d756ce35687c285977197ca8554c9a4'),  # Host-arch cfg(target_arch=x86_64) guard only around syscall0-6 asm; no wait logic change, 2026-12-18

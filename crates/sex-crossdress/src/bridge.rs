@@ -105,6 +105,36 @@ pub fn resolve_confined_path(
         }
     }
 
+    // Check if `cwd` itself escapes or lies outside configured mounts before resolution.
+    if !raw_path.starts_with('/') {
+        let mut cwd_depth = 0usize;
+        let mut cwd_mount: Option<&ConfinedMount> = None;
+        for m in &mounts.mounts {
+            let p = m.guest_prefix.trim_end_matches('/');
+            if cwd == p || cwd.starts_with(&format!("{p}/")) {
+                if cwd_mount.map_or(true, |b| p.len() > b.guest_prefix.len()) {
+                    cwd_mount = Some(m);
+                }
+            }
+        }
+        let Some(cm) = cwd_mount else {
+            return Err(PathError::Escape);
+        };
+        let min_d = cm.guest_prefix.trim_end_matches('/').split('/').filter(|s| !s.is_empty()).count();
+        for seg in cwd.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if cwd_depth <= min_d {
+                        return Err(PathError::Escape);
+                    }
+                    cwd_depth -= 1;
+                }
+                _ => cwd_depth += 1,
+            }
+        }
+    }
+
     // Build raw combined path before lexical normalization so `..` at mount boundaries
     // cannot escape even when starting from a relative `cwd`.
     let combined = if raw_path.starts_with('/') {

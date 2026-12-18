@@ -413,7 +413,7 @@ pub fn pdx_try_listen_raw(slot: u64) -> Option<PdxMessage> {
 
 #[cfg(not(target_arch = "x86_64"))]
 pub fn pdx_try_listen_raw(_slot: u64) -> Option<PdxMessage> {
-    None
+    unreachable!("x86_64 syscall invoked on non-x86_64 host")
 }
 
 /// Spin-receive from default message ring (Slot 0).
@@ -461,7 +461,9 @@ pub fn sys_yield() {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn sys_yield() {}
+pub fn sys_yield() {
+    unreachable!("x86_64 syscall invoked on non-x86_64 host")
+}
 
 /// Wait for this domain's own inbox/reply activity without consuming a message.
 /// There is no target-domain argument and no authority to wake another task.
@@ -480,7 +482,9 @@ pub fn sys_wait_self() {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn sys_wait_self() {}
+pub fn sys_wait_self() {
+    unreachable!("x86_64 syscall invoked on non-x86_64 host")
+}
 
 /// Pause this BOOT-created main task until inbox/reply activity or a bounded
 /// nominal timer delay (1..=64 ticks). Wakes can be spurious/coalesced; callers
@@ -501,7 +505,7 @@ pub fn sys_wait_self_ticks(ticks:u64)->Result<(),u64>{
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn sys_wait_self_ticks(_ticks: u64) -> Result<(), u64> { Ok(()) }
+pub fn sys_wait_self_ticks(_ticks: u64) -> Result<(), u64> { Err(ERR_CAP_INVALID) }
 
 pub const SYSCALL_GET_TICKS: u64 = 34;
 
@@ -523,7 +527,9 @@ pub fn get_ticks() -> u64 {
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
-pub fn get_ticks() -> u64 { 0 }
+pub fn get_ticks() -> u64 {
+    unreachable!("x86_64 syscall invoked on non-x86_64 host")
+}
 
 pub fn sched_yield() {
     sys_yield();
@@ -551,7 +557,7 @@ pub unsafe fn sys_set_state(state: u64) -> u64 {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub unsafe fn sys_set_state(_state: u64) -> u64 { 0 }
+pub unsafe fn sys_set_state(_state: u64) -> u64 { ERR_CAP_INVALID }
 
 // Capability slots — single source of truth for all protection domains.
 // These are capability graph edges, NOT service ports.
@@ -1026,7 +1032,9 @@ pub fn sys_map_pci_bar(cap_slot: u64, bar_index: u64, map_size: u64) -> u64 {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn sys_map_pci_bar(_cap_slot: u64, _bar_index: u64, _map_size: u64) -> u64 { 0 }
+pub fn sys_map_pci_bar(_cap_slot: u64, _bar_index: u64, _map_size: u64) -> u64 {
+    unreachable!("x86_64 syscall invoked on non-x86_64 host")
+}
 
 // ── Block DMA protocol (SLOT_BLOCK, namespace B0-BF assigned) ──
 // Commands: sent as pdx_call opcode (rsi), decoded by sexdrive as msg.type_id.

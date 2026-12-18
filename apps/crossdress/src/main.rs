@@ -23,7 +23,7 @@ use sex_crossdress::bridge::{
     ClipboardError, FsDirEntry, FsError, FsStat, GuestFsBackend, HostClipboard, SoundSink,
 };
 use sex_crossdress::clap::{self, ClapPlugin, ParamChange};
-use sex_crossdress::elf::build_test_elf64;
+use sex_crossdress::elf::{build_test_elf64, Elf64};
 use sex_crossdress::launch_args::{parse_launch_line, LaunchOptions};
 use sex_crossdress::linux::{LinuxHost, LinuxProcess, LinuxStop};
 use sex_crossdress::process::{Host, Stop, WinProcess};
@@ -763,17 +763,39 @@ impl LinuxHost for SingleWindowLinuxHost<'_> {
 }
 
 fn linux_elf(p: &mut Program, elf: &[u8]) -> Result<LinuxStop, (&'static str, u64)> {
+    let parsed = Elf64::parse(elf).map_err(|_| ("parse_elf", 0))?;
+    let interp_bytes = match parsed.interp.as_deref() {
+        Some(path) => Some(read_file(path.as_bytes(), 32 << 20).map_err(|_| ("interp_read", 0))?),
+        None => None,
+    };
+
     let cell_mib = p.cell_mib;
     let ram = Ram::new(cell_mib << 20).ok_or(("cell_ram", cell_mib as u64))?;
-    let argv = if p.launch_opts.exe_path.is_empty() { "linux-app" } else { p.launch_opts.exe_path.as_str() };
-    let envp = [
-        "HOME=/home",
-        "XDG_RUNTIME_DIR=/run/user/1000",
-        "WAYLAND_DISPLAY=wayland-0",
-        "DISPLAY=:0",
-        "PULSE_SERVER=unix:/run/user/1000/pulse/native",
+    let argv0 = if p.launch_opts.exe_path.is_empty() { "linux-app" } else { p.launch_opts.exe_path.as_str() };
+    let mut argv_refs: Vec<&str> = Vec::with_capacity(1 + p.launch_opts.exe_args.len());
+    argv_refs.push(argv0);
+    for a in &p.launch_opts.exe_args {
+        argv_refs.push(a.as_str());
+    }
+    let mut env_owned: Vec<String> = alloc::vec![
+        String::from("HOME=/home"),
+        String::from("XDG_RUNTIME_DIR=/run/user/1000"),
+        String::from("WAYLAND_DISPLAY=wayland-0"),
+        String::from("DISPLAY=:0"),
+        String::from("PULSE_SERVER=unix:/run/user/1000/pulse/native"),
     ];
-    let mut proc = LinuxProcess::load(ram, elf, None, &[argv], &envp).map_err(|_| ("load_elf", 0))?;
+    for (k, v) in &p.launch_opts.env {
+        env_owned.push(format!("{}={}", k, v));
+    }
+    let env_refs: Vec<&str> = env_owned.iter().map(String::as_str).collect();
+    let mut proc = LinuxProcess::load(
+        ram,
+        elf,
+        interp_bytes.as_deref(),
+        &argv_refs,
+        &env_refs,
+    )
+    .map_err(|_| ("load_elf", 0))?;
     p.telemetry.mode = "Linux x86_64 ELF".into();
     p.telemetry.base = proc.elf.interp_base;
     p.telemetry.entry = proc.elf.entry_rip;
@@ -949,6 +971,10 @@ fn run_target(p: &mut Program, path: &[u8]) {
                 p.status = CellStatus::ExitedOk;
                 sex_pdx::serial_record!("[crossdress.linux.done] target={} task={}", p.window.target, p.window.task);
                 b"Crossdress: Linux ELF program finished cleanly. F11 closes."
+            }
+            Ok(LinuxStop::HostStopped) if p.closed => {
+                p.status = CellStatus::ExitedOk;
+                sex_app::launch::exit(0);
             }
             Ok(_) => {
                 p.status = CellStatus::Error;

@@ -61,8 +61,16 @@ impl SurfaceFrame {
         }
         let x0 = clip.x.max(0) as usize;
         let y0 = clip.y.max(0) as usize;
-        let x1 = (clip.x + clip.w as i32).min(fb_w as i32).max(0) as usize;
-        let y1 = (clip.y + clip.h as i32).min(fb_h as i32).max(0) as usize;
+        let x1 = (clip.x as i64)
+            .checked_add(clip.w as i64)
+            .unwrap_or(i64::MAX)
+            .min(fb_w as i64)
+            .max(0) as usize;
+        let y1 = (clip.y as i64)
+            .checked_add(clip.h as i64)
+            .unwrap_or(i64::MAX)
+            .min(fb_h as i64)
+            .max(0) as usize;
         let copy_w = (self.width as usize).min(x1.saturating_sub(x0));
         let copy_h = (self.height as usize).min(y1.saturating_sub(y0));
         for row in 0..copy_h {
@@ -520,7 +528,8 @@ impl DisplayBridge {
             if let Some(buf) = self.buffers.get(&bid).copied() {
                 if let Some(pool) = self.pools.get(&buf.pool_id) {
                     if let Some(raw) = memfd_bytes(pool.fd) {
-                        if let Some(pixels) = convert_shm_buffer(raw, &buf) {
+                        let pool_slice = raw.get(..raw.len().min(pool.size)).unwrap_or(raw);
+                        if let Some(pixels) = convert_shm_buffer(pool_slice, &buf) {
                             s.width = buf.width;
                             s.height = buf.height;
                             let entry = self.committed.entry(sid).or_insert_with(|| SurfaceFrame {

@@ -272,6 +272,10 @@ impl LinuxProcess {
             );
         }
 
+        let mut seed = [0u8; 8];
+        crate::elf::hardware_random_bytes(&mut seed)?;
+        let rng_state = u64::from_le_bytes(seed);
+
         let brk_start = elf.brk_start;
         Ok(Self {
             cell,
@@ -294,7 +298,7 @@ impl LinuxProcess {
             vmas: Vec::new(),
             fds,
             stdin_buf: VecDeque::new(),
-            rng_state: 0x5E50_533D_CAFE_BEEF,
+            rng_state,
             msrs_dirty: false,
         })
     }
@@ -949,10 +953,21 @@ impl LinuxProcess {
         iovcnt: usize,
         host: &mut impl LinuxHost,
     ) -> i64 {
+        const MAX_IOVEC_TOTAL: usize = 16 << 20;
         let Ok(iovs) = self.read_iovecs(iov_va, iovcnt) else {
             return EFAULT;
         };
-        let mut combined = Vec::new();
+        let mut total_len = 0usize;
+        for &(_, len) in &iovs {
+            let Some(next) = total_len.checked_add(len) else {
+                return EINVAL;
+            };
+            if next > MAX_IOVEC_TOTAL {
+                return EINVAL;
+            }
+            total_len = next;
+        }
+        let mut combined = Vec::with_capacity(total_len);
         for (base, len) in iovs {
             let Ok(piece) = self.read_user_vec(base, len) else {
                 return EFAULT;
@@ -1422,6 +1437,14 @@ impl LinuxProcess {
         next
     }
 
+    fn checked_pages(len: u64) -> Option<(u64, u64)> {
+        if len == 0 || len > MAX_MMAP_BYTES {
+            return None;
+        }
+        let aligned = len.checked_next_multiple_of(PAGE)?;
+        Some((aligned / PAGE, aligned))
+    }
+
     fn sys_mmap(
         &mut self,
         addr: u64,
@@ -1431,9 +1454,9 @@ impl LinuxProcess {
         fd: i32,
         offset: u64,
     ) -> i64 {
-        if len == 0 || len > MAX_MMAP_BYTES {
+        let Some((pages, aligned_len)) = Self::checked_pages(len) else {
             return EINVAL;
-        }
+        };
         // Strict W^X: forbid mapping simultaneously writable and executable pages.
         if prot & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
             return EACCES;
@@ -1443,23 +1466,36 @@ impl LinuxProcess {
             execute: prot & PROT_EXEC != 0,
             user: true,
         };
-        let pages = len.next_multiple_of(PAGE) / PAGE;
-        let aligned_len = pages * PAGE;
 
-        let target_va = if flags & MAP_FIXED != 0 && addr != 0 {
-            if addr % PAGE != 0 {
+        let target_va = if flags & MAP_FIXED != 0 {
+            if addr == 0 || addr % PAGE != 0 {
                 return EINVAL;
+            }
+            let Some(end) = addr.checked_add(aligned_len) else {
+                return ENOMEM;
+            };
+            if end > crate::cell::USER_TOP + 1 {
+                return ENOMEM;
             }
             let _ = self.cell.unmap(addr, pages);
             addr
-        } else if addr != 0 && addr % PAGE == 0 && !self.cell.is_taken(addr, aligned_len) {
+        } else if addr != 0
+            && addr % PAGE == 0
+            && addr.checked_add(aligned_len).is_some_and(|e| e <= crate::cell::USER_TOP + 1)
+            && !self.cell.is_taken(addr, aligned_len)
+        {
             addr
         } else {
-            let va = self
-                .cell
-                .find_free_va(self.next_mmap_va, pages)
-                .unwrap_or(self.next_mmap_va);
-            self.next_mmap_va = va + aligned_len;
+            let Some(va) = self.cell.find_free_va(self.next_mmap_va, aligned_len) else {
+                return ENOMEM;
+            };
+            let Some(next) = va.checked_add(aligned_len) else {
+                return ENOMEM;
+            };
+            if next > crate::cell::USER_TOP + 1 {
+                return ENOMEM;
+            }
+            self.next_mmap_va = next;
             va
         };
 
@@ -1490,8 +1526,14 @@ impl LinuxProcess {
     }
 
     fn sys_mprotect(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
-        if len == 0 || addr % PAGE != 0 {
+        if addr % PAGE != 0 {
             return EINVAL;
+        }
+        let Some((pages, aligned)) = Self::checked_pages(len) else {
+            return EINVAL;
+        };
+        if addr.checked_add(aligned).map_or(true, |e| e > crate::cell::USER_TOP + 1) {
+            return ENOMEM;
         }
         if prot & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
             return EACCES;
@@ -1501,16 +1543,20 @@ impl LinuxProcess {
             execute: prot & PROT_EXEC != 0,
             user: true,
         };
-        let pages = len.next_multiple_of(PAGE) / PAGE;
         self.cell.protect(addr, pages, access).map(|_| 0).unwrap_or(ENOMEM)
     }
 
     fn sys_munmap(&mut self, addr: u64, len: u64) -> i64 {
-        if len == 0 || addr % PAGE != 0 {
+        if addr % PAGE != 0 {
+            return EINVAL;
+        }
+        let Some((pages, aligned)) = Self::checked_pages(len) else {
+            return EINVAL;
+        };
+        if addr.checked_add(aligned).map_or(true, |e| e > crate::cell::USER_TOP + 1) {
             return EINVAL;
         }
         self.sync_mapped_memfds();
-        let pages = len.next_multiple_of(PAGE) / PAGE;
         let _ = self.cell.unmap(addr, pages);
         for v in &self.vmas {
             if v.va == addr {
@@ -1528,39 +1574,67 @@ impl LinuxProcess {
     }
 
     fn sys_mremap(&mut self, old_addr: u64, old_size: u64, new_size: u64, flags: u64) -> i64 {
-        if old_addr % PAGE != 0 || new_size == 0 || new_size > MAX_MMAP_BYTES {
+        if old_addr % PAGE != 0 {
             return EINVAL;
         }
-        let old_pages = old_size.next_multiple_of(PAGE) / PAGE;
-        let new_pages = new_size.next_multiple_of(PAGE) / PAGE;
+        let Some((old_pages, _)) = Self::checked_pages(old_size) else {
+            return EINVAL;
+        };
+        let Some((new_pages, new_aligned)) = Self::checked_pages(new_size) else {
+            return EINVAL;
+        };
+        let orig_access = self
+            .cell
+            .maps()
+            .iter()
+            .find(|m| m.access.user && old_addr >= m.va && old_addr < m.va + m.pages * PAGE)
+            .map(|m| m.access)
+            .unwrap_or(Access::USER_RW);
+        if orig_access.write && orig_access.execute {
+            return EACCES;
+        }
         if new_pages <= old_pages {
+            if new_pages < old_pages {
+                if let Some(tail) = old_addr.checked_add(new_aligned) {
+                    let _ = self.cell.unmap(tail, old_pages - new_pages);
+                }
+            }
             return old_addr as i64;
         }
         if flags & MREMAP_MAYMOVE == 0 {
             return ENOMEM;
         }
-        let new_va = self
-            .cell
-            .find_free_va(self.next_mmap_va, new_pages)
-            .unwrap_or(self.next_mmap_va);
-        self.next_mmap_va = new_va + new_pages * PAGE;
-        if self.cell.map(new_va, new_pages, Access::USER_RW).is_err() {
+        let Some(new_va) = self.cell.find_free_va(self.next_mmap_va, new_aligned) else {
+            return ENOMEM;
+        };
+        let Some(next) = new_va.checked_add(new_aligned) else {
+            return ENOMEM;
+        };
+        if next > crate::cell::USER_TOP + 1 {
+            return ENOMEM;
+        }
+        self.next_mmap_va = next;
+        if self.cell.map(new_va, new_pages, orig_access).is_err() {
             return ENOMEM;
         }
         let mut copy = vec![0u8; old_size as usize];
         if self.cell.read_user(old_addr, &mut copy).is_some() {
-            let _ = self.cell.write_user(new_va, &copy);
+            let _ = self.cell.write(new_va, &copy);
         }
         let _ = self.cell.unmap(old_addr, old_pages);
         new_va as i64
     }
 
     fn sys_brk(&mut self, new_brk: u64) -> i64 {
-        if new_brk == 0 || new_brk < self.brk_start {
+        if new_brk == 0 || new_brk < self.brk_start || new_brk > crate::cell::USER_TOP {
             return self.brk_cur as i64;
         }
-        let old_end = self.brk_cur.next_multiple_of(PAGE);
-        let new_end = new_brk.next_multiple_of(PAGE);
+        let Some(old_end) = self.brk_cur.checked_next_multiple_of(PAGE) else {
+            return self.brk_cur as i64;
+        };
+        let Some(new_end) = new_brk.checked_next_multiple_of(PAGE) else {
+            return self.brk_cur as i64;
+        };
         if new_end > old_end {
             let pages = (new_end - old_end) / PAGE;
             if self.cell.map(old_end, pages, Access::USER_RW).is_err() {

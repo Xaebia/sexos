@@ -414,16 +414,98 @@ pub unsafe extern "C" fn __assert_fail(expr: *const c_char, file: *const c_char,
     unsafe { crate::abort() }
 }
 
-/// `syscall()`: only the futex calls C++'s atomics make, as program-thread waits.
-/// Everything else is refused: C code reaches SexOS through its program, not here.
+/// `syscall()`: futex calls C++'s atomics make plus safe POSIX ports (`clock_gettime`, `gettid`, `epoll_*`, `eventfd`, `pipe2`, `getdents64`, `getrandom`).
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn syscall(n: c_long, mut args: ...) -> c_long {
     const SYS_FUTEX: c_long = 202;
-    if n != SYS_FUTEX { crate::set_errno(crate::ENOSYS); return -1; }
-    let (addr, op, val) = unsafe { (args.next_arg::<*const u32>(), args.next_arg::<c_int>(), args.next_arg::<u32>()) };
-    match op & 0x7F {
-        0 => { sex_pdx::program_threads::wait(addr, val); 0 }
-        1 => sex_pdx::program_threads::wake(addr, val as u64) as c_long,
+    const SYS_CLOCK_GETTIME: c_long = 228;
+    #[cfg(target_os = "hermit")] const SYS_GETTID: c_long = 186;
+    #[cfg(target_os = "hermit")] const SYS_EPOLL_CREATE: c_long = 213;
+    #[cfg(target_os = "hermit")] const SYS_GETDENTS64: c_long = 217;
+    #[cfg(target_os = "hermit")] const SYS_EPOLL_WAIT: c_long = 232;
+    #[cfg(target_os = "hermit")] const SYS_EPOLL_CTL: c_long = 233;
+    #[cfg(target_os = "hermit")] const SYS_EVENTFD: c_long = 284;
+    #[cfg(target_os = "hermit")] const SYS_EVENTFD2: c_long = 290;
+    #[cfg(target_os = "hermit")] const SYS_EPOLL_CREATE1: c_long = 291;
+    #[cfg(target_os = "hermit")] const SYS_DUP3: c_long = 292;
+    #[cfg(target_os = "hermit")] const SYS_PIPE2: c_long = 293;
+    #[cfg(target_os = "hermit")] const SYS_GETRANDOM: c_long = 318;
+
+    match n {
+        SYS_FUTEX => {
+            let (addr, op, val) = unsafe { (args.next_arg::<*const u32>(), args.next_arg::<c_int>(), args.next_arg::<u32>()) };
+            match op & 0x7F {
+                0 => { sex_pdx::program_threads::wait(addr, val); 0 }
+                1 => sex_pdx::program_threads::wake(addr, val as u64) as c_long,
+                _ => { crate::set_errno(crate::ENOSYS); -1 }
+            }
+        }
+        SYS_CLOCK_GETTIME => {
+            let clk = unsafe { args.next_arg::<c_int>() };
+            let ts = unsafe { args.next_arg::<*mut crate::time::timespec>() };
+            unsafe { crate::time::clock_gettime(clk, ts) as c_long }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_GETTID => crate::posix_ext::gettid() as c_long,
+        #[cfg(target_os = "hermit")]
+        SYS_EPOLL_CREATE => {
+            let sz = unsafe { args.next_arg::<c_int>() };
+            crate::posix_net::epoll_create(sz) as c_long
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_EPOLL_CREATE1 => {
+            let fl = unsafe { args.next_arg::<c_int>() };
+            crate::posix_net::epoll_create1(fl) as c_long
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_EPOLL_CTL => {
+            let ep = unsafe { args.next_arg::<c_int>() };
+            let op = unsafe { args.next_arg::<c_int>() };
+            let fd = unsafe { args.next_arg::<c_int>() };
+            let ev = unsafe { args.next_arg::<*mut crate::ipc::epoll_event>() };
+            unsafe { crate::posix_net::epoll_ctl(ep, op, fd, ev) as c_long }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_EPOLL_WAIT => {
+            let ep = unsafe { args.next_arg::<c_int>() };
+            let ev = unsafe { args.next_arg::<*mut crate::ipc::epoll_event>() };
+            let max = unsafe { args.next_arg::<c_int>() };
+            let to = unsafe { args.next_arg::<c_int>() };
+            unsafe { crate::posix_net::epoll_wait(ep, ev, max, to) as c_long }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_GETDENTS64 => {
+            let fd = unsafe { args.next_arg::<c_int>() };
+            let dirp = unsafe { args.next_arg::<*mut crate::c_void>() };
+            let cnt = unsafe { args.next_arg::<usize>() };
+            unsafe { crate::posix::getdents64(fd, dirp, cnt) as c_long }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_EVENTFD | SYS_EVENTFD2 => {
+            let init = unsafe { args.next_arg::<crate::c_uint>() };
+            let flags = if n == SYS_EVENTFD2 { unsafe { args.next_arg::<c_int>() } } else { 0 };
+            crate::posix::eventfd(init, flags) as c_long
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_PIPE2 => {
+            let fds = unsafe { args.next_arg::<*mut c_int>() };
+            let fl = unsafe { args.next_arg::<c_int>() };
+            unsafe { crate::posix::pipe2(fds, fl) as c_long }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_DUP3 => {
+            let old = unsafe { args.next_arg::<c_int>() };
+            let new = unsafe { args.next_arg::<c_int>() };
+            let _fl = unsafe { args.next_arg::<c_int>() };
+            unsafe { crate::posix::dup2(old, new) as c_long }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_GETRANDOM => {
+            let buf = unsafe { args.next_arg::<*mut crate::c_void>() };
+            let len = unsafe { args.next_arg::<usize>() };
+            let fl = unsafe { args.next_arg::<u32>() };
+            unsafe { crate::posix::getrandom(buf, len, fl) as c_long }
+        }
         _ => { crate::set_errno(crate::ENOSYS); -1 }
     }
 }

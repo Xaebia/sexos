@@ -121,6 +121,66 @@ fn u64_at(d: &[u8], o: usize) -> Result<u64, Error> {
     Ok(u64::from_le_bytes(b.try_into().unwrap()))
 }
 
+fn is_allowed_interp(path: &str) -> bool {
+    matches!(
+        path,
+        "/lib64/ld-linux-x86-64.so.2"
+            | "/lib/ld-linux-x86-64.so.2"
+            | "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+            | "/usr/lib/ld-linux-x86-64.so.2"
+            | "/lib/ld-musl-x86_64.so.1"
+    )
+}
+
+pub(crate) fn hardware_random_bytes(out: &mut [u8]) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        for chunk in out.chunks_mut(8) {
+            let mut v = 0u64;
+            let mut success = false;
+            for _ in 0..64 {
+                let word: u64;
+                let ok: u8;
+                // SAFETY: x86_64 RDRAND hardware instruction; CF=1 indicates valid entropy.
+                unsafe {
+                    core::arch::asm!(
+                        "rdrand {word}",
+                        "setc {ok}",
+                        word = out(reg) word,
+                        ok = out(reg_byte) ok,
+                        options(nomem, nostack),
+                    );
+                }
+                if ok != 0 {
+                    v = word;
+                    success = true;
+                    break;
+                }
+            }
+            if !success {
+                return Err(Error::Bounds);
+            }
+            let b = v.to_le_bytes();
+            chunk.copy_from_slice(&b[..chunk.len()]);
+        }
+        return Ok(());
+    }
+    #[cfg(all(not(target_arch = "x86_64"), target_os = "macos"))]
+    {
+        extern "C" {
+            fn arc4random_buf(buf: *mut u8, nbytes: usize);
+        }
+        // SAFETY: macOS libSystem OS CSPRNG fills `out.len()` valid bytes.
+        unsafe { arc4random_buf(out.as_mut_ptr(), out.len()) };
+        return Ok(());
+    }
+    #[cfg(all(not(target_arch = "x86_64"), not(target_os = "macos")))]
+    {
+        let _ = out;
+        Err(Error::Bounds)
+    }
+}
+
 impl Elf64 {
     pub fn parse(file: &[u8]) -> Result<Self, Error> {
         if file.len() < 64 || file.get(0..4) != Some(b"\x7fELF") {
@@ -173,30 +233,55 @@ impl Elf64 {
                     if p_filesz > p_memsz || p_memsz > MAX_ELF_IMAGE {
                         return Err(Error::Bounds);
                     }
+                    if p_align != 0 && !p_align.is_power_of_two() {
+                        return Err(Error::Bounds);
+                    }
+                    let vend = p_vaddr.checked_add(p_memsz).ok_or(Error::Bounds)?;
+                    let _ = vend.checked_next_multiple_of(PAGE).ok_or(Error::Bounds)?;
+                    if e_type == ET_EXEC && vend > crate::cell::USER_TOP + 1 {
+                        return Err(Error::Bounds);
+                    }
                     if p_flags & PF_W != 0 && p_flags & PF_X != 0 {
                         return Err(Error::WxViolation);
                     }
                 }
                 PT_INTERP => {
+                    if p_filesz == 0 || p_filesz > 512 {
+                        return Err(Error::Bounds);
+                    }
+                    let end = p_offset.checked_add(p_filesz).ok_or(Error::Bounds)?;
                     let slice = file
-                        .get(p_offset as usize..(p_offset + p_filesz) as usize)
+                        .get(p_offset as usize..end as usize)
                         .ok_or(Error::Bounds)?;
                     let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
                     let s = core::str::from_utf8(&slice[..nul]).map_err(|_| Error::Bounds)?;
+                    if s.is_empty() || s.contains("..") || !is_allowed_interp(s) {
+                        return Err(Error::Bounds);
+                    }
                     interp = Some(String::from(s));
                 }
                 PT_TLS => {
                     if p_filesz > p_memsz || p_memsz > (1 << 20) {
                         return Err(Error::Bounds);
                     }
+                    if p_align != 0 && !p_align.is_power_of_two() {
+                        return Err(Error::Bounds);
+                    }
+                    let align = p_align.max(16);
+                    if align > PAGE {
+                        return Err(Error::Bounds);
+                    }
+                    let _ = p_vaddr.checked_add(p_filesz).ok_or(Error::Bounds)?;
+                    let _ = p_memsz.checked_next_multiple_of(align).ok_or(Error::Bounds)?;
                     tls = Some(TlsTemplate {
                         vaddr: p_vaddr,
                         filesz: p_filesz,
                         memsz: p_memsz,
-                        align: p_align.max(16),
+                        align,
                     });
                 }
                 PT_DYNAMIC => {
+                    let _ = p_vaddr.checked_add(p_memsz).ok_or(Error::Bounds)?;
                     dynamic_va = Some((p_vaddr, p_memsz));
                 }
                 _ => {}
@@ -280,14 +365,21 @@ fn map_segments(cell: &mut Cell, file: &[u8], elf: &Elf64, bias: u64) -> Result<
         }
         let vstart = bias.checked_add(p.p_vaddr).ok_or(Error::Bounds)?;
         let vend = vstart.checked_add(p.p_memsz).ok_or(Error::Bounds)?;
-        if p.p_offset <= elf.e_phoff && elf.e_phoff < p.p_offset + p.p_filesz && phdr_va == 0 {
-            phdr_va = vstart + (elf.e_phoff - p.p_offset);
+        if vend > crate::cell::USER_TOP + 1 {
+            return Err(Error::Bounds);
         }
-        highest_va = highest_va.max(vend.next_multiple_of(PAGE));
+        let f_end = p.p_offset.checked_add(p.p_filesz).ok_or(Error::Bounds)?;
+        if p.p_offset <= elf.e_phoff && elf.e_phoff < f_end && phdr_va == 0 {
+            phdr_va = vstart.checked_add(elf.e_phoff - p.p_offset).ok_or(Error::Bounds)?;
+        }
+        let p1 = vend.checked_next_multiple_of(PAGE).ok_or(Error::Bounds)?;
+        highest_va = highest_va.max(p1);
         let p0 = vstart & !(PAGE - 1);
-        let p1 = vend.next_multiple_of(PAGE);
         let write = p.p_flags & PF_W != 0;
         let exec = p.p_flags & PF_X != 0;
+        if (pages_map.len() as u64).saturating_add((p1 - p0) / PAGE) > MAX_ELF_IMAGE / PAGE {
+            return Err(Error::TooBig);
+        }
         let mut cur = p0;
         while cur < p1 {
             if let Some(existing) = pages_map.iter_mut().find(|r| r.va == cur) {
@@ -336,8 +428,9 @@ fn map_segments(cell: &mut Cell, file: &[u8], elf: &Elf64, bias: u64) -> Result<
     // Write initialized file bytes into mapped pages (cell.write ignores read-only flags).
     for p in &elf.phdrs {
         if p.p_type == PT_LOAD && p.p_filesz > 0 {
-            let va = bias + p.p_vaddr;
-            let data = &file[p.p_offset as usize..(p.p_offset + p.p_filesz) as usize];
+            let va = bias.checked_add(p.p_vaddr).ok_or(Error::Bounds)?;
+            let f_end = p.p_offset.checked_add(p.p_filesz).ok_or(Error::Bounds)?;
+            let data = file.get(p.p_offset as usize..f_end as usize).ok_or(Error::Bounds)?;
             cell.write(va, data).ok_or(Error::Bounds)?;
         }
     }
@@ -345,14 +438,18 @@ fn map_segments(cell: &mut Cell, file: &[u8], elf: &Elf64, bias: u64) -> Result<
     // Apply DT_RELA (R_X86_64_RELATIVE = 8) & DT_RELR if ET_DYN has dynamic relocs and bias != 0.
     if elf.e_type == ET_DYN && bias != 0 {
         if let Some((dyn_vaddr, dyn_memsz)) = elf.dynamic_va {
-            apply_relative_relocs(cell, bias + dyn_vaddr, dyn_memsz, bias)?;
+            let dyn_va = bias.checked_add(dyn_vaddr).ok_or(Error::Bounds)?;
+            apply_relative_relocs(cell, dyn_va, dyn_memsz, bias)?;
         }
     }
 
     if phdr_va == 0 {
         // Fallback: place phdrs at base + e_phoff if within first PT_LOAD.
         if let Some(first) = elf.phdrs.iter().find(|p| p.p_type == PT_LOAD) {
-            phdr_va = bias + first.p_vaddr + elf.e_phoff.saturating_sub(first.p_offset);
+            phdr_va = bias
+                .checked_add(first.p_vaddr)
+                .and_then(|v| v.checked_add(elf.e_phoff.saturating_sub(first.p_offset)))
+                .ok_or(Error::Bounds)?;
         }
     }
 
@@ -366,8 +463,10 @@ fn apply_relative_relocs(cell: &mut Cell, dyn_va: u64, dyn_sz: u64, bias: u64) -
     let mut relr_sz = 0u64;
     let entries = (dyn_sz / 16).min(512);
     for i in 0..entries {
-        let tag = cell.read_u64(dyn_va + i * 16).ok_or(Error::Bounds)?;
-        let val = cell.read_u64(dyn_va + i * 16 + 8).ok_or(Error::Bounds)?;
+        let entry_va = i.checked_mul(16).and_then(|o| dyn_va.checked_add(o)).ok_or(Error::Bounds)?;
+        let val_va = entry_va.checked_add(8).ok_or(Error::Bounds)?;
+        let tag = cell.read_u64(entry_va).ok_or(Error::Bounds)?;
+        let val = cell.read_u64(val_va).ok_or(Error::Bounds)?;
         match tag {
             0 => break,
             7 => rela_va = val,  // DT_RELA
@@ -378,44 +477,45 @@ fn apply_relative_relocs(cell: &mut Cell, dyn_va: u64, dyn_sz: u64, bias: u64) -
         }
     }
     if rela_va != 0 && rela_sz > 0 {
-        let base_rela = if rela_va < bias { bias + rela_va } else { rela_va };
+        let base_rela = if rela_va < bias { bias.checked_add(rela_va).ok_or(Error::Bounds)? } else { rela_va };
         let count = (rela_sz / 24).min(65_536);
         for i in 0..count {
-            let off = base_rela + i * 24;
+            let off = i.checked_mul(24).and_then(|d| base_rela.checked_add(d)).ok_or(Error::Bounds)?;
             let r_offset = cell.read_u64(off).ok_or(Error::Bounds)?;
-            let r_info = cell.read_u64(off + 8).ok_or(Error::Bounds)?;
-            let r_addend = cell.read_u64(off + 16).ok_or(Error::Bounds)? as i64;
+            let r_info = cell.read_u64(off.checked_add(8).ok_or(Error::Bounds)?).ok_or(Error::Bounds)?;
+            let r_addend = cell.read_u64(off.checked_add(16).ok_or(Error::Bounds)?).ok_or(Error::Bounds)? as i64;
             if (r_info & 0xFFFF_FFFF) == 8 {
-                let target = bias.wrapping_add(r_offset);
+                let target = bias.checked_add(r_offset).ok_or(Error::Bounds)?;
                 let val = (bias as i64).wrapping_add(r_addend) as u64;
                 let _ = cell.write_u64(target, val);
             }
         }
     }
     if relr_va != 0 && relr_sz > 0 {
-        let base_relr = if relr_va < bias { bias + relr_va } else { relr_va };
+        let base_relr = if relr_va < bias { bias.checked_add(relr_va).ok_or(Error::Bounds)? } else { relr_va };
         let count = (relr_sz / 8).min(65_536);
         let mut where_va = 0u64;
         for i in 0..count {
-            let entry = cell.read_u64(base_relr + i * 8).ok_or(Error::Bounds)?;
+            let ptr = i.checked_mul(8).and_then(|d| base_relr.checked_add(d)).ok_or(Error::Bounds)?;
+            let entry = cell.read_u64(ptr).ok_or(Error::Bounds)?;
             if entry & 1 == 0 {
-                where_va = bias.wrapping_add(entry);
+                where_va = bias.checked_add(entry).ok_or(Error::Bounds)?;
                 if let Some(old) = cell.read_u64(where_va) {
                     let _ = cell.write_u64(where_va, bias.wrapping_add(old));
                 }
-                where_va += 8;
+                where_va = where_va.checked_add(8).ok_or(Error::Bounds)?;
             } else {
                 let mut bits = entry >> 1;
                 for j in 0..63u64 {
                     if bits & 1 != 0 {
-                        let addr = where_va + j * 8;
+                        let addr = where_va.checked_add(j * 8).ok_or(Error::Bounds)?;
                         if let Some(old) = cell.read_u64(addr) {
                             let _ = cell.write_u64(addr, bias.wrapping_add(old));
                         }
                     }
                     bits >>= 1;
                 }
-                where_va += 63 * 8;
+                where_va = where_va.checked_add(63 * 8).ok_or(Error::Bounds)?;
             }
         }
     }
@@ -425,23 +525,37 @@ fn apply_relative_relocs(cell: &mut Cell, dyn_va: u64, dyn_sz: u64, bias: u64) -
 /// Allocates Variant-II x86_64 TLS (`tcbhead_t` at `%fs:0`) if `PT_TLS` is present,
 /// or a minimal zeroed TCB for static binaries using `%fs:0x28` stack guard.
 fn setup_tls(cell: &mut Cell, tls: Option<TlsTemplate>, bias: u64) -> Result<u64, Error> {
-    let tls_bytes = tls.map_or(0, |t| t.memsz.next_multiple_of(t.align));
-    let total_pages = (tls_bytes + 4096).div_ceil(PAGE).max(1);
-    let base = cell.find_free_va(LINUX_TLS_VA, total_pages * PAGE).ok_or(Error::TooBig)?;
+    let tls_bytes = match tls {
+        Some(t) => {
+            if t.align == 0 || !t.align.is_power_of_two() || t.align > PAGE {
+                return Err(Error::Bounds);
+            }
+            t.memsz.checked_next_multiple_of(t.align).ok_or(Error::Bounds)?
+        }
+        None => 0,
+    };
+    let total_bytes = tls_bytes.checked_add(PAGE).ok_or(Error::Bounds)?;
+    let total_pages = total_bytes.div_ceil(PAGE).max(1);
+    let map_bytes = total_pages.checked_mul(PAGE).ok_or(Error::Bounds)?;
+    let base = cell.find_free_va(LINUX_TLS_VA, map_bytes).ok_or(Error::TooBig)?;
     cell.map(base, total_pages, Access::USER_RW)?;
-    let fs_base = base + tls_bytes;
+    let fs_base = base.checked_add(tls_bytes).ok_or(Error::Bounds)?;
     if let Some(t) = tls {
         if t.filesz > 0 {
             let mut init = vec![0u8; t.filesz as usize];
-            cell.read(bias + t.vaddr, &mut init).ok_or(Error::Bounds)?;
+            let src = bias.checked_add(t.vaddr).ok_or(Error::Bounds)?;
+            cell.read(src, &mut init).ok_or(Error::Bounds)?;
             let dst = fs_base - tls_bytes;
             cell.write(dst, &init).ok_or(Error::Bounds)?;
         }
     }
+    let mut canary = [0u8; 8];
+    hardware_random_bytes(&mut canary)?;
+    let canary_u64 = u64::from_le_bytes(canary);
     // x86_64 TCB: fs:[0] = self, fs:[0x10] = self, fs:[0x28] = stack canary
     cell.write_u64(fs_base, fs_base).ok_or(Error::Bounds)?;
     cell.write_u64(fs_base + 0x10, fs_base).ok_or(Error::Bounds)?;
-    cell.write_u64(fs_base + 0x28, 0x5EC5_CA4A_7123_0000).ok_or(Error::Bounds)?;
+    cell.write_u64(fs_base + 0x28, canary_u64).ok_or(Error::Bounds)?;
     Ok(fs_base)
 }
 
@@ -466,12 +580,13 @@ pub fn load_elf_into_cell(
 
     let main_bias = main_elf.load_bias(PIE_BASE);
     let (highest_va, phdr_va) = map_segments(cell, file, &main_elf, main_bias)?;
-    let main_entry = main_bias + main_elf.e_entry;
+    let main_entry = main_bias.checked_add(main_elf.e_entry).ok_or(Error::Bounds)?;
 
     let (entry_rip, interp_base) = if let Some((ibytes, ielf)) = interp_elf {
         let ibias = ielf.load_bias(INTERP_BASE);
         let _ = map_segments(cell, ibytes, &ielf, ibias)?;
-        (ibias + ielf.e_entry, ibias)
+        let entry = ibias.checked_add(ielf.e_entry).ok_or(Error::Bounds)?;
+        (entry, ibias)
     } else {
         (main_entry, 0)
     };
@@ -530,7 +645,9 @@ pub fn build_initial_stack(
         Ok(sp)
     };
 
-    let random_va = push_bytes(b"sexos-rnd-auxv16")?;
+    let mut rnd16 = [0u8; 16];
+    hardware_random_bytes(&mut rnd16)?;
+    let random_va = push_bytes(&rnd16)?;
     let platform_va = push_bytes(b"x86_64\0")?;
 
     let mut env_vas = Vec::with_capacity(envp.len());
@@ -713,5 +830,20 @@ mod tests {
 
         // Truncated header is refused.
         assert_eq!(Elf64::parse(&[0x7f, b'E', b'L', b'F']).unwrap_err(), Error::NotElf);
+
+        // Overflowing p_memsz / p_vaddr + p_memsz and overflowing PT_TLS p_align are refused cleanly.
+        let mut ovf = build_test_elf64(0x40_0000, &[0xC3], None);
+        ovf[64 + 16..64 + 24].copy_from_slice(&(u64::MAX - 32).to_le_bytes()); // p_vaddr
+        ovf[64 + 40..64 + 48].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
+        assert_eq!(Elf64::parse(&ovf).unwrap_err(), Error::Bounds);
+
+        let mut bad_align = build_test_elf64(0x40_0000, &[0xC3], None);
+        bad_align[64..68].copy_from_slice(&PT_TLS.to_le_bytes());
+        bad_align[64 + 48..64 + 56].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(Elf64::parse(&bad_align).unwrap_err(), Error::Bounds);
+
+        // Non-allowlisted / escaping PT_INTERP is refused.
+        let evil = build_test_elf64(0x40_0000, &[0xC3], Some("/tmp/evil-ld.so"));
+        assert_eq!(Elf64::parse(&evil).unwrap_err(), Error::Bounds);
     }
 }
