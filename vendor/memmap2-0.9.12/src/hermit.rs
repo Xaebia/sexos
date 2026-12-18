@@ -35,16 +35,26 @@ impl MmapInner {
     fn read_in(len: usize, file: &File, offset: u64) -> io::Result<MmapInner> {
         let m = MmapInner::alloc(len)?;
         let mut f = file.try_clone()?;
+        // A clone shares the file's position (as dup does), and a real map leaves it
+        // where it was: callers such as gix-index read the same file from the start after
+        // mapping it. Put the position back after copying.
+        let was = f.stream_position()?;
         f.seek(SeekFrom::Start(offset))?;
         let buf = unsafe { std::slice::from_raw_parts_mut(m.ptr, len) };
         let mut done = 0;
-        while done < len {
-            match f.read(&mut buf[done..])? {
-                0 => break,
-                n => done += n,
+        let copied = loop {
+            if done >= len {
+                break Ok(());
             }
-        }
-        Ok(m)
+            match f.read(&mut buf[done..]) {
+                Ok(0) => break Ok(()),
+                Ok(n) => done += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        f.seek(SeekFrom::Start(was))?;
+        copied.map(|()| m)
     }
 
     pub fn map(len: usize, file: &File, offset: u64, _: bool, _: bool, _: bool) -> io::Result<MmapInner> {
@@ -79,8 +89,11 @@ impl MmapInner {
             let end = offset.saturating_add(len).min(self.len);
             if offset < end {
                 let mut f = file.try_clone()?;
+                let was = f.stream_position()?; // shared with the file: put it back
                 f.seek(SeekFrom::Start(start + offset as u64))?;
-                f.write_all(unsafe { std::slice::from_raw_parts(self.ptr.add(offset), end - offset) })?;
+                let wrote = f.write_all(unsafe { std::slice::from_raw_parts(self.ptr.add(offset), end - offset) });
+                f.seek(SeekFrom::Start(was))?;
+                wrote?;
                 f.flush()?;
             }
         }

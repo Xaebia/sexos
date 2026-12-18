@@ -11,3 +11,8 @@ the copy.
 
 crates/sex-memmap2 (0.9.900) stays for separate builds such as rustc and cargo that patch
 memmap2 by path; it cannot share a workspace with crates.io memmap2 0.9.
+
+Copying (and writing back) goes through a clone of the `File`, which shares its position
+the way dup does; the position is put back afterwards, because a real map leaves it alone
+and callers read the same file after mapping it (gix-index hashes the index from the start
+right after mapping it: without this git clone failed with "failed to fill whole buffer").
