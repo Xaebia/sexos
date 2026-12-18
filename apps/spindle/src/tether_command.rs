@@ -417,6 +417,21 @@ impl Tether {
 
     /// Connecting or connected.
     pub fn active(&self) -> bool { self.phase != Phase::Idle }
+    /// Milliseconds Spindle may sleep before the tether's next step needs a turn:
+    /// 0 means step again at once. A network answer (or any other message) ends
+    /// the sleep sooner, so waiting for the Mac or between polls costs no CPU.
+    pub fn wake_in(&self, now: u64) -> u64 {
+        if self.phase == Phase::Idle || self.sweep.active || self.hotswap.active { return 0; }
+        // An answer owed: it wakes us; a lost one is asked again after LOST_MS.
+        let mut due = if self.sent { self.sent_at.saturating_add(LOST_MS) } else { self.next_at };
+        if matches!(self.phase, Phase::Close | Phase::CloseListener | Phase::RetryClose) {
+            due = due.min(self.closing_at.saturating_add(CLOSE_GIVE_UP_MS));
+        }
+        if !self.sent && !self.listening && !matches!(self.phase, Phase::Live | Phase::Close | Phase::RetryClose | Phase::RetryWait) {
+            due = due.min(self.deadline.saturating_add(1));
+        }
+        due.saturating_sub(now)
+    }
     /// Running a Wi-Fi benchmark sweep (`tether sweep`).
     pub fn sweeping(&self) -> bool { self.sweep.active }
     /// Has a network call out (the shared region is in use).
