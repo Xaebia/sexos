@@ -775,6 +775,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bobbinrun"
+version = "0.1.0"
+dependencies = [
+ "sex-bobbin",
+ "sex-pdx",
+ "sex-satin",
+ "talc",
+]
+
+[[package]]
 name = "bodice"
 version = "0.1.0"
 dependencies = [
@@ -10770,6 +10780,10 @@ version = "0.1.0"
 
 [[package]]
 name = "sex-wifi-rtw"
+version = "0.1.0"
+
+[[package]]
+name = "sex-x9-offload"
 version = "0.1.0"
 
 [[package]]

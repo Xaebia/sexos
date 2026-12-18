@@ -64,6 +64,15 @@ pub const fn address_port(address: [u8; 4], port: u16) -> u64 { (u32::from_be_by
 pub const SHELL_SLOT: u64 = 262;
 /// Program rows follow the Spindles and Browsers in the provider slots and regions.
 pub const PROGRAM_INDEX_BASE: usize = crate::app_catalog::SPINDLE_TARGETS.len() + crate::browser_sources::PLANS.len();
+/// The provider slot for client `index` in Net' table: Spindles (and browsers) at
+/// `PROVIDER_SLOT_BASE + index`, program rows at their `program_pool` slot.
+pub const fn provider_slot(index: usize) -> u64 {
+    if index < PROGRAM_INDEX_BASE { return PROVIDER_SLOT_BASE + index as u64; }
+    match crate::program_pool::slot(crate::program_pool::Holder::Net, crate::program_pool::Grant::Provider, index - PROGRAM_INDEX_BASE) {
+        Some(slot) => slot as u64,
+        None => panic!("no such program row"),
+    }
+}
 
 // Kinds that name addresses of either family. An endpoint in the region is
 // `ENDPOINT_BYTES`: the family (`FAMILY_V4` or `FAMILY_V6`), sixteen address bytes

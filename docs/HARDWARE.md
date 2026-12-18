@@ -9,7 +9,7 @@ What SexOS drives today, device by device, and what real machines have shown. Tw
 
 Any device not named below falls under the class rules at the end. To add a device, add its row to `crates/sex-hwdb`; to write its driver, start from the driver SDK (`docs/sdk/DRIVER_SDK.md`).
 
-104 named devices, 58 of them working on master. 0 real machines reported.
+119 named devices, 69 of them working on master. 0 real machines reported.
 
 ## Support levels
 
@@ -30,6 +30,9 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
+| ASMedia ASM1061/1062 SATA AHCI | `1b21:0612` | driven |  |
+| ASMedia ASM1166 6-port SATA AHCI | `1b21:1166` | driven |  |
+| Intel Alder Lake-N / Twin Lake SDHCI eMMC 5.1 | `8086:54c4` | in_progress |  |
 | Intel ICH9 SATA AHCI (QEMU) | `8086:2922` | driven |  |
 | Intel Volume Management Device (Alder Lake, RST RAID) | `8086:467f` | planned |  |
 | Intel Volume Management Device (Arrow Lake, RST RAID) | `8086:ad0b` | planned |  |
@@ -45,8 +48,8 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Samsung NVMe SSD (980) | `144d:a809` | driven |  |
 | Samsung NVMe SSD (Samsung PM9C1a) | `144d:a80d` | driven |  |
 | Western Digital NVMe SSD (PC SN730/SN750) | `15b7:5006` | driven |  |
-| virtio block device | `1af4:1001` | planned |  |
-| virtio block device | `1af4:1042` | planned |  |
+| virtio block device | `1af4:1001` | driven |  |
+| virtio block device | `1af4:1042` | driven |  |
 
 ## Graphics and display (`sexdisplay`)
 
@@ -57,7 +60,12 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Intel Intel Arc Graphics 130V/140V (Lunar Lake, Xe2) | `8086:64b0` | firmware |  |
 | Intel Intel Graphics (Arrow Lake) | `8086:7d51` | firmware |  |
 | Intel Intel Graphics (Arrow Lake) | `8086:7d67` | firmware |  |
+| Intel Iris Xe / UHD Graphics (Alder Lake-U) | `8086:46a6` | firmware |  |
+| Intel Iris Xe / UHD Graphics (Alder Lake-U) | `8086:46a8` | firmware |  |
+| Intel Iris Xe / UHD Graphics (Alder Lake-U) | `8086:46b3` | firmware |  |
 | Intel Iris Xe Graphics (Tiger Lake GT2) | `8086:9a49` | firmware |  |
+| Intel UHD Graphics (Alder Lake-N / Twin Lake N150) | `8086:46d1` | firmware |  |
+| Intel UHD Graphics (Alder Lake-N / Twin Lake N150) | `8086:46d4` | firmware |  |
 | Intel UHD Graphics (Tiger Lake-H GT1) | `8086:9a60` | firmware |  |
 | Intel UHD Graphics (Tiger Lake-H) | `8086:9a68` | firmware |  |
 | NVIDIA GeForce RTX 3060 Laptop (GA106) | `10de:2520` | firmware |  |
@@ -77,6 +85,10 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
+| Aquantia AQC107 10GbE | `1d6a:07b1` | planned |  |
+| Aquantia AQC107 10GbE | `1d6a:87b1` | planned |  |
+| Aquantia AQC113 10GbE | `1d6a:04c0` | planned |  |
+| Aquantia AQC113 10GbE | `1d6a:94c0` | planned |  |
 | Intel 82540EM Gigabit (e1000) | `8086:100e` | driven |  |
 | Intel 82574L Gigabit (e1000e) | `8086:10d3` | driven |  |
 | Intel 82576 Gigabit (igb) | `8086:10c9` | driven |  |
@@ -111,7 +123,7 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Realtek Realtek RTL8852CE Wi-Fi 6E | `10ec:c852` | in_progress |  |
 | Unknown vendor MediaTek MT7922 Wi-Fi 6E | `0b48:7922` | in_progress |  |
 | virtio network device | `1af4:1041` | driven |  |
-| virtio network device (legacy) | `1af4:1000` | planned |  |
+| virtio network device (transitional) | `1af4:1000` | driven |  |
 
 ## Sound (`sexbell`)
 
@@ -134,6 +146,8 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
 | AMD AMD USB 3.x xHCI (Strix Halo) | `1022:1587` | driven |  |
+| Intel Alder Lake-U Thunderbolt 4 NHI | `8086:463e` | in_progress |  |
+| Intel Alder Lake-U Thunderbolt 4 NHI | `8086:466d` | in_progress |  |
 | Intel Maple Ridge Thunderbolt 4 NHI | `8086:1137` | planned |  |
 | Intel Tiger Lake Thunderbolt 4 NHI | `8086:9a1b` | in_progress |  |
 | Intel Tiger Lake Thunderbolt 4 NHI | `8086:9a1d` | in_progress |  |
@@ -164,6 +178,7 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | AMD AMD Family 1Ah Data Fabric (Strix Halo) | `1022:1122` | platform |  |
 | AMD AMD Platform Security Processor (CCP/ASP) | `1022:17e0` | platform |  |
 | AMD AMD Strix Halo Root Complex (NBIO 7.11) | `1022:1507` | platform |  |
+| ASMedia ASM2824 PCIe 3.0 Switch | `1b21:2824` | platform |  |
 | Intel ICH9 LPC bridge (QEMU) | `8086:2918` | platform |  |
 | Intel ICH9 SMBus (QEMU) | `8086:2930` | platform |  |
 | Intel Q35 host bridge (QEMU) | `8086:29c0` | platform |  |

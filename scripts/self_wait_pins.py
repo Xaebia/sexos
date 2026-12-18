@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '1b56a1fc6364655d9bbb3679435ed66f3d69262c7d9732ae9b634126ec166fd5'),  # Merge origin/master NET_SLOTS change in network_owner; wait loop unchanged, 2026-12-18
+
     ('timed', 'kernel/src/init.rs', 'fn-v1:bcf0d618772214eec447280e90e08cd5bb085c56ea0746e14ebdf94c604bc9a5'),  # Merge of Gemini mw3 a14-hw (sexacpi_id in boot route Ids, sealed Acpi->Display/Bell routes) with master's sexgpu_id; Acpi moved to Svc 17. No wait or timer code changed., 2026-12-18
 
     ('timed', 'servers/sexnet/src/main.rs', '8736223a7623d33ecc9efae2e4aa4971b817f2fa6845b40940abf37ad77f57e1'),  # Use armed_bits(lease.bits()) on net_irq and mod wifi_mt76 dispatch; wait shape safe, 2026-12-18
@@ -35,6 +37,33 @@ PINS = (
 
     ('timed', 'apps/spindle/src/main.rs', '3c08ea7cf684d33c2ac0e76135e13070cfb75e5fb6ec4cae0ce3d6a476cf5bdf'),  # PR 1196: 5 GHz selection + hidden 5 GHz rescan wiring; sys_wait_self_ticks main loop wait unchanged, 2026-12-18
 
+    ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
+
+    ('observer', 'kernel/src/app_resources.rs', '02e686f6638e9ecc21b7d7c62405974c6d63882bfa03b3df91490555ce27f390'),  # master merged (rollup 1504 loader change) with the pool's per-holder lifecycle slot lookup in init; grant data unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '9353b830202ae8d41d5562f93f20f18efdf429366aed168cbe13f595b2bb3b4c'),  # master merged (rollup 1504): network_owner and exit custody use Net's own lifecycle slot list; no wait added or changed, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '1a13f39b140a9a08ec29e4d3ab7c844de71df26e77b8e4dfc877a3956b9dba37'),  # network_owner looks program rows up at Net's pool slots; same queries, no new waits, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '6d860e8e5571aa7d2df946a69701e0d1c1213b56cfbce339ac0c9d835ae4b567'),  # exit custody built with Net's own lifecycle slot list; no wait added or changed, 2026-12-18
+
+    ('observer', 'kernel/src/app_resources.rs', 'fec3f8dd6c42115ef7c3f1d8c7847f511ed824e3d7f5f340fcb3fd7db71a98e7'),  # init grants each holder's lifecycle capability at the pool map's slot for program rows; same grant data, no observer path changed, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/web.rs', 'd78da4ae8ba5ffddb25707bf435c8213a59347386af8c07a5344c5ba24476c24'),  # provider_slot maps program rows to pool slots; pure arithmetic, no waits, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/app_catalog.rs', '96497d1aeae9f520758bbb14288c3b99316b7c34fb5b63de48e760f2e030fe19'),  # program rows use pool Shell slots 264+4r; data only, no waits, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '2b429f5c23c553cf976f865c60f946f29d29c4bb373da81f214ae6a59bcfa8f7'),  # program pool: browser/program lifecycle slot read through program_rows::holder_slot; no wait, yield or listen changed, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/web.rs', '7b7d45076cdac70750a6c5a7f9def7943e244a0030629751fb3421306e1a2ac1'),  # program pool: provider_slot helper maps program rows to their pool slots; data only, no waits, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/app_catalog.rs', '7c01b5bd3f0386491ef38fa66b36b062e22c848947b41f01291ae616cd0340b4'),  # program pool: Program rows' Shell slots moved to the pool map, holder_slot/pool_row helpers and const checks; data only, no waits, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '3bee5d491a84d4416a40f55067d917c5565f99db72005d6dc3f1d666a3def4c3'),  # program pool: browser/program lifecycle slot read through program_rows::holder_slot; no wait, yield or listen changed, 2026-12-18
+
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:5d67341567a6cc391eb8b204f050c703b6984d4fb7eb78c3271bb669b76e0ba3'),  # program pool: program_pool is now re-exported from app_catalog (pub use); no wait, yield or listen changed, 2026-12-18
+
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:4d14fb9c83a811b26ec54b9bf8dbc17bb95fa45d2fb2df446283b65037c5de80'),  # program_pool module line and a compile-time check that its call number equals app_lifecycle::SYS_INFO; no wait added or changed, 2026-12-18
     ('observer', 'kernel/src/app_resources.rs', '619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31'),  # Merge of the boot image capture change (PR 1504: capture_boot_image takes segment spans from the shared image parse) with the GPU memory loan (PR 1501: watches, end_loans). Both were pinned separately; no observer path changed by the merge., 2026-12-18
 
     ('timed', 'kernel/src/init.rs', 'fn-v1:63adcb843c3345307e10f18b1b940278a7bbef2f896805cf0c09412da7b1f346'),  # Merge of the boot route tables (PR 1504: PAGING, CLOSE, SEALED rows through grant_routes) with the GPU service additions (PR 1501: sexgpu_id in service_ids, service_memory::reserve, SWEEP_SLOT 265 grant loop). No wait or timer code changed., 2026-12-18
