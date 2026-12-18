@@ -169,14 +169,63 @@ pub fn discover_foreplay_bundles(disk: &mut dyn LauncherDisk) -> Vec<ForeplayGam
     found
 }
 
+/// Validates a safe non-flag CLI argument token (no leading `-`, whitespace, control chars,
+/// `..`, backslashes, or shell metacharacters).
+pub fn validate_arg_token(tok: &str, max_len: usize) -> Result<&str, &'static str> {
+    if tok.is_empty() || tok.len() > max_len || tok.starts_with('-') {
+        return Err("invalid or flag-like launch token");
+    }
+    if tok.contains("..")
+        || tok.bytes().any(|b| {
+            !b.is_ascii_graphic()
+                || matches!(b, b'\\' | b';' | b'|' | b'&' | b'$' | b'`' | b'>' | b'<' | b'(' | b')' | b'\'' | b'"')
+        })
+    {
+        return Err("unsafe launch token rejected");
+    }
+    Ok(tok)
+}
+
+/// Validates a confined `--project` path (optional single leading `/`, no `//`, `..`,
+/// leading `-` on the relative part, whitespace, control chars, or shell metacharacters).
+pub fn validate_project_path(path: &str) -> Result<&str, &'static str> {
+    if path.is_empty() || path.len() > crate::manifest::SEXPKG_REL_MAX + 64 {
+        return Err("unsafe project path rejected");
+    }
+    let rel = path.strip_prefix('/').unwrap_or(path);
+    if rel.starts_with('/') || rel.starts_with('-') || rel.ends_with('/') {
+        return Err("unsafe project path rejected");
+    }
+    if rel.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+        return Err("unsafe project path rejected");
+    }
+    if rel.bytes().any(|b| {
+        !b.is_ascii_graphic()
+            || matches!(b, b'\\' | b';' | b'|' | b'&' | b'$' | b'`' | b'>' | b'<' | b'(' | b')' | b'\'' | b'"')
+    }) {
+        return Err("unsafe project path rejected");
+    }
+    Ok(path)
+}
+
+/// Returns `true` when `dir` sits directly beneath one of [`FOREPLAY_ROOTS`] with a valid bundle id.
+pub fn is_confined_bundle_dir(dir: &str) -> bool {
+    FOREPLAY_ROOTS.iter().any(|root| {
+        dir.strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|id| !id.contains('/') && validate_bundle_id(id).is_ok())
+    })
+}
+
 /// Validates user-supplied launch args (rejects control chars, NUL, `..`, and shell metacharacters).
 pub fn sanitize_extra_args(raw: &str) -> Result<Vec<String>, &'static str> {
     let mut out = Vec::new();
     for tok in raw.split_ascii_whitespace() {
         if tok.contains("..")
-            || tok
-                .bytes()
-                .any(|b| b < 0x20 || b == 0x7F || matches!(b, b';' | b'|' | b'&' | b'$' | b'`' | b'>' | b'<'))
+            || tok.bytes().any(|b| {
+                !b.is_ascii_graphic()
+                    || matches!(b, b'\\' | b';' | b'|' | b'&' | b'$' | b'`' | b'>' | b'<' | b'(' | b')' | b'\'' | b'"')
+            })
         {
             return Err("unsafe launch argument rejected");
         }
@@ -229,19 +278,15 @@ pub fn build_launch_args_with_spawn(
         ..LaunchArgs::default()
     };
     if let Some(sp) = default_spawn.filter(|s| !s.is_empty()) {
-        if sp.len() > 64 || !sp.bytes().all(|b| b.is_ascii_graphic()) || sp.contains("..") {
-            return Err("invalid default spawn");
-        }
+        validate_arg_token(sp, 64)?;
         la.spawn = sp.to_string();
     }
     if let Some(p) = &la.project {
-        let stripped = p.trim_start_matches('/');
-        if stripped.is_empty() || stripped.contains("..") || p.bytes().any(|b| b == 0 || b == b'\\') {
-            return Err("unsafe project path rejected");
-        }
+        validate_project_path(p)?;
     }
     if let Some(c) = &la.controller_profile {
-        if c.is_empty() || !c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        validate_arg_token(c, 48)?;
+        if !c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             return Err("invalid controller profile");
         }
     }

@@ -505,10 +505,12 @@ impl LaunchArgs {
                 "--no-audio" => out.audio_enabled = false,
                 "--project" => {
                     let v = iter.next().ok_or("--project needs a value")?;
+                    crate::launcher::validate_project_path(v)?;
                     out.project = Some(v.to_string());
                 }
                 "--spawn" => {
                     let v = iter.next().ok_or("--spawn needs a value")?;
+                    crate::launcher::validate_arg_token(v, 64)?;
                     out.spawn = v.to_string();
                 }
                 "--width" => {
@@ -549,6 +551,7 @@ impl LaunchArgs {
                 }
                 "--controller-profile" => {
                     let v = iter.next().ok_or("--controller-profile needs a value")?;
+                    crate::launcher::validate_arg_token(v, 48)?;
                     out.controller_profile = Some(v.to_string());
                 }
                 _ => return Err("unknown Foreplay launch argument"),

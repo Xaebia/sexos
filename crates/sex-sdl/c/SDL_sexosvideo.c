@@ -87,10 +87,30 @@ static void SEXOS_SetWindowFullscreen(_THIS, SDL_Window *window, SDL_VideoDispla
     }
 }
 
+static Uint8 held_lshift;
+static Uint8 held_rshift;
+static Uint8 held_lctrl;
+static Uint8 held_rctrl;
+static Uint8 held_alt;
+
+static void reset_modifiers(void)
+{
+    held_lshift = 0;
+    held_rshift = 0;
+    held_lctrl = 0;
+    held_rctrl = 0;
+    held_alt = 0;
+}
+
 static void SEXOS_DestroyWindow(_THIS, SDL_Window *window)
 {
     (void)_this;
     if (window == shown_window) {
+        SDL_VideoDisplay *display = SDL_GetDisplayForWindow(window);
+        if (display && display->fullscreen_window == window) {
+            display->fullscreen_window = NULL;
+        }
+        reset_modifiers();
         shown_window = NULL;
     }
 }
@@ -160,12 +180,22 @@ static int SEXOS_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Re
     return 0;
 }
 
-static SDL_Scancode map_scancode(int32_t raw)
+static SDL_Scancode map_scancode(int32_t raw, int32_t detail)
 {
     /* Shell passes PS/2 set-1 codes; below 0x59 set-1 and Linux codes
      * agree, so Linux's table maps them. */
     SDL_Scancode code = raw >= 0 && raw < (int32_t)SDL_arraysize(linux_scancode_table)
                             ? linux_scancode_table[raw] : SDL_SCANCODE_UNKNOWN;
+    if (raw == 0x61) {
+        return SDL_SCANCODE_RCTRL;
+    }
+    if (raw == 0x38) {
+        return SDL_SCANCODE_LALT;
+    }
+    /* When KEYPAD is flagged, preserve Linux's keypad scancode mapping. */
+    if (detail & SEX_SDL_MOD_KEYPAD) {
+        return code;
+    }
     /* Shell passes the grey movement keys as their set-1 codes without the E0 prefix,
      * which the Linux table reads as the keypad: report them as the movement keys. */
     switch (raw) {
@@ -185,34 +215,94 @@ static SDL_Scancode map_scancode(int32_t raw)
     }
 }
 
-static Uint8 held_shift;
-static Uint8 held_control;
-
-static void sync_modifiers(int shift, int control)
+static void sync_modifiers(int shift, int control, int alt)
 {
-    if (shift && !held_shift) {
-        SDL_SendKeyboardKey(SDL_PRESSED, SDL_SCANCODE_LSHIFT);
-    } else if (!shift && held_shift) {
-        SDL_SendKeyboardKey(SDL_RELEASED, SDL_SCANCODE_LSHIFT);
-    }
-    held_shift = shift ? 1 : 0;
+    int cur_shift = held_lshift || held_rshift;
+    int cur_ctrl = held_lctrl || held_rctrl;
 
-    if (control && !held_control) {
-        SDL_SendKeyboardKey(SDL_PRESSED, SDL_SCANCODE_LCTRL);
-    } else if (!control && held_control) {
-        SDL_SendKeyboardKey(SDL_RELEASED, SDL_SCANCODE_LCTRL);
+    if (shift && !cur_shift) {
+        held_lshift = 1;
+        SDL_SendKeyboardKey(SDL_PRESSED, SDL_SCANCODE_LSHIFT);
+    } else if (!shift && cur_shift) {
+        if (held_lshift) {
+            held_lshift = 0;
+            SDL_SendKeyboardKey(SDL_RELEASED, SDL_SCANCODE_LSHIFT);
+        }
+        if (held_rshift) {
+            held_rshift = 0;
+            SDL_SendKeyboardKey(SDL_RELEASED, SDL_SCANCODE_RSHIFT);
+        }
     }
-    held_control = control ? 1 : 0;
+
+    if (control && !cur_ctrl) {
+        held_lctrl = 1;
+        SDL_SendKeyboardKey(SDL_PRESSED, SDL_SCANCODE_LCTRL);
+    } else if (!control && cur_ctrl) {
+        if (held_lctrl) {
+            held_lctrl = 0;
+            SDL_SendKeyboardKey(SDL_RELEASED, SDL_SCANCODE_LCTRL);
+        }
+        if (held_rctrl) {
+            held_rctrl = 0;
+            SDL_SendKeyboardKey(SDL_RELEASED, SDL_SCANCODE_RCTRL);
+        }
+    }
+
+    if (alt && !held_alt) {
+        held_alt = 1;
+        SDL_SendKeyboardKey(SDL_PRESSED, SDL_SCANCODE_LALT);
+    } else if (!alt && held_alt) {
+        held_alt = 0;
+        SDL_SendKeyboardKey(SDL_RELEASED, SDL_SCANCODE_LALT);
+    }
 }
 
 static void send_key_state(const struct sex_sdl_event *e, Uint8 state)
 {
-    SDL_Scancode code = map_scancode(e->code);
-    sync_modifiers(e->shift, e->control);
+    SDL_Scancode code = map_scancode(e->code, e->detail);
+    Uint8 pressed = (state == SDL_PRESSED) ? 1 : 0;
+    int alt = (e->detail & SEX_SDL_MOD_ALT) != 0;
+
+    switch (code) {
+    case SDL_SCANCODE_LSHIFT:
+        if (held_lshift != pressed) {
+            held_lshift = pressed;
+            SDL_SendKeyboardKey(state, code);
+        }
+        return;
+    case SDL_SCANCODE_RSHIFT:
+        if (held_rshift != pressed) {
+            held_rshift = pressed;
+            SDL_SendKeyboardKey(state, code);
+        }
+        return;
+    case SDL_SCANCODE_LCTRL:
+        if (held_lctrl != pressed) {
+            held_lctrl = pressed;
+            SDL_SendKeyboardKey(state, code);
+        }
+        return;
+    case SDL_SCANCODE_RCTRL:
+        if (held_rctrl != pressed) {
+            held_rctrl = pressed;
+            SDL_SendKeyboardKey(state, code);
+        }
+        return;
+    case SDL_SCANCODE_LALT:
+        if (held_alt != pressed) {
+            held_alt = pressed;
+            SDL_SendKeyboardKey(state, code);
+        }
+        return;
+    default:
+        break;
+    }
+
+    sync_modifiers(e->shift, e->control, alt);
     if (code != SDL_SCANCODE_UNKNOWN) {
         SDL_SendKeyboardKey(state, code);
     }
-    if (state == SDL_PRESSED && e->text > 0 && e->text < 0x80 && !e->control) {
+    if (state == SDL_PRESSED && e->text > 0 && e->text < 0x80 && !e->control && !alt) {
         char text[2] = { (char)e->text, 0 };
         SDL_SendKeyboardText(text);
     }
@@ -288,11 +378,20 @@ static void SEXOS_PumpEvents(_THIS)
             break;
         case SEX_SDL_FULLSCREEN:
             if (shown_window) {
+                SDL_VideoDisplay *display = SDL_GetDisplayForWindow(shown_window);
                 if (e.detail) {
                     shown_window->flags |= SDL_WINDOW_FULLSCREEN;
+                    if (display) {
+                        display->fullscreen_window = shown_window;
+                    }
                 } else {
-                    shown_window->flags &= ~SDL_WINDOW_FULLSCREEN;
+                    shown_window->flags &= ~(SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP);
+                    if (display && display->fullscreen_window == shown_window) {
+                        display->fullscreen_window = NULL;
+                    }
                 }
+                shown_window->last_fullscreen_flags =
+                    shown_window->flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP);
             }
             break;
         default:

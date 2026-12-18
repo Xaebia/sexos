@@ -72,7 +72,12 @@ impl StickCalibration {
     /// Apply radial deadzone, anti-deadzone jump, multiplier scaling, and unit-circle clamp.
     pub fn apply_radial(&self, raw_xy: [f32; 2]) -> [f32; 2] {
         let (x, y) = (raw_xy[0], raw_xy[1]);
-        if !x.is_finite() || !y.is_finite() {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !self.deadzone.is_finite()
+            || !self.anti_deadzone.is_finite()
+            || !self.multiplier.is_finite()
+        {
             return [0.0, 0.0];
         }
         let radius = sqrt_f32(x * x + y * y);
@@ -432,12 +437,6 @@ impl InputServer {
             InputEvent::GamepadAxis { pad, axis, value } => {
                 let v = if value.is_finite() { value.clamp(-1.0, 1.0) } else { 0.0 };
                 self.pad_axes.insert((pad, axis), v);
-                // Keep paired stick axes radially calibrated so diagonal drift stays zero.
-                if matches!(axis, GamepadAxisId::LeftStickX | GamepadAxisId::LeftStickY) {
-                    let rx = self.pad_axes.get(&(pad, GamepadAxisId::LeftStickX)).copied().unwrap_or(0.0);
-                    let ry = self.pad_axes.get(&(pad, GamepadAxisId::LeftStickY)).copied().unwrap_or(0.0);
-                    let _ = self.stick_calibration.apply_radial([rx, ry]);
-                }
             }
         }
         self.recompute_actions();
@@ -922,7 +921,13 @@ impl ControllerBinding {
                     }
                     cfg.sensitivity = s;
                 }
-                "invert_y" => cfg.invert_y = v == "1" || v == "true",
+                "invert_y" => {
+                    cfg.invert_y = match v {
+                        "1" | "true" => true,
+                        "0" | "false" => false,
+                        _ => return Err("invalid invert_y bool"),
+                    };
+                }
                 _ if k.starts_with("bind.") => {
                     let action = &k[5..];
                     if action.is_empty() || !action.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {

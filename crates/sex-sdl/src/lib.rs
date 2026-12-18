@@ -26,9 +26,9 @@ mod shim {
     use core::ffi::{c_char, CStr};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use sex_fpkit::sdl_bridge::{
-        SEX_SDL_CLOSE, SEX_SDL_FULLSCREEN, SEX_SDL_KEY, SEX_SDL_KEY_UP, SEX_SDL_POINTER,
-        SEX_SDL_PTR_DOWN, SEX_SDL_PTR_LEAVE, SEX_SDL_PTR_MOVE, SEX_SDL_PTR_UP, SEX_SDL_PTR_WHEEL,
-        SEX_SDL_RESIZE,
+        SEX_SDL_CLOSE, SEX_SDL_FULLSCREEN, SEX_SDL_KEY, SEX_SDL_KEY_UP, SEX_SDL_MOD_ALT,
+        SEX_SDL_MOD_KEYPAD, SEX_SDL_POINTER, SEX_SDL_PTR_DOWN, SEX_SDL_PTR_LEAVE,
+        SEX_SDL_PTR_MOVE, SEX_SDL_PTR_UP, SEX_SDL_PTR_WHEEL, SEX_SDL_RESIZE,
     };
     use sex_std::sex_app::{self, sound::Sound, Event, Window};
     use sex_std::sex_pdx::app_pointer::Kind;
@@ -120,13 +120,17 @@ mod shim {
                 e.shift = key.shift as i32;
                 e.control = key.control as i32;
                 e.text = sex_app::typed(key).map_or(0, |c| c as i32);
-                sex_std::record(&format!("[sdl.key] code={:#04x} shift={} control={} text={}", key.code, e.shift, e.control, e.text));
+                e.detail = (if key.alt { SEX_SDL_MOD_ALT } else { 0 })
+                    | (if key.keypad { SEX_SDL_MOD_KEYPAD } else { 0 });
+                sex_std::record(&format!("[sdl.key] code={:#04x} shift={} control={} alt={} text={}", key.code, e.shift, e.control, key.alt as i32, e.text));
             }
             Event::KeyUp(key) => {
                 e.kind = SEX_SDL_KEY_UP;
                 e.code = key.code as i32;
                 e.shift = key.shift as i32;
                 e.control = key.control as i32;
+                e.detail = (if key.alt { SEX_SDL_MOD_ALT } else { 0 })
+                    | (if key.keypad { SEX_SDL_MOD_KEYPAD } else { 0 });
             }
             Event::Pointer(p) => {
                 e.kind = SEX_SDL_POINTER;
@@ -201,20 +205,6 @@ mod shim {
     #[no_mangle]
     pub extern "C" fn sex_sdl_audio_pending() -> u64 {
         SOUND.lock().ok().and_then(|s| s.0.as_ref().map(|s| s.pending())).unwrap_or(0)
-    }
-
-    #[no_mangle]
-    pub extern "C" fn sex_sdl_audio_set_volume(percent: u8) {
-        if let Ok(mut held) = SOUND.lock() {
-            if let Some(sound) = held.0.as_mut() { sound.set_volume(percent); }
-        }
-    }
-
-    #[no_mangle]
-    pub extern "C" fn sex_sdl_audio_pause(paused: i32) {
-        if let Ok(mut held) = SOUND.lock() {
-            if let Some(sound) = held.0.as_mut() { sound.pause(paused != 0); }
-        }
     }
 
     #[no_mangle]

@@ -21,8 +21,9 @@ pub const fn clamp_sample_rate(hz: u32) -> u32 {
     }
 }
 
-/// Converts a normalized `f32` sample (`-1.0..=1.0`) to signed 16-bit PCM safely.
-/// Returns `(sample, clipped)`. Non-finite inputs (`NaN`, `Inf`) become `0`.
+/// Converts a normalized `f32` sample (`-1.0..=1.0`) to signed 16-bit PCM safely by
+/// hard-clamping out-of-range samples. Returns `(sample, clipped)`. Non-finite inputs
+/// (`NaN`, `Inf`) become `0`. Volume scaling is applied by the backing [`AudioSink`].
 #[inline]
 pub fn f32_to_i16(sample: f32) -> (i16, bool) {
     if !sample.is_finite() {
@@ -87,8 +88,9 @@ pub struct AudioPumpStats {
     pub open: bool,
 }
 
-/// Converts interleaved stereo `f32` frames to `i16` and pumps them into an [`AudioSink`]
-/// with volume scaling, backpressure accounting, and NaN/clip protection.
+/// Converts interleaved stereo `f32` frames to `i16` (hard-clamped, NaN-safe) and pumps
+/// them into an [`AudioSink`] with backpressure and clipping telemetry. Volume scaling is
+/// forwarded to [`AudioSink::set_volume`].
 #[derive(Clone, Debug)]
 pub struct AudioRingPump {
     cfg: AudioConfig,
@@ -179,7 +181,8 @@ impl AudioRingPump {
         written
     }
 
-    /// Convert stereo `f32` frames to `i16` (applying soft clamping and volume) and pump them.
+    /// Convert stereo `f32` frames to `i16` (hard-clamped, NaN-safe) and pump them.
+    /// Volume scaling is handled by the backing [`AudioSink`].
     pub fn pump_f32<S: AudioSink>(&mut self, sink: &mut S, frames: &[[f32; 2]]) -> usize {
         if !self.stats.open || self.paused || frames.is_empty() {
             return 0;

@@ -110,6 +110,7 @@ mod program {
         whole: bool,
         cookie: u32,
         playing: Option<u32>,
+        fp_registry: crate::fpkit::ForeplayRegistry,
     }
 
     /// The platform for one turn: the window (for the network and Loom) and the state.
@@ -161,7 +162,8 @@ mod program {
                 })?,
                 None => net::Exchange::start(self.window, &req, None, r.max).map_err(net_words)?,
             };
-            *self.st = State { ex: Some(ex), events: VecDeque::new(), head_sent: false, whole: false, cookie: self.st.cookie, playing: self.st.playing };
+            let fp_registry = core::mem::take(&mut self.st.fp_registry);
+            *self.st = State { ex: Some(ex), events: VecDeque::new(), head_sent: false, whole: false, cookie: self.st.cookie, playing: self.st.playing, fp_registry };
             Ok(())
         }
 
@@ -212,8 +214,9 @@ mod program {
         fn launch(&mut self, g: &Game, path: &str) -> Result<(), String> {
             self.st.cookie = self.st.cookie.wrapping_add(1).max(1);
             let cookie = self.st.cookie;
-            let (is_fp, args) = crate::fpkit::launch_args_for_game(&mut self.files, g, path)
-                .map_err(String::from)?;
+            let (is_fp, exec_path, args) =
+                crate::fpkit::resolve_launch_target(&mut self.files, &self.st.fp_registry, g, path)
+                    .map_err(String::from)?;
             sex_pdx::serial_record!(
                 "[sexport.launch] id={} foreplay={} fs={} args_len={}",
                 g.id,
@@ -221,12 +224,12 @@ mod program {
                 g.prefs.fullscreen as u8,
                 args.len()
             );
-            let r = if g.is_system() {
-                launch::run(path.as_bytes(), args.as_bytes(), false, cookie)
-            } else {
-                direct::prepare(&granted(path), args.as_bytes())
+            let r = if exec_path.starts_with('/') {
+                direct::prepare(&granted(&exec_path), args.as_bytes())
                     .map_err(launch::Error::Files)
                     .and_then(|t| launch::start_ticket(t, false, false, cookie))
+            } else {
+                launch::run(exec_path.as_bytes(), args.as_bytes(), false, cookie)
             };
             match r { Ok(()) => { self.st.playing = Some(cookie); Ok(()) } Err(e) => Err(alloc::format!("{e:?}")) }
         }
@@ -292,7 +295,7 @@ mod program {
         let mut app = App::open("Sexport", Theme::dark(), Strings::new("en"));
         let mut st = State::default();
         let mut dr = Driver::start(&mut app.ui, &mut Sys { window: &mut app.window, st: &mut st, files: Files });
-        let fp_found = crate::fpkit::sync_foreplay_library(&mut Files, &mut dr.s.library);
+        let fp_found = crate::fpkit::sync_foreplay_library(&mut Files, &mut dr.s.library, &mut st.fp_registry);
         if !fp_found.is_empty() {
             dr.s.refresh(&mut app.ui);
             sex_pdx::serial_record!("[sexport.fpkit] discovered={}", fp_found.len());
@@ -332,15 +335,20 @@ fn main() {
     if let Some(first) = args.first().map(String::as_str) {
         match first {
             "--fpkit-discover" => {
-                let root = args.get(1).map(String::as_str).unwrap_or(".");
-                let mut disk = HostDirDisk { root: std::path::PathBuf::from(root) };
+                let root = std::path::PathBuf::from(args.get(1).map(String::as_str).unwrap_or("."));
+                let mut disk = HostDirDisk {
+                    flat_bundle: root.join("Game.fpproject").is_file(),
+                    root,
+                };
                 let mut lib = sexport_ui::library::Library::default();
-                let entries = fpkit::sync_foreplay_library(&mut disk, &mut lib);
+                let mut reg = fpkit::ForeplayRegistry::default();
+                let entries = fpkit::sync_foreplay_library(&mut disk, &mut lib, &mut reg);
                 for e in &entries {
                     let g = lib.get(&e.id).expect("synced game");
-                    let exe = format!("{}/{}", e.bundle_dir, e.program);
-                    let (_, launch_args) = fpkit::launch_args_for_game(&mut disk, g, &exe).unwrap_or((false, String::new()));
-                    println!("bundle id={} title=\"{}\" level={} spawn={} program={} args=\"{}\"", e.id, e.title, e.level, e.spawn, e.program, launch_args);
+                    let (_, exec_path, launch_args) =
+                        fpkit::resolve_launch_target(&mut disk, &reg, g, &e.program)
+                            .unwrap_or_else(|err| { eprintln!("resolve error: {err}"); std::process::exit(1); });
+                    println!("bundle id={} title=\"{}\" level={} spawn={} exec={} args=\"{}\"", e.id, e.title, e.level, e.spawn, exec_path, launch_args);
                 }
                 return;
             }
@@ -377,11 +385,29 @@ fn main() {
 #[cfg(not(feature = "sexos"))]
 struct HostDirDisk {
     root: std::path::PathBuf,
+    flat_bundle: bool,
 }
 
 #[cfg(not(feature = "sexos"))]
 impl HostDirDisk {
+    fn flat_name(&self) -> String {
+        self.root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| sex_fpkit::manifest::validate_bundle_id(s).is_ok())
+            .unwrap_or("bundle")
+            .to_string()
+    }
+
     fn map_path(&self, logical: &str) -> Option<std::path::PathBuf> {
+        if self.flat_bundle {
+            let prefix = format!("/data/sexport/games/{}/", self.flat_name());
+            let rest = logical.strip_prefix(&prefix)?;
+            if rest.split('/').any(|p| p == "..") {
+                return None;
+            }
+            return Some(self.root.join(rest));
+        }
         let rel = logical.trim_start_matches('/');
         if rel.split('/').any(|p| p == "..") {
             return None;
@@ -409,6 +435,17 @@ impl sexport_ui::disk::Disk for HostDirDisk {
     fn remove(&mut self, _path: &str) -> Result<(), String> { Err("read-only".to_string()) }
     fn rename(&mut self, _from: &str, _to: &str) -> Result<(), String> { Err("read-only".to_string()) }
     fn list(&mut self, dir: &str) -> Result<Vec<sexport_ui::disk::Item>, String> {
+        if self.flat_bundle {
+            return if dir == "/data/sexport/games" {
+                Ok(vec![sexport_ui::disk::Item {
+                    name: self.flat_name(),
+                    dir: true,
+                    size: 0,
+                }])
+            } else {
+                Err("missing dir".to_string())
+            };
+        }
         let p = self.map_path(dir).ok_or_else(|| "rejected path".to_string())?;
         let rd = std::fs::read_dir(p).map_err(|e| e.to_string())?;
         let mut out = Vec::new();

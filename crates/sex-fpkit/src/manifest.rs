@@ -105,7 +105,7 @@ impl PluginStatus {
 enum JsonVal {
     Null,
     Bool(bool),
-    Num(f64),
+    Num { val: f64, exact_u64: Option<u64> },
     Str(String),
     Arr(Vec<JsonVal>),
     Obj(BTreeMap<String, JsonVal>),
@@ -128,29 +128,21 @@ impl JsonVal {
 
     fn as_f64(&self) -> Option<f64> {
         match self {
-            Self::Num(n) if n.is_finite() => Some(*n),
+            Self::Num { val, .. } if val.is_finite() => Some(*val),
             _ => None,
         }
     }
 
     fn as_u32(&self) -> Option<u32> {
-        let n = self.as_f64()?;
-        if n < 0.0 || n > u32::MAX as f64 {
-            return None;
-        }
-        let u = n as u32;
-        if (u as f64) != n {
-            return None;
-        }
-        Some(u)
+        let u = self.as_u64()?;
+        u32::try_from(u).ok()
     }
 
     fn as_u64(&self) -> Option<u64> {
-        let n = self.as_f64()?;
-        if n < 0.0 || n > u64::MAX as f64 {
-            return None;
+        match self {
+            Self::Num { exact_u64: Some(u), .. } => Some(*u),
+            _ => None,
         }
-        Some(n as u64)
     }
 
     fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
@@ -251,7 +243,7 @@ impl<'a> JsonParser<'a> {
                 self.eat_lit(b"null")?;
                 Ok(JsonVal::Null)
             }
-            Some(b'-' | b'0'..=b'9') => self.parse_num().map(JsonVal::Num),
+            Some(b'-' | b'0'..=b'9') => self.parse_num(),
             _ => Err(BundleError::InvalidJson("expected value")),
         }
     }
@@ -345,9 +337,12 @@ impl<'a> JsonParser<'a> {
         Ok(val)
     }
 
-    fn parse_num(&mut self) -> Result<f64, BundleError> {
+    fn parse_num(&mut self) -> Result<JsonVal, BundleError> {
         let start = self.pos;
+        let mut is_negative = false;
+        let mut has_frac_or_exp = false;
         if self.peek() == Some(b'-') {
+            is_negative = true;
             self.pos += 1;
         }
         match self.next() {
@@ -360,6 +355,7 @@ impl<'a> JsonParser<'a> {
             _ => return Err(BundleError::InvalidJson("invalid number")),
         }
         if self.peek() == Some(b'.') {
+            has_frac_or_exp = true;
             self.pos += 1;
             let frac_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
@@ -370,6 +366,7 @@ impl<'a> JsonParser<'a> {
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            has_frac_or_exp = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
@@ -384,13 +381,18 @@ impl<'a> JsonParser<'a> {
         }
         let s = core::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| BundleError::InvalidJson("invalid number utf8"))?;
-        let v = s
+        let val = s
             .parse::<f64>()
             .map_err(|_| BundleError::InvalidJson("number out of range"))?;
-        if !v.is_finite() {
+        if !val.is_finite() {
             return Err(BundleError::InvalidJson("non-finite number"));
         }
-        Ok(v)
+        let exact_u64 = if !is_negative && !has_frac_or_exp {
+            s.parse::<u64>().ok()
+        } else {
+            None
+        };
+        Ok(JsonVal::Num { val, exact_u64 })
     }
 
     fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, BundleError> {
@@ -916,8 +918,14 @@ impl SexshopManifest {
                         plugins.push(item.to_string());
                     }
                 }
-                "fpkit_fullscreen" => fullscreen_default = v != "0" && v != "false",
-                "fpkit_gamepad" => gamepad_supported = v != "0" && v != "false",
+                "fpkit_fullscreen" => {
+                    fullscreen_default = parse_strict_bool(v)
+                        .ok_or(BundleError::InvalidSexshopManifest("invalid fpkit_fullscreen bool"))?;
+                }
+                "fpkit_gamepad" => {
+                    gamepad_supported = parse_strict_bool(v)
+                        .ok_or(BundleError::InvalidSexshopManifest("invalid fpkit_gamepad bool"))?;
+                }
                 "category" => {
                     if !is_valid_sexpkg_name(v) {
                         return Err(BundleError::InvalidSexshopManifest("invalid category"));
@@ -1044,6 +1052,14 @@ impl SexshopManifest {
     }
 }
 
+fn parse_strict_bool(v: &str) -> Option<bool> {
+    match v {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
 fn is_valid_version(s: &str) -> bool {
     let mut parts = 0usize;
     for part in s.split('.') {
@@ -1090,13 +1106,38 @@ pub trait BundleMount {
     /// optional `sexshop.manifest` from this mount.
     fn load_descriptor(&mut self, bundle_id: &str) -> Result<BundleDescriptor, BundleError> {
         validate_bundle_id(bundle_id)?;
-        let project_bytes = self.read_asset("Game.fpproject")?;
+        let sexshop = match self.read_asset("sexshop.manifest") {
+            Ok(bytes) => {
+                if bytes.len() > MAX_MANIFEST_BYTES {
+                    return Err(BundleError::TooLarge);
+                }
+                let text = core::str::from_utf8(&bytes)
+                    .map_err(|_| BundleError::InvalidSexshopManifest("not valid UTF-8"))?;
+                Some(SexshopManifest::parse(text)?)
+            }
+            Err(BundleError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+
+        let project_rel = sexshop
+            .as_ref()
+            .map(|m| m.project_file.as_str())
+            .unwrap_or("Game.fpproject");
+        let project_rel = validate_confined_path(project_rel)?;
+        let project_bytes = self.read_asset(project_rel)?;
         if project_bytes.len() > MAX_MANIFEST_BYTES {
             return Err(BundleError::TooLarge);
         }
         let project_text = core::str::from_utf8(&project_bytes)
             .map_err(|_| BundleError::InvalidProject("not valid UTF-8"))?;
         let project = FpProject::parse(project_text)?;
+        if let Some(m) = &sexshop {
+            if let Some(lvl) = &project.launch.level {
+                if lvl != &m.level {
+                    return Err(BundleError::InvalidSexshopManifest("fpkit_level mismatches project level"));
+                }
+            }
+        }
 
         let island = match self.read_asset("island_config.json") {
             Ok(bytes) => {
@@ -1106,19 +1147,6 @@ pub trait BundleMount {
                 let text = core::str::from_utf8(&bytes)
                     .map_err(|_| BundleError::InvalidIslandConfig("not valid UTF-8"))?;
                 Some(IslandConfig::parse(text)?)
-            }
-            Err(BundleError::NotFound(_)) => None,
-            Err(e) => return Err(e),
-        };
-
-        let sexshop = match self.read_asset("sexshop.manifest") {
-            Ok(bytes) => {
-                if bytes.len() > MAX_MANIFEST_BYTES {
-                    return Err(BundleError::TooLarge);
-                }
-                let text = core::str::from_utf8(&bytes)
-                    .map_err(|_| BundleError::InvalidSexshopManifest("not valid UTF-8"))?;
-                Some(SexshopManifest::parse(text)?)
             }
             Err(BundleError::NotFound(_)) => None,
             Err(e) => return Err(e),

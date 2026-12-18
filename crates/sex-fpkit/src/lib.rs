@@ -13,7 +13,7 @@
 //!   rects and Silk resize handshake, `FramePacer` driven by actual display refresh rate,
 //!   and `LaunchArgs`.
 //! * [`audio`] — `AudioSink`, `AudioRingPump` (stereo `i16`, `8_000..=192_000 Hz`,
-//!   soft-saturating `f32 -> i16`), and `MemoryAudioSink` for deterministic host testing.
+//!   NaN-safe clamped `f32 -> i16` with sink-side volume scaling), and `MemoryAudioSink` for deterministic host testing.
 //! * [`sdl_bridge`] — shared `SEX_SDL_*` event wire constants, PS/2 set-1 scancode
 //!   translator (matching `crates/sex-sdl/c/SDL_sexosvideo.c`), and `SdlPlatformAdapter`.
 //! * [`runtime`] — `CorePinningPlan`, `PdxPartnerChannel`, `HostDirectStorageLend`,

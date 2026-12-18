@@ -278,6 +278,8 @@ pub struct DirectStorageTransferReceipt {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DirectStorageError {
     ZeroLengthTransfer,
+    NullBar1Va,
+    Overflow,
     UnalignedBar1Va { bar1_va: u64 },
     UnalignedByteLen { byte_len: u64 },
     QuarantinedVa { bar1_va: u64 },
@@ -290,6 +292,7 @@ pub trait DirectStorageLendTransport {
         req: DirectStorageTransferRequest,
     ) -> Result<DirectStorageTransferReceipt, DirectStorageError>;
     fn quarantine_uncertain_va(&mut self, bar1_va: u64);
+    fn quarantine_uncertain_range(&mut self, bar1_va: u64, byte_len: u64);
     fn is_va_quarantined(&self, bar1_va: u64) -> bool;
     fn total_transferred_bytes(&self) -> u64;
     fn total_cpu_bounce_bytes(&self) -> u64;
@@ -299,7 +302,8 @@ pub trait DirectStorageLendTransport {
 #[derive(Clone, Debug)]
 pub struct HostDirectStorageLend {
     host: HostTarget,
-    pub quarantined_vas: Vec<u64>,
+    /// Permanently quarantined `(start_va, byte_len)` BAR1 ranges.
+    pub quarantined_vas: Vec<(u64, u64)>,
     total_transferred_bytes: u64,
     total_cpu_bounce_bytes: u64,
 }
@@ -314,12 +318,12 @@ impl HostDirectStorageLend {
         }
     }
 
-    fn overlaps_quarantined_va(&self, bar1_va: u64, byte_len: u64) -> Option<u64> {
-        let req_end = bar1_va.saturating_add(byte_len);
-        self.quarantined_vas.iter().copied().find(|&q_va| {
-            let q_end = q_va.saturating_add(GPUDIRECT_PAGE_BYTES);
-            q_va == bar1_va || (bar1_va < q_end && q_va < req_end)
-        })
+    fn overlaps_quarantined_va(&self, bar1_va: u64, byte_len: u64) -> Result<Option<u64>, DirectStorageError> {
+        let req_end = bar1_va.checked_add(byte_len).ok_or(DirectStorageError::Overflow)?;
+        Ok(self.quarantined_vas.iter().copied().find_map(|(q_va, q_len)| {
+            let q_end = q_va.checked_add(q_len).unwrap_or(u64::MAX);
+            (bar1_va < q_end && q_va < req_end).then_some(q_va)
+        }))
     }
 }
 
@@ -335,7 +339,10 @@ impl DirectStorageLendTransport for HostDirectStorageLend {
         if req.byte_len == 0 {
             return Err(DirectStorageError::ZeroLengthTransfer);
         }
-        if let Some(q_va) = self.overlaps_quarantined_va(req.bar1_va, req.byte_len) {
+        if req.bar1_va == 0 {
+            return Err(DirectStorageError::NullBar1Va);
+        }
+        if let Some(q_va) = self.overlaps_quarantined_va(req.bar1_va, req.byte_len)? {
             return Err(DirectStorageError::QuarantinedVa { bar1_va: q_va });
         }
         let (cpu_bounce_bytes, syscall_number) = if self.host.is_sexos() {
@@ -363,13 +370,22 @@ impl DirectStorageLendTransport for HostDirectStorageLend {
     }
 
     fn quarantine_uncertain_va(&mut self, bar1_va: u64) {
-        if !self.quarantined_vas.contains(&bar1_va) {
-            self.quarantined_vas.push(bar1_va);
+        self.quarantine_uncertain_range(bar1_va, GPUDIRECT_PAGE_BYTES);
+    }
+
+    fn quarantine_uncertain_range(&mut self, bar1_va: u64, byte_len: u64) {
+        let len = byte_len.max(GPUDIRECT_PAGE_BYTES);
+        let entry = (bar1_va, len);
+        if !self.quarantined_vas.contains(&entry) {
+            self.quarantined_vas.push(entry);
         }
     }
 
     fn is_va_quarantined(&self, bar1_va: u64) -> bool {
-        self.quarantined_vas.contains(&bar1_va)
+        self.quarantined_vas.iter().any(|&(q_va, q_len)| {
+            let q_end = q_va.checked_add(q_len).unwrap_or(u64::MAX);
+            bar1_va >= q_va && bar1_va < q_end
+        })
     }
 
     fn total_transferred_bytes(&self) -> u64 {

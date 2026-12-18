@@ -17,10 +17,11 @@ against SexOS's `crates/sex-fpkit`, `crates/sex-sdl`, and `apps/sexport`.
   - Implements `FpkitSession<B: PlatformBackend>`, `FernbankVerifyScene`, and
     confined Sexport launcher discovery/launch-arg helpers.
 - **`crates/sex-sdl`**:
-  - Adds `SEX_SDL_KEY_UP` (`5`), `SEX_SDL_FULLSCREEN` (`6`), `sex_sdl_window_set_fullscreen`,
-    `sex_sdl_window_fullscreen`, `sex_sdl_audio_set_volume`, `sex_sdl_audio_pause`.
-  - Wires `SEXOS_SetWindowFullscreen`, held-key press/release tracking, `F11`/`F12`,
-    and `SDL_WINDOWEVENT_SIZE_CHANGED` in `c/SDL_sexosvideo.c`.
+  - Adds `SEX_SDL_KEY_UP` (`5`), `SEX_SDL_FULLSCREEN` (`6`), `SEX_SDL_MOD_ALT`, `SEX_SDL_MOD_KEYPAD`,
+    `sex_sdl_window_set_fullscreen`, and `sex_sdl_window_fullscreen` (wired to existing `sex_app::Window`).
+  - Wires `SEXOS_SetWindowFullscreen` (syncing `display->fullscreen_window` and `last_fullscreen_flags`),
+    individual modifier tracking (`LSHIFT`/`RSHIFT`/`LCTRL`/`RCTRL`/`LALT`), `F11`/`F12`, and
+    `SDL_WINDOWEVENT_SIZE_CHANGED` in `c/SDL_sexosvideo.c`.
 - **`apps/sexport`**:
   - Wires `Platform::fullscreen` to `self.window.set_fullscreen(on)`.
   - Discovers confined Foreplay bundles under `/data/sexport/games`, `/data/sexport/foreplay`,

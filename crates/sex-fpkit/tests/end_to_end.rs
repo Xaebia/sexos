@@ -15,7 +15,7 @@ use sex_fpkit::launcher::{
     should_route_pad_to_launcher, LauncherDirEntry, LauncherDisk, SexportPadButton,
 };
 use sex_fpkit::manifest::{
-    validate_confined_path, BundleError, FpProject, IslandConfig, MemoryBundleMount,
+    validate_confined_path, BundleError, BundleMount, FpProject, IslandConfig, MemoryBundleMount,
     PluginManifest, PluginStatus, SexshopManifest,
 };
 use sex_fpkit::runtime::{
@@ -26,8 +26,8 @@ use sex_fpkit::runtime::{
 };
 use sex_fpkit::sdl_bridge::{
     decode_sdl_event, ps2_scancode_to_keycode, SdlRawEvent, SEX_SDL_CLOSE, SEX_SDL_FULLSCREEN,
-    SEX_SDL_KEY, SEX_SDL_KEY_UP, SEX_SDL_POINTER, SEX_SDL_PTR_DOWN, SEX_SDL_PTR_MOVE,
-    SEX_SDL_PTR_UP, SEX_SDL_PTR_WHEEL, SEX_SDL_RESIZE,
+    SEX_SDL_KEY, SEX_SDL_KEY_UP, SEX_SDL_MOD_ALT, SEX_SDL_POINTER, SEX_SDL_PTR_DOWN,
+    SEX_SDL_PTR_MOVE, SEX_SDL_PTR_UP, SEX_SDL_PTR_WHEEL, SEX_SDL_RESIZE,
 };
 
 struct TestBackend {
@@ -184,11 +184,18 @@ fn fernbank_bundle_full_session_input_audio_fullscreen_shutdown() {
     assert_eq!(drained.len(), 512);
     assert!(drained.iter().any(|f| f[0] != 0 || f[1] != 0));
 
-    // Frame 3: Alt+Enter toggles fullscreen off, Pause pauses audio, Resume restores, Close exits.
+    // Frame 3: Alt+Enter decoded via SDL bridge (`SEX_SDL_MOD_ALT`) toggles fullscreen off; Pause pauses audio.
     session.backend.clock_us += 16_667;
-    session.backend.events.push_back(PlatformInputEvent::Key {
-        key: KeyCode::Enter, pressed: true, ctrl: false, shift: false, alt: true,
-    });
+    let mut ptr = [0.0, 0.0];
+    let alt_enter_raw = SdlRawEvent {
+        kind: SEX_SDL_KEY,
+        code: 0x1C,
+        detail: SEX_SDL_MOD_ALT,
+        ..Default::default()
+    };
+    let alt_enter_ev = decode_sdl_event(&alt_enter_raw, &mut ptr).expect("decode Alt+Enter");
+    assert!(matches!(alt_enter_ev, PlatformInputEvent::Key { key: KeyCode::Enter, pressed: true, alt: true, .. }));
+    session.backend.events.push_back(alt_enter_ev);
     session.backend.events.push_back(PlatformInputEvent::Key {
         key: KeyCode::Escape, pressed: true, ctrl: false, shift: false, alt: false,
     });
@@ -301,6 +308,19 @@ fn sexshop_manifest_and_catalog_round_trip() {
     assert!(SexshopManifest::parse("name=BAD\nversion=0.1.0").is_err());
     assert!(SexshopManifest::parse("name=ok\nversion=0.1.0\ngrant=root").is_err());
     assert!(SexshopManifest::parse("name=ok\nversion=0.1.0\nfpkit_project=../escape").is_err());
+    assert!(SexshopManifest::parse("name=ok\nversion=0.1.0\nfpkit_fullscreen=maybe").is_err());
+    assert!(SexshopManifest::parse("name=ok\nversion=0.1.0\nfpkit_gamepad=2").is_err());
+
+    // Integer JSON hardening: reject float seeds and honor sexshop fpkit_project + fpkit_level match.
+    let mut bad_seed = std::fs::read_to_string(dir.join("island_config.json")).unwrap();
+    bad_seed = bad_seed.replace("44920260717", "44920260717.5");
+    assert!(IslandConfig::parse(&bad_seed).is_err(), "fractional u64 seed must fail");
+
+    let mut custom = MemoryBundleMount::new("/data/sexport/games/custom");
+    custom.insert("sexshop.manifest", b"name=custom\nversion=0.1.0\nprogram=custom\nfpkit_level=fernbank-island\nfpkit_project=alt/Custom.fpproject\n".to_vec()).unwrap();
+    custom.insert("alt/Custom.fpproject", br#"{"name":"Custom","launch":{"level":"fernbank-island"}}"#.to_vec()).unwrap();
+    let desc = custom.load_descriptor("custom").expect("honors fpkit_project from sexshop.manifest");
+    assert_eq!(desc.project.name, "Custom");
 }
 
 #[test]
@@ -350,7 +370,15 @@ fn launcher_discovery_launch_args_and_focused_pad_routing() {
     assert!(fp_args.contains("--controller-profile fernbank-default"));
     assert!(fp_args.contains("--bench 120"));
     assert!(build_launch_args(true, Some("../bad"), true, None, "").is_err());
+    assert!(build_launch_args(true, Some("-flag"), true, None, "").is_err());
+    assert!(build_launch_args(true, Some("/data/a b/Game.fpproject"), true, None, "").is_err());
+    assert!(build_launch_args(true, Some("/data/a;rm/Game.fpproject"), true, None, "").is_err());
     assert!(build_launch_args(true, None, true, None, "--spawn x;reboot").is_err());
+    assert!(build_launch_args(true, None, true, None, "--spawn -evil").is_err());
+    assert!(build_launch_args(true, None, true, Some("bad profile"), "").is_err());
+    assert!(LaunchArgs::parse(["--spawn", "-evil"]).is_err());
+    assert!(LaunchArgs::parse(["--project", "-evil.fpproject"]).is_err());
+    assert!(LaunchArgs::parse(["--controller-profile", "a;b"]).is_err());
 
     // Non-Foreplay game args stay completely untouched when empty.
     assert_eq!(build_launch_args(false, None, true, None, "").unwrap(), "");
@@ -472,6 +500,11 @@ fn controller_binding_round_trip_stick_calibration_and_runtime_primitives() {
     assert_eq!(calib.apply_radial([0.05, 0.05]), [0.0, 0.0]);
     assert_eq!(calib.apply_radial([f32::NAN, 0.5]), [0.0, 0.0]);
     assert!((calib.apply_radial([1.0, 0.0])[0] - 1.0).abs() < 1e-4);
+    let bad_calib = StickCalibration { multiplier: f32::NAN, deadzone: 0.12, anti_deadzone: 0.0 };
+    assert_eq!(bad_calib.apply_radial([0.8, 0.0]), [0.0, 0.0]);
+    let bad_dz = StickCalibration { multiplier: 1.0, deadzone: f32::INFINITY, anti_deadzone: 0.0 };
+    assert_eq!(bad_dz.apply_radial([0.8, 0.0]), [0.0, 0.0]);
+    assert!(ControllerBinding::parse_config_text("invert_y=maybe\n").is_err());
 
     let mut srv = InputServer::new(parsed.to_input_map());
     srv.stick_calibration = parsed.to_calibration();
@@ -499,6 +532,18 @@ fn controller_binding_round_trip_stick_calibration_and_runtime_primitives() {
     let mut lend = HostDirectStorageLend::new(HostTarget::SexOsSilkUserspace);
     assert_eq!(
         lend.submit_transfer(DirectStorageTransferRequest {
+            op: DirectStorageOp::OpLend, nvme_lba: 0, bar1_va: 0, byte_len: GPUDIRECT_PAGE_BYTES
+        }),
+        Err(DirectStorageError::NullBar1Va)
+    );
+    assert_eq!(
+        lend.submit_transfer(DirectStorageTransferRequest {
+            op: DirectStorageOp::OpLend, nvme_lba: 0, bar1_va: u64::MAX - 0x100, byte_len: GPUDIRECT_PAGE_BYTES
+        }),
+        Err(DirectStorageError::Overflow)
+    );
+    assert_eq!(
+        lend.submit_transfer(DirectStorageTransferRequest {
             op: DirectStorageOp::OpLend, nvme_lba: 0, bar1_va: 0x1004, byte_len: GPUDIRECT_PAGE_BYTES
         }),
         Err(DirectStorageError::UnalignedBar1Va { bar1_va: 0x1004 })
@@ -508,10 +553,11 @@ fn controller_binding_round_trip_stick_calibration_and_runtime_primitives() {
     }).expect("aligned transfer");
     assert_eq!(ok.cpu_bounce_bytes, 0);
     assert_eq!(ok.syscall_number, Some(SEXOS_SYSCALL_GPUDIRECT_LEND));
-    lend.quarantine_uncertain_va(0x20_0000);
+    lend.quarantine_uncertain_range(0x20_0000, GPUDIRECT_PAGE_BYTES * 2);
+    assert!(lend.is_va_quarantined(0x21_0000));
     assert!(matches!(
         lend.submit_transfer(DirectStorageTransferRequest {
-            op: DirectStorageOp::OpOffer, nvme_lba: 64, bar1_va: 0x20_0000, byte_len: GPUDIRECT_PAGE_BYTES
+            op: DirectStorageOp::OpOffer, nvme_lba: 64, bar1_va: 0x21_0000, byte_len: GPUDIRECT_PAGE_BYTES
         }),
         Err(DirectStorageError::QuarantinedVa { .. })
     ));

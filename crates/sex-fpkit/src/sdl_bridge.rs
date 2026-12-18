@@ -21,6 +21,10 @@ pub const SEX_SDL_PTR_UP: i32 = 3;
 pub const SEX_SDL_PTR_WHEEL: i32 = 4;
 pub const SEX_SDL_PTR_LEAVE: i32 = 5;
 
+/// Key modifier bitfield carried in `SexSdlEvent::detail` for `SEX_SDL_KEY` / `SEX_SDL_KEY_UP`.
+pub const SEX_SDL_MOD_ALT: i32 = 1 << 0;
+pub const SEX_SDL_MOD_KEYPAD: i32 = 1 << 1;
+
 /// Raw event struct matching `struct sex_sdl_event` in `crates/sex-sdl/c/sexos_shim.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,7 +120,7 @@ pub fn decode_sdl_event(ev: &SdlRawEvent, last_pointer: &mut [f32; 2]) -> Option
                 pressed: ev.kind == SEX_SDL_KEY,
                 ctrl: ev.control != 0,
                 shift: ev.shift != 0,
-                alt: ev.detail != 0,
+                alt: (ev.detail & SEX_SDL_MOD_ALT) != 0,
             })
         }
         SEX_SDL_POINTER => match ev.pointer {
