@@ -428,7 +428,7 @@ unsafe fn browser_wheel_destination()->Option<sex_pdx::clipboard::Participant>{
     if !frame_accepts_input(fid){return None}
     let(x,y,w,h)=get_surface_bounds(sid)?;
     let px=POINTER_X as i64;let py=POINTER_Y as i64;
-    let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));
+    let body=chrome_metrics().body_for_chrome_pct(w,h,frame_has_top_bar(fid));
     if px<x as i64+body.x as i64 || py<y as i64+body.y as i64 || px>=x as i64+body.x as i64+body.w as i64 || py>=y as i64+body.y as i64+body.h as i64{return None}
     let e=APP_CUSTODY.iter().flatten().find(|e|e.surface==sid&&!e.dead&&!e.retired&&!e.close_pending)?;
     let c=sex_pdx::app_lifecycle::catalog(e.slot).ok()?;
@@ -462,7 +462,7 @@ unsafe fn program_pointer_target()->Option<(u64,sex_pdx::clipboard::Participant,
     let fid=frame_for_surface(sid)?;
     if !frame_accepts_input(fid){return None}
     let(x,y,w,h)=get_surface_bounds(sid)?;
-    let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));let(aw,ah)=(body.w,body.h);
+    let body=chrome_metrics().body_for_chrome_pct(w,h,frame_has_top_bar(fid));let(aw,ah)=(body.w,body.h);
     let lx=POINTER_X-(x+body.x as i32);
     let ly=POINTER_Y-(y+body.y as i32);
     let inside=lx>=0&&ly>=0&&lx<aw as i32&&ly<ah as i32;
@@ -698,7 +698,7 @@ unsafe fn dnd_release(){
     let target=match hit_test_at(POINTER_X,POINTER_Y){HitTarget::Surface(sid) if sid!=drag.sid=>program_participant(sid).map(|p|(sid,p)),_=>None};
     if let (Some((sid,p)),true)=(target,drag.payload.valid()){
         if let (Some(fid),Some((x,y,w,h)))=(frame_for_surface(sid),get_surface_bounds(sid)){
-            let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));
+            let body=chrome_metrics().body_for_chrome_pct(w,h,frame_has_top_bar(fid));
             let lx=(POINTER_X-(x+body.x as i32)).clamp(0,body.w as i32-1) as i16;
             let ly=(POINTER_Y-(y+body.y as i32)).clamp(0,body.h as i32-1) as i16;
             let bytes=drag.payload.as_bytes();

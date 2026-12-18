@@ -111,7 +111,7 @@ def wiring(source):
                        'raster_batch(&target,scene,plan)',
                        'preparation.commit(|frame|publish_frame(fb,w,h,frame))',
                        'lettext_projections=scene.text_projections;',
-                       'Some(PublishedFrame{plan,bar_height:scene.metrics.bar()asusize,present_bits,canon_ss,text_projections})']
+                       'Some(PublishedFrame{plan,bar_height:scene.metrics.bar_pct()asusize,present_bits,canon_ss,text_projections})']
     publication_positions=[publication.index(value)for value in publication_order]
     if publication_positions!=sorted(publication_positions):raise ValueError('captured text context/publication flow changed')
     require(prepared,'if !preparation.commit(|frame|publish_frame(fb,w,h,frame)){backup.restore();return None;}','failed CPU publication withholds captured completion')
