@@ -230,6 +230,15 @@ impl State {
         Some(State { trial: Trial::Failed, once: 0, attempts: 0, ..*self })
     }
 
+    /// The person (or the x17 update loop) turns down a staged update before starting it:
+    /// the trial fails now, so the next start stays on the running system and the next
+    /// update may write the declined slot again. Only a trial that has not started yet,
+    /// asked from the running system, and only when there is a previous system to keep.
+    pub fn decline(&self, booted: Slot) -> Option<State> {
+        if self.trial != Trial::Pending || self.prev == 0 || booted == self.current { return None; }
+        Some(State { trial: Trial::Failed, once: 0, attempts: 0, ..*self })
+    }
+
     /// Marks `booted` healthy when `/store` is readable and Spindle/Tether confirmation arrives.
     pub fn on_healthy(&self, booted: Slot) -> Option<State> {
         self.on_healthy_with_epoch(booted, self.candidate)

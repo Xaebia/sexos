@@ -287,6 +287,28 @@ pub const ESP_FIRMWARE: &[u8] = b"espfw\0";
 /// `UPDATE` command from system Tether confirming the running trial slot is healthy.
 pub const CONFIRM: &[u8] = b"confirm\0";
 
+/// `UPDATE` command `"decline"` (Spindle `update decline`): turns down a staged update
+/// before it starts, so the next start stays on this system (`State::decline`). The x17
+/// update loop uses it for the "update fails" half of its cycles.
+pub const DECLINE: &[u8] = b"decline\0";
+
+fn decline() -> (u8, String) {
+    let Some((mut disk, sys, slot, st)) = installed() else {
+        return (w::DENIED, String::from("Not declined: this system was not started from a grafted slot.\n"));
+    };
+    let Some(new) = st.decline(slot) else {
+        return (w::DENIED, String::from("Not declined: no update is waiting for its first start.\n"));
+    };
+    let ok = sys.read_menu(&mut disk).and_then(|m| restate(&m, &new)).and_then(|m| sys.write_menu(&mut disk, &m)).is_ok()
+        && DiskFs::diskfs_block_sync() == 0;
+    sex_pdx::serial_record!(
+        "[files.update.declined] slot={:?} trial={:?} version={} candidate={} default_entry={} ok={}",
+        slot, new.trial, new.version, new.candidate, new.default_entry(), ok as u8
+    );
+    if !ok { return (w::DENIED, String::from("Not declined: the boot menu could not be written.\n")); }
+    (w::OK, format!("Declined version {}: the next start stays on version {}.\n", new.candidate, new.version))
+}
+
 fn esp_has(disk: &mut RawDisk, sys: &System, path: &str) -> bool {
     let Ok(mut win) = sex_disk::Window::new(disk, sys.esp.first, sys.esp.sectors) else { return false };
     let Ok(f) = sex_disk::fat::Fat::open(&mut win) else { return false };
@@ -556,6 +578,10 @@ pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mu
     }
     if paths == b"confirm" || paths.starts_with(CONFIRM) {
         let (status, report) = confirm_healthy();
+        return finish(status, report, out);
+    }
+    if paths == b"decline" || paths.starts_with(DECLINE) {
+        let (status, report) = decline();
         return finish(status, report, out);
     }
     let mut parts = paths.split(|b| *b == 0);

@@ -1202,3 +1202,20 @@ fn twenty_updates_and_rollbacks_never_strand_the_machine() {
     assert!(run(Command::new("sgdisk").arg("-v").arg(dir.join("after-20.img"))).contains("No problems found"));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_declined_update_keeps_the_running_system_and_frees_its_slot() {
+    // Running A, B staged: decline from A fails the trial, Limine keeps starting A.
+    let staged = State { version: 5, candidate: 6, current: Slot::B, trial: Trial::Pending, prev: 2, once: 0, attempts: DEFAULT_EARLY_ATTEMPTS, epoch: 5 };
+    let d = staged.decline(Slot::A).unwrap();
+    assert_eq!((d.trial, d.attempts, d.version, d.default_entry()), (Trial::Failed, 0, 5, 2));
+    // Starting A afterwards changes nothing and burns nothing.
+    assert_eq!(d.on_early_boot(Slot::A), None);
+    assert_eq!(d.on_start(Slot::A), None);
+    assert_eq!(d.on_healthy(Slot::A), None);
+    // Refused: from the staged slot itself, once started, without a previous system.
+    assert_eq!(staged.decline(Slot::B), None);
+    assert_eq!(staged.on_start(Slot::B).unwrap().decline(Slot::A), None);
+    assert_eq!(State { prev: 0, ..staged }.decline(Slot::A), None);
+    assert_eq!(d.decline(Slot::A), None);
+}
