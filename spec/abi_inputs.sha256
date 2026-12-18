@@ -142,7 +142,7 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 bb26c87962fd27b2fadfa620f3b5292aa6e1eb0cc569cb81e44cea9c3146fdea  crates/silkbar-model/src/lib.rs
 
-5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f  kernel/src/app_resources.rs
+5711f24202a663ca3424491089d61a139651f790bb41a59899cd3382e6173f82  kernel/src/app_resources.rs
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
@@ -152,7 +152,7 @@ f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boo
 
 07e1a4d79cd121594f04d44c9ed15edd5b12873dca4304389591531401156ff7  kernel/src/boot_network_state.rs
 
-9ec45f7428dbbe201243916601b592bcad903e8e9d549aac71e72fe8e32db06d  kernel/src/capability.rs
+a4b5d7d96948a5ec34933f4bba0da5701cd8c34e5c47f603ec9f0815285f9cc2  kernel/src/capability.rs
 
 0c62bb2bd29f503742475183301cb41ad7da26308dac26ae638e44f8d9d9f6b4  kernel/src/capability_slot.rs
 
@@ -180,7 +180,7 @@ cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc
 
 ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
 
-781e62c96ac0da13dcbafc364d3c9c267017b123d376a9f229a1cfe7c789cb5a  kernel/src/syscalls/mod.rs
+69428df554c33981b64368d1466b3625d69419f08bd85ac1c88ca91ba8404ea1  kernel/src/syscalls/mod.rs
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 
