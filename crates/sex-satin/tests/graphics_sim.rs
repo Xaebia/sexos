@@ -53,7 +53,7 @@ struct Gpu3D {
     inline_at: u64,
     inline_left: u32,
     sem_compute: [u32; 3],
-    sem_3d: [u32; 3],
+    sem_3d: [u32; 4],
 
     // 0xC797 3D graphics pipeline state
     obj_3d: u32,
@@ -103,7 +103,7 @@ impl Gpu3D {
             inline_at: 0,
             inline_left: 0,
             sem_compute: [0; 3],
-            sem_3d: [0; 3],
+            sem_3d: [0; 4],
             obj_3d: 0,
             ct_va: 0,
             ct_pitch: 0,
@@ -288,12 +288,14 @@ impl Gpu3D {
             m3d::SET_CONSTANT_BUFFER_SELECTOR_A => self.cb_sel_va = ((v as u64) << 32) | (self.cb_sel_va & 0xffff_ffff),
             m3d::SET_CONSTANT_BUFFER_SELECTOR_B => self.cb_sel_va = (self.cb_sel_va & !0xffff_ffff) | v as u64,
             m3d::SET_CONSTANT_BUFFER_SELECTOR_SIZE => self.cb_sel_size = v,
-            m3d::SET_REPORT_SEMAPHORE_A => self.sem_3d[0] = v,
-            m3d::SET_REPORT_SEMAPHORE_B => self.sem_3d[1] = v,
-            m3d::SET_REPORT_SEMAPHORE_C => self.sem_3d[2] = v,
-            val if val == m3d::SET_REPORT_SEMAPHORE_D_LAUNCH => {
-                let a = ((self.sem_3d[0] as u64) << 32) | self.sem_3d[1] as u64;
-                self.w32(a, self.sem_3d[2]);
+            m3d::SET_REPORT_SEMAPHORE_PAYLOAD_LOWER => self.sem_3d[0] = v,
+            m3d::SET_REPORT_SEMAPHORE_PAYLOAD_UPPER => self.sem_3d[1] = v,
+            m3d::SET_REPORT_SEMAPHORE_ADDRESS_LOWER => self.sem_3d[2] = v,
+            m3d::SET_REPORT_SEMAPHORE_ADDRESS_UPPER => self.sem_3d[3] = v,
+            val if val == m3d::REPORT_SEMAPHORE_EXECUTE => {
+                assert_eq!(v, graphics::ONE_WORD_RELEASE, "3D fence execute must be ONE_WORD_RELEASE");
+                let a = ((self.sem_3d[3] as u64) << 32) | self.sem_3d[2] as u64;
+                self.w32(a, self.sem_3d[0]);
             }
             val if (m3d::SET_VERTEX_ATTRIBUTE_FORMAT..m3d::SET_VERTEX_ATTRIBUTE_FORMAT + 64).contains(&val) => {
                 let idx = ((val - m3d::SET_VERTEX_ATTRIBUTE_FORMAT) / 4) as usize;

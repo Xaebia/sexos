@@ -2536,6 +2536,177 @@ fn emit_phi_copies(
     Ok(())
 }
 
+fn load_ptr(l: &mut Lower, ty: u32, ptr_val: Val) -> Result<Val, Error> {
+    match ptr_val {
+        Val::BufPtr { set, binding, index, stride, offset, .. } => {
+            let (addr, off) = l.address(set, binding, index, stride, offset)?;
+            load_from_addr(l, ty, addr, off)
+        }
+        Val::AddrPtr { addr, offset, .. } => load_from_addr(l, ty, addr, offset as i32),
+        Val::PushPtr { offset, .. } => load_push(l, ty, offset),
+        Val::BuiltinPtr { kind: builtin::SUBGROUP_LOCAL_INVOCATION_ID } => {
+            l.builtin_comp(builtin::SUBGROUP_LOCAL_INVOCATION_ID, 0)
+        }
+        Val::BuiltinPtr { kind: builtin::SUBGROUP_SIZE } => Ok(Val::K(32)),
+        Val::BuiltinPtr { kind: builtin::VERTEX_INDEX } => l.builtin_comp(builtin::VERTEX_INDEX, 0),
+        Val::BuiltinPtr { kind: builtin::INSTANCE_INDEX } => l.builtin_comp(builtin::INSTANCE_INDEX, 0),
+        Val::BuiltinPtr { kind: builtin::FRONT_FACING } => l.builtin_comp(builtin::FRONT_FACING, 0),
+        Val::BuiltinPtr { kind } => Ok(Val::BuiltinVec { kind }),
+        Val::SharedArr { var, .. } => {
+            let base = *l.shared.get(&var).ok_or(Error::BadId(var))?;
+            let (addr, off) = l.shared_address(base, Opnd::K(0), 0, 0);
+            let d = (l.val(1), 0);
+            l.emit(OpR::Lds { d, addr, off });
+            Ok(Val::R(d))
+        }
+        Val::SharedPtr { base, index, stride, offset, .. } => {
+            let (addr, off) = l.shared_address(base, index, stride, offset);
+            let d = (l.val(1), 0);
+            l.emit(OpR::Lds { d, addr, off });
+            Ok(Val::R(d))
+        }
+        Val::BuiltinCompPtr { kind, comp } => l.builtin_comp(kind, comp),
+        Val::VarPtr { var, comp, dyn_idx, pointee } => l.load_var(var, comp, dyn_idx, pointee),
+        Val::StageInPtr { attr, comp, flat, .. } => {
+            let is_vec = match l.tys.get(&ty) {
+                Some(Ty::Vector { n, .. }) if comp == ALL => Some(*n),
+                _ => None,
+            };
+            if let Some(n) = is_vec {
+                let mut r = [VRZ; 4];
+                for k in 0..n as usize {
+                    let d = (l.val(1), 0);
+                    if l.stage == ShaderStage::Vertex {
+                        l.emit(OpR::Ald { d, attr: (attr + 4 * k as u32) as u16 });
+                    } else {
+                        l.emit(OpR::Ipa { d, attr: (attr + 4 * k as u32) as u16, w: VRZ, flat });
+                    }
+                    r[k] = d;
+                }
+                Ok(Val::Vec { n: n as u8, r })
+            } else {
+                let c = if comp == ALL { 0 } else { comp };
+                let d = (l.val(1), 0);
+                if l.stage == ShaderStage::Vertex {
+                    l.emit(OpR::Ald { d, attr: (attr + 4 * c) as u16 });
+                } else {
+                    l.emit(OpR::Ipa { d, attr: (attr + 4 * c) as u16, w: VRZ, flat });
+                }
+                Ok(Val::R(d))
+            }
+        }
+        Val::ImageVal { slot, image_ty } => Ok(Val::ImageVal { slot, image_ty }),
+        Val::SamplerVal => Ok(Val::SamplerVal),
+        _ => Err(Error::Shape("load")),
+    }
+}
+
+fn store_ptr(l: &mut Lower, ptr_val: Val, v: Val) -> Result<(), Error> {
+    match ptr_val {
+        Val::BufPtr { set, binding, index, stride, offset, pointee } => {
+            let (addr, off) = l.address(set, binding, index, stride, offset)?;
+            store_to_addr(l, v, addr, off, pointee)
+        }
+        Val::AddrPtr { addr, offset, pointee } => store_to_addr(l, v, addr, offset as i32, pointee),
+        Val::VarPtr { var, comp, dyn_idx, .. } => l.store_var(var, comp, dyn_idx, v),
+        Val::SharedArr { var, .. } => {
+            let base = *l.shared.get(&var).ok_or(Error::BadId(var))?;
+            let data = l.reg(v)?;
+            let (addr, off) = l.shared_address(base, Opnd::K(0), 0, 0);
+            l.emit(OpR::Sts { addr, data, off });
+            Ok(())
+        }
+        Val::SharedPtr { base, index, stride, offset, .. } => {
+            let data = l.reg(v)?;
+            let (addr, off) = l.shared_address(base, index, stride, offset);
+            l.emit(OpR::Sts { addr, data, off });
+            Ok(())
+        }
+        Val::StageOutPtr { attr, var, comp, .. } => {
+            if l.stage == ShaderStage::Fragment {
+                l.store_var(var, comp, None, v)
+            } else {
+                match (comp, v) {
+                    (ALL, Val::Vec { n, r }) => {
+                        for k in 0..n as usize {
+                            l.emit(OpR::Ast { attr: (attr + 4 * k as u32) as u16, s: r[k] });
+                        }
+                    }
+                    (c, other) => {
+                        let c = if c == ALL { 0 } else { c };
+                        let s = l.reg(other)?;
+                        l.emit(OpR::Ast { attr: (attr + 4 * c) as u16, s });
+                    }
+                }
+                Ok(())
+            }
+        }
+        _ => Err(Error::Shape("store target")),
+    }
+}
+
+fn emit_bit_count32(l: &mut Lower, x: VReg) -> VReg {
+    // SWAR Hamming weight:
+    // t1 = x - ((x >> 1) & 0x55555555)
+    // t2 = (t1 & 0x33333333) + ((t1 >> 2) & 0x33333333)
+    // t3 = (t2 + (t2 >> 4)) & 0x0f0f0f0f
+    // out = (t3 * 0x01010101) >> 24
+    let v = |l: &mut Lower| (l.val(1), 0);
+    let (s1, m1, t1, s2, a2, b2, t2, s4, p4, t3, mul) = (v(l), v(l), v(l), v(l), v(l), v(l), v(l), v(l), v(l), v(l), v(l));
+    let out = v(l);
+    l.emit(OpR::Shf { d: s1, a: x, s: SrcR::Imm(1), right: true, signed: false });
+    l.emit(OpR::Lop3 { d: m1, a: s1, b: SrcR::Imm(0x5555_5555), c: VRZ, lut: 0xc0 });
+    l.emit(OpR::Iadd3 { d: t1, a: x, b: SrcR::Reg(m1), c: VRZ, neg_b: true });
+    l.emit(OpR::Lop3 { d: a2, a: t1, b: SrcR::Imm(0x3333_3333), c: VRZ, lut: 0xc0 });
+    l.emit(OpR::Shf { d: s2, a: t1, s: SrcR::Imm(2), right: true, signed: false });
+    l.emit(OpR::Lop3 { d: b2, a: s2, b: SrcR::Imm(0x3333_3333), c: VRZ, lut: 0xc0 });
+    l.emit(OpR::Iadd3 { d: t2, a: a2, b: SrcR::Reg(b2), c: VRZ, neg_b: false });
+    l.emit(OpR::Shf { d: s4, a: t2, s: SrcR::Imm(4), right: true, signed: false });
+    l.emit(OpR::Iadd3 { d: p4, a: t2, b: SrcR::Reg(s4), c: VRZ, neg_b: false });
+    l.emit(OpR::Lop3 { d: t3, a: p4, b: SrcR::Imm(0x0f0f_0f0f), c: VRZ, lut: 0xc0 });
+    l.emit(OpR::Imad { d: mul, a: t3, b: SrcR::Imm(0x0101_0101), c: VRZ, signed: false });
+    l.emit(OpR::Shf { d: out, a: mul, s: SrcR::Imm(24), right: true, signed: false });
+    out
+}
+
+fn emit_bit_reverse32(l: &mut Lower, x: VReg) -> VReg {
+    let mut cur = x;
+    for (sh, mask) in [(1u32, 0x5555_5555u32), (2, 0x3333_3333), (4, 0x0f0f_0f0f), (8, 0x00ff_00ff)] {
+        let (shr, lo, lo_m, shl, nxt) = ((l.val(1), 0), (l.val(1), 0), (l.val(1), 0), (l.val(1), 0), (l.val(1), 0));
+        l.emit(OpR::Shf { d: shr, a: cur, s: SrcR::Imm(sh), right: true, signed: false });
+        l.emit(OpR::Lop3 { d: lo, a: shr, b: SrcR::Imm(mask), c: VRZ, lut: 0xc0 });
+        l.emit(OpR::Lop3 { d: lo_m, a: cur, b: SrcR::Imm(mask), c: VRZ, lut: 0xc0 });
+        l.emit(OpR::Shf { d: shl, a: lo_m, s: SrcR::Imm(sh), right: false, signed: false });
+        l.emit(OpR::Lop3 { d: nxt, a: lo, b: SrcR::Reg(shl), c: VRZ, lut: 0xfc });
+        cur = nxt;
+    }
+    let (hi16, lo16, out) = ((l.val(1), 0), (l.val(1), 0), (l.val(1), 0));
+    l.emit(OpR::Shf { d: hi16, a: cur, s: SrcR::Imm(16), right: true, signed: false });
+    l.emit(OpR::Shf { d: lo16, a: cur, s: SrcR::Imm(16), right: false, signed: false });
+    l.emit(OpR::Lop3 { d: out, a: hi16, b: SrcR::Reg(lo16), c: VRZ, lut: 0xfc });
+    out
+}
+
+fn emit_floor_f32(l: &mut Lower, x: VReg) -> VReg {
+    // trunc(x) preserving sign for |x| < 2^31, then subtract 1.0 if (x < 0 && trunc != x).
+    let abs_x = (l.val(1), 0);
+    let sign = (l.val(1), 0);
+    let ti = (l.val(1), 0);
+    let tf = (l.val(1), 0);
+    let trunc = (l.val(1), 0);
+    let sub1 = (l.val(1), 0);
+    let out = (l.val(1), 0);
+    l.emit(OpR::Lop3 { d: abs_x, a: x, b: SrcR::Imm(0x7fff_ffff), c: VRZ, lut: 0xc0 });
+    l.emit(OpR::Lop3 { d: sign, a: x, b: SrcR::Imm(0x8000_0000), c: VRZ, lut: 0xc0 });
+    l.emit(OpR::F2iU32 { d: ti, s: abs_x });
+    l.emit(OpR::I2fp { d: tf, s: ti, signed: false });
+    l.emit(OpR::Lop3 { d: trunc, a: tf, b: SrcR::Reg(sign), c: VRZ, lut: 0xfc });
+    l.emit(OpR::Fadd { d: sub1, a: trunc, b: SrcR::Imm((-1.0f32).to_bits()), neg_b: false });
+    l.emit(OpR::Fsetp { p: P_DIV, a: x, b: SrcR::Reg(trunc), cmp: Cmp::Lt });
+    l.emit(OpR::Sel { d: out, a: sub1, b: SrcR::Reg(trunc), p: P_DIV, p_not: false });
+    out
+}
+
 /// Lowers one function body. `callee` bodies are inlined at their call.
 fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool) -> Result<Option<Val>, Error> {
     let order: Vec<u32> = body.iter().filter(|(o, _)| *o == op::LABEL).filter_map(|(_, a)| a.first().copied()).collect();
@@ -3145,120 +3316,51 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 }
                 l.vals.insert(id, if is64 { Val::R64(d) } else { Val::R(d) });
             }
+            op::ATOMIC_LOAD => {
+                let (ty, id, ptr) = (arg(0)?, arg(1)?, arg(2)?);
+                l.val_types.insert(id, ty);
+                let pv = l.get(ptr)?;
+                let v = load_ptr(l, ty, pv)?;
+                l.vals.insert(id, v);
+            }
+            op::ATOMIC_STORE => {
+                let (ptr, obj) = (arg(0)?, arg(3)?);
+                let v = l.get_or_materialize(obj)?;
+                let pv = l.get(ptr)?;
+                store_ptr(l, pv, v)?;
+            }
             op::LOAD => {
                 let (ty, id, ptr) = (arg(0)?, arg(1)?, arg(2)?);
                 l.val_types.insert(id, ty);
-                let v = match l.get(ptr)? {
-                    Val::BufPtr { set, binding, index, stride, offset, .. } => {
-                        let (addr, off) = l.address(set, binding, index, stride, offset)?;
-                        load_from_addr(l, ty, addr, off)?
-                    }
-                    Val::AddrPtr { addr, offset, .. } => load_from_addr(l, ty, addr, offset as i32)?,
-                    Val::PushPtr { offset, .. } => load_push(l, ty, offset)?,
-                    Val::BuiltinPtr { kind: builtin::SUBGROUP_LOCAL_INVOCATION_ID } => {
-                        l.builtin_comp(builtin::SUBGROUP_LOCAL_INVOCATION_ID, 0)?
-                    }
-                    Val::BuiltinPtr { kind: builtin::SUBGROUP_SIZE } => Val::K(32),
-                    Val::BuiltinPtr { kind: builtin::VERTEX_INDEX } => l.builtin_comp(builtin::VERTEX_INDEX, 0)?,
-                    Val::BuiltinPtr { kind: builtin::INSTANCE_INDEX } => l.builtin_comp(builtin::INSTANCE_INDEX, 0)?,
-                    Val::BuiltinPtr { kind: builtin::FRONT_FACING } => l.builtin_comp(builtin::FRONT_FACING, 0)?,
-                    Val::BuiltinPtr { kind } => Val::BuiltinVec { kind },
-                    Val::SharedArr { var, .. } => {
-                        let base = *l.shared.get(&var).ok_or(Error::BadId(var))?;
-                        let (addr, off) = l.shared_address(base, Opnd::K(0), 0, 0);
-                        let d = (l.val(1), 0);
-                        l.emit(OpR::Lds { d, addr, off });
-                        Val::R(d)
-                    }
-                    Val::SharedPtr { base, index, stride, offset, .. } => {
-                        let (addr, off) = l.shared_address(base, index, stride, offset);
-                        let d = (l.val(1), 0);
-                        l.emit(OpR::Lds { d, addr, off });
-                        Val::R(d)
-                    }
-                    Val::BuiltinCompPtr { kind, comp } => l.builtin_comp(kind, comp)?,
-                    Val::VarPtr { var, comp, dyn_idx, pointee } => l.load_var(var, comp, dyn_idx, pointee)?,
-                    Val::StageInPtr { attr, comp, flat, pointee } => {
-                        let is_vec = match l.tys.get(&ty) {
-                            Some(Ty::Vector { n, .. }) if comp == ALL => Some(*n),
-                            _ => None,
-                        };
-                        let _ = pointee;
-                        if let Some(n) = is_vec {
-                            let mut r = [VRZ; 4];
-                            for k in 0..n as usize {
-                                let d = (l.val(1), 0);
-                                if l.stage == ShaderStage::Vertex {
-                                    l.emit(OpR::Ald { d, attr: (attr + 4 * k as u32) as u16 });
-                                } else {
-                                    l.emit(OpR::Ipa { d, attr: (attr + 4 * k as u32) as u16, w: VRZ, flat });
-                                }
-                                r[k] = d;
-                            }
-                            Val::Vec { n: n as u8, r }
-                        } else {
-                            let c = if comp == ALL { 0 } else { comp };
-                            let d = (l.val(1), 0);
-                            if l.stage == ShaderStage::Vertex {
-                                l.emit(OpR::Ald { d, attr: (attr + 4 * c) as u16 });
-                            } else {
-                                l.emit(OpR::Ipa { d, attr: (attr + 4 * c) as u16, w: VRZ, flat });
-                            }
-                            Val::R(d)
-                        }
-                    }
-                    Val::ImageVal { slot, image_ty } => Val::ImageVal { slot, image_ty },
-                    Val::SamplerVal => Val::SamplerVal,
-                    _ => return Err(Error::Shape("load")),
-                };
+                let pv = l.get(ptr)?;
+                let v = load_ptr(l, ty, pv)?;
                 l.vals.insert(id, v);
             }
             op::STORE => {
                 let (ptr, obj) = (arg(0)?, arg(1)?);
                 let v = l.get_or_materialize(obj)?;
-                match l.get(ptr)? {
-                    Val::BufPtr { set, binding, index, stride, offset, pointee } => {
-                        let (addr, off) = l.address(set, binding, index, stride, offset)?;
-                        store_to_addr(l, v, addr, off, pointee)?;
-                    }
-                    Val::AddrPtr { addr, offset, pointee } => {
-                        store_to_addr(l, v, addr, offset as i32, pointee)?;
-                    }
-                    Val::VarPtr { var, comp, dyn_idx, .. } => {
-                        l.store_var(var, comp, dyn_idx, v)?;
-                    }
-                    Val::SharedArr { var, .. } => {
-                        let base = *l.shared.get(&var).ok_or(Error::BadId(var))?;
-                        let data = l.reg(v)?;
-                        let (addr, off) = l.shared_address(base, Opnd::K(0), 0, 0);
-                        l.emit(OpR::Sts { addr, data, off });
-                    }
-                    Val::SharedPtr { base, index, stride, offset, .. } => {
-                        let data = l.reg(v)?;
-                        let (addr, off) = l.shared_address(base, index, stride, offset);
-                        l.emit(OpR::Sts { addr, data, off });
-                    }
-                    Val::StageOutPtr { attr, var, comp, pointee } => {
-                        if l.stage == ShaderStage::Fragment {
-                            l.store_var(var, comp, None, v)?;
-                        } else {
-                            let _ = pointee;
-                            match (comp, v) {
-                                (ALL, Val::Vec { n, r }) => {
-                                    for k in 0..n as usize {
-                                        l.emit(OpR::Ast { attr: (attr + 4 * k as u32) as u16, s: r[k] });
-                                    }
-                                }
-                                (c, other) => {
-                                    let c = if c == ALL { 0 } else { c };
-                                    let s = l.reg(other)?;
-                                    l.emit(OpR::Ast { attr: (attr + 4 * c) as u16, s });
-                                }
-                            }
-                        }
-                    }
-                    _ => return Err(Error::Shape("store target")),
-                }
+                let pv = l.get(ptr)?;
+                store_ptr(l, pv, v)?;
+            }
+            op::COPY_MEMORY => {
+                let (dst_ptr, src_ptr) = (arg(0)?, arg(1)?);
+                let src_ptr_ty = l.val_types.get(&src_ptr).copied().unwrap_or(0);
+                let ty = match l.tys.get(&src_ptr_ty) {
+                    Some(Ty::Ptr { pointee, .. }) => *pointee,
+                    _ => match l.get(src_ptr)? {
+                        Val::BufPtr { pointee, .. }
+                        | Val::AddrPtr { pointee, .. }
+                        | Val::PushPtr { pointee, .. }
+                        | Val::VarPtr { pointee, .. }
+                        | Val::SharedArr { pointee, .. }
+                        | Val::SharedPtr { pointee, .. } => pointee,
+                        _ => return Err(Error::Shape("CopyMemory type")),
+                    },
+                };
+                let sp = l.get(src_ptr)?;
+                let dp = l.get(dst_ptr)?;
+                let v = load_ptr(l, ty, sp)?;
+                store_ptr(l, dp, v)?;
             }
             op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN => {
                 let (ty, id, base) = (arg(0)?, arg(1)?, arg(2)?);
@@ -3732,7 +3834,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 };
                 l.vals.insert(id, v);
             }
-            op::F_DIV => {
+            op::F_DIV | op::F_MOD => {
                 let (ty, id) = (arg(0)?, arg(1)?);
                 l.val_types.insert(id, ty);
                 let half = l.is_f16(ty);
@@ -3741,7 +3843,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let yr = l.reg(y)?;
                 let r = (l.val(1), 0);
                 l.emit(OpR::Mufu { d: r, s: yr, f: Mufu::Rcp });
-                let v = if matches!(x, Val::K(0x3f80_0000)) {
+                let q = if matches!(x, Val::K(0x3f80_0000)) {
                     r
                 } else {
                     let xr = l.reg(x)?;
@@ -3749,8 +3851,79 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     l.emit(OpR::Fmul { d, a: xr, b: SrcR::Reg(r) });
                     d
                 };
+                let v = if opc == op::F_MOD {
+                    let fl = emit_floor_f32(l, q);
+                    let prod = (l.val(1), 0);
+                    l.emit(OpR::Fmul { d: prod, a: yr, b: SrcR::Reg(fl) });
+                    let xr = l.reg(x)?;
+                    let d = (l.val(1), 0);
+                    l.emit(OpR::Fadd { d, a: xr, b: SrcR::Reg(prod), neg_b: true });
+                    d
+                } else {
+                    q
+                };
                 let v = if half { l.f32_to_half(v) } else { v };
                 l.vals.insert(id, Val::R(v));
+            }
+            op::IS_NAN | op::IS_INF => {
+                let (ty, id) = (arg(0)?, arg(1)?);
+                l.val_types.insert(id, ty);
+                let x_id = arg(2)?;
+                let x_ty = l.val_types.get(&x_id).copied().unwrap_or(0);
+                let half = l.is_f16(x_ty);
+                let (mask, exp_bits) = if half { (0x7fffu32, 0x7c00u32) } else { (0x7fff_ffffu32, 0x7f80_0000u32) };
+                let cmp = if opc == op::IS_NAN { Cmp::Gt } else { Cmp::Eq };
+                let test_one = |l: &mut Lower, r: VReg| -> Result<u8, Error> {
+                    let ab = (l.val(1), 0);
+                    l.emit(OpR::Lop3 { d: ab, a: r, b: SrcR::Imm(mask), c: VRZ, lut: 0xc0 });
+                    let p = l.new_pred()?;
+                    l.emit(OpR::Isetp { p, a: ab, b: SrcR::Imm(exp_bits), cmp, signed: false, acc: VPT });
+                    Ok(p)
+                };
+                let v = match l.get_or_materialize(x_id)? {
+                    Val::Vec { n, r } => {
+                        let mut out = [VRZ; 4];
+                        let one = l.reg(Val::K(1))?;
+                        for k in 0..n as usize {
+                            let p = test_one(l, r[k])?;
+                            let d = (l.val(1), 0);
+                            l.emit(OpR::Sel { d, a: one, b: SrcR::Imm(0), p, p_not: false });
+                            out[k] = d;
+                        }
+                        Val::Vec { n, r: out }
+                    }
+                    other => {
+                        let xr = l.reg(other)?;
+                        Val::P(test_one(l, xr)?)
+                    }
+                };
+                l.vals.insert(id, v);
+            }
+            op::MATRIX_TIMES_SCALAR => {
+                let (ty, id) = (arg(0)?, arg(1)?);
+                l.val_types.insert(id, ty);
+                let mat = l.get_or_materialize(arg(2)?)?;
+                let sc = l.get(arg(3)?)?;
+                let Val::Mat { cols, rows, r } = mat else { return Err(Error::Shape("MatrixTimesScalar")); };
+                let mut out = [VRZ; 16];
+                for k in 0..(cols * rows) as usize {
+                    let c = binop_float_f32(l, op::F_MUL, Val::R(r[k]), sc)?;
+                    out[k] = l.reg(c)?;
+                }
+                l.vals.insert(id, Val::Mat { cols, rows, r: out });
+            }
+            op::TRANSPOSE => {
+                let (ty, id) = (arg(0)?, arg(1)?);
+                l.val_types.insert(id, ty);
+                let mat = l.get_or_materialize(arg(2)?)?;
+                let Val::Mat { cols, rows, r } = mat else { return Err(Error::Shape("Transpose")); };
+                let mut out = [VRZ; 16];
+                for c in 0..cols as usize {
+                    for row in 0..rows as usize {
+                        out[row * cols as usize + c] = r[c * rows as usize + row];
+                    }
+                }
+                l.vals.insert(id, Val::Mat { cols: rows, rows: cols, r: out });
             }
             op::VECTOR_TIMES_SCALAR => {
                 let (ty, id) = (arg(0)?, arg(1)?);
@@ -4465,6 +4638,70 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 };
                 l.vals.insert(id, Val::R(out));
             }
+            op::BIT_COUNT | op::BIT_REVERSE => {
+                let (ty, id, x_id) = (arg(0)?, arg(1)?, arg(2)?);
+                l.val_types.insert(id, ty);
+                let v = l.get(x_id)?;
+                let res = if let Val::K(k) = v {
+                    Val::K(if opc == op::BIT_COUNT { k.count_ones() } else { k.reverse_bits() })
+                } else if let Val::K64(k) = v {
+                    if opc == op::BIT_COUNT {
+                        Val::K(k.count_ones())
+                    } else {
+                        Val::K64(k.reverse_bits())
+                    }
+                } else if l.is_64(ty) || matches!(v, Val::R64(_)) {
+                    let r64 = l.reg64(v)?;
+                    if opc == op::BIT_COUNT {
+                        let c0 = emit_bit_count32(l, r64);
+                        let c1 = emit_bit_count32(l, (r64.0, 1));
+                        let d = (l.val(1), 0);
+                        l.emit(OpR::Iadd3 { d, a: c0, b: SrcR::Reg(c1), c: VRZ, neg_b: false });
+                        Val::R(d)
+                    } else {
+                        let b0 = emit_bit_reverse32(l, (r64.0, 1));
+                        let b1 = emit_bit_reverse32(l, r64);
+                        let d = (l.val(2), 0);
+                        l.emit(OpR::Mov { d, s: SrcR::Reg(b0) });
+                        l.emit(OpR::Mov { d: (d.0, 1), s: SrcR::Reg(b1) });
+                        Val::R64(d)
+                    }
+                } else {
+                    let xr = l.reg(v)?;
+                    Val::R(if opc == op::BIT_COUNT { emit_bit_count32(l, xr) } else { emit_bit_reverse32(l, xr) })
+                };
+                l.vals.insert(id, res);
+            }
+            op::BIT_FIELD_INSERT => {
+                let (ty, id) = (arg(0)?, arg(1)?);
+                l.val_types.insert(id, ty);
+                let base = l.reg(l.get(arg(2)?)?)?;
+                let ins = l.reg(l.get(arg(3)?)?)?;
+                let off = l.reg(l.get(arg(4)?)?)?;
+                let cnt = l.reg(l.get(arg(5)?)?)?;
+                // mask = (cnt >= 32) ? 0xffffffff : ((1 << cnt) - 1)
+                let shl1 = (l.val(1), 0);
+                let one = l.reg(Val::K(1))?;
+                l.emit(OpR::Shf { d: shl1, a: one, s: SrcR::Reg(cnt), right: false, signed: false });
+                let sub1 = (l.val(1), 0);
+                l.emit(OpR::Iadd3 { d: sub1, a: shl1, b: SrcR::Imm((-1i32) as u32), c: VRZ, neg_b: false });
+                l.emit(OpR::Isetp { p: P_DIV, a: cnt, b: SrcR::Imm(32), cmp: Cmp::Ge, signed: false, acc: VPT });
+                let all_ones = l.reg(Val::K(u32::MAX))?;
+                let mask = (l.val(1), 0);
+                l.emit(OpR::Sel { d: mask, a: all_ones, b: SrcR::Reg(sub1), p: P_DIV, p_not: false });
+                let field_mask = (l.val(1), 0);
+                l.emit(OpR::Shf { d: field_mask, a: mask, s: SrcR::Reg(off), right: false, signed: false });
+                let ins_m = (l.val(1), 0);
+                l.emit(OpR::Lop3 { d: ins_m, a: ins, b: SrcR::Reg(mask), c: VRZ, lut: 0xc0 });
+                let ins_sh = (l.val(1), 0);
+                l.emit(OpR::Shf { d: ins_sh, a: ins_m, s: SrcR::Reg(off), right: false, signed: false });
+                let base_cleared = (l.val(1), 0);
+                // a & !b: LUT 0x0c (a=base, b=field_mask -> a & !b = 0xf0 & 0x33 = 0x30? Wait: a=0xf0, b=0xcc -> a & !b = 0x30!)
+                l.emit(OpR::Lop3 { d: base_cleared, a: base, b: SrcR::Reg(field_mask), c: VRZ, lut: 0x30 });
+                let d = (l.val(1), 0);
+                l.emit(OpR::Lop3 { d, a: base_cleared, b: SrcR::Reg(ins_sh), c: VRZ, lut: 0xfc });
+                l.vals.insert(id, Val::R(d));
+            }
             op::BIT_FIELD_U_EXTRACT | op::BIT_FIELD_S_EXTRACT => {
                 let (ty, id) = (arg(0)?, arg(1)?);
                 l.val_types.insert(id, ty);
@@ -4486,8 +4723,9 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 l.emit(OpR::Shf { d, a: shl, s: SrcR::Reg(right_amt), right: true, signed });
                 l.vals.insert(id, Val::R(d));
             }
-            // Debug information.
-            op::SOURCE | op::SOURCE_CONTINUED | op::SOURCE_EXTENSION | op::NAME | op::MEMBER_NAME | op::LINE | op::NO_LINE => {}
+            // Debug / header metadata.
+            op::SOURCE | op::SOURCE_CONTINUED | op::SOURCE_EXTENSION | op::NAME | op::MEMBER_NAME | op::LINE | op::NO_LINE
+            | op::CAPABILITY | op::EXTENSION | op::MEMORY_MODEL => {}
             other => return Err(Error::Unsupported(other)),
         }
     }

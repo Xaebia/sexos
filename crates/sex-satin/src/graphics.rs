@@ -9,7 +9,7 @@
 //! Method offsets follow NVIDIA 535.113.01 `clc797.h` / Mesa NVK (`nvk_cmd_draw.c`,
 //! `nvk_cmd_clear.c`) and match `sex-gpu-nv::graphics_clear_state`.
 
-use crate::push::{self, AMPERE_A, Error, Push, SUBC_3D};
+use crate::push::{AMPERE_A, Error, Push, SUBC_3D};
 
 /// `AMPERE_A` (`0xC797`) method byte offsets.
 pub mod method {
@@ -20,6 +20,11 @@ pub mod method {
     pub const SET_REPORT_SEMAPHORE_C: u32 = 0x0160;
     pub const SET_REPORT_SEMAPHORE_D: u32 = 0x0164;
     pub const SET_REPORT_SEMAPHORE_D_LAUNCH: u32 = 0x0168;
+    pub const SET_REPORT_SEMAPHORE_PAYLOAD_LOWER: u32 = 0x0158;
+    pub const SET_REPORT_SEMAPHORE_PAYLOAD_UPPER: u32 = 0x015c;
+    pub const SET_REPORT_SEMAPHORE_ADDRESS_LOWER: u32 = 0x0160;
+    pub const SET_REPORT_SEMAPHORE_ADDRESS_UPPER: u32 = 0x0164;
+    pub const REPORT_SEMAPHORE_EXECUTE: u32 = 0x0168;
 
     // Color target 0 (stride 0x40 per RT)
     pub const SET_COLOR_TARGET_A: u32 = 0x0800;
@@ -121,6 +126,8 @@ pub mod method {
 pub const PITCH_LAYOUT: u32 = 1 << 12;
 pub const RGBA8_UNORM: u32 = 0xd5;
 pub const Z32_FLOAT: u32 = 0x0a;
+/// `NVC797_REPORT_SEMAPHORE_EXECUTE`: `OPERATION_RELEASE`, `DATA_SIZE_ONE_WORD`, flushes clear.
+pub const ONE_WORD_RELEASE: u32 = 1 << 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -499,18 +506,14 @@ pub fn draw_indexed(
     p.immd(SUBC_3D, method::SET_END, 0)
 }
 
-/// Emit `WAIT_FOR_IDLE` + `SET_REPORT_SEMAPHORE_*` release token on `SUBC_3D`.
+/// Emit `WAIT_FOR_IDLE` + `SET_REPORT_SEMAPHORE_*` release token on `SUBC_3D` (`clc797.h`).
+/// Order: `0x0158` = payload_lo, `0x015c` = payload_hi, `0x0160` = addr_lo, `0x0164` = addr_hi,
+/// `0x0168` = `ONE_WORD_RELEASE` (`1 << 13`).
 pub fn release_fence(p: &mut Push, fence_va: u64, token: u32) -> Result<(), Error> {
     p.immd(SUBC_3D, method::WAIT_FOR_IDLE, 0)?;
     p.inc(
         SUBC_3D,
-        method::SET_REPORT_SEMAPHORE_A,
-        &[
-            (fence_va >> 32) as u32,
-            fence_va as u32,
-            token,
-            0,
-            push::REPORT_SEMAPHORE_D_ONE_WORD | (0x1f << 16),
-        ],
+        method::SET_REPORT_SEMAPHORE_PAYLOAD_LOWER,
+        &[token, 0, fence_va as u32, (fence_va >> 32) as u32, ONE_WORD_RELEASE],
     )
 }

@@ -142,7 +142,8 @@ crates = [
   "apps/tailor/Cargo.toml",
   "apps/brootlite/Cargo.toml",
   "apps/tether/Cargo.toml",
-  "apps/splicy/Cargo.toml"
+  "apps/splicy/Cargo.toml",
+  "apps/bobbinscene/Cargo.toml"
 ]
 
 [[stage]]
@@ -1307,6 +1308,15 @@ target = "x86_64-sex-app.json"
 manifest = "apps/splicy/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/splicy"
 dest_artifact = "iso_root/programs/splicy"
+
+# Bobbinscene: Bobbin + Satin heavier 3D scene (>100k verts, compute cull/post, 0xC797 3D).
+[[stage]]
+id = "build_bobbinscene"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/bobbinscene/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/bobbinscene"
+dest_artifact = "iso_root/programs/bobbinscene"
 
 [[stage]]
 id = "copy_limine_cfg"
