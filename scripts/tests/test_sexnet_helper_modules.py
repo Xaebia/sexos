@@ -5,7 +5,6 @@ this compiles the exact file with `rustc --test` and runs it. It also compiles
 `servers/sexnet/src/web.rs` directly against `sex-net`, `sex-tls`,
 `leeloo-keychain`, `sex-ntp`, and a host `sex_pdx` region/tick stub.
 """
-import glob
 import os
 from pathlib import Path
 import subprocess
@@ -16,13 +15,6 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / 'servers' / 'sexnet' / 'src'
 CRATES = ROOT / 'crates'
 MODULES = ('dns_cache', 'doh_doq', 'loopback', 'portal', 'qos_shaper', 'tcp_autotune', 'vpn_policy',)
-
-
-def _find_rlib(deps_dir: Path, crate_name: str) -> Path:
-    matches = sorted(deps_dir.glob(f'lib{crate_name}-*.rlib'))
-    if not matches:
-        raise FileNotFoundError(f'missing rlib for {crate_name} in {deps_dir}')
-    return matches[-1]
 
 
 class SexnetHelperModules(unittest.TestCase):
@@ -48,8 +40,8 @@ class SexnetHelperModules(unittest.TestCase):
 
         debug_dir = target_dir / 'debug'
         deps_dir = debug_dir / 'deps'
-        sex_config_rlib = _find_rlib(deps_dir, 'sex_config')
-        sex_net_config_rlib = _find_rlib(deps_dir, 'sex_net_config')
+        sex_config_rlib = debug_dir / 'libsex_config.rlib'
+        sex_net_config_rlib = debug_dir / 'libsex_net_config.rlib'
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
