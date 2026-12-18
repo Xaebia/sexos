@@ -68,6 +68,26 @@ pub(crate) unsafe fn shell_notice(text: &[u8], urgency: u8) {
     if bell_frame_id().is_some() { bell_render_lane_text(); }
 }
 
+static mut PENDING_TB_ROUTE: Option<u64> = None;
+
+pub(crate) unsafe fn tb_approval_receive(msg: &sex_pdx::PdxMessage) -> bool {
+    if msg.type_id != 0x303 || msg.caller_pd != 5 { return false; }
+    PENDING_TB_ROUTE = Some(msg.arg0);
+    shell_notice(b"Thunderbolt PCIe device wants access: Super+Y approve, Super+N deny", 2);
+    sex_pdx::serial_record!("[shell.tb.prompt] route={:#x}", msg.arg0);
+    true
+}
+
+pub(crate) unsafe fn tb_approval_key(code: u8) -> bool {
+    let Some(route) = PENDING_TB_ROUTE else { return false };
+    let approve = match code { 0x15 => true, 0x31 => false, _ => return false };
+    PENDING_TB_ROUTE = None;
+    let (status, _) = pdx_call(sex_pdx::boot_routes::SLOT_SHELL_USB, 0x304, route, approve as u64, 0);
+    sex_pdx::serial_record!("[shell.tb.decision] route={:#x} approve={} status={:#x}", route, approve as u8, status);
+    shell_notice(if approve { b"Thunderbolt device approved" } else { b"Thunderbolt device denied" }, 1);
+    true
+}
+
 pub(crate) unsafe fn notification_receive(msg: &sex_pdx::PdxMessage) -> bool {
     if msg.type_id != sex_pdx::notify::OP_NOTIFICATION { return false; }
     if msg.caller_pd != NOTIFY_BELL_PD {

@@ -11,6 +11,9 @@
 use sex_pdx::memory_region::{DMA_ADDRESS, QUERY_VIEW, READ, WRITE};
 use sex_pdx::pci_command as c;
 use sex_pdx::serial_record as log;
+use sex_thunderbolt::dp_mst_dock::{
+    DisplayMode, DpLinkRate, DscCompression, MonitorIdentity, MstRelativeAddress, MstTopology,
+};
 use sex_thunderbolt::icm::{Event, Manager, Phase};
 use sex_thunderbolt::mailbox::{self, State};
 use sex_thunderbolt::ring::Layout;
@@ -49,7 +52,15 @@ impl Nhi for Hardware {
 /// Idle timeout before putting an unused NHI into D3hot so TCSS/USB4 can sleep.
 const IDLE_SLEEP_US: u64 = 5_000_000;
 
-pub struct Thunderbolt { hw: Hardware, manager: Manager, phase: Phase, asleep: bool, veto: u32, idle_since: Option<u64> }
+pub struct Thunderbolt {
+    hw: Hardware,
+    manager: Manager,
+    mst: MstTopology,
+    phase: Phase,
+    asleep: bool,
+    veto: u32,
+    idle_since: Option<u64>,
+}
 
 fn now_us() -> u64 { sex_pdx::get_ticks() * 1000 }
 
@@ -85,7 +96,27 @@ impl Thunderbolt {
         let mut hw = Hardware { registers: bar.virtual_address, length: bar.length, pool: pool.virtual_address, pool_length: pool.length };
         let status = hw.read(regs::FW_STS);
         log!("[tb.prepared] bar_bytes={} pool={} bus={:#x} fw_sts={:#x} caps={:#x}", bar.length, pool.length, bus, status, hw.read(regs::CAPS));
-        Some(Thunderbolt { hw, manager: Manager::new(layout, now_us()), phase: Phase::Firmware, asleep: false, veto: 0, idle_since: None })
+        let mst = MstTopology::new(DpLinkRate::Hbr3, 4).ok()?;
+        Some(Thunderbolt {
+            hw,
+            manager: Manager::new(layout, now_us()),
+            mst,
+            phase: Phase::Firmware,
+            asleep: false,
+            veto: 0,
+            idle_since: None,
+        })
+    }
+
+    /// Approve or deny a pending Thunderbolt PCIe device tunnel from silk-shell (`OP 0x304`).
+    pub fn handle_approval(&mut self, route: u64, approve: bool) -> bool {
+        if !approve {
+            log!("[tb.approve.request] route={:#x} approve=0 denied=1", route);
+            return true;
+        }
+        let ok = self.manager.approve(route);
+        log!("[tb.approve.request] route={:#x} approve=1 queued={}", route, ok as u8);
+        ok
     }
 
     /// The desktop is going to sleep (true) or woke. Going down: the firmware hears
@@ -98,6 +129,10 @@ impl Thunderbolt {
         self.asleep = asleep;
         self.idle_since = None;
         if asleep {
+            let dropped = self.mst.disconnect_dock();
+            if !dropped.is_empty() {
+                log!("[tb.mst.sleep] detached={}", dropped.len());
+            }
             self.manager.unload(&mut self.hw);
             let start = now_us();
             let unload = loop {
@@ -133,6 +168,7 @@ impl Thunderbolt {
         let now = if self.phase == Phase::Ready { 0 } else { now_us() };
         let before = (self.manager.frames_in, self.manager.frames_out);
         let manager = &mut self.manager;
+        let mst = &mut self.mst;
         let mut veto = self.veto;
         manager.poll(&mut self.hw, now, |e| match e {
             Event::Ready(r) => {
@@ -142,12 +178,33 @@ impl Thunderbolt {
             Event::Connected(d) => {
                 log!("[tb.device.connected] route={:#x} depth={} link={} gbps={}x{} security={:?} authorized={} boot={}",
                     d.route, d.depth, d.link, d.gbps(), if d.dual_lane { 2 } else { 1 }, d.security, d.authorized as u8, d.boot as u8);
+                if d.depth > 0 {
+                    let rate = if d.gbps() >= 40 { DpLinkRate::Hbr3 } else { DpLinkRate::Hbr2 };
+                    let lanes = if d.dual_lane { 4 } else { 2 };
+                    let _ = mst.reconnect_dock(rate, lanes);
+                    let id = MonitorIdentity {
+                        edid_manufacturer: 0x5442, // "TB"
+                        edid_product: (d.route & 0xffff) as u16,
+                        serial_number: ((d.route >> 16) as u32) ^ (d.link as u32),
+                    };
+                    let addr = MstRelativeAddress::new(&[d.depth.max(1), d.link.max(1)]);
+                    if let Ok(mon) = mst.attach_monitor(id, addr, DisplayMode::UHD_4K_60HZ_8BPC, DscCompression::Ratio3x) {
+                        log!("[tb.mst.attach] route={:#x} mon_id={} vc_slots={}..{} used={}/63 cap_mbps={}",
+                            d.route, mon.id.0, mon.vc_allocation.start_slot,
+                            mon.vc_allocation.start_slot + mon.vc_allocation.slot_count,
+                            mst.vc_table().used_slots(), mst.link_capacity_mbps());
+                    }
+                }
                 if !d.authorized && d.security.needs_approval() {
-                    log!("[tb.device.waiting] route={:#x} reason=approval_prompt_not_built pcie=0 displayport=1 usb=1", d.route);
+                    let (status, _) = sex_pdx::pdx_call(sex_pdx::SLOT_SHELL, 0x303, d.route, d.link as u64, d.gbps() as u64);
+                    log!("[tb.device.waiting] route={:#x} prompt_sent={} pcie=0 displayport=1 usb=1", d.route, (status == 0) as u8);
                 }
             }
             Event::Rejected { route } => log!("[tb.device.rejected] route={:#x} reason=topology_limit", route),
-            Event::Disconnected(d) => log!("[tb.device.disconnected] route={:#x}", d.route),
+            Event::Disconnected(d) => {
+                let removed = mst.disconnect_dock();
+                log!("[tb.device.disconnected] route={:#x} mst_detached={}", d.route, removed.len());
+            }
             Event::Approved { route, ok } => log!("[tb.device.approved] route={:#x} ok={}", route, ok as u8),
             Event::Veto(reason) => {
                 veto = reason;

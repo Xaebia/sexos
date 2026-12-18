@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! USB Video Class (UVC) webcam streaming transport for `servers/sexuvc`.
+//! USB Video Class (UVC) multi-webcam streaming transport for `servers/sexuvc`.
 //!
-//! When `uvc_scan::scan` finds a UVC camera (such as the Alienware x17 R1's `0c45:6d18`),
-//! SexUSB publishes its metadata into the `sex_pdx::usb_uvc` shared region and notifies
-//! `sexuvc` via `OP_LINK`. When `sexuvc` requests streaming (`CMD_START`), SexUSB runs
-//! `VS_PROBE` / `VS_COMMIT`, selects the matching alternate setting (`SET_INTERFACE`),
-//! configures the xHCI isochronous (or bulk) IN endpoint, strips 2–12 byte UVC payload
-//! headers via `uvc_stream::UvcReassembler`, and pushes frame payload chunks into the ring.
+//! Supports up to `usb_uvc::MAX_CAMERAS` simultaneous UVC webcams, multi-camera slot
+//! indexing, hot camera switching (`CMD_SWITCH_CAMERA`), `VS_PROBE`/`VS_COMMIT`,
+//! UVC 1.5 metadata extraction (`PTS`, `SCR`, `still_image`), and chunked payload
+//! streaming into `sex_pdx::usb_uvc`.
 
 use sex_pdx::serial_record as log;
 use sex_pdx::usb_uvc::{self, CameraInfo, FormatMeta, Shared};
@@ -62,12 +60,13 @@ fn format_kind(f: uvc_scan::Format) -> u8 {
 }
 
 impl Usb {
-    /// Publish a detected UVC webcam to `sexuvc` and keep it ready for `CMD_START`.
+    /// Publish a detected UVC webcam into a free camera slot and notify `sexuvc`.
     pub(super) fn try_uvc(&mut self, i: usize, cam: uvc_scan::Camera, config: u8, speed: u32) -> Result<bool, Failure> {
-        if self.uvc.is_some() {
+        let Some(cam_slot) = self.uvc.iter().position(|u| u.is_none()) else {
+            log!("[sexusb.uvc.skip] slot={} reason=max_cameras", self.dev[i].slot);
             return Ok(false);
-        }
-        let slot = self.dev[i].slot;
+        };
+        let usb_slot = self.dev[i].slot;
         let (vendor, product) = (self.dev[i].vendor, self.dev[i].product);
         // Set configuration (alt 0 on VideoStreaming uses zero bus bandwidth until started).
         self.set(i, 0x00, 9, config as u16, 0)?;
@@ -98,7 +97,8 @@ impl Usb {
             }
         }
 
-        self.uvc = Some(Uvc {
+        let was_empty = self.uvc.iter().all(|u| u.is_none());
+        self.uvc[cam_slot] = Some(Uvc {
             dev: i,
             speed,
             cam,
@@ -116,73 +116,109 @@ impl Usb {
             logged_hdr: false,
             logged_payload: false,
         });
+        if was_empty {
+            self.uvc_active_slot = cam_slot;
+        }
 
         let route = self.uvc_region != 0;
         log!(
-            "[sexusb.uvc.published] slot={} vendor={:#06x} product={:#06x} bcd={:#06x} route={} formats={} max_payload={}",
-            slot, vendor, product, cam.bcd_uvc, route as u8, info.format_count, info.max_payload
+            "[sexusb.uvc.published] cam_slot={} slot={} vendor={:#06x} product={:#06x} bcd={:#06x} route={} formats={} max_payload={}",
+            cam_slot, usb_slot, vendor, product, cam.bcd_uvc, route as u8, info.format_count, info.max_payload
         );
         if route {
-            unsafe { Shared::at(self.uvc_region as *mut u8) }.set_camera(Some(&info));
+            let shared = unsafe { Shared::at(self.uvc_region as *mut u8) };
+            shared.set_camera_slot(cam_slot, Some(&info));
+            if was_empty {
+                shared.select_camera_slot(cam_slot);
+            }
             notify(true);
         }
         Ok(true)
     }
 
-    /// True only while a UVC camera is actively streaming.
+    /// True only while the active UVC camera is actively streaming.
     pub fn uvc_active(&self) -> bool {
-        self.uvc.as_ref().is_some_and(|u| u.running)
+        self.uvc.iter().flatten().any(|u| u.running)
     }
 
-    /// Poll `sex_pdx::usb_uvc` for start/stop commands from `sexuvc`.
+    /// Poll `sex_pdx::usb_uvc` for start/stop/switch-camera commands from `sexuvc`.
     pub fn uvc_pump(&mut self) -> bool {
         if self.uvc_region == 0 {
             return false;
         }
-        let Some(u) = self.uvc else { return false };
+        let cam_slot = self.uvc_active_slot.min(usb_uvc::MAX_CAMERAS - 1);
         let shared = unsafe { Shared::at(self.uvc_region as *mut u8) };
         let Some(cmd) = shared.poll_command() else { return false };
         match cmd.op {
             usb_uvc::CMD_START => {
-                match self.uvc_start(u, cmd) {
+                let Some(u) = self.uvc[cam_slot] else {
+                    shared.ack_command(cmd.seq, usb_uvc::STATE_ERROR, 0, 0, 0);
+                    return true;
+                };
+                match self.uvc_start(cam_slot, u, cmd) {
                     Ok((alt, ep, td_len)) => {
                         shared.ack_command(cmd.seq, usb_uvc::STATE_STREAMING, alt, ep, td_len.min(u16::MAX as u32) as u16);
                         notify(true);
                     }
                     Err(e) => {
-                        log!("[sexusb.uvc.start.fail] slot={} reason={:?}", self.dev[u.dev].slot, e);
+                        log!("[sexusb.uvc.start.fail] cam_slot={} slot={} reason={:?}", cam_slot, self.dev[u.dev].slot, e);
                         shared.ack_command(cmd.seq, usb_uvc::STATE_ERROR, 0, 0, 0);
                     }
                 }
                 true
             }
             usb_uvc::CMD_STOP => {
-                self.uvc_stop(u);
+                if let Some(u) = self.uvc[cam_slot] {
+                    self.uvc_stop(cam_slot, u);
+                }
                 shared.ack_command(cmd.seq, usb_uvc::STATE_STOPPED, 0, 0, 0);
                 true
             }
+            usb_uvc::CMD_SWITCH_CAMERA => {
+                let target = (cmd.format_index as usize).min(usb_uvc::MAX_CAMERAS - 1);
+                if self.uvc[target].is_none() {
+                    shared.ack_command(cmd.seq, usb_uvc::STATE_ERROR, 0, 0, 0);
+                    return true;
+                }
+                if target != cam_slot {
+                    if let Some(cur) = self.uvc[cam_slot].filter(|u| u.running) {
+                        self.uvc_stop(cam_slot, cur);
+                    }
+                    self.uvc_active_slot = target;
+                    shared.select_camera_slot(target);
+                    log!("[sexusb.uvc.switch] from={} to={}", cam_slot, target);
+                }
+                let running = self.uvc[target].is_some_and(|u| u.running);
+                shared.ack_command(
+                    cmd.seq,
+                    if running { usb_uvc::STATE_STREAMING } else { usb_uvc::STATE_STOPPED },
+                    0,
+                    0,
+                    0,
+                );
+                notify(true);
+                true
+            }
             _ => {
-                shared.ack_command(cmd.seq, if u.running { usb_uvc::STATE_STREAMING } else { usb_uvc::STATE_STOPPED }, u.alt, u.ep, u.td_len as u16);
+                let state = self.uvc[cam_slot].map_or(usb_uvc::STATE_STOPPED, |u| {
+                    if u.running { usb_uvc::STATE_STREAMING } else { usb_uvc::STATE_STOPPED }
+                });
+                shared.ack_command(cmd.seq, state, 0, 0, 0);
                 true
             }
         }
     }
 
     /// Negotiate VS_PROBE / VS_COMMIT, select alternate setting, configure endpoint, and arm TRBs.
-    fn uvc_start(&mut self, mut u: Uvc, cmd: usb_uvc::StreamCommand) -> Result<(u8, u8, u32), Failure> {
+    fn uvc_start(&mut self, cam_slot: usize, mut u: Uvc, cmd: usb_uvc::StreamCommand) -> Result<(u8, u8, u32), Failure> {
         let i = u.dev;
         self.select(self.dev[i].ctl);
         let slot = self.dev[i].slot;
         let buf = self.dev[i].mem.unwrap().buf;
         let iface = u.cam.stream_iface as u16;
 
-        // 0. Reset streaming interface to alt 0 before probing (required by many UVC 1.1/1.5 cameras).
         let _ = self.set(i, 0x01, 0x0B, 0, iface);
 
-        // 1. VS_PROBE SET_CUR -> GET_CUR -> VS_COMMIT SET_CUR using UVC version block size:
-        //    26 bytes (UVC 1.0), 34 bytes (UVC 1.1, e.g. 0c45:6d18), or 48 bytes (UVC 1.5).
-        //    Sending 26 bytes to a UVC 1.1/1.5 camera stalls SET_CUR and leaves it emitting
-        //    12-byte header-only isochronous packets.
         let probe = uvc_stream::build_probe_commit_48(cmd.format_index, cmd.frame_index, cmd.fps);
         let pref = u.cam.probe_len();
         let candidates = [pref, 34u16, 26u16, 48u16];
@@ -203,7 +239,7 @@ impl Usb {
         let mut need_payload = u.cam.max_payload(u.speed);
         let mut max_frame = 0u32;
         let mut got_len = 0u32;
-        let mut commit_ok = false;
+        let commit_ok;
         if let Ok(got) = self.get(i, uvc_stream::BM_REQ_GET_IFACE, uvc_stream::REQ_GET_CUR, uvc_stream::VS_PROBE_CONTROL, iface, buf.0, plen) {
             got_len = got;
             let reply = unsafe { core::slice::from_raw_parts(buf.1 as *const u8, (got as usize).min(48)) };
@@ -213,7 +249,6 @@ impl Usb {
                     need_payload = mp;
                 }
             }
-            // Copy the device's GET_CUR reply back unchanged to VS_COMMIT_CONTROL.
             commit_ok = self.get(i, uvc_stream::BM_REQ_SET_IFACE, uvc_stream::REQ_SET_CUR, uvc_stream::VS_COMMIT_CONTROL, iface, buf.0, plen).is_ok();
         } else {
             unsafe { core::ptr::copy_nonoverlapping(probe.as_ptr(), buf.1 as *mut u8, plen as usize); }
@@ -226,12 +261,11 @@ impl Usb {
             u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
         };
         log!(
-            "[sexusb.uvc.probe] slot={} bcd={:#06x} plen={} set_ok={} get_len={} commit_ok={} fmt={} frame={} iv={} max_frame={} max_payload={}",
-            slot, u.cam.bcd_uvc, plen, set_ok as u8, got_len, commit_ok as u8,
+            "[sexusb.uvc.probe] cam_slot={} slot={} bcd={:#06x} plen={} set_ok={} get_len={} commit_ok={} fmt={} frame={} iv={} max_frame={} max_payload={}",
+            cam_slot, slot, u.cam.bcd_uvc, plen, set_ok as u8, got_len, commit_ok as u8,
             committed_fmt, committed_frame, committed_iv, max_frame, need_payload
         );
 
-        // 2. Pick the smallest alt-setting whose ESIT payload covers `need_payload`.
         let mut alt_table = [(0u8, 0u32); uvc_scan::MAX_ALTS];
         let mut alt_n = 0usize;
         for a in u.cam.alts() {
@@ -244,7 +278,6 @@ impl Usb {
         let td_len = isoch::td_bytes(&ep_params).clamp(1, UVC_BUF_SLOT as u32);
         let dci = (chosen.ep & 0x0f) as u32 * 2 + 1;
 
-        // 3. Lazily allocate DMA ring (1 page) and TRB buffers (32 x 4 KiB = 32 pages).
         if self.uvc_ring.0 == 0 {
             let pool = &mut self.x.pool;
             self.uvc_ring = page(pool, 1)?;
@@ -252,7 +285,6 @@ impl Usb {
         }
         u.ring.init(self.uvc_ring.0, self.uvc_ring.1, UVC_TRBS);
 
-        // 4. Configure xHCI endpoint context (Isoch IN type 5 with CErr=0, or Bulk IN type 6).
         self.input_context(i, 0, 0);
         if chosen.isoch {
             let m = self.dev[i].mem.unwrap();
@@ -274,12 +306,10 @@ impl Usb {
         let mem = self.dev[i].mem.unwrap();
         self.x.command_ok(mem.in_ctx.0 as u32, (mem.in_ctx.0 >> 32) as u32, 0, (trb::CONFIGURE_ENDPOINT << 10) | (slot << 24))?;
 
-        // 5. Select the streaming alternate setting (for isoch endpoints).
         if chosen.isoch {
             self.set(i, 0x01, 0x0B, chosen.alt as u16, iface)?;
         }
 
-        // 6. Reset reassembler, queue initial IN TRBs, and ring the doorbell.
         unsafe { (*core::ptr::addr_of_mut!(UVC_REASSEMBLER)).reset(); }
         u.dci = dci;
         u.ep = chosen.ep;
@@ -295,15 +325,15 @@ impl Usb {
             self.uvc_queue(&mut u);
         }
         self.x.doorbell(slot, dci);
-        self.uvc = Some(u);
+        self.uvc[cam_slot] = Some(u);
         log!(
-            "[sexusb.uvc.stream] on=1 slot={} iface={} alt={} ep={:#04x} td={} isoch={} fmt={} frame={} fps={}",
-            slot, u.cam.stream_iface, chosen.alt, chosen.ep, td_len, chosen.isoch as u8, cmd.format_index, cmd.frame_index, cmd.fps
+            "[sexusb.uvc.stream] on=1 cam_slot={} slot={} iface={} alt={} ep={:#04x} td={} isoch={} fmt={} frame={} fps={}",
+            cam_slot, slot, u.cam.stream_iface, chosen.alt, chosen.ep, td_len, chosen.isoch as u8, cmd.format_index, cmd.frame_index, cmd.fps
         );
         Ok((chosen.alt, chosen.ep, td_len))
     }
 
-    fn uvc_stop(&mut self, mut u: Uvc) {
+    fn uvc_stop(&mut self, cam_slot: usize, mut u: Uvc) {
         let i = u.dev;
         self.select(self.dev[i].ctl);
         let slot = self.dev[i].slot;
@@ -316,8 +346,8 @@ impl Usb {
             self.x.recover(slot, u.dci, &mut u.ring);
         }
         unsafe { (*core::ptr::addr_of_mut!(UVC_REASSEMBLER)).reset(); }
-        self.uvc = Some(u);
-        log!("[sexusb.uvc.stream] on=0 slot={} packets={} errors={}", slot, u.packets, u.errors);
+        self.uvc[cam_slot] = Some(u);
+        log!("[sexusb.uvc.stream] on=0 cam_slot={} slot={} packets={} errors={}", cam_slot, slot, u.packets, u.errors);
     }
 
     fn uvc_queue(&mut self, u: &mut Uvc) {
@@ -337,14 +367,15 @@ impl Usb {
 
     /// Handle a transfer event on the UVC streaming endpoint. Returns false if not ours.
     pub(super) fn uvc_event(&mut self, i: usize, e: xhci::Event) -> bool {
-        let Some(mut u) = self.uvc.filter(|u| u.dev == i && u.dci != 0 && u.dci == e.endpoint()) else {
+        let Some(cam_slot) = self.uvc.iter().position(|u| u.is_some_and(|u| u.dev == i && u.dci != 0 && u.dci == e.endpoint())) else {
             return false;
         };
+        let mut u = self.uvc[cam_slot].unwrap();
         let slot = self.dev[i].slot;
         match e.code() {
             CC_STOPPED | CC_STOPPED_LENGTH => {
                 u.in_flight = u.in_flight.saturating_sub(1);
-                self.uvc = Some(u);
+                self.uvc[cam_slot] = Some(u);
                 return true;
             }
             CC_SUCCESS | CC_SHORT_PACKET if u.running => {
@@ -360,6 +391,11 @@ impl Usb {
                     if self.uvc_region != 0 && !raw.is_empty() {
                         let shared = unsafe { Shared::at(self.uvc_region as *mut u8) };
                         shared.add_packet_stats(1, raw.len() as u32);
+                        if let Some((hdr, _)) = uvc_stream::parse_header(raw) {
+                            if hdr.pts.is_some() || hdr.scr_stc.is_some() || hdr.still {
+                                shared.set_frame_meta(hdr.pts, hdr.scr_stc, hdr.scr_sof, hdr.still);
+                            }
+                        }
                         let reasm = unsafe { &mut *core::ptr::addr_of_mut!(UVC_REASSEMBLER) };
                         reasm.feed(raw, |flags, seq, chunk| shared.push_chunk(flags, seq, chunk));
                     }
@@ -368,38 +404,35 @@ impl Usb {
                     if !u.logged_hdr && raw.len() >= 2 {
                         u.logged_hdr = true;
                         log!(
-                            "[sexusb.uvc.hdr] slot={} packet={} len={} hlen={} info={:#04x}",
-                            slot, u.packets, raw.len(), raw[0], hdr_info
+                            "[sexusb.uvc.hdr] cam_slot={} slot={} packet={} len={} hlen={} info={:#04x}",
+                            cam_slot, slot, u.packets, raw.len(), raw[0], hdr_info
                         );
                     }
                     if !u.logged_payload && raw.len() > 12 {
                         u.logged_payload = true;
                         log!(
-                            "[sexusb.uvc.payload] slot={} packet={} len={} hlen={} info={:#04x}",
-                            slot, u.packets, raw.len(), raw[0], hdr_info
+                            "[sexusb.uvc.payload] cam_slot={} slot={} packet={} len={} hlen={} info={:#04x}",
+                            cam_slot, slot, u.packets, raw.len(), raw[0], hdr_info
                         );
                     }
                     if u.packets == 1 || (u.packets <= 1024 && u.packets.is_power_of_two()) {
                         log!(
-                            "[sexusb.uvc.packets] slot={} packets={} last_len={} info={:#04x}",
-                            slot, u.packets, raw.len(), hdr_info
+                            "[sexusb.uvc.packets] cam_slot={} slot={} packets={} last_len={} info={:#04x}",
+                            cam_slot, slot, u.packets, raw.len(), hdr_info
                         );
                     }
                 }
             }
-            CC_RING_UNDERRUN | CC_RING_OVERRUN | CC_MISSED_SERVICE if u.running => {
-                // Bounded refill below tops up only to UVC_IN_FLIGHT (never wrapping the ring)
-                // and rings the doorbell to restart Isoch scheduling.
-            }
+            CC_RING_UNDERRUN | CC_RING_OVERRUN | CC_MISSED_SERVICE if u.running => {}
             CC_MISSED_SERVICE | CC_RING_UNDERRUN | CC_RING_OVERRUN => {}
             _ if !u.running => {
-                self.uvc = Some(u);
+                self.uvc[cam_slot] = Some(u);
                 return true;
             }
             code => {
                 u.errors += 1;
                 if u.errors <= 8 || u.errors.is_power_of_two() {
-                    log!("[sexusb.uvc.error] slot={} dci={} code={} errors={}", slot, u.dci, code, u.errors);
+                    log!("[sexusb.uvc.error] cam_slot={} slot={} dci={} code={} errors={}", cam_slot, slot, u.dci, code, u.errors);
                 }
                 self.x.recover(slot, u.dci, &mut u.ring);
                 u.in_flight = 0;
@@ -411,20 +444,35 @@ impl Usb {
             }
             self.x.doorbell(slot, u.dci);
         }
-        self.uvc = Some(u);
+        self.uvc[cam_slot] = Some(u);
         true
     }
 
-    /// The webcam device disconnected.
+    /// A webcam device disconnected; promote another attached camera if present.
     pub(super) fn uvc_gone(&mut self, i: usize) {
-        if let Some(u) = self.uvc.filter(|u| u.dev == i) {
-            self.uvc = None;
+        let Some(cam_slot) = self.uvc.iter().position(|u| u.is_some_and(|u| u.dev == i)) else {
+            return;
+        };
+        let u = self.uvc[cam_slot].take().unwrap();
+        if cam_slot == self.uvc_active_slot {
             unsafe { (*core::ptr::addr_of_mut!(UVC_REASSEMBLER)).reset(); }
-            if self.uvc_region != 0 {
-                unsafe { Shared::at(self.uvc_region as *mut u8) }.set_camera(None);
-                notify(false);
-            }
-            log!("[sexusb.uvc.gone] slot={} packets={} errors={}", self.dev[i].slot, u.packets, u.errors);
         }
+        if self.uvc_region != 0 {
+            let shared = unsafe { Shared::at(self.uvc_region as *mut u8) };
+            shared.set_camera_slot(cam_slot, None);
+            if cam_slot == self.uvc_active_slot {
+                if let Some(next_slot) = self.uvc.iter().position(|x| x.is_some()) {
+                    self.uvc_active_slot = next_slot;
+                    shared.select_camera_slot(next_slot);
+                    notify(true);
+                } else {
+                    shared.set_camera(None);
+                    notify(false);
+                }
+            } else {
+                notify(true);
+            }
+        }
+        log!("[sexusb.uvc.gone] cam_slot={} slot={} packets={} errors={}", cam_slot, self.dev[i].slot, u.packets, u.errors);
     }
 }

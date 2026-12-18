@@ -180,14 +180,19 @@ pub static CLOSE: [Route; 3] = [close(0, Quil), close(1, Spindle), close(2, Brow
 
 /// Slot 6 of Files: a finished desktop recording is announced to the Shell.
 pub const SLOT_FILES_SHELL: u64 = 6;
+/// Slot 44 of Shell: approval/denial calls for Thunderbolt security prompts go to SexUSB.
+pub const SLOT_SHELL_USB: u64 = 44;
 /// Made last, without boot-log lines: each slot must still be empty.
-pub static SEALED: [Route; 3] = [
+pub static SEALED: [Route; 5] = [
     // The network service serves only the program runs the Shell binds.
     route(Shell, crate::web::SHELL_SLOT, "", Net, QUIET | FRESH),
     route(Files, SLOT_FILES_SHELL, "", Shell, QUIET | FRESH),
     // Leeloo keychain grants (sex_config::keychain::NET_OP): values go to the network
     // service from Files, never through the app whose request they fill.
     route(Files, crate::config::schema::keychain::NET_SLOT, "", Net, QUIET | FRESH),
+    // SexUSB sends Thunderbolt PCIe security prompts to the Shell, and Shell answers them.
+    route(Usb, SLOT_SHELL, "", Shell, QUIET | FRESH),
+    route(Shell, SLOT_SHELL_USB, "", Usb, QUIET | FRESH),
 ];
 
 /// One boot-log line, built whole so it reaches the log in one piece.

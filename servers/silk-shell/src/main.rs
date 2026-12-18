@@ -947,6 +947,7 @@ pub extern "C" fn _start() -> ! {
             if shell_program_message(&msg) { continue; }
             if clipboard_receive(&msg) { continue; }
             if voyeur::receive(&msg) { continue; }
+            if tb_approval_receive(&msg) { continue; }
             if notification_receive(&msg) { continue; }
             if media_keys_receive(&msg) { continue; }
             if wifi_popover_glue::receive(&msg) { continue; }

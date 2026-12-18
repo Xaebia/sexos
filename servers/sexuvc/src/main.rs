@@ -3,18 +3,28 @@
 //!
 //! Modeled after `servers/cufflinks`: `#![no_std]`, `#![no_main]`, `GPL-3.0-only`.
 //! Wraps `sex_uvc`: enumerates UVC interface descriptors, negotiates Probe/Commit,
-//! enforces per-client camera capability grants, reassembles incoming USB packets via
-//! `UvcStreamAssembler`, and logs progress to the serial record.
+//! enforces per-client camera capability grants, runs the UVC 1.5 metadata pipeline,
+//! Software ISP 3A (AE/AWB/Focus + Collar privacy shutter), multi-camera switching,
+//! and Cabaret Virtual Camera loopback (`VirtualCamRing`) into `FrameBank`.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::vec::Vec;
 use sex_pdx::serial_record as log;
 use sex_uvc::control::VideoProbeCommitControl;
 use sex_uvc::descriptors::{parse_descriptors, UvcDeviceDescriptors};
+use sex_uvc::isp_3a::{Isp3aConfig, Isp3aController, PrivacyShutterMode};
 use sex_uvc::stream::UvcStreamAssembler;
+use sex_uvc::uvc15_pipeline::{
+    nv12_to_rgba8, yuy2_to_rgba8, ColorMatrix, UvcFrameAssembler, UvcPacketHeader, UvcPixelFormat,
+};
+use sex_uvc::virtual_cam::{
+    rgba_to_argb, rgba_to_nv12, rgba_to_yuy2, VirtualCamFormat, VirtualCamRing,
+    VirtualCamSource, VIRTUAL_CAM_NAME,
+};
 use sex_uvc::SyntheticUvcDevice;
 
 const HEAP_BYTES: usize = 2 * 1024 * 1024;
@@ -131,7 +141,6 @@ impl CameraGrantTable {
         false
     }
 
-    #[allow(dead_code)]
     pub fn revoke(&mut self, client_id: u32) {
         for slot in self.grants.iter_mut() {
             if let Some(g) = slot {
@@ -143,27 +152,57 @@ impl CameraGrantTable {
     }
 }
 
-/// The core UVC userspace driver server engine.
+/// The core UVC userspace driver server engine with 3A ISP, UVC 1.5 metadata,
+/// multi-camera selection, and virtual camera loopback.
 pub struct UvcDriverServer {
     grant_table: CameraGrantTable,
     assembler: UvcStreamAssembler,
+    assembler_15: UvcFrameAssembler,
+    isp: Isp3aController,
+    focus_pos: u16,
+    auto_focus: bool,
+    virtual_cam: VirtualCamRing,
+    virtual_cam_active: bool,
+    virtual_seq: u64,
+    active_cam_slot: usize,
     negotiated_ctrl: Option<VideoProbeCommitControl>,
     frame_count: u64,
+    rgba_buf: Vec<u8>,
+    yuy2_buf: Vec<u8>,
+    argb_buf: Vec<u32>,
 }
 
 impl UvcDriverServer {
     pub fn new() -> Self {
         let mut grant_table = CameraGrantTable::new();
-        // Default permission grants for shell and flash apps
         grant_table.grant(0, 3840, 2160, 60);
         grant_table.grant(1, 1920, 1080, 60);
         grant_table.grant(2, 1280, 720, 60);
 
+        let virtual_cam = VirtualCamRing::with_max_frame(
+            VirtualCamSource::Program,
+            640,
+            480,
+            VirtualCamFormat::Yuy2,
+        )
+        .expect("virtual cam ring");
+
         Self {
             grant_table,
             assembler: UvcStreamAssembler::new(4 * 1024 * 1024),
+            assembler_15: UvcFrameAssembler::new(UvcPixelFormat::Yuy2, 4 * 1024 * 1024),
+            isp: Isp3aController::new(Isp3aConfig::default()),
+            focus_pos: 512,
+            auto_focus: true,
+            virtual_cam,
+            virtual_cam_active: false,
+            virtual_seq: 0,
+            active_cam_slot: 0,
             negotiated_ctrl: None,
             frame_count: 0,
+            rgba_buf: Vec::new(),
+            yuy2_buf: Vec::new(),
+            argb_buf: Vec::new(),
         }
     }
 
@@ -227,6 +266,22 @@ impl UvcDriverServer {
     }
 
     pub fn process_packet(&mut self, packet: &[u8]) {
+        if let Ok(hdr) = UvcPacketHeader::parse(packet) {
+            if let Ok(Some(f15)) = self.assembler_15.push_packet(packet) {
+                log!(
+                    "[sexuvc.uvc15] seq={} bytes={} pts={:?} scr={:?} still={}",
+                    f15.sequence,
+                    f15.data.len(),
+                    f15.pts,
+                    f15.scr.map(|s| s.stc),
+                    f15.still_image as u8
+                );
+            }
+            while let Some(extra) = self.assembler_15.pop_frame() {
+                let _ = extra;
+            }
+            let _ = hdr.end_of_header;
+        }
         match self.assembler.push_packet(packet) {
             Ok(Some(frame)) => {
                 self.frame_count = self.frame_count.wrapping_add(1);
@@ -236,6 +291,121 @@ impl UvcDriverServer {
             Ok(None) => {}
             Err(_) => {}
         }
+    }
+
+    /// Run Software ISP 3A (AE/AWB + Collar privacy shutter) on a raw frame before publishing.
+    fn apply_isp_3a(
+        &mut self,
+        format: u8,
+        w: usize,
+        h: usize,
+        raw: &mut Vec<u8>,
+        shared: Option<sex_pdx::usb_uvc::Shared>,
+    ) {
+        let shutter = self.isp.effective_shutter_mode();
+        if format == sex_pdx::usb_uvc::FMT_MJPEG {
+            // If privacy shutter is engaged on an MJPEG stream, emit zero-leakage privacy YUY2-blanked bytes.
+            if shutter != PrivacyShutterMode::Live {
+                let len = (w * h * 4).min(sex_pdx::usb_uvc::FRAME_SLOT_BYTES);
+                self.rgba_buf.resize(len, 0);
+                let _ = self.isp.process_rgba8(&mut self.rgba_buf, w, h);
+                let yuy2_len = w * h * 2;
+                if yuy2_len <= sex_pdx::usb_uvc::FRAME_SLOT_BYTES {
+                    raw.resize(yuy2_len, 0);
+                    let _ = rgba_to_yuy2(&self.rgba_buf, w, h, raw);
+                }
+            }
+            return;
+        }
+
+        let rgba_len = w.saturating_mul(h).saturating_mul(4);
+        if rgba_len == 0 || rgba_len > 4 * 1024 * 1024 {
+            return;
+        }
+        self.rgba_buf.resize(rgba_len, 0);
+        let ok = match format {
+            sex_pdx::usb_uvc::FMT_YUY2 => yuy2_to_rgba8(raw, w, h, ColorMatrix::Bt601, &mut self.rgba_buf).is_ok(),
+            sex_pdx::usb_uvc::FMT_NV12 => nv12_to_rgba8(raw, w, h, ColorMatrix::Bt709, &mut self.rgba_buf).is_ok(),
+            _ => false,
+        };
+        if !ok {
+            return;
+        }
+        if let Ok(rep) = self.isp.process_rgba8(&mut self.rgba_buf, w, h) {
+            if let Some(s) = shared {
+                let wb_packed = (rep.white_balance.r_gain_q8 as u32) | ((rep.white_balance.b_gain_q8 as u32) << 16);
+                let priv_tag = match rep.effective_mode {
+                    PrivacyShutterMode::Live => 0,
+                    PrivacyShutterMode::SolidColor(_) => 1,
+                    PrivacyShutterMode::BlurredMask { .. } => 2,
+                };
+                s.set_3a_controls(rep.exposure.exposure_time_us, wb_packed, self.focus_pos as u32, priv_tag);
+            }
+            match format {
+                sex_pdx::usb_uvc::FMT_YUY2 => {
+                    let _ = rgba_to_yuy2(&self.rgba_buf, w, h, raw);
+                }
+                sex_pdx::usb_uvc::FMT_NV12 => {
+                    let _ = rgba_to_nv12(&self.rgba_buf, w, h, raw);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Publish a virtual camera frame into `VirtualCamRing` and flush it into `FrameBank`.
+    pub fn push_virtual_frame(
+        &mut self,
+        w: u16,
+        h: u16,
+        fps: u16,
+        frame_bank: Option<sex_pdx::usb_uvc::FrameBank>,
+    ) -> bool {
+        let w_us = (w as usize).max(16) & !1;
+        let h_us = (h as usize).max(16) & !1;
+        let rgba_len = w_us * h_us * 4;
+        if rgba_len > 640 * 480 * 4 {
+            return false;
+        }
+        self.rgba_buf.resize(rgba_len, 0);
+        self.argb_buf.resize(w_us * h_us, 0);
+        let phase = (self.virtual_seq as usize) * 4;
+        for y in 0..h_us {
+            for x in 0..w_us {
+                let i = (y * w_us + x) * 4;
+                self.rgba_buf[i] = ((x + phase) & 0xFF) as u8;
+                self.rgba_buf[i + 1] = ((y + phase / 2) & 0xFF) as u8;
+                self.rgba_buf[i + 2] = 0x70;
+                self.rgba_buf[i + 3] = 0xFF;
+            }
+        }
+        let _ = self.isp.process_rgba8(&mut self.rgba_buf, w_us, h_us);
+        let _ = rgba_to_argb(&self.rgba_buf, w_us, h_us, &mut self.argb_buf);
+        self.yuy2_buf.resize(w_us * h_us * 2, 0);
+        if rgba_to_yuy2(&self.rgba_buf, w_us, h_us, &mut self.yuy2_buf).is_err() {
+            return false;
+        }
+        self.virtual_seq = self.virtual_seq.wrapping_add(1);
+        if self.virtual_cam.publish(w_us as u32, h_us as u32, fps.max(1) as u32, VirtualCamFormat::Yuy2, true, &self.yuy2_buf).is_err() {
+            return false;
+        }
+        if let Some((latest_hdr, payload)) = self.virtual_cam.latest() {
+            if let Some(bank) = frame_bank {
+                return bank
+                    .publish(
+                        latest_hdr.width as u16,
+                        latest_hdr.height as u16,
+                        sex_pdx::usb_uvc::FMT_YUY2,
+                        latest_hdr.fps as u16,
+                        0x1d6b,
+                        0x0003,
+                        0,
+                        payload,
+                    )
+                    .is_some();
+            }
+        }
+        false
     }
 
     pub fn grant_allows(&self, client_id: u32, w: u16, h: u16, fps: u32) -> bool {
@@ -250,7 +420,7 @@ struct UsbFramePump {
     frame_bytes: usize,
     frames_received: u64,
     frames_dropped: u64,
-    frame_buf: alloc::vec::Vec<u8>,
+    frame_buf: Vec<u8>,
     overflow: bool,
     vendor: u16,
     product: u16,
@@ -267,7 +437,7 @@ impl UsbFramePump {
             frame_bytes: 0,
             frames_received: 0,
             frames_dropped: 0,
-            frame_buf: alloc::vec::Vec::new(),
+            frame_buf: Vec::new(),
             overflow: false,
             vendor: 0,
             product: 0,
@@ -299,6 +469,7 @@ impl UsbFramePump {
         &mut self,
         shared: sex_pdx::usb_uvc::Shared,
         frame_bank: Option<sex_pdx::usb_uvc::FrameBank>,
+        server: &mut UvcDriverServer,
         buf: &mut [u8],
     ) -> bool {
         use sex_pdx::usb_uvc::{FLAG_EOF, FLAG_ERR, FLAG_SOF, FRAME_SLOT_BYTES};
@@ -336,6 +507,13 @@ impl UsbFramePump {
                 let total_dropped = self.frames_dropped + shared.frames_dropped() as u64;
                 let mut published = false;
                 if !self.overflow && !self.frame_buf.is_empty() {
+                    server.apply_isp_3a(
+                        self.format,
+                        self.width as usize,
+                        self.height as usize,
+                        &mut self.frame_buf,
+                        Some(shared),
+                    );
                     if let Some(bank) = frame_bank {
                         published = bank
                             .publish(
@@ -352,12 +530,16 @@ impl UsbFramePump {
                     }
                 }
                 if self.frames_received <= 8 || self.frames_received.is_power_of_two() {
+                    let meta = shared.frame_meta();
                     log!(
-                        "[sexuvc.frame] source=usb n={} bytes={} dropped={} published={}",
+                        "[sexuvc.frame] source=usb cam={} n={} bytes={} dropped={} published={} pts={:?} scr={:?}",
+                        shared.active_camera_slot(),
                         self.frames_received,
                         self.frame_bytes,
                         total_dropped,
-                        published as u8
+                        published as u8,
+                        meta.pts,
+                        meta.scr_stc
                     );
                 }
                 self.reset();
@@ -383,7 +565,13 @@ fn pick_usb_format(cam: &sex_pdx::usb_uvc::CameraInfo) -> sex_pdx::usb_uvc::Form
         })
 }
 
-fn handle_msg(m: sex_pdx::PdxMessage, client_refs: &mut u32) {
+fn handle_msg(
+    m: sex_pdx::PdxMessage,
+    client_refs: &mut u32,
+    server: &mut UvcDriverServer,
+    shared: Option<sex_pdx::usb_uvc::Shared>,
+    frame_bank: Option<sex_pdx::usb_uvc::FrameBank>,
+) {
     if m.type_id <= 1 {
         return;
     }
@@ -396,7 +584,82 @@ fn handle_msg(m: sex_pdx::PdxMessage, client_refs: &mut u32) {
         }
         sex_pdx::usb_uvc::OP_CLIENT_STOP => {
             *client_refs = client_refs.saturating_sub(1);
+            if *client_refs == 0 && m.caller_pd > 16 {
+                server.grant_table.revoke(m.caller_pd);
+            }
             log!("[sexuvc.client.stop] refs={}", *client_refs);
+            0
+        }
+        sex_pdx::usb_uvc::OP_CLIENT_SWITCH_CAM => {
+            if m.arg0 == u64::MAX {
+                server.virtual_cam_active = true;
+                log!("[sexuvc.camera.switch] mode=virtual name=\"{}\"", VIRTUAL_CAM_NAME);
+                0
+            } else {
+                let slot = m.arg0 as usize;
+                if let Some(s) = shared {
+                    if slot < sex_pdx::usb_uvc::MAX_CAMERAS && s.camera_slot(slot).is_some() {
+                        server.virtual_cam_active = false;
+                        server.active_cam_slot = slot;
+                        s.request_switch_camera(slot as u8);
+                        log!("[sexuvc.camera.switch] mode=usb slot={}", slot);
+                        0
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                }
+            }
+        }
+        sex_pdx::usb_uvc::OP_CLIENT_3A_CONTROL => {
+            match m.arg0 {
+                0 => {
+                    server.isp.set_collar_lease(m.arg1 != 0);
+                    log!("[sexuvc.3a.collar] lease={}", (m.arg1 != 0) as u8);
+                    0
+                }
+                1 => {
+                    let mode = match m.arg1 {
+                        0 => PrivacyShutterMode::Live,
+                        1 => PrivacyShutterMode::SolidColor([0x14, 0x16, 0x1C, 0xFF]),
+                        _ => PrivacyShutterMode::BlurredMask {
+                            block_size: 16,
+                            tint: [0x14, 0x16, 0x1C, 0xFF],
+                            tint_alpha: 180,
+                        },
+                    };
+                    server.isp.set_privacy_shutter(mode);
+                    log!("[sexuvc.3a.shutter] mode={}", m.arg1);
+                    0
+                }
+                2 => {
+                    let mut cfg = server.isp.config();
+                    cfg.target_luma = (m.arg1 as u8).clamp(16, 235);
+                    server.isp = Isp3aController::new(cfg);
+                    log!("[sexuvc.3a.ae] target_luma={}", cfg.target_luma);
+                    0
+                }
+                3 => {
+                    server.focus_pos = (m.arg1 & 0x3FF) as u16;
+                    server.auto_focus = (m.arg1 >> 16) != 0;
+                    log!("[sexuvc.3a.focus] pos={} auto={}", server.focus_pos, server.auto_focus as u8);
+                    0
+                }
+                _ => u64::MAX,
+            }
+        }
+        sex_pdx::usb_uvc::OP_CLIENT_VIRTUAL_CAM => {
+            server.virtual_cam_active = m.arg0 != 0;
+            let w = ((m.arg1 & 0xFFFF) as u16).max(320);
+            let h = (((m.arg1 >> 16) & 0xFFFF) as u16).max(240);
+            let fps = ((m.arg2 & 0xFFFF) as u16).clamp(1, 60);
+            if server.virtual_cam_active {
+                let ok = server.push_virtual_frame(w, h, fps, frame_bank);
+                log!("[sexuvc.virtual_cam] active=1 {}x{}@{} ok={}", w, h, fps, ok as u8);
+            } else {
+                log!("[sexuvc.virtual_cam] active=0");
+            }
             0
         }
         _ => u64::MAX,
@@ -406,9 +669,14 @@ fn handle_msg(m: sex_pdx::PdxMessage, client_refs: &mut u32) {
     }
 }
 
-fn drain_inbox(client_refs: &mut u32) {
+fn drain_inbox(
+    client_refs: &mut u32,
+    server: &mut UvcDriverServer,
+    shared: Option<sex_pdx::usb_uvc::Shared>,
+    frame_bank: Option<sex_pdx::usb_uvc::FrameBank>,
+) {
     while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
-        handle_msg(m, client_refs);
+        handle_msg(m, client_refs, server, shared, frame_bank);
     }
 }
 
@@ -421,7 +689,6 @@ pub extern "C" fn _start() -> ! {
 
     let mut server = UvcDriverServer::new();
 
-    // Open the SexUSB <-> SexUVC shared region if BOOT paired it.
     let shared = sex_pdx::memory_region_full_view(
         sex_pdx::usb_uvc::SLOT,
         sex_pdx::memory_region::QUERY_VIEW
@@ -433,10 +700,11 @@ pub extern "C" fn _start() -> ! {
     .map(|v| unsafe { sex_pdx::usb_uvc::Shared::at(v.virtual_address as *mut u8) });
     let frame_bank = sex_pdx::usb_uvc::FrameBank::open_writer();
     log!(
-        "[sexuvc.transport] ok={} slot={} framebank={}",
+        "[sexuvc.transport] ok={} slot={} framebank={} virtual_cam=\"{}\"",
         shared.is_some() as u8,
         sex_pdx::usb_uvc::SLOT,
-        frame_bank.is_some() as u8
+        frame_bank.is_some() as u8,
+        server.virtual_cam.device_name()
     );
 
     let mut attached_gen: u32 = 0;
@@ -447,7 +715,7 @@ pub extern "C" fn _start() -> ! {
     let mut chunk_buf = [0u8; sex_pdx::usb_uvc::MAX_CHUNK];
 
     // If no physical USB camera is present at boot (e.g. QEMU), keep the deterministic
-    // SyntheticUvcDevice fallback intact so existing camera/QEMU gates stay green.
+    // SyntheticUvcDevice fallback intact and exercise UVC 1.5 + 3A + VirtualCamRing.
     if shared.and_then(|s| s.camera()).is_none() {
         let mut synthetic = SyntheticUvcDevice::new(640, 480, 30);
         let descriptors = synthetic.binary_descriptors();
@@ -465,18 +733,21 @@ pub extern "C" fn _start() -> ! {
     }
 
     loop {
-        drain_inbox(&mut client_refs);
+        drain_inbox(&mut client_refs, &mut server, shared, frame_bank);
         let mut streaming = false;
-        if let Some(s) = shared {
+        if server.virtual_cam_active && client_refs > 0 {
+            streaming = server.push_virtual_frame(640, 480, 30, frame_bank);
+        } else if let Some(s) = shared {
             match s.camera() {
                 Some(cam) => {
                     if cam.generation != attached_gen {
                         attached_gen = cam.generation;
                         stream_engaged = false;
+                        server.active_cam_slot = s.active_camera_slot();
                         let (max_w, max_h) = cam.max_dimensions();
                         log!(
-                            "[sexuvc.usb.attached] vendor={:#06x} product={:#06x} max={}x{} formats={} max_payload={} control={} stream={}",
-                            cam.vendor, cam.product, max_w, max_h, cam.format_count, cam.max_payload, cam.control_iface, cam.stream_iface
+                            "[sexuvc.usb.attached] cam_slot={} total={} vendor={:#06x} product={:#06x} max={}x{} formats={} max_payload={} control={} stream={}",
+                            server.active_cam_slot, s.camera_count(), cam.vendor, cam.product, max_w, max_h, cam.format_count, cam.max_payload, cam.control_iface, cam.stream_iface
                         );
                         let fmt = pick_usb_format(&cam);
                         let w = if fmt.max_w > 0 { fmt.max_w } else { 1280 };
@@ -488,19 +759,17 @@ pub extern "C" fn _start() -> ! {
                                 bank.set_active(cam.vendor, cam.product, w, h, fmt.kind, 30);
                             }
                             log!(
-                                "[sexuvc.ready] source=usb format={} index={} width={} height={} fps=30 led=off",
-                                fmt.kind_name(), fmt.index, w, h
+                                "[sexuvc.ready] source=usb cam_slot={} format={} index={} width={} height={} fps=30 led=off",
+                                server.active_cam_slot, fmt.kind_name(), fmt.index, w, h
                             );
                         } else {
                             attached_fmt = None;
                         }
                     }
 
-                    // On-demand streaming: only turn on the physical UVC stream & camera LED
-                    // while at least one client (e.g. Flash) has engaged the camera.
                     if client_refs > 0 && !stream_engaged {
                         if let Some((fmt_index, w, h)) = attached_fmt {
-                            log!("[sexuvc.stream.engage] index={} {}x{}@30", fmt_index, w, h);
+                            log!("[sexuvc.stream.engage] cam_slot={} index={} {}x{}@30", server.active_cam_slot, fmt_index, w, h);
                             s.request_start(fmt_index, 1, 30, w, h);
                             stream_engaged = true;
                         }
@@ -512,7 +781,7 @@ pub extern "C" fn _start() -> ! {
                     }
 
                     if stream_engaged {
-                        let drained = pump.drain(s, frame_bank, &mut chunk_buf);
+                        let drained = pump.drain(s, frame_bank, &mut server, &mut chunk_buf);
                         streaming = drained || s.stream_state() != sex_pdx::usb_uvc::STATE_ERROR;
                     }
                 }
@@ -536,7 +805,7 @@ pub extern "C" fn _start() -> ! {
             let _ = sex_pdx::sys_wait_self_ticks(1);
         } else {
             let msg = sex_pdx::pdx_listen_raw(0);
-            handle_msg(msg, &mut client_refs);
+            handle_msg(msg, &mut client_refs, &mut server, shared, frame_bank);
         }
     }
 }
