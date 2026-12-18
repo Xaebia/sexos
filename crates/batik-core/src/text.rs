@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use sex_font::raster::scratch_len;
-use sex_font::{Font, GEIST_SANS};
+use sex_font::Weight;
 
 use crate::blend::{pack_argb, split_argb};
 use crate::error::BatikError;
@@ -88,7 +88,7 @@ impl TextLayer {
         start_y: i32,
         color: u32,
     ) {
-        let font = match Font::new(GEIST_SANS) {
+        let font = match sex_font::resolve_font(false, Weight::Regular, false) {
             Some(f) => f,
             None => {
                 self.draw_fallback_bitmap(buffer, width, height, start_x, start_y, color);

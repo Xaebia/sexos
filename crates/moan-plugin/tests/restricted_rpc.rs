@@ -6,7 +6,9 @@ pub mod fs;
 pub mod restricted_helper;
 #[path = "../../sex-pdx/src/restricted_job.rs"]
 pub mod restricted_job;
+#[path = "../../sex-pdx/src/program_pool.rs"] pub mod program_pool;
 pub mod app_catalog {
+    pub use super::program_pool;
     pub const SPINDLE_TARGETS: [u32; 1] = [41];
 }
 use std::{

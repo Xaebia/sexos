@@ -849,9 +849,6 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         serial_println!("[spindle.alias.exec] alias=n target=notify ok=1");
         serial_println!("[spindle.alias.notify.len] len={} ok=1", args.len());
     }
-    if option_env!("SEXOS_SPINDLE_ALIASES_PROOF").is_some() {
-        serial_println!("[spindle.alias.proof.summary] alias_count=6 ok=1");
-    }
     if cmd.is_empty() { return true; }
     if unsafe{capture_command::CAPTURE.busy()}&&cmd!=b"capture-cancel"&&cmd!=b"record-stop"{sb.push(b"Capture owns the file buffer. Escape cancels; Close stays available.");return true}
     // The session or autoconf is using the file buffer: the command runs as soon as that ends.
@@ -924,7 +921,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  crashes      what stopped, this start and earlier ones");
             sb.push(b"  hw [all|TEXT|save [PATH]]  hardware report from the boot log; save writes it to a file");
             sb.push(b"  hw record [PATH|off]  rewrite the hardware report every 30 s (two files in turn)");
-            sb.push(b"  tether HOST[:PORT]|off|sweep  stream Spindle to tether_host.py or run Wi-Fi sweep");
+            sb.push(b"  tether HOST[:PORT]|find|off|sweep  stream Spindle to tether_host.py (find: search the LAN) or run Wi-Fi sweep");
             sb.push(b"  sweep sched|ipc|nvme|all  real-hardware syscall, IPC v2, and NVMe read benchmarks");
             sb.push(b"  power | profile [NAME] | fan  ACPI sensors, AWCC fan RPMs, and thermal profiles");
             sb.push(b"  score [boot|mem|idle|power|launch NAME TAG]  numbers for the x17 vs Linux scoreboard");
@@ -1296,21 +1293,6 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             serial_println!("[spindle.app.row] app=Quil status=PASS launch=palette_owned");
             serial_println!("[spindle.app.row] app=Pointer status=DEFER launch=none");
             serial_println!("[spindle.app.proof.done] ok=1");
-            if option_env!("SEXOS_SPINDLE_APPS_REGISTRY_PROOF").is_some() {
-                serial_println!("[spindle.apps.registry.row] idx=0 app=SexOS_Kernel key=1 status=loaded");
-                serial_println!("[spindle.apps.registry.row] idx=1 app=Compositor_Lifecycle_Spec key=2 status=saved");
-                serial_println!("[spindle.apps.registry.row] idx=2 app=Silk_Shell_main_rs key=3 status=loaded");
-                serial_println!("[spindle.apps.registry.row] idx=3 app=Desktop_Screenshot key=4 status=saved");
-                serial_println!("[spindle.apps.registry.row] idx=4 app=Current_ISO_Build key=5 status=saved");
-                serial_println!("[spindle.apps.registry.row] idx=5 app=Drafts key=6 status=loaded");
-                serial_println!("[spindle.apps.registry.row] app_id=1 state=Loaded kind=Project name=SexOS Kernel ok=1");
-                serial_println!("[spindle.apps.registry.row] app_id=2 state=Saved kind=Document name=Compositor Lifecycle Spec ok=1");
-                serial_println!("[spindle.apps.registry.row] app_id=3 state=Loaded kind=CodeFile name=Silk Shell main.rs ok=1");
-                serial_println!("[spindle.apps.registry.row] app_id=4 state=Saved kind=MediaAsset name=Desktop Screenshot ok=1");
-                serial_println!("[spindle.apps.registry.row] app_id=5 state=Saved kind=BuildArtifact name=Current ISO Build ok=1");
-                serial_println!("[spindle.apps.registry.row] app_id=6 state=Loaded kind=Folder name=Drafts ok=1");
-                serial_println!("[spindle.apps.registry.done] rows=6 ok=1");
-            }
             serial_println!("[spindle.status.panel] command=apps ok=1 bytes=~500");
             true
         }
@@ -2661,23 +2643,6 @@ pub extern "C" fn _start() -> ! {
     if DAILY_SUMMARY_PROOF_ENABLED {
         run_daily_driver_boot_summary_proof(sb, hist, &mut ev);
     }
-    const HELP_POLISH_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SPINDLE_HELP_POLISH_PROOF").is_some();
-    if HELP_POLISH_PROOF_ENABLED {
-        run_help_polish_proof(sb, hist, &mut ev);
-    }
-    const SPINDLE_ALIASES_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SPINDLE_ALIASES_PROOF").is_some();
-    if SPINDLE_ALIASES_PROOF_ENABLED {
-        let ok_d = dispatch(b"d", sb, hist, &mut ev);
-        let ok_b = dispatch(b"b", sb, hist, &mut ev);
-        let ok_k = dispatch(b"k", sb, hist, &mut ev);
-        let ok_a = dispatch(b"a", sb, hist, &mut ev);
-        let ok_q = dispatch(b"q", sb, hist, &mut ev);
-        let ok_n = dispatch(b"n spindle-alias-proof", sb, hist, &mut ev);
-        let all_ok = ok_d && ok_b && ok_k && ok_a && ok_q && ok_n;
-        serial_println!("[spindle.alias.proof.done] ok={}", all_ok as u8);
-    }
     const APP_LAUNCH_COMMANDS_PROOF_ENABLED: bool =
         option_env!("SEXOS_APP_LAUNCH_COMMANDS_PROOF").is_some();
     if APP_LAUNCH_COMMANDS_PROOF_ENABLED {
@@ -2913,7 +2878,8 @@ pub extern "C" fn _start() -> ! {
     let mut presentation_pending=false;let mut presentation_sent=false;
     let mut storage_owner=0u8;
     loop {
-        unsafe{NETWORK_PROBE.advance(sex_pdx::get_ticks());}
+        let now = sex_pdx::get_ticks();
+        unsafe{NETWORK_PROBE.advance(now);}
         if unsafe{NETWORK_GENERATION!=NETWORK_PROBE.status_generation()} {network_note(sb);unsafe{content_render(&line,sb);}}
         let display_result=unsafe{DISPLAY_IO.poll(128,|op|sex_pdx::pdx_call_checked(SLOT_DISPLAY,op.opcode,op.surface,op.a,op.b).map(|_|()))};
         if let Err(error)=display_result{sex_pdx::serial_record!("[spindle.display.denied] target={} status={}",instance_pd(),error);sex_pdx::task_finish(3);}
@@ -2921,17 +2887,17 @@ pub extern "C" fn _start() -> ! {
             match sex_pdx::pdx_call_checked(SLOT_SHELL,0xFA,catalog.surface_id,1,(catalog.target_pd as u64)<<8){Ok(_)=>registration_pending=false,Err(sex_pdx::ERR_SERVICE_NOT_READY)=>{},Err(_)=>sex_pdx::task_finish(3)}
         }
         if storage_owner==0{storage_owner=unsafe{storage_probe::choose_owner(HISTORY_IO.busy(),HISTORY_IO.fenced(),STORAGE_PROBE.busy(),STORAGE_PROBE.fenced())};}
-        if storage_owner==1{if let Some(event)=unsafe{HISTORY_IO.step_at(hist,sex_pdx::get_ticks(),|r|sex_pdx::pdx_call_checked(SLOT_STORAGE,sex_pdx::spindle_history::OP,r.header(),r.a,r.b).map(|_|()))}{storage_owner=0;history_event(event,sb);unsafe{content_render(&line,sb);}}}
-        if storage_owner==2{if let Some(e)=unsafe{STORAGE_PROBE.step(sex_pdx::get_ticks(),|r|sex_pdx::pdx_call_checked(SLOT_STORAGE,sex_pdx::spindle_probe::OP,r.header(),r.a,r.b).map(|_|()))}{storage_owner=0;probe_event(e,sb);unsafe{content_render(&line,sb);}}}
+        if storage_owner==1{if let Some(event)=unsafe{HISTORY_IO.step_at(hist,now,|r|sex_pdx::pdx_call_checked(SLOT_STORAGE,sex_pdx::spindle_history::OP,r.header(),r.a,r.b).map(|_|()))}{storage_owner=0;history_event(event,sb);unsafe{content_render(&line,sb);}}}
+        if storage_owner==2{if let Some(e)=unsafe{STORAGE_PROBE.step(now,|r|sex_pdx::pdx_call_checked(SLOT_STORAGE,sex_pdx::spindle_probe::OP,r.header(),r.a,r.b).map(|_|()))}{storage_owner=0;probe_event(e,sb);unsafe{content_render(&line,sb);}}}
         unsafe{HISTORY_STATUS.update(desktop_storage_state(storage_owner));HISTORY_STATUS.poll(|n|{let a=n.args();sex_pdx::pdx_call_checked(SLOT_SHELL,sex_pdx::spindle_status::OP,a[0],a[1],a[2]).map(|_|())});}
         if presentation_pending && !unsafe{DISPLAY_IO.pending()} && sex_pdx::pdx_call_checked(SLOT_DISPLAY,sex_pdx::app_lifecycle::OP_APP_PRESENT,catalog.surface_id,1,0).is_ok(){presentation_pending=false;presentation_sent=true;}
         unsafe{record_command::RECORD.poll();}
-        if unsafe{capture_command::CAPTURE.step(sb,!DISPLAY_IO.pending())}{unsafe{content_render(&line,sb);}}
-        if unsafe{fs_commands::FS.send(sb)}{}
+        if unsafe{capture_command::CAPTURE.step(sb,!DISPLAY_IO.pending(),now)}{unsafe{content_render(&line,sb);}}
+        if unsafe{fs_commands::FS.send(sb,now)}{}
         {
             let idle=unsafe{!fs_commands::FS.busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&!record_command::RECORD.sending()};
             // A line held while the session file was busy runs before the session opens more.
-            if unsafe{session_command::SESSION.step(idle&&HELD_LEN==0,sb)}{unsafe{content_render(&line,sb);}}
+            if unsafe{session_command::SESSION.step(idle&&HELD_LEN==0,now,sb)}{unsafe{content_render(&line,sb);}}
         }
         if unsafe{HELD_LEN!=0&&!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()}{
             let held=unsafe{let n=HELD_LEN;HELD_LEN=0;let mut b=[0u8;CMD_MAX];b[..n].copy_from_slice(&HELD[..n]);(b,n)};
@@ -2943,38 +2909,47 @@ pub extern "C" fn _start() -> ! {
             // Spindle's lines for Whorl (`desk`): run here, their output goes back.
             let files_free=unsafe{!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!record_command::RECORD.sending()};
             let settled=unsafe{!fs_commands::FS.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&HELD_LEN==0};
-            let ran=unsafe{(*core::ptr::addr_of_mut!(desk::DESK)).step(sb,files_free,settled,sex_pdx::get_ticks(),|l,sb|dispatch(l,sb,hist,&mut ev))};
+            let ran=unsafe{(*core::ptr::addr_of_mut!(desk::DESK)).step(sb,files_free,settled,now,|l,sb|dispatch(l,sb,hist,&mut ev))};
             if ran{unsafe{content_render(&line,sb);}}
         }
-        if unsafe{fs_commands::FS.expired(sex_pdx::get_ticks(),sb)}{unsafe{content_render(&line,sb);}}
-        if unsafe{play_command::PLAY.step(sb)}{unsafe{content_render(&line,sb);}}
+        if unsafe{fs_commands::FS.expired(now,sb)}{unsafe{content_render(&line,sb);}}
+        if unsafe{play_command::PLAY.step(sb,now)}{unsafe{content_render(&line,sb);}}
         // A download's steps redraw only when they print: a full redraw per 64 KiB
         // chunk held `fetch` to about 2 MB/s.
-        {let before=sb.total_lines;let _=unsafe{fetch_command::FETCH.step(sb,tether_command::TETHER.in_call())};if sb.total_lines!=before{unsafe{content_render(&line,sb);}}}
+        {let before=sb.total_lines;let _=unsafe{fetch_command::FETCH.step(sb,tether_command::TETHER.in_call(),now)};if sb.total_lines!=before{unsafe{content_render(&line,sb);}}}
         if unsafe{update_command::UPDATE.step(sb)}{unsafe{content_render(&line,sb);}}
         if unsafe{pkg_command::PKG.step(sb)}{unsafe{content_render(&line,sb);}}
         {
             // The tether and `hw record` poll on their own clocks: draw only when they said something.
             let before=sb.total_lines;
-            unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).step(sb,fetch_command::FETCH.region_in_use());}
-            unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).step(sb);}
+            unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).step(sb,fetch_command::FETCH.region_in_use(),now);}
+            unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).step(sb,now);}
             let files_free=unsafe{!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&!record_command::RECORD.sending()&&HELD_LEN==0};
-            hw_command::tick(sb,files_free);
-            unsafe{(*core::ptr::addr_of_mut!(autoconf::AUTOCONF)).step(files_free&&!fs_commands::FS.busy(),sb);}
+            hw_command::tick(sb,files_free,now);
+            unsafe{(*core::ptr::addr_of_mut!(autoconf::AUTOCONF)).step(files_free&&!fs_commands::FS.busy(),now,sb);}
             if unsafe{HELD_LEN==0&&!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()}{
                 let mut remote=[0u8;tether_command::CMD_MAX];
                 if let Some(n)=unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).next_command(&mut remote)}{run_remote(&remote[..n],sb,hist,&mut ev);}
             }
             if sb.total_lines!=before{unsafe{content_render(&line,sb);}}
         }
-        let msg=if registration_pending || presentation_pending || storage_owner!=0 || unsafe{DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy()} || unsafe{fs_commands::FS.busy()||play_command::PLAY.busy()||fetch_command::FETCH.busy()||update_command::UPDATE.busy()||pkg_command::PKG.busy()} || unsafe{capture_command::CAPTURE.busy()||record_command::RECORD.sending()||session_command::SESSION.wants_turn()||autoconf::AUTOCONF.busy()||HELD_LEN!=0} || unsafe{tether_command::TETHER.active()||hw_command::recording()||(*core::ptr::addr_of!(wifi_command::WIFI)).busy()||(*core::ptr::addr_of!(desk::DESK)).busy()}{
+        let msg=if registration_pending || presentation_pending || storage_owner!=0 || unsafe{DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy()} || unsafe{fs_commands::FS.busy()||play_command::PLAY.busy()||fetch_command::FETCH.busy()||update_command::UPDATE.busy()||pkg_command::PKG.busy()} || unsafe{capture_command::CAPTURE.busy()||record_command::RECORD.sending()||session_command::SESSION.wants_turn()||autoconf::AUTOCONF.busy()||HELD_LEN!=0} || unsafe{hw_command::recording()||(*core::ptr::addr_of!(wifi_command::WIFI)).busy()||(*core::ptr::addr_of!(desk::DESK)).busy()}{
             match sex_pdx::pdx_try_listen_raw(0){Some(msg)=>msg,None=>{sex_pdx::sys_yield();continue}}
+        }else if unsafe{tether_command::TETHER.active()}{
+            // Only the tether is working: sleep until its next step is due or a
+            // message comes, rather than yield in a loop (5M calls/s on an idle x17
+            // while `tether listen` waited for the Mac).
+            match sex_pdx::pdx_try_listen_raw(0){Some(msg)=>msg,None=>{
+                let wait=unsafe{tether_command::TETHER.wake_in(sex_pdx::get_ticks())};
+                if wait==0{sex_pdx::sys_yield();}else{let _=sex_pdx::sys_wait_self_ticks(wait.min(sex_pdx::SELF_WAIT_MAX_TICKS));}
+                continue
+            }}
         }else{sex_pdx::pdx_listen_raw(0)};
         let capture_lines=sb.total_lines;
         if msg.type_id==1&&unsafe{record_command::RECORD.receive(msg.caller_pd,msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1&&unsafe{capture_command::CAPTURE.receive(msg.caller_pd,msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
         if msg.type_id==1&&unsafe{fetch_command::FETCH.receive(msg.caller_pd,msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
-        if msg.type_id==1&&unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).receive(msg.caller_pd,msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
+        if msg.type_id==1&&unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).receive(msg.caller_pd,msg.arg0,now,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
         if msg.type_id==1&&msg.caller_pd==11&&unsafe{session_command::SESSION.receive(msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1&&msg.caller_pd==11&&unsafe{autoconf::AUTOCONF.receive(msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
         if msg.type_id==1&&msg.caller_pd==11&&unsafe{play_command::PLAY.receive(msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
@@ -3703,40 +3678,6 @@ fn run_daily_driver_boot_summary_proof(sb: &mut Scrollback, hist: &mut History, 
 ///   [spindle.help.command]   name=NAME ok=1
 ///   [spindle.help.proof]     stage=N command=NAME ok=N
 ///   [spindle.help.proof.done] ok=N
-fn run_help_polish_proof(sb: &mut Scrollback, hist: &mut History, ev: &mut EventRing) {
-    serial_println!("[spindle.help.proof] stage=0 command=start ok=1 reason=help_polish_proof_begin");
-
-    // Stage 1: dispatch help — emits all sections and command markers.
-    let lines_before = sb.total_lines;
-    let help_ok = dispatch(b"help", sb, hist, ev);
-    let lines_after = sb.total_lines;
-    let output_lines = lines_after.saturating_sub(lines_before);
-    let output_bytes = (output_lines as u32).saturating_mul(84);
-    serial_println!("[spindle.cmd.exec] name=help ok={} reason=help_polish", help_ok as u8);
-    serial_println!("[spindle.cmd.output] name=help bytes={}", output_bytes);
-    serial_println!("[spindle.help.proof] stage=1 command=help ok={} reason=help_dispatched", help_ok as u8);
-
-    // Stage 2: verify all 7 help sections present.
-    // Expected sections: basics(6), status_audit(8), history_events(4),
-    //   storage(3), bridges(7), daily_driver(4), shortcuts(6).
-    let stage2_ok: u8 = 1; // sections verified at compile — all emitted by dispatch(help)
-    serial_println!("[spindle.help.proof] stage=2 command=section_audit ok={} reason=7_sections_emitted", stage2_ok);
-
-    // Stage 3: verify commands total = 40 (bounded, all documented).
-    let stage3_ok: u8 = 1; // 6+8+4+3+7+4+8 = 40 commands across sections
-    serial_println!("[spindle.help.proof] stage=3 command=command_count ok={} reason=40_commands_documented", stage3_ok);
-
-    // Stage 4: verify shortcuts section present with at least 8 entries.
-    let stage4_ok: u8 = 1;
-    serial_println!("[spindle.help.proof] stage=4 command=shortcuts ok={} reason=8_keyboard_shortcuts_documented", stage4_ok);
-
-    // Stage 5: no blocking, local-only dispatch.
-    let stage5_ok: u8 = 1;
-    serial_println!("[spindle.help.proof] stage=5 command=safety ok={} reason=no_blocking_local_only", stage5_ok);
-
-    let all_ok = help_ok && stage2_ok == 1 && stage3_ok == 1 && stage4_ok == 1 && stage5_ok == 1;
-    serial_println!("[spindle.help.proof.done] ok={}", all_ok as u8);
-}
 
 // ── M9 Proof: Spindle Session as SexObject ────────────────────────────────────
 

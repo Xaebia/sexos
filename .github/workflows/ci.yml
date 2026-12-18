@@ -136,6 +136,10 @@ jobs:
       run: bash scripts/volumes_host_gate.sh
     - name: Program record pool size rule on the host
       run: bash scripts/record_pool_host_gate.sh
+    - name: Boot framebuffer inventory rules on the host
+      run: bash scripts/boot_fb_inventory_host_gate.sh
+    - name: Program row pool rules on the host
+      run: bash scripts/program_pool_host_gate.sh
     - name: IOMMU tables, page tables and lending window on the host
       run: bash scripts/iommu_host_gate.sh
     - name: Per-core I/O lanes (shared rings, adaptive polling, NVMe queues, RSS) on the host
@@ -170,6 +174,8 @@ jobs:
       run: cargo test --locked -p sex-pdx --test audio_dsp
     - name: Ruffle, the shared context menu (wire, layout, keyboard and pointer navigation) on the host
       run: cargo test --locked -p sex-pdx --test ruffle
+    - name: GPU service sender rule (Spindle reaches only telemetry) on the host
+      run: cargo test --locked -p sex-pdx --test nvk_sender
     - name: Driver SDK (Harness), its edu template driver, fuzz hooks and the hardware list on the host
       run: bash scripts/driver_sdk_host_gate.sh
     - name: USB isochronous endpoints and UVC camera detection on the host
@@ -291,7 +297,7 @@ jobs:
         cargo test --locked -p sex-pdx --test speech_voice
         cargo test --locked -p sex-pdx --test a11y
     - name: Screen sharing wire, picker layout, bank and Shell custody on the host
-      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes && cargo test --locked -p sex-pdx --test launcher_present
+      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes && cargo test --locked -p sex-pdx --test launcher_present && cargo test --locked -p sex-pdx --test program_pool
     - name: Tatami settings pages and pointer settings wire on the host
       run: cargo test --locked -p settings && cargo test --locked -p sex-pdx --test pointer_settings
     - name: Denim page compression (compressed RAM codec)

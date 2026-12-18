@@ -76,10 +76,10 @@ struct SecureResolve {
 /// One flow of the service: who holds it (and under which of their own numbers) and,
 /// when encrypted, its TLS session and the wire bytes still to send. `listening` is the
 /// port a listening flow listens on.
-struct Slot { owner: Option<(Identity, u8)>, listening: u16, tls: Option<Session>, host: Vec<u8>, told: bool, out: [u8; 1400], out_at: usize, out_len: usize }
+struct Slot { owner: Option<(Identity, u8)>, listening: u16, tls: Option<Session>, host: Vec<u8>, told: bool, told_closed: bool, connect_at: u64, out: [u8; 1400], out_at: usize, out_len: usize }
 impl Slot {
     /// A slot for a new flow. Its TLS session, when it has one, sizes its own queues.
-    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, tls: None, host: Vec::new(), told: false, out: [0; 1400], out_at: 0, out_len: 0 }) }
+    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, tls: None, host: Vec::new(), told: false, told_closed: false, connect_at: 0, out: [0; 1400], out_at: 0, out_len: 0 }) }
     /// Moves encrypted bytes between flow `i` and its session.
     fn pump(&mut self, i: usize, engine: &mut Engine<'static>) {
         let Some(tls) = self.tls.as_mut() else { return };
@@ -111,6 +111,7 @@ impl Slot {
     fn free(&mut self, i: usize, engine: Option<&mut Engine<'static>>) {
         self.owner = None;
         self.listening = 0;
+        self.told_closed = false;
         self.tls = None;
         self.host.clear();
         self.out_at = 0; self.out_len = 0;
@@ -174,6 +175,15 @@ fn program_index(target: u32) -> Option<usize> {
     sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i| i.app == sex_pdx::app_catalog::App::Program).position(|i| i.target == target)
 }
 impl Service {
+    /// Records once per flow why it closed, so a dropped connection (a tether, a long
+    /// download) says whether the peer reset it, it timed out, or the peer finished.
+    fn note_closed(&mut self, i: usize, engine: &Engine<'static>) {
+        if self.slots[i].told_closed { return; }
+        if let Some((why, unsent, unread, tx, cap, held)) = engine.open_close_detail(i) {
+            self.slots[i].told_closed = true;
+            sex_pdx::serial_record!("[net.open.closed] flow={} why={} unsent={} unread={} tx_frames={}/{} rx_held={}", i, why, unsent, unread, tx, cap, held);
+        }
+    }
     pub const fn new() -> Self {
         Self {
             bound: [0; PROGRAM_ROWS],
@@ -329,7 +339,7 @@ impl Service {
         self.secure_resolve = Some(sr);
     }
     /// Moves encrypted bytes between the flows and their sessions, each turn of the service.
-    pub fn pump(&mut self, engine: &mut Engine<'static>) {
+    pub fn pump(&mut self, engine: &mut Engine<'static>, now: u64) {
         for (i, slot) in self.slots.iter_mut().enumerate() { slot.pump(i, engine); }
         self.pump_secure_resolve(engine);
         if self.attached {
@@ -343,7 +353,7 @@ impl Service {
                 Some(k)
             };
             let mut give = |e: &mut Engine<'static>, k: usize| { e.open_udp_close(k); };
-            self.time.turn(engine, sex_pdx::get_ticks(), &mut self.resolving, &mut take, &mut give);
+            self.time.turn(engine, now, &mut self.resolving, &mut take, &mut give);
             // The socket given back is free again.
             if matches!(self.time.idle(), true) { for s in self.sockets.iter_mut() { if s.is_some_and(|(o, _)| o == crate::clock_sync::SELF) { *s = None; } } }
         }
@@ -399,7 +409,7 @@ impl Service {
         sex_pdx::serial_record!("[net.keychain.grant] target={} flow={}", g.owner_pd, g.flow);
         self.grants.push(g);
     }
-    pub fn handle(&mut self, who: Identity, a: u64, value: u64, engine: Option<&mut Engine<'static>>) -> u64 {
+    pub fn handle(&mut self, who: Identity, a: u64, value: u64, engine: Option<&mut Engine<'static>>, now: u64) -> u64 {
         let seq = (a & 0xFF_FFFF) as u32;
         let kind = (a >> 32) as u8;
         let number = w::flow_of(a);
@@ -412,7 +422,9 @@ impl Service {
             .or_else(|| sex_pdx::browser_sources::PLANS.iter().position(|p| p.target() == who.pd).map(|i| spindles.len() + i))
             .or_else(|| program.map(|k| w::PROGRAM_INDEX_BASE + k));
         let Some(index) = index else { return w::reply(seq, w::DENIED, 0) };
-        let Ok(view) = sex_pdx::memory_region_view(w::PROVIDER_SLOT_BASE + index as u64, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE) else { return w::reply(seq, w::FAILED, 0) };
+        // A fresh view every call: program indexes are reused by the next program, so a
+        // cached address can point at a region that no longer belongs to this caller.
+        let Ok(view) = sex_pdx::memory_region_view(w::provider_slot(index), 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE) else { return w::reply(seq, w::FAILED, 0) };
         let region = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) };
         if number >= w::CLIENT_FLOWS { return w::reply(seq, w::INVALID, 0); }
         if !self.attached {
@@ -516,7 +528,6 @@ impl Service {
             _ => match mine { Some(i) => Some(i), None => return w::reply(seq, w::FAILED, 0) },
         };
         let i = flow.unwrap_or(0);
-        let now = sex_pdx::get_ticks();
         match kind {
             w::UP => {
                 if let Some(l) = engine.open_lease().filter(|_| !self.announced) {
@@ -725,6 +736,7 @@ impl Service {
                 slot.out_at = 0; slot.out_len = 0;
                 let Some(to) = to.filter(|_| port != 0) else { slot.free(i, Some(engine)); return w::reply(seq, w::INVALID, 0) };
                 match engine.open_connect(i, to, port) { Ok(()) => {
+                    self.slots[i].connect_at = sex_pdx::get_ticks().max(1);
                     // Spindle's flows (the tether) may idle for minutes between commands.
                     if index < spindles.len() { engine.open_keep_alive(i, true); }
                     w::reply(seq, w::OK, 0)
@@ -764,6 +776,14 @@ impl Service {
                 w::reply(seq, w::OK, if drained { w::STATE_PEER_CLOSED } else { w::STATE_OPEN })
             }
             w::STATE => {
+                self.note_closed(i, engine);
+                // A connect that took over a second says so once: the sexnet side of a
+                // client's connect_ms (SYN to open, ARP included).
+                if self.slots[i].connect_at != 0 && !matches!(engine.open_state(i), OpenState::Opening) {
+                    let ms = sex_pdx::get_ticks().saturating_sub(self.slots[i].connect_at);
+                    self.slots[i].connect_at = 0;
+                    if ms >= 1000 { sex_pdx::serial_record!("[net.open.slow_connect] flow={} ms={} peer={:?} tx_queued={}", i, ms, engine.open_peer(i), engine.tx_queued()); }
+                }
                 let state = match engine.open_state(i) {
                     OpenState::Opening => w::STATE_OPENING, OpenState::Open => w::STATE_OPEN,
                     OpenState::PeerClosed => w::STATE_PEER_CLOSED, OpenState::Closed => w::STATE_CLOSED,
@@ -772,7 +792,6 @@ impl Service {
             }
             w::SEND_SECRET => {
                 let len = value as usize;
-                let now = sex_pdx::get_ticks();
                 self.grants.retain(|g| g.until > now);
                 let Some(k) = self.grants.iter().position(|g| g.owner_pd == who.pd && g.owner_task == who.task && g.flow == number) else {
                     // Files' grant may still be on its way.
@@ -815,7 +834,7 @@ impl Service {
                     if !matches!(tls.stage(), Stage::Handshake | Stage::Ready) { return w::reply(seq, w::FAILED, 0); }
                     return w::reply(seq, w::OK, tls.send(&region[..take]) as u32);
                 }
-                match engine.open_send(i, &region[..take]) { Ok(n) => w::reply(seq, w::OK, n as u32), Err(_) => w::reply(seq, w::FAILED, 0) }
+                match engine.open_send(i, &region[..take]) { Ok(n) => w::reply(seq, w::OK, n as u32), Err(_) => { self.note_closed(i, engine); w::reply(seq, w::FAILED, 0) } }
             }
             w::RECEIVE => {
                 let len = (value as usize).min(w::REGION_BYTES);

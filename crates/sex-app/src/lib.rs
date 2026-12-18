@@ -511,7 +511,10 @@ impl Window {
         // Voyeur's questions wait for `search::asked` and `search::activated`.
         if sex_pdx::search::shell_opcode(m.type_id) { search::receive(m); return None; }
         if let Some(on) = sex_pdx::a11y::decode_state(m.type_id, m.arg0, m.arg1) { a11y::told(on); return None; }
-        if lifecycle::close_requested(m.type_id, m.caller_pd, [m.arg0, m.arg1, m.arg2], self.target, self.task) { return Some(Event::Close); }
+        if let Some(kind) = lifecycle::close_request(m.type_id, m.caller_pd, [m.arg0, m.arg1, m.arg2], self.target, self.task) {
+            doc::note_close(kind);
+            return Some(Event::Close);
+        }
         if m.type_id == 0x202 { if let Some(k) = Key::decode_release(m.arg0, m.arg1, m.arg2) { return Some(Event::KeyUp(k)); } }
         if m.type_id == 0x202 { return Key::decode(m.arg0, m.arg1, m.arg2).map(Event::Key); }
         None
@@ -2501,8 +2504,15 @@ pub mod net {
                 Some(m) => m,
                 None => match sex_pdx::pdx_try_listen_raw(0) {
                     Some(m) => { idle = 0; m }
-                    None if worker => { idle += 1; crate::thread::pause(idle); continue; }
-                    None => { sex_pdx::sys_yield(); continue; }
+                    // Sleep until sexnet replies (wakes immediately on PDX delivery) or
+                    // briefly recheck the mailbox if a worker thread stashed our reply.
+                    None if !worker => {
+                        if sex_pdx::sys_wait_self_ticks(super::MAILBOX_LOOK_TICKS).is_err() {
+                            sex_pdx::sys_yield();
+                        }
+                        continue;
+                    }
+                    None => { idle += 1; crate::thread::pause(idle); continue; }
                 },
             };
             if mine(&m, seq) {

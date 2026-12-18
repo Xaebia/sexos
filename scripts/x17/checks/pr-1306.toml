@@ -1,0 +1,23 @@
+# PR 1306: Batch 1g — retire 25 zero-ref proof switches in servers/silk-shell.
+# Verifies boot markers, Shell/Files status, desktop render, and zero crashes.
+name = "pr-1306"
+about = "Batch 1g (silk-shell): boot markers, status up, desktop rendered, no crashes"
+proof = "P3"
+
+[[step]]
+send = "score boot"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "status"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "pr-1306-desktop.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'silk-shell', 'sexfiles']

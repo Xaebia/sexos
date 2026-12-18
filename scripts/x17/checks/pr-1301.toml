@@ -1,0 +1,18 @@
+# PR 1301: Batch 1d — remove zero-ref proof switches in spindle/sexdrive/quil/sexdisplay.
+# Verifies Spindle status, desktop/display render, and zero crashes across all 4 targets.
+name = "pr-1301"
+about = "Batch 1d (spindle/sexdrive/quil/sexdisplay): status up, desktop rendered, no crashes"
+proof = "P3"
+
+[[step]]
+send = "status"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "pr-1301-desktop.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'spindle', 'sexdrive', 'quil', 'sexdisplay']

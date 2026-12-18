@@ -222,7 +222,7 @@ fn client_cache(index: usize) -> Option<&'static [u8]> {
     let regions = unsafe { &mut *core::ptr::addr_of_mut!(REGIONS) };
     let slot = regions.get_mut(index)?;
     if *slot == 0 {
-        *slot = sex_pdx::memory_region_view(w::PROVIDER_SLOT_BASE + index as u64, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE)
+        *slot = sex_pdx::memory_region_view(w::provider_slot(index), 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE)
             .map(|v| v.virtual_address).unwrap_or(u64::MAX);
     }
     if *slot == u64::MAX { return None; }
@@ -1639,7 +1639,7 @@ fn holds_launch(binding: &Binding) -> bool {
     binding.args[..binding.args_len].split(|b| *b == b' ').any(|t| t == sex_pdx::console_relay::GRANT_TOKEN)
 }
 #[allow(non_snake_case)]
-fn PROGRAM_INDEX_BASE_PLUS(k: usize) -> u64 { w::PROVIDER_SLOT_BASE + (w::PROGRAM_INDEX_BASE + k) as u64 }
+fn PROGRAM_INDEX_BASE_PLUS(k: usize) -> u64 { w::provider_slot(w::PROGRAM_INDEX_BASE + k) }
 /// The run is Settings': bound to `/data/tatami`, the folder Files gave the run of
 /// `/bin/tatami` (which no package may install, see `packages::RESERVED`). The same
 /// identity `program_is` gives settings and lock-password writes.
@@ -1720,13 +1720,13 @@ fn program_live(target: u32, task: u32) -> bool {
 fn program_status(target: u32, task: u32) -> Result<bool, u64> {
     use sex_pdx::app_lifecycle as life;
     let Some(row) = sex_pdx::app_catalog::by_target(target) else { return Ok(false) };
-    match life::info(row.lifecycle_slot) {
+    match life::info(sex_pdx::program_rows::holder_slot(sex_pdx::program_pool::Holder::Files, row)) {
         Err(life::LIVE) => {}
         Ok(_) => return Ok(false),
         Err(status) => return Err(status),
     }
     // Reuse can change the task between these syscalls. Check the identity last.
-    let catalog = life::catalog(row.lifecycle_slot)?;
+    let catalog = life::catalog(sex_pdx::program_rows::holder_slot(sex_pdx::program_pool::Holder::Files, row))?;
     Ok(catalog.is_subject(target, row.surface, 3) && catalog.task_id == task)
 }
 /// The answer for one request. Never touches another client's region.
@@ -1738,6 +1738,10 @@ pub fn handle(caller: u32, caller_task: u32, a: u64, offset: u64, length: u64) -
     let direct_read = r.kind & !w::AT == w::READ_DIRECT;
     direct::ask(direct_read.then_some(caller));
     if direct_read { r.kind = w::READ | (r.kind & w::AT); }
+    // Services with a region answer only their one narrow request.
+    if let Some(k) = w::SERVICE_CLIENTS.iter().position(|pd| *pd == caller) {
+        return crate::gpu_firmware::handle(w::SERVICE_INDEX_BASE + k, r);
+    }
     let program = program_index(caller);
     if program.is_some() && (w::ORGANIZE_STATE..=w::ORGANIZE_LOG).contains(&r.kind) {
         return w::reply(r.seq, w::DENIED, 0);
@@ -1749,7 +1753,7 @@ pub fn handle(caller: u32, caller_task: u32, a: u64, offset: u64, length: u64) -
             crate::updater::on_healthy();
             // The console's desk: lines a terminal handed it to run (`console_relay::CONSOLE_ASK`).
             if r.kind == sex_pdx::console_relay::KIND {
-                return crate::console_relay::console_desk(r, w::PROVIDER_SLOT_BASE + index as u64);
+                return crate::console_relay::console_desk(r, w::provider_slot(index));
             }
             index
         }
@@ -1834,7 +1838,7 @@ fn runs_view(program: Option<usize>, out: &mut [u8]) -> usize {
 }
 fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Request) -> u64 {
     let mut r = r;
-    let Ok(view) = sex_pdx::memory_region_view(w::PROVIDER_SLOT_BASE + index as u64, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE) else { return w::reply(r.seq, w::IO, 0) };
+    let Ok(view) = sex_pdx::memory_region_view(w::provider_slot(index), 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE) else { return w::reply(r.seq, w::IO, 0) };
     let region = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) };
     if r.kind == w::READ_IO_STATS {
         if r.path_len != 0 || r.offset != 0 || r.length != 0 { return w::reply(r.seq, w::INVALID, 0); }
@@ -2317,6 +2321,76 @@ pub fn read_media_program(name: &[u8], image: &mut [u8], remember: bool) -> Prog
         Err(code) => Program::Failed(code),
     }
 }
+/// Forget the last loaded program's name, arguments and launcher (a bare-name start).
+pub fn forget_loaded() {
+    unsafe { (*core::ptr::addr_of_mut!(LOADED)).1 = 0; (*core::ptr::addr_of_mut!(LOADED_ARGS)).1 = 0; *core::ptr::addr_of_mut!(LOADED_LAUNCHER) = None; }
+}
+
+/// Hand-pushed test override path (`/bin/override/<name>`), checked before the boot slot
+/// and cleared automatically when `[files.update.healthy]` commits a new OTA version.
+const BIN_OVERRIDE: &[u8] = b"/bin/override/";
+
+/// Reads `/bin/override/<name>` if present, logging `[files.program.override] name=` when used.
+pub fn read_override(name: &[u8], image: &mut [u8], remember: bool) -> Program {
+    use sex_pdx::program_store as store;
+    if name.is_empty() || name.len() > store::NAME_BYTES || name.iter().any(|b| matches!(*b, b'/' | 0)) {
+        return Program::Absent;
+    }
+    // Keep LOADED_ARGS and LOADED_LAUNCHER: a ticket (`run NAME ARGS` from Spindle)
+    // set them before falling back to the bare name, and an override runs with them.
+    let mut path = [0u8; 48];
+    let at = BIN_OVERRIDE.len();
+    path[..at].copy_from_slice(BIN_OVERRIDE);
+    path[at..at + name.len()].copy_from_slice(name);
+    let res = read_program(&path[..at + name.len()], image, remember);
+    if let Program::Loaded(len) = res {
+        sex_pdx::serial_record!("[files.program.override] name={} bytes={}", core::str::from_utf8(name).unwrap_or("?"), len);
+    }
+    res
+}
+
+/// Clears every file inside `/bin/override/` after a new OTA version is marked healthy,
+/// so hand-pushed test binaries never shadow a freshly installed boot slot.
+pub fn clear_bin_overrides() -> usize {
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    if matches!(state, State::Untried) { *state = bring_up(); }
+    let State::Ready(fs) = state else { return 0 };
+    if writes_pending() { commit_writes(fs); }
+    let dir_path = BIN_OVERRIDE.strip_suffix(b"/").unwrap_or(b"/bin/override");
+    let Ok(dir) = fs.open(dir_path) else { return 0 };
+    if dir.kind != sexfs::Kind::Dir { return 0; }
+    let mut names: [[u8; 64]; 32] = [[0; 64]; 32];
+    let mut lens = [0usize; 32];
+    let mut count = 0usize;
+    let mut cursor = 0u64;
+    let mut entry = [0u8; 255];
+    while count < names.len() {
+        let Ok(Some((len, _, _, next))) = fs.read_dir(dir.id, cursor, &mut entry) else { break };
+        if len > 0 && len <= 64 {
+            names[count][..len].copy_from_slice(&entry[..len]);
+            lens[count] = len;
+            count += 1;
+        }
+        cursor = next;
+    }
+    if count == 0 { return 0; }
+    let mut removed = 0usize;
+    for i in 0..count {
+        let mut full = [0u8; 96];
+        let at = BIN_OVERRIDE.len();
+        let nlen = lens[i].min(full.len() - at);
+        full[..at].copy_from_slice(BIN_OVERRIDE);
+        full[at..at + nlen].copy_from_slice(&names[i][..nlen]);
+        if fs.remove_path(&full[..at + nlen]).is_ok() { removed += 1; }
+    }
+    if removed > 0 {
+        if fs.commit().is_err() { let _ = fs.rollback(); removed = 0; }
+        forget_stats(None);
+        sex_pdx::serial_record!("[files.program.override.cleared] removed={}", removed);
+    }
+    removed
+}
+
 /// True when `/bin/NAME` or a mounted volume's `programs/NAME` is a file: what a start by
 /// bare name would find outside the program store. Reads no program.
 pub fn has_program(name: &[u8]) -> bool {
