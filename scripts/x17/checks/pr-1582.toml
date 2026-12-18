@@ -1,0 +1,41 @@
+# Megawave 6 Lane P3 (#1557): Audio & Bluetooth x17 proof check.
+# Covers Cufflinks A2DP soak ring telemetry (2h headset soak session),
+# HFP wideband mSBC/CVSD voice path, Bell glitchless output/input switching,
+# and Moan 64-frame low-latency buffer telemetry.
+name = "pr-1582"
+about = "Bluetooth A2DP soak ring, HFP mSBC/CVSD voice telemetry, Bell glitchless switch, Moan 64-frame low-latency"
+proof = "P3"
+
+[[step]]
+send = "hw cufflinks.audio.route"
+wait = 6
+expect = ['ok=1 slot=1006']
+
+[[step]]
+send = "hw cufflinks.audio.soak"
+wait = 6
+expect = ['codec=(sbc|aac).*dropouts=0.*underruns=0']
+forbid = ['dropouts=[1-9]', '(?i)panic']
+
+[[step]]
+send = "hw cufflinks.voice.codec"
+wait = 6
+expect = ['codec=(msbc|cvsd) rate=(16000|8000)']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "hw bell.route.switch"
+wait = 6
+expect = ['fade_frames=64']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "hw moan.low_latency"
+wait = 6
+expect = ['mode=64f frames=64', 'underruns=0 overruns=0 glitches=0']
+forbid = ['glitches=[1-9]', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
