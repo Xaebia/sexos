@@ -57,7 +57,7 @@ fn network_owner(caller:u32)->Option<jobs::Identity>{
     use sex_pdx::app_lifecycle as a;
     // Every lifecycle slot, not app_catalog::by_target: programs started from the
     // program pool have no catalog row and still own network jobs.
-    for slot in a::SLOTS{
+    for slot in sex_pdx::program_rows::NET_SLOTS{
         let Ok(c)=a::catalog(slot)else{continue;};
         if c.target_pd==caller&&c.task_id!=0&&a::info(slot)==Err(a::LIVE){
             return Some(jobs::Identity{pd:caller,task:c.task_id});
