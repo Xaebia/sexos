@@ -1247,4 +1247,36 @@ mod tests {
             assert_eq!(s.step, Step::Display);
         }
     }
+
+    #[test]
+    fn upgraded_machine_config_keeps_english_and_skips_oobe() {
+        // Rule 1: an upgraded machine's settings.toml without [locale] and with setup.done = true
+        // keeps English ("en") and never launches the setup assistant.
+        let mut cfg = sex_config::Config::new();
+        let report = cfg.read(b"[setup]\ndone = true\n[appearance]\ntheme = \"dark\"\n");
+        assert_eq!(report.invalid, 0);
+        assert_eq!(cfg.language(), "en");
+        assert_eq!(cfg.value(id::LANGUAGE), 0);
+        assert!(cfg.flag(id::SETUP_DONE));
+        assert!(!cfg.flag(id::SETUP_LATER));
+        let pending_oobe = cfg.value(id::SETUP_DONE) == 0 && cfg.value(id::SETUP_LATER) == 0;
+        assert!(!pending_oobe, "upgraded machine must never auto-launch setup assistant");
+    }
+
+    #[test]
+    fn arabic_rtl_selection_suggests_ara_keyboard_and_cairo_zone() {
+        let mut s = Setup::new();
+        s.next(); // -> Language
+        let ar = sex_config::LANGUAGES.iter().position(|t| *t == "ar").unwrap();
+        s.pick(ar);
+        assert_eq!(s.speaks(), ar);
+        s.next(); // -> Layout
+        let ara = LAYOUTS.iter().position(|&l| l == "ara").unwrap();
+        assert!(s.suggests_layout(ara));
+        s.pick(ara);
+        assert_eq!(LAYOUTS[s.layout], "ara");
+        s.next(); // -> Wifi
+        s.skip_wifi(); // -> Zone
+        assert_eq!(ZONES[s.suggested_zone()], "Africa/Cairo");
+    }
 }

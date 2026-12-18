@@ -1472,7 +1472,9 @@ fn first_start(window: &mut Window, live_arena: Option<&model::LiveConfigPublish
                         match hit {
                             Some(UiAction::SetupPick(i)) => {
                                 s.pick(i);
-                                if s.step == setup::Step::Layout {
+                                if s.step == setup::Step::Language {
+                                    commit_oobe_live(live_arena, id::LANGUAGE, i as i32);
+                                } else if s.step == setup::Step::Layout {
                                     commit_oobe_live(live_arena, id::LAYOUT, s.layout as i32);
                                 }
                                 continue;

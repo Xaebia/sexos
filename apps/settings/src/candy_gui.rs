@@ -2125,7 +2125,14 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         return;
     }
     gui.clear_hits();
-    follow_language(m.values.value(id::LANGUAGE));
+    let lang_val = m.values.value(id::LANGUAGE);
+    follow_language(lang_val);
+    let rtl = sex_l10n::LANGUAGES
+        .get(lang_val.max(0) as usize)
+        .is_some_and(|l| l.direction == sex_l10n::Direction::Rtl);
+    if rtl {
+        g.begin_mirror();
+    }
     let pal = gui.palette(&m.values);
     let (wi, hi) = (w as i32, h as i32);
 
@@ -2297,13 +2304,6 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         gui.push_hit(reset_x, btn_y, reset_w, btn_h, UiAction::ResetDefaults);
     }
 
-    if let Some(ref entry) = m.entry {
-        render_password_modal(buf, w, h, g, gui, entry, m, &pal);
-    }
-    if gui.wink.is_some() {
-        render_wink_sheet(buf, w, h, g, gui, &pal);
-    }
-
     // Status line: what the last change did.
     let status_y = hi - STATUS_H;
     fill_solid(buf, w, h, SIDEBAR_W + 1, status_y, wi - SIDEBAR_W - 1, STATUS_H, pal.bg);
@@ -2312,6 +2312,18 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
     }
 
     panes::render_menu(buf, w, h, g, gui, m, &pal);
+    if rtl {
+        g.end_mirror(buf, w, h, 0, wi);
+        for hit in gui.hits[..gui.hit_count].iter_mut().flatten() {
+            hit.x = wi - hit.x - hit.w;
+        }
+    }
+    if let Some(ref entry) = m.entry {
+        render_password_modal(buf, w, h, g, gui, entry, m, &pal);
+    }
+    if gui.wink.is_some() {
+        render_wink_sheet(buf, w, h, g, gui, &pal);
+    }
 }
 
 /// Helper: draws a setting label + description + toggle switch inside a card row.
@@ -4633,7 +4645,7 @@ fn render_language(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
     let input = match lang.input {
         sex_l10n::Input::Pinyin => "Types with Pinyin input (Super+Ctrl+Space).",
         sex_l10n::Input::Zhuyin => "Zhuyin input is coming; Pinyin works today.",
-        sex_l10n::Input::Japanese => "Japanese input (romaji to kana and kanji) is coming.",
+        sex_l10n::Input::Japanese => "Types Japanese with Japanese (Romaji) input (Super+Ctrl+Space).",
         sex_l10n::Input::Hangul => "Types Korean with the Korean (2-set) keyboard: syllables build as you type.",
         sex_l10n::Input::Vietnamese => "Types Vietnamese with the Vietnamese (Telex) keyboard: aa, ow, dd and the tone keys s f r x j.",
         _ => "",
@@ -4881,7 +4893,8 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
             draw_noir_well(buf, w, h, px, bar_y, pw, 72, 10, pal.hairline, &pal);
             let fmt_name = sex_config::FORMATS.get(s.formats).copied().unwrap_or("same");
             let fmt_lbl = panes::choice_label(id::FORMATS, fmt_name);
-            draw_sans_sm(buf, w, h, g, px + 14, bar_y + 12, 72, b"Formats:", pal.text_dim);
+            let fmt_cap = tr_or("language-formats", "Formats");
+            draw_sans_sm(buf, w, h, g, px + 14, bar_y + 12, 72, fmt_cap.as_bytes(), pal.text_dim);
             let fmt_act = UiAction::SetupFormatsStep(true);
             let fmt_bw = (pw / 2 - 94).clamp(110, 210);
             draw_candy_button(buf, w, h, px + 76, bar_y + 7, fmt_bw, 26, 7, ButtonStyle::Normal, gui.btn_state(fmt_act), &pal);
@@ -4900,16 +4913,13 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
             } else {
                 fmt_name
             };
-            let conv = sex_l10n::language(fmt_tag)
+            let mut conv = sex_l10n::language(fmt_tag)
                 .unwrap_or(&sex_l10n::LANGUAGES[0])
                 .conventions;
+            conv.clock24 = s.hour24;
             let d_str = sex_l10n::format::date(&conv, 2026, 12, 5);
-            let t_str = if s.hour24 {
-                alloc::string::String::from("14:05")
-            } else {
-                alloc::string::String::from("2:05 PM")
-            };
-            let preview = alloc::format!("Preview: {}  \u{2022}  {}  \u{2022}  {}", d_str, t_str, sex_l10n::format::number(&conv, 1234.5, 1));
+            let t_str = sex_l10n::format::time(&conv, 14, 5);
+            let preview = alloc::format!("{}  \u{2022}  {}  \u{2022}  {}", d_str, t_str, sex_l10n::format::number(&conv, 1234.5, 1));
             draw_sans_sm(buf, w, h, g, px + 14, bar_y + 44, pw - 28, preview.as_bytes(), pal.text_dim);
         }
         Step::Layout => {
@@ -5994,7 +6004,7 @@ mod snapshots {
         s.next();
         render_setup_gui(&mut buf, w, h, &mut g, &mut gui, &s, b"");
         dump("setup1-language-missing", &buf, w, h);
-        for tag in ["ja", "he", "ka", "uk"] {
+        for tag in ["ja", "he", "ka", "uk", "ar"] {
             let mut t = Setup::new();
             t.next();
             t.pick(sex_l10n::LANGUAGES.iter().position(|l| l.tag == tag).unwrap());
@@ -6049,5 +6059,56 @@ mod snapshots {
         gui.view = SidebarView::Trackpad;
         render_gui(&mut buf[..sw * sh], sw, sh, &mut g, &mut gui, &m);
         dump("short", &buf[..sw * sh], sw, sh);
+    }
+
+    #[test]
+    fn live_language_switch_en_ar_ja_en_mirrors_rtl_and_restores_ltr() {
+        let (w, h) = (1040, 700);
+        let mut buf = vec![0u32; w * h];
+        let mut g = Glyphs::new();
+        let mut gui = GuiState::new();
+        gui.view = SidebarView::Language;
+
+        let en_idx = sex_config::LANGUAGES.iter().position(|&t| t == "en").unwrap() as i32;
+        let ar_idx = sex_config::LANGUAGES.iter().position(|&t| t == "ar").unwrap() as i32;
+        let ja_idx = sex_config::LANGUAGES.iter().position(|&t| t == "ja").unwrap() as i32;
+
+        // 1. English (LTR): sidebar hit sits on the left half.
+        let mut cfg = Config::new();
+        cfg.set(id::LANGUAGE, en_idx).unwrap();
+        let m_en = Model::new(cfg.clone());
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_en);
+        let en_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert!(en_side_x < SIDEBAR_W, "LTR sidebar hit on left: {en_side_x}");
+
+        // 2. Arabic (RTL): sidebar and hits mirror to the right half cleanly.
+        cfg.set(id::LANGUAGE, ar_idx).unwrap();
+        let m_ar = Model::new(cfg.clone());
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_ar);
+        let ar_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert!(ar_side_x > (w as i32) - SIDEBAR_W, "RTL sidebar hit mirrored right: {ar_side_x}");
+
+        // 3. Japanese (LTR): sidebar returns to left half.
+        cfg.set(id::LANGUAGE, ja_idx).unwrap();
+        let m_ja = Model::new(cfg.clone());
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_ja);
+        let ja_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert_eq!(ja_side_x, en_side_x);
+
+        // 4. Back to English.
+        cfg.set(id::LANGUAGE, en_idx).unwrap();
+        let m_en2 = Model::new(cfg);
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_en2);
+        let en2_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert_eq!(en2_side_x, en_side_x);
+        follow_language(0);
     }
 }
