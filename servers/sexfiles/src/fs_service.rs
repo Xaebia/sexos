@@ -1568,9 +1568,20 @@ fn picker(program: Option<usize>, r: w::Request, path: &[u8], data: &mut [u8]) -
             let row = r.offset as usize;
             let Some(pick) = picks.get_mut(row).and_then(|p| p.as_mut()).filter(|p| p.ticket as u64 == r.length && p.answer == Answer::Waiting) else { return (w::NOT_FOUND, 0) };
             if path.is_empty() { pick.answer = Answer::Cancelled; sex_pdx::serial_record!("[files.pick.cancelled] row={}", row); return (w::OK, 0); }
-            // The chosen path: absolute, plain, and one the answering run itself holds.
+            // The chosen path: absolute, non-root, plain, and one the answering run itself holds.
             let abs = if path.first() == Some(&b'@') { &path[1..] } else { path };
-            if abs.first() != Some(&b'/') || abs.split(|c| *c == b'/').any(|p| p == b".." || p == b".") || abs.contains(&b' ') || abs.contains(&0) { return (w::NAME, 0); }
+            if abs.len() <= 1 || abs.first() != Some(&b'/') || abs.split(|c| *c == b'/').any(|p| p == b".." || p == b".") || abs.contains(&b' ') || abs.contains(&0) || abs.contains(&b'@') { return (w::NAME, 0); }
+            // Enforce mode (OpenFile = existing file, PickFolder = existing dir, SaveFile = non-dir).
+            if let State::Ready(fs) = unsafe { &mut *core::ptr::addr_of_mut!(STATE) } {
+                match (pick.mode, fs.open(abs)) {
+                    (w::PICK_OPEN, Ok(st)) if st.kind == Kind::Dir => return (w::IS_DIR, 0),
+                    (w::PICK_OPEN, Err(_)) => return (w::NOT_FOUND, 0),
+                    (w::PICK_FOLDER, Ok(st)) if st.kind != Kind::Dir => return (w::NOT_DIR, 0),
+                    (w::PICK_FOLDER, Err(_)) => return (w::NOT_FOUND, 0),
+                    (w::PICK_SAVE, Ok(st)) if st.kind == Kind::Dir => return (w::IS_DIR, 0),
+                    _ => {}
+                }
+            }
             if let Some(k) = program {
                 let b = bindings[k].unwrap();
                 let mut out = [0u8; w::PATH_BYTES];

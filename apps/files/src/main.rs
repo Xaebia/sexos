@@ -58,6 +58,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 
 const TRASH: &[u8] = b".Trash";
 const INFO: &[u8] = b".Trash/.info";
+const KEY_SPACE: u8 = 0x39;
 
 const ENTER: u8 = 0x1C;
 const BACKSPACE: u8 = 0x0E;
@@ -110,6 +111,8 @@ struct App {
     input: Option<(Input, Vec<u8>)>,
     status: String,
     question: Option<Question>,
+    /// Collar FileChooser Portal request (`OP_FILE_CHOOSER`), answered with `@/` grant metadata.
+    chooser: Option<sex_pdx::file_chooser::ChooserRequest>,
     /// A program asking to use a whole disk raw (Corset): Y allows, N refuses.
     disk_ask: Option<files::disks::Question>,
     /// This run can see questions: it holds the whole filesystem.
@@ -125,6 +128,8 @@ struct App {
     confirm: Option<Confirm>,
     /// In a trash folder: where each entry came from, by row.
     origins: Vec<Option<Vec<u8>>>,
+    /// In a trash folder: structured Trash entries (`.Trash/{files,info}` + Rule 1 legacy `.Trash/.info`).
+    trash_items: Vec<loom_core::trash::TrashListItem>,
     /// The `/media` volume being looked at, while it is there: noticed when it goes.
     watching: Option<Vec<u8>>,
     last_look: u64,
@@ -183,31 +188,109 @@ fn human(bytes: u64) -> String {
     }
 }
 
+struct WindowTrashFs<'a>(&'a mut Window);
+
+fn map_fs_err(err: u8) -> loom_core::trash::TrashError {
+    if err == sex_pdx::fs::NOT_FOUND {
+        loom_core::trash::TrashError::NotFound
+    } else if err == sex_pdx::fs::EXISTS {
+        loom_core::trash::TrashError::AlreadyExists
+    } else if err == sex_pdx::fs::INVALID {
+        loom_core::trash::TrashError::InvalidPath
+    } else {
+        loom_core::trash::TrashError::Io
+    }
+}
+
+impl loom_core::trash::TrashFs for WindowTrashFs<'_> {
+    fn exists(&mut self, path: &[u8]) -> bool {
+        files::stat(self.0, &at(path)).is_ok()
+    }
+    fn stat_size_dir(&mut self, path: &[u8]) -> Result<(u64, bool), loom_core::trash::TrashError> {
+        files::stat(self.0, &at(path))
+            .map(|s| (s.size, s.dir))
+            .map_err(map_fs_err)
+    }
+    fn list(&mut self, dir: &[u8]) -> Result<Vec<loom_core::trash::FsEntry>, loom_core::trash::TrashError> {
+        files::list(self.0, &at(dir))
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|e| loom_core::trash::FsEntry {
+                        name: e.name,
+                        dir: e.dir,
+                        size: e.size,
+                    })
+                    .collect()
+            })
+            .map_err(map_fs_err)
+    }
+    fn mkdir(&mut self, dir: &[u8]) -> Result<(), loom_core::trash::TrashError> {
+        files::mkdir(self.0, &at(dir)).map_err(map_fs_err)
+    }
+    fn read_all(&mut self, path: &[u8], max_bytes: usize) -> Result<Vec<u8>, loom_core::trash::TrashError> {
+        let cap = max_bytes.min(64 * 1024);
+        let mut buf = vec![0u8; cap];
+        let n = files::read(self.0, &at(path), &mut buf).map_err(map_fs_err)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+    fn write_all(&mut self, path: &[u8], data: &[u8]) -> Result<(), loom_core::trash::TrashError> {
+        files::write(self.0, &at(path), data).map(|_| ()).map_err(map_fs_err)
+    }
+    fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), loom_core::trash::TrashError> {
+        files::rename(self.0, &at(from), &at(to)).map_err(map_fs_err)
+    }
+    fn remove(&mut self, path: &[u8]) -> Result<(), loom_core::trash::TrashError> {
+        files::remove(self.0, &at(path)).map_err(map_fs_err)
+    }
+    fn sync(&mut self) -> Result<(), loom_core::trash::TrashError> {
+        files::sync(self.0).map_err(map_fs_err)
+    }
+}
+
 impl App {
     fn load(&mut self, window: &mut Window) {
         self.found = None;
-        match files::list(window, &at(&self.cwd)) {
-            Ok(mut list) => {
-                // A copy still being written (or cut short by a pulled stick) is not a file yet.
-                list.retain(|e| e.name != TRASH && e.name != meta::FILE && !(e.name.first() == Some(&b'.') && e.name.ends_with(b".part")));
-                list.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
-                self.entries = list;
-                gui::arrange(self);
-            }
-            Err(e) => {
-                self.entries.clear();
-                self.status = format!("Can't open {}: {}", shown(&self.cwd), shown(files::message(e)));
-                sex_pdx::serial_record!("[files.app.list.failed] dir={} error={}", shown(&self.cwd), e);
-            }
-        }
         self.origins.clear();
+        self.trash_items.clear();
         if base(&self.cwd) == TRASH {
-            self.entries.retain(|e| e.name != b".info");
-            let info = join(&self.cwd, b".info");
-            for i in 0..self.entries.len() {
-                let note = join(&info, &self.entries[i].name);
-                let mut buf = [0u8; w::PATH_BYTES];
-                self.origins.push(files::read(window, &at(&note), &mut buf).ok().map(|n| buf[..n].to_vec()));
+            let root = disk_root(&self.cwd);
+            let mut fs = WindowTrashFs(window);
+            let mut items = loom_core::trash::list_trash(&mut fs, &root);
+            items.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
+            });
+            self.entries = items
+                .iter()
+                .map(|it| Entry {
+                    name: it.id.clone(),
+                    dir: it.is_dir,
+                    size: it.size,
+                })
+                .collect();
+            self.origins = items
+                .iter()
+                .map(|it| it.info.as_ref().map(|i| i.original_path.clone()))
+                .collect();
+            self.trash_items = items;
+            gui::arrange(self);
+        } else {
+            match files::list(window, &at(&self.cwd)) {
+                Ok(mut list) => {
+                    // A copy still being written (or cut short by a pulled stick) is not a file yet.
+                    list.retain(|e| e.name != TRASH && e.name != meta::FILE && !(e.name.first() == Some(&b'.') && e.name.ends_with(b".part")));
+                    list.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
+                    self.entries = list;
+                    gui::arrange(self);
+                }
+                Err(e) => {
+                    self.entries.clear();
+                    self.status = format!("Can't open {}: {}", shown(&self.cwd), shown(files::message(e)));
+                    sex_pdx::serial_record!("[files.app.list.failed] dir={} error={}", shown(&self.cwd), e);
+                }
             }
         }
         self.all_entries = self.entries.iter().map(|e| Entry { name: e.name.clone(), dir: e.dir, size: e.size }).collect();
@@ -235,20 +318,25 @@ impl App {
         self.top = 0;
         self.quicklook.invalidate();
     }
-    // The text window's Preview pane; the Loom window (`gui`) does not show it yet.
-    #[allow(dead_code)]
     fn refresh_quicklook(&mut self, window: &mut Window) {
         if !self.quicklook.open { return; }
         let Some(e) = self.entries.get(self.cursor) else {
             self.quicklook.invalidate();
             return;
         };
-        let path = join(&self.cwd, &e.name);
+        let path = if base(&self.cwd) == TRASH {
+            self.trash_items
+                .get(self.cursor)
+                .map(|t| t.file_path.clone())
+                .unwrap_or_else(|| join(&self.cwd, &e.name))
+        } else {
+            join(&self.cwd, &e.name)
+        };
         if self.quicklook.matches_path(&path) { return; }
         let preview = if e.dir {
             quicklook::synthesize(&e.name, 0, &[], true)
         } else {
-            let cap = (e.size as usize).min(quicklook::MAX_PREVIEW_BYTES);
+            let cap = (e.size as usize).min(quicklook::MAX_RICH_PREVIEW_BYTES);
             let mut buf = vec![0u8; cap];
             let n = if cap > 0 { files::read(window, &at(&path), &mut buf).unwrap_or(0) } else { 0 };
             buf.truncate(n);
@@ -297,7 +385,13 @@ impl App {
         self.status = format!("{} was pulled out without Ctrl+E Eject: a file being written to it may be cut short. Plug it back in and copy again.", shown(&name));
         true
     }
-    fn selected(&self) -> Option<Vec<u8>> { self.entries.get(self.cursor).map(|e| join(&self.cwd, &e.name)) }
+    fn selected(&self) -> Option<Vec<u8>> {
+        if base(&self.cwd) == TRASH {
+            self.trash_items.get(self.cursor).map(|t| t.file_path.clone())
+        } else {
+            self.entries.get(self.cursor).map(|e| join(&self.cwd, &e.name))
+        }
+    }
     fn select(&mut self, name: &[u8]) { if let Some(i) = self.entries.iter().position(|e| e.name == name) { self.cursor = i; } }
 
     fn render(&mut self, window: &mut Window) {
@@ -516,23 +610,20 @@ impl App {
     fn trash(&mut self, window: &mut Window) {
         let Some(path) = self.selected() else { return };
         let root = disk_root(&path);
-        let (trash, info) = (join(&root, TRASH), join(&root, INFO));
-        let _ = files::mkdir(window, &at(&trash));
-        let _ = files::mkdir(window, &at(&info));
-        let to = self.free_name(window, &trash, base(&path), "trashed");
-        match files::rename(window, &at(&path), &at(&to)) {
-            Ok(()) => {
-                // Where it came from, for Ctrl+R.
-                let note = join(&info, base(&to));
-                let _ = files::write(window, &at(&note), &path);
-                sex_pdx::serial_record!("[files.app.trashed] from={} to={}", shown(&path), shown(&to));
-                self.meta_moved(window, &path, &to);
+        let ts = sex_pdx::get_ticks() / 1000;
+        let moved = {
+            let mut fs = WindowTrashFs(window);
+            loom_core::trash::move_to_trash(&mut fs, &root, &path, ts)
+        };
+        match moved {
+            Ok(entry) => {
+                sex_pdx::serial_record!("[files.app.trashed] from={} to={}", shown(&entry.info.original_path), shown(&entry.file_path));
+                self.meta_moved(window, &entry.info.original_path, &entry.file_path);
                 self.status = format!("Moved {} to the trash. Ctrl+Z puts it back.", shown(base(&path)));
-                self.undo.push(Undo::Trashed { from: path, to, info: note });
-                let _ = files::sync(window);
+                self.undo.push(Undo::Trashed { from: entry.info.original_path, to: entry.file_path, info: entry.info_path });
                 self.load(window);
             }
-            Err(e) => self.status = format!("Couldn't move to the trash: {}.", shown(files::message(e))),
+            Err(e) => self.status = format!("Couldn't move to the trash: {:?}.", e),
         }
     }
     /// Shift+Del: removes the selected item for good, after a second Shift+Del.
@@ -547,8 +638,19 @@ impl App {
         self.confirm = None;
         self.meta_removed(window, &path);
         let mut paths = vec![path.clone()];
-        // A trash entry's note goes with it.
-        if base(&self.cwd) == TRASH { paths.push(join(&join(&self.cwd, b".info"), base(&path))); }
+        // A trash entry's metadata goes with it (`.trashinfo` or legacy `.info`).
+        if base(&self.cwd) == TRASH {
+            if let Some(item) = self.trash_items.get(self.cursor) {
+                let note = if item.legacy {
+                    join(&join(&self.cwd, b".info"), &item.id)
+                } else {
+                    let mut fname = item.id.clone();
+                    fname.extend_from_slice(loom_core::trash::TRASH_INFO_EXT);
+                    join(&join(&self.cwd, loom_core::trash::TRASH_INFO_SUBDIR), &fname)
+                };
+                paths.push(note);
+            }
+        }
         let mut kept = Vec::new();
         for p in paths { if files::stat(window, &at(&p)).is_ok() { kept.push(p); } }
         let job = Job::delete(window, base(&path), &kept);
@@ -565,13 +667,34 @@ impl App {
             return;
         }
         self.confirm = None;
-        let list = files::list(window, &at(&self.cwd)).unwrap_or_default();
-        let paths: Vec<Vec<u8>> = list.iter().map(|e| join(&self.cwd, &e.name)).collect();
         let trash = self.cwd.clone();
         self.meta_removed(window, &trash);
         sex_pdx::serial_record!("[files.app.emptying] dir={} count={}", shown(&self.cwd), self.entries.len());
-        let job = Job::delete(window, b"the trash", &paths);
-        self.start(window, job, None, None);
+        let root = disk_root(&self.cwd);
+        let res = {
+            let mut fs = WindowTrashFs(window);
+            loom_core::trash::empty_trash(&mut fs, &root)
+        };
+        match res {
+            Ok(receipt) => {
+                sex_pdx::serial_record!(
+                    "[files.app.emptied] items={} files={} bytes={}",
+                    receipt.items_removed,
+                    receipt.files_removed,
+                    receipt.bytes_reclaimed
+                );
+                self.status = format!(
+                    "Emptied Trash: {} item{}, {} reclaimed.",
+                    receipt.items_removed,
+                    if receipt.items_removed == 1 { "" } else { "s" },
+                    human(receipt.bytes_reclaimed)
+                );
+                self.load(window);
+            }
+            Err(e) => {
+                self.status = format!("Couldn't empty the Trash: {:?}.", e);
+            }
+        }
     }
     /// Ctrl+I: size, and the SHA-256 checksum read through in the background.
     fn info(&mut self, window: &mut Window) {
@@ -593,23 +716,34 @@ impl App {
     }
     /// Puts the selected item of a trash folder back where it was.
     fn restore(&mut self, window: &mut Window) {
-        let Some(path) = self.selected() else { return };
         if base(&self.cwd) != TRASH { self.status = "Open the Trash in the sidebar; Ctrl+R there puts the item back.".into(); return; }
-        let note = join(&join(&self.cwd, b".info"), base(&path));
-        let mut buf = [0u8; w::PATH_BYTES];
-        let Ok(n) = files::read(window, &at(&note), &mut buf) else { self.status = "Where this came from isn't known.".into(); return };
-        let back = buf[..n].to_vec();
-        match files::rename(window, &at(&path), &at(&back)) {
-            Ok(()) => {
-                let _ = files::remove(window, &at(&note));
-                self.meta_moved(window, &path, &back);
-                sex_pdx::serial_record!("[files.app.restored] from={} to={}", shown(&path), shown(&back));
-                self.status = format!("Restored {}.", shown(&back));
-                self.undo.push(Undo::Moved { from: path, to: back });
-                let _ = files::sync(window);
+        let Some(item) = self.trash_items.get(self.cursor).cloned() else { return };
+        let root = disk_root(&self.cwd);
+        let res = {
+            let mut fs = WindowTrashFs(window);
+            loom_core::trash::restore_from_trash(&mut fs, &root, &item.id, item.legacy)
+        };
+        match res {
+            Ok(restored) => {
+                self.meta_moved(window, &restored.from_trash, &restored.restored_to);
+                sex_pdx::serial_record!(
+                    "[files.app.restored] from={} to={} renamed={}",
+                    shown(&restored.from_trash),
+                    shown(&restored.restored_to),
+                    restored.conflict_renamed as u8
+                );
+                self.status = if restored.conflict_renamed {
+                    format!("Restored with conflict rename to {}.", shown(&restored.restored_to))
+                } else {
+                    format!("Restored {}.", shown(&restored.restored_to))
+                };
+                self.undo.push(Undo::Moved { from: restored.from_trash, to: restored.restored_to });
                 self.load(window);
             }
-            Err(e) => self.status = format!("Couldn't restore: {}.", shown(files::message(e))),
+            Err(loom_core::trash::TrashError::InvalidMetadata | loom_core::trash::TrashError::NotFound) => {
+                self.status = "Where this came from isn't known.".into();
+            }
+            Err(e) => self.status = format!("Couldn't restore: {:?}.", e),
         }
     }
     fn undo(&mut self, window: &mut Window) {
@@ -759,8 +893,24 @@ impl App {
         }
         let _ = files::sync(window);
     }
-    /// Answers the waiting question with one path, or no.
+    /// Answers the waiting question (files::Question or Collar FileChooser portal) with one path, or no.
     fn answer(&mut self, window: &mut Window, path: Option<Vec<u8>>) {
+        if let Some(req) = self.chooser.take() {
+            let token = path.as_ref().map(|p| at(p));
+            let ok = files::reply_chooser(&req, token.as_deref());
+            sex_pdx::serial_record!(
+                "[files.app.chooser.answered] seq={} caller={} path={} ok={}",
+                req.sequence,
+                req.caller_pd,
+                path.as_deref().map(shown).unwrap_or("-"),
+                ok as u8
+            );
+            self.status = match &path {
+                Some(p) => format!("Granted {} via portal.", shown(p)),
+                None => "Portal cancelled.".into(),
+            };
+            return;
+        }
         let Some(q) = self.question.take() else { return };
         let token = path.as_ref().map(|p| at(p));
         match files::answer(window, &q, token.as_deref()) {
@@ -775,7 +925,17 @@ impl App {
     }
     fn poll_questions(&mut self, window: &mut Window) -> bool {
         let disk = self.poll_disk_asks(window);
-        if !self.portal || self.question.is_some() { return disk; }
+        if self.chooser.is_none() && self.question.is_none() {
+            if let Some(req) = files::take_chooser_request() {
+                sex_pdx::serial_record!("[files.app.chooser] caller={} seq={} mode={:?}", req.caller_pd, req.sequence, req.mode);
+                if req.mode == sex_pdx::file_chooser::ChooserMode::SaveFile {
+                    self.input = Some((Input::SaveAs, req.suggested_name().to_vec()));
+                }
+                self.chooser = Some(req);
+                return true;
+            }
+        }
+        if !self.portal || self.question.is_some() || self.chooser.is_some() { return disk; }
         match files::questions(window) {
             Ok(mut qs) if !qs.is_empty() => {
                 let q = qs.remove(0);
@@ -832,7 +992,9 @@ impl App {
                 ENTER => self.finish_input(window),
                 ESC => {
                     // Esc on a program's Save As sheet is Cancel, as in any file dialog.
-                    let save = matches!(self.input, Some((Input::SaveAs, _))) && matches!(self.question.as_ref().map(|q| q.mode), Some(Pick::Save));
+                    let save = matches!(self.input, Some((Input::SaveAs, _)))
+                        && (matches!(self.question.as_ref().map(|q| q.mode), Some(Pick::Save))
+                            || matches!(self.chooser.as_ref().map(|c| c.mode), Some(sex_pdx::file_chooser::ChooserMode::SaveFile)));
                     self.input = None;
                     if save { self.answer(window, None); }
                 }
@@ -855,7 +1017,11 @@ impl App {
                         }
                         let path = join(&self.cwd, &e.name);
                         if e.dir { self.go(window, path); }
-                        else if matches!(self.question.as_ref().map(|q| q.mode), Some(Pick::Open)) { self.answer(window, Some(path)); }
+                        else if matches!(self.question.as_ref().map(|q| q.mode), Some(Pick::Open))
+                            || matches!(self.chooser.as_ref().map(|c| c.mode), Some(sex_pdx::file_chooser::ChooserMode::OpenFile | sex_pdx::file_chooser::ChooserMode::OpenMultiple))
+                        {
+                            self.answer(window, Some(path));
+                        }
                         else { let name = e.name.clone(); self.open_file(&name, &path); }
                     }
                 }
@@ -926,9 +1092,11 @@ impl App {
                 }
                 KEY_H => { let r = self.root.clone(); self.go(window, r); }
                 KEY_D => self.go(window, w::MEDIA.to_vec()),
-                KEY_S => match self.question.as_ref().map(|q| q.mode) {
-                    Some(Pick::Save) => self.input = Some((Input::SaveAs, self.question.as_ref().unwrap().suggestion.clone())),
-                    Some(Pick::Folder) => { let c = self.cwd.clone(); self.answer(window, Some(c)); }
+                KEY_S => match (self.question.as_ref().map(|q| q.mode), self.chooser.as_ref().map(|c| c.mode)) {
+                    (Some(Pick::Save), _) => self.input = Some((Input::SaveAs, self.question.as_ref().unwrap().suggestion.clone())),
+                    (Some(Pick::Folder), _) => { let c = self.cwd.clone(); self.answer(window, Some(c)); }
+                    (_, Some(sex_pdx::file_chooser::ChooserMode::SaveFile)) => self.input = Some((Input::SaveAs, self.chooser.as_ref().unwrap().suggested_name().to_vec())),
+                    (_, Some(sex_pdx::file_chooser::ChooserMode::PickFolder)) => { let c = self.cwd.clone(); self.answer(window, Some(c)); }
                     _ => {}
                 },
                 _ => {}
@@ -942,6 +1110,12 @@ impl App {
             (_, Some(Nav::End)) => self.cursor = self.entries.len().saturating_sub(1),
             (_, Some(Nav::Delete)) if key.shift => self.delete_forever(window),
             (_, Some(Nav::Delete)) => self.trash(window),
+            (KEY_SPACE, _) => {
+                self.gui.preview = !self.gui.preview;
+                self.quicklook.open = self.gui.preview;
+                self.quicklook.invalidate();
+                self.gui.save_look(window);
+            }
             (ENTER, _) => {
                 let Some(e) = self.entries.get(self.cursor) else { return };
                 let path = join(&self.cwd, &e.name);
@@ -954,7 +1128,11 @@ impl App {
                     return;
                 }
                 if e.dir { self.go(window, path); }
-                else if matches!(self.question.as_ref().map(|q| q.mode), Some(Pick::Open)) { self.answer(window, Some(path)); }
+                else if matches!(self.question.as_ref().map(|q| q.mode), Some(Pick::Open))
+                    || matches!(self.chooser.as_ref().map(|c| c.mode), Some(sex_pdx::file_chooser::ChooserMode::OpenFile | sex_pdx::file_chooser::ChooserMode::OpenMultiple))
+                {
+                    self.answer(window, Some(path));
+                }
                 else { let name = e.name.clone(); self.open_file(&name, &path); }
             }
             (BACKSPACE, _) => {
@@ -966,7 +1144,7 @@ impl App {
                     self.select(&here);
                 }
             }
-            (ESC, _) => if self.found.is_some() { self.load(window); } else if self.question.is_some() && !confirming { self.answer(window, None); },
+            (ESC, _) => if self.found.is_some() { self.load(window); } else if (self.question.is_some() || self.chooser.is_some()) && !confirming { self.answer(window, None); },
             (F2, _) => if let Some(p) = self.selected() { let name = base(&p).to_vec(); self.input = Some((Input::Rename(p), name)); },
             (F5, _) => self.load(window),
             _ => {}
@@ -1000,8 +1178,8 @@ pub extern "C" fn _start() -> ! {
         loop { if let Event::Close = window.next() { window.close() } }
     };
     let portal = root == b"/";
-    let mut app = App { cwd: root.clone(), root, entries: Vec::new(), cursor: 0, top: 0, clip: None, undo: Vec::new(), input: None, status: String::new(), question: None, disk_ask: None, portal,
-                        job: None, job_undo: None, job_select: None, last_drawn: 0, last_pct: 0, confirm: None, origins: Vec::new(), watching: None, last_look: 0, index: Index::new(), search: None, crawl: None, found: None, thumbs: Thumbs::new(), showing_pixels: false, loom: loom::Loom::new(), opening: None, gui: gui::Gui::new(), all_entries: Vec::new(), filter: search::LiveFilter::new(), quicklook: quicklook::QuickLookState::new() };
+    let mut app = App { cwd: root.clone(), root, entries: Vec::new(), cursor: 0, top: 0, clip: None, undo: Vec::new(), input: None, status: String::new(), question: None, chooser: None, disk_ask: None, portal,
+                        job: None, job_undo: None, job_select: None, last_drawn: 0, last_pct: 0, confirm: None, origins: Vec::new(), trash_items: Vec::new(), watching: None, last_look: 0, index: Index::new(), search: None, crawl: None, found: None, thumbs: Thumbs::new(), showing_pixels: false, loom: loom::Loom::new(), opening: None, gui: gui::Gui::new(), all_entries: Vec::new(), filter: search::LiveFilter::new(), quicklook: quicklook::QuickLookState::new() };
     // Dolphin's keys: F2, F5, F9, F10 and Tab come here rather than to the desktop.
     let _ = window.want_keys(sex_pdx::app_key::FUNCTION_KEYS);
     app.gui.load_look(&mut window);

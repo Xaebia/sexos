@@ -1,0 +1,28 @@
+# Megawave 5 Lane N6: Loom Open/Save portal, multi-format QuickLook previews,
+# transactional Trash & Restore, fast content search, USB MSC + SDHCI external
+# storage & safe-eject, and large copy verification.
+name = "mw5-n6-files-loom"
+about = "Loom file manager, Open/Save portal, previews, Trash, content search, USB/SDHCI mounts & safe-eject"
+proof = "P3"
+
+[[step]]
+send = "hw drive"
+wait = 6
+expect = ['\[sexdrive\.boot\.storage\] nvme=\d ahci=\d virtio=\d sd=\d']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run loom"
+wait = 10
+expect = ['\[files\.app\.ready\] target=\d+ task=\d+ root=/ portal=1']
+forbid = ['\[files\.app\.fatal\]', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw media"
+wait = 6
+forbid = ['\[files\.media\.usb\.refused\]', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

@@ -510,6 +510,17 @@ impl Window {
         if m.type_id == sex_pdx::program_tray::OP_TRAY_EVENT { tray::receive(m); return None; }
         // Voyeur's questions wait for `search::asked` and `search::activated`.
         if sex_pdx::search::shell_opcode(m.type_id) { search::receive(m); return None; }
+        // Collar FileChooser Portal messages for Loom (`OP_FILE_CHOOSER*`).
+        if matches!(
+            m.type_id,
+            sex_pdx::file_chooser::OP_FILE_CHOOSER
+                | sex_pdx::file_chooser::OP_FILE_CHOOSER_DATA
+                | sex_pdx::file_chooser::OP_FILE_CHOOSER_CANCEL
+                | sex_pdx::file_chooser::OP_FILE_CHOOSER_REPLY
+        ) {
+            files::portal_receive(m);
+            return None;
+        }
         if let Some(on) = sex_pdx::a11y::decode_state(m.type_id, m.arg0, m.arg1) { a11y::told(on); return None; }
         if let Some(kind) = lifecycle::close_request(m.type_id, m.caller_pd, [m.arg0, m.arg1, m.arg2], self.target, self.task) {
             doc::note_close(kind);
@@ -2321,6 +2332,114 @@ pub mod files {
     /// Answers a question with `path` (`@/...`), or cancels it with `None`.
     pub fn answer(window: &mut Window, q: &Question, path: Option<&[u8]>) -> Result<(), Error> {
         request(window, w::ANSWER, path.unwrap_or(b""), q.row as u64, q.ticket as u64).map(|_| ())
+    }
+
+    static mut PORTAL_CHOOSER: Option<sex_pdx::file_chooser::ChooserRequest> = None;
+    static mut PORTAL_ASM: sex_pdx::file_chooser::PathChunkAssembler = sex_pdx::file_chooser::PathChunkAssembler::EMPTY;
+    static mut PORTAL_REPLY: Option<(u32, sex_pdx::file_chooser::ChooserStatus, alloc::vec::Vec<u8>)> = None;
+
+    pub(super) fn portal_receive(m: &sex_pdx::PdxMessage) {
+        use sex_pdx::file_chooser::{
+            ChooserReply, ChooserRequest, ChooserStatus, OP_FILE_CHOOSER, OP_FILE_CHOOSER_CANCEL,
+            OP_FILE_CHOOSER_DATA, OP_FILE_CHOOSER_REPLY,
+        };
+        unsafe {
+            match m.type_id {
+                OP_FILE_CHOOSER => {
+                    if let Some((seq, mode, ro, _fcnt, slen, caller_pd)) =
+                        ChooserRequest::decode_open([m.arg0, m.arg1, m.arg2])
+                    {
+                        if let Some(mut req) = ChooserRequest::new(seq, caller_pd, mode)
+                            .and_then(|r| r.with_read_only(ro))
+                        {
+                            if slen > 0 && PORTAL_ASM.sequence == seq && PORTAL_ASM.total_len > 0 {
+                                let n = (PORTAL_ASM.total_len as usize).min(PORTAL_ASM.buf.len());
+                                if let Some(updated) = req.with_suggested_name(&PORTAL_ASM.buf[..n]) {
+                                    req = updated;
+                                }
+                            }
+                            PORTAL_CHOOSER = Some(req);
+                        }
+                    }
+                }
+                OP_FILE_CHOOSER_DATA => {
+                    let _ = PORTAL_ASM.push([m.arg0, m.arg1, m.arg2]);
+                }
+                OP_FILE_CHOOSER_CANCEL => {
+                    let seq = m.arg0 as u32;
+                    if PORTAL_CHOOSER.is_some_and(|r| r.sequence == seq) {
+                        PORTAL_CHOOSER = None;
+                    }
+                }
+                OP_FILE_CHOOSER_REPLY => {
+                    if let Some((seq, _mode, status, _cnt, _pd, _epoch)) =
+                        ChooserReply::decode_summary([m.arg0, m.arg1, m.arg2])
+                    {
+                        let path = if status == ChooserStatus::Granted
+                            && PORTAL_ASM.sequence == seq
+                            && PORTAL_ASM.total_len > 0
+                        {
+                            let n = (PORTAL_ASM.total_len as usize).min(PORTAL_ASM.buf.len());
+                            PORTAL_ASM.buf[..n].to_vec()
+                        } else {
+                            alloc::vec::Vec::new()
+                        };
+                        PORTAL_REPLY = Some((seq, status, path));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Pending Collar FileChooser request delivered to Loom via Shell (`OP_FILE_CHOOSER`).
+    pub fn take_chooser_request() -> Option<sex_pdx::file_chooser::ChooserRequest> {
+        unsafe { PORTAL_CHOOSER.take() }
+    }
+
+    /// Takes a completed Collar FileChooser reply (`OP_FILE_CHOOSER_REPLY`) for client windows.
+    pub fn take_chooser_reply() -> Option<(u32, sex_pdx::file_chooser::ChooserStatus, alloc::vec::Vec<u8>)> {
+        unsafe { PORTAL_REPLY.take() }
+    }
+
+    /// Sends Loom's decision for a [`ChooserRequest`] back to Shell.
+    pub fn reply_chooser(
+        req: &sex_pdx::file_chooser::ChooserRequest,
+        granted_path: Option<&[u8]>,
+    ) -> bool {
+        use sex_pdx::file_chooser::{
+            pack_data_chunk, ChooserMode, ChooserReply, ChooserStatus, CollarGrantToken,
+            OP_FILE_CHOOSER_DATA, OP_FILE_CHOOSER_REPLY,
+        };
+        let reply = if let Some(path) = granted_path {
+            let is_dir = matches!(req.mode, ChooserMode::PickFolder);
+            let Some(grant) = CollarGrantToken::new(path, req.sequence as u64, !req.read_only_grant, is_dir) else {
+                return false;
+            };
+            let tok = grant.as_bytes();
+            let total = tok.len() as u16;
+            for (idx, chunk) in tok.chunks(16).enumerate() {
+                let d = pack_data_chunk(req.sequence, idx as u8, total, chunk);
+                let _ = sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_DATA, d[0], d[1], d[2]);
+            }
+            let Some(r) = ChooserReply::granted(req, 1, &[grant]) else {
+                return false;
+            };
+            r
+        } else {
+            let Some(r) = ChooserReply::non_grant(
+                req.sequence,
+                req.caller_pd,
+                req.mode,
+                ChooserStatus::Cancelled,
+                1,
+            ) else {
+                return false;
+            };
+            r
+        };
+        let w = reply.wire_summary();
+        sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_REPLY, w[0], w[1], w[2]).is_ok()
     }
 
     /// Raw removable disks (`sex_pdx::disks`), for a program that reshapes them. The first

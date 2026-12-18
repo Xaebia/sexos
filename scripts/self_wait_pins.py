@@ -24,6 +24,7 @@ PINS = (
     ('timed', 'servers/sexusb/src/main.rs', 'c4476541640d90aba7cc9de5f17d8219f94c7d10eff2e8def5f7581366dadf4a'),  # Switched FIDO/fingerprint/TBT dispatch to 0x348..0x34B with fido_caller_allowed; wait loop unchanged, 2026-12-18
 
     ('timed', 'apps/spindle/src/main.rs', 'be27123cc81e91f243bb183c217704fa23b3db889aab3cf411520ea7f3d27799'),  # Added fido, fp, and monitors shell commands; timer-wait loop unchanged, 2026-12-18
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:0c4a112b2c09de243dd5bb065d4000f782fc095ab05e26539b59e9a69693aaa5'),  # add BLOCK_SD_STATUS..EJECT opcodes; wait/yield/listen unchanged, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
