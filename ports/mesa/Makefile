@@ -20,6 +20,8 @@ check:
 	$(OUT)/test_cache
 	$(CC) $(CFLAGS) winsys/test_swapchain.c winsys/sexos_nvk_swapchain.c -o $(OUT)/test_swapchain
 	$(OUT)/test_swapchain
+	$(CC) $(CFLAGS) winsys/test_wsi.c winsys/sexos_nvk_wsi.c winsys/sexos_nvk_swapchain.c -o $(OUT)/test_wsi
+	$(OUT)/test_wsi
 .PHONY: check
 
 # The NVKMD back end against Mesa's real headers and a model GPU service.
