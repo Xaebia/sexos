@@ -29,11 +29,14 @@ extern crate std;
 
 pub mod cell;
 pub mod clap;
+pub mod launch_args;
 pub mod nt;
 pub mod pe;
 pub mod process;
 pub mod win32;
+pub mod window;
 pub mod wine;
+pub mod winevulkan;
 
 /// The CW1 test program (`test/hello.c`, built by `test/build.sh`): a real 64-bit
 /// Windows console program that prints, checks its TEB/PEB, allocates memory and
