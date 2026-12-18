@@ -4,7 +4,7 @@
 //! input must take it through the callbacks its Rust host gives it.
 use crate::format::{self, Args, CBuf, Sink};
 use crate::{c_char, c_int, c_void, set_errno, ENOENT};
-use crate::va::VaList;
+use core::ffi::VaList;
 use core::ptr::null_mut;
 
 /// An opaque C stream. Only the two log streams exist.
@@ -69,20 +69,20 @@ pub unsafe extern "C" fn vasprintf(out: *mut *mut c_char, fmt: *const c_char, mu
     n.min(c_int::MAX as usize) as c_int
 }
 
-variadic! { 3; any(target_os = "none", target_os = "hermit");
-pub unsafe extern "C" fn snprintf(buf: *mut c_char, cap: usize, fmt: *const c_char; ap) -> c_int {
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn snprintf(buf: *mut c_char, cap: usize, fmt: *const c_char, ap: ...) -> c_int {
     unsafe { vsnprintf(buf, cap, fmt, ap) }
-} }
+}
 
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn vsprintf(buf: *mut c_char, fmt: *const c_char, ap: VaList) -> c_int {
     unsafe { vsnprintf(buf, usize::MAX, fmt, ap) }
 }
 
-variadic! { 2; any(target_os = "none", target_os = "hermit");
-pub unsafe extern "C" fn sprintf(buf: *mut c_char, fmt: *const c_char; ap) -> c_int {
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn sprintf(buf: *mut c_char, fmt: *const c_char, ap: ...) -> c_int {
     unsafe { vsnprintf(buf, usize::MAX, fmt, ap) }
-} }
+}
 
 /// Collects a log line and hands complete lines to the program's log.
 struct Line {
@@ -119,20 +119,20 @@ pub unsafe extern "C" fn vfprintf(stream: *mut FILE, fmt: *const c_char, mut ap:
     n as c_int
 }
 
-variadic! { 2; target_os = "none";
-pub unsafe extern "C" fn fprintf(stream: *mut FILE, fmt: *const c_char; ap) -> c_int {
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn fprintf(stream: *mut FILE, fmt: *const c_char, ap: ...) -> c_int {
     unsafe { vfprintf(stream, fmt, ap) }
-} }
+}
 
 #[cfg_attr(target_os = "none", no_mangle)]
 pub unsafe extern "C" fn vprintf(fmt: *const c_char, ap: VaList) -> c_int {
     unsafe { vfprintf(stdout, fmt, ap) }
 }
 
-variadic! { 1; target_os = "none";
-pub unsafe extern "C" fn printf(fmt: *const c_char; ap) -> c_int {
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn printf(fmt: *const c_char, ap: ...) -> c_int {
     unsafe { vfprintf(stdout, fmt, ap) }
-} }
+}
 
 #[cfg_attr(target_os = "none", no_mangle)]
 pub unsafe extern "C" fn fputs(s: *const c_char, _stream: *mut FILE) -> c_int {
@@ -241,11 +241,11 @@ pub unsafe extern "C" fn rename(_from: *const c_char, _to: *const c_char) -> c_i
     -1
 }
 
-variadic! { 2; target_os = "none";
 /// No stream can be read here: end of input before any field.
-pub unsafe extern "C" fn fscanf(_stream: *mut FILE, _fmt: *const c_char; _ap) -> c_int {
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn fscanf(_stream: *mut FILE, _fmt: *const c_char, _ap: ...) -> c_int {
     -1
-} }
+}
 
 /// `sscanf` for the few numeric patterns C libraries parse with it: `%d %i %u %x
 /// %ld %lld %lu %llu %f %lf %s %c %n` and literal text. Returns fields assigned.
@@ -257,10 +257,10 @@ pub unsafe extern "C" fn vsscanf(input: *const c_char, fmt: *const c_char, mut a
     scan(s, f, &mut out)
 }
 
-variadic! { 2; any(target_os = "none", target_os = "hermit");
-pub unsafe extern "C" fn sscanf(input: *const c_char, fmt: *const c_char; ap) -> c_int {
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn sscanf(input: *const c_char, fmt: *const c_char, ap: ...) -> c_int {
     unsafe { vsscanf(input, fmt, ap) }
-} }
+}
 
 /// Where `scan` stores what it read.
 pub trait Store {

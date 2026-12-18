@@ -102,8 +102,6 @@ PINS = (
 
     ('observer', 'kernel/src/app_resources.rs', 'b3a941875178f967d8ab638117394d9208ce453246106a49b9f21db8446f9850'),  # watches(holder, client): a read of the watch table under the program table lock (no observer change; GPU memory loan), 2026-12-06, 2026-12-06
     ('timed', 'kernel/src/init.rs', 'fn-v1:d84f13ac54760bebbe8a0cc21f7d8242e0cc4b1b9fc71738903fff9fdb51a9c6'),  # GPU service joins boot routes (Files firmware read) and gets a service arena; no wait change, 2026-12-10
-    ('observer', 'kernel/src/crash_log.rs', 'b0ce70258de17deee7621ffaab22043ba868e15ccf4fc86e913ca17073e56eae'),  # boot id reads RDRAND through asm instead of the intrinsic; same instruction, same CPUID guard, no wait or wake changed, 2026-12-18
-
     ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:d51a2850b21e23655598c70aac239b3a6db6868c6e21fa73a9f71c6307d9ad1e'),  # x17 rollup: #1306 proof switch removal deletes yield spins from proof-only code; live observer path unchanged, 2026-12-17
 
     ('timed', 'servers/sexnet/src/main.rs', 'f86928ea80829d09493729fad56d317ee4fd2dd94f2c81a46ec2ed73ede16a23'),  # x17 rollup: #1293 proof-profile removal; live wait loop unchanged, 2026-12-17

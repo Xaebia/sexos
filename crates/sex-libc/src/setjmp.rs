@@ -53,21 +53,21 @@ mod x86_64 {
     #[unsafe(naked)]
     #[no_mangle]
     pub unsafe extern "C" fn _setjmp(_env: *mut c_void) -> c_int {
-        core::arch::naked_asm!("jmp setjmp");
+        core::arch::naked_asm!("jmp {f}", f = sym setjmp);
     }
     #[unsafe(naked)]
     #[no_mangle]
     pub unsafe extern "C" fn sigsetjmp(_env: *mut c_void, _save: c_int) -> c_int {
-        core::arch::naked_asm!("jmp setjmp");
+        core::arch::naked_asm!("jmp {f}", f = sym setjmp);
     }
     #[unsafe(naked)]
     #[no_mangle]
     pub unsafe extern "C" fn _longjmp(_env: *mut c_void, _value: c_int) -> ! {
-        core::arch::naked_asm!("jmp longjmp");
+        core::arch::naked_asm!("jmp {f}", f = sym longjmp);
     }
     #[unsafe(naked)]
     #[no_mangle]
     pub unsafe extern "C" fn siglongjmp(_env: *mut c_void, _value: c_int) -> ! {
-        core::arch::naked_asm!("jmp longjmp");
+        core::arch::naked_asm!("jmp {f}", f = sym longjmp);
     }
 }

@@ -34,16 +34,12 @@ pub struct Thread {
     /// The worker's stack (lowest address, bytes); (0, 0) for the main task.
     stack: (usize, usize),
     detached: bool,
-    /// `errno` of this thread where there is no ELF thread-local storage (lib.rs).
-    #[cfg(not(target_os = "hermit"))]
-    #[allow(dead_code)]
-    pub(crate) errno: c_int,
     values: [*mut c_void; KEYS],
 }
 pub type pthread_t = *mut Thread;
 type Start = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 
-static mut MAIN: Thread = Thread { id: 1, result: core::ptr::null_mut(), handle: None, stack: (0, 0), detached: false, #[cfg(not(target_os = "hermit"))] errno: 0, values: [core::ptr::null_mut(); KEYS] };
+static mut MAIN: Thread = Thread { id: 1, result: core::ptr::null_mut(), handle: None, stack: (0, 0), detached: false, values: [core::ptr::null_mut(); KEYS] };
 static NEXT_ID: AtomicU32 = AtomicU32::new(2);
 /// The control-block word holding the calling worker's `Thread`.
 const SELF_SLOT: usize = 1;
@@ -60,22 +56,6 @@ pub type pthread_key_t = c_uint;
 pub(crate) fn atom(word: &u32) -> &AtomicU32 { unsafe { &*(word as *const u32 as *const AtomicU32) } }
 pub(crate) fn wait(word: &AtomicU32, expected: u32) { t::wait(word.as_ptr(), expected); }
 pub(crate) fn wake(word: &AtomicU32, count: u64) { t::wake(word.as_ptr(), count); }
-
-/// A thread's stack: its lowest address and its size. A worker's is what it was started
-/// with. The main task's comes from the program's start on the std target
-/// (`sys_sexos_main_stack`); elsewhere it is not known (None).
-pub(crate) fn stack_of(th: pthread_t) -> Option<(usize, usize)> {
-    if th.is_null() { return None; }
-    let (low, bytes) = unsafe { (*th).stack };
-    if bytes != 0 { return Some((low, bytes)); }
-    #[cfg(all(not(test), target_os = "hermit"))]
-    if th == core::ptr::addr_of_mut!(MAIN) {
-        extern "C" { fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize) -> i32; }
-        let (mut low, mut bytes) = (0usize, 0usize);
-        if unsafe { sys_sexos_main_stack(&mut low, &mut bytes) } == 0 { return Some((low, bytes)); }
-    }
-    None
-}
 
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub extern "C" fn pthread_self() -> pthread_t {
@@ -107,7 +87,7 @@ pub unsafe extern "C" fn pthread_create(out: *mut pthread_t, attr: *const pthrea
     reap();
     let (stack, detached) = if attr.is_null() { (0, false) } else { unsafe { ((*attr).words[0] as usize, (*attr).words[1] != 0) } };
     let stack = if stack == 0 { thread::STACK_BYTES } else { stack };
-    let th = Box::into_raw(Box::new(Thread { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), result: core::ptr::null_mut(), handle: None, stack: (0, 0), detached, #[cfg(not(target_os = "hermit"))] errno: 0, values: [core::ptr::null_mut(); KEYS] }));
+    let th = Box::into_raw(Box::new(Thread { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), result: core::ptr::null_mut(), handle: None, stack: (0, 0), detached, values: [core::ptr::null_mut(); KEYS] }));
     let job = Job(th, start, arg);
     let spawned = thread::spawn_with_stack(stack, move || {
         let job = job;
@@ -193,7 +173,8 @@ pub unsafe extern "C" fn pthread_timedjoin_np(th: pthread_t, result: *mut *mut c
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn pthread_getattr_np(th: pthread_t, a: *mut pthread_attr_t) -> c_int {
     if th.is_null() { return crate::EINVAL; }
-    let Some((low, bytes)) = stack_of(th) else { return crate::ENOSYS };
+    let (low, bytes) = unsafe { (*th).stack };
+    if bytes == 0 { return crate::ENOSYS; }
     unsafe {
         (*a).words = [0; 7];
         (*a).words[0] = bytes as u64;

@@ -70,33 +70,6 @@ accepts (see 1). Nothing here was run on SexOS yet unless it says so.
     yet supported by Cranelift". It stays a prebuilt part of the staged sysroot
     until a native LLVM backend exists.
 
-## Sweep: every Rust stage of the image with this compiler's backend
-
-Measured on Linux, 2026-12-18 12:00Z: each of the 121 `cargo_manifest` stages of
-`sexos_build_spec.toml` built with its own target, flags and `-Z build-std`, plus
-`-Zcodegen-backend=cranelift` (the only backend the compiler on SexOS has). Under
-30 minutes on 4 cores for all of them.
-
-| Result | Stages | Cause |
-| --- | --- | --- |
-| build and link | 99 | all 23 services, 49 of 60 no-std programs, 27 of 38 std programs |
-| fail | 17 | `crates/sex-libc`: 7 `sym` operands (setjmp.rs 56-71, wide.rs 131/134, locale.rs 119) and about 25 variadic definitions (`printf` family, `open`, `fcntl`, `ioctl`, `syscall`, `err`/`warn`) |
-| fail | 3 | link: git wants `malloc`/`free` (zlib_rs's C-allocator entry), pdf and gestalt want `nearbyint`/`nearbyintf` (pxfm). LLVM drops that unused code; Cranelift keeps it |
-| fail | 2 | build scripts that need the C compiler of the SexOS sysroot, which this machine lacked (blake3 in sexgate, ring in assuit); not a compiler limit. Moan, one of the 17, also wants a prebuilt FFmpeg |
-
-Update 13:00Z: the 17 are closed (ledger 2026-12-18-c-library-builds-with-the-compiler-on-sexos.md): with `sex_plain_va`, which the crate's build script sets on SexOS, 115 of 121 build and link.
-
-So with gap 1 closed, 99 stages built on SexOS as they were. The 17 need one of: the
-few dozen C entry points of sex-libc prebuilt in the staged sysroot (and left out of
-the crate when it is built on SexOS), or variadic entry points written as assembly
-that hand a `va_list` to the Rust bodies. That choice belongs to the C library lane.
-The 3 link failures go away when the runtime in the sysroot answers those four names.
-The kernel (`cargo_pkg`) is gap 2.
-
-Packing: `cargo vendor` cannot pack the tree (one package name and version from two
-git revisions); `scripts/selfbuild/vendor_tree.py` keeps each source in its own folder
-(1,131 packages, 1.3 GB, of which 0.45 GB are Windows-only packages never compiled).
-
 ## Order proposed
 
 1, 6 and 7 are this lane's and come first: with them the services and programs

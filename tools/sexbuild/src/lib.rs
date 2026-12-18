@@ -19,7 +19,6 @@ pub mod parity;
 pub mod pipeline_guard;
 pub mod receipts;
 pub mod sha256;
-pub mod stages;
 pub mod std_overlay;
 pub mod tar;
 pub mod toml;

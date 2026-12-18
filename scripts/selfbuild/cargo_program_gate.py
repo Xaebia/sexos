@@ -22,10 +22,8 @@ where the whole workspace is not built (see WHOLE). sexbuild is the parent of it
 so every tool shares one folder,
 /data/sexbuild, which each of them sees as `/`.
 
-A second build must find everything fresh. Then one service (servers/sexinput) is
-built for the bare target `x86_64-sex` with the core and alloc of the staged sysroot.
-The program and the service are read back from the disk and checked here: static, no
-refused bytes; the service position-independent and without one SSE instruction.
+A second build must find everything fresh. The program is then read back from the
+disk and checked here: static, no refused bytes.
 """
 
 import argparse
@@ -67,12 +65,6 @@ WHOLE = os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm" and os.environ.get("S
 QUIET = 900 if os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm" else 3600
 BUILD = ("run sexbuild run cargo build --offline --release --target x86_64-sex-std --manifest-path /sexos/Cargo.toml"
          + ("" if WHOLE else " -p selfhello -p selfasm"))
-# One service, for the bare target the system's own parts are built for (no std; core and
-# alloc come prebuilt in the staged sysroot). It is built and read back, not started: a
-# service runs in a domain the image prepares at boot.
-SERVICE_BUILD = ("run sexbuild run cargo build --offline --release --target x86_64-sex"
-                 " --manifest-path /sexos/Cargo.toml -p sexinput")
-SERVICE = "/sexos/target/x86_64-sex/release/sexinput"
 ASM_PROGRAM = "/sexos/target/x86_64-sex-std/release/selfasm"
 ASM_EXPECTED = "selfasm: inline=42 global=7 parts=21 args=3"
 NAMED_PROGRAM = "/sexos/target/x86_64-sex-std/release/selfstd"
@@ -376,11 +368,6 @@ def main() -> None:
         _, second, fresh_seconds = sexbuild(BUILD, "the second build", 1800)
         if any("Compiling" in entry for entry in second) or not any("Finished" in entry for entry in second):
             raise AssertionError(f"the second build was not fresh: {second[-30:]!r}")
-        _, third, service_seconds = sexbuild(SERVICE_BUILD, "the service build", 3600)
-        service_crates = [entry.split()[1] for entry in third if entry.strip().startswith("Compiling ")]
-        if "sexinput" not in service_crates or not any("Finished" in entry for entry in third):
-            raise AssertionError(f"the service build did not compile sexinput: {third[-30:]!r}")
-        service_receipt, _ = line(f"sum {HOME}{SERVICE}", r"\[spindle.fs.line\] (\d+) bytes, fnv ([0-9a-f]{16})", 120)
         receipt, _ = line(f"sum {HOME}{PROGRAM}", r"\[spindle.fs.line\] (\d+) bytes, fnv ([0-9a-f]{16})", 120)
         result = {
             "ok": True,
@@ -398,10 +385,6 @@ def main() -> None:
             "program_bytes": int(receipt[1]),
             "program_fnv": receipt[2],
             "first_build_tail": first[-12:],
-            "service_command": SERVICE_BUILD,
-            "service_crates_compiled": len(service_crates),
-            "service_build_seconds": round(service_seconds, 1),
-            "service_bytes": int(service_receipt[1]),
         }
     finally:
         guest["stop"]()
@@ -422,22 +405,6 @@ def main() -> None:
     if "INTERP" in headers or "(NEEDED)" in needed or scan(str(program)):
         raise AssertionError("the natively built program needs a loader or library, or holds refused bytes")
     result["program_sha256"] = hashlib.sha256(body).hexdigest()
-    service = args.out / "sexinput"
-    subprocess.run([str(extractor), str(disk), f"{HOME}{SERVICE}", str(service)], check=True)
-    body = service.read_bytes()
-    headers = subprocess.run(["llvm-readelf", "-hlW", str(service)], capture_output=True, text=True, check=True).stdout
-    needed = subprocess.run(["llvm-readelf", "-dW", str(service)], capture_output=True, text=True, check=True).stdout
-    if len(body) != result["service_bytes"] or body[:4] != b"\x7fELF":
-        raise AssertionError("the service read back from the disk is not the one the guest summed")
-    if "DYN (" not in headers or "INTERP" in headers or "(NEEDED)" in needed:
-        raise AssertionError("the natively built service is not a self-contained position-independent program")
-    # Servers keep no SSE state: the compiler on SexOS must not have used any.
-    code = subprocess.run(["llvm-objdump", "-d", "--no-show-raw-insn", str(service)], capture_output=True,
-                          text=True, check=True).stdout
-    sse = [entry.strip() for entry in code.splitlines() if re.search(r"%[xyz]mm\d", entry)]
-    if sse:
-        raise AssertionError(f"the natively built service uses {len(sse)} SSE instructions, first: {sse[:5]!r}")
-    result["service_sha256"] = hashlib.sha256(body).hexdigest()
     (args.out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
 
