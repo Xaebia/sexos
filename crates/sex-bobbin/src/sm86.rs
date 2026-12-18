@@ -38,6 +38,16 @@ pub enum Cmp {
     Gt = 4,
     Ne = 5,
     Ge = 6,
+    /// Float only: ordered (neither is NaN), unordered, and the unordered forms (true
+    /// when either is NaN).
+    Num = 7,
+    Nan = 8,
+    Ltu = 9,
+    Equ = 10,
+    Leu = 11,
+    Gtu = 12,
+    Neu = 13,
+    Geu = 14,
 }
 
 impl Cmp {
@@ -49,6 +59,14 @@ impl Cmp {
             Cmp::Gt => "GT",
             Cmp::Ne => "NE",
             Cmp::Ge => "GE",
+            Cmp::Num => "NUM",
+            Cmp::Nan => "NAN",
+            Cmp::Ltu => "LTU",
+            Cmp::Equ => "EQU",
+            Cmp::Leu => "LEU",
+            Cmp::Gtu => "GTU",
+            Cmp::Neu => "NEU",
+            Cmp::Geu => "GEU",
         }
     }
 }
@@ -62,6 +80,7 @@ pub enum Mufu {
     Lg2 = 3,
     Rcp = 4,
     Rsq = 5,
+    Sqrt = 8,
 }
 
 impl Mufu {
@@ -73,6 +92,7 @@ impl Mufu {
             Mufu::Lg2 => "LG2",
             Mufu::Rcp => "RCP",
             Mufu::Rsq => "RSQ",
+            Mufu::Sqrt => "SQRT",
         }
     }
 }
@@ -93,6 +113,35 @@ impl Mem {
             Mem::B128 => 4,
         }
     }
+}
+
+/// Atomic read-modify-write operations (ATOMG, ATOMS, RED), as ptxas 13.5 encodes them
+/// at bits 87..90; `.S32` (bit 73) makes MIN and MAX signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomOp {
+    Add = 0,
+    Min = 1,
+    Max = 2,
+    Exch = 8,
+}
+
+impl AtomOp {
+    fn name(self) -> &'static str {
+        match self {
+            AtomOp::Add => "ADD",
+            AtomOp::Min => "MIN",
+            AtomOp::Max => "MAX",
+            AtomOp::Exch => "EXCH",
+        }
+    }
+}
+
+/// FRND rounding modes (bits 78..79).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Round {
+    Floor = 1,
+    Ceil = 2,
+    Trunc = 3,
 }
 
 pub type Src = SrcR<u8>;
@@ -180,6 +229,31 @@ pub enum OpR<R> {
     /// Branch, offset in bytes relative to the next instruction.
     Bra { rel: i64 },
     Nop,
+    // Stage V4 (shader language coverage): selects, predicate logic, integer min/max,
+    // signed conversions, rounding, atomics and local memory.
+    /// `d = p ? a : b` (`p` negated when `not`).
+    Sel { d: R, a: R, b: SrcR<R>, p: u8, not: bool },
+    /// `p = lut(a, b, c)` over three predicates, each possibly negated.
+    Plop3 { p: u8, a: (u8, bool), b: (u8, bool), c: (u8, bool), lut: u8 },
+    /// `d = max(a, b)` or `min`, signed or unsigned.
+    Imnmx { d: R, a: R, b: SrcR<R>, signed: bool, max: bool },
+    /// `d = i32(s)`, truncated toward zero (NaN 0, saturating).
+    F2iS32 { d: R, s: R },
+    /// `d = round(s)` to an integral float.
+    Frnd { d: R, s: R, mode: Round },
+    /// Global atomic: `d = *addr; *addr = op(*addr, data)` (64-bit address pair).
+    Atomg { d: R, addr: R, off: i32, data: R, op: AtomOp, signed: bool },
+    /// Global compare-and-swap: `d = *addr; if d == cmp { *addr = new }`.
+    AtomgCas { d: R, addr: R, off: i32, cmp: R, new: R },
+    /// Global reduction, no result.
+    Red { addr: R, data: R, off: i32, op: AtomOp, signed: bool },
+    /// Shared atomic at byte address `addr + off`.
+    Atoms { d: R, addr: R, off: i32, data: R, op: AtomOp, signed: bool },
+    /// Shared compare-and-swap.
+    AtomsCas { d: R, addr: R, off: i32, cmp: R, new: R },
+    /// Per-thread local memory, 32-bit, byte address `addr + off` (register spills).
+    Ldl { d: R, addr: R, off: i32 },
+    Stl { addr: R, data: R, off: i32 },
 }
 
 pub type Op = OpR<u8>;
@@ -198,7 +272,45 @@ impl<R: Copy> OpR<R> {
                 | OpR::Sts { .. }
                 | OpR::Ldg { .. }
                 | OpR::Stg { .. }
+                | OpR::F2iS32 { .. }
+                | OpR::Frnd { .. }
+                | OpR::Atomg { .. }
+                | OpR::AtomgCas { .. }
+                | OpR::Red { .. }
+                | OpR::Atoms { .. }
+                | OpR::AtomsCas { .. }
+                | OpR::Ldl { .. }
+                | OpR::Stl { .. }
         )
+    }
+    /// Predicates the op reads or writes beyond its guard: `(pred, is_def)`. PT (7) and
+    /// the compiler's fixed ones are reported too; callers skip what they do not track.
+    pub fn preds(&self, f: &mut dyn FnMut(u8, bool)) {
+        match *self {
+            OpR::Isetp { p, acc, .. } => {
+                f(acc, false);
+                f(p, true)
+            }
+            OpR::Fsetp { p, .. } => f(p, true),
+            OpR::Sel { p, .. } => f(p, false),
+            OpR::Plop3 { p, a, b, c, .. } => {
+                f(a.0, false);
+                f(b.0, false);
+                f(c.0, false);
+                f(p, true)
+            }
+            _ => {}
+        }
+    }
+    /// The same op with every predicate (beyond the guard) renamed.
+    pub fn map_preds(self, mut m: impl FnMut(u8) -> u8) -> OpR<R> {
+        match self {
+            OpR::Isetp { p, a, b, cmp, signed, acc } => OpR::Isetp { p: m(p), a, b, cmp, signed, acc: m(acc) },
+            OpR::Fsetp { p, a, b, cmp } => OpR::Fsetp { p: m(p), a, b, cmp },
+            OpR::Sel { d, a, b, p, not } => OpR::Sel { d, a, b, p: m(p), not },
+            OpR::Plop3 { p, a, b, c, lut } => OpR::Plop3 { p: m(p), a: (m(a.0), a.1), b: (m(b.0), b.1), c: (m(c.0), c.1), lut },
+            other => other,
+        }
     }
     pub fn writes_reg(&self) -> bool {
         !matches!(
@@ -213,6 +325,9 @@ impl<R: Copy> OpR<R> {
                 | OpR::Nop
                 | OpR::Isetp { .. }
                 | OpR::Fsetp { .. }
+                | OpR::Plop3 { .. }
+                | OpR::Red { .. }
+                | OpR::Stl { .. }
         )
     }
 
@@ -317,7 +432,46 @@ impl<R: Copy> OpR<R> {
                 f(*addr, false, 2);
                 f(*data, false, mem.words())
             }
-            OpR::Exit | OpR::Bra { .. } | OpR::Nop => {}
+            OpR::Exit | OpR::Bra { .. } | OpR::Nop | OpR::Plop3 { .. } => {}
+            OpR::Sel { d, a, b: x, .. } | OpR::Imnmx { d, a, b: x, .. } => {
+                f(*a, false, 1);
+                b(x, f);
+                f(*d, true, 1)
+            }
+            OpR::F2iS32 { d, s } | OpR::Frnd { d, s, .. } | OpR::Ldl { d, addr: s, .. } => {
+                f(*s, false, 1);
+                f(*d, true, 1)
+            }
+            OpR::Atomg { d, addr, data, .. } => {
+                f(*addr, false, 2);
+                f(*data, false, 1);
+                f(*d, true, 1)
+            }
+            OpR::AtomgCas { d, addr, cmp, new, .. } => {
+                f(*addr, false, 2);
+                f(*cmp, false, 1);
+                f(*new, false, 1);
+                f(*d, true, 1)
+            }
+            OpR::Red { addr, data, .. } => {
+                f(*addr, false, 2);
+                f(*data, false, 1)
+            }
+            OpR::Atoms { d, addr, data, .. } => {
+                f(*addr, false, 1);
+                f(*data, false, 1);
+                f(*d, true, 1)
+            }
+            OpR::AtomsCas { d, addr, cmp, new, .. } => {
+                f(*addr, false, 1);
+                f(*cmp, false, 1);
+                f(*new, false, 1);
+                f(*d, true, 1)
+            }
+            OpR::Stl { addr, data, .. } => {
+                f(*addr, false, 1);
+                f(*data, false, 1)
+            }
         }
     }
 
@@ -365,6 +519,18 @@ impl<R: Copy> OpR<R> {
             OpR::Exit => OpR::Exit,
             OpR::Bra { rel } => OpR::Bra { rel },
             OpR::Nop => OpR::Nop,
+            OpR::Sel { d, a, b, p, not } => OpR::Sel { a: f(a), b: m(b, &mut f), d: f(d), p, not },
+            OpR::Plop3 { p, a, b, c, lut } => OpR::Plop3 { p, a, b, c, lut },
+            OpR::Imnmx { d, a, b, signed, max } => OpR::Imnmx { a: f(a), b: m(b, &mut f), d: f(d), signed, max },
+            OpR::F2iS32 { d, s } => OpR::F2iS32 { s: f(s), d: f(d) },
+            OpR::Frnd { d, s, mode } => OpR::Frnd { s: f(s), d: f(d), mode },
+            OpR::Atomg { d, addr, off, data, op, signed } => OpR::Atomg { addr: f(addr), data: f(data), d: f(d), off, op, signed },
+            OpR::AtomgCas { d, addr, off, cmp, new } => OpR::AtomgCas { addr: f(addr), cmp: f(cmp), new: f(new), d: f(d), off },
+            OpR::Red { addr, data, off, op, signed } => OpR::Red { addr: f(addr), data: f(data), off, op, signed },
+            OpR::Atoms { d, addr, off, data, op, signed } => OpR::Atoms { addr: f(addr), data: f(data), d: f(d), off, op, signed },
+            OpR::AtomsCas { d, addr, off, cmp, new } => OpR::AtomsCas { addr: f(addr), cmp: f(cmp), new: f(new), d: f(d), off },
+            OpR::Ldl { d, addr, off } => OpR::Ldl { addr: f(addr), d: f(d), off },
+            OpR::Stl { addr, data, off } => OpR::Stl { addr: f(addr), data: f(data), off },
         }
     }
 }
@@ -804,6 +970,141 @@ pub fn encode(i: &Instr) -> u128 {
             base = 0x118;
             form = 4;
         }
+        // Stage V4 encodings, each read off ptxas 13.5 output for sm_86 and checked by
+        // nvdisasm in the oracle gate.
+        Op::Sel { d, a, b, p, not } => {
+            base = 0x007;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            form = src_b(&mut w, b);
+            w.set(87, 3, p as u64);
+            w.bit(90, not);
+        }
+        Op::Plop3 { p, a, b, c, lut } => {
+            base = 0x01c;
+            form = 4;
+            w.set(64, 3, (lut & 7) as u64);
+            w.set(72, 5, (lut >> 3) as u64);
+            w.set(68, 3, c.0 as u64);
+            w.bit(71, c.1);
+            w.set(77, 3, b.0 as u64);
+            w.bit(80, b.1);
+            w.set(87, 3, a.0 as u64);
+            w.bit(90, a.1);
+            w.set(81, 3, p as u64);
+            w.set(84, 3, PT as u64);
+        }
+        Op::Imnmx { d, a, b, signed, max } => {
+            base = 0x017;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            form = src_b(&mut w, b);
+            w.bit(73, signed);
+            // Like FMNMX: !PT selects the larger.
+            w.set(87, 3, PT as u64);
+            w.bit(90, max);
+        }
+        Op::F2iS32 { d, s } => {
+            base = 0x105;
+            w.set(16, 8, d as u64);
+            form = src_b(&mut w, Src::Reg(s));
+            w.bit(72, true);
+            w.set(76, 2, 3);
+            w.set(78, 2, 3);
+            w.bit(85, true);
+        }
+        Op::Frnd { d, s, mode } => {
+            base = 0x107;
+            w.set(16, 8, d as u64);
+            form = src_b(&mut w, Src::Reg(s));
+            w.bit(76, true);
+            w.set(78, 2, mode as u64);
+            w.bit(85, true);
+        }
+        // ATOMG.E.<op>.STRONG.GPU PT, d, [addr.64], data. Bits 64..71 as ptxas leaves
+        // them (no uniform-register offset), memory order at 77..79, PT result at 81.
+        Op::Atomg { d, addr, off, data, op, signed } => {
+            base = 0x1a8;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, data as u64);
+            w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
+            w.set(64, 8, 0xc4);
+            w.bit(72, true);
+            w.bit(73, signed);
+            w.set(77, 3, 7);
+            w.set(81, 3, PT as u64);
+            w.bit(84, true);
+            w.set(87, 4, op as u64);
+            w.bit(91, true);
+        }
+        Op::AtomgCas { d, addr, off, cmp, new } => {
+            base = 0x1a9;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, cmp as u64);
+            w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
+            w.set(64, 8, new as u64);
+            w.bit(72, true);
+            w.set(77, 3, 7);
+            w.set(81, 3, PT as u64);
+            w.bit(84, true);
+        }
+        Op::Red { addr, data, off, op, signed } => {
+            base = 0x18e;
+            form = 4;
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, data as u64);
+            w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
+            w.set(64, 8, 0x84);
+            w.bit(72, true);
+            w.bit(73, signed);
+            w.set(77, 3, 7);
+            w.bit(84, true);
+            w.set(87, 3, op as u64);
+            w.bit(90, true);
+            w.bit(91, true);
+        }
+        // ATOMS.<op> d, [addr+off], data (byte address: bits 78..79 scale stay 0; 1 = .X4).
+        Op::Atoms { d, addr, off, data, op, signed } => {
+            base = 0x18c;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, data as u64);
+            w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
+            w.bit(73, signed);
+            w.set(87, 4, op as u64);
+        }
+        Op::AtomsCas { d, addr, off, cmp, new } => {
+            base = 0x18d;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, cmp as u64);
+            w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
+            w.set(64, 8, new as u64);
+        }
+        Op::Ldl { d, addr, off } => {
+            base = 0x183;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, addr as u64);
+            w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
+            w.set(73, 3, Mem::B32 as u64);
+            w.bit(84, true);
+        }
+        Op::Stl { addr, data, off } => {
+            base = 0x187;
+            form = 1;
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, data as u64);
+            w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
+            w.set(73, 3, Mem::B32 as u64);
+            w.bit(84, true);
+        }
     }
     w.set(0, 12, (form << 9) | base);
     let c = i.ctl;
@@ -897,7 +1198,21 @@ fn addr(r: u8, off: i32) -> String {
     }
 }
 
+/// How nvdisasm prints an atomic's 64-bit address: `[R2.64+0x8]`.
+fn addr64(r: u8, off: i32) -> String {
+    match off {
+        0 => alloc::format!("[{}.64]", reg(r)),
+        o if o > 0 => alloc::format!("[{}.64+{o:#x}]", reg(r)),
+        o => alloc::format!("[{}.64-{:#x}]", reg(r), -o),
+    }
+}
+
 /// A shared-memory address (32-bit): `[R3]`, `[R3+0x400]`, or `[0x400]` from RZ.
+/// Local memory: nvdisasm spells an RZ base as the bare offset, `[0x40]`.
+fn laddr(r: u8, off: i32) -> String {
+    if r == RZ { alloc::format!("[{off:#x}]") } else { saddr(r, off) }
+}
+
 fn saddr(r: u8, off: i32) -> String {
     match (r == RZ, off) {
         (true, 0) => "[RZ]".into(),
@@ -1023,6 +1338,50 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Exit => "EXIT".into(),
         Op::Bra { rel } => alloc::format!("BRA {:#x}", (pc as i64 + 16 + rel) as u64),
         Op::Nop => "NOP".into(),
+        Op::Sel { d, a, b, p, not } => alloc::format!("SEL {}, {}, {}, {}{}", reg(d), reg(a), src(b), if not { "!" } else { "" }, pred(p)),
+        Op::Plop3 { p, a, b, c, lut } => {
+            let t = |x: (u8, bool)| alloc::format!("{}{}", if x.1 { "!" } else { "" }, pred(x.0));
+            alloc::format!("PLOP3.LUT {}, PT, {}, {}, {}, {lut:#x}, 0x0", pred(p), t(a), t(b), t(c))
+        }
+        Op::Imnmx { d, a, b, signed, max } => alloc::format!(
+            "IMNMX{} {}, {}, {}, {}PT",
+            if signed { "" } else { ".U32" },
+            reg(d),
+            reg(a),
+            ssrc(b),
+            if max { "!" } else { "" }
+        ),
+        Op::F2iS32 { d, s } => alloc::format!("F2I.TRUNC.NTZ {}, {}", reg(d), reg(s)),
+        Op::Frnd { d, s, mode } => {
+            let m = match mode {
+                Round::Floor => "FLOOR",
+                Round::Ceil => "CEIL",
+                Round::Trunc => "TRUNC",
+            };
+            alloc::format!("FRND.{m} {}, {}", reg(d), reg(s))
+        }
+        Op::Atomg { d, addr: a, off, data, op, signed } => alloc::format!(
+            "ATOMG.E.{}{}.STRONG.GPU PT, {}, {}, {}",
+            op.name(),
+            if signed { ".S32" } else { "" },
+            reg(d),
+            addr64(a, off),
+            reg(data)
+        ),
+        Op::AtomgCas { d, addr: a, off, cmp, new } => {
+            alloc::format!("ATOMG.E.CAS.STRONG.GPU PT, {}, {}, {}, {}", reg(d), saddr(a, off), reg(cmp), reg(new))
+        }
+        Op::Red { addr: a, data, off, op, signed } => {
+            alloc::format!("RED.E.{}{}.STRONG.GPU {}, {}", op.name(), if signed { ".S32" } else { "" }, addr64(a, off), reg(data))
+        }
+        Op::Atoms { d, addr: a, off, data, op, signed } => {
+            alloc::format!("ATOMS.{}{} {}, {}, {}", op.name(), if signed { ".S32" } else { "" }, reg(d), saddr(a, off), reg(data))
+        }
+        Op::AtomsCas { d, addr: a, off, cmp, new } => {
+            alloc::format!("ATOMS.CAS {}, {}, {}, {}", reg(d), saddr(a, off), reg(cmp), reg(new))
+        }
+        Op::Ldl { d, addr: a, off } => alloc::format!("LDL {}, {}", reg(d), laddr(a, off)),
+        Op::Stl { addr: a, data, off } => alloc::format!("STL {}, {}", laddr(a, off), reg(data)),
     };
     s.push_str(&body);
     s

@@ -309,3 +309,79 @@ fn imad_wide_from_the_constant_bank_matches_ptxas() {
     let mask = (1u128 << 105) - 1;
     assert_eq!(sm86::encode(&i) & mask, ptxas & mask, "{:#034x}", sm86::encode(&i));
 }
+
+/// Stage V4, the shader language: every kernel compiles to a safe schedule, uses the
+/// instruction its feature needs, and goes to the nvdisasm oracle.
+#[test]
+fn shader_language_kernels_compile() {
+    use sex_bobbin::samples as s;
+    let has = |k: &sex_bobbin::Kernel, f: &dyn Fn(&sm86::Op) -> bool| k.code.iter().any(|i| f(&i.op));
+    let all = [
+        ("lang_logic_select", s::logic_select()),
+        ("lang_int_math", s::int_math()),
+        ("lang_float_math", s::float_math()),
+        ("lang_control_flow", s::control_flow()),
+        ("lang_vectors", s::vectors()),
+        ("lang_atomics", s::atomics()),
+    ];
+    for (name, spv) in &all {
+        let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        save(name, &k);
+        match *name {
+            "lang_logic_select" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Sel { .. })), "OpSelect is SEL");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Plop3 { .. })), "logical ops are PLOP3");
+            }
+            "lang_int_math" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Imnmx { .. })), "min/max is IMNMX");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::F2iS32 { .. })), "FToS is F2I.S32");
+            }
+            "lang_float_math" => assert!(has(&k, &|o| matches!(o, sm86::Op::Frnd { .. })), "floor/ceil is FRND"),
+            "lang_control_flow" => assert!(k.code.iter().filter(|i| matches!(i.op, sm86::Op::Bssy { .. })).count() >= 1),
+            "lang_atomics" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Atoms { .. })), "shared atomics are ATOMS");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Red { .. })), "unread global atomics are RED");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::AtomgCas { .. })), "compare-exchange is ATOMG.CAS");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every stage-V4 encoding in each of its forms, including those the sample kernels do
+/// not reach (ATOMS.CAS, LDL/STL, every float compare), word for word through nvdisasm.
+#[test]
+fn shader_language_encodings_reach_the_oracle() {
+    use sm86::{AtomOp, Cmp, Instr, Op, Round, Src};
+    let mut ops = vec![
+        Op::Sel { d: 1, a: 2, b: Src::Reg(3), p: 1, not: false },
+        Op::Sel { d: 1, a: 2, b: Src::Imm(7), p: 2, not: true },
+        Op::Plop3 { p: 0, a: (1, false), b: (2, true), c: (sm86::PT, false), lut: 0x80 },
+        Op::Plop3 { p: 3, a: (1, true), b: (sm86::PT, false), c: (sm86::PT, false), lut: 0xf0 },
+        Op::Imnmx { d: 4, a: 5, b: Src::Reg(6), signed: true, max: false },
+        Op::Imnmx { d: 4, a: 5, b: Src::Imm(9), signed: false, max: true },
+        Op::F2iS32 { d: 7, s: 8 },
+        Op::Frnd { d: 7, s: 8, mode: Round::Floor },
+        Op::Frnd { d: 7, s: 8, mode: Round::Ceil },
+        Op::Frnd { d: 7, s: 8, mode: Round::Trunc },
+        Op::Atomg { d: 2, addr: 4, off: 8, data: 6, op: AtomOp::Add, signed: false },
+        Op::Atomg { d: 2, addr: 4, off: 0, data: 6, op: AtomOp::Min, signed: true },
+        Op::Atomg { d: 2, addr: 4, off: 0, data: 6, op: AtomOp::Exch, signed: false },
+        Op::AtomgCas { d: 2, addr: 4, off: 0x10, cmp: 6, new: 7 },
+        Op::Red { addr: 4, data: 6, off: 4, op: AtomOp::Max, signed: true },
+        Op::Atoms { d: 2, addr: 3, off: 0x20, data: 6, op: AtomOp::Max, signed: false },
+        Op::AtomsCas { d: 2, addr: 3, off: 0, cmp: 6, new: 7 },
+        Op::Ldl { d: 9, addr: 255, off: 0x40 },
+        Op::Stl { addr: 255, data: 9, off: 0x44 },
+    ];
+    for cmp in [Cmp::Num, Cmp::Nan, Cmp::Ltu, Cmp::Equ, Cmp::Leu, Cmp::Gtu, Cmp::Neu, Cmp::Geu] {
+        ops.push(Op::Fsetp { p: 1, a: 2, b: Src::Reg(3), cmp });
+    }
+    ops.push(Op::Exit);
+    let code: Vec<Instr> = ops.into_iter().map(|op| Instr { ctl: sm86::Ctl { stall: 2, yield_: false, wr: 7, rd: 7, wait: 0, reuse: 0 }, ..Instr::new(op) }).collect();
+    if let Ok(dir) = std::env::var("BOBBIN_OUT") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(format!("{dir}/lang_encodings.bin"), sm86::assemble(&code)).unwrap();
+        std::fs::write(format!("{dir}/lang_encodings.sass"), sm86::listing(&code)).unwrap();
+    }
+}
