@@ -21,6 +21,7 @@ static WAKES:AtomicUsize=AtomicUsize::new(0);
 #[path="../crates/sex-program-rules/src/app_resource_state.rs"]mod app_resource_state;
 #[path="../crates/sex-program-rules/src/app_catalog_state.rs"]mod app_catalog_state;
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;
+#[path="../crates/sex-pdx/src/program_pool.rs"]pub mod program_pool;
 #[path="../crates/sex-pdx/src/organs.rs"]pub mod organs;
 #[path="../kernel/src/capability_slot.rs"]mod capability_slot;
 #[path="../crates/sex-kernel-rules/src/task_ownership.rs"]pub mod ownership;

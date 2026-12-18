@@ -2,6 +2,8 @@
 extern crate self as sex_pdx;
 pub const ERR_SERVICE_NOT_READY:u64=2;
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;
+#[path="../crates/sex-pdx/src/program_pool.rs"]#[allow(dead_code)]pub mod program_pool;
+#[path="../crates/sex-pdx/src/program_rows.rs"]#[allow(dead_code)]pub mod program_rows;
 #[path="../crates/sex-pdx/src/app_lifecycle.rs"]mod lifecycle_wire;
 mod jobs {
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -36,7 +38,7 @@ include!(env!("NETWORK_REQUEST_OWNER_POLICY"));
 
 fn held(target:u32,task:u32)->Held {
     let row=app_catalog::by_target(target).unwrap();
-    Held{slot:row.lifecycle_slot,catalog:Ok(lifecycle_wire::CatalogInfo{
+    Held{slot:program_rows::holder_slot(program_pool::Holder::Net,row),catalog:Ok(lifecycle_wire::CatalogInfo{
         target_pd:target,task_id:task,surface_id:row.surface,coordinator_pd:3}),state:Err(app_lifecycle::LIVE)}
 }
 fn install(entries:Vec<Held>){HELD.with(|h|*h.borrow_mut()=entries);DENIED.with(|d|d.borrow_mut().clear());QUERIES.with(|n|*n.borrow_mut()=0);}
@@ -107,4 +109,12 @@ fn restricted_helper_domain_is_refused_before_any_query(){
     install(vec![held(15,150)]);DENIED.with(|d|d.borrow_mut().push(15));
     assert_eq!(admitted(15,150),None);assert_eq!(network_owner(15),None);
     QUERIES.with(|n|assert_eq!(*n.borrow(),0));
+}
+
+#[test]
+fn program_rows_are_found_at_nets_pool_slot_not_the_shells(){
+    install(vec![held(42,420)]);
+    assert_eq!(admitted(42,420).map(|o|(o.pd,o.task)),Some((42,420)));
+    let row=app_catalog::by_target(42).unwrap();
+    assert_ne!(program_rows::holder_slot(program_pool::Holder::Net,row),row.lifecycle_slot);
 }
