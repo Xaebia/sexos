@@ -3694,6 +3694,7 @@ fn nvme_probe_bar() {
             map_va, asq_phys: asq_owned_phys, acq_phys: acq_owned_phys, asq_va: asq_owned_va, acq_va: acq_owned_va,
             io_sq_phys, io_cq_phys, io_sq_va, io_cq_va, q_entries, io_entries,
             cq0hdbl, cq_ien, cap_to, apst_phys: if apst_enabled { ns_phys } else { 0 }, sleep_ps,
+            admin_sq_tail, admin_cq_head, admin_cq_phase,
         });
     }
 
@@ -3802,6 +3803,9 @@ struct NvmeSleepCtx {
     cap_to: u32,
     apst_phys: u64,
     sleep_ps: Option<u8>,
+    admin_sq_tail: u32,
+    admin_cq_head: u32,
+    admin_cq_phase: u32,
 }
 
 static mut NVME_SLEEP_CTX: Option<NvmeSleepCtx> = None;
@@ -3862,9 +3866,8 @@ fn device_sleep(asleep: bool) {
         let mut d3 = false;
         if let Some(c) = ctx {
             if let Some(ps) = c.sleep_ps {
-                let mut sq = 0u32; let mut cq = 0u32; let mut ph = 1u32;
-                let _ = (ps, &mut sq, &mut cq, &mut ph);
-                // Normal shutdown (SHN=01) cleanly commits NVMe controller mapping tables before D3hot.
+                let (mut sq, mut cq, mut ph) = (c.admin_sq_tail, c.admin_cq_head, c.admin_cq_phase);
+                let _ = nvme_sleep_submit_admin(&c, &mut sq, &mut cq, &mut ph, 0x100, 0x09, 0, 0x02, ps as u32);
             }
             let cc = unsafe { core::ptr::read_volatile((c.map_va + 0x14) as *const u32) };
             unsafe { core::ptr::write_volatile((c.map_va + 0x14) as *mut u32, (cc & !(3 << 14)) | (1 << 14)); }
@@ -3906,8 +3909,8 @@ fn device_sleep(asleep: bool) {
             let rdy = controller_ready::wait(true, c.cap_to,
                 || unsafe { core::ptr::read_volatile((c.map_va + 0x1C) as *const u32) },
                 sex_pdx::get_ticks, || sex_pdx::sys_yield());
+            let (mut sq, mut cq, mut ph) = (0u32, 0u32, 1u32);
             if rdy.outcome == controller_ready::Outcome::Ready {
-                let (mut sq, mut cq, mut ph) = (0u32, 0u32, 1u32);
                 let qsz = c.io_entries - 1;
                 let cq_ok = nvme_sleep_submit_admin(&c, &mut sq, &mut cq, &mut ph, 0x101, 0x05, c.io_cq_phys, 1 | (qsz << 16), 1 | c.cq_ien);
                 let sq_ok = cq_ok && nvme_sleep_submit_admin(&c, &mut sq, &mut cq, &mut ph, 0x102, 0x01, c.io_sq_phys, 1 | (qsz << 16), (1 << 16) | 1);
@@ -3918,6 +3921,11 @@ fn device_sleep(asleep: bool) {
             }
             if ok {
                 unsafe {
+                    if let Some(ref mut sc) = NVME_SLEEP_CTX {
+                        sc.admin_sq_tail = sq;
+                        sc.admin_cq_head = cq;
+                        sc.admin_cq_phase = ph;
+                    }
                     NVME_IO_STATE.sq_tail = 0;
                     NVME_IO_STATE.cq_head = 0;
                     NVME_IO_STATE.cq_phase = 1;
@@ -3925,8 +3933,8 @@ fn device_sleep(asleep: bool) {
                 }
                 if NVME_IRQ.load(Ordering::Relaxed) { let _ = sex_pdx::device::irq_unmask(SLOT_NVME_HOST, 0); }
             }
-            unsafe { NVME_IO_STATE.sleeping = false; }
         }
+        unsafe { NVME_IO_STATE.sleeping = false; }
         let _ = sex_pdx::device::sleep_ack(false, if ok { 0 } else { 1 });
         sex_pdx::serial_record!("[sexdrive.sleep] disk=nvme asleep=0 d0={} ok={}", d0 as u8, ok as u8);
     }

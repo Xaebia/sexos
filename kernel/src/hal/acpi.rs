@@ -1233,6 +1233,108 @@ fn s2idle_mwait_loop() -> u64 {
     WAKE_LINE.0.load(Ordering::Acquire)
 }
 
+extern "C" fn s3_write_hw() {
+    let Some(f) = FIXED.get() else { return };
+    let s3 = S3_TYP.load(Ordering::Acquire);
+    let (a, b) = ((s3 & 7) as u64, ((s3 >> 8) & 7) as u64);
+    pm1_status_clear(f, PM1_WAK);
+    if let Some(g) = &f.sleep_cnt {
+        gas_write(g, (a << 2) | (1 << 5));
+    } else {
+        for en in [0, PM1_SLP_EN] {
+            for (g, typ) in [(f.pm1a_cnt, a), (f.pm1b_cnt, b)] {
+                let Some(g) = g else { continue };
+                let v = gas_read(&g).unwrap_or(0) & !(7 << 10 | PM1_SLP_EN);
+                gas_write(&g, v | typ << 10 | en);
+            }
+        }
+    }
+    stall_us(100_000);
+}
+
+fn s3_enter_and_resume() -> bool {
+    use x86_64::registers::model_specific::Msr;
+    let Some(_f) = FIXED.get() else { return false };
+    let wake_phys = S3_WAKE_PHYS.load(Ordering::Acquire);
+    let facs_phys = FACS_PHYS.load(Ordering::Acquire);
+    let s3 = S3_TYP.load(Ordering::Acquire);
+    if wake_phys == 0 || facs_phys == 0 || s3 == u32::MAX { return false; }
+
+    let hhdm = HHDM.load(Ordering::Relaxed);
+    let mut ioapic_buf = [[0u64; 24]; 4];
+    unsafe { crate::apic::ioapic_snapshot(hhdm, true, &mut ioapic_buf); }
+
+    let (saved_frame, saved_cr3_flags) = x86_64::registers::control::Cr3::read_raw();
+    let saved_cr3 = saved_frame.start_address().as_u64() | (saved_cr3_flags as u64 & 0xFFF);
+    let root_cr3 = crate::views::root_table();
+    let trans_cr3 = if root_cr3 < (1u64 << 32) { root_cr3 } else { crate::smp::saved_cr_regs().1 };
+    if trans_cr3 == 0 || trans_cr3 >= (1u64 << 32) { return false; }
+    let (lstar, star, sfmask, kgs) = unsafe {
+        (Msr::new(0xC000_0082).read(), Msr::new(0xC000_0081).read(), Msr::new(0xC000_0084).read(), Msr::new(0xC000_0102).read())
+    };
+    let (fs_base, gs_base, pat, apic_base) = unsafe {
+        (Msr::new(0xC000_0100).read(), Msr::new(0xC000_0101).read(), Msr::new(0x277).read(), Msr::new(0x1B).read())
+    };
+
+    let wake_va = hhdm + wake_phys;
+    let src = s3_trampoline_16 as *const u8;
+    let len = (s3_trampoline_end as usize).saturating_sub(src as usize);
+    if len > 0x100 { return false; }
+    unsafe {
+        core::ptr::write_bytes(wake_va as *mut u8, 0, 4096);
+        core::ptr::copy_nonoverlapping(src, wake_va as *mut u8, len);
+        core::ptr::write_unaligned((wake_va + 0x110) as *mut u16, 31);
+        core::ptr::write_unaligned((wake_va + 0x112) as *mut u32, (wake_phys + 0x120) as u32);
+        let gdt = (wake_va + 0x120) as *mut u64;
+        *gdt.add(0) = 0;
+        *gdt.add(1) = 0x00CF_9A00_0000_FFFF;
+        *gdt.add(2) = 0x00CF_9200_0000_FFFF;
+        *gdt.add(3) = 0x00AF_9A00_0000_FFFF;
+        core::ptr::write_volatile((wake_va + 0x100) as *mut u64, 0);
+        core::ptr::write_volatile((wake_va + 0x108) as *mut u32, trans_cr3 as u32);
+        core::ptr::write_volatile((wake_va + 0x160) as *mut u64, root_cr3);
+        let facs = (hhdm + facs_phys) as *mut acpi::sdt::facs::Facs;
+        (*facs).firmware_waking_vector = wake_phys as u32;
+        (*facs).x_firmware_waking_vector = 0;
+    }
+
+    x86_64::instructions::interrupts::disable();
+    let resumed = unsafe { s3_save_ctx_and_sleep(wake_va, s3_write_hw) };
+    if resumed == 0 {
+        x86_64::instructions::interrupts::enable();
+        return false;
+    }
+
+    // Returned from S3 waking vector: restore BSP CPU/MSRs/GsBase/GDT/IDT/LAPIC/IOAPIC.
+    unsafe {
+        let (cr0, _, cr4, efer, xcr0) = crate::smp::saved_cr_regs();
+        use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+        use x86_64::registers::model_specific::{Efer, EferFlags};
+        if efer != 0 { Efer::write(EferFlags::from_bits_truncate(efer)); }
+        if cr0 != 0 { Cr0::write(Cr0Flags::from_bits_truncate(cr0)); }
+        if cr4 != 0 { Cr4::write(Cr4Flags::from_bits_truncate(cr4)); }
+        if xcr0 != 0 {
+            x86_64::registers::xcontrol::XCr0::write(x86_64::registers::xcontrol::XCr0Flags::from_bits_truncate(xcr0));
+        }
+        Msr::new(0x277).write(pat);
+        Msr::new(0xC000_0081).write(star);
+        Msr::new(0xC000_0082).write(lstar);
+        Msr::new(0xC000_0084).write(sfmask);
+        Msr::new(0xC000_0100).write(fs_base);
+        Msr::new(0xC000_0101).write(gs_base);
+        Msr::new(0xC000_0102).write(kgs);
+        core::arch::asm!("mov cr3, {}", in(reg) saved_cr3, options(nostack, preserves_flags));
+        crate::gdt::reload_bsp();
+        crate::interrupts::init_idt();
+        Msr::new(0x1B).write(apic_base);
+        crate::apic::enable_local();
+        crate::apic::ioapic_snapshot(hhdm, false, &mut ioapic_buf);
+        if let Some(f) = FIXED.get() { pm1_status_clear(f, PM1_WAK); }
+    }
+    x86_64::instructions::interrupts::enable();
+    true
+}
+
 core::arch::global_asm!(
     ".global s3_trampoline_16, s3_trampoline_end, s3_save_ctx_and_sleep",
     ".code16",
@@ -1332,105 +1434,4 @@ extern "C" {
     fn s3_trampoline_16();
     fn s3_trampoline_end();
     fn s3_save_ctx_and_sleep(wake_va: u64, write_fn: extern "C" fn()) -> u64;
-}
-
-extern "C" fn s3_write_hw() {
-    let Some(f) = FIXED.get() else { return };
-    let s3 = S3_TYP.load(Ordering::Acquire);
-    let (a, b) = ((s3 & 7) as u64, ((s3 >> 8) & 7) as u64);
-    pm1_status_clear(f, PM1_WAK);
-    if let Some(g) = &f.sleep_cnt {
-        gas_write(g, (a << 2) | (1 << 5));
-    } else {
-        for en in [0, PM1_SLP_EN] {
-            for (g, typ) in [(f.pm1a_cnt, a), (f.pm1b_cnt, b)] {
-                let Some(g) = g else { continue };
-                let v = gas_read(&g).unwrap_or(0) & !(7 << 10 | PM1_SLP_EN);
-                gas_write(&g, v | typ << 10 | en);
-            }
-        }
-    }
-    stall_us(100_000);
-}
-
-fn s3_enter_and_resume() -> bool {
-    use x86_64::registers::model_specific::Msr;
-    let Some(_f) = FIXED.get() else { return false };
-    let wake_phys = S3_WAKE_PHYS.load(Ordering::Acquire);
-    let facs_phys = FACS_PHYS.load(Ordering::Acquire);
-    let s3 = S3_TYP.load(Ordering::Acquire);
-    if wake_phys == 0 || facs_phys == 0 || s3 == u32::MAX { return false; }
-
-    let hhdm = HHDM.load(Ordering::Relaxed);
-    let mut ioapic_buf = [[0u64; 24]; 4];
-    unsafe { crate::apic::ioapic_snapshot(hhdm, true, &mut ioapic_buf); }
-
-    let saved_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
-    let root_cr3 = crate::views::root_table();
-    let trans_cr3 = if root_cr3 < (1u64 << 32) { root_cr3 } else { crate::smp::saved_cr_regs().1 };
-    if trans_cr3 == 0 || trans_cr3 >= (1u64 << 32) { return false; }
-    let (lstar, star, sfmask, kgs) = unsafe {
-        (Msr::new(0xC000_0082).read(), Msr::new(0xC000_0081).read(), Msr::new(0xC000_0084).read(), Msr::new(0xC000_0102).read())
-    };
-    let (fs_base, gs_base, pat, apic_base) = unsafe {
-        (Msr::new(0xC000_0100).read(), Msr::new(0xC000_0101).read(), Msr::new(0x277).read(), Msr::new(0x1B).read())
-    };
-
-    let wake_va = hhdm + wake_phys;
-    let src = s3_trampoline_16 as *const u8;
-    let len = (s3_trampoline_end as usize).saturating_sub(src as usize);
-    if len > 0x100 { return false; }
-    unsafe {
-        core::ptr::write_bytes(wake_va as *mut u8, 0, 4096);
-        core::ptr::copy_nonoverlapping(src, wake_va as *mut u8, len);
-        core::ptr::write_unaligned((wake_va + 0x110) as *mut u16, 31);
-        core::ptr::write_unaligned((wake_va + 0x112) as *mut u32, (wake_phys + 0x120) as u32);
-        let gdt = (wake_va + 0x120) as *mut u64;
-        *gdt.add(0) = 0;
-        *gdt.add(1) = 0x00CF_9A00_0000_FFFF;
-        *gdt.add(2) = 0x00CF_9200_0000_FFFF;
-        *gdt.add(3) = 0x00AF_9A00_0000_FFFF;
-        core::ptr::write_volatile((wake_va + 0x100) as *mut u64, 0);
-        core::ptr::write_volatile((wake_va + 0x108) as *mut u32, trans_cr3 as u32);
-        core::ptr::write_volatile((wake_va + 0x160) as *mut u64, root_cr3);
-        let facs = (hhdm + facs_phys) as *mut acpi::sdt::facs::Facs;
-        (*facs).firmware_waking_vector = wake_phys as u32;
-        (*facs).x_firmware_waking_vector = 0;
-    }
-
-    x86_64::instructions::interrupts::disable();
-    let resumed = unsafe { s3_save_ctx_and_sleep(wake_va, s3_write_hw) };
-    if resumed == 0 {
-        x86_64::instructions::interrupts::enable();
-        return false;
-    }
-
-    // Returned from S3 waking vector: restore BSP CPU/MSRs/GsBase/GDT/IDT/LAPIC/IOAPIC.
-    unsafe {
-        let (cr0, _, cr4, efer, xcr0) = crate::smp::saved_cr_regs();
-        use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
-        use x86_64::registers::model_specific::{Efer, EferFlags};
-        if efer != 0 { Efer::write(EferFlags::from_bits_truncate(efer)); }
-        if cr0 != 0 { Cr0::write(Cr0Flags::from_bits_truncate(cr0)); }
-        if cr4 != 0 { Cr4::write(Cr4Flags::from_bits_truncate(cr4)); }
-        if xcr0 != 0 {
-            x86_64::registers::xcontrol::XCr0::write(x86_64::registers::xcontrol::XCr0Flags::from_bits_truncate(xcr0));
-        }
-        Msr::new(0x277).write(pat);
-        Msr::new(0xC000_0081).write(star);
-        Msr::new(0xC000_0082).write(lstar);
-        Msr::new(0xC000_0084).write(sfmask);
-        Msr::new(0xC000_0100).write(fs_base);
-        Msr::new(0xC000_0101).write(gs_base);
-        Msr::new(0xC000_0102).write(kgs);
-        core::arch::asm!("mov cr3, {}", in(reg) saved_cr3, options(nostack, preserves_flags));
-        crate::gdt::reload_bsp();
-        crate::interrupts::init_idt();
-        Msr::new(0x1B).write(apic_base);
-        crate::apic::enable_local();
-        crate::apic::ioapic_snapshot(hhdm, false, &mut ioapic_buf);
-        if let Some(f) = FIXED.get() { pm1_status_clear(f, PM1_WAK); }
-    }
-    x86_64::instructions::interrupts::enable();
-    true
 }
