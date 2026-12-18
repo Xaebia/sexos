@@ -29,3 +29,7 @@ Kernel half 2 of drawing the desktop on the RTX (Organza). Stacked on half 1
 
 Known limit: an offer Display made outlives a Display restart until the program ends or
 Display offers again.
+
+Added the same day: Display's route to the GPU service for the compositor's calls,
+`display_frames::GPU_ROUTE_SLOT` (91), as one row of `boot_routes::LATE` (optional, never
+replaces a capability). No kernel code; the GPU service checks the sender.
