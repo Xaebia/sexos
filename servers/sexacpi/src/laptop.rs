@@ -359,13 +359,13 @@ static LID_DIAG_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 
 static BAT_RATE_READS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// The battery's own draw (`_BST` rate, summed) every tenth read while discharging, for
-/// Spindle's `score power` (the x17 scoreboard's idle power). Assumes the firmware reports
-/// power units (mW / mWh, as Dell's do); a mA battery would show its current here.
+/// The battery's own draw (`_BST` rate, summed) every second read (~2 s) while discharging,
+/// for Spindle's `score power` active sampling window. Assumes the firmware reports power
+/// units (mW / mWh, as Dell's do); a mA battery would show its current here.
 fn battery_rate_line(raws: &[battery::Raw]) {
     let discharging = raws.iter().any(|r| r.state & battery::DISCHARGING != 0);
     if !discharging { return; }
-    if BAT_RATE_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 10 != 0 { return; }
+    if BAT_RATE_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 2 != 0 { return; }
     let known = |v: u64| if v == battery::UNKNOWN { 0 } else { v };
     let mw: u64 = raws.iter().map(|r| known(r.rate)).sum();
     let mwh: u64 = raws.iter().map(|r| known(r.remaining)).sum();

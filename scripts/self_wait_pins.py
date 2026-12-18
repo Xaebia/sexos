@@ -36,6 +36,10 @@ PINS = (
     ('timed', 'servers/sexnet/src/main.rs', '643322e604d6eadb9fec451b5224ef09d4a7e5e7a6897c077d4c8ad1e9626020'),  # PR 1324 + PR 1412 + PR 1463: Wi-Fi MSI-X irq_wait 64 ms idle sleep (when armed) and RTL8852CE dispatch; receive loop two-tick wait unchanged, 2026-12-18
 
     ('timed', 'apps/spindle/src/main.rs', '3c08ea7cf684d33c2ac0e76135e13070cfb75e5fb6ec4cae0ce3d6a476cf5bdf'),  # PR 1196: 5 GHz selection + hidden 5 GHz rescan wiring; sys_wait_self_ticks main loop wait unchanged, 2026-12-18
+    ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', 'a5a0416946e7362580065f1e70ab78c15c5d87d11dac9bbbb5cfca54f0e680fe'),  # PR #1544+#1528 merge: unified RAPL=8 with raw_32|esu<<32 reply and PLATYPUS PROFILE check; wait invariants unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '9f6cce9388dbf227a6ded573d3888fcce1f9d71bbf3ddd954d89643f62999891'),  # PR #1544+#1530 merge: unified crashes parser; sleep_command wait invariant unchanged, 2026-12-18
+
     ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', 'a809a59abf7832c5e7be9c387a540d385cb18daca765af36f0f3db08b527936f'),  # MW3 Lane 5: restricted power::RAPL against PLATYPUS (PROFILE full, FIRMWARE idle-only, SENSE/REQUEST denied), 2026-12-18
 
     ('timed', 'servers/sexnet/src/main.rs', 'ac4387325cca2d482fa910350afb0f1b2f8b13f15acdb0fabcb4f413a46ccb93'),  # MW3 Lane 5 + #1514 program pool merge: timed wait invariant unchanged (OP_DEVICE_SLEEP D3HOT|PME_WAKE + program pool routes), 2026-12-18
@@ -63,6 +67,11 @@ PINS = (
     ('timed', 'kernel/src/program_records.rs', 'fn-v1:309a8c34cf038d3676cc3c0e804266d79f30ebede2ba7ff7fc0af7e2917f3b71'),  # mw3 power-suspend: K4 earliest-deadline atomic for tickless sleep bound; wheel and wake invariants unchanged, 2026-12-18
 
     ('timed', 'kernel/src/interrupts.rs', 'fn-v1:be0b9eaabd622b5e58121df3c6cfa822b72520d2c87d5d12e53444f385728288'),  # mw3 power-suspend: K4 TSC-deadline catchup, park/rtc wake handlers, safe rdmsr/wrmsr; wait invariants unchanged, 2026-12-18
+    ('observer', 'kernel/src/crash_log.rs', 'ac7d1b3d4d8d60ab12f3d223dfb6bf80008f18617b04216ff1565dc121052acb'),  # Gemini mw3: faults in optional BOOT services 50..=55 count as service faults; no wait change., 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/crash_log.rs', '6e709ca65ecda495a9ec2d57f869022b7b50906fcff39da98dbb2fd2ab7a326e'),  # Gemini mw3: optional BOOT services 50..=55 get names and service_pd lookup; no wait change., 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '42047298aa9b356a77cb5e932ce11d4d63ea13b096b8685e9572c223a6a743a6'),  # Gemini mw3: crashes command gains clear/all, names the crashed domain; no wait or timer code changed., 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
@@ -91,6 +100,12 @@ PINS = (
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:5d67341567a6cc391eb8b204f050c703b6984d4fb7eb78c3271bb669b76e0ba3'),  # program pool: program_pool is now re-exported from app_catalog (pub use); no wait, yield or listen changed, 2026-12-18
 
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:4d14fb9c83a811b26ec54b9bf8dbc17bb95fa45d2fb2df446283b65037c5de80'),  # program_pool module line and a compile-time check that its call number equals app_lifecycle::SYS_INFO; no wait added or changed, 2026-12-18
+    ('timed', 'apps/spindle/src/main.rs', '90f4bc2451fa8474ccdf0a15e087b4ca144aa13c8e430faebcc6fd90e71717de'),  # sleep_command waits bounded sys_wait_self_ticks(1..=500) around silk_ctl Sleep; main wait loop unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '2a579bb8e90ff13f48fe90ed1864523ab4ce32ec2959e367293b4cf6e3caeea2'),  # crashes_command gains since <seq> cursor dump; main wait loop unchanged, 2026-12-18
+
+    ('acpi', '830b1f7b748d7422beb32928c35b2177cd08c07da66c79cbbb07c0e8bdaa5c6b', '79d6d9b48bee5d84e868366b3e3454b3fab1436eed2bdb584712455d5dacc78c'),  # power.rs adds RAPL op 7 and rapl_delta_uj helper; sexacpi main loop self-wait unchanged, 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', '619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31'),  # Merge of the boot image capture change (PR 1504: capture_boot_image takes segment spans from the shared image parse) with the GPU memory loan (PR 1501: watches, end_loans). Both were pinned separately; no observer path changed by the merge., 2026-12-18
 
     ('timed', 'kernel/src/init.rs', 'fn-v1:63adcb843c3345307e10f18b1b940278a7bbef2f896805cf0c09412da7b1f346'),  # Merge of the boot route tables (PR 1504: PAGING, CLOSE, SEALED rows through grant_routes) with the GPU service additions (PR 1501: sexgpu_id in service_ids, service_memory::reserve, SWEEP_SLOT 265 grant loop). No wait or timer code changed., 2026-12-18
