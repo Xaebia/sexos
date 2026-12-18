@@ -1041,10 +1041,13 @@ impl App {
                 let res = Repository::open(backend, text.as_bytes());
                 match res {
                     Ok(repo) => {
-                        let _ = store::save_repo_passphrase(&dest, &text);
+                        let kc_err = store::save_repo_passphrase(&dest, &text).err();
                         unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
                         rec(&format!("[aftercare.unlock] result=ok ms={}", t.elapsed().as_millis()));
-                        self.status = "Unlocked (passphrase saved in Leeloo Keychain).".into();
+                        self.status = match kc_err {
+                            None => "Unlocked (passphrase saved in Leeloo Keychain).".into(),
+                            Some(e) => format!("Unlocked (warning: Leeloo Keychain save failed: {e})."),
+                        };
                         self.opened(repo);
                     }
                     Err(Error::WrongPassword) => {
@@ -1098,7 +1101,7 @@ impl App {
                 let res = Repository::init(backend, text.as_bytes(), rng, &opts);
                 match res {
                     Ok(repo) => {
-                        let _ = store::save_repo_passphrase(&dest, &text);
+                        let kc_err = store::save_repo_passphrase(&dest, &text).err();
                         unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
                         rec(&format!(
                             "[aftercare.repo.init] path={dest} kdf_kib={} kdf_passes={} ms={}",
@@ -1106,7 +1109,10 @@ impl App {
                             KDF.t_cost,
                             t.elapsed().as_millis()
                         ));
-                        self.status = format!("Created encrypted repository in {dest} (key stored in Leeloo Keychain).");
+                        self.status = match kc_err {
+                            None => format!("Created encrypted repository in {dest} (key stored in Leeloo Keychain)."),
+                            Some(e) => format!("Created encrypted repository in {dest} (warning: Leeloo Keychain save failed: {e})."),
+                        };
                         self.opened(repo);
                     }
                     Err(e) => {
@@ -1124,9 +1130,16 @@ impl App {
                 self.prompt = Some((Prompt::RemoteDestSecret(text.trim().to_string()), String::new()));
             }
             Prompt::RemoteDestSecret(url) => {
-                if !text.is_empty() {
-                    let _ = store::save_remote_secret(&url, &text);
+                let has_secret = !text.is_empty();
+                let mut kc_err = None;
+                if has_secret {
+                    kc_err = store::save_remote_secret(&url, &text).err();
                     unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
+                }
+                if let Some(e) = kc_err {
+                    self.status = format!("Failed to save credentials in Leeloo Keychain: {e}");
+                    self.prompt = Some((Prompt::RemoteDestSecret(url), String::new()));
+                    return;
                 }
                 if self.settings.destination.as_deref() != Some(&url) {
                     self.repo = None;
@@ -1135,7 +1148,11 @@ impl App {
                 self.settings.destination = Some(url.clone());
                 self.save();
                 self.go(Screen::Home);
-                self.status = format!("Remote destination {url} saved (credentials in Leeloo Keychain). U unlocks or creates.");
+                self.status = if has_secret {
+                    format!("Remote destination {url} saved (credentials in Leeloo Keychain). U unlocks or creates.")
+                } else {
+                    format!("Remote destination {url} saved (anonymous/key auth). U unlocks or creates.")
+                };
             }
             Prompt::Keep => match settings::parse_keep(&text) {
                 Ok(p) => {

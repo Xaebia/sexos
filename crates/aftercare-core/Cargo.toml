@@ -28,3 +28,7 @@ ruzstd = { version = "=0.9.1", default-features = false }
 rand_chacha = { version = "=0.3.1", default-features = false }
 sha2 = { version = "=0.10.9", default-features = false }
 loom-remote = { path = "../loom-remote" }
+
+[[test]]
+name = "remote_backup"
+required-features = ["std", "remote"]

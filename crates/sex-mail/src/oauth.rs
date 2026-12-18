@@ -620,6 +620,59 @@ fn persist_token_pair(
     Ok(meta)
 }
 
+/// Migrates legacy `oauth.sealed` tokens into Leeloo Keychain via `put_secret`.
+/// Returns `true` ONLY when every token (and any refresh token) was stored cleanly;
+/// callers must NOT delete the legacy sealed file when this returns `false`.
+pub fn migrate_legacy_tokens<F>(
+    legacy: &OAuthTokenStore,
+    store: &mut OAuthMetaStore,
+    mut put_secret: F,
+) -> bool
+where
+    F: FnMut(&str, &str, &str, &str) -> Result<(), String>,
+{
+    let mut all_ok = true;
+    for tok in &legacy.tokens {
+        let hosts = provider_for_email(&tok.account_id)
+            .map(|p| {
+                if p.id == "google" {
+                    "imap.gmail.com,smtp.gmail.com"
+                } else {
+                    "outlook.office365.com,smtp-mail.outlook.com"
+                }
+            })
+            .unwrap_or("localhost");
+        let meta = OAuthMeta {
+            account_id: tok.account_id.clone(),
+            token_url: tok.token_url.clone(),
+            client_id: tok.client_id.clone(),
+            expires_at_ms: tok.expires_at_ms,
+            has_refresh: tok.refresh_token.is_some(),
+        };
+        let note = meta.to_note();
+        let access_ok = put_secret(
+            &access_entry_name(&tok.account_id),
+            hosts,
+            &note,
+            &tok.access_token,
+        )
+        .is_ok();
+        let refresh_ok = match tok.refresh_token.as_deref() {
+            Some(rt) => match token_host(&tok.token_url) {
+                Some(thost) => put_secret(&refresh_entry_name(&tok.account_id), thost, &note, rt).is_ok(),
+                None => false,
+            },
+            None => true,
+        };
+        if access_ok && refresh_ok {
+            store.upsert(meta);
+        } else {
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
 /// Computes `BASE64URL-ENCODE(SHA256(ASCII(verifier)))` per RFC 7636 §4.2.
 pub fn s256_challenge(verifier: &str) -> String {
     let hash = sha256(verifier.as_bytes());
@@ -900,5 +953,46 @@ mod tests {
         assert_eq!(got.access_token, "tok_456");
         assert_eq!(got.refresh_token.as_deref(), Some("ref_1"));
         assert_eq!(got.expires_at_ms, 200_000);
+    }
+
+    #[test]
+    fn legacy_migration_preserves_sealed_store_when_keychain_put_fails() {
+        let mut legacy = OAuthTokenStore::default();
+        legacy.upsert(StoredOAuthToken {
+            account_id: "alice@gmail.com".into(),
+            token_url: GOOGLE_OAUTH.token_url.into(),
+            client_id: "cid-1".into(),
+            access_token: "acc-1".into(),
+            refresh_token: Some("ref-1".into()),
+            expires_at_ms: 100_000,
+        });
+        legacy.upsert(StoredOAuthToken {
+            account_id: "bob@outlook.com".into(),
+            token_url: MICROSOFT_OAUTH.token_url.into(),
+            client_id: "cid-2".into(),
+            access_token: "acc-2".into(),
+            refresh_token: Some("ref-2".into()),
+            expires_at_ms: 200_000,
+        });
+
+        // Simulate Keychain rejecting Bob's refresh token (e.g. full keychain / denied).
+        let bob_refresh = refresh_entry_name("bob@outlook.com");
+        let mut meta = OAuthMetaStore::default();
+        let all_ok = migrate_legacy_tokens(&legacy, &mut meta, |name, _, _, _| {
+            if name == bob_refresh {
+                Err(String::from("keychain full"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(!all_ok, "caller must NOT delete oauth.sealed on partial failure");
+        assert!(meta.get("alice@gmail.com").is_some());
+        assert!(meta.get("bob@outlook.com").is_none());
+
+        // Succeeds cleanly when Keychain accepts every entry.
+        let mut meta_ok = OAuthMetaStore::default();
+        assert!(migrate_legacy_tokens(&legacy, &mut meta_ok, |_, _, _, _| Ok(())));
+        assert!(meta_ok.get("alice@gmail.com").is_some());
+        assert!(meta_ok.get("bob@outlook.com").is_some());
     }
 }

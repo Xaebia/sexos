@@ -31,7 +31,7 @@ mod program {
     use sex_mail::contacts::ContactCache;
     use sex_mail::oauth::{
         self, access_entry_name, exchange_code_into_vault, is_xoauth2_auth_error,
-        refresh_entry_name, refresh_into_vault, OAuthMeta, OAuthMetaStore, OAuthTokenStore,
+        refresh_into_vault, OAuthMeta, OAuthMetaStore, OAuthTokenStore,
         OAuthVault, PkceSession,
     };
     use sex_mail::outbox::{self, Outbox};
@@ -211,50 +211,24 @@ mod program {
             }
         }
         // Rule 1 upgrade migration: move any pre-MW5 `oauth.sealed` tokens into Leeloo Keychain.
+        // Only delete `oauth.sealed` if EVERY legacy token migrated into Keychain cleanly.
         let _ = direct::remove(&at(OAUTH_TMP));
         if sex_app::keychain::open(OAUTH_SEALED, OAUTH_TMP, |_, _| {}).is_ok() {
-            if let Some(mut raw) = read_all(OAUTH_TMP, 256 * 1024) {
+            let migrated_ok = if let Some(mut raw) = read_all(OAUTH_TMP, 256 * 1024) {
                 let legacy = OAuthTokenStore::parse(&String::from_utf8_lossy(&raw));
                 leeloo_keychain::wipe(&mut raw);
-                for tok in legacy.tokens {
-                    let hosts = oauth::provider_for_email(&tok.account_id)
-                        .map(|p| {
-                            if p.id == "google" { "imap.gmail.com,smtp.gmail.com" }
-                            else { "outlook.office365.com,smtp-mail.outlook.com" }
-                        })
-                        .unwrap_or("localhost");
-                    let meta = OAuthMeta {
-                        account_id: tok.account_id.clone(),
-                        token_url: tok.token_url.clone(),
-                        client_id: tok.client_id.clone(),
-                        expires_at_ms: tok.expires_at_ms,
-                        has_refresh: tok.refresh_token.is_some(),
-                    };
-                    let note = meta.to_note();
-                    let _ = sex_app::keychain::put_own(
-                        "valentine",
-                        &access_entry_name(&tok.account_id),
-                        "token",
-                        hosts,
-                        &note,
-                        &tok.access_token,
-                    );
-                    if let (Some(rt), Some(thost)) = (tok.refresh_token.as_deref(), oauth::token_host(&tok.token_url)) {
-                        let _ = sex_app::keychain::put_own(
-                            "valentine",
-                            &refresh_entry_name(&tok.account_id),
-                            "token",
-                            thost,
-                            &note,
-                            rt,
-                        );
-                    }
-                    store.upsert(meta);
-                }
-            }
+                oauth::migrate_legacy_tokens(&legacy, &mut store, |name, hosts, note, value| {
+                    sex_app::keychain::put_own("valentine", name, "token", hosts, note, value)
+                        .map_err(|s| format!("{}", sex_app::keychain::k::message(s)))
+                })
+            } else {
+                false
+            };
             let _ = direct::truncate(&at(OAUTH_TMP), 0);
             let _ = direct::remove(&at(OAUTH_TMP));
-            let _ = direct::remove(&at(OAUTH_SEALED));
+            if migrated_ok {
+                let _ = direct::remove(&at(OAUTH_SEALED));
+            }
         }
         store
     }
