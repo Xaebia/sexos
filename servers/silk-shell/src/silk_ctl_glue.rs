@@ -183,9 +183,9 @@ unsafe fn act_on(pd: u32, task: u32, tag: u16, act: Act, wins: &[Win]) -> bool {
         }
         Act::Sleep { enter } => {
             let ok = if enter {
-                crate::shell::power::sleep_enter("silk_ctl")
+                crate::sleep_enter("silk_ctl")
             } else {
-                crate::shell::power::sleep_exit("silk_ctl");
+                crate::sleep_exit("silk_ctl");
                 true
             };
             sex_pdx::serial_record!("[shell.silk.sleep] enter={} ok={}", enter as u8, ok as u8);

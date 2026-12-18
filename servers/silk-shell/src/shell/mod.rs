@@ -36,7 +36,7 @@ mod bell;
 mod palette;
 mod launcher_glue;
 mod programs;
-pub(crate) mod power;
+mod power;
 mod builtin_windows;
 mod linen_panel;
 mod quil_panel;
