@@ -47,6 +47,12 @@ METRICS = [
      '`SYS_STATS` idle cycles over 2 s vs /proc/stat over 2 s'),
     ('idle_power_mw', 'Idle power on battery', 'mW', 'lower', .10, 'Laptop power',
      'ACPI `_BST` rate vs `power_now`, mean of the newest minute, same brightness'),
+    ('video_power_mw', 'Video playback power on battery', 'mW', 'lower', .10, 'Laptop power / Video',
+     'Qupid `--benchmark-loop` vs `mpv --hwdec=no` / `ffplay` on battery (`_BST` vs `power_now`)'),
+    ('rapl_idle_w', 'RAPL pkg watts (idle)', 'W', 'lower', .15, 'Laptop power',
+     'Intel `MSR_PKG_ENERGY_STATUS` (`0x611`) vs `intel-rapl:0/energy_uj` over idle window'),
+    ('rapl_video_w', 'RAPL pkg watts (video)', 'W', 'lower', .15, 'Laptop power / Video',
+     'Intel `MSR_PKG_ENERGY_STATUS` (`0x611`) vs `intel-rapl:0/energy_uj` over video playback'),
     ('mem_used_mib', 'Memory in use at the desktop', 'MiB', 'lower', .10, 'Memory',
      'installed RAM minus free frames vs MemTotal minus MemAvailable'),
 ]
@@ -106,6 +112,27 @@ def parse_sexos(text):
     p = re.search(r'score power mw=(\d+) samples=(\d+) remaining_mwh=\d+ on_battery=(\d)', text)
     if p and p[3] == '1':
         out['idle_power_mw'] = int(p[1])
+    sp = re.search(r'\[score\.power\] ([^\n]+)', text)
+    if sp:
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', sp[1]))
+        if kv.get('rapl_mw', '').isdigit():
+            out['rapl_idle_w'] = round(int(kv['rapl_mw']) / 1000, 2)
+        for k in ('bright', 'dgpu', 'wifi_ps', 'epp'):
+            if k in kv:
+                extra[f'power_{k}'] = kv[k]
+    spw = re.search(r'\[score\.power\.wifi\] ([^\n]+)', text)
+    if spw:
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', spw[1]))
+        if 'wifi_ps' in kv:
+            extra['power_wifi_ps'] = kv['wifi_ps']
+    pv = re.search(r'score power\.video mw=(\d+) samples=(\d+) remaining_mwh=\d+ on_battery=(\d)', text)
+    if pv and pv[3] == '1':
+        out['video_power_mw'] = int(pv[1])
+    spv = re.search(r'\[score\.power\.video\] ([^\n]+)', text)
+    if spv:
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', spv[1]))
+        if kv.get('rapl_mw', '').isdigit():
+            out['rapl_video_w'] = round(int(kv['rapl_mw']) / 1000, 2)
     free = num(r'score mem free_mib=(\d+)', text)
     if free is not None:
         extra['free_mib'] = free
@@ -149,6 +176,15 @@ def parse_linux(text):
     v = num(r'\[power\] mw=(\d+)', text)
     if v is not None:
         out['idle_power_mw'] = v
+    v = num(r'\[power\][^\n]* rapl_mw=(\d+)', text)
+    if v is not None:
+        out['rapl_idle_w'] = round(v / 1000, 2)
+    v = num(r'\[video_power\] mw=(\d+)', text)
+    if v is not None:
+        out['video_power_mw'] = v
+    v = num(r'\[video_power\][^\n]* rapl_mw=(\d+)', text)
+    if v is not None:
+        out['rapl_video_w'] = round(v / 1000, 2)
     v = num(r'\[mem\] used_mib=(\d+)', text)
     if v is not None:
         out['mem_used_mib'] = v

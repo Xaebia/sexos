@@ -39,15 +39,11 @@ use sex_pdx::serial_println;
 
 mod amd;
 mod fadt_check;
-#[allow(dead_code)]
 mod fan_curve;
 mod hotplug;
 mod laptop;
-#[allow(dead_code)]
 mod power_governor;
-#[allow(dead_code)]
 mod power_profile;
-#[allow(dead_code)]
 mod sleep_state;
 mod touchpad;
 mod wmi;
@@ -1156,7 +1152,7 @@ pub extern "C" fn _start() -> ! {
             let _ = sex_pdx::sys_wait_self_ticks(64);
         }
     };
-    let (devices, s5, cstate, cst_diag, ec, mut light) = bounded(|| {
+    let (devices, s5, s3, cstate, cst_diag, ec, mut light) = bounded(|| {
         // The embedded controller first: `_INI` and `_REG` may already read it.
         let ec = laptop::ec_install(aml, &acpi_devices(aml));
         // Interrupts go through the APIC: tell the firmware before _INI runs.
@@ -1169,6 +1165,12 @@ pub extern "C" fn _start() -> ! {
                 if let (Some(a), Some(b)) = (items.first().and_then(int_of), items.get(1).and_then(int_of)) { s5 = (a & 7) | (b & 7) << 8; }
             }
         }
+        let mut s3 = u64::MAX;
+        if let Some(o) = eval(aml, &AmlName::root(), "\\_S3", Vec::new()) {
+            if let Object::Package(items) = &*o {
+                if let (Some(a), Some(b)) = (items.first().and_then(int_of), items.get(1).and_then(int_of)) { s3 = (a & 7) | (b & 7) << 8; }
+            }
+        }
         let devices = inventory(aml);
         processor_osc(aml, &devices.processors);
         let (cstate, cst_diag) = match devices.processors.first() {
@@ -1176,11 +1178,12 @@ pub extern "C" fn _start() -> ! {
             None => (Vec::new(), None),
         };
         let light = laptop::Backlight::find(aml, &acpi_devices(aml));
-        (devices, s5, cstate, cst_diag, ec, light)
+        (devices, s5, s3, cstate, cst_diag, ec, light)
     });
     let counts = devices.batteries.len().min(255) as u64 | (devices.lids.len().min(255) as u64) << 8
         | (devices.thermal.len().min(255) as u64) << 16 | (devices.i2c_hid.len().min(255) as u64) << 24 | 1 << 32;
     let _ = w::call4(w::FW_INVENTORY, counts, s5, 0);
+    let s3_ready = w::call4(w::FW_S3_TYP, s3, 0, 0)[1] != 0;
     let mut last_idle_err = w::OK;
     let mut fallback_model: Option<(u8, usize)> = None;
     let effective_cstates = if cstate.is_empty() && matches!(cst_diag, Some(CstDiag::NoCst) | None) {
@@ -1238,9 +1241,112 @@ pub extern "C" fn _start() -> ! {
     let mut amd = bounded(|| amd::Amd::find(aml, &acpi_devices(aml)));
 
     let mut next_read = 0u64;
+    let mut last_gov_tick = 0u64;
     let mut last = w::Sensors::default();
     let mut mic_mute_events = 0u8;
     let mut gpe_seen = [0u32; 256];
+    let mut governor = power_governor::AcpiPowerGovernor::new();
+    let mut orchestrator = sex_suspend::SuspendOrchestrator::default();
+    {
+        use sleep_state::{DeviceClass, SleepDevice};
+        let _ = governor.register_sleep_device(SleepDevice::new(10, "silk_shell", DeviceClass::Apps));
+        let _ = governor.register_sleep_device(SleepDevice::new(20, "sexnet_usb", DeviceClass::NetUsb));
+        let _ = governor.register_sleep_device(SleepDevice::new(30, "sexdrive", DeviceClass::Storage));
+        let _ = governor.register_sleep_device(SleepDevice::new(40, "sexdisplay", DeviceClass::Display));
+        let _ = governor.register_sleep_device(SleepDevice::new(50, "acpi_platform", DeviceClass::Platform));
+    }
+    let mut gov_thermal_override = false;
+    let mut gov_low_battery = false;
+    let mut gov_saved_kind: Option<sex_laptop::awcc::Kind> = None;
+
+    let run_sleep_cycle = |enter: bool,
+                           target: sleep_state::SleepTarget,
+                           aml: &Aml,
+                           light: &mut laptop::Backlight,
+                           asus: &mut Option<wmi::Asus>,
+                           amd: &mut Option<amd::Amd>,
+                           governor: &mut power_governor::AcpiPowerGovernor,
+                           orchestrator: &mut sex_suspend::SuspendOrchestrator| {
+        if !enter {
+            laptop::sleep(aml, light, false, amd.as_mut());
+            if let Some(a) = asus.as_mut() { a.sleep(aml, false); }
+            let _ = governor.wake_and_resume(sleep_state::WakeSource::PowerButton, sex_pdx::get_ticks(), |_, _| Ok(()));
+            return;
+        }
+        struct Ops<'a> {
+            aml: &'a Aml,
+            light: &'a mut laptop::Backlight,
+            asus: &'a mut Option<wmi::Asus>,
+            amd: &'a mut Option<amd::Amd>,
+            s3_ready: bool,
+            aborted: bool,
+        }
+        impl sex_suspend::PlatformOps for Ops<'_> {
+            fn suspend_subsystem(&mut self, sub: sex_suspend::Subsystem, tgt: sex_suspend::SleepTarget, _t: u32) -> sex_suspend::StepResult {
+                match sub {
+                    sex_suspend::Subsystem::Display => {
+                        laptop::sleep(self.aml, self.light, true, (*self.amd).as_mut());
+                        if let Some(a) = self.asus.as_mut() { a.sleep(self.aml, true); }
+                    }
+                    sex_suspend::Subsystem::Nvme if tgt == sex_suspend::SleepTarget::S3 && self.s3_ready => {
+                        let ok = bounded(|| name("\\_PTS").map_or(false, |p| self.aml.evaluate_if_present(p, alloc::vec![WrappedObject::new(Object::Integer(3))]).is_ok()));
+                        serial_println!("[sexacpi.pts] state=3 ok={}", ok as u8);
+                    }
+                    _ => {}
+                }
+                sex_suspend::StepResult::Ok { elapsed_us: 1 }
+            }
+            fn resume_subsystem(&mut self, sub: sex_suspend::Subsystem, tgt: sex_suspend::SleepTarget, _t: u32) -> sex_suspend::StepResult {
+                match sub {
+                    sex_suspend::Subsystem::Nvme if tgt == sex_suspend::SleepTarget::S3 && self.s3_ready => {
+                        let ok = bounded(|| name("\\_WAK").map_or(false, |p| self.aml.evaluate_if_present(p, alloc::vec![WrappedObject::new(Object::Integer(3))]).is_ok()));
+                        serial_println!("[sexacpi.wak] state=3 ok={}", ok as u8);
+                    }
+                    sex_suspend::Subsystem::Display => {
+                        laptop::sleep(self.aml, self.light, false, (*self.amd).as_mut());
+                        if let Some(a) = self.asus.as_mut() { a.sleep(self.aml, false); }
+                    }
+                    _ => {}
+                }
+                sex_suspend::StepResult::Ok { elapsed_us: 1 }
+            }
+            fn enter_sleep(&mut self, tgt: sex_suspend::SleepTarget) -> sex_suspend::WakeEvent {
+                let k_tgt = if tgt == sex_suspend::SleepTarget::S3 && self.s3_ready { w::SLEEP_TARGET_S3 } else { w::SLEEP_TARGET_S0IX };
+                let r = w::call4(w::FW_SLEEP_COMMIT, k_tgt, w::WAKE_ALL, w::DEFAULT_SLEEP_TIERS);
+                if r[0] != w::OK {
+                    self.aborted = true;
+                    serial_println!("[sexacpi.sleep.abort] status={:#x} pd={}", r[0], r[1]);
+                    return sex_suspend::WakeEvent { source: sex_suspend::WakeSource::Spurious, timestamp_us: 0, raw_vector: 0 };
+                }
+                let src = if r[1] & w::WAKE_LID != 0 { sex_suspend::WakeSource::Lid }
+                    else if r[1] & w::WAKE_PWRBTN != 0 { sex_suspend::WakeSource::PowerButton }
+                    else if r[1] & w::WAKE_HID != 0 { sex_suspend::WakeSource::Keyboard }
+                    else if r[1] & w::WAKE_RTC != 0 { sex_suspend::WakeSource::Rtc }
+                    else { sex_suspend::WakeSource::Pme };
+                sex_suspend::WakeEvent { source: src, timestamp_us: r[2].saturating_mul(1000), raw_vector: r[1] as u32 }
+            }
+        }
+        let now_ms = sex_pdx::get_ticks();
+        let susp_tgt = if target == sleep_state::SleepTarget::S3 && s3_ready {
+            sex_suspend::SleepTarget::S3
+        } else {
+            sex_suspend::SleepTarget::S0ix
+        };
+        let _ = governor.request_sleep(target, now_ms, |_, _| Ok(()), |_, _| Ok(()));
+        let mut ops = Ops { aml, light, asus, amd, s3_ready, aborted: false };
+        let report = orchestrator.run_cycle(&mut ops, susp_tgt);
+        let wake_src = match report.wake_event.map(|w| w.source) {
+            Some(sex_suspend::WakeSource::Lid) => sleep_state::WakeSource::LidOpen,
+            Some(sex_suspend::WakeSource::Keyboard) => sleep_state::WakeSource::UsbHid,
+            Some(sex_suspend::WakeSource::Rtc) => sleep_state::WakeSource::RtcAlarm,
+            Some(sex_suspend::WakeSource::Pme) => sleep_state::WakeSource::WakeOnLan,
+            _ => sleep_state::WakeSource::PowerButton,
+        };
+        let _ = governor.wake_and_resume(wake_src, sex_pdx::get_ticks(), |_, _| Ok(()));
+        serial_println!("[sexacpi.suspend.cycle] id={} target={:?} outcome={:?} aborted={}",
+            report.cycle_id, report.target, report.outcome, ops.aborted as u8);
+    };
+
     loop {
         gpe_watch(aml, &mut gpe_seen);
         while let Some(msg) = next_message() {
@@ -1255,7 +1361,15 @@ pub extern "C" fn _start() -> ! {
         if !touchpads.is_empty() { touchpad::send(&mut touchpads); }
         // Firmware events: EC queries run `_Qxx`, which notify devices.
         if let Some(dev) = &ec { laptop::ec_events(aml, dev); }
-        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus, &mut amd);
+        let mut sleep_req: Option<bool> = None;
+        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus, &mut amd, &mut |enter| {
+            sleep_req = Some(enter);
+        });
+        if let Some(enter) = sleep_req {
+            let tgt = if s3_ready { sleep_state::SleepTarget::S3 } else { sleep_state::SleepTarget::S0ix };
+            run_sleep_cycle(enter, tgt, aml, &mut light, &mut asus, &mut amd, &mut governor, &mut orchestrator);
+            refresh = true;
+        }
         drive_all(aml, &mut parked_gpus);
         for event in laptop::notifications(aml, &devices, &light, hotkeys.as_ref(), &mut asus) {
             match event {
@@ -1295,14 +1409,82 @@ pub extern "C" fn _start() -> ! {
         }
         let now = sex_pdx::get_ticks();
         if refresh || now >= next_read {
-            let mut s = bounded(|| {
+            let (mut s, bat_tel) = bounded(|| {
                 light.refresh(aml);
                 if let Some(a) = awcc.as_mut() { a.refresh(aml); }
                 if let Some(a) = asus.as_mut() { a.refresh(aml); }
-                laptop::read(aml, &devices, &light, awcc.as_ref())
+                laptop::read_with_telemetry(aml, &devices, &light, awcc.as_ref())
             });
             s.mic_mute_events = mic_mute_events;
             if let Some(a) = amd.as_mut() { bounded(|| a.power_source(aml, s.on_ac)); }
+            let rapl = w::call(w::RAPL, 0);
+            let idle_secs = if rapl[0] == w::OK { ((rapl[4] >> 16) & 0xFFFF).min(u16::MAX as u64) as u16 } else { 0 };
+            let dt_ms = if last_gov_tick == 0 { 1000 } else { now.saturating_sub(last_gov_tick).clamp(1, 60_000) as u32 };
+            last_gov_tick = now;
+            let has_temp = s.hottest_decikelvin.is_some();
+            let temp_mc = s.hottest_decikelvin.map_or(25 * power_governor::MC_PER_C, |dk| ((dk as i32) - 2732) * 100);
+            let tick = governor.update(
+                power_governor::GovernorInput {
+                    now_ms: now,
+                    dt_ms,
+                    temp_mc,
+                    on_ac: s.on_ac,
+                    lid_open: s.lid_open,
+                    battery_percent: s.battery_percent,
+                    charging: s.charging,
+                    discharging: !s.charging && s.on_ac == Some(false),
+                    rate_mw: bat_tel.rate_mw,
+                    remaining_mwh: bat_tel.remaining_mwh,
+                    full_mwh: bat_tel.full_mwh,
+                    idle_secs,
+                },
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+            );
+            let snap = tick.snapshot;
+            if let Some(eta) = snap.minutes_remaining.or(snap.time_to_full_min) {
+                if s.battery_percent.is_some() { s.battery_minutes = Some(eta); }
+            }
+            let thermal_trig = has_temp && snap.thermal_critical_override;
+            if thermal_trig != gov_thermal_override || snap.low_battery_saver_active != gov_low_battery {
+                let was_overridden = gov_thermal_override || gov_low_battery;
+                gov_thermal_override = thermal_trig;
+                gov_low_battery = snap.low_battery_saver_active;
+                let now_overridden = gov_thermal_override || gov_low_battery;
+                if !was_overridden && now_overridden {
+                    gov_saved_kind = awcc.as_ref().and_then(|a| a.last.profile.and_then(sex_laptop::awcc::kind));
+                }
+                let pick_supported = |order: &[sex_laptop::awcc::Kind]| -> Option<sex_laptop::awcc::Kind> {
+                    if let Some(a) = awcc.as_ref() { order.iter().copied().find(|&k| a.supports_kind(k)) } else { order.first().copied() }
+                };
+                let target_kind = if gov_thermal_override {
+                    use sex_laptop::awcc::Kind::*;
+                    pick_supported(&[Cool, Quiet, LowPower])
+                } else if gov_low_battery {
+                    use sex_laptop::awcc::Kind::*;
+                    pick_supported(&[Quiet, LowPower, Cool])
+                } else {
+                    gov_saved_kind.take()
+                };
+                let mut applied_ok = false;
+                if let Some(kind) = target_kind {
+                    bounded(|| {
+                        if let Some(a) = awcc.as_mut() { applied_ok |= a.set_kind(aml, kind); }
+                        if let Some(a) = asus.as_mut() { applied_ok |= a.set_kind(aml, kind); }
+                    });
+                }
+                serial_println!(
+                    "[sexacpi.governor] profile={:?} fan_duty={} temp_c={} bat={} override={} low_bat={} kind={} ok={} pkg_mw={}",
+                    snap.active_profile, snap.fan_duty_pct, snap.temp_mc / power_governor::MC_PER_C,
+                    snap.battery_percent.map_or(-1, |v| v as i32), gov_thermal_override as u8, gov_low_battery as u8,
+                    target_kind.map_or("none", sex_laptop::awcc::kind_name), applied_ok as u8,
+                    if rapl[0] == w::OK { rapl[1] & 0xFFFF_FFFF } else { 0 }
+                );
+            }
+            if let power_governor::GovernorAction::EnteredSleep { target, reason, .. } = tick.action {
+                serial_println!("[sexacpi.governor.sleep] target={:?} reason={:?}", target, reason);
+                run_sleep_cycle(true, target, aml, &mut light, &mut asus, &mut amd, &mut governor, &mut orchestrator);
+            }
             // Notifications raised while reading (firmware often notifies from _BST) wait
             // for the next pass.
             if s != last {

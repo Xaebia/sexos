@@ -148,7 +148,7 @@ impl Lookup {
         let mut m = message.to_vec();
         let want = if kind == dns_wire::A { self.id } else { self.id.wrapping_add(1) };
         m[..2].copy_from_slice(&want.to_be_bytes());
-        let found = match dns_wire::parse_type(want, &self.name[..self.len], kind, &m) {
+        let found = match dns_wire::parse_type_tcp(want, &self.name[..self.len], kind, &m) {
             Ok(Some(f)) => { self.ttl = self.ttl.min(f.ttl); Some(f.address) }
             Ok(None) => return Err(Error::Reply),
             Err(_) => None,
