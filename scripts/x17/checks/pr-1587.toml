@@ -1,0 +1,40 @@
+# PR 1587: calls keep sound and pictures in sync (megawave 6 P7, slice 1).
+# Kaleidoscope runs about:meet's loopback call by itself: camera and test-tone mic
+# (--fake-media), plus a screen share as a second picture track (--fake-screen, so no
+# Shell picker needs a click). It goes through the x17's real UDP stack, ICE, DTLS-SRTP,
+# VP8/Opus encode and decode, the jitter buffer and Bell. Every 10 s Kaleidoscope logs
+# one [web.call] line per remote picture track: frame rate and lip-sync skew.
+# Pass: camera pictures at 4+ fps with sync=ok (no picture outside ITU-R BT.1359),
+# screen pictures arriving, remote sound played.
+name = "pr-1587"
+about = "loopback call with camera, mic and screen share: pictures wait for their sound, [web.call] sync=ok"
+proof = "P7"
+
+[[step]]
+send = "run +net kaleidoscope about:meet#auto+screen --fake-media --fake-screen"
+wait = 8
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+grep = '\[web\.rtc\.event\] .*connection connected'
+within = 40
+
+[[step]]
+grep = '\[web\.call\] key=rtc:\d+:1 t=\d+s fps=([4-9]|[1-9]\d)\.\d .*sync=ok'
+within = 60
+
+[[step]]
+grep = '\[web\.call\] key=rtc:\d+:2 t=\d+s fps=[1-9]'
+within = 30
+
+[[step]]
+grep = '\[web\.call\.sound\] key=rtc:\d+:0 .*played=[1-9]'
+within = 30
+
+[[step]]
+shot = "pr-1587-call.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
