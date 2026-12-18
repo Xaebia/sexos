@@ -85,13 +85,41 @@ fn kquant(r: &mut Rng, ty: u32, rows: usize, cols: usize) -> Vec<u8> {
         Q4_K => (256, 144, &[(0, 0.0002), (2, 0.0003)]),
         Q6_K => (256, 210, &[(208, 0.00003)]),
         A4 => (64, 36, &[(0, 0.004), (2, -0.03)]),
-        _ => unreachable!(),
+        _ => return affine(r, ty, rows, cols),
     };
     let mut out = Vec::new();
     for _ in 0..rows * cols / be {
         let mut b: Vec<u8> = (0..bb).map(|_| r.next() as u8).collect();
         for &(at, mag) in scales {
             b[at..at + 2].copy_from_slice(&f16((0.5 + r.unit()) * mag));
+        }
+        out.extend(b);
+    }
+    out
+}
+
+/// Rows of `zebra import`'s Affine blocks (`ty` an Affine type id).
+fn affine(r: &mut Rng, ty: u32, rows: usize, cols: usize) -> Vec<u8> {
+    use zebra::quant::{GgmlType, Head};
+    let Some(GgmlType::Affine(a)) = GgmlType::from_u32(ty) else { unreachable!() };
+    let mut out = Vec::new();
+    for _ in 0..rows * cols / a.group as usize {
+        let mut b: Vec<u8> = (0..a.block_bytes()).map(|_| r.next() as u8).collect();
+        let scale = (0.5 + r.unit()) * 0.06 / (1u32 << a.bits) as f32;
+        let bias = -(0.5 + r.unit()) * 0.03;
+        match a.head {
+            Head::F16 => {
+                b[0..2].copy_from_slice(&f16(scale));
+                b[2..4].copy_from_slice(&f16(bias));
+            }
+            Head::BF16 => {
+                b[0..2].copy_from_slice(&((scale.to_bits() >> 16) as u16).to_le_bytes());
+                b[2..4].copy_from_slice(&((bias.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            Head::F32 => {
+                b[0..4].copy_from_slice(&scale.to_le_bytes());
+                b[4..8].copy_from_slice(&bias.to_le_bytes());
+            }
         }
         out.extend(b);
     }
@@ -177,18 +205,23 @@ const VOCAB: usize = 320;
 
 /// `[embedding/output, q, k, v, o, gate, up, down]` weight types.
 fn tiny_llama(t: [u32; 8]) -> Vec<u8> {
+    tiny("llama", t)
+}
+
+/// `arch` llama, or qwen3 (NeoX RoPE, per-head q/k norms).
+fn tiny(arch: &str, t: [u32; 8]) -> Vec<u8> {
     let mut r = Rng(0x5a7_1e5_2026);
     let mut w = Writer { kv: Vec::new(), kvs: 0, tensors: Vec::new() };
-    w.str("general.architecture", "llama");
+    w.str("general.architecture", arch);
     w.u32("general.alignment", 32);
-    w.u32("llama.context_length", 64);
-    w.u32("llama.embedding_length", DIM as u32);
-    w.u32("llama.block_count", LAYERS as u32);
-    w.u32("llama.feed_forward_length", FF as u32);
-    w.u32("llama.attention.head_count", HEADS as u32);
-    w.u32("llama.attention.head_count_kv", KV_HEADS as u32);
-    w.f32("llama.attention.layer_norm_rms_epsilon", 1e-5);
-    w.f32("llama.rope.freq_base", 10000.0);
+    w.u32(&format!("{arch}.context_length"), 64);
+    w.u32(&format!("{arch}.embedding_length"), DIM as u32);
+    w.u32(&format!("{arch}.block_count"), LAYERS as u32);
+    w.u32(&format!("{arch}.feed_forward_length"), FF as u32);
+    w.u32(&format!("{arch}.attention.head_count"), HEADS as u32);
+    w.u32(&format!("{arch}.attention.head_count_kv"), KV_HEADS as u32);
+    w.f32(&format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-5);
+    w.f32(&format!("{arch}.rope.freq_base"), 10000.0);
     // Tied: the Q6_K embedding is the output layer too (as Llama 3.2 1B ships).
     w.mat("token_embd.weight", t[0], VOCAB, DIM, &mut r);
     w.norm("output_norm.weight", DIM, &mut r);
@@ -200,6 +233,10 @@ fn tiny_llama(t: [u32; 8]) -> Vec<u8> {
         w.mat(&n("attn_k.weight"), t[2], KV_HEADS * hd, DIM, &mut r);
         w.mat(&n("attn_v.weight"), t[3], KV_HEADS * hd, DIM, &mut r);
         w.mat(&n("attn_output.weight"), t[4], DIM, HEADS * hd, &mut r);
+        if arch == "qwen3" {
+            w.norm(&n("attn_q_norm.weight"), hd, &mut r);
+            w.norm(&n("attn_k_norm.weight"), hd, &mut r);
+        }
         w.norm(&n("ffn_norm.weight"), DIM, &mut r);
         w.mat(&n("ffn_gate.weight"), t[5], FF, DIM, &mut r);
         w.mat(&n("ffn_up.weight"), t[6], FF, DIM, &mut r);
@@ -216,6 +253,15 @@ fn a_tiny_llama_runs_on_the_simulated_gpu_like_the_cpu() {
 #[test]
 fn an_imported_mlx_4bit_llama_runs_on_the_simulated_gpu_like_the_cpu() {
     same_logits(tiny_llama([A4; 8]));
+}
+
+#[test]
+fn a_mixed_bit_qwen3_runs_on_the_simulated_gpu_like_the_cpu() {
+    use zebra::quant::{Affine, Head};
+    let id = |bits, group, head| Affine::new(bits, group, head).unwrap().id();
+    // As Fnords' imports: BF16 headers, mostly 4-bit/64, wider where it matters.
+    let a4 = id(4, 64, Head::BF16);
+    same_logits(tiny("qwen3", [id(6, 64, Head::BF16), a4, a4, id(8, 64, Head::BF16), a4, a4, id(3, 32, Head::F16), id(5, 128, Head::F32)]));
 }
 
 fn same_logits(bytes: Vec<u8>) {

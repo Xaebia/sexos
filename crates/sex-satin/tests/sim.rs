@@ -1654,6 +1654,40 @@ fn zebra_matvec_a4_matches_the_cpu_reference() {
 }
 
 #[test]
+fn zebra_matvec_affine_matches_the_cpu_reference_for_every_layout() {
+    let k = zebra(include_bytes!("zebra/matvec_affine.spv"));
+    let x = words(include_bytes!("zebra/matvec_affine.x.in.bin"));
+    let cases: [(u32, u32, u32, &[u8], &[u8]); 6] = [
+        (4, 64, 1, include_bytes!("zebra/matvec_affine.4_64_1.w.in.bin"), include_bytes!("zebra/matvec_affine.4_64_1.out.bin")),
+        (6, 64, 0, include_bytes!("zebra/matvec_affine.6_64_0.w.in.bin"), include_bytes!("zebra/matvec_affine.6_64_0.out.bin")),
+        (3, 32, 2, include_bytes!("zebra/matvec_affine.3_32_2.w.in.bin"), include_bytes!("zebra/matvec_affine.3_32_2.out.bin")),
+        (8, 128, 1, include_bytes!("zebra/matvec_affine.8_128_1.w.in.bin"), include_bytes!("zebra/matvec_affine.8_128_1.out.bin")),
+        (2, 32, 0, include_bytes!("zebra/matvec_affine.2_32_0.w.in.bin"), include_bytes!("zebra/matvec_affine.2_32_0.out.bin")),
+        (5, 128, 0, include_bytes!("zebra/matvec_affine.5_128_0.w.in.bin"), include_bytes!("zebra/matvec_affine.5_128_0.out.bin")),
+    ];
+    for (bits, group, head, w, want) in cases {
+        let (w, want) = (words(w), words(want));
+        let mut cx = Ctx::new();
+        let (vw, vx, vo) = (cx.buffer_u32(&w), cx.buffer_u32(&x), cx.buffer_u32(&[0; 8]));
+        let mut root = Root::default();
+        root.set_buffer(0, vw, (w.len() * 4) as u32).unwrap();
+        root.set_buffer(1, vx, (x.len() * 4) as u32).unwrap();
+        root.set_buffer(2, vo, 24).unwrap();
+        root.set_push(0, &[512, 6, bits, group, head]).unwrap();
+        cx.run(&k, &mut root, [2, 1, 1]);
+        let got = cx.read(vo, 8);
+        // Rows can sum close to zero (bias times sum x against the weights), so the
+        // error is measured against the largest row, not each row.
+        let scale = want.iter().fold(0f32, |m, v| m.max(f32::from_bits(*v).abs()));
+        for i in 0..6 {
+            let (g, w) = (f32::from_bits(got[i]), f32::from_bits(want[i]));
+            assert!((g - w).abs() <= 1e-5 * scale, "matvec_affine {bits}/{group}/{head}[{i}]: {g} vs {w}");
+        }
+        assert_eq!(&got[6..], &[0, 0], "rows past 6 untouched");
+    }
+}
+
+#[test]
 fn zebra_kv_store_rounds_like_the_cpu() {
     let k = zebra(include_bytes!("zebra/kv_store.spv"));
     let kin = words(include_bytes!("zebra/kv_store.k.in.bin"));
