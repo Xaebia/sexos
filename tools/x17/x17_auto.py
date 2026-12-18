@@ -72,12 +72,21 @@ def update_from_master():
     os.execv(sys.executable, [sys.executable, str(me)])
 
 
+_last_lsof = 0.0
+
+
 def ensure_bridge():
     """Keep `tether-bridge serve` up: x17_release.py writes large programs to /bin through it."""
     if not BRIDGE.exists():
         return
     if subprocess.run(['pgrep', '-f', f'tether-bridge serve --port {BRIDGE_PORT}'], capture_output=True).returncode == 0:
         return
+    # Who holds the bridge ports (logged at most every 10 minutes, for the threads reading agent.log).
+    global _last_lsof
+    if time.time() - _last_lsof > 600:
+        _last_lsof = time.time()
+        r = subprocess.run(['lsof', '-nP', f'-iTCP:{BRIDGE_PORT}', '-iTCP:7179', '-sTCP:LISTEN'], capture_output=True, text=True)
+        log('bridge ports held by: ' + (' | '.join(r.stdout.strip().splitlines()) or 'nobody'))
     # An older bridge on another port (7178, unused by the x17 since 12-14) holds the control
     # port 127.0.0.1:7179 that x17_release.py talks to; ours cannot start beside it.
     stale = subprocess.run(['pgrep', '-f', 'tether-bridge serve'], capture_output=True, text=True).stdout.split()
