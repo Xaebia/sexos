@@ -1008,9 +1008,15 @@ pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
 
     // Schedule scoreboards and fixed-latency stalls, then add CUDA's 128-byte aligned tail.
     let mut code = sched::schedule(raw);
-    code.push(Instr::new(Op::Bra { rel: -16 }));
-    while code.len() % 8 != 0 {
-        code.push(Instr::new(Op::Nop));
+    // CUDA's tail: a branch to itself, then NOPs to 128 bytes, stall 0 with yield clear.
+    let pad = sm86::Ctl { yield_: false, ..sm86::Ctl::fixed(0) };
+    for op in core::iter::once(Op::Bra { rel: -16 }).chain(core::iter::repeat(Op::Nop)) {
+        if matches!(op, Op::Nop) && code.len() % 8 == 0 {
+            break;
+        }
+        let mut i = Instr::new(op);
+        i.ctl = pad;
+        code.push(i);
     }
     let bytes = sm86::assemble(&code);
     Kernel {

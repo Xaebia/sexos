@@ -20,6 +20,7 @@ pub const PT: u8 = 7;
 pub const SR_LANEID: u8 = 0x00;
 pub const SR_TID_X: u8 = 0x21;
 pub const SR_CTAID_X: u8 = 0x25;
+pub const SR_CTAID_Y: u8 = 0x26;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SrcR<R> {
@@ -133,6 +134,11 @@ pub enum OpR<R> {
     /// Ampere tensor-core warp MMA (`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`):
     /// `d:d+3 = a:a+3 * b:b+1 + c:c+3` (4-reg FP32 accum, 4-reg FP16x2 A, 2-reg FP16x2 B).
     Hmma16816 { d: R, a: R, b: R, c: R },
+    /// Ampere int8 tensor-core warp MMA (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`):
+    /// `d:d+3 = a:a+3 * b:b+1 + c:c+3` (4-reg s32 accum, 4 regs of 4 x s8 for A, 2 for B).
+    Imma16832 { d: R, a: R, b: R, c: R },
+    /// `d = c + dot(a as 4 x s8, b as 4 x s8)` (`dp4a.s32.s32`, `IDP.4A.S8.S8`).
+    Idp4a { d: R, a: R, b: R, c: R },
     /// `d = float(s)` for an unsigned s, rounded up (the division's reciprocal seed).
     I2fRp { d: R, s: R },
     /// `d = u32(s)`, truncated toward zero, denormals flushed.
@@ -173,7 +179,6 @@ impl<R: Copy> OpR<R> {
                 | OpR::Sts { .. }
                 | OpR::Ldg { .. }
                 | OpR::Stg { .. }
-                | OpR::Hmma16816 { .. }
         )
     }
     pub fn writes_reg(&self) -> bool {
@@ -251,11 +256,17 @@ impl<R: Copy> OpR<R> {
                 f(*hi, false, 1);
                 f(*d, true, 1)
             }
-            OpR::Hmma16816 { d, a, b, c } => {
+            OpR::Hmma16816 { d, a, b, c } | OpR::Imma16832 { d, a, b, c } => {
                 f(*a, false, 4);
                 f(*b, false, 2);
                 f(*c, false, 4);
                 f(*d, true, 4)
+            }
+            OpR::Idp4a { d, a, b, c } => {
+                f(*a, false, 1);
+                f(*b, false, 1);
+                f(*c, false, 1);
+                f(*d, true, 1)
             }
             OpR::Mufu { d, s, .. } | OpR::ShflBfly { d, a: s, .. } | OpR::Lds { d, addr: s, .. } => {
                 f(*s, false, 1);
@@ -309,6 +320,8 @@ impl<R: Copy> OpR<R> {
             OpR::Hadd2F32 { d, s, high } => OpR::Hadd2F32 { s: f(s), d: f(d), high },
             OpR::F2fpF16 { d, lo, hi } => OpR::F2fpF16 { lo: f(lo), hi: f(hi), d: f(d) },
             OpR::Hmma16816 { d, a, b, c } => OpR::Hmma16816 { a: f(a), b: f(b), c: f(c), d: f(d) },
+            OpR::Imma16832 { d, a, b, c } => OpR::Imma16832 { a: f(a), b: f(b), c: f(c), d: f(d) },
+            OpR::Idp4a { d, a, b, c } => OpR::Idp4a { a: f(a), b: f(b), c: f(c), d: f(d) },
             OpR::I2fRp { d, s } => OpR::I2fRp { s: f(s), d: f(d) },
             OpR::F2iU32 { d, s } => OpR::F2iU32 { s: f(s), d: f(d) },
             OpR::Fmnmx { d, a, b, max } => OpR::Fmnmx { a: f(a), b: m(b, &mut f), d: f(d), max },
@@ -588,12 +601,33 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(24, 8, a as u64);
             w.set(32, 8, b as u64);
             w.set(64, 8, c as u64);
-            // Layout: A row (0), B col (1); C/D dtype: F32 (1, 1); shape: 16816 (2).
-            w.bit(72, false);
-            w.bit(73, true);
-            w.set(74, 2, 1);
-            w.set(76, 2, 1);
-            w.set(78, 2, 2);
+            // Modifier byte as ptxas 13.5 emits it for m16n8k16.row.col.f32.f16.f16.f32
+            // (nvdisasm: 0x000000141010723c 0x004fe20000001818 for R16, R16, R20, R24).
+            w.set(72, 8, 0x18);
+        }
+        // IMMA.16832.S8.S8 d, a.ROW, b.COL, c (ptxas 13.5, m16n8k32.row.col.s32.s8.s8.s32:
+        // 0x0000001604047237 0x008fe20000405c08 for R4, R4, R22, R8).
+        Op::Imma16832 { d, a, b, c } => {
+            base = 0x037;
+            form = 1;
+            debug_assert!(d % 4 == 0 && a % 4 == 0 && b % 2 == 0 && c % 4 == 0, "IMMA register alignment");
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            w.set(32, 8, b as u64);
+            w.set(64, 8, c as u64);
+            w.set(72, 8, 0x5c);
+            w.set(80, 8, 0x40);
+        }
+        // IDP.4A.S8.S8 d, a, b, c (ptxas 13.5, dp4a.s32.s32:
+        // 0x0000000d0c0d7226 0x010fca000000060e for R13, R12, R13, R14).
+        Op::Idp4a { d, a, b, c } => {
+            base = 0x026;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            w.set(32, 8, b as u64);
+            w.set(64, 8, c as u64);
+            w.set(72, 8, 0x06);
         }
         Op::I2fRp { d, s } => {
             base = 0x106;
@@ -906,6 +940,8 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Hadd2F32 { d, s, high } => alloc::format!("HADD2.F32 {}, -RZ, {}.{}", reg(d), reg(s), if high { "H1_H1" } else { "H0_H0" }),
         Op::F2fpF16 { d, lo, hi } => alloc::format!("F2FP.F16.F32.PACK_AB {}, {}, {}", reg(d), reg(hi), reg(lo)),
         Op::Hmma16816 { d, a, b, c } => alloc::format!("HMMA.16816.F32 {}, {}, {}, {}", reg(d), reg(a), reg(b), reg(c)),
+        Op::Imma16832 { d, a, b, c } => alloc::format!("IMMA.16832.S8.S8 {}, {}.ROW, {}.COL, {}", reg(d), reg(a), reg(b), reg(c)),
+        Op::Idp4a { d, a, b, c } => alloc::format!("IDP.4A.S8.S8 {}, {}, {}, {}", reg(d), reg(a), reg(b), reg(c)),
         Op::I2fp { d, s, signed } => alloc::format!("I2FP.F32.{} {}, {}", if signed { "S32" } else { "U32" }, reg(d), reg(s)),
         Op::I2fRp { d, s } => alloc::format!("I2F.U32.RP {}, {}", reg(d), reg(s)),
         Op::F2iU32 { d, s } => alloc::format!("F2I.FTZ.U32.TRUNC.NTZ {}, {}", reg(d), reg(s)),
