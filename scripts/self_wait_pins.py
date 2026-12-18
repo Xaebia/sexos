@@ -21,6 +21,20 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('observer', 'crates/sex-pdx/src/web.rs', 'd78da4ae8ba5ffddb25707bf435c8213a59347386af8c07a5344c5ba24476c24'),  # provider_slot maps program rows to pool slots; pure arithmetic, no waits, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/app_catalog.rs', '96497d1aeae9f520758bbb14288c3b99316b7c34fb5b63de48e760f2e030fe19'),  # program rows use pool Shell slots 264+4r; data only, no waits, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '2b429f5c23c553cf976f865c60f946f29d29c4bb373da81f214ae6a59bcfa8f7'),  # program pool: browser/program lifecycle slot read through program_rows::holder_slot; no wait, yield or listen changed, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/web.rs', '7b7d45076cdac70750a6c5a7f9def7943e244a0030629751fb3421306e1a2ac1'),  # program pool: provider_slot helper maps program rows to their pool slots; data only, no waits, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/app_catalog.rs', '7c01b5bd3f0386491ef38fa66b36b062e22c848947b41f01291ae616cd0340b4'),  # program pool: Program rows' Shell slots moved to the pool map, holder_slot/pool_row helpers and const checks; data only, no waits, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '3bee5d491a84d4416a40f55067d917c5565f99db72005d6dc3f1d666a3def4c3'),  # program pool: browser/program lifecycle slot read through program_rows::holder_slot; no wait, yield or listen changed, 2026-12-18
+
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:5d67341567a6cc391eb8b204f050c703b6984d4fb7eb78c3271bb669b76e0ba3'),  # program pool: program_pool is now re-exported from app_catalog (pub use); no wait, yield or listen changed, 2026-12-18
+
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:4d14fb9c83a811b26ec54b9bf8dbc17bb95fa45d2fb2df446283b65037c5de80'),  # program_pool module line and a compile-time check that its call number equals app_lifecycle::SYS_INFO; no wait added or changed, 2026-12-18
 
     ('observer', 'crates/sex-pdx/src/app_catalog.rs', '3079d8432443bcd46212ae535e4fe5a83a13e06e435e6b170faceff6d58b3fcd'),  # program rows 17-32 (no observer change), 2026-12-08

@@ -56,6 +56,8 @@ static mut QUERY_MODE:u8=0;
 static mut QUERIES:Vec<(u64,u64,u64,u8)>=Vec::new();
 pub const ERR_SERVICE_NOT_READY:u64=u64::MAX-1;
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;
+#[path="../crates/sex-pdx/src/program_pool.rs"]#[allow(dead_code)]pub mod program_pool;
+#[path="../crates/sex-pdx/src/program_rows.rs"]#[allow(dead_code)]pub mod program_rows;
 #[path="../crates/sex-pdx/src/app_lifecycle.rs"]mod app_lifecycle_sdk;
 pub mod app_lifecycle {
  pub use crate::app_lifecycle_sdk::*;

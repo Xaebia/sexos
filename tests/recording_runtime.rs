@@ -11,6 +11,11 @@ mod crash_wire;
 #[path = "../crates/sex-pdx/src/desktop_recording.rs"]
 pub mod desktop_recording;
 #[path="../crates/sex-pdx/src/document.rs"]pub mod document;
+#[path = "../crates/sex-pdx/src/program_pool.rs"]
+#[allow(dead_code)]
+pub mod program_pool;
+#[path = "../crates/sex-pdx/src/program_rows.rs"]
+pub mod program_rows;
 #[path = "../crates/sex-pdx/src/fs.rs"]
 pub mod fs;
 #[path = "../crates/sex-pdx/src/app_lifecycle.rs"]

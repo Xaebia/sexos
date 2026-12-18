@@ -599,7 +599,7 @@ pub extern "C" fn _start() -> ! {
         restricted_routes::poll();
         recorder_idle_poll();
         unsafe {DESKTOP_RECORDING.poll(sex_pdx::get_ticks());}
-        unsafe { program_rebirth_poll(); launch_poll(); }
+        unsafe { program_rebirth_poll(); program_pool_close_poll(); launch_poll(); }
         unsafe { session::save(); }
         unsafe { record_spawn_poll(); }
         unsafe { fullscreen::poll(); program_resize_flush(); }

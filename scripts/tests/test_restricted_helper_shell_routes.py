@@ -50,7 +50,7 @@ mod app_lifecycle{
 #[cfg(test)]mod tests{
 use super::*;use core::sync::atomic::Ordering;
 #[test]fn held_subject_guards_reject_reuse_and_role_escalation_before_delivery(){
- crate::restricted_pool::initialize();let mut kernel=Kernel;let r=kernel.reserve().unwrap();assert_eq!((r.previous.pd,r.previous.task,r.slot),(43,43,250));assert!(crate::restricted_pool::reserved(43));
+ crate::restricted_pool::initialize();let mut kernel=Kernel;let r=kernel.reserve().unwrap();assert_eq!((r.previous.pd,r.previous.task,r.slot),(43,43,crate::app_catalog::by_target(43).unwrap().activation_slot.unwrap()));assert!(crate::restricted_pool::reserved(43));
  let child=kernel.copy(r,100).unwrap();assert_eq!(child,Subject{pd:43,task:43});assert!(kernel.bound(r,child));assert!(matches!(kernel.activate(r,child),Activation::Active));
  kernel.kill(Subject{task:44,..child});assert_eq!(crate::FORCED.load(Ordering::SeqCst),0);kernel.kill(child);assert_eq!(crate::FORCED.load(Ordering::SeqCst),1);
  assert!(!retired(child));crate::STATE.store(4,Ordering::SeqCst);assert!(retired(child));crate::TASK.store(44,Ordering::SeqCst);assert!(!retired(child));assert!(!kernel.ready(child,0));assert_eq!(crate::REPLIED.load(Ordering::SeqCst),0);

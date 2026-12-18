@@ -17,6 +17,15 @@ pub const DATA_MAX: usize = CACHE_AT - PATH_BYTES;
 pub const IO_MAX: usize = DATA_MAX & !4095;
 /// Program rows follow the Spindles in the provider slots and regions.
 pub const PROGRAM_INDEX_BASE: usize = crate::app_catalog::SPINDLE_TARGETS.len();
+/// The provider slot for client `index` in Files' table: Spindles (and browsers) at
+/// `PROVIDER_SLOT_BASE + index`, program rows at their `program_pool` slot.
+pub const fn provider_slot(index: usize) -> u64 {
+    if index < PROGRAM_INDEX_BASE { return PROVIDER_SLOT_BASE + index as u64; }
+    match crate::program_pool::slot(crate::program_pool::Holder::Files, crate::program_pool::Grant::Provider, index - PROGRAM_INDEX_BASE) {
+        Some(slot) => slot as u64,
+        None => panic!("no such program row"),
+    }
+}
 /// First filesystem sector: past the fixed DiskFS area and the program store.
 pub const BASE_LBA: u64 = 131072;
 /// A disk smaller than this has no filesystem.

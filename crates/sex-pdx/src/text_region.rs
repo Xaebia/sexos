@@ -17,7 +17,17 @@ const _: () = assert!(COUNT <= 64 && {
     while i < COUNT { let l = INCARNATIONS[i].lifecycle_slot as u64; if l >= DISPLAY_FIRST_SLOT && l < DISPLAY_FIRST_SLOT + 64 { clear = false; } i += 1; }
     clear
 });
-pub const fn display_slot(index: usize) -> u64 { DISPLAY_FIRST_SLOT + index as u64 }
+/// Display's view of catalog row `index`: a program row's comes from the program pool's
+/// map, every other row's is `DISPLAY_FIRST_SLOT + index`.
+pub const fn display_slot(index: usize) -> u64 {
+    match crate::program_rows::pool_row(&INCARNATIONS[index]) {
+        Some(row) => match crate::program_pool::slot(crate::program_pool::Holder::Display, crate::program_pool::Grant::Text, row) {
+            Some(slot) => slot as u64,
+            None => panic!("no such program row"),
+        },
+        None => DISPLAY_FIRST_SLOT + index as u64,
+    }
+}
 pub const fn region_id(index: usize) -> u32 { assert!(index < COUNT); 0x3000 + index as u32 }
 /// Descriptive row lookup. The kernel-held capability is the authority.
 pub fn index_of(target: u32) -> Option<usize> { INCARNATIONS.iter().position(|row| row.target == target) }
