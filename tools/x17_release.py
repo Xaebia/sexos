@@ -16,7 +16,7 @@
    (`tether-bridge call fs_write`) when it is connected, else Spindle's push-file (16 MiB
    at most per file).
 """
-import argparse, functools, http.server, json, os, re, shutil, subprocess, sys, tarfile, tempfile, threading, time
+import argparse, atexit, functools, http.server, json, os, re, shutil, subprocess, sys, tarfile, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +76,17 @@ def bridge(method, params, timeout=900):
         return {'ok': False, 'error': r.stdout + r.stderr}
 
 
+def sweep_old_work_dirs(max_age_s=2 * 3600):
+    """Remove x17-release-* temp folders left by runs that were killed (atexit never ran)."""
+    for old in Path(tempfile.gettempdir()).glob('x17-release-*'):
+        try:
+            if old.is_dir() and time.time() - old.stat().st_mtime > max_age_s:
+                shutil.rmtree(old, ignore_errors=True)
+                print(f'[release] removed old work dir {old}', flush=True)
+        except OSError:
+            pass
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--run', required=True, help='GitHub Actions run id with a sexos-image artifact')
@@ -89,7 +100,11 @@ def main():
                    help='afterwards put the GSP pack on the ESP (firmware nvidia), start the "SexOS with NVIDIA GPU" entry once and print its receipt')
     a = p.parse_args()
 
+    sweep_old_work_dirs()
     work = Path(tempfile.mkdtemp(prefix='x17-release-'))
+    # Every exit path (a failed download, tar, signing or install too) removes the
+    # ~840 MB artifact and its unpacked copy: the Mac must keep its free space.
+    atexit.register(shutil.rmtree, work, True)
     print(f'[release] work dir {work}', flush=True)
     sh('gh', 'run', 'download', a.run, '-R', 'Xaebia/sexos', '-n', 'sexos-image', '-D', str(work))
     members = ['iso_root/boot.img', 'iso_root/programs'] + (['iso_root/firmware/NVGSP.PAK'] if a.nvidia else [])
