@@ -149,6 +149,59 @@ fn two_peers_call_each_other() {
     assert_eq!(r.peer(a).unwrap().connection, "closed");
 }
 
+/// Lip sync: the receiver turns each packet's RTP timestamp into the sender's capture
+/// time from the Sender Reports, and sound and pictures captured together land together.
+/// (Before, picture timestamps were XORed with the SSRC and the reports used another
+/// line, so a receiver like Chrome or Meet could not line them up.)
+#[test]
+fn sender_reports_let_the_receiver_line_up_sound_and_pictures() {
+    let mut r = Rtc::new([9; 32]);
+    let a = call(&mut r, &["new", "", "all"])["id"].as_u64().unwrap() as u32;
+    let b = call(&mut r, &["new", "", "all"])["id"].as_u64().unwrap() as u32;
+    let (sa, sb) = (a.to_string(), b.to_string());
+    call(&mut r, &["addtrack", &sa, "audio", "sendrecv", "mic", "s1", "tmic", ""]);
+    call(&mut r, &["addtrack", &sa, "video", "sendrecv", "camera", "s1", "tcam", ""]);
+    let offer = call(&mut r, &["offer", &sa])["sdp"].as_str().unwrap().to_string();
+    call(&mut r, &["local", &sa, "offer", ""]);
+    call(&mut r, &["remote", &sb, "offer", &offer]);
+    let answer = call(&mut r, &["answer", &sb])["sdp"].as_str().unwrap().to_string();
+    call(&mut r, &["local", &sb, "answer", &answer]);
+    call(&mut r, &["remote", &sa, "answer", &answer]);
+    let socks = [(a, "10.0.2.15:41001".parse().unwrap()), (b, "10.0.2.15:41002".parse().unwrap())];
+    run(&mut r, &socks, 1500);
+    assert_eq!(r.peer(a).unwrap().connection, "connected");
+    let (w, h) = (160, 120);
+    let (vkey, akey) = (format!("rtc:{b}:1"), format!("rtc:{b}:0"));
+    let mut video_lag = Vec::new();
+    let mut audio_lag = Vec::new();
+    // 4 s of a real-time call: 20 ms of sound every 20 ms, pictures as the encoder takes them.
+    for t in 0..200u32 {
+        let mut px = vec![0xff10_2030u32; w * h];
+        px[(t as usize * 7) % (w * h)] = 0xffff_ffff;
+        r.send_picture("camera", &px, w, h);
+        r.send_sound("mic", &[[500i16, 500]; 960]);
+        run(&mut r, &socks, 20);
+        while let Some((_, key, f)) = r.poll_frame() {
+            let Some((vclock, audio)) = r.sync_clocks(&vkey) else { panic!("no sync info for {vkey}") };
+            let (ak, aclock) = audio.expect("the camera's stream has a sound track");
+            assert_eq!(ak, akey, "pairs by remote stream id");
+            let (Some(vc), Some(ac)) = (vclock, aclock) else { continue };
+            let lag = |ms: i64| r.now as i64 - ms;
+            if key == vkey { video_lag.push(lag(vc.sender_ms(f.timestamp))); }
+            if key == akey { audio_lag.push(lag(ac.sender_ms(f.timestamp))); }
+        }
+    }
+    assert!(video_lag.len() > 20 && audio_lag.len() > 60, "measured {} pictures, {} sound packets", video_lag.len(), audio_lag.len());
+    // Every packet maps to a capture time in the recent past (packets go out once per step).
+    for (what, v) in [("video", &video_lag), ("audio", &audio_lag)] {
+        let (lo, hi) = (*v.iter().min().unwrap(), *v.iter().max().unwrap());
+        assert!(lo >= -2 && hi <= 45, "{what} lag {lo}..{hi} ms");
+    }
+    let med = |v: &mut Vec<i64>| { v.sort(); v[v.len() / 2] };
+    let skew = med(&mut video_lag) - med(&mut audio_lag);
+    assert!(skew.abs() <= 25, "sound and pictures captured together map {skew} ms apart");
+}
+
 #[test]
 fn loopback_datachannel_sctp_over_dtls() {
     let mut r = Rtc::new([9u8; 32]);

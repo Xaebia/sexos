@@ -46,6 +46,10 @@
       <div class="pane-title">Remote Peer (WebRTC VP8 + Opus)</div>
       <video id="remoteVideo" autoplay playsinline></video>
     </div>
+    <div class="pane" id="remoteScreenPane" style="display:none">
+      <div class="pane-title">Remote Screen Share</div>
+      <video id="remoteScreen" autoplay playsinline muted></video>
+    </div>
   </div>
 
   <div class="controls">
@@ -80,6 +84,13 @@
 (function() {
   const localVideo = document.getElementById('localVideo');
   const remoteVideo = document.getElementById('remoteVideo');
+  const remoteScreen = document.getElementById('remoteScreen');
+  // about:meet#auto starts the loopback call by itself (camera + mic); #auto+screen also
+  // sends a screen share as a second picture track, as Meet and Jitsi do. The x17 checks
+  // use it; Kaleidoscope logs [web.call] lines (frame rate, lip sync) every 10 s.
+  const autoMode = /(^#|[#+&])auto\b/.test(location.hash);
+  const autoScreen = autoMode && /screen/.test(location.hash);
+  let screenStreamId = null;
   const recIndicator = document.getElementById('recIndicator');
   const badge = document.getElementById('statusBadge');
   const statsOut = document.getElementById('statsOut');
@@ -156,6 +167,11 @@
       pc1.onconnectionstatechange = () => setStatus('Call: ' + pc1.connectionState + ' (ICE: ' + pc1.iceConnectionState + ')');
 
       pc2.ontrack = e => {
+        if (screenStreamId && e.streams && e.streams[0] && e.streams[0].id === screenStreamId) {
+          remoteScreen.srcObject = e.streams[0];
+          document.getElementById('remoteScreenPane').style.display = '';
+          return;
+        }
         if (e.streams && e.streams[0]) {
           remoteVideo.srcObject = e.streams[0];
         } else {
@@ -182,6 +198,13 @@
         if (track.kind === 'audio') {
           await track.applyConstraints({ echoCancellation: aecOn });
         }
+      }
+      if (autoScreen) {
+        // The screen goes as its own stream and track next to the camera.
+        const shared = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        screenStreamId = shared.id;
+        for (const t of shared.getVideoTracks()) pc1.addTrack(t, shared);
+        logChat('System', 'Screen share added as a second track');
       }
 
       const offer = await pc1.createOffer();
@@ -317,6 +340,7 @@
   }
   btnSend.onclick = sendChat;
   chatInput.onkeydown = e => { if (e.key === 'Enter') sendChat(); };
+  if (autoMode) startCall();
 })();
 </script>
 </body>

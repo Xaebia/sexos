@@ -159,6 +159,8 @@ pub struct Transceiver {
     /// The peer's msid for this m-line: stream ids and track id.
     pub remote_streams: Vec<String>,
     pub remote_track: String,
+    /// The peer's last Sender Report for this track: its RTP clock tied to its wall clock.
+    pub remote_sr: Option<crate::lipsync::SrClock>,
     jitter: Option<JitterBuffer>,
     depack: Option<(u8, Depack)>,
     rstats: ReceiveStats,
@@ -182,7 +184,7 @@ impl Transceiver {
             mid: None, kind, direction, current_direction: None, negotiated: None, stopped: false, mline: None, from_add_track: false,
             source: None, track_id, stream_ids: Vec::new(), encodings: alloc::vec![Encoding::default()], preferences: Vec::new(),
             codecs: Vec::new(), ssrc, cname: cname.into(), stream: RtpStream::new(ssrc, 0, seq), vp8: Default::default(), remote_ssrc: None,
-            remote_streams: Vec::new(), remote_track: String::new(), jitter: None, depack: None, rstats: ReceiveStats::default(),
+            remote_streams: Vec::new(), remote_track: String::new(), remote_sr: None, jitter: None, depack: None, rstats: ReceiveStats::default(),
             sent: SendStats::default(), received: RecvStats::default(), want_keyframe: true, pli_at: 0, encoder: None, opus_encoder: None, next_frame_ms: 0,
             audio_buf: Vec::new(), opus_buf: Vec::new(), audio_ts: 0, video_ts_base: None,
         }
@@ -1099,8 +1101,12 @@ impl Peer {
                 }
                 Rtcp::Remb { bitrate, .. } => self.remb_bps = Some(bitrate.min(u32::MAX as u64) as u32),
                 Rtcp::TransportCc(fb) => self.bwe.on_feedback(&fb, (now * 1000) as i64),
-                Rtcp::SenderReport { ssrc, ntp, reports, .. } => {
-                    if let Some(t) = self.transceivers.iter_mut().find(|t| t.remote_ssrc == Some(ssrc)) { t.rstats.sender_report(ntp, now); }
+                Rtcp::SenderReport { ssrc, ntp, rtp_ts, reports, .. } => {
+                    if let Some(t) = self.transceivers.iter_mut().find(|t| t.remote_ssrc == Some(ssrc)) {
+                        t.rstats.sender_report(ntp, now);
+                        let clock = t.codecs.first().map_or(if t.kind == Kind::Video { 90_000 } else { 48_000 }, |c| c.codec.clock());
+                        t.remote_sr = Some(crate::lipsync::SrClock::new(ntp, rtp_ts, clock));
+                    }
                     self.reports(now, &reports);
                 }
                 Rtcp::ReceiverReport { reports, .. } => self.reports(now, &reports),
@@ -1269,7 +1275,14 @@ impl Peer {
                     if let Some(r) = t.remote_ssrc { if t.received.packets > 0 { reports.push(t.rstats.report(r, now)); } }
                     if t.sent.packets > 0 {
                         let clock = t.send_codec().map_or(90_000, |c| c.codec.clock()) as u64;
-                        let rtp_ts = match t.video_ts_base { Some(_) => (now * clock / 1000) as u32, None => t.audio_ts };
+                        // The RTP time of what is being captured now, on the same line as the
+                        // packets: pictures from their start, sound from the samples sent plus
+                        // those still waiting to fill a packet.
+                        let rtp_ts = match t.video_ts_base {
+                            Some(base) if clock == 90_000 => crate::host::video_rtp_ts(now, base, t.ssrc),
+                            Some(base) => ((now.saturating_sub(base) * clock / 1000) as u32).wrapping_add(t.ssrc),
+                            None => t.audio_ts.wrapping_add(if clock == 8_000 { t.audio_buf.len() } else { t.opus_buf.len() } as u32),
+                        };
                         if let Rtcp::SenderReport { ssrc, ntp, rtp_ts, packets, octets, .. } = t.stream.sender_report(n, rtp_ts) {
                             out.push(Rtcp::SenderReport { ssrc, ntp, rtp_ts, packets, octets, reports });
                         }

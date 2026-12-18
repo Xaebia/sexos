@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod g711;
+pub mod lipsync;
 pub mod opus;
 pub mod sctp;
 pub mod vp8;

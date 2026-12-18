@@ -9,6 +9,7 @@
 //! decodes and shows what `poll_frame` hands out.
 use crate::peer::{Config, Encoding, Error, Event, Peer, Received, SdpType, Server};
 use crate::{g711, opus, sctp, vp8, Codec, Kind};
+use crate::lipsync::SrClock;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -324,6 +325,21 @@ impl Rtc {
         self.collect();
     }
 
+    /// Lip-sync clocks for the remote picture `key` (`rtc:ID:N`): its own Sender Report
+    /// clock, and the sound track it goes with (same remote stream id, else the peer's
+    /// first sound track) with that track's clock.
+    pub fn sync_clocks(&self, key: &str) -> Option<(Option<SrClock>, Option<(String, Option<SrClock>)>)> {
+        let mut f = key.strip_prefix("rtc:")?.split(':');
+        let (id, ti): (u32, usize) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
+        let p = &self.peers.iter().find(|e| e.id == id)?.peer;
+        let v = p.transceivers.get(ti)?;
+        if v.kind != Kind::Video { return None; }
+        let audio = |shared: bool| p.transceivers.iter().enumerate().find(|(_, t)| t.kind == Kind::Audio && t.remote_ssrc.is_some()
+            && (!shared || t.remote_streams.iter().any(|s| s != "-" && v.remote_streams.contains(s))));
+        let a = audio(true).or_else(|| audio(false)).map(|(ai, t)| (format!("rtc:{id}:{ai}"), t.remote_sr));
+        Some((v.remote_sr, a))
+    }
+
     pub fn poll_timeout(&self) -> Option<u64> { self.peers.iter().filter_map(|e| e.peer.poll_timeout()).min() }
 
     /// Encodes and sends a camera (or other) picture on every transceiver sending `source`.
@@ -358,7 +374,9 @@ impl Rtc {
                 enc.set_rate(target, fps);
                 let f = enc.encode_argb(pic, ew, eh);
                 let base = *t.video_ts_base.get_or_insert(now);
-                let ts = ((now - base) * 90) as u32 ^ t.ssrc;
+                // A random start (the SSRC) plus elapsed 90 kHz ticks, as RFC 3550 asks; the sender
+                // reports in peer.rs use the same line, so receivers can lip-sync.
+                let ts = video_rtp_ts(now, base, t.ssrc);
                 t.sent.width = ew as u32;
                 t.sent.height = eh as u32;
                 p.send_frame(now, ti, &f.data, f.keyframe, ts);
@@ -526,5 +544,25 @@ fn hex_nibble(c: u8) -> Option<u8> {
         b'a'..=b'f' => Some(c - b'a' + 10),
         b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
+    }
+}
+
+/// The RTP timestamp of a picture sent at local `now` on a track that started at `base`:
+/// the SSRC as the random start plus 90 kHz ticks (wrapping, never XOR: XOR made the
+/// timestamps jump backwards and away from the sender reports).
+pub fn video_rtp_ts(now: u64, base: u64, ssrc: u32) -> u32 { ((now.saturating_sub(base) * 90) as u32).wrapping_add(ssrc) }
+
+#[cfg(test)]
+mod lipsync_tests {
+    use super::video_rtp_ts;
+    #[test]
+    fn picture_timestamps_only_go_forward() {
+        let ssrc = 0x5a5a_ffff;
+        let mut last = video_rtp_ts(0, 0, ssrc);
+        for ms in 1..5000u64 {
+            let ts = video_rtp_ts(ms, 0, ssrc);
+            assert_eq!(ts.wrapping_sub(last), 90, "at {ms} ms");
+            last = ts;
+        }
     }
 }
