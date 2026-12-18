@@ -1,2 +1,0 @@
-change = 11
-reason = "Raised by 11. Expose Intel RAPL package energy (MSR_RAPL_POWER_UNIT 0x606 and MSR_PKG_ENERGY_STATUS 0x611) through SYS_POWER::RAPL (SENSE|REQUEST|PROFILE), gated on non-hypervisor Intel Tiger Lake. Ring-0 RDMSR is required because ring-3 servers cannot read MSRs directly; kernel-mode total stays well under ceiling."

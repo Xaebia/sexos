@@ -28,7 +28,7 @@ impl Config for Sim {
         if at == PM_AT + 4 {
             self.pmcsr_written = value;
             let (from, to) = (s[i] & 3, value & 3);
-            s[i] = (s[i] & !3) | to;
+            s[i] = (s[i] & !(3 | (1 << 8))) | (value & (3 | (1 << 8)));
             // Coming out of D3hot without No_Soft_Reset: the function forgets its setup.
             if from == 3 && to == 0 && reset {
                 for w in &mut s[1..16] { if *w != 0 { *w &= 0x00FF_0000; } }
@@ -408,4 +408,20 @@ fn pm_errors() {
     pm::set_state(&mut s, SSD, pm::D3HOT, &mut saved).unwrap();
     assert_eq!(s.pmcsr_written & (1 << 15), 0);
     assert_eq!(s.pmcsr_written & 3, 3);
+}
+
+#[test]
+fn runtime_d3hot_configures_pme_and_restores_d0() {
+    let mut s = laptop();
+    s.soft_reset.push(SSD);
+    programmed_ssd(&mut s);
+    s.space.get_mut(&SSD).unwrap()[(PM_AT / 4) as usize] |= 1 << 30;
+    assert!(pm::supports_pme_d3hot(&mut s, SSD));
+    let mut saved = None;
+    let down = pm::runtime_d3hot(&mut s, SSD, true, true, &mut saved).unwrap();
+    assert_eq!((down.from, down.to), (0, 3));
+    assert_ne!(s.read(SSD, PM_AT + 4) & (1 << 8), 0);
+    let up = pm::runtime_d3hot(&mut s, SSD, false, false, &mut saved).unwrap();
+    assert_eq!((up.from, up.to, up.restored), (3, 0, true));
+    assert_eq!(s.read(SSD, PM_AT + 4) & (1 << 8), 0);
 }

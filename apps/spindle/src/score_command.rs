@@ -9,7 +9,7 @@
 //! - mem: physical memory still free (kernel frames), kernel heap, program pool in use.
 //! - idle: share of all cores idle over two seconds (`SYS_STATS OP_OVERVIEW`).
 //! - power: synchronized window (`score power [seconds] [video]`) sampling ACPI
-//!   `_BST` (`[sexacpi.battery.rate]`), Intel RAPL pkg energy (`power::rapl`),
+//!   `_BST` (`[sexacpi.battery.rate]`), Intel/AMD RAPL pkg energy (`power::rapl`),
 //!   brightness %, dGPU state, Wi-Fi PS state, and CPU EPP profile.
 //! - launch NAME TAG: asks the Shell to run NAME and times, by the TSC, until a log line
 //!   holding TAG appears (Jot's `[jot.ready]` = its first window is up).
@@ -248,7 +248,7 @@ fn power_window(window_s: u64, is_video: bool, sb: &mut Scrollback) {
     let rapl1 = sex_pdx::power::rapl().ok();
     let dt_ms = t1.saturating_sub(t0).max(1);
     let rapl_mw = match (rapl0, rapl1) {
-        (Some((_, esu, raw0)), Some((_, _, raw1))) if window_s > 0 => {
+        (Some((esu, raw0)), Some((_, raw1))) if window_s > 0 => {
             Some(sex_pdx::power::rapl_delta_uj(raw0, raw1, esu) / dt_ms)
         }
         _ => None,
