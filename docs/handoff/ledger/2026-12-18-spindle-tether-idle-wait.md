@@ -13,4 +13,4 @@ part, Spindle waits with `sys_wait_self_ticks` (at most 64 ticks), which a
 network answer, a key or any other message ends early. Every other busy part keeps
 the old yield path. Live tether polling (40 ms) and command latency are unchanged.
 
-Proof: scripts/x17/checks/pr-spindle-idle.toml (`score syscalls` under 100k/s).
+Proof: scripts/x17/checks/pr-1511.toml (`score syscalls` under 100k/s).

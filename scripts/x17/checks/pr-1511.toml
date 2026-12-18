@@ -1,7 +1,6 @@
 # Spindle sleeps while only the tether works (was: try_listen + sys_yield in a loop,
 # about 5M system calls/s on an idle x17 with `tether listen` up).
-# Rename to pr-<number>.toml once the PR has a number.
-name = "pr-spindle-idle"
+name = "pr-1511"
 about = "Spindle idles while the tether listens or polls: whole-system syscalls/s stays low"
 proof = "P3"
 
