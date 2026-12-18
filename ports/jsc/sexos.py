@@ -38,12 +38,6 @@ def main():
          "WTF_OS_SEXOS 1")
     edit(os_h, "    || OS(OPENBSD)          \\\n", "    || OS(OPENBSD)          \\\n    || OS(SEXOS)            \\\n", "|| OS(SEXOS)")
 
-    # Disable signal-based thread suspension and WRPKRU on SexOS.
-    use_h = wk / "Source/WTF/wtf/PlatformUse.h"
-    edit(use_h, "#if OS(UNIX)\n#define USE_PTHREADS 1\n#endif\n",
-         "#if OS(UNIX)\n#define USE_PTHREADS 1\n#endif\n\n#if OS(SEXOS)\n#define USE_PTHREAD_SIGNALS_FOR_SUSPENSION 0\n#endif\n",
-         "USE_PTHREAD_SIGNALS_FOR_SUSPENSION 0")
-
     # CMake resets UNIX for a "Generic" system, so name SexOS in the OS switch and include PlatformSexOS.cmake.
     edit(wk / "Source/cmake/WebKitCommon.cmake",
          "    else ()\n        message(FATAL_ERROR \"Unknown OS",

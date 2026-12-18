@@ -80,7 +80,8 @@ impl Browser {
         let boxes: Vec<Jarbox> = s.tabs.iter().map(|k| {
             if k.container == 0 { Jarbox::Own } else { Jarbox::Container(k.container) }
         }).collect();
-        for (k, &jarbox) in s.tabs.iter().zip(boxes.iter()) {
+        let plan = s.restore_plan();
+        for ((k, &jarbox), &eager) in s.tabs.iter().zip(boxes.iter()).zip(plan.iter()) {
             let mut t = Tab::blank(self);
             (t.jar, t.storage) = self.profile.store(&mut self.window, jarbox, super::wall());
             t.jarbox = jarbox;
@@ -91,9 +92,9 @@ impl Browser {
             t.history = k.history.clone();
             t.forward = k.forward.clone();
             t.scroll = k.scroll;
-            t.restore = Some(k.url.clone());
+            t.restore = if eager { None } else { Some(k.url.clone()) };
             t.restore_scroll = (k.scroll > 0).then_some(k.scroll);
-            self.tab_isolation.note_tab_origin(t.id, &k.origin, 8 * 1024 * 1024, false);
+            self.tab_isolation.note_tab_origin(t.id, &k.origin, 8 * 1024 * 1024, eager);
             self.tabs.push(t);
         }
         self.groups = s.groups.clone();

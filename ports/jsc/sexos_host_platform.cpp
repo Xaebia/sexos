@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-#include "sexos_webcore_pal.h"
+#include "sexos_host_platform.h"
 #include "sexos_jsc_platform.h"
 
 #include <algorithm>
@@ -13,8 +13,8 @@
 
 namespace {
 
-std::atomic<bool> g_pal_initialized{false};
-SexosWebCorePalHooks g_pal_hooks{};
+std::atomic<bool> g_host_initialized{false};
+SexosHostPlatformHooks g_host_hooks{};
 
 constexpr size_t kPageSize = 4096;
 
@@ -136,11 +136,10 @@ int32_t sexos_platform_display_present(
 ) {
     if (!display || !argb_pixels || width == 0 || height == 0 || stride_pixels < width)
         return -22;
-    /* WebCore graphics PAL delegates frame presentation to Kaleidoscope's window surface. */
-    if (!g_pal_initialized.load(std::memory_order_acquire) || !g_pal_hooks.present_frame)
+    if (!g_host_initialized.load(std::memory_order_acquire) || !g_host_hooks.present_frame)
         return -38;
-    int32_t rc = g_pal_hooks.present_frame(
-        g_pal_hooks.userdata,
+    int32_t rc = g_host_hooks.present_frame(
+        g_host_hooks.userdata,
         argb_pixels,
         width,
         height,
@@ -155,15 +154,15 @@ void sexos_platform_display_destroy(SexosPlatformDisplay *display) {
     delete display;
 }
 
-int32_t sexos_webcore_pal_init(const SexosWebCorePalHooks *hooks) {
+int32_t sexos_host_platform_init(const SexosHostPlatformHooks *hooks) {
     if (!hooks)
         return -22;
-    g_pal_hooks = *hooks;
-    g_pal_initialized.store(true, std::memory_order_release);
+    g_host_hooks = *hooks;
+    g_host_initialized.store(true, std::memory_order_release);
     return 0;
 }
 
-int32_t sexos_webcore_pal_fetch(
+int32_t sexos_host_platform_fetch(
     const char *method,
     const char *url,
     const char *headers,
@@ -173,11 +172,10 @@ int32_t sexos_webcore_pal_fetch(
 ) {
     if (!method || !url)
         return -22;
-    /* WebCore network PAL delegates HTTP/TLS fetches to Kaleidoscope / sex-fetch. */
-    if (!g_pal_initialized.load(std::memory_order_acquire) || !g_pal_hooks.network_fetch)
+    if (!g_host_initialized.load(std::memory_order_acquire) || !g_host_hooks.network_fetch)
         return -38;
-    return g_pal_hooks.network_fetch(
-        g_pal_hooks.userdata,
+    return g_host_hooks.network_fetch(
+        g_host_hooks.userdata,
         method,
         url,
         headers ? headers : "",
@@ -187,18 +185,18 @@ int32_t sexos_webcore_pal_fetch(
     );
 }
 
-uint64_t sexos_webcore_pal_now_ms(void) {
-    if (g_pal_initialized.load(std::memory_order_acquire) && g_pal_hooks.now_ms)
-        return g_pal_hooks.now_ms(g_pal_hooks.userdata);
+uint64_t sexos_host_platform_now_ms(void) {
+    if (g_host_initialized.load(std::memory_order_acquire) && g_host_hooks.now_ms)
+        return g_host_hooks.now_ms(g_host_hooks.userdata);
     return 0;
 }
 
-int32_t sexos_webcore_pal_status(char *out_buf, size_t out_cap, size_t *out_len) {
-    const bool ready = g_pal_initialized.load(std::memory_order_acquire);
-    std::string status = std::string("wtf+jsc+webcore_pal(init=")
+int32_t sexos_host_platform_status(char *out_buf, size_t out_cap, size_t *out_len) {
+    const bool ready = g_host_initialized.load(std::memory_order_acquire);
+    std::string status = std::string("wtf+jsc+host_platform(init=")
         + (ready ? "1" : "0")
-        + ",net_delegate=" + (ready && g_pal_hooks.network_fetch ? "sex-fetch" : "unset")
-        + ",gfx_delegate=" + (ready && g_pal_hooks.present_frame ? "kaleidoscope" : "unset")
+        + ",net_delegate=" + (ready && g_host_hooks.network_fetch ? "sex-fetch" : "unset")
+        + ",gfx_delegate=" + (ready && g_host_hooks.present_frame ? "kaleidoscope" : "unset")
         + ",full_engine=0)";
     write_status_str(status, out_buf, out_cap, out_len);
     return 0;

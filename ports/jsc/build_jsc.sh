@@ -55,7 +55,7 @@ cmake --build "$WORK/build" --target jsc -- "${KEEP[@]}"
 "$SYSROOT/bin/x86_64-sexos-clang++" -std=c++20 -O2 -Wall -Wextra -Werror \
   -fPIC -mno-red-zone -fno-stack-protector -ffunction-sections -fdata-sections \
   -I"$ROOT/ports/jsc" \
-  -c "$ROOT/ports/jsc/sexos_webcore_pal.cpp" -o "$WORK/build/sexos_webcore_pal.o"
+  -c "$ROOT/ports/jsc/sexos_host_platform.cpp" -o "$WORK/build/sexos_host_platform.o"
 
 AR_BIN=$("$SYSROOT/bin/x86_64-sexos-ar" --version >/dev/null 2>&1 && echo "$SYSROOT/bin/x86_64-sexos-ar" || command -v llvm-ar)
 # Static JSC splits LLInt and bytecode/JIT objects into CMake OBJECT subtargets
@@ -75,16 +75,34 @@ fi
 rm -f "$WORK/build/lib/libJavaScriptCoreJIT.a"
 "$AR_BIN" qcs "$WORK/build/lib/libJavaScriptCoreJIT.a" "${JSC_SUB_OBJS[@]}"
 "$AR_BIN" rcs "$WORK/build/lib/libsexos_jsc_bridge.a" \
-  "$WORK/build/sexos_jsc_bridge.o" "$WORK/build/sexos_webcore_pal.o"
-python3 "$ROOT/scripts/key_bytes.py" "$WORK/build/bin/jsc" "$WORK/build/sexos_jsc_bridge.o" "$WORK/build/sexos_webcore_pal.o"
+  "$WORK/build/sexos_jsc_bridge.o" "$WORK/build/sexos_host_platform.o"
+"$SYSROOT/bin/x86_64-sexos-clang" -std=c11 -O2 -Wall -Wextra -Werror \
+  -fPIC -mno-red-zone -fno-stack-protector -ffunction-sections -fdata-sections \
+  -I"$ROOT/ports/jsc" \
+  -c "$ROOT/ports/jsc/smoke_eval.c" -o "$WORK/build/smoke_eval.o"
+"$SYSROOT/bin/x86_64-sexos-clang++" \
+  "$WORK/build/smoke_eval.o" \
+  -Wl,--start-group \
+  "$WORK/build/lib/libsexos_jsc_bridge.a" \
+  "$WORK/build/lib/libJavaScriptCore.a" \
+  "$WORK/build/lib/libJavaScriptCoreJIT.a" \
+  "$WORK/build/lib/libWTF.a" \
+  "$WORK/build/lib/libbmalloc.a" \
+  "$SYSROOT/lib/libicui18n.a" \
+  "$SYSROOT/lib/libicuuc.a" \
+  "$SYSROOT/lib/libicudata.a" \
+  -Wl,--end-group \
+  -o "$WORK/build/bin/jsc_smoke_eval"
+python3 "$ROOT/scripts/key_bytes.py" "$WORK/build/bin/jsc" "$WORK/build/bin/jsc_smoke_eval" "$WORK/build/sexos_jsc_bridge.o" "$WORK/build/sexos_host_platform.o"
 
 if [[ -n "${SEXOS_JSC_INSTALL_DIR:-}" ]]; then
-  mkdir -p "$SEXOS_JSC_INSTALL_DIR/lib" "$SEXOS_JSC_INSTALL_DIR/include/sexos" "$SEXOS_JSC_INSTALL_DIR/cmake"
+  mkdir -p "$SEXOS_JSC_INSTALL_DIR/lib" "$SEXOS_JSC_INSTALL_DIR/bin" "$SEXOS_JSC_INSTALL_DIR/include/sexos" "$SEXOS_JSC_INSTALL_DIR/cmake"
+  cp "$WORK/build/bin/jsc_smoke_eval" "$SEXOS_JSC_INSTALL_DIR/bin/"
   cp "$WORK/build/lib/libsexos_jsc_bridge.a" "$WORK/build/lib/libJavaScriptCore.a" \
      "$WORK/build/lib/libJavaScriptCoreJIT.a" "$WORK/build/lib/libWTF.a" \
      "$WORK/build/lib/libbmalloc.a" "$SEXOS_JSC_INSTALL_DIR/lib/"
   cp "$ROOT/ports/jsc/sexos_jsc_bridge.h" "$ROOT/ports/jsc/sexos_jsc_platform.h" \
-     "$ROOT/ports/jsc/sexos_webcore_pal.h" "$SEXOS_JSC_INSTALL_DIR/include/sexos/"
+     "$ROOT/ports/jsc/sexos_host_platform.h" "$SEXOS_JSC_INSTALL_DIR/include/sexos/"
   cp "$ROOT/ports/jsc/PlatformSexOS.cmake" "$SEXOS_JSC_INSTALL_DIR/cmake/"
 fi
 echo "[jsc.build] built $WORK/build/bin/jsc and $WORK/build/lib/libsexos_jsc_bridge.a"
