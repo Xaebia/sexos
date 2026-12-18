@@ -230,19 +230,40 @@ mod link {
             sources: sources.len() as u8, items: pieces.len() as u16 };
         if !Page::encode(page, &header, &wire[..sources.len()], &items[..pieces.len()]) { return false; }
         match call(organza::wire::OP_FRAME, sequence) {
-            Some(answer) if answer == sequence => true,
-            answer => {
-                // An error word or no answer: this frame goes to the CPU; a
-                // missing answer means PD53 is gone or stuck, so stop asking.
-                sex_pdx::serial_record!("[display.organza] frame refused sequence={} answer={:#x}", sequence, answer.unwrap_or(0));
-                if answer.is_none() || answer == Some(organza::wire::GPU_LOST) { disable("answer"); }
+            Ok(answer) if answer == sequence => { unsafe { FAILS = 0; } true }
+            result => {
+                // An error word or no answer: this frame goes to the CPU. The
+                // page is spoiled first so a late PD53 never draws it (it
+                // refuses a page without MAGIC). No answer or GPU_LOST: PD53
+                // may still be starting (x17 v514: the first frame came before
+                // it served), so ask again later instead of stopping for good.
+                page[..4].fill(0);
+                match result {
+                    Ok(answer) => {
+                        sex_pdx::serial_record!("[display.organza] frame refused sequence={} answer={:#x}", sequence, answer);
+                        if answer == organza::wire::GPU_LOST { pause("gpu_lost", answer); }
+                    }
+                    Err((why, detail)) => pause(why, detail),
+                }
                 false
             }
         }
     }
 
     static mut DISABLED: bool = false;
-    pub fn enabled() -> bool { unsafe { !DISABLED } }
+    /// Failed calls in a row and the tick before which Display does not ask again.
+    static mut FAILS: u32 = 0;
+    static mut PAUSED_UNTIL: u64 = 0;
+    const MAX_FAILS: u32 = 8;
+    pub fn enabled() -> bool { unsafe { !DISABLED && sex_pdx::get_ticks() >= PAUSED_UNTIL } }
+    /// A call PD53 did not take or answer: wait 1, 2, 4 ... 128 s, then stop.
+    fn pause(why: &str, detail: u64) {
+        let fails = unsafe { FAILS += 1; FAILS };
+        if fails > MAX_FAILS { disable(why); return; }
+        let wait_ms = 1000u64 << (fails - 1);
+        unsafe { PAUSED_UNTIL = sex_pdx::get_ticks().saturating_add(wait_ms); }
+        sex_pdx::serial_record!("[display.organza] link paused reason={} detail={:#x} fails={} wait_ms={} tick={}", why, detail, fails, wait_ms, sex_pdx::get_ticks());
+    }
     pub fn disable(why: &str) {
         if unsafe { DISABLED } { return; }
         unsafe { DISABLED = true; }
@@ -283,7 +304,7 @@ mod link {
         let had = unsafe { (*core::ptr::addr_of_mut!(OFFERS)).iter_mut().filter(|o| o.4 != 0 && o.3 == program)
             .map(|o| *o = (0, 0, 0, 0, 0)).count() };
         if had == 0 || !enabled() { return; }
-        if call(organza::wire::OP_FORGET, program as u64).is_none() { disable("forget"); }
+        if let Err((why, detail)) = call(organza::wire::OP_FORGET, program as u64) { pause(why, detail); }
     }
 
     /// Kernel piece 3 (PR 1532): Display's writable view of the scene page,
@@ -312,19 +333,25 @@ mod link {
     /// One call to PD53 and its answer, within ANSWER_MS. Other messages are
     /// set aside for the main loop (a full stash keeps the rest in the inbox
     /// by giving up on the answer).
-    fn call(op: u64, arg0: u64) -> Option<u64> {
+    fn call(op: u64, arg0: u64) -> Result<u64, (&'static str, u64)> {
         const ANSWER_MS: u64 = 250;
         let (status, _) = sex_pdx::pdx_call(GPU_ROUTE_SLOT, op, arg0, 0, 0);
-        if status != 0 { return None; }
-        let deadline = sex_pdx::get_ticks().saturating_add(ANSWER_MS);
+        if status != 0 { return Err(("send", status)); }
+        let started = sex_pdx::get_ticks();
+        let deadline = started.saturating_add(ANSWER_MS);
         loop {
             if let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
-                if m.type_id == 1 && m.caller_pd == sex_pdx::nvidia_gpu::GPU_PD { return Some(m.arg0); }
+                if m.type_id == 1 && m.caller_pd == sex_pdx::nvidia_gpu::GPU_PD {
+                    // A late answer to an earlier frame: not this call's.
+                    if op == organza::wire::OP_FRAME && m.arg0 < arg0 { continue; }
+                    return Ok(m.arg0);
+                }
                 let stash = unsafe { &mut *core::ptr::addr_of_mut!(STASH) };
-                let Some(free) = stash.iter_mut().find(|s| s.is_none()) else { return None };
+                let Some(free) = stash.iter_mut().find(|s| s.is_none()) else { return Err(("stash_full", 0)) };
                 *free = Some(m);
             }
-            if sex_pdx::get_ticks() > deadline { return None; }
+            let now = sex_pdx::get_ticks();
+            if now > deadline { return Err(("no_answer", now - started)); }
         }
     }
 }
