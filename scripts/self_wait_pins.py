@@ -21,6 +21,10 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'apps/spindle/src/main.rs', 'afe49563ec158780be86f0fb267a7918d9591cc0fc322f65f0a2e15b055fb272'),  # vpn command: step/next_wait_ms/receive beside wifi's, same 500 ms resend clock; no new wait, 2026-12-18, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', 'cd77798605ff2ed26e09d1b8b81692419822317bc209e0b76d4358a83a0df423'),  # WireGuard shim (vpn.rs) on the frame pump: tunnel datagrams go first, frames pass through vpn egress/ingress, vpn tick each turn; no wait added or changed, 2026-12-18, 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '02e686f6638e9ecc21b7d7c62405974c6d63882bfa03b3df91490555ce27f390'),  # master merged (rollup 1504 loader change) with the pool's per-holder lifecycle slot lookup in init; grant data unchanged, 2026-12-18
