@@ -54,7 +54,9 @@ fn run_bin(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, Strin
         .env("GIT_AUTHOR_NAME", "Andreas")
         .env("GIT_AUTHOR_EMAIL", "andreas@sexos.dev")
         .env("GIT_COMMITTER_NAME", "Andreas")
-        .env("GIT_COMMITTER_EMAIL", "andreas@sexos.dev");
+        .env("GIT_COMMITTER_EMAIL", "andreas@sexos.dev")
+        .env_remove("GIT_TOKEN")
+        .env_remove("GITHUB_TOKEN");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

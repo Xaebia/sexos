@@ -562,12 +562,11 @@ fn basic_auth_header(url: &str) -> Res<Option<String>> {
             } else {
                 ("x-access-token".to_string(), creds.to_string())
             }
-        } else if let Ok(tok) = std::env::var("GIT_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")) {
-            if tok.is_empty() {
-                return Ok(None);
-            }
+        } else if let Some(tok) = env_token_for(origin.as_ref()) {
+            // Ambient tokens are never sent over plaintext http:// (unless the loopback
+            // test opt-in is set); the push goes on unauthenticated instead of failing.
             if !is_https && !allow_insecure {
-                return Err("refusing to send GIT_TOKEN/GITHUB_TOKEN over plaintext http://".into());
+                return Ok(None);
             }
             ("x-access-token".to_string(), tok)
         } else {
@@ -577,6 +576,23 @@ fn basic_auth_header(url: &str) -> Res<Option<String>> {
         return Ok(None);
     };
     Ok(Some(format!("Authorization: Basic {}", base64_encode(format!("{user}:{pass}").as_bytes()))))
+}
+
+/// The ambient token for `origin`: `GIT_TOKEN` for any host the person pushes to, but
+/// `GITHUB_TOKEN` only for GitHub itself, so a GitHub credential never reaches some
+/// other server named by a remote URL.
+fn env_token_for(origin: Option<&HttpOrigin>) -> Option<String> {
+    let origin = origin?;
+    if let Ok(tok) = std::env::var("GIT_TOKEN") {
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    let github = origin.host == "github.com" || origin.host.ends_with(".github.com");
+    match std::env::var("GITHUB_TOKEN") {
+        Ok(tok) if github && !tok.is_empty() => Some(tok),
+        _ => None,
+    }
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -747,7 +763,7 @@ fn push_local(
         if let Ok(Some(head)) = target.head_name() {
             let head_str = head.as_bstr().to_str_lossy();
             for u in updates {
-                if u.dst == head_str && !u.force {
+                if u.dst == head_str {
                     return Err(format!("refusing to update checked-out branch '{head_str}' of non-bare repository").into());
                 }
             }

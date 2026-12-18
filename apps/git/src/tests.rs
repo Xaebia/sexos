@@ -172,4 +172,14 @@ fn ssh_remote_parsing_and_handoff_prevent_injection() {
 
     // Plaintext HTTP credentials are refused.
     assert!(crate::push::basic_auth_header_for_test("http://alice:secret@example.com/repo.git").is_err());
+
+    // GITHUB_TOKEN goes only to GitHub over HTTPS; never to another host or plaintext.
+    std::env::remove_var("GIT_TOKEN");
+    std::env::set_var("GITHUB_TOKEN", "ghp_TEST");
+    let gh = crate::push::basic_auth_header_for_test("https://github.com/org/repo.git").unwrap();
+    assert!(gh.is_some_and(|h| h.starts_with("Authorization: Basic ")));
+    assert_eq!(crate::push::basic_auth_header_for_test("https://evil.example/repo.git").unwrap(), None);
+    assert_eq!(crate::push::basic_auth_header_for_test("https://github.com.evil.example/r.git").unwrap(), None);
+    assert_eq!(crate::push::basic_auth_header_for_test("http://github.com/org/repo.git").unwrap(), None);
+    std::env::remove_var("GITHUB_TOKEN");
 }
