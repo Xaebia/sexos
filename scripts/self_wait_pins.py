@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '72a31af10243aa0518c11e3085b404fad8cab035d3c91edb425125c158fb07f6'),  # idle Wi-Fi PS 16-tick bounded branch preserves exact 2-tick clock envelope, 2026-12-18
+
     ('observer', 'kernel/src/cpu_account.rs', 'a8338707f62a73b99f026eb3d2260058e01645394d3af6da946f74d8f652685d'),  # idle_wakeups_authorized enforces wire::idle_wakeups_allowed before reading counters, 2026-12-18
 
     ('observer', 'crates/sex-pdx/src/system_stats.rs', '33f25c947bc23ad806eb21d7a14af3799eb582e5e3394a362486546494686fe8'),  # idle_wakeups_allowed + OP_IDLE_WAKEUPS gated on Shell/Spindle/Power(PROFILE|REQUEST|FIRMWARE), 2026-12-18
