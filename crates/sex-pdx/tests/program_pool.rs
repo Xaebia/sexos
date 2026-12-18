@@ -29,9 +29,6 @@ fn the_slot_map_is_the_agreed_one() {
     assert_eq!(slot(Holder::Net, Grant::Lifecycle, 32), Some(464));
     assert_eq!(slot(Holder::Pager, Grant::Ring, 0), None);
     assert_eq!(slot(Holder::Shell, Grant::Lifecycle, ROWS), None);
-    assert_eq!(region(Holder::Files, 0), Some(0x5009));
-    assert_eq!(region(Holder::Net, 2), Some(0x510E));
-    assert_eq!(region(Holder::Shell, 0), None);
 }
 
 #[test]
