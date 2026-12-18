@@ -12,4 +12,10 @@ path = "src/main.rs"
 [dependencies]
 sex-std = { path = "../../crates/sex-std" }
 # The engine lives in its own repository; pinned by commit like Vegavis's core.
-zebra-cli = { git = "https://github.com/xirtus/Zebra", rev = "729dd039b1362895218aa73ddf20b80b950d716c" }
+zebra-cli = { git = "https://github.com/xirtus/Zebra", rev = "433ae90956fe91804a75e78fd220f6e7a14161ce" }
+zebra = { git = "https://github.com/xirtus/Zebra", rev = "433ae90956fe91804a75e78fd220f6e7a14161ce", features = ["std"] }
+# The RTX 3070 path: Satin (driver core), Bobbin (SPIR-V to sm_86), the NVK v3 session.
+sex-pdx = { path = "../../crates/sex-pdx" }
+sex-satin = { path = "../../crates/sex-satin" }
+sex-satin-v3 = { path = "../../crates/sex-satin-v3" }
+sex-bobbin = { path = "../../crates/sex-bobbin" }

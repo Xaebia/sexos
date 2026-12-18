@@ -8585,6 +8585,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-satin-v3"
+version = "0.1.0"
+dependencies = [
+ "sex-pdx",
+ "sex-satin",
+]
+
+[[package]]
 name = "sex-scene-gpu"
 version = "0.1.0"
 
@@ -8869,7 +8877,12 @@ dependencies = [
 name = "sex-zebra"
 version = "0.1.0"
 dependencies = [
+ "sex-bobbin",
+ "sex-pdx",
+ "sex-satin",
+ "sex-satin-v3",
  "sex-std",
+ "zebra",
  "zebra-cli",
 ]
 
@@ -12921,12 +12934,12 @@ dependencies = [
 [[package]]
 name = "zebra"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
+source = "git+https://github.com/xirtus/Zebra?rev=433ae90956fe91804a75e78fd220f6e7a14161ce#433ae90956fe91804a75e78fd220f6e7a14161ce"
 
 [[package]]
 name = "zebra-cli"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
+source = "git+https://github.com/xirtus/Zebra?rev=433ae90956fe91804a75e78fd220f6e7a14161ce#433ae90956fe91804a75e78fd220f6e7a14161ce"
 dependencies = [
  "zebra",
  "zebra-metal",
@@ -12935,7 +12948,7 @@ dependencies = [
 [[package]]
 name = "zebra-metal"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
+source = "git+https://github.com/xirtus/Zebra?rev=433ae90956fe91804a75e78fd220f6e7a14161ce#433ae90956fe91804a75e78fd220f6e7a14161ce"
 dependencies = [
  "zebra",
 ]
