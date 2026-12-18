@@ -592,3 +592,192 @@ impl Drop for WebKitSession {
         }
     }
 }
+
+#[cfg(sexos_jsc)]
+mod jsc_ffi {
+    pub enum SexosJscVm {}
+    pub type SexosJscHostCallback = Option<
+        unsafe extern "C" fn(
+            userdata: *mut core::ffi::c_void,
+            op: *const core::ffi::c_char,
+            arg: *const core::ffi::c_char,
+            out_buf: *mut core::ffi::c_char,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> i32,
+    >;
+    extern "C" {
+        pub fn sexos_jsc_create(
+            cb: SexosJscHostCallback,
+            userdata: *mut core::ffi::c_void,
+        ) -> *mut SexosJscVm;
+        pub fn sexos_jsc_destroy(vm: *mut SexosJscVm);
+        pub fn sexos_jsc_eval(
+            vm: *mut SexosJscVm,
+            source: *const core::ffi::c_char,
+            source_url: *const core::ffi::c_char,
+            out_buf: *mut core::ffi::c_char,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> i32;
+        pub fn sexos_jsc_gc(vm: *mut SexosJscVm) -> i32;
+        pub fn sexos_jsc_is_available() -> i32;
+    }
+}
+
+/// Real WebKit JavaScriptCore (`ports/jsc`) session bridge for Kaleidoscope.
+/// Shares the same atomic `ScopedNetWindow` discipline as [`WebKitSession`] so
+/// host callbacks invoked from JS never retain an aliased `*mut Window`.
+pub struct JscSession {
+    #[cfg(sexos_jsc)]
+    vm: *mut jsc_ffi::SexosJscVm,
+    host_ctx: alloc::boxed::Box<NetHostContext>,
+}
+
+impl JscSession {
+    pub fn is_linked() -> bool {
+        #[cfg(sexos_jsc)]
+        { unsafe { jsc_ffi::sexos_jsc_is_available() != 0 } }
+        #[cfg(not(sexos_jsc))]
+        { false }
+    }
+
+    #[cfg_attr(not(sexos_jsc), allow(dead_code))]
+    unsafe extern "C" fn host_cb(
+        userdata: *mut core::ffi::c_void,
+        op: *const core::ffi::c_char,
+        arg: *const core::ffi::c_char,
+        out_buf: *mut core::ffi::c_char,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> i32 {
+        if userdata.is_null() || op.is_null() {
+            return -22;
+        }
+        let ctx = unsafe { &*(userdata as *const NetHostContext) };
+        let win_ptr = ctx.window.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if win_ptr.is_null() {
+            return -13;
+        }
+        let window = unsafe { &mut *win_ptr };
+        let op_str = unsafe { cstr_to_str(op) };
+        let arg_str = if arg.is_null() { "" } else { unsafe { cstr_to_str(arg) } };
+        let reply = match op_str {
+            "now_ms" => alloc::format!("{}", sex_pdx::get_ticks()),
+            "fetch_builtin" => crate::built_in(arg_str).map(String::from).unwrap_or_default(),
+            "read_file" => {
+                if let Some(path) = arg_str.strip_prefix("@/") {
+                    let mut full = String::from("@/");
+                    full.push_str(path);
+                    if let Ok(sz) = files::size(window, full.as_bytes()) {
+                        let mut buf = alloc::vec![0u8; (sz as usize).min(1 << 20)];
+                        if let Ok(n) = files::read(window, full.as_bytes(), &mut buf) {
+                            String::from_utf8_lossy(&buf[..n]).into_owned()
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new(),
+        };
+        ctx.window.store(win_ptr, Ordering::Release);
+        let n = reply.len().min(out_cap.saturating_sub(1));
+        if !out_len.is_null() {
+            unsafe { *out_len = reply.len() };
+        }
+        if !out_buf.is_null() && out_cap > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(reply.as_ptr(), out_buf as *mut u8, n);
+                *out_buf.add(n) = 0;
+            }
+        }
+        0
+    }
+
+    pub fn new() -> Option<Self> {
+        let host_ctx = alloc::boxed::Box::new(NetHostContext {
+            window: AtomicPtr::new(core::ptr::null_mut()),
+        });
+        #[cfg(sexos_jsc)]
+        {
+            let vm = unsafe {
+                jsc_ffi::sexos_jsc_create(
+                    Some(Self::host_cb),
+                    (&*host_ctx as *const NetHostContext).cast_mut().cast(),
+                )
+            };
+            if vm.is_null() {
+                return None;
+            }
+            return Some(Self { vm, host_ctx });
+        }
+        #[cfg(not(sexos_jsc))]
+        {
+            let _ = &host_ctx.window;
+            let _ = Self::host_cb as unsafe extern "C" fn(_, _, _, _, _, _) -> i32;
+            None
+        }
+    }
+
+    #[cfg_attr(not(sexos_jsc), allow(dead_code))]
+    pub fn eval_script(
+        &mut self,
+        window: &mut Window,
+        source: &str,
+        source_url: &str,
+    ) -> Result<String, String> {
+        let _guard = ScopedNetWindow::new(&self.host_ctx, window);
+        #[cfg(sexos_jsc)]
+        {
+            let mut src = Vec::with_capacity(source.len() + 1);
+            src.extend_from_slice(source.as_bytes());
+            src.push(0);
+            let mut url = Vec::with_capacity(source_url.len() + 1);
+            url.extend_from_slice(source_url.as_bytes());
+            url.push(0);
+            let mut out = alloc::vec![0u8; 65536];
+            let mut out_len = 0usize;
+            let rc = unsafe {
+                jsc_ffi::sexos_jsc_eval(
+                    self.vm,
+                    src.as_ptr().cast(),
+                    url.as_ptr().cast(),
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                    &mut out_len,
+                )
+            };
+            let used = out.iter().position(|&b| b == 0).unwrap_or(out_len.min(out.len()));
+            let text = String::from_utf8_lossy(&out[..used]).into_owned();
+            if rc == 0 { Ok(text) } else { Err(text) }
+        }
+        #[cfg(not(sexos_jsc))]
+        {
+            let _ = (source, source_url);
+            Err(String::from("JavaScriptCore not linked"))
+        }
+    }
+
+    #[cfg_attr(not(sexos_jsc), allow(dead_code))]
+    pub fn gc(&mut self) {
+        #[cfg(sexos_jsc)]
+        unsafe {
+            let _ = jsc_ffi::sexos_jsc_gc(self.vm);
+        }
+    }
+}
+
+impl Drop for JscSession {
+    fn drop(&mut self) {
+        #[cfg(sexos_jsc)]
+        if !self.vm.is_null() {
+            unsafe { jsc_ffi::sexos_jsc_destroy(self.vm) };
+            self.vm = core::ptr::null_mut();
+        }
+    }
+}

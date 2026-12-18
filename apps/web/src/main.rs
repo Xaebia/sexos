@@ -63,7 +63,7 @@ use sex_app::{files, nav, net, Event, Nav, Window};
 use sex_web::sex_html::{self, layout::Page, Host};
 use sex_js::{Document, Script};
 use sex_web::{Fonts, BAR};
-use webkit_backend::{EngineMode, SexosInputEvent, WebKitSession};
+use webkit_backend::{EngineMode, JscSession, SexosInputEvent, WebKitSession};
 
 /// Narrowest half of a split view.
 const SPLIT_MIN: i32 = 320;
@@ -589,6 +589,7 @@ struct Browser {
     /// Active page rendering engine (`WebKit` when linked & enabled, else `RustFallback`).
     engine: EngineMode,
     webkit: Option<WebKitSession>,
+    jsc: Option<JscSession>,
     /// True only when the currently shown top-level page owns a WebKit view (false on
     /// RustFallback pages like `about:*`, iframes, or POST navigations).
     page_uses_webkit: bool,
@@ -1033,17 +1034,42 @@ impl Browser {
             && self.webkit.is_some()
     }
 
-    fn engine_page(&self) -> String {
+    fn eval_with_jsc(&mut self, source: &str, url: &str) -> Result<String, String> {
+        if self.jsc.is_none() {
+            self.jsc = JscSession::new();
+        }
+        let Self { window, jsc, .. } = self;
+        match jsc.as_mut() {
+            Some(vm) => {
+                let res = vm.eval_script(window, source, url);
+                vm.gc();
+                res
+            }
+            None => Err(String::from("JavaScriptCore not linked")),
+        }
+    }
+
+    fn engine_page(&mut self) -> String {
+        let jsc_probe = if JscSession::is_linked() {
+            match self.eval_with_jsc("1 + 2", "about:engine") {
+                Ok(v) => alloc::format!("eval(\"1 + 2\") = {v}"),
+                Err(e) => alloc::format!("error: {e}"),
+            }
+        } else {
+            String::from("not linked")
+        };
         alloc::format!(
             "<!doctype html><meta charset=utf-8><title>Engine — Kaleidoscope</title>\
             <style>body{{font-family:sans-serif;max-width:44em;margin:2em auto;padding:0 1em;color:#222}}\
             code{{background:#f2eff7;padding:2px 6px;border-radius:4px}}</style>\
             <h1>Kaleidoscope Rendering Engine</h1>\
-            <p>Active mode: <code>{}</code> | Linked: <code>{}</code> | Full WPE WebKit: <code>{}</code> | Current tab uses WebKit: <code>{}</code></p>\
+            <p>Active mode: <code>{}</code> | WebKit linked: <code>{}</code> | Full WPE WebKit: <code>{}</code> | JavaScriptCore (JSCOnly) linked: <code>{}</code> ({}) | Current tab uses WebKit: <code>{}</code></p>\
             <p>Override via CLI (<code>--engine=webkit</code> / <code>--engine=rust</code>) or config (<code>KALEIDOSCOPE_WEBKIT=1|0</code>).</p>",
             self.engine.as_str(),
             WebKitSession::is_linked(),
             WebKitSession::is_full_engine(),
+            JscSession::is_linked(),
+            jsc_probe,
             self.page_uses_webkit
         )
     }
@@ -4454,11 +4480,12 @@ pub extern "C" fn _start() -> ! {
         WebKitSession::is_full_engine(),
     );
     sex_pdx::serial_record!(
-        "[web.engine] mode={} requested_webkit={} linked={} full_engine={}",
+        "[web.engine] mode={} requested_webkit={} linked={} full_engine={} jsc_linked={}",
         selection.mode.as_str(),
         selection.requested_webkit as u8,
         selection.linked as u8,
-        selection.full_engine as u8
+        selection.full_engine as u8,
+        JscSession::is_linked() as u8
     );
     let Some(fonts) = Fonts::new() else { window.show(b"Kaleidoscope: the fonts could not be loaded."); loop { if let Event::Close = window.next() { window.close() } } };
     let (width, height) = window.size();
@@ -4471,7 +4498,7 @@ pub extern "C" fn _start() -> ! {
         fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
-        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), engine: selection.mode, webkit: None, page_uses_webkit: false };
+        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), engine: selection.mode, webkit: None, jsc: None, page_uses_webkit: false };
     b.profile = profile::Profile::load(&mut b.window, wall());
     b.vertical = profile::vertical_tabs(&mut b.window);
     b.view = b.page_view();

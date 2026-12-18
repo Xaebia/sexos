@@ -8,9 +8,11 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(sexos_webkit)");
+    println!("cargo:rustc-check-cfg=cfg(sexos_jsc)");
     println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
     println!("cargo:rerun-if-env-changed=SEX_LAYOUT_SEED");
     println!("cargo:rerun-if-env-changed=SEXOS_WEBKIT_LIB");
+    println!("cargo:rerun-if-env-changed=SEXOS_JSC_LIB_DIR");
     println!("cargo:rerun-if-env-changed=SEXOS_SYSROOT");
     println!("cargo:rerun-if-env-changed=KALEIDOSCOPE_WEBKIT");
 
@@ -21,30 +23,59 @@ fn main() {
     }
 
     let target = std::env::var("TARGET").unwrap_or_default();
-    if target.contains("x86_64-sex-std") {
-        let mut lib_dir: Option<PathBuf> = std::env::var_os("SEXOS_WEBKIT_LIB").map(PathBuf::from);
-        if lib_dir.is_none() {
-            if let Some(sysroot) = std::env::var_os("SEXOS_SYSROOT") {
-                let candidate = PathBuf::from(sysroot).join("lib");
-                if candidate.join("libwebkit_sexos.a").is_file() {
-                    lib_dir = Some(candidate);
+    if !target.contains("x86_64-sex-std") {
+        return;
+    }
+
+    let sysroot_lib = std::env::var_os("SEXOS_SYSROOT")
+        .map(|s| PathBuf::from(s).join("lib"));
+
+    // Link real WebKit JavaScriptCore (ports/jsc) when built and supplied.
+    let jsc_dir = std::env::var_os("SEXOS_JSC_LIB_DIR")
+        .map(PathBuf::from)
+        .or_else(|| sysroot_lib.clone());
+    if let Some(dir) = jsc_dir.filter(|d| {
+        d.join("libsexos_jsc_bridge.a").is_file()
+            && d.join("libJavaScriptCore.a").is_file()
+            && d.join("libWTF.a").is_file()
+            && d.join("libbmalloc.a").is_file()
+    }) {
+        println!("cargo:rustc-cfg=sexos_jsc");
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=static=sexos_jsc_bridge");
+        println!("cargo:rustc-link-lib=static=JavaScriptCore");
+        println!("cargo:rustc-link-lib=static=WTF");
+        println!("cargo:rustc-link-lib=static=bmalloc");
+        for lib_root in [Some(dir), sysroot_lib.clone()].into_iter().flatten() {
+            println!("cargo:rustc-link-search=native={}", lib_root.display());
+            for dep in ["icui18n", "icuuc", "icudata", "c++", "c++abi"] {
+                if lib_root.join(format!("lib{dep}.a")).is_file() {
+                    println!("cargo:rustc-link-lib=static={dep}");
                 }
             }
         }
-        if let Some(dir) = lib_dir.filter(|d| d.join("libwebkit_sexos.a").is_file()) {
-            let disabled = std::env::var("KALEIDOSCOPE_WEBKIT")
-                .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-                .unwrap_or(false);
-            if !disabled {
-                println!("cargo:rustc-cfg=sexos_webkit");
-                println!("cargo:rustc-link-search=native={}", dir.display());
-                println!("cargo:rustc-link-lib=static=webkit_sexos");
-                if dir.join("libc++.a").is_file() {
-                    println!("cargo:rustc-link-lib=static=c++");
-                }
-                if dir.join("libc++abi.a").is_file() {
-                    println!("cargo:rustc-link-lib=static=c++abi");
-                }
+    }
+
+    // Only link WPE WebKit when the genuine upstream WPE WebKit archive is present (no stand-in).
+    let webkit_dir = std::env::var_os("SEXOS_WEBKIT_LIB")
+        .map(PathBuf::from)
+        .or(sysroot_lib);
+    if let Some(dir) = webkit_dir.filter(|d| {
+        d.join("libwebkit_sexos.a").is_file() && d.join("libWPEWebKit-2.0.a").is_file()
+    }) {
+        let disabled = std::env::var("KALEIDOSCOPE_WEBKIT")
+            .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
+        if !disabled {
+            println!("cargo:rustc-cfg=sexos_webkit");
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            println!("cargo:rustc-link-lib=static=webkit_sexos");
+            println!("cargo:rustc-link-lib=static=WPEWebKit-2.0");
+            if dir.join("libc++.a").is_file() {
+                println!("cargo:rustc-link-lib=static=c++");
+            }
+            if dir.join("libc++abi.a").is_file() {
+                println!("cargo:rustc-link-lib=static=c++abi");
             }
         }
     }

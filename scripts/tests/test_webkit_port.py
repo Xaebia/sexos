@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Unit tests for the SexOS WPE WebKit port, sysroot deps, sex-libc shims, and Kaleidoscope wiring."""
+"""Unit tests for SexOS JavaScriptCore port, sex-libc blockers, sysroot deps, and Kaleidoscope wiring."""
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,19 +19,23 @@ class WebKitPortTests(unittest.TestCase):
     def test_webkit_deps_recipe_list(self):
         gate.check_webkit_deps_script()
 
-    def test_ports_webkit_compiles_and_passes_smoke_without_wrpkru(self):
-        gate.check_ports_webkit()
+    def test_no_fake_webkit_standin_present(self):
+        gate.check_no_fake_webkit_standin()
+
+    def test_ports_jsc_compiles_and_passes_smoke_without_wrpkru(self):
+        gate.check_ports_jsc()
 
     def test_kaleidoscope_engine_wiring_present(self):
         gate.check_kaleidoscope_wiring(skip_cargo=True)
 
-    def test_webkit_workflow_exists_and_uses_key_bytes(self):
-        wf = ROOT / ".github/workflows/webkit.yml"
+    def test_jsc_workflow_exists_and_uses_key_bytes(self):
+        wf = ROOT / ".github/workflows/jsc.yml"
         self.assertTrue(wf.is_file())
         text = wf.read_text()
-        self.assertIn("scripts/key_bytes.py", text)
         self.assertIn("x86_64-sex-std.json", text)
-        self.assertIn("ports/webkit/build_webkit.sh", text)
+        self.assertIn("ports/jsc/build_jsc.sh", text)
+        self.assertIn("scripts/key_bytes.py", text)
+        self.assertIn("SEXOS_JSC_LIB_DIR", text)
 
     def test_webkit_port_gate_cli_skip_cargo(self):
         r = subprocess.run(
@@ -43,7 +48,6 @@ class WebKitPortTests(unittest.TestCase):
         self.assertIn("[webkit.port.gate] PASS", r.stdout)
 
     def test_kaleidoscope_policy_rust_unit_tests(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             bin_path = Path(tmp) / "webkit_policy_test"
             subprocess.run(

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Static WebKit sysroot dependencies for SexOS (WPE/Minimal WebKit port):
 #   zlib, libpng, libjpeg-turbo, libwebp, FreeType, libxml2, HarfBuzz,
-#   Fontconfig, pixman, Cairo, SQLite, and GLib-minimal / WTF shims.
+#   Fontconfig, pixman, Cairo, and SQLite.
 #
 # Built with sdk/cmake/sexos-toolchain.cmake and sdk/meson/sexos-cross.ini so
 # headers, static archives (*.a), and pkg-config (*.pc) land directly inside
@@ -45,7 +45,6 @@ ALL_PACKAGES=(
   pixman
   cairo
   sqlite
-  glib-minimal
 )
 
 if [[ "${1:-}" == "--list" ]]; then
@@ -61,7 +60,6 @@ fontconfig    $FONTCONFIG_VER     meson  (sdk/meson/sexos-cross.ini)
 pixman        $PIXMAN_VER         meson  (sdk/meson/sexos-cross.ini)
 cairo         $CAIRO_VER          meson  (sdk/meson/sexos-cross.ini)
 sqlite        $SQLITE_VER         cc     (x86_64-sexos-clang static archive)
-glib-minimal  2.80.0-sexos        cc     (GLib-minimal / WTF SexOS shim)
 EOF
   exit 0
 fi
@@ -313,30 +311,6 @@ EOF
   rewrite_pc_prefixes "$idir/lib/pkgconfig"
 }
 
-build_glib_minimal() {
-  local bdir="$WORK/build/glib-minimal"
-  mkdir -p "$bdir" "$SYSROOT/include/glib-2.0/glib" "$SYSROOT/include/glib-2.0/gio"
-  "$CC" -O2 -fPIC -mno-red-zone -std=gnu11 -D_GNU_SOURCE \
-    -I"$ROOT/ports/webkit/include" -I"$ROOT/ports/webkit/include/glib-2.0" \
-    -c "$ROOT/ports/webkit/glib_sexos_minimal.c" -o "$bdir/glib_sexos_minimal.o"
-  "$AR" rcs "$SYSROOT/lib/libglib-2.0.a" "$bdir/glib_sexos_minimal.o"
-  "$RANLIB" "$SYSROOT/lib/libglib-2.0.a"
-  cp -R "$ROOT/ports/webkit/include/glib-2.0/"* "$SYSROOT/include/glib-2.0/"
-  for pc in glib-2.0 gobject-2.0 gio-2.0 gthread-2.0; do
-    cat > "$SYSROOT/lib/pkgconfig/${pc}.pc" <<EOF
-prefix=
-libdir=\${prefix}/lib
-includedir=\${prefix}/include/glib-2.0
-
-Name: $pc
-Description: SexOS minimal GLib/WTF shim
-Version: 2.80.0
-Libs: -L\${libdir} -lglib-2.0
-Cflags: -I\${includedir}
-EOF
-  done
-}
-
 SELECTED="${SEXOS_WEBKIT_DEPS:-${ALL_PACKAGES[*]}}"
 for pkg in $SELECTED; do
   case "$pkg" in
@@ -351,7 +325,6 @@ for pkg in $SELECTED; do
     pixman)        build_pixman ;;
     cairo)         build_cairo ;;
     sqlite)        build_sqlite ;;
-    glib-minimal)  build_glib_minimal ;;
     *) echo "Unknown WebKit sysroot package: $pkg" >&2; exit 2 ;;
   esac
 done

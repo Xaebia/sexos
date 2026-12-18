@@ -35,5 +35,17 @@ cmake -G Ninja -S "$SRC" -B "$WORK/build" \
 KEEP=()
 [[ "${JSC_KEEP_GOING:-0}" == 1 ]] && KEEP=(-k 0)
 cmake --build "$WORK/build" --target jsc -- "${KEEP[@]}"
-python3 "$ROOT/scripts/key_bytes.py" "$WORK/build/bin/jsc"
-echo "[jsc.build] built $WORK/build/bin/jsc"
+"$SYSROOT/bin/x86_64-sexos-clang++" -std=c++20 -O2 -Wall -Wextra -Werror \
+  -fPIC -mno-red-zone -fno-stack-protector -ffunction-sections -fdata-sections \
+  -I"$WORK/build/JavaScriptCore/Headers" -I"$SRC/Source/JavaScriptCore/API" -I"$ROOT/ports/jsc" \
+  -c "$ROOT/ports/jsc/sexos_jsc_bridge.cpp" -o "$WORK/build/sexos_jsc_bridge.o"
+AR_BIN=$("$SYSROOT/bin/x86_64-sexos-ar" --version >/dev/null 2>&1 && echo "$SYSROOT/bin/x86_64-sexos-ar" || command -v llvm-ar)
+"$AR_BIN" rcs "$WORK/build/lib/libsexos_jsc_bridge.a" "$WORK/build/sexos_jsc_bridge.o"
+python3 "$ROOT/scripts/key_bytes.py" "$WORK/build/bin/jsc" "$WORK/build/sexos_jsc_bridge.o"
+if [[ -n "${SEXOS_JSC_INSTALL_DIR:-}" ]]; then
+  mkdir -p "$SEXOS_JSC_INSTALL_DIR/lib" "$SEXOS_JSC_INSTALL_DIR/include/sexos"
+  cp "$WORK/build/lib/libsexos_jsc_bridge.a" "$WORK/build/lib/libJavaScriptCore.a" \
+     "$WORK/build/lib/libWTF.a" "$WORK/build/lib/libbmalloc.a" "$SEXOS_JSC_INSTALL_DIR/lib/"
+  cp "$ROOT/ports/jsc/sexos_jsc_bridge.h" "$ROOT/ports/jsc/sexos_jsc_platform.h" "$SEXOS_JSC_INSTALL_DIR/include/sexos/"
+fi
+echo "[jsc.build] built $WORK/build/bin/jsc and $WORK/build/lib/libsexos_jsc_bridge.a"

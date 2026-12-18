@@ -9,7 +9,19 @@ on:
     paths:
     - 'ports/jsc/**'
     - 'crates/sex-libc/**'
+    - 'crates/sex-std/**'
+    - 'crates/sex-app/**'
     - 'scripts/build_sysroot.sh'
+    - 'apps/web/**'
+    - '.github/workflows/jsc.yml'
+  pull_request:
+    paths:
+    - 'ports/jsc/**'
+    - 'crates/sex-libc/**'
+    - 'crates/sex-std/**'
+    - 'crates/sex-app/**'
+    - 'scripts/build_sysroot.sh'
+    - 'apps/web/**'
     - '.github/workflows/jsc.yml'
   workflow_dispatch:
 
@@ -52,10 +64,26 @@ jobs:
         key: sysroot-packages-${{ hashFiles('scripts/sysroot_packages/**', 'scripts/build_libcxx.sh', 'scripts/sexos_clang.sh') }}
     - name: Build the sysroot (with ICU)
       run: SEXOS_SYSROOT_PACKAGES="icu" bash scripts/build_sysroot.sh
-    - name: Build jsc
+    - name: Port gate, sex-libc tests & Kaleidoscope check
+      run: |
+        cargo test --locked -p sex-libc
+        export __CARGO_TESTS_ONLY_SRC_ROOT="$(python3 scripts/sex_std_source.py)"
+        cargo check --locked --release --manifest-path apps/web/Cargo.toml --target x86_64-sex-std.json -Z build-std=std,panic_abort
+        cargo check --locked --release --manifest-path apps/web/Cargo.toml --target x86_64-sex-app.json -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
+        python3 scripts/webkit_port_gate.py
+        python3 -m unittest scripts/tests/test_webkit_port.py
+    - name: Build jsc + sexos_jsc_bridge
       run: |
         set -o pipefail
         JSC_KEEP_GOING=1 bash ports/jsc/build_jsc.sh "$RUNNER_TEMP/jsc" 2>&1 | tee "$RUNNER_TEMP/jsc-build.log" | tail -n 400
+    - name: Link Kaleidoscope against real JavaScriptCore (cfg(sexos_jsc))
+      run: |
+        export __CARGO_TESTS_ONLY_SRC_ROOT="$(python3 scripts/sex_std_source.py)"
+        export SEXOS_JSC_LIB_DIR="$RUNNER_TEMP/jsc/build/lib"
+        export SEXOS_SYSROOT="$PWD/target/sexos-sysroot"
+        cargo build --locked --release --manifest-path apps/web/Cargo.toml \
+          --bin web --target x86_64-sex-std.json -Z build-std=std,panic_abort
+        python3 scripts/key_bytes.py target/x86_64-sex-std/release/web
     - name: Distinct errors
       if: always()
       run: |
