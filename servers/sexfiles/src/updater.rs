@@ -70,9 +70,10 @@ fn step(next: fn(&State, update::Slot) -> Option<State>, what: &str) {
 /// state, read only; `slot=none` when this system was not started from an installed one.
 pub fn facts(out: &mut String) {
     use core::fmt::Write;
-    let Some((_, _, slot, st)) = installed() else { out.push_str("slot=none\n"); return };
+    let Some((mut disk, sys, slot, st)) = installed() else { out.push_str("slot=none\n"); return };
     let trial = match st.trial { update::Trial::None => "none", update::Trial::Pending => "pending", update::Trial::Started => "started", update::Trial::Failed => "failed" };
-    let _ = write!(out, "slot={}\nversion={}\ncandidate={}\ntrial={}\nother={}\n", if slot == update::Slot::A { "a" } else { "b" }, st.version, st.candidate, trial, (st.prev != 0) as u8);
+    let has_nvgsp = esp_has(&mut disk, &sys, "/EFI/SEXOS/NVGSP.PAK");
+    let _ = write!(out, "slot={}\nversion={}\ncandidate={}\ntrial={}\nother={}\nnvgsp={}\n", if slot == update::Slot::A { "a" } else { "b" }, st.version, st.candidate, trial, (st.prev != 0) as u8, has_nvgsp as u8);
 }
 pub fn has_release_key() -> bool {
     ota_root_key().is_some() || hybrid_release_key().is_some() || release_key().is_some()

@@ -52,6 +52,31 @@ pub const fn effective_boot_mask(raw_mask: i32, customized: bool, quiet_desktop:
     }
 }
 
+/// True when first-boot OOBE (`setup.done == 0 && setup.later == 0`) should suppress
+/// background login startup apps on a fresh quiet desktop boot.
+pub const fn should_suppress_for_oobe(
+    setup_done: i32,
+    setup_later: i32,
+    quiet_desktop: bool,
+    restarts: u32,
+) -> bool {
+    setup_done == 0 && setup_later == 0 && quiet_desktop && restarts == 0
+}
+
+/// Effective `startup.programs` mask considering OOBE clutter suppression.
+pub const fn effective_boot_mask_with_oobe(
+    raw_mask: i32,
+    customized: bool,
+    quiet_desktop: bool,
+    oobe_blocking: bool,
+) -> i32 {
+    if oobe_blocking {
+        0
+    } else {
+        effective_boot_mask(raw_mask, customized, quiet_desktop)
+    }
+}
+
 /// Next program in [`PROGRAMS`] at or after `from` that `startup::poll` should launch.
 /// When `quiet_desktop` is true, `"spindle"` is owned by `boot_windows::poll` (which
 /// handles the Whorl fallback) so it is skipped here to avoid launching Spindle twice.
@@ -139,7 +164,8 @@ unsafe fn build_plan(mask: i32) -> Vec<String> {
 #[cfg(not(test))]
 /// From the main loop.
 pub unsafe fn poll() {
-    if DONE || !crate::config_watch::current() || crate::lock::locked() || crate::boot_windows::spindle_pending() {
+    let oobe_blocking = crate::boot_windows::oobe_blocking();
+    if DONE || !crate::config_watch::current() || crate::lock::locked() || oobe_blocking || crate::boot_windows::spindle_pending() {
         return;
     }
     if sex_pdx::crash_log::restarts() > 0 {
@@ -147,10 +173,11 @@ pub unsafe fn poll() {
         sex_pdx::serial_record!("[shell.startup.skipped] reason=restarted");
         return;
     }
-    let mask = effective_boot_mask(
+    let mask = effective_boot_mask_with_oobe(
         crate::config_watch::value(id::STARTUP),
         crate::config_watch::value(id::STARTUP_CUSTOMIZED) != 0,
         crate::boot_windows::quiet(),
+        oobe_blocking,
     );
     let plan_slot = &mut *core::ptr::addr_of_mut!(PLAN);
     let plan = plan_slot.get_or_insert_with(|| build_plan(mask));
@@ -264,5 +291,33 @@ mod tests {
         // Quiet desktop boot inherits defaults when uncustomized, and honours 0 when customized.
         assert_eq!(effective_boot_mask(0, false, true), DEFAULT_STARTUP_MASK);
         assert_eq!(effective_boot_mask(0, true, true), 0);
+    }
+
+    #[test]
+    fn first_boot_oobe_triggers_only_when_setup_pending_and_suppresses_clutter() {
+        let cfg = Config::new();
+        assert_eq!(cfg.value(id::SETUP_DONE), 0);
+        assert_eq!(cfg.value(id::SETUP_LATER), 0);
+
+        // First boot on quiet desktop: OOBE auto-launches and suppresses background startup apps.
+        assert!(should_suppress_for_oobe(0, 0, true, 0));
+        assert_eq!(
+            effective_boot_mask_with_oobe(cfg.value(id::STARTUP), false, true, true),
+            0
+        );
+
+        // Once user completes setup (SETUP_DONE = 1) or clicks "Set Up Later" (SETUP_LATER = 1),
+        // OOBE suppression clears and normal startup apps (tether) are released.
+        assert!(!should_suppress_for_oobe(1, 0, true, 0));
+        assert!(!should_suppress_for_oobe(0, 1, true, 0));
+        assert!(!should_suppress_for_oobe(1, 1, true, 0));
+        assert_eq!(
+            effective_boot_mask_with_oobe(cfg.value(id::STARTUP), false, true, false),
+            DEFAULT_STARTUP_MASK
+        );
+
+        // Crash-restarted shell or non-quiet proof VM never auto-launches/blocks OOBE.
+        assert!(!should_suppress_for_oobe(0, 0, true, 1));
+        assert!(!should_suppress_for_oobe(0, 0, false, 0));
     }
 }
