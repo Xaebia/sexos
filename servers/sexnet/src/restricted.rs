@@ -41,7 +41,7 @@ impl Platform for Kernel {
     }
     fn catalog(&mut self, target: u32) -> Option<Subject> {
         let row = catalog::by_target(target).filter(|row| row.app == catalog::App::Program)?;
-        let c = life::catalog(row.lifecycle_slot).ok()?;
+        let c = life::catalog(sex_pdx::program_rows::holder_slot(sex_pdx::program_pool::Holder::Net, row)).ok()?;
         c.is_subject(row.target, row.surface, 3).then_some(Subject {
             pd: c.target_pd,
             task: c.task_id,
@@ -65,7 +65,7 @@ pub fn scrub(subject: Subject) -> bool {
     let Some(index) = index(subject.pd).map(|k| w::PROGRAM_INDEX_BASE + k) else {
         return false;
     };
-    let slot = w::PROVIDER_SLOT_BASE + index as u64;
+    let slot = w::provider_slot(index);
     let Ok(info) = sex_pdx::memory_region_info(slot) else {
         return false;
     };

@@ -8,11 +8,11 @@ b37253de4630646965db9574cccf93fc684bf59190f64e3776a0ae5d074a6815  crates/sex-ker
 
 6a4e23e3d56f1a718841266e907341d2f0c3551d392c003403ad6d93545fbd3a  crates/sex-net-config/src/lib.rs
 
-3079d8432443bcd46212ae535e4fe5a83a13e06e435e6b170faceff6d58b3fcd  crates/sex-pdx/src/app_catalog.rs
+96497d1aeae9f520758bbb14288c3b99316b7c34fb5b63de48e760f2e030fe19  crates/sex-pdx/src/app_catalog.rs
 
 a1e09481bfcd730406576b5c1c6d7742db9f1a8967de3ae65f1538d0e8f22b09  crates/sex-pdx/src/app_key.rs
 
-09020fd37e015be315f5c4c47547ef9aae72e14a62788506a3bf3abfd2537788  crates/sex-pdx/src/app_lifecycle.rs
+e61fa95ba58659790a6e59e67f96101e1a2fe0774be5a046354bdff9bd19348b  crates/sex-pdx/src/app_lifecycle.rs
 
 4918d7d03ca42713f932e7e5c66172044b848ff4e8b13f59d1395c18e7cbe7f8  crates/sex-pdx/src/app_scroll.rs
 
@@ -62,13 +62,13 @@ e1a8e5b73c48cfd4cc079510a2c51eacd7f371f00dffabb5968962ca9f462e30  crates/sex-pdx
 
 3f377a4a91b79e25d50737cd939c37ec76f0a9d6ee7d2cd282901a014c7c05f4  crates/sex-pdx/src/entropy_source.rs
 
-e2fae4b4a29bf552f773f2620a3762f82dc8b5f85e77cbae7c328eee5494cf0d  crates/sex-pdx/src/fs.rs
+bc714a68672fd00d59ebca0844f36f54ee52164d3cfa1e85b44d9b8372a3be2d  crates/sex-pdx/src/fs.rs
 
 a0f555cd3af59954d4dce9ae913d16ac90089c8fa1dd61ecfda1a25a85de899d  crates/sex-pdx/src/history_recovery.rs
 
 c802a7c131bc32914f6573342aa1f5045dfa1781f86bc05a1be4c0b546cda9dc  crates/sex-pdx/src/input_diagnostics.rs
 
-366c2c3b4d97189bcc07c88da9c32aaa23933bb6d37c8efdfc0240f96a96f150  crates/sex-pdx/src/lib.rs
+beb1dfc7a14532e76302a59ca397ba98f56cde39c95faef88ddb0161168fd7af  crates/sex-pdx/src/lib.rs
 
 617c75bf0a96dd59ac2006f79c96b9ad42cbf67e132aad6ccf6246703d8b76e3  crates/sex-pdx/src/memory_region.rs
 
@@ -112,7 +112,7 @@ a85e05125e915a7610427b185ee00972ec8a4ff3b888b442119147f550760c9b  crates/sex-pdx
 
 89e66abfe30c397ba4dd6d86b39d22a211363144e717d03bd17cfadced250ecb  crates/sex-pdx/src/text_encoding.rs
 
-0208d40c45c3b1cb9bd10086d2633aca8480111c7af05d5122827dd2793c988e  crates/sex-pdx/src/text_region.rs
+b3a00e98a43cd1b418f65bce61dee07dd77e7b524fcf89376f259d282d1fd4d6  crates/sex-pdx/src/text_region.rs
 
 4873d5820488135640ed4be6f25dd10ff76118df36f88cbdd087a2bd7908abf2  crates/sex-pdx/src/text_selection.rs
 
@@ -130,7 +130,7 @@ c7325b30965ac39376c5f7d5be7bb63a3b32fb08f5214bdf7e0d437ff42a52d6  crates/sex-pdx
 
 d37be13730d592b0f5f97d7b3d59e0098bf77b0c303592cfe6eb7541e7ee996c  crates/sex-pdx/src/vm.rs
 
-2fe778508a77875661857ebdc16ac9e038c76e532f3db75a5a6d0264dee1d071  crates/sex-pdx/src/web.rs
+d78da4ae8ba5ffddb25707bf435c8213a59347386af8c07a5344c5ba24476c24  crates/sex-pdx/src/web.rs
 
 a947e57a405316312fe334d17fdfdb2d3e6b59e708b4d61f416a4db6275ee4cb  crates/sex-program-rules/src/app_catalog_state.rs
 
@@ -142,17 +142,17 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 bb26c87962fd27b2fadfa620f3b5292aa6e1eb0cc569cb81e44cea9c3146fdea  crates/silkbar-model/src/lib.rs
 
-619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31  kernel/src/app_resources.rs
+5711f24202a663ca3424491089d61a139651f790bb41a59899cd3382e6173f82  kernel/src/app_resources.rs
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-c16ce6ce3a7f64ab6c1443f440b4cec4f0ac156e4f059f3bc228f5cd32963c9f  kernel/src/boot_memory.rs
+4f94520dee52cdf496d7a10153270398c55b52cb823f4186ea05bbb0539b97df  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 
 07e1a4d79cd121594f04d44c9ed15edd5b12873dca4304389591531401156ff7  kernel/src/boot_network_state.rs
 
-9ec45f7428dbbe201243916601b592bcad903e8e9d549aac71e72fe8e32db06d  kernel/src/capability.rs
+a4b5d7d96948a5ec34933f4bba0da5701cd8c34e5c47f603ec9f0815285f9cc2  kernel/src/capability.rs
 
 0c62bb2bd29f503742475183301cb41ad7da26308dac26ae638e44f8d9d9f6b4  kernel/src/capability_slot.rs
 
@@ -180,7 +180,7 @@ cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc
 
 ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
 
-e39c00aea2ae97ebb92cf944ddac269bfde63d6405815c189fd9fb629b06050b  kernel/src/syscalls/mod.rs
+56284041cbbe85c4dafe9d2bf585f3eb44fc524716240a6d5c28b9df9fef6648  kernel/src/syscalls/mod.rs
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 
