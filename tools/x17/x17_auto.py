@@ -34,6 +34,11 @@ BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (And
 STATUS = AUTO / 'status.json'
 RELEASE = AUTO / 'x17_release.py'  # merged master's copy, see update_from_master
 KIT_ARTIFACT = 'x17-selfbuild-kit'
+# Named one-file test programs: request {"run": R, "<key>": true} downloads that run's
+# artifact and writes the one file to the x17 (threads add entries here by PR).
+BIN_ARTIFACTS = {
+    'jsc': ('jsc-build', 'jsc/build/bin/jsc', '/bin/jsc'),  # WebKit thread, JavaScriptCore shell
+}
 KIT_JOB = 'Native rustc and cargo'  # the ci.yml job that builds, proves in QEMU and uploads the kit
 # artifact file (inside its work folders) -> path on the x17 (Self-build thread, 12-18)
 KIT_FILES = {
@@ -186,12 +191,40 @@ def handle_kit(req: Path, name: str, run: int):
     log(f'{name}: exit {rc}')
 
 
+def handle_bin(req: Path, name: str, run: int, key: str):
+    artifact, rel, remote = BIN_ARTIFACTS[key]
+    write_status(state='bin', request=name, run=run)
+    log(f'{name}: {key} from run {run}')
+    with open(DONE / f'{name}.log', 'w') as out, tempfile.TemporaryDirectory(dir=str(AUTO)) as tmp:
+        rc = subprocess.run(['gh', 'run', 'download', str(run), '-R', 'Xaebia/sexos', '-n', artifact, '-D', tmp],
+                            stdout=out, stderr=subprocess.STDOUT).returncode
+        local = Path(tmp) / rel
+        if rc == 0 and not local.is_file():
+            local = next(Path(tmp).rglob(Path(rel).name), None)
+        if rc == 0 and local is not None:
+            end = time.time() + 900
+            while time.time() < end and not bridge_connected():
+                ensure_bridge(); time.sleep(10)
+            ok, reply = bridge_write(local, remote)
+            out.write(f'[bin] {remote} {local.stat().st_size} bytes: {"ok" if ok else reply}\n')
+            rc = 0 if ok else 1
+        elif rc == 0:
+            out.write(f'[bin] {rel}: missing from the artifact\n'); rc = 1
+        out.write(f'[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle(req: Path):
     name = req.stem
     try:
         d = json.loads(req.read_text())
         if d.get('kit') is True:
             return handle_kit(req, name, int(d['run']))
+        for key in BIN_ARTIFACTS:
+            if d.get(key) is True:
+                return handle_bin(req, name, int(d['run']), key)
         run, version = int(d['run']), int(d['version'])
         nvidia, no_programs = bool(d.get('nvidia', False)), bool(d.get('no_programs', False))
         skip_update = bool(d.get('skip_update', False))
