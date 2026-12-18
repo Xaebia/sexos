@@ -26,6 +26,7 @@ use sex_app::{files, Window};
 use sex_extensions::{clean_path, dnr, package, Manifest, Pattern, RunAt};
 use sex_js::{Document, Script};
 use sex_shields::{Engine, Kind, Request, Verdict};
+use sex_web::mv3_extensions::{is_privileged_url, HostPermission};
 
 /// Where an extension's own files are served from.
 pub const SCHEME: &str = "kaleidoscope-extension://";
@@ -245,18 +246,23 @@ impl Ext {
         alloc::format!("(function(){{const chrome={};const browser=chrome;\n{}\n}})();", self.api(key, "content"), source)
     }
 
-    /// Registered content scripts for a page at `url`: (css files, js files, run_at).
-    fn registered_for(&self, url: &str, in_frame: bool) -> Vec<(Vec<String>, Vec<String>, RunAt)> {
+    /// Registered content scripts for a page at `url`: (css files, js files, run_at, main_world).
+    fn registered_for(&self, url: &str, in_frame: bool) -> Vec<(Vec<String>, Vec<String>, RunAt, bool)> {
         let strings = |v: &Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default() };
         let mut out = Vec::new();
         for r in &self.registered {
             let matches = strings(&r["matches"]);
             let exclude = strings(&r["excludeMatches"]);
             if in_frame && r["allFrames"].as_bool() != Some(true) { continue; }
-            if !matches.iter().filter_map(|p| Pattern::parse(p)).any(|p| p.matches(url)) || exclude.iter().filter_map(|p| Pattern::parse(p)).any(|p| p.matches(url)) { continue; }
+            let mv3_allowed = matches.iter().any(|p| HostPermission::parse(p).is_ok_and(|hp| hp.matches_url(url)));
+            if !(mv3_allowed || matches.iter().filter_map(|p| Pattern::parse(p)).any(|p| p.matches(url)))
+                || exclude.iter().filter_map(|p| Pattern::parse(p)).any(|p| p.matches(url)) {
+                continue;
+            }
             let run_at = match r["runAt"].as_str() { Some("document_start") => RunAt::Start, Some("document_end") => RunAt::End, _ => RunAt::Idle };
+            let main_world = r["world"].as_str().is_some_and(|w| w.eq_ignore_ascii_case("MAIN"));
             let clean = |v: Vec<String>| v.iter().filter_map(|p| clean_path(p)).collect::<Vec<_>>();
-            out.push((clean(strings(&r["css"])), clean(strings(&r["js"])), run_at));
+            out.push((clean(strings(&r["css"])), clean(strings(&r["js"])), run_at, main_world));
         }
         out
     }
@@ -317,17 +323,22 @@ impl Extensions {
             }
             return (css, early, late);
         }
-        if !url.starts_with("http") { return (css, early, late); }
+        if !url.starts_with("http") || is_privileged_url(url) { return (css, early, late); }
         let key = self.key.clone();
         let worlds: Vec<u8> = self.list.iter().map(|e| self.world_of(&e.id)).collect();
-        for (e, world) in self.list.iter_mut().zip(worlds).filter(|(e, _)| e.enabled) {
-            let mut wanted: Vec<(Vec<String>, Vec<String>, RunAt)> = e.manifest.content_scripts.iter().filter(|c| c.applies(url, in_frame)).map(|c| (c.css.clone(), c.js.clone(), c.run_at)).collect();
+        for (e, isolated_world) in self.list.iter_mut().zip(worlds).filter(|(e, _)| e.enabled) {
+            let mut wanted: Vec<(Vec<String>, Vec<String>, RunAt, bool)> = e.manifest.content_scripts.iter()
+                .filter(|c| c.applies(url, in_frame))
+                .map(|c| (c.css.clone(), c.js.clone(), c.run_at, false))
+                .collect();
             wanted.extend(e.registered_for(url, in_frame));
-            for (sheets, scripts, run_at) in wanted {
+            for (sheets, scripts, run_at, main_world) in wanted {
+                let target_world = if main_world { 0 } else { isolated_world };
                 for p in sheets { if let Some(t) = e.file(window, &p) { css.push(t); } }
                 for p in scripts {
                     let Some(t) = e.file(window, &p) else { continue };
-                    let s = PageScript { source: e.wrap(&key, &t), name: alloc::format!("kaleidoscope-extension://{}/{}", e.id, p), module: false, node: None, external: false, world };
+                    let source = if main_world { t } else { e.wrap(&key, &t) };
+                    let s = PageScript { source, name: alloc::format!("kaleidoscope-extension://{}/{}", e.id, p), module: false, node: None, external: false, world: target_world };
                     if run_at == RunAt::Start { early.push(s) } else { late.push(s) }
                 }
             }

@@ -33,6 +33,7 @@ pub mod regexp_engine;
 pub mod shape_ic;
 pub mod storage;
 pub mod string_intern;
+pub mod sw_runtime;
 pub mod tier2_ssa_jit;
 pub mod typed_array_fast;
 pub mod wasm_js_bridge;
@@ -288,6 +289,18 @@ pub mod op {
     /// dispatches `pictures\n` + one `SRC\tOK\tWIDTH\tHEIGHT` line per picture that
     /// landed or failed, and their elements hear `load` or `error`.
     pub const PICTURE: u32 = 81;
+    /// `<input type="file">` / `showOpenFilePicker`: (`pick`, accept, multiple) -> `id\tname\tsize`.
+    pub const FILE_PICK: u32 = 44;
+    /// Service Worker runtime (`register`, `post`, `update`, `unregister`, `cache-get`, `cache-put`).
+    pub const SERVICE_WORKER: u32 = 45;
+    /// WebAuthn + OAuth + FedCM + Autofill (`create`, `get`, `fedcm`, `autofill`).
+    pub const CREDENTIALS: u32 = 46;
+    /// HTTP/3 WebTransport (`open`, `send`, `close`, `recv`, `dgram-send`, `dgram-recv`).
+    pub const WEBTRANSPORT: u32 = 47;
+    /// Reads picked file bytes by file id (`FILE_PICK`).
+    pub const FILE_BYTES: u32 = 103;
+    /// Binary WebTransport stream/datagram payloads.
+    pub const WEBTRANSPORT_BYTES: u32 = 104;
 }
 
 /// What scripts act on. A `None` result is JavaScript `null`.

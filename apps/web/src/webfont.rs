@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Web fonts: a page's `@font-face` rules name font files, which load with the page
-//! (TrueType, OpenType or WOFF; WOFF2 is skipped for another source the rule lists).
-//! Each file is kept once for the program's life, by address, and its family becomes
-//! one that `font-family` can name.
+//! (TrueType, OpenType, WOFF 1.0 or WOFF 2.0). Each file is kept once for the
+//! program's life, by address, and its family becomes one that `font-family` can name.
 
 use super::Browser;
 use alloc::string::String;
@@ -13,13 +12,18 @@ use sex_html::css::FontFace;
 /// Most font files one page loads.
 const PER_PAGE: usize = 12;
 
-/// The source to fetch: the first in a format that can be read.
+/// The source to fetch: the first in a format that can be read (WOFF2 preferred/supported).
 fn usable(f: &FontFace) -> Option<&str> {
     f.sources.iter().find(|(url, format)| {
         let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
         match format.as_str() {
-            "truetype" | "opentype" | "woff" | "truetype-variations" | "opentype-variations" | "woff-variations" => true,
-            "" => !url.starts_with("data:") && (path.ends_with(".ttf") || path.ends_with(".otf") || path.ends_with(".woff")),
+            "woff2" | "woff2-variations" | "truetype" | "opentype" | "woff"
+            | "truetype-variations" | "opentype-variations" | "woff-variations" => true,
+            "" => !url.starts_with("data:")
+                && (path.ends_with(".woff2")
+                    || path.ends_with(".ttf")
+                    || path.ends_with(".otf")
+                    || path.ends_with(".woff")),
             _ => false,
         }
     }).map(|(u, _)| u.as_str())
