@@ -291,9 +291,9 @@ pub fn upload_graphics_program(
     Ok(())
 }
 
-/// Upload a Bobbin graphics `Kernel` (`0x80`-byte `k.sph` + `k.bytes`) to `dst`.
-pub fn upload_kernel(p: &mut Push, dst: u64, k: &Kernel) -> Result<(), Error> {
-    upload_graphics_program(p, dst, &k.sph, &k.bytes)
+/// Upload a Bobbin compute `Kernel` paired with an explicit `0x80`-byte `Sph` to `dst`.
+pub fn upload_kernel(p: &mut Push, dst: u64, sph: &Sph, k: &Kernel) -> Result<(), Error> {
+    upload_graphics_program(p, dst, sph, &k.bytes)
 }
 
 /// Bind color target 0 (pitch layout) and optional Z32 depth target, plus surface clip.

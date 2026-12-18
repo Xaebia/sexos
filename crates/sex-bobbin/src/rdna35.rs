@@ -2081,7 +2081,23 @@ fn lower_rdna_load(l: &mut Lower, a: &[u32]) -> Result<(), Error> {
                         }
                     }
                     Val::PushPtr { offset } => {
-                        if l.is_64(ty) {
+                        if let Some(Ty::Vector { n }) = l.tys.get(&ty).cloned() {
+                            if n == 0 || n > 4 {
+                                return Err(Error::Shape("push vector length > 4"));
+                            }
+                            if offset + n * 4 > abi::PUSH_MAX {
+                                return Err(Error::Shape("push constants above 128 bytes"));
+                            }
+                            l.push_bytes = l.push_bytes.max(offset + n * 4);
+                            let mut r = [VV(0); 4];
+                            for k in 0..n {
+                                let s = l.push_sgpr(offset + k * 4)?;
+                                let v = l.new_vv(1);
+                                l.emit(VInstr::Vop1 { op: Vop1Op::Mov, d: v, s0: VSrc::S(VS::Phys(s)) });
+                                r[k as usize] = v;
+                            }
+                            Val::Vec { n: n as u8, r }
+                        } else if l.is_64(ty) {
                             if offset + 8 > abi::PUSH_MAX {
                                 return Err(Error::Shape("push constants above 128 bytes"));
                             }

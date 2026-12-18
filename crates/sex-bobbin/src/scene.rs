@@ -18,7 +18,7 @@ use crate::spirv::{
     builtin, deco, op, storage, Builder, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE,
     EXEC_MODEL_VERTEX, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
 };
-use crate::{compile, compile_stage, Kernel, ShaderStage};
+use crate::{compile_gfx1151, compile_gfx1151_stage, RadeonKernel, ShaderStage};
 
 /// Interleaved vertex layout: `location 0 = pos[3]`, `location 1 = normal[3]` (24 bytes).
 #[repr(C)]
@@ -45,12 +45,13 @@ pub struct MeshDraw {
     pub alpha_cutout: f32,
 }
 
-/// Compiled 4-stage pipeline for the 3D scene.
-pub struct SceneShaders {
-    pub cull: Kernel,
-    pub vertex: Kernel,
-    pub fragment: Kernel,
-    pub post: Kernel,
+/// Compiled 4-stage pipeline for the 3D scene targeting RDNA 3.5 (`gfx1151`).
+/// SM86 3D stages await `ptxas`-oracled `ALD`/`AST`/`KIL` encodings (RTX 3D routes via Mesa NVK).
+pub struct RadeonSceneShaders {
+    pub cull: RadeonKernel,
+    pub vertex: RadeonKernel,
+    pub fragment: RadeonKernel,
+    pub post: RadeonKernel,
 }
 
 /// Complete multi-mesh scene geometry (>100k vertices).
@@ -698,12 +699,12 @@ pub fn post_checksum_compute_spv() -> Vec<u32> {
     b.finish()
 }
 
-/// Compiles all 4 scene shaders with Bobbin (`compile` / `compile_stage`).
-pub fn compile_scene_shaders() -> Result<SceneShaders, crate::spirv::Error> {
-    Ok(SceneShaders {
-        cull: compile(&cull_compute_spv())?,
-        vertex: compile_stage(&vertex_shader_spv(), Some(ShaderStage::Vertex))?,
-        fragment: compile_stage(&fragment_shader_spv(), Some(ShaderStage::Fragment))?,
-        post: compile(&post_checksum_compute_spv())?,
+/// Compiles all 4 scene shaders with Bobbin's RDNA 3.5 backend (`compile_gfx1151` / `compile_gfx1151_stage`).
+pub fn compile_scene_shaders_gfx1151() -> Result<RadeonSceneShaders, crate::spirv::Error> {
+    Ok(RadeonSceneShaders {
+        cull: compile_gfx1151(&cull_compute_spv())?,
+        vertex: compile_gfx1151_stage(&vertex_shader_spv(), Some(ShaderStage::Vertex))?,
+        fragment: compile_gfx1151_stage(&fragment_shader_spv(), Some(ShaderStage::Fragment))?,
+        post: compile_gfx1151(&post_checksum_compute_spv())?,
     })
 }

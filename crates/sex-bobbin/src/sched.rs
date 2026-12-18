@@ -29,8 +29,6 @@ pub fn latency(op: &Op) -> u8 {
         | OpR::ImadWideCb { .. }
         | OpR::ImadHi { .. }
         | OpR::Hadd2F32 { .. }
-        | OpR::Hadd2 { .. }
-        | OpR::Hfma2 { .. }
         | OpR::F2fpF16 { .. } => 6,
         _ => 5,
     }
@@ -46,7 +44,7 @@ const RD_SBS: [u8; 2] = [4, 5];
 const ALL_SBS: u8 = 0x3f;
 
 fn is_control(op: &Op) -> bool {
-    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Kil | OpR::Bsync { .. } | OpR::BarSync)
+    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bsync { .. } | OpR::BarSync)
 }
 
 /// The fewest cycles an instruction holds the issue slot (ptxas: branches, EXIT, BSYNC
@@ -91,18 +89,6 @@ fn uses(i: &Instr) -> Uses {
             }
         }
         OpR::Fsetp { p, .. } if p != PT => u.pred_writes.push(p),
-        OpR::Sel { p, .. } if p != PT => u.pred_reads.push(p),
-        OpR::Iadd3C { p_out, .. } if p_out != PT => u.pred_writes.push(p_out),
-        OpR::Iadd3X { p_in, .. } if p_in != PT => u.pred_reads.push(p_in),
-        OpR::Vote { p_dst, p_src, .. } => {
-            if p_src != PT {
-                u.pred_reads.push(p_src);
-            }
-            if p_dst != PT {
-                u.pred_writes.push(p_dst);
-            }
-        }
-        OpR::Match { p_dst, .. } if p_dst != PT => u.pred_writes.push(p_dst),
         _ => {}
     }
     u
@@ -308,7 +294,7 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
         }
         let mut next = Vec::new();
         match i.op {
-            OpR::Exit | OpR::Kil if i.pred == PT => {}
+            OpR::Exit if i.pred == PT => {}
             OpR::Bra { rel } => {
                 next.push((j as i64 + 1 + rel / 16) as usize);
                 if i.pred != PT {
@@ -341,15 +327,8 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
 /// scoreboards [`schedule`] sets are what make the code correct).
 fn expected_latency<R: Copy>(op: &OpR<R>) -> u32 {
     match op {
-        OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::Tex { .. } | OpR::Suld { .. } => 300,
-        OpR::Lds { .. }
-        | OpR::Ldl { .. }
-        | OpR::Atoms { .. }
-        | OpR::ShflBfly { .. }
-        | OpR::Shfl { .. }
-        | OpR::Vote { .. }
-        | OpR::Redux { .. }
-        | OpR::Match { .. } => 30,
+        OpR::Ldg { .. } => 300,
+        OpR::Lds { .. } | OpR::ShflBfly { .. } => 30,
         OpR::Hmma16816 { .. } => 16,
         o if o.variable_latency() => 20,
         OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } | OpR::Fmnmx { .. } => 4,
@@ -358,8 +337,6 @@ fn expected_latency<R: Copy>(op: &OpR<R>) -> u32 {
         | OpR::ImadWideCb { .. }
         | OpR::ImadHi { .. }
         | OpR::Hadd2F32 { .. }
-        | OpR::Hadd2 { .. }
-        | OpR::Hfma2 { .. }
         | OpR::F2fpF16 { .. } => 6,
         _ => 5,
     }
@@ -372,23 +349,16 @@ fn pinned(i: &Instr) -> bool {
 
 /// Control flow, convergence and barriers never move.
 pub fn pinned_op<R>(op: &OpR<R>) -> bool {
-    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Kil | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::BarSync)
+    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::BarSync)
 }
 
-/// Memory space and whether the op writes it: global (0), shared (1), local (2),
-/// graphics attributes (3), image/surface (4).
+/// Global (0) or shared (1) memory, and whether the op writes it.
 fn memory<R>(op: &OpR<R>) -> Option<(u8, bool)> {
     match op {
         OpR::Ldg { .. } => Some((0, false)),
-        OpR::Stg { .. } | OpR::Atomg { .. } => Some((0, true)),
+        OpR::Stg { .. } => Some((0, true)),
         OpR::Lds { .. } => Some((1, false)),
-        OpR::Sts { .. } | OpR::Atoms { .. } => Some((1, true)),
-        OpR::Ldl { .. } => Some((2, false)),
-        OpR::Stl { .. } => Some((2, true)),
-        OpR::Ald { .. } | OpR::Ipa { .. } => Some((3, false)),
-        OpR::Ast { .. } => Some((3, true)),
-        OpR::Tex { .. } | OpR::Suld { .. } => Some((4, false)),
-        OpR::Sust { .. } => Some((4, true)),
+        OpR::Sts { .. } => Some((1, true)),
         _ => None,
     }
 }

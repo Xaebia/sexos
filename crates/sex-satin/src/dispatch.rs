@@ -39,20 +39,17 @@ pub struct Slots {
 
 pub fn record(p: &mut Push, k: &Kernel, root: &mut Root, s: Slots, groups: [u32; 3], release: Option<(u64, u32)>) -> Result<qmd::Qmd, Error> {
     root.set_groups(groups);
-    let q = qmd::build_with_local(
-        &Launch {
-            program: s.program,
-            regs: k.regs,
-            local_size: k.local_size,
-            groups,
-            shared_bytes: k.shared_bytes,
-            barriers: k.barriers,
-            root: s.root,
-            root_bytes: sex_bobbin::abi::ROOT_SIZE,
-            release,
-        },
-        k.local_bytes,
-    )?;
+    let q = qmd::build(&Launch {
+        program: s.program,
+        regs: k.regs,
+        local_size: k.local_size,
+        groups,
+        shared_bytes: k.shared_bytes,
+        barriers: k.barriers,
+        root: s.root,
+        root_bytes: sex_bobbin::abi::ROOT_SIZE,
+        release,
+    })?;
     push::upload_inline(p, s.root, &root.0)?;
     push::upload_inline(p, s.qmd, &q.0)?;
     push::dispatch(p, s.qmd)?;

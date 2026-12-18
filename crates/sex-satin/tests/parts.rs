@@ -235,13 +235,9 @@ fn unreadable_or_invalid_gp_get_never_reuses_a_ring_slot() {
 }
 
 #[test]
-fn qmd_local_memory_and_root_v2_descriptors() {
+fn root_v2_descriptors_keep_0x280_abi() {
     use sex_bobbin::abi;
     use sex_satin::root::{ExtRoot, Root};
-
-    let q = qmd::build_with_local(&launch(), 100).unwrap();
-    assert_eq!(q.get(qmd::SHADER_LOCAL_MEMORY_LOW_SIZE), 112);
-    assert_eq!(q.get(qmd::SHADER_LOCAL_MEMORY_HIGH_SIZE), 112);
 
     assert_eq!(abi::ROOT_SIZE, 0x280);
     let mut r = Root::default();

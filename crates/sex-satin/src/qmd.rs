@@ -134,21 +134,6 @@ impl Qmd {
         }
         out
     }
-
-    pub fn set_local_memory(&mut self, bytes: u32) -> Result<(), Error> {
-        let aligned = (bytes + 15) & !15;
-        self.set(SHADER_LOCAL_MEMORY_LOW_SIZE, aligned as u64)?;
-        self.set(SHADER_LOCAL_MEMORY_HIGH_SIZE, aligned as u64)?;
-        Ok(())
-    }
-}
-
-pub fn build_with_local(l: &Launch, local_bytes: u32) -> Result<Qmd, Error> {
-    let mut q = build(l)?;
-    if local_bytes != 0 {
-        q.set_local_memory(local_bytes)?;
-    }
-    Ok(q)
 }
 
 /// What one dispatch needs; GPU virtual addresses throughout.

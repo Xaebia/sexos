@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! Instruction words as CUDA's own compiler (ptxas, sm_86) emits them. Each line here is
 //! a whole 128-bit instruction from a CUDA-built kernel, control bits included.
-use sex_bobbin::sm86::{encode, Cmp, Ctl, Instr, Op, Src, SrcR, PT, RZ};
+use sex_bobbin::sm86::{encode, Cmp, Ctl, Instr, Op, Src, PT, RZ};
 
 fn ctl(bits: u32) -> Ctl {
     Ctl {
@@ -63,16 +63,4 @@ fn float_immediates_print_like_nvdisasm() {
     assert_eq!(t(0x3e22_f983), "FMUL R1, R1, 0.15915493667125701904");
     assert_eq!(t(0x7780_0000), "FMUL R1, R1, 5.19229685853482762853e+33");
     assert_eq!(t(0x4780_0000), "FMUL R1, R1, 65536");
-}
-
-#[test]
-fn imad_mov_word_and_text_match_nvdisasm() {
-    use sex_bobbin::sm86::text;
-    check(
-        Op::Imad { d: 3, a: 3, b: SrcR::Imm(1), c: RZ, signed: true },
-        0x0000000103037824,
-        0x000fca00078e02ff,
-    );
-    let ins = Instr::new(Op::Imad { d: 3, a: 3, b: SrcR::Imm(1), c: RZ, signed: true });
-    assert_eq!(text(&ins, 0), "IMAD.MOV R3, R3, 0x1, RZ");
 }

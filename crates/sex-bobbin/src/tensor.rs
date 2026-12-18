@@ -20,7 +20,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::abi;
-use crate::lower::{Kernel, ShaderStage};
+use crate::lower::Kernel;
 use crate::samples::{begin, common, end};
 use crate::sched;
 use crate::sm86::{self, Instr, Mem, Op, Src, RZ};
@@ -1016,19 +1016,12 @@ pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
     Kernel {
         code,
         bytes,
-        stage: ShaderStage::Compute,
         regs: 24,
         local_size: [plan.threads_per_cta, 1, 1],
         bindings: vec![0, 1, 2],
-        set_bindings: Vec::new(),
-        image_bindings: Vec::new(),
         push_bytes: 0,
         shared_bytes: plan.smem_bytes,
-        local_bytes: 0,
         barriers: 1,
-        input_locations: 0,
-        output_locations: 0,
-        sph: crate::sph::Sph::default(),
     }
 }
 

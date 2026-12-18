@@ -13,6 +13,14 @@
 
 /// Core Fermi..Ampere SPH size in bytes (`GF100_SHADER_HEADER_SIZE = 20 * 4`).
 pub const SPH_CORE_BYTES: usize = 0x50;
+
+/// Vulkan / SPIR-V shader stage supported by Bobbin's RDNA 3.5 backend and `0xC797` SPH reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderStage {
+    Compute,
+    Vertex,
+    Fragment,
+}
 /// Full Turing/Ampere SPH v4 size in bytes (`TU102_SHADER_HEADER_SIZE = 32 * 4`).
 pub const SPH_BYTES: usize = 0x80;
 pub const SPH_WORDS: usize = SPH_BYTES / 4;
