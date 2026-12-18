@@ -243,6 +243,9 @@ pub const SADDLE: Manifest = Manifest {
     matches: &[
         // QEMU's edu teaching device: the Harness template driver (crates/harness-template).
         Match::id(0x1234, 0x11e8, Lease::Generic, SADDLE_SLOT),
+        // Realtek PCIe SD card readers (Alienware x17 R1 RTS525A / RTS522A) via sex-sdhci.
+        Match::id(0x10ec, 0x525a, Lease::Generic, SADDLE_SLOT),
+        Match::id(0x10ec, 0x522a, Lease::Generic, SADDLE_SLOT),
     ],
 };
 

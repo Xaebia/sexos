@@ -131,6 +131,7 @@ members = [
     "crates/sex-hwdb",
     "crates/harness",
     "crates/harness-template",
+    "crates/sex-sdhci",
     "servers/saddle",
     "crates/sex-laptop",
     "crates/sex-hid-touch",

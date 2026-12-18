@@ -468,6 +468,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-sdhci"
+version = "0.1.0"
+dependencies = [
+ "harness",
+]
+
+[[package]]
 name = "sex-trust-config"
 version = "0.1.0"
 
@@ -512,6 +519,7 @@ dependencies = [
  "sex-kms",
  "sex-laptop",
  "sex-pdx-model",
+ "sex-sdhci",
  "sex-uvc",
  "sex-wifi",
  "sex-wifi-rtw",

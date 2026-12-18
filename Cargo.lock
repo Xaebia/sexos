@@ -9417,6 +9417,7 @@ dependencies = [
  "harness-template",
  "sex-hwdb",
  "sex-pdx",
+ "sex-sdhci",
 ]
 
 [[package]]
@@ -10510,6 +10511,13 @@ dependencies = [
 [[package]]
 name = "sex-scene-gpu"
 version = "0.1.0"
+
+[[package]]
+name = "sex-sdhci"
+version = "0.1.0"
+dependencies = [
+ "harness",
+]
 
 [[package]]
 name = "sex-sdl"

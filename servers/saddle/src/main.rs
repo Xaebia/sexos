@@ -29,7 +29,48 @@ struct Hosted {
     run: fn(LeasedRegs, sex_pdx::device::Lease, &mut DmaPool<'static>) -> Result<(), Error>,
 }
 
-static DRIVERS: &[Hosted] = &[Hosted { info: &edu::INFO, run: run_edu }];
+static DRIVERS: &[Hosted] = &[
+    Hosted { info: &edu::INFO, run: run_edu },
+    Hosted { info: &sex_sdhci::INFO, run: run_sdhci },
+];
+
+/// Realtek RTS522A/RTS525A PCIe SD card reader bring-up: initializes the
+/// controller, checks card detect, probes/tunes an inserted card, and verifies
+/// DMA read readiness into the Saddle DMA pool.
+fn run_sdhci(regs: LeasedRegs, l: sex_pdx::device::Lease, pool: &mut DmaPool<'static>) -> Result<(), Error> {
+    use sex_sdhci::{CardReader, CardState, ChipKind, Wait, SECTOR_SIZE};
+    let kind = ChipKind::from_pci(l.vendor, l.device).ok_or(Error::NotThisDevice)?;
+    let (mut clock, mut out) = (YieldClock, Serial);
+    let mut reader = CardReader::start(regs, kind, &mut clock, &mut out)?;
+    reader.set_dma_limit(1u64 << 32);
+    let present = reader.poll_card_detect(&mut out) == CardState::Inserted;
+    if present {
+        let info = reader.probe_card(&mut clock, &mut out)?;
+        let mut cmd_buf = pool.take(64, 64).ok_or(Error::BadRequest)?;
+        let mut sg_buf = pool.take(64, 64).ok_or(Error::BadRequest)?;
+        let data_buf = pool.take(SECTOR_SIZE, 64).ok_or(Error::BadRequest)?;
+        let mut irq = LeaseIrq::new(l);
+        let read_res = if l.vectors > 0 {
+            reader.transfer_blocks(false, 0, 1, &mut cmd_buf, &mut sg_buf, &data_buf, &mut clock, Wait::Interrupt(&mut irq), &mut out)
+        } else {
+            reader.transfer_blocks(false, 0, 1, &mut cmd_buf, &mut sg_buf, &data_buf, &mut clock, Wait::<harness::NoIrq>::Poll, &mut out)
+        };
+        Record::new("saddle.selftest")
+            .text("driver", "sex-sdhci")
+            .flag("ok", read_res.is_ok())
+            .flag("card", true)
+            .num("blocks", info.block_count)
+            .emit(&mut Serial);
+        read_res?;
+    } else {
+        Record::new("saddle.selftest")
+            .text("driver", "sex-sdhci")
+            .flag("ok", true)
+            .flag("card", false)
+            .emit(&mut Serial);
+    }
+    Ok(())
+}
 
 /// The template driver's bring-up and a self test of each of its operations:
 /// polled and interrupt-driven factorials, and a DMA round trip.
