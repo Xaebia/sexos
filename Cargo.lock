@@ -732,6 +732,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bobbinrun"
+version = "0.1.0"
+dependencies = [
+ "sex-bobbin",
+ "sex-pdx",
+ "sex-satin",
+]
+
+[[package]]
 name = "bodice"
 version = "0.1.0"
 dependencies = [

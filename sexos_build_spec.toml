@@ -46,6 +46,7 @@ crates = [
   "servers/sext/Cargo.toml",
   "apps/kaleidoscope/Cargo.toml",
   "apps/nvkpin/Cargo.toml",
+  "apps/bobbinrun/Cargo.toml",
   "apps/hello/Cargo.toml",
   "apps/fortune/Cargo.toml",
   "apps/hum/Cargo.toml",
@@ -324,6 +325,15 @@ target = "x86_64-sex-app.json"
 manifest = "apps/nvkpin/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/nvkpin"
 dest_artifact = "iso_root/programs/nvkpin"
+
+# bobbinrun: Bobbin-compiled vector_add on the RTX through the NVK v3 service (`run bobbinrun`, RTX entry only).
+[[stage]]
+id = "build_bobbinrun"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/bobbinrun/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/bobbinrun"
+dest_artifact = "iso_root/programs/bobbinrun"
 
 # Voice: types a prompt, asks a host voice worker for a take, saves it under /data/voice.
 [[stage]]
