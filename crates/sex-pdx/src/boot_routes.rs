@@ -180,14 +180,61 @@ pub static CLOSE: [Route; 3] = [close(0, Quil), close(1, Spindle), close(2, Brow
 
 /// Slot 6 of Files: a finished desktop recording is announced to the Shell.
 pub const SLOT_FILES_SHELL: u64 = 6;
+/// Slot 999 of Shell: Thunderbolt security approvals and USB FIDO2/fingerprint calls go to SexUSB.
+pub const SLOT_SHELL_USB: u64 = 999;
+const _: () = assert!({
+    let mut ok = SLOT_SHELL_USB < crate::program_pool::TABLE_SLOTS as u64
+        && SLOT_SHELL_USB != crate::program_pool::POOL_SLOT as u64
+        && !(SLOT_SHELL_USB >= crate::program_pool::BASE as u64
+            && SLOT_SHELL_USB < crate::program_pool::Holder::Shell.end() as u64)
+        && SLOT_SHELL_USB != crate::SLOT_DISPLAY
+        && SLOT_SHELL_USB != crate::SLOT_SHELL
+        && SLOT_SHELL_USB != crate::SLOT_SILKBAR
+        && SLOT_SHELL_USB != crate::shell_ready::SLOT_SHELL_INPUT_READY
+        && SLOT_SHELL_USB != crate::SLOT_SEXSTORE
+        && SLOT_SHELL_USB != crate::SLOT_QUIL
+        && SLOT_SHELL_USB != crate::SLOT_BELL
+        && SLOT_SHELL_USB != crate::SLOT_LINEN
+        && SLOT_SHELL_USB != crate::SLOT_SPINDLE
+        && SLOT_SHELL_USB != crate::SLOT_NET
+        && SLOT_SHELL_USB != crate::app_lifecycle::SELF_CATALOG_SLOT as u64
+        && SLOT_SHELL_USB != crate::power::SLOT
+        && SLOT_SHELL_USB != crate::uiir::RING_SLOT
+        && SLOT_SHELL_USB != crate::uiir::CURSOR_SLOT
+        && SLOT_SHELL_USB != crate::program_store::SHELL_ROUTE_SLOT
+        && SLOT_SHELL_USB != crate::program_store::RECORD_SLOT_SHELL
+        && SLOT_SHELL_USB != crate::web::SHELL_SLOT
+        && SLOT_SHELL_USB != crate::bt_ui::SLOT
+        && SLOT_SHELL_USB != crate::fonts::SLOT;
+    let mut i = 0;
+    while i < crate::app_catalog::INCARNATIONS.len() {
+        let row = &crate::app_catalog::INCARNATIONS[i];
+        if SLOT_SHELL_USB == row.lifecycle_slot as u64
+            || SLOT_SHELL_USB == row.close_slot
+            || SLOT_SHELL_USB == row.route_slot
+        {
+            ok = false;
+        }
+        if let Some(act) = row.activation_slot {
+            if SLOT_SHELL_USB == act as u64 {
+                ok = false;
+            }
+        }
+        i += 1;
+    }
+    ok
+});
 /// Made last, without boot-log lines: each slot must still be empty.
-pub static SEALED: [Route; 3] = [
+pub static SEALED: [Route; 5] = [
     // The network service serves only the program runs the Shell binds.
     route(Shell, crate::web::SHELL_SLOT, "", Net, QUIET | FRESH),
     route(Files, SLOT_FILES_SHELL, "", Shell, QUIET | FRESH),
     // Leeloo keychain grants (sex_config::keychain::NET_OP): values go to the network
     // service from Files, never through the app whose request they fill.
     route(Files, crate::config::schema::keychain::NET_SLOT, "", Net, QUIET | FRESH),
+    // SexUSB sends Thunderbolt PCIe security prompts to the Shell, and Shell answers them.
+    route(Usb, SLOT_SHELL, "", Shell, QUIET | FRESH),
+    route(Shell, SLOT_SHELL_USB, "", Usb, QUIET | FRESH),
 ];
 
 /// One boot-log line, built whole so it reaches the log in one piece.

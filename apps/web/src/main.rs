@@ -31,6 +31,7 @@ mod media;
 mod fullscreen;
 mod capture;
 mod rtc;
+mod webauthn;
 mod webaudio;
 mod recorder;
 mod mse;
@@ -2129,6 +2130,7 @@ impl Browser {
         // The page before lets go of the camera and microphone, its recorders end, its sound stops and its peer connections close.
         if self.in_frame.is_none() { let old = self.doc.get().owner(); self.capture.page_left(old); self.recorders.page_left(old); self.webaudio.hub.borrow_mut().page_left(old); self.rtc.page_left(old); }
         doc.rtc = Some(self.rtc.hook());
+        doc.webauthn = Some(webauthn::hook(&base));
         doc.wall = wall;
         doc.clock_epoch_ns = sex_pdx::civil_time_ms().unwrap_or(0).saturating_mul(1_000_000).saturating_sub(clock());
         doc.referrer = referrer;

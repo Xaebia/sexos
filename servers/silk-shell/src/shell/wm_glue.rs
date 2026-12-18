@@ -202,6 +202,10 @@ pub(crate) unsafe fn desktop_shortcut(code:u8,value:u64)->bool {
     // other press stops the repeat until it reaches a program itself.
     if value==0 {KEY_REPEAT.release(code);}
     else if !KEY_REPEATING {if KEY_REPEAT.is_held(code){return true;}KEY_REPEAT.cancel();}
+    if value == 1 && WM_CHORDS.super_held() && tb_approval_key(code) {
+        WM_CHORDS.mark_super_used();
+        return true;
+    }
     match WM_CHORDS.event(code,value) {
         wm::Chord::Pass=>{}
         wm::Chord::Consume=>return true,
