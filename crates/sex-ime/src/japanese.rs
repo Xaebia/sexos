@@ -81,7 +81,11 @@ pub fn lookup(kana: &str) -> Option<&'static str> {
         return None;
     }
     let text = TEXT.as_bytes();
-    let (mut lo, mut hi) = (0usize, text.len());
+    let mut lo = 0usize;
+    while lo < text.len() && text[lo] == b'#' {
+        lo = text[lo..].iter().position(|&b| b == b'\n').map_or(text.len(), |i| lo + i + 1);
+    }
+    let mut hi = text.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let start = text[..mid].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1).max(lo);

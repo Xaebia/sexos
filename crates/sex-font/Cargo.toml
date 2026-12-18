@@ -18,6 +18,10 @@ alloc = []
 inspect = []
 
 [[test]]
+name = "bidi_vectors"
+required-features = ["alloc"]
+
+[[test]]
 name = "fallback"
 required-features = ["bundled-fonts"]
 
@@ -56,3 +60,7 @@ ttf-parser = { version = "0.25", default-features = false, features = ["no-std-f
 
 [dev-dependencies]
 flate2 = "1"
+
+[[test]]
+name = "bidi_conformance"
+required-features = ["alloc"]

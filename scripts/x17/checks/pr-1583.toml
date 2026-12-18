@@ -1,7 +1,7 @@
-# MW5 N12: 20 key languages (incl. Arabic RTL/shaping), UAX #9 BiDi, CJK IME & live switch.
-# Verifies boot markers, Shell/Files/Tatami health, Settings launch, and zero crashes.
-name = "mw5-n12-languages"
-about = "MW5 N12: boot markers, status up, settings & language/IME smoke, no crashes"
+# PR 1583 (MW5 N12): 20 key languages (incl. Arabic RTL/shaping), UAX #9 BiDi, CJK IME & live switch.
+# Matches `scripts/x17/train.py` default `pr-<N>.toml` naming (was #1573).
+name = "pr-1583"
+about = "PR 1583 (MW5 N12): boot markers, status up, settings & language/IME smoke, no crashes"
 proof = "P3"
 
 [[step]]
@@ -23,7 +23,7 @@ forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 sleep = 2
 
 [[step]]
-shot = "mw5-n12-settings.png"
+shot = "pr-1573-settings.png"
 
 [[step]]
 send = "crashes"

@@ -199,3 +199,24 @@ fn the_languages_sexos_speaks_have_their_letters() {
     assert!(matches!(gr.press(0x27), Typed::Pending));
     assert_eq!(ch(&mut gr, 0x1E), Some('ά'));
 }
+
+#[test]
+fn language_switch_updates_secondary_cycle_without_changing_active_layout() {
+    let mut k = Keyboard::new();
+    // Explicit user choice: "us" stays active even if UI language changes to Arabic, Japanese, or Russian.
+    assert!(k.choose(["us", "us", "gb", "de"]));
+    assert_eq!(k.layout().name, "us");
+    for spoken in ["ara", "jp", "ru", "ko-2set", "fr"] {
+        assert!(k.choose_keeping_active(["us", spoken, "gb", "de"]));
+        assert_eq!(k.layout().name, "us", "language change ({spoken}) must not override explicit active layout");
+    }
+    // If the user explicitly cycled to "gb" via Super+Ctrl+Space, changing UI language keeps "gb" active.
+    while k.layout().name != "gb" {
+        k.next_layout();
+    }
+    assert!(k.choose_keeping_active(["us", "ara", "gb", "de"]));
+    assert_eq!(k.layout().name, "gb");
+    // Only an explicit layout change (`choose`) switches to the newly requested layout.
+    assert!(k.choose(["ara", "ara", "us", "gb"]));
+    assert_eq!(k.layout().name, "ara");
+}

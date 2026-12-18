@@ -78,3 +78,20 @@ fn every_app_is_described_in_every_language() {
         for tag in sex_l10n::TAGS { assert_ne!(Strings::system(tag).get(&id), id, "{tag} lacks {id}"); }
     }
 }
+
+#[test]
+fn every_app_brand_remains_latin_across_all_languages() {
+    let en = Strings::system("en");
+    for app in names::APPS {
+        assert!(app.brand.is_ascii() && app.brand.chars().all(|c| c.is_ascii_alphabetic()), "app brand {} must remain Latin", app.brand);
+        for tag in sex_l10n::TAGS {
+            let s = Strings::system(tag);
+            let words = names::search_words(&s, app, &en);
+            assert!(
+                words.iter().any(|w| w == app.brand),
+                "{tag}: app brand {} missing from search words",
+                app.brand
+            );
+        }
+    }
+}

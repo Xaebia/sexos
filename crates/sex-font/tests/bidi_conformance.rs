@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! UAX #9 conformance: every case of Unicode's BidiCharacterTest that
-//! `bidi_layout` covers must resolve to the same paragraph level and the
-//! same visual order. Cases with legacy embeddings/overrides (U+202A..U+202E)
-//! and canonically equivalent angle brackets are not in the data file
-//! (see `tests/data/README.md`); they are the known gaps.
+//! UAX #9 conformance: every case of Unicode's BidiCharacterTest must
+//! resolve to the same paragraph level and the same visual order.
 #![cfg(feature = "alloc")]
 
 use std::io::Read;
@@ -20,20 +17,12 @@ fn unmirror(s: &str) -> String {
             '>' => '<',
             '\u{bb}' => '\u{ab}',
             '\u{203a}' => '\u{2039}',
+            '\u{232a}' => '\u{2329}',
+            '\u{3009}' => '\u{3008}',
             c => c,
         })
         .collect()
 }
-
-/// Known gaps, named so a fix shows up as a test change: boundary-neutral
-/// characters (BN: U+2060 word joiner, U+00AD soft hyphen) are kept in the
-/// visual string instead of being removed by X9, and a segment separator
-/// (TAB) does not reset the level before it (L1).
-const KNOWN_GAPS: [&str; 3] = [
-    "05D0 2066 2060 2069 05D1",
-    "0661 0009 0028 0662 0029",
-    "00AD 0028 2069 0661 0025 0029 0662",
-];
 
 #[test]
 fn bidi_character_test_conformance() {
@@ -66,9 +55,6 @@ fn bidi_character_test_conformance() {
         total += 1;
         let level = resolve_base_level(&text, dir).to_string();
         let got = visual_reorder_text(&text, dir);
-        if KNOWN_GAPS.contains(&f[0]) {
-            continue;
-        }
         if level != f[2] || unmirror(&got) != unmirror(&expected) {
             failures.push(format!(
                 "{} dir={} level={level}/{} expected={expected:?} got={got:?}",

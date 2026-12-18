@@ -87,10 +87,16 @@ fn keyboard() -> &'static mut sex_keymap::Keyboard {
     let key = want | language << 16;
     unsafe {
         if CHOSEN != key {
+            let layout_unchanged = CHOSEN != -1 && (CHOSEN & 0xFFFF) == want;
             CHOSEN = key;
             let first = sex_config::LAYOUTS.get(want as usize).copied().unwrap_or("us");
             let spoken = sex_config::LANGUAGE_KEYBOARDS.get(language as usize).copied().unwrap_or("us");
-            k.choose([first, spoken].into_iter().chain(DEFAULT_CHOSEN));
+            let list = [first, spoken].into_iter().chain(DEFAULT_CHOSEN);
+            if layout_unchanged {
+                k.choose_keeping_active(list);
+            } else {
+                k.choose(list);
+            }
         }
     }
     k

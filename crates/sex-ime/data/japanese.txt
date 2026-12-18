@@ -1,3 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# SexOS Japanese Romaji-Kana-Kanji conversion seed dictionary (155 sorted entries).
+# Provenance: original hand-curated core vocabulary written for SexOS (no third-party dump).
+# Full dictionary plan: expand at build/pack time from SKK-JISYO (GPL-2.0-or-later,
+# compatible with SexOS GPL-3.0-only) or Mozc OSS system dictionary (BSD-3-Clause,
+# compatible with GPL-3.0-only), keeping the runtime static table sorted by reading.
 あい 愛 合い 相 あい アイ
 あお 青 蒼 あお アオ
 あか 赤 垢 あか アカ

@@ -75,8 +75,9 @@ fn double_consonant_small_tsu_katakana_mode_enter_backspace_escape() {
 #[test]
 fn japanese_dictionary_is_strictly_byte_sorted() {
     let text = include_str!("../data/japanese.txt");
+    assert!(sex_ime::japanese::lookup("#").is_none());
     let mut prev: Option<&str> = None;
-    for line in text.lines().filter(|l| !l.is_empty()) {
+    for line in text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let key = line.split_once(' ').map_or(line, |(k, _)| k);
         if let Some(p) = prev {
             assert!(p.as_bytes() < key.as_bytes(), "japanese.txt out of order: {p:?} >= {key:?}");
