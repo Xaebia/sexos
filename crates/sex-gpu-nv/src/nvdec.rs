@@ -9,12 +9,41 @@
 //! - `src/common/sdk/nvidia/inc/class/clc7b7.h` (`NVC7B7_VIDEO_ENCODER` = `0xC7B7`)
 //! - `src/nvidia/inc/kernel/gpu/gpu_engine_type.h` (`RM_ENGINE_TYPE_NVDEC0..7`, `NVENC0..3`)
 
-use crate::{rd32, rm, wr32, Error};
+use crate::{rd32, rm, vas_map, wr32, Error};
+use sex_satin::push::{self, Push};
 
+/// Turing TU10x hardware video decode class (`NVC4B0_VIDEO_DECODER`).
+pub const TURING_NVDEC_CLASS: u32 = 0xc4b0;
 /// Ampere GA104 hardware video decode class (`NVC7B0_VIDEO_DECODER`).
 pub const NVDEC_CLASS: u32 = rm::AMPERE_NVDEC;
 /// Ampere GA104 hardware video encode class (`NVC7B7_VIDEO_ENCODER`).
 pub const NVENC_CLASS: u32 = rm::AMPERE_NVENC;
+
+/// Supported NVIDIA hardware video decoder class generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NvdecClass {
+    /// Turing (`0xC4B0`, `NVC4B0_VIDEO_DECODER`).
+    TuringC4B0,
+    /// Ampere GA104 (`0xC7B0`, `NVC7B0_VIDEO_DECODER` on RTX 3070/3080 x17).
+    AmpereC7B0,
+}
+
+impl NvdecClass {
+    pub const fn raw(self) -> u32 {
+        match self {
+            Self::TuringC4B0 => TURING_NVDEC_CLASS,
+            Self::AmpereC7B0 => NVDEC_CLASS,
+        }
+    }
+
+    pub const fn from_raw(class: u32) -> Option<Self> {
+        match class {
+            TURING_NVDEC_CLASS => Some(Self::TuringC4B0),
+            NVDEC_CLASS => Some(Self::AmpereC7B0),
+            _ => None,
+        }
+    }
+}
 
 /// R535 `RM_ENGINE_TYPE_NVDEC0` (`RM_ENGINE_TYPE_BSP`).
 pub const RM_ENGINE_TYPE_NVDEC0: u32 = 0x1d;
@@ -227,7 +256,7 @@ pub fn encode_alloc_frame(
         return Err(Error::Gsp("invalid NVDEC channel object handle"));
     }
     match class {
-        NVDEC_CLASS => {
+        NVDEC_CLASS | TURING_NVDEC_CLASS => {
             if params.engine_instance >= RM_ENGINE_TYPE_NVDEC_COUNT {
                 return Err(Error::Gsp("invalid NVDEC engine instance"));
             }
@@ -317,6 +346,489 @@ impl BitstreamBuffer {
     /// `BITSTREAM_MAX_VA == 1 << 38` (`(1 << 38) >> 8 == 1 << 30`).
     pub fn offset_256(&self) -> u32 {
         (self.gpu_va >> 8) as u32
+    }
+}
+
+// ============================================================================
+// NVDEC (0xC4B0 / 0xC7B0) Class Methods, Pushbuffer Builder & VA Lease Binding
+// ============================================================================
+
+/// NVDEC `0xC4B0` / `0xC7B0` class method offsets from NVIDIA `open-gpu-kernel-modules`
+/// (`src/common/sdk/nvidia/inc/class/clc7b0.h`, shared across `clb0b0.h` / `clc4b0.h` / `clc7b0.h`).
+pub mod method {
+    /// Bind subchannel to allocated NVDEC class object (`NVC7B0_SET_OBJECT`).
+    pub const SET_OBJECT: u32 = 0x0000;
+    /// No-op / host sync (`NVC7B0_NO_OPERATION`).
+    pub const NO_OPERATION: u32 = 0x0100;
+    /// Select codec application ID (`NVC7B0_SET_APPLICATION_ID`).
+    pub const SET_APPLICATION_ID: u32 = 0x0200;
+    /// Host/engine semaphore release address high 8 bits (`NVC7B0_SEMAPHORE_A`).
+    pub const SEMAPHORE_A: u32 = 0x0240;
+    /// Host/engine semaphore release address low 32 bits (`NVC7B0_SEMAPHORE_B`).
+    pub const SEMAPHORE_B: u32 = 0x0244;
+    /// Host/engine semaphore release payload (`NVC7B0_SEMAPHORE_C`).
+    pub const SEMAPHORE_C: u32 = 0x0248;
+    /// Host/engine semaphore execute flags (`NVC7B0_SEMAPHORE_D`).
+    pub const SEMAPHORE_D: u32 = 0x024c;
+    /// Trigger NVDEC Falcon decode execution (`NVC7B0_EXECUTE`).
+    pub const EXECUTE: u32 = 0x0300;
+    /// Decoder control params (`NVC7B0_SET_CONTROL_PARAMS`: codec/error-conceal/gptimer).
+    pub const SET_CONTROL_PARAMS: u32 = 0x0400;
+    /// 256-byte shifted bitstream buffer VA (`NVC7B0_SET_IN_BUF_BASE_OFFSET`).
+    pub const SET_IN_BUF_BASE_OFFSET: u32 = 0x0404;
+    /// Target decoded picture slot index in DPB (`NVC7B0_SET_PICTURE_INDEX`).
+    pub const SET_PICTURE_INDEX: u32 = 0x0408;
+    /// 256-byte shifted slice offsets array VA (`NVC7B0_SET_SLICE_OFFSETS_BUF_OFFSET`).
+    pub const SET_SLICE_OFFSETS_BUF_OFFSET: u32 = 0x040c;
+    /// 256-byte shifted colocated motion-vector buffer VA (`NVC7B0_SET_COLOC_DATA_OFFSET`).
+    pub const SET_COLOC_DATA_OFFSET: u32 = 0x0410;
+    /// 256-byte shifted driver picture-setup struct VA (`NVC7B0_SET_DRV_PIC_SETUP_OFFSET`).
+    pub const SET_DRV_PIC_SETUP_OFFSET: u32 = 0x0414;
+    /// 256-byte shifted loop-filter scratch buffer VA (`NVC7B0_SET_FILTER_BUFFER_OFFSET`).
+    pub const SET_FILTER_BUFFER_OFFSET: u32 = 0x041c;
+    /// 256-byte shifted histogram buffer VA (`NVC7B0_SET_HISTOGRAM_OFFSET`).
+    pub const SET_HISTOGRAM_OFFSET: u32 = 0x0420;
+    /// 256-byte shifted NVDEC status feedback buffer VA (`NVC7B0_SET_NVDEC_STATUS_OFFSET`).
+    pub const SET_NVDEC_STATUS_OFFSET: u32 = 0x0424;
+    /// Base method for DPB luma surface slot `i` (`0..16`, `0x0430 + i * 4`).
+    pub const SET_PICTURE_LUMA_OFFSET0: u32 = 0x0430;
+    /// Base method for DPB chroma surface slot `i` (`0..16`, `0x0470 + i * 4`).
+    pub const SET_PICTURE_CHROMA_OFFSET0: u32 = 0x0470;
+
+    #[inline]
+    pub const fn picture_luma_offset(slot: u32) -> u32 {
+        SET_PICTURE_LUMA_OFFSET0 + slot * 4
+    }
+
+    #[inline]
+    pub const fn picture_chroma_offset(slot: u32) -> u32 {
+        SET_PICTURE_CHROMA_OFFSET0 + slot * 4
+    }
+}
+
+/// `NVC7B0_SET_APPLICATION_ID_ID` values from `clc7b0.h`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum NvdecCodecAppId {
+    Mpeg12 = 0,
+    Vc1 = 1,
+    H264 = 2,
+    Mpeg4 = 3,
+    Vp8 = 5,
+    Hevc = 7,
+    Vp9 = 9,
+    Av1 = 10,
+}
+
+/// `NVC7B0_EXECUTE` flags (`clc7b0.h`).
+pub const EXECUTE_NOTIFY: u32 = 1 << 0;
+pub const EXECUTE_AWAKEN: u32 = 1 << 8;
+
+/// Rule 9 assumption (`clc7b0.h` is not yet vendored in `crates/sex-satin/nvidia-classes/`):
+/// Engine-level `NVC7B0_SEMAPHORE_D` (`0x024c`) follows the NVIDIA engine semaphore layout
+/// verified in `crates/sex-satin/nvidia-classes/clc7c0.h` (`NVC7C0_SET_REPORT_SEMAPHORE_D`):
+/// `OPERATION_RELEASE = 0` (`[1:0] = 0`) and `STRUCTURE_SIZE_ONE_WORD = 1 << 28` (`[28:28] = 1`,
+/// matching `sex_satin::push::REPORT_SEMAPHORE_D_ONE_WORD`).
+/// Note that host-channel `clc56f.h` uses different encodings (`NVC56F_SEMAPHORED_OPERATION_RELEASE = 2`
+/// vs `1 = ACQUIRE`, and `NVC56F_SEM_EXECUTE_OPERATION_RELEASE = 1 | (1 << 20)` in `nvk_queue.rs`);
+/// verify `NVC7B0_SEMAPHORE_D` against a physical GA104 (`x17`) trace or vendored `clc7b0.h`
+/// before live NVDEC submission.
+pub const SEMAPHORE_D_OPERATION_RELEASE: u32 = 0;
+pub const SEMAPHORE_D_STRUCTURE_SIZE_ONE_WORD: u32 = sex_satin::push::REPORT_SEMAPHORE_D_ONE_WORD;
+pub const SEMAPHORE_D_RELEASE_32BIT: u32 =
+    SEMAPHORE_D_OPERATION_RELEASE | SEMAPHORE_D_STRUCTURE_SIZE_ONE_WORD;
+
+/// Maximum DPB surface slots addressable by `SET_PICTURE_LUMA/CHROMA_OFFSET(0..15)`.
+pub const MAX_DPB_SLOTS: usize = 16;
+
+/// Subchannel used for NVDEC class methods on a dedicated video decode channel (`0..7`).
+pub const SUBC_NVDEC: u32 = 0;
+
+/// Validated GPU VA descriptor for an NVDEC NV12 / P010 picture surface pair (Luma + Chroma).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvdecSurfaceSlot {
+    pub slot: u8,
+    pub luma_va: u64,
+    pub chroma_va: u64,
+}
+
+impl NvdecSurfaceSlot {
+    pub fn new(slot: u8, luma_va: u64, chroma_va: u64) -> Result<Self, Error> {
+        if usize::from(slot) >= MAX_DPB_SLOTS
+            || luma_va == 0
+            || chroma_va == 0
+            || luma_va % BITSTREAM_ALIGN != 0
+            || chroma_va % BITSTREAM_ALIGN != 0
+            || luma_va >= BITSTREAM_MAX_VA
+            || chroma_va >= BITSTREAM_MAX_VA
+            || luma_va == chroma_va
+        {
+            return Err(Error::Gsp("invalid NVDEC picture surface slot"));
+        }
+        Ok(Self {
+            slot,
+            luma_va,
+            chroma_va,
+        })
+    }
+
+    pub const fn luma_offset_256(&self) -> u32 {
+        (self.luma_va >> 8) as u32
+    }
+
+    pub const fn chroma_offset_256(&self) -> u32 {
+        (self.chroma_va >> 8) as u32
+    }
+}
+
+/// Frame-decode submission parameters for [`NvdecPushbufferBuilder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvdecFrameDecodeParams {
+    pub class: NvdecClass,
+    pub subchannel: u32,
+    pub codec: NvdecCodecAppId,
+    pub bitstream: BitstreamBuffer,
+    pub drv_pic_setup_va: u64,
+    pub slice_offsets_va: Option<u64>,
+    pub coloc_data_va: Option<u64>,
+    pub filter_buffer_va: Option<u64>,
+    pub status_va: Option<u64>,
+    pub target_picture_index: u8,
+    pub output_surface: NvdecSurfaceSlot,
+    pub fence: Option<(u64, u32)>,
+    pub error_conceal: bool,
+    pub awaken: bool,
+}
+
+impl NvdecFrameDecodeParams {
+    fn validate(&self) -> Result<(), Error> {
+        let align_ok = |va: u64| va != 0 && va % BITSTREAM_ALIGN == 0 && va < BITSTREAM_MAX_VA;
+        if self.subchannel >= 8
+            || usize::from(self.target_picture_index) >= MAX_DPB_SLOTS
+            || !align_ok(self.drv_pic_setup_va)
+        {
+            return Err(Error::Gsp("invalid NVDEC frame decode parameters"));
+        }
+        for opt in [
+            self.slice_offsets_va,
+            self.coloc_data_va,
+            self.filter_buffer_va,
+            self.status_va,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !align_ok(opt) {
+                return Err(Error::Gsp("invalid NVDEC auxiliary buffer alignment/VA"));
+            }
+        }
+        if let Some((f_va, payload)) = self.fence {
+            if f_va == 0 || f_va % 4 != 0 || f_va >= BITSTREAM_MAX_VA || payload == 0 {
+                return Err(Error::Gsp("invalid NVDEC semaphore fence"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Built NVDEC pushbuffer packet + GPFIFO entry ready for channel submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvdecPushPacket {
+    pub words_len: usize,
+    pub gpfifo_entry: u64,
+    pub push_va: u64,
+}
+
+/// Zero-allocation NVDEC (`0xC4B0` / `0xC7B0`) class-method pushbuffer builder.
+pub struct NvdecPushbufferBuilder;
+
+impl NvdecPushbufferBuilder {
+    /// Maximum dwords emitted for a single frame decode pushbuffer.
+    pub const MAX_WORDS: usize = 48;
+
+    /// Build a complete NVDEC frame-decode pushbuffer into `out` at `push_va`, returning
+    /// the word count and validated `C56F` GPFIFO entry.
+    pub fn build(
+        params: &NvdecFrameDecodeParams,
+        dpb_refs: &[NvdecSurfaceSlot],
+        push_va: u64,
+        out: &mut [u32],
+    ) -> Result<NvdecPushPacket, Error> {
+        params.validate()?;
+        if push_va == 0 || push_va % 4 != 0 || push_va >= BITSTREAM_MAX_VA {
+            return Err(Error::Gsp("invalid NVDEC pushbuffer VA"));
+        }
+        if dpb_refs.len() > MAX_DPB_SLOTS {
+            return Err(Error::Gsp("too many NVDEC DPB reference slots"));
+        }
+        let subc = params.subchannel;
+        let mut p = Push::new(out);
+        let map_err = |_| Error::Gsp("NVDEC pushbuffer capacity exceeded");
+
+        // 1. Bind NVDEC class object (0xC4B0 or 0xC7B0) on subchannel.
+        p.inc(subc, method::SET_OBJECT, &[params.class.raw()])
+            .map_err(map_err)?;
+        // 2. Select codec application ID and control flags.
+        p.inc(subc, method::SET_APPLICATION_ID, &[params.codec as u32])
+            .map_err(map_err)?;
+        let ctrl = (params.codec as u32 & 0xf)
+            | (u32::from(params.error_conceal) << 5)
+            | (1 << 8); // ENABLE_EXT_PIC_PARAM
+        p.inc(subc, method::SET_CONTROL_PARAMS, &[ctrl])
+            .map_err(map_err)?;
+
+        // 3. Bind bitstream input buffer, target DPB index, and driver pic setup struct.
+        p.inc(
+            subc,
+            method::SET_IN_BUF_BASE_OFFSET,
+            &[params.bitstream.offset_256()],
+        )
+        .map_err(map_err)?;
+        p.inc(
+            subc,
+            method::SET_PICTURE_INDEX,
+            &[u32::from(params.target_picture_index)],
+        )
+        .map_err(map_err)?;
+        p.inc(
+            subc,
+            method::SET_DRV_PIC_SETUP_OFFSET,
+            &[(params.drv_pic_setup_va >> 8) as u32],
+        )
+        .map_err(map_err)?;
+
+        if let Some(va) = params.slice_offsets_va {
+            p.inc(subc, method::SET_SLICE_OFFSETS_BUF_OFFSET, &[(va >> 8) as u32])
+                .map_err(map_err)?;
+        }
+        if let Some(va) = params.coloc_data_va {
+            p.inc(subc, method::SET_COLOC_DATA_OFFSET, &[(va >> 8) as u32])
+                .map_err(map_err)?;
+        }
+        if let Some(va) = params.filter_buffer_va {
+            p.inc(subc, method::SET_FILTER_BUFFER_OFFSET, &[(va >> 8) as u32])
+                .map_err(map_err)?;
+        }
+        if let Some(va) = params.status_va {
+            p.inc(subc, method::SET_NVDEC_STATUS_OFFSET, &[(va >> 8) as u32])
+                .map_err(map_err)?;
+        }
+
+        // 4. Bind output NV12/P010 surface and DPB reference surfaces.
+        p.inc(
+            subc,
+            method::picture_luma_offset(u32::from(params.output_surface.slot)),
+            &[params.output_surface.luma_offset_256()],
+        )
+        .map_err(map_err)?;
+        p.inc(
+            subc,
+            method::picture_chroma_offset(u32::from(params.output_surface.slot)),
+            &[params.output_surface.chroma_offset_256()],
+        )
+        .map_err(map_err)?;
+
+        for slot in dpb_refs {
+            p.inc(
+                subc,
+                method::picture_luma_offset(u32::from(slot.slot)),
+                &[slot.luma_offset_256()],
+            )
+            .map_err(map_err)?;
+            p.inc(
+                subc,
+                method::picture_chroma_offset(u32::from(slot.slot)),
+                &[slot.chroma_offset_256()],
+            )
+            .map_err(map_err)?;
+        }
+
+        // 5. Kick NVDEC Falcon execution.
+        let exec_flags = EXECUTE_NOTIFY | if params.awaken { EXECUTE_AWAKEN } else { 0 };
+        p.inc(subc, method::EXECUTE, &[exec_flags])
+            .map_err(map_err)?;
+
+        // 6. Optional class-level semaphore fence release.
+        if let Some((f_va, payload)) = params.fence {
+            p.inc(
+                subc,
+                method::SEMAPHORE_A,
+                &[
+                    ((f_va >> 32) & 0xff) as u32,
+                    f_va as u32,
+                    payload,
+                    SEMAPHORE_D_RELEASE_32BIT,
+                ],
+            )
+            .map_err(map_err)?;
+        }
+
+        let words_len = p.len();
+        let gpfifo_entry = push::try_gp_entry(push_va, words_len as u32)
+            .ok_or(Error::Gsp("NVDEC GPFIFO entry not representable"))?;
+        Ok(NvdecPushPacket {
+            words_len,
+            gpfifo_entry,
+            push_va,
+        })
+    }
+}
+
+/// Specification for binding an NVDEC decode working set into an isolated caller VA lease
+/// within `vas_map::VA_USABLE_START..VA_USABLE_END` without touching R535's reserved PD1
+/// slot or Mesa NVK's own mappings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvdecLeaseSpec {
+    pub caller_pd: u32,
+    pub bitstream_object: u64,
+    pub bitstream_va: u64,
+    pub bitstream_bytes: u64,
+    pub pic_setup_object: u64,
+    pub pic_setup_va: u64,
+    pub pic_setup_bytes: u64,
+    pub surface_object: u64,
+    pub surface_va: u64,
+    pub surface_bytes: u64,
+}
+
+/// Active VA lease binding held by an NVDEC session in [`vas_map::PinTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvdecVaLease {
+    pub caller_pd: u32,
+    pub bitstream_va: u64,
+    pub bitstream_bytes: u64,
+    pub pic_setup_va: u64,
+    pub pic_setup_bytes: u64,
+    pub surface_va: u64,
+    pub surface_bytes: u64,
+}
+
+impl NvdecVaLease {
+    /// Atomically validate ownership, non-overlap, and `VA_USABLE` bounds, then bind all
+    /// three NVDEC buffers into `pins` (rolling back on error so zero mappings leak).
+    pub fn bind(pins: &mut vas_map::PinTable, spec: &NvdecLeaseSpec) -> Result<Self, Error> {
+        if spec.caller_pd == 0 {
+            return Err(Error::Gsp("NVDEC VA lease requires non-zero caller PD"));
+        }
+        let entries = [
+            (spec.bitstream_object, spec.bitstream_va, spec.bitstream_bytes),
+            (spec.pic_setup_object, spec.pic_setup_va, spec.pic_setup_bytes),
+            (spec.surface_object, spec.surface_va, spec.surface_bytes),
+        ];
+        // Enforce caller ownership, usable VA bounds (never R535 reserved slot),
+        // non-overlap between the three ranges, and non-overlap with active NVK mappings.
+        for (i, &(obj, va, bytes)) in entries.iter().enumerate() {
+            if va < vas_map::VA_USABLE_START || va.checked_add(bytes).is_none_or(|e| e > vas_map::VA_USABLE_END) {
+                return Err(Error::Gsp("NVDEC VA lease outside VA_USABLE range"));
+            }
+            if !vas_map::valid_va_range(va, bytes) {
+                return Err(Error::Gsp("NVDEC VA lease not page-aligned"));
+            }
+            let pin = pins.get(obj).ok_or(Error::Gsp("NVDEC VA object not pinned"))?;
+            if pin.caller != spec.caller_pd || pin.pages * vas_map::PAGE < bytes {
+                return Err(Error::Gsp("NVDEC VA object caller or size mismatch"));
+            }
+            for (other_va, other_bytes) in entries.iter().skip(i + 1).map(|x| (x.1, x.2)) {
+                if va < other_va + other_bytes && other_va < va + bytes {
+                    return Err(Error::Gsp("NVDEC VA lease ranges overlap each other"));
+                }
+            }
+            let pages = bytes / vas_map::PAGE;
+            for p in 0..pages {
+                if pins.is_mapped(va + p * vas_map::PAGE) {
+                    return Err(Error::Gsp("NVDEC VA lease collides with active NVK mapping"));
+                }
+            }
+        }
+
+        let mut bound = 0usize;
+        for &(obj, va, bytes) in &entries {
+            if pins.record_bind(va, bytes, obj).is_err() {
+                for (r_va, r_bytes) in entries[..bound].iter().map(|&(_, a, b)| (a, b)) {
+                    let _ = pins.record_unbind(r_va, r_bytes);
+                }
+                return Err(Error::Gsp("NVDEC VA lease bind failed"));
+            }
+            bound += 1;
+        }
+        Ok(Self {
+            caller_pd: spec.caller_pd,
+            bitstream_va: spec.bitstream_va,
+            bitstream_bytes: spec.bitstream_bytes,
+            pic_setup_va: spec.pic_setup_va,
+            pic_setup_bytes: spec.pic_setup_bytes,
+            surface_va: spec.surface_va,
+            surface_bytes: spec.surface_bytes,
+        })
+    }
+
+    /// Unbind all NVDEC VA mappings held by this lease from `pins`.
+    pub fn unbind(self, pins: &mut vas_map::PinTable) -> Result<(), Error> {
+        pins.record_unbind(self.bitstream_va, self.bitstream_bytes)
+            .map_err(|_| Error::Gsp("NVDEC VA lease unbind bitstream failed"))?;
+        pins.record_unbind(self.pic_setup_va, self.pic_setup_bytes)
+            .map_err(|_| Error::Gsp("NVDEC VA lease unbind pic_setup failed"))?;
+        pins.record_unbind(self.surface_va, self.surface_bytes)
+            .map_err(|_| Error::Gsp("NVDEC VA lease unbind surface failed"))?;
+        Ok(())
+    }
+}
+
+/// Honest NVIDIA NVDEC hardware decode capability probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NvdecHwProbe {
+    Available {
+        class: NvdecClass,
+        engine_instance: u32,
+        supports_h264: bool,
+        supports_hevc: bool,
+        supports_vp9: bool,
+        supports_av1: bool,
+    },
+    Unavailable(&'static str),
+}
+
+impl NvdecHwProbe {
+    /// Probe NVDEC availability from the live R535 device class list and optional engine
+    /// descriptor. Never fakes availability when GSP-RM did not advertise `0xC7B0`/`0xC4B0`.
+    pub fn probe(
+        classes: &rm::DeviceClasses,
+        descriptor: Option<NvdecEngineDescriptor>,
+    ) -> Self {
+        Self::probe_class_list(classes.entries(), descriptor)
+    }
+
+    /// Probe NVDEC availability from a raw slice of R535 class IDs.
+    pub fn probe_class_list(
+        entries: &[u32],
+        descriptor: Option<NvdecEngineDescriptor>,
+    ) -> Self {
+        let class = if entries.contains(&NVDEC_CLASS) {
+            Some(NvdecClass::AmpereC7B0)
+        } else if entries.contains(&TURING_NVDEC_CLASS) {
+            Some(NvdecClass::TuringC4B0)
+        } else {
+            None
+        };
+        let Some(class) = class else {
+            return Self::Unavailable("rm_classes_missing_nvdec");
+        };
+        let engine_instance = descriptor
+            .filter(|d| d.is_nvdec())
+            .map_or(0, |d| d.engine_instance);
+        Self::Available {
+            class,
+            engine_instance,
+            supports_h264: true,
+            supports_hevc: true,
+            supports_vp9: true,
+            // Ampere GA10x (0xC7B0) added hardware AV1 8/10-bit decode; Turing (0xC4B0) lacks AV1.
+            supports_av1: matches!(class, NvdecClass::AmpereC7B0),
+        }
+    }
+
+    pub const fn is_available(&self) -> bool {
+        matches!(self, Self::Available { .. })
     }
 }
 

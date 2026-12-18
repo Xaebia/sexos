@@ -1660,11 +1660,13 @@ fn rm_bringup<'m, 'dma>(
                 (nvdec as u8) | ((nvenc as u8) << 1) | ((ofa as u8) << 2),
                 Ordering::Relaxed,
             );
-            log!("[nvidia.rm.classes] count={} c56f={} c561={} c6b5={} c7b5={} c7c0={} nvdec={} nvenc={} ofa={}",
+            let nvdec_probe = sex_gpu_nv::nvdec::NvdecHwProbe::probe(&classes, None);
+            log!("[nvidia.rm.classes] count={} c56f={} c561={} c6b5={} c7b5={} c7c0={} nvdec={} nvenc={} ofa={} nvdec_av1={}",
                 entries.len(), entries.contains(&0xc56f) as u8, entries.contains(&0xc561) as u8,
                 entries.contains(&0xc6b5) as u8, entries.contains(&0xc7b5) as u8,
                 entries.contains(&sex_gpu_nv::compute_probe::COMPUTE_CLASS) as u8,
-                nvdec as u8, nvenc as u8, ofa as u8);
+                nvdec as u8, nvenc as u8, ofa as u8,
+                matches!(nvdec_probe, sex_gpu_nv::nvdec::NvdecHwProbe::Available { supports_av1: true, .. }) as u8);
         }
         Err(e) => log!("[nvidia.rm.classes] unavailable reason={:?}", e),
     }
