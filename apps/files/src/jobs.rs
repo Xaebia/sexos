@@ -21,8 +21,12 @@ use sha2::{Digest, Sha256};
 
 use crate::{at, base, human, join, parent, shown};
 
-/// How much one step moves: one round trip to Files each way.
-const PIECE: usize = 192 * 1024;
+/// How much one step moves: bounded by `loom_core::copy::DEFAULT_CHUNK_BYTES` and Files' 4 KiB-aligned `IO_MAX`.
+const PIECE: usize = if loom_core::copy::DEFAULT_CHUNK_BYTES <= sex_pdx::fs::IO_MAX {
+    loom_core::copy::DEFAULT_CHUNK_BYTES
+} else {
+    sex_pdx::fs::IO_MAX
+};
 static TRANSFER_IDS: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
