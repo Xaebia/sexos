@@ -691,6 +691,35 @@ fn int_mix_runs() {
     }
 }
 
+/// One Ozaki-II residue slice (`samples::residue_gemm`): 13 x 11 times 11 x 9 signed
+/// residues of modulus 251 (|r| <= 125), summed exactly in 32 bits.
+#[test]
+fn residue_gemm_runs() {
+    let k = compile(&samples::residue_gemm()).unwrap();
+    let (m, n, kd) = (13usize, 9usize, 11usize);
+    let r = |s: usize| ((s.wrapping_mul(2654435761) >> 7) % 251) as i32 - 125;
+    let a: Vec<i32> = (0..m * kd).map(|i| r(i)).collect();
+    let b: Vec<i32> = (0..kd * n).map(|i| r(i + 1000)).collect();
+    let mut cx = Ctx::new();
+    let va = cx.buffer_u32(&a.iter().map(|&v| v as u32).collect::<Vec<_>>());
+    let vb = cx.buffer_u32(&b.iter().map(|&v| v as u32).collect::<Vec<_>>());
+    let vc = cx.buffer_u32(&vec![0xdead_beef; m * n + 64]);
+    let mut root = Root::default();
+    root.set_buffer(0, va, (m * kd * 4) as u32).unwrap();
+    root.set_buffer(1, vb, (kd * n * 4) as u32).unwrap();
+    root.set_buffer(2, vc, ((m * n + 64) * 4) as u32).unwrap();
+    root.set_push(0, &[(m * n) as u32, n as u32, kd as u32]).unwrap();
+    cx.run(&k, &mut root, [((m * n) as u32).div_ceil(k.local_size[0]), 1, 1]);
+    let c = cx.read(vc, m * n + 64);
+    for i in 0..m {
+        for j in 0..n {
+            let want: i32 = (0..kd).map(|t| a[i * kd + t] * b[t * n + j]).sum();
+            assert_eq!(c[i * n + j] as i32, want, "c[{i},{j}]");
+        }
+    }
+    assert!(c[m * n..].iter().all(|&w| w == 0xdead_beef), "past m*n must be untouched");
+}
+
 #[test]
 fn ring_wraps_and_backs_off() {
     let mut cx = Ctx::new();

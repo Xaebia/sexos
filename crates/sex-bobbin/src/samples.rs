@@ -234,3 +234,85 @@ pub fn udiv_umod() -> Vec<u32> {
     c.b.code(op::STORE, &[pr, r]);
     end(c)
 }
+
+/// One residue slice of an Ozaki-II GEMM (`crates/sex-ozaki`): `c = a * b` over
+/// signed 8-bit residues held one per 32-bit word, summed in 32 bits. The modulus
+/// schedule keeps every sum inside i32, so wrapping unsigned arithmetic gives the
+/// exact signed result.
+/// ```glsl
+/// layout(local_size_x = 64) in;
+/// layout(binding = 0) buffer A { uint a[]; };   // m x k, row-major
+/// layout(binding = 1) buffer B { uint b[]; };   // k x n, row-major
+/// layout(binding = 2) buffer C { uint c[]; };   // m x n
+/// layout(push_constant) uniform P { uint mn; uint n; uint k; };
+/// void main() {
+///     uint i = gl_GlobalInvocationID.x; if (i >= mn) return;
+///     uint row = i / n, col = i % n;
+///     uint acc = 0u;
+///     for (uint t = 0u; t < k; ++t) acc += a[row * k + t] * b[t * n + col];
+///     c[i] = acc;
+/// }
+/// ```
+pub fn residue_gemm() -> Vec<u32> {
+    let mut c = common(64);
+    let a = buffer(&mut c, 0, false);
+    let b = buffer(&mut c, 1, false);
+    let out = buffer(&mut c, 2, false);
+    let uint = c.uint;
+    let boolean = c.boolean;
+    let pc = push_block(&mut c, &[uint, uint, uint]);
+    let ptr_fn = c.b.ty(op::TYPE_POINTER, &[storage::FUNCTION, uint]);
+    let k1 = c.b.constant(uint, 1);
+    let k2 = c.b.constant(uint, 2);
+    let c0 = c.c0;
+    begin(&mut c);
+    let acc_v = c.b.id();
+    c.b.code(op::VARIABLE, &[ptr_fn, acc_v, storage::FUNCTION]);
+    let t_v = c.b.id();
+    c.b.code(op::VARIABLE, &[ptr_fn, t_v, storage::FUNCTION]);
+    let i = gid_x(&mut c);
+    guard(&mut c, pc, 0, i);
+    let ptr_pc = c.ptr_pc;
+    let pn = c.b.val(op::ACCESS_CHAIN, ptr_pc, &[pc, k1]);
+    let n = c.b.val(op::LOAD, uint, &[pn]);
+    let pk = c.b.val(op::ACCESS_CHAIN, ptr_pc, &[pc, k2]);
+    let k = c.b.val(op::LOAD, uint, &[pk]);
+    let row = c.b.val(op::U_DIV, uint, &[i, n]);
+    let col = c.b.val(op::U_MOD, uint, &[i, n]);
+    let a_base = c.b.val(op::I_MUL, uint, &[row, k]);
+    c.b.code(op::STORE, &[acc_v, c0]);
+    c.b.code(op::STORE, &[t_v, c0]);
+    let (header, test, body, cont, merge) = (c.b.id(), c.b.id(), c.b.id(), c.b.id(), c.b.id());
+    c.b.code(op::BRANCH, &[header]);
+    c.b.code(op::LABEL, &[header]);
+    c.b.code(op::LOOP_MERGE, &[merge, cont, 0]);
+    c.b.code(op::BRANCH, &[test]);
+    c.b.code(op::LABEL, &[test]);
+    let t = c.b.val(op::LOAD, uint, &[t_v]);
+    let more = c.b.val(op::U_LESS_THAN, boolean, &[t, k]);
+    c.b.code(op::BRANCH_CONDITIONAL, &[more, body, merge]);
+    c.b.code(op::LABEL, &[body]);
+    let t = c.b.val(op::LOAD, uint, &[t_v]);
+    let ai = c.b.val(op::I_ADD, uint, &[a_base, t]);
+    let tn = c.b.val(op::I_MUL, uint, &[t, n]);
+    let bi = c.b.val(op::I_ADD, uint, &[tn, col]);
+    let pa = elem(&mut c, a, ai, false);
+    let va = c.b.val(op::LOAD, uint, &[pa]);
+    let pb = elem(&mut c, b, bi, false);
+    let vb = c.b.val(op::LOAD, uint, &[pb]);
+    let p = c.b.val(op::I_MUL, uint, &[va, vb]);
+    let acc = c.b.val(op::LOAD, uint, &[acc_v]);
+    let sum = c.b.val(op::I_ADD, uint, &[acc, p]);
+    c.b.code(op::STORE, &[acc_v, sum]);
+    c.b.code(op::BRANCH, &[cont]);
+    c.b.code(op::LABEL, &[cont]);
+    let t = c.b.val(op::LOAD, uint, &[t_v]);
+    let t1 = c.b.val(op::I_ADD, uint, &[t, k1]);
+    c.b.code(op::STORE, &[t_v, t1]);
+    c.b.code(op::BRANCH, &[header]);
+    c.b.code(op::LABEL, &[merge]);
+    let acc = c.b.val(op::LOAD, uint, &[acc_v]);
+    let po = elem(&mut c, out, i, false);
+    c.b.code(op::STORE, &[po, acc]);
+    end(c)
+}
