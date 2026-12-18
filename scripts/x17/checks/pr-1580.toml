@@ -1,0 +1,21 @@
+# Megawave 6 P16: Patchwork (sexshop / apps/store) and signed catalogue / SDK smoke check on x17.
+name = "pr-1580"
+about = "Patchwork CLI/GUI package commands run without panic, store.fatal, or unauthorized package mutations"
+proof = "P3"
+
+[[step]]
+send = "pkg list"
+wait = 6
+expect = ['\[files\.pkg\.list\] count=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[store\.fatal\]']
+
+[[step]]
+send = "run +net store repos"
+wait = 10
+expect = ['\[store\.ready\] target=\d+ task=\d+ packages=0 command=repos', '\[store\.done\] op=repos status=ok lines=\d+']
+forbid = ['\[files\.pkg\.denied\]', '\[store\.fatal\]', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[store\.fatal\]']
