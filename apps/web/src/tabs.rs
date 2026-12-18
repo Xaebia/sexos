@@ -296,12 +296,19 @@ impl Browser {
         let (other, (ox, ow)) = if self.active == l { (r, right) } else { (l, left) };
         let gap = left.0 + left.1;
         let (w, h) = (self.surface.w, self.surface.h);
+        let surface_pixels = self.surface.pixels;
         let bar_h = self.bar_h();
+        let engine = self.engine;
         let t = &mut self.tabs[other];
         use core::mem::swap;
         swap(&mut self.fonts.images, &mut t.images); swap(&mut self.fonts.svgs, &mut t.svgs);
-        let pixels = &mut self.window.pixels()[..self.surface.pixels];
+        let pixels = &mut self.window.pixels()[..surface_pixels];
         if let Some(mut target) = sex_web::column_below(pixels, w, h, t.scroll, ox, ow, bar_h) { sex_web::paint(&t.page, &mut self.fonts, &mut target, None); }
+        if super::webkit_backend::should_blit_webkit(engine, t.page_uses_webkit, false) {
+            if let Some(wk) = t.webkit.as_mut() {
+                let _ = wk.blit_to_pixels(pixels, w as usize, h as usize, ox.max(0) as usize, ow.max(0) as usize, bar_h.max(0) as usize);
+            }
+        }
         swap(&mut self.fonts.images, &mut t.images); swap(&mut self.fonts.svgs, &mut t.svgs);
         for y in bar_h..h {
             let row = (y * w) as usize;

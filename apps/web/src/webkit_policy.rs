@@ -272,4 +272,24 @@ mod tests {
         assert!(should_blit_webkit(EngineMode::WebKit, active_webkit, false));
         assert!(!tabs[1].page_uses_webkit);
     }
+
+    #[test]
+    fn split_waiting_half_and_visiting_respect_column_bounds_and_tab_engine() {
+        // Left pane (waiting tab, e.g. while about:bookmarks side panel is active on right):
+        // WebKit tab in [0..4], split gap at col 4, RustFallback side panel in [5..10].
+        let mut fb = [0x2222_2222u32; 10 * 3];
+        let wk_src = [0xDEAD_BEEFu32; 10 * 2];
+
+        // Waiting half uses WebKit -> paint_split / visiting must blit clipped to pane [0..4].
+        assert!(should_blit_webkit(EngineMode::WebKit, true, false));
+        assert!(blit_frame_pixels(&mut fb, 10, 3, 0, 4, 1, &wk_src, 10, 2, 10));
+        // Chrome row 0 untouched:
+        assert_eq!(&fb[0..10], &[0x2222_2222u32; 10]);
+        // Row 1: cols 0..4 WebKit, col 4 (gap) & cols 5..10 (side panel) untouched:
+        assert_eq!(&fb[10..14], &[0xDEAD_BEEFu32; 4]);
+        assert_eq!(&fb[14..20], &[0x2222_2222u32; 6]);
+
+        // Side panel (`about:bookmarks`) has page_uses_webkit=false -> must NOT blit when active or visited.
+        assert!(!should_blit_webkit(EngineMode::WebKit, false, false));
+    }
 }

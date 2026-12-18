@@ -1475,9 +1475,16 @@ impl Browser {
         if self.visiting {
             let (x, w) = self.pane();
             let bar_h = self.bar_h();
-            let pixels = &mut self.window.pixels()[..self.surface.pixels];
-            if let Some(mut t) = sex_web::column_below(pixels, self.surface.w, self.surface.h, self.scroll, x, w, bar_h) { sex_web::paint(&self.page, &mut self.fonts, &mut t, None); }
-            { FRAMES_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed); } self.window.show_pixels(self.surface.w as usize, self.surface.h as usize);
+            let show_webkit = self.using_webkit();
+            let (sw, sh, sp) = (self.surface.w, self.surface.h, self.surface.pixels);
+            let pixels = &mut self.window.pixels()[..sp];
+            if let Some(mut t) = sex_web::column_below(pixels, sw, sh, self.scroll, x, w, bar_h) { sex_web::paint(&self.page, &mut self.fonts, &mut t, None); }
+            if show_webkit {
+                if let Some(wk) = self.webkit.as_mut() {
+                    let _ = wk.blit_to_pixels(pixels, sw as usize, sh as usize, x.max(0) as usize, w.max(0) as usize, bar_h.max(0) as usize);
+                }
+            }
+            { FRAMES_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed); } self.window.show_pixels(sw as usize, sh as usize);
             return;
         }
         let start = sex_pdx::get_ticks();
