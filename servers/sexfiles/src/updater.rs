@@ -1,39 +1,54 @@
-//! `update`: signed system updates into the slot that is not running, tried once
-//! (see `sex_disk::update`). Files holds the disk, so it checks the signature, writes the
-//! slot and keeps the boot menu's trial state: started when Files starts, passed when the
-//! desktop's terminal first asks it for something.
+//! `update`: signed system updates into the slot that is not running, with
+//! pre-Files early-boot counting (`sexdrive`), Patchwork `DeltaChunkPlan` staging
+//! (falling back safely to full image when the active slot hash differs),
+//! M-of-N hybrid PQ (`Ed25519 + SLH-DSA / ML-DSA-87`) verification, monotonic
+//! `security_epoch` anti-rollback, `SlotHealthController` tracking, and
+//! `NVGSP.PAK` / `/programs` bundle consistency checks.
 use crate::backends::diskfs::DiskFs;
 use crate::installer::{why, FileDev, RawDisk};
 use alloc::format;
 use alloc::string::String;
-use sex_disk::gpt::Guid;
+use alloc::vec::Vec;
+use patchwork::ota_delta_server::DeltaChunkPlan;
 use sex_disk::update::{self, restate, State, System};
-use sex_disk::{Error, SECTOR};
+use sex_disk::{BlockDev, Error, SECTOR};
 use sex_pdx::fs as w;
 use sex_pdx::memory_region::{QUERY_VIEW, READ};
 use sexfs::{Fs, Kind};
+use sha2::{Digest, Sha256};
 
 /// The release key this system was built with, if any.
 fn release_key() -> Option<[u8; 32]> { update::unhex::<32>(env!("SEXOS_RELEASE_KEY_HEX").as_bytes()) }
-fn hybrid_release_key() -> Option<alloc::vec::Vec<u8>> {
+fn hybrid_release_key() -> Option<Vec<u8>> {
     let hex = env!("SEXOS_HYBRID_RELEASE_KEY_HEX");
     if hex.is_empty() { None } else { update::unhex_vec(hex.as_bytes()) }
 }
 fn ota_root_key() -> Option<[u8; 96]> { update::unhex::<96>(env!("SEXOS_OTA_ROOT_KEY_HEX").as_bytes()) }
+fn ota_threshold() -> usize {
+    env!("SEXOS_OTA_THRESHOLD").parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or(1)
+}
+fn ota_channel() -> Option<&'static str> {
+    let ch = env!("SEXOS_OTA_CHANNEL");
+    if ch.is_empty() { None } else { Some(ch) }
+}
+fn revoked_keys() -> Vec<&'static str> {
+    env!("SEXOS_OTA_REVOKED_KEYS")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
 
-/// What the boot loader said about where the kernel came from: the GUID it named, and the
-/// raw record to search when its layout is not the one expected.
+/// What the boot loader said about where the kernel came from.
 fn boot_facts() -> Option<&'static [u8]> {
     let view = sex_pdx::memory_region_view(w::BOOT_FACTS_SLOT, 0, 4096, QUERY_VIEW | READ).ok()?;
     Some(unsafe { core::slice::from_raw_parts(view.virtual_address as *const u8, 96) })
 }
+
 /// The system slot the running kernel came from, if it came from one.
 fn booted_slot(sys: &System) -> Option<update::Slot> {
     let facts = boot_facts()?;
-    (0..=facts.len() - 16).step_by(4).find_map(|at| {
-        let g = Guid(facts[at..at + 16].try_into().ok()?);
-        if g.is_zero() { None } else { sys.slot_of(g) }
-    })
+    update::slot_from_boot_facts(sys, facts)
 }
 
 /// The installed system this one started from, its slot, and its menu state.
@@ -60,7 +75,11 @@ fn step(next: fn(&State, update::Slot) -> Option<State>, what: &str) {
     };
     let ok = sys.read_menu(&mut disk).and_then(|m| restate(&m, &new)).and_then(|m| sys.write_menu(&mut disk, &m)).is_ok()
         && DiskFs::diskfs_block_sync() == 0;
-    sex_pdx::serial_record!("[files.update.{}] slot={:?} trial={:?} version={} default_entry={} ok={}", what, slot, new.trial, new.version, new.default_entry(), ok as u8);
+    let health = new.to_slot_health([0u8; 32]);
+    sex_pdx::serial_record!(
+        "[files.update.{}] slot={:?} trial={:?} version={} epoch={} default_entry={} health_active={} ok={}",
+        what, slot, new.trial, new.version, new.effective_epoch(), new.default_entry(), health.active_slot().as_str(), ok as u8
+    );
     if what == "healthy" && ok && (new.version != st.version || st.trial != update::Trial::None) {
         crate::fs_service::clear_bin_overrides();
     }
@@ -73,7 +92,19 @@ pub fn facts(out: &mut String) {
     let Some((mut disk, sys, slot, st)) = installed() else { out.push_str("slot=none\n"); return };
     let trial = match st.trial { update::Trial::None => "none", update::Trial::Pending => "pending", update::Trial::Started => "started", update::Trial::Failed => "failed" };
     let has_nvgsp = esp_has(&mut disk, &sys, "/EFI/SEXOS/NVGSP.PAK");
-    let _ = write!(out, "slot={}\nversion={}\ncandidate={}\ntrial={}\nother={}\nnvgsp={}\n", if slot == update::Slot::A { "a" } else { "b" }, st.version, st.candidate, trial, (st.prev != 0) as u8, has_nvgsp as u8);
+    let _ = write!(
+        out,
+        "slot={}\nversion={}\nepoch={}\ncandidate={}\ntrial={}\nattempts={}\nother={}\nthreshold={}\nnvgsp={}\n",
+        if slot == update::Slot::A { "a" } else { "b" },
+        st.version,
+        st.effective_epoch(),
+        st.candidate,
+        trial,
+        st.attempts,
+        (st.prev != 0) as u8,
+        ota_threshold(),
+        has_nvgsp as u8
+    );
 }
 pub fn has_release_key() -> bool {
     ota_root_key().is_some() || hybrid_release_key().is_some() || release_key().is_some()
@@ -91,6 +122,17 @@ static READS_MARK: [u8; 20] = *b"sexos.sexfs.reads=2\n";
 const _: () = assert!(sexfs::READS_UP_TO == 2 && READS_MARK[18] == b'0' + 2);
 const READS_NEEDLE: &[u8] = b"sexos.sexfs.reads=";
 
+fn scan_reads_mark(chunk: &[u8], best: &mut u32) {
+    let keep = READS_NEEDLE.len();
+    let mut i = 0;
+    while i + keep < chunk.len() {
+        if &chunk[i..i + keep] == READS_NEEDLE && chunk[i + keep].is_ascii_digit() {
+            *best = (*best).max((chunk[i + keep] - b'0') as u32);
+        }
+        i += 1;
+    }
+}
+
 /// The newest disk format the image `id` (`size` bytes) reads, from its `READS_MARK`.
 fn image_reads(fs: &mut Fs<'static, crate::fs_service::Disk>, id: u64, size: u64) -> Result<u32, sexfs::Error> {
     const CHUNK: usize = 64 * 1024;
@@ -101,17 +143,33 @@ fn image_reads(fs: &mut Fs<'static, crate::fs_service::Disk>, id: u64, size: u64
         let n = fs.read(id, off, &mut buf[carry..carry + CHUNK])?;
         if n == 0 { break; }
         let end = carry + n;
-        let mut i = 0;
-        while i + keep < end {
-            if &buf[i..i + keep] == READS_NEEDLE && buf[i + keep].is_ascii_digit() {
-                best = best.max((buf[i + keep] - b'0') as u32);
-            }
-            i += 1;
-        }
+        scan_reads_mark(&buf[..end], &mut best);
         let tail = end.min(keep);
         buf.copy_within(end - tail..end, 0);
         carry = tail;
         off += n as u64;
+    }
+    Ok(best)
+}
+
+/// Same `READS_MARK` scan directly over a reconstructed slot on `BlockDev`.
+fn blockdev_reads(dev: &mut dyn BlockDev, first_lba: u64, size: u64) -> Result<u32, Error> {
+    const SECS: usize = 128;
+    const BYTES: usize = SECS * SECTOR;
+    let keep = READS_NEEDLE.len();
+    let mut buf = alloc::vec![0u8; BYTES + keep + 1];
+    let (mut best, mut done, mut carry) = (1u32, 0u64, 0usize);
+    let sectors = size / SECTOR as u64;
+    while done < sectors {
+        let n_sec = (sectors - done).min(SECS as u64) as usize;
+        let n = n_sec * SECTOR;
+        dev.read(first_lba + done, &mut buf[carry..carry + n])?;
+        let end = carry + n;
+        scan_reads_mark(&buf[..end], &mut best);
+        let tail = end.min(keep);
+        buf.copy_within(end - tail..end, 0);
+        carry = tail;
+        done += n_sec as u64;
     }
     Ok(best)
 }
@@ -137,7 +195,7 @@ pub fn on_healthy() {
     }
 }
 
-fn read_file(fs: &mut Fs<'static, crate::fs_service::Disk>, path: &[u8], max: usize) -> Result<alloc::vec::Vec<u8>, sexfs::Error> {
+fn read_file(fs: &mut Fs<'static, crate::fs_service::Disk>, path: &[u8], max: usize) -> Result<Vec<u8>, sexfs::Error> {
     let st = fs.open(path)?;
     if st.kind == Kind::Dir { return Err(sexfs::Error::IsDir); }
     if st.size as usize > max { return Err(sexfs::Error::TooBig); }
@@ -145,6 +203,23 @@ fn read_file(fs: &mut Fs<'static, crate::fs_service::Disk>, path: &[u8], max: us
     let n = fs.read(st.id, 0, &mut buf)?;
     buf.truncate(n);
     Ok(buf)
+}
+
+fn read_optional(fs: &mut Fs<'static, crate::fs_service::Disk>, path: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_file(fs, path, max).ok()
+}
+
+/// Resolves `filename` in the same directory as `index_path` (e.g. `/data/tatami/ota/sexos-update.txt`
+/// -> `/data/tatami/ota/sexos-update.hsig`).
+fn sibling_path(index_path: &[u8], filename: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(index_path.len() + filename.len() + 2);
+    if let Some(pos) = index_path.iter().rposition(|&b| b == b'/') {
+        out.extend_from_slice(&index_path[..=pos]);
+    } else {
+        out.push(b'/');
+    }
+    out.extend_from_slice(filename);
+    out
 }
 
 /// The installed system on the internal disk even when booted from live USB/ISO,
@@ -164,15 +239,15 @@ fn installed_for_update() -> Option<(RawDisk, System, update::Slot, State)> {
     Some((disk, sys, st.current, st))
 }
 
-/// Why an update failed, in the update's terms (the installer's words for the same
-/// errors talk about partitions to shrink, which an update never asks for).
 fn update_why(e: Error) -> &'static str {
     match e {
         Error::NoSpace => "There is no room for it: the image is larger than the system slot, the new boot menu is over 64 KiB, or the EFI system partition has no free run for the menu.",
-        Error::BadSignature => "The image is not the one the signed index describes (its checksum differs).",
+        Error::BadSignature => "The image is not the one the signed index describes (its checksum or signature differs).",
         Error::Io => "A disk error stopped the update, or the slot read back differently from the image.",
         Error::NotFound => "The boot menu has no entry for the running system, or the image has no limine.cfg.",
         Error::Unsupported => "The running system is not in either system slot.",
+        Error::DeltaBaseMismatch => "The running system slot does not match the delta base image.",
+        Error::BundleInconsistent => "The staged update bundle is missing required firmware or /programs files.",
         _ => why(e),
     }
 }
@@ -186,6 +261,10 @@ pub const ONCE: &[u8] = b"once\0";
 /// `firmware nvidia [PATH]`). Only known packs, by their header: today the NVIDIA GSP pack.
 pub const ESP_FIRMWARE: &[u8] = b"espfw\0";
 
+/// `UPDATE` with this exact path: safely roll back the default boot entry to the previous
+/// system slot (`prev`) after verifying the sibling slot and its `sexfs` compatibility.
+pub const ROLLBACK: &[u8] = b"rollback";
+
 fn esp_has(disk: &mut RawDisk, sys: &System, path: &str) -> bool {
     let Ok(mut win) = sex_disk::Window::new(disk, sys.esp.first, sys.esp.sectors) else { return false };
     let Ok(f) = sex_disk::fat::Fat::open(&mut win) else { return false };
@@ -194,25 +273,33 @@ fn esp_has(disk: &mut RawDisk, sys: &System, path: &str) -> bool {
 
 /// The ESP file name a firmware pack goes to, from its first bytes.
 fn esp_name(head: &[u8]) -> Option<&'static str> {
-    let files = |at: usize| head.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-    match head.get(..7) {
-        Some(m) if m == b"SEXNVFW" && files(8) > 0 => Some(sex_pdx::nvidia_gpu::FIRMWARE_MODULE),
-        _ => None,
+    if update::valid_nvgsp_header(head) {
+        Some(sex_pdx::nvidia_gpu::FIRMWARE_MODULE)
+    } else {
+        None
     }
 }
 
-fn esp_firmware(fs: &mut Fs<'static, crate::fs_service::Disk>, path: &[u8]) -> (u8, String) {
-    let Some((mut disk, sys, _, _)) = installed() else {
-        return (w::DENIED, String::from("Not copied: this system was not started from a grafted slot.\n"));
-    };
-    let st = match fs.open(path) { Ok(s) if s.kind != Kind::Dir => s, _ => return (w::DENIED, String::from("Not copied: the firmware file is not in the store (fetch it first).\n")) };
+fn copy_esp_firmware_from_fs(
+    fs: &mut Fs<'static, crate::fs_service::Disk>,
+    disk: &mut RawDisk,
+    sys: &System,
+    path: &[u8],
+) -> Result<u64, (u8, String)> {
+    let st = fs.open(path).ok().filter(|s| s.kind != Kind::Dir).ok_or_else(|| {
+        (w::DENIED, String::from("Not copied: the firmware file is not in the store (fetch it first).\n"))
+    })?;
     let mut head = [0u8; 16];
-    if fs.read(st.id, 0, &mut head).ok() != Some(16) { return (w::DENIED, String::from("Not copied: the file could not be read.\n")); }
-    let Some(name) = esp_name(&head) else { return (w::DENIED, String::from("Not copied: not a firmware pack SexOS knows (or an empty one).\n")) };
+    if fs.read(st.id, 0, &mut head).ok() != Some(16) {
+        return Err((w::DENIED, String::from("Not copied: the file could not be read.\n")));
+    }
+    let Some(name) = esp_name(&head) else {
+        return Err((w::DENIED, String::from("Not copied: not a firmware pack SexOS knows (or an empty one).\n")));
+    };
     let dest = format!("{}/{}", sex_disk::install::ESP_FIRMWARE_DIR, name);
     let (id, size) = (st.id, st.size);
     let result = (|| {
-        let mut win = sex_disk::Window::new(&mut disk, sys.esp.first, sys.esp.sectors)?;
+        let mut win = sex_disk::Window::new(disk, sys.esp.first, sys.esp.sectors)?;
         let f = sex_disk::fat::Fat::open(&mut win)?;
         f.mkdir_p(&mut win, sex_disk::install::ESP_FIRMWARE_DIR)?;
         f.write_file_with(&mut win, &dest, size, &mut |off, b| match fs.read(id, off, b) {
@@ -223,10 +310,41 @@ fn esp_firmware(fs: &mut Fs<'static, crate::fs_service::Disk>, path: &[u8]) -> (
     let synced = DiskFs::diskfs_block_sync() == 0;
     sex_pdx::serial_record!("[files.update.esp_firmware] dest={} bytes={} ok={}", dest, size, (result.is_ok() && synced) as u8);
     match result {
-        Ok(_) if synced => (w::OK, format!("Firmware copied to {} on the EFI system partition ({} MiB).\n", dest, size >> 20)),
-        Ok(_) => (w::DENIED, String::from("Not copied: the disk did not confirm the write.\n")),
-        Err(Error::NoSpace) => (w::DENIED, format!("Not copied: the EFI system partition has no free {} MiB run for {}.\n", (size >> 20) + 1, dest)),
-        Err(e) => (w::DENIED, format!("Not copied: {}\n", why(e))),
+        Ok(_) if synced => Ok(size),
+        Ok(_) => Err((w::DENIED, String::from("Not copied: the disk did not confirm the write.\n"))),
+        Err(Error::NoSpace) => Err((w::DENIED, format!("Not copied: the EFI system partition has no free {} MiB run for {}.\n", (size >> 20) + 1, dest))),
+        Err(e) => Err((w::DENIED, format!("Not copied: {}\n", why(e)))),
+    }
+}
+
+fn commit_esp_firmware_bytes(
+    disk: &mut RawDisk,
+    sys: &System,
+    nv_bytes: &[u8],
+) -> Result<(), Error> {
+    let Some(name) = esp_name(nv_bytes) else {
+        return Err(Error::BundleInconsistent);
+    };
+    let dest = format!("{}/{}", sex_disk::install::ESP_FIRMWARE_DIR, name);
+    let mut win = sex_disk::Window::new(disk, sys.esp.first, sys.esp.sectors)?;
+    let f = sex_disk::fat::Fat::open(&mut win)?;
+    f.mkdir_p(&mut win, sex_disk::install::ESP_FIRMWARE_DIR)?;
+    f.write_file(&mut win, &dest, nv_bytes)?;
+    if DiskFs::diskfs_block_sync() != 0 {
+        return Err(Error::Io);
+    }
+    sex_pdx::serial_record!("[files.update.esp_firmware] dest={} bytes={} ok=1", dest, nv_bytes.len());
+    Ok(())
+}
+
+fn esp_firmware(fs: &mut Fs<'static, crate::fs_service::Disk>, path: &[u8]) -> (u8, String) {
+    let Some((mut disk, sys, _, _)) = installed() else {
+        return (w::DENIED, String::from("Not copied: this system was not started from a grafted slot.\n"));
+    };
+    let dest = format!("{}/{}", sex_disk::install::ESP_FIRMWARE_DIR, sex_pdx::nvidia_gpu::FIRMWARE_MODULE);
+    match copy_esp_firmware_from_fs(fs, &mut disk, &sys, path) {
+        Ok(size) => (w::OK, format!("Firmware copied to {} on the EFI system partition ({} MiB).\n", dest, size >> 20)),
+        Err(err) => err,
     }
 }
 
@@ -240,9 +358,7 @@ fn boot_once(title: &[u8]) -> (u8, String) {
     let Some(entry) = update::entry_number(&menu, title) else {
         return (w::DENIED, format!("Not changed: the boot menu has no entry called \"{}\".\n", title.trim()));
     };
-    // Limine stops at an entry whose ESP files are missing, and Files would never start to
-    // put the default back: refuse it here.
-    let missing: alloc::vec::Vec<String> = update::esp_files(&menu, entry).into_iter().filter(|p| !esp_has(&mut disk, &sys, p)).collect();
+    let missing: Vec<String> = update::esp_files(&menu, entry).into_iter().filter(|p| !esp_has(&mut disk, &sys, p)).collect();
     if let Some(p) = missing.first() {
         return (w::DENIED, format!("Not changed: \"{}\" needs {} on the EFI system partition, which is missing. For the NVIDIA entry run `firmware nvidia` first.\n", title.trim(), p));
     }
@@ -255,145 +371,416 @@ fn boot_once(title: &[u8]) -> (u8, String) {
     (w::OK, format!("The next start runs \"{}\" (entry {}) once; the one after is the usual one. Restart to use it.\n", title.trim(), entry))
 }
 
-/// Checks an update, and with an image writes it. `paths` holds the index, signature and
-/// image file paths, separated by NUL; without the image it only says whether the index
-/// is good and newer. Writes a report into `out`; returns the reply status (OK: go on,
-/// EXISTS: nothing newer, DENIED: refused) and the report's length.
-pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mut [u8]) -> Result<(u8, u32), sexfs::Error> {
+fn rollback_cmd(disk_version: Option<u32>) -> (u8, String) {
+    let Some((mut disk, sys, _slot, st)) = installed_for_update() else {
+        return (w::DENIED, String::from("Not rolled back: no grafted SexOS system was found on this disk.\n"));
+    };
+    let result = update::rollback(&mut disk, &sys, disk_version);
+    let synced = result.is_ok() && DiskFs::diskfs_block_sync() == 0;
+    match result {
+        Ok(target) if synced => {
+            sex_pdx::serial_record!("[files.update.rollback] target={:?} from_trial={:?} version={} prev={} ok=1", target, st.trial, st.version, st.prev);
+            (w::OK, format!("Rolled back default boot to system slot {:?} (entry {}). Restart to boot the previous system.\n", target, st.prev))
+        }
+        Ok(_) => {
+            sex_pdx::serial_record!("[files.update.rollback] sync_failed=1");
+            (w::DENIED, String::from("Not rolled back: the disk did not confirm the write.\n"))
+        }
+        Err(Error::Older) => {
+            sex_pdx::serial_record!("[files.update.rollback] refused=Older floor_epoch={} prev_epoch={}", st.effective_epoch(), st.prev_epoch);
+            (w::DENIED, format!("Not rolled back: anti-rollback forbids reverting to epoch {} (floor is {}).\n", st.prev_epoch, st.effective_epoch()))
+        }
+        Err(e) => {
+            sex_pdx::serial_record!("[files.update.rollback] refused={:?}", e);
+            let msg = match e {
+                Error::NotFound => "Not rolled back: no valid previous system slot or menu entry was found.\n",
+                Error::Corrupt => "Not rolled back: the previous system slot is damaged or unreadable.\n",
+                Error::Unsupported => "Not rolled back: the previous system slot cannot read this disk's sexfs format.\n",
+                _ => update_why(e),
+            };
+            (w::DENIED, if msg.ends_with('\n') { String::from(msg) } else { format!("Not rolled back: {msg}\n") })
+        }
+    }
+}
+
+fn verify_manifest(
+    fs: &mut Fs<'static, crate::fs_service::Disk>,
+    index_path: &[u8],
+    sig_path: &[u8],
+    index_bytes: &[u8],
+) -> Result<update::Index, String> {
+    let req_thresh = ota_threshold();
+    let quorum_path = sibling_path(index_path, b"sexos-update.quorum");
+    let quorum_raw = read_optional(fs, &quorum_path, 256 * 1024);
+    let parsed_preview = update::Index::parse(index_bytes).map_err(|e| {
+        sex_pdx::serial_record!("[files.update.refused] error={:?}", e);
+        format!("Not updated. {}\n", why(e))
+    })?;
+
+    let revoked = revoked_keys();
+    if let Some(ref q_bytes) = quorum_raw {
+        let quorum = update::QuorumManifest::parse(q_bytes).map_err(|e| {
+            sex_pdx::serial_record!("[files.update.refused] mode=quorum error={:?}", e);
+            format!("Not updated. {}\n", why(e))
+        })?;
+        let root_opt = ota_root_key();
+        let hkey_opt = hybrid_release_key();
+        let ed_opt = release_key();
+        let mut trusted: Vec<(&str, &[u8])> = Vec::new();
+        if let Some(ref hk) = hkey_opt {
+            trusted.push(("release-hybrid", hk.as_slice()));
+        }
+        if let Some(ref ek) = ed_opt {
+            trusted.push(("release", ek.as_slice()));
+        }
+        if root_opt.is_none() && trusted.is_empty() {
+            #[cfg(not(sexos_allow_unsigned_updates))]
+            {
+                sex_pdx::serial_record!("[files.update.refused] reason=no_release_key");
+                return Err(String::from("Not updated. This build has no release key, so it takes no updates.\n"));
+            }
+        }
+        let (idx, signers) = update::verify_quorum_index(
+            index_bytes,
+            &quorum,
+            req_thresh,
+            ota_channel(),
+            root_opt.as_ref().map(|r| &r[..]),
+            &trusted,
+            &revoked,
+        )
+        .map_err(|e| {
+            sex_pdx::serial_record!("[files.update.refused] mode=quorum error={:?}", e);
+            format!("Not updated. {}\n", why(e))
+        })?;
+        sex_pdx::serial_record!(
+            "[files.update.verified] mode=quorum_m_of_n signers={} version={} epoch={}",
+            signers.len(),
+            idx.version,
+            idx.effective_epoch()
+        );
+        return Ok(idx);
+    }
+
+    if req_thresh > 1 || parsed_preview.threshold.is_some_and(|t| t > 1) {
+        sex_pdx::serial_record!("[files.update.refused] mode=quorum reason=missing_quorum_manifest");
+        return Err(String::from("Not updated. M-of-N quorum signature manifest is required.\n"));
+    }
+
+    if let Some(ch) = ota_channel() {
+        match parsed_preview.channel.as_deref() {
+            Some(mf_ch) if mf_ch.eq_ignore_ascii_case(ch) => {}
+            Some(mf_ch) => {
+                sex_pdx::serial_record!("[files.update.refused] reason=channel_mismatch want={} got={}", ch, mf_ch);
+                return Err(format!("Not updated. Release channel '{}' does not match subscribed '{}'.\n", mf_ch, ch));
+            }
+            None => {
+                sex_pdx::serial_record!("[files.update.refused] reason=channel_missing want={}", ch);
+                return Err(format!("Not updated. Release manifest omits required channel '{}'.\n", ch));
+            }
+        }
+    }
+
+    let hsig_path = sibling_path(index_path, b"sexos-update.hsig");
+    let hpub_path = sibling_path(index_path, b"sexos-update.hpub");
+    let del_path = sibling_path(index_path, b"sexos-update.delegation");
+
+    if let Some(root) = ota_root_key() {
+        let hpub = read_file(fs, &hpub_path, 8 * 1024).map_err(|_| String::from("Not updated. Missing hybrid release key.\n"))?;
+        let delegation = read_file(fs, &del_path, 128 * 1024).map_err(|_| String::from("Not updated. Missing root delegation.\n"))?;
+        let hsig = read_file(fs, &hsig_path, 12 * 1024).map_err(|_| String::from("Not updated. Missing hybrid signature.\n"))?;
+        return update::verify_root_delegated_index_checked(
+            index_bytes,
+            &hsig,
+            &hpub,
+            &delegation,
+            &root,
+            ota_channel(),
+            &revoked,
+        )
+            .map(|i| {
+                sex_pdx::serial_record!("[files.update.verified] mode=root_delegated_slhdsa_mldsa87 version={} epoch={}", i.version, i.effective_epoch());
+                i
+            })
+            .map_err(|e| {
+                sex_pdx::serial_record!("[files.update.refused] mode=root_delegated error={:?}", e);
+                format!("Not updated. {}\n", why(e))
+            });
+    }
+
+    if let Some(hkey) = hybrid_release_key() {
+        let hsig = read_file(fs, &hsig_path, 12 * 1024).map_err(|_| String::from("Not updated. Missing hybrid signature.\n"))?;
+        return update::verify_hybrid_index_checked(index_bytes, &hsig, &hkey, ota_channel(), &revoked)
+            .map(|i| {
+                sex_pdx::serial_record!("[files.update.verified] mode=hybrid_ed25519_mldsa87 version={} epoch={}", i.version, i.effective_epoch());
+                i
+            })
+            .map_err(|e| {
+                sex_pdx::serial_record!("[files.update.refused] mode=hybrid error={:?}", e);
+                format!("Not updated. {}\n", why(e))
+            });
+    }
+
+    if let Some(key) = release_key() {
+        let sig = read_file(fs, sig_path, 512).map_err(|_| String::from("Not updated. Missing release signature.\n"))?;
+        return update::verify_index_checked(index_bytes, &sig, &key, ota_channel(), &revoked)
+            .map(|i| {
+                sex_pdx::serial_record!("[files.update.verified] mode=legacy_ed25519 version={} epoch={}", i.version, i.effective_epoch());
+                i
+            })
+            .map_err(|e| {
+                sex_pdx::serial_record!("[files.update.refused] error={:?}", e);
+                format!("Not updated. {}\n", why(e))
+            });
+    }
+
+    #[cfg(sexos_allow_unsigned_updates)]
+    {
+        sex_pdx::serial_record!("[files.update.unsigned] test_build_opt_in=1 version={}", parsed_preview.version);
+        Ok(parsed_preview)
+    }
+    #[cfg(not(sexos_allow_unsigned_updates))]
+    {
+        sex_pdx::serial_record!("[files.update.refused] reason=no_release_key");
+        Err(String::from("Not updated. This build has no release key, so it takes no updates.\n"))
+    }
+}
+
+/// Checks an update, and with a delta or full image writes it into the standby slot.
+/// `paths` holds `index\0sig[\0image[\0delta]]`; without image/delta it only reports
+/// whether the signed index is valid and newer.
+pub fn run(fs: Option<&mut Fs<'static, crate::fs_service::Disk>>, paths: &[u8], out: &mut [u8]) -> Result<(u8, u32), sexfs::Error> {
     let mut text = String::new();
-    let finish = |status: u8, text: String, out: &mut [u8]| { let n = text.len().min(out.len()); out[..n].copy_from_slice(&text.as_bytes()[..n]); Ok((status, n as u32)) };
+    let finish = |status: u8, text: String, out: &mut [u8]| {
+        let n = text.len().min(out.len());
+        out[..n].copy_from_slice(&text.as_bytes()[..n]);
+        Ok((status, n as u32))
+    };
+    if paths == ROLLBACK || paths.starts_with(b"rollback\0") {
+        let (status, report) = rollback_cmd(fs.as_ref().map(|f| f.version()));
+        return finish(status, report, out);
+    }
     if let Some(title) = paths.strip_prefix(ONCE) {
         let (status, report) = boot_once(title);
         return finish(status, report, out);
     }
+    let Some(fs) = fs else { return Err(sexfs::Error::Io); };
     if let Some(path) = paths.strip_prefix(ESP_FIRMWARE) {
         let (status, report) = esp_firmware(fs, path);
         return finish(status, report, out);
     }
     let mut parts = paths.split(|b| *b == 0);
-    let (Some(index_path), Some(sig_path)) = (parts.next(), parts.next()) else { return Err(sexfs::Error::Name) };
-    let image_path = parts.next().unwrap_or(&[]);
-    let index_bytes = read_file(fs, index_path, 4096)?;
-    // Verification order:
-    // 1. Pinned offline SLH-DSA root key (`SEXOS_OTA_ROOT_KEY` / `keys/root.pub`): verify
-    //    that the root signed `/sexos-update.hpub` via `/sexos-update.delegation`, then
-    //    verify `/sexos-update.hsig` over the index. Allows release key rotation/revocation.
-    // 2. Pinned hybrid release key (`SEXOS_HYBRID_RELEASE_KEY` / `keys/release-hybrid.pub`).
-    // 3. Pinned legacy Ed25519 release key (`SEXOS_RELEASE_KEY` / `keys/release.pub`).
-    // 4. No pinned key: REFUSE ("Not updated"), matching master. Unsigned updates are ONLY
-    //    compiled in when `SEXOS_ALLOW_UNSIGNED_UPDATES=1` is explicitly set for test builds.
-    let index = if let Some(root) = ota_root_key() {
-        let hpub = read_file(fs, b"/sexos-update.hpub", 8 * 1024)?;
-        let delegation = read_file(fs, b"/sexos-update.delegation", 128 * 1024)?;
-        let hsig = read_file(fs, b"/sexos-update.hsig", 12 * 1024)?;
-        match update::verify_root_delegated_index(&index_bytes, &hsig, &hpub, &delegation, &root) {
-            Ok(i) => {
-                sex_pdx::serial_record!("[files.update.verified] mode=root_delegated_slhdsa_mldsa87 version={}", i.version);
-                i
-            }
-            Err(e) => {
-                sex_pdx::serial_record!("[files.update.refused] mode=root_delegated error={:?}", e);
-                text.push_str("Not updated. "); text.push_str(why(e)); text.push('\n');
-                return finish(w::DENIED, text, out);
-            }
-        }
-    } else if let Some(hkey) = hybrid_release_key() {
-        let hsig = read_file(fs, b"/sexos-update.hsig", 12 * 1024)?;
-        match update::verify_hybrid_index(&index_bytes, &hsig, &hkey) {
-            Ok(i) => {
-                sex_pdx::serial_record!("[files.update.verified] mode=hybrid_ed25519_mldsa87 version={}", i.version);
-                i
-            }
-            Err(e) => {
-                sex_pdx::serial_record!("[files.update.refused] mode=hybrid error={:?}", e);
-                text.push_str("Not updated. "); text.push_str(why(e)); text.push('\n');
-                return finish(w::DENIED, text, out);
-            }
-        }
-    } else if let Some(key) = release_key() {
-        let sig = read_file(fs, sig_path, 512)?;
-        match update::verify_index(&index_bytes, &sig, &key) {
-            Ok(i) => {
-                sex_pdx::serial_record!("[files.update.verified] mode=legacy_ed25519 version={}", i.version);
-                i
-            }
-            Err(e) => {
-                sex_pdx::serial_record!("[files.update.refused] error={:?}", e);
-                text.push_str("Not updated. "); text.push_str(why(e)); text.push('\n');
-                return finish(w::DENIED, text, out);
-            }
-        }
-    } else {
-        #[cfg(sexos_allow_unsigned_updates)]
-        {
-            match update::Index::parse(&index_bytes) {
-                Ok(i) => {
-                    sex_pdx::serial_record!("[files.update.unsigned] test_build_opt_in=1 version={}", i.version);
-                    text.push_str("WARNING: unsigned test-build update (SEXOS_ALLOW_UNSIGNED_UPDATES=1).\n");
-                    i
-                }
-                Err(e) => {
-                    sex_pdx::serial_record!("[files.update.refused] error={:?}", e);
-                    text.push_str("Not updated. "); text.push_str(why(e)); text.push('\n');
-                    return finish(w::DENIED, text, out);
-                }
-            }
-        }
-        #[cfg(not(sexos_allow_unsigned_updates))]
-        {
-            sex_pdx::serial_record!("[files.update.refused] reason=no_release_key");
-            text.push_str("Not updated. This build has no release key, so it takes no updates.\n");
-            return finish(w::DENIED, text, out);
-        }
+    let (Some(index_path), Some(sig_path)) = (parts.next(), parts.next()) else {
+        return Err(sexfs::Error::Name);
     };
+    let image_path = parts.next().unwrap_or(&[]);
+    let explicit_delta_path = parts.next().unwrap_or(&[]);
+    let index_bytes = read_file(fs, index_path, 4096)?;
+
+    let index = match verify_manifest(fs, index_path, sig_path, &index_bytes) {
+        Ok(i) => i,
+        Err(msg) => return finish(w::DENIED, msg, out),
+    };
+
     let Some((mut disk, sys, slot, st)) = installed_for_update() else {
         text.push_str("Not updated. No grafted SexOS system was found on this disk.\n");
         return finish(w::DENIED, text, out);
     };
+
+    let health = st.to_slot_health([0u8; 32]);
+    let running_epoch = st.effective_epoch().max(health.highest_healthy_epoch());
+    let offered_epoch = index.effective_epoch();
+
+    if offered_epoch < running_epoch {
+        sex_pdx::serial_record!("[files.update.rollback_refused] running_epoch={} offered_epoch={}", running_epoch, offered_epoch);
+        text.push_str(&format!("Not updated. Anti-rollback rejected epoch {} (running {}).\n", offered_epoch, running_epoch));
+        return finish(w::DENIED, text, out);
+    }
     if index.version <= st.version {
         sex_pdx::serial_record!("[files.update.current] version={} offered={}", st.version, index.version);
         text.push_str(&format!("Up to date: the newest release is version {}, and this system is version {}.\n", index.version, st.version));
         return finish(w::EXISTS, text, out);
     }
     if st.trial == update::Trial::Pending {
-        text.push_str("Not updated. "); text.push_str(why(sex_disk::Error::Pending)); text.push('\n');
+        text.push_str("Not updated. "); text.push_str(why(Error::Pending)); text.push('\n');
         return finish(w::DENIED, text, out);
     }
-    if image_path.is_empty() {
-        sex_pdx::serial_record!("[files.update.available] version={} from={} bytes={}", index.version, st.version, index.bytes);
-        text.push_str(&format!("Version {} is available (the boot menu records version {} as accepted): {} MiB to download.\n", index.version, st.version, index.bytes >> 20));
+
+    let auto_delta_path = sibling_path(index_path, b"sexos-update.delta");
+    let delta_bytes = if !explicit_delta_path.is_empty() {
+        read_optional(fs, explicit_delta_path, 64 * 1024 * 1024)
+    } else if index.delta_plan_sha256.is_some() || index.delta_file.is_some() {
+        read_optional(fs, &auto_delta_path, 64 * 1024 * 1024)
+    } else {
+        None
+    };
+
+    if image_path.is_empty() && delta_bytes.is_none() {
+        sex_pdx::serial_record!("[files.update.available] version={} epoch={} from={} bytes={}", index.version, offered_epoch, st.version, index.bytes);
+        text.push_str(&format!("Version {} (epoch {}) is available (current {}): {} MiB to download.\n", index.version, offered_epoch, st.version, index.bytes >> 20));
         return finish(w::OK, text, out);
     }
+
+    // Verify optional sibling /programs manifest and staged NVGSP.PAK consistency before touching slots.
+    if let Some(want_prog_sha) = index.programs_sha256 {
+        let prog_manifest_path = sibling_path(index_path, b"sexos-programs.txt");
+        let Ok(prog_bytes) = read_file(fs, &prog_manifest_path, 512 * 1024) else {
+            text.push_str("Not updated. Signed /programs manifest is missing.\n");
+            return finish(w::DENIED, text, out);
+        };
+        let got_sha: [u8; 32] = Sha256::digest(&prog_bytes).into();
+        if got_sha != want_prog_sha {
+            text.push_str("Not updated. /programs manifest SHA-256 mismatch.\n");
+            return finish(w::DENIED, text, out);
+        }
+    }
+    let staged_nvgsp_path = sibling_path(index_path, b"NVGSP.PAK");
+    let validated_nvgsp = if let Some(nv_bytes) = read_optional(fs, &staged_nvgsp_path, 64 * 1024 * 1024) {
+        if !update::valid_nvgsp_header(&nv_bytes) {
+            text.push_str("Not updated. Staged NVGSP.PAK firmware pack has an invalid header.\n");
+            return finish(w::DENIED, text, out);
+        }
+        if let Some(want_bytes) = index.nvgsp_bytes {
+            if nv_bytes.len() as u64 != want_bytes {
+                text.push_str("Not updated. Staged NVGSP.PAK size mismatch.\n");
+                return finish(w::DENIED, text, out);
+            }
+        }
+        if let Some(want_sha) = index.nvgsp_sha256 {
+            let got_sha: [u8; 32] = Sha256::digest(&nv_bytes).into();
+            if got_sha != want_sha {
+                text.push_str("Not updated. Staged NVGSP.PAK SHA-256 mismatch.\n");
+                return finish(w::DENIED, text, out);
+            }
+        }
+        Some(nv_bytes)
+    } else {
+        None
+    };
+    let staged_nvgsp_deferred = validated_nvgsp.is_some();
+
+    let booted = sys.slot(slot).1;
+    let disk_format = fs.version();
+
+    // 1. Try Patchwork DeltaChunkPlan first when present, with safe fallback to full image.
+    if let Some(ref d_bytes) = delta_bytes {
+        match DeltaChunkPlan::from_bytes(d_bytes) {
+            Ok(plan) => {
+                let mut last_step: &'static str = "starting delta";
+                let mut progress = |s: &str| {
+                    sex_pdx::serial_record!("[files.update.step] {}", s);
+                    last_step = match s {
+                        "checking active slot base hash" => "checking active slot base hash",
+                        "applying delta to standby slot" => "applying delta to standby slot",
+                        "reading the slot back" => "reading the slot back",
+                        "pointing the boot menu at it" => "pointing the boot menu at it",
+                        _ => "updating",
+                    };
+                };
+                let mut check_reads = |dev: &mut RawDisk, first_lba: u64, bytes: u64| -> Result<(), Error> {
+                    let reads = blockdev_reads(dev, first_lba, bytes)?;
+                    if reads < disk_format {
+                        sex_pdx::serial_record!("[files.update.incompatible] disk_format={} image_reads={} version={}", disk_format, reads, index.version);
+                        return Err(Error::BundleInconsistent);
+                    }
+                    Ok(())
+                };
+                let mut commit_esp = |dev: &mut RawDisk, s: &System| -> Result<(), Error> {
+                    if let Some(ref nv_bytes) = validated_nvgsp {
+                        commit_esp_firmware_bytes(dev, s, nv_bytes)?;
+                    }
+                    Ok(())
+                };
+                match update::apply_delta_plan_with_hooks(
+                    &mut disk,
+                    &sys,
+                    booted,
+                    &index,
+                    &plan,
+                    &mut progress,
+                    staged_nvgsp_deferred,
+                    &mut check_reads,
+                    &mut commit_esp,
+                )
+                    .and_then(|s| if DiskFs::diskfs_block_sync() == 0 { Ok(s) } else { Err(Error::Io) })
+                {
+                    Ok(target) => {
+                        crate::fs_service::image_cache::clear();
+                        sex_pdx::serial_record!("[files.update.done] mode=delta slot={:?} version={} epoch={}", target, index.version, offered_epoch);
+                        text.push_str(&format!("Version {} (delta) is in system slot {:?}. Reboot to try it: if early boot or desktop startup fails, the next start returns to this system.\n", index.version, target));
+                        return finish(w::OK, text, out);
+                    }
+                    Err(Error::DeltaBaseMismatch) => {
+                        sex_pdx::serial_record!("[files.update.delta_fallback] reason=source_hash_mismatch");
+                        if image_path.is_empty() {
+                            text.push_str("Not updated. Active slot differs from delta base; full image required.\n");
+                            return finish(w::DENIED, text, out);
+                        }
+                    }
+                    Err(e) => {
+                        sex_pdx::serial_record!("[files.update.failed] mode=delta error={:?} step={}", e, last_step);
+                        text.push_str(&format!("Not updated (while {}). {} The boot menu was not changed.\n", last_step, update_why(e)));
+                        return finish(w::DENIED, text, out);
+                    }
+                }
+            }
+            Err(_) => {
+                sex_pdx::serial_record!("[files.update.delta_fallback] reason=malformed_delta_plan");
+                if image_path.is_empty() {
+                    text.push_str("Not updated. Malformed delta plan; full image required.\n");
+                    return finish(w::DENIED, text, out);
+                }
+            }
+        }
+    }
+
+    // 2. Full image path (primary or fallback when base slot hash differs).
     let image = fs.open(image_path)?;
     if image.kind == Kind::Dir { return Err(sexfs::Error::IsDir); }
-    // A download cut short is not a bad signature: say so, with how much arrived.
     if image.size < index.bytes {
         sex_pdx::serial_record!("[files.update.truncated] got={} want={} version={}", image.size, index.bytes, index.version);
         text.push_str(&format!("Not updated. The image download is incomplete: {} of {} bytes arrived. Run update again; nothing was written.\n", image.size, index.bytes));
         return finish(w::DENIED, text, out);
     }
-    // An image that cannot read this disk's format would start with none of the person's
-    // files or settings (and could not even change the boot menu back): refuse it.
-    let disk_format = fs.version();
     let reads = image_reads(fs, image.id, index.bytes)?;
     if reads < disk_format {
         sex_pdx::serial_record!("[files.update.incompatible] disk_format={} image_reads={} version={}", disk_format, reads, index.version);
         text.push_str(&format!("Not updated. Version {} cannot read this disk (its files are format {}, that system reads up to format {}), so it would start without your files and settings. Nothing was written.\n", index.version, disk_format, reads));
         return finish(w::DENIED, text, out);
     }
-    sex_pdx::serial_record!("[files.update.plan] running={:?} target={:?} version={} from={} bytes={}", slot, slot.other(), index.version, st.version, index.bytes);
+    sex_pdx::serial_record!("[files.update.plan] running={:?} target={:?} version={} epoch={} from={} bytes={}", slot, slot.other(), index.version, offered_epoch, st.version, index.bytes);
     let mut last_step: &'static str = "starting";
     let mut progress = |s: &str| {
         sex_pdx::serial_record!("[files.update.step] {}", s);
-        last_step = match s { "checking the image" => "checking the image", "writing the other system slot" => "writing the other system slot", "reading the slot back" => "reading the slot back", "pointing the boot menu at it" => "pointing the boot menu at it", _ => "updating" };
+        last_step = match s {
+            "checking the image" => "checking the image",
+            "writing the other system slot" => "writing the other system slot",
+            "reading the slot back" => "reading the slot back",
+            "pointing the boot menu at it" => "pointing the boot menu at it",
+            _ => "updating",
+        };
     };
-    let booted = sys.slot(slot).1;
-    let result = update::apply(&mut disk, &sys, booted, &index, &mut FileDev { fs, id: image.id, sectors: image.size / SECTOR as u64 }, &mut progress)
+    let mut commit_esp = |dev: &mut RawDisk, s: &System| -> Result<(), Error> {
+        if let Some(ref nv_bytes) = validated_nvgsp {
+            commit_esp_firmware_bytes(dev, s, nv_bytes)?;
+        }
+        Ok(())
+    };
+    let result = update::apply_with_hooks(
+        &mut disk,
+        &sys,
+        booted,
+        &index,
+        &mut FileDev { fs, id: image.id, sectors: image.size / SECTOR as u64 },
+        &mut progress,
+        staged_nvgsp_deferred,
+        &mut commit_esp,
+    )
         .and_then(|s| if DiskFs::diskfs_block_sync() == 0 { Ok(s) } else { Err(Error::Io) });
     match result {
         Ok(target) => {
             crate::fs_service::image_cache::clear();
-            sex_pdx::serial_record!("[files.update.done] slot={:?} version={}", target, index.version);
+            sex_pdx::serial_record!("[files.update.done] slot={:?} version={} epoch={}", target, index.version, offered_epoch);
             text.push_str(&format!("Version {} is in system slot {:?}. Reboot to try it: if it does not reach the desktop, the next start goes back to this system.\n", index.version, target));
             finish(w::OK, text, out)
         }
