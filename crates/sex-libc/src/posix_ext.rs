@@ -11,7 +11,7 @@ use crate::posix::{FILE, fgetc};
 use crate::stdio::{c_str, Va};
 use crate::{c_char, c_int, c_long, c_void, set_errno, EINVAL, ENOSYS};
 use alloc::vec::Vec;
-use core::ffi::VaList;
+use crate::va::VaList;
 use core::ptr::null_mut;
 
 const PAGE: usize = 4096;
@@ -352,10 +352,10 @@ pub unsafe extern "C" fn getline(line: *mut *mut c_char, cap: *mut usize, f: *mu
     unsafe { getdelim(line, cap, b'\n' as c_int, f) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn asprintf(out: *mut *mut c_char, fmt: *const c_char, args: ...) -> c_int {
+variadic! { 2; all();
+pub unsafe extern "C" fn asprintf(out: *mut *mut c_char, fmt: *const c_char; args) -> c_int {
     unsafe { crate::stdio::vasprintf(out, fmt, args) }
-}
+} }
 
 /// `err`/`warn` family (BSD): "message: error text" on standard error.
 unsafe fn warn_line(fmt: *const c_char, ap: Option<VaList>, with_errno: bool) {
@@ -374,12 +374,16 @@ unsafe fn warn_line(fmt: *const c_char, ap: Option<VaList>, with_errno: bool) {
 }
 #[no_mangle] pub unsafe extern "C" fn vwarn(fmt: *const c_char, ap: VaList) { unsafe { warn_line(fmt, Some(ap), true) } }
 #[no_mangle] pub unsafe extern "C" fn vwarnx(fmt: *const c_char, ap: VaList) { unsafe { warn_line(fmt, Some(ap), false) } }
-#[no_mangle] pub unsafe extern "C" fn warn(fmt: *const c_char, args: ...) { unsafe { warn_line(fmt, Some(args), true) } }
-#[no_mangle] pub unsafe extern "C" fn warnx(fmt: *const c_char, args: ...) { unsafe { warn_line(fmt, Some(args), false) } }
+variadic! { 1; all();
+pub unsafe extern "C" fn warn(fmt: *const c_char; args) { unsafe { warn_line(fmt, Some(args), true) } } }
+variadic! { 1; all();
+pub unsafe extern "C" fn warnx(fmt: *const c_char; args) { unsafe { warn_line(fmt, Some(args), false) } } }
 #[no_mangle] pub unsafe extern "C" fn verr(code: c_int, fmt: *const c_char, ap: VaList) -> ! { unsafe { warn_line(fmt, Some(ap), true); crate::posix::exit(code) } }
 #[no_mangle] pub unsafe extern "C" fn verrx(code: c_int, fmt: *const c_char, ap: VaList) -> ! { unsafe { warn_line(fmt, Some(ap), false); crate::posix::exit(code) } }
-#[no_mangle] pub unsafe extern "C" fn err(code: c_int, fmt: *const c_char, args: ...) -> ! { unsafe { warn_line(fmt, Some(args), true); crate::posix::exit(code) } }
-#[no_mangle] pub unsafe extern "C" fn errx(code: c_int, fmt: *const c_char, args: ...) -> ! { unsafe { warn_line(fmt, Some(args), false); crate::posix::exit(code) } }
+variadic! { 2; all();
+pub unsafe extern "C" fn err(code: c_int, fmt: *const c_char; args) -> ! { unsafe { warn_line(fmt, Some(args), true); crate::posix::exit(code) } } }
+variadic! { 2; all();
+pub unsafe extern "C" fn errx(code: c_int, fmt: *const c_char; args) -> ! { unsafe { warn_line(fmt, Some(args), false); crate::posix::exit(code) } } }
 
 // ── temporary folders ────────────────────────────────────────────────────────
 

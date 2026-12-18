@@ -84,7 +84,9 @@ Measured on Linux, 2026-12-18 12:00Z: each of the 121 `cargo_manifest` stages of
 | fail | 3 | link: git wants `malloc`/`free` (zlib_rs's C-allocator entry), pdf and gestalt want `nearbyint`/`nearbyintf` (pxfm). LLVM drops that unused code; Cranelift keeps it |
 | fail | 2 | build scripts that need the C compiler of the SexOS sysroot, which this machine lacked (blake3 in sexgate, ring in assuit); not a compiler limit. Moan, one of the 17, also wants a prebuilt FFmpeg |
 
-So with gap 1 closed, 99 stages build on SexOS as they are. The 17 need one of: the
+Update 13:00Z: the 17 are closed (ledger 2026-12-18-c-library-builds-with-the-compiler-on-sexos.md): with `sex_plain_va`, which the crate's build script sets on SexOS, 115 of 121 build and link.
+
+So with gap 1 closed, 99 stages built on SexOS as they were. The 17 need one of: the
 few dozen C entry points of sex-libc prebuilt in the staged sysroot (and left out of
 the crate when it is built on SexOS), or variadic entry points written as assembly
 that hand a `va_list` to the Rust bodies. That choice belongs to the C library lane.
