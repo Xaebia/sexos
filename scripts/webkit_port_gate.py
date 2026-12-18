@@ -331,11 +331,24 @@ def check_kaleidoscope_wiring(skip_cargo: bool):
     if not skip_cargo:
         env = os.environ.copy()
         env.setdefault("CARGO_TARGET_DIR", "/tmp/sexos-mw4-webkit")
+        if not env.get("__CARGO_TESTS_ONLY_SRC_ROOT"):
+            env["__CARGO_TESTS_ONLY_SRC_ROOT"] = subprocess.check_output(
+                [sys.executable, str(ROOT / "scripts/sex_std_source.py")],
+                cwd=ROOT, text=True,
+            ).strip()
         subprocess.run([
-            "cargo", "check", "--release",
+            "cargo", "check", "--locked", "--release",
             "--manifest-path", "apps/web/Cargo.toml",
             "--target", "x86_64-sex-std.json",
             "-Z", "build-std=std,panic_abort",
+            "-Z", "build-std-features=compiler-builtins-mem",
+        ], cwd=ROOT, env=env, check=True)
+        subprocess.run([
+            "cargo", "check", "--locked", "--release",
+            "--manifest-path", "apps/web/Cargo.toml",
+            "--target", "x86_64-sex-app.json",
+            "-Z", "build-std=core,alloc",
+            "-Z", "build-std-features=compiler-builtins-mem",
         ], cwd=ROOT, env=env, check=True)
 
 

@@ -424,13 +424,27 @@ impl BrowserWindow {
 impl core::ops::Deref for BrowserWindow {
     type Target = Window;
     fn deref(&self) -> &Self::Target {
-        &*self.0
+        #[cfg(target_os = "hermit")]
+        {
+            self.0
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            &self.0
+        }
     }
 }
 
 impl core::ops::DerefMut for BrowserWindow {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut *self.0
+        #[cfg(target_os = "hermit")]
+        {
+            self.0
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            &mut self.0
+        }
     }
 }
 
