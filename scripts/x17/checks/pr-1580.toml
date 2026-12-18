@@ -1,0 +1,36 @@
+# Megawave 6 P16: Patchwork (sexshop / apps/store) smoke check on x17.
+# Spindle Scrollback (`sb`) receives direct command output; `serial_record!` lines
+# emitted by launched apps are queried via `hw <tag>`.
+name = "pr-1580"
+about = "Patchwork CLI package commands run without panic, store.fatal, or unauthorized package mutations"
+proof = "P3"
+
+[[step]]
+send = "pkg list"
+wait = 6
+expect = ['No packages grafted\.|\S+ \S+ \d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[store\.fatal\]']
+
+[[step]]
+send = "run +net store repos"
+wait = 10
+expect = ['Asked for the program\.']
+forbid = ['\[files\.pkg\.denied\]', '\[store\.fatal\]', '(?i)panic']
+
+[[step]]
+send = "hw store.ready"
+wait = 6
+expect = ['\[store\.ready\] target=\d+ task=\d+ packages=0 command=repos']
+forbid = ['\[store\.fatal\]', '(?i)panic']
+
+[[step]]
+send = "hw store.done"
+wait = 6
+expect = ['\[store\.done\] op=repos status=ok lines=\d+']
+forbid = ['\[files\.pkg\.denied\]', '\[store\.fatal\]', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[store\.fatal\]']
