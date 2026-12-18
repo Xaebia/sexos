@@ -71,6 +71,12 @@ pub struct Settings {
     pub soma: String,
     /// Where Soma's learn service listens ("" = its default on this computer).
     pub learn: String,
+    /// Prefer NVIDIA RTX GPU execution when talking to Zebra (`zebra-on-rtx`).
+    pub zebra_rtx: bool,
+    /// Optional explicit directory scanned for `~/.soma/models` GGUF / safetensors / manifests.
+    pub soma_dir: String,
+    /// Last selected local SOMA model path / identifier.
+    pub soma_model: String,
 }
 
 /// Zebra's `zebra serve` on this computer.
@@ -83,6 +89,7 @@ impl Default for Settings {
             system: vegavis_core::chat::DEFAULT_SYSTEM.into(), temperature: 0.7, max_tokens: 4096, text_size: 14.5, utc_offset: None,
             vram_gb: None, ram_gb: None, context: 8192,
             voice_provider: String::new(), stt_model: String::new(), tts_model: String::new(), voice: String::new(), voice_language: String::new(), voice_send: true, voice_speak: true, soma: String::new(), learn: String::new(),
+            zebra_rtx: true, soma_dir: String::new(), soma_model: String::new(),
         }
     }
 }
@@ -116,6 +123,9 @@ impl Settings {
             voice_speak: v.get("voice_speak").and_then(Value::as_bool).unwrap_or(d.voice_speak),
             soma: s("soma", ""),
             learn: s("learn", ""),
+            zebra_rtx: v.get("zebra_rtx").and_then(Value::as_bool).unwrap_or(d.zebra_rtx),
+            soma_dir: s("soma_dir", ""),
+            soma_model: s("soma_model", ""),
         }
     }
     pub fn save(&self) -> Result<(), String> {
@@ -131,6 +141,9 @@ impl Settings {
             ("voice_send", self.voice_send.into()), ("voice_speak", self.voice_speak.into()),
             ("soma", self.soma.as_str().into()),
             ("learn", self.learn.as_str().into()),
+            ("zebra_rtx", self.zebra_rtx.into()),
+            ("soma_dir", self.soma_dir.as_str().into()),
+            ("soma_model", self.soma_model.as_str().into()),
             ("providers", Value::Array(self.providers.iter().map(|p| obj([("name", p.name.as_str().into()), ("kind", p.kind.name().into()), ("url", p.url.as_str().into()), ("key", p.key.as_str().into()), ("enabled", p.enabled.into())])).collect())),
             ("mcp", Value::Array(self.mcp.iter().map(|m| obj([("name", m.name.as_str().into()), ("url", m.url.as_str().into()), ("key", m.key.as_str().into()), ("enabled", m.enabled.into()), ("kind", (if m.lugosi { "lugosi" } else { "mcp" }).into())])).collect())),
         ]);

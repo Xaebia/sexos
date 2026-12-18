@@ -81,6 +81,21 @@ pub enum Job {
     Pair,
     /// Model servers on the Lugosi fleet (its service and device lists).
     FleetModels { endpoint: Endpoint, key: String },
+    /// Probe Zebra daemon & RTX GPU readiness.
+    ZebraProbe { transport: Arc<dyn crate::zebra_client::ZebraTransport> },
+    /// Select a discovered `~/.soma` model on Zebra (launching or switching).
+    ZebraSelectModel {
+        transport: Arc<dyn crate::zebra_client::ZebraTransport>,
+        model: crate::soma_models::SomaModel,
+        rtx: bool,
+        context: u32,
+    },
+    /// Stream a chat completion from Zebra with wall-clock TTFT & tok/s measurement.
+    ZebraAsk {
+        id: u64,
+        transport: Arc<dyn crate::zebra_client::ZebraTransport>,
+        request: crate::zebra_client::ZebraChatRequest,
+    },
 }
 
 pub enum Reply {
@@ -104,6 +119,12 @@ pub enum Reply {
     Paired(Result<String, String>),
     /// A tool call that ran off the window's thread finished: its call id and result.
     ToolDone(String, String),
+    /// Zebra status update from `ZebraProbe` or `ZebraSelectModel`.
+    ZebraStatus(Result<crate::zebra_client::ZebraStatus, crate::zebra_client::ZebraError>),
+    /// One incremental token chunk from `ZebraAsk`.
+    ZebraChunk(u64, crate::zebra_client::ZebraStreamChunk),
+    /// Final completion + measured metrics from `ZebraAsk`.
+    ZebraFinished(u64, Result<crate::zebra_client::ZebraCompletion, crate::zebra_client::ZebraError>),
 }
 
 pub struct Worker { tx: Sender<Reply>, pub replies: Receiver<Reply> }
@@ -224,6 +245,21 @@ impl Worker {
                     Err(e) => e,
                 };
                 let _ = tx.send(Reply::ToolDone(call, out));
+            }
+            Job::ZebraProbe { transport } => {
+                let _ = tx.send(Reply::ZebraStatus(transport.probe()));
+            }
+            Job::ZebraSelectModel { transport, model, rtx, context } => {
+                let _ = tx.send(Reply::ZebraStatus(transport.select_model(&model, rtx, context)));
+            }
+            Job::ZebraAsk { id, transport, request } => {
+                let r = transport.stream_chat(&request, &mut |chunk| {
+                    if request.cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    tx.send(Reply::ZebraChunk(id, chunk)).is_ok()
+                });
+                let _ = tx.send(Reply::ZebraFinished(id, r));
             }
         });
     }

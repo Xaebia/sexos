@@ -198,6 +198,8 @@ pub mod id {
     pub const STARTUP_CUSTOMIZED: u16 = 67;
     /// Auto-hide SilkBar (0 = always visible, 1 = collapse & reveal on top-edge hover for 2.5s).
     pub const SILKBAR_AUTOHIDE: u16 = 68;
+    /// Vegavis/Zebra inference backend preference ("auto", "rtx", "cpu").
+    pub const ZEBRA_RTX_BACKEND: u16 = 96;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -239,6 +241,9 @@ pub const FIRST_RUN: &[&str] = &["ask", "no", "yes"];
 
 /// Colour filters, in `sex_pdx::access_view` order. Append-only.
 pub const COLOUR_FILTERS: &[&str] = &["Off", "High contrast", "Inverted", "Grayscale", "Red-green aid", "Blue-yellow aid"];
+
+/// Zebra inference backend choices (`zebra.rtx_backend`). Append-only.
+pub const ZEBRA_BACKENDS: &[&str] = &["auto", "rtx", "cpu"];
 
 /// Programs that open each kind of file, the default first. Append-only.
 pub const PDF_PROGRAMS: &[&str] = &["vellum", "kaleidoscope"];
@@ -385,6 +390,7 @@ pub const KEYS: &[Key] = &[
     Key { id: id::BLUETOOTH, name: "bluetooth.on", label: "Bluetooth", kind: Kind::Bool, default: 1 },
     Key { id: id::LANGUAGE, name: "locale.language", label: "Language", kind: Kind::Choice(LANGUAGES), default: 0 },
     Key { id: id::FORMATS, name: "locale.formats", label: "Date, time and number formats", kind: Kind::Choice(FORMATS), default: 0 },
+    Key { id: id::ZEBRA_RTX_BACKEND, name: "zebra.rtx_backend", label: "Zebra RTX backend", kind: Kind::Choice(ZEBRA_BACKENDS), default: 0 },
 ];
 pub const COUNT: usize = KEYS.len();
 

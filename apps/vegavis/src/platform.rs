@@ -236,11 +236,11 @@ mod tests {
     }
 }
 
-/// Whether a model on this computer runs on its processor. On SexOS it does until
-/// Zebra drives the graphics card; a PC's Zebra may use its GPU.
+/// Whether a model on this computer runs on its processor. On SexOS this returns
+/// `false` once `sexgpu-nv` reports the RTX GPU is live; a PC test can force CPU via `VEGAVIS_CPU=1`.
 pub fn models_on_cpu() -> bool {
     #[cfg(target_os = "hermit")]
-    return true;
+    return !crate::zebra_client::probe_sexos_rtx_hardware().is_some_and(|h| h.rtx_ready);
     // A PC test can say otherwise: VEGAVIS_CPU=1.
     #[cfg(not(target_os = "hermit"))]
     std::env::var_os("VEGAVIS_CPU").is_some()

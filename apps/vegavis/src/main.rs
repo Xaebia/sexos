@@ -8,6 +8,7 @@
 //! `run +net vegavis` on SexOS. On a host, `cargo run -p vegavis -- shot.png` paints a
 //! sample chat into a PNG (the same drawing the program does).
 mod app;
+pub(crate) mod bench_log;
 pub(crate) mod context_budget;
 pub(crate) mod gguf_loader;
 mod hub;
@@ -19,12 +20,117 @@ mod qlue;
 pub(crate) mod quant_matmul;
 pub(crate) mod skills;
 mod soma;
+pub(crate) mod soma_models;
 pub(crate) mod store;
 pub(crate) mod tool_planner;
+pub(crate) mod zebra_client;
+
+/// Shared CLI options for selecting SOMA models, quant, RTX/CPU backend, and headless prompts.
+struct CliOptions {
+    server: Option<String>,
+    soma_dir: Option<String>,
+    model: Option<String>,
+    quant: Option<String>,
+    rtx_override: Option<bool>,
+    prompt: Option<String>,
+    max_tokens: u32,
+    #[cfg(not(target_os = "hermit"))]
+    mock_zebra: bool,
+    positional: Vec<String>,
+}
+
+fn parse_cli_options<'a>(args: impl Iterator<Item = &'a str>) -> CliOptions {
+    let mut opts = CliOptions {
+        server: None,
+        soma_dir: None,
+        model: None,
+        quant: None,
+        rtx_override: None,
+        prompt: None,
+        max_tokens: 128,
+        #[cfg(not(target_os = "hermit"))]
+        mock_zebra: false,
+        positional: Vec::new(),
+    };
+    for arg in args {
+        if let Some(v) = arg.strip_prefix("--server=") { opts.server = Some(v.into()); }
+        else if let Some(v) = arg.strip_prefix("--soma-dir=") { opts.soma_dir = Some(v.into()); }
+        else if let Some(v) = arg.strip_prefix("--model=") { opts.model = Some(v.into()); }
+        else if let Some(v) = arg.strip_prefix("--quant=") { opts.quant = Some(v.into()); }
+        else if arg == "--rtx" || arg == "--backend=rtx" { opts.rtx_override = Some(true); }
+        else if arg == "--cpu" || arg == "--backend=cpu" { opts.rtx_override = Some(false); }
+        else if let Some(v) = arg.strip_prefix("--prompt=") { opts.prompt = Some(v.into()); }
+        else if let Some(v) = arg.strip_prefix("--max-tokens=") {
+            if let Ok(n) = v.parse::<u32>() { opts.max_tokens = n.max(1); }
+        }
+        else if arg == "--mock-zebra" {
+            #[cfg(not(target_os = "hermit"))]
+            { opts.mock_zebra = true; }
+        }
+        else if !arg.starts_with("--") {
+            opts.positional.push(arg.into());
+        }
+    }
+    opts
+}
+
+fn apply_cli_to_app(a: &mut app::App, opts: &CliOptions) {
+    if let Some(url) = &opts.server { a.set_server(url); }
+    if let Some(dir) = &opts.soma_dir { a.settings.soma_dir = dir.clone(); }
+    if let Some(rtx) = opts.rtx_override { a.settings.zebra_rtx = rtx; }
+    a.refresh_soma_models();
+    if let Some(model_arg) = &opts.model {
+        let path = std::path::Path::new(model_arg);
+        if path.exists() {
+            if let Ok(parsed) = soma_models::inspect_model_file(path) {
+                a.soma_models.retain(|m| m.id != parsed.id);
+                a.soma_models.insert(0, parsed);
+                a.select_soma_model(0);
+            }
+        } else if let Some(idx) = a.soma_models.iter().position(|m| m.display_name.eq_ignore_ascii_case(model_arg) || m.id == *model_arg) {
+            a.select_soma_model(idx);
+        } else {
+            a.settings.model = model_arg.clone();
+            let _ = a.settings.save();
+        }
+    } else if let Some(q) = &opts.quant {
+        let vram = a.settings.vram_gb.map(|g| (f64::from(g) * (1u64 << 30) as f64) as u64).unwrap_or(soma_models::DEFAULT_RTX_VRAM_BYTES);
+        if let Some(idx) = soma_models::pick_best_model(&a.soma_models, vram, Some(q)) {
+            a.select_soma_model(idx);
+        }
+    }
+    #[cfg(not(target_os = "hermit"))]
+    if opts.mock_zebra {
+        a.set_zebra_transport(std::sync::Arc::new(zebra_client::MockZebraTransport::default()));
+    }
+}
 
 #[cfg(target_os = "hermit")]
 fn main() {
-    platform::log(&format!("[vegavis.start] args={:?}", std::env::args().skip(1).collect::<Vec<_>>()));
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    platform::log(&format!("[vegavis.start] args={:?}", raw_args));
+    let opts = parse_cli_options(raw_args.iter().map(String::as_str));
+    if let Some(prompt) = opts.prompt.clone() {
+        let mut a = app::App::new(true);
+        apply_cli_to_app(&mut a, &opts);
+        use std::io::Write;
+        let res = a.run_headless_prompt(&prompt, opts.max_tokens, |tok| {
+            print!("{tok}");
+            let _ = std::io::stdout().flush();
+        });
+        println!();
+        match res {
+            Ok(comp) => {
+                platform::log(&comp.metrics.format_telemetry_line());
+                std::process::exit(0);
+            }
+            Err(e) => {
+                platform::log(&format!("[vegavis.zebra] error={e}"));
+                eprintln!("vegavis: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let options = sex_egui::Options::new("Vegavis");
     // The window paints before anything else happens: reading the chats and starting
     // the network threads come on the next frame, so a busy computer (a model reading
@@ -42,13 +148,8 @@ fn main() {
             None => {
                 let started = std::time::Instant::now();
                 let mut a = app::App::new(true);
-                // `vegavis --server=http://HOST:PORT/v1 [--model=ID] [CHAT.vegavis]`: the OTA
-                // test and Spindle can point it at a server without opening Settings.
-                for arg in std::env::args().skip(1) {
-                    if let Some(url) = arg.strip_prefix("--server=") { a.set_server(url); }
-                    else if let Some(m) = arg.strip_prefix("--model=") { a.settings.model = m.into(); let _ = a.settings.save(); }
-                    else if !arg.starts_with("--") { a.open_path(&arg); }
-                }
+                apply_cli_to_app(&mut a, &opts);
+                for arg in &opts.positional { a.open_path(arg); }
                 platform::log(&format!("[vegavis.ready] ms={}", started.elapsed().as_millis()));
                 ui.ctx().request_repaint();
                 app = Some(a);
@@ -60,6 +161,25 @@ fn main() {
 #[cfg(not(target_os = "hermit"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let opts = parse_cli_options(args.iter().skip(1).map(String::as_str));
+    if let Some(prompt) = opts.prompt.clone() {
+        let mut a = app::App::new(false);
+        apply_cli_to_app(&mut a, &opts);
+        use std::io::Write;
+        match a.run_headless_prompt(&prompt, opts.max_tokens, |tok| {
+            print!("{tok}");
+            let _ = std::io::stdout().flush();
+        }) {
+            Ok(comp) => {
+                println!("\n{}", comp.metrics.format_footer_line());
+                return;
+            }
+            Err(e) => {
+                eprintln!("vegavis: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let out = args.get(1).cloned().unwrap_or_else(|| "vegavis.png".into());
     let which = args.get(2).cloned().unwrap_or_else(|| "chat".into());
     let (w, h) = (1280usize, 800usize);

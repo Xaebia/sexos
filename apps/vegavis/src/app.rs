@@ -48,6 +48,12 @@ struct Live {
     sent: f64,
     /// The model runs on this computer's processor: answers start slowly.
     local_cpu: bool,
+    /// Wall-clock timer for `[vegavis.zebra]` TTFT & tok/s measurement.
+    wall_timer: Option<crate::bench_log::LatencyTimer>,
+    /// Cached prompt tokens reported by Zebra (`prompt_tokens_details.cached_tokens`).
+    cached_tokens: u64,
+    /// True when this request was dispatched over `Job::ZebraAsk`.
+    via_zebra_ipc: bool,
 }
 
 /// Tool calls waiting for the person, and the run they belong to.
@@ -140,6 +146,18 @@ pub struct App {
     /// Content-addressed incremental CoW vector-document journal (WAL + O(1) undo/redo).
     #[allow(dead_code)]
     pub vector_journal: vegavis::vector_arena::CowVectorJournal,
+    /// Discovered local models under `~/.soma/models`, `SEXOS_SOMA_DIR`, or `/models`.
+    pub soma_models: Vec<crate::soma_models::SomaModel>,
+    /// Currently selected SOMA model index in `soma_models`.
+    pub selected_soma_model: Option<usize>,
+    /// Latest probed status of the Zebra daemon & RTX 3070 service.
+    pub zebra_status: Option<crate::zebra_client::ZebraStatus>,
+    /// Optional explicit transport override (used by `--mock-zebra` and integration tests).
+    pub zebra_transport: Option<Arc<dyn crate::zebra_client::ZebraTransport>>,
+    /// Measured wall-clock metrics from the most recent Zebra completion.
+    pub last_zebra_metrics: Option<crate::bench_log::InferenceMetrics>,
+    /// Persistent benchmark log (`zebra_bench.jsonl` + `zebra_bench_summary.json`).
+    pub bench_log: crate::bench_log::BenchLog,
 }
 
 fn palette(ctx: &egui::Context) -> Palette {
@@ -185,11 +203,176 @@ impl App {
             status: String::new(), last_usage: None, stick_to_bottom: true, editing: None, soul_editor: None, routines: store::routines(), draft_secrets: None, hub: Default::default(), soma: Default::default(), personas: store::personas(), draft_personas: None, fleet: Ok(Vec::new()), pairing: String::new(), mic: None, speaker: None, voice_state: String::new(), spoken: None,
             skill_registry, collar_grant,
             vector_arena, vector_journal,
+            soma_models: Vec::new(),
+            selected_soma_model: None,
+            zebra_status: None,
+            zebra_transport: None,
+            last_zebra_metrics: None,
+            bench_log: crate::bench_log::BenchLog::default(),
         };
+        app.refresh_soma_models();
         app.refresh_models();
         app.refresh_providers();
         app.refresh_mcp();
         app
+    }
+
+    /// Scans `~/.soma/models`, `SEXOS_SOMA_DIR`, `settings.soma_dir`, and `/models`.
+    pub fn refresh_soma_models(&mut self) {
+        let mut roots = Vec::new();
+        if !self.settings.soma_dir.trim().is_empty() {
+            roots.push(std::path::PathBuf::from(self.settings.soma_dir.trim()));
+        }
+        self.soma_models = crate::soma_models::discover_soma_models(&roots);
+        let vram_bytes = self
+            .settings
+            .vram_gb
+            .map(|g| (f64::from(g) * (1u64 << 30) as f64) as u64)
+            .unwrap_or(crate::soma_models::DEFAULT_RTX_VRAM_BYTES);
+        self.selected_soma_model = if !self.settings.soma_model.trim().is_empty() {
+            self.soma_models
+                .iter()
+                .position(|m| m.id == self.settings.soma_model || m.display_name == self.settings.soma_model)
+                .or_else(|| crate::soma_models::pick_best_model(&self.soma_models, vram_bytes, None))
+        } else {
+            crate::soma_models::pick_best_model(&self.soma_models, vram_bytes, None)
+        };
+        if let Some(m) = self.active_soma_model() {
+            platform::log(&format!(
+                "[vegavis.zebra] soma_discovered count={} selected={} quant={} vram_mib={}",
+                self.soma_models.len(),
+                m.display_name,
+                m.quant.as_str(),
+                m.vram_est_bytes >> 20
+            ));
+        }
+    }
+
+    pub fn active_soma_model(&self) -> Option<&crate::soma_models::SomaModel> {
+        self.selected_soma_model.and_then(|i| self.soma_models.get(i))
+    }
+
+    /// Returns the active Zebra IPC transport (injected test/mock seam or real HTTP/PDX transport).
+    pub fn active_zebra_transport(&self) -> Arc<dyn crate::zebra_client::ZebraTransport> {
+        if let Some(t) = &self.zebra_transport {
+            return t.clone();
+        }
+        let endpoint = if self.server.trim().is_empty() {
+            self.settings.endpoint.clone()
+        } else {
+            self.server.clone()
+        };
+        Arc::new(crate::zebra_client::ZebraHttpTransport {
+            endpoint_url: endpoint,
+            api_key: self.settings.key.clone(),
+            connect_timeout: std::time::Duration::from_secs(3),
+            read_timeout: std::time::Duration::from_secs(180),
+        })
+    }
+
+    pub fn set_zebra_transport(&mut self, transport: Arc<dyn crate::zebra_client::ZebraTransport>) {
+        self.zebra_transport = Some(transport);
+        self.probe_zebra_status();
+    }
+
+    pub fn probe_zebra_status(&mut self) {
+        let transport = self.active_zebra_transport();
+        if let Some(w) = &self.worker {
+            w.send(Job::ZebraProbe { transport });
+        } else {
+            match transport.probe() {
+                Ok(st) => self.zebra_status = Some(st),
+                Err(e) => {
+                    self.zebra_status = Some(crate::zebra_client::ZebraStatus {
+                        online: false,
+                        rtx_ready: false,
+                        detail: e.to_string(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+
+    /// Selects a discovered SOMA model by index, saves settings, and notifies Zebra.
+    pub fn select_soma_model(&mut self, index: usize) {
+        let Some(model) = self.soma_models.get(index).cloned() else { return };
+        self.selected_soma_model = Some(index);
+        self.settings.soma_model = model.id.clone();
+        self.settings.model = model.display_name.clone();
+        if let Some(id) = self.current {
+            if let Some(e) = self.entry(id) {
+                e.chat.provider.clear();
+                e.chat.model = model.display_name.clone();
+                e.unsaved = true;
+            }
+        }
+        let _ = self.settings.save();
+        platform::log(&format!(
+            "[vegavis.zebra] select_model name={} quant={} arch={} rtx={}",
+            model.display_name,
+            model.quant.as_str(),
+            model.architecture,
+            self.settings.zebra_rtx
+        ));
+        let transport = self.active_zebra_transport();
+        if let Some(w) = &self.worker {
+            w.send(Job::ZebraSelectModel {
+                transport,
+                model,
+                rtx: self.settings.zebra_rtx,
+                context: self.settings.context,
+            });
+        } else if let Ok(st) = transport.select_model(&model, self.settings.zebra_rtx, self.settings.context) {
+            self.zebra_status = Some(st);
+        }
+    }
+
+    /// Toggles RTX GPU preference (`zebra_rtx`) and probes Zebra status.
+    pub fn toggle_rtx_backend(&mut self) {
+        self.settings.zebra_rtx = !self.settings.zebra_rtx;
+        let _ = self.settings.save();
+        platform::log(&format!(
+            "[vegavis.zebra] backend_pref={}",
+            if self.settings.zebra_rtx { "rtx" } else { "cpu" }
+        ));
+        self.probe_zebra_status();
+    }
+
+    /// Runs one synchronous prompt through the active Zebra IPC transport (CLI & integration tests).
+    pub fn run_headless_prompt(
+        &mut self,
+        prompt: &str,
+        max_tokens: u32,
+        mut on_token: impl FnMut(&str),
+    ) -> Result<crate::zebra_client::ZebraCompletion, crate::zebra_client::ZebraError> {
+        let mut chat = Chat::new();
+        chat.system = self.settings.system.clone();
+        chat.sampling.temperature = Some(self.settings.temperature);
+        chat.sampling.max_tokens = Some(max_tokens);
+        if let Some(m) = self.active_soma_model() {
+            chat.model = m.display_name.clone();
+        } else {
+            chat.model = self.settings.model.clone();
+        }
+        chat.messages.push(Message::new(Role::User, prompt));
+        let req = crate::zebra_client::ZebraChatRequest::from_chat(
+            &chat,
+            self.active_soma_model(),
+            self.settings.zebra_rtx,
+            self.settings.context,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let transport = self.active_zebra_transport();
+        let completion = transport.stream_chat(&req, &mut |chunk| {
+            if !chunk.delta_text.is_empty() {
+                on_token(&chunk.delta_text);
+            }
+            true
+        })?;
+        self.last_zebra_metrics = Some(completion.metrics.clone());
+        let _ = self.bench_log.record(completion.metrics.clone());
+        Ok(completion)
     }
 
     /// Publishes active CoW vector layers (or the current chat's retained UI layout)
@@ -381,6 +564,7 @@ impl App {
         self.tried.clear();
         self.retry_at = 0.0;
         self.ask_models();
+        self.probe_zebra_status();
     }
 
     /// Where answers come from, in words: "Zebra on this computer", "Zebra on 192.168.1.177".
@@ -738,6 +922,47 @@ impl App {
     /// Sends the chat as it stands and starts taking the answer.
     fn ask(&mut self, id: u64) {
         let Some(e) = self.entries.iter().find(|e| e.id == id) else { return };
+        // When an explicit Zebra IPC transport (or a local SOMA model with Zebra RTX) is active
+        // and no external provider or MCP tools are needed, stream directly via `Job::ZebraAsk`
+        // so TTFT/prefill/decode metrics and RTX status are captured end-to-end.
+        let use_zebra_ipc = e.chat.provider.is_empty()
+            && (self.zebra_transport.is_some()
+                || (self.active_soma_model().is_some() && self.models.is_empty()));
+        if use_zebra_ipc {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let job = self.next_job;
+            self.next_job += 1;
+            self.status.clear();
+            let req = crate::zebra_client::ZebraChatRequest::from_chat(
+                &e.chat,
+                self.active_soma_model(),
+                self.settings.zebra_rtx,
+                self.settings.context,
+                cancel.clone(),
+            );
+            let transport = self.active_zebra_transport();
+            match &self.worker {
+                Some(w) => w.send(Job::ZebraAsk { id: job, transport, request: req }),
+                None => {
+                    self.status = "This window has no network.".into();
+                    return;
+                }
+            }
+            self.live = Some(Live {
+                id: job,
+                chat: id,
+                asm: Assembler::new(),
+                cancel,
+                started: 0.0,
+                first_token: None,
+                sent: 0.0,
+                local_cpu: !self.settings.zebra_rtx && platform::models_on_cpu(),
+                wall_timer: Some(crate::bench_log::LatencyTimer::start()),
+                cached_tokens: 0,
+                via_zebra_ipc: true,
+            });
+            return;
+        }
         let (endpoint, key, kind) = match self.target(&e.chat) { Ok(t) => t, Err(err) => { self.status = err; return } };
         let local_cpu = platform::models_on_cpu() && e.chat.provider.is_empty() && is_this_computer(&endpoint.host);
         let body = match self.request_body(&e.chat, kind) { Ok(b) => b, Err(err) => { self.status = err; return } };
@@ -750,7 +975,19 @@ impl App {
             Some(w) => w.send(Job::Chat { endpoint, key, kind, body, cancel: cancel.clone(), id: job }),
             None => { self.status = "This window has no network.".into(); return; }
         }
-        self.live = Some(Live { id: job, chat: id, asm: Assembler::new(), cancel, started: 0.0, first_token: None, sent: 0.0, local_cpu });
+        self.live = Some(Live {
+            id: job,
+            chat: id,
+            asm: Assembler::new(),
+            cancel,
+            started: 0.0,
+            first_token: None,
+            sent: 0.0,
+            local_cpu,
+            wall_timer: Some(crate::bench_log::LatencyTimer::start()),
+            cached_tokens: 0,
+            via_zebra_ipc: false,
+        });
     }
 
     /// Esc or Stop: the answer ends now with what has arrived, even if the server is
@@ -897,8 +1134,16 @@ impl App {
                 }
                 Reply::Event(id, d) => if let Some(l) = self.live.as_mut().filter(|l| l.id == id) {
                     if l.started == 0.0 { l.started = time; }
+                    if let Ok(v) = vegavis_core::json::parse(d.trim()) {
+                        if let Some(c) = v.get("usage").and_then(|u| u.get("prompt_tokens_details")).and_then(|p| p.get("cached_tokens")).and_then(vegavis_core::json::Value::as_u64) {
+                            l.cached_tokens = c;
+                        }
+                    }
                     let c = l.asm.event(&d);
-                    if (c.text || c.reasoning) && l.first_token.is_none() { l.first_token = Some(time); }
+                    if (c.text || c.reasoning) && l.first_token.is_none() {
+                        l.first_token = Some(time);
+                        if let Some(t) = l.wall_timer.as_mut() { t.mark_first_token(); }
+                    }
                 },
                 Reply::Finished(id, result) => {
                     let Some(l) = self.live.take_if(|l| l.id == id) else { continue };
@@ -906,6 +1151,64 @@ impl App {
                     let found = self.entries.iter().find(|e| e.id == l.chat).is_none_or(|e| e.chat.provider.is_empty());
                     if found && matches!(&result, Err(e) if e.starts_with("Can't reach") || e.contains("closed the connection")) { self.refresh_models(); }
                     self.finish(l, result, time, false);
+                }
+                Reply::ZebraStatus(res) => match res {
+                    Ok(st) => {
+                        platform::log(&format!(
+                            "[vegavis.zebra] status online={} rtx_ready={} backend={} active_model={}",
+                            st.online,
+                            st.rtx_ready,
+                            st.backend.as_str(),
+                            st.active_model
+                        ));
+                        self.zebra_status = Some(st);
+                    }
+                    Err(err) => {
+                        platform::log(&format!("[vegavis.zebra] status_err={err}"));
+                        self.zebra_status = Some(crate::zebra_client::ZebraStatus {
+                            online: false,
+                            rtx_ready: false,
+                            detail: err.to_string(),
+                            ..Default::default()
+                        });
+                    }
+                },
+                Reply::ZebraChunk(id, chunk) => if let Some(l) = self.live.as_mut().filter(|l| l.id == id) {
+                    if l.started == 0.0 { l.started = time; }
+                    if !chunk.delta_text.is_empty() || !chunk.delta_reasoning.is_empty() {
+                        if l.first_token.is_none() {
+                            l.first_token = Some(time);
+                            if let Some(t) = l.wall_timer.as_mut() { t.mark_first_token(); }
+                        }
+                        l.asm.message.content.push_str(&chunk.delta_text);
+                        l.asm.message.reasoning.push_str(&chunk.delta_reasoning);
+                    }
+                },
+                Reply::ZebraFinished(id, res) => {
+                    let Some(mut l) = self.live.take_if(|l| l.id == id) else { continue };
+                    match res {
+                        Ok(comp) => {
+                            if l.asm.message.content.is_empty() && !comp.text.is_empty() {
+                                l.asm.message.content = comp.text;
+                            }
+                            if l.asm.message.reasoning.is_empty() && !comp.reasoning.is_empty() {
+                                l.asm.message.reasoning = comp.reasoning;
+                            }
+                            l.asm.usage = Some(Usage {
+                                prompt: comp.metrics.prompt_tokens,
+                                completion: comp.metrics.completion_tokens,
+                            });
+                            l.asm.finish = Some(vegavis_core::openai::Finish::Stop);
+                            self.last_zebra_metrics = Some(comp.metrics.clone());
+                            let _ = self.bench_log.record(comp.metrics);
+                            self.finish(l, Ok(()), time, false);
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            platform::log(&format!("[vegavis.zebra] ask_err={msg}"));
+                            self.finish(l, Err(msg), time, false);
+                        }
+                    }
                 }
             }
         }
@@ -916,6 +1219,9 @@ impl App {
     fn finish(&mut self, mut l: Live, result: Result<(), String>, time: f64, stopped: bool) {
         if let Err(e) = result { if l.asm.error.is_none() { l.asm.error = Some(e); } }
         let usage = l.asm.usage;
+        let cached_tokens = l.cached_tokens;
+        let via_zebra_ipc = l.via_zebra_ipc;
+        let wall_timer = l.wall_timer.take();
         let now = platform::now();
         let chat_id = l.chat;
         // A call through use_tool is the call it names, for approvals and the record.
@@ -929,6 +1235,31 @@ impl App {
         };
         self.turn = turn;
         if let (Some(u), Some(t0)) = (usage, l.first_token) { self.last_usage = Some((u, (time - t0).max(0.001))); }
+        if !via_zebra_ipc {
+            if let (Some(u), Some(timer)) = (usage, wall_timer) {
+                let is_local = self.entries.iter().find(|e| e.id == chat_id).is_none_or(|e| e.chat.provider.is_empty());
+                if is_local && u.completion > 0 {
+                    let active_soma = self.active_soma_model();
+                    let model_id = active_soma
+                        .map(|m| m.display_name.clone())
+                        .or_else(|| self.entries.iter().find(|e| e.id == chat_id).map(|e| e.chat.model.clone()))
+                        .unwrap_or_else(|| self.settings.model.clone());
+                    let quant = active_soma
+                        .map(|m| m.quant.as_str().to_string())
+                        .unwrap_or_else(|| crate::soma_models::QuantKind::from_tag(&model_id).as_str().to_string());
+                    let arch = active_soma.map_or_else(|| "llama".into(), |m| m.architecture.clone());
+                    let vram_est = active_soma.map_or(0, |m| m.vram_est_bytes);
+                    let backend = if self.zebra_status.as_ref().is_some_and(|s| s.rtx_ready) {
+                        crate::bench_log::BackendTag::ZebraRtx
+                    } else {
+                        crate::bench_log::BackendTag::ZebraHttp
+                    };
+                    let metrics = timer.finish(&model_id, &quant, &arch, backend, u.prompt, u.completion, cached_tokens, vram_est);
+                    self.last_zebra_metrics = Some(metrics.clone());
+                    let _ = self.bench_log.record(metrics);
+                }
+            }
+        }
         match next {
             Next::Done => if self.spoken == Some(chat_id) {
                 self.spoken = None;
@@ -1503,7 +1834,18 @@ impl App {
             (p.name.clone(), self.provider_state.get(i).cloned().unwrap_or_default(), self.provider_models.get(i).map(|m| m.iter().map(|x| x.id.clone()).collect()).unwrap_or_default())
         }).collect();
         let mut pick: Option<(String, String)> = None;
+        let mut pick_soma: Option<usize> = None;
+        let mut toggle_rtx = false;
         let mut refresh = false;
+        let soma_models = self.soma_models.clone();
+        let selected_soma = self.selected_soma_model;
+        let rtx_pref = self.settings.zebra_rtx;
+        let zebra_st = self.zebra_status.clone();
+        let vram_budget = self
+            .settings
+            .vram_gb
+            .map(|g| (f64::from(g) * (1u64 << 30) as f64) as u64)
+            .unwrap_or(crate::soma_models::DEFAULT_RTX_VRAM_BYTES);
         let Some(id) = self.current else {
             ui.centered_and_justified(|ui| { ui.label(RichText::new("Vegavis").size(15.0).color(p.dim)); });
             return;
@@ -1528,12 +1870,36 @@ impl App {
                 if ui.add(egui::Button::new(RichText::new(shown).size(12.5).color(Color32::WHITE)).fill(p.accent.gamma_multiply(0.55))).on_hover_text(format!("Crafts this chat uses (Zebra applies them per answer):\n{tip}")).clicked() { soma = true; }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("\u{21BB}").on_hover_text("Reload the models").clicked() { refresh = true; }
+                if ui.button("\u{21BB}").on_hover_text("Reload the models and ~/.soma").clicked() { refresh = true; }
+                let (rtx_label, rtx_fill) = match (&zebra_st, rtx_pref) {
+                    (Some(st), true) if st.rtx_ready => ("RTX ON", Color32::from_rgb(0x16, 0x65, 0x34)),
+                    (Some(st), true) if st.backend == crate::bench_log::BackendTag::HostTestMock => ("MOCK", Color32::from_rgb(0x92, 0x40, 0x0E)),
+                    (_, true) => ("RTX", p.accent.gamma_multiply(0.55)),
+                    (_, false) => ("CPU", ui.visuals().widgets.inactive.weak_bg_fill),
+                };
+                let rtx_tip = zebra_st
+                    .as_ref()
+                    .map(|s| format!("Toggle Zebra RTX backend (currently: {})", s.detail))
+                    .unwrap_or_else(|| "Toggle Zebra RTX GPU preference".into());
+                if ui.add_enabled(!busy, egui::Button::new(RichText::new(rtx_label).size(11.5).color(Color32::WHITE)).fill(rtx_fill)).on_hover_text(rtx_tip).clicked() {
+                    toggle_rtx = true;
+                }
                 let model = if e.chat.model.is_empty() { if e.chat.provider.is_empty() { models.first().cloned().unwrap_or_else(|| "Server default".into()) } else { "Default model".into() } } else { e.chat.model.clone() };
                 let model = model_name(&model);
                 let shown = if e.chat.provider.is_empty() { model } else { format!("{model}  \u{00B7}  {}", e.chat.provider) };
                 ui.add_enabled_ui(!busy, |ui| {
                     egui::ComboBox::from_id_salt("model").selected_text(RichText::new(shown).size(13.0)).width(300.0).height(420.0).show_ui(ui, |ui| {
+                        if !soma_models.is_empty() {
+                            ui.label(RichText::new("SOMA (~/.soma/models)").size(11.5).strong().color(p.dim));
+                            for (idx, sm) in soma_models.iter().enumerate() {
+                                let label = format!("{} [{}]", sm.display_name, sm.quant.as_str());
+                                let tip = format!("{} ({})", sm.summary_line(), sm.fit_for(vram_budget).label());
+                                if ui.selectable_label(selected_soma == Some(idx) && e.chat.provider.is_empty(), label).on_hover_text(tip).clicked() {
+                                    pick_soma = Some(idx);
+                                }
+                            }
+                            ui.separator();
+                        }
                         ui.label(RichText::new(&local).size(11.5).strong().color(p.dim));
                         if models.is_empty() { ui.label(RichText::new(if models_state.is_empty() { "No models".into() } else { models_state.clone() }).size(12.0).weak()); }
                         for m in &models { if ui.selectable_label(e.chat.provider.is_empty() && e.chat.model == *m, model_name(m)).on_hover_text(m).clicked() { pick = Some((String::new(), m.clone())); } }
@@ -1566,7 +1932,9 @@ impl App {
             }
             self.last_pick = Some((prov, m));
         }
-        if refresh { self.refresh_models(); self.refresh_providers(); }
+        if let Some(idx) = pick_soma { self.select_soma_model(idx); }
+        if toggle_rtx { self.toggle_rtx_backend(); }
+        if refresh { self.refresh_soma_models(); self.refresh_models(); self.refresh_providers(); }
         if choose { self.choose_project(); }
         if undo { self.undo_changes(id); }
         if soma { self.open_soma(); }
@@ -1574,6 +1942,11 @@ impl App {
 
     /// Speed and context of the last answer, for the line under the composer.
     fn usage_line(&self) -> Option<(String, String, f32)> {
+        if let Some(m) = &self.last_zebra_metrics {
+            let line = m.format_footer_line();
+            let tip = m.format_telemetry_line();
+            return Some((line, tip, -1.0));
+        }
         let (u, secs) = self.last_usage?;
         let chat = &self.entries.iter().find(|e| Some(e.id) == self.current)?.chat;
         let list = if chat.provider.is_empty() { Some(&self.models) } else { self.settings.providers.iter().position(|p| p.name == chat.provider).and_then(|i| self.provider_models.get(i)) };
@@ -1942,6 +2315,12 @@ impl App {
                 ui.end_row();
                 ui.label("Instructions");
                 ui.add(egui::TextEdit::multiline(&mut d.system).desired_width(320.0).desired_rows(4));
+                ui.end_row();
+                ui.label("Zebra RTX");
+                ui.checkbox(&mut d.zebra_rtx, "Prefer RTX 3070 GPU for local Zebra models");
+                ui.end_row();
+                ui.label("SOMA models");
+                ui.add(egui::TextEdit::singleline(&mut d.soma_dir).desired_width(320.0).hint_text("~/.soma/models (default)"));
                 ui.end_row();
             });
             ui.add_space(8.0);
@@ -2665,5 +3044,92 @@ mod tests {
         assert_eq!(e3, 3);
         let stats = app.compact_vector_journal().unwrap();
         assert_eq!(stats.blobs_retained, 1);
+    }
+
+    #[test]
+    fn app_discovers_soma_models_streams_zebra_ipc_and_logs_metrics() {
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("vegavis-app-p11-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+
+        // Write a valid GGUF v3 Q4_K model into a SOMA models folder.
+        let soma_dir = dir.join("soma_root");
+        let models_dir = soma_dir.join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&1u64.to_le_bytes());
+        gguf.extend_from_slice(&3u64.to_le_bytes());
+        for (k, v) in [
+            ("general.architecture", "qwen3"),
+            ("general.name", "Qwen3-1.7B-Q4_K_M"),
+        ] {
+            gguf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            gguf.extend_from_slice(k.as_bytes());
+            gguf.extend_from_slice(&8u32.to_le_bytes());
+            gguf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            gguf.extend_from_slice(v.as_bytes());
+        }
+        let k_layers = "qwen3.block_count";
+        gguf.extend_from_slice(&(k_layers.len() as u64).to_le_bytes());
+        gguf.extend_from_slice(k_layers.as_bytes());
+        gguf.extend_from_slice(&4u32.to_le_bytes());
+        gguf.extend_from_slice(&28u32.to_le_bytes());
+        let tname = "blk.0.attn_q.weight";
+        gguf.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+        gguf.extend_from_slice(tname.as_bytes());
+        gguf.extend_from_slice(&2u32.to_le_bytes());
+        gguf.extend_from_slice(&256u64.to_le_bytes());
+        gguf.extend_from_slice(&256u64.to_le_bytes());
+        gguf.extend_from_slice(&12u32.to_le_bytes()); // Q4_K
+        gguf.extend_from_slice(&0u64.to_le_bytes());
+        gguf.resize(gguf.len() + 2048, 0);
+        std::fs::write(models_dir.join("qwen3-1.7b-Q4_K_M.gguf"), &gguf).unwrap();
+
+        let mut app = super::App::new(true);
+        app.settings.soma_dir = soma_dir.to_string_lossy().into_owned();
+        app.refresh_soma_models();
+        assert_eq!(app.soma_models.len(), 1);
+        app.select_soma_model(0);
+        assert_eq!(app.active_soma_model().unwrap().quant, crate::soma_models::QuantKind::Q4_K_M);
+
+        // Toggle RTX preference and confirm setting updates.
+        let initial_rtx = app.settings.zebra_rtx;
+        app.toggle_rtx_backend();
+        assert_eq!(app.settings.zebra_rtx, !initial_rtx);
+        app.toggle_rtx_backend();
+
+        // Wire host test mock transport and stream a prompt through App::ask + App::pump.
+        app.set_zebra_transport(Arc::new(crate::zebra_client::MockZebraTransport::default()));
+        app.composer = "Explain SexOS PDX in one line.".into();
+        app.send();
+        for step in 0..100 {
+            app.pump(step as f64 * 0.01);
+            if !app.is_busy() && app.last_zebra_metrics.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let metrics = app.last_zebra_metrics.as_ref().expect("Zebra metrics recorded");
+        assert_eq!(metrics.backend, crate::bench_log::BackendTag::HostTestMock);
+        assert!(!metrics.hardware_verified);
+        assert_eq!(metrics.quant, "Q4_K_M");
+        assert!(metrics.decode_tok_s > 0.0);
+        assert!(metrics.ttft_ms > 0.0);
+        assert_eq!(app.bench_log.entries.len(), 1);
+        assert!(app.bench_log.jsonl_path().exists());
+
+        // Offline daemon produces a structured error without faking hardware execution.
+        app.set_zebra_transport(Arc::new(crate::zebra_client::MockZebraTransport::offline("daemon down")));
+        let err = app.run_headless_prompt("ping", 16, |_| {}).unwrap_err();
+        assert!(matches!(err, crate::zebra_client::ZebraError::DaemonOffline { .. }));
+
+        std::env::set_current_dir(prev).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

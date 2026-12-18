@@ -554,3 +554,135 @@ pub mod ring_v3;
 
 #[path = "nvk_v3.rs"]
 pub mod v3;
+
+/// Vegavis <-> Zebra-on-RTX PDX IPC opcodes (`0x352..=0x354`).
+///
+/// Matches the NVK v3 / Satin service model without touching `sex-pdx/src/lib.rs`:
+/// - `ZEBRA_RTX_OP_QUERY` (`0x352`): query Zebra/RTX readiness, VRAM budget (MiB), and model hash tag.
+/// - `ZEBRA_RTX_OP_SUBMIT` (`0x353`): submit a prompt/token descriptor + model quant tag (`arg0=seq`, `arg1=len|quant`, `arg2=flags`).
+/// - `ZEBRA_RTX_OP_POLL` (`0x354`): poll streamed token progress & timing (`arg0=seq`).
+pub const ZEBRA_RTX_OP_QUERY: u64 = 0x352;
+pub const ZEBRA_RTX_OP_SUBMIT: u64 = 0x353;
+pub const ZEBRA_RTX_OP_POLL: u64 = 0x354;
+pub const ZEBRA_RTX_REPLY_TAG: u64 = 0x5a52_0000_0000_0000;
+
+/// Operational state reported by `ZEBRA_RTX_OP_QUERY`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZebraRtxState {
+    Offline = 0,
+    ReadyCpu = 1,
+    ReadyRtx = 2,
+    Busy = 3,
+    Faulted = 4,
+}
+
+impl ZebraRtxState {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Offline),
+            1 => Some(Self::ReadyCpu),
+            2 => Some(Self::ReadyRtx),
+            3 => Some(Self::Busy),
+            4 => Some(Self::Faulted),
+            _ => None,
+        }
+    }
+}
+
+/// Packed reply word for `ZEBRA_RTX_OP_QUERY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZebraRtxQueryReply {
+    pub state: ZebraRtxState,
+    pub vram_mib: u16,
+    pub model_tag: u24_or_u32::Tag24,
+}
+
+pub mod u24_or_u32 {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Tag24(pub u32);
+    impl Tag24 {
+        pub const fn new(raw: u32) -> Self { Self(raw & 0x00FF_FFFF) }
+    }
+}
+
+impl ZebraRtxQueryReply {
+    pub const fn encode(self) -> u64 {
+        ZEBRA_RTX_REPLY_TAG
+            | ((self.state as u64) << 40)
+            | ((self.vram_mib as u64) << 24)
+            | ((self.model_tag.0 as u64) & 0x00FF_FFFF)
+    }
+
+    pub const fn decode(word: u64) -> Option<Self> {
+        if (word & 0xFFFF_0000_0000_0000) != ZEBRA_RTX_REPLY_TAG {
+            return None;
+        }
+        let Some(state) = ZebraRtxState::from_u8(((word >> 40) & 0xFF) as u8) else {
+            return None;
+        };
+        let vram_mib = ((word >> 24) & 0xFFFF) as u16;
+        let model_tag = u24_or_u32::Tag24::new((word & 0x00FF_FFFF) as u32);
+        Some(Self { state, vram_mib, model_tag })
+    }
+}
+
+/// Packed reply word for `ZEBRA_RTX_OP_POLL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZebraRtxPollReply {
+    pub done: bool,
+    pub error: bool,
+    pub tokens: u16,
+    pub elapsed_ms: u32,
+}
+
+impl ZebraRtxPollReply {
+    pub const fn encode(self) -> u64 {
+        let flags = (self.done as u64) | ((self.error as u64) << 1);
+        ZEBRA_RTX_REPLY_TAG
+            | (flags << 44)
+            | ((self.tokens as u64) << 28)
+            | ((self.elapsed_ms as u64) & 0x0FFF_FFFF)
+    }
+
+    pub const fn decode(word: u64) -> Option<Self> {
+        if (word & 0xFFFF_0000_0000_0000) != ZEBRA_RTX_REPLY_TAG {
+            return None;
+        }
+        let flags = (word >> 44) & 0xF;
+        let tokens = ((word >> 28) & 0xFFFF) as u16;
+        let elapsed_ms = (word & 0x0FFF_FFFF) as u32;
+        Some(Self {
+            done: (flags & 1) != 0,
+            error: (flags & 2) != 0,
+            tokens,
+            elapsed_ms,
+        })
+    }
+}
+
+#[cfg(test)]
+mod zebra_rtx_wire_tests {
+    use super::*;
+
+    #[test]
+    fn query_and_poll_wire_round_trip() {
+        let q = ZebraRtxQueryReply {
+            state: ZebraRtxState::ReadyRtx,
+            vram_mib: 8192,
+            model_tag: u24_or_u32::Tag24::new(0x00AB_CDEF),
+        };
+        let encoded = q.encode();
+        assert_eq!(ZebraRtxQueryReply::decode(encoded), Some(q));
+        assert_eq!(ZebraRtxQueryReply::decode(0), None);
+
+        let p = ZebraRtxPollReply {
+            done: true,
+            error: false,
+            tokens: 64,
+            elapsed_ms: 812,
+        };
+        assert_eq!(ZebraRtxPollReply::decode(p.encode()), Some(p));
+        assert_eq!(ZebraRtxPollReply::decode(0xDEAD), None);
+    }
+}
