@@ -1,0 +1,1444 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! NVK contract v3 GPU service (full Mesa NVK spec on a program channel, plus
+//! backwards-compatible fixture support for `nvkpin` and the compute fixture).
+//!
+//! Serves up to `MAX_CONTEXTS = 8` concurrent per-program contexts (Mesa NVK
+//! opens `upload` COPY, `queue` COPY|3D|COMPUTE, and `bind` BIND), each with
+//! lent ring (RW) and status (RO) pages and its own release word in the
+//! channel's fence page. Supports:
+//! - Dynamic multi-level GA104 page tables over `VA_USABLE` (`0x1_2000_0000..1<<38`)
+//!   and `VA_REPLAY` (`1<<38..1<<39`), plus the legacy `nvkpin` window
+//!   (`0x0070_0000..0x0071_0000`).
+//! - Reference-counted `PinTable` (up to 64 pins × 16 MiB) with sub-range
+//!   `BIND`, partial/full `UNBIND`, 8-bit GP100 PTE `kind`, and `SPARSE` on/off.
+//! - Cross-context GPU semaphore `acquire()` (`push::acquire`) and per-context
+//!   `release()` (`push::release` + non-stall interrupt).
+//! - MSI-backed `WaitPoint` (5–8 µs wake on Graphics non-stall MSI, with
+//!   clean fallback to polling when no MSI vector is armed).
+//! - Race-free GA104 PTIMER `Timestamp`, `CtxDestroy`, `Close`, and kernel
+//!   `OP_APP_EXIT` owner-exit cleanup.
+//!
+//! Receipt lines: `[nvidia.nvk.v3] ...`.
+
+use super::{
+    vtd_guard::{check_events, GuardClock},
+    Bar0,
+};
+use core::ops::Range;
+use core::ptr::{addr_of, addr_of_mut};
+use core::sync::atomic::{AtomicU64, Ordering};
+use sex_gpu_nv::{
+    compute_owned::V3FixtureChannel,
+    interrupts::{EngineNonstall, NonstallService},
+    nvk_queue::{push, Drain, Gpu, Op, Queues, Ranges, Rings, MAX_CONTEXTS},
+    program_slot::ProgramSlot,
+    program_vram::ProgramVram,
+    regs,
+    rm::Session,
+    vas_map::{
+        DynamicVas, PageTablePool, PinTable, UnpinError, LEGACY_BIND_END, LEGACY_BIND_START,
+        MAX_PIN_PAGES, PAGE, VA_REPLAY_END, VA_REPLAY_START, VA_USABLE_END, VA_USABLE_START,
+    },
+};
+use sex_pdx::{
+    device, dma_lend,
+    nvidia_gpu::{self as n, ring_v3 as ring, v3},
+    serial_record as log,
+    PdxMessage,
+};
+
+const LABEL: &str = "[nvidia.nvk.v3]";
+/// WaitPoint holds its reply at most this long before WAIT_AGAIN.
+const WAIT_BOUND_MS: u64 = 200;
+/// A departed or closing owner's sealed work gets this long before teardown.
+const EXIT_DRAIN_MS: u64 = 1_000;
+/// Maximum number of concurrent independent Vulkan client sessions.
+const MAX_CLIENTS: usize = 8;
+
+/// Legacy fixture bind window (kept public for `nvkpin` and callers).
+#[allow(dead_code)]
+pub const BIND_VA: u64 = LEGACY_BIND_START;
+#[allow(dead_code)]
+pub const BIND_PAGES: u64 = (LEGACY_BIND_END - LEGACY_BIND_START) / PAGE;
+
+/// Base of the pages grown from this service's arena (only arena pages can
+/// be lent to a program): 2 pages (ring + status) per context × MAX_CONTEXTS.
+static PAGES: AtomicU64 = AtomicU64::new(0);
+const ARENA_PAGES: u64 = 2 * MAX_CONTEXTS as u64;
+
+fn arena_pages() -> Result<u64, u64> {
+    let base = PAGES.load(Ordering::Relaxed);
+    if base != 0 {
+        return Ok(base);
+    }
+    let held = sex_pdx::program_memory::grow(0)?;
+    let memory = if held.pages >= ARENA_PAGES {
+        held
+    } else {
+        sex_pdx::program_memory::grow(ARENA_PAGES - held.pages)?
+    };
+    PAGES.store(memory.base, Ordering::Relaxed);
+    Ok(memory.base)
+}
+
+fn ring_page(k: usize) -> *mut ring::Ring {
+    (PAGES.load(Ordering::Relaxed) + 2 * k as u64 * PAGE) as *mut ring::Ring
+}
+
+fn status_page(k: usize) -> *mut ring::Status {
+    (PAGES.load(Ordering::Relaxed) + (2 * k as u64 + 1) * PAGE) as *mut ring::Status
+}
+
+/// Where the program VAS keeps its base tables (local VRAM) and its root.
+pub(super) struct Tables {
+    pub local: Range<u64>,
+    pub root: u64,
+}
+
+/// Armed Graphics non-stall MSI interrupt route for low-latency WaitPoint wakes.
+#[derive(Clone, Copy)]
+pub(super) struct NonstallIrq {
+    pub route: EngineNonstall,
+    pub bits: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ClientSession {
+    pd: u32,
+    task: Option<u32>,
+    active_contexts: u8,
+    boosted: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Context {
+    owner_pd: u32,
+    token: u64,
+    slot: usize,
+    ring_va: u64,
+    status_va: u64,
+    is_bind: bool,
+    /// The release payload written to slot `k`'s fence word when this context
+    /// was created, so points are always read back relative to `base`.
+    base: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Ce2ClearWindow {
+    phys_base: u64,
+    va_base: u64,
+    fence_slot: usize,
+    next_fence: u32,
+}
+
+pub(super) struct Service<'a> {
+    channel: V3FixtureChannel<'a>,
+    queues: Queues,
+    epoch: u64,
+    clients: [Option<ClientSession>; MAX_CLIENTS],
+    contexts: [Option<Context>; MAX_CONTEXTS],
+    pins: PinTable,
+    vas: DynamicVas,
+    /// Engines the channel's objects serve (v3::ENGINE_* bits).
+    hardware: u64,
+    /// Last release payload staged on each context index `k`, across sessions.
+    released: [u32; MAX_CONTEXTS],
+    /// Monotonic token counter so reused context slots never alias old tokens.
+    next_ctx_seq: u32,
+    /// Optional armed Graphics non-stall MSI for `WaitPoint`.
+    irq: Option<NonstallIrq>,
+    /// Optional local GDDR6 VRAM pool for `DEVICE_LOCAL` allocations.
+    vram: Option<(ProgramVram, ProgramSlot)>,
+    /// Optional direct-map VA window + dedicated fence slot for CE2 (`0xC7B5`) async VRAM zeroing.
+    ce2_clear: Option<Ce2ClearWindow>,
+    /// Reference count of active client sessions holding GSP P0 perf boost.
+    boost_clients: u32,
+    /// Hotpath counters for rate-limiting serial logs.
+    kick_count: u64,
+    wait_done_count: u64,
+}
+
+struct ServiceRings<'s> {
+    contexts: &'s [Option<Context>; MAX_CONTEXTS],
+}
+
+impl ServiceRings<'_> {
+    fn index_for_slot(&self, slot: usize) -> Option<usize> {
+        self.contexts.iter().position(|c| c.is_some_and(|c| c.slot == slot))
+    }
+}
+
+impl Rings for ServiceRings<'_> {
+    fn tail(&self, slot: usize) -> u32 {
+        let Some(k) = self.index_for_slot(slot) else { return 0 };
+        // SAFETY: the page is this service's; the program writes it through its loan.
+        unsafe { addr_of!((*ring_page(k)).tail).read_volatile() }
+    }
+
+    fn copy(&self, slot: usize, index: u32) -> Option<Op> {
+        let k = self.index_for_slot(slot)?;
+        let at = index as usize % ring::RECORDS;
+        // SAFETY: one volatile copy; the record is checked only after it.
+        let record = unsafe { addr_of!((*ring_page(k)).records[at]).read_volatile() };
+        Some(match record.request()? {
+            ring::Request::Exec { va, bytes, no_prefetch } => Op::Exec { va, bytes, no_prefetch },
+            ring::Request::Bind { va, object, offset, bytes, kind } => {
+                Op::Bind { va, object, offset, bytes, kind }
+            }
+            ring::Request::Unbind { va, bytes } => Op::Unbind { va, bytes },
+            ring::Request::Sparse { va, bytes, on } => Op::Sparse { va, bytes, on },
+            ring::Request::Wait { context, point } => Op::Wait { context, point },
+            ring::Request::Seal { point } => Op::Seal { point },
+        })
+    }
+}
+
+struct ServiceGpu<'s, 'a> {
+    caller_pd: u32,
+    channel: &'s mut V3FixtureChannel<'a>,
+    bar0: &'s mut Bar0,
+    clock: &'s mut GuardClock,
+    vas: &'s mut DynamicVas,
+    pins: &'s mut PinTable,
+    contexts: &'s [Option<Context>; MAX_CONTEXTS],
+    sealed: [u64; MAX_CONTEXTS],
+    published: [bool; MAX_CONTEXTS],
+}
+
+impl ServiceGpu<'_, '_> {
+    fn index_for_slot(&self, slot: usize) -> Option<usize> {
+        self.contexts.iter().position(|c| c.is_some_and(|c| c.slot == slot))
+    }
+}
+
+impl Gpu for ServiceGpu<'_, '_> {
+    fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
+        let entry = push::exec_entry(va, bytes, no_prefetch).ok_or(())?;
+        self.channel.stage_entry(self.bar0, entry).map_err(|_| ())
+    }
+
+    fn acquire(&mut self, slot: usize, waited: usize, point: u64) -> Result<(), ()> {
+        let k_self = self.index_for_slot(slot).ok_or(())?;
+        let self_ctx = self.contexts[k_self].ok_or(())?;
+        let k = self.index_for_slot(waited).ok_or(())?;
+        let ctx = self.contexts[k].ok_or(())?;
+        if ctx.owner_pd != self_ctx.owner_pd {
+            return Err(());
+        }
+        // Bind contexts finish synchronously on CPU before SEAL completes.
+        if ctx.is_bind {
+            return Ok(());
+        }
+        let va = self.channel.release_va_for(k).ok_or(())?;
+        let payload = ctx.base.wrapping_add(point as u32);
+        let words = push::acquire(va, u64::from(payload)).ok_or(())?;
+        self.channel.stage_service(self.bar0, &words).map_err(|_| ())
+    }
+
+    fn release(&mut self, slot: usize, point: u64) -> Result<(), ()> {
+        let k = self.index_for_slot(slot).ok_or(())?;
+        let ctx = self.contexts[k].ok_or(())?;
+        let va = self.channel.release_va_for(k).ok_or(())?;
+        let payload = ctx.base.wrapping_add(point as u32);
+        let words = push::release(va, u64::from(payload)).ok_or(())?;
+        self.channel.stage_service(self.bar0, &words).map_err(|_| ())?;
+        // SAFETY: every staged entry names mapped pages whose bindings stay
+        // live until the channel's work has completed.
+        unsafe { self.channel.publish(self.bar0) }.map_err(|_| ())?;
+        self.sealed[k] = point;
+        self.published[k] = true;
+        Ok(())
+    }
+
+    /// Bind contexts: their table writes and TLB flush completed synchronously.
+    fn release_now(&mut self, slot: usize, point: u64) -> Result<(), ()> {
+        let k = self.index_for_slot(slot).ok_or(())?;
+        let ctx = self.contexts[k].ok_or(())?;
+        if !ctx.is_bind {
+            return Err(());
+        }
+        self.sealed[k] = point;
+        Ok(())
+    }
+
+    fn completed(&self, slot: usize) -> u64 {
+        let Some(k) = self.index_for_slot(slot) else { return 0 };
+        let Some(ctx) = self.contexts[k] else { return 0 };
+        if ctx.is_bind {
+            self.sealed[k]
+        } else {
+            let word = self.channel.release_word_for(k).unwrap_or(0);
+            push::extend(self.sealed[k], word.wrapping_sub(ctx.base))
+        }
+    }
+
+    fn object_bytes(&self, object: u64) -> Option<u64> {
+        self.pins
+            .get(object)
+            .filter(|p| p.caller == self.caller_pd)
+            .map(|p| p.pages * PAGE)
+    }
+
+    fn bind(&mut self, va: u64, object: u64, offset: u64, bytes: u64, kind: u32) -> Result<(), ()> {
+        let kind = u8::try_from(kind).map_err(|_| ())?;
+        let pin = self
+            .pins
+            .get(object)
+            .filter(|p| p.caller == self.caller_pd)
+            .ok_or(())?;
+        let owned = pin.device_address..pin.device_address + pin.pages * PAGE;
+        // Record metadata first (validates range & capacity); roll back on HW error.
+        let result = if pin.is_vram {
+            unsafe {
+                self.vas.map_vram(
+                    self.bar0,
+                    self.clock,
+                    va,
+                    bytes / PAGE,
+                    pin.device_address + offset,
+                    owned,
+                    kind,
+                )
+            }
+        } else {
+            unsafe {
+                self.vas.map_coherent(
+                    self.bar0,
+                    self.clock,
+                    va,
+                    bytes / PAGE,
+                    pin.device_address + offset,
+                    owned,
+                    kind,
+                )
+            }
+        };
+        log!(
+            "{} phase=bind object={} va={:#x} bytes={:#x} kind={} aperture={} addr={:#x} result={:?}",
+            LABEL,
+            object,
+            va,
+            bytes,
+            kind,
+            if pin.is_vram { "vram" } else { "sysmem" },
+            pin.device_address + offset,
+            result
+        );
+        result.map_err(|_| ())?;
+        self.pins.record_bind(va, bytes, object)
+    }
+
+    fn unbind(&mut self, va: u64, bytes: u64) -> Result<(), ()> {
+        self.pins.record_unbind_for(self.caller_pd, va, bytes)?;
+        let pins = &self.pins;
+        let result = unsafe {
+            self.vas
+                .unmap_range(self.bar0, self.clock, va, bytes / PAGE, |p| pins.is_sparse(p))
+        };
+        log!(
+            "{} phase=unbind va={:#x} bytes={:#x} result={:?}",
+            LABEL,
+            va,
+            bytes,
+            result
+        );
+        result.map_err(|_| ())
+    }
+
+    fn sparse(&mut self, va: u64, bytes: u64, on: bool) -> Result<(), ()> {
+        self.pins.record_sparse_for(self.caller_pd, va, bytes, on)?;
+        let pins = &self.pins;
+        let result = unsafe {
+            self.vas
+                .apply_sparse(self.bar0, self.clock, va, bytes / PAGE, on, |p| pins.is_mapped(p))
+        };
+        log!(
+            "{} phase=sparse va={:#x} bytes={:#x} on={} result={:?}",
+            LABEL,
+            va,
+            bytes,
+            on as u8,
+            result
+        );
+        result.map_err(|_| ())
+    }
+}
+
+impl<'a> Service<'a> {
+    pub(super) fn new(
+        channel: V3FixtureChannel<'a>,
+        epoch: u64,
+        tables: Tables,
+        hardware: u64,
+        pool: Option<PageTablePool>,
+        irq: Option<NonstallIrq>,
+    ) -> Self {
+        let vas = DynamicVas::new(tables.local.clone(), tables.root, pool);
+        let queues = if vas.has_dynamic_pool() {
+            Queues::new(Ranges {
+                usable: (VA_USABLE_START, VA_USABLE_END),
+                replay: (VA_REPLAY_START, VA_REPLAY_END),
+            })
+            .with_extra_range((LEGACY_BIND_START, LEGACY_BIND_END))
+        } else {
+            let (start, end) = channel.exec_span().unwrap_or((LEGACY_BIND_START, LEGACY_BIND_END));
+            Queues::new(Ranges {
+                usable: (start, end),
+                replay: (LEGACY_BIND_START, LEGACY_BIND_END),
+            })
+        };
+        // Advertise ENGINE_BIND in NVK_DEVICE_INFO so Mesa NVK admits the device.
+        super::NVK_DEVICE_INFO.enable_bind_engine();
+        log!(
+            "{} phase=ready epoch={} usable={:#x}..{:#x} bind={:#x}..{:#x} release_va={:#x} put={} tables={:#x}..{:#x} root={:#x} dynamic_vas={} msi={} large_window={}",
+            LABEL,
+            epoch,
+            if vas.has_dynamic_pool() { VA_USABLE_START } else { LEGACY_BIND_START },
+            if vas.has_dynamic_pool() { VA_USABLE_END } else { LEGACY_BIND_END },
+            LEGACY_BIND_START,
+            LEGACY_BIND_END,
+            channel.release_va(),
+            channel.put(),
+            tables.local.start,
+            tables.local.end,
+            tables.root,
+            vas.has_dynamic_pool() as u8,
+            irq.is_some() as u8,
+            dma_lend::LARGE_PDS.contains(&n::GPU_PD) as u8
+        );
+        log!(
+            "{} phase=engines hardware={:#x} bind=1 max_contexts={} max_clients={}",
+            LABEL, hardware, MAX_CONTEXTS, MAX_CLIENTS
+        );
+        Self {
+            channel,
+            queues,
+            epoch,
+            clients: [None; MAX_CLIENTS],
+            contexts: [None; MAX_CONTEXTS],
+            pins: PinTable::new(),
+            vas,
+            hardware,
+            released: [0; MAX_CONTEXTS],
+            next_ctx_seq: 1,
+            irq,
+            vram: None,
+            ce2_clear: None,
+            boost_clients: 0,
+            kick_count: 0,
+            wait_done_count: 0,
+        }
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn with_vram_pool(mut self, pool: ProgramVram, slot: ProgramSlot) -> Self {
+        log!(
+            "{} phase=vram_pool base={:#x} bytes={:#x}",
+            LABEL,
+            pool.pool().start,
+            pool.total_bytes()
+        );
+        self.vram = Some((pool, slot));
+        self
+    }
+
+    /// Attach a direct-mapped GPU virtual window over the `ProgramVram` pool
+    /// and a dedicated release-word fence slot for hardware CE2 (`0xC7B5`)
+    /// async VRAM zeroing on allocations larger than `CE2_MIN_CLEAR_BYTES`.
+    #[allow(dead_code)]
+    pub(super) fn with_ce2_clear_window(mut self, va_base: u64, fence_slot: usize) -> Self {
+        if let Some((pool, _)) = self.vram.as_ref() {
+            if self.channel.release_va_for(fence_slot).is_some()
+                && va_base % sex_gpu_nv::program_vram::CHUNK == 0
+            {
+                self.channel.reset_release_word(fence_slot);
+                self.ce2_clear = Some(Ce2ClearWindow {
+                    phys_base: pool.pool().start,
+                    va_base,
+                    fence_slot,
+                    next_fence: 1,
+                });
+                log!(
+                    "{} phase=vram_ce2_clear va_base={:#x} phys_base={:#x} fence_slot={}",
+                    LABEL,
+                    va_base,
+                    pool.pool().start,
+                    fence_slot
+                );
+            }
+        }
+        self
+    }
+
+    fn completed(&self, k: usize) -> u64 {
+        let Some(c) = self.contexts[k] else { return 0 };
+        let sealed = self.queues.sealed(c.slot).unwrap_or(0);
+        if c.is_bind {
+            sealed
+        } else {
+            let word = self.channel.release_word_for(k).unwrap_or(0);
+            push::extend(sealed, word.wrapping_sub(c.base))
+        }
+    }
+
+    fn publish_status(&self) {
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = &self.contexts[k] else { continue };
+            let s = status_page(k);
+            // SAFETY: the status page is written only here; the program's alias is read-only.
+            unsafe {
+                addr_of_mut!((*s).head).write_volatile(self.queues.head(c.slot).unwrap_or(0));
+                addr_of_mut!((*s).completed).write_volatile(self.completed(k));
+                addr_of_mut!((*s).lost).write_volatile(self.queues.lost(c.slot).unwrap_or(0));
+                addr_of_mut!((*s).awake).write_volatile(0);
+            }
+        }
+    }
+
+    fn client_idx(&self, caller: u32) -> Option<usize> {
+        self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
+    }
+
+    fn active_client_count(&self) -> usize {
+        self.clients.iter().flatten().count()
+    }
+
+    fn context_for(&self, m: &PdxMessage, token: u64) -> Option<(usize, Context)> {
+        if self.client_idx(m.caller_pd).is_none() {
+            return None;
+        }
+        (0..MAX_CONTEXTS).find_map(|k| {
+            self.contexts[k]
+                .filter(|c| c.token == token && c.owner_pd == m.caller_pd)
+                .map(|c| (k, c))
+        })
+    }
+
+    fn ensure_watch(&mut self, caller: u32) -> Result<Option<u32>, u64> {
+        let Some(idx) = self.client_idx(caller) else {
+            return Err(v3::STALE);
+        };
+        if let Some(client) = self.clients[idx].as_mut() {
+            if client.task.is_none() {
+                client.task = Some(sex_pdx::app_lifecycle::watch(caller)?);
+            }
+            Ok(client.task)
+        } else {
+            Err(v3::STALE)
+        }
+    }
+
+    fn max_pin_pages(&self) -> u64 {
+        if self.vas.has_dynamic_pool() {
+            MAX_PIN_PAGES
+        } else {
+            BIND_PAGES
+        }
+    }
+
+    /// One v3 call. The caller is the PDX envelope's sender.
+    pub(super) fn handle(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        m: PdxMessage,
+    ) -> u64 {
+        let call = match v3::Call::decode(v3::Wire { opcode: m.type_id, args: [m.arg0, m.arg1, m.arg2] }) {
+            Ok(call) => call,
+            Err(error) => return error,
+        };
+        if !v3::pd_may(&call, m.caller_pd) {
+            log!("{} refused caller={} reason=sender", LABEL, m.caller_pd);
+            return v3::DENIED;
+        }
+        let is_client = self.client_idx(m.caller_pd).is_some();
+        let mine = |epoch: u64| is_client && epoch == self.epoch;
+        match call {
+            v3::Call::Open => {
+                if is_client {
+                    self.epoch
+                } else if let Some(idx) = self.clients.iter().position(Option::is_none) {
+                    self.clients[idx] = Some(ClientSession {
+                        pd: m.caller_pd,
+                        task: None,
+                        active_contexts: 0,
+                        boosted: false,
+                    });
+                    log!(
+                        "{} phase=client_open caller={} slot={} active_clients={}",
+                        LABEL,
+                        m.caller_pd,
+                        idx,
+                        self.active_client_count()
+                    );
+                    self.epoch
+                } else {
+                    v3::BUSY
+                }
+            }
+            v3::Call::Close { epoch } => {
+                if !mine(epoch) {
+                    return v3::STALE;
+                }
+                self.close_session(session, bar0, clock, m.caller_pd, "close");
+                0
+            }
+            v3::Call::CtxCreate { epoch, engines } => {
+                if !mine(epoch) {
+                    return v3::STALE;
+                }
+                let is_bind = engines == v3::ENGINE_BIND;
+                if !is_bind && (engines == 0 || engines & !self.hardware != 0) {
+                    return v3::UNSUPPORTED;
+                }
+                let Some(k) = self.contexts.iter().position(Option::is_none) else {
+                    return v3::BUSY;
+                };
+                let token = self.create_context(m.caller_pd, k, engines, is_bind);
+                if token != v3::DENIED && token != v3::BUSY && !is_bind {
+                    if let Some(idx) = self.client_idx(m.caller_pd) {
+                        let already_boosted = self.clients[idx].is_some_and(|c| c.boosted);
+                        if !already_boosted {
+                            let ok = if self.boost_clients == 0 {
+                                let res = session.set_perf_boost(
+                                    bar0,
+                                    clock,
+                                    sex_gpu_nv::rm::PERF_BOOST_FLAG_BOOST,
+                                    sex_gpu_nv::rm::PERF_BOOST_DURATION_INFINITE,
+                                );
+                                log!(
+                                    "{} phase=perf_boost state=on caller={} result={:?}",
+                                    LABEL, m.caller_pd, res
+                                );
+                                res.is_ok()
+                            } else {
+                                true
+                            };
+                            if ok {
+                                if let Some(c) = self.clients[idx].as_mut() {
+                                    c.boosted = true;
+                                }
+                                self.boost_clients = self.boost_clients.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                token
+            }
+            v3::Call::CtxPage { context, which } => match self.context_for(&m, context) {
+                Some((_, c)) if which == v3::PAGE_RING => c.ring_va,
+                Some((_, c)) => c.status_va,
+                None => v3::STALE,
+            },
+            v3::Call::CtxDestroy { context } => {
+                let Some((k, c)) = self.context_for(&m, context) else {
+                    return v3::STALE;
+                };
+                self.destroy_context(session, bar0, clock, k, c);
+                0
+            }
+            v3::Call::Kick { context } => {
+                let Some((_, c)) = self.context_for(&m, context) else {
+                    return v3::STALE;
+                };
+                self.kick(session, bar0, clock, c.owner_pd, c.slot)
+            }
+            v3::Call::WaitPoint { context, point } => {
+                let Some((k, _)) = self.context_for(&m, context) else {
+                    return v3::STALE;
+                };
+                self.wait(session, bar0, clock, k, point)
+            }
+            v3::Call::MemPin { epoch, address, pages } => {
+                if !mine(epoch) {
+                    return v3::STALE;
+                }
+                self.pin(m.caller_pd, address, pages)
+            }
+            v3::Call::MemUnpin { epoch, object } => {
+                if !mine(epoch) {
+                    return v3::STALE;
+                }
+                self.unpin(m.caller_pd, object)
+            }
+            v3::Call::Timestamp { epoch } => {
+                if !mine(epoch) {
+                    return v3::STALE;
+                }
+                match regs::read_ptimer_ns(bar0) {
+                    Some(ns) => ns,
+                    None => v3::LOST,
+                }
+            }
+            v3::Call::VramAlloc { epoch, pages } => {
+                if !mine(epoch) {
+                    return v3::STALE;
+                }
+                self.vram_alloc(bar0, m.caller_pd, pages)
+            }
+            v3::Call::VramFree { epoch, object } => {
+                if !mine(epoch) {
+                    return v3::STALE;
+                }
+                self.vram_free(m.caller_pd, object)
+            }
+            v3::Call::VramUsed { epoch } => {
+                if !mine(epoch) {
+                    return v3::STALE;
+                }
+                self.vram.as_ref().map_or(0, |(pool, _)| pool.used_bytes())
+            }
+            v3::Call::Telemetry { epoch } => {
+                if epoch != 0 && epoch != self.epoch {
+                    return v3::STALE;
+                }
+                let temp_c = regs::read_die_temp_mc(bar0)
+                    .map(|mc| (mc / 1000).clamp(0, i32::from(u16::MAX)) as u16)
+                    .unwrap_or(0);
+                let (vram_used_mib, vram_total_mib) = match self.vram.as_ref() {
+                    Some((pool, _)) => (
+                        (pool.used_bytes() >> 20).min(u64::from(u16::MAX)) as u16,
+                        (pool.total_bytes() >> 20).min(u64::from(u16::MAX)) as u16,
+                    ),
+                    None => (0, 0),
+                };
+                let (nvdec, nvenc, ofa) = super::video_engines();
+                v3::Telemetry {
+                    temp_c,
+                    boosted: (self.boost_clients > 0) as u8,
+                    nvdec: nvdec as u8,
+                    nvenc: nvenc as u8,
+                    ofa: ofa as u8,
+                    vram_used_mib,
+                    vram_total_mib,
+                }
+                .pack()
+            }
+        }
+    }
+
+    fn create_context(&mut self, caller: u32, k: usize, engines: u64, is_bind: bool) -> u64 {
+        let seq = u64::from(self.next_ctx_seq);
+        self.next_ctx_seq = self.next_ctx_seq.wrapping_add(1).max(1);
+        let token = (self.epoch << 32) | ((seq & 0xfff) << 20) | ((k as u64 + 1) << 8);
+        if let Err(status) = arena_pages() {
+            log!("{} phase=context_refused step=grow caller={} status={:#x}", LABEL, caller, status);
+            return v3::DENIED;
+        }
+        let Some(slot) = self.queues.create(token, engines) else {
+            return v3::BUSY;
+        };
+        let release_va = if is_bind {
+            0
+        } else {
+            self.channel.release_va_for(k).unwrap_or(0)
+        };
+        let s = status_page(k);
+        // SAFETY: two arena pages of this service; neither is lent to `caller` yet.
+        unsafe {
+            (ring_page(k) as *mut u8).write_bytes(0, ring::PAGE);
+            (s as *mut u8).write_bytes(0, ring::PAGE);
+            addr_of_mut!((*s).magic).write_volatile(ring::MAGIC);
+            addr_of_mut!((*s).version).write_volatile(ring::VERSION);
+            addr_of_mut!((*s).epoch).write_volatile(self.epoch);
+            addr_of_mut!((*s).context).write_volatile(token);
+            addr_of_mut!((*s).release_va).write_volatile(release_va);
+        }
+        use sex_pdx::app_lifecycle as life;
+        let lent = self.ensure_watch(caller).map_err(|e| ("watch", e)).and_then(|task| {
+            let ring_va = life::lend(caller, ring_page(k) as u64, true).map_err(|e| ("lend_ring", e))?;
+            let status_va =
+                life::lend(caller, status_page(k) as u64, false).map_err(|e| ("lend_status", e))?;
+            Ok((task, ring_va, status_va))
+        });
+        match lent {
+            Ok((task, ring_va, status_va)) => {
+                let base = if is_bind { 0 } else { self.released[k] };
+                log!(
+                    "{} phase=context idx={} token={:#x} engines={:#x} caller={} task={:?} ring={:#x} status={:#x} release_va={:#x} base={:#x}",
+                    LABEL, k, token, engines, caller, task, ring_va, status_va, release_va, base
+                );
+                self.contexts[k] = Some(Context {
+                    owner_pd: caller,
+                    token,
+                    slot,
+                    ring_va,
+                    status_va,
+                    is_bind,
+                    base,
+                });
+                if let Some(idx) = self.client_idx(caller) {
+                    if let Some(client) = self.clients[idx].as_mut() {
+                        client.active_contexts = client.active_contexts.saturating_add(1);
+                    }
+                }
+                token
+            }
+            Err((step, status)) => {
+                log!("{} phase=context_refused step={} caller={} status={:#x}", LABEL, step, caller, status);
+                self.queues.destroy(slot);
+                v3::DENIED
+            }
+        }
+    }
+
+    fn drain_context_idx(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        k: usize,
+        limit_ms: u64,
+    ) -> bool {
+        let Some(c) = self.contexts[k] else { return true };
+        if c.is_bind {
+            return true;
+        }
+        let sealed = self.queues.sealed(c.slot).unwrap_or(0);
+        let started = sex_pdx::get_ticks();
+        while self.completed(k) < sealed && sex_pdx::get_ticks().wrapping_sub(started) < limit_ms {
+            let _ = check_events(session, bar0, clock);
+            self.wait_step(bar0, clock, 10);
+        }
+        self.completed(k) >= sealed
+    }
+
+    fn destroy_context(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        k: usize,
+        c: Context,
+    ) {
+        let drained = self.drain_context_idx(session, bar0, clock, k, EXIT_DRAIN_MS);
+        self.publish_status();
+        self.queues.destroy(c.slot);
+        self.contexts[k] = None;
+        if let Some(idx) = self.client_idx(c.owner_pd) {
+            if let Some(client) = self.clients[idx].as_mut() {
+                client.active_contexts = client.active_contexts.saturating_sub(1);
+            }
+        }
+        log!(
+            "{} phase=ctx_destroy idx={} caller={} token={:#x} drained={}",
+            LABEL,
+            k,
+            c.owner_pd,
+            c.token,
+            drained as u8
+        );
+    }
+
+    fn pin(&mut self, caller: u32, address: u64, pages: u64) -> u64 {
+        if pages == 0 || pages > self.max_pin_pages() {
+            return v3::UNSUPPORTED;
+        }
+        if self.pins.pin_count() >= sex_gpu_nv::vas_map::MAX_PINS {
+            return v3::BUSY;
+        }
+        if let Err(status) = self.ensure_watch(caller) {
+            log!("{} phase=pin_refused step=watch caller={} status={:#x}", LABEL, caller, status);
+            return v3::DENIED;
+        }
+        let access = dma_lend::DEVICE_READ | dma_lend::DEVICE_WRITE;
+        match dma_lend::lend_self(caller, address, pages * PAGE, access) {
+            Ok(loan) if loan.pages == pages => {
+                let Some(object) = self.pins.insert(caller, loan.device_address, pages) else {
+                    let _ = dma_lend::give_back(loan.device_address);
+                    return v3::BUSY;
+                };
+                log!(
+                    "{} phase=pin object={} caller={} va={:#x} pages={} device={:#x}",
+                    LABEL, object, caller, address, pages, loan.device_address
+                );
+                object
+            }
+            Ok(loan) => {
+                let back = dma_lend::give_back(loan.device_address);
+                log!(
+                    "{} phase=pin_refused step=pages caller={} want={} got={} give_back={:?}",
+                    LABEL, caller, pages, loan.pages, back
+                );
+                v3::DENIED
+            }
+            Err(status) => {
+                log!(
+                    "{} phase=pin_refused step=lend_self caller={} va={:#x} pages={} status={:#x}",
+                    LABEL, caller, address, pages, status
+                );
+                v3::DENIED
+            }
+        }
+    }
+
+    fn unpin(&mut self, caller: u32, object: u64) -> u64 {
+        match self.pins.get(object) {
+            Some(p) if p.caller != caller => return v3::STALE,
+            Some(p) if p.is_vram => return v3::INVALID,
+            None => return v3::STALE,
+            Some(_) => {}
+        }
+        let pin = match self.pins.remove_if_unbound(object) {
+            Ok(p) => p,
+            Err(UnpinError::Stale) => return v3::STALE,
+            Err(UnpinError::Busy) => return v3::BUSY,
+        };
+        let back = dma_lend::give_back(pin.device_address);
+        log!(
+            "{} phase=give_back object={} device={:#x} pages={} result={:?} why=unpin",
+            LABEL, object, pin.device_address, pin.pages, back
+        );
+        if back.is_err() {
+            // Re-insert so the service never loses track of a retained loan.
+            let _ = self.pins.insert(pin.caller, pin.device_address, pin.pages);
+            return v3::BUSY;
+        }
+        0
+    }
+
+    fn vram_alloc(&mut self, bar0: &mut Bar0, caller: u32, pages: u64) -> u64 {
+        if pages == 0 || pages > self.max_pin_pages() {
+            return v3::UNSUPPORTED;
+        }
+        if self.pins.pin_count() >= sex_gpu_nv::vas_map::MAX_PINS {
+            return v3::BUSY;
+        }
+        if let Err(status) = self.ensure_watch(caller) {
+            log!("{} phase=vram_refused step=watch caller={} status={:#x}", LABEL, caller, status);
+            return v3::DENIED;
+        }
+        let (dirty, slot) = {
+            let Some((pool, slot)) = self.vram.as_mut() else {
+                return v3::UNSUPPORTED;
+            };
+            let slot = *slot;
+            let bytes = pages * PAGE;
+            match pool.alloc(slot, bytes) {
+                Ok(d) => (d, slot),
+                Err(_) => return v3::BUSY,
+            }
+        };
+        let extent = dirty.extent();
+        let bytes = extent.end - extent.start;
+        let use_ce2 = dirty.prefers_ce2() && self.ce2_clear.is_some();
+        let clear_res = if use_ce2 {
+            let ce2 = self.ce2_clear.as_mut().unwrap();
+            let fence_slot = ce2.fence_slot;
+            let Some(fence_va) = self.channel.release_va_for(fence_slot) else {
+                if let Some((pool, _)) = self.vram.as_mut() {
+                    pool.free_extent(slot, extent.start, bytes);
+                }
+                return v3::LOST;
+            };
+            let dst_va = ce2.va_base.wrapping_add(extent.start.wrapping_sub(ce2.phys_base));
+            let chunks = bytes.div_ceil(sex_gpu_nv::program_vram::CE2_MAX_CHUNK_BYTES) as u32;
+            if ce2.next_fence == 0 || ce2.next_fence.checked_add(chunks.saturating_sub(1)).is_none() {
+                self.channel.reset_release_word(fence_slot);
+                ce2.next_fence = 1;
+            }
+            let base_payload = ce2.next_fence;
+            let channel = &mut self.channel;
+            let res = unsafe {
+                dirty.clear_with_ce2(dst_va, fence_va, base_payload, |plan| {
+                    const MAX_BATCH: usize = 8;
+                    const CE2_CLEAR_TIMEOUT_MS: u64 = 50;
+                    let mut staged = 0usize;
+                    let mut last_payload = 0u32;
+                    for pkt in plan {
+                        channel.stage_service(bar0, &pkt.words)?;
+                        staged += 1;
+                        last_payload = pkt.fence_payload;
+                        if staged >= MAX_BATCH {
+                            channel.publish(bar0)?;
+                            let started = sex_pdx::get_ticks();
+                            while channel.release_word_for(fence_slot).unwrap_or(0) != last_payload {
+                                if sex_pdx::get_ticks().wrapping_sub(started) >= CE2_CLEAR_TIMEOUT_MS {
+                                    return Err(sex_gpu_nv::Error::Timeout {
+                                        reg: 0,
+                                        last: channel.release_word_for(fence_slot).unwrap_or(0),
+                                    });
+                                }
+                                core::hint::spin_loop();
+                            }
+                            staged = 0;
+                        }
+                    }
+                    if staged > 0 {
+                        channel.publish(bar0)?;
+                        let started = sex_pdx::get_ticks();
+                        while channel.release_word_for(fence_slot).unwrap_or(0) != last_payload {
+                            if sex_pdx::get_ticks().wrapping_sub(started) >= CE2_CLEAR_TIMEOUT_MS {
+                                return Err(sex_gpu_nv::Error::Timeout {
+                                    reg: 0,
+                                    last: channel.release_word_for(fence_slot).unwrap_or(0),
+                                });
+                            }
+                            core::hint::spin_loop();
+                        }
+                    }
+                    Ok(channel.release_word_for(fence_slot).unwrap_or(0))
+                })
+            };
+            if res.is_ok() {
+                ce2.next_fence = base_payload.wrapping_add(chunks).max(1);
+            }
+            res
+        } else {
+            unsafe { dirty.clear(bar0) }
+        };
+        let alloc = match clear_res {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some((pool, _)) = self.vram.as_mut() {
+                    pool.free_extent(slot, extent.start, bytes);
+                }
+                log!(
+                    "{} phase=vram_refused step=clear mode={} caller={} bytes={:#x} err={:?}",
+                    LABEL,
+                    if use_ce2 { "ce2" } else { "pramin" },
+                    caller,
+                    bytes,
+                    e
+                );
+                return v3::LOST;
+            }
+        };
+        let alloc_pages = alloc.pages();
+        let Some(object) = self.pins.insert_vram(caller, extent.start, alloc_pages) else {
+            if let Some((pool, _)) = self.vram.as_mut() {
+                pool.free_extent(slot, extent.start, bytes);
+            }
+            return v3::BUSY;
+        };
+        let used = self.vram.as_ref().map_or(0, |(pool, _)| pool.used_bytes());
+        log!(
+            "{} phase=vram_alloc object={} caller={} phys={:#x} pages={} used={:#x} clear={}",
+            LABEL,
+            object,
+            caller,
+            extent.start,
+            alloc_pages,
+            used,
+            if use_ce2 { "ce2" } else { "pramin" }
+        );
+        object
+    }
+
+    fn vram_free(&mut self, caller: u32, object: u64) -> u64 {
+        match self.pins.get(object) {
+            Some(p) if p.caller != caller => return v3::STALE,
+            Some(p) if !p.is_vram => return v3::INVALID,
+            None => return v3::STALE,
+            Some(_) => {}
+        }
+        let pin = match self.pins.remove_if_unbound(object) {
+            Ok(p) => p,
+            Err(UnpinError::Stale) => return v3::STALE,
+            Err(UnpinError::Busy) => return v3::BUSY,
+        };
+        if let Some((pool, slot)) = self.vram.as_mut() {
+            let freed = pool.free_extent(*slot, pin.device_address, pin.pages * PAGE);
+            log!(
+                "{} phase=vram_free object={} phys={:#x} pages={} chunks={} used={:#x}",
+                LABEL, object, pin.device_address, pin.pages, freed, pool.used_bytes()
+            );
+        }
+        0
+    }
+
+    fn kick(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        caller_pd: u32,
+        slot: usize,
+    ) -> u64 {
+        if let Err(error) = check_events(session, bar0, clock) {
+            log!("{} phase=kick_events reason={:?}", LABEL, error);
+            return v3::LOST;
+        }
+        let mut sealed = [0u64; MAX_CONTEXTS];
+        for k in 0..MAX_CONTEXTS {
+            if let Some(c) = self.contexts[k] {
+                sealed[k] = self.queues.sealed(c.slot).unwrap_or(0);
+            }
+        }
+        let mut gpu = ServiceGpu {
+            caller_pd,
+            channel: &mut self.channel,
+            bar0,
+            clock,
+            vas: &mut self.vas,
+            pins: &mut self.pins,
+            contexts: &self.contexts,
+            sealed,
+            published: [false; MAX_CONTEXTS],
+        };
+        let drained = self.queues.drain(slot, &ServiceRings { contexts: &self.contexts }, &mut gpu);
+        let mut any_published = false;
+        for k in 0..MAX_CONTEXTS {
+            if gpu.published[k] {
+                if let Some(c) = self.contexts[k] {
+                    self.released[k] = c.base.wrapping_add(gpu.sealed[k] as u32);
+                }
+                any_published = true;
+            }
+        }
+        // Resume any parked bind contexts belonging to this client.
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = self.contexts[k] else { continue };
+            if c.is_bind && c.slot != slot && c.owner_pd == caller_pd {
+                let _ = self.queues.drain(c.slot, &ServiceRings { contexts: &self.contexts }, &mut gpu);
+            }
+        }
+        self.kick_count = self.kick_count.wrapping_add(1);
+        if self.kick_count <= 4 || self.kick_count % 256 == 0 || matches!(drained, Drain::Lost(_)) {
+            log!(
+                "{} phase=kick slot={} drained={:?} head={:?} sealed={:?} put={} published={} n={}",
+                LABEL,
+                slot,
+                drained,
+                self.queues.head(slot),
+                self.queues.sealed(slot),
+                self.channel.put(),
+                any_published as u8,
+                self.kick_count
+            );
+        }
+        self.publish_status();
+        match drained {
+            Drain::Lost(_) => v3::LOST,
+            _ => 0,
+        }
+    }
+
+    /// Sleep briefly for GPU completion: uses the armed Graphics non-stall MSI
+    /// interrupt (5–8 µs wake) when available, otherwise `clock.wait()`.
+    fn wait_step(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, max_ms: u64) -> bool {
+        if let Some(irq) = self.irq {
+            let _ = sex_pdx::sys_wait_self_ticks(max_ms.max(1));
+            let taken = device::irq_take();
+            if taken & irq.bits != 0 {
+                match irq.route.service(bar0) {
+                    Ok(NonstallService::Completed | NonstallService::Spurious) => {}
+                    Ok(NonstallService::Unexpected { top, leaves }) => {
+                        log!(
+                            "{} phase=irq_unexpected top={:#x} leaves={:#x},{:#x}; falling back to poll",
+                            LABEL, top, leaves[0], leaves[1]
+                        );
+                        let _ = device::irq_mask(n::SLOT, 0);
+                        irq.route.quiesce(bar0);
+                        self.irq = None;
+                    }
+                    Err(e) => {
+                        log!("{} phase=irq_err reason={:?}; falling back to poll", LABEL, e);
+                        let _ = device::irq_mask(n::SLOT, 0);
+                        irq.route.quiesce(bar0);
+                        self.irq = None;
+                    }
+                }
+            }
+            true
+        } else {
+            clock.wait().is_ok()
+        }
+    }
+
+    fn wait(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        k: usize,
+        point: u64,
+    ) -> u64 {
+        let Some(c) = self.contexts[k] else { return v3::STALE };
+        let slot = c.slot;
+        let started = sex_pdx::get_ticks();
+        // Adaptive sub-millisecond spin (~150 us) before entering kernel MSI sleep:
+        // RTX 3070 frames at P0 boost typically retire in 15-50 us, avoiding a
+        // full scheduler sleep/wakeup roundtrip on every frame.
+        if self.queues.lost(slot).unwrap_or(0) == 0 {
+            for i in 0..4096u32 {
+                if (i & 15) == 0 && self.completed(k) >= point {
+                    self.publish_status();
+                    self.wait_done_count = self.wait_done_count.wrapping_add(1);
+                    if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
+                        let word = self.channel.release_word_for(k).unwrap_or(0);
+                        log!(
+                            "{} phase=completed context={} point={} word={:#x} fast_spin={} n={}",
+                            LABEL, k, point, word, i, self.wait_done_count
+                        );
+                    }
+                    return v3::WAIT_DONE;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        loop {
+            if self.queues.lost(slot).unwrap_or(0) != 0 {
+                return v3::LOST;
+            }
+            if let Err(error) = check_events(session, bar0, clock) {
+                log!("{} phase=wait_events point={} reason={:?}", LABEL, point, error);
+                return v3::LOST;
+            }
+            let completed = self.completed(k);
+            let sealed = self.queues.sealed(slot).unwrap_or(0);
+            self.publish_status();
+            if completed >= point {
+                self.wait_done_count = self.wait_done_count.wrapping_add(1);
+                if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
+                    let word = self.channel.release_word_for(k).unwrap_or(0);
+                    log!(
+                        "{} phase=completed context={} point={} word={:#x} pending={:?} ms={} n={}",
+                        LABEL,
+                        k,
+                        point,
+                        word,
+                        self.channel.pending(bar0),
+                        sex_pdx::get_ticks().wrapping_sub(started),
+                        self.wait_done_count
+                    );
+                }
+                return v3::WAIT_DONE;
+            }
+            let elapsed = sex_pdx::get_ticks().wrapping_sub(started);
+            if point > sealed || elapsed >= WAIT_BOUND_MS {
+                log!(
+                    "{} phase=wait_again context={} point={} completed={} sealed={} pending={:?}",
+                    LABEL,
+                    k,
+                    point,
+                    completed,
+                    sealed,
+                    self.channel.pending(bar0)
+                );
+                return v3::WAIT_AGAIN;
+            }
+            let rem = WAIT_BOUND_MS.saturating_sub(elapsed).min(20);
+            if !self.wait_step(bar0, clock, rem) {
+                return v3::LOST;
+            }
+        }
+    }
+
+    fn close_session(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        caller: u32,
+        why: &str,
+    ) {
+        let started = sex_pdx::get_ticks();
+        let mut all_drained = true;
+        for k in 0..MAX_CONTEXTS {
+            if self.contexts[k].is_some_and(|c| c.owner_pd == caller) {
+                all_drained &= self.drain_context_idx(session, bar0, clock, k, EXIT_DRAIN_MS);
+            }
+        }
+        let pin_count = self.pins.caller_pin_count(caller);
+        let (task, was_boosted) = self
+            .client_idx(caller)
+            .and_then(|idx| self.clients[idx])
+            .map_or((None, false), |c| (c.task, c.boosted));
+        if was_boosted {
+            if let Some(idx) = self.client_idx(caller) {
+                if let Some(c) = self.clients[idx].as_mut() {
+                    c.boosted = false;
+                }
+            }
+            self.boost_clients = self.boost_clients.saturating_sub(1);
+            if self.boost_clients == 0 {
+                let res = session.set_perf_boost(
+                    bar0,
+                    clock,
+                    sex_gpu_nv::rm::PERF_BOOST_FLAG_CLEAR,
+                    0,
+                );
+                log!(
+                    "{} phase=perf_boost state=off caller={} result={:?}",
+                    LABEL, caller, res
+                );
+            }
+        }
+        log!(
+            "{} phase={} caller={} task={:?} drained={} pins={}",
+            LABEL, why, caller, task, all_drained as u8, pin_count
+        );
+
+        let mut unmap_ok = all_drained;
+        if all_drained {
+            while let Some((start, end)) = self.pins.pop_caller_sparse(caller) {
+                let pins = &self.pins;
+                let result = unsafe {
+                    self.vas.apply_sparse(
+                        bar0,
+                        clock,
+                        start,
+                        (end - start) / PAGE,
+                        false,
+                        |p| pins.is_mapped(p),
+                    )
+                };
+                log!(
+                    "{} phase=sparse_clear va={:#x} bytes={:#x} caller={} result={:?} why={}",
+                    LABEL, start, end - start, caller, result, why
+                );
+                if result.is_err() {
+                    unmap_ok = false;
+                }
+            }
+            while let Some((start, end)) = self.pins.pop_caller_mapping(caller) {
+                let pins = &self.pins;
+                let result = unsafe {
+                    self.vas.unmap_range(
+                        bar0,
+                        clock,
+                        start,
+                        (end - start) / PAGE,
+                        |p| pins.is_sparse(p),
+                    )
+                };
+                log!(
+                    "{} phase=unbind va={:#x} bytes={:#x} caller={} result={:?} why={}",
+                    LABEL, start, end - start, caller, result, why
+                );
+                if result.is_err() {
+                    unmap_ok = false;
+                }
+            }
+        }
+
+        if unmap_ok {
+            let mut objects = [0u64; sex_gpu_nv::vas_map::MAX_PINS];
+            let mut count = 0;
+            for p in self.pins.caller_pins(caller) {
+                objects[count] = p.object;
+                count += 1;
+            }
+            for &obj in &objects[..count] {
+                if let Some(pin) = self.pins.get(obj) {
+                    if pin.is_vram {
+                        if let Some((pool, slot)) = self.vram.as_mut() {
+                            let freed = pool.free_extent(*slot, pin.device_address, pin.pages * PAGE);
+                            log!(
+                                "{} phase=vram_free object={} phys={:#x} pages={} chunks={} why={}",
+                                LABEL, pin.object, pin.device_address, pin.pages, freed, why
+                            );
+                        }
+                        let _ = self.pins.force_remove(obj);
+                    } else {
+                        let back = dma_lend::give_back(pin.device_address);
+                        log!(
+                            "{} phase=give_back object={} device={:#x} pages={} result={:?} why={}",
+                            LABEL, pin.object, pin.device_address, pin.pages, back, why
+                        );
+                        if back.is_ok() {
+                            let _ = self.pins.force_remove(obj);
+                        }
+                    }
+                }
+            }
+        } else {
+            for pin in self.pins.caller_pins(caller) {
+                log!(
+                    "{} phase=give_back object={} device={:#x} kept=1 reason=work_not_drained",
+                    LABEL, pin.object, pin.device_address
+                );
+            }
+        }
+
+        for k in 0..MAX_CONTEXTS {
+            if self.contexts[k].is_some_and(|c| c.owner_pd == caller) {
+                if let Some(c) = self.contexts[k].take() {
+                    self.queues.destroy(c.slot);
+                }
+            }
+        }
+        let unwatched = if let Some(idx) = self.client_idx(caller) {
+            self.clients[idx]
+                .take()
+                .and_then(|c| c.task)
+                .map(|t| sex_pdx::app_lifecycle::unwatch(caller, t))
+        } else {
+            None
+        };
+        log!(
+            "{} phase=owner_gone caller={} pins_left={} active_clients={} boost_clients={} unwatch={:?} ms={}",
+            LABEL,
+            caller,
+            self.pins.pin_count(),
+            self.active_client_count(),
+            self.boost_clients,
+            unwatched,
+            sex_pdx::get_ticks().wrapping_sub(started)
+        );
+    }
+
+    /// A watched client's run ended (OP_APP_EXIT to this watcher).
+    fn owner_exit(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        target: u32,
+        task: u32,
+    ) {
+        let matching = self
+            .clients
+            .iter()
+            .any(|c| c.is_some_and(|c| c.pd == target && c.task == Some(task)));
+        if !matching {
+            log!("{} phase=exit_other target={} task={}", LABEL, target, task);
+            let _ = sex_pdx::app_lifecycle::unwatch(target, task);
+            return;
+        }
+        self.close_session(session, bar0, clock, target, "owner_exit");
+    }
+}
+
+/// Serve v3 calls (and, on the fixture path, the old submit queue's).
+pub(super) fn serve(
+    mut service: Service<'_>,
+    #[cfg(feature = "nvk-submit-service")] queue: &super::nvk_submit::Queue,
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    clock: &mut GuardClock,
+) -> ! {
+    use sex_pdx::app_lifecycle as life;
+    loop {
+        #[cfg(feature = "nvk-submit-service")]
+        queue.retry_ack();
+        while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+            #[cfg(feature = "nvk-submit-service")]
+            if m.type_id == sex_pdx::nvidia_gpu::submit::OP {
+                queue.answer(m);
+                continue;
+            }
+            if m.type_id == v3::OP {
+                let value = service.handle(session, bar0, clock, m);
+                let _ = sex_pdx::pdx_reply(m.caller_pd, value);
+            } else if m.type_id == life::OP_APP_EXIT
+                && m.caller_pd == 0
+                && m.arg2 == life::EXIT_WATCHED
+                && m.arg0 != 0
+                && m.arg0 <= u64::from(u32::MAX)
+                && m.arg1 != 0
+                && m.arg1 <= u64::from(u32::MAX)
+            {
+                service.owner_exit(session, bar0, clock, m.arg0 as u32, m.arg1 as u32);
+            } else {
+                super::reply_or_reject(m);
+            }
+        }
+        #[cfg(feature = "nvk-submit-service")]
+        queue.wait_for_activity();
+        #[cfg(not(feature = "nvk-submit-service"))]
+        sex_pdx::sys_wait_self();
+    }
+}

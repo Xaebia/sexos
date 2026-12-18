@@ -5,6 +5,7 @@
 #ifndef SEXOS_NVK_PLATFORM_H
 #define SEXOS_NVK_PLATFORM_H 1
 
+#include <stdbool.h>
 #include <stdint.h>
 
 enum sexos_nvk_platform_result {
@@ -26,5 +27,11 @@ uint64_t sexos_nvk_platform_offer(void *pages, uint64_t bytes);
 
 void sexos_nvk_platform_yield(void);
 uint64_t sexos_nvk_platform_now_ms(void);
+
+/* Minimal Silk Shell window presentation bridge (Stage N4, backed by
+ * sex_app::Window in ports/mesa/service/nvk_platform.rs). */
+bool sexos_nvk_window_open(const char *title, uint32_t *out_w, uint32_t *out_h);
+bool sexos_nvk_window_present_bgra(const uint32_t *bgra, uint32_t w, uint32_t h);
+void sexos_nvk_window_close(void);
 
 #endif
