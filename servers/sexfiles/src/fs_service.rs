@@ -1109,6 +1109,23 @@ pub fn reply_later(caller: u32, word: u64) {
     }
 }
 pub fn replies_pending() -> bool { (unsafe { (*core::ptr::addr_of!(REPLIES)).iter().any(|r| r.0 != 0) }) || crate::recording_runtime::pending() }
+/// Said when the server has polled for half a minute with no request arriving, and then
+/// every minute: what it still owes, so a wait that never ends names its cause.
+pub fn spin_note(heard: bool) {
+    static mut SINCE: u64 = 0;
+    static mut SAID: u64 = 0;
+    let now = sex_pdx::get_ticks();
+    unsafe {
+        if heard || SINCE == 0 { SINCE = now; return; }
+        if now.saturating_sub(SINCE) < 30_000 || now.saturating_sub(SAID) < 60_000 { return; }
+        let replies = &*core::ptr::addr_of!(REPLIES);
+        let owed = replies.iter().filter(|r| r.0 != 0).count();
+        if owed == 0 && UNCOMMITTED == 0 { return; }
+        SAID = now;
+        sex_pdx::serial_record!("[files.spin] for_ms={} replies_owed={} first_to={} second_to={} writes={} deferred_empty={}",
+            now - SINCE, owed, replies[0].0, replies[1].0, UNCOMMITTED, crate::pdx::defer_empty());
+    }
+}
 pub fn poll_replies() {
     let replies = unsafe { &mut *core::ptr::addr_of_mut!(REPLIES) };
     // A caller's replies go in the order they were queued: once one waits, its later ones wait too.

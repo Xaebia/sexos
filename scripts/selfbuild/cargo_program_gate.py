@@ -66,7 +66,7 @@ QUIET = 900 if os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm" else 3600
 BUILD = ("run sexbuild run cargo build --offline --release --target x86_64-sex-std --manifest-path /sexos/Cargo.toml"
          + ("" if WHOLE else " -p selfhello -p selfasm"))
 ASM_PROGRAM = "/sexos/target/x86_64-sex-std/release/selfasm"
-ASM_EXPECTED = "selfasm: inline=42 global=7 args=3"
+ASM_EXPECTED = "selfasm: inline=42 global=7 parts=21 args=3"
 NAMED_PROGRAM = "/sexos/target/x86_64-sex-std/release/selfstd"
 NAMED_EXPECTED = "selfstd: runtime=named identity=true args=3 "
 EXPECTED = "selfhello: built=1 by=1 on=1 sexos=2 args=3 macros=macro42 array=4 find=Some(6) roundtrip=true"
@@ -77,19 +77,27 @@ def evidence(section: str) -> str:
     cloud session can read, so it carries the tools' output and the system's notes
     around the failure (window repaint lines left out)."""
     lines = section.splitlines()
-    tools = [entry for entry in lines if entry.startswith("[std.")]
+    tools = [entry for entry in lines if entry.startswith("[std.") and not entry.startswith("[std.watch")]
+    waits = [entry[:300] for entry in lines if entry.startswith("[std.watch")]
     noise = ("[spindle.view", "[shell.app.viewport]", "[spindle.fs", "[shell.spindle")
     system = [entry[:300] for entry in lines if not entry.startswith(noise)]
     # What an idle system keeps printing; a step that hangs ends in pages of it.
     idle = ("[sched.", "[scheduler.self_wait", "[silkbar.", "[clock.", "[ipc.xcore]", "[display.", "[sexinput.",
-            "[input.keyboard", "[lifecycle.focusref", "[browser.", "[spindle.")
+            "[input.keyboard", "[lifecycle.focusref", "[browser.", "[spindle.", "[sexdisplay.clock", "[std.watch",
+            "[sexfiles.defer.", "[scheduler.ownership]", "[views.switch]", "[shell.tile.", "[linen.", "[shell.desktop.state.")
     events = [entry for entry in system if not entry.startswith(idle)]
     # A run that started and never ended: every line that names it.
     stuck = stuck_runs(section)
     about = [entry[:300] for entry in lines if any(f"task={task} " in entry + " " for task in stuck[-3:])]
-    return "\n".join(["-- tool output (last 80) --", *tools[-80:], "-- serial (first 150 of this step) --",
+    marks = ("[files.spin]", "[files.fs.reply.lost]", "[sexfiles.defer.drop]", "[files.fs.group.lost]",
+             "[files.fs.commit.failed]", "[sexfiles.block.resend]", "[perf.noise.summary] name=scheduler.yield")
+    files = [entry[:300] for entry in lines if entry.startswith(marks)]
+    count = lambda mark: sum(entry.startswith(mark) for entry in lines)
+    files.append(f"requests Files set aside: {count('[sexfiles.defer.stash]')}, taken up again: {count('[sexfiles.defer.replay]')}")
+    return "\n".join(["-- what Files says of itself (last 40) --", *files[-40:], "-- tool output (last 80) --", *tools[-80:], "-- serial (first 150 of this step) --",
                       *system[:150], f"-- runs without an exit: {stuck[-3:]} (last 120 lines that name them) --",
-                      *about[-120:], "-- serial (last 250, idle lines left out) --", *events[-250:]])
+                      *about[-120:], "-- what the tools' threads wait for (last 200) --", *waits[-200:],
+                      "-- serial (last 250, idle lines left out) --", *events[-250:]])
 
 
 def stuck_runs(section: str) -> list[str]:
@@ -150,6 +158,7 @@ def probe(qmp, whole: str, section: str, programs: dict[str, Path]) -> str:
         return qmp.cmd("human-monitor-command", arguments) or ""
 
     seen: dict[tuple[str, str], int] = {}
+    blocks: dict[tuple[int, bool], int] = {}
     detail: list[str] = []
     samples = 150
     try:
@@ -161,6 +170,9 @@ def probe(qmp, whole: str, section: str, programs: dict[str, Path]) -> str:
                     rip, rsp = re.search(r"RIP=([0-9a-f]+)", body), re.search(r"RSP=([0-9a-f]+)", body)
                     if not rip or not rsp:
                         continue
+                    # Every core counts once per look, by 16 MiB block: which images ran.
+                    block = (int(rip[1], 16) >> 24, "HLT=1" in body)
+                    blocks[block] = blocks.get(block, 0) + 1
                     for task in watch:
                         where = place(task, int(rip[1], 16))
                         if where is None:
@@ -191,6 +203,13 @@ def probe(qmp, whole: str, section: str, programs: dict[str, Path]) -> str:
         hits = sorted(((n, where) for (t, where), n in seen.items() if t == task), reverse=True)
         lines.append(f"task={task}: on a core in {sum(n for n, _ in hits)} looks" + ("" if hits else " (it waits in the kernel)"))
         lines += [f"    {n:4d}  {where}" for n, where in hits[:12]]
+    # Where the cores were instead: a service that spins shows here, an idle machine too.
+    owners: dict[int, str] = {}
+    for task, (target, size, entry) in loaded.items():
+        owners.setdefault(entry >> 24, f"program target={target} task={task}" + (f" {by_size[size][0]}" if size in by_size else ""))
+    lines.append("cores by 16 MiB block of the instruction pointer (looks x cores):")
+    for (block, halted), n in sorted(blocks.items(), key=lambda item: -item[1])[:16]:
+        lines.append(f"    {n:4d}  {block << 24:#x}" + (" halted" if halted else "") + (f"  {owners[block]}" if block in owners else ""))
     return "\n".join(lines + detail)
 
 
@@ -284,8 +303,10 @@ def main() -> None:
                 section = text()[start:]
                 exited = done.search(section)
                 now = time.monotonic()
-                if said != section.count("[std."):
-                    said, since = section.count("[std."), now
+                # The tools' own notes on long waits (sex-std `watch`) are not progress.
+                spoken = section.count("[std.") - section.count("[std.watch")
+                if said != spoken:
+                    said, since = spoken, now
                 if now - began > timeout:
                     why = f"not done after {timeout} s"
                 elif now - since > QUIET:

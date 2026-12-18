@@ -636,7 +636,7 @@ jobs:
         if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm || true; fi
         export SEXOS_GATE_CORES=4
         if [ -w /dev/kvm ] && grep -qw pku /proc/cpuinfo; then
-          export SEXOS_GATE_ACCEL=kvm SEXOS_GATE_CPU=host
+          export SEXOS_GATE_ACCEL=kvm SEXOS_GATE_CPU=host SEXOS_GATE_WHOLE=1
         else
           echo "[selfbuild] no usable KVM with protection keys on this runner; emulating 4 cores"
         fi
