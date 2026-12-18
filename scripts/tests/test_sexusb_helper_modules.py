@@ -10,7 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / 'servers' / 'sexusb' / 'src'
-MODULES = ('eject_guard', 'ctap2_hid',)
+MODULES = ('eject_guard', 'ctap2_hid', 'media',)
 
 
 class SexusbHelperModules(unittest.TestCase):
