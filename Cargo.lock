@@ -10837,6 +10837,7 @@ dependencies = [
  "sex-std",
  "zebra",
  "zebra-cli",
+ "zebra-satin",
 ]
 
 [[package]]
@@ -15197,6 +15198,16 @@ version = "0.1.0"
 source = "git+https://github.com/xirtus/Zebra?rev=801095cc6a356c62d664d90403fccb1af9976935#801095cc6a356c62d664d90403fccb1af9976935"
 dependencies = [
  "zebra",
+]
+
+[[package]]
+name = "zebra-satin"
+version = "0.1.0"
+dependencies = [
+ "sex-bobbin",
+ "sex-satin",
+ "zebra",
+ "zebra-cli",
 ]
 
 [[package]]

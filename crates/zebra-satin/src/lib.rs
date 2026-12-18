@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Zebra's passes on the x17's RTX 3070: Satin (driver core) runs the Vulkan compute
-//! kernels of xirtus/zebra `kernels/vulkan`, compiled here by Bobbin, through an NVK v3
-//! session of `sexgpu-nv` (`sex_satin_v3`).
+//! Zebra's passes on an NVIDIA Ampere GPU: Satin (driver core) runs the Vulkan compute
+//! kernels of xirtus/zebra `kernels/vulkan`, compiled here by Bobbin. The [`Platform`]
+//! gives the queue and memory: on the x17's RTX 3070 an NVK v3 session of `sexgpu-nv`
+//! (`apps/zebra`), in the tests Satin's simulated GA104.
 //!
 //! Layout. Weights, norms, activations and the f16 KV cache live in VRAM; the CPU
 //! reaches only two small host regions: the device's own (code, root tables, QMDs,
@@ -17,15 +18,13 @@
 use std::sync::{Arc, Mutex};
 
 use sex_satin::device::{Buffer, Commands, Device, Pipeline};
-use sex_satin_v3::{Gpu, Queue, Region};
+use sex_satin::device::Queue;
 use zebra::model::{Accel, Ffn, Model};
 use zebra::ops::{Mat, RopeKind};
 use zebra::quant::GgmlType;
 use zebra_cli::GpuBackend;
 
 const PAGE: u64 = 4096;
-const STAGING_PAGES: u64 = 4096;
-const DEVICE_PAGES: u64 = 2 * 4096;
 /// Most positions a sequence holds (the KV cache is sized once, at load).
 const MAX_CTX: usize = 4096;
 /// Most tokens one `run` takes (they still go one pass each).
@@ -36,6 +35,39 @@ macro_rules! spv {
     ($n:literal) => {
         include_bytes!(concat!("../../../crates/sex-satin/tests/zebra/", $n, ".spv"))
     };
+}
+
+/// GPU memory: `va..va + bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub va: u64,
+    pub bytes: u64,
+}
+
+/// What a GPU gives the back end: one queue (CPU reads and writes reach its host
+/// memory) plus memory, all at fixed GPU addresses.
+pub trait Platform: Queue + Send + 'static {
+    /// `pages` of zeroed host memory the GPU reads and writes (and `Queue` reaches).
+    fn sysmem(&mut self, pages: u64) -> Result<Region, String>;
+    /// `pages` of device memory (only the GPU reaches it).
+    fn vram(&mut self, pages: u64) -> Result<Region, String>;
+    /// Pages of host memory for the device's own use (code, root tables, push words,
+    /// `x` in, logits out) and for staging uploads.
+    fn sizes(&self) -> (u64, u64) {
+        (2 * 4096, 4096)
+    }
+    /// A line for the log (the x17 records it).
+    fn log(&self, line: &str) {
+        eprintln!("{line}");
+    }
+    /// Milliseconds, for the load time.
+    fn now_ms(&self) -> u64 {
+        0
+    }
+    /// Memory pieces held (pins, VRAM allocations), for the log.
+    fn pieces(&self) -> usize {
+        0
+    }
 }
 
 struct Pipes {
@@ -126,8 +158,8 @@ struct St {
     shape: Shape,
 }
 
-struct Inner {
-    dev: Device<Queue>,
+struct Inner<P: Platform> {
+    dev: Device<P>,
     st: St,
     /// A sequence holds the KV cache.
     busy: bool,
@@ -135,7 +167,7 @@ struct Inner {
 
 // SAFETY: the raw pointers inside (ring and status pages of this program's own GPU
 // session) are only used under the backend's mutex.
-unsafe impl Send for Inner {}
+unsafe impl<P: Platform> Send for Inner<P> {}
 
 /// A bump allocator over one VRAM region.
 struct Vram {
@@ -164,14 +196,14 @@ fn groups(n: usize, per: usize) -> [u32; 3] {
     [n.div_ceil(per) as u32, 1, 1]
 }
 
-type Dev = Device<Queue>;
+
 
 impl St {
-    fn copy(&self, c: &mut Commands, dev: &mut Dev, dst: Buffer, src: Buffer, words: usize) -> Result<(), String> {
+    fn copy<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, dst: Buffer, src: Buffer, words: usize) -> Result<(), String> {
         c.dispatch(dev, &self.pipes.copy, &[&dst, &src], &[words as u32], groups(words, 256)).map_err(e("copy"))
     }
 
-    fn matvec(&self, c: &mut Commands, dev: &mut Dev, w: &Wt, x: &Buffer, y: &Buffer) -> Result<(), String> {
+    fn matvec<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, w: &Wt, x: &Buffer, y: &Buffer) -> Result<(), String> {
         let p = match w.ty {
             GgmlType::Q4_K => &self.pipes.q4k,
             GgmlType::Q6_K => &self.pipes.q6k,
@@ -180,18 +212,18 @@ impl St {
         c.dispatch(dev, p, &[&w.buf, x, y], &[w.cols, w.rows], groups(w.rows as usize, 4)).map_err(e("matvec"))
     }
 
-    fn norm(&self, c: &mut Commands, dev: &mut Dev, x: &Buffer, w: &Buffer, y: &Buffer, n: usize, vectors: usize) -> Result<(), String> {
+    fn norm<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, x: &Buffer, w: &Buffer, y: &Buffer, n: usize, vectors: usize) -> Result<(), String> {
         let push = [n as u32, self.shape.eps.to_bits()];
         c.dispatch(dev, &self.pipes.rms_norm, &[x, w, y], &push, [vectors as u32, 1, 1]).map_err(e("rms_norm"))
     }
 
-    fn add(&self, c: &mut Commands, dev: &mut Dev, y: &Buffer, x: &Buffer, n: usize) -> Result<(), String> {
+    fn add<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, y: &Buffer, x: &Buffer, n: usize) -> Result<(), String> {
         c.dispatch(dev, &self.pipes.add, &[y, x], &[n as u32], groups(n, 256)).map_err(e("add"))
     }
 
     /// Records one token's pass at `pos` (embedding already in `x_in`); with `logits`
     /// the output layer too, its result copied to `logits_out`.
-    fn record(&self, dev: &mut Dev, pos: usize, ctx: usize, logits: bool) -> Result<Commands, String> {
+    fn record<P: Platform>(&self, dev: &mut Device<P>, pos: usize, ctx: usize, logits: bool) -> Result<Commands, String> {
         let s = &self.shape;
         let a = &self.acts;
         let (hd, kvd) = (s.head_dim, s.kvd());
@@ -246,7 +278,7 @@ impl St {
     }
 }
 
-impl Inner {
+impl<P: Platform> Inner<P> {
     fn pass(&mut self, pos: usize, ctx: usize, x: &[f32], out: Option<&mut [f32]>) -> Result<(), String> {
         let bits: Vec<u32> = x.iter().map(|v| v.to_bits()).collect();
         let Inner { dev, st, .. } = self;
@@ -280,9 +312,9 @@ impl Inner {
             let src = Buffer { va: cache.va + ((first + done) * 2) as u64, bytes: (take * 2) as u64 };
             let dst = Buffer { va: staging.va, bytes: (take * 2) as u64 };
             self.copy_one(dst, src, take.div_ceil(2))?;
-            let p = staging.cpu as *const u16;
-            // SAFETY: the staging region holds at least `take` halves, written above.
-            out.extend((0..take).map(|i| unsafe { p.add(i).read_volatile() }));
+            let mut w = vec![0u32; take.div_ceil(2)];
+            self.dev.queue.read(staging.va, &mut w);
+            out.extend(w.iter().flat_map(|w| [*w as u16, (*w >> 16) as u16]).take(take));
             done += take;
         }
         Ok(())
@@ -293,11 +325,9 @@ impl Inner {
         let mut done = 0;
         while done < h.len() {
             let take = (h.len() - done).min(staging.bytes as usize / 2);
-            let p = staging.cpu as *mut u16;
-            for (i, v) in h[done..done + take].iter().enumerate() {
-                // SAFETY: inside the staging region.
-                unsafe { p.add(i).write_volatile(*v) };
-            }
+            let part = &h[done..done + take];
+            let w: Vec<u32> = part.chunks(2).map(|c| c[0] as u32 | (c.get(1).copied().unwrap_or(0) as u32) << 16).collect();
+            self.dev.queue.write(staging.va, &w);
             let dst = Buffer { va: cache.va + ((first + done) * 2) as u64, bytes: (take * 2) as u64 };
             let src = Buffer { va: staging.va, bytes: (take * 2) as u64 };
             self.copy_one(dst, src, take.div_ceil(2))?;
@@ -320,7 +350,7 @@ struct Loader<'p> {
 }
 
 impl Loader<'_> {
-    fn flush(&mut self, dev: &mut Dev) -> Result<(), String> {
+    fn flush<P: Platform>(&mut self, dev: &mut Device<P>) -> Result<(), String> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -334,7 +364,7 @@ impl Loader<'_> {
         Ok(())
     }
 
-    fn upload(&mut self, dev: &mut Dev, dst: Buffer, bytes: &[u8]) -> Result<(), String> {
+    fn upload<P: Platform>(&mut self, dev: &mut Device<P>, dst: Buffer, bytes: &[u8]) -> Result<(), String> {
         let mut done = 0usize;
         while done < bytes.len() {
             let room = (self.staging.bytes - self.staged) as usize;
@@ -343,11 +373,16 @@ impl Loader<'_> {
                 continue;
             }
             let take = (bytes.len() - done).min(room & !3);
-            // SAFETY: inside the staging region, past what queued copies still read.
-            unsafe {
-                core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), (self.staging.cpu + self.staged) as *mut u8, take);
-            }
             let words = take.div_ceil(4);
+            let w: Vec<u32> = bytes[done..done + take]
+                .chunks(4)
+                .map(|c| {
+                    let mut b = [0u8; 4];
+                    b[..c.len()].copy_from_slice(c);
+                    u32::from_le_bytes(b)
+                })
+                .collect();
+            dev.queue.write(self.staging.va + self.staged, &w);
             let s = Buffer { va: self.staging.va + self.staged, bytes: (words * 4) as u64 };
             let d = Buffer { va: dst.va + done as u64, bytes: (words * 4) as u64 };
             self.pending.push((d, s, words));
@@ -357,7 +392,7 @@ impl Loader<'_> {
         Ok(())
     }
 
-    fn wt(&mut self, dev: &mut Dev, w: &Mat<'_>) -> Result<Wt, String> {
+    fn wt<P: Platform>(&mut self, dev: &mut Device<P>, w: &Mat<'_>) -> Result<Wt, String> {
         let buf = match self.placed.iter().find(|(p, _)| *p == w.data.as_ptr()) {
             Some(&(_, b)) => b,
             None => {
@@ -371,21 +406,21 @@ impl Loader<'_> {
         Ok(Wt { buf, ty: w.ty, cols: w.cols as u32, rows: w.rows as u32 })
     }
 
-    fn vec(&mut self, dev: &mut Dev, v: &[f32]) -> Result<Buffer, String> {
+    fn vec<P: Platform>(&mut self, dev: &mut Device<P>, v: &[f32]) -> Result<Buffer, String> {
         let b = self.vram.take(v.len() * 4)?;
         let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
         self.upload(dev, b, &bytes)?;
         Ok(b)
     }
 
-    fn opt(&mut self, dev: &mut Dev, v: &Option<Vec<f32>>) -> Result<Option<Buffer>, String> {
+    fn opt<P: Platform>(&mut self, dev: &mut Device<P>, v: &Option<Vec<f32>>) -> Result<Option<Buffer>, String> {
         v.as_deref().map(|v| self.vec(dev, v)).transpose()
     }
 }
 
 /// The model on the RTX.
-pub struct SatinModel {
-    inner: Arc<Mutex<Inner>>,
+pub struct SatinModel<P: Platform> {
+    inner: Arc<Mutex<Inner<P>>>,
     weight_bytes: usize,
     ctx: usize,
 }
@@ -397,8 +432,10 @@ fn kind(m: &Mat<'_>) -> Result<(), String> {
     }
 }
 
-impl SatinModel {
-    pub fn new(m: &Model<'_>) -> Result<Arc<dyn GpuBackend>, String> {
+impl<P: Platform> SatinModel<P> {
+    /// Puts `m` on the GPU `platform` reaches: compiles the kernels, uploads the
+    /// weights, and sizes the KV cache for up to `MAX_CTX` positions.
+    pub fn new(m: &Model<'_>, mut platform: P) -> Result<Arc<dyn GpuBackend>, String> {
         let c = &m.cfg;
         if c.residual_scale != 1.0 || c.logit_scale != 1.0 {
             return Err("scaled residuals or logits are not on the GPU yet".into());
@@ -427,10 +464,10 @@ impl SatinModel {
             scale: c.attn_scale,
         };
         let ctx = c.ctx_train.clamp(16, MAX_CTX);
-        let t0 = sex_pdx::get_ticks();
-        let mut gpu = Gpu::open().map_err(e("open"))?;
-        let device = gpu.sysmem(DEVICE_PAGES).map_err(e("device memory"))?;
-        let staging = gpu.sysmem(STAGING_PAGES).map_err(e("staging"))?;
+        let t0 = platform.now_ms();
+        let (device_pages, staging_pages) = platform.sizes();
+        let device = platform.sysmem(device_pages).map_err(e("device memory"))?;
+        let staging = platform.sysmem(staging_pages).map_err(e("staging"))?;
         // The VRAM plan: weights (deduplicated: a tied output is the embedding), norms,
         // activations, the KV cache.
         let wbytes: u64 = {
@@ -452,7 +489,7 @@ impl SatinModel {
             + floats(c.dim) + floats(c.rope_dim / 2 + 1);
         let kv = 2 * ((c.layers * ctx * kvd * 2) as u64 + 255);
         let total = wbytes + small + kv + (1 << 20);
-        let region = gpu.vram(total.div_ceil(PAGE)).map_err(e("VRAM"))?;
+        let region = platform.vram(total.div_ceil(PAGE)).map_err(e("VRAM"))?;
         let vram = Vram { region, used: 0 };
         let setup = sex_satin::push::ComputeSetup {
             local_memory: device.va + device.bytes - 0x10000,
@@ -460,8 +497,8 @@ impl SatinModel {
             local_per_tpc: 0,
             max_sm_count: MAX_SM_COUNT,
         };
-        let mut dev = Device::new(Queue(gpu), device.va, device.bytes - 0x10000, setup).map_err(e("device"))?;
-        let pipe = |dev: &mut Device<Queue>, name: &str, b: &[u8]| -> Result<Pipeline, String> {
+        let mut dev = Device::new(platform, device.va, device.bytes - 0x10000, setup).map_err(e("device"))?;
+        let pipe = |dev: &mut Device<P>, name: &str, b: &[u8]| -> Result<Pipeline, String> {
             let w = sex_bobbin::spirv::words_from_bytes(b).ok_or_else(|| format!("{name}: SPIR-V"))?;
             dev.create_pipeline(&w).map_err(|x| format!("{name}: {x:?}"))
         };
@@ -523,20 +560,18 @@ impl SatinModel {
         };
         let (weight_bytes, vram_used) = (ld.weight_bytes, ld.vram.used);
         drop(ld);
-        let pieces = dev.queue.0.pieces();
-        eprintln!(
+        let line = format!(
             "[zebra.gpu] loaded layers={} weights_mib={} vram_mib={} pieces={} ctx={} ms={}",
-            c.layers, weight_bytes >> 20, vram_used >> 20, pieces, ctx, sex_pdx::get_ticks().saturating_sub(t0)
+            c.layers, weight_bytes >> 20, vram_used >> 20, dev.queue.pieces(), ctx, dev.queue.now_ms().saturating_sub(t0)
         );
-        sex_pdx::serial_record!("[zebra.gpu] loaded layers={} weights_mib={} vram_mib={} pieces={} ctx={} ms={}",
-            c.layers, weight_bytes >> 20, vram_used >> 20, pieces, ctx, sex_pdx::get_ticks().saturating_sub(t0));
+        dev.queue.log(&line);
         let st = St { pipes, staging, layers, out_norm, output, freqs, acts, shape };
         let inner = Inner { dev, st, busy: false };
         Ok(Arc::new(SatinModel { weight_bytes, inner: Arc::new(Mutex::new(inner)), ctx }))
     }
 }
 
-impl GpuBackend for SatinModel {
+impl<P: Platform> GpuBackend for SatinModel<P> {
     fn device(&self) -> String {
         "RTX 3070 (Satin, Bobbin)".into()
     }
@@ -552,18 +587,18 @@ impl GpuBackend for SatinModel {
             return Err("the GPU's one sequence is in use".into());
         }
         g.busy = true;
-        Ok(Box::new(SatinSeq { inner: self.inner.clone(), ctx: self.ctx }))
+        Ok(Box::new(SatinSeq::<P> { inner: self.inner.clone(), ctx: self.ctx }))
     }
 }
 
 /// A sequence on the RTX: the one KV cache (sized for the load's context).
-pub struct SatinSeq {
-    inner: Arc<Mutex<Inner>>,
+pub struct SatinSeq<P: Platform> {
+    inner: Arc<Mutex<Inner<P>>>,
     /// Positions per layer in the cache (its row pitch).
     ctx: usize,
 }
 
-impl Drop for SatinSeq {
+impl<P: Platform> Drop for SatinSeq<P> {
     fn drop(&mut self) {
         if let Ok(mut g) = self.inner.lock() {
             g.busy = false;
@@ -571,13 +606,12 @@ impl Drop for SatinSeq {
     }
 }
 
-fn fatal(what: &str, why: String) -> ! {
-    eprintln!("[zebra.gpu] {what} failed: {why}");
-    sex_pdx::serial_record!("[zebra.gpu] fail step={} why={}", what, why);
+fn fatal<P: Platform>(g: &Inner<P>, what: &str, why: String) -> ! {
+    g.dev.queue.log(&format!("[zebra.gpu] fail step={what} why={why}"));
     std::process::exit(3)
 }
 
-impl Accel for SatinSeq {
+impl<P: Platform> Accel for SatinSeq<P> {
     fn run(&mut self, pos: usize, x: &[f32], mut all: Option<&mut [f32]>, mut last: Option<&mut [f32]>) {
         let mut g = self.inner.lock().unwrap();
         let (dim, vocab) = (g.st.shape.dim, g.st.shape.vocab);
@@ -599,7 +633,7 @@ impl Accel for SatinSeq {
                 g.pass(pos + i, self.ctx, &x[i * dim..(i + 1) * dim], None)
             };
             if let Err(why) = r {
-                fatal("pass", why);
+                fatal(&g, "pass", why);
             }
             if let Some(o) = out {
                 o.copy_from_slice(&tmp);
@@ -643,7 +677,7 @@ impl Accel for SatinSeq {
         let (kc, vc) = (g.st.acts.kc, g.st.acts.vc);
         let first = l * self.ctx * kvd;
         if let Err(why) = g.read_halves(kc, first, n * kvd, k).and_then(|_| g.read_halves(vc, first, n * kvd, v)) {
-            fatal("kv_save", why);
+            fatal(&g, "kv_save", why);
         }
     }
 
@@ -653,7 +687,7 @@ impl Accel for SatinSeq {
         let (kc, vc) = (g.st.acts.kc, g.st.acts.vc);
         let first = l * self.ctx * kvd;
         if let Err(why) = g.write_halves(kc, first, &k[..n * kvd]).and_then(|_| g.write_halves(vc, first, &v[..n * kvd])) {
-            fatal("kv_restore", why);
+            fatal(&g, "kv_restore", why);
         }
     }
 }
