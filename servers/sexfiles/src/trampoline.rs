@@ -405,7 +405,7 @@ fn document_caller_live(caller:u32)->bool {
     const _:()=assert!(sex_pdx::app_catalog::DOCUMENT_COUNT<=64);
     let Some(i)=sex_pdx::app_catalog::by_target(caller).filter(|i|i.app!=sex_pdx::app_catalog::App::Spindle&&i.app!=sex_pdx::app_catalog::App::Program)else{return false};
     let Some(index)=sex_pdx::app_catalog::DOCUMENT_TARGETS.iter().position(|target|*target==caller)else{return false};
-    let(slot,surface)=(i.lifecycle_slot,i.surface);
+    let(slot,surface)=(sex_pdx::program_rows::holder_slot(sex_pdx::program_pool::Holder::Files, i),i.surface);
     let Ok(c)=sex_pdx::app_lifecycle::catalog(slot)else{return false};
     let browser=i.app==sex_pdx::app_catalog::App::Browser;
     if !c.is_subject(caller,surface,3)||(browser&&c.task_id!=i.target){return false}

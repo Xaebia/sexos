@@ -11,4 +11,5 @@ extern crate alloc;
 
 pub mod app_catalog_state;
 pub mod app_resource_state;
+pub mod program_pool;
 pub mod record_pool;

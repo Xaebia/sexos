@@ -32,7 +32,8 @@ fn slots_and_regions_do_not_collide_with_bells_others() {
         sex_pdx::usb_audio::SLOT, sex_pdx::bt_audio::SLOT, sex_pdx::virtio::SLOT_SOUND,
         sex_pdx::SLOT_DMA_REGION, sex_pdx::paging::SLOT_DEMAND_REGION, sex_pdx::SLOT_SEXT, sex_pdx::SLOT_SHELL,
     ];
-    let rings = sex_pdx::sound_ring::bell_slot(0)..=sex_pdx::sound_ring::bell_slot(sex_pdx::app_catalog::INCARNATIONS.len());
+    // Bell's whole program pool band (lifecycle and ring slots of every row).
+    let rings = sex_pdx::program_pool::Holder::Bell.base() as u64..sex_pdx::program_pool::Holder::Bell.end() as u64;
     let extra = sex_pdx::device::EXTRA_SLOT_BASE..sex_pdx::device::EXTRA_SLOT_BASE + sex_pdx::device::EXTRA_SLOTS;
     for s in slots {
         assert!(s <= 1024 && !bell.contains(&s) && !rings.contains(&s) && !extra.contains(&s), "slot {s}");

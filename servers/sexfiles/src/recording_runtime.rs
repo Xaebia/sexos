@@ -155,7 +155,7 @@ fn target(task: u32) -> Check {
     let Some(row) = sex_pdx::app_catalog::by_target(wire::TARGET) else {
         return Check::Invalid;
     };
-    let catalog = match life::catalog(row.lifecycle_slot) {
+    let catalog = match life::catalog(sex_pdx::program_rows::holder_slot(sex_pdx::program_pool::Holder::Files, row)) {
         Ok(c) => c,
         Err(life::RETRY) => return Check::Wait,
         Err(_) => return Check::Invalid,
@@ -165,7 +165,7 @@ fn target(task: u32) -> Check {
     {
         return Check::Invalid;
     }
-    match life::info(row.lifecycle_slot) {
+    match life::info(sex_pdx::program_rows::holder_slot(sex_pdx::program_pool::Holder::Files, row)) {
         Err(life::LIVE) => Check::Live,
         Err(life::RETRY) => Check::Wait,
         _ => Check::Invalid,
