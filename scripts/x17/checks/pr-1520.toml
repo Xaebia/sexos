@@ -1,0 +1,23 @@
+# PR 1520: sexinput, sexusb and sexbell take PKU key 6 (key 4 stays with sexacpi, cufflinks, saddle, sexuvc).
+# Input, USB and sound must work as before; no PKU faults.
+name = "pr-1520"
+about = "Core Senses on key 6: keyboard, touchpad, USB and sound work, no PKU faults or crashes"
+proof = "P3"
+
+[[step]]
+send = "status"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '(?i)pkey fault', '(?i)protection key']
+
+[[step]]
+send = "beep 880 200 50"
+wait = 4
+expect = ['\[bell\.sound\.tone\] caller_pd=\d+ hz=880 ms=200 volume=50 queued=1 card=1']
+
+[[step]]
+shot = "pr-1520-desktop.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexinput', 'sexusb', 'sexbell', 'cufflinks', 'sexacpi']
