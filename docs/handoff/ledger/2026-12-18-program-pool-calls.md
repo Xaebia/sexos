@@ -24,5 +24,5 @@ The Shell can now ask the kernel for a free program row instead of walking rows 
   two folds of repeated code in `app_resources.rs` (`map_image`, `due`). The exit and
   rebirth notices behave as before.
 
-Not changed: the Shell still picks rows itself until its side calls `OPEN`; BOOT rows are
+The Shell (program pool slice 1) already calls `open()` and falls back to its own scan only when the kernel does not serve it, so every launch now goes through `OPEN`. BOOT rows are
 still made in init.
