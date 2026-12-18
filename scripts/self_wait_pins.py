@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', 'a809a59abf7832c5e7be9c387a540d385cb18daca765af36f0f3db08b527936f'),  # MW3 Lane 5: restricted power::RAPL against PLATYPUS (PROFILE full, FIRMWARE idle-only, SENSE/REQUEST denied), 2026-12-18
+
     ('timed', 'servers/sexnet/src/main.rs', 'ac4387325cca2d482fa910350afb0f1b2f8b13f15acdb0fabcb4f413a46ccb93'),  # MW3 Lane 5 + #1514 program pool merge: timed wait invariant unchanged (OP_DEVICE_SLEEP D3HOT|PME_WAKE + program pool routes), 2026-12-18
 
     ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', '786315ee065a94018a753b2ba1564f192b0f4271a9baad6363444af1bd5ca061'),  # MW3 Lane 5: added DEFAULT_SLEEP_TIERS const in crates/sex-pdx/src/power.rs; power state contract preserved, 2026-12-18

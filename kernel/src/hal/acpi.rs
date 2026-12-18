@@ -658,12 +658,15 @@ fn is_amd_cpu() -> bool {
     l0.ebx == u32::from_le_bytes(*b"Auth") && l0.edx == u32::from_le_bytes(*b"enti") && l0.ecx == u32::from_le_bytes(*b"cAMD")
 }
 
+fn rapl_idle_only() -> [u64; 5] {
+    let idle_secs = crate::apic::sync_ticks().saturating_sub(LAST_INPUT_TICK.load(Ordering::Relaxed)) / 1000;
+    let clamped = if PL1_CLAMPED.load(Ordering::Relaxed) { w::RAPL_PL1_CLAMPED } else { 0 };
+    [w::OK, 0, 0, 0, clamped | ((idle_secs.min(0xFFFF_FFFF)) << 16)]
+}
 /// Reads Intel RAPL (`0x606, 0x611, 0x639, 0x641, 0x619`) or AMD RAPL (`0xC001_0299..029B`).
 pub fn rapl_read(log_line: bool) -> [u64; 5] {
     let now = crate::apic::sync_ticks();
-    let idle_secs = now.saturating_sub(LAST_INPUT_TICK.load(Ordering::Relaxed)) / 1000;
-    let clamped = if PL1_CLAMPED.load(Ordering::Relaxed) { w::RAPL_PL1_CLAMPED } else { 0 };
-    let mut flags = clamped | ((idle_secs.min(0xFFFF_FFFF)) << 16);
+    let mut flags = rapl_idle_only()[4];
     let (mut pkg_uj, mut pp0_uj, mut pp1_uj, mut dram_uj) = (0u64, 0u64, 0u64, 0u64);
     let hypervisor = cpuid(1, 0).ecx & (1 << 31) != 0;
     if !hypervisor && is_intel_cpu() {
@@ -1136,7 +1139,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             [w::OK, 0, 0, 0, 0]
         }
         w::SENSORS if has(w::SENSE) || has(w::REQUEST) => read_sensors(has(w::REQUEST)),
-        w::RAPL if has(w::SENSE) || has(w::FIRMWARE) || has(w::REQUEST) => rapl_read(false),
+        w::RAPL => match w::rapl_access(grant.rights) { w::RaplAccess::Full => rapl_read(false), w::RaplAccess::IdleOnly => rapl_idle_only(), w::RaplAccess::Denied => denied },
         w::CONTROL if has(w::REQUEST) || (has(w::PROFILE) && matches!(arg & 0xFF, w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE)) => control(pd.id, arg),
         w::FW_SLEEP_COMMIT if has(w::FIRMWARE) => sleep_commit(arg, arg2, arg3),
         w::FW_S3_TYP if has(w::FIRMWARE) => {
@@ -1158,7 +1161,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             sensors_reported([arg, arg2, arg3]);
             [w::OK, 0, 0, 0, 0]
         }
-        w::OFF | w::RESTART | w::READY | w::SENSORS | w::CONTROL | w::RAPL => denied,
+        w::OFF | w::RESTART | w::READY | w::SENSORS | w::CONTROL => denied,
         w::FW_TABLE | w::FW_IO | w::FW_MEM | w::FW_PCI | w::FW_INVENTORY | w::FW_IDLE | w::FW_SENSORS | w::FW_DGPU | w::FW_CONTROL | w::FW_HOTPLUG | w::FW_SLEEP_COMMIT | w::FW_S3_TYP => denied,
         _ => [w::INVALID, 0, 0, 0, 0],
     }

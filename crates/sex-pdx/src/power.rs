@@ -35,6 +35,8 @@ pub const SENSORS: u64 = 5;
 /// `CONTROL`: arg = `control_word(CTL_*, value)`. `REQUEST` right.
 pub const CONTROL: u64 = 6;
 /// `RAPL`: reads Intel/AMD package/domain RAPL energy & power telemetry + idle secs.
+/// Restricted against PLATYPUS (CVE-2020-8694): full telemetry requires `PROFILE`;
+/// `FIRMWARE` receives `idle_secs` and `RAPL_PL1_CLAMPED` only; `SENSE`/`REQUEST` are denied.
 /// Reply: `[OK, pkg_mw | (pp0_mw << 32), pp1_mw | (dram_mw << 32), pkg_uj, flags | (idle_secs << 16)]`.
 pub const RAPL: u64 = 8;
 pub const RAPL_INTEL: u64 = 1 << 0;
@@ -158,6 +160,15 @@ pub const PROFILE: u8 = 16;
 /// May ask for a `RESTART` only (Files still flushes first): Spindle's `restart`, so an
 /// update applied over the tether can be tried without someone at the machine.
 pub const RESTART_ONLY: u8 = 32;
+
+/// Access tier for `RAPL` (PLATYPUS / CVE-2020-8694 mitigation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaplAccess { Denied, IdleOnly, Full }
+pub const fn rapl_access(rights: u8) -> RaplAccess {
+    if rights & PROFILE != 0 { RaplAccess::Full }
+    else if rights & FIRMWARE != 0 { RaplAccess::IdleOnly }
+    else { RaplAccess::Denied }
+}
 
 /// The message the kernel sends Files (as an IPC call from pd 0) before power changes.
 /// arg0 is the op (`OFF` or `RESTART`). The ACPI service gets it too, and runs `\_PTS`.
@@ -543,5 +554,17 @@ mod tests {
         assert_eq!(Sensors::decode(Sensors::default().encode()), Ok(Sensors::default()));
         let i = Info { flags: CAN_OFF | CAN_RESTART, idle_state: 3, idle_latency_us: 80, batteries: 1, lids: 1, thermal_zones: 2, i2c_hid: 1 };
         assert_eq!(Info::decode(i.encode()), Ok(i));
+    }
+    #[test]
+    fn rapl_access_blocks_sense_and_request_platypus() {
+        assert_eq!(rapl_access(PROFILE), RaplAccess::Full);
+        assert_eq!(rapl_access(SENSE | PROFILE | RESTART_ONLY), RaplAccess::Full);
+        assert_eq!(rapl_access(FIRMWARE), RaplAccess::IdleOnly);
+        assert_eq!(rapl_access(SENSE), RaplAccess::Denied);
+        assert_eq!(rapl_access(REQUEST | SENSE), RaplAccess::Denied);
+        assert_eq!(rapl_access(REQUEST), RaplAccess::Denied);
+        assert_eq!(rapl_access(FLUSH), RaplAccess::Denied);
+        assert_eq!(rapl_access(RESTART_ONLY), RaplAccess::Denied);
+        assert_eq!(rapl_access(0), RaplAccess::Denied);
     }
 }
