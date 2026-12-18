@@ -83,7 +83,7 @@ def main():
   g['wait'](rf'\[pdf\.page\] page=1 pages={PAGES} ',s,600)
   q.key('o');time.sleep(.3)
   # Thumbnails: the strip renders the pages that fit it.
-  thumbs=press('t',r'\[pdf\.thumbs\] rendered=(\d+) cached=(\d+) first=1\n',600)
+  thumbs=press('t',r'\[pdf\.thumbs\] rendered=(\d+) cached=(\d+) first=1(?: ms=\d+)?\n',600)
   assert int(thumbs[1])>=2,thumbs[0]
   time.sleep(.5);q.cmd('screendump',{'filename':str(a.out/'pdf-thumbs.ppm')})
   q.key('t');time.sleep(.3)

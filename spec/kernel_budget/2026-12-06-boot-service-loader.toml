@@ -1,0 +1,2 @@
+change = -250
+reason = "Lowered. BOOT services load through sex_pdx::program_image (parse, fill) like programs, records and replaced services; the hand-written fourth ELF loader and the second header parse in capture_boot_image are gone. About 270 lines leave the kernel."

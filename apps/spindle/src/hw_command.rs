@@ -293,14 +293,19 @@ pub fn boot_word(word: &[u8]) -> bool {
 
 /// Whether `hw record` is on (the main loop then keeps its clock running).
 pub fn recording() -> bool { unsafe { (*core::ptr::addr_of!(RECORDING)).on } }
+/// Ticks until the next `hw record` write is due, or `None` when not recording.
+pub fn next_wait_ms(now: u64) -> Option<u64> {
+    let r = unsafe { &*core::ptr::addr_of!(RECORDING) };
+    if !r.on { return None; }
+    Some(r.next_at.saturating_sub(now).clamp(1, 64))
+}
 
 /// From the main loop: writes the next recorded copy when one is due. `files_free`: no
 /// other command (session save, capture, download, update, package, recording) holds the
 /// Files region, whose path and data a copy would overwrite.
-pub fn tick(sb: &mut crate::Scrollback, files_free: bool) -> bool {
+pub fn tick(sb: &mut crate::Scrollback, files_free: bool, now: u64) -> bool {
     let r = unsafe { &mut *core::ptr::addr_of_mut!(RECORDING) };
     if !r.on || !files_free || unsafe { crate::fs_commands::FS.busy() } { return false; }
-    let now = sex_pdx::get_ticks();
     if now < r.next_at { return false; }
     r.next_at = now + RECORD_EVERY_MS;
     let mut path = [0u8; 512];
