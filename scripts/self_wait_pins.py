@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '6d860e8e5571aa7d2df946a69701e0d1c1213b56cfbce339ac0c9d835ae4b567'),  # exit custody built with Net's own lifecycle slot list; no wait added or changed, 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', 'fec3f8dd6c42115ef7c3f1d8c7847f511ed824e3d7f5f340fcb3fd7db71a98e7'),  # init grants each holder's lifecycle capability at the pool map's slot for program rows; same grant data, no observer path changed, 2026-12-18
 
     ('observer', 'crates/sex-pdx/src/web.rs', 'd78da4ae8ba5ffddb25707bf435c8213a59347386af8c07a5344c5ba24476c24'),  # provider_slot maps program rows to pool slots; pure arithmetic, no waits, 2026-12-18
