@@ -648,7 +648,9 @@ impl Gpu {
                     assert!(bit(72) && bit(78), "HADD2.F32 fields");
                     let x = reg(&r, f(32, 8));
                     let h = if sw == 3 { x >> 16 } else { x & 0xffff };
-                    set(&mut r, d, half_bits_to_f32(h as u16).to_bits());
+                    // A NaN comes out as NVIDIA's canonical 0x7fffffff, payload dropped (RTX, x17 v510).
+                    let v = half_bits_to_f32(h as u16);
+                    set(&mut r, d, if v.is_nan() { 0x7fff_ffff } else { v.to_bits() });
                 }
                 (_, 0x245) => {
                     // I2FP.F32.U32 / .S32, round to nearest.
@@ -1342,7 +1344,8 @@ fn half_bits_to_f32(h: u16) -> f32 {
             return if sign != 0 { -v } else { v };
         }
         (31, 0) => sign | 0x7f80_0000,
-        (31, m) => sign | 0x7f80_0000 | (m << 13),
+        // Any NaN: NVIDIA's canonical 0x7fffffff, as HADD2.F32 gives it (x17 v510).
+        (31, _) => 0x7fff_ffff,
         (e, m) => sign | ((e + 112) << 23) | (m << 13),
     };
     f32::from_bits(bits)
