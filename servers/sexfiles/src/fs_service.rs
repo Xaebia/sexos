@@ -881,7 +881,10 @@ fn bring_up() -> State {
     } else { bring_up_on(sectors) };
     // No SexOS filesystem here (a Windows RAID volume, say): its own volumes, read only.
     if matches!(state, State::Absent) && sectors >= DEVICE_MIN_SECTORS { crate::volumes::attach_device(sectors); }
-    if matches!(state, State::Ready(_)) { crate::organize::mounted(); } else { crate::organize::unmounted(); }
+    if matches!(state, State::Ready(_)) {
+        crate::organize::mounted();
+        crate::program_store::push_choke_firewall();
+    } else { crate::organize::unmounted(); }
     crate::updater::disk_readable(matches!(state, State::Ready(_)));
     state
 }
@@ -1092,6 +1095,7 @@ pub fn status(e: Error) -> u8 {
         Error::Io | Error::Poisoned => w::IO, Error::Corrupt => w::CORRUPT, Error::NoSpace => w::NO_SPACE, Error::NotFound => w::NOT_FOUND,
         Error::Exists => w::EXISTS, Error::NotDir => w::NOT_DIR, Error::IsDir => w::IS_DIR, Error::NotEmpty => w::NOT_EMPTY,
         Error::Name | Error::TooBig => w::NAME, Error::Unformatted | Error::TooNew => w::UNAVAILABLE, Error::Stale => w::STALE,
+        Error::PermissionDenied => w::DENIED,
     }
 }
 /// A client's reply slot may hold another service's answer, so ours waits its turn.
@@ -1399,6 +1403,9 @@ pub fn bind(target: u32, task: u32) {
         }
     }
     if let Some(b) = &bindings[index] { remember_binding(index, b); }
+    if let Some(prog) = root[..len].strip_prefix(sex_pdx::program_store::DATA) {
+        crate::program_store::push_program_net_policy(target, prog);
+    }
     crate::console_relay::bound(launcher, index, target, task);
     unsafe { (*core::ptr::addr_of_mut!(PICKS))[index] = None; }
     sex_pdx::serial_record!("[files.program.bound] target={} task={} root={}", target, task, core::str::from_utf8(&root[..len]).unwrap_or("?"));
@@ -2179,6 +2186,22 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     }
     // Its sealed file changes only through it.
     if !read_only && (path == sex_pdx::home_lock::IMAGE || rename_halves.is_some_and(|(_, b)| b == sex_pdx::home_lock::IMAGE)) { return w::reply(r.seq, w::DENIED, 0); }
+    // Security policy files (`/system/choke/*`, `/system/collar/*`, `/system/app-permissions.cfg`)
+    // may only be mutated by Settings (`tatami`) or Spindle (`@/`).
+    if !read_only {
+        let target_path = rename_halves.map_or(path, |(_, b)| b);
+        let is_sec_file = target_path == b"/system/choke/rules"
+            || target_path == b"/system/collar/grants"
+            || target_path == b"/system/collar/rules"
+            || target_path == b"/system/collar/diary"
+            || target_path == sex_pdx::app_permissions::CONFIG_PATH;
+        if is_sec_file
+            && program.is_some()
+            && program_name(caller, sex_pdx::app_permissions::is_security_file_writer) != Some(true)
+        {
+            return w::reply(r.seq, w::DENIED, 0);
+        }
+    }
     // A mounted image changes only through its volume.
     if matches!(r.kind, w::WRITE | w::TRUNCATE | w::REMOVE) && fs.open(path).is_ok_and(|st| crate::volumes::busy(st.id)) {
         return w::reply(r.seq, w::DENIED, 0);
@@ -2208,7 +2231,15 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
                 if publish && fs.has_changes() { return w::reply(r.seq, w::IO, 0); }
             }
             if r.kind == w::SYNC { unsafe { UNCOMMITTED = 0; } }
-            if !read_only { crate::organize::after(fs, r.kind, path); }
+            if !read_only {
+                crate::organize::after(fs, r.kind, path);
+                let written_path = rename_halves.map_or(path, |(_, b)| b);
+                if written_path == b"/system/choke/rules" && (!grouped || r.kind == w::RENAME) {
+                    crate::program_store::push_choke_firewall();
+                } else if written_path == sex_pdx::app_permissions::CONFIG_PATH && (!grouped || r.kind == w::RENAME) {
+                    push_all_bound_net_policies();
+                }
+            }
             w::reply(r.seq, w::OK, value)
         }
         Err(e) => {
@@ -2722,6 +2753,18 @@ pub fn program_name<R>(caller: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     let b = unsafe { (*core::ptr::addr_of!(BINDINGS))[program_index(caller)?] }?;
     (program_live(caller, b.task) && b.system).then_some(())?;
     b.root[..b.len].strip_prefix(sex_pdx::program_store::DATA).map(f)
+}
+
+pub fn push_all_bound_net_policies() {
+    let bindings = unsafe { &*core::ptr::addr_of!(BINDINGS) };
+    let rows = sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i| i.app == sex_pdx::app_catalog::App::Program);
+    for (k, row) in rows.enumerate() {
+        if let Some(b) = bindings.get(k).and_then(|b| b.as_ref()) {
+            if let Some(prog) = b.root[..b.len].strip_prefix(sex_pdx::program_store::DATA) {
+                crate::program_store::push_program_net_policy(row.target, prog);
+            }
+        }
+    }
 }
 /// Files' own small files (settings): read whole, at most `out.len()` bytes.
 pub fn read_own(path: &[u8], out: &mut [u8]) -> Option<usize> {

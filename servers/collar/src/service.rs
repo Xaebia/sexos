@@ -157,6 +157,19 @@ pub struct CollarService<D: DiarySink> {
     grant_guard: GrantGuard,
 }
 
+/// Pure caller authorization check for Keyholder / Collar grant elevation & extension (Rule 3).
+pub const fn authorize_keyholder_approver(
+    approver_pd: u32,
+    silk_shell_pd: u32,
+    is_tatami_trusted: bool,
+) -> Result<(), DenyReason> {
+    if approver_pd != 0 && (approver_pd == silk_shell_pd || is_tatami_trusted) {
+        Ok(())
+    } else {
+        Err(DenyReason::UnauthorizedApprover)
+    }
+}
+
 impl<D: DiarySink> CollarService<D> {
     pub fn new(diary: D) -> Self {
         Self::with_shell_pd(diary, SILK_SHELL_PD)
@@ -282,7 +295,7 @@ impl<D: DiarySink> CollarService<D> {
         })
     }
 
-    /// Remove expired grants and expired pending consent cards at `now`.
+        /// Remove expired grants and expired pending consent cards at `now`.
     pub fn sweep_expired(&mut self, now: u64) {
         self.active_grants.retain(|g| now < g.grant.expires_at);
         let mut expired_cards = Vec::new();
@@ -306,6 +319,33 @@ impl<D: DiarySink> CollarService<D> {
                 "collar:expired",
             );
         }
+    }
+
+    /// Auto-revokes expired active grants at `now` and records `"collar:auto_expired"` diary entries.
+    pub fn sweep_expired_audited(&mut self, now: u64) -> usize {
+        let mut expired_grants = Vec::new();
+        self.active_grants.retain(|g| {
+            if now < g.grant.expires_at {
+                true
+            } else {
+                expired_grants.push(g.grant.clone());
+                false
+            }
+        });
+        let count = expired_grants.len();
+        for g in expired_grants {
+            let _ = self.log_diary(
+                now,
+                Effect::Deny,
+                g.right,
+                &g.target,
+                g.run,
+                g.expires_at,
+                "collar:auto_expired",
+            );
+        }
+        self.sweep_expired(now);
+        count
     }
 
     /// Request a single-task expiring grant for `(caller_pd, right, target, run)`.
@@ -647,6 +687,107 @@ impl<D: DiarySink> CollarService<D> {
             "collar:revoke_grant",
         );
         true
+    }
+
+    /// Extend an active, unexpired grant by `extra_ttl_secs` (bounded by `MAX_GRANT_TTL_SECS`).
+    /// Only the grant holder or an authorized Keyholder/Shell approver may extend it.
+    pub fn extend_grant(
+        &mut self,
+        caller_pd: u32,
+        is_tatami_trusted: bool,
+        grant_id: u64,
+        extra_ttl_secs: u64,
+        now: u64,
+    ) -> Result<Grant, DenyReason> {
+        self.sweep_expired(now);
+        if grant_id == 0 {
+            return Err(DenyReason::NotFound);
+        }
+        if extra_ttl_secs == 0 {
+            return Err(DenyReason::ZeroTtl);
+        }
+        if self.grant_guard.is_session_locked() {
+            return Err(DenyReason::SessionLocked);
+        }
+        let idx = self
+            .active_grants
+            .iter()
+            .position(|g| g.grant_id == grant_id)
+            .ok_or(DenyReason::NotFound)?;
+        let owner_pd = self.active_grants[idx].caller_pd;
+        if caller_pd != owner_pd
+            && authorize_keyholder_approver(caller_pd, self.silk_shell_pd, is_tatami_trusted).is_err()
+        {
+            return Err(DenyReason::UnauthorizedApprover);
+        }
+        let g = &self.active_grants[idx].grant;
+        if self.rule_denies(g.right, &g.target, g.run, now) {
+            return Err(DenyReason::RuleDenied);
+        }
+        let new_expiry = g
+            .expires_at
+            .saturating_add(extra_ttl_secs)
+            .min(now.saturating_add(MAX_GRANT_TTL_SECS));
+        let updated = {
+            let entry = &mut self.active_grants[idx];
+            entry.grant.expires_at = new_expiry;
+            entry.grant.clone()
+        };
+        if self
+            .log_diary(
+                now,
+                Effect::Permit,
+                updated.right,
+                &updated.target,
+                updated.run,
+                updated.expires_at,
+                "collar:extend_grant",
+            )
+            .is_err()
+        {
+            return Err(DenyReason::DiaryFailure);
+        }
+        Ok(updated)
+    }
+
+    /// Issue a Keyholder-approved timed elevation directly for `(target_pd, right, target, run)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grant_keyholder_elevation(
+        &mut self,
+        approver_pd: u32,
+        is_tatami_trusted: bool,
+        target_pd: u32,
+        actor: &str,
+        right: Right,
+        target: &str,
+        run: u64,
+        ttl_secs: u64,
+        now: u64,
+    ) -> Result<Grant, DenyReason> {
+        self.sweep_expired(now);
+        authorize_keyholder_approver(approver_pd, self.silk_shell_pd, is_tatami_trusted)?;
+        if target_pd == 0 || run == 0 {
+            return Err(DenyReason::InvalidRun);
+        }
+        if !is_valid_target(target) {
+            return Err(DenyReason::InvalidTarget);
+        }
+        if ttl_secs == 0 {
+            return Err(DenyReason::ZeroTtl);
+        }
+        if self.rule_denies(right, target, run, now) {
+            let _ = self.log_diary(now, Effect::Deny, right, target, run, now, actor);
+            return Err(DenyReason::RuleDenied);
+        }
+        self.grant_guard
+            .check(target_pd, now)
+            .map_err(|d| d.into_deny_reason())?;
+        let expires_at = now.saturating_add(ttl_secs.min(MAX_GRANT_TTL_SECS));
+        match self.mint_grant(target_pd, actor, right, target, run, expires_at, now) {
+            ConsentStatus::Granted(g) => Ok(g),
+            ConsentStatus::Denied(r) => Err(r),
+            ConsentStatus::Pending(_) => Err(DenyReason::QueueFull),
+        }
     }
 
     /// Revoke all active grants and pending consents for a given `requester_pd`.
@@ -1378,5 +1519,57 @@ deny network target https://pkg.sexos.org run 11 until 1000
             svc.request_grant(20, "patchwork", Right::Graft, "/apps/patchwork", 10, 60, 252),
             ConsentStatus::Granted(_)
         ));
+    }
+
+    #[test]
+    fn keyholder_elevation_extend_and_auto_expiry_revocation() {
+        assert_eq!(
+            authorize_keyholder_approver(0, SILK_SHELL_PD, true),
+            Err(DenyReason::UnauthorizedApprover)
+        );
+        assert_eq!(
+            authorize_keyholder_approver(99, SILK_SHELL_PD, false),
+            Err(DenyReason::UnauthorizedApprover)
+        );
+        assert_eq!(
+            authorize_keyholder_approver(40, SILK_SHELL_PD, true),
+            Ok(())
+        );
+
+        let mut svc = CollarService::new(MemoryDiary::new());
+        // Unauthorized caller cannot elevate.
+        assert_eq!(
+            svc.grant_keyholder_elevation(99, false, 20, "rogue", Right::Graft, "spindle", 1, 300, 100),
+            Err(DenyReason::UnauthorizedApprover)
+        );
+
+        // Authorized Tatami keyholder grants a 300s elevation at t=100 (expires at t=400).
+        let g = svc
+            .grant_keyholder_elevation(40, true, 20, "tatami:andreas", Right::Graft, "spindle", 1, 300, 100)
+            .unwrap();
+        assert_eq!(g.expires_at, 400);
+        let grant_id = svc.active_grants()[0].grant_id;
+        assert!(svc.check_grant(20, Right::Graft, "spindle", 1, 200));
+
+        // Extend by 600s -> expires at 1000.
+        let extended = svc.extend_grant(40, true, grant_id, 600, 200).unwrap();
+        assert_eq!(extended.expires_at, 1_000);
+
+        // Unauthorized PD cannot extend another PD's grant.
+        assert_eq!(
+            svc.extend_grant(99, false, grant_id, 60, 250),
+            Err(DenyReason::UnauthorizedApprover)
+        );
+
+        // Expiry at t=1000 auto-revokes and writes a collar:auto_expired diary entry.
+        assert_eq!(svc.sweep_expired_audited(1_000), 1);
+        assert!(!svc.check_grant(20, Right::Graft, "spindle", 1, 1_000));
+        assert!(svc.active_grants().is_empty());
+        assert!(svc
+            .diary()
+            .decoded_records()
+            .unwrap()
+            .iter()
+            .any(|r| r.actor == "collar:auto_expired" && r.effect == Effect::Deny && r.at == 1_000));
     }
 }

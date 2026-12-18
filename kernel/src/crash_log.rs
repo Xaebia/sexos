@@ -29,6 +29,11 @@ static RING: Mutex<Ring> = Mutex::new(Ring { records: [[0; RECORD_BYTES]; wire::
 /// The last start's stop, if this start found one: its record and its log's end.
 struct Earlier { record: Option<Record>, tail: [u8; TAIL_BYTES] }
 static EARLIER: Mutex<Earlier> = Mutex::new(Earlier { record: None, tail: [0; TAIL_BYTES] });
+static MEASURED_BOOT: Mutex<[u8; wire::MEASURED_BOOT_BYTES]> = Mutex::new([0; wire::MEASURED_BOOT_BYTES]);
+
+pub fn set_measured_boot(bytes: [u8; wire::MEASURED_BOOT_BYTES]) {
+    *MEASURED_BOOT.lock() = bytes;
+}
 
 pub fn boot_id() -> u64 { BOOT_ID.load(Ordering::Relaxed) }
 
@@ -212,7 +217,7 @@ const FILES_PD: u32 = 11;
 const ADOPT_RESERVE: usize = 16;
 const SHELL_PD: u32 = 3;
 fn is_spindle(pd: u32) -> bool { sex_pdx::app_catalog::SPINDLE_TARGETS.contains(&pd) }
-fn may_read(pd: u32) -> bool { pd == FILES_PD || pd == SHELL_PD || is_spindle(pd) }
+fn may_read(pd: u32) -> bool { wire::measured_boot_caller_allowed(pd, &sex_pdx::app_catalog::SPINDLE_TARGETS) }
 
 /// A test build's pending "end this service at its next syscall".
 static PROBE_KILL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -336,6 +341,13 @@ pub fn syscall(regs: &mut crate::interrupts::SyscallRegs) -> u64 {
             let elf = core::mem::take(&mut stage.2);
             drop(stage);
             match crate::service_restart::replace_image(target, &elf) { Ok(entry) => { regs.rsi = entry; wire::OK } Err(e) => e }
+        }
+        wire::OP_BOOT_MEASURE => {
+            if !may_read(caller) { return wire::DENIED; }
+            if !crate::syscalls::validate_user_bytes(buf, wire::MEASURED_BOOT_BYTES, true) { return wire::INVALID; }
+            let bytes = *MEASURED_BOOT.lock();
+            crate::smap::user(|| unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, wire::MEASURED_BOOT_BYTES) });
+            wire::OK
         }
         _ => wire::INVALID,
     }

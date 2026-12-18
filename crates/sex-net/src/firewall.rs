@@ -21,13 +21,25 @@
 pub const MAX_RULES: usize = 256;
 pub const MAX_NAME: usize = 32;
 const MAX_PORT_RANGES: usize = 8;
+pub const MAX_RULES_BYTES: usize = 8192;
+pub const CHOKE_RULES_PATH: &[u8] = b"/system/choke/rules";
+pub const CHOKE_RULES_PATH_AT: &[u8] = b"@/system/choke/rules";
+
+/// Default Choke firewall rules on fresh or upgraded machines:
+/// Spindle and Tether always keep clean allow rules so recovery and tether never break.
+pub const DEFAULT_CHOKE_RULES: &str = "\
+# SexOS Choke Firewall Rules (/system/choke/rules)\n\
+# Format: <program|*> <allow|deny> <out|listen|any> <any|lan|loopback|cidr[:ports]>\n\
+spindle allow out any\n\
+tether allow out any\n\
+tether allow listen any\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction { Out, Listen, Any }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Address { V4([u8; 4]), V6([u8; 16]) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Target { Any, Lan, V4([u8; 4], u8), V6([u8; 16], u8) }
+enum Target { Any, Lan, Loopback, V4([u8; 4], u8), V6([u8; 16], u8) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rule {
@@ -52,17 +64,89 @@ impl Rule {
             (Target::Any, _) => true,
             (_, None) => direction == Direction::Listen,
             (Target::Lan, Some(a)) => local(a),
+            (Target::Loopback, Some(a)) => is_loopback(a),
             (Target::V4(p, n), Some(Address::V4(a))) => prefix(&p, &a, n),
             (Target::V6(p, n), Some(Address::V6(a))) => prefix(&p, &a, n),
             _ => false,
         };
         dir && ports && target
     }
+    /// Formats this rule as a canonical text line (`<prog> <allow|deny> <dir> <target>`).
+    pub fn format_into(&self, out: &mut [u8]) -> usize {
+        fn push(out: &mut [u8], at: &mut usize, s: &[u8]) {
+            let take = s.len().min(out.len().saturating_sub(*at));
+            out[*at..*at + take].copy_from_slice(&s[..take]);
+            *at += take;
+        }
+        fn push_num(out: &mut [u8], at: &mut usize, mut v: u16) {
+            let mut d = [0u8; 6];
+            let mut i = d.len();
+            loop { i -= 1; d[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+            push(out, at, &d[i..]);
+        }
+        let mut at = 0;
+        push(out, &mut at, self.program());
+        push(out, &mut at, if self.allow { b" allow " } else { b" deny " });
+        push(out, &mut at, match self.direction { Direction::Out => b"out ", Direction::Listen => b"listen ", Direction::Any => b"any " });
+        match self.target {
+            Target::Any => push(out, &mut at, b"any"),
+            Target::Lan => push(out, &mut at, b"lan"),
+            Target::Loopback => push(out, &mut at, b"loopback"),
+            Target::V4(ip, bits) => {
+                for (i, &b) in ip.iter().enumerate() { if i > 0 { push(out, &mut at, b"."); } push_num(out, &mut at, b as u16); }
+                if bits < 32 { push(out, &mut at, b"/"); push_num(out, &mut at, bits as u16); }
+            }
+            Target::V6(ip, bits) => {
+                push(out, &mut at, b"[");
+                for i in 0..8 {
+                    if i > 0 { push(out, &mut at, b":"); }
+                    let w = u16::from_be_bytes([ip[i * 2], ip[i * 2 + 1]]);
+                    let mut started = false;
+                    for shift in (0..4).rev() {
+                        let nib = ((w >> (shift * 4)) & 0xF) as usize;
+                        if nib != 0 || started || shift == 0 {
+                            started = true;
+                            push(out, &mut at, &[b"0123456789abcdef"[nib]]);
+                        }
+                    }
+                }
+                push(out, &mut at, b"]");
+                if bits < 128 { push(out, &mut at, b"/"); push_num(out, &mut at, bits as u16); }
+            }
+        }
+        if self.port_count > 0 {
+            push(out, &mut at, b":");
+            for (i, &(a, b)) in self.ports[..self.port_count].iter().enumerate() {
+                if i > 0 { push(out, &mut at, b","); }
+                push_num(out, &mut at, a);
+                if a != b { push(out, &mut at, b"-"); push_num(out, &mut at, b); }
+            }
+        }
+        at
+    }
 }
 
 fn prefix(p: &[u8], a: &[u8], bits: u8) -> bool {
     let (whole, rest) = ((bits / 8) as usize, bits % 8);
     p[..whole] == a[..whole] && (rest == 0 || (p[whole] ^ a[whole]) >> (8 - rest) == 0)
+}
+
+/// Loopback addresses (`127.0.0.0/8` and `::1`).
+pub fn is_loopback(a: Address) -> bool {
+    match a {
+        Address::V4(a) => a[0] == 127,
+        Address::V6(a) => a == LOOPBACK6,
+    }
+}
+
+/// Protected system recovery / tether programs that Choke must never block (Rule 2).
+pub fn is_protected_recovery_program(program: &[u8]) -> bool {
+    program == b"spindle" || program == b"tether"
+}
+
+/// Pure caller authorization check for Choke firewall updates (Rule 3).
+pub const fn authorize_firewall_caller(caller_pd: u32, is_trusted_writer: bool) -> bool {
+    caller_pd != 0 && is_trusted_writer
 }
 
 /// Private, loopback and link-local addresses: the local network.
@@ -142,6 +226,7 @@ fn parse_line(line: &str, number: u16) -> Result<Option<Rule>, ParseError> {
     rule.target = match addr {
         "any" => Target::Any,
         "lan" => Target::Lan,
+        "loopback" => Target::Loopback,
         a => {
             let (ip, bits) = match a.split_once('/') { Some((i, b)) => (i, Some(b.parse::<u8>().map_err(|_| err)?)), None => (a, None) };
             if let Some(v4) = parse_v4(ip) { let b = bits.unwrap_or(32); if b > 32 { return Err(err); } Target::V4(v4, b) }
@@ -156,10 +241,34 @@ fn parse_line(line: &str, number: u16) -> Result<Option<Rule>, ParseError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Verdict { pub allowed: bool, pub line: Option<u16> }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenyKind {
+    /// Program lacks `+net` permission in `/system/app-permissions.cfg` (default-deny).
+    PermissionAbsent,
+    /// Blocked by an explicit Choke firewall rule.
+    FirewallRule,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyVerdict {
+    Allow { line: Option<u16> },
+    Deny { reason: DenyKind, line: Option<u16> },
+}
+
+impl PolicyVerdict {
+    pub const fn is_allowed(self) -> bool { matches!(self, Self::Allow { .. }) }
+}
+
 pub struct Firewall { rules: [Option<Rule>; MAX_RULES], count: usize }
 
 impl Firewall {
     pub const fn empty() -> Self { Self { rules: [None; MAX_RULES], count: 0 } }
+    pub fn len(&self) -> usize { self.count }
+    pub fn is_empty(&self) -> bool { self.count == 0 }
+    /// Default Choke policy for fresh or upgraded systems (Spindle & Tether clean allow).
+    pub fn default_choke() -> Self {
+        Self::parse(DEFAULT_CHOKE_RULES).unwrap_or_else(|_| Self::empty())
+    }
     /// Reads rules; a bad line refuses the whole text (so a typo never opens a hole).
     pub fn parse(text: &str) -> Result<Self, ParseError> {
         let mut f = Self::empty();
@@ -173,6 +282,45 @@ impl Firewall {
         }
         Ok(f)
     }
+    /// Appends a single parsed rule line (e.g. from Tatami Settings).
+    pub fn add_line(&mut self, line: &str) -> Result<(), ParseError> {
+        let number = (self.count + 1) as u16;
+        let Some(rule) = parse_line(line, number)? else { return Err(ParseError { line: number }); };
+        if self.count >= MAX_RULES { return Err(ParseError { line: number }); }
+        self.rules[self.count] = Some(rule);
+        self.count += 1;
+        Ok(())
+    }
+    /// Removes rule at index `idx` (refuses removing protected `spindle`/`tether` allow rules).
+    pub fn remove_at(&mut self, idx: usize) -> bool {
+        let Some(Some(r)) = self.rules.get(idx) else { return false };
+        if r.allow && is_protected_recovery_program(r.program()) { return false; }
+        for j in idx..self.count.saturating_sub(1) { self.rules[j] = self.rules[j + 1]; }
+        if self.count > 0 { self.count -= 1; self.rules[self.count] = None; }
+        true
+    }
+    /// Toggles `allow`/`deny` on rule at `idx` (refuses flipping protected `spindle`/`tether` allow rules to deny).
+    pub fn toggle_at(&mut self, idx: usize) -> bool {
+        let Some(Some(r)) = self.rules.get_mut(idx) else { return false };
+        if r.allow && is_protected_recovery_program(r.program()) { return false; }
+        r.allow = !r.allow;
+        true
+    }
+    /// Serializes all rules into `out` for `/system/choke/rules`.
+    pub fn serialize(&self, out: &mut [u8]) -> usize {
+        let hdr = b"# SexOS Choke Firewall Rules (/system/choke/rules)\n";
+        let mut at = hdr.len().min(out.len());
+        out[..at].copy_from_slice(&hdr[..at]);
+        for r in self.rules() {
+            let mut line = [0u8; 160];
+            let n = r.format_into(&mut line);
+            if at + n + 1 > out.len() { break; }
+            out[at..at + n].copy_from_slice(&line[..n]);
+            out[at + n] = b'\n';
+            at += n + 1;
+        }
+        at
+    }
     pub fn rules(&self) -> impl Iterator<Item = &Rule> { self.rules[..self.count].iter().flatten() }
     /// May `program` (granted the network) do this? `address` is None for a listen.
     pub fn check(&self, program: &[u8], direction: Direction, address: Option<Address>, port: u16) -> Verdict {
@@ -182,6 +330,34 @@ impl Firewall {
             if r.matches(direction, address, port) { return Verdict { allowed: r.allow, line: Some(r.line) }; }
         }
         Verdict { allowed: true, line: None }
+    }
+    /// Full enforcement combining `/system/app-permissions.cfg` (`net_permitted`) + Choke `Firewall` rules.
+    /// - Protected recovery programs (`spindle`, `tether`) are never blocked (Rule 2).
+    /// - Absent `+net` permission or unknown program -> default-deny (`PermissionAbsent`).
+    /// - Otherwise evaluates `Firewall::check(program, direction, address, port)`.
+    pub fn check_policy(
+        &self,
+        program: Option<&[u8]>,
+        net_permitted: bool,
+        direction: Direction,
+        address: Option<Address>,
+        port: u16,
+    ) -> PolicyVerdict {
+        let Some(prog) = program.filter(|p| !p.is_empty()) else {
+            return PolicyVerdict::Deny { reason: DenyKind::PermissionAbsent, line: None };
+        };
+        if is_protected_recovery_program(prog) {
+            return PolicyVerdict::Allow { line: None };
+        }
+        if !net_permitted {
+            return PolicyVerdict::Deny { reason: DenyKind::PermissionAbsent, line: None };
+        }
+        let v = self.check(prog, direction, address, port);
+        if v.allowed {
+            PolicyVerdict::Allow { line: v.line }
+        } else {
+            PolicyVerdict::Deny { reason: DenyKind::FirewallRule, line: v.line }
+        }
     }
     /// The rules that name `program` or everyone, for its row in Settings.
     pub fn for_program<'a>(&'a self, program: &'a [u8]) -> impl Iterator<Item = &'a Rule> + 'a {
@@ -219,5 +395,58 @@ mod tests {
         assert_eq!(parse_v6("2001:db8::1"), Some([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
         assert_eq!(parse_v6("::1").map(|a| a[15]), Some(1));
         assert_eq!(parse_v6("1:2:3:4:5:6:7:8:9"), None);
+    }
+
+    #[test]
+    fn choke_policy_enforces_default_deny_loopback_lan_and_protects_spindle_tether() {
+        assert!(!authorize_firewall_caller(0, true));
+        assert!(!authorize_firewall_caller(40, false));
+        assert!(authorize_firewall_caller(40, true));
+
+        let mut fw = Firewall::parse(
+            "web allow out any:443\n\
+             web deny out loopback\n\
+             web deny out lan\n\
+             web deny out any\n\
+             talk allow listen 7070\n\
+             talk deny listen any\n",
+        )
+        .unwrap();
+        let loopback4 = Some(Address::V4([127, 0, 0, 1]));
+        let lan4 = Some(Address::V4([192, 168, 1, 10]));
+        let wan4 = Some(Address::V4([93, 184, 215, 14]));
+
+        // Default-deny when +net permission is absent or program is unknown.
+        assert_eq!(
+            fw.check_policy(None, true, Direction::Out, wan4, 443),
+            PolicyVerdict::Deny { reason: DenyKind::PermissionAbsent, line: None }
+        );
+        assert_eq!(
+            fw.check_policy(Some(b"web"), false, Direction::Out, wan4, 443),
+            PolicyVerdict::Deny { reason: DenyKind::PermissionAbsent, line: None }
+        );
+
+        // With +net permission, firewall rules enforce port, loopback, LAN, and listen.
+        assert!(fw.check_policy(Some(b"web"), true, Direction::Out, wan4, 443).is_allowed());
+        assert!(!fw.check_policy(Some(b"web"), true, Direction::Out, loopback4, 80).is_allowed());
+        assert!(!fw.check_policy(Some(b"web"), true, Direction::Out, lan4, 80).is_allowed());
+        assert!(fw.check_policy(Some(b"talk"), true, Direction::Listen, None, 7070).is_allowed());
+        assert!(!fw.check_policy(Some(b"talk"), true, Direction::Listen, None, 9000).is_allowed());
+
+        // Rule 2: Spindle and Tether are NEVER blocked even if permission flag is stale or `* deny` exists.
+        fw.add_line("* deny out any").unwrap();
+        assert!(fw.check_policy(Some(b"spindle"), false, Direction::Out, wan4, 443).is_allowed());
+        assert!(fw.check_policy(Some(b"tether"), false, Direction::Out, lan4, 7070).is_allowed());
+        assert!(fw.check_policy(Some(b"tether"), true, Direction::Listen, None, 7070).is_allowed());
+
+        // Serialization round-trip + protected default rule preservation.
+        let mut def = Firewall::default_choke();
+        assert!(!def.remove_at(0), "cannot remove spindle allow rule");
+        assert!(!def.toggle_at(1), "cannot flip tether allow rule to deny");
+        let mut buf = [0u8; 1024];
+        let n = def.serialize(&mut buf);
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        let reparsed = Firewall::parse(text).unwrap();
+        assert_eq!(reparsed.len(), def.len());
     }
 }

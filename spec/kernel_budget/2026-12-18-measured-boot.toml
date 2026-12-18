@@ -1,0 +1,2 @@
+change = 88
+reason = "Measured boot PCR extend chain over Limine kernel executable, boot modules, and active slot manifest in kernel/src/boot_memory.rs + OP_BOOT_MEASURE in kernel/src/crash_log.rs (must run in ring-0 before Ring-3 servers start)."

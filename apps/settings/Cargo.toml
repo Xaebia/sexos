@@ -11,7 +11,9 @@ path = "src/main.rs"
 [dependencies]
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-app = { path = "../../crates/sex-app", default-features = false }
+sex-collar = { path = "../../crates/sex-collar" }
 sex-config = { path = "../../crates/sex-config" }
+sex-net = { path = "../../crates/sex-net" }
 leeloo-trousseau = { path = "../../crates/leeloo-trousseau" }
 leeloo-keychain = { path = "../../crates/leeloo-keychain", features = ["kdbx"] }
 leeloo-accounts = { path = "../../crates/leeloo-accounts", default-features = false }

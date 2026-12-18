@@ -3,7 +3,9 @@
 //! number for it. A client's bytes pass through its own BOOT region, and
 //! each call is served in one turn.
 use crate::jobs::Identity;
+use sex_net::firewall::{Address as FwAddress, Direction as FwDirection, Firewall, PolicyVerdict};
 use sex_net::{dns_secure, Address, Answers, Engine, OpenBuffers, OpenState};
+use sex_pdx::app_permissions as ap;
 use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
 use sex_pdx::web as w;
 use sex_tls::open::{ClientCache, Session, Stage};
@@ -76,10 +78,10 @@ struct SecureResolve {
 /// One flow of the service: who holds it (and under which of their own numbers) and,
 /// when encrypted, its TLS session and the wire bytes still to send. `listening` is the
 /// port a listening flow listens on.
-struct Slot { owner: Option<(Identity, u8)>, listening: u16, tls: Option<Session>, host: Vec<u8>, told: bool, told_closed: bool, connect_at: u64, out: [u8; 1400], out_at: usize, out_len: usize }
+struct Slot { owner: Option<(Identity, u8)>, listening: u16, peer: Option<(Address, u16)>, tls: Option<Session>, host: Vec<u8>, told: bool, told_closed: bool, connect_at: u64, out: [u8; 1400], out_at: usize, out_len: usize }
 impl Slot {
     /// A slot for a new flow. Its TLS session, when it has one, sizes its own queues.
-    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, tls: None, host: Vec::new(), told: false, told_closed: false, connect_at: 0, out: [0; 1400], out_at: 0, out_len: 0 }) }
+    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, peer: None, tls: None, host: Vec::new(), told: false, told_closed: false, connect_at: 0, out: [0; 1400], out_at: 0, out_len: 0 }) }
     /// Moves encrypted bytes between flow `i` and its session.
     fn pump(&mut self, i: usize, engine: &mut Engine<'static>) {
         let Some(tls) = self.tls.as_mut() else { return };
@@ -111,6 +113,7 @@ impl Slot {
     fn free(&mut self, i: usize, engine: Option<&mut Engine<'static>>) {
         self.owner = None;
         self.listening = 0;
+        self.peer = None;
         self.told_closed = false;
         self.tls = None;
         self.host.clear();
@@ -120,6 +123,13 @@ impl Slot {
 }
 pub struct Service {
     bound: [u32; PROGRAM_ROWS],
+    program_names: [([u8; ap::MAX_NAME_LEN], usize); PROGRAM_ROWS],
+    net_permitted: [bool; PROGRAM_ROWS],
+    firewall: Firewall,
+    firewall_ready: bool,
+    firewall_stage: [u8; ap::FIREWALL_MAX_BYTES],
+    firewall_stage_len: usize,
+    firewall_stage_expected: usize,
     slots: Vec<Slot>,
     sockets: Vec<Option<(Identity, u8)>>,
     /// Program UDP sends and receipts logged so far (diagnostics).
@@ -187,6 +197,13 @@ impl Service {
     pub const fn new() -> Self {
         Self {
             bound: [0; PROGRAM_ROWS],
+            program_names: [([0; ap::MAX_NAME_LEN], 0); PROGRAM_ROWS],
+            net_permitted: [false; PROGRAM_ROWS],
+            firewall: Firewall::empty(),
+            firewall_ready: false,
+            firewall_stage: [0; ap::FIREWALL_MAX_BYTES],
+            firewall_stage_len: 0,
+            firewall_stage_expected: 0,
             slots: Vec::new(),
             udp_logged: 0,
             udp_got: 0,
@@ -243,11 +260,19 @@ impl Service {
     /// socket is gone. Programs keep their right to the network for the next link.
     pub fn reset_link(&mut self) {
         let bound = self.bound;
+        let program_names = self.program_names;
+        let net_permitted = self.net_permitted;
+        let firewall = core::mem::replace(&mut self.firewall, Firewall::empty());
+        let firewall_ready = self.firewall_ready;
         let mut time = core::mem::replace(&mut self.time, crate::clock_sync::Sync::new());
         let tls_cache = self.tls_cache.take();
         time.reset();
         *self = Self::new();
         self.bound = bound;
+        self.program_names = program_names;
+        self.net_permitted = net_permitted;
+        self.firewall = firewall;
+        self.firewall_ready = firewall_ready;
         self.time = time;
         self.tls_cache = tls_cache;
     }
@@ -376,7 +401,11 @@ impl Service {
     /// Narrow every retained flow for an authenticated reserved row, including
     /// stale task owners, before its complete shared region is cleared.
     pub fn quarantine(&mut self,target:u32,mut engine:Option<&mut Engine<'static>>){
-        if let Some(index)=program_index(target){self.bound[index]=0;}
+        if let Some(index)=program_index(target){
+            self.bound[index]=0;
+            self.program_names[index]=([0; ap::MAX_NAME_LEN],0);
+            self.net_permitted[index]=false;
+        }
         for (i,slot)in self.slots.iter_mut().enumerate(){if slot.owner.is_some_and(|(owner,_)|owner.pd==target){slot.free(i,engine.as_deref_mut());}}
         for (i,socket)in self.sockets.iter_mut().enumerate(){if socket.is_some_and(|(owner,_)|owner.pd==target){*socket=None;if let Some(e)=engine.as_deref_mut(){e.open_udp_close(i);}}}
         if self.resolving.is_some_and(|(owner,_)|owner.pd==target){self.resolving=None;}
@@ -397,6 +426,106 @@ impl Service {
         if self.secure_resolve.as_ref().is_some_and(|sr| sr.who == who) {
             if let Some(sr) = self.secure_resolve.take() { self.slots[sr.flow].free(sr.flow, engine.as_deref_mut()); }
         }
+    }
+    fn ensure_firewall_ready(&mut self) {
+        if !self.firewall_ready {
+            self.firewall = Firewall::default_choke();
+            self.firewall_ready = true;
+        }
+    }
+    /// Handles control words from Files (`sex_config::keychain::NET_OP`):
+    /// per-app permission binding, Choke firewall rule table updates, or Leeloo keychain grants.
+    pub fn net_control(&mut self, a0: u64, a1: u64, a2: u64) {
+        let verb = (a0 & 0xFF) as u8;
+        match verb {
+            ap::NET_POLICY_BIND => {
+                if let Some((target_pd, net_ok, name_buf, len)) = ap::decode_policy_bind(a0, a1, a2) {
+                    if let Some(k) = program_index(target_pd) {
+                        self.program_names[k] = (name_buf, len);
+                        self.net_permitted[k] = net_ok;
+                        sex_pdx::serial_record!(
+                            "[net.policy.bind] target={} program={} net={}",
+                            target_pd,
+                            core::str::from_utf8(&name_buf[..len]).unwrap_or("?"),
+                            net_ok as u8
+                        );
+                    }
+                }
+            }
+            ap::NET_FIREWALL_BEGIN => {
+                self.firewall_stage_expected = (a1 as usize).min(ap::FIREWALL_MAX_BYTES);
+                self.firewall_stage_len = 0;
+            }
+            ap::NET_FIREWALL_PUT => {
+                let piece = ((a0 >> 8) & 0xFFFF) as usize;
+                let off = piece.saturating_mul(16);
+                let limit = self.firewall_stage_expected.min(ap::FIREWALL_MAX_BYTES);
+                if off < limit {
+                    let mut chunk = [0u8; 16];
+                    chunk[0..8].copy_from_slice(&a1.to_le_bytes());
+                    chunk[8..16].copy_from_slice(&a2.to_le_bytes());
+                    let take = (limit - off).min(16);
+                    self.firewall_stage[off..off + take].copy_from_slice(&chunk[..take]);
+                    self.firewall_stage_len = self.firewall_stage_len.max(off + take);
+                }
+            }
+            ap::NET_FIREWALL_COMMIT => {
+                let len = self.firewall_stage_len.min(self.firewall_stage_expected).min(ap::FIREWALL_MAX_BYTES);
+                if let Ok(text) = core::str::from_utf8(&self.firewall_stage[..len]) {
+                    if text.trim().is_empty() {
+                        self.firewall = Firewall::default_choke();
+                        self.firewall_ready = true;
+                    } else if let Ok(parsed) = Firewall::parse(text) {
+                        self.firewall = parsed;
+                        self.firewall_ready = true;
+                        sex_pdx::serial_record!("[net.firewall.loaded] rules={}", self.firewall.len());
+                    } else {
+                        sex_pdx::serial_record!("[net.firewall.invalid] kept_rules={}", self.firewall.len());
+                    }
+                }
+                self.firewall_stage_len = 0;
+                self.firewall_stage_expected = 0;
+            }
+            _ => self.keychain_grant(a0, a1, a2),
+        }
+    }
+    fn check_net_policy(
+        &self,
+        index: usize,
+        spindles_len: usize,
+        program: Option<usize>,
+        dir: FwDirection,
+        to: Option<Address>,
+        port: u16,
+    ) -> PolicyVerdict {
+        let (prog_bytes, net_ok): (Option<&[u8]>, bool) = if index < spindles_len {
+            (Some(b"spindle"), true)
+        } else if let Some(k) = program {
+            let (ref buf, len) = self.program_names[k];
+            let s = if len > 0 { Some(&buf[..len]) } else { None };
+            (s, self.net_permitted[k])
+        } else {
+            (Some(b"kaleidoscope"), true)
+        };
+        let fw_addr = to.map(|a| match a {
+            Address::V4(b) => FwAddress::V4(b),
+            Address::V6(b) => FwAddress::V6(b),
+        });
+        let verdict = self.firewall.check_policy(prog_bytes, net_ok, dir, fw_addr, port);
+        if let PolicyVerdict::Deny { reason, .. } = verdict {
+            let name_str = prog_bytes
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .unwrap_or("<unbound>");
+            sex_pdx::serial_record!(
+                "[net.firewall.deny] program={} net_ok={} dir={:?} port={} reason={:?}",
+                name_str,
+                net_ok as u8,
+                dir,
+                port,
+                reason
+            );
+        }
+        verdict
     }
     /// One grant word from Files (`sex_config::keychain::NET_OP`); none is answered.
     pub fn keychain_grant(&mut self, a0: u64, a1: u64, a2: u64) {
@@ -422,6 +551,7 @@ impl Service {
             .or_else(|| sex_pdx::browser_sources::PLANS.iter().position(|p| p.target() == who.pd).map(|i| spindles.len() + i))
             .or_else(|| program.map(|k| w::PROGRAM_INDEX_BASE + k));
         let Some(index) = index else { return w::reply(seq, w::DENIED, 0) };
+        self.ensure_firewall_ready();
         let Ok(view) = sex_pdx::memory_region_view(w::provider_slot(index), 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE) else { return w::reply(seq, w::FAILED, 0) };
         let region = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) };
         if number >= w::CLIENT_FLOWS { return w::reply(seq, w::INVALID, 0); }
@@ -468,8 +598,11 @@ impl Service {
                 return w::reply(seq, w::OK, any);
             }
             w::UDP_BIND => {
-                let Some(k) = socket.or_else(|| self.sockets.iter().position(|s| s.is_none())).or_else(|| self.grow_sockets(engine)) else { return w::reply(seq, w::BUSY, 0) };
                 if value > u16::MAX as u64 { return w::reply(seq, w::INVALID, 0); }
+                if !self.check_net_policy(index, spindles.len(), program, FwDirection::Listen, None, value as u16).is_allowed() {
+                    return w::reply(seq, w::DENIED, 0);
+                }
+                let Some(k) = socket.or_else(|| self.sockets.iter().position(|s| s.is_none())).or_else(|| self.grow_sockets(engine)) else { return w::reply(seq, w::BUSY, 0) };
                 return match engine.open_udp_bind(k, value as u16) {
                     Ok(port) => { self.sockets[k] = Some((who, number)); w::reply(seq, w::OK, port as u32) }
                     Err(e) => { self.sockets[k] = None; engine.open_udp_close(k); w::reply(seq, if e == sex_net::Error::Busy { w::IN_USE } else { w::FAILED }, 0) }
@@ -481,6 +614,9 @@ impl Service {
                 if len > w::REGION_BYTES - w::ENDPOINT_BYTES { return w::reply(seq, w::INVALID, 0); }
                 let Some((family, bytes, port)) = w::endpoint_of(&region[..w::ENDPOINT_BYTES]) else { return w::reply(seq, w::INVALID, 0) };
                 let Some(to) = address(family, bytes) else { return w::reply(seq, w::INVALID, 0) };
+                if !self.check_net_policy(index, spindles.len(), program, FwDirection::Out, Some(to), port).is_allowed() {
+                    return w::reply(seq, w::DENIED, 0);
+                }
                 let payload = &region[w::ENDPOINT_BYTES..w::ENDPOINT_BYTES + len];
                 let sent = engine.open_udp_send(k, to, port, payload);
                 self.udp_logged = self.udp_logged.saturating_add(1);
@@ -730,25 +866,32 @@ impl Service {
                 let to = if kind == w::CONNECT { Some(Address::V4(((value >> 16) as u32).to_be_bytes())) }
                     else { w::address_of(&region[..w::ADDRESS_BYTES]).and_then(|(f, b)| address(f, b)) };
                 let port = if kind == w::CONNECT { value as u16 } else { u16::try_from(value).unwrap_or(0) };
-                let slot = &mut self.slots[i];
-                slot.tls = None; slot.host.clear();
-                slot.out_at = 0; slot.out_len = 0;
-                let Some(to) = to.filter(|_| port != 0) else { slot.free(i, Some(engine)); return w::reply(seq, w::INVALID, 0) };
+                self.slots[i].tls = None; self.slots[i].host.clear();
+                self.slots[i].out_at = 0; self.slots[i].out_len = 0;
+                let Some(to) = to.filter(|_| port != 0) else { self.slots[i].free(i, Some(engine)); return w::reply(seq, w::INVALID, 0) };
+                if !self.check_net_policy(index, spindles.len(), program, FwDirection::Out, Some(to), port).is_allowed() {
+                    self.slots[i].free(i, Some(engine));
+                    return w::reply(seq, w::DENIED, 0);
+                }
                 match engine.open_connect(i, to, port) { Ok(()) => {
+                    self.slots[i].peer = Some((to, port));
                     self.slots[i].connect_at = sex_pdx::get_ticks().max(1);
                     // Spindle's flows (the tether) may idle for minutes between commands.
                     if index < spindles.len() { engine.open_keep_alive(i, true); }
                     w::reply(seq, w::OK, 0)
-                } Err(_) => { slot.free(i, Some(engine)); w::reply(seq, w::FAILED, 0) } }
+                } Err(_) => { self.slots[i].free(i, Some(engine)); w::reply(seq, w::FAILED, 0) } }
             }
             w::LISTEN => {
-                let slot = &mut self.slots[i];
-                slot.tls = None; slot.host.clear();
-                slot.out_at = 0; slot.out_len = 0;
+                self.slots[i].tls = None; self.slots[i].host.clear();
+                self.slots[i].out_at = 0; self.slots[i].out_len = 0;
                 let port = u16::try_from(value).unwrap_or(0);
+                if !self.check_net_policy(index, spindles.len(), program, FwDirection::Listen, None, port).is_allowed() {
+                    self.slots[i].free(i, Some(engine));
+                    return w::reply(seq, w::DENIED, 0);
+                }
                 match engine.open_listen(i, port) {
-                    Ok(()) => { slot.listening = port; w::reply(seq, w::OK, 0) }
-                    Err(e) => { slot.free(i, Some(engine)); w::reply(seq, if e == sex_net::Error::Busy { w::IN_USE } else { w::FAILED }, 0) }
+                    Ok(()) => { self.slots[i].listening = port; w::reply(seq, w::OK, 0) }
+                    Err(e) => { self.slots[i].free(i, Some(engine)); w::reply(seq, if e == sex_net::Error::Busy { w::IN_USE } else { w::FAILED }, 0) }
                 }
             }
             w::ACCEPT => {
@@ -790,6 +933,11 @@ impl Service {
                 w::reply(seq, w::OK, state)
             }
             w::SEND_SECRET => {
+                if let Some((to, port)) = self.slots[i].peer {
+                    if !self.check_net_policy(index, spindles.len(), program, FwDirection::Out, Some(to), port).is_allowed() {
+                        return w::reply(seq, w::DENIED, 0);
+                    }
+                }
                 let len = value as usize;
                 let now = sex_pdx::get_ticks();
                 self.grants.retain(|g| g.until > now);
@@ -825,6 +973,11 @@ impl Service {
                 w::reply(seq, w::OK, len as u32)
             }
             w::SEND => {
+                if let Some((to, port)) = self.slots[i].peer {
+                    if !self.check_net_policy(index, spindles.len(), program, FwDirection::Out, Some(to), port).is_allowed() {
+                        return w::reply(seq, w::DENIED, 0);
+                    }
+                }
                 // The whole request straight from the shared region (it was copied 1 KiB at
                 // a time, so a 64 KiB write took 64 round trips).
                 let take = (value as usize).min(w::REGION_BYTES);

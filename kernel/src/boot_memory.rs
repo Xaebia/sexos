@@ -140,6 +140,14 @@ pub fn init_boot_facts(files: u32, drive: u32) {
         unsafe { core::ptr::copy_nonoverlapping((file as *const limine::file::File as *const u8).add(40), (physical + hhdm + 16) as *mut u8, 80); }
         crate::serial_println!("[boot.facts] partition={:08x}-{:04x}-{:04x}-{:02x}{:02x} part_index={}", u.a, u.b, u.c, u.d[0], u.d[1], file.partition_index);
     }
+    let measured = measure_boot_chain((physical + hhdm) as *const u8);
+    let mut mbytes = [0u8; sex_pdx::crash_log::MEASURED_BOOT_BYTES];
+    measured.encode(&mut mbytes);
+    unsafe { core::ptr::copy_nonoverlapping(mbytes.as_ptr(), (physical + hhdm + sex_pdx::crash_log::BOOT_FACTS_MEASURED_OFFSET as u64) as *mut u8, mbytes.len()); }
+    crate::crash_log::set_measured_boot(mbytes);
+    let mut dhex = [0u8; 64];
+    sex_pdx::crash_log::hex_into(&measured.digest, &mut dhex);
+    crate::serial_println!("[boot.measure] status={} modules={} digest={}", measured.status.label(), measured.module_count, core::str::from_utf8(&dhex).unwrap_or("?"));
     for target in [files, drive] {
         if target != 0 {
             let pd = DOMAIN_REGISTRY.get(target).expect("BOOT_FACTS_TARGET");
@@ -147,6 +155,40 @@ pub fn init_boot_facts(files: u32, drive: u32) {
             grant(pd, w::BOOT_FACTS_SLOT, RegionGrant::view(w::BOOT_FACTS_REGION_ID, virtual_base, 4096, QUERY_VIEW | READ));
         }
     }
+}
+fn measure_boot_chain(facts_page: *const u8) -> sex_pdx::crash_log::MeasuredBoot {
+    use sex_pdx::crash_log::{MeasureStatus, MeasuredBoot};
+    use sha2::{Digest, Sha256};
+    let mut m = MeasuredBoot::empty();
+    let kernel_ok = if let Some(file) = crate::KERNEL_FILE_REQUEST.response().map(|r| r.executable_file()) {
+        let mut h = Sha256::new();
+        h.update(file.data());
+        h.update(file.cmdline().as_bytes());
+        m.pcr_kernel = h.finalize().into();
+        !file.data().is_empty()
+    } else { false };
+    let mods_ok = if let Some(mods) = crate::MODULE_REQUEST.response() {
+        for module in mods.modules() {
+            let mod_hash: [u8; 32] = Sha256::digest(module.data()).into();
+            let mut ext = Sha256::new();
+            ext.update(m.pcr_modules);
+            ext.update(module.path().as_bytes());
+            ext.update(mod_hash);
+            m.pcr_modules = ext.finalize().into();
+            m.module_count = m.module_count.saturating_add(1);
+        }
+        m.module_count > 0
+    } else { false };
+    let facts = unsafe { core::slice::from_raw_parts(facts_page, 96) };
+    m.pcr_manifest = Sha256::digest(facts).into();
+    let mut fin = Sha256::new();
+    fin.update(b"sexos.measured_boot.v1");
+    fin.update(m.pcr_kernel);
+    fin.update(m.pcr_modules);
+    fin.update(m.pcr_manifest);
+    m.digest = fin.finalize().into();
+    m.status = if kernel_ok && mods_ok { MeasureStatus::Verified } else if kernel_ok || mods_ok { MeasureStatus::Degraded } else { MeasureStatus::Unverified };
+    m
 }
 /// One region per possible Spindle for the open-internet stream, shared with the
 /// network service alone.

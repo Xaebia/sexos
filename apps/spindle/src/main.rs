@@ -774,6 +774,22 @@ fn service_state_command(args: &[u8], sb: &mut Scrollback) {
 
 fn crashes_command(sb: &mut Scrollback) {
     use sex_pdx::crash_log as crash;
+    if let Some(mb) = crash::boot_measure() {
+        let mut line = [0u8; 160];
+        let mut dhex = [0u8; 64];
+        let hn = crash::hex_into(&mb.digest, &mut dhex);
+        let dstr = core::str::from_utf8(&dhex[..hn]).unwrap_or("?");
+        let n = {
+            let mut w = Cursor { buf: &mut line, len: 0 };
+            let _ = core::fmt::Write::write_fmt(&mut w, format_args!("Measured boot: {} ({} modules), digest {}...", mb.status.label(), mb.module_count, &dstr[..hn.min(16)]));
+            w.len
+        };
+        sb.push(&line[..n]);
+        serial_println!("[spindle.crashes.boot_measure] status={} modules={} digest={}", mb.status.label(), mb.module_count, dstr);
+    } else {
+        sb.push(b"Measured boot: unverified (unavailable).");
+        serial_println!("[spindle.crashes.boot_measure] status=unverified modules=0");
+    }
     let Some((count, boot)) = crash::status() else { sb.push(b"Crash records are not available here."); return };
     serial_println!("[spindle.crashes] count={}", count);
     if count == 0 { sb.push(b"Nothing has crashed. No records from this start or earlier ones."); return; }

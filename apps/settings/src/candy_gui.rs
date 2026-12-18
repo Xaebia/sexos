@@ -32,6 +32,7 @@ use crate::about::Facts as KernelFacts;
 use crate::facts;
 use crate::grants;
 use crate::model::{self, Model};
+use crate::security;
 use crate::setup::{self, Setup, Step};
 use crate::updates::{self, DotfilesConfig, UpdateCheckResult, DOTFILES_PLACEHOLDER};
 
@@ -41,7 +42,7 @@ const CELL_H: usize = 16;
 pub const SIDEBAR_W: i32 = 236;
 pub const HEADER_H: i32 = 48;
 pub const STATUS_H: i32 = 26;
-pub const MAX_HITS: usize = 192;
+pub const MAX_HITS: usize = 256;
 
 /// Window corner radius presets (in px).
 pub const CORNER_RADII: [(&str, u8); 3] = [("4 px", 4), ("8 px", 8), ("12 px", 12)];
@@ -1325,6 +1326,22 @@ pub enum UiAction {
     ResetCloseOverrides,
     /// Clear one remembered per-app close override bit (`0..=30`).
     ResetCloseOverride(u8),
+    /// Keyholder (Collar) timed elevation grants controls.
+    KeyholderTargetCycle,
+    KeyholderRightCycle,
+    KeyholderDurationCycle,
+    KeyholderGrantIssue,
+    KeyholderGrantExtend(u64),
+    KeyholderGrantRevoke(u64),
+    /// Choke per-app firewall rules editor controls.
+    ChokeAppCycle,
+    ChokeActionToggle,
+    ChokeDirToggle,
+    ChokeTargetCycle,
+    ChokeAddRule,
+    ChokeResetDefaults,
+    ChokeToggleRule(usize),
+    ChokeRemoveRule(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1632,6 +1649,7 @@ pub struct GuiState {
     pub grant_rows: [grants::Row; grants::ROWS_MAX],
     pub grant_count: usize,
     pub app_perms: sex_pdx::app_permissions::PermissionTable,
+    pub security: security::SecurityState,
     pub account: AccountState,
     pub keychain: KeychainState,
     /// "Add your phone" (Wink) while its sheet is open.
@@ -1688,6 +1706,7 @@ impl GuiState {
             grant_rows: [grants::Row::EMPTY; grants::ROWS_MAX],
             grant_count: 0,
             app_perms: sex_pdx::app_permissions::PermissionTable::new(),
+            security: security::SecurityState::new(),
             account: AccountState::new(),
             keychain: KeychainState::new(),
             wink: None,
@@ -2647,7 +2666,267 @@ fn render_privacy(
         }
     }
     y += perm_card_h + 12;
+    y += render_keyholder_grants_card(buf, w, h, g, gui, pal, x, y, cw);
+    y += render_choke_firewall_card(buf, w, h, g, gui, pal, x, y, cw);
     y - start_y
+}
+
+fn push_u64_ascii(out: &mut [u8], at: &mut usize, mut v: u64) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let slice = &digits[i..];
+    let take = slice.len().min(out.len().saturating_sub(*at));
+    out[*at..*at + take].copy_from_slice(&slice[..take]);
+    *at += take;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_keyholder_grants_card(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    g: &mut Glyphs,
+    gui: &mut GuiState,
+    pal: &CandyPalette,
+    x: i32,
+    y: i32,
+    cw: i32,
+) -> i32 {
+    let show_n = gui.security.grants.grants.len().min(8);
+    let note_h = if gui.security.note.is_empty() { 0 } else { 22 };
+    let diary_h = if gui.security.diary_lines.is_empty() { 0 } else { 22 };
+    let list_h = if show_n == 0 { 28 } else { show_n as i32 * 36 };
+    let card_h = 98 + note_h + list_h + diary_h;
+    draw_noir_card(buf, w, h, x, y, cw, card_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Keyholder Timed Grants (Collar)", pal.text);
+    draw_sans_sm(
+        buf, w, h, g, x + 14, y + 29, cw - 28,
+        b"Issue time-bounded Keyholder elevations with auto-revocation on expiry.",
+        pal.text_dim,
+    );
+
+    let bar_y = y + 52;
+    let tgt = security::GRANT_TARGETS[gui.security.grant_target_idx % security::GRANT_TARGETS.len()];
+    let (_, right_lbl) = security::GRANT_RIGHTS[gui.security.grant_right_idx % security::GRANT_RIGHTS.len()];
+    let (_, dur_lbl) = security::GRANT_DURATIONS[gui.security.grant_dur_idx % security::GRANT_DURATIONS.len()];
+
+    let mut cx = x + 14;
+    draw_candy_button(buf, w, h, cx, bar_y, 128, 24, 6, ButtonStyle::Normal, gui.btn_state(UiAction::KeyholderTargetCycle), pal);
+    draw_sans_sm(buf, w, h, g, cx + 8, bar_y + 5, 112, tgt.as_bytes(), pal.text);
+    gui.push_hit(cx, bar_y, 128, 24, UiAction::KeyholderTargetCycle);
+    cx += 134;
+
+    draw_candy_button(buf, w, h, cx, bar_y, 82, 24, 6, ButtonStyle::Normal, gui.btn_state(UiAction::KeyholderRightCycle), pal);
+    draw_sans_sm(buf, w, h, g, cx + 8, bar_y + 5, 68, right_lbl, pal.text);
+    gui.push_hit(cx, bar_y, 82, 24, UiAction::KeyholderRightCycle);
+    cx += 88;
+
+    draw_candy_button(buf, w, h, cx, bar_y, 58, 24, 6, ButtonStyle::Normal, gui.btn_state(UiAction::KeyholderDurationCycle), pal);
+    draw_sans_sm(buf, w, h, g, cx + 12, bar_y + 5, 38, dur_lbl, pal.text);
+    gui.push_hit(cx, bar_y, 58, 24, UiAction::KeyholderDurationCycle);
+
+    let gx = x + cw - 122;
+    draw_candy_button(buf, w, h, gx, bar_y, 108, 24, 6, ButtonStyle::Active, gui.btn_state(UiAction::KeyholderGrantIssue), pal);
+    draw_sans_sm(buf, w, h, g, gx + 12, bar_y + 5, 90, b"Grant Timed", pal.text);
+    gui.push_hit(gx, bar_y, 108, 24, UiAction::KeyholderGrantIssue);
+
+    let mut row_y = y + 86;
+    if !gui.security.note.is_empty() {
+        let col = if gui.security.note_bad { pal.danger } else { pal.mint };
+        draw_sans_sm(buf, w, h, g, x + 14, row_y, cw - 28, gui.security.note, col);
+        row_y += 22;
+    }
+
+    if show_n == 0 {
+        draw_sans_sm(buf, w, h, g, x + 14, row_y + 4, cw - 28, b"No Keyholder timed elevations issued yet.", pal.text_dim);
+        row_y += 28;
+    } else {
+        let start = gui.security.grants.grants.len().saturating_sub(show_n);
+        let now = gui.security.now_secs;
+        let items: [(u64, [u8; 64], usize, bool, u64); 8] = core::array::from_fn(|i| {
+            if let Some(gr) = gui.security.grants.grants.get(start + i) {
+                let mut line = [0u8; 64];
+                let mut n = 0;
+                let t = gr.target.as_bytes();
+                let take = t.len().min(20);
+                line[..take].copy_from_slice(&t[..take]);
+                n += take;
+                for &b in b"  [" { if n < 64 { line[n] = b; n += 1; } }
+                let r = gr.right.as_str().as_bytes();
+                let rt = r.len().min(12);
+                line[n..n + rt].copy_from_slice(&r[..rt]);
+                n += rt;
+                if n < 64 { line[n] = b']'; n += 1; }
+                let active = gr.is_active(now);
+                let rem = gr.remaining_secs(now);
+                (gr.id, line, n, active, rem)
+            } else {
+                (0, [0; 64], 0, false, 0)
+            }
+        });
+        for (i, (gid, line, n, active, rem)) in items.iter().take(show_n).enumerate() {
+            let ry = row_y + i as i32 * 36;
+            if i > 0 {
+                fill_solid(buf, w, h, x + 14, ry, cw - 28, 1, pal.hairline);
+            }
+            draw_sans_bold(buf, w, h, g, x + 14, ry + 10, 210, 12, &line[..*n], pal.text);
+
+            let mut badge = [0u8; 24];
+            let mut bn = 0usize;
+            if *active {
+                push_u64_ascii(&mut badge, &mut bn, *rem);
+                if bn < badge.len() { badge[bn] = b's'; bn += 1; }
+            } else {
+                let s = b"revoked";
+                badge[..s.len()].copy_from_slice(s);
+                bn = s.len();
+            }
+            let (scol, sfg) = if *active { (pal.mint, 0x000B_0D12) } else { (pal.control, pal.text_dim) };
+            draw_candy_badge(buf, w, h, x + 230, ry + 8, 72, 20, scol, pal);
+            draw_sans_bold(buf, w, h, g, x + 238, ry + 11, 56, 11, &badge[..bn], sfg);
+
+            if *active {
+                let ext_act = UiAction::KeyholderGrantExtend(*gid);
+                let rev_act = UiAction::KeyholderGrantRevoke(*gid);
+                let ex = x + cw - 134;
+                let rx = x + cw - 72;
+                draw_candy_button(buf, w, h, ex, ry + 7, 54, 22, 6, ButtonStyle::Normal, gui.btn_state(ext_act), pal);
+                draw_sans_sm(buf, w, h, g, ex + 10, ry + 11, 40, b"+5m", pal.text);
+                gui.push_hit(ex, ry + 6, 54, 24, ext_act);
+                draw_candy_button(buf, w, h, rx, ry + 7, 58, 22, 6, ButtonStyle::Danger, gui.btn_state(rev_act), pal);
+                draw_sans_sm(buf, w, h, g, rx + 8, ry + 11, 44, b"Revoke", pal.text);
+                gui.push_hit(rx, ry + 6, 58, 24, rev_act);
+            }
+        }
+        row_y += list_h;
+    }
+
+    if let Some(last) = gui.security.diary_lines.last() {
+        let mut msg = [0u8; 96];
+        let pref = b"Audit: ";
+        msg[..pref.len()].copy_from_slice(pref);
+        let take = last.len().min(msg.len() - pref.len());
+        msg[pref.len()..pref.len() + take].copy_from_slice(&last.as_bytes()[..take]);
+        draw_mono(buf, w, h, g, x + 14, row_y + 4, cw - 28, &msg[..pref.len() + take], pal.text_dim);
+    }
+
+    card_h + 12
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_choke_firewall_card(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    g: &mut Glyphs,
+    gui: &mut GuiState,
+    pal: &CandyPalette,
+    x: i32,
+    y: i32,
+    cw: i32,
+) -> i32 {
+    let show_n = gui.security.firewall.len().min(10);
+    let list_h = if show_n == 0 { 28 } else { show_n as i32 * 36 };
+    let card_h = 98 + list_h;
+    draw_noir_card(buf, w, h, x, y, cw, card_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Choke Per-App Firewall Rules", pal.text);
+    draw_sans_sm(
+        buf, w, h, g, x + 14, y + 29, cw - 28,
+        b"Enforced on socket connect/send/listen alongside +net permissions (/system/choke/rules).",
+        pal.text_dim,
+    );
+
+    let bar_y = y + 52;
+    let app = security::CHOKE_APPS[gui.security.fw_app_idx % security::CHOKE_APPS.len()];
+    let action_lbl: &[u8] = if gui.security.fw_allow { b"Allow" } else { b"Deny" };
+    let dir_lbl: &[u8] = if gui.security.fw_dir_out { b"Out" } else { b"Listen" };
+    let (_, tgt_lbl) = security::CHOKE_TARGETS[gui.security.fw_target_idx % security::CHOKE_TARGETS.len()];
+
+    let mut cx = x + 14;
+    draw_candy_button(buf, w, h, cx, bar_y, 108, 24, 6, ButtonStyle::Normal, gui.btn_state(UiAction::ChokeAppCycle), pal);
+    draw_sans_sm(buf, w, h, g, cx + 8, bar_y + 5, 92, app.as_bytes(), pal.text);
+    gui.push_hit(cx, bar_y, 108, 24, UiAction::ChokeAppCycle);
+    cx += 114;
+
+    draw_candy_button(
+        buf, w, h, cx, bar_y, 56, 24, 6,
+        if gui.security.fw_allow { ButtonStyle::Active } else { ButtonStyle::Danger },
+        gui.btn_state(UiAction::ChokeActionToggle),
+        pal,
+    );
+    draw_sans_sm(buf, w, h, g, cx + 10, bar_y + 5, 40, action_lbl, pal.text);
+    gui.push_hit(cx, bar_y, 56, 24, UiAction::ChokeActionToggle);
+    cx += 62;
+
+    draw_candy_button(buf, w, h, cx, bar_y, 58, 24, 6, ButtonStyle::Normal, gui.btn_state(UiAction::ChokeDirToggle), pal);
+    draw_sans_sm(buf, w, h, g, cx + 8, bar_y + 5, 44, dir_lbl, pal.text);
+    gui.push_hit(cx, bar_y, 58, 24, UiAction::ChokeDirToggle);
+    cx += 64;
+
+    draw_candy_button(buf, w, h, cx, bar_y, 74, 24, 6, ButtonStyle::Normal, gui.btn_state(UiAction::ChokeTargetCycle), pal);
+    draw_sans_sm(buf, w, h, g, cx + 8, bar_y + 5, 60, tgt_lbl, pal.text);
+    gui.push_hit(cx, bar_y, 74, 24, UiAction::ChokeTargetCycle);
+
+    let rst_x = x + cw - 76;
+    let add_x = rst_x - 76;
+    draw_candy_button(buf, w, h, add_x, bar_y, 70, 24, 6, ButtonStyle::Active, gui.btn_state(UiAction::ChokeAddRule), pal);
+    draw_sans_sm(buf, w, h, g, add_x + 8, bar_y + 5, 58, b"Add Rule", pal.text);
+    gui.push_hit(add_x, bar_y, 70, 24, UiAction::ChokeAddRule);
+
+    draw_candy_button(buf, w, h, rst_x, bar_y, 62, 24, 6, ButtonStyle::Normal, gui.btn_state(UiAction::ChokeResetDefaults), pal);
+    draw_sans_sm(buf, w, h, g, rst_x + 8, bar_y + 5, 48, b"Defaults", pal.text_dim);
+    gui.push_hit(rst_x, bar_y, 62, 24, UiAction::ChokeResetDefaults);
+
+    let row_y = y + 86;
+    if show_n == 0 {
+        draw_sans_sm(buf, w, h, g, x + 14, row_y + 4, cw - 28, b"No Choke firewall rules configured.", pal.text_dim);
+    } else {
+        let mut lines = [([0u8; 96], 0usize, false, false); 10];
+        for (i, rule) in gui.security.firewall.rules().take(show_n).enumerate() {
+            let n = rule.format_into(&mut lines[i].0);
+            let protected = rule.allow && sex_net::firewall::is_protected_recovery_program(rule.program());
+            lines[i].1 = n;
+            lines[i].2 = rule.allow;
+            lines[i].3 = protected;
+        }
+        for (i, (text, n, allow, protected)) in lines.iter().take(show_n).enumerate() {
+            let ry = row_y + i as i32 * 36;
+            if i > 0 {
+                fill_solid(buf, w, h, x + 14, ry, cw - 28, 1, pal.hairline);
+            }
+            draw_mono(buf, w, h, g, x + 14, ry + 11, cw - 170, &text[..*n], pal.text);
+            if *protected {
+                draw_candy_badge(buf, w, h, x + cw - 96, ry + 8, 82, 20, pal.control, pal);
+                draw_sans_bold(buf, w, h, g, x + cw - 86, ry + 11, 68, 11, b"Protected", pal.text_dim);
+            } else {
+                let tog_act = UiAction::ChokeToggleRule(i);
+                let rem_act = UiAction::ChokeRemoveRule(i);
+                let tx = x + cw - 122;
+                let rx = x + cw - 58;
+                draw_candy_button(
+                    buf, w, h, tx, ry + 7, 58, 22, 6,
+                    if *allow { ButtonStyle::Active } else { ButtonStyle::Danger },
+                    gui.btn_state(tog_act),
+                    pal,
+                );
+                draw_sans_sm(buf, w, h, g, tx + 10, ry + 11, 42, if *allow { b"Allow" } else { b"Deny" }, pal.text);
+                gui.push_hit(tx, ry + 6, 58, 24, tog_act);
+
+                draw_candy_button(buf, w, h, rx, ry + 7, 44, 22, 6, ButtonStyle::Normal, gui.btn_state(rem_act), pal);
+                draw_sans_sm(buf, w, h, g, rx + 10, ry + 11, 28, b"Del", pal.text_dim);
+                gui.push_hit(rx, ry + 6, 44, 24, rem_act);
+            }
+        }
+    }
+    card_h + 12
 }
 
 /// Shared GPT partition map, clickable replaceable partition list, and safety summary
@@ -6102,5 +6381,29 @@ mod snapshots {
         gui.view = SidebarView::Trackpad;
         render_gui(&mut buf[..sw * sh], sw, sh, &mut g, &mut gui, &m);
         dump("short", &buf[..sw * sh], sw, sh);
+    }
+
+    #[test]
+    fn privacy_renders_keyholder_grants_and_choke_firewall_hitboxes() {
+        let mut g = Glyphs::new();
+        let mut gui = GuiState::new();
+        let m = Model::new(Config::new());
+        gui.security.load(None, None, None, None, 100);
+        assert!(gui.security.issue_timed_grant(true, 100));
+        let gid = gui.security.grants.grants[0].id;
+        assert!(gui.security.add_firewall_rule());
+        let user_rule_idx = gui.security.firewall.len() - 1;
+        gui.view = SidebarView::Privacy;
+        let (w, h) = (1024, 1800);
+        let mut buf = vec![0u32; w * h];
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m);
+        assert!(gui.hit_count < MAX_HITS);
+        let has_hit = |a: UiAction| gui.hits[..gui.hit_count].iter().flatten().any(|hit| hit.action == a);
+        assert!(has_hit(UiAction::KeyholderGrantIssue));
+        assert!(has_hit(UiAction::KeyholderGrantExtend(gid)));
+        assert!(has_hit(UiAction::KeyholderGrantRevoke(gid)));
+        assert!(has_hit(UiAction::ChokeAddRule));
+        assert!(has_hit(UiAction::ChokeToggleRule(user_rule_idx)));
+        assert!(has_hit(UiAction::ChokeRemoveRule(user_rule_idx)));
     }
 }

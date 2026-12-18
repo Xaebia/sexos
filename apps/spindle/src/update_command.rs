@@ -126,22 +126,72 @@ pub fn rollback(sb: &mut Scrollback) {
     if !unsafe { FS.start_update(&[b"rollback"], sb) } { sb.push(b"The disk is busy; try again."); }
 }
 
-/// `boot once ENTRY` (`nvidia` for the NVIDIA GPU entry) or `boot rollback`.
+/// `boot measure`, `boot once ENTRY` (`nvidia` for the NVIDIA GPU entry) or `boot rollback`.
 /// For `once`, Files points the boot menu at that entry for the next start alone;
 /// it puts the usual default back as soon as it starts. Then `restart`.
 pub fn boot_once(args: &[u8], sb: &mut Scrollback) {
     let trimmed = args.trim_ascii();
+    if trimmed.eq_ignore_ascii_case(b"measure") {
+        boot_measure(sb);
+        return;
+    }
     if trimmed.eq_ignore_ascii_case(b"rollback") {
         rollback(sb);
         return;
     }
-    let Some(rest) = trimmed.strip_prefix(b"once") else { sb.push(b"Usage: boot once ENTRY|nvidia | boot rollback"); return };
+    let Some(rest) = trimmed.strip_prefix(b"once") else { sb.push(b"Usage: boot measure | boot once ENTRY|nvidia | boot rollback"); return };
     let title = rest.trim_ascii();
     let title = if title.eq_ignore_ascii_case(b"nvidia") { NVIDIA_ENTRY } else { title };
-    if title.is_empty() { sb.push(b"Usage: boot once ENTRY|nvidia | boot rollback"); return; }
+    if title.is_empty() { sb.push(b"Usage: boot measure | boot once ENTRY|nvidia | boot rollback"); return; }
     if unsafe { UPDATE.busy() } { sb.push(b"An update is running; try again when it is done."); return; }
     sex_pdx::serial_record!("[spindle.boot.once] entry={}", core::str::from_utf8(title).unwrap_or("?"));
     if !unsafe { FS.start_update(&[b"once", title], sb) } { sb.push(b"The disk is busy; try again."); }
+}
+
+fn boot_measure(sb: &mut Scrollback) {
+    use sex_pdx::crash_log as crash;
+    let Some(mb) = crash::boot_measure() else {
+        sb.push(b"Measured boot: unavailable or unverified.");
+        sex_pdx::serial_record!("[spindle.boot.measure] status=unavailable");
+        return;
+    };
+    let mut hdr = [0u8; 96];
+    let mut hlen = 0usize;
+    let status_lbl = mb.status.label();
+    for part in [b"Measured boot: " as &[u8], status_lbl.as_bytes(), b" (modules="] {
+        let take = part.len().min(hdr.len() - hlen);
+        hdr[hlen..hlen + take].copy_from_slice(&part[..take]);
+        hlen += take;
+    }
+    let mut digits = [0u8; 8];
+    let mut m = mb.module_count as usize;
+    let mut di = digits.len();
+    loop { di -= 1; digits[di] = b'0' + (m % 10) as u8; m /= 10; if m == 0 { break; } }
+    let dslice = &digits[di..];
+    let take = dslice.len().min(hdr.len() - hlen);
+    hdr[hlen..hlen + take].copy_from_slice(&dslice[..take]);
+    hlen += take;
+    if hlen < hdr.len() { hdr[hlen] = b')'; hlen += 1; }
+    sb.push(&hdr[..hlen]);
+    let mut push_pcr = |label: &str, bytes: &[u8; 32]| {
+        let mut hex = [0u8; 64];
+        let n = crash::hex_into(bytes, &mut hex);
+        let mut line = [0u8; 96];
+        let mut at = 0usize;
+        for part in [label.as_bytes(), &hex[..n]] {
+            let take = part.len().min(line.len() - at);
+            line[at..at + take].copy_from_slice(&part[..take]);
+            at += take;
+        }
+        sb.push(&line[..at]);
+    };
+    push_pcr("  pcr0(kernel):   ", &mb.pcr_kernel);
+    push_pcr("  pcr1(modules):  ", &mb.pcr_modules);
+    push_pcr("  pcr2(manifest): ", &mb.pcr_manifest);
+    push_pcr("  digest:         ", &mb.digest);
+    let mut dhex = [0u8; 64];
+    let dn = crash::hex_into(&mb.digest, &mut dhex);
+    sex_pdx::serial_record!("[spindle.boot.measure] status={} modules={} digest={}", status_lbl, mb.module_count, core::str::from_utf8(&dhex[..dn]).unwrap_or("?"));
 }
 
 /// Where `firmware nvidia` takes the pack from by default (`fetch URL /NVGSP.PAK` first).

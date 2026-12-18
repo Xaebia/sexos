@@ -134,6 +134,16 @@ pub fn about(data: &[u8], out: &mut [u8]) -> usize {
         }
         _ => w.put("  Boot image hash: Files did not say.\n"),
     }
+    match (field(data, "boot_measure_status"), field(data, "boot_measure")) {
+        (Some(st), Some(d)) => {
+            w.put("  Measured boot: "); w.put(text(st));
+            if let Some(m) = field(data, "boot_measure_modules").and_then(num) {
+                w.put(" ("); w.num(m); w.put(" modules)");
+            }
+            w.put(", PCR digest "); w.put(text(d)); w.put("\n");
+        }
+        _ => {}
+    }
     w.at
 }
 /// Files is still hashing the boot image: ask again soon.

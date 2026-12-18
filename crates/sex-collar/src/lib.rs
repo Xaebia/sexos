@@ -11,9 +11,15 @@
 extern crate alloc;
 
 pub mod broker;
+pub mod timed_grants;
 pub use broker::{
     AuditEntry, AuditKind, AuditLog, BrokerConfig, Lease, LeaseBroker, LeaseError, LeaseId,
     LeaseRequest, LeaseState, LeaseToken,
+};
+pub use timed_grants::{
+    authorize_keyholder_grant_op, validate_grant_params, validate_timed_grant, TimedGrant,
+    TimedGrantError, TimedGrantStore, DIARY_PATH_AT, MAX_KEYHOLDER_GRANTS,
+    MAX_KEYHOLDER_GRANT_TTL_SECS, TIMED_GRANTS_MAX_BYTES, TIMED_GRANTS_PATH, TIMED_GRANTS_PATH_AT,
 };
 
 use alloc::{

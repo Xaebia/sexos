@@ -78,8 +78,15 @@ pub const OP_HOTSWAP: u64 = 8;
 /// r10 = length, r8 = offset (0 starts a new image). `OP_HOTSWAP` with r10 = 0 swaps in
 /// what was gathered, so the caller never holds the whole image.
 pub const OP_HOTSWAP_PART: u64 = 9;
+/// rdx: buffer of `MEASURED_BOOT_BYTES`. Copies the kernel's boot-time PCR extend chain
+/// (`MeasuredBoot`: kernel, Limine modules, manifest). Files, Shell and Spindle only.
+pub const OP_BOOT_MEASURE: u64 = 10;
 /// Maximum ELF size accepted by `OP_HOTSWAP` (8 MiB, within a server's 16 MiB slot).
 pub const HOTSWAP_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Byte offset inside `fs::BOOT_FACTS_SLOT` where `MeasuredBoot` is stored.
+pub const BOOT_FACTS_MEASURED_OFFSET: usize = 128;
+pub const MEASURED_BOOT_BYTES: usize = 160;
+pub const MEASURED_BOOT_MAGIC: [u8; 8] = *b"SEXMBOOT";
 
 /// The kernel's message to Files (caller 0) when it holds a record Files has not seen.
 pub const OP_NOTICE: u64 = 0x0C5A_0001;
@@ -461,6 +468,127 @@ pub fn hotswap_part(pd: u32, at: usize, bytes: &[u8]) -> Result<(), u64> {
     if status == OK { Ok(()) } else { Err(status) }
 }
 
+/// Verification status of a `MeasuredBoot` PCR chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MeasureStatus {
+    Unverified = 0,
+    Verified = 1,
+    Degraded = 2,
+}
+
+impl MeasureStatus {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Unverified),
+            1 => Some(Self::Verified),
+            2 => Some(Self::Degraded),
+            _ => None,
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unverified => "unverified",
+            Self::Verified => "verified",
+            Self::Degraded => "degraded",
+        }
+    }
+}
+
+/// Boot-time PCR-style measurement digest chain recorded by the kernel from Limine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeasuredBoot {
+    pub version: u32,
+    pub status: MeasureStatus,
+    pub module_count: u16,
+    pub pcr_kernel: [u8; 32],
+    pub pcr_modules: [u8; 32],
+    pub pcr_manifest: [u8; 32],
+    pub digest: [u8; 32],
+}
+
+impl MeasuredBoot {
+    pub const fn empty() -> Self {
+        Self {
+            version: 1,
+            status: MeasureStatus::Unverified,
+            module_count: 0,
+            pcr_kernel: [0; 32],
+            pcr_modules: [0; 32],
+            pcr_manifest: [0; 32],
+            digest: [0; 32],
+        }
+    }
+
+    pub fn encode(&self, out: &mut [u8; MEASURED_BOOT_BYTES]) {
+        *out = [0; MEASURED_BOOT_BYTES];
+        out[0..8].copy_from_slice(&MEASURED_BOOT_MAGIC);
+        out[8..12].copy_from_slice(&self.version.to_le_bytes());
+        out[12] = self.status as u8;
+        out[14..16].copy_from_slice(&self.module_count.to_le_bytes());
+        out[16..48].copy_from_slice(&self.pcr_kernel);
+        out[48..80].copy_from_slice(&self.pcr_modules);
+        out[80..112].copy_from_slice(&self.pcr_manifest);
+        out[112..144].copy_from_slice(&self.digest);
+        let sum = fnv64(&out[..152]);
+        out[152..160].copy_from_slice(&sum.to_le_bytes());
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < MEASURED_BOOT_BYTES || b[0..8] != MEASURED_BOOT_MAGIC {
+            return None;
+        }
+        if u64_at(b, 152) != fnv64(&b[..152]) {
+            return None;
+        }
+        let version = u32_at(b, 8);
+        if version != 1 {
+            return None;
+        }
+        let status = MeasureStatus::from_u8(b[12])?;
+        let module_count = u16::from_le_bytes([b[14], b[15]]);
+        let mut m = Self::empty();
+        m.version = version;
+        m.status = status;
+        m.module_count = module_count;
+        m.pcr_kernel.copy_from_slice(&b[16..48]);
+        m.pcr_modules.copy_from_slice(&b[48..80]);
+        m.pcr_manifest.copy_from_slice(&b[80..112]);
+        m.digest.copy_from_slice(&b[112..144]);
+        Some(m)
+    }
+}
+
+/// Pure caller authorization check for `OP_BOOT_MEASURE` (Rule 3).
+pub fn measured_boot_caller_allowed(pd: u32, spindle_targets: &[u32]) -> bool {
+    pd == 11 || pd == 3 || spindle_targets.contains(&pd)
+}
+
+/// Formats `bytes` as lowercase hex into `out` (returns `2 * bytes.len()`).
+pub fn hex_into(bytes: &[u8], out: &mut [u8]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut at = 0;
+    for &b in bytes {
+        if at + 2 > out.len() {
+            break;
+        }
+        out[at] = HEX[(b >> 4) as usize];
+        out[at + 1] = HEX[(b & 0xF) as usize];
+        at += 2;
+    }
+    at
+}
+
+/// Reads the boot-time `MeasuredBoot` PCR digest chain from the kernel.
+#[cfg(target_arch = "x86_64")]
+pub fn boot_measure() -> Option<MeasuredBoot> {
+    let mut buf = [0u8; MEASURED_BOOT_BYTES];
+    match call(OP_BOOT_MEASURE, 0, buf.as_mut_ptr() as u64) {
+        (OK, _, _) => MeasuredBoot::decode(&buf),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod pushfile_tests {
     use super::*;
@@ -489,5 +617,31 @@ mod pushfile_tests {
         assert!(parse_pushfile_header("SEXOS-PUSHFILE /a 16777217 abcd").is_none());
         assert!(parse_pushfile_header("SEXOS-PUSHFILE /a 10 nothex").is_none());
         assert!(parse_pushfile_header("SEXOS-PUSHFILE /a\x01b 10 abcd").is_none());
+    }
+
+    #[test]
+    fn measured_boot_roundtrip_tamper_and_caller_check() {
+        let mut m = MeasuredBoot::empty();
+        m.status = MeasureStatus::Verified;
+        m.module_count = 14;
+        m.pcr_kernel = [0x11; 32];
+        m.pcr_modules = [0x22; 32];
+        m.pcr_manifest = [0x33; 32];
+        m.digest = [0x44; 32];
+        let mut buf = [0u8; MEASURED_BOOT_BYTES];
+        m.encode(&mut buf);
+        assert_eq!(MeasuredBoot::decode(&buf), Some(m));
+
+        // Tampering any byte invalidates the FNV-64 integrity checksum.
+        let mut bad = buf;
+        bad[113] ^= 0xFF;
+        assert_eq!(MeasuredBoot::decode(&bad), None);
+
+        // Pure caller check: Files (11), Shell (3), and Spindle targets allowed; others denied.
+        assert!(measured_boot_caller_allowed(11, &[19, 20]));
+        assert!(measured_boot_caller_allowed(3, &[19, 20]));
+        assert!(measured_boot_caller_allowed(19, &[19, 20]));
+        assert!(!measured_boot_caller_allowed(0, &[19, 20]));
+        assert!(!measured_boot_caller_allowed(99, &[19, 20]));
     }
 }

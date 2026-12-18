@@ -20,6 +20,7 @@ mod model;
 mod os_migrator;
 mod password_manager;
 mod profile_sync;
+mod security;
 mod setup;
 mod updater;
 mod updates;
@@ -86,8 +87,68 @@ fn save_app_perms(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &s
     }
 }
 
+fn caller_is_keyholder(gui: &GuiState) -> bool {
+    !gui.account.password_set || (gui.account.exists && gui.account.home_state != 1)
+}
+
+fn save_security_grants(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &str) {
+    let grants_str = gui.security.grants.encode();
+    let g_ok = sex_app::files::write(
+        window,
+        sex_collar::TIMED_GRANTS_PATH_AT.as_bytes(),
+        grants_str.as_bytes(),
+    )
+    .is_ok();
+    let diary_str = gui.security.encode_diary();
+    if !diary_str.is_empty() {
+        let _ = sex_app::files::write(
+            window,
+            sex_collar::DIARY_PATH_AT.as_bytes(),
+            diary_str.as_bytes(),
+        );
+    }
+    if g_ok {
+        m.say(notice);
+    } else {
+        m.say("Could not save Keyholder timed grants.");
+    }
+}
+
+fn save_choke_rules(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &str) {
+    let mut buf = [0u8; sex_pdx::app_permissions::FIREWALL_MAX_BYTES];
+    let n = gui.security.firewall.serialize(&mut buf);
+    match sex_app::files::write(window, sex_net::firewall::CHOKE_RULES_PATH_AT, &buf[..n]) {
+        Ok(()) => m.say(notice),
+        Err(_) => m.say("Could not save Choke firewall rules."),
+    }
+}
+
+fn load_security(window: &mut Window, m: &mut Model, gui: &mut GuiState) {
+    let mut gbuf = [0u8; sex_collar::TIMED_GRANTS_MAX_BYTES];
+    let mut rbuf = [0u8; 4096];
+    let mut dbuf = [0u8; 4096];
+    let mut cbuf = [0u8; sex_pdx::app_permissions::FIREWALL_MAX_BYTES];
+    let grants_s = sex_app::files::read(window, sex_collar::TIMED_GRANTS_PATH_AT.as_bytes(), &mut gbuf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&gbuf[..n]).ok());
+    let rules_s = sex_app::files::read(window, b"@/system/collar/rules", &mut rbuf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&rbuf[..n]).ok());
+    let diary_s = sex_app::files::read(window, sex_collar::DIARY_PATH_AT.as_bytes(), &mut dbuf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&dbuf[..n]).ok());
+    let choke_s = sex_app::files::read(window, sex_net::firewall::CHOKE_RULES_PATH_AT, &mut cbuf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cbuf[..n]).ok());
+    let now_s = sex_pdx::get_ticks() / 1000;
+    if gui.security.load(grants_s, rules_s, diary_s, choke_s, now_s) {
+        save_security_grants(window, m, gui, "Auto-revoked expired Keyholder grants.");
+    }
+}
+
 fn load_grants(window: &mut Window, m: &mut Model, gui: &mut GuiState, rows: &mut [grants::Row; grants::ROWS_MAX]) -> usize {
     load_app_perms(window, gui);
+    load_security(window, m, gui);
     let (status, report) = sex_app::files::package(window, pkg::GRANTS, b"", 0);
     let n = if status == sex_pdx::fs::OK { grants::parse(&report, rows) } else { 0 };
     let defaults = [m.values.value(sex_config::id::FIRST_RUN_NETWORK), m.values.value(sex_config::id::FIRST_RUN_MICROPHONE)];
@@ -1987,6 +2048,12 @@ pub extern "C" fn _start() -> ! {
             } else if gui.view == SidebarView::Accounts && gui.keychain.rows[..gui.keychain.count].iter().any(|r| r.has_totp) {
                 refresh_totp_rows(gui);
                 show(&mut window, &m, gui);
+            } else if gui.view == SidebarView::Privacy && gui.security.loaded {
+                let now_s = sex_pdx::get_ticks() / 1000;
+                if gui.security.sweep_expired(now_s) {
+                    save_security_grants(&mut window, &mut m, gui, "Auto-revoked expired Keyholder grant.");
+                }
+                show(&mut window, &m, gui);
             }
             continue;
         };
@@ -2494,6 +2561,79 @@ pub extern "C" fn _start() -> ! {
                             }
                             UiAction::WifiJoinSubmit => {
                                 submit_wifi_join(&mut window, gui, &mut m);
+                            }
+                            UiAction::KeyholderTargetCycle => {
+                                gui.security.grant_target_idx = (gui.security.grant_target_idx + 1) % security::GRANT_TARGETS.len();
+                            }
+                            UiAction::KeyholderRightCycle => {
+                                gui.security.grant_right_idx = (gui.security.grant_right_idx + 1) % security::GRANT_RIGHTS.len();
+                            }
+                            UiAction::KeyholderDurationCycle => {
+                                gui.security.grant_dur_idx = (gui.security.grant_dur_idx + 1) % security::GRANT_DURATIONS.len();
+                            }
+                            UiAction::KeyholderGrantIssue => {
+                                let now_s = sex_pdx::get_ticks() / 1000;
+                                let kh = caller_is_keyholder(gui);
+                                if gui.security.issue_timed_grant(kh, now_s) {
+                                    save_security_grants(&mut window, &mut m, gui, "Issued timed Keyholder elevation grant.");
+                                } else {
+                                    m.say("Keyholder elevation grant refused.");
+                                }
+                            }
+                            UiAction::KeyholderGrantExtend(id) => {
+                                let now_s = sex_pdx::get_ticks() / 1000;
+                                let kh = caller_is_keyholder(gui);
+                                if gui.security.extend_grant(kh, id, 300, now_s) {
+                                    save_security_grants(&mut window, &mut m, gui, "Extended Keyholder grant (+5m).");
+                                } else {
+                                    m.say("Could not extend Keyholder grant.");
+                                }
+                            }
+                            UiAction::KeyholderGrantRevoke(id) => {
+                                let now_s = sex_pdx::get_ticks() / 1000;
+                                let kh = caller_is_keyholder(gui);
+                                if gui.security.revoke_grant(kh, id, now_s) {
+                                    save_security_grants(&mut window, &mut m, gui, "Revoked Keyholder timed grant.");
+                                } else {
+                                    m.say("Could not revoke Keyholder grant.");
+                                }
+                            }
+                            UiAction::ChokeAppCycle => {
+                                gui.security.fw_app_idx = (gui.security.fw_app_idx + 1) % security::CHOKE_APPS.len();
+                            }
+                            UiAction::ChokeActionToggle => {
+                                gui.security.fw_allow = !gui.security.fw_allow;
+                            }
+                            UiAction::ChokeDirToggle => {
+                                gui.security.fw_dir_out = !gui.security.fw_dir_out;
+                            }
+                            UiAction::ChokeTargetCycle => {
+                                gui.security.fw_target_idx = (gui.security.fw_target_idx + 1) % security::CHOKE_TARGETS.len();
+                            }
+                            UiAction::ChokeAddRule => {
+                                if gui.security.add_firewall_rule() {
+                                    save_choke_rules(&mut window, &mut m, gui, "Saved Choke firewall rule.");
+                                } else {
+                                    m.say("Could not add Choke firewall rule.");
+                                }
+                            }
+                            UiAction::ChokeResetDefaults => {
+                                gui.security.reset_firewall_defaults();
+                                save_choke_rules(&mut window, &mut m, gui, "Restored default Choke firewall rules.");
+                            }
+                            UiAction::ChokeToggleRule(idx) => {
+                                if gui.security.toggle_firewall_rule(idx) {
+                                    save_choke_rules(&mut window, &mut m, gui, "Updated Choke firewall rule.");
+                                } else {
+                                    m.say("Protected recovery rule cannot be blocked.");
+                                }
+                            }
+                            UiAction::ChokeRemoveRule(idx) => {
+                                if gui.security.remove_firewall_rule(idx) {
+                                    save_choke_rules(&mut window, &mut m, gui, "Removed Choke firewall rule.");
+                                } else {
+                                    m.say("Protected recovery rule cannot be removed.");
+                                }
                             }
                         }
                         if m.page != old_page && m.on_privacy() { load_grants(&mut window, &mut m, gui, &mut rows); }

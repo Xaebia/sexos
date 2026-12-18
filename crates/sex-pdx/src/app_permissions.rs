@@ -510,6 +510,66 @@ impl PermissionTable {
         self.prune_if_empty(idx);
         had
     }
+
+    /// Ensures Spindle and Tether never remain blocked on upgraded machines (Rule 2).
+    pub fn ensure_recovery_allows(&mut self) {
+        for prog in ["spindle", "tether"] {
+            if self.override_of(prog).and_then(|e| e.net) == Some(false) {
+                let _ = self.clear_net(prog);
+            }
+        }
+    }
+}
+
+/// Files -> Network (`keychain::NET_OP`) policy push sub-verbs (sent only by `FILES_PD = 11`).
+pub const NET_POLICY_BIND: u8 = 10;
+pub const NET_FIREWALL_BEGIN: u8 = 11;
+pub const NET_FIREWALL_PUT: u8 = 12;
+pub const NET_FIREWALL_COMMIT: u8 = 13;
+pub const FIREWALL_MAX_BYTES: usize = 8192;
+
+pub const FILES_PD: u32 = 11;
+
+/// Pure caller authorization check for `sexnet` policy/firewall updates (Rule 3).
+pub const fn is_policy_pusher(caller_pd: u32) -> bool {
+    caller_pd == FILES_PD
+}
+
+/// Pure caller authorization check for mutating `/system/choke/*`, `/system/collar/*`,
+/// and `/system/app-permissions.cfg` via Files (Rule 3).
+pub fn is_security_file_writer(program: &[u8]) -> bool {
+    program == b"settings" || program == b"tatami"
+}
+
+/// Packs `(target_pd, net_permitted, program_name)` into `(a0, a1, a2)` for `NET_POLICY_BIND`.
+pub fn encode_policy_bind(target_pd: u32, net_permitted: bool, program: &[u8]) -> (u64, u64, u64) {
+    let mut name = [0u8; MAX_NAME_LEN];
+    let n = program.len().min(MAX_NAME_LEN);
+    name[..n].copy_from_slice(&program[..n]);
+    let a0 = (NET_POLICY_BIND as u64)
+        | ((target_pd as u64) << 8)
+        | ((net_permitted as u64) << 40)
+        | ((n as u64) << 48);
+    let a1 = u64::from_le_bytes(name[0..8].try_into().unwrap());
+    let a2 = u64::from_le_bytes(name[8..16].try_into().unwrap());
+    (a0, a1, a2)
+}
+
+/// Decodes `(target_pd, net_permitted, name_buf, name_len)` from `NET_POLICY_BIND`.
+pub fn decode_policy_bind(a0: u64, a1: u64, a2: u64) -> Option<(u32, bool, [u8; MAX_NAME_LEN], usize)> {
+    if (a0 as u8) != NET_POLICY_BIND {
+        return None;
+    }
+    let target_pd = ((a0 >> 8) & 0xFFFF_FFFF) as u32;
+    let net_permitted = ((a0 >> 40) & 1) != 0;
+    let len = ((a0 >> 48) & 0xFF) as usize;
+    if target_pd == 0 || len > MAX_NAME_LEN {
+        return None;
+    }
+    let mut name = [0u8; MAX_NAME_LEN];
+    name[0..8].copy_from_slice(&a1.to_le_bytes());
+    name[8..16].copy_from_slice(&a2.to_le_bytes());
+    Some((target_pd, net_permitted, name, len))
 }
 
 /// Shell -> Files PDX opcode for querying and persisting per-app `+net`/`+cam`/`+mic` overrides.

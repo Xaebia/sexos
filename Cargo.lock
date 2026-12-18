@@ -6606,6 +6606,8 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "salsa20",
  "sha2 0.10.9",
+ "shibari",
+ "zeroize",
 ]
 
 [[package]]
@@ -9672,11 +9674,13 @@ dependencies = [
  "leeloo-wink",
  "serde_json",
  "sex-app",
+ "sex-collar",
  "sex-config",
  "sex-fetch",
  "sex-font",
  "sex-keymap",
  "sex-l10n",
+ "sex-net",
  "sex-pdx",
  "sex-shape",
  "sex-theme",
@@ -10248,6 +10252,7 @@ dependencies = [
  "sex-pdx",
  "sex-program-rules",
  "sex-vmd",
+ "sha2 0.10.9",
  "spin",
  "spinning_top 0.3.0",
  "tap",
@@ -10898,6 +10903,7 @@ dependencies = [
 name = "sexfiles"
 version = "0.1.0"
 dependencies = [
+ "leeloo-keychain",
  "patchwork",
  "sex-config",
  "sex-crypt",
@@ -10910,6 +10916,7 @@ dependencies = [
  "sex-volumes",
  "sexfs",
  "sha2 0.10.9",
+ "shibari",
  "spin",
  "zeroize",
 ]
@@ -10917,6 +10924,12 @@ dependencies = [
 [[package]]
 name = "sexfs"
 version = "0.1.0"
+dependencies = [
+ "leeloo-keychain",
+ "sex-crypt",
+ "shibari",
+ "zeroize",
+]
 
 [[package]]
 name = "sexgate"

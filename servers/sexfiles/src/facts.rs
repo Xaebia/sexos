@@ -59,6 +59,15 @@ pub fn answer(mut fs: Option<&mut Fs<'static, Disk>>, topic: u64, out: &mut [u8]
         }
         f::ABOUT => {
             crate::updater::facts(&mut t);
+            if let Ok(view) = sex_pdx::memory_region_view(w::BOOT_FACTS_SLOT, 0, 4096, QUERY_VIEW | READ) {
+                let page = unsafe { core::slice::from_raw_parts(view.virtual_address as *const u8, 4096) };
+                if let Some(mb) = sex_pdx::crash_log::MeasuredBoot::decode(&page[sex_pdx::crash_log::BOOT_FACTS_MEASURED_OFFSET..]) {
+                    let mut hex = [0u8; 64];
+                    let n = sex_pdx::crash_log::hex_into(&mb.digest, &mut hex);
+                    let dstr = core::str::from_utf8(&hex[..n]).unwrap_or("?");
+                    t.push_str(&format!("boot_measure_status={}\nboot_measure_modules={}\nboot_measure={}\n", mb.status.label(), mb.module_count, dstr));
+                }
+            }
             match image() {
                 Some((len, Ok(hash))) => {
                     t.push_str(&format!("image_bytes={}\nimage=", len));
