@@ -113,11 +113,21 @@ fn module_bytes(name: &str) -> Option<(u64, u64, u64)> {
     Some((virt - hhdm, len, aligned))
 }
 
-fn paired_group(provider: u32, provider_slot: fn(usize) -> u64, client_slot: u64, region_base: u32, bytes: u64, offset: usize, clients: impl Iterator<Item = u32>) {
+/// One pair per client, at consecutive indexes from `offset`; `None` keeps its index unused.
+fn paired_group(provider: u32, slot: impl Fn(usize) -> u64, client_slot: u64, region_base: u32, bytes: u64, offset: usize, clients: impl Iterator<Item = Option<u32>>) {
     for (i, client) in clients.enumerate() {
-        let idx = offset + i;
-        paired_at(provider, client, provider_slot(idx), client_slot, region_base + idx as u32, bytes, true);
+        let (idx, Some(client)) = (offset + i, client) else { continue };
+        paired_at(provider, client, slot(idx), client_slot, region_base + idx as u32, bytes, true);
     }
+}
+
+fn paired_client_service(provider: u32, slot: fn(usize) -> u64, client_slot: u64, region_base: u32, bytes: u64, mid_offset: usize, mid: impl Iterator<Item = Option<u32>>, prog_offset: usize) {
+    use sex_pdx::app_catalog as cat;
+    require_boot();
+    if provider == 0 { return; }
+    paired_group(provider, slot, client_slot, region_base, bytes, 0, cat::SPINDLE_TARGETS.into_iter().map(Some));
+    paired_group(provider, slot, client_slot, region_base, bytes, mid_offset, mid);
+    paired_group(provider, slot, client_slot, region_base, bytes, prog_offset, cat::INCARNATIONS.iter().filter(|i| i.app == cat::App::Program).map(|r| Some(r.target)));
 }
 
 fn assert_leaf_pte(va: u64, pkey: u8, flags: u64, label: &str) {
@@ -164,7 +174,8 @@ pub fn init_boot_facts(files: u32) {
         guid[8..16].copy_from_slice(&u.d);
         unsafe {
             core::ptr::copy_nonoverlapping(guid.as_ptr(), (physical + hhdm) as *mut u8, 16);
-            // The file record as Limine wrote it, from `media_type` on.
+            // The file record as Limine wrote it, from `media_type` on: Limine 7 has a word the
+            // crate's layout lacks before the UUIDs, so Files matches GUIDs in it at any offset.
             core::ptr::copy_nonoverlapping((file as *const limine::file::File as *const u8).add(40), (physical + hhdm + 16) as *mut u8, 80);
         }
         crate::serial_println!("[boot.facts] partition={:08x}-{:04x}-{:04x}-{:02x}{:02x} part_index={}", u.a, u.b, u.c, u.d[0], u.d[1], file.partition_index);
@@ -177,11 +188,8 @@ pub fn init_boot_facts(files: u32) {
 /// network service alone.
 pub fn init_web_regions(net: u32) {
     use sex_pdx::{app_catalog as cat, web as w};
-    require_boot();
-    if net == 0 { return; }
-    paired_group(net, w::provider_slot, w::CLIENT_SLOT, w::REGION_ID_BASE, w::REGION_BYTES as u64, 0, cat::SPINDLE_TARGETS.into_iter());
-    paired_group(net, w::provider_slot, w::CLIENT_SLOT, w::REGION_ID_BASE, w::REGION_BYTES as u64, cat::SPINDLE_TARGETS.len(), sex_pdx::browser_sources::PLANS.iter().map(|p| p.target()));
-    paired_group(net, w::provider_slot, w::CLIENT_SLOT, w::REGION_ID_BASE, w::REGION_BYTES as u64, w::PROGRAM_INDEX_BASE, cat::INCARNATIONS.iter().filter(|i| i.app == cat::App::Program).map(|r| r.target));
+    // Program rows too. A run reaches the network only once Shell binds it there.
+    paired_client_service(net, w::provider_slot, w::CLIENT_SLOT, w::REGION_ID_BASE, w::REGION_BYTES as u64, cat::SPINDLE_TARGETS.len(), sex_pdx::browser_sources::PLANS.iter().map(|p| Some(p.target())), w::PROGRAM_INDEX_BASE);
 }
 /// One region per possible Spindle and program row for the file protocol, shared with Files alone.
 // The file-region client list names the GPU service by number (fs.rs is shared with
@@ -191,12 +199,10 @@ const _: () = assert!(sex_pdx::fs::SERVICE_CLIENTS[0] == sex_pdx::nvidia_gpu::GP
 const _: () = assert!(sex_pdx::fs::PROGRAM_INDEX_BASE
     + sex_pdx::app_catalog::count(sex_pdx::app_catalog::App::Program) <= 64);
 pub fn init_fs_regions(files: u32) {
-    use sex_pdx::{app_catalog as cat, fs as w};
-    require_boot();
-    if files == 0 { return; }
-    paired_group(files, w::provider_slot, w::CLIENT_SLOT, w::REGION_ID_BASE, w::REGION_BYTES as u64, 0, cat::SPINDLE_TARGETS.into_iter());
-    paired_group(files, w::provider_slot, w::CLIENT_SLOT, w::REGION_ID_BASE, w::REGION_BYTES as u64, w::SERVICE_INDEX_BASE, w::SERVICE_CLIENTS.into_iter().filter(|&c| DOMAIN_REGISTRY.get(c).is_some()));
-    paired_group(files, w::provider_slot, w::CLIENT_SLOT, w::REGION_ID_BASE, w::REGION_BYTES as u64, w::PROGRAM_INDEX_BASE, cat::INCARNATIONS.iter().filter(|i| i.app == cat::App::Program).map(|r| r.target));
+    use sex_pdx::fs as w;
+    // Services (the GPU service's firmware read), only where the service was spawned.
+    // Each program row too: what it may reach there is decided by Files, per run.
+    paired_client_service(files, w::provider_slot, w::CLIENT_SLOT, w::REGION_ID_BASE, w::REGION_BYTES as u64, w::SERVICE_INDEX_BASE, w::SERVICE_CLIENTS.into_iter().map(|c| DOMAIN_REGISTRY.get(c).is_some().then_some(c)), w::PROGRAM_INDEX_BASE);
 }
 /// The file Files last read, as a copy only the kernel can reach: Files keeps write
 /// access to its region, and a checked file must stay the file that gets used. The copy
@@ -674,10 +680,13 @@ fn document_selftest(files: u32, clients: [u32; sex_pdx::document_buffer::CLIENT
             assert_denied(client, 55, wrong_slot, 0, 0, 0, "DOCUMENT_TEST_WRONG_SLOT");
         }
         assert_denied(client, 54, CLIENT_SLOT, BYTES - 1, 2, (QUERY_VIEW | READ) as u64, "DOCUMENT_TEST_BOUNDS");
+        // Check the actual GLOBAL_VAS leaf permissions as well as authority
+        // replies. No second address space or client-side writable alias exists.
         for page in (0..BYTES).step_by(4096) {
             assert_leaf_pte(reader[1] + page, client.pku_key, 5, "DOCUMENT_TEST_CLIENT_LEAF");
         }
         views[index] = (writer[1], reader[1]);
+        // Different full-buffer patterns survive subsequent peer publication.
         unsafe { core::ptr::write_bytes(writer[1] as *mut u8, index as u8 + 1, BYTES as usize); }
         pairs += 1;
     }
@@ -710,11 +719,16 @@ pub fn init(drive: u32, display: u32, usb: u32, net: u32, files: u32) {
     }
     init_pairs(&[
         (files, drive, sex_pdx::SLOT_BLOCK_BUFFER, sex_pdx::SLOT_BLOCK_BUFFER, 4, sex_pdx::BLOCK_MAX_RUN, true),
+        // USB sticks: sectors move between SexUSB and Files through this region.
         (files, usb, sex_pdx::usb_disk::BUFFER_SLOT, sex_pdx::usb_disk::BUFFER_SLOT, sex_pdx::usb_disk::REGION_ID, sex_pdx::usb_disk::BUFFER_BYTES, true),
+        // USB network adapters: frames move between SexUSB and SexNet through this region.
         (net, usb, sex_pdx::usb_net::SLOT, sex_pdx::usb_net::SLOT, sex_pdx::usb_net::REGION_ID, sex_pdx::usb_net::BYTES, true),
         (drive, display, sex_pdx::SLOT_FRAME_REGION, sex_pdx::SLOT_FRAME_REGION, 5, 3 * 1024 * 1024, false),
     ]);
+    // Files' caches and free-space maps are sized by the disk it finds.
     crate::service_memory::reserve(files);
+    // The network service makes a flow (window, queue, TLS buffers) for each connection
+    // programs open, so its memory grows with them.
     crate::service_memory::reserve(net);
     if drive != 0 && files != 0 {
         negative_selftest(DOMAIN_REGISTRY.get(drive).unwrap(), DOMAIN_REGISTRY.get(files).unwrap());
@@ -750,6 +764,8 @@ fn negative_selftest(pd: &ProtectionDomain, route_holder: &ProtectionDomain) {
         assert_denied(route_holder, number, sex_pdx::SLOT_BLOCK, 0, 4096, QUERY_VIEW as u64, "REGION_TEST_WRONG_KIND");
         checked += 1;
     }
+    // Mandatory wrong-kind checks use sexfiles' real block route. Drive has no
+    // shell route, and its PCI caps are valid views, so neither tests wrong kind.
     assert!(matches!(route_holder.find_capability(sex_pdx::SLOT_BLOCK as u32).map(|cap| cap.data),
         Some(CapabilityData::Domain(target)) if target == pd.id), "REGION_TEST_WRONG_KIND_ROUTE_MISSING");
     for (offset, length, rights) in [
@@ -1012,6 +1028,7 @@ pub fn init_font_pack(display: u32, shell: u32) {
     let Some((phys, len, length)) = module_bytes(f::MODULE) else {
         crate::serial_println!("[boot.fonts.absent]"); return
     };
+    // Display, the Shell and every app row: Quil, Kaleidoscope, Spindle and programs.
     let apps = sex_pdx::app_catalog::INCARNATIONS.iter().map(|i| i.target);
     let mut n = 0;
     for target in [display, shell].into_iter().chain(apps) {
@@ -1072,6 +1089,7 @@ pub fn init_bluetooth(usb: u32, cufflinks: u32, files: u32, bell: u32, shell: u3
     init_pairs(&[
         (usb, cufflinks, b::SLOT, b::SLOT, b::REGION_ID, b::BYTES, true),
         (bell, cufflinks, a::SLOT, a::SLOT, a::REGION_ID, a::BYTES, true),
+        // The desktop's Bluetooth panel: a shared region and Cufflinks's wake route to the Shell.
         (shell, cufflinks, u::SLOT, u::SLOT, u::REGION_ID, u::BYTES, true),
     ]);
     if let Some(up) = (usb != 0).then(|| DOMAIN_REGISTRY.get(usb)).flatten() { up.grant_capability(b::NOTIFY_SLOT, CapabilityData::Domain(cufflinks)); }

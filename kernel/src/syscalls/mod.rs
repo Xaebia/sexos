@@ -501,7 +501,7 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         42 => 0, // SYS_SET_STATE: nothing to record.
 
         52 => { // SYS_NET_DIAG
-            if rdi <= 1 { 0 } else { u64::MAX }
+            if rdi <= 9 { 0 } else { u64::MAX }
         },
 
         70 => { // PDX_WAIT_SELF_TICKS: bounded delay, current BOOT task only.

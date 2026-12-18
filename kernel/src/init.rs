@@ -154,7 +154,12 @@ pub fn init() {
             Err(e) => { serial_println!("[kernel.spawn.{}] failed={}", name, e); 0 }
         }
     };
+    // The ACPI service: firmware AML in ring 3, in the Senses organ (lid, battery,
+    // thermal). Optional: without it the kernel still shuts down, restarts and hears
+    // the power button from the tables alone.
     let sexacpi_id = spawn_opt("sexacpi", sex_pdx::power::ACPI_SERVICE_PD, sex_pdx::power::ACPI_SERVICE_KEY, "sexacpi", "senses");
+    // Denim, compressed memory: a program's cold heap pages packed in Denim's own
+    // memory. Optional: without it no page ever goes out.
     let denim_id = spawn_opt("/denim", sex_pdx::denim::DENIM_PD, sex_pdx::denim::DENIM_KEY, "denim", "memory");
     let cufflinks_id = spawn_opt("/cufflinks", sex_pdx::bt_hci::CUFFLINKS_PD, sex_pdx::bt_hci::CUFFLINKS_KEY, "cufflinks", "senses");
     let sexuvc_id = spawn_opt("/sexuvc", sex_pdx::usb_uvc::SEXUVC_PD, sex_pdx::usb_uvc::SEXUVC_KEY, "sexuvc", "senses");
@@ -284,6 +289,17 @@ pub fn init() {
     crate::boot_memory::init_web_regions(sexnet_id);
     crate::program_tenancy::claim_regions();
     const _: () = assert!(crate::service_restart::SADDLE_PD == sex_pdx::pci_command::SADDLE_PD);
+    // The network service parses the internet, so it is the one most likely to fall over.
+    // Files holds the disk, but its filesystem commits atomically, so a fresh run remounts it.
+    // Input keeps nothing but what is in flight; a new run picks up the next key.
+    // Bell's sound state is rebuilt by its own start; its paging check runs once.
+    // Display: the screen comes back from BOOT's handoff; Shell shows its windows again.
+    // Shell: a new run rebuilds its windows from the app catalog.
+    // Denim: a new run ends the runs whose pages the old one held (`denim::RESET`).
+    // Saddle: an outside driver that faults starts again on a reset device.
+    // Drive: a new run resets its controller and serves the same disk; Files sends a
+    // call the old run took again (sex_pdx::crash_log::PEER_RESTARTED).
+    // USB: a new run resets the host controller and finds the same devices again.
     for (id, dom) in [
         (sexnet_id, 13), (sexfiles_id, 11), (sexinput_id, 4), (sexbell_id, 10),
         (sexdisp_id, 1), (silkshell_id, 3), (denim_id, sex_pdx::denim::DENIM_PD as u8),
@@ -371,6 +387,8 @@ pub fn init() {
         if rights&sex_pdx::power::FIRMWARE!=0 {crate::hal::acpi::set_firmware(holder);}
         serial_println!("[boot.power.grant] holder={} role={} slot={} rights={:#x} runtime_mint=0",holder,role,sex_pdx::power::SLOT,rights);
     }
+    // ACPI finds the touchpad (firmware alone knows its bus and address) and tells Input.
+    // The power broker wakes the NVIDIA GPU's driver once the GPU is powered (hybrid graphics).
     for (target, slot, tag, col) in [
         (sexinput_id, sex_pdx::touchpad::ROUTE_SLOT, "touchpad", "BOOT_TOUCHPAD_ROUTE_COLLISION"),
         (sexgpu_id, sex_pdx::nvidia_gpu::ACPI_SLOT, "gpu.wake", "BOOT_GPU_WAKE_ROUTE_COLLISION"),
@@ -395,6 +413,8 @@ pub fn init() {
         assert!(sex_pdx::network_config::Config::CONTROLLED.tls_endpoint().is_some(),"BOOT_TLS_ENDPOINT_PROFILE");
         serial_println!("[boot.network.tls] holder={} task={} consumer={} consumer_task={} profile=1 peer_port=46080 origin=immutable_boot_profile runtime_mint=0",sexnet_id,trust_grant.holder.task,plan.target(),trust_grant.consumer.task);
     }
+    // Two finite Spindle incarnations share only the fixed peer service edge.
+    // This is BOOT genesis; neither app receives NIC metadata or config rights.
     assert!(sexnet_id!=0,"BOOT_SPINDLE_NETWORK_SERVICE");
     for row in sex_pdx::app_catalog::INCARNATIONS.iter() {
         let pd=crate::ipc::DOMAIN_REGISTRY.get(row.target).expect("BOOT_APP_ROUTE_SUBJECT");
@@ -405,13 +425,19 @@ pub fn init() {
                 let task=pd.main_task.load(core::sync::atomic::Ordering::Acquire);
                 serial_println!("[boot.spindle.net.route] target={} task={} slot=18 service={} fixed_peer=1 nic_metadata=0 runtime_mint=0",row.target,unsafe{(*task).id},sexnet_id);
             }
+            // Program rows hold the same fixed peer edge; the network service serves only the runs
+            // Shell binds, and Shell holds a route there for that alone.
             App::Program => {
                 grant_fresh(pd,sex_pdx::SLOT_NET,crate::capability::CapabilityData::Domain(sexnet_id),"BOOT_PROGRAM_NETWORK_COLLISION");
+                // Drag: a program run may make VMs from its own heap pages (sex_pdx::vm, syscall 110).
                 grant_fresh(pd,sex_pdx::vm::SLOT,crate::capability::CapabilityData::Machine(sex_pdx::vm::Grant{holder_pd:row.target}),"BOOT_PROGRAM_VM_COLLISION");
+                // Bell plays a program's sound from that program's own ring; the edge carries
+                // only "my ring has sound" and Bell's own tone and notice calls.
                 if sexbell_id!=0 { grant_fresh(pd,sex_pdx::SLOT_BELL,crate::capability::CapabilityData::Domain(sexbell_id),"BOOT_PROGRAM_BELL_COLLISION"); }
             }
             _ => {}
         }
+        // NVK: program rows and Spindle call the GPU service, which checks the sender per op.
         if sexgpu_id!=0 && matches!(row.app,App::Program|App::Spindle) {
             grant_fresh(pd,sex_pdx::nvidia_gpu::SWEEP_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id),"BOOT_PROGRAM_GPU_COLLISION");
         }
