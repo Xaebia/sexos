@@ -21,6 +21,59 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', '76247c6c09e37912265599eb4390b7eb441f5fdd90aa409acb8f368ef7a4dd9f', 'a536add644e4d0943d9a4ce7e24b19244e7c331b9a3c114fcc3133dcbeb9d137'),  # sleep inhibitors and opt-in AC/lid policy preserve non-blocking ACPI loop, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '6668c1727d54934eb213e4f8f01615bb1dc05adb2ca84358a4db903867b32aab'),  # non-blocking CTL_SLEEP_INHIBIT sync and wake_count re-arm stay inside bounded 1..64 tick wait loop, 2026-12-18
+
+    ('acpi', '22752c1d8395933daf8adc6474818019ce3d9e65a08a2fe0ccc452b9e65209db', '2091b947a395b68bdfec1603f7d69b627cafdaf0ddf02ffdc5101f1e8c33c1b8'),  # sleep policy sync and explicit S3 refusal preserve non-blocking ACPI loop, 2026-12-18
+
+    ('acpi', '22752c1d8395933daf8adc6474818019ce3d9e65a08a2fe0ccc452b9e65209db', 'a3096a0da2a9153f3f69f02f53f7bc4aa5c19ad7b195b05aba5134b1abaf2475'),  # sleep policy sync and explicit S3 refusal preserve non-blocking ACPI loop, 2026-12-18
+
+    ('timed', 'servers/sexusb/src/main.rs', '4418da5e4be986963ce300c905f1d910cb1fad99a7e856a8c232ae5cd5309025'),  # OP_DEVICE_SLEEP wake running check and nonzero sleep_ack leave bounded xHCI wait loop unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', 'd387311a0c7f89eb0a3d531a6c33f010e7990bf70b08b2c17f66e86057e301e7'),  # OP_DEVICE_SLEEP wake health status and nonzero sleep_ack leave event-driven wait unchanged, 2026-12-18
+
+    ('acpi', '299ec19677e722893fdc130590de6d189399b137eb502eb652ef527cbf74e843', '72cb18b35c99ab29e7c7e317195892a37cb8f67932269a1370e020694aab7b61'),  # s2idle/S3 soak wake sources and docked override preserve non-blocking ACPI service loop, 2026-12-18
+
+    ('timed', 'servers/sexusb/src/main.rs', 'd0e06a3ba8152132b1a5d8fe9d62cfd5c3f817ce878ec2cd9f743847b50e81f2'),  # set_lease_slot and OP_DEVICE_SLEEP auth leave bounded xHCI wait loop unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', 'f222aa5ac77f4d83f0bc52c1d46de3ae67fd55d2fb31e172178b8079165496eb'),  # OP_DEVICE_SLEEP auth check is non-blocking and leaves event-driven wait unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '93589c1938ee63b330f5add2ea385a04dadb1632e440af974692ec88b7231627'),  # non-blocking SleepSoakRunner and wake_count re-arm fit inside bounded 1..64 tick wait loop, 2026-12-18
+
+    ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', 'a809a59abf7832c5e7be9c387a540d385cb18daca765af36f0f3db08b527936f'),  # MW3 Lane 5: restricted power::RAPL against PLATYPUS (PROFILE full, FIRMWARE idle-only, SENSE/REQUEST denied), 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', 'ac4387325cca2d482fa910350afb0f1b2f8b13f15acdb0fabcb4f413a46ccb93'),  # MW3 Lane 5 + #1514 program pool merge: timed wait invariant unchanged (OP_DEVICE_SLEEP D3HOT|PME_WAKE + program pool routes), 2026-12-18
+
+    ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', '786315ee065a94018a753b2ba1564f192b0f4271a9baad6363444af1bd5ca061'),  # MW3 Lane 5: added DEFAULT_SLEEP_TIERS const in crates/sex-pdx/src/power.rs; power state contract preserved, 2026-12-18
+
+    ('acpi', '15f0ea9dd894be2cfcbd9627643713848c9604a22015a67aa74218345334299c', '0d7d49b6a0b9acf39a55d00f3c682c59a1fc87fd4298719334795137438ced5f'),  # MW3 Lane 5: const tier_shift for sleep_tier_of/pack_sleep_tiers in crates/sex-pdx/src/power.rs; power state contract preserved, 2026-12-18
+
+    ('acpi', '15f0ea9dd894be2cfcbd9627643713848c9604a22015a67aa74218345334299c', 'c0e171035ea544a73b39325ff2c4a9612c5ac403631af5026bc495cb82c9d3d6'),  # MW3 Lane 5: added sleep_tier_of/pack_sleep_tiers in crates/sex-pdx/src/power.rs; power state contract preserved, 2026-12-18
+
+    ('timed', 'servers/sexusb/src/main.rs', 'b97839e5b77b8ae6ce07dc4669a38e1ed689fd97d6f90aff6e7f1a177936307f'),  # MW3 Lane 5: wired OP_SLEEP_ACK in OP_DEVICE_SLEEP handler; USB event loop unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '79203b890b7a1ddafe5e60e0149121729bc36bd3f89bb196210dcfd8745c54f3'),  # MW3 Lane 5: wired PME_WAKE D3hot/D0 in OP_DEVICE_SLEEP handler; event wait unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/smp.rs', '4c974bf30ab193e755bb303518e522e7140831b63629ce44db719e6998379177'),  # MW3 Lane 5: added per-AP S3 resume context/entry with ap_park_or_resume and sequential INIT-SIPI-SIPI rejoin; existing boot timeout unchanged, 2026-12-18
+
+    ('acpi', 'bb371ad9324a0326f55692d5b342bac2055b73f268762d7053251a6d4e1d9ff2', '6a0c2b9a8a40ee4cfaceb7c869523b68aac056fc55f23003cfa8379a558e795e'),  # mw3 power-suspend: live AcpiPowerGovernor, SuspendOrchestrator, FW_SLEEP_COMMIT, FW_S3_TYP, RAPL; 64-tick wait unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '2b92412b707fece29bce164c98b95ec8b0800ab6f41f5b2bf58c41af200a3a65'),  # mw3 power-suspend: real OP_DEVICE_SLEEP IRQ disarm/D3hot/ack and resume D0; receive loop and two-tick envelope unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/smp.rs', '521239cf09cdcb6a4438ad0f59cd4aca6d092ec8be1c8264d179bd5e2c4a3d64'),  # mw3 power-suspend: AP park/unpark loop and S3 AP reset; tlb shootdown and wait invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/program_workers.rs', 'fn-v1:65c77b49409936266386269339e4892ad21aeeaca0afd172075dd41bc5b86172'),  # mw3 power-suspend: K4 earliest-deadline atomic and sync_ticks on arm; wait/unpark invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/program_records.rs', 'fn-v1:309a8c34cf038d3676cc3c0e804266d79f30ebede2ba7ff7fc0af7e2917f3b71'),  # mw3 power-suspend: K4 earliest-deadline atomic for tickless sleep bound; wheel and wake invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:be0b9eaabd622b5e58121df3c6cfa822b72520d2c87d5d12e53444f385728288'),  # mw3 power-suspend: K4 TSC-deadline catchup, park/rtc wake handlers, safe rdmsr/wrmsr; wait invariants unchanged, 2026-12-18
+    ('observer', 'kernel/src/crash_log.rs', 'ac7d1b3d4d8d60ab12f3d223dfb6bf80008f18617b04216ff1565dc121052acb'),  # Gemini mw3: faults in optional BOOT services 50..=55 count as service faults; no wait change., 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/crash_log.rs', '6e709ca65ecda495a9ec2d57f869022b7b50906fcff39da98dbb2fd2ab7a326e'),  # Gemini mw3: optional BOOT services 50..=55 get names and service_pd lookup; no wait change., 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '42047298aa9b356a77cb5e932ce11d4d63ea13b096b8685e9572c223a6a743a6'),  # Gemini mw3: crashes command gains clear/all, names the crashed domain; no wait or timer code changed., 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '02e686f6638e9ecc21b7d7c62405974c6d63882bfa03b3df91490555ce27f390'),  # master merged (rollup 1504 loader change) with the pool's per-holder lifecycle slot lookup in init; grant data unchanged, 2026-12-18

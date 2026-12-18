@@ -1,0 +1,53 @@
+# PR #1563 (MW5 Lane N1: Sleep that always wakes): 100-cycle Spindle sleep soak + Tether reconnect check.
+# Automatic idle-on-AC and lid-close sleep stay opt-in until this 100-cycle x17 soak passes.
+name = "pr-1563"
+about = "100-cycle Spindle sleep soak passes without losing NVMe/Wi-Fi/HDA/iGPU/RTX/USB and Tether reconnects after wake"
+proof = "P3"
+
+[[step]]
+send = "power"
+wait = 5
+expect = ['power: cpu=']
+
+[[step]]
+send = "sleep"
+wait = 5
+expect = ['sleep: sleeping=0']
+
+[[step]]
+send = "sleep soak 100 s0ix"
+wait = 360
+expect = [
+  '\[sleep\.soak\.summary\] completed=100 target_cycles=100 aborted=0 failures=0 max_wake_ms=[0-9]+ lost=0',
+  '\[spindle\.tether\.up\]|\[spindle\.tether\.wake\]',
+]
+forbid = [
+  '(?i)panic',
+  'KERNEL PAGE FAULT',
+  'lost=[1-9]',
+  'wake=0',
+  'failures=[1-9]',
+  '\[sexacpi\.suspend\.refused\]',
+  '\[sexdrive\.nvme\.reprovision\.err\]',
+  '\[sexdrive\.sleep\] .* ok=0',
+  '\[sexnet\.sleep\] .* ok=0',
+  '\[wifi\.sleep\] .* ok=0',
+  '\[nvidia\.sleep\] wake_fault=',
+  '\[bell\.sleep\] .* ok=0',
+  '\[bell\.hda\.resume\.fail\]',
+  '\[display\.intel\.sleep\] .* ok=0',
+  '\[display\.amd\.backlight\.sleep\] .* ok=0',
+  '\[sexdisplay\.sleep\] .* ok=0',
+  '\[sexusb\.sleep\] .* ok=0',
+  '\[sexusb\.xhci\.crs\] .* running=0',
+]
+
+[[step]]
+send = "sleep"
+wait = 10
+expect = ['sleep: sleeping=0']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

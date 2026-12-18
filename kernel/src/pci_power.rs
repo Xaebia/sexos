@@ -9,7 +9,7 @@
 //! L1 substates and LTR capabilities above 0x100), else the legacy ports.
 use crate::hal::pci::{pci_config_read, pci_config_write, PciDevice};
 use crate::serial_println;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use sex_pcipm::{aspm, pm, Bdf, Config};
 
 const MAX_PAGES: usize = 128;
@@ -18,9 +18,14 @@ const MAX_SAVED: usize = 16;
 const MSIX_KEPT: usize = 16;
 
 static PAGES: spin::Mutex<[(u32, u64); MAX_PAGES]> = spin::Mutex::new([(0, 0); MAX_PAGES]);
-static SAVED: spin::Mutex<[Option<(Bdf, pm::Saved, [u32; MSIX_KEPT * 4])>; MAX_SAVED]> = spin::Mutex::new([None; MAX_SAVED]);
+static SAVED: spin::Mutex<[Option<(Bdf, pm::Saved, [u32; MSIX_KEPT * 4], u64)>; MAX_SAVED]> = spin::Mutex::new([None; MAX_SAVED]);
+static S3_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The FADT says the OS must not enable ASPM (`IAPC_BOOT_ARCH` bit 4).
 pub static ASPM_FORBIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Increments the S3 power-loss epoch so the next D0 transition on any saved
+/// device unconditionally restores PCI config + MSI-X even if No_Soft_Reset=1.
+pub fn on_s3_resume() { S3_EPOCH.fetch_add(1, Ordering::AcqRel); }
 
 fn key(f: Bdf) -> u32 { 1 << 16 | (f.bus as u32) << 8 | (f.dev as u32) << 3 | f.func as u32 }
 
@@ -94,16 +99,20 @@ pub fn boot(devices: &[PciDevice]) {
 /// A driver's D0 / D3hot request for a device BOOT leased it (syscall 86 `OP_POWER`).
 /// `table`/`vectors`: its MSI-X table, kept across a reset. Returns the state it was
 /// in, or an error from `sex_pdx::device`.
-pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to: u64) -> u64 {
+pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to_arg: u64) -> u64 {
     use sex_pdx::device as d;
+    let pme_wake = (to_arg & d::PME_WAKE) != 0;
+    let to = to_arg & 0xFF;
     let f = Bdf::new(lease.bus, lease.dev, lease.func);
     let mut hw = Hw;
     // The record must still name the function there (VMD devices sit in another domain).
     if hw.read(f, 0) != lease.vendor as u32 | (lease.device as u32) << 16 { return d::ERR_POWER; }
+    let s3_epoch = S3_EPOCH.load(Ordering::Acquire);
     let mut saved_table = SAVED.lock();
     let slot = saved_table.iter().position(|s| s.is_some_and(|s| s.0 == f));
     let mut saved = slot.and_then(|i| saved_table[i].map(|s| s.1));
     let mut msix = slot.and_then(|i| saved_table[i].map(|s| s.2)).unwrap_or([0; MSIX_KEPT * 4]);
+    let entry_epoch = slot.and_then(|i| saved_table[i].map(|s| s.3)).unwrap_or(s3_epoch);
     let kept = if lease.mode == d::Mode::MsiX { (lease.vectors as usize).min(MSIX_KEPT) } else { 0 };
     // Only a device still in D0 has a readable table; a repeated D3hot request keeps
     // the snapshot taken on the way down.
@@ -119,15 +128,22 @@ pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to: u64) -> u64 {
         sex_pcipm::nhi::drop_force_power(&mut hw, f);
         serial_println!("[pci.power.nhi] force_power=0 {}", f);
     }
-    let result = pm::set_state(&mut hw, f, to as u8, &mut saved);
+    let result = if to == pm::D0 as u64 && entry_epoch != s3_epoch {
+        if let Some(s) = saved.as_ref() { pm::restore_after_reset(&mut hw, f, s) }
+        else { pm::set_state(&mut hw, f, pm::D0, &mut saved) }
+    } else if pme_wake && (to == pm::D3HOT as u64 || to == pm::D0 as u64) {
+        pm::runtime_d3hot(&mut hw, f, to == pm::D3HOT as u64, true, &mut saved)
+    } else {
+        pm::set_state(&mut hw, f, to as u8, &mut saved)
+    };
     match result {
         Ok(t) => {
             if t.restored && table != 0 {
-                for (i, w) in msix.iter().enumerate().take(kept * 4) { unsafe { ((table + i as u64 * 4) as *mut u32).write_volatile(*w) } }
+                for (i, w) in msix.iter_mut().enumerate().take(kept * 4) { unsafe { ((table + i as u64 * 4) as *mut u32).write_volatile(*w) } }
             }
             if let Some(s) = saved {
                 let at = slot.or_else(|| saved_table.iter().position(|s| s.is_none()));
-                if let Some(at) = at { saved_table[at] = Some((f, s, msix)); }
+                if let Some(at) = at { saved_table[at] = Some((f, s, msix, s3_epoch)); }
             }
             serial_println!("[pci.power] {} id={:04x}:{:04x} from=d{} to=d{} no_soft_reset={} restored={} msix_kept={}",
                 f, lease.vendor, lease.device, t.from, t.to, t.no_soft_reset as u8, t.restored as u8, kept);
@@ -145,13 +161,97 @@ pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to: u64) -> u64 {
     }
 }
 
-/// Suspend to idle began (true) or ended: every service holding a device lease hears
-/// `sex_pdx::power::OP_DEVICE_SLEEP` (arg0 = 1 asleep, 0 awake) from the kernel.
-pub fn tell_drivers(asleep: bool) {
-    let mut told = 0;
-    for pd in crate::device_irq::holders().into_iter().filter(|p| *p != 0) {
-        let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(pd) else { continue };
-        if crate::ipc::notify(domain, sex_pdx::power::OP_DEVICE_SLEEP, [asleep as u64, 0, 0]) { told += 1; }
+static SLEEP_ACK_STATE: [AtomicU8; crate::ipc::MAX_DOMAINS] = [const { AtomicU8::new(0) }; crate::ipc::MAX_DOMAINS];
+static SLEEP_VETO_PD: AtomicU32 = AtomicU32::new(0);
+static SLEEP_QUIESCED: spin::Mutex<([u32; 16], usize)> = spin::Mutex::new(([0; 16], 0));
+
+/// Records a driver's ACK (`status == 0`) or veto (`status != 0`) for `OP_DEVICE_SLEEP`.
+pub fn sleep_ack(pd: u32, asleep: bool, status: u64) -> u64 {
+    if (pd as usize) >= SLEEP_ACK_STATE.len() { return sex_pdx::ERR_CAP_INVALID; }
+    let code = if status != 0 {
+        let _ = SLEEP_VETO_PD.compare_exchange(0, pd, Ordering::AcqRel, Ordering::Relaxed);
+        2
+    } else if asleep { 1 } else { 3 };
+    SLEEP_ACK_STATE[pd as usize].store(code, Ordering::Release);
+    0
+}
+
+pub fn check_sleep_veto() -> Option<u32> {
+    let pd = SLEEP_VETO_PD.load(Ordering::Acquire);
+    (pd != 0).then_some(pd)
+}
+
+/// Rolls back only already-quiesced drivers in exact reverse topological order.
+pub fn rollback_quiesced() -> usize {
+    let mut q = SLEEP_QUIESCED.lock();
+    let count = q.1;
+    let mut resumed = 0;
+    for i in (0..count).rev() {
+        let pd = q.0[i];
+        if let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(pd) {
+            if crate::ipc::notify(domain, sex_pdx::power::OP_DEVICE_SLEEP, [0, 0, 0]) { resumed += 1; }
+        }
     }
-    serial_println!("[pci.power.sleep] asleep={} drivers_told={}", asleep as u8, told);
+    q.1 = 0;
+    serial_println!("[pci.power.sleep.rollback] resumed={}", resumed);
+    resumed
+}
+
+/// Suspend began (`asleep = true`, in ring-3 `tier_order`) or ended (`false`: reverse).
+/// Tracks per-driver ACK/veto and rolls back on veto.
+pub fn tell_drivers(asleep: bool, tier_order: u64) -> Result<usize, u32> {
+    if !asleep {
+        let resumed = rollback_quiesced();
+        if resumed > 0 { return Ok(resumed); }
+        let mut holders = crate::device_irq::holders();
+        let n = holders.iter().take_while(|&&p| p != 0).count();
+        holders[..n].sort_by_key(|&p| core::cmp::Reverse(sex_pdx::power::sleep_tier_of(tier_order, p)));
+        let mut told = 0;
+        for &pd in &holders[..n] {
+            SLEEP_ACK_STATE[pd as usize].store(0, Ordering::Release);
+            if let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(pd) {
+                if crate::ipc::notify(domain, sex_pdx::power::OP_DEVICE_SLEEP, [0, 0, 0]) { told += 1; }
+            }
+        }
+        serial_println!("[pci.power.sleep] asleep=0 drivers_told={}", told);
+        return Ok(told);
+    }
+
+    SLEEP_VETO_PD.store(0, Ordering::Release);
+    let mut holders = crate::device_irq::holders();
+    let n = holders.iter().take_while(|&&p| p != 0).count();
+    holders[..n].sort_by_key(|&p| sex_pdx::power::sleep_tier_of(tier_order, p));
+    SLEEP_QUIESCED.lock().1 = 0;
+    let mut told = 0;
+    for rank in 0..=3u8 {
+        let mut tier = [0u32; 16];
+        let mut tn = 0;
+        for &pd in &holders[..n] {
+            if sex_pdx::power::sleep_tier_of(tier_order, pd) != rank { continue; }
+            SLEEP_ACK_STATE[pd as usize].store(0, Ordering::Release);
+            if let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(pd) {
+                if crate::ipc::notify(domain, sex_pdx::power::OP_DEVICE_SLEEP, [1, 0, 0]) {
+                    let mut q = SLEEP_QUIESCED.lock();
+                    if q.1 < q.0.len() { let idx = q.1; q.0[idx] = pd; q.1 += 1; }
+                    tier[tn] = pd;
+                    tn += 1;
+                    told += 1;
+                }
+            }
+        }
+        if tn > 0 && crate::smp::ONLINE.load(Ordering::Acquire) > 1 {
+            for _ in 0..50 {
+                if check_sleep_veto().is_some() { break; }
+                if tier[..tn].iter().all(|&pd| SLEEP_ACK_STATE[pd as usize].load(Ordering::Acquire) != 0) { break; }
+                crate::hal::acpi::stall_us(200);
+            }
+        }
+        if let Some(veto_pd) = check_sleep_veto() {
+            let rolled = rollback_quiesced();
+            serial_println!("[pci.power.sleep.veto] pd={} rank={} rolled_back={}", veto_pd, rank, rolled);
+            return Err(veto_pd);
+        }
+    }
+    serial_println!("[pci.power.sleep] asleep=1 drivers_told={}", told);
+    Ok(told)
 }

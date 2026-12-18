@@ -731,12 +731,38 @@ pub fn backlight_set_percent(pct: u32) -> Option<u32> {
     }
 }
 
+/// Returns `true` when an external sink is connected on AMD DCN.
+pub fn has_external_display() -> bool {
+    let Some(amd) = (unsafe { (*core::ptr::addr_of!(crate::AMD)).as_ref() }) else { return false };
+    amd.external.is_some()
+}
+
 /// Suspend to idle begins (true) or ends: keep the PWM registers, and on wake
-/// restore them if they came back reset, then the level. False without an AMD panel backlight.
-pub fn device_sleep(asleep: bool) -> bool {
-    let Some(amd) = (unsafe { (*core::ptr::addr_of_mut!(crate::AMD)).as_mut() }) else { return false };
-    let Some(b) = amd.backlight.as_mut() else { return false };
-    let ok = if asleep { b.sleep(&mut amd.bar); true } else { b.wake(&mut amd.bar, bl::PENDING_TRIES).is_ok() };
-    sex_pdx::serial_record!("[display.amd.backlight.sleep] asleep={} user={} ok={}", asleep as u8, b.user, ok as u8);
-    true
+/// restore them if they came back reset, then the level. Returns `(leased, ok)`.
+pub fn device_sleep(asleep: bool) -> (bool, bool) {
+    let Some(amd) = (unsafe { (*core::ptr::addr_of_mut!(crate::AMD)).as_mut() }) else { return (false, true) };
+    let (d0_ok, cmd_ok) = if !asleep {
+        (
+            sex_pdx::device::set_power(df::AMD_SLOT, 0).is_ok(),
+            sex_pdx::device_command(df::AMD_SLOT, (1 << 0) | (1 << 1) | (1 << 2), 0).is_ok(),
+        )
+    } else {
+        (true, true)
+    };
+    let Some(b) = amd.backlight.as_mut() else {
+        if asleep { let _ = sex_pdx::device::set_power(df::AMD_SLOT, 3); }
+        let ok = d0_ok && cmd_ok;
+        sex_pdx::serial_record!("[display.amd.backlight.sleep] asleep={} ok={} user=none", asleep as u8, ok as u8);
+        return (true, ok);
+    };
+    let bl_ok = if asleep {
+        b.sleep(&mut amd.bar);
+        let _ = sex_pdx::device::set_power(df::AMD_SLOT, 3);
+        true
+    } else {
+        b.wake(&mut amd.bar, bl::PENDING_TRIES).is_ok()
+    };
+    let ok = d0_ok && cmd_ok && bl_ok;
+    sex_pdx::serial_record!("[display.amd.backlight.sleep] asleep={} ok={} user={}", asleep as u8, ok as u8, b.user);
+    (true, ok)
 }

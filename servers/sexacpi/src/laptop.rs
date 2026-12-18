@@ -234,9 +234,20 @@ impl Backlight {
     }
 }
 
-/// Drains brightness requests the desktop queued through the kernel.
+/// Firmware sleep or docked-display control drained from the kernel.
+#[derive(Clone, Copy)]
+pub enum ControlEvent {
+    Sleep(bool),
+    Soak { wake_secs: u8, s3: bool },
+    DockedDisplay(bool),
+    SleepPolicy { lid_close: bool, docked_override: bool, target: u8 },
+    SleepInhibit(u8),
+}
+
+/// Drains brightness, thermal, dGPU, and sleep requests queued through the kernel.
 pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::Awcc>, charge: &mut Option<crate::wmi::Charging>,
-                asus: &mut Option<crate::wmi::Asus>, gpus: &mut [crate::Parked], amd: &mut Option<crate::amd::Amd>) -> bool {
+                asus: &mut Option<crate::wmi::Asus>, gpus: &mut [crate::Parked], amd: &mut Option<crate::amd::Amd>,
+                on_event: &mut impl FnMut(ControlEvent)) -> bool {
     let mut any = false;
     for _ in 0..8 {
         let r = w::call4(w::FW_CONTROL, 0, 0, 0);
@@ -245,10 +256,14 @@ pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::
         match r[1] & 0xFF {
             w::CTL_BRIGHTNESS_STEP => light.step(aml, value == 1, "desktop"),
             w::CTL_BRIGHTNESS_SET => light.to_percent(aml, value),
-            w::CTL_SLEEP => {
-                sleep(aml, light, value == 1, amd.as_mut());
-                if let Some(a) = asus.as_mut() { a.sleep(aml, value == 1); }
+            w::CTL_SLEEP => on_event(ControlEvent::Sleep(value == 1)),
+            w::CTL_SLEEP_SOAK => on_event(ControlEvent::Soak { wake_secs: (value & 0x7F).clamp(1, 30), s3: (value & 0x80) != 0 }),
+            w::CTL_SLEEP_POLICY => {
+                let (lid_close, docked_override, target) = w::unpack_sleep_policy(value);
+                on_event(ControlEvent::SleepPolicy { lid_close, docked_override, target });
             }
+            w::CTL_SLEEP_INHIBIT => on_event(ControlEvent::SleepInhibit(value & 3)),
+            w::CTL_DOCKED_DISPLAY => on_event(ControlEvent::DockedDisplay(value != 0)),
             // The kernel already set the CPU's preference; the fans follow here.
             w::CTL_CHARGE => match (charge.as_mut(), asus.as_mut()) {
                 (Some(c), _) => c.set(aml, value),
@@ -333,7 +348,7 @@ fn lps0(aml: &Aml, enter: bool) -> (Option<AmlName>, alloc::string::String) {
     (dev, ran)
 }
 
-fn sleep(aml: &Aml, light: &mut Backlight, enter: bool, amd: Option<&mut crate::amd::Amd>) {
+pub(crate) fn sleep(aml: &Aml, light: &mut Backlight, enter: bool, amd: Option<&mut crate::amd::Amd>) {
     // An AMD machine runs AMD's and Microsoft's _DSMs in Linux's AMD order with the SMU's
     // S0i3 hint between them (`crate::amd`); everything else keeps `lps0` as it was.
     let (dev, ran) = match amd { Some(a) => a.sleep(aml, enter), None => lps0(aml, enter) };
@@ -375,7 +390,14 @@ fn battery_rate_line(raws: &[battery::Raw]) {
     serial_println!("[sexacpi.battery.rate] mw={} mwh={} state={}", mw, mwh, state);
 }
 
-pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi::Awcc>) -> w::Sensors {
+#[derive(Clone, Copy, Default)]
+pub struct BatteryTelemetry {
+    pub rate_mw: u64,
+    pub remaining_mwh: u64,
+    pub full_mwh: u64,
+}
+
+pub fn read_with_telemetry(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi::Awcc>) -> (w::Sensors, BatteryTelemetry) {
     let mut s = w::Sensors::default();
     let mut raws = Vec::new();
     for b in d.batteries.iter() {
@@ -401,6 +423,12 @@ pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi:
         }
     }
     battery_rate_line(&raws);
+    let known = |v: u64| if v == battery::UNKNOWN { 0 } else { v };
+    let tel = BatteryTelemetry {
+        rate_mw: raws.iter().map(|r| known(r.rate)).sum(),
+        remaining_mwh: raws.iter().map(|r| known(r.remaining)).sum(),
+        full_mwh: raws.iter().map(|r| known(r.last_full).max(known(r.design))).sum(),
+    };
     if let Some(ac) = d.ac.first() { s.on_ac = eval_int(aml, ac, "_PSR").map(|v| v != 0); }
     if let Some(r) = battery::combine(&raws) {
         s.battery_percent = Some(r.percent);
@@ -433,5 +461,5 @@ pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi:
         if s.hottest_decikelvin.map_or(true, |h| t > h) { s.hottest_decikelvin = Some(t); }
     }
     s.brightness = light.current;
-    s
+    (s, tel)
 }

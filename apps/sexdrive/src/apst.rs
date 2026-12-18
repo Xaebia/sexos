@@ -13,6 +13,10 @@ pub const ID_PSD: usize = 2048;
 pub const PSD_BYTES: usize = 32;
 /// Set Features feature id for APST, and its 256-byte table.
 pub const FID_APST: u32 = 0x0C;
+/// Set Features feature id for Power Management (D3/suspend target power state).
+pub const FID_POWER_MGMT: u32 = 0x02;
+/// Set Features feature id for Number of Queues (required after reset before I/O queues).
+pub const FID_NUM_QUEUES: u32 = 0x07;
 pub const ENTRIES: usize = 32;
 
 /// Linux's default_ps_max_latency_us, on entry plus exit.
@@ -75,4 +79,33 @@ pub fn plan(states: &[PowerState; ENTRIES], npss: u8, skip_deepest: bool) -> Opt
 /// NVME_QUIRK_NO_DEEPEST_PS list for laptop parts).
 pub fn skip_deepest(vendor: u16, device: u16) -> bool {
     matches!((vendor, device), (0x144d, 0xa802) | (0x1c5c, 0x1504) | (0x1987, 0x5016))
+}
+
+/// Deepest non-operational power state suitable for system sleep (`FID_POWER_MGMT`),
+/// respecting `MAX_EXIT_LATENCY_US` and the `skip_deepest` quirk.
+pub fn sleep_power_state(states: &[PowerState; ENTRIES], npss: u8, skip: bool) -> Option<u8> {
+    let top = npss.min((ENTRIES - 1) as u8) as usize;
+    for s in (0..=top).rev() {
+        if s == npss as usize && skip { continue; }
+        let st = states[s];
+        let total = st.entry_us as u64 + st.exit_us as u64;
+        if st.non_operational && total <= MAX_EXIT_LATENCY_US {
+            return Some(s as u8);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_power_state_respects_quirk_and_latency() {
+        let mut states = [PowerState { non_operational: false, entry_us: 0, exit_us: 0 }; ENTRIES];
+        states[3] = PowerState { non_operational: true, entry_us: 2_000, exit_us: 8_000 };
+        states[4] = PowerState { non_operational: true, entry_us: 10_000, exit_us: 20_000 };
+        assert_eq!(sleep_power_state(&states, 4, false), Some(4));
+        assert_eq!(sleep_power_state(&states, 4, true), Some(3));
+    }
 }

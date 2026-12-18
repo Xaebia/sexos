@@ -441,6 +441,8 @@ struct Player {
     mic_dsp: bool,
     /// The `mixer::inputs` word: which microphones there are and which records.
     inputs: u64,
+    /// True while primary HDA controller/codecs are parked in D3 for system sleep.
+    hda_asleep: bool,
 }
 /// The period being mixed, kept off the service's small stack.
 static mut MIX: [[i32; 2]; PERIOD_FRAMES] = [[0; 2]; PERIOD_FRAMES];
@@ -812,7 +814,7 @@ pub fn init() {
 fn player_with(card: Card) -> Player {
     Player { card, started: false, notes: [Note { hz: 0, frames: 0, volume: 0 }; NOTES],
         head: 0, len: 0, done: 0, phase: 0, pcm_head: 0, pcm_len: 0, tokens: [0; IN_FLIGHT], first: 0, flying: 0,
-        period: [0; PERIOD_BYTES], played: 0, streams: [None; STREAMS], took: [[0; STREAMS]; IN_FLIGHT], hearing: false, asked: 0, heard: 0, mic_usb: false, mic_dsp: false, inputs: mixer::inputs(0, 0, 0) }
+        period: [0; PERIOD_BYTES], played: 0, streams: [None; STREAMS], took: [[0; STREAMS]; IN_FLIGHT], hearing: false, asked: 0, heard: 0, mic_usb: false, mic_dsp: false, inputs: mixer::inputs(0, 0, 0), hda_asleep: false }
 }
 
 fn open() -> Result<Player, &'static str> {
@@ -1130,13 +1132,40 @@ fn usb_check() {
 pub fn present() -> bool { usb_check(); player().is_some() }
 
 /// The machine is going to sleep or woke: the HDA codecs go to D3 and back.
-pub fn device_sleep(asleep: bool) -> u32 {
-    match player().map(|p| &mut p.card) {
-        Some(Card::Hda(h)) => h.power(asleep),
-        Some(Card::Acp(a)) => acp_sleep(a, asleep),
+/// Returns `(codec_groups_or_cards_touched, ok)`.
+pub fn device_sleep(asleep: bool) -> (u32, bool) {
+    let Some(p) = player() else { return (0, true) };
+    match &mut p.card {
+        Card::Hda(h) if asleep => {
+            if p.hda_asleep { return (0, true); }
+            p.hda_asleep = true;
+            p.started = false;
+            let groups = h.sleep_enter();
+            let d3_ok = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D3HOT).is_ok();
+            (groups, d3_ok)
+        }
+        Card::Hda(h) => {
+            let d0_ok = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D0).is_ok();
+            let (groups, reset) = h.sleep_resume();
+            p.hda_asleep = false;
+            if reset { p.forget_flying(); p.started = false; }
+            let ok = d0_ok && groups > 0;
+            if !ok {
+                sex_pdx::serial_record!("[bell.hda.resume.fail] d0={} groups={}", d0_ok as u8, groups);
+            }
+            (groups, ok)
+        }
+        Card::Acp(a) => {
+            let ok = acp_sleep(a, asleep) != 0;
+            (ok as u32, ok)
+        }
         // Two PCI functions: each runs its own sleep sequence.
-        Some(Card::Pair(p)) => acp_sleep(&mut p.laptop, asleep) + p.monitors.power(asleep),
-        _ => 0,
+        Card::Pair(p) => {
+            let acp_ok = acp_sleep(&mut p.laptop, asleep) != 0;
+            let hm = p.monitors.power(asleep);
+            (acp_ok as u32 + hm, acp_ok)
+        }
+        _ => (0, true),
     }
 }
 
@@ -1292,6 +1321,7 @@ const STREAM_POLL_TICKS: u64 = 4;
 /// Without interrupts the answer is one tick, as before.
 pub fn wait_ticks() -> u64 {
     let Some(p) = player() else { return 1 };
+    if p.hda_asleep { return sex_pdx::SELF_WAIT_MAX_TICKS; }
     if !p.card.irq() { return 1; }
     p.card.arm(true);
     let w = wakes();

@@ -1105,6 +1105,313 @@ impl Default for SuspendOrchestrator {
     }
 }
 
+/// Number of hardware device classes tracked during a sleep soak run.
+pub const SOAK_DEVICE_COUNT: usize = 6;
+
+/// Hardware devices monitored for zero-loss recovery across sleep soak cycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SoakDevice {
+    Nvme = 0,
+    Wifi = 1,
+    Hda = 2,
+    Igpu = 3,
+    Rtx = 4,
+    Usb = 5,
+}
+
+impl SoakDevice {
+    pub const ALL: [SoakDevice; SOAK_DEVICE_COUNT] = [
+        Self::Nvme,
+        Self::Wifi,
+        Self::Hda,
+        Self::Igpu,
+        Self::Rtx,
+        Self::Usb,
+    ];
+
+    #[inline]
+    pub const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Nvme => "nvme",
+            Self::Wifi => "wifi",
+            Self::Hda => "hda",
+            Self::Igpu => "igpu",
+            Self::Rtx => "rtx",
+            Self::Usb => "usb",
+        }
+    }
+}
+
+/// Per-cycle bitmask of devices present before sleep and alive after wake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceHealthMask {
+    pub present: u8,
+    pub alive: u8,
+}
+
+impl DeviceHealthMask {
+    pub const fn new() -> Self {
+        Self { present: 0, alive: 0 }
+    }
+
+    pub fn set(&mut self, dev: SoakDevice, present: bool, alive: bool) {
+        let b = dev.bit();
+        if present {
+            self.present |= b;
+        } else {
+            self.present &= !b;
+        }
+        if present && alive {
+            self.alive |= b;
+        } else {
+            self.alive &= !b;
+        }
+    }
+
+    #[inline]
+    pub const fn is_present(&self, dev: SoakDevice) -> bool {
+        (self.present & dev.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_alive(&self, dev: SoakDevice) -> bool {
+        (self.alive & dev.bit()) != 0
+    }
+
+    /// Mask of devices that were present at baseline / before sleep but failed to recover.
+    #[inline]
+    pub const fn lost_mask(&self) -> u8 {
+        self.present & !self.alive
+    }
+
+    #[inline]
+    pub const fn lost_count(&self) -> u32 {
+        self.lost_mask().count_ones()
+    }
+}
+
+/// Per-cycle summary emitted during a `sleep soak <cycles>` run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoakCycleReport {
+    pub cycle: u32,
+    pub target: SleepTarget,
+    pub wake_source: Option<WakeSource>,
+    pub elapsed_ms: u64,
+    pub health: DeviceHealthMask,
+    pub lost_this_cycle: u32,
+    pub cumulative_lost: u64,
+    pub clean: bool,
+}
+
+/// Zero-alloc soak progress tracker across `(nvme, wifi, hda, igpu, rtx, usb)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SleepSoakTracker {
+    pub target_cycles: u32,
+    pub completed: u32,
+    pub clean_cycles: u32,
+    pub failed_cycles: u32,
+    pub baseline_present: u8,
+    pub cumulative_lost: u64,
+    pub device_losses: [u32; SOAK_DEVICE_COUNT],
+    pub max_elapsed_ms: u64,
+    pub last_wake: Option<WakeSource>,
+}
+
+impl SleepSoakTracker {
+    pub const fn new(target_cycles: u32, baseline_present: u8) -> Self {
+        Self {
+            target_cycles,
+            completed: 0,
+            clean_cycles: 0,
+            failed_cycles: 0,
+            baseline_present,
+            cumulative_lost: 0,
+            device_losses: [0; SOAK_DEVICE_COUNT],
+            max_elapsed_ms: 0,
+            last_wake: None,
+        }
+    }
+
+    pub fn record_cycle(
+        &mut self,
+        target: SleepTarget,
+        wake_source: Option<WakeSource>,
+        elapsed_ms: u64,
+        mut health: DeviceHealthMask,
+        sleep_ok: bool,
+    ) -> SoakCycleReport {
+        // Any device present in baseline must remain present & alive after every wake.
+        health.present |= self.baseline_present;
+        let lost_mask = health.lost_mask();
+        let lost_this_cycle = lost_mask.count_ones();
+        self.completed = self.completed.saturating_add(1);
+        for dev in SoakDevice::ALL {
+            if (lost_mask & dev.bit()) != 0 {
+                self.device_losses[dev.index()] = self.device_losses[dev.index()].saturating_add(1);
+            }
+        }
+        self.cumulative_lost = self.cumulative_lost.saturating_add(lost_this_cycle as u64);
+        if elapsed_ms > self.max_elapsed_ms {
+            self.max_elapsed_ms = elapsed_ms;
+        }
+        if let Some(w) = wake_source {
+            self.last_wake = Some(w);
+        }
+        let clean = sleep_ok && lost_this_cycle == 0;
+        if clean {
+            self.clean_cycles = self.clean_cycles.saturating_add(1);
+        } else {
+            self.failed_cycles = self.failed_cycles.saturating_add(1);
+        }
+        SoakCycleReport {
+            cycle: self.completed,
+            target,
+            wake_source,
+            elapsed_ms,
+            health,
+            lost_this_cycle,
+            cumulative_lost: self.cumulative_lost,
+            clean,
+        }
+    }
+
+    #[inline]
+    pub const fn passed(&self) -> bool {
+        self.completed == self.target_cycles
+            && self.failed_cycles == 0
+            && self.cumulative_lost == 0
+    }
+}
+
+/// Zero-alloc kernel ring-buffer line scanner shared by Spindle's `sleep soak`
+/// and host tests so emitted wake failure markers cannot cause false greens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoakLogScan {
+    pub present: DeviceHealthMask,
+    pub faults: [u32; SOAK_DEVICE_COUNT],
+    pub acpi_refused: u32,
+}
+
+fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+impl SoakLogScan {
+    pub const fn new() -> Self {
+        Self {
+            present: DeviceHealthMask::new(),
+            faults: [0; SOAK_DEVICE_COUNT],
+            acpi_refused: 0,
+        }
+    }
+
+    pub fn feed_line(&mut self, line: &[u8]) {
+        use SoakDevice as D;
+        if has_bytes(line, b"[sexdrive.nvme.drive]") || has_bytes(line, b"[kernel.pci.nvme.found]") {
+            self.present.set(D::Nvme, true, true);
+        }
+        if has_bytes(line, b"[wifi.chip]") || has_bytes(line, b"[wifi.ready]") || has_bytes(line, b"[sexnet.wifi.") {
+            self.present.set(D::Wifi, true, true);
+        }
+        if has_bytes(line, b"[bell.hda.ready]") || has_bytes(line, b"[bell.hda.codec]") || has_bytes(line, b"[bell.acp") {
+            self.present.set(D::Hda, true, true);
+        }
+        if has_bytes(line, b"[display.intel") || has_bytes(line, b"[display.amd") {
+            self.present.set(D::Igpu, true, true);
+        }
+        if has_bytes(line, b"[nvidia.gpu]") || has_bytes(line, b"[nvidia.rm.ready]") {
+            self.present.set(D::Rtx, true, true);
+        }
+        if has_bytes(line, b"[sexusb.xhci.") || has_bytes(line, b"[usb.host.controller.found]") || has_bytes(line, b"[sexusb.controllers]") {
+            self.present.set(D::Usb, true, true);
+        }
+
+        if has_bytes(line, b"[sexdrive.nvme.reprovision.err]")
+            || (has_bytes(line, b"[sexdrive.sleep]") && has_bytes(line, b"ok=0"))
+            || (has_bytes(line, b"[service.restarted]") && has_bytes(line, b"pd=2 "))
+        {
+            self.faults[D::Nvme.index()] = self.faults[D::Nvme.index()].saturating_add(1);
+        }
+        if (has_bytes(line, b"[sexnet.sleep]") && has_bytes(line, b"ok=0"))
+            || (has_bytes(line, b"[wifi.sleep]") && has_bytes(line, b"ok=0"))
+            || has_bytes(line, b"[wifi.failed]")
+            || (has_bytes(line, b"[service.restarted]") && has_bytes(line, b"pd=13 "))
+        {
+            self.faults[D::Wifi.index()] = self.faults[D::Wifi.index()].saturating_add(1);
+        }
+        if (has_bytes(line, b"[bell.sleep]") && has_bytes(line, b"ok=0"))
+            || has_bytes(line, b"[bell.hda.resume.fail]")
+            || (has_bytes(line, b"[bell.acp.sleep]") && has_bytes(line, b"ok=false"))
+            || (has_bytes(line, b"[service.restarted]") && has_bytes(line, b"pd=10 "))
+        {
+            self.faults[D::Hda.index()] = self.faults[D::Hda.index()].saturating_add(1);
+        }
+        if (has_bytes(line, b"[display.intel.sleep]") && has_bytes(line, b"ok=0"))
+            || (has_bytes(line, b"[display.amd.backlight.sleep]") && has_bytes(line, b"ok=0"))
+            || (has_bytes(line, b"[sexdisplay.sleep]") && has_bytes(line, b"ok=0"))
+            || (has_bytes(line, b"[service.restarted]") && has_bytes(line, b"pd=1 "))
+        {
+            self.faults[D::Igpu.index()] = self.faults[D::Igpu.index()].saturating_add(1);
+        }
+        if has_bytes(line, b"[nvidia.sleep] wake_fault=")
+            || (has_bytes(line, b"[nvidia.sleep]") && has_bytes(line, b"ok=0"))
+            || (has_bytes(line, b"[service.restarted]") && has_bytes(line, b"pd=53 "))
+        {
+            self.faults[D::Rtx.index()] = self.faults[D::Rtx.index()].saturating_add(1);
+        }
+        if (has_bytes(line, b"[sexusb.xhci.crs]") && has_bytes(line, b"running=0"))
+            || (has_bytes(line, b"[sexusb.sleep]") && (has_bytes(line, b"running=0") || has_bytes(line, b"ok=0")))
+            || (has_bytes(line, b"[service.restarted]") && has_bytes(line, b"pd=5 "))
+        {
+            self.faults[D::Usb.index()] = self.faults[D::Usb.index()].saturating_add(1);
+        }
+        if has_bytes(line, b"[sexacpi.suspend.refused]") {
+            self.acpi_refused = self.acpi_refused.saturating_add(1);
+        }
+    }
+
+    pub fn health_delta(&self, prev: &Self, baseline: DeviceHealthMask, timed_out: bool) -> (DeviceHealthMask, bool) {
+        let mut health = DeviceHealthMask::new();
+        for d in SoakDevice::ALL {
+            let p = baseline.is_present(d);
+            let faulted = timed_out || self.faults[d.index()] > prev.faults[d.index()];
+            health.set(d, p, p && !faulted);
+        }
+        let refused = self.acpi_refused > prev.acpi_refused;
+        (health, refused)
+    }
+}
+
+/// Pure clamshell lid-close sleep policy:
+/// - Triggers only on an open->closed edge (`prev != Some(false) && lid_open == Some(false)`).
+/// - Respects user preference (`lid_sleep_enabled`).
+/// - Suppresses lid suspend when docked with an external display (`docked_external_display && docked_lid_override`).
+#[inline]
+pub const fn should_suspend_on_lid_edge(
+    prev_lid_open: Option<bool>,
+    lid_open: Option<bool>,
+    lid_sleep_enabled: bool,
+    docked_external_display: bool,
+    docked_lid_override: bool,
+) -> bool {
+    let closed_edge = !matches!(prev_lid_open, Some(false)) && matches!(lid_open, Some(false));
+    if !closed_edge || !lid_sleep_enabled {
+        return false;
+    }
+    !(docked_external_display && docked_lid_override)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1626,5 +1933,86 @@ mod tests {
             assert_eq!(d.errors, 0);
             assert!(!d.is_suspect());
         }
+    }
+
+    #[test]
+    fn soak_tracker_100_cycles_tracks_all_six_devices_and_detects_loss() {
+        let mut baseline = DeviceHealthMask::new();
+        for dev in SoakDevice::ALL {
+            baseline.set(dev, true, true);
+        }
+        let mut tracker = SleepSoakTracker::new(100, baseline.present);
+        for c in 0..100u32 {
+            let tgt = if c % 2 == 0 { SleepTarget::S0ix } else { SleepTarget::S3 };
+            let rep = tracker.record_cycle(tgt, Some(WakeSource::Rtc), 120, baseline, true);
+            assert!(rep.clean);
+            assert_eq!(rep.lost_this_cycle, 0);
+            assert_eq!(rep.cumulative_lost, 0);
+        }
+        assert!(tracker.passed());
+        assert_eq!(tracker.clean_cycles, 100);
+        assert_eq!(tracker.failed_cycles, 0);
+
+        // Fault check: if HDA or Wi-Fi fails to recover after wake, lost_count > 0.
+        let mut fault = SleepSoakTracker::new(2, baseline.present);
+        fault.record_cycle(SleepTarget::S3, Some(WakeSource::Lid), 80, baseline, true);
+        let mut degraded = baseline;
+        degraded.set(SoakDevice::Hda, true, false);
+        degraded.set(SoakDevice::Wifi, false, false);
+        let r2 = fault.record_cycle(SleepTarget::S3, Some(WakeSource::Lid), 90, degraded, true);
+        assert!(!r2.clean);
+        assert_eq!(r2.lost_this_cycle, 2);
+        assert_eq!(fault.device_losses[SoakDevice::Hda.index()], 1);
+        assert_eq!(fault.device_losses[SoakDevice::Wifi.index()], 1);
+        assert!(!fault.passed());
+    }
+
+    #[test]
+    fn clamshell_lid_policy_respects_docked_external_display_override() {
+        // Normal laptop: open -> closed suspends.
+        assert!(should_suspend_on_lid_edge(Some(true), Some(false), true, false, true));
+        // Already closed: no edge re-trigger.
+        assert!(!should_suspend_on_lid_edge(Some(false), Some(false), true, false, true));
+        // Docked with external display + override enabled: stays awake.
+        assert!(!should_suspend_on_lid_edge(Some(true), Some(false), true, true, true));
+        // Docked with override disabled: still suspends.
+        assert!(should_suspend_on_lid_edge(Some(true), Some(false), true, true, false));
+        // User disabled lid sleep: stays awake.
+        assert!(!should_suspend_on_lid_edge(Some(true), Some(false), false, false, true));
+    }
+
+    #[test]
+    fn soak_log_scan_catches_real_ok0_resume_failures_and_acp_baseline() {
+        let mut base = SoakLogScan::new();
+        for line in [
+            b"[sexdrive.nvme.drive] disk=0".as_slice(),
+            b"[wifi.chip] vendor=0x8086".as_slice(),
+            b"[bell.acp] card=0".as_slice(),
+            b"[display.amd] panel=1".as_slice(),
+            b"[nvidia.gpu] vendor=0x10de".as_slice(),
+            b"[sexusb.xhci.running] ports=4".as_slice(),
+        ] {
+            base.feed_line(line);
+        }
+        for d in SoakDevice::ALL {
+            assert!(base.present.is_present(d), "missing baseline {:?}", d);
+        }
+
+        // Exact failure strings emitted by all 6 drivers + sexacpi refused must register.
+        let mut after = base;
+        for bad in [
+            b"[sexdrive.sleep] disk=nvme asleep=0 d0=1 ok=0".as_slice(),
+            b"[sexnet.sleep] asleep=0 ok=0 d0=0 wifi=0".as_slice(),
+            b"[bell.sleep] asleep=0 ok=0 codec_groups=0".as_slice(),
+            b"[display.intel.sleep] asleep=0 ok=0 edp=1 panel_power=0 backlight=0".as_slice(),
+            b"[nvidia.sleep] wake_fault=bar0_lost recovery=Recovered".as_slice(),
+            b"[sexusb.sleep] asleep=0 ok=0 running=0 devices=2 ports=1".as_slice(),
+            b"[sexacpi.suspend.refused] target=s3 reason=s3_unavailable".as_slice(),
+        ] {
+            after.feed_line(bad);
+        }
+        let (health, refused) = after.health_delta(&base, base.present, false);
+        assert!(refused);
+        assert_eq!(health.lost_count(), 6, "all 6 resume failures must trigger lost > 0");
     }
 }

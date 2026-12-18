@@ -198,6 +198,12 @@ pub mod id {
     pub const STARTUP_CUSTOMIZED: u16 = 67;
     /// Auto-hide SilkBar (0 = always visible, 1 = collapse & reveal on top-edge hover for 2.5s).
     pub const SILKBAR_AUTOHIDE: u16 = 68;
+    /// Suspend when the laptop lid closes (1 = sleep on lid close, 0 = ignore).
+    pub const SLEEP_ON_LID_CLOSE: u16 = 78;
+    /// Keep awake when lid closes while docked to an external display (1 = inhibit, 0 = sleep anyway).
+    pub const SLEEP_DOCKED_LID_OVERRIDE: u16 = 79;
+    /// Preferred suspend target (`0 = auto`, `1 = s0ix`, `2 = s3`).
+    pub const SLEEP_TARGET: u16 = 80;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -239,6 +245,9 @@ pub const FIRST_RUN: &[&str] = &["ask", "no", "yes"];
 
 /// Colour filters, in `sex_pdx::access_view` order. Append-only.
 pub const COLOUR_FILTERS: &[&str] = &["Off", "High contrast", "Inverted", "Grayscale", "Red-green aid", "Blue-yellow aid"];
+
+/// Preferred suspend target (`sleep.target`). Append-only.
+pub const SLEEP_TARGETS: &[&str] = &["auto", "s0ix", "s3"];
 
 /// Programs that open each kind of file, the default first. Append-only.
 pub const PDF_PROGRAMS: &[&str] = &["vellum", "kaleidoscope"];
@@ -385,6 +394,10 @@ pub const KEYS: &[Key] = &[
     Key { id: id::BLUETOOTH, name: "bluetooth.on", label: "Bluetooth", kind: Kind::Bool, default: 1 },
     Key { id: id::LANGUAGE, name: "locale.language", label: "Language", kind: Kind::Choice(LANGUAGES), default: 0 },
     Key { id: id::FORMATS, name: "locale.formats", label: "Date, time and number formats", kind: Kind::Choice(FORMATS), default: 0 },
+    // Suspend when the laptop lid closes (opt-in `0` until 100-cycle soak passes; `1` = sleep on lid close).
+    Key { id: id::SLEEP_ON_LID_CLOSE, name: "sleep.on_lid_close", label: "Sleep when lid closes", kind: Kind::Bool, default: 0 },
+    Key { id: id::SLEEP_DOCKED_LID_OVERRIDE, name: "sleep.docked_lid_override", label: "Stay awake when docked to an external display", kind: Kind::Bool, default: 1 },
+    Key { id: id::SLEEP_TARGET, name: "sleep.target", label: "Sleep mode", kind: Kind::Choice(SLEEP_TARGETS), default: 0 },
 ];
 pub const COUNT: usize = KEYS.len();
 
@@ -841,5 +854,38 @@ mod tests {
         assert_eq!(parse_int(b"99999999999999999999"), None);
         assert_eq!(parse_int(b""), None);
         assert_eq!(parse_int(b"1x"), None);
+    }
+
+    /// Rule 1: Upgraded-machine fixture with existing login, settings, and no `[sleep]`
+    /// section preserves the default sleep policy cleanly alongside existing settings.
+    #[test]
+    fn upgraded_machine_fixture_preserves_default_sleep_policy() {
+        let legacy_settings = br#"
+[appearance]
+theme = "Dark"
+
+[setup]
+done = true
+
+[session]
+lock_on_idle = true
+
+[startup]
+programs = ["tether", "spindle"]
+"#;
+        let mut cfg = Config::new();
+        let rep = cfg.read(legacy_settings);
+        assert_eq!(rep.invalid, 0);
+        assert_eq!(rep.unknown, 0);
+        // Existing login & settings preserved:
+        assert_eq!(cfg.value(id::SETUP_DONE), 1);
+        assert_eq!(cfg.choice(id::THEME), Some("Dark"));
+        assert_eq!(cfg.value(id::LOCK_ON_IDLE), 1);
+        assert!(cfg.holds(id::STARTUP, program_index(b"tether").unwrap()));
+        // Sleep settings unset -> opt-in lid sleep off, docked override on, target auto:
+        assert_eq!(cfg.value(id::SLEEP_ON_LID_CLOSE), 0);
+        assert_eq!(cfg.value(id::SLEEP_DOCKED_LID_OVERRIDE), 1);
+        assert_eq!(cfg.value(id::SLEEP_TARGET), 0);
+        assert_eq!(cfg.choice(id::SLEEP_TARGET), Some("auto"));
     }
 }
