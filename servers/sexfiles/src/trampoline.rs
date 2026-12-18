@@ -185,7 +185,7 @@ pub extern "C" fn trampoline_main() {
     serial_println!("[sexfiles.init.ready] slot=1 ok=1");
     serial_println!("[sexfiles.trampoline.loop.enter] ok=1");
 
-    let mut app_custody=sex_pdx::app_lifecycle::ServiceCustody::new();
+    let mut app_custody=sex_pdx::app_lifecycle::ServiceCustody::at(sex_pdx::program_rows::FILES_SLOTS);
     static mut DOCUMENTS:crate::document::Service=crate::document::Service::new();
     let documents=unsafe{&mut DOCUMENTS};
     let mut probes=crate::spindle_probe::Service::new();
