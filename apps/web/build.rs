@@ -9,7 +9,10 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(sexos_webkit)");
     println!("cargo:rustc-check-cfg=cfg(sexos_jsc)");
-    println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
+    let target = std::env::var("TARGET").unwrap_or_default();
+    if target.contains("sex") {
+        println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
+    }
     println!("cargo:rerun-if-env-changed=SEX_LAYOUT_SEED");
     println!("cargo:rerun-if-env-changed=SEXOS_WEBKIT_LIB");
     println!("cargo:rerun-if-env-changed=SEXOS_JSC_LIB_DIR");
@@ -22,7 +25,6 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=--shuffle-sections=.text*={seed}");
     }
 
-    let target = std::env::var("TARGET").unwrap_or_default();
     if !target.contains("x86_64-sex-std") {
         return;
     }
@@ -44,6 +46,12 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", dir.display());
         println!("cargo:rustc-link-lib=static=sexos_jsc_bridge");
         println!("cargo:rustc-link-lib=static=JavaScriptCore");
+        if dir.join("libJavaScriptCoreJIT.a").is_file() {
+            println!("cargo:rustc-link-lib=static=JavaScriptCoreJIT");
+        }
+        if dir.join("libLowLevelInterpreterLib.a").is_file() {
+            println!("cargo:rustc-link-lib=static=LowLevelInterpreterLib");
+        }
         println!("cargo:rustc-link-lib=static=WTF");
         println!("cargo:rustc-link-lib=static=bmalloc");
         for lib_root in [Some(dir), sysroot_lib.clone()].into_iter().flatten() {
