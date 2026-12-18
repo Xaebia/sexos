@@ -1,7 +1,7 @@
 # Zebra (our LLM engine) on the RTX 3070 through Satin + Bobbin: the same greedy reply
 # on the CPU (float reference: --f32-acts) and on the GPU. Needs the NVIDIA entry
-# (`boot once nvidia`), the GPU service up, and a Q4_K_M Llama-family GGUF at MODEL
-# (Llama-3.2-1B-Instruct-Q4_K_M: `zebra pull http://MAC:PORT/... /models/llama32-3b-mlx4.gguf`).
+# (`boot once nvidia`), the GPU service up, and the model in /models/ (SOMA's, made by
+# `zebra import`; the x17 helper's models request copies the Mac's Sex/models/*.gguf).
 # Mac CPU --f32-acts reference (issue #1550): ids 12366 13 578 6864 315 9822 374 12366 ...
 # text " Paris. The capital of France is Paris. The capital of France is Paris. (This is a test of the formatting"
 name = "pr-zebra-gpu"
